@@ -1,7 +1,9 @@
 // What each item reaches by name (docs/core.md W-Const clauses 2 and 3, R-Comptime clauses 2 and 9):
 // which `const`s need their own value, and what the code that runs at compile time calls.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::map::{HashMap};
+use std::set::{HashSet};
 use ast;
 use ast::{Evaluable, Program};
 use check::cx::{Cx};
@@ -9,10 +11,13 @@ use check::cycles::{Edge, components};
 use check::decl::{Item, count};
 use check::entered::{Need, entered, installed as installs, instantiated, opened, tparams_of};
 use check::parts::{Naming, names_of};
-use check::report::{Report, Rule};
-use check::types::{INT, Ty};
+use std::string::{String};
+use check::report::{Quiet, Report, Rule, told};
+use check::show;
+use check::types::{ERROR, INT, Ty, TyId, USIZE};
 use elab::name;
 use elab::name::{Name};
+use place::{NOWHERE};
 use table::{Span, put, rows};
 
 // What an item names at a line.
@@ -26,13 +31,17 @@ enum As: forget copy {
     Item,
     // A name a local may have too.
     Value,
-    // A `const`, read as a value or a length.
+    // A `const`, read as a value or a length, or in a fact.
     Const,
 }
 
 pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
     let uses: Buf<Use> = Buf::new();
     let of: Buf<Span<Use>> = Buf::new();
+    // What the instances that each item asks for lead to.
+    let through: Buf<Buf<u32>> = Buf::new();
+    // The items that name a `const` of a type it may not have there.
+    let unfit: Buf<u32> = Buf::new();
     // The first item of each name, a variant's its enum.
     let first: HashMap<Name, u32> = HashMap::new();
     let names: Buf<Name> = Buf::new();
@@ -43,6 +52,7 @@ pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
     for i in &p.items, k in 0u32.. {
         let named: Buf<Use> = Buf::new();
         let asked: Buf<Need> = Buf::new();
+        let fits = true;
         let n = named_by(cx, i);
         unit(cx.names.text(n));
         cx.enter(n);
@@ -54,10 +64,16 @@ pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
             opened(cx, c.handler, c.args, &mut asked)
         };
         {
-            with Listed(cx, &mut named, &mut asked, 0);
+            with Listed(cx, &mut named, &mut asked, &mut fits, 0);
             names_of(i)
         };
-        for &to in &entered(cx, asked) { edges.push(Edge { from: k, to }) };
+        if !fits { unfit.push(k) };
+        let installed: Buf<u32> = Buf::new();
+        for &to in &entered(cx, asked) {
+            edges.push(Edge { from: k, to });
+            installed.push(to)
+        };
+        through.push(installed);
         of.push(put(&mut uses, &named));
         names.push(n);
         if n != name::NONE {
@@ -74,24 +90,24 @@ pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
             if let Some(&to) = first.get(&u.name) { edges.push(Edge { from, to }) }
         }
     };
-    valueless(cx, p, &names, &edges);
-    cx.reads = (names, edges);
-    run(p, &uses, &of, &first)
+    let left = run(cx, p, &uses, &of, &through, &first);
+    if !cx.evaluated.never.is_empty() || !cx.evaluated.blocked.is_empty() {
+        for i in &p.items, k in 0u32.. {
+            let ast::Item::Const(d) = i else { continue };
+            if cx.evaluated.never.contains(&d.line) { left.push(k) };
+            if cx.evaluated.blocked.contains(&d.line) {
+                for e in &edges { if e.to == k && e.from != k { left.push(e.from) } }
+            }
+        }
+    };
+    left.append(&mut unfit);
+    valueless(cx, p, &names, &edges, left);
+    cx.reads = (names, edges)
 }
 
 // The name an item declares; a `canon` has none.
 pub fn named_by(cx: &mut Cx, i: &ast::Item) -> Name with Alloc, Panic {
-    let n = match i {
-        ast::Item::Fn(d) => &d.name,
-        ast::Item::Extern(d) => &d.name,
-        ast::Item::Struct(d) => &d.name,
-        ast::Item::Enum(d) => &d.name,
-        ast::Item::Effect(d) => &d.name,
-        ast::Item::Handler(d) => &d.name,
-        ast::Item::Const(d) => &d.name,
-        ast::Item::Limit(d) => &d.name,
-        ast::Item::Canon(_) => return name::NONE,
-    };
+    let n = i.name() ?? return name::NONE;
     cx.names.of(n.as_bytes())
 }
 
@@ -101,6 +117,8 @@ handler Listed(
     mut cx: &mut Cx,
     out: &mut Buf<Use>,
     asked: &mut Buf<Need>,
+    // Whether each `const` a length or a fact names is of a type for it.
+    mut fits: &mut Bool,
     mut line: u32,
 ) for Naming with Alloc, Panic, Report {
     fallible fn at(line) {
@@ -138,28 +156,67 @@ handler Listed(
         let name = self.cx.names.of(n.as_bytes());
         self.out.push(Use { name, line: self.line, as_: As::Const })
     }
+    fallible fn length(n) {
+        let name = self.cx.names.of(n.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Const });
+        let Some(Item::Const(c)) = self.cx.item(name) else { return };
+        let t = self.cx.prog.constant(c).ty;
+        if t == USIZE || t == ERROR { return };
+        *self.fits = false;
+        no_length(self.cx, self.line, n, t)
+    }
     fallible fn term(n) {
         let name = self.cx.names.of(n.as_bytes());
         self.out.push(Use { name, line: self.line, as_: As::Const });
         let Some(Item::Const(c)) = self.cx.item(name) else { return };
         let t = self.cx.prog.constant(c).ty;
         let whole = t == INT || self.cx.ty(t) is Ty::Fixed(_) | Ty::Error;
-        if !whole { wrong(Rule::Const, self.line) }
+        if whole { return };
+        *self.fits = false;
+        no_integer(self.cx, self.line, n, t)
     }
     fallible fn limit(n) {
         let name = self.cx.names.of(n.as_bytes());
         self.out.push(Use { name, line: self.line, as_: As::Item });
-        if !(self.cx.item(name) is Some(Item::Limit(_))) { wrong(Rule::Name, self.line) }
+        if !(self.cx.item(name) is Some(Item::Limit(_))) {
+            tells(Rule::Name, self.line, || told(f"unknown limit `{n}`"))
+        }
     }
     fallible fn listed(n) {
         let name = self.cx.names.of(n.as_bytes());
         self.out.push(Use { name, line: self.line, as_: As::Item });
-        if !(self.cx.item(name) is Some(Item::Effect(_))) { wrong(Rule::Name, self.line) }
+        if !(self.cx.item(name) is Some(Item::Effect(_))) {
+            tells(Rule::Name, self.line, || told(f"limit names unknown effect `{n}`"))
+        }
     }
 }
 
-// Reports each `const` and limit that leads back to itself; what reaches such a `const` is silent.
-fn valueless(cx: &mut Cx, p: &Program, names: &[Name], edges: &[Edge]) with Alloc, Panic, Report {
+// W-Const clause 3.
+fn no_length(cx: &Cx, line: u32, n: &String, t: TyId) with Alloc, Panic, Report {
+    tells(
+        Rule::Const,
+        line,
+        || told(
+            f"`{n}` has type `{show::ty(cx, t)}`: a type's length (`Array[n] T`, `Simd[n] T`) is an integer literal or a `usize` `const`",
+        ),
+    )
+}
+
+fn no_integer(cx: &Cx, line: u32, n: &String, t: TyId) with Alloc, Panic, Report {
+    tells(
+        Rule::Const,
+        line,
+        || told(f"`{n}` has type `{show::ty(cx, t)}`: a `const` in a fact is of an integer type"),
+    )
+}
+
+// Reports each `const` and limit that leads back to itself; what reaches such a `const`, or one of
+// `left`, which have no value either, is silent.
+fn valueless(cx: &mut Cx, p: &Program, names: &[Name], edges: &[Edge], left: Buf<u32>) with
+    Alloc,
+    Panic,
+    Report,
+{
     let of = components(p.items.len(), edges);
     let cyclic: Buf<Bool> = Buf::new();
     cyclic.resize(p.items.len(), false);
@@ -167,7 +224,7 @@ fn valueless(cx: &mut Cx, p: &Program, names: &[Name], edges: &[Edge]) with Allo
         let from = usize::from(e.from);
         if of[from] == of[usize::from(e.to)] { cyclic[from] = true }
     };
-    let left: Buf<u32> = Buf::new();
+    let left = left;
     // The first item of each name.
     let firsts: HashMap<Name, usize> = HashMap::new();
     for &n in names, k in 0.. {
@@ -178,10 +235,18 @@ fn valueless(cx: &mut Cx, p: &Program, names: &[Name], edges: &[Edge]) with Allo
         match i {
             ast::Item::Const(d) if cyclic[k]
                 || reads(edges, k, firsts.get(&names[k]).copied() ?? k) => {
-                wrong(Rule::Const, d.line);
+                tells(
+                    Rule::Const,
+                    d.line,
+                    || told(
+                        f"the value of `{d.name}` is needed to check what its initialiser reaches: a cycle (evaluate `{d.name}` from code that does not use it)",
+                    ),
+                );
                 left.push(count(k))
             },
-            ast::Item::Limit(d) if cyclic[k] => wrong(Rule::Name, d.line),
+            ast::Item::Limit(d) if cyclic[k] => {
+                tells(Rule::Name, d.line, || told(f"limit `{d.name}` is defined through itself"))
+            },
             _ => (),
         }
     };
@@ -206,10 +271,39 @@ fn silences(cx: &mut Cx, left: Buf<u32>, names: &[Name], edges: &[Edge]) with Al
     }
 }
 
+// Leaves to be judged what the `const`s reach whose numbers are wanted, or whose texts are where those
+// are stated, and wants those alone; whether there are any (`Evaluated::ahead`).
+pub fn ahead(cx: &mut Cx, p: &Program) -> Bool with Alloc, Panic {
+    let all = cx.evaluated.stated;
+    if !cx.evaluated.wanted.iter().any(|w| all || w.number) { return false };
+    cx.evaluated.wanted.retain(|w| all || w.number);
+    let lines: HashSet<u32> = HashSet::new();
+    for w in &cx.evaluated.wanted {
+        lines.insert(w.line);
+    };
+    let left: Buf<usize> = Buf::new();
+    for i in &p.items, k in 0.. {
+        if let ast::Item::Const(d) = i { if lines.contains(&d.line) { left.push(k) } }
+    };
+    let (names, edges) = &cx.reads;
+    let to: Buf<Buf<usize>> = Buf::new();
+    to.resize_with(names.len(), || Buf::new());
+    for e in edges { to[usize::from(e.from)].push(usize::from(e.to)) };
+    let met: BitSet<usize> = BitSet::new();
+    while let Some(k) = left.pop() { if met.insert(k) { left.extend_from_slice(&to[k][..]) } };
+    for &n in names, k in 0.. {
+        if !met.contains(k) {
+            cx.silent.insert(n);
+        }
+    };
+    true
+}
+
 // `silences`, once the bodies of `const`s are judged.
 pub fn faulty(cx: &mut Cx, left: Buf<u32>) with Alloc, Panic {
     let (names, edges) = replace(&mut cx.reads, (Buf::new(), Buf::new()));
-    silences(cx, left, &names, &edges)
+    silences(cx, left, &names, &edges);
+    cx.reads = (names, edges)
 }
 
 // Whether item `k`, declared again under a name, reads that name: no edge leads to it, since every
@@ -229,32 +323,154 @@ fn reads(edges: &[Edge], k: usize, first: usize) -> Bool with Alloc, Panic {
     met.contains(&count(first))
 }
 
-// Judges what each `const fn` runs: no `extern`, wherever its code leads (R-Comptime clause 9). A
-// `canon` declaration is not entered.
-fn run(p: &Program, uses: &Buf<Use>, of: &[Span<Use>], first: &HashMap<Name, u32>) with
-    Alloc,
-    Panic,
-    Report,
-{
-    let entered: Buf<Bool> = Buf::new();
-    entered.resize(p.items.len(), false);
-    let left: Buf<u32> = Buf::new();
+// Judges what runs at compile time, wherever its code leads (R-Comptime clauses 8 and 9): a function
+// of std is a `const fn`, and a `const fn` runs no `extern` but by a `canon` declaration. The `const`s
+// that break it, which have no value.
+fn run(
+    cx: &Cx,
+    p: &Program,
+    uses: &Buf<Use>,
+    of: &[Span<Use>],
+    through: &[Buf<u32>],
+    first: &HashMap<Name, u32>,
+) -> Buf<u32> with Alloc, Panic, Report {
+    let (fns, consts): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
     for i in &p.items, k in 0u32.. {
-        if let ast::Item::Fn(d) = i { if d.evaluable is Evaluable::Declared { left.push(k) } }
-    };
-    while let Some(k) = left.pop() {
-        if entered[usize::from(k)] { continue };
-        entered[usize::from(k)] = true;
-        let told: Buf<Name> = Buf::new();
-        for u in rows(uses, of[usize::from(k)]) {
-            let Some(&to) = first.get(&u.name) else { continue };
-            if u.as_ is As::Value { continue };
-            left.push(to);
-            if !(&p.items[usize::from(to)] is ast::Item::Extern(_)) || told.contains(&u.name) {
-                continue
-            };
-            told.push(u.name);
-            wrong(Rule::Comptime, u.line)
+        if p.places.is_library(i.line()) { continue };
+        match i {
+            ast::Item::Fn(d) if d.evaluable is Evaluable::Declared => fns.push(k),
+            ast::Item::Const(_) => consts.push(k),
+            _ => (),
         }
+    };
+    let known: Buf<(Name, u32)> = Buf::new();
+    let _ = crossings(cx, p, uses, of, through, first, &fns, true, &mut known);
+    if !crossings(cx, p, uses, of, through, first, &consts, false, &mut known) {
+        return Buf::new()
+    };
+    // Which of them do, one at a time: what is reported once is one's that reaches it.
+    let broken: Buf<u32> = Buf::new();
+    for &k in &consts {
+        let bad = with Quiet {
+            crossings(cx, p, uses, of, through, first, &[k], false, &mut Buf::new())
+        };
+        if bad { broken.push(k) }
+    };
+    broken
+}
+
+// Judges what the items `roots` run at compile time that may not: a function of another package that is
+// not marked for it and, where they are `const fn`s, an `extern`. Each is told once, `known` holding
+// those that were, and with the root that reaches it, where another item names it. Whether there is any.
+fn crossings(
+    cx: &Cx,
+    p: &Program,
+    uses: &Buf<Use>,
+    of: &[Span<Use>],
+    through: &[Buf<u32>],
+    first: &HashMap<Name, u32>,
+    roots: &[u32],
+    marked: Bool,
+    known: &mut Buf<(Name, u32)>,
+) -> Bool with Alloc, Panic, Report {
+    // The items met, each with its root, and those left to read.
+    let met: HashMap<u32, u32> = HashMap::new();
+    let left: Buf<u32> = Buf::from_slice(roots);
+    for &k in roots {
+        met.insert(k, k);
+    };
+    // Those that only an instance leads to, once what names lead to is read.
+    let later: Buf<(u32, u32)> = Buf::new();
+    let (any, by_canon) = (false, false);
+    loop {
+        let k = left.pop() ?? {
+            let Some((k, root)) = later.pop() else { break };
+            by_canon = true;
+            if met.contains_key(&k) { continue };
+            met.insert(k, root);
+            k
+        };
+        let root = met.get(&k).copied() ?? k;
+        for &to in &through[usize::from(k)] {
+            if !p.places.is_library(p.items[usize::from(to)].line()) { later.push((to, root)) }
+        };
+        for u in rows(uses, of[usize::from(k)]) {
+            if u.as_ is As::Value { continue };
+            let to = first.get(&u.name).copied();
+            let inside = to.is_some_and(|to| !p.places.is_library(p.items[usize::from(to)].line()));
+            if let (Some(to), true) = (to, inside) {
+                if !met.contains_key(&to) {
+                    met.insert(to, root);
+                    left.push(to)
+                }
+            };
+            let foreign = to.is_some_and(|to| &p.items[usize::from(to)] is ast::Item::Extern(_));
+            let bad = if foreign { marked && !by_canon } else { !inside && is_kept(cx, p, u.name) };
+            if !bad { continue };
+            any = true;
+            if known.contains(&(u.name, u.line)) { continue };
+            known.push((u.name, u.line));
+            tells(Rule::Comptime, u.line, || {
+                let f = show::text(cx, u.name);
+                let t = told(
+                    &if foreign {
+                        String::from_fmt(
+                            f"extern `{f}` runs here, which a `const fn` may not: no `extern` runs at compile time",
+                        )
+                    } else if is_provided(cx, u.name) {
+                        String::from_fmt(
+                            f"`{f}`, a provided method of a trait of package `std`, runs at compile time here, but no trait method is `const fn`: implement it in this package's impl, which a `const` may run",
+                        )
+                    } else {
+                        String::from_fmt(
+                            f"`{f}` of package `std` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`",
+                        )
+                    },
+                );
+                let at = if let Some(to) = to {
+                    p.places.origin(p.items[usize::from(to)].line())
+                } else {
+                    NOWHERE
+                };
+                if at != NOWHERE { t = t.note(at, f"`{f}` is declared here") };
+                if root == k || is_within(p, k, root) { return t };
+                match &p.items[usize::from(root)] {
+                    ast::Item::Const(d) => t.note(
+                        d.line,
+                        f"`const` `{d.name}` runs it at compile time",
+                    ),
+                    ast::Item::Fn(d) => t.note(
+                        d.line,
+                        f"`const fn` `{d.name}` runs it at compile time",
+                    ),
+                    _ => t,
+                }
+            })
+        }
+    };
+    any
+}
+
+// Whether item `k` is written inside item `root`, as a closure's `impl` is.
+fn is_within(p: &Program, k: u32, root: u32) -> Bool with Panic {
+    let at = |k: u32| p.places.get(p.items[usize::from(k)].line());
+    match (at(k), at(root)) {
+        (Some(a), Some(b)) => a.file == b.file && b.lo <= a.lo && a.hi <= b.hi,
+        _ => false,
     }
+}
+
+// Whether `n` is a function of std that no other package runs at compile time: one of `p` by its file,
+// one that stands by its declaration by what std publishes of it.
+fn is_kept(cx: &Cx, p: &Program, n: Name) -> Bool with Panic {
+    let Some(Item::Fn(f)) = cx.item(n) else { return false };
+    let of = cx.prog.fun(f);
+    if of.evaluable is Evaluable::Declared || of.copies_const { return false };
+    cx.prog.published(f).is_some() || p.places.is_library(of.site.line)
+}
+
+// Whether function `n` is a trait's own body of a method, over the type that implements it.
+fn is_provided(cx: &Cx, n: Name) -> Bool with Panic {
+    let Some(Item::Fn(f)) = cx.item(n) else { return false };
+    rows(&cx.prog.tparams, cx.prog.fun(f).tparams).iter().any(|t| cx.names.text(t.name) == b"Self_")
 }

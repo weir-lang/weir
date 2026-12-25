@@ -12,9 +12,12 @@ use check::cx::{Cx};
 use check::decl::{Item};
 use check::parts::{Part, Visit, walk};
 use check::read::{is_reserved};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, Told, told};
+use check::show;
+use check::show::{Whom};
 use elab::name;
 use elab::name::{Name};
+use place::{either, nth};
 
 // Region binders are values: a written region names either.
 enum Space: forget copy {
@@ -36,13 +39,61 @@ effect Binding {
 
 struct Typed: forget copy {
     name: Name,
+    // 0 for one of the declaration's own, else a field binder's.
     depth: u32,
 }
 
-// Judges the binders of one unit. `first`: the namespace each name is first bound in; `types`: the
+// Reports the field binder `n`, spelled like the one `of`.
+fn shadows(cx: &Cx, n: Name, of: Typed, line: u32) with Alloc, Panic, Report {
+    tells(Rule::Name, line, || {
+        let n = show::text(cx, n);
+        let what = if of.depth == 0 { "a type parameter" } else { "an enclosing field binder" };
+        told(
+            f"field binder `{n}` is spelled like {what} in scope: a type written outside its body that names `{n}` would read the binder there",
+        )
+    })
+}
+
+// Reports the binder `n` of `of`, in space `s`, at `line`; `first`: the other space it is bound in.
+fn hides(cx: &Cx, n: Name, s: Space, first: Option<Space>, of: Whom, line: u32) with
+    Alloc,
+    Panic,
+    Report,
+{
+    tells(Rule::Name, line, || hidden(cx, n, s, first, of))
+}
+
+fn hidden(cx: &Cx, n: Name, s: Space, first: Option<Space>, of: Whom) -> Told with Alloc, Panic {
+    let (x, what) = (show::text(cx, n), space(s));
+    if n == name::SELF {
+        return told(f"{what} `self`: `self` names the state of a handler or drop glue")
+    };
+    let (item, read) = match cx.item(n) {
+        Some(Item::Variant(_, _)) if s != Space::Type => ("variant", "a bare"),
+        Some(Item::Const(_)) if s != Space::Type => ("const", "a bare"),
+        _ => match first {
+            Some(f) => {
+                return told(f"`{x}` names a {space(f)} and a {what} in {show::whom(cx, of)}")
+            },
+            None => ("reserved region", "a type's region"),
+        },
+    };
+    told(f"{what} `{x}` is named like the {item} `{x}`: rename it, {read} `{x}` is the {item}")
+}
+
+fn space(s: Space) -> Str {
+    match s {
+        Value => "value or region",
+        Cap => "capability",
+        Type => "type parameter",
+    }
+}
+
+// Judges the binders of one unit, `of`. `first`: the namespace each name is first bound in; `types`: the
 // type parameters in scope.
 handler Unit_(
     mut cx: &mut Cx,
+    of: Whom,
     mut first: HashMap<Name, Space>,
     mut types: Buf<Typed>,
 ) for Binding with Alloc, Panic, Report {
@@ -51,18 +102,17 @@ handler Unit_(
         let item = s != Space::Type
             && self.cx.item(n) is Some(Item::Variant(_, _) | Item::Const(_));
         let region = s == Space::Value && n != name::WILD && (is_reserved(n) || n == name::FOREIGN);
-        let twice = self.first.get(&n).copied().is_some_and(|t| t != s);
+        let first = self.first.get(&n).copied();
+        let twice = first.is_some_and(|t| t != s);
         if n == name::SELF || item || region || twice {
-            wrong(Rule::Name, line)
+            hides(self.cx, n, s, if twice { first } else { None }, self.of, line)
         } else {
             self.first.insert(n, s);
         }
     }
     fallible fn typed(n, line, depth) {
         let n = self.cx.names.of(n.as_bytes());
-        let hides = false;
-        for t in &self.types { hides |= t.name == n };
-        if hides { wrong(Rule::Name, line) };
+        if let Some(&t) = self.types.iter().find(|t| t.name == n) { shadows(self.cx, n, t, line) };
         self.types.push(Typed { name: n, depth })
     }
     fallible fn at(depth) {
@@ -75,7 +125,8 @@ handler Unit_(
 
 pub fn binders(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
     for i in &p.items {
-        with Unit_(cx, HashMap::new(), Buf::new());
+        let of = unit_of(cx, i);
+        with Unit_(cx, of, HashMap::new(), Buf::new());
         match i {
             ast::Item::Fn(d) => {
                 tparams(&d.tparams);
@@ -107,6 +158,18 @@ pub fn binders(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
             ast::Item::Enum(_) | ast::Item::Effect(_) => (),
             ast::Item::Canon(_) | ast::Item::Limit(_) => (),
         }
+    }
+}
+
+// Item `i`, as a message names the unit of its code.
+fn unit_of(cx: &mut Cx, i: &ast::Item) -> Whom with Alloc, Panic {
+    match i {
+        ast::Item::Fn(d) => Whom::Item(cx.names.of(d.name.as_bytes())),
+        ast::Item::Extern(d) => Whom::Item(cx.names.of(d.name.as_bytes())),
+        ast::Item::Struct(d) => Whom::Item(cx.names.of(d.name.as_bytes())),
+        ast::Item::Const(d) => Whom::Item(cx.names.of(d.name.as_bytes())),
+        ast::Item::Handler(d) => Whom::Handler(cx.names.of(d.name.as_bytes())),
+        _ => Whom::Item(name::NONE),
     }
 }
 
@@ -159,19 +222,21 @@ fn form(e: &Expr, line: u32, depth: u32) with Binding {
         Expr::With(w) => bound(&w.cap, Space::Cap, line),
         Expr::WithCanon(w) => bound(&w.cap, Space::Cap, line),
         Expr::Par(l) => bound(&l.var, Space::Value, line),
-        Expr::For(l) => bound(&l.var, Space::Value, line),
+        Expr::For(l) => bound(&l.var, Space::Value, either(l.var_line, line)),
         Expr::Closure(c) => {
             values(&c.rparams, line);
             caps(&c.caps);
             params(&c.params)
         },
         Expr::Match(_, _, arms) => arms_bind(arms),
-        Expr::FieldLoop(l) => over(&l.domain, &l.var, line, depth),
-        Expr::ReflectLit(l) => over(&l.domain, &l.field, line, depth),
-        Expr::VariantMatch(m) => if let Some(b) = &m.binder { bound(b, Space::Value, line) },
+        Expr::FieldLoop(l) => over(&l.domain, &l.var, either(l.var_line, line), depth),
+        Expr::ReflectLit(l) => over(&l.domain, &l.field, either(l.field_line, line), depth),
+        Expr::VariantMatch(m) => if let Some(b) = &m.binder {
+            bound(b, Space::Value, either(m.binder_line, line))
+        },
         Expr::ReflectMatch(m) => {
-            bound(&m.variant, Space::Type, line);
-            if let Some(b) = &m.binder { bound(b, Space::Value, line) }
+            bound(&m.variant, Space::Type, either(m.line, line));
+            if let Some(b) = &m.binder { bound(b, Space::Value, either(m.binder_line, line)) }
         },
         _ => (),
     }
@@ -186,7 +251,11 @@ fn arms_bind(arms: &Buf<MatchArm>) with Binding {
 }
 
 fn patterns(ps: &Buf<VariantPat>, line: u32) with Binding {
-    for q in ps { values(&q.binders, line) }
+    for q in ps {
+        for x in &q.binders, i in 0usize.. {
+            bound(x, Space::Value, either(nth(q.binders_line, i), line))
+        }
+    }
 }
 
 // The `comptime` binder `x` over `d`: a field's is a type parameter where it binds.

@@ -1,0 +1,879 @@
+// The words of R-Escape, R-Store and R-HandOut: what a value depends on that is gone, what still
+// borrows a scope's own storage where it ends, and what handler code hands out of itself.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Kind};
+use check::cx::{Cx, LocalId, Self_, Source};
+use check::decl::{Lends, Param};
+use check::gain::{Gain};
+use check::nodes::{Node, Origin};
+use check::origin;
+use check::origin::{Act, Callee, InstId, NONE, ValId};
+use check::path::{SELF};
+use check::quote::{Part, quote};
+use check::report::{Told, told};
+use check::row::{Unit_};
+use check::say_fact;
+use check::say_loan::{Who, instance, local, who};
+use check::show;
+use check::types::{DataId, Region, Ty, TyId};
+use check::unowned;
+use check::unowned::{Only};
+use elab::name::{Name};
+use place::{either};
+use print_ty::{kind_name};
+use table::{Span, rows};
+
+fn text(s: Str) -> String with Alloc {
+    String::from_str(s)
+}
+
+// The name of the op whose clause the code is.
+pub fn op_name(cx: &Cx) -> String with Alloc, Panic {
+    // Until its body is judged only the rows know what it is.
+    let is = if cx.here.is is Other { cx.row.of(cx.row.unit()) } else { cx.here.is };
+    if let (Clause(_, n), State(h, _)) = (is, cx.here.self_) {
+        let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(n)];
+        return show::text(cx, c.op)
+    };
+    if let Some(c) = cx.here.clause { if !c.ends { return show::text(cx, c.op) } };
+    text("finally")
+}
+
+fn handler_name(cx: &Cx) -> String with Alloc, Panic {
+    if let State(h, _) = cx.here.self_ {
+        show::text(cx, cx.prog.handler(h).name)
+    } else {
+        text("self")
+    }
+}
+
+// The local that owns region `r`.
+fn owner(cx: &Cx, r: Region) -> Option<LocalId> with Panic {
+    for l in &cx.locals, i in 0u32.. {
+        if l.region == Some(r) && !(cx.ty(l.ty) is Ty::Borrow(_, _)) { return Some(LocalId(i)) }
+    };
+    None
+}
+
+// The instance that serves region `r`.
+fn server(cx: &Cx, r: Region) -> Option<InstId> with Panic {
+    for i in &cx.here.trace.insts, k in 0u32.. {
+        if i.serves == Some(r) { return Some(InstId(k)) }
+    };
+    None
+}
+
+// What owned region `r` last, before act `at` ended it: by then the owner may have another name.
+pub fn last_owner(cx: &Cx, r: Region, at: Option<usize>) -> String with Alloc, Panic {
+    if let Some(at) = at {
+        if let Ends(l, _) | Gone(l, _) = cx.here.trace.rows[at].act { return local(cx, l) };
+        if let Some(l) = owner(cx, r) { return local(cx, moved_on(cx, l, r, at)) }
+    };
+    if let Some(l) = owner(cx, r) { return local(cx, l) };
+    if let Some(i) = server(cx, r) { return instance(cx, i) };
+    show::region(cx, r)
+}
+
+// The last local before act `at` that is homed in region `r`, from its owner `l` on, through the values
+// it was moved into.
+fn moved_on(cx: &Cx, l: LocalId, r: Region, at: usize) -> LocalId with Panic {
+    let t = &cx.here.trace;
+    let into = NONE;
+    for row in &t.rows[..at] {
+        match row.act {
+            Gone(x, v) if x == l => into = v,
+            Joins(v, us) if into != NONE && rows(&t.lists, us).contains(&into) => into = v,
+            Binds(x, v) if into != NONE && v == into => {
+                let Ty::Named(_, home, _) = cx.ty(cx.local_of(x).ty) else { return l };
+                if home != Some(r) { return l };
+                l = x;
+                into = NONE
+            },
+            _ => (),
+        }
+    };
+    l
+}
+
+// Field `f` of the value that drop glue ends.
+pub fn field(cx: &Cx, f: Name) -> String with Alloc, Panic {
+    String::from_fmt(f"self.{show::text(cx, f)}")
+}
+
+// The first local that the closure made at `line`, a task of `by`, captures and depends on: of one that
+// the instance it was handed to hands on, nothing is known but what it holds.
+pub fn captor(cx: &mut Cx, by: Node, line: u32) -> Option<LocalId> with Alloc, Panic {
+    let t = &cx.here.trace;
+    for c in &t.calls {
+        let Callee::Op(i, _) = c.what else { continue };
+        // A closure's own name for one is no other.
+        if t.insts[usize::from(i.0)].from is Source::Closure { continue };
+        let task = rows(&t.lists, c.args).iter().any(
+            |a| *a != NONE && t.val(*a).1 == line && t.is_literal(*a),
+        );
+        if task && by != Node::Tasks(i) { return None }
+    };
+    for k in 0..cx.here.trace.rows.len() {
+        let l = match cx.here.trace.rows[k].act {
+            Takes(v, t) if t.capture && cx.here.trace.val(v).1 == line => t.place.root,
+            Joins(v, us) if cx.here.trace.val(v).1 == line => {
+                for l in &moved(cx, us) {
+                    let t = cx.local_of(*l).ty;
+                    if cx.borrows(t) { return Some(*l) }
+                };
+                continue
+            },
+            _ => continue,
+        };
+        if !origin::is_local(l) || l == SELF || cx.here.fields.iter().any(|f| f.1 == l) {
+            continue
+        };
+        // Of what is `copy` it has its own.
+        let t = cx.local_of(l).ty;
+        if !cx.is_copy(t) || cx.borrows(t) { return Some(l) }
+    };
+    None
+}
+
+// The locals that `us`, which were moved into a closure, are of.
+fn moved(cx: &Cx, us: Span<ValId>) -> Buf<LocalId> with Alloc, Panic {
+    let t = &cx.here.trace;
+    let us = rows(&t.lists, us);
+    let out: Buf<LocalId> = Buf::new();
+    for r in &t.rows {
+        let (v, l) = match r.act {
+            Reads(v, p) if p.steps.len == 0 => (v, p.root),
+            Gone(l, v) => (v, l),
+            _ => continue,
+        };
+        if us.contains(&v) && origin::is_local(l) { out.push(l) }
+    };
+    out
+}
+
+fn held(cx: &Cx, by: Option<LocalId>) -> String with Alloc, Panic {
+    let l = by ?? return text("`<held task>`");
+    String::from_fmt(f"`<held task capturing {local(cx, l)}>`")
+}
+
+// What node `n` is called.
+fn node(cx: &Cx, n: Node) -> String with Alloc, Panic {
+    match n {
+        Local(l) => local(cx, l),
+        Behind(l) => String::from_fmt(f"*{local(cx, l)}"),
+        Inst(i) => instance(cx, i),
+        State(i) => String::from_fmt(f"{instance(cx, i)}.state"),
+        Region(r) => last_owner(cx, r, None),
+        Tasks(_) => text("<held task>"),
+        Was(l) => local(cx, l),
+        Copies(v) => String::from_fmt(f"{quote(Part::Here, cx.here.trace.val(v).1)}"),
+        Lends(at) => String::from_fmt(f"{quote(Part::Call, at)}"),
+        Frame => String::from_fmt(f"{op_name(cx)}(..)"),
+        Own => text("self"),
+        Val(_) | Fields | Answer => text("*self"),
+    }
+}
+
+fn over(x: &String) -> String with Alloc {
+    String::from_fmt(f"`{x}`, which has been moved or destroyed")
+}
+
+// Why a use fails of what `o` borrows; `anew`: a local that has another value by now.
+fn lost(cx: &Cx, o: Origin, anew: Bool) -> String with Alloc, Panic {
+    match o.node {
+        Region(r) => {
+            if owner(cx, r) is None {
+                if let Some(i) = server(cx, r) {
+                    return lost(cx, Origin { node: Inst(i), ..o }, anew)
+                }
+            };
+            over(&last_owner(cx, r, o.ended))
+        },
+        Inst(i) => String::from_fmt(
+            f"the handler instance `{instance(cx, i)}`, whose `with` has ended",
+        ),
+        State(i) => String::from_fmt(
+            f"the state of handler instance `{instance(cx, i)}`, whose `with` has ended",
+        ),
+        Frame => String::from_fmt(
+            f"the frame of the perform site of `{op_name(cx)}`, which is gone once the body is resumed, cancelled or unwound, or handed to the device or another worker with its continuation",
+        ),
+        n => if anew {
+            String::from_fmt(
+                f"an earlier value of `{node(cx, n)}`, which has been moved or destroyed",
+            )
+        } else {
+            over(&node(cx, n))
+        },
+    }
+}
+
+// A field read at `at` lies in region `r`, whose owner went in act `by`.
+pub fn field_lost(cx: &Cx, r: Region, by: Option<usize>, at: u32) -> Told with Alloc, Panic {
+    told(
+        f"`{quote(Part::Whole, at)}` depends on `{last_owner(cx, r, by)}`, which has been moved or destroyed",
+    )
+}
+
+pub fn callee(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
+    told(f"the callee of this call depends on `{local(cx, l)}`, which has been moved or destroyed")
+}
+
+// The bytes that an allocator's region is made of end before it.
+pub fn short_bytes() -> Told with Alloc {
+    told(
+        "`bytes_storage` makes these bytes storage of the allocator's own region, which lives as long as its instance: name bytes that live as long, under a field of `self` (`&mut self.buf`, `&mut *self.buf`)",
+    )
+}
+
+// A clause stores parameter `p` where parameter `to` leads.
+pub fn unkept(cx: &Cx, p: LocalId, to: LocalId) -> Told with Alloc, Panic {
+    let op = op_name(cx);
+    told(
+        f"clause `{op}` may store parameter `{local(cx, p)}` through parameter `{local(cx, to)}`, past the perform: `{op}` does not declare it `keep`",
+    )
+}
+
+// A clause of a trait op whose type shows no borrow answers with one of an argument, or of the `state`.
+pub fn unlent(cx: &Cx, state: Bool) -> Told with Alloc, Panic {
+    let op = op_name(cx);
+    if state {
+        told(
+            f"clause `{op}` may hand out a borrow of `{handler_name(cx)}`'s state, which `{op}`'s signature does not admit: its result holds no borrow of a type the handler's fields hold",
+        ).early()
+    } else {
+        told(
+            f"clause `{op}` may hand out a borrow of an argument, which `{op}`'s signature does not admit",
+        )
+    }
+}
+
+// A task handed to `i` takes along a value of type `t`, which has storage in `r` (check::escape).
+pub fn loose(cx: &Cx, i: InstId, t: TyId, r: Option<Region>) -> Told with Alloc, Panic {
+    let effect = if let Some(e) = cx.here.trace.insts[usize::from(i.0)].of {
+        show::effect(cx, e.effect)
+    } else {
+        instance(cx, i)
+    };
+    let (what, last) = if let Some(r) = r {
+        let r = show::region(cx, r);
+        (String::from_fmt(
+            f"whose storage lies in region `{r}`, which this code binds nowhere",
+        ), String::from_fmt(f"; or hand the task over where `{r}`'s owner is bound"))
+    } else {
+        (String::from_fmt(
+            f"whose `{show::ty(cx, t)}` may hold storage in a region this code cannot name, as its instantiation decides",
+        ), String::new())
+    };
+    told(
+        f"a `held` argument is a task that may run until `{effect}`'s `finally` ends, and it holds a `{show::ty(cx, t)}`, {what}: that storage may end first, and code beside the task may write it unseen. {beside(cx, i, &effect)}{last}",
+    )
+}
+
+// What to write instead, where the capability of `i`, of `effect`, runs a task past the end of what that
+// holds: a clause can write none of the ways a function can.
+fn beside(cx: &Cx, i: InstId, effect: &String) -> String with Alloc, Panic {
+    if cx.here.clause.is_some_and(|c| !c.ends) {
+        return text(
+            "A clause can neither install a scope nor name that storage to a bound: hand the task over from the handler's `finally`, inside a scope over the executor",
+        )
+    };
+    let c = instance(cx, i);
+    let lend = String::from_fmt(
+        f"capture a borrow the caller lends instead (a parameter of type `&…`), which `{c}`'s bound can name `inside(…)`",
+    );
+    if effect.as_bytes() != b"Tasks" { return lend };
+    String::from_fmt(
+        f"Fork it into a scope this code installs over `{c}`, whose `with` ends first (`with sc = Scope[{c}]({c}.open()) {{ sc.fork(…) }}`); or {lend}",
+    )
+}
+
+// How a value is used that depends on what is gone.
+pub enum Use: forget copy {
+    By(Who),
+    // The release of the local, where its scope ends there.
+    Release(LocalId, u32),
+    // The same where an abort there passes its scope's end.
+    Unwinds(LocalId, u32),
+    // The code that a path leaving the `with` of the instance there runs, or an abort where that is `None`.
+    Exit(InstId, Option<u32>),
+    // A task, handed over there, that captures the local.
+    Tasks(Option<LocalId>, u32),
+    // The guard of what may abort there uses the local.
+    Guard(LocalId, u32),
+}
+
+pub fn gone(cx: &Cx, u: Use, o: Origin, anew: Bool) -> Told with Alloc, Panic {
+    if let (By(Local(l)) | Release(l, _), Frame, Some(c)) = (u, o.node, cx.here.clause) {
+        // An owner was handed over with what backs it, which is gone with the body.
+        let handed = !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) | Ty::Fn(_));
+        if handed && c.kind is Kind::Raise {
+            let l = local(cx, l);
+            return told(f"`{l}` depends on `*{l}`, which has been moved or destroyed")
+        }
+    };
+    let o = if let By(Local(l)) = u {
+        Origin { node: called(cx, cx.local_of(l).ty, o.node), ..o }
+    } else {
+        o
+    };
+    let what = lost(cx, o, anew);
+    match u {
+        By(w) => told(f"{who(cx, w)} depends on {what}"),
+        Release(l, at) => {
+            let x = local(cx, l);
+            told(f"`{x}` depends on {what}").note(
+                at,
+                f"`{x}` is released here, through its backing: declare `{x}` in a block of its own, inside the one that holds what its contents borrow",
+            )
+        },
+        Unwinds(l, at) => {
+            let x = local(cx, l);
+            told(
+                f"`{quote(Part::Edge, at)}` may abort past the end of `{x}`'s scope, whose release gives its region back through its backing, and `{x}` depends on {what}",
+            )
+        },
+        Exit(i, at) => {
+            let h = if let Installed(h) = cx.here.trace.insts[usize::from(i.0)].from {
+                show::text(cx, cx.prog.handler(h).name)
+            } else {
+                instance(cx, i)
+            };
+            let by = match at {
+                Some(at) => String::from_fmt(f"`{quote(Part::Edge, at)}`"),
+                None => text("an abort"),
+            };
+            told(
+                f"the exit of the `with` of `{h}`, which {by} runs, depends on {what}: let the `with` answer what to do next, and do it after the `with`",
+            )
+        },
+        Tasks(by, at) => told(f"{held(cx, by)} depends on {what}").note(
+            at,
+            f"held from here until the `with` that runs it ends",
+        ),
+        Guard(l, at) => told(
+            f"`{quote(Part::Edge, at)}` may abort through a guard that uses `{local(cx, l)}`, which then depends on {what}",
+        ),
+    }
+}
+
+// A path ends for good while the task that `u` says may still run, and what `o` borrows is gone.
+pub fn runs_on(cx: &Cx, u: Use, o: Origin, anew: Bool) -> Told with Alloc, Panic {
+    let (by, at) = if let Tasks(by, at) = u { (by, at) } else { (None, 0) };
+    told(
+        f"where this path leaves, {held(cx, by)} may still run on another thread until its `with` ends, and it depends on {lost(cx, o, anew)}",
+    ).note(at, f"held from here until the `with` that runs it ends")
+}
+
+// `l` names the region of an owner that ends at `end`, and is used after.
+pub fn outlives(cx: &Cx, l: LocalId, r: Region) -> Told with Alloc, Panic {
+    told(
+        f"`{local(cx, l)}: {show::ty(cx, cx.local_of(l).ty)}` outlives region `{show::region(cx, r)}`, which ends here",
+    )
+}
+
+// `n`, borrowed by a value of type `t`: a closure depends on the instances it runs clauses of, not on
+// what those hold.
+fn called(cx: &Cx, t: TyId, n: Node) -> Node with Panic {
+    match (cx.ty(t), n) {
+        (Fn(_), State(i)) => Node::Inst(i),
+        _ => n,
+    }
+}
+
+// The field `f.0`, of type `f.1`, of `d` ends after `owner`, whose region it lies in.
+pub fn late(cx: &Cx, d: DataId, f: (Name, TyId), owner: &String) -> Told with Alloc, Panic {
+    told(
+        f"`{show::text(cx, f.0)}: {show::ty(cx, f.1)}`, destroyed after `{show::text(cx, cx.prog.data(d).name)}`'s glue body in declaration order, depends on `{owner}`, which has been moved or destroyed",
+    )
+}
+
+// `l`, used as the owner of its region, is gone.
+pub fn ownerless(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
+    told(f"`{local(cx, l)}` no longer owns its region: it was destroyed or moved")
+}
+
+// What of a scope that ended is still held: `by` borrows `of`.
+pub struct Left: forget copy {
+    pub by: Node,
+    pub of: Node,
+    // Where `by` got it.
+    pub line: u32,
+    // What the task that `by` is captures.
+    pub task: Option<LocalId>,
+    // Where the task was handed over, where that is not `line`.
+    pub got: u32 = 0,
+    // What alone may borrow of what `by` leads to.
+    pub only: Option<Only> = None,
+}
+
+// The scope that act `at` ends, as the text says it; `None`: those that an abort leaves.
+fn scope(cx: &Cx, at: Option<usize>) -> Str with Panic {
+    let at = at ?? return "the scopes this abort unwinds";
+    let rs = &cx.here.trace.rows;
+    if rs[at].act is Act::Turns(_, _) { return "this loop iteration" };
+    let Leaves(ls, _) = rs[at].act else { return "the lock" };
+    let ended = rows(&cx.here.trace.ended, ls);
+    if ends_unit(cx, Some(at)) { return "this block" };
+    if ended.iter().any(|&l| !origin::is_local(l)) { return "this `with`" };
+    // Its index is the last to end in a branch.
+    if cx.here.trace.pars.iter().any(|p| p.1 == at + 1) { return "this `par` branch" };
+    if ended.iter().any(|&l| cx.local_of(l).arm) { "this `match` arm" } else { "this block" }
+}
+
+// Whether act `at` ends the unit: its parameters end nowhere else.
+fn ends_unit(cx: &Cx, at: Option<usize>) -> Bool with Panic {
+    let at = at ?? return false;
+    let Leaves(ls, _) = cx.here.trace.rows[at].act else { return false };
+    rows(&cx.here.trace.ended, ls).iter().any(|l| is_bound(cx, *l))
+}
+
+// Whether `l` is a parameter of the unit.
+fn is_bound(cx: &Cx, l: LocalId) -> Bool with Panic {
+    origin::is_local(l) && cx.here.trace.params.contains(&l) && cx.local_of(l).depth == 0
+}
+
+// Whether what holds a borrow of the state of `of` since `line` got it through other code: an op of
+// another instance, or a function given `of` that stored it, and does not answer it.
+fn is_lent_on(cx: &Cx, of: InstId, line: u32) -> Bool with Panic {
+    let t = &cx.here.trace;
+    // What is stored there was answered before.
+    let stored = NONE;
+    for r in &t.rows { if let Stores(_, v, _) = r.act { if r.line == line { stored = v } } };
+    t.rows.iter().any(|r| {
+        let Calls(k) = r.act else { return false };
+        let c = t.calls[usize::from(k)];
+        if r.line != line && (stored == NONE || c.out != stored) { return false };
+        match c.what {
+            Callee::Op(i, _) => i != of,
+            Callee::Fn(_) => rows(&t.deps, c.caps).contains(&of)
+                && (c.out == NONE || !t.borrows(c.out)),
+            _ => false,
+        }
+    })
+}
+
+// Whether `n` is a region owner.
+fn is_backed(cx: &Cx, n: Node) -> Bool with Panic {
+    let t = match n {
+        Local(l) => cx.local_of(l).ty,
+        Val(v) => cx.here.trace.val(v).0,
+        _ => return false,
+    };
+    cx.ty(t) is Ty::Owner(_, _, _)
+}
+
+// `x` of `all`, whose scope ends by act `at` at `end`: those that hold the same of one place are told
+// of together.
+pub fn left(cx: &Cx, x: Left, all: &[Left], at: Option<usize>, end: u32) -> Told with Alloc, Panic {
+    if x.by is Node::Own { return unconfined() };
+    let what = scope(cx, at);
+    let of = node(cx, x.of);
+    let end = match x.of {
+        // An instance is told where its `with` starts.
+        Inst(i) | State(i) => cx.here.trace.insts[usize::from(i.0)].at,
+        // An exit leaves the scope of a local, which ends where it does on any path.
+        Local(l) | Behind(l) if at.is_some() => either(cx.local_of(l).end, end),
+        _ => end,
+    };
+    // An owner is backed by the capability itself, whose state an op of another lends as well.
+    if let State(i) = x.of {
+        if is_backed(cx, x.by) || is_lent_on(cx, i, x.line) {
+            return left(cx, Left { of: Inst(i), ..x }, &[Left { of: Inst(i), ..x }], at, end)
+        }
+    };
+    let region = match x.of {
+        Region(r) => Some(r),
+        Local(l) => cx.local_of(l).region,
+        _ => None,
+    };
+    if let Some(r) = region {
+        let name = show::region(cx, r);
+        if let (Val(v), Region(_)) = (x.by, x.of) {
+            let t = cx.here.trace.val(v).0;
+            return mentions(cx, t, name, what, end)
+        };
+        // What lies in a region is its owner's to name.
+        let holder = match x.by {
+            Local(l) => Some(l),
+            Region(q) => owner(cx, q),
+            _ => None,
+        };
+        if let Some(l) = holder {
+            let rs: Buf<Region> = Buf::new();
+            cx.types.regions(cx.local_of(l).ty, &mut rs);
+            if rs.contains(&r) { return outlives(cx, l, r) }
+        }
+    };
+    if let Val(v) = x.by {
+        if let Local(l) = x.of {
+            if is_bound(cx, l) && cx.here.clause.is_some() {
+                return handed(cx, Leaving::Value, x.of, false)
+            };
+            if cx.here.trace.params.contains(&l) {
+                let by = if is_bound(cx, l) {
+                    String::from_fmt(f"`{show::text(cx, cx.here.unit)}`")
+                } else {
+                    text("the closure")
+                };
+                return told(
+                    f"the result of {by} borrows parameter `{of}`, which ends with the call",
+                )
+            }
+        };
+        let of = node(cx, called(cx, cx.here.trace.val(v).0, x.of));
+        let t = told(f"the value of {what} borrows `{of}`, which ends with it");
+        return unowned::because(cx, t, x.only).note(end, f"`{of}` ends here").late()
+    };
+    let by: Buf<u32> = Buf::new();
+    for y in all {
+        if y.of != x.of || y.line != x.line { continue };
+        match (x.by, y.by) {
+            (Local(_), Local(l)) | (Behind(_), Behind(l)) => if !by.contains(&l.0) { by.push(l.0) },
+            _ => (),
+        }
+    };
+    by.sort_by(|a, b| a < b);
+    let names: Buf<String> = Buf::new();
+    // What a parameter leads to is told by its name; what lies elsewhere is a place of its own.
+    let param = if let Behind(l) = x.by {
+        cx.local_of(l).depth == 0 || !(at is Some(_))
+    } else {
+        false
+    };
+    let star = if x.by is Node::Behind(_) && !param { "*" } else { "" };
+    for &l in &by { names.push(String::from_fmt(f"`{star}{local(cx, LocalId(l))}`")) };
+    // An abort that ends a parameter leaves the unit.
+    let out = at.is_none() && if let Local(l) = x.of { is_bound(cx, l) } else { false };
+    if param {
+        if out || ends_unit(cx, at) { return leads(cx, of, &names, x.only) };
+        return told(
+            f"what parameter {joined(&names, ", ")} points to holds a borrow of `{of}`, which ends with {what}",
+        ).note(end, f"`{of}` ends here").late()
+    };
+    let last = names.pop() ?? if x.by is Node::Tasks(_) {
+        held(cx, x.task)
+    } else {
+        String::from_fmt(f"`{node(cx, x.by)}`")
+    };
+    let t = if names.is_empty() {
+        unowned::because(
+            cx,
+            told(f"{last} holds a borrow of `{of}`, which ends with {what}"),
+            x.only,
+        )
+    } else {
+        told(f"{joined(&names, ", ")} and {last} hold a borrow of `{of}`, which ends with {what}")
+    };
+    t.note(end, f"`{of}` ends here").late()
+}
+
+fn joined(xs: &Buf<String>, by: Str) -> String with Alloc {
+    let out = String::new();
+    for x in xs, i in 0.. {
+        if i != 0 { out.push_str(by) };
+        out.push_string(x)
+    };
+    out
+}
+
+// `x` of `all`, which an abort that leaves the unit ends at `end`.
+pub fn fled(cx: &Cx, x: Left, all: &[Left], end: u32) -> Told with Alloc, Panic {
+    let names: Buf<String> = Buf::new();
+    for y in all {
+        let Behind(l) = y.by else { continue };
+        if y.of != x.of || y.line != x.line { continue };
+        let n = String::from_fmt(f"`{local(cx, l)}`");
+        if !names.contains(&n) { names.push(n) }
+    };
+    leads(cx, node(cx, x.of), &names, x.only).until(end)
+}
+
+// Parameters `names` lead to storage that has a borrow of `of`, which ends with the unit.
+fn leads(cx: &Cx, of: String, names: &Buf<String>, only: Option<Only>) -> Told with Alloc, Panic {
+    let clause = cx.here.clause.is_some();
+    let (by, to) = if clause {
+        (String::from_fmt(f"clause `{op_name(cx)}`"), "the clause")
+    } else {
+        (String::from_fmt(f"`{show::text(cx, cx.here.unit)}`"), "the call")
+    };
+    let lead = String::from_fmt(
+        f"{by} may store a borrow of `{of}` through parameter {joined(names, ", ")}, into storage that outlives {to}",
+    );
+    if let Some(Boxes(f)) = only {
+        let p = joined(names, ", ");
+        return told(
+            f"{lead}: what {p} points to holds a borrow only in {unowned::holder(cx, f)}, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a borrow of `{of}` may be left there; drop the `+ &` if they capture no borrow, declare `{of}` where it outlives what {p} points to (a parameter, or a local of the caller), or hand on its contents by value",
+        )
+    };
+    unowned::because(cx, told(&lead), only)
+}
+
+// A value of type `t` that names region `r`, whose owner ends with `what` at `end`.
+pub fn mentions(cx: &Cx, t: TyId, r: String, what: Str, end: u32) -> Told with Alloc, Panic {
+    told(f"a value of type `{show::ty(cx, t)}` mentions region `{r}`, which ends with {what}").note(
+        end,
+        f"region `{r}` ends here",
+    ).until(end).late()
+}
+
+// `l`, of a type that names the region of an owner that the path ended, is still owed where it ends.
+pub fn owed(cx: &Cx, l: LocalId, r: Region) -> Told with Alloc, Panic {
+    told(
+        f"`{local(cx, l)}: {show::ty(cx, cx.local_of(l).ty)}` is still owed where this path ends, after the owner of region `{show::region(cx, r)}` ended on it",
+    ).late()
+}
+
+// The glue of `by`; where that is none, some that the code does not see.
+fn glue_of(cx: &Cx, by: &Buf<DataId>) -> String with Alloc, Panic {
+    if by.is_empty() {
+        return text("drop glue this code cannot see (a type parameter's or a `dyn` box's)")
+    };
+    let names: Buf<String> = Buf::new();
+    for &d in by { names.push(String::from_fmt(f"`{show::text(cx, cx.prog.data(d).name)}`")) };
+    String::from_fmt(f"the drop glue of {joined(&names, ", ")}")
+}
+
+// `destroy` at `at` of `l`, which holds a borrow of itself that the glue of `by` sees.
+pub fn itself(cx: &Cx, l: LocalId, by: &Buf<DataId>, at: u32) -> Told with Alloc, Panic {
+    let (x, glue) = (local(cx, l), glue_of(cx, by));
+    told(
+        f"{quote(Part::Here, at)} ends `{x}` and runs {glue} on its value, moved out of `{x}`, but `{x}` may hold a borrow of its own storage, directly or through what it borrows, which that glue could read where `{x}` was: borrow a value declared outside `{x}`, which outlives it, or hold a handle (`Ref`, `Rc`) and read through it in code, not in glue",
+    )
+}
+
+// A task handed to the instance `i`, which ends after this code does, borrows `of`.
+pub fn task(cx: &Cx, i: InstId, of: Node) -> Told with Alloc, Panic {
+    let effect = if let Some(e) = cx.here.trace.insts[usize::from(i.0)].of {
+        show::effect(cx, e.effect)
+    } else {
+        instance(cx, i)
+    };
+    let of = match of {
+        Own => text("*self"),
+        Local(l) => if cx.here.fields.iter().any(|f| f.1 == l) {
+            text("*self")
+        } else if cx.ty(cx.local_of(l).ty) is Ty::Fn(_) && is_bound(cx, l) {
+            if cx.here.clause.is_none() {
+                return told(
+                    f"a `held` argument is a task that may run until `{effect}`'s `finally` ends, and it calls callback `{local(cx, l)}`, whose captures its caller bound and which may end first: install the executor inside what `{local(cx, l)}` captures (`inside({local(cx, l)})` on its bound), or write the code the task runs in its literal",
+                )
+            };
+            node(cx, Node::Frame)
+        } else {
+            local(cx, l)
+        },
+        State(j) => instance(cx, j),
+        n => node(cx, n),
+    };
+    told(
+        f"a `held` argument is a task that may run until `{effect}`'s `finally` ends, and it captures `{of}`, which this code binds, so it ends when this code returns, possibly first: bind it outside this code (where a callback's bound says `inside(captures)`, what the literal captures outlives the `with`) or `move` it into the task",
+    )
+}
+
+// Which value leaves handler code.
+pub enum Leaving: forget copy {
+    // The code's own, or the `abort`'s or the `resume`'s.
+    Value,
+    Abort,
+    Resume,
+}
+
+pub fn leaving(cx: &Cx, w: Leaving) -> String with Alloc, Panic {
+    match w {
+        Abort => return text("the `abort` value, which becomes the `with`'s value,"),
+        Resume => return text("the `resume` value, which the resumed body holds as its op result,"),
+        Value => (),
+    };
+    let c = cx.here.clause.filter(|c| !c.ends) ?? return text(
+        "the value of `finally`, the `with`'s,",
+    );
+    let op = op_name(cx);
+    if c.kind is Kind::Tail | Kind::Fallible {
+        String::from_fmt(f"the value of clause `{op}`, the op result,")
+    } else {
+        String::from_fmt(f"the value of `{kind_name(c.kind)}` clause `{op}`, the `with`'s,")
+    }
+}
+
+// The value reaches `of`, which ends before what it is handed to; `kept`: the state, which it might
+// borrow if no clause wrote it.
+pub fn handed(cx: &Cx, w: Leaving, of: Node, kept: Bool) -> Told with Alloc, Panic {
+    let what = leaving(cx, w);
+    let it = match of {
+        Own => text("borrows the handler's state"),
+        Frame => text("borrows the perform site's frame"),
+        Answer => text("borrows what a `resume` value borrows"),
+        n => String::from_fmt(f"borrows `{node(cx, n)}`"),
+    };
+    let why = if kept {
+        ": no borrow of state a clause may write leaves its clause (R-HandOut clause 8); hand out a copy, or lend inward by taking a callback `f: fn(&T) -> R within names only {}` and returning `f(&self.x)`"
+    } else {
+        ""
+    };
+    told(f"{what} outlives this code, and it {it}, which ends first{why}")
+}
+
+// The value names the region that `l`, the code's own, owns.
+pub fn named(cx: &Cx, w: Leaving, l: LocalId) -> Told with Alloc, Panic {
+    let r = if let Some(r) = cx.local_of(l).region { show::region(cx, r) } else { text("_") };
+    told(
+        f"{leaving(cx, w)} outlives this code, and it names region `{r}`, which `{local(cx, l)}` owns, which ends first",
+    )
+}
+
+// Clause `op` may answer with a borrow of the state, which its declared origins leave out.
+pub fn stateless(cx: &Cx, op: Name) -> Told with Alloc, Panic {
+    lent_state(cx, show::text(cx, op))
+}
+
+fn lent_state(cx: &Cx, op: String) -> Told with Alloc, Panic {
+    told(
+        f"clause `{op}` may hand out a borrow of `{handler_name(cx)}`'s state, which `{op}`'s signature does not admit: add `self` to its result's declared origins",
+    ).early()
+}
+
+// The result may borrow `of`, which the origins its signature declares, `l` of the parameters `ps`, are
+// not; `by`: the value that it is of a clause, whose they are the state's too where `state`.
+pub fn undeclared(
+    cx: &Cx,
+    by: Option<Leaving>,
+    l: Lends,
+    ps: Span<Param>,
+    state: Bool,
+    of: Node,
+) -> Told with Alloc, Panic {
+    if of is Node::Own { return lent_state(cx, op_name(cx)) };
+    let what = match by {
+        Some(Resume) => text("the `resume` value"),
+        Some(_) => String::from_fmt(f"clause `{op_name(cx)}`"),
+        None => String::from_fmt(f"`{show::text(cx, cx.here.unit)}`"),
+    };
+    let names: Buf<String> = Buf::new();
+    if state { names.push(text("self")) };
+    let bits = l.whole | l.inner;
+    for p in rows(&cx.prog.params, ps), i in 0u32.. {
+        let n = show::text(cx, p.name);
+        let of = if i < 64 && bits >> i & 1 != 0 {
+            n
+        } else if let Some((k, f)) = l.of {
+            if k != i { continue };
+            String::from_fmt(f"{n}.{show::text(cx, f)}")
+        } else {
+            continue
+        };
+        names.push(
+            if let Some((lo, hi)) = l.range {
+                String::from_fmt(f"{of}{say_fact::elements(cx, lo, hi)}")
+            } else {
+                of
+            },
+        )
+    };
+    let of = if let State(i) = of { instance(cx, i) } else { node(cx, of) };
+    if names.is_empty() {
+        told(f"the result of {what} declares `&{{}}` (borrows nothing), but it may borrow `{of}`")
+    } else {
+        told(
+            f"the result of {what} declares origin `{{{joined(&names, ", ")}}}`, but it may borrow `{of}`",
+        )
+    }
+}
+
+// Storage that outlives the unit gains a borrow of `of`, which does not.
+pub fn kept(cx: &Cx, g: &Gain, of: Node) -> Told with Alloc, Panic {
+    let it = match of {
+        Own => text("the handler's state"),
+        Frame => text("the perform site's frame"),
+        Answer => text("what a `resume` value borrows"),
+        n => String::from_fmt(f"`{node(cx, n)}`"),
+    };
+    let into = match g.to {
+        State(_) | Inst(_) => text(
+            "what an op of a capability this code was handed lends, which outlives it",
+        ),
+        Answer => text(
+            "what a `resume` value borrows, storage outside the `with` that may outlive it",
+        ),
+        _ => text("`self` or what its fields borrow, which outlive this code"),
+    };
+    told(f"this may store a borrow of {it} into {into}")
+}
+
+// Code called here may store a borrow of `of` in a mutex that an op of a value of type `t` hands out.
+pub fn handed_out(cx: &Cx, of: Node, t: TyId) -> Told with Alloc, Panic {
+    let it = match of {
+        Own => text("the handler's state"),
+        Frame => text("the perform site's frame"),
+        n => String::from_fmt(f"`{node(cx, n)}`"),
+    };
+    told(
+        f"this call may store a borrow of {it} into a `Mutex` that a trait op of the bound of `{show::ty(cx, t)}` hands out, storage that outlives this code",
+    )
+}
+
+pub fn unconfined() -> Told with Alloc {
+    told(f"a borrow is stored outside local storage, where its origin cannot be confined")
+}
+
+// The code called may store one there.
+pub fn unlocked() -> Told with Alloc {
+    told(
+        f"this call may store a borrow into a `Mutex` in an `Rc` or `Arc` cell its arguments reach, past the handle: every copy of the handle reaches it, outside local storage, where its origin cannot be confined",
+    )
+}
+
+// A value that borrows is stored where region `r` is, whose owner this code does not have.
+pub fn unbound(cx: &Cx, r: Region, raw: Bool) -> Told with Alloc, Panic {
+    let r = show::region(cx, r);
+    if raw {
+        return told(
+            f"a borrow stored into raw storage of `{r}`, which no owner in this code holds, would outlive what it borrows",
+        )
+    };
+    told(
+        f"a value that borrows is stored in region `{r}`, whose owner is not bound here, so its origin cannot be confined",
+    )
+}
+
+// A tracked region releases what is stored in it one by one, and the drop glue there sees a borrow of
+// the region's own. `made`: the type of the value that brings it, where `g` makes one there; `by`: whose
+// glue that is.
+pub fn peers(cx: &Cx, g: &Gain, r: Region, made: Option<TyId>, by: &Buf<DataId>) -> Told with
+    Alloc,
+    Panic,
+{
+    let (x, r) = (node(cx, Node::Region(r)), show::region(cx, r));
+    let what = if let Some(t) = made {
+        String::from_fmt(
+            f"`{quote(Part::Callee, g.line)}` stores into tracked region `{r}` a value of type `{show::ty(cx, t)}` holding",
+        )
+    } else {
+        String::from_fmt(f"{quote(Part::Here, g.line)} stores into a value in tracked region `{r}`")
+    };
+    told(
+        f"{what} a borrow of `{r}`'s own storage, which {glue_of(cx, by)} can see: releasing `{x}` destroys its values one by one, so that glue may read a value already destroyed; hold a `Ref` to the value instead and read through it in code, not in glue, or borrow a value that lives outside `{x}`",
+    )
+}
+
+// The callback of a lock answers a `t`, which names the region of the payload's owner.
+pub fn unlocks(cx: &Cx, t: TyId) -> Told with Alloc, Panic {
+    told(
+        f"`with_lock` callback returns `{show::ty(cx, t)}`, which names the payload's region: only the callback reaches it, under the lock",
+    )
+}
+
+pub fn no_closure() -> Told with Alloc {
+    told(
+        f"closures are second-class and cannot be returned; return a boxed closure, `Box<dyn Fn(…) -> …>`",
+    )
+}
+
+// The result of the unit names the region that its parameter `l` owns.
+pub fn owns_result(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
+    let r = if let Some(r) = cx.local_of(l).region { show::region(cx, r) } else { text("_") };
+    told(
+        f"the result of `{show::text(cx, cx.here.unit)}` names region `{r}`, which `{local(cx, l)}` owns and releases when its scope ends",
+    )
+}

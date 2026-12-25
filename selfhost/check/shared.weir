@@ -1,0 +1,80 @@
+// What code may do with a handler's state (docs/core.md R-SharedState): it writes plainly only the
+// fields its handler declares `mut`, and of a `shared` receiver's no borrow is taken, since each is a
+// cell that every clause of the instance may write.
+//
+// Where a field makes the token of its handler one of a thread is check::portable's.
+use ast::{Call, Expr};
+use check::cx::{Cx, Self_, Shared};
+use check::decl::{Param};
+use check::expr::{bare, line_of};
+use check::path;
+use check::path::{SELF, is_inline};
+use check::report::{Report, Rule, told};
+use check::show;
+use check::types::{TyId};
+use elab::name;
+use table::{rows};
+
+// The field of the state that place `e` starts at. What a pool's handle names is the pool's.
+fn field(cx: &mut Cx, e: &Expr) -> Option<Param> with Alloc, Panic {
+    match bare(e) {
+        Expr::Field(b, f) => {
+            let Expr::Var(x) = bare(b) else { return field(cx, b) };
+            if cx.names.of(x.as_bytes()) != name::SELF { return None };
+            let Self_::State(h, _) = cx.here.self_ else { return None };
+            let f = cx.names.of(f.as_bytes());
+            rows(&cx.prog.params, cx.prog.handler(h).fields).iter().find(|p| p.name == f).copied()
+        },
+        Expr::ReflectField(b, _) => field(cx, b),
+        Expr::Deref(b, caps) if caps.is_empty() => field(cx, b),
+        _ => None,
+    }
+}
+
+// The code writes place `e` plainly (clauses 1 and 2).
+pub fn writes(cx: &mut Cx, e: &Expr) with Alloc, Panic, Report {
+    let f = field(cx, e) ?? return;
+    let Self_::State(h, _) = cx.here.self_ else { return };
+    if f.mutable { return };
+    tells(Rule::SharedState, cx.at, || {
+        let h = show::text(cx, cx.prog.handler(h).name);
+        told(
+            f"this writes `self.{show::text(cx, f.name)}`, which `{h}` does not declare `mut`: a handler's clauses and `finally` write only the fields it declares `mut`",
+        ).last()
+    })
+}
+
+// The code takes a borrow of place `e` that may be kept (clause 8).
+pub fn lends(cx: &mut Cx, e: &Expr) with Alloc, Panic, Report {
+    if is_cell(cx, e) { borrowed(cx, e, cx.at) }
+}
+
+// Reports a borrow, at `at`, of `e`, which lies in a cell.
+fn borrowed(cx: &mut Cx, e: &Expr, at: u32) with Alloc, Panic, Report {
+    let f = field(cx, e) ?? return;
+    tells(
+        Rule::SharedState,
+        at,
+        || told(
+            f"this borrows `self.{show::text(cx, f.name)}`, a `mut` field of a `shared` receiver's state, which every clause of the instance may write in place: read it by copy and write it by assignment or `replace`, or declare it without `mut` or the receiver exclusive",
+        ),
+    )
+}
+
+// Built-in call `c` answers a `t`: one that may hold a borrow lends its operands' places.
+pub fn answered(cx: &mut Cx, c: &Call, t: TyId) with Alloc, Panic, Report {
+    if !(cx.here.self_ is Self_::State(_, Shared::Yes)) || !cx.borrows(t) { return };
+    for a in &c.args {
+        let Expr::Borrow(_, p) = bare(a) else { continue };
+        if is_cell(cx, p) { borrowed(cx, p, line_of(cx, a)) }
+    }
+}
+
+// Whether `e` lies in a `mut` field of a `shared` receiver's state, in a clause: past a borrow or a
+// handle it is other storage.
+fn is_cell(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    if !(cx.here.self_ is Self_::State(_, Shared::Yes)) { return false };
+    if !field(cx, e).is_some_and(|f| f.mutable) { return false };
+    let Some(p) = path::of(cx, e) else { return false };
+    p.root == SELF && !p.past && is_inline(rows(&cx.here.trace.steps, p.steps))
+}

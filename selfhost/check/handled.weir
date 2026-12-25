@@ -1,0 +1,1137 @@
+// What the code of a handler does, as each `with` of it is told (docs/core.md R-WithFacts,
+// R-Interface): each clause, all of them at the `with`, and its `finally`.
+//
+// A clause is judged once, so what it does turns on what the bounds of the handler's capabilities
+// leave open, `up not quiet`, and what the body it resumes does on what its clauses let one do,
+// `resume takes {S}`. An edge goes to a place: 0 is past the `with`, the `i`th capability the handler
+// is given is `i`, counted from 1, and its own comes after the last.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{Eq};
+use std::set::{HashSet};
+use std::string::{String, append_fmt, joined};
+use ast::{CapArg, Expr, GroundAtom, HandlerDecl, Kind};
+use ast;
+use check::answer::{Assumed, assumed};
+use check::backings::{Backs};
+use check::barred::{Handed};
+use check::canon::{is_trait, row_of};
+use check::cancelled::{cancels_early};
+use check::carry::{carries};
+use check::cx::{Answer, Cx};
+use check::decl::{CapParam, Clause, EffectAt, Handler, HandlerId, Op, Param, Sort, TParam};
+use check::edge::{Broken, broken};
+use check::expr::{bare};
+use check::frames::{nested_from};
+use check::gets::{handles_of, part};
+use check::limits::{bit, row_of as admitted_by};
+use check::loan::{fields_lend};
+use check::migrate::{Cause, FIELDS, Mover, Sum};
+use check::moves::{Hold};
+use check::nature::{Nature, matters, says};
+use check::parts::{Part, Visit, walk};
+use check::prints::{Prints};
+use check::puts::{Put};
+use check::row::{Atom, By, Did, Follow, Unit_, aborts, charge, may_diverge, own_effect, supplies_of};
+use check::show;
+use check::summary::{Component, Summaries};
+use check::supply::{Need, What};
+use check::types::{CapTy, EffectId, Inst, NO_BOUND, NO_TYS, ParamId, Region, Ty, TyId, UNIT};
+use elab::name;
+use elab::name::{Name};
+use print_ty::{kind_name};
+use table::{Span, rows};
+
+// What the check knows of the program, which its entries are read from.
+pub struct Told {
+    // Of each unit, what the externs it comes to declare.
+    pub atoms: &Buf<Buf<Atom>>,
+    pub f: &Follow,
+    pub needs: &Buf<Buf<Need>>,
+    pub s: &Summaries,
+    pub moves: &Buf<Sum>,
+    pub backs: &Backs,
+    pub prints: &Prints,
+    pub reads: &Buf<(Name, Region)>,
+    pub puts: &HashSet<(Name, Put)>,
+    pub ended: &HashSet<ParamId>,
+    pub hands: &Handed,
+    // The capability parameters that each unit's cleanup may wait on.
+    pub cleans: &Buf<Buf<u32>>,
+}
+
+const OUTER: u32 = 0;
+
+// Why something holds: whatever the handler is given, or by any of some causes, as they are told.
+struct Why {
+    always: Bool = false,
+    by: Buf<String>,
+}
+
+impl Clone for Why = DeriveClone;
+
+impl Why {
+    fn new() -> Why with Alloc {
+        Why { by: Buf::new() }
+    }
+
+    fn of(cause: String) -> Why with Alloc {
+        let w = Why::new();
+        w.by.push(cause);
+        w
+    }
+
+    fn sure() -> Why with Alloc {
+        Why { always: true, by: Buf::new() }
+    }
+
+    fn holds(&self) -> Bool {
+        self.always || !self.by.is_empty()
+    }
+
+    fn join(&mut self, o: &Why) with Alloc {
+        self.always |= o.always;
+        for c in &o.by { if !self.by.contains(c) { self.by.push(c.clone()) } }
+    }
+
+    fn text(&self) -> String with Alloc, Panic {
+        if self.always { return String::from_str("always") };
+        let all = self.by.clone();
+        all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+        String::from_fmt(&joined(&all, " | "))
+    }
+}
+
+fn adds(to: &mut Buf<(u32, Why)>, at: u32, why: &Why) with Alloc {
+    for (i, w) in &mut *to { if *i == at { return w.join(why) } };
+    to.push((at, why.clone()))
+}
+
+fn once<T: owned + Eq + drops {Alloc}>(to: &mut Buf<T>, x: T) with Alloc {
+    if !to.contains(&x) { to.push(x) }
+}
+
+// What some code does.
+struct Does {
+    aborts: Buf<(u32, Why)>,
+    waits: Buf<(u32, Why)>,
+    // Why it moves the task itself, and by which capabilities the task may be resumed elsewhere.
+    moves: Why,
+    elsewhere: Buf<(u32, Why)>,
+    endless: Why,
+    sched: Why,
+    held: Buf<(u32, Why)>,
+    atoms: Buf<String>,
+    reads: Buf<String>,
+    uses: Buf<u32>,
+    enters: Buf<u32>,
+    cleans: Buf<u32>,
+    calls: Buf<String>,
+    hands: Buf<(u32, u32)>,
+}
+
+impl Clone for Does = DeriveClone;
+
+impl Does {
+    fn new() -> Does with Alloc {
+        Does {
+            aborts: Buf::new(),
+            waits: Buf::new(),
+            moves: Why::new(),
+            elsewhere: Buf::new(),
+            endless: Why::new(),
+            sched: Why::new(),
+            held: Buf::new(),
+            atoms: Buf::new(),
+            reads: Buf::new(),
+            uses: Buf::new(),
+            enters: Buf::new(),
+            cleans: Buf::new(),
+            calls: Buf::new(),
+            hands: Buf::new(),
+        }
+    }
+
+    fn join(&mut self, o: &Does) with Alloc {
+        self.edges(o, true);
+        self.endless.join(&o.endless);
+        self.sched.join(&o.sched);
+        for (i, w) in &o.held { adds(&mut self.held, *i, w) };
+        for a in &o.atoms { once(&mut self.atoms, a.clone()) };
+        for r in &o.reads { once(&mut self.reads, r.clone()) };
+        for &u in &o.uses { once(&mut self.uses, u) };
+        for &u in &o.enters { once(&mut self.enters, u) };
+        for &u in &o.cleans { once(&mut self.cleans, u) };
+        for c in &o.calls { once(&mut self.calls, c.clone()) };
+        for &h in &o.hands { once(&mut self.hands, h) }
+    }
+
+    // Takes the edges and the moves of `o`, but for its aborts unless `all`.
+    fn edges(&mut self, o: &Does, all: Bool) with Alloc {
+        if all { for (i, w) in &o.aborts { adds(&mut self.aborts, *i, w) } };
+        for (i, w) in &o.waits { self.waits_on(*i, w) };
+        self.moves.join(&o.moves);
+        for (i, w) in &o.elsewhere { adds(&mut self.elsewhere, *i, w) }
+    }
+
+    // A suspension lets other tasks run, by the same cause.
+    fn waits_on(&mut self, at: u32, why: &Why) with Alloc {
+        adds(&mut self.waits, at, why);
+        self.sched.join(why)
+    }
+}
+
+// The capabilities a handler is given, as its code has them, and what its clauses let a body do.
+struct Of {
+    caps: Buf<CapParam>,
+    needs: Buf<Need>,
+    body: Body,
+}
+
+// What a body may do past its `with` where a clause or the `finally` resumes it.
+struct Body: forget copy {
+    aborts: Bool,
+    suspends: Bool,
+    // Whether it may move the task, and whether the clauses' frames stay on their thread.
+    moves: Bool,
+    pinned: Bool,
+    endless: Bool,
+}
+
+impl Of {
+    fn name(&self, cx: &Cx, at: u32) -> String with Alloc, Panic {
+        if at == OUTER { return String::from_str("outer") };
+        match self.caps[..].get(usize::from(at - 1)) {
+            Some(c) => show::text(cx, c.name),
+            None => String::from_str("self"),
+        }
+    }
+
+    // The kind `op` of the `i`th has once the clauses' needs narrow its bound.
+    fn kind(&self, cx: &Cx, f: &Follow, h: Handler, i: u32, op: Name) -> Option<Kind> with Panic {
+        let k = f.kind_of(cx, h.caps, By::Param(i), op)?;
+        for n in &self.needs {
+            if n.of != i { continue };
+            match n.is {
+                Steady(o) if o == op => k = steady(k),
+                What::Kind(o, to) if o == op => k = to,
+                _ => (),
+            }
+        };
+        Some(k)
+    }
+
+    fn is(&self, cx: &Cx, i: u32, n: Nature) -> Bool with Panic {
+        let t = self.caps[usize::from(i)].ty ?? return true;
+        !matters(cx, t.effect, n)
+            || says(cx, t, false, n)
+            || self.needs.contains(&(Need { of: i, is: What::Is(n) }))
+    }
+
+    // Whether each clause of the `i`th ends.
+    fn ends(&self, cx: &mut Cx, i: u32) -> Bool with Alloc, Panic {
+        let t = self.caps[usize::from(i)].ty ?? return true;
+        let b = cx.types.bound_of(t.bound);
+        if cx.types.attrs.at(b.attrs).iter().any(|a| *a is ast::BoundAttr::Terminates) {
+            return true
+        };
+        let endless = bit(GroundAtom::Diverge);
+        if let Some(r) = b.row { if admitted_by(cx, r).ground & endless == 0 { return true } };
+        for n in &self.needs {
+            if n.of != i { continue };
+            match n.is {
+                What::Terminates => return true,
+                What::Row(l) => if cx.prog.admitted[usize::from(l.0)].ground & endless == 0 {
+                    return true
+                },
+                _ => (),
+            }
+        };
+        false
+    }
+}
+
+// The kind next to `k` that takes no abort.
+pub fn steady(k: Kind) -> Kind {
+    match k {
+        Raise => Kind::Terminal,
+        Fallible => Kind::Tail,
+        Once => Kind::Linear,
+        k => k,
+    }
+}
+
+fn suspends(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
+// Whether a clause of kind `k` answers its `with`, not its op.
+fn runs_past(k: Kind) -> Bool {
+    k is Kind::Raise | Kind::Linear | Kind::Once
+}
+
+// What a handler's code names.
+struct Named {
+    aborts: Bool = false,
+    resumes: Bool = false,
+    cancels: Bool = false,
+    fields: Buf<String>,
+    caps: Buf<String>,
+}
+
+handler Names(mut to: &mut Named) for Visit with Alloc {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(e) = p else { return };
+        let n = &mut *self.to;
+        match e {
+            Expr::Abort(_) => n.aborts = true,
+            Expr::Resume(_, _) => n.resumes = true,
+            Expr::Cancel(_) => n.cancels = true,
+            Expr::Field(b, f) => if let Expr::Var(x) = bare(b) {
+                if x.eq_str("self") { once(&mut n.fields, f.clone()) }
+            },
+            Expr::Destroy(ast::DestroyExpr { caps: Some(cs), .. }) | Expr::Deref(_, cs) => caps(
+                cs,
+                &mut n.caps,
+            ),
+            Expr::New(x) => cap(&x.cap, &mut n.caps),
+            Expr::Dyn(d) => cap(&d.cap, &mut n.caps),
+            Expr::Call(c) => caps(&c.caps, &mut n.caps),
+            Expr::Perform(c) => once(&mut n.caps, c.cap.clone()),
+            Expr::Par(c) => once(&mut n.caps, c.cap.clone()),
+            Expr::With(w) => caps(&w.caps, &mut n.caps),
+            Expr::WithCanon(w) => caps(&w.caps, &mut n.caps),
+            _ => (),
+        }
+    }
+}
+
+fn caps(cs: &[CapArg], to: &mut Buf<String>) with Alloc {
+    for c in cs { cap(c, &mut *to) }
+}
+
+fn cap(c: &CapArg, to: &mut Buf<String>) with Alloc {
+    let CapArg::Name(n, _) = c else { return };
+    once(to, n.clone())
+}
+
+fn named(b: &ast::Block) -> Named with Alloc {
+    let out = Named { fields: Buf::new(), caps: Buf::new() };
+    {
+        with Names(&mut out);
+        walk(Part::Block(b), 0, 0)
+    };
+    out
+}
+
+// The entry's lines for handler `d`, past its bounds and what it does with no capability; `needs`: what
+// its code needs of what it is given.
+pub fn clauses(
+    cx: &mut Cx,
+    d: &HandlerDecl,
+    id: HandlerId,
+    needs: Buf<Need>,
+    by: &Told,
+    out: &mut Buf<u8>,
+) with Alloc {alloc: tail}, Panic {
+    let h = cx.prog.handler(id);
+    let f = by.f;
+    let all = broken(cx);
+    let a = assumed(cx, f, id, &all);
+    let pins = |ends: Bool| f.sticks.contains(&(id, ends));
+    let body = Body {
+        aborts: !a.steady,
+        suspends: !a.still,
+        moves: !pins(false) && !pins(true) && !a.branched,
+        pinned: pins(false),
+        endless: !a.ends,
+    };
+    answers(cx, id, a, out);
+    append_fmt(out, f"resume: {edges(body.aborts, body.suspends)}");
+    if body.moves { out.extend_from_str(" migrates") };
+    if body.pinned { out.extend_from_str(" pinned") };
+    if !body.endless { out.extend_from_str(" terminates") };
+    out.push(b'\n');
+    let of = Of { caps: Buf::from_slice(rows(&cx.prog.caps, h.caps)), needs, body };
+    let s = f.units_of(id);
+    let cs = Buf::from_slice(rows(&cx.prog.clauses, h.clauses));
+    // Each clause's unit, by its place, and the `finally`'s.
+    let units: Buf<usize> = Buf::new();
+    units.resize(cs.len(), usize::MAX);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) {
+        if let Unit_::Clause(_, k) = f.units[v].is { units[usize::from(k)] = v }
+    };
+    let own: Buf<Does> = Buf::new();
+    let says: Buf<Named> = Buf::new();
+    for c in &d.clauses, i in 0.. {
+        let n = named(&c.body);
+        let does = done(cx, by, &of, h, units[i]);
+        let last = of.caps.len().wrap::<u32>() + 1;
+        if n.aborts && c.kind is Kind::Fallible { adds(&mut does.aborts, last, &Why::sure()) };
+        if (n.resumes || n.cancels) && !suspends(c.kind) { does.sched.always = true };
+        let t = told(cx, &of, &does);
+        if !t.is_empty() { append_fmt(out, f"clause {c.op}: {t}\n") };
+        own.push(does);
+        says.push(n)
+    };
+    results(cx, id, &cs, out);
+    held(cx, by, &of, &cs, &units, out);
+    let puts: Buf<Put> = Buf::new();
+    for c in &d.clauses {
+        let unit = part(cx, h.name, c.op.as_bytes());
+        written(by, unit, &mut puts)
+    };
+    outer(cx, h.tparams, Span::none(), &mut puts);
+    if !puts.is_empty() { append_fmt(out, f"clauses write regions {places(cx, &puts)}\n") };
+    let driven = driven(&of, &own, "resume not pinned");
+    let there = Does::new();
+    let (resumes, frees) = (false, true);
+    for c in &d.clauses, n in &says, o in &own, v in &units {
+        let at = o.clone();
+        if n.resumes { resumes = true };
+        if (n.resumes || n.cancels) && !(runs_past(c.kind) && n.resumes) {
+            at.edges(&driven, n.resumes);
+            at.endless.join(&driven.endless)
+        };
+        if !runs_past(c.kind) && !n.resumes { at.aborts.clear() };
+        there.join(&at);
+        frees &= !is_broken(f, *v, &all)
+    };
+    let t = told(cx, &of, &there);
+    if !t.is_empty() { append_fmt(out, f"clauses: {t}\n") };
+    if resumes { append_fmt(out, f"clauses resume admitting {edges(frees, true)}\n") };
+    if cx.answered.iter().any(|a| a.0 == id && a.1) {
+        out.extend_from_str("with value borrows what the fields borrow\n")
+    };
+    let v = f.finally_of(id);
+    if let (Some(b), Some(v)) = (&d.finally, v) { ended(cx, by, &of, h, b, &own, v, out) };
+    nested(cx, id, &of, &driven, out);
+    carried(cx, by, &of, &units, v, out);
+    if cancels_early(cx, h, d) {
+        out.extend_from_str(
+            "a clause cancels outside its tail position, with no `Alloc` for a nested frame\n",
+        )
+    };
+    if let Some(b) = &d.finally {
+        let Named { fields, caps, .. } = named(b);
+        listed("finally reads fields ", fields, out);
+        let own = d.finally_cap.as_ref();
+        caps.retain(|c| d.caps.iter().any(|p| p.name == *c) || own.is_some_and(|o| *o == *c));
+        listed("finally names ", caps, out)
+    };
+    backed(cx, f, h, "clauses enter the backing of ", &units, out);
+    if let Some(v) = v { backed(cx, f, h, "finally enters the backing of ", &[v], out) };
+    let all = units.clone();
+    if let Some(v) = v { all.push(v) };
+    let why = Why::new();
+    for &v in &all {
+        moved(cx, by, &of, v, |m, q| q == FIELDS && !(m is Mover::Callback(_)), &mut why)
+    };
+    for &v in &all {
+        if v == usize::MAX { continue };
+        if by.moves[v].is_lent(Hold::Fields) { why.always = true };
+        // A branch of a `par` is on a thread of its own.
+        if f.acts(v).iter().any(|a| a.did is Did::Reaches) { why.always = true }
+    };
+    if why.holds() {
+        append_fmt(out, f"holds what its fields borrow across a migration: {why.text()}\n")
+    }
+}
+
+fn edges(a: Bool, s: Bool) -> Str {
+    match (a, s) {
+        (true, true) => "{A, S}",
+        (true, false) => "{A}",
+        (false, true) => "{S}",
+        _ => "{}",
+    }
+}
+
+// The line of what a `with` of `id` answers, of which its code assumes `a`.
+fn answers(cx: &mut Cx, id: HandlerId, a: Assumed, out: &mut Buf<u8>) with Alloc, Panic {
+    if let Answer::Fixed(t, _) = cx.answers[usize::from(id.0)] {
+        return append_fmt(out, f"answer: {show::ty(cx, t)}\n")
+    };
+    let kept = a.copied || a.forgotten;
+    out.extend_from_str("answer: R ");
+    out.extend_from_str(if kept { "forget" } else if a.destroyed { "destruct" } else { "linear" });
+    if a.copied { out.extend_from_str(" copy") };
+    if cx.goes.contains(&id) { out.extend_from_str(" portable") };
+    if a.copied || a.destroyed { out.extend_from_str(" quiet") };
+    out.push(b'\n')
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a unit does.
+
+// What unit `v`, of handler `h`, does itself: a body it resumes aside.
+fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Alloc, Panic {
+    let out = Does::new();
+    if v == usize::MAX { return out };
+    let f = by.f;
+    if f.diverges_at(v) { out.endless.always = true };
+    let none: Buf<HandlerId> = Buf::new();
+    let acts = f.placed(v);
+    for &(_, a) in &acts, i in 0.. {
+        match a.did {
+            // An owner asks for storage as it is filled, and gives it back.
+            Did::Uses(b, _) if acts[..].get(i + 1).is_some_and(|x| x.1.did is Did::Owns(_)) => {
+                if let Some(e) = cx.effect_named(name::FREE) {
+                    touches(cx, of, b, e, true, &mut out)
+                }
+            },
+            Did::Perform(b, op, _) | Did::Uses(b, op) => {
+                if let Some(e) = own_effect(cx, h.caps, b, op) {
+                    touches(cx, of, b, e, true, &mut out)
+                }
+            },
+            Did::Takes(b) => if let Some(e) = f.effect_by(cx, v, b) {
+                // The threads of a `par` are the root's, whichever handler serves it.
+                let enters = cx.prog.effect(e).name != name::THREADS;
+                touches(cx, of, b, e, enters, &mut out)
+            },
+            Did::Call(g, caps) => {
+                let ps = cx.prog.fun(g).caps;
+                given(cx, of, ps, Buf::from_slice(supplies_of(cx, caps)), &mut out)
+            },
+            Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) => {
+                for &b in &Buf::from_slice(supplies_of(cx, caps)) {
+                    if let Some(e) = f.effect_by(cx, v, b) { touches(cx, of, b, e, true, &mut out) }
+                }
+            },
+            Did::Ends(_, _) => for (w, caps) in &f.supplied(cx, a) {
+                given(cx, of, f.caps_of(cx, *w), caps.clone(), &mut out)
+            },
+            Did::Frees(b) => if let Some(e) = f.effect_by(cx, v, b) {
+                touches(cx, of, b, e, true, &mut out)
+            },
+            Did::Install(g, _, caps) => {
+                for &b in supplies_of(cx, caps) {
+                    let e = f.effect_by(cx, v, b) ?? continue;
+                    once(&mut out.atoms, show::effect(cx, e))
+                };
+                for (w, caps) in &f.supplied(cx, a) {
+                    for r in f.reach_of(*w) {
+                        let i = r.of ?? continue;
+                        let b = caps[..].get(usize::from(i)).copied() ?? continue;
+                        let e = own_effect(
+                            cx,
+                            cx.prog.handler(g).caps,
+                            By::Param(i),
+                            r.op,
+                        ) ?? continue;
+                        touches(cx, of, b, e, true, &mut out)
+                    };
+                    for &m in f.atoms_at(*w) { once(&mut out.atoms, atom(cx, m)) };
+                    if f.diverges_at(*w) { once(&mut out.atoms, String::from_str("diverge")) }
+                }
+            },
+            Did::Canon(e, caps) => {
+                for &b in &Buf::from_slice(supplies_of(cx, caps)) {
+                    let e = f.effect_by(cx, v, b) ?? continue;
+                    once(&mut out.atoms, show::effect(cx, e));
+                    touches(cx, of, b, e, true, &mut out)
+                };
+                if may_diverge(cx, e) { once(&mut out.atoms, String::from_str("diverge")) }
+            },
+            Did::Callback(l) => {
+                let l = f.param_of(cx, v, l.0) ?? continue;
+                once(&mut out.calls, show::text(cx, l.name))
+            },
+            _ => (),
+        };
+        for &(b, op) in &f.entered(cx, v, a) {
+            let By::Param(i) = b else { continue };
+            if f.kind_of(cx, h.caps, b, op).is_some_and(|k| suspends(k)) {
+                out.waits_on(i + 1, &Why::sure())
+            }
+        };
+        if let Did::Call(_, caps) | Did::Unboxes(caps, _) | Did::Canon(_, caps) = a.did {
+            for &b in supplies_of(cx, caps) {
+                let By::Param(i) = b else { continue };
+                if f.waits(cx, v, b) { out.waits_on(i + 1, &Why::sure()) }
+            }
+        };
+        if !(a.did is Did::Install(_, _, _)) {
+            for &m in &f.atoms_of(cx, a, Some(&none)) {
+                once(&mut out.atoms, String::from_fmt(f"{atom(cx, m)} of outer"))
+            }
+        };
+        for &e in &f.entries(cx, a) {
+            if !e.held || !e.seen || !f.carries(cx, v, e.on, false).is_charged() { continue };
+            let e = charge(cx, e.role) ?? continue;
+            once(&mut out.atoms, String::from_fmt(f"{show::effect(cx, e)} of outer"))
+        }
+    };
+    let s = &by.s.units[v];
+    for &(i, op) in &s.aborts {
+        let k = of.kind(cx, f, h, i, op) ?? continue;
+        if !aborts(k) { continue };
+        let c = String::from_fmt(
+            f"{of.name(cx, i + 1)}.{show::text(cx, op)} wider than {kind_name(steady(k))}",
+        );
+        adds(&mut out.aborts, i + 1, &Why::of(c))
+    };
+    out.sched.join(&caused(cx, of, &s.sched));
+    for (i, w) in &s.held { adds(&mut out.held, *i + 1, &caused(cx, of, w)) };
+    out.held.retain(|w| w.1.holds());
+    for &m in &by.moves[v].movers {
+        let Mover::Param(i) = m else { continue };
+        if of.is(cx, i, Nature::Stays) { continue };
+        let c = String::from_fmt(f"{of.name(cx, i + 1)} resumes elsewhere");
+        adds(&mut out.elsewhere, i + 1, &Why::of(c))
+    };
+    let unit = noted(cx, f, v);
+    for &(n, r) in by.reads { if n == unit { once(&mut out.reads, show::region(cx, r)) } };
+    for &i in &by.cleans[v] { once(&mut out.cleans, i + 1) };
+    for &(x, c) in &by.hands.pairs(v) { once(&mut out.hands, (x + 1, c + 1)) };
+    out
+}
+
+// The name by which what unit `v`, of a handler, reads and writes is noted.
+fn noted(cx: &mut Cx, f: &Follow, v: usize) -> Name with Alloc, Panic {
+    match f.units[v].is {
+        Clause(h, k) => {
+            let h = cx.prog.handler(h);
+            let op = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].op;
+            let op = Buf::from_slice(cx.names.text(op));
+            part(cx, h.name, &op)
+        },
+        Finally(h) => part(cx, cx.prog.handler(h).name, b"finally"),
+        _ => name::NONE,
+    }
+}
+
+// The code gives its capabilities `caps` to other code, for its parameters `ps`.
+fn given(cx: &mut Cx, of: &Of, ps: Span<CapParam>, caps: Buf<By>, out: &mut Does) with
+    Alloc,
+    Panic,
+{
+    for i in 0..ps.count() {
+        let t = rows(&cx.prog.caps, ps)[i].ty ?? continue;
+        let b = caps[..].get(i).copied() ?? continue;
+        touches(cx, of, b, t.effect, true, &mut *out)
+    }
+}
+
+// The code uses `b` as a capability of `e`; `enters`: a clause of it may run.
+fn touches(cx: &mut Cx, of: &Of, b: By, e: EffectId, enters: Bool, out: &mut Does) with
+    Alloc,
+    Panic,
+{
+    let By::Param(i) = b else { return };
+    let t = of.caps[usize::from(i)].ty ?? return;
+    let what = if t.effect == e {
+        show::cap(cx, EffectAt { effect: e, args: t.args }, None)
+    } else {
+        show::effect(cx, e)
+    };
+    let c = of.name(cx, i + 1);
+    once(&mut out.atoms, String::from_fmt(f"{what} of {c}"));
+    once(&mut out.uses, i + 1);
+    if !enters { return };
+    once(&mut out.enters, i + 1);
+    if !of.ends(cx, i) { out.endless.join(&Why::of(String::from_fmt(f"{c} not terminates"))) };
+    if of.is(cx, i, Nature::Quiet) { return };
+    let why = Why::of(String::from_fmt(f"{c} not quiet"));
+    out.sched.join(&why);
+    adds(&mut out.held, i + 1, &why)
+}
+
+fn atom(cx: &Cx, m: Atom) -> String with Alloc, Panic {
+    match m {
+        Effect(e) => show::effect(cx, e),
+        Ground(g) => String::from_str(match g {
+            Heap => "heap",
+            Block => "block",
+            Io => "io",
+            Halt => "halt",
+            Thread => "thread",
+            Diverge => "diverge",
+            Foreign => "foreign",
+        }),
+    }
+}
+
+// The causes of `w` that the bounds leave open.
+fn caused(cx: &Cx, of: &Of, w: &check::summary::Fact) -> Why with Alloc, Panic {
+    let out = Why { always: w.always, by: Buf::new() };
+    for c in &w.by {
+        let n = of.name(cx, c.of + 1);
+        let c = match c.by {
+            Component::Quiet if of.is(cx, c.of, Nature::Quiet) => continue,
+            Component::Shared if of.is(cx, c.of, Nature::Shared) => continue,
+            Component::Quiet => String::from_fmt(f"{n} not quiet"),
+            Component::Shared => String::from_fmt(f"{n} not shared"),
+            Component::Said(at, len) => {
+                n.push_utf8_lossy(rows(&cx.prog.texts, Span { at, len }));
+                n
+            },
+        };
+        out.by.push(c)
+    };
+    out
+}
+
+// What a body that is resumed, or cancelled, does where that is: past the `with`, what its clauses let
+// it, and there what they do as it performs again. `stays`: what is told of its moves.
+fn driven(of: &Of, own: &Buf<Does>, stays: Str) -> Does with Alloc, Panic {
+    let out = Does::new();
+    let says = |s: Str| Why::of(String::from_str(s));
+    if of.body.endless { out.endless.join(&says("resume diverges")) };
+    if of.body.aborts { adds(&mut out.aborts, OUTER, &says("resume takes {A}")) };
+    if of.body.suspends { out.waits_on(OUTER, &says("resume takes {S}")) };
+    let last = of.caps.len().wrap::<u32>() + 1;
+    for o in own {
+        for (i, w) in &o.aborts { if *i != last { adds(&mut out.aborts, *i, w) } };
+        out.edges(o, false)
+    };
+    if of.body.moves { out.moves.join(&says(stays)) };
+    out
+}
+
+// Whether an abort of a body that unit `v` resumes would break a rule there.
+fn is_broken(f: &Follow, v: usize, all: &Buf<Broken>) -> Bool with Alloc, Panic {
+    if v == usize::MAX { return false };
+    f.placed(v).iter().any(|&(i, a)| {
+        a.did is Did::Resumes(_) && all.iter().any(|b| b.meets.is_none() && b.from <= i < b.to)
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lines.
+
+// `d` in one line, `; ` between its parts.
+fn told(cx: &Cx, of: &Of, d: &Does) -> String with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    let at = |i: u32| of.name(cx, i);
+    for (i, w) in &sorted(&d.aborts) {
+        out.push(String::from_fmt(f"abort to {at(*i)}: {w.text()}"))
+    };
+    for (i, w) in &sorted(&d.waits) {
+        out.push(String::from_fmt(f"suspend to {at(*i)}: {w.text()}"))
+    };
+    if d.moves.holds() { out.push(String::from_fmt(f"migrates: {d.moves.text()}")) };
+    for (i, w) in &sorted(&d.elsewhere) {
+        out.push(String::from_fmt(f"{at(*i)} resumes elsewhere: {w.text()}"))
+    };
+    if d.endless.holds() { out.push(String::from_fmt(f"may diverge: {d.endless.text()}")) };
+    if d.sched.holds() { out.push(String::from_fmt(f"scheduling point: {d.sched.text()}")) };
+    for (i, w) in &sorted(&d.held) {
+        out.push(String::from_fmt(f"holds the loan of {at(*i)} at a scheduling point: {w.text()}"))
+    };
+    if !d.atoms.is_empty() { out.push(String::from_fmt(f"row {{{ordered(&d.atoms)}}}")) };
+    if !d.reads.is_empty() { out.push(String::from_fmt(f"reads regions {ordered(&d.reads)}")) };
+    let names = |us: &Buf<u32>| -> String {
+        let us = us.clone();
+        us.sort();
+        let ns: Buf<String> = Buf::new();
+        for &u in &us { ns.push(at(u)) };
+        String::from_fmt(&joined(&ns, ", "))
+    };
+    if !d.uses.is_empty() { out.push(String::from_fmt(f"uses {names(&d.uses)}")) };
+    if !d.enters.is_empty() { out.push(String::from_fmt(f"enters {names(&d.enters)}")) };
+    if !d.cleans.is_empty() {
+        out.push(String::from_fmt(f"cleanup suspends on {names(&d.cleans)}"))
+    };
+    if !d.calls.is_empty() { out.push(String::from_fmt(f"calls {ordered(&d.calls)}")) };
+    let hands = d.hands.clone();
+    hands.sort();
+    for &(x, c) in &hands {
+        out.push(String::from_fmt(f"hands a closure entering {at(x)} to {at(c)}"))
+    };
+    String::from_fmt(&joined(&out, "; "))
+}
+
+fn sorted(ws: &Buf<(u32, Why)>) -> Buf<(u32, Why)> with Alloc, Panic {
+    let out = ws.clone();
+    out.sort_by_key(|w| w.0);
+    out
+}
+
+fn ordered(ts: &Buf<String>) -> String with Alloc, Panic {
+    let all = ts.clone();
+    all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    String::from_fmt(&joined(&all, ", "))
+}
+
+// A line of `ts` in their order; none where there are none.
+fn listed(head: Str, ts: Buf<String>, out: &mut Buf<u8>) with Alloc, Panic {
+    if !ts.is_empty() { append_fmt(out, f"{head}{ordered(&ts)}\n") }
+}
+
+// What the result of each op of `id` may borrow, by its declaration (R-HandOut clause 4).
+fn results(cx: &mut Cx, id: HandlerId, cs: &Buf<Clause>, out: &mut Buf<u8>) with Alloc, Panic {
+    let h = cx.prog.handler(id);
+    let of = h.effect ?? return;
+    let lines: Buf<(String, String)> = Buf::new();
+    for c in cs {
+        let o = cx.prog.op(of.effect, c.op) ?? continue;
+        let r = lent(cx, of, o, Some(id));
+        if !r.is_empty() { lines.push((show::text(cx, o.name), r)) }
+    };
+    lines.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+    for (op, r) in &lines { append_fmt(out, f"op {op} result borrows {r}\n") }
+}
+
+// The same of op `o` of effect `of`, whose handler is `id`, or a trait's that is not known.
+fn lent(cx: &mut Cx, of: EffectAt, o: Op, id: Option<HandlerId>) -> String with Alloc, Panic {
+    let sig = cx.prog.inst(&cx.types, cx.prog.effect(of.effect).tparams, of.args);
+    let ret = cx.types.at(o.ret, &sig);
+    let ps: Buf<TyId> = Buf::new();
+    let keeps = false;
+    for i in 0..o.params.count() {
+        let p: Param = rows(&cx.prog.params, o.params)[i];
+        ps.push(cx.types.at(p.ty, &sig));
+        keeps |= p.keep
+    };
+    let borrows = cx.borrows(ret);
+    let (written, stores, takes) = (false, false, false);
+    for &p in &ps {
+        written |= cx.has_mut(p);
+        stores |= writes_through(cx, p);
+        takes |= cx.borrows(p)
+    };
+    if !borrows && !written { return String::new() };
+    let unlent = is_unlent(cx, of.effect, o);
+    let (state, inst) = match o.state {
+        Some(s) => (s, false),
+        None => (borrows, borrows),
+    };
+    let caps: Buf<EffectAt> = Buf::new();
+    if let Some(id) = id {
+        for c in rows(&cx.prog.caps, cx.prog.handler(id).caps) {
+            if let Some(t) = c.ty { caps.push(EffectAt { effect: t.effect, args: t.args }) }
+        }
+    };
+    let lends = false;
+    for &c in &caps { lends |= effect_lends(cx, c) };
+    let has: Buf<Str> = Buf::new();
+    let elided = is_trait(cx, of.effect) && o.state.is_none();
+    if state && !unlent && !elided && id.is_some_and(|i| fields_lend(cx, i, ret)) {
+        has.push("the state")
+    };
+    let holds = false;
+    if let (Some(id), false) = (id, elided) {
+        for i in 0..cx.prog.handler(id).fields.count() {
+            let t = rows(&cx.prog.params, cx.prog.handler(id).fields)[i].ty;
+            holds |= cx.borrows(t)
+        }
+    };
+    let builds = !caps.is_empty() && carries(cx, ret).dropped;
+    if (borrows || stores) && (lends || builds || holds) { has.push("what the fields borrow") };
+    if !unlent && (borrows || stores) && takes { has.push("the perform site's frame") };
+    if (inst || stores) && lends { has.push("the state of a capability it was given") };
+    if stores && keeps { has.push("another argument") };
+    String::from_fmt(&joined(&has, ", "))
+}
+
+// Whether `o`'s result holds no borrow but through the type parameters of its effect, a trait's
+// (R-HandOut clause 7).
+fn is_unlent(cx: &mut Cx, e: EffectId, o: Op) -> Bool with Alloc, Panic {
+    if !is_trait(cx, e) { return false };
+    let plain = Inst::new();
+    let ps: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(cx.prog.effect(e).tparams, &mut ps);
+    for &p in &ps { plain.types.push((p, UNIT)) };
+    let t = cx.types.at(o.ret, &plain);
+    !cx.borrows(t)
+}
+
+// Whether a clause may store a borrow through a parameter of type `t`.
+fn writes_through(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Ty::Borrow(ast::Mutability::Mut, u) = cx.ty(t) { if !cx.borrows(u) { return false } };
+    cx.has_mut(t)
+}
+
+// Whether an op of a capability of `of` may hand out a borrow of any handler's instance.
+fn effect_lends(cx: &mut Cx, of: EffectAt) -> Bool with Alloc, Panic {
+    let sig = cx.prog.inst(&cx.types, cx.prog.effect(of.effect).tparams, of.args);
+    for k in 0..cx.prog.effect(of.effect).ops.count() {
+        let o = rows(&cx.prog.ops, cx.prog.effect(of.effect).ops)[k];
+        let ret = cx.types.at(o.ret, &sig);
+        if cx.borrows(ret) { return true };
+        for i in 0..o.params.count() {
+            let p = cx.types.at(rows(&cx.prog.params, o.params)[i].ty, &sig);
+            if writes_through(cx, p) { return true }
+        }
+    };
+    false
+}
+
+// The lines of what each clause holds of what it is handed as the task moves.
+fn held(cx: &Cx, by: &Told, of: &Of, cs: &Buf<Clause>, units: &Buf<usize>, out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+{
+    let (args, pins): (Buf<(String, Why)>, Buf<(String, Why)>) = (Buf::new(), Buf::new());
+    for c in cs, &v in units {
+        if v == usize::MAX { continue };
+        let op = show::text(cx, c.op);
+        let why = Why::new();
+        moved(cx, by, of, v, |m, q| q != FIELDS && !(m is Mover::Callback(_)), &mut why);
+        for i in 0..c.params.len { if by.moves[v].is_lent(Hold::Behind(i)) { why.always = true } };
+        if why.holds() { args.push((op.clone(), why)) };
+        let why = Why::new();
+        for &(m, h) in &by.moves[v].holds {
+            if !(m is Mover::Callback(_)) { continue };
+            match h {
+                Hold::Stays => why.always = true,
+                Token(By::Param(i)) => if !of.is(cx, i, Nature::Portable) {
+                    why.join(&Why::of(String::from_fmt(f"{of.name(cx, i + 1)} not portable")))
+                },
+                _ => (),
+            }
+        };
+        if why.holds() { pins.push((op, why)) }
+    };
+    let says = |ws: &mut Buf<(String, Why)>, what: Str| {
+        ws.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+        for (op, w) in &*ws { append_fmt(&mut *out, f"op {op} {what}: {w.text()}\n") }
+    };
+    says(&mut args, "holds its arguments across a migration");
+    says(&mut pins, "pins its callback argument")
+}
+
+// Adds to `why` what moves the task where unit `v` holds what `picks` tells of.
+fn moved(cx: &Cx, by: &Told, of: &Of, v: usize, picks: fn(Mover, u32) -> Bool, why: &mut Why) with
+    Alloc,
+    Panic,
+{
+    if v == usize::MAX { return };
+    for &(m, q, c) in &by.moves[v].whys {
+        if !picks(m, q) || c is Cause::Token | Cause::Lent(_) { continue };
+        match m {
+            Mover::Param(i) => {
+                let bars = if c is Cause::Crosses { Nature::Local } else { Nature::Stays };
+                if of.is(cx, i, bars) { continue };
+                let n = of.name(cx, i + 1);
+                let s = match c {
+                    Cause::Crosses => String::from_fmt(f"{n} not local"),
+                    Cause::Given(op) => String::from_fmt(
+                        f"{n}.{show::text(cx, op)} holds its arguments across a migration",
+                    ),
+                    _ => String::from_fmt(f"{n} resumes elsewhere"),
+                };
+                why.join(&Why::of(s))
+            },
+            _ => why.always = true,
+        }
+    }
+}
+
+// Adds to `to` the storage of regions that the code noted as `unit` writes.
+fn written(by: &Told, unit: Name, to: &mut Buf<Put>) with Alloc {
+    for &(n, p) in by.puts { if n == unit { once(to, p) } }
+}
+
+// Whether code that takes `ts` and `ps` was handed what is in `r`: else that is gone with it.
+pub fn is_outer(cx: &mut Cx, ts: Span<TParam>, ps: Span<Param>, r: Region) -> Bool with
+    Alloc,
+    Panic,
+{
+    // A struct's glue writes in its own home, which each that ends one says for itself.
+    let Region::Of(q) = r else { return !(r is Region::Home) };
+    let named = rows(&cx.prog.tparams, ts).iter().any(
+        |t| if let Sort::Region(o) = t.sort { o == q } else { false },
+    );
+    if named { return true };
+    // An owner it is handed is of a region of its name.
+    let rs: Buf<Region> = Buf::new();
+    for i in 0..ps.count() { cx.types.regions(rows(&cx.prog.params, ps)[i].ty, &mut rs) };
+    rs.contains(&r)
+}
+
+// Leaves in `puts` what such code was handed.
+pub fn outer(cx: &mut Cx, ts: Span<TParam>, ps: Span<Param>, puts: &mut Buf<Put>) with
+    Alloc,
+    Panic,
+{
+    let all = puts.clone();
+    puts.clear();
+    for &p in &all {
+        let is = if let In(r) | Keeper(r) = p { is_outer(cx, ts, ps, r) } else { true };
+        if is { puts.push(p) }
+    }
+}
+
+// `ps` as an entry lists them.
+pub fn places(cx: &Cx, ps: &Buf<Put>) -> String with Alloc, Panic {
+    let ts: Buf<String> = Buf::new();
+    for &p in ps {
+        once(&mut ts, match p {
+            In(r) => show::region(cx, r),
+            Keeper(r) => String::from_fmt(f"allocator {show::region(cx, r)}"),
+            Behind(p) => String::from_fmt(f"type {show::text(cx, cx.prog.tparam(p).name)}"),
+        })
+    };
+    ordered(&ts)
+}
+
+// The lines of the `finally`, unit `v`, whose code is `b`, `own` being what the clauses do.
+fn ended(
+    cx: &mut Cx,
+    by: &Told,
+    of: &Of,
+    h: Handler,
+    b: &ast::Block,
+    own: &Buf<Does>,
+    v: usize,
+    out: &mut Buf<u8>,
+) with Alloc, Panic {
+    let n = named(b);
+    let does = done(cx, by, of, h, v);
+    let before = does.clone();
+    if n.resumes || n.cancels {
+        let body = driven(of, own, "resume migrates");
+        does.edges(&body, n.resumes);
+        does.endless.join(&body.endless);
+        does.sched.always = true
+    };
+    let t = told(cx, of, &does);
+    if !t.is_empty() { append_fmt(out, f"finally: {t}\n") };
+    if n.resumes { out.extend_from_str("finally resumes admitting {S}\n") };
+    let puts: Buf<Put> = Buf::new();
+    let unit = part(cx, h.name, b"finally");
+    written(by, unit, &mut puts);
+    outer(cx, h.tparams, Span::none(), &mut puts);
+    if !puts.is_empty() { append_fmt(out, f"finally writes regions {places(cx, &puts)}\n") };
+    if !n.resumes || before.elsewhere.is_empty() { return };
+    let why = Why::new();
+    for (_, w) in &before.elsewhere { why.join(w) };
+    append_fmt(out, f"finally migrates before a resume: {why.text()}\n")
+}
+
+// The line of the frame that a clause run above one that drives a body holds as that body moves the task,
+// where `id` takes the frames of such.
+fn nested(cx: &Cx, id: HandlerId, of: &Of, body: &Does, out: &mut Buf<u8>) with Alloc, Panic {
+    let k = nested_from(cx, id) ?? return;
+    let why = body.moves.clone();
+    for (_, w) in &body.elsewhere { why.join(w) };
+    if !why.holds() { return };
+    append_fmt(
+        out,
+        f"a nested clause run holds the free of a frame chunk of {of.name(cx, k.wrap::<u32>() + 1)} across its move: {why.text()}\n",
+    )
+}
+
+// The lines of what an abort through a capability carries where the task moves on its way.
+fn carried(
+    cx: &Cx,
+    by: &Told,
+    of: &Of,
+    units: &Buf<usize>,
+    last: Option<usize>,
+    out: &mut Buf<u8>,
+) with Alloc, Panic {
+    let all: Buf<(u32, Why)> = Buf::new();
+    let us = units.clone();
+    if let Some(v) = last { us.push(v) };
+    for &v in &us {
+        if v == usize::MAX { continue };
+        for &(m, h) in &by.moves[v].holds {
+            let Hold::Aborts(j) = h else { continue };
+            let why = match m {
+                Mover::Param(i) => Why::of(
+                    String::from_fmt(f"{of.name(cx, i + 1)} resumes elsewhere"),
+                ),
+                _ => Why::sure(),
+            };
+            adds(&mut all, j + 1, &why)
+        }
+    };
+    for (i, w) in &sorted(&all) {
+        append_fmt(
+            out,
+            f"clauses carry an abort through {of.name(cx, *i)} across a move: {w.text()}\n",
+        )
+    }
+}
+
+// The line of the fields whose owners' backings the units `us` run.
+fn backed(cx: &Cx, f: &Follow, h: Handler, head: Str, us: &[usize], out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+{
+    let ns: Buf<String> = Buf::new();
+    for p in rows(&cx.prog.params, h.fields), i in 0u32.. {
+        let table = cx.ty(p.ty) is Ty::Slots(_, _);
+        if !table && us.iter().any(|&u| u != usize::MAX && f.behind_of(u).contains(&i)) {
+            ns.push(show::text(cx, p.name))
+        }
+    };
+    if ns.is_empty() { return };
+    out.extend_from_str(head);
+    for n in &ns, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { ", " }}`{n}`") };
+    out.push(b'\n')
+}
+
+// ---------------------------------------------------------------------------------------------
+// A trait's canonical handler of a type not known.
+
+// The lines of the entry of the one of `e`, declared by `d`: each clause performs all that the trait's row
+// lets it, and ends or not as its op says (R-Canon clause 4).
+pub fn canonical(cx: &mut Cx, e: EffectId, out: &mut Buf<u8>) with Alloc, Panic {
+    out.extend_from_str("answer: R linear\nresume: {A, S} migrates\n");
+    let row = row_of(cx, e);
+    let all = Does::new();
+    let ops = Buf::from_slice(rows(&cx.prog.ops, cx.prog.effect(e).ops));
+    let of = Of {
+        caps: Buf::new(),
+        needs: Buf::new(),
+        body: Body { aborts: true, suspends: true, moves: true, pinned: false, endless: true },
+    };
+    for &effect in &row {
+        let args = cx.prog.filled(&mut cx.types, effect, NO_TYS);
+        let ty = Some(CapTy { effect, args, region: None, bound: NO_BOUND });
+        let name = cx.prog.effect(effect).name;
+        of.caps.push(CapParam { name, ty, reserve: false, bare: true, line: 0, bound_line: 0 })
+    };
+    for o in &ops {
+        let does = Does::new();
+        for &x in &row, i in 0u32.. {
+            for &(by, p) in &performed(cx, x) {
+                if suspends(p.kind) || aborts(p.kind) && !aborts(o.kind) { continue };
+                touches(cx, &of, By::Param(i), by, true, &mut does);
+                if aborts(p.kind) {
+                    let c = String::from_fmt(
+                        f"{of.name(cx, i + 1)}.{show::text(cx, p.name)} wider than {kind_name(steady(p.kind))}",
+                    );
+                    adds(&mut does.aborts, i + 1, &Why::of(c))
+                };
+                for q in 0..p.params.count() {
+                    let t = rows(&cx.prog.params, p.params)[q].ty;
+                    for &r in &handles_of(cx, t) { once(&mut does.reads, show::region(cx, r)) }
+                }
+            }
+        };
+        if !o.terminates { does.endless.always = true };
+        let t = told(cx, &of, &does);
+        if !t.is_empty() { append_fmt(out, f"clause {show::text(cx, o.name)}: {t}\n") };
+        if !runs_past(o.kind) { does.aborts.clear() };
+        all.join(&does)
+    };
+    let ps: Buf<TyId> = Buf::new();
+    let own: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(cx.prog.effect(e).tparams, &mut own);
+    for &p in &own { ps.push(cx.types.of(Ty::Param(p))) };
+    let at = EffectAt { effect: e, args: cx.types.list(&ps) };
+    let lines: Buf<(String, String)> = Buf::new();
+    for &o in &ops {
+        let r = lent(cx, at, o, None);
+        if !r.is_empty() { lines.push((show::text(cx, o.name), r)) }
+    };
+    lines.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+    for (op, r) in &lines { append_fmt(out, f"op {op} result borrows {r}\n") };
+    let t = told(cx, &of, &all);
+    if !t.is_empty() { append_fmt(out, f"clauses: {t}\n") }
+}
+
+// The ops of a capability of `x`, each with the effect that declares it.
+fn performed(cx: &Cx, x: EffectId) -> Buf<(EffectId, Op)> with Alloc, Panic {
+    let out: Buf<(EffectId, Op)> = Buf::new();
+    for &e in rows(&cx.prog.effect_ids, cx.prog.effect(x).includes) {
+        for &o in rows(&cx.prog.ops, cx.prog.effect(e).ops) { out.push((e, o)) }
+    };
+    out
+}

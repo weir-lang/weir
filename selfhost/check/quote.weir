@@ -1,0 +1,914 @@
+// Quotes the program's code in what is told of a fault. What judges a unit once its forms are typed
+// (check::origin keeps its acts) knows an expression by the number of its place alone, so the words
+// hold a mark in its stead, `Quoted`, and `Quotes` puts the expression there, printed from the tree,
+// once a report is made into a diagnostic (check::report `diagnostics`): the tree is walked once for
+// all of them, and not at all where nothing quotes.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use std::string::{Display, Fmt, String, ToBuf};
+use ast::{Block, Expr, Guard, Item, NewInit, Program, Stmt, VariantMatch, bare};
+use place::{Place, Places, Sources};
+use print_expr::{Around, Prec, expr_at};
+use print_ty::{In, cap_args};
+use word::{first_word, is_word, word_end};
+
+// Which of the expressions that start at a place: each is the first operand of the one before.
+pub enum Part: forget copy {
+    // The one around the others.
+    Whole,
+    // The place that an assignment writes.
+    Target,
+    // What a borrow or a by-borrow `match` is of; of neither, the place itself. Of a number, what that
+    // borrow of those made there is of (`lent`).
+    Lent,
+    // A place: a name, a field or what a borrow leads to.
+    Read,
+    // A call or a perform, on one line and no longer than `SHOWN`.
+    Call,
+    // The name of what a call, a perform or a `with` runs.
+    Callee,
+    // What leaves the path there: a call's name, a perform's with its capability, or the exit.
+    Edge,
+    // A place by the names in it alone, with no `*` and no `&`: `v.len` of `(*v).len`.
+    Bare,
+    // The one around the others in backticks, on one line; `this expression` where it is longer than
+    // `SHOWN`.
+    Here,
+    // A call, likewise.
+    Applied,
+    // A shared borrow of what the `&mut` there borrows: `&p` of `&mut p`, `&*e` of another.
+    Shared,
+    // What a surface program writes there, on one line and no longer than `SHOWN`.
+    Text,
+    // The receiver of the method call that a surface program writes there.
+    Receiver,
+}
+
+// What a surface program writes at a place, as far as the words of a fault there differ.
+enum Form: forget copy {
+    // `x.m(…)`.
+    Method,
+    // `f(…)`; what Core W writes counts as one.
+    Call,
+    // `|x| …`.
+    Closure,
+    // Another expression, whose call elaboration made.
+    Other,
+}
+
+// Where a call is written: at its own place, or, of a borrow of a receiver that `lends` it, which the
+// program does not write, at the receiver's.
+pub struct Site: forget copy {
+    pub at: u32,
+    pub lends: Bool,
+}
+
+// Before the text of a note whose place is that of the call its site is of.
+pub const AT_CALL: u8 = 0x06;
+
+// Words that say it by the form written at `at`, in an f-string: `call` unless one of the others is
+// some, and a surface program writes that there.
+pub struct ByForm {
+    pub at: Site,
+    pub call: String,
+    pub method: Option<String>,
+    pub closure: Option<String>,
+    pub other: Option<String>,
+}
+
+impl Display for ByForm {
+    fn fmt(&self) with Fmt {
+        f"\u{3}{if self.at.lends { "1" } else { "0" }}{self.at.at}\u{4}{self.call}".fmt();
+        for x in [&self.method, &self.closure, &self.other] {
+            f"\u{4}".fmt();
+            if let Some(x) = x { x.fmt() } else { self.call.fmt() }
+        };
+        f"\u{5}".fmt()
+    }
+}
+
+// A call and which of its operands, from 0.
+pub struct Operand: forget copy {
+    pub of: u32,
+    pub nth: u32,
+}
+
+// The code at a place, in an f-string: `{quote(Part::Whole, at)}`.
+pub struct Quoted: forget copy {
+    part: Part,
+    // Of a call there, its operand of this number, one past its place; 0 for the part itself.
+    nth: u32,
+    at: u32,
+}
+
+impl Eq for Part = DeriveEq;
+impl Hash for Part = DeriveHash;
+impl Eq for Quoted = DeriveEq;
+impl Hash for Quoted = DeriveHash;
+
+pub fn quote(part: Part, at: u32) -> Quoted {
+    Quoted { part, nth: 0, at }
+}
+
+// The text of the call at `s`, or its receiver's, as `part` says.
+pub fn quote_at(part: Part, s: Site) -> Quoted {
+    Quoted { part, nth: if s.lends { 1 } else { 0 }, at: s.at }
+}
+
+// The operand `of.nth` of the call at `of.of`, as `part` says.
+pub fn operand(part: Part, of: Operand) -> Quoted {
+    Quoted { part, nth: of.nth +| 1, at: of.of }
+}
+
+// What borrow `nth`, from 0, of those made at `at` is of.
+pub fn lent(at: u32, nth: u32) -> Quoted {
+    Quoted { part: Part::Lent, nth: nth +| 1, at }
+}
+
+// Around a mark, which no program's text prints.
+const OPEN: u8 = 0x01;
+const CLOSE: u8 = 0x02;
+
+// Around the texts of a `ByForm`, and between them.
+const FORMS: u8 = 0x03;
+const NEXT: u8 = 0x04;
+const DONE: u8 = 0x05;
+
+// The longest text of a call that is quoted whole, in characters.
+const SHOWN: usize = 60;
+
+const PARTS: [Part; 13] = [
+    Part::Whole,
+    Part::Target,
+    Part::Lent,
+    Part::Read,
+    Part::Call,
+    Part::Callee,
+    Part::Bare,
+    Part::Here,
+    Part::Edge,
+    Part::Applied,
+    Part::Shared,
+    Part::Text,
+    Part::Receiver,
+];
+
+impl Part {
+    fn number(self) -> u32 {
+        match self {
+            Whole => 0,
+            Target => 1,
+            Lent => 2,
+            Read => 3,
+            Call => 4,
+            Callee => 5,
+            Bare => 6,
+            Here => 7,
+            Edge => 8,
+            Applied => 9,
+            Shared => 10,
+            Text => 11,
+            Receiver => 12,
+        }
+    }
+}
+
+impl Display for Quoted {
+    fn fmt(&self) with Fmt {
+        f"\u{1}{self.part.number()}.{self.nth}.{self.at}\u{2}".fmt()
+    }
+}
+
+// What the texts of a program's reports quote.
+pub struct Quotes {
+    // By mark, the code: empty until the tree was read.
+    texts: HashMap<Quoted, Buf<u8>>,
+    // The places those are of.
+    at: HashMap<u32, Buf<Quoted>>,
+    // The place of the code being read.
+    here: u32,
+    // What the program calls the items it imports, by their Core W names.
+    imports: Buf<(String, String)>,
+    // Whether it was elaborated of a surface program, whose text the places are of.
+    surface: Bool,
+}
+
+impl Quotes {
+    // Those of `p`, elaborated of a surface program where `surface`.
+    pub fn new(p: &Program, surface: Bool) -> Quotes with Alloc {
+        let imports: Buf<(String, String)> = Buf::new();
+        for u in &p.uses { for i in &u.items { imports.push((i.core.clone(), i.name.clone())) } };
+        Quotes { texts: HashMap::new(), at: HashMap::new(), here: 0, imports, surface }
+    }
+
+    // Learns what `text` quotes, of a tree whose places are `places` in `sources`, its words chosen by
+    // what is written there.
+    pub fn wants(&mut self, text: &mut String, places: &Places, sources: &Sources) with
+        Alloc,
+        Panic,
+    {
+        if text.as_bytes().contains(&FORMS) {
+            let out: Buf<u8> = Buf::new();
+            self.chooses(text.as_bytes(), places, sources, &mut out);
+            *text = String::from_utf8_lossy(&out)
+        };
+        let b = text.as_bytes();
+        let i = 0usize;
+        while let Some((lo, hi, q)) = mark(b, i) {
+            i = hi;
+            if lo == hi || self.texts.contains_key(&q) { continue };
+            if let Some(t) = self.written(q, places, sources) {
+                self.texts.insert(q, t);
+                continue
+            };
+            self.texts.insert(q, Buf::new());
+            self.at.get_or_insert_with(q.at, || Buf::new()).push(q)
+        }
+    }
+
+    // Adds `b` to `out`, of each `ByForm` in it the words that are said.
+    fn chooses(&self, b: &[u8], places: &Places, sources: &Sources, out: &mut Buf<u8>) with
+        Alloc,
+        Panic,
+    {
+        let i = 0usize;
+        while i < b.len {
+            if b[i] != FORMS {
+                out.push(b[i]);
+                i += 1;
+                continue
+            };
+            // Where the number and each text ends.
+            let ends = [0usize; 5];
+            let (depth, k, from) = (0u32, 0usize, i + 1);
+            while k < 5 {
+                i += 1;
+                match b[i] {
+                    FORMS => depth += 1,
+                    DONE if 0 < depth => depth -= 1,
+                    NEXT | DONE if depth == 0 => {
+                        ends[k] = i;
+                        k += 1
+                    },
+                    _ => (),
+                }
+            };
+            i += 1;
+            let at = 0u32;
+            for &d in &b[from + 1..ends[0]] { at = at * 10 + u32::from(d - b'0') };
+            let site = Site { at, lends: b[from] == b'1' };
+            let form = if self.surface { form_at(site, places, sources) } else { Form::Call };
+            let n = match form {
+                Call => 1usize,
+                Method => 2,
+                Closure => 3,
+                Other => 4,
+            };
+            self.chooses(&b[ends[n - 1] + 1..ends[n]], places, sources, out)
+        }
+    }
+
+    // What is written where `q` is, for the parts that are quoted as their author has them; none of a
+    // form that stands around what is meant, as a `for` does around the call that advances it.
+    fn written(&self, q: Quoted, places: &Places, sources: &Sources) -> Option<Buf<u8>> with
+        Alloc,
+        Panic,
+    {
+        let of_call = q.part is Part::Text | Part::Receiver;
+        if q.nth != 0 && !of_call { return None };
+        let text = text_at(Site { at: q.at, lends: q.nth != 0 }, places, sources)?;
+        match q.part {
+            Here => Some(Buf::from_slice(text)),
+            Applied | Whole if self.surface => Some(Buf::from_slice(text)),
+            Call | Text => if is_construct(text) { None } else { Some(Buf::from_slice(text)) },
+            Receiver => Some(Buf::from_slice(called(text)?.0?)),
+            _ => None,
+        }
+    }
+
+    // Reads what is wanted out of `p`.
+    pub fn reads(&mut self, p: &Program) with Alloc {alloc: tail}, Panic {
+        if self.at.is_empty() { return };
+        for i in &p.items {
+            match i {
+                Item::Fn(d) => self.block(&d.body),
+                Item::Extern(d) => if let Some(b) = &d.body { self.block(b) },
+                Item::Const(d) => self.block(&d.body),
+                Item::Struct(d) => if let Some(g) = &d.drop { self.block(&g.body) },
+                Item::Handler(d) => {
+                    for c in &d.clauses { self.block(&c.body) };
+                    if let Some(b) = &d.finally { self.block(b) }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // Puts the code in the place of the marks of `text`, and the program's own name in that of each
+    // item's.
+    pub fn fills(&self, text: &mut String) with Alloc, Panic {
+        let b = text.as_bytes();
+        let out: Buf<u8> = Buf::new();
+        let i = 0usize;
+        while let Some((lo, hi, q)) = mark(b, i) {
+            self.renames(&b[i..lo], true, &mut out);
+            if let Some(t) = self.texts.get(&q) {
+                // How long it is is told by the program's names.
+                let own: Buf<u8> = Buf::new();
+                self.renames(t, !(q.part is Part::Here | Part::Applied | Part::Call), &mut own);
+                out.extend_from_slice(
+                    &match q.part {
+                        Call | Text | Receiver => short(&own),
+                        Here | Applied => here(&own),
+                        _ => own,
+                    },
+                )
+            };
+            i = hi
+        };
+        self.renames(&b[i..], true, &mut out);
+        *text = String::from_utf8_lossy(&out)
+    }
+
+    // Adds `b` to `out`, each name of an item as the program has it and, where `own`, a method's
+    // receiver as its author does.
+    fn renames(&self, b: &[u8], own: Bool, out: &mut Buf<u8>) with Alloc, Panic {
+        let i = 0usize;
+        while i < b.len {
+            let lo = i;
+            i = word_end(b, lo);
+            if lo == i {
+                out.push(b[i]);
+                i += 1;
+                continue
+            };
+            let word = &b[lo..i];
+            if own && word == b"__self" {
+                out.extend_from_str("self")
+            } else if !self.imported(word, out) {
+                out.extend_from_slice(word)
+            }
+        }
+    }
+
+    fn imported(&self, word: &[u8], out: &mut Buf<u8>) -> Bool with Alloc {
+        if !word.contains(&b'_') { return false };
+        let best: Option<(&[u8], &[u8], &[u8])> = None;
+        for (core, name) in &self.imports {
+            let rest = word.strip_prefix(core.as_bytes()) ?? continue;
+            let under = rest.strip_prefix(b"__") ?? {
+                if rest.is_empty() { rest } else { continue }
+            };
+            if best.is_none_or(|b| b.0.len < core.byte_len()) {
+                best = Some((core.as_bytes(), name.as_bytes(), under))
+            }
+        };
+        let (_, name, under) = best ?? return false;
+        out.extend_from_slice(name);
+        if !under.is_empty() {
+            out.extend_from_str("::");
+            out.extend_from_slice(under)
+        };
+        true
+    }
+
+    fn block(&mut self, b: &Block) with Alloc {alloc: tail}, Panic {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let(l) => self.value(l.line, &l.init),
+                Stmt::Expr(e) => self.expr(e),
+            }
+        };
+        if let Some(t) = &b.tail { self.expr(t) }
+    }
+
+    // The value `e` of a `let`, an arm or a field whose place `at` it has where it has none.
+    fn value(&mut self, at: u32, e: &Expr) with Alloc {alloc: tail}, Panic {
+        self.picks(at, e);
+        self.within(at, e)
+    }
+
+    // Reads `e`, which is at place `at`.
+    fn within(&mut self, at: u32, e: &Expr) with Alloc {alloc: tail}, Panic {
+        let around = self.here;
+        if at != 0 { self.here = at };
+        self.expr(e);
+        self.here = around
+    }
+
+    // Takes the call or the exit `e`, which has no place of its own, where nothing that starts at the
+    // place it is within was one.
+    fn runs(&mut self, e: &Expr) with Alloc {alloc: tail}, Panic {
+        let qs = self.at.get(&self.here) ?? return;
+        for &q in qs {
+            if q.nth == 0 && q.part is Part::Call | Part::Callee | Part::Edge {
+                fill(&mut self.texts, q, e)
+            }
+        }
+    }
+
+    // Takes what is wanted at place `at` out of `e`, which is there.
+    fn picks(&mut self, at: u32, e: &Expr) with Alloc {alloc: tail}, Panic {
+        let qs = self.at.get(&at) ?? return;
+        for &q in qs { if let Some(x) = pick(e, q) { fill(&mut self.texts, q, x) } }
+    }
+
+    fn guard(&mut self, g: &Guard) with Alloc {alloc: tail}, Panic {
+        if let Guard::Block(b) = g { self.block(b) }
+    }
+
+    fn all(&mut self, es: &Buf<Expr>) with Alloc {alloc: tail}, Panic {
+        for e in es { self.expr(e) }
+    }
+
+    fn arms(&mut self, m: &VariantMatch) with Alloc {alloc: tail}, Panic {
+        self.expr(&m.scrutinee);
+        self.expr(&m.then);
+        if let Some(o) = &m.otherwise { self.expr(o) }
+    }
+
+    fn expr(&mut self, e: &Expr) with Alloc {alloc: tail}, Panic {
+        match e {
+            Expr::Call(_)
+            | Expr::Perform(_)
+            | Expr::Return(_)
+            | Expr::Break(_, _)
+            | Expr::Continue(_)
+            | Expr::Abort(_)
+            | Expr::New(_)
+            | Expr::Binary(_, _, _) => self.runs(e),
+            _ => (),
+        };
+        match e {
+            Expr::At(n, x) => {
+                self.picks(*n, x);
+                self.within(*n, x)
+            },
+            Expr::StructLit(s) => for f in &s.fields { self.value(f.line, &f.value) },
+            Expr::New(n) => match &n.init {
+                NewInit::Value(x) => self.expr(x),
+                NewInit::Struct(fs) => for f in fs { self.value(f.line, &f.value) },
+                NewInit::Variant(es) => if let Some(es) = es { self.all(es) },
+            },
+            Expr::ArrayLit(es) => self.all(es),
+            Expr::Field(x, _) | Expr::ReflectField(x, _) | Expr::Deref(x, _) => self.expr(x),
+            Expr::Borrow(_, x) | Expr::Event(x) | Expr::Resume(_, x) | Expr::Abort(x) => self.expr(
+                x,
+            ),
+            Expr::Assign(a, b) | Expr::Binary(_, a, b) => {
+                self.expr(a);
+                self.expr(b)
+            },
+            Expr::Call(c) => self.all(&c.args),
+            Expr::Perform(p) => self.all(&p.args),
+            Expr::If(i) => {
+                self.expr(&i.cond);
+                self.block(&i.then);
+                self.block(&i.otherwise)
+            },
+            Expr::With(w) => {
+                self.all(&w.args);
+                self.block(&w.body)
+            },
+            Expr::WithCanon(w) => self.block(&w.body),
+            Expr::Activate(a) => self.block(&a.body),
+            Expr::Loop(l) => self.block(&l.body),
+            Expr::For(f) => {
+                self.expr(&f.lo);
+                self.expr(&f.hi);
+                self.block(&f.body)
+            },
+            Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => self.block(b),
+            Expr::Within(w) => self.block(&w.body),
+            Expr::OnAbort(a) => {
+                self.expr(&a.body);
+                self.guard(&a.guard)
+            },
+            Expr::Closure(c) => {
+                for m in &c.moves { if let Some(g) = &m.guard { self.guard(g) } };
+                self.block(&c.body)
+            },
+            Expr::Dyn(d) => self.expr(&d.closure),
+            Expr::Par(p) => {
+                self.expr(&p.n);
+                self.block(&p.body)
+            },
+            Expr::Match(_, x, arms) => {
+                self.expr(x);
+                for a in arms {
+                    // Its own place is its pattern's: what its body runs is where the match is.
+                    self.picks(a.line, &a.body);
+                    self.expr(&a.body)
+                }
+            },
+            Expr::VariantMatch(m) | Expr::ReflectMatch(m) => self.arms(m),
+            Expr::Return(x) | Expr::Break(_, x) => if let Some(x) = x { self.expr(x) },
+            Expr::FieldLoop(l) => self.block(&l.body),
+            Expr::ReflectLit(l) => self.block(&l.value),
+            _ => (),
+        }
+    }
+}
+
+// Makes `x` the text of `q`, where it has none: code made at one place follows what it is made for.
+fn fill(texts: &mut HashMap<Quoted, Buf<u8>>, q: Quoted, x: &Expr) with Alloc {alloc: tail}, Panic {
+    let t = texts.get_mut(&q) ?? return;
+    if t.is_empty() { *t = printed(x, q.part) }
+}
+
+// The first mark of `b` from `i` on: where it starts and ends, and what it is.
+fn mark(b: &[u8], i: usize) -> Option<(usize, usize, Quoted)> with Panic {
+    let lo = i;
+    while lo < b.len && b[lo] != OPEN { lo += 1 };
+    let ns: [u32; 3] = [0, 0, 0];
+    let k = 0usize;
+    for j in lo + 1..b.len {
+        match b[j] {
+            CLOSE => {
+                let part = PARTS[usize::from(ns[0])];
+                return Some((lo, j + 1, Quoted { part, nth: ns[1], at: ns[2] }))
+            },
+            b'.' => k += 1,
+            d => ns[k] = ns[k] * 10 + u32::from(d - b'0'),
+        }
+    };
+    None
+}
+
+// What `q` quotes of `e`, which starts at its place.
+fn pick(e: &Expr, q: Quoted) -> Option<&{e} Expr> with Panic {
+    if q.nth == 0 { return part_of(e, q.part) };
+    if q.part is Part::Lent {
+        let left = q.nth;
+        if let Some(x) = borrow_at(e, &mut left) { return Some(bare(x)) };
+        // A loop's next pass makes each again.
+        let all = q.nth - left;
+        if all == 0 { return part_of(e, q.part) };
+        left = (q.nth - 1) % all + 1;
+        let x = borrow_at(e, &mut left)?;
+        return Some(bare(x))
+    };
+    let i = usize::from(q.nth - 1);
+    let args = match part_of(e, Part::Call)? {
+        Expr::Call(c) => &c.args,
+        Expr::Perform(p) => &p.args,
+        Expr::With(w) => &w.args,
+        _ => return None,
+    };
+    if i < args.len() { part_of(&args[i], q.part) } else { None }
+}
+
+// What borrow `left`, from 1, of those that `e` makes at its own place is of, in the order that they
+// are made; where there are fewer, as many are taken off `left`.
+fn borrow_at(e: &Expr, left: &mut u32) -> Option<&{e} Expr> {
+    let of: &{e} Expr = match e {
+        Expr::Borrow(_, x) => x,
+        Expr::Match(Borrow(_), x, _) => x,
+        Expr::VariantMatch(m) | Expr::ReflectMatch(m) => &m.scrutinee,
+        Expr::Match(_, x, _)
+        | Expr::Field(x, _)
+        | Expr::ReflectField(x, _)
+        | Expr::Deref(x, _) => return borrow_at(x, left),
+        Expr::Assign(a, b) | Expr::Binary(_, a, b) => {
+            if let Some(x) = borrow_at(a, left) { return Some(x) };
+            return borrow_at(b, left)
+        },
+        Expr::Call(c) => return among(&c.args, left),
+        Expr::Perform(p) => return among(&p.args, left),
+        Expr::StructLit(s) => {
+            for f in &s.fields { if let Some(x) = borrow_at(&f.value, left) { return Some(x) } };
+            return None
+        },
+        Expr::With(w) => {
+            if let Some(x) = among(&w.args, left) { return Some(x) };
+            return in_block(&w.body, left)
+        },
+        Expr::WithCanon(w) => return in_block(&w.body, left),
+        Expr::Block(b) => return in_block(b, left),
+        _ => return None,
+    };
+    if let Some(x) = borrow_at(of, left) { return Some(x) };
+    *left -%= 1;
+    if *left == 0 { Some(of) } else { None }
+}
+
+fn among(es: &Buf<Expr>, left: &mut u32) -> Option<&{es} Expr> {
+    for e in es { if let Some(x) = borrow_at(e, left) { return Some(x) } };
+    None
+}
+
+fn in_block(b: &Block, left: &mut u32) -> Option<&{b} Expr> {
+    for s in &b.stmts {
+        let e = match s {
+            Stmt::Let(l) => &l.init,
+            Stmt::Expr(e) => e,
+        };
+        if let Some(x) = borrow_at(e, left) { return Some(x) }
+    };
+    match &b.tail {
+        Some(t) => borrow_at(t, left),
+        None => None,
+    }
+}
+
+fn part_of(e: &Expr, part: Part) -> Option<&{e} Expr> {
+    let e = e;
+    loop {
+        // What elaboration made of `x[i] = v` and `x += v` calls after what it is of.
+        if part is Part::Call | Part::Callee | Part::Edge | Part::Applied {
+            match e {
+                Expr::Block(b) => {
+                    e = last(b) ?? return Some(e);
+                    continue
+                },
+                Expr::Assign(_, v) => if !(**v is Expr::At(_, _)) {
+                    e = &**v;
+                    continue
+                },
+                _ => (),
+            }
+        };
+        match e {
+            Expr::At(_, _) => (),
+            _ if part is Part::Whole | Part::Here | Part::Bare | Part::Shared => return Some(e),
+            _ if part is Part::Text | Part::Receiver => return Some(e),
+            Expr::Assign(to, _) if part is Part::Target => return Some(bare(to)),
+            // A surface program's `x += 1` is both here.
+            Expr::Assign(_, x) if part is Part::Callee && &**x is Expr::Call(_) => return Some(
+                &**x,
+            ),
+            Expr::Borrow(_, x) if part is Part::Lent => return Some(bare(x)),
+            Expr::Var(_) | Expr::Field(_, _) | Expr::ReflectField(_, _) | Expr::Deref(_, _) => {
+                if part is Part::Lent | Part::Read { return Some(e) }
+            },
+            Expr::Call(_) | Expr::Perform(_) | Expr::With(_) => {
+                if part is Part::Call | Part::Callee | Part::Edge | Part::Applied { return Some(e) }
+            },
+            Expr::New(_) if part is Part::Edge => return Some(e),
+            // A `?` that throws the `Err` it met.
+            Expr::Match(_, _, arms) if part is Part::Edge => {
+                for a in arms {
+                    if bare(&a.body) is Expr::Perform(_) { return Some(bare(&a.body)) }
+                };
+                return Some(e)
+            },
+            Expr::Match(_, x, _) if part is Part::Lent => return Some(bare(x)),
+            Expr::VariantMatch(m) | Expr::ReflectMatch(m) if part is Part::Lent => {
+                return Some(bare(&m.scrutinee))
+            },
+            _ => (),
+        };
+        e = first(e) ?? return Some(e)
+    }
+}
+
+// What `b` does last.
+fn last(b: &Block) -> Option<&{b} Expr> {
+    if let Some(t) = &b.tail { return Some(&**t) };
+    match b.stmts.last()? {
+        Stmt::Let(l) => Some(&l.init),
+        Stmt::Expr(e) => Some(e),
+    }
+}
+
+// The operand that `e` starts with.
+fn first(e: &Expr) -> Option<&{e} Expr> {
+    match e {
+        Expr::At(_, x) | Expr::Field(x, _) | Expr::ReflectField(x, _) => Some(&**x),
+        Expr::Assign(x, _) | Expr::Binary(_, x, _) => Some(&**x),
+        Expr::OnAbort(a) => Some(&a.body),
+        // The canonical handlers of a call that a surface program writes alone.
+        Expr::WithCanon(w) => match &w.body.tail {
+            Some(t) => Some(&**t),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn printed(e: &Expr, part: Part) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    match part {
+        // A name alone needs none of the parentheses it has as an operand.
+        _ if e is Expr::Var(_) && !(part is Part::Shared) => {
+            if let Expr::Var(x) = e { out.extend_from_slice(x.as_bytes()) };
+            return out
+        },
+        Callee => {
+            let name = match e {
+                Expr::Call(c) => &c.callee,
+                Expr::Perform(p) => &p.op,
+                Expr::With(w) => &w.handler,
+                _ => return out,
+            };
+            out.extend_from_slice(name.as_bytes());
+            return out
+        },
+        Edge => {
+            let text = match e {
+                Expr::Perform(p) => String::from_fmt(f"{p.cap}.{p.op}"),
+                Expr::Return(_) => String::from_str("return"),
+                Expr::Break(Some(l), _) => String::from_fmt(f"break '{l}"),
+                Expr::Break(None, _) => String::from_str("break"),
+                Expr::Continue(Some(l)) => String::from_fmt(f"continue '{l}"),
+                Expr::Continue(None) => String::from_str("continue"),
+                Expr::Abort(_) => String::from_str("abort"),
+                // What makes a box is named with whose storage it takes.
+                Expr::New(n) => String::from_fmt(f"new[{In(&n.cap)}]"),
+                Expr::Call(c) if c.callee.eq_str("rc") || c.callee.eq_str("arc") => {
+                    out.extend_from_slice(c.callee.as_bytes());
+                    with ToBuf(&mut out);
+                    cap_args(&c.caps);
+                    return out
+                },
+                _ => return printed(e, Part::Callee),
+            };
+            return Buf::from_slice(text.as_bytes())
+        },
+        Bare => if let Some(s) = named(e) { return Buf::from_slice(s.as_bytes()) },
+        Shared => {
+            out.extend_from_str(if e is Expr::Borrow(_, _) { "&" } else { "&*" });
+            let p = if let Expr::Borrow(_, p) = e { bare(p) } else { e };
+            out.extend_from_slice(&printed(p, Part::Whole));
+            return out
+        },
+        _ => (),
+    };
+    if part is Part::Lent && e is Expr::Block(_) { return out };
+    let names: Buf<String> = Buf::new();
+    {
+        with Around(&mut names);
+        // A statement is written without parentheses.
+        expr_at(
+            &mut out,
+            e,
+            0,
+            if bare(e) is Expr::Assign(_, _) { Prec::Assign } else { Prec::Guard },
+        )
+    };
+    out
+}
+
+fn named(e: &Expr) -> Option<String> with Alloc {
+    match e {
+        Expr::At(_, x) | Expr::Borrow(_, x) | Expr::Deref(x, _) => named(x),
+        Expr::Var(x) => Some(x.clone()),
+        Expr::Field(x, f) => {
+            let of = named(x) ?? return None;
+            Some(String::from_fmt(f"{of}.{f}"))
+        },
+        _ => None,
+    }
+}
+
+// The place of the call at `s`.
+pub fn place_of(s: Site, places: &Places, sources: &Sources) -> Option<Place> with Panic {
+    let p = places.get(s.at)?;
+    if !s.lends { return Some(p) };
+    Some(Place { hi: call_end(p, sources) ?? p.hi, ..p })
+}
+
+// Where the method call ends whose receiver `p` is, or starts, as `s` does `s[i].get()`.
+fn call_end(p: Place, sources: &Sources) -> Option<u32> with Panic {
+    if sources.slice(p).starts_with(b"&") { return None };
+    let text = &sources.at(p.file).text[..];
+    let i = usize::from(p.hi);
+    let indexed = false;
+    loop {
+        while i < text.len && text[i] <= b' ' { i += 1 };
+        match *text.get(i)? {
+            b'[' => {
+                indexed = true;
+                i = closing(text, i)? + 1
+            },
+            b'.' => {
+                i += 1;
+                while i < text.len && is_word(text[i]) { i += 1 };
+                if text[i..].starts_with(b"::<") { i += text[i..].find(b">(")? + 1 };
+                if text.get(i).copied() == Some(b'(') {
+                    return Some(u32::try_from(closing(text, i)? + 1) ?? p.hi)
+                };
+                if !indexed { return None }
+            },
+            _ => return None,
+        }
+    }
+}
+
+// Where what `text` opens at `from` closes.
+fn closing(text: &[u8], from: usize) -> Option<usize> with Panic {
+    let (depth, quote) = (0u32, 0u8);
+    let i = from;
+    while i < text.len {
+        let c = text[i];
+        if quote != 0 {
+            if c == b'\\' { i += 1 } else if c == quote { quote = 0 }
+        } else if is_quote(text, i) {
+            quote = c
+        } else if c is b'(' | b'[' | b'{' {
+            depth += 1
+        } else if c is b')' | b']' | b'}' {
+            depth -|= 1;
+            if depth == 0 { return Some(i) }
+        };
+        i += 1
+    };
+    None
+}
+
+// Whether a string or a character starts at `i`, not a lifetime's name.
+fn is_quote(text: &[u8], i: usize) -> Bool with Panic {
+    text[i] == b'"' || text[i] == b'\'' && text[i + 1..].iter().take(3).any(|&d| d == b'\'')
+}
+
+// What is written at `at`, if anything is.
+fn text_at(at: Site, places: &Places, sources: &Sources) -> Option<&{sources} [u8]> with Panic {
+    let text = sources.slice(place_of(at, places, sources)?).trim();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn form_at(at: Site, places: &Places, sources: &Sources) -> Form with Panic {
+    let Some(text) = text_at(at, places, sources) else { return Form::Call };
+    if is_construct(text) { return Form::Call };
+    if text.starts_with(b"|") || text.starts_with(b"move") { return Form::Closure };
+    match called(text) {
+        Some((Some(_), _)) => Form::Method,
+        Some((None, _)) => Form::Call,
+        None => Form::Other,
+    }
+}
+
+// Of a `text` that is a call whole, `x.m(…)` or `f(…)`: the receiver, and the callee's name.
+fn called(text: &[u8]) -> Option<(Option<&[u8]>, &[u8])> with Panic {
+    if !text.ends_with(b")") { return None };
+    // The parenthesis that the last one closes.
+    let (open, depth, quote) = (None, 0u32, 0u8);
+    let i = 0usize;
+    while i < text.len {
+        let c = text[i];
+        if quote != 0 {
+            if c == b'\\' { i += 1 } else if c == quote { quote = 0 }
+        } else if is_quote(text, i) {
+            quote = c
+        } else if c == b'(' || c == b'[' || c == b'{' {
+            if depth == 0 { open = Some(i) };
+            depth += 1
+        } else if c == b')' || c == b']' || c == b'}' {
+            depth = depth.saturating_sub(1)
+        };
+        i += 1
+    };
+    let head = text[..open?].trim();
+    let from = head.len;
+    // Its turbofish stands between the name and the parentheses.
+    if head.ends_with(b">") { from = head.rfind(b"::<")? };
+    let head = &head[..from];
+    let from = head.len;
+    while 0 < from && is_word(head[from - 1]) { from -= 1 };
+    let (before, name) = (head[..from].trim(), &head[from..]);
+    if name.is_empty() { return None };
+    if let Some(x) = before.strip_suffix(b".") { return Some((Some(x.trim()), name)) };
+    if before.is_empty() || before.ends_with(b"::") { Some((None, name)) } else { None }
+}
+
+// Whether `text` starts a form that holds others, a label before it aside.
+fn is_construct(text: &[u8]) -> Bool with Panic {
+    let from = text;
+    if let (Some(rest), Some(i)) = (text.strip_prefix(b"'"), text.find_byte(b':')) {
+        if !rest[..i - 1].contains(&b'\'') { from = text[i + 1..].trim_start() }
+    };
+    first_word(from) is b"for" | b"while" | b"loop" | b"if" | b"match" | b"with" | b"unsafe"
+}
+
+fn here(text: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::from_slice(b"`");
+    let gap = false;
+    for &c in text {
+        if c <= b' ' {
+            gap = true;
+            continue
+        };
+        if replace(&mut gap, false) { out.push(b' ') };
+        out.push(c)
+    };
+    out.push(b'`');
+    if String::from_utf8_lossy(&out).char_count() > SHOWN +% 2 {
+        Buf::from_slice(b"this expression")
+    } else {
+        out
+    }
+}
+
+// `text` on one line, its first `SHOWN` characters and `…` where it has more.
+fn short(text: &[u8]) -> Buf<u8> with Alloc {
+    let out = String::new();
+    for c in String::from_utf8_lossy(text).chars(), i in 0usize.. {
+        if i == SHOWN {
+            out.push('…');
+            break
+        };
+        out.push(if c < ' ' { ' ' } else { c })
+    };
+    Buf::from_slice(out.as_bytes())
+}

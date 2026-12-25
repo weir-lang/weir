@@ -7,12 +7,14 @@
 // a `fn` type is how many such types are between it and its use, and which of its binders it is
 // (`Region::Bound`), so two types that differ in what they call it are one.
 use std::buf::{Buf};
-use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, Hasher};
 use std::id::{DeriveId, Id, Interner, ListInterner, Table};
+use std::map::{HashMap};
 use ast::{BoundAttr, BoundOptIn, Count, GroundSpec, Kind, Lane, Mutability, RegionClass};
 use elab::name;
 use elab::name::{Name};
-use table::{List};
+use table::{List, again, relisted};
 use token::{FloatTy, IntTy};
 
 pub struct TyId(pub u32): forget copy;
@@ -119,6 +121,9 @@ pub enum Ty: forget copy {
 pub struct FnTyId(pub u32): forget copy;
 
 pub struct FnTy: forget copy {
+    // What it calls the regions it binds, then its capabilities, which is no part of what type it is:
+    // of two that differ in that alone the first written says it for both.
+    pub called: List<Name>,
     // How many regions it binds.
     pub regions: u32,
     pub caps: List<CapTy>,
@@ -176,10 +181,29 @@ impl Hash for Len = DeriveHash;
 impl Eq for Ty = DeriveEq;
 impl Hash for Ty = DeriveHash;
 impl Id for FnTyId = DeriveId;
+
+impl Eq for FnTy {
+    fn eq(&self, o: &FnTy) -> Bool {
+        self.regions == o.regions
+            && self.caps == o.caps
+            && self.params == o.params
+            && self.ret == o.ret
+            && self.portable == o.portable
+    }
+}
+
+impl Hash for FnTy {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u32(self.regions);
+        self.caps.hash(h);
+        self.params.hash(h);
+        self.ret.hash(h);
+        self.portable.hash(h)
+    }
+}
+
 impl Eq for FnTyId = DeriveEq;
 impl Hash for FnTyId = DeriveHash;
-impl Eq for FnTy = DeriveEq;
-impl Hash for FnTy = DeriveHash;
 impl Eq for CapTy = DeriveEq;
 impl Hash for CapTy = DeriveHash;
 impl Id for BoundId = DeriveId;
@@ -250,6 +274,21 @@ effect Leaves {
     fn region(r: Region, depth: u32) -> Region;
 }
 
+// How many rows each table of `Types` has, the empty list one of each table of lists.
+pub struct Met: forget copy {
+    pub types: u32,
+    pub tys: u32,
+    pub fns: u32,
+    pub bounds: u32,
+    pub caps: u32,
+    pub names: u32,
+    pub kinds: u32,
+    pub attrs: u32,
+    pub opt_ins: u32,
+    pub atoms: u32,
+    pub insides: u32,
+}
+
 pub struct Types {
     rows: Interner<TyId, Ty>,
     marks: Table<TyId, Mentions>,
@@ -263,9 +302,64 @@ pub struct Types {
     pub opt_ins: ListInterner<List<BoundOptIn>, BoundOptIn>,
     pub atoms: ListInterner<List<RowAtom>, RowAtom>,
     pub insides: ListInterner<List<Inside>, Inside>,
+    // The fields of each data type at its arguments, asked for since every declaration was read;
+    // `None` until then (check::kind `parts`).
+    fields: Option<HashMap<TyId, List<TyId>>>,
 }
 
 impl Types {
+    // The same types at the same numbers.
+    pub fn copied(&self) -> Types with Alloc, Panic {
+        Types {
+            rows: again(&self.rows),
+            marks: self.marks.clone(),
+            tys: relisted(&self.tys),
+            fns: again(&self.fns),
+            bounds: again(&self.bounds),
+            caps: relisted(&self.caps),
+            names: relisted(&self.names),
+            kinds: relisted(&self.kinds),
+            attrs: relisted(&self.attrs),
+            opt_ins: relisted(&self.opt_ins),
+            atoms: relisted(&self.atoms),
+            insides: relisted(&self.insides),
+            fields: self.fields.clone(),
+        }
+    }
+
+    // What there is now.
+    pub fn met(&self) -> Met {
+        Met {
+            types: self.rows.len().wrap::<u32>(),
+            tys: self.tys.len().wrap::<u32>(),
+            fns: self.fns.len().wrap::<u32>(),
+            bounds: self.bounds.len().wrap::<u32>(),
+            caps: self.caps.len().wrap::<u32>(),
+            names: self.names.len().wrap::<u32>(),
+            kinds: self.kinds.len().wrap::<u32>(),
+            attrs: self.attrs.len().wrap::<u32>(),
+            opt_ins: self.opt_ins.len().wrap::<u32>(),
+            atoms: self.atoms.len().wrap::<u32>(),
+            insides: self.insides.len().wrap::<u32>(),
+        }
+    }
+
+    // Every declaration was read: what a type's fields are stays.
+    pub fn settle(&mut self) with Alloc {
+        if self.fields.is_none() { self.fields = Some(HashMap::new()) }
+    }
+
+    pub fn fields_of(&self, t: TyId) -> Option<&{self} [TyId]> with Panic {
+        Some(self.tys(*self.fields.as_ref()?.get(&t)?))
+    }
+
+    pub fn keeps_fields(&mut self, t: TyId, us: &[TyId]) with Alloc, Panic {
+        if self.fields.is_none() { return };
+        let l = self.list(us);
+        if let Some(fs) = &mut self.fields {
+            fs.insert(t, l);
+        }
+    }
     pub fn new() -> Types with Alloc, Panic {
         let t = Types {
             rows: Interner::new(),
@@ -280,6 +374,7 @@ impl Types {
             opt_ins: ListInterner::new(),
             atoms: ListInterner::new(),
             insides: ListInterner::new(),
+            fields: None,
         };
         let slice = TyId(14);
         for (ty, id) in [
@@ -336,6 +431,11 @@ impl Types {
 
     pub fn tys(&self, l: List<TyId>) -> &[TyId] with Panic {
         self.tys.at(l)
+    }
+
+    // The name `f` gives its `i`th region, or, past those, a capability of its.
+    pub fn name_in(&self, f: FnTy, i: usize) -> Option<Name> with Panic {
+        self.names.at(f.called).get(i).copied()
     }
 
     pub fn fn_id(&mut self, f: FnTy) -> FnTyId with Alloc, Panic {
@@ -750,6 +850,8 @@ pub struct Inst {
     pub ambient: Region,
     pub home: Region,
 }
+
+impl Clone for Inst = DeriveClone;
 
 impl Inst {
     // Nothing replaced.

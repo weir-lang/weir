@@ -1,0 +1,122 @@
+// What is asked of each unit once every unit is judged, and with it what each does (check::row): what
+// its values may reach, over the acts that check::origin kept.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use check::backings::{Backs};
+use check::barred;
+use check::prints::{Prints};
+use check::beside::{canonical};
+use check::cx::{Cx};
+use check::envelope::{envelopes};
+use check::escape;
+use check::migrate::{Sum, migrates};
+use check::moves::{keeping};
+use check::nodes::{follow};
+use check::origin;
+use check::report::{Report};
+use check::row::{Did, Follow};
+use check::spawn::{spawned};
+use check::nature::{Nature};
+use check::supply::{Need, What};
+use check::twin::{Pass, Told, Twins};
+use elab::name;
+use many::{Many};
+
+// The most times the units are gone over for what each answers of its callees' answers.
+const ROUNDS: usize = 4;
+
+// What is learnt of the units.
+pub struct Learnt {
+    pub units: Follow,
+    // What each needs of its parameters.
+    pub needs: Buf<(usize, Need)>,
+    // By unit, what moves its frames.
+    pub moves: Buf<Sum>,
+    pub backs: Backs,
+    pub prints: Prints,
+}
+
+// Judges what every unit of `all` holds; what each needs of its parameters is added to `needs`.
+pub fn judge(cx: &mut Cx, all: Follow, needs: Buf<(usize, Need)>) -> Learnt with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Report,
+{
+    cx.enter(name::NONE);
+    let tried = cx.trials.len();
+    barred::notes(cx, &all);
+    let turns = turns(cx, &all);
+    let kept = replace(&mut cx.kept, Buf::new());
+    let twins = Twins::new(cx, &all, turns, kept);
+    for _ in 0..ROUNDS { if !twins.goes(&all, Pass::Answers) { break } };
+    for _ in 0..ROUNDS { if !twins.goes(&all, Pass::Learns) { break } };
+    twins.goes(&all, Pass::Judges);
+    let Told { moves, besides, backs, prints } = twins.end(cx, &mut needs);
+    // An abort that a callback may not take is known by now of what is lost where it is called.
+    if tried < cx.trials.len() {
+        cx.envelopes.clear();
+        needs.extend_from_slice(&envelopes(cx, &all))
+    };
+    for &(u, of) in &cx.shares { needs.push((u, Need { of, is: What::Is(Nature::Shared) })) };
+    needs.extend_from_slice(&cx.asked);
+    pass();
+    canonical(cx, &all, &besides);
+    pass();
+    all.keeps = keeping(&all, &moves);
+    spawned(cx, &all, &moves, &mut needs);
+    pass();
+    let (units, needs, moves) = migrates(cx, all, moves, needs);
+    Learnt { units, needs, moves, backs, prints }
+}
+
+// The units in turns, each after the turns of those it runs, where they do not run each other: what one
+// does to its callers is known there.
+fn turns(cx: &Cx, all: &Follow) -> Buf<Buf<usize>> with Alloc, Panic {
+    let out: Buf<Buf<usize>> = Buf::new();
+    let turn: Buf<Option<usize>> = Buf::new();
+    turn.resize(all.units.len(), None);
+    let seen: BitSet<usize> = BitSet::new();
+    // The units being followed, each with those left to follow of it and the turn after theirs so far.
+    let open: Buf<(usize, Buf<usize>, usize)> = Buf::new();
+    for u in 0..all.units.len() {
+        if !seen.insert(u) { continue };
+        open.push((u, runs(cx, all, u), 0));
+        while let Some((v, left, at)) = open.pop() {
+            let w = left.last().copied() ?? {
+                turn[v] = Some(at);
+                while out.len() <= at { out.push(Buf::new()) };
+                out[at].push(v);
+                continue
+            };
+            // Followed first, then met here again.
+            if seen.insert(w) {
+                open.push((v, left, at));
+                open.push((w, runs(cx, all, w), 0));
+                continue
+            };
+            left.pop();
+            if let Some(t) = turn[w] { at = at.max(t + 1) };
+            open.push((v, left, at))
+        }
+    };
+    out
+}
+
+// The units that `u` may run, the last first.
+fn runs(cx: &Cx, all: &Follow, u: usize) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    for &(_, a) in all.placed(u).iter().rev() {
+        if !(a.did is Did::Call(_, _) | Did::Install(_, _, _) | Did::Ends(_, _)) { continue };
+        for (v, _) in &all.supplied(cx, a) { out.push(*v) }
+    };
+    out
+}
+
+// Goes over what the unit answers with; whether anything more was found.
+pub fn answers(cx: &mut Cx, all: &Follow) -> Bool with Alloc, Panic {
+    origin::leads(cx, all);
+    if !escape::hands_on(cx) { return false };
+    if let Some(f) = follow(cx) { escape::answers(cx, &f) } else { false }
+}

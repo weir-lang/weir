@@ -14,44 +14,54 @@ pub struct Root: forget copy {
     pub only: Bool,
     // Whether an op of it may leave the code that performs it.
     pub leaves: Bool,
+    // The ground atoms its clauses do, those of the root's handlers they run among them, a bit each
+    // (check::limits `bit`; R-BoundSupply clause 3).
+    pub ground: u8,
 }
 
-const fn supplied(name: Str) -> Root {
-    Root { name, only: false, leaves: false }
+const HEAP: u8 = 1;
+const BLOCK: u8 = 2;
+const IO: u8 = 4;
+const HALT: u8 = 8;
+const THREAD: u8 = 16;
+
+const fn supplied(name: Str, ground: u8) -> Root {
+    Root { name, only: false, leaves: false, ground }
 }
 
-const fn only(name: Str) -> Root {
-    Root { name, only: true, leaves: false }
+const fn only(name: Str, ground: u8) -> Root {
+    Root { name, only: true, leaves: false, ground }
 }
 
 const fn leaves(name: Str) -> Root {
-    Root { name, only: false, leaves: true }
+    Root { name, only: false, leaves: true, ground: 0 }
 }
 
 const ROOT: [Root; 21] = [
-    supplied("Panic"),
-    supplied("Fatal"),
-    supplied("Process"),
+    // It formats its message on the heap and writes it, each of which blocks.
+    supplied("Panic", HEAP | BLOCK | IO | HALT),
+    supplied("Fatal", HEAP | BLOCK | IO | HALT),
+    supplied("Process", HALT),
     leaves("Throw"),
-    supplied("Signal"),
-    supplied("Stderr"),
-    supplied("Stdout"),
-    supplied("Stdin"),
-    supplied("Terminal"),
-    supplied("Alloc"),
-    supplied("Free"),
-    only("Reactor"),
-    only("Sys"),
-    only("Loopback"),
-    only("Threads"),
-    only("Lock"),
-    supplied("Env"),
+    supplied("Signal", 0),
+    supplied("Stderr", IO | BLOCK),
+    supplied("Stdout", IO | BLOCK),
+    supplied("Stdin", IO | BLOCK),
+    supplied("Terminal", 0),
+    supplied("Alloc", HEAP | BLOCK | HALT),
+    supplied("Free", HEAP | BLOCK | HALT),
+    only("Reactor", IO | BLOCK),
+    only("Sys", IO | BLOCK),
+    only("Loopback", IO | BLOCK),
+    only("Threads", THREAD | HEAP | BLOCK),
+    only("Lock", BLOCK),
+    supplied("Env", 0),
     leaves("Exit"),
-    only("Cpu"),
+    only("Cpu", 0),
     // No handler of a program's may prove a feature, or name the instruction set it is compiled for
     // (clauses 1 and 9).
-    only("Isa"),
-    only("Bmi2"),
+    only("Isa", 0),
+    only("Bmi2", 0),
 ];
 
 // The effects among them whose handler is the prelude's: the root hands them to nobody.
@@ -65,14 +75,17 @@ pub fn root(cx: &Cx, n: Name) -> Option<Root> with Panic {
     None
 }
 
-// Whether a program may handle `e`: an effect whose capability serves as none of those whose
-// handlers are the root's or the prelude's (W-Cap clause 7).
-pub fn is_handled(cx: &Cx, e: EffectId) -> Bool with Panic {
-    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
-        let text = cx.names.text(cx.prog.effect(i).name);
-        for &r in &ROOT { if r.only && r.name.as_bytes() == text { return false } }
-    };
-    true
+// The effect whose handlers are the root's or the prelude's alone that a capability of `e` serves as:
+// no program handles `e` (W-Cap clause 7).
+pub fn reserved(cx: &Cx, e: EffectId) -> Option<Str> with Panic {
+    let includes = rows(&cx.prog.effect_ids, cx.prog.effect(e).includes);
+    let has = |n: Str| includes.iter().any(
+        |i| cx.names.text(cx.prog.effect(*i).name) == n.as_bytes(),
+    );
+    // The widest feature, which includes the others.
+    for &f in FEATURES.iter().rev() { if has(f) { return Some(f) } };
+    for r in &ROOT { if r.only && has(r.name) { return Some(r.name) } };
+    None
 }
 
 // The effects whose handlers prove that the CPU has a feature.

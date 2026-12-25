@@ -1,0 +1,68 @@
+// Which units a fixpoint over a program's units goes over again. What a unit does turns on what those
+// it runs do, so once every unit was gone over, one whose callees learnt nothing new since has nothing
+// new itself.
+use std::buf::{Buf};
+use check::cx::{Cx};
+use check::row::{Follow, Unit_};
+
+pub struct Rerun {
+    // By unit, those that may run it, and the units beside a clause or a `finally`.
+    callers: Buf<Buf<usize>>,
+    // Whether a unit is a `finally`, of which more is asked than what is known of it: what its own
+    // callees do before it resumes.
+    relays: Buf<Bool>,
+    // Whether a unit is to be gone over.
+    due: Buf<Bool>,
+    more: Bool,
+}
+
+impl Rerun {
+    // Every unit of `f` is due.
+    pub fn new(cx: &Cx, f: &Follow) -> Rerun with Alloc, Panic {
+        let a = Rerun { callers: Buf::new(), relays: Buf::new(), due: Buf::new(), more: true };
+        for u in &f.units {
+            a.callers.push(Buf::new());
+            a.relays.push(u.is is Unit_::Finally(_));
+            a.due.push(true)
+        };
+        for u in 0..f.units.len() {
+            for &(_, act) in &f.everywhere(u) { for &v in &f.runs(act) { a.runs(u, v) } };
+            for &g in &f.gifts(cx, u) { for (v, _) in &f.pool_glue(cx, g) { a.runs(u, *v) } };
+            let (Unit_::Clause(h, _) | Unit_::Finally(h)) = f.units[u].is else { continue };
+            let s = f.units_of(h);
+            for v in usize::from(s.at)..usize::from(s.at + s.len) { a.runs(u, v) }
+        };
+        a
+    }
+
+    fn runs(&mut self, u: usize, v: usize) with Alloc, Panic {
+        if self.callers[v].last().copied() != Some(u) { self.callers[v].push(u) }
+    }
+
+    // Whether another round is to be made, which it starts.
+    pub fn round(&mut self) -> Bool {
+        replace(&mut self.more, false)
+    }
+
+    // Whether `u` is due, which it is no more.
+    pub fn takes(&mut self, u: usize) -> Bool with Panic {
+        // Not a `replace` there, which asks of the callers that no panic unwinds.
+        let was = self.due[u];
+        self.due[u] = false;
+        was
+    }
+
+    // Something new is known of `u`, or of what it runs.
+    pub fn learnt(&mut self, u: usize) with Alloc, Panic {
+        self.more = true;
+        let of: Buf<usize> = Buf::from_slice(&[u]);
+        let i = 0usize;
+        while i < of.len() {
+            for &c in &self.callers[of[i]] {
+                self.due[c] = true;
+                if self.relays[c] && !of.contains(&c) { of.push(c) }
+            };
+            i += 1
+        }
+    }
+}

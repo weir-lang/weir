@@ -4,23 +4,28 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::map::{HashMap};
+use std::string::{String};
 use ast;
 use ast::{CapArg, Expr, ParamSort, Program};
 use check::cx::{Cx};
 use check::cycles::{Edge, components};
-use check::decl::{Item, count};
+use check::decl::{Item, Shape, count};
 use check::kind::{parts};
 use check::parts::{Naming, Part, Visit, bodies, named, names_of};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, told};
+use check::show;
 use check::types::{DataId, ParamId, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
+use print_ty::{In};
 use table::{Span, put, rows};
 
 pub fn finite(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
-    let ends = generic(cx, p);
-    capable(cx, p);
-    sized(cx, ends)
+    let found = generic(cx, p);
+    if !found.is_empty() { cx.expands() };
+    sized(cx, found.is_empty());
+    grows(cx, p, &found);
+    capable(cx, p)
 }
 
 // A place of a list a declaration has: its type parameters', or its capabilities'.
@@ -38,6 +43,8 @@ struct Flow: forget copy {
     to: Slot,
     grows: Bool,
     line: u32,
+    // The handler whose instance holds what is handed on; `NONE`: a type argument, or none does.
+    through: Name = name::NONE,
 }
 
 // The flows on a cycle, and that grow: each makes a new instance at each turn.
@@ -62,9 +69,9 @@ fn numbered(ids: &mut HashMap<Slot, u32>, s: Slot) -> u32 with Alloc, Panic {
     *ids.get_or_insert(s, next)
 }
 
-// The type parameters of each generic item, and the arguments it writes that mention one; whether
-// no item has infinitely many instances.
-fn generic(cx: &mut Cx, p: &Program) -> Bool with Alloc, Panic, Report {
+// Where a generic item leads back to itself at an ever larger argument: none where no item has
+// infinitely many instances.
+fn generic(cx: &mut Cx, p: &Program) -> Buf<Flow> with Alloc, Panic {
     let g = Generic { of: name::NONE, own: Buf::new(), line: 0, flows: Buf::new() };
     for i in &p.items {
         let (n, ps) = match i {
@@ -87,17 +94,93 @@ fn generic(cx: &mut Cx, p: &Program) -> Bool with Alloc, Panic, Report {
         with Uses(cx, &mut g);
         names_of(i)
     };
-    let found = endless(&g.flows);
-    // One report an item, for the first of its parameters that grows, where it first does.
-    for f in &found, k in 0.. {
+    endless(&g.flows)
+}
+
+// Reports the flows `found` of `generic`: one an item, for the first of its parameters that grows,
+// where it first does.
+fn grows(cx: &mut Cx, p: &Program, found: &[Flow]) with Alloc, Panic, Report {
+    for f in found, k in 0.. {
         let first = true;
-        for h in &found, j in 0.. {
+        for h in found, j in 0.. {
             if f.from.of != h.from.of { continue };
             first &= f.from.at < h.from.at || f.from.at == h.from.at && k <= j
         };
-        if first { wrong(Rule::Type, f.line) }
+        if first {
+            let what = used(cx, p, *f);
+            tells(Rule::Type, f.line, || {
+                let of = show::text(cx, f.from.of);
+                told(
+                    f"`{of}` uses `{what}`, which leads back to `{of}` at an ever larger type argument, so monomorphisation would not terminate",
+                )
+            })
+        }
+    }
+}
+
+// What `f` hands a type parameter on to, as its item writes it: `W<Option<T>>`.
+fn used(cx: &mut Cx, p: &Program, f: Flow) -> String with Alloc, Panic {
+    let out = show::text(cx, f.to.of);
+    for i in &p.items {
+        let n = i.name() ?? continue;
+        if cx.names.of(n.as_bytes()) != f.from.of { continue };
+        with Written(cx, f, 0, false, &mut out);
+        names_of(i)
     };
-    found.is_empty()
+    out
+}
+
+// Finds the text of the use that `of` is: the first there of what it hands on to.
+handler Written(
+    mut cx: &mut Cx,
+    of: Flow,
+    mut line: u32,
+    mut met: Bool,
+    mut out: &mut String,
+) for Naming with Alloc, Panic {
+    fallible fn at(line) {
+        self.line = line
+    }
+    fallible fn item(n, args) {
+        if self.line != self.of.line || self.met || item_of(self.cx, n) != self.of.to.of { return };
+        // It may write several of one item, one in the other's arguments.
+        let of = self.of;
+        if !mentioned(self.cx, args).iter().any(|a| a.at == of.to.at && a.grows) { return };
+        self.met = true;
+        *self.out = applied(&show::text(self.cx, of.to.of), args)
+    }
+    fallible fn cap(c) {
+        if self.line != self.of.line || c.effect_args.is_empty() { return };
+        if self.cx.names.of(c.effect.as_bytes()) == self.of.to.of {
+            *self.out = applied(&c.effect, &c.effect_args)
+        }
+    }
+    fallible fn installed(_n, _args) {}
+    fallible fn instance(_n, _args) {}
+    fallible fn bare(_n) {}
+    fallible fn param(_n) {}
+    fallible fn value(_n) {}
+    fallible fn constant(_n) {}
+    fallible fn length(_n) {}
+    fallible fn term(_n) {}
+    fallible fn limit(_n) {}
+    fallible fn listed(_n) {}
+}
+
+fn applied(n: &String, args: &Buf<ast::Ty>) -> String with Alloc {
+    let out = String::from_fmt(f"{n}<");
+    for t in args, i in 0.. { out.push_fmt(f"{if 0 < i { ", " } else { "" }}{In(t)}") };
+    out.push_str(">");
+    out
+}
+
+// The item that arguments written after `n` are of: a variant's, its enum.
+fn item_of(cx: &mut Cx, n: &String) -> Name with Alloc, Panic {
+    let n = cx.names.of(n.as_bytes());
+    match cx.item(n) {
+        Some(Item::Variant(d, _)) => cx.prog.data(d).name,
+        _ => n,
+    }
 }
 
 struct Generic {
@@ -142,12 +225,7 @@ handler Uses(mut cx: &mut Cx, mut g: &mut Generic) for Naming with Alloc, Panic 
         self.g.line = line
     }
     fallible fn item(n, args) {
-        let n = self.cx.names.of(n.as_bytes());
-        // A variant's arguments are its enum's.
-        let to = match self.cx.item(n) {
-            Some(Item::Variant(d, _)) => self.cx.prog.data(d).name,
-            _ => n,
-        };
+        let to = item_of(self.cx, n);
         let args = mentioned(self.cx, args);
         self.g.hands(to, &args)
     }
@@ -162,6 +240,7 @@ handler Uses(mut cx: &mut Cx, mut g: &mut Generic) for Naming with Alloc, Panic 
     fallible fn param(_n) {}
     fallible fn value(_n) {}
     fallible fn constant(_n) {}
+    fallible fn length(_n) {}
     fallible fn term(_n) {}
     fallible fn limit(_n) {}
     fallible fn listed(_n) {}
@@ -194,6 +273,7 @@ handler Params(mut cx: &mut Cx, out: &mut Buf<Arg>, at: u32, grows: Bool) for Na
     fallible fn bare(_n) {}
     fallible fn value(_n) {}
     fallible fn constant(_n) {}
+    fallible fn length(_n) {}
     fallible fn term(_n) {}
     fallible fn limit(_n) {}
     fallible fn listed(_n) {}
@@ -227,19 +307,27 @@ fn capable(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
             bodies(i)
         }
     };
-    let told: Buf<Name> = Buf::new();
+    let met: Buf<Name> = Buf::new();
+    let cx = &*cx;
     for f in &endless(&supplies.flows) {
-        if told.contains(&f.to.of) { continue };
-        told.push(f.to.of);
-        wrong(Rule::Type, f.line)
+        if met.contains(&f.to.of) { continue };
+        met.push(f.to.of);
+        tells(
+            Rule::Type,
+            f.line,
+            || told(
+                f"`{show::text(cx, f.to.of)}` is instantiated inside its own instances, each a new one (`{show::text(cx, f.to.of)}[{show::text(cx, f.through)}[…]]`), so its monomorphisation would not end: a recursive call under a forwarding handler installed around it makes a new instance per level",
+            ),
+        )
     }
 }
 
-// A capability in scope: which of the unit's it holds, and whether in an instance of its own.
+// A capability in scope: which of the unit's it holds, and whether in an instance of its own, of what
+// handler, else `NONE`.
 struct Holds: forget copy {
     name: Name,
     held: Span<u32>,
-    made: Bool,
+    made: Name,
     // It is in scope in the parts deeper than this.
     depth: u32,
 }
@@ -271,8 +359,8 @@ impl Supplies {
         }
     }
 
-    // The unit's own parameters `n` holds, in `out`, and whether in an instance made for them.
-    fn reads(&self, n: Name, out: &mut Buf<u32>) -> Bool with Alloc, Panic {
+    // The unit's own parameters `n` holds, in `out`, and the handler of the instance made for them.
+    fn reads(&self, n: Name, out: &mut Buf<u32>) -> Name with Alloc, Panic {
         for h in self.scope.iter().rev() {
             if h.name == n {
                 out.extend_from_slice(rows(&self.held, h.held));
@@ -280,29 +368,29 @@ impl Supplies {
             }
         };
         if let Some(i) = self.own.iter().position(|o| *o == n) { out.push(count(i)) };
-        false
+        name::NONE
     }
 
     // `to` is handed `caps` at `line`.
     fn supply(&mut self, to: Name, caps: &[Name], line: u32) with Alloc, Panic {
         for &c in caps, at in 0u32.. {
             let ps: Buf<u32> = Buf::new();
-            let grows = self.reads(c, &mut ps);
+            let through = self.reads(c, &mut ps);
             for &p in &ps {
                 let (from, to) = (Slot { of: self.of, at: p }, Slot { of: to, at });
-                self.flows.push(Flow { from, to, grows, line })
+                self.flows.push(Flow { from, to, grows: through != name::NONE, line, through })
             }
         }
     }
 
-    // The body of the form `depth` deep has `cap`, made of `caps`.
-    fn make(&mut self, cap: Name, caps: &[Name], depth: u32) with Alloc, Panic {
+    // The body of the form `depth` deep has `cap`, an instance of `made` over `caps`.
+    fn make(&mut self, cap: Name, made: Name, caps: &[Name], depth: u32) with Alloc, Panic {
         let ps: Buf<u32> = Buf::new();
         for &c in caps {
             self.reads(c, &mut ps);
         };
         let held = put(&mut self.held, &ps);
-        self.next.push(Holds { name: cap, held, made: true, depth })
+        self.next.push(Holds { name: cap, held, made, depth })
     }
 }
 
@@ -321,17 +409,18 @@ handler Supplied(mut cx: &mut Cx, mut s: &mut Supplies) for Visit with Alloc, Pa
                 let cap = self.cx.names.of(w.cap.as_bytes());
                 let caps = given(self.cx, &w.caps);
                 self.s.supply(to, &caps, line);
-                self.s.make(cap, &caps, depth)
+                self.s.make(cap, to, &caps, depth)
             },
             Expr::WithCanon(w) => {
                 let cap = self.cx.names.of(w.cap.as_bytes());
                 let caps = given(self.cx, &w.caps);
-                self.s.make(cap, &caps, depth)
+                let of = self.cx.names.of(w.effect.as_bytes());
+                self.s.make(cap, of, &caps, depth)
             },
             Expr::Closure(c) => {
                 for q in &c.caps {
                     let name = self.cx.names.of(q.name.as_bytes());
-                    self.s.scope.push(Holds { name, held: Span::none(), made: false, depth })
+                    self.s.scope.push(Holds { name, held: Span::none(), made: name::NONE, depth })
                 }
             },
             _ => (),
@@ -344,8 +433,8 @@ fn given(cx: &mut Cx, cs: &Buf<CapArg>) -> Buf<Name> with Alloc, Panic {
     let out: Buf<Name> = Buf::new();
     for c in cs {
         out.push(match c {
-            CapArg::Name(n) => cx.names.of(n.as_bytes()),
-            CapArg::Region(_, _) => name::NONE,
+            CapArg::Name(n, _) => cx.names.of(n.as_bytes()),
+            CapArg::Region(_, _, _) => name::NONE,
         })
     };
     out
@@ -375,7 +464,15 @@ fn sized(cx: &mut Cx, ends: Bool) with Alloc, Panic, Report {
     for d in 0..count(n) {
         if !cyclic[usize::from(d)] { continue };
         let row = cx.prog.data(DataId(d));
-        if holds_itself(cx, DataId(d), ends) { wrong(Rule::Type, row.site.line) }
+        if row.site.given { continue };
+        if holds_itself(cx, DataId(d), ends) {
+            tells(Rule::Type, row.site.line, || {
+                let what = if row.shape is Shape::Struct(_) { "field" } else { "payload" };
+                told(
+                    f"`{show::text(cx, row.name)}` holds itself by value, so it has no finite size: put the recursive {what} in a `Box`",
+                )
+            })
+        }
     }
 }
 

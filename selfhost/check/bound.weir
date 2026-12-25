@@ -6,85 +6,114 @@
 // judged once they are full (`settle`). An answer depends on the arguments and regions alone: a type
 // parameter among them is its own row.
 use std::buf::{Buf};
+use std::string::{String};
+use ast::{Destr};
 use check::canon;
 use check::cx::{Cx, Instance, Met, Pending};
 use check::decl::{EffectAt, TParam};
 use check::kind;
-use check::report::{Report, Rule};
-use check::types::{NEVER, ParamId, Region, TyId};
+use check::report::{Report, Rule, told};
+use check::show;
+use check::show::{Whom};
+use check::types::{NEVER, ParamId, Region, Ty, TyId};
 use elab::name;
+use place::{NOWHERE};
+use print_ty::{destr_name};
 use table::{List, Span, rows};
 
-// Whether `args` are as many as the type parameters among `ps`, none of them `!`; reported where they
-// are not, and where one is outside its bound.
-pub fn instantiable(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>) -> Bool with
+// Whether `args` are as many as the type parameters among `ps`, those of `what`, none of them `!`;
+// reported where they are not, and where one is outside its bound.
+pub fn instantiable(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, what: Whom) -> Bool with
     Alloc,
     Panic,
     Report,
 {
     let r = cx.here.ambient;
-    instantiable_in(cx, ps, args, r)
+    instantiable_in(cx, ps, args, r, what)
 }
 
 // `instantiable` where the declaration's `_` is `served`, in which its `canon` bounds resolve.
-pub fn instantiable_in(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, served: Region) -> Bool with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn instantiable_in(
+    cx: &mut Cx,
+    ps: Span<TParam>,
+    args: List<TyId>,
+    served: Region,
+    what: Whom,
+) -> Bool with Alloc, Panic, Report {
     let wanted = 0usize;
     for p in rows(&cx.prog.tparams, ps) { if p.is_type() { wanted += 1 } };
-    if cx.types.tys(args).len() != wanted {
-        cx.wrong(Rule::TypeArity);
+    let given = cx.types.tys(args).len();
+    if given != wanted {
+        tells(
+            Rule::TypeArity,
+            cx.at,
+            || told(f"{show::whom(cx, what)} takes {wanted} type arguments, {given} given"),
+        );
         return false
     };
     // No value has type `!`, so a type at it says nothing of the code around.
-    if cx.types.tys(args).contains(&NEVER) {
-        cx.wrong(Rule::TypeBound);
+    if let Some(i) = cx.types.tys(args).iter().position(|t| *t == NEVER) {
+        never(cx, ps, i, what);
         return false
     };
     if wanted != 0 {
         let ambient = cx.here.ambient;
-        ask(cx, Instance { of: ParamId(ps.at), count: ps.len, args, served, ambient, under: None })
+        let i = Instance { of: ParamId(ps.at), count: ps.len, args, served, ambient, under: None };
+        ask(cx, i, what)
     };
     true
 }
 
+// Reports `!` for the type parameter at `i` among `ps`.
+fn never(cx: &Cx, ps: Span<TParam>, i: usize, what: Whom) with Alloc, Panic, Report {
+    tells(Rule::TypeBound, cx.targ_at(i), || {
+        let p = rows(&cx.prog.tparams, ps).iter().filter(|p| p.is_type()).nth(i);
+        let p = p.expect("an argument has its parameter").name;
+        told(
+            f"`!` cannot instantiate type parameter `{show::text(cx, p)}` of {show::whom(cx, what)}",
+        )
+    })
+}
+
 // Judges `i`, now or once the tables are full.
-fn ask(cx: &mut Cx, i: Instance) with Alloc, Panic, Report {
-    let line = cx.at;
+fn ask(cx: &mut Cx, i: Instance, what: Whom) with Alloc, Panic, Report {
+    let (line, targs) = (cx.at, cx.targs);
     match &mut cx.pending {
-        Some(ps) => ps.push(Pending { of: i, line }),
-        None => judge(cx, i),
+        Some(ps) => ps.push(Pending { of: i, line, what, targs }),
+        None => judge(cx, i, what),
     }
 }
 
 // Judges `args` for the type parameters among `ps` of what a `canon` declaration of `under` names,
 // resolved as its own requirement (R-Canon clause 5).
-pub fn instantiable_under(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, under: EffectAt) with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn instantiable_under(
+    cx: &mut Cx,
+    ps: Span<TParam>,
+    args: List<TyId>,
+    under: EffectAt,
+    what: Whom,
+) with Alloc, Panic, Report {
     let r = cx.here.ambient;
     let (of, under) = (ParamId(ps.at), Some(under));
-    judge(cx, Instance { of, count: ps.len, args, served: r, ambient: r, under })
+    judge(cx, Instance { of, count: ps.len, args, served: r, ambient: r, under }, what)
 }
 
 // Judges what was kept while the tables were read, which are full now.
 pub fn settle(cx: &mut Cx) with Alloc, Panic, Report {
     canon::find_traits(cx);
-    let Some(kept) = replace(&mut cx.pending, None) else { return };
+    let Some(kept) = cx.pending.take() else { return };
     unit(b"");
     for &p in &kept {
         cx.at = p.line;
+        cx.targs = p.targs;
         cx.here.ambient = p.of.ambient;
-        judge(cx, p.of)
+        judge(cx, p.of, p.what)
     };
+    cx.targs = NOWHERE;
     cx.enter(name::NONE)
 }
 
-fn judge(cx: &mut Cx, i: Instance) with Alloc, Panic, Report {
+fn judge(cx: &mut Cx, i: Instance, what: Whom) with Alloc, Panic, Report {
     let met = match cx.judged.get(&i) {
         Some(&m) => m,
         None => {
@@ -93,14 +122,22 @@ fn judge(cx: &mut Cx, i: Instance) with Alloc, Panic, Report {
             m
         },
     };
-    if !met.kinds {
-        cx.wrong(Rule::TypeBound);
-    };
-    if !met.fields {
-        cx.wrong(Rule::Reflect);
-    };
-    if !met.canons {
-        cx.wrong(Rule::Canon);
+    if met.kinds && met.fields && met.canons { return };
+    let ps: Span<TParam> = Span { at: i.of.0, len: i.count };
+    let inst = cx.prog.inst(&cx.types, ps, i.args);
+    inst.ambient = i.served;
+    let line = cx.at;
+    for k in 0..inst.types.len() {
+        let (p, t) = inst.types[k];
+        if t == NEVER || cx.types.has_error(t) { continue };
+        cx.at = cx.targ_at(k);
+        let row = cx.prog.tparam(p);
+        for &k in &misses(cx, row, t) {
+            tells(Rule::TypeBound, cx.at, || told(&say_kind(cx, k, row, t, &show::whom(cx, what))))
+        };
+        if !met.fields { canon::unreflected(cx, p, t, i, what) };
+        if !met.canons { canon::unserved(cx, p, t, &inst, i, what) };
+        cx.at = line
     }
 }
 
@@ -112,7 +149,7 @@ fn met(cx: &mut Cx, i: Instance) -> Met with Alloc, Panic {
     let out = Met { kinds: true, fields: true, canons: true };
     for &(p, t) in &inst.types {
         if cx.types.has_error(t) { continue };
-        if !admits(cx, cx.prog.tparam(p), t) { out.kinds = false };
+        if !misses(cx, cx.prog.tparam(p), t).is_empty() { out.kinds = false };
         if t == NEVER { continue };
         if !canon::reflects(cx, p, t, i) { out.fields = false };
         if !canon::served(cx, p, t, &inst, i) { out.canons = false }
@@ -120,12 +157,72 @@ fn met(cx: &mut Cx, i: Instance) -> Met with Alloc, Panic {
     out
 }
 
-// Whether `t` is of the kinds parameter `p` declares.
-pub fn admits(cx: &mut Cx, p: TParam, t: TyId) -> Bool with Alloc, Panic {
-    t != NEVER
-        && cx.destr(t) <= kind::bound_destr(p)
-        && (!p.copy || cx.is_copy(t) && !cx.has_mut(t) && !cx.shares_writer(t))
-        && (!p.portable || cx.portable(t))
-        && (p.fix || !cx.is_fix(t))
-        && (!p.owned || !cx.borrows(t))
+// A kind that a parameter declares and its instance is not of.
+pub enum Miss: forget copy {
+    Never,
+    // It ends as this one asks.
+    Destr(Destr),
+    Copy,
+    // It copies, and its copies would write one place: past a handle, or an `&mut` where not.
+    Writer(Bool),
+    Portable,
+    Fix,
+    Owned,
+}
+
+// Each kind that parameter `p` declares and `t` is not of.
+pub fn misses(cx: &mut Cx, p: TParam, t: TyId) -> Buf<Miss> with Alloc, Panic {
+    let out: Buf<Miss> = Buf::new();
+    if t == NEVER {
+        out.push(Miss::Never);
+        return out
+    };
+    // Of what kind one that nothing declares would be is not known.
+    if let Ty::Named(d, _, _) = cx.ty(t) { if cx.prog.is_lost(d) { return out } };
+    let got = cx.destr(t);
+    if kind::bound_destr(p) < got { out.push(Miss::Destr(got)) };
+    if p.copy {
+        if !cx.is_copy(t) {
+            out.push(Miss::Copy)
+        } else if cx.has_mut(t) {
+            out.push(Miss::Writer(false))
+        } else if cx.shares_writer(t) {
+            out.push(Miss::Writer(true))
+        }
+    };
+    if p.portable && !cx.portable(t) { out.push(Miss::Portable) };
+    if !p.fix && cx.is_fix(t) { out.push(Miss::Fix) };
+    if p.owned && cx.borrows(t) { out.push(Miss::Owned) };
+    out
+}
+
+// What a message says of `t`, outside parameter `p` of `of` by `m`.
+pub fn say_kind(cx: &Cx, m: Miss, p: TParam, t: TyId, of: &String) -> String with Alloc, Panic {
+    let (q, t_) = (show::text(cx, p.name), show::ty(cx, t));
+    match m {
+        Never => String::from_fmt(f"`!` cannot instantiate type parameter `{q}` of {of}"),
+        Destr(got) => String::from_fmt(
+            f"`{t_}` is `{destr_name(got)}`, which does not satisfy `{q}: {destr_name(kind::bound_destr(p))}` of {of}",
+        ),
+        Copy => String::from_fmt(f"`{t_}` is not `copy`, which `{q}: copy` of {of} requires"),
+        Writer(handle) => String::from_fmt(
+            f"`{t_}` reaches {if handle { "a region handle" } else { "an `&mut`" }}, which `{q}: copy` of {of} does not admit: its copies would be writers of the same storage",
+        ),
+        Portable => String::from_fmt(
+            f"`{t_}` is not `portable`, which `{q}: portable` of {of} requires",
+        ),
+        Fix => String::from_fmt(
+            f"`{t_}` is `fix`, which movable `{q}` of {of} does not admit (declare `{q}: fix`)",
+        ),
+        Owned => {
+            let hint = if cx.ty(t) is Ty::Param(_) {
+                ""
+            } else {
+                ": hand it a value that holds none (a copy of what the borrow reaches, an index into its storage, or an owned box)"
+            };
+            String::from_fmt(
+                f"`{t_}` may hold a borrow, which `{q}: owned` of {of} does not admit{hint}",
+            )
+        },
+    }
 }

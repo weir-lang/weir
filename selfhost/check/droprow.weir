@@ -5,20 +5,27 @@
 // an edge is no matter of this module (clauses 4 to 7).
 use std::buf::{Buf};
 use std::set::{HashSet};
-use ast::{DestroyExpr};
-use check::cx::{Bound, CapId, Cx, LocalId, Source};
+use ast::{CapArg, DestroyExpr};
+use check::cx::{Awaited, Bound, CapId, Cx, LocalId, Source};
 use check::decl::{CapParam, EffectAt, TParam};
+use check::ending::{end, judge};
 use check::fix::{Given, dropped, given_all, serves_as, taken};
-use check::installs::{By, keep_glue, note_hand};
+use check::installs::{By, keep_glue, note_hand, note_pool};
 use check::kind::{MOST, parts};
 use check::owner::{owner_of};
 use check::pool::{owned_by};
 use check::report::{Report, Rule};
+use check::row;
+use check::row::{By as Whose, aborts, source};
 use check::same::{alike};
-use check::types::{CapTy, DataId, EffectId, Inst, NO_TYS, ParamId, Region, Ty, TyId};
+use check::say_drop;
+use check::say_drop::{Stock};
+use check::show::{Whom};
+use check::types::{CapTy, DataId, EffectId, Inst, NO_TYS, ParamId, Region, Ty, TyId, UNIT};
+use check::unused;
 use elab::name;
 use elab::name::{Name};
-use table::{List, Span, put, rows};
+use table::{List, Span, rows};
 
 // A struct's `drop`, run on a value of it at `args` in `home`.
 struct Glue: forget copy {
@@ -50,6 +57,11 @@ pub struct From {
     pub caps: Buf<Given>,
     // Regions an owner of no scope of this code reclaims.
     pub owned: Buf<Region>,
+    // The type of the value, and whose the capabilities are.
+    pub of: TyId,
+    pub by: Stock,
+    // The rule that what it lacks breaks.
+    pub rule: Rule,
 }
 
 // Judges `destroy[c, …] x`, `x` being `l`.
@@ -57,8 +69,14 @@ pub fn destroyed(cx: &mut Cx, d: &DestroyExpr, l: LocalId) with Alloc, Panic, Re
     let caps = if let Some(cs) = &d.caps { given_all(cx, cs) } else { Some(Buf::new()) };
     let Some(caps) = caps else { return };
     let t = cx.local_of(l).ty;
+    ended(cx, caps, t, Stock::Local(l))
+}
+
+// Judges the end of a value of type `t`, which `by` says, here, given `caps` and what is in scope.
+fn ended(cx: &mut Cx, caps: Buf<Given>, t: TyId, by: Stock) with Alloc, Panic, Report {
     // A linear one is consumed by name (R-Linear).
     if cx.types.has_error(t) || cx.is_linear(t) { return };
+    let written = caps.len();
     let ids: Buf<CapId> = Buf::new();
     cx.caps_in(&mut ids);
     for &c in &ids {
@@ -67,9 +85,85 @@ pub fn destroyed(cx: &mut Cx, d: &DestroyExpr, l: LocalId) with Alloc, Panic, Re
     };
     note_hand(cx, t, By::Clause);
     let row = row(cx, t);
-    let from = From { how: Supply::Site, caps, owned: Buf::new() };
-    unshadowed(cx, &row, &from);
+    let from = From { how: Supply::Site, caps, owned: Buf::new(), of: t, by, rule: Rule::DropRow };
+    unshadowed(cx, &row, &from, written);
     supplied(cx, &row, &from)
+}
+
+// Judges the block that `unbox[c, …]` of a box of type `t` gives back.
+pub fn unboxed(cx: &mut Cx, cs: &Buf<CapArg>, t: TyId) with Alloc, Panic, Report {
+    let caps = given_all(cx, cs) ?? return;
+    let Ty::Boxed(r, _) = cx.ty(t) else { return };
+    let ids: Buf<CapId> = Buf::new();
+    cx.caps_in(&mut ids);
+    for &c in &ids {
+        let at = cx.cap_of(c);
+        let g = Given { of: at.of ?? continue, region: at.region, cap: Some(c) };
+        if cs.is_empty() && frees(cx, g, r) {
+            let name = cx.cap_of(c).name;
+            unused::opens(cx, name)
+        };
+        caps.push(g)
+    };
+    // What it held is moved out.
+    let block = cx.types.of(Ty::Boxed(r, UNIT));
+    let row = row(cx, block);
+    let from = From {
+        how: Supply::Site,
+        caps,
+        owned: Buf::new(),
+        of: t,
+        by: Stock::Block,
+        rule: Rule::DropRow,
+    };
+    supplied(cx, &row, &from)
+}
+
+// Judges the end that an abort of op `op` of `c` gives a value of type `t` made for it, there for
+// `what`, where `c` is a `with`'s here (R-Edge clause 2). A parameter's bound may rule it out.
+pub fn aborted(cx: &mut Cx, c: &CapArg, op: Name, t: TyId, what: Awaited) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let CapArg::Name(n, _) = c else { return };
+    let n = cx.names.of(n.as_bytes());
+    let Some(Bound::Cap(c)) = cx.lookup(n) else { return };
+    let Source::Installed(h) = cx.cap_of(c).from else { return };
+    let clause = rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().find(|c| c.op == op);
+    if clause.is_some_and(|c| aborts(c.kind)) { ended(cx, Buf::new(), t, Stock::Made(what)) }
+}
+
+// Whether a value of `t` that waits, as `what`, for what the first op of `c` gives may not end where
+// that aborts: it is `linear`, or its glue takes a capability that is not there. One of a handler made
+// here whose clause aborts is reported; one of a parameter is for its bound to rule out.
+pub fn strands(cx: &mut Cx, c: &CapArg, t: TyId, what: Awaited) -> Bool with Alloc, Panic, Report {
+    if cx.types.has_error(t) { return false };
+    let from = source(cx, c);
+    if !(from is Whose::Param(_) | Whose::Installed(_, _, _)) { return false };
+    if !cx.is_linear(t) {
+        let ids: Buf<CapId> = Buf::new();
+        cx.caps_in(&mut ids);
+        let all = true;
+        for g in &row(cx, t).glue {
+            for p in rows(&cx.prog.caps, cx.prog.data(g.of).drop ?? Span::none()) {
+                let e = if let Some(t) = p.ty { t.effect } else { continue };
+                all = all
+                    && ids.iter().any(|c| {
+                        cx.cap_of(*c).of.is_some_and(|x| cx.prog.includes(x.effect, e))
+                    })
+            }
+        };
+        if all { return false }
+    };
+    let Whose::Installed(h, _, _) = from else { return true };
+    let of = cx.prog.handler(h).effect ?? return false;
+    let op = rows(&cx.prog.ops, cx.prog.effect(of.effect).ops).first().copied() ?? return false;
+    let fails = rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().any(|c| {
+        c.op == op.name && aborts(c.kind)
+    });
+    if fails && !cx.is_linear(t) { ended(cx, Buf::new(), t, Stock::Made(what)) };
+    fails && cx.is_linear(t)
 }
 
 // Judges the values a use of code with the parameters `ps` at `targs` hands it to destroy: with what
@@ -88,21 +182,18 @@ pub fn pooled(
         let t = cx.types.tys(targs)[i];
         if cx.types.has_error(t) { continue };
         let Some(ns) = cx.prog.tparam(p).drops else {
-            note_hand(cx, t, By::Unbound(p));
+            note_pool(cx, t, &[], Some(p));
             continue
         };
         // One naming no capability parameter is its declaration's fault.
         let caps = pool(cx, ns, cs, got) ?? continue;
-        let es: Buf<EffectId> = Buf::new();
-        for &g in &caps { if !is_elsewhere(cx, g) { es.push(g.of.effect) } };
-        let es = put(&mut cx.prog.effect_ids, &es);
-        note_hand(cx, t, By::Bound(es));
+        note_pool(cx, t, &caps, None);
         // One that names none supplies none (check::pool).
         if ns.len == 0 { continue };
-        let row = row(cx, t);
-        let from = From { how: Supply::Pool, caps, owned: Buf::new() };
-        held(cx, &row, &from);
-        supplied(cx, &row, &from)
+        let e = end(cx, t, cx.targ_at(i), false);
+        let line = cx.at;
+        judge(cx, e, caps, Rule::DropRow, Stock::Bound(p), None);
+        cx.at = line
     }
 }
 
@@ -141,48 +232,34 @@ fn frees(cx: &Cx, g: Given, r: Region) -> Bool with Panic {
     g.region == Some(r) && serves_as(cx, g, free)
 }
 
-// Judges that a pool holds each capability the `drops` bound of a type parameter of this code names:
-// an `Alloc` or a `Free` by any that frees its region (clause 14).
-fn held(cx: &Cx, r: &Row, from: &From) with Panic, Report {
-    for &p in &r.params {
-        let ns = cx.prog.tparam(p).drops ?? continue;
-        for &n in rows(&cx.prog.names, ns) {
-            let c = bound_cap(cx, n) ?? continue;
-            let region = cx.cap_of(c).region;
-            let found = false;
-            for &g in &from.caps {
-                found |= g.cap == Some(c);
-                if let Some(r) = region { found |= frees(cx, g, r) }
-            };
-            if !found {
-                cx.wrong(Rule::DropRow);
-            }
-        }
-    }
-}
-
-// Judges that no capability a type parameter's `drops` bound does not name comes, of those there,
-// before one it names that it could serve in the place of (clause 14).
-fn unshadowed(cx: &mut Cx, r: &Row, from: &From) with Alloc, Panic, Report {
-    let bound: Buf<CapId> = Buf::new();
+// Judges that no capability a type parameter's `drops` bound does not name comes, of those there, the
+// first `written` of them given by the `destroy`, before one it names that it could serve in the place
+// of (clause 14).
+fn unshadowed(cx: &mut Cx, r: &Row, from: &From, written: usize) with Alloc, Panic, Report {
+    let bound: Buf<(ParamId, Name, CapId)> = Buf::new();
     for &p in &r.params {
         let ns = cx.prog.tparam(p).drops ?? continue;
         for i in 0..ns.count() {
             let n = rows(&cx.prog.names, ns)[i];
-            bound.push(bound_cap(cx, n) ?? continue)
+            let Some(c) = bound_cap(cx, n) else {
+                tells(Rule::DropRow, cx.at, || say_drop::unsupplied(cx, from, p, n));
+                continue
+            };
+            bound.push((p, n, c));
+            // Whatever that is, its glue may take what the bound names.
+            row::frees(cx, c)
         }
     };
-    for &c in &bound {
+    for &(p, n, c) in &bound {
         let at = from.caps.iter().position(|g| g.cap == Some(c)) ?? continue;
         let is = from.caps[at].of;
         for i in 0..at {
             let g = from.caps[i];
-            if g.cap.is_some_and(|b| bound.contains(&b)) || !shares(cx, g.of.effect, is.effect) {
-                continue
-            };
+            let b = g.cap ?? continue;
+            if bound.iter().any(|o| o.2 == b) || !shares(cx, g.of.effect, is.effect) { continue };
             if g.of.effect != is.effect || same(cx, g.of.args, is.args) {
-                cx.wrong(Rule::DropRow);
-                return
+                tells(Rule::DropRow, cx.at, || say_drop::shadowed(cx, from, p, n, b, i < written));
+                break
             }
         }
     }
@@ -201,13 +278,17 @@ pub fn supplied(cx: &mut Cx, r: &Row, from: &From) with Alloc, Panic, Report {
     for &q in &r.frees {
         // Storage in a region an owner holds is the owner's to free.
         if from.owned.contains(&q) || owner_of(cx, q).is_some() { continue };
-        let found = false;
-        for &g in &from.caps { found |= frees(cx, g, q) };
-        if !found {
-            cx.wrong(Rule::DropRow);
+        match from.caps.iter().find(|&&g| frees(cx, g, q)).copied() {
+            Some(g) => given_back(cx, g, from),
+            None => tells(from.rule, cx.at, || say_drop::unfreed(cx, from, q)),
         }
     };
     for &g in &r.glue { run(cx, g, from) }
+}
+
+// Notes that a block goes back to `g`; what a pool ends does at no place of the code.
+fn given_back(cx: &mut Cx, g: Given, from: &From) with Alloc, Panic {
+    if let (Supply::Site, Some(c)) = (from.how, g.cap) { row::frees(cx, c) }
 }
 
 fn run(cx: &mut Cx, g: Glue, from: &From) with Alloc, Panic, Report {
@@ -219,24 +300,28 @@ fn run(cx: &mut Cx, g: Glue, from: &From) with Alloc, Panic, Report {
         // An unknown effect was reported where it is written.
         let p = p ?? return;
         match served(cx, p, &i, from) {
-            Some(g) => got.push(g),
-            None => {
-                cx.wrong(Rule::DropRow);
+            Ok(g) => {
+                if serving(p, &i).is_some() { given_back(cx, g, from) };
+                got.push(g)
+            },
+            Err(or) => {
+                let want = EffectAt { effect: p.effect, args: cx.types.all_at(p.args, &i) };
+                let r = serving(p, &i);
+                tells(from.rule, cx.at, || say_drop::unrun(cx, from, g.of, (want, r), or))
             },
         }
     };
     if got.len() != takes.len() { return };
     let args = Buf::from_slice(&i.types);
-    dropped(cx, i).caps(cx, &takes, &got);
+    dropped(cx, i, Whom::Glue(cx.prog.data(g.of).name)).caps(cx, &takes, &got);
     // What its body destroys of its parameters, it does with those (clause 16).
-    for &(p, t) in &args { if !cx.types.has_params(t) { keep_glue(cx, &got, p, t) } }
-}
-
-// Whether `g` serves the region of an allocator installed here, which no value from outside is in.
-fn is_elsewhere(cx: &Cx, g: Given) -> Bool with Panic {
-    let r = g.region ?? return false;
-    let c = g.cap ?? return false;
-    r != cx.here.ambient && !(cx.cap_of(c).from is Source::Param(_))
+    for &(p, t) in &args {
+        if cx.types.has_params(t) {
+            note_pool(cx, t, &got, Some(p))
+        } else {
+            keep_glue(cx, &got, p, t)
+        }
+    }
 }
 
 // Whether the glue of `r` may read region `q`, where `known` is what each unit reads: that of a type
@@ -251,28 +336,40 @@ pub fn reads_of(cx: &Cx, r: &Row, q: Region, known: &[(Name, Region)]) -> Bool w
     !r.params.is_empty()
 }
 
-// The capability glue at `i` takes for its parameter `p` (clause 15): the first there of its instance
-// up to regions, among those serving the region it names, if it is its instance exactly; whichever
-// code handed a pool takes. Else the `free` of the owner of that region.
-fn served(cx: &mut Cx, p: CapTy, i: &Inst, from: &From) -> Option<Given> with Alloc, Panic {
-    let want = cx.types.all_at(p.args, i);
-    let serves = match p.region {
+// The region that what glue at `i` takes for its parameter `p` serves, where `p` names one.
+fn serving(p: CapTy, i: &Inst) -> Option<Region> {
+    match p.region {
         None | Some(Region::Ambient) => None,
         Some(r) => Some(i.region(r)),
-    };
+    }
+}
+
+// The capability glue at `i` takes for its parameter `p` (clause 15): the first there of its instance
+// up to regions, among those serving the region it names, if it is its instance exactly; whichever
+// code handed a pool takes, or the error names one that is not. Else the `free` of the owner of that
+// region.
+fn served(cx: &mut Cx, p: CapTy, i: &Inst, from: &From) -> Result<Given, Option<EffectAt>> with
+    Alloc,
+    Panic,
+{
+    let want = cx.types.all_at(p.args, i);
+    let serves = serving(p, i);
     let first: Option<Given> = None;
     for &g in &from.caps {
         if let Some(r) = serves { if !frees(cx, g, r) { continue } };
         if !serves_as(cx, g, p.effect) || !same(cx, want, g.of.args) { continue };
-        if want != g.of.args { return None };
-        if first.is_none() { first = Some(g) };
-        if from.how is Supply::Site { return first }
+        let site = from.how is Supply::Site;
+        if want != g.of.args { return Err(if site { None } else { Some(g.of) }) };
+        if site { return Ok(g) };
+        if first.is_none() { first = Some(g) }
     };
-    if first.is_some() { return first };
-    let free = cx.effect_named(name::FREE)?;
-    let r = serves?;
-    if p.effect != free || !from.owned.contains(&r) && owner_of(cx, r).is_none() { return None };
-    Some(Given { of: EffectAt { effect: free, args: NO_TYS }, region: serves, cap: None })
+    if let Some(g) = first { return Ok(g) };
+    let free = cx.effect_named(name::FREE) ?? return Err(None);
+    let r = serves ?? return Err(None);
+    if p.effect != free || !from.owned.contains(&r) && owner_of(cx, r).is_none() {
+        return Err(None)
+    };
+    Ok(Given { of: EffectAt { effect: free, args: NO_TYS }, region: serves, cap: None })
 }
 
 // Whether two lists are one up to regions.
@@ -292,6 +389,13 @@ pub fn ended_in(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
     let t = owned_by(cx, t);
     let Row { params, .. } = row(cx, t);
     params
+}
+
+// The structs whose drop glue `r` runs.
+pub fn glues(r: &Row) -> Buf<DataId> with Alloc {
+    let out: Buf<DataId> = Buf::new();
+    for g in &r.glue { out.push(g.of) };
+    out
 }
 
 // What destroying a value of type `t` does.

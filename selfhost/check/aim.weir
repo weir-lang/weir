@@ -234,6 +234,28 @@ pub fn lands(cx: &mut Cx, p: &Place, f: Option<Name>) with Alloc, Panic {
     for a in &behind(cx, p) { if a.writes() { strikes(cx, a.to, f) } }
 }
 
+// Elements of the place `p` were written: forgets what the borrows of any of them read.
+pub fn sweeps(cx: &mut Cx, p: &Place) with Alloc, Panic {
+    let all = behind(cx, p);
+    all.retain(|a| a.writes());
+    let to = spot(cx, p);
+    all.push(Aim { to, exclusive: true, element: false });
+    for &t in &cx.here.flow.truths.facts.named() {
+        let Term::Field(i) = t else { continue };
+        let q = cx.here.terms.paths[usize::from(i)];
+        if !q.deref { continue };
+        let met = held(cx, q.root).iter().any(
+            |h| h.element
+                && all.iter().any(
+                    |a| h.to.root == a.to.root
+                        && h.to.deref == a.to.deref
+                        && meets(cx, h.to.steps, a.to.steps),
+                ),
+        );
+        if met { cx.here.flow.truths.facts.forget(t) }
+    }
+}
+
 // What the `&mut`s that `p` holds point to was written (clause 9).
 pub fn pierces(cx: &mut Cx, p: &Place) with Alloc, Panic {
     let holders: Buf<LocalId> = Buf::new();
@@ -261,20 +283,35 @@ fn strikes(cx: &mut Cx, s: Spot, f: Option<Name>) with Alloc, Panic {
         if let Some(f) = f {
             if cx.here.terms.steps.at(q.steps).last().copied() != Some(Step::Field(f)) { continue }
         };
-        let met = q.root == s.root && s.deref && meets(cx, q.steps, s.steps);
-        let one = layers(cx, cx.local_of(q.root).ty) == 1;
-        for a in &held(cx, q.root) {
-            if a.element || a.to.root != s.root || a.to.deref != s.deref { continue };
-            let at = if one {
-                let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(q.steps));
-                further(cx, a.to, &steps).steps
-            } else {
-                a.to.steps
-            };
-            met |= meets(cx, at, s.steps)
-        };
-        if met { cx.here.flow.truths.facts.forget(t) }
+        if reads(cx, i, s) { cx.here.flow.truths.facts.forget(t) }
     }
+}
+
+// Whether field `i`, read through a borrow, may lie at `s`.
+fn reads(cx: &mut Cx, i: u32, s: Spot) -> Bool with Alloc, Panic {
+    let q = cx.here.terms.paths[usize::from(i)];
+    let met = q.root == s.root && s.deref && meets(cx, q.steps, s.steps);
+    let one = layers(cx, cx.local_of(q.root).ty) == 1;
+    for a in &held(cx, q.root) {
+        if a.element || a.to.root != s.root || a.to.deref != s.deref { continue };
+        let at = if one {
+            let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(q.steps));
+            further(cx, a.to, &steps).steps
+        } else {
+            a.to.steps
+        };
+        met |= meets(cx, at, s.steps)
+    };
+    met
+}
+
+// Whether a store over all of the local `p` may change what `t` reads.
+pub fn changes(cx: &mut Cx, p: &Place, t: Term) -> Bool with Alloc, Panic {
+    let Term::Field(i) = t else { return false };
+    let q = cx.here.terms.paths[usize::from(i)];
+    if q.root == p.root { return true };
+    let s = spot(cx, p);
+    q.deref && reads(cx, i, s)
 }
 
 // Whether one of two places in the same storage is in the other.
@@ -287,6 +324,8 @@ fn meets(cx: &Cx, a: List<Step>, b: List<Step>) -> Bool with Panic {
 pub fn is_shared(cx: &Cx, l: LocalId, depth: u32) -> Bool with Alloc, Panic {
     if depth == 4 { return false };
     for a in &held(cx, l) {
+        // A guard is read past the scope of what it guards, whose own locals are no handles by then.
+        if cx.locals.len() <= usize::from(a.to.root.0) { continue };
         let of = cx.types.stripped(cx.local_of(a.to.root).ty);
         if a.to.deref && cx.ty(of) is Ty::Ref(_, _) | Ty::Rc(_, _, _) { return true };
         if is_shared(cx, a.to.root, depth + 1) { return true }

@@ -9,10 +9,14 @@ use check::canon::{is_trait, row_of};
 use check::cx::{Bound, Cx};
 use check::decl::{CapParam, Handler, Item, TParam};
 use check::kind::{Owns};
-use check::report::{Report, Rule};
+use check::numbers::{Renumber, To};
+use check::report::{Cure, Report, Rule, told};
+use check::show;
+use check::show::{Listed, Whom};
 use check::types::{EffectId, Ty, TyId};
 use elab::name;
 use elab::name::{Name, Names};
+use place::{Place as Where};
 use table::{Span, rows};
 
 // A `destroy` of a local called `local` in the code of `unit`.
@@ -35,6 +39,19 @@ pub fn ends(cx: &mut Cx, d: &DestroyExpr) with Alloc, Panic {
     cx.endings.push(Ending { unit, local, owns })
 }
 
+impl Renumber for Ending {
+    fn renumber(&mut self, to: To) with Panic {
+        self.unit.renumber(to);
+        self.local.renumber(to)
+    }
+}
+
+// Notes that an `unbox` in the unit may give its block back by the capability `cap`, unnamed.
+pub fn opens(cx: &mut Cx, cap: Name) with Alloc {
+    let of = (cx.here.unit, cap);
+    if !cx.opened.contains(&of) { cx.opened.push(of) }
+}
+
 // What `t` owns, and what an owner's release list does.
 fn owned(cx: &mut Cx, t: TyId) -> Option<Owns> with Alloc, Panic {
     if cx.types.has_error(t) { return None };
@@ -54,14 +71,16 @@ struct Unnamed {
     free: Option<EffectId>,
 }
 
-// Judges the capability parameters of every function and handler of `p`, whose code was judged.
+// Judges the capability parameters of every function and handler of `p` whose code was judged.
 pub fn unused(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
     let unnamed = unnamed(cx);
+    let left = unconsumed(p);
     for i in &p.items {
         match i {
             ast::Item::Fn(d) => {
-                if d.caps.is_empty() { continue };
+                if d.caps.is_empty() || owes(p, &d.body, &left) { continue };
                 let n = cx.names.of(d.name.as_bytes());
+                if cx.silent.contains(&n) { continue };
                 let Some(Item::Fn(f)) = cx.item(n) else { continue };
                 let f = cx.prog.fun(f);
                 let uses = Uses::new();
@@ -69,11 +88,14 @@ pub fn unused(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
                 unit(d.name.as_bytes());
                 let u = Owner { name: n, caps: f.caps, tparams: f.tparams, handler: None };
                 let bounds = bounds(cx, &d.caps);
-                judge(cx, u, &bounds, d.public, &uses, &unnamed)
+                judge(cx, u, &d.caps, &bounds, d.public, &uses, &unnamed)
             },
             ast::Item::Handler(d) => {
-                if d.caps.is_empty() { continue };
+                let owing = d.clauses.iter().any(|c| owes(p, &c.body, &left))
+                    || d.finally.as_ref().is_some_and(|b| owes(p, b, &left));
+                if d.caps.is_empty() || owing { continue };
                 let n = cx.names.of(d.name.as_bytes());
+                if cx.silent.contains(&n) { continue };
                 let Some(Item::Handler(h)) = cx.item(n) else { continue };
                 let h = cx.prog.handler(h);
                 let uses = Uses::new();
@@ -82,11 +104,30 @@ pub fn unused(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
                 unit(d.name.as_bytes());
                 let u = Owner { name: n, caps: h.caps, tparams: h.tparams, handler: Some(h) };
                 let bounds = bounds(cx, &d.caps);
-                judge(cx, u, &bounds, false, &uses, &unnamed)
+                judge(cx, u, &d.caps, &bounds, false, &uses, &unnamed)
             },
             _ => (),
         }
     }
+}
+
+// Where the program was found to leave a value unconsumed: destroying it may use a capability that the
+// code does not name yet, so none of its unit's is called unused (clause 7).
+fn unconsumed(p: &Program) -> Buf<Where> with Alloc, Panic, Report {
+    let out: Buf<Where> = Buf::new();
+    for i in 0..reported() {
+        let Some((rule, at)) = nth_report(i) else { continue };
+        if !(rule is Rule::Linear | Rule::ExplicitDrop) { continue };
+        if let Some(at) = p.places.get(at) { out.push(at) }
+    };
+    out
+}
+
+// Whether one of `left` is in the body `b`.
+fn owes(p: &Program, b: &Block, left: &Buf<Where>) -> Bool with Panic {
+    let from = p.places.get(b.line) ?? return false;
+    let to = p.places.get(b.end) ?? return false;
+    left.iter().any(|at| at.file == from.file && from.lo <= at.lo && at.hi <= to.hi)
 }
 
 // A function or handler, whose capability parameters are judged.
@@ -117,34 +158,61 @@ fn bounds(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> Bounds with Alloc, Panic {
     out
 }
 
-// `u`, whose code uses what `uses` says.
-fn judge(cx: &Cx, u: Owner, bounds: &Bounds, public: Bool, uses: &Uses, unnamed: &Unnamed) with
-    Alloc,
-    Panic,
-    Report,
-{
-    // A hole may be filled with a use of any of them, and a value left over consumed by one
-    // (clause 7).
-    if uses.hole || cx.owing.contains(&u.name) { return };
+// `u`, which writes its capabilities as `written` and whose code uses what `uses` says.
+fn judge(
+    cx: &Cx,
+    u: Owner,
+    written: &Buf<ast::CapParam>,
+    bounds: &Bounds,
+    public: Bool,
+    uses: &Uses,
+    unnamed: &Unnamed,
+) with Alloc, Panic, Report {
+    // A hole may be filled with a use of any of them (clause 7).
+    if uses.hole { return };
     for c in rows(&cx.prog.caps, u.caps), i in 0usize.. {
         if c.reserve {
             // Only what callers are yet to reach keeps one for them (clause 5).
-            if !public { wrong(Rule::UnusedCap, c.line) };
+            if !public {
+                tells(
+                    Rule::UnusedCap,
+                    c.line,
+                    || told(
+                        f"{named(cx, u)} reserves `{show::text(cx, c.name)}`, but only a `pub fn` may: it keeps a capability for callers it has not reached yet, and this one has none to keep it for",
+                    ),
+                )
+            };
             continue
         };
         // One of no declared effect is W-Name's.
         let Some(e) = bounds.effects[i] else { continue };
         if uses.named.contains(&c.name) || bounds.inside.contains(&c.name) { continue };
-        if taken(cx, u.name, e, uses, unnamed) || needed(cx, u, i, e, uses) { continue };
-        wrong(Rule::UnusedCap, c.line)
+        if taken(cx, u.name, c.name, e, uses, unnamed) || needed(cx, u, i, e, uses) { continue };
+        tells(Rule::UnusedCap, c.line, || {
+            let (who, w) = (named(cx, u), &written[i]);
+            let of = String::from_fmt(&w.effect);
+            if !w.effect_args.is_empty() { of.push_fmt(f"<{Listed(&w.effect_args)}>") };
+            let rest = "and never uses it: nothing in its code performs on it, supplies it or captures it, and its signature does not need it";
+            let t = told(f"{who} takes capability `{show::text(cx, c.name)}: {of}` {rest}");
+            if let Some(r) = &w.region { if r.as_bytes() != b"_" { of.push_fmt(f" in {r}") } };
+            let unlists = Cure::Unlists(w.effect.clone());
+            t.surface(f"{who} declares `{of}` {rest}").unlists(c.line).cure(unlists)
+        })
     }
 }
 
-// Whether the code of unit `n` may take a capability of `e` it does not name (clause 2).
-fn taken(cx: &Cx, n: Name, e: EffectId, uses: &Uses, unnamed: &Unnamed) -> Bool with Panic {
+fn named(cx: &Cx, u: Owner) -> String with Alloc, Panic {
+    show::whom(cx, if u.handler.is_some() { Whom::Handler(u.name) } else { Whom::Item(u.name) })
+}
+
+// Whether the code of unit `n` may take its capability `c`, of `e`, which it does not name (clause 2).
+fn taken(cx: &Cx, n: Name, c: Name, e: EffectId, uses: &Uses, unnamed: &Unnamed) -> Bool with
+    Panic,
+{
     let frees = if let Some(f) = unnamed.free { cx.prog.includes(e, f) } else { false };
     let glue = serves(cx, e, &unnamed.glue);
-    if uses.unboxes && frees || uses.guards && serves(cx, e, &unnamed.guards) { return true };
+    if uses.unboxes && cx.opened.contains(&(n, c)) { return true };
+    if uses.guards && serves(cx, e, &unnamed.guards) { return true };
     for &x in &uses.ended {
         let met = false;
         for d in &cx.endings {
@@ -262,7 +330,7 @@ impl Uses {
     }
 
     fn arg(&mut self, ns: &mut Names, c: &CapArg) with Alloc, Panic {
-        if let CapArg::Name(n) = c { self.name(ns, n) }
+        if let CapArg::Name(n, _) = c { self.name(ns, n) }
     }
 
     fn args(&mut self, ns: &mut Names, cs: &Buf<CapArg>) with Alloc, Panic {

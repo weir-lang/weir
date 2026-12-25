@@ -1,0 +1,939 @@
+// Borrows into a shape, an enum's payload or an element of storage held raw, which are good only while
+// that is what it was (docs/core.md R-ShapeStable). What holds one is marked with the storage whose shape
+// it is of, and with `Shared` where another alias may change it (clauses 1 and 3): such a borrow leaves
+// the code that sees the writes only where its caller ties it (clauses 6 to 8).
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::string::{String};
+use ast::{Mutability, Recv};
+use check::canon::{mentions};
+use check::cx::{Cx, LocalId, Self_};
+use check::decl::{ALL, CapParam, FnId, Lends, Shape, TParam};
+use check::excl::{At, Spot, meet, only, param_at};
+use check::handing;
+use check::handing::{Foot};
+use check::into;
+use check::kind::{parts};
+use check::lent::{Run};
+use check::loan;
+use check::origin::{Act, Callee, Called, NONE, ValId, is_local, lent_place};
+use check::path::{Place, SELF, Step, is_inline};
+use check::report::{Report, Rule, told};
+use check::row::{Unit_};
+use check::same::{Arg, args_of};
+use check::say_escape;
+use check::say_loan;
+use check::say_loan::{Who};
+use check::show;
+use check::types::{ParamId, Ty, TyId};
+use check::unowned;
+use check::unowned::{Only};
+use check::web::{Dep, End, Held, How, LIVE, What, made, slot};
+use table::{Span, rows};
+
+// Whether a borrow may point into a shape that storage `d` holds.
+fn is_shaped(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
+    match r.u.web.what(d) {
+        Own | Fields | State(_) => true,
+        Behind(_) => {
+            let t = r.u.stood(cx, d) ?? return true;
+            into::holds_shape(cx, t) || leads_to_shape(cx, t)
+        },
+        Slot(_) | Made(_) | Payload(_) => {
+            let t = r.u.stood(cx, d) ?? return false;
+            into::holds_shape(cx, t)
+        },
+        _ => false,
+    }
+}
+
+// Whether a value of type `t` holds a borrow of what holds a shape.
+fn leads_to_shape(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let bs: Buf<TyId> = Buf::new();
+    into::positions(cx, t, &mut bs);
+    for &b in &bs {
+        if let Some(u) = into::referent(cx, b) { if into::holds_shape(cx, u) { return true } }
+    };
+    false
+}
+
+// `to` borrows into a shape that one of the storages `of` holds.
+fn marks(cx: &mut Cx, r: &mut Run, to: Dep, of: &BitSet<Dep>) with Alloc, Panic {
+    for d in of {
+        if !is_shaped(cx, r, d) { continue };
+        let s = r.dep(What::Shape(d.0));
+        r.u.holds(to, s)
+    }
+}
+
+// Whether what `d` holds was reached by a path that is not the only one.
+fn is_shared(r: &mut Run, of: &BitSet<Dep>) -> Bool with Alloc, Panic {
+    let s = r.dep(What::Shared);
+    r.u.reach(of).contains(s)
+}
+
+// `v` borrows the place `p` of type `t` (clause 1).
+pub fn lent(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, t: TyId) with Alloc, Panic {
+    let handle = rows(&cx.here.trace.steps, p.steps).iter().any(|s| {
+        if let Handle(t) = s {
+            cx.ty(*t) is Ty::Ref(_, _) | Ty::Gen(_, _) | Ty::Rc(_, _, _)
+        } else {
+            false
+        }
+    });
+    // A clause of a `shared` handler, whose state others may enter.
+    let state = p.root == SELF
+        && cx.here.is is Unit_::Clause(_, _)
+        && if let Self_::State(h, _) = cx.here.self_ {
+            cx.prog.handler(h).recv is Recv::Shared
+        } else {
+            false
+        };
+    if !handle && !state || !into::holds_shape(cx, t) { return };
+    let to = r.dep(made(v));
+    let s = r.dep(What::Shared);
+    r.u.holds(to, s)
+}
+
+// `l`, a binder, borrows a payload in the storages `of` of the scrutinee `v` (clauses 2 and 3).
+pub fn binds(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, of: &BitSet<Dep>, line: u32) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let to = r.dep(slot(l));
+    marks(cx, r, to, of);
+    inherits(r, to, v, r.row);
+    let live = r.live(v);
+    if !is_shared(r, &live) { return };
+    let s = r.dep(What::Shared);
+    r.u.holds(to, s);
+    tells(Rule::ShapeStable, line, || {
+        const WHY: Str = "or `shared` handler state): another alias could change the variant";
+        let what = "cannot borrow into an enum payload through a non-unique path";
+        told(f"{what} (a `Ref[r]`, {WHY}").surface(f"{what} (a `Ref<T>`, {WHY}")
+    })
+}
+
+// What the call `c` answers with may point into a shape that an argument's storage holds: where its type
+// can (clauses 7 and 10).
+pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, Panic {
+    let t = cx.here.trace.val(c.out).0;
+    if !cx.borrows(t) { return };
+    let to = r.dep(made(c.out));
+    // What the call itself changed is no loss of what it lends out of there.
+    let at = if c.what is Callee::Built(_) { r.row + 1 } else { r.row };
+    for &v in vs { if v != NONE { inherits(r, to, v, at) } };
+    // What it borrows itself, and what lies there: not what that was reached through.
+    let live = r.u.live(to);
+    let there = around(r, &live);
+    let of: BitSet<Dep> = BitSet::new();
+    let plain = Buf::new();
+    if let Fn(f) = c.what { plain = lends_none(cx, f, vs) };
+    for &v in vs, i in 0usize.. {
+        if v == NONE { continue };
+        let u = into::referent(cx, cx.here.trace.val(v).0) ?? continue;
+        if !into::reaches_shape(cx, t, u, &[]) || !says(cx, c.what, i, &plain) { continue };
+        // Where one place says what it points to, not what that place was reached through.
+        let live = r.live(v);
+        let at = handing::lent(cx, r, v, &live);
+        for d in &around(r, if at.base.is_empty() { &live } else { &at.base }) {
+            if there.contains(d) && !leads_on(cx, r, d, t) {
+                of.insert(d);
+            }
+        }
+    };
+    marks(cx, r, to, &of)
+}
+
+// Whether storage `d` holds no shape that a value of type `t` can point into, but leads to others.
+fn leads_on(cx: &mut Cx, r: &mut Run, d: Dep, t: TyId) -> Bool with Alloc, Panic {
+    // What a type parameter's value leads to is no storage that the code sees a shape of.
+    let s = r.u.stood(cx, d) ?? return r.u.is_opaque(cx, d);
+    !into::reaches_own_shape(cx, t, s) && r.u.live(d).iter().any(|x| r.u.is_storage(x))
+}
+
+// The storage that what holds `live` borrows, and that which lies there.
+fn around(r: &Run, live: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+    let from = live.clone();
+    for d in live {
+        if let Some(l) = r.u.loan(d) {
+            from.union_with(&l.at.storage());
+        }
+    };
+    from.union_with(&r.u.contents(&from));
+    let out: BitSet<Dep> = BitSet::new();
+    for d in &from {
+        if r.u.is_storage(d) {
+            out.insert(d);
+        }
+    };
+    out
+}
+
+// Whether the declared types of what is called let its result borrow into a shape behind operand `i`.
+fn says(cx: &mut Cx, c: Callee, i: usize, plain: &Buf<ParamId>) -> Bool with Alloc, Panic {
+    let Callee::Fn(f) = c else { return true };
+    let f = cx.prog.fun(f);
+    let p = rows(&cx.prog.params, f.params).get(i).map(|p| p.ty) ?? return true;
+    let u = into::referent(cx, p) ?? return true;
+    let closed = closed_among(cx, f.tparams, f.caps, plain);
+    into::reaches_shape(cx, f.ret, u, &closed[..])
+}
+
+// The type parameters of `f` that a call with the operands `vs` gives a type that holds no borrow.
+fn lends_none(cx: &mut Cx, f: FnId, vs: &Buf<ValId>) -> Buf<ParamId> with Alloc, Panic {
+    let left: Buf<(TyId, TyId)> = Buf::new();
+    let ps = cx.prog.fun(f).params;
+    for p in rows(&cx.prog.params, ps), &v in vs {
+        if v != NONE { left.push((p.ty, cx.here.trace.val(v).0)) }
+    };
+    let out: Buf<ParamId> = Buf::new();
+    while let Some((p, t)) = left.pop() {
+        if let Ty::Param(n) = cx.ty(p) {
+            if !cx.borrows(t) { out.push(n) };
+            continue
+        };
+        let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
+        args_of(&cx.types, p, &mut xs);
+        args_of(&cx.types, t, &mut ys);
+        for x in &xs, y in &ys { left.push((x.ty, y.ty)) }
+    };
+    out
+}
+
+// The callee takes what its arguments lend for the only way there (clause 8).
+pub fn handed(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, Panic, Report {
+    if c.what is Callee::Built(_) { return };
+    for i in 0..vs.len() {
+        if vs[i] == NONE { continue };
+        let (t, line) = cx.here.trace.val(vs[i]);
+        if !cx.borrows(t) { continue };
+        let live = r.live(vs[i]);
+        if is_shared(r, &live) { shared(line, &String::from_fmt(f"argument {i + 1}")) }
+    }
+}
+
+// Operand `i` of the call `c` is written as `foot` says: which borrows into a shape that ends there
+// (clauses 3 and 5).
+pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Foot, e: End) with
+    Alloc,
+    Panic,
+{
+    if foot is Foot::None { return };
+    let u = into::referent(cx, cx.here.trace.val(v).0) ?? return;
+    let (there, past) = match foot {
+        None => return,
+        All => (into::holds_shape(cx, u), true),
+        Paths(ps, past, _) => (moves(cx, c, i, u, ps), *past),
+    };
+    let past = past && cx.has_mut(u) && published(cx, c, i) != Some(false);
+    if !there && !past { return };
+    let of = r.live(v);
+    let s = handing::lent(cx, r, v, &of);
+    // It may change them all.
+    let by = if shows_borrow(cx, u) { None } else { Some(made(v)) };
+    let by = by.map(|m| r.dep(m));
+    if there { retires(cx, r, &s, by) };
+    if there {
+        let at: Buf<Spot> = Buf::new();
+        if let (Paths(ps, _, _), true) = (foot, is_known(cx, c)) {
+            for p in ps {
+                if !changes(cx, u, &p[..]) { continue };
+                let below = s.clone();
+                below.path.extend_from_slice(&to_raw(cx, u, &p[..]));
+                at.push(below)
+            }
+        };
+        if at.is_empty() { at.push(s.clone()) };
+        // It changes the shapes inside that storage alone (clause 14), but where it is a field beside a raw
+        // pointer, whose elements it may move.
+        let written = if lies_raw(cx, r, v) { None } else { Some(viewed(cx, u)) };
+        ends(cx, r, &s.base, by, written, &at, e)
+    };
+    if !past { return };
+    let hit: BitSet<Dep> = BitSet::new();
+    for d in &r.u.behind(cx, &s.base) {
+        if r.u.stood(cx, d).is_some_and(|t| into::holds_shape(cx, t)) {
+            hit.insert(d);
+        }
+    };
+    if hit.is_empty() { return };
+    for d in &hit { r.u.reshapes(cx, d) };
+    // Past it, those of what the `&mut`s held there point to: of a view, not which elements it has.
+    let held: Buf<TyId> = Buf::new();
+    into::positions(cx, u, &mut held);
+    for &b in &held {
+        let written = match cx.ty(b) {
+            Ty::Borrow(Mutability::Mut, w) => Some(viewed(cx, w)),
+            Ty::Borrow(Mutability::Shared, _) => if cx.has_mut(b) { None } else { continue },
+            _ => None,
+        };
+        ends(cx, r, &hit, by, written, &Buf::new(), e)
+    }
+}
+
+// Whether `v` is a borrow of a field, or of what is in one, of a struct that holds a raw pointer.
+fn lies_raw(cx: &mut Cx, r: &mut Run, v: ValId) -> Bool with Alloc, Panic {
+    let p = lent_place(&cx.here.trace, v) ?? return false;
+    let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+    for i in 0..steps.len() {
+        if !(steps[i] is Step::Field(_)) { continue };
+        let Some((_, t)) = r.u.walks(cx, p.root, &steps[..i]) else { continue };
+        if raw(cx, t).is_some() { return true }
+    };
+    false
+}
+
+// The type of the values that a write of one of type `t` may change: of a view, not which elements it has.
+fn viewed(cx: &Cx, t: TyId) -> TyId with Panic {
+    if let Ty::Slice(e) = cx.ty(t) { e } else { t }
+}
+
+// Whether what is called may change a shape in the value of type `u` that its operand `i` points to, of which
+// it writes `ps`.
+pub fn moves(cx: &mut Cx, c: &Called, i: usize, u: TyId, ps: &Buf<Buf<At>>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if let Some(b) = published(cx, c, i) { return b };
+    for p in ps { if changes(cx, u, &p[..]) { return true } };
+    false
+}
+
+// Whether the body of what is called was gone over.
+fn is_known(cx: &Cx, c: &Called) -> Bool {
+    if let Callee::Fn(f) = c.what { cx.feet.did(f).is_some() } else { false }
+}
+
+// The shapes at `s` may change by a write through `by`: told of the parameter that leads there
+// (R-Footprint clause 4), and of the closure that it is in.
+fn retires(cx: &Cx, r: &mut Run, s: &Spot, by: Option<Dep>) with Alloc, Panic {
+    for d in &s.base {
+        r.u.reshapes(cx, d);
+        r.strays.reshapes(r.row, d, by)
+    }
+}
+
+// Code that is handed closure `b` runs it, which may change the shapes that it does where it is written.
+pub fn ran(cx: &mut Cx, r: &mut Run, b: usize, e: End) with Alloc, Panic {
+    for (d, by) in &r.strays.turned_by(b) { ends(cx, r, &only(*d), *by, None, &Buf::new(), e) }
+}
+
+// Whether the body of what is called, or what std says of it, may change a shape behind parameter `i`.
+fn published(cx: &Cx, c: &Called, i: usize) -> Option<Bool> with Panic {
+    let Callee::Fn(f) = c.what else { return None };
+    if let Some(d) = cx.feet.did(f) { return Some(d.shapes.iter().any(|&p| usize::from(p) == i)) };
+    Some(
+        rows(&cx.prog.writes, cx.prog.fun(f).writes).iter().any(
+            |w| usize::from(w.param) == i && w.shape,
+        ),
+    )
+}
+
+// What the loans `by` lend, and the storages `past` them, may be written.
+pub fn reached(cx: &mut Cx, r: &mut Run, by: &BitSet<Dep>, past: &BitSet<Dep>, e: End) with
+    Alloc,
+    Panic,
+{
+    let (hit, lent): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
+    let places: Buf<Spot> = Buf::new();
+    for x in by {
+        let at = (r.u.loan(x) ?? continue).at.clone();
+        for d in &at.base {
+            lent.insert(d);
+            if let Some(t) = r.u.stood(cx, d) {
+                if changes(cx, t, &at.path[..]) {
+                    hit.insert(d);
+                    r.u.reshapes(cx, d)
+                }
+            }
+        };
+        places.push(at)
+    };
+    for d in past {
+        if !lent.contains(d) && r.u.stood(cx, d).is_some_and(|t| into::holds_shape(cx, t)) {
+            hit.insert(d);
+            r.u.reshapes(cx, d)
+        }
+    };
+    ends(cx, r, &hit, None, None, &places, e)
+}
+
+// The place `p` of type `t`, which is `at`, is assigned.
+pub fn assigned(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, at: &Spot, e: End) with Alloc, Panic {
+    let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+    let written = if into::holds_shape(cx, t) {
+        Some(t)
+    } else {
+        // How many elements it holds may be a field of its own.
+        if !(steps.last() is Some(Step::Field(_))) { return };
+        let (_, u) = r.u.walks(cx, p.root, &steps[..steps.len() - 1]) ?? return;
+        if raw(cx, u) is None { return };
+        None
+    };
+    let by = if p.root == SELF || is_inline(&steps) {
+        None
+    } else {
+        let root = cx.local_of(p.root).ty;
+        match cx.ty(root) {
+            Ty::Borrow(Mutability::Mut, u) => if shows_borrow(cx, u) {
+                None
+            } else {
+                Some(r.dep(slot(p.root)))
+            },
+            _ => None,
+        }
+    };
+    retires(cx, r, at, by);
+    // Of what a parameter leads to, one node stands for all that lies behind: it may be there.
+    let hit = at.base.clone();
+    for d in &at.base {
+        let What::Behind(k) = r.u.web.what(d) else { continue };
+        let s = r.u.stands[usize::from(k)];
+        if !s.first { continue };
+        for j in 0..r.u.stands.len() {
+            if r.u.stands[j].of == s.of {
+                hit.insert(r.dep(What::Behind(u32::try_from(j) ?? 0)));
+            }
+        }
+    };
+    let places: Buf<Spot> = Buf::new();
+    places.push(at.clone());
+    // The struct whose own field it is.
+    if written.is_none() {
+        if let Some(p) = places.last_mut() {
+            p.path.pop();
+        }
+    };
+    ends(cx, r, &hit, by, written, &places, e)
+}
+
+// Whether a value of type `t` holds a borrow that its type shows: one in a type parameter's value
+// points into no storage that holds that value.
+pub fn shows_borrow(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let bs: Buf<TyId> = Buf::new();
+    into::positions(cx, t, &mut bs);
+    !bs.is_empty()
+}
+
+// What the elements of a struct lie behind, where it holds them raw.
+fn raw(cx: &mut Cx, t: TyId) -> Option<TyId> with Alloc, Panic {
+    let t = into::unboxed(cx, t);
+    if let Some(&u) = cx.holds.raw.get(&t) { return u };
+    let u = raw_in(cx, t);
+    cx.holds.raw.insert(t, u);
+    u
+}
+
+fn raw_in(cx: &mut Cx, t: TyId) -> Option<TyId> with Alloc, Panic {
+    let Ty::Named(d, home, args) = cx.ty(t) else { return None };
+    if !(cx.prog.data(d).shape is Shape::Struct(_)) { return None };
+    let ps: Buf<TyId> = Buf::new();
+    parts(&cx.prog, &mut cx.types, d, home, args, &mut ps);
+    for &p in &ps { if let Ty::Ptr(_, u) = cx.ty(p) { return Some(u) } };
+    None
+}
+
+// Whether a write at `path` in a value of type `t` may change a shape.
+fn changes(cx: &mut Cx, t: TyId, path: &[At]) -> Bool with Alloc, Panic {
+    if path.iter().any(|a| *a is At::Elements) {
+        // Which elements there are stays as it is: one of them is written.
+        let i = path.iter().position(|a| *a is At::Elements) ?? 0;
+        let u = lies_at(cx, t, &path[..i]) ?? return true;
+        let u = raw(cx, u) ?? match cx.ty(u) {
+            Ty::Slice(u) | Ty::Array(_, u) => u,
+            _ => return true,
+        };
+        return changes(cx, u, &path[i + 1..])
+    };
+    let t = lies_at(cx, t, path) ?? return true;
+    into::holds_shape(cx, t)
+}
+
+// The type of the place at `path` in a value of type `t`: none where that is in a shape.
+fn lies_at(cx: &mut Cx, t: TyId, path: &[At]) -> Option<TyId> with Alloc, Panic {
+    let t = t;
+    for i in 0..path.len {
+        t = match path[i] {
+            Field(f) => {
+                if raw(cx, t) is Some(_) { return None };
+                into::field(cx, t, f)?
+            },
+            Elements => match cx.ty(t) {
+                Ty::Slice(u) | Ty::Array(_, u) => u,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    };
+    Some(t)
+}
+
+// The shapes that the storages `of` hold may change, those in a value of type `written` alone where it is
+// known. What cannot point into one keeps its borrow, as does `by`, the `&mut` written through, and what
+// that was made from: the write lands inside what it points to (clauses 9 and 11). So does what borrows
+// apart from the places `at` that are written, where those of a storage are known.
+fn ends(
+    cx: &mut Cx,
+    r: &mut Run,
+    of: &BitSet<Dep>,
+    by: Option<Dep>,
+    written: Option<TyId>,
+    at: &Buf<Spot>,
+    e: End,
+) with Alloc, Panic {
+    let hit: Buf<(Dep, Dep)> = Buf::new();
+    for d in of {
+        let s = r.dep(What::Shape(d.0));
+        if r.u.web.is_held(&r.u.now, s) { hit.push((d, s)) }
+    };
+    if hit.is_empty() { return };
+    let keep: BitSet<Dep> = BitSet::new();
+    let own: BitSet<Dep> = BitSet::new();
+    if let Some(w) = by {
+        keep.insert(w);
+        let live = r.u.live(w);
+        own.union_with(&r.u.loans_of(&live));
+        // An item of a loop in a loop was taken through what the outer one's holds, which stays.
+        own.union_with(&r.u.above(&own));
+    };
+    let sole = r.u.exclusive(&own);
+    let closed = if written.is_some() { closed(cx) } else { Buf::new() };
+    for &h in &r.u.web.holders(&r.u.now) {
+        if let Some(w) = written {
+            let t = match r.u.web.what(h) {
+                Slot(_) | Made(_) => r.u.stood(cx, h),
+                _ => None,
+            };
+            if t.is_some_and(|t| !into::reaches_written_shape(cx, t, w, &closed[..])) {
+                keep.insert(h);
+            }
+        };
+        if sole.is_empty() || keep.contains(h) { continue };
+        let live = r.u.live(h);
+        let loans = r.u.loans_of(&live);
+        if loans.iter().all(|l| own.contains(l)) && loans.iter().any(|l| sole.contains(l)) {
+            keep.insert(h);
+        }
+    };
+    let e = End { how: How::Reshaped, ..e };
+    for &(d, s) in &hit {
+        let keep = keep.clone();
+        for &h in &r.u.web.holders(&r.u.now) {
+            if lies_apart(cx, r, d, h, at) {
+                keep.insert(h);
+            }
+        };
+        r.u.web.ends(&mut r.u.now, s, e, &keep)
+    }
+}
+
+// Whether all that `h` borrows of the storage `d` lies apart from the places `at`, some of them there.
+fn lies_apart(cx: &mut Cx, r: &mut Run, d: Dep, h: Dep, at: &Buf<Spot>) -> Bool with Alloc, Panic {
+    let written: Buf<(Buf<At>, &Spot)> = Buf::new();
+    for s in at { if s.base.contains(d) { written.push((above_raw(cx, r, d, &s.path), s)) } };
+    if written.is_empty() { return false };
+    let some = false;
+    let live = r.u.live(h);
+    let loans = r.u.loans_of(&live);
+    // An `&mut` that another of them was taken through says not where it points.
+    let above = r.u.above(&loans);
+    for x in &loans {
+        if above.contains(x) && r.u.is_excl(x) { continue };
+        let l = r.u.loan(x).expect("a loan").at.clone();
+        if !l.base.contains(d) { continue };
+        for s in &r.u.spots_of(cx, &l) {
+            if !s.base.contains(d) { continue };
+            some = true;
+            let path = above_raw(cx, r, d, &s.path);
+            for (w, at) in &written {
+                // Of the same element, what lies there is told apart.
+                let beside = l.part.is_some() && l.part == at.part && !meet(&l.path, &at.path);
+                if !beside && meet(w, &path) { return false }
+            }
+        }
+    };
+    some
+}
+
+// The path `at` in storage `d`, as far as the first struct that holds elements raw: what a write of its
+// fields moves lies in none.
+fn above_raw(cx: &mut Cx, r: &Run, d: Dep, at: &[At]) -> Buf<At> with Alloc, Panic {
+    let t = r.u.stood(cx, d) ?? return Buf::new();
+    to_raw(cx, t, at)
+}
+
+// The same, of a value of type `t`.
+fn to_raw(cx: &mut Cx, t: TyId, at: &[At]) -> Buf<At> with Alloc, Panic {
+    let out: Buf<At> = Buf::from_slice(at);
+    let t = t;
+    for i in 0..at.len {
+        if raw(cx, t) is Some(_) {
+            out.truncate(i);
+            return out
+        };
+        // In a payload, or an element, no field is written alone.
+        let At::Field(f) = at[i] else { return out };
+        t = into::field(cx, t, f) ?? return out
+    };
+    out
+}
+
+// The code's type parameters of whose values it borrows no part: they hold no borrow, and nothing that
+// the code is given lends out of one (clause 12).
+fn closed(cx: &mut Cx) -> Buf<ParamId> with Alloc, Panic {
+    match cx.here.is {
+        Fn(f) => {
+            let f = cx.prog.fun(f);
+            closed_among(cx, f.tparams, f.caps, &Buf::new())
+        },
+        Clause(h, _) | Finally(h) => {
+            let h = cx.prog.handler(h);
+            closed_among(cx, h.tparams, h.caps, &Buf::new())
+        },
+        _ => Buf::new(),
+    }
+}
+
+// Those of `ps`, whose code has the capabilities `caps`: a call gives those of `plain` no borrow.
+fn closed_among(
+    cx: &mut Cx,
+    ps: Span<TParam>,
+    caps: Span<CapParam>,
+    plain: &Buf<ParamId>,
+) -> Buf<ParamId> with Alloc, Panic {
+    let out: Buf<ParamId> = Buf::new();
+    for i in 0..ps.len {
+        let n = ParamId(ps.at + i);
+        let p = cx.prog.tparam(n);
+        if !p.is_type()
+            || !p.owned && !plain.contains(&n)
+            || p.canon.count() != 0
+            || p.reflect.is_some()
+        {
+            continue
+        };
+        let lent = false;
+        for k in 0..caps.count() {
+            if let Some(c) = rows(&cx.prog.caps, caps)[k].ty {
+                lent = lent || mentions(cx, c.args, n)
+            }
+        };
+        for j in 0..ps.count() {
+            let bs = rows(&cx.prog.tparams, ps)[j].canon;
+            for k in 0..bs.count() {
+                let b = rows(&cx.prog.canon_bounds, bs)[k];
+                lent = lent || mentions(cx, b.args, n)
+            }
+        };
+        if !lent { out.push(n) }
+    };
+    out
+}
+
+// Code that the unit runs entered its own instance, whose clauses write its `mut` fields (clause 5).
+pub fn own(cx: &mut Cx, r: &mut Run, e: End) with Alloc, Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return };
+    let fields = cx.prog.handler(h).fields;
+    if !rows(&cx.prog.params, fields).iter().any(|f| f.mutable) { return };
+    let of: BitSet<Dep> = BitSet::new();
+    of.insert(r.dep(What::Own));
+    of.insert(r.dep(What::Fields));
+    ends(cx, r, &of, None, None, &Buf::new(), e)
+}
+
+// `to` is made of what `v` holds: what that lost before row `at`, it lost too.
+fn inherits(r: &mut Run, to: Dep, v: ValId, at: u32) with Alloc, Panic {
+    let hs = r.of(v);
+    for h in &r.u.web.whole(&r.u.now, &hs) {
+        if h.end == LIVE { continue };
+        let e = r.u.web.end_of(h.end);
+        if e.how is How::Reshaped && e.row < at { r.u.add(to, &[*h]) }
+    }
+}
+
+// A task by the first borrow that it captures.
+fn captor(cx: &Cx, w: Who) -> Option<String> with Alloc, Panic {
+    if !(w is Who::Task) { return None };
+    for row in &cx.here.trace.rows {
+        let Act::Takes(_, t) = row.act else { continue };
+        let l = t.place.root;
+        if t.capture && is_local(l) && cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) {
+            return Some(String::from_fmt(f"`<held task capturing {show::local(cx, l)}>`"))
+        }
+    };
+    None
+}
+
+// What `l` has of the shape `s` is gone.
+pub fn lost(r: &mut Run, l: LocalId, s: Dep, e: End) with Alloc, Panic {
+    let by = r.dep(slot(l));
+    let keep: BitSet<Dep> = BitSet::new();
+    for &h in &r.u.web.holders(&r.u.now) {
+        if h != by {
+            keep.insert(h);
+        }
+    };
+    r.u.web.ends(&mut r.u.now, s, End { how: How::Reshaped, ..e }, &keep)
+}
+
+// What `w` uses points into a shape of `d` that a write may have changed.
+pub fn changed(cx: &Cx, r: &Run, w: Who, d: Dep, line: u32) with Alloc, Panic, Report {
+    // What a value is made of is judged where that is named.
+    let given = w is Who::Arg(_) | Who::Receiver(_);
+    if given && !(cx.here.trace.rows[usize::from(r.row)].act is Act::Calls(_)) { return };
+    let who = captor(cx, w) ?? say_loan::who(cx, w);
+    let Shape(d) = r.u.web.what(d) else { return };
+    let names = say_loan::names(cx, &r.u, &only(Dep(d)));
+    let of = if r.u.web.what(Dep(d)) is What::Own {
+        String::from_str("*self")
+    } else {
+        names.first().map(|n| n.clone()) ?? String::from_str("storage of the code")
+    };
+    tells(Rule::Escape, line, || {
+        told(
+            f"{who} depends on the shape of `{of}` it was borrowed from (its variant or its elements), which a write may have changed",
+        )
+    })
+}
+
+// How a value leaves its unit.
+pub enum Leaving: forget copy {
+    Value,
+    // From a closure to where it is called.
+    Inner,
+    Resume,
+    Abort,
+}
+
+// Value `v` leaves the code: it may point into no shape but one that who receives it ties (clause 6).
+pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Alloc, Panic, Report {
+    if v == NONE { return };
+    let (t, line) = cx.here.trace.val(v);
+    if !cx.borrows(t) { return };
+    let hs = r.of(v);
+    let what = match (how, cx.here.is) {
+        (Inner, _) => String::from_str("the result of the closure"),
+        (Value, Unit_::Clause(_, _) | Unit_::Finally(_)) => say_escape::leaving(
+            cx,
+            say_escape::Leaving::Value,
+        ),
+        (Value, _) => String::from_fmt(f"the result of `{show::text(cx, cx.here.unit)}`"),
+        (Resume, _) => say_escape::leaving(cx, say_escape::Leaving::Resume),
+        (Abort, _) => say_escape::leaving(cx, say_escape::Leaving::Abort),
+    };
+    let l = declared(cx);
+    let some = false;
+    let found: Buf<Dep> = Buf::new();
+    for h in &marked(r, &hs) {
+        match r.u.web.what(h.of) {
+            // No receiver ends one that is gone already.
+            Shape(s) => if h.end != LIVE || !is_tied(cx, r, Dep(s), l, how) { found.push(Dep(s)) },
+            _ => some = true,
+        }
+    };
+    let first = found.first().copied() ?? {
+        if some { shared(line, &what) };
+        return
+    };
+    let line = if how is Value { tail(cx) ?? line } else { line };
+    // A clause's is of what the performer lends, a function's of what lies furthest behind.
+    let near = cx.here.is is Unit_::Clause(_, _);
+    let of = found.iter().copied().find(
+        |d| if let Behind(k) = r.u.web.what(*d) {
+            r.u.stands[usize::from(k)].first == near
+        } else {
+            false
+        },
+    );
+    // Of a value that is a borrow, no type parameter is what alone holds one.
+    let only = if cx.ty(t) is Ty::Borrow(_, _) { None } else { unowned::only(cx, t) };
+    into_payload(cx, r, of ?? first, line, &what, only)
+}
+
+// The marks that what holds `hs` comes to, also those of a shape that a write may have changed.
+fn marked(r: &Run, hs: &[Held]) -> Buf<Held> with Alloc, Panic {
+    let out: Buf<Held> = Buf::new();
+    for h in &r.u.web.whole(&r.u.now, hs) {
+        if h.end != LIVE && !(r.u.web.end_of(h.end).how is How::Reshaped) { continue };
+        let w = r.u.web.what(h.of);
+        if w is What::Shared | What::Shape(_) { out.push(*h) }
+    };
+    out
+}
+
+// Where a function ends: what any of its `return`s answers with is its result there.
+fn tail(cx: &Cx) -> Option<u32> with Panic {
+    if !(cx.here.is is Unit_::Fn(_)) { return None };
+    let rows = &cx.here.trace.rows;
+    for i in 0..rows.len() {
+        if let Act::Exits(v, false) = rows[rows.len() - 1 - i].act {
+            if v != NONE { return Some(cx.here.trace.val(v).1) }
+        }
+    };
+    None
+}
+
+// What the unit's result may borrow of its parameters: none where an op does not say.
+fn declared(cx: &mut Cx) -> Option<Lends> with Alloc, Panic {
+    match cx.here.is {
+        Fn(f) => {
+            let f = cx.prog.fun(f);
+            Some(loan::result_lends(cx, f.ret, f.params, f.lends))
+        },
+        Clause(h, k) => {
+            let of = cx.prog.handler(h).effect?.effect;
+            let o = cx.prog.op(
+                of,
+                rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].op,
+            )?;
+            if o.lends.whole == ALL.whole { None } else { Some(o.lends) }
+        },
+        _ => None,
+    }
+}
+
+// Whether who receives a value that points into a shape of `d` knows to end it where that changes.
+fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool with Panic {
+    match r.u.web.what(d) {
+        // What a closure is lent or captures is told where it is called.
+        Slot(l) => how is Leaving::Inner && cx.local_of(LocalId(l)).depth == 0,
+        Behind(k) => {
+            if how is Leaving::Inner { return true };
+            let s = r.u.stands[usize::from(k)];
+            if s.of == SELF || how is Leaving::Abort { return false };
+            let i = param_at(cx, s.of);
+            // One that says nothing has what lies behind a shared borrow, which the perform freezes.
+            let l = l ?? return !s.first;
+            i >= 64 || (l.whole | l.inner) >> i & 1 != 0
+        },
+        _ => how is Leaving::Inner,
+    }
+}
+
+// The unit is left: what lies behind its parameters and its fields outlives it, and points into no shape
+// (clause 6, R-Store clause 4).
+pub fn stays(cx: &mut Cx, r: &mut Run) with Alloc, Panic, Report {
+    for k in 0..r.u.stands.len() {
+        let s = r.u.stands[k];
+        if s.of == SELF || !cx.has_mut(s.by) { continue };
+        let d = r.dep(What::Behind(u32::try_from(k) ?? 0));
+        let l = cx.local_of(s.of);
+        if l.depth != 0 { continue };
+        if let Some(m) = left(r, d) {
+            let x = show::local(cx, s.of);
+            let what = String::from_fmt(f"what {unit(cx)} stores through parameter `{x}`");
+            return tells_of(cx, r, m, l.line, &what, s.by)
+        }
+    };
+    let fields = match cx.here.self_ {
+        None => return,
+        State(h, _) => cx.prog.handler(h).fields,
+        Dropped(t) => {
+            let Ty::Named(d, _, _) = cx.ty(t) else { return };
+            let Shape::Struct(fs) = cx.prog.data(d).shape else { return };
+            fs
+        },
+    };
+    // Only through a cell behind a shared borrow is it not judged where the store lands.
+    for i in 0..fields.count() {
+        let f = rows(&cx.prog.params, fields)[i];
+        if !cx.has_mut(f.ty) || cx.has_exclusive(f.ty) { continue };
+        let m = beyond(r, f.ty) ?? continue;
+        let who = unit(cx);
+        let line = f.line;
+        // A clause is told of where it is, with the handler that its field is of.
+        if let (Unit_::Clause(h, k), State(_, _)) = (cx.here.is, cx.here.self_) {
+            let h = cx.prog.handler(h);
+            line = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].line;
+            who = String::from_fmt(f"{who} of `{show::text(cx, h.name)}`")
+        };
+        let what = String::from_fmt(f"what {who} stores behind field `{show::text(cx, f.name)}`");
+        return tells_of(cx, r, m, line, &what, f.ty)
+    }
+}
+
+// The mark of a borrow into a shape that what a field of type `t` leads to holds.
+fn beyond(r: &mut Run, t: TyId) -> Option<What> with Alloc, Panic {
+    let d = r.dep(What::Fields);
+    if let Some(m) = left(r, d) { return Some(m) };
+    for k in 0..r.u.stands.len() {
+        let s = r.u.stands[k];
+        if s.of != SELF || s.by != t { continue };
+        let d = r.dep(What::Behind(u32::try_from(k) ?? 0));
+        if let Some(m) = left(r, d) { return Some(m) }
+    };
+    None
+}
+
+// The code, as a message names it.
+pub fn unit(cx: &Cx) -> String with Alloc, Panic {
+    match cx.here.is {
+        Finally(h) => String::from_fmt(
+            f"the `finally` of `{show::text(cx, cx.prog.handler(h).name)}`",
+        ),
+        Glue(d) => String::from_fmt(f"the drop glue of `{show::text(cx, cx.prog.data(d).name)}`"),
+        Clause(_, _) => String::from_fmt(f"clause `{say_escape::op_name(cx)}`"),
+        _ => String::from_fmt(f"`{show::text(cx, cx.here.unit)}`"),
+    }
+}
+
+// The mark of a borrow into a shape that `d` holds.
+fn left(r: &Run, d: Dep) -> Option<What> with Alloc, Panic {
+    marked(r, &r.u.of(d)).first().map(|h| r.u.web.what(h.of))
+}
+
+// The storage `d`, whose shape a value that leaves the code borrows into. What the performer lends a
+// clause has the name of the op.
+fn holder(cx: &Cx, r: &Run, d: Dep) -> String with Alloc, Panic {
+    if let (Behind(k), Unit_::Clause(_, _)) = (r.u.web.what(d), cx.here.is) {
+        let s = r.u.stands[usize::from(k)];
+        if s.of != SELF {
+            return if s.first {
+                String::from_fmt(f"{say_escape::op_name(cx)}(..)")
+            } else {
+                String::from_fmt(f"*{show::local(cx, s.of)}")
+            }
+        }
+    };
+    say_loan::names(cx, &r.u, &only(d)).first().map(|n| n.clone()) ?? String::from_str(
+        "storage of the code",
+    )
+}
+
+// Tells of `what`, a value of type `t` or stored behind one, which borrows as `m` says.
+fn tells_of(cx: &mut Cx, r: &Run, m: What, line: u32, what: &String, t: TyId) with
+    Alloc,
+    Panic,
+    Report,
+{
+    if let Shape(s) = m {
+        let o = unowned::only(cx, t);
+        into_payload(cx, r, Dep(s), line, what, o)
+    } else {
+        shared(line, what)
+    }
+}
+
+fn shared(line: u32, what: &String) with Alloc, Report {
+    tells(Rule::ShapeStable, line, || {
+        const WHY: Str = "or `shared` handler state): code given it could borrow into a payload that another alias replaces";
+        let what = String::from_fmt(f"{what} borrows into an enum through a non-unique path");
+        told(f"{what} (a `Ref[r]`, {WHY}").surface(f"{what} (a `Ref<T>`, {WHY}")
+    })
+}
+
+fn into_payload(cx: &Cx, r: &Run, d: Dep, line: u32, what: &String, only: Option<Only>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let of = holder(cx, r, d);
+    tells(Rule::ShapeStable, line, || {
+        let t = told(
+            f"{what} borrows into an enum payload of `{of}`: no write outside this code would end it when the variant changes",
+        );
+        unowned::because(cx, t, only)
+    })
+}

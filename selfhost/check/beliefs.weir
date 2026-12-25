@@ -1,0 +1,36 @@
+// What the checker holds true at a point of the code it judges, for who asks (`weir check --explain`):
+// what is known of the path there, of the capabilities and of the locals in scope.
+use std::buf::{Buf};
+use std::string::{String};
+use check::cx::{CapId, Cx};
+use check::flow;
+use check::show;
+
+// A line each: the path, the capabilities in scope and the locals, the outermost first.
+pub fn state(cx: &Cx) -> String with Alloc, Panic {
+    let out = String::from_str(if cx.here.dead { "path: dead" } else { "path: reachable" });
+    let caps: Buf<CapId> = Buf::new();
+    cx.caps_in(&mut caps);
+    caps.reverse();
+    for &c in &caps {
+        out.push_fmt(f"\ncap {show::text(cx, cx.cap_of(c).name)}: {show::cap_at(cx, c)}")
+    };
+    let locals = cx.locals_in(0, cx.scope());
+    locals.reverse();
+    for &l in &locals {
+        let of = cx.local_of(l);
+        let is = if cx.here.flow.is_vague(l) {
+            "not known"
+        } else if flow::is_unset(cx, l) {
+            "unset"
+        } else if cx.here.flow.holds(l) {
+            "owned"
+        } else {
+            "moved"
+        };
+        out.push_fmt(f"\n{show::local(cx, l)}: {show::ty(cx, of.ty)} {is}");
+        if of.depth < cx.here.depth { out.push_str(" captured") };
+        if let Some(r) = of.region { out.push_fmt(f" region {show::region(cx, r)}") }
+    };
+    out
+}

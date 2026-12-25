@@ -14,7 +14,8 @@ use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord, Order, max, min};
 use std::debug::{Debug, DeriveDebug};
 use std::iter::{Iterator};
 use std::result::{catch};
-use elab::wide::{Wide, ZERO};
+use std::string::{String};
+use elab::wide::{LEAST, MOST, Wide, ZERO};
 
 // How many bounds a term keeps with others each way: past it, only those against `0` (clause 5).
 const RELATED: usize = 64;
@@ -875,6 +876,27 @@ impl Known {
     }
 }
 
+// `x <= y + c`; none where the number is one that only a type's range gives.
+fn compared(x: String, c: Wide, y: String) -> Option<String> with Alloc {
+    if c == ZERO { return Some(String::from_fmt(f"{x} <= {y}")) };
+    if c == ZERO.prior() { return Some(String::from_fmt(f"{x} < {y}")) };
+    let (less, sign) = if c < ZERO { (c.neg(), "-") } else { (c, "+") };
+    Some(String::from_fmt(f"{x} <= {y} {sign} {digits(less)?}"))
+}
+
+// `x != y + c`, likewise.
+fn differing(x: String, c: Wide, y: String) -> Option<String> with Alloc {
+    if c == ZERO { return Some(String::from_fmt(f"{x} != {y}")) };
+    let (less, sign) = if c < ZERO { (c.neg(), "-") } else { (c, "+") };
+    Some(String::from_fmt(f"{x} != {y} {sign} {digits(less)?}"))
+}
+
+fn digits(c: Wide) -> Option<String> with Alloc {
+    let (negative, n) = c.parts();
+    if n > 999_999_999 || c < LEAST || MOST < c { return None };
+    Some(String::from_fmt(f"{if negative { "-" } else { "" }}{n}"))
+}
+
 // The facts of one path.
 pub struct Facts {
     // None where no run reaches the path, which then entails everything.
@@ -935,14 +957,14 @@ impl Facts {
     pub fn assume(&mut self, atom: Atom) with Alloc, Panic {
         let (a, b) = atom.sides();
         if self.is_loose(a) || self.is_loose(b) { return };
-        let Some(k) = replace(&mut self.known, None) else { return };
+        let Some(k) = self.known.take() else { return };
         if catch(|| k.assume(atom)).is_ok() { self.known = Some(k) }
     }
 
     // `t` holds a value of its type.
     pub fn range(&mut self, t: Term, r: Range) with Alloc, Panic {
         if self.is_unstable(t) { return };
-        let Some(k) = replace(&mut self.known, None) else { return };
+        let Some(k) = self.known.take() else { return };
         if catch(|| k.range(t, r)).is_ok() { self.known = Some(k) }
     }
 
@@ -992,6 +1014,60 @@ impl Facts {
     // `t` names a place of its own again, which nothing else writes.
     pub fn settle(&mut self, t: Term) with Free {
         self.unstable.retain(|&u| u != t)
+    }
+
+    // The first `most` facts that name one of `of`, as comparisons (`x <= y + 2`), in the order of their
+    // terms. `name`: what a term is called; none where no reader would know it.
+    pub fn told(
+        &self,
+        of: &[Term],
+        most: usize,
+        name: fn(Term) -> Option<String> with Alloc, Panic,
+    ) -> Buf<String> with Alloc, Panic {
+        let out: Buf<String> = Buf::new();
+        let Some(k) = &self.known else { return out };
+        let ts = self.named();
+        ts.retain(|t| name(*t).is_some());
+        let called = |t: Term| name(t) ?? String::new();
+        for &t in &ts {
+            let Some(c) = k.under.limit(t) else { continue };
+            if of.contains(&t) {
+                if let Some(n) = digits(c.neg()) {
+                    out.push(String::from_fmt(f"{called(t)} >= {n}"))
+                }
+            }
+        };
+        for &t in &ts {
+            if out.len() >= most { break };
+            if of.contains(&t) {
+                if let Some(n) = k.over.limit(t).and_then(digits) {
+                    out.push(String::from_fmt(f"{called(t)} <= {n}"))
+                }
+            };
+            for &u in &ts {
+                if t == u || !(of.contains(&t) || of.contains(&u)) { continue };
+                let c = k.between(t, u) ?? continue;
+                if let Some(n) = compared(called(t), c, called(u)) { out.push(n) }
+            }
+        };
+        for &t in &ts {
+            if out.len() >= most { break };
+            if of.contains(&t) {
+                for l in k.unequal(t) {
+                    if let Some(n) = digits(l.c) {
+                        out.push(String::from_fmt(f"{called(t)} != {n}"))
+                    }
+                }
+            };
+            for e in run(&k.apart, t) {
+                if !(t < e.to) || !(of.contains(&t) || of.contains(&e.to)) || !ts.contains(&e.to) {
+                    continue
+                };
+                if let Some(n) = differing(called(t), e.c, called(e.to)) { out.push(n) }
+            }
+        };
+        out.truncate(most);
+        out
     }
 
     // Every term a fact names, sorted.

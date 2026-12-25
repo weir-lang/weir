@@ -1,0 +1,178 @@
+// The borrows of a capability parameter's state that a unit holds where code it cannot see may enter the
+// instance: which one only whoever supplies it can tell (docs/core.md R-Loan clauses 12 and 13).
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use check::decl::{FnId, HandlerId};
+use check::row::{Unit_};
+use check::types::{DataId};
+
+// What may enter it, by its place among the unit's parameters.
+pub enum By: forget copy {
+    Cap(u32),
+    // A call of a callback parameter.
+    Callback(u32),
+    // Code that an owner's storage is drawn from; `OWN` for one that is a field of `self`.
+    Backing(u32),
+    // An instance of the unit's, where one of the two is a closure's capability parameter: `of` is one
+    // too.
+    Beside(u32),
+    // The backing of an owner that a closure is handed for its parameter, that local: `of` is an
+    // instance of the unit's too, and whoever holds the closure judges it (clause 13).
+    Taken(u32),
+}
+
+// What of `of` meets that.
+pub enum Hold: forget copy {
+    // A borrow that one of its ops lent.
+    Lent,
+    // The receiver of a clause that runs, its own or of one it was given.
+    Receiver,
+    // An op of it is handed code that enters the other, which is no matter of modes (R-NoReentry
+    // clause 6).
+    Hands,
+    // The same, judged by what is given alone, but for the backings that brings (check::barred).
+    Told,
+}
+
+// The place of what the unit's own fields hold.
+pub const OWN: u32 = 0xFFFF_FFFF;
+
+// A borrow of the state of capability parameter `of`, an `&mut` where `excl`, live where `by` runs.
+pub struct Meet: forget copy {
+    pub of: u32,
+    pub by: By,
+    pub excl: Bool,
+    pub how: Hold = Hold::Lent,
+}
+
+impl Eq for Hold = DeriveEq;
+impl Hash for Hold = DeriveHash;
+impl Clone for Meet = DeriveClone;
+impl Eq for By = DeriveEq;
+impl Hash for By = DeriveHash;
+impl Eq for Meet = DeriveEq;
+impl Hash for Meet = DeriveHash;
+
+// The declaration whose parameters they are of: a handler's clauses share its own.
+pub enum Whose: forget copy {
+    Fn(FnId),
+    Handler(HandlerId),
+    Glue(DataId),
+}
+
+impl Eq for Whose = DeriveEq;
+impl Hash for Whose = DeriveHash;
+
+impl Whose {
+    pub fn of(u: Unit_) -> Option<Whose> {
+        match u {
+            Fn(f) => Some(Whose::Fn(f)),
+            Clause(h, _) | Finally(h) => Some(Whose::Handler(h)),
+            Glue(d) => Some(Whose::Glue(d)),
+            Other => None,
+        }
+    }
+}
+
+// The place of a handler's `finally` among its clauses.
+pub const FINALLY: u32 = 0xFFFF_FFFF;
+
+pub struct Meets {
+    by: HashMap<Whose, Buf<Meet>>,
+    // By handler: its clauses that may draw storage from an owner in a field, or end one.
+    draws: HashMap<HandlerId, Buf<u32>>,
+    // How many times something was learnt, here or of a footprint, and at which of them of each, and of
+    // any glue, last.
+    turn: u32,
+    at: HashMap<Whose, u32>,
+    glue: u32,
+    // The turn at which a unit, by its place in the program, was gone over last.
+    over: HashMap<usize, u32>,
+}
+
+impl Meets {
+    pub fn new() -> Meets with Alloc {
+        Meets {
+            by: HashMap::new(),
+            draws: HashMap::new(),
+            turn: 0,
+            at: HashMap::new(),
+            glue: 0,
+            over: HashMap::new(),
+        }
+    }
+
+    // What is known of each declaration before any of its code is gone over.
+    pub fn copied(&self) -> Meets with Alloc {
+        Meets { by: self.by.clone(), ..Meets::new() }
+    }
+
+    // Something was learnt of `w`.
+    pub fn turns(&mut self, w: Whose) with Alloc, Panic {
+        self.turn += 1;
+        if w is Whose::Glue(_) { self.glue = self.turn };
+        self.at.insert(w, self.turn);
+    }
+
+    pub fn now(&self) -> u32 {
+        self.turn
+    }
+
+    // Unit `row` is gone over: the turn at which it last was, if it was.
+    pub fn goes(&mut self, row: usize) -> Option<u32> with Alloc {
+        self.over.insert(row, self.turn)
+    }
+
+    // Whether something was learnt of `w`, or of any glue, after turn `at`.
+    pub fn is_newer(&self, w: Whose, at: u32) -> Bool {
+        self.at.get(&w).is_some_and(|t| *t > at)
+    }
+
+    pub fn is_glue_newer(&self, at: u32) -> Bool {
+        self.glue > at
+    }
+
+    // Whether clause `k` of `h` does, or where that is `None`, any but its `finally`.
+    pub fn draws(&self, h: HandlerId, k: Option<u32>) -> Bool {
+        let ks = self.draws.get(&h) ?? return false;
+        ks.iter().any(|x| if let Some(k) = k { *x == k } else { *x != FINALLY })
+    }
+
+    pub fn is_drawn(&self, u: Unit_) -> Bool {
+        match u {
+            Clause(h, k) => self.draws(h, Some(k)),
+            Finally(h) => self.draws(h, Some(FINALLY)),
+            _ => false,
+        }
+    }
+
+    // The clause that `u` is of does; whether that was not known.
+    pub fn drawn(&mut self, u: Unit_) -> Bool with Alloc {
+        let (h, k) = match u {
+            Clause(h, k) => (h, k),
+            Finally(h) => (h, FINALLY),
+            _ => return false,
+        };
+        if self.draws(h, Some(k)) { return false };
+        let ks = if let Some(ks) = self.draws.get(&h) { ks.clone() } else { Buf::new() };
+        ks.push(k);
+        self.draws.insert(h, ks);
+        true
+    }
+
+    pub fn of(&self, w: Whose) -> Buf<Meet> with Alloc {
+        if let Some(ms) = self.by.get(&w) { ms.clone() } else { Buf::new() }
+    }
+
+    // `w` holds `ms`, beside what was known of it; whether that is more.
+    pub fn learns(&mut self, w: Whose, ms: &[Meet]) -> Bool with Alloc {
+        let was = self.of(w);
+        let n = was.len();
+        for m in ms { if !was.contains(m) { was.push(*m) } };
+        if was.len() == n { return false };
+        self.by.insert(w, was);
+        true
+    }
+}

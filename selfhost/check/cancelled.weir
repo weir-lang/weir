@@ -2,20 +2,28 @@
 // frame a clause keeps meanwhile (R-FrameAlloc clause 8). Both ask whether the body has cleanup that
 // may suspend on the handler: a guard, the glue it runs, or the `finally` of a `with` it leaves.
 //
-// What a callback, a boxed closure or a clause's argument does as cleanup is not followed.
+// A callback or a box given a capability may do all it can with it, as cleanup too: a caller that
+// hands both is held to that by the type of its `with`, and one that runs its own callback under a
+// `with` holds its callers to it (R-Envelope clause 5).
 use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
 use ast::{Block, Expr, HandlerDecl, Kind, Program, Stmt};
 use ast;
 use check::cx::{Cx};
-use check::decl::{Handler, HandlerId, Item};
+use check::decl::{FnId, Handler, HandlerId, Item};
+use check::entry::{cap};
 use check::expr::{bare};
 use check::parts::{Part, Visit, walk};
-use check::report::{Report, Rule};
-use check::row::{Act, By, Did, Follow, Out, Reach, supplies_of};
-use check::types::{ERROR, NEVER, Ty, UNIT};
+use check::report::{Report, Rule, Told, told};
+use check::say_envelope;
+use check::say_frame;
+use check::row::{Act, By, CodeId, Did, Follow, Given_, Reach, cap_at, supplies_of, suspends};
+use check::show;
+use check::types::{ERROR, NEVER, Ty, TyId, UNIT};
 use elab::name;
 use elab::name::{Name};
+use place::{NOWHERE, either};
 use table::{rows};
 
 // How a handler's code drives the continuations it holds.
@@ -26,11 +34,19 @@ struct Drives: forget copy {
     // Whether a `resume` may give the value a cancelled body has not: any of a `finally`, and those
     // of a clause that no `cancel` around drops.
     answers: Bool,
-    // Whether a clause cancels outside its tail position.
+    // Whether a clause cancels outside its tail position, and the first `cancel` of such a one.
     nests: Bool,
+    at: u32,
 }
 
-const IDLE: Drives = Drives { cancels: false, resumes: false, answers: false, nests: false };
+const IDLE: Drives = Drives { cancels: false, resumes: false, answers: false, nests: false, at: 0 };
+
+// Of a body of type `t` that `h` may cancel and, as `held` says, resume.
+fn valueless(cx: &Cx, h: Handler, t: TyId, held: Str, at: u32) -> Told with Alloc, Panic {
+    told(
+        f"`{show::text(cx, h.name)}` may cancel this body and {held}: a cancelled body ends with no value, so its answer type is `()`, not `{show::ty(cx, t)}`",
+    ).note(at, "this may cancel the body")
+}
 
 // Judges each `with` once every unit is known.
 pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Alloc, Panic, Report {
@@ -46,27 +62,147 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Alloc, Panic, Report
         drives[usize::from(h.0)] = s
     };
     if !any { return };
-    let cleans = cleanups(cx, f);
+    let seen = cleanups(cx, f, None);
+    let wipes = wipes(f);
+    let any = cleanups(cx, f, Some(&wipes));
+    let (unseen, boxed) = (lent(cx, f, true), lent(cx, f, false));
+    let strict: Buf<(usize, u32)> = Buf::new();
     for u in 0..f.units.len() {
-        for &(i, a) in &f.placed(cx, u) {
+        for &(i, a) in &f.placed(u) {
             let Did::Install(h, c, _) = a.did else { continue };
             let d = drives[usize::from(h.0)];
             if !(d.cancels || d.nests) { continue };
             let row = cx.prog.handler(h);
             let t = cx.row.answer_of(i) ?? continue;
             let valued = !(t == UNIT || t == NEVER || t == ERROR);
+            let at = either(cx.row.body_of(i), a.line);
             if valued && d.cancels && d.resumes && has_table(cx, row) {
-                wrong(Rule::Type, a.line);
+                let held = "holds a table of continuations";
+                tells(Rule::Type, at, || valueless(cx, row, t, held, d.at));
                 continue
             };
             let answers = valued && d.cancels && d.answers;
             let nests = d.nests && !has_alloc(cx, row);
-            if !(answers || nests) { continue };
-            if !suspended(cx, f, &cleans, u, h, c.0) || !left(cx, f, u, c.0) { continue };
-            if answers { wrong(Rule::Type, a.line) };
-            if nests { wrong(Rule::FrameAlloc, a.line) }
+            if answers || nests { strict.push((u, c.0)) };
+            let left = left(cx, f, u, c.0);
+            if answers
+                && (left || lends(cx, f, &unseen, u, c.0))
+                && suspended(cx, f, &any, Some(&wipes), u, h, c.0)
+            {
+                tells(
+                    Rule::Type,
+                    at,
+                    || valueless(
+                        cx,
+                        row,
+                        t,
+                        "may be resumed in this body's cleanup, which may suspend on it",
+                        d.at,
+                    ),
+                )
+            };
+            if nests
+                && (left || lends(cx, f, &boxed, u, c.0))
+                && suspended(cx, f, &seen, None, u, h, c.0)
+            {
+                tells(Rule::FrameAlloc, a.line, || say_frame::nests(cx, h, d.at))
+            }
+        }
+    };
+    if strict.is_empty() { return };
+    let quiet = quiet(cx, f, &strict);
+    for u in 0..f.units.len() {
+        for &a in &f.acts(u) {
+            let Did::Hands(g, i, Given_::Literal(c)) = a.did else { continue };
+            let id = g;
+            let g = f.unit_of(g) ?? continue;
+            let q = quiet.iter().find(|q| q.unit == g && q.callback == i).copied() ?? continue;
+            if cleans_own(cx, f, &seen, u, c) {
+                tells(Rule::Envelope, a.line, || say_envelope::cleans(cx, id, i, q.cap))
+            }
         }
     }
+}
+
+// Unit `unit` gives its callback parameter of number `callback`, as the `cap`th capability that takes,
+// one of a `with` of its own whose handler cancels a body and admits no cleanup that suspends there
+// (R-Envelope clause 5).
+struct Quiet: forget copy {
+    unit: usize,
+    callback: u32,
+    cap: u32,
+}
+
+impl Eq for Quiet = DeriveEq;
+
+// The callbacks held so, `strict` being the `with`s: each unit's, and by its callee's one it hands
+// its own to.
+fn quiet(cx: &Cx, f: &Follow, strict: &Buf<(usize, u32)>) -> Buf<Quiet> with Alloc, Panic {
+    let out: Buf<Quiet> = Buf::new();
+    for &(unit, c) in strict {
+        for &a in &f.acts(unit) {
+            let Did::Supplies(Some(l), caps, _) = a.did else { continue };
+            for &b in supplies_of(cx, caps), cap in 0u32.. {
+                if let By::Installed(_, d, _) = b {
+                    if d.0 == c { adds(&mut out, Quiet { unit, callback: l.0, cap }) }
+                }
+            }
+        }
+    };
+    let more = !out.is_empty();
+    while more {
+        let had = out.len();
+        for unit in 0..f.units.len() {
+            for &a in &f.acts(unit) {
+                let Did::Hands(g, i, x) = a.did else { continue };
+                let g = f.unit_of(g) ?? continue;
+                for k in 0..had {
+                    let q = out[k];
+                    if q.unit != g || q.callback != i { continue };
+                    match x {
+                        Callback(l) => adds(&mut out, Quiet { unit, callback: l.0, ..q }),
+                        // One in a closure is given what the closure is.
+                        Literal(c) => for &b in &f.acts_of(unit, c) {
+                            let Did::Supplies(Some(l), caps, _) = b.did else { continue };
+                            for &b in supplies_of(cx, caps), cap in 0u32.. {
+                                if b is By::Closure(_) {
+                                    adds(&mut out, Quiet { unit, callback: l.0, cap })
+                                }
+                            }
+                        },
+                        None => (),
+                    }
+                }
+            }
+        };
+        more = had < out.len()
+    };
+    out
+}
+
+fn adds(out: &mut Buf<Quiet>, q: Quiet) with Alloc {
+    if !out.contains(&q) { out.push(q) }
+}
+
+// Whether closure `c` of unit `u` may suspend, as cleanup, on a capability it is given where it is
+// called. `cleans` says what each unit does so.
+fn cleans_own(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>, u: usize, c: CodeId) -> Bool with
+    Alloc,
+    Panic,
+{
+    for &a in &f.acts_of(u, c) {
+        if let Did::Perform(By::Closure(_), op, _) = a.did {
+            if a.cleans && suspends(cx, op) { return true }
+        };
+        for (v, caps) in &f.supplied(cx, a) {
+            let does = if a.cleans { f.reach_of(*v) } else { &cleans[*v][..] };
+            for r in does {
+                let i = usize::from(r.of ?? continue);
+                if i < caps.len() && caps[i] is By::Closure(_) && suspends(cx, r.op) { return true }
+            }
+        }
+    };
+    false
 }
 
 // Whether the state of `h` has a table of continuations, which a device may cancel.
@@ -95,12 +231,13 @@ fn suspended(
     cx: &Cx,
     f: &Follow,
     cleans: &Buf<Buf<Reach>>,
+    wipes: Option<&Buf<Bool>>,
     u: usize,
     h: HandlerId,
     c: u32,
 ) -> Bool with Alloc, Panic {
-    for &(i, a) in &f.placed(cx, u) {
-        for &(b, op) in &cleaned(cx, f, cleans, u, i, a) {
+    for &(i, a) in &f.placed(u) {
+        for &(b, op) in &cleaned(cx, f, cleans, wipes, u, i, a) {
             let By::Installed(_, d, _) = b else { continue };
             if d.0 == c && f.clause_kind(cx, h, op) is Some(Kind::Linear | Kind::Once) {
                 return true
@@ -110,16 +247,101 @@ fn suspended(
     false
 }
 
-// The ops each unit may perform as cleanup, on its own capability parameters.
-fn cleanups(cx: &Cx, f: &Follow) -> Buf<Buf<Reach>> with Alloc, Panic {
+// Which of its capability parameters each unit gives to code that is not seen: boxes, and, where
+// `callbacks`, callbacks.
+struct Lent {
+    callbacks: Bool,
+    by: Buf<Buf<u32>>,
+}
+
+// What act `a` gives to such code.
+fn lent_by(cx: &Cx, f: &Follow, lent: &Lent, a: Act) -> Buf<By> with Alloc, Panic {
+    let out: Buf<By> = Buf::new();
+    if let Did::Supplies(to, caps, _) = a.did {
+        if to.is_some() && !lent.callbacks { return out };
+        for &b in supplies_of(cx, caps) {
+            if to.is_none() || !(b is By::Installed(_, _, _)) { out.push(b) }
+        };
+        return out
+    };
+    for (v, caps) in &f.supplied(cx, a) {
+        for &i in &lent.by[*v] {
+            let i = usize::from(i);
+            if i < caps.len() { out.push(caps[i]) }
+        }
+    };
+    out
+}
+
+fn lent(cx: &Cx, f: &Follow, callbacks: Bool) -> Lent with Alloc, Panic {
+    let out = Lent { callbacks, by: Buf::new() };
+    for _ in 0..f.units.len() { out.by.push(Buf::new()) };
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            for &a in &f.acts(u) {
+                for &b in &lent_by(cx, f, &out, a) {
+                    let By::Param(i) = b else { continue };
+                    if out.by[u].contains(&i) { continue };
+                    out.by[u].push(i);
+                    more = true
+                }
+            }
+        }
+    };
+    out
+}
+
+// Whether unit `u` gives the capability it installs as the `c`th to code that is not seen.
+fn lends(cx: &Cx, f: &Follow, lent: &Lent, u: usize, c: u32) -> Bool with Alloc, Panic {
+    f.acts(u).iter().any(|a| {
+        lent_by(cx, f, lent, *a).iter().any(
+            |b| if let By::Installed(_, d, _) = b { d.0 == c } else { false },
+        )
+    })
+}
+
+// Whether each unit may run a callback as cleanup, itself or by handing it on.
+fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
+    let out: Buf<Bool> = Buf::new();
+    out.resize(f.units.len(), false);
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            if out[u] { continue };
+            out[u] = f.acts(u).iter().any(
+                |&a| match a.did {
+                    Did::Callback(_) => a.cleans,
+                    Did::Hands(g, _, Given_::Callback(_)) => f.unit_of(g).is_some_and(|v| out[v]),
+                    Did::Hands(g, _, Given_::Literal(c)) => {
+                        f.unit_of(g).is_some_and(|v| out[v])
+                            && f.acts_of(u, c).iter().any(|b| b.did is Did::Callback(_))
+                    },
+                    _ => false,
+                },
+            );
+            more |= out[u]
+        }
+    };
+    out
+}
+
+// The ops each unit may perform as cleanup, on its own capability parameters: with `wipes`, those of
+// code that is not seen among them.
+pub fn cleanups(cx: &Cx, f: &Follow, wipes: Option<&Buf<Bool>>) -> Buf<Buf<Reach>> with
+    Alloc,
+    Panic,
+{
     let out: Buf<Buf<Reach>> = Buf::new();
     for _ in 0..f.units.len() { out.push(Buf::new()) };
     let more = true;
     while more {
         more = false;
         for u in 0..f.units.len() {
-            for &(k, a) in &f.placed(cx, u) {
-                for &(b, op) in &cleaned(cx, f, &out, u, k, a) {
+            for &(k, a) in &f.placed(u) {
+                for &(b, op) in &cleaned(cx, f, &out, wipes, u, k, a) {
                     let By::Param(i) = b else { continue };
                     if out[u].iter().any(|r| r.of == Some(i) && r.op == op) { continue };
                     out[u].push(Reach { of: Some(i), op });
@@ -131,12 +353,82 @@ fn cleanups(cx: &Cx, f: &Follow) -> Buf<Buf<Reach>> with Alloc, Panic {
     out
 }
 
+// Of each unit, the capability parameters whose clauses the cleanup of an abort may wait in, whether they
+// are its own or behind one it installs; `cleans`: its `cleanups`.
+pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> with Alloc, Panic {
+    let out: Buf<Buf<u32>> = Buf::new();
+    for _ in 0..f.units.len() { out.push(Buf::new()) };
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            // A task is unwound where it is cancelled, whose code is of the unit's too.
+            for &(k, a) in &f.everywhere(u) {
+                let on: Buf<By> = Buf::new();
+                for &(b, op) in &cleaned(cx, f, cleans, None, u, k, a) {
+                    let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? continue;
+                    if k is Kind::Linear | Kind::Once { on.push(b) }
+                };
+                // A call may do all it can with what it is given (R-Call).
+                if let (true, Did::Call(_, caps)) = (a.cleans, a.did) {
+                    for &b in supplies_of(cx, caps) { if f.waits(cx, u, b) { on.push(b) } }
+                };
+                let ran = if let Did::Perform(By::Installed(h, c, _), op, _) = a.did {
+                    let one: Buf<(usize, Buf<By>)> = Buf::new();
+                    let given = Buf::from_slice(supplies_of(cx, f.given_to(u, c)));
+                    if let Some(v) = f.clause_of(cx, h, op) { one.push((v, given)) };
+                    one
+                } else if a.did is Did::Install(_, _, _) {
+                    Buf::new()
+                } else {
+                    f.supplied(cx, a)
+                };
+                for (v, caps) in &ran {
+                    for &i in &out[*v] {
+                        on.push(caps[..].get(usize::from(i)).copied() ?? continue)
+                    }
+                };
+                if let Did::Call(g, caps) = a.did {
+                    for &i in &said(cx, g) {
+                        on.push(supplies_of(cx, caps).get(usize::from(i)).copied() ?? continue)
+                    }
+                };
+                for &b in &on {
+                    for &d in &f.reached(cx, u, b) {
+                        let By::Param(i) = d else { continue };
+                        if out[u].contains(&i) { continue };
+                        out[u].push(i);
+                        more = true
+                    }
+                }
+            }
+        }
+    };
+    out
+}
+
+// Those that the entry of `g` says.
+fn said(cx: &Cx, g: FnId) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    let caps = cx.prog.fun(g).caps;
+    for l in cx.prog.lines(g).lines() {
+        let ns = l.strip_prefix(b"cleanup on an abort suspends on ") ?? continue;
+        for n in ns.split_str(b", ") { if let Some(i) = cap(cx, caps, n) { out.push(i) } }
+    };
+    out
+}
+
 // The ops that act `a` of unit `u`, its `i`th, may perform as cleanup, where `cleans` says what each
-// unit may.
-fn cleaned(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>, u: usize, i: usize, a: Act) -> Buf<(
-    By,
-    Name,
-)> with Alloc, Panic {
+// unit may, and `wipes` which run a callback so: `None` for what is seen alone.
+fn cleaned(
+    cx: &Cx,
+    f: &Follow,
+    cleans: &Buf<Buf<Reach>>,
+    wipes: Option<&Buf<Bool>>,
+    u: usize,
+    i: usize,
+    a: Act,
+) -> Buf<(By, Name)> with Alloc, Panic {
     let out: Buf<(By, Name)> = Buf::new();
     match a.did {
         // The `finally` of a `with` that an abort of the body crosses.
@@ -149,15 +441,46 @@ fn cleaned(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>, u: usize, i: usize, a:
         // A clause of a handler of the unit's cleans up on what its `with` was given.
         Did::Perform(By::Installed(h, c, _), op, _) if !a.cleans => {
             let v = f.clause_of(cx, h, op) ?? return out;
-            handed(&cleans[v][..], supplies_of(cx, f.given_to(cx, u, c)), &mut out);
+            handed(&cleans[v][..], supplies_of(cx, f.given_to(u, c)), &mut out);
             return out
         },
         Did::Install(_, _, _) => return out,
+        // Its type does not say what it does as cleanup with what it is given.
+        Did::Supplies(to, caps, _) => {
+            if wipes.is_none() && to.is_some() { return out };
+            for &b in supplies_of(cx, caps) {
+                if to.is_some() && b is By::Installed(_, _, _) { continue };
+                let of = match b {
+                    By::Param(i) => cap_at(cx, f.caps_of(cx, u), i).map(|c| c.effect),
+                    By::Installed(h, _, _) => cx.prog.handler(h).effect.map(|c| c.effect),
+                    _ => None,
+                };
+                let e = of ?? continue;
+                for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+                    if o.kind is Kind::Linear | Kind::Once { out.push((b, o.name)) }
+                }
+            };
+            return out
+        },
+        Did::Hands(g, _, Given_::Literal(c)) => {
+            let wipes = wipes ?? return out;
+            if f.unit_of(g).is_some_and(|v| wipes[v]) { ran(cx, f, u, c, &mut out) };
+            return out
+        },
+        Did::Wipes(c) => {
+            if wipes.is_some() { ran(cx, f, u, c, &mut out) };
+            return out
+        },
         _ => (),
     };
     if a.cleans { return f.entered(cx, u, a) };
     for (v, caps) in &f.supplied(cx, a) { handed(&cleans[*v][..], caps, &mut out) };
     out
+}
+
+// Adds the ops that closure `c` of unit `u` may perform.
+fn ran(cx: &Cx, f: &Follow, u: usize, c: CodeId, out: &mut Buf<(By, Name)>) with Alloc, Panic {
+    for &b in &f.acts_of(u, c) { out.extend_from_slice(&f.entered(cx, u, b)) }
 }
 
 // Adds the ops `reach` of a unit's parameters, on the capabilities `caps` it is given for them.
@@ -172,20 +495,38 @@ fn handed(reach: &[Reach], caps: &[By], out: &mut Buf<(By, Name)>) with Alloc, P
 fn crossed(cx: &Cx, f: &Follow, u: usize, i: usize, h: HandlerId) -> Bool with Alloc, Panic {
     // The last one installed before it that is left there, and those installed in its body.
     let at: Option<usize> = None;
-    let inside: Buf<u32> = Buf::new();
-    for &(j, a) in &f.placed(cx, u) {
+    let (inside, left): (Buf<u32>, Buf<usize>) = (Buf::new(), Buf::new());
+    for &(j, a) in &f.placed(u) {
         if i <= j { break };
-        let Did::Install(g, c, _) = a.did else { continue };
-        if g == h {
-            at = Some(j);
-            inside.clear()
-        };
-        inside.push(c.0)
+        match a.did {
+            Did::Install(g, c, _) => {
+                if g == h {
+                    at = Some(j);
+                    inside.clear();
+                    left.clear()
+                };
+                inside.push(c.0)
+            },
+            Did::Leaves(g, _) => if g == h { left.push(j) },
+            _ => (),
+        }
     };
-    let from = at ?? return false;
-    // The act that installs it has the aborts of its `finally`, which are not the body's.
-    let ends = f.aborts_of(cx, u, from + 1, i);
-    !(ends.out is Out::No) || ends.to.iter().any(|c| !inside.contains(&c.0))
+    // The act that installs it has the aborts of its `finally`, and so has each that leaves it: they are
+    // not the body's.
+    let from = (at ?? return false) + 1;
+    left.push(i);
+    for &to in &left {
+        let ends = f.aborts_of(cx, u, from, to);
+        if ends.may_leave() || ends.to.iter().any(|c| !inside.contains(&c.0)) { return true };
+        from = to + 1
+    };
+    false
+}
+
+// Whether a clause of `h`, declared by `d`, cancels a body outside its tail position where the handler is
+// given no `Alloc` for the frames of its runs.
+pub fn cancels_early(cx: &Cx, h: Handler, d: &HandlerDecl) -> Bool with Panic {
+    driven(d).nests && !has_alloc(cx, h)
 }
 
 fn driven(d: &HandlerDecl) -> Drives {
@@ -196,13 +537,16 @@ fn driven(d: &HandlerDecl) -> Drives {
         out.cancels |= f.cancels != 0 || f.submits && c.kind is Kind::Once;
         out.resumes |= f.resumes != 0;
         out.answers |= t.resumes < f.resumes || f.other && f.cancels != 0;
-        out.nests |= t.cancels < f.cancels
+        let nests = t.cancels < f.cancels;
+        if out.at == NOWHERE || nests && !out.nests { out.at = f.at };
+        out.nests |= nests
     };
     if let Some(b) = &d.finally {
         let f = found(b, None);
         out.cancels |= f.cancels != 0;
         out.resumes |= f.resumes != 0;
-        out.answers |= f.resumes != 0
+        out.answers |= f.resumes != 0;
+        if out.at == NOWHERE { out.at = f.at }
     };
     out
 }
@@ -214,12 +558,14 @@ struct Found: forget copy {
     // Whether one resumes another continuation than the clause's own.
     other: Bool,
     submits: Bool,
+    // Where the first `cancel` is.
+    at: u32,
 }
 
-const NONE: Found = Found { resumes: 0, cancels: 0, other: false, submits: false };
+const NONE: Found = Found { resumes: 0, cancels: 0, other: false, submits: false, at: 0 };
 
 handler Finds(own: Option<&String>, mut bound: Bool, mut found: &mut Found) for Visit {
-    fallible fn part(p, _line, _depth) {
+    fallible fn part(p, line, _depth) {
         match p {
             // Its name bound again is another's.
             Part::Let(l) => if let Some(k) = self.own { self.bound |= l.name == *k },
@@ -228,7 +574,10 @@ handler Finds(own: Option<&String>, mut bound: Bool, mut found: &mut Found) for 
                 let same = if let Some(o) = self.own { *o == *k } else { false };
                 self.found.other |= self.bound || !same
             },
-            Part::Expr(Expr::Cancel(_)) => self.found.cancels +%= 1,
+            Part::Expr(Expr::Cancel(_)) => {
+                if self.found.cancels == 0 { self.found.at = line };
+                self.found.cancels +%= 1
+            },
             Part::Expr(Expr::Call(c)) => self.found.submits |= c.callee.eq_str("slot_submit"),
             _ => (),
         }

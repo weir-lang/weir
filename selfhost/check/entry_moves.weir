@@ -1,0 +1,129 @@
+// What the entry of a function whose body is not here says it holds as something moves the task: what
+// check::migrate finds of a body, read off the lines (docs/core.md R-Interface, R-Migrate).
+use std::buf::{Buf};
+use check::cx::{Cx};
+use check::decl::{FnId};
+use check::entry::{cap, param};
+use check::migrate::{Cause, Cut, Cuts, Mover, Sum};
+use check::moves::{Hold};
+use check::row::{By};
+use check::types::{Ty};
+use table::{rows};
+
+pub fn moves(cx: &mut Cx, g: FnId) -> Sum with Alloc, Panic {
+    let out = Sum::new();
+    let text: Buf<u8> = Buf::from_slice(cx.prog.lines(g));
+    for l in text.lines() {
+        if let Some(l) = l.strip_prefix(b"callback ") {
+            callback(cx, g, l, &mut out);
+            continue
+        };
+        let caps = cx.prog.fun(g).caps;
+        if let Some(l) = l.strip_prefix(b"loan of ") {
+            let (c, l) = l.split_once_str(b" where ") ?? continue;
+            let (c, excl) = match c.strip_suffix(b" (exclusive)") {
+                Some(c) => (c, true),
+                None => (c, false),
+            };
+            let d = cap(cx, caps, l.strip_suffix(b" is entered") ?? continue) ?? continue;
+            out.loans.push((cap(cx, caps, c) ?? continue, d, excl));
+            continue
+        };
+        let (is, why) = if let Some(l) = l.strip_prefix(b"holds the token of ") {
+            let (c, why) = l.split_once_str(b" across its migration: ") ?? continue;
+            (Hold::Token(By::Param(cap(cx, caps, c) ?? continue)), why)
+        } else if let Some(l) = l.strip_prefix(b"holds the free of a frame chunk of ") {
+            let (c, why) = l.split_once_str(b" across its move: ") ?? continue;
+            (Hold::Frame(By::Param(cap(cx, caps, c) ?? continue)), why)
+        } else if let Some(l) = l.strip_prefix(b"carries an abort through ") {
+            let (c, why) = l.split_once_str(b" across a move: ") ?? continue;
+            let i = cap(cx, caps, c) ?? continue;
+            cuts(cx, g, Cuts::Cap(i), why, &mut out);
+            (Hold::Aborts(i), why)
+        } else if let Some(l) = l.strip_prefix(b"holds ") {
+            let (p, why) = l.split_once_str(b" across a migration: ") ?? continue;
+            (lent(cx, g, param(cx, cx.prog.fun(g).params, p) ?? continue), why)
+        } else {
+            continue
+        };
+        held(cx, g, is, why, &mut out)
+    };
+    out
+}
+
+// What parameter `p` of `g` is where something holds it.
+fn lent(cx: &Cx, g: FnId, p: u32) -> Hold with Panic {
+    let is = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(p)];
+    if cx.ty(is.ty) is Ty::Fn(_) { Hold::Callback(p) } else { Hold::Behind(p) }
+}
+
+// Adds that `is` is held for the causes `why`.
+fn held(cx: &mut Cx, g: FnId, is: Hold, why: &[u8], out: &mut Sum) with Alloc, Panic {
+    let caps = cx.prog.fun(g).caps;
+    for c in why.split_str(b" | ") {
+        let (by, cause) = if let Some(c) = c.strip_suffix(b" resumes elsewhere") {
+            (Mover::Param(cap(cx, caps, c) ?? continue), Cause::Elsewhere)
+        } else if let Some(c) = c.strip_suffix(b" not local") {
+            // Where it goes is no less another thread.
+            out.holds.push((Mover::Itself, is));
+            (Mover::Param(cap(cx, caps, c) ?? continue), Cause::Crosses)
+        } else if let Some(x) = c.strip_suffix(b" holds its arguments across a migration") {
+            let (c, op) = x.split_once(b'.') ?? continue;
+            (Mover::Param(cap(cx, caps, c) ?? continue), Cause::Given(cx.names.of(op)))
+        } else if c.ends_with(MOVES) {
+            // The op's, which its handler says (`cuts`).
+            continue
+        } else {
+            (Mover::Itself, Cause::Elsewhere)
+        };
+        // An op that is given something says itself what it holds of that.
+        if !(cause is Cause::Given(_) | Cause::Crosses) { out.holds.push((by, is)) };
+        if let Hold::Behind(p) | Hold::Callback(p) = is { out.whys.push((by, p, cause)) }
+    }
+}
+
+const MOVES: &[u8] = b" moves its callback argument's abort";
+
+// Adds of `is` each cause in `why` that is `C.op moves its callback argument's abort`.
+fn cuts(cx: &mut Cx, g: FnId, is: Cuts, why: &[u8], out: &mut Sum) with Alloc, Panic {
+    for c in why.split_str(b" | ") {
+        let (c, op) = (c.strip_suffix(MOVES) ?? continue).split_once(b'.') ?? continue;
+        let by = cap(cx, cx.prog.fun(g).caps, c) ?? continue;
+        out.cuts.push(Cut { is, by, op: cx.names.of(op) })
+    }
+}
+
+// Reads `f: envelope edges {…}; …`.
+fn callback(cx: &mut Cx, g: FnId, l: &[u8], out: &mut Sum) with Alloc, Panic {
+    let (f, l) = l.split_once_str(b": envelope edges ") ?? return;
+    let f = param(cx, cx.prog.fun(g).params, f) ?? return;
+    let by = Mover::Callback(f);
+    for part in l.split_str(b"; "), i in 0.. {
+        if i == 0 {
+            if part.contains(&b'S') { out.movers.push(by) }
+        } else if let Some(why) = part.strip_prefix(b"its aborts carried across a move: ") {
+            cuts(cx, g, Cuts::Code(f), why, out);
+            held(cx, g, Hold::Throws(f), why, out)
+        } else if let Some(ps) = part.strip_prefix(b"holds ") {
+            for p in ps.split_str(b", ") {
+                let p = param(cx, cx.prog.fun(g).params, p) ?? continue;
+                out.holds.push((by, lent(cx, g, p)))
+            }
+        } else if let Some(why) = part.strip_prefix(b"pinned: ") {
+            for c in why.split_str(b" | ") {
+                let (n, lent) = if let Some(n) = c.strip_suffix(b" not portable") {
+                    (n, false)
+                } else if let Some(n) = c.strip_suffix(b" not shared") {
+                    (n, true)
+                } else {
+                    // What an op pins its handler says.
+                    if c == b"always" { out.holds.push((by, Hold::Stays)) };
+                    continue
+                };
+                let c = cap(cx, cx.prog.fun(g).caps, n) ?? continue;
+                if !lent { out.holds.push((by, Hold::Token(By::Param(c)))) };
+                out.whys.push((by, c, if lent { Cause::Lent(false) } else { Cause::Token }))
+            }
+        }
+    }
+}

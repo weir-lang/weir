@@ -1,0 +1,59 @@
+// Which drop glue may run where a unit ends values: those that it destroys, and those that an allocation
+// which aborts does, are of types its item names, itself or by what that names (docs/core.md R-NoAmbient).
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::map::{HashMap};
+use check::cx::{Cx};
+use check::decl::{Item};
+use check::row::{Follow, Unit_};
+use elab::name;
+use elab::name::{Name};
+
+// The items that each item names, but for `canon` declarations: one hands its handler values of its own
+// type arguments alone.
+pub struct Glued {
+    to: Buf<Buf<u32>>,
+    first: HashMap<Name, u32>,
+}
+
+impl Glued {
+    pub fn new(cx: &Cx) -> Glued with Alloc, Panic {
+        let (names, edges) = &cx.reads;
+        let to: Buf<Buf<u32>> = Buf::new();
+        let first: HashMap<Name, u32> = HashMap::new();
+        for &n in names, k in 0u32.. {
+            to.push(Buf::new());
+            if n != name::NONE {
+                first.get_or_insert(n, k);
+            }
+        };
+        for e in edges {
+            if names[usize::from(e.to)] != name::NONE { to[usize::from(e.from)].push(e.to) }
+        };
+        Glued { to, first }
+    }
+
+    // The glue of the structs that the item of unit `u` names. Glue itself ends no value of its own struct
+    // but by what that names.
+    pub fn of(&self, cx: &Cx, f: &Follow, u: usize) -> Buf<usize> with Alloc, Panic {
+        let out: Buf<usize> = Buf::new();
+        let n = match f.units[u].is {
+            Fn(g) => cx.prog.fun(g).name,
+            Glue(d) => cx.prog.data(d).name,
+            Clause(h, _) | Finally(h) => cx.prog.handler(h).name,
+            Other => return out,
+        };
+        let met: BitSet<u32> = BitSet::new();
+        let left: Buf<u32> = Buf::new();
+        left.push(self.first.get(&n).copied() ?? return out);
+        while let Some(k) = left.pop() {
+            for &to in &self.to[usize::from(k)] {
+                if !met.insert(to) { continue };
+                left.push(to);
+                let Some(Item::Data(d)) = cx.item(cx.reads.0[usize::from(to)]) else { continue };
+                if let Some(v) = f.glue(d) { out.push(v) }
+            }
+        };
+        out
+    }
+}

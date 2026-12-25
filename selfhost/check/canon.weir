@@ -3,24 +3,36 @@
 // it names (clauses 5, 8 and 13, R-Reflect clauses 1 to 3).
 //
 // Whether a canonical handler's clauses stay within its trait's bound (clauses 3, 6, 7 and 9) is
-// check::conform's, but for what turns on migrations, on what an op's argument is held across, and on
-// an owner's backing: that is refused by name.
+// check::conform's, but for the regions they write (check::beside) and what an abort of theirs carries
+// across a move (check::migrate).
 use std::buf::{Buf};
 use std::cmp::{min};
 use std::map::{HashMap};
+use std::string::{String, joined};
+use ast;
 use ast::{Destr, Dispatch, Kind, Policy, Recv};
-use check::bound::{admits, instantiable_under};
-use check::cx::{Cx, Domain, Instance, unjudged};
-use check::decl::{Canon, CanonBound, EffectAt, Handler, HandlerId, Op, Reflect, Shape, Sort, TParam};
+use check::bound::{instantiable_under, misses, say_kind};
+use check::cx::{Cx, Domain, Instance, Self_};
+use check::decl::{Canon, CanonBound, CapParam, EffectAt, Handler, HandlerId, Op, Reflect, Shape, Sort};
+use check::decl::{TParam};
 use check::droprow::{ended_in};
 use check::installs::{By, User, keep, note_hand};
 use check::kind;
+use check::kind::{parts};
 use check::pool::{note_use};
-use check::report::{Report, Rule};
+use check::report::{Cure, Quiet, Report, Rule, Told, told};
 use check::same::{Arg, alike, args_of, same_head};
+use check::say_canon;
+use check::say_canon::{Asker, Held, Hidden};
+use check::show;
+use check::show::{Whom};
 use check::types::{DataId, EffectId, Inst, ParamId, Region, Ty, TyId, Types, UNIT};
-use refuse::{Refuse};
-use table::{List, Span, rows};
+use check::written::{written_all};
+use elab::name;
+use elab::name::{Name};
+use print_ty::{kind_name};
+use place::{NOWHERE, either, nth};
+use table::{List, Span, put, rows};
 
 // How much one resolution may spend: each declaration it matches costs the size of the type matched
 // (clause 13).
@@ -56,6 +68,7 @@ enum Link: forget copy {
 struct Open: forget copy {
     of: EffectAt,
     link: Link,
+    by: Asker,
 }
 
 // What a `Self` determines of a trait's arguments.
@@ -65,6 +78,12 @@ enum Found: forget copy {
     Args(Option<List<TyId>>),
 }
 
+// Why a requirement does not resolve: `absent`, for want of an `impl` whose own fault is reported.
+struct Unmet {
+    why: String,
+    absent: Bool,
+}
+
 // One resolution.
 pub struct Search {
     // The region the installation's row capabilities serve.
@@ -72,12 +91,19 @@ pub struct Search {
     left: usize,
     // The requirements being resolved, the innermost last.
     open: Buf<Open>,
+    // Inside that one, the bounds of declarations whose instances' arguments are being found.
+    finding: Buf<Asker>,
     // How often one was met again, by which an answer depends on what is open.
     again: u32,
     resolved: HashMap<EffectAt, Unit>,
     // By an effect at its `Self` alone.
     found: HashMap<EffectAt, Found>,
     cuts: u32,
+    // Whether the requirement that did not resolve lacks an `impl` left out for a fault.
+    absent: Bool,
+    // What it lacks (check::say_canon), and whether that is an end of the resolution.
+    why: String,
+    endless: Bool,
 }
 
 impl Search {
@@ -86,10 +112,14 @@ impl Search {
             served,
             left: LIMIT,
             open: Buf::new(),
+            finding: Buf::new(),
             again: 0,
             resolved: HashMap::new(),
             found: HashMap::new(),
             cuts: 0,
+            why: String::new(),
+            absent: false,
+            endless: false,
         }
     }
 
@@ -97,8 +127,27 @@ impl Search {
     fn pay(&mut self, ts: &Types, t: TyId) with Alloc, Panic, Spend {
         match size(ts, t, self.left) {
             Some(n) => self.left -%= n,
-            None => spent(),
+            None => {
+                self.endless = true;
+                spent()
+            },
         }
+    }
+
+    // The innermost requirement does not resolve, for `why`.
+    fn fails(&mut self, why: String) -> Bool with Free {
+        self.why = why;
+        false
+    }
+
+    // Why the search that is over did not resolve what it was for.
+    fn reason(self, cx: &Cx) -> String with Alloc, Panic {
+        let Search { why, endless, open, finding, .. } = self;
+        if !endless { return why };
+        let askers: Buf<Asker> = Buf::new();
+        for o in &open { askers.push(o.by) };
+        askers.append(&mut finding);
+        say_canon::endless(cx, LIMIT, &askers)
     }
 }
 
@@ -126,7 +175,7 @@ pub fn find_traits(cx: &mut Cx) with Alloc, Panic {
     for e in &cx.prog.effects, i in 0u32.. {
         if rows(&cx.prog.ops, e.ops).iter().any(|o| o.row.is_some()) { add(&mut out, EffectId(i)) }
     };
-    for &e in &out { add(&mut cx.prog.traits, e) }
+    for &e in &out { cx.prog.adds_trait(e) }
 }
 
 fn add(out: &mut Buf<EffectId>, e: EffectId) with Alloc {
@@ -135,28 +184,66 @@ fn add(out: &mut Buf<EffectId>, e: EffectId) with Alloc {
 
 // Whether handlers of `e` are found by `canon` declarations.
 pub fn is_trait(cx: &Cx, e: EffectId) -> Bool {
-    cx.prog.traits.contains(&e)
+    cx.prog.is_trait(e)
 }
 
-// Whether `canon E<…>` is served at every instance of `at`; reported where it is not, and where `E`
-// is no trait effect.
-pub fn resolve(cx: &mut Cx, at: EffectAt) -> Bool with Alloc, Panic, Report {
-    let r = cx.here.ambient;
-    resolve_in(cx, at, r)
-}
-
-// `resolve` where the row capabilities supplied serve `served`.
-pub fn resolve_in(cx: &mut Cx, at: EffectAt, served: Region) -> Bool with Alloc, Panic, Report {
+// Whether `canon E<…>`, whose arguments are written `ts`, is served at every instance of `at`, where the
+// row capabilities supplied serve `served`; reported where it is not, and where `E` is no trait effect.
+pub fn resolve(cx: &mut Cx, at: EffectAt, ts: &Buf<ast::Ty>, served: Region) -> Bool with
+    Alloc,
+    Panic,
+    Report,
+{
     for &t in cx.types.tys(at.args) { if cx.types.has_error(t) { return true } };
-    if is_trait(cx, at.effect) && resolves_alone(cx, at, served) {
+    let why = if is_trait(cx, at.effect) {
+        unresolved(cx, at, served)
+    } else {
+        Some(Unmet { why: String::new(), absent: false })
+    };
+    let Some(Unmet { why, absent }) = why else {
         // A handler that ends a value does so with what the trait's row supplies.
         if row_of(cx, at.effect).is_empty() { note_handler(cx, at) };
         let s = Search::new(served);
         keep_uses(cx, &mut s, at, Some(served), NESTED);
         return true
     };
-    cx.wrong(Rule::Canon);
+    if absent { return false };
+    let (at, why) = as_written(cx, at, ts, served) ?? (at, why);
+    tells(
+        Rule::Canon,
+        cx.at,
+        || if is_trait(cx, at.effect) {
+            told(
+                f"no canonical handler of `{show::cap(cx, at, None)}` is declared for every instance{why}",
+            )
+        } else {
+            untrait(&show::effect(cx, at.effect))
+        },
+    );
     false
+}
+
+// What `at` is where its arguments are written, and why it is not served, with `_` for the region that
+// they leave out: a program's own may be `heap`.
+fn as_written(cx: &mut Cx, at: EffectAt, ts: &Buf<ast::Ty>, served: Region) -> Option<(
+    EffectAt,
+    String,
+)> with Alloc, Panic {
+    let own = replace(&mut cx.here.ambient, Region::Ambient);
+    let args = {
+        with Quiet;
+        written_all(cx, ts)
+    };
+    let at = filled(cx, at.effect, args);
+    let served = if served == own { Region::Ambient } else { served };
+    let not = unresolved(cx, at, served);
+    cx.here.ambient = own;
+    let Unmet { why, .. } = not?;
+    Some((at, why))
+}
+
+pub fn untrait(e: &String) -> Told with Alloc {
+    told(f"`{e}` is not a trait effect: no `canon` declaration or bound names it")
 }
 
 // How deep a handler's trait capabilities are followed.
@@ -180,7 +267,9 @@ fn keep_uses(cx: &mut Cx, s: &mut Search, at: EffectAt, served: Option<Region>, 
         let t = cx.types.tys(d.args)[i];
         for &p in &ended_in(cx, t) {
             for &(o, u) in &sub.types {
-                if o == p { keep(cx, User::Handler(d.handler), q, u, served) }
+                if o != p { continue };
+                let user = User::Handler(d.handler, served ?? Region::Ambient, Some(d));
+                keep(cx, q, u, user, served.is_none())
             }
         };
         let t = cx.types.at(t, &sub);
@@ -227,9 +316,25 @@ pub fn keep_bounds(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, served: Regi
         let bs = cx.prog.tparam(p).canon;
         for j in 0..bs.count() {
             let need = required(cx, bound_at(cx, bs, j), t, &i);
-            if !resolves_alone(cx, need, served) { continue };
+            if unresolved(cx, need, served).is_some() { continue };
             let s = Search::new(served);
             keep_uses(cx, &mut s, need, Some(served), NESTED)
+        };
+        let of = cx.prog.tparam(p).reflect ?? continue;
+        // It installs its traits at each field.
+        let fields: Buf<TyId> = Buf::new();
+        match cx.ty(t) {
+            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut fields),
+            _ => fields.push(t),
+        };
+        for &f in &fields {
+            let args = cx.types.list(&[f]);
+            for j in 0..of.traits.count() {
+                let need = EffectAt { effect: rows(&cx.prog.effect_ids, of.traits)[j], args };
+                if unresolved(cx, need, served).is_some() { continue };
+                let s = Search::new(served);
+                keep_uses(cx, &mut s, need, Some(served), NESTED)
+            }
         }
     }
 }
@@ -293,22 +398,48 @@ pub fn row_of(cx: &Cx, e: EffectId) -> Buf<EffectId> with Alloc, Panic {
     out
 }
 
-// Whether an op of `e` names `_` beside `Self`, which an installation types in its own region
-// (clause 8).
-fn names_ambient(cx: &Cx, e: EffectId) -> Bool with Alloc, Panic {
-    let rs: Buf<Region> = Buf::new();
-    for &o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
-        for p in rows(&cx.prog.params, o.params) { cx.types.regions(p.ty, &mut rs) };
-        cx.types.regions(o.ret, &mut rs)
+// Whether a nested capability of trait `e` makes no handle: no effect of its row lends, and only an
+// allocator's serves a region (clause 10).
+pub fn makes_no_handle(cx: &mut Cx, e: EffectId) -> Bool with Alloc, Panic {
+    for &x in &row_of(cx, e) {
+        let x = cx.prog.effect(x);
+        if x.regional && x.name != name::ALLOC && x.name != name::FREE { return false };
+        for i in 0..x.ops.count() {
+            let o = rows(&cx.prog.ops, x.ops)[i];
+            if o.state != Some(false) && cx.borrows(o.ret) { return false }
+        }
     };
-    rs.contains(&Region::Ambient)
+    true
+}
+
+// Whether what an op answers of the `i`th capability of the handler whose code this is may borrow what that
+// has, for all the code knows: of a canonical handler's trait capability it does not, where the trait is
+// stateless (clause 10).
+pub fn answers_held(cx: &mut Cx, i: usize) -> Bool with Alloc, Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return false };
+    if !cx.prog.canons.iter().any(|c| c.handler == h) { return true };
+    let of = trait_cap(cx, cx.prog.handler(h), i) ?? return true;
+    row_of(cx, of.effect).iter().any(|x| cx.prog.effect(*x).regional)
+        || !makes_no_handle(cx, of.effect)
+}
+
+// The first op of `e` that names `_` beside `Self`, which an installation types in its own region
+// (clause 8).
+fn names_ambient(cx: &Cx, e: EffectId) -> Option<Name> with Alloc, Panic {
+    for &o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+        let rs: Buf<Region> = Buf::new();
+        for p in rows(&cx.prog.params, o.params) { cx.types.regions(p.ty, &mut rs) };
+        cx.types.regions(o.ret, &mut rs);
+        if rs.contains(&Region::Ambient) { return Some(o.name) }
+    };
+    None
 }
 
 // Whether a canonical handler of `e` may be bound to the region its installation serves (clause 8).
 fn may_bind(cx: &Cx, e: EffectId) -> Bool with Alloc, Panic {
     let regional = false;
     for &x in &row_of(cx, e) { regional = regional || cx.prog.effect(x).regional };
-    regional && !names_ambient(cx, e)
+    regional && names_ambient(cx, e).is_none()
 }
 
 // Whether a row capability of `h` serves its `_` (clause 8).
@@ -320,6 +451,17 @@ fn is_region_bound(cx: &Cx, h: Handler) -> Bool with Panic {
         }
     };
     false
+}
+
+// `ts` with `_` for every region they name.
+fn ambient(cx: &mut Cx, ts: List<TyId>) -> List<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::from_slice(cx.types.tys(ts));
+    for t in &mut out {
+        let rs: Buf<Region> = Buf::new();
+        cx.types.regions(*t, &mut rs);
+        for &r in &rs { *t = cx.types.moved(*t, r, Region::Ambient) }
+    };
+    cx.types.list(&out)
 }
 
 // `e` at `args`, those left out at their defaults.
@@ -348,71 +490,139 @@ pub fn served(cx: &mut Cx, p: ParamId, t: TyId, i: &Inst, of: Instance) -> Bool 
     let bs = cx.prog.tparam(p).canon;
     for k in 0..bs.count() {
         let need = required(cx, bound_at(cx, bs, k), t, i);
-        let ok = match of.under {
-            Some(d) => resolves_under(cx, need, d, Link::Lazy),
-            None => resolves_alone(cx, need, of.served),
-        };
-        if !ok { return false }
+        if asked(cx, need, of).is_some() { return false }
     };
     true
+}
+
+// Why `need`, which a bound asks for at instance `of`, does not resolve.
+fn asked(cx: &mut Cx, need: EffectAt, of: Instance) -> Option<Unmet> with Alloc, Panic {
+    match of.under {
+        Some(d) => unresolved_under(cx, need, d, Link::Lazy),
+        None => unresolved(cx, need, of.served),
+    }
+}
+
+// Reports each `canon` bound of parameter `p` of `what` that `t` does not meet, as `served` says one
+// is.
+pub fn unserved(cx: &mut Cx, p: ParamId, t: TyId, i: &Inst, of: Instance, what: Whom) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let bs = cx.prog.tparam(p).canon;
+    for k in 0..bs.count() {
+        let b = bound_at(cx, bs, k);
+        let need = required(cx, b, t, i);
+        let Some(Unmet { why, absent }) = asked(cx, need, of) else { continue };
+        if absent { continue };
+        tells(Rule::Canon, cx.at, || {
+            let t = told(&say_canon::unserved(cx, need, p, &show::whom(cx, what), &why));
+            if let Some(c) = lacks_impl(cx, need, of) { t.cure(c) } else { t }
+        })
+    }
+}
+
+// The `Debug` or `Display` that a struct or an enum of the program's lacks, where `need` is one.
+fn lacks_impl(cx: &mut Cx, need: EffectAt, of: Instance) -> Option<Cure> with Alloc, Panic {
+    let debug = match cx.names.text(cx.prog.effect(need.effect).name) {
+        b"Debug__std__debug" => true,
+        b"Display__std__string" => false,
+        _ => return None,
+    };
+    let t = cx.types.tys(need.args)[0];
+    let Ty::Named(d, _, _) = cx.ty(t) else { return None };
+    let traits = put(&mut cx.prog.effect_ids, &[need.effect]);
+    let why = if debug { hides(cx, Reflect { structs_only: false, traits }, t, of) } else { None };
+    Some(Cure::Implements { of: show::text(cx, cx.prog.data(d).name), debug, why })
+}
+
+// Reports that `t` does not meet the `reflect` bound of parameter `p` of `what`, where `reflects`
+// says so.
+pub fn unreflected(cx: &mut Cx, p: ParamId, t: TyId, of: Instance, what: Whom) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let Some(r) = cx.prog.tparam(p).reflect else { return };
+    let Some(why) = hides(cx, r, t, of) else { return };
+    tells(
+        Rule::Reflect,
+        cx.at,
+        || told(&say_canon::unreflected(cx, t, p, r, &show::whom(cx, what), &why)),
+    )
 }
 
 // Whether `t` meets the `reflect` bound of parameter `p`, whose instance is `of`.
 pub fn reflects(cx: &mut Cx, p: ParamId, t: TyId, of: Instance) -> Bool with Alloc, Panic {
     let Some(r) = cx.prog.tparam(p).reflect else { return true };
+    hides(cx, r, t, of).is_none()
+}
+
+// Why `t` does not meet the bound `r`.
+fn hides(cx: &mut Cx, r: Reflect, t: TyId, of: Instance) -> Option<String> with Alloc, Panic {
     let s = Search::new(if of.under.is_some() { cx.here.ambient } else { of.served });
     let link = if let Some(d) = of.under {
-        s.open.push(Open { of: d, link: Link::Cap });
+        s.open.push(Open { of: d, link: Link::Cap, by: Asker::Other });
         Link::Lazy
     } else {
         Link::Bound
     };
-    with Unended { is_reflected(cx, &mut s, r, t, link) }
+    let ok = with Unended { is_reflected(cx, &mut s, r, t, link) };
+    if ok { None } else { Some(s.reason(cx)) }
 }
 
-fn resolves_alone(cx: &mut Cx, at: EffectAt, served: Region) -> Bool with Alloc, Panic {
+// Why `at` does not resolve where the row capabilities supplied serve `served`; `None` where it does.
+fn unresolved(cx: &mut Cx, at: EffectAt, served: Region) -> Option<Unmet> with Alloc, Panic {
     let s = Search::new(served);
-    with Unended { resolves(cx, &mut s, at, Link::Bound) }
+    let ok = with Unended { resolves(cx, &mut s, at, Link::Bound, Asker::Other) };
+    if ok { None } else { Some(Unmet { absent: s.absent, why: s.reason(cx) }) }
 }
 
-// Whether `at`, which the handler of a declaration of `under` needs by `link`, resolves.
-fn resolves_under(cx: &mut Cx, at: EffectAt, under: EffectAt, link: Link) -> Bool with
+// Why `at`, which the handler of a declaration of `under` needs by `link`, does not.
+fn unresolved_under(cx: &mut Cx, at: EffectAt, under: EffectAt, link: Link) -> Option<Unmet> with
     Alloc,
     Panic,
 {
     let s = Search::new(cx.here.ambient);
-    s.open.push(Open { of: under, link: Link::Cap });
-    with Unended { resolves(cx, &mut s, at, link) }
+    s.open.push(Open { of: under, link: Link::Cap, by: Asker::Other });
+    let ok = with Unended { resolves(cx, &mut s, at, link, Asker::Other) };
+    if ok { None } else { Some(Unmet { absent: s.absent, why: s.reason(cx) }) }
 }
 
-// Whether `at`, opened by the innermost requirement of `s` through `link`, resolves: a type
-// parameter through its bound, a field's type through its loop's, anything else through the one
-// declaration that matches it.
-fn resolves(cx: &mut Cx, s: &mut Search, at: EffectAt, link: Link) -> Bool with
+// Whether `at`, opened by the innermost requirement of `s` through `link`, `by` its bound or
+// capability, resolves: a type parameter through its bound, a field's type through its loop's,
+// anything else through the one declaration that matches it.
+fn resolves(cx: &mut Cx, s: &mut Search, at: EffectAt, link: Link, by: Asker) -> Bool with
     Alloc,
     Panic,
     Spend,
 {
-    let Some(&this) = cx.types.tys(at.args).first() else { return false };
+    let Some(&this) = cx.types.tys(at.args).first() else { return s.fails(String::new()) };
     if let Ty::Param(p) = cx.ty(this) {
         if is_bounded(cx, p, at) {
             // Each instance is held to `_`.
-            return s.served == cx.here.ambient || !may_bind(cx, at.effect)
+            if s.served == cx.here.ambient || !may_bind(cx, at.effect) { return true };
+            return s.fails(say_canon::outside(cx, p, s.served))
         };
-        if is_field(cx, p) { return false }
+        if is_field(cx, p) { return s.fails(String::new()) }
     };
     // One needed again while it is resolved is met only where a handler asks for it, so by
     // recursion.
-    let lazy = link is Link::Lazy;
-    for o in s.open.iter().rev() {
+    let (lazy, bound) = (link is Link::Lazy, link is Link::Bound);
+    let i = s.open.len();
+    while 0 < i {
+        i -= 1;
+        let o = s.open[i];
         if o.of == at {
             s.again += 1;
-            return lazy
+            return lazy || s.fails(if bound { String::new() } else { say_canon::again() })
         };
-        lazy = lazy || o.link is Link::Lazy
+        lazy = lazy || o.link is Link::Lazy;
+        bound = bound || o.link is Link::Bound
     };
     if s.resolved.contains_key(&at) { return true };
-    s.open.push(Open { of: at, link });
+    s.open.push(Open { of: at, link, by });
     let again = s.again;
     let ok = is_served(cx, s, at);
     s.open.pop();
@@ -447,23 +657,51 @@ fn is_field(cx: &Cx, p: ParamId) -> Bool {
     false
 }
 
+// Whether an `impl` for the type of `at` was left out for a fault, which is reported.
+fn is_absent(cx: &Cx, at: EffectAt) -> Bool with Panic {
+    let of = if let Ty::Named(d, _, _) = cx.ty(cx.types.tys(at.args)[0]) {
+        Some(cx.prog.data(d).name)
+    } else {
+        None
+    };
+    cx.absent.contains(&(cx.prog.effect(at.effect).name, of))
+}
+
 // Whether the declaration that matches `at` serves it: its parameters' instances meet their bounds,
 // and what installing its handler installs resolves in turn.
 fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Panic, Spend {
-    let Some((d, sub)) = matching(cx, s, at) else { return false };
-    if is_split(cx, d, at) || !is_in_region(cx, d, at, s.served) { return false };
+    let Some((d, sub)) = matching(cx, s, at) else {
+        s.absent = is_absent(cx, at);
+        return s.fails(String::new())
+    };
+    if let Some(at) = split(cx, d, at) { return s.fails(say_canon::split(cx, d, at)) };
+    if let Some(why) = held(cx, d, at, s.served) { return s.fails(say_canon::placed(cx, d, why)) };
     let needed: Buf<EffectAt> = Buf::new();
-    for i in 0..sub.types.len() {
-        let (p, t) = sub.types[i];
+    let own: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(d.tparams, &mut own);
+    for &p in &own {
+        let (_, t) = sub.types.iter().find(|s| s.0 == p).copied() ?? continue;
         if cx.types.has_error(t) { continue };
         let row = cx.prog.tparam(p);
-        if !admits(cx, row, t) { return false };
+        if let Some(&k) = misses(cx, row, t).first() {
+            let miss = say_kind(cx, k, row, t, &say_canon::declaration(cx, d));
+            return s.fails(say_canon::matches(cx, d, p, t, &miss))
+        };
         if let Some(r) = row.reflect {
-            if !is_reflected(cx, s, r, t, Link::Bound) { return false }
+            if !is_reflected(cx, s, r, t, Link::Bound) {
+                let what = say_canon::declaration(cx, d);
+                let miss = say_canon::unreflected(cx, t, p, r, &what, &s.why);
+                return s.fails(say_canon::matches(cx, d, p, t, &miss))
+            }
         };
         for k in 0..row.canon.count() {
-            let need = required(cx, bound_at(cx, row.canon, k), t, &sub);
-            if !resolves(cx, s, need, Link::Bound) { return false };
+            let b = bound_at(cx, row.canon, k);
+            let need = required(cx, b, t, &sub);
+            if !resolves(cx, s, need, Link::Bound, Asker::Declared(d.handler, p, b)) {
+                let what = say_canon::declaration(cx, d);
+                let miss = say_canon::unserved(cx, need, p, &what, &s.why);
+                return s.fails(say_canon::matches(cx, d, p, t, &miss))
+            };
             needed.push(need)
         }
     };
@@ -475,9 +713,14 @@ fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Pani
         let (p, t) = inst.types[i];
         let bs = cx.prog.tparam(p).canon;
         for k in 0..bs.count() {
-            let need = required(cx, bound_at(cx, bs, k), t, &inst);
+            let b = bound_at(cx, bs, k);
+            let need = required(cx, b, t, &inst);
             if is_met(cx, need, &needed, d, &sub) { continue };
-            if !resolves(cx, s, need, Link::Lazy) { return false }
+            if !resolves(cx, s, need, Link::Lazy, Asker::Handler(d.handler, p, b)) {
+                let what = show::whom(cx, Whom::Handler(h.name));
+                let miss = say_canon::unserved(cx, need, p, &what, &s.why);
+                return s.fails(say_canon::installs(cx, d, p, t, &miss))
+            }
         }
     };
     for i in 0..h.caps.count() {
@@ -485,7 +728,11 @@ fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Pani
         let args = cx.types.all_at(c.args, &inst);
         let need = EffectAt { args, ..c };
         if is_met(cx, need, &needed, d, &sub) { continue };
-        if !resolves(cx, s, need, Link::Cap) { return false }
+        let n = rows(&cx.prog.caps, h.caps)[i].name;
+        if !resolves(cx, s, need, Link::Cap, Asker::Cap(d.handler, n, c)) {
+            let why = say_canon::nested(cx, d, n, need, &s.why);
+            return s.fails(why)
+        }
     };
     true
 }
@@ -508,7 +755,7 @@ fn is_met(cx: &mut Cx, need: EffectAt, needed: &Buf<EffectAt>, d: Canon, sub: &I
     false
 }
 
-fn mentions(cx: &mut Cx, l: List<TyId>, p: ParamId) -> Bool with Alloc, Panic {
+pub fn mentions(cx: &mut Cx, l: List<TyId>, p: ParamId) -> Bool with Alloc, Panic {
     let i = Inst::new();
     i.types.push((p, UNIT));
     cx.types.all_at(l, &i) != l
@@ -565,7 +812,7 @@ fn matching_head(
 }
 
 // Whether `t` is `p`, regions aside, at some instances of the parameters `ps`, which join `sub`.
-fn fits(ts: &mut Types, p: TyId, t: TyId, ps: Span<TParam>, sub: &mut Inst) -> Bool with
+pub fn fits(ts: &mut Types, p: TyId, t: TyId, ps: Span<TParam>, sub: &mut Inst) -> Bool with
     Alloc,
     Panic,
 {
@@ -613,7 +860,10 @@ fn determined(cx: &mut Cx, s: &mut Search, d: Canon, sub: &mut Inst) -> Bool wit
             let n = cx.types.tys(b.args).len();
             if n == 0 { continue };
             // What does not resolve is reported by its own resolution.
-            let Some(got) = args_at(cx, s, b.effect, t) else { continue };
+            s.finding.push(Asker::Declared(d.handler, p, b));
+            let got = args_at(cx, s, b.effect, t);
+            s.finding.pop();
+            let got = got ?? continue;
             for j in 0..min(n, cx.types.tys(got).len() -% 1) {
                 let (p, t) = (cx.types.tys(b.args)[j], cx.types.tys(got)[j + 1]);
                 if !fits(&mut cx.types, p, t, d.tparams, sub) { return false }
@@ -677,15 +927,16 @@ fn found_at(cx: &mut Cx, s: &mut Search, e: EffectId, this: TyId) -> Option<List
     Some(cx.types.list(&out))
 }
 
-// Whether `d` names a parameter twice where `at` holds two types that differ in their regions
-// (clause 8).
-fn is_split(cx: &mut Cx, d: Canon, at: EffectAt) -> Bool with Alloc, Panic {
+// The parameter that `d` names twice where `at` holds two types that differ in their regions, and
+// those two (clause 8).
+fn split(cx: &Cx, d: Canon, at: EffectAt) -> Option<(ParamId, TyId, TyId)> with Alloc, Panic {
     let first: Buf<(ParamId, TyId)> = Buf::new();
     for i in 0..min(cx.types.tys(d.of.args).len(), cx.types.tys(at.args).len()) {
         let (p, t) = (cx.types.tys(d.of.args)[i], cx.types.tys(at.args)[i]);
-        if splits(&cx.types, p, t, d.tparams, &mut first) { return true }
+        let found = splits(&cx.types, p, t, d.tparams, &mut first);
+        if found.is_some() { return found }
     };
-    false
+    None
 }
 
 fn splits(
@@ -694,28 +945,33 @@ fn splits(
     t: TyId,
     ps: Span<TParam>,
     first: &mut Buf<(ParamId, TyId)>,
-) -> Bool with Alloc, Panic {
-    if !ts.has_params(p) { return false };
+) -> Option<(ParamId, TyId, TyId)> with Alloc, Panic {
+    if !ts.has_params(p) { return None };
     if let Ty::Param(q) = ts.get(p) {
         if is_own(ps, q) {
-            for &(r, u) in &*first { if r == q { return u != t } };
+            for &(r, u) in &*first {
+                if r == q { return if u == t { None } else { Some((q, u, t)) } }
+            };
             first.push((q, t));
-            return false
+            return None
         }
     };
     let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
     args_of(ts, p, &mut xs);
     args_of(ts, t, &mut ys);
-    for (x, y) in xs.iter().zip(ys.iter()) { if splits(ts, x.ty, y.ty, ps, first) { return true } };
-    false
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let found = splits(ts, x.ty, y.ty, ps, first);
+        if found.is_some() { return found }
+    };
+    None
 }
 
-// Whether `at` has each region the handler of `d` binds where it binds it (clause 8): one named
-// twice in one place, a fixed one itself, and the region its row capabilities serve in `served`. It
-// is served at any other.
-fn is_in_region(cx: &mut Cx, d: Canon, at: EffectAt, served: Region) -> Bool with Alloc, Panic {
+// The region that the handler of `d` binds and `at` has elsewhere (clause 8): one named twice is one
+// place, a fixed one itself, and the region its row capabilities serve is `served`. It is served at
+// any other.
+fn held(cx: &mut Cx, d: Canon, at: EffectAt, served: Region) -> Option<Held> with Alloc, Panic {
     let h = cx.prog.handler(d.handler);
-    let Some(of) = h.effect else { return true };
+    let of = h.effect?;
     let targs = cx.prog.inst(&cx.types, h.tparams, d.args);
     let handled = cx.types.all_at(of.args, &targs);
     let (all, own, written): (
@@ -738,21 +994,25 @@ fn is_in_region(cx: &mut Cx, d: Canon, at: EffectAt, served: Region) -> Bool wit
     };
     for i in 0..all.len() {
         for j in 0..i {
-            if all[j].named == all[i].named && all[j].got != all[i].got { return false }
+            if all[j].named == all[i].named && all[j].got != all[i].got {
+                return Some(Held::Twice(all[i].named, all[j].got, all[i].got))
+            }
         }
     };
     let grows = is_region_bound(cx, h);
     for r in &own {
         if r.named == Region::Ambient {
-            if grows && r.got != served { return false }
+            if grows && r.got != served { return Some(Held::Grows(served, r.got)) }
         } else if !is_region_of(cx, h.tparams, r.named) && r.got != r.named {
-            return false
+            return Some(Held::Fixed(r.named, r.got))
         }
     };
     for r in &written {
-        if grows && !is_region_of(cx, d.tparams, r.named) && r.got != served { return false }
+        if grows && !is_region_of(cx, d.tparams, r.named) && r.got != served {
+            return Some(Held::Grows(served, r.got))
+        }
     };
-    true
+    None
 }
 
 // A region a handler names, and the instance's there.
@@ -790,6 +1050,33 @@ fn names_all(cx: &Cx, have: Reflect, want: Reflect) -> Bool with Panic {
     rows(&cx.prog.effect_ids, want.traits).iter().all(|e| have.contains(e))
 }
 
+// What keeps the variants of `t`, or its fields where `whole`, from being read by code that knows only
+// what a bound says of them (R-Reflect clauses 1 and 2).
+pub fn hidden(cx: &mut Cx, t: TyId, whole: Bool) -> Option<Hidden> with Alloc, Panic {
+    let (d, home, args) = match cx.ty(t) {
+        Ty::Param(p) => return match cx.prog.tparam(p).reflect {
+            None => Some(Hidden::Unbounded(p)),
+            Some(r) if whole && !r.structs_only => Some(Hidden::MayBeEnum(p)),
+            _ => None,
+        },
+        Ty::Named(d, home, args) => (d, home, args),
+        _ => return Some(Hidden::Atom),
+    };
+    let row = cx.prog.data(d);
+    if row.invariant.len != 0 { return Some(Hidden::Invariant(d)) };
+    if whole && row.shape is Shape::Enum(_) { return Some(Hidden::Enum(d)) };
+    let fields: Buf<TyId> = Buf::new();
+    kind::parts(&cx.prog, &mut cx.types, d, home, args, &mut fields);
+    for &f in &fields, i in 0usize.. {
+        match cx.ty(f) {
+            Ty::Ptr(_, _) => return Some(Hidden::Raw(d, i, f)),
+            Ty::Owner(_, _, _) => return Some(Hidden::Owns(d, i, f)),
+            _ => (),
+        }
+    };
+    None
+}
+
 // Whether the variants and fields of `t` may be read under bound `r`, needed by `link` (R-Reflect
 // clauses 1 to 3).
 fn is_reflected(cx: &mut Cx, s: &mut Search, r: Reflect, t: TyId, link: Link) -> Bool with
@@ -797,67 +1084,75 @@ fn is_reflected(cx: &mut Cx, s: &mut Search, r: Reflect, t: TyId, link: Link) ->
     Panic,
     Spend,
 {
+    if let Some(h) = hidden(cx, t, r.structs_only) { return s.fails(say_canon::hidden(cx, h)) };
     let (d, home, args) = match cx.ty(t) {
         Ty::Param(p) => {
-            let Some(q) = cx.prog.tparam(p).reflect else { return false };
-            return (q.structs_only || !r.structs_only) && names_all(cx, q, r)
+            let Some(q) = cx.prog.tparam(p).reflect else { return true };
+            return names_all(cx, q, r) || s.fails(say_canon::hidden(cx, Hidden::Lacks(p, r)))
         },
         Ty::Named(d, home, args) => (d, home, args),
-        _ => return false,
+        _ => return true,
     };
-    let row = cx.prog.data(d);
-    if row.invariant.len != 0 || r.structs_only && row.shape is Shape::Enum(_) { return false };
     let fields: Buf<TyId> = Buf::new();
     kind::parts(&cx.prog, &mut cx.types, d, home, args, &mut fields);
-    for &f in &fields {
-        if cx.ty(f) is Ty::Ptr(_, _) | Ty::Owner(_, _, _) { return false };
+    // Every trait that a field's type lacks, each type's once.
+    let lacking: Buf<String> = Buf::new();
+    let met: Buf<EffectAt> = Buf::new();
+    for &f in &fields, k in 0usize.. {
         let args = cx.types.list(&[f]);
         for i in 0..r.traits.count() {
             let effect = rows(&cx.prog.effect_ids, r.traits)[i];
-            if !resolves(cx, s, EffectAt { effect, args }, link) { return false }
+            let at = EffectAt { effect, args };
+            if met.contains(&at) || resolves(cx, s, at, link, Asker::Other) { continue };
+            met.push(at);
+            let why = say_canon::lacking(cx, d, k, f, effect, &s.why);
+            lacking.push(why)
         }
     };
-    true
+    // It is the type that lacks them, whatever becomes of an `impl` at fault.
+    s.absent = false;
+    lacking.is_empty() || s.fails(String::from_fmt(f"{joined(&lacking, "; ")}"))
 }
 
 // Judges the trait effects and the `canon` declarations.
-pub fn declared(cx: &mut Cx) with Alloc, Panic, Report, Refuse {
-    for i in 0..cx.prog.traits.len() { trait_effect(cx, i) };
+pub fn declared(cx: &mut Cx) with Alloc, Panic, Report {
+    for i in 0..cx.prog.traits.len() {
+        if !cx.prog.effect(cx.prog.traits[i]).site.given { trait_effect(cx, i) }
+    };
     for i in 0..cx.prog.canons.len() {
         let d = cx.prog.canons[i];
+        if d.site.given { continue };
         cx.at = d.site.line;
-        if overlapped(cx, i, d) {
-            cx.wrong(Rule::Canon);
+        if let Some(a) = overlapped(cx, i, d) {
+            tells(Rule::Canon, cx.at, || say_canon::overlaps(cx, a, d))
         };
         undetermined(cx, d);
         cx.at = d.site.line;
         declaration(cx, d);
+        cx.at = d.handler_line;
+        // Every region it writes is the one the row's capabilities serve, `_` here (clause 8).
+        if is_region_bound(cx, cx.prog.handler(d.handler)) { d.args = ambient(cx, d.args) };
         let of: Buf<ParamId> = Buf::new();
         cx.prog.types_of(cx.prog.handler(d.handler).tparams, &mut of);
         for &q in &of, k in 0.. {
             if cx.types.tys(d.args).len() <= k { break };
-            keep(cx, User::Handler(d.handler), q, cx.types.tys(d.args)[k], None)
+            let user = User::Handler(d.handler, Region::Ambient, None);
+            keep(cx, q, cx.types.tys(d.args)[k], user, true)
         };
         let s = Search::new(cx.here.ambient);
         keep_nested(cx, &mut s, d, &Inst::new(), None, NESTED)
-    };
-    if !cx.prog.canons.is_empty() {
-        unjudged(
-            cx,
-            "what a canonical handler's clauses migrate, hold or run of an owner's backing",
-        );
     }
 }
 
 // The ops of a trait are `tail`, or `fallible` where their row can abort, and an installation can
 // choose each effect of their rows (clause 2).
-fn trait_effect(cx: &mut Cx, k: usize) with Panic, Report {
-    let ops = cx.prog.effect(cx.prog.traits[k]).ops;
+fn trait_effect(cx: &Cx, k: usize) with Alloc, Panic, Report {
+    let e = cx.prog.traits[k];
+    let ops = cx.prog.effect(e).ops;
     for i in 0..ops.count() {
         let o = rows(&cx.prog.ops, ops)[i];
-        cx.at = o.line;
         let aborts = false;
-        for &n in rows(&cx.prog.names, o.row ?? Span::none()) {
+        for &n in rows(&cx.prog.names, o.row ?? Span::none()), k in 0usize.. {
             let Some(x) = cx.effect_named(n) else { continue };
             let x = cx.prog.effect(x);
             aborts = aborts || rows(&cx.prog.ops, x.ops).iter().any(|o| can_abort(o));
@@ -865,11 +1160,23 @@ fn trait_effect(cx: &mut Cx, k: usize) with Panic, Report {
                 |p| p.is_type() && p.default.is_none(),
             );
             if open {
-                cx.wrong(Rule::Canon);
+                tells(
+                    Rule::Canon,
+                    either(nth(o.row_line, k), o.line),
+                    || told(
+                        f"`{show::text(cx, n)}` in the row of trait op `{show::text(cx, o.name)}` has a type parameter without a default, which an installation could not choose",
+                    ),
+                )
             }
         };
         if !(o.kind is Kind::Tail || o.kind is Kind::Fallible && aborts) {
-            cx.wrong(Rule::Canon);
+            tells(
+                Rule::Canon,
+                o.line,
+                || told(
+                    f"trait op `{show::text(cx, o.name)}` of `{show::effect(cx, e)}` is `{kind_name(o.kind)}`: a trait effect's ops are `tail`, or `fallible` when their row admits an abort",
+                ),
+            )
         }
     }
 }
@@ -878,21 +1185,25 @@ fn can_abort(o: &Op) -> Bool {
     o.kind is Kind::Fallible | Kind::Raise
 }
 
-// Whether a declaration before `d`, the `i`th, serves a type `d` does.
-fn overlapped(cx: &mut Cx, i: usize, d: Canon) -> Bool with Alloc, Panic {
-    let Some(&p) = cx.types.tys(d.of.args).first() else { return false };
+// The first declaration before `d`, the `i`th, that serves a type `d` does.
+fn overlapped(cx: &mut Cx, i: usize, d: Canon) -> Option<Canon> with Alloc, Panic {
+    let &p = cx.types.tys(d.of.args).first()?;
     let Some(head) = cx.types.head(p) else {
-        for j in 0..i { if overlaps(cx, cx.prog.canons[j], d) { return true } };
-        return false
+        for j in 0..i {
+            let a = cx.prog.canons[j];
+            if overlaps(cx, a, d) { return Some(a) }
+        };
+        return None
     };
     for h in [Some(head), None] {
         for k in 0..cx.prog.serving(d.of.effect, h).len() {
             let j = usize::from(cx.prog.serving(d.of.effect, h)[k]);
             if i <= j { break };
-            if overlaps(cx, cx.prog.canons[j], d) { return true }
+            let a = cx.prog.canons[j];
+            if overlaps(cx, a, d) { return Some(a) }
         }
     };
-    false
+    None
 }
 
 // Whether some type has a canonical handler by both (clause 1).
@@ -934,8 +1245,14 @@ fn undetermined(cx: &mut Cx, d: Canon) with Alloc, Panic, Report {
     };
     for &p in &own {
         if known.contains(&p) { continue };
-        cx.at = cx.prog.tparam(p).line;
-        cx.wrong(Rule::Canon);
+        let p = cx.prog.tparam(p);
+        tells(
+            Rule::Canon,
+            p.line,
+            || told(
+                f"type parameter `{show::text(cx, p.name)}` of this `canon` is determined neither by its `Self` argument nor through a `canon` bound of one that is: `Self` determines a trait's other arguments",
+            ),
+        )
     }
 }
 
@@ -953,66 +1270,104 @@ fn declaration(cx: &mut Cx, d: Canon) with Alloc, Panic, Report {
     let wanted: Buf<ParamId> = Buf::new();
     cx.prog.types_of(h.tparams, &mut wanted);
     if wanted.len() != cx.types.tys(d.args).len() {
-        cx.wrong(Rule::TypeArity);
+        let (wanted, given) = (wanted.len(), cx.types.tys(d.args).len());
+        tells(
+            Rule::TypeArity,
+            d.handler_line,
+            || told(
+                f"handler `{show::text(cx, h.name)}` takes {wanted} type arguments, {given} given",
+            ),
+        );
         return
     };
-    instantiable_under(cx, h.tparams, d.args, d.of);
+    cx.targs = d.targs_line;
+    instantiable_under(cx, h.tparams, d.args, d.of, Whom::Handler(h.name));
+    cx.targs = NOWHERE;
     // A fault in the handler's own effect is reported there.
     let Some(of) = h.effect else { return };
     let inst = cx.prog.inst(&cx.types, h.tparams, d.args);
     let handled = cx.types.all_at(of.args, &inst);
     if of.effect != d.of.effect || !same_types(cx, handled, d.of.args) {
-        cx.wrong(Rule::Canon);
+        tells(
+            Rule::Canon,
+            cx.at,
+            || told(
+                f"`{show::text(cx, h.name)}` at these arguments handles `{show::cap(cx, EffectAt { args: handled, ..of }, None)}`, not `{show::cap(cx, d.of, None)}`",
+            ),
+        );
         return
     };
     let row = row_of(cx, d.of.effect);
-    // A trait whose row names no effect has `shared` handlers (clause 10).
-    let recv = (h.recv is Recv::Shared) == row.is_empty();
-    let plain = recv
+    // A trait whose row names no effect has `shared` handlers (clause 10), which check::conform asks.
+    let plain = !(h.recv is Recv::Shared && !row.is_empty())
         && h.policy is Policy::Any
         && h.dispatch is Dispatch::Same
         && h.destr is Destr::Forget
         && !h.fix
         && h.serves.is_none();
     if !plain || h.fields.len != 0 || h.finally {
-        cx.wrong(Rule::Canon);
+        tells(
+            Rule::Canon,
+            cx.at,
+            || told(
+                f"canonical handler `{show::text(cx, h.name)}` has fields, a `finally` or attributes: an installation supplies none of them",
+            ),
+        )
     };
     let rs: Buf<Region> = Buf::new();
     for &t in cx.types.tys(of.args) { cx.types.regions(t, &mut rs) };
-    if rs.contains(&Region::Ambient) && names_ambient(cx, d.of.effect) {
-        cx.wrong(Rule::Canon);
+    if rs.contains(&Region::Ambient) {
+        if let Some(o) = names_ambient(cx, d.of.effect) {
+            tells(Rule::Canon, cx.at, || say_canon::regional(cx, d, handled, o))
+        }
     };
     for i in 0..h.caps.count() {
-        let ok = match trait_cap(cx, h, i) {
-            Some(c) => {
-                let args = cx.types.all_at(c.args, &inst);
-                row_of(cx, c.effect).iter().all(|e| row.contains(e))
-                    && resolves_under(cx, EffectAt { args, ..c }, d.of, Link::Cap)
-            },
-            None => is_supplied(cx, h, i, &row, &inst),
+        let Some(c) = trait_cap(cx, h, i) else {
+            supplied(cx, d, h, i, &row, &inst);
+            continue
         };
-        if !ok {
-            cx.wrong(Rule::Canon);
-        }
+        let n = rows(&cx.prog.caps, h.caps)[i].name;
+        let own = row_of(cx, c.effect);
+        if !own.iter().all(|e| row.contains(e)) {
+            tells(Rule::Canon, cx.at, || say_canon::beyond(cx, d, c.effect, &own, &row));
+            continue
+        };
+        let need = EffectAt { args: cx.types.all_at(c.args, &inst), ..c };
+        let Some(Unmet { why, absent }) = unresolved_under(cx, need, d.of, Link::Cap) else {
+            continue
+        };
+        if !absent { tells(Rule::Canon, cx.at, || say_canon::unbounded(cx, d, n, need, &why)) }
     }
 }
 
-// Whether an installation supplies the `i`th capability `h` takes: one of the trait's row, at its
-// effect's defaults, serving no region of its own choice (clauses 2 and 8).
-fn is_supplied(cx: &mut Cx, h: Handler, i: usize, row: &Buf<EffectId>, inst: &Inst) -> Bool with
+// Judges that an installation of `d` supplies the `i`th capability its handler `h` takes: one of the
+// trait's `row`, at its effect's defaults, serving no region of its own choice (clauses 2 and 8).
+fn supplied(cx: &mut Cx, d: Canon, h: Handler, i: usize, row: &Buf<EffectId>, inst: &Inst) with
     Alloc,
     Panic,
+    Report,
 {
-    let Some(c) = rows(&cx.prog.caps, h.caps)[i].ty else { return true };
-    if !row.contains(&c.effect) { return false };
+    let CapParam { name, ty: Some(c), .. } = rows(&cx.prog.caps, h.caps)[i] else { return };
+    if !row.contains(&c.effect) {
+        tells(Rule::Canon, cx.at, || say_canon::unsupplied(cx, d, name, c.effect, row));
+        return
+    };
     let args = cx.types.all_at(c.args, inst);
     let none = cx.types.list(&[]);
     let given = filled(cx, c.effect, none).args;
     // One with no default is reported at the trait.
     if cx.types.tys(given).len() == cx.types.tys(args).len() && !same_types(cx, args, given) {
-        return false
+        let (got, given) = (EffectAt { effect: c.effect, args }, EffectAt {
+            effect: c.effect,
+            args: given,
+        });
+        tells(Rule::Canon, cx.at, || say_canon::defaults(cx, d, name, got, given));
+        return
     };
-    !cx.prog.effect(c.effect).regional || c.region is None | Some(Region::Ambient)
+    let Some(r) = c.region else { return };
+    if r != Region::Ambient && cx.prog.effect(c.effect).regional {
+        tells(Rule::Canon, cx.at, || say_canon::serves(cx, d, name, c.effect, r))
+    }
 }
 
 // Whether two lists are one, regions aside, but for what a fault hides.

@@ -1,9 +1,32 @@
-// What the checker says of a program: a rule and the line it is broken at. Rules are docs/core.md's,
-// §3; `Rule` has a variant for each one judged here.
+// What the checker says of a program: a rule, the place it is broken at and what is told of it. Rules
+// are docs/core.md's, §3; `Rule` has a variant for each one judged here.
+//
+// The checker calls a place's number (selfhost/place.weir) `line` or `at`: it hands them on and
+// reads none.
 //
 // A report is an effect, so no signature carries one and the caller of a check decides what becomes
-// of it: the entry keeps them (selfhost/check.weir), a trial drops them (`Quiet`).
+// of it: a command keeps them (`Kept`) and prints them as `diagnostics` has them, a trial drops them
+// (`Quiet`). The words are a closure written where the rule is judged, which only a handler that
+// keeps them runs, so one nobody reads costs nothing:
+//
+//   tells(Rule::Type, at, || told(f"expected `{ty(cx, want)}`, found `{ty(cx, got)}`"))
+//
+// check::show spells what they name.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphanumeric};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, DeriveOrdinal, Eq, Hash, Ordinal};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{Display, String};
+use ast::{Program};
+use check::order::{ordered};
+use check::quote;
+use check::quote::{AT_CALL, Quotes, Site};
+use check::rewrite::{Rewrite, spelled};
+use check::types::{EffectId};
+use diag::{Cause, Diagnostic, Edit, Fix, FixClass, Note};
+use place::{NOWHERE, Place, Places, Sources};
 
 pub enum Rule: forget copy {
     Name,
@@ -37,7 +60,12 @@ pub enum Rule: forget copy {
     Init,
     Forget,
     FnValue,
+    ClosureBorrow,
     Link,
+    Static,
+    Export,
+    ExportRoot,
+    ExportType,
     FieldLoop,
     Reflect,
     Escape,
@@ -55,6 +83,7 @@ pub enum Rule: forget copy {
     PanicSite,
     GenCheck,
     RegionRef,
+    Owner,
     Device,
     Sys,
     Par,
@@ -75,6 +104,15 @@ pub enum Rule: forget copy {
     GuardMoved,
     Dyn,
     Bound,
+    ShapeStable,
+    SharedState,
+    AllocNoSuspend,
+    Spawn,
+    Migrate,
+    BoundSupply,
+    Envelope,
+    EnvelopeDecl,
+    FfiUnwind,
 }
 
 impl Eq for Rule = DeriveEq;
@@ -116,7 +154,12 @@ impl Rule {
             Init => "R-Init",
             Forget => "R-Forget",
             FnValue => "W-FnValue",
+            ClosureBorrow => "W-ClosureBorrow",
             Link => "W-Link",
+            Static => "W-Static",
+            Export => "W-Export",
+            ExportRoot => "R-ExportRoot",
+            ExportType => "R-ExportType",
             FieldLoop => "W-FieldLoop",
             Reflect => "R-Reflect",
             Escape => "R-Escape",
@@ -134,6 +177,7 @@ impl Rule {
             PanicSite => "R-PanicSite",
             GenCheck => "R-GenCheck",
             RegionRef => "R-RegionRef",
+            Owner => "R-Owner",
             Device => "R-Device",
             Sys => "R-Sys",
             Par => "R-Par",
@@ -154,19 +198,569 @@ impl Rule {
             GuardMoved => "W-GuardMoved",
             Dyn => "R-Dyn",
             Bound => "R-Bound",
+            ShapeStable => "R-ShapeStable",
+            SharedState => "R-SharedState",
+            AllocNoSuspend => "R-AllocNoSuspend",
+            Spawn => "R-Spawn",
+            Migrate => "R-Migrate",
+            BoundSupply => "R-BoundSupply",
+            Envelope => "R-Envelope",
+            EnvelopeDecl => "R-Envelope-Decl",
+            FfiUnwind => "R-FFI-Unwind",
         }
     }
 }
 
+// Where an edit goes: the text of a place, or the point before or after it.
+pub enum Spot: forget copy {
+    At(u32),
+    Before(u32),
+    After(u32),
+}
+
+// What is told of one fault, its places by number.
+pub struct Told {
+    // As `weir check` says it, its first sentence the headline (selfhost/diag.weir).
+    pub text: String,
+    // The same of a surface program, where Core W's words name what its author does not write: a
+    // capability by its parameter, a row in brackets.
+    pub surface: Option<String>,
+    pub notes: Buf<(u32, String)>,
+    // What its last note says of a surface program.
+    pub noted: Option<String>,
+    pub causes: Buf<(Rule, u32, String)>,
+    // The best first.
+    pub fixes: Buf<Remedy>,
+    // The item of a list to delete, where one is unused.
+    pub unlists: u32,
+    // The type parameter, and its declaration, whose missing `owned` causes it (`Told::owned`).
+    pub lacks: Option<(u32, String)>,
+    // What a surface program would write to be rid of it, which its text shows where (elab::remedy).
+    pub cures: Buf<Cure>,
+    // The values that what may abort finds unguarded.
+    pub bare: Buf<Bare>,
+    // What to write instead of an operand that no fact follows, which the text ends by saying.
+    pub instead: Option<Rewrite>,
+    // What those come to, before `fixes`.
+    pub made: Buf<Fix>,
+    // Told after what else its rule says of its place: it is of what is done with what is there, or
+    // of what ends there.
+    pub late: Bool,
+    // The place whose end it waits for, where that is not its own.
+    pub until: u32,
+    // It is judged before anything in its place is.
+    pub early: Bool,
+    // It is judged once all of its unit is.
+    pub last: Bool,
+}
+
+// An edit whose place only the text of the program has.
+pub enum Cure {
+    // The handler whose clause its one note is in takes an `Alloc`.
+    Backs,
+    // The handler of this name is declared `shared`: for its token to go to other threads, which
+    // serves the effect `.1`, or, of none, for its clauses to run beside a borrow of its state.
+    Shares(String, Option<String>),
+    // The call there is wrapped in `catch`, whose `Throw` may go to other threads.
+    Catches,
+    // The capability parameter is declared with this bound, as the text says after `before`.
+    Declares { line: u32, bound: String, before: String, after: String },
+    // The type parameter declared at `.0`, where that is the program's own and not std's, gets the
+    // bound that the text says more of.
+    Bounds(u32, String),
+    Narrows(Narrow),
+    // The struct or the enum of this name gets an `impl` of `Debug`, or else `Display`; `why` its fields
+    // let it derive none.
+    Implements { of: String, debug: Bool, why: Option<String> },
+    Requires(Requires),
+    // The unused capability of this effect goes, whose name in the text may stand for others too.
+    Unlists(String),
+}
+
+impl Clone for Requires = DeriveClone;
+
+// The `requires` of a private function that would prove what its body asks: `equal` is that its two
+// sides are the same.
+pub struct Requires {
+    pub function: String,
+    pub text: String,
+    pub equal: String,
+}
+
+// The bound that keeps capability parameter `of` of `function`, declared at `line`, from admitting a
+// handler that moves the task: `leaves` where the parameter admits one by its effect's default alone.
+pub struct Narrow {
+    pub of: u32,
+    pub effect: EffectId,
+    pub line: u32,
+    pub bound: String,
+    pub function: String,
+    pub leaves: Bool,
+}
+
+// A value that a guard at `at` would end, where what is there breaks `rule`: a local called `name`.
+pub struct Bare {
+    pub rule: Rule,
+    pub at: u32,
+    pub name: String,
+}
+
+pub struct Remedy {
+    pub class: FixClass,
+    pub title: String,
+    pub edits: Buf<(Spot, String)>,
+}
+
+pub fn told<T: Display>(text: &T) -> Told with Alloc {
+    Told {
+        text: String::from_fmt(text),
+        surface: None,
+        notes: Buf::new(),
+        noted: None,
+        causes: Buf::new(),
+        fixes: Buf::new(),
+        unlists: NOWHERE,
+        lacks: None,
+        cures: Buf::new(),
+        bare: Buf::new(),
+        instead: None,
+        made: Buf::new(),
+        late: false,
+        until: NOWHERE,
+        early: false,
+        last: false,
+    }
+}
+
+impl Told {
+    // It, which says `text` of a surface program.
+    pub fn surface<T: Display>(self, text: &T) -> Told with Alloc {
+        self.surface = Some(String::from_fmt(text));
+        self
+    }
+
+    // It with a note more, of place `at`, where there is one.
+    pub fn note<T: Display>(self, at: u32, text: &T) -> Told with Alloc {
+        if at != NOWHERE { self.notes.push((at, String::from_fmt(text))) };
+        self
+    }
+
+    pub fn late(self) -> Told {
+        self.late = true;
+        self
+    }
+
+    pub fn early(self) -> Told {
+        self.early = true;
+        self
+    }
+
+    pub fn last(self) -> Told {
+        self.last = true;
+        self
+    }
+
+    // It, judged once what is at `at` is.
+    pub fn until(self, at: u32) -> Told {
+        self.until = at;
+        self
+    }
+
+    // It with the help to delete the item of a list at `at`, unused.
+    pub fn unlists(self, at: u32) -> Told {
+        self.unlists = at;
+        self
+    }
+
+    // It, the last note of which says `text` of a surface program.
+    pub fn noted<T: Display>(self, text: &T) -> Told with Alloc {
+        self.noted = Some(String::from_fmt(text));
+        self
+    }
+
+    // It with a failure more that it comes down to; only `json` lists them.
+    pub fn cause<T: Display>(self, rule: Rule, at: u32, text: &T) -> Told with Alloc {
+        self.causes.push((rule, at, String::from_fmt(text)));
+        self
+    }
+
+    // It with a fix more, of one edit: `to` in the place of what is at `at`.
+    pub fn fix<T: Display, U: Display>(
+        self,
+        title: &T,
+        class: FixClass,
+        at: Spot,
+        to: &U,
+    ) -> Told with Alloc {
+        let edits: Buf<(Spot, String)> = Buf::new();
+        edits.push((at, String::from_fmt(to)));
+        self.fixes.push(Remedy { class, title: String::from_fmt(title), edits });
+        self
+    }
+
+    // It, caused by type parameter `name`, declared at `at`, not being `owned`: where several are,
+    // each says how many.
+    pub fn owned<T: Display>(self, at: u32, name: &T) -> Told with Alloc {
+        self.lacks = Some((at, String::from_fmt(name)));
+        self
+    }
+
+    pub fn cure(self, c: Cure) -> Told with Alloc {
+        self.cures.push(c);
+        self
+    }
+}
+
 pub effect Report {
-    // The program breaks `rule` at `line`. `fallible`: a handler that keeps it allocates.
+    // The program breaks `rule` at place `at`, of which `say` tells. `fallible`: a handler that keeps
+    // it allocates.
+    fallible fn tells(rule: Rule, at: u32, say: fn() -> Told);
+    // The same, with no words but the rule's name.
     fallible fn wrong(rule: Rule, line: u32);
     // What is reported from here on is of the item `name`; of none it names where that is empty.
     fallible fn unit(name: &[u8]);
+    // A pass over the code of units starts, whose reports `diagnostics` puts where the code is; before
+    // the first, those are of declarations.
+    fallible fn pass();
+    // What the check holds true of the `what`, a statement or an expression, at `at`, which only a
+    // handler that explains has it say.
+    fallible fn believes(what: Str, at: u32, say: fn() -> String);
+    // From here on, while `on`, what is reported is of the names the program declares or of its types
+    // being finite, which are told of before any declaration.
+    fallible fn naming(on: Bool);
+    // Whether any of what the check holds true is asked for: it is then told in the order of the code.
+    tail fn hears() -> Bool;
+    // How many were reported, where they are kept.
+    tail fn reported() -> usize;
+    // The rule and the place of the `i`th of those.
+    tail fn nth_report(i: usize) -> Option<(Rule, u32)>;
 }
 
 // A trial: what it finds is its caller's to say, or nobody's.
 pub handler Quiet for Report {
+    fallible fn tells(_rule, _at, _say) {}
     fallible fn wrong(_rule, _line) {}
     fallible fn unit(_name) {}
+    fallible fn pass() {}
+    fallible fn believes(_what, _at, _say) {}
+    fallible fn naming(_on) {}
+    tail fn hears() {
+        false
+    }
+    tail fn reported() {
+        0
+    }
+    tail fn nth_report(_i) {
+        None
+    }
+}
+
+pub struct Found {
+    pub rule: Rule,
+    pub at: u32,
+    pub told: Told,
+    // The pass that found it, 0 for one of a declaration.
+    pub pass: u32 = 0,
+    // It was found while `Report::naming` was on.
+    pub names: Bool = false,
+}
+
+// What is told of a rule whose own words are not written yet.
+pub fn unsaid(rule: Rule) -> Told with Alloc {
+    let name = rule.name();
+    told(f"this breaks {name}: `weir explain {name}`")
+}
+
+// Keeps each in the order reported. `pass`: 0; `names`: `false`.
+pub handler Kept(out: &mut Buf<Found>, mut pass: u32, mut names: Bool) for Report with Alloc {
+    fallible fn tells(rule, at, say) {
+        let told = say();
+        let (pass, names) = (self.pass, self.names);
+        self.out.push(Found { rule, at, told, pass, names })
+    }
+    fallible fn wrong(rule, at) {
+        let (pass, names) = (self.pass, self.names);
+        self.out.push(Found { rule, at, told: unsaid(rule), pass, names })
+    }
+    fallible fn unit(_name) {}
+    fallible fn pass() {
+        self.pass +%= 1
+    }
+    fallible fn believes(_what, _at, _say) {}
+    fallible fn naming(on) {
+        self.names = on
+    }
+    tail fn hears() {
+        false
+    }
+    tail fn reported() {
+        self.out.len()
+    }
+    tail fn nth_report(i) {
+        self.out.as_slice().get(i).map(|f| (f.rule, f.at))
+    }
+}
+
+// What a phase reports apart from the handler that is to hear it, as it is told `again` there.
+pub enum Heard {
+    Unit(Buf<u8>),
+    Pass,
+    Naming(Bool),
+    Tells(Rule, u32, Told),
+    Wrong(Rule, u32),
+}
+
+// `faults`: how many `out` has.
+pub handler Hears(out: &mut Buf<Heard>, mut faults: usize) for Report with Alloc {
+    fallible fn tells(rule, at, say) {
+        self.out.push(Heard::Tells(rule, at, say()));
+        self.faults +%= 1
+    }
+    fallible fn wrong(rule, at) {
+        self.out.push(Heard::Wrong(rule, at));
+        self.faults +%= 1
+    }
+    fallible fn unit(name) {
+        self.out.push(Heard::Unit(Buf::from_slice(name)))
+    }
+    fallible fn pass() {
+        self.out.push(Heard::Pass)
+    }
+    fallible fn believes(_what, _at, _say) {}
+    fallible fn naming(on) {
+        self.out.push(Heard::Naming(on))
+    }
+    tail fn hears() {
+        false
+    }
+    tail fn reported() {
+        self.faults
+    }
+    tail fn nth_report(i) {
+        self.out.iter().filter_map(
+            |h| match h {
+                Tells(rule, at, _) | Wrong(rule, at) => Some((*rule, *at)),
+                _ => None,
+            },
+        ).nth(i)
+    }
+}
+
+pub fn again(all: Buf<Heard>) with Alloc, Report {
+    for h in all.into_iter() {
+        match h {
+            Heard::Unit(name) => unit(&name),
+            Heard::Pass => pass(),
+            Heard::Naming(on) => naming(on),
+            Heard::Wrong(rule, at) => wrong(rule, at),
+            Heard::Tells(rule, at, told) => {
+                let told = Some(told);
+                tells(rule, at, || told.take() ?? unsaid(rule))
+            },
+        }
+    }
+}
+
+// `found` as a command prints it, each once, of the program `p`, whose places are in `sources`: one of
+// no place is of its start. The code each quotes (check::quote) is `p`'s. Those that one missing
+// `owned` causes each say how many there are. `surface`: the program is one, elaborated.
+pub fn diagnostics(
+    found: Buf<Found>,
+    p: &Program,
+    sources: &Sources,
+    surface: Bool,
+) -> Buf<Diagnostic> with Alloc {alloc: tail}, Panic {
+    let places = &p.places;
+    let met: HashSet<(Rule, Place, String)> = HashSet::new();
+    let one: Buf<Found> = Buf::new();
+    let lacking: HashMap<Place, usize> = HashMap::new();
+    for f in found.into_iter() {
+        if let Some(t) = f.told.surface.take() { if surface { f.told.text = t } };
+        if let Some(r) = f.told.instead.take() {
+            if let Some((hint, fix)) = spelled(&r, place(places, f.at), places, sources, surface) {
+                f.told.text.push_string(&hint);
+                if let Some(x) = fix { f.told.made.push(x) }
+            }
+        };
+        if let (Some(t), Some(n)) = (f.told.noted.take(), f.told.notes.last_mut()) {
+            if surface { n.1 = t }
+        };
+        if !met.insert((f.rule, place(places, f.at), f.told.text.clone())) { continue };
+        if let Some((at, name)) = &f.told.lacks {
+            let at = place(places, *at);
+            *lacking.get_or_insert(at, 0) += 1;
+            let bound = declared(sources, at);
+            let aside = if copies(bound) { " (`copy` admits `&U`)" } else { "" };
+            f.told.text.push_string(
+                &String::from_fmt(
+                    f"; a value of type parameter `{name}` counts as holding a borrow unless its bound says `owned`{aside}: declare `{name}: owned` (no borrow inside it, as Rust's `T: 'static`)",
+                ),
+            );
+            let more = if !bound.contains(&b':') {
+                ": owned"
+            } else if surface {
+                " + owned"
+            } else {
+                " owned"
+            };
+            let end = at.lo + bound.len().wrap::<u32>();
+            let edits: Buf<Edit> = Buf::new();
+            edits.push(Edit { at: Place { lo: end, hi: end, ..at }, text: String::from_str(more) });
+            let title = String::from_fmt(
+                f"declare `{String::from_utf8_lossy(bound)}{more}`: no value of `{name}` holds a borrow",
+            );
+            f.told.made.push(Fix { class: FixClass::Suggestion, title, edits })
+        };
+        one.push(f)
+    };
+    let quotes = Quotes::new(p, surface);
+    for f in &mut one { each_text(&mut f.told, |t| quotes.wants(t, places, sources)) };
+    quotes.reads(p);
+    for f in &mut one { each_text(&mut f.told, |t| quotes.fills(t)) };
+    let out: Buf<Diagnostic> = Buf::new();
+    for f in ordered(one, p).into_iter() {
+        let Found { rule, at, told, .. } = f;
+        let Told { text, notes, causes, fixes, unlists, lacks, made, .. } = told;
+        let d = Diagnostic::error(rule.name(), place(places, at), &text);
+        d.fixes = made;
+        for (at, text) in notes.into_iter() {
+            let at = if text.as_bytes().first().copied() == Some(AT_CALL) {
+                text.remove(0);
+                quote::place_of(Site { at, lends: true }, places, sources) ?? place(places, at)
+            } else {
+                place(places, at)
+            };
+            d.notes.push(Note { at, text })
+        };
+        if let Some(of) = places.copy_of(at) {
+            d.notes.push(Note { at: place(places, at), text: of.clone() });
+            // What is written there is the copy's use, not its code.
+            d.fixes.clear();
+            fixes.clear()
+        };
+        if let Some((at, name)) = &lacks {
+            let at = place(places, *at);
+            let n = lacking.get(&at).copied() ?? 0;
+            if 1 < n {
+                let text = String::from_fmt(
+                    f"{n} of the errors reported have this cause: `owned` on `{name}`, declared here, removes each",
+                );
+                d.notes.push(Note { at, text })
+            }
+        };
+        for (rule, at, text) in causes.into_iter() {
+            d.causes.push(Cause { at: place(places, at), code: rule.name(), text })
+        };
+        for r in fixes.into_iter() {
+            let Remedy { class, title, edits } = r;
+            let to: Buf<Edit> = Buf::new();
+            for (s, text) in edits.into_iter() { to.push(Edit { at: spot(places, s), text }) };
+            d.fixes.push(Fix { class, title, edits: to })
+        };
+        if let Some(p) = places.get(unlists) {
+            if let Some(f) = deleted(sources, p) { d.fixes.push(f) }
+        };
+        out.push(d)
+    };
+    out
+}
+
+// The declaration of the type parameter whose name is at `p`, with its bound.
+fn declared(sources: &Sources, p: Place) -> &[u8] with Panic {
+    let text = &sources.at(p.file).text[..];
+    let (lo, deep) = (usize::from(p.lo), 0u32);
+    let hi = lo;
+    while hi < text.len() {
+        match text[hi] {
+            b'<' | b'(' | b'{' | b'[' => deep += 1,
+            b'>' | b')' | b'}' | b']' if deep == 0 => break,
+            b'>' | b')' | b'}' | b']' => deep -= 1,
+            b',' | b'=' if deep == 0 => break,
+            _ => (),
+        };
+        hi += 1
+    };
+    &text[lo..before_blank(text, hi)]
+}
+
+// Whether `bound`, of a type parameter, says `copy`.
+fn copies(bound: &[u8]) -> Bool {
+    let word = b"copy";
+    for i in 0..bound.len() {
+        if bound[i..].starts_with(word) && (i == 0 || !is_ascii_alphanumeric(bound[i - 1])) {
+            return true
+        }
+    };
+    false
+}
+
+// The fix that deletes the item at `p` of a list, with the comma that parts it from another, or alone
+// with its brackets or its `with`; `None` where what is around it is none of these.
+fn deleted(sources: &Sources, p: Place) -> Option<Fix> with Alloc, Panic {
+    let text = &sources.at(p.file).text[..];
+    let (lo, hi) = (usize::from(p.lo), usize::from(p.hi));
+    let right = after_blank(text, hi);
+    let left = before_blank(text, lo);
+    let next = text.get(right).copied();
+    let (from, to) = if next == Some(b',') {
+        (lo, after_blank(text, right + 1))
+    } else if text[..left].ends_with(b",") {
+        (left - 1, hi)
+    } else if text[..left].ends_with(b"[") && next == Some(b']') {
+        (left - 1, right + 1)
+    } else if text[..left].ends_with(b"with") {
+        (before_blank(text, left - 4), hi)
+    } else {
+        return None
+    };
+    let name = String::from_utf8_lossy(&text[lo..hi]);
+    let at = Place { lo: from.wrap::<u32>(), hi: to.wrap::<u32>(), ..p };
+    let edits: Buf<Edit> = Buf::new();
+    edits.push(Edit { at, text: String::new() });
+    Some(Fix {
+        class: FixClass::Applicable,
+        title: String::from_fmt(f"delete the unused `{name}`"),
+        edits,
+    })
+}
+
+fn after_blank(text: &[u8], i: usize) -> usize with Panic {
+    let i = i;
+    while i < text.len() && text[i] is b' ' | b'\t' | b'\r' | b'\n' { i += 1 };
+    i
+}
+
+fn before_blank(text: &[u8], i: usize) -> usize with Panic {
+    let i = i;
+    while 0 < i && text[i - 1] is b' ' | b'\t' | b'\r' | b'\n' { i -= 1 };
+    i
+}
+
+// Hands `f` each text of `t`.
+fn each_text(t: &mut Told, f: fn(&mut String) with Alloc, Panic) with Alloc, Panic {
+    f(&mut t.text);
+    for (_, s) in &mut t.notes { f(s) };
+    for (_, _, s) in &mut t.causes { f(s) };
+    for r in &mut t.fixes {
+        f(&mut r.title);
+        for (_, s) in &mut r.edits { f(s) }
+    }
+}
+
+fn place(places: &Places, at: u32) -> Place with Panic {
+    places.get(at) ?? Place { file: 0, lo: 0, hi: 0 }
+}
+
+fn spot(places: &Places, s: Spot) -> Place with Panic {
+    match s {
+        At(at) => place(places, at),
+        Before(at) => {
+            let p = place(places, at);
+            Place { hi: p.lo, ..p }
+        },
+        After(at) => {
+            let p = place(places, at);
+            Place { lo: p.hi, ..p }
+        },
+    }
 }

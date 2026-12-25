@@ -1,0 +1,668 @@
+// Which parameters bring an owner that code out of view may use, whose backing runs there, and which
+// capabilities' receivers are held meanwhile (docs/core.md R-Owner clause 9, R-Loan clause 12). A value
+// of a type parameter may hold one, whatever it is instantiated with, so it is the caller, who gave the
+// argument, that is told.
+//
+// A unit's perform, or its call of a callback, hands on what its arguments reach; one that calls
+// another does what that does behind each argument. `notes` keeps both, `solved` follows them.
+//
+// What a closure's parameter reaches is known where the closure is run: it goes by a number of its own
+// from `CLOSURE` on, which `solved` finds the parameters of the unit for.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast::{BoundAttr};
+use check::carry::{carries};
+use check::cx::{Cx, LocalId};
+use check::decl::{FnId, Param};
+use check::kind::{MOST, parts};
+use check::moves::{by_of, place_of};
+use check::nodes::{Along, Followed, Node, Nodes};
+use check::origin::{Act, Callee, NONE, ValId};
+use check::row::{By, Follow, cap_at, supplies_of};
+use check::types::{EffectId, ParamId, Ty, TyId, UNIT};
+use table::{Span, put, rows};
+
+const CLOSURE: u32 = 0x8000_0000;
+
+// What a unit does behind its parameters, by their places.
+pub struct Back {
+    pub enters: Buf<u32>,
+    // Capability parameter `.0`'s receiver is held where the backing of parameter `.1` runs; `under`:
+    // around the code that enters it, whatever its type shows.
+    pub loans: Buf<(u32, u32)>,
+    pub under: Buf<(u32, u32)>,
+    // Callback parameter `.0` is handed what parameter `.1` reaches.
+    pub hands: Buf<(u32, u32)>,
+    // Its result may borrow the state of these capability parameters.
+    pub lends: Buf<u32>,
+}
+
+impl Clone for Back = DeriveClone;
+
+impl Back {
+    fn new() -> Back with Alloc {
+        Back {
+            enters: Buf::new(),
+            loans: Buf::new(),
+            under: Buf::new(),
+            hands: Buf::new(),
+            lends: Buf::new(),
+        }
+    }
+}
+
+// A call by unit `of` of `to`: the parameters each argument reaches, and the capability parameters given.
+struct Ran: forget copy {
+    of: usize,
+    to: FnId,
+    args: Span<Given>,
+    caps: Span<Option<u32>>,
+    // The parameters of the closures that arguments `.0` are.
+    codes: Span<(u32, LocalId)>,
+    // The capability parameters whose receivers are held there.
+    under: Span<u32>,
+}
+
+// What an argument is: the parameters it reaches, a row of `Backs::params`, and its type.
+struct Given: forget copy {
+    reaches: Span<u32>,
+    ty: TyId,
+}
+
+pub struct Backs {
+    units: Buf<Back>,
+    ran: Buf<Ran>,
+    args: Buf<Given>,
+    caps: Buf<Option<u32>>,
+    params: Buf<u32>,
+    codes: Buf<(u32, LocalId)>,
+    // Parameter `.2` of a closure of unit `.0` reaches what parameter `.1` of the unit does.
+    stands: HashSet<(usize, u32, u32)>,
+    // Of the unit gone over: what values and locals reach that no storage here says.
+    given: Buf<(Node, u32)>,
+    // And the parameters that each effect's canonical handler is given there.
+    canons: Buf<(EffectId, u32)>,
+    // And those that the op of call `.0` is given, itself or by what it is given.
+    served: Buf<(u32, u32)>,
+    // And the rows of each closure that an op of capability parameter `.1` runs, holding its receiver.
+    held: Buf<((usize, usize), u32)>,
+}
+
+impl Backs {
+    pub fn new(f: &Follow) -> Backs with Alloc {
+        let units: Buf<Back> = Buf::new();
+        for _ in 0..f.units.len() { units.push(Back::new()) };
+        Backs {
+            units,
+            ran: Buf::new(),
+            args: Buf::new(),
+            caps: Buf::new(),
+            params: Buf::new(),
+            codes: Buf::new(),
+            stands: HashSet::new(),
+            given: Buf::new(),
+            canons: Buf::new(),
+            served: Buf::new(),
+            held: Buf::new(),
+        }
+    }
+
+    // How many calls are noted.
+    pub fn met(&self) -> usize {
+        self.ran.len()
+    }
+
+    // Takes what was noted of `u` beside `from`, its calls those at `at`.
+    pub fn takes(&mut self, from: &Backs, u: usize, at: (usize, usize)) with Alloc, Panic {
+        let of = from.units[u].clone();
+        if let Some(b) = self.units.as_mut_slice().get_mut(u) { *b = of };
+        for r in &from.ran[at.0..at.1] {
+            let args: Buf<Given> = Buf::new();
+            for a in rows(&from.args, r.args) {
+                let reaches = put(&mut self.params, rows(&from.params, a.reaches));
+                args.push(Given { reaches, ..*a })
+            };
+            let (args, caps) = (put(&mut self.args, &args), put(
+                &mut self.caps,
+                rows(&from.caps, r.caps),
+            ));
+            let codes = put(&mut self.codes, rows(&from.codes, r.codes));
+            let under = put(&mut self.params, rows(&from.params, r.under));
+            self.ran.push(Ran { args, caps, codes, under, ..*r })
+        }
+    }
+
+    // What unit `u` does.
+    pub fn of(&self, u: usize) -> &Back with Panic {
+        &self.units[u]
+    }
+}
+
+handler Kept(b: &mut Backs) for Along with Alloc, Panic {
+    fallible fn at(cx, act, s) {
+        ran(cx, act, s, self.b)
+    }
+}
+
+// Notes what row `act` does, where the nodes are `s`.
+fn ran(cx: &mut Cx, act: usize, s: &Nodes, b: &mut Backs) with Alloc, Panic {
+    follows(cx, act, &mut b.given);
+    match cx.here.trace.rows[act].act {
+        Calls(k) => called(cx, act, k, s, b),
+        Exits(v, false) => if v != NONE { answers(cx, v, s, b) },
+        _ => (),
+    }
+}
+
+// Notes what the unit the code is in does, whose nodes are `n`.
+pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Backs) with Alloc, Panic {
+    let calls = cx.here.trace.rows.iter().any(|r| r.act is Act::Calls(_));
+    if !calls { return };
+    b.given = gives(cx);
+    b.canons.clear();
+    // One that no row runs is of code judged for what it would do, whose capabilities are gone.
+    for r in &cx.here.trace.rows {
+        let Act::Calls(k) = r.act else { continue };
+        let Callee::Op(i, _) = cx.here.trace.calls[usize::from(k)].what else { continue };
+        let Canonical(e) = by_of(cx, i) else { continue };
+        if b.canons.iter().any(|x| x.0 == e) { continue };
+        for &d in supplies_of(cx, f.given_canon(cx.here.row, e)) {
+            for &g in &f.reached(cx, cx.here.row, d) {
+                if let By::Param(p) = g { b.canons.push((e, p)) }
+            }
+        }
+    };
+    b.served.clear();
+    for c in &cx.here.trace.calls, k in 0u32.. {
+        if !(c.what is Callee::Op(_, _)) { continue };
+        for &i in rows(&cx.here.trace.deps, c.caps) {
+            for &g in &f.reached(cx, cx.here.row, by_of(cx, i)) {
+                if let By::Param(p) = g { b.served.push((k, p)) }
+            }
+        }
+    };
+    runs(cx, f, &mut b.held);
+    with Kept(b);
+    n.replay(cx)
+}
+
+// Fills `held`. A shared receiver is held against nothing.
+fn runs(cx: &Cx, f: &Follow, held: &mut Buf<((usize, usize), u32)>) with Alloc, Panic {
+    held.clear();
+    let (t, bodies) = (&cx.here.trace, cx.here.trace.ranges());
+    for c in &t.calls {
+        let Callee::Op(i, _) = c.what else { continue };
+        let By::Param(p) = by_of(cx, i) else { continue };
+        let of = cap_at(cx, f.caps_of(cx, cx.here.row), p) ?? continue;
+        let attrs = cx.types.attrs.at(cx.types.bound_of(of.bound).attrs);
+        if attrs.contains(&BoundAttr::Shared) { continue };
+        for &v in rows(&t.lists, c.args) {
+            if v == NONE { continue };
+            if let Some(b) = t.code(v) { held.push((bodies[b], p)) }
+        }
+    }
+}
+
+// What the parameters of the unit's closures and the answers of its callbacks reach, and its own of
+// type parameters' values, and what is made of them, on any path: what holds such a value in a type of
+// its own no storage is followed for (check::origin `fresh`).
+fn gives(cx: &mut Cx) -> Buf<(Node, u32)> with Alloc, Panic {
+    let out: Buf<(Node, u32)> = Buf::new();
+    for i in 0..cx.here.trace.params.len() {
+        let l = cx.here.trace.params[i];
+        let ty = cx.local_of(l).ty;
+        if !cx.borrows(ty) || !cx.types.has_params(ty) { continue };
+        if let Some(p) = place_of(cx, l) { out.push((Node::Local(l), p)) }
+    };
+    let t = &cx.here.trace;
+    for c in &t.calls {
+        if let Callee::Unseen(l) = c.what {
+            if let (true, Some(p)) = (c.out != NONE, place_of(cx, l)) {
+                out.push((Node::Val(c.out), p))
+            }
+        };
+        for &v in rows(&t.lists, c.args) {
+            if v == NONE { continue };
+            if let Some(k) = t.code(v) {
+                for &l in t.params_of(k) { out.push((Node::Local(l), CLOSURE | l.0)) }
+            }
+        }
+    };
+    if out.is_empty() { return out };
+    let more = true;
+    while more {
+        more = false;
+        for i in 0..cx.here.trace.rows.len() { more |= follows(cx, i, &mut out) }
+    };
+    out
+}
+
+// What row `i` makes reaches what it is made of, by `of`; whether that is more.
+fn follows(cx: &mut Cx, i: usize, of: &mut Buf<(Node, u32)>) -> Bool with Alloc, Panic {
+    let t = &cx.here.trace;
+    let (to, from): (Node, Buf<Node>) = match t.rows[i].act {
+        Reads(v, p) => (Node::Val(v), one(p.root)),
+        Takes(v, l) => (Node::Val(v), one(l.place.root)),
+        Stores(p, v, _) => (Node::Local(p.root), vals(&[v])),
+        Binds(l, v) => (Node::Local(l), vals(&[v])),
+        Gone(l, v) => (Node::Val(v), one(l)),
+        Joins(v, vs) | Inner(v, vs) | Answers(v, vs, _) => (Node::Val(v), vals(rows(&t.lists, vs))),
+        _ => return false,
+    };
+    if to == Node::Val(NONE) { return false };
+    // A raw pointer lends nothing, and what can hold no borrow carries none on.
+    if let Node::Val(v) = to {
+        let is = cx.here.trace.val(v).0;
+        if cx.ty(is) is Ty::Ptr(_, _) || !cx.borrows(is) { return false }
+    };
+    let got: Buf<u32> = Buf::new();
+    for &(n, p) in &*of { if from.contains(&n) { got.push(p) } };
+    let more = false;
+    for &p in &got {
+        if of.contains(&(to, p)) { continue };
+        of.push((to, p));
+        more = true
+    };
+    more
+}
+
+fn one(l: LocalId) -> Buf<Node> with Alloc {
+    let out: Buf<Node> = Buf::new();
+    out.push(Node::Local(l));
+    out
+}
+
+fn vals(vs: &[ValId]) -> Buf<Node> with Alloc {
+    let out: Buf<Node> = Buf::new();
+    for &v in vs { if v != NONE { out.push(Node::Val(v)) } };
+    out
+}
+
+// Whether a value of type `t` holds a borrow that its type shows.
+fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let (left, met): (Buf<TyId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < met.len() || !met.insert(t) { continue };
+        match cx.ty(t) {
+            Ty::Borrow(_, _) => return true,
+            Ty::Boxed(_, u) | Ty::Array(_, u) => left.push(u),
+            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            _ => (),
+        }
+    };
+    false
+}
+
+// What code that is not seen answers, `out`, may hold what it was given, `vs`.
+fn holds(cx: &mut Cx, s: &Nodes, out: ValId, vs: &[ValId], given: &mut Buf<(Node, u32)>) with
+    Alloc,
+    Panic,
+{
+    if out == NONE || !cx.borrows(cx.here.trace.val(out).0) { return };
+    for &v in vs {
+        if v == NONE { continue };
+        for &p in &behind(cx, s, Node::Val(v), given) { given.push((Node::Val(out), p)) }
+    }
+}
+
+// The unit's value is `v`.
+fn answers(cx: &Cx, v: ValId, s: &Nodes, b: &mut Backs) with Alloc, Panic {
+    if !(cx.here.is is Unit_::Fn(_)) { return };
+    for o in &s.reach(cx, Node::Val(v)) {
+        let Node::State(i) = o.node else { continue };
+        if let By::Param(c) = by_of(cx, i) { once(&mut b.units[cx.here.row].lends, c) }
+    }
+}
+
+// Whether the unit's parameter `p` is a borrow.
+fn is_borrow(cx: &Cx, p: u32) -> Bool with Panic {
+    for &l in &cx.here.trace.params {
+        if place_of(cx, l) == Some(p) { return cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) }
+    };
+    false
+}
+
+fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc, Panic {
+    let c = cx.here.trace.calls[usize::from(k)];
+    let under: Buf<u32> = Buf::new();
+    for &((from, to), p) in &b.held { if from <= act && act < to { once(&mut under, p) } };
+    let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
+    let u = cx.here.row;
+    let captures = captures(cx, act, &vs, s, b);
+    match c.what {
+        Callee::Fn(g) => {
+            let args: Buf<Given> = Buf::new();
+            let codes: Buf<(u32, LocalId)> = Buf::new();
+            for &v in &vs, i in 0u32.. {
+                let ps = if v == NONE { Buf::new() } else { behind(cx, s, Node::Val(v), &b.given) };
+                let ty = if v == NONE { UNIT } else { cx.here.trace.val(v).0 };
+                args.push(Given { reaches: put(&mut b.params, &ps), ty });
+                if v == NONE { continue };
+                if let Some(k) = cx.here.trace.code(v) {
+                    for &l in cx.here.trace.params_of(k) { codes.push((i, l)) }
+                }
+            };
+            let caps: Buf<Option<u32>> = Buf::new();
+            for &i in rows(&cx.here.trace.deps, c.caps) {
+                caps.push(if let By::Param(p) = by_of(cx, i) { Some(p) } else { None })
+            };
+            let (args, caps) = (put(&mut b.args, &args), put(&mut b.caps, &caps));
+            let codes = put(&mut b.codes, &codes);
+            let under = put(&mut b.params, &under);
+            b.ran.push(Ran { of: u, to: g, args, caps, codes, under })
+        },
+        Callee::Op(i, _) => {
+            // One of any type's holds what it is given.
+            let on: Buf<u32> = Buf::new();
+            match by_of(cx, i) {
+                By::Param(p) => on.push(p),
+                Canonical(e) => for &(d, p) in &b.canons { if d == e { on.push(p) } },
+                _ => (),
+            };
+            for &(at, p) in &b.served { if at == k { once(&mut on, p) } };
+            // One of a type parameter's type is the clause's own.
+            if c.out != NONE && lends(cx, cx.here.trace.val(c.out).0) {
+                holds(cx, s, c.out, &vs, &mut b.given)
+            };
+            for &v in &vs {
+                if v == NONE || !may_own(cx, cx.here.trace.val(v).0) { continue };
+                for &p in &behind(cx, s, Node::Val(v), &b.given) {
+                    once(&mut b.units[u].enters, p);
+                    // What a callback answers was made by it, but a closure reaches the one it captured.
+                    if !captures && code_at(cx, p) { continue };
+                    for &c in &on {
+                        pairs(&mut b.units[u].loans, (c, p));
+                    };
+                    for &c in &under {
+                        pairs(&mut b.units[u].under, (c, p));
+                    }
+                }
+            }
+        },
+        Callee::Unseen(l) => {
+            let on = place_of(cx, l);
+            holds(cx, s, c.out, &vs, &mut b.given);
+            for &v in &vs {
+                if v == NONE || !may_own(cx, cx.here.trace.val(v).0) { continue };
+                // A copy read out of what is borrowed leaves the owner of that where it is.
+                let copy = if let Ty::Param(t) = cx.ty(cx.here.trace.val(v).0) {
+                    cx.prog.tparam(t).copy
+                } else {
+                    false
+                };
+                for &p in &behind(cx, s, Node::Val(v), &b.given) {
+                    if copy && is_borrow(cx, p) { continue };
+                    once(&mut b.units[u].enters, p);
+                    if captures || !code_at(cx, p) {
+                        for &c in &under {
+                            pairs(&mut b.units[u].under, (c, p));
+                        }
+                    };
+                    if let Some(c) = on {
+                        pairs(&mut b.units[u].hands, (c, p));
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+// Whether act `at` is a closure's, of `vs`, one of which that captured: it is reached by way of all the
+// closure captured.
+fn captures(cx: &Cx, at: usize, vs: &[ValId], s: &Nodes, b: &Backs) -> Bool with Alloc, Panic {
+    if !cx.here.trace.ranges().iter().any(|r| r.0 <= at && at < r.1) { return false };
+    for &v in vs {
+        if v == NONE { continue };
+        for &p in &behind(cx, s, Node::Val(v), &b.given) {
+            if p < CLOSURE && !code_at(cx, p) { return true }
+        }
+    };
+    false
+}
+
+// Whether parameter `p` of the unit the code is in is a callback.
+fn code_at(cx: &Cx, p: u32) -> Bool with Panic {
+    for &l in &cx.here.trace.params {
+        if place_of(cx, l) == Some(p) { return cx.ty(cx.local_of(l).ty) is Ty::Fn(_) }
+    };
+    false
+}
+
+// Adds `x`; whether it is new.
+fn pairs(to: &mut Buf<(u32, u32)>, x: (u32, u32)) -> Bool with Alloc {
+    let news = !to.contains(&x);
+    if news { to.push(x) };
+    news
+}
+
+fn once(to: &mut Buf<u32>, x: u32) with Alloc {
+    if !to.contains(&x) { to.push(x) }
+}
+
+// The parameters that what `n` holds was reached through, `given` what `gives` says.
+fn behind(cx: &Cx, s: &Nodes, n: Node, given: &Buf<(Node, u32)>) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    let of: Buf<Node> = Buf::new();
+    of.push(n);
+    for &o in &s.reach(cx, n) {
+        if let Node::Behind(l) = o.node { if let Some(p) = place_of(cx, l) { once(&mut out, p) } };
+        of.push(o.node)
+    };
+    for &(n, p) in given { if of.contains(&n) { once(&mut out, p) } };
+    out
+}
+
+// Whether a value of type `t` may hold an owner or a borrow that its type does not show: one of a type
+// parameter that is not both `copy` and `owned`.
+fn may_own(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    !generics(cx, t).is_empty()
+}
+
+fn generics(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    let out = params_in(cx, t);
+    out.retain(|p| {
+        let p = cx.prog.tparam(*p);
+        !(p.copy && p.owned)
+    });
+    out
+}
+
+// Whether an entry says that code enters the backing of a parameter of type `t`, where its body does and
+// ends the values of `destroyed`: one that ends says that already.
+fn is_told(cx: &mut Cx, t: TyId, destroyed: &HashSet<ParamId>) -> Bool with Alloc, Panic {
+    if cx.ty(t) is Ty::Param(_) && !may_own(cx, t) { return false };
+    let all = params_in(cx, t);
+    !all.is_empty() && !all.iter().any(|q| destroyed.contains(q))
+}
+
+// The type parameters that `t` names.
+fn params_in(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    let (out, met): (Buf<ParamId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if !cx.types.has_params(t) || MOST < met.len() || !met.insert(t) { continue };
+        match cx.ty(t) {
+            Ty::Param(p) => out.push(p),
+            Ty::Ref(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) | Ty::Ptr(_, u) => left.push(u),
+            Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Mutex(u) => left.push(u),
+            Ty::Array(_, u) | Ty::Slice(u) => left.push(u),
+            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            _ => (),
+        }
+    };
+    out
+}
+
+// Follows the calls, once every unit is noted; `destroyed` are the type parameters whose values their
+// code ends, which says it for what is of one alone.
+pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Backs, destroyed: &HashSet<ParamId>) with
+    Alloc,
+    Panic,
+{
+    let more = true;
+    while more {
+        more = false;
+        for i in 0..b.ran.len() {
+            let r = b.ran[i];
+            let Back { enters, loans, under, hands, .. } = done(cx, f, b, r.to);
+            for &p in &enters {
+                // An owner that the callee's parameter does not show, nor may be, its entry does not say.
+                let told = r.under.len != 0 && tells(cx, f, r.to, p, destroyed);
+                for &q in &b.reached(r, p) {
+                    for i in 0..r.under.count() {
+                        if !told { break };
+                        let c = rows(&b.params, r.under)[i];
+                        more |= pairs(&mut b.units[r.of].under, (c, q))
+                    };
+                    if b.units[r.of].enters.contains(&q) { continue };
+                    b.units[r.of].enters.push(q);
+                    more = true
+                }
+            };
+            for &(c, p) in &loans {
+                let Some(&Some(c)) = rows(&b.caps, r.caps).get(usize::from(c)) else { continue };
+                if !b.brings(cx, r, p) { continue };
+                for &q in &b.reached(r, p) { more |= pairs(&mut b.units[r.of].loans, (c, q)) }
+            };
+            for &(c, p) in &under {
+                if p >= CLOSURE || !b.brings(cx, r, p) { continue };
+                let Some(&Some(c)) = rows(&b.caps, r.caps).get(usize::from(c)) else { continue };
+                for &q in &b.reached(r, p) { more |= pairs(&mut b.units[r.of].under, (c, q)) }
+            };
+            for &(c, p) in &hands {
+                let on = b.reached(r, p);
+                for j in 0..r.codes.count() {
+                    let (at, l) = rows(&b.codes, r.codes)[j];
+                    if at != c { continue };
+                    for &q in &on { more |= b.stands.insert((r.of, q, l.0)) }
+                };
+                // A callback of its own that it hands on.
+                for &d in &b.reached(r, c) {
+                    if d >= CLOSURE || !takes_code(cx, f, r.of, d) { continue };
+                    for &q in &on { more |= pairs(&mut b.units[r.of].hands, (d, q)) }
+                }
+            }
+        };
+        for &(u, q, l) in &b.stands {
+            let is = CLOSURE | l;
+            let own = b.units[u].clone();
+            if own.enters.contains(&is) && !own.enters.contains(&q) {
+                b.units[u].enters.push(q);
+                more = true
+            };
+            for &(c, p) in &own.hands {
+                if p == is { more |= pairs(&mut b.units[u].hands, (c, q)) }
+            };
+            for &(c, p) in &own.loans {
+                if p == is { more |= pairs(&mut b.units[u].loans, (c, q)) }
+            };
+            for &(c, p) in &own.under {
+                if p == is { more |= pairs(&mut b.units[u].under, (c, q)) }
+            }
+        }
+    };
+    for u in &mut b.units {
+        u.enters.retain(|p| *p < CLOSURE);
+        u.loans.retain(|p| p.1 < CLOSURE);
+        u.under.retain(|p| p.1 < CLOSURE);
+        u.hands.retain(|p| p.1 < CLOSURE)
+    };
+    // A destruction says it already.
+    let known: HashMap<TyId, Bool> = HashMap::new();
+    for u in 0..f.units.len() {
+        let check::row::Unit_::Fn(g) = f.units[u].is else { continue };
+        let ps: Buf<Param> = Buf::from_slice(rows(&cx.prog.params, cx.prog.fun(g).params));
+        let enters = replace(&mut b.units[u].enters, Buf::new());
+        for &p in &enters {
+            let t = ps[usize::from(p)].ty;
+            let says = known.get(&t).copied() ?? {
+                let is = is_told(cx, t, destroyed);
+                known.insert(t, is);
+                is
+            };
+            if says { b.units[u].enters.push(p) }
+        };
+        // Nothing is hidden by a parameter of no type parameter's type, whatever a callee has it for.
+        b.units[u].loans.retain(|l| cx.types.has_params(ps[usize::from(l.1)].ty))
+    }
+}
+
+impl Backs {
+    // What argument `p` of call `r` reaches.
+    fn reached(&self, r: Ran, p: u32) -> Buf<u32> with Alloc, Panic {
+        let Some(a) = rows(&self.args, r.args).get(usize::from(p)) else { return Buf::new() };
+        Buf::from_slice(rows(&self.params, a.reaches))
+    }
+
+    // Whether argument `p` of call `r`, as its caller has it, may bring an owner: none, and no backing
+    // that the callee enters by it is one of the caller's.
+    fn brings(&self, cx: &mut Cx, r: Ran, p: u32) -> Bool with Alloc, Panic {
+        let a = rows(&self.args, r.args).get(usize::from(p)).copied() ?? return false;
+        carries(cx, a.ty).any()
+    }
+}
+
+// Whether the entry of `g` says that it enters the backing of its parameter `p`, where its body does.
+fn tells(cx: &mut Cx, f: &Follow, g: FnId, p: u32, destroyed: &HashSet<ParamId>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if f.unit_of(g).is_none() { return true };
+    // What a closure's parameter reaches is the unit's to say, by those that `stands` has for it.
+    if p >= CLOSURE { return false };
+    let t = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(p)].ty;
+    carries(cx, t).held || is_told(cx, t, destroyed)
+}
+
+// Whether parameter `p` of unit `u` is a callback.
+fn takes_code(cx: &Cx, f: &Follow, u: usize, p: u32) -> Bool with Panic {
+    let check::row::Unit_::Fn(g) = f.units[u].is else { return false };
+    is_code(cx, g, p)
+}
+
+fn is_code(cx: &Cx, g: FnId, p: u32) -> Bool with Panic {
+    let ps = rows(&cx.prog.params, cx.prog.fun(g).params);
+    ps.get(usize::from(p)).is_some_and(|p| cx.ty(p.ty) is Ty::Fn(_))
+}
+
+// What function `g` does behind its parameters: as its unit does, or as its entry says.
+fn done(cx: &Cx, f: &Follow, b: &Backs, g: FnId) -> Back with Alloc, Panic {
+    if let Some(u) = f.unit_of(g) { return b.units[u].clone() };
+    let Back { enters, loans, under, hands, lends } = Back::new();
+    let row = cx.prog.fun(g);
+    let param = |n: &[u8]| -> Option<u32> {
+        let n: &[u8] = if n == b"self" { b"__self" } else { n };
+        for p in rows(&cx.prog.params, row.params), i in 0u32.. {
+            if cx.names.text(p.name) == n { return Some(i) }
+        };
+        None
+    };
+    for l in cx.prog.lines(g).lines() {
+        if let Some(l) = l.strip_prefix(b"enters the backing of ") {
+            for n in l.split_str(b", ") { if let Some(p) = param(n) { enters.push(p) } }
+        } else if let Some(l) = l.strip_prefix(b"loan of ") {
+            let (c, p) = l.split_once_str(b" across the backing of ") ?? continue;
+            let p = param(p) ?? continue;
+            let hides = cx.types.has_params(rows(&cx.prog.params, row.params)[usize::from(p)].ty);
+            for k in rows(&cx.prog.caps, row.caps), i in 0u32.. {
+                if cx.names.text(k.name) != c { continue };
+                if hides { loans.push((i, p)) } else { under.push((i, p)) }
+            }
+        } else if let Some(l) = l.strip_prefix(b"callback ") {
+            // What it holds as the callback runs is what it hands that, too.
+            let (c, l) = l.split_once_str(b": ") ?? continue;
+            let c = param(c) ?? continue;
+            let (_, l) = l.split_once_str(b"; holds ") ?? continue;
+            let (l, _) = l.split_once_str(b";") ?? (l, b"");
+            for n in l.split_str(b", ") {
+                if let Some(p) = param(n) { if p != c { hands.push((c, p)) } }
+            }
+        }
+    };
+    Back { enters, loans, under, hands, lends }
+}

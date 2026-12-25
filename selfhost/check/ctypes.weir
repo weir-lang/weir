@@ -1,0 +1,136 @@
+// What crosses to C and back (docs/core.md W-Link clauses 3 to 5, R-ExportType): the types C lays
+// out as Weir does, and the register class each crosses in. A type at fault, told where it is
+// written, passes.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use check::cx::{Cx};
+use check::decl::{Fn, Shape};
+use check::kind::{parts};
+use check::types::{DataId, Region, Ty, TyId};
+use elab::name;
+use table::{rows};
+use token::{FloatTy};
+
+// How one argument or result travels: two types of one class are one to C.
+pub enum Class: forget copy {
+    // 64 bits in an integer register: a word, an address.
+    Word,
+    // Of so many bits, extended as its sign says where they are under 32.
+    Narrow(u32, Bool),
+    Float(FloatTy),
+    Nothing,
+    // The call does not return.
+    Never,
+}
+
+impl Eq for Class = DeriveEq;
+
+// The C type of `f`: its parameters' classes, two for a view, then its result's.
+pub fn classes(cx: &Cx, f: Fn) -> Buf<Class> with Alloc, Panic {
+    let out: Buf<Class> = Buf::new();
+    for p in rows(&cx.prog.params, f.params) {
+        out.push(class(cx, p.ty));
+        if view(cx, p.ty).is_some() { out.push(Class::Word) }
+    };
+    out.push(class(cx, f.ret));
+    out
+}
+
+fn class(cx: &Cx, t: TyId) -> Class with Panic {
+    match cx.ty(t) {
+        Ty::Fixed(I8) => Class::Narrow(8, true),
+        Ty::Fixed(U8) => Class::Narrow(8, false),
+        Ty::Fixed(I16) => Class::Narrow(16, true),
+        Ty::Fixed(U16) => Class::Narrow(16, false),
+        Ty::Fixed(I32 | U32) => Class::Narrow(32, false),
+        Ty::Bool => Class::Narrow(1, false),
+        Ty::Float(f) => Class::Float(f),
+        Ty::Unit => Class::Nothing,
+        Ty::Never => Class::Never,
+        _ => Class::Word,
+    }
+}
+
+// The element of a view, which C takes as an address and a length.
+fn view(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    let Ty::Borrow(_, u) = cx.ty(t) else { return None };
+    if let Ty::Slice(e) = cx.ty(u) { Some(e) } else { None }
+}
+
+fn is_number(t: Ty) -> Bool {
+    t is Ty::Int | Ty::Fixed(_) | Ty::Float(_)
+}
+
+// Whether C lays `t` out as Weir does, so that a pointer C has may address one (clause 4).
+pub fn is_storage(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let seen: Buf<DataId> = Buf::new();
+    stored(cx, t, &mut seen)
+}
+
+// `is_storage`, inside the structs `seen`: one holding itself by value is W-Type's to report.
+fn stored(cx: &mut Cx, t: TyId, seen: &mut Buf<DataId>) -> Bool with Alloc, Panic {
+    match cx.ty(t) {
+        Ty::Array(_, u) => stored(cx, u, seen),
+        Ty::Ptr(_, u) => {
+            // A struct may point to another of itself, as a list's node does.
+            if let Ty::Named(d, _, _) = cx.ty(u) { if seen.contains(&d) { return true } };
+            stored(cx, u, seen)
+        },
+        Ty::Atomic(u) => is_number(cx.ty(u)),
+        Ty::Named(d, _, args) => {
+            // C keeps no `invariant`, whose facts every read of the struct assumes.
+            let of = cx.prog.data(d);
+            if seen.contains(&d) || !(of.shape is Shape::Struct(_)) || of.invariant.count() != 0 {
+                return false
+            };
+            let fields: Buf<TyId> = Buf::new();
+            parts(&cx.prog, &mut cx.types, d, None, args, &mut fields);
+            if fields.is_empty() { return false };
+            seen.push(d);
+            for &f in &fields { if !stored(cx, f, seen) { return false } };
+            seen.pop();
+            true
+        },
+        Ty::Error => true,
+        t => is_number(t),
+    }
+}
+
+// Whether `t` is one word that points to C storage.
+fn is_pointer(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    match cx.ty(t) {
+        Ty::Borrow(_, u) | Ty::Ptr(_, u) => is_storage(cx, u),
+        _ => false,
+    }
+}
+
+// Whether C and Weir pass a `t` alike: a scalar, a pointer to C storage or a view of it.
+pub fn is_value(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if cx.types.has_error(t) || cx.ty(t) is Ty::Bool || is_number(cx.ty(t)) { return true };
+    if let Some(e) = view(cx, t) { return is_storage(cx, e) };
+    is_pointer(cx, t)
+}
+
+// Whether a linked extern may pass a `t` to C (clause 4).
+pub fn passes(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if is_value(cx, t) || cx.ty(t) is Ty::Str { return true };
+    if let Some(u) = nullable(cx, t) { is_pointer(cx, u) } else { false }
+}
+
+// Whether C may answer a `t`, or an export answer C one: a pointer addresses memory no Weir region
+// owns (clause 5).
+pub fn returns(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if cx.types.has_error(t) { return true };
+    let p = nullable(cx, t) ?? t;
+    match cx.ty(p) {
+        Ty::Ptr(Region::Foreign, u) => is_storage(cx, u),
+        Ty::Bool | Ty::Unit | Ty::Never => p == t,
+        q => p == t && is_number(q),
+    }
+}
+
+// `T` of an `Option<T>`, null for `None`.
+pub fn nullable(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    let Ty::Named(d, _, args) = cx.ty(t) else { return None };
+    if cx.prog.data(d).name == name::OPTION { Some(cx.types.tys(args)[0]) } else { None }
+}

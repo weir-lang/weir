@@ -1,0 +1,723 @@
+// What a value brings to the code that uses it: the capability through which each owner, or `Slots`
+// table, that it is, holds or borrows takes its storage, and gives it back (docs/core.md R-BoundSupply
+// clauses 2 and 4, R-Owner clauses 5 and 7 to 10).
+//
+// Each value whose type may hold one is a node, and each way a value goes into another an edge, noted
+// as a body is judged; a node then carries what reaches it (`carried`). No path is told from another:
+// a local carries whatever it held anywhere in its unit. A value not followed carries `Unseen`, of
+// which nothing is said.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use ast::{Call, CapArg, Expr, Mutability, RegionCap, RegionClass};
+use builtin::{Generational, Op, Raw, Slot, Tasks};
+use check::cx::{Bound, CapId, Cx, LocalId, Self_};
+use check::decl::{ALL, Item, count};
+use check::expr::{bare, line_of};
+use check::kind::{MOST, parts};
+use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To};
+use check::row;
+use check::row::{By, CodeId, Did};
+use check::types::{Ty, TyId, UNIT};
+use elab::name;
+use elab::name::{Name};
+use table::{number, rows};
+
+pub struct NodeId(pub u32): forget copy;
+
+impl Eq for NodeId = DeriveEq;
+
+// The node of a value that holds no owner.
+pub const NOTHING: NodeId = NodeId(0);
+
+pub enum Carrier: forget copy {
+    // The capability an owner made here was given.
+    Backing(By),
+    // What the unit's own caller gave one: the unit has it by its parameter or its handler's field
+    // of this number, or, `ANY`, by what an op lends out of a state it does not see.
+    Handed(u32),
+    // A closure's own parameter `.1` has it, of closure `.0` of the unit.
+    Passed(u32, u32),
+    // It is not followed.
+    Unseen,
+}
+
+impl Eq for Carrier = DeriveEq;
+
+pub const ANY: u32 = 0xffff_ffff;
+
+// The value of a `with`'s body, handed to a clause that resumes.
+pub const ANSWER: u32 = 0xffff_fffe;
+
+// What a use of an owner does with its storage.
+pub enum Role: forget copy {
+    // Allocates, or is code that may do either.
+    Alloc,
+    Free,
+}
+
+impl Eq for Role = DeriveEq;
+impl Renumber for Role = Same;
+impl Renumber for Carrier = DeriveRenumber;
+
+impl Renumber for NodeId {
+    fn renumber(&mut self, to: To) with Panic {
+        if *self != NOTHING { self.0 += number(to.at.nodes) }
+    }
+}
+
+// What is of the unit judged last is not.
+impl Renumber for Nodes {
+    fn renumber(&mut self, to: To) with Panic {
+        self.types.renumber(to);
+        self.flows.renumber(to);
+        self.passes.renumber(to);
+        self.brings.renumber(to)
+    }
+}
+
+// How a value of a type may hold an owner or a table.
+pub struct Carries: forget copy {
+    // It is, holds or borrows one, as far as its type says.
+    pub held: Bool,
+    // It holds one that ends with it.
+    pub owned: Bool,
+    // One of them is released where nothing takes the value.
+    pub dropped: Bool,
+    // Its type names a type parameter, which may be one.
+    pub generic: Bool,
+}
+
+impl Carries {
+    pub fn any(self) -> Bool {
+        self.held || self.generic
+    }
+}
+
+// Where a type is met in another.
+struct At: forget copy {
+    // By value, so that it ends with it.
+    owned: Bool,
+    // Past no borrow.
+    made: Bool,
+}
+
+impl Eq for At = DeriveEq;
+impl Hash for At = DeriveHash;
+
+// What holds a value in a unit.
+enum Holder: forget copy {
+    Local(LocalId),
+    // A field of `self`.
+    Field(Name),
+    Whole,
+    // The state of an instance.
+    State(CapId),
+}
+
+impl Eq for Holder = DeriveEq;
+
+pub struct Nodes {
+    // By node.
+    types: Buf<TyId>,
+    flows: Buf<(NodeId, NodeId)>,
+    // Those into the parameters of a closure called by name.
+    passes: Buf<(NodeId, NodeId)>,
+    brings: Buf<(NodeId, Carrier)>,
+    // Of the unit being judged.
+    holders: Buf<(Holder, NodeId)>,
+    // The values of the expressions judged so far that nothing took yet, the innermost last.
+    stack: Buf<NodeId>,
+    // The parameters of each closure literal, by their place, and what it answers, `ANY`.
+    codes: Buf<(CodeId, u32, NodeId)>,
+    kinds: HashMap<TyId, Carries>,
+}
+
+// How much of it is of code judged so far.
+pub struct Met: forget copy {
+    types: usize,
+    flows: usize,
+    passes: usize,
+    brings: usize,
+    holders: usize,
+    stack: usize,
+    codes: usize,
+}
+
+impl Nodes {
+    pub fn new() -> Nodes with Alloc {
+        let types: Buf<TyId> = Buf::new();
+        types.push(UNIT);
+        Nodes {
+            types,
+            flows: Buf::new(),
+            passes: Buf::new(),
+            brings: Buf::new(),
+            holders: Buf::new(),
+            stack: Buf::new(),
+            codes: Buf::new(),
+            kinds: HashMap::new(),
+        }
+    }
+
+    // Starts a unit.
+    pub fn begin(&mut self) with Free {
+        self.holders.clear();
+        self.stack.clear();
+        self.codes.clear()
+    }
+
+    pub fn clear(&mut self) with Free {
+        self.begin();
+        self.types.truncate(1);
+        self.flows.clear();
+        self.passes.clear();
+        self.brings.clear()
+    }
+
+    // Counts its rows into where those noted after go: `NOTHING` is one alone.
+    pub fn counts(&self, at: &mut Shifts) with Panic {
+        at.nodes += self.types.len() - 1
+    }
+
+    // Adds what `later`, renumbered, has.
+    pub fn append(&mut self, later: Nodes) with Alloc, Panic {
+        self.types.extend_from_slice(&later.types[1..]);
+        self.flows.append(&mut later.flows);
+        self.passes.append(&mut later.passes);
+        self.brings.append(&mut later.brings)
+    }
+
+    pub fn met(&self) -> Met {
+        Met {
+            types: self.types.len(),
+            flows: self.flows.len(),
+            passes: self.passes.len(),
+            brings: self.brings.len(),
+            holders: self.holders.len(),
+            stack: self.stack.len(),
+            codes: self.codes.len(),
+        }
+    }
+
+    pub fn leave(&mut self, m: Met) with Free {
+        self.types.truncate(m.types);
+        self.flows.truncate(m.flows);
+        self.passes.truncate(m.passes);
+        self.brings.truncate(m.brings);
+        self.holders.truncate(m.holders);
+        self.stack.truncate(m.stack);
+        self.codes.truncate(m.codes)
+    }
+
+    fn fresh(&mut self, t: TyId) -> NodeId with Alloc, Panic {
+        let n = NodeId(count(self.types.len()));
+        self.types.push(t);
+        n
+    }
+
+    fn flow(&mut self, from: NodeId, to: NodeId) with Alloc {
+        if from != NOTHING && to != NOTHING && from != to { self.flows.push((from, to)) }
+    }
+
+    fn bring(&mut self, n: NodeId, c: Carrier) with Alloc {
+        self.brings.push((n, c))
+    }
+
+    fn find(&self, h: Holder) -> Option<NodeId> {
+        for &(g, n) in self.holders.iter().rev() { if g == h { return Some(n) } };
+        None
+    }
+
+    // The value made last.
+    pub fn top(&self) -> NodeId {
+        self.stack.last().copied() ?? NOTHING
+    }
+
+    // The type of the value `n` is.
+    pub fn type_of(&self, n: NodeId) -> TyId with Panic {
+        self.types[usize::from(n.0)]
+    }
+
+    // Closure `c` answers the value made last.
+    pub fn answers(&mut self, c: CodeId) with Alloc {
+        let n = self.top();
+        if n != NOTHING { self.codes.push((c, ANY, n)) }
+    }
+
+    fn code(&self, c: CodeId, i: u32) -> Option<NodeId> {
+        for &(d, j, n) in &self.codes { if d.0 == c.0 && i == j { return Some(n) } };
+        None
+    }
+
+    // Closure `c` is called with `on`.
+    pub fn enters(&mut self, c: CodeId, on: &[NodeId]) with Alloc, Panic {
+        for &n in on, i in 0u32.. {
+            if n == NOTHING { continue };
+            if let Some(p) = self.code(c, i) { self.passes.push((n, p)) }
+        }
+    }
+
+    // What each node carries; `passed`: what closures called by name are given among it.
+    pub fn carried(&self, passed: Bool) -> Buf<Buf<Carrier>> with Alloc, Panic {
+        let out: Buf<Buf<Carrier>> = Buf::new();
+        for _ in &self.types { out.push(Buf::new()) };
+        let to: Buf<Buf<NodeId>> = Buf::new();
+        for _ in &self.types { to.push(Buf::new()) };
+        for &(a, b) in &self.flows { to[usize::from(a.0)].push(b) };
+        if passed { for &(a, b) in &self.passes { to[usize::from(a.0)].push(b) } };
+        let left: Buf<(NodeId, Carrier)> = self.brings.clone();
+        while let Some((n, c)) = left.pop() {
+            let at = usize::from(n.0);
+            if out[at].contains(&c) { continue };
+            out[at].push(c);
+            for &m in &to[at] { left.push((m, c)) }
+        };
+        out
+    }
+}
+
+// How a value of type `t` may hold an owner.
+pub fn carries(cx: &mut Cx, t: TyId) -> Carries with Alloc, Panic {
+    if let Some(&k) = cx.row.carry.kinds.get(&t) { return k };
+    let generic = cx.types.has_params(t) || cx.ty(t) is Ty::Answer;
+    let k = Carries { held: false, owned: false, dropped: false, generic };
+    let seen: HashSet<(TyId, At)> = HashSet::new();
+    walk(cx, t, At { owned: true, made: true }, &mut k, &mut seen);
+    cx.row.carry.kinds.insert(t, k);
+    k
+}
+
+fn walk(cx: &mut Cx, t: TyId, at: At, out: &mut Carries, seen: &mut HashSet<(TyId, At)>) with
+    Alloc,
+    Panic,
+{
+    match cx.ty(t) {
+        Ty::Borrow(_, u) => walk(cx, u, At { owned: false, made: false }, out, seen),
+        // What lies there is its own, and does not end with it.
+        Ty::Ref(_, u) | Ty::Ptr(_, u) | Ty::Slice(u) | Ty::Gen(_, u) => {
+            walk(cx, u, At { owned: false, ..at }, out, seen)
+        },
+        Ty::Mutex(u) | Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Array(_, u) => {
+            walk(cx, u, at, out, seen)
+        },
+        Ty::Owner(k, _, us) => {
+            out.held = true;
+            out.owned |= at.made;
+            out.dropped |= at.made && at.owned;
+            if k is RegionClass::Arena { return };
+            for i in 0..cx.types.tys(us).len() { walk(cx, cx.types.tys(us)[i], at, out, seen) }
+        },
+        Ty::Slots(_, _) | Ty::NewSlots => {
+            out.held = true;
+            out.owned |= at.made
+        },
+        Ty::Named(d, home, args) => {
+            if MOST < seen.len() || !seen.insert((t, at)) { return };
+            let held: Buf<TyId> = Buf::new();
+            parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
+            for &u in &held { walk(cx, u, at, out, seen) }
+        },
+        // The body of a boxed closure uses what each call supplies alone (R-Dyn clauses 2 and 3).
+        _ => (),
+    }
+}
+
+// Where the values made next start.
+pub fn mark(cx: &Cx) -> usize {
+    cx.row.carry.stack.len()
+}
+
+// The value made last, of those since `from`.
+pub fn top(cx: &Cx, from: usize) -> NodeId {
+    if cx.row.carry.stack.len() > from { cx.row.carry.top() } else { NOTHING }
+}
+
+fn push(cx: &mut Cx, from: usize, n: NodeId) with Alloc {
+    let s = &mut cx.row.carry.stack;
+    s.truncate(from);
+    s.push(n)
+}
+
+// Leaves of a block's values the last, its own where it has one.
+pub fn ends(cx: &mut Cx, from: usize, valued: Bool) with Alloc {
+    let n = if valued { cx.row.carry.top() } else { NOTHING };
+    push(cx, from, n)
+}
+
+// Local `l` holds the value `n` from here.
+pub fn holds(cx: &mut Cx, l: LocalId, n: NodeId) with Alloc, Panic {
+    let t = cx.local_of(l).ty;
+    if !carries(cx, t).any() { return };
+    let c = &mut cx.row.carry;
+    let m = c.fresh(t);
+    c.flow(n, m);
+    // What is stored through it is stored where it points.
+    if cx.ty(t) is Ty::Borrow(Mutability::Mut, _) { cx.row.carry.flow(m, n) };
+    cx.row.carry.holders.push((Holder::Local(l), m))
+}
+
+// Local `l`, a closure's own, holds what it moved out of `from`.
+pub fn takes_over(cx: &mut Cx, l: LocalId, from: LocalId) with Alloc, Panic {
+    let n = held(cx, Holder::Local(from), cx.local_of(from).ty, Carrier::Unseen);
+    if n != NOTHING { holds(cx, l, n) }
+}
+
+// Local `l` is the unit's `i`th parameter, or its clause's.
+pub fn receives(cx: &mut Cx, l: LocalId, i: u32) with Alloc, Panic {
+    cx.row.receives(l);
+    let t = cx.local_of(l).ty;
+    if !carries(cx, t).any() { return };
+    let c = &mut cx.row.carry;
+    let n = c.fresh(t);
+    c.bring(n, Carrier::Handed(i));
+    c.holders.push((Holder::Local(l), n))
+}
+
+// Local `l` is the `i`th parameter of the closure being judged.
+pub fn takes(cx: &mut Cx, l: LocalId, i: u32) with Alloc, Panic {
+    let t = cx.local_of(l).ty;
+    if !carries(cx, t).any() { return };
+    let code = cx.row.code_at();
+    let c = &mut cx.row.carry;
+    let n = c.fresh(t);
+    c.bring(n, Carrier::Passed(code.0, i));
+    c.holders.push((Holder::Local(l), n));
+    c.codes.push((code, i, n))
+}
+
+// Instance `c` is made of the values `on`.
+pub fn installs(cx: &mut Cx, c: CapId, on: &[NodeId]) with Alloc, Panic {
+    if on.iter().all(|n| *n == NOTHING) { return };
+    let ns = &mut cx.row.carry;
+    let s = ns.fresh(UNIT);
+    for &n in on { ns.flow(n, s) };
+    ns.holders.push((Holder::State(c), s))
+}
+
+// `&p` or `&mut p` was made, of a `p` of type `t`, as an operand or by itself. What is stored through
+// the second is stored in `p`.
+pub fn lent(cx: &mut Cx, m: Mutability, p: &Expr, t: TyId) with Alloc, Panic {
+    let n = if carries(cx, t).any() { at(cx, p) } else { NOTHING };
+    if n != NOTHING && m is Mutability::Mut {
+        let u = cx.types.borrow(m, t);
+        let c = &mut cx.row.carry;
+        let b = c.fresh(u);
+        c.flow(n, b);
+        c.flow(b, n);
+        n = b
+    };
+    cx.row.carry.stack.push(n)
+}
+
+// The value that `h` holds, of type `t`: one nothing noted is not followed.
+fn held(cx: &mut Cx, h: Holder, t: TyId, by: Carrier) -> NodeId with Alloc, Panic {
+    if let Some(n) = cx.row.carry.find(h) { return n };
+    if !carries(cx, t).any() { return NOTHING };
+    let c = &mut cx.row.carry;
+    let n = c.fresh(t);
+    c.bring(n, by);
+    c.holders.push((h, n));
+    n
+}
+
+// What the place `e` is in.
+pub fn at(cx: &mut Cx, e: &Expr) -> NodeId with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            match cx.lookup(x) {
+                Some(Bound::Local(l)) => {
+                    held(cx, Holder::Local(l), cx.local_of(l).ty, Carrier::Unseen)
+                },
+                None => if x == name::SELF { whole(cx) } else { NOTHING },
+                _ => NOTHING,
+            }
+        },
+        Expr::Field(b, f) => {
+            if let Expr::Var(x) = bare(b) {
+                let x = cx.names.of(x.as_bytes());
+                if x == name::SELF && cx.lookup(x).is_none() {
+                    let f = cx.names.of(f.as_bytes());
+                    return field(cx, f)
+                }
+            };
+            at(cx, b)
+        },
+        Expr::ReflectField(b, _) | Expr::Deref(b, _) => at(cx, b),
+        _ => cx.row.carry.top(),
+    }
+}
+
+// `self` whole, which drop glue has.
+fn whole(cx: &mut Cx) -> NodeId with Alloc, Panic {
+    let Self_::Dropped(t) = cx.here.self_ else { return NOTHING };
+    held(cx, Holder::Whole, t, Carrier::Handed(ANY))
+}
+
+// Field `f` of `self`: what the instance was made with, or what the value that ends holds.
+fn field(cx: &mut Cx, f: Name) -> NodeId with Alloc, Panic {
+    let fields = match cx.here.self_ {
+        None => return NOTHING,
+        State(h, _) => cx.prog.handler(h).fields,
+        Dropped(_) => return whole(cx),
+    };
+    let i = rows(&cx.prog.params, fields).iter().position(|p| p.name == f) ?? return NOTHING;
+    let t = rows(&cx.prog.params, fields)[i].ty;
+    held(cx, Holder::Field(f), t, Carrier::Handed(count(i)))
+}
+
+// The capability `c` gives a new owner its storage.
+fn backs(cx: &mut Cx, n: NodeId, c: &CapArg) with Alloc, Panic {
+    match row::source(cx, c) {
+        By::Token(m, _) => cx.row.carry.flow(m, n),
+        b => cx.row.carry.bring(n, Carrier::Backing(b)),
+    }
+}
+
+// Notes at `line` that the code runs what stands behind the owners `n` holds.
+fn enters(cx: &mut Cx, n: NodeId, r: Role, line: u32) with Alloc, Panic {
+    if n == NOTHING { return };
+    let t = cx.row.carry.type_of(n);
+    let held = carries(cx, t).held;
+    cx.row.note_on(Did::Enters(r, held), line, &[n])
+}
+
+// Local `l`, which nothing took, ends at `line`: an owner it holds is released (R-Owner clause 10).
+pub fn drops(cx: &mut Cx, l: LocalId, line: u32) with Alloc, Panic {
+    if !carries(cx, cx.local_of(l).ty).dropped { return };
+    if let Some(n) = cx.row.carry.find(Holder::Local(l)) { enters(cx, n, Role::Free, line) }
+}
+
+// `e`, of type `t`, was made of the values since `from`, and is there instead.
+pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: usize) with Alloc, Panic {
+    let line = line_of(cx, e);
+    let any = carries(cx, t).any();
+    let n = match bare(e) {
+        Expr::Call(c) => {
+            let f = cx.names.of(c.callee.as_bytes());
+            match cx.names.op(f) {
+                Some(o) => built(cx, o, c, t, from, line),
+                None => {
+                    // It may keep an owner it is given where another argument points.
+                    stored(cx, from);
+                    if any { called(cx, c, f, t, from) } else { NOTHING }
+                },
+            }
+        },
+        Expr::Perform(p) => if any {
+            let c = cx.names.of(p.cap.as_bytes());
+            let n = joined(cx, t, from);
+            performed(cx, c, n)
+        } else {
+            NOTHING
+        },
+        Expr::Assign(p, _) => {
+            let v = cx.row.carry.top();
+            if v != NOTHING && cx.row.carry.stack.len() > from {
+                let to = at(cx, p);
+                cx.row.carry.flow(v, to)
+            };
+            NOTHING
+        },
+        Expr::Destroy(d) => {
+            let x = cx.names.of(d.var.as_bytes());
+            if let Some(Bound::Local(l)) = cx.lookup(x) {
+                let t = cx.local_of(l).ty;
+                let k = carries(cx, t);
+                if k.owned || k.generic {
+                    let n = held(cx, Holder::Local(l), t, Carrier::Unseen);
+                    enters(cx, n, Role::Free, line)
+                }
+            };
+            NOTHING
+        },
+        _ if !any => NOTHING,
+        Expr::Var(_) | Expr::Field(_, _) | Expr::Deref(_, _) | Expr::ReflectField(_, _) => {
+            at(cx, e)
+        },
+        Expr::StructLit(_) | Expr::ArrayLit(_) | Expr::New(_) => joined(cx, t, from),
+        Expr::Borrow(_, _)
+        | Expr::Block(_)
+        | Expr::Shield(_)
+        | Expr::Unsafe(_)
+        | Expr::Within(_)
+        | Expr::With(_)
+        | Expr::WithCanon(_)
+        | Expr::Activate(_)
+        | Expr::OnAbort(_) => last(cx, t, from, 1),
+        Expr::If(_) => last(cx, t, from, 2),
+        Expr::Match(_, _, arms) => last(cx, t, from, arms.len()),
+        // The body's value, which no code here made.
+        Expr::Resume(_, _) => {
+            let n = cx.row.carry.fresh(t);
+            cx.row.carry.bring(n, Carrier::Handed(ANSWER));
+            n
+        },
+        _ => unseen(cx, t),
+    };
+    push(cx, from, n)
+}
+
+fn unseen(cx: &mut Cx, t: TyId) -> NodeId with Alloc, Panic {
+    let c = &mut cx.row.carry;
+    let n = c.fresh(t);
+    c.bring(n, Carrier::Unseen);
+    n
+}
+
+// A value of type `t` made of all since `from`.
+fn joined(cx: &mut Cx, t: TyId, from: usize) -> NodeId with Alloc, Panic {
+    let c = &mut cx.row.carry;
+    let n = c.fresh(t);
+    for i in from..c.stack.len() { c.flow(c.stack[i], n) };
+    n
+}
+
+// One of the last `k` since `from`.
+fn last(cx: &mut Cx, t: TyId, from: usize, k: usize) -> NodeId with Alloc, Panic {
+    let c = &mut cx.row.carry;
+    let len = c.stack.len();
+    if k == 1 { return if from < len { c.top() } else { NOTHING } };
+    let n = c.fresh(t);
+    let first = if from + k <= len { len - k } else { from };
+    for i in first..len { c.flow(c.stack[i], n) };
+    n
+}
+
+// What a call of `f`, which is no built-in, answers.
+fn called(cx: &mut Cx, c: &Call, f: Name, t: TyId, from: usize) -> NodeId with Alloc, Panic {
+    if let Some(Bound::Local(l)) = cx.lookup(f) {
+        let n = joined(cx, t, from);
+        if let Some(code) = cx.row.code_of(l) {
+            if let Some(v) = cx.row.carry.code(code, ANY) { cx.row.carry.flow(v, n) }
+        } else {
+            cx.row.carry.bring(n, Carrier::Unseen)
+        };
+        return n
+    };
+    let Some(Item::Fn(f)) = cx.item(f) else { return joined(cx, t, from) };
+    let f = cx.prog.fun(f);
+    // What one that declares its origins answers borrows no other argument.
+    let n = cx.row.carry.fresh(t);
+    let s = &mut cx.row.carry;
+    for i in from..s.stack.len() {
+        let bit = i - from;
+        let some = f.lends.whole != ALL.whole || f.lends.inner != 0;
+        let from_it = bit >= 64
+            || (f.lends.whole | f.lends.inner) >> (bit % 64).wrap::<u32>() & 1 == 1;
+        if !some || from_it { s.flow(s.stack[i], n) }
+    };
+    // An owner made in it, which its own type says it answers, has its storage by a capability it was
+    // given; one behind a type parameter was given to it.
+    if carries(cx, f.ret).owned { for a in &c.caps { backs(cx, n, a) } };
+    n
+}
+
+// Of the values since `from`, each owner may be put where an `&mut` among the others points.
+fn stored(cx: &mut Cx, from: usize) with Alloc, Panic {
+    let len = cx.row.carry.stack.len();
+    for i in from..len {
+        let to = cx.row.carry.stack[i];
+        if to == NOTHING { continue };
+        if !(cx.ty(cx.row.carry.type_of(to)) is Ty::Borrow(Mutability::Mut, _)) { continue };
+        for j in from..len {
+            let v = cx.row.carry.stack[j];
+            if i == j || v == NOTHING { continue };
+            let t = cx.row.carry.type_of(v);
+            if carries(cx, t).owned { cx.row.carry.flow(v, to) }
+        }
+    }
+}
+
+// `n`, the answer of an op of the capability `c`: its state may lend what it holds (R-HandOut).
+fn performed(cx: &mut Cx, c: Name, n: NodeId) -> NodeId with Alloc, Panic {
+    let Some(Bound::Cap(id)) = cx.lookup(c) else { return n };
+    match row::whose(cx, id) {
+        By::Installed(_, d, _) => {
+            if let Some(s) = cx.row.carry.find(Holder::State(d)) { cx.row.carry.flow(s, n) }
+        },
+        // One of a closure's own is what each call of it hands on.
+        By::Param(_) | By::Closure(_) | By::Other => cx.row.carry.bring(n, Carrier::Handed(ANY)),
+        _ => cx.row.carry.bring(n, Carrier::Unseen),
+    };
+    n
+}
+
+// What built-in `o` makes of the values since `from`, and what it runs behind an owner.
+fn built(cx: &mut Cx, o: Op, c: &Call, t: TyId, from: usize, line: u32) -> NodeId with
+    Alloc,
+    Panic,
+{
+    let v = if cx.row.carry.stack.len() > from { cx.row.carry.top() } else { NOTHING };
+    let first = cx.row.carry.stack[..].get(from).copied() ?? NOTHING;
+    match o {
+        Op::Arena | Op::Tracked | Op::Pool | Op::Tasks(Tasks::Slots) => {
+            let n = cx.row.carry.fresh(t);
+            for a in &c.caps { backs(cx, n, a) };
+            return n
+        },
+        Op::Raw(Raw::AllocRef | Raw::LeakRef) | Op::Gen(Generational::New) => {
+            if let Some(r) = c.args.first() {
+                let r = at(cx, r);
+                enters(cx, r, Role::Alloc, line);
+                cx.row.carry.flow(v, r)
+            }
+        },
+        Op::Gen(Generational::Free) => if let Some(r) = c.args.first() {
+            let r = at(cx, r);
+            enters(cx, r, Role::Free, line)
+        },
+        Op::Slot(Slot::New | Slot::Group) => if let Some(r) = c.args.first() {
+            let r = at(cx, r);
+            enters(cx, r, Role::Alloc, line)
+        },
+        Op::Slot(Slot::Drop) => if let Some(r) = c.args.first() {
+            let r = at(cx, r);
+            enters(cx, r, Role::Free, line)
+        },
+        Op::Tasks(Tasks::Task | Tasks::TaskIn) => {
+            let r = table(cx);
+            enters(cx, r, Role::Alloc, line)
+        },
+        Op::Replace | Op::Raw(Raw::PtrWrite) | Op::Gen(Generational::Set) => {
+            cx.row.carry.flow(v, first)
+        },
+        Op::Swap => {
+            cx.row.carry.flow(v, first);
+            cx.row.carry.flow(first, v)
+        },
+        _ => (),
+    };
+    if !carries(cx, t).any() { return NOTHING };
+    let n = joined(cx, t, from);
+    // A node read out of a pool has what the pool was given.
+    if o is Op::Raw(Raw::AllocRef | Raw::LeakRef) | Op::Gen(_) {
+        if let Some(r) = c.args.first() {
+            let r = at(cx, r);
+            cx.row.carry.flow(r, n)
+        }
+    };
+    n
+}
+
+// The one table of the handler whose clause the code is in.
+fn table(cx: &mut Cx) -> NodeId with Alloc, Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return NOTHING };
+    let fields = cx.prog.handler(h).fields;
+    for i in 0..fields.count() {
+        let p = rows(&cx.prog.params, fields)[i];
+        if cx.ty(p.ty) is Ty::Slots(_, _) { return field(cx, p.name) }
+    };
+    NOTHING
+}
+
+// The local that owner `r` of `r.alloc` or `r.free` is, as a source of storage: `free` runs nothing.
+pub fn token(cx: &mut Cx, r: &String, which: RegionCap) -> Option<NodeId> with Alloc, Panic {
+    if which is RegionCap::Free { return None };
+    let r = cx.names.of(r.as_bytes());
+    let Some(Bound::Local(l)) = cx.lookup(r) else { return None };
+    Some(held(cx, Holder::Local(l), cx.local_of(l).ty, Carrier::Unseen))
+}

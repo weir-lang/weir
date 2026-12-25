@@ -1,0 +1,240 @@
+// What each function writes through its parameters' `&mut`s (docs/core.md R-Footprint clause 2), found
+// from its body over the loans check::excl follows, in rounds: a function's calls write what those
+// they are of do.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
+use ast::{Mutability};
+use check::canon::{mentions};
+use check::cx::{Cx};
+use check::decl::{FnId, count};
+use check::entry::{ELEMENTS};
+use check::excl::{At};
+use check::into;
+use check::types::{Inst, ParamId, Ty, TyId, UNIT};
+use table::{rows};
+
+// A write through parameter `param`: of the place at `path` in what it points to or, where `behind`,
+// of what the `&mut`s held there lead to.
+pub struct Wrote {
+    pub param: u32,
+    pub path: Buf<At>,
+    pub behind: Bool,
+    // Whether of the elements there it is the one that an argument says (check::ranges).
+    pub one: Bool = false,
+}
+
+impl Wrote {
+    pub fn is_of(&self, param: u32, behind: Bool) -> Bool {
+        self.param == param && self.behind == behind
+    }
+}
+
+impl Clone for Wrote = DeriveClone;
+impl Eq for Wrote = DeriveEq;
+
+// What a function does through its parameters.
+pub struct Did {
+    pub writes: Buf<Wrote>,
+    // Those behind which it may change a shape that was there when it was called (clause 4).
+    pub shapes: Buf<u32>,
+    // Those of plain data, and what each may come to borrow of others: `.0` of `.1` (R-Store clause 4).
+    pub plain: Buf<u32>,
+    pub gains: Buf<(u32, u32)>,
+    // Those behind which it may leave a borrow of the state of a capability it is given: `.0` of `.1`.
+    pub puts: Buf<(u32, u32)>,
+}
+
+impl Clone for Did = DeriveClone;
+
+pub struct Feet {
+    by: HashMap<u32, Did>,
+    // What the entries of std's say.
+    read: HashMap<u32, Buf<Wrote>>,
+}
+
+impl Feet {
+    pub fn new() -> Feet with Alloc {
+        Feet { by: HashMap::new(), read: HashMap::new() }
+    }
+
+    // What `f` writes, where its body was gone over.
+    pub fn of(&self, f: FnId) -> Option<&{self} Buf<Wrote>> {
+        Some(&self.by.get(&f.0)?.writes)
+    }
+
+    pub fn did(&self, f: FnId) -> Option<&{self} Did> {
+        self.by.get(&f.0)
+    }
+
+    // What the entry of `f` says, once `reads` had it.
+    pub fn published(&self, f: FnId) -> Option<&{self} Buf<Wrote>> {
+        self.read.get(&f.0)
+    }
+
+    // `f` does `d`; whether that is not what was known, or what it declares.
+    pub fn learns(&mut self, f: FnId, d: Did) -> Bool with Alloc {
+        let more = match self.by.get(&f.0) {
+            Some(was) => {
+                was.writes.len() != d.writes.len()
+                    || was.shapes.len() != d.shapes.len()
+                    || was.gains.len() != d.gains.len()
+                    || d.gains.iter().any(|g| !was.gains.contains(g))
+                    || d.puts.iter().any(|g| !was.puts.contains(g))
+                    || d.writes.iter().any(|w| !was.writes.contains(w))
+                    || d.shapes.iter().any(|p| !was.shapes.contains(p))
+            },
+            None => true,
+        };
+        self.by.insert(f.0, d);
+        more
+    }
+}
+
+// Type `t` of the signature of `f` as its code knows it: a value of a type parameter that no other code sees
+// is only moved about, or copied, which writes through nothing that it holds. Others see one that a
+// capability's effect names, or code it is handed, and one with handlers of its own (R-Store clause 5,
+// R-Footprint clause 10).
+pub fn seen_as(cx: &mut Cx, f: FnId, t: TyId) -> TyId with Alloc, Panic {
+    if !cx.types.has_params(t) { return t };
+    let blind = blind(cx, f);
+    at_copy(cx, t, &blind)
+}
+
+// The type parameters of `f` whose values its code alone sees.
+fn blind(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
+    let f = cx.prog.fun(f);
+    let named: Buf<TyId> = Buf::new();
+    for c in rows(&cx.prog.caps, f.caps) {
+        if let Some(c) = c.ty { named.extend_from_slice(cx.types.tys(c.args)) }
+    };
+    for k in 0..f.params.count() {
+        let t = rows(&cx.prog.params, f.params)[k].ty;
+        if cx.types.has_params(t) && into::holds_code(cx, t) { named.push(t) }
+    };
+    let named = cx.types.list(&named);
+    let out: Buf<ParamId> = Buf::new();
+    let of: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(f.tparams, &mut of);
+    for &p in &of {
+        let q = cx.prog.tparam(p);
+        if q.canon.len == 0 && q.reflect.is_none() && !mentions(cx, named, p) { out.push(p) }
+    };
+    out
+}
+
+// `t` with the parameters `ps` standing for a type whose values are copied, and may hold borrows.
+fn at_copy(cx: &mut Cx, t: TyId, ps: &Buf<ParamId>) -> TyId with Alloc, Panic {
+    let i = Inst::new();
+    let one = cx.types.borrow(Mutability::Shared, UNIT);
+    for &p in ps { i.types.push((p, one)) };
+    cx.types.at(t, &i)
+}
+
+// Whether a callee `f` that writes nothing through its parameter `i`, a type parameter's value, may give it
+// where the caller has it after: its answer or what another parameter leads to holds one, or code does
+// (R-Footprint clause 10).
+fn hands_back(cx: &mut Cx, f: FnId, i: usize, n: ParamId) -> Bool with Alloc, Panic {
+    let f = cx.prog.fun(f);
+    let ret = cx.types.list(&[f.ret]);
+    if mentions(cx, ret, n) || into::holds_code(cx, f.ret) { return true };
+    let all: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(f.tparams, &mut all);
+    let others = Buf::from_slice(&all);
+    others.retain(|p| *p != n);
+    for k in 0..f.params.count() {
+        if k == i { continue };
+        let t = rows(&cx.prog.params, f.params)[k].ty;
+        let one = cx.types.list(&[t]);
+        if !mentions(cx, one, n) { continue };
+        // What one passed by value holds ends in the callee, or leaves in its answer.
+        let past = cx.ty(t) is Ty::Borrow(_, _) | Ty::Ref(_, _) | Ty::Gen(_, _) | Ty::Rc(_, _, _);
+        let u = at_copy(cx, t, if past { &others } else { &all });
+        if cx.has_mut(u) { return true }
+    };
+    false
+}
+
+// Whether any storage may be written through what `f` is handed as its parameter `i`, a type parameter's
+// value, whatever its body writes.
+pub fn is_written(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
+    let ps = cx.prog.fun(f).params;
+    let t = rows(&cx.prog.params, ps).get(i).map(|p| p.ty) ?? return false;
+    let Ty::Param(n) = cx.ty(t) else { return false };
+    // Of a signature that is wrong nothing is known.
+    if rows(&cx.prog.params, ps).iter().any(|p| cx.types.has_error(p.ty)) { return true };
+    let u = seen_as(cx, f, t);
+    cx.has_mut(u) || hands_back(cx, f, i, n)
+}
+
+// Whether what argument `to` of a call of `f` points to may come to borrow what argument `from` hands: where
+// the body was gone over, as it leaves that.
+pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, Panic {
+    let of = cx.prog.fun(f);
+    if of.entry.is_some() || of.foreign.is_some() || of.params.count() <= to { return true };
+    if let Some(d) = cx.feet.did(f) {
+        let (to, from) = (count(to), count(from));
+        return !d.plain.contains(&to) || d.gains.contains(&(to, from))
+    };
+    let t = rows(&cx.prog.params, of.params)[to].ty;
+    !into::is_plain(cx, t)
+}
+
+// What `f` assigns by its text alone: all that is said of a body too long to be gone over.
+pub fn assigned(cx: &Cx, f: FnId) -> Did with Alloc, Panic {
+    let out = Did {
+        writes: Buf::new(),
+        shapes: Buf::new(),
+        plain: Buf::new(),
+        gains: Buf::new(),
+        puts: Buf::new(),
+    };
+    for w in rows(&cx.prog.writes, cx.prog.fun(f).writes) {
+        let path: Buf<At> = Buf::new();
+        if let Some(f) = w.field { path.push(At::Field(f)) };
+        out.writes.push(Wrote { param: w.param, path, behind: false });
+        out.writes.push(Wrote { param: w.param, path: Buf::new(), behind: true });
+        if !out.shapes.contains(&w.param) { out.shapes.push(w.param) }
+    };
+    out
+}
+
+// Reads what the entry of `f` says that it writes, if it has one.
+pub fn reads(cx: &mut Cx, f: FnId) with Alloc, Panic {
+    if cx.feet.read.contains_key(&f.0) { return };
+    let out: Buf<Wrote> = Buf::new();
+    let ps = cx.prog.fun(f).params;
+    let lines = Buf::from_slice(cx.prog.lines(f));
+    for l in lines.lines() {
+        let l = l.strip_prefix(b"writes through ") ?? continue;
+        let (p, what) = l.split_once_str(b": ") ?? continue;
+        let p: &[u8] = if p == b"self" { b"__self" } else { p };
+        let i = rows(&cx.prog.params, ps).iter().position(
+            |x| cx.names.text(x.name) == p,
+        ) ?? continue;
+        let param = count(i);
+        let what = what.strip_suffix(b" and its shape") ?? what;
+        let Some(paths) = what.strip_prefix(b"{") else {
+            for behind in [false, true] { out.push(Wrote { param, path: Buf::new(), behind }) };
+            continue
+        };
+        let whole = false;
+        for p in (paths.strip_suffix(b"}") ?? paths).split_str(b", ") {
+            let (path, one): (Buf<At>, Bool) = (Buf::new(), false);
+            for s in p.split_str(b".") {
+                if s.starts_with(b"[") {
+                    path.push(At::Elements);
+                    one = s != ELEMENTS;
+                    break
+                };
+                path.push(At::Field(cx.names.of(s)))
+            };
+            // What a field that is written holds may be written through, too.
+            whole |= path.len() == 1 && path[0] is At::Field(_);
+            out.push(Wrote { param, path, behind: false, one })
+        };
+        if whole { out.push(Wrote { param, path: Buf::new(), behind: true }) }
+    };
+    cx.feet.read.insert(f.0, out);
+}

@@ -1,0 +1,334 @@
+// What a message says of code that leaves its limit, and of what is supplied to it from outside that
+// limit (docs/core.md R-Residual, R-Envelope clause 12, R-BoundSupply). check::limit and check::extent
+// find what does; each keeps by number what the words here spell.
+use std::string::{String};
+use ast::{Edges};
+use check::cx::{Cx};
+use check::decl::{Admits, CapParam, Fn, FnId};
+use check::limits::{admits_all};
+use check::numbers::{DeriveRenumber, Renumber};
+use check::report::{Told, told};
+use check::row::{Atom, By, Follow, Unit_};
+use check::say_cap;
+use check::say_cap::{Row, cap, ground_name, key, limit, row};
+use check::show;
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use check::types::{EffectId, ParamId, Ty, TyId};
+use elab::name::{Name};
+use print_ty::{edges};
+use table::{rows};
+
+// The code that a limit holds.
+pub enum Site: forget copy {
+    // A function's own body.
+    Body(FnId),
+    // The `within` block at this place.
+    Block(u32),
+    // A call of a function that has a limit.
+    Called(FnId),
+    // A closure given to such a function, for this parameter.
+    Under(FnId, Name),
+    // One given for a parameter whose type has one, of a function or of op `.2` of `.1`.
+    Given(FnId, Name),
+    GivenTo(Name, By, Name),
+    // One bound to a local by such a type, and a call of the local, whose literal is known or not.
+    Bound(Name),
+    Into(Name, Bool),
+}
+
+impl Renumber for Site = DeriveRenumber;
+
+// What supplies it with something outside.
+pub enum Miss: forget copy {
+    // A capability it uses, one it runs as an owner's backing, and an owner's that it was handed.
+    Uses(By),
+    Backs(By),
+    Unseen,
+    // Values of a type that names a type parameter of the unit, which it ends.
+    Ends(TyId),
+    // What a call gives for a capability parameter, and what its state brings.
+    Param(u32, By),
+    Brings(u32),
+    // What a value argument carries, seen or not.
+    Arg(u32, By),
+    ArgBrings(u32),
+    // A type argument whose values the callee ends, and whether the glue does it by itself.
+    Glue(ParamId, TyId, Bool),
+}
+
+impl Eq for Miss = DeriveEq;
+
+fn function(cx: &Cx, f: FnId) -> String with Alloc, Panic {
+    show::text(cx, cx.prog.fun(f).name)
+}
+
+// What the message starts with: which code, and by which limit.
+fn head(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits) -> String with Alloc, Panic {
+    let a = limit(cx, l);
+    match s {
+        Body(g) | Called(g) => String::from_fmt(f"`{function(cx, g)}` runs within `{a}`"),
+        Block(_) => String::from_fmt(f"this block runs within `{a}`"),
+        Under(g, p) => String::from_fmt(
+            f"`{function(cx, g)}` runs within `{a}`, so the callback passed for `{show::text(cx, p)}` does too",
+        ),
+        _ => String::from_fmt(f"{who(cx, f, u, s)} has envelope `{a}`"),
+    }
+}
+
+// The closure that meets a type's limit.
+pub fn who(cx: &Cx, f: &Follow, u: usize, s: Site) -> String with Alloc, Panic {
+    match s {
+        Given(_, p) => String::from_fmt(f"the callback passed for `{show::text(cx, p)}`"),
+        GivenTo(p, b, op) => String::from_fmt(
+            f"the callback passed for `{show::text(cx, p)}` of `{cap(cx, f, u, b)}.{show::text(cx, op)}`",
+        ),
+        Bound(x) => String::from_fmt(f"the closure bound to `{show::text(cx, x)}`"),
+        Into(x, _) => String::from_fmt(f"`{show::text(cx, x)}`"),
+        Body(_) | Block(_) | Called(_) | Under(_, _) => String::from_str("the callback"),
+    }
+}
+
+// With where the limit is written, for one the reader does not see at the place.
+fn noted(t: Told, cx: &Cx, s: Site, l: Admits) -> Told with Alloc, Panic {
+    let a = limit(cx, l);
+    match s {
+        Block(at) => t.note(at, f"the block runs within `{a}` here"),
+        Body(g) => t.note(cx.prog.fun(g).limit_at, f"`{function(cx, g)}` runs within `{a}` here"),
+        _ => t,
+    }
+}
+
+// `f` takes `c`, a capability of an effect that its limit excludes.
+pub fn declares(cx: &Cx, f: Fn, c: CapParam, e: EffectId, l: Admits) -> Told with Alloc, Panic {
+    let (g, a) = (show::text(cx, f.name), limit(cx, l));
+    told(
+        f"`{g}` declares `{show::text(cx, c.name)}: {show::effect(cx, e)}`, which `{a}` excludes",
+    ).note(f.limit_at, f"`{g}` runs within `{a}` here")
+}
+
+// The same of a callback's type.
+pub fn typed(cx: &Cx, n: Name, e: EffectId, l: Admits) -> Told with Alloc, Panic {
+    told(
+        f"this callback type declares `{show::text(cx, n)}: {show::effect(cx, e)}`, which its envelope `{limit(cx, l)}` excludes",
+    )
+}
+
+pub fn atom(cx: &Cx, m: Atom) -> String with Alloc, Panic {
+    match m {
+        Ground(g) => String::from_str(ground_name(g)),
+        Effect(e) => show::effect(cx, e),
+    }
+}
+
+// The code at `s` does `m`, which its limit excludes.
+pub fn does(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits, m: Atom) -> Told with Alloc, Panic {
+    let (a, m) = (limit(cx, l), atom(cx, m));
+    let t = match s {
+        Body(g) => told(
+            f"the residual row of `{function(cx, g)}` contains `{m}`, which `{a}` excludes",
+        ),
+        Block(_) => told(f"the residual row of this block contains `{m}`, which `{a}` excludes"),
+        _ => {
+            told(
+                f"{head(cx, f, u, s, l)}, but its residual row contains `{m}`, which `{a}` excludes",
+            )
+        },
+    };
+    noted(t, cx, s, l)
+}
+
+// It takes the edges `es`, not all of which its limit admits.
+pub fn takes(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits, es: Edges) -> Told with
+    Alloc,
+    Panic,
+{
+    let a = limit(cx, l);
+    let only = edges(Edges { a: l.aborts, s: l.suspends });
+    let of = edges(es);
+    let t = match s {
+        Body(g) => told(
+            f"the body of `{function(cx, g)}` takes edges {of}, but `{a}` admits only edges {only}",
+        ),
+        Block(_) => told(f"this block takes edges {of}, but `{a}` admits only edges {only}"),
+        _ => {
+            let extra = edges(Edges { a: es.a && !l.aborts, s: es.s && !l.suspends });
+            told(f"{head(cx, f, u, s, l)}, but it takes edges {extra}, which `{a}` excludes")
+        },
+    };
+    noted(t, cx, s, l)
+}
+
+// It runs the unit's callback parameter `g`, which nothing holds to the limit.
+pub fn calls(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits, g: u32) -> Told with Alloc, Panic {
+    let a = limit(cx, l);
+    told(
+        f"{head(cx, f, u, s, l)}, but it runs callback parameter `{say_cap::param(cx, f, u, g)}`, whose envelope is not within `{a}`, so nothing here holds its caller's closure within `{a}`: write `within {a}` on its `fn` type, or on this function",
+    )
+}
+
+// What `m` supplies to the code at `s` is outside its limit.
+pub fn supplied(cx: &mut Cx, f: &Follow, u: usize, s: Site, l: Admits, m: Miss) -> Told with
+    Alloc,
+    Panic,
+{
+    let a = limit(cx, l);
+    let start = match (s, m) {
+        // What a call gives is told of as a function's that has the limit.
+        (Into(_, _), Param(_, _) | Brings(_) | Arg(_, _) | ArgBrings(_)) => {
+            String::from_fmt(f"{who(cx, f, u, s)} runs within `{a}`")
+        },
+        _ => head(cx, f, u, s, l),
+    };
+    let handed = "the backing of an owner this code was handed, which it does not see and nothing here holds within";
+    let is_block = s is Site::Block(_);
+    let t = match m {
+        Uses(b) => {
+            let bad = row(cx, f, u, b, false).outside(cx, l);
+            let c = cap(cx, f, u, b);
+            told(
+                f"{start}, but the `{key(cx, f, u, b)}` capability `{c}` it uses has clause row {{{bad}}}, not within `{a}`",
+            )
+        },
+        Backs(b) => {
+            let bad = row(cx, f, u, b, true).outside(cx, l);
+            let (k, c) = (key(cx, f, u, b), cap(cx, f, u, b));
+            if is_block {
+                told(
+                    f"{start}, but the `{k}` capability `{c}` it runs as an owner's backing has clause row {{{bad}}}, not within `{a}`",
+                )
+            } else if s is Site::Into(_, _) {
+                told(
+                    f"{start}, but its call here runs the `{k}` capability `{c}` of what its arguments carry, whose clause row {{{bad}}} is not within `{a}`",
+                )
+            } else {
+                carries(cx, f, u, b, l, f"{start}, but it")
+            }
+        },
+        Unseen => if s is Site::Into(_, _) {
+            told(
+                f"{start}, but its call here runs {handed} `{a}`: write `within {a}` on this function",
+            )
+        } else {
+            told(f"{start}, but it runs {handed} `{a}`: write `within {a}` on this function")
+        },
+        Ends(t) => told(
+            f"{start}, but it destroys values of `{parameter(cx, t)}`, whose drop glue the code instantiating this one charges, which nothing here holds within `{a}`: write `within {a}` on this function",
+        ),
+        Param(i, b) => {
+            let r = row(cx, f, u, b, false);
+            told(
+                f"{start}, but the `{key(cx, f, u, b)}` capability supplied for `{taken(cx, f, u, s, i, b)}` has clause row {{{r.text(cx)}}}; {{{r.outside(cx, l)}}} is not within `{a}`",
+            )
+        },
+        Brings(i) => {
+            let p = taken(cx, f, u, s, i, By::Other);
+            brings(f"{start}, but the capability supplied for `{p}`", &a)
+        },
+        Arg(i, b) => carries(cx, f, u, b, l, f"{start}, but argument {i + 1}"),
+        ArgBrings(i) => brings(f"{start}, but argument {i + 1}", &a),
+        Glue(p, t, itself) => {
+            let p = show::text(cx, cx.prog.tparam(p).name);
+            if itself {
+                let does = Row::new();
+                say_cap::glue(cx, f, t, &mut does);
+                told(
+                    f"{start}, but it destroys values of `{p}`, here `{show::ty(cx, t)}`, whose drop glue does {{{does.outside(cx, l)}}} with no capability, not within `{a}`",
+                )
+            } else {
+                told(
+                    f"{start}, but it destroys values of `{p}`, here of `{parameter(cx, t)}`, whose drop glue the code instantiating this one charges, which nothing here holds within `{a}`: write `within {a}` on this function",
+                )
+            }
+        },
+    };
+    noted(t, cx, s, l)
+}
+
+fn brings<T: std::string::Display>(start: &T, a: &String) -> Told with Alloc {
+    told(
+        f"{start} brings an owner whose backing this code does not see, which nothing here holds within `{a}`: write `within {a}` on this function",
+    )
+}
+
+// A value carries `b`, whose own effect the code is not charged for.
+fn carries<T: std::string::Display>(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    b: By,
+    l: Admits,
+    start: &T,
+) -> Told with Alloc, Panic {
+    let bad = row(cx, f, u, b, true).outside(cx, l);
+    let own = f.effect_by(cx, u, b).is_some_and(|e| !admits_all(cx, l, e));
+    let (which, verb) = if own {
+        ("which it runs as an owner's backing, charging nothing for it here: its atom and clause row", "are")
+    } else {
+        ("whose clause row", "is")
+    };
+    told(
+        f"{start} carries the `{key(cx, f, u, b)}` capability, {which} {{{bad}}} {verb} not within `{limit(cx, l)}`",
+    )
+}
+
+// The name of the capability parameter that `s` declares as its `i`th, given `b`.
+fn taken(cx: &Cx, f: &Follow, u: usize, s: Site, i: u32, b: By) -> String with Alloc, Panic {
+    if let Site::Called(g) = s {
+        if let Some(c) = rows(&cx.prog.caps, cx.prog.fun(g).caps).get(usize::from(i)) {
+            return show::text(cx, c.name)
+        }
+    };
+    if let (Site::Into(x, _), Unit_::Fn(g)) = (s, f.units[u].is) {
+        let ps = rows(&cx.prog.params, cx.prog.fun(g).params);
+        if let Some(p) = ps.iter().find(|p| p.name == x) {
+            if let Some(&n) = rows(&cx.prog.names, p.takes).get(usize::from(i)) {
+                return show::text(cx, n)
+            }
+        }
+    };
+    key(cx, f, u, b)
+}
+
+// The first type parameter that `t` names.
+fn parameter(cx: &Cx, t: TyId) -> String with Alloc, Panic {
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if let Ty::Param(_) = cx.ty(t) { return show::ty(cx, t) };
+        cx.types.inside(t, &mut left)
+    };
+    show::ty(cx, t)
+}
+
+// A call of `g` gives `b` for its parameter `i`, whose bound holds it to `row`.
+pub fn narrower(cx: &mut Cx, f: &Follow, u: usize, g: FnId, i: u32, b: By, l: Admits) -> Told with
+    Alloc,
+    Panic,
+{
+    let own = cx.prog.fun(g).limit ?? l;
+    let r = row(cx, f, u, b, false);
+    // What it admits within the callee's own limit.
+    let most = if own.only && !l.only {
+        say_cap::admitted_in(cx, own, l)
+    } else {
+        say_cap::admitted(cx, l)
+    };
+    told(
+        f"`{function(cx, g)}` runs within `{limit(cx, own)}`, and its parameter `{taken(cx, f, u, Site::Called(g), i, b)}` within row {{{most.text(cx)}}}, but the `{key(cx, f, u, b)}` capability supplied for it has clause row {{{r.text(cx)}}}; {{{r.outside(cx, l)}}} is not within that row",
+    )
+}
+
+// The root gives capability parameter `i` of `g` what is outside the limit of `g`.
+pub fn rooted(cx: &mut Cx, f: &Follow, u: usize, g: FnId, i: u32, l: Admits) -> Told with
+    Alloc,
+    Panic,
+{
+    let r = row(cx, f, u, By::Param(i), false);
+    let b = By::Param(i);
+    let a = limit(cx, l);
+    let t = told(
+        f"the root supplies `{function(cx, g)}`'s `{key(cx, f, u, b)}` capability `{cap(cx, f, u, b)}` with clause row {{{r.text(cx)}}}; {{{r.outside(cx, l)}}} is not within `{a}`",
+    );
+    noted(t, cx, Site::Body(g), l)
+}

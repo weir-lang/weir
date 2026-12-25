@@ -1,0 +1,87 @@
+// What a message says of a frame that no layout holds and that comes from nowhere, or from an allocator
+// that may refuse it (docs/core.md R-FrameAlloc).
+use std::string::{String};
+use ast::{Kind};
+use check::cx::{Cx};
+use check::decl::{FnId, HandlerId};
+use check::quote::{Part, quote};
+use check::report::{Cure, Told, told};
+use check::row::{Act, By, Did, Follow};
+use check::say_cap::{key};
+use check::say_token::{unportable};
+use check::show;
+use elab::name::{Name};
+use print_ty::{kind_name};
+
+// An exclusive clause waits, by act `a`, on what its handler was given.
+pub fn forwards(cx: &Cx, a: Act) -> Told with Alloc, Panic {
+    let what = if let Did::Leaves(h, _) | Did::Install(h, _, _) = a.did {
+        String::from_fmt(f"the `finally` of `{show::text(cx, cx.prog.handler(h).name)}`")
+    } else {
+        String::from_fmt(f"`{quote(Part::Edge, a.line)}`")
+    };
+    told(
+        f"{what} takes an S edge from an outer capability while this exclusive clause holds its state",
+    )
+}
+
+// Whose frame it is.
+pub enum Whose: forget copy {
+    Callee(FnId),
+    // The runs of its clauses that come above one of them.
+    Nested(HandlerId),
+    Task,
+    Boxed,
+}
+
+pub fn refuses(cx: &Cx, f: &Follow, u: usize, b: By, k: Kind, whose: Whose) -> Told with
+    Alloc,
+    Panic,
+{
+    let rest = "a frame's `alloc` is `tail`";
+    let (e, k) = (key(cx, f, u, b), kind_name(k));
+    match whose {
+        Callee(g) => {
+            let g = show::text(cx, cx.prog.fun(g).name);
+            told(f"`{g}`'s frame is a chunk taken from `{e}`, whose `alloc` is `{k}`: {rest}")
+        },
+        Nested(h) => {
+            let h = show::text(cx, cx.prog.handler(h).name);
+            told(
+                f"a nested clause frame of `{h}` is a chunk taken from `{e}`, whose `alloc` is `{k}`: {rest}",
+            )
+        },
+        Task => told(f"a task's frame is a chunk taken from `{e}`, whose `alloc` is `{k}`: {rest}"),
+        Boxed => told(
+            f"a boxed closure's frame is a chunk taken from `{e}`, whose `alloc` is `{k}`: {rest}",
+        ),
+    }
+}
+
+pub fn recurs(cx: &Cx, g: FnId) -> Told with Alloc, Panic {
+    let g = show::text(cx, cx.prog.fun(g).name);
+    told(
+        f"this call may suspend, and `{g}` is on a call-graph cycle with its caller: its frame is allocated per call, so `{g}` takes an `Alloc` capability parameter for it",
+    )
+}
+
+pub fn backs(cx: &mut Cx, f: &Follow, u: usize, b: By) -> Told with Alloc, Panic {
+    told(
+        f"a `Slots` table allocates its tasks' frames through `{key(cx, f, u, b)}`, {unportable(cx, f, u, b, true)}, in clauses that may run on any thread",
+    )
+}
+
+pub fn boxed(cx: &Cx, callee: Name) -> Told with Alloc, Panic {
+    told(
+        f"this call of `{show::text(cx, callee)}` may suspend, and a boxed closure's frame is not static: its type takes an `Alloc` capability parameter, from which each call's frame comes",
+    )
+}
+
+pub fn nests(cx: &Cx, h: HandlerId, at: u32) -> Told with Alloc, Panic {
+    let h = show::text(cx, cx.prog.handler(h).name);
+    told(
+        f"this body's cleanup may suspend on `{h}` while a clause's `cancel` unwinds it, nesting a second clause frame: `{h}` takes an `Alloc` capability for it",
+    ).note(at, "this `cancel` keeps the clause's frame live across the unwinding").noted(
+        "the code waiting on this operation is unwound here, while the clause's frame stays live",
+    ).cure(Cure::Backs)
+}

@@ -2,30 +2,39 @@
 // signature cannot say of it (docs/core.md R-Convert, R-Array, W-Type clause 22, R-AtomicOrd clause
 // 1). Raw memory, vectors, region owners and suspended code are in modules of their own.
 use std::buf::{Buf};
+use std::string::{Display, String};
 use ast::{Call, CapArg, Expr, Lane, Mutability};
-use builtin::{Array, Cell, Convert, Op, Tasks};
-use check::cx::{Cx};
-use check::decl::{Item};
+use builtin::{Array, Cell, Convert, Generational, Op, Tasks, is_loud};
+use check::cx::{Awaited, Cx, faulty};
+use check::cx;
+use check::decl::{Item, count};
 use check::expr::{Handed, bare, expect_at, expr, expr_to, line_of};
-use check::fix::{Given, given};
+use check::fix::{Given, given, place_of};
 use check::formed::{MOST_ELEMENTS, formed};
+use check::droprow;
 use check::edge;
 use check::gets::{note_read};
 use check::lanes;
+use check::origin;
 use check::owner;
 use check::place::{copied_out, is_place, lent, operand, panics, place};
 use check::prove;
 use check::raw;
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, Told, told};
+use check::literal::{giver};
+use check::show;
+use check::show::{Whom};
 use check::row;
 use check::same::{as_long};
 use check::sig::{Class, Sig, Takes, Targs, Term, sig};
-use check::written::{written};
+use check::written::{targ};
 use check::suspend;
+use check::types;
 use check::types::{BOOL, BYTES, BYTES_MUT, ERROR, INT, Len, NEVER, Region, Ty, TyId, U32, U64};
 use check::types::{UNIT, USIZE};
 use elab::name;
 use elab::name::{Name};
+use place::{either};
 use refuse::{Refuse};
 use table::{List};
 use token::{FloatTy, IntTy};
@@ -40,27 +49,85 @@ pub fn call(cx: &mut Cx, o: Op, c: &Call, want: Option<TyId>) -> TyId with
     let s = sig(o);
     let least = s.params.len();
     let fits = least <= c.args.len() <= least + s.optional;
-    if !fits { wrong(Rule::Arity, cx.at) };
+    let n = &c.callee;
+    if !fits {
+        tells(
+            Rule::Arity,
+            cx.at,
+            || if s.optional == 0 {
+                told(f"`{n}` takes {least} arguments")
+            } else {
+                told(f"`{n}` takes {least} or {least + s.optional} arguments")
+            },
+        )
+    };
     let typed = match s.targs {
         Exactly(n) => c.targs.len() == n,
         AtMostOne => c.targs.len() <= 1,
     };
-    if !typed { wrong(Rule::TypeArity, cx.at) };
-    if s.caps is Takes::None && !c.caps.is_empty() { wrong(Rule::Arity, cx.at) };
+    if !typed {
+        tells(
+            Rule::TypeArity,
+            cx.at,
+            || match s.targs {
+                Exactly(k) => told(f"`{n}` takes {k} type argument(s), {c.targs.len()} given"),
+                AtMostOne => told(f"`{n}` takes at most 1 type argument, {c.targs.len()} given"),
+            },
+        )
+    };
+    if s.caps is Takes::None && !c.caps.is_empty() {
+        tells(Rule::Arity, cx.at, || told(f"`{n}` takes no capabilities"))
+    };
     if !fits && least != 0 {
         return if o is Op::Tasks(Tasks::Push | Tasks::DropEmpty) { UNIT } else { ERROR }
     };
     let t = judged(cx, o, s, c, want);
+    prove::hands_built(cx, &c.args);
+    prove::enters(cx, &c.caps);
+    if is_loud(o) { prove::hidden(cx) };
     if c.caps.is_empty() && t != ERROR { prove::indexed(cx, o, &c.args, t) };
     let act = cx.row.next_act();
-    for x in &c.caps { row::uses(cx, x) };
+    for x in &c.caps {
+        row::uses(cx, x);
+        if let CapArg::Name(n, _) = x {
+            let n = cx.names.of(n.as_bytes());
+            if let Some(cx::Bound::Cap(k)) = cx.lookup(n) { origin::cap(cx, k) }
+        }
+    };
+    if o is Op::Arena | Op::Tracked | Op::Pool { for x in &c.caps { row::owns(cx, x) } };
+    // What waits for storage, or for a handle to be found live, an abort ends.
+    let waits = match (o, cx.ty(t)) {
+        (Op::Gen(Generational::Set), _) => Some(t),
+        (_, Ty::Rc(_, _, u)) => Some(u),
+        _ => None,
+    };
+    let held = false;
+    if let (Some(u), false) = (waits, c.caps.is_empty()) { row::stores(cx, u) };
+    if let (Some(u), Some(x)) = (waits, c.caps.first()) {
+        // The one a `gen_set` stores is its second argument.
+        let (what, at) = match c.args.last() {
+            Some(e) if o is Op::Gen(_) => {
+                let f = cx.names.of(b"gen_set");
+                (Awaited::Argument(1, Whom::Item(f)), line_of(cx, e))
+            },
+            _ => (Awaited::Stored(giver(cx, x)), cx.at),
+        };
+        held = droprow::strands(cx, x, u, what);
+        if held { cx.waits(u, what, at) }
+    };
     edge::follows(cx, act, &[]);
+    if held {
+        cx.here.body.pending.pop();
+    };
     // What answers an `&mut` lends its operand's place (W-Type clause 20).
     if cx.has_mut(t) {
         for a in &c.args {
             if let Expr::Borrow(Mutability::Mut, p) = bare(a) {
                 let at = replace(&mut cx.at, line_of(cx, a));
+                // The operand took the loan already.
+                let from = origin::mark(cx);
                 lent(cx, Mutability::Mut, p);
+                origin::undoes(cx, from);
                 cx.at = at
             }
         }
@@ -87,14 +154,23 @@ fn judged(cx: &mut Cx, o: Op, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
         Tasks(t) => suspend::tasks(cx, t, s, c),
         Sys(k) => suspend::sys(cx, k, s, c),
         // It is written as an operand of what runs it (R-Device clause 9).
-        Device(_) => cx.wrong(Rule::Device),
+        Device(_) => faulty(
+            Rule::Device,
+            cx.at,
+            || told(
+                "a device op is written only as `slot_submit`'s last operand or `sys_run`'s, `sys_try`'s or `sys_run_in`'s operand",
+            ),
+        ),
         Replace | Swap => exchange(cx, o, c),
         Unbox => unbox(cx, c),
         Fence(_) => {
-            if ordering(cx, &c.args[0]) is Some(Relaxed) { misordered(cx, &c.args[0]) };
+            if ordering(cx, &c.args[0]) is Some(Relaxed) {
+                let line = line_of(cx, &c.args[0]);
+                misordered(line, &c.callee, Relaxed, "`Acquire`, `Release`, `AcqRel`, `SeqCst`")
+            };
             UNIT
         },
-        Prefetch(_) => prefetch(cx, &c.args[0]),
+        Prefetch(_) => prefetch(cx, c),
         Arith(a) => {
             if !supplied(cx, s.caps, c) { return ERROR };
             let t = typed(cx, s, c, want);
@@ -138,6 +214,8 @@ pub fn typed(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> Typed with
     let wanted = wanted(cx, s, want);
     let got: Buf<TyId> = Buf::new();
     let refused = false;
+    let pending = cx.here.body.pending.len();
+    let callee = cx.names.of(c.callee.as_bytes());
     for a in &c.args, i in 0.. {
         let p = s.params.get(i).copied() ?? Term::Is(Ty::Fixed(IntTy::Usize));
         let hint = match (p, t) {
@@ -155,6 +233,10 @@ pub fn typed(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> Typed with
             operand(cx, a, hint)
         };
         got.push(u);
+        // It is held while the others are evaluated.
+        if !(s.t is Class::Table) {
+            cx.waits(u, Awaited::Argument(count(i), Whom::Item(callee)), line_of(cx, a))
+        };
         if refused { continue };
         let line = line_of(cx, a);
         match (p, t) {
@@ -165,11 +247,14 @@ pub fn typed(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> Typed with
                 t = Some(u)
             } else {
                 refused = true;
-                if !cx.types.has_error(u) { wrong(Rule::Type, line) }
+                if !cx.types.has_error(u) {
+                    tells(Rule::Type, line, || misfit(cx, s, &c.callee, u).until(cx.at))
+                }
             },
             (_, _) => compare(cx, p, t ?? ERROR, u, line),
         }
     };
+    cx.here.body.pending.truncate(pending);
     let t = if refused { ERROR } else { t ?? ERROR };
     // `gen_get` and `gen_set` read the node.
     if s.t is Class::Handle { note_read(cx, t) };
@@ -185,9 +270,50 @@ fn is_closed(p: Term) -> Bool {
 // The type argument that is `T`, where `s` takes one: reported where `T` may not be it.
 fn type_arg(cx: &mut Cx, s: Sig, c: &Call) -> Option<TyId> with Alloc, Panic, Report {
     if c.targs.len() != 1 { return if s.targs is Targs::Exactly(1) { Some(ERROR) } else { None } };
-    let t = written(cx, &c.targs[0]);
+    let t = targ(cx, c, 0);
     if t == ERROR || is_one(cx, s, t) { return Some(t) };
-    Some(cx.wrong(Rule::Type))
+    Some(
+        faulty(
+            Rule::Type,
+            either(c.targs_line, cx.at),
+            || if s.t is Class::Word {
+                misfit(cx, s, &c.callee, t)
+            } else {
+                told(f"`{c.callee}` makes {takes(s.t)}, found `{show::ty(cx, t)}`")
+            },
+        ),
+    )
+}
+
+// Of a `T` of built-in `n` that is `t`.
+fn misfit(cx: &Cx, s: Sig, n: &String, t: TyId) -> Told with Alloc, Panic {
+    let t = show::ty(cx, t);
+    match s.t {
+        Word => told(f"`{n}`'s `T` is a fixed-width integer or `Simd` vector type, not `{t}`"),
+        Fixed | Unsigned | Integer | Float | Scalar => {
+            told(f"`{n}` requires {takes(s.t)}, found `{t}`")
+        },
+        _ => told(f"`{n}` takes {takes(s.t)}, found `{t}`"),
+    }
+}
+
+// What is of class `c`, as a message calls it.
+fn takes(c: Class) -> Str {
+    match c {
+        Any => "any type",
+        Fixed => "a fixed-width integer type",
+        Unsigned => "an unsigned fixed-width integer type",
+        Integer => "`Int` or a fixed-width integer type",
+        Float => "a float type",
+        Scalar => "`Int`, a fixed-width integer, a float, `Bool` or `char`",
+        Word => "a fixed-width integer or `Simd` vector type",
+        Vector => "a `Simd` vector",
+        Integers => "a `Simd` vector of integers",
+        Mask => "a `Mask`",
+        Pointer => "a `Ptr[r] T`",
+        Handle => "a `Gen[r] T` handle",
+        Table => "a `Slots` table",
+    }
 }
 
 // The type of `T` where the call is wanted at `want`, for a literal: a number's.
@@ -276,6 +402,7 @@ pub fn term(cx: &mut Cx, p: Term, t: TyId) -> Option<TyId> with Alloc, Panic {
             cx.types.view(m, u)
         },
         Foreign => cx.types.of(Ty::Ptr(Region::Foreign, t)),
+        CodeAddress => cx.types.of(Ty::Ptr(Region::Foreign, types::U8)),
         Parked => match of {
             Ty::Slots(u, k) => cx.types.of(Ty::Cont(u, k)),
             _ => ERROR,
@@ -302,7 +429,10 @@ fn compare(cx: &mut Cx, p: Term, t: TyId, got: TyId, line: u32) with Alloc, Pani
             match cx.ty(got) {
                 Ty::Ptr(_, u) => expect_at(cx, line, target(cx, t), u),
                 Ty::Error => (),
-                _ => wrong(Rule::Type, line),
+                _ => {
+                    let want = cx.types.of(Ty::Ptr(Region::Heap, target(cx, t)));
+                    tells(Rule::Type, line, || show::expected(cx, want, got))
+                },
             };
             return
         },
@@ -344,15 +474,33 @@ pub fn supplied(cx: &mut Cx, takes: Takes, c: &Call) -> Bool with Alloc, Panic, 
                 1 => panics(cx, &c.caps[0]),
                 0 if takes is MayPanic => (),
                 _ => {
-                    cx.wrong(if takes is Checked { Rule::GenCheck } else { Rule::PanicSite });
+                    let rule = if takes is Checked { Rule::GenCheck } else { Rule::PanicSite };
+                    tells(rule, cx.at, || {
+                        let free = "use `+%`/`-%`/`*%`, `saturating_*`, `checked_*`, `match` on `Option`, or `gen_live(p, g)` for a panic-free form";
+                        told(
+                            f"`{c.callee}` may panic and must name a `Panic` capability (`{c.callee}[p](…)`); {free}",
+                        ).surface(
+                            f"`{c.callee}` may panic, so it needs a `Panic` capability: add `Panic` to the row; or {free}",
+                        )
+                    })
                 },
             };
             return true
         },
         Device | AnyDevice | Loopback | Sys => (),
     };
+    let wanted = match takes {
+        Loopback => "`Loopback`",
+        Sys => "`Sys`",
+        AnyDevice => "`Reactor` or `Loopback` or `Sys`",
+        _ => "`Reactor` or `Loopback`",
+    };
     if c.caps.len() != 1 {
-        cx.wrong(Rule::Arity);
+        tells(
+            Rule::Arity,
+            cx.at,
+            || told(f"`{c.callee}` takes 1 {wanted} capability, {c.caps.len()} given"),
+        );
         return false
     };
     let Some(g) = given(cx, &c.caps[0]) else { return false };
@@ -365,7 +513,11 @@ pub fn supplied(cx: &mut Cx, takes: Takes, c: &Call) -> Bool with Alloc, Panic, 
         _ => true,
     };
     if !fits {
-        cx.wrong(if takes is Sys { Rule::Sys } else { Rule::Device });
+        tells(
+            if takes is Sys { Rule::Sys } else { Rule::Device },
+            place_of(cx, &c.caps[0]),
+            || told(f"`{c.callee}` takes a {wanted} capability, not `{show::cap(cx, g.of, None)}`"),
+        )
     };
     fits
 }
@@ -381,23 +533,35 @@ pub fn served(cx: &Cx, g: Given) -> Region {
     g.region ?? cx.here.ambient
 }
 
-// The region `c` allocates in; reported where it is no `Alloc`.
-pub fn allocator(cx: &mut Cx, c: &CapArg) -> Option<Region> with Alloc, Panic, Report {
+// The region `c`, given to `what`, allocates in; reported where it is no `Alloc`.
+pub fn allocator<T: Display>(cx: &mut Cx, c: &CapArg, what: &T) -> Option<Region> with
+    Alloc,
+    Panic,
+    Report,
+{
     let g = given(cx, c)?;
     if effect_of(cx, g) != name::ALLOC {
-        cx.wrong(Rule::Cap);
+        tells(
+            Rule::Cap,
+            place_of(cx, c),
+            || told(f"`{what}` takes an `Alloc` capability, not `{show::cap(cx, g.of, None)}`"),
+        );
         return None
     };
     Some(served(cx, g))
 }
 
-// `allocator` of the one capability of a list.
-pub fn backing(cx: &mut Cx, cs: &Buf<CapArg>) -> Option<Region> with Alloc, Panic, Report {
-    if cs.len() != 1 {
-        cx.wrong(Rule::Arity);
+// `allocator` of the one capability of the call `c`.
+pub fn backing(cx: &mut Cx, c: &Call) -> Option<Region> with Alloc, Panic, Report {
+    if c.caps.len() != 1 {
+        tells(
+            Rule::Arity,
+            cx.at,
+            || told(f"`{c.callee}` takes 1 backing `Alloc` capability, {c.caps.len()} given"),
+        );
         return None
     };
-    allocator(cx, &cs[0])
+    allocator(cx, &c.caps[0], &c.callee)
 }
 
 fn signed(i: IntTy) -> Bool {
@@ -461,16 +625,24 @@ fn convert(cx: &mut Cx, k: Convert, c: &Call) -> TyId with Alloc, Panic, Report,
         operand(cx, x, None);
         return ERROR
     };
-    let s = written(cx, &c.targs[0]);
-    let d = written(cx, &c.targs[1]);
-    let from = converted(cx, s);
-    let to = converted(cx, d);
+    let s = targ(cx, c, 0);
+    let d = targ(cx, c, 1);
+    let from = converted(cx, s, c);
+    let to = converted(cx, d, c);
     let lanes = match (cx.ty(s), cx.ty(d)) {
         (Ty::Simd(n, _), Ty::Simd(m, _)) => as_long(n, m),
         (Ty::Simd(_, _), _) | (_, Ty::Simd(_, _)) => from.is_none() || to.is_none(),
         _ => true,
     };
-    if !lanes { wrong(Rule::Type, cx.at) };
+    if !lanes {
+        tells(
+            Rule::Type,
+            cx.at,
+            || told(
+                f"`{c.callee}<{show::ty(cx, s)}, {show::ty(cx, d)}>`: a vector converts lane by lane to a vector of as many lanes",
+            ),
+        )
+    };
     if from.is_some() && lanes {
         operand_as(cx, x, s)
     } else {
@@ -478,13 +650,33 @@ fn convert(cx: &mut Cx, k: Convert, c: &Call) -> TyId with Alloc, Panic, Report,
     };
     let (Some(from), Some(to)) = (from, to) else { return ERROR };
     if !lanes { return ERROR };
-    if !converts(k, from, to) { return cx.wrong(Rule::Type) };
-    if k is From && !is_lossless(from, to) { wrong(Rule::Convert, cx.at) };
+    if !converts(k, from, to) {
+        return faulty(
+            Rule::Type,
+            cx.at,
+            || told(
+                f"`{c.callee}<{show::ty(cx, s)}, {show::ty(cx, d)}>` is not a conversion: `wrap` is integer to integer, `sat` to an integer, `nearest` to a float, `try_from` not float to float, `from` not float to integer, and a `char` converts only by `from` or `try_from`, to or from an integer",
+            ),
+        )
+    };
+    if k is From && !is_lossless(from, to) {
+        tells(Rule::Convert, cx.at, || {
+            let (s, d) = (show::ty(cx, s), show::ty(cx, d));
+            let other = match (from, to) {
+                (Char, _) | (_, Char) => "`try_from`",
+                (_, Int(_)) => "`try_from`, `wrap` or `sat`",
+                (_, Float(_)) => "`try_from` or `nearest`",
+            };
+            told(
+                f"`from<{s}, {d}>` is not lossless on every supported target (`{s}` does not fit in `{d}`); use {other}",
+            )
+        })
+    };
     if k is TryFrom { option(cx, d) } else { d }
 }
 
-// The number type or `char` `t` is, or its lanes are; reported where it is none.
-fn converted(cx: &Cx, t: TyId) -> Option<Num> with Panic, Report {
+// The number type or `char` `t` is, or its lanes are; reported where it is none, of the call `c`.
+fn converted(cx: &Cx, t: TyId, c: &Call) -> Option<Num> with Alloc, Panic, Report {
     Some(match cx.ty(t) {
         Ty::Int => Num::Int(IntTy::I64),
         Ty::Fixed(i) | Ty::Simd(_, Lane::Int(i)) => Num::Int(i),
@@ -492,7 +684,13 @@ fn converted(cx: &Cx, t: TyId) -> Option<Num> with Panic, Report {
         Ty::Char => Num::Char,
         Ty::Error => return None,
         _ => {
-            cx.wrong(Rule::Type);
+            tells(
+                Rule::Type,
+                cx.at,
+                || told(
+                    f"`{c.callee}` converts between integer, float and `char` types, found `{show::ty(cx, t)}`",
+                ),
+            );
             return None
         },
     })
@@ -502,22 +700,40 @@ fn converted(cx: &Cx, t: TyId) -> Option<Num> with Panic, Report {
 // (W-Type clause 22).
 fn exchange(cx: &mut Cx, o: Op, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     let (a, b) = (&c.args[0], &c.args[1]);
-    let Some(t) = pointed(cx, a) else { return ERROR };
+    let Some(t) = pointed(cx, a, o) else { return ERROR };
     if o is Op::Replace {
         operand_as(cx, b, t);
         return t
     };
-    let Some(u) = pointed(cx, b) else { return ERROR };
-    if cx.ty(t) is Ty::Slice(_) { return cx.wrong(Rule::Type) };
+    let Some(u) = pointed(cx, b, o) else { return ERROR };
+    if cx.ty(t) is Ty::Slice(_) {
+        return faulty(
+            Rule::Type,
+            cx.at,
+            || told(
+                f"`swap` exchanges two values of a sized type, and `{show::ty(cx, t)}` is unsized: swap the views themselves (`swap(&mut a, &mut b)` of two `&mut` locals), or their elements one by one",
+            ),
+        )
+    };
     let want = cx.types.borrow(Mutability::Mut, t);
     let got = cx.types.borrow(Mutability::Mut, u);
     expect_at(cx, line_of(cx, b), want, got);
     UNIT
 }
 
-// What the operand `e` points to and the built-in writes; reported where it is no `&mut` of a place.
-fn pointed(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic, Report, Refuse {
-    if bare(e) is Expr::Borrow(Mutability::Mut, _) || is_place(e) {
+// Whether `e` borrows a field of a view, which has none but its length to read.
+fn is_of_view(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    let Expr::Borrow(_, p) = bare(e) else { return false };
+    let Expr::Field(b, f) = bare(p) else { return false };
+    let Expr::Var(x) = bare(b) else { return false };
+    let x = cx.names.of(x.as_bytes());
+    let Some(cx::Bound::Local(l)) = cx.lookup(x) else { return false };
+    !f.eq_str("len") && cx.ty(cx.types.stripped(cx.local_of(l).ty)) is Ty::Slice(_)
+}
+
+// What the operand `e` points to and `o` writes; reported where it is no `&mut` of a place.
+fn pointed(cx: &mut Cx, e: &Expr, o: Op) -> Option<TyId> with Alloc, Panic, Report, Refuse {
+    if (bare(e) is Expr::Borrow(Mutability::Mut, _) || is_place(e)) && !is_of_view(cx, e) {
         let t = operand(cx, e, None);
         match cx.ty(t) {
             Ty::Borrow(Mutability::Mut, t) => return Some(t),
@@ -525,7 +741,15 @@ fn pointed(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic, Report, Ref
             _ => (),
         }
     };
-    wrong(Rule::Type, line_of(cx, e));
+    tells(
+        Rule::Type,
+        line_of(cx, e),
+        || if o is Op::Replace {
+            told(f"`replace` takes `&mut place` or an `&mut` local as its first argument")
+        } else {
+            told(f"`swap` takes `&mut place` or an `&mut` local as each argument")
+        },
+    );
     None
 }
 
@@ -533,29 +757,42 @@ fn pointed(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic, Report, Ref
 fn unbox(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     let b = &c.args[0];
     let t = operand(cx, b, None);
-    for c in &c.caps {
-        given(cx, c);
-    };
     match cx.ty(t) {
-        Ty::Boxed(_, u) => u,
+        Ty::Boxed(_, u) => {
+            droprow::unboxed(cx, &c.caps, t);
+            u
+        },
         Ty::Never => NEVER,
         Ty::Error => ERROR,
-        _ => {
-            wrong(Rule::Type, line_of(cx, b));
-            ERROR
-        },
+        u => faulty(Rule::Type, line_of(cx, b), || {
+            let why = if u is Ty::Dyn(_, _, _, _) {
+                ": a `dyn` box's payload is a closure with no type of its own"
+            } else {
+                ""
+            };
+            told(f"`unbox` takes an owned `Box[r] T`, found `{show::ty(cx, t)}`{why}")
+        }),
     }
 }
 
 // `prefetch(p)`: a borrow of a sized place, or a raw pointer.
-fn prefetch(cx: &mut Cx, p: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+fn prefetch(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let p = &c.args[0];
     let t = operand(cx, p, None);
     let fits = match cx.ty(t) {
         Ty::Borrow(_, u) => !(cx.ty(u) is Ty::Slice(_)),
         Ty::Ptr(_, _) | Ty::Error => true,
         _ => false,
     };
-    if !fits { wrong(Rule::Type, line_of(cx, p)) };
+    if !fits {
+        tells(
+            Rule::Type,
+            line_of(cx, p),
+            || told(
+                f"`{c.callee}` takes a reference to a sized place or a raw pointer (`&x`, `&a[i]`, `ptr_offset(p, i)`), found `{show::ty(cx, t)}`",
+            ),
+        )
+    };
     UNIT
 }
 
@@ -575,44 +812,96 @@ fn ordering(cx: &mut Cx, e: &Expr) -> Option<Ordering> with Alloc, Panic, Report
             return ORDERINGS.get(usize::from(i)).copied()
         }
     };
-    wrong(Rule::Type, line_of(cx, e));
+    tells(
+        Rule::Type,
+        line_of(cx, e),
+        || told(
+            f"an atomic ordering must be a compile-time `Ordering` constant (`Relaxed`, `Acquire`, `Release`, `AcqRel`, or `SeqCst`)",
+        ),
+    );
     None
 }
 
-fn misordered(cx: &Cx, e: &Expr) with Report {
-    wrong(Rule::AtomicOrd, line_of(cx, e))
+fn called(o: Ordering) -> Str {
+    match o {
+        Relaxed => "Relaxed",
+        Acquire => "Acquire",
+        Release => "Release",
+        AcqRel => "AcqRel",
+        SeqCst => "SeqCst",
+    }
 }
 
-// Reports the orderings `es` of `k` that it does not admit (R-AtomicOrd clause 3).
-fn admitted(cx: &mut Cx, k: Cell, es: &[Expr]) with Alloc, Panic, Report, Refuse {
+// Reports at `at` that built-in `n` does not admit `o`, but those of `allowed`.
+fn misordered(at: u32, n: &String, o: Ordering, allowed: Str) with Alloc, Report {
+    tells(
+        Rule::AtomicOrd,
+        at,
+        || told(f"`{n}` does not admit ordering `{called(o)}` (allowed: {allowed}; R-AtomicOrd)"),
+    )
+}
+
+// Reports the orderings `es` of `k`, called `n`, that it does not admit (R-AtomicOrd clause 3).
+fn admitted(cx: &mut Cx, k: Cell, n: &String, es: &[Expr]) with Alloc, Panic, Report, Refuse {
     let first = ordering(cx, &es[0]);
-    let fits = match (k, first) {
-        (Load, Some(Release | AcqRel)) | (Store, Some(Acquire | AcqRel)) => false,
-        _ => true,
+    let at = line_of(cx, &es[0]);
+    match (k, first) {
+        (Load, Some(o @ (Release | AcqRel))) => {
+            misordered(at, n, o, "`Relaxed`, `Acquire`, `SeqCst`")
+        },
+        (Store, Some(o @ (Acquire | AcqRel))) => {
+            misordered(at, n, o, "`Relaxed`, `Release`, `SeqCst`")
+        },
+        _ => (),
     };
-    if !fits { misordered(cx, &es[0]) };
     if es.len() < 2 { return };
     let Some(fails) = ordering(cx, &es[1]) else { return };
+    let at = line_of(cx, &es[1]);
+    if fails is Release | AcqRel {
+        return tells(
+            Rule::AtomicOrd,
+            at,
+            || told(
+                f"`{n}` failure ordering cannot be `{called(fails)}` (allowed: `Relaxed`, `Acquire`, `SeqCst`; R-AtomicOrd)",
+            ),
+        )
+    };
     let fits = match fails {
-        Relaxed => true,
-        Release | AcqRel => false,
         // No stronger than the success's.
         Acquire => !(first is Some(Relaxed | Release)),
         SeqCst => first is Some(SeqCst) | None,
+        _ => true,
     };
-    if !fits { misordered(cx, &es[1]) }
+    if fits { return };
+    let first = first.map(|o| called(o)) ?? "";
+    tells(
+        Rule::AtomicOrd,
+        at,
+        || told(
+            f"`{n}` failure ordering `{called(fails)}` is stronger than success ordering `{first}` (R-AtomicOrd)",
+        ),
+    )
 }
 
 // The element type an atomic cell or a mutex is given in `<…>`.
 fn element(cx: &mut Cx, c: &Call) -> Option<TyId> with Alloc, Panic, Report {
     if c.targs.is_empty() { return None };
-    Some(written(cx, &c.targs[0]))
+    Some(targ(cx, c, 0))
 }
 
-// Whether an atomic cell may hold a `t` (R-AtomicOrd clause 1); reported at `line` where not.
-fn is_atomic(cx: &Cx, t: TyId, line: u32) -> Bool with Panic, Report {
+// Whether an atomic cell may hold a `t` (R-AtomicOrd clause 1); reported at `line` where not, of
+// built-in `n`.
+fn is_atomic(cx: &Cx, t: TyId, n: &String, line: u32) -> Bool with Alloc, Panic, Report {
     let fits = cx.ty(t) is Ty::Int | Ty::Fixed(_) | Ty::Bool | Ty::Ptr(_, _) | Ty::Error;
-    if !fits { wrong(Rule::Type, line) };
+    if !fits {
+        tells(
+            Rule::Type,
+            line,
+            || told(
+                f"`{n}` requires an integer, `Bool` or `Ptr[r] T` element type, found `{show::ty(cx, t)}`",
+            ),
+        )
+    };
     fits
 }
 
@@ -623,8 +912,9 @@ fn cell(cx: &mut Cx, k: Cell, c: &Call, want: Option<TyId>) -> TyId with
     Refuse,
 {
     let named = element(cx, c);
+    let n = &c.callee;
     if let Some(t) = named {
-        is_atomic(cx, t, cx.at);
+        is_atomic(cx, t, n, cx.at);
     };
     let a = &c.args[0];
     let line = line_of(cx, a);
@@ -638,7 +928,7 @@ fn cell(cx: &mut Cx, k: Cell, c: &Call, want: Option<TyId>) -> TyId with
                     expect_at(cx, line, t, got);
                     t
                 },
-                None => if is_atomic(cx, got, line) { got } else { INT },
+                None => if is_atomic(cx, got, n, line) { got } else { INT },
             };
             return cx.types.of(Ty::Atomic(t))
         },
@@ -652,7 +942,11 @@ fn cell(cx: &mut Cx, k: Cell, c: &Call, want: Option<TyId>) -> TyId with
                 },
                 Ty::Error => named ?? ERROR,
                 _ => {
-                    wrong(Rule::Type, line);
+                    tells(
+                        Rule::Type,
+                        line,
+                        || told(f"`{n}` takes an owned `Atomic[T]`, found `{show::ty(cx, got)}`"),
+                    );
                     named ?? ERROR
                 },
             }
@@ -668,11 +962,19 @@ fn cell(cx: &mut Cx, k: Cell, c: &Call, want: Option<TyId>) -> TyId with
                 expect_at(cx, line, n, t)
             };
             let t = named ?? t;
-            is_atomic(cx, t, line);
+            is_atomic(cx, t, n, line);
             t
         },
         None => {
-            if !cx.types.has_error(got) { wrong(Rule::Type, line) };
+            if !cx.types.has_error(got) {
+                tells(Rule::Type, line, || {
+                    let got = show::ty(cx, got);
+                    match named {
+                        Some(t) => told(f"`{n}` takes `&Atomic[{show::ty(cx, t)}]`, found `{got}`"),
+                        None => told(f"`{n}` takes `&Atomic[T]`, found `{got}`"),
+                    }
+                })
+            };
             named ?? ERROR
         },
     };
@@ -681,14 +983,19 @@ fn cell(cx: &mut Cx, k: Cell, c: &Call, want: Option<TyId>) -> TyId with
         And | Or | Xor => cx.ty(elem) is Ty::Int | Ty::Fixed(_) | Ty::Bool | Ty::Error,
         _ => true,
     };
-    if !fits { wrong(Rule::Type, cx.at) };
+    if !fits {
+        tells(Rule::Type, cx.at, || {
+            let want = if k is And | Or | Xor { "an integer or `Bool`" } else { "an integer" };
+            told(f"`{n}` requires {want} atomic cell, found `Atomic[{show::ty(cx, elem)}]`")
+        })
+    };
     let values = match k {
         Load => 1usize,
         CompareExchange | CompareExchangeWeak => 3,
         _ => 2,
     };
     for x in &c.args[1..values] { operand_as(cx, x, elem) };
-    admitted(cx, k, &c.args[values..]);
+    admitted(cx, k, n, &c.args[values..]);
     match k {
         Store => UNIT,
         CompareExchange | CompareExchangeWeak => {
@@ -721,7 +1028,12 @@ fn mutex(cx: &mut Cx, c: &Call, want: Option<TyId>) -> TyId with Alloc, Panic, R
     if let Some(r) = own_home(cx, got) { got = cx.types.moved(got, r, Region::Home) };
     if let Some(t) = elem { expect_at(cx, line_of(cx, v), t, got) };
     let t = elem ?? owner::unbranded(cx, got);
-    if cx.is_fix(t) { wrong(Rule::Type, cx.at) };
+    if cx.is_fix(t) {
+        tells(Rule::Type, cx.at, || {
+            let t = show::ty(cx, t);
+            told(f"`Mutex[{t}]` requires a movable element type; `{t}` is `fix`")
+        })
+    };
     cx.types.of(Ty::Mutex(t))
 }
 
@@ -742,7 +1054,7 @@ fn array(cx: &mut Cx, a: Array, c: &Call, want: Option<TyId>) -> TyId with
     match a {
         Empty => {
             if c.targs.len() != 1 { return ERROR };
-            let t = written(cx, &c.targs[0]);
+            let t = targ(cx, c, 0);
             array_of(cx, Len::Lit(0), t)
         },
         Repeat => repeated(cx, &c.args[0], &c.args[1], want),
@@ -752,8 +1064,11 @@ fn array(cx: &mut Cx, a: Array, c: &Call, want: Option<TyId>) -> TyId with
             match arrayed(cx, got, writes) {
                 Some((_, t)) => cx.types.view(mutability(writes), t),
                 None => {
-                    if !cx.types.has_error(got) { wrong(Rule::Type, line_of(cx, x)) };
-                    ERROR
+                    if cx.types.has_error(got) { return ERROR };
+                    faulty(Rule::Type, line_of(cx, x), || {
+                        let m = if writes { "&mut " } else { "&" };
+                        told(f"`{c.callee}` takes a `{m}Array[n] T`, found `{show::ty(cx, got)}`")
+                    })
                 },
             }
         },
@@ -798,7 +1113,14 @@ fn element_of(cx: &mut Cx, k: Array, c: &Call) -> TyId with Alloc, Panic, Report
             Ty::Borrow(m, u) => borrows && (m is Mutability::Mut || !writes) && u == ERROR,
             t => t is Ty::Error,
         };
-        if !faulty { wrong(Rule::Type, line_of(cx, a)) };
+        if !faulty {
+            tells(Rule::Type, line_of(cx, a), || {
+                let m = if writes { "&mut " } else { "&" };
+                told(
+                    f"`{c.callee}` takes `{m}a` of an `Array[n] T` place `a`, or a local holding such a borrow",
+                )
+            })
+        };
         for x in &c.args[1..] {
             operand(cx, x, None);
         };
@@ -807,7 +1129,15 @@ fn element_of(cx: &mut Cx, k: Array, c: &Call) -> TyId with Alloc, Panic, Report
     operand_as(cx, &c.args[1], USIZE);
     match k {
         Get => {
-            if !cx.is_copy(t) { wrong(Rule::Type, cx.at) };
+            if !cx.is_copy(t) {
+                tells(
+                    Rule::Type,
+                    cx.at,
+                    || told(
+                        f"`array_get` copies the element, and `{show::ty(cx, t)}` is not `copy`: borrow it (`array_ref`)",
+                    ),
+                )
+            };
             copied_out(cx, a, t);
             t
         },
@@ -861,9 +1191,22 @@ fn repeated(cx: &mut Cx, x: &Expr, n: &Expr, want: Option<TyId>) -> TyId with
         None => u64::MAX,
     };
     if MOST_ELEMENTS < len {
-        wrong(Rule::Type, line_of(cx, n));
-        return ERROR
+        return faulty(
+            Rule::Type,
+            line_of(cx, n),
+            || told(
+                f"`array_repeat` takes a literal or `usize` `const` length from 0 to {MOST_ELEMENTS}",
+            ),
+        )
     };
-    if t != ERROR && !cx.is_copy(t) { wrong(Rule::Type, line_of(cx, x)) };
+    if t != ERROR && !cx.is_copy(t) {
+        tells(
+            Rule::Type,
+            line_of(cx, x),
+            || told(
+                f"`array_repeat` copies its value, and `{show::ty(cx, t)}` is not `copy`: write each element (`[a, b, …]`)",
+            ),
+        )
+    };
     array_of(cx, Len::Lit(len), t)
 }

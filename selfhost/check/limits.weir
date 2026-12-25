@@ -1,19 +1,44 @@
 // What a `within` admits (docs/core.md R-Residual, R-GroundCharge): the effects a limited function
-// may declare capabilities of, and the routes code charges that no clause runs.
+// may declare capabilities of, the routes code charges that no clause runs, and when one limit is
+// within another.
 use std::buf::{Buf};
 use std::string::{String};
 use ast;
 use ast::{BoundExpr, BoundNames, BoundTerm, Expr, GroundAtom, Program};
 use check::cx::{Cx};
-use check::decl::{Admits, Fn, Item};
-use check::known::{is_feature};
+use check::decl::{Admits, AdmitsId, Fn, Item, Param, count};
+use check::known::{ground, is_feature};
 use check::parts::{Part, Visit, bodies};
-use check::report::{Report, Rule};
-use check::types::{EffectId};
-use table::{put, rows};
+use check::report::{Report, Rule, told};
+use check::say_cap;
+use check::say_supply;
+use check::show;
+use check::types::{EffectId, RowAtom, Ty};
+use elab::name::{NONE, Name};
+use place::{either};
+use print_ty::{In};
+use table::{List, Span, put, rows};
 
 // Every ground atom.
-const ALL: u8 = 127;
+pub const ALL: u8 = 127;
+
+// What the clauses and closures that a halting op may run are held to (R-Conform clause 6).
+pub const TERMINATES: Admits = Admits {
+    listed: Span { at: 0, len: 0 },
+    only: false,
+    ground: 95,
+    aborts: true,
+    suspends: true,
+};
+
+// What admits everything.
+pub const WHOLE: Admits = Admits {
+    listed: Span { at: 0, len: 0 },
+    only: false,
+    ground: ALL,
+    aborts: true,
+    suspends: true,
+};
 
 // The bit of `g` in what a limit admits, as `ast::GroundSpec` has it.
 pub fn bit(g: GroundAtom) -> u8 {
@@ -33,6 +58,7 @@ struct Admitted {
     listed: Buf<EffectId>,
     only: Bool,
     ground: u8,
+    aborts: Bool,
     suspends: Bool,
 }
 
@@ -66,14 +92,160 @@ pub fn limits(cx: &mut Cx, ps: &[&Program]) with Alloc, Panic {
                 more = true
             }
         }
+    };
+    for p in ps { for i in &p.items { envelopes(cx, i) } }
+}
+
+// Finds what each parameter of `i` whose `fn` type writes a limit is held to.
+fn envelopes(cx: &mut Cx, i: &ast::Item) with Alloc, Panic {
+    match i {
+        ast::Item::Fn(d) => {
+            let n = cx.names.of(d.name.as_bytes());
+            if let Some(Item::Fn(f)) = cx.item(n) {
+                enveloped(cx, cx.prog.fun(f).params, &d.params)
+            }
+        },
+        ast::Item::Extern(d) => {
+            let n = cx.names.of(d.name.as_bytes());
+            if let Some(Item::Fn(f)) = cx.item(n) {
+                enveloped(cx, cx.prog.fun(f).params, &d.params)
+            }
+        },
+        ast::Item::Effect(d) => {
+            let n = cx.names.of(d.name.as_bytes());
+            let Some(e) = cx.effect_named(n) else { return };
+            for o in &d.ops, k in 0usize.. {
+                let ops = rows(&cx.prog.ops, cx.prog.effect(e).ops);
+                let ps = ops.get(k).copied() ?? return;
+                enveloped(cx, ps.params, &o.params)
+            }
+        },
+        _ => (),
     }
+}
+
+fn enveloped(cx: &mut Cx, s: Span<Param>, ps: &Buf<ast::Param>) with Alloc, Panic {
+    for p in ps, i in 0usize.. {
+        if s.count() <= i { return };
+        let ast::Ty::Fn(f) = &p.ty else { continue };
+        if !f.caps.is_empty() {
+            let ns: Buf<Name> = Buf::new();
+            for c in &f.caps { ns.push(cx.names.of(c.name.as_bytes())) };
+            cx.prog.params[usize::from(s.at) + i].takes = put(&mut cx.prog.names, &ns)
+        };
+        if let Some(l) = envelope(cx, &p.ty) {
+            cx.prog.params[usize::from(s.at) + i].within = Some(l)
+        }
+    }
+}
+
+// What a `fn` type written `within` a limit admits.
+pub fn envelope(cx: &mut Cx, t: &ast::Ty) -> Option<Admits> with Alloc, Panic {
+    let ast::Ty::Fn(f) = t else { return None };
+    let Some(b) = &f.limit else { return None };
+    Some(admits_of(cx, b))
 }
 
 // What `b` admits, as a row.
 pub fn admits_of(cx: &mut Cx, b: &BoundExpr) -> Admits with Alloc, Panic {
     let a = admitted(cx, b);
     let listed = put(&mut cx.prog.effect_ids, &a.listed);
-    Admits { listed, only: a.only, ground: a.ground, suspends: a.suspends }
+    let text = String::from_fmt(&In(b));
+    Admits {
+        listed,
+        only: a.only,
+        ground: a.ground,
+        aborts: a.aborts,
+        suspends: a.suspends,
+        written: cx.names.of(text.as_bytes()),
+    }
+}
+
+// What the row a capability parameter's bound declares admits (R-Bound clause 2): each atom it names,
+// and all that a wildcard of its does.
+pub fn row_of(cx: &mut Cx, row: List<RowAtom>) -> Admits with Alloc, Panic {
+    let named: Buf<EffectId> = Buf::new();
+    let rest: Option<Buf<EffectId>> = None;
+    let bits: u8 = 0;
+    for i in 0..cx.types.atoms.at(row).len() {
+        match cx.types.atoms.at(row)[i] {
+            Name(n) => if let Some(g) = ground(cx, n) {
+                bits |= bit(g)
+            } else if let Some(e) = cx.effect_named(n) {
+                owners(cx, e, &mut named)
+            },
+            Rest(ns, g) => {
+                bits |= match g {
+                    Some(g) => if g.except { ALL ^ g.atoms } else { g.atoms },
+                    None => ALL,
+                };
+                let out: Buf<EffectId> = Buf::new();
+                if let Some(ns) = ns {
+                    for k in 0..cx.types.names.at(ns).len() {
+                        let n = cx.types.names.at(ns)[k];
+                        if let Some(e) = cx.effect_named(n) { owners(cx, e, &mut out) }
+                    }
+                };
+                rest = Some(out)
+            },
+        }
+    };
+    let only = rest.is_none();
+    let listed = if let Some(out) = rest {
+        out.retain(|e| !named.contains(e));
+        put(&mut cx.prog.effect_ids, &out)
+    } else {
+        put(&mut cx.prog.effect_ids, &named)
+    };
+    Admits { listed, only, ground: bits, aborts: true, suspends: true }
+}
+
+// The number of a limit that admits what `l` does.
+pub fn numbered(cx: &mut Cx, l: Admits) -> AdmitsId with Alloc, Panic {
+    for i in 0..cx.prog.admitted.len() {
+        let m = cx.prog.admitted[i];
+        let edges = l.aborts == m.aborts && l.suspends == m.suspends;
+        if edges && is_within(cx, l, m) && is_within(cx, m, l) { return AdmitsId(count(i)) }
+    };
+    cx.prog.admitted.push(l);
+    AdmitsId(count(cx.prog.admitted.len() - 1))
+}
+
+// Whether `l` admits every row, whatever its edges.
+pub fn is_whole(l: Admits) -> Bool {
+    !l.only && l.listed.len == 0 && l.ground == ALL
+}
+
+// Whether `b` admits all that `a` does, but for edges.
+pub fn is_within(cx: &Cx, a: Admits, b: Admits) -> Bool with Panic {
+    let (xs, ys) = (rows(&cx.prog.effect_ids, a.listed), rows(&cx.prog.effect_ids, b.listed));
+    let names = if b.only {
+        a.only && xs.iter().all(|e| ys.contains(e))
+    } else if a.only {
+        !xs.iter().any(|e| ys.contains(e))
+    } else {
+        ys.iter().all(|e| xs.contains(e))
+    };
+    names && a.ground & !b.ground == 0
+}
+
+// The same, their edges too.
+pub fn is_wholly_within(cx: &Cx, a: Admits, b: Admits) -> Bool with Panic {
+    is_within(cx, a, b) && (b.aborts || !a.aborts) && (b.suspends || !a.suspends)
+}
+
+// What both admit.
+pub fn met(cx: &mut Cx, a: Admits, b: Admits) -> Admits with Alloc, Panic {
+    let e = Admitted {
+        listed: Buf::from_slice(rows(&cx.prog.effect_ids, a.listed)),
+        only: a.only,
+        ground: a.ground & b.ground,
+        aborts: a.aborts && b.aborts,
+        suspends: a.suspends && b.suspends,
+    };
+    e.meet(b.only, rows(&cx.prog.effect_ids, b.listed));
+    let listed = put(&mut cx.prog.effect_ids, &e.listed);
+    Admits { listed, only: e.only, ground: e.ground, aborts: e.aborts, suspends: e.suspends }
 }
 
 // The row of the limit named `n`.
@@ -93,7 +265,7 @@ fn settled(cx: &mut Cx, b: &BoundExpr) -> Bool with Alloc, Panic {
 
 // What `b` admits, its terms met; a limit nothing declares constrains nothing.
 fn admitted(cx: &mut Cx, b: &BoundExpr) -> Admitted with Alloc, Panic {
-    let e = Admitted { listed: Buf::new(), only: false, ground: ALL, suspends: true };
+    let e = Admitted { listed: Buf::new(), only: false, ground: ALL, aborts: true, suspends: true };
     for t in &b.terms {
         match t {
             BoundTerm::Named(n) => {
@@ -101,6 +273,7 @@ fn admitted(cx: &mut Cx, b: &BoundExpr) -> Admitted with Alloc, Panic {
                 let Some(a) = cx.prog.limits[l].admits else { continue };
                 e.meet(a.only, rows(&cx.prog.effect_ids, a.listed));
                 e.ground &= a.ground;
+                e.aborts = e.aborts && a.aborts;
                 e.suspends = e.suspends && a.suspends
             },
             BoundTerm::Parts(names, ground, edges) => {
@@ -112,7 +285,10 @@ fn admitted(cx: &mut Cx, b: &BoundExpr) -> Admitted with Alloc, Panic {
                 if let Some(g) = ground {
                     e.ground &= if g.except { ALL ^ g.atoms } else { g.atoms }
                 };
-                if let Some(w) = edges { e.suspends = e.suspends && w.s }
+                if let Some(w) = edges {
+                    e.aborts = e.aborts && w.a;
+                    e.suspends = e.suspends && w.s
+                }
             },
         }
     };
@@ -130,7 +306,7 @@ fn listed(cx: &mut Cx, ns: &Buf<String>) -> Buf<EffectId> with Alloc, Panic {
 
 // The effects that declare the ops of a capability of `e`, in `out`. One with no op and no parent
 // is an op of its own: what the built-ins that take it do.
-fn owners(cx: &Cx, e: EffectId, out: &mut Buf<EffectId>) with Alloc, Panic {
+pub fn owners(cx: &Cx, e: EffectId, out: &mut Buf<EffectId>) with Alloc, Panic {
     for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
         let row = cx.prog.effect(i);
         if row.ops.len != 0 || row.parents.len == 0 { out.push(i) }
@@ -142,17 +318,38 @@ pub fn admits(cx: &Cx, l: Admits, e: EffectId) -> Bool with Panic {
     rows(&cx.prog.effect_ids, l.listed).contains(&e) == l.only
 }
 
+// Whether `l` admits a capability of `e`: every op of it.
+pub fn admits_all(cx: &Cx, l: Admits, e: EffectId) -> Bool with Panic {
+    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+        let row = cx.prog.effect(i);
+        if (row.ops.len != 0 || row.parents.len == 0) && !admits(cx, l, i) { return false }
+    };
+    true
+}
+
 // Judges that `l`, the limit of `f`, admits each effect it takes a capability of.
 pub fn declares(cx: &Cx, f: Fn, l: Admits) with Alloc, Panic, Report {
-    for c in rows(&cx.prog.caps, f.caps) {
+    for &c in rows(&cx.prog.caps, f.caps) {
         let Some(t) = c.ty else { continue };
-        let ops: Buf<EffectId> = Buf::new();
-        owners(cx, t.effect, &mut ops);
-        for &e in &ops {
-            if !admits(cx, l, e) {
-                wrong(Rule::Residual, c.line);
-                break
-            }
+        if admits_all(cx, l, t.effect) { continue };
+        tells(Rule::Residual, c.line, || say_supply::declares(cx, f, c, t.effect, l))
+    }
+}
+
+// Judges that the limit a parameter's `fn` type writes admits each effect it takes a capability of
+// (R-Residual clause 2).
+pub fn supplies(cx: &Cx, ps: Span<Param>) with Alloc, Panic, Report {
+    for p in rows(&cx.prog.params, ps) {
+        let Some(l) = p.within else { continue };
+        let Ty::Fn(f) = cx.ty(p.ty) else { continue };
+        for &c in cx.types.caps.at(cx.types.fn_of(f).caps), i in 0usize.. {
+            if admits_all(cx, l, c.effect) { continue };
+            let n = rows(&cx.prog.names, p.takes).get(i).copied() ?? NONE;
+            tells(
+                Rule::Envelope,
+                either(p.ty_line, p.line),
+                || say_supply::typed(cx, n, c.effect, l),
+            )
         }
     }
 }
@@ -160,8 +357,11 @@ pub fn declares(cx: &Cx, f: Fn, l: Admits) with Alloc, Panic, Report {
 // The code of a `within`, or a closure's, which runs where it is called.
 struct Extent: forget copy {
     ground: u8,
+    // The limit a `within` names.
+    of: Name,
     closure: Bool,
     depth: u32,
+    line: u32,
 }
 
 // Judges what the code of `i` does by itself under each `within`.
@@ -179,12 +379,13 @@ handler Charged(cx: &mut Cx, mut around: Buf<Extent>) for Visit with Alloc, Pani
         let Part::Expr(e) = p else { return };
         let charged = match e {
             Expr::Within(w) => {
-                let l = admitted(self.cx, &w.bound);
-                self.around.push(Extent { ground: l.ground, closure: false, depth });
+                let l = admits_of(self.cx, &w.bound);
+                let of = l.written;
+                self.around.push(Extent { ground: l.ground, of, closure: false, depth, line });
                 0
             },
             Expr::Closure(_) => {
-                self.around.push(Extent { ground: ALL, closure: true, depth });
+                self.around.push(Extent { ground: ALL, of: NONE, closure: true, depth, line });
                 0
             },
             Expr::Par(_) => bit(Heap) | bit(GroundAtom::Block) | bit(Thread),
@@ -198,7 +399,15 @@ handler Charged(cx: &mut Cx, mut around: Buf<Extent>) for Visit with Alloc, Pani
             let e = self.around[i];
             if e.closure { return };
             if charged & e.ground != charged {
-                wrong(Rule::GroundCharge, line);
+                for g in [Heap, GroundAtom::Block, Halt, Thread] {
+                    if charged & bit(g) & (e.ground ^ ALL) == 0 { continue };
+                    tells(Rule::GroundCharge, line, || {
+                        let of = show::text(self.cx, e.of);
+                        told(
+                            f"the residual row of this block contains `{say_cap::ground_name(g)}`, which `{of}` excludes",
+                        ).note(e.line, f"the block runs within `{of}` here")
+                    })
+                };
                 return
             }
         }

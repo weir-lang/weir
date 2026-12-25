@@ -2,86 +2,148 @@
 // with its type parameters abstract (docs/core.md R-TypeBound clause 3, R-Bound).
 use std::buf::{Buf};
 use ast;
-use ast::{Block, DropDecl, Program};
-use check::cx::{Cap, Code, Cx, Place, Self_, Source};
+use ast::{Block, CapArg, DropDecl, Expr, Program};
+use check::apart::{Crew};
+use check::carry;
+use check::crossing::{crossed};
+use check::cx::{Cap, Code, Cx, LocalId, Place, Self_, Source};
 use check::decl::{CapParam, EffectAt, FnId, Held, Item, Param, Shape, TParam, count};
 use check::expr::{block, block_as, expect_at};
+use check::escape;
 use check::flow;
 use check::install;
 use check::origin;
+use check::parts::{Part, Visit, walk};
 use check::prove;
 use check::reach::{faulty};
 use check::repoint::{scan};
-use check::report::{Report, Rule};
+use check::report::{Quiet, Report, Rule, told};
+use check::say_escape;
 use check::row::{Unit_};
-use check::types::{DataId, EffectId, NO_TYS, ParamId, Region, Ty, TyId, UNIT};
+use check::thrown::{thrown};
+use check::types::{DataId, EffectId, NO_BOUND, NO_TYS, ParamId, Region, Ty, TyId, UNIT};
 use check::written::{effect_at};
 use elab::name;
 use elab::name::{Name};
+use many::{Many};
+use place::{either};
 use refuse::{Refuse};
 use table::{Span, rows};
 
-// Judges the code of every item of `p`, whose names are each declared once.
-pub fn units(cx: &mut Cx, p: &Program) with Alloc, Panic, Report, Refuse {
-    install::answers(cx, p);
+// Judges the code of every item of `p`, whose names are each declared once, over `std`.
+pub fn units(cx: &mut Cx, std: &Program, p: &Program) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Report,
+    Refuse,
+{
+    install::answers(cx, &[std, p]);
+    cx.prog.declares = false;
+    forgets(cx);
+    thrown(cx, p);
+    let crew = Crew::new();
+    let first: Buf<Work> = Buf::new();
+    for i in &std.items { if let ast::Item::Handler(d) = i { first.push(Work::Std(d)) } };
+    for i in &p.items, k in 0u32.. {
+        if let ast::Item::Const(d) = i { first.push(Work::Const(d, k)) }
+    };
     // What reaches a `const` whose own code is at fault is not judged: it has no value.
     let left: Buf<u32> = Buf::new();
-    for i in &p.items, k in 0u32.. {
-        let ast::Item::Const(d) = i else { continue };
-        let faults: usize = 0;
-        with Counted(&mut faults) { constant(cx, d) };
-        if faults != 0 { left.push(k) }
-    };
+    for &i in &crew.types(cx, &first) { if let Work::Const(_, k) = &first[i] { left.push(*k) } };
     faulty(cx, left);
-    for i in &p.items {
-        match i {
-            ast::Item::Fn(d) => {
-                let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { continue };
-                let owes = false;
-                with Owing(&mut owes) { function(cx, f, &d.body, d.ret_line) };
-                if owes { cx.owing.push(cx.prog.fun(f).name) }
-            },
-            ast::Item::Extern(d) => {
-                let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { continue };
-                if let Some(b) = &d.body { function(cx, f, b, d.ret_line) }
-            },
-            ast::Item::Handler(d) => {
-                let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { continue };
-                let owes = false;
-                with Owing(&mut owes) { install::handler(cx, h, d) };
-                if owes { cx.owing.push(cx.names.of(d.name.as_bytes())) }
-            },
-            ast::Item::Struct(d) => {
-                let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { continue };
-                if let Some(g) = &d.drop { glue(cx, s, g) }
-            },
-            ast::Item::Const(_) | ast::Item::Enum(_) | ast::Item::Effect(_) => (),
-            ast::Item::Canon(_) | ast::Item::Limit(_) => (),
-        }
-    };
+    crossed(cx, std, p);
+    let rest: Buf<Work> = Buf::with_capacity(p.items.len());
+    for i in &p.items { rest.push(Work::Item(i)) };
+    crew.types(cx, &rest);
+    cx.row.settle();
     cx.enter(name::NONE)
 }
 
-// Counts what it passes on.
-handler Counted(mut faults: &mut usize) for Report with Report {
-    fallible fn wrong(rule, line) {
-        *self.faults +%= 1;
-        wrong(rule, line)
-    }
-    fallible fn unit(name) {
-        unit(name)
+// What is judged by itself.
+pub enum Work {
+    // The clauses of a handler of std's, of which nothing is published. They are std's to judge, so
+    // nothing is reported.
+    Std(&ast::HandlerDecl),
+    // A `const` of the program, and its place among the items.
+    Const(&ast::ConstDecl, u32),
+    // Any item but a `const`.
+    Item(&ast::Item),
+}
+
+// Judges `w`; whether it was at fault.
+pub fn is_faulty(cx: &mut Cx, w: &Work) -> Bool with Alloc, Panic, Report, Refuse {
+    let had = reported();
+    match w {
+        Work::Std(d) => {
+            with Quiet;
+            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { return false };
+            if is_read(*d) { install::handler(cx, h, *d) };
+            forgets(cx)
+        },
+        Work::Const(d, _) => constant(cx, *d),
+        Work::Item(i) => written(cx, *i),
+    };
+    had < reported()
+}
+
+fn written(cx: &mut Cx, i: &ast::Item) with Alloc, Panic, Report, Refuse {
+    match i {
+        ast::Item::Fn(d) => {
+            let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { return };
+            function(cx, f, &d.body, d.ret_line)
+        },
+        ast::Item::Extern(d) => {
+            let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { return };
+            if let Some(b) = &d.body { function(cx, f, b, d.ret_line) }
+        },
+        ast::Item::Handler(d) => {
+            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { return };
+            install::handler(cx, h, d)
+        },
+        ast::Item::Struct(d) => {
+            let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { return };
+            if let Some(g) = &d.drop { glue(cx, s, g) } else { escape::undropped(cx, s) }
+        },
+        ast::Item::Const(_) | ast::Item::Enum(_) | ast::Item::Effect(_) => (),
+        ast::Item::Canon(_) | ast::Item::Limit(_) => (),
     }
 }
 
-// Notes whether what it passes on has a value nothing consumes.
-handler Owing(mut owes: &mut Bool) for Report with Report {
-    fallible fn wrong(rule, line) {
-        if rule is Rule::Linear | Rule::ExplicitDrop { *self.owes = true };
-        wrong(rule, line)
+// About how much there is to judge of `w`: how far apart its first and its last places are.
+pub fn weight(w: &Work) -> usize {
+    let size = |b: &Block, from: u32| usize::from(b.end.saturating_sub(from));
+    let clauses = |d: &ast::HandlerDecl| {
+        let n = 0usize;
+        for c in &d.clauses { n +|= size(&c.body, c.line) };
+        n
+    };
+    match w {
+        Work::Std(d) => clauses(*d),
+        Work::Const(d, _) => size(&d.body, d.line),
+        Work::Item(i) => match *i {
+            ast::Item::Fn(d) => size(&d.body, d.line),
+            ast::Item::Handler(d) => clauses(d),
+            _ => 1,
+        },
     }
-    fallible fn unit(name) {
-        unit(name)
-    }
+}
+
+// Leaves out what was noted for the program of code that is not its own, or was gone over to see what
+// it answers.
+fn forgets(cx: &mut Cx) with Free {
+    cx.edged.clear();
+    cx.joins.clear();
+    cx.dyns.clear();
+    cx.used.clear();
+    cx.opened.clear();
+    cx.endings.clear()
+}
+
+// Whether `d`, a handler of std's, has its clauses: an impl's are left out.
+pub fn is_read(d: &ast::HandlerDecl) -> Bool {
+    d.clauses.iter().any(|c| !c.body.stmts.is_empty() || c.body.tail.is_some())
 }
 
 fn constant(cx: &mut Cx, d: &ast::ConstDecl) with Alloc, Panic, Report, Refuse {
@@ -91,8 +153,71 @@ fn constant(cx: &mut Cx, d: &ast::ConstDecl) with Alloc, Panic, Report, Refuse {
     cx.row.begin(Unit_::Other);
     cx.here.ambient = Region::Ct;
     cx.here.body.ret = c.ty;
-    for e in 0..count(cx.prog.effects.len()) { root_cap(cx, EffectId(e)) };
+    for e in 0..cx.prog.rooted { root_cap(cx, EffectId(e)) };
+    unsupplied(cx, d);
+    origin::body(cx, 0);
     block_as(cx, &d.body, c.ty);
+    flow::ends(cx, c.site.line, d.body.end);
+    flow::settle(cx)
+}
+
+// Judges that the initialiser of `d` performs on no capability of the root's but the three that a run
+// at compile time has (R-Comptime clause 1).
+fn unsupplied(cx: &mut Cx, d: &ast::ConstDecl) with Alloc, Panic, Report {
+    let (used, bound): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    with Performed(&mut used, &mut bound) { walk(Part::Block(&d.body), 0, 0) };
+    for n in &used, k in 0.. {
+        if n.as_bytes() is b"Alloc" | b"Free" | b"Panic" { continue };
+        if bound.contains(n) || used[..k].contains(n) { continue };
+        let e = cx.names.of(n);
+        let id = cx.prog.effect_named(e) ?? continue;
+        if cx.prog.rooted <= id.0 { continue };
+        tells(
+            Rule::Bound,
+            d.line,
+            || told(
+                f"the initialiser of `{d.name}` uses `{n}`, which the compile-time root does not supply: it supplies only `Alloc` and `Free` over `ct`, and `Panic`",
+            ),
+        )
+    }
+}
+
+// The capabilities that code names, in the order it does, and those it binds.
+handler Performed(used: &mut Buf<Buf<u8>>, bound: &mut Buf<Buf<u8>>) for Visit with Alloc {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(e) = p else { return };
+        match e {
+            Expr::Destroy(ast::DestroyExpr { caps: Some(cs), .. }) | Expr::Deref(_, cs) => names(
+                cs,
+                self.used,
+            ),
+            Expr::New(n) => name_of(&n.cap, self.used),
+            Expr::Dyn(d) => name_of(&d.cap, self.used),
+            Expr::Call(c) => names(&c.caps, self.used),
+            Expr::Perform(c) => self.used.push(Buf::from_slice(c.cap.as_bytes())),
+            Expr::With(w) => {
+                names(&w.caps, self.used);
+                self.bound.push(Buf::from_slice(w.cap.as_bytes()))
+            },
+            Expr::WithCanon(w) => {
+                names(&w.caps, self.used);
+                self.bound.push(Buf::from_slice(w.cap.as_bytes()))
+            },
+            Expr::Closure(c) => {
+                for p in &c.caps { self.bound.push(Buf::from_slice(p.name.as_bytes())) }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn names(cs: &[CapArg], to: &mut Buf<Buf<u8>>) with Alloc {
+    for c in cs { name_of(c, &mut *to) }
+}
+
+fn name_of(c: &CapArg, to: &mut Buf<Buf<u8>>) with Alloc {
+    let (CapArg::Name(n, _) | CapArg::Region(n, _, _)) = c;
+    to.push(Buf::from_slice(n.as_bytes()))
 }
 
 // The item a unit is of; `None` for one that reaches a `const` without a value.
@@ -114,7 +239,7 @@ fn function(cx: &mut Cx, id: FnId, b: &Block, line: u32) with Alloc, Panic, Repo
     let f = cx.prog.fun(id);
     begin(cx, f.name, f.site.line, f.tparams);
     cx.row.begin(Unit_::Fn(id));
-    if f.name == name::MAIN || f.test { cx.here.ambient = Region::Heap };
+    if f.is_root() { cx.here.ambient = Region::Heap };
     cx.here.body.ret = f.ret;
     cap_params(cx, f.caps);
     params(cx, f.params);
@@ -122,11 +247,29 @@ fn function(cx: &mut Cx, id: FnId, b: &Block, line: u32) with Alloc, Panic, Repo
     prove::entered(cx, f.requires);
     prove::promises(cx, f.ensures);
     cx.here.body.tail = !cx.here.body.owed.is_empty();
+    if cx.ty(f.ret) is Ty::Fn(_) {
+        tells(Rule::Escape, line, || say_escape::no_closure())
+    } else if let Some(l) = leaves_owned(cx, f.ret) {
+        tells(Rule::Escape, line, || say_escape::owns_result(cx, l))
+    };
     origin::body(cx, 0);
     let t = block(cx, b, Some(f.ret));
-    expect_at(cx, line, f.ret, t);
+    expect_at(cx, either(b.line, line), f.ret, t);
     flow::ends(cx, f.site.line, b.end);
     flow::settle(cx)
+}
+
+// The parameter that owns a region that a result of type `t` lies in, and ends before it (R-Escape
+// clause 10).
+fn leaves_owned(cx: &Cx, t: TyId) -> Option<LocalId> with Alloc, Panic {
+    let rs: Buf<Region> = Buf::new();
+    cx.types.regions(t, &mut rs);
+    if cx.ty(t) is Ty::Owner(_, _, _) { return None };
+    for l in &cx.locals, i in 0u32.. {
+        let owns = cx.ty(l.ty) is Ty::Owner(_, _, _);
+        if owns && l.region.is_some_and(|r| rs.contains(&r)) { return Some(LocalId(i)) }
+    };
+    None
 }
 
 fn glue(cx: &mut Cx, s: DataId, g: &DropDecl) with Alloc, Panic, Report, Refuse {
@@ -164,7 +307,8 @@ pub fn cap_params(cx: &mut Cx, cs: Span<CapParam>) with Alloc, Panic {
             Some(t) => (Some(EffectAt { effect: t.effect, args: t.args }), t.region),
             None => (None, None),
         };
-        cx.cap(Cap { name: c.name, of, region, from: Source::Param(i), depth: 0 });
+        let bound = c.ty.map(|t| t.bound) ?? NO_BOUND;
+        cx.cap(Cap { name: c.name, of, region, from: Source::Param(i), depth: 0, bound });
     }
 }
 
@@ -176,6 +320,8 @@ pub fn params(cx: &mut Cx, ps: Span<Param>) with Alloc, Panic {
         cx.at = p.line;
         let code = if cx.ty(p.ty) is Ty::Fn(_) { Code::Callback } else { Code::None };
         let l = cx.local(p.name, p.ty, code);
+        carry::receives(cx, l, count(i));
+        if let Some(a) = p.within { cx.row.limits(l, a) };
         if p.out { flow::declared_out(cx, l) };
         // Whether it is run on every path is R-Held's.
         if !(p.held is Held::No) { flow::forgets(cx, l) }
@@ -187,8 +333,8 @@ pub fn params(cx: &mut Cx, ps: Span<Param>) with Alloc, Panic {
 // which it may use (R-Comptime clause 1).
 fn root_cap(cx: &mut Cx, e: EffectId) with Alloc, Panic, Report {
     let row = cx.prog.effect(e);
-    if !row.site.given { return };
     let region = if row.regional { Some(Region::Ct) } else { None };
     let of = effect_at(cx, e, NO_TYS);
-    cx.cap(Cap { name: row.name, of, region, from: Source::Param(0), depth: 0 });
+    // Numbered by its effect: a `const` takes no parameters.
+    cx.cap(Cap { name: row.name, of, region, from: Source::Param(e.0), depth: 0 });
 }

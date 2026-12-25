@@ -1,0 +1,1073 @@
+// What a message says of a capability that does not meet the bound of the code it is given to, down to
+// what of that code asks for the bound (docs/core.md R-Bound).
+use std::buf::{Buf};
+use std::string::{String, joined};
+use ast;
+use ast::{BoundAttr, Edges, Kind, Mutability, Policy, Recv};
+use check::conform::{halts_well};
+use check::cx::{Cx};
+use check::decl::{HandlerId};
+use check::edge;
+use check::extent;
+use check::limits::{TERMINATES, is_within, row_of};
+use check::nature::{Nature, says};
+use check::numbers::{Renumber, To};
+use check::portable;
+use check::portable::{Stays};
+use check::report::{Bare, Cure, Rule, Spot, Told, told};
+use check::row::{Act, By, Did, Follow, Given_, Unit_, aborts, cap_at};
+use check::say_cap;
+use check::say_cap::{key};
+use check::say_conform;
+use check::say_conform::{Unwell};
+use check::say_supply;
+use check::say_edge;
+use check::say_held::{executor};
+use check::say_move;
+use check::say_supply::{Miss, Site};
+use check::say_token;
+use check::show;
+use check::supply::{Need, What, declared, rows_of};
+use check::ties::{Tie};
+use check::types::{EffectId, Ty};
+use elab::name;
+use elab::name::{Name};
+use diag::{FixClass};
+use place::{NOWHERE};
+use print_ty::{In, kind_name};
+use table::{Span, rows};
+
+// Why a unit needs something of a parameter, where its code alone does not say.
+pub enum Because: forget copy {
+    // What it does at this place breaks a rule otherwise, in these words; narrowing its capability
+    // parameter `.3` would do as well.
+    Told(Rule, u32, Name, Option<u32>),
+    // It gives it to unit `.1` there, which needs `.2`.
+    Through(u32, usize, Need),
+    // It runs, there, what this limit holds.
+    Held(extent::Held, Miss, u32),
+    // An abort of its would break a rule, as this fault of `Cx::edged` says.
+    Edge(usize),
+}
+
+// One need, and why.
+pub struct Asking: forget copy {
+    pub unit: usize,
+    pub need: Need,
+    pub by: Because,
+}
+
+// One that a body asks for as it is typed: what the others say is known only later.
+impl Renumber for Asking {
+    fn renumber(&mut self, to: To) with Panic {
+        self.unit += to.at.units;
+        self.need.renumber(to);
+        if let Because::Told(_, _, words, _) = &mut self.by { words.renumber(to) }
+    }
+}
+
+// Unit `u` needs `n`, or else breaks `rule` at `line` as `t` says.
+pub fn because(cx: &mut Cx, u: usize, n: Need, rule: Rule, line: u32, t: &Told) with Alloc, Panic {
+    let words = cx.names.of(t.text.as_bytes());
+    let narrows = if let Some(Cure::Narrows(n)) = t.cures.first() { Some(n.of) } else { None };
+    cx.askings.push(Asking { unit: u, need: n, by: Because::Told(rule, line, words, narrows) })
+}
+
+// `because`, of the unit whose code is being read.
+pub fn asks(cx: &mut Cx, n: Need, rule: Rule, line: u32, t: &Told) with Alloc, Panic {
+    let u = cx.row.unit();
+    cx.asked.push((u, n));
+    because(cx, u, n, rule, line, t)
+}
+
+struct Cause {
+    rule: Rule,
+    line: u32,
+    text: String,
+    cures: Buf<Cure>,
+    bare: Buf<Bare>,
+}
+
+fn cause(rule: Rule, line: u32, t: Told) -> Cause with Free {
+    let Told { text, cures, bare, .. } = t;
+    Cause { rule, line, text, cures, bare }
+}
+
+// Adds to `out` what `c` finds unguarded, each once.
+fn bares(c: &Cause, out: &mut Buf<Bare>) with Alloc {
+    for b in &c.bare {
+        if out.iter().any(|o| o.at == b.at && o.name == b.name) { continue };
+        out.push(Bare { rule: b.rule, at: b.at, name: b.name.clone() })
+    }
+}
+
+// Whether two needs are of one component of the bound.
+pub fn is_same(a: Need, b: Need) -> Bool {
+    if a.of != b.of { return false };
+    match (a.is, b.is) {
+        (Steady(x) | Kind(x, _), Steady(y) | Kind(y, _)) => x == y,
+        (Is(Nature::Shared | Nature::Portable), Is(Nature::Shared | Nature::Portable)) => true,
+        (Row(_), Row(_)) => true,
+        (x, y) => x == y,
+    }
+}
+
+// The code that `a` gives something to.
+fn callee(cx: &Cx, f: &Follow, v: usize) -> String with Alloc, Panic {
+    match f.units[v].is {
+        Fn(g) => String::from_fmt(f"`{show::text(cx, cx.prog.fun(g).name)}`"),
+        Clause(h, _) | Finally(h) => {
+            String::from_fmt(f"handler `{show::text(cx, cx.prog.handler(h).name)}`")
+        },
+        Glue(d) => {
+            String::from_fmt(f"the drop glue of `{show::text(cx, cx.prog.data(d).name)}`")
+        },
+        Other => String::from_str("this code"),
+    }
+}
+
+// The widest kind an op of kind `k` may be that does not abort.
+fn steady(k: Kind) -> Kind {
+    match k {
+        Raise | Terminal => Kind::Terminal,
+        Fallible | Tail => Kind::Tail,
+        Once | Linear => Kind::Linear,
+    }
+}
+
+// What unit `v` calls the parameter that a need is of.
+fn asked_of(cx: &Cx, f: &Follow, v: usize, i: u32) -> String with Alloc, Panic {
+    match rows(&cx.prog.caps, f.caps_of(cx, v)).get(usize::from(i)) {
+        Some(c) => show::text(cx, c.name),
+        None => String::new(),
+    }
+}
+
+// What unit `v` needs, as its bound would say it: `` `t.throw: terminal` ``.
+pub fn need(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> String with Alloc, Panic {
+    let p = asked_of(cx, f, v, n.of);
+    match n.is {
+        Steady(op) => {
+            let k = f.kind_of(cx, f.caps_of(cx, v), By::Param(n.of), op) ?? Kind::Terminal;
+            String::from_fmt(f"`{p}.{show::text(cx, op)}: {kind_name(steady(k))}`")
+        },
+        Kind(op, k) => String::from_fmt(f"`{p}.{show::text(cx, op)}: {kind_name(k)}`"),
+        _ => String::from_fmt(f"`{p}: {attribute(cx, f, v, n)}`"),
+    }
+}
+
+// No parameter's number.
+const NONE: u32 = 0xffff_ffff;
+
+fn nature(n: Nature) -> Str {
+    match n {
+        Stays => "any",
+        Quiet => "quiet",
+        Local => "local",
+        Shared => "shared",
+        Forget => "forget",
+        Portable => "portable",
+        Unpinned => "unpinned",
+    }
+}
+
+// The same of what is not an op's kind, without the parameter.
+fn attribute(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> String with Alloc, Panic {
+    match n.is {
+        Is(n) => String::from_str(nature(n)),
+        Inside(j) => String::from_fmt(f"inside({asked_of(cx, f, v, j)})"),
+        Within(j) => String::from_fmt(f"inside({value(cx, f, v, j)})"),
+        Row(l) => {
+            let l = cx.prog.admitted[usize::from(l.0)];
+            // The code of a frame that halts asks for no more.
+            if is_within(cx, l, TERMINATES) && is_within(cx, TERMINATES, l) {
+                return String::from_str("terminates")
+            };
+            let t = cap_at(cx, f.caps_of(cx, v), n.of);
+            if let Some(row) = t.and_then(|t| cx.types.bound_of(t.bound).row) {
+                let is = row_of(cx, row);
+                if is_within(cx, is, l) && is_within(cx, l, is) {
+                    return String::from_fmt(f"row {{{say_cap::written(cx, row)}}}")
+                }
+            };
+            String::from_fmt(f"row {{{say_cap::admitted(cx, l).text(cx)}}}")
+        },
+        Terminates | Steady(_) | Kind(_, _) | Never => String::from_str("terminates"),
+    }
+}
+
+fn value(cx: &Cx, f: &Follow, v: usize, j: u32) -> String with Alloc, Panic {
+    let Unit_::Fn(g) = f.units[v].is else { return String::from_str("captures") };
+    match rows(&cx.prog.params, cx.prog.fun(g).params).get(usize::from(j)) {
+        Some(p) => show::text(cx, p.name),
+        None => String::new(),
+    }
+}
+
+// Unit `u` gives `b` at `line`, by act `.1` at place `.0`, to unit `v`, whose parameter needs `n`.
+pub fn unmet(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    a: (usize, Act),
+    b: By,
+    v: usize,
+    n: Need,
+    given: &[By],
+) -> Told with Alloc, Panic {
+    let whys = causes(cx, f, v, n);
+    let says = is_declared(cx, f, v, n);
+    if says || is_default(cx, f, v, n) { whys.clear() };
+    if let Some(t) = guards(cx, f, u, b, v, n, &whys) { return t };
+    let has = lacks(cx, f, u, a.0, b, v, n, given, !whys.is_empty());
+    let req = need(cx, f, v, n);
+    let notes: Buf<(u32, String)> = Buf::new();
+    let (cures, bare): (Buf<Cure>, Buf<Bare>) = (Buf::new(), Buf::new());
+    let faults: Buf<(Rule, u32, String)> = Buf::new();
+    let tail = if let Some(&at) = whys.first() {
+        let (c, asks) = root(cx, f, v, n, at, &mut notes);
+        notes.push((c.line, String::from_fmt(f"{asks} required here")));
+        faults.push((c.rule, c.line, c.text.clone()));
+        // What is held where the task moves must go with it, or the task not move.
+        if c.rule is Rule::Migrate && n.is is What::Is(Nature::Shared | Nature::Portable) {
+            let e = key(cx, f, u, b);
+            if e.as_bytes() == b"Throw" || e.as_bytes().starts_with(b"Throw<") {
+                cures.push(Cure::Catches)
+            };
+            if would_port(cx, f, u, b) {
+                if let By::Installed(h, _, _) = b {
+                    let h = show::text(cx, cx.prog.handler(h).name);
+                    cures.push(Cure::Shares(h, Some(e)))
+                }
+            }
+        };
+        let tail = String::from_fmt(f"{req} required: {c.rule.name()}: {c.text}");
+        // Narrowed so, the bound would refuse this call too, where it gives a handler that moves it.
+        let moved = given.iter().any(
+            |g| if let By::Installed(h, _, _) = *g {
+                let h = cx.prog.handler(h);
+                h.policy is Policy::Strict
+                    && c.cures.iter().any(
+                        |x| if let Cure::Narrows(x) = x {
+                            h.effect.is_some_and(|e| e.effect == x.effect)
+                        } else {
+                            false
+                        },
+                    )
+            } else {
+                false
+            },
+        );
+        if !moved { cures.append(&mut c.cures) };
+        bares(&c, &mut bare);
+        for &w in &whys[1..] {
+            let (c, _) = root(cx, f, v, n, w, &mut Buf::new());
+            let line = place(cx, f, w);
+            let t = String::from_fmt(f"{req} also required: {c.rule.name()}: {c.text}");
+            bares(&c, &mut bare);
+            if notes.iter().any(|n| n.0 == line && n.1 == t) { continue };
+            notes.push((line, t));
+            faults.push((c.rule, line, c.text.clone()))
+        };
+        tail
+    } else {
+        unsaid(cx, f, u, b, v, n, says, &req)
+    };
+    let head = String::from_fmt(
+        f"the `{key(cx, f, u, b)}` capability supplied for `{asked_of(cx, f, v, n.of)}` does not satisfy {callee(cx, f, v)}'s bound: {has}{tail}{halting(cx, f, v, n, b, given)}",
+    );
+    let out = told(&head);
+    for (l, t) in &notes { out = out.note(*l, t) };
+    out.causes = faults;
+    out.cures = cures;
+    out.bare = bare;
+    out
+}
+
+// The ways out where private unit `v` is given `b`, installed outside a `Panic` that halts, and a panic of
+// a task is why it is to be inside that: one known to halt asks no such order.
+fn halting(cx: &Cx, f: &Follow, v: usize, n: Need, b: By, given: &[By]) -> String with
+    Alloc,
+    Panic,
+{
+    let (What::Inside(j), Unit_::Fn(g)) = (n.is, f.units[v].is) else { return String::new() };
+    let Some(p) = given.get(usize::from(j)).copied() else { return String::new() };
+    if cx.prog.fun(g).public { return String::new() };
+    let t = cap_at(cx, f.caps_of(cx, v), j) ?? return String::new();
+    let says = cx.types.kinds.at(cx.types.bound_of(t.bound).kinds).iter().any(
+        |k| k.op == name::PANIC_OP,
+    );
+    if cx.prog.effect(t.effect).name != name::PANIC || says { return String::new() };
+    let (By::Installed(h, _, _), By::Installed(outer, _, _)) = (p, b) else { return String::new() };
+    if !(f.clause_kind(cx, h, name::PANIC_OP) is Some(Kind::Terminal)) { return String::new() };
+    let (h, outer) = (cx.prog.handler(h).name, cx.prog.handler(outer).name);
+    String::from_fmt(
+        f"; install `{show::text(cx, h)}` outside `{show::text(cx, outer)}`, or declare `{{panic: terminal}}` for the `{show::effect(cx, t.effect)}` of the function whose task needs this",
+    )
+}
+
+// Act `at.1` of unit `at.0`, which gives code whose type or declaration is all that is seen of it `given`,
+// gives `b`, among `given`, where its type asks `n`.
+pub fn called(cx: &Cx, f: &Follow, at: (usize, Act), b: By, n: Need, given: &[By]) -> Told with
+    Alloc,
+    Panic,
+{
+    let (u, a) = at;
+    let (l, tie) = match a.did {
+        Did::Supplies(l, _, _) => (l, Tie::None),
+        Did::Fits(_, _, tie, _, l) => (Some(l), tie),
+        _ => (None, Tie::None),
+    };
+    let (name, own) = match a.did {
+        Did::Call(g, _) => (show::text(cx, cx.prog.fun(g).name), cx.prog.fun(g).caps),
+        Did::Install(h, _, _) => (show::text(cx, cx.prog.handler(h).name), cx.prog.handler(h).caps),
+        _ => (l.map(|l| say_cap::local(cx, u, l)) ?? String::from_str("<value>"), Span::none()),
+    };
+    let takes = f.param_of(cx, u, l.map(|l| l.0) ?? NONE).map(|p| p.takes) ?? Span::none();
+    // What it calls the capability numbered `i` of those it takes.
+    let named = |i: u32| -> String {
+        if let Some(x) = rows(&cx.prog.caps, own).get(usize::from(i)) {
+            return show::text(cx, x.name)
+        };
+        if let Some(x) = rows(&cx.prog.names, takes).get(usize::from(i)) {
+            return show::text(cx, *x)
+        };
+        if usize::from(i) < given.len() {
+            key(cx, f, u, given[usize::from(i)])
+        } else {
+            String::new()
+        }
+    };
+    let c = named(n.of);
+    let (why, is) = match n.is {
+        Inside(j) => (String::from_fmt(
+            f"its `with` is not inside that of the `{key(cx, f, u, given[usize::from(j)])}` supplied for `{named(j)}`; ",
+        ), String::from_fmt(f"{c}: inside({named(j)})")),
+        Never => (if let Tie::Since(_, x) = tie {
+            String::from_fmt(
+                f"the literal captures `{show::text(cx, x)}`, which is not bound outside its `with`; ",
+            )
+        } else {
+            String::from_str(
+                "its `with` is not in this code, so it may outlive what the literal captures; ",
+            )
+        }, String::from_fmt(f"{c}: inside(captures)")),
+        Is(x) => (String::new(), String::from_fmt(f"{c}: {nature(x)}")),
+        Kind(op, k) => (if let Some(k) = supplies(cx, f, u, b, op) {
+            String::from_fmt(f"it supplies `{show::text(cx, op)}: {kind_name(k)}`; ")
+        } else {
+            String::new()
+        }, String::from_fmt(f"{c}.{show::text(cx, op)}: {kind_name(k)}")),
+        _ => (String::new(), String::from_fmt(f"{c}: terminates")),
+    };
+    told(
+        f"the `{key(cx, f, u, b)}` capability supplied for `{c}` does not satisfy `{name}`'s bound: {why}`{is}`, as declared",
+    )
+}
+
+// `t`, with where the code of unit `v`, and what it calls, first needs `n`.
+pub fn required(cx: &mut Cx, f: &Follow, v: usize, n: Need, t: Told) -> Told with Alloc, Panic {
+    let at = causes(cx, f, v, n).first().copied() ?? return t;
+    let notes: Buf<(u32, String)> = Buf::new();
+    let (c, asks) = root(cx, f, v, n, at, &mut notes);
+    for (l, s) in &notes { t = t.note(*l, s) };
+    t.note(c.line, f"{asks} required here")
+}
+
+// What is owed past the aborts that ask for a need, and is unguarded, each once; if nothing else asks.
+fn owed(cx: &Cx, f: &Follow, whys: &Buf<Why>) -> Buf<(Str, String)> with Alloc, Panic {
+    let out: Buf<(Str, String)> = Buf::new();
+    for &w in whys {
+        let Why::By(Because::Edge(i)) = w else { return Buf::new() };
+        let (_, x) = edge::unguarded(cx, i) ?? return Buf::new();
+        // No guard of the program's can name the caller that a clause answers.
+        if x.as_bytes().starts_with(b"__k_") { return Buf::new() };
+        let (late, _) = edge::fault(cx, f, i);
+        let is = if late.rule is Rule::Edge { "linear" } else { "needs-drop" };
+        if !out.iter().any(|o| o.1 == x) { out.push((is, x)) }
+    };
+    out
+}
+
+// The same need told of by the guards that would do.
+fn guards(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    b: By,
+    v: usize,
+    n: Need,
+    whys: &Buf<Why>,
+) -> Option<Told> with Alloc, Panic {
+    let (What::Steady(op) | What::Kind(op, _)) = n.is else { return None };
+    let owed = owed(cx, f, whys);
+    let (first, _) = owed.first()?;
+    let same = owed.iter().all(|o| o.0 == *first);
+    let all: Buf<String> = Buf::new();
+    for (is, x) in &owed {
+        all.push(if same { String::from_fmt(f"`{x}`") } else { String::from_fmt(f"{is} `{x}`") })
+    };
+    let lead = if same { String::from_fmt(f"{first} ") } else { String::new() };
+    let (aborts, each) = if owed.len() == 1 { ("an abort", "it") } else { ("aborts", "each") };
+    let kind = match supplies(cx, f, u, b, op) {
+        Some(k) => String::from_fmt(f" (`{show::text(cx, op)}: {kind_name(k)}`)"),
+        None => String::new(),
+    };
+    let who = callee(cx, f, v);
+    let out = told(
+        f"{who} holds {lead}{joined(&all, " and ")} across {aborts} that the `{key(cx, f, u, b)}` capability supplied for `{asked_of(cx, f, v, n.of)}` unwinds past{kind}: guard {each} with `… on_abort {{ … }}` where it may abort, or consume it before; else {who} requires {need(cx, f, v, n)}",
+    );
+    for &w in whys {
+        let (c, _) = root(cx, f, v, n, w, &mut Buf::new());
+        out = out.note(c.line, f"{c.rule.name()}: {c.text}").cause(c.rule, c.line, &c.text);
+        bares(&c, &mut out.bare)
+    };
+    Some(guarded(cx, f, whys, out))
+}
+
+// `t` with the guard of each value that `whys` find unguarded, once at each place.
+fn guarded(cx: &mut Cx, f: &Follow, whys: &Buf<Why>, t: Told) -> Told with Alloc, Panic {
+    let had: Buf<(u32, String)> = Buf::new();
+    for &w in whys {
+        let w = w;
+        for _ in 0..f.units.len() {
+            let Why::By(Because::Through(_, to, m)) = w else { break };
+            w = causes(cx, f, to, m).first().copied() ?? break
+        };
+        let Why::By(Because::Edge(i)) = w else { continue };
+        let (_, x) = edge::unguarded(cx, i) ?? continue;
+        let (late, _) = edge::fault(cx, f, i);
+        if had.iter().any(|h| h.0 == late.at && h.1 == x) { continue };
+        had.push((late.at, x));
+        t = edge::guarded(cx, i, t)
+    };
+    t
+}
+
+// The body of `pub` unit `v` needs `ns` of one parameter, which its bound does not say.
+pub fn undeclared(cx: &mut Cx, f: &Follow, v: usize, ns: &Buf<Need>) -> Told with Alloc, Panic {
+    let caps = f.caps_of(cx, v);
+    let of = ns[0].of;
+    let Unit_::Fn(g) = f.units[v].is else { return told("") };
+    let own = rows(&cx.prog.caps, caps)[usize::from(of)];
+    let whole = show::cap_decl(cx, own) ?? return told("");
+    let needs: Buf<String> = Buf::new();
+    // What of the bound follows its ops and its words.
+    let after_words = String::new();
+    let (lost, vals): (Buf<String>, Buf<String>) = (Buf::new(), Buf::new());
+    let bare = true;
+    let found: Buf<Bare> = Buf::new();
+    let cures: Buf<Cure> = Buf::new();
+    let notes: Buf<(u32, String)> = Buf::new();
+    let seen: Buf<(u32, String)> = Buf::new();
+    for &n in ns {
+        let req = need(cx, f, v, n);
+        match n.is {
+            Steady(op) | Kind(op, _) => {
+                let had = f.kind_of(cx, caps, By::Param(of), op) ?? Kind::Terminal;
+                let kind = if let What::Kind(_, k) = n.is { k } else { steady(had) };
+                let op = show::text(cx, op);
+                lost.push(String::from_fmt(f"a `{kind_name(had)}` `{op}`"));
+                whole.bound.kinds.retain(|k| k.op != op);
+                whole.bound.kinds.push(ast::OpKind { op, kind })
+            },
+            Is(is) => {
+                whole.bound.opt_in.retain(
+                    |o| match *o {
+                        Migrates => !(is is Nature::Stays),
+                        Cross => !(is is Nature::Local),
+                    },
+                );
+                let a = word_of(is);
+                if !whole.bound.attrs.contains(&a) { whole.bound.attrs.push(a) }
+            },
+            _ => {
+                let w = attribute(cx, f, v, n);
+                if w.as_bytes() == b"terminates" {
+                    whole.bound.attrs.push(BoundAttr::Terminates)
+                } else {
+                    after_words.push_fmt(f" {w}")
+                }
+            },
+        };
+        let whys = causes(cx, f, v, n);
+        let (owes, first) = (false, notes.len());
+        for &w in &whys {
+            let (c, _) = root(cx, f, v, n, w, &mut Buf::new());
+            // A need before it was asked by that too.
+            if n.is is What::Row(_) && seen.contains(&(place(cx, f, w), c.text.clone())) {
+                continue
+            };
+            seen.push((place(cx, f, w), c.text.clone()));
+            let also = if notes.len() == first { "" } else { " also" };
+            notes.push(
+                (place(cx, f, w), String::from_fmt(
+                    f"{req}{also} required: {c.rule.name()}: {c.text}",
+                )),
+            );
+            if cures.is_empty() { cures.append(&mut c.cures) };
+            bares(&c, &mut found);
+            if let Why::By(Because::Edge(i)) = w {
+                if let Some((x, _)) = edge::unguarded(cx, i) {
+                    owes = true;
+                    let x = String::from_fmt(f"`{x}`");
+                    if !vals.contains(&x) { vals.push(x) }
+                }
+            }
+        };
+        bare &= owes;
+        needs.push(req)
+    };
+    let (lead, after) = if bare && !vals.is_empty() {
+        let by = if lost.is_empty() {
+            String::new()
+        } else {
+            String::from_fmt(f", which excludes callers that supply {joined(&lost, " or ")}")
+        };
+        (String::from_fmt(f"guard {joined(&vals, ", ")} (`… on_abort {{ … }}`), or "), by)
+    } else {
+        (String::new(), String::new())
+    };
+    let bound = String::from_fmt(f"{In(&whole.bound)}{after_words}");
+    let before = String::from_fmt(
+        f"`{show::text(cx, cx.prog.fun(g).name)}` is `pub`, and its body needs {joined(&needs, ", ")}: {lead}declare `",
+    );
+    // The region of an allocator that names none goes unsaid.
+    if whole.region.as_ref().is_some_and(|r| r.as_bytes() == b"_") { whole.region = None };
+    let declared = String::from_fmt(f"{In(&whole)}{after_words}");
+    let out = told(f"{before}{declared}`{after}");
+    for (l, t) in &notes { out = out.note(*l, t) };
+    cures.push(Cure::Declares { line: own.line, bound, before, after });
+    out.cures = cures;
+    out.bare = found;
+    let all: Buf<Why> = Buf::new();
+    for &n in ns { all.extend_from_slice(&causes(cx, f, v, n)) };
+    guarded(cx, f, &all, out).fix(
+        f"declare `{declared}` for `{show::cap_param(cx, own)}`",
+        FixClass::Suggestion,
+        Spot::At(own.line),
+        &declared,
+    )
+}
+
+fn word_of(is: Nature) -> BoundAttr {
+    match is {
+        Stays => BoundAttr::Any,
+        Quiet => BoundAttr::Quiet,
+        Local => BoundAttr::Local,
+        Shared => BoundAttr::Shared,
+        Forget => BoundAttr::Forget,
+        Portable => BoundAttr::Portable,
+        Unpinned => BoundAttr::Unpinned,
+    }
+}
+
+// What a need that no code asks for comes of: the bound says it, or a `pub` one does by saying nothing.
+fn unsaid(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    b: By,
+    v: usize,
+    n: Need,
+    says: Bool,
+    req: &String,
+) -> String with Alloc, Panic {
+    if !says {
+        let by = match n.is {
+            Is(Nature::Stays) => "migrates",
+            Is(Nature::Local) => "cross",
+            Steady(op) | Kind(op, _) if op == name::PANIC_OP => {
+                let own = if vouches(cx, f, v) {
+                    ", or, where the `unsafe` code it reaches stands a panic that unwinds, declare `{panic: raise}`"
+                } else {
+                    ""
+                };
+                return String::from_fmt(
+                    f"{req}, as its interface says; install a `terminal` handler around the call (`PanicIsFatal`){own}",
+                )
+            },
+            _ => "",
+        };
+        if by.len() != 0 {
+            return String::from_fmt(
+                f"{req}, the `pub` default; `{asked_of(cx, f, v, n.of)}` may declare `{by}`",
+            )
+        }
+    };
+    let fix = match n.is {
+        Is(is) if is is Nature::Shared | Nature::Portable => shares(cx, f, u, b, is),
+        _ => None,
+    };
+    match fix {
+        Some(s) => String::from_fmt(f"{req}, as declared: {s}"),
+        None => String::from_fmt(f"{req}, as declared"),
+    }
+}
+
+fn vouches(cx: &Cx, f: &Follow, v: usize) -> Bool with Panic {
+    let Unit_::Fn(g) = f.units[v].is else { return false };
+    cx.prog.fun(g).public
+}
+
+// Whether a `pub` function's bound gives `n` for what it does not say.
+fn is_default(cx: &Cx, f: &Follow, v: usize, n: Need) -> Bool with Panic {
+    let (Unit_::Fn(g), What::Is(is)) = (f.units[v].is, n.is) else { return false };
+    let Some(t) = cap_at(cx, f.caps_of(cx, v), n.of) else { return false };
+    cx.prog.fun(g).public && is is Nature::Stays | Nature::Local && says(cx, t, true, is)
+}
+
+// Whether the parameter's own bound says `n`.
+fn is_declared(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Bool with Alloc, Panic {
+    let Some(t) = cap_at(cx, f.caps_of(cx, v), n.of) else { return false };
+    if let What::Is(is) = n.is {
+        let b = cx.types.bound_of(t.bound);
+        let said = word_of(is);
+        return cx.types.attrs.at(b.attrs).iter().any(|x| *x == said)
+    };
+    let own = declared(cx, f, v, false);
+    rows_of(cx, f.caps_of(cx, v), &mut own);
+    own.contains(&n)
+}
+
+// How `b`, a token that is to go to another thread or to several, may be made to; or why it may not.
+fn shares(cx: &mut Cx, f: &Follow, u: usize, b: By, is: Nature) -> Option<String> with
+    Alloc,
+    Panic,
+{
+    let word = if is is Nature::Shared { "shared" } else { "portable" };
+    if let By::Param(_) = b {
+        return Some(
+            String::from_fmt(
+                f"write `{word}` in the row of the capability parameter it is passed in",
+            ),
+        )
+    };
+    if would_port(cx, f, u, b) {
+        let By::Installed(h, _, _) = b else { return None };
+        return Some(
+            String::from_fmt(f"declare `{show::text(cx, cx.prog.handler(h).name)}` `shared`"),
+        )
+    };
+    if portable::token(cx, f, u, b) is Stays::Always || portable::behind(cx, f, u, b) {
+        return Some(
+            String::from_fmt(
+                f"its token may not change threads ({say_token::why(cx, f, u, b, true)})",
+            ),
+        )
+    };
+    if is is Nature::Shared && b is By::Installed(_, _, _) {
+        Some(String::from_str("a token its handler is given is not `shared` and portable"))
+    } else {
+        None
+    }
+}
+
+// Whether the token would go anywhere were its handler declared `shared`.
+fn would_port(cx: &mut Cx, f: &Follow, u: usize, b: By) -> Bool with Alloc, Panic {
+    let By::Installed(h, c, _) = b else { return false };
+    let h = cx.prog.handler(h);
+    let ts = f.fields_of(cx, u, c);
+    if !(h.recv is Recv::Excl) || portable::writes(cx, h, ts) { return false };
+    if !portable::has_portable_fields(cx, h, ts) { return false };
+    if let Some(ts) = ts {
+        for &t in cx.types.tys(ts) {
+            if cx.ty(t) is Ty::Borrow(Mutability::Mut, _) { return false }
+        }
+    };
+    let all = f.reached(cx, u, b);
+    for &g in &all[1..] { if portable::token(cx, f, u, g) is Stays::Always { return false } };
+    true
+}
+
+// What `b` is, that it does not meet `n`, where the need alone does not say.
+fn lacks(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    at: usize,
+    b: By,
+    v: usize,
+    n: Need,
+    given: &[By],
+    asked: Bool,
+) -> String with Alloc, Panic {
+    match n.is {
+        Steady(op) | Kind(op, _) => match supplies(cx, f, u, b, op) {
+            Some(k) => String::from_fmt(f"it supplies `{show::text(cx, op)}: {kind_name(k)}`; "),
+            None => String::new(),
+        },
+        Is(Nature::Shared | Nature::Portable) if asked && b is By::Installed(_, _, _) => {
+            let stays = portable::token(cx, f, u, b) is Stays::Always
+                || portable::behind(cx, f, u, b);
+            if !stays || would_port(cx, f, u, b) { return String::new() };
+            String::from_fmt(
+                f"its token may not change threads ({say_token::why(cx, f, u, b, true)}); ",
+            )
+        },
+        Inside(j) => {
+            let of = given.get(usize::from(j)).copied() ?? return String::new();
+            String::from_fmt(
+                f"its `with` is not inside that of the `{key(cx, f, u, of)}` supplied for `{asked_of(cx, f, v, j)}`; ",
+            )
+        },
+        Within(j) => {
+            let x = if let Tie::Since(_, x) = f.tie_at(at, j) {
+                show::text(cx, x)
+            } else {
+                String::new()
+            };
+            let p = value(cx, f, v, j);
+            let code = if let Unit_::Fn(g) = f.units[v].is {
+                let t = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(j)].ty;
+                cx.ty(t) is Ty::Fn(_)
+            } else {
+                false
+            };
+            if code {
+                String::from_fmt(
+                    f"the callback passed for `{p}` captures `{x}`, which is not bound outside its `with`; ",
+                )
+            } else {
+                String::from_fmt(
+                    f"argument `{p}` borrows `{x}`, which is not bound outside its `with`; ",
+                )
+            }
+        },
+        _ => String::new(),
+    }
+}
+
+fn supplies(cx: &Cx, f: &Follow, u: usize, b: By, op: Name) -> Option<Kind> with Panic {
+    if !(b is By::Param(_)) { return f.kind_of(cx, f.caps_of(cx, u), b, op) };
+    let k = f.kind_of(cx, f.caps_of(cx, u), b, op)?;
+    // The root's `Panic` halts.
+    if f.is_root(cx, u) && op == name::PANIC_OP { return Some(Kind::Terminal) };
+    Some(k)
+}
+
+// Why unit `v` needs `n`, in the order its code is judged.
+fn causes(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Why> with Alloc, Panic {
+    let (out, last): (Buf<Why>, Buf<Why>) = (Buf::new(), Buf::new());
+    for c in &own(cx, f, v, n) {
+        out.push(Why::Own(cx.names.of(c.text.as_bytes()), c.rule, c.line))
+    };
+    for k in 0..cx.askings.len() {
+        let a = cx.askings[k];
+        if a.unit != v || !is_same(a.need, n) { continue };
+        // One need of a parameter hides what its callees need of it too.
+        if a.by is Because::Through(_, _, _) && !out.is_empty() { continue };
+        // What a `finally` does as cleanup is asked past its `with`, once it is judged itself.
+        let late = f.units[v].is is Unit_::Finally(_)
+            && match a.by {
+                Edge(i) => {
+                    let (why, _) = edge::fault(cx, f, i);
+                    why.rule is Rule::OnAbort
+                },
+                Told(rule, _, _, _) => rule is Rule::OnAbort,
+                _ => false,
+            };
+        if late { last.push(Why::By(a.by)) } else { out.push(Why::By(a.by)) }
+    };
+    out.append(&mut last);
+    if !out.is_empty() {
+        if let Some(c) = beside(cx, f, v, n) {
+            out.push(Why::Own(cx.names.of(c.text.as_bytes()), c.rule, c.line))
+        }
+    };
+    out
+}
+
+// What asks `n` of the parameter again, by the kind of code that unit `v` is.
+fn beside(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Option<Cause> with Alloc, Panic {
+    if !(n.is is What::Steady(_)) { return None };
+    match f.units[v].is {
+        Clause(h, k) => {
+            let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+            if !(c.kind is Kind::Linear) { return None };
+            for &a in &f.acts(v) {
+                if !needs(cx, f, v, a, n) { continue };
+                let t = say_conform::escapes(cx, h, c.op, c.kind, Edges { a: true, s: false });
+                return Some(cause(Rule::Conform, a.line, t))
+            };
+            None
+        },
+        _ => None,
+    }
+}
+
+enum Why: forget copy {
+    Own(Name, Rule, u32),
+    By(Because),
+}
+
+// Where the code is that needs it.
+fn place(cx: &Cx, f: &Follow, w: Why) -> u32 with Alloc, Panic {
+    match w {
+        Own(_, _, l) => l,
+        By(Because::Edge(i)) => {
+            let (late, _) = edge::fault(cx, f, i);
+            late.at
+        },
+        By(Because::Told(_, l, _, _) | Because::Through(l, _, _) | Because::Held(_, _, l)) => l,
+    }
+}
+
+// What `w` comes down to, and what the innermost code needs; each call on the way there in `hops`.
+fn root(cx: &mut Cx, f: &Follow, v: usize, n: Need, w: Why, hops: &mut Buf<(u32, String)>) -> (
+    Cause,
+    String,
+) with Alloc, Panic {
+    let (v, n, w) = (v, n, w);
+    for _ in 0..f.units.len() {
+        let c = match w {
+            Own(t, rule, line) => cause(rule, line, told(&show::text(cx, t))),
+            By(Because::Told(rule, line, t, narrows)) => {
+                let t = told(&show::text(cx, t));
+                if let Some(i) = narrows {
+                    if let Some(n) = say_move::narrows(cx, f, v, &[(i, true)]) {
+                        t = t.cure(Cure::Narrows(n))
+                    }
+                };
+                cause(rule, line, t)
+            },
+            By(Because::Held(h, m, line)) => {
+                let (rule, t) = extent::says(cx, f, v, h, m);
+                cause(rule, line, t)
+            },
+            By(Because::Edge(i)) => {
+                let (late, t) = edge::fault(cx, f, i);
+                if let Some((u, a)) = edge::cut(cx, f, i) { t = say_edge::edge(cx, f, u, a) };
+                cause(late.rule, late.at, t)
+            },
+            By(Because::Through(line, to, m)) => {
+                let next = causes(cx, f, to, m);
+                let said = is_declared(cx, f, to, m);
+                if let (Some(&x), false) = (next.first(), said) {
+                    hops.push(
+                        (line, String::from_fmt(
+                            f"{callee(cx, f, to)} needs {need(cx, f, to, m)} here",
+                        )),
+                    );
+                    v = to;
+                    n = m;
+                    w = x;
+                    continue
+                };
+                let req = need(cx, f, to, m);
+                let tail = unsaid(cx, f, v, By::Param(n.of), to, m, said, &req);
+                let text = String::from_fmt(
+                    f"the `{key(cx, f, v, By::Param(n.of))}` capability supplied for `{asked_of(cx, f, to, m.of)}` does not satisfy {callee(cx, f, to)}'s bound: {tail}",
+                );
+                cause(Rule::Bound, line, told(&text))
+            },
+        };
+        return (c, need(cx, f, v, n))
+    };
+    (cause(Rule::Bound, NOWHERE, told("")), need(cx, f, v, n))
+}
+
+// What the code of unit `v` does that breaks a rule unless its parameter gives `n`, where that is
+// what kind of code it is (check::supply `needed`).
+fn own(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Cause> with Alloc, Panic {
+    let out: Buf<Cause> = Buf::new();
+    let is = f.units[v].is;
+    for &a in &f.acts(v) {
+        if needs(cx, f, v, a, n) {
+            match (is, n.is) {
+                (Clause(h, k), What::Steady(_)) => {
+                    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+                    if c.kind is Kind::Tail | Kind::Terminal {
+                        let es = Edges { a: true, s: false };
+                        out.push(
+                            cause(
+                                Rule::Conform,
+                                a.line,
+                                say_conform::escapes(cx, h, c.op, c.kind, es),
+                            ),
+                        )
+                    }
+                },
+                (Clause(h, k), What::Terminates) => {
+                    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+                    if c.kind is Kind::Terminal {
+                        out.push(cause(Rule::Conform, a.line, say_conform::endless(cx, c.op)))
+                    }
+                },
+                (Glue(d), What::Steady(_)) => {
+                    let of = cx.prog.data(d);
+                    out.push(
+                        cause(
+                            Rule::DropRow,
+                            a.line,
+                            told(f"drop glue of `{show::text(cx, of.name)}` may abort"),
+                        ),
+                    )
+                },
+                (Fn(g), What::Steady(_)) => if let Some(l) = cx.prog.fun(g).limit {
+                    if !l.aborts {
+                        let es = Edges { a: true, s: false };
+                        out.push(
+                            cause(
+                                Rule::Residual,
+                                a.line,
+                                say_supply::takes(cx, f, v, Site::Body(g), l, es),
+                            ),
+                        )
+                    }
+                },
+                _ => (),
+            }
+        };
+        if !out.is_empty() { return out }
+    };
+    let (from, to) = f.places(v);
+    for at in from..to {
+        let a = f.act(at);
+        let Did::Halts(Given_::Literal(c), b, op) = a.did else { continue };
+        if !halts_well(cx, f, v, c) { continue };
+        for &x in &f.acts_of(v, c) {
+            if !needs(cx, f, v, x, n) { continue };
+            let why = if n.is is What::Terminates {
+                Unwell::Endless
+            } else {
+                Unwell::Takes(Edges { a: true, s: false })
+            };
+            out.push(
+                cause(Rule::Conform, f.call_at(at), say_conform::unwell(cx, f, v, b, op, why)),
+            );
+            break
+        }
+    };
+    tasks(cx, f, v, n, &mut out);
+    out
+}
+
+// Whether `a` does what a parameter that gives `n` rules out.
+fn needs(cx: &mut Cx, f: &Follow, v: usize, a: Act, n: Need) -> Bool with Alloc, Panic {
+    match n.is {
+        Steady(op) | Kind(op, _) => {
+            let k = f.kind_of(cx, f.caps_of(cx, v), By::Param(n.of), op) ?? return false;
+            if !aborts(k) || k is Kind::Once && a.shielded { return false };
+            f.entered(cx, v, a).iter().any(
+                |e| e.1 == op && if let By::Param(i) = e.0 { i == n.of } else { false },
+            )
+        },
+        Terminates => f.performed(cx, a, false).iter().any(|r| r.of == Some(n.of)),
+        _ => false,
+    }
+}
+
+// The same of the tasks it hands to an executor (check::supply `tasks`).
+fn tasks(cx: &mut Cx, f: &Follow, v: usize, n: Need, out: &mut Buf<Cause>) with Alloc, Panic {
+    let made = NOWHERE;
+    for &a in &f.written(v) {
+        if let Did::Task(c, _, _, _) = a.did { made = cx.row.written_at(v, c) };
+        match (a.did, n.is) {
+            (Did::Keeps(By::Param(of), j), What::Within(i)) if of == n.of && i == j => {
+                let g = value(cx, f, v, j);
+                let ends = until(cx, f, v, By::Param(of));
+                let is = if let Unit_::Fn(g) = f.units[v].is {
+                    Some(cx.ty(rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(j)].ty))
+                } else {
+                    None
+                };
+                let code = is is Some(Ty::Fn(_));
+                // What a borrow it was given is of.
+                let star = if is is Some(Ty::Borrow(_, _)) { "*" } else { "" };
+                let t = if code {
+                    told(
+                        f"{ends}, and it calls callback `{g}`, whose captures its caller bound and which may end first: install the executor inside what `{g}` captures (`inside({g})` on its bound), or write the code the task runs in its literal",
+                    )
+                } else {
+                    told(f"{ends}, and it captures `{star}{g}`, which may end first")
+                };
+                // The task is told of right before.
+                out.push(cause(Rule::Escape, if made == NOWHERE { a.line } else { made }, t))
+            },
+            (Did::Task(c, b, op, _), What::Inside(j)) => {
+                let execs = f.executors(cx, v, b, op);
+                if !execs.iter().any(|e| if let By::Param(i) = *e { i == n.of } else { false }) {
+                    continue
+                };
+                let used = false;
+                for &x in &f.acts_of(v, c) {
+                    let all = f.held_by(cx, x);
+                    for &(b, _) in &f.entered(cx, v, x) { all.push(b) };
+                    for &b in &all { if let By::Param(i) = b { if i == j { used = true } } }
+                };
+                if !used { continue };
+                let ends = until(cx, f, v, b);
+                let x = asked_of(cx, f, v, j);
+                out.push(
+                    cause(
+                        Rule::Escape,
+                        cx.row.written_at(v, c),
+                        told(f"{ends}, and it captures `{x}`, which may end first"),
+                    ),
+                )
+            },
+            (Did::Task(c, b, _, _), What::Steady(op)) => {
+                let k = f.kind_of(cx, f.caps_of(cx, v), By::Param(n.of), op) ?? continue;
+                if !aborts(k) { continue };
+                let line = NOWHERE;
+                for &x in &f.acts_of(v, c) {
+                    if line == NOWHERE && needs(cx, f, v, x, n) { line = x.line }
+                };
+                if line == NOWHERE { continue };
+                let p = asked_of(cx, f, v, n.of);
+                out.push(
+                    cause(
+                        Rule::Held,
+                        line,
+                        told(
+                            f"this task may abort through `{p}`, which is not the executor it is handed to: a task runs where `{key(cx, f, v, executor(cx, f, v, b))}`'s clauses resume it, outside this code, and takes edges only to that handler; handle the error inside the task and hand the outcome back through a `Join`, or perform on the executor",
+                        ),
+                    ),
+                )
+            },
+            _ => (),
+        }
+    }
+}
+
+fn until(cx: &Cx, f: &Follow, v: usize, b: By) -> String with Alloc, Panic {
+    String::from_fmt(
+        f"a `held` argument is a task that may run until `{key(cx, f, v, executor(cx, f, v, b))}`'s `finally` ends",
+    )
+}
+
+// The initialiser of a `const` uses what no compile time has.
+pub fn initial(cx: &Cx, x: Name, e: EffectId) -> Told with Alloc, Panic {
+    told(
+        f"the initialiser of `{show::text(cx, x)}` uses `{show::effect(cx, e)}`, which the compile-time root does not supply: it supplies only `Alloc` and `Free` over `ct`, and `Panic`",
+    )
+}
+
+// The root's own capability for a parameter of the foreign handler `h` does not meet `n`.
+pub fn foreign(cx: &mut Cx, f: &Follow, v: usize, h: HandlerId, n: Need) -> Told with Alloc, Panic {
+    let h = show::text(cx, cx.prog.handler(h).name);
+    told(
+        f"the root supplies `{h}` its own `{key(cx, f, v, By::Param(n.of))}`, and `{h}`'s clauses need {need(cx, f, v, n)}",
+    )
+}
+
+// What a clause of `h`, or its `finally`, holds as it resumes a body, by `t`, is its thread's.
+pub fn pins(cx: &Cx, h: HandlerId, by: Unit_, t: &Told) -> String with Alloc, Panic {
+    let what = if by is Unit_::Finally(_) {
+        "a resumed body never migrates the task"
+    } else {
+        "a clause returns from `resume` on the thread it was entered on (its token stays on one thread)"
+    };
+    String::from_fmt(
+        f"`{show::text(cx, cx.prog.handler(h).name)}` needs: {what}: R-Migrate: {t.text}",
+    )
+}
+
+// What the body of a `with` lacks that the clauses of `h` assume of it; where it leaves without them.
+pub fn body(cx: &Cx, h: HandlerId, lacks: &Buf<String>) -> Told with Alloc, Panic {
+    let h = show::text(cx, cx.prog.handler(h).name);
+    told(
+        f"the body of this `with` does not satisfy what `{h}`'s clauses assume of it, its answer bound and resume envelope: {joined(lacks, "; ")}",
+    )
+}

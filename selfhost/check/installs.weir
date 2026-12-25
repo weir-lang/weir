@@ -5,27 +5,35 @@
 // one is noted there (`note_hand`), and each use of the handler, its `canon` declaration and each
 // place that resolves one, is kept until every body has been (`keep`, `installs`).
 use std::buf::{Buf};
+use std::string::{String};
+use ast::{GroundAtom};
+use check::canon::{row_of};
 use check::cx::{Bound, Cx};
-use check::decl::{EffectAt, Handler, HandlerId, Item};
-use check::droprow::{From, Supply, ended_in, row, supplied};
+use check::decl::{Canon, EffectAt, Handler, HandlerId, Item};
+use check::droprow::{ended_in, glues, row};
+use check::ending::{End, end, ending, judge};
 use check::fix::{Given, serves_as};
-use check::owner::{owner_of};
+use check::numbers::{DeriveRenumber, Renumber, Shifts};
 use check::report::{Report, Rule};
+use check::row::{Atom, Follow, rank};
+use check::say_drop;
+use check::say_drop::{Held, Install, Stock};
+use check::show;
 use check::types::{EffectId, NO_TYS, ParamId, Region, TyId};
 use elab::name;
-use elab::name::{Name};
 use table::{Span, put, rows};
 
 // Who destroys a value of a handler's type parameter, by what it has to do it with.
 pub enum By: forget copy {
     // A clause: all the handler takes.
     Clause,
-    // Code it is handed to, for that code's parameter, which has no bound: nothing.
-    Unbound(ParamId),
-    // Code whose `drops` bound supplies these.
-    Bound(Span<EffectId>),
+    // Code it is handed to, with these: where that code destroys values of its own parameter, if
+    // that says nothing of what ends them.
+    Handed(Option<ParamId>, Span<Held>),
     // A canonical handler, for its parameter: what it takes.
     Canonical(HandlerId, ParamId),
+    // Raw storage in this region, by its `free` (R-TypeBound clause 10).
+    Raw(Region),
 }
 
 struct Hand: forget copy {
@@ -33,38 +41,27 @@ struct Hand: forget copy {
     by: By,
 }
 
-// What the `drops` bound of a type parameter in an argument needs, and the region it serves.
-struct Need: forget copy {
-    effect: EffectId,
-    region: Option<Region>,
-}
-
-// Argument `ty` for parameter `of` of `user`, at `line`.
+// Argument `arg` for parameter `of` of `user`.
 struct Kept: forget copy {
     user: User,
     of: ParamId,
-    ty: TyId,
-    // The region the installation's capabilities serve; at a declaration, any it names.
-    served: Option<Region>,
-    // The regions `ty` names whose owner is in scope there, which reclaims them.
-    owned: Span<Region>,
-    needs: Span<Need>,
-    line: u32,
+    arg: End,
 }
 
 // What a type argument is handed to.
 pub enum User: forget copy {
-    Handler(HandlerId),
+    // A canonical handler, the region the installation's capabilities serve, and the declaration that a
+    // resolution found it by.
+    Handler(HandlerId, Region, Option<Canon>),
     // Drop glue given these capabilities (R-DropRow clause 16).
     Glue(Span<Given>),
 }
 
 pub struct Installs {
     given: Buf<Given>,
+    held: Buf<Held>,
     hands: Buf<Hand>,
     kept: Buf<Kept>,
-    owned: Buf<Region>,
-    needs: Buf<Need>,
 }
 
 impl Installs {
@@ -78,15 +75,29 @@ impl Installs {
     }
 
     pub fn new() -> Installs with Alloc {
-        Installs {
-            given: Buf::new(),
-            hands: Buf::new(),
-            kept: Buf::new(),
-            owned: Buf::new(),
-            needs: Buf::new(),
-        }
+        Installs { given: Buf::new(), held: Buf::new(), hands: Buf::new(), kept: Buf::new() }
+    }
+
+    // Counts its rows into where those noted after go.
+    pub fn counts(&self, at: &mut Shifts) with Panic {
+        at.given += self.given.len();
+        at.held += self.held.len()
+    }
+
+    // Adds what `later`, renumbered, notes.
+    pub fn append(&mut self, later: Installs) with Alloc {
+        self.given.append(&mut later.given);
+        self.held.append(&mut later.held);
+        self.hands.append(&mut later.hands);
+        self.kept.append(&mut later.kept)
     }
 }
+
+impl Renumber for Hand = DeriveRenumber;
+impl Renumber for Kept = DeriveRenumber;
+impl Renumber for By = DeriveRenumber;
+impl Renumber for User = DeriveRenumber;
+impl Renumber for Installs = DeriveRenumber;
 
 // Notes that `by` destroys a value of type `t`, where the code is a handler's.
 pub fn note_hand(cx: &mut Cx, t: TyId, by: By) with Alloc, Panic {
@@ -97,108 +108,232 @@ pub fn note_hand(cx: &mut Cx, t: TyId, by: By) with Alloc, Panic {
     }
 }
 
+// Notes that code out of view destroys a value of type `t` with `got`: where it destroys what its own
+// parameter `p` stands for, if there is one.
+pub fn note_pool(cx: &mut Cx, t: TyId, got: &[Given], p: Option<ParamId>) with Alloc, Panic {
+    let Some(Item::Handler(h)) = cx.item(cx.here.unit) else { return };
+    if !cx.types.has_params(t) { return };
+    let free = cx.effect_named(name::FREE);
+    let out: Buf<Held> = Buf::new();
+    for c in rows(&cx.prog.caps, cx.prog.handler(h).caps) {
+        let Some(Bound::Cap(id)) = cx.lookup(c.name) else { continue };
+        let at = cx.cap_of(id);
+        let of = at.of ?? continue;
+        let effect = of.effect;
+        let whole = got.iter().any(|g| g.cap == Some(id) && g.of.effect == effect);
+        let frees = false;
+        if let Some(e) = free {
+            for &g in got {
+                frees |= g.cap == Some(id)
+                    || at.region.is_some() && g.region == at.region && serves_as(cx, g, e)
+            }
+        };
+        if whole || frees && free == Some(effect) {
+            out.push(Held { cap: c.name, effect, free: false })
+        };
+        let less = ending(cx, effect);
+        if frees && less != effect { out.push(Held { cap: c.name, effect: less, free: true }) }
+    };
+    let held = put(&mut cx.installs.held, &out);
+    note_hand(cx, t, By::Handed(p, held))
+}
+
+// Notes that a handler's code puts values of its parameter `of` in raw storage in `r`.
+pub fn note_stored(cx: &mut Cx, of: ParamId, r: Region) with Alloc {
+    cx.installs.hands.push(Hand { of, by: By::Raw(r) })
+}
+
 // Keeps that glue given `got` holds a `ty` for its struct's parameter `of`.
 pub fn keep_glue(cx: &mut Cx, got: &[Given], of: ParamId, ty: TyId) with Alloc, Panic {
     let got = put(&mut cx.installs.given, got);
-    let r = cx.here.ambient;
-    keep(cx, User::Glue(got), of, ty, Some(r))
+    keep(cx, of, ty, User::Glue(got), false)
 }
 
-// Keeps the use of `user` at `ty` for its parameter `of`; `served` is none at a `canon` declaration,
-// whose own parameters' bounds name effects.
-pub fn keep(cx: &mut Cx, user: User, of: ParamId, ty: TyId, served: Option<Region>) with
-    Alloc,
-    Panic,
-{
+// Keeps the use of `user` at `ty` for its parameter `of`. `declared`: a `canon` declaration's own, where
+// no capability is in scope.
+pub fn keep(cx: &mut Cx, of: ParamId, ty: TyId, user: User, declared: Bool) with Alloc, Panic {
     if cx.types.has_error(ty) { return };
-    let named: Buf<Region> = Buf::new();
-    cx.types.regions(ty, &mut named);
-    let owned: Buf<Region> = Buf::new();
-    for &r in &named { if owner_of(cx, r).is_some() { owned.push(r) } };
-    let needs: Buf<Need> = Buf::new();
-    for &p in &ended_in(cx, ty) {
-        let ns = cx.prog.tparam(p).drops ?? continue;
-        for &n in rows(&cx.prog.names, ns) {
-            needs.push(if served.is_none() { atom(cx, n) } else { held(cx, n) } ?? continue)
-        }
-    };
-    let owned = put(&mut cx.installs.owned, &owned);
-    let needs = put(&mut cx.installs.needs, &needs);
-    let line = cx.at;
-    cx.installs.kept.push(Kept { user, of, ty, served, owned, needs, line })
-}
-
-fn atom(cx: &Cx, n: Name) -> Option<Need> {
-    Some(Need { effect: cx.effect_named(n)?, region: None })
-}
-
-fn held(cx: &Cx, n: Name) -> Option<Need> with Panic {
-    let Some(Bound::Cap(c)) = cx.lookup(n) else { return None };
-    let c = cx.cap_of(c);
-    Some(Need { effect: c.of?.effect, region: c.region })
+    let arg = end(cx, ty, cx.at, declared);
+    cx.installs.kept.push(Kept { user, of, arg })
 }
 
 // Judges the uses kept, once every body is judged.
-pub fn installs(cx: &mut Cx) with Alloc, Panic, Report {
+pub fn installs(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
     for i in 0..cx.installs.kept.len() {
         let k = cx.installs.kept[i];
-        cx.at = k.line;
-        let h = match k.user {
-            Handler(h) => cx.prog.handler(h),
+        match k.user {
+            Handler(h, served, by) => installed(cx, f, k, h, served, by),
             Glue(got) => {
                 if !cx.ended.contains(&k.of) { continue };
                 let caps = Buf::from_slice(rows(&cx.installs.given, got));
-                supply(cx, k, caps);
-                continue
+                let f = if caps.is_empty() { Some(f) } else { None };
+                judge(cx, k.arg, caps, Rule::DropRow, Stock::Glue(k.of), f)
             },
-        };
-        // The handlers the value reaches, each with the parameter it is one of.
-        let met: Buf<(Handler, ParamId)> = Buf::new();
-        met.push((h, k.of));
-        let next = 0usize;
-        while next < met.len() {
-            let (h, of) = met[next];
-            next += 1;
-            handed(cx, k, h, of, &mut met)
         }
     }
 }
 
-// Judges the use `k` against what `h` destroys values of its parameter `of` with, and adds the
-// canonical handlers it hands them to.
-fn handed(cx: &mut Cx, k: Kept, h: Handler, of: ParamId, met: &mut Buf<(Handler, ParamId)>) with
+// Judges the use `k` of the canonical handler `h` against what it destroys values with.
+fn installed(cx: &mut Cx, f: &Follow, k: Kept, h: HandlerId, region: Region, by: Option<Canon>) with
     Alloc,
     Panic,
     Report,
 {
-    if let Some(ns) = cx.prog.tparam(of).drops {
-        let es: Buf<EffectId> = Buf::new();
-        for c in rows(&cx.prog.caps, h.caps) {
-            if rows(&cx.prog.names, ns).contains(&c.name) {
-                let t = c.ty ?? continue;
-                es.push(ending(cx, t.effect))
-            }
-        };
-        judge(cx, k, &es);
-        return
+    let i = Install { handler: h, of: k.of, region, by };
+    let h = cx.prog.handler(h);
+    if let Some(es) = bounded(cx, h, k.of) {
+        let caps = supply(cx, region, &es);
+        judge(cx, k.arg, caps, Rule::DropRow, Stock::Declared(i), Some(f));
+        return reaches(cx, f, h, k.arg)
     };
-    for j in 0..cx.installs.hands.len() {
-        let a = cx.installs.hands[j];
-        if a.of != of { continue };
+    let asked: Buf<ParamId> = Buf::new();
+    let Uses { ends, held, raw } = uses(cx, h, k.of, &mut asked);
+    if ends {
         let es: Buf<EffectId> = Buf::new();
-        match a.by {
-            Clause => taken(cx, h, &mut es),
-            Unbound(p) => if !cx.ended.contains(&p) { continue },
-            Bound(s) => es.extend_from_slice(rows(&cx.prog.effect_ids, s)),
-            Canonical(h, p) => {
-                let known = false;
-                for &(_, q) in &*met { known |= p == q };
-                if !known { met.push((cx.prog.handler(h), p)) };
+        match &held {
+            None => taken(cx, h, &mut es),
+            Some(hs) => for h in hs { es.push(h.effect) },
+        };
+        let caps = supply(cx, region, &es);
+        judge(cx, k.arg, caps, Rule::DropRow, Stock::Row(i, held), Some(f));
+        reaches(cx, f, h, k.arg)
+    };
+    if raw.is_empty() { return };
+    let effect = cx.effect_named(name::FREE) ?? return;
+    let caps: Buf<Given> = Buf::new();
+    let regions: Buf<Region> = Buf::new();
+    for &r in &raw {
+        let r = if r == Region::Ambient { i.region } else { r };
+        regions.push(r);
+        caps.push(Given { of: EffectAt { effect, args: NO_TYS }, region: Some(r), cap: None })
+    };
+    judge(cx, k.arg, caps, Rule::DropRow, Stock::Stored(i, regions), Some(f))
+}
+
+// Judges what the glue of the value of `e`, which the clauses of canonical handler `h` destroy, does
+// with no capability: it is what an installation of the trait may do (R-Canon clause 7).
+fn reaches(cx: &mut Cx, f: &Follow, h: Handler, e: End) with Alloc, Panic, Report {
+    let of = h.effect ?? return;
+    let may = row_of(cx, of.effect);
+    taken(cx, h, &mut may);
+    let more: Buf<Atom> = Buf::new();
+    for &d in &glues(&row(cx, e.ty)) {
+        let u = f.glue(d) ?? continue;
+        for &m in f.atoms_in(u) {
+            let within = match m {
+                Ground(g) => g is GroundAtom::Diverge,
+                Effect(x) => may.iter().any(|&y| cx.prog.includes(y, x)),
+            };
+            if !within && !more.contains(&m) { more.push(m) }
+        }
+    };
+    if more.is_empty() { return };
+    more.sort_by_key(|&m| rank(m));
+    tells(Rule::Canon, e.line, || say_drop::outside(cx, h.name, of.effect, e.ty, &more))
+}
+
+// The capabilities of `h` that every code which its clauses hand a value for its parameter `of`, to destroy
+// it, has, as an entry calls them; `None` where they hand it to none, or its bound says.
+pub fn pool_of(cx: &Cx, h: HandlerId, of: ParamId) -> Option<Buf<String>> with Alloc, Panic {
+    if cx.prog.tparam(of).drops.is_some() { return None };
+    let Uses { held, .. } = uses(cx, cx.prog.handler(h), of, &mut Buf::new());
+    let out: Buf<String> = Buf::new();
+    for h in &held? {
+        out.push(String::from_fmt(f"{show::text(cx, h.cap)}{if h.free { " as Free" } else { "" }}"))
+    };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    Some(out)
+}
+
+// What the clauses of a handler do with values of a type parameter of its.
+struct Uses {
+    // Whether they destroy one, or hand it to code that does.
+    ends: Bool,
+    // What every code they hand one to has of the handler's capabilities; `None`: they hand it to
+    // none.
+    held: Option<Buf<Held>>,
+    // The raw storage they put one in.
+    raw: Buf<Region>,
+}
+
+// What the clauses of `h` do with values of its parameter `of`, one not in `asked`.
+fn uses(cx: &Cx, h: Handler, of: ParamId, asked: &mut Buf<ParamId>) -> Uses with Alloc, Panic {
+    asked.push(of);
+    let out = Uses { ends: false, held: None, raw: Buf::new() };
+    for a in &cx.installs.hands {
+        if a.of != of { continue };
+        let more: Buf<Held> = match a.by {
+            Clause => {
+                out.ends = true;
                 continue
             },
+            Handed(Some(p), _) if !cx.ended.contains(&p) => continue,
+            Handed(_, s) => Buf::from_slice(rows(&cx.installs.held, s)),
+            Raw(r) => {
+                if !out.raw.contains(&r) { out.raw.push(r) };
+                continue
+            },
+            Canonical(g, p) => {
+                if asked.contains(&p) { continue };
+                through(cx, h, cx.prog.handler(g), p, asked) ?? continue
+            },
         };
-        judge(cx, k, &es)
-    }
+        out.ends = true;
+        match &mut out.held {
+            Some(hs) => hs.retain(|h| more.iter().any(|m| m.cap == h.cap && m.free == h.free)),
+            None => out.held = Some(more),
+        }
+    };
+    out
+}
+
+// What the canonical handler `g`, which the clauses of `h` hand a value for its parameter `p`, has of
+// the capabilities of `h` to destroy it with; `None` where it destroys none.
+fn through(
+    cx: &Cx,
+    h: Handler,
+    g: Handler,
+    p: ParamId,
+    asked: &mut Buf<ParamId>,
+) -> Option<Buf<Held>> with Alloc, Panic {
+    let es: Buf<EffectId> = Buf::new();
+    match bounded(cx, g, p) {
+        Some(bound) => es.extend_from_slice(&bound),
+        None => {
+            let Uses { ends, held, raw } = uses(cx, g, p, asked);
+            if !ends && raw.is_empty() { return None };
+            match held {
+                None if ends => taken(cx, g, &mut es),
+                None => es.push(cx.effect_named(name::FREE)?),
+                Some(hs) => for h in &hs { es.push(h.effect) },
+            }
+        },
+    };
+    let out: Buf<Held> = Buf::new();
+    for c in rows(&cx.prog.caps, h.caps) {
+        let t = c.ty ?? continue;
+        let effect = t.effect;
+        let less = ending(cx, effect);
+        let whole = es.contains(&effect);
+        if whole { out.push(Held { cap: c.name, effect, free: false }) };
+        if less != effect && (whole || es.contains(&less)) {
+            out.push(Held { cap: c.name, effect: less, free: true })
+        }
+    };
+    Some(out)
+}
+
+// What the `drops` bound of parameter `of` of `h` gives, where it has one.
+fn bounded(cx: &Cx, h: Handler, of: ParamId) -> Option<Buf<EffectId>> with Alloc, Panic {
+    let ns = cx.prog.tparam(of).drops?;
+    let es: Buf<EffectId> = Buf::new();
+    for c in rows(&cx.prog.caps, h.caps) {
+        if rows(&cx.prog.names, ns).contains(&c.name) {
+            let t = c.ty ?? continue;
+            es.push(ending(cx, t.effect))
+        }
+    };
+    Some(es)
 }
 
 // The effects of what `h` takes.
@@ -206,47 +341,12 @@ fn taken(cx: &Cx, h: Handler, out: &mut Buf<EffectId>) with Alloc, Panic {
     for c in rows(&cx.prog.caps, h.caps) { if let Some(t) = c.ty { out.push(t.effect) } }
 }
 
-// What a capability of `e` ends a value with: of an `Alloc`, its `Free` (R-TypeBound clause 7).
-pub fn ending(cx: &Cx, e: EffectId) -> EffectId {
-    if cx.effect_named(name::ALLOC) == Some(e) { cx.effect_named(name::FREE) ?? e } else { e }
-}
-
-// Judges that a value of the type kept in `k` is destroyed by capabilities of `es` alone.
-fn judge(cx: &mut Cx, k: Kept, es: &[EffectId]) with Alloc, Panic, Report {
-    let regions: Buf<Region> = Buf::new();
-    match k.served {
-        Some(r) => regions.push(r),
-        None => {
-            regions.push(Region::Ambient);
-            cx.types.regions(k.ty, &mut regions)
-        },
-    };
+// Capabilities of `es`, serving region `r`.
+fn supply(cx: &Cx, r: Region, es: &[EffectId]) -> Buf<Given> with Alloc, Panic {
     let caps: Buf<Given> = Buf::new();
     for &effect in es {
-        let of = EffectAt { effect, args: NO_TYS };
-        if cx.prog.effect(effect).regional {
-            for &r in &regions { caps.push(Given { of, region: Some(r), cap: None }) }
-        } else {
-            caps.push(Given { of, region: None, cap: None })
-        }
+        let region = if cx.prog.effect(effect).regional { Some(r) } else { None };
+        caps.push(Given { of: EffectAt { effect, args: NO_TYS }, region, cap: None })
     };
-    supply(cx, k, caps)
-}
-
-// Judges that `caps` alone destroy a value of the type kept in `k`.
-fn supply(cx: &mut Cx, k: Kept, caps: Buf<Given>) with Alloc, Panic, Report {
-    for i in 0..k.needs.count() {
-        let n = rows(&cx.installs.needs, k.needs)[i];
-        let e = ending(cx, n.effect);
-        let found = false;
-        for &g in &caps {
-            found |= serves_as(cx, g, e) && (n.region.is_none() || g.region == n.region)
-        };
-        if !found {
-            cx.wrong(Rule::DropRow);
-        }
-    };
-    let owned = Buf::from_slice(rows(&cx.installs.owned, k.owned));
-    let r = row(cx, k.ty);
-    supplied(cx, &r, &From { how: Supply::Pool, caps, owned })
+    caps
 }

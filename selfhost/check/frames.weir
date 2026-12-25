@@ -1,0 +1,415 @@
+// Where a frame comes from that no layout holds, and what an allocator's clauses may not do while one
+// waits (docs/core.md R-FrameAlloc, R-AllocNoSuspend).
+//
+// A frame that nests, under a clause that drives a body before its end or in a recursion that
+// suspends, and each task's, is a chunk of an `Alloc` the code names, whose `alloc` refuses none.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Block, Expr, Kind, Program};
+use ast;
+use check::cx::{Cx};
+use check::cycles::{Edge, components};
+use check::decl::{CapParam, FnId, HandlerId, Item, count};
+use check::nature::{Nature};
+use check::parts::{Part, Visit, walk};
+use check::portable::{Stays, token};
+use check::report::{Report, Rule, told};
+use check::say_bound::{because};
+use check::say_conform;
+use check::say_frame;
+use check::say_frame::{Whose};
+use check::row::{Act, By, Did, Follow, Unit_, supplied_at, supplies_of};
+use check::supply::{Need, What};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, rows};
+
+// Judges every unit; what each needs of its parameters for that, in `asked`.
+pub fn framed(cx: &mut Cx, f: &Follow, asked: &mut Buf<(usize, Need)>) with Alloc, Panic, Report {
+    for u in 0..f.units.len() {
+        let Unit_::Clause(h, k) = f.units[u].is else { continue };
+        if guards(cx, f, u, h, k) {
+            cx.drives.insert(h);
+        }
+    };
+    let cycles = components(f.units.len(), &calls(f));
+    let stops = stopping(cx, f);
+    for u in 0..f.units.len() {
+        if let Unit_::Clause(h, k) = f.units[u].is {
+            allocates(cx, f, &stops, u, h, k);
+            forwards(cx, f, u, h)
+        };
+        for &a in &f.written(u) {
+            match a.did {
+                Did::Tables(b) => {
+                    asks_tail(cx, f, (u, b), Whose::Task, a.line, asked);
+                    backs(cx, f, u, b, a.line, asked)
+                },
+                Did::Unboxes(caps, n) => boxed(cx, f, u, supplies_of(cx, caps), n, a),
+                Did::Install(h, _, caps) => if let Some(k) = nested_from(cx, h) {
+                    let b = supplies_of(cx, caps).get(k).copied() ?? continue;
+                    let line = supplied_at(cx, a, k.wrap());
+                    refuses_none(cx, f, u, b, Whose::Nested(h), line);
+                    asks_tail(cx, f, (u, b), Whose::Nested(h), line, asked)
+                },
+                _ => (),
+            }
+        };
+        // A task's frame is its table's, so its calls are on no cycle of its unit's.
+        for &a in &f.acts(u) {
+            match a.did {
+                Did::Call(g, caps) => {
+                    let v = f.unit_of(g) ?? continue;
+                    if cycles[u] != cycles[v] || cx.prog.fun(g).foreign.is_some() { continue };
+                    let caps = supplies_of(cx, caps);
+                    if !suspends(cx, f, u, caps) { continue };
+                    match first_alloc(cx, cx.prog.fun(g).caps) {
+                        Some(i) => if i < caps.len() {
+                            let b = caps[i];
+                            refuses_none(cx, f, u, b, Whose::Callee(g), a.line);
+                            asks_tail(cx, f, (u, b), Whose::Callee(g), a.line, asked)
+                        },
+                        None => tells(Rule::FrameAlloc, a.line, || say_frame::recurs(cx, g)),
+                    }
+                },
+                _ => (),
+            }
+        }
+    };
+    cx.stops = stops;
+    cx.cycles = cycles
+}
+
+// Whether clause `k` of `h`, unit `u`, which answers its op by its value, cancels the caller as an abort
+// leaves it (docs/surface.md "Answering clauses"): that runs the caller under the clause.
+fn guards(cx: &Cx, f: &Follow, u: usize, h: HandlerId, k: u32) -> Bool with Alloc, Panic {
+    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+    if c.cont.is_some() || !(c.kind is Kind::Once) { return false };
+    let acts = f.placed(u);
+    let from = (acts.first() ?? return false).0;
+    let to = from;
+    for &(i, a) in &acts {
+        if a.did is Did::Resumes(_) { break };
+        to = i + 1
+    };
+    f.aborts_of(cx, u, from, to).is_out()
+}
+
+// The place among what a call of `g`, given `caps` in unit `u`, supplies of the allocator that its frame is
+// a chunk of (clause 5).
+pub fn taken_from(cx: &Cx, f: &Follow, u: usize, g: FnId, caps: &[By]) -> Option<usize> with Panic {
+    let v = f.unit_of(g)?;
+    if cx.cycles.is_empty() || cx.cycles[u] != cx.cycles[v] || cx.prog.fun(g).foreign.is_some() {
+        return None
+    };
+    if suspends(cx, f, u, caps) { first_alloc(cx, cx.prog.fun(g).caps) } else { None }
+}
+
+// The place among the capabilities of `h` of the allocator that the frames of its nested clauses are chunks
+// of (clause 6).
+pub fn nested_from(cx: &Cx, h: HandlerId) -> Option<usize> with Panic {
+    if cx.drives.contains(&h) { first_alloc(cx, cx.prog.handler(h).caps) } else { None }
+}
+
+// Whether act `a` of unit `u`, which drives a body, gives the frame of its clause back first: one in the
+// clause's tail position, where the clauses' frames are chunks (clause 7).
+pub fn gives_back(cx: &Cx, f: &Follow, u: usize, a: Act) -> Bool with Panic {
+    let Clause(h, _) = f.units[u].is else { return false };
+    a.did is Did::Resumes(_) && !cx.early.contains(&a.line) && nested_from(cx, h).is_some()
+}
+
+// Judges a clause, unit `u`, of `h`: an exclusive one holds the instance until it returns, so it waits on
+// no capability that it was given, where other tasks would enter it (R-Loan clause 9).
+fn forwards(cx: &Cx, f: &Follow, u: usize, h: HandlerId) with Alloc, Panic, Report {
+    let h = cx.prog.handler(h);
+    if h.recv is ast::Recv::Shared { return };
+    let n = cx.prog.effect((h.effect ?? return).effect).name;
+    if n == name::ALLOC || n == name::FREE { return };
+    for &a in &f.acts(u) {
+        if waits(cx, f, u, a) || f.lets_wait(cx, u, a) {
+            return tells(Rule::Loan, a.line, || say_frame::forwards(cx, a))
+        }
+    }
+}
+
+// Whether act `a` of unit `u` may suspend on a capability that the unit was given.
+fn waits(cx: &Cx, f: &Follow, u: usize, a: Act) -> Bool with Alloc, Panic {
+    let caps = match f.units[u].is {
+        Clause(h, _) | Finally(h) => cx.prog.handler(h).caps,
+        Fn(g) => cx.prog.fun(g).caps,
+        _ => return false,
+    };
+    f.entered(cx, u, a).iter().any(|&(b, op)| {
+        b is By::Param(_) && f.kind_of(cx, caps, b, op) is Some(Kind::Linear | Kind::Once)
+    })
+}
+
+// Whether other tasks may run where act `a` of unit `u` does (R-Loan clause 7).
+pub fn halts(cx: &Cx, f: &Follow, u: usize, a: Act) -> Bool with Alloc, Panic {
+    if cx.stops.is_empty() { return false };
+    waits(cx, f, u, a)
+        || f.runs(a).iter().any(|v| cx.stops[*v] && !(f.units[*v].is is Unit_::Clause(_, _)))
+        || f.entered(cx, u, a).iter().any(|&(b, op)| {
+            let By::Installed(h, _, _) = b else { return false };
+            f.clause_kind(cx, h, op) is Some(Kind::Linear | Kind::Once)
+                || f.clause_of(cx, h, op).is_some_and(|v| cx.stops[v])
+        })
+}
+
+// The units each unit runs, but in the tasks it hands over, whose frames are a table's (clause 5).
+fn calls(f: &Follow) -> Buf<Edge> with Alloc, Panic {
+    let out: Buf<Edge> = Buf::new();
+    for u in 0..f.units.len() {
+        for &a in &f.acts(u) {
+            for &v in &f.runs(a) { out.push(Edge { from: count(u), to: count(v) }) }
+        }
+    };
+    out
+}
+
+// Whether a call given `caps` in unit `u` may suspend through one.
+fn suspends(cx: &Cx, f: &Follow, u: usize, caps: &[By]) -> Bool with Panic {
+    caps.iter().any(|b| f.waits(cx, u, *b))
+}
+
+// The place among `ps` of the first `Alloc`: one whose effect nothing declares may be.
+fn first_alloc(cx: &Cx, ps: Span<CapParam>) -> Option<usize> with Panic {
+    rows(&cx.prog.caps, ps).iter().position(
+        |c| match c.ty {
+            Some(t) => cx.prog.effect(t.effect).name == name::ALLOC,
+            None => true,
+        },
+    )
+}
+
+// Judges `b`, which the frames of `whose` are taken from in unit `u`: its `alloc` is `tail` (clause
+// 13). A parameter's bound is to say so of what its caller supplies.
+fn refuses_none(cx: &Cx, f: &Follow, u: usize, b: By, whose: Whose, line: u32) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let By::Installed(h, _, _) = b else { return };
+    let e = cx.effect_named(name::ALLOC) ?? return;
+    // It declares `alloc` first.
+    let o = rows(&cx.prog.ops, cx.prog.effect(e).ops).first().copied() ?? return;
+    let k = f.clause_kind(cx, h, o.name) ?? return;
+    if !(k is Kind::Tail) {
+        tells(Rule::FrameAlloc, line, || say_frame::refuses(cx, f, u, b, k, whose))
+    }
+}
+
+// The frame of `whose`, in unit `on.0` at `line`, is taken from `on.1`: where that is a parameter, its
+// `alloc` is to be `tail` (R-Bound clause 4).
+fn asks_tail(
+    cx: &mut Cx,
+    f: &Follow,
+    on: (usize, By),
+    whose: Whose,
+    line: u32,
+    asked: &mut Buf<(usize, Need)>,
+) with Alloc, Panic {
+    let (u, b) = on;
+    let By::Param(of) = b else { return };
+    if f.is_root(cx, u) { return };
+    let e = cx.effect_named(name::ALLOC) ?? return;
+    let o = rows(&cx.prog.ops, cx.prog.effect(e).ops).first().copied() ?? return;
+    let k = f.kind_of(cx, f.caps_of(cx, u), b, o.name) ?? return;
+    if k is Kind::Tail { return };
+    let n = Need { of, is: What::Kind(o.name, Kind::Tail) };
+    asked.push((u, n));
+    let t = say_frame::refuses(cx, f, u, b, k, whose);
+    because(cx, u, n, Rule::FrameAlloc, line, &t)
+}
+
+// Judges the backing `b` of a table, which its handler's clauses use from any thread (clause 4).
+fn backs(cx: &mut Cx, f: &Follow, u: usize, b: By, line: u32, asked: &mut Buf<(usize, Need)>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    refuses_none(cx, f, u, b, Whose::Task, line);
+    match token(cx, f, u, b) {
+        Stays::Never => (),
+        Stays::Unless(of) => {
+            if f.is_root(cx, u) { return };
+            let n = Need { of, is: What::Is(Nature::Portable) };
+            asked.push((u, n));
+            let t = say_frame::backs(cx, f, u, b);
+            because(cx, u, n, Rule::FrameAlloc, line, &t)
+        },
+        Stays::Always => tells(Rule::FrameAlloc, line, || say_frame::backs(cx, f, u, b)),
+    }
+}
+
+// Judges a call of the boxed closure `n` given `caps`, whose body may call the box again (clause 12).
+fn boxed(cx: &Cx, f: &Follow, u: usize, caps: &[By], n: Name, a: Act) with Alloc, Panic, Report {
+    if !suspends(cx, f, u, caps) { return };
+    for &b in caps, i in 0u32.. {
+        if b is By::Token(_, _) { return };
+        let Some(e) = f.effect_of(cx, u, b) else { return };
+        if cx.prog.effect(e).name == name::ALLOC {
+            return refuses_none(cx, f, u, b, Whose::Boxed, supplied_at(cx, a, i))
+        }
+    };
+    tells(Rule::FrameAlloc, a.line, || say_frame::boxed(cx, n))
+}
+
+// Whether each unit reaches a scheduling point by itself: it suspends on a handler it, or what it
+// runs, installs.
+fn stopping(cx: &Cx, f: &Follow) -> Buf<Bool> with Alloc, Panic {
+    let out: Buf<Bool> = Buf::new();
+    out.resize(f.units.len(), false);
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            if out[u] { continue };
+            let found = f.acts(u).iter().any(|a| {
+                f.runs(*a).iter().any(|v| out[*v] && !(f.units[*v].is is Unit_::Clause(_, _)))
+                    || f.entered(cx, u, *a).iter().any(|&(b, op)| {
+                        let By::Installed(h, _, _) = b else { return false };
+                        let run = f.clause_of(cx, h, op);
+                        f.clause_kind(cx, h, op) is Some(Kind::Linear | Kind::Once)
+                            || run.is_some_and(|v| out[v])
+                    })
+            });
+            if found {
+                out[u] = true;
+                more = true
+            }
+        }
+    };
+    out
+}
+
+// Judges clause `k` of `h`, unit `u`, where `h` is an allocator: each allocation would suspend where
+// it does (R-AllocNoSuspend). `stops`: which units reach a scheduling point by themselves.
+fn allocates(cx: &Cx, f: &Follow, stops: &Buf<Bool>, u: usize, h: HandlerId, k: u32) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let id = h;
+    let h = cx.prog.handler(h);
+    let Some(of) = h.effect else { return };
+    let n = cx.prog.effect(of.effect).name;
+    let c = rows(&cx.prog.clauses, h.clauses)[usize::from(k)];
+    if n != name::ALLOC && n != name::FREE { return };
+    for &a in &f.acts(u) {
+        let waits = f.entered(cx, u, a).iter().any(|&(b, op)| {
+            b is By::Param(_) && f.kind_of(cx, h.caps, b, op) is Some(Kind::Linear | Kind::Once)
+        });
+        if waits {
+            return tells(Rule::AllocNoSuspend, a.line, || say_conform::waits(cx, id, c.op, false))
+        }
+    };
+    if stops[u] { tells(Rule::AllocNoSuspend, c.line, || say_conform::waits(cx, id, c.op, true)) }
+}
+
+// Reports each `resume` of a clause outside its tail position where its handler has no `Alloc` for the
+// frames of its runs (clauses 6 and 7). Notes the handlers that have one, or such a `cancel`, and where.
+pub fn nested(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    for i in &p.items {
+        let ast::Item::Handler(d) = i else { continue };
+        let n = cx.names.of(d.name.as_bytes());
+        let Some(Item::Handler(h)) = cx.item(n) else { continue };
+        let framed = first_alloc(cx, cx.prog.handler(h).caps).is_some();
+        unit(d.name.as_bytes());
+        for c in &d.clauses {
+            let at: Buf<(u32, Bool)> = Buf::new();
+            with Early(None, &mut at) { value(&c.body, c.line) };
+            if !at.is_empty() {
+                cx.lingers.insert(h);
+                cx.drives.insert(h);
+            };
+            let covered = false;
+            with Covered(None, &mut covered) { walk(Part::Block(&c.body), c.line, 0) };
+            if covered {
+                cx.covered.insert(h);
+            };
+            for &(line, resumes) in &at {
+                cx.early.insert(line);
+                if framed || !resumes { continue };
+                let (h, op) = (&d.name, &c.op);
+                tells(
+                    Rule::FrameAlloc,
+                    line,
+                    || told(
+                        f"clause `{op}` resumes outside its tail position, so its frame lives across the resumed body and nests once per perform: `{h}` takes an `Alloc` capability for those frames",
+                    ),
+                )
+            }
+        }
+    }
+}
+
+// Collects the lines of the `resume`s, and of the `cancel`s, that it meets, but for those in a closure,
+// which are not the clause's, and the operand of a `return`, which is the clause's value.
+handler Early(mut past: Option<u32>, at: &mut Buf<(u32, Bool)>) for Visit with Alloc {
+    fallible fn part(p, line, depth) {
+        if let Some(d) = self.past { if depth > d { return } };
+        self.past = None;
+        match p {
+            Part::Expr(Expr::Closure(_) | Expr::Return(_)) => self.past = Some(depth),
+            Part::Expr(Expr::Resume(_, _)) => self.at.push((line, true)),
+            Part::Expr(Expr::Cancel(_)) => self.at.push((line, false)),
+            _ => (),
+        }
+    }
+}
+
+// Whether it meets a `resume` or a `cancel` inside code that runs where the driven body is left.
+handler Covered(mut past: Option<u32>, mut found: &mut Bool) for Visit {
+    fallible fn part(p, _line, depth) {
+        if let Some(d) = self.past { if depth <= d { self.past = None } };
+        let Part::Expr(e) = p else { return };
+        match e {
+            Expr::Resume(_, _) | Expr::Cancel(_) => if self.past.is_some() { *self.found = true },
+            Expr::OnAbort(_)
+            | Expr::With(_)
+            | Expr::WithCanon(_)
+            | Expr::Activate(_)
+            | Expr::Closure(_)
+            | Expr::Dyn(_)
+            | Expr::Par(_) => if self.past.is_none() { self.past = Some(depth) },
+            _ => (),
+        }
+    }
+}
+
+// Visits what of `b`, a clause's body, is not its value.
+fn value(b: &Block, line: u32) with Visit {
+    for s in &b.stmts {
+        match s {
+            ast::Stmt::Let(l) => walk(Part::Let(&**l), line, 0),
+            ast::Stmt::Expr(e) => walk(Part::Expr(e), line, 0),
+        }
+    };
+    if let Some(e) = &b.tail { ends(e, line) }
+}
+
+fn ends(e: &Expr, line: u32) with Visit {
+    match e {
+        Expr::At(l, e) => ends(e, *l),
+        Expr::Resume(_, v) => walk(Part::Expr(&**v), line, 0),
+        Expr::Cancel(_) => (),
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => value(b, line),
+        Expr::Within(w) => value(&w.body, line),
+        Expr::If(i) => {
+            walk(Part::Expr(&i.cond), line, 0);
+            value(&i.then, line);
+            value(&i.otherwise, line)
+        },
+        Expr::Match(_, on, arms) => {
+            walk(Part::Expr(&**on), line, 0);
+            for a in arms { ends(&a.body, line) }
+        },
+        Expr::VariantMatch(m) => {
+            walk(Part::Expr(&*m.scrutinee), line, 0);
+            ends(&*m.then, line);
+            if let Some(e) = &m.otherwise { ends(&**e, line) }
+        },
+        _ => walk(Part::Expr(e), line, 0),
+    }
+}

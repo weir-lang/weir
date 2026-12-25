@@ -1,0 +1,672 @@
+// The words of R-EntryFact, R-OverflowFact and R-EnsureFact: what is asked of the facts of a path, and
+// what they know of it. A path's facts are gone when its unit ends, so the words are made where it is
+// judged, and kept as a name (check::why `Why::Says`).
+use std::buf::{Buf};
+use std::bytes::{split};
+use std::string::{String};
+use ast::{Expr, FactOp};
+use builtin::{Arith, Op};
+use check::cx::{Cx, LocalId};
+use check::decl;
+use check::decl::{FactTerm, Param};
+use check::expr::{bare};
+use check::fact::{Atom, Facts, Term, Value};
+use check::lead;
+use check::quote::{Part, quote};
+use check::report::{Cure, Requires, Told, told};
+use check::rewrite::{LOCAL, Rewrite};
+use check::show;
+use check::types::{TyId};
+use check::value::{Step, is_constant, place, read};
+use check::why::{Why};
+use elab::name;
+use elab::name::{Name};
+use elab::wide::{ZERO};
+use print_ty::{In};
+use table::{Span, rows};
+
+// How many facts are named.
+const MOST: usize = 6;
+
+// What the facts could not be shown to say.
+pub struct Failed {
+    // Any one of these would do; none where a side is no value they speak of.
+    pub atoms: Buf<Atom>,
+    // Whether each side is one value.
+    pub exact: (Bool, Bool),
+    // What was known, without the ranges of types.
+    pub known: Facts,
+}
+
+// What is said of a fact that is not proved.
+pub struct Proof {
+    text: String,
+    instead: Option<Rewrite>,
+    // What is said instead where no code of the unit writes the parameters `.0`: that a `requires`
+    // would prove it.
+    asks: Option<(Buf<LocalId>, String, Requires)>,
+}
+
+fn text(s: Str) -> String with Alloc {
+    String::from_str(s)
+}
+
+// What `p`, kept while its unit was judged, says now that every write of that was met.
+pub fn unproved(cx: &Cx, p: &Proof) -> Told with Alloc {
+    if let Some((roots, text, r)) = &p.asks {
+        if !lead::is_written(cx, roots) {
+            let t = told(text);
+            t.cures.push(Cure::Requires(r.clone()));
+            return t
+        }
+    };
+    let t = told(&p.text);
+    t.instead = p.instead.clone();
+    t
+}
+
+// Keeps `p`; code that is judged again is told of once.
+fn keeps(cx: &mut Cx, p: Proof) -> Why with Alloc, Panic {
+    Why::Proof(numbered(&mut cx.proofs, p))
+}
+
+// The place of `p` in `all`, where it is put unless that says as much.
+pub fn numbered(all: &mut Buf<Proof>, p: Proof) -> u32 with Alloc, Panic {
+    let n = all.iter().position(|q| q.text == p.text) ?? {
+        all.push(p);
+        all.len() - 1
+    };
+    u32::try_from(n).expect("a program has few faults")
+}
+
+// Keeps `s`, made now, for a fault.
+pub fn says(cx: &mut Cx, s: &String) -> Why with Alloc, Panic {
+    Why::Says(cx.names.of(s.as_bytes()))
+}
+
+pub fn term(cx: &Cx, t: Term) -> String with Alloc, Panic {
+    let user = |l: LocalId| -> String {
+        if cx.local_of(l).name == name::SELF_PARAM { text("self") } else { show::local(cx, l) }
+    };
+    match t {
+        Local(l) => user(LocalId(l)),
+        Field(i) => {
+            let p = cx.here.terms.paths[usize::from(i)];
+            let out = user(p.root);
+            for s in cx.here.terms.steps.at(p.steps) {
+                out.push('.');
+                match *s {
+                    Field(f) => out.push_string(&show::text(cx, f)),
+                    Len => out.push_str("len"),
+                }
+            };
+            out
+        },
+        Ghost(g) => String::from_fmt(f"#{g}"),
+    }
+}
+
+// The terms of `vs`.
+fn terms(vs: &Buf<Atom>) -> Buf<Term> with Alloc {
+    let out: Buf<Term> = Buf::new();
+    for a in vs {
+        let (x, y) = a.sides();
+        for v in [x, y] { if let Of(t, _) = v { out.push(t) } }
+    };
+    out
+}
+
+fn listed(xs: &Buf<String>) -> String with Alloc {
+    let out = String::new();
+    for x in xs, i in 0.. {
+        if i != 0 { out.push_str(", ") };
+        out.push_string(x)
+    };
+    out
+}
+
+// What `known` says of `ts`: the facts a reader can place, which name no value the code does not.
+fn about(cx: &Cx, known: &Facts, ts: &Buf<Term>) -> String with Alloc, Panic {
+    if ts.is_empty() { return text("it names only literals, and it is false of them") };
+    let names: Buf<String> = Buf::new();
+    for &t in ts { names.push(String::from_fmt(f"`{term(cx, t)}`")) };
+    let named = listed(&names);
+    let facts = known.told(ts, MOST, |t| {
+        let n = term(cx, t);
+        let made = t is Ghost(_) || n.as_bytes().first().is_some_and(|c| *c == b'_' || *c == b'<');
+        if made { None } else { Some(n) }
+    });
+    if !facts.is_empty() {
+        return String::from_fmt(f"the facts here about {named}: {listed(&facts)}")
+    };
+    let its = if ts.len() == 1 { "its type" } else { "their types" };
+    String::from_fmt(f"no fact here names {named} beyond {its}")
+}
+
+// `e` as Core W writes it, where it is a place or a literal.
+fn written(e: &Expr) -> Option<String> with Alloc {
+    match bare(e) {
+        Expr::Var(x) | Expr::Const(x) => Some(x.clone()),
+        Expr::Int(n) => Some(String::from_fmt(n)),
+        Expr::IntLit(n, Some(t)) => Some(String::from_fmt(f"{n}{t.name()}")),
+        Expr::IntLit(n, None) => Some(String::from_fmt(n)),
+        Expr::Field(b, f) => {
+            let of = written(b)?;
+            let inner = bare(b) is Expr::Deref(_, _);
+            Some(
+                if inner { String::from_fmt(f"({of}).{f}") } else { String::from_fmt(f"{of}.{f}") },
+            )
+        },
+        Expr::Deref(b, _) => Some(String::from_fmt(f"*{written(b)?}")),
+        _ => None,
+    }
+}
+
+// An operand, in backticks, where it is a place or a literal; else `what`.
+fn operand(e: &Expr, what: Str) -> String with Alloc {
+    let s = written(e) ?? return text(what);
+    String::from_fmt(f"`{s}`")
+}
+
+pub fn shown(e: &Expr) -> String with Alloc {
+    written(e) ?? text("the operand")
+}
+
+// The place that `e` is or borrows, or the constant, as its author has it.
+fn user_place(e: &Expr) -> Option<String> with Alloc {
+    match bare(e) {
+        Expr::Var(x) => Some(if x.as_bytes() == b"__self" { text("self") } else { x.clone() }),
+        Expr::Int(_) | Expr::IntLit(_, _) | Expr::Const(_) => written(e),
+        Expr::Borrow(_, b) | Expr::Deref(b, _) => user_place(b),
+        Expr::Field(b, f) => Some(String::from_fmt(f"{user_place(b)?}.{f}")),
+        _ => None,
+    }
+}
+
+// A fact that a call asks for: over the parameters of what the program declares, or, a built-in's, over
+// names.
+pub enum Ask {
+    Of(decl::Fact, Span<Param>),
+    Said(String),
+}
+
+// The facts that a callee needs, its parameters and what they are given, and the one that is told of.
+pub struct Asked {
+    pub params: &[String],
+    pub asks: &[Ask],
+    pub which: usize,
+    pub fact: String,
+    pub args: &[Expr],
+    // The first argument that no evaluation changes after.
+    pub from: usize,
+    // The local that an abort ends as a guard, and the function that takes it, which no text calls.
+    pub guard: Option<(Name, Name)> = None,
+}
+
+// `f`, over names.
+pub fn fact(cx: &Cx, f: decl::Fact) -> String with Alloc, Panic {
+    let r = ast::Require { lhs: side(cx, f.lhs), op: f.op, rhs: side(cx, f.rhs) };
+    let r = String::from_fmt(&In(&r));
+    let Some(g) = f.guard else { return r };
+    String::from_fmt(f"{show::text(cx, g.variant)}({show::text(cx, g.binder)}) => {r}")
+}
+
+// The elements from `lo` to before `hi`, as a declared origin writes them: `[i]`, `[lo..hi]`.
+pub fn elements(cx: &Cx, lo: FactTerm, hi: FactTerm) -> String with Alloc, Panic {
+    let names = &cx.prog.names;
+    let one = hi.c == lo.c.next()
+        && rows(names, hi.path) == rows(names, lo.path)
+        && hi.consts.len == 0
+        && lo.consts.len == 0;
+    let both = String::from_fmt(
+        &In(&ast::Require { lhs: side(cx, lo), op: FactOp::Lt, rhs: side(cx, hi) }),
+    );
+    let at = both.as_bytes().find(b" < ") ?? return both;
+    let (first, last) = (&both.as_bytes()[..at], &both.as_bytes()[at + 3..]);
+    let first = String::from_utf8_lossy(first);
+    if one { return String::from_fmt(f"[{first}]") };
+    String::from_fmt(f"[{first}..{String::from_utf8_lossy(last)}]")
+}
+
+fn side(cx: &Cx, t: FactTerm) -> ast::FactTerm with Alloc, Panic {
+    let path: Buf<String> = Buf::new();
+    for &n in rows(&cx.prog.names, t.path) { path.push(show::text(cx, n)) };
+    let consts: Buf<ast::FactConst> = Buf::new();
+    for c in rows(&cx.prog.fact_consts, t.consts) {
+        consts.push(ast::FactConst { negative: c.negative, name: show::text(cx, c.name) })
+    };
+    let (negative, offset) = t.c.parts();
+    ast::FactTerm { path, negative, offset, consts }
+}
+
+pub fn names_of(cx: &Cx, ps: Span<Param>) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    for p in rows(&cx.prog.params, ps) { out.push(show::text(cx, p.name)) };
+    out
+}
+
+impl Asked {
+    // The parameter that word `w` of the fact names, and what follows its name there.
+    pub fn param(&self, w: &[u8]) -> Option<(usize, &{w} [u8])> with Panic {
+        let n = w.iter().position(|c| *c == b'.') ?? w.len;
+        let i = self.params.iter().position(|p| p.as_bytes() == &w[..n])?;
+        Some((i, &w[n..]))
+    }
+
+    // The fact with each parameter as `name` calls it; none where that has no name for one.
+    fn with_names(&self, name: fn(usize) -> Option<String> with Alloc, Panic) -> Option<String> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<u8> = Buf::new();
+        for w in split(self.fact.as_bytes(), b' ') {
+            if !out.is_empty() { out.push(b' ') };
+            if let Some((i, rest)) = self.param(w) {
+                out.extend_from_slice(name(i)?.as_bytes());
+                out.extend_from_slice(rest)
+            } else {
+                out.extend_from_slice(w)
+            }
+        };
+        Some(String::from_utf8_lossy(&out))
+    }
+
+    // The argument that the fact's left side reads, or its right side.
+    fn arg(&self, right: Bool) -> Option<usize> with Panic {
+        let seen = false;
+        for w in split(self.fact.as_bytes(), b' ') {
+            if w is [b'<' | b'>' | b'=' | b'!', ..] {
+                seen = true;
+                continue
+            };
+            if seen == right { return Some(self.param(w)?.0) }
+        };
+        None
+    }
+
+    // The call or built-in at `cx.at` is not shown to be given what it needs.
+    pub fn told(&self, cx: &mut Cx, f: Failed) -> Why with Alloc, Panic {
+        let p = self.proof(cx, f);
+        keeps(cx, p)
+    }
+
+    fn proof(&self, cx: &mut Cx, f: Failed) -> Proof with Alloc, Panic {
+        let plain = |text: String| Proof { text, instead: None, asks: None };
+        let (call, callee) = match self.guard {
+            Some((x, g)) => (String::from_fmt(f"`{show::text(cx, x)}`"), show::text(cx, g)),
+            None => (String::from_fmt(f"{quote(Part::Applied, cx.at)}"), String::from_fmt(
+                f"{quote(Part::Callee, cx.at)}",
+            )),
+        };
+        let calls = String::from_fmt(
+            f"{call} calls `{callee}`, which requires `{self.fact}` at entry",
+        );
+        let here = self.with_names(
+            |i| if i < self.args.len { user_place(&self.args[i]) } else { None },
+        );
+        let needs = match here {
+            Some(h) if *h != self.fact => String::from_fmt(
+                f"{call} needs `{h}`: `{callee}` requires `{self.fact}` at entry",
+            ),
+            _ => calls,
+        };
+        let how = "establish it with a dominating `if`, or call a checked form";
+        let ts = terms(&f.atoms);
+        if f.exact is (true, true) {
+            let known = about(cx, &f.known, &ts);
+            let said = String::from_fmt(f"{needs}, and no fact here proves it; {known}");
+            let p = plain(String::from_fmt(f"{said}; {how}"));
+            if let Some((roots, r)) = lead::requires(cx, &f.known, f.atoms[0]) {
+                let text = String::from_fmt(
+                    f"{said}; establish it with a dominating `if`, write `requires {r.text}` on `{r.function}` so its callers establish it, or call a checked form",
+                );
+                p.asks = Some((roots, text, r))
+            };
+            return p
+        };
+        let i = self.arg(f.exact.0) ?? {
+            return plain(
+                String::from_fmt(f"{needs}, and a term it names is not a value facts name; {how}"),
+            )
+        };
+        let e = &self.args[i];
+        if !f.atoms.is_empty() {
+            let known = if ts.is_empty() {
+                text("they are constants that do not")
+            } else {
+                about(cx, &f.known, &ts)
+            };
+            let said = String::from_fmt(
+                f"{needs}, and {operand(e, "the operand")} is no value facts name, and no bound the facts give it from its operands (R-OverflowFact clauses 17–19) proves it; {known}",
+            );
+            let instead = lead::binds(cx, self, i);
+            if instead.is_some() { return Proof { text: said, instead, asks: None } };
+            return plain(String::from_fmt(f"{said}; {how}"))
+        };
+        if i < self.from && !is_constant(cx, e) {
+            return plain(
+                String::from_fmt(
+                    f"{needs}, and evaluating the arguments may change what it names; {how}",
+                ),
+            )
+        };
+        if let Some(r) = lead::instead(cx, self, self.which, i) {
+            let why = if (r is Rewrite::Unwraps { .. }) {
+                "an argument may wrap (`+%`, `-%`), and no fact follows a value that may"
+            } else {
+                "an argument is no value facts name"
+            };
+            let text = String::from_fmt(f"{needs}, and {why}");
+            return Proof { text, instead: Some(r), asks: None }
+        };
+        if let Some((why, test)) = self.answered(cx, i) {
+            let text = String::from_fmt(f"{needs}, and {why}");
+            return Proof { text, instead: Some(Rewrite::Names(test)), asks: None }
+        };
+        plain(String::from_fmt(f"{needs}, and {self.unnamed(cx, &f.known, i)}; {how}"))
+    }
+
+    // What argument `i` is where it is what a call answers, and the test of a local that has it.
+    fn answered(&self, cx: &mut Cx, i: usize) -> Option<(String, Option<String>)> with
+        Alloc,
+        Panic,
+    {
+        let at = match bare(&self.args[i]) {
+            Expr::Borrow(_, p) => bare(p),
+            e => e,
+        };
+        let Expr::Call(c) = at else { return None };
+        let n = cx.names.of(c.callee.as_bytes());
+        let op = cx.names.op(n);
+        if op is Some(Op::Arith(_)) { return None };
+        let what = if op.is_some() {
+            String::from_fmt(
+                f"an argument is the value of built-in `{c.callee}`, which no fact names (an element read, `v[i]`, is one)",
+            )
+        } else {
+            let so = if let Some(g) = self.naming(i, "result") {
+                String::from_fmt(f", so nothing here gives `{g}`")
+            } else {
+                String::new()
+            };
+            String::from_fmt(
+                f"an argument is the result of `{c.callee}`, whose `ensures` promises nothing of it{so}",
+            )
+        };
+        Some((what, self.naming(i, LOCAL)))
+    }
+
+    // Why argument `i` is no value the facts speak of.
+    fn unnamed(&self, cx: &mut Cx, known: &Facts, i: usize) -> String with Alloc, Panic {
+        let e = &self.args[i];
+        let at = if let Expr::Borrow(_, p) = bare(e) { &**p } else { e };
+        let named = user_place(e);
+        if is_loose(cx, known, at) {
+            return String::from_fmt(
+                f"no fact names `{named ?? shown(e)}` from here on: an `&mut` borrow of it was taken that something may still write through (a function or `with` it was handed may keep it), or a closure or `par` body that writes it was made",
+            )
+        };
+        if let Some(x) = behind(at) { return x };
+        if let Some(x) = named {
+            return String::from_fmt(
+                f"no fact names `{x}` (facts name integer literals, integer locals and fields, unchanged by evaluating the arguments)",
+            )
+        };
+        text(
+            "an argument is not a value facts name: they name integer literals, integer locals and fields, and a call's result only where its callee's `ensures` names it (a `Bool` a function returns establishes no fact either); bind it with `let` and test that local, or declare the bound the callee's result keeps with `ensures`",
+        )
+    }
+
+    // The fact with argument `i` called `x`.
+    fn naming(&self, i: usize, x: Str) -> Option<String> with Alloc, Panic {
+        self.with_names(
+            |j| if j == i {
+                Some(text(x))
+            } else if j < self.args.len {
+                user_place(&self.args[j])
+            } else {
+                None
+            },
+        )
+    }
+}
+
+// Whether code may write the place `e` behind the path.
+fn is_loose(cx: &mut Cx, known: &Facts, e: &Expr) -> Bool with Alloc, Panic {
+    let Some(p) = place(cx, e) else { return false };
+    !p.deref && known.is_unstable(Term::Local(p.root.0))
+}
+
+// What to do of an integer read through a borrow.
+fn behind(e: &Expr) -> Option<String> with Alloc {
+    let Expr::Deref(b, _) = bare(e) else { return None };
+    let Expr::Var(x) = bare(b) else { return None };
+    Some(
+        String::from_fmt(
+            f"no fact names `*{x}`, an integer read through a borrow (facts name a field read through one, as `p.len`, never the integer it points to): copy it into a local first (`let v = *{x};`), test that and use it, and store it back (`*{x} = …`)",
+        ),
+    )
+}
+
+// What a proved form lacks.
+pub enum Lack: forget copy {
+    // An operand it reads is no value the facts speak of.
+    Operand,
+    // The bounds of its operands do not keep the result in the type, or no fact is of both.
+    Bounds,
+    Pair,
+    // Nothing keeps the result, of the two values, below the top of the type, or above its bottom;
+    // `.3`: but for this step it would, if that were 1.
+    Top(Value, Value, Option<u64>),
+    Bottom(Value, Value, Option<u64>),
+    Divisor,
+    Least,
+    Amount(u64),
+}
+
+// The proved form `a` of type `t` over operands `of`.
+pub struct Proves: forget copy {
+    pub a: Arith,
+    pub of: (&Expr, &Expr),
+    pub t: TyId,
+    pub signed: Bool,
+}
+
+// What to do in the body of a clause that has its row, without `Panic`, from trait `n`.
+fn fixes(cx: &Cx, n: Name) -> String with Alloc, Panic {
+    String::from_fmt(
+        f"this body implements trait `{show::text(cx, n)}`, whose row fixes this body's and names no `Panic` to trap with",
+    )
+}
+
+// The proved form `p` at `cx.at` lacks `l` of its operands; `form` is what one of them, that may wrap,
+// would be instead.
+pub fn proved(cx: &mut Cx, p: &Proves, l: Lack, form: Option<Rewrite>, known: &Facts) -> Why with
+    Alloc,
+    Panic,
+{
+    let (text, instead) = if l is Lack::Operand {
+        unread(cx, p, form, known)
+    } else {
+        (lacking(cx, p, l, known), None)
+    };
+    let asks = match l {
+        // The divisor alone proves an unsigned division.
+        Divisor if !p.signed => if let Exactly(b) = read(cx, p.of.1) {
+            lead::requires(cx, known, Atom::Ne(b, Value::Const(ZERO)))
+        } else {
+            None
+        },
+        _ => None,
+    };
+    let asks = asks.map(|(roots, r)| {
+        let f = quote(Part::Callee, cx.at);
+        let y = operand(p.of.1, "the divisor");
+        let text = String::from_fmt(
+            f"`{f}` may overflow or divide by zero: no fact makes {y} nonzero; write `requires {r.text}` on `{r.function}` so its callers establish it, establish it with a dominating `if`, or use a `checked_` form",
+        );
+        (roots, text, r)
+    });
+    keeps(cx, Proof { text, instead, asks })
+}
+
+// What is said of a lack of bounds.
+fn lacking(cx: &mut Cx, p: &Proves, l: Lack, known: &Facts) -> String with Alloc, Panic {
+    let Proves { a, of: (x, y), t, .. } = *p;
+    let f = quote(Part::Callee, cx.at);
+    let sign = if a is AddProved { "+" } else { "-" };
+    let (xs, ty) = (shown(x), show::ty(cx, t));
+    let why = match l {
+        Operand => String::new(),
+        Bounds => String::from_fmt(
+            f"what the facts bound {quote(Part::Applied, cx.at)} by (its operands' bounds, a variable in one replaced by its bound against `0`; an operation within its type's range on the widest target) does not keep it within `{ty}`",
+        ),
+        Pair => String::from_fmt(f"no fact bounds `{xs} {sign} {shown(y)}` within `{ty}`"),
+        Top(v, w, step) | Bottom(v, w, step) => {
+            let room = if l is Lack::Top(_, _, _) {
+                "below the top of"
+            } else {
+                "above the bottom of"
+            };
+            let both: Buf<Atom> = Buf::new();
+            both.push(Atom::Eq(v, w));
+            let known = about(cx, known, &terms(&both));
+            let near = if let Some(s) = step {
+                String::from_fmt(f", which keep `{xs} {sign} 1` in range, not `{xs} {sign} {s}`")
+            } else {
+                String::new()
+            };
+            String::from_fmt(f"no fact keeps `{xs}` {room} the range of `{ty}`; {known}{near}")
+        },
+        Divisor => String::from_fmt(f"no fact makes {operand(y, "the divisor")} nonzero"),
+        Least => String::from_fmt(
+            f"no fact rules out {operand(x, "the dividend")} = `{ty}::MIN` divided by `-1`",
+        ),
+        Amount(n) => String::from_fmt(f"no fact bounds {operand(y, "the amount")} within `0..{n}`"),
+    };
+    let head = match a {
+        ShlProved | ShrProved => "may shift past the width of its type",
+        DivProved | RemProved => "may overflow or divide by zero",
+        _ => "may overflow",
+    };
+    if let Some(n) = lead::fixed(cx) {
+        return String::from_fmt(
+            f"`{f}` {head}: {why}; {fixes(cx, n)}, so use a wrapping (`+%`, `-%`) or `checked_` form, or establish it with a dominating `if`",
+        )
+    };
+    String::from_fmt(
+        f"`{f}` {head}: {why}; put `Panic` in the row to trap instead, use a wrapping or `checked_` form, or establish it with a dominating `if`",
+    )
+}
+
+// An operand that the proved form `p` reads, both of a sum, is no value the facts speak of.
+fn unread(cx: &mut Cx, p: &Proves, form: Option<Rewrite>, known: &Facts) -> (
+    String,
+    Option<Rewrite>,
+) with Alloc, Panic {
+    let (x, y) = p.of;
+    let f = quote(Part::Callee, cx.at);
+    let read: Buf<&Expr> = Buf::new();
+    if p.a is AddProved | SubProved { read.push(x) };
+    read.push(y);
+    let fixed = lead::fixed(cx).map(|n| fixes(cx, n));
+    for &e in &read {
+        if is_loose(cx, known, e) {
+            let how = if let Some(by) = &fixed {
+                String::from_fmt(f"{by}, so use a wrapping (`+%`, `-%`) or `checked_` form")
+            } else {
+                text("put `Panic` in the row to trap instead, or use a wrapping or `checked_` form")
+            };
+            let text = String::from_fmt(
+                f"`{f}`: `{shown(e)}` may change behind this path (an `&mut` borrow of it was taken, or a closure or `par` body that writes it was made), so no fact names it; {how}",
+            );
+            return (text, None)
+        }
+    };
+    let lead = String::from_fmt(
+        f"`{f}` without `Panic` is accepted only where facts prove it in range, and an operand of {quote(Part::Applied, cx.at)}",
+    );
+    if form.is_some() {
+        let text = String::from_fmt(
+            f"{lead} may wrap (`+%`, `-%`), and no fact follows a value that may",
+        );
+        return (text, form)
+    };
+    for &e in &read {
+        if fixed.is_some() { break };
+        if let Some(b) = behind(e) {
+            let text = String::from_fmt(
+                f"{lead} reads an integer behind a borrow: {b}, or put `Panic` in the row to trap instead",
+            );
+            return (text, None)
+        }
+    };
+    for &e in &read {
+        let Expr::Call(c) = bare(e) else { continue };
+        let n = cx.names.of(c.callee.as_bytes());
+        if cx.names.op(n) is Some(Op::Arith(Add | Sub | AddProved | SubProved)) {
+            let how = if let Some(by) = &fixed {
+                String::from_fmt(f"; {by}, so else use a wrapping (`+%`, `-%`) or `checked_` form")
+            } else {
+                text(", or put `Panic` in the row to trap instead")
+            };
+            let text = String::from_fmt(
+                f"{lead} adds or subtracts two variables: facts name such a value only once a `let` binds it (`let n = a - b;`, then use `n`){how}",
+            );
+            return (text, None)
+        }
+    };
+    let how = if let Some(by) = &fixed {
+        String::from_fmt(
+            f"; {by}, so use a wrapping (`+%`, `-%`) or `checked_` form, or bind the operand with `let` and test that local itself",
+        )
+    } else {
+        text(
+            " (a `Bool` a function returns, such as a guard `is_digit(c)`, establishes no fact either); use the wrapping form (`+%`, `-%`), put `Panic` in the row to trap instead, or bind the operand with `let` and test that local itself (`if c >= b'0'`)",
+        )
+    };
+    let text = String::from_fmt(
+        f"{lead} is not a value facts name: they name integer literals, integer locals and fields, and one of those plus or minus a literal, and a call's result only where its callee's `ensures` names it{how}",
+    );
+    (text, None)
+}
+
+fn promiser(cx: &Cx) -> Str {
+    if cx.here.clause.is_some() { "its op" } else { "the function" }
+}
+
+// The value `e`, returned at `cx.at`, is not shown to be what `f` promises.
+pub fn promised(cx: &Cx, f: decl::Fact, e: &Expr, by: Failed) -> String with Alloc, Panic {
+    let ts = terms(&by.atoms);
+    ts.retain(|t| !(*t is Ghost(_)));
+    let why = if by.atoms.is_empty() {
+        String::from_fmt(
+            f"{operand(e, "the returned value")} is no value facts name and has no bound they give",
+        )
+    } else {
+        String::from_fmt(f"no fact here proves it; {about(cx, &by.known, &ts)}")
+    };
+    let views = ts.iter().any(
+        |t| if let Field(i) = *t {
+            cx.here.terms.steps.at(cx.here.terms.paths[usize::from(i)].steps).last() is Some(Len)
+        } else {
+            false
+        },
+    );
+    let how = if views {
+        "compute the count first and slice by it (`let n = if b.len() < max { b.len() } else { max }; … &b[..n] …; n`), since a view picked by an `if` has a length no fact names"
+    } else {
+        "establish it with a dominating `if`, or return a value it bounds"
+    };
+    String::from_fmt(
+        f"{quote(Part::Here, cx.at)} returns where {promiser(cx)} ensures `{fact(cx, f)}`, and {why}; {how}",
+    )
+}
+
+// Nothing reads the payload, of which `f` promises something, of the returned `e`.
+pub fn unpaid(cx: &Cx, f: decl::Fact, e: &Expr) -> String with Alloc, Panic {
+    let v = if let Some(g) = f.guard { show::text(cx, g.variant) } else { String::new() };
+    String::from_fmt(
+        f"{quote(Part::Here, cx.at)} returns where {promiser(cx)} ensures `{fact(cx, f)}`, and {operand(e, "the returned value")} is neither a `{v}(…)` nor a call whose `ensures` names that payload, so no fact reads its payload; return `{v}(v)` of a value the facts bound, or `match` the value and return each arm",
+    )
+}

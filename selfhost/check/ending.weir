@@ -1,0 +1,151 @@
+// The end of a value that code out of view gives it: a callee, a handler, drop glue or raw storage,
+// for a type parameter of its own (docs/core.md R-DropRow clause 14, R-TypeBound clauses 6, 7, 9 and
+// 10). It has a pool of capabilities for that, which it may take in any order.
+//
+// Which code ends a value is known once every body is judged, when the scope the value came from is
+// gone: what of that scope matters is kept here (`end`), for `judge`.
+use std::buf::{Buf};
+use check::cx::{Bound, CapId, Cx};
+use check::droprow::{From, Supply, ended_in, glues, row, supplied};
+use check::fix::{Given, serves_as};
+use check::nature::{schedules_in};
+use check::numbers::{DeriveRenumber, Renumber, Shifts, To, slides};
+use check::owner::{owner_of};
+use check::pool::{owned_by};
+use check::report::{Report, Rule};
+use check::row::{Follow};
+use check::say_drop;
+use check::say_drop::{Stock};
+use check::types::{EffectId, Region, TyId};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+// What the `drops` bound of a type parameter in the value's type needs, and the region it serves.
+struct Need: forget copy {
+    name: Name,
+    effect: EffectId,
+    region: Option<Region>,
+    // `None` in a `canon` declaration, whose bounds name effects.
+    cap: Option<CapId>,
+}
+
+// The end of a value of type `ty`, handed over at `line`.
+pub struct End: forget copy {
+    pub ty: TyId,
+    pub line: u32,
+    // The regions `ty` names whose owner is in scope there, which reclaims them.
+    owned: Span<Region>,
+    needs: Span<Need>,
+}
+
+pub struct Ends {
+    owned: Buf<Region>,
+    needs: Buf<Need>,
+}
+
+impl Ends {
+    pub fn new() -> Ends with Alloc {
+        Ends { owned: Buf::new(), needs: Buf::new() }
+    }
+
+    // Counts its rows into where those noted after go.
+    pub fn counts(&self, at: &mut Shifts) with Panic {
+        at.ends_owned += self.owned.len();
+        at.ends_needs += self.needs.len()
+    }
+
+    // Adds what `later`, renumbered, notes.
+    pub fn append(&mut self, later: Ends) with Alloc {
+        self.owned.append(&mut later.owned);
+        self.needs.append(&mut later.needs)
+    }
+}
+
+impl Renumber for Need = DeriveRenumber;
+impl Renumber for Ends = DeriveRenumber;
+
+impl Renumber for End {
+    fn renumber(&mut self, to: To) with Panic {
+        self.ty.renumber(to);
+        slides(&mut self.owned, to.at.ends_owned);
+        slides(&mut self.needs, to.at.ends_needs)
+    }
+}
+
+// The end of a value of type `t` that the code hands over at `line`. `declared`: in a `canon`
+// declaration.
+pub fn end(cx: &mut Cx, t: TyId, line: u32, declared: Bool) -> End with Alloc, Panic {
+    let ty = owned_by(cx, t);
+    let named: Buf<Region> = Buf::new();
+    cx.types.regions(ty, &mut named);
+    let owned: Buf<Region> = Buf::new();
+    for &r in &named { if owner_of(cx, r).is_some() { owned.push(r) } };
+    let needs: Buf<Need> = Buf::new();
+    for &p in &ended_in(cx, ty) {
+        let ns = cx.prog.tparam(p).drops ?? continue;
+        for &n in rows(&cx.prog.names, ns) {
+            needs.push(if declared { atom(cx, n) } else { held(cx, n) } ?? continue)
+        }
+    };
+    let owned = put(&mut cx.over.owned, &owned);
+    let needs = put(&mut cx.over.needs, &needs);
+    End { ty, line, owned, needs }
+}
+
+fn atom(cx: &Cx, n: Name) -> Option<Need> {
+    Some(Need { name: n, effect: cx.effect_named(n)?, region: None, cap: None })
+}
+
+fn held(cx: &Cx, n: Name) -> Option<Need> with Panic {
+    let Some(Bound::Cap(c)) = cx.lookup(n) else { return None };
+    let at = cx.cap_of(c);
+    Some(Need { name: n, effect: at.of?.effect, region: at.region, cap: Some(c) })
+}
+
+// What a capability of `e` ends a value with: of an `Alloc`, its `Free` (R-TypeBound clause 7).
+pub fn ending(cx: &Cx, e: EffectId) -> EffectId {
+    if cx.effect_named(name::ALLOC) == Some(e) { cx.effect_named(name::FREE) ?? e } else { e }
+}
+
+// Judges that `caps`, the pool of `by`, end the value of `e`, by `rule`. `f`: where the glue it runs is
+// known by then and nothing in the pool may reach a scheduling point, so that no glue may by itself.
+pub fn judge(cx: &mut Cx, e: End, caps: Buf<Given>, rule: Rule, by: Stock, f: Option<&Follow>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    cx.at = e.line;
+    let owned = Buf::from_slice(rows(&cx.over.owned, e.owned));
+    let from = From { how: Supply::Pool, caps, owned, of: e.ty, by, rule };
+    for i in 0..e.needs.count() {
+        let n = rows(&cx.over.needs, e.needs)[i];
+        if !from.caps.iter().any(|&g| gives(cx, g, n)) {
+            tells(rule, cx.at, || say_drop::unheld(cx, &from, n.name));
+            // What an `Alloc` or a `Free` of the code's own ends is storage too.
+            let Some(q) = n.region else { continue };
+            if cx.effect_named(name::FREE) == Some(ending(cx, n.effect)) {
+                tells(rule, cx.at, || say_drop::unfreed(cx, &from, q))
+            }
+        }
+    };
+    let r = row(cx, e.ty);
+    supplied(cx, &r, &from);
+    let f = f ?? return;
+    for &d in &glues(&r) {
+        let u = f.glue(d) ?? continue;
+        if schedules_in(cx, f, u) { tells(rule, e.line, || say_drop::waits(cx, &from, d)) }
+    }
+}
+
+// Whether `g` is what `n` asks for: the capability itself, or for a `free` any that serves its region.
+// One of code out of view goes by its effect.
+fn gives(cx: &Cx, g: Given, n: Need) -> Bool with Panic {
+    let e = ending(cx, n.effect);
+    let alike = serves_as(cx, g, e) && (n.region.is_none() || g.region == n.region);
+    if g.cap.is_none() || n.cap.is_none() || cx.effect_named(name::FREE) == Some(e) {
+        alike
+    } else {
+        g.cap == n.cap
+    }
+}

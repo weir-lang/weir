@@ -1,0 +1,152 @@
+// What a message says of the edges a callback takes where the code that runs it admits fewer
+// (docs/core.md R-Envelope).
+use std::string::{String};
+use ast::{Edges, Kind};
+use check::cx::{Cx};
+use check::decl::{Fn, FnId, Param};
+use check::report::{Told, told};
+use check::row::{By, Follow};
+use check::say_cap::{cap, param};
+use check::say_supply::{Site, who};
+use check::show;
+use elab::name::{Name};
+use print_ty::{edges, kind_name};
+use table::{Span, rows};
+
+fn name(cx: &Cx, g: FnId) -> String with Alloc, Panic {
+    show::text(cx, cx.prog.fun(g).name)
+}
+
+fn passed(cx: &Cx, g: FnId, i: u32) -> String with Alloc, Panic {
+    match rows(&cx.prog.params, cx.prog.fun(g).params).get(usize::from(i)) {
+        Some(p) => show::text(cx, p.name),
+        None => String::new(),
+    }
+}
+
+// The closure given for parameter `i` of `g` takes `is`.
+pub fn given(cx: &Cx, g: FnId, i: u32, is: Edges, by: Edges) -> Told with Alloc, Panic {
+    told(
+        f"the callback passed for `{passed(cx, g, i)}` takes edges {edges(is)}, outside `{name(cx, g)}`'s envelope {edges(by)}",
+    )
+}
+
+// The same of one that meets a type's limit at `s`.
+pub fn meets(cx: &Cx, f: &Follow, u: usize, s: Site, is: Edges, by: Edges) -> Told with
+    Alloc,
+    Panic,
+{
+    let (is, by) = (edges(is), edges(by));
+    match s {
+        GivenTo(p, b, op) => told(
+            f"the callback passed for `{show::text(cx, p)}` takes edges {is}, outside `{cap(cx, f, u, b)}.{show::text(cx, op)}`'s declared envelope {by}",
+        ),
+        _ => told(f"{who(cx, f, u, s)} takes edges {is}, outside its declared envelope {by}"),
+    }
+}
+
+// The closure given to the lock of `b`.
+pub fn locked(cx: &Cx, f: &Follow, u: usize, b: By, is: Edges) -> Told with Alloc, Panic {
+    told(
+        f"`{cap(cx, f, u, b)}.with_lock` holds the lock across its callback, whose envelope is at most {{A}} (R-LockEnvelope), and the callback takes edges {edges(is)}",
+    )
+}
+
+// One that lets another task run where a lock is held: the lock of `b`, or that of a function.
+pub fn schedules(cx: &Cx, f: &Follow, u: usize, b: By) -> Told with Alloc, Panic {
+    told(
+        f"`{cap(cx, f, u, b)}.with_lock` holds the lock across its callback, which may reach a scheduling point or migrate the task, even through a handler it installs (R-LockEnvelope)",
+    )
+}
+
+// The closure given to an op of `b` may suspend, where its clause holds what it was entered by.
+pub fn awake(cx: &Cx, f: &Follow, u: usize, b: By) -> Told with Alloc, Panic {
+    told(
+        f"`{cap(cx, f, u, b)}` is an exclusive receiver: its clause calls this callback argument while holding the receiver loan, and the callback may suspend",
+    )
+}
+
+pub fn schedules_in(cx: &Cx, g: FnId, i: u32) -> Told with Alloc, Panic {
+    told(
+        f"`{name(cx, g)}` runs the callback passed for `{passed(cx, g, i)}` under a lock, and it may reach a scheduling point or migrate the task, even through a handler it installs (R-LockEnvelope)",
+    )
+}
+
+// `g` declares `said` for its parameter `p`, whose calls admit `takes`.
+pub fn declared(cx: &Cx, g: Fn, p: Param, said: Edges, takes: Edges) -> Told with Alloc, Panic {
+    told(
+        f"`{show::text(cx, g.name)}` declares envelope {edges(said)} for `{show::text(cx, p.name)}`, but R-Edge admits only {edges(takes)} at its calls",
+    )
+}
+
+pub fn undeclared(cx: &Cx, g: Fn, p: Param, takes: Edges) -> Told with Alloc, Panic {
+    told(
+        f"pub `{show::text(cx, g.name)}` must declare the envelope of `{show::text(cx, p.name)}`: its inferred envelope {edges(takes)} does not include {{A, S}}",
+    )
+}
+
+// Clause `op` runs its callback argument `p`, which may take `may`, where only `takes` are admitted.
+pub fn clause(cx: &Cx, op: Name, p: Param, takes: Edges, may: Edges) -> Told with Alloc, Panic {
+    told(
+        f"clause `{show::text(cx, op)}` calls op argument `{show::text(cx, p.name)}` where R-Edge admits only {edges(takes)}; an op argument's callback may take {edges(may)}",
+    )
+}
+
+// How code that takes an edge comes to an op that holds its caller.
+pub enum Lender: forget copy {
+    // An argument of op `.1` of `.0`.
+    Op(By, Name),
+    // Given by unit `.0`, which hands on its own: its callback parameter `.1` where it is one.
+    Unit(usize, Option<u32>),
+}
+
+// It takes one to `x`, whose `with` is inside that of what serves `op`, of kind `k`.
+pub fn inner(cx: &Cx, f: &Follow, u: usize, by: Lender, x: By, op: Name, k: Kind) -> Told with
+    Alloc,
+    Panic,
+{
+    let start = match by {
+        Op(b, o) => String::from_fmt(f"an argument of `{cap(cx, f, u, b)}.{show::text(cx, o)}`"),
+        Unit(v, g) => {
+            let from = match f.units[v].is {
+                Fn(g) => String::from_fmt(f"`{name(cx, g)}`"),
+                Glue(d) => String::from_fmt(
+                    f"the drop glue of `{show::text(cx, cx.prog.data(d).name)}`",
+                ),
+                Clause(h, _) | Finally(h) => String::from_fmt(
+                    f"a clause or `finally` of `{show::text(cx, cx.prog.handler(h).name)}`",
+                ),
+                Other => String::from_str("this code"),
+            };
+            match g {
+                Some(g) => String::from_fmt(
+                    f"the callback passed for `{param(cx, f, v, g)}`, handed on by {from},",
+                ),
+                None => String::from_fmt(f"a callback handed on by {from}"),
+            }
+        },
+    };
+    let (x, op) = (cap(cx, f, u, x), show::text(cx, op));
+    told(
+        f"{start} may suspend on or abort to `{x}`, whose `with` is inside the one that serves `{op}`: `{op}` is `{kind_name(k)}`, so its clause runs the callback at that `with`, holding the continuation `{x}`'s `with` is in; install `{x}` outside it, or in the callback",
+    )
+}
+
+pub fn blind() -> Told with Alloc {
+    told(
+        "this closure hands a `once` or `linear` op a callback that may suspend or abort, one of them through its own capability parameters: which `with` encloses which is checked only where it is called by name, against the capabilities supplied, so it cannot be handed on",
+    )
+}
+
+// The closure given for parameter `i` of `g` cleans up by suspending on its own `k`th capability.
+pub fn cleans(cx: &Cx, g: FnId, i: u32, k: u32) -> Told with Alloc, Panic {
+    let ps = rows(&cx.prog.params, cx.prog.fun(g).params);
+    let ns = ps.get(usize::from(i)).map(|p| p.takes) ?? Span::none();
+    let x = match rows(&cx.prog.names, ns).get(usize::from(k)) {
+        Some(n) => show::text(cx, *n),
+        None => String::new(),
+    };
+    told(
+        f"the callback passed for `{passed(cx, g, i)}` may suspend on its capability `{x}` as cleanup, and `{name(cx, g)}` hands it one whose handler may cancel it there and takes no `Alloc` for a clause run its cleanup needs, or answers a type other than `()`",
+    )
+}

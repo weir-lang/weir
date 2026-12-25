@@ -1,0 +1,390 @@
+// How a message spells what the checker knows by number: types, regions, capabilities, locals and
+// places, as Core W writes them (selfhost/print_ty.weir, selfhost/print_expr.weir). Only the words of
+// a report call these (check::report `Report::tells`), so none runs where nobody reads them.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display, Fmt, String};
+use ast;
+use ast::{BoundDecl, CapArg, Expr};
+use check::cx::{CapId, Cx, Local, LocalId};
+use check::decl;
+use check::decl::{CapParam, EffectAt, TParam};
+use check::numbers::{DeriveRenumber, Renumber};
+use check::read::{is_reserved};
+use check::report::{Told, told};
+use check::types;
+use check::types::{CapTy, EffectId, FnTy, FnTyId, Len, ParamId, Region, Ty, TyId};
+use elab::name;
+use elab::name::{Name};
+use print_ty::{In};
+use table::{List, Span, rows};
+
+pub fn text(cx: &Cx, n: Name) -> String with Alloc, Panic {
+    String::from_utf8_lossy(cx.names.text(n))
+}
+
+// Item `n` as the program calls it, or by its module: `std::buf::Buf` of `Buf__std__buf`.
+pub fn path(cx: &Cx, n: Name) -> String with Alloc, Panic {
+    for &(core, own) in &cx.imports { if core == n { return text(cx, own) } };
+    let n = text(cx, n);
+    let (item, module) = n.as_bytes().split_once_str(b"__") ?? return n;
+    let out = String::new();
+    for m in module.split_str(b"__") { out.push_fmt(f"{String::from_utf8_lossy(m)}::") };
+    out.push_fmt(&String::from_utf8_lossy(item));
+    out
+}
+
+pub fn effect(cx: &Cx, e: EffectId) -> String with Alloc, Panic {
+    text(cx, cx.prog.effect(e).name)
+}
+
+// A type: `Box[r] T`, `{error}` where it is not known.
+pub fn ty(cx: &Cx, t: TyId) -> String with Alloc, Panic {
+    let t = tree(cx, t, &[]);
+    String::from_fmt(&In(&t))
+}
+
+pub fn region(cx: &Cx, r: Region) -> String with Alloc, Panic {
+    match r {
+        Ambient => word("_"),
+        Home => word("home"),
+        Heap => word("heap"),
+        Ct => word("ct"),
+        Foreign => word("foreign"),
+        Of(r) => made(cx, usize::from(r.0)),
+        Lost(n) => text(cx, n),
+        // Out of the `fn` type that binds it, its place there tells it apart.
+        Bound(_, i) => String::from_fmt(f"r{i}"),
+    }
+}
+
+// The same inside the `fn` types `around`, the outermost first.
+fn region_in(cx: &Cx, r: Region, around: &[FnTy]) -> String with Alloc, Panic {
+    let Bound(d, i) = r else { return region(cx, r) };
+    let k = around.len().checked_sub(usize::from(d) + 1) ?? return region(cx, r);
+    text(cx, cx.types.name_in(around[k], usize::from(i)) ?? return region(cx, r))
+}
+
+// Region `r` by its name: a later one of a name the unit has already is told apart, `a#2`, and so is
+// one that no binder names, `a#1`.
+fn made(cx: &Cx, r: usize) -> String with Alloc, Panic {
+    let n = cx.prog.regions[r];
+    if r < cx.here.regions || n == name::NONE { return text(cx, n) };
+    let k = if cx.takes_region(n) { 1 } else { 0 };
+    for i in cx.here.regions..cx.prog.regions.len() {
+        if cx.prog.regions[i] != n || cx.prog.reopened.contains(i) { continue };
+        if i <= r { k += 1 };
+        // Each of the three times that a clause's body is gone over makes regions of its own.
+        if cx.here.clause.is_some() { k += 2 }
+    };
+    if k < 2 && !cx.prog.unbound.contains(r) && !is_reserved(n) { return text(cx, n) };
+    String::from_fmt(f"{text(cx, n)}#{k.max(1)}")
+}
+
+// A capability's effect at its arguments, and the region it serves: `Alloc[r]`, `Log<Int>`.
+pub fn cap(cx: &Cx, of: EffectAt, r: Option<Region>) -> String with Alloc, Panic {
+    let e = effect(cx, of.effect);
+    let args = trees(cx, of.args, &[]);
+    let out = if args.is_empty() { e } else { String::from_fmt(f"{e}<{Listed(&args)}>") };
+    if let Some(r) = r { String::from_fmt(f"{out}[{region(cx, r)}]") } else { out }
+}
+
+// The same, but for the arguments that are its effect's defaults.
+pub fn cap_short(cx: &Cx, of: EffectAt) -> String with Alloc, Panic {
+    let ps = cx.prog.effect(of.effect).tparams;
+    let args = cx.types.tys(of.args);
+    let n = args.len();
+    while 0 < n
+        && cx.prog.tparam(ParamId(ps.at + decl::count(n - 1))).default == Some(args[n - 1])
+    {
+        n -= 1
+    };
+    if n == 0 { effect(cx, of.effect) } else { cap(cx, of, None) }
+}
+
+// The capability `c` of the code.
+pub fn cap_at(cx: &Cx, c: CapId) -> String with Alloc, Panic {
+    text(cx, cx.cap_of(c).name)
+}
+
+// A capability parameter as its declaration writes it: `io: Io shared`.
+pub fn cap_param(cx: &Cx, p: CapParam) -> String with Alloc, Panic {
+    let Some(p) = cap_decl(cx, p) else { return text(cx, p.name) };
+    String::from_fmt(&In(&p))
+}
+
+// Its declaration, but for the `row` and the `inside` of its bound; none where it names no effect.
+pub fn cap_decl(cx: &Cx, p: CapParam) -> Option<ast::CapParam> with Alloc, Panic {
+    Some(cap_tree(cx, text(cx, p.name), p.ty?, p.reserve, &[]))
+}
+
+// A local, as the program names it.
+pub fn local(cx: &Cx, l: LocalId) -> String with Alloc, Panic {
+    named(cx, cx.local_of(l))
+}
+
+pub fn named(cx: &Cx, l: Local) -> String with Alloc, Panic {
+    if let Some(f) = l.part { return String::from_fmt(f"self.{text(cx, f)}") };
+    if l.name == name::NONE { word("<value>") } else { text(cx, l.name) }
+}
+
+// An expression of a capability list: `c`, `r.alloc`.
+pub fn cap_arg(c: &CapArg) -> String with Alloc {
+    String::from_fmt(&In(c))
+}
+
+// A place as it is written: `self.q`, `*p.f`. Of another expression, its head and `(..)`.
+pub fn place(e: &Expr) -> String with Alloc {
+    match e {
+        Expr::At(_, e) => place(e),
+        Expr::Var(x) => x.clone(),
+        Expr::Field(b, f) => String::from_fmt(f"{place(b)}.{f}"),
+        Expr::ReflectField(b, f) => String::from_fmt(f"{place(b)}.[{f}]"),
+        Expr::Deref(b, _) => String::from_fmt(f"*{place(b)}"),
+        Expr::Borrow(m, b) => String::from_fmt(f"{borrow(*m)}{place(b)}"),
+        Expr::Call(c) => String::from_fmt(f"{c.callee}(..)"),
+        Expr::Perform(p) => String::from_fmt(f"{p.cap}.{p.op}(..)"),
+        _ => word(".."),
+    }
+}
+
+// `&` or `&mut `.
+pub fn borrow(m: ast::Mutability) -> Str {
+    if m is ast::Mutability::Mut { "&mut " } else { "&" }
+}
+
+fn word(s: Str) -> String with Alloc {
+    String::from_fmt(&s)
+}
+
+// Of a value of type `got` where `want` is expected.
+pub fn expected(cx: &Cx, want: TyId, got: TyId) -> Told with Alloc, Panic {
+    told(f"expected `{ty(cx, want)}`, found `{ty(cx, got)}`")
+}
+
+// The same where the code takes a `got` of whoever hands it a `want`.
+pub fn admitting(cx: &Cx, want: TyId, got: TyId) -> Told with Alloc, Panic {
+    told(f"expected a type admitting `{ty(cx, want)}`, found `{ty(cx, got)}`")
+}
+
+// The capability parameter at `i` of `w`, by its name; one of a value, whose type keeps no names,
+// by its effect `e`.
+pub fn taker(cx: &Cx, w: Whom, i: usize, e: EffectId) -> String with Alloc, Panic {
+    let caps = match w {
+        Item(n) => match cx.item(n) {
+            Some(decl::Item::Fn(f)) => cx.prog.fun(f).caps,
+            _ => Span::none(),
+        },
+        Handler(n) => match cx.item(n) {
+            Some(decl::Item::Handler(h)) => cx.prog.handler(h).caps,
+            _ => Span::none(),
+        },
+        Glue(n) => match cx.item(n) {
+            Some(decl::Item::Data(d)) => cx.prog.data(d).drop ?? Span::none(),
+            _ => Span::none(),
+        },
+        _ => Span::none(),
+    };
+    match rows(&cx.prog.caps, caps).get(i) {
+        Some(c) => text(cx, c.name),
+        None => effect(cx, e),
+    }
+}
+
+// What `w`, a function or a handler, calls its `i`th parameter.
+pub fn param(cx: &Cx, w: Whom, i: usize) -> Option<Name> with Panic {
+    let ps = match w {
+        Item(n) => match cx.item(n)? {
+            decl::Item::Fn(f) => cx.prog.fun(f).params,
+            _ => return None,
+        },
+        Handler(n) => match cx.item(n)? {
+            decl::Item::Handler(h) => cx.prog.handler(h).fields,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    rows(&cx.prog.params, ps).get(i).map(|p| p.name)
+}
+
+// What a message says of an item: a declaration, or a part of one that declares names of its own.
+pub enum Whom: forget copy {
+    // A function, a struct, an enum: `f`.
+    Item(Name),
+    Effect(Name),
+    Handler(Name),
+    Op(Name),
+    Variant(Name),
+    // What a local holds, called: `f`. An op performed: `f` too.
+    Value(Name),
+    // The drop glue of a struct.
+    Glue(Name),
+    // The clause of the first name in the handler of the second.
+    Clause(Name, Name),
+}
+
+impl Eq for Whom = DeriveEq;
+impl Renumber for Whom = DeriveRenumber;
+
+// Its name alone.
+pub fn called(cx: &Cx, w: Whom) -> String with Alloc, Panic {
+    match w {
+        Item(n) | Effect(n) | Handler(n) | Op(n) | Variant(n) | Value(n) | Glue(n) => text(cx, n),
+        Clause(o, _) => text(cx, o),
+    }
+}
+
+pub fn whom(cx: &Cx, w: Whom) -> String with Alloc, Panic {
+    match w {
+        Item(n) | Value(n) => String::from_fmt(f"`{text(cx, n)}`"),
+        Effect(n) => String::from_fmt(f"effect `{text(cx, n)}`"),
+        Handler(n) => String::from_fmt(f"handler `{text(cx, n)}`"),
+        Op(n) => String::from_fmt(f"op `{text(cx, n)}`"),
+        Variant(n) => String::from_fmt(f"variant `{text(cx, n)}`"),
+        Glue(n) => String::from_fmt(f"the drop glue of `{text(cx, n)}`"),
+        Clause(o, h) => String::from_fmt(f"the `{text(cx, o)}` clause of `{text(cx, h)}`"),
+    }
+}
+
+// The declaration that type parameter `p` is of.
+pub fn declares(cx: &Cx, p: ParamId) -> Whom {
+    let ours = |ps: Span<TParam>| ps.at <= p.0 && p.0 - ps.at < ps.len;
+    for f in &cx.prog.fns { if ours(f.tparams) { return Item(f.name) } };
+    for h in &cx.prog.handlers { if ours(h.tparams) { return Handler(h.name) } };
+    for d in &cx.prog.datas { if ours(d.tparams) { return Glue(d.name) } };
+    for e in &cx.prog.effects { if ours(e.tparams) { return Effect(e.name) } };
+    Item(name::NONE)
+}
+
+// `a, b`.
+pub struct Listed(pub &Buf<ast::Ty>): copy;
+
+impl Display for Listed {
+    fn fmt(&self) with Fmt {
+        for t in self.0, i in 0.. { f"{if 0 < i { ", " } else { "" }}{In(t)}".fmt() }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A type as the tree that writes it, so that the printer of trees alone knows how one is spelled.
+
+// Those of `l`, inside the `fn` types `b`, whose binders they may name.
+fn trees(cx: &Cx, l: List<TyId>, b: &[FnTy]) -> Buf<ast::Ty> with Alloc, Panic {
+    let out: Buf<ast::Ty> = Buf::new();
+    for &t in cx.types.tys(l) { out.push(tree(cx, t, b)) };
+    out
+}
+
+fn tree(cx: &Cx, t: TyId, b: &[FnTy]) -> ast::Ty with Alloc, Panic {
+    let of = |t: TyId| Box::new(tree(cx, t, b));
+    let region = |r: Region| region_in(cx, r, b);
+    match cx.ty(t) {
+        Error => ast::Ty::Param(word("{error}")),
+        // A handler's answer type is called `R` (docs/core.md R-Clause clause 7).
+        Answer => ast::Ty::Param(word("R")),
+        Unit => ast::Ty::Unit,
+        Int => ast::Ty::Int,
+        Bool => ast::Ty::Bool,
+        Char => ast::Ty::Char,
+        Str => ast::Ty::Str,
+        Never => ast::Ty::Never,
+        Fixed(i) => ast::Ty::Fixed(i),
+        Float(i) => ast::Ty::Float(i),
+        Named(d, h, args) => {
+            let home = h.map(|r| region_in(cx, r, b));
+            ast::Ty::Named(text(cx, cx.prog.data(d).name), home, trees(cx, args, b))
+        },
+        Boxed(r, u) => ast::Ty::Boxed(region(r), of(u)),
+        Borrow(m, u) => ast::Ty::Borrow(m, of(u), None),
+        Ref(r, u) => ast::Ty::RRef(region(r), of(u)),
+        Ptr(r, u) => ast::Ty::Ptr(region(r), of(u)),
+        Mem(r) => ast::Ty::Mem(region(r)),
+        Slice(u) => ast::Ty::Slice(of(u)),
+        Gen(r, u) => ast::Ty::Gen(region(r), of(u)),
+        Rc(c, r, u) => ast::Ty::Rc(c, region(r), of(u)),
+        Cont(u, k) => ast::Ty::Cont(of(u), k),
+        Queue(u, k) => ast::Ty::Queue(of(u), k),
+        NewQueue => ast::Ty::NewQueue,
+        NewSlots => ast::Ty::NewSlots,
+        Waker => ast::Ty::Waker,
+        Fd => ast::Ty::Fd,
+        Group => ast::Ty::Group,
+        Atomic(u) => ast::Ty::Atomic(of(u)),
+        Mutex(u) => ast::Ty::Mutex(of(u)),
+        Slots(u, k) => ast::Ty::Slots(of(u), k),
+        Owner(c, r, l) => ast::Ty::Owner(c, r.map(|r| region_in(cx, r, b)), trees(cx, l, b)),
+        Fn(f) => ast::Ty::Fn(Box::new(fn_tree(cx, f, b))),
+        Dyn(r, m, h, f) => ast::Ty::Dyn(region(r), m, h, Box::new(fn_tree(cx, f, b))),
+        Param(p) => ast::Ty::Param(text(cx, cx.prog.tparams[usize::from(p.0)].name)),
+        Simd(n, l) => ast::Ty::Simd(length(cx, n), l),
+        Mask(n, l) => ast::Ty::Mask(length(cx, n), l),
+        Array(n, u) => ast::Ty::Array(length(cx, n), of(u)),
+    }
+}
+
+fn length(cx: &Cx, n: Len) -> ast::Len with Alloc, Panic {
+    match n {
+        Lit(n) => ast::Len::Lit(n),
+        Const(c) => ast::Len::Const(text(cx, cx.prog.constant(c).name)),
+    }
+}
+
+fn fn_tree(cx: &Cx, f: FnTyId, b: &[FnTy]) -> ast::FnTy with Alloc, Panic {
+    let f = cx.types.fn_of(f);
+    let around: Buf<FnTy> = Buf::from_slice(b);
+    if f.regions != 0 { around.push(f) };
+    let b = &around[..];
+    let name = |i: usize| cx.types.name_in(f, i).map(|n| text(cx, n));
+    let rparams: Buf<String> = Buf::new();
+    for i in 0..usize::from(f.regions) { rparams.push(name(i) ?? String::from_fmt(f"r{i}")) };
+    let caps: Buf<ast::CapParam> = Buf::new();
+    for &c in cx.types.caps.at(f.caps), i in usize::from(f.regions).. {
+        caps.push(cap_tree(cx, name(i) ?? effect(cx, c.effect), c, false, b))
+    };
+    // A bound names another of the list by its place.
+    for i in 0..caps.len() {
+        for x in cx.types.insides.at(cx.types.bound_of(cx.types.caps.at(f.caps)[i].bound).inside) {
+            let named = match *x {
+                Cap(k) => ast::Inside::Name(caps[usize::from(k)].name.clone()),
+                Other(n) => ast::Inside::Name(text(cx, n)),
+                Captures => ast::Inside::Captures,
+            };
+            caps[i].bound.inside.push(named);
+            caps[i].bound.written = true
+        }
+    };
+    ast::FnTy {
+        rparams,
+        caps,
+        params: trees(cx, f.params, b),
+        ret: tree(cx, f.ret, b),
+        limit: None,
+        portable: f.portable,
+    }
+}
+
+fn cap_tree(cx: &Cx, called: String, t: CapTy, reserve: Bool, b: &[FnTy]) -> ast::CapParam with
+    Alloc,
+    Panic,
+{
+    ast::CapParam {
+        name: called,
+        effect: effect(cx, t.effect),
+        region: t.region.map(|r| region_in(cx, r, b)),
+        bound: bound(cx, cx.types.bound_of(t.bound)),
+        binder: true,
+        effect_args: trees(cx, t.args, b),
+        reserve,
+    }
+}
+
+fn bound(cx: &Cx, b: types::Bound) -> BoundDecl with Alloc, Panic {
+    let kinds: Buf<ast::OpKind> = Buf::new();
+    for k in cx.types.kinds.at(b.kinds) {
+        kinds.push(ast::OpKind { op: text(cx, k.op), kind: k.kind })
+    };
+    let attrs = Buf::from_slice(cx.types.attrs.at(b.attrs));
+    let opt_in = Buf::from_slice(cx.types.opt_ins.at(b.opt_in));
+    let written = !kinds.is_empty() || !attrs.is_empty() || !opt_in.is_empty();
+    BoundDecl { kinds, attrs, opt_in, row: None, inside: Buf::new(), written }
+}

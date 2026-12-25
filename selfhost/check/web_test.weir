@@ -1,0 +1,116 @@
+// `check::web` against sets kept in the plainest way: what each node holds, pair by pair.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin};
+use std::test::{assert, assert_eq, assert_eq_ref};
+use check::web::{Dep, End, Held, LIVE, Path, Web, What};
+
+const NODES: u32 = 9;
+
+// A row is a node, one it holds, and the row that ended that, 0 for none.
+
+fn sorted(m: Buf<(u32, u32, u32)>) -> Buf<(u32, u32, u32)> with Alloc {
+    m.sort();
+    m.dedup();
+    m
+}
+
+fn any() -> u32 with Random {
+    below(9).wrap::<u32>()
+}
+
+fn number(d: &[Dep], x: Dep) -> u32 with Panic {
+    d.iter().position(|y| *y == x).expect("a node").wrap::<u32>()
+}
+
+// The rows of `p`, as the web answers them.
+fn rows(w: &Web, p: &Path, d: &[Dep]) -> Buf<(u32, u32, u32)> with Alloc, Panic {
+    let out: Buf<(u32, u32, u32)> = Buf::new();
+    for &x in d {
+        for &Held { of, end } in w.of(p, x) {
+            out.push((number(d, x), number(d, of), if end == LIVE { 0 } else { w.end_of(end).row }))
+        }
+    };
+    sorted(out)
+}
+
+// The nodes reached from `from` by what has not ended, itself among them.
+fn reached(m: &[(u32, u32, u32)], from: u32) -> Buf<u32> with Alloc {
+    let out: Buf<u32> = Buf::new();
+    out.push(from);
+    let more = true;
+    while more {
+        more = false;
+        for &(a, b, end) in m {
+            if end == 0 && out.contains(&a) && !out.contains(&b) {
+                out.push(b);
+                more = true
+            }
+        }
+    };
+    out.sort();
+    out
+}
+
+#[test]
+fn a_path_holds_what_was_put_in_it() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    let w = Web::new();
+    let d: Buf<Dep> = Buf::new();
+    for k in 0..NODES { d.push(w.dep(if k < 4 { What::Loan(k) } else { What::Slot(k) })) };
+    for _ in 0..60 {
+        // Two paths, for one to learn what the other knows.
+        let (p, q) = (Path::new(), Path::new());
+        let (m, n): (Buf<(u32, u32, u32)>, Buf<(u32, u32, u32)>) = (Buf::new(), Buf::new());
+        for step in 1..40u32 {
+            let (a, b) = (any(), any());
+            let (at, to) = (d[usize::from(a)], d[usize::from(b)]);
+            match below(8) {
+                0..=3 => {
+                    w.holds(&mut p, at, to);
+                    m.push((a, b, 0))
+                },
+                4 => {
+                    w.clears(&mut p, at);
+                    m.retain(|x| x.0 != a)
+                },
+                5 => {
+                    let spare: BitSet<Dep> = BitSet::new();
+                    let kept = if coin() { any() } else { NODES };
+                    if kept != NODES {
+                        spare.insert(d[usize::from(kept)]);
+                    };
+                    w.ends(&mut p, at, End { how: Written, row: step, line: 7 }, &spare);
+                    for x in m.iter_mut() { if x.1 == a && x.0 != kept && x.2 == 0 { x.2 = step } }
+                },
+                6 => {
+                    w.renames(&mut p, at, to);
+                    for x in m.iter_mut() { if x.1 == a && x.2 == 0 { x.1 = b } }
+                },
+                _ => {
+                    let news = n.iter().any(|x| !m.contains(x));
+                    assert_eq(w.learns(&mut p, &q), news);
+                    m.extend_from_slice(&n);
+                    assert(!w.learns(&mut p, &q), "nothing is new twice");
+                    let was = replace(&mut p, Path::new());
+                    p = replace(&mut q, was);
+                    let was = replace(&mut m, Buf::new());
+                    m = replace(&mut n, was)
+                },
+            };
+            m = sorted(m);
+            assert_eq_ref(&rows(&w, &p, &d), &m);
+            assert_eq(w.is_held(&p, to), m.iter().any(|x| x.1 == b && x.2 == 0));
+            let from: BitSet<Dep> = BitSet::new();
+            from.insert(at);
+            let all: Buf<u32> = Buf::new();
+            for r in &w.reach(&p, &from) { all.push(number(&d, r)) };
+            all.sort();
+            assert_eq_ref(&all, &reached(&m, a));
+            for k in 0..4u32 {
+                let held = m.iter().any(|x| x.1 == k && x.2 == 0);
+                assert_eq(w.held_loans(&p).contains(d[usize::from(k)]), held)
+            }
+        }
+    }
+}

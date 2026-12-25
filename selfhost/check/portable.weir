@@ -1,0 +1,191 @@
+// Whether the token of a capability may go to another thread, as far as its signature says
+// (docs/core.md R-ShareCap clauses 1, 2 and 6, R-SharedState clause 4): its receiver, its state and the
+// tokens its clauses perform on. What its instance's fields have borrowed is asked where it goes.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast::{BoundAttr, Recv};
+use check::cx::{Cx};
+use check::decl::{Handler, HandlerId};
+use check::kind::{MOST, parts};
+use check::row::{By, Follow, Unit_, cap_at};
+use check::nature::{is_device};
+use check::types::{Ty, TyId};
+use check::unnamed;
+use table::{List, rows};
+
+pub enum Stays: forget copy {
+    // It may go.
+    Never,
+    // It stays unless the bound of the unit's capability parameter says that it may go.
+    Unless(u32),
+    // It stays on its thread.
+    Always,
+}
+
+impl Stays {
+    // What two tokens that go together do.
+    pub fn and(self, o: Stays) -> Stays {
+        match (self, o) {
+            (Always, _) | (_, Always) => Always,
+            (Unless(i), _) | (_, Unless(i)) => Unless(i),
+            _ => Never,
+        }
+    }
+}
+
+// Whether the token `b` of unit `u` stays on its thread, whatever its fields borrow.
+pub fn token(cx: &mut Cx, f: &Follow, u: usize, b: By) -> Stays with Alloc, Panic {
+    let out = Stays::Never;
+    for &b in &f.reached(cx, u, b) {
+        out = out.and(match b {
+            // One an owner allocates with writes its state; the storage goes back from any thread.
+            By::Token(_, _) => Stays::Always,
+            By::Param(i) => parameter(cx, f, u, i),
+            By::Installed(h, c, _) => {
+                // A clause entered from another thread would return on it (clause 1).
+                if f.keeps.contains(&h) { return Stays::Always };
+                let ts = f.fields_of(cx, u, c);
+                state(cx, cx.prog.handler(h), ts)
+            },
+            By::Own => own(cx, f, u),
+            // Its bound says nothing, or it is not known here.
+            By::Canonical(_) | By::Frees(_) | By::Closure(_) | By::Other => Stays::Never,
+        });
+        if out is Stays::Always { return out }
+    };
+    out
+}
+
+// Whether the state of `b`, borrowed without its token, stays on its thread.
+pub fn held(cx: &mut Cx, f: &Follow, u: usize, b: By) -> Stays with Alloc, Panic {
+    let By::Installed(h, c, _) = b else { return Stays::Never };
+    let ts = f.fields_of(cx, u, c);
+    let h = cx.prog.handler(h);
+    if h.fields.len == 0 { return Stays::Never };
+    state(cx, Handler { recv: Recv::Shared, ..h }, ts)
+}
+
+// The token of the handler whose `finally` unit `u` is.
+fn own(cx: &mut Cx, f: &Follow, u: usize) -> Stays with Alloc, Panic {
+    let (Unit_::Finally(h) | Unit_::Clause(h, _)) = f.units[u].is else { return Stays::Never };
+    let out = state(cx, cx.prog.handler(h), None);
+    for i in 0u32..cx.prog.handler(h).caps.len { out = out.and(parameter(cx, f, u, i)) };
+    out
+}
+
+fn parameter(cx: &Cx, f: &Follow, u: usize, i: u32) -> Stays with Panic {
+    // The root's go anywhere.
+    if f.is_root(cx, u) { return Stays::Never };
+    let Some(t) = cap_at(cx, f.caps_of(cx, u), i) else { return Stays::Never };
+    // A device's is the root's, whoever hands it on.
+    if is_device(cx, t.effect) { return Stays::Never };
+    let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+    let goes = attrs.iter().any(|x| *x is BoundAttr::Portable | BoundAttr::Shared);
+    if goes { Stays::Never } else { Stays::Unless(i) }
+}
+
+// What a handler's declaration says of its instances' tokens, whose fields are of the types `ts` where
+// it is installed.
+pub fn state(cx: &mut Cx, h: Handler, ts: Option<List<TyId>>) -> Stays with Alloc, Panic {
+    // Its clauses see no state (R-ShareCap clause 6).
+    if h.fields.len == 0 && h.foreign.is_none() { return Stays::Never };
+    if h.recv is Recv::Excl { return Stays::Always };
+    for i in 0..h.fields.count() {
+        let p = rows(&cx.prog.params, h.fields)[i];
+        if p.mutable { return Stays::Always };
+        let t = if let Some(ts) = ts { cx.types.tys(ts).get(i).copied() ?? p.ty } else { p.ty };
+        if cx.types.has_error(t) { continue };
+        // An abstract type's is its instance's to say.
+        if !cx.types.has_params(t) && !cx.portable(t) { return Stays::Always };
+        if hands(cx, p.ty, true) || hands(cx, t, false) { return Stays::Always }
+    };
+    Stays::Never
+}
+
+// Whether a clause of `b`, or of a token it was given, writes behind a type parameter what its state
+// reaches: the code that installed it sees each such write where it runs, but not the code that a
+// `portable` bound hands it to (R-SharedState clause 9).
+pub fn behind(cx: &mut Cx, f: &Follow, u: usize, b: By) -> Bool with Alloc, Panic {
+    if f.past.is_empty() { return false };
+    for &b in &f.reached(cx, u, b) {
+        let By::Installed(h, c, _) = b else { continue };
+        if behind_in(cx, f, h, f.fields_of(cx, u, c)) { return true }
+    };
+    false
+}
+
+// The same of the clauses of `h` alone, whose fields are of the types `ts`.
+pub fn behind_in(cx: &mut Cx, f: &Follow, h: HandlerId, ts: Option<List<TyId>>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let h = cx.prog.handler(h);
+    if !f.past.contains(&h.name) { return false };
+    for i in 0..h.fields.count() {
+        if !cx.types.has_params(rows(&cx.prog.params, h.fields)[i].ty) { continue };
+        let t = field(cx, h, ts, i);
+        if !unnamed::writable(cx, &[t]).is_empty() { return true }
+    };
+    false
+}
+
+// Whether the clauses of `h` may write its state but through a synchronised cell, as its declaration
+// shows (R-SharedState clause 4), where its fields are of the types `ts`.
+pub fn writes(cx: &mut Cx, h: Handler, ts: Option<List<TyId>>) -> Bool with Alloc, Panic {
+    for i in 0..h.fields.count() {
+        let p = rows(&cx.prog.params, h.fields)[i];
+        let t = field(cx, h, ts, i);
+        if p.mutable || hands(cx, p.ty, true) || hands(cx, t, false) { return true }
+    };
+    false
+}
+
+pub fn has_portable_fields(cx: &mut Cx, h: Handler, ts: Option<List<TyId>>) -> Bool with
+    Alloc,
+    Panic,
+{
+    for i in 0..h.fields.count() {
+        let t = field(cx, h, ts, i);
+        if !cx.types.has_params(t) && !cx.portable(t) { return false }
+    };
+    true
+}
+
+// The type of field `i` of `h`, whose are `ts` where it is installed.
+fn field(cx: &Cx, h: Handler, ts: Option<List<TyId>>, i: usize) -> TyId with Panic {
+    let t = rows(&cx.prog.params, h.fields)[i].ty;
+    if let Some(ts) = ts { cx.types.tys(ts).get(i).copied() ?? t } else { t }
+}
+
+// Whether a value of type `t` holds an owner outside a `Mutex`, or, asked of `handles` too, one, whose
+// storage a clause may write through any copy (R-SharedState clause 4).
+fn hands(cx: &mut Cx, t: TyId, handles: Bool) -> Bool with Alloc, Panic {
+    let seen: HashSet<TyId> = HashSet::new();
+    let left: Buf<(TyId, Bool)> = Buf::new();
+    left.push((t, false));
+    while let Some((t, locked)) = left.pop() {
+        match cx.ty(t) {
+            Ty::Ref(_, _) | Ty::Gen(_, _) | Ty::Rc(_, _, _) | Ty::Ptr(_, _) | Ty::Mem(_) => {
+                if handles { return true }
+            },
+            Ty::Owner(_, _, _) => if !locked { return true },
+            Ty::Mutex(u) => left.push((u, true)),
+            Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Array(_, u) | Ty::Slice(u) => {
+                left.push((u, locked))
+            },
+            Ty::Named(d, home, args) => {
+                if MOST < seen.len() || !seen.insert(t) { continue };
+                let held: Buf<TyId> = Buf::new();
+                // Its assertion stands for its own fields.
+                if cx.prog.data(d).unsafe_portable.is_some() {
+                    held.extend_from_slice(cx.types.tys(args))
+                } else {
+                    parts(&cx.prog, &mut cx.types, d, home, args, &mut held)
+                };
+                for &u in &held { left.push((u, locked)) }
+            },
+            _ => (),
+        }
+    };
+    false
+}

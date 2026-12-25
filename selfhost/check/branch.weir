@@ -1,0 +1,154 @@
+// What the branches of a `par` write that they all reach, over what each value borrows (check::nodes):
+// through an alias, a callee, a closure or an instance (docs/core.md R-Par clause 5). A write of a
+// place that is named there is judged where it is written (check::par).
+use std::buf::{Buf};
+use ast::{Count, Kind};
+use check::cx::{Cx, LocalId, Source};
+use check::nodes::{Node, Nodes, is_installed, lands, node_of};
+use check::origin::{Act, InstId, NONE};
+use check::par::{race};
+use check::path::{Place};
+use check::report::{Report, Rule, told};
+use check::row::{Act as Done, By, Did, Follow, suspends};
+use check::say_loan::{instance, local};
+use check::show;
+use check::types::{Ty};
+use table::{rows};
+
+// Judges row `at` of the unit, which finds `s`.
+pub fn judge(cx: &mut Cx, at: usize, s: &Nodes) with Alloc, Panic, Report {
+    let shared = shared_at(cx, at) ?? return;
+    let r = cx.here.trace.rows[at];
+    let races = match r.act {
+        Stores(p, _, _) => stores(cx, s, p, shared),
+        Through(v, _, _) => v != NONE && writes(cx, s, Node::Val(v), shared),
+        // Its state has what they borrow from there.
+        Installs(_, vs) => {
+            let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));
+            vs.iter().any(|v| *v != NONE && writes(cx, s, Node::Val(*v), shared))
+        },
+        Enters(i, _) => {
+            if !is_of_branch(cx, at, i) { borrows(cx, s, at, i) };
+            let here = cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_);
+            here && writes(cx, s, Node::State(i), shared)
+        },
+        Code(l) | Names(l) => return again(cx, s, at, l, shared),
+        _ => false,
+    };
+    if races { tells(Rule::Par, r.line, || race()) }
+}
+
+// Judges where the branches of the unit's `par`s go: each is a thread, which no abort and no suspension
+// leaves for what is around it (clauses 9 and 10).
+pub fn leaves(cx: &Cx, all: &Follow) with Alloc, Panic, Report {
+    let u = cx.here.row;
+    for &(lo, hi, around) in &cx.here.trace.branches {
+        for i in lo..hi.min(all.next_act()) {
+            let a = all.act(i);
+            if all.aborts_of(cx, u, i, i + 1).to.iter().any(|c| usize::from(c.0) < around) {
+                tells(
+                    Rule::Par,
+                    a.line,
+                    || told(
+                        "a `par` branch may abort through a capability bound outside it: a branch is a thread, whose stack holds no frame of that handler, so the abort would halt the process; handle it inside the branch",
+                    ),
+                )
+            };
+            if waits(cx, all, a, around) {
+                tells(
+                    Rule::Par,
+                    a.line,
+                    || told(
+                        "a `par` branch may suspend through a capability bound outside it: a thread is not a task, and nothing outside it can be suspended with it",
+                    ),
+                )
+            }
+        }
+    }
+}
+
+// Whether act `a` may suspend through one of the `around` first capabilities.
+fn waits(cx: &Cx, all: &Follow, a: Done, around: usize) -> Bool with Alloc, Panic {
+    if let Did::Perform(By::Installed(h, c, _), op, _) = a.did {
+        let k = all.clause_kind(cx, h, op) ?? return false;
+        return usize::from(c.0) < around && k is Kind::Linear | Kind::Once
+    };
+    all.performed(cx, a, true).iter().any(|r| r.of.is_some() && suspends(cx, r.op))
+}
+
+// How many of the first locals every branch has, of the outermost `par` whose branch row `at` is in.
+fn shared_at(cx: &Cx, at: usize) -> Option<usize> {
+    let least: Option<usize> = None;
+    for &(lo, hi, n, _) in &cx.here.trace.pars {
+        if lo <= at && at < hi && least.is_none_or(|m| n < m) { least = Some(n) }
+    };
+    least
+}
+
+// Whether instance `i` is of a `with` that the branch row `at` is in has: another's is judged by what
+// its handler is (clause 8).
+fn is_of_branch(cx: &Cx, at: usize, i: InstId) -> Bool with Panic {
+    for &(lo, hi, _, _) in &cx.here.trace.pars {
+        if at < lo || hi <= at { continue };
+        for r in lo..at + 1 {
+            if let Act::Installs(j, _) = cx.here.trace.rows[r].act { if i == j { return true } }
+        }
+    };
+    false
+}
+
+// Judges instance `i`, which a branch that row `at` is in did not install: each has what its fields borrow
+// on a thread of its own (clause 4).
+fn borrows(cx: &mut Cx, s: &Nodes, at: usize, i: InstId) with Alloc, Panic, Report {
+    if !is_installed(cx, i) { return };
+    let par = cx.here.trace.pars.iter().rfind(|p| p.0 <= at && at < p.1);
+    let line = par.map(|p| p.3) ?? return;
+    for o in &s.of(Node::State(i)) {
+        let Local(l) = o.node else { continue };
+        let t = cx.local_of(l).ty;
+        if cx.types.has_error(t) || cx.ty(t) is Ty::Fn(_) || cx.portable(t) { continue };
+        tells(Rule::Par, line, || {
+            told(
+                f"the branches of `par` share `{instance(cx, i)}`, whose handler's fields borrow non-portable `{local(cx, l)}: {show::ty(cx, t)}`",
+            )
+        });
+        return
+    }
+}
+
+// Whether a store at `p` lands where every branch reaches.
+fn stores(cx: &mut Cx, s: &Nodes, p: Place, shared: usize) -> Bool with Alloc, Panic {
+    if let Some(h) = p.handle { return cx.ty(h) is Ty::Rc(Count::Atomic, _, _) };
+    if p.past { return false };
+    lands(cx, s, p).0.iter().any(|a| is_shared(a.node, shared))
+}
+
+// Whether what `n` borrows `&mut` is what every branch reaches.
+fn writes(cx: &Cx, s: &Nodes, n: Node, shared: usize) -> Bool with Alloc, Panic {
+    s.reach(cx, n).iter().any(|o| o.exclusive && is_shared(o.node, shared))
+}
+
+fn is_shared(n: Node, shared: usize) -> Bool {
+    match n {
+        Local(l) | Behind(l) => usize::from(l.0) < shared,
+        Own | Fields => true,
+        _ => false,
+    }
+}
+
+// Closure `l` runs in a branch by row `at`, or is handed on. What it writes, where it was made outside
+// of it, it writes in every one.
+fn again(cx: &mut Cx, s: &Nodes, at: usize, l: LocalId, shared: usize) with Alloc, Panic, Report {
+    let (races, through) = cx.here.trace.writes_of(l, shared);
+    if races || through && writes(cx, s, Node::Local(l), shared) {
+        tells(Rule::Par, cx.here.trace.rows[at].line, || race())
+    };
+    let (lo, hi) = cx.here.trace.body_of(l) ?? return;
+    if at < lo || shared_at(cx, lo).is_some() { return };
+    for r in lo..hi {
+        let Act::Stores(p, _, _) = cx.here.trace.rows[r].act else { continue };
+        if is_shared(node_of(p.root), shared) {
+            tells(Rule::Par, cx.here.trace.rows[r].line, || race())
+        }
+    }
+}

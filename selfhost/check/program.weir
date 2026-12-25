@@ -1,44 +1,182 @@
 // The checker from a program's trees to what it reports. It is an oracle, not a gate: `weir check`
 // judges a program, and where the two differ one of them, or docs/core.md, is wrong.
-use ast::{Program};
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast::{Item, Program};
 use check::abort::{consumers};
 use check::bound::{settle};
+use check::call::{unplaced};
 use check::canon::{declared};
-use check::conform::{conform};
+use check::conform::{conform, supplied};
 use check::cx::{Cx};
+use check::entries::{Entries, entries};
+use check::show;
+use check::evaluated::{Evaluated};
 use check::gets::{stored};
-use check::held;
 use check::installs::{installs};
 use check::items::{items};
+use check::judge::{Learnt, judge};
 use check::link::{links};
-use check::pool::{ends};
+use check::pool::{ends, unended};
+use check::reach::{ahead};
 use check::read::{read};
 use check::report::{Report};
+use check::slots;
+use check::supply::{Need};
 use check::unit::{units};
+use check::unseen::{unseen};
 use check::unused::{unused};
-use fill::{fill_homes};
+use many::{Many};
+use elab::heads::{Heads};
+use fill::{fill_homes, fill_homes_over};
 use front::{given};
-use parse::{Diag};
 use refuse::{Refuse};
 
-// Judges `prog`, whose tree has its lines.
-pub fn check(prog: &mut Program) with Alloc, Panic, Diag, Report, Refuse {
+// Judges `prog`, whose tree has its places, over what its `use` lines reach of std. Whether it must
+// have a `main` its driver knows (`check::items::rooted`).
+pub fn check(prog: &mut Program, std: &mut Heads) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Report,
+    Refuse,
+{
+    let e = Evaluated::new();
+    check_knowing(prog, std, &mut e);
+    for w in &e.wanted {
+        let line = w.line;
+        for i in &prog.items {
+            let Item::Const(d) = i else { continue };
+            if d.line == line { outside(b"what evaluating a `const` does", d.name.as_bytes()) }
+        }
+    }
+}
+
+// The same, `e` being what the program's `const`s were found to come to, which it answers with those
+// that are still wanted.
+pub fn check_knowing(prog: &mut Program, std: &mut Heads, e: &mut Evaluated) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Report,
+    Refuse,
+{
+    let cx = Cx::new();
+    cx.evaluated = replace(e, Evaluated::new());
+    judged(&mut cx, prog, std);
+    wants(&mut cx, e)
+}
+
+// `check_knowing`, and what the aborts that it followed run, by the places `Cx::visited` has.
+pub fn follow(prog: &mut Program, std: &mut Heads, e: &mut Evaluated) -> Buf<(u32, u32)> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Report,
+    Refuse,
+{
+    let cx = Cx::new();
+    cx.visited = Some(HashSet::new());
+    cx.evaluated = replace(e, Evaluated::new());
+    judged(&mut cx, prog, std);
+    wants(&mut cx, e);
+    let out: Buf<(u32, u32)> = Buf::new();
+    if let Some(v) = &cx.visited { for &s in v { out.push(s) } };
+    out
+}
+
+// `check_knowing`, and what each item of `prog` publishes.
+pub fn publish(prog: &mut Program, std: &mut Heads, e: &mut Evaluated) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Report,
+    Refuse,
+    Entries,
+{
+    let cx = Cx::new();
+    cx.publishes = true;
+    asks_types(&mut cx.near);
+    cx.evaluated = replace(e, Evaluated::new());
+    cx.evaluated.stated = true;
+    if let Some((l, needs)) = judged(&mut cx, &mut *prog, &mut *std) {
+        // Of a round that goes ahead of the others, nothing is told.
+        if !cx.evaluated.ahead { entries(&mut cx, &std.prog, prog, &mut l, &needs) }
+    };
+    for &(at, t, calls) in &cx.near_types { typed(at, &show::ty(&cx, t), calls) };
+    wants(&mut cx, e)
+}
+
+// Answers in `e` what the check was told, and the `const`s that are still wanted.
+fn wants(cx: &mut Cx, e: &mut Evaluated) with Alloc, Panic {
+    *e = replace(&mut cx.evaluated, Evaluated::new());
+    if e.wanted.is_empty() { return };
+    let (names, edges) = replace(&mut cx.reads, (Buf::new(), Buf::new()));
+    e.names.clear();
+    for &n in &names { e.names.push(Buf::from_slice(cx.names.text(n))) };
+    e.edges = edges
+}
+
+// What is learnt of the units of `prog`, and what each needs, unless a name of it is declared twice.
+fn judged(cx: &mut Cx, prog: &mut Program, std: &mut Heads) -> Option<(Learnt, Buf<Buf<Need>>)> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Report,
+    Refuse,
+{
+    let first = replace(&mut cx.evaluated.ahead, false);
+    // What is left of a program at fault may be nothing.
+    if prog.items.is_empty() { return None };
     let prelude = given();
     fill_homes(&mut prelude);
-    fill_homes(prog);
-    let cx = Cx::new();
-    let once = read(&mut cx, &prelude, prog);
-    settle(&mut cx);
-    declared(&mut cx);
-    items(&mut cx, &prelude, prog);
-    if !once { return };
-    links(&mut cx, prog);
-    held::groups(&cx);
-    consumers(&mut cx);
-    units(&mut cx, prog);
-    ends(&mut cx);
-    conform(&mut cx, prog);
-    installs(&mut cx);
-    stored(&mut cx);
-    unused(&mut cx, prog)
+    fill_homes(&mut std.prog);
+    fill_homes_over(prog, &std.prog);
+    for u in &prog.uses {
+        for i in &u.items {
+            let of = (cx.names.of(i.core.as_bytes()), cx.names.of(i.name.as_bytes()));
+            cx.imports.push(of)
+        }
+    };
+    let once = read(cx, &prelude, std, prog);
+    for (e, of) in &std.absent {
+        let of = if let Some(n) = of { Some(cx.names.of(n.as_bytes())) } else { None };
+        cx.absent.push((cx.names.of(e.as_bytes()), of))
+    };
+    settle(cx);
+    declared(cx);
+    items(cx, &prelude, &std.prog, prog);
+    if !once { return None };
+    links(cx, prog);
+    let part = first && ahead(cx, prog);
+    cx.evaluated.ahead = part;
+    consumers(cx);
+    pass();
+    units(cx, &std.prog, prog);
+    pass();
+    ends(cx);
+    unplaced(cx);
+    let (f, asked) = conform(cx, prog);
+    pass();
+    unended(cx, &f);
+    pass();
+    slots::stored(cx, &f);
+    pass();
+    installs(cx, &f);
+    pass();
+    unseen(cx, &f);
+    let l = judge(cx, f, asked);
+    if part { return None };
+    pass();
+    let needs = supplied(cx, &l.units, prog, &l.needs);
+    pass();
+    stored(cx);
+    pass();
+    unused(cx, prog);
+    Some((l, needs))
 }

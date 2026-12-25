@@ -1,0 +1,169 @@
+// Which code writes behind a handle, as what a path knows past it asks before every body is judged
+// (docs/core.md R-OverflowFact clause 8). A handler's clauses are judged where they are written, and what
+// they write is known once each unit they call is, so those that hold a handle are judged first, in a
+// copy of the checker that says nothing of them.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast;
+use ast::{Block, Expr, Program};
+use check::apart;
+use check::cx::{Cx};
+use check::decl::{HandlerId, Item, Param};
+use check::gets::{part};
+use check::parts::{Part, Visit, walk};
+use check::puts;
+use check::puts::{Put};
+use check::report::{Quiet};
+use check::types::{Ty, TyId};
+use check::unit::{Work, is_faulty};
+use check::unnamed;
+use elab::name::{Name};
+use refuse::{Refuse};
+use table::{Span, rows};
+
+// The handlers a clause of which writes behind a handle, those whose `finally` does, and the functions
+// that do.
+pub struct Crossed {
+    pub clauses: HashSet<Name>,
+    pub ends: HashSet<Name>,
+    pub calls: HashSet<Name>,
+}
+
+impl Crossed {
+    pub fn new() -> Crossed with Alloc {
+        Crossed { clauses: HashSet::new(), ends: HashSet::new(), calls: HashSet::new() }
+    }
+
+    pub fn copied(&self) -> Crossed with Alloc {
+        Crossed {
+            clauses: self.clauses.clone(),
+            ends: self.ends.clone(),
+            calls: self.calls.clone(),
+        }
+    }
+}
+
+// The code whose writes a path asks: a handler where it is installed, and what a closure calls, which
+// writes where the closure runs. A call elsewhere is asked what it is handed.
+handler Asked(mut cx: &mut Cx, to: &mut Buf<Name>, mut inside: Option<u32>) for Visit with
+    Alloc,
+    Panic,
+{
+    fallible fn part(p, _line, depth) {
+        if let Some(d) = self.inside { if depth <= d { self.inside = None } };
+        let Part::Expr(e) = p else { return };
+        match e {
+            Expr::Closure(_) => if self.inside.is_none() { self.inside = Some(depth) },
+            Expr::With(w) => {
+                let n = self.cx.names.of(w.handler.as_bytes());
+                let Some(Item::Handler(h)) = self.cx.item(n) else { return };
+                if holds_handle(self.cx, self.cx.prog.handler(h).fields) { self.to.push(n) }
+            },
+            Expr::Call(c) => {
+                if self.inside.is_none() { return };
+                let n = self.cx.names.of(c.callee.as_bytes());
+                let Some(Item::Fn(f)) = self.cx.item(n) else { return };
+                if holds_handle(self.cx, self.cx.prog.fun(f).params) { self.to.push(n) }
+            },
+            _ => (),
+        }
+    }
+}
+
+// Whether one of `ps` may lead to storage by a handle, or keeps a region.
+fn holds_handle(cx: &mut Cx, ps: Span<Param>) -> Bool with Alloc, Panic {
+    for i in 0..ps.count() {
+        let t: TyId = rows(&cx.prog.params, ps)[i].ty;
+        if cx.ty(t) is Ty::Owner(_, _, _) || !unnamed::writable(cx, &[t]).is_empty() { return true }
+    };
+    false
+}
+
+// What a unit judged twice refuses is refused the second time.
+handler Unrefused for Refuse -> Bool {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        true
+    }
+}
+
+// Finds which code of `p` and of `std` does, of that a path of `p` asks.
+pub fn crossed(cx: &mut Cx, std: &Program, p: &Program) with Alloc, Panic {
+    let left: Buf<Name> = Buf::new();
+    {
+        with Asked(cx, &mut left, None);
+        for i in &p.items { bodies(i) }
+    };
+    if left.is_empty() { return };
+    let works: HashMap<Name, Work> = HashMap::new();
+    for i in &std.items {
+        if let ast::Item::Handler(d) = i {
+            works.insert(cx.names.of(d.name.as_bytes()), Work::Std(d));
+        }
+    };
+    for i in &p.items {
+        let n = match i {
+            ast::Item::Fn(d) => &d.name,
+            ast::Item::Extern(d) => &d.name,
+            ast::Item::Handler(d) => &d.name,
+            _ => continue,
+        };
+        works.insert(cx.names.of(n.as_bytes()), Work::Item(i));
+    };
+    let twin = apart::copy(cx);
+    twin.puts = cx.puts.told();
+    let met: HashSet<Name> = HashSet::new();
+    let of: Buf<(Name, HandlerId)> = Buf::new();
+    while let Some(n) = left.pop() {
+        if !met.insert(n) { continue };
+        let Some(w) = works.get(&n) else { continue };
+        if let Some(Item::Handler(h)) = twin.item(n) { of.push((n, h)) };
+        let (_, from) = twin.puts.met();
+        let _ = {
+            with Quiet;
+            with Unrefused { is_faulty(&mut twin, w) }
+        };
+        twin.puts.called(from, &mut left)
+    };
+    let units: HashSet<Name> = HashSet::new();
+    for &(n, w) in &puts::written(&mut twin) {
+        if !(w is Put::Behind(_)) {
+            units.insert(n);
+        }
+    };
+    for &(n, h) in &of {
+        for i in 0..twin.prog.handler(h).clauses.count() {
+            let op = rows(&twin.prog.clauses, twin.prog.handler(h).clauses)[i].op;
+            let op = Buf::from_slice(twin.names.text(op));
+            if units.contains(&part(&mut twin, n, &op)) {
+                cx.crossed.clauses.insert(n);
+            }
+        };
+        if units.contains(&part(&mut twin, n, b"finally")) {
+            cx.crossed.ends.insert(n);
+        }
+    };
+    // A name that only the copy met is of a part of a handler.
+    for &n in &units {
+        if cx.item(n) is Some(Item::Fn(_)) {
+            cx.crossed.calls.insert(n);
+        }
+    }
+}
+
+// Visits the code of `i`.
+fn bodies(i: &ast::Item) with Visit {
+    let goes = |b: &Block| walk(Part::Block(b), b.line, 0);
+    match i {
+        ast::Item::Fn(d) => goes(&d.body),
+        ast::Item::Extern(d) => if let Some(b) = &d.body { goes(b) },
+        ast::Item::Handler(d) => {
+            for c in &d.clauses { goes(&c.body) };
+            if let Some(b) = &d.finally { goes(b) }
+        },
+        ast::Item::Struct(d) => if let Some(g) = &d.drop { goes(&g.body) },
+        ast::Item::Const(d) => goes(&d.body),
+        _ => (),
+    }
+}

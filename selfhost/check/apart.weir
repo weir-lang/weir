@@ -1,0 +1,414 @@
+// The bodies of a program typed on many cores (check::unit). A body is typed from what is declared and
+// from nothing that typing another found, so its items go in runs, each typed by whichever checker is
+// free: a copy of the one that asks, as it stood once every declaration was read.
+//
+// What a run adds to the checker's tables is a `Piece`. The pieces are put into the checker's own in
+// the order of the program, with the numbers their rows have there: a run numbers its rows from where
+// it starts, and the names and types it met first are met in its place by the checker that asked
+// (check::numbers). So every number is what one checker that types all would give it, whatever number
+// of them there was, and so is what is reported, which is told again in that order.
+use std::buf::{Buf};
+use std::iter::{Range};
+use check::cx::{Boxed_, Cx, Kept, LocalId, Past, Used};
+use check::decl::{CanonBound, TParam};
+use check::edge::{Edged, Join};
+use check::ending::{Ends};
+use check::gets::{Gets};
+use check::installs::{Installs};
+use check::numbers::{Shifts, To, Way};
+use check::puts::{Puts};
+use check::report::{Hears, Heard, Report, again};
+use check::row::{Rows};
+use check::say_bound::{Asking};
+use check::say_fact::{Proof, numbered};
+use check::slots::{Filled};
+use check::supply::{Need};
+use check::types::{EffectId, Met, ParamId, Region, TyId};
+use check::unit::{Work, is_faulty, weight};
+use check::unused::{Ending};
+use elab::name;
+use elab::name::{Name};
+use many::{Many, apart, cut, each_or, taken};
+use refuse::{Refuse};
+use table::{Shift, number};
+
+// What a run of items weighs at least, a program of one run being typed by the checker that asks: a
+// copy takes its time to make.
+const LEAST: usize = 2_000;
+
+struct Worker {
+    cx: Cx,
+    // To the checker it was copied from.
+    way: Way,
+}
+
+// The copies, made when they are first needed.
+pub struct Crew {
+    all: Buf<Worker>,
+}
+
+// How far the program's own tables were filled where a run starts, those of regions and of type
+// parameters among them: no number of these is given twice, since types name them.
+struct Start: forget copy {
+    regions: usize,
+    params: usize,
+    effect_ids: usize,
+    canon_bounds: usize,
+    names: usize,
+    ended: usize,
+}
+
+struct Piece {
+    // Which copy typed it, and what that had met by its end.
+    by: usize,
+    from: Start,
+    names_met: usize,
+    met: Met,
+    at: Shifts,
+    // What the program's tables have more.
+    regions: Buf<Name>,
+    unbound: Buf<u32>,
+    reopened: Buf<u32>,
+    tparams: Buf<TParam>,
+    effect_ids: Buf<EffectId>,
+    canon_bounds: Buf<CanonBound>,
+    names: Buf<Name>,
+    // By the names of the tables of `Cx`.
+    row: Rows,
+    kept: Buf<Kept>,
+    past: Buf<Past>,
+    installs: Installs,
+    gets: Gets,
+    puts: Puts,
+    slots: Filled,
+    over: Ends,
+    fills: Buf<(Name, Region)>,
+    unplaced: Buf<(Name, Region, u32)>,
+    proofs: Buf<Proof>,
+    trials: Buf<(usize, LocalId, u32)>,
+    ended: Buf<ParamId>,
+    used: Buf<Used>,
+    razed: Buf<TyId>,
+    near_types: Buf<(u32, TyId, Bool)>,
+    edged: Buf<Edged>,
+    joins: Buf<Join>,
+    dyns: Buf<Boxed_>,
+    endings: Buf<Ending>,
+    opened: Buf<(Name, Name)>,
+    askings: Buf<Asking>,
+    asked: Buf<(usize, Need)>,
+    // What it reported, what it refused, and whether that ended it.
+    heard: Buf<Heard>,
+    refused: Buf<(Buf<u8>, Buf<u8>)>,
+    stopped: Bool,
+    // The items at fault.
+    of: Buf<usize>,
+}
+
+// What a run refuses, for the checker that asks to refuse in its turn. Answers whether that ended it.
+handler Refused(to: &mut Buf<(Buf<u8>, Buf<u8>)>) for Refuse -> Bool with Alloc {
+    fn outside(what, unit) {
+        self.to.push((Buf::from_slice(what), Buf::from_slice(unit)))
+    }
+    fn stop() {
+        true
+    }
+}
+
+impl Crew {
+    pub fn new() -> Crew with Alloc {
+        Crew { all: Buf::new() }
+    }
+
+    // Judges each of `works` in `cx`; the places of those at fault, in their order.
+    pub fn types(&mut self, cx: &mut Cx, works: &[Work]) -> Buf<usize> with
+        Many,
+        Lock portable,
+        Alloc {alloc: tail} portable,
+        Panic,
+        Report,
+        Refuse,
+    {
+        let runs = if width() < 2 || hears() {
+            Buf::new()
+        } else {
+            cut(works.len(), LEAST, |i| weight(&works[i]))
+        };
+        if runs.len() < 2 {
+            let of: Buf<usize> = Buf::new();
+            for w in works, i in 0.. { if is_faulty(cx, w) { of.push(i) } };
+            return of
+        };
+        if self.all.is_empty() {
+            let cx = &*cx;
+            self.all = each_or(width(), |_| Worker::new(cx))
+        } else {
+            for w in &mut self.all { w.cx.silent = cx.silent.clone() }
+        };
+        let next: Atomic<usize> = atomic(0);
+        let cells = apart(&mut self.all);
+        let done = each_or(cells.len(), |k| {
+            let w = taken(&cells[k]);
+            let out: Buf<(usize, Piece)> = Buf::new();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                if runs.len() <= i { break };
+                let p = w.goes(k, runs[i], works);
+                let stopped = p.stopped;
+                out.push((i, p));
+                // Nothing after it is asked for.
+                if stopped { break }
+            };
+            (w, out)
+        });
+        let pieces: Buf<Option<Piece>> = Buf::new();
+        pieces.resize_with(runs.len(), || None);
+        for (w, ps) in done.into_iter() {
+            self.all.push(w);
+            for (i, p) in ps.into_iter() {
+                if let Some(to) = pieces.as_mut_slice().get_mut(i) { *to = Some(p) }
+            }
+        };
+        self.puts(cx, pieces)
+    }
+
+    // Puts `pieces` into `cx`, in their order, up to the first that was ended by what it refused.
+    fn puts(&mut self, cx: &mut Cx, pieces: Buf<Option<Piece>>) -> Buf<usize> with
+        Many,
+        Lock portable,
+        Alloc {alloc: tail} portable,
+        Panic,
+        Report,
+        Refuse,
+    {
+        cx.row.settle();
+        cx.enter(name::NONE);
+        let ends = Shifts::new();
+        counts(&mut ends, &cx.row, &cx.installs, &cx.gets, &cx.puts, &cx.slots, &cx.over);
+        let placed: Buf<Piece> = Buf::with_capacity(pieces.len());
+        for p in pieces.into_iter() {
+            let p = p ?? break;
+            p.goes_to(&mut self.all[p.by], cx, &mut ends);
+            placed.push(p)
+        };
+        let n = placed.len();
+        let cells = apart(&mut placed);
+        let all = &self.all;
+        let placed = each_or(n, |i| {
+            let p = taken(&cells[i]);
+            let at = replace(&mut p.at, Shifts::new());
+            p.renumber(To { way: &all[p.by].way, at: &at });
+            p
+        });
+        let of: Buf<usize> = Buf::new();
+        for p in placed.into_iter() { p.ends(cx, &mut of) };
+        of
+    }
+}
+
+// Counts into `at` the rows of each table that units alone add to and that their rows name.
+fn counts(
+    at: &mut Shifts,
+    row: &Rows,
+    installs: &Installs,
+    gets: &Gets,
+    puts: &Puts,
+    slots: &Filled,
+    over: &Ends,
+) with Panic {
+    row.counts(at);
+    installs.counts(at);
+    gets.counts(at);
+    puts.counts(at);
+    slots.counts(at);
+    over.counts(at)
+}
+
+// A copy of `of` to type bodies in.
+pub fn copy(of: &Cx) -> Cx with Alloc, Panic {
+    let cx = of.twin();
+    // What it makes is its own, after nothing.
+    cx.row = Rows::new();
+    cx.razed = Buf::new();
+    cx.near = of.near.clone();
+    cx.evaluated = of.evaluated.clone();
+    cx
+}
+
+impl Worker {
+    fn new(of: &Cx) -> Worker with Alloc, Panic {
+        let cx = copy(of);
+        let way = Way::new(&cx.names, &cx.types);
+        Worker { cx, way }
+    }
+
+    // Judges the `run` of `works`, as the copy of number `by`.
+    fn goes(&mut self, by: usize, run: Range<usize>, works: &[Work]) -> Piece with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let cx = &mut self.cx;
+        let from = Start {
+            regions: cx.prog.regions.len(),
+            params: cx.prog.tparams.len(),
+            effect_ids: cx.prog.effect_ids.len(),
+            canon_bounds: cx.prog.canon_bounds.len(),
+            names: cx.prog.names.len(),
+            ended: cx.ended.len(),
+        };
+        let heard: Buf<Heard> = Buf::new();
+        let refused: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+        let of: Buf<usize> = Buf::new();
+        let stopped = {
+            with Hears(&mut heard, 0);
+            with Refused(&mut refused) {
+                for i in run { if is_faulty(cx, &works[i]) { of.push(i) } };
+                false
+            }
+        };
+        cx.row.settle();
+        cx.enter(name::NONE);
+        let (unbound, reopened): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+        for r in from.regions..cx.prog.regions.len() {
+            if cx.prog.unbound.contains(r) { unbound.push(number(r)) };
+            if cx.prog.reopened.contains(r) { reopened.push(number(r)) }
+        };
+        Piece {
+            by,
+            from,
+            names_met: cx.names.len(),
+            met: cx.types.met(),
+            at: Shifts::new(),
+            regions: Buf::from_slice(&cx.prog.regions[from.regions..]),
+            unbound,
+            reopened,
+            tparams: Buf::from_slice(&cx.prog.tparams[from.params..]),
+            effect_ids: cx.prog.effect_ids.split_off_checked(from.effect_ids),
+            canon_bounds: cx.prog.canon_bounds.split_off_checked(from.canon_bounds),
+            names: cx.prog.names.split_off_checked(from.names),
+            row: replace(&mut cx.row, Rows::new()),
+            kept: replace(&mut cx.kept, Buf::new()),
+            past: replace(&mut cx.past, Buf::new()),
+            installs: replace(&mut cx.installs, Installs::new()),
+            gets: replace(&mut cx.gets, Gets::new()),
+            puts: replace(&mut cx.puts, Puts::new()),
+            slots: replace(&mut cx.slots, Filled::new()),
+            over: replace(&mut cx.over, Ends::new()),
+            fills: replace(&mut cx.fills, Buf::new()),
+            unplaced: replace(&mut cx.unplaced, Buf::new()),
+            proofs: replace(&mut cx.proofs, Buf::new()),
+            trials: replace(&mut cx.trials, Buf::new()),
+            ended: cx.ended.iter().skip(from.ended).copied().collect(),
+            used: replace(&mut cx.used, Buf::new()),
+            razed: replace(&mut cx.razed, Buf::new()),
+            near_types: replace(&mut cx.near_types, Buf::new()),
+            edged: replace(&mut cx.edged, Buf::new()),
+            joins: replace(&mut cx.joins, Buf::new()),
+            dyns: replace(&mut cx.dyns, Buf::new()),
+            endings: replace(&mut cx.endings, Buf::new()),
+            opened: replace(&mut cx.opened, Buf::new()),
+            askings: replace(&mut cx.askings, Buf::new()),
+            asked: replace(&mut cx.asked, Buf::new()),
+            heard,
+            refused,
+            stopped,
+            of,
+        }
+    }
+}
+
+impl Piece {
+    // Has `cx` meet what `w` met in this run, and takes the place of its rows after those of `ends`.
+    fn goes_to(&mut self, w: &mut Worker, cx: &mut Cx, ends: &mut Shifts) with Alloc, Panic {
+        let from = self.from;
+        let at = ends.clone();
+        at.regions = Shift::new(from.regions, cx.prog.regions.len());
+        at.params = Shift::new(from.params, cx.prog.tparams.len());
+        at.effect_ids = Shift::new(from.effect_ids, cx.prog.effect_ids.len());
+        at.canon_bounds = Shift::new(from.canon_bounds, cx.prog.canon_bounds.len());
+        at.names = Shift::new(from.names, cx.prog.names.len());
+        w.way.names(self.names_met, &w.cx.names, &mut cx.names);
+        w.way.follows(self.met, at.regions, at.params, &w.cx.types, &mut cx.types);
+        for p in replace(&mut self.proofs, Buf::new()).into_iter() {
+            at.proofs.push(numbered(&mut cx.proofs, p))
+        };
+        let to = To { way: &w.way, at: &at };
+        self.regions.renumber(to);
+        self.tparams.renumber(to);
+        self.canon_bounds.renumber(to);
+        self.names.renumber(to);
+        for &r in &self.unbound {
+            cx.prog.unbound.insert(usize::from(at.regions.at(r)));
+        };
+        for &r in &self.reopened {
+            cx.prog.reopened.insert(usize::from(at.regions.at(r)));
+        };
+        cx.prog.regions.append(&mut self.regions);
+        cx.prog.tparams.append(&mut self.tparams);
+        cx.prog.effect_ids.append(&mut self.effect_ids);
+        cx.prog.canon_bounds.append(&mut self.canon_bounds);
+        cx.prog.names.append(&mut self.names);
+        self.at = at;
+        counts(ends, &self.row, &self.installs, &self.gets, &self.puts, &self.slots, &self.over)
+    }
+
+    fn renumber(&mut self, to: To) with Panic {
+        self.row.renumber(to);
+        self.kept.renumber(to);
+        self.past.renumber(to);
+        self.installs.renumber(to);
+        self.gets.renumber(to);
+        self.puts.renumber(to);
+        self.slots.renumber(to);
+        self.over.renumber(to);
+        self.fills.renumber(to);
+        self.unplaced.renumber(to);
+        for t in &mut self.trials { t.0 += to.at.units };
+        self.ended.renumber(to);
+        self.used.renumber(to);
+        self.razed.renumber(to);
+        self.near_types.renumber(to);
+        self.edged.renumber(to);
+        self.joins.renumber(to);
+        self.dyns.renumber(to);
+        self.endings.renumber(to);
+        self.opened.renumber(to);
+        self.askings.renumber(to);
+        for a in &mut self.asked {
+            a.0 += to.at.units;
+            a.1.renumber(to)
+        }
+    }
+
+    // Adds its rows, renumbered, to `cx`, and tells what it reported and refused.
+    fn ends(self, cx: &mut Cx, of: &mut Buf<usize>) with Alloc, Panic, Report, Refuse {
+        cx.row.append(replace(&mut self.row, Rows::new()));
+        cx.kept.append(&mut self.kept);
+        cx.past.append(&mut self.past);
+        cx.installs.append(replace(&mut self.installs, Installs::new()));
+        cx.gets.append(replace(&mut self.gets, Gets::new()));
+        cx.puts.append(replace(&mut self.puts, Puts::new()));
+        cx.slots.append(replace(&mut self.slots, Filled::new()));
+        cx.over.append(replace(&mut self.over, Ends::new()));
+        cx.fills.append(&mut self.fills);
+        cx.unplaced.append(&mut self.unplaced);
+        cx.trials.append(&mut self.trials);
+        for &p in &self.ended {
+            cx.ended.insert(p);
+        };
+        cx.used.append(&mut self.used);
+        cx.razed.append(&mut self.razed);
+        cx.near_types.append(&mut self.near_types);
+        cx.edged.append(&mut self.edged);
+        cx.joins.append(&mut self.joins);
+        cx.dyns.append(&mut self.dyns);
+        cx.endings.append(&mut self.endings);
+        cx.opened.append(&mut self.opened);
+        cx.askings.append(&mut self.askings);
+        cx.asked.append(&mut self.asked);
+        of.append(&mut self.of);
+        again(replace(&mut self.heard, Buf::new()));
+        for (what, unit) in &self.refused { outside(what, unit) };
+        if self.stopped { stop() }
+    }
+}

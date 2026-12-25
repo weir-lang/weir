@@ -1,0 +1,396 @@
+// What of a unit later code may still use, at each row of its trace (check::origin), backwards over
+// the unit's flow graph (docs/core.md R-Edge clause 1, the `L(p)` of R-Migrate).
+//
+// A local is live where its value is used on some path from there, a value where what waits for it
+// takes it, an instance where a clause of it may run, by itself or as its `with` ends. A closure is
+// used whole: what it captured is live with it, which its reader follows.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{BitSet};
+use check::cx::{CapId, Cx, LocalId};
+use check::origin;
+use check::origin::{Act, Callee, InstId, NONE, NodeId, Trace, ValId};
+use check::path::{SELF};
+use elab::name::{Name};
+use table::{rows};
+
+pub struct Live {
+    pub locals: BitSet<usize>,
+    pub vals: BitSet<usize>,
+    pub insts: BitSet<usize>,
+    // The capabilities that ending a value uses, which nothing names.
+    pub caps: BitSet<usize>,
+    // The instances whose `with` ends, on a path that goes on with its `finally`.
+    pub ends: BitSet<usize>,
+    // The instances whose state is released where their `with` ends.
+    pub released: BitSet<usize>,
+    // The fields of the state that a clause reads.
+    pub fields: BitSet<usize>,
+}
+
+impl Clone for Live = DeriveClone;
+impl Eq for Live = DeriveEq;
+
+impl Live {
+    fn new() -> Live with Alloc {
+        Live {
+            locals: BitSet::new(),
+            vals: BitSet::new(),
+            insts: BitSet::new(),
+            caps: BitSet::new(),
+            ends: BitSet::new(),
+            released: BitSet::new(),
+            fields: BitSet::new(),
+        }
+    }
+
+    pub fn joins(&mut self, o: &Live) with Alloc {
+        self.locals.union_with(&o.locals);
+        self.vals.union_with(&o.vals);
+        self.insts.union_with(&o.insts);
+        self.caps.union_with(&o.caps);
+        self.ends.union_with(&o.ends);
+        self.released.union_with(&o.released);
+        self.fields.union_with(&o.fields);
+    }
+
+    fn uses(&mut self, l: LocalId) with Alloc {
+        if origin::is_local(l) {
+            self.locals.insert(usize::from(l.0));
+        }
+    }
+
+    fn takes(&mut self, v: ValId) with Alloc {
+        if v != NONE {
+            self.vals.insert(usize::from(v.0));
+        }
+    }
+
+    fn makes(&mut self, v: ValId) {
+        self.vals.remove(usize::from(v.0));
+    }
+
+    fn enters(&mut self, t: &Trace, i: InstId) with Alloc, Panic {
+        self.insts.insert(usize::from(i.0));
+        if let Some(l) = t.insts[usize::from(i.0)].owner { self.uses(l) }
+    }
+
+    // Takes back what row `r` does: from what is live after it to what is before.
+    fn step(&mut self, cx: &Cx, more: &Uses, r: usize) with Alloc, Panic {
+        let t = &cx.here.trace;
+        let act = t.rows[r].act;
+        let lists = &t.lists;
+        match act {
+            Names(l) | Replaces(l, _) | Cancels(l) | Code(l) => self.uses(l),
+            Misses(_) => (),
+            Gone(l, v) => {
+                self.makes(v);
+                self.locals.remove(usize::from(l.0));
+                self.uses(l)
+            },
+            Ends(l, caps) => {
+                self.uses(l);
+                for &i in rows(&t.deps, caps) { self.enters(t, i) }
+            },
+            Takes(v, l) => {
+                // What a closure captures is of its literal, whose one value takes each.
+                if !l.capture { self.makes(v) };
+                self.uses(l.place.root)
+            },
+            Reads(v, p) => {
+                self.makes(v);
+                self.uses(p.root)
+            },
+            Joins(v, vs) => {
+                self.makes(v);
+                for &k in rows(lists, vs) { self.takes(k) }
+            },
+            Answers(v, vs, _) | Inner(v, vs) => {
+                self.makes(v);
+                for &k in rows(lists, vs) { self.takes(k) }
+            },
+            Through(v, _, _) => self.takes(v),
+            Hands(vs) | Raises(_, _, vs) => for &k in rows(lists, vs) { self.takes(k) },
+            Calls(k) => {
+                let c = t.calls[usize::from(k)];
+                // It is held while its arguments are made.
+                if let Callee::Unseen(l) = c.what { self.uses(l) };
+                for &v in rows(lists, c.args) { self.takes(v) };
+                for &i in rows(&t.deps, c.caps) { self.enters(t, i) }
+            },
+            Binds(l, v) | Pays(l, v, _, _) => {
+                self.locals.remove(usize::from(l.0));
+                self.takes(v)
+            },
+            Stores(p, v, _) => {
+                if p.steps.len == 0 && !p.past && origin::is_local(p.root) {
+                    self.locals.remove(usize::from(p.root.0));
+                } else {
+                    self.uses(p.root)
+                };
+                self.takes(v)
+            },
+            Installs(i, vs) => {
+                self.insts.remove(usize::from(i.0));
+                self.ends.remove(usize::from(i.0));
+                self.released.remove(usize::from(i.0));
+                if let Some(c) = t.insts[usize::from(i.0)].cap {
+                    self.caps.remove(usize::from(c.0));
+                };
+                for &v in rows(lists, vs) { self.takes(v) };
+                for &d in rows(&t.deps, t.insts[usize::from(i.0)].given) { self.enters(t, d) }
+            },
+            Enters(i, vs) => {
+                self.enters(t, i);
+                for &v in rows(lists, vs) { self.takes(v) }
+            },
+            Cap(i) => self.enters(t, i),
+            Finishes(i) => {
+                self.ends.insert(usize::from(i.0));
+            },
+            Lent(v, _, _) => self.takes(v),
+            Writes(p) => self.uses(p.root),
+            Resumes(k, v, out) => {
+                self.makes(out);
+                self.uses(k);
+                self.takes(v)
+            },
+            Exits(v, _) | Aborts(v) | Over(v) => self.takes(v),
+            Passes(l, v) => {
+                self.locals.remove(usize::from(l.0));
+                self.takes(v)
+            },
+            Leaves(ls, v) => {
+                self.takes(v);
+                for &l in rows(&t.ended, ls) {
+                    if origin::is_local(l) {
+                        if more.owners[usize::from(l.0)] { self.uses(l) }
+                    } else if l != SELF {
+                        self.released.insert(usize::from(origin::instance_of(l).0));
+                    }
+                }
+            },
+            Does(_, _) => {
+                let i = more.caps.partition_point(|u| u.0 < r);
+                while i < more.caps.len() && more.caps[i].0 == r {
+                    self.caps.insert(usize::from(more.caps[i].1.0));
+                    i += 1
+                }
+            },
+            Fields(f) => {
+                self.fields.insert(field(f));
+            },
+            Locks(l, v) => {
+                self.locals.remove(usize::from(l.0));
+                self.takes(v)
+            },
+            Draws(p, _) => self.uses(p.root),
+            Loses(v) => self.takes(v),
+            Owns(l, _) => {
+                self.uses(l);
+                if t.opened.binary_search(&r).is_err() { return };
+                for i in t.insts.iter(), k in 0usize.. {
+                    if i.owner == Some(l) && i.allocates {
+                        self.insts.remove(k);
+                    }
+                }
+            },
+            Rests(ls) => for &l in rows(&t.ended, ls) { self.uses(l) },
+            Settles(_, v) | Forsakes(_, v) | Moves(v) | Breaks(_, v) | Found(v) => self.takes(v),
+            Broke(v, _) => self.makes(v),
+            Keeps(_, _) | Drops(_) | Unlocks(_, _) | Runs(_) => (),
+            Quits(_) | Turns(_, _) | Dies(_) | Unwinds(_) | Panics(_) => (),
+            Flees(_) | Reaches(_) | Lingers(_, _) | Crosses(_) | Given(_, _) => (),
+        }
+    }
+}
+
+fn field(f: Name) -> usize {
+    usize::from(f.0)
+}
+
+// What a unit uses that its rows do not say.
+pub struct Uses {
+    // The capabilities that a row's acts use unnamed, whose rows ascend.
+    pub caps: Buf<(usize, CapId)>,
+    // By local: whether its scope's end releases an owner in it.
+    pub owners: Buf<Bool>,
+}
+
+// What is live after each row of the unit that `at` lists.
+pub fn after(cx: &Cx, at: &[usize], uses: &Uses) -> Buf<Live> with Alloc, Panic {
+    let t = &cx.here.trace;
+    let n = t.nodes.len();
+    let next: Buf<Buf<NodeId>> = Buf::new();
+    let last: Buf<Buf<NodeId>> = Buf::new();
+    let ins: Buf<Live> = Buf::new();
+    let due: Buf<Bool> = Buf::new();
+    for _ in 0..n {
+        next.push(Buf::new());
+        last.push(Buf::new());
+        ins.push(Live::new());
+        due.push(true)
+    };
+    for &(a, b) in &t.edges {
+        next[usize::from(a.0)].push(b);
+        last[usize::from(b.0)].push(a)
+    };
+    let more = true;
+    while more {
+        more = false;
+        for i in (0..n).iter().rev() {
+            if !due[i] { continue };
+            due[i] = false;
+            let s = leaving(&next[i], &ins);
+            for r in (t.nodes[i].lo..t.nodes[i].hi).iter().rev() { s.step(cx, uses, r) };
+            if &s == &ins[i] { continue };
+            let there = &mut ins[i];
+            *there = s;
+            for &p in &last[i] {
+                due[usize::from(p.0)] = true;
+                more = true
+            }
+        }
+    };
+    let out: Buf<Live> = Buf::new();
+    // The nodes are runs of rows, first to last.
+    for &r in at {
+        let i = t.nodes.partition_point(|g| g.hi <= r);
+        let s = leaving(&next[i], &ins);
+        for k in (r + 1..t.nodes[i].hi).iter().rev() { s.step(cx, uses, k) };
+        out.push(s)
+    };
+    out
+}
+
+// What the rows from `lo` to `hi` use by themselves, whatever follows them.
+pub fn alone(cx: &Cx, lo: usize, hi: usize, uses: &Uses) -> Live with Alloc, Panic {
+    let s = Live::new();
+    for r in (lo..hi).iter().rev() { s.step(cx, uses, r) };
+    s
+}
+
+// Whether value `v` may be made already as row `at` runs: what branches come to is live in each of them.
+pub fn is_made(cx: &Cx, v: ValId, at: usize) -> Bool with Alloc, Panic {
+    let t = &cx.here.trace;
+    let node = |r: usize| t.nodes.partition_point(|g| g.hi <= r);
+    let to = node(at);
+    let (left, met): (Buf<usize>, BitSet<usize>) = (Buf::new(), BitSet::new());
+    for r in &t.rows, k in 0usize.. {
+        let made = match r.act {
+            Gone(_, w)
+            | Takes(w, _)
+            | Reads(w, _)
+            | Joins(w, _)
+            | Answers(w, _, _)
+            | Inner(w, _) => w,
+            Resumes(_, _, w) => w,
+            Calls(c) => t.calls[usize::from(c)].out,
+            _ => continue,
+        };
+        if made != v { continue };
+        let n = node(k);
+        if n == to && k < at { return true };
+        left.push(n)
+    };
+    if left.is_empty() { return true };
+    while let Some(n) = left.pop() {
+        for &(a, b) in &t.edges {
+            if usize::from(a.0) != n || !met.insert(usize::from(b.0)) { continue };
+            if usize::from(b.0) == to { return true };
+            left.push(usize::from(b.0))
+        }
+    };
+    false
+}
+
+// Whether row `at` may run again once it did.
+pub fn comes_back(cx: &Cx, at: usize) -> Bool with Alloc, Panic {
+    let t = &cx.here.trace;
+    let to = t.nodes.partition_point(|g| g.hi <= at);
+    let (left, met): (Buf<usize>, BitSet<usize>) = (Buf::new(), BitSet::new());
+    left.push(to);
+    while let Some(n) = left.pop() {
+        for &(a, b) in &t.edges {
+            if usize::from(a.0) != n || !met.insert(usize::from(b.0)) { continue };
+            if usize::from(b.0) == to { return true };
+            left.push(usize::from(b.0))
+        }
+    };
+    false
+}
+
+// The locals that may hold a value as each row of the unit that `at` lists starts, as far as moves say.
+pub fn holding(cx: &Cx, at: &[usize]) -> Buf<BitSet<usize>> with Alloc, Panic {
+    let t = &cx.here.trace;
+    let n = t.nodes.len();
+    let next: Buf<Buf<usize>> = Buf::new();
+    let ins: Buf<BitSet<usize>> = Buf::new();
+    let due: Buf<Bool> = Buf::new();
+    let start: BitSet<usize> = BitSet::new();
+    for &l in &t.params {
+        start.insert(usize::from(l.0));
+    };
+    for &(_, l) in &cx.here.fields {
+        start.insert(usize::from(l.0));
+    };
+    for _ in 0..n {
+        next.push(Buf::new());
+        // The unit's start; a closure's parameters are its caller's to follow.
+        ins.push(replace(&mut start, BitSet::new()));
+        due.push(true)
+    };
+    for &(a, b) in &t.edges { next[usize::from(a.0)].push(usize::from(b.0)) };
+    let more = true;
+    while more {
+        more = false;
+        for i in 0..n {
+            if !due[i] { continue };
+            due[i] = false;
+            let s = ins[i].clone();
+            for r in t.nodes[i].lo..t.nodes[i].hi { fills(cx, &mut s, r) };
+            for &j in &next[i] {
+                if s.is_subset(&ins[j]) { continue };
+                ins[j].union_with(&s);
+                due[j] = true;
+                more = true
+            }
+        }
+    };
+    let out: Buf<BitSet<usize>> = Buf::new();
+    for &r in at {
+        let i = t.nodes.partition_point(|g| g.hi <= r);
+        let s = ins[i].clone();
+        for k in t.nodes[i].lo..r { fills(cx, &mut s, k) };
+        out.push(s)
+    };
+    out
+}
+
+fn fills(cx: &Cx, s: &mut BitSet<usize>, r: usize) with Alloc, Panic {
+    match cx.here.trace.rows[r].act {
+        Binds(l, _) | Passes(l, _) | Locks(l, _) => {
+            s.insert(usize::from(l.0));
+        },
+        Stores(p, _, _) => if origin::is_local(p.root) {
+            s.insert(usize::from(p.root.0));
+        },
+        Gone(l, _) | Ends(l, _) => {
+            s.remove(usize::from(l.0));
+        },
+        // The next turn of a loop makes its own.
+        Leaves(ls, _) => for &l in rows(&cx.here.trace.ended, ls) {
+            if origin::is_local(l) {
+                s.remove(usize::from(l.0));
+            }
+        },
+        _ => (),
+    }
+}
+
+fn leaving(next: &Buf<NodeId>, ins: &Buf<Live>) -> Live with Alloc, Panic {
+    let s = Live::new();
+    for b in next { s.joins(&ins[usize::from(b.0)]) };
+    s
+}

@@ -1,0 +1,265 @@
+// What a message says of a destruction that lacks what it runs and frees with (docs/core.md R-DropRow,
+// R-TypeBound clauses 6 and 10): the value, and whose capabilities it had.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use ast::{RegionClass};
+use check::cx::{Awaited, CapId, Cx, LocalId};
+use check::decl::{Canon, EffectAt, HandlerId};
+use check::droprow::{From};
+use check::numbers::{DeriveRenumber, Renumber};
+use check::report::{Cure, Told, told};
+use check::row::{Atom};
+use check::say_supply::{atom};
+use check::show;
+use check::say_canon;
+use check::types::{DataId, EffectId, ParamId, Region, Ty, TyId};
+use check::why;
+use elab::name::{Name};
+
+// Whose the capabilities are that a destruction has.
+pub enum Stock {
+    // The code's own, where it ends the value of a local, or one made there.
+    Local(LocalId),
+    Made(Awaited),
+    // The code's own, where `unbox` leaves the block of a box.
+    Block,
+    // The `drops` bound of a parameter of the declaration used there.
+    Bound(ParamId),
+    // Drop glue, whose struct holds a value of this parameter.
+    Glue(ParamId),
+    // The raw storage in a region that a declaration puts values of its parameter in.
+    Raw(Region, ParamId),
+    // An installation of a canonical handler: the `drops` bound of the parameter, what the clauses
+    // destroy a value of it with (`None`: the whole row), and the raw storage they put one in.
+    Declared(Install),
+    Row(Install, Option<Buf<Held>>),
+    Stored(Install, Buf<Region>),
+}
+
+// A canonical handler installed for its parameter `of`, its capabilities serving `region`.
+pub struct Install: forget copy {
+    pub handler: HandlerId,
+    pub of: ParamId,
+    pub region: Region,
+    // The declaration that a resolution found it by.
+    pub by: Option<Canon>,
+}
+
+// What a pool has of a capability parameter of the code: itself, or its `Free` alone.
+pub struct Held: forget copy {
+    pub cap: Name,
+    // What it gives the pool.
+    pub effect: EffectId,
+    pub free: Bool,
+}
+
+impl Renumber for Held = DeriveRenumber;
+
+// `destroying x: T`.
+fn doing(cx: &Cx, from: &From) -> String with Alloc, Panic {
+    let t = show::ty(cx, from.of);
+    match &from.by {
+        Local(l) => {
+            let x = show::local(cx, *l);
+            if cx.ty(from.of) is Ty::Owner(RegionClass::Tracked | RegionClass::Pool, _, _) {
+                String::from_fmt(f"releasing `{x}`")
+            } else {
+                String::from_fmt(f"destroying `{x}: {t}`")
+            }
+        },
+        Made(what) => String::from_fmt(f"destroying `<{why::purpose(cx, *what)}>: {t}`"),
+        Block => String::from_fmt(f"`unbox` releasing the block of a `{t}`"),
+        _ => String::from_fmt(f"destroying `{t}`"),
+    }
+}
+
+// Whose pool it is; `None`: what the code has in scope.
+fn whose(cx: &Cx, by: &Stock) -> Option<String> with Alloc, Panic {
+    Some(match by {
+        Local(_) | Made(_) | Block => return None,
+        Bound(p) => String::from_fmt(
+            f"`{param(cx, *p)}`'s `drops` bound on {show::whom(cx, show::declares(cx, *p))}",
+        ),
+        Glue(p) => String::from_fmt(
+            f"{show::whom(cx, show::declares(cx, *p))}, which destroys its `{param(cx, *p)}` with them,",
+        ),
+        Raw(r, p) => String::from_fmt(
+            f"the `Free` serving `{show::region(cx, *r)}`, all that reclaims the raw storage {show::whom(cx, show::declares(cx, *p))} writes its `{param(cx, *p)}` into,",
+        ),
+        Declared(i) => String::from_fmt(
+            f"`{param(cx, i.of)}`'s `drops` bound ({installed(cx, *i)}){resolved(cx, *i)}",
+        ),
+        Row(i, held) => {
+            let e = cx.prog.handler(i.handler).effect.map(|e| e.effect);
+            let row = String::from_str("the row of `");
+            if let Some(e) = e { row.push_fmt(&show::effect(cx, e)) };
+            row.push_fmt(f"` ({installed(cx, *i)})");
+            if let Some(hs) = held {
+                row.push_fmt(
+                    f" met with what the code its clauses hand `{param(cx, i.of)}` to destroys it with ({{{joined(&names(cx, hs), ", ")}}})",
+                )
+            };
+            row.push_fmt(&resolved(cx, *i));
+            row
+        },
+        Stored(i, rs) => {
+            // Those of a clause's own are made anew each of the three times that its body is gone over.
+            let own = |r: Region| if r is Region::Of(_) { "#3" } else { "" };
+            let all: Buf<String> = Buf::new();
+            for &r in rs {
+                let t = String::from_fmt(f"the `Free` serving `{show::region(cx, r)}{own(r)}`");
+                if !all.contains(&t) { all.push(t) }
+            };
+            let out = String::from_fmt(f"{joined(&all, ", ")}");
+            out.push_fmt(
+                f", all that reclaims the raw storage it writes its `{param(cx, i.of)}` into ({installed(cx, *i)}){resolved(cx, *i)}",
+            );
+            out
+        },
+    })
+}
+
+fn param(cx: &Cx, p: ParamId) -> String with Alloc, Panic {
+    show::text(cx, cx.prog.tparam(p).name)
+}
+
+fn installed(cx: &Cx, i: Install) -> String with Alloc, Panic {
+    let h = show::text(cx, cx.prog.handler(i.handler).name);
+    String::from_fmt(
+        f"what an installation supplies canonical handler `{h}`, serving its region `{show::region(cx, i.region)}`",
+    )
+}
+
+fn resolved(cx: &Cx, i: Install) -> String with Alloc, Panic {
+    match i.by {
+        Some(d) => String::from_fmt(f" of {say_canon::declaration(cx, d)} resolved here"),
+        None => String::new(),
+    }
+}
+
+// Each once, by name: one held whole gives its `Free` too.
+fn names(cx: &Cx, hs: &Buf<Held>) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    for h in hs {
+        if h.free && hs.iter().any(|o| o.cap == h.cap && !o.free) { continue };
+        out.push(String::from_fmt(f"{show::text(cx, h.cap)}{if h.free { " as Free" } else { "" }}"))
+    };
+    out.sort();
+    out
+}
+
+// `t`, with what the declaration would say where its parameter has no `drops` bound: its author is
+// the one to give it one.
+fn pooled(cx: &Cx, from: &From, t: Told) -> Told with Alloc, Panic {
+    let Stock::Bound(p) = &from.by else { return t };
+    let of = cx.prog.tparam(*p);
+    if of.drops.is_some() { return t };
+    let (what, p) = (show::whom(cx, show::declares(cx, *p)), show::text(cx, of.name));
+    let more = String::from_fmt(
+        f": {what} destroys values of `{p}` and has no `drops` bound on `{p}`; give it `Alloc` in its row (`with Alloc`) and `{p}` the bound `drops {{Alloc}}`, on it or on its `impl`, or the capability this names if it is another",
+    );
+    t.cure(Cure::Bounds(of.line, more))
+}
+
+// It destroys a value of `p`, whose bound names `c`, which the code has none of.
+pub fn unsupplied(cx: &Cx, from: &From, p: ParamId, c: Name) -> Told with Alloc, Panic {
+    told(
+        f"{doing(cx, from)} destroys `{param(cx, p)}`, whose `drops` bound includes `{show::text(cx, c)}`, which is not supplied",
+    )
+}
+
+// It uses the capability that a `drops` bound names `n`, which the pool has none for.
+pub fn unheld(cx: &Cx, from: &From, n: Name) -> Told with Alloc, Panic {
+    let what = doing(cx, from);
+    let n = show::text(cx, n);
+    match whose(cx, &from.by) {
+        Some(by) => pooled(cx, from, told(f"{what} uses `{n}`, which {by} does not supply")),
+        None => told(f"{what} uses `{n}`, which is not supplied"),
+    }
+}
+
+// It frees storage in region `r` with nothing.
+pub fn unfreed(cx: &Cx, from: &From, r: Region) -> Told with Alloc, Panic {
+    let what = doing(cx, from);
+    let r = show::region(cx, r);
+    match whose(cx, &from.by) {
+        Some(by) => {
+            let t = told(f"{what} frees storage in region `{r}`, which {by} does not supply");
+            pooled(cx, from, t)
+        },
+        None => {
+            let t = told(
+                f"{what} frees storage in region `{r}`, and no `Free` capability serving `{r}` is in scope",
+            );
+            let (of, atom) = if r.as_bytes() == b"_" {
+                (String::new(), String::from_str("Free"))
+            } else {
+                (String::from_fmt(f" in region `{r}`"), String::from_fmt(f"Free in {r}"))
+            };
+            t.surface(
+                f"{what} frees its storage{of}, which needs a `Free` capability, and none is in scope: add `{atom}` to the row (an `Alloc` includes it)",
+            )
+        },
+    }
+}
+
+// It runs the drop glue of `d`, which nothing gives a `want.0` in region `want.1`; `or`: one it might
+// be given, of another region.
+pub fn unrun(
+    cx: &Cx,
+    from: &From,
+    d: DataId,
+    want: (EffectAt, Option<Region>),
+    or: Option<EffectAt>,
+) -> Told with Alloc, Panic {
+    let e = show::cap(cx, want.0, want.1);
+    let needs = String::from_fmt(
+        f"{doing(cx, from)} runs the drop glue of `{show::text(cx, cx.prog.data(d).name)}`, which needs `{e}`",
+    );
+    let by = whose(cx, &from.by);
+    if let Some(o) = or {
+        let by = by ?? String::from_str("its pool");
+        return told(
+            f"{needs} and may be handed `{show::cap(cx, o, None)}` from {by}: the run time cannot tell their regions apart",
+        )
+    };
+    match by {
+        Some(by) => pooled(cx, from, told(f"{needs}, which {by} does not supply")),
+        None => told(f"{needs}, and no `{e}` capability is in scope").surface(
+            f"{needs}, and no `{e}` is in scope: add `{e}` to the row",
+        ),
+    }
+}
+
+// It runs the drop glue of `d`, which may reach a scheduling point by itself.
+pub fn waits(cx: &Cx, from: &From, d: DataId) -> Told with Alloc, Panic {
+    let by = whose(cx, &from.by) ?? String::from_str("in scope");
+    told(
+        f"{doing(cx, from)} runs the drop glue of `{show::text(cx, cx.prog.data(d).name)}`, which may reach a scheduling point, and no capability {by} supplies may: code destroying a value of a type parameter sees of its glue only what those capabilities do",
+    )
+}
+
+// Canonical handler `h`, of trait `e`, destroys a value of `t`, whose glue does `ms` with no capability.
+pub fn outside(cx: &Cx, h: Name, e: EffectId, t: TyId, ms: &Buf<Atom>) -> Told with Alloc, Panic {
+    let does: Buf<String> = Buf::new();
+    for &m in ms { does.push(String::from_fmt(f"`{atom(cx, m)}`")) };
+    told(
+        f"canonical handler `{show::text(cx, h)}` destroys `{show::ty(cx, t)}` here, whose drop glue runs {joined(&does, ", ")} with no capability, outside the trait row of `{show::effect(cx, e)}`",
+    )
+}
+
+// It destroys a value of `p`, whose bound names `c`; `b`, which it does not name, comes first.
+// `written`: among those the `destroy` gives.
+pub fn shadowed(cx: &Cx, from: &From, p: ParamId, c: Name, b: CapId, written: Bool) -> Told with
+    Alloc,
+    Panic,
+{
+    let place = if written {
+        "comes first in the `destroy`'s capabilities"
+    } else {
+        "is innermost in scope"
+    };
+    told(
+        f"{doing(cx, from)} destroys `{param(cx, p)}`, whose `drops` bound includes `{show::text(cx, c)}`, but `{show::cap_at(cx, b)}` would serve that destruction in its place: it {place} and the bound does not name it",
+    )
+}

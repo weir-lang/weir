@@ -1,0 +1,155 @@
+// The element ranges that calls lend, and which of them the facts keep apart (docs/core.md R-Disjoint
+// clauses 1 and 3). A call's bounds are pinned where it runs, in terms that no write changes, and held
+// against those of the ranges lent before it: the engine of the loans (check::excl) asks by the calls.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use ast::{Expr};
+use check::cx::{Cx, Self_};
+use check::decl::{Fn, Item, Lends, Param};
+use check::fact::{Atom, Value};
+use check::origin::{NONE};
+use check::footprint::{Write};
+use check::show;
+use check::types::{USIZE};
+use check::value;
+use check::value::{Read};
+use elab::wide::{Wide};
+use table::{Span, rows};
+
+// Elements `lo..hi` of what a call was handed, which it lends.
+pub struct Ranged: forget copy {
+    // The call, a row of the trace's, and whether it lends them to a writer.
+    pub call: u32,
+    pub excl: Bool,
+    pub lo: Value,
+    pub hi: Value,
+    // Whether they are some of those that the unit says its result borrows.
+    pub declared: Bool,
+}
+
+// What a call to code with the parameters `ps`, which lends `l`, names of `args`.
+pub fn lends(cx: &mut Cx, ps: Span<Param>, l: Lends, args: &[Expr]) with Alloc, Panic {
+    if cx.here.dead { return };
+    let (lo, hi) = l.range ?? return;
+    let from = value::settled(cx, args);
+    let lo = value::given(cx, ps, args, lo, from);
+    let hi = value::given(cx, ps, args, hi, from);
+    pins(cx, lo, hi)
+}
+
+// The same of the one element that `f` writes of what `args` lend.
+pub fn picks(cx: &mut Cx, f: Fn, args: &[Expr]) with Alloc, Panic {
+    if cx.here.dead || cx.here.trace.range.is_some() { return };
+    let i = rows(&cx.prog.writes, f.writes).iter().find(|w| w.at.is_some()) ?? return;
+    let i = usize::from(i.at ?? return);
+    if args.len <= i { return };
+    let i = value::read(cx, &args[i]);
+    let i = pinned(cx, i) ?? return;
+    cx.here.trace.range = Some((i, i.plus(Wide::of(false, 1))));
+    cx.here.trace.picks = true
+}
+
+fn pins(cx: &mut Cx, lo: Read, hi: Read) with Alloc, Panic {
+    let lo = pinned(cx, lo) ?? return;
+    let hi = pinned(cx, hi) ?? return;
+    cx.here.trace.range = Some((lo, hi))
+}
+
+// A value that stays what `r` is now; none of one that no fact speaks of.
+fn pinned(cx: &mut Cx, r: Read) -> Option<Value> with Alloc, Panic {
+    match r {
+        Exactly(Const(c)) => Some(Value::Const(c)),
+        Exactly(v) => {
+            let g = value::ghost(cx, USIZE);
+            value::assume(cx, Atom::Eq(Value::of(g), v));
+            Some(Value::of(g))
+        },
+        Within(b) => {
+            if b.above.is_empty() && b.below.is_empty() { return None };
+            let g = Value::of(value::ghost(cx, USIZE));
+            for &v in &b.above { value::assume(cx, Atom::Le(v, g)) };
+            for &v in &b.below { value::assume(cx, Atom::Le(g, v)) };
+            Some(g)
+        },
+        Unknown => None,
+    }
+}
+
+// The call that is row `k` ran: what it lends is held against what others did, readers against writers.
+pub fn lent(cx: &mut Cx, k: u32) with Alloc, Panic {
+    let picks = replace(&mut cx.here.trace.picks, false);
+    let (lo, hi) = replace(&mut cx.here.trace.range, None) ?? return;
+    let out = cx.here.trace.calls[usize::from(k)].out;
+    let excl = picks || out != NONE && cx.has_mut(cx.here.trace.val(out).0);
+    if excl || cx.here.trace.ranges.iter().any(|r| r.excl) {
+        // What a type says of its values is no fact of the path to tell of.
+        let known = cx.here.flow.truths.facts.clone();
+        value::ranged(cx, &[lo, hi]);
+        for i in 0..cx.here.trace.ranges.len() {
+            let r = cx.here.trace.ranges[i];
+            if (excl || r.excl) && keeps(cx, r, lo, hi) { cx.here.trace.apart.push((r.call, k)) }
+        };
+        cx.here.flow.truths.facts = known
+    };
+    let declared = declares(cx, lo, hi);
+    cx.here.trace.ranges.push(Ranged { call: k, excl, lo, hi, declared })
+}
+
+// Whether `lo..hi` is in the range that the unit's result is declared to borrow, where one is (R-Disjoint
+// clause 4).
+fn declares(cx: &mut Cx, lo: Value, hi: Value) -> Bool with Alloc, Panic {
+    if !(cx.here.self_ is Self_::None) { return true };
+    let Some(Item::Fn(f)) = cx.item(cx.here.unit) else { return true };
+    let f = cx.prog.fun(f);
+    let (from, to) = f.lends.range ?? return true;
+    let args: Buf<Expr> = Buf::new();
+    for p in rows(&cx.prog.params, f.params) { args.push(Expr::Var(show::text(cx, p.name))) };
+    let (Exactly(from), Exactly(to)) = (value::given(cx, f.params, &args, from, 0), value::given(
+        cx,
+        f.params,
+        &args,
+        to,
+        0,
+    )) else { return false };
+    value::ranged(cx, &[from, to, lo, hi]);
+    let facts = &cx.here.flow.truths.facts;
+    facts.entails(Atom::Le(from, lo)) && facts.entails(Atom::Le(hi, to))
+}
+
+// Whether the facts keep `r` apart from `lo..hi`: one ends before the other starts, or each is one
+// element, of two places.
+fn keeps(cx: &Cx, r: Ranged, lo: Value, hi: Value) -> Bool with Alloc, Panic {
+    let facts = &cx.here.flow.truths.facts;
+    let one = |lo: Value, hi: Value| facts.entails(Atom::Eq(hi, lo.plus(Wide::of(false, 1))));
+    facts.entails(Atom::Le(r.hi, lo))
+        || facts.entails(Atom::Le(hi, r.lo))
+        || facts.entails(Atom::Ne(r.lo, lo)) && one(r.lo, r.hi) && one(lo, hi)
+}
+
+// Pairs of rows, each a call's that lent elements, whose ranges are apart.
+pub fn apart(cx: &Cx) -> Buf<(u32, u32)> with Alloc, Panic {
+    let out: Buf<(u32, u32)> = Buf::new();
+    let t = &cx.here.trace;
+    if t.apart.is_empty() { return out };
+    // Where each call is: a closure's body is there again where it runs.
+    let at: HashMap<u32, Buf<u32>> = HashMap::new();
+    for &(a, b) in &t.apart {
+        for k in [a, b] {
+            if !at.contains_key(&k) {
+                at.insert(k, Buf::new());
+            }
+        }
+    };
+    for r in &t.rows, i in 0u32.. {
+        if let Calls(k) = r.act { if let Some(rows) = at.get_mut(&k) { rows.push(i) } }
+    };
+    for &(a, b) in &t.apart {
+        let (Some(xs), Some(ys)) = (at.get(&a), at.get(&b)) else { continue };
+        if xs.len() == ys.len() {
+            for &x in xs, &y in ys { out.push((x, y)) }
+        } else {
+            for &x in xs { for &y in ys { if xs.len() == 1 || ys.len() == 1 { out.push((x, y)) } } }
+        }
+    };
+    out
+}

@@ -5,24 +5,46 @@
 // its place expects. A fault is reported (`Report`) at the line `cx.at` and types as `ERROR`,
 // which is every type, so one fault is reported once.
 use std::buf::{Buf};
+use std::clone::{Clone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
 use ast::{Destr, Kind};
+use check::capture::{Held, NOTHING, Whose};
+use check::crossing::{Crossed};
 use check::edge;
+use check::deferred::{Deferred};
 use check::edge::{Edged, Followed, Frame, Join};
-use check::flow::{Flow, Round, holds};
+use check::feet::{Feet};
+use check::into::{Pointing};
+use check::meets::{Meets};
+use check::footprint::{Hand};
+use check::lead::{Lead};
+use check::say_fact::{Proof};
+use check::served::{Bytes};
+use check::flow::{Flow, Fork, Round, holds};
+use check::holds::{Holds};
 use check::kind::{Kinds, Owns, at_forget};
 use check::origin::{Trace};
 use check::par::{Beside};
 use check::cycles::{Edge};
-use check::decl::{EffectAt, HandlerId, Item, Prog, TParam, count};
-use check::report::{Report, Rule};
-use check::row::{CodeId, Noted, Rows};
+use check::evaluated::{Evaluated};
+use check::decl::{EffectAt, FnId, HandlerId, Item, Op, Prog, TParam, count};
+use check::report::{Found, Report, Rule, Told};
+use check::recall::{Recall};
+use check::row::{CodeId, Noted, Rows, Unit_};
 use check::same::{admits};
-use check::types::{EffectId, FnTyId, ParamId, Region, Ty, TyId, Types, ERROR, UNIT};
+use check::migrate::{Moved};
+use check::numbers::{DeriveRenumber, Renumber, Same, To};
+use check::say_bound::{Asking};
+use check::supply::{Need};
+use check::show;
+use check::show::{Whom};
+use check::slots::{Filled};
+use check::types::{BoundId, EffectId, FnTyId, ParamId, Region, Ty, TyId, Types, ERROR, NO_BOUND, UNIT};
+use check::why::{Late};
 use check::prove::{Owed};
 use check::repoint::{Scan};
 use check::value;
@@ -30,8 +52,13 @@ use check::value::{Terms};
 use elab::name;
 use check::unused::{Ending};
 use check::gets::{Gets};
+use check::ending::{End, Ends};
+use check::envelope::{Envelope};
+use check::prints::{RawWrite};
+use check::puts::{Puts};
 use check::installs::{Installs};
 use elab::name::{Innermost, Name, Names};
+use place::{either, nth};
 use refuse::{Refuse};
 use table::{List, Span, rows};
 
@@ -46,6 +73,9 @@ impl Id for LocalId = DeriveId;
 impl Eq for LocalId = DeriveEq;
 impl Eq for CapId = DeriveEq;
 impl Eq for BinderId = DeriveEq;
+impl Renumber for LocalId = Same;
+impl Renumber for CapId = Same;
+impl Renumber for BinderId = Same;
 
 // What a value of a `fn` type is, which decides whether it may be called (W-FnValue).
 pub enum Code: forget copy {
@@ -71,10 +101,58 @@ pub struct Local: forget copy {
     // The closures it is declared inside: one inside fewer than the code is captured.
     pub depth: u32,
     pub line: u32,
-    // Whether it is a queue a continuation was pushed into.
-    pub fed: Bool,
+    // Who owns the continuations it holds.
+    pub whose: Whose,
     // Whether it is a closure literal whose body never ends, so that no call of it does.
     pub endless: Bool,
+    // How many capabilities were made before it.
+    pub born: u32,
+    // The field of `self` it is, where the code ends that.
+    pub part: Option<Name> = None,
+    // Where its value was last moved out by a use of it that is no end of it, as a `destroy` is.
+    pub moved: u32 = 0,
+    // Where the scope it is declared in ends, and whether that is a `match` arm.
+    pub end: u32 = 0,
+    pub arm: Bool = false,
+}
+
+// A value that waits for the expression around it, evaluated at `at`.
+pub struct Waiting: forget copy {
+    pub ty: TyId,
+    pub what: Awaited,
+    pub at: u32,
+}
+
+pub enum Awaited: forget copy {
+    // Argument `.0`, from 0.
+    Argument(u32, Whom),
+    // Field `.0` of a literal of `.1`.
+    Field(Name, Name),
+    // What the storage this capability gives is for.
+    Stored(Name),
+    // The value of a `with`, its handler's name.
+    Result(Name),
+    // Element `.0` of an array literal.
+    Element(u32),
+    // The value that leaves the code across such a `with`.
+    Crosses(Name),
+}
+
+impl Eq for Waiting = DeriveEq;
+impl Eq for Awaited = DeriveEq;
+impl Renumber for Code = Same;
+impl Renumber for Local = DeriveRenumber;
+impl Renumber for Waiting = DeriveRenumber;
+impl Renumber for Awaited = DeriveRenumber;
+
+// What judging a unit's loans found, where what it runs was known as at turn `turn` (check::meets).
+pub struct Judged {
+    pub turn: u32,
+    // How much was known of what the tasks hold that its calls leave (check::deferred).
+    pub tasks: usize,
+    pub found: Buf<Found>,
+    pub shares: Buf<(usize, u32)>,
+    pub askings: Buf<Asking>,
 }
 
 // What gives a capability its handler.
@@ -98,7 +176,12 @@ pub struct Cap: forget copy {
     pub region: Option<Region>,
     pub from: Source,
     pub depth: u32,
+    // What its declaration asks of it, where it is a parameter.
+    pub bound: BoundId = NO_BOUND,
 }
+
+impl Renumber for Source = Same;
+impl Renumber for Cap = DeriveRenumber;
 
 // What a `comptime for` binder, or a reflected literal's, ranges over (W-FieldLoop).
 pub enum Domain: forget copy {
@@ -137,6 +220,8 @@ pub struct Loop: forget copy {
     pub left: Option<TyId>,
     // The `par` branches around it: an exit from inside one more does not reach it.
     pub branches: u32,
+    // The act its body starts at.
+    pub from: usize,
 }
 
 // Where a type is written, which decides the regions it may name (W-Name clause 2).
@@ -151,6 +236,8 @@ pub enum Place: forget copy {
 // The clause the code is in.
 pub struct InClause: forget copy {
     pub kind: Kind,
+    // The op it is of; none of the `finally`.
+    pub op: Name = name::NONE,
     // Whether it is the `finally`.
     pub ends: Bool = false,
     // The type of the `with` it leaves.
@@ -159,16 +246,20 @@ pub struct InClause: forget copy {
     pub own: Option<Region>,
     // Its `cont k` binder.
     pub cont: Option<LocalId> = None,
+    // Its op, where the answer of that declares what it borrows.
+    pub declares: Option<Op> = None,
     // The block of the caller's that an `Alloc`'s `resize` is lent (R-UnsafeScope clause 3).
     pub lent: Option<LocalId> = None,
 }
+
+impl Renumber for InClause = DeriveRenumber;
 
 // What the clauses of a handler make of the type of its `with`s (R-Clause clauses 7 and 8).
 pub enum Answer: forget copy {
     // Each `with`'s is its body's.
     Open,
-    // What a clause hands the `with`, or takes a `resume`'s value for.
-    Fixed(TyId),
+    // What a clause hands the `with`, or takes a `resume`'s value for, and where.
+    Fixed(TyId, u32),
     // Not known: a clause that may fix it has a fault, or is not judged.
     Unknown,
 }
@@ -187,6 +278,9 @@ pub enum Shared: forget copy {
     No,
 }
 
+impl Renumber for Shared = Same;
+impl Renumber for Self_ = DeriveRenumber;
+
 // What the body of a `dyn` literal does past what its type admits (R-Dyn).
 pub struct Boxing {
     // The closures around the literal's body, itself among them.
@@ -195,8 +289,24 @@ pub struct Boxing {
     pub names: Buf<LocalId>,
     // Whether it writes one.
     pub writes: Bool,
-    // Whether it uses a capability, `self` or the clause of the code around it.
-    pub reaches: Bool,
+    // What it uses of the code around it, which no type of a boxed closure shows.
+    pub reaches: Buf<Reached>,
+}
+
+pub enum Reached: forget copy {
+    Cap(CapId),
+    // `self`.
+    Itself,
+    // The clause, by an `abort`.
+    Abort,
+}
+
+impl Eq for Reached = DeriveEq;
+
+impl Boxing {
+    pub fn meets(&mut self, r: Reached) with Alloc {
+        if !self.reaches.contains(&r) { self.reaches.push(r) }
+    }
 }
 
 // A `dyn` literal of a unit: its body, its line and the type its calls read.
@@ -205,6 +315,13 @@ pub struct Boxed_: forget copy {
     pub code: CodeId,
     pub line: u32,
     pub sig: FnTyId,
+}
+
+impl Renumber for Boxed_ {
+    fn renumber(&mut self, to: To) with Panic {
+        self.unit += to.at.units;
+        self.sig.renumber(to)
+    }
 }
 
 // What the body of a function, a clause or a closure has of its own: its exits, and what waits in it.
@@ -218,6 +335,9 @@ pub struct Body {
     // The loops the code is in, and what the path holds at each, as `loops` has them.
     pub loops: Buf<Loop>,
     pub rounds: Buf<Round>,
+    // The branchings the code is in an arm of, and how many paths left a loop so far.
+    pub forks: Buf<Fork>,
+    pub breaks: u32 = 0,
     // The `par` branches around the code.
     pub branches: u32 = 0,
     // The line of the outermost `par` around written with more than one branch.
@@ -225,10 +345,15 @@ pub struct Body {
     // The blocks around the code that an abort leaves, and the operands evaluated and not yet
     // consumed (check::edge).
     pub frames: Buf<Frame>,
-    pub pending: Buf<TyId>,
-    // How many loops, and how many capabilities, are around the `on_abort` block the code is in.
+    pub pending: Buf<Waiting>,
+    // How many loops, and how many capabilities, are around the `on_abort` block the code is in, which
+    // is at `.1`.
     pub guard: Option<usize> = None,
-    pub cleans: Option<usize> = None,
+    pub cleans: Option<(usize, u32)> = None,
+    // How many of the frames are around that block.
+    pub cleaned: usize = 0,
+    // Where the innermost scope ends.
+    pub end: u32 = 0,
 }
 
 impl Body {
@@ -238,6 +363,7 @@ impl Body {
             ret,
             loops: Buf::new(),
             rounds: Buf::new(),
+            forks: Buf::new(),
             owed: Buf::new(),
             frames: Buf::new(),
             pending: Buf::new(),
@@ -249,6 +375,8 @@ impl Body {
 pub struct Here {
     // The unit's name, in what is refused of it.
     pub unit: Name,
+    // The name by which what the code reads and writes of regions is noted: a clause has one of its own.
+    pub part: Name,
     pub place: Place,
     // What `_` is.
     pub ambient: Region,
@@ -265,6 +393,8 @@ pub struct Here {
     // What the unit does with borrows.
     pub trace: Trace,
     pub terms: Terms,
+    // The `if`s around the code whose first test gives no fact (check::lead).
+    pub leads: Buf<Lead>,
     // What the unit does with its names, and the name that the closure judged next is bound to.
     pub scan: Scan,
     pub naming: Option<Name>,
@@ -282,15 +412,29 @@ pub struct Here {
     pub taken: Buf<LocalId>,
     // The innermost `par` around, in whose branch the code is.
     pub beside: Option<Beside>,
-    // Whether a `return` left a field of `self` owed, or an `&out` parameter unset.
-    pub left: (Option<Rule>, Bool),
+    // The regions the code is in the `with` of.
+    pub active: Buf<Region>,
+    // The fields of `self` that a path left owed, and the `&out` parameters one left unset.
+    pub left: Buf<LocalId>,
     // The faults of the unit's paths, and the line of each (check::flow).
-    pub late: Buf<(Rule, u32)>,
+    pub late: Buf<Late>,
+    // How many regions were made before its own.
+    pub regions: usize,
+    // What raw built-ins write, and the locals that call `.0` of the trace is handed as its `.1`th
+    // argument (check::prints).
+    pub raws: Buf<RawWrite>,
+    pub handed: Buf<(usize, u32, LocalId)>,
+    // The locals whose types hold no borrow, once the unit's moves are noted (check::moves): what is
+    // stored in one leads nowhere past it.
+    pub shut: Buf<LocalId>,
     // The storage the code set some of, field by field or by a call, and where.
     pub begun: Buf<(LocalId, u32)>,
     // What breaks a rule where an abort is taken (check::edge).
     pub edged: Buf<Edged>,
     pub joins: Buf<Join>,
+    // What the unit's closures need where they are called.
+    pub recalls: Buf<Recall>,
+    pub held: Held,
     // The unit's `&out` parameters.
     pub outs: Buf<LocalId>,
     // What the `on_abort` block around has used.
@@ -300,8 +444,89 @@ pub struct Here {
     // The capabilities the path performed a `raise` op of, where it ended by it, and the first act of
     // each perform.
     pub raised: Buf<(CapId, usize)>,
+    // Those from around the closure whose body the code is in, those of the last such body, and those
+    // of each local that is a closure which never ends.
+    pub thrown: Buf<CapId>,
+    pub threw: Buf<CapId>,
+    pub throws: Buf<(LocalId, CapId)>,
     // Whether the clause passes a `held` parameter on.
     pub forwards: Bool,
+    // Whether every form of the unit was judged, and its place in `Cx::row`.
+    pub settled: Bool,
+    pub known: Bool = false,
+    pub row: usize,
+    pub is: Unit_,
+}
+
+impl Here {
+    // Once its body is typed: what the rules that read it after ask of it. What the paths through it
+    // held is most of what it was.
+    fn over(&mut self) with Alloc {
+        self.trace.over();
+        self.body = Body::new(self.body.ret);
+        self.flow = Flow::new();
+        self.terms = Terms::new();
+        self.leads = Buf::new();
+        self.scan = Scan::new();
+        self.calm = Buf::new();
+        self.boxing = None;
+        self.taken = Buf::new();
+        self.beside = None;
+        self.active = Buf::new();
+        self.left = Buf::new();
+        self.late = Buf::new();
+        self.begun = Buf::new();
+        self.edged = Buf::new();
+        self.joins = Buf::new();
+        self.recalls = Buf::new();
+        self.outs = Buf::new();
+        self.named = None;
+        self.raised = Buf::new();
+        self.thrown = Buf::new();
+        self.threw = Buf::new();
+        self.throws = Buf::new()
+    }
+}
+
+// Of a unit that is `over`.
+impl Renumber for Here {
+    fn renumber(&mut self, to: To) with Panic {
+        self.unit.renumber(to);
+        self.part.renumber(to);
+        self.ambient.renumber(to);
+        self.clause.renumber(to);
+        self.self_.renumber(to);
+        self.body.ret.renumber(to);
+        self.trace.renumber(to);
+        self.fields.renumber(to);
+        self.raws.renumber(to);
+        self.regions = usize::from(to.at.regions.at(count(self.regions)));
+        self.row += to.at.units
+    }
+}
+
+// A unit whose forms were all judged, for what is asked of it once every unit is (check::judge).
+pub struct Kept {
+    pub here: Here,
+    pub locals: Buf<Local>,
+    pub caps: Buf<Cap>,
+}
+
+impl Renumber for Kept = DeriveRenumber;
+
+// What a unit that was judged binds, for what is told of it after (check::say_cap).
+pub struct Past {
+    pub unit: usize,
+    pub locals: Buf<Local>,
+    pub caps: Buf<Cap>,
+}
+
+impl Renumber for Past {
+    fn renumber(&mut self, to: To) with Panic {
+        self.unit += to.at.units;
+        self.locals.renumber(to);
+        self.caps.renumber(to)
+    }
 }
 
 // Type arguments, for the `count` parameters from row `of` on.
@@ -329,17 +554,22 @@ pub struct Met: forget copy {
 pub struct Pending: forget copy {
     pub of: Instance,
     pub line: u32,
+    // What takes the arguments.
+    pub what: Whom,
+    // `Cx::targs` there.
+    pub targs: u32,
 }
 
 // A type argument given to code for its parameter `of` (check::pool).
 pub struct Used: forget copy {
     pub of: ParamId,
     pub arg: TyId,
-    // Whether the end of a value of it takes a capability there, which only its parameter's bound
+    // The end of a value of it, where that takes a capability, which only its parameter's bound
     // supplies.
-    pub needs: Bool,
-    pub line: u32,
+    pub needs: Option<End>,
 }
+
+impl Renumber for Used = DeriveRenumber;
 
 pub struct Cx {
     pub names: Names,
@@ -348,15 +578,32 @@ pub struct Cx {
     pub here: Here,
     // The line faults are reported at.
     pub at: u32,
+    // The place of the first type argument while those of a use are judged (`place::nth`).
+    pub targs: u32,
     // Whether every row of `prog` is read: a type's kinds are known from then on.
     pub whole: Bool,
     // The units that reach a `const` without a value, whose faults are not reported (R-Comptime
     // clause 2).
     pub silent: HashSet<Name>,
+    // The regions of its parameters that each function allocates in, and those that a call lends
+    // from no binder's region (check::call).
+    pub fills: Buf<(Name, Region)>,
+    pub unplaced: Buf<(Name, Region, u32)>,
+    // What is said of each fault of a fact, by `Why::Proof`.
+    pub proofs: Buf<Proof>,
+    // What functions hand on, until all are read (check::footprint).
+    pub hands: Buf<Hand>,
+    // The callback parameters of a unit whose abort would break a rule, and where (check::edge).
+    pub trials: Buf<(usize, LocalId, u32)>,
     // Whether the body of the closure literal judged last never ends.
     pub endless: Bool,
     // The name of each item, and which names which (check::reach).
     pub reads: (Buf<Name>, Buf<Edge>),
+    pub evaluated: Evaluated,
+    // The items that the program's `use` lines bring in, by their Core W names, and what it calls each.
+    pub imports: Buf<(Name, Name)>,
+    // The `impl`s left out for a fault: `Heads::absent`.
+    pub absent: Buf<(Name, Option<Name>)>,
     pub locals: Buf<Local>,
     pub caps: Buf<Cap>,
     pub binders: Buf<(Name, Domain)>,
@@ -369,23 +616,90 @@ pub struct Cx {
     // those declarations.
     pub ended: HashSet<ParamId>,
     pub used: Buf<Used>,
+    // The types whose values raw code destroys, by the capabilities it names.
+    pub razed: Buf<TyId>,
+    // Whether what the program publishes is asked for, and then the handlers whose code holds a value of
+    // its `with`'s type as the task moves.
+    pub publishes: Bool,
+    pub goes: HashSet<HandlerId>,
+    // The places, ascending, whose expressions' types are asked for, and those types, in the order the
+    // expressions are judged: one after its parts. `.2`: whether it is a call.
+    pub near: Buf<u32>,
+    pub near_types: Buf<(u32, TyId, Bool)>,
+    // What an abort runs, where that is asked for: the place it leaves by, and that of the `on_abort` or
+    // the `with`.
+    pub visited: Option<HashSet<(u32, u32)>>,
+    // What values are ended with out of view (check::ending).
+    pub over: Ends,
     // What each unit does.
     pub row: Rows,
     // The uses of canonical handlers, judged once every body is (check::installs).
     pub installs: Installs,
     pub gets: Gets,
+    pub puts: Puts,
+    pub envelopes: Buf<Envelope>,
+    // What code puts in raw storage (check::slots).
+    pub slots: Filled,
     // By handler (check::install).
     pub answers: Buf<Answer>,
     // What breaks a rule on an abort's path, of every unit (check::edge).
     pub edged: Buf<Edged>,
     pub joins: Buf<Join>,
+    // The units that enter a capability parameter of theirs, by its number, while they hold a borrow of
+    // its state (check::loan).
+    pub shares: Buf<(usize, u32)>,
+    // Whether each unit reaches a scheduling point by itself (check::frames).
+    pub stops: Buf<Bool>,
+    // Which cycle of calls each unit is on, and the handlers a clause of which drives a body before its
+    // end (check::frames).
+    pub cycles: Buf<u32>,
+    pub drives: HashSet<HandlerId>,
+    // Where a clause drives a body before its end.
+    pub early: HashSet<u32>,
+    // The capability parameters that functions abort through by code of their own (check::thrown).
+    pub thrown: HashSet<(FnId, u32)>,
+    // The code that writes behind a handle (check::crossing).
+    pub crossed: Crossed,
+    // The handlers a clause of which goes on after its `resume` or `cancel`, where the `with` ends.
+    pub lingers: HashSet<HandlerId>,
+    // Those with a `resume` or a `cancel` inside code that runs where the body is left: a guard, a `with`.
+    pub covered: HashSet<HandlerId>,
     pub dyns: Buf<Boxed_>,
     // What the destructions met may take unnamed (check::unused).
     pub endings: Buf<Ending>,
-    // The units that leave a value unconsumed (check::unused).
-    pub owing: Buf<Name>,
-    // The first type an abstract answer was used as (R-Clause clause 7).
-    pub met: Option<TyId>,
+    // The capabilities that an `unbox` in each unit may take unnamed.
+    pub opened: Buf<(Name, Name)>,
+    pub kept: Buf<Kept>,
+    pub holds: Holds,
+    pub past: Buf<Past>,
+    // Why units need of their parameters what their code alone does not say.
+    pub askings: Buf<Asking>,
+    // What a unit's code asks of its parameters where it is read.
+    pub asked: Buf<(usize, Need)>,
+    // The `with`s whose body may move what a clause of theirs keeps on its thread.
+    pub moved: Buf<Moved>,
+    // What each function writes through its parameters (check::lent).
+    pub feet: Feet,
+    // What each holds of its parameters' states where its caller alone sees what is entered.
+    pub meets: Meets,
+    // The bytes that each allocator's clauses make its own region of.
+    pub served: Bytes,
+    // What values of the types met may point into.
+    pub pointing: Pointing,
+    // What check::lent said of the loans of each unit it learnt from, by the unit's place.
+    pub loans: HashMap<usize, Judged>,
+    // What the ops of each effect lend (check::gain): the types of what their `&mut`s point to, and
+    // whether anything.
+    pub lending: HashMap<EffectAt, (List<TyId>, Bool)>,
+    // What check::judge found of each: whether a function's result may be what a capability of it
+    // lends, a bit for each; and whether what a clause answers its `with` with may be what the
+    // handler's fields borrow, or what its capabilities lend.
+    pub lent: Buf<(FnId, u64)>,
+    pub answered: Buf<(HandlerId, Bool, u64)>,
+    // What the tasks of a function judged before may hold of what it is given (check::deferred).
+    pub deferred: Buf<Deferred>,
+    // The first type an abstract answer was used as (R-Clause clause 7), and where.
+    pub met: Option<(TyId, u32)>,
     kinds: Kinds,
     // Values and capabilities, regions among them, then type parameters: two namespaces.
     seen: Buf<Seen>,
@@ -410,7 +724,7 @@ pub struct Mark {
     flow: Flow,
     rounds: Buf<Round>,
     loops: Buf<Loop>,
-    left: (Option<Rule>, Bool),
+    left: Buf<LocalId>,
     dead: Bool,
     late: usize,
     begun: usize,
@@ -419,6 +733,7 @@ pub struct Mark {
     locals: Buf<Local>,
     caps: usize,
     endings: usize,
+    asked: usize,
     used: usize,
     views: usize,
     taken: usize,
@@ -428,10 +743,13 @@ pub struct Mark {
     returned: Bool,
     dyns: usize,
     gets: (usize, usize, usize),
+    puts: (usize, usize),
+    slots: (usize, usize),
     installs: usize,
     row: Noted,
+    trace: (usize, usize, usize),
     paths: Followed,
-    met: Option<TyId>,
+    met: Option<(TyId, u32)>,
     at: u32,
 }
 
@@ -440,6 +758,96 @@ fn abandoned(o: Open) {
 }
 
 impl Cx {
+    // Where the `i`th type argument of the use being judged is.
+    pub fn targ_at(&self, i: usize) -> u32 {
+        either(nth(self.targs, i), self.at)
+    }
+
+    // The checker as it stands between two units, for `check::twin`: what is declared, and what its
+    // units do. The rest, that no pass of a twin's reads, is as at first. Every field is named, so that
+    // a new one is told which it is.
+    pub fn twin(&self) -> Cx with Alloc, Panic {
+        Cx {
+            names: self.names.copied(),
+            types: self.types.copied(),
+            prog: self.prog.clone(),
+            here: nowhere(name::NONE),
+            at: 0,
+            targs: 0,
+            whole: self.whole,
+            silent: self.silent.clone(),
+            fills: Buf::new(),
+            unplaced: Buf::new(),
+            proofs: Buf::new(),
+            hands: Buf::new(),
+            trials: Buf::new(),
+            endless: false,
+            reads: (Buf::new(), Buf::new()),
+            evaluated: Evaluated::new(),
+            imports: self.imports.clone(),
+            absent: self.absent.clone(),
+            locals: Buf::new(),
+            caps: Buf::new(),
+            binders: Buf::new(),
+            views: Buf::new(),
+            pending: None,
+            judged: HashMap::new(),
+            ended: self.ended.clone(),
+            razed: self.razed.clone(),
+            publishes: self.publishes,
+            goes: HashSet::new(),
+            used: Buf::new(),
+            over: Ends::new(),
+            row: self.row.done(),
+            installs: Installs::new(),
+            gets: Gets::new(),
+            puts: Puts::new(),
+            envelopes: Buf::new(),
+            slots: Filled::new(),
+            answers: self.answers.clone(),
+            edged: Buf::new(),
+            joins: Buf::new(),
+            shares: Buf::new(),
+            stops: self.stops.clone(),
+            cycles: self.cycles.clone(),
+            drives: self.drives.clone(),
+            early: self.early.clone(),
+            // What is asked of an expression's type is told as it is typed, before there are twins.
+            near: Buf::new(),
+            near_types: Buf::new(),
+            visited: None,
+            thrown: self.thrown.clone(),
+            crossed: self.crossed.copied(),
+            lending: HashMap::new(),
+            lingers: self.lingers.clone(),
+            dyns: Buf::new(),
+            endings: Buf::new(),
+            opened: Buf::new(),
+            kept: Buf::new(),
+            holds: Holds::new(),
+            past: Buf::new(),
+            askings: Buf::new(),
+            asked: Buf::new(),
+            moved: Buf::new(),
+            feet: Feet::new(),
+            meets: self.meets.copied(),
+            served: Bytes::new(),
+            pointing: Pointing::new(),
+            loans: HashMap::new(),
+            lent: Buf::new(),
+            answered: Buf::new(),
+            met: None,
+            kinds: self.kinds.clone(),
+            covered: self.covered.clone(),
+            deferred: self.deferred.clone(),
+            seen: Buf::new(),
+            values: Innermost::new(),
+            typed: Buf::new(),
+            fors: Buf::new(),
+            binding_types: 0,
+        }
+    }
+
     pub fn new() -> Cx with Alloc, Panic {
         Cx {
             names: Names::new(),
@@ -447,10 +855,19 @@ impl Cx {
             prog: Prog::new(),
             here: nowhere(name::NONE),
             at: 0,
+            targs: 0,
             whole: false,
             silent: HashSet::new(),
+            fills: Buf::new(),
+            unplaced: Buf::new(),
+            proofs: Buf::new(),
+            hands: Buf::new(),
+            trials: Buf::new(),
             endless: false,
             reads: (Buf::new(), Buf::new()),
+            evaluated: Evaluated::new(),
+            imports: Buf::new(),
+            absent: Buf::new(),
             locals: Buf::new(),
             caps: Buf::new(),
             binders: Buf::new(),
@@ -458,16 +875,50 @@ impl Cx {
             pending: Some(Buf::new()),
             judged: HashMap::new(),
             ended: HashSet::new(),
+            razed: Buf::new(),
+            publishes: false,
+            goes: HashSet::new(),
+            near: Buf::new(),
+            near_types: Buf::new(),
+            visited: None,
             used: Buf::new(),
+            over: Ends::new(),
             row: Rows::new(),
             installs: Installs::new(),
             gets: Gets::new(),
+            puts: Puts::new(),
+            envelopes: Buf::new(),
+            slots: Filled::new(),
             answers: Buf::new(),
             edged: Buf::new(),
             joins: Buf::new(),
+            shares: Buf::new(),
+            stops: Buf::new(),
+            cycles: Buf::new(),
+            drives: HashSet::new(),
+            early: HashSet::new(),
+            thrown: HashSet::new(),
+            crossed: Crossed::new(),
+            lingers: HashSet::new(),
+            covered: HashSet::new(),
             dyns: Buf::new(),
             endings: Buf::new(),
-            owing: Buf::new(),
+            opened: Buf::new(),
+            kept: Buf::new(),
+            holds: Holds::new(),
+            past: Buf::new(),
+            askings: Buf::new(),
+            asked: Buf::new(),
+            moved: Buf::new(),
+            feet: Feet::new(),
+            meets: Meets::new(),
+            served: Bytes::new(),
+            pointing: Pointing::new(),
+            loans: HashMap::new(),
+            lending: HashMap::new(),
+            lent: Buf::new(),
+            answered: Buf::new(),
+            deferred: Buf::new(),
             met: None,
             kinds: Kinds::new(),
             seen: Buf::new(),
@@ -484,16 +935,16 @@ impl Cx {
         ERROR
     }
 
-    // `got` stands where `want` does not admit it: where one is the abstract answer, the other fixes
-    // it, unless it is a type every answer may take.
-    pub fn meets(&mut self, want: TyId, got: TyId) with Panic {
+    // `got`, at `at`, stands where `want` does not admit it: where one is the abstract answer, the other
+    // fixes it, unless it is a type every answer may take.
+    pub fn meets(&mut self, want: TyId, got: TyId, at: u32) with Panic {
         if self.met.is_some() { return };
         let t = match (self.ty(want), self.ty(got)) {
             (Ty::Answer, _) => got,
             (_, Ty::Answer) => want,
             _ => return,
         };
-        if !(self.ty(t) is Ty::NewQueue | Ty::NewSlots) { self.met = Some(t) }
+        if !(self.ty(t) is Ty::NewQueue | Ty::NewSlots) { self.met = Some((t, at)) }
     }
 
     // Starts judging unit `n`: nothing is in scope.
@@ -502,9 +953,27 @@ impl Cx {
         self.typed.clear();
         self.binders.clear();
         self.views.clear();
-        self.locals.clear();
-        self.caps.clear();
-        self.here = nowhere(n)
+        self.slots.enter();
+        let locals = replace(&mut self.locals, Buf::new());
+        let caps = replace(&mut self.caps, Buf::new());
+        let here = replace(&mut self.here, nowhere(n));
+        self.here.regions = self.prog.regions.len();
+        if here.settled {
+            here.over();
+            self.kept.push(Kept { here, locals, caps })
+        } else if here.known {
+            self.past.push(Past { unit: here.row, locals, caps })
+        }
+    }
+
+    // Puts the code back in unit `k`, with nothing in scope.
+    pub fn back(&mut self, k: Kept) with Alloc, Panic {
+        self.enter(name::NONE);
+        let Kept { here, locals, caps } = k;
+        self.here = here;
+        self.here.settled = false;
+        self.locals = locals;
+        self.caps = caps
     }
 
     pub fn open(&self) -> Open {
@@ -516,7 +985,7 @@ impl Cx {
             flow: self.here.flow.clone(),
             rounds: self.here.body.rounds.clone(),
             loops: Buf::from_slice(&self.here.body.loops),
-            left: self.here.left,
+            left: self.here.left.clone(),
             dead: self.here.dead,
             late: self.here.late.len(),
             begun: self.here.begun.len(),
@@ -524,6 +993,7 @@ impl Cx {
             locals: Buf::from_slice(&self.locals),
             caps: self.caps.len(),
             endings: self.endings.len(),
+            asked: self.asked.len(),
             used: self.used.len(),
             views: self.views.len(),
             taken: self.here.taken.len(),
@@ -533,8 +1003,11 @@ impl Cx {
             returned: self.here.body.returned,
             dyns: self.dyns.len(),
             gets: self.gets.met(),
+            puts: self.puts.met(),
+            slots: self.slots.met(),
             installs: self.installs.met(),
             row: self.row.met(),
+            trace: self.here.trace.met(),
             paths: edge::mark(self),
             met: self.met,
             at: self.at,
@@ -543,13 +1016,17 @@ impl Cx {
 
     pub fn rewind(&mut self, m: Mark) with Free, Panic {
         self.row.leave(m.row);
+        self.here.trace.forgets(m.trace);
+        let calls = m.trace.1;
+        self.here.handed.retain(|h| h.0 < calls);
         self.here.body.pending.truncate(m.pending);
         self.here.outs.truncate(m.outs);
         self.here.raised.truncate(m.raised);
         self.here.body.returned = m.returned;
         self.dyns.truncate(m.dyns);
         self.gets.leave(m.gets);
-        self.here.left = m.left;
+        self.puts.leave(m.puts);
+        self.slots.leave(m.slots);
         self.here.dead = m.dead;
         self.here.late.truncate(m.late);
         self.here.begun.truncate(m.begun);
@@ -559,11 +1036,13 @@ impl Cx {
         self.installs.leave(m.installs);
         self.caps.truncate(m.caps);
         self.endings.truncate(m.endings);
+        self.asked.truncate(m.asked);
         self.used.truncate(m.used);
         self.met = m.met;
         self.at = m.at;
-        let Mark { flow, rounds, loops, locals, paths, .. } = m;
+        let Mark { flow, rounds, loops, left, locals, paths, .. } = m;
         self.here.flow = flow;
+        self.here.left = left;
         self.here.body.rounds = rounds;
         self.here.body.loops = loops;
         self.locals = locals;
@@ -613,12 +1092,44 @@ impl Cx {
             code,
             depth,
             line: self.at,
-            fed: false,
+            whose: Whose::Foreign,
             endless: false,
+            born: count(self.caps.len()),
+            end: self.here.body.end,
         });
         value::declares(self, id);
         holds(self, id);
         id
+    }
+
+    // An abort of any of the callbacks `by`, each called at its line, would break a rule.
+    pub fn tries(&mut self, by: &Buf<(LocalId, u32)>) with Alloc, Panic {
+        let u = self.here.row;
+        for &(l, line) in by {
+            let t = (u, l, line);
+            if self.local_of(l).depth == 0 && !self.trials.contains(&t) { self.trials.push(t) }
+        }
+    }
+
+    // The value of type `ty` that the expression at `at` made waits, as `what`.
+    pub fn waits(&mut self, ty: TyId, what: Awaited, at: u32) with Alloc {
+        self.here.body.pending.push(Waiting { ty, what, at })
+    }
+
+    // Whether a local declared before `from` were in scope has region `r`.
+    pub fn outlived(&self, from: usize, r: Region) -> Bool with Alloc, Panic {
+        self.locals_in(0, from).iter().any(|&l| self.local_of(l).region == Some(r))
+    }
+
+    // Whether what `b` is has a name in scope.
+    pub fn is_bound(&self, b: Bound) -> Bool {
+        self.seen.iter().any(
+            |s| match (s.is, b) {
+                (Local(l), Bound::Local(m)) => l == m,
+                (Cap(c), Bound::Cap(d)) => c == d,
+                _ => false,
+            },
+        )
     }
 
     // How many names are in scope.
@@ -656,6 +1167,16 @@ impl Cx {
     // The innermost value, capability or region named `n`.
     pub fn lookup(&self, n: Name) -> Option<Bound> with Panic {
         Some(self.seen[self.values.get(n)?].is)
+    }
+
+    // Whether `n` is a region parameter of the unit.
+    pub fn takes_region(&self, n: Name) -> Bool with Panic {
+        for s in &self.seen {
+            if s.name != n { continue };
+            let Bound::Region(Region::Of(r)) = s.is else { continue };
+            if usize::from(r.0) < self.here.regions { return true }
+        };
+        false
     }
 
     // The region the innermost binder of one named `n` names: a binding that names none hides none
@@ -799,6 +1320,11 @@ impl Cx {
         self.kinds.shares_writer(&self.prog, &mut self.types, t)
     }
 
+    // Some type of the program has infinitely many instances (W-Type clause 13).
+    pub fn expands(&mut self) with Free {
+        self.kinds.expands()
+    }
+
     pub fn destr(&mut self, t: TyId) -> Destr with Alloc, Panic {
         self.kinds.destr(&self.prog, &mut self.types, t)
     }
@@ -819,8 +1345,8 @@ impl Cx {
         self.kinds.owns(&self.prog, &mut self.types, t)
     }
 
-    pub fn frozen(&mut self, t: TyId) -> Bool with Alloc, Panic {
-        self.kinds.frozen(&self.prog, &mut self.types, t)
+    pub fn unfrozen(&mut self, t: TyId) -> Option<TyId> with Alloc, Panic {
+        self.kinds.unfrozen(&self.prog, &mut self.types, t)
     }
 
     pub fn must_destroy(&mut self, t: TyId) -> Bool with Alloc, Panic {
@@ -831,6 +1357,7 @@ impl Cx {
 fn nowhere(unit: Name) -> Here with Alloc {
     Here {
         unit,
+        part: unit,
         place: Place::Code,
         ambient: Region::Ambient,
         clause: None,
@@ -842,6 +1369,7 @@ fn nowhere(unit: Name) -> Here with Alloc {
         flow: Flow::new(),
         trace: Trace::new(),
         terms: Terms::new(),
+        leads: Buf::new(),
         scan: Scan::new(),
         naming: None,
         calm: Buf::new(),
@@ -850,24 +1378,44 @@ fn nowhere(unit: Name) -> Here with Alloc {
         boxing: None,
         taken: Buf::new(),
         beside: None,
-        left: (None, false),
+        active: Buf::new(),
+        left: Buf::new(),
         late: Buf::new(),
+        regions: 0,
+        raws: Buf::new(),
+        handed: Buf::new(),
+        shut: Buf::new(),
         begun: Buf::new(),
         raised: Buf::new(),
+        thrown: Buf::new(),
+        threw: Buf::new(),
+        throws: Buf::new(),
         edged: Buf::new(),
         joins: Buf::new(),
+        recalls: Buf::new(),
+        held: NOTHING,
         outs: Buf::new(),
         named: None,
         gaps: 0,
         forwards: false,
+        settled: false,
+        row: 0,
+        is: Unit_::Other,
     }
+}
+
+// Tells by `say` that the code at `at` breaks `rule`, and what such an expression is. Apart from
+// `Cx`, which `say` reads: a closure over a `&mut Cx` is handed on with no other borrow of it.
+pub fn faulty(rule: Rule, at: u32, say: fn() -> Told within edges {A}) -> TyId with Report {
+    tells(rule, at, say);
+    ERROR
 }
 
 // Whether a value of type `got` may stand where `want` is expected; reported where it may not.
 pub fn expect(cx: &mut Cx, want: TyId, got: TyId) with Alloc, Panic, Report {
     if !admits(&cx.types, want, got) {
-        cx.meets(want, got);
-        cx.wrong(Rule::Type);
+        cx.meets(want, got, cx.at);
+        tells(Rule::Type, cx.at, || show::expected(cx, want, got))
     }
 }
 

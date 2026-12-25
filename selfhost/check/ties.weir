@@ -1,0 +1,148 @@
+// How long what an argument depends on is there, against the `with` of a capability (docs/core.md
+// R-Bound clause 21, `inside`): a task that uses it may run until that `with` ends.
+//
+// Names nest as the code does, so an order says it: a local bound once `n` capabilities were made is
+// there for as long as the `n`th made after them, whose number is `n`, and those later.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{String};
+use ast::{Call, CapArg, DestroyExpr, Expr};
+use check::cx::{Bound, Code, Cx, LocalId, Self_, Source};
+use check::expr::{bare};
+use check::numbers::{DeriveRenumber, Renumber};
+use check::parts::{Part, Visit, walk};
+use check::say_escape::{op_name};
+use check::types::{Ty};
+use elab::name;
+use elab::name::{Name};
+
+pub enum Tie: forget copy {
+    // Nothing that ends before the unit does, or what is not followed.
+    None,
+    // What the unit's caller gave it as this parameter, behind a borrow or as code.
+    Param(u32),
+    // Something of the unit's, of this name, there for as long as the capability of this number and
+    // those after.
+    Since(u32, Name),
+}
+
+impl Eq for Tie = DeriveEq;
+impl Renumber for Tie = DeriveRenumber;
+
+// The unit's parameter that `l` is, where what it is given points to the caller's own.
+fn param(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
+    let i = cx.row.param_of(l)?;
+    let r = cx.local_of(l);
+    if r.code is Code::Callback || cx.ty(r.ty) is Ty::Borrow(_, _) { Some(i) } else { None }
+}
+
+// What the value of argument `e` depends on.
+pub fn tie(cx: &mut Cx, e: &Expr) -> Tie with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return Tie::None };
+            let i = param(cx, l) ?? return Tie::None;
+            // What an op was given its caller bound, under the `with` of the handler or later.
+            if cx.here.self_ is Self_::State(_, _) {
+                let n = String::from_fmt(f"{op_name(cx)}(..)");
+                Tie::Since(0, cx.names.of(n.as_bytes()))
+            } else {
+                Tie::Param(i)
+            }
+        },
+        Expr::Borrow(_, p) => lent(cx, p),
+        Expr::Closure(_) => {
+            let (ps, since) = captured(cx, e);
+            // What is the unit's own ends before what it was given does.
+            if let Some((n, x)) = since { return Tie::Since(n, x) };
+            if let Some(&i) = ps.first() { Tie::Param(i) } else { Tie::None }
+        },
+        _ => Tie::None,
+    }
+}
+
+// What a borrow of the place `p` depends on.
+fn lent(cx: &mut Cx, p: &Expr) -> Tie with Alloc, Panic {
+    match bare(p) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return Tie::None };
+            Tie::Since(cx.local_of(l).born, x)
+        },
+        Expr::Field(b, _) | Expr::ReflectField(b, _) => lent(cx, b),
+        Expr::Deref(b, _) => tie(cx, b),
+        _ => Tie::None,
+    }
+}
+
+// The names a closure uses: locals, and capabilities.
+struct Used {
+    locals: Buf<Name>,
+    caps: Buf<Name>,
+}
+
+handler Named(mut cx: &mut Cx, mut out: &mut Used) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(e) = p else { return };
+        let caps = match e {
+            Expr::Var(x) | Expr::Call(Call { callee: x, .. }) => {
+                let x = self.cx.names.of(x.as_bytes());
+                self.out.locals.push(x);
+                let Expr::Call(c) = e else { return };
+                &c.caps
+            },
+            Expr::Perform(c) => {
+                let c = self.cx.names.of(c.cap.as_bytes());
+                self.out.caps.push(c);
+                return
+            },
+            Expr::With(w) => &w.caps,
+            Expr::WithCanon(w) => &w.caps,
+            Expr::Destroy(DestroyExpr { caps: Some(cs), .. }) => cs,
+            _ => return,
+        };
+        for c in caps {
+            let CapArg::Name(n, _) = c else { continue };
+            let n = self.cx.names.of(n.as_bytes());
+            self.out.caps.push(n)
+        }
+    }
+}
+
+// The unit's parameters of what lies behind which closure `e` captures some, and, of the rest, the
+// first capability that all of it is there for, by its number, and what is not for one before:
+// `None` where there is no rest.
+pub fn captured(cx: &mut Cx, e: &Expr) -> (Buf<u32>, Option<(u32, Name)>) with Alloc, Panic {
+    let used = Used { locals: Buf::new(), caps: Buf::new() };
+    {
+        with Named(cx, &mut used);
+        walk(Part::Expr(e), 0, 0)
+    };
+    let (ps, since): (Buf<u32>, Option<(u32, Name)>) = (Buf::new(), None);
+    for &x in &used.locals {
+        // The state is there until the handler's own `with` ends.
+        if x == name::SELF && cx.here.self_ is Self_::State(_, _) {
+            since = Some(last(since, (0, x)))
+        };
+        let Some(Bound::Local(l)) = cx.lookup(x) else { continue };
+        if let Some(i) = param(cx, l) {
+            if !ps.contains(&i) { ps.push(i) }
+        } else {
+            since = Some(last(since, (cx.local_of(l).born, x)))
+        }
+    };
+    for &x in &used.caps {
+        let Some(Bound::Cap(c)) = cx.lookup(x) else { continue };
+        // One it was given is asked of as a capability (check::supply).
+        if cx.cap_of(c).from is Source::Installed(_) | Source::Canonical {
+            since = Some(last(since, (c.0, x)))
+        }
+    };
+    (ps, since)
+}
+
+fn last(a: Option<(u32, Name)>, b: (u32, Name)) -> (u32, Name) {
+    let a = a ?? return b;
+    if a.0 < b.0 { b } else { a }
+}

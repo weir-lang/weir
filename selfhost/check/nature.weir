@@ -1,0 +1,263 @@
+// What a capability is as a whole, past the kinds of its ops: whether its clauses move the task to
+// another thread, may let another task run, start a task elsewhere, or are entered by one user at a
+// time (docs/core.md R-Bound, the table of its clause 2).
+//
+// A handler is that by what it declares, or by what one of its clauses does with a capability it was
+// given, so the judgement goes on to those; of a capability parameter it is asked of the bound.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{BitSet};
+use ast::{BoundAttr, BoundOptIn, Destr, Dispatch, Kind, Policy, Recv};
+use check::cx::{CapId, Cx};
+use check::decl::{CapParam, HandlerId, Held, Op};
+use check::portable;
+use check::portable::{Stays};
+use check::row::{By, Did, Follow, Unit_, supplies_of};
+use check::types::{CapTy, EffectId, Region};
+use elab::name;
+use table::{rows};
+
+pub enum Nature: forget copy {
+    // It moves the task to no other thread.
+    Stays,
+    // It lets no other task run while a clause of it does.
+    Quiet,
+    // A task it is handed starts on this thread.
+    Local,
+    // Any number may enter it at a time.
+    Shared,
+    // Nothing is to end with it.
+    Forget,
+    // Its token may go to another thread.
+    Portable,
+    // No clause of it holds what stays on its thread while it runs a callback.
+    Unpinned,
+}
+
+impl Eq for Nature = DeriveEq;
+
+fn suspends(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
+// Whether `e` is a device of the root's, no op of which says what a capability of it does.
+pub fn is_device(cx: &Cx, e: EffectId) -> Bool {
+    [name::REACTOR, name::SYS, name::LOOPBACK].iter().any(|n| cx.effect_named(*n) == Some(e))
+}
+
+// Whether a capability of `e` may be something else than `n`: only one that takes a task starts it, and
+// an allocator's clauses let no other run.
+pub fn matters(cx: &Cx, e: EffectId, n: Nature) -> Bool with Panic {
+    let calm = cx.prog.effect(e).name == name::ALLOC || cx.prog.effect(e).name == name::FREE;
+    // A device's built-ins do what no op of it says.
+    if is_device(cx, e) { return n is Quiet | Portable };
+    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+        for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) {
+            let found = match n {
+                Local => { rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No)) },
+                Stays | Quiet => !calm,
+                Shared | Forget | Portable | Unpinned => true,
+            };
+            if found { return true }
+        }
+    };
+    false
+}
+
+// Whether what `t` gives shows no more where its clauses move the task: where `whole`, none of its ops
+// suspends, and none is lent what a clause could hold.
+pub fn unmoved(cx: &mut Cx, t: CapTy, whole: Bool) -> Bool with Alloc, Panic {
+    let inst = cx.prog.inst(&cx.types, cx.prog.effect(t.effect).tparams, t.args);
+    let all: Buf<Op> = Buf::new();
+    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(t.effect).includes) {
+        all.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
+    };
+    for o in &all {
+        if whole && suspends(o.kind) { return false };
+        for k in 0..o.params.count() {
+            let u = cx.types.at(rows(&cx.prog.params, o.params)[k].ty, &inst);
+            let rs: Buf<Region> = Buf::new();
+            cx.types.regions(u, &mut rs);
+            if !rs.is_empty() || cx.borrows(u) { return false }
+        }
+    };
+    true
+}
+
+// Whether the bound of `t`, a parameter of a function that is `public`, says `n`; what one says
+// nothing of, a `pub` function's bound excludes where the caller must see it.
+pub fn says(cx: &Cx, t: CapTy, public: Bool, n: Nature) -> Bool with Panic {
+    let b = cx.types.bound_of(t.bound);
+    let attrs = cx.types.attrs.at(b.attrs);
+    let opted = |o: BoundOptIn| -> Bool { cx.types.opt_ins.at(b.opt_in).iter().any(|x| *x == o) };
+    match n {
+        Stays => attrs.iter().any(|x| *x is BoundAttr::Any)
+            || public && !opted(BoundOptIn::Migrates),
+        Local => attrs.iter().any(|x| *x is BoundAttr::Local)
+            || public && !opted(BoundOptIn::Cross),
+        Quiet => attrs.iter().any(|x| *x is BoundAttr::Quiet),
+        Shared | Portable => attrs.iter().any(|x| *x is BoundAttr::Shared | BoundAttr::Portable),
+        Forget => attrs.iter().any(|x| *x is BoundAttr::Forget),
+        Unpinned => attrs.iter().any(|x| *x is BoundAttr::Unpinned),
+    }
+}
+
+// Whether `b`, as unit `u` has it, is `n`; where that turns on parameters of the unit, whose bounds
+// are to say it, their numbers are put in `asks`.
+pub fn is_so(cx: &mut Cx, f: &Follow, u: usize, b: By, n: Nature, asks: &mut Buf<u32>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if n is Portable {
+        if portable::behind(cx, f, u, b) { return false };
+        match portable::token(cx, f, u, b) {
+            Never => (),
+            Unless(i) => if !asks.contains(&i) { asks.push(i) },
+            Always => return false,
+        };
+        return true
+    };
+    let met: Buf<CapId> = Buf::new();
+    let left: Buf<By> = Buf::new();
+    left.push(b);
+    while let Some(b) = left.pop() {
+        match b {
+            Param(i) => if !f.is_root(cx, u) && !asks.contains(&i) { asks.push(i) },
+            Installed(h, c, _) => {
+                if met.contains(&c) { continue };
+                met.push(c);
+                if !declares(cx, h, n) || n is Quiet && schedules(cx, f, h) { return false };
+                if n is Stays && any_of(f, h, &f.pins) { return false };
+                if n is Unpinned && any_of(f, h, &f.clasps) { return false };
+                if n is Local | Forget { continue };
+                let caps = f.given_to(u, c);
+                for &i in &given(cx, f, h, n) {
+                    let next = supplies_of(cx, caps).get(usize::from(i)).copied() ?? continue;
+                    // One that suspends lets others run whatever is behind it.
+                    if n is Quiet && suspending(cx, f, u, next) { return false };
+                    left.push(next)
+                }
+            },
+            _ => (),
+        }
+    };
+    true
+}
+
+// Whether a clause of `h` is one of `us`.
+fn any_of(f: &Follow, h: HandlerId, us: &BitSet<usize>) -> Bool with Panic {
+    let s = f.units_of(h);
+    (usize::from(s.at)..usize::from(s.at + s.len)).iter().any(|u| {
+        f.units[u].is is Unit_::Clause(_, _) && us.contains(u)
+    })
+}
+
+// Whether what `h` says of itself is `n`.
+fn declares(cx: &Cx, h: HandlerId, n: Nature) -> Bool with Panic {
+    let h = cx.prog.handler(h);
+    match n {
+        // `strict` is of one whose own ops move the task.
+        Stays => !(h.policy is Policy::Strict)
+            || !rows(&cx.prog.clauses, h.clauses).iter().any(|c| suspends(c.kind)),
+        // What its fields hold decides whether it may go, which its declaration does not say alone.
+        Quiet | Portable | Unpinned => true,
+        Local => !(h.dispatch is Dispatch::Cross),
+        Shared => h.recv is Recv::Shared,
+        Forget => h.destr is Destr::Forget,
+    }
+}
+
+// The parameters of `h` whose nature is its own: those a clause that suspends does so on, for whether
+// it moves the task, those any clause uses for the rest. A `finally` moves a body only where that was
+// suspended, which takes an op that suspends (R-Migrate clause 4). Whether its token may be shared is
+// every token's it was given, used or not (R-ShareCap clause 1).
+fn given(cx: &Cx, f: &Follow, h: HandlerId, n: Nature) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    let caps = cx.prog.handler(h).caps;
+    // One shared is so whole, whatever its clauses use (R-ShareCap clause 1).
+    if n is Shared {
+        for i in 0..caps.len { out.push(i) };
+        return out
+    };
+    let parks = rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().any(|c| suspends(c.kind));
+    let s = f.units_of(h);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) {
+        if n is Stays && !parks && f.units[v].is is Unit_::Finally(_) { continue };
+        for &a in &f.acts(v) {
+            // A call may let others run by all it is given (R-Call).
+            if let (Quiet, Did::Call(_, given)) = (n, a.did) {
+                for &b in supplies_of(cx, given) {
+                    let By::Param(i) = b else { continue };
+                    if f.waits(cx, v, b) && !out.contains(&i) { out.push(i) }
+                }
+            };
+            for &r in &f.performed(cx, a, false) {
+                let i = r.of ?? continue;
+                if out.contains(&i) { continue };
+                if n is Stays {
+                    let k = f.kind_of(cx, caps, By::Param(i), r.op) ?? continue;
+                    if !suspends(k) { continue }
+                };
+                out.push(i)
+            }
+        }
+    };
+    out
+}
+
+// Whether a clause of `h` reaches a scheduling point through no capability it was given.
+fn schedules(cx: &mut Cx, f: &Follow, h: HandlerId) -> Bool with Alloc, Panic {
+    let s = f.units_of(h);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) {
+        if f.units[v].is is Unit_::Clause(_, _) && schedules_in(cx, f, v) { return true }
+    };
+    false
+}
+
+// Whether unit `u`, or code it runs, runs a body or a box it does not see, or suspends on a handler
+// of its own.
+pub fn schedules_in(cx: &mut Cx, f: &Follow, u: usize) -> Bool with Alloc, Panic {
+    let left: Buf<usize> = Buf::new();
+    left.push(u);
+    let k = 0usize;
+    while k < left.len() {
+        let v = left[k];
+        k += 1;
+        let kind = if let Unit_::Clause(h, i) = f.units[v].is {
+            Some(rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(i)].kind)
+        } else {
+            None
+        };
+        for &a in &f.acts(v) {
+            match a.did {
+                Did::Boxed => return true,
+                // Where its op suspends its caller, the body goes on as the caller itself.
+                Did::Resumes(_) => if !kind.is_some_and(|k| suspends(k)) { return true },
+                _ => (),
+            };
+            for &(b, op) in &f.ops_of(cx, a, false) {
+                let By::Installed(g, _, _) = b else { continue };
+                if f.clause_kind(cx, g, op).is_some_and(|k| suspends(k)) { return true }
+            };
+            for &w in &f.sets_off(cx, a) { if !left.contains(&w) { left.push(w) } }
+        }
+    };
+    false
+}
+
+// Whether an op of `b` suspends the clause that performs it.
+fn suspending(cx: &Cx, f: &Follow, u: usize, b: By) -> Bool with Panic {
+    match b {
+        Installed(h, _, _) => {
+            rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().any(|c| suspends(c.kind))
+        },
+        Param(i) => {
+            let c = rows(&cx.prog.caps, f.caps_of(cx, u)).get(usize::from(i)).copied();
+            let Some(CapParam { ty: Some(t), .. }) = c else { return false };
+            rows(&cx.prog.effect_ids, cx.prog.effect(t.effect).includes).iter().any(|e| {
+                rows(&cx.prog.ops, cx.prog.effect(*e).ops).iter().any(|o| suspends(o.kind))
+            })
+        },
+        _ => false,
+    }
+}

@@ -1,0 +1,111 @@
+// Which functions may abort through a capability they are given, as far as their own code shows it before
+// any body is judged: what a path knows past a `with` turns on the aborts to it (docs/core.md
+// R-OverflowFact clause 6), and check::row says where they go only once every unit is.
+//
+// One not found here may abort all the same, by a closure or a handler it installs.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{CapArg, Expr, Kind, Program};
+use ast;
+use check::cx::{Cx};
+use check::decl::{FnId, Item};
+use check::parts::{Part, Visit, walk};
+use check::row::{cap_at, kind_of};
+use elab::name::{Name};
+use table::{rows};
+
+// What a function does with its capability parameters by its own code, outside any closure.
+struct Does {
+    performs: Buf<(String, String)>,
+    // Each call, by the name of what it calls, and what it gives as which capability.
+    gives: Buf<(String, u32, String)>,
+    // The names that something in it binds to another capability.
+    bound: Buf<String>,
+}
+
+handler Collects(mut does: &mut Does, mut inside: Option<u32>) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, depth) {
+        if let Some(d) = self.inside { if depth > d { return } };
+        self.inside = None;
+        let Part::Expr(e) = p else { return };
+        match e {
+            Expr::Closure(_) => self.inside = Some(depth),
+            Expr::With(w) => self.does.bound.push(w.cap.clone()),
+            Expr::WithCanon(w) => self.does.bound.push(w.cap.clone()),
+            Expr::Perform(p) => self.does.performs.push((p.cap.clone(), p.op.clone())),
+            Expr::Call(c) => for a in &c.caps, i in 0u32.. {
+                let CapArg::Name(n, _) = a else { continue };
+                self.does.gives.push((c.callee.clone(), i, n.clone()))
+            },
+            _ => (),
+        }
+    }
+}
+
+// Notes each capability parameter through which a function of `p` aborts, by a perform of its own or by
+// what it calls.
+pub fn thrown(cx: &mut Cx, p: &Program) with Alloc, Panic {
+    let gives: Buf<((FnId, u32), (FnId, u32))> = Buf::new();
+    for i in &p.items {
+        let ast::Item::Fn(d) = i else { continue };
+        if d.caps.is_empty() { continue };
+        let Some(f) = named(cx, &d.name) else { continue };
+        let does = Does { performs: Buf::new(), gives: Buf::new(), bound: Buf::new() };
+        {
+            with Collects(&mut does, None);
+            walk(Part::Block(&d.body), d.line, 0)
+        };
+        let of = |n: &String| -> Option<u32> {
+            if does.bound.contains(n) { return None };
+            for c in &d.caps, i in 0u32.. { if c.name == *n { return Some(i) } };
+            None
+        };
+        for (c, op) in &does.performs {
+            let i = of(c) ?? continue;
+            let op: Name = cx.names.of(op.as_bytes());
+            if kind_of(cx, cx.prog.fun(f).caps, i, op) is Some(Kind::Raise | Kind::Fallible) {
+                cx.thrown.insert((f, i));
+            }
+        };
+        for (g, j, c) in &does.gives {
+            let i = of(c) ?? continue;
+            let g = named(cx, g) ?? continue;
+            if let Some(q) = cx.prog.published(g) {
+                let own = rows(&cx.prog.aborts, q.aborts).iter().any(|a| {
+                    a.0 == *j
+                        && kind_of(
+                            cx,
+                            cx.prog.fun(g).caps,
+                            *j,
+                            a.1,
+                        ) is Some(Kind::Raise | Kind::Fallible)
+                });
+                if own {
+                    cx.thrown.insert((f, i));
+                }
+            } else {
+                gives.push(((g, *j), (f, i)))
+            }
+        }
+    };
+    let more = true;
+    while more {
+        more = false;
+        for &(g, f) in &gives { if cx.thrown.contains(&g) { more = cx.thrown.insert(f) || more } }
+    }
+}
+
+// Whether a call of `g` aborts so through what it is given as its capability `i`.
+pub fn throws(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
+    if cx.thrown.contains(&(g, i)) { return true };
+    let q = cx.prog.published(g) ?? return false;
+    if cap_at(cx, cx.prog.fun(g).caps, i).is_none() { return false };
+    rows(&cx.prog.aborts, q.aborts).iter().any(|a| {
+        a.0 == i && kind_of(cx, cx.prog.fun(g).caps, i, a.1) is Some(Kind::Raise | Kind::Fallible)
+    })
+}
+
+fn named(cx: &mut Cx, n: &String) -> Option<FnId> with Alloc, Panic {
+    let n = cx.names.of(n.as_bytes());
+    if let Some(Item::Fn(f)) = cx.item(n) { Some(f) } else { None }
+}

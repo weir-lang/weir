@@ -4,19 +4,64 @@
 // The tree's homes are filled before it is read (fill.weir), so `N` is `N[_]` here already, a bare
 // type parameter is one, and an owner parameter's type has the parameter's name for its brand.
 use std::buf::{Buf};
+use std::bytes::{eq_ignore_ascii_case};
 use ast;
-use ast::{BoundDecl, BoundRowAtom};
-use check::cx::{Cx, Place};
-use check::decl::{EffectAt, Item};
+use ast::{BoundDecl, BoundRowAtom, Destr};
+use check::cx::{Cx, Place, faulty};
+use check::decl::{Data, EffectAt, Item, Shape, Site, count};
 use check::bound::{instantiable};
 use check::formed::{formed};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, told};
+use check::show;
+use check::show::{Whom};
 use check::types::{Bound, BoundId, CapTy, DataId, EffectId, ERROR, FnTy, FnTyId, Inside, Len};
-use check::types::{NO_TYS, OpKind, Region, RowAtom, Ty, TyId, USIZE};
+use check::types::{NO_TYS, OpKind, Region, RowAtom, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
+use place::{NOWHERE, either, nth};
 use std::string::{String};
-use table::{List};
+use table::{List, Span};
+
+// The types with a name of their own.
+const TYPES: [Str; 37] = [
+    "Unit",
+    "Int",
+    "Bool",
+    "Str",
+    "Bytes",
+    "Cont",
+    "Queue",
+    "Box",
+    "Ref",
+    "Ptr",
+    "Mem",
+    "Slice",
+    "Rc",
+    "Arc",
+    "Arena",
+    "Tracked",
+    "Pool",
+    "Gen",
+    "Waker",
+    "Fd",
+    "Mutex",
+    "Slots",
+    "Simd",
+    "Mask",
+    "char",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "f32",
+    "f64",
+];
 
 // The type `t` is where it stands; `ERROR` for one with a name nothing declares.
 pub fn written(cx: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic, Report {
@@ -36,7 +81,7 @@ pub fn written(cx: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic, Report {
         &ast::Ty::Float(f) => Ty::Float(f),
         ast::Ty::Param(n) => {
             let n = cx.names.of(n.as_bytes());
-            let Some(p) = cx.tparam(n) else { return cx.wrong(Rule::Name) };
+            let Some(p) = cx.tparam(n) else { return unknown(cx, n) };
             Ty::Param(p)
         },
         ast::Ty::Named(n, home, args) => {
@@ -45,7 +90,14 @@ pub fn written(cx: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic, Report {
                 if let Some(p) = cx.tparam(n) { return cx.types.of(Ty::Param(p)) }
             };
             let args = written_all(cx, args);
-            let Some(Item::Data(d)) = cx.item(n) else { return cx.wrong(Rule::Name) };
+            let Some(Item::Data(d)) = cx.item(n) else {
+                let t = unknown(cx, n);
+                return if let Some(d) = lost(cx, n) {
+                    cx.types.of(Ty::Named(d, None, args))
+                } else {
+                    t
+                }
+            };
             let home = if let Some(r) = home { Some(region(cx, r)) } else { None };
             return named(cx, d, home, args)
         },
@@ -118,10 +170,92 @@ pub fn written(cx: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic, Report {
     if formed(cx, t) { t } else { ERROR }
 }
 
+// What stands for the type `n` that nothing declares, where a declaration names it: a type of its own, of
+// which nothing is known.
+fn lost(cx: &mut Cx, n: Name) -> Option<DataId> with Alloc, Panic {
+    if !cx.prog.declares || cx.names.text(n).is_empty() { return None };
+    for &(m, d) in &cx.prog.lost { if m == n { return Some(d) } };
+    let d = DataId(count(cx.prog.datas.len()));
+    cx.prog.datas.push(Data {
+        name: n,
+        shown: n,
+        site: Site { line: cx.at, given: false },
+        tparams: Span::none(),
+        destr: Destr::Forget,
+        fix: false,
+        affine: false,
+        copy: false,
+        align: None,
+        unsafe_portable: None,
+        homed: false,
+        owned: false,
+        shape: Shape::Enum(Span::none()),
+        on_abort: None,
+        drop: None,
+        invariant: Span::none(),
+        bounded: Span::none(),
+    });
+    cx.prog.lost.push((n, d));
+    Some(d)
+}
+
+// Reports `n`, which names no type, with the one it may stand for: Rust's name for one Weir spells
+// otherwise, or one that differs by case alone.
+fn unknown(cx: &Cx, n: Name) -> TyId with Alloc, Panic, Report {
+    // What a surface program has there was told of as it was elaborated.
+    if cx.names.text(n).is_empty() { return ERROR };
+    faulty(Rule::Name, cx.at, || {
+        let written = show::text(cx, n);
+        if written.eq_str("Vec") {
+            return told(
+                f"unknown type `{written}`; did you mean `Buf`? Weir's growable array is `std::buf::Buf` (`use std::buf::{{Buf}};`)",
+            )
+        };
+        for &t in &TYPES {
+            if eq_ignore_ascii_case(cx.names.text(n), t.as_bytes()) {
+                return told(f"unknown type `{written}`; did you mean `{t}`?")
+            }
+        };
+        for d in &cx.prog.datas {
+            if d.name == n { continue };
+            if eq_ignore_ascii_case(cx.names.text(n), cx.names.text(d.name)) {
+                return told(f"unknown type `{written}`; did you mean `{show::text(cx, d.name)}`?")
+            }
+        };
+        told(f"unknown type `{written}`")
+    })
+}
+
 pub fn written_all(cx: &mut Cx, ts: &Buf<ast::Ty>) -> List<TyId> with Alloc, Panic, Report {
+    written_at(cx, ts, NOWHERE)
+}
+
+// Type argument `i` of `c`, read at its own place.
+pub fn targ(cx: &mut Cx, c: &ast::Call, i: usize) -> TyId with Alloc, Panic, Report {
+    let line = cx.at;
+    cx.at = either(nth(c.targs_line, i), line);
+    let t = written(cx, &c.targs[i]);
+    cx.at = line;
+    t
+}
+
+// `written_all` of types that have places of their own, the first's `first` (`place::nth`).
+pub fn written_at(cx: &mut Cx, ts: &Buf<ast::Ty>, first: u32) -> List<TyId> with
+    Alloc,
+    Panic,
+    Report,
+{
     if ts.is_empty() { return NO_TYS };
+    let line = cx.at;
+    // What one of them takes itself has none.
+    let targs = replace(&mut cx.targs, NOWHERE);
     let out: Buf<TyId> = Buf::new();
-    for t in ts { out.push(written(cx, t)) };
+    for t in ts, i in 0usize.. {
+        cx.at = either(nth(first, i), line);
+        out.push(written(cx, t))
+    };
+    cx.at = line;
+    cx.targs = targs;
     cx.types.list(&out)
 }
 
@@ -140,7 +274,8 @@ fn named(cx: &mut Cx, d: DataId, home: Option<Region>, args: List<TyId>) -> TyId
     Report,
 {
     let ps = cx.prog.data(d).tparams;
-    if !instantiable(cx, ps, args) { return ERROR };
+    let what = Whom::Item(cx.prog.data(d).name);
+    if !instantiable(cx, ps, args, what) { return ERROR };
     let t = cx.types.of(Ty::Named(d, home, args));
     if formed(cx, t) { t } else { ERROR }
 }
@@ -150,7 +285,26 @@ pub fn region(cx: &mut Cx, r: &String) -> Region with Alloc, Panic, Report {
     let n = cx.names.of(r.as_bytes());
     if let Some(r) = bound_region(cx, n) { return r };
     if cx.is_faulty(n) { return Region::Lost(name::NONE) };
-    cx.wrong(Rule::Name);
+    tells(Rule::Name, cx.at, || {
+        let r = show::text(cx, n);
+        if n == name::FOREIGN {
+            return told(
+                f"`{r}` is not a region in scope: it names memory no Weir region owns, which only a `Ptr[foreign] T` addresses",
+            )
+        };
+        match cx.here.place {
+            Field => told(
+                f"`{r}` is not a region in scope: a struct's fields and an enum's payloads name only `home` or `heap`",
+            ),
+            Effect => told(
+                f"`{r}` is not a region in scope: an effect's signatures and type parameter defaults name only `_` or `heap`",
+            ),
+            Code | Glue => {
+                let t = told(f"`{r}` is not a region in scope");
+                if n == name::HOME { t.late() } else { t }
+            },
+        }
+    });
     // Misplaced, it is one region still; and a declaration's own is told from every other.
     if n == name::HOME { return Region::Home };
     if n == name::WILD { return Region::Ambient };
@@ -178,15 +332,17 @@ fn length(cx: &mut Cx, n: &ast::Len) -> Len with Alloc, Panic, Report {
             let c = cx.names.of(c.as_bytes());
             // A length is a `usize` `const` (W-Const clause 3).
             let Some(Item::Const(c)) = cx.item(c) else {
-                cx.wrong(Rule::Const);
+                tells(
+                    Rule::Const,
+                    cx.at,
+                    || told(
+                        f"`{show::text(cx, c)}` is not a `const`: a type's length (`Array[n] T`, `Simd[n] T`) is an integer literal or a `usize` `const`",
+                    ),
+                );
                 return Len::Lit(1)
             };
-            let row = cx.prog.constant(c);
-            // One of a `const`'s own type may name a later one, whose type is not read yet.
-            if row.ty != USIZE && row.ty != ERROR {
-                cx.wrong(Rule::Const);
-            };
-            if let Some(n) = row.length { Len::Lit(n) } else { Len::Const(c) }
+            // One of another type is told of where what names it is not judged (check::reach).
+            if let Some(n) = cx.prog.constant(c).length { Len::Lit(n) } else { Len::Const(c) }
         },
     }
 }
@@ -199,7 +355,19 @@ fn signature(cx: &mut Cx, f: &ast::FnTy) -> FnTyId with Alloc, Panic, Report {
     let ret = written(cx, &f.ret);
     cx.unbinds(&f.rparams);
     let regions = check::decl::count(f.rparams.len());
-    cx.types.fn_id(FnTy { regions, caps, params, ret, portable: f.portable })
+    let called = called(cx, &f.rparams, &f.caps);
+    cx.types.fn_id(FnTy { called, regions, caps, params, ret, portable: f.portable })
+}
+
+// What a `fn` type that binds `rs` and takes `cs` calls them (`FnTy::called`).
+pub fn called(cx: &mut Cx, rs: &Buf<String>, cs: &Buf<ast::CapParam>) -> List<Name> with
+    Alloc,
+    Panic,
+{
+    let ns: Buf<Name> = Buf::new();
+    for r in rs { ns.push(cx.names.of(r.as_bytes())) };
+    for c in cs { ns.push(cx.names.of(c.name.as_bytes())) };
+    cx.types.names.id(&ns)
 }
 
 // The capabilities a closure takes. One whose effect nothing declares is reported and left out.
@@ -227,10 +395,13 @@ pub fn cap(cx: &mut Cx, c: &ast::CapParam, cs: &Buf<ast::CapParam>) -> Option<Ca
     let region = if let Some(r) = &c.region { Some(region(cx, r)) } else { None };
     let args = written_all(cx, &c.effect_args);
     let Some(effect) = cx.effect_named(n) else {
-        cx.wrong(Rule::Name);
+        tells(Rule::Name, cx.at, || told(f"unknown effect `{show::text(cx, n)}`"));
         return None
     };
-    let at = effect_at(cx, effect, args)?;
+    cx.targs = c.args_line;
+    let at = effect_at(cx, effect, args);
+    cx.targs = NOWHERE;
+    let at = at?;
     // One that serves a region and writes none serves the code's own (R-Home clause 5).
     if region.is_none() && cx.prog.effect(effect).regional { region = Some(cx.here.ambient) };
     let bound = bound(cx, &c.bound, cs);
@@ -245,7 +416,7 @@ pub fn effect_at(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Option<EffectAt>
 {
     let ps = cx.prog.effect(e).tparams;
     let args = cx.prog.filled(&mut cx.types, e, args);
-    if !instantiable(cx, ps, args) { return None };
+    if !instantiable(cx, ps, args, Whom::Effect(cx.prog.effect(e).name)) { return None };
     Some(EffectAt { effect: e, args })
 }
 
@@ -287,7 +458,7 @@ fn bound(cx: &mut Cx, b: &BoundDecl, cs: &Buf<ast::CapParam>) -> BoundId with Al
     cx.types.bound(b)
 }
 
-fn names(cx: &mut Cx, ns: &Buf<String>) -> List<Name> with Alloc, Panic {
+pub fn names(cx: &mut Cx, ns: &Buf<String>) -> List<Name> with Alloc, Panic {
     let out: Buf<Name> = Buf::new();
     for n in ns { out.push(cx.names.of(n.as_bytes())) };
     cx.types.names.id(&out)

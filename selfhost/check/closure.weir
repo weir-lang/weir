@@ -2,30 +2,49 @@
 // (docs/core.md W-ClosureBorrow clause 5, W-FnValue, R-Dyn, R-Home clauses 12 and 13).
 use std::buf::{Buf};
 use ast::{Block, Closure, DynExpr, Expr, Guard, Moved, Mutability, Stmt};
-use check::cx::{Answer, Body, Bound, Boxed_, Boxing, Cap, Code, Cx, LocalId, Source};
+use check::carry;
+use check::cx::{Answer, Body, Bound, Boxed_, Boxing, Cap, Code, Cx, LocalId, Source, faulty};
 use check::decl::{EffectAt, Item, count};
+use check::abort;
+use check::edge;
 use check::edge::{Guarded};
 use check::expr::{Handed, bare, block, expect_at, line_of};
-use check::fix::{given, serves_as};
+use check::fix::{given, place_of, serves_as};
 use check::flow;
 use check::flow::{Flow};
 use check::origin;
+use check::origin::{NONE, ValId, is_local};
 use check::prove;
 use check::repoint;
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, told};
+use check::say_dyn;
+use check::show;
 use check::row;
-use check::types::{CapTy, ERROR, FnTy, FnTyId, NEVER, Region, Ty, TyId};
-use check::written::{cap, written};
+use check::types::{CapTy, ERROR, FnTy, FnTyId, NEVER, NO_BOUND, Region, Ty, TyId};
+use check::written::{called, cap, written};
 use elab::name;
+use elab::name::{Name};
+use check::why::{Why};
+use place::{NOWHERE, either};
 use refuse::{Refuse};
 
 // A closure literal, handed `to`: it moves locals only into a task (R-Held clause 4).
 pub fn closure(cx: &mut Cx, c: &Closure, to: Handed) -> TyId with Alloc, Panic, Report, Refuse {
-    if !c.moves.is_empty() && !(to is Handed::Task) {
-        cx.wrong(Rule::Held);
-    };
+    if !(to is Handed::Task) { mismoved(c) };
     let sig = judged(cx, c, true);
     cx.types.of(Ty::Fn(sig))
+}
+
+// Reports the `move(…)` of `c`, which no task takes, at the first it names.
+fn mismoved(c: &Closure) with Alloc, Report {
+    let Some(m) = c.moves.first() else { return };
+    tells(
+        Rule::Held,
+        m.line,
+        || told(
+            f"a `move(…)` list is written only on a closure literal handed directly as a `held` argument of a `cross` capability's op: only its clause makes a task, which outlives the code that makes it",
+        ),
+    )
 }
 
 // `dyn[c] [mut] [&] |…| -> T { … }`.
@@ -39,21 +58,28 @@ pub fn boxed(cx: &mut Cx, d: &DynExpr, _want: Option<TyId>) -> TyId with
     let Expr::Closure(c) = bare(&d.closure) else { return ERROR };
     let Some(g) = given(cx, &d.cap) else { return ERROR };
     let alloc = cx.effect_named(name::ALLOC).expect("the prelude declares `Alloc`");
-    if !serves_as(cx, g, alloc) { return cx.wrong(Rule::Cap) };
+    if !serves_as(cx, g, alloc) {
+        return faulty(
+            Rule::Cap,
+            place_of(cx, &d.cap),
+            || told(f"`dyn` takes an `Alloc` capability, not `{show::cap(cx, g.of, None)}`"),
+        )
+    };
     let depth = cx.here.depth + 1;
-    let own = Boxing { depth, names: Buf::new(), writes: false, reaches: false };
+    let own = Boxing { depth, names: Buf::new(), writes: false, reaches: Buf::new() };
     let outer = replace(&mut cx.here.boxing, Some(own));
     let code = cx.row.next().1;
-    if !c.moves.is_empty() {
-        cx.wrong(Rule::Held);
-    };
+    mismoved(c);
     let sig = judged(cx, c, false);
     cx.dyns.push(Boxed_ { unit: cx.row.unit(), code, line: cx.at, sig });
     let Some(b) = replace(&mut cx.here.boxing, outer) else { return ERROR };
     let ret = cx.types.fn_of(sig).ret;
-    if b.reaches || b.writes && !(d.mutability is Mutability::Mut) || cx.borrows(ret) {
-        cx.wrong(Rule::Dyn);
+    let at = cx.at;
+    for &r in &b.reaches { tells(Rule::Dyn, at, || say_dyn::reaches(cx, r)) };
+    if b.writes && !(d.mutability is Mutability::Mut) {
+        tells(Rule::Dyn, at, || say_dyn::writes())
     };
+    if cx.borrows(ret) { tells(Rule::Dyn, at, || say_dyn::answers(cx, ret)) };
     for &l in &b.names {
         // Another boxed closure is moved in, and all else copied (clause 3).
         let t = cx.local_of(l).ty;
@@ -63,12 +89,11 @@ pub fn boxed(cx: &mut Cx, d: &DynExpr, _want: Option<TyId>) -> TyId with
         } else {
             flow::captures(cx, l);
             if !is_plain(cx, t) {
-                cx.wrong(Rule::Dyn);
+                tells(Rule::Dyn, at, || say_dyn::captures(cx, l, g.region));
+                continue
             }
         };
-        if !d.holds && cx.borrows(t) {
-            cx.wrong(Rule::Dyn);
-        }
+        if !d.holds && cx.borrows(t) { tells(Rule::Dyn, at, || say_dyn::holds(cx, l)) }
     };
     let Some(r) = g.region else { return ERROR };
     cx.types.of(Ty::Dyn(r, d.mutability, d.holds, sig))
@@ -82,14 +107,18 @@ fn judged(cx: &mut Cx, c: &Closure, portable: Bool) -> FnTyId with Alloc, Panic,
     for p in &c.caps { caps.push(cap(cx, p, &c.caps)) };
     let params: Buf<TyId> = Buf::new();
     for p in &c.params {
-        cx.at = if p.line == 0 { line } else { p.line };
+        cx.at = either(p.ty_line, line);
         params.push(written(cx, &p.ty))
     };
     cx.at = line;
     // Nothing says what code a closure's callback would be (W-ClosureBorrow clause 1).
-    for &t in &params {
+    for &t in &params, p in &c.params {
         if cx.ty(t) is Ty::Fn(_) {
-            cx.wrong(Rule::FnValue);
+            tells(
+                Rule::FnValue,
+                line,
+                || told(f"closure parameter `{p.name}` is a fn value; closures take no callbacks"),
+            )
         }
     };
     let ret = written(cx, &c.ret);
@@ -97,6 +126,7 @@ fn judged(cx: &mut Cx, c: &Closure, portable: Bool) -> FnTyId with Alloc, Panic,
     let known: Buf<CapTy> = Buf::new();
     for t in &caps { if let Some(t) = t { known.push(*t) } };
     let sig = FnTy {
+        called: called(cx, &c.rparams, &c.caps),
         regions: count(c.rparams.len()),
         caps: cx.types.caps.id(&known),
         params: cx.types.list(&params),
@@ -117,12 +147,20 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
     Refuse,
 {
     let line = cx.at;
+    // What the closure around holds by reference is not its to give (W-Move clause 3).
+    let kept: Buf<Name> = Buf::new();
+    let along: Buf<ValId> = Buf::new();
     for m in &c.moves {
         let n = cx.names.of(m.name.as_bytes());
+        cx.at = either(m.line, line);
         if let Some(Bound::Local(l)) = cx.lookup(n) {
-            flow::consumes(cx, l);
+            along.push(flow::along(cx, l));
+            if cx.local_of(l).depth < cx.here.depth { kept.push(n) }
+        } else {
+            along.push(NONE)
         }
     };
+    cx.at = line;
     let open = cx.open();
     let from = cx.scope();
     // An abort of its own leaves it alone; what is around it meets one where it is called.
@@ -130,10 +168,12 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
     // It runs any number of times, and moves nothing of the code it is written in.
     let (path, late) = (flow::fork(cx), cx.here.late.len());
     let made = prove::makes(cx);
-    let to = replace(&mut cx.here.naming, None);
+    let to = cx.here.naming.take();
     repoint::opens(cx, c, to);
     cx.here.dead = false;
-    let outer = cx.row.enters();
+    let outer = cx.row.enters(line);
+    // It runs where it is called, which an `unsafe` block around it says nothing of (R-UnsafeScope).
+    let answered = replace(&mut cx.here.unsafe_, false);
     cx.here.depth += 1;
     let regions: Buf<Region> = Buf::new();
     for r in &c.rparams {
@@ -153,23 +193,34 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
             (None, None)
         };
         let name = cx.names.of(p.name.as_bytes());
-        cx.cap(Cap { name, of, region, from: Source::Closure, depth: cx.here.depth });
+        let bound = (*t).map(|t| t.bound) ?? NO_BOUND;
+        let id = cx.cap(Cap {
+            name,
+            of,
+            region,
+            from: Source::Closure,
+            depth: cx.here.depth,
+            bound,
+        });
+        cx.row.takes(id, if of.is_some() { *t } else { None })
     };
     let owed: Buf<LocalId> = Buf::new();
     let ended: Buf<LocalId> = Buf::new();
-    for m in &c.moves { moved(cx, m, &mut owed, &mut ended) };
+    for m in &c.moves, &v in &along { moved(cx, m, v, &kept, &mut owed, &mut ended) };
     // A task may be cancelled before it starts, where its guards run alone (R-Held clause 9).
-    for &l in &owed { if !ended.contains(&l) { flow::fault(cx, Rule::Edge, line) } };
+    for &l in &owed {
+        if !ended.contains(&l) {
+            flow::faults(cx, Rule::Edge, cx.local_of(l).line, Why::Strands(l))
+        }
+    };
     let first = cx.locals.len();
+    cx.here.body.end = c.body.end;
     for p in &c.params, i in 0.. {
         let n = cx.names.of(p.name.as_bytes());
         cx.at = if p.line == 0 { line } else { p.line };
         // W-Name clause 1.
-        for l in &cx.locals[first..] {
-            if l.name == n {
-                wrong(Rule::Name, cx.at);
-                break
-            }
+        if cx.locals[first..].iter().any(|l| l.name == n) {
+            tells(Rule::Name, cx.at, || told(f"closure parameter `{p.name}` is declared twice"))
         };
         let t = cx.types.tys(f.params)[i];
         // One that is or borrows an owner names that owner's region, whatever its type calls it
@@ -180,17 +231,21 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
         } else {
             t
         };
-        cx.local(n, t, Code::None);
+        let l = cx.local(n, t, Code::None);
+        carry::takes(cx, l, count(i));
     };
     cx.at = line;
     cx.here.body.ret = f.ret;
     origin::body(cx, from);
+    let thrown = replace(&mut cx.here.thrown, Buf::new());
     let t = block(cx, &c.body, Some(f.ret));
+    cx.here.threw = replace(&mut cx.here.thrown, thrown);
     cx.endless = t == NEVER && !cx.here.body.returned;
     origin::ran(cx);
     expect_at(cx, line, f.ret, t);
     flow::leaves(cx, from, c.body.end);
     cx.here.depth -= 1;
+    cx.here.unsafe_ = answered;
     cx.here.body = around;
     flow::restores(cx, path, late);
     prove::made(cx, made);
@@ -199,23 +254,35 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
 }
 
 // A local `move(…)` takes: the body's own from there, its guard run in the task (R-Held clauses 4
-// and 9). `owed`: with it, where it must be ended; `ended`: with what its guard ends.
-fn moved(cx: &mut Cx, m: &Moved, owed: &mut Buf<LocalId>, ended: &mut Buf<LocalId>) with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+// and 9), but for one of `kept`. `owed`: with it, where it must be ended; `ended`: with what its guard
+// ends.
+fn moved(
+    cx: &mut Cx,
+    m: &Moved,
+    v: ValId,
+    kept: &Buf<Name>,
+    owed: &mut Buf<LocalId>,
+    ended: &mut Buf<LocalId>,
+) with Alloc, Panic, Report, Refuse {
     let n = cx.names.of(m.name.as_bytes());
     let Some(Bound::Local(l)) = cx.lookup(n) else {
-        cx.wrong(Rule::Name);
+        tells(Rule::Name, cx.at, || told(f"`{m.name}` in a `move(…)` list names no local"));
         return
     };
-    let l = cx.local_of(l);
+    let from = l;
+    let l = cx.local_of(from);
+    let line = replace(&mut cx.at, either(m.line, cx.at));
     let id = cx.local(n, l.ty, l.code);
+    cx.at = line;
+    carry::takes_over(cx, id, from);
     cx.locals[usize::from(id.0)].region = l.region;
-    if flow::owes(cx, l.ty) { owed.push(id) };
-    if let Some(g) = &m.guard { ended.extend_from_slice(&guard(cx, g).ends) }
+    origin::moves(cx, v, id);
+    if kept.contains(&n) && !cx.is_copy(l.ty) {
+        cx.here.flow.ends(id)
+    } else if flow::owes(cx, l.ty) {
+        owed.push(id)
+    };
+    if let Some(g) = &m.guard { ended.extend_from_slice(&guard(cx, g, cx.at, cx.at).ends) }
 }
 
 // Whether a `dyn` closure may copy a value of `t` in: it is portable, writes through no borrow and is
@@ -227,47 +294,80 @@ fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 }
 
 // Judges `g`, the guard of an `on_abort`, which runs where the path is cut and so ends none itself:
-// what it does to the code around it.
-pub fn guard(cx: &mut Cx, g: &Guard) -> Guarded with Alloc, Panic, Report, Refuse {
-    let before = cx.here.flow.clone();
+// what it does to the code around it. `whole`: where that expression is; `of`: what it guards.
+pub fn guard(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Guarded with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let (before, inner) = (cx.here.flow.clone(), cx.locals.len());
     let outer = replace(&mut cx.here.named, Some(Buf::new()));
-    let cleans = replace(&mut cx.here.body.cleans, Some(cx.caps.len()));
+    let at = if let Guard::Block(b) = g { b.line } else { NOWHERE };
+    let cleans = replace(&mut cx.here.body.cleans, Some((cx.caps.len(), at)));
+    let cleaned = replace(&mut cx.here.body.cleaned, cx.here.body.frames.len());
     let outside = replace(&mut cx.row.cleans, true);
-    let left = runs(cx, g);
+    let left = runs(cx, g, whole, of);
     cx.row.cleans = outside;
     cx.here.body.cleans = cleans;
+    cx.here.body.cleaned = cleaned;
     let named = replace(&mut cx.here.named, outer) ?? Buf::new();
     if let Some(ls) = &mut cx.here.named { ls.extend_from_slice(&named) };
+    // Its own locals are none of the code around it.
+    named.retain(|&l| !is_local(l) || usize::from(l.0) < inner);
     Guarded::new(named, &before, left)
 }
 
 // Judges the code of `g` on the path an abort takes: what is held past it, if that is reached.
-fn runs(cx: &mut Cx, g: &Guard) -> Option<Flow> with Alloc, Panic, Report, Refuse {
+fn runs(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Option<Flow> with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
     match g {
         Guard::Block(b) => {
             let (around, late) = (flow::fork(cx), cx.here.late.len());
             cx.here.dead = false;
+            origin::follows(cx, origin::at(cx));
             flow::cuts(cx);
             let outer = replace(&mut cx.here.body.guard, Some(cx.here.body.loops.len()));
             let t = block(cx, b, None);
+            // Which acts take it there is known once what it guards is judged.
+            let at = replace(&mut cx.at, of);
+            edge::unwinds(cx, 0, 0);
+            cx.at = at;
             cx.here.body.guard = outer;
             let left = flow::fork(cx);
             flow::restores(cx, around, late);
             if !(cx.ty(t) is Ty::Unit | Ty::Never | Ty::Error) {
-                wrong(Rule::OnAbort, if let Some(e) = &b.tail { line_of(cx, e) } else { cx.at })
+                tells(
+                    Rule::OnAbort,
+                    either(b.line, cx.at),
+                    || told(f"an `on_abort` block returns `()`, not `{show::ty(cx, t)}`"),
+                )
             };
             left
         },
         Guard::Canonical(x) => {
             let v = cx.names.of(x.as_bytes());
             let Some(Bound::Local(l)) = cx.lookup(v) else {
-                cx.wrong(Rule::Name);
+                tells(Rule::Name, cx.at, || told(f"`{x}` is not a value in scope"));
                 return None
             };
-            row::guards(cx, l);
+            let act = cx.row.next_act();
+            let by = abort::guarded(cx, l, whole);
+            edge::follows(cx, act, &[]);
             // The type's consumer takes it, on the path that is cut alone.
             let (around, late) = (flow::fork(cx), cx.here.late.len());
+            origin::follows(cx, origin::at(cx));
             flow::cuts(cx);
+            if let Some((f, caps)) = &by {
+                let outer = replace(&mut cx.here.body.guard, Some(cx.here.body.loops.len()));
+                origin::consumed(cx, *f, l, caps);
+                edge::unwinds(cx, 0, 0);
+                cx.here.body.guard = outer
+            };
             prove::cleans(cx, l, x);
             flow::consumes(cx, l);
             let left = flow::fork(cx);
@@ -293,7 +393,7 @@ pub fn code_of(cx: &mut Cx, e: &Expr) -> Code with Alloc, Panic {
         Expr::With(w) => {
             let n = cx.names.of(w.handler.as_bytes());
             if let Some(Item::Handler(h)) = cx.item(n) {
-                if let Answer::Fixed(t) = cx.answers[usize::from(h.0)] {
+                if let Answer::Fixed(t, _) = cx.answers[usize::from(h.0)] {
                     if cx.ty(t) is Ty::Fn(_) { return Code::None }
                 }
             };
@@ -318,11 +418,30 @@ fn tail(cx: &mut Cx, b: &Block) -> Code with Alloc, Panic {
 }
 
 // Reports `e`, of type `t`, where it is handed on or kept as a `fn` value whose code nothing names;
-// `kept` in storage, where a callback's is not known either (W-FnValue clauses 2 and 3).
-pub fn passed(cx: &mut Cx, e: &Expr, t: TyId, kept: Bool) with Alloc, Panic, Report {
+// `kept` in the field or variant so named, where a callback's is not known either (W-FnValue clauses 2
+// and 3).
+pub fn passed(cx: &mut Cx, e: &Expr, t: TyId, kept: Option<Name>) with Alloc, Panic, Report {
     if !(cx.ty(t) is Ty::Fn(_)) { return };
     let code = code_of(cx, e);
-    if code is Code::None || kept && !(code is Code::Literal) {
-        wrong(Rule::FnValue, line_of(cx, e))
-    }
+    if !(code is Code::None || kept.is_some() && !(code is Code::Literal)) { return };
+    tells(
+        Rule::FnValue,
+        line_of(cx, e),
+        || match kept {
+            Some(n) => {
+                let f = show::text(cx, n);
+                if cx.item(n) is Some(Item::Variant(_, _)) {
+                    return told(
+                        f"variant `{f}` stores a fn value with no known summary: store a closure literal, or give its payload a boxed closure's type, `Box<dyn Fn(…) -> …>`",
+                    )
+                };
+                told(
+                    f"field `{f}` stores a fn value with no known summary: store a closure literal, or give `{f}` a boxed closure's type, `Box<dyn Fn(…) -> …>`",
+                )
+            },
+            None => told(
+                f"this fn value has no known summary: pass a closure literal, a closure bound by `let`, or a callback parameter; a closure chosen at run time is a boxed one, `Box<dyn Fn(…) -> …>`",
+            ),
+        },
+    )
 }

@@ -1,0 +1,494 @@
+// What a fault kept until its unit ends, or until it is known which acts abort, is told by: a path's
+// faults are dropped where the path is (check::flow), so each keeps what its words need by number, and
+// they are made once it is reported.
+use std::cmp::{DeriveEq, Eq};
+use std::string::{String};
+use check::cx::{Awaited, Cx, Local, LocalId, Self_, Waiting};
+use check::decl::{Item};
+use check::quote::{Part, quote};
+use check::report::{Bare, Report, Rule, Told, told};
+use check::say_edge;
+use check::say_fact;
+use check::show;
+use check::types::{DataId, TyId};
+use check::numbers::{DeriveRenumber, Renumber, Same, To, fields};
+use elab::name;
+use elab::name::{Name};
+use place::{NOWHERE};
+
+pub enum Why: forget copy {
+    // The rule's name says it all.
+    Plain,
+    // These words, made where the path was.
+    Says(Name),
+    // The same of a fact, a row of `Cx::proofs`.
+    Proof(u32),
+    // A use of a local whose value was moved out, there (`NOWHERE`: not known where).
+    Moved(LocalId, u32),
+    // The `finally` runs code that may enter a clause again, which reads this field, moved out.
+    Reenters(LocalId, Entry),
+    // A closure ends the value of a local around it; the branches of a `par`, one they share.
+    Captured(LocalId),
+    Shared(LocalId),
+    // A value of a `fix` type is moved.
+    Fixed(LocalId),
+    // The loop around ends a value it does not make, or sets one it does not end.
+    Repeats(LocalId),
+    Reowned(LocalId),
+    // One of two paths that join ended the value.
+    Halved(LocalId),
+    // A value of this type, a struct that guards a raw pointer, taken apart outside `unsafe`.
+    Guarded(TyId, DataId),
+    // The scope of a local ends there, with its value.
+    Left(LocalId, u32),
+    // The `finally` or the drop glue ends with this field of `self`.
+    Kept(LocalId),
+    // A value of this type is stored over: a local's, or a place's. The value stored is there.
+    // `.3`: whether it is linear.
+    Over(TyId, Option<LocalId>, u32, Bool),
+    // An `&out` argument whose local holds a value, or an owner.
+    Rewrites(LocalId),
+    Releases(LocalId),
+    // Nothing receives a value of this type: a statement's, or the `finally`'s.
+    Dropped(TyId),
+    Answers(TyId),
+    // `_` drops the payload of this type of a pattern, or the field of that name of a struct's.
+    Wild(TyId, Name, Option<Name>),
+    // A structured exit leaves an operand.
+    Abandons(Waiting),
+    // A read of a local before it is initialised, and a write through one.
+    // The part of it that is read is the place at `.1`, where that is not all of it.
+    Unset(LocalId, u32),
+    Through(LocalId),
+    // Writes of storage that is not whole: inside a field, and one field for each turn of a loop over
+    // the fields of this type.
+    Inside,
+    Each(TyId),
+    // A closure sets storage around it, by an assignment or by an `&out` argument.
+    Fills,
+    FillsOut(LocalId),
+    // Two paths that join set a local differently, one an `&out` parameter points to.
+    Parted(LocalId, Bool),
+    // A local's scope ends with fields set that are owed.
+    Partly(LocalId),
+    // The function may return with this `&out` parameter unset.
+    Unfilled(LocalId),
+    // An abort finds this owed: a local that no guard ends, one that a guard uses, or sets; an operand;
+    // the fields of storage that is not whole.
+    Live(LocalId),
+    Used(LocalId),
+    Set(LocalId),
+    Waits(Waiting),
+    Part(LocalId),
+    // It leaves what this `&out` parameter points to set: a value that is owed, else an owner.
+    Filled(LocalId, Bool, Bool),
+    // It runs a guard that names a local already gone.
+    Gone(LocalId),
+    // A guard ends a value of this type, which the code it is around moved.
+    Reguards(TyId),
+    // A task that may never start takes a local that no guard of its ends.
+    Strands(LocalId),
+    // It leaves cleanup.
+    Cleanup(u32),
+}
+
+// What may enter a handler's clauses again.
+pub enum Entry: forget copy {
+    // The call or perform there.
+    Call,
+    Resumed,
+    Cancelled,
+    // The `finally` of the handler of this name, or a clause of its going on after a `resume`.
+    Finally(Name),
+    Clause(Name),
+}
+
+// What takes the path out, for a fault of an abort.
+pub enum Doer: forget copy {
+    None,
+    // The code's own `abort`.
+    Abort,
+    // The call or perform there.
+    Call,
+    // The body that a clause's `resume` runs on.
+    Resumed,
+    // The `finally` of the handler of this name, whose `with` at `.1` the act at `.2` may abort across.
+    Finally(Name, u32, u32),
+}
+
+pub struct Late: forget copy {
+    pub rule: Rule,
+    pub at: u32,
+    pub why: Why,
+}
+
+impl Eq for Entry = DeriveEq;
+impl Eq for Why = DeriveEq;
+impl Eq for Late = DeriveEq;
+impl Renumber for Entry = Same;
+impl Renumber for Late = DeriveRenumber;
+
+impl Renumber for Why {
+    fn renumber(&mut self, to: To) with Panic {
+        fields(self, to);
+        if let Why::Proof(n) = self { *n = to.at.proofs[usize::from(*n)] }
+    }
+}
+
+impl Late {
+    pub fn tell(self, cx: &Cx) with Alloc, Panic, Report {
+        self.told(cx, &cx.locals, Doer::None)
+    }
+
+    // The same of a unit with locals `ls`, for an abort by `by`.
+    pub fn told(self, cx: &Cx, ls: &[Local], by: Doer) with Alloc, Panic, Report {
+        if self.why is Why::Plain {
+            wrong(self.rule, self.at)
+        } else {
+            tells(self.rule, self.at, || self.words(cx, ls, by))
+        }
+    }
+
+    pub fn words(self, cx: &Cx, ls: &[Local], by: Doer) -> Told with Alloc, Panic {
+        let w = Words { cx, ls, late: self, by };
+        let t = w.told();
+        // What has no name, or is a field, no guard can consume.
+        if let Why::Live(l) = self.why {
+            let of = ls[usize::from(l.0)];
+            if of.part.is_none() && of.name != name::NONE {
+                t.bare.push(Bare { rule: self.rule, at: self.at, name: w.name(l) })
+            }
+        };
+        t
+    }
+
+    // What an abort finds owed that a guard would end: `x`, and `x: T`.
+    pub fn unguarded(self, cx: &Cx, ls: &[Local]) -> Option<(String, String)> with Alloc, Panic {
+        let w = Words { cx, ls, late: self, by: Doer::None };
+        match self.why {
+            Live(l) => Some((w.name(l), w.typed(l))),
+            Waits(w) => Some((waiting(cx, w), waiting(cx, w))),
+            _ => None,
+        }
+    }
+}
+
+struct Words {
+    cx: &Cx,
+    ls: &[Local],
+    late: Late,
+    by: Doer,
+}
+
+impl Words {
+    fn name(&self, l: LocalId) -> String with Alloc, Panic {
+        show::named(self.cx, self.ls[usize::from(l.0)])
+    }
+
+    // `x: T`.
+    fn typed(&self, l: LocalId) -> String with Alloc, Panic {
+        let t = self.ls[usize::from(l.0)].ty;
+        String::from_fmt(f"{self.name(l)}: {show::ty(self.cx, t)}")
+    }
+
+    fn doer(&self) -> String with Alloc, Panic {
+        match self.by {
+            None | Abort => String::from_str("`abort`"),
+            Resumed => String::from_str("the resumed continuation"),
+            Call => String::from_fmt(f"`{quote(Part::Edge, self.late.at)}`"),
+            Finally(h, _, _) => String::from_fmt(f"the `finally` of `{show::text(self.cx, h)}`"),
+        }
+    }
+
+    fn is_linear(&self) -> Bool {
+        self.late.rule is Rule::Linear | Rule::Edge
+    }
+
+    // `t`, noted where `l` is bound.
+    fn bound(&self, t: Told, l: LocalId, more: Str) -> Told with Alloc, Panic {
+        let at = self.ls[usize::from(l.0)].line;
+        if at == NOWHERE { t } else { t.note(at, f"`{self.name(l)}` is bound here{more}") }
+    }
+
+    fn told(&self) -> Told with Alloc, Panic {
+        let (cx, at) = (self.cx, self.late.at);
+        let linear = self.is_linear();
+        match self.late.why {
+            Plain => told(f"it breaks {self.late.rule.name()}"),
+            Says(n) => told(f"{show::text(cx, n)}"),
+            Proof(n) => say_fact::unproved(cx, &cx.proofs[usize::from(n)]),
+            Moved(l, from) => {
+                let x = self.name(l);
+                let t = told(f"use of moved value `{x}`");
+                t.note(from, f"`{x}` was moved here")
+            },
+            Reenters(l, by) => {
+                let who = match by {
+                    Call => String::from_fmt(f"`{quote(Part::Edge, at)}`"),
+                    Resumed => String::from_str("the resumed continuation"),
+                    Cancelled => String::from_str("the cancelled continuation's cleanup"),
+                    Finally(n) => String::from_fmt(f"the `finally` of `{show::text(cx, n)}`"),
+                    Clause(n) => String::from_fmt(f"a clause of `{show::text(cx, n)}`"),
+                };
+                told(
+                    f"{who} may re-enter a clause that reads `{self.name(l)}`, which `finally` has moved out",
+                )
+            },
+            Captured(l) => told(
+                f"`{self.name(l)}` is captured by reference and cannot be moved or consumed in the closure",
+            ),
+            Shared(l) => told(
+                f"`{self.name(l)}` is shared by the branches of `par`, which may not move or consume it",
+            ),
+            Fixed(l) => told(f"`{self.typed(l)}` is `fix`; it cannot be moved after construction"),
+            Repeats(l) => self.bound(
+                told(
+                    f"`{self.typed(l)}` is declared outside the loop and moved inside it: the next iteration would use it again",
+                ),
+                l,
+                ", outside the loop",
+            ),
+            Reowned(l) => self.bound(
+                told(
+                    f"`{self.typed(l)}` is owned again when the loop repeats: the next iteration overwrites or leaks it",
+                ),
+                l,
+                ", outside the loop",
+            ),
+            Halved(l) => self.bound(
+                told(f"`{self.typed(l)}` is consumed on only one of the paths that join here"),
+                l,
+                "",
+            ),
+            Guarded(t, d) => {
+                let d = show::text(cx, cx.prog.data(d).name);
+                told(
+                    f"cannot take `{show::ty(cx, t)}` apart outside `unsafe`: `{d}` holds a raw pointer and declares `drop`, whose glue alone destroys what its storage holds; consume it through its functions",
+                )
+            },
+            Left(l, end) => self.left(l).note(
+                end,
+                f"the scope of `{self.name(l)}` ends here",
+            ).until(end),
+            Kept(l) => self.kept(l),
+            Over(t, l, v, linear) => self.over(t, l, v, linear),
+            Rewrites(l) => told(
+                f"the `&out` argument overwrites `{self.name(l)}`, whose value needs destruction",
+            ),
+            Releases(l) => told(
+                f"the `&out` argument overwrites `{self.name(l)}`, which holds a region owner: pass a new `uninit` local",
+            ),
+            Dropped(t) if linear => told(f"linear value of type `{show::ty(cx, t)}` is discarded"),
+            Dropped(t) => told(f"value of type `{show::ty(cx, t)}` is discarded without `destroy`"),
+            Answers(t) => {
+                let (h, t) = (self.owner(), show::ty(cx, t));
+                if linear {
+                    told(
+                        f"the value of the `finally` of `{h}`, of linear type `{t}`, is never consumed",
+                    )
+                } else {
+                    told(
+                        f"the value of the `finally` of `{h}`, of type `{t}`, is dropped without `destroy`",
+                    )
+                }
+            },
+            Wild(t, of, f) => self.wild(t, of, f),
+            Abandons(w) => {
+                let kind = if linear { "linear" } else { "needs-drop" };
+                awaited(
+                    w,
+                    told(
+                        f"`{quote(Part::Edge, at)}` abandons pending {kind} value `{waiting(cx, w)}`",
+                    ),
+                )
+            },
+            Unset(_, part) if part != NOWHERE => told(
+                f"`{quote(Part::Bare, part)}` is read before it is initialised",
+            ),
+            Unset(l, _) => told(f"`{self.name(l)}` is read before it is initialised"),
+            Through(l) => told(
+                f"`{quote(Part::Target, at)}` writes through `{self.name(l)}`, which is not initialised",
+            ),
+            Inside => told(
+                f"`{quote(Part::Target, at)}` writes inside a field of uninitialised storage: initialise the field whole first",
+            ),
+            Each(t) => told(
+                f"`{quote(Part::Target, at)}` initialises one field per iteration of uninitialised storage: build the value as a reflected literal `{show::ty(cx, t)} {{ [f]: … }}`",
+            ),
+            Fills => told(
+                f"`{quote(Part::Target, at)}` initialises storage the closure captures; initialise it outside the closure",
+            ),
+            FillsOut(l) => told(
+                f"the `&out` argument initialises `{self.name(l)}`, storage the closure captures; initialise it outside the closure",
+            ),
+            Parted(l, out) => told(
+                f"`{if out { "*" } else { "" }}{self.name(l)}` is initialised differently on the paths that join here",
+            ),
+            Partly(l) => told(
+                f"`{self.name(l)}` ends partly initialised, holding fields that need destruction",
+            ),
+            Unfilled(l) => told(
+                f"`&out` parameter `{self.name(l)}` of `{self.owner()}` is not initialised on every path to its return",
+            ),
+            Live(l) => told(
+                f"{self.doer()} may abort, and {self.owed()} `{self.typed(l)}` is live and unguarded",
+            ),
+            Waits(w) => awaited(
+                w,
+                told(
+                    f"{self.doer()} may abort, and {self.owed()} `{waiting(cx, w)}` is live and unguarded",
+                ),
+            ),
+            Used(l) => told(
+                f"{self.doer()} may abort through a guard that uses `{self.typed(l)}`, which is not {self.how()} before the abort ends its scope",
+            ),
+            Set(l) => told(
+                f"{self.doer()} may abort through a guard that initialises `{self.typed(l)}`, which is not {self.how()} before the abort ends its scope",
+            ),
+            Part(l) => told(
+                f"{self.doer()} may abort while `{self.name(l)}` is partly initialised, holding fields that need destruction",
+            ),
+            Filled(l, owed, whole) => told(
+                f"{self.doer()} may abort while `*{self.name(l)}` is {if whole { "" } else { "partly " }}initialised, holding {if owed { "a value that needs destruction" } else { "a region owner" }}: the caller takes it as unset",
+            ),
+            Gone(l) => told(
+                f"{self.doer()} may abort through a guard that names `{self.name(l)}`, which is moved or consumed by then (by this code or by an inner guard on the same abort)",
+            ),
+            Reguards(t) => told(
+                f"a value consumed by this guard is moved by the guarded expression (type `{show::ty(cx, t)}`)",
+            ).late(),
+            Strands(l) => told(
+                f"`{self.typed(l)}` moves into a task that may be cancelled before it starts: consume it in a guard, `move({self.name(l)} on_abort {{ … }})`",
+            ),
+            Cleanup(within) => match self.by {
+                Finally(h, install, across) => {
+                    let h = show::text(cx, h);
+                    say_edge::cleans(&h).note(
+                        install,
+                        f"an abort may cross this `with` of `{h}`",
+                    ).note(across, "this may abort across it")
+                },
+                _ => told(
+                    f"an A edge escapes an `on_abort` block here: cleanup cannot unwind (handle the abort inside the block, or use a terminal capability)",
+                ).note(within, "in this `on_abort` block"),
+            },
+        }
+    }
+
+    // Local `l` is still owed where its scope ends.
+    fn left(&self, l: LocalId) -> Told with Alloc, Panic {
+        match self.late.rule {
+            Held => {
+                let x = self.name(l);
+                told(
+                    f"`held` parameter `{x}` is not made a task on every path: its literal may own moved captures, so `task({x})` takes it exactly once",
+                ).late()
+            },
+            Linear => told(f"linear value `{self.typed(l)}` is not consumed before its scope ends"),
+            _ => told(f"`{self.typed(l)}` reaches scope end without an explicit `destroy`"),
+        }
+    }
+
+    // The function, struct or handler the code is of.
+    fn owner(&self) -> String with Alloc, Panic {
+        show::text(self.cx, self.cx.here.unit)
+    }
+
+    fn kept(&self, l: LocalId) -> Told with Alloc, Panic {
+        let l = self.ls[usize::from(l.0)];
+        let f = String::from_fmt(
+            f"{show::text(self.cx, l.part ?? name::NONE)}: {show::ty(self.cx, l.ty)}",
+        );
+        if self.cx.here.self_ is Self_::Dropped(_) {
+            return told(
+                f"linear field `{f}` of `{self.owner()}` is not consumed by its destructor on every path",
+            )
+        };
+        told(
+            f"{if self.is_linear() { "linear" } else { "needs-drop" }} handler state `{f}` of `{self.owner()}` is not consumed by its `finally` on every path",
+        )
+    }
+
+    fn over(&self, t: TyId, l: Option<LocalId>, v: u32, linear: Bool) -> Told with Alloc, Panic {
+        // A field of `self` is a place, though a local stands for it.
+        let what = match l.filter(|l| self.cx.local_of(*l).part.is_none()) {
+            Some(l) => String::from_fmt(f"assigning over `{self.typed(l)}` drops it"),
+            None => String::from_fmt(
+                f"assigning over a place of type `{show::ty(self.cx, t)}` drops its old value",
+            ),
+        };
+        let old = String::from_fmt(
+            f"let old = replace(&mut {quote(Part::Target, self.late.at)}, {quote(Part::Whole, v)});",
+        );
+        if linear {
+            return told(f"{what} implicitly: take the old value out, `{old}`, and consume it")
+        };
+        told(f"{what} implicitly: take the old value out and destroy it, `{old} destroy old;`")
+    }
+
+    // `_` drops what `of` holds of type `t`, a struct its field `f`.
+    fn wild(&self, t: TyId, n: Name, f: Option<Name>) -> Told with Alloc, Panic {
+        let (t, of) = (show::ty(self.cx, t), show::text(self.cx, n));
+        let part = if self.cx.item(n) is Some(Item::Variant(_, _)) { "payload" } else { "field" };
+        if self.is_linear() {
+            return match f {
+                Some(f) => told(
+                    f"linear {part} `{show::text(self.cx, f)}` of type `{t}` in `{of}` is dropped here",
+                ),
+                None => told(f"linear {part} of type `{t}` in `{of}` is dropped here"),
+            }
+        };
+        let instead = if part == "field" {
+            "bind it to a name and `destroy` it"
+        } else {
+            "bind it to a name instead (`Some(x) =>`, or `other =>` for a whole arm), which a surface program destroys where the arm ends, or bind it and `destroy` it"
+        };
+        told(
+            f"wildcard `_` drops {part} of type `{t}`, which must be destroyed, and `_` destroys nothing: {instead}",
+        )
+    }
+
+    fn owed(&self) -> Str {
+        match self.late.rule {
+            Held => "`held` parameter",
+            Edge | Linear => "linear value",
+            _ => "needs-drop value",
+        }
+    }
+
+    fn how(&self) -> Str {
+        match self.late.rule {
+            Held => "made a task",
+            Edge | Linear => "consumed",
+            _ => "destroyed",
+        }
+    }
+}
+
+// `t`, noted where the operand `w` was evaluated.
+fn awaited(w: Waiting, t: Told) -> Told with Alloc {
+    if w.at == NOWHERE {
+        t
+    } else {
+        t.note(w.at, "evaluated here, and held until the enclosing expression takes it")
+    }
+}
+
+// `<argument 1 of f>: T`.
+fn waiting(cx: &Cx, w: Waiting) -> String with Alloc, Panic {
+    String::from_fmt(f"<{purpose(cx, w.what)}>: {show::ty(cx, w.ty)}")
+}
+
+// What a value that nothing names is there for.
+pub fn purpose(cx: &Cx, what: Awaited) -> String with Alloc, Panic {
+    match what {
+        Argument(i, f) => String::from_fmt(f"argument {i + 1} of {show::called(cx, f)}"),
+        Field(f, s) => String::from_fmt(
+            f"field {show::text(cx, f)} of a {show::text(cx, s)} literal",
+        ),
+        Stored(c) => String::from_fmt(f"the value new[{show::text(cx, c)}] allocates for"),
+        Result(h) => String::from_fmt(f"the result of the with of {show::text(cx, h)}"),
+        Element(i) => String::from_fmt(f"element {i} of an array literal"),
+        Crosses(h) => String::from_fmt(f"the exit value crossing the with of {show::text(cx, h)}"),
+    }
+}

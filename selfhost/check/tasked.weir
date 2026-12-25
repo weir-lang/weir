@@ -1,0 +1,118 @@
+// What the callback a task calls may do (docs/core.md R-Held clause 8, R-Envelope clause 4): its edges go
+// to the task's executor alone, so a closure supplied for a parameter that a task runs is judged where
+// it is supplied, against every executor of the tasks that run it.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use check::cx::{Cx};
+use check::report::{Quiet, Report, Rule};
+use check::row::{By, CodeId, Did, Follow, Passed, Taker, supplies_of};
+use check::say_held;
+use check::say_held::{Callback};
+
+// An executor, as the caller of the unit sees it.
+enum Runner: forget copy {
+    // The unit's own.
+    Inside,
+    // Its capability parameter `.0`, as its op's name has it.
+    Param(u32),
+}
+
+// A task of `by` runs callback parameter `of`.
+struct Run: forget copy {
+    of: u32,
+    by: Runner,
+}
+
+impl Eq for Runner = DeriveEq;
+impl Eq for Run = DeriveEq;
+
+struct Tasks {
+    of: Buf<Buf<Run>>,
+}
+
+// Judges every closure that a unit supplies to another whose tasks run it.
+pub fn tasked(cx: &Cx, f: &Follow) with Alloc, Panic, Report {
+    let t = Tasks { of: Buf::new() };
+    for _ in 0..f.units.len() { t.of.push(Buf::new()) };
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            let found = {
+                with Quiet;
+                judged(cx, f, &t, u)
+            };
+            for &r in &found {
+                if t.of[u].contains(&r) { continue };
+                t.of[u].push(r);
+                more = true
+            }
+        }
+    };
+    for u in 0..f.units.len() {
+        judged(cx, f, &t, u);
+    }
+}
+
+fn judged(cx: &Cx, f: &Follow, t: &Tasks, u: usize) -> Buf<Run> with Alloc, Panic, Report {
+    let out: Buf<Run> = Buf::new();
+    for &a in &f.written(u) {
+        match a.did {
+            Did::Task(c, b, op, _) => {
+                let by = f.executors(cx, u, b, op);
+                for &of in &called(f, u, c) {
+                    for &b in &by { out.push(Run { of, by: runner(b) }) }
+                }
+            },
+            Did::Passes(Taker::Fn(g, caps), i, is) => {
+                let v = f.unit_of(g) ?? continue;
+                for r in &t.of[v] {
+                    if r.of != i { continue };
+                    let by = match r.by {
+                        Inside => None,
+                        Param(j) => supplies_of(cx, caps).get(usize::from(j)).copied(),
+                    };
+                    match is {
+                        Param(of) => {
+                            let by = if let Some(b) = by { runner(b) } else { Runner::Inside };
+                            out.push(Run { of, by })
+                        },
+                        Literal(c) => {
+                            let execs: Buf<By> = Buf::new();
+                            if let Some(b) = by { execs.push(b) };
+                            let s = f.leaves(cx, u, c, &execs) ?? continue;
+                            let of = Callback(g, i);
+                            match by {
+                                Some(b) => tells(Rule::Held, s.line, || {
+                                    say_held::strays(cx, f, u, s, b, Some(of))
+                                }),
+                                None => tells(Rule::Held, a.line, || {
+                                    say_held::unnamed(cx, of, s.aborts)
+                                }),
+                            }
+                        },
+                    }
+                }
+            },
+            _ => (),
+        }
+    };
+    out
+}
+
+fn runner(b: By) -> Runner {
+    if let By::Param(i) = b { Runner::Param(i) } else { Runner::Inside }
+}
+
+// The callback parameters of unit `u` that closure `c` of it calls or hands on.
+fn called(f: &Follow, u: usize, c: CodeId) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    for a in &f.acts_of(u, c) {
+        match a.did {
+            Did::Callback(g) => out.push(g.0),
+            Did::Passes(_, _, Passed::Param(g)) => out.push(g),
+            _ => (),
+        }
+    };
+    out
+}

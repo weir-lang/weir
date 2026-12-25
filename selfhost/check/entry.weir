@@ -1,0 +1,116 @@
+// What std publishes of its functions, read off the lines of their `.iface` entries (elab::heads). A
+// caller is judged against these (docs/core.md R-Interface): a function with an entry has no body
+// here, and none of its code is followed.
+//
+// A line this does not read is one no rule judged here asks for; `Prog::lines` has them all.
+use std::buf::{Buf};
+use check::cx::{Cx};
+use check::decl::{CapParam, Fn, Param, Published, TParam, count};
+use check::entry_copy::{copied};
+use check::footprint::{Write};
+use check::gets;
+use check::puts;
+use check::slots;
+use check::types::{ParamId};
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+// The field of a write of elements: none a struct declares, so no fact is of it.
+pub const ELEMENTS: &[u8] = b"[..]";
+
+// Files what `lines` publish of `f`, whose signature is read.
+pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
+    let own = copied(cx, f, lines);
+    let lines: &[u8] = if let Some(t) = &own { &t[..] } else { lines };
+    let writes: Buf<Write> = Buf::new();
+    let aborts: Buf<(u32, Name)> = Buf::new();
+    let diverges = false;
+    let (enters, halts): (u64, u64) = (0, 0);
+    for l in lines.lines() {
+        if l == b"may diverge" {
+            diverges = true
+        } else if let Some(l) = l.strip_prefix(b"bound ") {
+            let (c, l) = l.split_once_str(b": ") ?? continue;
+            // One that names other ops too was written so.
+            if l.split_once_str(b" { panic: terminal }").is_none() { continue };
+            if let Some(i) = cap(cx, f.caps, c) { if i < 64 { halts |= 1 << i } }
+        } else if let Some(l) = l.strip_prefix(b"writes through ") {
+            footprint(cx, f.params, l, &mut writes)
+        } else if let Some(l) = l.strip_prefix(b"aborts: ") {
+            for a in l.split_str(b", ") { if let Some(a) = op(cx, f, a) { aborts.push(a) } }
+        } else if let Some(l) = l.strip_prefix(b"enters the backing of ") {
+            for p in l.split_str(b", ") {
+                if let Some(i) = param(cx, f.params, p) { if i < 64 { enters |= 1 << i } }
+            }
+        } else if let Some(l) = l.strip_prefix(b"stores ") {
+            slots::publish(cx, f, l)
+        } else if let Some(l) = l.strip_prefix(b"reads regions ") {
+            gets::publish(cx, f, l)
+        } else if let Some(l) = l.strip_prefix(b"writes regions ") {
+            puts::publish(cx, f, l)
+        } else if let Some(l) = l.strip_prefix(b"destroys values of ") {
+            for t in l.split_str(b", ") { destroys(cx, f.tparams, t) }
+        }
+    };
+    let aborts = put(&mut cx.prog.aborts, &aborts);
+    let lines = put(&mut cx.prog.texts, lines);
+    let entry = Some(count(cx.prog.published.len()));
+    cx.prog.published.push(Published { diverges, aborts, enters, halts, lines });
+    Fn { writes: put(&mut cx.prog.writes, &writes), entry, ..f }
+}
+
+// The writes of `p: {a.b, c, …}`, or of `p: everything`.
+fn footprint(cx: &mut Cx, ps: Span<Param>, l: &[u8], out: &mut Buf<Write>) with Alloc, Panic {
+    let (p, what) = l.split_once_str(b": ") ?? return;
+    let of = param(cx, ps, p) ?? return;
+    let (what, shape) = if let Some(w) = what.strip_suffix(b" and its shape") {
+        (w, true)
+    } else {
+        (what, false)
+    };
+    let Some(paths) = what.strip_prefix(b"{") else {
+        return out.push(Write { param: of, field: None, whole: true, shape })
+    };
+    for path in (paths.strip_suffix(b"}") ?? paths).split_str(b", ") {
+        let (first, whole) = if path.starts_with(b"[") {
+            (ELEMENTS, false)
+        } else if let Some((f, _)) = path.split_once(b'.') {
+            (f, false)
+        } else {
+            (path, true)
+        };
+        // The element at `i`, where it is `[i]`.
+        let one = path.strip_prefix(b"[") ?? b"";
+        let at = param(cx, ps, one.strip_suffix(b"]") ?? b"");
+        out.push(Write { param: of, field: Some(cx.names.of(first)), whole, shape, at })
+    }
+}
+
+// The place of the parameter published as `n`: a receiver is `self` there.
+pub fn param(cx: &Cx, ps: Span<Param>, n: &[u8]) -> Option<u32> with Panic {
+    let n = if n == b"self" { b"__self" } else { n };
+    let i = rows(&cx.prog.params, ps).iter().position(|p| cx.names.text(p.name) == n)?;
+    Some(count(i))
+}
+
+// The place of the capability parameter called `n`.
+pub fn cap(cx: &Cx, caps: Span<CapParam>, n: &[u8]) -> Option<u32> with Panic {
+    Some(count(rows(&cx.prog.caps, caps).iter().position(|p| cx.names.text(p.name) == n)?))
+}
+
+// Op `c.o` of a capability parameter of `f`.
+fn op(cx: &mut Cx, f: Fn, a: &[u8]) -> Option<(u32, Name)> with Alloc, Panic {
+    let (c, o) = a.split_once(b'.')?;
+    Some((cap(cx, f.caps, c)?, cx.names.of(o)))
+}
+
+// Notes that the code ends a value of its type parameter `t` (R-TypeBound clause 9).
+fn destroys(cx: &mut Cx, ps: Span<TParam>, t: &[u8]) with Alloc, Panic {
+    let mine: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(ps, &mut mine);
+    for &p in &mine {
+        if cx.names.text(cx.prog.tparam(p).name) == t {
+            cx.ended.insert(p);
+        }
+    }
+}

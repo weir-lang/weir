@@ -1,0 +1,235 @@
+// What a message says of a task on another thread: what it may not capture, and the code beside it that
+// writes what it reads or reads what it writes (docs/core.md R-Spawn).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{String, joined};
+use check::cx::{Cx, LocalId};
+use check::decl::{FnId, HandlerId};
+use check::path::{SELF};
+use check::report::{Told, told};
+use check::row::{By, Follow};
+use check::say_cap;
+use check::say_cap::{cap, key};
+use check::say_token;
+use check::show;
+use check::types::{Region, TyId};
+use check::unnamed::{Storage};
+use elab::name::{Name};
+
+// Why code that another thread may run is to stay on this one.
+pub enum Fail: forget copy {
+    // It captures a value of this type, a local's where it is known whose.
+    Value(Option<LocalId>, TyId),
+    // It captures a borrow, a local, of storage that is another.
+    Borrows(LocalId, LocalId),
+    // It captures the closure that this callback parameter is, or is that itself.
+    Callback(u32),
+    Is(u32),
+    // It enters a clause of this, or runs it as an owner's backing.
+    Token(By),
+    Back(By),
+    // It reaches the state of this, by that local.
+    State(Option<LocalId>, By),
+    // It names the struct that drop glue ends.
+    Glued,
+    // It writes these, among `check::moves::Moves::wrote`.
+    Writes,
+    // It may write through a borrow, and may run on several threads at once.
+    Through,
+    // It captures this, which holds an `&mut`; whether it may run on several threads at once.
+    Exclusive(LocalId, Bool),
+    // It is this local's, whose literal is not known.
+    Unseen(LocalId),
+}
+
+impl Eq for Fail = DeriveEq;
+impl Eq for Doing = DeriveEq;
+impl Eq for Taker = DeriveEq;
+
+// Code of unit `u` that an executor may start elsewhere fails by `why`; `wrote` is what it writes.
+pub fn child(cx: &mut Cx, f: &Follow, u: usize, why: Fail, wrote: &[LocalId]) -> Told with
+    Alloc,
+    Panic,
+{
+    let start = "the child may start on another thread, and it";
+    match why {
+        Value(None, t) => told(f"{start} captures non-portable `{show::ty(cx, t)}`"),
+        Value(Some(l), _) => {
+            told(f"{start} captures non-portable `{say_cap::typed(cx, u, l)}`")
+        },
+        Borrows(l, x) => told(
+            f"{start} captures `{say_cap::local(cx, u, l)}`, which borrows non-portable `{say_cap::typed(cx, u, x)}`",
+        ),
+        Is(g) => told(
+            f"the child may start on another thread, and callback `{say_cap::param(cx, f, u, g)}`'s captures are unknown here",
+        ),
+        Callback(g) => told(
+            f"{start} captures callback `{say_cap::param(cx, f, u, g)}`, whose captures are unknown here",
+        ),
+        Token(b) => told(
+            f"{start} captures `{cap(cx, f, u, b)}`, a non-portable `{effect(cx, f, u, b)}` token ({say_token::why(cx, f, u, b, false)})",
+        ),
+        Back(b) => told(
+            f"{start} runs the backing `{cap(cx, f, u, b)}` of an owner it uses, a non-portable `{effect(cx, f, u, b)}` token ({say_token::why(cx, f, u, b, false)})",
+        ),
+        State(l, b) => {
+            let by = match l {
+                Some(l) => String::from_fmt(
+                    f"captures `{say_cap::local(cx, u, l)}`, which borrows",
+                ),
+                None => String::from_str("reaches"),
+            };
+            told(f"{start} {by} the non-portable state of `{cap(cx, f, u, b)}`")
+        },
+        Glued => told(
+            f"{start} reads `self`, which drop glue holds and may write meanwhile: a data race",
+        ),
+        Writes => writes(cx, u, wrote),
+        Through => {
+            let Some(&l) = wrote.first() else { return writes(cx, u, wrote) };
+            let t = say_cap::local_ty(cx, u, l) ?? return writes(cx, u, wrote);
+            if cx.ty(t) is Ty::Borrow(Mutability::Mut, _) { return repeated(cx, u, l) };
+            // What an owner's storage is reached by brings the owner.
+            let all = Buf::from_slice(wrote);
+            let rs: Buf<Region> = Buf::new();
+            cx.types.regions(t, &mut rs);
+            if let Some((ls, _)) = say_cap::binds(cx, u) {
+                for x in ls, i in 0u32.. {
+                    if x.region.is_some_and(|r| rs.contains(&r)) { all.push(LocalId(i)) }
+                }
+            };
+            writes(cx, u, &all)
+        },
+        Exclusive(l, again) => if again { repeated(cx, u, l) } else { exclusive(cx, u, l) },
+        Unseen(l) => told(
+            f"the child may start on another thread, and callback `{say_cap::local(cx, u, l)}`'s captures are unknown here",
+        ),
+    }
+}
+
+// The same of a callback that captures `l`, by which each of its runs may write what the others do.
+fn repeated(cx: &Cx, u: usize, l: LocalId) -> Told with Alloc, Panic {
+    told(
+        f"a `portable` callback may run on several threads at once, and it captures `{say_cap::typed(cx, u, l)}`, an exclusive borrow it may write through: a data race",
+    )
+}
+
+// The effect of `b`, without its arguments.
+fn effect(cx: &Cx, f: &Follow, u: usize, b: By) -> String with Alloc, Panic {
+    match f.effect_of(cx, u, b) {
+        Some(e) => show::effect(cx, e),
+        None => key(cx, f, u, b),
+    }
+}
+
+// A task holds local `l`, by which it may write what the code around it has too.
+pub fn exclusive(cx: &Cx, u: usize, l: LocalId) -> Told with Alloc, Panic {
+    told(
+        f"the child may start on another thread, and it captures `{say_cap::typed(cx, u, l)}`, an exclusive borrow it may write through: a data race",
+    )
+}
+
+// A task writes the locals `ls` of unit `u`, which it captured.
+pub fn writes(cx: &Cx, u: usize, ls: &[LocalId]) -> Told with Alloc, Panic {
+    let all: Buf<String> = Buf::new();
+    for &l in ls {
+        let s = String::from_fmt(
+            f"`{if l == SELF { String::from_str("self") } else { say_cap::local(cx, u, l) }}`",
+        );
+        if !all.contains(&s) { all.push(s) }
+    };
+    all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    told(
+        f"the child may start on another thread, and it writes captured {joined(&all, ", ")}, which the parent and its siblings share: a data race",
+    ).late()
+}
+
+// How code beside a task touches storage.
+pub enum Doing: forget copy {
+    None,
+    // It names a local, or writes through it.
+    Names(LocalId),
+    Via(LocalId),
+    // By a clause of the capability of this name.
+    Clause(Name),
+    // It writes storage of a region, or allocates there.
+    Stores(Region),
+    Fills(Region),
+    // Glue writes through what the value it ends borrows.
+    Ends,
+    // It hands `.0`, which writes storage `.1` of its signature, that of `.2` as something else.
+    Gives(Taker, Storage, Storage),
+    // The same of code that nothing here names.
+    Hands,
+}
+
+// What a use hands its operands.
+pub enum Taker: forget copy {
+    Fn(FnId),
+    // Whichever clause runs this op.
+    Op(Name),
+    Handler(HandlerId),
+}
+
+// What the code does to what task `on` touches; it only reads it unless it `writes`.
+pub fn race(cx: &Cx, by: Doing, writes: Bool) -> Told with Alloc, Panic {
+    let child = "a cross-thread child";
+    match by {
+        Names(l) | Via(l) if !writes => told(
+            f"this uses `{named(cx, l)}`, which a cross-thread task writes until its `with` ends: a data race",
+        ),
+        Names(SELF) | Via(SELF) => told(f"this writes `self`, which {child} captures"),
+        Names(l) | Via(l) => told(f"this writes, via `{named(cx, l)}`, what {child} captures"),
+        Clause(c) => told(f"this writes, via `{show::text(cx, c)}`, what {child} captures"),
+        Stores(r) => told(
+            f"this writes storage of region `{show::region(cx, r)}`, which {child} reaches through a handle it captures",
+        ),
+        Fills(r) => told(
+            f"this writes the allocator of region `{show::region(cx, r)}`, which {child} reaches through a handle it captures",
+        ),
+        Ends => told(
+            f"this runs drop glue that writes, through the `&mut`s the destroyed value holds, what {child} captures",
+        ),
+        Gives(_, _, _) | Hands | None => told(f"this writes what {child} captures"),
+    }
+}
+
+// The code writes what the handler of capability `c` reads beside it, installed at `at`.
+pub fn shared(cx: &Cx, c: Name, at: u32) -> Told with Alloc, Panic {
+    let t = told(
+        f"this writes what the fields of `{show::text(cx, c)}` borrow, which its clauses or `finally` read on another strand until its `with` ends: a data race (share it through `Atomic` or `Mutex`)",
+    );
+    t.note(at, "read here while the `with` body runs")
+}
+
+fn named(cx: &Cx, l: LocalId) -> String with Alloc, Panic {
+    if l == SELF { String::from_str("self") } else { show::local(cx, l) }
+}
+
+// Code is handed storage that it writes as something else too, as `by` says.
+pub fn clash(cx: &Cx, by: Doing) -> Told with Alloc, Panic {
+    let Gives(to, own, here) = by else {
+        return told(
+            "this hands on a writer of region storage that something else it hands on reaches: the code receiving them may share it with a cross-thread child while writing it",
+        )
+    };
+    let what = match own {
+        Storage::Of(r) => String::from_fmt(f"the storage of its region `{show::region(cx, r)}`"),
+        Past(t) => String::from_fmt(f"the storage behind its `{show::ty(cx, t)}`'s values"),
+    };
+    let here = match here {
+        Storage::Of(r) => show::region(cx, r),
+        Past(t) => String::from_fmt(f"type {show::ty(cx, t)}"),
+    };
+    let hands = String::from_fmt(
+        f"and an argument hands it region `{here}` at a position whose type does not name that storage",
+    );
+    let (name, kind) = match to {
+        Taker::Fn(g) => (cx.prog.fun(g).name, "callee"),
+        Op(n) => (n, "callee"),
+        Handler(h) => (cx.prog.handler(h).name, "handler"),
+    };
+    told(
+        f"`{show::text(cx, name)}` writes {what}, {hands}: the {kind} sees them as distinct, and may share one with a cross-thread child while writing the other",
+    )
+}

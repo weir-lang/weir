@@ -1,0 +1,781 @@
+// What code that writes region storage is handed of it by a parameter whose type does not name it: the
+// code takes that for other storage, and may share it with a task while it writes (docs/core.md R-Spawn
+// clauses 15, 24 and 25).
+//
+// A parameter's type is read by its positions, the outermost parts of it that do not name the storage
+// written. What a position names is what it is at the use; what it hides, behind a borrow or a closure, is
+// what the argument reaches there.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use ast::{Mutability};
+use check::cx::{Cx, LocalId, Self_, Source};
+use check::decl::{CapParam, Handler, Held, Op, Param};
+use check::holds::{may_be};
+use check::kind::{MOST, parts};
+use check::nodes::{Node, Nodes, Origin};
+use check::origin;
+use check::origin::{Act, Callee, InstId, Loan, NONE, ValId};
+use check::path::{SELF};
+use check::types::{CapTy, ERROR, Inst, NO_BOUND, Region, Ty, TyId};
+use table::{List, rows};
+
+pub enum Storage: forget copy {
+    Of(Region),
+    // What the values of a type parameter that is not `copy` are handles into.
+    Past(TyId),
+}
+
+impl Eq for Storage = DeriveEq;
+
+// Which of the storage that a type leads to is asked for.
+pub enum See: forget copy {
+    // What code given a value of it may write, those that its callbacks are given included.
+    Writes,
+    // What a value of it reaches.
+    Reaches,
+    // What it shows to the code given one, an owner's region included.
+    Shows,
+}
+
+impl Eq for See = DeriveEq;
+impl Hash for See = DeriveHash;
+
+// What a position hides of what its argument reaches.
+enum Hides: forget copy {
+    Nothing,
+    // A value of a type parameter of the code here, whose own storage the callers of that judge.
+    Regions,
+    All,
+}
+
+// A position of what code is handed, and what is behind it at the use.
+struct Handed {
+    ty: TyId,
+    // Whether the code runs it on its own thread alone: a callback that is not `portable`.
+    quiet: Bool,
+    behind: Buf<Storage>,
+}
+
+// What code given values of the types `ts` may write, by their handles.
+pub fn writable(cx: &mut Cx, ts: &[TyId]) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    for &t in ts { storage(cx, t, See::Writes, &mut out) };
+    out
+}
+
+// The storage that a value of type `t` reaches, and what the code it holds is given.
+pub fn named(cx: &mut Cx, t: TyId) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    storage(cx, t, See::Reaches, &mut out);
+    storage(cx, t, See::Writes, &mut out);
+    out
+}
+
+// The storage that `v` reaches, by its type and by what it borrows.
+pub fn led_to(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<Storage> with Alloc, Panic {
+    let out = reached(cx, s, Node::Val(v), None);
+    let t = cx.here.trace.val(v).0;
+    storage(cx, t, See::Reaches, &mut out);
+    out
+}
+
+// The storage that the borrows `v` holds may point into.
+pub fn lent_from(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<Storage> with Alloc, Panic {
+    let t = cx.here.trace.val(v).0;
+    let to = pointees(cx, t);
+    reached(cx, s, Node::Val(v), to)
+}
+
+// What `w`, of a signature, is at the use of it by `i`.
+pub fn here(cx: &mut Cx, w: Storage, i: &Inst) -> Buf<Storage> with Alloc, Panic {
+    at(cx, w, i, See::Writes)
+}
+
+fn at(cx: &mut Cx, w: Storage, i: &Inst, see: See) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    match w {
+        Storage::Of(r) => out.push(Storage::Of(i.region(r))),
+        Past(t) => {
+            let t = cx.types.at(t, i);
+            storage(cx, t, see, &mut out)
+        },
+    };
+    out
+}
+
+// The storage of `writes` that a use of code hands it unnamed, and what it is here: of the parameters
+// `ps` given `args`, and the capabilities `caps` given `given`, at `i`.
+pub fn handed(
+    cx: &mut Cx,
+    s: &Nodes,
+    writes: &[Storage],
+    ps: &[Param],
+    args: &[ValId],
+    caps: (&[CapParam], &[InstId]),
+    i: &Inst,
+) -> Option<(Storage, Storage)> with Alloc, Panic {
+    if writes.is_empty() { return None };
+    let all: Buf<Handed> = Buf::new();
+    for p in ps, &v in args { all.push(argument(cx, s, *p, v, i)) };
+    given(cx, s, caps, &mut all);
+    for &w in writes {
+        let is = here(cx, w, i);
+        if let Some(x) = meets(cx, w, &is, &all, i) { return Some((w, x)) }
+    };
+    None
+}
+
+// The same of a `with` of `h`, whose code writes `writes`, each with what it is here: its positions are
+// its fields, given `args`, what `given` hands it, and the parameters of its ops, by their types alone
+// (clause 25).
+pub fn installed(
+    cx: &mut Cx,
+    s: &Nodes,
+    h: Handler,
+    writes: &[(Storage, Buf<Storage>)],
+    args: &[ValId],
+    given_: &[InstId],
+    i: &Inst,
+) -> Option<(Storage, Storage)> with Alloc, Panic {
+    if writes.is_empty() { return None };
+    let ps = Buf::from_slice(rows(&cx.prog.params, h.fields));
+    let caps = Buf::from_slice(rows(&cx.prog.caps, h.caps));
+    let all: Buf<Handed> = Buf::new();
+    let held: Buf<Storage> = Buf::new();
+    for p in &ps, &v in args {
+        all.push(argument(cx, s, *p, v, i));
+        storage(cx, p.ty, See::Reaches, &mut held)
+    };
+    let fields = all.len();
+    given(cx, s, (&caps[..], given_), &mut all);
+    for &ty in &taken(cx, h) { all.push(Handed { ty, quiet: false, behind: Buf::new() }) };
+    for (w, is) in writes {
+        // What a field names its code reaches by `self`, and one given no capability starts no task.
+        let from = if caps.is_empty() && held.contains(w) { fields } else { 0 };
+        if let Some(x) = meets(cx, *w, is, &all[from..], i) { return Some((*w, x)) }
+    };
+    None
+}
+
+// The types of the parameters of the ops that `h` has clauses for.
+fn taken(cx: &mut Cx, h: Handler) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    let e = h.effect ?? return out;
+    let i = cx.prog.inst(&cx.types, cx.prog.effect(e.effect).tparams, e.args);
+    for k in 0..h.clauses.count() {
+        let c = rows(&cx.prog.clauses, h.clauses)[k];
+        let o = cx.prog.op(e.effect, c.op) ?? continue;
+        for j in 0..o.params.count() {
+            let t = rows(&cx.prog.params, o.params)[j].ty;
+            out.push(cx.types.at(t, &i))
+        }
+    };
+    out
+}
+
+// Whether an instance of `h` reaches storage behind one of its type parameters by itself, at `i`: by a
+// field, or by what a capability it is given may hand its clauses.
+pub fn reaches_params(cx: &mut Cx, h: Handler, i: &Inst) -> Bool with Alloc, Panic {
+    let held: Buf<TyId> = Buf::new();
+    for p in rows(&cx.prog.params, h.fields) { held.push(p.ty) };
+    for k in 0..h.caps.count() {
+        let c = rows(&cx.prog.caps, h.caps)[k].ty ?? continue;
+        held.extend_from_slice(&offers(cx, c, false))
+    };
+    let named: Buf<TyId> = Buf::new();
+    for &t in &held { parameters(cx, t, &mut named) };
+    for &p in &named {
+        let t = cx.types.at(p, i);
+        if !writable(cx, &[t]).is_empty() { return true }
+    };
+    false
+}
+
+// Whether a field of `h`, or a capability that it is given, fixes its region `r` where it is installed.
+pub fn fixes(cx: &mut Cx, h: Handler, r: Region) -> Bool with Alloc, Panic {
+    let rs: Buf<Region> = Buf::new();
+    for p in rows(&cx.prog.params, h.fields) { cx.types.regions(p.ty, &mut rs) };
+    for c in rows(&cx.prog.caps, h.caps) {
+        let c = c.ty ?? continue;
+        if let Some(s) = c.region { rs.push(s) };
+        for &t in cx.types.tys(c.args) { cx.types.regions(t, &mut rs) }
+    };
+    r is Region::Of(_) | Region::Ambient && rs.contains(&r)
+}
+
+// The storage that the values which capability `c` may hand the code it is given reach.
+pub fn hands(cx: &mut Cx, c: CapTy) -> Buf<Storage> with Alloc, Panic {
+    // Its bound says nothing of them.
+    let c = CapTy { bound: NO_BOUND, ..c };
+    let l = cx.holds.hands.get(c) ?? {
+        let found: Buf<Storage> = Buf::new();
+        for &t in &offers(cx, c, false) { storage(cx, t, See::Reaches, &mut found) };
+        cx.holds.hands.keeps(c, &found)
+    };
+    Buf::from_slice(cx.holds.hands.rows(l))
+}
+
+fn argument(cx: &mut Cx, s: &Nodes, p: Param, v: ValId, i: &Inst) -> Handed with Alloc, Panic {
+    let quiet = if let Ty::Fn(f) = cx.ty(p.ty) {
+        p.held is Held::No && !cx.types.fn_of(f).portable
+    } else {
+        false
+    };
+    let to = cx.types.at(p.ty, i);
+    let to = pointees(cx, to);
+    let behind = if v == NONE || quiet { Buf::new() } else { reached(cx, s, Node::Val(v), to) };
+    Handed { ty: p.ty, quiet, behind }
+}
+
+// Adds what the instances `given` for `caps` may hand out by their ops, of what their state reaches.
+fn given(cx: &mut Cx, s: &Nodes, caps: (&[CapParam], &[InstId]), out: &mut Buf<Handed>) with
+    Alloc,
+    Panic,
+{
+    for c in caps.0, &d in caps.1 {
+        if !(cx.here.trace.insts[usize::from(d.0)].from is Source::Installed(_)) { continue };
+        let behind = reached(cx, s, Node::Inst(d), None);
+        for r in 0..cx.here.trace.rows.len() {
+            let Act::Installs(i, vs) = cx.here.trace.rows[r].act else { continue };
+            if i != d { continue };
+            for k in 0..vs.count() {
+                let v = rows(&cx.here.trace.lists, vs)[k];
+                for &w in &sources(cx, v) { lender(cx, w, None, &mut behind) }
+            }
+        };
+        if opens(cx, s, d) {
+            for l in &cx.locals {
+                let Some(r) = l.region else { continue };
+                if !(cx.ty(l.ty) is Ty::Borrow(_, _)) { adds(&mut behind, Storage::Of(r)) }
+            }
+        };
+        if behind.is_empty() { continue };
+        for &ty in &offers(cx, c.ty ?? continue, true) {
+            out.push(Handed { ty, quiet: false, behind: behind.clone() })
+        }
+    }
+}
+
+// The parts of `c`'s ops by which its clauses hand on what they hold: a result, what they may store
+// through what they are lent, and what they pass the code they are given. A parameter typed by a type
+// parameter is one where `opaque` alone: what is stored behind such a value, its type names already.
+fn offers(cx: &mut Cx, c: CapTy, opaque: Bool) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    let ops: Buf<Op> = Buf::new();
+    for &e in rows(&cx.prog.effect_ids, cx.prog.effect(c.effect).includes) {
+        ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(e).ops))
+    };
+    let i = cx.prog.inst(&cx.types, cx.prog.effect(c.effect).tparams, c.args);
+    if let Some(r) = c.region { i.ambient = r };
+    for o in &ops {
+        out.push(cx.types.at(o.ret, &i));
+        for k in 0..o.params.count() {
+            let t = cx.types.at(rows(&cx.prog.params, o.params)[k].ty, &i);
+            if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) {
+                out.push(u)
+            } else {
+                if (opaque || !(cx.ty(t) is Ty::Param(_))) && cx.has_mut(t) { out.push(t) }
+            };
+            passed(cx, t, &mut out)
+        }
+    };
+    out
+}
+
+// Adds what a clause may give the code that a value of type `t` holds.
+fn passed(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    match cx.ty(t) {
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+            let ps = cx.types.fn_of(f).params;
+            out.extend_from_slice(cx.types.tys(ps))
+        },
+        Ty::Borrow(_, u) | Ty::Boxed(_, u) | Ty::Ref(_, u) | Ty::Ptr(_, u) | Ty::Slice(u) => {
+            passed(cx, u, out)
+        },
+        Ty::Gen(_, u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Array(_, u) => passed(cx, u, out),
+        // Its code is under no instance here, so all of it may be given.
+        Ty::Named(_, _, _) => {
+            if any(cx, t, |u| u is Ty::Fn(_) | Ty::Dyn(_, _, _, _)) { out.push(t) }
+        },
+        _ => (),
+    }
+}
+
+// The storage `is`, which the code knows as `w`, that a position of `all` hands without naming it.
+fn meets(
+    cx: &mut Cx,
+    w: Storage,
+    is: &Buf<Storage>,
+    all: &[Handed],
+    i: &Inst,
+) -> Option<Storage> with Alloc, Panic {
+    if is.is_empty() { return None };
+    for h in all {
+        let found: Buf<Position> = Buf::new();
+        positions(cx, h.ty, w, &mut found, &mut Buf::new());
+        let hidden = Hides::Nothing;
+        for p in &found {
+            for &x in &p.names {
+                for &y in &at(cx, x, i, See::Reaches) { if is.contains(&y) { return Some(y) } }
+            };
+            if h.quiet { continue };
+            match hides(cx, p.ty, i) {
+                Nothing => (),
+                Regions => if hidden is Hides::Nothing { hidden = Hides::Regions },
+                All => hidden = Hides::All,
+            }
+        };
+        for &x in &h.behind {
+            let counts = match hidden {
+                Nothing => false,
+                Regions => x is Storage::Of(_),
+                All => true,
+            };
+            if counts && is.contains(&x) { return Some(x) }
+        }
+    };
+    None
+}
+
+// An outermost part of a type that does not name the storage asked of, and what it names.
+struct Position {
+    ty: TyId,
+    names: Buf<Storage>,
+}
+
+// A callback is one whole: it hands what its signature names, but for `w`.
+fn positions(cx: &mut Cx, t: TyId, w: Storage, out: &mut Buf<Position>, seen: &mut Buf<TyId>) with
+    Alloc,
+    Panic,
+{
+    if seen.contains(&t) || MOST < seen.len() { return };
+    seen.push(t);
+    let names: Buf<Storage> = Buf::new();
+    storage(cx, t, See::Shows, &mut names);
+    if !names.contains(&w) { return out.push(Position { ty: t, names }) };
+    match cx.ty(t) {
+        Ty::Fn(_) => {
+            names.retain(|x| *x != w);
+            out.push(Position { ty: t, names })
+        },
+        Ty::Ref(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) | Ty::Ptr(_, u) | Ty::Boxed(_, u) => {
+            positions(cx, u, w, out, seen)
+        },
+        Ty::Slice(u) | Ty::Borrow(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => {
+            positions(cx, u, w, out, seen)
+        },
+        Ty::Named(d, home, args) => {
+            let held: Buf<TyId> = Buf::new();
+            parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
+            for &u in &held { positions(cx, u, w, out, seen) }
+        },
+        _ => (),
+    }
+}
+
+// What a position of type `t` holds that its type does not show, itself or by what its type parameters
+// are at the use.
+fn hides(cx: &mut Cx, t: TyId, i: &Inst) -> Hides with Alloc, Panic {
+    if lends(cx, t) { return Hides::All };
+    let out = Hides::Nothing;
+    let named: Buf<TyId> = Buf::new();
+    parameters(cx, t, &mut named);
+    for &p in &named {
+        let u = cx.types.at(p, i);
+        if lends(cx, u) { return Hides::All };
+        let theirs: Buf<TyId> = Buf::new();
+        parameters(cx, u, &mut theirs);
+        for &q in &theirs {
+            if let Ty::Param(q) = cx.ty(q) { if !cx.prog.tparam(q).owned { out = Hides::Regions } }
+        }
+    };
+    out
+}
+
+// Adds the type parameters that `t` names.
+fn parameters(cx: &Cx, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    if !cx.types.has_params(t) || out.contains(&t) { return };
+    if cx.ty(t) is Ty::Param(_) { return out.push(t) };
+    let held: Buf<TyId> = Buf::new();
+    cx.types.inside(t, &mut held);
+    for &u in &held { parameters(cx, u, out) }
+}
+
+// Whether a value of type `t` holds a borrow, or code, that its type shows.
+fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    any(cx, t, |u| {
+        u is Ty::Borrow(_, _) | Ty::Fn(_) | Ty::Dyn(_, _, true, _) | Ty::Slots(_, _) | Ty::NewSlots
+    })
+}
+
+// Whether one of the types that a value of type `t` is made of, behind its handles too, is `is`.
+fn any(cx: &mut Cx, t: TyId, is: fn(Ty) -> Bool) -> Bool with Alloc, Panic {
+    let (left, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < seen.len() || seen.contains(&t) { continue };
+        seen.push(t);
+        if is(cx.ty(t)) { return true };
+        inner(cx, t, &mut left)
+    };
+    false
+}
+
+// Adds the types that one of type `t` is made of, and what its handles point to; none behind a borrow.
+fn inner(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    match cx.ty(t) {
+        Ty::Boxed(_, u) | Ty::Ref(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+            out.push(u)
+        },
+        Ty::Slice(u) | Ty::Mutex(u) | Ty::Array(_, u) => out.push(u),
+        Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, out),
+        _ => (),
+    }
+}
+
+// Adds the storage that a value of type `t` leads to, as `see` asks. What a callback's signature binds
+// itself is none.
+fn storage(cx: &mut Cx, t: TyId, see: See, out: &mut Buf<Storage>) with Alloc, Panic {
+    let l = cx.holds.stored.get((t, see)) ?? {
+        let found = storage_in(cx, t, see);
+        cx.holds.stored.keeps((t, see), &found)
+    };
+    for &s in cx.holds.stored.rows(l) { adds(out, s) }
+}
+
+fn storage_in(cx: &mut Cx, t: TyId, see: See) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    let (left, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < seen.len() || seen.contains(&t) { continue };
+        seen.push(t);
+        match cx.ty(t) {
+            Ty::Param(_) => if !cx.is_copy(t) { adds(&mut out, Storage::Past(t)) },
+            Ty::Ref(r, _) | Ty::Gen(r, _) | Ty::Rc(_, r, _) => adds(&mut out, Storage::Of(r)),
+            Ty::Ptr(r, _) | Ty::Mem(r) => if see != See::Writes { adds(&mut out, Storage::Of(r)) },
+            Ty::Owner(_, Some(r), _) => if see == See::Shows { adds(&mut out, Storage::Of(r)) },
+            Ty::Borrow(_, u) => left.push(u),
+            Ty::Fn(f) => if see != See::Reaches {
+                let f = cx.types.fn_of(f);
+                left.extend_from_slice(cx.types.tys(f.params));
+                left.push(f.ret)
+            },
+            _ => (),
+        };
+        inner(cx, t, &mut left)
+    };
+    out
+}
+
+fn adds(out: &mut Buf<Storage>, s: Storage) with Alloc {
+    if s is Storage::Of(Region::Bound(_, _)) || out.contains(&s) { return };
+    out.push(s)
+}
+
+// What the borrows in a value of type `t` point to, behind its handles too; `None` where one may point
+// to anything.
+fn pointees(cx: &mut Cx, t: TyId) -> Option<List<TyId>> with Alloc, Panic {
+    if let Some(&l) = cx.holds.pointed.get(&t) { return l };
+    let l = pointees_in(cx, t).map(|us| cx.types.list(&us));
+    cx.holds.pointed.insert(t, l);
+    l
+}
+
+fn pointees_in(cx: &mut Cx, t: TyId) -> Option<Buf<TyId>> with Alloc, Panic {
+    let (left, seen, out): (Buf<TyId>, Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < seen.len() || seen.contains(&t) { continue };
+        seen.push(t);
+        match cx.ty(t) {
+            Ty::Fn(_) | Ty::Dyn(_, _, _, _) | Ty::Slots(_, _) | Ty::NewSlots | Ty::Error => {
+                return None
+            },
+            Ty::Param(p) => if !cx.prog.tparam(p).owned { return None },
+            Ty::Borrow(_, u) => {
+                if cx.ty(u) is Ty::Slice(_) { return None };
+                out.push(u);
+                // A cell may hold a place of its value's type.
+                if let Ty::Atomic(e) = cx.ty(u) { out.push(e) };
+                left.push(u)
+            },
+            _ => (),
+        };
+        inner(cx, t, &mut left)
+    };
+    Some(out)
+}
+
+// Whether an allocation of type `t` may hold, in place, one of the types `to`.
+fn holds(cx: &mut Cx, t: TyId, to: &Buf<TyId>) -> Bool with Alloc, Panic {
+    let (left, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < seen.len() || seen.contains(&t) { continue };
+        seen.push(t);
+        for &u in to { if may_be(cx, u, t) { return true } };
+        match cx.ty(t) {
+            Ty::Boxed(_, _) | Ty::Mutex(_) | Ty::Array(_, _) | Ty::Named(_, _, _) => {
+                inner(cx, t, &mut left)
+            },
+            Ty::Atomic(u) => left.push(u),
+            Ty::Param(_) | Ty::Fn(_) | Ty::Dyn(_, _, _, _) | Ty::Cont(_, _) | Ty::Queue(_, _) => {
+                return true
+            },
+            Ty::Slots(_, _) | Ty::NewQueue | Ty::NewSlots | Ty::Owner(_, _, _) => return true,
+            Ty::Answer | Ty::Error => return true,
+            _ => (),
+        }
+    };
+    false
+}
+
+// The storage that `n` reaches by what it borrows, where its borrows may point to one of the types `to`;
+// `None`: to anything.
+fn reached(cx: &mut Cx, s: &Nodes, n: Node, to: Option<List<TyId>>) -> Buf<Storage> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<Storage> = Buf::new();
+    let sole: Option<Origin> = None;
+    if let Node::Val(v) = n {
+        for &w in &sources(cx, v) { lender(cx, w, to, &mut out) };
+        for &o in &s.of(n) {
+            let Node::Region(r) = o.node else { continue };
+            if o.own && o.ended.is_none() { adds(&mut out, Storage::Of(r)) }
+        };
+        sole = place(cx, s, v)
+    };
+    for &o in &s.reach(cx, n) {
+        if o.ended.is_some() { continue };
+        if let Some(p) = sole {
+            if p.node == o.node {
+                paired(cx, p.ty, to, &mut out);
+                continue
+            };
+            // The borrow that leads there.
+            if leads(o.node, p.node) { continue }
+        };
+        match o.node {
+            Local(l) => paired(cx, cx.local_of(l).ty, to, &mut out),
+            Val(v) => if v != NONE { paired(cx, cx.here.trace.val(v).0, to, &mut out) },
+            // What it holds by value its caller judged.
+            Behind(l) => {
+                let held: Buf<TyId> = Buf::new();
+                borrows(cx, cx.local_of(l).ty, &mut held);
+                for &t in &held { paired(cx, t, to, &mut out) }
+            },
+            Own | Fields => for &t in &stated(cx) { storage(cx, t, See::Reaches, &mut out) },
+            _ => (),
+        }
+    };
+    out
+}
+
+// The one place that `v` may borrow, where it is a value that a clause reads by its place: of a type
+// that names a type parameter, or a view of plain values (R-Loan clause 20).
+fn place(cx: &mut Cx, s: &Nodes, v: ValId) -> Option<Origin> with Alloc, Panic {
+    if v == NONE || cx.here.clause.is_none() { return None };
+    let t = cx.here.trace.val(v).0;
+    let plain = if let Some((_, u)) = cx.types.viewed(t) {
+        !(cx.ty(u) is Ty::Waker)
+            && cx.is_copy(u)
+            && !cx.borrows(u)
+            && !(cx.ty(u) is Ty::Named(_, _, _))
+    } else {
+        false
+    };
+    if !plain && !cx.types.has_params(t) { return None };
+    let own = s.of(Node::Val(v));
+    own.retain(|o| {
+        let other = o.node is Node::Frame | Node::Region(_) | Node::Inst(_) | Node::Tasks(_);
+        o.own && o.ended.is_none() && !other
+    });
+    let out: Option<Origin> = None;
+    // A part known beside the whole is the place: what a call answers is of the whole too, as far as
+    // its nodes say.
+    let parts = own.iter().any(|o| o.first.is_some());
+    for &o in &own {
+        if o.ty == ERROR || parts && o.first.is_none() { continue };
+        if out.is_some_and(|x| x.ty != o.ty || x.first != o.first) { return None };
+        out = Some(o)
+    };
+    let p = out?;
+    if own.iter().all(|o| o.node == p.node || leads(o.node, p.node)) { Some(p) } else { None }
+}
+
+// `v` and the values that it is made of, through the locals that were given one value alone.
+fn sources(cx: &Cx, v: ValId) -> Buf<ValId> with Alloc, Panic {
+    let out: Buf<ValId> = Buf::new();
+    if v == NONE { return out };
+    out.push(v);
+    let t = &cx.here.trace;
+    let i = 0usize;
+    while i < out.len() && out.len() < MOST {
+        let v = out[i];
+        i += 1;
+        for r in &t.rows {
+            match r.act {
+                Joins(w, vs) | Answers(w, vs, _) | Inner(w, vs) => if w == v {
+                    for &k in rows(&t.lists, vs) {
+                        if k != NONE && !out.contains(&k) { out.push(k) }
+                    }
+                },
+                Takes(w, Loan { place, .. }) | Reads(w, place) => if w == v {
+                    let k = given_to(cx, place.root) ?? continue;
+                    if !out.contains(&k) { out.push(k) }
+                },
+                // What a type parameter stands for in an op's answer may be of what it was handed.
+                Calls(k) => {
+                    let c = t.calls[usize::from(k)];
+                    let of = c.out == v && c.what is Callee::Op(_, _);
+                    if !of || !cx.types.has_params(t.val(v).0) { continue };
+                    for &k in rows(&t.lists, c.args) {
+                        if k != NONE && !out.contains(&k) { out.push(k) }
+                    }
+                },
+                _ => (),
+            }
+        }
+    };
+    out
+}
+
+// Whether `v` is made of what the handler's own state holds.
+pub fn is_stated(cx: &Cx, v: ValId) -> Bool with Alloc, Panic {
+    let of = sources(cx, v);
+    cx.here.trace.rows.iter().any(
+        |r| match r.act {
+            Takes(w, Loan { place, .. }) | Reads(w, place) => place.root == SELF && of.contains(&w),
+            _ => false,
+        },
+    )
+}
+
+// The one value that local `l` is given.
+fn given_to(cx: &Cx, l: LocalId) -> Option<ValId> with Panic {
+    let out: Option<ValId> = None;
+    for r in &cx.here.trace.rows {
+        match r.act {
+            Binds(m, v) => if m == l {
+                if out.is_some() || v == NONE { return None };
+                out = Some(v)
+            },
+            Stores(p, _, _) => if p.root == l { return None },
+            _ => (),
+        }
+    };
+    out
+}
+
+// Whether `n` is the parameter whose borrow `to` is behind.
+fn leads(n: Node, to: Node) -> Bool {
+    if let (Local(m), Behind(l)) = (n, to) { l == m } else { false }
+}
+
+// Adds the same of what `v`, a borrow, was made through: a payload that it is of is in no node.
+fn lender(cx: &mut Cx, v: ValId, to: Option<List<TyId>>, out: &mut Buf<Storage>) with Alloc, Panic {
+    for r in 0..cx.here.trace.rows.len() {
+        let Act::Takes(w, l) = cx.here.trace.rows[r].act else { continue };
+        if w != v { continue };
+        let p = l.place;
+        if !p.past { return };
+        if p.root == SELF {
+            for &t in &stated(cx) { storage(cx, t, See::Reaches, out) }
+        } else if origin::is_local(p.root) {
+            paired(cx, cx.local_of(p.root).ty, to, out)
+        };
+        return
+    }
+}
+
+// Adds the borrows that a value of type `t` is made of.
+fn borrows(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    let (left, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < seen.len() || seen.contains(&t) { continue };
+        seen.push(t);
+        if cx.ty(t) is Ty::Borrow(_, _) | Ty::Fn(_) { out.push(t) };
+        inner(cx, t, &mut left)
+    }
+}
+
+// Adds the storage that a value of type `t` leads to by handles to what may hold a place of one of the
+// types `to` (clause 24).
+fn paired(cx: &mut Cx, t: TyId, to: Option<List<TyId>>, out: &mut Buf<Storage>) with Alloc, Panic {
+    let to = to ?? return storage(cx, t, See::Reaches, out);
+    let l = cx.holds.paired.get((t, to)) ?? {
+        let us = Buf::from_slice(cx.types.tys(to));
+        let found = paired_in(cx, t, &us);
+        cx.holds.paired.keeps((t, to), &found)
+    };
+    for &s in cx.holds.paired.rows(l) { adds(out, s) }
+}
+
+fn paired_in(cx: &mut Cx, t: TyId, to: &Buf<TyId>) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    let (left, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < seen.len() || seen.contains(&t) { continue };
+        seen.push(t);
+        match cx.ty(t) {
+            Ty::Ref(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                if holds(cx, u, to) { adds(&mut out, Storage::Of(r)) };
+                left.push(u)
+            },
+            Ty::Borrow(_, u) => left.push(u),
+            Ty::Boxed(_, _) | Ty::Mutex(_) | Ty::Array(_, _) | Ty::Named(_, _, _) => {
+                inner(cx, t, &mut left)
+            },
+            _ => storage(cx, t, See::Reaches, &mut out),
+        }
+    };
+    out
+}
+
+// The types that the unit's own state is of.
+fn stated(cx: &Cx) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    match cx.here.self_ {
+        State(h, _) => for p in rows(&cx.prog.params, cx.prog.handler(h).fields) { out.push(p.ty) },
+        Dropped(t) => out.push(t),
+        _ => (),
+    };
+    out
+}
+
+// The types of the fields that instance `i` was made of.
+fn made_of(cx: &Cx, i: InstId, out: &mut Buf<TyId>) with Alloc, Panic {
+    let t = &cx.here.trace;
+    for r in &t.rows {
+        let Act::Installs(j, vs) = r.act else { continue };
+        if j != i { continue };
+        for &v in rows(&t.lists, vs) { if v != NONE { out.push(t.val(v).0) } }
+    }
+}
+
+// Whether what instance `d` reaches holds a mutex whose payload can hold a borrow: one of any region may
+// come to lie there while the instance lives.
+fn opens(cx: &mut Cx, s: &Nodes, d: InstId) -> Bool with Alloc, Panic {
+    for &o in &s.reach(cx, Node::Inst(d)) {
+        let (left, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+        match o.node {
+            Local(l) => left.push(cx.local_of(l).ty),
+            Behind(l) => left.push(cx.types.stripped(cx.local_of(l).ty)),
+            Val(v) => if v != NONE { left.push(cx.here.trace.val(v).0) },
+            // What a handler lends of its state is there while its `with` is.
+            Inst(i) | State(i) => made_of(cx, i, &mut left),
+            _ => continue,
+        };
+        while let Some(t) = left.pop() {
+            if MOST < seen.len() || seen.contains(&t) { continue };
+            seen.push(t);
+            if let Ty::Mutex(u) = cx.ty(t) { if cx.borrows(u) { return true } };
+            inner(cx, t, &mut left)
+        }
+    };
+    false
+}

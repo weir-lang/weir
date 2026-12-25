@@ -1,0 +1,342 @@
+// What a value of a type may hold, as far as its type says: the storage it is made of, what its
+// borrows may point to, and where a store may land past it (docs/core.md R-Store clauses 1 and 14).
+use std::buf::{Buf};
+use std::cmp::{Eq, Hash};
+use std::id::{ListInterner};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast::{Count, Mutability};
+use check::cx::{Cx};
+use check::kind::{MOST, parts};
+use check::same::{Arg, alike, args_of, same_head};
+use check::types::{CapTy, DataId, ParamId, Region, Ty, TyId, U8};
+use check::unnamed::{See, Storage};
+use table::{List, Span, put, rows};
+
+// The lists that were found of what was asked, rows of one table.
+pub struct Lists<K, T> {
+    at: HashMap<K, Span<T>>,
+    all: Buf<T>,
+}
+
+impl<K: Hash + Eq + copy + forget + owned, T: copy + forget + owned> Lists<K, T> {
+    fn new() -> Lists<K, T> with Alloc {
+        Lists { at: HashMap::new(), all: Buf::new() }
+    }
+
+    pub fn get(&self, k: K) -> Option<Span<T>> {
+        self.at.get(&k).copied()
+    }
+
+    pub fn rows(&self, l: Span<T>) -> &[T] with Panic {
+        rows(&self.all, l)
+    }
+
+    // Keeps `xs` as what is found of `k`.
+    pub fn keeps(&mut self, k: K, xs: &[T]) -> Span<T> with Alloc, Panic {
+        let l = put(&mut self.all, xs);
+        self.at.insert(k, l);
+        l
+    }
+}
+
+// The answers kept over a program, by type.
+pub struct Holds {
+    pointees: HashMap<TyId, Option<List<TyId>>>,
+    borrowed: HashMap<TyId, Option<List<TyId>>>,
+    lies: HashMap<(List<TyId>, TyId), Bool>,
+    // The positions of each type asked for, rows of `all`, and whether it is opaque.
+    positions: HashMap<TyId, (Span<Position>, Bool)>,
+    all: Buf<Position>,
+    // What check::into `reaches_shape` and `reaches_written_shape` answer of two types, by the
+    // parameters that are closed, `reaches_own_shape` of two, and `holds_shape` of one.
+    pub shapes: HashMap<(TyId, TyId, List<ParamId>), Bool>,
+    pub written_shapes: HashMap<(TyId, TyId, List<ParamId>), Bool>,
+    pub closed: ListInterner<List<ParamId>, ParamId>,
+    pub own_shapes: HashMap<(TyId, TyId), Bool>,
+    // Whether a value of the first type may bring what a borrow in one of the second points to.
+    pub serves: HashMap<(TyId, TyId), Bool>,
+    pub shaped: HashMap<TyId, Bool>,
+    // The elements that a struct holds raw (check::shape).
+    pub raw: HashMap<TyId, Option<TyId>>,
+    // The borrows a value holds, none past another (check::into `positions`).
+    pub lent: Lists<TyId, TyId>,
+    // The storage that what an effect hands out reaches (check::unnamed).
+    pub hands: Lists<CapTy, Storage>,
+    // The handles it holds, and the structs in it whose glue runs with its own (check::beside).
+    pub handles: Lists<TyId, (Region, TyId)>,
+    pub glue: Lists<TyId, DataId>,
+    // The storage it leads to, all of it and by its handles to what the types of a list may be in,
+    // and what its borrows point to (check::unnamed).
+    pub stored: Lists<(TyId, See), Storage>,
+    pub paired: Lists<(TyId, List<TyId>), Storage>,
+    pub pointed: HashMap<TyId, Option<List<TyId>>>,
+    // Whether code handed one may write by it (check::hands).
+    pub writes: HashMap<TyId, Bool>,
+}
+
+impl Holds {
+    pub fn new() -> Holds with Alloc {
+        Holds {
+            pointees: HashMap::new(),
+            borrowed: HashMap::new(),
+            lies: HashMap::new(),
+            positions: HashMap::new(),
+            all: Buf::new(),
+            shapes: HashMap::new(),
+            written_shapes: HashMap::new(),
+            closed: ListInterner::new(),
+            own_shapes: HashMap::new(),
+            serves: HashMap::new(),
+            shaped: HashMap::new(),
+            raw: HashMap::new(),
+            lent: Lists::new(),
+            hands: Lists::new(),
+            handles: Lists::new(),
+            glue: Lists::new(),
+            stored: Lists::new(),
+            paired: Lists::new(),
+            pointed: HashMap::new(),
+            writes: HashMap::new(),
+        }
+    }
+}
+
+// Storage past a value that a store may land in.
+pub enum Kind: forget copy {
+    // What an `&mut` points to, reached on no shared path.
+    Mut,
+    // A mutex's payload, written under its lock wherever the mutex is reached.
+    Lock,
+    // What a handle points to, which every copy of it reaches.
+    Cell,
+}
+
+pub struct Position: forget copy {
+    pub kind: Kind,
+    pub ty: TyId,
+    // Whether a borrow was passed: it is no storage of the value's.
+    pub lent: Bool,
+    // The nearest handle passed, whose target it lies in.
+    pub handle: Option<TyId>,
+}
+
+pub struct Positions {
+    pub list: Buf<Position>,
+    // Whether it holds a type parameter's or an answer's value in place, inside which this code sees
+    // no position.
+    pub opaque: Bool,
+}
+
+struct Walk: forget copy {
+    ty: TyId,
+    // Whether a shared borrow, or an `Arc`, was passed: what an `&mut` leads to is read there.
+    frozen: Bool,
+    lent: Bool,
+    handle: Option<TyId>,
+}
+
+// Where a store may land past a value of `t` (R-Store clause 14).
+pub fn positions(cx: &mut Cx, t: TyId) -> Positions with Alloc, Panic {
+    if let Some(&kept) = cx.holds.positions.get(&t) {
+        let (list, opaque) = kept;
+        return Positions { list: Buf::from_slice(rows(&cx.holds.all, list)), opaque }
+    };
+    let found = walked(cx, t);
+    let list = put(&mut cx.holds.all, &found.list);
+    cx.holds.positions.insert(t, (list, found.opaque));
+    found
+}
+
+fn walked(cx: &mut Cx, t: TyId) -> Positions with Alloc, Panic {
+    let out = Positions { list: Buf::new(), opaque: false };
+    let left: Buf<Walk> = Buf::new();
+    let seen: HashSet<(TyId, Bool, Bool, Option<TyId>)> = HashSet::new();
+    left.push(Walk { ty: t, frozen: false, lent: false, handle: None });
+    while let Some(w) = left.pop() {
+        let Walk { ty: t, frozen, lent, handle } = w;
+        if MOST < seen.len() || !seen.insert((t, frozen, lent, handle)) { continue };
+        match cx.ty(t) {
+            Boxed(_, u) | Ptr(_, u) | Array(_, u) | Slice(u) => left.push(Walk { ty: u, ..w }),
+            Borrow(m, u) => {
+                let frozen = frozen || m is Mutability::Shared;
+                if !frozen {
+                    out.list.push(Position { kind: Kind::Mut, ty: u, lent: true, handle })
+                };
+                left.push(Walk { ty: u, frozen, lent: true, handle })
+            },
+            Mutex(u) => {
+                out.list.push(Position { kind: Kind::Lock, ty: u, lent, handle });
+                left.push(Walk { ty: u, frozen: false, ..w })
+            },
+            Rc(c, _, u) => {
+                out.list.push(Position { kind: Kind::Cell, ty: u, lent, handle: Some(t) });
+                left.push(Walk { ty: u, frozen: c is Count::Atomic, lent, handle: Some(t) })
+            },
+            Ref(_, u) | Gen(_, u) => {
+                out.list.push(Position { kind: Kind::Cell, ty: u, lent, handle: Some(t) });
+                left.push(Walk { ty: u, frozen: false, lent, handle: Some(t) })
+            },
+            Named(d, home, args) => {
+                let fs: Buf<TyId> = Buf::new();
+                parts(&cx.prog, &mut cx.types, d, home, args, &mut fs);
+                for &u in &fs { left.push(Walk { ty: u, ..w }) }
+            },
+            Param(p) => {
+                let q = cx.prog.tparam(p);
+                // A clause that keeps one may lock what lies there.
+                if lent && q.kept && !q.copy && !q.owned {
+                    out.list.push(Position { kind: Kind::Lock, ty: t, lent, handle })
+                };
+                out.opaque |= !lent && handle.is_none()
+            },
+            Answer => out.opaque |= !lent && handle.is_none(),
+            _ => (),
+        }
+    };
+    out
+}
+
+// Whether ending a value of `t` runs glue that may see a borrow it holds: a `drop` body's of a struct
+// that holds one, or some that this code does not see (R-Loan clause 1).
+pub fn glue_sees(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let of: Buf<DataId> = Buf::new();
+    readers(cx, t, &mut of) || !of.is_empty()
+}
+
+// Adds to `out` the structs whose `drop` body may see a borrow that a value of `t` holds; whether some
+// glue may that this code does not see.
+pub fn readers(cx: &mut Cx, t: TyId, out: &mut Buf<DataId>) -> Bool with Alloc, Panic {
+    let unseen = false;
+    let seen: HashSet<TyId> = HashSet::new();
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if !seen.insert(t) { continue };
+        match cx.ty(t) {
+            Boxed(_, u) | Rc(_, _, u) | Mutex(u) | Array(_, u) => left.push(u),
+            Named(d, home, args) => {
+                let reads = cx.prog.data(d).drop.is_some() && cx.borrows(t);
+                if reads && !out.contains(&d) { out.push(d) };
+                parts(&cx.prog, &mut cx.types, d, home, args, &mut left)
+            },
+            Param(_) => unseen |= cx.must_destroy(t),
+            Dyn(_, _, holds, _) => unseen |= holds,
+            _ => (),
+        }
+    };
+    unseen
+}
+
+// Adds `t` and the types of the storage a value of it is made of; false where some of that is not
+// known, which may be anything.
+pub fn made_of(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+    if out.contains(&t) || MOST < out.len() { return true };
+    out.push(t);
+    match cx.ty(t) {
+        Unit | Int | Bool | Char | Str | Never | Fixed(_) | Float(_) | Borrow(_, _) => true,
+        Simd(_, _) | Mask(_, _) | Waker | Group => true,
+        // A descriptor lends its mapping's bytes, a block its own.
+        Fd | Mem(_) => {
+            out.push(cx.types.of(Ty::Slice(U8)));
+            out.push(U8);
+            true
+        },
+        Boxed(_, u) | Mutex(u) | Atomic(u) | Slice(u) => made_of(cx, u, out),
+        // Lent one by one or as a view.
+        Array(_, u) | Ptr(_, u) => {
+            out.push(cx.types.of(Ty::Slice(u)));
+            made_of(cx, u, out)
+        },
+        Named(d, home, args) => {
+            let fs: Buf<TyId> = Buf::new();
+            parts(&cx.prog, &mut cx.types, d, home, args, &mut fs);
+            let known = true;
+            for &f in &fs { known &= made_of(cx, f, out) };
+            known
+        },
+        _ => false,
+    }
+}
+
+// Whether a borrow is written in `t` or in what it is made of, whatever its type parameters stand for.
+pub fn has_borrow(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let held: Buf<TyId> = Buf::new();
+    let _ = made_of(cx, t, &mut held);
+    held.iter().any(|u| cx.ty(*u) is Ty::Borrow(_, _))
+}
+
+// What the borrows a value of `t` holds may point to, and those held there, at any depth; `None`
+// where one may point to anything.
+pub fn pointees(cx: &mut Cx, t: TyId) -> Option<List<TyId>> with Alloc, Panic {
+    if let Some(&l) = cx.holds.pointees.get(&t) { return l };
+    let l = pointed(cx, t, true);
+    cx.holds.pointees.insert(t, l);
+    l
+}
+
+// What the borrows that a value of `t` is made of point to, and, if `on`, what those held there do.
+fn pointed(cx: &mut Cx, t: TyId, on: Bool) -> Option<List<TyId>> with Alloc, Panic {
+    let (held, out): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    if !made_of(cx, t, &mut held) { return None };
+    let i = 0usize;
+    while i < held.len() {
+        let u = held[i];
+        i += 1;
+        let Ty::Borrow(_, u) = cx.ty(u) else { continue };
+        if out.contains(&u) { continue };
+        out.push(u);
+        if on && !made_of(cx, u, &mut held) { return None }
+    };
+    Some(cx.types.list(&out))
+}
+
+// Whether a value of type `holder` may borrow storage of type `storage`, by a borrow it holds or one
+// behind it (R-Store clause 1).
+pub fn may_borrow(cx: &mut Cx, holder: TyId, storage: TyId) -> Bool with Alloc, Panic {
+    let to = pointees(cx, holder) ?? return true;
+    lies(cx, to, storage)
+}
+
+// Whether a part of storage of type `storage` may be of one of the types `to`.
+pub fn lies(cx: &mut Cx, to: List<TyId>, storage: TyId) -> Bool with Alloc, Panic {
+    if let Some(&known) = cx.holds.lies.get(&(to, storage)) { return known };
+    let may = any_lies(cx, to, storage);
+    cx.holds.lies.insert((to, storage), may);
+    may
+}
+
+fn any_lies(cx: &mut Cx, to: List<TyId>, storage: TyId) -> Bool with Alloc, Panic {
+    let there: Buf<TyId> = Buf::new();
+    if !made_of(cx, storage, &mut there) { return true };
+    for i in 0..cx.types.tys(to).len {
+        let u = cx.types.tys(to)[i];
+        for &v in &there { if may_be(cx, u, v) { return true } }
+    };
+    false
+}
+
+// What the borrows that a value of `t` is made of point to, those behind them aside; `None` where one
+// may point to anything.
+pub fn borrowed(cx: &mut Cx, t: TyId) -> Option<List<TyId>> with Alloc, Panic {
+    if let Some(&l) = cx.holds.borrowed.get(&t) { return l };
+    let l = pointed(cx, t, false);
+    cx.holds.borrowed.insert(t, l);
+    l
+}
+
+// Whether two types may be one, their regions aside: a type parameter may stand for any.
+pub fn may_be(cx: &mut Cx, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    if a == b { return true };
+    if cx.ty(a) is Ty::Param(_) | Ty::Answer | Ty::Error { return true };
+    if cx.ty(b) is Ty::Param(_) | Ty::Answer | Ty::Error { return true };
+    if !cx.types.has_params(a) && !cx.types.has_params(b) { return alike(&mut cx.types, a, b) };
+    let (a, b) = (cx.types.bare(a), cx.types.bare(b));
+    if !same_head(&cx.types, a, b) { return false };
+    let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
+    args_of(&cx.types, a, &mut xs);
+    args_of(&cx.types, b, &mut ys);
+    if xs.len() != ys.len() { return false };
+    for i in 0..xs.len() { if !may_be(cx, xs[i].ty, ys[i].ty) { return false } };
+    true
+}

@@ -1,0 +1,112 @@
+// The state a `finally` uses by running its handler's clauses again: one that performs on its own
+// capability, hands it on, or resumes a body that may (docs/core.md W-Move clause 2, W-GuardMoved
+// clause 2). Which op runs is not told apart: every field some clause names is used.
+use std::buf::{Buf};
+use ast::{Expr, HandlerDecl};
+use check::cx::{Cx, Self_, Source};
+use check::expr::{bare};
+use check::flow;
+use check::nodes::{Node, Nodes};
+use check::origin::{Act, InstId, NONE};
+use check::parts::{Part, Visit, walk};
+use check::report::{Report, Rule};
+use check::row::{Follow};
+use check::types::{Ty};
+use check::why::{Entry, Late, Why};
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+handler Fields(mut cx: &mut Cx, out: &mut Buf<Name>) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(Expr::Field(b, f)) = p else { return };
+        let Expr::Var(x) = bare(b) else { return };
+        if !x.eq_str("self") { return };
+        let f = self.cx.names.of(f.as_bytes());
+        if !self.out.contains(&f) { self.out.push(f) }
+    }
+}
+
+// The fields of its state that the clauses of `d` name.
+pub fn named(cx: &mut Cx, d: &HandlerDecl) -> Span<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    {
+        with Fields(cx, &mut out);
+        for c in &d.clauses { walk(Part::Block(&c.body), 0, 0) }
+    };
+    put(&mut cx.prog.names, &out)
+}
+
+// Judges that row `at` of a `finally` that has moved a field out enters no instance given its handler's own
+// capability, by itself or through another, where a clause reads that field. `enters` tells the direct uses.
+pub fn judge(cx: &Cx, all: &Follow, s: &Nodes, at: usize) with Alloc, Panic, Report {
+    let Self_::State(h, _) = cx.here.self_ else { return };
+    if !cx.here.clause.is_some_and(|c| c.ends) { return };
+    let t = &cx.here.trace;
+    let named = |i: InstId| match t.insts[usize::from(i.0)].from {
+        Source::Installed(h) => Some(cx.prog.handler(h).name),
+        _ => None,
+    };
+    let (i, by) = match t.rows[at].act {
+        // Code given a closure may run it, on the capabilities it captured.
+        Hands(vs) => {
+            let by: Option<InstId> = None;
+            for &v in rows(&t.lists, vs) {
+                if v == NONE || !(cx.ty(t.val(v).0) is Ty::Fn(_)) { continue };
+                for o in &s.reach(cx, Node::Val(v)) {
+                    if let Node::Inst(i) | Node::State(i) = o.node {
+                        if runs(cx, all, i, false) { by = Some(i) }
+                    }
+                }
+            };
+            (by ?? return, Entry::Call)
+        },
+        Cap(i) => {
+            let own = t.insts[usize::from(i.0)].from is Source::Own;
+            if own && !t.copies.iter().any(|c| c.0 <= at && at < c.1) { return };
+            (i, Entry::Call)
+        },
+        // A clause may go on after its `resume`, whichever way the path leaves the `with`.
+        Lingers(i, false) | Crosses(i) => (i, Entry::Clause(named(i) ?? return)),
+        Finishes(i) => {
+            // An abort runs no more than the `finally`.
+            let aborts = 0 < at && t.rows[at - 1].act is Act::Lingers(_, true);
+            if aborts && !runs(cx, all, i, true) { return };
+            (i, Entry::Finally(named(i) ?? return))
+        },
+        _ => return,
+    };
+    if !runs(cx, all, i, false) { return };
+    let line = if by is Entry::Call { t.rows[at].line } else { t.insts[usize::from(i.0)].at };
+    for &f in rows(&cx.prog.names, cx.prog.handler(h).reads) {
+        let l = flow::field_of(cx, f) ?? continue;
+        if s.is_gone(l) { Late { rule: Rule::Move, at: line, why: Why::Reenters(l, by) }.tell(cx) }
+    }
+}
+
+// Whether the clauses of instance `i`, or its `finally` alone, enter the code's own capability.
+fn runs(cx: &Cx, all: &Follow, i: InstId, finally_: Bool) -> Bool with Alloc, Panic {
+    let i = cx.here.trace.insts[usize::from(i.0)];
+    let given = rows(&cx.here.trace.deps, i.given);
+    match i.from {
+        Own => true,
+        Installed(h) => all.enters_of(h, finally_).iter().any(
+            |k| if let Some(&j) = given.get(usize::from(*k)) {
+                runs(cx, all, j, false)
+            } else {
+                false
+            },
+        ),
+        _ => given.iter().any(|j| runs(cx, all, *j, false)),
+    }
+}
+
+// The clauses of the handler whose `finally` the code is in may run here, by what `by` says.
+pub fn enters(cx: &mut Cx, by: Entry) with Alloc, Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return };
+    if !cx.here.clause.is_some_and(|c| c.ends) { return };
+    let ns = cx.prog.handler(h).reads;
+    for i in 0..ns.count() {
+        let f = rows(&cx.prog.names, ns)[i];
+        if let Some(l) = flow::field_of(cx, f) { flow::needs(cx, l, Why::Reenters(l, by)) }
+    }
+}

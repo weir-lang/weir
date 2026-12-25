@@ -1,0 +1,80 @@
+// What code may write that is handed a value, as far as its type says (docs/core.md R-OverflowFact
+// clauses 7 and 8).
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast::{Mutability};
+use check::cx::{Cx};
+use check::decl::{Fn};
+use check::gets::{holds_code};
+use check::kind::{MOST, parts};
+use check::types::{ParamId, Ty, TyId};
+use table::{rows};
+
+// Whether code handed a value of type `t` may write by it storage that a field is read from through a
+// borrow: it holds an `&mut`, a handle, code, a continuation, a region's owner or a value of a type
+// parameter.
+pub fn may_write(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.writes.get(&t) { return b };
+    let b = writes(cx, t, None);
+    cx.holds.writes.insert(t, b);
+    b
+}
+
+// Whether a callee sees a value it declares of type `t` at its own type parameters alone, none of them
+// in `seen`: it writes nothing by one.
+pub fn is_opaque(cx: &mut Cx, t: TyId, seen: &[ParamId]) -> Bool with Alloc, Panic {
+    cx.types.has_params(t) && !writes(cx, t, Some(seen))
+}
+
+fn writes(cx: &mut Cx, t: TyId, seen: Option<&[ParamId]>) -> Bool with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < met.len() || !met.insert(t) { continue };
+        match cx.ty(t) {
+            // Elements are no field that a fact names.
+            Ty::Borrow(_, u) if cx.ty(u) is Ty::Slice(_) => (),
+            Ty::Borrow(Mutability::Mut, _)
+            | Ty::Ref(_, _)
+            | Ty::Rc(_, _, _)
+            | Ty::Gen(_, _) => return true,
+            Ty::Fn(_) | Ty::Dyn(_, _, _, _) | Ty::Owner(_, _, _) | Ty::Answer => return true,
+            Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue => return true,
+            Ty::Slots(_, _) | Ty::NewSlots => return true,
+            Ty::Param(p) => if seen.is_none_or(|s| s.contains(&p)) { return true },
+            Ty::Borrow(_, u) | Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => left.push(u),
+            // One that nothing declares may hold anything.
+            Ty::Named(d, _, _) if cx.prog.is_lost(d) => return true,
+            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            _ => (),
+        }
+    };
+    false
+}
+
+// The type parameters of `f` whose values other code may be handed: those that an effect of its
+// capabilities or a parameter with code in it names, and those with a canonical handler or a reflection.
+pub fn seen(cx: &mut Cx, f: Fn) -> Buf<ParamId> with Alloc, Panic {
+    let out: Buf<ParamId> = Buf::new();
+    if f.tparams.len == 0 { return out };
+    let left: Buf<TyId> = Buf::new();
+    for c in rows(&cx.prog.caps, f.caps) {
+        if let Some(e) = c.ty { left.extend_from_slice(cx.types.tys(e.args)) }
+    };
+    for i in 0..f.params.count() {
+        let t = rows(&cx.prog.params, f.params)[i].ty;
+        if holds_code(cx, t) { left.push(t) }
+    };
+    let own: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(f.tparams, &mut own);
+    for &q in &own {
+        let p = cx.prog.tparam(q);
+        if p.canon.len != 0 || p.reflect.is_some() { out.push(q) }
+    };
+    while let Some(t) = left.pop() {
+        if let Ty::Param(p) = cx.ty(t) { out.push(p) };
+        cx.types.inside(t, &mut left)
+    };
+    out
+}

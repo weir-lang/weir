@@ -1,0 +1,186 @@
+// Where a unit has an owner draw storage or give it back by no call or `destroy` it writes (docs/core.md
+// R-Owner clauses 5, 9 and 10): an allocation through a place, a value that nothing takes, what a
+// handler's state or the answer of its `with` holds, and glue run on a type argument. The backing runs
+// there, and meets the borrows live there as any code that is entered does (check::entering).
+use std::buf::{Buf};
+use std::id::{BitSet};
+use check::carry;
+use check::cx::{Answer, Cx, Source};
+use check::decl::{HandlerId};
+use check::entering::{released, supplied};
+use check::lent::{Run, reached};
+use check::meets::{Whose};
+use check::origin;
+use check::origin::{InstId, NONE, ValId, installed_at};
+use check::path::{Place};
+use check::report::{Report};
+use check::row::{By, Did, Follow, Unit_};
+use check::types::{DataId, Ty};
+use check::web::{Dep, End, What, slot};
+
+// Glue that a call may run on a value of its type argument, by the capabilities that the callee's bound
+// names: the act that the call is.
+struct Given {
+    at: usize,
+    glue: DataId,
+    caps: Buf<By>,
+}
+
+pub struct Drawn {
+    given: Buf<Given>,
+    // The instances whose clauses may release what their `with` answers.
+    answers: BitSet<u32>,
+    // The owners that each instance's fields hold, where the end of its `with` drops them.
+    states: Buf<(InstId, Dep)>,
+}
+
+impl Drawn {
+    pub fn new(cx: &Cx, all: &Follow) -> Drawn with Alloc, Panic {
+        let out = Drawn { given: Buf::new(), answers: BitSet::new(), states: Buf::new() };
+        let u = cx.here.row;
+        for &g in &all.gifts(cx, u) {
+            for (v, caps) in &all.pool_glue(cx, g) {
+                let Unit_::Glue(glue) = all.units[*v].is else { continue };
+                out.given.push(Given { at: g.at, glue, caps: caps.clone() })
+            }
+        };
+        for i in &cx.here.trace.insts, k in 0u32.. {
+            let Source::Installed(h) = i.from else { continue };
+            if releases_answer(cx, all, u, h) {
+                out.answers.insert(k);
+            }
+        };
+        out
+    }
+}
+
+// Whether a clause of `h` may release what the body of its `with` in unit `u` answers, where one runs.
+fn releases_answer(cx: &Cx, all: &Follow, u: usize, h: HandlerId) -> Bool with Alloc, Panic {
+    let runs = all.everywhere(u).iter().any(
+        |(_, a)| if let Did::Answers(g, _) = a.did { g == h } else { false },
+    );
+    if !runs { return false };
+    if cx.answers[usize::from(h.0)] is Answer::Fixed(_, _) { return true };
+    let s = all.units_of(h);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) {
+        for (_, a) in &all.placed(v) {
+            match a.did {
+                Did::Ends(t, _) => if cx.ty(t) is Ty::Answer { return true },
+                Did::Forgets => return true,
+                _ => (),
+            }
+        }
+    };
+    false
+}
+
+// The owner at `p` draws storage, or gives some back, and what `v` brings lies in its region then.
+pub fn draws(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, e: End) with Alloc, Panic, Report {
+    let of = reached(cx, r, p);
+    released(cx, r, &of, e);
+    if v == NONE || cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _) { return };
+    let brought = owners(r, v);
+    if brought.is_empty() { return };
+    let Some((s, _)) = r.u.place(cx, p) else { return };
+    for d in &s.base { if r.u.is_storage(d) { for b in &brought { r.u.holds(d, b) } } }
+}
+
+// Nothing takes `v`, or some of it.
+pub fn lost(cx: &mut Cx, r: &mut Run, v: ValId, e: End) with Alloc, Panic, Report {
+    if v == NONE || cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _) { return };
+    let of = r.live(v);
+    released(cx, r, &of, e)
+}
+
+// The path leaves the values from the `n`th on, but `kept`, to nothing.
+pub fn forsakes(cx: &mut Cx, r: &mut Run, n: u32, kept: ValId, e: End) with Alloc, Panic, Report {
+    for &d in &r.u.web.holders(&r.u.now) {
+        let What::Made(k) = r.u.web.what(d) else { continue };
+        if k < n || k == kept.0 { continue };
+        lost(cx, r, ValId(k), e);
+        r.u.web.clears(&mut r.u.now, d)
+    }
+}
+
+// The unit's code ends `self`: what it leaves of the fields is released.
+pub fn leaves_fields(cx: &mut Cx, r: &mut Run, e: End) with Alloc, Panic, Report {
+    if !(cx.here.is is Unit_::Finally(_) | Unit_::Glue(_)) { return };
+    for i in 0..cx.here.fields.len() {
+        let l = cx.here.fields[i].1;
+        if !carry::carries(cx, cx.local_of(l).ty).dropped { continue };
+        let d = r.dep(slot(l));
+        let of = r.u.live(d);
+        released(cx, r, &of, e)
+    }
+}
+
+// Instance `i` is made of `vs`, of which the end of its `with` drops the owners, unless its `finally` ends
+// them itself.
+pub fn installed(cx: &mut Cx, r: &mut Run, i: InstId, vs: &Buf<ValId>) with Alloc, Panic {
+    if cx.here.trace.insts[usize::from(i.0)].finally { return };
+    for &v in vs {
+        if v == NONE || !carry::carries(cx, cx.here.trace.val(v).0).dropped { continue };
+        for b in &owners(r, v) {
+            if !r.drawn.states.contains(&(i, b)) { r.drawn.states.push((i, b)) }
+        }
+    }
+}
+
+// The `with` of instance `i` ends: its state is dropped, which is told where the `with` is.
+pub fn uninstalled(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Alloc, Panic, Report {
+    let of: BitSet<Dep> = BitSet::new();
+    for &(j, b) in &r.drawn.states {
+        if j == i {
+            of.insert(b);
+        }
+    };
+    if !of.is_empty() { released(cx, r, &of, End { line: installed_at(cx, i) ?? e.line, ..e }) }
+}
+
+// `v` is what the `with` of instance `i` answers.
+pub fn answers(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Alloc, Panic, Report {
+    if r.drawn.answers.contains(i.0) { lost(cx, r, v, e) }
+}
+
+// The unit's acts `from..to` (check::row) are done.
+pub fn does(cx: &mut Cx, r: &mut Run, from: usize, to: usize, e: End) with Alloc, Panic, Report {
+    for k in 0..r.drawn.given.len() {
+        let Given { at, glue, caps } = &r.drawn.given[k];
+        if *at < from || to <= *at { continue };
+        let (glue, caps) = (*glue, caps.clone());
+        let is: Buf<InstId> = Buf::new();
+        for &b in &caps { if let Some(i) = instance_of(cx, r, b) { is.push(i) } };
+        if is.len() != caps.len() { continue };
+        supplied(cx, r, Whose::Glue(glue), &is, &Buf::new(), &BitSet::new(), e)
+    }
+}
+
+// The instance that the unit has as `b` here.
+fn instance_of(cx: &Cx, r: &mut Run, b: By) -> Option<InstId> with Alloc, Panic {
+    let n = cx.here.trace.insts.len();
+    while n > 0 {
+        n -= 1;
+        let i = cx.here.trace.insts[n];
+        let state = r.dep(What::State(origin::number(n)));
+        let is = match (b, i.from) {
+            (Param(k), Param(j)) => k == j,
+            (Own, Own) => true,
+            // A number of a capability is given again: of those, the last one whose `with` runs.
+            (Installed(_, c, _), Installed(_)) => i.cap == Some(c) && !r.u.live(state).is_empty(),
+            _ => false,
+        };
+        if is { return Some(InstId(origin::number(n))) }
+    };
+    None
+}
+
+// What `v` holds that says that an owner is there.
+fn owners(r: &mut Run, v: ValId) -> BitSet<Dep> with Alloc, Panic {
+    let out: BitSet<Dep> = BitSet::new();
+    for d in &r.live(v) {
+        if r.u.web.what(d).is_owner() {
+            out.insert(d);
+        }
+    };
+    out
+}

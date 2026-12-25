@@ -2,35 +2,48 @@
 // W-FnValue, R-Home clauses 4 to 8, R-Owner): what each gives is held to a signature by check::fix.
 use std::buf::{Buf};
 use std::string::{String};
-use ast::{Call, DestroyExpr, Destr, Expr, Foreign, Kind, Mutability, PerformExpr};
-use check::aim;
+use ast::{Call, CapArg, DestroyExpr, Destr, Expr, Foreign, Kind, Mutability, PerformExpr};
 use check::closure::{code_of};
-use check::cx::{Bound, Code, Cx, InClause, LocalId};
+use check::cx::{Bound, CapId, Code, Cx, InClause, LocalId, Source, faulty};
 use check::droprow::{destroyed, pooled};
 use check::decl::{Fn, FnId, Item};
 use check::edge;
 use check::edge::{Taker};
 use check::expr::{bare, expr, line_of};
-use check::fix::{callback, given_all, is_unplaced, named, performed, serving, signature, taken};
+use check::fix::{callback, given_all, is_unplaced, named, performed, reused, serving, signature, taken};
 use check::flow;
 use check::flow::{At};
 use check::gets::{note_call, note_handed};
+use check::prints::{note_ints};
+use check::puts;
+use check::puts::{note_unseen};
 use check::held;
 use check::kind::{Owns, parts};
 use check::literal;
 use check::loan;
 use check::origin;
 use check::par;
+use check::owner;
 use check::place;
+use check::quote::{Part, quote};
 use check::pool::{note_end};
 use check::prove;
 use check::raw::{holds_raw};
+use check::ranges;
+use check::recall;
 use check::row;
-use check::report::{Report, Rule};
+use check::say_escape;
+use check::report::{Report, Rule, told};
 use check::same::{Variance, admits_at};
+use check::show;
+use check::show::{Whom};
+use check::thrown;
+use check::slots::{note_passed};
 use check::types::{CapTy, ERROR, FnTyId, NEVER, Region, STR, Ty, TyId, U8, UNIT};
-use check::written::{written_all};
+use check::value;
+use check::written::{written_at};
 use elab::name;
+use place::{NOWHERE};
 use refuse::{Refuse};
 use table::{rows};
 
@@ -43,11 +56,11 @@ pub fn call(cx: &mut Cx, c: &Call, want: Option<TyId>) -> TyId with Alloc, Panic
         Some(Item::Fn(f)) => function(cx, c, f, want),
         Some(Item::Variant(d, v)) if here.is_none() => {
             if !c.caps.is_empty() {
-                cx.wrong(Rule::Arity);
+                tells(Rule::Arity, cx.at, || told(f"variant `{c.callee}` takes no capabilities"))
             };
-            literal::variant(cx, d, v, &c.targs, &c.args, false, None, want)
+            literal::variant(cx, d, v, (&c.targs, c.targs_line), &c.args, false, None, want)
         },
-        _ => cx.wrong(Rule::Name),
+        _ => faulty(Rule::Name, cx.at, || told(f"unknown function `{c.callee}`")),
     }
 }
 
@@ -59,15 +72,34 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with
 {
     let f = cx.prog.fun(id);
     if has_authority(f) && !linking(cx) {
-        cx.wrong(Rule::Link);
+        tells(
+            Rule::Link,
+            cx.at,
+            || told(
+                f"`{c.callee}` has authority, so it is called only in a `link` handler: code reaches it through its foreign effect's ops, which the root supplies",
+            ),
+        )
+    };
+    if f.promised && !cx.here.unsafe_ {
+        tells(
+            Rule::UnsafeScope,
+            cx.at,
+            || told(
+                f"`{c.callee}` is an `unsafe fn`, which asks something of its caller that no rule checks: call it inside `unsafe {{ … }}`, whose author answers for it",
+            ),
+        )
     };
     let Some(got) = given_all(cx, &c.caps) else { return ERROR };
-    let targs = written_all(cx, &c.targs);
+    let targs = written_at(cx, &c.targs, c.targs_line);
     let caps = taken(cx, f.caps);
     let served = serving(cx, &caps, &got);
-    let u = signature(cx, f.tparams, targs, served);
+    cx.targs = c.targs_line;
+    let u = signature(cx, f.tparams, targs, served, Whom::Item(f.name));
+    cx.targs = NOWHERE;
     u.caps(cx, &caps, &got);
+    cx.targs = c.targs_line;
     if u.holds() { pooled(cx, f.tparams, targs, f.caps, &got) };
+    cx.targs = NOWHERE;
     if let Some(w) = want { u.wish(cx, f.ret, w) };
     let ps: Buf<TyId> = Buf::new();
     for p in rows(&cx.prog.params, f.params) { ps.push(p.ty) };
@@ -79,29 +111,63 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with
     };
     let at = cx.row.mark();
     let ts = u.args(cx, &ps, &c.args, &[]);
+    reused(cx, &c.caps);
     let lends = loan::result_lends(cx, f.ret, f.params, f.lends);
     origin::called(cx, f, lends);
+    note_ints(cx, &c.args);
     prove::needs(cx, f.params, f.requires, &c.args);
-    prove::runs(cx, f, &c.args);
+    ranges::lends(cx, f.params, lends, &c.args);
+    ranges::picks(cx, f, &c.args);
+    prove::runs(cx, f, &c.args, &ts);
+    prove::passes(cx, &ps, u.at());
     prove::enters(cx, &c.caps);
     if !c.caps.is_empty() { edge::aborts(cx, Taker::Calls) };
     note_call(cx, f.name, &ps, u.at());
+    puts::note_call(cx, f.name, &ps, u.at());
+    note_passed(cx, f, &ps, u.at());
     let act = cx.row.next_act();
     row::called(cx, id, &c.caps, at);
     edge::follows(cx, act, &sets);
+    origin::reads(cx, u.at());
+    if f.ret == NEVER {
+        origin::diverges(cx, id, ts.len(), c.caps.len());
+        leaves(cx, id, act, &c.caps)
+    };
     for i in 0..ps.len().min(ts.len()) {
         let at = &c.args[i];
         // An owner lent from no binder's region, where the function names that region besides.
-        if cx.ty(ps[i]) is Ty::Borrow(_, _) && is_unplaced(cx, ts[i]) && beyond(cx, f, i) {
-            wrong(Rule::Name, line_of(cx, at))
+        if cx.ty(ps[i]) is Ty::Borrow(_, _) && is_unplaced(cx, ts[i]) {
+            let line = line_of(cx, at);
+            if beyond(cx, f, i) {
+                tells(Rule::Name, line, || owner::unplaced(&quote(Part::Whole, line)))
+            } else if let Some(r) = cx.types.brand(ps[i]) {
+                cx.unplaced.push((f.name, r, line))
+            }
         };
         // C calls what it is handed: a closure whose code is here (W-FnValue).
         let handed = cx.ty(ps[i]) is Ty::Fn(_) && !cx.types.has_error(ts[i]);
         if f.foreign.is_some() && handed && !(code_of(cx, at) is Code::Literal) {
-            cx.wrong(Rule::Type);
+            let p = rows(&cx.prog.params, f.params)[i];
+            tells(Rule::Type, cx.at, || told(f"`{show::text(cx, p.name)}` expects a closure"))
         }
     };
     u.read(cx, f.ret)
+}
+
+// Act `act` calls `f`, which does not come back, given `caps`: the path goes on past the `with` of each that
+// it aborts through.
+fn leaves(cx: &mut Cx, f: FnId, act: usize, caps: &Buf<CapArg>) with Alloc, Panic {
+    if cx.here.dead { return };
+    for a in caps, k in 0u32.. {
+        let CapArg::Name(n, _) = a else { continue };
+        let n = cx.names.of(n.as_bytes());
+        let Some(Bound::Cap(c)) = cx.lookup(n) else { continue };
+        let of = cx.cap_of(c);
+        if !(of.from is Source::Installed(_)) || of.depth != cx.here.depth { continue };
+        if !thrown::throws(cx, f, k) { continue };
+        throws(cx, c, act);
+        origin::aborts(cx, Some(c))
+    }
 }
 
 // Whether `f` is a C function that does more than compute (W-Link clause 2).
@@ -116,8 +182,18 @@ fn linking(cx: &Cx) -> Bool with Panic {
     cx.prog.handler(h).foreign is Some(Foreign::Link)
 }
 
+// Judges the owners lent from no binder's region to functions that allocate in them, which names the
+// region besides (R-Home clause 6). What one's callees allocate there is not judged.
+pub fn unplaced(cx: &Cx) with Alloc, Panic, Report {
+    for &(f, r, line) in &cx.unplaced {
+        if cx.fills.contains(&(f, r)) {
+            tells(Rule::Name, line, || owner::unplaced(&quote(Part::Whole, line)))
+        }
+    }
+}
+
 // Whether `f` names the region of its parameter `i`, an owner's, other than by that parameter
-// (R-Home clause 6). What its body reaches there is not judged.
+// (R-Home clause 6).
 fn beyond(cx: &Cx, f: Fn, i: usize) -> Bool with Alloc, Panic {
     let ps = rows(&cx.prog.params, f.params);
     let own = cx.types.brand(ps[i].ty) ?? return false;
@@ -143,42 +219,83 @@ fn value(cx: &mut Cx, c: &Call, l: LocalId) -> TyId with Alloc, Panic, Report, R
         Ty::Dyn(_, Mutability::Mut, _, _) => flow::writes(cx, l),
         // Its calls write what it holds (R-Dyn clause 7).
         Ty::Borrow(Mutability::Shared, u) => if cx.ty(u) is Ty::Dyn(_, Mutability::Mut, _, _) {
-            cx.wrong(Rule::Dyn);
+            tells(
+                Rule::Dyn,
+                cx.at,
+                || told(
+                    f"`{c.callee}` is a `&` of a `dyn mut` box, whose calls write its environment: call it through `&mut` or the box itself",
+                ),
+            )
         },
         _ => (),
     };
+    recall::moves(cx, l);
     if cx.local_of(l).code is Code::Literal { flow::emptied(cx) };
     if !c.targs.is_empty() {
-        cx.wrong(Rule::TypeArity);
+        tells(Rule::TypeArity, cx.at, || told(f"closures take no type arguments"))
     };
     let Some(f) = called(cx, t) else {
-        return if cx.types.has_error(t) { ERROR } else { cx.wrong(Rule::Type) }
+        if cx.types.has_error(t) { return ERROR };
+        return faulty(Rule::Type, cx.at, || told(f"`{c.callee}` is not callable"))
     };
     if cx.ty(t) is Ty::Fn(_) && cx.local_of(l).code is Code::None {
-        cx.wrong(Rule::FnValue);
+        tells(
+            Rule::FnValue,
+            cx.at,
+            || told(
+                f"`{c.callee}` is a fn value with no known summary: only closures bound by `let`, callback parameters and boxed closures (`Box<dyn Fn(…) -> …>`) can be called",
+            ),
+        )
     };
-    let (u, f) = callback(cx, f);
+    let (u, f) = callback(cx, f, Whom::Value(cx.local_of(l).name));
     let ps: Buf<Option<CapTy>> = Buf::new();
     for &p in cx.types.caps.at(f.caps) { ps.push(Some(p)) };
     if !ps.is_empty() {
         let Some(got) = given_all(cx, &c.caps) else { return ERROR };
         u.caps(cx, &ps, &got)
     } else if !c.caps.is_empty() {
-        cx.wrong(Rule::Arity);
+        tells(Rule::Arity, cx.at, || told(f"closures take no capability list; they capture"))
     };
     let ps: Buf<TyId> = Buf::from_slice(cx.types.tys(f.params));
     let at = cx.row.mark();
+    let boxed = !(cx.ty(t) is Ty::Fn(_));
+    let line = cx.at;
+    let found = if boxed && !c.args.is_empty() { Some(origin::finds(cx, l)) } else { None };
     let ts = u.args(cx, &ps, &c.args, &[]);
+    if let Some(v) = found { origin::runs_found(cx, v, line) };
+    if boxed { row::unboxes(cx, cx.local_of(l).name, &c.caps) };
     prove::reruns(cx, l);
     let is_callback = cx.local_of(l).code is Code::Callback;
-    if is_callback { prove::calls(cx, &ts) };
+    prove::calls(cx, &c.args, &ts);
     edge::aborts(cx, if is_callback { Taker::Callback(l) } else { Taker::Calls });
-    note_handed(cx, &ts);
+    if is_callback || !(cx.ty(t) is Ty::Fn(_)) {
+        // What a callback does with a handle is its caller's to say, who writes it.
+        if !is_callback { note_handed(cx, &ts) };
+        note_unseen(cx, &ts)
+    };
     let act = cx.row.next_act();
-    row::valued(cx, l, at);
+    recall::sees(cx, l);
+    recall::called(cx, l);
+    row::valued(cx, l, &c.caps, at);
     edge::follows(cx, act, &[]);
-    if cx.local_of(l).endless { return NEVER };
+    if cx.local_of(l).endless {
+        origin::runs_out(cx, l, ts.len(), c.caps.len());
+        edge::went(cx);
+        if !cx.here.dead {
+            for &(x, c) in &Buf::from_slice(&cx.here.throws) { if x == l { throws(cx, c, act) } }
+        };
+        return NEVER
+    };
     u.read(cx, f.ret)
+}
+
+// The path ends by an abort that act `act` takes to the `with` of `c`.
+fn throws(cx: &mut Cx, c: CapId, act: usize) with Alloc, Panic {
+    if cx.cap_of(c).depth == cx.here.depth {
+        cx.here.raised.push((c, act))
+    } else if !cx.here.thrown.contains(&c) {
+        cx.here.thrown.push(c)
+    }
 }
 
 // The `fn` type a call of a value of type `t` runs.
@@ -200,10 +317,16 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
     let Some(g) = named(cx, &p.cap) else { return ERROR };
     let n = cx.names.of(p.op.as_bytes());
     if n == name::WITH_LOCK && cx.effect_named(name::LOCK) == Some(g.of.effect) {
-        return locked(cx, &p.args)
+        return locked(cx, &p.cap, &p.args)
     };
-    let Some(o) = cx.prog.op(g.of.effect, n) else { return cx.wrong(Rule::Name) };
-    let u = performed(cx, g);
+    let Some(o) = cx.prog.op(g.of.effect, n) else {
+        return faulty(
+            Rule::Name,
+            cx.at,
+            || told(f"effect `{show::cap(cx, g.of, None)}` has no op `{p.op}`"),
+        )
+    };
+    let u = performed(cx, g, n);
     let ps: Buf<TyId> = Buf::new();
     for q in rows(&cx.prog.params, o.params) { ps.push(q.ty) };
     let clause = cx.here.clause;
@@ -225,31 +348,40 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
     };
     let at = cx.row.mark();
     let ts = u.args(cx, &ps, &p.args, &to);
+    value::early(cx, value::of_op(cx, o), &p.args);
     if let Some(c) = on {
-        aim::enters(cx, c);
+        prove::performs(cx, c);
         edge::aborts(cx, if o.kind is Kind::Raise { Taker::Code(c) } else { Taker::Calls })
     };
+    prove::calls(cx, &p.args, &ts);
     note_handed(cx, &ts);
+    note_unseen(cx, &ts);
     cx.here.clause = clause;
     let act = cx.row.next_act();
     row::performs(cx, &p.cap, o, &p.args, at);
-    if !passed.is_empty() { row::forwards(cx, &p.cap, o.name) };
+    let tied = false;
+    for a in &p.args { tied = tied || held::is_tied(cx, a) };
+    if tied || !passed.is_empty() { row::forwards(cx, &p.cap, o.name) };
     edge::follows(cx, act, &[]);
     for &l in &passed {
         held::recode(cx, l, Code::Held);
         flow::takes(cx, l)
     };
-    if let Some(c) = on {
-        if o.kind is Kind::Raise && !cx.here.dead && cx.cap_of(c).depth == cx.here.depth {
-            cx.here.raised.push((c, act))
-        }
+    if let Some(c) = on { if o.kind is Kind::Raise && !cx.here.dead { throws(cx, c, act) } };
+    if o.kind is Kind::Raise | Kind::Terminal {
+        if let Some(c) = on { origin::raises(cx, c, o.name, ts.len()) }
     };
     if o.kind is Kind::Raise { origin::aborts(cx, on) };
     // No clause of one answers.
     if o.kind is Kind::Raise | Kind::Terminal { return NEVER };
     let t = u.read(cx, o.ret);
     if let Some(c) = g.cap {
-        let state = loan::lends_state(cx, cx.cap_of(c), o, t);
+        let from = cx.cap_of(c);
+        let state = if let Some(of) = from.of {
+            loan::lends_state(cx, from.from, of, o, t)
+        } else {
+            false
+        };
         let lends = loan::result_lends(cx, o.ret, o.params, o.lends);
         origin::performed(cx, c, o.params, lends, state)
     };
@@ -257,15 +389,31 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
 }
 
 // `l.with_lock(&m, f)`: `m` a `Mutex[T]`, `f` a `fn(&mut T) -> U`, whose signature no op writes.
-fn locked(cx: &mut Cx, es: &Buf<Expr>) -> TyId with Alloc, Panic, Report, Refuse {
-    if es.len() != 2 { return cx.wrong(Rule::Arity) };
+fn locked(cx: &mut Cx, l: &String, es: &Buf<Expr>) -> TyId with Alloc, Panic, Report, Refuse {
+    if es.len() != 2 {
+        return faulty(
+            Rule::Arity,
+            cx.at,
+            || told(f"`with_lock` takes 2 arguments, {es.len()} given"),
+        )
+    };
     let m = expr(cx, &es[0], None);
+    let brought = cx.row.carry.top();
     let literal = bare(&es[1]) is Expr::Closure(_);
     if literal { origin::locks(cx, &es[0]) };
+    let (_, own) = cx.row.next();
     let f = expr(cx, &es[1], None);
     if literal { origin::unlocks(cx) };
+    row::locks(cx, l, &es[1], own, brought);
+    note_handed(cx, &[m]);
     let held = payload(cx, m);
-    if held.is_none() && !cx.types.has_error(m) { wrong(Rule::Type, line_of(cx, &es[0])) };
+    if held.is_none() && !cx.types.has_error(m) {
+        tells(
+            Rule::Type,
+            line_of(cx, &es[0]),
+            || told(f"`with_lock` takes `&Mutex[T]`, found `{show::ty(cx, m)}`"),
+        )
+    };
     let held = held ?? ERROR;
     let at = line_of(cx, &es[1]);
     // A payload holding its home's owner lives in a region of the mutex, which the callback binds
@@ -274,29 +422,44 @@ fn locked(cx: &mut Cx, es: &Buf<Expr>) -> TyId with Alloc, Panic, Report, Refuse
         Ty::Named(d, Some(Region::Home), _) => cx.prog.data(d).owned,
         _ => false,
     };
-    let Ty::Fn(f) = cx.ty(f) else {
-        if !cx.types.has_error(f) { wrong(Rule::Type, at) };
-        return ERROR
-    };
+    let given = f;
+    let shape = if let Ty::Fn(f) = cx.ty(f) { Some(cx.types.fn_of(f)) } else { None };
     let binds = if homed { 1 } else { 0 };
-    let shape = cx.types.fn_of(f);
-    let takes = cx.types.tys(shape.params).len();
-    if shape.regions != binds || !cx.types.caps.at(shape.caps).is_empty() || takes != 1 {
-        wrong(Rule::Type, at);
-        return ERROR
+    let fits = shape.is_some_and(|s| {
+        s.regions == binds
+            && cx.types.caps.at(s.caps).is_empty()
+            && cx.types.tys(s.params).len() == 1
+    });
+    let (Ty::Fn(f), true) = (cx.ty(f), fits) else {
+        if cx.types.has_error(given) { return ERROR };
+        let r = Region::Lost(cx.names.of(b"r"));
+        let held = if homed { cx.types.moved(held, Region::Home, r) } else { held };
+        return faulty(Rule::Type, at, || {
+            let of = if homed { "for<r: region> " } else { "" };
+            told(
+                f"`with_lock` expects `{of}fn(&mut {show::ty(cx, held)}) -> U`, found `{show::ty(cx, given)}`",
+            )
+        })
     };
-    let r = cx.prog.region(name::NONE);
+    let r = match cx.types.name_in(cx.types.fn_of(f), 0) {
+        Some(n) if homed => cx.prog.region(n),
+        _ => cx.prog.unbound_region(cx.names.of(b"lock")),
+    };
     let f = cx.types.opened(f, &[r]);
     let held = if homed { cx.types.moved(held, Region::Home, r) } else { held };
     let lent = cx.types.borrow(Mutability::Mut, held);
     let lent = cx.types.branded(lent, Some(r));
     let takes = cx.types.tys(f.params)[0];
     let takes = cx.types.branded(takes, Some(r));
-    if !admits_at(&cx.types, Variance::Contra, lent, takes) { wrong(Rule::Type, at) };
+    if !admits_at(&cx.types, Variance::Contra, lent, takes) {
+        tells(Rule::Type, at, || show::admitting(cx, lent, takes))
+    };
     // One that names the payload's region leaves the lock, which R-Escape reports.
     let rs: Buf<Region> = Buf::new();
     cx.types.regions(f.ret, &mut rs);
-    if rs.contains(&r) { ERROR } else { f.ret }
+    if !rs.contains(&r) { return f.ret };
+    tells(Rule::Escape, at, || say_escape::unlocks(cx, f.ret));
+    ERROR
 }
 
 // What the mutex that `t` borrows holds.
@@ -312,24 +475,47 @@ pub fn consumed(cx: &mut Cx, x: &String) -> TyId with Alloc, Panic, Report {
     let Some(t) = ended(cx, x) else { return UNIT };
     let lost = loses(cx, t);
     let raw = cx.here.unsafe_ && holds_raw(cx, t);
-    let fault = if lost.any(Owns::RESUMED) || cx.is_linear(t) && lost.any(Owns::ENDED) && !raw {
-        Some(Rule::Linear)
-    } else if cx.is_linear(t) || cx.types.has_error(t) {
-        None
-    } else {
-        Some(Rule::Forget)
-    };
-    if let Some(r) = fault {
-        cx.wrong(r);
+    let linear = cx.is_linear(t);
+    if lost.any(Owns::RESUMED) {
+        tells(
+            Rule::Linear,
+            cx.at,
+            || told(
+                f"`discard` would abandon the continuations `{x}: {show::ty(cx, t)}` may hold; a `Cont` is consumed only by `resume`/`cancel`, a `Queue` only by `drop_empty`",
+            ),
+        )
+    } else if linear && lost.any(Owns::ENDED) && !raw {
+        tells(
+            Rule::Linear,
+            cx.at,
+            || told(
+                f"`discard` runs nothing, and `{x}: {show::ty(cx, t)}` owns drop glue, a box or a tracked owner it would abandon without its destructor, storage reclaim or release; consume it with a method that destroys them",
+            ),
+        )
+    } else if !linear && !cx.types.has_error(t) {
+        let destructs = cx.destr(t) is Destr::Destruct;
+        tells(
+            Rule::Forget,
+            cx.at,
+            || if destructs {
+                told(
+                    f"`discard` would skip the destructor of destruct type `{show::ty(cx, t)}`; use `destroy`",
+                )
+            } else {
+                told(
+                    f"`discard` consumes only a linear value; `{show::ty(cx, t)}` is not linear: use `destroy`, or `forget` for a `forget` type",
+                )
+            },
+        )
     };
     UNIT
 }
 
 // The type of the local `x`, whose value ends here; `None` where it holds none this code may end.
 fn ended(cx: &mut Cx, x: &String) -> Option<TyId> with Alloc, Panic, Report {
-    let x = cx.names.of(x.as_bytes());
-    let Some(Bound::Local(l)) = cx.lookup(x) else {
-        cx.wrong(Rule::Name);
+    let n = cx.names.of(x.as_bytes());
+    let Some(Bound::Local(l)) = cx.lookup(n) else {
+        tells(Rule::Name, cx.at, || told(f"`{x}` is not a value in scope"));
         return None
     };
     held::named(cx, l);
@@ -358,7 +544,13 @@ pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Alloc, Panic, Report {
     if cx.lookup(n) is Some(Bound::Cap(_)) { return UNIT };
     let Some(t) = ended(cx, x) else { return UNIT };
     if !cx.types.has_error(t) && !(cx.destr(t) is Destr::Forget) {
-        cx.wrong(Rule::Forget);
+        tells(
+            Rule::Forget,
+            cx.at,
+            || told(
+                f"`forget` requires a `forget` type; `{show::ty(cx, t)}` must be destroyed or consumed",
+            ),
+        )
     };
     UNIT
 }
@@ -367,7 +559,7 @@ pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Alloc, Panic, Report {
 pub fn destroy(cx: &mut Cx, d: &DestroyExpr) -> TyId with Alloc, Panic, Report {
     let x = cx.names.of(d.var.as_bytes());
     let Some(Bound::Local(l)) = cx.lookup(x) else {
-        cx.wrong(Rule::Name);
+        tells(Rule::Name, cx.at, || told(f"`{d.var}` is not a value in scope"));
         return UNIT
     };
     par::names(cx, l);
@@ -376,10 +568,22 @@ pub fn destroy(cx: &mut Cx, d: &DestroyExpr) -> TyId with Alloc, Panic, Report {
     let held = flow::consumes(cx, l);
     let t = cx.local_of(l).ty;
     if (held || cx.here.dead) && cx.is_linear(t) {
-        cx.wrong(Rule::Linear);
+        tells(
+            Rule::Linear,
+            cx.at,
+            || told(
+                f"linear `{show::ty(cx, t)}` has no destructor; consume it with one of its consuming functions",
+            ),
+        )
     };
+    let act = cx.row.next_act();
     if let Some(cs) = &d.caps { note_end(cx, t, cs) } else { note_end(cx, t, &Buf::new()) };
+    cx.row.names(act, x);
     if !gone { destroyed(cx, d, l) };
+    if let Some(cs) = &d.caps { prove::enters(cx, cs) };
+    // Its glue may write by what the value holds.
+    prove::hidden(cx);
+    origin::does(cx, act);
     UNIT
 }
 
@@ -388,6 +592,12 @@ pub fn traced(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
     let t = expr(cx, e, None);
     let bytes = if let Some((_, e)) = cx.types.viewed(t) { e == U8 } else { false };
     let text = bytes || t == STR || t == NEVER;
-    if !text && !cx.types.has_error(t) { wrong(Rule::Type, line_of(cx, e)) };
+    if !text && !cx.types.has_error(t) {
+        tells(
+            Rule::Type,
+            line_of(cx, e),
+            || told(f"`event` takes a `Str` or a byte view, found `{show::ty(cx, t)}`"),
+        )
+    };
     UNIT
 }

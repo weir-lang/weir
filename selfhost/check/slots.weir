@@ -1,0 +1,234 @@
+// The values that code puts in raw storage, which reclaims what it holds with the `free` of its region
+// alone (docs/core.md R-TypeBound clauses 9 and 10).
+//
+// A store of a type parameter's values is the code's that is given an argument for it: each body
+// notes where it stores its own parameters', and what it gives another's; `stored` then follows the
+// one through the other, and judges each argument against the region it ends in.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast::{Expr, Mutability};
+use builtin::{Op, Raw};
+use check::cx::{Bound, Cx, LocalId};
+use check::decl::{EffectAt, Fn, Sort};
+use check::droprow::{ended_in};
+use check::ending::{End, end, judge};
+use check::expr::{bare};
+use check::fix::{Given};
+use check::installs::{note_stored};
+use check::numbers::{Renumber, Shifts, To, slides};
+use check::report::{Report, Rule};
+use check::row::{Follow};
+use check::say_drop::{Stock};
+use check::types::{Inst, NO_TYS, ParamId, Region, Ty, TyId};
+use elab::name;
+use table::{Span, put, rows};
+
+// `arg`, given for a parameter `of` that says nothing of what ends its values.
+struct Passed: forget copy {
+    of: ParamId,
+    arg: End,
+    // What each region the signature names is there.
+    regions: Span<(Region, Region)>,
+}
+
+pub struct Filled {
+    // The parameters whose values their code stores, and the region of each store.
+    stores: Buf<(ParamId, Region)>,
+    passed: Buf<Passed>,
+    regions: Buf<(Region, Region)>,
+    // The unit's locals that point to slots an `&mut` view shows already.
+    shown: Buf<LocalId>,
+}
+
+impl Filled {
+    pub fn new() -> Filled with Alloc {
+        Filled { stores: Buf::new(), passed: Buf::new(), regions: Buf::new(), shown: Buf::new() }
+    }
+
+    // How much is noted, to go back to by `leave`.
+    pub fn met(&self) -> (usize, usize) {
+        (self.stores.len(), self.passed.len())
+    }
+
+    pub fn leave(&mut self, met: (usize, usize)) with Free {
+        self.stores.truncate(met.0);
+        self.passed.truncate(met.1)
+    }
+
+    // Starts another unit.
+    pub fn enter(&mut self) with Free {
+        self.shown.clear()
+    }
+
+    // Counts its rows into where those noted after go.
+    pub fn counts(&self, at: &mut Shifts) with Panic {
+        at.filled += self.regions.len()
+    }
+
+    // Adds what `later`, renumbered, notes.
+    pub fn append(&mut self, later: Filled) with Alloc {
+        self.stores.append(&mut later.stores);
+        self.passed.append(&mut later.passed);
+        self.regions.append(&mut later.regions)
+    }
+}
+
+impl Renumber for Filled {
+    fn renumber(&mut self, to: To) with Panic {
+        self.stores.renumber(to);
+        for p in &mut self.passed {
+            p.of.renumber(to);
+            p.arg.renumber(to);
+            slides(&mut p.regions, to.at.filled)
+        };
+        self.regions.renumber(to)
+    }
+}
+
+// Notes what `f` publishes of the regions it stores its parameters' values in: `stores T in regions
+// r, …`, as `list` has it after `stores `.
+pub fn publish(cx: &mut Cx, f: Fn, list: &[u8]) with Alloc, Panic {
+    let (t, rs) = list.split_once_str(b" in regions ") ?? return;
+    let (of, to): (Buf<ParamId>, Buf<Region>) = (Buf::new(), Buf::new());
+    for p in rows(&cx.prog.tparams, f.tparams), i in f.tparams.at.. {
+        let n = cx.names.text(p.name);
+        match p.sort {
+            Sort::Type => if n == t { of.push(ParamId(i)) },
+            Sort::Region(r) => if rs.split_str(b", ").any(|s| s == n) { to.push(Region::Of(r)) },
+        }
+    };
+    if rs.split_str(b", ").any(|s| s == b"_") { to.push(Region::Ambient) };
+    for &p in &of { for &r in &to { cx.slots.stores.push((p, r)) } }
+}
+
+// The regions the code of the declaration of `p` stores its values in, once `stored` has run.
+pub fn regions_of(cx: &Cx, p: ParamId) -> Buf<Region> with Alloc {
+    let out: Buf<Region> = Buf::new();
+    for &(q, r) in &cx.slots.stores { if q == p { out.push(r) } };
+    out
+}
+
+// Notes the raw built-in `r`, given `args`, the pointer it fills of type `to`.
+pub fn note_store(cx: &mut Cx, r: Raw, args: &Buf<Expr>, to: TyId) with Alloc, Panic {
+    let i = match r {
+        PtrWrite | PtrSliceMut => 0,
+        PtrCopy | PtrMove => 1,
+        _ => return,
+    };
+    if args.len() <= i || is_shown(cx, &args[i]) { return };
+    let Ty::Ptr(region, t) = cx.ty(to) else { return };
+    for &p in &undeclared(cx, t) { cx.slots.stores.push((p, region)) }
+}
+
+// The parameters of this code that destroying a `t` destroys values of, no bound of which says how.
+fn undeclared(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    if !cx.types.has_params(t) { return Buf::new() };
+    let ps = ended_in(cx, t);
+    ps.retain(|&p| cx.prog.tparam(p).drops.is_none());
+    ps
+}
+
+// Whether pointer `e` is into slots that an `&mut` view shows: what is stored there was charged where
+// the view was made.
+fn is_shown(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return false };
+            cx.slots.shown.contains(&l)
+        },
+        Expr::Block(b) => if let Some(e) = &b.tail { is_shown(cx, e) } else { false },
+        Expr::Call(c) if !c.args.is_empty() => {
+            let n = cx.names.of(c.callee.as_bytes());
+            match cx.names.op(n) {
+                Some(Op::Raw(PtrOffset | PtrTag)) => is_shown(cx, &c.args[0]),
+                Some(Op::Raw(SlicePtr)) => is_view(cx, &c.args[0]),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+// Whether `e` is an `&mut` view that a local holds, or a borrow of what it shows.
+fn is_view(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return false };
+            cx.types.viewed(cx.local_of(l).ty) is Some((Mutability::Mut, _))
+        },
+        Expr::Borrow(_, p) => if let Expr::Deref(v, _) = bare(p) { is_view(cx, v) } else { false },
+        _ => false,
+    }
+}
+
+// Local `l` holds `e` from here on.
+pub fn holds(cx: &mut Cx, l: LocalId, e: &Expr) with Alloc, Panic {
+    if !(cx.ty(cx.local_of(l).ty) is Ty::Ptr(_, _)) { return };
+    let shown = is_shown(cx, e);
+    cx.slots.shown.retain(|&m| m != l);
+    if shown { cx.slots.shown.push(l) }
+}
+
+// Notes a use of code with the parameters `ps`, at `i`; its signature names the types `ts`.
+pub fn note_passed(cx: &mut Cx, f: Fn, ts: &[TyId], i: &Inst) with Alloc, Panic {
+    let given: Buf<(ParamId, TyId)> = Buf::new();
+    for &(p, t) in &i.types {
+        if cx.prog.tparam(p).drops.is_none() && !cx.types.has_error(t) { given.push((p, t)) }
+    };
+    if given.is_empty() { return };
+    let rs: Buf<Region> = Buf::new();
+    rs.push(Region::Ambient);
+    for p in rows(&cx.prog.tparams, f.tparams) {
+        if let Sort::Region(r) = p.sort { rs.push(Region::Of(r)) }
+    };
+    for &t in ts { cx.types.regions(t, &mut rs) };
+    let at: Buf<(Region, Region)> = Buf::new();
+    for &r in &rs { at.push((r, i.region(r))) };
+    let regions = put(&mut cx.slots.regions, &at);
+    for &(of, arg) in &given {
+        let arg = end(cx, arg, cx.at, false);
+        cx.slots.passed.push(Passed { of, arg, regions })
+    }
+}
+
+// Judges each argument whose values are stored, once every body is judged.
+pub fn stored(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
+    // The arguments given for each parameter.
+    let of: HashMap<ParamId, Buf<usize>> = HashMap::new();
+    for p in &cx.slots.passed, i in 0.. { of.get_or_insert_with(p.of, || Buf::new()).push(i) };
+    let met: HashSet<(ParamId, Region)> = HashSet::new();
+    let left = replace(&mut cx.slots.stores, Buf::new());
+    let judged: HashSet<(usize, Region)> = HashSet::new();
+    while let Some((p, r)) = left.pop() {
+        if !met.insert((p, r)) { continue };
+        cx.slots.stores.push((p, r));
+        if is_handlers(cx, p) { note_stored(cx, p, r) };
+        for &i in of.get(&p) ?? continue {
+            let k = cx.slots.passed[i];
+            let to = r;
+            for &(a, b) in rows(&cx.slots.regions, k.regions) { if a == r { to = b } };
+            for &q in &undeclared(cx, k.arg.ty) { left.push((q, to)) };
+            if judged.insert((i, to)) { reclaimed(cx, f, k, to) }
+        }
+    }
+}
+
+// Whether `p` is a type parameter of a handler.
+fn is_handlers(cx: &Cx, p: ParamId) -> Bool with Panic {
+    for h in &cx.prog.handlers {
+        if h.tparams.at <= p.0 && p.0 < h.tparams.at + h.tparams.len { return true }
+    };
+    false
+}
+
+// Judges that `free` of `r` alone reclaims what `k` gives.
+fn reclaimed(cx: &mut Cx, f: &Follow, k: Passed, r: Region) with Alloc, Panic, Report {
+    let effect = cx.effect_named(name::FREE) ?? return;
+    let caps: Buf<Given> = Buf::new();
+    caps.push(Given { of: EffectAt { effect, args: NO_TYS }, region: Some(r), cap: None });
+    // What the pool of raw storage lacks is the argument's fault.
+    judge(cx, k.arg, caps, Rule::TypeBound, Stock::Raw(r, k.of), Some(f))
+}

@@ -1,0 +1,211 @@
+// The bytes that the clauses of an allocator make storage of its own region (docs/core.md R-UnsafeScope
+// clause 10): places under a field of the state, lent to the region for as long as the instance lives. So
+// the state holds a shared loan of each where any of its clauses starts, and what ends one is a fault
+// there (R-Loan clause 16).
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::map::{HashMap};
+use builtin::{Op, Raw};
+use check::cx::{Cx, LocalId, Self_};
+use check::decl::{HandlerId};
+use check::excl::{Spot};
+use check::lent::{Run};
+use check::origin;
+use check::origin::{Act, Callee, NONE, ValId};
+use check::path::{Place, SELF, Step, leads};
+use check::report::{Report, Rule};
+use check::say_loan;
+use check::web::{Dep, How, LIVE, What};
+use elab::name::{Name};
+use table::{rows};
+
+// Such a place, from the field on, and where the borrow of it is taken.
+pub struct Lent {
+    steps: Buf<Step>,
+    pub at: u32,
+}
+
+impl Clone for Lent {
+    fn clone(&self) -> Lent with Alloc {
+        Lent { steps: self.steps.clone(), at: self.at }
+    }
+}
+
+// By handler.
+pub struct Bytes {
+    by: HashMap<HandlerId, Buf<Lent>>,
+}
+
+impl Bytes {
+    pub fn new() -> Bytes with Alloc {
+        Bytes { by: HashMap::new() }
+    }
+
+    // What the clauses of `h` lend its region.
+    pub fn of(&self, h: HandlerId) -> Option<&{self} Buf<Lent>> {
+        self.by.get(&h)
+    }
+
+    // They lend `more` too; whether any was new.
+    pub fn adds(&mut self, h: HandlerId, more: &[Lent]) -> Bool with Alloc, Panic {
+        let all: Buf<Lent> = if let Some(ls) = self.by.get(&h) { ls.clone() } else { Buf::new() };
+        let n = all.len();
+        for l in more { if !all.iter().any(|x| x.steps == l.steps) { all.push(l.clone()) } };
+        let news = all.len() != n;
+        if news {
+            self.by.insert(h, all);
+        };
+        news
+    }
+}
+
+// The handler whose clause or `finally` the code is, where it is an allocator with a region of its own.
+fn allocator(cx: &Cx) -> Option<HandlerId> with Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return None };
+    let e = cx.prog.handler(h).effect?;
+    if cx.prog.effect(e.effect).regional && cx.prog.handler(h).serves.is_none() {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+// The operands of the unit's `bytes_storage` calls.
+fn operands(cx: &Cx) -> Buf<ValId> with Alloc, Panic {
+    let out: Buf<ValId> = Buf::new();
+    for c in &cx.here.trace.calls {
+        if !(c.what is Callee::Built(Op::Raw(Raw::BytesStorage))) { continue };
+        if let Some(&v) = rows(&cx.here.trace.lists, c.args).first() {
+            if v != NONE { out.push(v) }
+        }
+    };
+    out
+}
+
+// The borrows of places under a field of the state that operand `v` is one of; none where it may be
+// another.
+pub fn sources(cx: &Cx, v: ValId) -> Buf<ValId> with Alloc, Panic {
+    let out: Buf<ValId> = Buf::new();
+    let Some(p) = origin::lent_place(&cx.here.trace, v) else { return out };
+    if under_state(cx, p).is_some() {
+        out.push(v);
+        return out
+    };
+    // A local that only such operands name, and only such borrows are bound to.
+    let named = rows(&cx.here.trace.steps, p.steps);
+    if !(named is [Step::Star]) || !origin::is_local(p.root) { return out };
+    let given = operands(cx);
+    for r in &cx.here.trace.rows {
+        let other = match r.act {
+            Takes(u, l) => l.place.root == p.root && !given.contains(&u),
+            Reads(_, q) | Stores(q, _, _) | Writes(q) => q.root == p.root,
+            Binds(l, u) if l == p.root => {
+                let from = if u == NONE { None } else { origin::lent_place(&cx.here.trace, u) };
+                let is = from.is_some_and(|q| under_state(cx, q).is_some());
+                if is { out.push(u) };
+                !is
+            },
+            _ => false,
+        };
+        if other {
+            out.clear();
+            return out
+        }
+    };
+    out
+}
+
+// The steps from the state to `p`, where that is a place under a field of it.
+fn under_state(cx: &Cx, p: Place) -> Option<Buf<Step>> with Alloc, Panic {
+    if p.past { return None };
+    let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+    if p.root == SELF { return if steps.is_empty() { None } else { Some(steps) } };
+    let f = cx.here.fields.iter().find(|x| x.1 == p.root)?.0;
+    steps.insert(0, Step::Field(f));
+    Some(steps)
+}
+
+// Notes what the unit lends its handler's region; whether any was new.
+pub fn notes(cx: &mut Cx) -> Bool with Alloc, Panic {
+    let h = allocator(cx) ?? return false;
+    let found: Buf<Lent> = Buf::new();
+    for &v in &operands(cx) {
+        for &u in &sources(cx, v) {
+            let steps = origin::lent_place(&cx.here.trace, u).and_then(
+                |p| under_state(cx, p),
+            ) ?? continue;
+            found.push(Lent { steps, at: cx.here.trace.val(u).1 })
+        }
+    };
+    cx.served.adds(h, &found)
+}
+
+// What the unit's code has lent its handler's region.
+pub struct Serving {
+    // Each loan, and where it was taken.
+    loans: Buf<(Dep, Lent)>,
+    // The borrows that take one again: the operands, and what they are read out of.
+    again: Buf<ValId>,
+}
+
+impl Serving {
+    pub fn new() -> Serving with Alloc {
+        Serving { loans: Buf::new(), again: Buf::new() }
+    }
+}
+
+// The state holds the loans, where the unit starts.
+pub fn enters(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
+    let h = allocator(cx) ?? return;
+    let ls: Buf<Lent> = if let Some(ls) = cx.served.by.get(&h) { ls.clone() } else { return };
+    let to = r.dep(What::Region);
+    for l in &ls {
+        let own = if let Some(Field(f)) = l.steps.first() { field_of(cx, *f) } else { None };
+        let place = match own {
+            Some(x) => r.u.walks(cx, x, &l.steps[1..]),
+            None => r.u.walks(cx, SELF, &l.steps),
+        };
+        let Some((s, _)) = place else { continue };
+        let d = r.u.rests(&s);
+        r.serving.loans.push((d, l.clone()));
+        r.u.holds(to, d)
+    };
+    for &v in &operands(cx) {
+        r.serving.again.push(v);
+        for &u in &sources(cx, v) { r.serving.again.push(u) }
+    }
+}
+
+fn field_of(cx: &Cx, f: Name) -> Option<LocalId> {
+    cx.here.fields.iter().find(|x| x.0 == f).map(|x| x.1)
+}
+
+// The loans that `v` takes again, where it is a borrow that does.
+pub fn retaken(cx: &Cx, r: &Run, v: ValId) -> Buf<Dep> with Alloc, Panic {
+    let out: Buf<Dep> = Buf::new();
+    if !r.serving.again.contains(&v) { return out };
+    let Some(p) = origin::lent_place(&cx.here.trace, v) else { return out };
+    let steps = under_state(cx, p) ?? return out;
+    for (d, l) in &r.serving.loans {
+        if leads(&steps, &l.steps) && leads(&l.steps, &steps) { out.push(*d) }
+    };
+    out
+}
+
+// Tells of the loans that what the code just did ended.
+pub fn judge(cx: &Cx, r: &mut Run) with Alloc, Panic, Report {
+    if r.serving.loans.is_empty() { return };
+    let to = r.dep(What::Region);
+    let hs = r.u.of(to);
+    if hs.iter().all(|h| h.end == LIVE) { return };
+    for h in &hs {
+        if h.end == LIVE { continue };
+        let e = r.u.web.end_of(h.end);
+        if !(e.how is How::Written) { continue };
+        let at = r.serving.loans.iter().find(|x| x.0 == h.of).map(|x| x.1.at) ?? continue;
+        let u = &r.u;
+        tells(Rule::Loan, e.line, || say_loan::served(cx, u, h.of, at, e))
+    };
+    hs.retain(|h| h.end == LIVE);
+    r.u.put(to, hs)
+}

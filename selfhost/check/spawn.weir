@@ -1,0 +1,180 @@
+// What code that another thread may run captures (docs/core.md R-Spawn clauses 5 to 7, 14 and 17): a task
+// that an executor may start on another thread, and a callback for a `portable` parameter. All that
+// it reaches is to be usable there, the clauses it enters among it, and it writes nothing it captured.
+//
+// A private function's executor whose bound does not say `cross` is one its callers choose, and answer
+// for (R-Bound), as they do for a capability whose token its bound does not say may go.
+use std::buf::{Buf};
+use ast::{BoundOptIn, Dispatch};
+use check::cx::{Cx};
+use check::decl::{Held};
+use check::moves::{Arg, Hold, Keeper, Moves, Runs};
+use check::nature::{Nature};
+use check::portable;
+use check::portable::{Stays};
+use check::report::{Report, Rule};
+use check::row::{By, Follow, Unit_, cap_at, is_one};
+use check::say_bound::{because};
+use check::say_task;
+use check::say_task::{Fail};
+use check::supply::{Need, What};
+use check::types::{Ty};
+use elab::name::{Name};
+use table::{rows};
+
+// Judges all that is handed over; what the units need of their parameters for it goes to `needs`.
+pub fn spawned(cx: &mut Cx, f: &Follow, m: &Moves, needs: &mut Buf<(usize, Need)>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    for ps in &m.points, u in 0.. {
+        for &p in ps {
+            for &a in rows(&m.args, p.args) {
+                // The executors that may start it elsewhere unless their bounds say otherwise.
+                let open: Buf<u32> = Buf::new();
+                match a.to {
+                    Runs => continue,
+                    Shares => (),
+                    Task => {
+                        let Runs::Op(b, op, _) = p.runs else { continue };
+                        if !crosses(cx, f, u, b, op) {
+                            open = undecided(cx, f, u, b, op);
+                            if open.is_empty() { continue }
+                        }
+                    },
+                };
+                let tokens: Buf<(u32, By)> = Buf::new();
+                let wrote = rows(&m.wrote, a.wrote);
+                let line = if a.to is Shares { a.at } else { p.line };
+                let fails = stays(cx, f, m, u, a, &mut tokens);
+                for &why in &fails {
+                    if open.is_empty() {
+                        // What the call does with it is judged before.
+                        tells(
+                            Rule::Spawn,
+                            line,
+                            || say_task::child(cx, f, u, why, wrote).until(p.line),
+                        );
+                        continue
+                    };
+                    for &of in &open {
+                        let n = Need { of, is: What::Is(Nature::Local) };
+                        needs.push((u, n));
+                        let t = say_task::child(cx, f, u, why, wrote);
+                        because(cx, u, n, Rule::Spawn, line, &t)
+                    }
+                };
+                if !fails.is_empty() { continue };
+                // What it captured is to blame before where it starts (clause 18).
+                for &(of, b) in &tokens {
+                    let n = Need { of, is: What::Is(Nature::Portable) };
+                    needs.push((u, n));
+                    let t = say_task::child(cx, f, u, Fail::Token(b), wrote);
+                    because(cx, u, n, Rule::Spawn, line, &t)
+                }
+            }
+        }
+    }
+}
+
+// Why code `a` is to stay on its thread, if it is; the parameters of `u` whose tokens do unless their
+// bounds say otherwise go to `tokens`, with what it is that has them.
+fn stays(
+    cx: &mut Cx,
+    f: &Follow,
+    m: &Moves,
+    u: usize,
+    a: Arg,
+    tokens: &mut Buf<(u32, By)>,
+) -> Buf<Fail> with Alloc, Panic {
+    let out: Buf<Fail> = Buf::new();
+    let adds = |w: Fail| -> Unit { if !out.contains(&w) { out.push(w) } };
+    for &(h, w) in rows(&m.holds, a.stored) {
+        match h {
+            Stays => match (w.by, w.at) {
+                (Keeper::Local(l), Some(x)) if l != x => adds(Fail::Borrows(l, x)),
+                _ => adds(Fail::Value(w.at, w.ty)),
+            },
+            State(b) => if portable::held(cx, f, u, b) is Stays::Always {
+                let by = if let Keeper::Local(l) = w.by { Some(l) } else { None };
+                adds(Fail::State(by, b))
+            },
+            Callback(g) => if !is_portable(cx, f, u, g) {
+                adds(if a.callback == Some(g) { Fail::Is(g) } else { Fail::Callback(g) })
+            },
+            Fields => if f.units[u].is is Unit_::Glue(_) { adds(Fail::Glued) },
+            Token(_) | Behind(_) | Aborts(_) | Throws(_) | Frame(_) | Answer => (),
+        }
+    };
+    let enters = rows(&m.by, a.enters);
+    for &b in enters {
+        // One that another of them was given is that one's to say.
+        if enters.iter().any(
+            |x| !is_one(*x, b) && f.reached(cx, u, *x)[1..].iter().any(|g| is_one(*g, b)),
+        ) {
+            continue
+        };
+        match portable::token(cx, f, u, b) {
+            Never => (),
+            Unless(i) => tokens.push((i, b)),
+            Always => adds(Fail::Token(b)),
+        }
+    };
+    for &b in rows(&m.by, a.backs) {
+        if enters.iter().any(|x| is_one(*x, b)) { continue };
+        match portable::token(cx, f, u, b) {
+            Never => (),
+            Unless(i) => tokens.push((i, b)),
+            Always => adds(Fail::Back(b)),
+        }
+    };
+    if let Some(l) = a.unseen { adds(Fail::Unseen(l)) };
+    if a.writes { adds(Fail::Writes) };
+    if a.through && a.to is Shares { adds(Fail::Through) };
+    // What it holds an `&mut` of the code around it may write too (clauses 7 and 19).
+    if !(a.through && a.to is Shares) {
+        for &l in rows(&m.wrote, a.muts) { adds(Fail::Exclusive(l, a.to is Shares)) }
+    };
+    out
+}
+
+// The parameters of `u` that run op `op` of `b`, which may start a task on another thread.
+fn undecided(cx: &Cx, f: &Follow, u: usize, b: By, op: Name) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    // One that forwards its tasks is to say itself that they may.
+    if b is By::Installed(_, _, _) { return out };
+    for &b in &f.executors(cx, u, b, op) { if let By::Param(i) = b { out.push(i) } };
+    out
+}
+
+// Whether what runs op `op` of `b` may start a task on another thread.
+pub fn crosses(cx: &Cx, f: &Follow, u: usize, b: By, op: Name) -> Bool with Alloc, Panic {
+    // One that forwards its tasks is to say itself that they may.
+    if let By::Installed(h, _, _) = b {
+        if !(cx.prog.handler(h).dispatch is Dispatch::Cross) { return false }
+    };
+    f.executors(cx, u, b, op).iter().any(
+        |b| match *b {
+            Installed(h, _, _) => cx.prog.handler(h).dispatch is Dispatch::Cross,
+            Param(i) => {
+                let t = cap_at(cx, f.caps_of(cx, u), i) ?? return false;
+                let ins = cx.types.opt_ins.at(cx.types.bound_of(t.bound).opt_in);
+                ins.iter().any(|x| *x is BoundOptIn::Cross)
+            },
+            Closure(k) => {
+                let t = f.owned_ty(cx, k) ?? return false;
+                let ins = cx.types.opt_ins.at(cx.types.bound_of(t.bound).opt_in);
+                ins.iter().any(|x| *x is BoundOptIn::Cross)
+            },
+            _ => false,
+        },
+    )
+}
+
+// Whether callback parameter `g` of unit `u` is declared `portable`, or is a task itself.
+pub fn is_portable(cx: &Cx, f: &Follow, u: usize, g: u32) -> Bool with Panic {
+    let p = f.param_of(cx, u, g) ?? return true;
+    if !(p.held is Held::No) { return true };
+    if let Ty::Fn(t) = cx.ty(p.ty) { cx.types.fn_of(t).portable } else { true }
+}

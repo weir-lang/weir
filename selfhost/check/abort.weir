@@ -1,29 +1,124 @@
-// The consumer a type designates for an abort, `#[on_abort = g]` (docs/core.md R-Canonical clauses
-// 1 to 3).
+// The consumer a type designates for an abort, `#[on_abort = g]`, and what a guard that names a value
+// alone runs (docs/core.md R-Canonical clauses 1 to 3 and 6).
+use std::buf::{Buf};
 use ast::{Destr};
-use check::cx::{Cx};
-use check::decl::{Data, Fn, Item};
-use check::report::{Report, Rule};
-use check::types::{Ty, UNIT};
+use check::canon::{fits};
+use check::cx::{CapId, Cx, LocalId};
+use check::decl::{Data, EffectAt, Fn, FnId, Item};
+use check::report::{Report, Rule, told};
+use check::row;
+use check::show;
+use check::types::{Inst, Ty, TyId, UNIT};
+use elab::name::{Name};
 use table::{rows};
 
-pub fn consumers(cx: &mut Cx) with Panic, Report {
+// Judges `e on_abort x`, at `whole`, `x` being `l`: its type designates a consumer, and each capability
+// that takes is in scope, the innermost of its instance. Answers what runs, and what it is given.
+pub fn guarded(cx: &mut Cx, l: LocalId, whole: u32) -> Option<(FnId, Buf<CapId>)> with
+    Alloc,
+    Panic,
+    Report,
+{
+    let t = cx.local_of(l).ty;
+    if cx.types.has_error(t) { return None };
+    let Some(n) = designated(cx, t) else {
+        // The payload's consumer would take it and leave the box's storage unfreed.
+        let held = if let Ty::Boxed(_, u) = cx.ty(t) { designated(cx, u) } else { None };
+        tells(Rule::Canonical, cx.at, || {
+            let of = show::ty(cx, t);
+            let Some(g) = held else {
+                return told(f"`{of}` designates no canonical abort consumer")
+            };
+            let (g, x) = (show::text(cx, g), show::local(cx, l));
+            told(
+                f"`{of}` is a box, and `{g}` consumes what it holds: move it out, which frees the box, `on_abort {{ let v = unbox[c]({x}); {g}(v) }}`",
+            )
+        });
+        return None
+    };
+    // One that is no consumer is the declaration's fault.
+    let Some(Item::Fn(id)) = cx.item(n) else { return None };
+    let f = cx.prog.fun(id);
+    if f.params.count() != 1 { return None };
+    let p = rows(&cx.prog.params, f.params)[0].ty;
+    let at = Inst::new();
+    if !fits(&mut cx.types, p, t, f.tparams, &mut at) { return None };
+    let here: Buf<CapId> = Buf::new();
+    cx.caps_in(&mut here);
+    let given: Buf<CapId> = Buf::new();
+    for i in 0..f.caps.count() {
+        let c = rows(&cx.prog.caps, f.caps)[i].ty ?? return None;
+        let want = cx.types.all_at(c.args, &at);
+        let want = cx.types.bare_all(want);
+        let found: Option<CapId> = None;
+        for &h in &here {
+            let of = cx.cap_of(h).of ?? continue;
+            if found.is_some() || !cx.prog.includes(of.effect, c.effect) { continue };
+            if cx.types.bare_all(of.args) == want { found = Some(h) }
+        };
+        let Some(h) = found else {
+            tells(Rule::Canonical, cx.at, || {
+                let e = show::cap(cx, EffectAt { effect: c.effect, args: want }, None);
+                told(
+                    f"canonical consumer `{show::text(cx, f.name)}` of `{show::ty(cx, t)}` needs a `{e}` capability, and none is in scope here",
+                )
+            });
+            return None
+        };
+        given.push(h)
+    };
+    row::guards(cx, id, &given, whole);
+    Some((id, given))
+}
+
+// The consumer that type `t` designates.
+fn designated(cx: &Cx, t: TyId) -> Option<Name> with Panic {
+    let Ty::Named(d, _, _) = cx.ty(t) else { return None };
+    cx.prog.data(d).on_abort
+}
+
+pub fn consumers(cx: &mut Cx) with Alloc, Panic, Report {
     for i in 0..cx.prog.datas.len() {
         let d = cx.prog.datas[i];
         let Some(g) = d.on_abort else { continue };
+        if d.site.given { continue };
         unit(cx.names.text(d.name));
         cx.at = d.site.line;
         if !(d.destr is Destr::Linear) {
-            cx.wrong(Rule::Canonical);
+            tells(
+                Rule::Canonical,
+                cx.at,
+                || told(
+                    f"`#[on_abort = {show::text(cx, g)}]` requires a linear type; `{show::text(cx, d.name)}` already has a destruction policy",
+                ),
+            )
         };
-        let Some(Item::Fn(g)) = cx.item(g) else {
-            cx.wrong(Rule::Canonical);
+        let Some(Item::Fn(f)) = cx.item(g) else {
+            tells(
+                Rule::Canonical,
+                cx.at,
+                || told(f"canonical consumer `{show::text(cx, g)}` is not a function"),
+            );
             continue
         };
-        let g = cx.prog.fun(g);
-        cx.at = g.site.line;
-        if !takes(cx, d, g) || g.ret != UNIT {
-            cx.wrong(Rule::Canonical);
+        let f = cx.prog.fun(f);
+        if !takes(cx, d, f) {
+            tells(
+                Rule::Canonical,
+                f.site.line,
+                || told(
+                    f"canonical consumer `{show::text(cx, g)}` must take exactly one `{show::text(cx, d.name)}` by value",
+                ),
+            )
+        };
+        if f.ret != UNIT {
+            tells(
+                Rule::Canonical,
+                f.site.line,
+                || told(
+                    f"canonical consumer `{show::text(cx, g)}` must return `Unit`, not `{show::ty(cx, f.ret)}`",
+                ),
+            )
         }
     }
 }

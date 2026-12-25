@@ -1,0 +1,238 @@
+// Who owns the continuations a value holds, itself or in a queue or a table (docs/core.md
+// R-ContCapture clauses 2 and 3): the handler whose clause the code is in, nobody yet, or code that
+// is not here. Only the handler's own are resumed, cancelled, queued and stored in its state.
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display};
+use ast::{Expr};
+use builtin::{Op, Tasks};
+use check::cx::{Bound, Cx, LocalId, Self_};
+use check::decl::{Item};
+use check::expr::{bare, line_of};
+use check::kind::{Owns};
+use check::report::{Report, Rule, Told, told};
+use check::say_escape;
+use check::say_escape::{Leaving};
+use check::show;
+use check::types::{Ty, TyId};
+use elab::name;
+use table::{rows};
+
+pub enum Whose: forget copy {
+    // None yet: a queue no continuation is in.
+    Fresh,
+    Own,
+    Foreign,
+}
+
+impl Eq for Whose = DeriveEq;
+
+impl Whose {
+    // Whose what comes from either is.
+    pub fn or(self, o: Whose) -> Whose {
+        if self is Foreign || o is Foreign {
+            Foreign
+        } else if self is Own || o is Own {
+            Own
+        } else {
+            Fresh
+        }
+    }
+}
+
+// What the operands of the expression being judged hold, and what the one judged last does.
+pub struct Held: forget copy {
+    pub sum: Whose,
+    pub last: Whose,
+}
+
+pub const NOTHING: Held = Held { sum: Whose::Fresh, last: Whose::Fresh };
+
+// Starts an expression: what the operands before it hold.
+pub fn starts(cx: &mut Cx) -> Whose {
+    replace(&mut cx.here.held.sum, Whose::Fresh)
+}
+
+// Ends the expression `e`, of type `t`, begun where the operands before it held `outer`.
+pub fn made(cx: &mut Cx, e: &Expr, t: TyId, outer: Whose) with Alloc, Panic {
+    let sum = cx.here.held.sum;
+    let own = if cx.owns(t).any(Owns::RESUMED) || cx.types.has_error(t) {
+        of_value(cx, e, sum)
+    } else if bare(e) is Expr::Break(_, _) {
+        // Its loop's.
+        sum
+    } else {
+        Whose::Fresh
+    };
+    cx.here.held = Held { sum: outer.or(own), last: own }
+}
+
+// Whose the value of `e` is, whose operands hold `sum`.
+fn of_value(cx: &mut Cx, e: &Expr, sum: Whose) -> Whose with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let n = cx.names.of(x.as_bytes());
+            // A variant with no payload holds none.
+            if cx.lookup(n).is_none() { Whose::Fresh } else { of_place(cx, e) }
+        },
+        Expr::Field(_, _) | Expr::Deref(_, _) => of_place(cx, e),
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            match cx.names.op(n) {
+                Some(Op::Tasks(Tasks::Pop)) => if let Some(q) = c.args.first() {
+                    of_place(cx, q)
+                } else {
+                    Whose::Foreign
+                },
+                Some(Op::Tasks(_)) => match sum {
+                    Fresh => if c.args.is_empty() { Whose::Fresh } else { Whose::Own },
+                    w => w,
+                },
+                Some(Op::Slot(_)) => Whose::Own,
+                Some(_) => sum,
+                None => {
+                    let made = cx.lookup(n).is_none() && cx.item(n) is Some(Item::Variant(_, _));
+                    if made { sum } else { Whose::Foreign }
+                },
+            }
+        },
+        Expr::Perform(_) => Whose::Foreign,
+        // What crosses the `with` is no clause's any more.
+        Expr::With(_) | Expr::WithCanon(_) => if sum is Fresh { sum } else { Whose::Foreign },
+        _ => sum,
+    }
+}
+
+// Whose what the place `e` holds is.
+pub fn of_place(cx: &mut Cx, e: &Expr) -> Whose with Alloc, Panic {
+    let Some((w, t)) = placed(cx, e) else { return Whose::Foreign };
+    if cx.ty(t) is Ty::Borrow(_, _) { Whose::Foreign } else { w }
+}
+
+// The same, with the place's type: none where it is past a borrow or a handle, or no place.
+fn placed(cx: &mut Cx, e: &Expr) -> Option<(Whose, TyId)> with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let n = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(n) else { return None };
+            Some((of_local(cx, l), cx.local_of(l).ty))
+        },
+        Expr::Field(b, f) => {
+            let f = cx.names.of(f.as_bytes());
+            if let Expr::Var(x) = bare(b) {
+                let n = cx.names.of(x.as_bytes());
+                if n == name::SELF && cx.lookup(n).is_none() {
+                    let Self_::State(h, _) = cx.here.self_ else { return None };
+                    let w = if cx.here.depth == 0 { Whose::Own } else { Whose::Foreign };
+                    for p in rows(&cx.prog.params, cx.prog.handler(h).fields) {
+                        if p.name == f { return Some((w, p.ty)) }
+                    };
+                    return None
+                }
+            };
+            let (w, t) = placed(cx, b)?;
+            let Ty::Named(d, _, args) = cx.ty(t) else { return None };
+            for i in 0..cx.prog.fields(d).len() {
+                let p = cx.prog.fields(d)[i];
+                if p.name != f { continue };
+                let i = cx.prog.inst(&cx.types, cx.prog.data(d).tparams, args);
+                return Some((w, cx.types.at(p.ty, &i)))
+            };
+            None
+        },
+        Expr::Deref(b, _) => {
+            let (w, t) = placed(cx, b)?;
+            if let Ty::Boxed(_, u) = cx.ty(t) { Some((w, u)) } else { None }
+        },
+        _ => None,
+    }
+}
+
+// Whether the code is a clause's or a `finally`'s, which alone own continuations.
+fn is_owner(cx: &Cx) -> Bool {
+    cx.here.clause.is_some() && cx.here.depth == 0
+}
+
+// Whose what `l` holds is: a closure owns none of what is around it.
+fn of_local(cx: &Cx, l: LocalId) -> Whose with Panic {
+    let at = cx.local_of(l);
+    if at.depth < cx.here.depth { Whose::Foreign } else { at.whose }
+}
+
+// `l` holds what the last expression made.
+pub fn binds(cx: &mut Cx, l: LocalId) with Panic {
+    gives(cx, l, cx.here.held.last)
+}
+
+pub fn gives(cx: &mut Cx, l: LocalId, w: Whose) with Panic {
+    cx.locals[usize::from(l.0)].whose = w
+}
+
+// Judges a `resume` or a `cancel` of what `l` holds.
+pub fn drives(cx: &Cx, l: LocalId) with Alloc, Panic, Report {
+    if !is_owner(cx) || of_local(cx, l) is Foreign {
+        tells(Rule::ContCapture, cx.at, || foreign(f"continuation `{show::local(cx, l)}`"))
+    }
+}
+
+fn foreign<T: Display>(what: &T) -> Told with Alloc {
+    told(
+        f"{what} is not this code's: only a clause or `finally` owns its handler's continuations, and not what crossed an op, call or `with` boundary or is reached through a borrow",
+    )
+}
+
+// Judges that the operand made last, at `line`, is the code's, where a table takes it.
+pub fn parks(cx: &Cx, line: u32) with Alloc, Report {
+    if cx.here.held.last is Foreign {
+        tells(Rule::ContCapture, line, || foreign("the stored continuation"))
+    }
+}
+
+// Judges a store of the value made last, at `line`, in the place `p`: the handler's state takes none
+// but its own, and a local has what it is given.
+pub fn stores(cx: &mut Cx, p: &Expr, line: u32) with Alloc, Panic, Report {
+    let w = cx.here.held.last;
+    let at = bare(p);
+    while let Expr::Field(b, _) = at { at = bare(b) };
+    let Expr::Var(x) = at else { return };
+    let n = cx.names.of(x.as_bytes());
+    match cx.lookup(n) {
+        Some(Bound::Local(l)) => {
+            let whole = bare(p) is Expr::Var(_);
+            let had = cx.local_of(l).whose;
+            gives(cx, l, if whole { w } else { had.or(w) })
+        },
+        _ => if n == name::SELF && w is Foreign {
+            tells(Rule::ContCapture, line, || foreign("the stored value"))
+        },
+    }
+}
+
+// Judges a `push` into the queue at `q` of the continuation made last, at `line`. A queue of the code's
+// becomes the handler's by it.
+pub fn pushes(cx: &mut Cx, q: &Expr, line: u32) with Alloc, Panic, Report {
+    let (into, k) = (of_place(cx, q), cx.here.held.last);
+    let outside = !is_owner(cx);
+    if outside || k is Foreign {
+        tells(Rule::ContCapture, line, || foreign("the pushed continuation"))
+    };
+    if outside || into is Foreign {
+        tells(Rule::ContCapture, line_of(cx, q), || foreign("the queue pushed into").until(cx.at))
+    };
+    if outside || into is Foreign || k is Foreign { return };
+    let Expr::Var(x) = bare(q) else { return };
+    let n = cx.names.of(x.as_bytes());
+    if let Some(Bound::Local(l)) = cx.lookup(n) { gives(cx, l, into.or(k)) }
+}
+
+// Judges the value of a clause, of type `t`, which becomes its `with`'s and outlives the handler.
+pub fn answers(cx: &mut Cx, t: TyId, line: u32) with Alloc, Panic, Report {
+    if cx.here.held.last is Own && cx.owns(t).any(Owns::RESUMED) {
+        tells(
+            Rule::ContCapture,
+            line,
+            || told(
+                f"{say_escape::leaving(cx, Leaving::Value)} outlives the handler's state, and it holds a continuation of it",
+            ),
+        )
+    }
+}

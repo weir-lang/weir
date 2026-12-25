@@ -1,0 +1,158 @@
+// The entry of a function copied for the rows of its type parameters (elab::rows), whose module publishes
+// the one it was copied from. That one takes a stand-in, `__row_F`, for all that a value of `F` does; the
+// copy takes each capability of the row that `F` has where it is used, which its name says.
+use std::buf::{Buf};
+use check::cx::{Cx};
+use check::decl::{Fn};
+use check::entry::{cap};
+use check::row::{aborts, kind_in};
+use table::{rows};
+use word::{is_word};
+
+const ROW: &[u8] = b"__row_";
+
+// `lines`, the entry that `f` was copied with, as they are of `f`; `None` where it is no copy.
+pub fn copied(cx: &Cx, f: Fn, lines: &[u8]) -> Option<Buf<u8>> with Alloc, Panic {
+    let name = cx.names.text(f.name);
+    let at = std::bytes::find(name, ROW)?;
+    let caps = standing(cx, f, lines, &name[at + ROW.len()..]);
+    let out: Buf<u8> = Buf::new();
+    for l in lines.lines() {
+        if let Some(l) = l.strip_prefix(b"aborts: ") {
+            out.extend_from_str("aborts: ");
+            for a in l.split_str(b", "), i in 0.. {
+                if i != 0 { out.extend_from_str(", ") };
+                let (n, _) = a.split_once(b'.') ?? (a, b"");
+                match caps.position(|c| c.0 == n) {
+                    Some(k) => aborting(cx, f, &caps[k].1, &mut out),
+                    None => out.extend_from_slice(a),
+                }
+            };
+            out.push(b'\n');
+            continue
+        };
+        // A line for each capability that a stand-in of it is: causes and lists add up.
+        let all: Buf<Buf<u8>> = Buf::new();
+        all.push(Buf::from_slice(l));
+        for c in &caps {
+            let (n, of) = (c.0, &c.1);
+            let next: Buf<Buf<u8>> = Buf::new();
+            for l in &all {
+                if of.is_empty() || !names(l, n) {
+                    next.push(l.clone());
+                    continue
+                };
+                for &c in of { next.push(named(l, n, text(cx, f, c))) }
+            };
+            all = next
+        };
+        for l in &all {
+            out.extend_from_slice(l);
+            out.push(b'\n')
+        }
+    };
+    Some(out)
+}
+
+fn text(cx: &Cx, f: Fn, c: u32) -> &{cx} [u8] with Panic {
+    cx.names.text(rows(&cx.prog.caps, f.caps)[usize::from(c)].name)
+}
+
+// Each stand-in that `lines` have a bound of, in their order, and the capability parameters of `f` that
+// `row`, the rows that its name ends with, gives it: `0` is none, `2_5Alloc_5Panic` two.
+fn standing(cx: &Cx, f: Fn, lines: &[u8], row: &[u8]) -> Buf<(&{lines} [u8], Buf<u32>)> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<(&[u8], Buf<u32>)> = Buf::new();
+    let left = row;
+    for l in lines.lines() {
+        let l = l.strip_prefix(b"bound ") ?? continue;
+        let (n, _) = l.split_once(b':') ?? continue;
+        if !n.starts_with(ROW) || cap(cx, f.caps, n).is_some() { continue };
+        let of: Buf<u32> = Buf::new();
+        let (count, rest) = number(left);
+        left = rest;
+        for _ in 0..count {
+            let (len, rest) = number(left.strip_prefix(b"_") ?? left);
+            let (e, rest) = rest.split_at(len.min(rest.len()));
+            left = rest;
+            for c in rows(&cx.prog.caps, f.caps), i in 0u32.. {
+                let is = c.ty ?? continue;
+                if is_short(cx.names.text(cx.prog.effect(is.effect).name), e) { of.push(i) }
+            }
+        };
+        left = left.strip_prefix(b"_") ?? left;
+        out.push((n, of))
+    };
+    out
+}
+
+// The number that `s` starts with, and what is after it.
+fn number(s: &[u8]) -> (usize, &{s} [u8]) with Panic {
+    let (n, i) = (0usize, 0usize);
+    while i < s.len() && b'0' <= s[i] && s[i] <= b'9' {
+        n = n *| 10 +| usize::from(s[i] - b'0');
+        i += 1
+    };
+    (n, &s[i..])
+}
+
+// Whether `short` is `name` with each `__` as `_`.
+fn is_short(name: &[u8], short: &[u8]) -> Bool with Panic {
+    let (i, k) = (0usize, 0usize);
+    while i < name.len() {
+        if short.len() <= k || short[k] != name[i] { return false };
+        let twice = name[i] == b'_' && i + 1 < name.len() && name[i + 1] == b'_';
+        i += if twice { 2 } else { 1 };
+        k += 1
+    };
+    k == short.len()
+}
+
+// Adds the ops of the capability parameters `of` that may abort.
+fn aborting(cx: &Cx, f: Fn, of: &[u32], out: &mut Buf<u8>) with Alloc, Panic {
+    let first = true;
+    for &c in of {
+        let t = rows(&cx.prog.caps, f.caps)[usize::from(c)].ty ?? continue;
+        for &e in rows(&cx.prog.effect_ids, cx.prog.effect(t.effect).includes) {
+            for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+                if !kind_in(cx, t, o.name).is_some_and(|k| aborts(k)) { continue };
+                if !first { out.extend_from_str(", ") };
+                first = false;
+                out.extend_from_slice(text(cx, f, c));
+                out.push(b'.');
+                out.extend_from_slice(cx.names.text(o.name))
+            }
+        }
+    }
+}
+
+// Whether `l` has the word `n`.
+fn names(l: &[u8], n: &[u8]) -> Bool with Panic {
+    next(l, n, 0).is_some()
+}
+
+// `l` with `to` for each word `n`.
+fn named(l: &[u8], n: &[u8], to: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let (out, from): (Buf<u8>, usize) = (Buf::new(), 0);
+    while let Some(i) = next(l, n, from) {
+        out.extend_from_slice(&l[from..i]);
+        out.extend_from_slice(to);
+        from = i + n.len()
+    };
+    out.extend_from_slice(&l[from..]);
+    out
+}
+
+// Where the word `n` is next in `l`, from `from` on.
+fn next(l: &[u8], n: &[u8], from: usize) -> Option<usize> with Panic {
+    while let Some(i) = std::bytes::find(&l[from..], n) {
+        let at = from + i;
+        let whole = (at == 0 || !is_word(l[at - 1]))
+            && !l.get(at + n.len()).is_some_and(|c| is_word(*c));
+        if whole { return Some(at) };
+        from = at + n.len()
+    };
+    None
+}

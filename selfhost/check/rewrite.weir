@@ -1,0 +1,277 @@
+// What an author writes instead of an operand that the facts do not follow (docs/core.md R-EntryFact,
+// R-OverflowFact clause 2), in the words of the text it is written in, and the edit that makes it.
+// check::lead finds which.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_whitespace};
+use std::clone::{Clone, DeriveClone};
+use std::string::{String};
+use diag::{Edit, Fix, FixClass};
+use place::{Place, Places, Sources};
+use word::{is_word};
+
+// Stands in a test for the name of a local that the text does not have yet.
+pub const LOCAL: Str = "\u{6}";
+
+impl Clone for Rewrite = DeriveClone;
+
+pub enum Rewrite {
+    // The trapping form of the wrapping operation at `at`, of the operands there. `in_range`: the facts
+    // keep it so; `fixes`: it also makes what is asked hold; `edit`: writing it adds no abort.
+    Unwraps {
+        at: u32,
+        lhs: u32,
+        rhs: u32,
+        add: Bool,
+        in_range: Bool,
+        fixes: Bool,
+        edit: Bool,
+        // The operands as Core W writes them, whose text gives them no place.
+        core: (String, String),
+    },
+    // A local bound before the `if` at `stmt`, for the operand it tests at `test` and that at each of
+    // `uses`.
+    Binds { stmt: u32, test: u32, uses: Buf<u32>, fixes: Bool },
+    // A local bound before the call, which this tests, `LOCAL` in it; none where it is not known.
+    Names(Option<String>),
+}
+
+// What the message of a fault at `at` says of `r` at its end, and the fix, where an edit makes it.
+// `surface`: the text is of a surface program.
+pub fn spelled(
+    r: &Rewrite,
+    at: Place,
+    places: &Places,
+    sources: &Sources,
+    surface: Bool,
+) -> Option<(String, Option<Fix>)> with Alloc, Panic {
+    match r {
+        Unwraps { add, in_range, fixes, core: (l, r), .. } if !surface => {
+            // Core W has no `-`: its proved form is the built-in's call.
+            let (op, call) = if *add { ("+%", "add_proved") } else { ("-%", "sub_proved") };
+            let form = String::from_fmt(f"{call}({l}, {r})");
+            let was = String::from_fmt(f"{l} {op} {r}");
+            Some((followed(&was, &form, (*in_range, *fixes)), None))
+        },
+        Unwraps { at, lhs, rhs, add, in_range, fixes, edit, .. } => {
+            let to = [places.get(*at)?, places.get(*lhs)?, places.get(*rhs)?];
+            unwrapped(to, *add, (*in_range, *fixes), *edit, sources)
+        },
+        Binds { stmt, test, uses, fixes } => {
+            let us: Buf<Place> = Buf::new();
+            for &u in uses { us.push(places.get(u)?) };
+            Some(bound(places.get(*stmt)?, places.get(*test)?, &us, *fixes, sources))
+        },
+        Names(test) => {
+            let x = fresh(&sources.at(at.file).text) ?? String::from_str("i");
+            let test = if let Some(t) = test {
+                String::from_utf8_lossy(&spliced(t.as_bytes(), x.as_bytes()))
+            } else {
+                String::from_fmt(f"{x} < …")
+            };
+            let hint = String::from_fmt(
+                f": bind it with `let` and test that local before the call (`let {x} = …;`, then `if {test}`), so the test is the fact; establish it with a dominating `if`, or call a checked form",
+            );
+            Some((hint, None))
+        },
+    }
+}
+
+// `b`, each `LOCAL` in it `x`.
+fn spliced(b: &[u8], x: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let local = LOCAL.as_bytes()[0];
+    for &c in b { if c == local { out.extend_from_slice(x) } else { out.push(c) } };
+    out
+}
+
+fn unwrapped(
+    at: [Place; 3],
+    add: Bool,
+    holds: (Bool, Bool),
+    edit: Bool,
+    sources: &Sources,
+) -> Option<(String, Option<Fix>)> with Alloc, Panic {
+    let [at, lhs, rhs] = at;
+    let (wrap, op) = if add { ("+%", "+") } else { ("-%", "-") };
+    if lhs.hi < at.lo || rhs.lo < lhs.hi || at.hi < rhs.lo { return None };
+    let written = sources.slice(at);
+    // The operator alone is replaced, whatever the operands' parentheses.
+    let gap = Place { lo: lhs.hi, hi: rhs.lo, ..at };
+    let (form, to) = if let Some(g) = swapped(sources.slice(gap), wrap.as_bytes(), op.as_bytes()) {
+        let (a, b) = (usize::from(lhs.hi - at.lo), usize::from(rhs.lo - at.lo));
+        let form = Buf::from_slice(&written[..a]);
+        form.extend_from_slice(&g);
+        form.extend_from_slice(&written[b..]);
+        (one_line(&form), Some((gap, String::from_utf8_lossy(&g))))
+    } else {
+        let line = one_line(written);
+        let form = swapped(line.as_bytes(), wrap.as_bytes(), op.as_bytes());
+        (if let Some(b) = form { String::from_utf8_lossy(&b) } else { line }, None)
+    };
+    let was = one_line(written);
+    // There the surface's `-` wraps too: no form is followed.
+    let inside = in_wrapping(&sources.at(at.file).text, at);
+    let hint = if inside {
+        String::from_fmt(
+            f"; `{was}` may wrap, so no fact follows it, and inside `wrapping {{ … }}` `{op}` wraps as well: compute it before the block, bound by `let` (`{form}` where the facts keep it in range), and use that local",
+        )
+    } else {
+        followed(&was, &form, holds)
+    };
+    let fix = match to {
+        Some((at, text)) if edit && !inside => {
+            let edits: Buf<Edit> = Buf::new();
+            edits.push(Edit { at, text });
+            let title = String::from_fmt(f"write `{form}`");
+            Some(Fix { class: FixClass::Applicable, title, edits })
+        },
+        _ => None,
+    };
+    Some((hint, fix))
+}
+
+// What to do of `was`, whose trapping form is `form`: whether that is in range, and proves what is asked.
+fn followed(was: &String, form: &String, holds: (Bool, Bool)) -> String with Alloc {
+    match holds {
+        (true, true) => String::from_fmt(
+            f"; `{was}` may wrap, so no fact follows it, but the facts here keep `{form}` in range, which they follow: write `{form}`, which computes the same",
+        ),
+        (true, false) => String::from_fmt(
+            f"; `{was}` may wrap, so no fact follows it, but the facts here keep `{form}` in range, which they follow: write `{form}`, then establish the rest with a dominating `if`",
+        ),
+        _ => String::from_fmt(
+            f"; `{was}` may wrap, so no fact follows it: the facts follow `{form}` where they keep it in range, which they do not here; establish that with a dominating `if` and write `{form}`",
+        ),
+    }
+}
+
+fn bound(stmt: Place, test: Place, uses: &Buf<Place>, fixes: Bool, sources: &Sources) -> (
+    String,
+    Option<Fix>,
+) with Alloc, Panic {
+    let was = one_line(sources.slice(test));
+    let Some((x, edits)) = binding(stmt, test, uses, &was, sources) else {
+        let hint = String::from_fmt(
+            f"; a test of `{was}` itself names no fact: bind it with `let` before the test, then test and use that local",
+        );
+        return (hint, None)
+    };
+    let hint = if fixes {
+        String::from_fmt(
+            f"; the test of `{was}` above names no fact either: bind it before the `if`, `let {x} = {was};`, then test and use `{x}`",
+        )
+    } else {
+        String::from_fmt(
+            f"; the test of `{was}` above names no fact either: bound before the `if` (`let {x} = {was};`, then test and use `{x}`) it would, though not one that proves what is asked here",
+        )
+    };
+    let class = if fixes { FixClass::Applicable } else { FixClass::Suggestion };
+    let title = String::from_fmt(f"bind `{was}` as `{x}` before the `if`");
+    (hint, Some(Fix { class, title, edits }))
+}
+
+// The edits that bind `was` before the `if` at `stmt`, with the name they bind it to: only where a
+// `let` can stand there, and the condition starts with `test`, which it therefore evaluates first.
+fn binding(stmt: Place, test: Place, uses: &Buf<Place>, was: &String, sources: &Sources) -> Option<(
+    String,
+    Buf<Edit>,
+)> with Alloc, Panic {
+    let text = &sources.at(stmt.file).text[..];
+    let (start, to) = (usize::from(stmt.lo), usize::from(test.lo));
+    if stmt.file != test.file || to < start { return None };
+    let space = text[start..to].strip_prefix(b"if")?;
+    if space.is_empty() || !space.trim().is_empty() { return None };
+    let before = text[..start].trim_end();
+    // Lines of comment.
+    loop {
+        let line = (before.rfind(b"\n") ?? break) + 1;
+        if !before[line..].trim_start().starts_with(b"//") { break };
+        before = before[..line].trim_end()
+    };
+    if !(before.last().copied() is None | Some(b'{' | b';' | b'}')) { return None };
+    let x = fresh(text)?;
+    let from = if let Some(i) = text[..start].rfind(b"\n") { i + 1 } else { 0 };
+    let line = &text[from..start];
+    let next = if line.trim().is_empty() {
+        String::from_fmt(f"\n{String::from_utf8_lossy(line)}")
+    } else {
+        String::from_str(" ")
+    };
+    let edits: Buf<Edit> = Buf::new();
+    let let_ = String::from_fmt(f"let {x} = {was};{next}");
+    edits.push(Edit { at: Place { hi: stmt.lo, ..stmt }, text: let_ });
+    edits.push(Edit { at: test, text: x.clone() });
+    for &at in uses { edits.push(Edit { at, text: x.clone() }) };
+    Some((x, edits))
+}
+
+// A local's name that `text` never spells as a word, so that it hides nothing.
+fn fresh(text: &[u8]) -> Option<String> with Alloc, Panic {
+    for n in ["i", "j", "at", "ix", "idx"] {
+        if !spells(text, n.as_bytes()) { return Some(String::from_str(n)) }
+    };
+    for k in 1..100u32 {
+        let n = String::from_fmt(f"idx{k}");
+        if !spells(text, n.as_bytes()) { return Some(n) }
+    };
+    None
+}
+
+fn spells(text: &[u8], word: &[u8]) -> Bool with Panic {
+    let from = 0usize;
+    while let Some(i) = text[from..].find(word) {
+        let (lo, hi) = (from + i, from + i + word.len);
+        let apart = lo == 0 || !is_word(text[lo - 1]);
+        if apart && (hi == text.len || !is_word(text[hi])) { return true };
+        from = hi
+    };
+    false
+}
+
+// `s` on one line, its runs of white space one space.
+fn one_line(s: &[u8]) -> String with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let space = false;
+    for &c in s.trim() {
+        if is_ascii_whitespace(c) {
+            space = true;
+            continue
+        };
+        if replace(&mut space, false) { out.push(b' ') };
+        out.push(c)
+    };
+    String::from_utf8_lossy(&out)
+}
+
+// `s` with `by` for the one `was` in it.
+fn swapped(s: &[u8], was: &[u8], by: &[u8]) -> Option<Buf<u8>> with Alloc, Panic {
+    let i = s.find(was)?;
+    let rest = &s[i + was.len..];
+    if rest.find(was).is_some() { return None };
+    let out = Buf::from_slice(&s[..i]);
+    out.extend_from_slice(by);
+    out.extend_from_slice(rest);
+    Some(out)
+}
+
+// Whether `at` is in a `wrapping { … }` block of `text`.
+fn in_wrapping(text: &[u8], at: Place) -> Bool with Panic {
+    let (lo, from) = (usize::from(at.lo), 0usize);
+    while let Some(i) = text[from..lo].find(b"wrapping") {
+        from = from + i + 8;
+        let depth = 0usize;
+        if !text[from..lo].trim_start().starts_with(b"{") { continue };
+        let open = false;
+        for &c in &text[from..lo] {
+            if c == b'{' {
+                depth += 1;
+                open = true
+            } else if c == b'}' && 0 < depth {
+                depth -= 1
+            };
+            if open && depth == 0 { break }
+        };
+        if 0 < depth { return true }
+    };
+    false
+}

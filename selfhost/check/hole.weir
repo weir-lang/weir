@@ -1,0 +1,51 @@
+// An unfilled hole `?h` (docs/core.md W-Hole): what is told of it is what its author fills it from, the
+// type its place expects, the capabilities in scope and the values that are to be consumed or
+// destroyed.
+use std::buf::{Buf};
+use std::string::{String};
+use check::cx::{CapId, Cx, LocalId};
+use check::flow;
+use check::report::{Report, Rule, told};
+use check::show;
+use check::types::{Region, TyId};
+
+// Reports the hole `h`, whose place expects `want`.
+pub fn unfilled(cx: &mut Cx, h: &String, want: Option<TyId>) with Alloc, Panic, Report {
+    // Whether it is linear, by local, the outermost first.
+    let owed: Buf<(LocalId, Bool)> = Buf::new();
+    for &l in cx.locals_in(0, cx.scope()).iter().rev() {
+        if cx.here.flow.is_vague(l) || !cx.here.flow.holds(l) { continue };
+        let t = cx.local_of(l).ty;
+        if flow::owes(cx, t) { owed.push((l, cx.is_linear(t))) }
+    };
+    tells(Rule::Hole, cx.at, || {
+        let all = told(f"`?{h}` is an unfilled hole");
+        if let Some(t) = want.filter(|t| !cx.types.has_error(*t)) {
+            all = all.note(cx.at, f"expected type: {show::ty(cx, t)}")
+        };
+        for &c in reached(cx).iter().rev() {
+            let c = cx.cap_of(c);
+            let of = c.of ?? continue;
+            let served = c.region.filter(|r| !(*r is Region::Ambient));
+            let text = f"capability in scope: {show::text(cx, c.name)}: {show::cap(cx, of, served)}";
+            all = all.note(cx.at, text)
+        };
+        for &(l, linear) in &owed {
+            let what = if linear { "live linear value" } else { "live value needing drop" };
+            let l = cx.local_of(l);
+            all = all.note(l.line, f"{what}: {show::named(cx, l)}: {show::ty(cx, l.ty)}")
+        };
+        all
+    })
+}
+
+// The capabilities in scope that a name reaches, the innermost first.
+fn reached(cx: &Cx) -> Buf<CapId> with Alloc, Panic {
+    let (all, out): (Buf<CapId>, Buf<CapId>) = (Buf::new(), Buf::new());
+    cx.caps_in(&mut all);
+    for &c in &all {
+        let n = cx.cap_of(c).name;
+        if !out.iter().any(|&d| cx.cap_of(d).name == n) { out.push(c) }
+    };
+    out
+}

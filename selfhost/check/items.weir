@@ -1,32 +1,43 @@
 // What a declaration must be, beyond the names its types use (docs/core.md W-Name clauses 1 to 8,
 // R-Kinds, W-Type clauses 1, 5 and 13, W-TypeArity, W-Const, W-Root, R-Home clause 15).
 use std::buf::{Buf};
+use std::string::{String};
 use ast;
 use ast::{Destr, Mutability, Program};
 use check::binders::{binders};
-use check::cx::{Cx, unjudged};
-use check::decl::{CapParam, Data, Extern, FnId, HandlerId, Held, Param, Prog, Sort, TParam, count};
-use check::formed::{Declared, cap_formed, is_layout, settle};
+use check::cx::{Cx};
+use check::evaluated::{Wanted};
+use check::decl::{CapParam, Data, Effect, Extern, FnId, HandlerId, Held, Item, Param, Prog, Shape};
+use check::decl::{Sort, TParam, count};
+use check::expr::{bare};
+use check::formed::{Declared, cap_formed, is_layout, settle, stores_layout};
 use check::growth::{finite};
 use check::kind::{at_forget};
 use check::known::{is_atom, is_ground};
-use check::limits::{admits_of, charges, declares, limits};
+use check::limits::{admits_of, charges, declares, limits, supplies};
 use check::raw::{PAGE};
 use check::reach::{named_by, reach};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, told};
 use check::root;
+use check::show;
+use check::show::{Whom};
 use check::terms;
-use check::types::{ConstId, DataId, EffectId, ERROR, Region, Ty, TyId, USIZE};
+use check::terms::{Promised};
+use check::types::{BYTES, ConstId, DataId, EffectId, ERROR, INT, Region, STR, Ty, TyId, USIZE};
 use elab::name;
 use elab::name::{Name};
-use refuse::{Refuse};
+use print_ty::{destr_name};
+use place::{NOWHERE, either, nth};
 use table::{Span, rows};
 
-// Judges every declaration of `prog`; the prelude's stand.
-pub fn items(cx: &mut Cx, given: &Program, prog: &Program) with Alloc, Panic, Report, Refuse {
+// Judges every declaration of `prog`; the prelude's and `std`'s stand.
+pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with
+    Alloc,
+    Panic,
+    Report,
+{
     let next = first(&cx.prog);
-    limits(cx, &[given, prog]);
-    let main = false;
+    limits(cx, &[given, std, prog]);
     for i in &prog.items {
         let n = named_by(cx, i);
         unit(cx.names.text(n));
@@ -48,20 +59,30 @@ pub fn items(cx: &mut Cx, given: &Program, prog: &Program) with Alloc, Panic, Re
                 if let Some(b) = &d.limit {
                     let l = admits_of(cx, b);
                     cx.prog.fns[usize::from(next.fns)].limit = Some(l);
+                    cx.prog.fns[usize::from(next.fns)].limit_at = d.limit_line;
                     declares(cx, cx.prog.fun(FnId(next.fns)), l)
                 };
-                main |= d.name.eq_str("main");
+                supplies(cx, cx.prog.fun(FnId(next.fns)).params);
                 next.fns += 1
             },
             ast::Item::Extern(d) => {
                 let f = cx.prog.fun(FnId(next.fns));
                 let seen: Buf<Name> = Buf::new();
-                params(cx, f.params, &mut seen);
+                params(cx, f.params, Whom::Item(f.name), &mut seen);
                 cx.at = d.ret_line;
                 settle(cx, f.ret);
                 if let Some(Extern { row: Some(ns), .. }) = f.foreign {
+                    let cx = &*cx;
                     for &n in rows(&cx.prog.names, ns) {
-                        if !is_atom(cx, n) { wrong(Rule::Name, d.line) }
+                        if !is_atom(cx, n) {
+                            tells(
+                                Rule::Name,
+                                d.line,
+                                || told(
+                                    f"unknown effect `{show::text(cx, n)}` in the row of `{d.name}`",
+                                ),
+                            )
+                        }
                     }
                 };
                 next.fns += 1
@@ -71,7 +92,7 @@ pub fn items(cx: &mut Cx, given: &Program, prog: &Program) with Alloc, Panic, Re
                 next.handlers += 1
             },
             ast::Item::Const(d) => {
-                constant(cx, ConstId(next.consts), d.line);
+                constant(cx, ConstId(next.consts), d);
                 next.consts += 1
             },
             ast::Item::Limit(_) | ast::Item::Canon(_) => (),
@@ -81,16 +102,17 @@ pub fn items(cx: &mut Cx, given: &Program, prog: &Program) with Alloc, Panic, Re
     unit(b"");
     for i in 0..cx.prog.canons.len() {
         let c = cx.prog.canons[i];
-        if !c.site.given { tparams(cx, c.tparams, Of::Effect) }
+        if !c.site.given { tparams(cx, c.tparams, Of::Effect, Whom::Item(name::NONE)) }
     };
-    if !main { wrong(Rule::Name, if let Some(i) = prog.items.first() { line_of(i) } else { 1 }) };
     root::uninstalled(cx, prog);
+    naming(true);
     binders(cx, prog);
     finite(cx, prog);
+    naming(false);
     reach(cx, prog)
 }
 
-// The first row of each kind that the program declares: the prelude's come before it.
+// The first row of each kind that the program declares: the prelude's and std's come before it.
 struct Next: forget copy {
     fns: u32,
     datas: u32,
@@ -109,23 +131,36 @@ fn first(p: &Prog) -> Next with Panic {
     }
 }
 
-fn line_of(i: &ast::Item) -> u32 {
-    match i {
-        ast::Item::Fn(d) => d.line,
-        ast::Item::Extern(d) => d.line,
-        ast::Item::Struct(d) => d.line,
-        ast::Item::Enum(d) => d.line,
-        ast::Item::Effect(d) => d.line,
-        ast::Item::Handler(d) => d.line,
-        ast::Item::Const(d) => d.line,
-        ast::Item::Limit(d) => d.line,
-        ast::Item::Canon(d) => d.line,
-    }
+// Judges that `prog`, one to run, has a `main`: its first item is told of where it has none.
+pub fn rooted(prog: &Program) with Alloc, Report {
+    let main = prog.items.iter().any(
+        |i| match i {
+            ast::Item::Fn(f) => f.name.eq_str("main"),
+            _ => false,
+        },
+    );
+    if main { return };
+    // One of the prelude's own modules has no item but those that are given.
+    let at = if let Some(i) = prog.items.first() { i.line() } else { NOWHERE };
+    tells(Rule::Name, at, || told(f"no `main` function"))
 }
 
-// Judges that `n`, declared at `line`, is not among `seen`, the names its list declares before it.
-fn once(seen: &mut Buf<Name>, n: Name, line: u32) with Alloc, Report {
-    if seen.contains(&n) { wrong(Rule::Name, line) };
+// Judges that `n`, the `what` that `by` declares at `line`, is not among `seen`, the names its list
+// declares before it.
+fn once(cx: &Cx, seen: &mut Buf<Name>, n: Name, line: u32, by: Whom, what: Str) with
+    Alloc,
+    Panic,
+    Report,
+{
+    if seen.contains(&n) {
+        naming(true);
+        tells(
+            Rule::Name,
+            line,
+            || told(f"{show::whom(cx, by)} declares {what} `{show::text(cx, n)}` twice"),
+        );
+        naming(false)
+    };
     seen.push(n)
 }
 
@@ -133,47 +168,87 @@ fn once(seen: &mut Buf<Name>, n: Name, line: u32) with Alloc, Report {
 enum Of: forget copy {
     // A function or a handler, whose capabilities a `drops` names.
     Code(Span<CapParam>),
-    // A struct or an enum.
-    Data,
+    // A struct or an enum, as a message calls it.
+    Data(Str),
     // An effect or a `canon`.
     Effect,
 }
 
-fn tparams(cx: &mut Cx, ps: Span<TParam>, of: Of) with Alloc, Panic, Report {
+// Judges the type parameters `ps` of `by`.
+fn tparams(cx: &mut Cx, ps: Span<TParam>, of: Of, by: Whom) with Alloc, Panic, Report {
     let seen: Buf<Name> = Buf::new();
     for i in 0..ps.count() {
         let p = rows(&cx.prog.tparams, ps)[i];
         cx.at = p.line;
-        once(&mut seen, p.name, p.line);
+        once(cx, &mut seen, p.name, p.line, by, "type parameter");
         if !p.is_type() {
-            if !(of is Of::Code(_)) {
-                cx.wrong(Rule::Type);
+            let what = match of {
+                Of::Code(_) => continue,
+                Of::Data(what) => what,
+                Of::Effect if by is Whom::Effect(_) => "an effect",
+                Of::Effect => "a `canon` declaration",
             };
+            tells(
+                Rule::Type,
+                p.line,
+                || told(f"{what} cannot declare region parameter `{show::text(cx, p.name)}`"),
+            );
             continue
         };
         canon_bounds(cx, p);
         // R-Kinds clause 7.
-        let ends = p.destr is Some(Destr::Destruct | Destr::Linear);
-        if p.copy && (ends || p.fix || p.drops.is_some_and(|d| d.len != 0)) {
-            cx.wrong(Rule::Kinds);
+        if p.copy {
+            if let Some(d @ (Destr::Destruct | Destr::Linear)) = p.destr {
+                tells(
+                    Rule::Kinds,
+                    p.line,
+                    || told(
+                        f"bitcopy type parameter `{show::text(cx, p.name)}` cannot be `{destr_name(d)}`",
+                    ),
+                )
+            };
+            if p.fix {
+                tells(
+                    Rule::Kinds,
+                    p.line,
+                    || told(f"bitcopy type parameter `{show::text(cx, p.name)}` cannot be `fix`"),
+                )
+            };
+            if p.drops.is_some_and(|d| d.len != 0) {
+                tells(
+                    Rule::Kinds,
+                    p.line,
+                    || told(
+                        f"bitcopy type parameter `{show::text(cx, p.name)}` has no drop glue, so its `drops` bound must be empty",
+                    ),
+                )
+            }
         };
         let Some(ds) = p.drops else { continue };
-        for &n in rows(&cx.prog.names, ds) {
+        let cx = &*cx;
+        for &n in rows(&cx.prog.names, ds), k in 0usize.. {
             let known = match of {
                 Of::Code(cs) => rows(&cx.prog.caps, cs).iter().any(|c| c.name == n),
                 // An instance's drop row is computed from its arguments (R-TypeBound clause 2).
-                Of::Data => true,
+                Of::Data(_) => true,
                 Of::Effect => cx.effect_named(n).is_some(),
             };
-            if !known {
-                cx.wrong(Rule::Name);
-            }
+            if known { continue };
+            tells(Rule::Name, either(nth(p.drops_line, k), p.line), || {
+                let (n, t) = (show::text(cx, n), show::text(cx, p.name));
+                match by {
+                    Whom::Item(f) | Whom::Handler(f) if of is Of::Code(_) => told(
+                        f"`drops {{{n}}}` on `{t}` names no capability parameter of `{show::text(cx, f)}`, whose row has no `{n}`: add `{n}` to its row (`with {n}`)",
+                    ),
+                    _ => told(f"`drops {{{n}}}` on `{t}` names unknown effect `{n}`"),
+                }
+            })
         }
     }
 }
 
 // Judges that each `canon(E<…>)` of `p` gives `E` the arguments it takes, `p` first.
-fn canon_bounds(cx: &Cx, p: TParam) with Panic, Report {
+fn canon_bounds(cx: &Cx, p: TParam) with Alloc, Panic, Report {
     for b in rows(&cx.prog.canon_bounds, p.canon) {
         let given = 1 + cx.types.tys(b.args).len();
         let (taken, required) = (0usize, 0usize);
@@ -183,23 +258,29 @@ fn canon_bounds(cx: &Cx, p: TParam) with Panic, Report {
             if q.default.is_none() { required = taken }
         };
         if given < required || taken < given {
-            cx.wrong(Rule::TypeArity);
+            tells(Rule::TypeArity, b.line, || {
+                let (e, t) = (show::effect(cx, b.effect), show::text(cx, p.name));
+                told(
+                    f"`{t}: canon({e}…)` gives `{e}` {given} type arguments, `{t}` first, but `{e}` takes {taken}",
+                )
+            })
         }
     }
 }
 
-// Judges the parameters `ps`, whose names join `seen`.
-fn params(cx: &mut Cx, ps: Span<Param>, seen: &mut Buf<Name>) with Alloc, Panic, Report {
+// Judges the parameters `ps` of `by`, whose names join `seen`.
+fn params(cx: &mut Cx, ps: Span<Param>, by: Whom, seen: &mut Buf<Name>) with Alloc, Panic, Report {
     for i in 0..ps.count() {
         let p = rows(&cx.prog.params, ps)[i];
         cx.at = p.line;
-        once(seen, p.name, p.line);
+        once(cx, seen, p.name, p.line, by, "parameter");
+        cx.at = p.ty_line;
         settle(cx, p.ty)
     }
 }
 
-// Judges the capabilities `cs`, whose names join `seen`.
-fn caps(cx: &mut Cx, cs: Span<CapParam>, by: Declared, seen: &mut Buf<Name>) with
+// Judges the capabilities `cs` of `by`, declared as `how` says, whose names join `seen`.
+fn caps(cx: &mut Cx, cs: Span<CapParam>, how: Declared, by: Whom, seen: &mut Buf<Name>) with
     Alloc,
     Panic,
     Report,
@@ -207,95 +288,175 @@ fn caps(cx: &mut Cx, cs: Span<CapParam>, by: Declared, seen: &mut Buf<Name>) wit
     for i in 0..cs.len {
         let c = rows(&cx.prog.caps, cs)[usize::from(i)];
         cx.at = c.line;
-        once(seen, c.name, c.line);
+        once(
+            cx,
+            seen,
+            c.name,
+            c.line,
+            by,
+            if by is Whom::Glue(_) { "capability" } else { "parameter" },
+        );
         let Some(t) = c.ty else { continue };
         for k in 0..cx.types.tys(t.args).len() { settle(cx, cx.types.tys(t.args)[k]) };
-        cap_formed(cx, t, i, by)
+        cx.at = c.bound_line;
+        cap_formed(cx, t, c.name, i, how)
     }
 }
 
-// The region parameters among `ps`, which bind among the values.
-fn region_params(cx: &Cx, ps: Span<TParam>, seen: &mut Buf<Name>) with Alloc, Panic, Report {
+// The region parameters among `ps`, those of `by`, which bind among the values.
+fn region_params(cx: &Cx, ps: Span<TParam>, by: Whom, seen: &mut Buf<Name>) with
+    Alloc,
+    Panic,
+    Report,
+{
     for p in rows(&cx.prog.tparams, ps) {
-        if p.sort is Sort::Region(_) { once(seen, p.name, p.line) }
+        if p.sort is Sort::Region(_) { once(cx, seen, p.name, p.line, by, "parameter") }
     }
 }
 
 fn effect(cx: &mut Cx, id: EffectId, d: &ast::EffectDecl) with Alloc, Panic, Report {
     let e = cx.prog.effect(id);
     // A row's atom is an effect or a ground one.
-    if is_ground(cx, e.name) { wrong(Rule::Name, d.line) };
-    tparams(cx, e.tparams, Of::Effect);
+    if is_ground(cx, e.name) {
+        tells(
+            Rule::Name,
+            d.line,
+            || told(f"`{d.name}` is reserved for a ground atom, which no effect may be named"),
+        )
+    };
+    tparams(cx, e.tparams, Of::Effect, Whom::Effect(e.name));
+    brings(cx, e, d);
+    for o in &d.ops, i in 0.. {
+        let row = rows(&cx.prog.ops, e.ops)[i];
+        let seen: Buf<Name> = Buf::new();
+        params(cx, row.params, Whom::Op(row.name), &mut seen);
+        cx.at = either(o.ret_line, o.line);
+        settle(cx, row.ret);
+        for p in rows(&cx.prog.params, row.params) {
+            if let Held::Group(g) = p.held { grouped(cx, row.params, *p, g, row.name) }
+        };
+        terms::origins(cx, row.params, &o.ret, true);
+        terms::op_result(cx, row, o)
+    }
+}
+
+// Judges the parents and the ops of `e`: each once. Each parent brings the ops an earlier one did not,
+// reported where it is written (clause 7).
+fn brings(cx: &Cx, e: Effect, d: &ast::EffectDecl) with Alloc, Panic, Report {
     let parents: Buf<Name> = Buf::new();
-    // Each parent brings the ops an earlier one did not, reported where it is written (clause 7).
     let (ops, brought): (Buf<Name>, Buf<EffectId>) = (Buf::new(), Buf::new());
     for &p in rows(&cx.prog.effect_ids, e.parents), i in 0.. {
         // A tree no source was read for has none.
         let line = if i < d.parent_lines.len() { d.parent_lines[i] } else { d.line };
         let row = cx.prog.effect(p);
-        once(&mut parents, row.name, line);
+        if parents.contains(&row.name) {
+            tells(Rule::Name, line, || told(f"effect `{show::text(cx, row.name)}` included twice"))
+        };
+        parents.push(row.name);
         for &i in rows(&cx.prog.effect_ids, row.includes) {
             if brought.contains(&i) { continue };
             brought.push(i);
-            for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) { once(&mut ops, o.name, line) }
+            for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) {
+                if ops.contains(&o.name) {
+                    tells(
+                        Rule::Name,
+                        line,
+                        || told(
+                            f"op `{show::text(cx, o.name)}` declared twice: `{show::text(cx, row.name)}` brings one too",
+                        ),
+                    )
+                };
+                ops.push(o.name)
+            }
         }
     };
-    for o in rows(&cx.prog.ops, e.ops) { once(&mut ops, o.name, d.line) };
-    for o in &d.ops, i in 0.. {
-        let row = rows(&cx.prog.ops, e.ops)[i];
-        let seen: Buf<Name> = Buf::new();
-        params(cx, row.params, &mut seen);
-        cx.at = o.line;
-        settle(cx, row.ret);
-        for p in rows(&cx.prog.params, row.params) {
-            if let Held::Group(g) = p.held { grouped(cx, row.params, *p, g) }
+    for o in rows(&cx.prog.ops, e.ops) {
+        if ops.contains(&o.name) {
+            tells(Rule::Name, d.line, || told(f"op `{show::text(cx, o.name)}` declared twice"))
         };
-        terms::origins(cx, row.params, &o.ret, true);
-        terms::op_result(cx, row.params, row.ret, o)
+        ops.push(o.name)
     }
 }
 
-// Judges that `p`, held by the group `g`, is a callback, and `g` a `&Group` of the same op (R-Held
-// clause 11).
-fn grouped(cx: &Cx, ps: Span<Param>, p: Param, g: Name) with Panic, Report {
+// Judges that `p`, held by the group `g`, is a callback, and `g` a `&Group` of the same op `of`
+// (R-Held clause 11).
+fn grouped(cx: &Cx, ps: Span<Param>, p: Param, g: Name, of: Name) with Alloc, Panic, Report {
     let known = false;
     for q in rows(&cx.prog.params, ps) {
         let Ty::Borrow(Mutability::Shared, t) = cx.ty(q.ty) else { continue };
         known |= q.name == g && cx.ty(t) is Ty::Group
     };
-    if !known || !(cx.ty(p.ty) is Ty::Fn(_)) { wrong(Rule::Held, p.line) }
+    if known && cx.ty(p.ty) is Ty::Fn(_) { return };
+    tells(Rule::Held, p.line, || {
+        let g = show::text(cx, g);
+        told(
+            f"`{show::text(cx, p.name)}: held({g}) …` takes a `fn` and names a parameter `{g}: &Group` of `{show::text(cx, of)}`, the group its task joins",
+        )
+    })
 }
 
-// Judges `align(n)`: a power of two, at most a page (W-Align).
-fn aligned(d: Data) with Report {
+// Judges the `align(n)` of `d`, written at `at`: a power of two, at most a page (W-Align).
+fn aligned(d: Data, at: u32) with Alloc, Report {
     let Some(n) = d.align else { return };
-    if n.count_ones() != 1 || PAGE < n { wrong(Rule::Align, d.site.line) }
+    if n.count_ones() != 1 || PAGE < n {
+        tells(
+            Rule::Align,
+            either(at, d.site.line),
+            || told(f"`align({n})`: an alignment is a power of two from 1 to {PAGE}"),
+        )
+    }
 }
 
-// Judges that a value of `t` may be kept in a declaration: neither a `Group`, which the `with` that
-// joins its tasks outlives (R-Held clause 11), nor a `Layout` (W-Type clause 16).
-fn kept(cx: &Cx, t: TyId) with Panic, Report {
-    if cx.ty(t) is Ty::Group || is_layout(cx, t) {
-        cx.wrong(Rule::Type);
+// Judges that a value of `t` may be kept as part `n` of `of`: neither a `Group`, which the `with`
+// that joins its tasks outlives (R-Held clause 11), nor a `Layout` (W-Type clause 16).
+fn kept(cx: &Cx, t: TyId, n: Name, of: Name, variant: Bool) with Alloc, Panic, Report {
+    if cx.ty(t) is Ty::Group {
+        ungrouped(cx.at, if variant { "an enum variant's field" } else { "a struct field" })
+    };
+    if is_layout(cx, t) {
+        let what = if variant { "variant" } else { "field" };
+        tells(
+            Rule::Type,
+            cx.at,
+            || stores_layout(f"{what} `{show::text(cx, n)}` of `{show::text(cx, of)}`"),
+        )
     }
+}
+
+// Reports a `Group` that would be `what`, at `at`.
+fn ungrouped(at: u32, what: Str) with Alloc, Report {
+    tells(
+        Rule::Type,
+        at,
+        || told(
+            f"a `Group` is never {what}: it is only an op's parameter or result, or a handler's field, so that the `with` whose `finally` joins its tasks outlives it",
+        ),
+    )
 }
 
 fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Alloc, Panic, Report {
     let s = cx.prog.data(id);
-    tparams(cx, s.tparams, Of::Data);
+    tparams(cx, s.tparams, Of::Data("a struct"), Whom::Item(s.name));
     let seen: Buf<Name> = Buf::new();
     let owners = 0u32;
     for i in 0..cx.prog.fields(id).len() {
         let f = cx.prog.fields(id)[i];
         cx.at = f.line;
-        once(&mut seen, f.name, f.line);
+        once(cx, &mut seen, f.name, f.line, Whom::Item(s.name), "field");
+        cx.at = f.ty_line;
         settle(cx, f.ty);
-        kept(cx, f.ty);
+        kept(cx, f.ty, f.name, s.name, false);
         // One field at most owns the home of the struct (R-Home clause 15).
         if s.homed && owns_home(cx, f.ty) {
             owners += 1;
             if owners == 2 {
-                cx.wrong(Rule::Home);
+                tells(
+                    Rule::Home,
+                    f.line,
+                    || told(
+                        f"`{d.name}` holds a second region owner in `{show::text(cx, f.name)}`: a struct's one owner field owns its home region",
+                    ),
+                )
             }
         };
         // What the glue consumes it may be linear for (R-Kinds clause 4).
@@ -303,27 +464,46 @@ fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Alloc, Panic, Re
         let k = cx.destr(own);
         let consumed = k is Destr::Linear && s.destr is Destr::Destruct && s.drop.is_some();
         if s.destr < k && !consumed {
-            cx.wrong(Rule::Kinds);
+            tells(
+                Rule::Kinds,
+                f.line,
+                || told(
+                    f"`{d.name}` is `{destr_name(s.destr)}`, but its field `{show::text(cx, f.name)}: {show::ty(cx, f.ty)}` is `{destr_name(k)}`",
+                ),
+            )
         }
     };
     cx.at = d.line;
     if s.destr is Destr::Linear && s.drop.is_some() {
-        cx.wrong(Rule::Kinds);
+        tells(
+            Rule::Kinds,
+            d.line,
+            || told(
+                f"`{d.name}` is linear: it is consumed explicitly and cannot have a destructor",
+            ),
+        )
     };
-    aligned(s);
+    aligned(s, d.align_line);
     copied(cx, id, s);
     terms::invariant(cx, id, &d.invariant);
     if let Some(ns) = s.unsafe_portable {
+        let cx = &*cx;
         for n in rows(&cx.prog.names, ns) {
             let known = rows(&cx.prog.tparams, s.tparams).iter().any(|p| p.name == *n);
             if !known {
-                cx.wrong(Rule::Name);
+                tells(
+                    Rule::Name,
+                    d.line,
+                    || told(
+                        f"`unsafe portable({show::text(cx, *n)})` names no type parameter of `{d.name}`",
+                    ),
+                )
             }
         }
     };
     if let Some(cs) = s.drop {
         let seen: Buf<Name> = Buf::new();
-        caps(cx, cs, Declared::Elsewhere, &mut seen)
+        caps(cx, cs, Declared::Elsewhere, Whom::Glue(s.name), &mut seen)
     }
 }
 
@@ -340,62 +520,93 @@ fn owns_home(cx: &Cx, t: TyId) -> Bool with Panic {
 fn copied(cx: &mut Cx, id: DataId, d: Data) with Alloc, Panic, Report {
     if !d.copy { return };
     if !(d.destr is Destr::Forget) || d.drop.is_some() {
-        cx.wrong(Rule::Kinds);
+        tells(
+            Rule::Kinds,
+            cx.at,
+            || told(f"bitcopy `{show::text(cx, d.name)}` must be `forget` with no drop glue"),
+        )
     };
     let held: Buf<TyId> = Buf::new();
     cx.prog.held(&cx.types, id, &mut held);
-    for &t in &held {
-        if !(cx.ty(t) is Ty::Param(_)) && !cx.is_copy(t) {
-            cx.wrong(Rule::Kinds);
-            return
-        }
+    for &t in &held, i in 0usize.. {
+        if cx.ty(t) is Ty::Param(_) || cx.is_copy(t) { continue };
+        tells(Rule::Kinds, cx.at, || {
+            let n = show::text(cx, d.name);
+            // A struct's fields are what it holds, in their order.
+            if !(d.shape is Shape::Struct(_)) {
+                return told(f"bitcopy `{n}` requires every variant payload to be bitcopy")
+            };
+            let f = show::text(cx, cx.prog.fields(id)[i].name);
+            told(
+                f"bitcopy `{n}` requires every field to be bitcopy, and its field `{f}: {show::ty(cx, t)}` is not",
+            )
+        });
+        return
     }
 }
 
 fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Alloc, Panic, Report {
     let e = cx.prog.data(id);
-    tparams(cx, e.tparams, Of::Data);
+    tparams(cx, e.tparams, Of::Data("an enum"), Whom::Item(e.name));
     for v in &d.variants, k in 0u32.. {
         cx.at = v.line;
+        let called = cx.prog.variant(id, k).name;
         let seen: Buf<Name> = Buf::new();
-        for n in &v.names { once(&mut seen, cx.names.of(n.as_bytes()), v.line) };
+        for n in &v.names, i in 0usize.. {
+            let n = cx.names.of(n.as_bytes());
+            let at = either(nth(v.fields_line, i), v.line);
+            once(cx, &mut seen, n, at, Whom::Variant(called), "field")
+        };
         let fields: Buf<TyId> = Buf::from_slice(cx.types.tys(cx.prog.variant(id, k).fields));
-        for &t in &fields {
+        for &t in &fields, i in 0usize.. {
+            cx.at = either(nth(v.fields_line, i), v.line);
             settle(cx, t);
-            kept(cx, t);
+            kept(cx, t, called, e.name, true);
             let own = at_forget(&cx.prog, &mut cx.types, id, t);
-            if e.destr < cx.destr(own) {
-                cx.wrong(Rule::Kinds);
+            let k = cx.destr(own);
+            if e.destr < k {
+                tells(
+                    Rule::Kinds,
+                    cx.at,
+                    || told(
+                        f"`{d.name}` is `{destr_name(e.destr)}`, but variant `{v.name}` holds `{show::ty(cx, t)}`, which is `{destr_name(k)}`",
+                    ),
+                )
             }
         }
     };
     cx.at = d.line;
-    aligned(e);
+    aligned(e, d.align_line);
     copied(cx, id, e)
 }
 
 fn function(cx: &mut Cx, id: FnId, d: &ast::FnDecl) with Alloc, Panic, Report {
     let f = cx.prog.fun(id);
-    tparams(cx, f.tparams, Of::Code(f.caps));
+    let by = Whom::Item(f.name);
+    tparams(cx, f.tparams, Of::Code(f.caps), by);
     let seen: Buf<Name> = Buf::new();
-    region_params(cx, f.tparams, &mut seen);
-    caps(cx, f.caps, Declared::Fn(f.params), &mut seen);
-    params(cx, f.params, &mut seen);
+    region_params(cx, f.tparams, by, &mut seen);
+    caps(cx, f.caps, Declared::Fn(f.params), by, &mut seen);
+    params(cx, f.params, by, &mut seen);
     for p in &d.params, i in 0.. {
         let row = rows(&cx.prog.params, f.params)[i];
         // Its referent is its argument's, and a group is its handler's.
-        if &p.ty is ast::Ty::Borrow(_, _, Some(_)) || cx.ty(row.ty) is Ty::Group {
-            wrong(Rule::Type, p.line)
-        }
+        if &p.ty is ast::Ty::Borrow(_, _, Some(_)) {
+            tells(
+                Rule::Type,
+                row.ty_line,
+                || told(f"parameter `{p.name}` declares origins; a parameter's type names none"),
+            )
+        };
+        if cx.ty(row.ty) is Ty::Group { ungrouped(row.ty_line, "a function's parameter") }
     };
     cx.at = d.ret_line;
     settle(cx, f.ret);
-    if cx.ty(f.ret) is Ty::Group {
-        cx.wrong(Rule::Type);
-    };
+    if cx.ty(f.ret) is Ty::Group { ungrouped(d.ret_line, "a function's result") };
     terms::origins(cx, f.params, &d.ret, false);
-    terms::entry(cx, f.params, &d.requires);
-    terms::result(cx, f.params, f.ret, &d.ensures);
+    terms::entry(cx, f.name, f.params, &d.requires);
+    let of = Promised { name: f.name, params: f.params, ret: f.ret, written: &d.ret };
+    terms::result(cx, &of, &d.ensures);
     // Its code is judged with what the root gives it.
     if (f.test || f.name == name::MAIN) && !root::entered(cx, f, d) {
         cx.silent.insert(f.name);
@@ -412,60 +623,135 @@ fn handler(cx: &mut Cx, id: HandlerId, d: &ast::HandlerDecl) with Alloc, Panic, 
             let e = cx.prog.effect(t.effect).name;
             allocates |= c.name == r && (e == name::ALLOC || e == name::FREE)
         };
-        if !allocates { wrong(Rule::Name, d.line) }
+        if !allocates {
+            tells(Rule::Name, d.line, || {
+                let n = show::text(cx, r);
+                for c in rows(&cx.prog.caps, h.caps) {
+                    let Some(t) = c.ty else { continue };
+                    if c.name != r { continue };
+                    return told(
+                        f"`region {n}` names `{n}: {show::effect(cx, t.effect)}`, which serves no region: only an `Alloc` or `Free` does",
+                    )
+                };
+                told(f"`region {n}` names no capability parameter of `{d.name}`")
+            })
+        }
     };
-    tparams(cx, h.tparams, Of::Code(h.caps));
+    let by = Whom::Handler(h.name);
+    tparams(cx, h.tparams, Of::Code(h.caps), by);
     let seen: Buf<Name> = Buf::new();
-    region_params(cx, h.tparams, &mut seen);
-    caps(cx, h.caps, Declared::Elsewhere, &mut seen);
-    params(cx, h.fields, &mut seen);
+    region_params(cx, h.tparams, by, &mut seen);
+    caps(cx, h.caps, Declared::Elsewhere, by, &mut seen);
+    params(cx, h.fields, by, &mut seen);
     let ops: Buf<Name> = Buf::new();
     for i in 0..h.clauses.count() {
         let c = rows(&cx.prog.clauses, h.clauses)[i];
-        once(&mut ops, c.op, c.line);
+        once(cx, &mut ops, c.op, c.line, by, "a clause for op");
         let seen: Buf<Name> = Buf::new();
-        params(cx, c.params, &mut seen);
-        if let Some(k) = c.cont { once(&mut seen, k, c.line) }
+        let by = Whom::Clause(c.op, h.name);
+        params(cx, c.params, by, &mut seen);
+        if let Some(k) = c.cont { once(cx, &mut seen, k, c.line, by, "parameter") }
     };
     let Some(at) = h.effect else { return };
     cx.at = d.line;
     for k in 0..cx.types.tys(at.args).len() { settle(cx, cx.types.tys(at.args)[k]) };
-    for c in rows(&cx.prog.clauses, h.clauses) {
-        if cx.prog.op(at.effect, c.op).is_none() { wrong(Rule::Name, c.line) }
+    for i in 0..h.clauses.count() {
+        let c = rows(&cx.prog.clauses, h.clauses)[i];
+        if cx.prog.op(at.effect, c.op).is_none() {
+            tells(
+                Rule::Name,
+                c.line,
+                || told(
+                    f"effect `{show::effect(cx, at.effect)}` has no op `{show::text(cx, c.op)}`",
+                ),
+            )
+        }
     };
     root::handled(cx, id, d);
     // An allocator makes a region of its own; any other handler's one owner field owns its `_`
     // (R-Home clause 15).
     let e = cx.prog.effect(at.effect).name;
-    let owners = 0u32;
+    let (owners, first) = (0u32, name::NONE);
     for i in h.fields.at..h.fields.at + h.fields.len {
         let f = cx.prog.params[usize::from(i)];
-        if is_layout(cx, f.ty) { wrong(Rule::Type, f.line) };
+        if is_layout(cx, f.ty) {
+            tells(
+                Rule::Type,
+                f.ty_line,
+                || stores_layout(f"field `{show::text(cx, f.name)}` of handler `{d.name}`"),
+            )
+        };
         if !(cx.ty(f.ty) is Ty::Owner(_, _, _)) || e == name::ALLOC || e == name::FREE { continue };
         owners += 1;
+        if owners == 1 { first = f.name };
         if owners == 2 {
-            wrong(Rule::Home, f.line);
+            tells(Rule::Home, f.line, || {
+                let (n, first) = (show::text(cx, f.name), show::text(cx, first));
+                told(
+                    f"`{d.name}` holds a second region owner in `{n}`: a handler's one owner field `{first}` owns the instance's region `_`; hold `{n}` in a handler of its own, installed beside this one",
+                )
+            });
             // Said once: no `with` of it is judged for what it hands there.
             cx.prog.params[usize::from(i)].ty = ERROR
         }
     }
 }
 
-fn constant(cx: &mut Cx, id: ConstId, line: u32) with Alloc, Panic, Report, Refuse {
-    let c = cx.prog.constant(id);
-    cx.at = line;
-    settle(cx, c.ty);
-    if !cx.frozen(c.ty) {
-        cx.wrong(Rule::Const);
+// Whether `b` is a variant that holds nothing, which owns nothing whatever its type is.
+fn holds_nothing(cx: &mut Cx, b: &ast::Block) -> Bool with Alloc, Panic {
+    if !b.stmts.is_empty() { return false };
+    let Some(e) = &b.tail else { return false };
+    let n = match bare(e) {
+        ast::Expr::Var(n) | ast::Expr::Const(n) => n,
+        ast::Expr::Call(c) if c.args.is_empty() => &c.callee,
+        ast::Expr::Block(b) => return holds_nothing(cx, b),
+        _ => return false,
     };
+    let n = cx.names.of(n.as_bytes());
+    cx.item(n) is Some(Item::Variant(_, _))
+}
+
+fn constant(cx: &mut Cx, id: ConstId, d: &ast::ConstDecl) with Alloc, Panic, Report {
+    let c = cx.prog.constant(id);
+    cx.at = either(d.ty_line, d.line);
+    settle(cx, c.ty);
+    if let (Some(t), false) = (cx.unfrozen(c.ty), holds_nothing(cx, &d.body)) {
+        tells(Rule::Const, cx.at, || {
+            let of = show::ty(cx, c.ty);
+            let why = if t == c.ty {
+                String::new()
+            } else {
+                String::from_fmt(f", because it holds `{show::ty(cx, t)}`")
+            };
+            let f = show::text(cx, c.name).to_lowercase();
+            let instead = if cx.ty(c.ty) is Ty::Fn(_) {
+                String::from_fmt(f"declare it as a function (`fn {f}(…) {{ … }}`)")
+            } else {
+                String::from_fmt(
+                    f"build the value where it is used, in a function `fn {f}()` returning `{of}`, or in a local",
+                )
+            };
+            told(
+                f"`{show::text(cx, c.name)}` has type `{of}`, which is not frozen{why}: a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, a `&Slice u8` view of static bytes, or an array, or a `forget` struct or enum without a home, whose elements and fields are frozen; {instead}",
+            )
+        })
+    };
+    cx.at = d.line;
     match c.length {
         // The same on every target (R-Comptime clause 4).
         Some(n) => if c.ty == USIZE && WIDEST < n {
-            cx.wrong(Rule::Comptime);
+            tells(
+                Rule::Comptime,
+                cx.at,
+                || told(
+                    f"the value of `{show::text(cx, c.name)}` holds the `usize` {n}, outside the 32-bit range: a compile-time `usize` fits every target",
+                ),
+            )
         },
-        None => {
-            cx.here.unit = c.name;
-            unjudged(cx, "what evaluating a `const` does");
+        None => if !cx.evaluated.knows(d.line) {
+            let number = c.ty == INT || cx.ty(c.ty) is Ty::Fixed(_);
+            let view = c.bytes.is_none() && (c.ty == STR || c.ty == BYTES);
+            cx.evaluated.wanted.push(Wanted { line: d.line, number, view })
         },
     }
 }

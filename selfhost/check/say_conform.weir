@@ -1,0 +1,236 @@
+// What a message says of a clause that does what its kind does not admit, and of code handed to an op
+// whose clause may halt (docs/core.md R-Conform, R-NoReentry, R-AllocNoSuspend).
+use std::string::{String};
+use ast::{Edges, Kind};
+use check::cx::{Cx};
+use check::decl::{HandlerId};
+use check::report::{Told, told};
+use check::row::{Act, By, Did, Follow, Taker, Unit_, takes};
+use check::say_cap::{cap, key, param};
+use check::say_supply::{Miss};
+use check::show;
+use elab::name;
+use elab::name::{Name};
+use print_ty::{edges, kind_name};
+use table::{rows};
+
+// Why code may not run under a frame that halts.
+pub enum Unwell: forget copy {
+    // It runs the unit's callback parameter of this number.
+    Calls(u32),
+    Takes(Edges),
+    // It may not end, there.
+    Endless,
+}
+
+fn halting<T: std::string::Display>(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    b: By,
+    op: Name,
+    why: &T,
+) -> Told with Alloc, Panic {
+    let kind = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? Kind::Terminal;
+    told(
+        f"`{cap(cx, f, u, b)}.{show::text(cx, op)}` is `{kind_name(kind)}`, so its clause may be `terminal`: it runs this callback argument under its halting frame, where no edge and no `diverge` are admitted, and {why}",
+    )
+}
+
+pub fn unwell(cx: &Cx, f: &Follow, u: usize, b: By, op: Name, why: Unwell) -> Told with
+    Alloc,
+    Panic,
+{
+    match why {
+        Calls(g) => halting(
+            cx,
+            f,
+            u,
+            b,
+            op,
+            f"it runs callback parameter `{param(cx, f, u, g)}`, whose divergence only its caller sees",
+        ),
+        Takes(es) => halting(cx, f, u, b, op, f"the callback takes edges {edges(es)}"),
+        Endless => halting(cx, f, u, b, op, "the callback may diverge"),
+    }
+}
+
+// It runs an owner's backing that does not end, or one it does not see.
+pub fn backed(cx: &Cx, f: &Follow, u: usize, b: By, op: Name, m: Miss) -> Told with Alloc, Panic {
+    match m {
+        Uses(c) | Backs(c) | Param(_, c) | Arg(_, c) => halting(
+            cx,
+            f,
+            u,
+            b,
+            op,
+            f"it runs the `{key(cx, f, u, c)}` capability as an owner's backing, whose clauses may diverge",
+        ),
+        _ => halting(
+            cx,
+            f,
+            u,
+            b,
+            op,
+            "it runs the backing of an owner this code was handed, which it does not see",
+        ),
+    }
+}
+
+// `terminal` clause `op` may not end.
+pub fn endless(cx: &Cx, op: Name) -> Told with Alloc, Panic {
+    told(
+        f"`terminal` clause `{show::text(cx, op)}` performs `diverge`; the termination restriction requires it to reach an outer terminal op",
+    )
+}
+
+pub fn unseen(cx: &Cx, op: Name) -> Told with Alloc, Panic {
+    told(
+        f"`terminal` clause `{show::text(cx, op)}` runs the backing of an owner it was handed, whose clauses it does not see and which may diverge; the termination restriction admits only what the clause sees",
+    )
+}
+
+pub fn returns(cx: &Cx, op: Name) -> Told with Alloc, Panic {
+    told(
+        f"`terminal` clause `{show::text(cx, op)}` can return; every path must end in an outer terminal op",
+    )
+}
+
+// A clause of kind `k` lets the edges `es` out.
+pub fn escapes(cx: &Cx, h: HandlerId, op: Name, k: Kind, es: Edges) -> Told with Alloc, Panic {
+    let n = show::text(cx, op);
+    if k is Kind::Tail && es.a && !es.s {
+        if let Some(of) = cx.prog.handler(h).effect {
+            return told(
+                f"edges {edges(es)} escape `tail` clause `{n}` (an op declared without a kind is `tail`; to let its clauses abort, declare `{n}` `fallible` in `{show::effect(cx, of.effect)}`)",
+            )
+        }
+    };
+    if k is Kind::Terminal && !es.s { return told(f"an A edge escapes `terminal` clause `{n}`") };
+    told(f"edges {edges(es)} escape `{kind_name(k)}` clause `{n}`")
+}
+
+// The `finally` of `h` performs on `c`, its own.
+pub fn gone(cx: &Cx, h: HandlerId, c: &String) -> Told with Alloc, Panic {
+    let h = show::text(cx, cx.prog.handler(h).name);
+    told(
+        f"`finally` of `{h}` runs after `{c}`'s delimiter is gone; an A or S edge to `{c}` escapes this tail context",
+    )
+}
+
+// An allocator's clause suspends, or lets another task run by a handler of its own.
+pub fn waits(cx: &Cx, h: HandlerId, op: Name, inside: Bool) -> Told with Alloc, Panic {
+    let e = cx.prog.handler(h).effect.map(|e| show::effect(cx, e.effect)) ?? String::new();
+    let op = show::text(cx, op);
+    if inside {
+        told(
+            f"`{e}` clause `{op}` may reach a scheduling point or migrate the task, even through a handler it installs; every allocation site would become one",
+        )
+    } else {
+        told(
+            f"`{e}` clause `{op}` may suspend; every allocation site would become a suspension point",
+        )
+    }
+}
+
+// How code comes to enter the clauses of the capability it is handed to.
+pub enum Enters: forget copy {
+    // It is an argument of an op, or one that a function hands on to that.
+    Itself(Taker, u32, By),
+    // What `.0`, which a call, a `with` or a destruction runs, hands on: code that may enter its
+    // parameter `.1`, to an op of its parameter `.2`.
+    Pair(Unit_, u32, u32),
+}
+
+// The `finally` of `h`, which runs as an abort crosses its `with`, may abort.
+pub fn cleans_out(cx: &Cx, h: HandlerId) -> Told with Alloc, Panic {
+    told(
+        f"an A edge escapes the `finally` of `{show::text(cx, cx.prog.handler(h).name)}`, which runs as cleanup when an abort crosses its `with`",
+    )
+}
+
+// A closure that is handed on hands an op of one of its capabilities code that may enter another.
+pub fn unpaired() -> Told with Alloc {
+    told(
+        "this closure hands an op of one of its capability parameters a closure that may enter another: that they are two instances is checked only where it is called by name, against the capabilities supplied, so it cannot be handed on",
+    )
+}
+
+// Code handed to an op enters its capability by the backing of an owner that an instance holds.
+pub fn reenters_backed() -> Told with Alloc {
+    told(
+        "code handed to an op of a capability here may enter that capability, through the backing of an owner that what it enters holds; the clause would re-enter its own capability",
+    )
+}
+
+// What a closure's holder supplies for a parameter of it may enter the capability `u` that it captures.
+pub fn takes_captured() -> Told with Alloc {
+    told(
+        "this closure hands an op of a capability it captures code that may enter one of its own parameters, and its holder is given the captured one, or one that enters it: what it supplies for the parameter may enter it, which would re-enter its clause",
+    )
+}
+
+// `by`: the act whose value's glue, or whose handler, does it.
+pub fn reenters(cx: &Cx, f: &Follow, u: usize, why: Enters, by: Option<Act>) -> Told with
+    Alloc,
+    Panic,
+{
+    let again = "may enter the clauses of the capability it is handed to (directly, or through another capability's clauses); the clause would re-enter its own capability";
+    match why {
+        Itself(Fn(g, _), i, b) => {
+            let g = cx.prog.fun(g);
+            let p = if let Some(p) = rows(&cx.prog.params, g.params).get(usize::from(i)) {
+                show::text(cx, p.name)
+            } else {
+                String::new()
+            };
+            told(
+                f"the callback passed for `{p}` (which `{show::text(cx, g.name)}` hands to an op of `{cap(cx, f, u, b)}`) {again}",
+            )
+        },
+        Itself(Op(b, op), _, _) => told(
+            f"an argument of `{cap(cx, f, u, b)}.{show::text(cx, op)}` {again}",
+        ),
+        Itself(Unseen, _, _) => told(f"this callback {again}"),
+        Pair(v, x, c) => {
+            let name = |i: u32| -> String {
+                match rows(&cx.prog.caps, takes(cx, v)).get(usize::from(i)) {
+                    Some(c) => show::text(cx, c.name),
+                    None => String::new(),
+                }
+            };
+            let rest = "the capabilities supplied make that clause re-enter itself";
+            match v {
+                Fn(g) => told(
+                    f"`{show::text(cx, cx.prog.fun(g).name)}` hands a closure that may enter `{name(x)}` to an op of `{name(c)}`; {rest}",
+                ),
+                Glue(d) => {
+                    let d = show::text(cx, cx.prog.data(d).name);
+                    told(
+                        f"destroying `{ended(cx, by, &d)}` runs the drop glue of `{d}`, which hands a closure that may enter `{name(x)}` to an op of `{name(c)}`; the capabilities the destruction supplies make that clause re-enter itself",
+                    )
+                },
+                Clause(h, _) | Finally(h) => told(
+                    f"a clause or `finally` of `{show::text(cx, cx.prog.handler(h).name)}` hands a closure that may enter the capability supplied for its parameter {x + 1} to an op of the one supplied for parameter {c + 1}; {rest}",
+                ),
+                Other => told(f"{rest}"),
+            }
+        },
+    }
+}
+
+// What `by` ends, `x: T`; `else_` where it names no local.
+fn ended(cx: &Cx, by: Option<Act>, else_: &String) -> String with Alloc, Panic {
+    if let Some(Act { did: Did::Ends(t, _), of: x, .. }) = by {
+        if x != name::NONE { return String::from_fmt(f"{show::text(cx, x)}: {show::ty(cx, t)}") }
+    };
+    else_.clone()
+}
+
+// Clause `op` hands on an argument of its own, callback parameter `g`, to `b`.
+pub fn hands_on(cx: &Cx, f: &Follow, u: usize, op: Name, g: u32, b: u32) -> Told with Alloc, Panic {
+    let (g, n) = (param(cx, f, u, g), cap(cx, f, u, By::Param(b)));
+    told(
+        f"clause `{show::text(cx, op)}` hands op argument `{g}` to an op of `{n}`; the perform site cannot check that `{g}` does not capture `{n}`",
+    )
+}

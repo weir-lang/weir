@@ -1,24 +1,37 @@
 // Region owners, and the handles into what they own (docs/core.md R-Owner, R-RegionRef, R-GenCheck
 // clause 4, R-Home clause 6): the region an owner operand names, and the release list its type
 // gathers.
-use ast::{Call, Count, Destr, Expr, RegionClass};
+use ast::{Call, CapArg, Count, Destr, Expr, Kind, RegionClass};
 use builtin::{Generational, Op};
 use check::builtin::{backing, plain, supplied};
-use check::cx::{Cx, LocalId};
+use check::cx::{Awaited, Bound, Cx, LocalId, Source, faulty};
 use check::decl::{count};
+use check::droprow::{aborted};
 use check::expr::{bare, expect_at, line_of};
+use check::fix::{keeps};
+use check::literal::{giver};
 use check::gets::{keep_stored};
 use check::kind::{Owns};
 use check::literal::{placed};
-use check::par;
 use check::origin;
+use check::par;
 use check::place::{is_place, local, node_copied, operand, place};
-use check::report::{Report, Rule};
+use check::puts::{Put, note, note_crossed};
+use check::quote::{Part, quote};
+use check::report::{Report, Rule, Told, told};
+use check::say_bound::{asks};
+use check::show;
+use check::show::{Whom};
 use check::sig::{Sig, Takes};
+use check::supply::{Need, What};
 use check::types::{BOOL, ERROR, NEVER, NO_TYS, Region, Ty, TyId};
+use print_ty::{kind_name};
+use elab::name;
+use print_ty::{region_class_name};
 use refuse::{Refuse};
 use std::buf::{Buf};
-use table::{List};
+use std::string::{Display, String, joined};
+use table::{List, rows};
 
 // An owner's own built-in, and those of a counted cell.
 pub fn call(cx: &mut Cx, o: Op, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
@@ -32,38 +45,101 @@ pub fn call(cx: &mut Cx, o: Op, c: &Call) -> TyId with Alloc, Panic, Report, Ref
     }
 }
 
-// Tells the loans that the owner `e` names is gone, where it is: its use is R-Owner's mistake.
-fn missed(cx: &mut Cx, e: &Expr) with Alloc, Panic {
-    let l = local(cx, e) ?? return;
-    if cx.here.flow.is_gone(l) { origin::misses(cx, l) }
+// Whether the owner that `e` names has its region still, reported where it has not.
+fn lasts(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic, Report {
+    let l = local(cx, e) ?? return true;
+    let was = replace(&mut cx.at, line_of(cx, e));
+    // Its use is R-Owner's mistake, and no matter of what borrows it.
+    if cx.here.flow.is_gone(l) { origin::misses(cx, l) };
+    origin::owns(cx, l, was);
+    let kept = keeps(cx, l);
+    cx.at = was;
+    kept
 }
 
 fn made(cx: &mut Cx, class: RegionClass, c: &Call) -> TyId with Alloc, Panic, Report {
-    backing(cx, &c.caps);
+    if backing(cx, c).is_some() {
+        let (CapArg::Name(_, at) | CapArg::Region(_, _, at)) = &c.caps[0];
+        if let Some(k) = untailed(cx, &c.caps[0]) {
+            tells(Rule::Owner, *at, || no_tail(cx, k))
+        } else if let Some(of) = parameter(cx, &c.caps[0]) {
+            let n = Need { of, is: What::Steady(name::ALLOC_OP) };
+            let t = no_tail(cx, Kind::Fallible);
+            asks(cx, n, Rule::Owner, *at, &t)
+        }
+    };
     cx.types.of(Ty::Owner(class, None, NO_TYS))
+}
+
+// Of an owner backed by an `Alloc` whose `alloc` is of kind `k`.
+fn no_tail(cx: &Cx, k: Kind) -> Told with Alloc, Panic {
+    told(
+        f"`{quote(Part::Callee, cx.at)}` draws its storage from `{show::text(cx, name::ALLOC)}`, whose `alloc` is `{kind_name(k)}`: an owner's backing `alloc` is `tail`",
+    )
+}
+
+// The place among the unit's capability parameters of `c`, where that is one.
+fn parameter(cx: &mut Cx, c: &CapArg) -> Option<u32> with Alloc, Panic {
+    let CapArg::Name(n, _) = c else { return None };
+    let n = cx.names.of(n.as_bytes());
+    let Some(Bound::Cap(c)) = cx.lookup(n) else { return None };
+    if let Source::Param(of) = cx.cap_of(c).from { Some(of) } else { None }
+}
+
+// The kind of `alloc` of `c`, a handler's capability installed here or a closure's own, that is not
+// `tail`: an owner's storage is taken where nothing expects an abort (R-Owner clause 6). A closure's is as
+// its bound says, and a parameter's is asked of its bound.
+fn untailed(cx: &mut Cx, c: &CapArg) -> Option<Kind> with Alloc, Panic {
+    let CapArg::Name(n, _) = c else { return None };
+    let n = cx.names.of(n.as_bytes());
+    let Some(Bound::Cap(c)) = cx.lookup(n) else { return None };
+    if cx.cap_of(c).from is Source::Closure {
+        let ks = cx.types.bound_of(cx.cap_of(c).bound).kinds;
+        let k = cx.types.kinds.at(ks).iter().find(|k| k.op == name::ALLOC_OP).map(|k| k.kind);
+        return Some(k ?? Kind::Fallible).filter(|k| !(k is Kind::Tail))
+    };
+    let Source::Installed(h) = cx.cap_of(c).from else { return None };
+    rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().find(
+        |c| c.op == name::ALLOC_OP && !(c.kind is Kind::Tail),
+    ).map(|c| c.kind)
+}
+
+fn no_linear(cx: &Cx, t: TyId) -> Told with Alloc, Panic {
+    told(f"`{show::ty(cx, t)}` is linear; a tracked region cannot destroy it implicitly")
+}
+
+// A handle taken of a pool, which makes `Gen`s alone.
+fn no_pool(cx: &Cx, r: Region) -> Told with Alloc, Panic {
+    told(
+        f"`{quote(Part::Callee, cx.at)}` takes an `Arena` or `Tracked` owner, not pool `{show::region(cx, r)}` (use `gen_new`)",
+    )
 }
 
 // `rc[c](v)`, `arc[c](v)`.
 fn counted(cx: &mut Cx, k: Count, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
-    let Some(r) = backing(cx, &c.caps) else { return ERROR };
+    let Some(r) = backing(cx, c) else { return ERROR };
     let mark = cx.gets.mark();
     let t = placed(cx, &c.args[0], Some(r), None);
+    let what = Awaited::Stored(giver(cx, &c.caps[0]));
+    aborted(cx, &c.caps[0], name::ALLOC_OP, t, what);
     let known = !cx.types.has_error(t);
     let linear = known && cx.is_linear(t);
     match owner_of(cx, r) {
         Some((_, RegionClass::Tracked)) => {
-            if linear {
-                cx.wrong(Rule::RegionRef);
-            };
+            if linear { tells(Rule::RegionRef, cx.at, || no_linear(cx, t)) };
             keep_stored(cx, t, r, Rule::RegionRef, mark);
             released(cx, r, None, t)
         },
-        Some((_, RegionClass::Pool)) => {
-            cx.wrong(Rule::RegionRef);
-        },
+        Some((_, RegionClass::Pool)) => tells(Rule::RegionRef, cx.at, || no_pool(cx, r)),
         // Cells in a cycle are never destroyed, which an owner may not depend on (clause 10).
         _ => if linear || known && cx.owns(t).any(Owns::MAY_OWN) {
-            cx.wrong(Rule::RegionRef);
+            tells(
+                Rule::RegionRef,
+                cx.at,
+                || told(
+                    f"`{quote(Part::Callee, cx.at)}` in `{show::region(cx, r)}` may leave cells in a cycle that is never destroyed, so `{show::ty(cx, t)}` must not be linear or hold a region owner (use `tracked_arena`, which releases every cell)",
+                ),
+            )
         },
     };
     let t = unbranded(cx, t);
@@ -82,7 +158,13 @@ fn cloned(cx: &mut Cx, k: Count, c: &Call) -> TyId with Alloc, Panic, Report, Re
             _ => (),
         }
     };
-    cx.wrong(Rule::Type)
+    faulty(
+        Rule::Type,
+        cx.at,
+        || told(
+            f"`{c.callee}` takes a `&{if k is Atomic { "Arc" } else { "Rc" }}` borrow, not `{show::ty(cx, t)}`",
+        ),
+    )
 }
 
 // `t` as storage no binder names holds it: an owner there forgets its brand (W-Type clause 2).
@@ -98,25 +180,39 @@ struct Owner: forget copy {
     declared: Option<List<TyId>>,
 }
 
-// The owner that `e` is or lends; reported where it is none, or names no region.
-fn owner(cx: &mut Cx, e: &Expr) -> Option<Owner> with Alloc, Panic, Report, Refuse {
+// Of the owner `e`, whose region no name in scope says (R-Home clause 6).
+pub fn unplaced<T: Display>(e: &T) -> Told with Alloc {
+    told(
+        f"`{e}` names no region: an owner is used through an owner local, a parameter borrowing one, the field holding its holder's home owner, or a borrow of exactly one of these",
+    )
+}
+
+// The owner that `e`, the operand of `f`, is or lends; reported where it is none, or names no region.
+fn owner(cx: &mut Cx, f: &String, e: &Expr) -> Option<Owner> with Alloc, Panic, Report, Refuse {
     if !is_place(e) {
-        cx.wrong(Rule::Type);
+        tells(Rule::Type, cx.at, || told(f"`{f}` takes a region owner"));
         return None
     };
     let t = place(cx, e);
-    if t == ERROR { return None };
-    missed(cx, e);
+    if t == ERROR || !lasts(cx, e) { return None };
     let u = t;
     while let Ty::Borrow(_, v) | Ty::Boxed(_, v) | Ty::Ref(_, v) | Ty::Rc(_, _, v) = cx.ty(u) {
         u = v
     };
     let Ty::Owner(class, _, list) = cx.ty(u) else {
-        cx.wrong(if bare(e) is Expr::Var(_) { Rule::Name } else { Rule::Type });
+        if let Expr::Var(x) = bare(e) {
+            tells(Rule::Name, cx.at, || told(f"`{x}` is not a region in scope"))
+        } else {
+            tells(
+                Rule::Type,
+                cx.at,
+                || told(f"`{f}` takes a region owner, found `{show::ty(cx, t)}`"),
+            )
+        };
         return None
     };
     let Some(region) = cx.types.brand(t) else {
-        cx.wrong(Rule::Name);
+        tells(Rule::Name, cx.at, || unplaced(&show::place(e)));
         return None
     };
     let grows = u == t && bare(e) is Expr::Var(_);
@@ -153,7 +249,15 @@ fn released(cx: &mut Cx, r: Region, declared: Option<List<TyId>>, t: TyId) with
             let u = cx.types.tys(l)[i];
             listed |= cx.types.moved(u, r, Region::Home) == t
         };
-        if !listed { wrong(Rule::Type, cx.at) }
+        if !listed {
+            tells(Rule::Type, cx.at, || {
+                let has: Buf<String> = Buf::new();
+                for &u in cx.types.tys(l) { has.push(show::ty(cx, u)) };
+                told(
+                    f"this owner's type lists `[{joined(&has, ", ")}]` for its release, which does not destroy `{show::ty(cx, t)}`: list it in the field or parameter type",
+                )
+            })
+        }
     };
     let Some((l, _)) = owner_of(cx, r) else { return };
     let l = usize::from(l.0);
@@ -169,10 +273,14 @@ fn released(cx: &mut Cx, r: Region, declared: Option<List<TyId>>, t: TyId) with
 // `alloc_ref(r, v)`, `leak_ref(r, v)`.
 pub fn alloc_ref(cx: &mut Cx, leaks: Bool, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     par::fills(cx, &c.args[0]);
-    let Some(o) = owner(cx, &c.args[0]) else { return ERROR };
+    let Some(o) = owner(cx, &c.callee, &c.args[0]) else { return ERROR };
     let mark = cx.gets.mark();
     let t = placed(cx, &c.args[1], Some(o.region), None);
-    missed(cx, &c.args[0]);
+    if !lasts(cx, &c.args[0]) { return ERROR };
+    origin::draws(cx, &c.args[0], true);
+    let unit = cx.here.unit;
+    cx.fills.push((unit, o.region));
+    note(cx, Put::Keeper(o.region));
     if !leaks && o.class is Tracked { keep_stored(cx, t, o.region, Rule::RegionRef, mark) };
     if !cx.types.has_error(t) {
         // What it leaks needs no destruction (R-Forget); an arena runs none (clause 1).
@@ -183,15 +291,42 @@ pub fn alloc_ref(cx: &mut Cx, leaks: Bool, c: &Call) -> TyId with Alloc, Panic, 
             Pool => true,
         };
         if !fits || o.class is Pool {
-            cx.wrong(Rule::RegionRef);
+            tells(
+                Rule::RegionRef,
+                cx.at,
+                || match o.class {
+                    Pool => no_pool(cx, o.region),
+                    Tracked => no_linear(cx, t),
+                    Arena => told(
+                        f"arena `{show::region(cx, o.region)}` runs no destructors and frees no boxes, and `{show::ty(cx, t)}` must be destroyed (use `tracked_arena`, or `leak_ref` for a `forget` type)",
+                    ),
+                },
+            )
         };
         if leaks && !(cx.destr(t) is Destr::Forget) {
-            cx.wrong(Rule::Forget);
+            tells(
+                Rule::Forget,
+                cx.at,
+                || told(
+                    f"`leak_ref` skips the destructor, so it requires a `forget` type; `{show::ty(cx, t)}` is not",
+                ),
+            )
         }
     };
     if !leaks && o.class is Tracked { released(cx, o.region, o.declared, t) };
     let t = unbranded(cx, t);
     cx.types.of(Ty::Ref(o.region, t))
+}
+
+// Of a pool's built-in `c` given `o`, which is no pool.
+fn unpooled(cx: &Cx, c: &Call, o: Owner) with Alloc, Panic, Report {
+    tells(
+        Rule::GenCheck,
+        cx.at,
+        || told(
+            f"`{c.callee}` requires a `Pool` region owner, found `{region_class_name(o.class)}` owner `{show::place(&c.args[0])}`",
+        ),
+    )
 }
 
 // The built-ins of a pool's nodes.
@@ -204,10 +339,17 @@ pub fn generational(cx: &mut Cx, g: Generational, s: Sig, c: &Call, want: Option
     if g is New | Set | Free { par::fills(cx, &c.args[0]) };
     match g {
         New => {
-            let Some(o) = owner(cx, &c.args[0]) else { return ERROR };
+            let Some(o) = owner(cx, &c.callee, &c.args[0]) else { return ERROR };
             let v = &c.args[1];
             let mark = cx.gets.mark();
             let t = placed(cx, v, Some(o.region), None);
+            if !lasts(cx, &c.args[0]) { return ERROR };
+            origin::draws(cx, &c.args[0], true);
+            let unit = cx.here.unit;
+            cx.fills.push((unit, o.region));
+            // A slot of the table that every handle is an index of.
+            note(cx, Put::In(o.region));
+            note(cx, Put::Keeper(o.region));
             if o.class is Pool { keep_stored(cx, t, o.region, Rule::GenCheck, mark) };
             // A handle's element is what its place says (W-Type clause 9).
             if let Ty::Gen(_, u) = cx.wanted(want) {
@@ -216,12 +358,29 @@ pub fn generational(cx: &mut Cx, g: Generational, s: Sig, c: &Call, want: Option
             };
             if o.class is Pool {
                 // A pool may move a node, and destroys what it still holds (clause 2).
-                if !cx.types.has_error(t) && (cx.is_fix(t) || cx.is_linear(t)) {
-                    cx.wrong(Rule::GenCheck);
+                if !cx.types.has_error(t) {
+                    if cx.is_fix(t) {
+                        tells(
+                            Rule::GenCheck,
+                            cx.at,
+                            || told(
+                                f"`gen_new` requires a movable node type; `{show::ty(cx, t)}` is `fix`, and a pool may move its nodes",
+                            ),
+                        )
+                    };
+                    if cx.is_linear(t) {
+                        tells(
+                            Rule::GenCheck,
+                            cx.at,
+                            || told(
+                                f"`{show::ty(cx, t)}` is linear; a pool region cannot destroy it implicitly",
+                            ),
+                        )
+                    }
                 };
                 released(cx, o.region, o.declared, t)
             } else {
-                cx.wrong(Rule::GenCheck);
+                unpooled(cx, c, o)
             };
             let t = unbranded(cx, t);
             cx.types.of(Ty::Gen(o.region, t))
@@ -231,31 +390,67 @@ pub fn generational(cx: &mut Cx, g: Generational, s: Sig, c: &Call, want: Option
             node_copied(cx, t);
             // `gen_set` and `gen_free` take one out (R-GenCheck clause 6).
             if !cx.types.has_error(t) && !cx.is_copy(t) {
-                cx.wrong(Rule::Move);
+                tells(
+                    Rule::Move,
+                    cx.at,
+                    || told(
+                        f"cannot copy non-`copy` `{show::ty(cx, t)}` with `gen_get`; use `gen_set` or `gen_free`",
+                    ),
+                )
             };
             t
         },
-        Set => plain(cx, s, c, None),
+        Set => {
+            let mark = cx.gets.mark();
+            let t = plain(cx, s, c, None);
+            note_crossed(cx, mark);
+            if let Some(p) = c.caps.first() {
+                let f = cx.names.of(b"gen_set");
+                aborted(cx, p, name::PANIC_OP, t, Awaited::Argument(1, Whom::Item(f)))
+            };
+            t
+        },
         Free | Live => {
             if g is Free {
                 supplied(cx, Takes::Checked, c);
             };
-            let Some(o) = owner(cx, &c.args[0]) else { return ERROR };
+            let Some(o) = owner(cx, &c.callee, &c.args[0]) else { return ERROR };
+            if !(o.class is Pool) { unpooled(cx, c, o) };
+            if g is Free {
+                note(cx, Put::In(o.region));
+                note(cx, Put::Keeper(o.region))
+            };
             let h = &c.args[1];
             let t = operand(cx, h, None);
             let t = match cx.ty(t) {
                 Ty::Gen(r, u) => {
-                    if r != o.region { wrong(Rule::Type, line_of(cx, h)) };
+                    if r != o.region {
+                        tells(
+                            Rule::Type,
+                            line_of(cx, h),
+                            || told(
+                                f"`{c.callee}` on pool `{show::place(&c.args[0])}` (region `{show::region(cx, o.region)}`) given handle of region `{show::region(cx, r)}`",
+                            ),
+                        )
+                    };
                     u
                 },
                 Ty::Error => ERROR,
                 Ty::Never => NEVER,
-                _ => {
-                    wrong(Rule::Type, line_of(cx, h));
-                    ERROR
-                },
+                _ => faulty(
+                    Rule::Type,
+                    line_of(cx, h),
+                    || told(
+                        f"`{c.callee}` takes a `Gen[{show::region(cx, o.region)}] T` handle, found `{show::ty(cx, t)}`",
+                    ),
+                ),
             };
-            if g is Free { t } else { BOOL }
+            if g is Free {
+                origin::draws(cx, &c.args[0], false);
+                t
+            } else {
+                BOOL
+            }
         },
     }
 }

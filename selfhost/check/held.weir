@@ -3,14 +3,18 @@
 //
 // What a task's edges and captures allow is not judged: it takes the effects of its body.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{Dispatch, Expr, Mutability};
 use check::cx::{Bound, Cap, Code, Cx, LocalId, Self_, Source};
 use check::decl::{Held, Op, Param};
 use check::expr::{Handed, bare, line_of};
 use check::flow;
-use check::report::{Report, Rule};
+use check::quote::{Part, quote};
+use check::report::{Report, Rule, Told, told};
+use check::show;
 use check::types::{Ty, TyId};
 use elab::name::{Name};
+use place::{NOWHERE};
 use table::{rows};
 
 // What a clause may do with its parameter of type `t`, which is `q` of `ps` as its op declares it;
@@ -40,20 +44,53 @@ pub fn owed(cx: &Cx, l: LocalId) -> Bool with Panic {
     cx.local_of(l).code is Code::Held | Code::Joins(_) && crosses(cx)
 }
 
+// Whether `e` names the clause's `held(g)` parameter, which only `task_in` takes.
+pub fn is_tied(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    let Expr::Var(n) = bare(e) else { return false };
+    let n = cx.names.of(n.as_bytes());
+    let Some(Bound::Local(l)) = cx.lookup(n) else { return false };
+    cx.local_of(l).code is Code::Joins(_)
+}
+
+// Reports `e`, an operand that is not judged, where it names the clause's `held(g)` parameter.
+pub fn strays(cx: &mut Cx, e: &Expr) with Alloc, Panic, Report {
+    if is_tied(cx, e) {
+        if let Some(l) = local(cx, e) { misused(line_of(cx, e), cx.local_of(l).code) }
+    }
+}
+
 // A use of local `l` but as what takes it: a parameter kept past its perform is only made a task, a
 // `Group` one only ended.
-pub fn named(cx: &Cx, l: LocalId) with Panic, Report {
-    if cx.local_of(l).code is Code::Held | Code::Joins(_) | Code::Ends {
-        cx.wrong(Rule::Held);
-    }
+pub fn named(cx: &Cx, l: LocalId) with Alloc, Panic, Report {
+    let c = cx.local_of(l).code;
+    if c is Code::Held | Code::Joins(_) | Code::Ends { misused(cx.at, c) }
+}
+
+// Reports a use at `at` of a parameter kept past its perform as code `c`, but as what takes it.
+fn misused(at: u32, c: Code) with Alloc, Report {
+    tells(
+        Rule::Held,
+        at,
+        || match c {
+            Joins(_) => told(
+                "a `held(g)` op parameter is used only as `task_in(g, f)`, `g` this clause's own group parameter, unassigned: the task counts in the group its perform site named",
+            ),
+            Ends => told(
+                "a `Group` op parameter is used only as `slot_group_close(self.s, g)`: that ends the group, and halts unless every task of it has ended",
+            ),
+            _ => told(
+                "a `held` op parameter is used only as `task(f)`: the task runs after the clause returns, under the handler's delimiter",
+            ),
+        },
+    )
 }
 
 // An assignment to local `l`: a task joins the group its perform named, so the clause's own `g` is
 // never another (R-Held clause 11).
-pub fn assigned(cx: &Cx, l: LocalId) with Report {
+pub fn assigned(cx: &Cx, l: LocalId) with Alloc, Report {
     if cx.here.clause.is_none() { return };
     if cx.locals.iter().any(|m| m.code is Code::Joins(_) && joins(m.code, l)) {
-        cx.wrong(Rule::Held);
+        misused(cx.at, Code::Joins(l))
     }
 }
 
@@ -70,13 +107,16 @@ fn local(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
     Some(l)
 }
 
-// `task(f)`, `task_in(g, f)`: the parameter `f` names, which it takes; `None` where it may not,
-// which is reported.
-pub fn task(cx: &mut Cx, group: Option<&Expr>, f: &Expr) -> Option<LocalId> with
-    Alloc,
-    Panic,
-    Report,
-{
+// What `task(f)` takes: the parameter that `f` names, or nothing, where it may not, which is reported.
+pub enum Taken: forget copy {
+    By(LocalId),
+    // There is no more to tell of the parameter.
+    Refused,
+    Not,
+}
+
+// `task(f)`, `task_in(g, f)`.
+pub fn task(cx: &mut Cx, group: Option<&Expr>, f: &Expr) -> Taken with Alloc, Panic, Report {
     let l = local(cx, f);
     let code = if let Some(l) = l { cx.local_of(l).code } else { Code::None };
     let fits = match code {
@@ -84,15 +124,65 @@ pub fn task(cx: &mut Cx, group: Option<&Expr>, f: &Expr) -> Option<LocalId> with
         Joins(g) => if let Some(e) = group { local(cx, e) == Some(g) } else { false },
         _ => false,
     };
-    if !fits || !crosses(cx) || cx.here.depth != 0 {
-        cx.wrong(Rule::Held);
-        return None
+    let take = if group.is_some() { "task_in(g, f)" } else { "task(f)" };
+    // What would take it takes it: that it does so amiss is all there is to tell of it.
+    if let (Some(l), Joins(_), None) = (l, code, group) {
+        misused(line_of(cx, f), code);
+        flow::takes(cx, l);
+        return Taken::By(l)
     };
-    let l = l?;
+    if !fits || !crosses(cx) || cx.here.depth != 0 {
+        let only = code is Code::Held | Code::Joins(_) && !crosses(cx);
+        tells(
+            Rule::Held,
+            cx.at,
+            || if only {
+                told(
+                    f"`{take}` is written only in a clause of a `cross` handler, and this one is not: only a `cross` handler's perform site checks that the task may run on another thread (add `cross`)",
+                )
+            } else {
+                told(
+                    f"`{take}` takes a `held` op parameter of a clause of a `cross` handler: only its perform site checked that it may outlive the clause and run on another thread",
+                )
+            },
+        );
+        return if let (true, 0, Some(l)) = (only, cx.here.depth, l) {
+            flow::takes(cx, l);
+            Taken::Refused
+        } else {
+            Taken::Not
+        }
+    };
+    let l = l ?? return Taken::Not;
     // Each branch would make a task of what its perform site checked as one that runs once.
-    if let Some(at) = cx.here.body.forked { wrong(Rule::Held, at) };
+    if let Some(at) = cx.here.body.forked { tells(Rule::Held, at, || forks(cx, l, code)) };
+    let at = replace(&mut cx.at, line_of(cx, f));
     flow::takes(cx, l);
-    Some(l)
+    // Though each branch may not, none of it is left past them.
+    if cx.here.body.forked.is_some() { cx.here.flow.ends(l) };
+    cx.at = at;
+    cx.locals[usize::from(l.0)].moved = NOWHERE;
+    By(l)
+}
+
+// Of parameter `l`, code `c`, which each branch of a `par` makes a task of.
+fn forks(cx: &Cx, l: LocalId, c: Code) -> Told with Alloc, Panic {
+    let f = show::local(cx, l);
+    let take = match c {
+        Joins(g) => String::from_fmt(f"task_in({show::local(cx, g)}, {f})"),
+        _ => String::from_fmt(f"task({f})"),
+    };
+    let hand = String::new();
+    if let Self_::State(h, _) = cx.here.self_ {
+        for p in rows(&cx.prog.params, cx.prog.handler(h).fields) {
+            if !(cx.ty(p.ty) is Ty::Slots(_, _)) { continue };
+            hand.push_fmt(f" (`slot_push_ready(self.{show::text(cx, p.name)}, {take});`)");
+            break
+        }
+    };
+    told(
+        f"the branches of `par` may each take `{f}` with `{take}`, which makes a task once per branch, on several threads, of an argument its perform site checked as a task that runs once: make the task and hand it on once, before the `par`{hand}, or perform the op once per task at the perform site",
+    )
 }
 
 // The `Group` parameter `e` names, which `slot_group_close(self.s, g)` ends.
@@ -123,14 +213,30 @@ pub fn handed(cx: &mut Cx, c: Cap, o: Op, es: &Buf<Expr>) -> (Buf<LocalId>, Buf<
             if cx.local_of(l).code is Code::Held {
                 if c.from is Source::Param(_) { cx.here.forwards = true };
                 let ok = if let Some(q) = q { forwards(cx, c, o, q, es) } else { false };
-                if !ok { wrong(Rule::Held, line_of(cx, e)) };
+                if !ok {
+                    tells(
+                        Rule::Held,
+                        line_of(cx, e),
+                        || told(
+                            "a `held` parameter is forwarded only as the `held(g)` argument of a perform on a capability of this handler's Δ_inst whose group argument is `&self.g`, `g` a `Group` field, directly in a clause of a `cross` handler: there the task is still its perform site's, held until this handler's `with` ends",
+                        ),
+                    )
+                };
                 passed.push(l);
                 to.push(Handed::Plain);
                 continue
             }
         };
         let held = if let Some(q) = q { !(q.held is Held::No) } else { false };
-        if held && !is_literal(e) { wrong(Rule::Held, line_of(cx, e)) };
+        if held && !is_literal(e) {
+            tells(
+                Rule::Held,
+                line_of(cx, e),
+                || told(
+                    "a `held` argument is a closure literal, or a block whose value is one: its captures are checked here, where it is handed over",
+                ).late(),
+            )
+        };
         let moves = held && bare(e) is Expr::Closure(_) && !(crossing(cx, c) is Some(false));
         to.push(if moves { Handed::Task } else { Handed::Plain })
     };
@@ -174,33 +280,19 @@ fn is_literal(e: &Expr) -> Bool {
     }
 }
 
-// A structured exit to the `i`th loop around, `None` for one out of the code: out of an `on_abort`
-// block it would drop the abort the block runs for.
-pub fn exits(cx: &Cx, i: Option<usize>) with Report {
-    let Some(inside) = cx.here.body.guard else { return };
-    if (i ?? 0) < inside || i.is_none() {
-        cx.wrong(Rule::OnAbort);
-    }
-}
-
-// `f: held(g) …` names a parameter `g: &Group` of its op, in each op the program declares.
-pub fn groups(cx: &Cx) with Panic, Report {
-    for e in &cx.prog.effects {
-        if e.site.given { continue };
-        unit(cx.names.text(e.name));
-        for o in rows(&cx.prog.ops, e.ops) {
-            let ps = rows(&cx.prog.params, o.params);
-            for p in ps {
-                let Held::Group(g) = p.held else { continue };
-                let found = false;
-                for q in ps { if q.name == g { found = is_group(cx, *q) } };
-                if !found || !(cx.ty(p.ty) is Ty::Fn(_)) { wrong(Rule::Held, p.line) }
-            }
-        }
-    }
-}
-
-fn is_group(cx: &Cx, q: Param) -> Bool with Panic {
-    let Ty::Borrow(Mutability::Shared, t) = cx.ty(q.ty) else { return false };
-    cx.ty(t) is Ty::Group
+// The structured exit at `cx.at` to the `i`th loop around, `None` for one out of the code: out of an
+// `on_abort` block it would drop the abort the block runs for. Whether it may be taken.
+pub fn exits(cx: &Cx, i: Option<usize>) -> Bool with Alloc, Report {
+    let Some(inside) = cx.here.body.guard else { return true };
+    let kept = i.is_some_and(|i| inside <= i);
+    if !kept {
+        tells(
+            Rule::OnAbort,
+            cx.at,
+            || told(
+                f"`{quote(Part::Edge, cx.at)}` cannot leave an `on_abort` block: it would drop the pending unwind",
+            ),
+        )
+    };
+    kept
 }

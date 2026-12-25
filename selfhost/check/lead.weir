@@ -1,0 +1,541 @@
+// What would tell the facts of an operand they do not follow (docs/core.md R-OverflowFact clause 2): the
+// trapping form of one that may wrap, a `let` before the `if` that tests it as it is written, or a
+// `requires` of the function around. None of it judges: it chooses the words and the fix
+// (check::rewrite).
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{BinOp, Block, Expr, FactOp, IfExpr, Mutability};
+use builtin::{Op};
+use check::canon::{row_of};
+use check::cx::{Bound, Cx, LocalId, Self_};
+use check::decl::{Item, count};
+use check::expr::{bare, line_of};
+use check::fact::{Atom, Facts, Term, Value};
+use check::parts::{Part, Visit, walk};
+use check::prove::{Side, in_range, sides, would};
+use check::report::{Requires};
+use check::rewrite::{Rewrite};
+use check::say_fact::{Asked, shown, term};
+use check::show;
+use check::types::{Ty, TyId};
+use check::value::{Bounds, Read, Wrote, floor, place, promised, range, read, summed};
+use elab::name::{Name, PANIC};
+use elab::wide::{Wide};
+use print_ty::{In};
+use table::{rows};
+
+// An `if` around the code whose condition compares first an operand that is no value of the facts, so
+// that the test gives none, and that a `let` could bind.
+pub struct Lead {
+    // The operand as it is written, an identical one alike, and the locals it reads.
+    key: Buf<u8>,
+    reads: Buf<LocalId>,
+    // The `if`, and the operand.
+    stmt: u32,
+    test: u32,
+    // The locals that code in the `if` writes.
+    written: Buf<String>,
+    // The operand's other copies in the `if`; none where a binder there may hide what they read.
+    copies: Option<Buf<u32>>,
+    // What it is compared with, where nothing in the `if` changes that.
+    than: Option<(BinOp, Value)>,
+    // Whether the code is where the test held.
+    held: Bool,
+}
+
+// What code in an `if` does to what its test reads.
+struct Scanned {
+    written: Buf<String>,
+    // The locals a call is handed as they are.
+    passed: Buf<String>,
+    bound: Buf<String>,
+    // Whether a binder is there of another kind, or code that may run elsewhere or beside it.
+    binds: Bool,
+    made: Bool,
+    copies: Buf<u32>,
+}
+
+impl Scanned {
+    // Whether local `x` may be another there, or have another value.
+    fn changes(&self, x: &[u8]) -> Bool {
+        if self.binds { return true };
+        for y in &self.bound { if y.as_bytes() == x { return true } };
+        for y in &self.written { if y.as_bytes() == x { return true } };
+        false
+    }
+}
+
+handler Scan(key: &[u8], side: u32, mut to: &mut Scanned) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        let to = &mut *self.to;
+        let e = match p {
+            Part::Let(l) => {
+                to.bound.push(l.name.clone());
+                return ()
+            },
+            Part::Block(_) => return (),
+            Part::Expr(e) => e,
+        };
+        match e {
+            Expr::At(l, x) if *l != self.side
+                && bare(x) is Expr::Binary(_, _, _) | Expr::Call(_) => {
+                let k: Buf<u8> = Buf::new();
+                if keyed(x, &mut k) && &k[..] == self.key && !to.copies.contains(l) {
+                    to.copies.push(*l)
+                }
+            },
+            Expr::Assign(p, _) | Expr::Borrow(Mutability::Mut, p) => {
+                if let Some(x) = root(p) { to.written.push(x.clone()) }
+            },
+            Expr::For(l) => to.bound.push(l.var.clone()),
+            Expr::Closure(_) | Expr::Dyn(_) | Expr::Par(_) => to.made = true,
+            Expr::Match(_, _, _)
+            | Expr::VariantMatch(_)
+            | Expr::ReflectMatch(_)
+            | Expr::FieldLoop(_) => to.binds = true,
+            Expr::Call(c) => hands(&c.args, to),
+            Expr::Perform(c) => hands(&c.args, to),
+            _ => (),
+        }
+    }
+}
+
+fn hands(args: &Buf<Expr>, to: &mut Scanned) with Alloc {
+    for a in args { if let Expr::Var(x) = bare(a) { to.passed.push(x.clone()) } }
+}
+
+fn root(p: &Expr) -> Option<&String> {
+    match bare(p) {
+        Expr::Var(x) => Some(x),
+        Expr::Field(b, _) | Expr::Deref(b, _) => root(b),
+        _ => None,
+    }
+}
+
+// Writes `e` to `out`, alike for what reads alike; whether it is arithmetic over locals and literals.
+fn keyed(e: &Expr, out: &mut Buf<u8>) -> Bool with Alloc {
+    match bare(e) {
+        Expr::Var(x) | Expr::Const(x) => out.extend_from_slice(x.as_bytes()),
+        Expr::Int(n) => out.extend_from_slice(String::from_fmt(n).as_bytes()),
+        Expr::IntLit(n, t) => {
+            out.extend_from_slice(String::from_fmt(n).as_bytes());
+            if let Some(t) = t { out.extend_from_slice(t.name().as_bytes()) }
+        },
+        Expr::Binary(o, a, b) => {
+            let o = match o {
+                WrapAdd => b'+',
+                WrapSub => b'-',
+                WrapMul => b'*',
+                _ => return false,
+            };
+            out.push(b'(');
+            if !keyed(a, out) { return false };
+            out.push(o);
+            if !keyed(b, out) { return false };
+            out.push(b')')
+        },
+        Expr::Call(c) => {
+            if !c.caps.is_empty() { return false };
+            out.extend_from_slice(c.callee.as_bytes());
+            out.push(b'(');
+            for a in &c.args {
+                if !keyed(a, out) { return false };
+                out.push(b',')
+            };
+            out.push(b')')
+        },
+        _ => return false,
+    };
+    true
+}
+
+// Adds to `out` the integer locals that `e`, written as `keyed` has it, reads; whether a `let` before
+// it could hold its value.
+fn reads(cx: &mut Cx, e: &Expr, out: &mut Buf<LocalId>) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return false };
+            if range(cx, cx.local_of(l).ty).is_none() { return false };
+            if cx.here.flow.truths.facts.is_unstable(Term::Local(l.0)) { return false };
+            out.push(l);
+            true
+        },
+        Expr::Binary(_, a, b) => reads(cx, a, out) && reads(cx, b, out),
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            if !(cx.names.op(n) is Some(Op::Arith(_))) { return false };
+            for a in &c.args { if !reads(cx, a, out) { return false } };
+            true
+        },
+        _ => true,
+    }
+}
+
+// The operand's text and what it reads, where a `let` could bind it and it is no literal or local.
+fn operand(cx: &mut Cx, e: &Expr) -> Option<(Buf<u8>, Buf<LocalId>)> with Alloc, Panic {
+    if !(bare(e) is Expr::Binary(_, _, _) | Expr::Call(_)) { return None };
+    let (key, ls): (Buf<u8>, Buf<LocalId>) = (Buf::new(), Buf::new());
+    if keyed(e, &mut key) && reads(cx, e, &mut ls) { Some((key, ls)) } else { None }
+}
+
+// The comparison that `i` evaluates first.
+fn first(i: &IfExpr) -> Option<(BinOp, &Expr, &Expr)> {
+    match bare(&i.cond) {
+        Expr::If(j) => first(j),
+        Expr::Binary(o @ (Lt | Le | Gt | Ge | Eq), a, b) => Some((*o, &**a, &**b)),
+        _ => None,
+    }
+}
+
+// Whether the condition `c` holds only where what it tests first does, as `a && b` does.
+fn needs(c: &Expr) -> Bool {
+    match bare(c) {
+        Expr::If(i) => needs(&i.cond) && is_false(&i.otherwise),
+        _ => true,
+    }
+}
+
+fn is_false(b: &Block) -> Bool {
+    let Some(e) = &b.tail else { return false };
+    b.stmts.is_empty() && bare(e) is Expr::Bool(false)
+}
+
+// Keeps what the `if` at `cx.at` tests first, before that runs, while the code is in it; whether it is
+// worth it. Of an `if` in the condition of another it is the outer one's.
+pub fn opens(cx: &mut Cx, i: &IfExpr) -> Bool with Alloc, Panic {
+    let Some((op, side, rhs)) = first(i) else { return false };
+    // One of Core W's text has no place of its own to tell of.
+    let Expr::At(test, _) = side else { return false };
+    let test = *test;
+    if cx.here.leads.iter().any(|l| l.test == test) { return false };
+    let Some((key, ls)) = operand(cx, side) else { return false };
+    if read(cx, side) is Read::Exactly(_) { return false };
+    let s = Scanned {
+        written: Buf::new(),
+        passed: Buf::new(),
+        bound: Buf::new(),
+        binds: false,
+        made: false,
+        copies: Buf::new(),
+    };
+    {
+        with Scan(&key, test, &mut s);
+        let at = cx.at;
+        walk(Part::Expr(&i.cond), at, 0);
+        walk(Part::Block(&i.then), at, 0);
+        walk(Part::Block(&i.otherwise), at, 0)
+    };
+    if s.made { return false };
+    for x in replace(&mut s.passed, Buf::new()).into_iter() {
+        let n = cx.names.of(x.as_bytes());
+        // One of `&mut` type is written through, though none is taken.
+        let Some(Bound::Local(l)) = cx.lookup(n) else { continue };
+        if cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Mut, _) { s.written.push(x) }
+    };
+    let than: Buf<String> = Buf::new();
+    vars(rhs, &mut than);
+    let still = !than.iter().any(|x| s.changes(x.as_bytes()));
+    let hides = ls.iter().any(|&l| s.changes(cx.names.text(cx.local_of(l).name)));
+    let than = if !still || promised(cx, rhs).is_some() {
+        None
+    } else if let Exactly(v) = read(cx, rhs) {
+        Some((op, v))
+    } else {
+        None
+    };
+    let Scanned { written, copies, .. } = s;
+    let copies = if hides { None } else { Some(copies) };
+    let stmt = cx.at;
+    cx.here.leads.push(Lead { key, reads: ls, stmt, test, written, copies, than, held: false });
+    true
+}
+
+fn vars(e: &Expr, out: &mut Buf<String>) with Alloc {
+    match bare(e) {
+        Expr::Var(x) => out.push(x.clone()),
+        Expr::Field(b, _) | Expr::Deref(b, _) | Expr::Borrow(_, b) => vars(b, out),
+        Expr::Binary(_, a, b) => {
+            vars(a, out);
+            vars(b, out)
+        },
+        Expr::Call(c) => for a in &c.args { vars(a, out) },
+        _ => (),
+    }
+}
+
+// The code past `opens`, which answered `kept`, is out of the `if`.
+pub fn closes(cx: &mut Cx, kept: Bool) with Free {
+    if kept {
+        cx.here.leads.pop();
+    }
+}
+
+// The code enters the block that the condition of `i` leads into; for `leaves`, whose test held already.
+pub fn enters(cx: &mut Cx, i: &IfExpr) -> Option<(usize, Bool)> with Panic {
+    if cx.here.leads.is_empty() { return None };
+    let (_, side, _) = first(i)?;
+    let test = line_of(cx, side);
+    let k = cx.here.leads.iter().position(|l| l.test == test)?;
+    let was = cx.here.leads[k].held;
+    if needs(&i.cond) { cx.here.leads[k].held = true };
+    Some((k, was))
+}
+
+pub fn leaves(cx: &mut Cx, was: Option<(usize, Bool)>) with Panic {
+    if let Some((k, held)) = was { cx.here.leads[k].held = held }
+}
+
+// The `let` before an `if` around the call that would name argument `i` of it, which the `if` tests as
+// it is written: the outermost whose test proves every fact of `a`, with those inside it that the `let`
+// names too, or, where none does, the innermost.
+pub fn binds(cx: &mut Cx, a: &Asked, i: usize) -> Option<Rewrite> with Alloc, Panic {
+    if cx.here.leads.is_empty() { return None };
+    let e = &a.args[i];
+    let (key, ls) = operand(cx, e)?;
+    let at = line_of(cx, e);
+    let found: Buf<usize> = Buf::new();
+    for t in &cx.here.leads, k in 0.. {
+        if t.key != key || t.reads != ls || t.test == at { continue };
+        let is_written = false;
+        for &l in &ls {
+            let x = cx.names.text(cx.local_of(l).name);
+            is_written |= t.written.iter().any(|w| w.as_bytes() == x)
+        };
+        if !is_written { found.push(k) }
+    };
+    let last = found.last().copied()?;
+    let own = match read(cx, e) {
+        Within(b) => b,
+        _ => Bounds::none(),
+    };
+    if let Some(t) = typed(cx, e) {
+        if let Some(r) = range(cx, t) {
+            own.above.push(Value::Const(r.lo));
+            own.below.push(Value::Const(r.hi))
+        }
+    };
+    let uses = |k: usize| -> Buf<u32> {
+        if let Some(c) = &cx.here.leads[k].copies { return c.clone() };
+        let one: Buf<u32> = Buf::new();
+        one.push(at);
+        one
+    };
+    let pick: Option<usize> = None;
+    for &k in &found {
+        let named = uses(k);
+        let b = Bounds { above: own.above.clone(), below: own.below.clone() };
+        for &j in &found {
+            let t = &cx.here.leads[j];
+            if j < k || j != k && !named.contains(&t.test) || !t.held { continue };
+            let Some((op, v)) = t.than else { continue };
+            match op {
+                Lt => b.below.push(v.plus(Wide::of(true, 1))),
+                Le => b.below.push(v),
+                Gt => b.above.push(v.plus(Wide::of(false, 1))),
+                Ge => b.above.push(v),
+                _ => {
+                    b.below.push(v);
+                    b.above.push(v)
+                },
+            }
+        };
+        let b = Read::Within(b);
+        let all = true;
+        for q in 0..a.asks.len {
+            let (l, op, r) = sides(cx, a, q, Some((i, &b)));
+            if !would(cx, l, op, r) {
+                all = false;
+                break
+            }
+        };
+        if all {
+            pick = Some(k);
+            break
+        }
+    };
+    let k = pick ?? last;
+    let uses = uses(k);
+    let t = &cx.here.leads[k];
+    Some(Rewrite::Binds { stmt: t.stmt, test: t.test, uses, fixes: pick.is_some() })
+}
+
+// The integer type of the operand `e`, where a place or a literal in it says.
+fn typed(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic {
+    let t = match bare(e) {
+        Expr::IntLit(_, Some(i)) => cx.types.of(Ty::Fixed(*i)),
+        Expr::Binary(_, a, b) => return if let Some(t) = typed(cx, a) {
+            Some(t)
+        } else {
+            typed(cx, b)
+        },
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            if !(cx.names.op(n) is Some(Op::Arith(_))) { return None };
+            for a in &c.args { if let Some(t) = typed(cx, a) { return Some(t) } };
+            return None
+        },
+        _ => {
+            let p = place(cx, e)?;
+            cx.types.stripped(p.ty)
+        },
+    };
+    if range(cx, t).is_some() { Some(t) } else { None }
+}
+
+// The trapping form of the operand `e`, where it wraps and that is a value of the facts: the value, and
+// whether they keep it in range.
+pub fn trapping(cx: &mut Cx, e: &Expr) -> Option<(Value, Bool)> with Alloc, Panic {
+    let Expr::Binary(o @ (WrapAdd | WrapSub), a, b) = bare(e) else { return None };
+    let less = o is WrapSub;
+    let (x, y) = (read(cx, a), read(cx, b));
+    let Exactly(v) = summed(cx, x, y, less) else { return None };
+    let Some(t) = typed(cx, e) else { return Some((v, false)) };
+    let (Some(all), Some(least)) = (range(cx, t), floor(cx, t)) else { return Some((v, false)) };
+    let known = cx.here.flow.truths.facts.clone();
+    let lack = in_range(cx, Side::of(a), Side::of(b), less, t, all, least);
+    cx.here.flow.truths.facts = known;
+    Some((v, lack.is_none()))
+}
+
+// The rewrite of `e` to its trapping form, `in_range`, that `fixes` what is asked where it is.
+pub fn unwraps(cx: &Cx, e: &Expr, in_range: Bool, fixes: Bool) -> Option<Rewrite> with
+    Alloc,
+    Panic,
+{
+    let Expr::Binary(o, a, b) = bare(e) else { return None };
+    let fixes = in_range && fixes;
+    let traps = false;
+    for c in &cx.caps { if let Some(e) = c.of { traps |= cx.prog.effect(e.effect).name == PANIC } };
+    Some(Rewrite::Unwraps {
+        at: line_of(cx, e),
+        lhs: line_of(cx, a),
+        rhs: line_of(cx, b),
+        add: o is WrapAdd,
+        in_range,
+        fixes,
+        edit: fixes && !traps,
+        core: (shown(a), shown(b)),
+    })
+}
+
+// What to write instead of argument `i` of the call, no value of the facts, where ask `k` of it is not
+// proved: what makes it hold, else what brings it nearer.
+pub fn instead(cx: &mut Cx, a: &Asked, k: usize, i: usize) -> Option<Rewrite> with Alloc, Panic {
+    let e = &a.args[i];
+    let Some((v, in_range)) = trapping(cx, e) else { return binds(cx, a, i) };
+    let v = Read::Exactly(v);
+    let (l, op, r) = sides(cx, a, k, Some((i, &v)));
+    let fixes = would(cx, l, op, r);
+    let form = unwraps(cx, e, in_range, fixes);
+    if in_range && fixes { return form };
+    let bind = binds(cx, a, i);
+    let first = if in_range {
+        bind is Some(Rewrite::Binds { fixes: true, .. })
+    } else {
+        bind.is_some()
+    };
+    if first { bind } else { form }
+}
+
+// The `requires` that would prove `atom`, which `facts` do not: of a private function, over the values
+// that its parameters `roots` had at entry and have still where no code of it writes them.
+pub fn requires(cx: &mut Cx, facts: &Facts, atom: Atom) -> Option<(Buf<LocalId>, Requires)> with
+    Alloc,
+    Panic,
+{
+    if cx.here.depth != 0 || cx.here.clause.is_some() { return None };
+    let Some(Item::Fn(f)) = cx.item(cx.here.unit) else { return None };
+    let f = cx.prog.fun(f);
+    if f.public || f.foreign.is_some() { return None };
+    let (op, a, b) = match atom {
+        Le(a, b) => (FactOp::Le, a, b),
+        // What a guard of the path makes enough is what a call one step on can still show.
+        Lt(a, b) => {
+            let k = facts.clone();
+            k.assume(Atom::Le(a, b));
+            (if k.entails(atom) { FactOp::Le } else { FactOp::Lt }, a, b)
+        },
+        Eq(a, b) => (FactOp::Eq, a, b),
+        Ne(a, b) => (FactOp::Ne, a, b),
+    };
+    let roots: Buf<LocalId> = Buf::new();
+    let n = count(f.params.count());
+    let lhs = at_entry(cx, facts, n, a, &mut roots)?;
+    let rhs = at_entry(cx, facts, n, b, &mut roots)?;
+    if roots.is_empty() { return None };
+    let is_number = rhs.path.is_empty();
+    let r = ast::Require { lhs, op, rhs };
+    let text = String::from_fmt(&In(&r));
+    let ast::Require { lhs, rhs, .. } = r;
+    let (lhs, rhs) = if is_number { (lhs, rhs) } else { (rhs, lhs) };
+    let equal = String::from_fmt(&In(&ast::Require { lhs, op: FactOp::Eq, rhs }));
+    Some((roots, Requires { function: show::text(cx, cx.here.unit), text, equal }))
+}
+
+// How many fields a parameter's integer is read through at most.
+const DEEPEST: u32 = 3;
+
+// `v` over what the first `n` locals, the parameters, had at entry; the one it is of joins `roots`.
+fn at_entry(
+    cx: &Cx,
+    facts: &Facts,
+    n: u32,
+    v: Value,
+    roots: &mut Buf<LocalId>,
+) -> Option<ast::FactTerm> with Alloc, Panic {
+    let (t, c) = match v {
+        Const(c) => (None, c),
+        Of(t, c) => (Some(t), c),
+    };
+    let (negative, offset) = c.parts();
+    let path: Buf<String> = Buf::new();
+    if let Some(t) = t {
+        let is = |u: Term| { t == u || facts.entails(Atom::Eq(Value::of(t), Value::of(u))) };
+        // The first parameter's that has the value.
+        let best: Option<(LocalId, Term)> = None;
+        let ts = facts.named();
+        ts.push(t);
+        for &u in &ts {
+            let l = held_by(cx, u, n) ?? continue;
+            if let Some((b, _)) = best { if b.0 <= l.0 { continue } };
+            if !is(u) { continue };
+            best = Some((l, u))
+        };
+        let (l, u) = best?;
+        if !roots.contains(&l) { roots.push(l) };
+        path.push(term(cx, u))
+    };
+    Some(ast::FactTerm { path, negative, offset, consts: Buf::new() })
+}
+
+// The parameter, of the first `n` locals, that term `t` is read from, where it may be one's at entry.
+fn held_by(cx: &Cx, t: Term, n: u32) -> Option<LocalId> with Panic {
+    let (l, deep) = match t {
+        Local(l) => (LocalId(l), 0),
+        Field(i) => {
+            let p = cx.here.terms.paths[usize::from(i)];
+            (p.root, count(cx.here.terms.steps.at(p.steps).len))
+        },
+        Ghost(_) => return None,
+    };
+    let is_mut = l.0 < n && cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Mut, _);
+    if l.0 < n && !is_mut && deep <= DEEPEST { Some(l) } else { None }
+}
+
+// Whether the unit's code writes one of `ls`.
+pub fn is_written(cx: &Cx, ls: &Buf<LocalId>) -> Bool {
+    cx.here.terms.wrote.iter().any(|w| if let Under(l, _) = w { ls.contains(l) } else { false })
+}
+
+// The trait whose row, which names no `Panic`, is that of the clause around the code.
+pub fn fixed(cx: &Cx) -> Option<Name> with Alloc, Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return None };
+    if cx.here.clause.is_none() { return None };
+    let c = cx.prog.canons.iter().find(|c| c.handler == h)?;
+    let e = c.of.effect;
+    let row = row_of(cx, e);
+    if row.iter().any(|&x| cx.prog.effect(x).name == PANIC) { return None };
+    Some(cx.prog.effect(e).name)
+}

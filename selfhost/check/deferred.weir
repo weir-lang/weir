@@ -1,0 +1,367 @@
+// What a task holds beyond what its literal captures (docs/core.md R-Held clauses 6, 8 and 10): what it
+// depends on to suspend or abort is held until the `with` of its executor ends, whichever handler it is
+// handed to; and code that is called hands a capability tasks that hold what else it is given.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use check::cx::{Cx, LocalId, Source};
+use check::decl::{FnId, count};
+use check::excl::{param_at};
+use check::frames;
+use check::gain::{Gain};
+use check::nodes::{Node, Nodes, Origin, is_installed, reads_own, whole};
+use check::origin::{Act, Called, Callee, InstId, NONE, Trace, ValId};
+use check::row::{By, Did, Follow, Unit_};
+use check::types::{ERROR, Inside, Region, Ty};
+use elab::name;
+use table::{rows};
+
+// What a function's tasks may hold of what it is given.
+pub enum On: forget copy {
+    // Its capability parameter at this place.
+    Cap(u32),
+    // What its value parameter at this place borrows or captures.
+    Value(u32),
+}
+
+// Tasks that function `by` hands its capability parameter `to` may hold `on`.
+pub struct Deferred: forget copy {
+    by: FnId,
+    to: u32,
+    on: On,
+}
+
+impl Eq for On = DeriveEq;
+impl Eq for Deferred = DeriveEq;
+
+// Notes on the unit's trace which instances its installed forwarders hand tasks on to, and which each
+// task it hands over takes an edge to.
+pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
+    cx.here.trace.forwards.clear();
+    cx.here.trace.strays.clear();
+    for r in 0..cx.here.trace.rows.len() {
+        match cx.here.trace.rows[r].act {
+            Installs(i, _) => forwards(cx, all, i),
+            Does(from, to) => for k in from..to.min(all.next_act()) {
+                let Did::Task(c, _, _, _) = all.act(k).did else { continue };
+                let call = next_call(&cx.here.trace, r) ?? continue;
+                for &b in &all.edges(cx, cx.here.row, c) {
+                    let i = instance(&cx.here.trace, b, r) ?? continue;
+                    let s = (call, i);
+                    if !cx.here.trace.strays.contains(&s) { cx.here.trace.strays.push(s) }
+                };
+                allocates(cx, call)
+            },
+            _ => (),
+        }
+    }
+}
+
+// Notes the allocators that the frames of the clauses a task of call `k` runs are taken from, which may
+// fail (R-Frame clause 6).
+fn allocates(cx: &mut Cx, k: u32) with Alloc, Panic {
+    let ranges = cx.here.trace.ranges();
+    let to: Buf<InstId> = Buf::new();
+    let t = &cx.here.trace;
+    for &v in rows(&t.lists, t.calls[usize::from(k)].args) {
+        if v == NONE { continue };
+        let (lo, hi) = ranges[t.code(v) ?? continue];
+        for r in &t.rows[lo..hi] {
+            let Calls(k) = r.act else { continue };
+            let Callee::Op(i, _) = t.calls[usize::from(k)].what else { continue };
+            let at = t.insts[usize::from(i.0)];
+            let Source::Installed(h) = at.from else { continue };
+            let from = frames::nested_from(cx, h) ?? continue;
+            to.push(rows(&t.deps, at.given).get(from).copied() ?? continue)
+        }
+    };
+    for &i in &to {
+        if !cx.here.trace.strays.contains(&(k, i)) { cx.here.trace.strays.push((k, i)) }
+    }
+}
+
+// Notes what the clauses of instance `i` hand a task on to: the executor, where that forwards it too.
+fn forwards(cx: &mut Cx, all: &Follow, i: InstId) with Alloc, Panic {
+    let at = cx.here.trace.insts[usize::from(i.0)];
+    let Source::Installed(h) = at.from else { return };
+    if cx.here.trace.forwards.iter().any(|f| f.0 == i) { return };
+    let s = all.units_of(h);
+    for u in usize::from(s.at)..usize::from(s.at + s.len) {
+        for &a in &all.acts(u) {
+            let Did::Forwards(By::Param(p), _) = a.did else { continue };
+            let t = &mut cx.here.trace;
+            let to = rows(&t.deps, at.given).get(usize::from(p)).copied() ?? continue;
+            let on: Buf<InstId> = Buf::new();
+            for f in &t.forwards { if f.0 == to { on.push(f.1) } };
+            if on.is_empty() { on.push(to) };
+            for &x in &on { if !t.forwards.contains(&(i, x)) { t.forwards.push((i, x)) } }
+        }
+    }
+}
+
+// The first call after row `r`.
+pub fn next_call(t: &Trace, r: usize) -> Option<u32> with Panic {
+    for x in &t.rows[r..] { if let Act::Calls(k) = x.act { return Some(k) } };
+    None
+}
+
+// The instance that `b` is of at row `r`.
+fn instance(t: &Trace, b: By, r: usize) -> Option<InstId> with Panic {
+    let source = match b {
+        Installed(_, c, _) => {
+            for x in t.rows[..r].iter().rev() {
+                let Installs(i, _) = x.act else { continue };
+                if t.insts[usize::from(i.0)].cap == Some(c) { return Some(i) }
+            };
+            return None
+        },
+        Param(p) => return t.insts.position(
+            |i| if let Source::Param(q) = i.from { p == q } else { false },
+        ).map(|k| InstId(count(k))),
+        Own => t.insts.position(|i| i.from is Source::Own),
+        _ => None,
+    };
+    source.map(|k| InstId(count(k)))
+}
+
+// What the executors behind instance `i` hold of a task `v` that call `k` hands it: the instances it
+// takes an edge to.
+pub fn strayed(cx: &Cx, s: &Nodes, i: InstId, k: u32, v: ValId, out: &mut Buf<Gain>) with
+    Alloc,
+    Panic,
+{
+    let t = &cx.here.trace;
+    let line = t.val(v).1;
+    for &(by, to) in &t.forwards {
+        if by != i { continue };
+        let of: Buf<Origin> = Buf::new();
+        for o in &s.of(Node::Val(v)) {
+            let State(x) = o.node else { continue };
+            if x != to && t.strays.contains(&(k, x)) { of.push(whole(Node::Inst(x), ERROR, line)) }
+        };
+        if !of.is_empty() { out.push(held(to, of, line)) }
+    }
+}
+
+// Adds what task `v` holds that is no local around it: the capabilities its code enters whose `with` is
+// not here, and the regions of what it was moved.
+pub fn takes(cx: &Cx, s: &Nodes, v: ValId, line: u32, of: &mut Buf<Origin>) with Alloc, Panic {
+    let b = cx.here.trace.code(v) ?? return;
+    for &i in cx.here.trace.entered(b) {
+        if cx.here.trace.insts[usize::from(i.0)].from is Source::Param(_) | Source::Closure {
+            of.push(whole(Node::State(i), ERROR, line))
+        }
+    };
+    for r in &cx.here.trace.rows {
+        let Joins(to, vs) = r.act else { continue };
+        if to != v { continue };
+        for &u in rows(&cx.here.trace.lists, vs) { s.named(cx, cx.here.trace.val(u).0, of) }
+    }
+}
+
+fn held(by: InstId, of: Buf<Origin>, line: u32) -> Gain {
+    Gain { to: Node::Tasks(by), ty: ERROR, of, line, handle: None }
+}
+
+// The value parameters of function `f` that a task it leaves may hold, each with the capability parameter
+// it is handed.
+pub fn values(cx: &Cx, f: FnId) -> Buf<(u32, u32)> with Alloc, Panic {
+    let out: Buf<(u32, u32)> = Buf::new();
+    for d in &of(cx, f) { if let On::Value(j) = d.on { out.push((d.to, j)) } };
+    out
+}
+
+// How many of those the functions have that the unit calls, as far as is known.
+pub fn left(cx: &Cx) -> usize with Alloc, Panic {
+    let n = 0usize;
+    for c in &cx.here.trace.calls { if let Fn(f) = c.what { n +%= values(cx, f).len() } };
+    n
+}
+
+// What the tasks hold that function `f` hands the capabilities that call `c` gives it.
+pub fn handed(cx: &mut Cx, s: &Nodes, f: FnId, c: Called, line: u32, out: &mut Buf<Gain>) with
+    Alloc,
+    Panic,
+{
+    for d in &of(cx, f) {
+        let caps = rows(&cx.here.trace.deps, c.caps);
+        let to = caps.get(usize::from(d.to)).copied() ?? continue;
+        let of: Buf<Origin> = Buf::new();
+        match d.on {
+            Cap(j) => {
+                let x = caps.get(usize::from(j)).copied() ?? continue;
+                // That it ends first is told of the bound (R-Bound).
+                if is_installed(cx, to) && is_since(cx, Node::State(x), to) { continue };
+                for &(by, on) in &cx.here.trace.forwards {
+                    if by != to || on == x { continue };
+                    let one: Buf<Origin> = Buf::new();
+                    one.push(whole(Node::Inst(x), ERROR, line));
+                    out.push(held(on, one, line))
+                };
+                given(cx, x, line, &mut of)
+            },
+            Value(j) => {
+                let v = rows(&cx.here.trace.lists, c.args).get(usize::from(j)).copied() ?? continue;
+                if v == NONE { continue };
+                let os = s.of(Node::Val(v));
+                if is_installed(cx, to) && os.iter().any(|o| is_since(cx, o.node, to)) { continue };
+                of.extend_from_slice(&os)
+            },
+        };
+        if !of.is_empty() { out.push(held(to, of, line)) }
+    }
+}
+
+// What a task that enters `x` holds: the storage of the region it serves, and the state that the own
+// capability's clauses read.
+fn given(cx: &Cx, x: InstId, line: u32, of: &mut Buf<Origin>) with Alloc, Panic {
+    let at = cx.here.trace.insts[usize::from(x.0)];
+    if let Some(l) = at.owner {
+        if let Some(r) = cx.local_of(l).region { of.push(whole(Node::Region(r), ERROR, line)) };
+        return
+    };
+    match at.from {
+        Own | Param(_) => {
+            of.push(whole(Node::State(x), ERROR, line));
+            reads_own(cx, x, line, of)
+        },
+        _ => {
+            let e = at.of ?? return;
+            let n = cx.prog.effect(e.effect).name;
+            if n == name::ALLOC || n == name::FREE { of.push(whole(Node::Inst(x), ERROR, line)) }
+        },
+    }
+}
+
+// Whether `n` is a local declared in the `with` of instance `i`, or one of a `with` in it.
+fn is_since(cx: &Cx, n: Node, i: InstId) -> Bool with Panic {
+    match n {
+        Local(l) => {
+            for r in &cx.here.trace.rows {
+                match r.act {
+                    Binds(m, _) => if m == l { return false },
+                    Installs(j, _) => if j == i { return !cx.here.trace.params.contains(&l) },
+                    _ => (),
+                }
+            };
+            false
+        },
+        Inst(j) | State(j) => if let Some(l) = cx.here.trace.insts[usize::from(j.0)].owner {
+            is_since(cx, Node::Local(l), i)
+        } else {
+            is_installed(cx, j) && i.0 < j.0
+        },
+        _ => false,
+    }
+}
+
+// What the bounds of `f` say of its tasks, and what its code was found to do.
+fn of(cx: &Cx, f: FnId) -> Buf<Deferred> with Alloc, Panic {
+    let out: Buf<Deferred> = Buf::new();
+    let d = cx.prog.fun(f);
+    for c in rows(&cx.prog.caps, d.caps), to in 0u32.. {
+        let Some(t) = c.ty else { continue };
+        for &x in cx.types.insides.at(cx.types.bound_of(t.bound).inside) {
+            let on = match x {
+                Cap(j) => On::Cap(j),
+                Other(n) => {
+                    let ps = rows(&cx.prog.params, d.params);
+                    On::Value(count(ps.iter().position(|p| p.name == n) ?? continue))
+                },
+                Captures => continue,
+            };
+            out.push(Deferred { by: f, to, on })
+        }
+    };
+    for &x in &cx.deferred { if x.by == f && !out.contains(&x) { out.push(x) } };
+    out
+}
+
+// What the code of `f` was found to do, for the other twins (check::twin).
+pub fn found(cx: &Cx, f: FnId) -> Buf<Deferred> with Alloc {
+    let out: Buf<Deferred> = Buf::new();
+    for &d in &cx.deferred { if d.by == f { out.push(d) } };
+    out
+}
+
+// Adds what another twin found.
+pub fn told(cx: &mut Cx, ds: &[Deferred]) with Alloc {
+    for &d in ds { if !cx.deferred.contains(&d) { cx.deferred.push(d) } }
+}
+
+// The function the code is of hands its capability parameter of instance `i` a task that holds `of`.
+pub fn learns(cx: &mut Cx, i: InstId, of: &Buf<Origin>) with Alloc, Panic {
+    let Unit_::Fn(by) = cx.here.is else { return };
+    let Source::Param(to) = cx.here.trace.insts[usize::from(i.0)].from else { return };
+    for o in of {
+        let on = match o.node {
+            State(j) | Inst(j) => match cx.here.trace.insts[usize::from(j.0)].from {
+                Param(q) if q != to => On::Cap(q),
+                _ => continue,
+            },
+            Behind(l) => On::Value(param(cx, l) ?? continue),
+            Region(r) => On::Cap(server(cx, r) ?? continue),
+            _ => continue,
+        };
+        let d = Deferred { by, to, on };
+        if !cx.deferred.contains(&d) { cx.deferred.push(d) }
+    }
+}
+
+// The place of `l` among the unit's parameters, a closure's aside.
+fn param(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
+    let is = cx.local_of(l).depth == 0 && cx.here.trace.params.contains(&l);
+    if is { Some(count(param_at(cx, l))) } else { None }
+}
+
+// The capability parameter of the unit that serves region `r`.
+fn server(cx: &Cx, r: Region) -> Option<u32> with Panic {
+    for c in &cx.caps {
+        if let (Some(q), Source::Param(k)) = (c.region, c.from) { if q == r { return Some(k) } }
+    };
+    None
+}
+
+// What the tasks hold that closure `b`, called by name with `caps`, hands its own capabilities: those of
+// the call are what they are handed to.
+pub fn called(cx: &Cx, s: &Nodes, b: usize, c: Called, out: &mut Buf<Gain>) with Alloc, Panic {
+    let caps = rows(&cx.here.trace.deps, c.caps);
+    for &(own, of, k) in &cx.here.trace.inner {
+        if of != b { continue };
+        let to = caps.get(k).copied() ?? continue;
+        for &o in &s.of(Node::Tasks(own)) {
+            let one: Buf<Origin> = Buf::new();
+            one.push(Origin { node: supplied(cx, o.node, b, caps), ..o });
+            out.push(held(to, one, o.line))
+        }
+    }
+}
+
+// `n`, or what the call of closure `b` gives for it.
+fn supplied(cx: &Cx, n: Node, b: usize, caps: &[InstId]) -> Node with Panic {
+    let (i, state) = match n {
+        State(i) => (i, true),
+        Inst(i) => (i, false),
+        _ => return n,
+    };
+    for &(own, of, k) in &cx.here.trace.inner {
+        if of != b || own != i { continue };
+        if let Some(&x) = caps.get(k) { return if state { Node::State(x) } else { Node::Inst(x) } }
+    };
+    n
+}
+
+// Whether the bound of a closure's own capability, of instance `i`, says that its `with` is inside what
+// `n` is of, which the closure's caller knows.
+pub fn admits(cx: &Cx, i: InstId, n: Node) -> Bool with Panic {
+    let &(_, b, k) = cx.here.trace.inner.iter().find(|x| x.0 == i) ?? return true;
+    let t = cx.here.trace.type_of(b) ?? return true;
+    let Ty::Fn(f) = cx.ty(t) else { return true };
+    let bound = cx.types.caps.at(cx.types.fn_of(f).caps).get(k).copied() ?? return true;
+    let inside = cx.types.insides.at(cx.types.bound_of(bound.bound).inside);
+    if let State(j) | Inst(j) = n {
+        for &(own, of, q) in &cx.here.trace.inner {
+            if own == j && of == b { return inside.contains(&Inside::Cap(count(q))) }
+        }
+    };
+    inside.contains(&Inside::Captures)
+}

@@ -1,0 +1,294 @@
+// The order in which a program's reports are told: those of the names it declares as they were found,
+// then each declaration's, kind by kind, then each unit's by where its code is. The checker goes over
+// a unit in several passes, so what it finds first there is not what comes first in the program.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Ord};
+use std::map::{HashMap};
+use ast::{HandlerDecl, Item, Program};
+use check::report::{Found, Rule};
+use place::{Place};
+
+enum Phase: forget copy {
+    Names,
+    Declared,
+    Rooted,
+    Code,
+}
+
+// The code of an item, those of one kind before the next's.
+struct Code: forget copy {
+    kind: u32,
+    item: u32,
+}
+
+// Where one goes among the reports, field by field.
+struct Key: forget copy {
+    phase: Phase,
+    unit: Code,
+    // It is of the unit as a whole, which is judged last.
+    whole: Bool,
+    // A handler's clauses are judged after its `finally`.
+    clause: Bool,
+    // An expression is judged once its operands are, and what a scope leaves behind where it ends; none
+    // before what its pass found earlier.
+    until: u32,
+    from: u32,
+    // It is told of another place than that.
+    behind: Bool,
+    // At one place, what of its operand may not be used there goes before what it does with it.
+    rank: usize,
+}
+
+impl Eq for Phase = DeriveEq;
+impl Ord for Phase = DeriveOrd;
+impl Eq for Code = DeriveEq;
+impl Ord for Code = DeriveOrd;
+impl Hash for Code = DeriveHash;
+impl Eq for Key = DeriveEq;
+impl Ord for Key = DeriveOrd;
+
+// `found`, of the program `p`, in the order they are told.
+pub fn ordered(found: Buf<Found>, p: &Program) -> Buf<Found> with Alloc, Panic {
+    // How far each pass had come.
+    let far: HashMap<(Code, Bool, u32), (u32, u32)> = HashMap::new();
+    let out: Buf<(Key, Found)> = Buf::new();
+    for f in found.into_iter() {
+        let at = p.places.get(f.at) ?? Place { file: 0, lo: 0, hi: 0 };
+        let k = Key {
+            phase: Phase::Names,
+            unit: Code { kind: 0, item: 0 },
+            whole: false,
+            clause: false,
+            until: 0,
+            from: 0,
+            behind: false,
+            rank: 0,
+        };
+        if f.pass != 0 {
+            let unit = unit_of(p, at);
+            if f.rule is Rule::Envelope | Rule::Conform | Rule::Held {
+                at = whole_clause(p, unit, at)
+            };
+            let clause = !in_finally(p, unit, at);
+            let by = p.places.get(f.told.until) ?? at;
+            // Of two that end together, what starts further in is part of the other.
+            let here = (if f.told.early { by.lo } else { by.hi }, !by.lo);
+            let behind = by != at;
+            // What ends a loan is found from the loan on, not as the code is gone over, what `unsafe`
+            // or a raw storage's `Free` answers for by the storage, and what is handed on by the unit.
+            let own = behind
+                || f.told.early
+                || f.rule is Rule::Loan | Rule::ShapeStable | Rule::UnsafeScope
+                || f.rule is Rule::Spawn | Rule::Bound | Rule::TypeBound;
+            if !own {
+                let far = far.get_or_insert((unit, clause, f.pass), here);
+                if *far < here {
+                    *far = here
+                } else {
+                    behind = *far != here;
+                    here = *far
+                }
+            };
+            k = Key {
+                phase: Phase::Code,
+                unit,
+                whole: f.rule is Rule::UnusedCap || f.told.last,
+                clause: clause || f.told.last,
+                until: here.0,
+                from: here.1,
+                behind,
+                // What leaves a scope is told of before what it leaves there.
+                rank: if behind && !(f.rule is Rule::Escape) {
+                    RANKS.len()
+                } else {
+                    rank(f.rule, f.told.late)
+                },
+            }
+        } else if !f.names {
+            // The roots, and what C has of a program, are judged last, as they are found.
+            if f.rule is Rule::Root {
+                k = Key { phase: Phase::Rooted, ..k }
+            } else {
+                let (unit, whole) = declared_by(p, at);
+                k = Key {
+                    phase: Phase::Declared,
+                    unit,
+                    whole: whole || f.rule is Rule::Kinds,
+                    // As its code is gone over.
+                    clause: in_clause(p, at),
+                    until: if whole { MAX } else { at.hi },
+                    from: !at.lo,
+                    ..k
+                };
+                // That a handler's own type names a region it does not have is found with its code.
+                if unit.kind == HANDLER && f.rule is Rule::Name && f.told.late && !whole {
+                    let unit = Code { kind: 2, ..unit };
+                    k = Key { phase: Phase::Code, unit, clause: false, until: 0, from: at.lo, ..k }
+                }
+            }
+        };
+        out.push((k, f))
+    };
+    out.sort_by(|a, b| a.0 < b.0);
+    let told: Buf<Found> = Buf::with_capacity(out.len());
+    for (_, f) in out.into_iter() { told.push(f) };
+    told
+}
+
+const MAX: u32 = 4294967295;
+
+// What `declared_by` numbers a handler.
+const HANDLER: u32 = 7;
+
+// The rules an expression is judged for, in their order, and whether for what they say late
+// (`Told::late`).
+const RANKS: [(Rule, Bool); 44] = [
+    (Rule::IntLit, false),
+    (Rule::TypeBound, false),
+    (Rule::Bound, false),
+    (Rule::SharedState, false),
+    (Rule::NoReentry, false),
+    (Rule::Home, false),
+    (Rule::Held, false),
+    (Rule::Escape, false),
+    (Rule::Name, false),
+    (Rule::TypeArity, false),
+    (Rule::Arity, false),
+    (Rule::Loan, false),
+    (Rule::Type, false),
+    (Rule::Par, false),
+    (Rule::Loan, true),
+    (Rule::GuardMoved, false),
+    (Rule::GuardMoved, true),
+    (Rule::Spawn, false),
+    (Rule::ClosureBorrow, false),
+    (Rule::Spawn, true),
+    (Rule::Init, false),
+    (Rule::Forget, false),
+    (Rule::FnValue, false),
+    (Rule::Held, true),
+    (Rule::EntryFact, false),
+    (Rule::Envelope, false),
+    (Rule::ShapeStable, false),
+    (Rule::SharedState, true),
+    (Rule::DropRow, false),
+    (Rule::Linear, false),
+    (Rule::Device, false),
+    (Rule::UnusedCap, false),
+    (Rule::Store, false),
+    (Rule::Reflect, false),
+    (Rule::Migrate, false),
+    (Rule::ExplicitDrop, false),
+    (Rule::ContCapture, false),
+    (Rule::Move, false),
+    (Rule::Kinds, false),
+    (Rule::Conform, false),
+    (Rule::UnsafeScope, false),
+    (Rule::RegionRef, false),
+    (Rule::Escape, true),
+    (Rule::HandOut, false),
+];
+
+fn rank(r: Rule, late: Bool) -> usize {
+    RANKS.iter().position(|&(q, l)| q == r && l == late) ?? RANKS.len()
+}
+
+// The item that `at` is in: the last named before it.
+fn item_at(p: &Program, at: Place) -> Option<usize> with Panic {
+    let last: Option<usize> = None;
+    for i in &p.items, k in 0.. {
+        if let Some(l) = p.places.get(line(i)) {
+            if l.file == at.file && l.lo <= at.lo { last = Some(k) }
+        }
+    };
+    last
+}
+
+// The unit whose code is at `at`. A `canon` declaration is judged with the handler it names.
+fn unit_of(p: &Program, at: Place) -> Code with Panic {
+    let k = item_at(p, at) ?? return Code { kind: 0, item: 0 };
+    if let Item::Canon(c) = &p.items[k] {
+        for i in &p.items, k in 0u32.. {
+            if let Item::Handler(h) = i {
+                if h.name == c.handler { return Code { kind: 2, item: k } }
+            }
+        }
+    };
+    let kind = match &p.items[k] {
+        Item::Fn(_) => 0,
+        Item::Extern(_) => 1,
+        Item::Handler(_) => 2,
+        Item::Struct(_) => 3,
+        _ => 4,
+    };
+    Code { kind, item: k.wrap::<u32>() }
+}
+
+// The declaration that `at` is in, and whether it is of that as a whole, by its name.
+fn declared_by(p: &Program, at: Place) -> (Code, Bool) with Panic {
+    let k = item_at(p, at) ?? return (Code { kind: 0, item: 0 }, false);
+    let i = &p.items[k];
+    let kind = match i {
+        Item::Const(_) => 0,
+        Item::Canon(_) => 1,
+        Item::Effect(_) => 2,
+        Item::Limit(_) => 3,
+        Item::Struct(_) => 4,
+        Item::Enum(_) => 5,
+        Item::Fn(_) => 6,
+        Item::Handler(_) => 7,
+        Item::Extern(_) => 8,
+    };
+    let named = p.places.get(line(i)) == Some(at) && !(i is Item::Effect(_));
+    (Code { kind, item: k.wrap::<u32>() }, named)
+}
+
+// Where the name of `i` is.
+fn line(i: &Item) -> u32 {
+    match i {
+        Item::Effect(d) => d.line,
+        Item::Limit(d) => d.line,
+        Item::Struct(d) => d.line,
+        Item::Enum(d) => d.line,
+        Item::Fn(d) => d.line,
+        Item::Extern(d) => d.line,
+        Item::Handler(d) => d.line,
+        Item::Const(d) => d.line,
+        Item::Canon(d) => d.line,
+    }
+}
+
+fn handler_of(p: &Program, u: Code) -> Option<&HandlerDecl> with Panic {
+    if let Item::Handler(h) = &p.items[usize::from(u.item)] { Some(h) } else { None }
+}
+
+// Where a report at `at` in `u` is judged: the end of the clause that `at` names.
+fn whole_clause(p: &Program, u: Code, at: Place) -> Place with Panic {
+    let h = handler_of(p, u) ?? return at;
+    for c in &h.clauses {
+        if p.places.get(c.line) == Some(at) { return p.places.get(c.body.end) ?? at }
+    };
+    at
+}
+
+// Whether `at` is in a clause of a handler.
+fn in_clause(p: &Program, at: Place) -> Bool with Panic {
+    let k = item_at(p, at) ?? return false;
+    let Item::Handler(h) = &p.items[k] else { return false };
+    for c in &h.clauses {
+        let (Some(from), Some(to)) = (p.places.get(c.line), p.places.get(c.body.end)) else {
+            continue
+        };
+        if from.lo <= at.lo && at.hi <= to.hi { return true }
+    };
+    false
+}
+
+// Whether `at` is in the `finally` of the handler that is `u`.
+fn in_finally(p: &Program, u: Code, at: Place) -> Bool with Panic {
+    let h = handler_of(p, u) ?? return false;
+    let Some(b) = &h.finally else { return false };
+    let from = p.places.get(h.finally_line) ?? return false;
+    let to = p.places.get(b.end) ?? return false;
+    from.lo <= at.lo && at.hi <= to.hi
+}

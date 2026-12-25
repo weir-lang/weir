@@ -1,0 +1,255 @@
+// What storage of regions a unit may write through handles, as its callers are told (docs/core.md
+// R-Spawn clauses 12, 13 and 22): that of a region its signature names, or behind the values of a type
+// parameter, which its caller reads as what the argument reaches.
+//
+// Code that is not seen where it runs, a clause or a callback, may write what the types it is handed
+// name.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::set::{HashSet};
+use check::cx::{Cx};
+use check::decl::{Fn, FnId, Sort};
+use check::kind::{MOST, parts};
+use check::numbers::{DeriveRenumber, Renumber, Shifts, To, slides};
+use check::types::{Inst, ParamId, Region, Ty, TyId};
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+pub enum Put: forget copy {
+    // Behind the values of a type parameter.
+    Behind(ParamId),
+    In(Region),
+    // What the owner of the region keeps of it, which each allocation through that writes.
+    Keeper(Region),
+}
+
+impl Eq for Put = DeriveEq;
+impl Hash for Put = DeriveHash;
+impl Renumber for Put = DeriveRenumber;
+
+// A call in `from` of `to`, with what each type and region parameter of `to` is there.
+struct Ran: forget copy {
+    from: Name,
+    to: Name,
+    types: Span<(ParamId, TyId)>,
+    regions: Span<(Region, Region)>,
+}
+
+pub struct Puts {
+    // Of a unit, by its name.
+    own: Buf<(Name, Put)>,
+    ran: Buf<Ran>,
+    types: Buf<(ParamId, TyId)>,
+    regions: Buf<(Region, Region)>,
+}
+
+impl Puts {
+    pub fn new() -> Puts with Alloc {
+        Puts { own: Buf::new(), ran: Buf::new(), types: Buf::new(), regions: Buf::new() }
+    }
+
+    // Those of what is read by its entry, before any body is judged.
+    pub fn told(&self) -> Puts with Alloc {
+        Puts { own: self.own.clone(), ..Puts::new() }
+    }
+
+    // What the calls noted from place `from` are of, in `to`.
+    pub fn called(&self, from: usize, to: &mut Buf<Name>) with Alloc, Panic {
+        for r in &self.ran[from..] { to.push(r.to) }
+    }
+
+    // How much of each table is noted, to go back to by `leave`.
+    pub fn met(&self) -> (usize, usize) {
+        (self.own.len(), self.ran.len())
+    }
+
+    pub fn leave(&mut self, met: (usize, usize)) with Free {
+        self.own.truncate(met.0);
+        self.ran.truncate(met.1)
+    }
+
+    // Counts its rows into where those noted after go.
+    pub fn counts(&self, at: &mut Shifts) with Panic {
+        at.put_types += self.types.len();
+        at.put_regions += self.regions.len()
+    }
+
+    // Adds what `later`, renumbered, notes.
+    pub fn append(&mut self, later: Puts) with Alloc {
+        self.own.append(&mut later.own);
+        self.ran.append(&mut later.ran);
+        self.types.append(&mut later.types);
+        self.regions.append(&mut later.regions)
+    }
+}
+
+impl Renumber for Puts {
+    fn renumber(&mut self, to: To) with Panic {
+        self.own.renumber(to);
+        for r in &mut self.ran {
+            r.from.renumber(to);
+            r.to.renumber(to);
+            slides(&mut r.types, to.at.put_types);
+            slides(&mut r.regions, to.at.put_regions)
+        };
+        self.types.renumber(to);
+        self.regions.renumber(to)
+    }
+}
+
+// Notes that the code runs a body it does not see, which is handed values of types `ts`.
+pub fn note_unseen(cx: &mut Cx, ts: &[TyId]) with Alloc, Panic {
+    for &t in ts { for &p in &reached(cx, t) { note(cx, p) } }
+}
+
+// Notes that the code writes `p`: of a clause, and of its handler's code together.
+pub fn note(cx: &mut Cx, p: Put) with Alloc {
+    cx.puts.own.push((cx.here.unit, p));
+    if cx.here.part != cx.here.unit { cx.puts.own.push((cx.here.part, p)) }
+}
+
+// Notes that the code writes what the reads noted since `mark` reached.
+pub fn note_crossed(cx: &mut Cx, mark: usize) with Alloc, Panic {
+    for i in mark..cx.gets.mark() { note(cx, Put::In(cx.gets.region(i))) }
+}
+
+// Notes a call of `to`, whose parameters are of types `ps`, at `i`.
+pub fn note_call(cx: &mut Cx, to: Name, ps: &[TyId], i: &Inst) with Alloc, Panic {
+    let rs: Buf<Region> = Buf::new();
+    rs.push(Region::Ambient);
+    for &p in ps { cx.types.regions(p, &mut rs) };
+    let at: Buf<(Region, Region)> = Buf::new();
+    for &r in &rs { at.push((r, i.region(r))) };
+    let regions = put(&mut cx.puts.regions, &at);
+    let types = put(&mut cx.puts.types, &i.types);
+    cx.puts.ran.push(Ran { from: cx.here.unit, to, types, regions });
+    if cx.here.part != cx.here.unit {
+        cx.puts.ran.push(Ran { from: cx.here.part, to, types, regions })
+    }
+}
+
+// Notes that the code ends a value of type `t`: the glue of what it holds writes in the home of that.
+pub fn note_ended(cx: &mut Cx, t: TyId) with Alloc, Panic {
+    let (left, met): (Buf<TyId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < met.len() || !met.insert(t) { continue };
+        match cx.ty(t) {
+            Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Array(_, u) => left.push(u),
+            Ty::Named(d, home, args) => {
+                parts(&cx.prog, &mut cx.types, d, home, args, &mut left);
+                if cx.prog.data(d).drop.is_none() { continue };
+                let (to, at) = (cx.prog.data(d).name, [(Region::Home, home ?? Region::Ambient)]);
+                let (types, regions) = (Span::none(), put(&mut cx.puts.regions, &at));
+                cx.puts.ran.push(Ran { from: cx.here.unit, to, types, regions });
+                if cx.here.part != cx.here.unit {
+                    cx.puts.ran.push(Ran { from: cx.here.part, to, types, regions })
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+// Files what the entry of `f` says it writes.
+pub fn publish(cx: &mut Cx, f: Fn, list: &[u8]) with Alloc, Panic {
+    for &p in &listed(cx, f, list) { cx.puts.own.push((f.name, p)) }
+}
+
+// What the entry of `f`, where it has one, says it writes.
+pub fn said(cx: &Cx, f: FnId) -> Buf<Put> with Alloc, Panic {
+    let e = cx.prog.published(f) ?? return Buf::new();
+    for l in rows(&cx.prog.texts, e.lines).lines() {
+        if let Some(l) = l.strip_prefix(b"writes regions ") { return listed(cx, cx.prog.fun(f), l) }
+    };
+    Buf::new()
+}
+
+fn listed(cx: &Cx, f: Fn, list: &[u8]) -> Buf<Put> with Alloc, Panic {
+    let out: Buf<Put> = Buf::new();
+    for n in list.split_str(b", ") {
+        if n == b"_" {
+            out.push(Put::In(Region::Ambient));
+            continue
+        };
+        let (n, keeps) = if let Some(r) = n.strip_prefix(b"allocator ") {
+            (r, true)
+        } else {
+            (n, false)
+        };
+        let (of, is_type) = if let Some(t) = n.strip_prefix(b"type ") {
+            (t, true)
+        } else {
+            (n, false)
+        };
+        for p in rows(&cx.prog.tparams, f.tparams), i in f.tparams.at.. {
+            if cx.names.text(p.name) != of { continue };
+            match p.sort {
+                Sort::Type => if is_type { out.push(Put::Behind(ParamId(i))) },
+                Sort::Region(r) => if !is_type {
+                    let r = Region::Of(r);
+                    out.push(if keeps { Put::Keeper(r) } else { Put::In(r) })
+                },
+            }
+        }
+    };
+    out
+}
+
+// The storage that the handles a value of type `t` holds reach.
+fn reached(cx: &mut Cx, t: TyId) -> Buf<Put> with Alloc, Panic {
+    let (out, met): (Buf<Put>, HashSet<TyId>) = (Buf::new(), HashSet::new());
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < met.len() || !met.insert(t) { continue };
+        match cx.ty(t) {
+            Ty::Param(p) => if let Some(t) = cx.prog.tparam(p).part_of {
+                left.push(t)
+            } else if !cx.prog.tparam(p).copy {
+                out.push(Put::Behind(p))
+            },
+            Ty::Ref(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                out.push(Put::In(r));
+                left.push(u)
+            },
+            Ty::Ptr(_, u) | Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Mutex(u) => left.push(u),
+            Ty::Array(_, u) | Ty::Slice(u) => left.push(u),
+            Ty::Fn(f) => {
+                let f = cx.types.fn_of(f);
+                for &u in cx.types.tys(f.params) { left.push(u) };
+                left.push(f.ret)
+            },
+            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            _ => (),
+        }
+    };
+    out
+}
+
+// What each unit writes, itself or by what it calls, once every body is judged.
+pub fn written(cx: &mut Cx) -> HashSet<(Name, Put)> with Alloc, Panic {
+    let out: HashSet<(Name, Put)> = HashSet::new();
+    for &p in &cx.puts.own {
+        out.insert(p);
+    };
+    let more = true;
+    while more {
+        more = false;
+        for k in 0..cx.puts.ran.len() {
+            let c = cx.puts.ran[k];
+            for i in c.types.at..c.types.at + c.types.len {
+                let (p, t) = cx.puts.types[usize::from(i)];
+                if !out.contains(&(c.to, Put::Behind(p))) { continue };
+                for &q in &reached(cx, t) { more |= out.insert((c.from, q)) }
+            };
+            for &(r, s) in rows(&cx.puts.regions, c.regions) {
+                if out.contains(&(c.to, Put::In(r))) { more |= out.insert((c.from, Put::In(s))) };
+                if out.contains(&(c.to, Put::Keeper(r))) {
+                    more |= out.insert((c.from, Put::Keeper(s)))
+                }
+            }
+        }
+    };
+    out
+}

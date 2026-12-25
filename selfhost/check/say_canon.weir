@@ -1,0 +1,333 @@
+// What a message says of why `canon E<…>` resolves at no handler, or a type does not meet a `canon` or
+// `reflect` bound (docs/core.md R-Canon clauses 5, 8 and 13, R-Reflect clauses 1 to 3). Each reason
+// follows the text that asks for it, `: ` before it; check::canon puts them together as its search
+// comes back out.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use check::cx::{Cx};
+use check::decl::{Canon, CanonBound, EffectAt, HandlerId, Reflect};
+use check::report::{Told, told};
+use check::show;
+use check::types::{DataId, EffectId, ParamId, Region, TyId};
+use elab::name::{Name};
+use table::{List, rows};
+
+// By what a requirement was opened, as a resolution that does not end names it.
+pub enum Asker: forget copy {
+    // The code, or what a message names already.
+    Other,
+    // A bound of a parameter of a declaration, of its handler, and a capability of its handler.
+    Declared(HandlerId, ParamId, CanonBound),
+    Handler(HandlerId, ParamId, CanonBound),
+    Cap(HandlerId, Name, EffectAt),
+}
+
+// `canon E<T>`, as the declaration writes it.
+pub fn declaration(cx: &Cx, d: Canon) -> String with Alloc, Panic {
+    String::from_fmt(f"`canon {show::cap(cx, d.of, None)}`")
+}
+
+fn bound(cx: &Cx, p: ParamId, c: CanonBound) -> String with Alloc, Panic {
+    let of = EffectAt { effect: c.effect, args: c.args };
+    String::from_fmt(f"`{param(cx, p)}: canon({show::cap(cx, of, None)})`")
+}
+
+fn param(cx: &Cx, p: ParamId) -> String with Alloc, Panic {
+    show::text(cx, cx.prog.tparam(p).name)
+}
+
+fn handler(cx: &Cx, h: HandlerId) -> String with Alloc, Panic {
+    show::text(cx, cx.prog.handler(h).name)
+}
+
+// `d` matches with its parameter `p` at `t`, which `miss` says is outside `p`'s bound.
+pub fn matches(cx: &Cx, d: Canon, p: ParamId, t: TyId, miss: &String) -> String with Alloc, Panic {
+    String::from_fmt(
+        f": {declaration(cx, d)} matches it at `{param(cx, p)} = {show::ty(cx, t)}`, and {miss}",
+    )
+}
+
+// The same of parameter `p` of the handler that `d` names.
+pub fn installs(cx: &Cx, d: Canon, p: ParamId, t: TyId, miss: &String) -> String with Alloc, Panic {
+    String::from_fmt(
+        f": {declaration(cx, d)} installs handler `{handler(cx, d.handler)}` at `{param(cx, p)} = {show::ty(cx, t)}`, and {miss}",
+    )
+}
+
+// Capability `c` of the handler that `d` names, at `need`, does not resolve for `why`.
+pub fn nested(cx: &Cx, d: Canon, c: Name, need: EffectAt, why: &String) -> String with
+    Alloc,
+    Panic,
+{
+    String::from_fmt(
+        f": {declaration(cx, d)} installs its handler `{handler(cx, d.handler)}`'s trait capability `{show::text(cx, c)}` at `{show::cap(cx, need, None)}`, which does not resolve{why}",
+    )
+}
+
+// `need`, which a bound of parameter `p` of `what` asks for, does not resolve for `why`.
+pub fn unserved(cx: &Cx, need: EffectAt, p: ParamId, what: &String, why: &String) -> String with
+    Alloc,
+    Panic,
+{
+    String::from_fmt(
+        f"no canonical handler of `{show::cap(cx, need, None)}` serves `{param(cx, p)}: canon({trait_at(cx, need)})` of {what}{why}",
+    )
+}
+
+// `t` is outside the `reflect` bound `r` of parameter `p` of `what` for `why`.
+pub fn unreflected(
+    cx: &Cx,
+    t: TyId,
+    p: ParamId,
+    r: Reflect,
+    what: &String,
+    why: &String,
+) -> String with Alloc, Panic {
+    let traits: Buf<String> = Buf::new();
+    for &e in rows(&cx.prog.effect_ids, r.traits) { traits.push(show::effect(cx, e)) };
+    let only = if r.structs_only { " struct" } else { "" };
+    String::from_fmt(
+        f"`{show::ty(cx, t)}` does not satisfy `{param(cx, p)}: reflect{only}({joined(&traits, ", ")})` of {what}: {why}",
+    )
+}
+
+pub fn again() -> String with Alloc {
+    String::from_str(
+        ": it is needed again while it is installed, each capability nested in the last, without end",
+    )
+}
+
+// `d` names its parameter `p` twice, which the instance has at `a` and at `b`.
+pub fn split(cx: &Cx, d: Canon, at: (ParamId, TyId, TyId)) -> String with Alloc, Panic {
+    let (p, a, b) = at;
+    String::from_fmt(
+        f": {declaration(cx, d)} names `{param(cx, p)}` twice, which this instance holds as `{show::ty(cx, a)}` and `{show::ty(cx, b)}`, in other regions, while its handler takes them for one type",
+    )
+}
+
+// Why the handler of a declaration does not serve an instance in another region.
+pub enum Held: forget copy {
+    // It names this region twice, which the instance has as these two.
+    Twice(Region, Region, Region),
+    // It names this one, and the instance the other.
+    Fixed(Region, Region),
+    // It allocates where its capabilities serve, the first, and the instance is in the other.
+    Grows(Region, Region),
+}
+
+pub fn placed(cx: &Cx, d: Canon, why: Held) -> String with Alloc, Panic {
+    let h = String::from_fmt(
+        f": canonical handler `{handler(cx, d.handler)}` of {declaration(cx, d)}",
+    );
+    let r = |r| show::region(cx, r);
+    match why {
+        Twice(own, a, b) => String::from_fmt(
+            f"{h} takes the two places it names `{r(own)}` in one region, and this instance holds them in `{r(a)}` and `{r(b)}`",
+        ),
+        Fixed(own, got) => String::from_fmt(
+            f"{h} handles a type in `{r(own)}`, and the instance is in `{r(got)}`",
+        ),
+        Grows(served, got) => String::from_fmt(
+            f"{h} grows or makes the instance in the region its row capabilities serve, `{r(served)}` here, and the instance is in `{r(got)}`: install it with capabilities serving `{r(got)}`",
+        ),
+    }
+}
+
+// The capabilities given serve `r`, and the bound of parameter `p` resolves in `_` alone.
+pub fn outside(cx: &Cx, p: ParamId, r: Region) -> String with Alloc, Panic {
+    String::from_fmt(
+        f": the capabilities supplied serve `{show::region(cx, r)}`, and `{param(cx, p)}`'s instance may have a canonical handler that grows or makes it in that region, which each instantiation holds to `_`: supply capabilities serving `_`",
+    )
+}
+
+// A resolution that matched `most` type constructors, opened by `askers`, the outermost first.
+pub fn endless(cx: &Cx, most: usize, askers: &Buf<Asker>) -> String with Alloc, Panic {
+    let chain: Buf<String> = Buf::new();
+    for &a in askers {
+        chain.push(match a {
+            Other => continue,
+            Declared(h, p, c) => String::from_fmt(f"{bound(cx, p, c)} of `{handler(cx, h)}`"),
+            Handler(h, p, c) => String::from_fmt(
+                f"{bound(cx, p, c)} of handler `{handler(cx, h)}`",
+            ),
+            Cap(h, n, e) => String::from_fmt(
+                f"capability `{show::text(cx, n)}: {show::cap(cx, e, None)}` of handler `{handler(cx, h)}`",
+            ),
+        })
+    };
+    let head = String::from_fmt(
+        f": its resolution did not end within the limit (R-Canon clause 13: {most} type constructors matched)",
+    );
+    if let (Some(first), Some(last)) = (chain.first(), chain.last()) {
+        head.push_fmt(f": it followed {first} first and {last} last")
+    };
+    head
+}
+
+// Why the fields of a type may not be read.
+pub enum Hidden: forget copy {
+    // A parameter that no bound reflects, one that may be an enum, one whose bound lacks these.
+    Unbounded(ParamId),
+    MayBeEnum(ParamId),
+    Lacks(ParamId, Reflect),
+    // No struct and no enum.
+    Atom,
+    Invariant(DataId),
+    Enum(DataId),
+    // The field of this type at a place among all it holds, a raw pointer or an owner.
+    Raw(DataId, usize, TyId),
+    Owns(DataId, usize, TyId),
+}
+
+pub fn hidden(cx: &Cx, h: Hidden) -> String with Alloc, Panic {
+    match h {
+        Unbounded(p) => String::from_fmt(f"`{param(cx, p)}` is not bounded by `reflect`"),
+        MayBeEnum(p) => String::from_fmt(
+            f"`{param(cx, p)}` may be an enum (`reflect struct` admits structs only)",
+        ),
+        Lacks(p, want) => {
+            let have = cx.prog.tparam(p).reflect;
+            let out: Buf<String> = Buf::new();
+            for e in rows(&cx.prog.effect_ids, want.traits) {
+                let named = if let Some(r) = have {
+                    rows(&cx.prog.effect_ids, r.traits).contains(e)
+                } else {
+                    false
+                };
+                if !named { out.push(show::effect(cx, *e)) }
+            };
+            String::from_fmt(f"its bound does not name {joined(&out, ", ")}")
+        },
+        Atom => String::from_str("it is not a struct or enum"),
+        Invariant(d) => String::from_fmt(
+            f"`{data(cx, d)}` declares an `invariant`, which code over abstract fields cannot establish",
+        ),
+        Enum(d) => String::from_fmt(
+            f"`{data(cx, d)}` is an enum (`reflect struct` admits structs only)",
+        ),
+        Raw(d, i, t) => String::from_fmt(
+            f"field `{field(cx, d, i)}` of `{data(cx, d)}` is a raw pointer (`{show::ty(cx, t)}`), whose obligations code over abstract fields cannot meet",
+        ),
+        Owns(d, i, t) => String::from_fmt(
+            f"field `{field(cx, d, i)}` of `{data(cx, d)}` is an owner (`{show::ty(cx, t)}`), which owns the value's home (R-Home clause 15) as code over abstract fields cannot",
+        ),
+    }
+}
+
+// Of the declaration `d` where the earlier `a` serves some of its types.
+pub fn overlaps(cx: &Cx, a: Canon, d: Canon) -> Told with Alloc, Panic {
+    let args: Buf<String> = Buf::new();
+    for &t in cx.types.tys(a.of.args) { args.push(show::ty(cx, t)) };
+    let text = told(
+        f"this `canon` of `{show::effect(cx, d.of.effect)}` overlaps the one for `{joined(&args, ", ")}`: some type would have two canonical handlers",
+    );
+    if a.site.given { text } else { text.note(a.site.line, f"the other declaration") }
+}
+
+// The handler that `d` names handles types in its `_`, `handled`, which op `o` of the trait names too.
+pub fn regional(cx: &Cx, d: Canon, handled: List<TyId>, o: Name) -> Told with Alloc, Panic {
+    let args: Buf<String> = Buf::new();
+    for &t in cx.types.tys(handled) { args.push(show::ty(cx, t)) };
+    told(
+        f"canonical handler `{handler(cx, d.handler)}` handles `{joined(&args, ", ")}` in its region `_`, which op `{show::text(cx, o)}` of `{show::effect(cx, d.of.effect)}` names beside `Self`: an installation types it in its own region, and the instance's may be another; give the handled type a region parameter of the handler",
+    )
+}
+
+// The handler that `d` names installs `canon e`, whose row is `own` and is not within `row`.
+pub fn beyond(cx: &Cx, d: Canon, e: EffectId, own: &Buf<EffectId>, row: &Buf<EffectId>) -> Told with
+    Alloc,
+    Panic,
+{
+    let out: Buf<String> = Buf::new();
+    for x in own { if !row.contains(x) { out.push(show::effect(cx, *x)) } };
+    told(
+        f"canonical handler `{handler(cx, d.handler)}` installs `canon {show::effect(cx, e)}`, whose row names {joined(&out, ", ")}, outside the row of `{show::effect(cx, d.of.effect)}`",
+    )
+}
+
+// The handler that `d` names does, as `why` says, what an installation of its trait does not.
+pub fn unbound(cx: &Cx, d: Canon, why: &String) -> Told with Alloc, Panic {
+    told(
+        f"canonical handler `{handler(cx, d.handler)}` is not within the trait bound of `{show::effect(cx, d.of.effect)}`: {why}",
+    )
+}
+
+// Its trait capability `c` at `need` does not resolve for `why`. Only a parameter can be bounded.
+pub fn unbounded(cx: &Cx, d: Canon, c: Name, need: EffectAt, why: &String) -> Told with
+    Alloc,
+    Panic,
+{
+    let args = cx.types.tys(need.args);
+    let own = args.first().is_some_and(|t| cx.ty(*t) is Ty::Param(_));
+    let hint = if own {
+        String::from_fmt(f": bound the parameter `canon({trait_at(cx, need)})`")
+    } else {
+        String::new()
+    };
+    told(
+        f"canonical handler `{handler(cx, d.handler)}` takes `{show::text(cx, c)}: {show::cap(cx, need, None)}`, which no canonical handler serves at every instance{why}{hint}",
+    )
+}
+
+// Its capability `c` of `e` is none of the trait's `row`.
+pub fn unsupplied(cx: &Cx, d: Canon, c: Name, e: EffectId, row: &Buf<EffectId>) -> Told with
+    Alloc,
+    Panic,
+{
+    let names: Buf<String> = Buf::new();
+    for x in row { names.push(show::effect(cx, *x)) };
+    told(
+        f"canonical handler `{handler(cx, d.handler)}` takes `{show::text(cx, c)}: {show::effect(cx, e)}`, outside the row of `{show::effect(cx, d.of.effect)}` ({{{joined(&names, ", ")}}}): an installation supplies only the row",
+    )
+}
+
+// Its capability `c` is `got`, and the row's is `given`.
+pub fn defaults(cx: &Cx, d: Canon, c: Name, got: EffectAt, given: EffectAt) -> Told with
+    Alloc,
+    Panic,
+{
+    told(
+        f"canonical handler `{handler(cx, d.handler)}` takes `{show::text(cx, c)}: {show::cap(cx, got, None)}`, but an installation supplies the row's `{show::effect(cx, got.effect)}` at its defaults, `{show::cap(cx, given, None)}`",
+    )
+}
+
+// Its capability `c` of `e` serves `r`, which is not the installation's.
+pub fn serves(cx: &Cx, d: Canon, c: Name, e: EffectId, r: Region) -> Told with Alloc, Panic {
+    let e = show::effect(cx, e);
+    told(
+        f"canonical handler `{handler(cx, d.handler)}` takes `{show::text(cx, c)}: {e}[{show::region(cx, r)}]`, but an installation supplies a `{e}` serving its own region, which no declaration names",
+    )
+}
+
+// The trait of `need` at its arguments but the first: `E<T>`, as a bound writes it.
+fn trait_at(cx: &Cx, need: EffectAt) -> String with Alloc, Panic {
+    let args: Buf<String> = Buf::new();
+    for &t in cx.types.tys(need.args), i in 0.. { if i != 0 { args.push(show::ty(cx, t)) } };
+    let e = show::effect(cx, need.effect);
+    if args.is_empty() { e } else { String::from_fmt(f"{e}<{joined(&args, ", ")}>") }
+}
+
+fn data(cx: &Cx, d: DataId) -> String with Alloc, Panic {
+    show::text(cx, cx.prog.data(d).name)
+}
+
+// The name of what `d` holds at `i`, a variant's by its number there.
+fn field(cx: &Cx, d: DataId, i: usize) -> String with Alloc, Panic {
+    let left = i;
+    for v in cx.prog.variants_of(d) {
+        let n = cx.types.tys(v.fields).len();
+        if left < n { return String::from_fmt(&left) };
+        left -= n
+    };
+    show::text(cx, cx.prog.fields(d)[i].name)
+}
+
+// The field of `d` at `i`, of type `t`, has no canonical handler of `e` for `why`.
+pub fn lacking(cx: &Cx, d: DataId, i: usize, t: TyId, e: EffectId, why: &String) -> String with
+    Alloc,
+    Panic,
+{
+    String::from_fmt(
+        f"field `{field(cx, d, i)}: {show::ty(cx, t)}` of `{data(cx, d)}` has no canonical `{show::effect(cx, e)}`{why}",
+    )
+}

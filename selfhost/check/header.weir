@@ -1,0 +1,164 @@
+// The header of a function's entry (docs/core.md R-Interface): its signature, by which its callers know
+// it, as Core W prints it but for what its facts and its limit come to. What a module publishes is
+// written by it, and what another module published is held to it.
+use std::buf::{Buf};
+use std::string::{Fmt, ToBuf, append_fmt, put_str};
+use ast;
+use ast::{CapParam, Evaluable, FnDecl, last_fn};
+use check::cx::{Cx};
+use check::decl::{Admits, Fact, FactTerm, FnId, Item};
+use check::limits::{ALL};
+use elab::wide::{Wide};
+use print_ty::{In, Written, fact_op_symbol, ground_spec, listed, type_args};
+use table::{Span, rows};
+
+// That of `d`, which is `g`.
+pub fn of_fn(cx: &Cx, d: &FnDecl, g: FnId) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let header: Buf<u8> = Buf::new();
+    let mark = if d.evaluable is Evaluable::Declared { "const " } else { "" };
+    append_fmt(&mut header, f"{public(d.public)}{mark}fn {d.name}");
+    with ToBuf(&mut header) {
+        listed("<", &d.tparams, ">");
+        taken(&d.caps)
+    };
+    header.push(b'(');
+    for q in &d.params, i in 0.. {
+        if i != 0 { header.extend_from_str(", ") };
+        append_fmt(&mut header, f"{In(q)}")
+    };
+    header.extend_from_str(") -> ");
+    let limit = cx.prog.fun(g).limit;
+    if limit.is_some() && last_fn(&d.ret).is_some() {
+        append_fmt(&mut header, f"({In(&d.ret)})")
+    } else {
+        append_fmt(&mut header, f"{In(&d.ret)}")
+    };
+    if let Some(l) = limit {
+        header.extend_from_str(" within ");
+        admitted(cx, l, &mut header)
+    };
+    let row = cx.prog.fun(g);
+    facts(cx, " requires ", row.requires, &mut header);
+    facts(cx, " ensures ", row.ensures, &mut header);
+    header
+}
+
+pub fn public(is: Bool) -> Str {
+    if is { "pub " } else { "" }
+}
+
+pub fn taken(cs: &Buf<CapParam>) with Fmt {
+    if cs.is_empty() { return };
+    put_str("[");
+    for c in cs, i in 0.. {
+        if i != 0 { put_str(", ") };
+        Taken(c).write()
+    };
+    put_str("]")
+}
+
+// An effect as an interface writes it: its arguments, and the region it serves where one is written.
+pub struct Of(pub &CapParam): copy;
+
+impl Written for Of {
+    fn write(&self) with Fmt {
+        self.0.effect.fmt();
+        type_args(&self.0.effect_args);
+        if let Some(r) = &self.0.region { f"[{r}]".fmt() }
+    }
+}
+
+// A capability parameter without its bound.
+struct Taken(&CapParam): copy;
+
+impl Written for Taken {
+    fn write(&self) with Fmt {
+        f"{if self.0.reserve { "reserve " } else { "" }}{self.0.name}: {In(&Of(self.0))}".fmt()
+    }
+}
+
+// What the limit `l` admits, written out.
+pub fn admitted(cx: &Cx, l: Admits, out: &mut Buf<u8>) with Alloc {alloc: tail}, Panic {
+    let from = out.len();
+    let names: Buf<&[u8]> = Buf::new();
+    for &e in rows(&cx.prog.effect_ids, l.listed) {
+        names.push(cx.names.text(cx.prog.effect(e).name))
+    };
+    names.sort_by(|a, b| *a < *b);
+    names.dedup();
+    let sep = "";
+    if l.only || !names.is_empty() {
+        out.extend_from_str(if l.only { "names only {" } else { "names except {" });
+        for n in &names, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { ", " }}{*n}") };
+        out.push(b'}');
+        sep = " "
+    };
+    if l.ground != ALL {
+        out.extend_from_str(sep);
+        with ToBuf(out) { ground_spec(&ast::GroundSpec { except: false, atoms: l.ground }) };
+        sep = " "
+    };
+    if !(l.aborts && l.suspends) {
+        let es = match (l.aborts, l.suspends) {
+            (true, _) => "A",
+            (_, true) => "S",
+            _ => "",
+        };
+        append_fmt(out, f"{sep}edges {{{es}}}")
+    };
+    if out.len() == from { out.extend_from_str("names any") }
+}
+
+// The facts `fs`, each constant part as one number.
+fn facts(cx: &Cx, head: Str, fs: Span<Fact>, out: &mut Buf<u8>) with Alloc, Panic {
+    for f in rows(&cx.prog.facts, fs), i in 0.. {
+        out.extend_from_str(if i == 0 { head } else { ", " });
+        if let Some(g) = f.guard {
+            append_fmt(out, f"{cx.names.text(g.variant)}({cx.names.text(g.binder)}) => ")
+        };
+        term(cx, f.lhs, out);
+        append_fmt(out, f" {fact_op_symbol(f.op)} ");
+        term(cx, f.rhs, out)
+    }
+}
+
+fn term(cx: &Cx, t: FactTerm, out: &mut Buf<u8>) with Alloc, Panic {
+    for &n in rows(&cx.prog.names, t.path), i in 0.. {
+        if i != 0 { out.push(b'.') };
+        out.extend_from_slice(cx.names.text(n))
+    };
+    let (sum, whole) = (t.c, true);
+    for c in rows(&cx.prog.fact_consts, t.consts) {
+        let value = if let Some(Item::Const(k)) = cx.item(c.name) {
+            cx.prog.constant(k).length
+        } else {
+            None
+        };
+        let Some(n) = value else {
+            whole = false;
+            break
+        };
+        sum = sum.plus(Wide::of(c.negative, n))
+    };
+    let first = t.path.count() == 0;
+    if !whole {
+        for c in rows(&cx.prog.fact_consts, t.consts) {
+            let sign = if c.negative {
+                if first { "-" } else { " - " }
+            } else if first {
+                ""
+            } else {
+                " + "
+            };
+            append_fmt(out, f"{sign}{cx.names.text(c.name)}");
+            first = false
+        };
+        sum = t.c
+    };
+    let (negative, n) = sum.parts();
+    if first {
+        append_fmt(out, f"{if negative { "-" } else { "" }}{n}")
+    } else if n != 0 {
+        append_fmt(out, f"{if negative { " - " } else { " + " }}{n}")
+    }
+}

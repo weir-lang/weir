@@ -1,0 +1,124 @@
+// An `export "C" fn` (docs/core.md W-Export, R-ExportRoot, R-ExportType): C calls it, which
+// supplies no capability and only C values, and to which no abort or suspension leaves. And what no
+// one answers for: an `unsafe fn` something other than an `unsafe` block runs (R-UnsafeScope
+// clause 12).
+use std::string::{String};
+use ast::{FnDecl, Foreign, Recv};
+use check::ctypes::{is_value, nullable, returns};
+use check::cx::{Cx};
+use check::decl::{Item};
+use check::report::{Report, Rule, told};
+use check::root::{of_kind};
+use check::show;
+use elab::name;
+use elab::name::{Name};
+use table::{rows};
+
+pub fn judge(cx: &mut Cx, d: &FnDecl) with Alloc, Panic, Report {
+    let n = &d.name;
+    let name = cx.names.of(n.as_bytes());
+    let Some(Item::Fn(f)) = cx.item(name) else { return };
+    let f = cx.prog.fun(f);
+    if let Some(r) = d.requires.first() {
+        let at = if r.line == 0 { d.line } else { r.line };
+        tells(
+            Rule::Export,
+            at,
+            || told(
+                f"`{n}` is exported, and C proves no `requires`: test it in the body, and answer or panic where it fails",
+            ),
+        )
+    };
+    if f.test || f.name == name::MAIN || !d.tparams.is_empty() {
+        tells(
+            Rule::Export,
+            d.line,
+            || told(
+                f"`{n}` is exported, so C calls it: it is not `main` nor a `#[test]`, and has no type or region parameter, which C could not choose",
+            ),
+        )
+    };
+    for i in 0..f.caps.count() {
+        let c = rows(&cx.prog.caps, f.caps)[i];
+        // One of no effect is reported where it is read.
+        let Some(t) = c.ty else { continue };
+        let e = cx.prog.effect(t.effect).name;
+        if let Some(why) = unsupplied(cx, e) {
+            tells(
+                Rule::ExportRoot,
+                c.line,
+                || told(
+                    f"export `{n}` takes `{show::text(cx, c.name)}: {show::text(cx, e)}`: {why}",
+                ),
+            )
+        }
+    };
+    // What a type parameter, told of above, would be says nothing of the types naming it.
+    if !d.tparams.is_empty() { return };
+    for i in 0..f.params.count() {
+        let p = rows(&cx.prog.params, f.params)[i];
+        if p.out || !is_value(cx, p.ty) {
+            tells(
+                Rule::ExportType,
+                p.ty_line,
+                || told(
+                    f"export `{n}` takes `{show::text(cx, p.name)}: {show::ty(cx, p.ty)}` from C: a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, or a view of it, which C passes as an address and a length",
+                ),
+            )
+        }
+    };
+    if nullable(cx, f.ret).is_some() || !returns(cx, f.ret) {
+        tells(
+            Rule::ExportType,
+            d.ret_line,
+            || told(
+                f"export `{n}` answers C a `{show::ty(cx, f.ret)}`: a result is an integer, a float, `Bool`, `Unit`, `!`, or a `Ptr[foreign] T` to C storage",
+            ),
+        )
+    }
+}
+
+// Why the root supplies an export no `e`; `None` where it does.
+fn unsupplied(cx: &Cx, e: Name) -> Option<String> with Alloc, Panic {
+    let link = of_kind(cx, e, Foreign::Link).map(|h| cx.prog.handler(h));
+    match (cx.names.text(e), link) {
+        (b"Alloc" | b"Free" | b"Panic" | b"Fatal" | b"Process" | b"Stdout" | b"Stderr", _) => None,
+        // Before the start it answers that the CPU has no feature.
+        (b"Cpu", _) => None,
+        (_, Some(h)) => {
+            if h.recv is Recv::Shared { return None };
+            Some(
+                String::from_fmt(
+                    f"its `link` handler `{show::text(cx, h.name)}` is exclusive, and C may call on several threads at once: declare it `shared`",
+                ),
+            )
+        },
+        (b"Throw" | b"Exit", None) => Some(
+            String::from_str("it would unwind into C: handle it in the body and answer a value"),
+        ),
+        _ => Some(
+            String::from_str(
+                "the root supplies an export `Alloc`, `Free`, `Panic`, `Fatal`, `Process`, `Stdout`, `Stderr`, `Cpu` and foreign effects, which need no start",
+            ),
+        ),
+    }
+}
+
+// Judges that `d`, an `unsafe fn`, is run by no one but an `unsafe` block.
+pub fn answered(cx: &mut Cx, d: &FnDecl) with Alloc, Panic, Report {
+    let n = cx.names.of(d.name.as_bytes());
+    let runs = if n == name::MAIN {
+        "the root starts `main`"
+    } else if d.test {
+        "`weir test` starts a `#[test]`"
+    } else if cx.prog.datas.iter().any(|s| s.on_abort == Some(n)) {
+        "an abort calls a `linear` struct's consumer"
+    } else {
+        return
+    };
+    tells(
+        Rule::UnsafeScope,
+        d.line,
+        || told(f"{runs} in no `unsafe` block, so `{d.name}` is no `unsafe fn`"),
+    )
+}

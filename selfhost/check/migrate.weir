@@ -1,0 +1,1754 @@
+// What moves the task to another thread, and whether all that its frames hold there may go with it
+// (docs/core.md R-Migrate). check::moves has each unit's points; this follows from unit to unit, to a
+// fixpoint, which of them move it, by what, and what each unit holds across a move that only its
+// callers can tell.
+//
+// A move through a private function's capability parameter, or a token that is one, narrows that
+// parameter's bound: its callers answer for it (R-Bound), and nothing is reported here.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::set::{HashSet};
+use std::string::{String};
+use ast::{BoundAttr, BoundOptIn, Kind, Policy};
+use check::cx::{CapId, Cx, LocalId};
+use check::decl::{FnId, HandlerId, Op};
+use check::entry_moves;
+use check::frames;
+use check::moves::{Arg, Hold, Keeper, Moves, Point, Runs, Taken, Whose, answers_pinned, is_answer};
+use check::nature::{Nature};
+use check::origin;
+use check::portable;
+use check::portable::{Stays};
+use check::report::{Cure, Report, Rule, Told, told};
+use check::rerun::{Rerun};
+use check::row::{By, Did, Follow, Unit_, cap_at, is_one, may_move};
+use check::say_bound;
+use check::say_bound::{because};
+use check::say_move;
+use check::say_move::{Past, Route, Under};
+use check::spawn::{crosses, is_portable};
+use check::supply::{Need, What};
+use check::types::{Ty, TyId};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, rows};
+
+// What moves the frames of a unit, as its callers see it.
+pub enum Mover: forget copy {
+    // A handler that a `with` of the unit, or of a callee, installs: the frames above that `with`, and
+    // none of the callers'.
+    Itself,
+    // The handler of capability parameter `.0`.
+    Param(u32),
+    // What callback parameter `.0` runs.
+    Callback(u32),
+}
+
+impl Eq for Mover = DeriveEq;
+
+pub struct Sum {
+    pub movers: Buf<Mover>,
+    // What the unit holds as each moves the task.
+    pub holds: Buf<(Mover, Hold)>,
+    // What of its callers' it hands to other threads; whether it does whatever its bounds say.
+    lends: Buf<(Hold, Bool)>,
+    // What parameter `.1` borrows is held as `.0` moves the task: why, where the program is published.
+    pub whys: Buf<(Mover, u32, Cause)>,
+    // A borrow of the state of capability parameter `.0`, an exclusive one where `.2`, is held where
+    // `.1` is entered, likewise.
+    pub loans: Buf<(u32, u32, Bool)>,
+    // The aborts that leave code of its own past an op that may move the task then, likewise.
+    pub cuts: Buf<Cut>,
+}
+
+// Op `.op` of capability parameter `.by` runs code, and may move the task as an abort leaves it, or
+// hold there what stays on its thread.
+pub struct Cut: forget copy {
+    pub is: Cuts,
+    pub by: u32,
+    pub op: Name,
+}
+
+pub enum Cuts: forget copy {
+    // The abort is through this capability parameter.
+    Cap(u32),
+    // The code is, or runs, this callback parameter.
+    Code(u32),
+}
+
+impl Eq for Cuts = DeriveEq;
+impl Eq for Cut = DeriveEq;
+
+// In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow.
+pub const FIELDS: u32 = 0xffff_ffff;
+
+impl Sum {
+    pub fn new() -> Sum with Alloc {
+        Sum {
+            movers: Buf::new(),
+            holds: Buf::new(),
+            lends: Buf::new(),
+            whys: Buf::new(),
+            loans: Buf::new(),
+            cuts: Buf::new(),
+        }
+    }
+
+    // Whether the unit hands `h`, its callers', to other threads whatever its bounds say.
+    pub fn is_lent(&self, h: Hold) -> Bool {
+        self.lends.contains(&(h, true))
+    }
+}
+
+// Why something is held as a capability's handler moves the task.
+pub enum Cause: forget copy {
+    // It resumes the task elsewhere.
+    Elsewhere,
+    // Op `.0` of it was given it.
+    Given(Name),
+    // It is of a task that it was given and may run on another thread.
+    Crosses,
+    // Not of a parameter: the token of capability parameter `.1` is held as a callback runs.
+    Token,
+    // A borrow of its state is, or, where true, the callback is handed one.
+    Lent(Bool),
+}
+
+impl Eq for Cause = DeriveEq;
+
+// What is held at a point as something there moves the task.
+struct Kept: forget copy {
+    by: Mover,
+    is: Hold,
+    of: Whose,
+    how: Route,
+}
+
+struct Judge {
+    f: Follow,
+    m: Moves,
+    sums: Buf<Sum>,
+    // The unit, the place and the words of each fault.
+    told: HashSet<(usize, u32, Name)>,
+    // What the bounds of each unit's parameters are to say.
+    needs: Buf<(usize, Need)>,
+}
+
+// Judges every unit, whose points are `m`; the units again, what each needs of its parameters, added to
+// `needs`, and what moves each.
+pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> (
+    Follow,
+    Buf<(usize, Need)>,
+    Buf<Sum>,
+) with Alloc, Panic, Report {
+    let sums: Buf<Sum> = Buf::new();
+    let count = f.units.len();
+    for _ in 0..count { sums.push(Sum::new()) };
+    for i in 0..cx.prog.fns.len() {
+        let at = usize::from(cx.prog.fns[i].entry ?? continue);
+        let one = entry_moves::moves(cx, FnId(origin::number(i)));
+        while sums.len() <= count + at { sums.push(Sum::new()) };
+        if let Some(o) = sums.as_mut_slice().get_mut(count + at) { *o = one }
+    };
+    for &(u, h) in &m.shares { sums[u].lends.push((h, true)) };
+    let j = Judge { f, m, sums, told: HashSet::new(), needs };
+    let rerun = Rerun::new(cx, &j.f);
+    while rerun.round() {
+        for u in 0..count {
+            if !rerun.takes(u) { continue };
+            for i in 0..j.m.points[u].len() {
+                let p = j.m.points[u][i];
+                if j.learns(cx, u, p) { rerun.learnt(u) };
+                if j.gives(cx, u, p) { rerun.learnt(u) }
+            }
+        }
+    };
+    for u in 0..count {
+        for i in 0..j.m.points[u].len() {
+            let p = j.m.points[u][i];
+            j.judged(cx, u, p)
+        };
+        j.answers(cx, u);
+        j.moves(cx, u)
+    };
+    // An installation is told of no abort that a clause carries across a move (R-Canon clause 3).
+    for i in 0..cx.prog.canons.len() {
+        let d = cx.prog.canons[i];
+        if d.site.given { continue };
+        let s = j.f.units_of(d.handler);
+        let carries = (usize::from(s.at)..usize::from(s.at + s.len)).iter().any(|u| {
+            j.sums[u].holds.iter().any(|h| h.1 is Hold::Aborts(_))
+        });
+        if carries { wrong(Rule::Canon, d.site.line) }
+    };
+    if cx.publishes {
+        let rerun = Rerun::new(cx, &j.f);
+        while rerun.round() {
+            for u in 0..count {
+                if !rerun.takes(u) { continue };
+                for i in 0..j.m.points[u].len() {
+                    let p = j.m.points[u][i];
+                    if j.explains(cx, u, p) { rerun.learnt(u) }
+                }
+            }
+        }
+    };
+    if cx.publishes {
+        for u in 0..count {
+            let (h, ends) = match j.f.units[u].is {
+                Clause(h, _) => (h, false),
+                Finally(h) => (h, true),
+                _ => continue,
+            };
+            if !j.stuck(cx, u, true).is_empty() {
+                j.f.sticks.insert((h, ends));
+            };
+            for i in 0..j.m.points[u].len() {
+                let p = j.m.points[u][i];
+                let holds = rows(&j.m.holds, p.held).iter().any(|x| x.0 is Hold::Answer);
+                if holds && !j.movers(cx, u, p).is_empty() {
+                    cx.goes.insert(h);
+                }
+            }
+        }
+    };
+    let Judge { f, needs, sums, .. } = j;
+    sums.truncate(count);
+    for u in 0..count {
+        let pins = sums[u].holds.iter().any(|s| {
+            s.0 is Mover::Itself && s.1 is Hold::Behind(_) | Hold::Callback(_)
+        });
+        if pins {
+            f.pins.insert(u);
+        };
+        let clasps = sums[u].holds.iter().any(|s| s.0 is Mover::Callback(_) && s.1 is Hold::Stays);
+        if clasps {
+            f.clasps.insert(u);
+        }
+    };
+    (f, needs, sums)
+}
+
+// A `with` whose handler's clauses or `finally` hold, where they resume its body, what may not go to
+// another thread: whether the body may move the task, and the line of each `resume`, with why.
+pub struct Moved {
+    pub at: usize,
+    // Whether it does, or would only be held to not doing so.
+    pub moves: Bool,
+    pub why: Buf<(u32, String)>,
+}
+
+// Which of its callers' `h` is what is borrowed of, as `Sum::whys` numbers them.
+fn kept(h: Hold) -> Option<u32> {
+    match h {
+        Behind(q) | Hold::Callback(q) => Some(q),
+        Fields => Some(FIELDS),
+        _ => None,
+    }
+}
+
+impl Kept {
+    fn plain(by: Mover, is: Hold) -> Kept {
+        let of = Whose::blank(Keeper::None);
+        Kept { by, is, of, how: Route::Own }
+    }
+}
+
+impl Judge {
+    // Adds to what is known of unit `u` what its point `p` does; whether any was new.
+    fn learns(&mut self, cx: &mut Cx, u: usize, p: Point) -> Bool with Alloc, Panic {
+        let news = false;
+        let movers = self.movers(cx, u, p);
+        if !p.inner {
+            for &m in &movers {
+                if !(m is Mover::Itself) && !self.sums[u].movers.contains(&m) {
+                    self.sums[u].movers.push(m);
+                    news = true
+                }
+            }
+        };
+        for &(h, _, _, fixed) in &self.lent(cx, u, p) {
+            if h is Behind(_) | Hold::Callback(_) | Hold::Fields
+                && !self.sums[u].lends.contains(&(h, fixed))
+            {
+                self.sums[u].lends.push((h, fixed));
+                news = true
+            }
+        };
+        let holds = self.holds(cx, u, p, &movers);
+        for &m in &movers {
+            if m is Mover::Callback(_) && !holds.iter().any(|k| k.by == m && k.is is Hold::Stays) {
+                if self.is_pinned(cx, p) { holds.push(Kept::plain(m, Hold::Stays)) }
+            }
+        };
+        for &Kept { by: m, is: h, .. } in &holds {
+            // A callback's closure is judged where it is supplied, with all that is held around it.
+            let known = match h {
+                Behind(_) | Hold::Callback(_) | Fields | Aborts(_) | Throws(_) => true,
+                Hold::Stays => m is Mover::Callback(_),
+                Token(b) => match m {
+                    Mover::Callback(_) => {
+                        !(self.stays(cx, u, b) is Stays::Never) || self.captures(cx, u, b).is_some()
+                    },
+                    // Its own, held across what it does itself, is its caller's to tell.
+                    Mover::Param(i) => b == By::Param(i),
+                    Itself => false,
+                },
+                Hold::Frame(b) => {
+                    b is By::Param(_)
+                        || m is Mover::Callback(_) && !(self.stays(cx, u, b) is Stays::Never)
+                },
+                State(_) | Answer => false,
+            };
+            if !known || self.sums[u].holds.contains(&(m, h)) { continue };
+            self.sums[u].holds.push((m, h));
+            news = true
+        };
+        news
+    }
+
+    // Adds why what the parameters of unit `u` borrow is held at its point `p`; whether any was new.
+    fn explains(&mut self, cx: &mut Cx, u: usize, p: Point) -> Bool with Alloc, Panic {
+        let found: Buf<(Mover, u32, Cause)> = Buf::new();
+        let args = rows(&self.m.args, p.args);
+        for &m in &self.movers(cx, u, p) {
+            for &(h, w) in rows(&self.m.holds, p.held) {
+                match h {
+                    Behind(_) | Fields | Hold::Callback(_) => {
+                        found.push((m, kept(h) ?? continue, Cause::Elsewhere))
+                    },
+                    // What a body answered may borrow all that its handler's fields do.
+                    Hold::Answer => found.push((m, FIELDS, Cause::Elsewhere)),
+                    Token(By::Param(c)) => if m is Mover::Callback(_) {
+                        // A borrow of the state reaches the token too, which is no more to say.
+                        let more = w.state
+                            || !rows(&self.m.holds, p.held).iter().any(|x| {
+                                x.0 == h && x.1.state && x.1.by == w.by
+                            });
+                        if more {
+                            found.push(
+                                (m, c, if w.state { Cause::Lent(false) } else { Cause::Token }),
+                            )
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        };
+        if let Runs::Callback(g) = p.runs {
+            for a in args {
+                for &(h, w) in rows(&self.m.holds, a.held) {
+                    if let (Token(By::Param(c)), true) = (h, w.state) {
+                        found.push((Mover::Callback(g), c, Cause::Lent(true)))
+                    }
+                }
+            }
+        };
+        for (v, caps, fields) in &self.callees(cx, u, p) {
+            for &(m, q, why) in &self.sums[*v].whys {
+                if why is Cause::Given(_) | Cause::Crosses { continue };
+                if why is Cause::Lent(_) | Cause::Token {
+                    let Some(&By::Param(c)) = caps[..].get(usize::from(q)) else { continue };
+                    for &m in &self.mover(cx, u, m, caps, args) {
+                        if m is Mover::Callback(_) { found.push((m, c, why)) }
+                    };
+                    continue
+                };
+                let of: &[(Hold, Whose)] = if q == FIELDS {
+                    &fields[..]
+                } else {
+                    rows(&self.m.holds, args.get(usize::from(q)).map(|a| a.held) ?? continue)
+                };
+                for &m in &self.mover(cx, u, m, caps, args) {
+                    for &(h, _) in of { found.push((m, kept(h) ?? continue, why)) }
+                }
+            }
+        };
+        let news = false;
+        for &x in &self.borrowed(cx, u, p) {
+            if self.sums[u].loans.contains(&x) { continue };
+            self.sums[u].loans.push(x);
+            news = true
+        };
+        for &x in &found {
+            if x.0 is Mover::Callback(_) && !(x.2 is Cause::Lent(_) | Cause::Token) { continue };
+            if self.sums[u].whys.contains(&x) { continue };
+            self.sums[u].whys.push(x);
+            news = true
+        };
+        for &c in &self.cuts(cx, u, p) {
+            // What waits for the op is held as the callback runs in it.
+            if let Cuts::Code(g) = c.is { news |= self.clasps(cx, u, p, g) };
+            if self.sums[u].cuts.contains(&c) { continue };
+            self.sums[u].cuts.push(c);
+            news = true
+        };
+        news
+    }
+
+    // The capability parameters of unit `u` whose state is borrowed at `p`, by what the unit holds or what
+    // it calls does, where another is entered, as `Sum::loans` has them. An op or a function may have an
+    // exclusive borrow of what it is given, whatever its type.
+    fn borrowed(&self, cx: &mut Cx, u: usize, p: Point) -> Buf<(u32, u32, Bool)> with Alloc, Panic {
+        let lent: Buf<(u32, Bool)> = Buf::new();
+        for &(h, w) in rows(&self.m.holds, p.held) {
+            let (Token(By::Param(c)), true) = (h, w.state) else { continue };
+            let excl = match w.by {
+                Keeper::Local(_) | Keeper::Value(_) => w.excl,
+                // An instance holds what its fields borrow until its `with` ends.
+                Keeper::Cap(Installed(h, _, _)) | Keeper::Used(Installed(h, _, _)) => {
+                    let (fields, any) = (cx.prog.handler(h).fields, false);
+                    for i in 0..fields.count() {
+                        let t = rows(&cx.prog.params, fields)[i].ty;
+                        any |= cx.has_mut(t)
+                    };
+                    any
+                },
+                _ => continue,
+            };
+            lent.push((c, excl))
+        };
+        for a in rows(&self.m.args, p.args) {
+            for &(h, w) in rows(&self.m.holds, a.held) {
+                if let (Token(By::Param(c)), true) = (h, w.state) { lent.push((c, true)) }
+            }
+        };
+        let out: Buf<(u32, u32, Bool)> = Buf::new();
+        if !lent.is_empty() {
+            let to: Buf<u32> = Buf::new();
+            for &b in &self.entered(u, p) { self.parameters(cx, u, b, &mut to) };
+            for &(c, e) in &lent {
+                let excl = e || lent.iter().any(|x| x.0 == c && x.1);
+                for &d in &to { out.push((c, d, excl)) }
+            }
+        };
+        for (v, caps, _) in &self.callees(cx, u, p) {
+            for &(a, b, excl) in &self.sums[*v].loans {
+                let a = caps[..].get(usize::from(a)).copied() ?? continue;
+                let b = caps[..].get(usize::from(b)).copied() ?? continue;
+                let (of, to): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+                self.parameters(cx, u, a, &mut of);
+                self.parameters(cx, u, b, &mut to);
+                for &c in &of, d in &to { out.push((c, *d, excl)) }
+            }
+        };
+        out.retain(|x| x.0 != x.1 && (x.2 || !self.is_shared(cx, u, x.0)));
+        out
+    }
+
+    // The capabilities whose clauses may run at `p`, by it or by the closures it is handed.
+    fn entered(&self, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
+        let out: Buf<By> = Buf::new();
+        let one = |p: Point| match p.runs {
+            Runs::Fn(_, caps) | Boxed(caps) | Finally(_, caps, _) => {
+                out.extend_from_slice(rows(&self.m.by, caps))
+            },
+            Runs::Op(b, _, _) => out.push(b),
+            _ => (),
+        };
+        one(p);
+        for a in rows(&self.m.args, p.args) {
+            let Some((from, to)) = a.code else { continue };
+            for &q in &self.m.points[u] { if from <= q.row && q.row < to { one(q) } }
+        };
+        out
+    }
+
+    // Adds to `out` those that entering `b` may enter of the parameters of unit `u`.
+    fn parameters(&self, cx: &Cx, u: usize, b: By, out: &mut Buf<u32>) with Alloc, Panic {
+        for &d in &self.f.reached(cx, u, b) {
+            let By::Param(i) = d else { continue };
+            if !out.contains(&i) { out.push(i) }
+        }
+    }
+
+    fn is_shared(&self, cx: &Cx, u: usize, i: u32) -> Bool with Panic {
+        cap_at(cx, self.f.caps_of(cx, u), i).is_some_and(|t| {
+            let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+            attrs.iter().any(|x| *x is BoundAttr::Shared)
+        })
+    }
+
+    // Adds what unit `u` gives at `p`, itself or by what it calls, to an op that holds its arguments as
+    // the op's handler moves the task; whether any was new.
+    fn gives(&mut self, cx: &mut Cx, u: usize, p: Point) -> Bool with Alloc, Panic {
+        let found: Buf<(Mover, u32, Cause)> = Buf::new();
+        let args = rows(&self.m.args, p.args);
+        if let Runs::Op(b, op, _) = p.runs {
+            if args.iter().any(|a| a.to is Taken::Task) && crosses(cx, &self.f, u, b, op) {
+                for &d in &self.f.executors(cx, u, b, op) {
+                    let By::Param(i) = d else { continue };
+                    for &(h, _, _, fixed) in &self.lent(cx, u, p) {
+                        if fixed { continue };
+                        found.push((Mover::Param(i), kept(h) ?? continue, Cause::Crosses))
+                    }
+                }
+            };
+            // The clause of a parameter's may move the task whatever the op's kind.
+            if b is By::Param(_) || self.is_edge(cx, u, b, op) {
+                let by: Buf<Mover> = Buf::new();
+                self.by_cap(cx, u, b, &mut by);
+                for &m in &by {
+                    for a in args {
+                        if let Some(g) = a.callback { found.push((m, g, Cause::Given(op))) };
+                        for &(h, _) in rows(&self.m.holds, a.held) {
+                            found.push((m, kept(h) ?? continue, Cause::Given(op)))
+                        }
+                    }
+                }
+            }
+        };
+        for (v, caps, fields) in &self.callees(cx, u, p) {
+            for &(m, q, why) in &self.sums[*v].whys {
+                if !(why is Cause::Given(_) | Cause::Crosses) { continue };
+                let a = args.get(usize::from(q));
+                let of: &[(Hold, Whose)] = if q == FIELDS {
+                    &fields[..]
+                } else {
+                    rows(&self.m.holds, a.map(|a| a.held) ?? continue)
+                };
+                let by = match why {
+                    Cause::Given(op) => self.holders(cx, u, m, op, caps, args),
+                    _ => self.runners(cx, u, m, caps),
+                };
+                for &m in &by {
+                    if let Some(g) = a.and_then(|a| a.callback) { found.push((m, g, why)) };
+                    for &(h, _) in of { found.push((m, kept(h) ?? continue, why)) }
+                }
+            }
+        };
+        let news = false;
+        for &x in &found {
+            if x.0 is Mover::Callback(_) || self.sums[u].whys.contains(&x) { continue };
+            self.sums[u].whys.push(x);
+            news = true
+        };
+        news
+    }
+
+    // The same of a task that it gives one that may run it on another thread.
+    fn runners(&self, cx: &Cx, u: usize, m: Mover, caps: &Buf<By>) -> Buf<Mover> with Alloc, Panic {
+        let out: Buf<Mover> = Buf::new();
+        let Mover::Param(i) = m else {
+            out.push(m);
+            return out
+        };
+        match caps[..].get(usize::from(i)).copied() ?? return out {
+            By::Param(j) => {
+                let t = cap_at(cx, self.f.caps_of(cx, u), j) ?? return out;
+                let ins = cx.types.opt_ins.at(cx.types.bound_of(t.bound).opt_in);
+                if ins.iter().any(|x| *x is BoundOptIn::Cross) { out.push(Mover::Param(j)) }
+            },
+            Installed(h, _, _) => if cx.prog.handler(h).dispatch is Dispatch::Cross {
+                out.push(Mover::Itself)
+            },
+            _ => (),
+        };
+        out
+    }
+
+    // Who moves the task as op `op` holds what a callee that is given `caps` and `args` gives it, where the
+    // callee says that `m` does. An op need not suspend its caller for that.
+    fn holders(
+        &self,
+        cx: &Cx,
+        u: usize,
+        m: Mover,
+        op: Name,
+        caps: &Buf<By>,
+        args: &[Arg],
+    ) -> Buf<Mover> with Alloc, Panic {
+        let Mover::Param(i) = m else { return self.mover(cx, u, m, caps, args) };
+        let out: Buf<Mover> = Buf::new();
+        let b = caps[..].get(usize::from(i)).copied() ?? return out;
+        if let Installed(h, _, _) = b {
+            let v = self.f.clause_of(cx, h, op) ?? return out;
+            let s = &self.sums[v];
+            let holds = s.holds.iter().any(|x| x.1 is Behind(_) | Hold::Callback(_))
+                || s.whys.iter().any(|x| x.2 is Cause::Given(_));
+            if !holds { return out }
+        };
+        self.by_cap(cx, u, b, &mut out);
+        out
+    }
+
+    // Adds that the tokens held at point `p` of unit `u` are as its callback `g` runs; whether any was new.
+    fn clasps(&mut self, cx: &mut Cx, u: usize, p: Point, g: u32) -> Bool with Alloc, Panic {
+        let news = false;
+        for i in 0..p.held.count() {
+            let (h, _) = rows(&self.m.holds, p.held)[i];
+            let Token(By::Param(c)) = h else { continue };
+            let x = (Mover::Callback(g), h);
+            if self.stays(cx, u, By::Param(c)) is Stays::Never || self.sums[u].holds.contains(&x) {
+                continue
+            };
+            self.sums[u].holds.push(x);
+            self.sums[u].whys.push((Mover::Callback(g), c, Cause::Token));
+            news = true
+        };
+        news
+    }
+
+    // What leaves code that point `p` of unit `u` hands to an op of a parameter, itself or through what
+    // it calls.
+    fn cuts(&self, cx: &Cx, u: usize, p: Point) -> Buf<Cut> with Alloc, Panic {
+        let out: Buf<Cut> = Buf::new();
+        if self.f.is_root(cx, u) { return out };
+        let args = rows(&self.m.args, p.args);
+        if let Runs::Op(By::Param(by), op, _) = p.runs {
+            let t = cap_at(cx, self.f.caps_of(cx, u), by) ?? return out;
+            let e = cx.prog.effect(t.effect).name;
+            if e == name::ALLOC || e == name::FREE { return out };
+            let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+            if attrs.iter().any(|x| *x is BoundAttr::Any | BoundAttr::Unpinned) { return out };
+            for &a in args {
+                // A task is not run in the clause (R-Held clause 1).
+                if a.to is Taken::Task { continue };
+                for &is in &self.leaving(u, a) { out.push(Cut { is, by, op }) }
+            }
+        };
+        for (v, caps, _) in &self.callees(cx, u, p) {
+            for &c in &self.sums[*v].cuts {
+                let Some(&By::Param(by)) = caps[..].get(usize::from(c.by)) else { continue };
+                match c.is {
+                    Cuts::Cap(i) => {
+                        let b = caps[..].get(usize::from(i)).copied() ?? continue;
+                        for &b in &self.thrown(cx, u, b) {
+                            let By::Param(j) = b else { continue };
+                            if self.aborts(cx, u, j) { out.push(Cut { is: Cuts::Cap(j), by, ..c }) }
+                        }
+                    },
+                    Cuts::Code(g) => {
+                        let a = args.get(usize::from(g)).copied() ?? continue;
+                        for &is in &self.leaving(u, a) { out.push(Cut { is, by, ..c }) }
+                    },
+                }
+            }
+        };
+        out
+    }
+
+    // Whose aborts may leave the code `a`.
+    fn leaving(&self, u: usize, a: Arg) -> Buf<Cuts> with Alloc, Panic {
+        let out: Buf<Cuts> = Buf::new();
+        if let Some(g) = a.callback { out.push(Cuts::Code(g)) };
+        for &(h, _) in rows(&self.m.holds, a.throws) {
+            if let Aborts(j) = h { out.push(Cuts::Cap(j)) }
+        };
+        let (from, to) = a.code ?? return out;
+        for &q in &self.m.points[u] {
+            if q.row < from || to <= q.row { continue };
+            if let Runs::Callback(g) = q.runs { out.push(Cuts::Code(g)) }
+        };
+        out
+    }
+
+    fn judged(&mut self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic, Report {
+        if p.runs is Runs::Resume { self.resumed(cx, u, p) };
+        // One given less than it asks is told of that where its `with` is (R-Bound).
+        if let Runs::Finally(h, caps, _) = p.runs { if self.lacks(cx, u, h, caps) { return } };
+        let movers = self.movers(cx, u, p);
+        let from = self.roots(cx, u, p).iter().map(|c| c.0).max();
+        // No bound rules out a move that something else makes too (R-Bound clause 9).
+        let fixed = movers.iter().any(|m| self.is_fixed(cx, u, *m));
+        // An owner's token, which goes nowhere for what is behind it, that is told of by itself.
+        let owner: Option<Told> = None;
+        let any = false;
+        let named: Buf<By> = Buf::new();
+        let holds = self.holds(cx, u, p, &movers);
+        // Values first; an owner's token is told of where nothing behind it is.
+        holds.sort_by(|a, b| rank(*a) < rank(*b));
+        let held: Buf<(Option<LocalId>, By)> = Buf::new();
+        for &k in &holds {
+            let Kept { by: m, is: h, .. } = k;
+            if !self.is_fixed(cx, u, m) {
+                let Mover::Param(of) = m else { continue };
+                if fixed { continue };
+                if self.is_held(cx, u, of, h, p.runs is Runs::Resume) {
+                    let n = Need { of, is: What::Is(Nature::Stays) };
+                    self.needs.push((u, n));
+                    let t = self.says(cx, u, p, k);
+                    because(cx, u, n, Rule::Migrate, p.line, &t)
+                };
+                continue
+            };
+            // Held across what it does itself, its caller's to tell, whose own may move no task.
+            if let (Mover::Param(of), Token(By::Param(b))) = (m, h) { if b == of { continue } };
+            let wrong_ = match h {
+                Hold::Stays => true,
+                Token(b) => {
+                    // One whose `with` moves with the frames runs its clauses there.
+                    let moves = if let By::Installed(_, d, _) = b {
+                        if let Some(c) = from { c < d.0 } else { true }
+                    } else {
+                        false
+                    };
+                    let stays = self.stays(cx, u, b);
+                    // Its own token, held across what it does itself, is its caller's to tell (clause 6).
+                    let own = if let By::Param(i) = b { m == Mover::Param(i) } else { false };
+                    if let (Stays::Unless(of), false, false) = (stays, own, moves) {
+                        // Of a handler's state, not its token, `shared` is what is asked (clause 9).
+                        let is = if k.of.state { Nature::Shared } else { Nature::Portable };
+                        let n = Need { of, is: What::Is(is) };
+                        self.needs.push((u, n));
+                        let t = self.says(cx, u, p, k);
+                        because(cx, u, n, Rule::Migrate, p.line, &t)
+                    };
+                    if !(stays is Stays::Always) && !moves {
+                        if let Some((b, at)) = self.captures(cx, u, b) {
+                            let t = if k.how is Route::Beside(_) {
+                                self.says(cx, u, p, k)
+                            } else {
+                                say_move::crosses(cx, &self.f, u, p, &self.under(cx, u, p), b, at)
+                            };
+                            self.tells(cx, u, p.line, t)
+                        }
+                    };
+                    stays is Stays::Always
+                },
+                // One that is a parameter is its caller's to tell, whatever that supplies.
+                Hold::Frame(b) => !(b is By::Param(_)) && self.stays(cx, u, b) is Stays::Always,
+                _ => false,
+            };
+            // What an argument borrows that is held there itself is told of as that.
+            let known = k.how is Route::Arg(_)
+                && holds.iter().any(|x| {
+                    x.how is Route::Own
+                        && x.is is Hold::Stays
+                        && if let Keeper::Local(l) = x.of.by { k.of.at == Some(l) } else { false }
+                });
+            // One thing is told of an instance that one name holds.
+            let by = match (h, k.of.by) {
+                (Token(b), Keeper::Local(l)) => Some((Some(l), b)),
+                (Token(b), Cap(_) | Used(_)) | (_, Cap(b) | Used(b)) => Some((None, b)),
+                _ => None,
+            };
+            if let (true, Some(b)) = (wrong_ && !known, by) {
+                if held.contains(&b) { continue };
+                held.push(b)
+            };
+            if wrong_ && !known {
+                let t = self.says(cx, u, p, k);
+                let own = if let (Keeper::Finally(g), Token(By::Installed(x, _, _))) = (k.of.by, h) {
+                    g == x
+                } else {
+                    h is Hold::Token(By::Token(_, _))
+                };
+                if own {
+                    owner = Some(t);
+                    continue
+                };
+                any = true;
+                if let Token(b) = h {
+                    match k.of.by {
+                        Keeper::Cap(_) => named.push(b),
+                        // Later code that uses one says no more of it.
+                        Keeper::Used(_) | Keeper::None if named.contains(&b) => continue,
+                        _ => (),
+                    }
+                };
+                self.tells(cx, u, self.placed(u, p, k.how), t)
+            }
+        };
+        self.arguments(cx, u, p);
+        self.portables(cx, u, p);
+        self.owns(cx, u, p);
+        self.shares(cx, u, p);
+        self.hands(cx, u, p);
+        if let (Some(t), false) = (owner, any) { self.tells(cx, u, p.line, t) };
+        // A clause and a `finally` run where no caller sees what they hand on.
+        if p.runs is Runs::Op(_, _, _) | Runs::Finally(_, _, _) {
+            for (v, _, fields) in &self.callees(cx, u, p) {
+                let args = rows(&self.m.args, p.args);
+                for &(is, of, how, _) in &self.lends(*v, args, fields) {
+                    if !(is is Hold::Stays) { continue };
+                    let t = self.says(cx, u, p, Kept { by: Mover::Itself, is, of, how });
+                    self.tells(cx, u, self.placed(u, p, how), t)
+                }
+            }
+        };
+        self.leaves(cx, u, p)
+    }
+
+    // Whether one of the `caps` that a `with` of `h` in unit `u` is given stays on its thread, where the
+    // bound of its parameter says that it goes.
+    fn lacks(&self, cx: &mut Cx, u: usize, h: HandlerId, caps: Span<By>) -> Bool with Alloc, Panic {
+        for i in 0..caps.count() {
+            let b = rows(&self.m.by, caps)[i];
+            let t = rows(&cx.prog.caps, cx.prog.handler(h).caps).get(i).and_then(
+                |c| c.ty,
+            ) ?? continue;
+            let asks = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs).iter().any(
+                |x| *x is BoundAttr::Portable,
+            );
+            if asks && self.stays(cx, u, b) is Stays::Always { return true }
+        };
+        false
+    }
+
+    // Where that is told of: what a `with`'s fields hold, and an abort past one whose instance moves
+    // the task, is the `with`'s.
+    fn placed(&self, u: usize, p: Point, how: Route) -> u32 with Alloc, Panic {
+        let h = match (how, p.runs) {
+            (Route::Fields(h) | Route::Nested(h), _) => h,
+            (Route::Carried(Past::Itself), Runs::Finally(h, _, _)) => h,
+            (Route::Carried(by), _) => {
+                say_move::given_to(&self.f, u, p, by).map(|g| g.0) ?? return p.line
+            },
+            _ => return p.line,
+        };
+        for (_, a) in &self.f.placed(u) {
+            if let Did::Install(g, _, _) = a.did { if g == h { return a.line } }
+        };
+        p.line
+    }
+
+    // A `portable` callback may run on a thread the callee moved to: what an op that suspends it takes or
+    // answers crosses with it (clause 11).
+    fn shares(&mut self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic, Report {
+        for i in 0..p.args.count() {
+            let a = rows(&self.m.args, p.args)[i];
+            if !(a.to is Taken::Shares) { continue };
+            for k in 0..a.enters.count() {
+                let b = rows(&self.m.by, a.enters)[k];
+                if self.captures(cx, u, b).is_none() { continue };
+                let t = say_move::shares(cx, &self.f, u, p, origin::number(i));
+                self.tells(cx, u, p.line, t);
+                break
+            }
+        }
+    }
+
+    // A closure holds the token of a capability parameter of its own across what an op of that does: no caller
+    // of the unit sees it, so it is judged here.
+    fn owns(&mut self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic, Report {
+        let Runs::Op(b, op, _) = p.runs else { return };
+        let By::Closure(k) = b else { return };
+        if !self.is_edge(cx, u, b, op) { return };
+        let t = self.f.owned_ty(cx, k) ?? return;
+        let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+        if attrs.iter().any(|x| *x is BoundAttr::Any | BoundAttr::Portable | BoundAttr::Shared) {
+            return
+        };
+        for i in 0..p.held.count() {
+            let (is, of) = rows(&self.m.holds, p.held)[i];
+            if is != Hold::Token(b) { continue };
+            let t = self.says(cx, u, p, Kept { by: Mover::Itself, is, of, how: Route::Own });
+            return self.tells(cx, u, p.line, t)
+        }
+    }
+
+    // A capability whose token is to go to another thread takes there what its handler's fields borrow.
+    fn portables(&self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic, Report {
+        let Runs::Fn(g, _) = p.runs else { return };
+        let told: Buf<u32> = Buf::new();
+        for &(i, w) in rows(&self.m.lent, p.lent) {
+            let t = cap_at(cx, cx.prog.fun(g).caps, i) ?? continue;
+            let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+            if !attrs.iter().any(|x| *x is BoundAttr::Portable) || told.contains(&i) { continue };
+            told.push(i);
+            tells(Rule::Bound, p.line, || say_move::borrows(cx, &self.f, u, p, i, w))
+        }
+    }
+
+    // The clause of a parameter's op may hold what stays on its thread while it runs a closure it is
+    // handed, unless its bound says `unpinned`: a parameter by which the closure moves the task is to
+    // move it nowhere, and where it does whatever its bound, `unpinned` is asked (clause 8).
+    fn hands(&mut self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic {
+        let Runs::Op(By::Param(of), _, _) = p.runs else { return };
+        if self.f.is_root(cx, u) { return };
+        let t = cap_at(cx, self.f.caps_of(cx, u), of) ?? return;
+        let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+        if attrs.iter().any(|x| *x is BoundAttr::Unpinned) { return };
+        for i in 0..p.args.count() {
+            let a = rows(&self.m.args, p.args)[i];
+            // A task is not run in the clause (R-Held clause 1).
+            if !(a.to is Taken::Runs) { continue };
+            let (from, to) = a.code ?? continue;
+            for k in 0..self.m.points[u].len() {
+                let q = self.m.points[u][k];
+                if q.row < from || to <= q.row { continue };
+                for &m in &self.movers(cx, u, q) {
+                    // What a `with` in the closure moves is none of the clause's frame.
+                    if m is Mover::Itself && !q.around { continue };
+                    let n = match m {
+                        Mover::Param(j) if !self.is_fixed(cx, u, m) => {
+                            Need { of: j, is: What::Is(Nature::Stays) }
+                        },
+                        Mover::Callback(_) => continue,
+                        _ => Need { of, is: What::Is(Nature::Unpinned) },
+                    };
+                    self.needs.push((u, n));
+                    let how = Route::Beside(origin::number(i));
+                    let t = self.says(cx, u, p, Kept { how, ..Kept::plain(m, Hold::Stays) });
+                    because(cx, u, n, Rule::Migrate, p.line, &t)
+                }
+            }
+        }
+    }
+
+    // Whether `h`, held where parameter `of` of `u` moves the task, may not go with it as far as the
+    // unit knows. Its own token, held across what it does itself, is its caller's to tell, but where a body
+    // that a clause `resumes` does it.
+    fn is_held(&self, cx: &mut Cx, u: usize, of: u32, h: Hold, resumes: Bool) -> Bool with
+        Alloc,
+        Panic,
+    {
+        match h {
+            Hold::Stays => true,
+            Hold::Callback(g) => !is_portable(cx, &self.f, u, g),
+            Token(b) => (resumes || b != By::Param(of)) && !(self.stays(cx, u, b) is Stays::Never),
+            Hold::Frame(b) => !(b is By::Param(_)) && !(self.stays(cx, u, b) is Stays::Never),
+            _ => false,
+        }
+    }
+
+    // The clause of a parameter's op that does not suspend its caller may move the task all the same,
+    // while it holds what it is handed, here or by a callee.
+    fn arguments(&mut self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic, Report {
+        let given: Buf<(Mover, u32)> = Buf::new();
+        let edge = false;
+        match p.runs {
+            Runs::Op(By::Param(of), op, _) => {
+                edge = self.is_edge(cx, u, By::Param(of), op);
+                let m = self.parameter(cx, u, of) ?? return;
+                for i in 0..p.args.len { given.push((m, i)) }
+            },
+            Runs::Fn(_, _) => for (v, caps, _) in &self.callees(cx, u, p) {
+                for &(m, q, why) in &self.sums[*v].whys {
+                    let Cause::Given(op) = why else { continue };
+                    for &m in &self.holders(cx, u, m, op, caps, rows(&self.m.args, p.args)) {
+                        if !(m is Mover::Callback(_)) { given.push((m, q)) }
+                    }
+                }
+            },
+            _ => return,
+        };
+        for &(m, i) in &given {
+            let a = rows(&self.m.args, p.args).get(usize::from(i)).copied() ?? continue;
+            let fixed = self.is_fixed(cx, u, m);
+            // What suspends its caller moves what the unit holds there; one that does whatever its bound is
+            // tells of no callback among that. A `portable` closure is judged as that.
+            if edge && !fixed || fixed && a.to is Taken::Shares { continue };
+            if !edge && self.tokens(cx, u, p, m, i, a) { return };
+            for j in 0..a.held.count() {
+                let (is, w) = rows(&self.m.holds, a.held)[j];
+                if edge && !(is is Hold::Callback(_)) { continue };
+                let of = if let Mover::Param(of) = m { of } else { FIELDS };
+                let stays = if let (Token(b), true) = (is, fixed) {
+                    b != By::Param(of) && self.stays(cx, u, b) is Stays::Always
+                } else {
+                    self.is_held(cx, u, of, is, false)
+                };
+                if !stays { continue };
+                // What a callback of the unit's own holds its caller tells.
+                if is is Hold::Callback(_) && a.callback.is_some() { continue };
+                // The value itself, which comes first and is of no local, goes to the clause; only what it
+                // may borrow stays, which is held beside it where the unit has it and its caller's to tell
+                // where not.
+                let own = j == 0 && is is Hold::Stays && w.at.is_none();
+                let lent = cx.ty(w.ty) is Ty::Borrow(_, _) | Ty::Param(_);
+                if own && (lent || !cx.borrows(w.ty)) { continue };
+                let t = self.says(cx, u, p, Kept { by: m, is, of: w, how: Route::Arg(i) });
+                if fixed {
+                    self.tells(cx, u, p.line, t)
+                } else {
+                    let n = Need { of, is: What::Is(Nature::Stays) };
+                    self.needs.push((u, n));
+                    because(cx, u, n, Rule::Migrate, p.line, &t)
+                };
+                return
+            }
+        }
+    }
+
+    // The same of the tokens that closure `a`, argument `i` at `p`, captures, as `m` moves the task;
+    // whether one stays on its thread.
+    fn tokens(&mut self, cx: &mut Cx, u: usize, p: Point, m: Mover, i: u32, a: Arg) -> Bool with
+        Alloc,
+        Panic,
+        Report,
+    {
+        let fixed = self.is_fixed(cx, u, m);
+        let any = false;
+        for k in 0..a.enters.count() {
+            let b = rows(&self.m.by, a.enters)[k];
+            if rows(&self.m.by, a.enters)[..k].iter().any(|x| is_one(*x, b)) { continue };
+            // Its own is its caller's to tell.
+            if let (Mover::Param(of), By::Param(j)) = (m, b) { if of == j { continue } };
+            let stays = self.stays(cx, u, b);
+            if stays is Stays::Never { continue };
+            let t = self.says(cx, u, p, Kept {
+                how: Route::Arg(i),
+                ..Kept::plain(m, Hold::Token(b))
+            });
+            any = true;
+            let n = match (m, stays) {
+                (Mover::Param(of), _) if !fixed => Need { of, is: What::Is(Nature::Stays) },
+                (_, Stays::Unless(of)) => Need { of, is: What::Is(Nature::Portable) },
+                _ => {
+                    self.tells(cx, u, p.line, t);
+                    return true
+                },
+            };
+            self.needs.push((u, n));
+            because(cx, u, n, Rule::Migrate, p.line, &t);
+            if !fixed { return true }
+        };
+        any
+    }
+
+    fn says(&self, cx: &mut Cx, u: usize, p: Point, k: Kept) -> Told with Alloc, Panic {
+        let by = self.under(cx, u, p);
+        let t = say_move::held(cx, &self.f, u, p, &by, k.is, k.of, k.how);
+        let t = self.narrowed(cx, u, &by, t);
+        let Route::Beside(g) = k.how else { return t };
+        for (v, _, _) in &self.callees(cx, u, p) {
+            if !(p.runs is Runs::Fn(_, _)) { break };
+            if let Some((at, s)) = self.runs_beside(cx, *v, g) { return t.note(at, &s) };
+            for &(m, h) in &self.sums[*v].holds {
+                let (true, Hold::Callback(i)) = (m == Mover::Callback(g), h) else { continue };
+                return t.note(p.line, &say_move::clasps(cx, &self.f, u, p, i, g))
+            }
+        };
+        t
+    }
+
+    // Where unit `v` runs its callback `g` past what may not go, and what that is.
+    fn runs_beside(&self, cx: &mut Cx, v: usize, g: u32) -> Option<(u32, String)> with
+        Alloc,
+        Panic,
+    {
+        // Of one whose body is not here its entry alone tells.
+        if self.f.units.len() <= v { return None };
+        for i in 0..self.m.points[v].len() {
+            let p = self.m.points[v][i];
+            if !(p.runs is Runs::Callback(_)) { continue };
+            let movers = self.movers(cx, v, p);
+            if !movers.contains(&Mover::Callback(g)) { continue };
+            let holds = self.holds(cx, v, p, &movers);
+            // What later code uses is a better reason than what it only may.
+            let after = |k: Kept| -> (Bool, u8) { (k.of.by is Keeper::Cap(_), rank(k)) };
+            holds.sort_by(|a, b| after(*a) < after(*b));
+            for &k in &holds {
+                let stays = match k.is {
+                    Hold::Stays => true,
+                    Token(b) | Hold::Frame(b) => !(self.stays(cx, v, b) is Stays::Never),
+                    _ => false,
+                };
+                if !stays { continue };
+                let by = self.under(cx, v, p);
+                let t = say_move::held(cx, &self.f, v, p, &by, k.is, k.of, k.how);
+                return Some((p.line, String::from_fmt(f"{t.text}")))
+            }
+        };
+        None
+    }
+
+    // `t`, of a move by `by`, with the bound that would exclude it.
+    fn narrowed(&self, cx: &Cx, u: usize, by: &Under, t: Told) -> Told with Alloc, Panic {
+        match say_move::narrows(cx, &self.f, u, &by.admits) {
+            Some(n) => t.cure(Cure::Narrows(n)),
+            None => t,
+        }
+    }
+
+    fn tells(&mut self, cx: &mut Cx, u: usize, line: u32, t: Told) with Alloc, Panic, Report {
+        let words = cx.names.of(t.text.as_bytes());
+        if !self.told.insert((u, line, words)) { return };
+        let t = Some(t);
+        tells(Rule::Migrate, line, || t.take() ?? told(""))
+    }
+
+    // What suspends the task at `p`, by which capability of the unit.
+    fn under(&self, cx: &Cx, u: usize, p: Point) -> Under with Alloc, Panic {
+        let out = Under { strict: Buf::new(), others: Buf::new(), admits: Buf::new() };
+        let handler = self.f.units[u].is is Unit_::Clause(_, _) | Unit_::Finally(_);
+        for &b in &self.all_used(cx, u, p) {
+            let by: Buf<Mover> = Buf::new();
+            self.by_cap(cx, u, b, &mut by);
+            for &m in &by {
+                match m {
+                    // A handler's are its `with`'s, whose bound it does not name.
+                    Mover::Param(_) if handler => {
+                        if !out.strict.contains(&b) { out.strict.push(b) }
+                    },
+                    Mover::Param(i) => {
+                        let says = self.is_fixed(cx, u, m);
+                        if !out.admits.contains(&(i, says)) { out.admits.push((i, says)) }
+                    },
+                    Itself => {
+                        let strict = if let By::Installed(h, _, _) = b {
+                            cx.prog.handler(h).policy is Policy::Strict
+                        } else {
+                            false
+                        };
+                        let to = if strict { &mut out.strict } else { &mut out.others };
+                        if !to.contains(&b) { to.push(b) }
+                    },
+                    Mover::Callback(_) => (),
+                }
+            }
+        };
+        out
+    }
+
+    // The capabilities by which the task may suspend at `p`.
+    fn used(&self, cx: &Cx, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
+        let used: Buf<By> = Buf::new();
+        match p.runs {
+            Runs::Fn(_, caps) | Boxed(caps) | Finally(_, caps, _) => {
+                for &b in rows(&self.m.by, caps) { if self.f.waits(cx, u, b) { used.push(b) } }
+            },
+            Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { used.push(b) },
+            _ => (),
+        };
+        used
+    }
+
+    // The same, with those by which the closures it is handed do.
+    fn all_used(&self, cx: &Cx, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
+        let used = self.used(cx, u, p);
+        for a in rows(&self.m.args, p.args) {
+            let Some((from, to)) = a.code else { continue };
+            if !(a.to is check::moves::Taken::Runs) { continue };
+            for &q in &self.m.points[u] {
+                if from <= q.row && q.row < to { used.extend_from_slice(&self.used(cx, u, q)) }
+            }
+        };
+        used
+    }
+
+    // The first of `p`'s arguments whose value may not go to another thread.
+    fn stayed(&self, p: Point) -> Option<Whose> with Panic {
+        for a in rows(&self.m.args, p.args) {
+            for &(h, w) in rows(&self.m.holds, a.held) { if h is Hold::Stays { return Some(w) } }
+        };
+        None
+    }
+
+    // What point `p` of unit `u` hands to other threads; whether whatever its bounds say, last.
+    fn lent(&self, cx: &Cx, u: usize, p: Point) -> Buf<(Hold, Whose, Route, Bool)> with
+        Alloc,
+        Panic,
+    {
+        let args = rows(&self.m.args, p.args);
+        let out: Buf<(Hold, Whose, Route, Bool)> = Buf::new();
+        let (crosses, open) = if let Runs::Op(b, op, _) = p.runs {
+            let by = self.f.executors(cx, u, b, op);
+            (crosses(cx, &self.f, u, b, op), by.iter().all(|b| *b is By::Param(_)))
+        } else {
+            (false, false)
+        };
+        for a in args {
+            // Several threads may run a `portable` one, whoever is handed it.
+            let goes = a.to is Taken::Shares || a.to is Taken::Task && crosses;
+            if !goes { continue };
+            let fixed = a.to is Taken::Shares || !open;
+            for &(h, w) in rows(&self.m.holds, a.stored) { out.push((h, w, Route::Own, fixed)) };
+            // And the callbacks it calls, which its type does not say it holds.
+            if a.code.is_none() { continue };
+            for &is in &self.leaving(u, *a) {
+                let Cuts::Code(g) = is else { continue };
+                out.push((Hold::Callback(g), Whose::blank(Keeper::None), Route::Own, fixed))
+            }
+        };
+        for (v, _, fields) in &self.callees(cx, u, p) {
+            out.extend_from_slice(&self.lends(*v, args, fields))
+        };
+        out
+    }
+
+    // What unit `v` hands to other threads of what it is given.
+    fn lends(&self, v: usize, args: &[Arg], fields: &Buf<(Hold, Whose)>) -> Buf<(
+        Hold,
+        Whose,
+        Route,
+        Bool,
+    )> with Alloc, Panic {
+        let out: Buf<(Hold, Whose, Route, Bool)> = Buf::new();
+        for &(h, fixed) in &self.sums[v].lends {
+            match h {
+                Behind(i) | Hold::Callback(i) => if let Some(a) = args.get(usize::from(i)) {
+                    for &(h, w) in rows(&self.m.holds, a.held) {
+                        out.push((h, w, Route::Arg(i), fixed))
+                    }
+                },
+                Fields => {
+                    let how = match self.f.units[v].is {
+                        Clause(h, _) | Finally(h) => Route::Fields(h),
+                        _ => Route::Own,
+                    };
+                    for &(h, w) in fields { out.push((h, w, how, fixed)) }
+                },
+                _ => (),
+            }
+        };
+        out
+    }
+
+    // What a `strict` handler's `resume` hands in goes to wherever the continuation runs (clause 4).
+    fn resumed(&mut self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic, Report {
+        let (Unit_::Clause(h, _) | Unit_::Finally(h)) = self.f.units[u].is else { return };
+        if !(cx.prog.handler(h).policy is Policy::Strict) { return };
+        let w = self.stayed(p) ?? return;
+        let t = say_move::between(cx, "the `resume` value", None, w);
+        let at = rows(&self.m.args, p.args).first().map(|a| a.at) ?? p.line;
+        self.tells(cx, u, at, t)
+    }
+
+    // What a `raise` op hands its clause past a `strict` handler's `with`, whose body was suspended
+    // (clause 4).
+    fn leaves(&mut self, cx: &mut Cx, u: usize, p: Point) with Alloc, Panic, Report {
+        let Runs::Op(b, op, _) = p.runs else { return };
+        if !(self.f.kind_of(cx, self.f.caps_of(cx, u), b, op) is Some(Kind::Raise)) { return };
+        let v = self.stayed(p) ?? return;
+        for &w in &Buf::from_slice(rows(&self.m.by, p.withs)) {
+            let By::Installed(h, c, _) = w else { continue };
+            let outside = if let By::Installed(_, d, _) = b { d.0 < c.0 } else { true };
+            if !outside || !(cx.prog.handler(h).policy is Policy::Strict) { continue };
+            if self.suspends(cx, u, c, p.row) {
+                let t = say_move::between(cx, "the value the abort carries", Some(h), v);
+                return self.tells(cx, u, p.line, t)
+            }
+        }
+    }
+
+    // What a `with` of a `strict` handler, whose body may be suspended, answers (clause 4).
+    fn answers(&mut self, cx: &mut Cx, u: usize) with Alloc, Panic, Report {
+        for &(at, a) in &self.f.placed(u) {
+            let Did::Install(h, c, _) = a.did else { continue };
+            if !(cx.prog.handler(h).policy is Policy::Strict) { continue };
+            let t = cx.row.answer_of(at) ?? continue;
+            if is_answer(cx, t) || cx.types.has_error(t) || cx.portable(t) { continue };
+            if self.suspends(cx, u, c, ALL) {
+                let w = Whose { ty: t, ..Whose::blank(Keeper::None) };
+                let t = say_move::between(cx, "the `with`'s value", Some(h), w);
+                self.tells(cx, u, cx.row.body_of(at), t)
+            }
+        }
+    }
+
+    // Notes the `with`s of unit `u` whose bodies are resumed by what holds something of its thread's.
+    fn moves(&mut self, cx: &mut Cx, u: usize) with Alloc, Panic {
+        for &(at, a) in &self.f.placed(u) {
+            let Did::Install(h, c, _) = a.did else { continue };
+            if cx.prog.handler(h).policy is Policy::Strict { continue };
+            let (moves, cleans) = (false, false);
+            for &p in &self.m.points[u] {
+                let there = rows(&self.m.by, p.withs).iter().any(
+                    |w| is_one(*w, By::Installed(h, c, false)),
+                );
+                if !there || !self.roots(cx, u, p).iter().any(|d| d.0 < c.0) { continue };
+                moves = true;
+                cleans |= p.cleans
+            };
+            let why = self.pinned(cx, h, cleans);
+            if !why.is_empty() { cx.moved.push(Moved { at, moves, why }) }
+        }
+    }
+
+    // What the clauses and the `finally` of `h` hold that stays on its thread where they resume and, if
+    // `cleans`, cancel.
+    fn pinned(&self, cx: &mut Cx, h: HandlerId, cleans: Bool) -> Buf<(u32, String)> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<(u32, String)> = Buf::new();
+        let s = self.f.units_of(h);
+        for v in usize::from(s.at)..usize::from(s.at + s.len) {
+            for &(p, is, of) in &self.stuck(cx, v, cleans) {
+                let t = self.says(cx, v, p, Kept { is, of, ..Kept::plain(Mover::Itself, is) });
+                out.push((p.line, say_bound::pins(cx, h, self.f.units[v].is, &t)))
+            }
+        };
+        out
+    }
+
+    // What unit `v`, of a handler, holds that stays on its thread where it resumes a body and, if `cleans`,
+    // cancels one.
+    fn stuck(&self, cx: &mut Cx, v: usize, cleans: Bool) -> Buf<(Point, Hold, Whose)> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<(Point, Hold, Whose)> = Buf::new();
+        for i in 0..self.m.points[v].len() {
+            let p = self.m.points[v][i];
+            if !(p.runs is Runs::Resume || cleans && p.runs is Runs::Cancel) { continue };
+            for &(is, of) in &Buf::from_slice(rows(&self.m.holds, p.held)) {
+                let stays = match is {
+                    Hold::Stays => true,
+                    // Its clauses are judged once, whatever a `with` gives it.
+                    Token(b) => !(self.stays(cx, v, b) is Stays::Never),
+                    _ => false,
+                };
+                if stays { out.push((p, is, of)) }
+            }
+        };
+        out
+    }
+
+    // Whether a point of unit `u` before row `at` may be suspended by `c`.
+    fn suspends(&self, cx: &Cx, u: usize, c: CapId, at: usize) -> Bool with Alloc, Panic {
+        for &p in &self.m.points[u] {
+            if p.row < at && self.roots(cx, u, p).contains(&c) { return true }
+        };
+        false
+    }
+
+    // The `strict` handlers that the unit installs which may move the frames at `p`.
+    fn roots(&self, cx: &Cx, u: usize, p: Point) -> Buf<CapId> with Alloc, Panic {
+        let used = self.used(cx, u, p);
+        let out: Buf<CapId> = Buf::new();
+        for &b in &used {
+            for &d in &self.f.reached(cx, u, b) {
+                let By::Installed(h, c, _) = d else { continue };
+                if cx.prog.handler(h).policy is Policy::Strict { out.push(c) }
+            }
+        };
+        for a in rows(&self.m.args, p.args) {
+            let Some((from, to)) = a.code else { continue };
+            for &q in &self.m.points[u] {
+                if from <= q.row && q.row < to { out.extend_from_slice(&self.roots(cx, u, q)) }
+            }
+        };
+        out
+    }
+
+    // Whether an op of `b`, or of those its clauses are given, that suspends its caller takes or
+    // answers what stays on its thread (clause 11), by which and what: its clause runs where its
+    // `with` does.
+    fn captures(&self, cx: &mut Cx, u: usize, b: By) -> Option<(
+        By,
+        (Name, Option<Name>, TyId),
+    )> with Alloc, Panic {
+        for &b in &self.f.reached(cx, u, b) {
+            let e = self.f.effect_of(cx, u, b) ?? continue;
+            let ops: Buf<Op> = Buf::new();
+            for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+                ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
+            };
+            for o in &ops {
+                let k = self.f.kind_of(cx, self.f.caps_of(cx, u), b, o.name) ?? o.kind;
+                if !(k is Kind::Linear | Kind::Once) { continue };
+                for i in 0..o.params.count() {
+                    let p = rows(&cx.prog.params, o.params)[i];
+                    if pins(cx, p.ty) { return Some((b, (o.name, Some(p.name), p.ty))) }
+                };
+                if pins(cx, o.ret) { return Some((b, (o.name, None, o.ret))) }
+            }
+        };
+        None
+    }
+
+    // Whether a `with` around `p` holds, as it resumes its body, what stays on its thread.
+    fn is_pinned(&self, cx: &mut Cx, p: Point) -> Bool with Alloc, Panic {
+        for &w in rows(&self.m.by, p.withs) {
+            let By::Installed(h, _, _) = w else { continue };
+            let s = self.f.units_of(h);
+            for v in usize::from(s.at)..usize::from(s.at + s.len) {
+                for &q in &self.m.points[v] {
+                    if !(q.runs is Runs::Resume) { continue };
+                    for &(x, _) in rows(&self.m.holds, q.held) {
+                        let stays = match x {
+                            Hold::Stays => true,
+                            Token(b) => self.stays(cx, v, b) is Stays::Always,
+                            _ => false,
+                        };
+                        if stays { return true }
+                    }
+                }
+            }
+        };
+        false
+    }
+
+    // Whether `m` moves the frames whatever the unit's bounds are narrowed to.
+    fn is_fixed(&self, cx: &Cx, u: usize, m: Mover) -> Bool with Panic {
+        match m {
+            Itself => true,
+            Mover::Param(i) => {
+                let t = cap_at(cx, self.f.caps_of(cx, u), i) ?? return false;
+                let ins = cx.types.opt_ins.at(cx.types.bound_of(t.bound).opt_in);
+                ins.iter().any(|x| *x is BoundOptIn::Migrates)
+            },
+            Mover::Callback(_) => false,
+        }
+    }
+
+    fn stays(&self, cx: &mut Cx, u: usize, b: By) -> Stays with Alloc, Panic {
+        portable::token(cx, &self.f, u, b)
+    }
+
+    // What is held at `p` as each of `movers` moves the task: the unit's own state, and what its
+    // callee says that it holds of what it is given.
+    fn holds(&self, cx: &mut Cx, u: usize, p: Point, movers: &Buf<Mover>) -> Buf<Kept> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<Kept> = Buf::new();
+        for &by in movers {
+            for &(is, of) in rows(&self.m.holds, p.held) {
+                out.push(Kept { by, is, of, how: Route::Own })
+            };
+            for &(is, of) in rows(&self.m.holds, p.carried) {
+                out.push(Kept { by, is, of, how: Route::Carried(Past::Itself) })
+            }
+        };
+        for &by in movers {
+            for &n in rows(&self.m.nests, p.nests) {
+                // An owner's goes with it.
+                if n.from is By::Token(_, _) | By::Frees(_) { continue };
+                // What a `with` inside it moves is above that frame.
+                let moves = !(by is Mover::Itself)
+                    || self.roots(cx, u, p).iter().any(|c| c.0 < n.cap.0);
+                if !moves { continue };
+                out.push(Kept { how: Route::Nested(n.of), ..Kept::plain(by, Hold::Frame(n.from)) })
+            }
+        };
+        if let Runs::Fn(g, caps) = p.runs {
+            let caps = rows(&self.m.by, caps);
+            if let Some(k) = frames::taken_from(cx, &self.f, u, g, caps) {
+                let b = caps.get(k).copied() ?? By::Other;
+                for &by in movers {
+                    if b is By::Token(_, _) | By::Frees(_) { break };
+                    let how = Route::Frame(origin::number(k));
+                    out.push(Kept { how, ..Kept::plain(by, Hold::Frame(b)) })
+                }
+            }
+        };
+        let args = rows(&self.m.args, p.args);
+        // The closure may hold what it is handed across a move of its own.
+        if let Runs::Callback(g) = p.runs {
+            for a in args {
+                for &(is, of) in rows(&self.m.holds, a.held) {
+                    out.push(Kept { by: Mover::Callback(g), is, of, how: Route::Own })
+                }
+            }
+        };
+        for (v, caps, fields) in &self.callees(cx, u, p) {
+            for &(m, h) in &self.sums[*v].holds {
+                let beside = if let Mover::Callback(g) = m { Route::Beside(g) } else { Route::Own };
+                let had = out.len();
+                for &by in &self.mover(cx, u, m, caps, args) {
+                    match h {
+                        Behind(i) | Hold::Callback(i) => if let Some(a) = args.get(usize::from(i)) {
+                            for &(is, of) in rows(&self.m.holds, a.held), k in 0.. {
+                                // A borrow holds what it is of, whatever its own type.
+                                let own = k == 0 && is is Hold::Stays && of.at.is_none();
+                                if own && cx.ty(of.ty) is Ty::Borrow(_, _) { continue };
+                                out.push(Kept { by, is, of, how: Route::Arg(i) })
+                            }
+                        },
+                        Fields => for &(is, of) in fields {
+                            let how = match self.f.units[*v].is {
+                                Clause(h, _) | Finally(h) => Route::Fields(h),
+                                _ => Route::Own,
+                            };
+                            out.push(Kept { by, is, of, how })
+                        },
+                        Token(By::Param(i)) => if let Some(&b) = caps[..].get(usize::from(i)) {
+                            let how = if m is Mover::Callback(_) {
+                                beside
+                            } else {
+                                Route::Given(i)
+                            };
+                            out.push(Kept { how, ..Kept::plain(by, Hold::Token(b)) })
+                        },
+                        Hold::Frame(By::Param(i)) => if let Some(&b) = caps[..].get(
+                            usize::from(i),
+                        ) {
+                            if b is By::Token(_, _) | By::Frees(_) { continue };
+                            let how = Route::Runs(i);
+                            out.push(Kept { how, ..Kept::plain(by, Hold::Frame(b)) })
+                        },
+                        Token(_) | State(_) | Hold::Stays | Hold::Frame(_) => {
+                            out.push(Kept { how: beside, ..Kept::plain(by, Hold::Stays) })
+                        },
+                        Answer => (),
+                        Aborts(i) => {
+                            let b = caps[..].get(usize::from(i)).copied() ?? continue;
+                            for &b in &self.thrown(cx, u, b) {
+                                match b {
+                                    By::Param(j) => if self.aborts(cx, u, j) {
+                                        out.push(Kept::plain(by, Hold::Aborts(j)))
+                                    },
+                                    Installed(_, c, _) => {
+                                        let t = answers_pinned(cx, &self.f, u, c) ?? continue;
+                                        let k = Kept::plain(by, Hold::Stays);
+                                        let how = Route::Carried(Past::Through(i));
+                                        out.push(Kept { of: Whose { ty: t, ..k.of }, how, ..k })
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        },
+                        Throws(g) => if let Some(a) = args.get(usize::from(g)) {
+                            for &(is, of) in rows(&self.m.holds, a.throws) {
+                                out.push(Kept { by, is, of, how: Route::Carried(Past::OutOf(g)) })
+                            };
+                            if let Some(p) = a.callback {
+                                out.push(Kept::plain(by, Hold::Throws(p)))
+                            }
+                        },
+                    }
+                };
+                if beside is Route::Beside(_) { for k in &mut out[had..] { k.how = beside } }
+            }
+        };
+        out
+    }
+
+    // Whether an op of capability parameter `j` of unit `u` may abort with what its `with` answers, as
+    // the unit's bound has its kinds.
+    fn aborts(&self, cx: &Cx, u: usize, j: u32) -> Bool with Panic {
+        let caps = self.f.caps_of(cx, u);
+        let t = cap_at(cx, caps, j) ?? return false;
+        for &e in rows(&cx.prog.effect_ids, cx.prog.effect(t.effect).includes) {
+            for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+                if self.f.kind_of(cx, caps, By::Param(j), o.name) is Some(Kind::Fallible) {
+                    return true
+                }
+            }
+        };
+        false
+    }
+
+    // What an abort through `b` may leave for: its own `with`, and those that a clause of it which aborts in
+    // its turn does.
+    fn thrown(&self, cx: &Cx, u: usize, b: By) -> Buf<By> with Alloc, Panic {
+        let out: Buf<By> = Buf::from_slice(&[b]);
+        let k = 0usize;
+        while k < out.len() {
+            let b = out[k];
+            k += 1;
+            let By::Installed(h, c, _) = b else { continue };
+            let given = check::row::supplies_of(cx, self.f.given_to(u, c));
+            let s = self.f.units_of(h);
+            for v in usize::from(s.at)..usize::from(s.at + s.len) {
+                let Unit_::Clause(_, n) = self.f.units[v].is else { continue };
+                let n = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(n)].kind;
+                if !(n is Kind::Fallible | Kind::Raise) { continue };
+                for &r in self.f.reach_of(v) {
+                    let of = r.of ?? continue;
+                    let kind = self.f.kind_of(cx, cx.prog.handler(h).caps, By::Param(of), r.op);
+                    if !(kind is Some(Kind::Fallible)) { continue };
+                    let b = given.get(usize::from(of)).copied() ?? continue;
+                    if !out.contains(&b) { out.push(b) }
+                }
+            }
+        };
+        out
+    }
+
+    // The units that run at `p`, what each is given, and what its state holds. A function whose body is
+    // not here has the place of its entry past those of the units.
+    fn callees(&self, cx: &Cx, u: usize, p: Point) -> Buf<(usize, Buf<By>, Buf<(Hold, Whose)>)> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<(usize, Buf<By>, Buf<(Hold, Whose)>)> = Buf::new();
+        match p.runs {
+            Runs::Fn(g, caps) => {
+                let entry = cx.prog.fun(g).entry.map(|e| self.f.units.len() + usize::from(e));
+                if let Some(v) = self.f.unit_of(g).or(entry) {
+                    out.push((v, Buf::from_slice(rows(&self.m.by, caps)), Buf::new()))
+                }
+            },
+            Runs::Op(By::Installed(h, c, _), op, of) => if let Some(v) = self.f.clause_of(
+                cx,
+                h,
+                op,
+            ) {
+                let caps = check::row::supplies_of(cx, self.f.given_to(u, c));
+                out.push((v, Buf::from_slice(caps), Buf::from_slice(rows(&self.m.holds, of))))
+            },
+            Glue(a) => for (v, caps) in &self.f.supplied(cx, self.f.act(a)) {
+                out.push((*v, Buf::from_slice(caps), Buf::new()))
+            },
+            Finally(h, caps, of) => if let Some(v) = self.f.finally_of(h) {
+                let caps = Buf::from_slice(rows(&self.m.by, caps));
+                out.push((v, caps, Buf::from_slice(rows(&self.m.holds, of))))
+            },
+            _ => (),
+        };
+        out
+    }
+
+    // What may move the task while `p` runs.
+    fn movers(&self, cx: &Cx, u: usize, p: Point) -> Buf<Mover> with Alloc, Panic {
+        let out: Buf<Mover> = Buf::new();
+        match p.runs {
+            Runs::Callback(g) => out.push(Mover::Callback(g)),
+            Boxed(caps) => for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) },
+            Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) },
+            // Glue out of view may do what the capabilities that end the value there may.
+            Glue(_) => for &b in rows(&self.m.by, p.views) {
+                let By::Param(i) = b else { continue };
+                if self.is_fixed(cx, u, Mover::Param(i)) { add(&mut out, Mover::Param(i)) }
+            },
+            // The body of a `strict` handler moves the task where it performs on it rerun.
+            Resume => if let Unit_::Clause(h, _) = self.f.units[u].is {
+                if cx.prog.handler(h).policy is Policy::Strict {
+                    for &m in &self.clauses(cx, h) { if !(m is Mover::Itself) { add(&mut out, m) } }
+                }
+            },
+            Runs::Fn(_, _) | Finally(_, _, _) | Cancel => (),
+        };
+        let args = rows(&self.m.args, p.args);
+        for (v, caps, _) in &self.callees(cx, u, p) {
+            // An `extern` is given what its declaration says.
+            if p.runs is Runs::Fn(_, _) { for &b in caps { self.through(cx, u, b, &mut out) } };
+            for &m in &self.sums[*v].movers {
+                for &m in &self.mover(cx, u, m, caps, args) { add(&mut out, m) }
+            }
+        };
+        out
+    }
+
+    // What mover `m` of a callee given `caps` and `args` is to unit `u`.
+    fn mover(&self, cx: &Cx, u: usize, m: Mover, caps: &Buf<By>, args: &[Arg]) -> Buf<Mover> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<Mover> = Buf::new();
+        match m {
+            Itself => out.push(m),
+            Mover::Param(i) => if let Some(&b) = caps[..].get(usize::from(i)) {
+                self.through(cx, u, b, &mut out)
+            },
+            Mover::Callback(g) => if let Some(a) = args.get(usize::from(g)) {
+                if let Some(p) = a.callback { add(&mut out, Mover::Callback(p)) };
+                if let Some((from, to)) = a.code {
+                    for &p in &self.m.points[u] {
+                        if p.row < from || to <= p.row { continue };
+                        for &m in &self.movers(cx, u, p) {
+                            // A `with` in the closure moves none of the frames around it.
+                            if !(m is Mover::Itself) || p.around { add(&mut out, m) }
+                        }
+                    }
+                }
+            },
+        };
+        out
+    }
+
+    fn is_edge(&self, cx: &Cx, u: usize, b: By, op: Name) -> Bool with Panic {
+        let own = if let (By::Own, Unit_::Finally(h)) = (b, self.f.units[u].is) {
+            self.f.clause_kind(cx, h, op)
+        } else {
+            self.f.kind_of(cx, self.f.caps_of(cx, u), b, op)
+        };
+        own is Some(Kind::Linear | Kind::Once)
+    }
+
+    // The moves of `b` where any of its ops may be performed (R-Call).
+    fn through(&self, cx: &Cx, u: usize, b: By, out: &mut Buf<Mover>) with Alloc, Panic {
+        if self.f.waits(cx, u, b) { self.by_cap(cx, u, b, out) }
+    }
+
+    // What moves a task that `b` suspended.
+    fn by_cap(&self, cx: &Cx, u: usize, b: By, out: &mut Buf<Mover>) with Alloc, Panic {
+        let seen: Buf<By> = Buf::new();
+        self.by_caps(cx, u, b, &mut seen, out)
+    }
+
+    fn by_caps(&self, cx: &Cx, u: usize, b: By, seen: &mut Buf<By>, out: &mut Buf<Mover>) with
+        Alloc,
+        Panic,
+    {
+        if seen.iter().any(|x| check::row::is_one(*x, b)) { return };
+        seen.push(b);
+        match b {
+            By::Param(i) => if let Some(m) = self.parameter(cx, u, i) { add(out, m) },
+            Installed(h, c, _) => {
+                if cx.prog.handler(h).policy is Policy::Strict { return add(out, Mover::Itself) };
+                let given = check::row::supplies_of(cx, self.f.given_to(u, c));
+                for &m in &self.clauses(cx, h) {
+                    match m {
+                        Itself => add(out, m),
+                        Mover::Param(i) => if let Some(b) = given.get(usize::from(i)) {
+                            if self.f.waits(cx, u, *b) { self.by_caps(cx, u, *b, seen, out) }
+                        },
+                        Mover::Callback(_) => (),
+                    }
+                }
+            },
+            // A `finally`'s own runs the clauses beside it.
+            By::Own => if let Unit_::Finally(h) = self.f.units[u].is {
+                for &m in &self.clauses(cx, h) {
+                    match m {
+                        Itself => add(out, m),
+                        Mover::Param(i) => {
+                            if self.f.waits(cx, u, By::Param(i)) {
+                                self.by_caps(cx, u, By::Param(i), seen, out)
+                            }
+                        },
+                        Mover::Callback(_) => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // What moves the task in the clauses of `h`, which run while a body waits.
+    fn clauses(&self, cx: &Cx, h: HandlerId) -> Buf<Mover> with Alloc, Panic {
+        let out: Buf<Mover> = Buf::new();
+        let s = self.f.units_of(h);
+        for v in usize::from(s.at)..usize::from(s.at + s.len) {
+            let Unit_::Clause(_, k) = self.f.units[v].is else {
+                // A `finally` resumes the body that waits where its moves before that left the task.
+                let to = self.m.points[v].iter().filter(|p| p.runs is Runs::Resume).map(|p| p.row);
+                let to = to.max() ?? continue;
+                for &p in &self.m.points[v] {
+                    if to <= p.row || p.inner { continue };
+                    for &m in &self.movers(cx, v, p) {
+                        if !(m is Mover::Itself) { add(&mut out, m) }
+                    }
+                };
+                continue
+            };
+            let k = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].kind;
+            if !(k is Kind::Linear | Kind::Once) { continue };
+            for &m in &self.sums[v].movers { add(&mut out, m) }
+        };
+        out
+    }
+
+    // How the handler of capability parameter `i` of `u` may move the task.
+    fn parameter(&self, cx: &Cx, u: usize, i: u32) -> Option<Mover> with Panic {
+        if self.f.is_root(cx, u) { return None };
+        let t = cap_at(cx, self.f.caps_of(cx, u), i)?;
+        let open = if let Unit_::Fn(g) = self.f.units[u].is {
+            !cx.prog.fun(g).public
+        } else {
+            true
+        };
+        if may_move(cx, t, open) { Some(Mover::Param(i)) } else { None }
+    }
+}
+
+// The order in which what is held is told of.
+fn rank(k: Kept) -> u8 {
+    match (k.is, k.of.by) {
+        (Token(By::Token(_, _)), _) => 4,
+        (_, Used(_)) => 3,
+        (_, Cap(_) | Glue(_, _) | Frees(_, _) | Guard(_)) => 2,
+        (_, Finally(_) | Uses(_, _) | State) => 1,
+        _ => 0,
+    }
+}
+
+// The last row of a unit, and past it.
+const ALL: usize = 4_294_967_295;
+
+// Whether a value of type `t`, which an op declares, stays on its thread.
+fn pins(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if cx.types.has_error(t) || cx.types.has_params(t) || cx.ty(t) is Ty::Fn(_) { return false };
+    !cx.portable(t)
+}
+
+fn add(out: &mut Buf<Mover>, m: Mover) with Alloc {
+    if !out.contains(&m) { out.push(m) }
+}

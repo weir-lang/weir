@@ -1,0 +1,673 @@
+// What a unit tells those that call it of scheduling points (docs/core.md R-Loan clauses 7 and 12,
+// R-Bound clauses 15 and 16): whether other tasks may run while its code does, and whose clause then
+// holds its receiver; and of what an abort may leave it by (R-Edge). A summary says by which component of which capability it is given each holds, so
+// a caller that supplies one without the component is told that it does not.
+//
+// A function with a published entry is read off it, every other unit followed to a fixpoint.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use ast::{BoundAttr, Kind, Recv};
+use check::cx::{CapId, Cx};
+use check::decl::{CapParam, FnId, HandlerId, Param, count};
+use check::entry::{cap};
+use check::rerun::{Rerun};
+use check::nature::{Nature};
+use check::row::{Act, By, CodeId, Did, Follow, Given_, Passed, Taker, Unit_, aborts, cap_at, supplies_of};
+use check::supply::{Need, What};
+use check::types::{CapTy, EffectId, Ty};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, rows};
+use word::{is_word};
+
+// A component that a capability may have, for which a fact holds.
+pub enum Component: forget copy {
+    // A clause of it may reach a scheduling point.
+    Quiet,
+    // Its receiver is exclusive.
+    Shared,
+    // Another, as published: where the bytes of its cause after the capability's name are among
+    // the published texts, and how many.
+    Said(u32, u32),
+}
+
+pub struct Cause: forget copy {
+    // The unit's capability parameter, by its place.
+    pub of: u32,
+    pub by: Component,
+}
+
+impl Eq for Component = DeriveEq;
+impl Eq for Cause = DeriveEq;
+
+// Why something may be: whatever the unit is given, or by any of some causes.
+pub struct Fact {
+    pub always: Bool,
+    pub by: Buf<Cause>,
+    // The unit's instances whose clauses are read for it: one that many others are given is read once.
+    read: Buf<CapId>,
+}
+
+impl Fact {
+    pub fn new() -> Fact with Alloc {
+        Fact { always: false, by: Buf::new(), read: Buf::new() }
+    }
+
+    pub fn holds(&self) -> Bool {
+        self.always || !self.by.is_empty()
+    }
+
+    fn add(&mut self, c: Cause) with Alloc {
+        if !self.by.contains(&c) { self.by.push(c) }
+    }
+
+    fn join(&mut self, o: &Fact) with Alloc {
+        self.always |= o.always;
+        for &c in &o.by { self.add(c) }
+    }
+
+    fn size(&self) -> usize {
+        self.by.len() +| if self.always { 1 } else { 0 }
+    }
+}
+
+pub struct Summary {
+    pub sched: Fact,
+    // The capability parameters whose receiver is held at a scheduling point.
+    pub held: Buf<(u32, Fact)>,
+    // The ops an abort may leave it by, each of a capability parameter: glue aside.
+    pub aborts: Buf<(u32, Name)>,
+    // As `Fact::read`, for `held`.
+    read: Buf<CapId>,
+    // The clauses performed here, in a `shield` or not, each followed once.
+    performed: Buf<(CapId, Name, Bool)>,
+}
+
+impl Summary {
+    fn new() -> Summary with Alloc {
+        Summary {
+            sched: Fact::new(),
+            held: Buf::new(),
+            aborts: Buf::new(),
+            read: Buf::new(),
+            performed: Buf::new(),
+        }
+    }
+
+    fn holds(&mut self, of: u32, why: &Fact) with Alloc {
+        if !why.holds() { return };
+        for (i, f) in &mut self.held { if *i == of { return f.join(why) } };
+        let f = Fact::new();
+        f.join(why);
+        self.held.push((of, f))
+    }
+
+    fn size(&self) -> usize {
+        let n = self.sched.size() +| self.aborts.len();
+        for (_, f) in &self.held { n +|= f.size() };
+        n
+    }
+}
+
+// The summaries of a program's units, by their place, and those published, by theirs.
+pub struct Summaries {
+    pub units: Buf<Summary>,
+    published: Buf<Summary>,
+    // The ops of its own capabilities that no abort leaves a unit by, for what it needs of them.
+    steady: Buf<Buf<(u32, Name)>>,
+    // Those that schedule nothing, and those that are shared, for the same.
+    sure: Buf<Buf<Cause>>,
+}
+
+// Those of the units of `f`, which need `needs` of their capabilities.
+pub fn summaries(cx: &mut Cx, f: &Follow, needs: &Buf<Buf<Need>>) -> Summaries with Alloc, Panic {
+    let s = Summaries {
+        units: Buf::new(),
+        published: Buf::new(),
+        steady: Buf::new(),
+        sure: Buf::new(),
+    };
+    for ns in needs {
+        let (one, sure): (Buf<(u32, Name)>, Buf<Cause>) = (Buf::new(), Buf::new());
+        for n in ns {
+            match n.is {
+                What::Steady(op) => one.push((n.of, op)),
+                What::Kind(op, k) if !aborts(k) => one.push((n.of, op)),
+                What::Is(Nature::Quiet) => sure.push(Cause { of: n.of, by: Component::Quiet }),
+                What::Is(Nature::Shared) => sure.push(Cause { of: n.of, by: Component::Shared }),
+                _ => (),
+            }
+        };
+        s.steady.push(one);
+        s.sure.push(sure)
+    };
+    for i in 0..cx.prog.fns.len() {
+        let g = cx.prog.fns[i];
+        if let Some(at) = g.entry {
+            while s.published.len() <= usize::from(at) { s.published.push(Summary::new()) };
+            // Not `s.published[at] = …`, which asks of the callers that no panic unwinds.
+            let one = published(cx, FnId(i.wrap::<u32>()));
+            if let Some(o) = s.published.as_mut_slice().get_mut(usize::from(at)) { *o = one }
+        }
+    };
+    for _ in &f.units { s.units.push(Summary::new()) };
+    let rerun = Rerun::new(cx, f);
+    while rerun.round() {
+        for u in 0..f.units.len() {
+            if !rerun.takes(u) { continue };
+            let next = s.of(cx, f, u);
+            if next.size() == s.units[u].size() { continue };
+            if let Some(o) = s.units.as_mut_slice().get_mut(u) { *o = next };
+            rerun.learnt(u)
+        }
+    };
+    s
+}
+
+// What the lines std publishes of `f` say.
+fn published(cx: &Cx, f: FnId) -> Summary with Alloc, Panic {
+    let out = Summary::new();
+    let g = cx.prog.fun(f);
+    let from = cx.prog.published(f).map(|p| p.lines) ?? return out;
+    let at = usize::from(from.at);
+    for l in cx.prog.lines(f).lines() {
+        let end = at + l.len();
+        if let Some(why) = l.strip_prefix(b"scheduling point: ") {
+            read(cx, g.caps, why, end - why.len(), &mut out.sched)
+        } else if let Some(r) = l.strip_prefix(b"holds the loan of ") {
+            if let Some((c, why)) = r.split_once_str(b" at a scheduling point: ") {
+                let of = cap(cx, g.caps, c) ?? continue;
+                let fact = Fact::new();
+                read(cx, g.caps, why, end - why.len(), &mut fact);
+                out.holds(of, &fact)
+            }
+        };
+        at = end + 1
+    };
+    out
+}
+
+// Reads the causes of `why`, which is at `at` of the published texts.
+fn read(cx: &Cx, caps: Span<CapParam>, why: &[u8], at: usize, to: &mut Fact) with Alloc, Panic {
+    if why == b"always" { to.always = true };
+    for c in why.split_str(b" | ") {
+        let n: usize = 0;
+        while n < c.len() && is_word(c[n]) { n += 1 };
+        let of = cap(cx, caps, &c[..n]);
+        let rest = &c[n..];
+        if let Some(of) = of {
+            to.add(Cause {
+                of,
+                by: match rest {
+                    b" not quiet" => Component::Quiet,
+                    b" not shared" => Component::Shared,
+                    _ => Component::Said(count(at + n), count(rest.len())),
+                },
+            })
+        };
+        at += c.len() + 3
+    }
+}
+
+// Whether an op of kind `k` suspends the code that performs it.
+fn suspends(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
+impl Summaries {
+    fn of(&self, cx: &mut Cx, f: &Follow, u: usize) -> Summary with Alloc, Panic {
+        let out = Summary::new();
+        self.reserved(cx, f, u, &mut out);
+        let called: Span<By> = Span::none();
+        for &(_, a) in &f.placed(u) {
+            self.scheduled(cx, f, u, a, &mut out.sched);
+            self.entered(cx, f, u, a, &mut out);
+            self.aborted(cx, f, u, a, &mut out);
+            match a.did {
+                Did::Call(_, caps) => called = caps,
+                Did::Lends(b, _, Given_::Literal(c)) | Did::Task(c, b, _, _) => {
+                    self.lent(cx, f, u, b, c, false, &mut out)
+                },
+                // What a callee is handed comes after its call.
+                Did::Hands(g, at, Given_::Literal(c)) => {
+                    let own = enters_own(cx, f, u, c);
+                    out.sched.always |= own;
+                    for &j in &handed_to(cx, f, g, at) {
+                        let b = supplies_of(cx, called).get(usize::from(j)).copied() ?? continue;
+                        self.lent(cx, f, u, b, c, own, &mut out)
+                    }
+                },
+                _ => (),
+            }
+        };
+        // Its own clause holds it wherever the caller enters it.
+        for h in &mut out.held {
+            let of = h.0;
+            h.1.by.retain(|c| !(c.of == of && c.by is Component::Quiet))
+        };
+        out.held.retain(|h| h.1.holds());
+        out.held.sort_by_key(|h| h.0);
+        out.aborts.sort_by(|a, b| {
+            a.0 < b.0 || a.0 == b.0 && cx.names.text(a.1) < cx.names.text(b.1)
+        });
+        out
+    }
+
+    // What a capability that is only reserved could add: each of its ops performed.
+    fn reserved(&self, cx: &mut Cx, f: &Follow, u: usize, out: &mut Summary) with Alloc, Panic {
+        let caps = f.caps_of(cx, u);
+        for i in 0..caps.len {
+            if !rows(&cx.prog.caps, caps)[usize::from(i)].reserve { continue };
+            let Some(t) = cap_at(cx, caps, i) else { continue };
+            let ops = ops_of(cx, t.effect);
+            if !ops.is_empty() { self.enters(cx, f, u, By::Param(i), None, &mut out.sched) };
+            for &op in &ops { self.goes(cx, f, u, false, By::Param(i), op, out) }
+        }
+    }
+
+    // Adds the ops by which an abort of `a` leaves unit `u`: glue is left by none.
+    fn aborted(&self, cx: &mut Cx, f: &Follow, u: usize, a: Act, out: &mut Summary) with
+        Alloc,
+        Panic,
+    {
+        match a.did {
+            Did::Uses(b, op) => self.goes(cx, f, u, a.shielded, b, op, out),
+            Did::Ends(_, _) => (),
+            _ => {
+                for &(b, op) in &f.ops_of(cx, a, true) {
+                    self.goes(cx, f, u, a.shielded, b, op, out)
+                };
+                for (v, caps) in &f.supplied(cx, a) {
+                    if a.did is Did::Install(_, _, _) && !runs_past(cx, f, *v) { continue };
+                    self.aborts_through(cx, f, u, a.shielded, *v, caps, out)
+                }
+            },
+        }
+    }
+
+    // Unit `v`, given `caps`, runs in unit `u`.
+    fn aborts_through(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        shielded: Bool,
+        v: usize,
+        caps: &[By],
+        out: &mut Summary,
+    ) with Alloc, Panic {
+        for &(i, op) in &self.units[v].aborts {
+            let b = caps.get(usize::from(i)).copied() ?? continue;
+            self.goes(cx, f, u, shielded, b, op, out)
+        }
+    }
+
+    // Op `op` of `b` is performed where unit `u` is, in a `shield` or not, which keeps a
+    // cancellation in.
+    fn goes(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        shielded: Bool,
+        b: By,
+        op: Name,
+        out: &mut Summary,
+    ) with Alloc, Panic {
+        match b {
+            By::Param(of) => {
+                if f.is_root(cx, u) { return };
+                let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? return;
+                if !aborts(k) || shielded && k is Kind::Once { return };
+                if self.steady[u].contains(&(of, op)) { return };
+                if !out.aborts.contains(&(of, op)) { out.aborts.push((of, op)) }
+            },
+            By::Installed(h, c, _) => {
+                if out.performed.contains(&(c, op, shielded)) { return };
+                out.performed.push((c, op, shielded));
+                let v = f.clause_of(cx, h, op) ?? return;
+                let given = Buf::from_slice(supplies_of(cx, f.given_to(u, c)));
+                self.aborts_through(cx, f, u, shielded, v, &given, out)
+            },
+            // Which handler answers is not known: it may leave by all it is given.
+            Canonical(e) => for &c in &Buf::from_slice(supplies_of(cx, f.given_canon(u, e))) {
+                let By::Param(i) = c else { continue };
+                let t = cap_at(cx, f.caps_of(cx, u), i) ?? continue;
+                for &op in &ops_of(cx, t.effect) { self.goes(cx, f, u, shielded, c, op, out) }
+            },
+            _ => (),
+        }
+    }
+
+    // Code `c` of unit `u` runs in a clause of `b`, which holds its receiver meanwhile; `own`:
+    // whether a capability that `c` takes schedules.
+    fn lent(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        b: By,
+        c: CodeId,
+        own: Bool,
+        out: &mut Summary,
+    ) with Alloc, Panic {
+        let By::Param(of) = b else { return };
+        let why = Fact::new();
+        self.component(cx, f, u, b, Component::Shared, &mut why);
+        if !why.holds() { return };
+        let runs = Fact::new();
+        runs.always = own;
+        for &a in &f.acts_of(u, c) { self.scheduled(cx, f, u, a, &mut runs) };
+        if runs.holds() { out.holds(of, &why) }
+    }
+
+    // Adds why `a` may be a scheduling point.
+    fn scheduled(&self, cx: &mut Cx, f: &Follow, u: usize, a: Act, out: &mut Fact) with
+        Alloc,
+        Panic,
+    {
+        match a.did {
+            Did::Boxed => out.always = true,
+            // Its body goes on there, which may wait again.
+            Did::Resumes(_) => if f.units[u].is is Unit_::Finally(_) { out.always = true },
+            Did::Perform(b, op, _) => self.enters(cx, f, u, b, Some(op), out),
+            // The threads of a `par` are the root's, whose handler is quiet.
+            Did::Takes(b) if f.effect_by(cx, u, b) == cx.effect_named(name::THREADS) => (),
+            Did::Uses(b, _) | Did::Takes(b) => self.enters(cx, f, u, b, None, out),
+            Did::Call(g, caps) => {
+                let caps = Buf::from_slice(supplies_of(cx, caps));
+                for &b in &caps { self.enters(cx, f, u, b, None, out) };
+                if let Some(at) = cx.prog.fun(g).entry {
+                    self.supplied(cx, f, u, &self.published[usize::from(at)].sched, &caps, out)
+                }
+            },
+            // Code that is known by its type alone may perform on what it is given.
+            Did::Into(_, caps, _, _) | Did::Canon(_, caps) | Did::Supplies(_, caps, _) => {
+                let caps = Buf::from_slice(supplies_of(cx, caps));
+                for &b in &caps { self.enters(cx, f, u, b, None, out) }
+            },
+            _ => (),
+        };
+        for (v, caps) in &f.supplied(cx, a) {
+            if runs_past(cx, f, *v) { self.supplied(cx, f, u, &self.units[*v].sched, caps, out) }
+        }
+    }
+
+    // Adds whose receivers `a` may leave held at a scheduling point, by what it calls and enters.
+    fn entered(&self, cx: &mut Cx, f: &Follow, u: usize, a: Act, out: &mut Summary) with
+        Alloc,
+        Panic,
+    {
+        if let Did::Call(g, caps) = a.did {
+            if let Some(at) = cx.prog.fun(g).entry {
+                let caps = Buf::from_slice(supplies_of(cx, caps));
+                self.passes(cx, f, u, &self.published[usize::from(at)], &caps, out)
+            }
+        };
+        if a.did is Did::Call(_, _) | Did::Ends(_, _) {
+            for (v, caps) in &f.supplied(cx, a) {
+                self.passes(cx, f, u, &self.units[*v], caps, out)
+            }
+        };
+        for &b in &f.named(cx, a) { self.instance(cx, f, u, b, out) }
+    }
+
+    // Entering the instance `b` holds what its clauses do, and those of the instances it was given.
+    fn instance(&self, cx: &mut Cx, f: &Follow, u: usize, b: By, out: &mut Summary) with
+        Alloc,
+        Panic,
+    {
+        let By::Installed(h, c, _) = b else { return };
+        if out.read.contains(&c) { return };
+        out.read.push(c);
+        let given = Buf::from_slice(supplies_of(cx, f.given_to(u, c)));
+        let s = f.units_of(h);
+        for v in usize::from(s.at)..usize::from(s.at + s.len) {
+            if f.units[v].is is Unit_::Clause(_, _) {
+                self.passes(cx, f, u, &self.units[v], &given, out)
+            }
+        };
+        for &g in &given { self.instance(cx, f, u, g, out) }
+    }
+
+    fn passes(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        s: &Summary,
+        caps: &[By],
+        out: &mut Summary,
+    ) with Alloc, Panic {
+        for (i, why) in &s.held {
+            let Some(By::Param(of)) = caps.get(usize::from(*i)).copied() else { continue };
+            let here = Fact::new();
+            self.supplied(cx, f, u, why, caps, &mut here);
+            out.holds(of, &here)
+        }
+    }
+
+    // Adds what holds of `why`, a fact of code given `caps`, where unit `u` gives them.
+    fn supplied(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        why: &Fact,
+        caps: &[By],
+        out: &mut Fact,
+    ) with Alloc, Panic {
+        out.always |= why.always;
+        for &c in &why.by {
+            match caps.get(usize::from(c.of)).copied() {
+                Some(b) => self.component(cx, f, u, b, c.by, out),
+                None => out.always = true,
+            }
+        }
+    }
+
+    // Entering capability `b` for `op`, or by code that may perform any of its ops.
+    fn enters(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        b: By,
+        op: Option<Name>,
+        out: &mut Fact,
+    ) with Alloc, Panic {
+        let caps = f.caps_of(cx, u);
+        let stops = match op {
+            Some(op) => f.kind_of(cx, caps, b, op).is_some_and(|k| suspends(k)),
+            None => {
+                let any = false;
+                if let Some(e) = f.effect_by(cx, u, b) {
+                    for op in &ops_of(cx, e) {
+                        any |= f.kind_of(cx, caps, b, *op).is_some_and(|k| suspends(k))
+                    }
+                };
+                any
+            },
+        };
+        if stops { out.always = true } else { self.component(cx, f, u, b, Component::Quiet, out) }
+    }
+
+    // Adds why `b` has the component `is`.
+    fn component(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        b: By,
+        is: Component,
+        out: &mut Fact,
+    ) with Alloc, Panic {
+        match b {
+            By::Param(of) => {
+                if f.is_root(cx, u) { return };
+                let Some(t) = cap_at(cx, f.caps_of(cx, u), of) else { return };
+                let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+                let lacks = match is {
+                    Quiet => is_calm(cx, t.effect) || attrs.iter().any(|a| *a is BoundAttr::Quiet),
+                    Shared => attrs.iter().any(|a| *a is BoundAttr::Shared),
+                    Said(_, _) => false,
+                };
+                let c = Cause { of, by: is };
+                if !lacks && !self.sure[u].contains(&c) { out.add(c) }
+            },
+            By::Installed(h, c, _) => match is {
+                Quiet => self.instance_sched(cx, f, u, h, c, out),
+                Shared => out.always |= cx.prog.handler(h).recv is Recv::Excl,
+                Said(_, _) => out.always = true,
+            },
+            By::Canonical(e) => {
+                let given = Buf::from_slice(supplies_of(cx, f.given_canon(u, e)));
+                if is is Component::Quiet {
+                    for &g in &given { self.component(cx, f, u, g, is, out) }
+                }
+            },
+            By::Own | By::Token(_, _) | By::Frees(_) | By::Closure(_) | By::Other => (),
+        }
+    }
+
+    // Whether a clause of the instance `c` of `h` may reach a scheduling point.
+    fn instance_sched(
+        &self,
+        cx: &mut Cx,
+        f: &Follow,
+        u: usize,
+        h: HandlerId,
+        c: CapId,
+        out: &mut Fact,
+    ) with Alloc, Panic {
+        if out.read.contains(&c) { return };
+        out.read.push(c);
+        let given = Buf::from_slice(supplies_of(cx, f.given_to(u, c)));
+        let s = f.units_of(h);
+        for v in usize::from(s.at)..usize::from(s.at + s.len) {
+            if f.units[v].is is Unit_::Clause(_, _) {
+                self.supplied(cx, f, u, &self.units[v].sched, &given, out)
+            }
+        };
+        // The clauses of a handler of the root's are not seen: they enter what they are given.
+        if s.len == 0 { for &b in &given { self.component(cx, f, u, b, Component::Quiet, out) } }
+    }
+}
+
+// Whether unit `v`, a clause or another's, runs where a `with` of its handler ends or is left.
+fn runs_past(cx: &Cx, f: &Follow, v: usize) -> Bool with Panic {
+    let Unit_::Clause(h, k) = f.units[v].is else { return true };
+    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+    c.kind is Kind::Raise | Kind::Linear | Kind::Once
+}
+
+// The capabilities that the callback parameter `at` of `g` takes.
+fn taken(cx: &Cx, g: FnId, at: u32) -> &{cx} [CapTy] with Panic {
+    let ps: &[Param] = rows(&cx.prog.params, cx.prog.fun(g).params);
+    let p = ps.get(usize::from(at)).copied() ?? return &[];
+    let Ty::Fn(t) = cx.ty(p.ty) else { return &[] };
+    cx.types.caps.at(cx.types.fn_of(t).caps)
+}
+
+// Whether the code of closure `c` of unit `u` enters a capability it takes, a clause of which may schedule.
+fn enters_own(cx: &Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, Panic {
+    f.enters(cx, u, c).iter().any(|b| {
+        let By::Closure(k) = *b else { return false };
+        f.owner(cx, k).0 == c.0
+            && f.owned_ty(cx, k).is_some_and(|t| {
+                let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+                !is_calm(cx, t.effect) && !attrs.iter().any(|a| *a is BoundAttr::Quiet)
+            })
+    })
+}
+
+// Adds the capability parameters of unit `on.0` that its callback parameter `on.1` is run with, here or
+// by a function it is passed on to; whether one that it is given may suspend it.
+pub fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) -> Bool with Alloc, Panic {
+    let suspends = false;
+    let left: Buf<(usize, u32)> = Buf::new();
+    left.push(on);
+    // What each has of the first's parameters, by its own.
+    let given: Buf<Buf<Option<u32>>> = Buf::new();
+    let own: Buf<Option<u32>> = Buf::new();
+    for i in 0..f.caps_of(cx, on.0).len { own.push(Some(i)) };
+    given.push(own);
+    let k = 0usize;
+    while k < left.len() {
+        let (u, g) = left[k];
+        for a in &f.written(u) {
+            match a.did {
+                // A unit's parameters are its first locals.
+                Did::Supplies(Some(l), caps, _) if l.0 == g => for &b in supplies_of(cx, caps) {
+                    suspends |= f.waits(cx, u, b);
+                    let By::Param(c) = b else { continue };
+                    if let Some(c) = given[k][usize::from(c)] { to.push(c) }
+                },
+                Did::Passes(Taker::Fn(h, caps), i, Passed::Param(j)) => {
+                    let v = f.unit_of(h) ?? continue;
+                    if j != g || left.contains(&(v, i)) { continue };
+                    let of: Buf<Option<u32>> = Buf::new();
+                    for &b in supplies_of(cx, caps) {
+                        of.push(if let By::Param(c) = b { given[k][usize::from(c)] } else { None })
+                    };
+                    left.push((v, i));
+                    given.push(of)
+                },
+                _ => (),
+            }
+        };
+        k += 1
+    };
+    suspends
+}
+
+// The capability parameters of `g` that its body hands the callback given as its `at`th argument.
+fn handed_to(cx: &Cx, all: &Follow, g: FnId, at: u32) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    if let Some(u) = all.unit_of(g) {
+        for a in &all.written(u) {
+            let Did::Passes(Taker::Op(By::Param(i), _), _, Passed::Param(p)) = a.did else {
+                continue
+            };
+            if p == at && !out.contains(&i) { out.push(i) }
+        };
+        let _ = lent_to(cx, all, (u, at), &mut out);
+        return out
+    };
+    let f = cx.prog.fun(g);
+    if f.entry.is_none() {
+        for c in rows(&cx.prog.caps, f.caps), i in 0u32.. {
+            let Some(t) = c.ty else { continue };
+            if taken(cx, g, at).iter().any(|d| d.effect == t.effect) { out.push(i) }
+        };
+        return out
+    };
+    let ps: &[Param] = rows(&cx.prog.params, f.params);
+    let p = ps.get(usize::from(at)).copied() ?? return out;
+    let n = cx.names.text(p.name);
+    for l in cx.prog.lines(g).lines() {
+        let l = l.strip_prefix(b"callback ") ?? continue;
+        let l = l.strip_prefix(n) ?? continue;
+        if !l.starts_with(b": ") { continue };
+        for part in l.split_str(b"; ") {
+            let cs = part.strip_prefix(b"handed to ") ?? continue;
+            for c in cs.split_str(b", ") { if let Some(i) = cap(cx, f.caps, c) { out.push(i) } }
+        }
+    };
+    out
+}
+
+// Every op a capability of `e` has.
+fn ops_of(cx: &Cx, e: EffectId) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+        for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) { out.push(o.name) }
+    };
+    out
+}
+
+// Whether no clause of a handler of `e` schedules: an allocator's (R-AllocNoSuspend).
+fn is_calm(cx: &Cx, e: EffectId) -> Bool with Panic {
+    let n = cx.prog.effect(e).name;
+    n == name::ALLOC || n == name::FREE
+}

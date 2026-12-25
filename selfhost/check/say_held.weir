@@ -1,0 +1,78 @@
+// What a message says of a task that takes an edge to another than its executor, and of a handler that
+// hands tasks on (docs/core.md R-Held clause 8).
+use std::string::{String};
+use check::cx::{Cx};
+use check::decl::{FnId, HandlerId};
+use check::report::{Told, told};
+use check::row::{By, Follow, Stray};
+use check::say_cap::{cap, key};
+use check::show;
+use elab::name::{Name};
+use table::{rows};
+
+// What runs the tasks handed to `on`: one that forwards them runs none.
+pub fn executor(cx: &Cx, f: &Follow, u: usize, on: By) -> By with Alloc, Panic {
+    for &b in &f.reached(cx, u, on) {
+        if let By::Installed(h, _, _) = b { if f.forwards(h) { continue } };
+        return b
+    };
+    on
+}
+
+// The callback that `.0` calls in a task, for its parameter `.1`.
+pub struct Callback(pub FnId, pub u32): forget copy;
+
+// Of a task of `exec`, or of the callback `of` that one runs, in unit `u`.
+pub fn strays(cx: &Cx, f: &Follow, u: usize, s: Stray, exec: By, of: Option<Callback>) -> Told with
+    Alloc,
+    Panic,
+{
+    let (who, not, inside, rule) = match of {
+        Some(c) => (String::from_fmt(
+            f"{given(cx, c)}, which `{callee(cx, c)}` calls in a task,",
+        ), "the executor of the task it runs in", "the callback", " (R-Held clause 8)"),
+        None => (String::from_str("this task"), "the executor it is handed to", "the task", ""),
+    };
+    let by = if s.by is By::Closure(_) | By::Other {
+        String::from_str("a handler outside it")
+    } else {
+        String::from_fmt(f"`{cap(cx, f, u, s.by)}`")
+    };
+    let runs = String::from_fmt(
+        f"a task runs where `{key(cx, f, u, exec)}`'s clauses resume it, outside this code, and",
+    );
+    if s.aborts {
+        told(
+            f"{who} may abort through {by}, which is not {not}: {runs} takes edges only to that handler{rule}; handle the error inside {inside} and hand the outcome back through a `Join`, or perform on the executor",
+        )
+    } else {
+        told(
+            f"{who} may suspend on {by}, which is not {not}: {runs} suspends only on that handler{rule}; perform on the executor, or install the handler inside {inside}",
+        )
+    }
+}
+
+// Of the callback `c`, which takes an edge, where its callee installs the task's executor itself.
+pub fn unnamed(cx: &Cx, c: Callback, aborts: Bool) -> Told with Alloc, Panic {
+    let edges = if aborts { "{A}" } else { "{S}" };
+    told(
+        f"`{callee(cx, c)}` calls {given(cx, c)} in a task of an executor it installs itself, which the callback cannot perform on, and the callback takes edges {edges}: a task takes edges only to its executor (R-Held clause 8); handle the op inside the callback",
+    )
+}
+
+fn given(cx: &Cx, c: Callback) -> String with Alloc, Panic {
+    let p = rows(&cx.prog.params, cx.prog.fun(c.0).params)[usize::from(c.1)];
+    String::from_fmt(f"the callback passed for `{show::text(cx, p.name)}`")
+}
+
+fn callee(cx: &Cx, c: Callback) -> String with Alloc, Panic {
+    show::text(cx, cx.prog.fun(c.0).name)
+}
+
+// Clause `op` of `h`, which hands on what it is handed, takes an edge or is of a kind that does.
+pub fn forwards(cx: &Cx, h: HandlerId, op: Name) -> Told with Alloc, Panic {
+    let h = cx.prog.handler(h);
+    told(
+        f"`{show::text(cx, h.name)}` forwards `held` arguments, so its clauses are `tail` and suspend or abort through no capability: a task it forwards may perform `{show::text(cx, op)}` where no frame of its `with` is on the task's stack (R-Held clause 8)",
+    )
+}

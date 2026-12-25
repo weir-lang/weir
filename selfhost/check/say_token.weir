@@ -1,0 +1,109 @@
+// Why a capability's token, or the state behind it, stays on one thread, as a message says it
+// (docs/core.md R-ShareCap clauses 1, 2 and 6, R-SharedState clause 4). check::portable decides that
+// it does; each reason here is one of those it asks for.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use ast::{Recv};
+use check::cx::{Cx};
+use check::portable;
+use check::portable::{Stays, token};
+use check::row::{By, Follow, Unit_};
+use check::say_cap::{cap, key};
+use check::show;
+
+// What is wrong with the token `b` of unit `u`: `a non-portable `Alloc` token (…)`. `given`: with the
+// one it was given that keeps it, by name.
+pub fn unportable(cx: &mut Cx, f: &Follow, u: usize, b: By, given: Bool) -> String with
+    Alloc,
+    Panic,
+{
+    // No bound of a handler's own says it: its `with`s are where it is given.
+    let own = f.units[u].is is Unit_::Clause(_, _) | Unit_::Finally(_);
+    if b is By::Param(_) && !own && !(token(cx, f, u, b) is Stays::Always) {
+        let k = key(cx, f, u, b);
+        return String::from_fmt(
+            f"a `{k}` token whose bound does not say `portable`: declare it portable in the row: `{k} portable`, which a handler meets that has no fields or is `shared`, and is given only portable tokens",
+        )
+    };
+    String::from_fmt(f"a non-portable `{key(cx, f, u, b)}` token ({why(cx, f, u, b, given)})")
+}
+
+// The reasons, and the rules they are of.
+pub fn why(cx: &mut Cx, f: &Follow, u: usize, b: By, given: Bool) -> String with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    let writes = false;
+    match b {
+        // An owner's `alloc` writes the owner, whoever has it.
+        Token(_, _) => writes = true,
+        Installed(h, c, _) => {
+            if f.keeps.contains(&h) {
+                out.push(
+                    String::from_str(
+                        "a clause keeps a value across `resume` that may not change threads",
+                    ),
+                )
+            };
+            let ts = f.fields_of(cx, u, c);
+            let behind = portable::behind_in(cx, f, h, ts);
+            let h = cx.prog.handler(h);
+            if h.recv is Recv::Excl && h.fields.len != 0 {
+                out.push(String::from_str("its handler has fields and an exclusive receiver"))
+            };
+            writes = portable::writes(cx, h, ts);
+            if writes { out.push(String::from_str("its clauses write its state plainly")) };
+            if behind && !writes && portable::has_portable_fields(cx, h, ts) {
+                writes = true;
+                out.push(
+                    String::from_str(
+                        "its clauses write what its state reaches through a type parameter",
+                    ),
+                )
+            };
+            let by = keeper(cx, f, u, b);
+            if by.is_some() || !portable::has_portable_fields(cx, h, ts) {
+                out.push(match by {
+                    Some(g) if given => {
+                        let of = if let By::Installed(h, _, _) = g {
+                            String::from_fmt(f" of `{show::text(cx, cx.prog.handler(h).name)}`")
+                        } else {
+                            String::new()
+                        };
+                        String::from_fmt(
+                            f"it is given `{cap(cx, f, u, g)}`, a non-portable `{key(cx, f, u, g)}` token{of}",
+                        )
+                    },
+                    _ if h.fields.len == 0 => {
+                        String::from_str("it is given a token that may not change threads")
+                    },
+                    _ => String::from_str(
+                        "its fields, or a token it is given, may not change threads",
+                    ),
+                })
+            }
+        },
+        // All that a handler its caller may choose is, where its bound does not say.
+        _ => {
+            writes = true;
+            for s in &[
+                "its handler has fields and an exclusive receiver",
+                "its clauses write its state plainly",
+                "its fields, or a token it is given, may not change threads",
+                "a clause keeps a value across `resume` that may not change threads",
+            ] { out.push(String::from_str(*s)) }
+        },
+    };
+    if b is By::Token(_, _) { out.push(String::from_str("its clauses write its state plainly")) };
+    let rules = if writes { "R-ShareCap, R-SharedState" } else { "R-ShareCap" };
+    String::from_fmt(f"{joined(&out, ", and ")}; {rules}")
+}
+
+// The last capability that `b` was given, or one of those was, whose token stays.
+pub fn keeper(cx: &mut Cx, f: &Follow, u: usize, b: By) -> Option<By> with Alloc, Panic {
+    let all = f.reached(cx, u, b);
+    for i in 1..all.len() {
+        let g = all[all.len() - i];
+        if token(cx, f, u, g) is Stays::Always { return Some(g) }
+    };
+    for &g in &all[1..] { if !(token(cx, f, u, g) is Stays::Never) { return Some(g) } };
+    None
+}

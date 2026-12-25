@@ -1,20 +1,25 @@
 // The raw memory built-ins (docs/core.md R-RawRegion, R-Provenance, W-Cap clause 2), by their
 // signatures and by the regions no operand names.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{Call, Expr, Lane, Mutability};
 use builtin::{Raw};
 use check::builtin::{Length, Typed, backing, effect_of, length, plain, served, typed};
-use check::cx::{Cx};
-use check::expr::{line_of};
-use check::fix::{given};
+use check::cx::{Cx, faulty};
+use check::expr::{bare, line_of};
+use check::fix::{given, place_of};
 use check::kind::{parts};
 use check::owner;
 use check::place::{operand};
-use check::report::{Report, Rule};
+use check::prints::{note_raw};
+use check::report::{Report, Rule, told};
+use check::show;
 use check::sig::{Sig};
+use check::slots::{note_store};
 use check::types::{BYTES_MUT, DataId, ERROR, Region, Ty, TyId, U8};
-use check::written::{written};
+use check::written::{targ};
 use elab::name;
+use place::{either};
 use refuse::{Refuse};
 use token::{FloatTy, IntTy};
 
@@ -46,27 +51,37 @@ pub fn call(cx: &mut Cx, r: Raw, s: Sig, c: &Call, want: Option<TyId>) -> TyId w
     Refuse,
 {
     if is_unsafe(r) && !cx.here.unsafe_ {
-        cx.wrong(Rule::UnsafeScope);
+        tells(
+            Rule::UnsafeScope,
+            cx.at,
+            || told(f"`{c.callee}` may break memory safety: write it inside `unsafe {{ … }}`"),
+        )
     };
     match r {
         AllocRef | LeakRef => owner::alloc_ref(cx, r is LeakRef, c),
         AllocRaw => alloc_raw(cx, s, c),
         FreeRaw => {
             let t = typed(cx, s, c, None);
+            if let Ty::Ptr(r, _) = cx.ty(t.t) { note_raw(cx, c, r, false) };
             serving(cx, c, t.t, Frees);
             t.ret
         },
         ResizeRaw | ReallocRaw => {
             let t = typed(cx, s, c, None);
+            if let Ty::Ptr(r, _) = cx.ty(t.t) { note_raw(cx, c, r, false) };
             serving(cx, c, t.t, Allocates);
             if r is ReallocRaw { exposed(cx, c, t) };
             if let Ty::Ptr(_, u) = cx.ty(t.t) {
-                if c.args.len() == 4 { aligned(cx, &c.args[3], u) }
+                if c.args.len() == 4 { aligned(cx, &c.callee, &c.args[3], u) }
             };
             t.ret
         },
         DestroyRaw => {
             let t = typed(cx, s, c, None);
+            if let Ty::Ptr(r, u) = cx.ty(t.t) {
+                cx.razed.push(u);
+                note_raw(cx, c, r, true)
+            };
             exposed(cx, c, t);
             for a in &c.caps {
                 given(cx, a);
@@ -74,23 +89,78 @@ pub fn call(cx: &mut Cx, r: Raw, s: Sig, c: &Call, want: Option<TyId>) -> TyId w
             t.ret
         },
         PtrNull => {
-            let t = if c.targs.len() == 1 { written(cx, &c.targs[0]) } else { return ERROR };
+            let t = if c.targs.len() == 1 { targ(cx, c, 0) } else { return ERROR };
             let r = pointer_region(cx, want);
             cx.types.of(Ty::Ptr(r, t))
         },
         MemFromPtr => {
             let t = typed(cx, s, c, None);
             let Ty::Ptr(r, u) = cx.ty(t.t) else { return ERROR };
-            if u != U8 && u != ERROR { wrong(Rule::Type, line_of(cx, &c.args[0])) };
+            if u != U8 && u != ERROR {
+                tells(
+                    Rule::Type,
+                    line_of(cx, &c.args[0]),
+                    || told(f"`mem_from_ptr` takes a `Ptr[r] u8`, found `{show::ty(cx, t.t)}`"),
+                )
+            };
             cx.types.of(Ty::Mem(r))
         },
         SlicePtr | BytesStorage | MemPtr | MemIntoPtr => address(cx, r, c, want),
         PtrRead | PtrWrite | PtrRef | PtrMut | PtrCopy | PtrMove | PtrSlice | PtrSliceMut => {
             let t = typed(cx, s, c, None);
             exposed(cx, c, t);
+            let i = if r is PtrCopy | PtrMove { 1 } else { 0 };
+            if let Some(&to) = cx.types.tys(t.got).get(i) {
+                note_store(cx, r, &c.args, to);
+                if let (PtrWrite | PtrCopy | PtrMove, Ty::Ptr(of, _)) = (r, cx.ty(to)) {
+                    note_raw(cx, c, of, r is PtrWrite)
+                }
+            };
             t.ret
         },
-        PtrOffset | PtrIsNull | PtrAlignOffset | PtrTag | PtrTagOf => plain(cx, s, c, None),
+        PtrOffset | PtrIsNull | PtrAlignOffset | PtrTag | PtrTagOf | PtrAddr => {
+            plain(cx, s, c, None)
+        },
+        // A Weir region's block is typed once, so only memory C lays out is read as another type
+        // (R-Provenance clause 5).
+        PtrCast => {
+            let t = typed(cx, s, c, None);
+            let p = cx.types.tys(t.got)[0];
+            let at = line_of(cx, &c.args[0]);
+            match cx.ty(p) {
+                Ty::Ptr(Region::Foreign, _) | Ty::Error => (),
+                Ty::Ptr(_, _) => tells(
+                    Rule::Type,
+                    at,
+                    || told(
+                        f"`ptr_cast` takes a `Ptr[foreign] T`, found `{show::ty(cx, p)}`: a block of a Weir region holds the type it was allocated for",
+                    ),
+                ),
+                _ => tells(
+                    Rule::Type,
+                    at,
+                    || told(f"`ptr_cast` takes a raw pointer, found `{show::ty(cx, p)}`"),
+                ),
+            };
+            t.ret
+        },
+        FnAddr => {
+            let named = if let Expr::Str(s) = bare(&c.args[0]) {
+                cx.prog.symbols.contains(&cx.names.of(s))
+            } else {
+                false
+            };
+            if !named {
+                tells(
+                    Rule::Link,
+                    line_of(cx, &c.args[0]),
+                    || told(
+                        "`fn_addr` takes the symbol of a C function, written as a string: one an extern of the program links, or an export's",
+                    ),
+                )
+            };
+            plain(cx, s, c, None)
+        },
         PtrFromAddr | LayoutOf | LayoutArray | LayoutNew | SizeOf | AlignOf | CharFromU32 => {
             plain(cx, s, c, None)
         },
@@ -107,29 +177,41 @@ fn pointer_region(cx: &Cx, want: Option<TyId>) -> Region with Panic {
 // `alloc_raw<T>[c](n)`, `alloc_raw<T>[c](n, align)`.
 fn alloc_raw(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     let t = typed(cx, s, c, None).t;
-    if is_opaque(cx, t) {
-        cx.wrong(Rule::UnsafeOpaque);
-    };
-    if c.args.len() == 2 { aligned(cx, &c.args[1], t) };
-    let Some(r) = backing(cx, &c.caps) else { return ERROR };
+    exposes(cx, t, either(c.targs_line, cx.at));
+    if c.args.len() == 2 { aligned(cx, &c.callee, &c.args[1], t) };
+    let Some(r) = backing(cx, c) else { return ERROR };
     cx.types.of(Ty::Ptr(r, t))
 }
 
 // Reports the pointer operand of `c` where what it points to is not plain data.
 fn exposed(cx: &mut Cx, c: &Call, t: Typed) with Alloc, Panic, Report {
     let Ty::Ptr(_, u) = cx.ty(t.t) else { return };
-    if is_opaque(cx, u) { wrong(Rule::UnsafeOpaque, line_of(cx, &c.args[0])) }
+    exposes(cx, u, line_of(cx, &c.args[0]))
 }
 
-// Whether a `t` owns, at any depth, what the checker tracks: a continuation, a table, a region or a
-// closure (R-UnsafeOpaque).
-fn is_opaque(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+// Reports at `at` raw storage of `t` that is not plain data (R-UnsafeOpaque).
+fn exposes(cx: &mut Cx, t: TyId, at: u32) with Alloc, Panic, Report {
+    let Some(what) = opaque(cx, t) else { return };
+    tells(
+        Rule::UnsafeOpaque,
+        at,
+        || told(
+            f"raw storage of `{show::ty(cx, t)}` would expose {what}, which `unsafe` code must never forge or copy",
+        ),
+    )
+}
+
+// What a `t` owns, at any depth, that the checker tracks: a continuation, a table, a region or a
+// closure.
+pub fn opaque(cx: &mut Cx, t: TyId) -> Option<Str> with Alloc, Panic {
     let (left, met): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
     left.push(t);
     while let Some(t) = left.pop() {
         match cx.ty(t) {
-            Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue => return true,
-            Ty::Slots(_, _) | Ty::NewSlots | Ty::Owner(_, _, _) | Ty::Fn(_) => return true,
+            Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue => return Some("a continuation"),
+            Ty::Slots(_, _) | Ty::NewSlots => return Some("a continuation table"),
+            Ty::Owner(_, _, _) => return Some("a region owner"),
+            Ty::Fn(_) => return Some("a closure"),
             Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Atomic(u) | Ty::Array(_, u) => {
                 left.push(u)
             },
@@ -140,7 +222,7 @@ fn is_opaque(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
             _ => (),
         }
     };
-    false
+    None
 }
 
 // More instances than a type of a program holds: an expansive one has no last.
@@ -149,19 +231,25 @@ const INSTANCES: usize = 512;
 // The most a declaration or a block is aligned to: a page.
 pub const PAGE: u64 = 4096;
 
-// The alignment `e` of a block of `t`s: a power of two known as the program is compiled, no less
-// than `t`'s own (W-Align clause 5).
-fn aligned(cx: &mut Cx, e: &Expr, t: TyId) with Alloc, Panic, Report {
+// The alignment `e` that `f` gives a block of `t`s: a power of two known as the program is compiled,
+// no less than `t`'s own (W-Align clause 5).
+fn aligned(cx: &mut Cx, f: &String, e: &Expr, t: TyId) with Alloc, Panic, Report {
     if t == ERROR { return };
+    let least = if cx.is_open() { 1 } else { align(cx, t, 0) };
     let fits = match length(cx, e) {
-        Known(n) => {
-            let least = if cx.is_open() { 1 } else { align(cx, t, 0) };
-            n.is_power_of_two() && least <= n <= PAGE
-        },
+        Known(n) => n.is_power_of_two() && least <= n <= PAGE,
         Hidden => true,
         Length::None => false,
     };
-    if !fits { wrong(Rule::Align, line_of(cx, e)) }
+    if !fits {
+        tells(
+            Rule::Align,
+            line_of(cx, e),
+            || told(
+                f"`{f}`'s alignment is a literal or `usize` `const` power of two from `{show::ty(cx, t)}`'s alignment, {least}, to {PAGE}",
+            ),
+        )
+    }
 }
 
 // The least alignment of a `t`, met `depth` types down.
@@ -207,14 +295,27 @@ enum Does: forget copy {
 // Reports the capabilities of `c` where they are not the one that serves the region of `p`.
 fn serving(cx: &mut Cx, c: &Call, p: TyId, does: Does) with Alloc, Panic, Report {
     let Ty::Ptr(r, _) = cx.ty(p) else { return };
+    let role = if does is Frees { "Free" } else { "Alloc" };
     if c.caps.len() != 1 {
-        cx.wrong(Rule::Arity);
+        tells(
+            Rule::Arity,
+            cx.at,
+            || told(f"`{c.callee}` takes 1 `{role}` capability, {c.caps.len()} given"),
+        );
         return
     };
     let Some(g) = given(cx, &c.caps[0]) else { return };
     let e = effect_of(cx, g);
     let fits = e == name::ALLOC || does is Frees && e == name::FREE;
-    if !fits || served(cx, g) != r { wrong(Rule::Cap, cx.at) }
+    if !fits || served(cx, g) != r {
+        tells(
+            Rule::Cap,
+            place_of(cx, &c.caps[0]),
+            || told(
+                f"`{c.callee}` takes a `{role}` capability serving `{show::region(cx, r)}`, not `{show::cap(cx, g.of, None)}`",
+            ),
+        )
+    }
 }
 
 // The address of what the operand lends or is.
@@ -245,11 +346,26 @@ fn address(cx: &mut Cx, r: Raw, c: &Call, want: Option<TyId>) -> TyId with
                 };
             if bytes {
                 let own = if let Some(clause) = cx.here.clause { clause.own } else { None };
-                let Some(r) = own else { return cx.wrong(Rule::UnsafeScope) };
+                let Some(r) = own else {
+                    return faulty(
+                        Rule::UnsafeScope,
+                        cx.at,
+                        || told(
+                            "`bytes_storage` makes storage of an allocator's own region: write it in a clause of an `Alloc` or `Free` handler without `region`",
+                        ),
+                    )
+                };
                 return cx.types.of(Ty::Ptr(r, U8))
             }
         },
     };
-    wrong(Rule::Type, line_of(cx, &c.args[0]));
-    ERROR
+    faulty(Rule::Type, line_of(cx, &c.args[0]), || {
+        let wants = match r {
+            SlicePtr => "a `&Slice T`",
+            MemPtr => "a `&Mem[r]`",
+            MemIntoPtr => "a `Mem[r]`",
+            _ => "a `&mut Array[n] u8` or a `&mut Slice u8`",
+        };
+        told(f"`{c.callee}` takes {wants}, found `{show::ty(cx, t)}`")
+    })
 }

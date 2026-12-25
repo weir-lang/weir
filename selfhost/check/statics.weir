@@ -1,0 +1,122 @@
+// A `static` (docs/core.md W-Static): it starts as zeros, so they are a value of its type, and
+// outlives every call, so it holds nothing a borrow or an owner's end could take away.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{ExternDecl, Store};
+use check::ctypes::{is_storage};
+use check::cx::{Cx};
+use check::decl::{Fact, Item};
+use check::kind::{parts};
+use check::raw::{opaque};
+use check::report::{Report, Rule, told};
+use check::show;
+use check::say_fact::{fact};
+use check::types::{DataId, Region, Ty, TyId};
+use check::value::{constant};
+use table::{rows};
+
+// Judges `d`, a `static` stored as `s`.
+pub fn judge(cx: &mut Cx, d: &ExternDecl, s: &Store) with Alloc, Panic, Report {
+    let n = &d.name;
+    let name = cx.names.of(n.as_bytes());
+    let Some(Item::Fn(f)) = cx.item(name) else { return };
+    let Ty::Ptr(_, t) = cx.ty(cx.prog.fun(f).ret) else { return };
+    if cx.types.has_error(t) { return };
+    if s.external {
+        if s.sym.is_none() {
+            tells(
+                Rule::Static,
+                d.line,
+                || told(f"`{n}` is C's (`extern static`), so `link \"sym\"` names its symbol"),
+            )
+        };
+        if !is_storage(cx, t) {
+            tells(
+                Rule::Static,
+                d.ret_line,
+                || told(
+                    f"`{n}` is storage C defines, so its type is one C lays out, a number, a `Ptr` to such a type, or an array or struct of them: `{show::ty(cx, t)}` is none",
+                ),
+            )
+        };
+        return
+    };
+    let regions: Buf<Region> = Buf::new();
+    cx.types.regions(t, &mut regions);
+    if let Some(what) = opaque(cx, t) {
+        tells(
+            Rule::Static,
+            d.ret_line,
+            || told(f"`{n}` holds {what}, which its owner's end releases: a `static` has no owner"),
+        )
+    } else if cx.borrows(t) {
+        tells(
+            Rule::Static,
+            d.ret_line,
+            || told(
+                f"`{n}` is a `{show::ty(cx, t)}`, which may hold a borrow: a `static` outlives whatever it would borrow",
+            ),
+        )
+    } else if let Some(&r) = regions.iter().find(|r| !(*r is Region::Heap | Region::Foreign)) {
+        tells(
+            Rule::Static,
+            d.ret_line,
+            || told(
+                f"`{n}` names the region `{show::region(cx, r)}`: a `static` outlives every region but `heap`",
+            ),
+        )
+    } else if let Some(why) = no_zeros(cx, t) {
+        tells(Rule::Static, d.ret_line, || told(f"`{n}` starts as zeros, and {why}"))
+    }
+}
+
+// Whether `f`, of a struct's fields, holds where each is 0.
+fn holds_of_zeros(cx: &Cx, f: Fact) -> Bool with Panic {
+    let (Some(a), Some(b)) = (constant(cx, f.lhs), constant(cx, f.rhs)) else { return false };
+    match f.op {
+        Lt => a < b,
+        Le => a <= b,
+        Gt => a > b,
+        Ge => a >= b,
+        Eq => a == b,
+        Ne => a != b,
+    }
+}
+
+// Why all-zero bytes are no value of `t` that says "nothing yet"; `None` where they are.
+fn no_zeros(cx: &mut Cx, t: TyId) -> Option<String> with Alloc, Panic {
+    let left: Buf<TyId> = Buf::new();
+    let seen: Buf<DataId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        match cx.ty(t) {
+            Ty::Error | Ty::Unit | Ty::Int | Ty::Fixed(_) | Ty::Float(_) | Ty::Bool => (),
+            Ty::Char | Ty::Ptr(_, _) => (),
+            Ty::Atomic(u) | Ty::Array(_, u) => left.push(u),
+            Ty::Named(d, _, args) => {
+                if let Some(v) = cx.prog.variants_of(d).first() {
+                    if cx.types.tys(v.fields).is_empty() { continue };
+                    return Some(
+                        String::from_fmt(
+                            f"zeros are the first variant of an enum, for `{show::ty(cx, t)}` a `{show::text(cx, v.name)}` of zeros: declare an enum whose first variant is empty",
+                        ),
+                    )
+                };
+                for &f in rows(&cx.prog.facts, cx.prog.data(d).invariant) {
+                    if holds_of_zeros(cx, f) { continue };
+                    return Some(
+                        String::from_fmt(
+                            f"zeros break the `invariant {fact(cx, f)}` of `{show::ty(cx, t)}`",
+                        ),
+                    )
+                };
+                // One holding itself by value is W-Type's to report.
+                if seen.contains(&d) { continue };
+                seen.push(d);
+                parts(&cx.prog, &mut cx.types, d, None, args, &mut left)
+            },
+            _ => return Some(String::from_fmt(f"`{show::ty(cx, t)}` has no value of zeros")),
+        }
+    };
+    None
+}

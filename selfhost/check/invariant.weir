@@ -1,0 +1,125 @@
+// What a struct's `invariant` asks where a value of it is made, and where a field it names is written
+// (docs/core.md R-Invariant clauses 2 and 3). check::value assumes it wherever a field is read.
+use std::buf::{Buf};
+use std::string::{Display, String};
+use ast::{Expr, FieldInit};
+use check::cx::{Cx};
+use check::decl::{Fact, FactTerm};
+use check::expr::{bare};
+use check::flow;
+use check::prove::{unmet};
+use check::report::{Rule};
+use check::say_fact;
+use check::show;
+use check::types::{DataId, Ty};
+use check::value::{Bounds, Place, Read, constant, is_constant, number, part, place, read, writes};
+use elab::name::{Name};
+use table::{rows};
+
+// Judges that the literal of `d` whose fields are given `fs`, just evaluated, establishes its
+// invariant.
+pub fn made(cx: &mut Cx, d: DataId, fs: &Buf<FieldInit>) with Alloc, Panic {
+    let facts = cx.prog.data(d).invariant;
+    if facts.len == 0 || cx.here.dead { return };
+    // What a field is given is read once they all are, so one before a write is not known.
+    let from = 0usize;
+    for f in fs, i in 1usize.. { if writes(cx, &f.value) { from = i } };
+    for i in 0..facts.count() {
+        let f = rows(&cx.prog.facts, facts)[i];
+        let l = given(cx, fs, f.lhs, from);
+        let r = given(cx, fs, f.rhs, from);
+        let whole = l is Read::Exactly(_) && r is Read::Exactly(_);
+        if unmet(cx, l, f.op, r).is_none() { continue };
+        let why = if whole {
+            "the facts here do not entail it"
+        } else {
+            "a field it names is not a value of the fact fragment here (an integer literal, local or field, unchanged by evaluating the fields)"
+        };
+        let (n, f) = (show::text(cx, cx.prog.data(d).name), say_fact::fact(cx, f));
+        faults(cx, f"this `{n}` literal must establish its invariant `{f}`, and {why}")
+    }
+}
+
+fn faults<T: Display>(cx: &mut Cx, text: &T) with Alloc, Panic {
+    let why = say_fact::says(cx, &String::from_fmt(text));
+    flow::faults(cx, Rule::Invariant, cx.at, why)
+}
+
+// Side `t` of a fact about the literal whose fields are given `fs`, of which those from `from` on,
+// and constants, are what it holds.
+fn given(cx: &mut Cx, fs: &Buf<FieldInit>, t: FactTerm, from: usize) -> Read with Alloc, Panic {
+    let c = constant(cx, t) ?? return Read::Unknown;
+    let Some(of) = field_of(cx, t) else { return Read::Exactly(number(0).plus(c)) };
+    for f in fs, i in 0.. {
+        if cx.names.of(f.name.as_bytes()) != of { continue };
+        if i < from && !is_constant(cx, &f.value) { return Read::Within(Bounds::none()) };
+        return read(cx, &f.value).plus(c)
+    };
+    Read::Unknown
+}
+
+// The field `t` names.
+fn field_of(cx: &Cx, t: FactTerm) -> Option<Name> with Panic {
+    rows(&cx.prog.names, t.path).first().copied()
+}
+
+// Judges the store of `v`, just evaluated, at the field `p`: every fact that names the field holds
+// after it, all of them assumed before. `fresh`: it is the last to set storage that held none.
+pub fn stored(cx: &mut Cx, p: &Expr, v: &Expr, fresh: Bool) with Alloc, Panic {
+    if cx.here.dead { return };
+    let Expr::Field(b, f) = bare(p) else { return };
+    let base = place(cx, b) ?? return;
+    // Storage set field by field is a value once its last one is.
+    if flow::is_unset(cx, base.root) { return };
+    let Ty::Named(d, _, _) = cx.ty(cx.types.stripped(base.ty)) else { return };
+    let f = cx.names.of(f.as_bytes());
+    let facts = cx.prog.data(d).invariant;
+    for i in 0..facts.count() {
+        let a = rows(&cx.prog.facts, facts)[i];
+        if field_of(cx, a.lhs) != Some(f) && field_of(cx, a.rhs) != Some(f) { continue };
+        let l = after(cx, &base, a.lhs, f, v);
+        let r = after(cx, &base, a.rhs, f, v);
+        if unmet(cx, l, a.op, r).is_some() { may_break(cx, d, a, fresh) }
+    }
+}
+
+fn may_break(cx: &mut Cx, d: DataId, a: Fact, fresh: Bool) with Alloc, Panic {
+    let (n, a) = (show::text(cx, cx.prog.data(d).name), say_fact::fact(cx, a));
+    let what = if fresh { "initialisation" } else { "write" };
+    faults(cx, f"this {what} may break `{n}`'s invariant `{a}`: the facts here do not entail it")
+}
+
+// Reports a store at field `f` of a handler's state, of which the facts have no term, for each fact
+// of its struct `d` that names it.
+pub fn unknown(cx: &mut Cx, d: DataId, f: Name) with Alloc, Panic {
+    for a in &named(cx, d, f) { may_break(cx, d, *a, false) }
+}
+
+// Reports an `&mut` of field `f` of `d`: the code it is lent to could break the invariant unseen.
+pub fn lent(cx: &mut Cx, d: DataId, f: Name) with Alloc, Panic {
+    let Some(&a) = named(cx, d, f).first() else { return };
+    let (n, a, f) = (show::text(cx, cx.prog.data(d).name), say_fact::fact(cx, a), show::text(
+        cx,
+        f,
+    ));
+    faults(
+        cx,
+        f"`&mut` of `{f}` would let code break `{n}`'s invariant `{a}`: assign the field instead",
+    )
+}
+
+// The facts of `d` that name its field `f`.
+fn named(cx: &Cx, d: DataId, f: Name) -> Buf<Fact> with Alloc, Panic {
+    let out: Buf<Fact> = Buf::new();
+    for &a in rows(&cx.prog.facts, cx.prog.data(d).invariant) {
+        if field_of(cx, a.lhs) == Some(f) || field_of(cx, a.rhs) == Some(f) { out.push(a) }
+    };
+    out
+}
+
+// Side `t` of a fact about the struct at `base`, once its field `f` holds `v`.
+fn after(cx: &mut Cx, base: &Place, t: FactTerm, f: Name, v: &Expr) -> Read with Alloc, Panic {
+    if field_of(cx, t) != Some(f) { return part(cx, base, t) };
+    let c = constant(cx, t) ?? return Read::Unknown;
+    read(cx, v).plus(c)
+}

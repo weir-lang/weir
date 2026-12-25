@@ -1,0 +1,210 @@
+// The value of a `const` as its interface states it (docs/core.md R-Interface): literals, arrays,
+// structs with their field names, variants with their payloads. One that takes running code to find
+// has the text its run left, where it has one.
+use std::buf::{Buf};
+use std::bytes::{parse_f32, parse_f64};
+use std::map::{HashMap};
+use std::string::{Display, append_fmt};
+use ast;
+use ast::{BinOp, ConstDecl, Expr, Program};
+use check::cx::{Cx};
+use check::decl::{Item};
+use check::expr::{bare};
+use print_expr::{Binders, Prec, expr_at};
+use token::{F32, IntTy};
+
+// The initialisers of the `const`s of some programs.
+pub struct Consts {
+    by_name: HashMap<&[u8], &Expr>,
+}
+
+// A literal binds no name.
+handler Plain for Binders {
+    fallible fn bind(_name) {}
+    fn unbind() {}
+    fn binds(_name) {
+        false
+    }
+}
+
+impl Consts {
+    pub fn of(ps: &[&Program]) -> Consts with Alloc, Panic {
+        let out = Consts { by_name: HashMap::new() };
+        for p in ps {
+            for i in &p.items {
+                let ast::Item::Const(d) = i else { continue };
+                let Some(e) = init(d) else { continue };
+                out.by_name.insert(d.name.as_bytes(), e);
+            }
+        };
+        out
+    }
+
+    // Appends the value of `d` to `out`; whether it is one followed here.
+    pub fn value(&self, cx: &mut Cx, d: &ConstDecl, out: &mut Buf<u8>) -> Bool with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let from = out.len();
+        if let Some(e) = init(d) { if self.write(cx, e, out) { return true } };
+        out.truncate(from);
+        // One that takes running code was run.
+        let known = cx.evaluated.texts.get(&d.line) ?? return false;
+        out.extend_from_slice(known);
+        true
+    }
+
+    fn write(&self, cx: &mut Cx, e: &Expr, out: &mut Buf<u8>) -> Bool with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let e = bare(e);
+        match e {
+            Expr::Unit | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::ByteStr(_) => {
+                with Plain;
+                expr_at(out, e, 0, Prec::Primary);
+                true
+            },
+            Expr::Borrow(ast::Mutability::Shared, of) if bare(of) is Expr::ByteStr(_) => {
+                self.write(cx, of, out)
+            },
+            Expr::Const(n) => match self.by_name.get(&n.as_bytes()) {
+                Some(of) => self.write(cx, *of, out),
+                None => {
+                    let known = is_variant(cx, n.as_bytes());
+                    if known { out.extend_from_slice(n.as_bytes()) };
+                    known
+                },
+            },
+            Expr::ArrayLit(es) => {
+                out.push(b'[');
+                let all = self.list(cx, es, out);
+                out.push(b']');
+                all
+            },
+            Expr::StructLit(s) => {
+                append_fmt(out, f"{s.name} {{ ");
+                for f in &s.fields, i in 0.. {
+                    if i != 0 { out.extend_from_str(", ") };
+                    append_fmt(out, f"{f.name}: ");
+                    if !self.write(cx, &f.value, out) { return false }
+                };
+                out.extend_from_str(" }");
+                true
+            },
+            Expr::Block(b) if b.stmts.is_empty() => match &b.tail {
+                Some(e) => self.write(cx, e, out),
+                None => false,
+            },
+            Expr::Call(c) if is_variant(cx, c.callee.as_bytes()) => {
+                out.extend_from_slice(c.callee.as_bytes());
+                if c.args.is_empty() { return true };
+                out.push(b'(');
+                let all = self.list(cx, &c.args, out);
+                out.push(b')');
+                all
+            },
+            Expr::FloatLit(t, Some(F32)) => match parse_f32(t) {
+                Ok(x) => float(&x, out),
+                Err(_) => false,
+            },
+            Expr::FloatLit(t, _) => match parse_f64(t) {
+                Ok(x) => float(&x, out),
+                Err(_) => false,
+            },
+            Expr::Call(c) if c.callee.eq_str("ffrom_bits") => {
+                let [a] = c.args.as_slice() else { return false };
+                let Some((false, n)) = self.number(a) else { return false };
+                if c.targs.first() is Some(ast::Ty::Float(F32)) {
+                    float(&f32::from_bits(n.wrap::<u32>()), out)
+                } else {
+                    float(&f64::from_bits(n), out)
+                }
+            },
+            // Of a literal alone: the sign of a computed one is not known here.
+            Expr::Call(c) if c.callee.eq_str("fneg") => {
+                let [a] = c.args.as_slice() else { return false };
+                if !(bare(a) is Expr::FloatLit(_, _)) { return false };
+                out.push(b'-');
+                self.write(cx, a, out)
+            },
+            _ => {
+                let Some((negative, n)) = self.number(e) else { return false };
+                append_fmt(out, f"{if negative { "-" } else { "" }}{n}");
+                true
+            },
+        }
+    }
+
+    fn list(&self, cx: &mut Cx, es: &[Expr], out: &mut Buf<u8>) -> Bool with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        for e in es, i in 0.. {
+            if i != 0 { out.extend_from_str(", ") };
+            if !self.write(cx, e, out) { return false }
+        };
+        true
+    }
+
+    // The integer `e` is, by its sign and its magnitude.
+    fn number(&self, e: &Expr) -> Option<(Bool, u64)> {
+        match bare(e) {
+            Expr::Int(n) => Some(
+                (*n < 0, if *n < 0 { 0 -% n.wrap::<u64>() } else { n.wrap::<u64>() }),
+            ),
+            Expr::IntLit(n, t) => {
+                let signed = t is Some(IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64);
+                let negative = signed && 1 << 63 <= *n;
+                Some((negative, if negative { 0 -% *n } else { *n }))
+            },
+            Expr::Const(n) => self.number(*self.by_name.get(&n.as_bytes())?),
+            Expr::Binary(BinOp::WrapSub, a, b) => {
+                let ((false, a), (false, b)) = (self.number(a)?, self.number(b)?) else {
+                    return None
+                };
+                Some((a < b, a.abs_diff(b)))
+            },
+            Expr::Call(c) => {
+                let [a, b] = c.args.as_slice() else { return None };
+                let ((false, a), (false, b)) = (self.number(a)?, self.number(b)?) else {
+                    return None
+                };
+                let n = match c.callee.as_bytes() {
+                    b"bit_or" => a | b,
+                    b"bit_and" => a & b,
+                    b"bit_xor" => a ^ b,
+                    // A negative literal is what is taken from 0.
+                    b"sub" | b"sub_proved" => return Some((a < b, a.abs_diff(b))),
+                    b"add" | b"add_proved" => a.checked_add(b)?,
+                    b"mul" | b"mul_proved" => a.checked_mul(b)?,
+                    _ => return None,
+                };
+                Some((false, n))
+            },
+            _ => None,
+        }
+    }
+}
+
+// Appends the float `x` as an entry states it, with a `.0` where nothing else says it is no integer.
+pub fn float<T: Display>(x: &T, out: &mut Buf<u8>) -> Bool with Alloc {
+    let text: Buf<u8> = Buf::new();
+    append_fmt(&mut text, x);
+    out.extend_from_slice(&text);
+    if text.iter().all(|b| b'0' <= *b && *b <= b'9' || *b == b'-') { out.extend_from_str(".0") };
+    true
+}
+
+fn init(d: &ConstDecl) -> Option<&Expr> {
+    if !d.body.stmts.is_empty() { return None };
+    match &d.body.tail {
+        Some(e) => Some(&**e),
+        None => None,
+    }
+}
+
+fn is_variant(cx: &mut Cx, n: &[u8]) -> Bool with Alloc, Panic {
+    let n = cx.names.of(n);
+    cx.item(n) is Some(Item::Variant(_, _))
+}

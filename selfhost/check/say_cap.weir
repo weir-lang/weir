@@ -1,0 +1,357 @@
+// How a message names what a unit has once every unit is judged (check::row `By`): its capabilities as
+// it binds them, its locals, and the clause rows of the first (docs/core.md R-BoundSupply clause 3).
+use std::buf::{Buf};
+use std::string::{String, joined};
+use ast;
+use ast::{BoundAttr, Foreign, GroundAtom, GroundSpec};
+use check::carry::{NOTHING, NodeId};
+use check::cx;
+use check::cx::{CapId, Cx, Local, LocalId, Source};
+use check::decl::{Admits, HandlerId, count};
+use check::known::{ground, root};
+use check::limits;
+use check::limits::{TERMINATES, WHOLE, admits_all, bit, is_within, row_of};
+use check::row::{By, Follow, Unit_, cap_at, may_diverge, supplies_of};
+use check::show;
+use check::types::{EffectId, RowAtom, TyId};
+use elab::name;
+use print_ty::{In};
+use table::{List, rows};
+
+// What unit `u` binds.
+pub fn binds(cx: &Cx, u: usize) -> Option<(&Buf<Local>, &Buf<cx::Cap>)> {
+    if cx.here.known && cx.here.row == u { return Some((&cx.locals, &cx.caps)) };
+    for k in &cx.kept { if k.here.row == u { return Some((&k.locals, &k.caps)) } };
+    for p in &cx.past { if p.unit == u { return Some((&p.locals, &p.caps)) } };
+    None
+}
+
+// What unit `u` binds as `b`.
+fn bound(cx: &Cx, u: usize, b: By) -> Option<cx::Cap> with Panic {
+    let (_, caps) = binds(cx, u)?;
+    match b {
+        Installed(_, CapId(c), _) => caps[..].get(usize::from(c)).copied(),
+        Param(i) => caps.iter().find(
+            |c| if let Source::Param(j) = c.from { i == j } else { false },
+        ).copied(),
+        Own => caps.iter().find(|c| c.from is Source::Own).copied(),
+        Canonical(e) => {
+            caps.iter().find(
+                |c| c.from is Source::Canonical && c.of.is_some_and(|o| o.effect == e),
+            ).copied()
+        },
+        Token(_, _) | Frees(_) | Closure(_) | Other => None,
+    }
+}
+
+// The name unit `u` has for `b`.
+pub fn cap(cx: &Cx, f: &Follow, u: usize, b: By) -> String with Alloc, Panic {
+    match b {
+        Token(_, l) => return String::from_fmt(f"{local(cx, u, l)}.alloc"),
+        Frees(l) => return String::from_fmt(f"{local(cx, u, l)}.free"),
+        // Judged where the unit was not kept, whose parameters its declaration has.
+        Param(i) => if let Some(c) = rows(&cx.prog.caps, f.caps_of(cx, u)).get(usize::from(i)) {
+            return show::text(cx, c.name)
+        },
+        _ => (),
+    };
+    if let Some(c) = bound(cx, u, b) { show::text(cx, c.name) } else { key(cx, f, u, b) }
+}
+
+// Its effect at its arguments: `Cell<Int>`.
+pub fn key(cx: &Cx, f: &Follow, u: usize, b: By) -> String with Alloc, Panic {
+    match b {
+        Token(_, _) => return show::text(cx, name::ALLOC),
+        Frees(_) => return show::text(cx, name::FREE),
+        // A `const`'s are the root's, numbered by their effects.
+        Param(e) if f.units[u].is is Unit_::Other => return show::effect(cx, EffectId(e)),
+        _ => (),
+    };
+    if let Some(of) = bound(cx, u, b).and_then(|c| c.of) { return show::cap(cx, of, None) };
+    match f.effect_of(cx, u, b) {
+        Some(e) => show::effect(cx, e),
+        None => String::from_str("a capability"),
+    }
+}
+
+pub fn local(cx: &Cx, u: usize, l: LocalId) -> String with Alloc, Panic {
+    let (ls, _) = binds(cx, u) ?? return String::from_str("<value>");
+    match ls[..].get(usize::from(l.0)) {
+        Some(l) if l.name != name::NONE => show::text(cx, l.name),
+        _ => String::from_str("<value>"),
+    }
+}
+
+// How many capabilities unit `u` had made where it bound `l`.
+pub fn born(cx: &Cx, u: usize, l: LocalId) -> Option<u32> {
+    let (ls, _) = binds(cx, u)?;
+    ls[..].get(usize::from(l.0)).map(|x| x.born)
+}
+
+pub fn local_ty(cx: &Cx, u: usize, l: LocalId) -> Option<TyId> {
+    let (ls, _) = binds(cx, u)?;
+    ls[..].get(usize::from(l.0)).map(|x| x.ty)
+}
+
+// `x: T`.
+pub fn typed(cx: &Cx, u: usize, l: LocalId) -> String with Alloc, Panic {
+    let (ls, _) = binds(cx, u) ?? return String::from_str("<value>");
+    let Some(x) = ls[..].get(usize::from(l.0)) else { return String::from_str("<value>") };
+    String::from_fmt(f"{local(cx, u, l)}: {show::ty(cx, x.ty)}")
+}
+
+// The name of value parameter `i` of unit `u`.
+pub fn param(cx: &Cx, f: &Follow, u: usize, i: u32) -> String with Alloc, Panic {
+    match f.param_of(cx, u, i) {
+        Some(p) => show::text(cx, p.name),
+        None => local(cx, u, LocalId(i)),
+    }
+}
+
+// A limit as its source writes it.
+pub fn limit(cx: &Cx, l: Admits) -> String with Alloc, Panic {
+    show::text(cx, l.written)
+}
+
+// What the clauses of a capability may do, as a message lists it: what a bound leaves open, the
+// ground atoms, then the effects by name.
+pub struct Row {
+    // Its own effect, which is told first.
+    own: Option<(String, EffectId)>,
+    // Each with what it admits, and whether inference may narrow it.
+    open: Buf<(String, Admits, Bool)>,
+    ground: u8,
+    named: Buf<(String, EffectId)>,
+}
+
+const GROUND: [GroundAtom; 7] = [
+    GroundAtom::Heap,
+    GroundAtom::Block,
+    GroundAtom::Io,
+    GroundAtom::Halt,
+    GroundAtom::Thread,
+    GroundAtom::Diverge,
+    GroundAtom::Foreign,
+];
+
+pub fn ground_name(g: GroundAtom) -> Str {
+    match g {
+        Heap => "heap",
+        Block => "block",
+        Io => "io",
+        Halt => "halt",
+        Thread => "thread",
+        Diverge => "diverge",
+        Foreign => "foreign",
+    }
+}
+
+impl Row {
+    pub fn new() -> Row with Alloc {
+        Row { own: None, open: Buf::new(), ground: 0, named: Buf::new() }
+    }
+
+    fn effect(&mut self, name: String, e: EffectId) with Alloc {
+        if !self.named.iter().any(|n| n.0 == name) { self.named.push((name, e)) }
+    }
+
+    // All of it.
+    pub fn text(&self, cx: &Cx) -> String with Alloc, Panic {
+        self.listed(cx, None)
+    }
+
+    // What of it `l` excludes.
+    pub fn outside(&self, cx: &Cx, l: Admits) -> String with Alloc, Panic {
+        self.listed(cx, Some(l))
+    }
+
+    fn listed(&self, cx: &Cx, l: Option<Admits>) -> String with Alloc, Panic {
+        let out: Buf<String> = Buf::new();
+        if let Some((s, e)) = &self.own {
+            if !l.is_some_and(|l| admits_all(cx, l, *e)) { out.push(s.clone()) }
+        };
+        let more = l.is_some_and(|l| {
+            self.ground & !l.ground != 0
+                || !l.only && self.named.iter().any(|n| !admits_all(cx, l, n.1))
+        });
+        for (s, a, inferred) in &self.open {
+            // Inference narrows a private parameter's for what else there is to fail alone.
+            if let Some(l) = l { if *inferred && more || is_within(cx, *a, l) { continue } };
+            out.push(s.clone())
+        };
+        let ground = if let Some(l) = l { self.ground & !l.ground } else { self.ground };
+        for &g in &GROUND {
+            if ground & bit(g) != 0 { out.push(String::from_str(ground_name(g))) }
+        };
+        for (s, e) in &self.named {
+            if let Some(l) = l { if admits_all(cx, l, *e) { continue } };
+            if !out.contains(s) { out.push(s.clone()) }
+        };
+        String::from_fmt(f"{joined(&out, ", ")}")
+    }
+}
+
+// The clause row of `b`, as unit `u` has it; `own`: its own effect first among them.
+pub fn row(cx: &mut Cx, f: &Follow, u: usize, b: By, own: Bool) -> Row with Alloc, Panic {
+    let out = Row::new();
+    if own { out.own = f.effect_by(cx, u, b).map(|e| (key(cx, f, u, b), e)) };
+    clauses(cx, f, u, b, &mut Buf::new(), &mut out);
+    out.named.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+    out
+}
+
+fn charged(cx: &Cx, f: &Follow, u: usize, b: By, out: &mut Row) with Alloc, Panic {
+    if let Some(e) = f.effect_by(cx, u, b) { out.effect(key(cx, f, u, b), e) }
+}
+
+fn clauses(cx: &mut Cx, f: &Follow, u: usize, b: By, met: &mut Buf<CapId>, out: &mut Row) with
+    Alloc,
+    Panic,
+{
+    match b {
+        Param(i) => {
+            if f.units[u].is is Unit_::Other { return rooted(cx, f, EffectId(i), out) };
+            let t = cap_at(cx, f.caps_of(cx, u), i) ?? return;
+            if f.is_root(cx, u) { return rooted(cx, f, t.effect, out) };
+            let bound = cx.types.bound_of(t.bound);
+            if let Some(row) = bound.row { return declared(cx, row, out) };
+            let ends = cx.types.attrs.at(bound.attrs).iter().any(|a| *a is BoundAttr::Terminates);
+            let l = if ends { TERMINATES } else { WHOLE };
+            let public = if let Unit_::Fn(g) = f.units[u].is {
+                cx.prog.fun(g).public
+            } else {
+                false
+            };
+            out.open.push((opened(cx, RowAtom::Rest(None, spec(l.ground))), l, !public))
+        },
+        Installed(h, c, _) => {
+            if met.contains(&c) { return };
+            met.push(c);
+            does(cx, f, h, out);
+            for &d in &Buf::from_slice(supplies_of(cx, f.given_to(u, c))) {
+                charged(cx, f, u, d, out);
+                clauses(cx, f, u, d, met, out)
+            };
+            // Its clauses run what the owners in its state have their storage by.
+            let a = f.install_of(u, c) ?? return;
+            for &n in &f.values(cx, a) { if n != NOTHING { backs(cx, f, u, n, met, out) } }
+        },
+        Canonical(e) => {
+            if may_diverge(cx, e) { out.ground |= bit(GroundAtom::Diverge) };
+            for &d in &Buf::from_slice(supplies_of(cx, f.given_canon(u, e))) {
+                charged(cx, f, u, d, out);
+                clauses(cx, f, u, d, met, out)
+            }
+        },
+        Token(n, _) => backs(cx, f, u, n, met, out),
+        Frees(_) | Own | Closure(_) | Other => (),
+    }
+}
+
+// Adds what stands behind the owners that value `n` holds.
+fn backs(cx: &mut Cx, f: &Follow, u: usize, n: NodeId, met: &mut Buf<CapId>, out: &mut Row) with
+    Alloc,
+    Panic,
+{
+    for &d in &f.carries(cx, u, n, false).known {
+        charged(cx, f, u, d, out);
+        clauses(cx, f, u, d, met, out)
+    }
+}
+
+fn spec(atoms: u8) -> Option<GroundSpec> {
+    if atoms == WHOLE.ground { None } else { Some(GroundSpec { except: false, atoms }) }
+}
+
+fn opened(cx: &Cx, a: RowAtom) -> String with Alloc, Panic {
+    let RowAtom::Rest(ns, g) = a else { return String::new() };
+    let ns = ns.map(|ns| {
+        let out: Buf<String> = Buf::new();
+        for &n in cx.types.names.at(ns) { out.push(show::text(cx, n)) };
+        out
+    });
+    String::from_fmt(&In(&ast::BoundRowAtom::Rest(ns, g)))
+}
+
+// What the clauses of `h` do by themselves.
+fn does(cx: &mut Cx, f: &Follow, h: HandlerId, out: &mut Row) with Alloc, Panic {
+    let s = f.units_of(h);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) { runs(cx, f, v, out) }
+}
+
+// What the glue of a value of type `t` does by itself, in `out`.
+pub fn glue(cx: &mut Cx, f: &Follow, t: TyId, out: &mut Row) with Alloc, Panic {
+    for &v in &Buf::from_slice(f.glues_of(t)) { runs(cx, f, v, out) }
+}
+
+fn runs(cx: &mut Cx, f: &Follow, v: usize, out: &mut Row) with Alloc, Panic {
+    for &a in &f.acts(v) {
+        for &m in &f.atoms_of(cx, a, None) {
+            match m {
+                Ground(g) => out.ground |= bit(g),
+                Effect(e) => out.effect(show::effect(cx, e), e),
+            }
+        };
+        if f.is_endless(cx, a) { out.ground |= bit(GroundAtom::Diverge) }
+    }
+}
+
+// What the root's capability of `e` does: its handler's, or that of the one the program links.
+fn rooted(cx: &mut Cx, f: &Follow, e: EffectId, out: &mut Row) with Alloc, Panic {
+    if let Some(r) = root(cx, cx.prog.effect(e).name) { out.ground |= r.ground };
+    for i in 0..cx.prog.handlers.len() {
+        let h = cx.prog.handlers[i];
+        if h.foreign != Some(Foreign::Link) || !h.effect.is_some_and(|x| x.effect == e) {
+            continue
+        };
+        does(cx, f, HandlerId(count(i)), out)
+    }
+}
+
+fn declared(cx: &mut Cx, row: List<RowAtom>, out: &mut Row) with Alloc, Panic {
+    for &a in &Buf::from_slice(cx.types.atoms.at(row)) {
+        match a {
+            Name(n) => if let Some(g) = ground(cx, n) {
+                out.ground |= bit(g)
+            } else if let Some(e) = cx.effect_named(n) {
+                out.effect(show::text(cx, n), e)
+            },
+            Rest(_, _) => {
+                let one = cx.types.atoms.id(&[a]);
+                let l = row_of(cx, one);
+                out.open.push((opened(cx, a), l, false))
+            },
+        }
+    }
+}
+
+// The row `row` as a bound writes it.
+pub fn written(cx: &mut Cx, row: List<RowAtom>) -> String with Alloc, Panic {
+    let out = Row::new();
+    declared(cx, row, &mut out);
+    out.named.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+    out.text(cx)
+}
+
+// What both `own`, a list, and `l` admit, as a row lists it.
+pub fn admitted_in(cx: &Cx, own: Admits, l: Admits) -> Row with Alloc, Panic {
+    let out = Row::new();
+    out.ground = own.ground & l.ground;
+    for &e in rows(&cx.prog.effect_ids, own.listed) {
+        if limits::admits(cx, l, e) { out.effect(show::effect(cx, e), e) }
+    };
+    out.named.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+    out
+}
+
+// What `l` admits, as a row lists it.
+pub fn admitted(cx: &Cx, l: Admits) -> Row with Alloc, Panic {
+    let out = Row::new();
+    if l.only { out.ground = l.ground };
+    for &e in rows(&cx.prog.effect_ids, l.listed) {
+        if l.only { out.effect(show::effect(cx, e), e) }
+    };
+    if !l.only { out.open.push((opened(cx, RowAtom::Rest(None, spec(l.ground))), l, false)) };
+    out.named.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+    out
+}

@@ -1,0 +1,189 @@
+// Closures handed on, whose bodies run on what their captures are by then (docs/core.md W-ClosureBorrow
+// clauses 6 to 8). The literal was judged where it is written: the body is gone over again only where code
+// between made an `&mut` that it captured lead elsewhere.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::id::{BitSet};
+use check::cx::{Cx, LocalId};
+use check::excl::{meets};
+use check::lent::{Run};
+use check::origin;
+use check::origin::{NONE, ValId};
+use check::path::{SELF};
+use check::web::{Dep, End, Held, How, LIVE, Path, What, slot};
+use table::{rows};
+
+// A body that runs again: its rows, and the exclusive loans that the closure came with.
+struct Body {
+    lo: usize,
+    hi: usize,
+    holds: BitSet<Dep>,
+    // What captured each of those that it was made without.
+    led: Buf<(LocalId, Dep)>,
+}
+
+pub struct Again {
+    // The rows after which such a literal was made, each with what was known there.
+    at: Buf<usize>,
+    then: Buf<Option<Path>>,
+    runs: Buf<Body>,
+    // The loan and the shape that the body of a closure leaves ended in what it captured, the first of
+    // each, which it may run on again.
+    spent: Buf<Spent>,
+}
+
+pub struct Spent: forget copy {
+    // The closure, a row of the trace's bodies.
+    code: usize,
+    pub by: LocalId,
+    pub of: Dep,
+    pub end: End,
+}
+
+impl Spent {
+    pub fn is_shape(&self) -> Bool {
+        self.end.how is How::Reshaped
+    }
+}
+
+impl Again {
+    pub fn new(cx: &Cx) -> Again with Alloc, Panic {
+        let out = Again { at: Buf::new(), then: Buf::new(), runs: Buf::new(), spent: Buf::new() };
+        let made = cx.here.trace.literals();
+        for r in &cx.here.trace.rows {
+            match r.act {
+                Runs(Some(row)) => out.asks(row),
+                // A task takes its copies where its literal is (R-Held clause 4).
+                Calls(k) => if origin::hands_task(cx, k) {
+                    for v in rows(&cx.here.trace.lists, cx.here.trace.calls[usize::from(k)].args) {
+                        if *v == NONE { continue };
+                        if let Some(b) = cx.here.trace.code(*v) { out.asks(made[b].lo) }
+                    }
+                },
+                _ => (),
+            }
+        };
+        out
+    }
+
+    fn asks(&mut self, row: usize) with Alloc {
+        if self.at.contains(&row) { return };
+        self.at.push(row);
+        self.then.push(None)
+    }
+}
+
+// What local `d` held where the literal of closure `b` was made.
+pub fn copied(cx: &Cx, r: &Run, b: usize, d: Dep) -> Buf<Held> with Alloc, Panic {
+    let row = cx.here.trace.literals()[b].lo;
+    if let Some(i) = r.again.at.iter().position(|&x| x == row) {
+        if let Some(then) = &r.again.then[i] { return Buf::from_slice(r.u.web.of(then, d)) }
+    };
+    Buf::new()
+}
+
+// The code goes on to row `at`.
+pub fn goes(r: &mut Run, at: usize) with Alloc, Panic {
+    if r.again.at.is_empty() { return };
+    if let Some(i) = r.again.at.iter().position(|&x| x == at) {
+        let there = &mut r.again.then[i];
+        *there = Some(r.u.now.clone())
+    };
+    r.u.captured = match r.again.runs.iter().find(|b| b.lo <= at && at < b.hi) {
+        Some(b) => b.holds.clone(),
+        None => BitSet::new(),
+    }
+}
+
+// The body of the closure made after row `row` runs from row `at` on; whether that is judged again, as what
+// it captured leads elsewhere by now.
+pub fn runs(cx: &mut Cx, r: &mut Run, row: usize, at: usize) -> Bool with Alloc, Panic {
+    let b = cx.here.trace.made_after(row) ?? return false;
+    let i = r.again.at.iter().position(|&x| x == row) ?? return false;
+    let l = cx.here.trace.literals()[b];
+    let holds: BitSet<Dep> = BitSet::new();
+    let led: Buf<(LocalId, Dep)> = Buf::new();
+    for x in &captured(cx, l.lo, l.hi, l.depth) {
+        let d = r.dep(if *x == SELF { What::Fields } else { slot(*x) });
+        let Some(then) = &r.again.then[i] else { return false };
+        let was = Buf::from_slice(r.u.web.of(then, d));
+        for h in &r.u.of(d) {
+            if h.end != LIVE || !r.u.is_excl(h.of) { continue };
+            holds.insert(h.of);
+            if !was.iter().any(|w| w.of == h.of) { led.push((*x, h.of)) }
+        }
+    };
+    if led.is_empty() { return false };
+    let lo = at + 1;
+    let hi = lo + (l.hi - l.lo);
+    r.again.runs.retain(|b| b.lo != lo);
+    r.again.runs.push(Body { lo, hi, holds, led });
+    true
+}
+
+// The capture, and the loan it was given since its closure was made, through which row `row` of a body that
+// ran again ended loan `d`.
+pub fn given(r: &Run, row: u32, d: Dep) -> Option<(LocalId, Dep)> with Panic {
+    let row = usize::from(row);
+    let b = r.again.runs.iter().find(|b| b.lo <= row && row < b.hi)?;
+    let of = &r.u.loan(d)?.at.base;
+    for &(x, given) in &b.led {
+        let at = &(r.u.loan(given) ?? continue).at;
+        if given != d && (meets(&at.base, of) || meets(&at.behind, of)) { return Some((x, given)) }
+    };
+    None
+}
+
+// The body of a closure is left at row `at`.
+pub fn leaves(cx: &mut Cx, r: &mut Run, at: usize) with Alloc, Panic {
+    let ls = cx.here.trace.literals();
+    let inner: Option<usize> = None;
+    for l in &ls, i in 0usize.. {
+        if l.lo <= at && at < l.hi && inner.is_none_or(|k| ls[k].depth < l.depth) {
+            inner = Some(i)
+        }
+    };
+    let code = inner ?? return;
+    let l = ls[code];
+    for &by in &captured(cx, l.lo, l.hi, l.depth) {
+        if by == SELF { continue };
+        let d = r.dep(slot(by));
+        for h in &r.u.web.whole(&r.u.now, &r.u.of(d)) {
+            if h.end == LIVE { continue };
+            let s = Spent { code, by, of: h.of, end: r.u.web.end_of(h.end) };
+            let row = usize::from(s.end.row);
+            if row < l.lo || row >= l.hi { continue };
+            if !s.is_shape() && (!(s.end.how is How::Written) || r.u.loan(s.of).is_none()) {
+                continue
+            };
+            if r.again.spent.iter().any(|t| t.code == code && t.is_shape() == s.is_shape()) {
+                continue
+            };
+            r.again.spent.push(s)
+        }
+    }
+}
+
+// What the closure `v`, handed on, left so.
+pub fn spent(cx: &Cx, r: &Run, v: ValId) -> Buf<Spent> with Alloc, Panic {
+    let out: Buf<Spent> = Buf::new();
+    let b = cx.here.trace.code(v) ?? return out;
+    for s in &r.again.spent { if s.code == b { out.push(*s) } };
+    out
+}
+
+// The locals around it that the closure whose body is rows `lo..hi` names.
+fn captured(cx: &Cx, lo: usize, hi: usize, depth: u32) -> Buf<LocalId> with Alloc, Panic {
+    let out: Buf<LocalId> = Buf::new();
+    for r in &cx.here.trace.rows[lo..hi] {
+        let l = match r.act {
+            Names(l) | Gone(l, _) => l,
+            Takes(_, l) => l.place.root,
+            Reads(_, p) | Stores(p, _, _) => p.root,
+            _ => continue,
+        };
+        let around = l == SELF || origin::is_local(l) && cx.local_of(l).depth < depth;
+        if around && !out.contains(&l) { out.push(l) }
+    };
+    out
+}

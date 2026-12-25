@@ -4,13 +4,17 @@
 //
 // A row is copied, never borrowed across a judgement, and a list in one is a `Span` of its table.
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{BitSet};
 use std::map::{HashMap};
+use std::set::{HashSet};
 use ast::{Destr, Dispatch, Evaluable, FactOp, Foreign, Kind, Policy, Recv};
 use check::types::{CapTy, ConstId, DataId, EffectId, Inst, ParamId, Region, RegionId, Ty, TyId};
 use check::footprint::{Write};
 use check::types::{Types};
-use elab::name::{Name};
+use elab::name;
+use elab::name::{MAIN, Name};
 use elab::wide::{Wide};
 use table::{List, Span, rows};
 
@@ -37,7 +41,7 @@ pub enum Item: forget copy {
     Limit(LimitId),
 }
 
-// Where an item is written: `given` for the prelude, whose bodies are not judged again.
+// Where an item is written: `given` for the prelude and std, whose bodies are not judged again.
 pub struct Site: forget copy {
     pub line: u32,
     pub given: Bool,
@@ -65,6 +69,13 @@ pub struct TParam: forget copy {
     pub canon: Span<CanonBound>,
     pub default: Option<TyId>,
     pub line: u32,
+    // Its `drops` names' (`place::nth`).
+    pub drops_line: u32 = 0,
+    // The type whose field a `comptime for` has it for.
+    pub part_of: Option<TyId> = None,
+    // Whether its values may be handed an op that declares a `keep` parameter, whose clause sees the type
+    // and may store in one past a shared borrow (R-Store clause 13).
+    pub kept: Bool = false,
 }
 
 impl TParam {
@@ -82,6 +93,7 @@ pub struct Reflect: forget copy {
 pub struct CanonBound: forget copy {
     pub effect: EffectId,
     pub args: List<TyId>,
+    pub line: u32,
 }
 
 pub enum Held: forget copy {
@@ -94,11 +106,19 @@ pub enum Held: forget copy {
 pub struct Param: forget copy {
     pub name: Name,
     pub ty: TyId,
+    // Whether it is code whose type says it takes no abort.
+    pub calm: Bool,
     pub held: Held,
     pub keep: Bool,
     pub mutable: Bool,
     pub out: Bool,
     pub line: u32,
+    // Its type's.
+    pub ty_line: u32,
+    // What the `fn` type it is written at admits (R-Envelope clause 12).
+    pub within: Option<Admits> = None,
+    // What that type calls the capabilities it takes.
+    pub takes: Span<Name> = Span { at: 0, len: 0 },
 }
 
 pub struct CapParam: forget copy {
@@ -106,7 +126,11 @@ pub struct CapParam: forget copy {
     // `None` where it names no effect, which is reported at the declaration.
     pub ty: Option<CapTy>,
     pub reserve: Bool,
+    // Whether its bound, if it has one, is its effect's default, not written.
+    pub bare: Bool,
     pub line: u32,
+    // Its bound's.
+    pub bound_line: u32,
 }
 
 // A comparison a signature or a struct declares (R-EntryFact, R-EnsureFact, R-Invariant).
@@ -140,7 +164,12 @@ pub struct Fn: forget copy {
     pub site: Site,
     pub public: Bool,
     pub test: Bool,
+    // `export "C"`.
+    pub exported: Bool,
+    // `unsafe fn` (R-UnsafeScope clause 12).
+    pub promised: Bool,
     pub evaluable: Evaluable,
+    pub copies_const: Bool = false,
     pub tparams: Span<TParam>,
     pub caps: Span<CapParam>,
     pub params: Span<Param>,
@@ -151,10 +180,32 @@ pub struct Fn: forget copy {
     pub writes: Span<Write>,
     // What an `extern` declares.
     pub foreign: Option<Extern>,
-    // What `within B` holds it to.
+    // What `within B` holds it to, and where that is written.
     pub limit: Option<Admits>,
-    // Whether the type of a callback it takes has a limit of its own.
-    pub vouched: Bool,
+    pub limit_at: u32 = 0,
+    // The row of `Prog::published` that stands for its body, which is not here.
+    pub entry: Option<u32>,
+}
+
+impl Fn {
+    // Whether the root gives it its capabilities: `main`, a test or what C calls (W-Root).
+    pub fn is_root(self) -> Bool {
+        self.test || self.exported || self.name == MAIN
+    }
+}
+
+// What std publishes of a function (check::entry).
+pub struct Published: forget copy {
+    pub diverges: Bool,
+    // The ops that may abort it, each its capability parameter's, by the place of that.
+    pub aborts: Span<(u32, Name)>,
+    // The parameters whose owners' backings it runs, a bit each (R-Owner clause 9).
+    pub enters: u64,
+    // Its capability parameters whose `panic` halts, a bit each, where its signature leaves that open
+    // (R-Bound clause 4).
+    pub halts: u64,
+    // Every line, in `Prog::texts`.
+    pub lines: Span<u8>,
 }
 
 // What a function's result may borrow of its arguments, a bit for each parameter (R-Escape clause 2).
@@ -165,16 +216,26 @@ pub struct Lends: forget copy {
     pub inner: u64,
     // Whether one is a range of elements, a loan of its own (R-Loan clause 28).
     pub ranged: Bool,
+    // Where it is all one: its bounds, over the parameters.
+    pub range: Option<(FactTerm, FactTerm)>,
     // The parameter and the field of what it points to whose elements one is a range of.
     pub of: Option<(u32, Name)>,
 }
 
 // What one that declares no origins may.
-pub const ALL: Lends = Lends { whole: 0xffff_ffff_ffff_ffff, inner: 0, ranged: false, of: None };
+pub const ALL: Lends = Lends {
+    whole: 0xffff_ffff_ffff_ffff,
+    inner: 0,
+    ranged: false,
+    range: None,
+    of: None,
+};
 
 pub struct Extern: forget copy {
     // Whether it links a C symbol.
     pub linked: Bool,
+    // Whether an abort may cross its frames.
+    pub unwinds: Bool,
     // The effects and ground atoms its row names; `None`: undeclared.
     pub row: Option<Span<Name>>,
 }
@@ -182,6 +243,8 @@ pub struct Extern: forget copy {
 pub struct Variant: forget copy {
     pub name: Name,
     pub fields: List<TyId>,
+    // Its fields' names; empty where they have none.
+    pub names: List<Name>,
     pub line: u32,
 }
 
@@ -228,6 +291,8 @@ pub struct Op: forget copy {
     // clauses 5 and 6).
     pub state: Option<Bool>,
     pub row: Option<Span<Name>>,
+    // The place of its first name, which the others' follow.
+    pub row_line: u32,
     pub terminates: Bool,
     pub ensures: Span<Fact>,
     pub line: u32,
@@ -273,6 +338,8 @@ pub struct Handler: forget copy {
     pub foreign: Option<Foreign>,
     pub clauses: Span<Clause>,
     pub finally: Bool,
+    // The fields its clauses name (check::reentry).
+    pub reads: Span<Name>,
 }
 
 // An effect at its type arguments, defaults filled.
@@ -293,6 +360,9 @@ pub struct Canon: forget copy {
     pub of: EffectAt,
     pub handler: HandlerId,
     pub args: List<TyId>,
+    // Where it names its handler, and the first of the arguments there (`place::nth`).
+    pub handler_line: u32,
+    pub targs_line: u32,
 }
 
 pub struct Const: forget copy {
@@ -301,6 +371,8 @@ pub struct Const: forget copy {
     pub ty: TyId,
     // Its value where a length may name it.
     pub length: Option<u64>,
+    // How many bytes it is, or views, where it is text or a view and that is known.
+    pub bytes: Option<u64>,
 }
 
 pub struct Limit: forget copy {
@@ -316,13 +388,26 @@ pub struct Admits: forget copy {
     pub listed: Span<EffectId>,
     pub only: Bool,
     pub ground: u8,
-    // Whether its edges hold S.
+    // Whether its edges hold A, and S.
+    pub aborts: Bool,
     pub suspends: Bool,
+    // As its source writes it; `NONE`: nothing does.
+    pub written: Name = name::NONE,
 }
 
+// One of `Prog::admitted`: limits that admit the same are one.
+pub struct AdmitsId(pub u32): forget copy;
+
+impl Eq for AdmitsId = DeriveEq;
+
 pub struct Prog {
+    pub admitted: Buf<Admits>,
     pub fns: Buf<Fn>,
     pub datas: Buf<Data>,
+    // Those of `datas` that stand for the types a declaration names and nothing declares, by that name.
+    // Bodies name none: there they are of no type.
+    pub lost: Buf<(Name, DataId)>,
+    pub declares: Bool,
     pub effects: Buf<Effect>,
     pub handlers: Buf<Handler>,
     pub consts: Buf<Const>,
@@ -340,10 +425,23 @@ pub struct Prog {
     pub facts: Buf<Fact>,
     pub fact_consts: Buf<FactConst>,
     pub writes: Buf<Write>,
+    pub published: Buf<Published>,
+    pub aborts: Buf<(u32, Name)>,
+    pub texts: Buf<u8>,
+    // How many effects the prelude has, the first of them.
+    pub rooted: u32,
     // The name of each region binder.
     pub regions: Buf<Name>,
+    // Those that no binder opened: a new owner's, called what takes it is.
+    pub unbound: BitSet<usize>,
+    // Those a `fn` type binds, where a value of it is called: it is the value's own still.
+    // And those that only a trial of a loop's body made.
+    pub reopened: BitSet<usize>,
+    // The symbols of the C functions its externs link and it exports, which `fn_addr` takes.
+    pub symbols: HashSet<Name>,
     // The effects whose handlers `canon` finds (check::canon).
     pub traits: Buf<EffectId>,
+    is_trait: HashSet<EffectId>,
     // The first item of each name; a second one is reported (check::read).
     items: HashMap<Name, Item>,
     // The places in `canons` of those that may serve a type.
@@ -356,6 +454,7 @@ struct Head: forget copy {
     data: Option<DataId>,
 }
 
+impl Clone for Prog = DeriveClone;
 impl Eq for Head = DeriveEq;
 impl Hash for Head = DeriveHash;
 
@@ -364,14 +463,26 @@ pub fn count(n: usize) -> u32 with Panic {
 }
 
 impl Prog {
+    // Handlers of `e` are found by `canon` declarations.
+    pub fn adds_trait(&mut self, e: EffectId) with Alloc {
+        if self.is_trait.insert(e) { self.traits.push(e) }
+    }
+
+    pub fn is_trait(&self, e: EffectId) -> Bool {
+        self.is_trait.contains(&e)
+    }
+
     pub fn new() -> Prog with Alloc {
         Prog {
+            admitted: Buf::new(),
             fns: Buf::new(),
             datas: Buf::new(),
             effects: Buf::new(),
             handlers: Buf::new(),
             consts: Buf::new(),
             canons: Buf::new(),
+            lost: Buf::new(),
+            declares: true,
             serving: HashMap::new(),
             limits: Buf::new(),
             tparams: Buf::new(),
@@ -386,8 +497,16 @@ impl Prog {
             facts: Buf::new(),
             fact_consts: Buf::new(),
             writes: Buf::new(),
+            published: Buf::new(),
+            aborts: Buf::new(),
+            texts: Buf::new(),
+            symbols: HashSet::new(),
+            rooted: 0,
             regions: Buf::new(),
+            unbound: BitSet::new(),
+            reopened: BitSet::new(),
             traits: Buf::new(),
+            is_trait: HashSet::new(),
             items: HashMap::new(),
         }
     }
@@ -410,8 +529,33 @@ impl Prog {
         Region::Of(r)
     }
 
+    // The region of a new owner that no binder names, given for what is called `n`.
+    pub fn unbound_region(&mut self, n: Name) -> Region with Alloc, Panic {
+        self.unbound.insert(self.regions.len());
+        self.region(n)
+    }
+
+    // The region `n` of a `fn` type, where a value of it is called.
+    pub fn reopened_region(&mut self, n: Name) -> Region with Alloc, Panic {
+        self.reopened.insert(self.regions.len());
+        self.region(n)
+    }
+
     pub fn fun(&self, f: FnId) -> Fn with Panic {
         self.fns[usize::from(f.0)]
+    }
+
+    // What std publishes of `f`; none of a function whose body is judged.
+    pub fn published(&self, f: FnId) -> Option<Published> with Panic {
+        Some(self.published[usize::from(self.fun(f).entry?)])
+    }
+
+    // The lines std publishes of `f`, each ended.
+    pub fn lines(&self, f: FnId) -> &[u8] with Panic {
+        match self.published(f) {
+            Some(p) => rows(&self.texts, p.lines),
+            None => &[],
+        }
     }
 
     pub fn data(&self, d: DataId) -> Data with Panic {
@@ -458,6 +602,11 @@ impl Prog {
     pub fn fields(&self, d: DataId) -> &[Param] with Panic {
         let Shape::Struct(fs) = self.datas[usize::from(d.0)].shape else { return &[] };
         rows(&self.params, fs)
+    }
+
+    // Whether `d` stands for a type that nothing declares.
+    pub fn is_lost(&self, d: DataId) -> Bool {
+        self.lost.iter().any(|l| l.1 == d)
     }
 
     pub fn variants_of(&self, d: DataId) -> &[Variant] with Panic {
@@ -518,6 +667,40 @@ impl Prog {
         // A count that is not the parameters' is reported where the arguments are written.
         for (p, t) in of.iter().zip(ts.tys(args).iter()) { i.types.push((*p, *t)) };
         i
+    }
+
+    // Settles which type parameters are `kept`, once every capability and bound is read.
+    pub fn settle_kept(&mut self, ts: &Types) with Alloc, Panic {
+        let keeping: HashSet<EffectId> = HashSet::new();
+        for i in 0..self.effects.len() {
+            let e = EffectId(count(i));
+            let keeps = rows(&self.effect_ids, self.effect(e).includes).iter().any(
+                |x| rows(&self.ops, self.effect(*x).ops).iter().any(
+                    |o| rows(&self.params, o.params).iter().any(|p| p.keep),
+                ),
+            );
+            if keeps {
+                keeping.insert(e);
+            }
+        };
+        if keeping.is_empty() { return };
+        let left: Buf<TyId> = Buf::new();
+        for c in &self.caps {
+            let t = c.ty ?? continue;
+            if keeping.contains(&t.effect) { left.extend_from_slice(ts.tys(t.args)) }
+        };
+        for i in 0..self.tparams.len() {
+            for b in rows(&self.canon_bounds, self.tparams[i].canon) {
+                if !keeping.contains(&b.effect) { continue };
+                self.tparams[i].kept = true;
+                left.extend_from_slice(ts.tys(b.args))
+            }
+        };
+        while let Some(t) = left.pop() {
+            if !ts.has_params(t) { continue };
+            if let Ty::Param(p) = ts.get(t) { self.tparams[usize::from(p.0)].kept = true };
+            ts.inside(t, &mut left)
+        }
     }
 
     // Settles which structs are owned, once every field is read.

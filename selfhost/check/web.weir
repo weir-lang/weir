@@ -1,0 +1,402 @@
+// What each storage and value of a unit may borrow, along each of its paths: nodes, and the set each
+// one holds of them (docs/core.md R-Escape clauses 1 and 5 to 8). A loan is a node too. What ends one
+// takes it out of every set and leaves it there ended, by what ended it, for a later use to find.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{BitSet, DeriveId, Id, Interner, ListInterner};
+use check::cx::{LocalId};
+use check::origin::{InstId, ValId};
+use table::{List};
+
+pub struct Dep(pub u32): forget copy;
+
+impl Id for Dep = DeriveId;
+impl Eq for Dep = DeriveEq;
+impl Hash for Dep = DeriveHash;
+
+pub enum What: forget copy {
+    // A local's storage, and an operand no local holds.
+    Slot(u32),
+    Made(u32),
+    // An instance, and its state.
+    Inst(u32),
+    State(u32),
+    // What was handed to an instance as a task, which may run until its `with` ends.
+    Tasks(u32),
+    // What the captures of a closure's literal held where it was made, those a task takes a copy of.
+    Copies(u32),
+    // The state of the handler whose code it is, or the struct that drop glue ends; and what the
+    // fields there borrow.
+    Own,
+    Fields,
+    // What a borrow that the unit received points to: storage around it, a row of the stand-ins.
+    Behind(u32),
+    // What the callback of a lock is lent, by the lock's local.
+    Payload(u32),
+    Loan(u32),
+    // The shapes of a storage: one that a write may change is another after (R-ShapeStable).
+    Shape(u32),
+    // Reached past a handle, or in a `shared` receiver's state.
+    Shared,
+    // An owner in it draws its storage from the instance, or as one that parameter `.0` brought does.
+    Backing(u32),
+    Backed(u32),
+    // What an allocator's own region is made of, lent to it.
+    Region,
+    // Read by a closure's body out of what that captured: it borrows what that does where the body runs,
+    // which its literal does not say (W-ClosureBorrow clause 6).
+    Captured,
+    // Code that only the unit's caller sees may have entered the instance whose state it borrows: a row
+    // of what is noted for it (check::meets).
+    Met(u32),
+    // It may hold exclusive loan `.0` still, though it holds one taken through that: only a path here
+    // made it (R-Loan clause 29).
+    Past(u32),
+    // What holds, on each path, which loans lie no more below the cursor they were taken below; and that
+    // loan `.0` does not (clause 29).
+    Cursors,
+    Astray(u32),
+}
+
+impl What {
+    // Whether it says something of what holds it, and is nothing to borrow.
+    pub fn is_mark(self) -> Bool {
+        self.is_owner()
+            || self is What::Met(_)
+                | What::Past(_)
+                | What::Shape(_)
+                | What::Shared
+                | What::Region
+                | What::Captured
+                | What::Astray(_)
+    }
+
+    // Whether it says that an owner is there.
+    pub fn is_owner(self) -> Bool {
+        self is What::Backing(_) | What::Backed(_)
+    }
+}
+
+impl Eq for What = DeriveEq;
+impl Hash for What = DeriveHash;
+
+pub fn slot(l: LocalId) -> What {
+    What::Slot(l.0)
+}
+
+pub fn made(v: ValId) -> What {
+    What::Made(v.0)
+}
+
+pub fn inst(i: InstId) -> What {
+    What::Inst(i.0)
+}
+
+pub enum How: forget copy {
+    // By a write, or another borrow.
+    Written,
+    // By a use that may enter the instance whose state it borrows: that use is the fault.
+    Entered,
+    // The same of the instance that capability parameter `.0` names, which a bound `shared` allows.
+    Asked(u32),
+    // With its storage, moved or ended.
+    Moved,
+    // By a write that may change the shape it is of (R-ShapeStable).
+    Reshaped,
+}
+
+// What ended a node: the row that did, and the line of that.
+pub struct End: forget copy {
+    pub how: How,
+    pub row: u32,
+    pub line: u32,
+}
+
+pub struct EndId(pub u32): forget copy;
+
+impl Id for EndId = DeriveId;
+impl Eq for EndId = DeriveEq;
+impl Hash for EndId = DeriveHash;
+impl Eq for How = DeriveEq;
+impl Hash for How = DeriveHash;
+impl Eq for End = DeriveEq;
+impl Hash for End = DeriveHash;
+
+// Not ended.
+pub const LIVE: EndId = EndId(0);
+
+// A node held, or what is left of it.
+pub struct Held: forget copy {
+    pub of: Dep,
+    pub end: EndId,
+}
+
+impl Eq for Held = DeriveEq;
+impl Hash for Held = DeriveHash;
+
+const EMPTY: List<Held> = List(0);
+
+// The state of one path.
+pub struct Path {
+    // What each node holds, by node: none that holds nothing.
+    sets: Buf<(Dep, List<Held>)>,
+}
+
+impl Path {
+    pub fn new() -> Path with Alloc {
+        Path { sets: Buf::new() }
+    }
+
+    fn at(&self, d: Dep) -> Result<usize, usize> {
+        self.sets.as_slice().binary_search_by(|s| s.0.0.cmp(&d.0))
+    }
+}
+
+impl Clone for Path {
+    fn clone(&self) -> Path with Alloc {
+        Path { sets: Buf::from_slice(&self.sets) }
+    }
+}
+
+// The nodes of a unit and the sets of them.
+pub struct Web {
+    nodes: Interner<Dep, What>,
+    held: ListInterner<List<Held>, Held>,
+    ends: Interner<EndId, End>,
+    pub loans: BitSet<Dep>,
+}
+
+impl Web {
+    pub fn new() -> Web with Alloc, Panic {
+        let ends: Interner<EndId, End> = Interner::new();
+        ends.id(End { how: How::Moved, row: 0, line: 0 });
+        Web { nodes: Interner::new(), held: ListInterner::new(), ends, loans: BitSet::new() }
+    }
+
+    pub fn dep(&mut self, w: What) -> Dep with Alloc, Panic {
+        let d = self.nodes.id(w);
+        if w is What::Loan(_) {
+            self.loans.insert(d);
+        };
+        d
+    }
+
+    pub fn what(&self, d: Dep) -> What with Panic {
+        *self.nodes.at(d)
+    }
+
+    pub fn end_of(&self, e: EndId) -> End with Panic {
+        *self.ends.at(e)
+    }
+
+    // What `d` holds.
+    pub fn of(&self, p: &Path, d: Dep) -> &{self} [Held] with Panic {
+        self.held.at(self.set(p, d))
+    }
+
+    fn set(&self, p: &Path, d: Dep) -> List<Held> with Panic {
+        match p.at(d) {
+            Ok(i) => p.sets[i].1,
+            Err(_) => EMPTY,
+        }
+    }
+
+    // `d` holds `hs` and nothing else.
+    pub fn put(&mut self, p: &mut Path, d: Dep, hs: Buf<Held>) with Alloc, Panic {
+        hs.sort_by_key(|h| (h.of.0, h.end.0));
+        hs.dedup();
+        let l = self.held.id(&hs);
+        match (p.at(d), hs.is_empty()) {
+            (Ok(_), true) => self.clears(p, d),
+            (Ok(i), false) => p.sets[i].1 = l,
+            (Err(_), true) => (),
+            (Err(i), false) => p.sets.insert(i, (d, l)),
+        }
+    }
+
+    // `d` holds `hs` too; whether any was new.
+    pub fn add(&mut self, p: &mut Path, d: Dep, hs: &[Held]) -> Bool with Alloc, Panic {
+        let all = Buf::from_slice(self.of(p, d));
+        let n = all.len();
+        for h in hs { if !all.contains(h) { all.push(*h) } };
+        let more = all.len() != n;
+        if more { self.put(p, d, all) };
+        more
+    }
+
+    pub fn holds(&mut self, p: &mut Path, d: Dep, of: Dep) with Alloc, Panic {
+        self.add(p, d, &[Held { of, end: LIVE }]);
+    }
+
+    pub fn clears(&mut self, p: &mut Path, d: Dep) with Free {
+        if p.at(d).is_ok() { p.sets.retain(|s| s.0 != d) }
+    }
+
+    // Changes what every node but those in `spare` holds.
+    fn maps(&mut self, p: &mut Path, spare: &BitSet<Dep>, of: Dep, to: Held) with Alloc, Panic {
+        let was = Held { of, end: LIVE };
+        for i in 0..p.sets.len() {
+            let (d, l) = p.sets[i];
+            if !self.held.at(l).contains(&was) || spare.contains(d) { continue };
+            let hs = Buf::from_slice(self.held.at(l));
+            hs.retain(|h| *h != was);
+            if !hs.contains(&to) { hs.push(to) };
+            hs.sort_by_key(|h| (h.of.0, h.end.0));
+            p.sets[i].1 = self.held.id(&hs)
+        }
+    }
+
+    // `d` ends by `e`: what holds it, but `spare`, holds what is left of it.
+    pub fn ends(&mut self, p: &mut Path, d: Dep, e: End, spare: &BitSet<Dep>) with Alloc, Panic {
+        let end = self.ends.id(e);
+        self.maps(p, spare, d, Held { of: d, end })
+    }
+
+    // Instance state `d` is entered again by `e`: each entry is a fault of what still holds it.
+    pub fn reenters(&mut self, p: &mut Path, d: Dep, e: End, spare: &BitSet<Dep>) with
+        Alloc,
+        Panic,
+    {
+        let end = self.ends.id(e);
+        for &x in &self.holders(p) {
+            if !spare.contains(x) && self.is_entered(self.of(p, x), d) {
+                self.add(p, x, &[Held { of: d, end }]);
+            }
+        }
+    }
+
+    // Whether anything holds instance state `d` past an entry.
+    pub fn was_entered(&self, p: &Path, d: Dep) -> Bool with Panic {
+        p.sets.iter().any(|s| self.is_entered(self.held.at(s.1), d))
+    }
+
+    fn is_entered(&self, hs: &[Held], d: Dep) -> Bool with Panic {
+        hs.iter().any(|h| h.of == d && h.end != LIVE && self.end_of(h.end).how is How::Entered)
+    }
+
+    // Loan `d` ends by `e`. A value on its way to where it is used was made before that, and holds the loan
+    // still, beside what is left of it.
+    pub fn ends_loan(&mut self, p: &mut Path, d: Dep, e: End) with Alloc, Panic {
+        let on: BitSet<Dep> = BitSet::new();
+        for s in &p.sets {
+            if self.what(s.0) is What::Made(_) {
+                on.insert(s.0);
+            }
+        };
+        self.marks(p, d, e, &on, true);
+        self.ends(p, d, e, &on)
+    }
+
+    // Something entered the instance whose state `d` is, by `e`: what holds it holds that too, those in
+    // `some` alone where `within`, else all but those.
+    pub fn marks(&mut self, p: &mut Path, d: Dep, e: End, some: &BitSet<Dep>, within: Bool) with
+        Alloc,
+        Panic,
+    {
+        let end = self.ends.id(e);
+        let (live, mark) = (Held { of: d, end: LIVE }, Held { of: d, end });
+        for i in 0..p.sets.len() {
+            let (x, l) = p.sets[i];
+            let hs = self.held.at(l);
+            if some.contains(x) != within || !hs.contains(&live) || hs.contains(&mark) { continue };
+            let hs = Buf::from_slice(hs);
+            hs.push(mark);
+            hs.sort_by_key(|h| (h.of.0, h.end.0));
+            p.sets[i].1 = self.held.id(&hs)
+        }
+    }
+
+    // What holds `d` holds `to` in its place.
+    pub fn renames(&mut self, p: &mut Path, d: Dep, to: Dep) with Alloc, Panic {
+        self.maps(p, &BitSet::new(), d, Held { of: to, end: LIVE })
+    }
+
+    // What the two hold apart: the nodes that hold something on both paths, and not the same.
+    pub fn differ(&self, a: &Path, b: &Path) -> Buf<Dep> with Alloc, Panic {
+        let out: Buf<Dep> = Buf::new();
+        for &(d, l) in &a.sets {
+            let m = self.set(b, d);
+            if m != l && m != EMPTY { out.push(d) }
+        };
+        out
+    }
+
+    // Whether anything holds `d`.
+    pub fn is_held(&self, p: &Path, d: Dep) -> Bool with Panic {
+        let was = Held { of: d, end: LIVE };
+        for s in &p.sets { if self.held.at(s.1).contains(&was) { return true } };
+        false
+    }
+
+    // The loans that something holds.
+    pub fn held_loans(&self, p: &Path) -> BitSet<Dep> with Alloc, Panic {
+        let out: BitSet<Dep> = BitSet::new();
+        for s in &p.sets {
+            for h in self.held.at(s.1) {
+                if h.end == LIVE && self.loans.contains(h.of) {
+                    out.insert(h.of);
+                }
+            }
+        };
+        out
+    }
+
+    // What `d` holds that has not ended.
+    pub fn live(&self, p: &Path, d: Dep) -> BitSet<Dep> with Alloc, Panic {
+        let out: BitSet<Dep> = BitSet::new();
+        for h in self.of(p, d) {
+            if h.end == LIVE {
+                out.insert(h.of);
+            }
+        };
+        out
+    }
+
+    // `from`, what those hold, and on.
+    pub fn reach(&self, p: &Path, from: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let out = from.clone();
+        let left: Buf<Dep> = Buf::new();
+        for d in from { left.push(d) };
+        while let Some(d) = left.pop() {
+            for h in self.of(p, d) { if h.end == LIVE && out.insert(h.of) { left.push(h.of) } }
+        };
+        out
+    }
+
+    // All that a value holding `from` comes to, what ended included.
+    pub fn whole(&self, p: &Path, from: &[Held]) -> Buf<Held> with Alloc, Panic {
+        let out = Buf::from_slice(from);
+        let i = 0usize;
+        while i < out.len() {
+            let h = out[i];
+            i += 1;
+            if h.end != LIVE { continue };
+            for &k in self.of(p, h.of) { if !out.contains(&k) { out.push(k) } }
+        };
+        out
+    }
+
+    // The nodes that hold something, in order.
+    pub fn holders(&self, p: &Path) -> Buf<Dep> with Alloc {
+        let out: Buf<Dep> = Buf::new();
+        for s in &p.sets { out.push(s.0) };
+        out
+    }
+
+    // Only the nodes that `keep` says hold on.
+    pub fn forgets(&self, p: &mut Path, keep: fn(What) -> Bool) with Panic, Free {
+        p.sets.retain(|s| keep(*self.nodes.at(s.0)))
+    }
+
+    // Adds to `a` what `b` knows; whether any was new.
+    pub fn learns(&mut self, a: &mut Path, b: &Path) -> Bool with Alloc, Panic {
+        let news = false;
+        for &(d, l) in &b.sets {
+            if self.set(a, d) == l { continue };
+            let hs = Buf::from_slice(self.held.at(l));
+            news |= self.add(a, d, &hs)
+        };
+        news
+    }
+}

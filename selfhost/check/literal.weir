@@ -3,24 +3,31 @@
 use std::buf::{Buf};
 use std::bytes::{parse_f32, parse_f64};
 use std::string::{String};
-use ast::{BinOp, Expr, Lane, NewExpr, NewInit, StructLitExpr, Ty as Written};
+use ast::{BinOp, CapArg, Expr, Lane, NewExpr, NewInit, StructLitExpr, Ty as Written};
 use builtin::{Op};
 use check::builtin::{allocator};
-use check::cx::{Cx};
-use check::decl::{Item, Param};
+use check::cx::{Awaited, Cx, faulty};
+use check::decl::{Item, Param, Variant, count};
 use check::closure::{passed};
+use check::droprow;
 use check::edge;
 use check::expr::{bare, expect_at, expr, line_of, unless_group};
 use check::bound::{instantiable};
+use check::fix::{has};
+use check::invariant;
 use check::formed::{formed};
 use check::owner::{unbranded};
 use check::raw::{is_raw};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, told};
 use check::row;
 use check::same::{admits, alike, opened};
+use check::show;
+use check::show::{Whom};
 use check::types::{BOOL, DataId, ERROR, F32, F64, INT, Inst, Len, NEVER, Region, Ty, TyId};
-use check::written::{written_all};
+use check::written::{written_at};
+use elab::name;
 use elab::name::{Name};
+use place::{NOWHERE};
 use refuse::{Refuse};
 use table::{List};
 use token::{FloatTy, IntTy};
@@ -39,7 +46,25 @@ pub fn int(cx: &mut Cx, n: u64, suffix: Option<IntTy>, want: Option<TyId>) -> Ty
         (None, _) => Ty::Int,
     };
     let most = if let Ty::Fixed(i) = of { greatest(i) } else { greatest(IntTy::I64) };
-    if most < n { wrong(Rule::IntLit, cx.at) };
+    if most < n {
+        tells(
+            Rule::IntLit,
+            cx.at,
+            || match of {
+                Ty::Fixed(i) => {
+                    let least = if i is I8 | I16 | I32 | I64 | Isize {
+                        String::from_fmt(f"-{most + 1}")
+                    } else {
+                        String::from_str("0")
+                    };
+                    told(
+                        f"integer literal `{n}` is out of range for `{i.name()}` ({least}..={most})",
+                    )
+                },
+                _ => told(f"integer literal `{n}` is out of range for `Int`"),
+            },
+        )
+    };
     cx.types.of(of)
 }
 
@@ -58,6 +83,7 @@ fn greatest(i: IntTy) -> u64 {
 
 // A float literal, whose nearest value is finite.
 pub fn float(cx: &mut Cx, digits: &[u8], suffix: Option<FloatTy>, want: Option<TyId>) -> TyId with
+    Alloc,
     Report,
 {
     let single = match suffix {
@@ -69,7 +95,15 @@ pub fn float(cx: &mut Cx, digits: &[u8], suffix: Option<FloatTy>, want: Option<T
     } else {
         parse_f64(digits).is_ok_and(|x| x.is_finite())
     };
-    if !finite { wrong(Rule::Type, cx.at) };
+    if !finite {
+        tells(
+            Rule::Type,
+            cx.at,
+            || told(
+                f"float literal `{String::from_utf8_lossy(digits)}` rounds to infinity in `{if single { "f32" } else { "f64" }}`",
+            ),
+        )
+    };
     if suffix.is_none() && want == Some(ERROR) { return ERROR };
     if single { F32 } else { F64 }
 }
@@ -93,14 +127,22 @@ pub fn placed(cx: &mut Cx, e: &Expr, region: Option<Region>, want: Option<TyId>)
     let t = match bare(e) {
         Expr::StructLit(s) => structure(cx, s, region, None),
         Expr::Var(n) => match variant_named(cx, n) {
-            Some((d, v)) => variant(cx, d, v, &Buf::new(), &Buf::new(), true, region, None),
+            Some((d, v)) => {
+                variant(cx, d, v, (&Buf::new(), NOWHERE), &Buf::new(), true, region, None)
+            },
             None => expr(cx, e, want),
         },
         Expr::Call(c) => match variant_named(cx, &c.callee) {
             Some((d, v)) => {
-                if !c.caps.is_empty() { wrong(Rule::Arity, cx.at) };
+                if !c.caps.is_empty() {
+                    tells(
+                        Rule::Arity,
+                        cx.at,
+                        || told(f"variant `{c.callee}` takes no capabilities"),
+                    )
+                };
                 let bare = !c.targs.is_empty() && c.caps.is_empty() && c.args.is_empty();
-                variant(cx, d, v, &c.targs, &c.args, bare, region, None)
+                variant(cx, d, v, (&c.targs, c.targs_line), &c.args, bare, region, None)
             },
             None => expr(cx, e, want),
         },
@@ -141,14 +183,24 @@ impl Home {
         Home { of: d, inst, fixed: placed.is_some(), lost: false }
     }
 
-    // The payload `x`, declared of type `t`, in this home: the first that has a region fixes it.
-    fn holds(&mut self, cx: &mut Cx, x: &Expr, t: TyId) with Alloc, Panic, Report, Refuse {
+    // The payload `x`, declared of type `t` as `what`, in this home: the first that has a region fixes
+    // it.
+    fn holds(&mut self, cx: &mut Cx, x: &Expr, what: Awaited, t: TyId) with
+        Alloc,
+        Panic,
+        Report,
+        Refuse,
+    {
+        let n = match what {
+            Field(n, _) | Argument(_, Whom::Variant(n)) => n,
+            _ => name::NONE,
+        };
         let homed = cx.types.has_home(t);
         let want = cx.types.at(t, &self.inst);
         let into = if homed && self.fixed { Some(self.inst.home) } else { None };
         let got = placed(cx, x, into, unless_group(cx, want));
-        cx.here.body.pending.push(got);
-        passed(cx, x, got, true);
+        cx.waits(got, what, line_of(cx, x));
+        passed(cx, x, got, Some(n));
         if !homed {
             expect_at(cx, line_of(cx, x), want, got);
             return
@@ -156,7 +208,7 @@ impl Home {
         let rs: Buf<Region> = Buf::new();
         cx.types.regions(got, &mut rs);
         if !rs.is_empty() {
-            if !self.settles(cx, x, rs[0]) { return }
+            if !self.settles(cx, x, rs[0], n, got) { return }
         } else if cx.types.has_error(got) && !self.fixed {
             self.lost = true
         };
@@ -169,7 +221,8 @@ impl Home {
     fn owned(&mut self, cx: &mut Cx, x: &Expr, f: Param) with Alloc, Panic, Report, Refuse {
         let want = cx.types.at(f.ty, &self.inst);
         let got = expr(cx, x, Some(want));
-        cx.here.body.pending.push(got);
+        let of = cx.prog.data(self.of).name;
+        cx.waits(got, Awaited::Field(f.name, of), line_of(cx, x));
         if got == ERROR {
             self.lost = true;
             return
@@ -177,23 +230,41 @@ impl Home {
         let own = if bare(x) is Expr::Var(_) {
             cx.types.brand(got)
         } else if is_new_owner(cx, x) {
-            Some(cx.prog.region(f.name))
+            Some(cx.prog.unbound_region(f.name))
         } else {
             None
         };
         match own {
-            Some(r) => if !self.settles(cx, x, r) { return },
-            None => wrong(Rule::Home, line_of(cx, x)),
+            Some(r) => if !self.settles(cx, x, r, f.name, got) { return },
+            None => tells(
+                Rule::Home,
+                line_of(cx, x),
+                || told(
+                    f"owner field `{show::text(cx, f.name)}` takes an owner local or a new owner (`pool[c]()`), whose region becomes the value's home",
+                ),
+            ),
         };
         let want = cx.types.at(f.ty, &self.inst);
         let got = opened(&mut cx.types, want, got);
         expect_at(cx, line_of(cx, x), want, got)
     }
 
-    // Whether region `r`, of the payload `x`, is the home; reported where it is another.
-    fn settles(&mut self, cx: &Cx, x: &Expr, r: Region) -> Bool with Report {
+    // Whether region `r`, of the payload `x` of type `t` in the field or variant `n`, is the home;
+    // reported where it is another.
+    fn settles(&mut self, cx: &Cx, x: &Expr, r: Region, n: Name, t: TyId) -> Bool with
+        Alloc,
+        Panic,
+        Report,
+    {
         if self.fixed && self.inst.home != r {
-            wrong(Rule::Home, line_of(cx, x));
+            let home = self.inst.home;
+            tells(
+                Rule::Home,
+                line_of(cx, x),
+                || told(
+                    f"field `{show::text(cx, n)}: {show::ty(cx, t)}` is in region `{show::region(cx, r)}`, but the value's home is `{show::region(cx, home)}`",
+                ),
+            );
             return false
         };
         self.inst.home = r;
@@ -201,10 +272,13 @@ impl Home {
         true
     }
 
-    // The literal's type, where `targs` are what it takes.
-    fn finish(self, cx: &mut Cx, targs: List<TyId>) -> TyId with Alloc, Panic, Report {
+    // The literal's type, where `targs` are what it takes, written from the place `first` on.
+    fn finish(self, cx: &mut Cx, targs: List<TyId>, first: u32) -> TyId with Alloc, Panic, Report {
         let d = cx.prog.data(self.of);
-        if !instantiable(cx, d.tparams, targs) || self.lost && d.homed { return ERROR };
+        cx.targs = first;
+        let fit = instantiable(cx, d.tparams, targs, Whom::Item(d.name));
+        cx.targs = NOWHERE;
+        if !fit || self.lost && d.homed { return ERROR };
         // One no payload and no place gave a home is in the code's own region (clause 10).
         let open = !self.fixed && self.inst.home == Region::Home;
         let home = if open { cx.here.ambient } else { self.inst.home };
@@ -232,55 +306,84 @@ pub fn structure(
     want: Option<TyId>,
 ) -> TyId with Alloc, Panic, Report, Refuse {
     let n = cx.names.of(s.name.as_bytes());
-    fields(cx, n, &s.targs, &s.fields, region, want)
+    fields(cx, n, (&s.targs, s.targs_line), &s.fields, region, want)
 }
 
 // A literal of the struct named `n`.
 fn fields(
     cx: &mut Cx,
     n: Name,
-    targs: &Buf<Written>,
+    // And the first's place (`place::nth`).
+    targs: (&Buf<Written>, u32),
     given: &Buf<ast::FieldInit>,
     region: Option<Region>,
     want: Option<TyId>,
 ) -> TyId with Alloc, Panic, Report, Refuse {
+    let own = n;
     let d = match cx.item(n) {
         Some(Item::Data(d)) if cx.prog.data(d).shape is check::decl::Shape::Struct(_) => d,
-        _ => return cx.wrong(Rule::Name),
+        _ => return faulty(Rule::Name, cx.at, || told(f"unknown struct `{show::text(cx, n)}`")),
     };
     // Its `unsafe` code's invariant is made there (R-UnsafeScope clause 6).
     if !cx.here.unsafe_ && is_raw(cx, d) {
-        cx.wrong(Rule::UnsafeScope);
+        tells(
+            Rule::UnsafeScope,
+            cx.at,
+            || if n == name::LAYOUT {
+                told(
+                    f"`Layout` is the request an allocator is handed: safe code forwards the one it holds, and only `unsafe` code makes one (`layout_of`, `layout_array`, `layout_new`)",
+                )
+            } else {
+                told(
+                    f"`{show::text(cx, n)}` holds a raw pointer: build one inside `unsafe {{ … }}`, or through its functions",
+                )
+            },
+        )
     };
     let declared: Buf<Param> = Buf::from_slice(cx.prog.fields(d));
     let names: Buf<Name> = Buf::new();
     for f in given {
         let n = cx.names.of(f.name.as_bytes());
-        if names.contains(&n) { wrong(Rule::Name, f.line) };
+        if names.contains(&n) {
+            tells(Rule::Name, f.line, || told(f"field `{f.name}` is given twice"))
+        };
         names.push(n)
     };
     for f in &declared {
         if !names.contains(&f.name) {
-            cx.wrong(Rule::Arity);
+            tells(
+                Rule::Arity,
+                cx.at,
+                || told(
+                    f"this `{show::text(cx, n)}` literal does not give field `{show::text(cx, f.name)}`",
+                ).early(),
+            );
             break
         }
     };
-    let targs = written_all(cx, targs);
+    let (targs, first) = targs;
+    let targs = written_at(cx, targs, first);
     let owned = cx.prog.data(d).owned;
     let home = Home::new(cx, d, targs, region, want);
     let pending = cx.here.body.pending.len();
     for f in given, &n in &names {
         match declared.iter().find(|p| p.name == n).copied() {
             Some(p) if owned && cx.ty(p.ty) is Ty::Owner(_, _, _) => home.owned(cx, &f.value, p),
-            Some(p) => home.holds(cx, &f.value, p.ty),
+            Some(p) => home.holds(cx, &f.value, Awaited::Field(p.name, own), p.ty),
             None => {
-                wrong(Rule::Name, f.line);
+                let of = cx.prog.data(d).name;
+                tells(
+                    Rule::Name,
+                    f.line,
+                    || told(f"`{show::text(cx, of)}` has no field `{f.name}`"),
+                );
                 expr(cx, &f.value, None);
             },
         }
     };
     cx.here.body.pending.truncate(pending);
-    home.finish(cx, targs)
+    invariant::made(cx, d, given);
+    home.finish(cx, targs, first)
 }
 
 // Variant `v` of `d` at `args`; `bare`: written with no parentheses.
@@ -288,30 +391,40 @@ pub fn variant(
     cx: &mut Cx,
     d: DataId,
     v: u32,
-    targs: &Buf<Written>,
+    targs: (&Buf<Written>, u32),
     args: &Buf<Expr>,
     bare: Bool,
     region: Option<Region>,
     want: Option<TyId>,
 ) -> TyId with Alloc, Panic, Report, Refuse {
-    let held = cx.prog.variant(d, v).fields;
+    let Variant { name: called, fields: held, .. } = cx.prog.variant(d, v);
     let n = cx.types.tys(held).len();
-    let targs = written_all(cx, targs);
+    let (targs, first) = targs;
+    let targs = written_at(cx, targs, first);
     // One with no payload is written without arguments.
     let fits = if bare { n == 0 } else { args.len() == n };
-    if !fits { wrong(Rule::Arity, cx.at) };
+    if !fits {
+        tells(Rule::Arity, cx.at, || {
+            let v = show::text(cx, called);
+            if bare {
+                told(f"variant `{v}` takes {n} arguments")
+            } else {
+                told(f"variant `{v}` takes {n} arguments, {args.len()} given")
+            }
+        })
+    };
     let home = Home::new(cx, d, targs, region, want);
     let pending = cx.here.body.pending.len();
     for x in args, i in 0.. {
         if i < n {
             let t = cx.types.tys(held)[i];
-            home.holds(cx, x, t)
+            home.holds(cx, x, Awaited::Argument(count(i), Whom::Variant(called)), t)
         } else {
             expr(cx, x, None);
         }
     };
     cx.here.body.pending.truncate(pending);
-    home.finish(cx, targs)
+    home.finish(cx, targs, first)
 }
 
 // `[e, …]`: its elements are of the type its place expects, else of the first's that has a value.
@@ -321,7 +434,13 @@ pub fn array(cx: &mut Cx, es: &Buf<Expr>, want: Option<TyId>) -> TyId with
     Report,
     Refuse,
 {
-    if es.is_empty() { return cx.wrong(Rule::Type) };
+    if es.is_empty() {
+        return faulty(
+            Rule::Type,
+            cx.at,
+            || told(f"an array literal has at least one element: write `array_empty<T>()`"),
+        )
+    };
     let elem = if let Some(w) = want {
         match cx.ty(w) {
             Ty::Array(_, t) => Some(t),
@@ -332,8 +451,10 @@ pub fn array(cx: &mut Cx, es: &Buf<Expr>, want: Option<TyId>) -> TyId with
         None
     };
     let met = false;
-    for e in es {
+    let pending = cx.here.body.pending.len();
+    for e in es, i in 0u32.. {
         let got = expr(cx, e, elem);
+        cx.waits(got, Awaited::Element(i), line_of(cx, e));
         match elem {
             Some(t) => {
                 // Of a payload whose home is open still, the first value gives it (R-Home clause 10).
@@ -348,6 +469,7 @@ pub fn array(cx: &mut Cx, es: &Buf<Expr>, want: Option<TyId>) -> TyId with
         };
         met |= got != NEVER
     };
+    cx.here.body.pending.truncate(pending);
     let a = cx.types.of(Ty::Array(Len::Lit(u64::from(es.len())), elem ?? NEVER));
     if formed(cx, a) { a } else { ERROR }
 }
@@ -359,15 +481,18 @@ pub fn new_(cx: &mut Cx, n: &NewExpr, want: Option<TyId>) -> TyId with
     Report,
     Refuse,
 {
-    let Some(r) = allocator(cx, &n.cap) else { return ERROR };
+    let Some(r) = allocator(cx, &n.cap, &"new") else { return ERROR };
     let name = cx.names.of(n.name.as_bytes());
     let t = match &n.init {
-        NewInit::Struct(fs) => fields(cx, name, &n.targs, fs, Some(r), None),
+        NewInit::Struct(fs) => fields(cx, name, (&n.targs, n.targs_line), fs, Some(r), None),
         NewInit::Variant(args) => {
-            let Some(Item::Variant(d, v)) = cx.item(name) else { return cx.wrong(Rule::Name) };
+            let Some(Item::Variant(d, v)) = cx.item(name) else {
+                return faulty(Rule::Name, cx.at, || told(f"unknown variant `{n.name}`"))
+            };
+            let targs = (&n.targs, n.targs_line);
             match args {
-                Some(args) => variant(cx, d, v, &n.targs, args, false, Some(r), None),
-                None => variant(cx, d, v, &n.targs, &Buf::new(), true, Some(r), None),
+                Some(args) => variant(cx, d, v, targs, args, false, Some(r), None),
+                None => variant(cx, d, v, targs, &Buf::new(), true, Some(r), None),
             }
         },
         NewInit::Value(e) => {
@@ -375,11 +500,25 @@ pub fn new_(cx: &mut Cx, n: &NewExpr, want: Option<TyId>) -> TyId with
             expr(cx, e, inner)
         },
     };
+    if !has(cx, &n.cap) { return ERROR };
     let act = cx.row.next_act();
     row::uses(cx, &n.cap);
+    row::stores(cx, t);
+    // The value waits for its storage, and an allocation that aborts ends it (R-DropRow).
+    let what = Awaited::Stored(giver(cx, &n.cap));
+    let waits = droprow::strands(cx, &n.cap, t, what);
+    if waits { cx.waits(t, what, cx.at) };
     edge::follows(cx, act, &[]);
+    if waits {
+        cx.here.body.pending.pop();
+    };
     let t = unbranded(cx, t);
     cx.types.of(Ty::Boxed(r, t))
+}
+
+// What a message calls the capability `c` that gives storage.
+pub fn giver(cx: &mut Cx, c: &CapArg) -> Name with Alloc, Panic {
+    cx.names.of(show::cap_arg(c).as_bytes())
 }
 
 // A comparison, or wrapping arithmetic.

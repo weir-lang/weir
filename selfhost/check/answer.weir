@@ -1,0 +1,391 @@
+// Whether the body of each `with` is one that its handler's clauses may resume (docs/core.md R-Clause
+// clauses 8 to 11). The clauses see its value as a type of which they know nothing, and its run by
+// `resume` alone: what they do with either is what they assume of it, and each `with` answers for it.
+//
+// Not judged: a body that moves the task to another thread where a clause keeps a value over it
+// (R-Migrate), and one branch of a clause that ends a value another keeps.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Edges, GroundAtom, Kind};
+use check::cx::{CapId, Cx, LocalId};
+use check::decl::{HandlerId};
+use check::edge::{Broken, broken, fault, faults_at, guarded};
+use check::droprow::{ended_in};
+use check::limits::{bit};
+use check::pool::{needs};
+use check::report::{Report, Rule, Told, told};
+use check::row::{By, Did, Follow, Unit_};
+use check::say_bound;
+use check::say_cap::{binds};
+use check::say_conform;
+use check::say_edge;
+use check::show;
+use check::supply::{Need, What};
+use check::types::{Ty, TyId};
+use check::unseen::{waiting};
+use table::{rows};
+
+// What the clauses of a handler assume of the bodies of its `with`s.
+pub struct Assumed: forget copy {
+    // Where one resumes, no abort, no suspension and no loop without an end may come out of it.
+    pub steady: Bool,
+    pub still: Bool,
+    pub ends: Bool,
+    // Whether one resumes in a branch of a `par`.
+    pub branched: Bool,
+    // A value of its type is destroyed with no capability, used after it was moved, and left to nothing.
+    pub destroyed: Bool,
+    pub copied: Bool,
+    pub forgotten: Bool,
+}
+
+fn suspends(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
+// What the clauses and the `finally` of `h` do, `all` being the acts an abort of which would break a rule.
+pub fn assumed(cx: &Cx, f: &Follow, h: HandlerId, all: &Buf<Broken>) -> Assumed with Alloc, Panic {
+    let out = Assumed {
+        steady: false,
+        still: false,
+        ends: false,
+        branched: false,
+        destroyed: false,
+        copied: false,
+        forgotten: false,
+    };
+    let s = f.units_of(h);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) {
+        let kind = if let Unit_::Clause(_, k) = f.units[v].is {
+            Some(rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].kind)
+        } else {
+            None
+        };
+        // What a limit around it lets out of the code, it lets out of the body (R-Residual).
+        for &b in &f.blocks_of(cx, v) {
+            if !f.acts_in(v, b).iter().any(|a| a.did is Did::Resumes(_)) { continue };
+            out.steady |= !b.limit.aborts;
+            out.still |= !b.limit.suspends;
+            out.ends |= b.limit.ground & bit(GroundAtom::Diverge) == 0
+        };
+        for &(i, a) in &f.placed(v) {
+            match a.did {
+                Did::Resumes(_) => {
+                    out.steady |= kind is Some(Kind::Tail | Kind::Terminal)
+                        || all.iter().any(|b| b.meets.is_none() && b.from <= i && i < b.to);
+                    out.still |= kind is Some(Kind::Tail | Kind::Terminal | Kind::Fallible);
+                    out.ends |= kind is Some(Kind::Terminal)
+                },
+                Did::Branched => {
+                    out.steady = true;
+                    out.still = true;
+                    out.branched = true
+                },
+                Did::Ends(t, _) => out.destroyed |= cx.ty(t) is Ty::Answer,
+                Did::Copies => out.copied = true,
+                Did::Forgets => out.forgotten = true,
+                _ => (),
+            }
+        }
+    };
+    out
+}
+
+// The callbacks called in the body of a `with` whose clauses let no abort out of one they resume: the unit,
+// which parameter and where.
+pub fn steadied(cx: &Cx, f: &Follow) -> Buf<(usize, LocalId, u32)> with Alloc, Panic {
+    let out: Buf<(usize, LocalId, u32)> = Buf::new();
+    let all = broken(cx);
+    for u in 0..f.units.len() {
+        let (from, to) = f.places(u);
+        for at in from..to {
+            let Some((_, end)) = cx.row.answered(at) else { continue };
+            let Did::Install(h, c, _) = f.act(at).did else { continue };
+            if !leaves(cx, f, u, c, (at, end)) || !assumed(cx, f, h, &all).steady { continue };
+            for i in at + 1..end {
+                let a = f.act(i);
+                if let Did::Callback(l) = a.did { out.push((u, l, a.line)) }
+            }
+        }
+    };
+    out
+}
+
+// Judges every `with`; what its body needs of the capabilities its unit was given.
+pub fn answered(cx: &mut Cx, f: &Follow) -> Buf<(usize, Need)> with Alloc, Panic, Report {
+    let asked: Buf<(usize, Need)> = Buf::new();
+    let all = broken(cx);
+    for u in 0..f.units.len() {
+        let (from, to) = f.places(u);
+        for at in from..to {
+            let Some((t, end)) = cx.row.answered(at) else { continue };
+            let a = f.act(at);
+            let Did::Install(h, c, _) = a.did else { continue };
+            let is = assumed(cx, f, h, &all);
+            let lacks: Buf<String> = Buf::new();
+            types_well(cx, f, u, t, is, &mut lacks);
+            let typed = lacks.len();
+            // A body that never leaves itself to a clause is resumed by none.
+            let exit = if leaves(cx, f, u, c, (at, end)) {
+                runs_well(cx, f, u, c, (at, end), is, &mut asked, &mut lacks)
+            } else {
+                None
+            };
+            if !lacks.is_empty() {
+                cx.at = a.line;
+                let why = reasons(cx, f, h, at);
+                tells(Rule::Bound, a.line, || {
+                    let t = say_bound::body(cx, h, &lacks);
+                    let runs = typed < lacks.len();
+                    for r in &why {
+                        // What it does and what it answers are held to what is assumed each on its own.
+                        if !(if r.runs { runs } else { typed != 0 }) { continue };
+                        t = t.note(r.at, &r.text);
+                        if let Some((rule, s)) = &r.broken { t = t.cause(*rule, r.at, s) };
+                        if let Some(k) = r.fault { t = guarded(cx, k, t) }
+                    };
+                    let Some(at) = exit else { return t };
+                    t.note(
+                        at,
+                        "the body leaves the `with` here, skipping a clause's code after its `resume`",
+                    )
+                })
+            }
+        }
+    };
+    asked
+}
+
+// Whether the body, the acts between the two places, may suspend on its handler, `c`.
+fn leaves(cx: &Cx, f: &Follow, u: usize, c: CapId, body: (usize, usize)) -> Bool with Alloc, Panic {
+    for i in body.0 + 1..body.1 {
+        for &(b, op) in &f.entered(cx, u, f.act(i)) {
+            let By::Installed(h, d, _) = b else { continue };
+            if d == c && f.clause_kind(cx, h, op).is_some_and(|k| suspends(k)) { return true }
+        }
+    };
+    false
+}
+
+// What is noted at a place, and the fault of an abort that it is.
+struct Reason {
+    at: u32,
+    text: String,
+    fault: Option<usize>,
+    // Whether it is of what the body does, not of its type.
+    runs: Bool,
+    // The rule that would be broken, and how.
+    broken: Option<(Rule, String)>,
+}
+
+// Where the clauses of `h`, installed by the act at `with_`, hold the body that a `resume` runs on to
+// what they assume, and why: what is live there, then what they are held to themselves.
+fn reasons(cx: &Cx, f: &Follow, h: HandlerId, with_: usize) -> Buf<Reason> with Alloc, Panic {
+    let out: Buf<Reason> = Buf::new();
+    let moved = cx.moved.iter().find(|m| m.at == with_);
+    // The places whose holds are told of.
+    let seen: Buf<u32> = Buf::new();
+    let s = f.units_of(h);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) {
+        let c = if let Unit_::Clause(_, k) = f.units[v].is {
+            Some(rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)])
+        } else {
+            None
+        };
+        for &(i, a) in &f.placed(v) {
+            match a.did {
+                Did::Ends(t, _) if cx.ty(t) is Ty::Answer => {
+                    let t = show::ty(cx, t);
+                    needed(
+                        cx,
+                        h,
+                        "destroying a value of the `with`'s type performs nothing",
+                        a.line,
+                        Rule::DropRow,
+                        &told(
+                            f"destroying `{answer(cx, v)}: {t}` runs the drop glue of the `with`'s body type, which may perform anything",
+                        ),
+                        &mut out,
+                    );
+                    needed(
+                        cx,
+                        h,
+                        "the `with`'s type is not linear",
+                        a.line,
+                        Rule::Linear,
+                        &told(
+                            f"linear `{t}` has no destructor; consume it with one of its consuming functions",
+                        ),
+                        &mut out,
+                    )
+                },
+                Did::Copies => needed(
+                    cx,
+                    h,
+                    "the `with`'s type is copy",
+                    a.line,
+                    Rule::Move,
+                    &told(f"use of moved value `{answer(cx, v)}`"),
+                    &mut out,
+                ),
+                _ => (),
+            };
+            let first = out.len();
+            // What a clause holds there it is held to for its thread before for an abort.
+            let pins = || {
+                let m = moved ?? return;
+                if seen.contains(&a.line) { return };
+                seen.push(a.line);
+                for (at, s) in &m.why {
+                    if *at == a.line {
+                        let text = s.clone();
+                        out.push(Reason { at: *at, text, fault: None, runs: true, broken: None })
+                    }
+                }
+            };
+            if c.is_some() { pins() };
+            if !(a.did is Did::Resumes(_)) { continue };
+            for &k in &faults_at(cx, i) {
+                let (late, t) = fault(cx, f, k);
+                needed(cx, h, NO_ABORT, late.at, late.rule, &t, &mut out);
+                if let Some(r) = out.last_mut() { r.fault = Some(k) }
+            };
+            pins();
+            if let Some(c) = c {
+                let takes = |a: Bool, s: Bool| -> Told {
+                    say_conform::escapes(cx, h, c.op, c.kind, Edges { a, s })
+                };
+                let all = match c.kind {
+                    Tail => Some((takes(true, true), Some(takes(true, true)))),
+                    Fallible => Some((takes(false, true), None)),
+                    Terminal => Some((takes(false, true), Some(takes(true, false)))),
+                    _ => None,
+                };
+                if let Some((waits, aborts)) = &all {
+                    let waiting = || needed(cx, h, NO_WAIT, a.line, Rule::Conform, waits, &mut out);
+                    let first = c.kind is Kind::Tail;
+                    if first { waiting() };
+                    if let Some(t) = aborts {
+                        needed(cx, h, NO_ABORT, a.line, Rule::Conform, t, &mut out)
+                    };
+                    if c.kind is Kind::Terminal {
+                        let t = say_conform::endless(cx, c.op);
+                        let what = "a resumed body never diverges";
+                        needed(cx, h, what, a.line, Rule::Conform, &t, &mut out)
+                    };
+                    if !first { waiting() }
+                }
+            } else if f.is_crossed(cx, h) {
+                let t = say_edge::cleans(&show::text(cx, cx.prog.handler(h).name));
+                needed(cx, h, NO_ABORT, a.line, Rule::OnAbort, &t, &mut out)
+            };
+            for i in first..out.len() { out[i].runs = true }
+        }
+    };
+    out
+}
+
+const NO_WAIT: Str = "a resumed body takes no {S} edge past the `with`";
+const NO_ABORT: Str = "a resumed body takes no {A} edge past the `with`";
+
+// The name that unit `v` gives the answer of a body.
+fn answer(cx: &Cx, v: usize) -> String with Alloc, Panic {
+    let (ls, _) = binds(cx, v) ?? return String::from_str("<value>");
+    match ls.iter().find(|l| cx.ty(l.ty) is Ty::Answer) {
+        Some(l) => show::text(cx, l.name),
+        None => String::from_str("<value>"),
+    }
+}
+
+fn needed(
+    cx: &Cx,
+    h: HandlerId,
+    what: Str,
+    at: u32,
+    rule: Rule,
+    t: &Told,
+    out: &mut Buf<Reason>,
+) with Alloc, Panic {
+    let name = show::text(cx, cx.prog.handler(h).name);
+    let text = String::from_fmt(f"`{name}` needs: {what}: {rule.name()}: {t.text}");
+    let broken = Some((rule, t.text.clone()));
+    out.push(Reason { at, text, fault: None, runs: false, broken })
+}
+
+// Puts in `lacks` why a value of type `t`, of the body in unit `u`, may not be used as the clauses do.
+fn types_well(cx: &mut Cx, f: &Follow, u: usize, t: TyId, is: Assumed, lacks: &mut Buf<String>) with
+    Alloc,
+    Panic,
+{
+    if cx.types.has_error(t) || cx.ty(t) is Ty::Never { return };
+    let linear = cx.ty(t) is Ty::NewQueue || cx.is_linear(t);
+    if (is.destroyed || is.copied || is.forgotten) && linear {
+        lacks.push(String::from_fmt(f"its type `{show::ty(cx, t)}` is linear"))
+    };
+    if is.copied && (linear || !cx.is_copy(t)) {
+        lacks.push(String::from_fmt(f"its type `{show::ty(cx, t)}` is not copy"))
+    };
+    if is.forgotten && !linear && cx.must_destroy(t) {
+        lacks.push(String::from_fmt(f"its type `{show::ty(cx, t)}` needs destruction"))
+    };
+    if !is.destroyed || linear { return };
+    // Glue ends a value of its struct's parameter with what it was given itself (R-DropRow clause 16).
+    let given = f.units[u].is is Unit_::Glue(_) && f.caps_of(cx, u).len != 0;
+    let runs = needs(cx, t) || given && !ended_in(cx, t).is_empty() || waiting(cx, f, t).is_some();
+    if runs {
+        lacks.push(
+            String::from_fmt(
+                f"destroying a value of its type `{show::ty(cx, t)}` performs effects, or runs glue that may reach a scheduling point or move the task by itself",
+            ),
+        )
+    }
+}
+
+// Puts in `lacks` what the body of `c`'s `with` does past it that the clauses do not let it; where it
+// exits past it.
+fn runs_well(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    c: CapId,
+    body: (usize, usize),
+    is: Assumed,
+    asked: &mut Buf<(usize, Need)>,
+    lacks: &mut Buf<String>,
+) -> Option<u32> with Alloc, Panic {
+    let (at, end) = body;
+    let exit: Option<u32> = None;
+    if is.steady {
+        let out = f.aborts_in(cx, u, (at + 1, end), c);
+        if out.is_out() || out.to.iter().any(|d| d.0 < c.0) {
+            lacks.push(String::from_str("it may abort past the `with`"))
+        };
+        for i in at + 1..end {
+            // An exit past it is one more way out (W-Exit clause 6).
+            let a = f.act(i);
+            if let Did::Exits(from) = a.did {
+                if from <= at && exit.is_none() { exit = Some(a.line) }
+            }
+        };
+        for &(of, op) in &out.by { asked.push((u, Need { of, is: What::Steady(op) })) }
+    };
+    let (endless, waits) = (false, false);
+    for i in at + 1..end {
+        let a = f.act(i);
+        endless = endless || is.ends && f.is_endless(cx, a);
+        if !is.still || waits { continue };
+        for &(b, op) in &f.entered(cx, u, a) {
+            if let By::Installed(_, d, _) = b { if c.0 <= d.0 { continue } };
+            waits = waits || f.kind_of(cx, f.caps_of(cx, u), b, op).is_some_and(|k| suspends(k))
+        }
+    };
+    if waits { lacks.push(String::from_str("it may suspend past the `with`")) };
+    if cx.moved.iter().any(|m| m.at == at && m.moves) {
+        lacks.push(String::from_str("it may migrate the task"))
+    };
+    if endless { lacks.push(String::from_str("it may diverge")) };
+    if exit.is_some() {
+        lacks.push(String::from_str("it may leave the `with` by `return`, `break` or `continue`"))
+    };
+    exit
+}

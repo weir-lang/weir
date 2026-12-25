@@ -1,29 +1,43 @@
 // Expressions and blocks: every form of one goes to the module that judges it. The type is the
 // form's; what a place expects is passed down (`want`), for a literal or arguments left out.
 use std::buf::{Buf};
-use ast::{Block, Expr, Stmt};
+use ast::{Block, Expr, Mutability, Stmt};
+use check::beliefs::{state};
 use check::builtin;
 use check::call;
+use check::capture;
+use check::carry;
 use check::closure;
 use check::control;
 use check::aim;
-use check::cx::{Code, Cx};
+use check::capture::{Whose};
+use check::cx::{Code, Cx, faulty};
+use check::edge;
 use check::flow;
+use check::hole;
 use check::install;
-use check::limits::{admits_of};
+use check::kind::{Owns};
+use check::limits::{admits_of, envelope};
 use check::literal;
 use check::origin;
 use check::place;
 use check::prove;
+use check::quote::{Part, quote};
 use check::reflect;
 use check::row;
 use check::row::{Did};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, Spot, Told, told};
+use check::say_escape;
 use check::same::{admits};
+use check::shared;
+use check::show;
+use check::slots;
 use check::types::{BOOL, BYTES, CHAR, ERROR, GROUP, NEVER, Region, STR, Ty, TyId, UNIT};
 use check::unused;
 use check::written::{written};
+use check::why::{Why};
 use elab::name;
+use place::{NOWHERE, either};
 use refuse::{Refuse};
 
 // What the place of an expression takes that others do not.
@@ -48,17 +62,37 @@ pub fn expr_to(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId wi
     Refuse,
 {
     let from = origin::mark(cx);
+    let carried = carry::mark(cx);
+    let held = capture::starts(cx);
     // A return is of the value at the end of each branch.
     let parts = bare(e) is Expr::Block(_) | Expr::If(_) | Expr::Match(_, _, _);
     let last = !parts && replace(&mut cx.here.body.tail, false);
     let t = form(cx, e, want, to);
     cx.here.body.tail = false;
-    if t == GROUP && !(to is Handed::Group) { wrong(Rule::Type, line_of(cx, e)) };
+    if t == GROUP && !(to is Handed::Group) { misgrouped(line_of(cx, e)) };
     // A value of `!` ends the path where it is made.
-    if t == NEVER { cx.here.dead = true };
+    if t == NEVER {
+        // An exit judged what it leaves.
+        if is_exit(e) { cx.here.dead = true } else { flow::dies(cx, line_of(cx, e)) }
+    };
     origin::made(cx, e, t, from);
+    if bare(e) is Expr::Call(_) | Expr::Perform(_) {
+        edge::went(cx)
+    } else {
+        cx.here.trace.went = None
+    };
+    carry::made(cx, e, t, carried);
+    capture::made(cx, e, t, held);
     if last { prove::owes(cx, e) };
-    if cx.ty(t) is Ty::Group && !takes_group(cx, e, want) { wrong(Rule::Type, line_of(cx, e)) };
+    if !is_literal(e) { believes("expr", line_of(cx, e), || show::ty(cx, t)) };
+    if !cx.near.is_empty() {
+        let at = line_of(cx, e);
+        let i = cx.near.partition_point(|&n| n < at);
+        if i < cx.near.len() && cx.near[i] == at {
+            cx.near_types.push((at, t, bare(e) is Expr::Call(_)))
+        }
+    };
+    if cx.ty(t) is Ty::Group && !takes_group(cx, e, want) { misgrouped(line_of(cx, e)) };
     t
 }
 
@@ -67,6 +101,17 @@ pub fn expr_to(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId wi
 fn takes_group(cx: &Cx, e: &Expr, want: Option<TyId>) -> Bool with Panic {
     if bare(e) is Expr::Block(_) | Expr::Unsafe(_) | Expr::If(_) { return true };
     if let Some(t) = want { cx.ty(t) is Ty::Group } else { false }
+}
+
+// Reports a `Group` used at `at`, where none may be.
+fn misgrouped(at: u32) with Alloc, Report {
+    tells(
+        Rule::Type,
+        at,
+        || told(
+            f"a `Group` is used only as an op argument, a clause's result or a handler constructor's argument for a field of type `Group`: held anywhere else it could outlive the `with` whose `finally` joins its tasks",
+        ),
+    )
 }
 
 // What a place expects that takes no `Group`.
@@ -82,9 +127,39 @@ pub fn line_of(cx: &Cx, e: &Expr) -> u32 {
 // Reports at `line` a value of type `got` where `want` is expected and it may not stand.
 pub fn expect_at(cx: &mut Cx, line: u32, want: TyId, got: TyId) with Alloc, Panic, Report {
     if !admits(&cx.types, want, got) {
-        cx.meets(want, got);
-        wrong(Rule::Type, line)
+        cx.meets(want, got, line);
+        let shared = if let Ty::Borrow(Mutability::Mut, t) = cx.ty(got) {
+            let t = cx.types.borrow(Mutability::Shared, t);
+            admits(&cx.types, want, t)
+        } else {
+            false
+        };
+        tells(Rule::Type, line, || {
+            let (want, got) = (show::ty(cx, want), show::ty(cx, got));
+            if shared {
+                let to = quote(Part::Shared, line);
+                told(f"expected `{want}`, found `{got}`; reborrow it shared: `{to}`").fix(
+                    f"write `{to}`",
+                    FixClass::Applicable,
+                    Spot::At(line),
+                    &to,
+                )
+            } else {
+                told(f"expected `{want}`, found `{got}`")
+            }
+        })
     }
+}
+
+fn is_literal(e: &Expr) -> Bool {
+    bare(e) is Expr::Unit
+        | Expr::Int(_)
+        | Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::Bool(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::ByteStr(_)
 }
 
 // `e` without the line it starts at.
@@ -140,7 +215,11 @@ fn form(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId with
             let n = cx.names.of(c.callee.as_bytes());
             // A built-in's name is that built-in wherever it is called (W-Name clause 1).
             match cx.names.op(n) {
-                Some(o) => builtin::call(cx, o, c, want),
+                Some(o) => {
+                    let t = builtin::call(cx, o, c, want);
+                    shared::answered(cx, c, t);
+                    t
+                },
                 None => call::call(cx, c, want),
             }
         },
@@ -172,9 +251,10 @@ fn form(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId with
         },
         Expr::Within(w) => {
             let from = cx.row.next_act();
+            let line = cx.at;
             let t = block(cx, &w.body, want);
             let l = admits_of(cx, &w.bound);
-            cx.row.blocked(l, from);
+            cx.row.blocked(l, line, from);
             t
         },
         Expr::Unsafe(b) => {
@@ -190,13 +270,19 @@ fn form(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId with
         Expr::ReflectMatch(m) => reflect::whole(cx, m, want),
         Expr::ReflectLit(l) => reflect::build(cx, l),
         Expr::VariantLit(n) => reflect::fieldless(cx, n),
-        Expr::Hole(_, t) => {
-            cx.wrong(Rule::Hole);
-            if let Some(t) = t { written(cx, t) } else { ERROR }
+        Expr::Hole(h, t) => {
+            let t = if let Some(t) = t { Some(written(cx, t)) } else { None };
+            hole::unfilled(cx, h, t.or(want));
+            t ?? ERROR
         },
         // Only a `let` takes one, whose arm of `block` reads it.
-        Expr::Uninit => cx.wrong(Rule::Type),
+        Expr::Uninit => faulty(Rule::Type, cx.at, || unset()),
     }
+}
+
+// Whether `e` leaves the unit or a loop.
+fn is_exit(e: &Expr) -> Bool {
+    bare(e) is Expr::Return(_) | Expr::Break(_, _) | Expr::Continue(_)
 }
 
 // The type of `b`: its tail's, or `!` where its end is not reached.
@@ -215,52 +301,96 @@ pub fn block_to(cx: &mut Cx, b: &Block, want: Option<TyId>, to: Handed) -> TyId 
     let open = cx.open();
     let from = cx.scope();
     let made = origin::mark(cx);
+    let carried = carry::mark(cx);
     let over = origin::starts(cx);
-    for s in &b.stmts {
-        match s {
+    let end = replace(&mut cx.here.body.end, b.end);
+    let reached = !cx.here.dead;
+    let parted = origin::parted(cx);
+    let n = b.stmts.len();
+    for s in &b.stmts, i in 1usize.. {
+        let held = cx.here.held.sum;
+        let line = match s {
+            Stmt::Let(l) => l.line,
+            Stmt::Expr(e) => line_of(cx, e),
+        };
+        believes("stmt", line, || state(cx));
+        // Code past the end of its path is judged by what that held there, before it left.
+        let goes = !cx.here.dead && (i < n || b.tail.is_some());
+        let exits = if let Stmt::Expr(e) = s { is_exit(e) } else { false };
+        let before = if goes && exits { Some(origin::splits(cx)) } else { None };
+        line = match s {
             Stmt::Let(l) => {
-                let at = replace(&mut cx.at, if l.line == 0 { cx.at } else { l.line });
+                let line = if l.line == 0 { cx.at } else { l.line };
+                let at = replace(&mut cx.at, line);
                 bound(cx, l);
-                cx.at = at
+                cx.at = at;
+                line
             },
             Stmt::Expr(e) => {
                 let t = expr(cx, e, None);
-                flow::dropped(cx, t, line_of(cx, e))
+                let line = line_of(cx, e);
+                flow::dropped(cx, t, line, Why::Dropped(t));
+                line
             },
         };
-        origin::drops(cx, made)
+        let at = replace(&mut cx.at, line);
+        origin::drops(cx, made);
+        cx.at = at;
+        if goes && cx.here.dead { origin::trails(cx, before) };
+        // Of a statement only what a `break` carries goes on.
+        if !cx.here.dead { cx.here.held.sum = held }
     };
     cx.here.body.tail = last;
     let t = if let Some(e) = &b.tail {
+        believes("tail", line_of(cx, e), || state(cx));
         let t = expr_to(cx, e, want, to);
-        kept(cx, from, t, line_of(cx, e))
+        kept(cx, from, t, line_of(cx, e), ("this block", b.end))
     } else {
         UNIT
     };
+    cx.here.body.end = end;
+    if reached { origin::untrails(cx) };
+    origin::parted_at(cx, parted);
     let v = origin::top(cx, made);
     origin::keeps(cx, made, v);
-    origin::leaves(cx, over, origin::installed(cx), v);
+    origin::leaves(cx, over, origin::installed(cx), v, b.end);
+    origin::closes_scope(cx, over, b.end);
+    carry::ends(cx, carried, b.tail.is_some());
     flow::leaves(cx, from, b.end);
     cx.close(open);
     if cx.here.dead { NEVER } else { t }
 }
 
 // `t`, the type of a value that leaves the scope of what is declared since `from` were in scope:
-// one that names the region of an owner that ends there is reported at `line` (R-Escape).
-pub fn kept(cx: &Cx, from: usize, t: TyId, line: u32) -> TyId with Alloc, Panic, Report {
+// one that names the region of an owner that ends there is reported at `line` (R-Escape). `scope`: what
+// ends it, and where.
+pub fn kept(cx: &mut Cx, from: usize, t: TyId, line: u32, scope: (Str, u32)) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+{
     if cx.here.dead || !cx.types.has_regions(t) { return t };
     let rs: Buf<Region> = Buf::new();
     cx.types.regions(t, &mut rs);
     for &l in &cx.locals_in(from, cx.scope()) {
         let at = cx.local_of(l);
         let r = at.region ?? continue;
-        // One moved out took its region along.
-        if is_owner(cx, at.ty) && cx.here.flow.holds(l) && rs.contains(&r) {
-            wrong(Rule::Escape, line);
+        if !is_owner(cx, at.ty) || !rs.contains(&r) { continue };
+        // One moved out took its region along, into the value or what is around.
+        let along = !cx.here.flow.holds(l) && (may_own(cx, t) || cx.outlived(from, r));
+        if !along {
+            tells(Rule::Escape, line, || {
+                say_escape::mentions(cx, t, show::region(cx, r), scope.0, scope.1)
+            });
             return ERROR
         }
     };
     t
+}
+
+// Whether a value of `t` may own a region.
+fn may_own(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    cx.owns(t).any(Owns::MAY_OWN) || cx.owns(t).any(Owns::RELEASED)
 }
 
 // Whether a value of `t` owns a region: an owner, or one that holds its home's.
@@ -275,17 +405,31 @@ fn is_owner(cx: &Cx, t: TyId) -> Bool with Panic {
 // `block`, and that its value may stand where `want` is expected, reported at its tail or its end.
 pub fn block_as(cx: &mut Cx, b: &Block, want: TyId) -> TyId with Alloc, Panic, Report, Refuse {
     let t = block(cx, b, unless_group(cx, want));
-    let line = if let Some(e) = &b.tail { line_of(cx, e) } else { b.end };
-    expect_at(cx, line, want, t);
+    // What the parser made a block of is its value alone.
+    let at = if b.line == NOWHERE {
+        if let Some(e) = &b.tail { line_of(cx, e) } else { cx.at }
+    } else {
+        b.line
+    };
+    expect_at(cx, at, want, t);
     t
+}
+
+fn unset() -> Told with Alloc {
+    told(f"`uninit` is written only as the initialiser of a `let` with a type")
 }
 
 fn bound(cx: &mut Cx, l: &ast::LetStmt) with Alloc, Panic, Report, Refuse {
     let name = cx.names.of(l.name.as_bytes());
+    let line = cx.at;
+    cx.at = either(l.ty_line, line);
     let want = if let Some(t) = &l.ty { Some(written(cx, t)) } else { None };
+    cx.at = line;
     if bare(&l.init) is Expr::Uninit {
-        let t = if let Some(t) = want { t } else { cx.wrong(Rule::Type) };
+        let t = want ?? faulty(Rule::Type, cx.at, || unset());
         let l = cx.local(name, t, Code::None);
+        carry::holds(cx, l, carry::NOTHING);
+        capture::gives(cx, l, Whose::Fresh);
         flow::declared(cx, l);
         return
     };
@@ -303,23 +447,56 @@ fn bound(cx: &mut Cx, l: &ast::LetStmt) with Alloc, Panic, Report, Refuse {
         },
         None => {
             // `let q = queue()`: what it holds is nowhere said.
-            if cx.ty(got) is Ty::NewQueue | Ty::NewSlots { cx.wrong(Rule::Type) } else { got }
+            let (f, of) = match cx.ty(got) {
+                Ty::NewQueue => ("queue", "Queue"),
+                Ty::NewSlots => ("slots", "Slots"),
+                _ => ("", ""),
+            };
+            if f.is_empty() {
+                got
+            } else {
+                faulty(
+                    Rule::Type,
+                    cx.at,
+                    || told(
+                        f"`{l.name}` binds `{f}()`: write its type, `let {l.name}: {of}[T, k] = {f}()`",
+                    ),
+                )
+            }
         },
     };
     let code = closure::code_of(cx, &l.init);
+    // Another name for a parameter that a task is made of is not the parameter.
+    if code is Code::Held | Code::Joins(_) { code = Code::Callback };
     if code is Code::None && cx.ty(got) is Ty::Fn(_) {
-        cx.wrong(Rule::FnValue);
+        tells(
+            Rule::FnValue,
+            cx.at,
+            || told(
+                f"`{l.name}` binds a fn value with no known summary: bind a closure literal, or give `{l.name}` a boxed closure's type, `Box<dyn Fn(…) -> …>`",
+            ),
+        )
     };
     let made = origin::top(cx, origin::START);
     let v = prove::taken(cx, &l.init, t);
     let to = aim::aims(cx, &l.init);
     let id = cx.local(name, t, code);
+    capture::binds(cx, id);
     origin::binds(cx, id, made);
     prove::binds(cx, id, v);
     aim::gives(cx, id, &to);
+    slots::holds(cx, id, &l.init);
     if code is Code::Literal { prove::codes(cx, id, &l.init) };
-    if bare(&l.init) is Expr::Closure(_) { cx.locals[usize::from(id.0)].endless = cx.endless };
+    cx.here.throws.retain(|x| x.0 != id);
+    if bare(&l.init) is Expr::Closure(_) {
+        cx.locals[usize::from(id.0)].endless = cx.endless;
+        let threw = replace(&mut cx.here.threw, Buf::new());
+        if cx.endless { for &c in &threw { cx.here.throws.push((id, c)) } }
+    };
     row::binds(cx, id, &l.init, at);
+    if let Some(t) = &l.ty {
+        if let Some(a) = envelope(cx, t) { row::meets(cx, id, &l.init, at, a) }
+    };
     // A value that holds its home's owner owns that region (R-Home clause 15).
     if let Ty::Named(d, Some(home), _) = cx.ty(t) {
         if cx.prog.data(d).owned { cx.locals[usize::from(id.0)].region = Some(home) }

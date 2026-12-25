@@ -1,18 +1,24 @@
 // Whether a type may be written where it stands (docs/core.md W-Type clauses 1, 2, 5 and 16).
 use std::buf::{Buf};
+use std::string::{Display};
 use ast::{BoundAttr, BoundOptIn, Kind};
 use check::cx::{Cx};
 use check::decl::{Param, count};
 use check::known::{is_atom};
 use check::lanes::{is_vector};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, Told, told};
+use check::show;
 use check::types::{BOOL, Bound, CapTy, FnTyId, INT, Inside, Len, RowAtom, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
+use print_ty::{kind_name};
 use table::{Span, rows};
 
 // The most elements of an array.
 pub const MOST_ELEMENTS: u64 = 1 << 20;
+
+// The most bytes of a vector.
+const WIDEST: u64 = 64;
 
 // Whether `t`, whose parts are formed, is a type; reported where it is not. One that is, but holds
 // what no type may, is reported and stays one.
@@ -28,10 +34,22 @@ pub fn formed(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic, Report {
         Ty::Simd(Len::Lit(n), l) | Ty::Mask(Len::Lit(n), l) => is_vector(n, l),
         _ => true,
     };
-    if !ok {
-        cx.wrong(Rule::Type);
-    };
+    if !ok { tells(Rule::Type, cx.at, || unformed(cx, t)) };
     ok
+}
+
+fn unformed(cx: &Cx, t: TyId) -> Told with Alloc, Panic {
+    let whole = show::ty(cx, t);
+    match cx.ty(t) {
+        Ty::Array(_, u) if cx.ty(u) is Ty::Fn(_) => {
+            told(f"`{whole}` stores `fn` values: box them (`Box[r] dyn fn…`)")
+        },
+        Ty::Array(_, _) => told(f"`{whole}` has more than {MOST_ELEMENTS} elements"),
+        Ty::Simd(_, _) | Ty::Mask(_, _) => told(
+            f"`{whole}`: the lane count is a power of two and the vector at most {WIDEST} bytes",
+        ),
+        _ => told(f"`Slice T` is unsized: write it behind `&` or `&mut`"),
+    }
 }
 
 // What a type may hold in itself: no owner by its brand (clause 2), no `Group` (R-Held clause 11),
@@ -45,19 +63,37 @@ fn stored(cx: &Cx, t: TyId) with Alloc, Panic, Report {
             || cx.types.has_error(u)
             || cx.ty(u) is Ty::Fixed(_) | Ty::Ptr(_, _);
         if !cell {
-            cx.wrong(Rule::Type);
+            tells(Rule::Type, cx.at, || {
+                let u = show::ty(cx, u);
+                told(
+                    f"`Atomic[{u}]` requires an integer, `Bool` or `Ptr[r] T` element type, found `{u}`",
+                )
+            });
         }
     };
     let held: Buf<TyId> = Buf::new();
     cx.types.inside(t, &mut held);
     for &u in &held {
-        let kept = match cx.ty(u) {
-            Ty::Owner(_, Some(_), _) => whole is Ty::Ptr(_, _),
-            Ty::Group => false,
-            _ => true,
-        };
-        if !kept {
-            cx.wrong(Rule::Type);
+        match cx.ty(u) {
+            Ty::Owner(_, Some(_), _) if !(whole is Ty::Ptr(_, _)) => {
+                tells(
+                    Rule::Type,
+                    cx.at,
+                    || told(
+                        f"`{show::ty(cx, u)}` is branded inside `{show::ty(cx, t)}`: a brand is written only on an owner a binder holds or one behind a borrow",
+                    ),
+                );
+            },
+            Ty::Group => {
+                tells(
+                    Rule::Type,
+                    cx.at,
+                    || told(
+                        f"`{show::ty(cx, t)}` holds a `Group` as a type argument: a group is only an op's parameter or result or a handler's field, so that the `with` whose `finally` joins its tasks outlives it",
+                    ),
+                );
+            },
+            _ => (),
         }
     }
 }
@@ -69,7 +105,13 @@ fn settled(cx: &mut Cx, t: TyId) with Alloc, Panic, Report {
     match cx.ty(t) {
         Ty::Named(d, home, _) => {
             if home.is_some() && !cx.prog.data(d).homed {
-                cx.wrong(Rule::Type);
+                tells(
+                    Rule::Type,
+                    cx.at,
+                    || told(
+                        f"`{show::text(cx, cx.prog.data(d).name)}` has no home-relative fields, so it takes no region",
+                    ),
+                );
             };
             cx.types.inside(t, &mut held)
         },
@@ -78,7 +120,10 @@ fn settled(cx: &mut Cx, t: TyId) with Alloc, Panic, Report {
         Ty::Borrow(_, _) | Ty::Owner(_, _, _) => (),
         Ty::Mutex(u) => {
             if cx.is_fix(u) {
-                cx.wrong(Rule::Type);
+                tells(Rule::Type, cx.at, || {
+                    let u = show::ty(cx, u);
+                    told(f"`Mutex[{u}]` requires a movable element type; `{u}` is `fix`")
+                });
             };
             held.push(u)
         },
@@ -86,9 +131,25 @@ fn settled(cx: &mut Cx, t: TyId) with Alloc, Panic, Report {
     };
     for &u in &held {
         if is_layout(cx, u) {
-            cx.wrong(Rule::Type);
+            tells(
+                Rule::Type,
+                cx.at,
+                || match cx.ty(t) {
+                    Ty::Named(d, _, _) => stores_layout(
+                        f"a type argument of `{show::text(cx, cx.prog.data(d).name)}`",
+                    ),
+                    _ => stores_layout(f"`{show::ty(cx, t)}`"),
+                },
+            );
         }
     }
+}
+
+// What `what`, which would keep a `Layout`, is told.
+pub fn stores_layout<T: Display>(what: &T) -> Told with Alloc {
+    told(
+        f"{what} holds a `Layout`, the request an allocator is handed: it is passed on whole, never stored",
+    )
 }
 
 // Judges declared type `t` at every depth, once every declaration is read: `formed` judged the rest
@@ -116,28 +177,49 @@ pub enum Declared: forget copy {
     Elsewhere,
 }
 
-fn fn_caps(cx: &Cx, f: FnTyId) with Panic, Report {
+fn fn_caps(cx: &Cx, f: FnTyId) with Alloc, Panic, Report {
     let cs = cx.types.fn_of(f).caps;
     for i in 0..cx.types.caps.at(cs).len() {
         let c = cx.types.caps.at(cs)[i];
-        cap_formed(cx, c, count(i), Declared::Callback)
+        cap_formed(cx, c, cx.prog.effect(c.effect).name, count(i), Declared::Callback)
     }
 }
 
-// Judges capability `c`, the one at `at` of a list declared `by`: that its effect serves a region if
-// one is written, and its bound.
-pub fn cap_formed(cx: &Cx, c: CapTy, at: u32, by: Declared) with Panic, Report {
+// Judges capability `c`, `called` so, the one at `at` of a list declared `by`: that its effect serves
+// a region if one is written, and its bound.
+pub fn cap_formed(cx: &Cx, c: CapTy, called: Name, at: u32, by: Declared) with
+    Alloc,
+    Panic,
+    Report,
+{
     if c.region.is_some() && !cx.prog.effect(c.effect).regional {
-        cx.wrong(Rule::Type);
+        tells(
+            Rule::Type,
+            cx.at,
+            || told(
+                f"`{show::effect(cx, c.effect)}` does not serve a region and its ops name no `_`, so it takes no `[region]`",
+            ),
+        );
     };
     let b: Bound = cx.types.bound_of(c.bound);
     for k in cx.types.kinds.at(b.kinds) {
         match cx.prog.op(c.effect, k.op) {
             None => {
-                cx.wrong(Rule::Name);
+                tells(
+                    Rule::Name,
+                    cx.at,
+                    || told(
+                        f"effect `{show::effect(cx, c.effect)}` has no op `{show::text(cx, k.op)}`",
+                    ),
+                );
             },
             Some(o) => if !stands(o.kind, k.kind) {
-                cx.wrong(Rule::Type);
+                tells(Rule::Type, cx.at, || {
+                    let op = show::text(cx, k.op);
+                    told(
+                        f"the bound `{op}: {kind_name(k.kind)}` is not `{op}`'s declared kind `{kind_name(o.kind)}` or a stricter one",
+                    )
+                });
             },
         }
     };
@@ -145,18 +227,14 @@ pub fn cap_formed(cx: &Cx, c: CapTy, at: u32, by: Declared) with Panic, Report {
         for a in cx.types.atoms.at(row) {
             let except = match *a {
                 RowAtom::Name(n) => {
-                    if !is_atom(cx, n) {
-                        cx.wrong(Rule::Name);
-                    };
+                    if !is_atom(cx, n) { unknown_atom(cx, n) };
                     continue
                 },
                 RowAtom::Rest(Some(except), _) => except,
                 RowAtom::Rest(None, _) => continue,
             };
             for &e in cx.types.names.at(except) {
-                if cx.effect_named(e).is_none() {
-                    cx.wrong(Rule::Name);
-                }
+                if cx.effect_named(e).is_none() { unknown_atom(cx, e) }
             }
         }
     };
@@ -167,28 +245,59 @@ pub fn cap_formed(cx: &Cx, c: CapTy, at: u32, by: Declared) with Panic, Report {
             Cross => BoundAttr::Local,
         };
         if attrs.contains(&out) {
-            cx.wrong(Rule::Type);
+            tells(Rule::Type, cx.at, || {
+                let (o, out) = match *o {
+                    Migrates => ("migrates", "any"),
+                    Cross => ("cross", "local"),
+                };
+                told(f"the bound declares both `{o}` and `{out}`")
+            });
         }
     };
     let inside = cx.types.insides.at(b.inside);
     if inside.is_empty() { return };
     if by is Declared::Elsewhere {
-        cx.wrong(Rule::Type);
+        tells(
+            Rule::Type,
+            cx.at,
+            || told(
+                f"`inside(…)` is written only on a function's or a callback type's capability parameter",
+            ),
+        );
         return
     };
     for x in inside {
         match *x {
             Inside::Cap(k) => if k == at {
-                cx.wrong(Rule::Name);
+                tells(
+                    Rule::Name,
+                    cx.at,
+                    || told(f"`{show::text(cx, called)}` is not inside its own `with`"),
+                );
             },
             Inside::Captures => if !(by is Declared::Callback) {
-                cx.wrong(Rule::Type);
+                tells(
+                    Rule::Type,
+                    cx.at,
+                    || told(
+                        f"`inside(captures)` is written only in a callback type, whose literal's captures it names",
+                    ),
+                );
             },
             Inside::Other(n) => if !lends(cx, by, n) {
-                cx.wrong(Rule::Name);
+                tells(Rule::Name, cx.at, || {
+                    let n = show::text(cx, n);
+                    told(
+                        f"`inside({n})`: `{n}` is no other capability parameter, borrow parameter or portable callback parameter of this signature",
+                    )
+                });
             },
         }
     }
+}
+
+fn unknown_atom(cx: &Cx, n: Name) with Alloc, Panic, Report {
+    tells(Rule::Name, cx.at, || told(f"bound row names unknown effect `{show::text(cx, n)}`"));
 }
 
 // Whether `n` is a parameter whose argument a `with` may be nested in: a borrow, or a `portable`

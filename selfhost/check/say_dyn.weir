@@ -1,0 +1,94 @@
+// What a message says of a boxed closure that does more than its type shows a caller (docs/core.md
+// R-Dyn clauses 2 to 4).
+use std::buf::{Buf};
+use std::string::{String, joined};
+use check::cx::{Cx, LocalId, Reached};
+use check::report::{Told, told};
+use check::row::{Atom};
+use check::say_supply::{atom};
+use check::show;
+use check::types::{Region, TyId};
+
+pub fn reaches(cx: &Cx, r: Reached) -> Told with Alloc, Panic {
+    match r {
+        Cap(c) => {
+            let n = show::cap_at(cx, c);
+            told(
+                f"the boxed closure uses capability `{n}` of the code it is written in; a `dyn` closure holds no capability: name `{n}` in its type's row, and each call supplies one",
+            )
+        },
+        Itself => told("the boxed closure names `self`; a `dyn` closure captures only locals"),
+        Abort => told(
+            "the boxed closure leaves its clause with `abort`; a `dyn` closure may run after the clause has returned",
+        ),
+    }
+}
+
+pub fn writes() -> Told with Alloc {
+    told(
+        "the boxed closure writes its captures (or calls a captured `dyn mut` box); write `dyn[…] mut` for a closure whose calls write its environment",
+    )
+}
+
+pub fn answers(cx: &Cx, t: TyId) -> Told with Alloc, Panic {
+    told(
+        f"the boxed closure's result `{show::ty(cx, t)}` carries a borrow, which a `dyn` closure's never does: its type cannot say what the result borrows; return the element by value (a `copy` type) or its index",
+    )
+}
+
+// It captures `l`, which may not be copied into the box's region `r`.
+pub fn captures(cx: &Cx, l: LocalId, r: Option<Region>) -> Told with Alloc, Panic {
+    let r = r.map(|r| show::region(cx, r)) ?? String::from_str("_");
+    told(
+        f"the boxed closure captures `{typed(cx, l)}`; a `dyn` closure's environment holds portable copies that reach no region handle and write through no borrow, and `dyn` boxes in its own region `{r}`",
+    )
+}
+
+// It captures `l`, which may hold a borrow, and its type holds none.
+pub fn holds(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
+    told(
+        f"the boxed closure captures `{typed(cx, l)}`, which may hold a borrow, into a `dyn` box whose type holds none (Rust's `'static` default): mark the box's type as one that may hold borrows, `Box<dyn Fn(…) + &>`, or capture what the borrow points to by value",
+    )
+}
+
+fn typed(cx: &Cx, l: LocalId) -> String with Alloc, Panic {
+    String::from_fmt(f"{show::local(cx, l)}: {show::ty(cx, cx.local_of(l).ty)}")
+}
+
+// It holds a borrow of one of its capabilities' state where another may enter the instance.
+pub fn holds_state() -> Told with Alloc {
+    told(
+        "the boxed closure holds a borrow of a capability parameter's state where another capability parameter may enter that instance; its type does not show that, so no call can check what it supplies",
+    )
+}
+
+// It holds one where the backing of an owner it is handed runs.
+pub fn holds_backed() -> Told with Alloc {
+    told(
+        "the boxed closure holds a loan of a capability parameter's state where the backing of an owner it is handed runs, which a call may have made over that instance; its type does not show that, so no call can check what it supplies",
+    )
+}
+
+// It hands an op of one of its capabilities code that may enter another.
+pub fn pairs() -> Told with Alloc {
+    told(
+        "the boxed closure hands an op of one of its capability parameters a closure that may enter another: its type does not show that, so no call can check that it supplies two instances (R-NoReentry)",
+    )
+}
+
+pub fn stores() -> Told with Alloc {
+    told(
+        "the boxed closure stores a borrow where it outlives the call; a `dyn` closure stores none, its parameters' referents included: copy out what it keeps",
+    )
+}
+
+// It does each of `ms`, there, which its type's row does not say.
+pub fn runs(cx: &Cx, ms: &Buf<(Atom, u32)>) -> Told with Alloc, Panic {
+    let names: Buf<String> = Buf::new();
+    for (m, _) in ms { names.push(String::from_fmt(f"`{atom(cx, *m)}`")) };
+    let t = told(
+        f"the boxed closure runs {joined(&names, ", ")}, outside its type's row (the effects of its capability parameters)",
+    );
+    for n in &names, m in ms { t = t.note(m.1, f"it runs {n} here") };
+    t
+}

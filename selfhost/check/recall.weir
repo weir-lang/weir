@@ -1,0 +1,78 @@
+// What a closure's body needs of the code around it wherever it is called: a value its guard hands to a
+// consumer (docs/core.md W-GuardMoved), one it moves (W-Move).
+// What is gone by a call breaks the rule where the body uses it.
+use check::cx::{Cx, LocalId};
+use check::origin;
+use check::quote::{Part, quote};
+use check::report::{Report, Rule, told};
+use check::row::{CodeId};
+use check::show;
+use check::why::{Late, Why};
+use place::{NOWHERE};
+
+pub struct Recall: forget copy {
+    code: CodeId,
+    local: LocalId,
+    rule: Rule,
+    line: u32,
+}
+
+// The code needs `l`, else `rule` is broken here: where a closure is around, at each of its calls.
+pub fn needs(cx: &mut Cx, l: LocalId, rule: Rule) with Alloc, Panic {
+    if cx.here.depth <= cx.local_of(l).depth { return };
+    let (code, line) = (cx.row.code(), cx.at);
+    cx.here.recalls.push(Recall { code, local: l, rule, line })
+}
+
+// Judges a call by a closure of the one that local `f` names outside it: its body runs there, and names
+// what is in scope there (W-ClosureBorrow clause 4).
+pub fn sees(cx: &Cx, f: LocalId) with Alloc, Panic, Report {
+    let depth = cx.local_of(f).depth;
+    if cx.here.dead || cx.here.depth <= depth { return };
+    for &(b, line) in &origin::named_by(cx, f) {
+        let (n, of) = match b {
+            Local(l) => (cx.local_of(l).name, cx.local_of(l).depth),
+            Cap(c) => (cx.cap_of(c).name, cx.cap_of(c).depth),
+            Region(_) => continue,
+        };
+        if depth < of || cx.is_bound(b) { continue };
+        tells(
+            Rule::Name,
+            line,
+            || told(f"`{show::text(cx, n)}` is not in scope where this closure is called"),
+        )
+    }
+}
+
+// Judges a call of the closure that local `f` names, if it names one, before that takes what it moves:
+// what another took by then.
+pub fn moves(cx: &Cx, f: LocalId) with Alloc, Panic, Report {
+    let Some(c) = cx.row.code_of(f) else { return };
+    if cx.here.dead { return };
+    for r in &cx.here.recalls {
+        if r.code.0 != c.0 || !(r.rule is Rule::Move) || !cx.here.flow.is_gone(r.local) {
+            continue
+        };
+        // The closure's own move of it is noted too.
+        let moved = cx.local_of(r.local).moved;
+        let from = if moved == r.line { NOWHERE } else { moved };
+        Late { rule: Rule::Move, at: r.line, why: Why::Moved(r.local, from) }.tell(cx)
+    }
+}
+
+// Judges the same call of all else that its body needs.
+pub fn called(cx: &Cx, f: LocalId) with Alloc, Panic, Report {
+    let Some(c) = cx.row.code_of(f) else { return };
+    if cx.here.dead { return };
+    for r in &cx.here.recalls {
+        if r.code.0 != c.0 || !cx.here.flow.is_gone(r.local) { continue };
+        if r.rule is Rule::Move { continue };
+        tells(
+            Rule::GuardMoved,
+            r.line,
+            || told(
+                f"`{quote(Part::Edge, r.line)}` may abort through a guard that names `{show::local(cx, r.local)}`, which is moved or consumed by then (by this code or by an inner guard on the same abort)",
+            ),
+        )
+    }
+}

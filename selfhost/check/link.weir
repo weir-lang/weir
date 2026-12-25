@@ -1,128 +1,255 @@
-// The externs that name a C symbol: their form, their row, and what C may take and return
-// (docs/core.md W-Link).
+// The items that name a C symbol, and the externs called through a pointer: their form, their row,
+// and what C may take and return (docs/core.md W-Link).
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
 use ast;
-use ast::{Abi, ExternDecl, Program};
+use ast::{Abi, ExternDecl, ExternLink, Program};
+use check::ctypes::{Class, classes, passes, returns};
 use check::cx::{Cx};
-use check::decl::{Item};
-use check::report::{Report, Rule};
-use check::types::{Region, Ty, TyId};
-use elab::name;
+use check::decl::{Fn, Item};
+use check::export;
+use check::report::{Report, Rule, Told, told};
+use check::show;
+use check::statics;
+use check::types::{Region, Ty, TyId, U8};
+use elab::name::{Name};
 use table::{rows};
+use word::{is_name};
 
-// Judges the linked externs of `p`.
-pub fn links(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
-    for i in &p.items {
-        let ast::Item::Extern(d) = i else { continue };
-        let Some(s) = &d.link else { continue };
-        unit(d.name.as_bytes());
-        cx.at = d.line;
-        if !(d.abi is Abi::C) {
-            cx.wrong(Rule::Link);
-        };
-        // A pure one's block is its model, one with authority has its effect's (clause 2).
-        let modelled = match (&d.row, &d.body) {
-            (None, _) => false,
-            (Some(r), b) => r.is_empty() == b.is_some(),
-        };
-        if !modelled {
-            cx.wrong(Rule::Link);
-        };
-        if !is_symbol(s) || 1 < links_of(p, s) {
-            cx.wrong(Rule::Link);
-        };
-        signature(cx, d)
+// What names a symbol: items of one symbol agree on what it is (clause 3).
+enum What {
+    // Of one C type.
+    Function(Buf<Class>),
+    // Of one type, a thread's own or not.
+    Storage(TyId, Bool),
+}
+
+fn agree(a: &What, b: &What) -> Bool {
+    match (a, b) {
+        (Function(a), Function(b)) => &a[..] == &b[..],
+        (Storage(t, p), Storage(u, q)) => t == u && p == q,
+        _ => false,
     }
 }
 
+// What the items before said of a symbol, and whether one of them defines it, which one alone may.
+struct Said {
+    what: What,
+    defined: Bool,
+}
+
+// Judges what of `p` C links and calls.
+pub fn links(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    let clash = clashes(cx, p);
+    for i in &p.items {
+        match i {
+            ast::Item::Extern(d) => {
+                let Some(l) = &d.link else { continue };
+                unit(d.name.as_bytes());
+                cx.at = d.line;
+                match l {
+                    Symbol(s) => {
+                        linked(cx, d);
+                        symbol(cx, Rule::Link, s, false, &clash, d.line)
+                    },
+                    Through(p) => {
+                        linked(cx, d);
+                        through(cx, d, p)
+                    },
+                    Static(s) => {
+                        statics::judge(cx, d, s);
+                        if let Some(sym) = &s.sym {
+                            symbol(cx, Rule::Link, sym, !s.external, &clash, d.line)
+                        }
+                    },
+                }
+            },
+            ast::Item::Fn(d) => {
+                if d.promised {
+                    unit(d.name.as_bytes());
+                    export::answered(cx, d)
+                };
+                if let Some(s) = &d.export {
+                    unit(d.name.as_bytes());
+                    cx.at = d.line;
+                    symbol(cx, Rule::Export, s, true, &clash, d.line);
+                    export::judge(cx, d)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+// The symbols the items of `p` disagree on, whichever comes first.
+fn clashes(cx: &mut Cx, p: &Program) -> HashSet<Name> with Alloc, Panic {
+    let first: HashMap<Name, Said> = HashMap::new();
+    let clash: HashSet<Name> = HashSet::new();
+    for i in &p.items {
+        let (s, what, defined) = match i {
+            ast::Item::Fn(d) => {
+                let s = d.export.as_ref() ?? continue;
+                let Some(f) = function(cx, d.name.as_bytes()) else { continue };
+                (s, What::Function(classes(cx, f)), true)
+            },
+            ast::Item::Extern(d) => {
+                let Some(f) = function(cx, d.name.as_bytes()) else { continue };
+                match &d.link {
+                    Some(Symbol(s)) => (s, What::Function(classes(cx, f)), false),
+                    Some(Static(t)) => {
+                        let s = t.sym.as_ref() ?? continue;
+                        (s, Storage(f.ret, t.thread), !t.external)
+                    },
+                    _ => continue,
+                }
+            },
+            _ => continue,
+        };
+        let s = cx.names.of(s);
+        if let Some(w) = first.get_mut(&s) {
+            if !agree(&w.what, &what) || w.defined && defined {
+                clash.insert(s);
+            };
+            w.defined = w.defined || defined
+        } else {
+            first.insert(s, Said { what, defined });
+        }
+    };
+    clash
+}
+
+fn declared(cx: &mut Cx, d: &ExternDecl) -> Option<Fn> with Alloc, Panic {
+    function(cx, d.name.as_bytes())
+}
+
+fn function(cx: &mut Cx, name: &[u8]) -> Option<Fn> with Alloc, Panic {
+    let n = cx.names.of(name);
+    let Some(Item::Fn(f)) = cx.item(n) else { return None };
+    Some(cx.prog.fun(f))
+}
+
+// Judges that `s` is a C identifier, `main` one only for an extern of a program that has none, that the items naming it, `clash` those at odds, agree on.
+fn symbol(cx: &mut Cx, by: Rule, s: &Buf<u8>, defines: Bool, clash: &HashSet<Name>, at: u32) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let n = cx.names.of(s);
+    let why = if !is_name(s) {
+        "a linked symbol is a C identifier"
+    } else if s.as_slice() == b"main" && (defines || function(cx, b"main").is_some()) {
+        "`main` is the program's own symbol, its start"
+    } else if clash.contains(&n) {
+        ""
+    } else {
+        return
+    };
+    tells(by, at, || {
+        let s = String::from_utf8_lossy(s);
+        if !why.is_empty() { return told(f"`link \"{s}\"`: {why}") };
+        told(
+            f"`link \"{s}\"`: another item names `{s}` too: the items of one symbol have one C type, parameter by parameter and in the result, and at most one of them, an export or a `static`, defines it",
+        )
+    })
+}
+
+// Judges `d`, an extern whose call is of C's function.
+fn linked(cx: &mut Cx, d: &ExternDecl) with Alloc, Panic, Report {
+    if !(d.abi is Abi::C) {
+        tells(
+            Rule::Link,
+            d.line,
+            || told(
+                f"`{d.name}` links a symbol, which only `extern \"C\"` may: a `\"C-unwind\"` symbol's unwinding is not linked",
+            ),
+        )
+    };
+    // A pure one's block is its model, one with authority has its effect's (clause 2).
+    let modelled = match (&d.row, &d.body) {
+        (None, _) => false,
+        (Some(r), b) => r.is_empty() == b.is_some(),
+    };
+    if !modelled { tells(Rule::Link, d.line, || unmodelled(d)) };
+    signature(cx, d)
+}
+
+// Judges `d`, linked by `*p`: it calls the C function its first parameter points to, whatever that
+// does, so it has authority (clause 7).
+fn through(cx: &mut Cx, d: &ExternDecl, p: &String) with Alloc, Panic, Report {
+    let Some(f) = declared(cx, d) else { return };
+    let by = cx.names.of(p.as_bytes());
+    let first = rows(&cx.prog.params, f.params).first().copied();
+    let is_code = first.is_some_and(
+        |q| q.name == by
+            && match cx.ty(q.ty) {
+                Ty::Ptr(Region::Foreign, u) => u == U8,
+                _ => false,
+            },
+    );
+    if !is_code {
+        tells(
+            Rule::Link,
+            d.line,
+            || told(
+                f"`link *{p}`: `{d.name}` calls the C function at its first parameter, a `Ptr[foreign] u8` named `{p}`",
+            ),
+        )
+    };
+    if d.row.as_ref().is_some_and(|r| r.is_empty()) {
+        tells(
+            Rule::Link,
+            d.line,
+            || told(
+                f"`{d.name}` calls whatever function `{p}` is the address of, so no model is that function's: declare the row it may perform, `with {{ block }}`",
+            ),
+        )
+    }
+}
+
+// Of a row and a block that do not go together.
+fn unmodelled(d: &ExternDecl) -> Told with Alloc, Panic {
+    let Some(row) = &d.row else {
+        return told(
+            f"`{d.name}` links a symbol, so its row is declared: `with {{}}` when it is pure, its effects when it has authority",
+        )
+    };
+    if row.is_empty() {
+        return told(
+            f"`{d.name}` is pure (`with {{}}`), so its block is its model: write one in place of `;`",
+        )
+    };
+    let atoms = String::new();
+    for a in row, i in 0.. { atoms.push_fmt(f"{if 0 < i { ", " } else { "" }}{a}") };
+    told(
+        f"`{d.name}` has authority (`with {{{atoms}}}`), so its model is its effect's `model` handler: write `;` in place of the block",
+    )
+}
+
 fn signature(cx: &mut Cx, d: &ExternDecl) with Alloc, Panic, Report {
-    let n = cx.names.of(d.name.as_bytes());
-    let Some(Item::Fn(f)) = cx.item(n) else { return };
-    let f = cx.prog.fun(f);
+    let Some(f) = declared(cx, d) else { return };
     for i in 0..f.params.count() {
         let p = rows(&cx.prog.params, f.params)[i];
-        cx.at = p.line;
+        cx.at = p.ty_line;
         if !passes(cx, p.ty) {
-            cx.wrong(Rule::Link);
+            tells(
+                Rule::Link,
+                p.ty_line,
+                || told(
+                    f"`{d.name}` passes `{show::text(cx, p.name)}: {show::ty(cx, p.ty)}` to C: a linked extern's parameter is an integer, a float, `Bool`, `Str`, a `&`, `&mut` or `Ptr` to C storage (a number, an `Atomic` of one, a `Ptr` to C storage, or an array or struct of these), an `Option` of such a pointer (null for `None`), or a view of C storage (`&Slice T`, passed as its address and length)",
+                ),
+            )
         }
     };
     cx.at = d.ret_line;
     if !returns(cx, f.ret) {
-        cx.wrong(Rule::Link);
+        tells(
+            Rule::Link,
+            d.ret_line,
+            || told(
+                f"`{d.name}` takes `{show::ty(cx, f.ret)}` from C: a linked extern's result is an integer, a float, `Bool`, `Unit`, `!`, or a `Ptr[foreign] T` or `Option<Ptr[foreign] T>` to C storage (memory no Weir region owns, null for `None`)",
+            ),
+        )
     }
-}
-
-// How many externs of `p` link `s`: the module declares a symbol once.
-fn links_of(p: &Program, s: &[u8]) -> usize with Panic {
-    let n = 0;
-    for i in &p.items {
-        let ast::Item::Extern(d) = i else { continue };
-        if let Some(t) = &d.link { if t.as_slice() == s { n += 1 } }
-    };
-    n
-}
-
-// A C identifier that neither the program's entry nor its runtime has (clause 3).
-fn is_symbol(s: &[u8]) -> Bool {
-    for &b in s, i in 0.. {
-        let letter = b in b'a'..=b'z' || b in b'A'..=b'Z' || b == b'_';
-        if !letter && !(b in b'0'..=b'9' && i != 0) { return false }
-    };
-    !(s.is_empty() || s == b"main" || s.starts_with(b"weir_"))
-}
-
-fn is_number(t: Ty) -> Bool {
-    t is Ty::Int | Ty::Fixed(_) | Ty::Float(_)
-}
-
-// Whether C lays `t` out as Weir does.
-fn is_storage(cx: &Cx, t: TyId) -> Bool with Panic {
-    match cx.ty(t) {
-        Ty::Array(_, u) => is_number(cx.ty(u)),
-        Ty::Ptr(_, u) => is_storage(cx, u),
-        t => is_number(t),
-    }
-}
-
-// Whether a parameter of type `t` is C's too (clause 4).
-fn passes(cx: &Cx, t: TyId) -> Bool with Panic {
-    if cx.types.has_error(t) { return true };
-    match cx.ty(t) {
-        Ty::Bool | Ty::Str => true,
-        Ty::Borrow(_, u) => match cx.ty(u) {
-            Ty::Slice(e) => is_number(cx.ty(e)),
-            _ => is_storage(cx, u),
-        },
-        Ty::Ptr(_, u) => is_storage(cx, u),
-        Ty::Named(_, _, _) => match nullable(cx, t) {
-            Some(u) => match cx.ty(u) {
-                Ty::Borrow(_, v) | Ty::Ptr(_, v) => is_storage(cx, v),
-                _ => false,
-            },
-            None => false,
-        },
-        t => is_number(t),
-    }
-}
-
-// Whether C may return a `t` (clause 5): a pointer of its is into memory of no Weir region.
-fn returns(cx: &Cx, t: TyId) -> Bool with Panic {
-    if cx.types.has_error(t) { return true };
-    match cx.ty(t) {
-        Ty::Bool | Ty::Unit => true,
-        Ty::Ptr(Region::Foreign, u) => is_storage(cx, u),
-        Ty::Named(_, _, _) => match nullable(cx, t) {
-            Some(u) => match cx.ty(u) {
-                Ty::Ptr(Region::Foreign, v) => is_storage(cx, v),
-                _ => false,
-            },
-            None => false,
-        },
-        t => is_number(t),
-    }
-}
-
-// `T` of an `Option<T>`, null for `None`.
-fn nullable(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
-    let Ty::Named(d, _, args) = cx.ty(t) else { return None };
-    if cx.prog.data(d).name == name::OPTION { Some(cx.types.tys(args)[0]) } else { None }
 }

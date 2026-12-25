@@ -4,8 +4,9 @@ use std::buf::{Buf};
 use std::string::{String};
 use ast::{Block, BoundExpr, BoundTerm, CapParam, Clause, Ensure, Expr, FactConst, Item, OpDecl};
 use ast::{Require, TypeParam, VariantDecl};
-use ast::{FieldInit, FnTy, Guard, Len, LetStmt, LoopDomain};
+use ast::{FieldInit, FnTy, Guard, Len, LetStmt, LoopDomain, LoopExpr};
 use ast::{MatchArm, Moved, NewInit, Param, ReflectQuery, Stmt, Ty, VariantPat};
+use place::{NOWHERE, either, nth};
 
 pub enum Part: forget copy {
     Block(&Block),
@@ -123,6 +124,72 @@ fn within(e: &Expr, line: u32, depth: u32) with Visit {
     }
 }
 
+// Whether loop `l` may run its body a second time (R-NoAmbient clause 4), as its code shows: a
+// `continue` is of it, or a path reaches the body's end.
+pub fn comes_round(l: &LoopExpr) -> Bool {
+    if !leaves(&l.body) { return true };
+    let found = false;
+    {
+        with Rounds(l.label.as_ref(), None, None, &mut found);
+        walk(Part::Block(&l.body), NOWHERE, 0)
+    };
+    found
+}
+
+// Whether `b` ends in a way out, in each branch of an `if`, a `match` or a block there.
+fn leaves(b: &Block) -> Bool {
+    if let Some(t) = &b.tail { return leaves_at(&**t) };
+    if let Some(Stmt::Expr(e)) = b.stmts.last() { leaves_at(e) } else { false }
+}
+
+fn leaves_at(e: &Expr) -> Bool {
+    match e {
+        Expr::At(_, x) => leaves_at(&**x),
+        Expr::Break(_, _) | Expr::Continue(_) | Expr::Return(_) | Expr::Abort(_) => true,
+        Expr::Block(b) => leaves(b),
+        Expr::If(i) => leaves(&i.then) && leaves(&i.otherwise),
+        Expr::Match(_, _, arms) => !arms.is_empty() && arms.iter().all(|a| leaves_at(&a.body)),
+        _ => false,
+    }
+}
+
+// Notes in `found` a `continue` of the loop `label`. `inner`, `hides`: the depth of the loop that one
+// with no label is of, and of the loop or the closure whose code names no loop `label` outside it.
+handler Rounds(
+    label: Option<&String>,
+    mut inner: Option<u32>,
+    mut hides: Option<u32>,
+    mut found: &mut Bool,
+) for Visit {
+    fallible fn part(p, _line, depth) {
+        if let Some(d) = self.inner { if depth <= d { self.inner = None } };
+        if let Some(d) = self.hides { if depth <= d { self.hides = None } };
+        let Part::Expr(e) = p else { return };
+        let (loops, hides) = match e {
+            Expr::Continue(None) => {
+                if self.inner.is_none() { *self.found = true };
+                return
+            },
+            Expr::Continue(Some(l)) => {
+                let named = self.label.is_some_and(|x| x == l);
+                if named && self.hides.is_none() { *self.found = true };
+                return
+            },
+            Expr::Closure(_) => (true, true),
+            Expr::Loop(l) => (true, is_named(&l.label, self.label)),
+            Expr::For(l) => (true, is_named(&l.label, self.label)),
+            Expr::FieldLoop(_) => (true, false),
+            _ => return,
+        };
+        if loops && self.inner.is_none() { self.inner = Some(depth) };
+        if hides && self.hides.is_none() { self.hides = Some(depth) }
+    }
+}
+
+fn is_named(l: &Option<String>, label: Option<&String>) -> Bool {
+    if let (Some(l), Some(x)) = (l, label) { l == x } else { false }
+}
+
 fn exprs(es: &Buf<Expr>, line: u32, depth: u32) with Visit {
     for x in es { walk(Part::Expr(x), line, depth) }
 }
@@ -171,8 +238,10 @@ pub effect Naming {
     fallible fn param(n: &String);
     // A value, which may be an item or a local.
     fallible fn value(n: &String);
-    // A `const`, as a value or a length.
+    // A `const`, as a value.
     fallible fn constant(n: &String);
+    // One that a type's length names.
+    fallible fn length(n: &String);
     // A `const` in a fact.
     fallible fn term(n: &String);
     // A limit, and an effect that one lists.
@@ -199,7 +268,7 @@ pub fn names_of(i: &Item) with Naming {
             params_named(&d.fields);
             at(d.line);
             if let Some(f) = &d.on_abort { bare(f) };
-            if let Some(g) = &d.drop { caps_named(&g.caps) }
+            if let Some(g) = &d.drop { caps_declared(&g.caps) }
         },
         Item::Enum(d) => {
             at(d.line);
@@ -209,11 +278,14 @@ pub fn names_of(i: &Item) with Naming {
         Item::Fn(d) => {
             at(d.line);
             defaults(&d.tparams);
-            caps_named(&d.caps);
+            caps_declared(&d.caps);
             params_named(&d.params);
             at(d.ret_line);
             named(&d.ret);
-            if let Some(b) = &d.limit { limited(b) };
+            if let Some(b) = &d.limit {
+                at(either(d.limit_line, d.ret_line));
+                limited(b)
+            };
             facts(&d.requires);
             promises(&d.ensures)
         },
@@ -226,14 +298,14 @@ pub fn names_of(i: &Item) with Naming {
         Item::Handler(d) => {
             at(d.line);
             defaults(&d.tparams);
-            caps_named(&d.caps);
+            caps_declared(&d.caps);
             at(d.line);
             used(&d.effect, &d.effect_args);
             params_named(&d.fields);
             for c in &d.clauses { params_named(&c.params) }
         },
         Item::Const(d) => {
-            at(d.line);
+            at(either(d.ty_line, d.line));
             named(&d.ty)
         },
         Item::Canon(d) => {
@@ -261,7 +333,7 @@ fn defaults(ps: &Buf<TypeParam>) with Naming {
 fn ops(os: &Buf<OpDecl>) with Naming {
     for o in os {
         params_named(&o.params);
-        at(o.line);
+        at(either(o.ret_line, o.line));
         named(&o.ret);
         promises(&o.ensures)
     }
@@ -269,8 +341,10 @@ fn ops(os: &Buf<OpDecl>) with Naming {
 
 fn variants_named(vs: &Buf<VariantDecl>) with Naming {
     for v in vs {
-        at(v.line);
-        all_named(&v.fields)
+        for t in &v.fields, i in 0usize.. {
+            at(either(nth(v.fields_line, i), v.line));
+            named(t)
+        }
     }
 }
 
@@ -283,6 +357,7 @@ fn promises(es: &Buf<Ensure>) with Naming {
 }
 
 fn fact(r: &Require) with Naming {
+    if r.line != 0 { at(r.line) };
     terms(&r.lhs.consts);
     terms(&r.rhs.consts)
 }
@@ -310,7 +385,10 @@ fn names(p: Part) with Naming {
     let e = match p {
         Part::Block(_) => return,
         Part::Let(l) => {
-            if let Some(t) = &l.ty { named(&**t) };
+            if let Some(t) = &l.ty {
+                if l.ty_line != NOWHERE { at(l.ty_line) };
+                named(&**t)
+            };
             return
         },
         Part::Expr(e) => e,
@@ -323,6 +401,7 @@ fn names(p: Part) with Naming {
         Expr::Call(c) => made(&c.callee, &c.targs),
         Expr::With(w) => made(&w.handler, &w.targs),
         Expr::WithCanon(w) => {
+            if w.targs_line != NOWHERE { at(w.targs_line) };
             installed(&w.effect, &w.targs);
             used(&w.effect, &w.targs)
         },
@@ -335,7 +414,10 @@ fn names(p: Part) with Naming {
             moved(&c.moves)
         },
         Expr::Match(_, _, arms) => variants(arms),
-        Expr::FieldLoop(l) => domain(&l.domain),
+        Expr::FieldLoop(l) => {
+            if l.domain_line != NOWHERE { at(l.domain_line) };
+            domain(&l.domain)
+        },
         Expr::ReflectLit(l) => domain(&l.domain),
         Expr::Reflect(ReflectQuery::TypeName(t)) => named(&**t),
         Expr::Hole(_, Some(t)) => named(&**t),
@@ -380,9 +462,19 @@ fn caps_named(cs: &Buf<CapParam>) with Naming {
     }
 }
 
+// The same of a declaration's, each named at its own place.
+fn caps_declared(cs: &Buf<CapParam>) with Naming {
+    for c in cs {
+        if c.line != NOWHERE { at(c.line) };
+        cap(c);
+        all_named(&c.effect_args)
+    }
+}
+
 fn params_named(ps: &Buf<Param>) with Naming {
     for p in ps {
-        if p.line != 0 { at(p.line) };
+        let line = either(p.ty_line, p.line);
+        if line != NOWHERE { at(line) };
         named(&p.ty)
     }
 }
@@ -427,5 +519,5 @@ fn signature(f: &FnTy) with Naming {
 }
 
 fn length(n: &Len) with Naming {
-    if let Len::Const(c) = n { constant(c) }
+    if let Len::Const(c) = n { Naming.length(c) }
 }

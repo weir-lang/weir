@@ -4,9 +4,12 @@
 use std::buf::{Buf};
 use std::set::{HashSet};
 use check::cx::{Cx};
+use check::decl::{Fn, Sort};
 use check::droprow::{reads_of, row};
 use check::kind::{MOST, parts};
-use check::report::{Report, Rule};
+use check::numbers::{Renumber, Shifts, To, slides};
+use check::report::{Report, Rule, told};
+use check::show;
 use check::types::{Inst, Region, Ty, TyId};
 use elab::name::{Name};
 use table::{Span, put, rows};
@@ -52,6 +55,11 @@ impl Gets {
         self.reads.len()
     }
 
+    // Where read `i` is.
+    pub fn region(&self, i: usize) -> Region with Panic {
+        self.reads[i].region
+    }
+
     // How much of each table is noted, to go back to by `leave`.
     pub fn met(&self) -> (usize, usize, usize) {
         (self.reads.len(), self.ran.len(), self.stored.len())
@@ -62,6 +70,46 @@ impl Gets {
         self.ran.truncate(met.1);
         self.stored.truncate(met.2)
     }
+
+    // Counts its rows into where those noted after go.
+    pub fn counts(&self, at: &mut Shifts) with Panic {
+        at.gets += self.regions.len()
+    }
+
+    // Adds what `later`, renumbered, notes.
+    pub fn append(&mut self, later: Gets) with Alloc {
+        self.reads.append(&mut later.reads);
+        self.ran.append(&mut later.ran);
+        self.regions.append(&mut later.regions);
+        self.stored.append(&mut later.stored)
+    }
+}
+
+impl Renumber for Gets {
+    fn renumber(&mut self, to: To) with Panic {
+        for r in &mut self.reads {
+            r.unit.renumber(to);
+            r.region.renumber(to)
+        };
+        for r in &mut self.ran {
+            r.from.renumber(to);
+            r.to.renumber(to);
+            slides(&mut r.at, to.at.gets)
+        };
+        self.regions.renumber(to);
+        for s in &mut self.stored {
+            s.ty.renumber(to);
+            s.region.renumber(to)
+        }
+    }
+}
+
+// The name by which what clause `op` of the handler called `h` reads and writes is noted.
+pub fn part(cx: &mut Cx, h: Name, op: &[u8]) -> Name with Alloc, Panic {
+    let n = Buf::from_slice(cx.names.text(h));
+    n.push(b'.');
+    n.extend_from_slice(op);
+    cx.names.of(&n)
 }
 
 // Notes that the code reads what a handle of type `t` points to; another type's says nothing.
@@ -69,35 +117,42 @@ pub fn note_read(cx: &mut Cx, t: TyId) with Alloc, Panic {
     if let Ty::Ref(r, _) | Ty::Gen(r, _) | Ty::Rc(_, r, _) = cx.ty(t) { note(cx, r) }
 }
 
-fn note(cx: &mut Cx, region: Region) with Alloc {
-    cx.gets.reads.push(Read { unit: cx.here.unit, region, depth: cx.here.depth })
+// Notes that the code reads storage in `region`. What a clause does is told of it alone, and of its
+// handler's code together.
+pub fn note(cx: &mut Cx, region: Region) with Alloc {
+    let depth = cx.here.depth;
+    cx.gets.reads.push(Read { unit: cx.here.unit, region, depth });
+    if cx.here.part != cx.here.unit {
+        cx.gets.reads.push(Read { unit: cx.here.part, region, depth })
+    }
 }
 
 // Notes that the code hands `ts` to code it does not see, which may read all they hold.
 pub fn note_handed(cx: &mut Cx, ts: &[TyId]) with Alloc, Panic {
-    let met: HashSet<TyId> = HashSet::new();
-    for &t in ts { handles(cx, t, &mut met) }
+    for &t in ts { for &r in &handles_of(cx, t) { note(cx, r) } }
 }
 
-// Notes each handle a value of type `t` holds.
-fn handles(cx: &mut Cx, t: TyId, met: &mut HashSet<TyId>) with Alloc, Panic {
-    if MOST < met.len() || !met.insert(t) { return };
-    match cx.ty(t) {
-        Ty::Ref(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) | Ty::Ptr(r, u) => {
-            note(cx, r);
-            handles(cx, u, met)
-        },
-        Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Mutex(u) | Ty::Array(_, u) | Ty::Slice(u) => {
-            handles(cx, u, met)
-        },
-        Ty::Mem(r) => note(cx, r),
-        Ty::Named(d, home, args) => {
-            let held: Buf<TyId> = Buf::new();
-            parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
-            for &u in &held { handles(cx, u, met) }
-        },
-        _ => (),
-    }
+// The regions that the handles a value of type `t` holds are into.
+pub fn handles_of(cx: &mut Cx, t: TyId) -> Buf<Region> with Alloc, Panic {
+    let (out, met): (Buf<Region>, HashSet<TyId>) = (Buf::new(), HashSet::new());
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < met.len() || !met.insert(t) { continue };
+        match cx.ty(t) {
+            Ty::Ref(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) | Ty::Ptr(r, u) => {
+                out.push(r);
+                left.push(u)
+            },
+            Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Mutex(u) | Ty::Array(_, u) | Ty::Slice(u) => {
+                left.push(u)
+            },
+            Ty::Mem(r) => out.push(r),
+            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            _ => (),
+        }
+    };
+    out
 }
 
 // Notes a call of `to`, whose parameters are of types `ps`, at `i`.
@@ -108,7 +163,8 @@ pub fn note_call(cx: &mut Cx, to: Name, ps: &[TyId], i: &Inst) with Alloc, Panic
     let at: Buf<(Region, Region)> = Buf::new();
     for &r in &rs { at.push((r, i.region(r))) };
     let at = put(&mut cx.gets.regions, &at);
-    cx.gets.ran.push(Ran { from: cx.here.unit, to, at })
+    cx.gets.ran.push(Ran { from: cx.here.unit, to, at });
+    if cx.here.part != cx.here.unit { cx.gets.ran.push(Ran { from: cx.here.part, to, at }) }
 }
 
 // Keeps that `region` destroys the value of type `ty` stored in it, whose reads start at `mark`.
@@ -125,7 +181,7 @@ pub fn keep_stored(cx: &mut Cx, ty: TyId, region: Region, rule: Rule, mark: usiz
 }
 
 // Whether a value of type `t` holds a callback.
-fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+pub fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let met: HashSet<TyId> = HashSet::new();
     let left: Buf<TyId> = Buf::new();
     left.push(t);
@@ -133,6 +189,7 @@ fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
         if MOST < met.len() || !met.insert(t) { continue };
         match cx.ty(t) {
             Ty::Fn(_) => return true,
+            Ty::Named(d, _, _) if cx.prog.is_lost(d) => return true,
             Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => left.push(u),
             Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
             _ => (),
@@ -141,9 +198,22 @@ fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     false
 }
 
-// Judges the values kept, once every body is.
-pub fn stored(cx: &mut Cx) with Alloc, Panic, Report {
-    if cx.gets.stored.is_empty() { return };
+// Files what the entry of `f` says it reads.
+pub fn publish(cx: &mut Cx, f: Fn, list: &[u8]) with Alloc, Panic {
+    for n in list.split_str(b", ") {
+        let region = if n == b"_" {
+            Region::Ambient
+        } else {
+            let p = rows(&cx.prog.tparams, f.tparams).iter().find(|p| cx.names.text(p.name) == n);
+            let Some(Sort::Region(r)) = p.map(|p| p.sort) else { continue };
+            Region::Of(r)
+        };
+        cx.gets.reads.push(Read { unit: f.name, region, depth: 0 })
+    }
+}
+
+// The regions each unit reads, itself or by what it calls.
+pub fn reached(cx: &Cx) -> Buf<(Name, Region)> with Alloc, Panic {
     let met: HashSet<(Name, Region)> = HashSet::new();
     let known: Buf<(Name, Region)> = Buf::new();
     for r in &cx.gets.reads {
@@ -162,9 +232,29 @@ pub fn stored(cx: &mut Cx) with Alloc, Panic, Report {
         };
         if !grown { break }
     };
+    known
+}
+
+// Judges the values kept, once every body is.
+pub fn stored(cx: &mut Cx) with Alloc, Panic, Report {
+    if cx.gets.stored.is_empty() { return };
+    let known = reached(cx);
     for i in 0..cx.gets.stored.len() {
         let s = cx.gets.stored[i];
         let r = row(cx, s.ty);
-        if s.calls || reads_of(cx, &r, s.region, &known) { wrong(s.rule, s.line) }
+        if s.calls || reads_of(cx, &r, s.region, &known) {
+            let peers = if s.rule is Rule::GenCheck {
+                "same-pool nodes"
+            } else {
+                "same-region peers"
+            };
+            tells(
+                s.rule,
+                s.line,
+                || told(
+                    f"the drop glue of `{show::ty(cx, s.ty)}` reads region `{show::region(cx, s.region)}`: it can reach {peers} that release may already have destroyed",
+                ),
+            )
+        }
     }
 }

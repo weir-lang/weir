@@ -5,12 +5,13 @@
 // answer depends on the type alone and is kept. Each question is whether some part of a value has a
 // property, found by one walk that enters an instance once (`Kinds::some`).
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, max};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use ast::{Count, Destr, Mutability, RegionClass};
 use check::decl::{Prog, TParam};
-use check::types::{BYTES, DataId, Inst, ParamId, Region, Ty, TyId, Types, UNIT};
+use check::types::{BYTES, DataId, Inst, NO_TYS, ParamId, Region, Ty, TyId, Types, UNIT};
 use table::{List, rows};
 
 // A property some part of a value may have.
@@ -46,6 +47,12 @@ struct Asked: forget copy {
 impl Eq for Asked = DeriveEq;
 impl Hash for Asked = DeriveHash;
 
+// What a walk met of what it asks, and of those the ones that do hold it.
+struct Walked {
+    met: HashSet<Asked>,
+    holding: Buf<Asked>,
+}
+
 // What a value owns that its destruction must reach (W-ExplicitDrop clause 1), a set.
 pub struct Owns(pub u16): forget copy;
 
@@ -55,7 +62,7 @@ impl Owns {
     const LINEAR: Owns = Owns(2);
     const BOX: Owns = Owns(4);
     const RC: Owns = Owns(8);
-    pub const CONT: Owns = Owns(16);
+    const CONT: Owns = Owns(16);
     pub const FD: Owns = Owns(32);
     const MEM: Owns = Owns(64);
     const OWNER: Owns = Owns(128);
@@ -70,11 +77,14 @@ impl Owns {
     pub const MAY_OWN: Owns = Owns(128 | 256);
     // Region storage, which a borrow may point into and which ends with its owner.
     pub const STORAGE: Owns = Owns(1 | 4 | 8 | 64 | 256 | 512);
-    // What is ended by a resume.
+    // A continuation, or what a type parameter may stand for.
     pub const RESUMED: Owns = Owns(16 | 256);
     // What ends by running or freeing something.
     pub const ENDED: Owns = Owns(1 | 4 | 8 | 128 | 512);
 
+    // What needs destroying (R-NeedsDrop): all but a box's storage, and an arena, which is released
+    // unasked.
+    pub const NEEDS_DROP: Owns = Owns(!(4 | 512 | 1024));
     // What a destruction gives back to an allocator.
     pub const FREED: Owns = Owns(4 | 8 | 16 | 64);
     // What runs code of its own where it ends.
@@ -89,30 +99,62 @@ impl Owns {
     }
 }
 
-// How a type parameter's argument ends at most.
+// How a type parameter's argument ends at most. One that is `copy` is forgotten, whatever else it is
+// written to be, which R-Kinds refuses.
 pub fn bound_destr(p: TParam) -> Destr {
-    p.destr ?? if p.copy { Destr::Forget } else { Destr::Destruct }
+    if p.copy { Destr::Forget } else { p.destr ?? Destr::Destruct }
 }
 
 // More instances than a type of any program holds: an expansive one, reported where it is declared
-// (W-Type clause 13), has no last.
-pub const MOST: usize = 4096;
+// (W-Type clause 13), has no last. The walks that recurse go as deep, which a stack of 8 MiB holds.
+pub const MOST: usize = 2048;
+
+// The instances that a walk entered, each once: of an `expansive` program, the declarations.
+struct Met {
+    expansive: Bool,
+    met: HashSet<TyId>,
+}
+
+impl Met {
+    // Whether `t`, one of `d`, is entered now.
+    fn enters(&mut self, ts: &mut Types, t: TyId, d: DataId) -> Bool with Alloc, Panic {
+        let key = if self.expansive { ts.of(Ty::Named(d, None, NO_TYS)) } else { t };
+        self.met.len() <= MOST && self.met.insert(key)
+    }
+}
 
 pub struct Kinds {
+    // Whether some type has infinitely many instances: of each declaration a walk then reads the first
+    // it meets, and glue is taken to consume no field.
+    expansive: Bool,
     kept: HashMap<Asked, Bool>,
     ends: HashMap<TyId, Destr>,
     owned: HashMap<TyId, Owns>,
 }
 
+impl Clone for Kinds = DeriveClone;
+
 impl Kinds {
     pub fn new() -> Kinds with Alloc {
-        Kinds { kept: HashMap::new(), ends: HashMap::new(), owned: HashMap::new() }
+        Kinds {
+            expansive: false,
+            kept: HashMap::new(),
+            ends: HashMap::new(),
+            owned: HashMap::new(),
+        }
+    }
+
+    // The program was found to have a type of infinitely many instances.
+    pub fn expands(&mut self) with Free {
+        self.expansive = true;
+        self.ends.clear();
+        self.owned.clear()
     }
 
     // How a value ends: skipped, destroyed, or consumed by name.
     pub fn destr(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Destr with Alloc, Panic {
         if let Some(&k) = self.ends.get(&t) { return k };
-        let k = destr(p, ts, t);
+        let k = destr(p, ts, t, self.expansive);
         self.ends.insert(t, k);
         k
     }
@@ -120,7 +162,7 @@ impl Kinds {
     // What a value of `t` owns.
     pub fn owns(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Owns with Alloc, Panic {
         if let Some(&o) = self.owned.get(&t) { return o };
-        let seen: HashSet<TyId> = HashSet::new();
+        let seen = Met { expansive: self.expansive, met: HashSet::new() };
         let o = owns_in(p, ts, t, &mut seen);
         self.owned.insert(t, o);
         o
@@ -133,35 +175,39 @@ impl Kinds {
     }
 
     // Whether a value of `t` is one the program can keep a read-only copy of (W-Const clause 1).
-    pub fn frozen(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+    pub fn unfrozen(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Option<TyId> with
+        Alloc,
+        Panic,
+    {
         let seen: HashSet<TyId> = HashSet::new();
-        self.frozen_in(p, ts, t, &mut seen)
+        self.unfrozen_in(p, ts, t, &mut seen)
     }
 
-    fn frozen_in(
+    fn unfrozen_in(
         &mut self,
         p: &Prog,
         ts: &mut Types,
         t: TyId,
         seen: &mut HashSet<TyId>,
-    ) -> Bool with Alloc, Panic {
+    ) -> Option<TyId> with Alloc, Panic {
         match ts.get(t) {
-            Ty::Error | Ty::Unit | Ty::Bool | Ty::Char | Ty::Int | Ty::Str => true,
-            Ty::Fixed(_) | Ty::Float(_) => true,
+            Ty::Error | Ty::Unit | Ty::Bool | Ty::Char | Ty::Int | Ty::Str => None,
+            Ty::Fixed(_) | Ty::Float(_) => None,
             // A view of static bytes, which owns no more than a `Str` does.
-            Ty::Borrow(_, _) => t == BYTES,
-            Ty::Array(_, u) => self.frozen_in(p, ts, u, seen),
+            Ty::Borrow(_, _) => if t == BYTES { None } else { Some(t) },
+            Ty::Array(_, u) => self.unfrozen_in(p, ts, u, seen),
             Ty::Named(d, None, args) => {
-                if MOST < seen.len() || !seen.insert(t) { return true };
-                if p.data(d).homed || self.must_destroy(p, ts, t) { return false };
-                if !(self.destr(p, ts, t) is Destr::Forget) { return false };
+                if MOST < seen.len() || !seen.insert(t) { return None };
+                if p.data(d).homed || self.owns(p, ts, t).any(Owns::NEEDS_DROP) { return Some(t) };
+                if !(self.destr(p, ts, t) is Destr::Forget) { return Some(t) };
                 let held: Buf<TyId> = Buf::new();
                 parts(p, ts, d, None, args, &mut held);
-                let all = true;
-                for &u in &held { all = all && self.frozen_in(p, ts, u, seen) };
-                all
+                for &u in &held {
+                    if let Some(t) = self.unfrozen_in(p, ts, u, seen) { return Some(t) }
+                };
+                None
             },
-            _ => false,
+            _ => Some(t),
         }
     }
 
@@ -205,32 +251,32 @@ impl Kinds {
     fn some(&mut self, p: &Prog, ts: &mut Types, t: TyId, part: Part) -> Bool with Alloc, Panic {
         let key = Asked { of: t, part };
         if let Some(&b) = self.kept.get(&key) { return b };
-        let seen: HashSet<Asked> = HashSet::new();
+        let seen = Walked { met: HashSet::new(), holding: Buf::new() };
         let b = self.walk(p, ts, t, part, &mut seen);
         if b {
             self.kept.insert(key, true);
+            for &k in &seen.holding {
+                self.kept.insert(k, true);
+            }
         } else {
-            for k in seen.iter() {
+            for k in seen.met.iter() {
                 self.kept.insert(*k, false);
             }
         };
         b
     }
 
-    fn walk(
-        &self,
-        p: &Prog,
-        ts: &mut Types,
-        t: TyId,
-        part: Part,
-        seen: &mut HashSet<Asked>,
-    ) -> Bool with Alloc, Panic {
+    fn walk(&self, p: &Prog, ts: &mut Types, t: TyId, part: Part, seen: &mut Walked) -> Bool with
+        Alloc,
+        Panic,
+    {
         match ts.get(t) {
             Ty::Param(n) => param(p.tparam(n), part),
             Ty::Named(d, _, args) => {
                 let key = Asked { of: t, part };
+                if let Some(&b) = self.kept.get(&key) { return b };
                 // One met before has said all it does.
-                if MOST < seen.len() || !seen.insert(key) { return false };
+                if MOST < seen.met.len() || !seen.met.insert(key) { return false };
                 if let Some(b) = declared(p, d, part) { return b };
                 let held: Buf<TyId> = Buf::new();
                 if part is Local {
@@ -240,6 +286,7 @@ impl Kinds {
                 };
                 let found = false;
                 for &u in &held { found = found || self.walk(p, ts, u, part, seen) };
+                if found { seen.holding.push(key) };
                 found
             },
             Ty::Error => false,
@@ -322,7 +369,7 @@ impl Kinds {
     }
 
     // What a handle's payload may be handed to keep, whichever copy reaches it.
-    fn payload(&self, p: &Prog, ts: &mut Types, u: TyId, seen: &mut HashSet<Asked>) -> Bool with
+    fn payload(&self, p: &Prog, ts: &mut Types, u: TyId, seen: &mut Walked) -> Bool with
         Alloc,
         Panic,
     {
@@ -338,8 +385,9 @@ fn param(p: TParam, part: Part) -> Bool {
         Local => !p.portable,
         Borrows => !p.owned,
         Mut | Exclusive => !p.copy && !p.owned,
-        // Opaque to the code that holds it, which can write nothing of it.
-        Inner | Writer => false,
+        // Opaque to the code that holds it, which can write nothing of it but by a clause that sees more.
+        Inner => p.kept && !p.copy && !p.owned,
+        Writer => false,
         Cell => true,
     }
 }
@@ -384,26 +432,38 @@ pub fn parts(
     args: List<TyId>,
     out: &mut Buf<TyId>,
 ) with Alloc, Panic {
+    let t = ts.of(Ty::Named(d, home, args));
+    if let Some(us) = ts.fields_of(t) { return out.extend_from_slice(us) };
     let row = p.data(d);
     let i: Inst = p.inst(ts, row.tparams, args);
     if let Some(r) = home { i.home = r };
     let held: Buf<TyId> = Buf::new();
     p.held(ts, d, &mut held);
-    for &t in &held { out.push(ts.at(t, &i)) }
+    let from = out.len();
+    for &t in &held { out.push(ts.at(t, &i)) };
+    ts.keeps_fields(t, &out[from..])
 }
 
 // The join over every type a value owns, each read once: one met again adds nothing (R-Kinds clause
 // 6).
-fn destr(p: &Prog, ts: &mut Types, t: TyId) -> Destr with Alloc, Panic {
+fn destr(p: &Prog, ts: &mut Types, t: TyId, expansive: Bool) -> Destr with Alloc, Panic {
     let k = Destr::Forget;
     let left: Buf<TyId> = Buf::new();
-    let met: HashSet<TyId> = HashSet::new();
+    let seen = Met { expansive, met: HashSet::new() };
     left.push(t);
     while let Some(t) = left.pop() {
         let own = match ts.get(t) {
             Ty::Param(n) => bound_destr(p.tparam(n)),
             Ty::Named(d, _, args) => {
-                if met.len() < MOST && met.insert(t) { adds(p, ts, d, args, &mut left) };
+                if seen.enters(ts, t, d) {
+                    if expansive {
+                        let from = left.len();
+                        parts(p, ts, d, None, args, &mut left);
+                        left[from..].reverse()
+                    } else {
+                        adds(p, ts, d, args, &mut left)
+                    }
+                };
                 p.data(d).destr
             },
             Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => {
@@ -459,7 +519,7 @@ pub fn at_forget(p: &Prog, ts: &mut Types, d: DataId, f: TyId) -> TyId with Allo
 }
 
 // What a value of `t` owns, but for the instances in `seen`.
-fn owns_in(p: &Prog, ts: &mut Types, t: TyId, seen: &mut HashSet<TyId>) -> Owns with Alloc, Panic {
+fn owns_in(p: &Prog, ts: &mut Types, t: TyId, seen: &mut Met) -> Owns with Alloc, Panic {
     match ts.get(t) {
         Ty::Param(n) => {
             let q = p.tparam(n);
@@ -472,7 +532,7 @@ fn owns_in(p: &Prog, ts: &mut Types, t: TyId, seen: &mut HashSet<TyId>) -> Owns 
         },
         Ty::Answer => Owns::MAY_DROP,
         Ty::Named(d, _, args) => {
-            if MOST < seen.len() || !seen.insert(t) { return Owns::NOTHING };
+            if !seen.enters(ts, t, d) { return Owns::NOTHING };
             let row = p.data(d);
             let o = if row.destr is Destr::Linear { Owns::LINEAR } else { Owns::NOTHING };
             if row.drop.is_some() { o = o.and(Owns::GLUE) };

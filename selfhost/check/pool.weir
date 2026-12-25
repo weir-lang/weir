@@ -10,19 +10,25 @@ use std::set::{HashSet};
 use ast::{CapArg, RegionClass};
 use check::cx::{Cx, Domain, Used};
 use check::decl::{Prog, TParam};
+use check::ending::{end, judge};
 use check::kind;
 use check::kind::{MOST};
 use check::owner::{owner_of};
+use check::puts::{note_ended};
 use check::report::{Report, Rule};
 use check::row;
-use check::row::{Did};
+use check::row::{Did, Follow};
+use check::say_drop::{Stock};
 use check::types::{Inst, ParamId, Region, Ty, TyId, Types};
 use table::{List, Span};
 
 // Notes that the code destroys a value of type `t`, naming `caps` for it.
 pub fn note_end(cx: &mut Cx, t: TyId, caps: &Buf<CapArg>) with Alloc, Panic {
-    row::ends(cx, t, caps);
-    let t = owned_by(cx, t);
+    let owner = owned_by(cx, t);
+    // A field's value is of its owner's bounds, and of all its glue only where it is a parameter's.
+    row::ends(cx, if cx.types.has_params(owner) { owner } else { t }, caps);
+    note_ended(cx, t);
+    let t = owner;
     for &p in &params(&cx.prog, &mut cx.types, t) {
         cx.ended.insert(p);
     }
@@ -32,12 +38,16 @@ pub fn note_end(cx: &mut Cx, t: TyId, caps: &Buf<CapArg>) with Alloc, Panic {
 // bounds supply what ends a value of one, so an argument that needs more is reported.
 pub fn note_use(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, whole: Bool) with Alloc, Panic {
     if ps.len == 0 { return };
-    let line = cx.at;
-    for &(of, t) in &cx.prog.inst(&cx.types, ps, args).types {
+    for &(of, t) in &cx.prog.inst(&cx.types, ps, args).types, i in 0usize.. {
+        let line = cx.targ_at(i);
         let arg = owned_by(cx, t);
-        let needs = whole && !cx.types.has_error(arg) && needs(cx, arg);
-        cx.used.push(Used { of, arg, needs, line });
-        cx.row.note(Did::Gives(of, arg), line)
+        let needs = whole
+            && !cx.types.has_error(arg)
+            && needs_in(cx, arg, true, &mut HashSet::new());
+        let needs = if needs { Some(end(cx, t, line, false)) } else { None };
+        cx.used.push(Used { of, arg, needs });
+        // What a call does by it is the call's.
+        cx.row.note(Did::Gives(of, arg), cx.at)
     }
 }
 
@@ -62,26 +72,62 @@ pub fn owned_by(cx: &mut Cx, t: TyId) -> TyId with Alloc, Panic {
     t
 }
 
-// Reports each argument whose end takes a capability where the code it is given to has none for it.
-pub fn ends(cx: &mut Cx) with Alloc, Panic, Report {
+// Finds which parameters are ended with no capability, once every body is judged.
+pub fn ends(cx: &mut Cx) with Alloc, Panic {
+    // A clause that ends what a body answers ends its value for the code around the `with`.
+    for &t in &row::answers_ended(cx) {
+        for &p in &params(&cx.prog, &mut cx.types, t) {
+            cx.ended.insert(p);
+        }
+    };
+    // What a callee is given to end its values with serves the parameter of a caller that says of its
+    // own nothing no more than none would.
+    let all = destroyed(cx, cx.row.ended());
     let more = true;
     while more {
         more = false;
         for i in 0..cx.used.len() {
             let u = cx.used[i];
-            if !is_ended(cx, u.of) { continue };
+            let given = is_supplied(cx.prog.tparam(u.of)) && all.contains(&u.of);
+            if !given && !is_ended(cx, u.of) { continue };
             for &q in &params(&cx.prog, &mut cx.types, u.arg) { more = cx.ended.insert(q) || more }
         }
-    };
+    }
+}
+
+// Reports each argument whose end takes a capability, or waits by itself, where the code it is given to
+// has none for it.
+pub fn unended(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
     unit(b"");
     for i in 0..cx.used.len() {
         let u = cx.used[i];
-        if !u.needs { continue };
-        cx.at = u.line;
+        let e = u.needs ?? continue;
         if is_ended(cx, u.of) {
-            cx.wrong(Rule::TypeBound);
+            judge(cx, e, Buf::new(), Rule::TypeBound, Stock::Bound(u.of), Some(f))
         }
     }
+}
+
+// The type parameters whose values their code ends, by whatever capability, `all` the types that acts
+// end: once `ends` has run.
+pub fn destroyed(cx: &mut Cx, all: Buf<TyId>) -> HashSet<ParamId> with Alloc, Panic {
+    let out = cx.ended.clone();
+    all.extend_from_slice(&cx.razed);
+    for &t in &all {
+        for &p in &within(&cx.prog, &mut cx.types, t, true) {
+            out.insert(p);
+        }
+    };
+    let more = true;
+    while more {
+        more = false;
+        for i in 0..cx.used.len() {
+            let u = cx.used[i];
+            if !out.contains(&u.of) { continue };
+            for &q in &within(&cx.prog, &mut cx.types, u.arg, true) { more = out.insert(q) || more }
+        }
+    };
+    out
 }
 
 // Whether the code of parameter `p` ends its values with no capability: a written `drops {}` says so,
@@ -99,25 +145,36 @@ fn is_supplied(p: TParam) -> Bool {
 
 // The type parameters whose values a value of `t` holds, none of which says what ends it.
 fn params(p: &Prog, ts: &mut Types, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    within(p, ts, t, false)
+}
+
+// `params`, with `all` those that say what ends them too.
+fn within(p: &Prog, ts: &mut Types, t: TyId, all: Bool) -> Buf<ParamId> with Alloc, Panic {
     let out: Buf<ParamId> = Buf::new();
     let seen: HashSet<TyId> = HashSet::new();
-    held(p, ts, t, &mut seen, &mut out);
+    held(p, ts, t, all, &mut seen, &mut out);
     out
 }
 
-fn held(p: &Prog, ts: &mut Types, t: TyId, seen: &mut HashSet<TyId>, out: &mut Buf<ParamId>) with
-    Alloc,
-    Panic,
-{
+fn held(
+    p: &Prog,
+    ts: &mut Types,
+    t: TyId,
+    all: Bool,
+    seen: &mut HashSet<TyId>,
+    out: &mut Buf<ParamId>,
+) with Alloc, Panic {
     if !ts.has_params(t) { return };
     match ts.get(t) {
-        Ty::Param(q) => if p.tparam(q).drops.is_none() && !out.contains(&q) { out.push(q) },
+        Ty::Param(q) => if (all || p.tparam(q).drops.is_none()) && !out.contains(&q) {
+            out.push(q)
+        },
         Ty::Named(_, _, _) | Ty::Owner(_, _, _) => {
             if MOST < seen.len() || !seen.insert(t) { return };
-            for &u in &parts(p, ts, t) { held(p, ts, u, seen, out) }
+            for &u in &parts(p, ts, t) { held(p, ts, u, all, seen, out) }
         },
-        Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Array(_, u) => held(p, ts, u, seen, out),
-        Ty::Mutex(u) => held(p, ts, u, seen, out),
+        Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Array(_, u) => held(p, ts, u, all, seen, out),
+        Ty::Mutex(u) => held(p, ts, u, all, seen, out),
         _ => (),
     }
 }
@@ -143,23 +200,25 @@ fn parts(p: &Prog, ts: &mut Types, t: TyId) -> Buf<TyId> with Alloc, Panic {
 
 // Whether ending a value of `t` takes a capability: a box's or a count's storage is freed, but for
 // one in a region whose owner is in scope, which reclaims it whole; and glue takes what it declares.
-fn needs(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    let seen: HashSet<TyId> = HashSet::new();
-    needs_in(cx, t, &mut seen)
+pub fn needs(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    needs_in(cx, t, false, &mut HashSet::new())
 }
 
-fn needs_in(cx: &mut Cx, t: TyId, seen: &mut HashSet<TyId>) -> Bool with Alloc, Panic {
+// The same; `any`: or whether it runs glue, whatever that takes.
+fn needs_in(cx: &mut Cx, t: TyId, any: Bool, seen: &mut HashSet<TyId>) -> Bool with Alloc, Panic {
     match cx.ty(t) {
         Ty::Param(q) => is_supplied(cx.prog.tparam(q)),
         Ty::Boxed(r, _) | Ty::Rc(_, r, _) | Ty::Dyn(r, _, _, _) => {
             r != Region::Ct && owner_of(cx, r).is_none()
         },
-        Ty::Array(_, u) | Ty::Mutex(u) => needs_in(cx, u, seen),
+        Ty::Array(_, u) | Ty::Mutex(u) => needs_in(cx, u, any, seen),
         Ty::Named(d, _, _) => {
             if MOST < seen.len() || !seen.insert(t) { return false };
-            if let Some(cs) = cx.prog.data(d).drop { if cs.len != 0 { return true } };
+            if let Some(cs) = cx.prog.data(d).drop { if any || cs.len != 0 { return true } };
             let found = false;
-            for &u in &parts(&cx.prog, &mut cx.types, t) { found = found || needs_in(cx, u, seen) };
+            for &u in &parts(&cx.prog, &mut cx.types, t) {
+                found = found || needs_in(cx, u, any, seen)
+            };
             found
         },
         _ => false,

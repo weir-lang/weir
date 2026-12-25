@@ -2,15 +2,17 @@
 use ast::{Call, Lane, Mutability};
 use builtin::{Lanes};
 use check::builtin::{lane_ty, plain, supplied, typed};
-use check::cx::{Cx};
+use check::cx::{Cx, faulty};
 use check::expr::{line_of};
 use check::formed::{formed};
 use check::place::{operand};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, Told, told};
 use check::same::{as_long};
+use check::show;
 use check::sig::{Sig, Targs};
 use check::types::{ERROR, Len, Ty, TyId, UNIT};
-use check::written::{written};
+use check::written::{targ};
+use place::{either, nth};
 use refuse::{Refuse};
 use token::{IntTy};
 
@@ -43,10 +45,21 @@ pub fn is_vector(n: u64, l: Lane) -> Bool {
     n is 1 | 2 | 4 | 8 | 16 | 32 | 64 && n *% bytes(l) <= 64
 }
 
-// Reports operand `i` of `c`.
-fn refused(cx: &Cx, c: &Call, i: usize) -> TyId with Panic, Report {
-    wrong(Rule::Type, line_of(cx, &c.args[i]));
-    ERROR
+// Reports operand `i` of `c`, a `got`, which takes `what`.
+fn refused(cx: &Cx, c: &Call, i: usize, got: TyId, what: Str) -> TyId with Alloc, Panic, Report {
+    faulty(Rule::Type, line_of(cx, &c.args[i]), || takes(cx, c, got, what))
+}
+
+fn takes(cx: &Cx, c: &Call, got: TyId, what: Str) -> Told with Alloc, Panic {
+    told(f"`{c.callee}` takes {what}, found `{show::ty(cx, got)}`")
+}
+
+const VECTOR: Str = "a `Simd` vector";
+const VECTOR_ARG: Str = "a `Simd` type argument";
+
+// Where type argument 0 of `c` is.
+fn named_at(cx: &Cx, c: &Call) -> u32 {
+    either(nth(c.targs_line, 0), cx.at)
 }
 
 // `simd_select(m, a, b)`: the mask is of the vectors' lanes.
@@ -61,11 +74,20 @@ fn select(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
         (Ty::Mask(n, l), Ty::Simd(o, k)) => if as_long(n, o) && l == k {
             a
         } else {
-            refused(cx, c, 0)
+            faulty(
+                Rule::Type,
+                line_of(cx, &c.args[0]),
+                || told(
+                    f"`{c.callee}`'s mask `{show::ty(cx, m)}` does not mask `{show::ty(cx, a)}`",
+                ),
+            )
         },
-        _ => refused(cx, c, 0),
+        (Ty::Mask(_, _), _) => refused(cx, c, 0, a, MASKED),
+        _ => refused(cx, c, 0, m, MASKED),
     }
 }
+
+const MASKED: Str = "a `Mask` and two vectors of the `Simd` type it masks";
 
 // The types of two operands.
 fn two(cx: &mut Cx, s: Sig, c: &Call) -> (TyId, TyId) with Alloc, Panic, Report, Refuse {
@@ -88,14 +110,19 @@ fn lanes_of(cx: &Cx, t: TyId, lane: IntTy) -> Option<Option<u64>> with Panic {
 fn lookup(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     let (v, t) = two(cx, s, c);
     if v == ERROR || t == ERROR { return ERROR };
-    let Some(n) = lanes_of(cx, v, IntTy::U8) else { return refused(cx, c, 0) };
-    if let Some(n) = n { if n < 16 { return refused(cx, c, 0) } };
+    let bytes = "a `Simd[n] u8` with `n >= 16`";
+    let Some(n) = lanes_of(cx, v, IntTy::U8) else { return refused(cx, c, 0, v, bytes) };
+    if let Some(n) = n { if n < 16 { return refused(cx, c, 0, v, bytes) } };
     let fits = match (lanes_of(cx, t, IntTy::U8), n) {
         (Some(Some(m)), Some(n)) => m == 16 || m == n,
         (Some(_), _) => true,
         (None, _) => false,
     };
-    if fits { v } else { refused(cx, c, 1) }
+    if fits {
+        v
+    } else {
+        refused(cx, c, 1, t, "a `Simd[16] u8` table or one of the indices' lane count")
+    }
 }
 
 // `simd_madd(a, b)` of lanes `of.0` and `of.1`, pairs of which add up to one of `wide`.
@@ -107,21 +134,27 @@ fn pairs(cx: &mut Cx, s: Sig, c: &Call, of: (IntTy, IntTy), wide: IntTy) -> TyId
 {
     let (a, b) = two(cx, s, c);
     if a == ERROR || b == ERROR { return ERROR };
-    let Some(Some(n)) = lanes_of(cx, a, of.0) else { return refused(cx, c, 0) };
-    if n < 2 { return refused(cx, c, 0) };
-    if lanes_of(cx, b, of.1) != Some(Some(n)) { return refused(cx, c, 1) };
+    let what = if of.0 == of.1 {
+        "two `Simd[2n] i16` of one lane count (`n >= 1`)"
+    } else {
+        "a `Simd[2n] u8` and a `Simd[2n] i8` of one lane count (`n >= 1`)"
+    };
+    let Some(Some(n)) = lanes_of(cx, a, of.0) else { return refused(cx, c, 0, a, what) };
+    if n < 2 { return refused(cx, c, 0, a, what) };
+    if lanes_of(cx, b, of.1) != Some(Some(n)) { return refused(cx, c, 1, b, what) };
     cx.types.of(Ty::Simd(Len::Lit(n / 2), Lane::Int(wide)))
 }
 
 fn from_array(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     let a = operand(cx, &c.args[0], None);
     if a == ERROR { return ERROR };
-    let Ty::Array(n, t) = cx.ty(a) else { return refused(cx, c, 0) };
+    let what = "an `Array[n] T` of a lane type `T`";
+    let Ty::Array(n, t) = cx.ty(a) else { return refused(cx, c, 0, a, what) };
     let lane = match cx.ty(t) {
         Ty::Fixed(i) => Lane::Int(i),
         Ty::Float(f) => Lane::Float(f),
         Ty::Error => return ERROR,
-        _ => return refused(cx, c, 0),
+        _ => return refused(cx, c, 0, a, what),
     };
     let v = cx.types.of(Ty::Simd(n, lane));
     let at = replace(&mut cx.at, line_of(cx, &c.args[0]));
@@ -133,14 +166,25 @@ fn from_array(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
 // `simd_bitcast<W>(v)`: `W` is as many bytes.
 fn bitcast(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     let v = operand(cx, &c.args[0], None);
-    let w = if c.targs.len() == 1 { written(cx, &c.targs[0]) } else { ERROR };
+    let w = if c.targs.len() == 1 { targ(cx, c, 0) } else { ERROR };
     if v == ERROR { return ERROR };
-    let Ty::Simd(n, l) = cx.ty(v) else { return refused(cx, c, 0) };
+    let Ty::Simd(n, l) = cx.ty(v) else { return refused(cx, c, 0, v, VECTOR) };
     if w == ERROR { return ERROR };
-    let Ty::Simd(m, k) = cx.ty(w) else { return cx.wrong(Rule::Type) };
+    let Ty::Simd(m, k) = cx.ty(w) else {
+        return faulty(Rule::Type, named_at(cx, c), || takes(cx, c, w, VECTOR_ARG))
+    };
     match (is_literal(n), is_literal(m)) {
         (Some(n), Some(m)) if is_vector(n, l) && is_vector(m, k) => {
-            if n *% bytes(l) != m *% bytes(k) { return cx.wrong(Rule::Type) };
+            let (from, to) = (n *% bytes(l), m *% bytes(k));
+            if from != to {
+                return faulty(
+                    Rule::Type,
+                    named_at(cx, c),
+                    || told(
+                        f"`{c.callee}` keeps its operand's bytes: `{show::ty(cx, v)}` is {from} bytes, `{show::ty(cx, w)}` {to}",
+                    ),
+                )
+            };
             w
         },
         _ => w,
@@ -150,7 +194,7 @@ fn bitcast(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
 // `simd_load<V>[p](s, i)`, `simd_store[p](s, i, v)`: the view is of the vector's lanes.
 fn moved(cx: &mut Cx, l: Lanes, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
     let writes = l is Store;
-    let named = if writes || c.targs.len() != 1 { ERROR } else { written(cx, &c.targs[0]) };
+    let named = if writes || c.targs.len() != 1 { ERROR } else { targ(cx, c, 0) };
     supplied(cx, s.caps, c);
     // The vector `simd_load` names is no operand's type.
     let got = typed(cx, Sig { targs: Targs::Exactly(0), ..s }, c, None).got;
@@ -160,11 +204,24 @@ fn moved(cx: &mut Cx, l: Lanes, s: Sig, c: &Call) -> TyId with Alloc, Panic, Rep
     let from = got[0];
     if v == ERROR { return ERROR };
     let Ty::Simd(_, lane) = cx.ty(v) else {
-        return if writes { refused(cx, c, 2) } else { cx.wrong(Rule::Type) }
+        return if writes {
+            refused(cx, c, 2, v, VECTOR)
+        } else {
+            faulty(Rule::Type, named_at(cx, c), || takes(cx, c, v, VECTOR_ARG))
+        }
     };
-    let Some((m, e)) = cx.types.viewed(from) else { return refused(cx, c, 0) };
-    if writes && !(m is Mutability::Mut) { return refused(cx, c, 0) };
+    let view = if writes { "an `&mut Slice` view" } else { "a `Slice` view" };
+    let Some((m, e)) = cx.types.viewed(from) else { return refused(cx, c, 0, from, view) };
+    if writes && !(m is Mutability::Mut) { return refused(cx, c, 0, from, view) };
     let lane = cx.types.of(lane_ty(lane));
-    if e != lane && !cx.types.has_error(e) { return refused(cx, c, 0) };
+    if e != lane && !cx.types.has_error(e) {
+        return faulty(
+            Rule::Type,
+            line_of(cx, &c.args[0]),
+            || told(
+                f"`{c.callee}` moves `{show::ty(cx, v)}`, whose lanes are not the view's `{show::ty(cx, e)}`",
+            ),
+        )
+    };
     if writes { UNIT } else { v }
 }

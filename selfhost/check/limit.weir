@@ -1,20 +1,26 @@
 // Whether the bodies, the blocks and the callbacks a limit holds stay inside it (docs/core.md
-// R-Residual), judged from what every unit does (check::row). What a limit admits, and whether it
-// admits what a function declares, is check::limits's.
+// R-Residual, R-Envelope), judged from what every unit does (check::row). What a limit admits, and
+// whether it admits what a function declares, is check::limits's; what a capability made outside a
+// block or a closure brings with it is check::extent's.
 //
-// An abort that a limit's edges exclude narrows what a caller may supply (clause 4) and is not
-// reported here; nor is what a capability made outside a block or a closure brings with it
-// (R-BoundSupply).
+// An abort that a limit's edges exclude narrows what a caller may supply (R-Residual clause 4) and is
+// not reported here.
 use std::buf::{Buf};
-use ast::{GroundAtom, Kind};
-use check::cx::{Cx};
+use ast::{Edges, GroundAtom, Kind};
+use check::cx::{Cx, LocalId};
 use check::decl::{Admits, CapParam, HandlerId};
+use check::frames::{gives_back};
 use check::limits;
+use check::limits::{admits_all, is_within, owners};
 use check::report::{Report, Rule};
-use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, own_effect};
-use table::{Span};
+use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, aborts, charge, own_effect, supplies_of};
+use check::say_supply;
+use check::say_supply::{Site};
+use check::types::{EffectId};
+use elab::name;
+use table::{Span, rows};
 
-fn admits(cx: &Cx, l: Admits, a: Atom) -> Bool with Panic {
+pub fn admits(cx: &Cx, l: Admits, a: Atom) -> Bool with Panic {
     let bit = match a {
         Effect(e) => return limits::admits(cx, l, e),
         Ground(g) => limits::bit(g),
@@ -24,6 +30,7 @@ fn admits(cx: &Cx, l: Admits, a: Atom) -> Bool with Panic {
 
 // What is judged against a limit: code, and the handlers it installs.
 struct Extent {
+    unit: usize,
     acts: Buf<Act>,
     inside: Buf<HandlerId>,
     // The parameters of the unit it is in.
@@ -31,6 +38,8 @@ struct Extent {
     // Whether those are outside it, so that what it performs on one is in its residual by name; a
     // function's are judged where it declares them.
     open: Bool,
+    // Whether it is a closure's, whose own parameters each call of it answers for.
+    alone: Bool,
 }
 
 // Whether `b` is a capability made in `x`.
@@ -39,10 +48,16 @@ fn is_inside(x: &Extent, b: By) -> Bool {
 }
 
 impl Extent {
-    fn new(acts: Buf<Act>, caps: Span<CapParam>, open: Bool) -> Extent with Alloc {
+    fn new(
+        unit: usize,
+        acts: Buf<Act>,
+        caps: Span<CapParam>,
+        open: Bool,
+        alone: Bool,
+    ) -> Extent with Alloc {
         let inside: Buf<HandlerId> = Buf::new();
         for a in &acts { if let Did::Install(h, _, _) = a.did { inside.push(h) } };
-        Extent { acts, inside, caps, open }
+        Extent { unit, acts, inside, caps, open, alone }
     }
 }
 
@@ -50,6 +65,35 @@ struct Leaving: forget copy {
     line: u32,
     // Whether the act itself is to blame, not the code it is in (clause 4).
     event: Bool,
+    // What it does; `None`: it takes an edge.
+    what: Option<Atom>,
+}
+
+// The effects that `a` is charged for with no op of a capability in view: a built-in's use of one it
+// is given, one that a handler it installs is given, wherever that was made (clause 1), and one of an
+// owner whose storage's capability is not in view.
+fn charged(cx: &mut Cx, f: &Follow, x: &Extent, a: Act) -> Buf<EffectId> with Alloc, Panic {
+    let out: Buf<EffectId> = Buf::new();
+    // One that declares ops is charged by its own name, not by those it includes.
+    let charges = |cx: &Cx, e: EffectId, out: &mut Buf<EffectId>| {
+        if cx.prog.effect(e).ops.len != 0 { out.push(e) } else { owners(cx, e, out) }
+    };
+    let given = if let Did::Install(_, _, caps) = a.did {
+        Buf::from_slice(supplies_of(cx, caps))
+    } else {
+        f.gives(cx, a)
+    };
+    for &b in &given {
+        let free = if is_inside(x, b) { !(a.did is Did::Install(_, _, _)) } else { !x.open };
+        if free || b is By::Token(_, _) { continue };
+        if let Some(e) = f.effect_by(cx, x.unit, b) { charges(cx, e, &mut out) }
+    };
+    for e in &f.entries(cx, a) {
+        if !e.held || !e.seen { continue };
+        if !f.carries(cx, x.unit, e.on, x.alone).is_charged() { continue };
+        if let Some(e) = charge(cx, e.role) { charges(cx, e, &mut out) }
+    };
+    out
 }
 
 // Where what `x` does leaves `l`, once for each atom, once for its suspensions.
@@ -58,78 +102,174 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
     let met: Buf<Atom> = Buf::new();
     let suspends = !l.suspends;
     for &a in &x.acts {
+        // Where the limit is written around it, one is R-GroundCharge's (check::limits `charges`).
+        if a.did is Did::Grounds(_) && !x.alone { continue };
         let atoms = f.atoms_of(cx, a, Some(&x.inside));
-        if f.diverges(cx, a, Some(&x.inside)) { atoms.push(Atom::Ground(GroundAtom::Diverge)) };
+        let runs_on = f.may_run_on(cx, a, Some(&x.inside))
+            || f.entered(cx, x.unit, a).iter().any(|e| {
+                let By::Installed(h, _, _) = e.0 else { return false };
+                f.clause_of(cx, h, e.1).is_some_and(|u| f.is_unending(u))
+            });
+        if runs_on { atoms.push(Atom::Ground(GroundAtom::Diverge)) };
+        for &e in &charged(cx, f, x, a) { atoms.push(Atom::Effect(e)) };
+        if x.open && gives_back(cx, f, x.unit, a) {
+            let e = cx.effect_named(name::FREE).expect("the prelude declares `Free`");
+            atoms.push(Atom::Effect(e))
+        };
+        // A handler is charged by its clauses, performed on or not.
+        if let Did::Install(h, _, _) = a.did { atoms.append(&mut f.clause_atoms(h)) };
         for &(b, op) in &f.ops_of(cx, a, false) {
             if !x.open { break };
             if is_inside(x, b) { continue };
             if let Some(e) = own_effect(cx, x.caps, b, op) { atoms.push(Atom::Effect(e)) }
         };
         for &m in &atoms {
-            if met.contains(&m) || admits(cx, l, m) { continue };
+            // One it is given, by every op it may hand on.
+            let fits = match (a.did, m) {
+                (Did::Install(_, _, _), Atom::Effect(e)) => admits_all(cx, l, e),
+                _ => admits(cx, l, m),
+            };
+            if fits || met.contains(&m) { continue };
             met.push(m);
-            out.push(Leaving { line: a.line, event: m is Atom::Ground(GroundAtom::Diverge) })
+            let itself = m is Atom::Ground(GroundAtom::Diverge);
+            out.push(Leaving { line: a.line, event: itself, what: Some(m) })
         };
         for &(b, op) in &f.ops_of(cx, a, true) {
             if !suspends { break };
             if is_inside(x, b) { continue };
             if let Some(Kind::Linear | Kind::Once) = f.kind_of(cx, x.caps, b, op) {
                 suspends = false;
-                out.push(Leaving { line: a.line, event: true })
+                out.push(Leaving { line: a.line, event: true, what: None })
             }
         }
     };
     out
 }
 
-fn wrong_at(cx: &mut Cx, line: u32) with Report {
+// Reports, by rule `r`, that `x`, the code at `s`, leaves `l` by `w`, at `line`.
+fn left(
+    cx: &mut Cx,
+    f: &Follow,
+    x: &Extent,
+    l: Admits,
+    w: Leaving,
+    s: Site,
+    r: Rule,
+    line: u32,
+) with Alloc, Panic, Report {
     cx.at = line;
-    cx.wrong(Rule::Residual);
+    match w.what {
+        Some(m) => tells(r, line, || say_supply::does(cx, f, x.unit, s, l, m)),
+        None => tells(r, line, || say_supply::takes(cx, f, x.unit, s, l, edges(cx, f, x))),
+    }
+}
+
+// The edges that `x` takes to what is outside it.
+fn edges(cx: &Cx, f: &Follow, x: &Extent) -> Edges with Alloc, Panic {
+    let out = Edges { a: false, s: false };
+    for &a in &x.acts {
+        out.a |= a.did is Did::Aborts;
+        for &(b, op) in &f.ops_of(cx, a, true) {
+            if is_inside(x, b) { continue };
+            let k = f.kind_of(cx, x.caps, b, op) ?? continue;
+            out.a |= aborts(k);
+            out.s |= k is Kind::Linear | Kind::Once
+        }
+    };
+    out
 }
 
 // Judges unit `u`: its body where it has a limit, its `within` blocks, and the closures it gives to
-// functions that have one.
+// functions that have one, or to a type that has.
 pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Alloc, Panic, Report {
     let caps = f.caps_of(cx, u);
     if let Unit_::Fn(g) = f.units[u].is {
         if let Some(l) = cx.prog.fun(g).limit {
-            let x = Extent::new(f.acts(cx, u), caps, false);
-            for l in &leaves(cx, f, &x, l) { wrong_at(cx, l.line) }
+            let x = Extent::new(u, f.acts(u), caps, false, false);
+            for &w in &leaves(cx, f, &x, l) {
+                let line = f.from_call(u, w.line);
+                left(cx, f, &x, l, w, Site::Body(g), Rule::Residual, line)
+            }
         }
     };
-    for &(l, acts) in &f.blocks_of(cx, u) {
-        let x = Extent::new(f.acts_in(cx, u, acts), caps, true);
-        for l in &leaves(cx, f, &x, l) { wrong_at(cx, l.line) }
+    for &b in &f.blocks_of(cx, u) {
+        let x = Extent::new(u, f.acts_in(u, b), caps, true, false);
+        for &w in &leaves(cx, f, &x, b.limit) {
+            let line = f.from_call(u, w.line);
+            left(cx, f, &x, b.limit, w, Site::Block(b.line), Rule::Residual, line)
+        }
     };
-    // Whether nothing holds what this unit's callers give it.
-    let free = if let Unit_::Fn(g) = f.units[u].is {
-        let g = cx.prog.fun(g);
-        g.limit.is_none() && !g.vouched
-    } else {
-        false
-    };
-    for &a in &f.acts(cx, u) {
-        let Did::Hands(g, given) = a.did else { continue };
-        let Some(l) = cx.prog.fun(g).limit else { continue };
-        match given {
-            Literal(c) => given_leaves(cx, f, u, c, free, a.line, l),
-            Callback => if free { wrong_at(cx, a.line) },
-            None => (),
+    for &a in &f.written(u) {
+        match a.did {
+            Did::Hands(g, i, given) => {
+                let p = rows(&cx.prog.params, cx.prog.fun(g).params).get(
+                    usize::from(i),
+                ).copied() ?? continue;
+                if let Some(l) = cx.prog.fun(g).limit {
+                    given_leaves(cx, f, u, given, a.line, l, Site::Under(g, p.name))
+                };
+                if let Some(l) = p.within {
+                    given_leaves(cx, f, u, given, a.line, l, Site::Given(g, p.name))
+                }
+            },
+            Did::Meets(given, l, s) => given_leaves(cx, f, u, given, a.line, l, s),
+            _ => (),
         }
     }
 }
 
-// Judges closure `c` of unit `u`, written at `line`, against limit `l`, which holds the function it
-// is given to. `free`: a callback parameter it runs is held to nothing (clause 3).
-fn given_leaves(cx: &mut Cx, f: &Follow, u: usize, c: CodeId, free: Bool, line: u32, l: Admits) with
-    Alloc,
-    Panic,
-    Report,
-{
-    let x = Extent::new(f.acts_of(cx, u, c), f.caps_of(cx, u), true);
-    if let Some(&l) = leaves(cx, f, &x, l).first() {
-        wrong_at(cx, if l.event { l.line } else { line })
-    } else if free && x.acts.iter().any(|a| a.did is Did::Callback) {
-        wrong_at(cx, line)
+// Whether what unit `u` was given as its callback `c` is held to the names and the ground of `l`: by
+// the type of the parameter, or by the unit's own limit (R-Residual clause 3).
+fn is_held(cx: &Cx, f: &Follow, u: usize, c: LocalId, l: Admits) -> Bool with Panic {
+    let (ps, own) = match f.units[u].is {
+        Unit_::Fn(g) => (cx.prog.fun(g).params, cx.prog.fun(g).limit),
+        Unit_::Clause(h, k) => {
+            let h = cx.prog.handler(h);
+            let op = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].op;
+            let of = h.effect ?? return true;
+            let op = cx.prog.op(of.effect, op) ?? return true;
+            (op.params, None)
+        },
+        _ => return true,
+    };
+    let of = rows(&cx.prog.params, ps).get(usize::from(c.0)).copied() ?? return true;
+    for own in [of.within, own] {
+        if let Some(own) = own { if is_within(cx, own, l) { return true } }
+    };
+    limits::is_whole(l)
+}
+
+// Judges `given`, code of unit `u` written at `line`, against limit `l`, which holds what it is given
+// to, at `s`.
+fn given_leaves(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    given: Given_,
+    line: u32,
+    l: Admits,
+    s: Site,
+) with Alloc, Panic, Report {
+    let r = if s is Site::Under(_, _) { Rule::Residual } else { Rule::Envelope };
+    let c: CodeId = match given {
+        Literal(c) => c,
+        Callback(c) => {
+            if !is_held(cx, f, u, c, l) {
+                tells(r, line, || say_supply::calls(cx, f, u, s, l, c.0))
+            };
+            return
+        },
+        None => return,
+    };
+    let x = Extent::new(u, f.acts_of(u, c), f.caps_of(cx, u), true, true);
+    for &w in &leaves(cx, f, &x, l) {
+        // A type's edges are what check::envelope holds it to.
+        if w.what.is_some() || r is Rule::Residual { left(cx, f, &x, l, w, s, r, w.line) }
+    };
+    for a in &x.acts {
+        let Did::Callback(c) = a.did else { continue };
+        if !is_held(cx, f, u, c, l) {
+            return tells(r, line, || say_supply::calls(cx, f, u, s, l, c.0))
+        }
     }
 }

@@ -5,21 +5,33 @@ use std::string::{String};
 use ast;
 use ast::{Expr, Foreign, Kind, Program};
 use check::cx::{Cx};
-use check::decl::{Effect, Fn, Handler, HandlerId, Item};
-use check::known::{is_handled, root};
+use check::decl::{Effect, EffectAt, Fn, Handler, HandlerId, Item};
+use check::known::{reserved, root};
 use check::parts::{Part, Visit, bodies};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, Told, told};
+use check::show;
 use check::types::{STR, UNIT};
 use elab::name;
 use elab::name::{Name};
+use print_ty::{kind_name};
+use place::{either};
 use table::{rows};
 
 // Judges `f`, the root's to run: `main`, or a test. Whether the root gives each capability it takes.
-pub fn entered(cx: &Cx, f: Fn, d: &ast::FnDecl) -> Bool with Panic, Report {
-    if let Some(p) = d.tparams.first() { wrong(Rule::Root, p.line) };
-    if let Some(p) = d.params.first() { wrong(Rule::Root, p.line) };
-    if f.test && f.ret != UNIT { wrong(Rule::Root, d.ret_line) };
-    if f.test && !d.requires.is_empty() { wrong(Rule::Root, d.ret_line) };
+pub fn entered(cx: &Cx, f: Fn, d: &ast::FnDecl) -> Bool with Alloc, Panic, Report {
+    let what = if f.test { "test " } else { "" };
+    if let Some(p) = d.tparams.first() {
+        tells(Rule::Root, p.line, || told(f"{what}`{d.name}` takes no type parameters"))
+    };
+    if let Some(p) = d.params.first() {
+        tells(Rule::Root, p.line, || told(f"{what}`{d.name}` takes only capability parameters"))
+    };
+    if f.test && f.ret != UNIT {
+        tells(Rule::Root, d.ret_line, || told(f"{what}`{d.name}` must return `Unit`"))
+    };
+    if f.test && !d.requires.is_empty() {
+        tells(Rule::Root, d.requires[0].line, || told(f"{what}`{d.name}` may not have `requires`"))
+    };
     for &c in rows(&cx.prog.caps, f.caps) {
         // One of no effect is reported where it is read.
         let Some(t) = c.ty else { continue };
@@ -27,9 +39,20 @@ pub fn entered(cx: &Cx, f: Fn, d: &ast::FnDecl) -> Bool with Panic, Report {
         let args = cx.types.tys(t.args);
         let given = root(cx, e.name).is_some()
             && (args.is_empty() || e.name == name::THROW && args == &[STR][..]);
-        let foreign = !f.test && args.is_empty() && of_kind(cx, e.name, Foreign::Link).is_some();
-        if !given && !foreign {
-            wrong(Rule::Root, c.line);
+        let foreign = args.is_empty() && of_kind(cx, e.name, Foreign::Link).is_some();
+        if !given && (f.test || !foreign) {
+            tells(
+                Rule::Root,
+                c.line,
+                || if foreign {
+                    told(
+                        f"the root supplies foreign effect `{show::text(cx, e.name)}` to `main` only: a test installs its model or a handler of its own",
+                    )
+                } else {
+                    let of = EffectAt { effect: t.effect, args: t.args };
+                    told(f"the root supplies no handler for `{show::cap(cx, of, None)}`")
+                },
+            );
             return false
         }
     };
@@ -37,7 +60,7 @@ pub fn entered(cx: &Cx, f: Fn, d: &ast::FnDecl) -> Bool with Panic, Report {
 }
 
 // The first handler of effect `e` that is its `link` or its `model`.
-fn of_kind(cx: &Cx, e: Name, k: Foreign) -> Option<HandlerId> with Panic {
+pub fn of_kind(cx: &Cx, e: Name, k: Foreign) -> Option<HandlerId> with Panic {
     for h in &cx.prog.handlers, i in 0u32.. {
         let Some(a) = h.effect else { continue };
         if h.foreign == Some(k) && cx.prog.effect(a.effect).name == e { return Some(HandlerId(i)) }
@@ -46,34 +69,121 @@ fn of_kind(cx: &Cx, e: Name, k: Foreign) -> Option<HandlerId> with Panic {
 }
 
 // Judges that handler `h`, row `id`, is one a program may declare.
-pub fn handled(cx: &Cx, id: HandlerId, d: &ast::HandlerDecl) with Panic, Report {
+pub fn handled(cx: &Cx, id: HandlerId, d: &ast::HandlerDecl) with Alloc, Panic, Report {
     let h = cx.prog.handler(id);
     let Some(at) = h.effect else { return };
-    if !is_handled(cx, at.effect) { wrong(Rule::Root, d.line) };
+    if let Some(r) = reserved(cx, at.effect) {
+        tells(Rule::Root, d.line, || reserving(cx, r, cx.prog.effect(at.effect).name))
+    };
     if let Some(k) = h.foreign { foreign(cx, id, h, cx.prog.effect(at.effect), k, d) }
+}
+
+// Of a handler of `e`, which includes or is `r`, an effect that only the root or the prelude handles.
+fn reserving(cx: &Cx, r: Str, e: Name) -> Told with Alloc, Panic {
+    let e = show::text(cx, e);
+    let which = if e.eq_str(r) {
+        String::new()
+    } else {
+        String::from_fmt(f", which `{e}` includes")
+    };
+    let why = match r.as_bytes() {
+        b"Isa" => return told(
+            f"only the prelude's `Widest` and `Has…` handlers implement `Isa`{which}: a capability of `Isa` names the instruction set its holder is compiled for",
+        ),
+        b"Sse42" | b"Avx2" | b"Bmi2" | b"Avx512" => return told(
+            f"only the prelude's `Has{r}` implements `{r}`{which}: its installation asks the root's `Cpu`, and a capability of `{r}` is the proof that the CPU has it",
+        ),
+        b"Cpu" => "it answers what the CPU running the program has, which a feature handler's installation trusts",
+        _ => "it is the authority to start threads, to wait for I/O and to block on a lock",
+    };
+    told(f"only the root implements `{r}`{which}: {why}")
 }
 
 // Judges foreign handler `h` of `e`: one the root can install, and a model of what is linked.
 fn foreign(cx: &Cx, id: HandlerId, h: Handler, e: Effect, k: Foreign, d: &ast::HandlerDecl) with
+    Alloc,
     Panic,
     Report,
 {
-    let shaped = d.tparams.is_empty()
-        && d.effect_args.is_empty()
-        && d.fields.is_empty()
-        && of_kind(cx, e.name, k) == Some(id);
-    // Calls of C, which come back to where they were made or end the program.
-    let called = rows(&cx.prog.ops, e.ops).iter().all(|o| o.kind is Kind::Tail | Kind::Terminal);
-    let models = match (k, of_kind(cx, e.name, Foreign::Link)) {
-        (Foreign::Link, _) => true,
-        (Foreign::Model, None) => false,
-        (Foreign::Model, Some(l)) => alike(cx.prog.handler(l), h),
+    let (role, n) = (if k is Foreign::Link { "link" } else { "model" }, &d.name);
+    if of_kind(cx, e.name, k) != Some(id) {
+        tells(
+            Rule::Root,
+            d.line,
+            || told(
+                f"`{role}` handler `{n}`: effect `{d.effect}` has one `{role}` handler, the one the root supplies",
+            ),
+        )
     };
-    if !shaped || !called || !models { wrong(Rule::Root, d.line) };
+    match (k, of_kind(cx, e.name, Foreign::Link)) {
+        (Foreign::Model, None) => tells(
+            Rule::Root,
+            d.line,
+            || told(
+                f"`{role}` handler `{n}`: a model stands in for a linked handler, and effect `{d.effect}` has no `link` handler",
+            ),
+        ),
+        (Foreign::Model, Some(l)) if !alike(cx.prog.handler(l), h) => {
+            tells(
+                Rule::Root,
+                d.line,
+                || told(
+                    f"`{role}` handler `{n}`: a model declares the attributes of the linked handler `{show::text(cx, cx.prog.handler(l).name)}`, so both installations are one capability",
+                ),
+            )
+        },
+        _ => (),
+    };
+    if let Some(p) = d.tparams.first() {
+        tells(
+            Rule::Root,
+            p.line,
+            || told(
+                f"`{role}` handler `{n}` takes no type parameters: the root supplies one instance",
+            ),
+        )
+    };
+    if !d.effect_args.is_empty() {
+        tells(
+            Rule::Root,
+            d.line,
+            || told(
+                f"`{role}` handler `{n}` handles its effect at no type arguments: the root supplies one instance",
+            ),
+        )
+    };
+    if let Some(p) = d.fields.first() {
+        tells(
+            Rule::Root,
+            p.line,
+            || told(
+                f"`{role}` handler `{n}` has no fields: the root installs it with no state, and a model keeps its simulation behind the handles its ops return",
+            ),
+        )
+    };
     for c in rows(&cx.prog.caps, h.caps) {
         let Some(t) = c.ty else { continue };
         let given = root(cx, cx.prog.effect(t.effect).name).is_some_and(|r| !r.only && !r.leaves);
-        if !given { wrong(Rule::Root, c.line) }
+        if given { continue };
+        tells(
+            Rule::Root,
+            c.line,
+            || told(
+                f"`{role}` handler `{n}` takes `{show::text(cx, c.name)}: {show::effect(cx, t.effect)}`, which the root does not supply it: its capability parameters are root effects whose ops take no edge and are not root-only",
+            ),
+        )
+    };
+    // Calls of C, which come back to where they were made or end the program.
+    for o in rows(&cx.prog.ops, e.ops) {
+        if o.kind is Kind::Tail | Kind::Terminal { continue };
+        tells(
+            Rule::Root,
+            d.line,
+            || told(
+                f"`{role}` handler `{n}`: a foreign effect's ops are calls of C, `tail` or `terminal`, and `{show::text(cx, o.name)}` is declared `{kind_name(o.kind)}`",
+            ),
+        );
+        return
     }
 }
 
@@ -92,7 +202,15 @@ pub fn uninstalled(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
     if cx.prog.handlers.iter().all(|h| h.foreign != Some(Foreign::Link)) { return };
     for i in &p.items {
         if let ast::Item::Canon(d) = i {
-            if is_linked(cx, &d.handler) { wrong(Rule::Root, d.line) }
+            if is_linked(cx, &d.handler) {
+                tells(
+                    Rule::Root,
+                    d.line,
+                    || told(
+                        f"`{d.handler}` is a `link` handler, which only the root installs, so no `canon` names it",
+                    ),
+                )
+            }
         };
         with Installs(cx);
         bodies(i)
@@ -102,7 +220,15 @@ pub fn uninstalled(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
 handler Installs(cx: &mut Cx) for Visit with Alloc, Panic, Report {
     fallible fn part(p, line, _depth) {
         let Part::Expr(Expr::With(w)) = p else { return };
-        if is_linked(self.cx, &w.handler) { wrong(Rule::Root, line) }
+        if is_linked(self.cx, &w.handler) {
+            tells(
+                Rule::Root,
+                either(w.handler_line, line),
+                || told(
+                    f"`{w.handler}` is a `link` handler, which only the root installs: name its effect in `main`'s capabilities, or install its model or a handler of your own",
+                ),
+            )
+        }
     }
 }
 

@@ -1,0 +1,97 @@
+// What a message says of an abort that leaves an `on_abort` guard (docs/core.md R-OnAbort clause 4): the
+// op, or the callee and the ops it was given that may take it.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use check::cx::{Cx};
+use check::report::{Report, Rule, Told, told};
+use check::row::{Act, By, Did, Follow, aborts, supplies_of};
+use check::say_cap::{cap};
+use check::show;
+use elab::name::{Name};
+use place::{NOWHERE};
+use print_ty::{kind_name};
+use table::{Span};
+
+// What handler `h`'s `finally` does that no cleanup may.
+pub fn cleans(h: &String) -> Told with Alloc {
+    told(
+        f"an A edge escapes the `finally` of `{h}`, which runs as cleanup when an abort crosses its `with`",
+    )
+}
+
+const FIX: Str = "handle the abort inside the block, or use a terminal capability";
+
+// Reports the abort of act `i` of unit `u`, at `at`, in the guard at `within`.
+pub fn cleanup(cx: &Cx, f: &Follow, u: usize, i: usize, at: u32, within: u32) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let a = f.act(i);
+    // The call of a type's own consumer is made where the guard names the value.
+    if let Did::Call(g, _) = a.did {
+        if a.line != at || within == NOWHERE {
+            tells(
+                Rule::OnAbort,
+                a.line,
+                || told(
+                    f"canonical consumer `{show::text(cx, cx.prog.fun(g).name)}` is an A edge; cleanup cannot unwind",
+                ),
+            );
+            return
+        }
+    };
+    tells(Rule::OnAbort, at, || edge(cx, f, u, i).note(within, "in this `on_abort` block"))
+}
+
+// What of the act `i` leaves the guard it is in.
+pub fn edge(cx: &Cx, f: &Follow, u: usize, i: usize) -> Told with Alloc, Panic {
+    let a = f.act(i);
+    match a.did {
+        Perform(b, op, _) => performed(cx, f, u, b, op),
+        Call(g, caps) => called(cx, f, u, a, cx.prog.fun(g).name, caps),
+        _ => told(f"an A edge escapes an `on_abort` block here: cleanup cannot unwind ({FIX})"),
+    }
+}
+
+fn performed(cx: &Cx, f: &Follow, u: usize, b: By, op: Name) -> Told with Alloc, Panic {
+    let o = show::text(cx, op);
+    let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? {
+        return told(f"an A edge escapes an `on_abort` block here: cleanup cannot unwind ({FIX})")
+    };
+    told(
+        f"`{cap(cx, f, u, b)}.{o}` is an A edge (`{o}: {kind_name(k)}`); cleanup cannot unwind ({FIX})",
+    )
+}
+
+// The call `a` of `g`, given `caps`.
+fn called(cx: &Cx, f: &Follow, u: usize, a: Act, g: Name, caps: Span<By>) -> Told with
+    Alloc,
+    Panic,
+{
+    let (given, ops, by): (
+        Buf<String>,
+        Buf<String>,
+        Buf<String>,
+    ) = (Buf::new(), Buf::new(), Buf::new());
+    let taken = f.unshielded(cx, u, a);
+    for &c in supplies_of(cx, caps) {
+        let n = cap(cx, f, u, c);
+        let before = ops.len();
+        for &(b, op) in &taken {
+            if b != c { continue };
+            let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? continue;
+            if !aborts(k) { continue };
+            ops.push(String::from_fmt(f"`{n}.{show::text(cx, op)}`, supplied as `{kind_name(k)}`"))
+        };
+        if before < ops.len() { by.push(String::from_fmt(f"`{n}`")) };
+        given.push(n)
+    };
+    if ops.is_empty() {
+        return told(f"an A edge escapes an `on_abort` block here: cleanup cannot unwind ({FIX})")
+    };
+    let g = show::text(cx, g);
+    told(
+        f"`{g}[{joined(&given, ", ")}]` is an A edge: `{g}` may abort through {joined(&ops, ", and ")}; cleanup cannot unwind (perform what it needs of {joined(&by, ", ")} in the block instead, or handle the abort inside it)",
+    )
+}

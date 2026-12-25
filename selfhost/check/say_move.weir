@@ -1,0 +1,579 @@
+// What a message says of a move of the task to another thread: what moves it, and what its frames hold
+// there that may not go with it (docs/core.md R-Migrate).
+use std::buf::{Buf};
+use std::string::{String, joined};
+use ast::{BoundAttr, BoundOptIn};
+use check::cx::{Cx};
+use check::decl::{HandlerId};
+use check::moves::{Hold, Keeper, Point, Runs, Usage, Whose};
+use check::report::{Narrow, Told, told};
+use check::row::{By, Did, Follow, Unit_};
+use check::say_cap;
+use check::say_cap::{cap};
+use check::say_token::{keeper, unportable};
+use check::show;
+use check::types::{Ty, TyId};
+use elab::name;
+use elab::name::{Name};
+use place::{NOWHERE};
+use print_ty::{In};
+use table::{rows};
+
+// What a point suspends under, each by name: a `strict` handler, another whose clauses move the task,
+// and a parameter whose bound admits one, with whether it says so.
+pub struct Under {
+    pub strict: Buf<By>,
+    pub others: Buf<By>,
+    pub admits: Buf<(u32, Bool)>,
+}
+
+impl Under {
+    pub fn is_none(&self) -> Bool {
+        self.strict.is_empty() && self.others.is_empty() && self.admits.is_empty()
+    }
+}
+
+// How what is held comes to be: the unit has it itself, a callee keeps what it is given, as argument
+// `.0`, as a handler's fields or as a capability, or the callee holds something of its own across a
+// call of its callback parameter `.0`.
+pub enum Route: forget copy {
+    Own,
+    Arg(u32),
+    Fields(HandlerId),
+    Given(u32),
+    Beside(u32),
+    // A frame there is a chunk of it: one of a nested clause of this handler's, the callee's own, given it as
+    // its capability `.0`, or one that the callee, given it so, runs.
+    Nested(HandlerId),
+    Frame(u32),
+    Runs(u32),
+    // An abort that runs there carries it past.
+    Carried(Past),
+}
+
+// What such an abort goes through: the code's own, its callee's capability `.0`, or the closure given
+// for its parameter `.0`.
+pub enum Past: forget copy {
+    Itself,
+    Through(u32),
+    OutOf(u32),
+}
+
+// What runs at point `p` of unit `u`: `` `f` ``, `` `c.op` ``.
+pub fn runs(cx: &Cx, f: &Follow, u: usize, p: Point) -> String with Alloc, Panic {
+    match p.runs {
+        Fn(g, _) => String::from_fmt(f"`{show::text(cx, cx.prog.fun(g).name)}`"),
+        Op(b, op, _) => String::from_fmt(f"`{cap(cx, f, u, b)}.{show::text(cx, op)}`"),
+        Callback(g) => String::from_fmt(f"`{say_cap::param(cx, f, u, g)}`"),
+        Boxed(_) => String::from_str("this call"),
+        Glue(a) => match f.act(a).did {
+            Did::Ends(t, _) => {
+                let (x, t) = (f.act(a).of, show::ty(cx, t));
+                if x == name::NONE {
+                    String::from_fmt(f"destroying a `{t}`")
+                } else {
+                    String::from_fmt(f"destroying `{show::text(cx, x)}: {t}`")
+                }
+            },
+            _ => String::from_str("this destruction"),
+        },
+        Finally(h, _, _) => {
+            String::from_fmt(f"the `finally` of `{show::text(cx, cx.prog.handler(h).name)}`")
+        },
+        Resume => String::from_str("the resumed continuation"),
+        Cancel => String::from_str("the cancelled continuation's cleanup"),
+    }
+}
+
+// What runs at `p` as the code that holds what it was given.
+fn callee(cx: &Cx, f: &Follow, u: usize, p: Point) -> String with Alloc, Panic {
+    let s = runs(cx, f, u, p);
+    if p.runs is Runs::Op(_, _, _) { String::from_fmt(f"the clause of {s}") } else { s }
+}
+
+fn list(cx: &Cx, f: &Follow, u: usize, bs: &Buf<By>) -> String with Alloc, Panic {
+    let all: Buf<String> = Buf::new();
+    for &b in bs { all.push(String::from_fmt(f"`{cap(cx, f, u, b)}`")) };
+    String::from_fmt(f"{joined(&all, ", ")}")
+}
+
+fn doing(cx: &Cx, f: &Follow, u: usize, p: Point, by: &Under) -> String with Alloc, Panic {
+    let what = runs(cx, f, u, p);
+    if p.runs is Runs::Callback(_) {
+        return String::from_str("a callback runs here and may move the task to another thread")
+    };
+    if by.is_none() { return String::from_fmt(f"{what} may move the task to another thread") };
+    let all: Buf<String> = Buf::new();
+    if !by.strict.is_empty() {
+        all.push(
+            String::from_fmt(f"the `strict` migrating handler of {list(cx, f, u, &by.strict)}"),
+        )
+    };
+    if !by.others.is_empty() {
+        all.push(
+            String::from_fmt(
+                f"the handler of {list(cx, f, u, &by.others)}, whose clauses may migrate the task",
+            ),
+        )
+    };
+    for &(i, says) in &by.admits {
+        let own = rows(&cx.prog.caps, f.caps_of(cx, u)).get(usize::from(i)).copied();
+        let of = own.filter(|c| c.bare).and_then(|c| c.ty);
+        let why = match of {
+            _ if !says => String::from_str("its bound does not exclude one"),
+            Some(t) => String::from_fmt(f"`{show::effect(cx, t.effect)}`'s default is `migrates`"),
+            None => String::from_str("its bound says `migrates`"),
+        };
+        let c = cap(cx, f, u, By::Param(i));
+        all.push(String::from_fmt(f"a migrating handler, which `{c}` admits ({why})"))
+    };
+    String::from_fmt(f"{what} may suspend under {joined(&all, ", or ")}")
+}
+
+// The bound that keeps the first parameter that says it admits a migrating handler from admitting one,
+// which a `pub` function's writes against its effect's default alone; for `f`'s own code.
+pub fn narrows(cx: &Cx, f: &Follow, u: usize, of: &[(u32, Bool)]) -> Option<Narrow> with
+    Alloc,
+    Panic,
+{
+    let Unit_::Fn(g) = f.units[u].is else { return None };
+    if f.is_root(cx, u) { return None };
+    let g = cx.prog.fun(g);
+    for &(i, says) in of {
+        let c = rows(&cx.prog.caps, g.caps)[usize::from(i)];
+        if !says || g.public && !c.bare { continue };
+        let effect = c.ty?.effect;
+        let d = show::cap_decl(cx, c)?;
+        let b = &mut d.bound;
+        b.opt_in.retain(|o| !(*o is BoundOptIn::Migrates));
+        if g.public {
+            if !b.attrs.contains(&BoundAttr::Any) { b.attrs.push(BoundAttr::Any) }
+        } else if c.bare || b.kinds.is_empty() && b.attrs.is_empty() && b.opt_in.is_empty() {
+            // A bound that is written is all there is of it: the effect's default gives no more.
+            b.kinds.clear();
+            b.attrs.clear();
+            b.opt_in.clear();
+            b.attrs.push(BoundAttr::Local)
+        };
+        return Some(Narrow {
+            of: i,
+            effect,
+            line: c.line,
+            bound: String::from_fmt(&In(&d.bound)),
+            function: show::text(cx, g.name),
+            leaves: g.public,
+        })
+    };
+    None
+}
+
+// The storage or the instance that a borrow leads to.
+fn storage(cx: &mut Cx, f: &Follow, u: usize, h: Hold, w: Whose) -> String with Alloc, Panic {
+    match h {
+        Token(b) if w.state => String::from_fmt(f"the non-portable state of `{cap(cx, f, u, b)}`"),
+        _ if w.part != name::NONE => String::from_str("the handler's non-portable state `self`"),
+        Token(b) => String::from_fmt(
+            f"the handler instance `{cap(cx, f, u, b)}`, whose clauses it enters and whose token is not portable ({check::say_token::why(cx, f, u, b, true)})",
+        ),
+        State(b) => String::from_fmt(f"the non-portable state of `{cap(cx, f, u, b)}`"),
+        Callback(g) => String::from_fmt(
+            f"non-portable `{say_cap::param(cx, f, u, g)}: {parameter(cx, f, u, g)}`",
+        ),
+        _ => match w.at {
+            Some(l) => String::from_fmt(f"non-portable `{say_cap::typed(cx, u, l)}`"),
+            None => String::from_fmt(f"non-portable `{show::ty(cx, w.ty)}`"),
+        },
+    }
+}
+
+// The handler, and which of the capabilities its `with` gives it, where the abort of `by` goes through
+// one of those of the instance whose op runs at `p`.
+pub fn given_to(_f: &Follow, _u: usize, p: Point, by: Past) -> Option<(HandlerId, u32)> {
+    if let (Runs::Op(By::Installed(h, _, _), _, _), Past::Through(i)) = (p.runs, by) {
+        Some((h, i))
+    } else {
+        None
+    }
+}
+
+fn parameter(cx: &Cx, f: &Follow, u: usize, g: u32) -> String with Alloc, Panic {
+    match f.param_of(cx, u, g) {
+        Some(p) => show::ty(cx, p.ty),
+        None => String::new(),
+    }
+}
+
+// The closure given as argument `i` at `p`, for a `portable` callback, captures a token whose ops cross.
+pub fn shares(cx: &Cx, f: &Follow, u: usize, p: Point, i: u32) -> Told with Alloc, Panic {
+    let whom = if p.runs is Runs::Fn(_, _) {
+        String::from_fmt(f"passed for `{taken(cx, p, i)}`")
+    } else {
+        String::from_fmt(f"passed to {runs(cx, f, u, p)}")
+    };
+    told(
+        f"the closure {whom}, a `portable` callback, captures a token whose capturing ops, or those of a token its handler is given, have parameter or result types that are not portable: performed from a strand the callee moved, they cross between threads",
+    )
+}
+
+// The `i`th capability given to the function that `p` calls has fields that borrow `w`, though that function
+// declares it `portable`.
+pub fn borrows(cx: &mut Cx, f: &Follow, u: usize, p: Point, i: u32, w: Whose) -> Told with
+    Alloc,
+    Panic,
+{
+    let (c, what) = (given(cx, p, i), storage(cx, f, u, Hold::Stays, w));
+    let e = if let Runs::Fn(g, _) = p.runs {
+        rows(&cx.prog.caps, cx.prog.fun(g).caps)[usize::from(i)].ty.map(
+            |t| show::effect(cx, t.effect),
+        )
+    } else {
+        None
+    };
+    told(
+        f"the `{e ?? String::new()}` capability supplied for `{c}` does not satisfy {runs(cx, f, u, p)}'s bound: it is a token whose handler's fields borrow {what}; `{c}: portable`, as declared",
+    )
+}
+
+// Point `p` of unit `u` moves the task, by `by`, past `h`, which is whose `w` says and may not go.
+pub fn held(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    p: Point,
+    by: &Under,
+    h: Hold,
+    w: Whose,
+    how: Route,
+) -> Told with Alloc, Panic {
+    let out = holds(cx, f, u, p, by, h, w, how);
+    if w.made != NOWHERE && how is Route::Own | Route::Carried(Past::Itself) {
+        return out.note(w.made, "evaluated here, and held until the enclosing expression takes it")
+    };
+    let ((at, use_), Hold::Token(b)) = (w.used ?? return out, h) else { return out };
+    let what = match use_ {
+        Aborted(l) => String::from_fmt(f"an abort's release of `{say_cap::local(cx, u, l)}`"),
+        Release(l) => String::from_fmt(f"the release of `{say_cap::local(cx, u, l)}`"),
+        Destroy(l) => String::from_fmt(f"destroying `{say_cap::typed(cx, u, l)}`"),
+        State(h) => {
+            String::from_fmt(
+                f"the release of the state of `{show::text(cx, cx.prog.handler(h).name)}`",
+            )
+        },
+        Finally(h) => {
+            String::from_fmt(f"the `finally` of `{show::text(cx, cx.prog.handler(h).name)}`")
+        },
+        Closure => String::from_str("this closure"),
+        Perform => String::from_str("this perform"),
+        Argument => String::from_str("this capability argument"),
+        Exits => String::new(),
+    };
+    out.note(at, f"{what} uses `{cap(cx, f, u, b)}` here")
+}
+
+fn holds(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    p: Point,
+    by: &Under,
+    h: Hold,
+    w: Whose,
+    how: Route,
+) -> Told with Alloc, Panic {
+    let who = callee(cx, f, u, p);
+    match how {
+        Arg(i) => return told(
+            f"{who} may move the task to another thread while it holds argument {i +| 1}, which borrows {storage(cx, f, u, h, w)}",
+        ),
+        Fields(g) => return told(
+            f"`{show::text(cx, cx.prog.handler(g).name)}`'s clauses or `finally` may move the task to another thread while they hold what its fields borrow, which borrows {storage(cx, f, u, h, w)}",
+        ),
+        Given(i) => {
+            let Hold::Token(b) = h else {
+                return told(f"{who} may move the task to another thread")
+            };
+            let c = given(cx, p, i);
+            return told(
+                f"{who} may move the task to another thread through the capability supplied for `{c}` while it holds that capability, {unportable(cx, f, u, b, true)}",
+            )
+        },
+        Nested(_) | Frame(_) | Runs(_) => {
+            let Hold::Frame(b) = h else {
+                return told(f"{who} may move the task to another thread")
+            };
+            let (c, why) = (cap(cx, f, u, b), unportable(cx, f, u, b, true));
+            let by = match how {
+                Nested(g) if p.runs is Runs::Callback(_) => return told(
+                    f"a callback this body runs may move the task to another thread while a frame `{show::text(cx, cx.prog.handler(g).name)}`'s clauses run is a chunk of `{c}`, which takes it back where that frame ends, {why}",
+                ),
+                Nested(g) => String::from_fmt(
+                    f"`{show::text(cx, cx.prog.handler(g).name)}`'s clauses",
+                ),
+                Frame(i) => return told(
+                    f"{who} may move the task to another thread while its frame is a chunk of the capability supplied for `{given(cx, p, i)}`, which takes it back where {who} returns, {why}",
+                ),
+                _ => who,
+            };
+            return told(
+                f"{by} may move the task to another thread while a frame it runs is a chunk of `{c}`, which takes it back where that frame ends, {why}",
+            )
+        },
+        Beside(i) => return if p.runs is Runs::Op(_, _, _) {
+            told(
+                f"{who} holds state that may not move to another thread while it runs its callback argument, and the callback argument may move the task",
+            )
+        } else {
+            told(
+                f"the callback passed for `{taken(cx, p, i)}` may move the task to another thread, and {who} holds state there that may not move",
+            )
+        },
+        Carried(Past::Itself) => {
+            let of = if let Runs::Finally(h, _, _) = p.runs {
+                Some(show::text(cx, cx.prog.handler(h).name))
+            } else {
+                None
+            };
+            let what = match (of, w.used) {
+                (Some(h), Some((_, Usage::Exits))) => String::from_fmt(
+                    f"the exit value crossing the with of {h}",
+                ),
+                (Some(h), _) => String::from_fmt(
+                    f"the value the abort carries across the with of {h}",
+                ),
+                (None, _) => String::from_str("the value the abort carries"),
+            };
+            return told(
+                f"{doing(cx, f, u, p, by)}, and the suspension state holds non-portable `<{what}>: {show::ty(cx, w.ty)}`",
+            )
+        },
+        Carried(by) => {
+            let past = match by {
+                Itself => String::from_str("an abort"),
+                Through(i) => String::from_fmt(
+                    f"an abort through the capability supplied for `{given(cx, p, i)}`",
+                ),
+                OutOf(i) => match p.runs {
+                    Runs::Op(_, _, _) => String::from_str("an abort out of its callback argument"),
+                    _ => String::from_fmt(
+                        f"an abort out of the closure passed for `{taken(cx, p, i)}`",
+                    ),
+                },
+            };
+            let who = if let Some((h, i)) = given_to(f, u, p, by) {
+                let c = rows(&cx.prog.caps, cx.prog.handler(h).caps)[usize::from(i)].name;
+                past = String::from_fmt(f"an abort through `{show::text(cx, c)}`");
+                String::from_fmt(f"`{show::text(cx, cx.prog.handler(h).name)}`'s clauses")
+            } else {
+                who
+            };
+            return told(
+                f"{who} may move the task to another thread on the path of {past}, and that abort carries non-portable `{show::ty(cx, w.ty)}` to its `with`",
+            )
+        },
+        Own => (),
+    };
+    let doing = doing(cx, f, u, p, by);
+    let state = if by.is_none() && !(p.runs is Runs::Callback(_)) {
+        "the moving task"
+    } else {
+        "the suspension state"
+    };
+    match w.by {
+        Freed(_) if h is Hold::Token(_) => {
+            let Hold::Token(b) = h else { return told(f"{doing}") };
+            let c = cap(cx, f, u, b);
+            told(f"{doing}, and later code uses capability `{c}`, {unportable(cx, f, u, b, true)}")
+        },
+        Local(l) | Freed(l) => {
+            // A closure is as what it captured.
+            let code = say_cap::local_ty(cx, u, l).is_some_and(|t| cx.ty(t) is Ty::Fn(_));
+            let own = code
+                || h is Hold::Stays && w.part == name::NONE && (w.at.is_none() || w.at == Some(l));
+            if own {
+                let t = say_cap::local_ty(cx, u, l);
+                let hint = match t.map(|t| cx.ty(t)) {
+                    Some(Ty::Param(_)) => {
+                        String::from_fmt(f": declare `{show::ty(cx, t ?? w.ty)}: portable`")
+                    },
+                    _ => String::new(),
+                };
+                return told(
+                    f"{doing}, and {state} holds non-portable `{say_cap::typed(cx, u, l)}`{hint}",
+                )
+            };
+            if own || h is Hold::Callback(_) {
+                return told(
+                    f"{doing}, and {state} holds {storage(cx, f, u, h, Whose { at: Some(l), ..w })}",
+                )
+            };
+            told(
+                f"{doing}, and {state} holds `{say_cap::typed(cx, u, l)}`, which borrows {storage(cx, f, u, h, w)}",
+            )
+        },
+        Cap(b) | Used(b) => {
+            let c = cap(cx, f, u, b);
+            let why = match h {
+                Token(x) if x == b => unportable(cx, f, u, b, true),
+                // An owner runs its backing.
+                Token(x) if b is By::Token(_, _) => {
+                    let c = cap(cx, f, u, x);
+                    let why = unportable(cx, f, u, x, true);
+                    return told(f"{doing}, and later code uses capability `{c}`, {why}")
+                },
+                _ => String::from_fmt(f"whose handler's fields borrow {storage(cx, f, u, h, w)}"),
+            };
+            if w.by is Keeper::Used(_) {
+                told(f"{doing}, and later code uses capability `{c}`, {why}")
+            } else {
+                told(f"{doing}, and {state} holds capability `{c}`, {why}")
+            }
+        },
+        Glue(b, l) => told(
+            f"{doing}, and {state} holds the `{say_cap::key(cx, f, u, b)}` capability that the drop glue of `{say_cap::local(cx, u, l)}` uses, {unportable(cx, f, u, b, true)}",
+        ),
+        Frees(b, l) => told(
+            f"{doing}, and {state} holds the `Free` capability that reclaiming `{say_cap::local(cx, u, l)}` uses, {unportable(cx, f, u, b, true)}",
+        ),
+        Guard(b) => told(
+            f"{doing}, and {state} holds capability `{cap(cx, f, u, b)}`, which an `on_abort` guard in force uses, {unportable(cx, f, u, b, true)}",
+        ),
+        Finally(g) => {
+            let fin = String::from_fmt(
+                f"the `finally` of `{show::text(cx, cx.prog.handler(g).name)}`, which runs after it",
+            );
+            match h {
+                Token(b) => {
+                    // Its own is as those it is given.
+                    let own = if let By::Installed(x, _, _) = b { x == g } else { false };
+                    let b = if own { keeper(cx, f, u, b) ?? b } else { b };
+                    told(
+                        f"{doing}, and {fin}, uses capability `{cap(cx, f, u, b)}`, {unportable(cx, f, u, b, true)}",
+                    )
+                },
+                _ if w.part != name::NONE => {
+                    let ps = rows(&cx.prog.params, cx.prog.handler(g).fields);
+                    let t = ps.iter().find(|p| p.name == w.part).map(|p| p.ty) ?? w.ty;
+                    told(
+                        f"{doing}, and {fin}, reads non-portable `self.{show::text(cx, w.part)}: {show::ty(cx, t)}`",
+                    )
+                },
+                _ => told(
+                    f"{doing}, and {fin}, reads the handler's state, which borrows {storage(cx, f, u, h, w)}",
+                ),
+            }
+        },
+        Uses(g, c) => {
+            let by = String::from_fmt(
+                f"the `finally` of `{show::text(cx, cx.prog.handler(g).name)}`, which runs after it, uses capability `{show::text(cx, c)}`",
+            );
+            match h {
+                Token(b) => told(f"{doing}, and {by}, {unportable(cx, f, u, b, true)}"),
+                _ => told(
+                    f"{doing}, and {by}, whose handler's fields borrow {storage(cx, f, u, h, w)}",
+                ),
+            }
+        },
+        // A `finally` has the fields as its own.
+        State if w.part != name::NONE && f.units[u].is is Unit_::Finally(_) => told(
+            f"{doing}, and {state} holds non-portable `self.{show::text(cx, w.part)}: {show::ty(cx, w.ty)}`",
+        ),
+        State if w.part != name::NONE => told(
+            f"{doing}, and later code reads non-portable handler state `self.{show::text(cx, w.part)}: {show::ty(cx, w.ty)}`",
+        ),
+        State => told(
+            f"{doing}, and later code reads handler state, which borrows {storage(cx, f, u, h, w)}",
+        ),
+        Value(t) if h is Hold::Stays && w.at.is_none() => {
+            let what = match w.answer {
+                Some(h) => String::from_fmt(
+                    f"the result of the with of {show::text(cx, cx.prog.handler(h).name)}",
+                ),
+                None => String::from_str("value"),
+            };
+            told(f"{doing}, and {state} holds non-portable `<{what}>: {show::ty(cx, t)}`")
+        },
+        Value(t) => told(
+            f"{doing}, and {state} holds `<value>: {show::ty(cx, t)}`, which borrows {storage(cx, f, u, h, w)}",
+        ),
+        Task(of) => {
+            // It enters the clauses of an instance it was given.
+            let what = storage(cx, f, u, h, Whose { state: false, ..w });
+            let task = match (h, of) {
+                (Token(_), Some(l)) => {
+                    String::from_fmt(f"<held task capturing {say_cap::local(cx, u, l)}>")
+                },
+                _ => String::from_str("<held task>"),
+            };
+            told(f"{doing}, and {state} holds `{task}: Unit`, which borrows {what}")
+        },
+        None => match h {
+            Token(b) => {
+                let c = cap(cx, f, u, b);
+                told(
+                    f"{doing}, and later code uses capability `{c}`, {unportable(cx, f, u, b, true)}",
+                )
+            },
+            _ => told(f"{doing}, and {state} holds {storage(cx, f, u, h, w)}"),
+        },
+    }
+}
+
+// The name of what the callee at `p` takes as its `i`th capability, and as its `i`th argument.
+fn given(cx: &Cx, p: Point, i: u32) -> String with Alloc, Panic {
+    let caps = match p.runs {
+        Fn(g, _) => cx.prog.fun(g).caps,
+        Finally(h, _, _) => cx.prog.handler(h).caps,
+        _ => return String::new(),
+    };
+    match rows(&cx.prog.caps, caps).get(usize::from(i)) {
+        Some(c) => show::text(cx, c.name),
+        None => String::new(),
+    }
+}
+
+// The callee of `p` holds code, its argument `i`, as it calls its callback `g`.
+pub fn clasps(cx: &Cx, f: &Follow, u: usize, p: Point, i: u32, g: u32) -> String with Alloc, Panic {
+    String::from_fmt(
+        f"{callee(cx, f, u, p)} holds argument {i +| 1}, a closure whose captures may not move in its calls of the callback passed for `{taken(cx, p, g)}`",
+    )
+}
+
+fn taken(cx: &Cx, p: Point, i: u32) -> String with Alloc, Panic {
+    let Runs::Fn(g, _) = p.runs else { return String::new() };
+    match rows(&cx.prog.params, cx.prog.fun(g).params).get(usize::from(i)) {
+        Some(p) => show::text(cx, p.name),
+        None => String::new(),
+    }
+}
+
+// Point `p` moves the task past token `b`, by which op `.0` of an instance whose `with` stays is
+// performed, though what `.1` names of it does not go to another thread.
+pub fn crosses(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    p: Point,
+    by: &Under,
+    b: By,
+    at: (Name, Option<Name>, TyId),
+) -> Told with Alloc, Panic {
+    let (op, param, t) = at;
+    let what = match param {
+        Some(n) => String::from_fmt(f"parameter `{show::text(cx, n)}: {show::ty(cx, t)}`"),
+        None => String::from_fmt(f"result `{show::ty(cx, t)}`"),
+    };
+    told(
+        f"{doing(cx, f, u, p, by)}, and the suspension state holds `{cap(cx, f, u, b)}`, whose op `{show::text(cx, op)}` captures a continuation: its clause runs where the code below its `with` runs, so its {what} crosses between threads, and it is not portable",
+    )
+}
+
+// `what` goes between the continuation of a body of `h` and the code that resumes it.
+pub fn between(cx: &Cx, what: Str, h: Option<HandlerId>, w: Whose) -> Told with Alloc, Panic {
+    let of = match h {
+        Some(h) => String::from_fmt(f"`{show::text(cx, cx.prog.handler(h).name)}`'s"),
+        None => String::from_str("this `strict` handler's"),
+    };
+    told(
+        f"{what} crosses between {of} continuation, which may run on another thread, and the code that resumes it, and it is non-portable `{show::ty(cx, w.ty)}`",
+    )
+}
