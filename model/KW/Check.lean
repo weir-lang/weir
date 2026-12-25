@@ -9548,6 +9548,16 @@ def soleSlotHolder (p : Program) (q : Place) : M (Option Nat) := do
   let loc ← local_ id
   return if !fs.isEmpty && loc.kind == .var && slotCovers p loc.ty fs then some id else none
 
+/-- The local a store into field `q`, through `&mut`s, replaces all it holds of (`slot_pointed_at`): the
+one storage `q` lies in, at a known path beside which no field holds a borrow (`r.m`,
+`r = &mut h`). -/
+def slotPointedAt (p : Program) (q : Place) : M (Option Nat) := do
+  let c ← getCtx
+  let some lp := loanPlace p c (← getFlow) q | return none
+  let [id] := lp.base | return none
+  let loc := c.locals.getD id default
+  return if loc.kind == .var && slotCovers p loc.ty lp.path then some id else none
+
 /-- A store over all a local (`sole`) holds a borrow in uses none it held: an ended one is
 replaced, not read (`check_assign`, R-Loan clause 28). -/
 def dropEnded (sole : Option Nat) : M Unit := do
@@ -9959,7 +9969,7 @@ def chkKind : Nat → Expr → M Info
         -- A write through an `&T` on the path is read-only storage (`write_access`).
         sharedWrite q l
         let sole ← soleSlotHolder p q
-        dropEnded sole
+        dropEnded (sole.or (← slotPointedAt p q))
         let (pt, _) ← placeTy q l
         storeTy p r fld pt i.ty rhs.line
         if mustDestroy p pt then err "W-ExplicitDrop" l

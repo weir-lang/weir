@@ -12,6 +12,7 @@ mod discard;
 mod finalize;
 mod interp;
 mod matches;
+mod named_closure;
 mod names;
 mod raw;
 mod reflect;
@@ -22,6 +23,7 @@ mod types;
 mod views;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::super::nav::Target;
 use super::super::{EditFix, Exposure, RowEnd, SRule, SurfaceError, read::ast};
@@ -120,6 +122,7 @@ fn synthesized(e: &ast::Expr) -> bool {
         ast::ExprKind::Borrow(_, x)
         | ast::ExprKind::Unary(_, x)
         | ast::ExprKind::Field(x, _)
+        | ast::ExprKind::AsIndex(x)
         | ast::ExprKind::Index { base: x, .. }
         | ast::ExprKind::MethodCall { recv: x, .. } => x,
         _ => return false,
@@ -206,6 +209,21 @@ struct LoopInfo {
     /// Whether a `break` leaves it with a value, or with none: it ends, whatever is known of
     /// `break_ty` by then.
     broken: bool,
+    /// The one round the tests of a condition's `let` chain share its `else` by
+    /// (`ast::ELSE`): a `break` or `continue` with no label means a loop around it.
+    shared_else: bool,
+    /// The Core W label a `break` or `continue` with none written leaves it by, from inside
+    /// such a round.
+    named: Option<String>,
+}
+
+impl LoopInfo {
+    /// The label its Core W loop is written with.
+    fn core_label(&self) -> Option<String> {
+        (self.label.as_ref())
+            .map(|(l, _)| l.clone())
+            .or_else(|| self.named.clone())
+    }
 }
 
 /// A `comptime for` binder in scope (W-FieldLoop).
@@ -241,6 +259,8 @@ pub struct Local {
     at: Option<Span>,
     core: String,
     id: Option<BinderId>,
+    /// The literal a `let` bound to it.
+    closure: Option<Rc<named_closure::NamedClosure>>,
 }
 
 /// The Core W name of the innermost of `locals` named `name`, else `name`.
@@ -1209,10 +1229,16 @@ impl<'a> BodyLowerer<'a> {
                 id = Some(self.env.uses.bind(at));
             }
         }
-        self.locals
-            .last_mut()
-            .expect("local scope")
-            .insert(name.to_string(), Local { ty, at, core, id });
+        self.locals.last_mut().expect("local scope").insert(
+            name.to_string(),
+            Local {
+                ty,
+                at,
+                core,
+                id,
+                closure: None,
+            },
+        );
     }
 
     /// Records a read of the innermost local named `name`, if any is: a callee, a region's
@@ -1443,7 +1469,9 @@ impl<'a> BodyLowerer<'a> {
             None => (None, self.let_types.remove(&name.name), Span::default()),
         };
         self.push_stmt();
+        let errors = self.errors.len();
         let (init_expr, init_ty) = self.lower_expr(init, written_ity.as_ref());
+        let closure = self.name_closure(init, errors);
         let (init_expr, init_ty) = match &written_ity {
             Some(wt) => self.weaken_arg(wt, &[], init_expr, init_ty),
             None => (init_expr, init_ty),
@@ -1462,6 +1490,9 @@ impl<'a> BodyLowerer<'a> {
         // A synthetic let shares its initializer's span; it must not shadow that use in Nav.
         let binder = (!name.name.starts_with("__") && name.name != "_").then_some(name.span);
         let core = self.bind_local(&name.name, binder, var_ty);
+        if let (Some(_), Some(l)) = (&closure, self.locals.last_mut()) {
+            l.get_mut(&name.name).expect("bound above").closure = closure;
+        }
         stmts.push(Stmt::Let {
             name: core,
             ty: written_ty,
@@ -1851,7 +1882,10 @@ impl<'a> BodyLowerer<'a> {
                 self.unify_expected(expected, &ty);
                 self.typed(ExprKind::FloatLit(digits.clone(), *suffix), span, ty)
             }
-            ast::ExprKind::Name(id) => self.lower_name(id, span, expected),
+            ast::ExprKind::Name(id) => match self.pass_named(id, expected) {
+                Some(literal) => literal,
+                None => self.lower_name(id, span, expected),
+            },
             ast::ExprKind::Path(path) => self.lower_path(path, span, expected),
             ast::ExprKind::Const(core) => self.lower_const_use(core, span, expected),
             ast::ExprKind::Prim(ast::Prim::Builtin(Builtin::Array(op)), args) => {
@@ -1897,6 +1931,7 @@ impl<'a> BodyLowerer<'a> {
             ast::ExprKind::Assign { op, place, value } => {
                 self.lower_assign(*op, place, value, span, expected)
             }
+            ast::ExprKind::AsIndex(i) => self.lower_as_index(i, span),
             ast::ExprKind::Try(inner) => self.lower_try(inner, span, expected),
             ast::ExprKind::Coalesce {
                 lhs,
@@ -2271,6 +2306,7 @@ impl<'a> BodyLowerer<'a> {
                 self.typed(ExprKind::Return(core_val), span, ITy::Never)
             }
             ast::ExprKind::Break(label, val) => {
+                let core = self.exit_label(label.as_ref());
                 let target = (self.exited_loop(label.as_ref())).map(|li| li.break_ty.clone());
                 let (core_val, ty) = self.lower_exit_value(val.as_deref(), target.as_ref());
                 if !matches!(self.infer.shallow_resolve(&ty), ITy::Never)
@@ -2278,19 +2314,12 @@ impl<'a> BodyLowerer<'a> {
                 {
                     li.broken = true;
                 }
-                self.typed(
-                    ExprKind::Break(label.as_ref().map(|l| l.name.clone()), core_val),
-                    span,
-                    ITy::Never,
-                )
+                self.typed(ExprKind::Break(core, core_val), span, ITy::Never)
             }
             ast::ExprKind::Continue(label) => {
                 self.exited_loop(label.as_ref());
-                self.typed(
-                    ExprKind::Continue(label.as_ref().map(|l| l.name.clone())),
-                    span,
-                    ITy::Never,
-                )
+                let core = self.exit_label(label.as_ref());
+                self.typed(ExprKind::Continue(core), span, ITy::Never)
             }
             ast::ExprKind::Hole(h) => {
                 // The type the context determines by the end of the body, if any (finalize):
@@ -2367,6 +2396,14 @@ impl<'a> BodyLowerer<'a> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         if let ast::ExprKind::Index { base, index } = &inner.kind {
+            // No element is a slice: where a view is expected, an element that has one is viewed
+            // (`unsize_arg`).
+            let expected = expected.filter(|t| {
+                let element = matches!(index, ast::IndexArg::Elem(_));
+                !(element
+                    && matches!(self.infer.shallow_resolve(t), ITy::Borrow(_, t, _)
+                        if matches!(self.infer.shallow_resolve(t), ITy::Slice(_))))
+            });
             return self.lower_index_borrow(mutable, base, index, span, expected);
         }
         if let Some(out) = self.lower_array_unsize(mutable, inner, span, expected) {

@@ -3686,6 +3686,7 @@ fn unit_name(decl: &str) -> Option<String> {
     let t = decl.trim_start();
     let t = t.strip_prefix("pub ").unwrap_or(t);
     let t = t.strip_prefix("const ").unwrap_or(t);
+    let t = t.strip_prefix("export \"C\" ").unwrap_or(t);
     let rest = t
         .strip_prefix("fn ")
         .or_else(|| t.split_once(' ').map(|(_, r)| r))?;
@@ -3714,6 +3715,7 @@ fn marked_units(core: &str, mark: &str) -> (Vec<String>, Vec<String>) {
         .filter_map(|l| {
             let t = l.strip_prefix("pub ").unwrap_or(l);
             let t = t.strip_prefix("const ").unwrap_or(t);
+            let t = t.strip_prefix("export \"C\" ").unwrap_or(t);
             t.starts_with("fn ").then(|| unit_name(t)).flatten()
         })
         .collect();

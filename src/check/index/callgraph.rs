@@ -303,7 +303,7 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
                 let before = out.len();
                 let mut here = ByType::default();
                 match &e.kind {
-                    ExprKind::Loop(..) => diverges = true,
+                    ExprKind::Loop(l, b) => diverges |= walk::comes_round(l.as_deref(), b),
                     ExprKind::Resume(..) => has_resume = true,
                     ExprKind::Call { callee, .. } => {
                         diverges |= boxes.contains(&e.id);

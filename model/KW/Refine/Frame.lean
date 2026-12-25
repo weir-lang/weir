@@ -307,6 +307,8 @@ theorem fr_sharedWrite (q l) : Fr (sharedWrite q l) := by unfold sharedWrite; fr
 fr_register fr_sharedWrite
 theorem fr_soleSlotHolder (p q) : Fr (soleSlotHolder p q) := by unfold soleSlotHolder; fr_tac
 fr_register fr_soleSlotHolder
+theorem fr_slotPointedAt (p q) : Fr (slotPointedAt p q) := by unfold slotPointedAt; fr_tac
+fr_register fr_slotPointedAt
 theorem fr_dropEnded (s) : Fr (dropEnded s) := by unfold dropEnded; fr_tac
 fr_register fr_dropEnded
 theorem fr_frozenCopy (q t l) : Fr (frozenCopy q t l) := by unfold frozenCopy; fr_tac

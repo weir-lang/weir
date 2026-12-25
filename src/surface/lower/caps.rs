@@ -47,7 +47,22 @@ pub struct CapEntry {
     pub owner_local: Option<String>,
     /// The written binder of a named capability (its declaring identifier), for navigation.
     pub binder: Option<Span>,
+    /// The `with` that installs it; of a capability in the row of a closure passed for an `Fn`
+    /// bound, the instance of the one it stands for.
+    pub from: CapFrom,
 }
+
+/// Where a capability comes from (`CapEntry::instance`).
+#[derive(Clone, Debug)]
+pub enum CapFrom {
+    /// The body is given it: a parameter, or an owner's.
+    Given,
+    With(Span),
+    Stands(Instance),
+}
+
+/// Which capability one is: the name Core W passes it by and the `with` that installs it.
+pub type Instance = (CapArgKind, Option<Span>);
 
 /// Where a capability is in a `CapScope`: its frame, and its place in the frame.
 type Slot = (u32, u32);
@@ -66,6 +81,15 @@ enum Filing {
 }
 
 impl CapEntry {
+    /// Which capability it is, seen through the rows of the closures around.
+    pub fn instance(&self) -> Instance {
+        match &self.from {
+            CapFrom::Given => (self.arg_kind.clone(), None),
+            CapFrom::With(at) => (self.arg_kind.clone(), Some(*at)),
+            CapFrom::Stands(i) => i.clone(),
+        }
+    }
+
     /// Whether Core W passes it as `core`.
     fn is_passed_as(&self, core: &str) -> bool {
         matches!(&self.arg_kind, CapArgKind::Name(n) if n == core)
@@ -188,6 +212,11 @@ impl CapScope {
         self.live_at(self.provides.get(effect))
     }
 
+    /// The live capabilities of `effect` itself, innermost first.
+    pub fn of_effect(&self, effect: &str) -> impl Iterator<Item = &CapEntry> {
+        self.live_at(self.of.get(effect))
+    }
+
     /// The live capabilities whose effect declares op `op` (`env.effects_declaring`), innermost
     /// first.
     pub fn performing(&self, env: &Env, op: &str) -> Vec<&CapEntry> {
@@ -218,6 +247,7 @@ impl CapScope {
                 region: Some(name.to_string()),
                 owner_local: Some(name.to_string()),
                 binder: None,
+                from: CapFrom::Given,
             },
         );
     }
@@ -258,7 +288,7 @@ impl CapScope {
     }
 
     /// Binds `with s { … }` activation: provides `Alloc` serving `s` as `s.alloc` and sets ambient region to `s`.
-    pub fn push_activation(&mut self, env: &Env, owner: &str) {
+    pub fn push_activation(&mut self, env: &Env, owner: &str, at: Span) {
         self.push_frame();
         self.active_regions.push(owner.to_string());
         self.bind(
@@ -271,6 +301,7 @@ impl CapScope {
                 region: Some(owner.to_string()),
                 owner_local: Some(owner.to_string()),
                 binder: None,
+                from: CapFrom::With(at),
             },
         );
     }
@@ -391,6 +422,7 @@ impl CapScope {
                 region,
                 owner_local: None,
                 binder,
+                from: CapFrom::Given,
             },
         );
     }

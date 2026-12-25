@@ -14,6 +14,9 @@ use common::incremental::{Shown, edit, edit_cold, func, insert_in, readers, same
 use weir::Analysis;
 use weir::check::{Read, Rule, UnitName};
 
+/// A loop that comes round (R-NoAmbient clause 4: `loop { break }` does not).
+const MAY_DIVERGE: &str = "loop { if true { break } else { () } };";
+
 /// `examples/core/kvd.w`: a dead `let` in `oldest` rechecks `oldest` alone; a `loop` in `from_bytes`
 /// makes it diverge, so its readers, transitively, are rechecked and nothing else is.
 #[test]
@@ -25,7 +28,7 @@ fn kvd_edits_recheck_the_edited_function_and_its_readers() {
     // A program with `const`s checks in rounds, so the last round may reuse earlier ones.
     let checks = report.rechecked.len() + report.reused;
     let dead = insert_in(&an, &src, "oldest", "let _e = 0;");
-    let looping = insert_in(&an, &src, "from_bytes", "loop { break };");
+    let looping = insert_in(&an, &src, "from_bytes", MAY_DIVERGE);
     let run = edit(an, "kvd.w", &src, &dead).expect("same as cold");
     assert_eq!(
         run.rechecked,
@@ -54,7 +57,7 @@ fn kvd_edits_recheck_the_edited_function_and_its_readers() {
 fn a_summary_change_rechecks_the_callers_that_read_it() {
     let src = "fn leaf() -> Int { 1 }\nfn mid() -> Int { leaf() }\nfn top() -> Int { mid() }\nfn other() -> Int { 2 }\nfn main() -> Int { top() +% other() }\n";
     let an = Analysis::new("chain.w", src);
-    let edited = insert_in(&an, src, "leaf", "loop { break };");
+    let edited = insert_in(&an, src, "leaf", MAY_DIVERGE);
     let run = edit(an, "chain.w", src, &edited).expect("same as cold");
     let want: BTreeSet<UnitName> = ["leaf", "mid", "top", "main"].map(func).into();
     assert_eq!(run.rechecked, want);

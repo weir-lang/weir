@@ -68,6 +68,11 @@ theorem mut_soleSlotHolder {p : Program} {md : Md} (p' q) :
   unfold soleSlotHolder; mut_tac
 mut_register mut_soleSlotHolder
 
+theorem mut_slotPointedAt {p : Program} {md : Md} (p' q) :
+    PS p md (slotPointedAt p' q) fun _ => True := by
+  unfold slotPointedAt; mut_tac
+mut_register mut_slotPointedAt
+
 theorem mut_dropEnded {p : Program} {md : Md} (s) : PS p md (dropEnded s) fun _ => True := by
   unfold dropEnded; mut_tac
 mut_register mut_dropEnded

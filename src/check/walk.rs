@@ -505,6 +505,56 @@ pub(super) fn with_syntax(h: &HandlerDecl) -> Vec<(bool, [bool; 2], BTreeSet<&st
         .collect()
 }
 
+/// Whether the loop labelled `label` with body `b` may run it a second time: a `continue` is of
+/// this loop, or a path reaches the body's end (R-NoAmbient clause 4). Syntactic: a path ends
+/// before it at a `break`, `continue`, `return` or `abort`, in the last statement or the tail,
+/// and in every branch of an `if`, a `match` or a block there.
+pub(super) fn comes_round(label: Option<&str>, b: &Block) -> bool {
+    fn leaves(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Break(..)
+            | ExprKind::Continue(_)
+            | ExprKind::Return(_)
+            | ExprKind::Abort(_) => true,
+            ExprKind::Block(b) => ends(b),
+            ExprKind::If(_, t, f) => ends(t) && ends(f),
+            ExprKind::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|a| leaves(&a.body))
+            }
+            _ => false,
+        }
+    }
+    fn ends(b: &Block) -> bool {
+        match (&b.tail, b.stmts.last()) {
+            (Some(t), _) => leaves(t),
+            (None, Some(Stmt::Expr(e))) => leaves(e),
+            _ => false,
+        }
+    }
+    /// Whether `n` holds a `continue` of the loop: `own`, no loop of `n` is around it, and
+    /// `named`, none has its label.
+    fn continues(n: Child<'_>, label: Option<&str>, own: bool, named: bool) -> bool {
+        let (mut own, mut named) = (own, named);
+        if let Child::Expr(e) = n {
+            match &e.kind {
+                ExprKind::Continue(None) => return own,
+                ExprKind::Continue(l) => return named && l.as_deref() == label,
+                ExprKind::Closure { .. } => return false,
+                ExprKind::Loop(l, _) | ExprKind::For { label: l, .. } => {
+                    own = false;
+                    named &= l.is_none() || l.as_deref() != label;
+                }
+                ExprKind::FieldLoop { .. } => own = false,
+                _ => {}
+            }
+        }
+        let mut any = false;
+        n.children(|c| any |= continues(c, label, own, named));
+        any
+    }
+    !ends(b) || continues(Child::Block(b), label, true, true)
+}
+
 /// Whether `b` writes `resume`: its check takes the resumed body's edges (`check_resume`).
 pub(super) fn writes_resume(b: &Block) -> bool {
     any_expr(b, |e| matches!(e.kind, ExprKind::Resume(..)))

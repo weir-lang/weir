@@ -9,7 +9,9 @@ use super::types::{Inst, MethodBuiltin, Shape};
 use super::{BodyLowerer, PlaceUse, RecvProbe, Seen, indexed_place};
 use crate::surface::SRule;
 use crate::surface::lower::Made;
-use crate::surface::lower::caps::{CapEffect, CapEntry, resolve_bare_op, resolve_cap_param};
+use crate::surface::lower::caps::{
+    CapEffect, CapEntry, CapFrom, resolve_bare_op, resolve_cap_param,
+};
 use crate::surface::lower::closure::{FN_TRAITS, PLACEHOLDER};
 use crate::surface::lower::env::{Env, HandlerAnswer, is_expr_form, subst_for, ty_head};
 use crate::surface::lower::ity::{ICapParam, IRegion, ISubst, ITy, fmt_ity, subst_ty_to_ity};
@@ -209,7 +211,7 @@ impl BodyLowerer<'_> {
             let is_handler = self.env.decls.has_handler(&single.name);
             if is_local_owner || (!is_handler && self.lookup_local(&single.name).is_some()) {
                 self.read_local(&single.name);
-                self.caps.push_activation(self.env, &single.name);
+                self.caps.push_activation(self.env, &single.name, span);
                 self.locals.push(HashMap::new());
                 let (b, b_ty) = self.lower_block_in_current_scope(body, expected);
                 self.locals.pop();
@@ -364,6 +366,7 @@ impl BodyLowerer<'_> {
                 region: cap_region,
                 owner_local: None,
                 binder: binder.map(|b| b.span),
+                from: CapFrom::With(span),
             },
         );
         let (core_body, body_ty) = self.lower_block_in_current_scope(body, body_exp);
@@ -742,8 +745,14 @@ impl BodyLowerer<'_> {
             // A closure stored in a struct holds what it captures, and no field holds a `fn`
             // value (W-FnValue).
             if local.core.starts_with(PLACEHOLDER) {
+                if targs.is_none() && caps.is_none() {
+                    let named = (callee_name.as_str(), &local);
+                    if let Some(called) = self.call_named(named, args, span, expected) {
+                        return called;
+                    }
+                }
                 let msg = format!(
-                    "a closure passed for an `Fn` bound is a value, which holds no `fn` value such as `{callee_name}`, a closure or a callback of the code around it: write what `{callee_name}` does here, make it a function that takes what it reads, or call it from a `for` loop over the items"
+                    "a closure passed for an `Fn` bound is a value, which holds no `fn` value such as `{callee_name}`, a callback of the code around it: take `{callee_name}` as a type parameter, `F: Fn(…) + owned`, or call it from a `for` loop over the items"
                 );
                 self.err(SRule::Type, callee.span, msg);
                 for a in args {
@@ -1020,7 +1029,7 @@ impl BodyLowerer<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lower_local_call(
+    pub(super) fn lower_local_call(
         &mut self,
         callee_name: &str,
         local_ty: ITy,

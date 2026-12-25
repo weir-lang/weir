@@ -764,7 +764,9 @@ impl<'a> Pair<'a> {
         };
         let same_text = || match (self.base.items.get(&key), self.cur.items.get(&key)) {
             (Some(&a), Some(&b)) => print::item_text(a) == print::item_text(b),
-            _ => false,
+            // An effect's own `canon` handler, which the declaration gives (R-Canonical), is
+            // compared as that declaration.
+            (a, b) => a.is_none() && b.is_none(),
         };
         match class {
             Some(class) => Some(Moved {

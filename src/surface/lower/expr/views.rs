@@ -11,7 +11,7 @@ use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
 use crate::surface::read::ast;
 use crate::syntax::RootEffect;
-use crate::syntax::{Builtin, BytesOp, Expr, ExprKind, IntTy, Len, Span};
+use crate::syntax::{Builtin, BytesOp, ConvertOp, Expr, ExprKind, IntTy, Len, Span};
 
 /// An element or range operation on a `Buf<T>` or `&[T]` view.
 #[derive(Clone, Copy)]
@@ -31,7 +31,9 @@ enum ViewOp {
 fn path(e: &ast::Expr) -> bool {
     match &e.kind {
         ast::ExprKind::Name(_) | ast::ExprKind::Int(..) | ast::ExprKind::ByteStr(_) => true,
-        ast::ExprKind::Field(b, _) | ast::ExprKind::Unary(ast::UnOp::Deref, b) => path(b),
+        ast::ExprKind::Field(b, _)
+        | ast::ExprKind::Unary(ast::UnOp::Deref, b)
+        | ast::ExprKind::AsIndex(b) => path(b),
         ast::ExprKind::Index {
             base,
             index: ast::IndexArg::Elem(i),
@@ -77,6 +79,27 @@ fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static st
 }
 
 impl BodyLowerer<'_> {
+    /// `i` between an index's brackets: a `usize`, or `usize::from(i)` of a `u8`, `u16` or `u32`,
+    /// which every target's `usize` holds.
+    pub(super) fn lower_as_index(&mut self, i: &ast::Expr, span: Span) -> (Expr, ITy) {
+        let usize_ty = ITy::Fixed(IntTy::Usize);
+        let (e, t) = self.lower_expr(i, Some(&usize_ty));
+        let from = match self.infer.shallow_resolve(&t) {
+            ITy::Fixed(w @ (IntTy::U8 | IntTy::U16 | IntTy::U32)) => ITy::Fixed(*w),
+            _ => return (e, t),
+        };
+        let call = ExprKind::Call {
+            callee: Builtin::Convert(ConvertOp::From).name().to_string(),
+            targs: Vec::new(),
+            caps: Vec::new(),
+            args: vec![e],
+        };
+        let e = self.mk(call, span, usize_ty.clone());
+        let targs = vec![(from, span), (usize_ty.clone(), span)];
+        self.per.targs_itys.insert(e.id, targs);
+        (e, usize_ty)
+    }
+
     /// `&b[…]`, `&mut b[…]`: a range of a view, an array or bytes, or an element borrow of a
     /// view or an array (`&u8` of bytes too).
     pub(super) fn lower_index_borrow(
@@ -239,7 +262,10 @@ impl BodyLowerer<'_> {
                 let body = match index {
                     ast::IndexArg::Elem(i) => match &i.kind {
                         ast::ExprKind::Int(n, None) => format!("a[{n}]"),
-                        ast::ExprKind::Name(id) => format!("a[{}]", id.name),
+                        ast::ExprKind::AsIndex(i) => match &i.kind {
+                            ast::ExprKind::Name(id) => format!("a[{}]", id.name),
+                            _ => "a[i]".to_string(),
+                        },
                         _ => "a[i]".to_string(),
                     },
                     ast::IndexArg::Range { .. } => "…".to_string(),

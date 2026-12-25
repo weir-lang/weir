@@ -118,9 +118,10 @@ impl Checker<'_> {
         }
     }
 
-    /// R-Footprint clause 2: a built-in's operand `a`, an `&mut` that a call or a block answered
-    /// (`store_le(&mut b[0..4], …)`): the built-in may write anything it reaches. A read or a
-    /// borrow of a place noted its own.
+    /// R-Footprint clause 2: an operand `a` of what publishes no footprint (a built-in, an op, a
+    /// closure, a handler's field), an `&mut` that a call or a block answered
+    /// (`store_le(&mut b[0..4], …)`): it may write anything `a` reaches. A read or a borrow of a
+    /// place noted its own.
     pub(super) fn note_operand(
         &self,
         ctx: &mut Ctx,

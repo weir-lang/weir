@@ -1213,7 +1213,11 @@ pub struct Expr {
     pub span: Span,
 }
 
-/// The bracket contents of `base[...]`.
+/// How the label of the one round starts that the tests of a condition's `let` chain share their
+/// `else` by: `'__elseN: loop { if … { break '__elseN { then } } break '__elseN { els } }`.
+pub const ELSE: &str = "__else";
+
+/// The bracket contents of `base[...]`: each expression but a literal with no suffix an `AsIndex`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum IndexArg {
     /// `base[i]`: one byte.
@@ -1297,6 +1301,8 @@ pub enum ExprKind {
         base: Box<Expr>,
         index: IndexArg,
     },
+    /// What stands in an index's brackets, as a `usize`: a narrower unsigned integer widens.
+    AsIndex(Box<Expr>),
     /// `lo..hi` (`inclusive`: `..=`) as a value: `std::iter::Range<T>` (`RangeInclusive<T>`).
     Range {
         lo: Box<Expr>,
@@ -1316,7 +1322,8 @@ pub enum ExprKind {
         place: Box<Expr>,
         value: Box<Expr>,
     },
-    /// `if c { … } [else …]`: `els` is a `Block`, an `If` or a `Match` of form `IfLet`.
+    /// `if c { … } [else …]`: `els` is a `Block`, an `If`, a `Match` of form `IfLet`, or a `Loop`
+    /// labelled `ELSE`, which a condition of several tests is where one of them is a `let`.
     If {
         cond: Box<Expr>,
         then: Block,

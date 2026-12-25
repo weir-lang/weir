@@ -147,6 +147,12 @@ struct Parser<'s> {
     /// In a pattern after `is` where no struct literal may stand, outside its delimiters: a `{`
     /// opens the body.
     bare_pattern: bool,
+    /// In the condition of an `if` or a `while`, outside its delimiters and its scrutinees: a
+    /// `let` may be an operand of its `&&` chain, and whether one was.
+    in_cond: bool,
+    saw_let: bool,
+    /// In the scrutinee of a condition's `let`, outside its delimiters: `&&` and `||` end it.
+    in_let: bool,
     /// Off in a `for` head and an index, where `..` is their own separator.
     allow_range: bool,
     /// The next `ty` is a whole parameter's or field's type (`item_ty`).
@@ -181,6 +187,9 @@ impl<'s> Parser<'s> {
             brace_depth: 0,
             allow_struct_lit: true,
             bare_pattern: false,
+            in_cond: false,
+            saw_let: false,
+            in_let: false,
             allow_range: true,
             item_ty: false,
             closure_ret: false,
@@ -542,10 +551,14 @@ impl<'s> Parser<'s> {
         allow: bool,
         f: impl FnOnce(&mut Self) -> PResult<T>,
     ) -> PResult<T> {
-        let prev = self.allow_struct_lit;
+        let (lit, cond) = (self.allow_struct_lit, (self.in_cond, self.saw_let));
+        let in_let = std::mem::take(&mut self.in_let);
         self.allow_struct_lit = allow;
+        (self.in_cond, self.saw_let) = (false, false);
         let r = f(self);
-        self.allow_struct_lit = prev;
+        self.allow_struct_lit = lit;
+        (self.in_cond, self.saw_let) = cond;
+        self.in_let = in_let;
         r
     }
 

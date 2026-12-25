@@ -73,7 +73,9 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a handler borrowing a `&mut Buf` or `&mut HashMap` its installer made only to lend it, or a `finally` that only destroys its fields | the handler owns it, `handler Sparse(mut best: HashMap<K, V>) for Seen with Alloc`: its state is dropped where the `with` ends; a borrow where the installer reads it after | 10 |
 | `c.cur = b` with `cur: Box<T>` behind an `Rc`, an `&` or a `shared` receiver | `cur: Mutex<Box<T>>` changed in `with_lock`, the value kept inline, or an exclusive receiver | 10 |
 | an op answering `&*self.h` or `&mut *self.h` with `h: &mut T`, `&self.n` of a `mut` field, `&self.v` with `v: T` a handler's type parameter | `h: &T` and `self.h` where the handler only reads; `peek(f: fn(&T) -> R)` answering `f(self.h)`, `poke(f: fn(&mut T) -> R)`, where it writes; `self.n` by copy where the value is small | 11 |
-| `f(b, g(b))` with `b: &mut T` and `g` writing through it (`put_raw(b, put8(b, i, n), v)`) | `let j = g(b); f(b, j)`: the inner call first, its result bound | 12 |
+| `let j = g(b); f(b, j)` with `b: &mut T`, `j` used once; `let id = cx.fresh(); cx.keep(id)` | `f(b, g(b))`, `cx.keep(cx.fresh())`: the inner call ends before the outer one takes `b` | 12 |
+| `if let Some(x) = o { if c { … } }`; `if let P(x) = e { c } else { false }` | `if let Some(x) = o && c { … }`; `let P(x) = e else { return false }; c`, or the chain where an `if` tests it | 1 |
+| `v[usize::from(i)]` with `i` a `u8`, `u16` or `u32` | `v[i]` | 4 |
 | `&self.n`, `&mut self.n` of a `mut` field in a `shared` handler's clause | `self.n` read by copy; `let s = self.s; s.hi = …; self.s = s`; lend only fields not declared `mut`, or lend the field inward to a callback (§11) | 13 |
 | `println(&"text")`, `println(f"text")` with no hole, `m.get(&"key")`, `v.contains(&3)` | `println("text")`, `m.get("key")`, `v.contains(3)`: a literal, and a `Str` value, is lent where the callee declares a `&T` | 14 |
 | `eval(&**a)` with `a: &Box<Expr>`, `size(&*m)` with `m: &mut T`, at a call | `eval(a)`, `size(m)`: a call weakens the reference to the one it declares | 14 |
@@ -111,7 +113,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 
 ## 1. One case: `let … else`, `if let`, `?`, `??`, a method
 
-A `match` whose other arm is `()`, a `continue`, a `break`, a `return`, an `abort` or a panic takes one case, and the forms for one case keep the code flat: `if let` when the other case does nothing, `let … else` when it leaves (the names stay bound for the rest of the block), `while let` for a loop that runs while the case holds, `?` when it passes the error or `None` up (through conversions: `usize::try_from(get8(b, i)?)?`; a `Result` into an `Option` function: `from_bytes(b).ok()?`), `??` when an `Option` has a default or a way out (`o ?? d`, `let x = o ?? continue;`), and `ok`, `err`, `ok_or`, `map`, `copied`, `is_ok`, `is_some` or `expect` when it converts or tests. A lookup with a default is one line, `m.get(&k).copied() ?? 0` (`cloned()` where the value is `Clone` and not `copy`). `??` is the `match`, so its right side runs only on `None`, as written there: a default with effects, a cost or memory of its own (`o ?? String::new()`) is made only on the empty case, with no closure, and a `return` or `?` in it leaves the function. On a `Result`, `unwrap_or_else(|e| …)` keeps the error for the default; `unwrap_or(d)` evaluates `d` on every path and drops the unused value with no capability, so an owning `d` there is R-TypeBound. A `let … else` keeps the patterns `??` has not (a `Result`'s `Ok`, a nested or slice pattern) and an `else` that does work; that `else` may do work before it leaves: log, close a resource taken earlier, then `return`, `break acc`, `continue`, `abort(…)` or a `raise` op. Inside a closure, `return` leaves the closure, so a closure body takes `let … else { return -1 };` too. A small `fn … -> Option<T>` built with `?` and a `?? d` at its caller replaces a nest of matches with one default (examples/echo.weir `port_arg`). The same flattening applies to plain control flow: a `loop` whose body is `if c { … } else { break }` is `while c { … }` (a `loop` stays where it `break`s with a value), and an `if` with an empty then-branch is `if !c { x }`.
+A `match` whose other arm is `()`, a `continue`, a `break`, a `return`, an `abort` or a panic takes one case, and the forms for one case keep the code flat: `if let` when the other case does nothing, `let … else` when it leaves (the names stay bound for the rest of the block), `while let` for a loop that runs while the case holds, either with the tests that go on from the names (`if let Some(n) = o && n > 3 { … }`) in place of an `if` inside, `?` when it passes the error or `None` up (through conversions: `usize::try_from(get8(b, i)?)?`; a `Result` into an `Option` function: `from_bytes(b).ok()?`), `??` when an `Option` has a default or a way out (`o ?? d`, `let x = o ?? continue;`), and `ok`, `err`, `ok_or`, `map`, `copied`, `is_ok`, `is_some` or `expect` when it converts or tests. A lookup with a default is one line, `m.get(&k).copied() ?? 0` (`cloned()` where the value is `Clone` and not `copy`). `??` is the `match`, so its right side runs only on `None`, as written there: a default with effects, a cost or memory of its own (`o ?? String::new()`) is made only on the empty case, with no closure, and a `return` or `?` in it leaves the function. On a `Result`, `unwrap_or_else(|e| …)` keeps the error for the default; `unwrap_or(d)` evaluates `d` on every path and drops the unused value with no capability, so an owning `d` there is R-TypeBound. A `let … else` keeps the patterns `??` has not (a `Result`'s `Ok`, a nested or slice pattern) and an `else` that does work; that `else` may do work before it leaves: log, close a resource taken earlier, then `return`, `break acc`, `continue`, `abort(…)` or a `raise` op. Inside a closure, `return` leaves the closure, so a closure body takes `let … else { return -1 };` too. A small `fn … -> Option<T>` built with `?` and a `?? d` at its caller replaces a nest of matches with one default (examples/echo.weir `port_arg`). The same flattening applies to plain control flow: a `loop` whose body is `if c { … } else { break }` is `while c { … }` (a `loop` stays where it `break`s with a value), and an `if` with an empty then-branch is `if !c { x }`.
 
 Keep `match` when two or more arms do work (as `count` in `main` of examples/wc.weir does), when the other arm needs the error's payload (`Err(f) => abort(jfail(c, f))`: a `let … else` binds nothing in its `else`), and when an arm has a guard (`Ok(k) if k > 0 => …`). A shape the input must have is one `let … else` too: `let [b'[', inner @ .., b']'] = word else { return None };` in place of a `strip_prefix` and a `strip_suffix`, each with its `return`. In a loop a benchmark times, `if let`, `let … else` and `??` compile to the `match` they abbreviate, but a method (`is_none`, `map(…).unwrap_or(…)`) may not: measure it with `perf stat -e instructions:u` before keeping it. Nesting deeper than three levels is the sign to look for: examples/wc.weir was eight deep before it was written this way.
 
@@ -149,7 +151,7 @@ fn main() -> Int with Alloc {
     stack.push(3);
     stack.push(4);
     while let Some(top) = stack.pop() { sum = sum +% top }
-    if checked(sum) == Ok(32) { event("32") };
+    if let Ok(n) = checked(sum) && n == 32 { event("32") }
     checked(sum).map(|x| x *% 2).unwrap_or(0)
 }
 
@@ -869,9 +871,9 @@ fn main() -> usize with Alloc {
 //> trace:
 ```
 
-## 12. An `&mut` used again inside an argument: the inner call first
+## 12. An `&mut` used again inside an argument is written in place
 
-Handing an `&mut` on copies it, and the copy is a reborrow through it, as Rust's implicit reborrow (R-Loan clause 14, design decision 86); a call's `&mut` arguments start at the call, after the later arguments run. So `put(b, put(b, 1))` hands the outer `put` the reborrow of `b` and then writes through `b` in the inner call, which ends it: ``error[R-Loan]: argument 1 holds the exclusive loan `&mut *b`, ended by the call of `put`, which writes through argument 1``, as Rust's E0499. Call the inner one first and bind its result: `std/codec.weir`'s `put8`/`put_raw` chains are written so. A later argument that only reads stays inline: `v.push(v.len())`, `g(&mut n, f(&n))`.
+A call takes its `&mut` arguments once the later ones are values (surface.md §5 "Order"), so `put(b, put(b, 1))` runs the inner call to its end, then the outer one, and `cx.rows.push(cx.fresh())` and `self.keep(self.next())` need no `let` before them. Rust refuses each (E0499) but the ones that only read, `v.push(v.len())`. A `let` is for a value used twice, or for an answer that borrows from what the call writes, `let r = cx.row(i);`, which no order makes good: ``error[R-Loan]``.
 A value that holds a borrow and also owns memory (an enum with a `Long(&[u8])` and a `Value(Buf<u8>)` variant, as a parser's argument) is used again where it is dropped, at the end of its scope: a write to what it borrows before then is ``error[R-Escape]: `x` depends on the shape of `p` it was borrowed from``, even after its last written use, which Rust accepts. End its scope first, `{ let x = p.next(); … }`, then write.
 
 ```weir
@@ -881,8 +883,7 @@ fn put(b: &mut Int, v: Int) -> Int {
 }
 
 fn twice(b: &mut Int) -> Int {
-    let m = put(b, 1);
-    put(b, m)
+    put(b, put(b, 1))
 }
 
 fn main() -> Int {

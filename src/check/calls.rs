@@ -1168,9 +1168,6 @@ impl<'p> Checker<'p> {
                 h.clear();
             }
         }
-        for ((a, t), o) in args.iter().zip(&out.tys).zip(&out.origins) {
-            self.note_operand(ctx, flow, (a, t, o));
-        }
         self.cross_args(ctx, flow, &out, &[], span);
         out
     }
@@ -1550,6 +1547,9 @@ impl<'p> Checker<'p> {
         self.activate_operands(ctx, flow, footed, &out.origins, what, span);
         let given = (held, keeps, foots);
         self.handed(ctx, flow, (&out, args, params), given, seed.perform, span);
+        for (i, a) in args.iter().enumerate().skip(foots.len()) {
+            self.note_operand(ctx, flow, (a, &out.tys[i], &out.origins[i]));
+        }
         // R-Escape: a later argument may move or destroy what an earlier one depends on.
         self.args_deps(ctx, flow, (&out, args), span);
         for (i, (a, t)) in args.iter().zip(&out.tys).enumerate() {

@@ -1,0 +1,27 @@
+// surface-only R-loan-handler-over-a-slice-taken ❌ a handler built over an `&mut` that a call answered (`b.as_mut_slice()`, `b[0..2]`) writes through it, and so does an op handed one: each function here writes its parameter and ends the caller's borrow of an element (R-Footprint clause 2, decision 16432)
+//~ ERROR R-Loan @20
+//~ ERROR R-Loan @23
+//~ ERROR R-Loan @26
+use std::buf::{Buf};
+
+effect Put { fn put(n: u8); }
+effect Fill { fn fill(to: &mut [u8]); }
+handler First(mut to: &mut [u8]) for Put {
+    fn put(n) { if let Some(x) = self.to.get_mut(0) { *x = n } }
+}
+handler Nines for Fill { fn fill(to) { if let Some(x) = to.get_mut(0) { *x = 9 } } }
+fn whole(b: &mut Buf<u8>) { with First(b.as_mut_slice()) { put(9) } }
+fn part(b: &mut Buf<u8>) with Panic { with First(&mut b[0..2]) { put(8) } }
+fn handed(b: &mut Buf<u8>) with Panic { with Nines { fill(&mut b[0..2]) } }
+fn main() -> Int with Alloc, Panic {
+    let o = Buf::from_slice(&[1u8, 2, 3]);
+    let x = &o[0];
+    whole(&mut o);
+    let a = Int::from(*x);
+    let y = &o[0];
+    part(&mut o);
+    let b = Int::from(*y);
+    let z = &o[0];
+    handed(&mut o);
+    a + b + Int::from(*z)
+}

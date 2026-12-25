@@ -1217,10 +1217,25 @@ impl Order<'_, '_> {
     /// `value_first` for each expression of a statement, those of a block in it aside, which
     /// were its statements'.
     fn values_first(&mut self, e: &mut Expr) {
+        // What a place is read through stays the call it is.
+        let through = matches!(
+            e.kind,
+            ExprKind::Deref(..)
+                | ExprKind::Field(..)
+                | ExprKind::Match {
+                    mode: MatchMode::Borrow(_),
+                    ..
+                }
+        );
+        let mut first = true;
         ChildMut::Expr(e).children(|c| {
             if let ChildMut::Expr(x) = c {
                 self.values_first(x);
+                if !(through && first) {
+                    self.inner_first(x);
+                }
             }
+            first = false;
         });
         self.value_first(e);
     }
@@ -1265,8 +1280,10 @@ impl Order<'_, '_> {
         for s in &mut out[from..] {
             let (Stmt::Let { init, .. } | Stmt::Expr(init)) = s;
             self.values_first(init);
+            self.inner_first(init);
         }
         self.values_first(e);
+        self.inner_first(e);
     }
 
     /// Pushes `run`, the temporaries of the statement `e`, to `out` in written order, each after
@@ -1458,6 +1475,83 @@ impl Order<'_, '_> {
         }
         self.does(Child::Expr(ahead), None, &mut b);
         self.apart(&a, &b)
+    }
+
+    /// What an operand that lends `&mut` lends, and the pointers that lead there: `&mut p`, or a
+    /// place holding an `&mut`, which is lent on. None past a handle, where others may write.
+    fn lends(&self, e: &Expr) -> Option<(FxSet<Spot>, FxSet<Spot>)> {
+        let (p, on) = match &e.kind {
+            ExprKind::Borrow(Mutability::Mut, p) => (&**p, false),
+            _ if e.is_place() && matches!(self.types[e.id], Ty::Borrow(Mutability::Mut, ..)) => {
+                (e, true)
+            }
+            _ => return None,
+        };
+        let x = self.known(root(p)?)?;
+        let way = self.way(p);
+        if way.shares {
+            return None;
+        }
+        let spot = |(behind, path): (bool, u32)| match behind {
+            true => Spot::Behind(x, path),
+            false => Spot::Local(x, path),
+        };
+        let mut leads: FxSet<Spot> = way.loaded.iter().copied().map(spot).collect();
+        let place = spot((way.behind, way.path));
+        let lent = match on {
+            true => {
+                leads.insert(place);
+                Spot::Behind(x, WHOLE)
+            }
+            false => place,
+        };
+        Some((FxSet::from_iter([lent]), leads))
+    }
+
+    /// `f(b, g(b))` with `b` an `&mut`: a call lends `b` once its operands are values, so an
+    /// operand that writes what an earlier one lends is bound ahead, `{ let __oN = g(b); f(b,
+    /// __oN) }`, and with it each written earlier that it could change in turn. The operand that
+    /// lends yields the same address after it, unless it writes a pointer that leads there.
+    fn inner_first(&mut self, e: &mut Expr) {
+        let (ExprKind::Call { args, .. } | ExprKind::Perform { args, .. }) = &e.kind else {
+            return;
+        };
+        let lent: Vec<_> = args.iter().map(|a| self.lends(a)).collect();
+        let Some(first) = lent.iter().position(Option::is_some) else {
+            return;
+        };
+        let mut ahead: Vec<(usize, Does)> = Vec::new();
+        for k in (0..args.len()).rev() {
+            let mut d = Does::default();
+            self.does(Child::Expr(&args[k]), None, &mut d);
+            if let Some((_, leads)) = &lent[k] {
+                let moves =
+                    |(_, a): &(usize, Does)| self.overlap(&self.reached(&a.writes, true), leads);
+                if ahead.iter().any(moves) {
+                    return;
+                }
+                continue;
+            }
+            let writes = self.reached(&d.writes, true);
+            let inner = k > first
+                && (lent[..k].iter().flatten()).any(|(lent, _)| self.overlap(&writes, lent));
+            if inner || ahead.iter().any(|(_, a)| self.apart(a, &d)) {
+                // A borrow of what is written is refused where it stands.
+                if matches!(self.types[args[k].id], Ty::Borrow(..) | Ty::Fn(_)) {
+                    return;
+                }
+                ahead.push((k, d));
+            }
+        }
+        if ahead.is_empty() {
+            return;
+        }
+        let (ExprKind::Call { args, .. } | ExprKind::Perform { args, .. }) = &mut e.kind else {
+            unreachable!("a call");
+        };
+        let binds = (ahead.iter().rev()).map(|&(k, _)| self.bind(&mut args[k]));
+        let binds = binds.collect();
+        self.after(binds, e);
     }
 
     /// `place op= x` reads the place after `x`, and `*g = x` on a `Gen` checks `g` after it.

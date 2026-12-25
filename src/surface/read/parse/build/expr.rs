@@ -4,6 +4,45 @@
 use super::*;
 use crate::surface::read::fmt_spec;
 
+/// The operands of condition `n` when it is an `&&` chain with a `let` among them.
+fn let_chain(n: &Node) -> Option<Vec<&Node>> {
+    let and = |n: &Node| {
+        n.kind == SyntaxKind::ExprBinary
+            && n.tokens()
+                .next()
+                .is_some_and(|t| t.kind == TokenKind::Sym(Sym::AndAnd))
+    };
+    let (mut tests, mut left) = (Vec::new(), n);
+    while and(left) {
+        let mut sides = left.child_nodes();
+        left = sides.next()?;
+        tests.extend(sides);
+    }
+    tests.push(left);
+    tests.reverse();
+    (tests.len() > 1 && tests.iter().any(|t| t.kind == SyntaxKind::LetCond)).then_some(tests)
+}
+
+/// Whether `e` only makes a literal's or a name's value, or leaves with one.
+fn runs_nothing(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Unit
+        | ExprKind::Bool(_)
+        | ExprKind::Int(..)
+        | ExprKind::Byte(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
+        | ExprKind::ByteStr(_)
+        | ExprKind::Name(_)
+        | ExprKind::Path(_)
+        | ExprKind::Continue(_) => true,
+        ExprKind::Unary(UnOp::Neg, k) => matches!(k.kind, ExprKind::Int(..) | ExprKind::Float(..)),
+        ExprKind::Return(v) | ExprKind::Break(_, v) => v.as_deref().is_none_or(runs_nothing),
+        ExprKind::Block(b) => b.stmts.is_empty() && b.tail.as_deref().is_none_or(runs_nothing),
+        _ => false,
+    }
+}
+
 impl<'s> Builder<'s> {
     /// The block child of `n`, which the parser always makes for these constructs: an empty
     /// one, with the block's spans, for a body a declarations parse kept as tokens
@@ -147,7 +186,13 @@ impl<'s> Builder<'s> {
         for c in &n.children {
             match c {
                 Child::Node(e) => {
-                    let e = Some(Box::new(self.expr(e)));
+                    let mut e = self.expr(e);
+                    if !matches!(e.kind, ExprKind::Int(_, None)) {
+                        let span = e.span;
+                        let kind = ExprKind::AsIndex(Box::new(e));
+                        e = Expr { kind, span };
+                    }
+                    let e = Some(Box::new(e));
                     if range {
                         hi = e;
                     } else {
@@ -529,40 +574,9 @@ impl<'s> Builder<'s> {
                 let cond = nodes.next().unwrap();
                 let then = self.block(nodes.next().unwrap());
                 let els = nodes.next().map(|e| self.expr(e));
-                match cond.kind {
-                    SyntaxKind::LetCond => {
-                        let (borrow, scrutinee, pattern) = self.let_cond(cond);
-                        let els = els.unwrap_or(Expr {
-                            kind: ExprKind::Unit,
-                            span,
-                        });
-                        ExprKind::Match {
-                            borrow,
-                            scrutinee,
-                            arms: Self::let_arms(pattern, then, els),
-                            form: MatchForm::IfLet,
-                        }
-                    }
-                    _ => {
-                        let mut cond = self.expr(cond);
-                        let lets = super::chain::hoist(&mut cond);
-                        let kind = ExprKind::If {
-                            cond: Box::new(cond),
-                            then,
-                            els: els.map(Box::new),
-                        };
-                        if lets.is_empty() {
-                            kind
-                        } else {
-                            // `if { lets; c } …` is `{ lets; if c … }` (chain.rs `hoist`).
-                            ExprKind::Block(Block {
-                                stmts: lets,
-                                tail: Some(Box::new(Expr { kind, span })),
-                                span,
-                                end: super::chain::span_end(span),
-                            })
-                        }
-                    }
+                match let_chain(cond) {
+                    Some(tests) => self.tests(&tests, then, els, span),
+                    None => self.test(cond, then, els, span),
                 }
             }
             SyntaxKind::ExprMatch => {
@@ -594,13 +608,27 @@ impl<'s> Builder<'s> {
                     .find(|c| c.kind != SyntaxKind::Block)
                     .unwrap();
                 let body = self.block_in(n);
+                let done = Expr {
+                    kind: ExprKind::Break(None, None),
+                    span,
+                };
+                if let Some(tests) = let_chain(cond) {
+                    let end = body.end;
+                    let kind = self.tests(&tests, body, Some(done), span);
+                    let body = Block {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(Expr { kind, span })),
+                        span,
+                        end,
+                    };
+                    return Expr {
+                        kind: ExprKind::Loop { label, body },
+                        span,
+                    };
+                }
                 match cond.kind {
                     SyntaxKind::LetCond => {
                         let (borrow, scrutinee, pattern) = self.let_cond(cond);
-                        let done = Expr {
-                            kind: ExprKind::Break(None, None),
-                            span,
-                        };
                         ExprKind::WhileLet {
                             label,
                             borrow,
@@ -1015,6 +1043,102 @@ impl<'s> Builder<'s> {
             guard,
             body,
             span: n.span(self.file),
+        }
+    }
+
+    /// `if cond { then } else { els }`, `cond` one test: a `let` or an expression.
+    fn test(&self, cond: &Node, then: Block, els: Option<Expr>, span: Span) -> ExprKind {
+        if cond.kind == SyntaxKind::LetCond {
+            let (borrow, scrutinee, pattern) = self.let_cond(cond);
+            let els = els.unwrap_or(Expr {
+                kind: ExprKind::Unit,
+                span,
+            });
+            return ExprKind::Match {
+                borrow,
+                scrutinee,
+                arms: Self::let_arms(pattern, then, els),
+                form: MatchForm::IfLet,
+            };
+        }
+        let mut cond = self.expr(cond);
+        let lets = super::chain::hoist(&mut cond);
+        let kind = ExprKind::If {
+            cond: Box::new(cond),
+            then,
+            els: els.map(Box::new),
+        };
+        if lets.is_empty() {
+            return kind;
+        }
+        // `if { lets; c } …` is `{ lets; if c … }` (chain.rs `hoist`).
+        ExprKind::Block(Block {
+            stmts: lets,
+            tail: Some(Box::new(Expr { kind, span })),
+            span,
+            end: super::chain::span_end(span),
+        })
+    }
+
+    /// `if t₀ && t₁ && … { then } else { els }`, some `tᵢ` a `let`: `if t₀ { if t₁ { … { then } } }`.
+    /// An `else` that runs nothing is written at each test, `else { els }`; any other once, behind
+    /// a loop of one round that `then` leaves: `'l: loop { if t₀ { … { break 'l { then } } } break
+    /// 'l { els } }`.
+    fn tests(&self, tests: &[&Node], then: Block, els: Option<Expr>, span: Span) -> ExprKind {
+        let nest = |mut then: Block, els: Option<&Expr>| {
+            let end = then.end;
+            for (i, t) in tests.iter().enumerate().rev() {
+                let at = match i {
+                    0 => span,
+                    _ => Span {
+                        hi: then.span.hi,
+                        ..t.span(self.file)
+                    },
+                };
+                let kind = self.test(t, then, els.cloned(), at);
+                then = Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(Expr { kind, span: at })),
+                    span: at,
+                    end,
+                };
+            }
+            *then.tail.expect("a condition has a test")
+        };
+        let els = match els {
+            Some(e) if !runs_nothing(&e) => e,
+            els => return nest(then, els.as_ref()).kind,
+        };
+        let n = self.cmp_temps.get();
+        self.cmp_temps.set(n + 1);
+        let label = Ident {
+            name: format!("{ELSE}{n}"),
+            span,
+        };
+        let leave = |v: Expr| Expr {
+            span: v.span,
+            kind: ExprKind::Break(Some(label.clone()), Some(Box::new(v))),
+        };
+        let (at, end) = (then.span, then.end);
+        let then = Expr {
+            kind: ExprKind::Block(then),
+            span: at,
+        };
+        let then = Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(leave(then))),
+            span: at,
+            end,
+        };
+        let body = Block {
+            stmts: vec![Stmt::Expr(nest(then, None))],
+            tail: Some(Box::new(leave(els))),
+            span,
+            end,
+        };
+        ExprKind::Loop {
+            label: Some(label),
+            body,
         }
     }
 

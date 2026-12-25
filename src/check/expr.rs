@@ -187,11 +187,12 @@ impl<'p> Checker<'p> {
             None => v.ty,
             Some(prev) => join_ty(&prev, &v.ty).unwrap_or_else(|| {
                 self.answer_meets(&prev, &v.ty, span);
-                self.err(
-                    Rule::Type,
-                    span,
-                    format!("{what} have types `{prev}` and `{}`", v.ty),
-                );
+                let drop = match prev == Ty::Unit || v.ty == Ty::Unit {
+                    true => ": end the block of the one with a value in `;` to drop it",
+                    false => "",
+                };
+                let msg = format!("{what} have types `{prev}` and `{}`{drop}", v.ty);
+                self.err(Rule::Type, span, msg);
                 prev
             }),
         });
@@ -1923,7 +1924,7 @@ impl<'p> Checker<'p> {
                 if !lit {
                     ctx.loops.pop();
                 }
-                if !bounded {
+                if !bounded && walk::comes_round(label, b) {
                     eff.may_diverge(fixed());
                 }
                 let mut value = ValueJoin::new(eff);
@@ -2429,7 +2430,8 @@ impl<'p> Checker<'p> {
                 }
                 // A store over all a local holds a borrow in uses none it held: an ended one is
                 // replaced, not read (R-Loan clause 28).
-                if let Some(id) = self.sole_slot_holder(ctx, place)
+                if let Some(id) = (self.sole_slot_holder(ctx, place))
+                    .or_else(|| self.slot_pointed_at(ctx, flow, place))
                     && flow
                         .origins(id)
                         .iter()
@@ -2908,6 +2910,31 @@ impl<'p> Checker<'p> {
             return None;
         }
         (self.sole_slot(l.ty(), fields.into_iter().rev())).then_some(id)
+    }
+
+    /// The local a store into field `place`, through `&mut`s, replaces all it holds of: the one
+    /// storage `place` lies in, at a known path beside which no field holds a borrow (`r.m`,
+    /// `r = &mut h`).
+    fn slot_pointed_at(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> Option<usize> {
+        if !matches!(place.kind, ExprKind::Field(..)) {
+            return None;
+        }
+        let lp = self.loan_place(ctx, flow, place)?;
+        let mut base = lp.base.iter();
+        let (&id, None) = (base.next()?, base.next()) else {
+            return None;
+        };
+        let l = &ctx.locals[id];
+        if !lp.may.is_empty() || l.captured || !matches!(l.kind, LocalKind::Var(_)) {
+            return None;
+        }
+        let fields: Option<Vec<&str>> = (lp.path.iter())
+            .map(|s| match s {
+                Step::Field(f) => Some(&**f),
+                _ => None,
+            })
+            .collect();
+        (self.sole_slot(l.ty(), fields?.into_iter())).then_some(id)
     }
 
     /// Whether every field of a `ty` beside the path `fields` holds no borrow and needs no
@@ -4669,8 +4696,9 @@ impl<'p> Checker<'p> {
     }
 }
 
-/// What `check_loop` iterates: a `loop`, which may diverge, or a bounded loop, which may run no
-/// iteration and does not diverge: a field loop, a reflected literal's field expression, or a
+/// What `check_loop` iterates: a `loop`, which diverges where it may come round
+/// (`walk::comes_round`), or a bounded loop, which may run no iteration and does not diverge: a
+/// field loop, a reflected literal's field expression, or a
 /// counted `for` with its binder.
 pub(super) enum LoopShape<'a> {
     Loop,

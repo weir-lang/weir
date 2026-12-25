@@ -1,0 +1,84 @@
+// surface-only A-inner-call-first ✅ `f(b, g(b))` with `b` an `&mut`: an operand that writes what an earlier one lends `&mut` runs before the loan is taken, for a receiver, its field, an argument and a perform; what is written before it keeps the value it had, and runs first (surface.md §5 "Order")
+//~ OUTCOME value 1020
+use std::buf::{Buf};
+
+struct Cx {
+    n: Int,
+    rows: Buf<Int>,
+}
+
+effect Tell {
+    fn tell(cx: &mut Cx, x: Int) -> Int;
+}
+
+handler Adds for Tell {
+    fn tell(cx, x) {
+        cx.n +%= x;
+        cx.n
+    }
+}
+
+fn next(cx: &mut Cx) -> Int {
+    cx.n +%= 1;
+    cx.n
+}
+
+fn list(cx: &mut Cx) -> Buf<Int> with Alloc {
+    Buf::from_slice(&[next(cx)])
+}
+
+fn add(cx: &mut Cx, a: Int, b: Int, c: Int) -> Int with Alloc {
+    cx.rows.extend_from_slice(&[a, b, c]);
+    a +% b
+}
+
+fn all(cx: &mut Cx, a: Buf<Int>, b: Buf<Int>) with Alloc {
+    cx.rows.extend_from_slice(&a);
+    cx.rows.extend_from_slice(&b)
+}
+
+impl Cx {
+    fn fresh(&mut self) -> Int {
+        self.n +%= 1;
+        self.n
+    }
+
+    fn keep(&mut self, x: Int) with Alloc {
+        self.rows.push(x)
+    }
+
+    fn twice(&mut self) with Alloc {
+        self.keep(self.fresh());
+        self.rows.push(self.fresh())
+    }
+}
+
+// `cx.n` is read before `next` writes it, and the inner `add` ends before the outer starts.
+fn nested(cx: &mut Cx) -> Int with Alloc {
+    let a = add(cx, cx.n, next(cx), next(cx));
+    add(cx, a, add(cx, 7, 8, 9), 0)
+}
+
+// A closure a bound types is lent `&mut` to its call.
+fn twice<F: Fn(Int) -> Int>(f: F, x: Int) -> Int with F::E {
+    f(f(x))
+}
+
+fn main() -> Int with Alloc {
+    let cx = Cx { n: 0, rows: Buf::new() };
+    cx.twice();
+    let last = nested(&mut cx);
+    all(&mut cx, list(&mut cx), list(&mut cx));
+    // A local's own method, on the local.
+    let more: Buf<Int> = Buf::from_slice(&[4]);
+    more.push(more.pop() ?? 0);
+    let told = {
+        with Adds;
+        tell(&mut cx, next(&mut cx))
+    };
+    let want = [1, 2, 2, 3, 4, 7, 8, 9, 5, 15, 0, 5, 6];
+    let same = &cx.rows[..] == &want[..] && &more[..] == &[4][..] && last == 20 && told == 14;
+    let n = 0;
+    let doubled = twice(|x| { n +%= 1; x *% 2 +% n }, 4);
+    if same { 1000 +% doubled } else { told }
+}

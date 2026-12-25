@@ -133,6 +133,8 @@ impl BodyLowerer<'_> {
             label: None,
             break_ty: ITy::Unit,
             broken: false,
+            shared_else: false,
+            named: None,
         });
         let (block, body_ty) = self.lower_block_in_current_scope(body, Some(&ITy::Unit));
         self.infer.unify(&ITy::Unit, &body_ty);

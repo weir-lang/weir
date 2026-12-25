@@ -1206,7 +1206,6 @@ fn main() -> usize with Alloc, Panic {
     assert_eq!(code, 1, "{err}");
     let errors: Vec<&str> = err.lines().filter(|l| l.contains(": error[")).collect();
     for want in [
-        "callee_call.weir:3:54: error[R-Loan]: `f` holds the exclusive loan `&mut f`, ended by `&mut f`",
         "callee_call.weir:4:115: error[R-Escape]: `g` depends on `v`, which has been moved or destroyed",
         "ended by the call of `g`, which writes through `g`:",
     ] {
@@ -6574,6 +6573,20 @@ body      pub fn fill<r: region>(a: &mut Arena[r]) -> Int
     assert_eq!((code, out.as_str()), (6, want), "{err}");
 }
 
+/// An effect's own `canon` handler is no item of the text: a program and its copy differ in
+/// nothing, and a change of the effect is that declaration's and its handler's interface.
+#[test]
+fn interface_diff_of_a_canon_effect() {
+    let base =
+        "effect Mkr<S: destruct> { tail op mkr() -> S row { Alloc }; }\nfn main() -> Int { 1 }\n";
+    let (code, out, err) = interface_diff(base, base);
+    let same = "no item differs from base.w\n";
+    assert_eq!((code, out.as_str()), (0, same), "{err}");
+    let (_, out, err) = interface_diff(base, &base.replace("{ Alloc }", "{ Alloc, Free }"));
+    assert!(out.starts_with("signature handler canon Mkr"), "{out}{err}");
+    assert!(out.contains("\ndecl      effect Mkr\n"), "{out}{err}");
+}
+
 /// `--diff` reads the words of an item's text to find what a `pub` item reaches, each name
 /// plain: a struct named as a built-in type, which source text writes `r#Group`, reaches no
 /// private struct named `r`, and is shown under its own name.
@@ -7213,7 +7226,7 @@ fn interface_since_passes_what_no_dependent_sees() {
                 app: "use lib::lib::{zero};\nfn main() -> Int { zero() }\n",
                 dep: "",
                 against_v2: Dependent::Checks,
-                verdict: "compatibility of package `lib`: internal (3 items: blanket `canon<T: copy> lib::lib::Show<T>`, added `impl Show for T`, body `canon lib::lib::Show`): a patch release".to_string(),
+                verdict: "compatibility of package `lib`: internal (2 items: blanket `canon<T: copy> lib::lib::Show<T>`, added `impl Show for T`): a patch release".to_string(),
             },
         ),
         (
@@ -7316,7 +7329,7 @@ fn interface_since_names_what_a_dependent_const_runs() {
                 app: "use lib::lib::{K, call};\nconst N: usize = call(K { x: 1 });\nfn main() -> usize { let a: [usize; N] = [0, 0, 0]; a[0] }\n",
                 dep: "",
                 against_v2: Dependent::Fails,
-                verdict: "compatibility of package `lib`: internal (2 items: body `lib::lib::g`, body `canon lib::lib::Run`): a patch release; a dependent's `const` evaluating `canon lib::lib::Run<lib::lib::K>`, `lib::lib::call` runs its new body".to_string(),
+                verdict: "compatibility of package `lib`: internal (1 item: body `lib::lib::g`): a patch release; a dependent's `const` evaluating `canon lib::lib::Run<lib::lib::K>`, `lib::lib::call` runs its new body".to_string(),
             },
         ),
         (
@@ -7338,7 +7351,7 @@ fn interface_since_names_what_a_dependent_const_runs() {
                 app: "use lib::lib::{K, Run};\nconst N: usize = K { x: 1 }.run();\nfn main() -> usize { let a: [usize; N] = [0, 0, 0]; a[0] }\n",
                 dep: "",
                 against_v2: Dependent::Fails,
-                verdict: "compatibility of package `lib`: internal (2 items: body `canon lib::lib::Run`, body `lib::lib::g`): a patch release; a dependent's `const` evaluating `canon lib::lib::Run<lib::lib::K>` runs its new body".to_string(),
+                verdict: "compatibility of package `lib`: internal (1 item: body `lib::lib::g`): a patch release; a dependent's `const` evaluating `canon lib::lib::Run<lib::lib::K>` runs its new body".to_string(),
             },
         ),
         (
@@ -7382,7 +7395,7 @@ fn interface_since_names_what_a_dependent_const_runs() {
                 app: "use lib::lib::{Shape, Tri};\nconst N: usize = Tri::SIDES;\nfn main() -> usize { let a: [usize; N] = [0, 0, 0]; a[0] }\n",
                 dep: "",
                 against_v2: Dependent::Fails,
-                verdict: "compatibility of package `lib`: internal (2 items: body `lib::lib::hidden`, body `canon lib::lib::Shape`): a patch release; a dependent's `const` evaluating `canon lib::lib::Shape<lib::lib::Tri>` runs its new body".to_string(),
+                verdict: "compatibility of package `lib`: internal (1 item: body `lib::lib::hidden`): a patch release; a dependent's `const` evaluating `canon lib::lib::Shape<lib::lib::Tri>` runs its new body".to_string(),
             },
         ),
     ];

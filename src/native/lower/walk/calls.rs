@@ -202,11 +202,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             given.args.push((op, aty, arid));
         }
         self.take_operands();
-        for (a, (_, _, region)) in args.iter().zip(&mut given.args) {
+        for (a, (_, ty, region)) in args.iter().zip(&mut given.args) {
             if region.is_none() {
-                *region = owner_var(a)
-                    .and_then(|v| self.lookup_var(v))
-                    .and_then(|vb| vb.region_id.clone());
+                *region = match owner_var(a) {
+                    Some(v) => self.lookup_var(v).and_then(|vb| vb.region_id.clone()),
+                    None => self.self_owner_region(a, ty),
+                };
             }
         }
         self.call_fn(fdecl, &inst_targs, given, frame, span)

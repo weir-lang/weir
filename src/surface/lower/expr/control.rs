@@ -87,6 +87,20 @@ impl BodyLowerer<'_> {
             Some(exp) if !matches!(exp, ITy::Unit | ITy::Never) => exp.clone(),
             _ => self.infer.fresh_var(span, false),
         };
+        // Neither an `Option` nor a `Result`, nor a type inference may still make one.
+        let other = match self.infer.shallow_resolve(&scrut_ty) {
+            ITy::Var(_) | ITy::Error | ITy::Never => false,
+            ITy::Named(n, ..) => n != "Result",
+            _ => true,
+        };
+        if other {
+            let msg = format!(
+                "`?` takes an `Option` or a `Result`, and this is `{}`",
+                self.infer.zonk_lossy(&scrut_ty)
+            );
+            self.err(SRule::Type, inner.span, msg);
+            return self.error_node(span);
+        }
         let err_ty = self.infer.fresh_var(span, true);
         let res_ty = ITy::result(ok_ty.clone(), err_ty.clone());
         self.infer.unify(&res_ty, &scrut_ty);
@@ -510,6 +524,9 @@ impl BodyLowerer<'_> {
                         "on a `Result`, write `r.ok() ?? d`, or `r.unwrap_or(d)`"
                     }
                     _ if buf_get(&scrut) => BUF_GET,
+                    ITy::Bool if !grouped && matches!(lhs.kind, ast::ExprKind::Binary(..)) => {
+                        "`??` binds looser than a comparison and `&&`, so parenthesise the default, `a == (b ?? d)`"
+                    }
                     _ => "`match` on the value instead",
                 };
                 let msg = format!("`??` takes an `Option` on its left, and this is {shown}: {fix}");
@@ -528,7 +545,7 @@ impl BodyLowerer<'_> {
             let of = self.infer.literal_default(&payload);
             let shown = self.infer.zonk_lossy(of.as_ref().unwrap_or(&payload));
             let msg = format!(
-                "`a ?? d` is `a`'s payload or `d`, so `d` has type `{shown}`, and this is an `Option<{shown}>`: the first of two `Option`s that holds a value is `a.or(b)`, both evaluated"
+                "`a ?? d` is `a`'s payload or `d`, so `d` has type `{shown}`, and this is an `Option<{shown}>`: the first of two `Option`s that holds a value is `a.or(b)`, both evaluated, or `a.or_else(|| b)`"
             );
             let at = |lo: u32| Span { lo, hi: lo, ..span };
             let mut edits = vec![(op, ".or(".to_string()), (at(span.hi), ")".to_string())];
@@ -681,27 +698,51 @@ impl BodyLowerer<'_> {
     /// Enters a loop whose `break` value is a `break_ty`, declaring its label, when it has one,
     /// in the navigation index.
     fn enter_loop(&mut self, label: Option<&ast::Ident>, break_ty: ITy) {
+        let shared_else = label.is_some_and(|l| l.name.starts_with(ast::ELSE));
         let label = label.map(|l| {
             let at = label_name(l.span);
-            self.env.nav.record_decl(Target::Label(at), at);
+            if !shared_else {
+                self.env.nav.record_decl(Target::Label(at), at);
+            }
             (l.name.clone(), at)
         });
         self.loops.push(LoopInfo {
             label,
             break_ty,
             broken: false,
+            shared_else,
+            named: None,
         });
+    }
+
+    /// The Core W label of a `break` or `continue` whose written label is `label`. One with none
+    /// inside a shared `else`'s round names the loop it leaves, which is around that round.
+    pub(super) fn exit_label(&mut self, label: Option<&ast::Ident>) -> Option<String> {
+        if let Some(l) = label {
+            return Some(l.name.clone());
+        }
+        if !self.loops.last()?.shared_else {
+            return None;
+        }
+        let at = self.loops.iter().rposition(|li| !li.shared_else)?;
+        let li = &mut self.loops[at];
+        if li.label.is_none() && li.named.is_none() {
+            li.named = Some(format!("__loop{at}"));
+        }
+        li.core_label()
     }
 
     /// The loop a `break` or `continue` leaves: the one `label` names, recorded as a use of its
     /// label, else the innermost.
     pub(super) fn exited_loop(&mut self, label: Option<&ast::Ident>) -> Option<&mut LoopInfo> {
         let Some(l) = label else {
-            return self.loops.last_mut();
+            return self.loops.iter_mut().rev().find(|li| !li.shared_else);
         };
         let named = |li: &&mut LoopInfo| li.label.as_ref().is_some_and(|(n, _)| *n == l.name);
         let li = self.loops.iter_mut().rev().find(named)?;
-        if let Some((_, at)) = &li.label {
+        if let Some((_, at)) = &li.label
+            && !li.shared_else
+        {
             self.env
                 .nav
                 .record_use(label_name(l.span), Target::Label(*at));
@@ -722,17 +763,14 @@ impl BodyLowerer<'_> {
         };
         self.enter_loop(label, break_ty.clone());
         let (b, _) = self.lower_block(body, None);
-        let broken = self.loops.pop().is_some_and(|l| l.broken);
+        let li = self.loops.pop().expect("entered above");
+        let (core, broken) = (li.core_label(), li.broken);
         let out_ty = match self.infer.shallow_resolve(&break_ty) {
             // Nothing leaves it; a `break`'s type may still be unsolved, as a literal's is.
             ITy::Var(_) if !broken => ITy::Never,
             resolved => resolved.clone(),
         };
-        self.typed(
-            ExprKind::Loop(label.as_ref().map(|l| l.name.clone()), b),
-            span,
-            out_ty,
-        )
+        self.typed(ExprKind::Loop(core, b), span, out_ty)
     }
 
     /// `while c { b }`: `loop { if c { b } else { break } }`.
@@ -750,7 +788,7 @@ impl BodyLowerer<'_> {
         self.infer.unify(&ITy::Bool, &cond_ty);
         let (then_b, then_ty) = self.lower_block(body, Some(&ITy::Unit));
         self.infer.unify(&ITy::Unit, &then_ty);
-        self.loops.pop();
+        let core = self.loops.pop().and_then(|li| li.core_label());
 
         let brk_expr = self.mk(ExprKind::Break(None, None), span, ITy::Never);
         let else_b = self.mk_block(Vec::new(), Some(Box::new(brk_expr)), span, span);
@@ -761,11 +799,7 @@ impl BodyLowerer<'_> {
         );
         let loop_b = self.mk_block(Vec::new(), Some(Box::new(if_expr)), span, span);
         self.unify_expected(expected, &ITy::Unit);
-        self.typed(
-            ExprKind::Loop(label.as_ref().map(|l| l.name.clone()), loop_b),
-            span,
-            ITy::Unit,
-        )
+        self.typed(ExprKind::Loop(core, loop_b), span, ITy::Unit)
     }
 
     /// `while let p = e { b }`: `loop { match e { p => { b }, _ => break } }`, `arms` those two;
@@ -784,15 +818,11 @@ impl BodyLowerer<'_> {
         let form = ast::MatchForm::IfLet;
         let (step, _) = self.lower_match(borrow, scrutinee, arms, form, span, Some(&ITy::Unit));
         let pre = self.pop_stmt();
-        self.loops.pop();
+        let core = self.loops.pop().and_then(|li| li.core_label());
 
         let loop_b = self.mk_block(pre, Some(Box::new(step)), span, span);
         self.unify_expected(expected, &ITy::Unit);
-        self.typed(
-            ExprKind::Loop(label.as_ref().map(|l| l.name.clone()), loop_b),
-            span,
-            ITy::Unit,
-        )
+        self.typed(ExprKind::Loop(core, loop_b), span, ITy::Unit)
     }
 
     /// The value of a `return` or `break`, checked against `target`, its function's result or
@@ -915,10 +945,10 @@ impl BodyLowerer<'_> {
         stmts.append(&mut user_block.stmts);
         let body_block = self.mk_block(stmts, user_block.tail, body.span, body.end);
         self.pop_scope();
-        self.loops.pop();
+        let core = self.loops.pop().and_then(|li| li.core_label());
         let (var, var_span) = counter;
         let for_kind = ExprKind::For {
-            label: label.map(|l| l.name.clone()),
+            label: core,
             var,
             var_span,
             lo: Box::new(lo_expr),

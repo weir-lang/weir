@@ -395,6 +395,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-handler-once-answer-region-escape** ❌ R-Escape
 
+**A-handler-owner-field-lent** ✅ a clause, a closure in one and `finally` hand a function `&self.r`, an arena or pool the handler's state holds or borrows: the callee allocates in the instance's region
+
 **A-handler-raise-answer-region-arg** ✅ R-Home
 
 **R-handler-raise-answer-region-escape** ❌ R-Escape
@@ -1142,6 +1144,10 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 **A-glue-recursive-through-buf** ✅ R-NoAmbient clause 2: destroying a `Tree` whose children are a `Buf<Tree>` performs no `diverge`, as destroying a recursive enum through `Box` never did (decision 871)
 
 **R-guard-reads-ended-state** ❌ R-Bound: an `on_abort` guard outside a `with` reads a borrow of its state, which an abort crossing the `with` ended first
+
+**R-loop-comes-round** ❌ R-Residual: a `loop` may come round, and performs `diverge`, where a branch of its body's last expression goes on to the end, and where a `continue` is of it, by its label from a loop inside too (R-NoAmbient clause 4)
+
+**A-loop-one-round** ✅ a `loop` whose body ends in a way out in each branch, with no `continue` of it, runs once and performs no `diverge`: code within `realtime` holds one, with a `continue` of a counted `for` around it (R-NoAmbient clause 4)
 
 **R-root-test-effect** ❌ W-Root: a `#[test]` asks for a capability the root does not supply, as `main` may not (decision 1050)
 
@@ -6933,6 +6939,8 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-loan-store-over-ended** ✅ R-Loan clause 28: `t.m = &mut z` over a borrow of `z` its own take ended, in a loop and written twice, and over one a write ended: a store that replaces a borrow at exactly its place does not use it. Nor does a loop's own store through an `&mut` that points to one holder
 
+**A-loan-store-over-ended-pointed** ✅ R-Loan clause 28: `r.m = &mut r.n` written twice through `r = &mut h`: the second store replaces the first borrow, which its own take ended. So through a pointer to a field and a pointer in a struct
+
 **R-loan-store-through-landing** ❌ R-Loan clause 28: a loop's store through an `&mut` replaces its last pass's borrow only where it lands in one holder. Here `pr` points to one of two. `q` points at `t` alone, so the loop is accepted and only the write to what `u.m` lent is refused
 
 **A-loop-reinit-borrow** ✅ R-Escape
@@ -11372,6 +11380,8 @@ Borrows handed together whose place paths are apart meet only through what they 
 **R-loan-result-through-a-pointer** ❌ R-Loan clause 30: `q = getw(&mut r)` holds a loan of the local `r`, and points some unknown steps below what `r` does, so `q.a` is not `r.a`: it meets `r.w`
 
 **A-loan-result-two-fields** ✅ R-Loan clause 30: `two(&mut r.v, &mut r.w)`, `r` a call's `&mut` result: two fields of what one borrow points to
+
+**R-loan-store-over-ended-elsewhere** ❌ R-Loan clause 28: `r` may point at `h` or `k`, so a store through it replaces neither's borrow for certain: `h.m` may still be the borrow of `h.n` the write ended
 
 #### S.4 Two-way exclusivity (R-Loan clause 14; decisions 7180-7196, 7200)
 

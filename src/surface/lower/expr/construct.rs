@@ -9,7 +9,7 @@ use super::resolve::{ALLOC, missing_cap};
 use super::{BodyLowerer, Local, PlaceUse, const_path, region_core_name};
 use crate::prelude::HEAP;
 use crate::surface::SRule;
-use crate::surface::lower::caps::{CapEffect, CapEntry, CapScope};
+use crate::surface::lower::caps::{CapEffect, CapEntry, CapFrom, CapScope};
 use crate::surface::lower::closure::{self, Capture, Closure, Mode, NOTE};
 use crate::surface::lower::env::rows::{RowImpl, norm};
 use crate::surface::lower::env::{Env, Made, TraitImplInfo, first_index, subst_for};
@@ -1527,10 +1527,7 @@ impl BodyLowerer<'_> {
         }
 
         // The enclosing locals, innermost binding of each name, and what the body sees instead.
-        let mut visible: HashMap<String, Local> = HashMap::new();
-        for scope in &self.locals {
-            visible.extend(scope.iter().map(|(n, l)| (n.clone(), l.clone())));
-        }
+        let visible = self.visible();
         let errors = self.errors.len();
         let caps = std::mem::replace(&mut self.caps, CapScope::new());
         // A closure trait with an associated row: the body may perform the effects in scope,
@@ -1555,6 +1552,12 @@ impl BodyLowerer<'_> {
         let state_hidden = std::mem::replace(&mut self.state_hidden, self.self_state);
         self.push_scope();
         let mut placeholders: HashMap<String, (String, String, ITy)> = HashMap::new();
+        // A closure around this one that its body calls is written again there, over the locals
+        // it sees, which a later binder may hide here.
+        super::named_closure::each_seen(&visible, &mut |name, l| {
+            let ph = format!("{}{}", closure::PLACEHOLDER, l.core);
+            placeholders.insert(ph, (name.to_string(), l.core.clone(), l.ty.clone()));
+        });
         for (name, l) in visible {
             let ph = format!("{}{}", closure::PLACEHOLDER, l.core);
             placeholders.insert(ph.clone(), (name.clone(), l.core.clone(), l.ty.clone()));
@@ -1978,6 +1981,7 @@ impl BodyLowerer<'_> {
                     region,
                     owner_local: None,
                     binder: None,
+                    from: CapFrom::Stands(c.instance()),
                 },
             );
             out.push((syn, effect));
@@ -2129,10 +2133,10 @@ impl BodyLowerer<'_> {
     }
 
     /// Ends each `S-Cap` reported since `from`, inside a closure-trait literal's body, with
-    /// why no capability reaches it.
+    /// why no capability reaches it; one that shows which does (`same_caps`) needs no more.
     pub(super) fn note_closure_errors(&mut self, from: usize) {
         for e in &mut self.errors[from..] {
-            if e.rule == SRule::Cap && !e.msg.ends_with(NOTE) {
+            if e.rule == SRule::Cap && e.notes.is_empty() && !e.msg.ends_with(NOTE) {
                 e.msg.push_str("; ");
                 e.msg.push_str(NOTE);
             }

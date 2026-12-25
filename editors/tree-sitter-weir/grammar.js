@@ -158,6 +158,8 @@ module.exports = grammar({
     [$.fact, $._expression],
     // In the last lockstep clause, the block after `..` can also start a range end.
     [$._blocklike_expression, $.for_expression],
+    // `ensures a, b,`: another fact follows the comma, or the clause ends in it.
+    [$.ensures_clause],
     // `ensures V(…) =>`: a guard's pattern, or a call in a fact term until `=>` (parse.rs
     // `at_guard` looks past the `)`).
     [$._struct_name, $.struct_pattern],
@@ -626,7 +628,7 @@ module.exports = grammar({
     // `ensures result <= n`: facts of the result (R-EnsureFact), `result` a plain identifier;
     // `Some((i, j)) => i < j && j < n`: facts of the payload of a result of variant `Some`;
     // `Found { at } => at < n`, of one whose field is named.
-    ensures_clause: $ => seq('ensures', sep1($.fact_chain, ',')),
+    ensures_clause: $ => seq('ensures', sepTrailing1($.fact_chain, ',')),
 
     fact_chain: $ => seq(optional($.fact_guard), sep1($.fact, '&&')),
 
@@ -1432,10 +1434,21 @@ module.exports = grammar({
       optional(seq('else', field('alternative', choice($.block, $.if_expression)))),
     )),
 
-    _condition: $ => choice($._expression, $.let_condition),
+    _condition: $ => choice($._expression, $.let_condition, $.let_chain),
 
-    // `if let p = s`, `while let p = s`.
-    let_condition: $ => seq('let', field('pattern', $._pattern), '=', field('value', $._expression)),
+    // `let p = s`: `s` ends before `&&` (parse.rs `in_let`).
+    let_condition: $ => seq(
+      'let',
+      field('pattern', $._pattern),
+      '=',
+      field('value', prec.left(PREC.and, $._expression)),
+    ),
+
+    // `if a && let p = s && b`: an `&&` chain with a `let` among its operands.
+    let_chain: $ => prec.left(PREC.and, choice(
+      seq(choice($.let_chain, $.let_condition), '&&', choice($.let_condition, $._expression)),
+      seq($._expression, '&&', $.let_condition),
+    )),
 
     match_expression: $ => seq(
       'match',

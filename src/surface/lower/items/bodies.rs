@@ -91,6 +91,7 @@ impl ClauseSetup {
             region: None,
             owner_local: None,
             binder: Some(name.span),
+            from: CapFrom::Given,
         }
     }
 

@@ -155,7 +155,7 @@ fn an_error_names_the_form_to_write() {
         (
             "reject/S-type-closure-calls-callback",
             &[
-                "holds no `fn` value such as `g`, a closure or a callback of the code around it",
+                "holds no `fn` value such as `g`, a callback of the code around it",
                 "from a `for` loop",
             ],
         ),

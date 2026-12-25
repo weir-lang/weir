@@ -17,7 +17,7 @@ use std::sync::Arc;
 use super::super::nav::{Nav, Target};
 use super::super::{ExprTypes, PRELUDE_TYPE_MODULES, SRule, SourceFile, SurfaceError, read::ast};
 use super::Output;
-use super::caps::{CapEffect, CapEntry};
+use super::caps::{CapEffect, CapEntry, CapFrom};
 use super::env::rows::{RowImpl, norm};
 use super::env::{
     Env, FnSig, GeneratedItem, HandlerAnswer, HandlerSig, Head, InherentConst, InherentMethod,

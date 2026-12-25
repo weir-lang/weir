@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// The error at a `let` that is no operand of a condition's `&&`, or at what stands beside one.
+const LET_OPERAND: &str = "a `let` stands in the condition of an `if` or a `while`, joined with `&&` alone, as its names are bound only where every test holds";
+
 impl<'s> Parser<'s> {
     pub(super) fn block(&mut self) -> PResult<()> {
         let depth = self.depth;
@@ -221,7 +224,10 @@ impl<'s> Parser<'s> {
     fn range_expr(&mut self) -> PResult<()> {
         let m = self.begin();
         self.coalesce_expr()?;
-        if !self.allow_range || !(self.is_sym(Sym::DotDot) || self.is_sym(Sym::DotDotEq)) {
+        if !self.allow_range
+            || self.saw_let
+            || !(self.is_sym(Sym::DotDot) || self.is_sym(Sym::DotDotEq))
+        {
             return Ok(());
         }
         self.bump();
@@ -235,7 +241,7 @@ impl<'s> Parser<'s> {
     fn coalesce_expr(&mut self) -> PResult<()> {
         let m = self.begin();
         self.or_expr()?;
-        if !self.is_sym(Sym::QuestionQuestion) {
+        if self.saw_let || !self.is_sym(Sym::QuestionQuestion) {
             return Ok(());
         }
         self.bump();
@@ -300,11 +306,42 @@ impl<'s> Parser<'s> {
     }
 
     fn or_expr(&mut self) -> PResult<()> {
-        self.bin_level(Self::and_expr, |p| usize::from(p.is_sym(Sym::OrOr)))
+        let m = self.begin();
+        self.and_expr()?;
+        // `let` goes with `&&` alone.
+        if self.saw_let || self.in_let || !self.is_sym(Sym::OrOr) {
+            return Ok(());
+        }
+        self.in_cond = false;
+        self.bin_rest(m, Self::and_expr, |p| usize::from(p.is_sym(Sym::OrOr)))
     }
 
     fn and_expr(&mut self) -> PResult<()> {
-        self.bin_level(Self::cmp_expr, |p| usize::from(p.is_sym(Sym::AndAnd)))
+        self.bin_level(Self::and_operand, |p| {
+            usize::from(p.is_sym(Sym::AndAnd) && !p.in_let)
+        })
+    }
+
+    /// An operand of `&&`: in a condition, `let pattern = scrutinee` too.
+    fn and_operand(&mut self) -> PResult<()> {
+        if !(self.in_cond && self.is_kw("let")) {
+            return self.cmp_expr();
+        }
+        self.sub(SyntaxKind::LetCond, |p| {
+            p.bump_kw();
+            p.pattern()?;
+            p.expect_sym(Sym::Assign)?;
+            if p.eat_sym(Sym::Amp) {
+                p.eat_kw("mut");
+                return p.with_struct_lit(false, |p| p.nested(Self::unary_expr));
+            }
+            p.with_struct_lit(false, |p| {
+                p.in_let = true;
+                p.expr()
+            })
+        })?;
+        self.saw_let = true;
+        Ok(())
     }
 
     /// `a < b`; a chain `lo <= i < hi` of one direction, left-nested `ExprBinary`s the build
@@ -414,6 +451,16 @@ impl<'s> Parser<'s> {
     ) -> PResult<()> {
         let m = self.begin();
         operand(self)?;
+        self.bin_rest(m, operand, op_len)
+    }
+
+    /// The rest of a `bin_level` whose first operand, from `m` on, is parsed.
+    fn bin_rest(
+        &mut self,
+        m: Mark,
+        operand: fn(&mut Self) -> PResult<()>,
+        op_len: fn(&Self) -> usize,
+    ) -> PResult<()> {
         let depth = self.depth;
         let r = (|| {
             loop {
@@ -742,6 +789,13 @@ impl<'s> Parser<'s> {
     }
 
     fn primary_expr(&mut self) -> PResult<()> {
+        // No identifier follows a name but a word that goes on with it.
+        if self.is_kw("let")
+            && self.peek_at(1).kind == TokenKind::Ident
+            && !matches!(self.word_at(1), "is" | "in" | "as" | "on_abort")
+        {
+            return self.err_here(LET_OPERAND);
+        }
         match &self.peek().kind {
             TokenKind::Int(..)
             | TokenKind::Char(_)
@@ -1245,21 +1299,23 @@ impl<'s> Parser<'s> {
         self.sub(SyntaxKind::ExprBlock, Self::body_block)
     }
 
-    /// The condition of an `if` or a `while`: an expression, or `let pattern = scrutinee`.
+    /// The condition of an `if` or a `while`: an expression, or an `&&` chain some operand of
+    /// which is a `let pattern = scrutinee` (`and_operand`).
     fn cond(&mut self) -> PResult<()> {
-        if !self.is_kw("let") {
-            return self.expr_no_struct();
-        }
-        self.sub(SyntaxKind::LetCond, |p| {
-            p.bump_kw();
-            p.pattern()?;
-            p.expect_sym(Sym::Assign)?;
-            p.scrutinee()
+        self.with_struct_lit(false, |p| {
+            p.in_cond = true;
+            p.expr()?;
+            if p.saw_let
+                && let TokenKind::Sym(Sym::OrOr | Sym::QuestionQuestion | Sym::DotDot) =
+                    p.peek().kind
+            {
+                return p.err_here(LET_OPERAND);
+            }
+            Ok(())
         })
     }
 
-    /// What a `match` tests, and so an `if let` and a `while let`: `&[mut] place` when it
-    /// borrows, else an expression.
+    /// What a `match` tests: `&[mut] place` when it borrows, else an expression.
     fn scrutinee(&mut self) -> PResult<()> {
         if self.eat_sym(Sym::Amp) {
             self.eat_kw("mut");
