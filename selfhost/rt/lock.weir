@@ -1,0 +1,156 @@
+// What threads wait by: the runtime's own locks and conditions, given to rt.c by their addresses, and
+// the program's `Mutex`.
+//
+// A `Mutex` is a word: 0 while free, else its holder's number, from 1, shifted left once, whose low
+// bit says that a thread may be parked on it. Two threads on two of them share nothing. A thread
+// that finds one held reads it again for a while, then parks as every wait of a program's does,
+// under the runtime's lock, where the search for a deadlock sees it.
+use std::raw::{ptr_addr};
+use rt::flags::{in_par, number, waiter_at};
+use rt::futex::{Condition, Futex, Word, lock, try_lock, unlock};
+use rt::sys::{At, Runtime};
+
+export "C" fn weir_rt_mutex_lock(l: usize) with Futex {
+    lock(Word::new(l))
+}
+
+export "C" fn weir_rt_mutex_try(l: usize) -> Bool {
+    try_lock(Word::new(l))
+}
+
+export "C" fn weir_rt_mutex_unlock(l: usize) with Futex {
+    unlock(Word::new(l))
+}
+
+export "C" fn weir_rt_cond_wait(c: usize, l: usize) with Futex {
+    Condition::new(c).wait(Word::new(l), None)
+}
+
+// Whether it ended before `until`, in nanoseconds of the monotonic clock.
+export "C" fn weir_rt_cond_until(c: usize, l: usize, until: i64) -> Bool with Futex {
+    Condition::new(c).wait(Word::new(l), Some(until));
+    now() < until
+}
+
+export "C" fn weir_rt_cond_signal(c: usize, all: Bool) with Futex {
+    Condition::new(c).signal(all)
+}
+
+// ── A program's mutexes ──
+
+const PARKED: i64 = 1;
+
+// How often a held word is read again before its thread parks: a critical section of a few hundred
+// cycles ends within them.
+const SPINS: usize = 128;
+
+// A thread that waits, as rt.c's `WeirWaiter` starts; `also` links those parked in one bucket.
+struct Waiter: forget {
+    kind: i32,
+    of: usize,
+    need: i64,
+    next: usize,
+    back: usize,
+    worker: i32,
+    chosen: i32,
+    also: At<Waiter>,
+}
+
+static BUCKETS: [At<Waiter>; 64];
+
+// Where the first of the threads parked on the words of `word`'s bucket is. Under the runtime's
+// lock.
+fn bucket(word: usize) -> At<At<Waiter>> {
+    let all: At<At<Waiter>> = At(ptr_addr(BUCKETS));
+    all.nth(((word >> 3) ^ (word >> 9)) & 63)
+}
+
+export "C" fn weir_rt_lock_bucket(word: usize) -> usize {
+    bucket(word).0
+}
+
+// The first of `ws` parked on `word`, but for the thread's own, `me`.
+fn parked_on(ws: At<Waiter>, word: usize, me: usize) -> Option<At<Waiter>> {
+    while !ws.is_none() {
+        let w = ws.get();
+        if w.of == word && ws.0 != me { return Some(ws) };
+        ws = w.also
+    }
+    None
+}
+
+// What parks a thread and wakes one, which is the scheduler's (rt.c `block_on`).
+effect Park {
+    // Returns once `word` is free or says that nobody is parked on it.
+    fn park(word: usize);
+    fn unpark(w: usize);
+}
+
+extern "C" fn c_park(word: usize) with {block} link "rt_lock_park";
+
+extern "C" fn c_unpark(w: usize) with {block} link "rt_waiter_wake";
+
+handler Scheduler: link shared for Park {
+    fn park(word) {
+        c_park(word)
+    }
+    fn unpark(w) {
+        c_unpark(w)
+    }
+}
+
+extern "C" fn deadlock() -> ! link "rt_deadlock" {
+    loop {}
+}
+
+fn take(word: &Atomic<i64>, as_of: i64) -> Bool {
+    word.compare_exchange(0, as_of, Acquire, Relaxed).is_ok()
+}
+
+export "C" fn weir_rt_lock_acquire(at: usize) with Park, Runtime {
+    let mine = (*number() +% 1) << 1;
+    let word: At<Atomic<i64>> = At(at);
+    if !take(word.get(), mine) { contended(at, mine) }
+}
+
+#[inline(never)]
+fn contended(at: usize, mine: i64) with Park, Runtime {
+    let word: At<Atomic<i64>> = At(at);
+    let word = word.get();
+    // Its own thread holds it, or, where a `par` runs in turns, one that cannot run to let it go.
+    if word.load(Relaxed) >> 1 == mine >> 1 || *in_par() == 0 { deadlock() };
+    for _ in 0..SPINS {
+        spin_loop();
+        if word.load(Relaxed) == 0 && take(word, mine) { return }
+    };
+    enter();
+    loop {
+        let seen = word.load(Relaxed);
+        if seen == 0 {
+            // While others stay parked the word says so, for this thread's release to wake one.
+            let me: At<usize> = At(waiter_at());
+            let others = parked_on(*bucket(at).get(), at, *me.get()).is_some();
+            if take(word, if others { mine | PARKED } else { mine }) { break };
+            continue
+        };
+        if seen & PARKED != 0
+            || word.compare_exchange(seen, seen | PARKED, Relaxed, Relaxed).is_ok()
+        {
+            park(at)
+        }
+    };
+    leave()
+}
+
+export "C" fn weir_rt_lock_release(at: usize) with Park, Runtime {
+    let word: At<Atomic<i64>> = At(at);
+    if word.get().swap(0, Release) & PARKED != 0 { wake_one(at) }
+}
+
+// The thread woken takes the word, or parks again.
+#[inline(never)]
+fn wake_one(at: usize) with Park, Runtime {
+    enter();
+    if let Some(w) = parked_on(*bucket(at).get(), at, 0) { unpark(w.0) };
+    leave()
+}

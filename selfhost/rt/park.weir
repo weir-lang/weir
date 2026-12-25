@@ -1,0 +1,259 @@
+// Slots made, parked and woken, with no lock: of a park and a wake that race on an empty slot one
+// compare wins and the other goes by what it left. The thread whose compare takes a slot out of
+// `PARKED` or `NOTIFIED` owns it, frees it to its own shard and readies the continuation.
+//
+// A task of a group (`group`) carries the group's word, the index + 1 of its slot, in its frame, at
+// the byte the lowering gives as `at`: 0 in a program with no group. The frame of the `with`'s body,
+// given as `body`, has none. A park or a submit copies the word into its slot, where the scans read
+// it. It publishes the slot, then with a fence between reads whether the group was cancelled; a
+// cancel says so, then with a fence between reads every slot. So one of the two sees the other.
+use std::num::{};
+use std::option::{};
+use rt::flight::{cancel_op, wake_all, wake_park};
+use rt::futex::{Futex};
+use rt::host::{Host};
+use rt::label::{label_in, label_out};
+use rt::shard::{free_slot, my_shard, ready};
+use rt::slots::{EMPTY, FREE, Frame, GROUP, INFLIGHT, NOTIFIED, PARKED, Slot, Table, Tag, Ticket, alloc};
+use rt::slots::{chunk_bytes, chunk_of, free, members, named, shared, slot, table};
+use rt::sys::{At, Backed, Heap, halt};
+use rt::wait::{enter, leave};
+
+// ── Words ──
+
+// In a word, that a `shield` covers what its task waits in: a cancel of the group passes it over,
+// since the scans compare whole words.
+const SHIELDED: i64 = 1 << 30;
+
+pub fn plain(word: i64) -> i64 {
+    word & !SHIELDED
+}
+
+// The slot of the group that a word names.
+pub fn group_of(t: At<Table>, word: i64) -> At<Slot> {
+    slot(t, (plain(word) -% 1).wrap())
+}
+
+fn word_at(k: usize, at: i64) -> &Atomic<i64> {
+    let w: At<Atomic<i64>> = At(k +% at.wrap::<usize>());
+    w.get()
+}
+
+// The word of `k`'s task, which this thread owns or steps; 0 where it is in no group.
+pub fn word_of(k: usize, body: usize, at: i64) -> i64 {
+    if at == 0 || k == body { 0 } else { word_at(k, at).load(Relaxed) }
+}
+
+// Before a park or a submit of `k` under `w`: the slot has its task's word from now on. A ticket no
+// longer good marks nothing, and the park halts.
+export "C" fn weir_rt_slot_mark(t: usize, w: &Ticket, k: usize, body: usize, at: i64) {
+    if let Some(s) = named(table(t), *w) {
+        s.get().group.store(word_of(k, body, at).wrap(), Relaxed)
+    }
+}
+
+// Before a clause parks, readies or submits its `k`: whether a `shield` covers that.
+export "C" fn weir_rt_slot_shield(k: usize, body: usize, at: i64, shielded: Bool) {
+    let was = word_of(k, body, at);
+    let to = if shielded { was | SHIELDED } else { plain(was) };
+    if was != 0 && to != was { word_at(k, at).store(to, Relaxed) }
+}
+
+// Whether the group of the task whose word is `word` was cancelled, for one that published its
+// slot. The group may be gone by then and its slot another's: what the caller does goes by its own
+// ticket, so that is only one look too many.
+#[inline]
+pub fn was_cancelled(t: At<Table>, word: i64) -> Bool {
+    if word == 0 || word & SHIELDED != 0 { return false };
+    fence(SeqCst);
+    group_of(t, word).get().cancel.load(Relaxed) != 0
+}
+
+// ── A slot ──
+
+// A slot in `state`, `EMPTY` or `GROUP`: one this thread's shard has free, else the table's.
+pub fn make(t: usize, out: &mut Ticket, state: i64) with Alloc, Backed, Futex, Heap {
+    let of = table(t);
+    let me = my_shard(of).get();
+    let i = 0usize;
+    if me.free == 0 {
+        i = grown(t, of)
+    } else {
+        i = me.free -% 1;
+        me.free = slot(of, i).get().next;
+        me.free_len -%= 1
+    };
+    let at = slot(of, i);
+    let s = at.get();
+    // One count for the run, so that the oldest slot is the one the interpreter's table has first.
+    let gen = shared().gens.fetch_add(1, Relaxed) +% 1;
+    s.cont = At(0);
+    s.group.store(0, Relaxed);
+    if state == GROUP {
+        members(at).store(0, Relaxed);
+        s.cancel.store(0, Relaxed)
+    };
+    s.set(gen, state);
+    *out = Ticket { slot: i, gen }
+}
+
+// A slot the table has free, or its next. A chunk comes from the table's allocator, the program's
+// perhaps, which runs with no lock held: who finds that another took it meanwhile gives its back.
+#[inline(never)]
+fn grown(t: usize, of: At<Table>) -> usize with Backed, Futex {
+    let table = of.get();
+    loop {
+        enter();
+        if table.free != 0 {
+            let i = table.free -% 1;
+            table.free = slot(of, i).get().next;
+            leave();
+            return i
+        };
+        let i = table.len.load(Relaxed);
+        let c = chunk_of(i);
+        let Some(chunk) = table.chunks.iter().nth(c) else { halt("too many slots") };
+        if chunk.load(Relaxed) != 0 {
+            table.len.store(i +% 1, Release);
+            leave();
+            return i
+        };
+        leave();
+        let p = alloc(t, chunk_bytes(c));
+        enter();
+        let first = chunk.load(Relaxed) == 0;
+        if first { chunk.store(p, Release) };
+        leave();
+        if !first { free(t, p, chunk_bytes(c)) }
+    }
+}
+
+export "C" fn weir_rt_slot_new(t: usize, out: &mut Ticket) with Alloc, Backed, Futex, Heap {
+    make(t, out, EMPTY)
+}
+
+#[inline(never)]
+fn stale(what: Str) -> ! {
+    halt(what)
+}
+
+const STALE_PARK: Str = "park with a stale waker";
+
+// Parks `k` under `w`, with its task's word where the program has groups.
+#[inline(always)]
+fn park(t: usize, w: Ticket, k: At<Frame>, word: Option<i64>) with Alloc, Futex, Heap, Host {
+    let of = table(t);
+    let Some(at) = named(of, w) else { stale(STALE_PARK) };
+    let s = at.get();
+    label_in(of, k);
+    s.cont = k;
+    if let Some(word) = word { s.group.store(word.wrap(), Relaxed) };
+    if s.moves(w.gen, EMPTY, PARKED) {
+        of.get().parked.fetch_add(1, SeqCst);
+        // As the cancel readies one parked before it, unless another wake was first.
+        if let Some(word) = word {
+            if was_cancelled(of, word) {
+                let _ = wake(of, w);
+            }
+        };
+        return
+    };
+    if !s.moves(w.gen, NOTIFIED, FREE) { stale(STALE_PARK) };
+    free_slot(of, my_shard(of), w.slot);
+    ready(of, k, 0)
+}
+
+// In a program with no group; or a `finally`'s, which parks what it took from the table after a
+// cancel, and must not have that readied again.
+export "C" fn weir_rt_slot_park(t: usize, w: &Ticket, k: usize) with Alloc, Futex, Heap, Host {
+    park(t, *w, At(k), None)
+}
+
+export "C" fn weir_rt_slot_park_group(t: usize, w: &Ticket, k: usize, body: usize, at: i64) with
+    Alloc,
+    Futex,
+    Heap,
+    Host,
+{
+    park(t, *w, At(k), Some(word_of(k, body, at)))
+}
+
+export "C" fn weir_rt_slot_wake(t: usize, w: &Ticket) -> Bool with Alloc, Futex, Heap, Host {
+    wake(table(t), *w)
+}
+
+// Whether the wake let a continuation go. One that comes before the park is kept for it.
+pub fn wake(of: At<Table>, w: Ticket) -> Bool with Alloc, Futex, Heap, Host {
+    let Some(at) = named(of, w) else { return false };
+    let s = at.get();
+    loop {
+        let tag = s.seen();
+        if tag.is(Tag::of(w.gen, PARKED)) {
+            if !s.moves(w.gen, PARKED, FREE) { continue };
+            let k = s.cont;
+            of.get().parked.fetch_sub(1, SeqCst);
+            free_slot(of, my_shard(of), w.slot);
+            ready(of, k, 0);
+            return true
+        };
+        if tag.is(Tag::of(w.gen, INFLIGHT)) { return wake_park(at, w.gen) };
+        // Empty, it may be parked or submitted meanwhile; in any other state it takes no notice.
+        if !tag.is(Tag::of(w.gen, EMPTY)) || s.moves(w.gen, EMPTY, NOTIFIED) { return false }
+    }
+}
+
+// Asks for the cancel of the op that `w` names, if it is one that may be.
+pub fn cancel_named(of: At<Table>, w: Ticket) with Alloc, Futex, Heap, Host {
+    enter();
+    if let Some(at) = named(of, w) {
+        if at.get().seen().is(Tag::of(w.gen, INFLIGHT)) {
+            cancel_op(at, w.gen);
+            wake_all()
+        }
+    };
+    leave()
+}
+
+export "C" fn weir_rt_slot_cancel(t: usize, w: &Ticket) with Alloc, Futex, Heap, Host {
+    cancel_named(table(t), *w)
+}
+
+// ── What is parked, taken back ──
+
+export "C" fn weir_rt_slot_parked(t: usize) -> Bool {
+    0 < table(t).get().parked.load(SeqCst)
+}
+
+// The slot, parked and of those `of` says, that was made first.
+pub fn oldest_parked(t: At<Table>, of: fn(&Slot) -> Bool) -> Option<Ticket> {
+    let best: Option<Ticket> = None;
+    for i in 0..t.get().len.load(Acquire) {
+        let s = slot(t, i).get();
+        let tag = s.seen();
+        if tag.state() != PARKED || best.is_some_and(|b| b.gen <= tag.gen()) || !of(s) { continue };
+        best = Some(Ticket { slot: i, gen: tag.gen() })
+    };
+    best
+}
+
+// Takes the continuation of the slot `w`, or none where a wake was first.
+pub fn unpark(t: At<Table>, w: Ticket) -> At<Frame> with Alloc, Futex, Heap {
+    let s = slot(t, w.slot).get();
+    if !s.moves(w.gen, PARKED, FREE) { return At(0) };
+    let k = s.cont;
+    t.get().parked.fetch_sub(1, SeqCst);
+    free_slot(t, my_shard(t), w.slot);
+    label_out(t, k);
+    k
+}
+
+export "C" fn weir_rt_slot_take_parked(t: usize) -> usize with Alloc, Futex, Heap {
+    let t = table(t);
+    loop {
+        let Some(w) = oldest_parked(t, |_| true) else {
+            halt("`slot_take_parked` with nothing parked")
+        };
+        let k = unpark(t, w);
+        if !k.is_none() { return k.0 }
+    }
+}

@@ -1,0 +1,407 @@
+// What a device op does to a descriptor when it is tried once, which every way to run one but
+// io_uring's comes to, and how often each descriptor was closed.
+//
+// An op answers as the kernel does: its value, or an errno below 0.
+use std::raw::{ptr_addr};
+use rt::op::{Address, Answer, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, ENOTCONN};
+use rt::op::{ERANGE, Lent, Op, READ_AT, Request, WRITE_AT};
+use rt::sys::{At, halt};
+
+pub effect Sockets {
+    fn recv(fd: i32, into: Lent) -> i64;
+    fn send(fd: i32, from: Lent) -> i64;
+    // A TCP socket, as `accept`'s connection is: non-blocking, closed by `exec`.
+    fn socket() -> i64;
+    fn accept(fd: i32) -> i64;
+    fn connect(fd: i32, to: &[u64; 2]) -> i64;
+    // Binds it even beside connections of an earlier one of the address.
+    fn bind(fd: i32, to: &[u64; 2]) -> i64;
+    fn listen(fd: i32, backlog: i32) -> i64;
+    fn shutdown(fd: i32, how: i32) -> i64;
+    // Takes the error a connection met, 0 for none.
+    fn error(fd: i32) -> i64;
+    fn name(fd: i32, peer: Bool, at: &mut [u64; 2]) -> i64;
+    // Waits for an event of the two, each a descriptor, below 0 for none, then the events asked for
+    // and above them those met: at most `ns`, for ever without. How many met one.
+    fn poll(fds: &mut [i32; 4], ns: Option<i64>) -> i64;
+    // Where the file stands, which a socket or a pipe has no answer to.
+    fn seek(fd: i32) -> i64;
+    fn close(fd: i32) -> i64;
+    // A count that every close of `fd` raises, whichever thread's: a close takes the descriptor out
+    // of every kernel queue, so what a queue knows of the number holds while the count stands.
+    fn closes(fd: i32) -> u32;
+}
+
+extern "C" fn errno_at() -> usize link "__errno_location" {
+    0
+}
+
+// What a C function answered, its errno in the place of -1.
+#[inline(always)]
+pub fn answered(r: i64) -> i64 {
+    if r < 0 { 0 -% i64::from(errno()) } else { r }
+}
+
+#[inline(never)]
+fn errno() -> i32 {
+    let e: At<i32> = At(errno_at());
+    *e.get()
+}
+
+extern "C" fn c_recv(fd: i32, at: usize, n: usize, flags: i32) -> i64 with {block} link "recv";
+
+extern "C" fn c_send(fd: i32, at: usize, n: usize, flags: i32) -> i64 with {block} link "send";
+
+extern "C" fn c_socket(family: i32, kind: i32, protocol: i32) -> i32 with {block} link "socket";
+
+extern "C" fn c_accept(
+    fd: i32,
+    from: Option<&mut [u64; 2]>,
+    len: Option<&mut u32>,
+    flags: i32,
+) -> i32 with {block} link "accept4";
+
+extern "C" fn c_connect(fd: i32, to: &[u64; 2], len: u32) -> i32 with {block} link "connect";
+
+extern "C" fn c_bind(fd: i32, to: &[u64; 2], len: u32) -> i32 with {block} link "bind";
+
+extern "C" fn c_listen(fd: i32, backlog: i32) -> i32 with {block} link "listen";
+
+extern "C" fn c_shutdown(fd: i32, how: i32) -> i32 with {block} link "shutdown";
+
+extern "C" fn c_setsockopt(
+    fd: i32,
+    level: i32,
+    name: i32,
+    value: &i32,
+    len: u32,
+) -> i32 with {block} link "setsockopt";
+
+extern "C" fn c_getsockopt(
+    fd: i32,
+    level: i32,
+    name: i32,
+    value: &mut i32,
+    len: &mut u32,
+) -> i32 with {block} link "getsockopt";
+
+extern "C" fn c_getsockname(
+    fd: i32,
+    at: &mut [u64; 2],
+    len: &mut u32,
+) -> i32 with {block} link "getsockname";
+
+extern "C" fn c_getpeername(
+    fd: i32,
+    at: &mut [u64; 2],
+    len: &mut u32,
+) -> i32 with {block} link "getpeername";
+
+extern "C" fn c_ppoll(
+    fds: &mut [i32; 4],
+    n: usize,
+    ns: Option<&[i64; 2]>,
+    signals: usize,
+) -> i32 with {block} link "ppoll";
+
+extern "C" fn c_lseek(fd: i32, at: i64, from: i32) -> i64 with {block} link "lseek";
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+const INET: i32 = 2;
+
+// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
+const STREAM: i32 = 1;
+
+pub const OURS: i32 = 0o2004000;
+
+const SOCKET: i32 = 1;
+
+const REUSEADDR: i32 = 2;
+
+const ERROR: i32 = 4;
+
+const DONTWAIT: i32 = 0x40;
+
+pub const NOSIGNAL: i32 = 0x4000;
+
+const CURRENT: i32 = 1;
+
+const SECOND: i64 = 1_000_000_000;
+
+// C's `timespec`.
+pub fn timespec(ns: i64) -> [i64; 2] {
+    [ns / SECOND, ns % SECOND]
+}
+
+// By the low bits of its number: that two share a count makes a queue ask once more.
+const COUNTS: usize = 1 << 16;
+
+static CLOSES: [Atomic<u32>; 65536];
+
+fn count(fd: i32) -> &Atomic<u32> {
+    let all: At<Atomic<u32>> = At(ptr_addr(CLOSES));
+    all.nth(fd.wrap::<usize>() & (COUNTS - 1)).get()
+}
+
+handler CSockets: link shared for Sockets {
+    fn recv(fd, into) {
+        answered(c_recv(fd, into.at, into.len, DONTWAIT))
+    }
+    fn send(fd, from) {
+        answered(c_send(fd, from.at, from.len, DONTWAIT | NOSIGNAL))
+    }
+    fn socket() {
+        answered(i64::from(c_socket(INET, STREAM | OURS, 0)))
+    }
+    fn accept(fd) {
+        answered(i64::from(c_accept(fd, None, None, OURS)))
+    }
+    fn connect(fd, to) {
+        answered(i64::from(c_connect(fd, to, 16)))
+    }
+    fn bind(fd, to) {
+        let r = c_setsockopt(fd, SOCKET, REUSEADDR, &1, 4);
+        answered(i64::from(if r < 0 { r } else { c_bind(fd, to, 16) }))
+    }
+    fn listen(fd, backlog) {
+        answered(i64::from(c_listen(fd, backlog)))
+    }
+    fn shutdown(fd, how) {
+        answered(i64::from(c_shutdown(fd, how)))
+    }
+    fn error(fd) {
+        let (e, len) = (0i32, 4u32);
+        let r = answered(i64::from(c_getsockopt(fd, SOCKET, ERROR, &mut e, &mut len)));
+        if r < 0 { r } else { 0 -% i64::from(e) }
+    }
+    fn name(fd, peer, at) {
+        let len = 16u32;
+        let r = if peer {
+            c_getpeername(fd, at, &mut len)
+        } else {
+            c_getsockname(fd, at, &mut len)
+        };
+        answered(i64::from(r))
+    }
+    fn poll(fds, ns) {
+        let r = match ns {
+            Some(ns) => {
+                let ts = timespec(ns);
+                c_ppoll(fds, 2, Some(&ts), 0)
+            },
+            None => c_ppoll(fds, 2, None, 0),
+        };
+        answered(i64::from(r))
+    }
+    fn seek(fd) {
+        answered(c_lseek(fd, 0, CURRENT))
+    }
+    // Counted before it is made: the number may be another's as soon as it is.
+    fn close(fd) {
+        count(fd).fetch_add(1, AcqRel);
+        answered(i64::from(c_close(fd)))
+    }
+    fn closes(fd) {
+        count(fd).load(Acquire)
+    }
+}
+
+// ── What wakes a thread from the kernel ──
+
+// A descriptor that has something to read from the first `ring` until it is quieted.
+pub effect Bells {
+    fn bell() -> i64;
+    fn ring(bell: i32);
+    fn quiet(bell: i32);
+}
+
+extern "C" fn c_eventfd(from: u32, flags: i32) -> i32 with {block} link "eventfd";
+
+extern "C" fn c_write(fd: i32, from: &u64, n: usize) -> i64 with {block} link "write";
+
+extern "C" fn c_read(fd: i32, into: &mut u64, n: usize) -> i64 with {block} link "read";
+
+handler CBells: link shared for Bells {
+    fn bell() {
+        answered(i64::from(c_eventfd(0, OURS)))
+    }
+    // The one wake a sleep is given is not to be lost to a signal. Any other failure is of a bell
+    // that rings already.
+    fn ring(bell) {
+        while interrupted(answered(c_write(bell, &1, 8))) {}
+    }
+    fn quiet(bell) {
+        let _ = c_read(bell, &mut 0, 8);
+    }
+}
+
+// ── The file system's part, src/native/rt_dev.c or another library ──
+
+pub effect FileOps {
+    // 1 once it is done, `val` its value; else the errno is there. A path's NUL stands after it.
+    fn run(op: &Op, val: &mut i64) -> i32;
+    // 0 or an errno. Under `sync` what was written reaches the device first.
+    fn end(fd: i32, sync: i32) -> i32;
+    // Moves bytes of a READ_AT or WRITE_AT: how many, or an errno below 0.
+    fn move_at(op: &Op) -> i64;
+}
+
+extern "C" fn c_run(op: &[u64; 8], val: &mut i64) -> i32 with {block} link "weir_dev_fs_run";
+
+extern "C" fn c_end(fd: i32, sync: i32) -> i32 with {block} link "weir_dev_fs_close";
+
+extern "C" fn c_move(op: &[u64; 8]) -> i64 with {block} link "weir_dev_fs_at";
+
+handler CFileOps: link shared for FileOps {
+    fn run(op, val) {
+        c_run(&op.words(), val)
+    }
+    fn end(fd, sync) {
+        c_end(fd, sync)
+    }
+    fn move_at(op) {
+        c_move(&op.words())
+    }
+}
+
+// As C's: -1 for a failure, which errno says.
+export "C" fn weir_dev_close(fd: i32) -> i32 with Sockets {
+    if close(fd) < 0 { -1 } else { 0 }
+}
+
+export "C" fn weir_dev_closes(fd: i32) -> u32 with Sockets {
+    closes(fd)
+}
+
+// ── One try ──
+
+// epoll's and poll's bits of an event.
+pub const IN: u32 = 1;
+
+pub const OUT: u32 = 4;
+
+pub const ERR: u32 = 8;
+
+pub const HUP: u32 = 0x10;
+
+const NVAL: u32 = 0x20;
+
+pub enum Tried: forget copy {
+    Ended(Answer),
+    // Nothing yet: it is to be tried again once `fd` has one of `events`.
+    Waits { fd: i32, events: u32 },
+}
+
+// `r` where it is an answer, else a wait for `events`.
+#[inline(always)]
+fn tried(fd: i32, r: i64, events: u32) -> Tried {
+    if r == 0 -% i64::from(EAGAIN) { Waits { fd, events } } else { Ended(Answer::of(r)) }
+}
+
+fn interrupted(r: i64) -> Bool {
+    r == 0 -% i64::from(EINTR)
+}
+
+// Tries `r` once, without waiting. A CONNECT it begins becomes the connection under way. Neither a
+// timer nor a file op is tried.
+pub fn attempt(r: &mut Request) -> Tried with FileOps, Sockets {
+    loop {
+        let (fd, n, events) = match *r {
+            Recv { fd, into } => (fd, recv(fd, into), IN),
+            Send { fd, from } => (fd, send(fd, from), OUT),
+            Accept(fd) => (fd, accept(fd), IN),
+            ReadAt { fd, into, at } => (fd, moved(READ_AT, fd, into, at), IN),
+            WriteAt { fd, from, at } => (fd, moved(WRITE_AT, fd, from, at), OUT),
+            Poll { fd, events } => {
+                let r = polled(fd, events);
+                if r == 0 { return Waits { fd, events } };
+                (fd, r, events)
+            },
+            Connect(to) => {
+                let fd = socket();
+                if fd < 0 { return Ended(Answer::of(fd)) };
+                let fd: i32 = fd.wrap();
+                let e = connect(fd, &to.sockaddr());
+                if e == 0 { return Ended(Answer::of(i64::from(fd))) };
+                if interrupted(e) || e == 0 -% i64::from(EINPROGRESS) {
+                    *r = Connecting(fd);
+                    return Waits { fd, events: OUT }
+                };
+                close(fd);
+                return Ended(Answer::of(e))
+            },
+            Connecting(fd) => return connected(fd),
+            _ => return Ended(at_once(r)),
+        };
+        if !interrupted(n) { return tried(fd, n, events) }
+    }
+}
+
+fn moved(code: i64, fd: i32, bytes: Lent, at: i64) -> i64 with FileOps {
+    let op = Op {
+        code,
+        fd: i64::from(fd),
+        buf: bytes.at,
+        len: bytes.len,
+        x: at,
+        y: 0,
+        buf2: 0,
+        len2: 0,
+    };
+    move_at(&op)
+}
+
+// Which of `events` `fd` has now.
+fn polled(fd: i32, events: u32) -> i64 with Sockets {
+    let fds = [fd, events.wrap(), -1, 0];
+    let n = poll(&mut fds, Some(0));
+    if n <= 0 { return n };
+    let met = fds[1].wrap::<u32>() >> 16;
+    if met & NVAL != 0 { 0 -% i64::from(EBADF) } else { i64::from(met) }
+}
+
+// How the connection on `fd` stands, which a wait said to look at.
+fn connected(fd: i32) -> Tried with Sockets {
+    let e = error(fd);
+    if e == 0 {
+        e = name(fd, true, &mut [0; 2]);
+        if e == 0 -% i64::from(ENOTCONN) { return Waits { fd, events: OUT } }
+    };
+    if e < 0 {
+        close(fd);
+        return Ended(Answer::of(e))
+    };
+    Ended(Answer::of(i64::from(fd)))
+}
+
+// An op that never waits.
+pub fn at_once(r: &Request) -> Answer with FileOps, Sockets {
+    match *r {
+        Close { fd, sync } => Answer::failed(end(fd, if sync { 1 } else { 0 })),
+        Shutdown { fd, how } => Answer::of(shutdown(fd, how)),
+        Listen { on, backlog } => {
+            let s = socket();
+            if s < 0 { return Answer::of(s) };
+            let fd: i32 = s.wrap();
+            let e = bind(fd, &on.sockaddr());
+            if e == 0 { e = listen(fd, backlog) };
+            if e < 0 {
+                Sockets.close(fd);
+                return Answer::of(e)
+            };
+            Answer::of(s)
+        },
+        Name { fd, peer, into } => {
+            let a = [0u64; 2];
+            let e = name(fd, peer, &mut a);
+            if e < 0 { return Answer::of(e) };
+            let Some(a) = Address::of_sockaddr(a) else { return Answer::failed(EAFNOSUPPORT) };
+            if into.len < 8 { return Answer::failed(ERANGE) };
+            let out: At<[u8; 8]> = At(into.at);
+            *out.get() = a.record();
+            Answer::of(8)
+        },
+        _ => halt("an op that waits was taken for one that does not"),
+    }
+}

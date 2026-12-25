@@ -1,0 +1,336 @@
+// The io_uring rings against a kernel that is the test's: one that takes ops when it likes, ends
+// them in any order, has little room for results and is interrupted.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin, next_u64};
+use std::test::{assert, assert_eq, assert_ok};
+use rt::net::{FileOps, Sockets};
+use rt::op::{Address, Answer, Completion, EAGAIN, EBUSY, ECANCELED, ECONNREFUSED, EINTR, ETIME};
+use rt::op::{Flight, Landed, Lent, Request};
+use rt::pile::{Pile, address};
+use rt::sys::{At};
+use rt::uring::{Uring, open};
+
+const ROOM: usize = 1 << 16;
+
+// How many ops the ring holds, and results.
+const OPS: u32 = 8;
+
+const RESULTS: u32 = 16;
+
+// Where in the kernel's memory each part is.
+const OP_TAIL: usize = 4;
+
+const OP_FLAGS: usize = 8;
+
+const RESULT_HEAD: usize = 12;
+
+const RESULT_TAIL: usize = 16;
+
+const RESULT_MASK: usize = 20;
+
+const NUMBERS: usize = 64;
+
+const ENDED: usize = 128;
+
+const TAKEN: usize = 1024;
+
+const BELL: i32 = 4;
+
+// An op the kernel took: its code, its descriptor and its key.
+struct Taken: forget copy {
+    code: u8,
+    fd: i32,
+    key: u64,
+}
+
+// What an op of the test's asks for, as the kernel finds it, and what it is to be answered.
+struct Asked: forget copy {
+    code: u8,
+    // The address, or the time.
+    aside: [u64; 2],
+    answer: Option<Answer>,
+}
+
+struct Kernel {
+    at: usize,
+    taken: Buf<Taken>,
+    // Results its ring has no room for.
+    late: Buf<(u64, i32)>,
+    asked: Buf<Asked>,
+}
+
+const POLL: u8 = 6;
+
+const TIMEOUT: u8 = 11;
+
+const ACCEPT: u8 = 13;
+
+const CANCEL: u8 = 14;
+
+const CONNECT: u8 = 16;
+
+const SEND: u8 = 26;
+
+const RECV: u8 = 27;
+
+impl Kernel {
+    fn word(&self, at: usize) -> &Atomic<u32> {
+        let w: At<Atomic<u32>> = At(self.at +% at);
+        w.get()
+    }
+
+    // `r` is the result of the op of `key`, where the ring has room for it.
+    fn post(&mut self, key: u64, r: i32) with Alloc {
+        let tail = self.word(RESULT_TAIL).load(Relaxed);
+        if tail -% self.word(RESULT_HEAD).load(Acquire) == RESULTS {
+            self.late.push((key, r));
+            self.word(OP_FLAGS).store(2, Release);
+            return
+        };
+        let to: At<u64> = At(self.at +% ENDED +% usize::from(tail % RESULTS) *% 16);
+        *to.get() = key;
+        *to.nth(1).get() = u64::from(r.wrap::<u32>());
+        self.word(RESULT_TAIL).store(tail +% 1, Release)
+    }
+
+    // Ends one op it took, the `i`th.
+    fn end(&mut self, i: usize, cancelled: Bool) with Alloc, Panic, Random {
+        let Taken { code, fd, key } = self.taken.swap_remove(i);
+        let r = if cancelled {
+            0 - ECANCELED
+        } else {
+            match code {
+                TIMEOUT => 0 - ETIME,
+                CONNECT => if coin() { 0 } else { 0 - ECONNREFUSED },
+                _ => if below(5) == 0 { 0 - 104 } else { (key % 1000).wrap::<i32>() },
+            }
+        };
+        if key >> 63 == 0 {
+            let a = &mut self.asked[key.wrap::<usize>()];
+            assert(a.answer.is_none(), "an op ends once");
+            a.answer = Some(
+                Answer::of(match code {
+                    TIMEOUT if !cancelled => 0,
+                    CONNECT if r == 0 => i64::from(fd),
+                    _ => i64::from(r),
+                }),
+            )
+        };
+        self.post(key, r)
+    }
+
+    // Takes the op at `at`, and all it needs of what that points to.
+    fn take(&mut self, at: usize) with Alloc, Panic, Random {
+        let w: At<u64> = At(at);
+        let (first, lent, key) = (*w.get(), *w.nth(2).get(), *w.nth(4).get());
+        let (code, fd) = (first.wrap::<u8>(), (first >> 32).wrap::<i32>());
+        if code == CANCEL {
+            let i = self.taken.iter().position(|t| t.key == lent);
+            if let Some(i) = i { self.end(i, true) };
+            return self.post(key, if i.is_some() { 0 } else { 0 - 2 })
+        };
+        self.taken.push(Taken { code, fd, key });
+        if key >> 63 != 0 { return };
+        let a = self.asked[key.wrap::<usize>()];
+        assert_eq(code, a.code);
+        if code is TIMEOUT | CONNECT {
+            let aside: At<[u64; 2]> = At(lent.wrap());
+            let [x, y] = *aside.get();
+            assert_eq((x, y), (a.aside[0], a.aside[1]))
+        }
+    }
+}
+
+handler Drives(mut k: &mut Kernel) for Uring with Alloc, Panic, Random {
+    fn setup(_entries, p) {
+        p[0] = OPS;
+        p[1] = RESULTS;
+        // One map, and all that is needed.
+        p[5] = 7;
+        p[11] = OP_TAIL.wrap();
+        p[14] = OP_FLAGS.wrap();
+        p[16] = NUMBERS.wrap();
+        p[20] = RESULT_HEAD.wrap();
+        p[21] = RESULT_TAIL.wrap();
+        p[22] = RESULT_MASK.wrap();
+        p[25] = ENDED.wrap();
+        self.k.word(RESULT_MASK).store(RESULTS - 1, Relaxed);
+        3
+    }
+    fn map(_ring, at, _n) {
+        (self.k.at +% if at == 0 { 0 } else { TAKEN }).wrap()
+    }
+    fn unmap(_at, _n) {}
+    fn enter(_ring, ops, least, flags) {
+        if below(8) == 0 { return 0 -% i64::from(EINTR) };
+        // Those it could not tell come first, and while some are left it takes no op.
+        if flags & 1 != 0 {
+            let late = replace(&mut self.k.late, Buf::new());
+            self.k.word(OP_FLAGS).store(0, Release);
+            for &(key, r) in &late { self.k.post(key, r) }
+        };
+        if ops != 0 && !self.k.late.is_empty() { return 0 -% i64::from(EBUSY) };
+        if ops != 0 && below(12) == 0 { return 0 -% i64::from(EAGAIN) };
+        let head = self.k.word(0).load(Relaxed);
+        let there = self.k.word(OP_TAIL).load(Acquire) -% head;
+        assert(ops <= there, "no more ops than were pushed");
+        // Fewer than it was given, now and then.
+        let n = if 1 < ops && below(4) == 0 { ops / 2 } else { ops };
+        for _ in 0..n {
+            let number: At<u32> = At(self.k.at +% NUMBERS +% usize::from(head % OPS) *% 4);
+            self.k.take(self.k.at +% TAKEN +% usize::from(*number.get()) *% 64);
+            head +%= 1;
+            self.k.word(0).store(head, Release)
+        };
+        let done = self.k.word(RESULT_TAIL).load(Relaxed) -% self.k.word(RESULT_HEAD).load(Relaxed);
+        let more = below(6);
+        if done < least && more == 0 { more = 1 };
+        for _ in 0..more {
+            let Some(i) = std::rand::index(self.k.taken.len()) else { break };
+            self.k.end(i, false)
+        };
+        i64::from(n)
+    }
+}
+
+// Sockets by number: which are open.
+handler Wire(open: &Atomic<i64>, made: &Atomic<i64>) for Sockets {
+    fn recv(_fd, _into) {
+        0
+    }
+    fn send(_fd, _from) {
+        0
+    }
+    fn socket() {
+        self.open.fetch_add(1, SeqCst);
+        self.made.fetch_add(1, SeqCst) +% 100
+    }
+    fn accept(_fd) {
+        0
+    }
+    fn connect(_fd, _to) {
+        0
+    }
+    fn bind(_fd, _to) {
+        0
+    }
+    fn listen(_fd, _backlog) {
+        0
+    }
+    fn shutdown(_fd, _how) {
+        0
+    }
+    fn error(_fd) {
+        0
+    }
+    fn name(_fd, _peer, _at) {
+        0
+    }
+    fn poll(_fds, _ns) {
+        0
+    }
+    fn seek(_fd) {
+        0
+    }
+    fn close(_fd) {
+        self.open.fetch_sub(1, SeqCst);
+        0
+    }
+    fn closes(_fd) {
+        0
+    }
+}
+
+handler NoFiles for FileOps {
+    fn run(_op, _val) {
+        0
+    }
+    fn end(_fd, _sync) {
+        0
+    }
+    fn move_at(_op) {
+        0
+    }
+}
+
+// Any op, how the kernel is to find it and what it finds beside it.
+fn drawn(key: u64) -> (Request, u8, [u64; 2]) with Random, Panic {
+    let lent = Lent { at: 0, len: 8 };
+    match below(6) {
+        0 => (Recv { fd: 7, into: lent }, RECV, [0; 2]),
+        1 => (Send { fd: 7, from: lent }, SEND, [0; 2]),
+        2 => (Accept(7), ACCEPT, [0; 2]),
+        3 => (Poll { fd: 7, events: 1 }, POLL, [0; 2]),
+        4 => {
+            let ns = (key.wrap::<i64>() + 1) * 700_000_000;
+            (Timer(ns), TIMEOUT, [
+                u64::try_from(ns / 1_000_000_000) ?? 0,
+                u64::try_from(ns % 1_000_000_000) ?? 0,
+            ])
+        },
+        _ => {
+            let a = [2 | (key % 60000 + 1) << 16 | key << 32, 0];
+            (Connect(Address::of_sockaddr(a).expect("an address")), CONNECT, a)
+        },
+    }
+}
+
+#[test]
+fn every_op_is_answered_once_with_its_own_result() with Alloc {alloc: tail}, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    // Of words, so that it starts at one.
+    let memory: Buf<u8> = Buf::new();
+    memory.resize(ROOM + 16, 0);
+    let at = address(&memory).next_multiple_of(16);
+    let k = Kernel { at, taken: Buf::new(), late: Buf::new(), asked: Buf::new() };
+    let (left, made) = (atomic(0i64), atomic(0i64));
+    let landed = Landed::new();
+    let got: Buf<Completion> = Buf::new();
+    let requests: Buf<Request> = Buf::new();
+    for key in 0..4000 {
+        let (r, code, aside) = drawn(key);
+        requests.push(r);
+        k.asked.push(Asked { code, aside, answer: None })
+    };
+    {
+        with Pile(at + ROOM / 2, ROOM / 2, atomic(0));
+        with Wire(&left, &made);
+        with NoFiles;
+        with Drives(&mut k);
+        let ring = assert_ok(open(BELL, at + ROOM / 4));
+        let key = 0u64;
+        while got.len() < requests.len() {
+            for _ in 0..below(20) {
+                let Some(&r) = requests[..].get(key.wrap::<usize>()) else { break };
+                ring.submit(Flight::new(key, r), &mut landed);
+                key += 1;
+                if below(6) == 0 { ring.cancel(next_u64() % key, &mut landed) }
+            };
+            ring.begin((if coin() { 0 } else { next_u64() >> 24 }).wrap::<i64>(), &mut landed);
+            ring.turn(coin(), &mut landed);
+            while let Some(c) = landed.next() { got.push(c) }
+        };
+        ring.close()
+    }
+    // Each socket is a connection's answer, or closed.
+    let connected = 0i64;
+    for a in &k.asked {
+        if a.code == CONNECT && a.answer.expect("an end").value().is_some() { connected += 1 }
+    };
+    // The ring is a descriptor too.
+    assert_eq(left.load(SeqCst), connected - 1);
+    let seen: Buf<Bool> = Buf::new();
+    seen.resize(got.len(), false);
+    for c in &got {
+        let its = false;
+        for a in &k.asked, key in 0u64.. {
+            if *c != Completion::new(key, a.answer.expect("an end")) { continue };
+            let i = key.wrap::<usize>();
+            assert(!seen[i], "an op is answered once");
+            seen[i] = true;
+            its = true;
+            break
+        }
+        assert(its, "an answer is some op's own")
+    }
+}

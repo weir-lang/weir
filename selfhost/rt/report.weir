@@ -1,0 +1,339 @@
+// How a run ends and what it says of that: the outcome of a value, a halt, a panic, an unwind and an
+// exit, with the program's status.
+//
+// Under `--report` the outcome's line and the trace follow the program's output, as `weir run` prints
+// them; without it a value says nothing and any other outcome one line on standard error.
+use rt::coins::{};
+use rt::flags::{counts, reports};
+use rt::guard::{};
+use rt::halt::{Escaped, FAILED, halt_now};
+use rt::start::{};
+use rt::stream::{Report, end_line, end_streams, turn_to_error, weir_rt_out_flush};
+use rt::sys::{At, Heap, Runtime, bytes, text_of};
+use rt::unix::{Files, Process, Signals, exit, text_at};
+use std::string::{fit, print};
+
+// A run the machine ended and not the program.
+const INCONCLUSIVE: i32 = 4;
+
+// The runtime's lock as a run ends: kept, so that no other thread says anything after.
+effect Last {
+    fn begin_exit();
+    // Takes the lock where no other thread has it.
+    fn try_enter() -> Bool;
+}
+
+extern "C" fn c_begin_exit() with {block} link "weir_rt_end";
+
+extern "C" fn c_try_enter() -> Bool with {block} link "weir_rt_enter_now";
+
+handler CLast: link shared for Last {
+    fn begin_exit() {
+        c_begin_exit()
+    }
+    fn try_enter() {
+        c_try_enter()
+    }
+}
+
+// The trace's part (`rt/trace.weir`).
+effect Trace {
+    fn note(kind: &[u8], what: &[u8]);
+    fn print_trace();
+    // Writes `b` as text at `to`, which has three times its room; how many bytes that made.
+    fn text(to: usize, b: &[u8]) -> usize;
+}
+
+extern "C" fn c_note(kind: &[u8], what: &[u8]) with {block} link "weir_rt_trace_note";
+
+extern "C" fn c_print_trace() with {block} link "weir_rt_trace_print";
+
+extern "C" fn c_text(to: usize, b: &[u8]) -> usize with {block} link "weir_rt_trace_text";
+
+handler CTrace: link shared for Trace {
+    fn note(kind, what) {
+        c_note(kind, what)
+    }
+    fn print_trace() {
+        c_print_trace()
+    }
+    fn text(to, b) {
+        c_text(to, b)
+    }
+}
+
+// ── Outcomes ──
+
+// Ends the run as `what`, with its message quoted and the place it comes from.
+fn end(what: &[u8], why: Option<&[u8]>, site: &[u8], status: i32) -> ! with
+    Files,
+    Last,
+    Process,
+    Trace,
+{
+    begin_exit();
+    if reports() { end_line() } else { turn_to_error() };
+    with Report {
+        if reports() { Stdout.write("outcome: ") };
+        Stdout.write_bytes(what);
+        if let Some(why) = why {
+            Stdout.write(" ");
+            quote(why)
+        };
+        if 0 < site.len() {
+            Stdout.write(" at ");
+            Stdout.write_bytes(site)
+        };
+        Stdout.write("\n")
+    };
+    if reports() { print_trace() };
+    weir_rt_out_flush();
+    exit(status)
+}
+
+// A run no harness watches halts with no wait for another thread, which may hold the runtime for good as
+// it writes to a full pipe: what standard output holds is written only where the lock is free.
+fn halted(why: &[u8]) -> ! with Files, Last, Process, Trace {
+    if reports() || counts() { end(b"halt", Some(why), b"", FAILED) };
+    if try_enter() { weir_rt_out_flush() };
+    halt_now(why)
+}
+
+export "C" fn weir_rt_halt(why: usize) -> ! with Files, Last, Process, Trace {
+    halted(text_of(why))
+}
+
+// The runtime's own halt.
+export "C" fn weir_rt_halt_by(why: &[u8]) -> ! with Files, Last, Process, Trace {
+    halted(why)
+}
+
+export "C" fn weir_rt_inconclusive(why: &[u8]) -> ! with Files, Last, Process, Trace {
+    let what = [0u8; 64];
+    let n = fit(f"inconclusive ({why})", &mut what);
+    end(if n <= 64 { &what[..n] } else { b"inconclusive" }, None, b"", INCONCLUSIVE)
+}
+
+export "C" fn weir_rt_unwind(why: usize) -> ! with Files, Last, Process, Trace {
+    end(b"unwind", Some(text_of(why)), b"", FAILED)
+}
+
+fn panicked(why: &[u8], site: usize) -> ! with Files, Last, Process, Trace {
+    begin_exit();
+    note(b"fatal:", why);
+    end(b"halt", Some(why), text_at(site), FAILED)
+}
+
+export "C" fn weir_rt_fatal(why: usize, site: usize) -> ! with Files, Last, Process, Trace {
+    panicked(text_of(why), site)
+}
+
+export "C" fn weir_rt_fatal_bounds(index: u64, len: u64, site: usize) with
+    Files,
+    Last,
+    Process,
+    Trace,
+{
+    let why = [0u8; 96];
+    let n = fit(f"index out of bounds: the len is {len} but the index is {index}", &mut why);
+    panicked(if n <= 96 { &why[..n] } else { b"index out of bounds" }, site)
+}
+
+// The most bytes of a panic's detail the halt shows.
+const DETAIL_MAX: usize = 4096;
+
+// The message and a detail of the program's, which is copied before anything is destroyed.
+export "C" fn weir_rt_fatal_detail(what: usize, detail: &[u8], site: usize) with
+    Files,
+    Heap,
+    Last,
+    Process,
+    Trace,
+{
+    let what = text_of(what);
+    let some = if DETAIL_MAX < detail.len() { &detail[..DETAIL_MAX] } else { detail };
+    let at = malloc(what.len() +% 3 *% some.len() +% 5);
+    if at == 0 { panicked(what, site) };
+    let n = append(at, 0, what);
+    n = append(at, n, b": ");
+    n +%= text(at +% n, some);
+    if some.len() < detail.len() { n = append(at, n, "…".as_bytes()) };
+    panicked(bytes(at, n), site)
+}
+
+fn append(at: usize, n: usize, b: &[u8]) -> usize {
+    for &c in b, i in 0.. {
+        let p: At<u8> = At(at +% n +% i);
+        *p.get() = c
+    }
+    n +% b.len()
+}
+
+export "C" fn weir_rt_exit(code: u8) with Files, Last, Process, Signals, Trace {
+    let status = i32::from(code);
+    begin_exit();
+    if reports() {
+        end_line();
+        with Report { print(f"outcome: exit {status}\n") };
+        print_trace()
+    };
+    end_streams(status);
+    exit(status)
+}
+
+// ── A value ──
+
+// Ends a run whose value `show` writes.
+fn value(show: fn() with Stdout any) with Files, Process, Runtime, Signals, Trace {
+    enter();
+    if reports() {
+        end_line();
+        with Report {
+            Stdout.write("outcome: value ");
+            show();
+            Stdout.write("\n")
+        };
+        print_trace()
+    };
+    end_streams(0);
+    leave()
+}
+
+export "C" fn weir_rt_out_unit() with Files, Process, Runtime, Signals, Trace {
+    value(|| Stdout.write("()"))
+}
+
+export "C" fn weir_rt_out_int(n: i64) with Files, Process, Runtime, Signals, Trace {
+    value(|| print(&n))
+}
+
+export "C" fn weir_rt_out_uint(n: u64) with Files, Process, Runtime, Signals, Trace {
+    value(|| print(&n))
+}
+
+export "C" fn weir_rt_out_float(bits: u64, single: Bool) with
+    Files,
+    Process,
+    Runtime,
+    Signals,
+    Trace,
+{
+    value(|| show_float(bits, single))
+}
+
+export "C" fn weir_rt_out_bool(b: Bool) with Files, Process, Runtime, Signals, Trace {
+    value(|| print(&b))
+}
+
+export "C" fn weir_rt_out_str(s: usize) with Files, Process, Runtime, Signals, Trace {
+    value(|| quote(text_of(s)))
+}
+
+export "C" fn weir_rt_out_char(c: u64) with Files, Process, Runtime, Signals, Trace {
+    value(|| show_char(c.wrap::<u32>()))
+}
+
+// A value of a type that shows its name alone.
+export "C" fn weir_rt_out_tag(tag: usize) with Files, Process, Runtime, Signals, Trace {
+    value(|| Stdout.write_bytes(text_at(tag)))
+}
+
+// The array at `at`, of `depth` dimensions, whose lengths and strides are the pairs at `dims`, the
+// outermost first.
+export "C" fn weir_rt_out_array(at: usize, dims: usize, depth: usize, kind: u8, tag: usize) with
+    Files,
+    Process,
+    Runtime,
+    Signals,
+    Trace,
+{
+    value(|| show_array(at, At(dims), depth, kind, tag))
+}
+
+fn show_array(at: usize, dims: At<usize>, depth: usize, kind: u8, tag: usize) with Stdout {
+    let (n, stride) = (*dims.get(), *dims.nth(1).get());
+    Stdout.write("[");
+    for i in 0..n {
+        if 0 < i { Stdout.write(", ") };
+        let e = at +% i *% stride;
+        if 1 < depth {
+            show_array(e, dims.nth(2), depth -% 1, kind, tag)
+        } else {
+            show_element(e, stride, kind, tag)
+        }
+    }
+    Stdout.write("]")
+}
+
+// One element, `size` bytes at `at`; `kind` is what compiled code calls its form.
+fn show_element(at: usize, size: usize, kind: u8, tag: usize) with Stdout {
+    match kind {
+        0 => Stdout.write("()"),
+        1 => {
+            let n = word(at, size);
+            print(
+                &match size {
+                    1 => i64::from(n.wrap::<i8>()),
+                    2 => i64::from(n.wrap::<i16>()),
+                    4 => i64::from(n.wrap::<i32>()),
+                    _ => n.wrap::<i64>(),
+                },
+            )
+        },
+        2 => print(&word(at, size)),
+        3 => show_float(word(at, size), size == 4),
+        4 => print(&(word(at, 1) != 0)),
+        5 => {
+            let s: At<Str> = At(at);
+            quote((*s.get()).as_bytes())
+        },
+        7 => show_char(word(at, 4).wrap::<u32>()),
+        _ => Stdout.write_bytes(text_at(tag)),
+    }
+}
+
+// The number the `size` bytes at `at` are, the lowest first.
+fn word(at: usize, size: usize) -> u64 {
+    let n = 0u64;
+    for &b in bytes(at, size).iter().rev() { n = n << 8 | u64::from(b) }
+    n
+}
+
+fn quote(b: &[u8]) with Stdout {
+    Stdout.write("\"");
+    for &c in b { Stdout.write_bytes(Escaped::of(c).bytes()) }
+    Stdout.write("\"")
+}
+
+// As the literal that means it.
+fn show_char(c: u32) with Stdout {
+    let c = char::from_u32(c) ?? return;
+    Stdout.write("'");
+    match c {
+        '\n' => Stdout.write("\\n"),
+        '\r' => Stdout.write("\\r"),
+        '\t' => Stdout.write("\\t"),
+        '\0' => Stdout.write("\\0"),
+        '\\' => Stdout.write("\\\\"),
+        '\'' => Stdout.write("\\'"),
+        c if c < ' ' || c == '\x7f' => print(f"\\x{u32::from(c):02x}"),
+        c => print(&c),
+    };
+    Stdout.write("'")
+}
+
+// The shortest digits that read back as the number, the closest of those.
+fn show_float(bits: u64, single: Bool) with Stdout {
+    if single { print(&f32::from_bits(bits.wrap::<u32>())) } else { print(&f64::from_bits(bits)) }
+}
+
+// The float of `bits` as text at `to`, which has 32 bytes of room; how many it took.
+export "C" fn weir_rt_print_float(to: usize, bits: u64, single: Bool) -> usize {
+    let text = [0u8; 32];
+    let n = if single {
+        fit(&f32::from_bits(bits.wrap::<u32>()), &mut text)
+    } else {
+        fit(&f64::from_bits(bits), &mut text)
+    };
+    append(to, 0, if n <= 32 { &text[..n] } else { b"" })
+}

@@ -1,0 +1,670 @@
+// The scheduler: what an executor's loop calls of its `Slots` table. `slot_next` finds a ready
+// continuation, `slot_take` hands it over with its op's completion, `slot_done` says it ran,
+// `slot_submit` puts an op in flight and `slot_reap` completes one.
+//
+// The parts beside this file: the data (slots), who waits and how (wait, block), what is ready
+// (shard), what is in flight (worker, flight), parks and cancels (park, group), an op run on the
+// spot (syscall) and the threads of a `par` (threads).
+use std::raw::{ptr_addr};
+use rt::flags::{in_par, is_real};
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::num::{};
+use rt::block::{block_on, deadlock, is_woken, may_be_chosen, pump_idle};
+use rt::flight::{How, complete, each_loopback, is_all_simulated, is_cancelled, is_faultable, list};
+use rt::flight::{reap_listed, submit_loose, take_loopback, wake_reapers};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::group::{};
+use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, is_timer};
+use rt::label::{is_killed, label_in, label_of, label_out};
+use rt::park::{cancel_named, group_of, plain, was_cancelled};
+use rt::shard::{free_slot, my_shard, naps, next, notify, notify_quiet, quiet, ready, shards};
+use rt::shard::{tell_progress};
+use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
+use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Shard, Slot, Store, TABLE, Table, Ticket, alloc};
+use rt::slots::{chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
+use rt::sys::{At, Backed, Heap, halt, zero};
+use rt::syscall::{};
+use rt::threads::{};
+use rt::wait::{enter, leave};
+use rt::worker::{ask, lock_worker, new_key, sit, submit_as, unlock_worker, will_run};
+
+// ── A table ──
+
+// `slots[c]()`.
+export "C" fn weir_rt_slots_init(at: usize) with Alloc, Backed, Futex {
+    let t: At<Table> = At(alloc(at, TABLE));
+    zero(t.0, TABLE);
+    enter();
+    let s = shared();
+    s.ids +%= 1;
+    t.get().id = s.ids;
+    s.tables.push(t);
+    leave();
+    let store: At<Store> = At(at);
+    store.get().table.store(t.0, Release)
+}
+
+const _: () = {
+    if TABLE < size_of::<Table>() { panic("a table's state is larger than its block") }
+};
+
+// Whether the table holds a continuation, and whether a group of it is open.
+fn holds(t: At<Table>) -> (Bool, Bool) {
+    let table = t.get();
+    let holds = 0 < table.parked.load(SeqCst)
+        || 0 < table.inflight.load(SeqCst)
+        || shards(t).any(|s| 0 < s.get().len.load(SeqCst) || s.get().hand.load(Relaxed) != 0);
+    let open = false;
+    if shared().groups.load(Relaxed) != 0 {
+        for i in 0..table.len.load(Relaxed) {
+            let s = slot(t, i);
+            if s.get().seen().state() == GROUP {
+                open = true;
+                if members(s).load(Acquire) & JOINING != 0 { holds = true }
+            }
+        }
+    };
+    (holds, open)
+}
+
+// The chunks go back the oldest first, then the state, with no lock held.
+export "C" fn weir_rt_slot_drop(at: usize) with Alloc, Backed, Futex, Heap, Host {
+    enter();
+    let t = table(at);
+    let (holding, open) = holds(t);
+    if holding { halt("`slot_drop` of a table holding continuations") };
+    if 0 < t.get().blocking.load(SeqCst) { halt("`slot_drop` of a table with a blocking call") };
+    if open { halt("`slot_drop` of a table with a group not closed") };
+    let signal = t.get().signal.load(Relaxed);
+    if signal != 0 { signal_close((signal -% 1).wrap()) };
+    shared().tables.retain(|o| o.0 != t.0);
+    for s in shards(t) {
+        if !s.get().ring.is_none() { Heap.free(s.get().ring.0) };
+        Heap.free(s.0)
+    };
+    let me = mine();
+    me.shards.retain(|m| m.table.0 != t.0);
+    if me.last.table.0 == t.0 { me.last = Mapped { table: At(0), id: 0, shard: At(0) } };
+    t.get().labels = Buf::new();
+    t.get().killed = Buf::new();
+    let store: At<Store> = At(at);
+    store.get().table.store(0, Release);
+    leave();
+    for c in 0..CHUNKS {
+        let p = t.get().chunks[c].load(Relaxed);
+        if p == 0 { break };
+        free(at, p, chunk_bytes(c))
+    };
+    free(at, t.0, TABLE)
+}
+
+// ── What is ready ──
+
+// Readies a new task. It goes to a thread that sleeps, where one does: this thread's own queue it
+// would take back before the sleeper could steal it.
+export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    let k: At<Frame> = At(k);
+    label_in(t, k);
+    // A sleeper this read misses finds the task by the notice of `ready`.
+    if 0 < t.get().sleepers.load(Relaxed) && notify(t, false, my_shard(t), k) { return };
+    ready(t, k, 0)
+}
+
+// What `slot_next` answers: none ready and none running; one, in hand; none ready while some run,
+// for a loop that is to wait itself.
+const NONE: i64 = 0;
+
+const TAKEN: i64 = 1;
+
+const WAIT: i64 = 2;
+
+export "C" fn weir_rt_slot_next(t: usize) -> i64 with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    let me = my_shard(t);
+    let s = me.get();
+    if s.hand.load(Relaxed) != 0 { halt("`slot_next` with a continuation in hand") };
+    s.none_inflight = -1;
+    s.owes = false;
+    let k = next(me);
+    if k.is_none() {
+        if *in_par() == 0 { return if quiet(t).is_some() { NONE } else { WAIT } };
+        match wait_next(t, me) {
+            Ok(got) => {
+                k = got;
+            },
+            Err(inflight) => {
+                // The count is told with the answer, for the loop to leave by both: read later, it
+                // may be 0 because an op completed since, whose continuation is ready.
+                s.none_inflight = inflight;
+                s.none_by = mine().serial.0;
+                return NONE
+            },
+        }
+    };
+    s.hand.store(k.0, Relaxed);
+    TAKEN
+}
+
+// Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many
+// in flight.
+#[inline(never)]
+fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Alloc, Futex, Heap, Host {
+    if may_nap(me) { return nap_next(t, me) };
+    let s = me.get();
+    let table = t.get();
+    loop {
+        enter();
+        table.locked_sleepers.fetch_add(1, SeqCst);
+        table.sleepers.fetch_add(1, SeqCst);
+        s.idle.store(1, SeqCst);
+        let k = next(me);
+        let rest = if k.is_none() { quiet(t) } else { None };
+        if k.is_none() && rest.is_none() {
+            block_on(NEXT, me.0, 0);
+            k = next(me);
+            if k.is_none() { rest = quiet(t) }
+        };
+        s.idle.store(0, SeqCst);
+        table.sleepers.fetch_sub(1, SeqCst);
+        table.locked_sleepers.fetch_sub(1, SeqCst);
+        leave();
+        if !k.is_none() { return Ok(k) };
+        if let Some(inflight) = rest { return Err(inflight) }
+    }
+}
+
+// ── Naps ──
+//
+// A thread with a worker sleeps with no lock: its bit of `napping` is raised before each scan, and it
+// pumps its worker between them. Whoever chooses it lowers the bit, and it raises it again before
+// it scans again; one that chose it of an earlier nap costs a scan.
+
+fn may_nap(me: At<Shard>) -> Bool {
+    let own = mine();
+    own.seat != 0 && me.get().index < MAPPED && own.serial.is_none()
+}
+
+fn lie_down(t: At<Table>, me: At<Shard>) {
+    let s = me.get();
+    s.idle.store(1, SeqCst);
+    s.worker.store(mine().seat -% 1, Relaxed);
+    s.chosen.store(0, Relaxed);
+    t.get().sleepers.fetch_add(1, SeqCst);
+    naps(t, me, true)
+}
+
+fn get_up(t: At<Table>, me: At<Shard>) {
+    naps(t, me, false);
+    t.get().sleepers.fetch_sub(1, SeqCst);
+    me.get().idle.store(0, SeqCst)
+}
+
+fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Alloc, Futex, Heap, Host {
+    lie_down(t, me);
+    loop {
+        let k = next(me);
+        if !k.is_none() {
+            get_up(t, me);
+            return Ok(k)
+        };
+        if let Some(inflight) = quiet(t) {
+            get_up(t, me);
+            return Err(inflight)
+        };
+        pump_idle(me.get());
+        if me.get().chosen.swap(0, SeqCst) != 0 { naps(t, me, true) }
+    }
+}
+
+// Until an op of the table completed since `reaped` was `need`, or there may be work for this thread.
+// Another thread's completions do not end it: what they ready is that thread's own.
+fn nap_reap(t: At<Table>, me: At<Shard>, need: i64) with Alloc, Futex, Heap, Host {
+    let s = me.get();
+    let table = t.get();
+    lie_down(t, me);
+    // One woken at once pumps still: a loop that reaps before it takes would never apply its own
+    // timers, while what is queued here is an idle owner's to take and no other's.
+    if is_woken(s) { pump_idle(s) };
+    while table.reaped.load(SeqCst) == need
+        && s.len.load(SeqCst) <= 0
+        && s.chosen.load(SeqCst) == 0
+    {
+        pump_idle(s)
+    };
+    get_up(t, me);
+    if table.reaped.load(SeqCst) == need {
+        enter();
+        s.owes = !reap_listed(t);
+        leave()
+    }
+}
+
+// ── What was taken ──
+
+// The completions of continuations taken and not yet driven, wherever they are kept meanwhile. A
+// frame has the negative of its record's index + 1; a free record, in `val`, that of the next.
+struct Record: copy {
+    k: At<Frame>,
+    c: Completion,
+}
+
+struct Records {
+    _held: Atomic<u32>,
+    free: usize,
+    of: Buf<Record>,
+}
+
+static RECORDS: Records;
+
+fn records() -> At<Records> {
+    At(ptr_addr(RECORDS))
+}
+
+fn hold(k: At<Frame>, c: Completion) with Alloc, Futex {
+    let at = records();
+    let r = at.get();
+    lock(Word::new(at.0));
+    let i = r.free;
+    if i == 0 {
+        r.of.push(Record { k, c });
+        i = r.of.len()
+    } else if i - 1 < r.of.len() {
+        let was = &mut r.of[i - 1];
+        r.free = was.c.val.wrap();
+        *was = Record { k, c }
+    };
+    unlock(Word::new(at.0));
+    k.get().slot = 0 -% i.wrap::<i32>()
+}
+
+fn let_go(k: At<Frame>) -> Completion with Futex {
+    let at = records();
+    let r = at.get();
+    let i = (0 -% i64::from(k.get().slot) -% 1).wrap::<usize>();
+    lock(Word::new(at.0));
+    if i >= r.of.len() || r.of[i].k.0 != k.0 { halt("a held completion's record is gone") };
+    let c = r.of[i].c;
+    r.of[i] = Record { k: At(0), c: Completion::ok(r.free.wrap()) };
+    r.free = i +% 1;
+    unlock(Word::new(at.0));
+    k.get().slot = 0;
+    c
+}
+
+// The continuation in hand. Its op's completion goes from the slot, which is free from here on, to
+// the continuation, until that is driven.
+export "C" fn weir_rt_slot_take(t: usize) -> usize with Alloc, Futex, Heap {
+    let t = table(t);
+    let me = my_shard(t);
+    let k: At<Frame> = At(me.get().hand.load(Relaxed));
+    if k.is_none() { halt("`slot_take` with nothing taken") };
+    me.get().hand.store(0, Relaxed);
+    mine().taken = Completion::ok(0);
+    let done = k.get().slot;
+    if done <= 0 {
+        label_out(t, k);
+        return k.0
+    };
+    let i = (done -% 1).wrap::<usize>();
+    let at = slot(t, i);
+    if i >= t.get().len.load(Acquire) || at.get().seen().state() != DONE || at.get().cont.0 != k.0 {
+        halt("`slot_take` of a continuation whose completion entry is gone")
+    };
+    let s = at.get();
+    let c = s.done;
+    // A sleep's end is worth nothing that a cancel would lose, so one asked for by now undoes it:
+    // its own, its group's, the table's, and its label's.
+    let sleep = s.once != 0 && s.pend.op == TIMEOUT && c.cancelled == 0;
+    if sleep && is_undone(t, s) {
+        c = Completion::cancel();
+        sleep = false
+    };
+    free_slot(t, me, i);
+    label_out(t, k);
+    if sleep && is_killed(t) { c = Completion::cancel() };
+    hold(k, c);
+    k.0
+}
+
+fn is_undone(t: At<Table>, s: &Slot) -> Bool {
+    let word = plain(i64::from(s.group.load(Relaxed)));
+    s.cancel.load(Acquire) != 0
+        || is_cancelled(t)
+        || word != 0 && group_of(t, word).get().cancel.load(Acquire) != 0
+}
+
+// `k`, whose frame's `slot` is negative, is resumed or cancelled by who holds it. What its op did
+// cannot be undone, so a cancel then ends the run.
+export "C" fn weir_rt_slot_drive(k: usize, cancels: Bool) with Futex {
+    let k: At<Frame> = At(k);
+    if k.get().slot == JOINED {
+        k.get().slot = 0;
+        if cancels { halt("cancel of a group's join") };
+        return
+    };
+    let c = let_go(k);
+    if cancels { halt("cancel of a completed op's continuation") };
+    mine().taken = c
+}
+
+// The completion that this thread drove last, for its perform site.
+export "C" fn weir_rt_slot_completion(out: &mut Answer) {
+    *out = Answer::of(mine().taken)
+}
+
+export "C" fn weir_rt_slot_completion_bool() -> Bool {
+    mine().taken.val != 0
+}
+
+// Whether that is a cancel. Told once: the next site resumed here may have no completion.
+export "C" fn weir_rt_slot_cancelled() -> Bool {
+    let taken = &mut mine().taken;
+    let c = taken.cancelled != 0;
+    taken.cancelled = 0;
+    c
+}
+
+// A clause that submits resumes its own continuation with `v`.
+export "C" fn weir_rt_slot_hand(v: &Answer) {
+    mine().taken = Completion { tag: i64::from(v.tag), val: v.val, cancelled: 0 }
+}
+
+export "C" fn weir_rt_slot_hand_bool(b: Bool) {
+    mine().taken = Completion::ok(if b { 1 } else { 0 })
+}
+
+// How many drives inside a `shield` this thread is in, `by` more from here on.
+export "C" fn weir_rt_shield_depth(by: i64) -> i64 {
+    let me = mine();
+    me.shields +%= by;
+    me.shields
+}
+
+// One less running on `s`, if it has any: how many are left.
+fn end_one(s: &Shard) -> Option<i64> {
+    let n = s.running.load(SeqCst);
+    while 0 < n {
+        match s.running.compare_exchange(n, n -% 1, SeqCst, SeqCst) {
+            Ok(_) => return Some(n -% 1),
+            Err(now) => {
+                n = now;
+            },
+        }
+    };
+    None
+}
+
+// A thread that took none may say so of one another took.
+export "C" fn weir_rt_slot_done(t: usize) with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    let me = my_shard(t);
+    let left = end_one(me.get());
+    if left.is_none() {
+        for s in shards(t) {
+            left = end_one(s.get());
+            if left.is_some() { break }
+        }
+    };
+    let Some(left) = left else { halt("`slot_done` with nothing running") };
+    tell_progress();
+    if left == 0 { notify_quiet(t, me) }
+}
+
+// ── What is in flight ──
+
+const STALE_SUBMIT: Str = "submit with a stale waker";
+
+// Submits an op whose completion readies `k`, under `w`. One on a worker takes no lock.
+export "C" fn weir_rt_slot_submit(
+    t: usize,
+    w: &Ticket,
+    k: usize,
+    op: i64,
+    a: usize,
+    b: usize,
+    len: i64,
+    b2: usize,
+    len2: i64,
+    x: i64,
+    y: i64,
+    once: i64,
+    loopback: i64,
+) with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    let w = *w;
+    let k: At<Frame> = At(k);
+    let p = Pending { op, a, b, len, b2, len2, x, y, seen: 0 };
+    if is_real() { will_run(&mut p) };
+    let Some(at) = named(t, w) else { halt(STALE_SUBMIT) };
+    let s = at.get();
+    label_in(t, k);
+    let word = i64::from(s.group.load(Relaxed));
+    let tag = s.seen();
+    let from = tag.state();
+    if tag.gen() != w.gen || from != EMPTY && from != NOTIFIED { halt(STALE_SUBMIT) };
+    s.cont = k;
+    s.pend = p;
+    s.once = once;
+    s.cancel.store(0, Relaxed);
+    // A notice that came before is lost, but to a timed park.
+    s.woken = if op == PARK_TIMEOUT && from == NOTIFIED { 1 } else { 0 };
+    s.loopback.store(if loopback != 0 { 1 } else { 0 }, Release);
+    s.next = 0;
+    // With no key a cancel finds the op decided.
+    s.key = -1;
+    s.worker.store(-1, Release);
+    let simulated = !is_real() || loopback != 0;
+    if simulated || mine().seat == 0 {
+        enter();
+        let e = if simulated { 0 } else { sit() };
+        if simulated || e != 0 {
+            if simulated && is_timer(op) { s.pend.y = sim_deadline(x) };
+            publish(s, w.gen, from);
+            t.get().inflight.fetch_add(1, SeqCst);
+            if simulated {
+                list(t, w.slot);
+                wake_reapers()
+            } else {
+                submit_loose(t, w.slot, e)
+            };
+            leave();
+            if was_cancelled(t, word) { cancel_named(t, w) };
+            return
+        };
+        leave()
+    };
+    let key = new_key(t, w.slot, At(0));
+    let seat = mine().seat;
+    s.worker.store(seat -% 1, Release);
+    s.key = key.wrap();
+    publish(s, w.gen, from);
+    t.get().inflight.fetch_add(1, SeqCst);
+    submit_as(&p, key);
+    if op == PARK_TIMEOUT {
+        // Woken before its timer was set, it completes at once: the timer goes.
+        lock_worker(seat);
+        if s.woken != 0 { ask(key) };
+        unlock_worker(seat)
+    };
+    if was_cancelled(t, word) { cancel_named(t, w) }
+}
+
+// Puts slot `s` in flight, with what was written of it. A notice meanwhile is lost, but to a timed
+// park.
+fn publish(s: &mut Slot, gen: i64, from: i64) {
+    if s.moves(gen, from, INFLIGHT) { return };
+    let tag = s.seen();
+    if tag.gen() != gen || tag.state() != NOTIFIED { halt(STALE_SUBMIT) };
+    s.woken = if s.pend.op == PARK_TIMEOUT { 1 } else { 0 };
+    // Nothing but this thread takes a slot out of that state.
+    if !s.moves(gen, NOTIFIED, INFLIGHT) { halt(STALE_SUBMIT) }
+}
+
+// The count told with `slot_next`'s last "none", once, so that the two are one view of the table.
+export "C" fn weir_rt_slot_inflight(t: usize) -> i64 with Alloc, Futex, Heap {
+    let t = table(t);
+    if *in_par() != 0 {
+        let s = my_shard(t).get();
+        let n = s.none_inflight;
+        // Threads that take turns share a shard.
+        if 0 <= n && s.none_by == mine().serial.0 {
+            s.none_inflight = -1;
+            return n
+        }
+    };
+    t.get().inflight.load(SeqCst)
+}
+
+// Completes one op in flight, or waits until one completes, on whichever thread: 1; or 0 where none
+// is in flight. It may answer 1 with none completed, where the thread is wanted for other work.
+export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    let table = t.get();
+    if *in_par() != 0 { my_shard(t).get().none_inflight = -1 };
+    enter();
+    // Before the count in flight, which an op leaves before it is in this: so one seen in flight
+    // moves it past `need`.
+    let need = table.reaped.load(SeqCst);
+    if table.inflight.load(SeqCst) == 0 {
+        leave();
+        return 0
+    };
+    if reap_listed(t) {
+        leave();
+        return 1
+    };
+    let me: At<Shard> = if may_be_chosen() { my_shard(t) } else { At(0) };
+    // Chosen for work and back here without a look for it: another is chosen, once.
+    let passed = !me.is_none() && me.get().owes;
+    if passed {
+        me.get().owes = false;
+        let _ = notify(t, false, me, At(0));
+    };
+    if !me.is_none() && table.first.load(Relaxed) == 0 && may_nap(me) {
+        leave();
+        nap_reap(t, me, need);
+        return 1
+    };
+    if *in_par() == 0 && (!is_real() || is_all_simulated(t)) { deadlock() };
+    let completed = if me.is_none() {
+        reap_wait(t, need)
+    } else {
+        reap_asleep(t, me, need, passed)
+    };
+    leave();
+    if completed || is_real() { 1 } else { 0 }
+}
+
+// Whether, once the wait was over, an op was completed: by another, or now by this thread.
+fn reap_wait(t: At<Table>, need: i64) -> Bool with Alloc, Futex, Heap, Host {
+    shared().reapers.fetch_add(1, SeqCst);
+    block_on(REAP, t.0, need);
+    shared().reapers.fetch_sub(1, SeqCst);
+    is_real() && t.get().reaped.load(SeqCst) != need || reap_listed(t)
+}
+
+// The same for a thread that may be chosen for work. Counted as a sleeper it scans the shards, as
+// `slot_next` does, and goes to run what it finds; but not where it passed that on.
+fn reap_asleep(t: At<Table>, me: At<Shard>, need: i64, passed: Bool) -> Bool with
+    Alloc,
+    Futex,
+    Heap,
+    Host,
+{
+    let table = t.get();
+    table.locked_sleepers.fetch_add(1, SeqCst);
+    table.sleepers.fetch_add(1, SeqCst);
+    let queued = !passed && shards(t).any(|s| 0 < s.get().len.load(SeqCst));
+    if !queued {
+        shared().reapers.fetch_add(1, SeqCst);
+        block_on(REAP, t.0, need);
+        shared().reapers.fetch_sub(1, SeqCst);
+    };
+    table.sleepers.fetch_sub(1, SeqCst);
+    table.locked_sleepers.fetch_sub(1, SeqCst);
+    let completed = table.reaped.load(SeqCst) != need || reap_listed(t);
+    if !completed { me.get().owes = true };
+    completed
+}
+
+// ── The loopback network's, completed as the program says ──
+
+export "C" fn weir_rt_slot_enabled(t: usize) -> i64 with Futex, Host {
+    let t = table(t);
+    let n = 0i64;
+    enter();
+    each_loopback(t, |_, _| {
+        n +%= 1;
+        true
+    });
+    leave();
+    n
+}
+
+// What `f` says of the `n`th op `slot_enabled` counts, -1 where there is none.
+fn of_loopback(t: usize, n: i64, f: fn(At<Slot>) -> i64 with Host) -> i64 with Futex, Host {
+    let r = -1i64;
+    enter();
+    each_loopback(table(t), |i, s| {
+        if i == n { r = f(s) };
+        i < n
+    });
+    leave();
+    r
+}
+
+fn complete_at(t: usize, n: i64, how: How) -> i64 with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    if *in_par() != 0 { my_shard(t).get().none_inflight = -1 };
+    enter();
+    let i = take_loopback(t, n);
+    if let Some(i) = i { complete(t, i, how) };
+    leave();
+    if i.is_some() { 1 } else { 0 }
+}
+
+export "C" fn weir_rt_slot_reap_at(t: usize, n: i64) -> i64 with Alloc, Futex, Heap, Host {
+    complete_at(t, n, How::Device)
+}
+
+export "C" fn weir_rt_slot_fail_at(t: usize, n: i64, e: i64) -> i64 with Alloc, Futex, Heap, Host {
+    complete_at(t, n, How::Fail(e))
+}
+
+export "C" fn weir_rt_slot_short_at(t: usize, n: i64, draw: i64) -> i64 with
+    Alloc,
+    Futex,
+    Heap,
+    Host,
+{
+    complete_at(t, n, How::Short(draw))
+}
+
+// How many bytes the `n`th would move now, 0 for one that moves none, or -1 where no fault of the
+// network can befall it: a file's are its disk's.
+export "C" fn weir_rt_slot_bytes_at(t: usize, n: i64) -> i64 with Futex, Host {
+    of_loopback(t, n, |s| {
+        let op = s.get().pend.op;
+        if !is_faultable(op) || op is READ_AT | WRITE_AT { return -1 };
+        let full = if op is RECV | SEND { sim_full(pend_at(s)) } else { 0 };
+        if full < 0 { 0 } else { full }
+    })
+}
+
+// The label of the `n`th, or of the socket its op reaches (`peer`), -1 where it reaches none.
+export "C" fn weir_rt_slot_label_at(t: usize, n: i64, peer: Bool) -> i64 with Futex, Host {
+    of_loopback(
+        t,
+        n,
+        |s| if peer { sim_peer(pend_at(s)) } else { label_of(table(t), s.get().cont) },
+    )
+}
+
+// ── For the program's locks ──
+
+// Waits until the lock whose word is at `word` is free, or says that nobody waits for it.
+export "C" fn weir_rt_lock_park(word: usize) with Alloc, Futex, Heap, Host {
+    block_on(1, word, 0)
+}

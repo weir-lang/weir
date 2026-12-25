@@ -1,0 +1,166 @@
+// Values under the keys C chose for them, each at a place that is its own until it is taken out.
+use std::buf::{Buf};
+use rt::sys::{halt};
+
+pub struct Place(u32): forget copy;
+
+impl Place {
+    fn is(self, p: Option<Place>) -> Bool {
+        if let Some(p) = p { p.0 == self.0 } else { false }
+    }
+}
+
+struct Row<T>: copy {
+    key: u64,
+    // The next of the same chain, or of the free rows.
+    next: Option<Place>,
+    value: T,
+}
+
+pub struct Keyed<T> {
+    rows: Buf<Row<T>>,
+    // The first row of each chain, a power of two of them once there is a row.
+    chains: Buf<Option<Place>>,
+    free: Option<Place>,
+    count: usize,
+}
+
+const CHAINS: usize = 64;
+
+impl<T: forget + copy + owned> Keyed<T> {
+    pub fn new() -> Keyed<T> with Alloc {
+        Keyed { rows: Buf::new(), chains: Buf::new(), free: None, count: 0 }
+    }
+
+    // The link to the first row of `key`'s chain, where there are chains.
+    #[inline(always)]
+    fn chain(&mut self, key: u64) -> Option<&mut Option<Place>> {
+        let chains = self.chains.as_mut_slice();
+        let i = ((key *% 0x9E37_79B9_7F4A_7C15) >> 32).wrap::<usize>() & (chains.len() -% 1);
+        if i < chains.len() { Some(&mut chains[i]) } else { None }
+    }
+
+    #[inline(always)]
+    fn row(&mut self, p: Place) -> &mut Row<T> {
+        let rows = self.rows.as_mut_slice();
+        let i = usize::from(p.0);
+        if i < rows.len() { &mut rows[i] } else { halt("the device lost an op") }
+    }
+
+    pub fn is_empty(&self) -> Bool {
+        self.count == 0
+    }
+
+    pub fn at(&mut self, p: Place) -> &mut T {
+        &mut self.row(p).value
+    }
+
+    pub fn key(&mut self, p: Place) -> u64 {
+        self.row(p).key
+    }
+
+    pub fn find(&mut self, key: u64) -> Option<Place> {
+        let link = *self.chain(key)?;
+        while let Some(p) = link {
+            let r = self.row(p);
+            if r.key == key { return Some(p) };
+            link = r.next
+        }
+        None
+    }
+
+    // `key` has no other value.
+    pub fn insert(&mut self, key: u64, value: T) -> Place with Alloc {
+        if self.chains.len() <= self.count { self.widen() };
+        let row = Row { key, next: None, value };
+        let p = match self.free {
+            Some(p) => {
+                let r = self.row(p);
+                let next = r.next;
+                *r = row;
+                self.free = next;
+                p
+            },
+            None => {
+                let p = Place(self.rows.len().wrap());
+                self.rows.push(row);
+                p
+            },
+        };
+        self.count +%= 1;
+        self.link(key, p);
+        p
+    }
+
+    fn link(&mut self, key: u64, p: Place) {
+        let Some(first) = self.chain(key) else { return };
+        let next = *first;
+        *first = Some(p);
+        self.row(p).next = next
+    }
+
+    #[inline(never)]
+    fn widen(&mut self) with Alloc {
+        let old = self.chains.len();
+        let all: Buf<Option<Place>> = Buf::new();
+        all.resize(if old == 0 { CHAINS } else { old *% 2 }, None);
+        let was = replace(&mut self.chains, all);
+        for &first in &was {
+            let link = first;
+            while let Some(p) = link {
+                let r = self.row(p);
+                let key = r.key;
+                link = r.next;
+                self.link(key, p)
+            }
+        }
+    }
+
+    // Takes the value at `p` out; its place may be another's from here on.
+    pub fn remove(&mut self, p: Place) -> T {
+        let Row { key, next, value } = *self.row(p);
+        if let Some(first) = self.chain(key) {
+            let q = *first;
+            if p.is(q) {
+                *first = next
+            } else {
+                while let Some(at) = q {
+                    let r = self.row(at);
+                    q = r.next;
+                    if p.is(q) {
+                        r.next = next;
+                        break
+                    }
+                }
+            }
+        };
+        self.row(p).next = self.free;
+        self.free = Some(p);
+        self.count -%= 1;
+        value
+    }
+}
+
+#[test]
+fn keeps_what_it_is_given() with Alloc, Panic {
+    let all: Keyed<u64> = Keyed::new();
+    for k in 0..1000 {
+        all.insert(k *% 977, k);
+    };
+    for k in 0..1000 {
+        let p = all.find(k *% 977).expect("a key put in");
+        if k % 3 == 0 {
+            all.remove(p);
+        } else {
+            *all.at(p) += 1
+        }
+    };
+    for k in 0..1000 {
+        let v = all.find(k *% 977).map(|p| *all.at(p));
+        std::test::assert_eq(v, if k % 3 == 0 { None } else { Some(k + 1) })
+    };
+    // A freed place serves again.
+    let p = all.insert(1, 7);
+    std::test::assert(p.0 < 1000, "no new row");
+    std::test::assert_eq(all.find(1).map(|p| *all.at(p)), Some(7))
+}

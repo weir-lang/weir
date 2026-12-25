@@ -1,0 +1,792 @@
+// The owners of regions: arenas, tracked arenas and pools, and the counted cells of `Rc` and `Arc`.
+// The interpreter's are src/interp/storage.rs: where a bump pads, when an arena refills and what it
+// asks its backing for are the same there, since a handler of the program's own sees them.
+//
+// Compiled code reads and bumps an owner in place, so the layouts here are src/layout.rs's.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin, index};
+use std::raw::{fn_addr, ptr_addr, ptr_from_addr};
+use std::test::{assert, assert_eq};
+use rt::pile::{address};
+use rt::sys::{At, Backed, Backing, bytes, bytes_mut, copy, halt, nowhere, out_of_memory, too_large};
+
+// ── Arenas ──
+
+// A chunk's header, 16 bytes, what is before its first block. A chunk is aligned to
+// `1 << align_log`, kept in the top byte of `sized` above its size, header included.
+struct Chunk: forget {
+    next: At<Chunk>,
+    sized: u64,
+}
+
+const HEADER: usize = 16;
+
+impl Chunk {
+    fn size(&self) -> usize {
+        (self.sized & 0xFF_FFFF_FFFF_FFFF).wrap()
+    }
+
+    fn align(&self) -> usize {
+        1 << (self.sized >> 56 & 31)
+    }
+
+    // Makes the block at `at` a chunk, before `next`.
+    fn start(at: usize, size: usize, align: usize, next: At<Chunk>) -> At<Chunk> {
+        let c: At<Chunk> = At(at);
+        let log = u64::from(align.trailing_zeros());
+        *c.get() = Chunk { next, sized: size.wrap::<u64>() | log << 56 };
+        c
+    }
+}
+
+// A value registered in a tracked arena, whose glue the arena's release runs: `kind` names the glue
+// where the release is, 0 for none.
+struct Node: forget {
+    // Null: it keeps the node at 40 bytes, the interpreter's.
+    _run: usize,
+    kind: i64,
+    at: usize,
+    // Whether it is an `Rc`'s payload, whose cell says whether its glue ran.
+    counted: i32,
+    next: At<Node>,
+}
+
+pub struct Chunks: forget {
+    cur: usize,
+    end: usize,
+    chunks: At<Chunk>,
+    // The last registered first, in the arena itself.
+    nodes: At<Node>,
+    backing: Backing,
+}
+
+// An arena's chunks double, from 4 KiB to 1 MiB; a larger request has a chunk of its size.
+const CHUNK_MIN_LOG: u32 = 12;
+
+const CHUNK_MAX_LOG: u32 = 20;
+
+// The most an arena raises its chunks' alignment to: a cache line, any vector. A request aligned
+// past it has a chunk of its own.
+const ALIGN_MAX: usize = 128;
+
+// `at` up to a multiple of `align`, a power of two.
+fn padded(at: usize, align: usize) -> usize {
+    (at +% align -% 1) & !(align -% 1)
+}
+
+// `n` bytes as an arena bumps them: in words, one at least.
+fn words(n: usize) -> usize {
+    if n < 8 { 8 } else { padded(n, 8) }
+}
+
+impl Chunks {
+    // The chunk it bumps in: its newest, but for one of a request aligned past `ALIGN_MAX`, which is
+    // first only while there is no other.
+    fn bumps(&self) -> At<Chunk> {
+        if self.chunks.is_none() || self.chunks.get().align() > ALIGN_MAX {
+            At::none()
+        } else {
+            self.chunks
+        }
+    }
+
+    // What its chunks are aligned to.
+    fn aligns(&self) -> usize {
+        let c = self.bumps();
+        if c.is_none() { HEADER } else { c.get().align() }
+    }
+
+    // `size` bytes aligned to `align` of a chunk new to it. The chunk is aligned to `align` too, so
+    // where a bump pads depends on the requests and not on where the backing put its chunks.
+    #[inline(never)]
+    fn refill(&mut self, size: usize, align: usize) -> usize with Backed {
+        let align = if align == 0 { 1 } else { align };
+        if too_large(size +% 64) || too_large(size) || too_large(align *% 4) { out_of_memory() };
+        let need = words(size);
+        let first = padded(HEADER, align);
+        if too_large(first +% need) { out_of_memory() };
+        if self.backing.is_none() { halt("an arena with no backing allocator") };
+        let bumps = self.bumps();
+        if align > ALIGN_MAX {
+            // Behind the one it bumps in, which it goes on with.
+            let at = self.backing.alloc(first +% need, align);
+            let link = if bumps.is_none() { &mut self.chunks } else { &mut bumps.get().next };
+            *link = Chunk::start(at, first +% need, align, *link);
+            return at +% first
+        };
+        let of = self.aligns();
+        if of < align { of = align };
+        let size = chunk_size(if bumps.is_none() { 0 } else { bumps.get().size() }, first +% need);
+        let at = self.backing.alloc(size, of);
+        self.chunks = Chunk::start(at, size, of, self.chunks);
+        self.cur = at +% first +% need;
+        self.end = at +% size;
+        at +% first
+    }
+
+    // `size` bytes aligned to `align`.
+    #[inline(always)]
+    fn alloc(&mut self, size: usize, align: usize) -> usize with Backed {
+        let align = if align == 0 { 1 } else { align };
+        if size == 0 { return nowhere(align) };
+        if !too_large(size) && !self.bumps().is_none() && align <= self.aligns() {
+            let need = words(size);
+            let p = padded(self.cur, align);
+            if p <= self.end && need <= self.end -% p {
+                self.cur = p +% need;
+                return p
+            }
+        };
+        self.refill(size, align)
+    }
+
+    fn register(&mut self, kind: i64, at: usize, counted: Bool) with Backed {
+        let p = self.cur;
+        let size = size_of::<Node>();
+        let p = if p != 0 && size <= self.end -% p {
+            self.cur = p +% size;
+            p
+        } else {
+            self.refill(size, 8)
+        };
+        let n: At<Node> = At(p);
+        let counted = if counted { 1 } else { 0 };
+        *n.get() = Node { _run: 0, kind, at, counted, next: self.nodes };
+        self.nodes = n
+    }
+
+    // Gives its chunks back, the newest first.
+    fn release(&mut self) with Backed {
+        let c = self.chunks;
+        self.cur = 0;
+        self.end = 0;
+        self.chunks = At::none();
+        self.nodes = At::none();
+        while !c.is_none() {
+            let Chunk { next, .. } = c.get();
+            let next = *next;
+            self.backing.free(c.0, c.get().size(), c.get().align());
+            c = next
+        }
+    }
+}
+
+// The size of the chunk after one of `last` bytes, 0 for none, that holds `bytes`.
+fn chunk_size(last: usize, bytes: usize) -> usize {
+    let log: u32 = if last == 0 { CHUNK_MIN_LOG } else { (64 -% last.leading_zeros()).wrap() };
+    if log > CHUNK_MAX_LOG { log = CHUNK_MAX_LOG };
+    while log < CHUNK_MAX_LOG && 1 << (log & 31) < bytes { log +%= 1 };
+    let size = 1usize << (log & 31);
+    if size < bytes { bytes } else { size }
+}
+
+export "C" fn weir_rt_arena_init(a: &mut Chunks, run: usize, env: usize) {
+    *a = Chunks {
+        cur: 0,
+        end: 0,
+        chunks: At::none(),
+        nodes: At::none(),
+        backing: Backing::of(run, env),
+    }
+}
+
+export "C" fn weir_rt_arena_refill_aligned(a: &mut Chunks, size: usize, align: usize) -> usize with
+    Backed,
+{
+    a.refill(size, align)
+}
+
+// What an inline bump of alignment up to 8 calls: of two arguments, for the loops it is called in.
+export "C" fn weir_rt_arena_refill(a: &mut Chunks, size: usize) -> usize with Backed {
+    a.refill(size, 8)
+}
+
+export "C" fn weir_rt_arena_alloc(a: &mut Chunks, size: usize, align: usize) -> usize with Backed {
+    a.alloc(size, align)
+}
+
+// An arena as what another owner's blocks come from: it frees none before its own release.
+export "C" fn weir_rt_arena_backing(env: usize, p: usize, size: usize, align: usize) -> usize with
+    Backed,
+{
+    if p != 0 { return 0 };
+    let a: At<Chunks> = At(env);
+    a.get().alloc(size, align)
+}
+
+// Whether the arena's newest block, `old` bytes at `p`, is one of `n` where it stands. One of no
+// bytes is in no chunk.
+export "C" fn weir_rt_arena_resize(a: &mut Chunks, p: usize, old: usize, n: usize) -> Bool {
+    if a.chunks.is_none() || old == 0 || too_large(old) || too_large(n) { return false };
+    if p +% words(old) != a.cur || a.end -% p < words(n) { return false };
+    a.cur = p +% words(n);
+    true
+}
+
+export "C" fn weir_rt_arena_destroy(a: &mut Chunks) with Backed {
+    a.release()
+}
+
+export "C" fn weir_rt_tracked_register(a: &mut Chunks, kind: i64, at: usize) with Backed {
+    a.register(kind, at, false)
+}
+
+// A tracked arena's release: this takes its values, `weir_rt_tracked_next` gives each whose glue is
+// due, then the arena is destroyed. Compiled code does it by itself where a glue may suspend.
+export "C" fn weir_rt_tracked_take(a: &mut Chunks) -> usize {
+    let first = a.nodes;
+    a.nodes = At::none();
+    first.0
+}
+
+// The next value from `cur` on whose glue is due, that glue in `kind`; 0 after the last.
+export "C" fn weir_rt_tracked_next(cur: &mut usize, kind: &mut i64) -> usize {
+    while *cur != 0 {
+        let n: At<Node> = At(*cur);
+        let Node { kind: of, at, counted, next, .. } = n.get();
+        *cur = next.0;
+        if *counted != 0 {
+            let c = Cell::of(*at).get();
+            if c.done { continue };
+            c.done = true
+        } else if *of == 0 {
+            continue
+        };
+        *kind = *of;
+        return *at
+    };
+    0
+}
+
+// Runs glue `kind` on the value at `p`, with the capabilities the release has.
+effect Glue {
+    fn drop(run: usize, kind: i64, p: usize, caps: usize);
+}
+
+extern "C" fn c_drop(
+    run: Ptr<u8> in foreign,
+    kind: i64,
+    p: usize,
+    caps: usize,
+) with {block} link *run;
+
+handler CGlue: link shared for Glue {
+    fn drop(run, kind, p, caps) {
+        c_drop(ptr_from_addr(run), kind, p, caps)
+    }
+}
+
+export "C" fn weir_rt_tracked_destroy(a: &mut Chunks, caps: usize, glue: usize) with Backed, Glue {
+    let (cur, kind) = (weir_rt_tracked_take(a), 0);
+    loop {
+        let p = weir_rt_tracked_next(&mut cur, &mut kind);
+        if p == 0 { break };
+        Glue.drop(glue, kind, p, caps)
+    };
+    a.release()
+}
+
+// ── Pools ──
+
+// A node's slot. Compiled code tests a handle by the first three fields. `older` and `newer` are
+// slots by number plus one, 0 for none: the list of those with glue, the last registered first; a
+// free one's `older` is the next free.
+struct Slot: forget {
+    generation: u32,
+    // Whether its generations ran out: no node is put there again.
+    retired: u32,
+    at: usize,
+    size: usize,
+    align: u32,
+    kind: u32,
+    older: u32,
+    newer: u32,
+}
+
+pub struct Nodes: forget {
+    slots: At<Slot>,
+    len: u32,
+    cap: u32,
+    free: u32,
+    newest: u32,
+    backing: Backing,
+}
+
+const SLOT: usize = size_of::<Slot>();
+
+const SLOT_ALIGN: usize = align_of::<Slot>();
+
+impl Nodes {
+    // Slot `i`, below `self.len`; the table is another block than the owner.
+    fn slot(&self, i: u32) -> At<Slot> {
+        self.slots.nth(usize::from(i))
+    }
+
+    // A slot no node has: the one freed last, else a new one.
+    #[inline(always)]
+    fn vacant(&mut self) -> u32 with Backed {
+        if self.free != 0 {
+            let i = self.free -% 1;
+            self.free = self.slot(i).get().older;
+            return i
+        };
+        if self.len == self.cap { self.grow() };
+        let i = self.len;
+        self.len = i +% 1;
+        let s = self.slot(i).get();
+        s.generation = 1;
+        s.retired = 0;
+        i
+    }
+
+    #[inline(never)]
+    fn grow(&mut self) with Backed {
+        // A handle has 32 bits for its slot.
+        if self.cap > 0x7FFF_FFFF { out_of_memory() };
+        let cap = if self.cap == 0 { 16 } else { self.cap *% 2 };
+        let to = self.backing.alloc(usize::from(cap) *% SLOT, SLOT_ALIGN);
+        let from = self.slots.0;
+        if from != 0 {
+            copy(from, to, usize::from(self.len) *% SLOT);
+            self.backing.free(from, usize::from(self.cap) *% SLOT, SLOT_ALIGN)
+        };
+        self.slots = At(to);
+        self.cap = cap
+    }
+
+    #[inline(always)]
+    fn alloc(&mut self, size: usize, align: usize) -> (u32, &mut Slot) with Backed {
+        let at = self.backing.alloc(size, align);
+        let i = self.vacant();
+        let s = self.slot(i).get();
+        s.at = at;
+        s.size = size;
+        s.align = align.wrap();
+        s.kind = 0;
+        s.older = 0;
+        s.newer = 0;
+        (i, s)
+    }
+
+    // The next node from `cur` on that has glue, that glue in `kind`; 0 after the last. Glue may
+    // grow the table, so it is read again each time.
+    fn next(&self, cur: &mut i64, kind: &mut i64) -> usize {
+        while *cur != 0 {
+            let s = self.slot((*cur -% 1).wrap()).get();
+            *cur = i64::from(s.older);
+            if s.at != 0 && s.kind != 0 {
+                *kind = i64::from(s.kind);
+                return s.at
+            }
+        };
+        0
+    }
+
+    // Gives back its nodes, by slot, then their table.
+    fn release(&mut self) with Backed {
+        let i = 0u32;
+        while i < self.len {
+            let s = self.slot(i).get();
+            if s.at != 0 {
+                self.backing.free(s.at, s.size, usize::from(s.align));
+                s.at = 0
+            };
+            i +%= 1
+        };
+        if !self.slots.is_none() {
+            self.backing.free(self.slots.0, usize::from(self.cap) *% SLOT, SLOT_ALIGN)
+        };
+        self.empty()
+    }
+
+    fn empty(&mut self) {
+        self.slots = At::none();
+        self.len = 0;
+        self.cap = 0;
+        self.free = 0;
+        self.newest = 0
+    }
+}
+
+export "C" fn weir_rt_pool_init(p: &mut Nodes, run: usize, env: usize) {
+    p.empty();
+    p.backing = Backing::of(run, env)
+}
+
+// What the header a move left behind asks for blocks.
+export "C" fn weir_rt_pool_gone(_env: usize, _p: usize, _size: usize, _align: usize) -> usize {
+    halt("stale pool handle")
+}
+
+// Leaves the header a move copied elsewhere with no slot, so every handle asked of it is stale, its
+// release frees nothing, and an allocation from it halts.
+export "C" fn weir_rt_pool_moved(p: &mut Nodes) {
+    p.empty();
+    p.backing = Backing::of(ptr_addr(fn_addr(weir_rt_pool_gone)), 0)
+}
+
+// A node's handle: its slot, then the generation it was put there at.
+export "C" fn weir_rt_pool_alloc(p: &mut Nodes, size: usize, align: usize) -> u64 with Backed {
+    let (i, s) = p.alloc(size, align);
+    u64::from(i) << 32 | u64::from(s.generation)
+}
+
+// Has the live node of `handle` get glue `kind` at the pool's release.
+export "C" fn weir_rt_pool_register(p: &mut Nodes, handle: u64, kind: i64) {
+    let i: u32 = (handle >> 32).wrap();
+    let s = p.slot(i).get();
+    s.kind = kind.wrap();
+    s.older = p.newest;
+    s.newer = 0;
+    if p.newest != 0 { p.slot(p.newest -% 1).get().newer = i +% 1 };
+    p.newest = i +% 1
+}
+
+// The node of `handle`, out of the pool and its storage the caller's to give back; 0 for a stale one.
+export "C" fn weir_rt_pool_free(p: &mut Nodes, handle: u64) -> usize {
+    let i: u32 = (handle >> 32).wrap();
+    if i >= p.len { return 0 };
+    let s = p.slot(i).get();
+    if s.retired != 0 || s.generation != handle.wrap::<u32>() || s.at == 0 { return 0 };
+    let at = s.at;
+    s.at = 0;
+    if s.kind != 0 {
+        if s.newer != 0 { p.slot(s.newer -% 1).get().older = s.older } else { p.newest = s.older };
+        if s.older != 0 { p.slot(s.older -% 1).get().newer = s.newer };
+        s.kind = 0
+    };
+    s.newer = 0;
+    s.older = 0;
+    if s.generation == u32::MAX {
+        s.retired = 1
+    } else {
+        s.generation +%= 1;
+        s.older = p.free;
+        p.free = i +% 1
+    };
+    at
+}
+
+export "C" fn weir_rt_pool_node_free(p: &mut Nodes, at: usize, size: usize, align: usize) with
+    Backed,
+{
+    p.backing.free(at, size, align)
+}
+
+// A block of the pool's region, a node no handle names: it lives as long as the pool.
+export "C" fn weir_rt_pool_box(p: &mut Nodes, size: usize, align: usize) -> usize with Backed {
+    let (_, s) = p.alloc(size, align);
+    s.at
+}
+
+// A pool as what another owner's blocks come from.
+export "C" fn weir_rt_pool_backing(env: usize, p: usize, size: usize, align: usize) -> usize with
+    Backed,
+{
+    if p != 0 { return 0 };
+    let pool: At<Nodes> = At(env);
+    let (_, s) = pool.get().alloc(size, align);
+    s.at
+}
+
+// The owner behind the pool: a frame taken through a pool is that one's.
+export "C" fn weir_rt_pool_env(p: &mut Nodes) -> usize {
+    p.backing.env
+}
+
+// A pool's release: this gives where `weir_rt_pool_next` starts, which gives each node whose glue is
+// due, then its nodes are given back.
+export "C" fn weir_rt_pool_take(p: &mut Nodes) -> i64 {
+    i64::from(p.newest)
+}
+
+export "C" fn weir_rt_pool_next(p: &mut Nodes, cur: &mut i64, kind: &mut i64) -> usize {
+    p.next(cur, kind)
+}
+
+export "C" fn weir_rt_pool_release(p: &mut Nodes) with Backed {
+    p.release()
+}
+
+export "C" fn weir_rt_pool_destroy(p: &mut Nodes, caps: usize, glue: usize) with Backed, Glue {
+    let (cur, kind) = (i64::from(p.newest), 0);
+    loop {
+        let at = p.next(&mut cur, &mut kind);
+        if at == 0 { break };
+        Glue.drop(glue, kind, at, caps)
+    };
+    p.release()
+}
+
+// ── Counted cells ──
+
+// What is before an `Rc`'s or an `Arc`'s payload.
+struct Cell: forget {
+    count: i64,
+    // Whether the payload's glue ran: at the last handle, or by its region's release.
+    done: Bool,
+}
+
+// The same of an `Arc`, which any thread's handles count.
+struct SharedCell: forget {
+    count: Atomic<i64>,
+    done: Bool,
+}
+
+const CELL: usize = 16;
+
+impl Cell {
+    fn of(payload: usize) -> At<Cell> {
+        At(payload -% CELL)
+    }
+}
+
+// Starts the cell at `at`, before any other thread sees it; its payload's address.
+export "C" fn weir_rt_rc_init(at: usize) -> usize {
+    let c: At<Cell> = At(at);
+    *c.get() = Cell { count: 1, done: false };
+    at +% CELL
+}
+
+export "C" fn weir_rt_rc_register(a: &mut Chunks, kind: i64, payload: usize) with Backed {
+    a.register(kind, payload, true)
+}
+
+export "C" fn weir_rt_rc_inc(payload: usize) {
+    Cell::of(payload).get().count +%= 1
+}
+
+// Whether the handle dropped was the last and the glue is due.
+export "C" fn weir_rt_rc_dec(payload: usize) -> Bool {
+    let c = Cell::of(payload).get();
+    c.count -%= 1;
+    let last = c.count == 0 && !c.done;
+    if last { c.done = true };
+    last
+}
+
+// The handle copied is held, so the count does not reach zero meanwhile.
+export "C" fn weir_rt_arc_inc(payload: usize) {
+    let c: At<SharedCell> = At(payload -% CELL);
+    c.get().count.fetch_add(1, Relaxed);
+}
+
+// A drop releases what its thread did with the payload; the last acquires what every other did,
+// before the glue runs.
+export "C" fn weir_rt_arc_dec(payload: usize) -> Bool {
+    let at: At<SharedCell> = At(payload -% CELL);
+    let c = at.get();
+    if c.count.fetch_sub(1, Release) != 1 { return false };
+    c.count.load(Acquire);
+    if c.done { return false };
+    c.done = true;
+    true
+}
+
+// ── Tests ──
+//
+// Arenas and pools over a backing that watches them: each block is whole, aligned and no other's until
+// its owner is released, and what the backing gave comes back to it as it was given.
+
+const ROOM: usize = 1 << 21;
+
+// What the backing gave and has not back: how many blocks, and a sum of what each was, which comes to 0
+// where each came back as it was given.
+struct Given {
+    at: usize,
+    used: Atomic<usize>,
+    count: Atomic<i64>,
+    sum: Atomic<u64>,
+}
+
+impl Given {
+    fn new(at: usize) -> Given {
+        Given { at, used: atomic(0), count: atomic(0), sum: atomic(0) }
+    }
+
+    fn is_whole(&self) -> Bool {
+        self.used.load(SeqCst) <= ROOM && self.count.load(SeqCst) == 0 && self.sum.load(SeqCst) == 0
+    }
+}
+
+fn mixed(p: usize, size: usize, align: usize) -> u64 {
+    let n = p.wrap::<u64>() *% 0x9E37_79B9_7F4A_7C15 ^ size.wrap::<u64>();
+    n.rotate_left(29) *% 0x5851_F42D_4C95_7F2D ^ align.wrap::<u64>()
+}
+
+handler Watched(g: &Given): shared for Backed {
+    fn back(_by, p, size, align) {
+        if p != 0 {
+            self.g.count.fetch_sub(1, SeqCst);
+            self.g.sum.fetch_sub(mixed(p, size, align), SeqCst);
+            return 0
+        };
+        let at = padded(self.g.at +% self.g.used.load(SeqCst), align);
+        let end = at +% size -% self.g.at;
+        self.g.used.store(end, SeqCst);
+        // Past the room it has, which `is_whole` tells.
+        if ROOM < end { return self.g.at };
+        self.g.count.fetch_add(1, SeqCst);
+        self.g.sum.fetch_add(mixed(at, size, align), SeqCst);
+        // As C gives it: nothing says what is there.
+        for b in bytes_mut(at, size) { *b = 0xDD };
+        at
+    }
+}
+
+// A block that was handed out, filled with its number.
+struct Block: copy {
+    at: usize,
+    size: usize,
+    number: u8,
+}
+
+fn fill(b: Block) {
+    for x in bytes_mut(b.at, b.size) { *x = b.number }
+}
+
+fn whole(b: Block) with Panic {
+    for x in bytes(b.at, b.size) { assert(*x == b.number, "nobody else wrote there") }
+}
+
+fn size() -> usize with Random {
+    let n = match below(8) {
+        0 => 0,
+        1 => below(6000),
+        _ => below(200),
+    };
+    n.wrap::<usize>()
+}
+
+// Room for the backing's blocks and, past them, for the owner.
+fn memory() -> Buf<u8> with Alloc {
+    let m: Buf<u8> = Buf::new();
+    m.resize(ROOM + 8192, 0);
+    m
+}
+
+// Where the node of `handle` is, as compiled code reads it from the pool at `pool`.
+fn node(pool: usize, handle: u64) -> usize {
+    let slots: At<usize> = At(pool);
+    let slot: At<usize> = At(*slots.get() +% (handle >> 32).wrap::<usize>() *% 40);
+    *slot.nth(1).get()
+}
+
+#[test]
+fn an_arenas_blocks_are_its_own_until_its_end() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    let m = memory();
+    for _ in 0..60 {
+        let at = address(&m).next_multiple_of(4096);
+        let g = Given::new(at);
+        let blocks: Buf<Block> = Buf::new();
+        // The glue due at the release, the last first.
+        let due: Buf<(usize, i64)> = Buf::new();
+        {
+            with Watched(&g);
+            let a: &mut Chunks = At(at + ROOM).get();
+            weir_rt_arena_init(a, 1, 2);
+            for k in 0..below(150) {
+                let n = size();
+                let align = 1usize << if below(10) == 0 { below(10) } else { below(5) };
+                let b = Block {
+                    at: weir_rt_arena_alloc(a, n, align),
+                    size: n,
+                    number: k.wrap::<u8>(),
+                };
+                assert_eq(b.at % align, 0);
+                if n == 0 { continue };
+                fill(b);
+                // The newest may grow where it stands, or shrink.
+                let to = size();
+                if below(4) == 0 && weir_rt_arena_resize(a, b.at, n, to) {
+                    b.size = b.size.min(to);
+                    whole(b);
+                    b.size = to;
+                    fill(b)
+                };
+                blocks.push(b);
+                match below(8) {
+                    0 => {
+                        weir_rt_tracked_register(a, k.wrap::<i64>() + 1, b.at);
+                        due.push((b.at, k.wrap::<i64>() + 1))
+                    },
+                    1 => {
+                        let p = weir_rt_rc_init(weir_rt_arena_alloc(a, 24, 8));
+                        weir_rt_rc_register(a, 7, p);
+                        weir_rt_rc_inc(p);
+                        assert(!weir_rt_rc_dec(p), "one handle is left");
+                        // The release runs the glue of one whose handles are not all gone, and of no other.
+                        if coin() {
+                            assert(weir_rt_rc_dec(p), "the last")
+                        } else {
+                            due.push((p, 7))
+                        }
+                    },
+                    _ => (),
+                }
+            };
+            for &b in &blocks { whole(b) };
+            let (cur, kind) = (weir_rt_tracked_take(a), 0);
+            while let Some(d) = due.pop() {
+                assert_eq((weir_rt_tracked_next(&mut cur, &mut kind), kind), d)
+            };
+            assert_eq(weir_rt_tracked_next(&mut cur, &mut kind), 0);
+            weir_rt_arena_destroy(a)
+        };
+        assert(g.is_whole(), "every chunk came back")
+    }
+}
+
+// A node of a pool, its handle and the glue it was registered with.
+struct Kept: copy {
+    handle: u64,
+    block: Block,
+    align: usize,
+    kind: i64,
+}
+
+#[test]
+fn a_pools_handle_is_its_nodes_alone() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(2));
+    let m = memory();
+    for _ in 0..40 {
+        let at = address(&m).next_multiple_of(4096);
+        let g = Given::new(at);
+        {
+            with Watched(&g);
+            let p: &mut Nodes = At(at + ROOM).get();
+            weir_rt_pool_init(p, 1, 2);
+            let (live, stale): (Buf<Kept>, Buf<u64>) = (Buf::new(), Buf::new());
+            for k in 0..below(300) {
+                if below(5) < 3 {
+                    let (n, align) = (below(60).wrap::<usize>() + 1, 1usize << below(7));
+                    let handle = weir_rt_pool_alloc(p, n, align);
+                    let kind = if coin() { k.wrap::<i64>() + 1 } else { 0 };
+                    if kind != 0 { weir_rt_pool_register(p, handle, kind) };
+                    let b = Block { at: node(at + ROOM, handle), size: n, number: k.wrap::<u8>() };
+                    fill(b);
+                    live.push(Kept { handle, block: b, align, kind })
+                } else if let Some(i) = index(live.len()) {
+                    let x = live.remove(i);
+                    let of = weir_rt_pool_free(p, x.handle);
+                    assert_eq((of, of % x.align), (x.block.at, 0));
+                    whole(x.block);
+                    weir_rt_pool_node_free(p, of, x.block.size, x.align);
+                    stale.push(x.handle)
+                };
+                if let Some(i) = index(stale.len()) { assert_eq(weir_rt_pool_free(p, stale[i]), 0) }
+            };
+            // The last registered first.
+            let (cur, kind) = (weir_rt_pool_take(p), 0);
+            for x in live.iter().rev() {
+                whole(x.block);
+                if x.kind == 0 { continue };
+                assert_eq((weir_rt_pool_next(p, &mut cur, &mut kind), kind), (x.block.at, x.kind))
+            };
+            assert_eq(weir_rt_pool_next(p, &mut cur, &mut kind), 0);
+            weir_rt_pool_release(p)
+        };
+        assert(g.is_whole(), "every node came back, and their table")
+    }
+}

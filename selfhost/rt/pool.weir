@@ -1,0 +1,177 @@
+// The threads file ops run on, since no kernel queue says when a disk will answer: each runs an op
+// as the call that blocks, the oldest first, and posts its answer to the worker that had it.
+//
+// An op that got here is never cancelled. Its paths are copied, so that they end in a NUL; its
+// buffer is the program's, lent until the answer is reaped.
+use std::raw::{fn_addr, ptr_addr};
+use std::deque::{Deque};
+use rt::door::{Door};
+use rt::futex::{Condition, Futex, Word, lock, unlock};
+use rt::net::{Bells, FileOps};
+use rt::op::{Answer, Completion, Flight, Landed, Op, paths};
+use rt::sys::{At, Heap, copy, out_of_memory};
+
+const THREADS: u32 = 4;
+
+struct Job: forget copy {
+    door: Door,
+    key: u64,
+    op: Named,
+}
+
+struct Work {
+    held: Atomic<u32>,
+    // Signalled once a job.
+    wanted: [Atomic<u32>; 2],
+    threads: Atomic<u32>,
+    jobs: Deque<Job>,
+}
+
+static WORK: Work;
+
+fn work() -> (Word, Condition, &mut Work) {
+    let at = ptr_addr(WORK);
+    let q: At<Work> = At(at);
+    // The lock is its first word, the condition the two after it.
+    (Word::new(at), Condition::new(at +% 4), q.get())
+}
+
+// ── Threads ──
+
+pub effect Crew {
+    // Starts a thread that runs the C function at `body` for ever: 0 or an errno.
+    fn start(body: usize) -> i32;
+}
+
+extern "C" fn c_create(
+    thread: &mut u64,
+    how: &[u64; 8],
+    body: usize,
+    with_: usize,
+) -> i32 with {block} link "pthread_create";
+
+extern "C" fn c_how(how: &mut [u64; 8]) -> i32 with {block} link "pthread_attr_init";
+
+extern "C" fn c_detached(
+    how: &mut [u64; 8],
+    is: i32,
+) -> i32 with {block} link "pthread_attr_setdetachstate";
+
+extern "C" fn c_mask(
+    how: i32,
+    set: &[u64; 16],
+    old: Option<&mut [u64; 16]>,
+) -> i32 with {block} link "pthread_sigmask";
+
+const SETMASK: i32 = 2;
+
+handler CCrew: link shared for Crew {
+    // Signals go to the program's threads: this one is born with each of them blocked.
+    fn start(body) {
+        let old = [0u64; 16];
+        let _ = c_mask(SETMASK, &[u64::MAX; 16], Some(&mut old));
+        let (thread, how) = (0u64, [0u64; 8]);
+        let _ = c_how(&mut how);
+        let _ = c_detached(&mut how, 1);
+        let e = c_create(&mut thread, &how, body, 0);
+        let _ = c_mask(SETMASK, &old, None);
+        e
+    }
+}
+
+export "C" fn weir_dev_pool_main(_with: usize) -> usize with Alloc, Bells, FileOps, Futex, Heap {
+    let (held, wanted, q) = work();
+    loop {
+        lock(held);
+        let job = loop {
+            if let Some(j) = q.jobs.pop_front() { break j };
+            wanted.wait(held, None)
+        };
+        unlock(held);
+        let a = job.op.run();
+        job.door.post(Completion::new(job.key, a))
+    }
+}
+
+// Under the pool's lock: sees that a thread runs, or answers why none does.
+fn staffed(q: &mut Work) -> i32 with Alloc, Crew {
+    let n = q.threads.load(Relaxed);
+    if n != 0 { return 0 };
+    q.jobs = Deque::new();
+    while n < THREADS {
+        let e = start(ptr_addr(fn_addr(weir_dev_pool_main)));
+        if e != 0 { return if n == 0 { e } else { 0 } };
+        n +%= 1;
+        q.threads.store(n, Release)
+    }
+    0
+}
+
+// Whether a thread of the pool's shares the descriptor table.
+pub fn started() -> Bool {
+    let (_, _, q) = work();
+    q.threads.load(Acquire) != 0
+}
+
+// Leaves `f`, the op `op`, to the pool, which posts its answer to `door`.
+pub fn post(f: Flight, op: &Op, door: Door, landed: &mut Landed) with
+    Alloc {alloc: tail},
+    Crew,
+    Futex,
+    Heap,
+{
+    let (held, wanted, q) = work();
+    lock(held);
+    let e = staffed(q);
+    if e == 0 {
+        let (key, _) = f.lend();
+        q.jobs.push_back(Job { door, key, op: Named::new(op) });
+        wanted.signal(false)
+    } else {
+        landed.end(f, Answer::failed(e))
+    };
+    unlock(held)
+}
+
+// ── Ops whose paths end in a NUL ──
+
+// An op with copies of its paths, both at `copies`, 0 where it has none.
+struct Named: forget copy {
+    op: Op,
+    copies: usize,
+}
+
+impl Named {
+    fn new(op: &Op) -> Named with Heap {
+        let op = *op;
+        let (first, second) = paths(op.code);
+        if !first { return Named { op, copies: 0 } };
+        let room = op.len +% 1;
+        let copies = malloc(room +% (if second { op.len2 +% 1 } else { 0 }));
+        if copies == 0 { out_of_memory() };
+        op.buf = ended(op.buf, op.len, copies);
+        if second { op.buf2 = ended(op.buf2, op.len2, copies +% room) };
+        Named { op, copies }
+    }
+
+    // Runs it and lets its copies go.
+    fn run(self) -> Answer with FileOps, Heap {
+        let val = 0;
+        let ok = FileOps.run(&self.op, &mut val) == 1;
+        if self.copies != 0 { free(self.copies) };
+        Answer::of(if ok { val } else { 0 -% val })
+    }
+}
+
+// Copies the `n` bytes at `from` to `to`, a NUL after them.
+fn ended(from: usize, n: usize, to: usize) -> usize {
+    if n != 0 { copy(from, to, n) };
+    let nul: At<u8> = At(to +% n);
+    *nul.get() = 0;
+    to
+}
+
+// Runs a file op on the calling thread.
+pub fn here(op: &Op) -> Answer with FileOps, Heap {
+    Named::new(op).run()
+}

@@ -1,0 +1,232 @@
+// What joins the runtime's parts where no part of it is C, in the place of what rt.c and rt_dev.c give
+// them: the words they share (words.weir), the names each calls another by, and C's library
+// (libc.weir, process.weir).
+//
+// The parts are libraries of their own, each linked with the others by C's names. A name that rt.c
+// defines for the rest of it starts with `rt_`.
+use std::raw::{fn_addr, ptr_addr};
+use rt::flags::{drain, is_real};
+use rt::libc::{};
+use rt::linux::{EVENT_WORDS, FUTEX, MACHINE};
+use rt::process::{handlers};
+use rt::sys::{At};
+use rt::tools::{};
+use rt::words::{};
+use std::num::{};
+
+// ── The names ──
+
+extern "C" fn enter() link "weir_rt_enter" {}
+
+extern "C" fn leave() link "weir_rt_leave" {}
+
+export "C" fn rt_enter() {
+    enter()
+}
+
+export "C" fn rt_leave() {
+    leave()
+}
+
+extern "C" fn halt_by(why: &[u8]) -> ! link "weir_rt_halt_by" {
+    let _ = why.len();
+    loop {}
+}
+
+export "C" fn rt_halt(why: &[u8]) -> ! {
+    halt_by(why)
+}
+
+extern "C" fn end() link "weir_rt_end" {}
+
+export "C" fn weir_rt_par_escape() -> ! {
+    end();
+    halt_by(b"abort `abort` escaped a `par` branch")
+}
+
+extern "C" fn inconclusive(why: &[u8]) -> ! link "weir_rt_inconclusive" {
+    let _ = why.len();
+    loop {}
+}
+
+export "C" fn weir_rt_deadlock() -> ! {
+    inconclusive(b"deadlock")
+}
+
+export "C" fn rt_deadlock() -> ! {
+    inconclusive(b"deadlock")
+}
+
+export "C" fn rt_threads_limit() -> ! {
+    inconclusive(b"threads limit exhausted")
+}
+
+extern "C" fn park(word: usize) link "weir_rt_lock_park" {
+    let _ = word;
+}
+
+export "C" fn rt_lock_park(word: usize) {
+    park(word)
+}
+
+extern "C" fn wake(w: usize) link "weir_rt_wake_waiter" {
+    let _ = w;
+}
+
+export "C" fn rt_waiter_wake(w: usize) {
+    wake(w)
+}
+
+extern "C" fn flush() link "weir_rt_out_flush_waiting" {}
+
+export "C" fn rt_out_flush() {
+    flush()
+}
+
+extern "C" fn coin() -> Bool link "weir_rt_coin_next" {
+    false
+}
+
+export "C" fn rt_coin() -> Bool {
+    coin()
+}
+
+extern "C" fn stream_out(at: usize, n: usize) link "weir_rt_stream_out" {
+    let _ = at ^ n;
+}
+
+export "C" fn rt_stream_out(b: usize, n: usize) {
+    stream_out(b, n)
+}
+
+extern "C" fn stream_err(at: usize, n: usize) link "weir_rt_stream_err" {
+    let _ = at ^ n;
+}
+
+export "C" fn rt_stream_err(b: usize, n: usize) {
+    stream_err(b, n)
+}
+
+// ── What rt.c knows of the target ──
+
+export "C" fn rt_futex_call() -> i64 {
+    FUTEX
+}
+
+export "C" fn rt_guards() -> Bool {
+    true
+}
+
+export "C" fn rt_dev_machine() -> u32 {
+    MACHINE
+}
+
+export "C" fn rt_dev_tsan() -> Bool {
+    false
+}
+
+export "C" fn rt_epoll_event_words() -> usize {
+    EVENT_WORDS
+}
+
+// ── Threads ──
+
+extern "C" fn create(
+    thread: usize,
+    how: usize,
+    run: usize,
+    with_: usize,
+) -> i32 link "pthread_create" {
+    (thread ^ how ^ run ^ with_).wrap()
+}
+
+extern "C" fn join(thread: usize, result: usize) -> i32 link "pthread_join" {
+    (thread ^ result).wrap()
+}
+
+#[thread_local]
+static MADE: usize;
+
+export "C" fn rt_thread_start(b: usize) -> usize {
+    let t: At<usize> = At::of(MADE);
+    if create(t.0, 0, ptr_addr(fn_addr(weir_rt_guarded_branch)), b) == 0 { *t.get() } else { 0 }
+}
+
+export "C" fn rt_thread_join(thread: usize) {
+    let _ = join(thread, 0);
+}
+
+extern "C" fn guard(handlers: usize) link "weir_rt_guard_thread" {
+    let _ = handlers;
+}
+
+extern "C" fn branch(b: usize) link "weir_rt_branch" {
+    let _ = b;
+}
+
+// A branch on a thread of its own, whose fault handlers run on a stack of their own.
+export "C" fn weir_rt_guarded_branch(b: usize) -> usize {
+    guard(handlers());
+    branch(b);
+    0
+}
+
+// ── The rest ──
+
+extern "C" fn call_futex(
+    n: i64,
+    word: usize,
+    op: i64,
+    was: i64,
+    until: &[i64; 2],
+    a: usize,
+    b: usize,
+) -> i64 link "syscall" {
+    n ^ op ^ was ^ until[0] ^ (word ^ a ^ b).wrap()
+}
+
+#[thread_local]
+static DRAINED: u64;
+
+// Sleeps as long as `--stress-drain-us` says: on a word nobody wakes.
+export "C" fn rt_stress_pause() {
+    let us: i64 = drain().wrap();
+    if us <= 0 { return };
+    let _ = call_futex(
+        FUTEX,
+        ptr_addr(DRAINED),
+        128,
+        0,
+        &[us / 1_000_000, us % 1_000_000 *% 1000],
+        0,
+        0,
+    );
+}
+
+// The snapshot that a MAP descriptor holds, the simulated device's or the machine's; no bytes for any
+// other (R-Path clause 6). A simulated one has a bit that no descriptor of the kernel's has.
+extern "C" fn sim_map(fd: i64, len: usize) -> usize link "weir_rt_sim_map" {
+    fd.wrap::<usize>() ^ len
+}
+
+extern "C" fn dev_map(fd: i64, len: usize) -> usize link "weir_dev_map_bytes" {
+    fd.wrap::<usize>() ^ len
+}
+
+const SIMULATED: i64 = 1 << 40;
+
+// Where no byte is read.
+const NOWHERE: usize = 16;
+
+export "C" fn weir_rt_map_bytes(f: &i64, len: usize) -> usize {
+    if *f & SIMULATED != 0 {
+        enter();
+        let p = sim_map(*f, len);
+        leave();
+        return p
+    };
+    if is_real() { return dev_map(*f, len) };
+    let n: At<usize> = At(len);
+    *n.get() = 0;
+    NOWHERE
+}

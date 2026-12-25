@@ -1,0 +1,242 @@
+// What the runtime stands on: C's heap and threads, and what is still rt.c's. The parts beside this
+// file are compiled by `weirc --library` and linked in the place of rt.c's
+// (docs/research/selfhost-rt.md). They run under every program, so they allocate from nothing but
+// C's heap, panic never and call nothing of std that does.
+//
+// What an op says is what its C function's manual does. A test gives another handler.
+use std::raw::{ptr_addr, ptr_copy, ptr_from_addr, ptr_mut, ptr_slice, ptr_slice_mut};
+use rt::flags::{counts};
+
+// The address of a `T` in memory C gave, or 0 for none.
+pub struct At<T>(pub usize): copy;
+
+impl<T> At<T> {
+    pub fn none() -> At<T> {
+        At(0)
+    }
+
+    pub fn is_none(self) -> Bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn of(p: Ptr<T> in foreign) -> At<T> {
+        At(ptr_addr(p))
+    }
+
+    // The address of the `i`th `T` from here on.
+    pub fn nth(self, i: usize) -> At<T> {
+        At(self.0 +% i *% size_of::<T>())
+    }
+
+    // What is there. Whoever made the address promises a `T` is, for as long as the borrow, or
+    // zeros that are one; and that while this one lives no other of the thread's reaches it.
+    pub fn get(self) -> &mut T {
+        // SAFETY: the promise above.
+        unsafe { ptr_mut(ptr_from_addr::<T>(self.0)) }
+    }
+}
+
+// Copies `n` bytes, neither range the caller's to give another thread nor over the other.
+pub fn copy(from: usize, to: usize, n: usize) {
+    // SAFETY: the promise above.
+    unsafe { ptr_copy(ptr_from_addr::<u8>(from), ptr_from_addr::<u8>(to), n) }
+}
+
+// Zeroes the `n` bytes at `at`, a multiple of 8, the caller's alone.
+pub fn zero(at: usize, n: usize) {
+    let words: At<u64> = At(at);
+    for i in 0..n / 8 { *words.nth(i).get() = 0 }
+}
+
+// The `n` bytes at `at`, none of which is written while the view lives, as whoever asks promises.
+pub fn bytes(at: usize, n: usize) -> &[u8] {
+    // SAFETY: the promise above.
+    unsafe { ptr_slice(ptr_from_addr::<u8>(at), n) }
+}
+
+// The `n` bytes at `at`, the caller's alone while the view lives.
+pub fn bytes_mut(at: usize, n: usize) -> &mut [u8] {
+    // SAFETY: the promise above.
+    unsafe { ptr_slice_mut(ptr_from_addr::<u8>(at), n) }
+}
+
+// The text of a `Str` of the program's, whose length is the word before it.
+pub fn text_of(s: usize) -> &[u8] {
+    bytes(s, *At::<usize>(s -% 8).get())
+}
+
+pub effect Heap {
+    fn malloc(n: usize) -> usize;
+    fn memalign(align: usize, n: usize) -> usize;
+    fn realloc(p: usize, n: usize) -> usize;
+    fn free(p: usize);
+}
+
+extern "C" fn c_malloc(n: usize) -> usize with {block} link "malloc";
+
+extern "C" fn c_posix_memalign(
+    p: &mut usize,
+    align: usize,
+    n: usize,
+) -> i32 with {block} link "posix_memalign";
+
+extern "C" fn c_realloc(p: usize, n: usize) -> usize with {block} link "realloc";
+
+extern "C" fn c_free(p: usize) with {block} link "free";
+
+handler CHeap: link shared for Heap {
+    fn malloc(n) {
+        c_malloc(n)
+    }
+    // 0 where there is none.
+    fn memalign(align, n) {
+        let p = 0usize;
+        if c_posix_memalign(&mut p, align, n) == 0 { p } else { 0 }
+    }
+    fn realloc(p, n) {
+        c_realloc(p, n)
+    }
+    fn free(p) {
+        c_free(p)
+    }
+}
+
+// The one lock over what the runtime's threads share, which a thread may take again while it has it.
+pub effect Runtime {
+    fn enter();
+    fn leave();
+}
+
+extern "C" fn c_enter() with {block} link "rt_enter";
+
+extern "C" fn c_leave() with {block} link "rt_leave";
+
+handler CRuntime: link shared for Runtime {
+    fn enter() {
+        c_enter()
+    }
+    fn leave() {
+        c_leave()
+    }
+}
+
+// Runs the C function at `end` as each thread that asks ends.
+pub effect Thread {
+    // `run`, a C function, by the first caller for `state`, before any other's returns.
+    fn once(state: &mut u32, run: usize);
+    fn key(end: usize) -> u32;
+    fn ends(key: u32);
+}
+
+extern "C" fn c_once(state: &mut u32, run: usize) -> i32 with {block} link "pthread_once";
+
+extern "C" fn c_key_create(key: &mut u32, end: usize) -> i32 with {block} link "pthread_key_create";
+
+extern "C" fn c_setspecific(key: u32, v: usize) -> i32 with {block} link "pthread_setspecific";
+
+handler CThread: link shared for Thread {
+    fn once(state, run) {
+        let _ = c_once(state, run);
+    }
+    fn key(end) {
+        let k = 0u32;
+        let _ = c_key_create(&mut k, end);
+        k
+    }
+    // Any value but null has the key's function run.
+    fn ends(key) {
+        let _ = c_setspecific(key, 1);
+    }
+}
+
+// The pair a region's blocks come from: with no block, `size` bytes aligned to `align`; with one,
+// its return, which answers 0.
+pub struct Backing: copy {
+    run: usize,
+    pub env: usize,
+}
+
+pub effect Backed {
+    fn back(by: Backing, p: usize, size: usize, align: usize) -> usize;
+}
+
+extern "C" fn c_back(
+    run: Ptr<u8> in foreign,
+    env: usize,
+    p: usize,
+    size: usize,
+    align: usize,
+) -> usize with {block} link *run;
+
+handler CBacked: link shared for Backed {
+    fn back(by, p, size, align) {
+        c_back(ptr_from_addr(by.run), by.env, p, size, align)
+    }
+}
+
+impl Backing {
+    pub fn of(run: usize, env: usize) -> Backing {
+        Backing { run, env }
+    }
+
+    pub fn alloc(self, size: usize, align: usize) -> usize with Backed {
+        back(self, 0, size, align)
+    }
+
+    pub fn free(self, p: usize, size: usize, align: usize) with Backed {
+        let _ = back(self, p, size, align);
+    }
+
+    pub fn is_none(self) -> Bool {
+        self.run == 0
+    }
+}
+
+// Whether no object is of `n` bytes: the difference of two addresses in one is an `isize`.
+pub fn too_large(n: usize) -> Bool {
+    n.wrap::<isize>() < 0
+}
+
+// What every block C's heap gives is aligned to.
+pub const ALIGNED: usize = 16;
+
+// A block of no bytes is this address, below any the kernel maps: aligned as asked, never read.
+pub fn nowhere(align: usize) -> usize {
+    if ALIGNED < align { align } else { ALIGNED }
+}
+
+pub fn is_nowhere(p: usize) -> Bool {
+    p <= 4096
+}
+
+extern "C" fn c_halt(why: &[u8]) -> ! link "rt_halt" {
+    let _ = why.len();
+    loop {}
+}
+
+// Ends the run.
+#[cold]
+pub fn halt(why: Str) -> ! {
+    c_halt(why.as_bytes())
+}
+
+#[cold]
+pub fn out_of_memory() -> ! {
+    halt("out of memory")
+}
+
+extern static ALLOCATED: Atomic<u64> link "rt_allocated";
+
+// Notes an allocation of the program's, where the run counts them: threads that all write one word
+// wait for each other.
+pub fn counted() {
+    if counts() {
+        At::of(ALLOCATED).get().fetch_add(1, SeqCst);
+    }
+}
+
+// How many were noted.
+pub fn allocations() -> u64 {
+    At::of(ALLOCATED).get().load(SeqCst)
+}

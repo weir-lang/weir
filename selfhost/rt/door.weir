@@ -1,0 +1,91 @@
+// What of a worker other threads reach: the bell that ends its thread's wait in the kernel, and the
+// completions of what another thread ran for it.
+//
+// Whoever has something for the thread publishes it and then looks whether it sleeps; the thread
+// says that it sleeps and then looks for what was published. Both are sequentially consistent, so
+// one of the two sees the other and no wake is lost.
+use std::raw::{ptr_addr};
+use std::buf::{Buf};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::net::{Bells};
+use rt::op::{Completion, Landed};
+use rt::sys::{At};
+
+struct Shared {
+    // The lock over `posted`.
+    held: Atomic<u32>,
+    sleeping: Atomic<u32>,
+    count: Atomic<u32>,
+    // The bell's descriptor and one, 0 before it is made.
+    bell: i32,
+    // What a ring reads the bell into.
+    _rung: u64,
+    posted: Buf<Completion>,
+}
+
+static DOORS: [Shared; 256];
+
+pub struct Door(At<Shared>): forget copy;
+
+impl Door {
+    // Worker `i`'s, below 256.
+    pub fn of(i: usize) -> Door {
+        let all: At<Shared> = At(ptr_addr(DOORS));
+        Door(all.nth(i))
+    }
+
+    pub fn bell(self) -> Option<i32> {
+        let bell = self.0.get().bell;
+        if bell == 0 { None } else { Some(bell -% 1) }
+    }
+
+    // By the worker's thread, before any other knows of it.
+    pub fn hang(self, bell: i32) with Alloc {
+        let s = self.0.get();
+        s.bell = bell +% 1;
+        s.posted = Buf::new()
+    }
+
+    // Where the word a ring reads the bell into is.
+    pub fn rung(self) -> usize {
+        self.0.0 +% 16
+    }
+
+    pub fn sleeps(self, on: Bool) {
+        self.0.get().sleeping.store(if on { 1 } else { 0 }, SeqCst)
+    }
+
+    // Wakes the thread, once however many ask.
+    pub fn wake(self) with Bells {
+        let s = self.0.get();
+        if s.sleeping.load(SeqCst) == 0 || s.sleeping.swap(0, SeqCst) == 0 { return };
+        ring(s.bell -% 1)
+    }
+
+    pub fn post(self, c: Completion) with Alloc, Bells, Futex {
+        let s = self.0.get();
+        let held = Word::new(self.0.0);
+        lock(held);
+        s.posted.push(c);
+        s.count.fetch_add(1, SeqCst);
+        unlock(held);
+        self.wake()
+    }
+
+    // Moves what was posted to `landed`.
+    #[inline(always)]
+    pub fn collect(self, landed: &mut Landed) with Alloc, Futex {
+        if self.0.get().count.load(SeqCst) != 0 { self.collected(landed) }
+    }
+
+    #[inline(never)]
+    fn collected(self, landed: &mut Landed) with Alloc, Futex {
+        let s = self.0.get();
+        let held = Word::new(self.0.0);
+        lock(held);
+        let posted = replace(&mut s.posted, Buf::new());
+        s.count.store(0, SeqCst);
+        unlock(held);
+        for &c in &posted { landed.add(c) }
+    }
+}

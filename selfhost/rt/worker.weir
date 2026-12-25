@@ -1,0 +1,296 @@
+// A thread's part of the real device. It takes a worker at its first op and keeps it until its
+// branch ends, submits to it and reaps from it alone. Each op in flight has a key, the index of its
+// entry here: a slot's, or a `sys_run`'s, whose thread waits for it.
+//
+// Another thread asks for a cancel by queueing the key and rousing the worker. A worker's lock orders
+// the two: its owner takes an entry's slot out of flight and frees the key with it held, and who
+// cancels reads the slot again with it held before it names the key, so a cancel never reaches a key
+// used again. It nests in the runtime's lock, and nothing is taken while it is held.
+use std::raw::{ptr_addr};
+use std::buf::{Buf};
+use std::num::{};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::host::{ACCEPT, CLOSE, EAGAIN, EMFILE, ENFILE, ENOMEM, FSTAT, Host, LIST, MKDIRAT, OPENAT};
+use rt::host::{POLL, READLINKAT, READ_AT, RECV, REMOVEAT, RENAMEAT, SEND, SHUTDOWN, SIZE, SOCKNAME};
+use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, WORKERS, WRITE_AT, WRITING};
+use rt::slots::{DevOp, Pending, Ran, Table, mine, own_op, shared};
+use rt::sys::{At, Heap, copy, halt, out_of_memory};
+
+pub struct Key: forget {
+    pub table: At<Table>,
+    pub slot: usize,
+    // Where its `sys_run` waits, or none.
+    pub ran: At<Ran>,
+    // Whether its cancel is queued, and whether the kernel was asked.
+    queued: Bool,
+    asked: Bool,
+    // Index + 1 of the next free one.
+    next: usize,
+}
+
+struct Worker {
+    // Its lock, the first word.
+    _held: Atomic<u32>,
+    taken: Bool,
+    keys: At<Key>,
+    room: usize,
+    live: i64,
+    free: usize,
+    // The keys whose cancel others queued. How many, which its owner reads with no lock.
+    cancels: Buf<usize>,
+    queued: Atomic<usize>,
+}
+
+static SEATS: [Worker; 256];
+
+fn worker(seat: i32) -> At<Worker> {
+    let all: At<Worker> = At(ptr_addr(SEATS));
+    all.nth((seat -% 1).wrap())
+}
+
+pub fn lock_worker(seat: i32) with Futex {
+    lock(Word::new(worker(seat).0))
+}
+
+pub fn unlock_worker(seat: i32) with Futex {
+    unlock(Word::new(worker(seat).0))
+}
+
+// ── Seats ──
+
+// Gives this thread a worker, once. 0, or the error where the process has too much open: the thread
+// goes without and tries again at its next op. Under the runtime's lock.
+pub fn sit() -> i64 with Host {
+    let me = mine();
+    if me.seat != 0 { return 0 };
+    for i in 0..WORKERS {
+        let w = worker(i +% 1).get();
+        if w.taken { continue };
+        let e = 0 -% i64::from(attach(i));
+        if 0 < e {
+            if e is EMFILE | ENFILE | ENOMEM | EAGAIN { return e };
+            halt("a device worker could not be attached")
+        };
+        w.taken = true;
+        me.seat = i +% 1;
+        return 0
+    };
+    halt("too many threads use the device")
+}
+
+// Gives this thread's worker back, with no op left on it. Under the runtime's lock.
+pub fn stand() with Host {
+    let me = mine();
+    detach(me.seat -% 1);
+    worker(me.seat).get().taken = false;
+    me.seat = 0
+}
+
+// How many ops are on this thread's worker, if it has one.
+pub fn on_worker() -> i64 {
+    let seat = mine().seat;
+    if seat == 0 { 0 } else { worker(seat).get().live }
+}
+
+// ── Keys, on this thread's worker ──
+
+// A key for the op of slot `slot` of `t`, or for the `sys_run` that waits at `ran`.
+pub fn new_key(t: At<Table>, slot: usize, ran: At<Ran>) -> usize with Futex, Heap {
+    let seat = mine().seat;
+    let w = worker(seat).get();
+    if w.free == 0 { more_keys(seat) };
+    let i = w.free -% 1;
+    let k = w.keys.nth(i).get();
+    w.free = k.next;
+    *k = Key { table: t, slot, ran, queued: false, asked: false, next: 0 };
+    w.live +%= 1;
+    shared().keys.fetch_add(1, Relaxed);
+    i
+}
+
+// Who cancels reads the entries with the lock held, so they move with it held.
+#[inline(never)]
+fn more_keys(seat: i32) with Futex, Heap {
+    let w = worker(seat).get();
+    let old = w.room;
+    let room = if old == 0 { 16usize } else { old *% 2 };
+    let keys: At<Key> = At(malloc(room *% size_of::<Key>()));
+    if keys.is_none() { out_of_memory() };
+    if old != 0 { copy(w.keys.0, keys.0, old *% size_of::<Key>()) };
+    for i in old..room {
+        *keys.nth(i).get() = Key {
+            table: At(0),
+            slot: 0,
+            ran: At(0),
+            queued: false,
+            asked: false,
+            next: if i +% 1 == room { 0 } else { i +% 2 },
+        }
+    };
+    let was = w.keys.0;
+    lock_worker(seat);
+    w.keys = keys;
+    unlock_worker(seat);
+    if was != 0 { free(was) };
+    w.free = old +% 1;
+    w.room = room
+}
+
+// The entry of the completion with key `i`, which is free from here on. A cancel queued for it dies
+// with it. With the worker's lock held.
+pub fn take_key(i: usize) -> (At<Table>, usize, At<Ran>) {
+    let w = worker(mine().seat).get();
+    let k = w.keys.nth(i).get();
+    let was = (k.table, k.slot, k.ran);
+    k.queued = false;
+    k.next = w.free;
+    w.free = i +% 1;
+    w.live -%= 1;
+    shared().keys.fetch_sub(1, Relaxed);
+    was
+}
+
+// ── Cancels, with the worker's lock held ──
+
+// Asks the kernel, once, to cancel the op of key `i` of this thread's worker.
+pub fn ask(i: usize) with Host {
+    let seat = mine().seat;
+    let k = worker(seat).get().keys.nth(i).get();
+    k.queued = false;
+    if !k.asked {
+        k.asked = true;
+        revoke(seat -% 1, i.wrap())
+    }
+}
+
+// Asks for the cancel of key `i` on the worker of `seat`. Whether its owner is to be roused, once
+// the lock is left.
+pub fn ask_owner(seat: i32, i: usize) -> Bool with Alloc, Host {
+    if seat == mine().seat {
+        ask(i);
+        return false
+    };
+    let w = worker(seat).get();
+    let k = w.keys.nth(i).get();
+    if k.queued || k.asked { return false };
+    k.queued = true;
+    w.cancels.push(i);
+    w.queued.store(w.cancels.len(), SeqCst);
+    true
+}
+
+// Whether another thread queued a cancel here.
+pub fn is_asked() -> Bool {
+    worker(mine().seat).get().queued.load(SeqCst) != 0
+}
+
+// Passes the queued cancels on, before any completion is applied. A key that was freed since it was
+// queued, and used again, is not queued: only for the op that is meant is the kernel asked.
+pub fn pass_cancels() with Free, Futex, Host {
+    let seat = mine().seat;
+    let w = worker(seat).get();
+    if w.queued.load(SeqCst) == 0 { return };
+    lock_worker(seat);
+    for &i in &w.cancels { if w.keys.nth(i).get().queued { ask(i) } };
+    w.cancels.clear();
+    w.queued.store(0, Relaxed);
+    unlock_worker(seat)
+}
+
+// ── What a close owes ──
+
+// Of a descriptor, the writes that completed since it was opened, a truncation counted as one, and
+// how many a sync covers: those before it was asked for. A close brings the data to the device
+// first only where they differ.
+struct Synced: copy {
+    wrote: u64,
+    synced: u64,
+}
+
+struct Descriptors {
+    _held: Atomic<u32>,
+    of: Buf<Synced>,
+}
+
+static SYNCED: Descriptors;
+
+// Has `f` change what descriptor `fd` owes, where it is one. The lock is the first word.
+fn with_synced(fd: i64, f: fn(&mut Synced)) with Alloc, Futex {
+    if fd < 0 { return };
+    let at = ptr_addr(SYNCED);
+    let i: usize = fd.wrap();
+    lock(Word::new(at));
+    let d: At<Descriptors> = At(at);
+    let of = &mut d.get().of;
+    while of.len() <= i { of.push(Synced { wrote: 0, synced: 0 }) };
+    if i < of.len() { f(&mut of[i]) };
+    unlock(Word::new(at))
+}
+
+// `p` is about to be submitted: a sync notes the writes before it.
+#[inline]
+pub fn will_run(p: &mut Pending) with Alloc, Futex {
+    if p.op == SYNC { with_synced(p.fd(), |s| { p.seen = s.wrote }) }
+}
+
+// `p` did what it was asked, with result `val`.
+#[inline]
+pub fn did_run(p: &Pending, val: i64) with Alloc, Futex {
+    match p.op {
+        OPENAT if p.x & WRITING != 0 => {
+            let wrote = if p.x & TRUNCATED != 0 { 1u64 } else { 0 };
+            with_synced(val, |s| { *s = Synced { wrote, synced: 0 } })
+        },
+        WRITE_AT => with_synced(p.fd(), |s| { s.wrote +%= 1 }),
+        SYNC => with_synced(p.fd(), |s| if s.synced < p.seen { s.synced = p.seen }),
+        _ => (),
+    }
+}
+
+// Whether the close of `fd` owes a sync; the number may then name another file.
+fn owes(fd: i64) -> Bool with Alloc, Futex {
+    let owes = false;
+    with_synced(fd, |s| {
+        owes = s.wrote != s.synced;
+        *s = Synced { wrote: 0, synced: 0 }
+    });
+    owes
+}
+
+// ── What crosses ──
+
+// `p` for the real device, at an address of this thread's.
+pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
+    let to = own_op();
+    let fd = match p.op {
+        RECV
+        | SEND
+        | READ_AT
+        | WRITE_AT
+        | ACCEPT
+        | POLL
+        | OPENAT
+        | MKDIRAT
+        | REMOVEAT
+        | RENAMEAT
+        | SIZE
+        | LIST
+        | SYNC
+        | STATAT
+        | FSTAT
+        | READLINKAT
+        | SYMLINKAT
+        | SHUTDOWN
+        | SOCKNAME => p.fd(),
+        CLOSE => p.x,
+        _ => -1i64,
+    };
+    let y = if p.op != CLOSE { p.y } else if owes(p.x) { 1i64 } else { 0 };
+    *to.get() = DevOp { op: p.op, fd, buf: p.b, len: p.len, x: p.x, y, buf2: p.b2, len2: p.len2 };
+    to.0
+}
+
+// Submits `p` on this thread's worker.
+pub fn submit_as(p: &Pending, key: usize) with Alloc, Futex, Host {
+    submit(mine().seat -% 1, key.wrap(), crossing(p))
+}

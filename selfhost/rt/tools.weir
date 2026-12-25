@@ -1,0 +1,407 @@
+// What of C's library no part of the runtime calls and Weir's own tools do: files by any path, a
+// directory's entries, new names, and other programs. Each keeps C's promise, as libc.weir's do.
+use std::raw::{fn_addr, ptr_addr};
+use rt::libc::{told, wide};
+use rt::linux;
+use rt::linux::{CHDIR, CLOSE, DIRECTORY, EXECVE, GETAFFINITY, GETDENTS64, GETPID, GETRANDOM, SIGPROCMASK, UNAME, WAIT4, call, open};
+use rt::process::{PAGE, c_clone, map, unmap, exit_at_once};
+use rt::sys::{At, Heap, bytes, bytes_mut, copy};
+use std::num::{};
+
+const ENOENT: i64 = -2;
+
+const EACCES: i64 = -13;
+
+const EEXIST: i64 = -17;
+
+const ENOTDIR: i64 = -20;
+
+const EISDIR: i64 = -21;
+
+const ENOMEM: i64 = -12;
+
+const EINVAL: i64 = -22;
+
+const ENAMETOOLONG: i64 = -36;
+
+// How many bytes a path takes at most, its NUL among them.
+const PATH: usize = 4096;
+
+const CREATE: usize = 0x40;
+
+const EXCLUSIVE: usize = 0x80;
+
+const EMPTIED: usize = 0x200;
+
+const CLOSED_ON_EXEC: usize = 0x8_0000;
+
+const PATH_ALONE: usize = 0x20_0000;
+
+fn close(fd: i64) {
+    let _ = call(CLOSE, fd.wrap(), 0, 0, 0, 0, 0);
+}
+
+// ── Files ──
+
+export "C" fn creat(path: usize, mode: u32) -> i32 {
+    told(open(path, 1 | CREATE | EMPTIED, mode)).wrap()
+}
+
+export "C" fn mkdir(path: usize, mode: u32) -> i32 {
+    told(linux::mkdir(path, mode)).wrap()
+}
+
+export "C" fn chdir(path: usize) -> i32 {
+    told(call(CHDIR, path, 0, 0, 0, 0, 0)).wrap()
+}
+
+export "C" fn rename(from: usize, to: usize) -> i32 {
+    told(linux::rename(from, to)).wrap()
+}
+
+export "C" fn unlink(path: usize) -> i32 {
+    told(linux::unlink(path)).wrap()
+}
+
+export "C" fn rmdir(path: usize) -> i32 {
+    told(linux::rmdir(path)).wrap()
+}
+
+export "C" fn remove(path: usize) -> i32 {
+    let r = linux::unlink(path);
+    if r == EISDIR { rmdir(path) } else { told(r).wrap() }
+}
+
+export "C" fn sched_getaffinity(process: i32, size: usize, to: usize) -> i32 {
+    let r = call(GETAFFINITY, wide(process), size, to, 0, 0, 0);
+    if r < 0 { return told(r).wrap() };
+    // The kernel answers how many bytes it wrote, and C zeroes the others.
+    let wrote: usize = r.wrap();
+    if wrote < size { for b in bytes_mut(to +% wrote, size -% wrote) { *b = 0 } };
+    0
+}
+
+// ── A directory's entries ──
+
+// Of an open one: what the kernel answered last, and how far it was read. The entries follow, each as
+// C's `struct dirent` has it.
+struct Listing: forget {
+    fd: i64,
+    at: usize,
+    len: usize,
+}
+
+const ENTRIES: usize = 32_768;
+
+export "C" fn opendir(path: usize) -> usize with Heap {
+    let fd = told(open(path, DIRECTORY | CLOSED_ON_EXEC, 0));
+    if fd < 0 { return 0 };
+    let d: At<Listing> = At(Heap.malloc(size_of::<Listing>() +% ENTRIES));
+    if d.is_none() {
+        close(fd);
+        let _ = told(ENOMEM);
+        return 0
+    };
+    *d.get() = Listing { fd, at: 0, len: 0 };
+    d.0
+}
+
+export "C" fn readdir(dir: usize) -> usize {
+    let d = At::<Listing>(dir).get();
+    let first = dir +% size_of::<Listing>();
+    if d.at == d.len {
+        let r = told(call(GETDENTS64, d.fd.wrap(), first, ENTRIES, 0, 0, 0));
+        if r <= 0 { return 0 };
+        d.at = 0;
+        d.len = r.wrap()
+    };
+    let e = first +% d.at;
+    // How long the entry is lies after its number and its offset.
+    let long: At<u16> = At(e +% 16);
+    d.at +%= usize::from(*long.get());
+    e
+}
+
+export "C" fn closedir(dir: usize) -> i32 with Heap {
+    let fd = At::<Listing>(dir).get().fd;
+    Heap.free(dir);
+    told(call(CLOSE, fd.wrap(), 0, 0, 0, 0, 0)).wrap()
+}
+
+// ── Names ──
+
+// Writes `text` and then `n` in decimal and a NUL at `to`, which has room for them.
+fn name_of(to: usize, text: &[u8], n: i64) {
+    let n: u64 = n.wrap();
+    let digits = 1usize;
+    let rest = n / 10;
+    while rest != 0 {
+        digits +%= 1;
+        rest = rest / 10
+    };
+    let b = bytes_mut(to, text.len() +% digits +% 1);
+    for &c in text, i in 0.. { if i < b.len() { b[i] = c } };
+    let i = text.len() +% digits;
+    if i < b.len() { b[i] = 0 };
+    let rest = n;
+    while text.len() < i {
+        i -%= 1;
+        if i < b.len() { b[i] = b'0' +% (rest % 10).wrap::<u8>() };
+        rest = rest / 10
+    }
+}
+
+// The kernel's own name of the file that `path` opens has no link on it.
+export "C" fn realpath(path: usize, to: usize) -> usize {
+    let fd = told(open(path, PATH_ALONE | CLOSED_ON_EXEC, 0));
+    if fd < 0 || to == 0 { return 0 };
+    name_of(to, b"/proc/self/fd/", fd);
+    let n = linux::readlink(to, to, PATH);
+    close(fd);
+    if n < 0 || n.wrap::<usize>() == PATH {
+        let _ = told(if n < 0 { n } else { ENAMETOOLONG });
+        return 0
+    };
+    let end: At<u8> = At(to +% n.wrap::<usize>());
+    *end.get() = 0;
+    to
+}
+
+fn length(at: usize) -> usize {
+    let n = 0usize;
+    while *At::<u8>(at +% n).get() != 0 { n +%= 1 };
+    n
+}
+
+const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AZ";
+
+// Gives the six `X` that end the path at `at` letters by chance; false where they are not six `X`.
+fn new_name(at: usize, first: Bool) -> Bool {
+    let n = length(at);
+    if n < 6 { return false };
+    let end = bytes_mut(at +% n -% 6, 6);
+    if first && end.iter().any(|&c| c != b'X') { return false };
+    // A few bits of each byte the kernel gives are the letter.
+    if call(GETRANDOM, at +% n -% 6, 6, 0, 0, 0, 0) != 6 { return false };
+    for c in end { *c = LETTERS.get(usize::from(*c & 63)).copied() ?? b'X' };
+    true
+}
+
+const TRIES: usize = 100;
+
+export "C" fn mkstemp(path: usize) -> i32 {
+    for i in 0..TRIES {
+        if !new_name(path, i == 0) { return told(EINVAL).wrap() };
+        let r = open(path, 2 | CREATE | EXCLUSIVE, 0o600);
+        if r != EEXIST { return told(r).wrap() }
+    };
+    told(EEXIST).wrap()
+}
+
+export "C" fn mkdtemp(path: usize) -> usize {
+    for i in 0..TRIES {
+        if !new_name(path, i == 0) {
+            let _ = told(EINVAL);
+            return 0
+        };
+        let r = linux::mkdir(path, 0o700);
+        if r != EEXIST { return if told(r) < 0 { 0 } else { path } }
+    };
+    let _ = told(EEXIST);
+    0
+}
+
+// ── Other programs ──
+
+export "C" fn uname(to: usize) -> i32 {
+    told(call(UNAME, to, 0, 0, 0, 0, 0)).wrap()
+}
+
+export "C" fn getpid() -> i32 {
+    call(GETPID, 0, 0, 0, 0, 0, 0).wrap()
+}
+
+export "C" fn waitpid(process: i32, status: usize, how: i32) -> i32 {
+    told(call(WAIT4, wide(process), status, wide(how), 0, 0, 0)).wrap()
+}
+
+// What a new program does before it runs, the caller's own 80 bytes: the first and the last to do.
+struct Actions: forget {
+    first: At<Opened>,
+    last: At<Opened>,
+}
+
+// A file opened as `fd`. Its path follows.
+struct Opened: forget {
+    next: At<Opened>,
+    fd: i32,
+    flags: i32,
+    mode: u32,
+}
+
+export "C" fn posix_spawn_file_actions_init(actions: usize) -> i32 {
+    *At::<Actions>(actions).get() = Actions { first: At(0), last: At(0) };
+    0
+}
+
+export "C" fn posix_spawn_file_actions_addopen(
+    actions: usize,
+    fd: i32,
+    path: usize,
+    flags: i32,
+    mode: u32,
+) -> i32 with Heap {
+    let n = length(path) +% 1;
+    let o: At<Opened> = At(Heap.malloc(size_of::<Opened>() +% n));
+    if o.is_none() { return (0 -% ENOMEM).wrap() };
+    *o.get() = Opened { next: At(0), fd, flags, mode };
+    copy(path, o.nth(1).0, n);
+    let a = At::<Actions>(actions).get();
+    if a.first.is_none() { a.first = o } else { a.last.get().next = o };
+    a.last = o;
+    0
+}
+
+export "C" fn posix_spawn_file_actions_destroy(actions: usize) -> i32 with Heap {
+    let a = At::<Actions>(actions).get();
+    while !a.first.is_none() {
+        let o = a.first;
+        a.first = o.get().next;
+        Heap.free(o.0)
+    };
+    0
+}
+
+// What the new process reads as it runs in its parent's memory, the parent waiting: at the start of a
+// mapping whose end is its stack. Room for a path follows.
+struct Spawn: forget {
+    file: usize,
+    actions: At<Actions>,
+    args: usize,
+    env: usize,
+    // Where programs are looked for, or 0.
+    dirs: usize,
+    // The kernel's answer where it started nothing.
+    failed: i64,
+}
+
+const SPAWN: usize = 16 * PAGE;
+
+// Where, above the stack, the signals that the parent held back before are.
+const HELD: usize = SPAWN - 64;
+
+fn hold_back(signals: usize, was: usize) {
+    let _ = call(SIGPROCMASK, 2, signals, was, 8, 0, 0);
+}
+
+extern "C" fn variable(name: Str) -> usize link "getenv" {
+    let _ = name;
+    0
+}
+
+// CLONE_VM, CLONE_VFORK, and SIGCHLD as it ends.
+const NEW_PROCESS: usize = 0x4100 | 17;
+
+fn run_at(path: usize, s: &Spawn) -> i64 {
+    call(EXECVE, path, s.args, s.env, 0, 0, 0)
+}
+
+// Runs the file in the first of the directories that has it, and answers why none ran.
+fn run_from_dirs(s: &Spawn, path: usize) -> i64 {
+    let file = length(s.file) +% 1;
+    let failed = ENOENT;
+    let dir = s.dirs;
+    loop {
+        let n = 0usize;
+        let after = *At::<u8>(dir).get();
+        while after != 0 && after != b':' {
+            n +%= 1;
+            after = *At::<u8>(dir +% n).get()
+        };
+        if n +% 1 +% file <= PATH {
+            copy(dir, path, n);
+            // An empty one is where the process is.
+            let to = path +% n;
+            if n != 0 {
+                *At::<u8>(to).get() = b'/';
+                to +%= 1
+            };
+            copy(s.file, to, file);
+            match run_at(path, s) {
+                ENOENT | ENOTDIR => (),
+                EACCES => failed = EACCES,
+                r => return r,
+            }
+        };
+        if after == 0 { return failed };
+        dir +%= n +% 1
+    }
+}
+
+// Does the `Actions`; false where one fails.
+fn opened(s: &mut Spawn) -> Bool {
+    let o = if s.actions.is_none() { At(0) } else { s.actions.get().first };
+    while !o.is_none() {
+        let a = o.get();
+        let r = open(o.nth(1).0, a.flags.wrap::<u32>().wrap(), a.mode);
+        if 0 <= r && r != i64::from(a.fd) {
+            let fd = r;
+            r = linux::duplicate(fd.wrap(), wide(a.fd));
+            close(fd)
+        };
+        if r < 0 {
+            s.failed = r;
+            return false
+        };
+        o = a.next
+    };
+    true
+}
+
+// What the new process does, on its own stack.
+export "C" fn weir_rt_spawned(at: usize) {
+    let s = At::<Spawn>(at).get();
+    if opened(s) {
+        hold_back(at +% HELD, 0);
+        let named = bytes(s.file, length(s.file)).contains(&b'/');
+        s.failed = if named || s.dirs == 0 {
+            run_at(s.file, s)
+        } else {
+            run_from_dirs(s, at +% size_of::<Spawn>())
+        }
+    };
+    exit_at_once(127)
+}
+
+export "C" fn posix_spawnp(
+    process: usize,
+    file: usize,
+    actions: usize,
+    _attributes: usize,
+    args: usize,
+    env: usize,
+) -> i32 {
+    let at = map(SPAWN);
+    if at == 0 { return (0 -% ENOMEM).wrap() };
+    let s = At::<Spawn>(at).get();
+    s.file = file;
+    s.actions = At(actions);
+    s.args = args;
+    s.env = env;
+    s.dirs = variable("PATH");
+    // None of the program's handlers runs in the new process while the two share their memory.
+    let held = at +% HELD;
+    *At::<u64>(held).nth(1).get() = 0xFFFF_FFFF_FFFF_FFFF;
+    hold_back(held +% 8, held);
+    let r = c_clone(NEW_PROCESS, held, 0, 0, ptr_addr(fn_addr(weir_rt_spawned)), at);
+    hold_back(held, 0);
+    let failed = if r < 0 { r } else { s.failed };
+    if 0 <= r && failed < 0 {
+        // The one that ran nothing.
+        let _ = call(WAIT4, r.wrap(), 0, 0, 0, 0, 0);
+    };
+    unmap(at, SPAWN);
+    if failed < 0 { return (0 -% failed).wrap() };
+    if process != 0 { *At::<i32>(process).get() = r.wrap() };
+    0
+}

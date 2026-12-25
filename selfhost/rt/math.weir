@@ -1,0 +1,302 @@
+// The float functions a compiler calls where the machine's baseline has no instruction for them, under C's
+// names: the roundings to a whole number, the remainder and the fused multiply-add. Each result is
+// the exact one rounded once, to nearest and to even, so they answer what the instructions do.
+use std::num::{};
+
+const SIGN: u64 = 1 << 63;
+
+const FRACTION: u64 = (1 << 52) - 1;
+
+const ONE: u64 = 1 << 52;
+
+const EXPONENT: i32 = 0x7FF;
+
+// The exponent of its leading bit, 1024 for an infinity or none.
+fn exponent(b: u64) -> i32 {
+    ((b >> 52).wrap::<i32>() & EXPONENT) -% 1023
+}
+
+// By `n` bits, from 0 to 63.
+fn left(m: u64, n: i32) -> u64 {
+    m << (n.wrap::<u64>() & 63)
+}
+
+fn right(m: u64, n: i32) -> u64 {
+    m >> (n.wrap::<u64>() & 63)
+}
+
+fn signed_as(x: f64, like: f64) -> f64 {
+    f64::from_bits(x.to_bits() & !SIGN | like.to_bits() & SIGN)
+}
+
+// ── Whole numbers ──
+
+fn trunc(x: f64) -> f64 {
+    let b = x.to_bits();
+    let e = exponent(b);
+    if e < 0 { return f64::from_bits(b & SIGN) };
+    if 52 <= e { return x };
+    f64::from_bits(b & !right(FRACTION, e))
+}
+
+fn floor(x: f64) -> f64 {
+    let t = trunc(x);
+    if x < t { t - 1.0 } else { t }
+}
+
+fn ceil(x: f64) -> f64 {
+    let t = trunc(x);
+    // Below 0 and above -1 the answer is -0.
+    if t < x { signed_as(t + 1.0, x) } else { t }
+}
+
+fn away(t: f64, x: f64) -> f64 {
+    t + signed_as(1.0, x)
+}
+
+// A half goes away from 0.
+fn round(x: f64) -> f64 {
+    let t = trunc(x);
+    if signed_as(x - t, 1.0) >= 0.5 { away(t, x) } else { t }
+}
+
+// A half goes to the even one.
+fn even(x: f64) -> f64 {
+    let t = trunc(x);
+    let d = signed_as(x - t, 1.0);
+    let half = t * 0.5;
+    if d > 0.5 || d == 0.5 && trunc(half) != half { away(t, x) } else { t }
+}
+
+pub export "C" fn c_trunc(x: f64) -> f64 link "trunc" {
+    trunc(x)
+}
+
+pub export "C" fn c_floor(x: f64) -> f64 link "floor" {
+    floor(x)
+}
+
+pub export "C" fn c_ceil(x: f64) -> f64 link "ceil" {
+    ceil(x)
+}
+
+pub export "C" fn c_round(x: f64) -> f64 link "round" {
+    round(x)
+}
+
+pub export "C" fn roundeven(x: f64) -> f64 {
+    even(x)
+}
+
+export "C" fn rint(x: f64) -> f64 {
+    even(x)
+}
+
+export "C" fn nearbyint(x: f64) -> f64 {
+    even(x)
+}
+
+// Every `f32` is an `f64`, and so is each answer.
+
+pub export "C" fn truncf(x: f32) -> f32 {
+    trunc(x.nearest::<f64>()).nearest()
+}
+
+pub export "C" fn floorf(x: f32) -> f32 {
+    floor(x.nearest::<f64>()).nearest()
+}
+
+pub export "C" fn ceilf(x: f32) -> f32 {
+    ceil(x.nearest::<f64>()).nearest()
+}
+
+pub export "C" fn roundf(x: f32) -> f32 {
+    round(x.nearest::<f64>()).nearest()
+}
+
+export "C" fn roundevenf(x: f32) -> f32 {
+    even(x.nearest::<f64>()).nearest()
+}
+
+export "C" fn rintf(x: f32) -> f32 {
+    even(x.nearest::<f64>()).nearest()
+}
+
+export "C" fn nearbyintf(x: f32) -> f32 {
+    even(x.nearest::<f64>()).nearest()
+}
+
+// ── A finite number that is not 0, taken apart ──
+
+// `m` times 2 to the `e`; `m` has its leading bit at 52.
+struct Parts: copy {
+    m: u64,
+    e: i32,
+}
+
+fn parts(x: f64) -> Parts {
+    let b = x.to_bits();
+    let f = b & FRACTION;
+    let e = (b >> 52).wrap::<i32>() & EXPONENT;
+    if e != 0 { return Parts { m: f | ONE, e: e -% 1075 } };
+    let up: i32 = f.leading_zeros().wrap::<i32>() -% 11;
+    Parts { m: left(f, up), e: -1074 -% up }
+}
+
+fn is_finite(x: f64) -> Bool {
+    exponent(x.to_bits()) != 1024
+}
+
+// `m` times 2 to the `e` rounded, with the sign of `sign`. The leading bit of `m` is its first, and
+// its last stands for all below it.
+fn packed(sign: u64, m: u64, e: i32) -> f64 {
+    let top = e +% 63;
+    if 1023 < top { return f64::from_bits(sign | 0x7FF << 52) };
+    // Fewer than 53 bits are kept of one below the least normal number.
+    let below = if top < -1022 { -1022 -% top } else { 0 };
+    let drop = 11 +% below;
+    if 64 < drop { return f64::from_bits(sign) };
+    let (q, rest) = if drop == 64 { (0u64, m) } else { (right(m, drop), left(m, 64 -% drop)) };
+    let up = SIGN < rest || rest == SIGN && q & 1 != 0;
+    if up { q +%= 1 };
+    // The bit at 52, which is not stored, adds one to the exponent; so does a carry into it.
+    let exponent = if below == 0 { (top +% 1022).wrap::<u64>() << 52 } else { 0u64 };
+    f64::from_bits(sign | exponent +% q)
+}
+
+// ── The remainder ──
+
+fn remainder(x: f64, y: f64) -> f64 {
+    if x == 0.0 && y != 0.0 && !y.is_nan() { return x };
+    if !is_finite(x) || y == 0.0 || y.is_nan() { return (x * y) / (x * y) };
+    if !is_finite(y) || signed_as(x, 1.0) < signed_as(y, 1.0) { return x };
+    let a = parts(x);
+    let b = parts(y);
+    // Eleven bits of the difference of the exponents at a time, as many as 64 bits have room for.
+    let more = a.e -% b.e;
+    let m = a.m;
+    if b.m == 0 { return x };
+    if more == 0 { m = m % b.m };
+    while 0 < more {
+        let n = if more < 11 { more } else { 11 };
+        m = left(m % b.m, n) % b.m;
+        more -%= n
+    };
+    let sign = x.to_bits() & SIGN;
+    if m == 0 { return f64::from_bits(sign) };
+    let up = m.leading_zeros().wrap::<i32>();
+    packed(sign, left(m, up), b.e -% up)
+}
+
+pub export "C" fn fmod(x: f64, y: f64) -> f64 {
+    remainder(x, y)
+}
+
+pub export "C" fn fmodf(x: f32, y: f32) -> f32 {
+    remainder(x.nearest::<f64>(), y.nearest::<f64>()).nearest()
+}
+
+// ── The fused multiply-add ──
+
+struct Wide: copy {
+    hi: u64,
+    lo: u64,
+}
+
+impl Wide {
+    // By `n` to the right, its last bit set where any that left was.
+    fn down(self, n: i32) -> Wide {
+        if n == 0 { return self };
+        if 128 <= n { return Wide { hi: 0, lo: 1 } };
+        let (hi, lo, lost) = if n < 64 {
+            let up = 64 -% n;
+            (right(self.hi, n), right(self.lo, n) | left(self.hi, up), left(self.lo, up))
+        } else if n == 64 {
+            (0u64, self.hi, self.lo)
+        } else {
+            (0u64, right(self.hi, n), self.lo | left(self.hi, 128 -% n))
+        };
+        Wide { hi, lo: if lost == 0 { lo } else { lo | 1 } }
+    }
+
+    fn plus(self, o: Wide) -> Wide {
+        let lo = self.lo +% o.lo;
+        Wide { hi: self.hi +% o.hi +% (if lo < o.lo { 1 } else { 0 }), lo }
+    }
+
+    fn minus(self, o: Wide) -> Wide {
+        Wide { hi: self.hi -% o.hi -% (if self.lo < o.lo { 1 } else { 0 }), lo: self.lo -% o.lo }
+    }
+
+    fn is_below(self, o: Wide) -> Bool {
+        self.hi < o.hi || self.hi == o.hi && self.lo < o.lo
+    }
+}
+
+fn fused(x: f64, y: f64, z: f64) -> f64 {
+    if x == 0.0 || y == 0.0 || !is_finite(x) || !is_finite(y) { return x * y + z };
+    // A product too small to say keeps its sign.
+    if z == 0.0 { return x * y };
+    if !is_finite(z) { return z + z };
+    let a = parts(x);
+    let b = parts(y);
+    let c = parts(z);
+    // The leading bit of each is at 124 or 125, so the sum has room, and the bits below those that
+    // either has are 0: what a shift loses can matter only where nothing cancels.
+    let hi = a.m.mul_high(b.m);
+    let lo = a.m *% b.m;
+    let p = Wide { hi: hi << 20 | lo >> 44, lo: lo << 20 };
+    let e = a.e +% b.e -% 20;
+    let q = Wide { hi: c.m << 9, lo: 0 };
+    let d = e -% (c.e -% 73);
+    if 0 <= d {
+        q = q.down(d)
+    } else {
+        p = p.down(0 -% d);
+        e = c.e -% 73
+    };
+    let sign = (x.to_bits() ^ y.to_bits()) & SIGN;
+    let r = p.plus(q);
+    if sign != z.to_bits() & SIGN {
+        if p.is_below(q) {
+            sign ^= SIGN;
+            r = q.minus(p)
+        } else {
+            r = p.minus(q)
+        }
+    };
+    if r.hi == 0 && r.lo == 0 { return 0.0 };
+    // Its leading bit first.
+    if r.hi == 0 {
+        let up = r.lo.leading_zeros().wrap::<i32>();
+        return packed(sign, left(r.lo, up), e -% up)
+    };
+    let up = r.hi.leading_zeros().wrap::<i32>();
+    let m = r.hi;
+    let rest = r.lo;
+    if up != 0 {
+        m = left(r.hi, up) | right(r.lo, 64 -% up);
+        rest = left(r.lo, up)
+    };
+    packed(sign, if rest == 0 { m } else { m | 1 }, e +% 64 -% up)
+}
+
+pub export "C" fn fma(x: f64, y: f64, z: f64) -> f64 {
+    fused(x, y, z)
+}
+
+pub export "C" fn fmaf(x: f32, y: f32, z: f32) -> f32 {
+    // The product is exact. The sum is rounded to odd, so that the second rounding is as the only
+    // one: `lost` is what the first left out.
+    let p = x.nearest::<f64>() * y.nearest::<f64>();
+    let z = z.nearest::<f64>();
+    let s = p + z;
+    let of_z = s - p;
+    let lost = (p - (s - of_z)) + (z - of_z);
+    let b = s.to_bits();
+    if is_finite(s) && lost != 0.0 && b & 1 == 0 {
+        let outward = (0.0 < lost) == (0.0 < s);
+        b = if outward { b +% 1 } else { b -% 1 }
+    };
+    f64::from_bits(b).nearest()
+}

@@ -1,0 +1,108 @@
+// `rt::op`: what an op's operands ask for on every device, and the order answers are reaped in.
+use std::buf::{Buf};
+use std::rand::{Xoshiro, XoshiroRandom, below, next_u64};
+use std::test::{assert, assert_eq};
+use rt::op::{Address, Answer, CONNECT, Completion, EINVAL, Flight, LISTEN, Landed, Op, POLL};
+use rt::op::{READ_AT, RENAMEAT, Request, SHUTDOWN, SOCKNAME, STATAT, TIMEOUT, WRITE_AT, paths};
+use rt::pile::{address};
+use rt::sys::{At};
+
+fn op(code: i64, x: i64, y: i64) -> Op {
+    Op { code, fd: 7, buf: 0, len: 0, x, y, buf2: 0, len2: 0 }
+}
+
+// An address as an op has it: the port in the low 16 bits, 127.0.0.1's four above.
+fn packed(ip: u32, port: u16) -> i64 {
+    (u64::from(ip) << 16 | u64::from(port)).wrap::<i64>()
+}
+
+#[test]
+fn an_address_is_the_same_to_c_and_back() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..200 {
+        let (ip, port) = (next_u64().wrap::<u32>(), below(65535).wrap::<u16>() + 1);
+        let Ok(Connect(a)) = Request::read(&op(CONNECT, packed(ip, port), 0)) else {
+            Panic.panic("an address")
+        };
+        let [first, rest] = a.sockaddr();
+        // The family, then the port and the IP, the high byte first.
+        assert_eq(first & 0xFFFF, 2);
+        assert_eq(first >> 16 & 0xFF, u64::from(port >> 8));
+        assert_eq(first >> 32 & 0xFF, u64::from(ip >> 24));
+        assert_eq(first >> 56, u64::from(ip & 0xFF));
+        assert_eq(rest, 0);
+        let b = Address::of_sockaddr([first, rest]).expect("an address");
+        assert_eq(b.sockaddr()[0], first);
+        let [family, _, low, high, i, _, _, l] = b.record();
+        assert_eq(family, 4);
+        assert_eq(u16::from(low) | u16::from(high) << 8, port);
+        assert_eq((i, l), ((ip >> 24).wrap::<u8>(), ip.wrap::<u8>()))
+    }
+    assert(Address::of_sockaddr([10, 0]) is None, "another family")
+}
+
+#[test]
+fn an_operand_outside_its_domain_is_refused() with Panic, Free {
+    for (code, x, y) in [
+        (READ_AT, -1, 0),
+        (WRITE_AT, -1, 0),
+        (CONNECT, packed(1, 0), 0),
+        (CONNECT, 1 << 48, 0),
+        (LISTEN, packed(1, 80), 0),
+        (LISTEN, -1, 1),
+        (POLL, 0, 0),
+        (POLL, 2, 0),
+        (SHUTDOWN, 3, 0),
+        (SHUTDOWN, -1, 0),
+        (SOCKNAME, 2, 0),
+        (STATAT, 2, 0),
+        (99, 0, 0),
+    ] { assert_eq(Request::read(&op(code, x, y)).err(), Some(EINVAL)) };
+    assert(Request::read(&op(LISTEN, packed(0, 0), 1)).is_ok(), "any port will do to listen");
+    // The kernel's own bound on a backlog.
+    let Ok(Listen { backlog, .. }) = Request::read(&op(LISTEN, 0, i64::MAX)) else {
+        Panic.panic("a backlog")
+    };
+    assert_eq(backlog, i32::MAX);
+    assert_eq(paths(RENAMEAT), (true, true));
+    assert_eq(paths(TIMEOUT), (false, false))
+}
+
+// What is kept is reaped first, whatever room each reap has.
+#[test]
+fn answers_are_reaped_in_the_order_they_landed() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(2));
+    let l = Landed::new();
+    let block: Buf<u8> = Buf::new();
+    block.resize(64 * size_of::<Completion>(), 0);
+    let at = address(&block).next_multiple_of(8);
+    let got: Buf<Completion> = Buf::new();
+    let made = 0u64;
+    let lands = |l: &mut Landed| {
+        for _ in 0..below(6) {
+            let a = if made % 3 == 0 { Answer::failed(5) } else { Answer::of(made.wrap::<i64>()) };
+            if made % 2 == 0 {
+                l.end(Flight::new(made, Request::Accept(1)), a)
+            } else {
+                l.back(made, a)
+            };
+            made += 1
+        }
+    };
+    for _ in 0..500 {
+        lands(&mut l);
+        let room = below(8).wrap::<usize>();
+        l.open(At(at), room);
+        lands(&mut l);
+        let n = room - l.room();
+        l.close();
+        let to: At<Completion> = At(at);
+        for k in 0..n { got.push(*to.nth(k).get()) }
+    }
+    while let Some(c) = l.next() { got.push(c) };
+    assert_eq(u64::from(got.len()), made);
+    for &c in &got, k in 0u64.. {
+        let a = if k % 3 == 0 { Answer::failed(5) } else { Answer::of(k.wrap::<i64>()) };
+        assert_eq(c, Completion::new(k, a))
+    }
+}

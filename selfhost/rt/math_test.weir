@@ -1,0 +1,134 @@
+// `rt::math` against the language's own float operations, which where a compiler has C's library, or an
+// instruction, are not these functions; and against what defines each, which holds anywhere.
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin, next_u64};
+use std::test::{assert, assert_eq};
+use rt::math::{c_ceil, ceilf, c_floor, floorf, fma, fmaf, fmod, fmodf, c_round, roundeven, roundf, c_trunc, truncf};
+
+const SIGN: u64 = 1 << 63;
+
+// A float of an exponent `most` or less from 1's, few of its bits set as often as many.
+fn near(most: u64) -> f64 with Random, Panic {
+    let up = next_u64() % (most + 1);
+    let e = if coin() { 1023 + up } else { 1023 - up };
+    let m = next_u64() >> 12;
+    let m = match below(4) {
+        0 => 0,
+        1 => m << below(52) & 0xF_FFFF_FFFF_FFFF,
+        2 => 0xF_FFFF_FFFF_FFFF - below(3),
+        _ => m,
+    };
+    f64::from_bits((if coin() { SIGN } else { 0 }) | e << 52 | m)
+}
+
+// Any float: the least there are and those that are no number too.
+fn any() -> f64 with Random, Panic {
+    match below(8) {
+        0 => f64::from_bits(next_u64() & SIGN | below(4)),
+        1 => f64::from_bits(next_u64() & SIGN | next_u64() >> (12 + below(40))),
+        2 => f64::from_bits(next_u64() & SIGN | (0x7FF << 52) - below(3)),
+        3 => f64::from_bits(next_u64()),
+        4 => near(1),
+        _ => near(1000),
+    }
+}
+
+fn single(x: f64) -> f32 {
+    x.nearest::<f32>()
+}
+
+fn same(got: f64, want: f64) with Panic {
+    assert(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "one float")
+}
+
+fn same_f(got: f32, want: f32) with Panic {
+    assert(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "one float")
+}
+
+#[test]
+fn a_whole_number_is_the_nearest_on_its_side() with Free, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..20000 {
+        let x = if coin() { near(54) } else { any() };
+        same(c_trunc(x), x.trunc());
+        same(c_floor(x), x.floor());
+        same(c_ceil(x), x.ceil());
+        same(c_round(x), x.round());
+        let e = roundeven(x);
+        if x.is_nan() || x.abs() >= 4503599627370496.0 {
+            same(e, x)
+        } else {
+            let d = (x - e).abs();
+            assert(e.trunc() == e && d <= 0.5, "a whole number by it");
+            if d == 0.5 { assert((e / 2.0).trunc() == e / 2.0, "of two as near, the even one") };
+            assert_eq(e.to_bits() & SIGN, x.to_bits() & SIGN)
+        };
+        let y = single(x);
+        same_f(truncf(y), y.trunc());
+        same_f(floorf(y), y.floor());
+        same_f(ceilf(y), y.ceil());
+        same_f(roundf(y), y.round())
+    }
+}
+
+#[test]
+fn the_remainder_is_exact() with Free, Panic {
+    with XoshiroRandom(Xoshiro::seed(2));
+    for _ in 0..10000 {
+        let far = coin();
+        let (x, y) = if far { (any(), any()) } else { (near(30), near(30)) };
+        let r = fmod(x, y);
+        same(r, x % y);
+        if !(x - x).is_nan() && !y.is_nan() && y != 0.0 {
+            assert(r.abs() < y.abs(), "less than what it is divided by");
+            assert_eq(r.to_bits() & SIGN, x.to_bits() & SIGN);
+            // Small whole numbers say it themselves.
+            let (a, b) = (next_u64() >> 24, (next_u64() >> 44) + 1);
+            let s = 0.25;
+            same(fmod(a.nearest::<f64>() * s, b.nearest::<f64>() * s), (a % b).nearest::<f64>() * s)
+        };
+        let (x, y) = (single(x), single(y));
+        same_f(fmodf(x, y), x % y)
+    }
+}
+
+#[test]
+fn a_product_and_a_sum_are_rounded_once() with Panic {
+    with XoshiroRandom(Xoshiro::seed(3));
+    for _ in 0..30000 {
+        let (x, y) = if below(4) == 0 { (any(), any()) } else { (near(500), near(500)) };
+        // Mostly near enough to the product that its low half shows.
+        let p = x * y;
+        let z = match below(4) {
+            0 => any(),
+            1 => -p,
+            2 => -p * f64::from_bits((1023 - below(110)) << 52),
+            _ => p * near(60),
+        };
+        same(fma(x, y, z), x.mul_add(y, z));
+        let (x, y) = (single(near(40)), single(near(40)));
+        let z = match below(3) {
+            0 => single(any()),
+            1 => -(x * y),
+            _ => x * y * single(near(30)),
+        };
+        same_f(fmaf(x, y, z), x.mul_add(y, z))
+    }
+    // A product halfway between two floats: the least there is beside it says which.
+    let power = |k: u64| f64::from_bits((1023 - k) << 52);
+    for k in 1..=26 {
+        let (x, y) = (1.0 + power(k), 1.0 + power(53 - k));
+        // Up to where nothing of it is left in the 128 bits of the sum.
+        for far in 54u64..=140 {
+            for z in [power(far), -power(far)] {
+                same(fma(x, y, z), x.mul_add(y, z));
+                same(fma(-x, y, z), (-x).mul_add(y, z))
+            }
+        }
+    };
+    // What a product rounded first loses.
+    let e = f64::from_bits((1023 - 30) << 52);
+    same(fma(1.0 + e, 1.0 - e, -1.0), -(e * e));
+    // An exact 0 of two that cancel is +0, and one of a sign keeps it.
+    same(fma(1.0, 1.0, -1.0), 0.0);
+    same(fma(-0.0, 1.0, -0.0), -0.0)
+}

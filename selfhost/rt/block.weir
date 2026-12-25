@@ -1,0 +1,293 @@
+// How a thread waits until something holds: in the kernel where it has a worker, whose completions
+// wake it, else for its own signal. On the simulated device time passes, and the search for a
+// deadlock ends the run, only once no thread can go on.
+//
+// Under `--sequential-par` the threads of a `par` run one at a time, the one that has the turn. It
+// goes on until it would wait or its branch ends, and gives the turn to the last thread, in the
+// order they were made, that can go on, as the interpreter does with no choice to make. A thread can
+// where it waits for its turn alone, or its wait is over.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::num::{};
+use rt::flags::{in_par, is_real};
+use rt::flight::{apply_loose, fire_timer, is_over, next_loose, next_sleep, pump, sleeps, wake_all};
+use rt::futex::{Futex};
+use rt::host::{Host};
+use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, Waiter};
+use rt::slots::{mine, my_waiter, own_waits, shared, sleeping_at, waiters_at};
+use rt::sys::{At, Heap, halt};
+use rt::wait::{all_waiters, enter, insert, leave, remove, signal_at, wait_at, wake_waiter};
+use rt::worker::{is_asked, pass_cancels};
+
+// No thread can go on: the run is inconclusive.
+pub extern "C" fn deadlock() -> ! link "rt_deadlock" {
+    loop {}
+}
+
+extern "C" fn bucket_of(word: usize) -> usize link "weir_rt_lock_bucket" {
+    word
+}
+
+// Where, among the sleepers of a table or those parked on a lock, a wait of `kind` is found by who
+// ends it, if it is.
+fn place_of(kind: i32, of: usize) -> Option<usize> {
+    match kind {
+        NEXT => {
+            let s: At<Shard> = At(of);
+            Some(sleeping_at(s.get().table))
+        },
+        // As one that naps does, it looks for work it is chosen for; the simulated device's waits
+        // for a completion alone, as the interpreter's does.
+        REAP if may_be_chosen() => Some(sleeping_at(At(of))),
+        LOCK => Some(bucket_of(of)),
+        _ => None,
+    }
+}
+
+// Whether a reaper is a sleeper of its table, whom a push may choose.
+pub fn may_be_chosen() -> Bool {
+    is_real() && *in_par() != 0 && mine().serial.is_none()
+}
+
+// Waits until what `kind`, `of` and `need` say holds, under the runtime's lock, left meanwhile.
+pub fn block_on(kind: i32, of: usize, need: i64) with Alloc, Futex, Heap, Host {
+    let me = mine();
+    if 4 <= me.waits { halt("a thread waits within its waits") };
+    let w = own_waits().nth(me.waits);
+    let none = Link { next: 0, back: 0 };
+    *w.get() = Waiter {
+        kind,
+        of,
+        need,
+        all: none,
+        seat: me.seat,
+        chosen: atomic(0),
+        also: none,
+        signal: [0; 2],
+    };
+    if is_over(w.get()) { return };
+    me.waits +%= 1;
+    let outer = *my_waiter();
+    *my_waiter() = w;
+    insert(waiters_at(), w, ALL);
+    if let Some(list) = place_of(kind, of) { insert(list, w, ALSO) };
+    if me.serial.is_none() { wait_out(w) } else { wait_in_turn(w, me.serial.get()) };
+    remove(w, ALSO);
+    remove(w, ALL);
+    *my_waiter() = outer;
+    me.waits -%= 1
+}
+
+fn wait_out(w: At<Waiter>) with Alloc, Futex, Heap, Host {
+    while !is_over(w.get()) { wait_once(w) }
+}
+
+fn wait_in_turn(w: At<Waiter>, me: &mut Serial) with Alloc, Futex, Heap, Host {
+    let s = shared();
+    let own = mine().serial;
+    let outer = me.waiter;
+    me.waiter = w;
+    loop {
+        let over = is_over(w.get());
+        // The real device may leave the turn to none.
+        if over && s.turn.is_none() { s.turn = own };
+        if s.turn.0 == own.0 {
+            if over { break };
+            pass_turn();
+            // Its own sleep is due.
+            if s.turn.0 == own.0 { continue }
+        };
+        wait_once(w)
+    };
+    me.waiter = outer
+}
+
+// Waits once, for a completion or a signal, and returns early where the wait may be over.
+fn wait_once(w: At<Waiter>) with Alloc, Futex, Heap, Host {
+    if w.get().seat != 0 { return pump_locked() };
+    if !is_real() && settle() { return };
+    if apply_loose() { return wake_all() };
+    let due = if is_real() { next_loose() } else { i64::MAX };
+    wait_at(w.0 +% SIGNAL, if due == i64::MAX { None } else { Some(due) })
+}
+
+// ── Pumps ──
+
+// Waits for completions of this thread's worker and applies them. Under the runtime's lock, left
+// meanwhile.
+pub fn pump_locked() with Alloc, Futex, Heap, Host {
+    // A thread rouses another only where that one waits, so what is queued by now goes first.
+    pass_cancels();
+    flush();
+    if apply_loose() { return wake_all() };
+    let due = next_loose();
+    dozing(mine().seat -% 1, 1);
+    pump(due, true);
+    if due != i64::MAX && apply_loose() { wake_all() }
+}
+
+// The same for a thread that naps with `s` its shard and no lock held. Whoever would end the nap
+// publishes why, then rouses the worker if it dozes: so what they publish is read after it does.
+pub fn pump_idle(s: &Shard) with Alloc, Futex, Heap, Host {
+    pass_cancels();
+    if shared().loose.load(SeqCst) != 0 { return pump_bounded(s) };
+    flush();
+    pump_unless_woken(s, i64::MAX)
+}
+
+fn pump_unless_woken(s: &Shard, due: i64) with Alloc, Futex, Heap, Host {
+    dozing(mine().seat -% 1, 1);
+    pump(if is_woken(s) { 0 } else { due }, false)
+}
+
+// Whether the owner of `s`, which naps, has something to do.
+pub fn is_woken(s: &Shard) -> Bool {
+    s.chosen.load(SeqCst) != 0 || 0 < s.len.load(SeqCst) || is_asked()
+}
+
+// Where a timer is loose, no nap is longer than it.
+#[inline(never)]
+fn pump_bounded(s: &Shard) with Alloc, Futex, Heap, Host {
+    enter();
+    flush();
+    let any = apply_loose();
+    if any { wake_all() };
+    let due = next_loose();
+    leave();
+    if any { return };
+    pump_unless_woken(s, due);
+    if due != i64::MAX {
+        enter();
+        if apply_loose() { wake_all() };
+        leave()
+    }
+}
+
+// ── Nothing can go on ──
+
+// Whether a sleep due at `until` comes before the one picked: of equals the last, but the caller's
+// own before all.
+fn is_before(until: i64, pick: Option<(At<Waiter>, i64)>) -> Bool {
+    match pick {
+        None => true,
+        Some((p, at)) => until < at || until == at && p.0 != my_waiter().0,
+    }
+}
+
+// Has the earliest sleep fall due. Its waiter, or none where no thread sleeps.
+fn fire_sleep() -> Option<At<Waiter>> {
+    let pick: Option<(At<Waiter>, i64)> = None;
+    let threads = &shared().serials;
+    if threads.is_empty() {
+        for w in all_waiters() {
+            if let Some(until) = sleeps(w) { if is_before(until, pick) { pick = Some((w, until)) } }
+        }
+    } else {
+        for t in threads.iter() {
+            let w = t.get().waiter;
+            if w.is_none() { continue };
+            if let Some(until) = sleeps(w) { if is_before(until, pick) { pick = Some((w, until)) } }
+        }
+    };
+    let (w, _until) = pick?;
+    let z: At<Sleep> = At(w.get().of);
+    z.get().due = true;
+    Some(w)
+}
+
+// Where every thread of the `par`s waits and none can go on, something falls due: a timer before
+// every sleep, else the earliest sleep; with neither the run ends. Whether this thread's own wait
+// is over by it. Under the runtime's lock, on the simulated device.
+pub fn settle() -> Bool with Alloc, Futex, Heap, Host {
+    let n = 0i64;
+    for w in all_waiters() {
+        if is_over(w.get()) { return false };
+        n +%= 1
+    };
+    if n == 0 || n != shared().live { return false };
+    while fire_timer(next_sleep()) {
+        let own = *my_waiter();
+        if !own.is_none() && is_over(own.get()) { return true };
+        if all_waiters().any(|w| is_over(w.get())) { return false }
+    };
+    let Some(w) = fire_sleep() else { deadlock() };
+    if w.0 == my_waiter().0 { return true };
+    wake_waiter(w);
+    false
+}
+
+// ── Turns ──
+
+// Adds a thread that takes turns.
+pub fn join_turns(t: At<Serial>) with Alloc {
+    *t.get() = Serial { signal: [0; 2], waiter: At(0), kernel: false };
+    shared().serials.push(t)
+}
+
+pub fn leave_turns(t: At<Serial>) with Alloc {
+    shared().serials.retain(|o| o.0 != t.0)
+}
+
+// The last thread but this one that can go on.
+fn next_turn() -> At<Serial> with Host {
+    let own = mine().serial;
+    let pick: At<Serial> = At(0);
+    for t in shared().serials.iter() {
+        let s = t.get();
+        if t.0 != own.0 && !s.kernel && (s.waiter.is_none() || is_over(s.waiter.get())) {
+            pick = *t
+        }
+    };
+    pick
+}
+
+// Gives this thread's turn to the next. On the simulated device, where none can go on, a timer or a
+// sleep falls due as in `settle`, and it stays this thread's where that ends its own wait.
+pub fn pass_turn() with Alloc, Futex, Heap, Host {
+    let s = shared();
+    let own = mine().serial.get();
+    let pick = next_turn();
+    if !is_real() {
+        while pick.is_none() && fire_timer(next_sleep()) {
+            pick = next_turn();
+            if pick.is_none() && !own.waiter.is_none() && is_over(own.waiter.get()) { return }
+        };
+        if pick.is_none() {
+            let Some(due) = fire_sleep() else { deadlock() };
+            if due.0 == my_waiter().0 { return };
+            if let Some(t) = s.serials.iter().find(|t| t.get().waiter.0 == due.0) { pick = *t }
+        }
+    };
+    s.turn = pick;
+    if pick.is_none() { return };
+    let w = pick.get().waiter;
+    if w.is_none() { signal_at(pick.0) } else { wake_waiter(w) }
+}
+
+// Waits until it is this thread's turn, or takes it where it is no one's.
+pub fn take_turn() with Futex, Host {
+    let s = shared();
+    let own = mine().serial;
+    while s.turn.0 != own.0 {
+        if s.turn.is_none() {
+            s.turn = own;
+            return
+        };
+        wait_at(own.0, None)
+    }
+}
+
+// Around a call to the kernel that may wait for a branch beside this one.
+pub fn give_turn() with Alloc, Futex, Heap, Host {
+    let me = mine();
+    if me.serial.is_none() { return };
+    me.serial.get().kernel = true;
+    if shared().turn.0 == me.serial.0 { pass_turn() }
+}
+
+pub fn regain_turn() with Futex, Host {
+    let me = mine();
+    if me.serial.is_none() { return };
+    me.serial.get().kernel = false;
+    take_turn()
+}

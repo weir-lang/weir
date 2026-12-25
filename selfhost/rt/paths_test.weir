@@ -1,0 +1,313 @@
+// A path opened a name at a time, against what the kernel's one call for it is documented to answer,
+// over trees drawn at random: of directories, files and links, the ways out of it among them.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose, coin, index};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use rt::paths::{CLOEXEC, CREAT, EXCL, EXIST, Errno, FOLDER, Files, INVAL, ISDIR, LINK, NOENT};
+use rt::paths::{NOSYS, PATH, Path, REGULAR, directory, nofollow};
+use rt::pile::{address, text};
+
+const XDEV: Errno = Errno(18);
+
+const NOTDIR: Errno = Errno(20);
+
+const LOOP: Errno = Errno(40);
+
+enum Node: copy {
+    File,
+    Folder,
+    // Its text.
+    Link(Str),
+}
+
+// A node of the tree, its directory and its name there. The first is the directory paths start from.
+struct Entry {
+    node: Node,
+    dir: usize,
+    name: Buf<u8>,
+}
+
+const NAMES: [Str; 3] = ["a", "b", "c"];
+
+const LEADS: [Str; 14] = [
+    "a",
+    "b",
+    "c",
+    "..",
+    ".",
+    "../a",
+    "a/b",
+    "b/",
+    "./c",
+    "a/../b",
+    "/a",
+    "../..",
+    "c/..",
+    "../b/c",
+];
+
+fn entry(tree: &[Entry], dir: usize, name: &[u8]) -> Option<usize> with Panic {
+    for i in 1..tree.len() {
+        if tree[i].dir == dir && tree[i].name.as_slice() == name { return Some(i) }
+    };
+    None
+}
+
+fn drawn() -> Buf<Entry> with Alloc, Panic, Random {
+    let tree: Buf<Entry> = Buf::new();
+    tree.push(Entry { node: Folder, dir: 0, name: Buf::new() });
+    for _ in 0..12 {
+        let dir = index(tree.len()).expect("a root");
+        let name = choose(&NAMES).expect("a name").as_bytes().to_buf();
+        if !(tree[dir].node is Folder) || entry(&tree, dir, &name).is_some() { continue };
+        let node = match below(4) {
+            0 => File,
+            1 | 2 => Folder,
+            _ => Link(*choose(&LEADS).expect("a text")),
+        };
+        tree.push(Entry { node, dir, name })
+    }
+    tree
+}
+
+// What is opened there: a node, or a file `flags` made in `.0`.
+enum Found {
+    There(usize),
+    Made(usize, Buf<u8>),
+}
+
+// The answer of the kernel's name lookup, whole: `way` is the directories it is in.
+fn looked(
+    tree: &[Entry],
+    way: &mut Buf<usize>,
+    path: &[u8],
+    flags: i32,
+    links: &mut u32,
+) -> Result<Found, Errno> with Alloc, Panic {
+    if path.starts_with(b"/") { return Err(XDEV) };
+    let names: Buf<&[u8]> = Buf::new();
+    for c in path.split(b'/') { if !c.is_empty() { names.push(c) } };
+    let slash = path.ends_with(b"/");
+    let creates = flags & CREAT != 0;
+    for &c in &names, k in 0usize.. {
+        let last = k + 1 == names.len();
+        let here = way[way.len() - 1];
+        if c == b"." || c == b".." {
+            if c == b".." {
+                if way.len() == 1 { return Err(XDEV) };
+                way.pop();
+            };
+            continue
+        };
+        let Some(i) = entry(tree, here, c) else {
+            if !last || !creates { return Err(NOENT) };
+            return if slash { Err(ISDIR) } else { Ok(Made(here, c.to_buf())) }
+        };
+        if last && slash && creates { return Err(ISDIR) };
+        match &tree[i].node {
+            Folder => {
+                if last && creates { return Err(if flags & EXCL != 0 { EXIST } else { ISDIR }) };
+                way.push(i)
+            },
+            File => {
+                if !last || slash { return Err(NOTDIR) };
+                if flags & EXCL != 0 { return Err(EXIST) };
+                return if flags & directory() != 0 { Err(NOTDIR) } else { Ok(There(i)) }
+            },
+            Link(to) => {
+                if last && !slash {
+                    if flags & EXCL != 0 { return Err(EXIST) };
+                    if flags & nofollow() != 0 {
+                        if flags & directory() != 0 { return Err(NOTDIR) };
+                        return if flags & PATH != 0 { Ok(There(i)) } else { Err(LOOP) }
+                    }
+                };
+                *links += 1;
+                if 40 < *links { return Err(LOOP) };
+                // What the link says, and behind it the rest of the path.
+                let rest = to.as_bytes().to_buf();
+                if !last || slash { rest.push(b'/') };
+                for n in k + 1..names.len() {
+                    rest.extend_from_slice(names[n]);
+                    if n + 1 < names.len() || slash { rest.push(b'/') }
+                };
+                return looked(tree, way, &rest, flags, links)
+            },
+        }
+    }
+    // It ended at a directory by `.` or `..`, or by that one's own name.
+    if creates { return Err(if flags & EXCL != 0 { EXIST } else { ISDIR }) };
+    Ok(There(way[way.len() - 1]))
+}
+
+// The kernel without that call: a name of one directory at a time.
+struct Kernel {
+    tree: Buf<Entry>,
+    // The node each descriptor names, from 100 on, and whether it is open.
+    open: Buf<(usize, Bool)>,
+}
+
+impl Kernel {
+    fn node(&self, fd: i32) -> usize with Panic {
+        let (i, there) = self.open[(fd - 100).wrap::<usize>()];
+        assert(there, "a descriptor in use is open");
+        i
+    }
+
+    fn find(&self, dir: i32, name: &[u8]) -> Result<usize, Errno> with Panic {
+        let d = self.node(dir);
+        assert(!name.contains(b'/'), "a name at a time");
+        if !(self.tree[d].node is Folder) { return Err(NOTDIR) };
+        if name == b"." { return Ok(d) };
+        assert(name != b"..", "never a step up by name");
+        entry(&self.tree, d, name).ok_or(NOENT)
+    }
+}
+
+handler Tree(mut k: &mut Kernel) for Files with Alloc, Panic {
+    fn openat(dir, path, flags, _mode) {
+        let name = text(path.0);
+        assert(flags & nofollow() != 0, "no link is followed unseen");
+        let i = match self.k.find(dir, &name) {
+            Ok(_) if flags & EXCL != 0 => return Err(EXIST),
+            Ok(i) => i,
+            Err(NOENT) if flags & CREAT != 0 => {
+                let d = self.k.node(dir);
+                self.k.tree.push(Entry { node: File, dir: d, name });
+                self.k.tree.len() - 1
+            },
+            Err(e) => return Err(e),
+        };
+        match self.k.tree[i].node {
+            Folder => if flags & CREAT != 0 { return Err(ISDIR) },
+            File => if flags & directory() != 0 { return Err(NOTDIR) },
+            Link(_) => {
+                if flags & directory() != 0 { return Err(NOTDIR) };
+                if flags & PATH == 0 { return Err(LOOP) }
+            },
+        };
+        self.k.open.push((i, true));
+        Ok((99 + self.k.open.len()).wrap::<i32>())
+    }
+    fn openat2(_dir, _path, _how) {
+        Err(NOSYS)
+    }
+    fn close(fd) {
+        let i = self.k.node(fd);
+        self.k.open[(fd - 100).wrap::<usize>()] = (i, false);
+        Ok(())
+    }
+    fn mkdirat(_dir, _path, _mode) {
+        Err(NOSYS)
+    }
+    fn unlinkat(_dir, _path, _flags) {
+        Err(NOSYS)
+    }
+    fn renameat(_dir, _from, _to_dir, _to) {
+        Err(NOSYS)
+    }
+    fn symlinkat(_target, _dir, _path) {
+        Err(NOSYS)
+    }
+    fn readlinkat(dir, path, to) {
+        let i = self.k.find(dir, &text(path.0))?;
+        let Link(s) = self.k.tree[i].node else { return Err(INVAL) };
+        for b in s.as_bytes(), k in 0usize.. { to[k] = *b };
+        Ok(s.len())
+    }
+    fn statx(dir, path, _flags, _mask, to) {
+        let name = text(path.0);
+        let i = if name.is_empty() { self.k.node(dir) } else { self.k.find(dir, &name)? };
+        let kind = match self.k.tree[i].node {
+            File => REGULAR,
+            Folder => FOLDER,
+            Link(_) => LINK,
+        };
+        to[29] = (kind << 4).wrap::<u8>();
+        Ok(())
+    }
+    fn getdents64(_dir, _to) {
+        Err(NOSYS)
+    }
+    fn lseek(_fd, _to, _from) {
+        Err(NOSYS)
+    }
+    fn fdatasync(_fd) {
+        Err(NOSYS)
+    }
+    fn read(_fd, _to) {
+        Err(NOSYS)
+    }
+    fn pread(_fd, _to, _n, _at) {
+        Err(NOSYS)
+    }
+    fn pwrite(_fd, _b, _n, _at) {
+        Err(NOSYS)
+    }
+}
+
+#[test]
+fn a_path_leads_where_the_kernel_would_lead_it_and_never_out() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    let opened = 0;
+    for _ in 0..4000 {
+        let k = Kernel { tree: drawn(), open: Buf::new() };
+        k.open.push((0, true));
+        // A path of a few steps; `Path::of` refuses the empty and the absolute.
+        let path: Buf<u8> = Buf::new();
+        for n in 0..below(5) + 1 {
+            if 0 < n { path.extend_from_str(if below(8) == 0 { "//" } else { "/" }) };
+            path.extend_from_str(match below(8) {
+                0 => "..",
+                1 => ".",
+                _ => *choose(&NAMES).expect("a name"),
+            })
+        };
+        if below(6) == 0 { path.push(b'/') };
+        let flags = CLOEXEC | match below(6) {
+            0 => CREAT,
+            1 => CREAT | EXCL,
+            2 => PATH,
+            3 => directory(),
+            4 => PATH | directory(),
+            _ => 0,
+        };
+        if coin() { flags |= nofollow() };
+        let way: Buf<usize> = Buf::new();
+        way.push(0);
+        let links = 0;
+        let want = looked(&k.tree, &mut way, &path, flags, &mut links);
+        let n = path.len();
+        path.push(0);
+        let r = {
+            with Tree(&mut k);
+            match Path::of(address(&path), n) {
+                Ok(p) if flags & PATH != 0 => p.beneath(100, flags, 0),
+                Ok(p) => p.open(100, flags, 0o600),
+                Err(e) => Err(e),
+            }
+        };
+        let got = match r {
+            Ok(fd) => {
+                opened += 1;
+                let e = &k.tree[k.node(fd)];
+                String::from_fmt(f"{e.name} in {e.dir}")
+            },
+            Err(Errno(e)) => String::from_fmt(f"error {e}"),
+        };
+        let want = match &want {
+            Ok(There(i)) => String::from_fmt(f"{k.tree[*i].name} in {k.tree[*i].dir}"),
+            Ok(Made(dir, name)) => String::from_fmt(f"{name} in {*dir}"),
+            Err(Errno(e)) => String::from_fmt(f"error {*e}"),
+        };
+        let of = &path[..n];
+        assert_eq(
+            String::from_fmt(f"{of} {flags:x}: {got}"),
+            String::from_fmt(f"{of} {flags:x}: {want}"),
+        );
+        let left = k.open.iter().filter(|o| o.1).count();
+        assert_eq(left, if r.is_ok() { 2 } else { 1 })
+    }
+    assert(400 < opened, "many paths lead somewhere")
+}

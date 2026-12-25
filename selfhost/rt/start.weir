@@ -1,0 +1,536 @@
+// How a run starts: the CPU's features, the flags of `WEIR_RT`, the arguments and the environment.
+//
+// The process's words are read where the kernel put them, on the first stack, which outlives the run:
+// the arguments' addresses, a zero, the variables', a zero.
+use std::raw::{fn_addr, ptr_addr, slice_ptr};
+use rt::coins::{add};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::errno::{message};
+use rt::guard::{Stacks, guard_first, read_first_guard};
+use rt::flags::{is_real, live, set_counts, set_drain, set_in_turns, set_real, set_reports};
+use rt::stream::{ToError, ignore_pipes};
+use rt::sys::{At, Heap, allocations, bytes, halt, out_of_memory};
+use rt::unix::{EINTR, EINVAL, ENOENT, Files, O_CLOEXEC, O_REPLACE, Process, Signals, answer, exit};
+use rt::unix::{send, text_at};
+use std::string::{Display, eprintln, fit};
+
+// What a wrong flag ends the process with, before the program starts.
+const WRONG: i32 = 2;
+
+fn refused<T: Display>(why: &T) -> ! with Files, Process {
+    with ToError { eprintln(why) };
+    exit(WRONG)
+}
+
+struct Start: forget {
+    // Guards `variables` and `count` as they are made.
+    held: Atomic<u32>,
+    // The addresses of the arguments after the program's name, and of the name, 0 for none.
+    args: At<usize>,
+    given: usize,
+    program: usize,
+    environment: At<usize>,
+    // Whether no WEIR_ variable is read.
+    sealed: Bool,
+    // The variables of the run, by their addresses.
+    variables: At<usize>,
+    count: usize,
+    // Where the counts of `--alloc-count-file` go: the path, and one past the descriptor where the
+    // file had to be opened before the process was confined, else 0.
+    counts: usize,
+    counts_len: usize,
+    opened: i32,
+}
+
+static START: Start;
+
+fn start() -> &mut Start {
+    At::of(START).get()
+}
+
+// ── The CPU ──
+
+extern static CPU: u64 link "weir_rt_cpu";
+
+// What `cpuid` answers `leaf` and `sub` by: EAX, EBX, ECX, EDX; zeros on a CPU without it.
+extern "C" fn cpuid(leaf: u32, sub: u32, to: &mut [u32; 4]) link "rt_cpuid" {
+    to[0] = leaf ^ sub
+}
+
+// Which registers the system saves (XCR0), once `cpuid` says that it says so.
+extern "C" fn saved_registers() -> u64 link "rt_xgetbv" {
+    0
+}
+
+const SSE42: u64 = 1;
+
+const AVX2: u64 = 2;
+
+const BMI2: u64 = 4;
+
+const AVX512: u64 = 8;
+
+fn leaf(l: u32) -> [u32; 4] {
+    let r = [0u32; 4];
+    // The highest leaf of `l`'s range is what its first one answers.
+    cpuid(l & 0x8000_0000, 0, &mut r);
+    let most = r[0];
+    r = [0; 4];
+    if l <= most { cpuid(l, 0, &mut r) };
+    r
+}
+
+fn has(r: u32, bits: u32) -> Bool {
+    r & bits == bits
+}
+
+// The features this CPU has whose registers the system saves, each the whole set of its level.
+fn features() -> u64 {
+    let ecx1 = leaf(1)[2];
+    let ebx7 = leaf(7)[1];
+    let ecx81 = leaf(0x8000_0001)[2];
+    // OSXSAVE.
+    let saved = if has(ecx1, 1 << 27) { saved_registers() } else { 0 };
+    // SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT.
+    let sse42 = has(ecx1, 1 << 0 | 1 << 9 | 1 << 19 | 1 << 20 | 1 << 23);
+    // FMA, MOVBE, AVX, F16C, then AVX2, and the YMM registers.
+    let avx2 = sse42
+        && has(ecx1, 1 << 12 | 1 << 22 | 1 << 28 | 1 << 29)
+        && has(ebx7, 1 << 5)
+        && saved & 0x6 == 0x6;
+    // BMI1, BMI2, then LZCNT.
+    let bmi2 = has(ebx7, 1 << 3 | 1 << 8) && has(ecx81, 1 << 5);
+    // F, DQ, CD, BW, VL, and the ZMM registers.
+    let avx512 = avx2
+        && has(ebx7, 1 << 16 | 1 << 17 | 1 << 28 | 1 << 30 | 1 << 31)
+        && saved & 0xE0 == 0xE0;
+    let set = 0;
+    if sse42 { set |= SSE42 };
+    if avx2 { set |= AVX2 };
+    if bmi2 { set |= BMI2 };
+    if avx512 { set |= AVX512 };
+    set
+}
+
+// The features `WEIR_CPU` leaves the program: it hides some and adds none.
+fn allowed(names: &[u8]) -> u64 with Files, Process {
+    match names.trim() {
+        b"all" => return !0,
+        b"" | b"none" => return 0,
+        _ => (),
+    };
+    let set = 0;
+    for name in names.split(b',') {
+        let name = name.trim();
+        set |= match name {
+            b"sse42" => SSE42,
+            b"avx2" => AVX2 | SSE42,
+            b"bmi2" => BMI2,
+            b"avx512" => AVX512 | AVX2 | SSE42,
+            _ => {
+                refused(
+                    f"weir: `WEIR_CPU` names `{name}`, which is no feature: `all`, `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas",
+                )
+            },
+        }
+    }
+    set
+}
+
+// ── The rest of the runtime, as it starts ──
+
+effect Device {
+    // Starts the machine's backend, the one whose name is at `force` where that is not 0; below 0
+    // where there is none.
+    fn begin(workers: i32, force: usize) -> i32;
+    // Hands the program the directory `path`, whose first byte it is, as `name`; an errno, or 0.
+    fn hand(name: &[u8], path: &u8) -> i32;
+    // Hands it the directories the arguments name.
+    fn hand_args(args: usize);
+    // Has the kernel hold the process to the authority `held`; why it does not, or 0.
+    fn confine(held: i64) -> usize;
+}
+
+extern "C" fn c_begin(workers: i32, force: usize) -> i32 with {block} link "weir_dev_init";
+
+extern "C" fn c_hand(name: &[u8], path: &u8) -> i32 with {block} link "weir_dev_preopen";
+
+extern "C" fn c_hand_args(args: usize) with {block} link "weir_dev_args";
+
+extern "C" fn c_confine(held: i64) -> usize with {block} link "weir_dev_confine";
+
+handler CDevice: link shared for Device {
+    fn begin(workers, force) {
+        c_begin(workers, force)
+    }
+    fn hand(name, path) {
+        c_hand(name, path)
+    }
+    fn hand_args(args) {
+        c_hand_args(args)
+    }
+    fn confine(held) {
+        c_confine(held)
+    }
+}
+
+const WORKERS: i32 = 256;
+
+export "C" fn weir_rt_init(argc: i32, argv: usize) with Device, Files, Heap, Process, Signals {
+    init(argc, argv, false)
+}
+
+// Of a program that no WEIR_ variable tells how to run.
+export "C" fn weir_rt_init_sealed(argc: i32, argv: usize) with
+    Device,
+    Files,
+    Heap,
+    Process,
+    Signals,
+{
+    init(argc, argv, true)
+}
+
+const AT_SECURE: usize = 23;
+
+// Whether whoever started the process has fewer rights than it: the kernel says so in the pairs of
+// words after the environment, whose end is 0.
+fn is_secure(environment: At<usize>) -> Bool {
+    let w = environment;
+    while *w.get() != 0 { w = w.nth(1) };
+    let pair = w.nth(1);
+    while *pair.get() != 0 {
+        if *pair.get() == AT_SECURE { return *pair.nth(1).get() != 0 };
+        pair = pair.nth(2)
+    };
+    false
+}
+
+// Where the value of the variable is, of a program that lets one tell the runtime how to run; else 0.
+fn told_at(name: &[u8]) -> usize {
+    if start().sealed { return 0 };
+    let v = start().environment;
+    while *v.get() != 0 {
+        let at = value_at(*v.get(), name);
+        if at != 0 { return at };
+        v = v.nth(1)
+    }
+    0
+}
+
+fn told(name: &[u8]) -> Option<&[u8]> {
+    let at = told_at(name);
+    if at == 0 { None } else { Some(text_at(at)) }
+}
+
+fn init(argc: i32, argv: usize, sealed: Bool) with Device, Files, Heap, Process, Signals {
+    let words: At<usize> = At(argv);
+    let n = if 0 < argc { usize::from(argc.wrap::<u32>()) } else { 0 };
+    let s = start();
+    s.environment = words.nth(n +% 1);
+    s.sealed = sealed || is_secure(s.environment);
+    *At::of(CPU).get() = features() & (told(b"WEIR_CPU").map(|names| allowed(names)) ?? !0);
+    ignore_pipes();
+    guard_first(s.environment.0);
+    if told(b"WEIR_DEVICE") != Some(b"sim") {
+        if begin(WORKERS, told_at(b"WEIR_DEVICE")) < 0 {
+            halt("the device backend did not start (WEIR_DEVICE: sim, uring or epoll)")
+        };
+        set_real()
+    };
+    if let Some(flags) = told(b"WEIR_RT") { read_flags(flags) };
+    if n == 0 { return };
+    s.args = words.nth(1);
+    s.given = n -% 1;
+    if is_real() {
+        s.program = *words.get();
+        hand_args(s.args.0)
+    }
+}
+
+export "C" fn weir_rt_confine(held: i64) with Device, Files, Stacks {
+    // A confined process may open neither `/proc` as its stack overflows nor the counts' file as it
+    // ends.
+    read_first_guard();
+    let s = start();
+    if 0 < s.counts_len {
+        let fd = counts_file(s) ?? halt("--confine: the --alloc-count-file did not open");
+        s.opened = fd +% 1
+    };
+    let why = confine(held);
+    if why != 0 { c_halt(text_at(why)) }
+}
+
+extern "C" fn c_halt(why: &[u8]) -> ! link "weir_rt_halt_by" {
+    loop {}
+}
+
+// ── The flags ──
+//
+// They come from `WEIR_RT` alone, written as on a command line: the arguments are all the
+// program's. A flag's operand runs to the next word that starts with `--`.
+
+fn is_blank(c: u8) -> Bool {
+    c is b' ' | b'\t' | b'\n'
+}
+
+// The first word of `text`, and what follows it.
+fn word(text: &[u8]) -> (&[u8], &[u8]) {
+    let text = text.trim_start_with(|c| is_blank(c));
+    let n = 0;
+    for &c in text {
+        if is_blank(c) { break };
+        n +%= 1
+    }
+    if n <= text.len() { (&text[..n], &text[n..]) } else { (text, b"") }
+}
+
+fn read_flags(text: &[u8]) with Device, Files, Heap, Process {
+    loop {
+        let (flag, rest) = word(text);
+        if flag.len() == 0 { return };
+        text = rest;
+        if flag.starts_with(b"--") {
+            loop {
+                let (next, after) = word(text);
+                if next.len() == 0 || next.starts_with(b"--") { break };
+                text = after
+            }
+        };
+        let n = rest.len() -% text.len();
+        read_flag(flag, if n <= rest.len() { rest[..n].trim() } else { b"" })
+    }
+}
+
+fn read_flag(flag: &[u8], operand: &[u8]) with Device, Files, Heap, Process {
+    let takes = match flag {
+        b"--coins" | b"--coins-file" | b"--alloc-count-file" | b"--dir" | b"--stress-drain-us" => {
+            true
+        },
+        b"--report" | b"--sequential-par" => false,
+        _ => refused(f"weir: WEIR_RT: `{flag}` is not a runtime flag"),
+    };
+    if takes && operand.len() == 0 { refused(f"weir: WEIR_RT: `{flag}` needs an operand") };
+    if !takes && operand.len() != 0 { refused(f"weir: WEIR_RT: `{flag}` takes no operand") };
+    match flag {
+        b"--report" => set_reports(),
+        b"--sequential-par" => set_in_turns(),
+        b"--coins" => read_coins(operand),
+        b"--coins-file" => read_coins(contents(operand)),
+        b"--dir" => if is_real() { hand_directory(operand) },
+        b"--stress-drain-us" => {
+            let us = number(operand) ?? 1_000_001;
+            if 1_000_000 < us {
+                refused(
+                    f"weir: WEIR_RT: `--stress-drain-us {operand}`: not microseconds 0..1000000",
+                )
+            };
+            set_drain(us)
+        },
+        _ => count_into(operand),
+    }
+}
+
+// Digits alone.
+fn number(b: &[u8]) -> Option<u64> {
+    if b is [b'0'..=b'9', ..] { b.parse_u64().ok() } else { None }
+}
+
+fn read_coins(text: &[u8]) with Files, Heap, Process {
+    let text = text.trim();
+    if text is b"" | b"(none)" { return };
+    for item in text.split(b',') {
+        let item = item.trim();
+        match item {
+            [b'p', b'0'..=b'9', ..] => {
+                refused(
+                    f"weir: `--coins` item `{item}` pauses a world's task after an atomic operation, which only the interpreter replays (`weir run --coins`): natively a task runs on between its suspensions",
+                )
+            },
+            [b'w', b'0'..=b'9', ..] => {
+                refused(
+                    f"weir: `--coins` item `{item}` is a weak-memory choice, which store an atomic load reads or where a store goes, which only the interpreter replays (`weir run --coins`): natively the hardware makes it",
+                )
+            },
+            _ => (),
+        };
+        let is_next = match number(item) {
+            Some(place) => match u32::try_from(place) {
+                Some(place) => add(place),
+                None => false,
+            },
+            None => false,
+        };
+        if !is_next {
+            refused(
+                f"weir: `--coins` takes the increasing indices of the `true` answers (`7,13`), not `{item}`",
+            )
+        }
+    }
+}
+
+const PATH: usize = 4096;
+
+// `path` as C reads one; `None` for one longer than the kernel takes.
+fn c_path(path: &[u8]) -> Option<[u8; PATH]> {
+    let to = [0u8; PATH];
+    if PATH <= path.len() { return None };
+    for &c in path, i in 0.. { to.set(i, c) }
+    Some(to)
+}
+
+fn opened(path: &[u8], flags: i32) -> Result<i32, i32> with Files {
+    let p = c_path(path) ?? return Err(EINVAL);
+    open(&p[0], flags | O_CLOEXEC)
+}
+
+const CHUNK: usize = 65536;
+
+// The bytes of the file `path`, kept to the run's end.
+fn contents(path: &[u8]) -> &[u8] with Files, Heap, Process {
+    let fd = match opened(path, 0) {
+        Ok(fd) => fd,
+        Err(e) => refused(f"weir: WEIR_RT: `--coins-file {path}`: {message(e)}"),
+    };
+    let (at, n, room) = (0usize, 0usize, 0usize);
+    loop {
+        if room -% n < CHUNK {
+            room = if room == 0 { CHUNK } else { room *% 2 };
+            at = realloc(at, room);
+            if at == 0 { out_of_memory() }
+        };
+        let free: At<[u8; CHUNK]> = At(at +% n);
+        match Files.read(fd, free.get()) {
+            Ok(0) => break,
+            Ok(k) => n +%= k,
+            Err(EINTR) => (),
+            Err(e) => refused(f"weir: WEIR_RT: `--coins-file {path}`: {message(e)}"),
+        }
+    };
+    close(fd);
+    bytes(at, n)
+}
+
+// `<path>:<name>`, or a path that is its own name.
+fn hand_directory(spec: &[u8]) with Device, Files, Process {
+    let (path, name) = spec.rsplit_once(b':') ?? (spec, spec);
+    let e = if path.len() == 0 || name.len() == 0 {
+        EINVAL
+    } else {
+        match c_path(path) {
+            Some(p) => hand(name, &p[0]),
+            None => EINVAL,
+        }
+    };
+    if e != 0 { refused(f"weir: `--dir {spec}`: {message(e)}") }
+}
+
+// ── The counts a harness asks for ──
+
+// Has the counts written to `path` as the process ends, however the run did.
+fn count_into(path: &[u8]) with Process {
+    let s = start();
+    s.counts = ptr_addr(slice_ptr(path));
+    s.counts_len = path.len();
+    set_counts();
+    at_exit(ptr_addr(fn_addr(weir_rt_write_counts)))
+}
+
+fn counts_file(s: &Start) -> Option<i32> with Files {
+    opened(bytes(s.counts, s.counts_len), O_REPLACE).ok()
+}
+
+export "C" fn weir_rt_write_counts() with Files {
+    let s = start();
+    let fd = if s.opened != 0 { s.opened -% 1 } else { counts_file(s) ?? return };
+    let line = [0u8; 64];
+    let n = fit(f"{allocations()} {live()}\n", &mut line);
+    if n <= 64 {
+        let _ = send(fd, &line[..n]);
+    };
+    close(fd)
+}
+
+// ── Arguments and variables ──
+
+// Where the value of the variable at `at` is where that is `name`, which has no NUL, else 0: no more
+// is read of another than what they share.
+fn value_at(at: usize, name: &[u8]) -> usize {
+    let c: At<u8> = At(at);
+    for &n in name {
+        if *c.get() != n { return 0 };
+        c = c.nth(1)
+    };
+    if *c.get() == b'=' { c.nth(1).0 } else { 0 }
+}
+
+// Whether a word of the environment is a variable: some have no `=` past their first byte.
+fn is_variable(word: &[u8]) -> Bool {
+    match word {
+        [_, rest @ ..] => rest.contains(&b'='),
+        [] => false,
+    }
+}
+
+// The variables of the run, once: what linked C changes later changes no answer. None in the
+// simulated world.
+fn variables() -> (At<usize>, usize) with Futex, Heap {
+    if !is_real() { return (At::none(), 0) };
+    let s = start();
+    // The lock is its first word.
+    let l = Word::new(ptr_addr(START));
+    lock(l);
+    if s.variables.is_none() {
+        let words = 0;
+        while *s.environment.nth(words).get() != 0 { words +%= 1 };
+        let kept: At<usize> = At(malloc((words +% 1) *% size_of::<usize>()));
+        if kept.is_none() { out_of_memory() };
+        for i in 0..words {
+            let at = *s.environment.nth(i).get();
+            if at != 0 && is_variable(text_at(at)) {
+                *kept.nth(s.count).get() = at;
+                s.count +%= 1
+            }
+        };
+        s.variables = kept
+    };
+    unlock(l);
+    (s.variables, s.count)
+}
+
+// `text` into `b` as far as it fits, its whole length to `to`.
+fn give(text: &[u8], b: &mut [u8], to: usize) {
+    let n = if text.len() < b.len() { text.len() } else { b.len() };
+    b[..n].copy_from_slice(&text[..n]);
+    answer(to, Ok(text.len()))
+}
+
+export "C" fn weir_rt_env_arg(i: usize, b: &mut [u8], to: usize) {
+    let s = start();
+    if s.given <= i { return answer(to, Err(ENOENT)) };
+    give(text_at(*s.args.nth(i).get()), b, to)
+}
+
+export "C" fn weir_rt_env_program(b: &mut [u8], to: usize) {
+    let program = start().program;
+    if program == 0 { return answer(to, Err(ENOENT)) };
+    give(text_at(program), b, to)
+}
+
+export "C" fn weir_rt_env_var(name: &[u8], b: &mut [u8], to: usize) with Futex, Heap {
+    if name.len() == 0 || name.contains(&b'=') || name.contains(&0) {
+        return answer(to, Err(EINVAL))
+    };
+    let (all, n) = variables();
+    for i in 0..n {
+        let value = value_at(*all.nth(i).get(), name);
+        if value != 0 { return give(text_at(value), b, to) }
+    }
+    answer(to, Err(ENOENT))
+}
+
+export "C" fn weir_rt_env_var_at(i: usize, b: &mut [u8], to: usize) with Futex, Heap {
+    let (all, n) = variables();
+    if n <= i { return answer(to, Err(ENOENT)) };
+    give(text_at(*all.nth(i).get()), b, to)
+}

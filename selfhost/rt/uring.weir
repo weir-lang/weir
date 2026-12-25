@@ -1,0 +1,510 @@
+// A worker's ops on io_uring: two rings of memory shared with the kernel, one it takes ops from and
+// one it puts their results in.
+//
+// An op's buffer is the kernel's from `Ring::push` until its key comes back in `Ring::land`. What
+// else an op points to, an address or a time, is copied beside its place in the ring, which the
+// kernel reads no more once it has taken the op (IORING_FEAT_SUBMIT_STABLE). So nothing of a worker
+// has to stay where it is for the kernel's sake but the word its bell is read into, `rung`.
+use rt::keyed::{Keyed};
+use rt::net::{FileOps, NOSIGNAL, OURS, Sockets, answered, at_once, timespec};
+use rt::op::{Answer, EAGAIN, EBUSY, EINTR, EINVAL, ENOSYS, ETIME, Flight, Landed, Lent, Request};
+use rt::paths::{syscall};
+use rt::sys::{At, Heap, halt, out_of_memory};
+
+pub effect Uring {
+    fn setup(entries: i64, p: &mut [u32; 30]) -> i64;
+    // Hands the kernel `ops` of the ring's; under `EVENTS` it waits for `least` results too.
+    fn enter(ring: i32, ops: u32, least: u32, flags: u32) -> i64;
+    // `n` bytes of the ring, the part at `at`.
+    fn map(ring: i32, at: i64, n: usize) -> i64;
+    fn unmap(at: usize, n: usize);
+}
+
+// The words of C's `io_uring_params`: how many ops and results the ring holds and what the kernel
+// can do, then where in the maps each part is, of the ops and of the results.
+const OPS: usize = 0;
+
+const RESULTS: usize = 1;
+
+const FLAGS: usize = 2;
+
+const FEATURES: usize = 5;
+
+const OP_HEAD: usize = 10;
+
+const OP_TAIL: usize = 11;
+
+const OP_FLAGS: usize = 14;
+
+const OP_NUMBERS: usize = 16;
+
+const RESULT_HEAD: usize = 20;
+
+const RESULT_TAIL: usize = 21;
+
+const RESULT_MASK: usize = 22;
+
+const RESULT_FIRST: usize = 25;
+
+extern "C" fn c_setup(
+    run: Ptr<u8> in foreign,
+    call: i64,
+    entries: i64,
+    p: &mut [u32; 30],
+) -> i64 with {block} link *run;
+
+extern "C" fn c_enter(
+    run: Ptr<u8> in foreign,
+    call: i64,
+    ring: i64,
+    ops: i64,
+    least: i64,
+    flags: i64,
+    signals: i64,
+    size: i64,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_mmap(
+    at: usize,
+    n: usize,
+    may: i32,
+    flags: i32,
+    fd: i32,
+    from: i64,
+) -> i64 with {block} link "mmap";
+
+extern "C" fn c_munmap(at: usize, n: usize) -> i32 with {block} link "munmap";
+
+const SETUP: i64 = 425;
+
+const ENTER: i64 = 426;
+
+const READ_WRITE: i32 = 3;
+
+// MAP_SHARED, its pages there from the start.
+const SHARED: i32 = 0x8001;
+
+handler CUring: link shared for Uring {
+    fn setup(entries, p) {
+        answered(c_setup(syscall(), SETUP, entries, p))
+    }
+    fn enter(ring, ops, least, flags) {
+        let (ring, ops, least) = (i64::from(ring), i64::from(ops), i64::from(least));
+        answered(c_enter(syscall(), ENTER, ring, ops, least, i64::from(flags), 0, 0))
+    }
+    fn map(ring, at, n) {
+        answered(c_mmap(0, n, READ_WRITE, SHARED, ring, at))
+    }
+    fn unmap(at, n) {
+        let _ = c_munmap(at, n);
+    }
+}
+
+// C's `io_uring_sqe`.
+struct Sqe: forget copy {
+    code: u8,
+    _flags: u8 = 0,
+    _priority: u16 = 0,
+    fd: i32 = -1,
+    off: u64 = 0,
+    at: usize = 0,
+    len: u32 = 0,
+    // Whichever flags the op has.
+    flags: u32 = 0,
+    key: u64,
+    _rest: [u64; 3] = [0; 3],
+}
+
+// C's `io_uring_cqe`.
+struct Cqe: forget copy {
+    key: u64,
+    result: i32,
+    _flags: u32,
+}
+
+const POLL_ADD: u8 = 6;
+
+const TIMEOUT: u8 = 11;
+
+const ACCEPT: u8 = 13;
+
+const ASYNC_CANCEL: u8 = 14;
+
+const CONNECT: u8 = 16;
+
+const READ: u8 = 22;
+
+const WRITE: u8 = 23;
+
+const SEND: u8 = 26;
+
+const RECV: u8 = 27;
+
+// A timeout's time is of the clock, not from now.
+const ABSOLUTE: u32 = 1;
+
+const ENTRIES: i64 = 1024;
+
+// One thread hands the ring its ops, and results arrive only as it waits for them, not by
+// interrupting it.
+const ONE_ISSUER: u32 = 1 << 12;
+
+const DEFERRED: u32 = 1 << 13;
+
+const ONE_MAP: u32 = 1;
+
+// Results the ring has no room for are kept; what an op points to is copied as it is taken.
+const NEEDED: u32 = 2 | 4;
+
+const RESULTS_AT: i64 = 0x800_0000;
+
+const OPS_AT: i64 = 0x1000_0000;
+
+const EVENTS: u32 = 1;
+
+// Of the ops' flags: the kernel keeps results the ring had no room for.
+const OVERFLOWN: u32 = 2;
+
+// The keys no op of the program's has.
+const OURS_FROM: u64 = 1 << 63;
+
+const WAKE: u64 = OURS_FROM | 1;
+
+const CANCELLED: u64 = OURS_FROM | 2;
+
+const DEADLINE: u64 = OURS_FROM | 3;
+
+// What the kernel's result does not say of an op it has.
+enum Held: forget copy {
+    // A connection's socket.
+    Socket(i32),
+    // A timer's end is its failure.
+    Timer,
+}
+
+struct Map: forget copy {
+    at: usize = 0,
+    n: usize = 0,
+}
+
+pub struct Ring {
+    fd: i32,
+    // The rings, one map or two, and the ops.
+    maps: [Map; 3],
+    ops: At<Sqe>,
+    // What each op points to that is not the program's.
+    asides: At<[u64; 2]>,
+    op_head: At<Atomic<u32>>,
+    op_tail: At<Atomic<u32>>,
+    op_flags: At<Atomic<u32>>,
+    results: At<Cqe>,
+    result_head: At<Atomic<u32>>,
+    result_tail: At<Atomic<u32>>,
+    result_mask: u32,
+    entries: u32,
+    tail: u32,
+    // How many of the ops the kernel has not taken.
+    pending: u32,
+    held: Keyed<Held>,
+    // The bell, read into the word at `rung` while `armed`.
+    bell: i32,
+    rung: usize,
+    armed: Bool,
+    // The time the ring wakes at.
+    deadline: Option<i64>,
+    // Whether the bell rang or the deadline passed since the last turn.
+    woke: Bool,
+}
+
+// A ring of this thread's that `bell` wakes, or an errno below 0.
+pub fn open(bell: i32, rung: usize) -> Result<Ring, i32> with Alloc, Heap, Sockets, Uring {
+    let p = [0u32; 30];
+    p[FLAGS] = ONE_ISSUER | DEFERRED;
+    let r = setup(ENTRIES, &mut p);
+    if r == 0 -% i64::from(EINVAL) {
+        // A kernel before 6.1 knows neither flag.
+        p = [0; 30];
+        r = setup(ENTRIES, &mut p)
+    };
+    if r < 0 { return Err((0 -% r).wrap()) };
+    let fd: i32 = r.wrap();
+    let maps = [Map {}; 3];
+    if let Err(e) = mapped(fd, &p, &mut maps) {
+        closed(fd, &maps);
+        return Err(e)
+    };
+    let [ops, results, sqes] = maps;
+    if results.n == 0 { results = ops };
+    let asides = malloc(usize::from(p[OPS]) *% 16);
+    if asides == 0 { out_of_memory() };
+    let numbers: At<u32> = At(ops.at +% usize::from(p[OP_NUMBERS]));
+    for i in 0..p[OPS] { *numbers.nth(usize::from(i)).get() = i };
+    let word = |m: Map, at: u32| -> At<Atomic<u32>> { At(m.at +% usize::from(at)) };
+    let op_tail = word(ops, p[OP_TAIL]);
+    Ok(Ring {
+        fd,
+        maps,
+        ops: At(sqes.at),
+        asides: At(asides),
+        op_head: word(ops, p[OP_HEAD]),
+        op_tail,
+        op_flags: word(ops, p[OP_FLAGS]),
+        results: At(results.at +% usize::from(p[RESULT_FIRST])),
+        result_head: word(results, p[RESULT_HEAD]),
+        result_tail: word(results, p[RESULT_TAIL]),
+        result_mask: word(results, p[RESULT_MASK]).get().load(Relaxed),
+        entries: p[OPS],
+        tail: op_tail.get().load(Relaxed),
+        pending: 0,
+        held: Keyed::new(),
+        bell,
+        rung,
+        armed: false,
+        deadline: None,
+        woke: false,
+    })
+}
+
+// Maps the rings of `fd`, a kernel's that can do what is `NEEDED`.
+fn mapped(fd: i32, p: &[u32; 30], maps: &mut [Map; 3]) -> Result<Unit, i32> with Uring {
+    if p[FEATURES] & NEEDED != NEEDED { return Err(ENOSYS) };
+    let ops = usize::from(p[OP_NUMBERS]) +% usize::from(p[OPS]) *% 4;
+    let results = usize::from(p[RESULT_FIRST]) +% usize::from(p[RESULTS]) *% size_of::<Cqe>();
+    if p[FEATURES] & ONE_MAP != 0 {
+        if ops < results { ops = results };
+        results = 0
+    };
+    maps[0] = part(fd, 0, ops)?;
+    maps[1] = part(fd, RESULTS_AT, results)?;
+    maps[2] = part(fd, OPS_AT, usize::from(p[OPS]) *% size_of::<Sqe>())?;
+    Ok(())
+}
+
+fn part(fd: i32, from: i64, n: usize) -> Result<Map, i32> with Uring {
+    if n == 0 { return Ok(Map {}) };
+    let r = map(fd, from, n);
+    if r < 0 { Err((0 -% r).wrap()) } else { Ok(Map { at: r.wrap(), n }) }
+}
+
+fn closed(fd: i32, maps: &[Map; 3]) with Sockets, Uring {
+    for m in maps { if m.n != 0 { unmap(m.at, m.n) } };
+    Sockets.close(fd);
+}
+
+// The most bytes one op moves.
+fn moves(b: Lent) -> u32 {
+    if b.len < 0x7FFF_F000 { b.len.wrap() } else { 0x7FFF_F000 }
+}
+
+impl Ring {
+    pub fn close(self) with Free, Heap, Sockets, Uring {
+        closed(self.fd, &self.maps);
+        Heap.free(self.asides.0)
+    }
+
+    // Hands `sqe` over, which the next turn has the kernel take: a system call an op, under the
+    // runtime's lock, would stall the other workers.
+    #[inline(always)]
+    fn push(&mut self, sqe: Sqe, landed: &mut Landed) with Alloc, Sockets, Uring {
+        if self.tail -% self.op_head.get().load(Acquire) >= self.entries {
+            self.submit_pending(0, 0, landed)
+        };
+        *self.ops.nth(self.place()).get() = sqe;
+        self.tail +%= 1;
+        self.op_tail.get().store(self.tail, Release);
+        self.pending +%= 1
+    }
+
+    // The same with `aside` as what it points to.
+    fn push_aside(&mut self, sqe: Sqe, aside: [u64; 2], landed: &mut Landed) with
+        Alloc,
+        Sockets,
+        Uring,
+    {
+        if self.tail -% self.op_head.get().load(Acquire) >= self.entries {
+            self.submit_pending(0, 0, landed)
+        };
+        let to = self.asides.nth(self.place());
+        *to.get() = aside;
+        self.push(Sqe { at: to.0, ..sqe }, landed)
+    }
+
+    fn place(&self) -> usize {
+        usize::from(self.tail & (self.entries -% 1))
+    }
+
+    // Has the kernel take what was pushed, waiting under `flags` for `least` results.
+    fn submit_pending(&mut self, least: u32, flags: u32, landed: &mut Landed) with
+        Alloc,
+        Sockets,
+        Uring,
+    {
+        loop {
+            let r = self.enter(self.pending, least, flags);
+            if 0 <= r {
+                // It may take fewer than it was given.
+                self.pending -%= r.wrap::<u32>();
+                if self.pending == 0 { return };
+                continue
+            };
+            if !busy(r) { halt("io_uring_enter failed") };
+            // Results the ring had no room for reach it only so, and room for ops with them.
+            let r = self.enter(0, 0, EVENTS);
+            if r < 0 && !busy(r) { halt("io_uring_enter failed") };
+            self.land(landed)
+        }
+    }
+
+    fn enter(&self, ops: u32, least: u32, flags: u32) -> i64 with Uring {
+        loop {
+            let r = Uring.enter(self.fd, ops, least, flags);
+            if r != 0 -% i64::from(EINTR) { return r }
+        }
+    }
+
+    // Moves what the kernel has finished to `landed`.
+    fn land(&mut self, landed: &mut Landed) with Alloc, Sockets {
+        let head = self.result_head.get().load(Relaxed);
+        let tail = self.result_tail.get().load(Acquire);
+        while head != tail {
+            let Cqe { key, result, .. } = *self.results.nth(
+                usize::from(head & self.result_mask),
+            ).get();
+            head +%= 1;
+            if key < OURS_FROM {
+                let a = if self.held.is_empty() {
+                    Answer::of(i64::from(result))
+                } else {
+                    self.answer(key, result)
+                };
+                landed.back(key, a)
+            } else {
+                self.own(key)
+            }
+        }
+        self.result_head.get().store(head, Release)
+    }
+
+    fn own(&mut self, key: u64) {
+        match key {
+            WAKE => self.armed = false,
+            DEADLINE => self.deadline = None,
+            // A cancel's own result: its op answers for itself.
+            _ => return,
+        };
+        self.woke = true
+    }
+
+    fn answer(&mut self, key: u64, result: i32) -> Answer with Sockets {
+        let r = Answer::of(i64::from(result));
+        let Some(p) = self.held.find(key) else { return r };
+        match self.held.remove(p) {
+            Socket(fd) => if result < 0 {
+                close(fd);
+                r
+            } else {
+                Answer::of(i64::from(fd))
+            },
+            Timer => if result == 0 -% ETIME { Answer::of(0) } else { r },
+        }
+    }
+
+    pub fn submit(&mut self, f: Flight, landed: &mut Landed) with
+        Alloc {alloc: tail},
+        FileOps,
+        Sockets,
+        Uring,
+    {
+        let r = *f.request();
+        let sqe = match r {
+            Recv { fd, into } => Sqe { code: RECV, fd, at: into.at, len: moves(into), key: 0 },
+            Send { fd, from } => {
+                Sqe {
+                    code: SEND,
+                    fd,
+                    at: from.at,
+                    len: moves(from),
+                    flags: NOSIGNAL.wrap(),
+                    key: 0,
+                }
+            },
+            Accept(fd) => Sqe { code: ACCEPT, fd, flags: OURS.wrap(), key: 0 },
+            Poll { fd, events } => Sqe { code: POLL_ADD, fd, flags: events, key: 0 },
+            ReadAt { fd, into, at } => {
+                let e = seek(fd);
+                if e < 0 { return landed.end(f, Answer::of(e)) };
+                Sqe { code: READ, fd, off: at.wrap(), at: into.at, len: moves(into), key: 0 }
+            },
+            WriteAt { fd, from, at } => {
+                // The kernel would write to what has no places, a socket or a pipe, and leave the
+                // place out.
+                let e = seek(fd);
+                if e < 0 { return landed.end(f, Answer::of(e)) };
+                Sqe { code: WRITE, fd, off: at.wrap(), at: from.at, len: moves(from), key: 0 }
+            },
+            Timer(ns) => {
+                if ns <= 0 { return landed.end(f, Answer::of(0)) };
+                let (key, _) = f.lend();
+                self.held.insert(key, Held::Timer);
+                return self.push_aside(Sqe { code: TIMEOUT, len: 1, key }, words(ns), landed)
+            },
+            Connect(to) => {
+                let s = socket();
+                if s < 0 { return landed.end(f, Answer::of(s)) };
+                let fd: i32 = s.wrap();
+                let (key, _) = f.lend();
+                self.held.insert(key, Socket(fd));
+                return self.push_aside(
+                    Sqe { code: CONNECT, fd, off: 16, key },
+                    to.sockaddr(),
+                    landed,
+                )
+            },
+            _ => {
+                // It must not overtake an earlier op of its descriptor's.
+                if self.pending != 0 { self.submit_pending(0, 0, landed) };
+                let a = at_once(&r);
+                return landed.end(f, a)
+            },
+        };
+        let (key, _) = f.lend();
+        self.push(Sqe { key, ..sqe }, landed)
+    }
+
+    pub fn cancel(&mut self, key: u64, landed: &mut Landed) with Alloc, Sockets, Uring {
+        self.push(Sqe { code: ASYNC_CANCEL, at: key.wrap(), key: CANCELLED }, landed)
+    }
+
+    // Before the turns of a reap that may wait until `until`.
+    pub fn begin(&mut self, until: i64, landed: &mut Landed) with Alloc, Sockets, Uring {
+        if !self.armed {
+            self.armed = true;
+            self.push(Sqe { code: READ, fd: self.bell, at: self.rung, len: 8, key: WAKE }, landed)
+        };
+        if until != 0 && until != i64::MAX && until < (self.deadline ?? i64::MAX) {
+            self.deadline = Some(until);
+            let at = Sqe { code: TIMEOUT, len: 1, flags: ABSOLUTE, key: DEADLINE };
+            self.push_aside(at, words(until), landed)
+        };
+        self.land(landed)
+    }
+
+    // Has the kernel take what was pushed and lands what it finished, waiting for a result where
+    // `waits`; whether something else than an op ended the wait.
+    pub fn turn(&mut self, waits: Bool, landed: &mut Landed) -> Bool with Alloc, Sockets, Uring {
+        let kept = self.op_flags.get().load(Acquire) & OVERFLOWN != 0;
+        let least = if waits && !self.woke && !kept { 1 } else { 0 };
+        self.submit_pending(least, EVENTS, landed);
+        self.land(landed);
+        replace(&mut self.woke, false)
+    }
+}
+
+fn busy(r: i64) -> Bool {
+    r == 0 -% i64::from(EBUSY) || r == 0 -% i64::from(EAGAIN)
+}
+
+fn words(ns: i64) -> [u64; 2] {
+    let [s, ns] = timespec(ns);
+    [s.wrap(), ns.wrap()]
+}

@@ -1,0 +1,350 @@
+// What the runtime's parts call of C's library, as calls of the Linux kernel, for a program
+// linked with none. Each has the name, the operands and the answer C gives it: -1 for a failure, with
+// why in the thread's errno. The heap, the memory functions and the float functions are pages.weir's,
+// mem.weir's and math.weir's; the threads and the process's end, process.weir's.
+use std::raw::{fn_addr, ptr_addr};
+use rt::linux;
+use rt::linux::{call, ACCEPT4, BIND, CLOSE, CONNECT, EPOLL_CREATE, EPOLL_CTL, EVENTFD, FCNTL, FDATASYNC, FSTATFS, GETDENTS64, GETPEERNAME, GETPID, GETRANDOM, GETRLIMIT, GETSOCKNAME, GETSOCKOPT, GETTID, IOCTL, LISTEN, LSEEK, MADVISE, MKDIRAT, MMAP, MPROTECT, MREMAP, MUNMAP, OPENAT, PPOLL, PRCTL, PREAD, PWRITE, READ, READLINKAT, RECVFROM, RENAMEAT, SENDTO, SETSOCKOPT, SHUTDOWN, SIGACTION, SIGALTSTACK, SIGPROCMASK, SOCKET, STATX, SYMLINKAT, TGKILL, UNLINKAT, WRITE, YIELD};
+use rt::sys::{At};
+
+#[thread_local]
+static ERRNO: i32;
+
+export "C" fn errno_location() -> usize link "__errno_location" {
+    ptr_addr(ERRNO)
+}
+
+// The kernel's answer `r` as C has it.
+pub fn told(r: i64) -> i64 {
+    if 0 <= r || r < -4095 { return r };
+    *At::of(ERRNO).get() = (0 -% r).wrap();
+    -1
+}
+
+fn call1(n: i64, a: usize) -> i64 {
+    told(call(n, a, 0, 0, 0, 0, 0))
+}
+
+fn call2(n: i64, a: usize, b: usize) -> i64 {
+    told(call(n, a, b, 0, 0, 0, 0))
+}
+
+fn call3(n: i64, a: usize, b: usize, c: usize) -> i64 {
+    told(call(n, a, b, c, 0, 0, 0))
+}
+
+fn call4(n: i64, a: usize, b: usize, c: usize, d: usize) -> i64 {
+    told(call(n, a, b, c, d, 0, 0))
+}
+
+fn call5(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize) -> i64 {
+    told(call(n, a, b, c, d, e, 0))
+}
+
+fn call6(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
+    told(call(n, a, b, c, d, e, f))
+}
+
+// A number of 32 bits as the kernel takes one, its sign kept.
+pub fn wide(n: i32) -> usize {
+    i64::from(n).wrap()
+}
+
+export "C" fn syscall(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
+    call6(n, a, b, c, d, e, f)
+}
+
+// ── Descriptors ──
+
+export "C" fn read(fd: i32, to: usize, n: usize) -> i64 {
+    call3(READ, wide(fd), to, n)
+}
+
+export "C" fn write(fd: i32, b: usize, n: usize) -> i64 {
+    call3(WRITE, wide(fd), b, n)
+}
+
+export "C" fn open(path: usize, flags: i32, mode: u32) -> i32 {
+    told(linux::open(path, wide(flags), mode)).wrap()
+}
+
+export "C" fn chmod(path: usize, mode: u32) -> i32 {
+    told(linux::chmod(path, mode)).wrap()
+}
+
+export "C" fn close(fd: i32) -> i32 {
+    call1(CLOSE, wide(fd)).wrap()
+}
+
+export "C" fn poll(fds: usize, n: usize, ms: i32) -> i32 {
+    told(linux::poll(fds, n, wide(ms))).wrap()
+}
+
+export "C" fn lseek(fd: i32, at: i64, from: i32) -> i64 {
+    call3(LSEEK, wide(fd), at.wrap(), wide(from))
+}
+
+export "C" fn pread(fd: i32, to: usize, n: usize, at: i64) -> i64 {
+    call4(PREAD, wide(fd), to, n, at.wrap())
+}
+
+export "C" fn pwrite(fd: i32, b: usize, n: usize, at: i64) -> i64 {
+    call4(PWRITE, wide(fd), b, n, at.wrap())
+}
+
+export "C" fn fcntl(fd: i32, what: i32, arg: i64) -> i32 {
+    call3(FCNTL, wide(fd), wide(what), arg.wrap()).wrap()
+}
+
+export "C" fn fdatasync(fd: i32) -> i32 {
+    call1(FDATASYNC, wide(fd)).wrap()
+}
+
+export "C" fn fstatfs(fd: i32, to: usize) -> i32 {
+    call2(FSTATFS, wide(fd), to).wrap()
+}
+
+export "C" fn getdents64(dir: i32, to: usize, n: usize) -> i64 {
+    call3(GETDENTS64, wide(dir), to, n)
+}
+
+export "C" fn openat(dir: i32, path: usize, flags: i32, mode: u32) -> i32 {
+    call4(OPENAT, wide(dir), path, wide(flags), mode.wrap()).wrap()
+}
+
+export "C" fn mkdirat(dir: i32, path: usize, mode: u32) -> i32 {
+    call3(MKDIRAT, wide(dir), path, mode.wrap()).wrap()
+}
+
+export "C" fn unlinkat(dir: i32, path: usize, flags: i32) -> i32 {
+    call3(UNLINKAT, wide(dir), path, wide(flags)).wrap()
+}
+
+export "C" fn renameat(dir: i32, path: usize, to_dir: i32, to: usize) -> i32 {
+    call4(RENAMEAT, wide(dir), path, wide(to_dir), to).wrap()
+}
+
+export "C" fn symlinkat(target: usize, dir: i32, path: usize) -> i32 {
+    call3(SYMLINKAT, target, wide(dir), path).wrap()
+}
+
+export "C" fn readlinkat(dir: i32, path: usize, to: usize, n: usize) -> i64 {
+    call4(READLINKAT, wide(dir), path, to, n)
+}
+
+export "C" fn statx(dir: i32, path: usize, flags: i32, mask: u32, to: usize) -> i32 {
+    call5(STATX, wide(dir), path, wide(flags), mask.wrap(), to).wrap()
+}
+
+const TCGETS: usize = 0x5401;
+
+// A terminal has settings, which are read to a place of the thread's and left there.
+#[thread_local]
+static SETTINGS: [u64; 8];
+
+export "C" fn isatty(fd: i32) -> i32 {
+    if call3(IOCTL, wide(fd), TCGETS, ptr_addr(SETTINGS)) == 0 { 1 } else { 0 }
+}
+
+export "C" fn eventfd(from: u32, flags: i32) -> i32 {
+    call2(EVENTFD, from.wrap(), wide(flags)).wrap()
+}
+
+export "C" fn epoll_create1(flags: i32) -> i32 {
+    call1(EPOLL_CREATE, wide(flags)).wrap()
+}
+
+export "C" fn epoll_ctl(epoll: i32, how: i32, fd: i32, asks: usize) -> i32 {
+    call4(EPOLL_CTL, wide(epoll), wide(how), wide(fd), asks).wrap()
+}
+
+export "C" fn epoll_wait(epoll: i32, to: usize, most: i32, ms: i32) -> i32 {
+    told(linux::epoll_wait(wide(epoll), to, wide(most), wide(ms))).wrap()
+}
+
+const SIGNALS: usize = 8;
+
+export "C" fn ppoll(fds: usize, n: usize, until: usize, signals: usize) -> i32 {
+    call5(PPOLL, fds, n, until, signals, SIGNALS).wrap()
+}
+
+// ── Sockets ──
+
+export "C" fn socket(family: i32, kind: i32, protocol: i32) -> i32 {
+    call3(SOCKET, wide(family), wide(kind), wide(protocol)).wrap()
+}
+
+export "C" fn connect(fd: i32, to: usize, n: u32) -> i32 {
+    call3(CONNECT, wide(fd), to, n.wrap()).wrap()
+}
+
+export "C" fn send(fd: i32, b: usize, n: usize, flags: i32) -> i64 {
+    call6(SENDTO, wide(fd), b, n, wide(flags), 0, 0)
+}
+
+export "C" fn recv(fd: i32, to: usize, n: usize, flags: i32) -> i64 {
+    call6(RECVFROM, wide(fd), to, n, wide(flags), 0, 0)
+}
+
+export "C" fn shutdown(fd: i32, how: i32) -> i32 {
+    call2(SHUTDOWN, wide(fd), wide(how)).wrap()
+}
+
+export "C" fn bind(fd: i32, to: usize, n: u32) -> i32 {
+    call3(BIND, wide(fd), to, n.wrap()).wrap()
+}
+
+export "C" fn listen(fd: i32, backlog: i32) -> i32 {
+    call2(LISTEN, wide(fd), wide(backlog)).wrap()
+}
+
+export "C" fn getsockname(fd: i32, to: usize, n: usize) -> i32 {
+    call3(GETSOCKNAME, wide(fd), to, n).wrap()
+}
+
+export "C" fn getpeername(fd: i32, to: usize, n: usize) -> i32 {
+    call3(GETPEERNAME, wide(fd), to, n).wrap()
+}
+
+export "C" fn setsockopt(fd: i32, level: i32, name: i32, value: usize, n: u32) -> i32 {
+    call5(SETSOCKOPT, wide(fd), wide(level), wide(name), value, n.wrap()).wrap()
+}
+
+export "C" fn getsockopt(fd: i32, level: i32, name: i32, value: usize, n: usize) -> i32 {
+    call5(GETSOCKOPT, wide(fd), wide(level), wide(name), value, n).wrap()
+}
+
+export "C" fn accept4(fd: i32, from: usize, n: usize, flags: i32) -> i32 {
+    call4(ACCEPT4, wide(fd), from, n, wide(flags)).wrap()
+}
+
+// ── Memory ──
+
+export "C" fn mmap(at: usize, n: usize, may: i32, how: i32, fd: i32, from: i64) -> i64 {
+    call6(MMAP, at, n, wide(may), wide(how), wide(fd), from.wrap())
+}
+
+export "C" fn madvise(at: usize, n: usize, what: i32) -> i32 {
+    call3(MADVISE, at, n, wide(what)).wrap()
+}
+
+export "C" fn mprotect(at: usize, n: usize, may: i32) -> i32 {
+    call3(MPROTECT, at, n, wide(may)).wrap()
+}
+
+export "C" fn munmap(at: usize, n: usize) -> i32 {
+    call2(MUNMAP, at, n).wrap()
+}
+
+export "C" fn mremap(at: usize, n: usize, m: usize, how: i32, to: usize) -> i64 {
+    call5(MREMAP, at, n, m, wide(how), to)
+}
+
+export "C" fn getpagesize() -> i32 {
+    4096
+}
+
+// ── The process ──
+
+export "C" fn sched_yield() -> i32 {
+    call1(YIELD, 0).wrap()
+}
+
+export "C" fn pause() -> i32 {
+    told(linux::pause()).wrap()
+}
+
+export "C" fn getrlimit(what: i32, to: usize) -> i32 {
+    call2(GETRLIMIT, wide(what), to).wrap()
+}
+
+export "C" fn prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 {
+    call5(PRCTL, wide(what), a.wrap(), b.wrap(), c.wrap(), d.wrap()).wrap()
+}
+
+export "C" fn getrandom(to: usize, n: usize, flags: u32) -> i64 {
+    call3(GETRANDOM, to, n, flags.wrap())
+}
+
+// ── Signals ──
+
+// The kernel's `sigaction` and C's, whose set of signals is of 1024 bits and before the flags.
+struct Action: copy {
+    run: usize,
+    flags: u64,
+    // Where the handler goes back to.
+    back: usize,
+    held: u64,
+}
+
+const HAS_RESTORER: u64 = 0x0400_0000;
+
+struct Actions: copy {
+    new_: Action,
+    old: Action,
+}
+
+#[thread_local]
+static ACTIONS: Actions;
+
+extern "C" fn restorer() link "rt_restorer" {}
+
+const FLAGS: usize = 17;
+
+export "C" fn sigaction(signal: i32, how: usize, was: usize) -> i32 {
+    let at = ptr_addr(ACTIONS);
+    let two: At<Actions> = At(at);
+    let c: At<u64> = At(how);
+    if how != 0 {
+        two.get().new_ = Action {
+            run: (*c.get()).wrap(),
+            flags: *c.nth(FLAGS).get() & 0xFFFF_FFFF | HAS_RESTORER,
+            back: ptr_addr(fn_addr(restorer)),
+            held: *c.nth(1).get(),
+        }
+    };
+    let r = call4(
+        SIGACTION,
+        wide(signal),
+        if how == 0 { 0 } else { at },
+        if was == 0 { 0 } else { at +% size_of::<Action>() },
+        SIGNALS,
+    );
+    if was != 0 && r == 0 {
+        let old = two.get().old;
+        let c: At<u64> = At(was);
+        *c.get() = old.run.wrap();
+        *c.nth(1).get() = old.held;
+        *c.nth(FLAGS).get() = old.flags & !HAS_RESTORER
+    };
+    r.wrap()
+}
+
+export "C" fn sigaltstack(to: usize, was: usize) -> i32 {
+    call2(SIGALTSTACK, to, was).wrap()
+}
+
+// It answers the errno itself.
+export "C" fn pthread_sigmask(how: i32, set: usize, was: usize) -> i32 {
+    (0 -% call(SIGPROCMASK, wide(how), set, was, SIGNALS, 0, 0)).wrap()
+}
+
+export "C" fn raise(signal: i32) -> i32 {
+    let process = call(GETPID, 0, 0, 0, 0, 0, 0);
+    let thread = call(GETTID, 0, 0, 0, 0, 0, 0);
+    call3(TGKILL, process.wrap(), thread.wrap(), wide(signal)).wrap()
+}
+
+// C keeps the first two of the signals a program may name for its own threads.
+export "C" fn first_real_time() -> i32 link "__libc_current_sigrtmin" {
+    34
+}
+
+// ── Text ──
+
+export "C" fn strlen(at: usize) -> usize {
+    let c: At<u8> = At(at);
+    let n = 0usize;
+    while *c.nth(n).get() != 0 { n +%= 1 };
+    n
+}

@@ -1,0 +1,579 @@
+// Mapped files (docs/core.md R-Path clause 6, docs/systems.md §11.14): a descriptor that holds its
+// file's bytes as they were at the open.
+//
+// The file is mapped, under a read lease its descriptor takes first. While the lease holds, no
+// process opens the file for writing or cuts it: one that tries waits, and the kernel signals this
+// one, whose handler copies the mapping aside, at its own address, and lets the lease go. So the
+// bytes stay the open's whatever the writer does then, and no read of them faults. A copy there is no
+// room for keeps the lease, and the writer waits for the close. An open is refused where the
+// process could not pay for its copy and for those the live mappings still owe.
+//
+// What is left is a writer the kernel lets through after `fs.lease-break-time`, 45 s, which takes a
+// process that ran no handler that long, or could not copy: a page the writer cut reads zeros
+// then (`weir_dev_map_fault`), and the close answers EIO.
+//
+// `weir_dev_map_break`, `_break_all` and `_fault` run in signal handlers: all they reach calls
+// nothing signal-safety(7) does not list, and allocates nothing.
+use std::raw::{fn_addr, ptr_addr};
+use std::bytes::{};
+use rt::paths::{AGAIN, CLOEXEC, Errno, FOLDER, Files, HERE, ISDIR, NOENT, Name, REGULAR, Stat};
+use rt::paths::{done, failure, set_failure};
+use rt::sys::{At, copy, nowhere};
+
+const IO: Errno = Errno(5);
+
+const NOMEM: Errno = Errno(12);
+
+const MFILE: Errno = Errno(24);
+
+const NOTSUP: Errno = Errno(95);
+
+pub effect Memory {
+    // `size` bytes, of descriptor `fd` or, for -1, zeros; at `at` where that is not 0.
+    fn mmap(at: usize, size: usize, protect: i32, flags: i32, fd: i32) -> Result<usize, Errno>;
+    fn munmap(at: usize, size: usize);
+    fn mprotect(at: usize, size: usize, protect: i32) -> Result<Unit, Errno>;
+    // Puts the pages at `from_` in the place of those at `to`, in one step.
+    fn moved(from_: usize, size: usize, to: usize) -> Result<usize, Errno>;
+    fn page() -> usize;
+    // The most address space the process may have.
+    fn limit() -> Option<u64>;
+}
+
+extern "C" fn c_mmap(
+    at: usize,
+    size: usize,
+    protect: i32,
+    flags: i32,
+    fd: i32,
+    off: i64,
+) -> isize with {block} link "mmap";
+
+extern "C" fn c_munmap(at: usize, size: usize) -> i32 with {block} link "munmap";
+
+extern "C" fn c_mprotect(at: usize, size: usize, protect: i32) -> i32 with {block} link "mprotect";
+
+extern "C" fn c_mremap(
+    from_: usize,
+    was: usize,
+    size: usize,
+    flags: i32,
+    to: usize,
+) -> isize with {block} link "mremap";
+
+extern "C" fn c_getpagesize() -> i32 with {block} link "getpagesize";
+
+extern "C" fn c_getrlimit(of: i32, to: &mut [u64; 2]) -> i32 with {block} link "getrlimit";
+
+fn address(r: isize) -> Result<usize, Errno> {
+    if r == -1 { Err(failure()) } else { Ok(r.wrap::<usize>()) }
+}
+
+// May move, to that address.
+const REMAP: i32 = 1 | 2;
+
+const LIMIT_AS: i32 = 9;
+
+handler LinuxMemory: link shared for Memory {
+    fn mmap(at, size, protect, flags, fd) {
+        address(c_mmap(at, size, protect, flags, fd, 0))
+    }
+    fn munmap(at, size) {
+        let _ = c_munmap(at, size);
+    }
+    fn mprotect(at, size, protect) {
+        done(c_mprotect(at, size, protect))
+    }
+    fn moved(from_, size, to) {
+        address(c_mremap(from_, size, size, REMAP, to))
+    }
+    fn page() {
+        c_getpagesize().wrap::<usize>()
+    }
+    fn limit() {
+        let l = [u64::MAX; 2];
+        if c_getrlimit(LIMIT_AS, &mut l) != 0 || l[0] == u64::MAX { None } else { Some(l[0]) }
+    }
+}
+
+const READ: i32 = 1;
+
+const WRITE: i32 = 2;
+
+const SHARED: i32 = 1;
+
+const PRIVATE: i32 = 2;
+
+const FIXED: i32 = 0x10;
+
+const ANONYMOUS: i32 = 0x20;
+
+// The lease of a descriptor's file, and the signals that ask for it back.
+pub effect Leases {
+    // Takes a read lease, whose break is told by signal `by`.
+    fn lease(fd: i32, by: i32) -> Result<Unit, Errno>;
+    fn release(fd: i32);
+    // The magic number of the file system the file is on.
+    fn system(fd: i32) -> Result<u64, Errno>;
+    // The signal of the kernel's that this runtime uses for leases.
+    fn signal() -> i32;
+    // Runs C function `run` on signal `sig`, with `flags`, and holds back those of `masked`.
+    fn on(sig: i32, run: usize, flags: u32, masked: u64);
+    // Sleeps a millisecond, in a handler too.
+    fn nap();
+    fn yielded();
+}
+
+extern "C" fn c_fcntl(fd: i32, what: i32, arg: i64) -> i32 with {block} link "fcntl";
+
+extern "C" fn c_fstatfs(fd: i32, to: &mut [u64; 16]) -> i32 with {block} link "fstatfs";
+
+extern "C" fn c_sigrtmin() -> i32 with {block} link "__libc_current_sigrtmin";
+
+extern "C" fn c_sigaction(
+    sig: i32,
+    how: &[u64; 19],
+    was: usize,
+) -> i32 with {block} link "sigaction";
+
+extern "C" fn c_poll(fds: usize, n: usize, ms: i32) -> i32 with {block} link "poll";
+
+extern "C" fn c_sched_yield() -> i32 with {block} link "sched_yield";
+
+const SETSIG: i32 = 10;
+
+const SETLEASE: i32 = 1024;
+
+const RDLCK: i64 = 0;
+
+const UNLCK: i64 = 2;
+
+handler LinuxLeases: link shared for Leases {
+    fn lease(fd, by) {
+        if c_fcntl(fd, SETSIG, i64::from(by)) < 0 { return Err(failure()) };
+        done(c_fcntl(fd, SETLEASE, RDLCK))
+    }
+    fn release(fd) {
+        let _ = c_fcntl(fd, SETLEASE, UNLCK);
+    }
+    fn system(fd) {
+        let s = [0u64; 16];
+        if c_fstatfs(fd, &mut s) < 0 { Err(failure()) } else { Ok(s[0]) }
+    }
+    fn signal() {
+        c_sigrtmin() +% 4
+    }
+    fn on(sig, run, flags, masked) {
+        // C's `struct sigaction`: the function, the 1,024 signals held back, the flags.
+        let how = [0u64; 19];
+        how[0] = u64::from(run);
+        how[1] = masked;
+        how[17] = u64::from(flags);
+        let _ = c_sigaction(sig, &how, 0);
+    }
+    fn nap() {
+        let _ = c_poll(0, 0, 1);
+    }
+    fn yielded() {
+        let _ = c_sched_yield();
+    }
+}
+
+// Whether this is a ThreadSanitizer build, which holds a signal back until its thread leaves the
+// call it is in, so that a writer of the program's own would wait on its own lease.
+extern "C" fn c_tsan() -> Bool link "rt_dev_tsan" {
+    false
+}
+
+// ── The slots ──
+
+const SLOTS: usize = 256;
+
+// A slot goes SETUP, LEASED, then COPYING and COPIED or HELD, then CLOSING, by its owner and the
+// handlers. A writer that comes during SETUP makes it BROKEN, which fails the open. A handler
+// touches one in SETUP or LEASED alone, and a close waits a COPYING one out: so no copy reads
+// what was unmapped, and no late signal gives back the lease of a reused descriptor.
+const SETUP: u32 = 1;
+
+const LEASED: u32 = 2;
+
+const COPYING: u32 = 3;
+
+const COPIED: u32 = 4;
+
+// No room for the copy: the lease stays until the close.
+const HELD: u32 = 5;
+
+const BROKEN: u32 = 6;
+
+const CLOSING: u32 = 7;
+
+struct Slot: forget {
+    // The descriptor and one; 0 in a free slot.
+    key: Atomic<i32>,
+    state: Atomic<u32>,
+    // Whether a page was given zeros.
+    torn: Atomic<u32>,
+    // The mapping, 0 for an empty file, and the file's length at the open.
+    base: Atomic<usize>,
+    len: Atomic<usize>,
+    // The bytes its copy would take, until that is made or the slot freed.
+    owed: Atomic<usize>,
+}
+
+struct Maps: forget {
+    slots: [Slot; SLOTS],
+    // The slots in use: with none, a close looks at none.
+    live: Atomic<u32>,
+    // Every slot's `owed`. It wraps, and is right again once each has settled.
+    owed: Atomic<usize>,
+    page: Atomic<usize>,
+    // Whether a handler is reading the room, in what `room_at` keeps for it.
+    reading: Atomic<u32>,
+}
+
+static MAPS: Maps;
+
+fn maps() -> &Maps {
+    At::of(MAPS).get()
+}
+
+impl Maps {
+    // The bytes a mapping of `len` spans.
+    fn span(&self, len: usize) -> usize {
+        let page = self.page.load(Relaxed);
+        (len +% page -% 1) & !(page -% 1)
+    }
+
+    fn of(&self, fd: i64) -> Option<&Slot> {
+        if fd < 0 || i64::from(i32::MAX) <= fd || self.live.load(Acquire) == 0 { return None };
+        let key = fd.wrap::<i32>() +% 1;
+        self.slots.iter().find(|s| s.key.load(Acquire) == key)
+    }
+
+    // `s` owes no copy now.
+    fn settle(&self, s: &Slot) {
+        let n = s.owed.swap(0, AcqRel);
+        if n != 0 {
+            self.owed.fetch_sub(n, AcqRel);
+        }
+    }
+
+    fn free(&self, s: &Slot) with Memory {
+        self.settle(s);
+        let base = s.base.swap(0, Relaxed);
+        if base != 0 { munmap(base, self.span(s.len.load(Relaxed))) };
+        s.len.store(0, Relaxed);
+        s.torn.store(0, Relaxed);
+        s.state.store(0, Relaxed);
+        s.key.store(0, Release);
+        self.live.fetch_sub(1, Release);
+    }
+}
+
+// ── The room for a copy ──
+
+// What the room is read with: a handler's stack is no place for it, nor a pool thread's.
+struct Scratch: forget {
+    text: [u8; 4096],
+    path: [u8; 4096],
+}
+
+// The handlers', one at a time; an open's own are its thread's, which a handler may interrupt.
+static ROOM: Scratch;
+
+#[thread_local]
+static OWN_ROOM: Scratch;
+
+// What the small file `path` holds.
+fn text(path: Name, into: &mut [u8]) -> Result<&{into} [u8], Errno> with Files {
+    let fd = openat(HERE, path, CLOEXEC, 0)?;
+    let r = read(fd, &mut *into);
+    let _ = Files.close(fd);
+    let n = r?;
+    Ok(if n <= into.len() { &into[..n] } else { b"" })
+}
+
+// The number `b` starts with, spaces aside; `None` for a cgroup's `max`.
+fn number(b: &[u8]) -> Option<u64> {
+    let b = b.trim_start();
+    if !(b is [b'0'..=b'9', ..]) { return None };
+    let n = 0u64;
+    for &c in b {
+        if !(c is b'0'..=b'9') { break };
+        n = n.saturating_mul(10).saturating_add(u64::from(c -% b'0'))
+    };
+    Some(n)
+}
+
+// The number after `key` where a line of `b` starts with it.
+fn field(b: &[u8], key: &[u8]) -> Option<u64> {
+    for line in b.split(b'\n') { if let Some(n) = line.strip_prefix(key) { return number(n) } };
+    None
+}
+
+// The path of a file `name`, a NUL its last byte, in the directory `path[..end]` is.
+fn beside(path: &mut [u8; 4096], end: usize, name: &[u8]) -> Option<Name> {
+    for &c in name, i in 0.. {
+        let at = end +% i;
+        if 4096 <= at { return None };
+        path[at] = c
+    };
+    Some(Name::of(&*path))
+}
+
+// A cgroup's `memory.` file `name`: `None` within for `max`, and for a level with no such file;
+// `None` for one that cannot be read, as with no descriptor left.
+fn group_value(path: &mut [u8; 4096], end: usize, name: &[u8]) -> Option<Option<u64>> with Files {
+    let v = [0u8; 63];
+    match text(beside(path, end, name)?, &mut v) {
+        Ok(b) => Some(number(b)),
+        Err(NOENT) => Some(None),
+        Err(_) => None,
+    }
+}
+
+// What a copy of `need` bytes costs below a cgroup's limit: the bytes, its page tables, as much to
+// spare, and 8 MiB for what the copy evicts of its own source and faults in again.
+fn margin(need: u64) -> u64 {
+    need.saturating_add(need / 256 +% (8 << 20))
+}
+
+// Whether `need` bytes of memory fit now below what would kill or stall the process rather than fail
+// an allocation: what the kernel can give, and each cgroup's limit above the process, less what
+// it holds that is not clean page cache. No where that cannot be read: no `/proc`, no cgroup2.
+fn has_room(need: u64, s: &mut Scratch) -> Bool with Files {
+    fits(need, s) ?? false
+}
+
+fn fits(need: u64, s: &mut Scratch) -> Option<Bool> with Files {
+    let Scratch { text: b, path } = s;
+    let kept = text(Name::of(b"/proc/sys/vm/overcommit_memory\0"), &mut b[..4095]).ok()?;
+    let strict = kept is [b'2', ..];
+    let kept = text(Name::of(b"/proc/meminfo\0"), &mut b[..4095]).ok()?;
+    let free = if strict {
+        field(kept, b"CommitLimit:")?.checked_sub(field(kept, b"Committed_AS:")?)?
+    } else {
+        field(kept, b"MemAvailable:")?
+    };
+    if free.saturating_mul(1024) < need { return Some(false) };
+    let kept = text(Name::of(b"/proc/self/cgroup\0"), &mut b[..4095]).ok()?;
+    // Cgroup v2 alone has this line, and first.
+    let group = kept.strip_prefix(b"0::")?.split(b'\n').next()?;
+    const ROOT: &[u8] = b"/sys/fs/cgroup";
+    let top = ROOT.len();
+    beside(path, 0, ROOT)?;
+    let end = top +% group.len();
+    beside(path, top, group)?;
+    text(beside(path, end, b"/cgroup.controllers\0")?, &mut b[..4095]).ok()?;
+    while top < end {
+        let most = group_value(path, end, b"/memory.max\0")?;
+        let high = group_value(path, end, b"/memory.high\0")?;
+        let limit = match (most, high) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(limit) = limit {
+            let used = (group_value(path, end, b"/memory.current\0")?)?;
+            let kept = text(beside(path, end, b"/memory.stat\0")?, &mut b[..4095]).ok()?;
+            let used = used.saturating_sub(field(kept, b"inactive_file ")?);
+            if limit.checked_sub(used)? < margin(need) { return Some(false) }
+        };
+        while top < end && end <= path.len() && path[end - 1] != b'/' { end -= 1 };
+        if top < end { end -= 1 }
+    };
+    Some(true)
+}
+
+// The address space a mapping needs: its own and its copy's.
+const COPIES: u64 = 2;
+
+// Whether the process can pay now for `owed` bytes of copies, of which a mapping of `own` bytes it
+// is about to make is one.
+fn affordable(own: u64, owed: u64) -> Bool with Files, Memory {
+    let s = At::of(OWN_ROOM).get();
+    if let Some(most) = limit() {
+        let kept = text(Name::of(b"/proc/self/status\0"), &mut s.text[..4095]).ok() ?? return false;
+        let has = field(kept, b"VmSize:") ?? return false;
+        let mapped = has.saturating_mul(1024).saturating_add((COPIES - 1) *% own);
+        if most < mapped.saturating_add(owed) { return false }
+    };
+    has_room(owed, s)
+}
+
+// ── A writer comes ──
+
+// Private pages of the mapping's bytes in its place, which a read beside this sees before or after,
+// never a hole. `false` where there is no memory.
+fn copied(m: &Maps, s: &Slot) -> Bool with Memory {
+    let base = s.base.load(Relaxed);
+    if base == 0 { return true };
+    let len = s.len.load(Relaxed);
+    let span = m.span(len);
+    let to = mmap(0, span, READ | WRITE, PRIVATE | ANONYMOUS, -1).ok() ?? return false;
+    copy(base, to, len);
+    if mprotect(to, span, READ).is_ok() && moved(to, span, base).is_ok() { return true };
+    munmap(to, span);
+    false
+}
+
+// A writer waits on the lease of slot `s`, of descriptor `fd`.
+fn broken(m: &Maps, s: &Slot, fd: i32) with Files, Leases, Memory {
+    if s.state.compare_exchange(SETUP, BROKEN, AcqRel, Acquire).is_ok() { return release(fd) };
+    if s.state.compare_exchange(LEASED, COPYING, AcqRel, Acquire).is_err() { return };
+    // Copies are judged and made one at a time, so no two count on the same room.
+    while m.reading.swap(1, Acquire) != 0 { nap() };
+    let r: At<Scratch> = At::of(ROOM);
+    let ok = has_room(u64::from(m.span(s.len.load(Relaxed))), r.get()) && copied(m, s);
+    m.reading.store(0, Release);
+    if ok {
+        release(fd);
+        m.settle(s)
+    };
+    // Last: a close that sees it frees the descriptor, whose number a new lease may then have.
+    s.state.store(if ok { COPIED } else { HELD }, Release)
+}
+
+// The handler of the leases' signal: `info` is C's `siginfo_t`, which names the descriptor.
+export "C" fn weir_dev_map_break(_sig: i32, info: usize, _context: usize) with
+    Files,
+    Leases,
+    Memory,
+{
+    let was = failure();
+    let words: At<i32> = At(info);
+    let fd = *words.nth(6).get();
+    let m = maps();
+    if let Some(s) = m.of(i64::from(fd)) { broken(m, s, fd) };
+    set_failure(was)
+}
+
+// The handler of SIGIO, which the kernel sends where no more signals can be queued. It names no
+// descriptor, so each is taken for the one.
+export "C" fn weir_dev_map_break_all(_sig: i32) with Files, Leases, Memory {
+    let was = failure();
+    let m = maps();
+    for s in &m.slots {
+        let key = s.key.load(Acquire);
+        if key != 0 { broken(m, s, key -% 1) }
+    };
+    set_failure(was)
+}
+
+const SIGIO: i32 = 29;
+
+const SIGINFO: u32 = 4;
+
+const RESTART: u32 = 0x1000_0000;
+
+// Each handler holds the other back, so no thread waits for a room it is reading itself.
+fn watch(by: i32) with Leases {
+    on(by, ptr_addr(fn_addr(weir_dev_map_break)), SIGINFO | RESTART, alone(SIGIO));
+    on(SIGIO, ptr_addr(fn_addr(weir_dev_map_break_all)), RESTART, alone(by))
+}
+
+// The set of signals `sig` is alone in.
+fn alone(sig: i32) -> u64 {
+    1 << (i64::from(sig -% 1).wrap::<u64>() & 63)
+}
+
+// ── The open and the close ──
+
+// Whether every writer of a file on it opens the file through this kernel: ext2 to 4, btrfs, XFS,
+// tmpfs, F2FS and bcachefs.
+fn is_local(system: u64) -> Bool {
+    system is 0xEF53 | 0x9123_683E | 0x5846_5342 | 0x0102_1994 | 0xF2F5_2010 | 0xCA45_1A4E
+}
+
+// Makes `fd`, just opened to read, a descriptor that holds its file's bytes. AGAIN for a writer that
+// came before they were held, NOMEM for a copy the process could not pay for.
+pub fn hold(fd: i32) -> Result<Unit, Errno> with Files, Leases, Memory {
+    let kind = Stat::of(fd)?.kind();
+    if kind == FOLDER { return Err(ISDIR) };
+    if kind != REGULAR || !is_local(system(fd)?) || c_tsan() { return Err(NOTSUP) };
+    let m = maps();
+    let by = signal();
+    // As often as opens race to be first: it is the same each time.
+    if m.page.load(Acquire) == 0 {
+        watch(by);
+        m.page.store(page(), Release)
+    };
+    let free = m.slots.iter().find(|s| {
+        s.key.compare_exchange(0, fd +% 1, AcqRel, Relaxed).is_ok()
+    });
+    let s = free ?? return Err(MFILE);
+    m.live.fetch_add(1, AcqRel);
+    s.state.store(SETUP, Release);
+    let r = mapped(m, s, fd, by);
+    if r.is_err() { m.free(s) };
+    r
+}
+
+fn mapped(m: &Maps, s: &Slot, fd: i32, by: i32) -> Result<Unit, Errno> with Files, Leases, Memory {
+    lease(fd, by)?;
+    let len = Stat::of(fd)?.size().wrap::<usize>();
+    // Owed before it is judged, so two opens at once each count the other's.
+    let span = m.span(len);
+    s.owed.store(span, Release);
+    let owed = m.owed.fetch_add(span, AcqRel) +% span;
+    if !affordable(u64::from(span), u64::from(owed)) { return Err(NOMEM) };
+    if len != 0 { s.base.store(mmap(0, len, READ, SHARED, fd)?, Relaxed) };
+    s.len.store(len, Relaxed);
+    match s.state.compare_exchange(SETUP, LEASED, AcqRel, Acquire) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(AGAIN),
+    }
+}
+
+// Lets go of what descriptor `fd` holds, before its close, which takes the lease along.
+pub fn let_go(fd: i32) -> Result<Unit, Errno> with Leases, Memory {
+    let m = maps();
+    let s = m.of(i64::from(fd)) ?? return Ok(());
+    loop {
+        let state = s.state.load(Acquire);
+        if state == COPYING {
+            yielded()
+        } else if s.state.compare_exchange(state, CLOSING, AcqRel, Acquire).is_ok() {
+            break
+        }
+    };
+    let torn = s.torn.load(Acquire) != 0;
+    m.free(s);
+    if torn { Err(IO) } else { Ok(()) }
+}
+
+// ── What the rest of the runtime asks ──
+
+// The bytes descriptor `fd` holds, their count in `*len`: none for any other.
+export "C" fn weir_dev_map_bytes(fd: i64, len: usize) -> usize {
+    let (base, n) = match maps().of(fd) {
+        Some(s) => (s.base.load(Relaxed), s.len.load(Relaxed)),
+        None => (0, 0),
+    };
+    let to: At<usize> = At(len);
+    *to.get() = if base == 0 { 0 } else { n };
+    if base == 0 { nowhere(1) } else { base }
+}
+
+// Whether a fault at `at` was one of a page some writer cut, which reads zeros now, as all behind
+// it do.
+export "C" fn weir_dev_map_fault(at: usize) -> i32 with Memory {
+    let m = maps();
+    if m.live.load(Acquire) == 0 { return 0 };
+    for s in &m.slots {
+        let base = s.base.load(Relaxed);
+        if s.key.load(Acquire) == 0 || base == 0 { continue };
+        let end = base +% m.span(s.len.load(Relaxed));
+        if !(base <= at < end) { continue };
+        let from_ = at & !(m.span(1) -% 1);
+        if mmap(from_, end -% from_, READ, FIXED | PRIVATE | ANONYMOUS, -1).is_err() { return 0 };
+        s.torn.store(1, Release);
+        return 1
+    };
+    0
+}
+
+// The bytes of copies the live mappings still owe.
+export "C" fn weir_dev_map_owed() -> usize {
+    maps().owed.load(Acquire)
+}

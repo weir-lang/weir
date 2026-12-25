@@ -1,0 +1,276 @@
+// The epoll reactor over sockets, events and a clock that are the test's.
+use std::buf::{Buf};
+use std::test::{assert_eq, assert_ok};
+use rt::epoll::{Epoll, open};
+use rt::futex::{Futex};
+use rt::net::{Bells, FileOps, IN, Sockets};
+use rt::op::{Address, Answer, Completion, ECANCELED, ECONNREFUSED, Flight, Landed, Lent, Request};
+
+// What the kernel is asked and answers. One descriptor's events at a time, 0 for none.
+struct World {
+    // What the next read finds, below 0 an errno.
+    arrives: Atomic<i64>,
+    reads: Atomic<usize>,
+    closes: Atomic<u32>,
+    registered: Atomic<usize>,
+    bits: Atomic<u32>,
+    of: Atomic<u32>,
+    now: Atomic<i64>,
+}
+
+const AGAIN: i64 = -11;
+
+const EINPROGRESS: i64 = -115;
+
+const BELL: u32 = u32::MAX;
+
+fn world() -> World {
+    World {
+        arrives: atomic(AGAIN),
+        reads: atomic(0),
+        closes: atomic(0),
+        registered: atomic(0),
+        bits: atomic(0),
+        of: atomic(0),
+        now: atomic(1000),
+    }
+}
+
+handler Wire(w: &World) for Sockets {
+    fn recv(_fd, _into) {
+        self.w.reads.fetch_add(1, SeqCst);
+        self.w.arrives.load(SeqCst)
+    }
+    fn send(_fd, from_) {
+        from_.len.wrap()
+    }
+    fn socket() {
+        9
+    }
+    fn accept(_fd) {
+        AGAIN
+    }
+    fn connect(_fd, _to) {
+        EINPROGRESS
+    }
+    fn bind(_fd, _to) {
+        0
+    }
+    fn listen(_fd, _backlog) {
+        0
+    }
+    fn shutdown(_fd, _how) {
+        0
+    }
+    fn error(_fd) {
+        0 -% i64::from(ECONNREFUSED)
+    }
+    fn name(_fd, _peer, _at) {
+        0
+    }
+    fn poll(_fds, _ns) {
+        0
+    }
+    fn seek(_fd) {
+        0
+    }
+    fn close(_fd) {
+        self.w.closes.fetch_add(1, SeqCst);
+        0
+    }
+    fn closes(_fd) {
+        self.w.closes.load(SeqCst)
+    }
+}
+
+handler Kernel(w: &World) for Epoll {
+    fn create() {
+        3
+    }
+    fn control(_epoll, _how, _fd, _asks) {
+        self.w.registered.fetch_add(1, SeqCst);
+        0
+    }
+    fn events(_epoll, to, ms) {
+        // It waits as long as it may where nothing is there.
+        let bits = self.w.bits.swap(0, SeqCst);
+        if bits == 0 {
+            self.w.now.fetch_add(i64::from(ms) *% 1_000_000, SeqCst);
+            return 0
+        };
+        to[0] = bits;
+        to[1] = self.w.of.load(SeqCst);
+        1
+    }
+    fn event_words() {
+        3
+    }
+}
+
+handler Clock(w: &World) for Futex {
+    fn wait(_w, _was, _until) {}
+    fn wake(_w, _most) {}
+    fn now() {
+        self.w.now.load(SeqCst)
+    }
+}
+
+handler NoFiles for FileOps {
+    fn run(_op, _val) {
+        0
+    }
+    fn end(_fd, _sync) {
+        0
+    }
+    fn move_at(_op) {
+        0
+    }
+}
+
+handler NoBell for Bells {
+    fn bell() {
+        4
+    }
+    fn ring(_bell) {}
+    fn quiet(_bell) {}
+}
+
+impl World {
+    fn tell(&self, fd: u32, bits: u32) {
+        self.of.store(fd, SeqCst);
+        self.bits.store(bits, SeqCst)
+    }
+}
+
+fn read(fd: i32) -> Request {
+    Recv { fd, into: Lent { at: 0, len: 8 } }
+}
+
+fn all(landed: &mut Landed) -> Buf<Completion> with Alloc {
+    let out: Buf<Completion> = Buf::new();
+    while let Some(c) = landed.next() { out.push(c) };
+    out
+}
+
+fn ended(key: u64, r: i64) -> Completion {
+    Completion::new(key, Answer::of(r))
+}
+
+fn cancelled(key: u64) -> Completion {
+    Completion::new(key, Answer::failed(ECANCELED))
+}
+
+#[test]
+fn a_read_waits_for_its_event_and_is_not_tried_before() with Alloc, Panic {
+    let w = world();
+    with Wire(&w);
+    with Kernel(&w);
+    with Clock(&w);
+    with NoFiles;
+    with NoBell;
+    let (p, landed) = (assert_ok(open(4)), Landed::new());
+    w.registered.store(0, SeqCst);
+    p.submit(Flight::new(1, read(5)), &mut landed);
+    // The second read of a descriptor known to be empty makes no call.
+    p.submit(Flight::new(2, read(5)), &mut landed);
+    assert_eq(w.reads.load(SeqCst), 1);
+    assert_eq(w.registered.load(SeqCst), 1);
+    assert_eq(all(&mut landed), Buf::new());
+    w.arrives.store(8, SeqCst);
+    w.tell(5, IN);
+    assert_eq(p.turn(i64::MAX, &mut landed), false);
+    assert_eq(all(&mut landed), Buf::from_slice(&[ended(2, 8), ended(1, 8)]));
+    // A short read emptied it: the next waits without a try.
+    w.arrives.store(3, SeqCst);
+    p.submit(Flight::new(3, read(5)), &mut landed);
+    assert_eq(all(&mut landed), Buf::from_slice(&[ended(3, 3)]));
+    let reads = w.reads.load(SeqCst);
+    p.submit(Flight::new(4, read(5)), &mut landed);
+    assert_eq(w.reads.load(SeqCst), reads);
+    // Until its number is closed by another worker, when it may be another socket's.
+    w.closes.fetch_add(1, SeqCst);
+    p.submit(Flight::new(5, read(5)), &mut landed);
+    assert_eq(w.reads.load(SeqCst), reads + 1);
+    p.cancel(4, &mut landed);
+    assert_eq(all(&mut landed), Buf::from_slice(&[ended(5, 3), cancelled(4)]));
+    p.close()
+}
+
+#[test]
+fn a_close_ends_what_waits_on_its_descriptor_first() with Alloc, Panic {
+    let w = world();
+    with Wire(&w);
+    with Kernel(&w);
+    with Clock(&w);
+    with NoFiles;
+    with NoBell;
+    let (p, landed) = (assert_ok(open(4)), Landed::new());
+    p.submit(Flight::new(1, read(5)), &mut landed);
+    p.submit(Flight::new(2, read(70)), &mut landed);
+    p.submit(Flight::new(3, Close { fd: 5, sync: false }), &mut landed);
+    assert_eq(all(&mut landed), Buf::from_slice(&[cancelled(1), ended(3, 0)]));
+    p.cancel(2, &mut landed);
+    p.cancel(2, &mut landed);
+    assert_eq(all(&mut landed), Buf::from_slice(&[cancelled(2)]));
+    p.close()
+}
+
+#[test]
+fn a_connection_refused_or_given_up_closes_its_socket() with Alloc, Panic {
+    let w = world();
+    with Wire(&w);
+    with Kernel(&w);
+    with Clock(&w);
+    with NoFiles;
+    with NoBell;
+    let (p, landed) = (assert_ok(open(4)), Landed::new());
+    let to = Address::of_sockaddr([0x0100_007F_5000_0002, 0]).expect("an address");
+    p.submit(Flight::new(1, Connect(to)), &mut landed);
+    w.tell(9, 4);
+    p.turn(i64::MAX, &mut landed);
+    let refused = Completion::new(1, Answer::failed(ECONNREFUSED));
+    assert_eq(all(&mut landed), Buf::from_slice(&[refused]));
+    assert_eq(w.closes.load(SeqCst), 1);
+    p.submit(Flight::new(2, Connect(to)), &mut landed);
+    p.cancel(2, &mut landed);
+    assert_eq(all(&mut landed), Buf::from_slice(&[cancelled(2)]));
+    assert_eq(w.closes.load(SeqCst), 2);
+    p.close()
+}
+
+#[test]
+fn timers_end_when_they_are_due_and_the_older_first() with Alloc, Panic {
+    let w = world();
+    with Wire(&w);
+    with Kernel(&w);
+    with Clock(&w);
+    with NoFiles;
+    with NoBell;
+    let (p, landed) = (assert_ok(open(4)), Landed::new());
+    let ms = 1_000_000;
+    let delays = [9, 3, 7, 3, 1, 8, 2, 6, 5, 4];
+    for &d in &delays, key in 0.. { p.submit(Flight::new(key.wrap(), Timer(d * ms)), &mut landed) }
+    p.submit(Flight::new(20, Timer(0)), &mut landed);
+    p.cancel(2, &mut landed);
+    p.cancel(4, &mut landed);
+    assert_eq(all(&mut landed), Buf::from_slice(&[ended(20, 0), cancelled(2), cancelled(4)]));
+    let (keys, began): (Buf<u64>, i64) = (Buf::new(), w.now.load(SeqCst));
+    for key in [6, 1, 3, 9, 8, 7, 5, 0] { keys.push(key) };
+    let seen: Buf<Completion> = Buf::new();
+    while seen.len() < keys.len() {
+        p.turn(i64::MAX, &mut landed);
+        let now = (w.now.load(SeqCst) - began) / ms;
+        for &c in &all(&mut landed) {
+            seen.push(c);
+            assert_eq(now, delays[usize::try_from(keys[seen.len() - 1]).expect("a key")])
+        }
+    }
+    let want: Buf<Completion> = Buf::new();
+    for &key in &keys { want.push(ended(key, 0)) };
+    assert_eq(seen, want);
+    // The bell ends a wait, and is no op's.
+    w.tell(BELL, IN);
+    assert_eq(p.turn(i64::MAX, &mut landed), true);
+    assert_eq(all(&mut landed), Buf::new());
+    p.close()
+}

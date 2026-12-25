@@ -1,0 +1,165 @@
+// A lock and a condition over Linux's futex: what every other part of the runtime waits by. Zeroed
+// memory is a free lock, and a condition nobody waits on.
+//
+// The lock is the third of Drepper's "Futexes Are Tricky", with a spin before the sleep: the
+// runtime holds one for tens of instructions, most often.
+use std::num::{};
+use rt::sys::{At};
+
+// A word threads wait on, and the address the kernel knows it by.
+pub struct Word: copy {
+    cell: &Atomic<u32>,
+    at: usize,
+}
+
+impl Word {
+    // The word at `at`, which outlives every use of it.
+    pub fn new(at: usize) -> Word {
+        let cell: At<Atomic<u32>> = At(at);
+        Word { cell: cell.get(), at }
+    }
+
+    pub fn of(cell: &Atomic<u32>, at: usize) -> Word {
+        Word { cell, at }
+    }
+}
+
+pub effect Futex {
+    // Sleeps while `w` holds `was`, until a wake or, where one is given, `until`, in nanoseconds of
+    // the monotonic clock. It may also return for no cause.
+    fn wait(w: Word, was: u32, until: Option<i64>);
+    fn wake(w: Word, most: i32);
+    // The monotonic clock.
+    fn now() -> i64;
+}
+
+// The kernel reads each number as a `long`.
+pub extern "C" fn c_futex(
+    call: i64,
+    word: usize,
+    op: i64,
+    val: i64,
+    until: Option<&[i64; 2]>,
+    other: usize,
+    bits: i64,
+) -> i64 with {block} link "syscall";
+
+extern "C" fn c_clock(clock: i32, at: &mut [i64; 2]) -> i32 with {block} link "clock_gettime";
+
+extern "C" fn futex_call() -> i64 link "rt_futex_call" {
+    202
+}
+
+const PRIVATE: i64 = 128;
+
+const WAKE: i64 = 1 | PRIVATE;
+
+// Until a time of the monotonic clock, not for a while of it.
+const WAIT_BITSET: i64 = 9 | PRIVATE;
+
+const EVERY: i64 = 0xFFFF_FFFF;
+
+const MONOTONIC: i32 = 1;
+
+const SECOND: i64 = 1_000_000_000;
+
+handler Kernel: link shared for Futex {
+    fn wait(w, was, until) {
+        let was = i64::from(was);
+        let _ = match until {
+            Some(t) => {
+                let at = [t / SECOND, t % SECOND];
+                c_futex(futex_call(), w.at, WAIT_BITSET, was, Some(&at), 0, EVERY)
+            },
+            None => c_futex(futex_call(), w.at, WAIT_BITSET, was, None, 0, EVERY),
+        };
+    }
+    fn wake(w, most) {
+        let _ = c_futex(futex_call(), w.at, WAKE, i64::from(most), None, 0, 0);
+    }
+    fn now() {
+        let at = [0i64; 2];
+        let _ = c_clock(MONOTONIC, &mut at);
+        at[0] *% SECOND +% at[1]
+    }
+}
+
+const FREE: u32 = 0;
+
+const HELD: u32 = 1;
+
+// Held, and a thread may sleep on it.
+const WAITED: u32 = 2;
+
+// How often a held lock is read again before its thread sleeps.
+const SPINS: usize = 100;
+
+pub fn try_lock(l: Word) -> Bool {
+    l.cell.compare_exchange(FREE, HELD, Acquire, Relaxed).is_ok()
+}
+
+#[inline]
+pub fn lock(l: Word) with Futex {
+    if !try_lock(l) { contended(l) }
+}
+
+#[inline(never)]
+fn contended(l: Word) with Futex {
+    let seen = spun(l);
+    if seen == FREE && try_lock(l) { return };
+    // Taken from here on as one waited on: another may sleep still, and its wake is this thread's.
+    while seen == WAITED || l.cell.swap(WAITED, Acquire) != FREE {
+        wait(l, WAITED, None);
+        seen = spun(l)
+    }
+}
+
+// What the lock holds once it is free, waited on or read often enough.
+fn spun(l: Word) -> u32 {
+    for _ in 0..SPINS {
+        let seen = l.cell.load(Relaxed);
+        if seen != HELD { return seen };
+        spin_loop()
+    };
+    l.cell.load(Relaxed)
+}
+
+#[inline]
+pub fn unlock(l: Word) with Futex {
+    if l.cell.swap(FREE, Release) == WAITED { wake(l, 1) }
+}
+
+// A condition: how often it was signalled, and how many wait.
+pub struct Condition: copy {
+    signals: Word,
+    waiting: &Atomic<u32>,
+}
+
+impl Condition {
+    // The condition at `at`, two words, which outlives every use of it.
+    pub fn new(at: usize) -> Condition {
+        Condition { signals: Word::new(at), waiting: Word::new(at +% 4).cell }
+    }
+
+    pub fn of(signals: Word, waiting: &Atomic<u32>) -> Condition {
+        Condition { signals, waiting }
+    }
+
+    // Leaves lock `l`, held, waits and takes it again. A signal after the call left it is not
+    // missed; the wait may also end with none.
+    pub fn wait(self, l: Word, until: Option<i64>) with Futex {
+        self.waiting.fetch_add(1, Relaxed);
+        let seen = self.signals.cell.load(Relaxed);
+        unlock(l);
+        Futex.wait(self.signals, seen, until);
+        lock(l);
+        self.waiting.fetch_sub(1, Relaxed);
+    }
+
+    // Wakes one that waits, or all. Whoever changed what they wait for held their lock then.
+    pub fn signal(self, all: Bool) with Futex {
+        if self.waiting.load(Relaxed) == 0 { return };
+        self.signals.cell.fetch_add(1, Relaxed);
+        wake(self.signals, if all { i32::MAX } else { 1 })
+    }
+}

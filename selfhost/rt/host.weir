@@ -1,0 +1,366 @@
+// What the scheduler asks of the rest of the runtime: the device, real (src/native/rt_dev.h) or
+// simulated, the root's streams, the `--coins` path and the system's threads.
+//
+// An op crosses by the address of its record: a `Pending` to the simulated device, a `DevOp` to the
+// real one, whose errors are positive in a result and negative where a call answers one alone.
+use std::raw::{ptr_from_addr};
+use rt::sys::{};
+
+// How many device workers there are, and so the most threads of a `par`.
+pub const WORKERS: i32 = 256;
+
+pub effect Host {
+    // The real device. A worker is its owner's alone, but for `rouse`.
+    fn attach(worker: i32) -> i32;
+    fn detach(worker: i32);
+    fn submit(worker: i32, key: i64, op: usize);
+    // Up to `most` completions into `to`, waiting for the first until `until` at the latest, or a
+    // `rouse`.
+    fn reap(worker: i32, to: usize, most: i32, until: i64) -> i32;
+    fn revoke(worker: i32, key: i64);
+    fn rouse(worker: i32);
+    // Whether the worker's owner is about to wait, so that a `rouse` is needed.
+    fn dozing(worker: i32, on: i32);
+    // The op on this thread, with no worker. Whether it did what it was asked, its result at `val`.
+    fn run(op: usize, val: usize) -> i64;
+    // An attempt that never waits: 1 done, -1 failed, 0 where it would wait.
+    fn attempt(op: usize, val: usize) -> i32;
+    // `run` that ends, -1, once `by` was signalled.
+    fn run_until(op: usize, val: usize, by: i32) -> i32;
+    fn signal_new() -> i32;
+    fn signal_send(by: i32);
+    fn signal_close(by: i32);
+    fn clock() -> i64;
+    fn wall_clock() -> i64;
+    fn entropy(to: usize, n: i64) -> i32;
+    // Whether a thread that no `par` started shares the descriptor table.
+    fn table_shared() -> i32;
+
+    // The simulated device, with the runtime's lock held.
+    fn sim_enabled(p: usize) -> Bool;
+    // Does op `p` for the process labelled `by`, and writes its `Completion`.
+    fn sim_complete(p: usize, by: i64, to: usize);
+    // The bytes the byte op `p` would move now, or -1.
+    fn sim_full(p: usize) -> i64;
+    fn sim_close(fd: i64);
+    // The label of the socket the op `p` of a peer reaches, or -1.
+    fn sim_peer(p: usize) -> i64;
+    fn sim_label(fd: i64, label: i64);
+    fn sim_clock() -> i64;
+    fn sim_wall_clock() -> i64;
+    // When a timer of delay `d` set now is due.
+    fn sim_deadline(d: i64) -> i64;
+    fn sim_clock_to(due: i64);
+    fn sim_entropy(to: usize, n: i64);
+
+    // Writes what the root's `Stdout` holds, as every thread does before it waits.
+    fn flush();
+    // The next answer of the `--coins` path, with the runtime's lock held.
+    fn toss() -> Bool;
+    // As long as `--stress-drain-us` says, for a test to land in.
+    fn pause();
+
+    // Runs branch `index` of a `par`, the function at `f`, from its start or on: whether it waits.
+    // Where it unwound, `unwound` is by what.
+    fn step(f: usize, env: usize, index: i64, frame: usize, first: Bool, unwound: &mut usize) -> i8;
+    // A thread that runs `weir_rt_branch(b)`, or 0 where there is none to have.
+    fn start(b: usize) -> usize;
+    fn join(thread: usize);
+    // Grows the descriptor table to `slots`, if the process may have as many: whether it did.
+    fn grow_table(slots: i32) -> Bool;
+}
+
+extern "C" fn c_attach(worker: i32) -> i32 with {block} link "weir_dev_attach";
+
+extern "C" fn c_detach(worker: i32) with {block} link "weir_dev_detach";
+
+extern "C" fn c_submit(worker: i32, key: i64, op: usize) with {block} link "weir_dev_submit";
+
+extern "C" fn c_reap(
+    worker: i32,
+    to: usize,
+    most: i32,
+    until: i64,
+) -> i32 with {block} link "weir_dev_reap_until";
+
+extern "C" fn c_revoke(worker: i32, key: i64) with {block} link "weir_dev_cancel";
+
+extern "C" fn c_rouse(worker: i32) with {block} link "weir_dev_wake";
+
+extern "C" fn c_dozing(worker: i32, on: i32) with {block} link "weir_dev_sleep";
+
+extern "C" fn c_run(op: usize, val: usize) -> i64 with {block} link "weir_dev_run";
+
+extern "C" fn c_attempt(op: usize, val: usize) -> i32 with {block} link "weir_dev_try";
+
+extern "C" fn c_run_until(
+    op: usize,
+    val: usize,
+    by: i32,
+) -> i32 with {block} link "weir_dev_run_in";
+
+extern "C" fn c_signal_new() -> i32 with {block} link "weir_dev_cancel_fd";
+
+extern "C" fn c_signal_send(by: i32) with {block} link "weir_dev_cancel_fd_signal";
+
+extern "C" fn c_signal_close(by: i32) with {block} link "weir_dev_cancel_fd_close";
+
+extern "C" fn c_clock() -> i64 with {block} link "weir_dev_now";
+
+extern "C" fn c_wall_clock() -> i64 with {block} link "weir_dev_realtime";
+
+extern "C" fn c_entropy(to: usize, n: i64) -> i32 with {block} link "weir_dev_getrandom";
+
+extern "C" fn c_table_shared() -> i32 with {block} link "weir_dev_table_shared";
+
+extern "C" fn c_sim_enabled(p: usize) -> Bool with {block} link "weir_rt_sim_enabled";
+
+extern "C" fn c_sim_complete(p: usize, by: i64, to: usize) with {block} link "weir_rt_sim_complete";
+
+extern "C" fn c_sim_full(p: usize) -> i64 with {block} link "weir_rt_sim_full";
+
+extern "C" fn c_sim_close(fd: i64) with {block} link "weir_rt_sim_close";
+
+extern "C" fn c_sim_peer(p: usize) -> i64 with {block} link "weir_rt_sim_peer_label";
+
+extern "C" fn c_sim_label(fd: i64, label: i64) with {block} link "weir_rt_sim_label";
+
+extern "C" fn c_sim_clock() -> i64 with {block} link "weir_rt_sim_now";
+
+extern "C" fn c_sim_wall_clock() -> i64 with {block} link "weir_rt_sim_wall";
+
+extern "C" fn c_sim_deadline(d: i64) -> i64 with {block} link "weir_rt_sim_deadline";
+
+extern "C" fn c_sim_clock_to(due: i64) with {block} link "weir_rt_sim_clock_to";
+
+extern "C" fn c_sim_entropy(to: usize, n: i64) with {block} link "weir_rt_sim_entropy";
+
+extern "C" fn c_flush() with {block} link "rt_out_flush";
+
+extern "C" fn c_toss() -> Bool with {block} link "rt_coin";
+
+extern "C" fn c_pause() with {block} link "rt_stress_pause";
+
+extern "C" fn c_step(
+    f: Ptr<u8> in foreign,
+    env: usize,
+    index: i64,
+    frame: usize,
+    first: Bool,
+    unwound: &mut usize,
+) -> i8 with {block} link *f;
+
+extern "C" fn c_getrlimit(what: i32, to: &mut [u64; 2]) -> i32 with {block} link "getrlimit";
+
+extern "C" fn c_eventfd(n: u32, flags: i32) -> i32 with {block} link "eventfd";
+
+extern "C" fn c_fcntl(fd: i32, op: i32, arg: i64) -> i32 with {block} link "fcntl";
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+const RLIMIT_NOFILE: i32 = 7;
+
+const CLOEXEC: i32 = 0x80000;
+
+const DUPFD_CLOEXEC: i32 = 1030;
+
+extern "C" fn c_start(b: usize) -> usize with {block} link "rt_thread_start";
+
+extern "C" fn c_join(thread: usize) with {block} link "rt_thread_join";
+
+handler Linked: link shared for Host {
+    fn attach(worker) {
+        c_attach(worker)
+    }
+    fn detach(worker) {
+        c_detach(worker)
+    }
+    fn submit(worker, key, op) {
+        c_submit(worker, key, op)
+    }
+    fn reap(worker, to, most, until) {
+        c_reap(worker, to, most, until)
+    }
+    fn revoke(worker, key) {
+        c_revoke(worker, key)
+    }
+    fn rouse(worker) {
+        c_rouse(worker)
+    }
+    fn dozing(worker, on) {
+        c_dozing(worker, on)
+    }
+    fn run(op, val) {
+        c_run(op, val)
+    }
+    fn attempt(op, val) {
+        c_attempt(op, val)
+    }
+    fn run_until(op, val, by) {
+        c_run_until(op, val, by)
+    }
+    fn signal_new() {
+        c_signal_new()
+    }
+    fn signal_send(by) {
+        c_signal_send(by)
+    }
+    fn signal_close(by) {
+        c_signal_close(by)
+    }
+    fn clock() {
+        c_clock()
+    }
+    fn wall_clock() {
+        c_wall_clock()
+    }
+    fn entropy(to, n) {
+        c_entropy(to, n)
+    }
+    fn table_shared() {
+        c_table_shared()
+    }
+    fn sim_enabled(p) {
+        c_sim_enabled(p)
+    }
+    fn sim_complete(p, by, to) {
+        c_sim_complete(p, by, to)
+    }
+    fn sim_full(p) {
+        c_sim_full(p)
+    }
+    fn sim_close(fd) {
+        c_sim_close(fd)
+    }
+    fn sim_peer(p) {
+        c_sim_peer(p)
+    }
+    fn sim_label(fd, label) {
+        c_sim_label(fd, label)
+    }
+    fn sim_clock() {
+        c_sim_clock()
+    }
+    fn sim_wall_clock() {
+        c_sim_wall_clock()
+    }
+    fn sim_deadline(d) {
+        c_sim_deadline(d)
+    }
+    fn sim_clock_to(due) {
+        c_sim_clock_to(due)
+    }
+    fn sim_entropy(to, n) {
+        c_sim_entropy(to, n)
+    }
+    fn flush() {
+        c_flush()
+    }
+    fn toss() {
+        c_toss()
+    }
+    fn pause() {
+        c_pause()
+    }
+    fn step(f, env, index, frame, first, unwound) {
+        c_step(ptr_from_addr(f), env, index, frame, first, unwound)
+    }
+    fn start(b) {
+        c_start(b)
+    }
+    fn join(thread) {
+        c_join(thread)
+    }
+    // By a duplicate past the last slot wanted, of a descriptor made for it; both are closed.
+    fn grow_table(slots) {
+        let limit = [0u64; 2];
+        if c_getrlimit(RLIMIT_NOFILE, &mut limit) != 0 { return false };
+        if limit[0] < slots.wrap() { return false };
+        let one = c_eventfd(0, CLOEXEC);
+        if one < 0 { return false };
+        let last = c_fcntl(one, DUPFD_CLOEXEC, i64::from(slots) -% 1);
+        if 0 <= last {
+            let _ = c_close(last);
+        };
+        let _ = c_close(one);
+        0 <= last
+    }
+}
+
+// The op codes of rt_dev.h that the scheduler tells apart.
+pub const RECV: i64 = 0;
+
+pub const SEND: i64 = 1;
+
+pub const READ_AT: i64 = 2;
+
+pub const WRITE_AT: i64 = 3;
+
+pub const ACCEPT: i64 = 4;
+
+pub const LISTEN: i64 = 5;
+
+pub const OPENAT: i64 = 6;
+
+pub const CLOSE: i64 = 7;
+
+pub const POLL: i64 = 8;
+
+pub const TIMEOUT: i64 = 9;
+
+pub const CONNECT: i64 = 10;
+
+pub const NOW: i64 = 11;
+
+pub const MKDIRAT: i64 = 13;
+
+pub const REMOVEAT: i64 = 14;
+
+pub const RENAMEAT: i64 = 15;
+
+pub const SIZE: i64 = 16;
+
+pub const LIST: i64 = 17;
+
+pub const GETRANDOM: i64 = 19;
+
+pub const SYNC: i64 = 20;
+
+pub const REALTIME: i64 = 21;
+
+pub const STATAT: i64 = 22;
+
+pub const FSTAT: i64 = 23;
+
+pub const READLINKAT: i64 = 24;
+
+pub const SYMLINKAT: i64 = 25;
+
+pub const SHUTDOWN: i64 = 26;
+
+pub const SOCKNAME: i64 = 27;
+
+pub const PARK_TIMEOUT: i64 = 28;
+
+// Whether op `op` is a timer, a sleep's or a timed park's.
+pub fn is_timer(op: i64) -> Bool {
+    op == TIMEOUT || op == PARK_TIMEOUT
+}
+
+// The two flags of OPENAT that say what its descriptor owes a sync.
+pub const WRITING: i64 = 2;
+
+pub const TRUNCATED: i64 = 8;
+
+// Linux's errors.
+pub const EMFILE: i64 = 24;
+
+pub const ENFILE: i64 = 23;
+
+pub const ENOMEM: i64 = 12;
+
+pub const EAGAIN: i64 = 11;
+
+pub const ETIME: i64 = 62;
+
+pub const ECANCELED: i64 = 125;

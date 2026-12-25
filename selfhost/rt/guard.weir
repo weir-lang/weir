@@ -1,0 +1,254 @@
+// A stack that overflows ends the run as a halt. Compiled code touches each page of a frame in turn,
+// so it faults in the guard below its thread's stack, and the fault's handler, on a stack of its own,
+// knows the guard by its addresses.
+//
+// Everything `weir_rt_fault` reaches may run in a signal's handler: calls the kernel answers, no heap
+// and no lock.
+use std::raw::{fn_addr, ptr_addr};
+use rt::halt::{halt_now};
+use rt::sys::{At};
+use rt::unix::{DEFAULT, Files, O_CLOEXEC, Process, SIGBUS, SIGSEGV, Signals, text_at};
+
+// What says that a thread's stack ran out: a fault from `lo` up to `hi`. The first thread's is read
+// when it first faults and not at start, where it would cost every program ten system calls.
+struct Guard: forget {
+    lo: usize,
+    hi: usize,
+    // On the first thread an address in its stack, its variables'; 0 on any other.
+    environment: usize,
+}
+
+#[thread_local]
+static GUARD: Guard;
+
+fn guard() -> &mut Guard {
+    At::of(GUARD).get()
+}
+
+const HANDLER_STACK: usize = 65536;
+
+static HANDLERS: [u8; HANDLER_STACK];
+
+// Whether the runtime reports faults: not under a sanitizer, which does so itself.
+extern "C" fn is_guarded() -> Bool link "rt_guards" {
+    true
+}
+
+// SA_SIGINFO, SA_ONSTACK.
+const WITH_INFO_ON_STACK: u64 = 0x0800_0004;
+
+// Guards the first thread; `environment` is where its variables' addresses lie.
+pub fn guard_first(environment: usize) with Signals {
+    if !is_guarded() { return };
+    let by = ptr_addr(fn_addr(weir_rt_fault));
+    let _ = action(SIGSEGV, by, WITH_INFO_ON_STACK);
+    let _ = action(SIGBUS, by, WITH_INFO_ON_STACK);
+    stack(ptr_addr(HANDLERS), HANDLER_STACK);
+    guard().environment = environment
+}
+
+pub effect Stacks {
+    // The most bytes the first thread's stack may take, where there is a most.
+    fn most() -> Option<usize>;
+    // The lowest address of the thread's stack, and the size of the guard below it.
+    fn lowest() -> Option<(usize, usize)>;
+}
+
+extern "C" fn c_getrlimit(what: i32, to: &mut [usize; 2]) -> i32 with {block} link "getrlimit";
+
+extern "C" fn c_self() -> usize with {block} link "pthread_self";
+
+// C's `pthread_attr_t` is 56 bytes, 64 on AArch64.
+extern "C" fn c_attributes(
+    thread: usize,
+    to: &mut [u64; 8],
+) -> i32 with {block} link "pthread_getattr_np";
+
+extern "C" fn c_getstack(
+    of: &[u64; 8],
+    lo: &mut usize,
+    size: &mut usize,
+) -> i32 with {block} link "pthread_attr_getstack";
+
+extern "C" fn c_getguard(
+    of: &[u64; 8],
+    size: &mut usize,
+) -> i32 with {block} link "pthread_attr_getguardsize";
+
+extern "C" fn c_destroy(it: &mut [u64; 8]) -> i32 with {block} link "pthread_attr_destroy";
+
+const RLIMIT_STACK: i32 = 3;
+
+handler CStacks: link shared for Stacks {
+    fn most() {
+        let l = [0usize; 2];
+        // No limit is all ones.
+        if c_getrlimit(RLIMIT_STACK, &mut l) != 0 || l[0] == usize::MAX { None } else { Some(l[0]) }
+    }
+    fn lowest() {
+        let a = [0u64; 8];
+        if c_attributes(c_self(), &mut a) != 0 { return None };
+        let (lo, size, guard) = (0usize, 0usize, 0usize);
+        let known = c_getstack(&a, &mut lo, &mut size) == 0 && c_getguard(&a, &mut guard) == 0;
+        let _ = c_destroy(&mut a);
+        if known { Some((lo, guard)) } else { None }
+    }
+}
+
+// Guards a thread the runtime started, whose handlers run on the 64 KiB at `handlers`.
+export "C" fn weir_rt_guard_thread(handlers: usize) with Signals, Stacks {
+    if !is_guarded() { return };
+    stack(handlers, HANDLER_STACK);
+    if let Some((lo, size)) = lowest() { guard().set(lo -% size, lo) }
+}
+
+// ── The first thread's ──
+
+// Linux keeps this much free below the first thread's stack.
+const GAP: usize = 1 << 20;
+
+impl Guard {
+    fn set(&mut self, lo: usize, hi: usize) {
+        self.lo = lo;
+        self.hi = hi
+    }
+
+    fn around(&mut self, lo: usize) {
+        self.set(lo -% GAP, lo +% GAP)
+    }
+}
+
+// Reads the first thread's guard: around the lowest address its stack may grow to, which is its
+// mapping's end less its limit, or the end of the mapping below where that is higher.
+pub fn read_first_guard() with Files, Stacks {
+    if !is_guarded() { return };
+    let g = guard();
+    let limit = most();
+    if let Some((end, below)) = mapped(g.environment) {
+        let lo = match limit {
+            Some(n) if n < end -% below => end -% n,
+            _ => below,
+        };
+        return g.around(lo)
+    };
+    // With no descriptor to open the mappings by.
+    let end = stack_end(g.environment);
+    if let Some(n) = limit { if n < end { g.around(end -% n) } }
+}
+
+const MAPS: &[u8] = b"/proc/self/maps\0";
+
+enum Field: forget copy {
+    Start,
+    End,
+    Rest,
+}
+
+// The end of the mapping that holds `at`, and the end of the one below it.
+fn mapped(at: usize) -> Option<(usize, usize)> with Files {
+    let [path, ..] = MAPS else { return None };
+    let fd = open(path, O_CLOEXEC).ok()?;
+    let found = search(fd, at);
+    close(fd);
+    found
+}
+
+// A line starts `<start>-<end> `, in hexadecimal.
+fn search(fd: i32, at: usize) -> Option<(usize, usize)> with Files {
+    let some = [0u8; 512];
+    let (start, end, below) = (0usize, 0usize, 0usize);
+    let field = Start;
+    loop {
+        let n = Files.read(fd, &mut some).ok()?;
+        if n == 0 || 512 < n { return None };
+        for &c in &some[..n] {
+            match (field, c) {
+                (_, b'\n') => {
+                    if start <= at < end { return Some((end, below)) };
+                    below = end;
+                    start = 0;
+                    end = 0;
+                    field = Start
+                },
+                (Start, b'-') => field = End,
+                (Start, _) => start = start << 4 | value(c),
+                (End, b' ') => field = Rest,
+                (End, _) => end = end << 4 | value(c),
+                (Rest, _) => (),
+            }
+        }
+    }
+}
+
+fn value(c: u8) -> usize {
+    usize::from(if c <= b'9' { c -% b'0' } else { c -% b'a' +% 10 })
+}
+
+const AT_PAGESZ: usize = 6;
+
+const AT_EXECFN: usize = 31;
+
+// The end of the first thread's stack, or 0: the kernel puts the program's path at its top, above
+// the variables, and says where in the pairs that follow their addresses.
+fn stack_end(environment: usize) -> usize {
+    let v: At<usize> = At(environment);
+    while *v.get() != 0 { v = v.nth(1) };
+    let pair = v.nth(1);
+    let (page, path) = (0usize, 0usize);
+    while *pair.get() != 0 {
+        match *pair.get() {
+            AT_PAGESZ => page = *pair.nth(1).get(),
+            AT_EXECFN => path = *pair.nth(1).get(),
+            _ => (),
+        };
+        pair = pair.nth(2)
+    };
+    if page == 0 || path == 0 { return 0 };
+    path +% text_at(path).len() +% page & !(page -% 1)
+}
+
+// ── The fault ──
+
+// C's `siginfo_t` as a fault fills it.
+struct Fault: forget {
+    signal: i32,
+    errno: i32,
+    // Above 0 where the kernel raised it, and `at` is an address.
+    code: i32,
+    at: usize,
+}
+
+// A mapped file that another program cut short: its missing pages read as zeros from then on.
+pub effect Maps {
+    fn mended(at: usize) -> Bool;
+}
+
+extern "C" fn c_mended(at: usize) -> i32 with {block} link "weir_dev_map_fault";
+
+handler CMaps: link shared for Maps {
+    fn mended(at) {
+        c_mended(at) != 0
+    }
+}
+
+export "C" fn weir_rt_fault(signal: i32, info: usize, _context: usize) with
+    Files,
+    Maps,
+    Process,
+    Signals,
+    Stacks,
+{
+    let f: At<Fault> = At(info);
+    let Fault { code, at, .. } = f.get();
+    let (raised, at) = (0 < *code, *at);
+    if raised {
+        if signal == SIGBUS && mended(at) { return };
+        let g = guard();
+        if g.environment != 0 && g.hi == 0 { read_first_guard() };
+        if g.lo <= at < g.hi { halt_now(b"stack overflow") }
+    };
+    // Any other fault does what it does by default once its instruction runs again, which a signal
+    // somebody sent has none of.
+    let _ = action(signal, DEFAULT, 0);
+    if !raised { raise(signal) }
+}

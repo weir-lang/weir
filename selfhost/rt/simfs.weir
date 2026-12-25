@@ -1,0 +1,1305 @@
+// The simulated file tree: directories, files and links, and what of them no sync has made durable,
+// which a crash may take back in one of a few ways (docs/core.md §4 *Device disk*, R-Path,
+// docs/systems.md §21.14). What it refuses, it refuses as Linux does.
+//
+// Nodes are rows, named by their numbers and never used again: a removed one stays while a descriptor
+// names it. Nothing here borrows and nothing is global, so a run's tree is one value.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{DeriveId, Id, Table};
+use std::prelude::{load_le};
+
+// Why an operation of the device did not happen.
+pub enum Refused: forget copy {
+    // The answer of a call that fails, as Linux numbers it.
+    Errno(i64),
+    // The program is no well-formed one: it names a closed descriptor, say.
+    Ill(Str),
+    // A file would grow past what a run may have.
+    Memory,
+    // What this node holds is another file system's and was not brought here yet: nothing happened, and
+    // the operation is asked again once it was (`Tree::fill`).
+    Away(NodeId),
+}
+
+pub const ENOENT: Refused = Refused::Errno(2);
+pub const EIO: Refused = Refused::Errno(5);
+pub const EBADF: Refused = Refused::Errno(9);
+pub const EEXIST: Refused = Refused::Errno(17);
+pub const EXDEV: Refused = Refused::Errno(18);
+pub const ENOTDIR: Refused = Refused::Errno(20);
+pub const EISDIR: Refused = Refused::Errno(21);
+pub const EINVAL: Refused = Refused::Errno(22);
+pub const ERANGE: Refused = Refused::Errno(34);
+pub const ENAMETOOLONG: Refused = Refused::Errno(36);
+pub const ENOTEMPTY: Refused = Refused::Errno(39);
+pub const ELOOP: Refused = Refused::Errno(40);
+
+// The links one walk follows at most.
+const MAX_LINKS: usize = 40;
+
+// Linux's `PATH_MAX`, its end's NUL included.
+const PATH_MAX: usize = 4096;
+
+// The most bytes a file may grow to in a run.
+pub const FILE_MAX: usize = 1 << 24;
+
+pub struct NodeId(u32): forget copy;
+
+impl Id for NodeId = DeriveId;
+impl Eq for NodeId = DeriveEq;
+
+struct Entry {
+    name: Buf<u8>,
+    node: NodeId,
+}
+
+enum Node {
+    // Its entries in the order of their names' bytes. The root is its own parent.
+    Dir { entries: Buf<Entry>, parent: NodeId },
+    File(File),
+    Link(Buf<u8>),
+}
+
+struct File {
+    bytes: Buf<u8>,
+    // How many descriptors hold it open.
+    opens: usize,
+    // The writes that no sync made durable, oldest first.
+    unsynced: Buf<Write>,
+}
+
+// Where another file system has what a node holds: beneath which of the directories it handed on, and
+// the path there.
+pub struct Source {
+    pub root: u32,
+    pub path: Buf<u8>,
+}
+
+struct Row {
+    node: Node,
+    // Until what it holds is brought here.
+    source: Option<Source>,
+    // The other file system's record of it, until it changes here; else empty.
+    record: Buf<u8>,
+    // Whether a directory has it.
+    linked: Bool,
+    // Whether a failed sync left an error that no descriptor has reported, which one opened meanwhile
+    // owes too.
+    failed: Bool,
+    ino: usize,
+    // When it was made, last read, last changed in itself, and last changed in what it holds.
+    born: i64,
+    accessed: i64,
+    changed: i64,
+    modified: i64,
+}
+
+// A write that a crash may take back: the file's length before it, and the bytes it wrote over.
+struct Write {
+    off: usize,
+    len: usize,
+    before: usize,
+    old: Buf<u8>,
+    // A failed sync left it readable: no sync makes it durable, and every crash takes it back.
+    doomed: Bool,
+    // The process whose operation made it.
+    by: i64,
+}
+
+// An entry that an operation changed, and the node it had before.
+struct Edit {
+    dir: NodeId,
+    name: Buf<u8>,
+    was: Option<NodeId>,
+}
+
+// An operation's change of names, which a crash takes back whole: one entry, or a rename's two and,
+// where it moved a directory, that one with the parent it had.
+struct Change {
+    edits: Buf<Edit>,
+    moved: Option<(NodeId, NodeId)>,
+    // As a write's; a later change of one of its directories revives it.
+    doomed: Bool,
+    by: i64,
+}
+
+impl Change {
+    fn shares(&self, dirs: &Buf<NodeId>) -> Bool {
+        for e in &self.edits { if dirs.contains(&e.dir) { return true } };
+        false
+    }
+
+    fn dirs_onto(&self, dirs: &mut Buf<NodeId>) with Alloc {
+        for e in &self.edits { dirs.push(e.dir) }
+    }
+}
+
+pub struct Tree {
+    rows: Table<NodeId, Row>,
+    // The number of the next node made here, whatever was brought meanwhile.
+    ino: usize,
+    // The changes of names that no sync made durable, oldest first.
+    changes: Buf<Change>,
+    // The wall clock, which stamps what an operation changes.
+    pub now: i64,
+    // The process whose operation runs.
+    pub by: i64,
+}
+
+impl Clone for Entry = DeriveClone;
+impl Clone for Node = DeriveClone;
+impl Clone for File = DeriveClone;
+impl Clone for Source = DeriveClone;
+impl Clone for Row = DeriveClone;
+impl Clone for Write = DeriveClone;
+impl Clone for Edit = DeriveClone;
+impl Clone for Change = DeriveClone;
+impl Clone for Tree = DeriveClone;
+
+// What an open asks for.
+pub struct Access: forget copy {
+    pub read: Bool,
+    pub write: Bool,
+    create: Bool,
+    truncate: Bool,
+    exclusive: Bool,
+    directory: Bool,
+    // A copy of the file's bytes as they are now.
+    pub map: Bool,
+}
+
+impl Access {
+    // The flags of `op_openat`, or `None` for no request it knows.
+    pub fn of(flags: i64) -> Option<Access> {
+        if flags & !127 != 0 { return None };
+        let a = Access {
+            read: flags & 1 != 0,
+            write: flags & 2 != 0,
+            create: flags & 4 != 0,
+            truncate: flags & 8 != 0,
+            exclusive: flags & 16 != 0,
+            directory: flags & 32 != 0,
+            map: flags & 64 != 0,
+        };
+        let sound = if a.directory {
+            !(a.write || a.create || a.truncate || a.exclusive || a.map)
+        } else {
+            (a.read || a.write)
+                && (a.write || !a.create && !a.truncate)
+                && (a.create || !a.exclusive)
+                && !(a.map && a.write)
+        };
+        if sound { Some(a) } else { None }
+    }
+}
+
+// What an open found.
+pub enum Opened: forget copy {
+    File(NodeId),
+    Dir(NodeId),
+}
+
+// ── Paths ──
+
+// A path taken apart at its last component: what leads there, the component, and whether a slash
+// follows it.
+struct Path: forget copy {
+    whole: &[u8],
+    lead: &[u8],
+    last: &[u8],
+    slash: Bool,
+}
+
+impl Path {
+    fn of(whole: &[u8]) -> Path with Throw<Refused> {
+        if whole.find_byte(0).is_some() { throw(EINVAL) };
+        match whole {
+            [] => throw(ENOENT),
+            [b'/', ..] => throw(EXDEV),
+            _ => (),
+        };
+        let bare = whole.trim_end_with(|c| c == b'/');
+        let (lead, last) = match bare.rfind_byte(b'/') {
+            Some(i) => (&bare[..i + 1], &bare[i + 1..]),
+            None => (b"", bare),
+        };
+        Path { whole, lead, last, slash: bare.len() < whole.len() }
+    }
+
+    // A path whose last component is to be made, removed or renamed, which `.` and `..` are not.
+    fn of_entry(whole: &[u8]) -> Path with Throw<Refused> {
+        let p = Path::of(whole);
+        if p.last is b"." | b".." { throw(EINVAL) };
+        p
+    }
+}
+
+// Where a walk ends.
+enum Walked {
+    At(NodeId),
+    // The directory has no such last component. The name may be from a link's target.
+    Absent(NodeId, Buf<u8>),
+    // Nor does it, and a slash follows: only a directory could be there.
+    Slashed,
+}
+
+fn find(
+    entries: &Buf<Entry>,
+    name: &[u8],
+) -> Result<usize, usize> ensures Ok(i) => i < entries.len, Err(i) => i <= entries.len {
+    entries.binary_search_by(|e| e.name.as_bytes().cmp(&name))
+}
+
+impl Tree {
+    // A tree of one directory, the root, which is empty.
+    pub fn new(now: i64) -> Tree with Alloc, Panic {
+        let t = Tree { rows: Table::new(), ino: 1, changes: Buf::new(), now, by: 0 };
+        let root = NodeId(0);
+        t.make(Node::Dir { entries: Buf::new(), parent: root });
+        t
+    }
+
+    pub fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+
+    fn make(&mut self, node: Node) -> NodeId with Alloc, Panic {
+        let now = self.now;
+        let ino = self.ino;
+        self.ino += 1;
+        self.rows.push(Row {
+            node,
+            source: None,
+            record: Buf::new(),
+            linked: true,
+            failed: false,
+            ino,
+            born: now,
+            accessed: now,
+            changed: now,
+            modified: now,
+        })
+    }
+
+    // ── Another file system's nodes ──
+
+    // Directory `root` of another file system, with its record: its own parent, as the root is.
+    pub fn mount(&mut self, root: u32, record: &[u8]) -> NodeId with Alloc, Panic {
+        let n = NodeId(u32::try_from(self.rows.len()).expect("fewer than 2^32 nodes"));
+        self.foreign(
+            Node::Dir { entries: Buf::new(), parent: n },
+            record,
+            Some(Source { root, path: Buf::new() }),
+        )
+    }
+
+    fn foreign(&mut self, node: Node, record: &[u8], source: Option<Source>) -> NodeId with
+        Alloc,
+        Panic,
+    {
+        let at = |i: usize| {
+            load_le::<i64>(record, 64 + 16 * i) *| 1_000_000_000 +| i64::from(
+                load_le::<u32>(record, 72 + 16 * i),
+            )
+        };
+        let (accessed, modified, changed, born) = (at(0), at(1), at(2), at(3));
+        self.rows.push(Row {
+            node,
+            source,
+            record: Buf::from_slice(record),
+            linked: true,
+            failed: false,
+            ino: load_le::<usize>(record, 24),
+            born,
+            accessed,
+            changed,
+            modified,
+        })
+    }
+
+    pub fn source(&self, n: NodeId) -> Option<&Source> with Panic {
+        self.rows.at(n).source.as_ref()
+    }
+
+    // Brings here what `n` holds: a file's bytes, or a directory's entries in any order, of each its
+    // record, its name, a NUL, a link's target and a NUL.
+    pub fn fill(&mut self, n: NodeId, held: &[u8]) with Alloc, Panic {
+        let from = self.rows.at_mut(n).source.take() ?? return;
+        if let File(f) = &mut self.rows.at_mut(n).node {
+            f.bytes = Buf::from_slice(held);
+            return
+        };
+        let rest = held;
+        while STAT_LEN < rest.len() {
+            let (record, more) = rest.split_at(STAT_LEN);
+            let (name, more) = more.split_once(0) ?? break;
+            let (target, more) = more.split_once(0) ?? break;
+            rest = more;
+            let kind = load_le::<u32>(record, 4) >> 12;
+            let node = match kind {
+                4 => Node::Dir { entries: Buf::new(), parent: n },
+                10 => Node::Link(Buf::from_slice(target)),
+                _ => Node::File(File { bytes: Buf::new(), opens: 0, unsynced: Buf::new() }),
+            };
+            let source = if kind == 10 {
+                None
+            } else {
+                let path = from.path.clone();
+                if !path.is_empty() { path.push(b'/') };
+                path.extend_from_slice(name);
+                Some(Source { root: from.root, path })
+            };
+            let held = self.foreign(node, record, source);
+            self.enter(n, Buf::from_slice(name), held)
+        }
+    }
+
+    // That what `n` holds is here.
+    fn here(&self, n: NodeId) with Panic, Throw<Refused> {
+        if self.rows.at(n).source.is_some() { throw(Refused::Away(n)) }
+    }
+
+    pub fn is_dir(&self, n: NodeId) -> Bool with Panic {
+        self.rows.at(n).node is Node::Dir { .. }
+    }
+
+    // What `n` holds changed: a file's bytes, a directory's names.
+    fn stamp(&mut self, n: NodeId) with Free, Panic {
+        let now = self.now;
+        let r = self.rows.at_mut(n);
+        r.record.clear();
+        r.modified = now;
+        r.changed = now
+    }
+
+    // Walks from `dir` along `path`, never above it. A link is followed by its target's components in
+    // its place; the last component's only where `follow` or a slash after it.
+    fn resolve(&self, dir: NodeId, path: &[u8], follow: Bool) -> Walked with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        // What is left of the path and, over it, of each target it led through.
+        let rest: Buf<&[u8]> = Buf::new();
+        rest.push(path);
+        let links = 0;
+        let at = dir;
+        while let Some(top) = rest.pop() {
+            let name = match top.split_once(b'/') {
+                Some((first, more)) => {
+                    rest.push(more);
+                    first
+                },
+                None => top,
+            };
+            let Node::Dir { entries, parent } = &self.rows.at(at).node else { throw(ENOTDIR) };
+            if name is b"" | b"." { continue };
+            if name == b".." {
+                if at == dir { throw(EXDEV) };
+                at = *parent;
+                continue
+            };
+            self.here(at);
+            let Ok(i) = find(entries, name) else {
+                for r in &rest { if !r.trim_end_with(|c| c == b'/').is_empty() { throw(ENOENT) } };
+                return if rest.is_empty() { Absent(at, Buf::from_slice(name)) } else { Slashed }
+            };
+            let next = entries[i].node;
+            match &self.rows.at(next).node {
+                Link(target) if follow || !rest.is_empty() => {
+                    links += 1;
+                    if links > MAX_LINKS { throw(ELOOP) };
+                    if target.as_bytes() is [b'/', ..] { throw(EXDEV) };
+                    rest.push(target.as_bytes())
+                },
+                _ => at = next,
+            }
+        };
+        At(at)
+    }
+
+    // The node at the end of `path`, every link but, without `follow`, the last one's followed.
+    fn walk(&self, dir: NodeId, path: &[u8], follow: Bool) -> NodeId with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        match self.resolve(dir, path, follow) {
+            At(n) => n,
+            Absent(_, _) | Slashed => throw(ENOENT),
+        }
+    }
+
+    // The directory that `p`'s last component is in, or would be.
+    fn parent(&self, dir: NodeId, p: Path) -> NodeId with Alloc, Panic, Throw<Refused> {
+        let n = self.walk(dir, p.lead, true);
+        self.here(n);
+        n
+    }
+
+    // ── Entries ──
+
+    fn lookup(&self, dir: NodeId, name: &[u8]) -> Option<NodeId> with Panic {
+        let Node::Dir { entries, .. } = &self.rows.at(dir).node else { return None };
+        let i = find(entries, name).ok()?;
+        Some(entries[i].node)
+    }
+
+    // Gives directory `dir` the entry `name`, which it does not have.
+    fn enter(&mut self, dir: NodeId, name: Buf<u8>, node: NodeId) with Alloc, Panic {
+        let Node::Dir { entries, .. } = &mut self.rows.at_mut(dir).node else { return };
+        if let Err(i) = find(entries, &name) { entries.insert(i, Entry { name, node }) }
+    }
+
+    fn take(&mut self, dir: NodeId, name: &[u8]) -> Option<NodeId> with Free, Panic {
+        let Node::Dir { entries, .. } = &mut self.rows.at_mut(dir).node else { return None };
+        let i = find(entries, name).ok()?;
+        let Entry { node, .. } = entries.remove(i);
+        Some(node)
+    }
+
+    // Makes `node` the entry `name` of `dir`.
+    fn add(&mut self, dir: NodeId, name: &[u8], node: Node) -> NodeId with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !self.rows.at(dir).linked { throw(ENOENT) };
+        let n = self.make(node);
+        self.enter(dir, Buf::from_slice(name), n);
+        self.stamp(dir);
+        self.note(edits(Edit { dir, name: Buf::from_slice(name), was: None }), None);
+        n
+    }
+
+    // Takes entry `name` out of `dir`, and its node with it where nothing else needs that one.
+    fn unlink(&mut self, dir: NodeId, name: &[u8]) with Alloc, Panic {
+        let n = self.take(dir, name) ?? return;
+        let now = self.now;
+        let r = self.rows.at_mut(n);
+        r.linked = false;
+        r.record.clear();
+        r.changed = now;
+        self.reclaim(n)
+    }
+
+    // A file's bytes go once nothing links it, holds it open or could link it again.
+    fn reclaim(&mut self, n: NodeId) with Alloc, Panic {
+        let r = self.rows.at_mut(n);
+        if r.linked { return };
+        let Node::File(f) = &mut r.node else { return };
+        if f.opens != 0 { return };
+        for c in &self.changes { for e in &c.edits { if e.was == Some(n) { return } } };
+        f.empty()
+    }
+
+    // Records a change of names. The directories it changes are written again, and with them what a
+    // failed sync of one left behind: each doomed change of one of those is unsynced again, and so on
+    // from the directories of that one.
+    fn note(&mut self, edits: Buf<Edit>, moved: Option<(NodeId, NodeId)>) with Alloc, Panic {
+        let c = Change { edits, moved, doomed: false, by: self.by };
+        if self.changes.iter().any(|c| c.doomed) {
+            let dirs: Buf<NodeId> = Buf::new();
+            c.dirs_onto(&mut dirs);
+            let again = joined(&self.changes, &mut dirs, |c| c.doomed);
+            for c in &mut self.changes, a in &again { if *a { c.doomed = false } }
+        };
+        self.changes.push(c)
+    }
+
+    // ── Operations ──
+    //
+    // `dir` is `None` where the descriptor is no directory's, which a bad path is told before.
+
+    pub fn open(&mut self, dir: Option<NodeId>, path: &[u8], how: Access) -> Opened with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let p = Path::of(path);
+        let dir = dir ?? throw(ENOTDIR);
+        if how.create && p.slash {
+            self.parent(dir, p);
+            throw(EISDIR)
+        };
+        let n = match self.resolve(dir, p.whole, true) {
+            At(n) => n,
+            Absent(_, _) | Slashed if !how.create => throw(ENOENT),
+            Slashed => throw(EISDIR),
+            Absent(d, name) => {
+                let file = File { bytes: Buf::new(), opens: 1, unsynced: Buf::new() };
+                return Opened::File(self.add(d, &name, Node::File(file)))
+            },
+        };
+        if how.create && how.exclusive { throw(EEXIST) };
+        if !self.is_dir(n) {
+            if how.directory { throw(ENOTDIR) };
+            if how.truncate { self.rows.at_mut(n).source = None } else { self.here(n) }
+        };
+        match &mut self.rows.at_mut(n).node {
+            File(f) => {
+                f.opens += 1;
+                if how.truncate {
+                    // Durable at once: no crash takes it back.
+                    f.empty();
+                    self.stamp(n)
+                };
+                Opened::File(n)
+            },
+            _ => {
+                if how.write || how.map { throw(EISDIR) };
+                Opened::Dir(n)
+            },
+        }
+    }
+
+    // A descriptor of file `n` closes.
+    pub fn closed(&mut self, n: NodeId) with Alloc, Panic {
+        if let File(f) = &mut self.rows.at_mut(n).node { f.opens -= 1 };
+        self.reclaim(n)
+    }
+
+    pub fn mkdir(&mut self, dir: Option<NodeId>, path: &[u8]) with Alloc, Panic, Throw<Refused> {
+        let p = Path::of_entry(path);
+        let d = self.parent(dir ?? throw(ENOTDIR), p);
+        if self.lookup(d, p.last).is_some() { throw(EEXIST) };
+        self.add(d, p.last, Node::Dir { entries: Buf::new(), parent: d });
+    }
+
+    pub fn symlink(&mut self, dir: Option<NodeId>, target: &[u8], path: &[u8]) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if PATH_MAX <= target.len() { throw(ENAMETOOLONG) };
+        Path::of(target);
+        let p = Path::of_entry(path);
+        let d = self.parent(dir ?? throw(ENOTDIR), p);
+        if self.lookup(d, p.last).is_some() { throw(EEXIST) };
+        if p.slash { throw(ENOENT) };
+        self.add(d, p.last, Node::Link(Buf::from_slice(target)));
+    }
+
+    pub fn remove(&mut self, dir: Option<NodeId>, path: &[u8]) with Alloc, Panic, Throw<Refused> {
+        let p = Path::of_entry(path);
+        let d = self.parent(dir ?? throw(ENOTDIR), p);
+        let n = self.lookup(d, p.last) ?? throw(ENOENT);
+        // A file that a descriptor still names keeps its bytes, which that one's open brought.
+        if self.is_dir(n) { self.here(n) };
+        match &self.rows.at(n).node {
+            Dir { entries, .. } => if !entries.is_empty() { throw(ENOTEMPTY) },
+            _ => if p.slash { throw(ENOTDIR) },
+        };
+        self.note(edits(Edit { dir: d, name: Buf::from_slice(p.last), was: Some(n) }), None);
+        self.unlink(d, p.last);
+        self.stamp(d)
+    }
+
+    pub fn rename(&mut self, dir: Option<NodeId>, from: &[u8], to: &[u8]) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let (f, t) = (Path::of(from), Path::of(to));
+        if f.last is b"." | b".." || t.last is b"." | b".." { throw(EINVAL) };
+        let dir = dir ?? throw(ENOTDIR);
+        let fd = self.parent(dir, f);
+        let n = self.lookup(fd, f.last) ?? throw(ENOENT);
+        // Its record goes, and what it says is told from what it holds.
+        self.here(n);
+        let td = self.parent(dir, t);
+        let above = match &self.rows.at(n).node {
+            Dir { parent, .. } => Some(*parent),
+            _ => None,
+        };
+        if above.is_none() {
+            if f.slash || t.slash { throw(ENOTDIR) }
+        } else if self.is_beneath(td, n) {
+            throw(EINVAL)
+        };
+        let old = self.lookup(td, t.last);
+        if old == Some(n) { return };
+        if let Some(o) = old { if self.is_dir(o) { self.here(o) } };
+        match old {
+            Some(o) => match (&self.rows.at(o).node, above.is_some()) {
+                (Dir { .. }, false) => throw(EISDIR),
+                (Dir { entries, .. }, true) => if !entries.is_empty() { throw(ENOTEMPTY) },
+                (_, true) => throw(ENOTDIR),
+                (_, false) => (),
+            },
+            None => if !self.rows.at(td).linked { throw(ENOENT) },
+        };
+        let es = edits(Edit { dir: fd, name: Buf::from_slice(f.last), was: Some(n) });
+        es.push(Edit { dir: td, name: Buf::from_slice(t.last), was: old });
+        self.note(es, above.map(|a| (n, a)));
+        self.unlink(td, t.last);
+        self.take(fd, f.last);
+        self.enter(td, Buf::from_slice(t.last), n);
+        let now = self.now;
+        let r = self.rows.at_mut(n);
+        r.record.clear();
+        r.changed = now;
+        if let Dir { parent, .. } = &mut r.node { *parent = td };
+        self.stamp(fd);
+        self.stamp(td)
+    }
+
+    // Whether directory `d` is `top` or under it.
+    fn is_beneath(&self, d: NodeId, top: NodeId) -> Bool with Panic {
+        loop {
+            if d == top { return true };
+            let Node::Dir { parent, .. } = &self.rows.at(d).node else { return false };
+            if *parent == d { return false };
+            d = *parent
+        }
+    }
+
+    // Link `path`'s target, whole in `to` with a byte to spare; its length.
+    pub fn readlink(&self, dir: Option<NodeId>, path: &[u8], to: &mut [u8]) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let p = Path::of(path);
+        let n = self.walk(dir ?? throw(ENOTDIR), p.whole, false);
+        let Node::Link(target) = &self.rows.at(n).node else { throw(EINVAL) };
+        let k = target.len();
+        if to.len() <= k { throw(ERANGE) };
+        to[..k].copy_from_slice(target);
+        k
+    }
+
+    // Directory `d`'s entries from the `from`th on, as many as fit whole in `to`: of each what it is, its
+    // name and a NUL. How many.
+    pub fn list(&self, d: Option<NodeId>, from: usize, to: &mut [u8]) -> usize with
+        Panic,
+        Throw<Refused>,
+    {
+        let d = d ?? throw(ENOTDIR);
+        let Node::Dir { entries, .. } = &self.rows.at(d).node else { throw(ENOTDIR) };
+        self.here(d);
+        let (count, at) = (0, 0);
+        for i in from..entries.len() {
+            let e = &entries[i];
+            let end = at + e.name.len() + 2;
+            if to.len() < end { break };
+            to[at] = self.kind(e.node).wrap::<u8>();
+            to[at + 1..end - 1].copy_from_slice(&e.name);
+            to[end - 1] = 0;
+            at = end;
+            count += 1
+        };
+        if count == 0 && from < entries.len() { throw(ERANGE) };
+        count
+    }
+
+    // What `n` is, by the type bits of its mode.
+    fn kind(&self, n: NodeId) -> u32 with Panic {
+        match &self.rows.at(n).node {
+            Dir { .. } => 4,
+            File(_) => 8,
+            Link(_) => 10,
+        }
+    }
+
+    // Writes the record of what `path` names; its length.
+    pub fn stat_at(
+        &self,
+        dir: Option<NodeId>,
+        path: &[u8],
+        follow: Bool,
+        to: &mut [u8],
+    ) -> usize with Alloc, Panic, Throw<Refused> {
+        let p = Path::of(path);
+        self.stat(self.walk(dir ?? throw(ENOTDIR), p.whole, follow), to)
+    }
+
+    pub fn stat(&self, n: NodeId, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
+        let of = &self.rows.at(n).record;
+        if of.is_empty() { return self.told(n).put(to) };
+        if to.len() < STAT_LEN { throw(ERANGE) };
+        to[..STAT_LEN].copy_from_slice(&of[..STAT_LEN]);
+        STAT_LEN
+    }
+
+    fn told(&self, n: NodeId) -> Stat with Panic {
+        let r = self.rows.at(n);
+        let (allowed, links, size) = match &r.node {
+            Dir { entries, .. } => {
+                let dirs = 0;
+                for e in entries { if self.is_dir(e.node) { dirs += 1 } };
+                (0o755, 2 + dirs, 0)
+            },
+            File(f) => (0o644, 1, f.bytes.len()),
+            Link(target) => (0o777, 1, target.len()),
+        };
+        Stat {
+            mode: self.kind(n) << 12 | allowed,
+            links: if r.linked { links } else { 0 },
+            ino: r.ino,
+            size,
+            // A read moves no time.
+            read: r.accessed,
+            modified: r.modified,
+            changed: r.changed,
+            born: r.born,
+        }
+    }
+
+    // ── A file's bytes ──
+
+    // None for what is no file.
+    pub fn bytes(&self, n: NodeId) -> &[u8] with Panic {
+        match &self.rows.at(n).node {
+            File(f) => f.bytes.as_bytes(),
+            _ => b"",
+        }
+    }
+
+    pub fn write(&mut self, n: NodeId, off: usize, from: &[u8]) with Alloc, Panic, Throw<Refused> {
+        if from.is_empty() { return };
+        if FILE_MAX < off || FILE_MAX - off < from.len() { throw(Refused::Memory) };
+        let by = self.by;
+        let Node::File(f) = &mut self.rows.at_mut(n).node else { return };
+        let (len, before) = (from.len(), f.bytes.len());
+        let old = Buf::from_slice(&f.bytes[off.min(before)..(off + len).min(before)]);
+        f.unsynced.push(Write { off, len, before, old, doomed: false, by });
+        put(&mut f.bytes, off, from);
+        self.stamp(n)
+    }
+
+    // ── What is durable ──
+
+    // Makes file `n`'s writes durable, or directory `n`'s changes of names with every earlier one those
+    // stand on; what a failed sync doomed stays as it is.
+    pub fn sync(&mut self, n: NodeId) with Alloc, Panic {
+        match &mut self.rows.at_mut(n).node {
+            File(f) => f.sync(),
+            Dir { .. } => {
+                let dirs = only(n);
+                let done: Buf<Bool> = Buf::new();
+                done.resize(self.changes.len(), false);
+                for i in (0..self.changes.len()).iter().rev() {
+                    let c = &self.changes[i];
+                    if c.doomed || !c.shares(&dirs) { continue };
+                    done[i] = true;
+                    c.dirs_onto(&mut dirs)
+                };
+                let cs = self.split_off(&done);
+                self.settled(cs)
+            },
+            Link(_) => (),
+        }
+    }
+
+    // Whether a descriptor opened now owes an error of `n`'s.
+    pub fn owes(&self, n: NodeId) -> Bool with Panic {
+        self.rows.at(n).failed
+    }
+
+    // Sets whether a descriptor opened from now on does.
+    pub fn owe(&mut self, n: NodeId, failed: Bool) with Panic {
+        self.rows.at_mut(n).failed = failed
+    }
+
+    // Takes the changes that `mark` marks out of the unsynced ones.
+    fn split_off(&mut self, mark: &Buf<Bool>) -> Buf<Change> with Alloc, Panic {
+        let all = replace(&mut self.changes, Buf::new());
+        let out: Buf<Change> = Buf::new();
+        for c in all.into_iter(), i in 0.. {
+            if mark[i] { out.push(c) } else { self.changes.push(c) }
+        };
+        out
+    }
+
+    // `cs` are durable: nothing links again what only they held.
+    fn settled(&mut self, cs: Buf<Change>) with Alloc, Panic {
+        for c in &cs { for e in &c.edits { if let Some(n) = e.was { self.reclaim(n) } } }
+    }
+
+    // Takes `cs` back, newest first.
+    fn undo(&mut self, cs: Buf<Change>) with Alloc, Panic {
+        let lost: Buf<NodeId> = Buf::new();
+        while let Some(Change { edits, moved, .. }) = cs.pop() {
+            while let Some(Edit { dir, name, was }) = edits.pop() {
+                let now = self.take(dir, &name);
+                if let Some(n) = was { self.enter(dir, name, n) };
+                if now == was { continue };
+                if let Some(n) = now {
+                    self.rows.at_mut(n).linked = false;
+                    lost.push(n)
+                };
+                if let Some(n) = was { self.rows.at_mut(n).linked = true }
+            };
+            if let Some((n, above)) = moved {
+                if let Dir { parent, .. } = &mut self.rows.at_mut(n).node { *parent = above }
+            }
+        };
+        for &n in &lost { self.reclaim(n) }
+    }
+
+    // ── A crash ──
+    //
+    // A crash of a process (-1: of the whole machine) meets what it left unsynced one item at a time:
+    // first its changes of names, all one item, then each linked file it wrote to.
+
+    // The changes that are process `who`'s item: its own, and each that shares a directory with one of
+    // the item, whoever made it, so that no change outside it stands on what the item changed.
+    fn item(&self, who: i64) -> Buf<Bool> with Alloc, Panic {
+        let dirs: Buf<NodeId> = Buf::new();
+        for c in &self.changes { if who == -1 || c.by == who { c.dirs_onto(&mut dirs) } };
+        if dirs.is_empty() { return Buf::new() };
+        joined(&self.changes, &mut dirs, |_| true)
+    }
+
+    fn file_of(&self, who: i64) -> Option<NodeId> {
+        for (n, r) in self.rows.enumerate() {
+            if !r.linked { continue };
+            let Node::File(f) = &r.node else { continue };
+            if f.unsynced.iter().any(|w| who == -1 || w.by == who) { return Some(n) }
+        };
+        None
+    }
+
+    // In how many ways a crash of `who` can leave its first item; 0 where it has none.
+    pub fn unsynced(&self, who: i64) -> i64 with Alloc, Panic {
+        let item = self.item(who);
+        if !item.is_empty() {
+            let live = 0usize;
+            for c in &self.changes, mine in &item { if *mine && !c.doomed { live += 1 } };
+            // Lost, kept and, of two or more, all but the last kept.
+            return match live {
+                0 => 1,
+                1 => 2,
+                _ => 3,
+            }
+        };
+        let Some(n) = self.file_of(who) else { return 0 };
+        let Node::File(f) = &self.rows.at(n).node else { return 0 };
+        f.ways()
+    }
+
+    // Leaves the first item of `who` as a crash of outcome `how` does, durable; `unsynced(who)` then.
+    pub fn settle(&mut self, who: i64, how: i64) -> i64 with Alloc, Panic {
+        let how = Crash::of(how);
+        let item = self.item(who);
+        if !item.is_empty() {
+            let cs = self.split_off(&item);
+            // What was owed for a failed sync of their directories is settled too.
+            for c in &cs { for e in &c.edits { self.owe(e.dir, false) } };
+            let last = last_live(&cs);
+            let (lost, kept): (Buf<Change>, Buf<Change>) = (Buf::new(), Buf::new());
+            for c in cs.into_iter(), i in 0.. {
+                let goes = c.doomed
+                    || match how {
+                        Lost => true,
+                        Kept => false,
+                        Torn(_) => Some(i) == last,
+                    };
+                if goes { lost.push(c) } else { kept.push(c) }
+            };
+            // First what is lost, so that nothing it links again is reclaimed.
+            self.undo(lost);
+            self.settled(kept)
+        } else if let Some(n) = self.file_of(who) {
+            self.owe(n, false);
+            if let File(f) = &mut self.rows.at_mut(n).node { f.settle(how) }
+        };
+        self.unsynced(who)
+    }
+
+    // A sync of `n` failed: what it was to make durable, and with a directory's each later change that
+    // stands on one of those, is doomed, or taken back where `now`. Whether there was any.
+    pub fn lose(&mut self, n: NodeId, now: Bool) -> Bool with Alloc, Panic {
+        self.owe(n, true);
+        if let File(f) = &mut self.rows.at_mut(n).node {
+            let any = !f.unsynced.is_empty();
+            if now { f.settle(Lost) } else { for w in &mut f.unsynced { w.doomed = true } };
+            return any
+        };
+        let dirs = only(n);
+        let gone: Buf<Bool> = Buf::new();
+        for c in &self.changes {
+            let goes = c.shares(&dirs);
+            if goes { c.dirs_onto(&mut dirs) };
+            gone.push(goes)
+        };
+        if now {
+            let cs = self.split_off(&gone);
+            self.undo(cs)
+        } else {
+            for c in &mut self.changes, g in &gone { c.doomed |= *g }
+        };
+        gone.contains(&true)
+    }
+}
+
+// ── What a crash does, told before it does ──
+
+// What becomes of a change that no sync made durable.
+pub enum Fate: forget copy {
+    Goes,
+    // As it was sure to go, since its sync failed.
+    Doomed,
+    Stays,
+    Tears(Tear),
+    // Its sync failed, and a crash is to take it back.
+    Undurable,
+}
+
+// That change, by paths from the root.
+pub enum What {
+    // To a file that may be removed since.
+    Write { off: usize, len: usize, path: Option<Buf<u8>> },
+    Rename(Buf<u8>, Buf<u8>),
+    MakeDir(Buf<u8>),
+    Make(Buf<u8>),
+    Remove(Buf<u8>),
+    Replace(Buf<u8>),
+}
+
+pub struct Told {
+    pub fate: Fate,
+    pub what: What,
+}
+
+impl Tree {
+    // What `settle(who, how)` will do to each change of its item, oldest first.
+    pub fn settling(&self, who: i64, how: i64) -> Buf<Told> with Alloc, Panic {
+        let how = Crash::of(how);
+        let out: Buf<Told> = Buf::new();
+        let item = self.item(who);
+        if !item.is_empty() {
+            let last = None;
+            for c in &self.changes, i in 0.. { if item[i] && !c.doomed { last = Some(i) } };
+            for c in &self.changes, i in 0.. {
+                if !item[i] { continue };
+                let lost = match how {
+                    Lost => true,
+                    Kept => false,
+                    Torn(_) => Some(i) == last,
+                };
+                let fate = if c.doomed {
+                    Fate::Doomed
+                } else if lost {
+                    Fate::Goes
+                } else {
+                    Fate::Stays
+                };
+                out.push(Told { fate, what: self.change(c) })
+            };
+            return out
+        };
+        let Some(n) = self.file_of(who) else { return out };
+        let Node::File(f) = &self.rows.at(n).node else { return out };
+        let last = None;
+        for w in &f.unsynced, i in 0.. { if !w.doomed { last = Some(i) } };
+        for w in &f.unsynced, i in 0.. {
+            let fate = if w.doomed {
+                Fate::Doomed
+            } else {
+                match how {
+                    Lost => Fate::Goes,
+                    // Of one byte no half is left.
+                    Torn(Prefix) if Some(i) == last && w.len < 2 => Fate::Goes,
+                    Torn(t) if Some(i) == last => Fate::Tears(t),
+                    _ => Fate::Stays,
+                }
+            };
+            out.push(Told { fate, what: self.wrote(n, w) })
+        };
+        out
+    }
+
+    // What `lose(n, now)` will do.
+    pub fn losing(&self, n: NodeId, now: Bool) -> Buf<Told> with Alloc, Panic {
+        let fate = if now { Fate::Goes } else { Fate::Undurable };
+        let out: Buf<Told> = Buf::new();
+        if let File(f) = &self.rows.at(n).node {
+            for w in &f.unsynced { out.push(Told { fate, what: self.wrote(n, w) }) };
+            return out
+        };
+        let dirs = only(n);
+        for c in &self.changes {
+            if c.shares(&dirs) {
+                c.dirs_onto(&mut dirs);
+                out.push(Told { fate, what: self.change(c) })
+            }
+        };
+        out
+    }
+
+    fn wrote(&self, n: NodeId, w: &Write) -> What with Alloc, Panic {
+        What::Write { off: w.off, len: w.len, path: self.path_to(n) }
+    }
+
+    fn change(&self, c: &Change) -> What with Alloc, Panic {
+        let e = &c.edits[0];
+        let path = self.path_in(e.dir, &e.name);
+        if c.edits.len() == 2 {
+            let to = &c.edits[1];
+            return What::Rename(path, self.path_in(to.dir, &to.name))
+        };
+        let now = self.entry(e.dir, &e.name);
+        match (e.was, now) {
+            (None, Some(n)) if self.rows.at(n).node is Node::Dir { .. } => What::MakeDir(path),
+            (None, _) => What::Make(path),
+            (Some(_), None) => What::Remove(path),
+            (Some(_), Some(_)) => What::Replace(path),
+        }
+    }
+
+    // The node that directory `d` has under `name`.
+    fn entry(&self, d: NodeId, name: &[u8]) -> Option<NodeId> with Panic {
+        let Node::Dir { entries, .. } = &self.rows.at(d).node else { return None };
+        match find(entries, name) {
+            Ok(i) => Some(entries[i].node),
+            Err(_) => None,
+        }
+    }
+
+    // The path of entry `name` of directory `d`.
+    fn path_in(&self, d: NodeId, name: &[u8]) -> Buf<u8> with Alloc, Panic {
+        let out = self.path_to(d) ?? Buf::new();
+        if !out.is_empty() { out.push(b'/') };
+        out.extend_from_slice(name);
+        out
+    }
+
+    // The path of `n`, empty of the root; `None` where no directory has it.
+    fn path_to(&self, n: NodeId) -> Option<Buf<u8>> with Alloc, Panic {
+        for (d, r) in self.rows.enumerate() {
+            let Node::Dir { entries, .. } = &r.node else { continue };
+            for e in entries { if e.node == n { return Some(self.path_in(d, &e.name)) } }
+        };
+        if n == self.root() { Some(Buf::new()) } else { None }
+    }
+}
+
+fn edits(e: Edit) -> Buf<Edit> with Alloc {
+    let es: Buf<Edit> = Buf::new();
+    es.push(e);
+    es
+}
+
+fn only(n: NodeId) -> Buf<NodeId> with Alloc {
+    let b: Buf<NodeId> = Buf::new();
+    b.push(n);
+    b
+}
+
+// Which of `cs`, of those that `may`, changed one of `dirs` or a directory that one of these did.
+// Their directories are `dirs` then.
+fn joined<M: Fn(&Change) -> Bool>(
+    cs: &Buf<Change>,
+    dirs: &mut Buf<NodeId>,
+    may: M,
+) -> Buf<Bool> with Alloc, Panic, M::E {
+    let mark: Buf<Bool> = Buf::new();
+    mark.resize(cs.len(), false);
+    let grew = true;
+    while grew {
+        grew = false;
+        for c in cs, i in 0.. {
+            if mark[i] || !may(c) || !c.shares(dirs) { continue };
+            mark[i] = true;
+            c.dirs_onto(dirs);
+            grew = true
+        }
+    };
+    mark
+}
+
+fn last_live(cs: &Buf<Change>) -> Option<usize> {
+    let last = None;
+    for c in cs, i in 0.. { if !c.doomed { last = Some(i) } };
+    last
+}
+
+// ── Writes ──
+
+// How a crash leaves an item. Each outcome takes back what is doomed.
+enum Crash: forget copy {
+    Lost,
+    Kept,
+    // All but the last kept, and of a file's last write a part.
+    Torn(Tear),
+}
+
+// What of a write torn in two halves reached the disk. Bytes that did not read as before it, zeros past
+// the file's old end.
+pub enum Tear: forget copy {
+    // The first half, and the file no longer than that.
+    Prefix,
+    // The second: the sectors went out of order.
+    NoHead,
+    // The first, the file as long as with both: its new length went before its data.
+    NoTail,
+}
+
+impl Crash {
+    fn of(how: i64) -> Crash {
+        match how {
+            1 => Kept,
+            2 => Torn(Prefix),
+            3 => Torn(NoHead),
+            _ => if how <= 0 { Lost } else { Torn(NoTail) },
+        }
+    }
+}
+
+impl File {
+    fn empty(&mut self) with Alloc {
+        self.bytes = Buf::new();
+        self.unsynced.clear()
+    }
+
+    // In how many ways a crash leaves its writes, as `Crash::of` numbers them. A byte does not tear:
+    // torn, it is lost, which is an outcome of its own only where others are kept.
+    fn ways(&self) -> i64 with Panic {
+        let w = self.unsynced.iter().rfind(|w| !w.doomed) ?? return 1;
+        if w.len <= 1 {
+            let live = self.unsynced.iter().filter(|w| !w.doomed).count();
+            return if live == 1 { 2 } else { 3 }
+        };
+        if w.before < w.off + w.len { 5 } else { 4 }
+    }
+
+    // Leaves it as a crash of outcome `how` does, durable.
+    fn settle(&mut self, how: Crash) with Alloc, Panic {
+        settle(&mut self.bytes, &self.unsynced, how);
+        self.unsynced.clear()
+    }
+
+    // A sync that answers Ok. Writes that a failed one doomed stay as one, which takes the file back to
+    // what the disk holds.
+    fn sync(&mut self) with Alloc, Panic {
+        let ws = replace(&mut self.unsynced, Buf::new());
+        let Some(first) = ws.position(|w| w.doomed) else { return };
+        let disk = Buf::from_slice(&self.bytes);
+        settle(&mut disk, &ws, Kept);
+        let bytes = &self.bytes;
+        let off = 0;
+        while off < disk.len() && off < bytes.len() && disk[off] == bytes[off] { off += 1 };
+        if off < bytes.len() {
+            self.unsynced.push(Write {
+                off,
+                len: bytes.len() - off,
+                before: disk.len(),
+                old: Buf::from_slice(&disk[off..]),
+                doomed: true,
+                by: ws[first].by,
+            })
+        }
+    }
+}
+
+fn grow(bytes: &mut Buf<u8>, len: usize) with Alloc {
+    if bytes.len() < len { bytes.resize(len, 0) }
+}
+
+// Writes `b` at `off`, zeros before it where the file ended sooner.
+fn put(bytes: &mut Buf<u8>, off: usize, b: &[u8]) with Alloc, Panic {
+    if b.is_empty() { return };
+    let end = off + b.len();
+    if off == bytes.len() { return bytes.extend_from_slice(b) };
+    grow(bytes, end);
+    bytes[off..end].copy_from_slice(b)
+}
+
+// Leaves the writes `ws`, oldest first, of a file that holds `bytes` as a crash of outcome `how` does. Those
+// before the first that is not kept whole stay; the others are taken back, newest first, and what is
+// kept of them written again, as each was when it was made.
+fn settle(bytes: &mut Buf<u8>, ws: &Buf<Write>, how: Crash) with Alloc, Panic {
+    let last = None;
+    for w in ws, i in 0.. { if !w.doomed { last = Some(i) } };
+    let whole = |i: usize| !ws[i].doomed
+        && match how {
+            Lost => false,
+            Kept => true,
+            Torn(_) => Some(i) != last,
+        };
+    let from = 0;
+    while from < ws.len() && whole(from) { from += 1 };
+    let data: Buf<Buf<u8>> = Buf::new();
+    for i in (from..ws.len()).iter().rev() {
+        let w = &ws[i];
+        data.push(
+            if w.doomed || how is Crash::Lost {
+                Buf::new()
+            } else {
+                Buf::from_slice(&bytes[w.off..w.off + w.len])
+            },
+        );
+        if !w.old.is_empty() { bytes[w.off..w.off + w.old.len()].copy_from_slice(&w.old) };
+        bytes.truncate(w.before)
+    };
+    for i in from..ws.len() {
+        let d = data.pop() ?? return;
+        if d.is_empty() { continue };
+        let w = &ws[i];
+        let half = w.len / 2;
+        match how {
+            Torn(t) if Some(i) == last => {
+                if !(t is Prefix) { grow(bytes, w.off + w.len) };
+                if t is NoHead {
+                    put(bytes, w.off + half, &d[half..])
+                } else {
+                    put(bytes, w.off, &d[..half])
+                }
+            },
+            _ => put(bytes, w.off, &d),
+        }
+    }
+}
+
+// ── Records ──
+
+// What `op_statat` and `op_fstat` say of a node (docs/systems.md §27.3): no owner and no device.
+pub struct Stat: forget copy {
+    mode: u32,
+    links: usize,
+    ino: usize,
+    size: usize,
+    read: i64,
+    modified: i64,
+    changed: i64,
+    born: i64,
+}
+
+pub const STAT_LEN: usize = 128;
+
+impl Stat {
+    // A socket has no node.
+    pub const SOCKET: Stat = Stat {
+        mode: 0o140777,
+        links: 1,
+        ino: 0,
+        size: 0,
+        read: 0,
+        modified: 0,
+        changed: 0,
+        born: 0,
+    };
+
+    // Writes the record; its length.
+    pub fn put(&self, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
+        if to.len() < STAT_LEN { throw(ERANGE) };
+        to[..STAT_LEN].fill(0);
+        // Every field holds.
+        store_le(to, 0, 0xfffu32);
+        store_le(to, 4, self.mode);
+        store_le(to, 8, self.links.wrap::<u32>());
+        store_le(to, 20, 4096u32);
+        store_le(to, 24, self.ino);
+        store_le(to, 32, self.size);
+        store_le(to, 40, self.size.div_ceil(512));
+        for t in &[self.read, self.modified, self.changed, self.born], i in 0.. {
+            store_le(to, 64 + 16 * i, t.div_euclid(1_000_000_000));
+            store_le(to, 72 + 16 * i, t.rem_euclid(1_000_000_000).wrap::<u32>())
+        };
+        STAT_LEN
+    }
+}

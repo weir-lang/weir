@@ -1,0 +1,82 @@
+// A halt that waits for no other thread and may stand in a signal's handler: no lock, no heap, one
+// write of a line made on the stack.
+use rt::sys::{At};
+use rt::unix::{Files, Process, exit_now};
+
+// The status of a run that a halt or an unwind ended.
+pub const FAILED: i32 = 9;
+
+// A byte as a quoted text has it.
+pub struct Escaped: copy {
+    text: [u8; 6],
+    len: usize,
+}
+
+impl Escaped {
+    pub fn of(c: u8) -> Escaped {
+        match c {
+            b'"' | b'\\' => Escaped::pair(c),
+            0 => Escaped::pair(b'0'),
+            b'\n' => Escaped::pair(b'n'),
+            b'\r' => Escaped::pair(b'r'),
+            b'\t' => Escaped::pair(b't'),
+            0x10..=0x1F | 0x7F => {
+                Escaped { text: [b'\\', b'u', b'{', digit(c >> 4), digit(c & 15), b'}'], len: 6 }
+            },
+            0..=0x0F => Escaped { text: [b'\\', b'u', b'{', digit(c), b'}', 0], len: 5 },
+            _ => Escaped { text: [c, 0, 0, 0, 0, 0], len: 1 },
+        }
+    }
+
+    fn pair(c: u8) -> Escaped {
+        Escaped { text: [b'\\', c, 0, 0, 0, 0], len: 2 }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        if self.len <= 6 { &self.text[..self.len] } else { b"" }
+    }
+}
+
+fn digit(d: u8) -> u8 {
+    if d < 10 { b'0' +% d } else { b'a' -% 10 +% d }
+}
+
+const LINE: usize = 1024;
+
+// The longest escape, then `…`, the quote and the line's end.
+const LAST: usize = 6 + 5;
+
+fn put(line: &mut [u8; LINE], n: usize, b: &[u8]) -> usize {
+    for &c in b {
+        line.set(n, c);
+        n +%= 1
+    }
+    n
+}
+
+// Writes `halt "why"` and the line's end to `line`, `why` cut where it is too long; how many bytes.
+fn write_line(line: &mut [u8; LINE], why: &[u8]) -> usize ensures result <= LINE {
+    let n = put(line, 0, b"halt \"");
+    for &c in why {
+        if LINE - LAST < n {
+            n = put(line, n, "…".as_bytes());
+            break
+        };
+        n = put(line, n, Escaped::of(c).bytes())
+    }
+    n = put(line, n, b"\"\n");
+    if n <= LINE { n } else { LINE }
+}
+
+static HALTING: Atomic<u32>;
+
+// The first thread to come here writes its line and ends the process; any other waits for that. The
+// line is made before, so that a thread whose stack ends while it makes one ends in the fault's halt
+// and not in the wait.
+pub fn halt_now(why: &[u8]) -> ! with Files, Process {
+    let line = [0u8; LINE];
+    let n = write_line(&mut line, why);
+    if At::of(HALTING).get().swap(1, SeqCst) != 0 { loop { pause() } };
+    let _ = Files.write(2, &line[..n]);
+    exit_now(FAILED)
+}

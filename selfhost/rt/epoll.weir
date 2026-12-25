@@ -1,0 +1,441 @@
+// A worker's ops on epoll, which says when a descriptor is worth another try: an op that finds
+// nothing waits on its descriptor's list for the next event.
+//
+// A descriptor is registered once, for everything, and an event comes only as something changes
+// (EPOLLET). So what the events told of it is kept, and an op whose event is known to be missing is
+// not tried at all.
+use std::buf::{Buf};
+use rt::futex::{Futex};
+use rt::keyed::{Keyed, Place};
+use rt::net::{Bells, ERR, FileOps, HUP, IN, OUT, Sockets, answered, at_once, attempt};
+use rt::op::{Answer, ECANCELED, EEXIST, EINTR, Flight, Landed, Request};
+use rt::sys::{halt};
+
+pub effect Epoll {
+    fn create() -> i64;
+    fn control(epoll: i32, how: i32, fd: i32, asks: &[u32; 4]) -> i64;
+    // Waits `ms` milliseconds, for ever below 0; how many events there are.
+    fn events(epoll: i32, to: &mut [u32; 256], ms: i32) -> i64;
+    // How many words an event is, which the processor says.
+    fn event_words() -> usize;
+}
+
+extern "C" fn c_create(flags: i32) -> i32 with {block} link "epoll_create1";
+
+extern "C" fn c_control(
+    epoll: i32,
+    how: i32,
+    fd: i32,
+    asks: &[u32; 4],
+) -> i32 with {block} link "epoll_ctl";
+
+extern "C" fn c_wait(
+    epoll: i32,
+    to: &mut [u32; 256],
+    most: i32,
+    ms: i32,
+) -> i32 with {block} link "epoll_wait";
+
+extern "C" fn c_event_words() -> usize link "rt_epoll_event_words" {
+    3
+}
+
+const CLOEXEC: i32 = 0o2000000;
+
+const MOST: i32 = 64;
+
+handler CEpoll: link shared for Epoll {
+    fn create() {
+        answered(i64::from(c_create(CLOEXEC)))
+    }
+    fn control(epoll, how, fd, asks) {
+        answered(i64::from(c_control(epoll, how, fd, asks)))
+    }
+    fn events(epoll, to, ms) {
+        answered(i64::from(c_wait(epoll, to, MOST, ms)))
+    }
+    fn event_words() {
+        c_event_words()
+    }
+}
+
+const ADD: i32 = 1;
+
+const MODIFY: i32 = 3;
+
+// The peer sends no more.
+const RDHUP: u32 = 0x2000;
+
+// Everything, as it changes.
+const ALL: u32 = IN | OUT | RDHUP | 1 << 31;
+
+// What the bell's events name in the place of a descriptor.
+const BELL: u32 = u32::MAX;
+
+// What is known of a descriptor.
+struct Watch: forget copy {
+    first: Option<Place> = None,
+    registered: Bool = false,
+    // What the events told and no try has found gone.
+    has: u32 = 0,
+    // How often its number had been closed when it was registered.
+    closes: u32 = 0,
+}
+
+// An op on the list of `fd`, until one of `events`.
+struct Wait: forget copy {
+    request: Request,
+    fd: i32,
+    events: u32,
+    next: Option<Place>,
+    back: Option<Place>,
+}
+
+struct Timer: forget copy {
+    due: i64,
+    // How many began before it: of two due at once the older ends first.
+    after: u64,
+    of: Place,
+}
+
+impl Timer {
+    fn before(self, t: Timer) -> Bool {
+        self.due < t.due || self.due == t.due && self.after < t.after
+    }
+}
+
+pub struct Poller {
+    epoll: i32,
+    bell: i32,
+    waits: Keyed<Wait>,
+    // By descriptor.
+    watches: Buf<Watch>,
+    // Where in `timers` each timer is.
+    alarms: Keyed<usize>,
+    // A heap, the next due first. Timers are not the kernel's: a program that waits because it has
+    // no descriptor left could make none.
+    timers: Buf<Timer>,
+    began: u64,
+    events: [u32; 256],
+    words: usize,
+}
+
+// An epoll that `bell` wakes, or an errno.
+pub fn open(bell: i32) -> Result<Poller, i32> with Alloc, Epoll, Sockets {
+    let r = create();
+    if r < 0 { return Err((0 -% r).wrap()) };
+    let epoll: i32 = r.wrap();
+    let words = event_words();
+    let e = control(epoll, ADD, bell, &asking(words, IN, BELL));
+    if e < 0 {
+        Sockets.close(epoll);
+        return Err((0 -% e).wrap())
+    };
+    Ok(Poller {
+        epoll,
+        bell,
+        waits: Keyed::new(),
+        watches: Buf::new(),
+        alarms: Keyed::new(),
+        timers: Buf::new(),
+        began: 0,
+        events: [0; 256],
+        words,
+    })
+}
+
+// C's `epoll_event`, whose number stands after the bits, at a multiple of 8 but on x86-64.
+fn asking(words: usize, bits: u32, of: u32) -> [u32; 4] {
+    if words == 3 { [bits, of, 0, 0] } else { [bits, 0, of, 0] }
+}
+
+fn index(fd: i32) -> usize {
+    usize::from(fd.wrap::<u32>())
+}
+
+impl Poller {
+    pub fn close(self) with Free, Sockets {
+        Sockets.close(self.epoll);
+    }
+
+    fn watched(&mut self, fd: i32) -> Option<&mut Watch> {
+        let all = self.watches.as_mut_slice();
+        let i = index(fd);
+        if i < all.len() { Some(&mut all[i]) } else { None }
+    }
+
+    #[inline(always)]
+    fn watch(&mut self, fd: i32) -> &mut Watch with Alloc {
+        if self.watches.len() <= index(fd) { self.widen(fd) };
+        self.watched(fd) ?? halt("a descriptor with no watch")
+    }
+
+    #[inline(never)]
+    fn widen(&mut self, fd: i32) with Alloc {
+        let n = if self.watches.len() == 0 { 64 } else { self.watches.len() };
+        while n <= index(fd) { n *%= 2 };
+        self.watches.resize(n, Watch {})
+    }
+
+    // Whether `fd` is known to have none of `events`. What hung up or failed answers every try, and
+    // a read past the peer's last byte does.
+    #[inline(always)]
+    fn lacks(&mut self, fd: i32, events: u32) -> Bool with Sockets {
+        let Some(w) = self.watched(fd) else { return false };
+        let any = events | HUP | ERR | (if events & IN != 0 { RDHUP } else { 0 });
+        w.registered && w.has & any == 0 && w.closes == closes(fd)
+    }
+
+    fn found_gone(&mut self, fd: i32, events: u32) {
+        if let Some(w) = self.watched(fd) { w.has &= !events }
+    }
+
+    // Has the kernel tell of `fd`, unless it does already: 0, or an errno below.
+    fn register(&mut self, fd: i32) -> i64 with Alloc, Epoll, Sockets {
+        let n = closes(fd);
+        let w = self.watch(fd);
+        if w.registered && w.closes == n { return 0 };
+        w.has = 0;
+        w.closes = n;
+        w.registered = false;
+        let e = asking(self.words, ALL, fd.wrap());
+        let r = control(self.epoll, ADD, fd, &e);
+        // Closed by what did not tell the device.
+        if r == 0 -% i64::from(EEXIST) { r = control(self.epoll, MODIFY, fd, &e) };
+        if r == 0 { self.watch(fd).registered = true };
+        r
+    }
+
+    // Leaves `f` on the list of `fd` until one of `events`.
+    fn wait(&mut self, f: Flight, fd: i32, events: u32, landed: &mut Landed) with
+        Alloc,
+        Epoll,
+        Sockets,
+    {
+        let next = self.watch(fd).first;
+        let (key, request) = f.lend();
+        let p = self.waits.insert(key, Wait { request, fd, events, next, back: None });
+        if let Some(n) = next { self.waits.at(n).back = Some(p) };
+        self.watch(fd).first = Some(p);
+        let e = self.register(fd);
+        if e < 0 { self.fail(p, Answer::of(e), landed) }
+    }
+
+    // Takes the op at `p` off its list, for its answer.
+    fn retire(&mut self, p: Place) -> Flight {
+        let key = self.waits.key(p);
+        let Wait { request, fd, next, back, .. } = self.waits.remove(p);
+        if let Some(n) = next { self.waits.at(n).back = back };
+        if let Some(b) = back {
+            self.waits.at(b).next = next
+        } else if let Some(w) = self.watched(fd) {
+            w.first = next
+        };
+        Flight::new(key, request)
+    }
+
+    // Ends the op at `p` by `a`, with the socket it had not handed over.
+    fn fail(&mut self, p: Place, a: Answer, landed: &mut Landed) with Alloc, Sockets {
+        let f = self.retire(p);
+        if let Some(fd) = f.request().owned() {
+            close(fd);
+        };
+        landed.end(f, a)
+    }
+
+    fn fail_all(&mut self, fd: i32, a: Answer, landed: &mut Landed) with Alloc, Sockets {
+        while let Some(p) = self.first(fd) { self.fail(p, a, landed) }
+    }
+
+    fn first(&mut self, fd: i32) -> Option<Place> {
+        self.watched(fd)?.first
+    }
+
+    pub fn submit(&mut self, f: Flight, landed: &mut Landed) with
+        Alloc {alloc: tail},
+        Epoll,
+        FileOps,
+        Futex,
+        Sockets,
+    {
+        let needs = match *f.request() {
+            Recv { fd, .. } | Accept(fd) => Some((fd, IN)),
+            Send { fd, .. } => Some((fd, OUT)),
+            Timer(ns) => return self.start(f, ns, landed),
+            Poll { .. } | Connect(_) => None,
+            Close { fd, .. } => {
+                // No event comes of a closed descriptor.
+                self.fail_all(fd, Answer::failed(ECANCELED), landed);
+                if let Some(w) = self.watched(fd) { w.registered = false };
+                let a = at_once(f.request());
+                return landed.end(f, a)
+            },
+            _ => {
+                let a = at_once(f.request());
+                return landed.end(f, a)
+            },
+        };
+        if let Some((fd, events)) = needs {
+            if self.lacks(fd, events) { return self.wait(f, fd, events, landed) }
+        };
+        match attempt(f.request_mut()) {
+            Ended(a) => {
+                self.learn(f.request(), a);
+                landed.end(f, a)
+            },
+            Waits { fd, events } => {
+                self.found_gone(fd, events);
+                self.wait(f, fd, events, landed)
+            },
+        }
+    }
+
+    // A read that filled less than its buffer left nothing: more is an event again.
+    fn learn(&mut self, r: &Request, a: Answer) {
+        if let Recv { fd, into } = *r {
+            if let Some(n) = a.value() {
+                if n.wrap::<usize>() < into.len { self.found_gone(fd, IN) }
+            }
+        }
+    }
+
+    pub fn cancel(&mut self, key: u64, landed: &mut Landed) with Alloc, Sockets {
+        let a = Answer::failed(ECANCELED);
+        if let Some(p) = self.waits.find(key) { return self.fail(p, a, landed) };
+        if let Some(p) = self.alarms.find(key) { landed.end(self.stop(p), a) }
+    }
+
+    // ── Timers ──
+
+    fn start(&mut self, f: Flight, ns: i64, landed: &mut Landed) with Alloc, Futex {
+        if ns <= 0 { return landed.end(f, Answer::of(0)) };
+        let (key, _) = f.lend();
+        let i = self.timers.len();
+        let t = Timer { due: now() +| ns, after: self.began, of: self.alarms.insert(key, i) };
+        self.began +%= 1;
+        self.timers.push(t);
+        self.settle(i, t)
+    }
+
+    // Takes the timer at `p` out of the heap, for its answer.
+    fn stop(&mut self, p: Place) -> Flight {
+        let key = self.alarms.key(p);
+        let i = self.alarms.remove(p);
+        if let Some(last) = self.timers.pop() { if i < self.timers.len() { self.settle(i, last) } };
+        Flight::new(key, Request::Timer(0))
+    }
+
+    // Puts `t` where place `i` of the heap is free, or where order has it from there.
+    fn settle(&mut self, i: usize, t: Timer) {
+        let all = self.timers.as_mut_slice();
+        let alarms = &mut self.alarms;
+        while 0 < i < all.len() {
+            let up = (i - 1) / 2;
+            let u = all[up];
+            if !t.before(u) { break };
+            all[i] = u;
+            *alarms.at(u.of) = i;
+            i = up
+        }
+        loop {
+            let c = 2 *% i +% 1;
+            if c >= all.len() || i >= all.len() { break };
+            let d = all[c];
+            let beside = c +% 1;
+            if beside < all.len() {
+                let e = all[beside];
+                if e.before(d) {
+                    d = e;
+                    c = beside
+                }
+            };
+            if !d.before(t) { break };
+            all[i] = d;
+            *alarms.at(d.of) = i;
+            i = c
+        };
+        if i < all.len() { all[i] = t };
+        *alarms.at(t.of) = i
+    }
+
+    fn fire(&mut self, landed: &mut Landed) with Alloc, Futex {
+        if self.timers.len() == 0 { return };
+        let now = now();
+        while let Some(&t) = self.timers.as_slice().get(0) {
+            if now < t.due { return };
+            landed.end(self.stop(t.of), Answer::of(0))
+        }
+    }
+
+    // How long a wait until `until` may be, in milliseconds: until the next timer, for ever as -1.
+    // Rounded up, so that a timer is never early.
+    fn patience(&self, until: i64) -> i32 with Futex {
+        if until == 0 { return 0 };
+        let due = self.timers.as_slice().get(0).map(|t| t.due) ?? i64::MAX;
+        let until = if due < until { due } else { until };
+        if until == i64::MAX { return -1 };
+        let ns = until -| now();
+        if ns <= 0 { return 0 };
+        let ms = (ns -% 1) / 1_000_000 +% 1;
+        if ms < i64::from(i32::MAX) { ms.wrap() } else { i32::MAX }
+    }
+
+    // ── Events ──
+
+    // Takes the events there are, waiting for one until `until`; whether the bell was one.
+    pub fn turn(&mut self, until: i64, landed: &mut Landed) -> Bool with
+        Alloc,
+        Bells,
+        Epoll,
+        FileOps,
+        Futex,
+        Sockets,
+    {
+        let n = events(self.epoll, &mut self.events, self.patience(until));
+        if n < 0 && n != 0 -% i64::from(EINTR) { halt("epoll_wait failed") };
+        let woke = false;
+        let i = 0;
+        for _ in 0..n {
+            let bits = self.events.as_slice().get(i).copied() ?? 0;
+            i +%= self.words;
+            let of = self.events.as_slice().get(i -% 2).copied() ?? 0;
+            if of == BELL {
+                quiet(self.bell);
+                woke = true
+            } else {
+                self.told(of.wrap(), bits, landed)
+            }
+        }
+        self.fire(landed);
+        woke
+    }
+
+    // Tries again what waits on `fd` for one of `bits`. With nothing waiting nothing is done to the
+    // descriptor, which may be another worker's by now, to close at any time.
+    fn told(&mut self, fd: i32, bits: u32, landed: &mut Landed) with
+        Alloc,
+        Epoll,
+        FileOps,
+        Sockets,
+    {
+        let Some(w) = self.watched(fd) else { return };
+        w.has |= bits;
+        let link = w.first;
+        while let Some(p) = link {
+            let Wait { request, events, next, .. } = *self.waits.at(p);
+            link = next;
+            if bits & (events | ERR | HUP) == 0 { continue };
+            match attempt(&mut request) {
+                Ended(a) => {
+                    self.learn(&request, a);
+                    let f = self.retire(p);
+                    landed.end(f, a)
+                },
+                Waits { events, .. } => self.found_gone(fd, events),
+            }
+        };
+        if self.first(fd).is_none() { return };
+        let e = self.register(fd);
+        if e < 0 { self.fail_all(fd, Answer::of(e), landed) }
+    }
+}

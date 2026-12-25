@@ -1,0 +1,400 @@
+// The four functions a compiler calls for what the program copies, fills and compares, under C's names.
+// Compiled with no knowledge of them (native/library.weir), or each loop would become a call of itself.
+//
+// Each works in vectors of 16 bytes, which every x86-64 has, and in long ranges of 32 where the CPU
+// has AVX2. The last vector of a range is taken from its end, over the one before it, so that no loop
+// over what is left is needed.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, next_u64};
+use std::simd::{};
+use std::test::{assert, assert_eq};
+use rt::pile::{address};
+use rt::sys::{bytes, bytes_mut};
+
+// Each view is as long as was asked, which its test says to the checker; none is left compiled.
+
+fn get(at: usize) -> Simd<u8, 16> {
+    let b = bytes(at, 16);
+    if 16 <= b.len() { Simd::load(b, 0) } else { Simd::splat(0) }
+}
+
+fn put(at: usize, v: Simd<u8, 16>) {
+    let b = bytes_mut(at, 16);
+    if 16 <= b.len() { Simd::store(b, 0, v) }
+}
+
+fn get32(at: usize) -> Simd<u8, 32> with Avx2 {
+    let b = bytes(at, 32);
+    if 32 <= b.len() { Simd::load(b, 0) } else { Simd::splat(0) }
+}
+
+fn put32(at: usize, v: Simd<u8, 32>) with Avx2 {
+    let b = bytes_mut(at, 32);
+    if 32 <= b.len() { Simd::store(b, 0, v) }
+}
+
+// From how many bytes on the wide vectors are worth their choice.
+const LONG: usize = 256;
+
+fn get8(at: usize) -> u64 {
+    let b = bytes(at, 8);
+    if 8 <= b.len() { load_le(b, 0) } else { 0 }
+}
+
+fn put8(at: usize, v: u64) {
+    let b = bytes_mut(at, 8);
+    if 8 <= b.len() { store_le(b, 0, v) }
+}
+
+fn get4(at: usize) -> u32 {
+    let b = bytes(at, 4);
+    if 4 <= b.len() { load_le(b, 0) } else { 0 }
+}
+
+fn put4(at: usize, v: u32) {
+    let b = bytes_mut(at, 4);
+    if 4 <= b.len() { store_le(b, 0, v) }
+}
+
+fn get1(at: usize) -> u8 {
+    bytes(at, 1).first().map(|b| *b) ?? 0
+}
+
+fn put1(at: usize, v: u8) {
+    if let Some(b) = bytes_mut(at, 1).first_mut() { *b = v }
+}
+
+// Up to 32 bytes: all of them are read before any is written, so the ranges may overlap.
+#[inline]
+fn copy_short(to: usize, from: usize, n: usize) {
+    let end = from +% n;
+    let to_end = to +% n;
+    if 16 <= n {
+        let a = get(from);
+        let b = get(end -% 16);
+        put(to, a);
+        put(to_end -% 16, b)
+    } else if 8 <= n {
+        let a = get8(from);
+        let b = get8(end -% 8);
+        put8(to, a);
+        put8(to_end -% 8, b)
+    } else if 4 <= n {
+        let a = get4(from);
+        let b = get4(end -% 4);
+        put4(to, a);
+        put4(to_end -% 4, b)
+    } else if n != 0 {
+        let a = get1(from);
+        let b = get1(from +% n / 2);
+        let c = get1(end -% 1);
+        put1(to, a);
+        put1(to +% n / 2, b);
+        put1(to_end -% 1, c)
+    }
+}
+
+// From the start on, for ranges apart or a `to` below `from`.
+fn copy_up_wide(to: usize, from: usize, n: usize) with Avx2 {
+    let end = from +% n;
+    let (w, x) = (get32(end -% 128), get32(end -% 96));
+    let (y, z) = (get32(end -% 64), get32(end -% 32));
+    let i = 0usize;
+    while i +% 128 < n {
+        let a = get32(from +% i);
+        let b = get32(from +% i +% 32);
+        let c = get32(from +% i +% 64);
+        let d = get32(from +% i +% 96);
+        put32(to +% i, a);
+        put32(to +% i +% 32, b);
+        put32(to +% i +% 64, c);
+        put32(to +% i +% 96, d);
+        i +%= 128
+    };
+    let end = to +% n;
+    put32(end -% 128, w);
+    put32(end -% 96, x);
+    put32(end -% 64, y);
+    put32(end -% 32, z)
+}
+
+fn copy_up(to: usize, from: usize, n: usize) with Cpu {
+    if LONG <= n && Cpu.avx2() {
+        with HasAvx2;
+        return copy_up_wide(to, from, n)
+    };
+    let a = get(from +% n -% 32);
+    let b = get(from +% n -% 16);
+    let i = 0usize;
+    while i +% 64 < n {
+        let c = get(from +% i);
+        let d = get(from +% i +% 16);
+        let e = get(from +% i +% 32);
+        let f = get(from +% i +% 48);
+        put(to +% i, c);
+        put(to +% i +% 16, d);
+        put(to +% i +% 32, e);
+        put(to +% i +% 48, f);
+        i +%= 64
+    };
+    // At most 64 are left, the last 32 of them from the end.
+    if i +% 32 < n {
+        let c = get(from +% i);
+        let d = get(from +% i +% 16);
+        put(to +% i, c);
+        put(to +% i +% 16, d)
+    };
+    put(to +% n -% 32, a);
+    put(to +% n -% 16, b)
+}
+
+fn copy_down(to: usize, from: usize, n: usize) {
+    let a = get(from);
+    let b = get(from +% 16);
+    let i = n;
+    while 32 < i {
+        i -%= 32;
+        let c = get(from +% i);
+        let d = get(from +% i +% 16);
+        put(to +% i +% 16, d);
+        put(to +% i, c)
+    };
+    put(to, a);
+    put(to +% 16, b)
+}
+
+export "C" fn memcpy(to: usize, from: usize, n: usize) -> usize with Cpu {
+    if n <= 32 { copy_short(to, from, n) } else { copy_up(to, from, n) };
+    to
+}
+
+export "C" fn memmove(to: usize, from: usize, n: usize) -> usize with Cpu {
+    if n <= 32 {
+        copy_short(to, from, n)
+    } else if n <= to -% from {
+        // `to` below `from` too, where the difference wraps.
+        copy_up(to, from, n)
+    } else {
+        copy_down(to, from, n)
+    };
+    to
+}
+
+fn fill_wide(to: usize, b: u8, n: usize) with Avx2 {
+    let v = Simd::<u8, 32>::splat(b);
+    let i = 0usize;
+    while i +% 128 < n {
+        put32(to +% i, v);
+        put32(to +% i +% 32, v);
+        put32(to +% i +% 64, v);
+        put32(to +% i +% 96, v);
+        i +%= 128
+    };
+    let end = to +% n;
+    put32(end -% 128, v);
+    put32(end -% 96, v);
+    put32(end -% 64, v);
+    put32(end -% 32, v)
+}
+
+export "C" fn memset(to: usize, b: i32, n: usize) -> usize with Cpu {
+    let end = to +% n;
+    let b: u8 = b.wrap();
+    if n < 16 {
+        let v = b.wrap::<u64>() *% 0x0101_0101_0101_0101;
+        if 8 <= n {
+            put8(to, v);
+            put8(end -% 8, v)
+        } else if 4 <= n {
+            put4(to, v.wrap());
+            put4(end -% 4, v.wrap())
+        } else if n != 0 {
+            put1(to, b);
+            put1(to +% n / 2, b);
+            put1(end -% 1, b)
+        };
+        return to
+    };
+    if LONG <= n && Cpu.avx2() {
+        with HasAvx2;
+        fill_wide(to, b, n);
+        return to
+    };
+    let v = Simd::<u8, 16>::splat(b);
+    let at = to;
+    while at +% 32 < end {
+        put(at, v);
+        put(at +% 16, v);
+        at +%= 32
+    };
+    if 32 < n { put(end -% 32, v) } else { put(to, v) };
+    put(end -% 16, v);
+    to
+}
+
+// The order of the first byte that differs of the 8 at each.
+fn order8(a: u64, b: u64) -> i32 {
+    if a == b { 0 } else if a.swap_bytes() < b.swap_bytes() { -1 } else { 1 }
+}
+
+// How many bytes from the start are the same, as far as whole steps of 128 tell.
+fn same_wide(a: usize, b: usize, n: usize) -> usize with Avx2 {
+    let i = 0usize;
+    while i +% 128 <= n {
+        let w = get32(a +% i) ^ get32(b +% i);
+        let x = get32(a +% i +% 32) ^ get32(b +% i +% 32);
+        let y = get32(a +% i +% 64) ^ get32(b +% i +% 64);
+        let z = get32(a +% i +% 96) ^ get32(b +% i +% 96);
+        if !(w | x | y | z).simd_eq(Simd::splat(0)).all() { break };
+        i +%= 128
+    };
+    i
+}
+
+// Two words of 4 bytes, the first at `at` and the last of the `n`, as one of 8 in that order.
+fn ends4(at: usize, n: usize) -> u64 {
+    u64::from(get4(at)) | u64::from(get4(at +% n -% 4)) << 32
+}
+
+export "C" fn memcmp(a: usize, b: usize, n: usize) -> i32 with Cpu {
+    let i = 0usize;
+    if 4 <= n < 8 { return order8(ends4(a, n), ends4(b, n)) };
+    if LONG <= n && Cpu.avx2() {
+        with HasAvx2;
+        i = same_wide(a, b, n)
+    };
+    // Four at a time while they are the same.
+    while i +% 64 <= n {
+        let c = get(a +% i) ^ get(b +% i);
+        let d = get(a +% i +% 16) ^ get(b +% i +% 16);
+        let e = get(a +% i +% 32) ^ get(b +% i +% 32);
+        let f = get(a +% i +% 48) ^ get(b +% i +% 48);
+        if !(c | d | e | f).simd_eq(Simd::splat(0)).all() { break };
+        i +%= 64
+    };
+    while i +% 16 <= n {
+        let same: u64 = get(a +% i).simd_eq(get(b +% i)).to_bits();
+        if same != 0xFFFF {
+            let j = i +% (!same).trailing_zeros().wrap::<usize>();
+            return i32::from(get1(a +% j)) -% i32::from(get1(b +% j))
+        };
+        i +%= 16
+    };
+    while i +% 8 <= n {
+        let r = order8(get8(a +% i), get8(b +% i));
+        if r != 0 { return r };
+        i +%= 8
+    };
+    if i == n { return 0 };
+    // The last 8, over those that were the same.
+    if 8 <= n { return order8(get8(a +% n -% 8), get8(b +% n -% 8)) };
+    while i < n {
+        let r = i32::from(get1(a +% i)) -% i32::from(get1(b +% i));
+        if r != 0 { return r };
+        i +%= 1
+    };
+    0
+}
+
+// `memcmp` for one who asks only whether they differ.
+export "C" fn bcmp(a: usize, b: usize, n: usize) -> i32 with Cpu {
+    memcmp(a, b, n)
+}
+
+// ── Tests ──
+//
+// `rt::mem` against a loop over bytes, at every length and place that takes another way through it,
+// what lies beside the range watched.
+
+const ROOM: usize = 1024;
+
+fn block() -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.resize(ROOM, 0);
+    b
+}
+
+// Lengths about each step the code takes, and any other.
+fn length() -> usize with Random {
+    let n = match below(4) {
+        0 => below(40),
+        1 => (1 << below(10)) +% below(3) -% 1,
+        2 => 256 +% below(300),
+        _ => below(700),
+    };
+    if n < 700 { n.wrap::<usize>() } else { 0 }
+}
+
+fn drawn(at: usize) with Random {
+    for b in bytes_mut(at, ROOM) { *b = next_u64().wrap::<u8>() }
+}
+
+// What `ROOM` bytes hold.
+fn kept(at: usize) -> Buf<u8> with Alloc {
+    bytes(at, ROOM).to_buf()
+}
+
+#[test]
+fn what_is_copied_is_what_was_there() with Alloc, Cpu, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    let (one, other) = (block(), block());
+    let (a, b) = (address(&one), address(&other));
+    for _ in 0..1000 {
+        let n = length();
+        let (from, to) = (below(300).wrap::<usize>(), below(300).wrap::<usize>());
+        drawn(a);
+        drawn(b);
+        let (was, want) = (kept(a), kept(b));
+        for k in 0..n { want[to + k] = was[from + k] };
+        assert_eq(memcpy(b + to, a + from, n), b + to);
+        assert(kept(b) == want, "a copy is all it writes");
+        // Within one block: a copy over what it reads, up and down.
+        let want = kept(a);
+        for k in 0..n { want[to + k] = was[from + k] };
+        assert_eq(memmove(a + to, a + from, n), a + to);
+        assert(kept(a) == want, "a move reads before it writes")
+    }
+}
+
+#[test]
+fn a_fill_is_of_its_range_alone() with Alloc, Cpu, Panic {
+    with XoshiroRandom(Xoshiro::seed(2));
+    let one = block();
+    let a = address(&one);
+    for _ in 0..1000 {
+        let (n, to) = (length(), below(300).wrap::<usize>());
+        let b = next_u64().wrap::<i32>();
+        drawn(a);
+        let want = kept(a);
+        for k in 0..n { want[to + k] = b.wrap::<u8>() };
+        assert_eq(memset(a + to, b, n), a + to);
+        assert(kept(a) == want, "a fill is all it writes")
+    }
+}
+
+#[test]
+fn an_order_is_that_of_the_first_byte_that_differs() with Alloc, Cpu, Panic {
+    with XoshiroRandom(Xoshiro::seed(3));
+    let (one, other) = (block(), block());
+    let (a, b) = (address(&one), address(&other));
+    for _ in 0..2000 {
+        let (n, x, y) = (length(), below(64).wrap::<usize>(), below(64).wrap::<usize>());
+        drawn(a);
+        drawn(b);
+        memcpy(b + y, a + x, n);
+        // Two that differ, so that the first of them is the one that says.
+        for _ in 0..below(3) {
+            if 0 < n {
+                let k = y + (next_u64() % u64::from(n)).wrap::<usize>();
+                let to = bytes_mut(b, ROOM);
+                to[k] = to[k] ^ (1u8 << below(8).wrap::<u8>())
+            }
+        }
+        let (p, q) = (kept(a), kept(b));
+        let want = 0;
+        for k in 0..n { if want == 0 { want = i64::from(p[x + k]) - i64::from(q[y + k]) } }
+        let got = i64::from(memcmp(a + x, b + y, n));
+        assert_eq(got.signum(), want.signum());
+        assert_eq(i64::from(memcmp(b + y, a + x, n)).signum(), -want.signum())
+    }
+}

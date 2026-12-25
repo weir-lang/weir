@@ -1,0 +1,134 @@
+// The directories a program is handed as it starts (docs/core.md R-Path, clauses 3 and 9): those
+// `--dir` names, and the directory part of each path its arguments name.
+use std::buf::{Buf};
+use std::bytes::{};
+use std::iter::{Iterator};
+use std::raw::{ptr_addr};
+use rt::paths::{CLOEXEC, EXIST, Errno, Files, HERE, NOENT, Name, directory};
+use rt::sys::{At, bytes};
+
+// A directory by its name, open for the run.
+struct Preopen {
+    name: Buf<u8>,
+    fd: i32,
+}
+
+// Written before the first op, read only after.
+struct Handed {
+    // C's `argv`.
+    args: usize,
+    preopens: Buf<Preopen>,
+}
+
+static HANDED: Handed;
+
+fn handed() -> &mut Handed {
+    let h: At<Handed> = At(ptr_addr(HANDED));
+    h.get()
+}
+
+// The directories handed by name, each open.
+pub fn directories() -> Directories {
+    Directories { of: handed().preopens.as_slice(), next: 0 }
+}
+
+pub struct Directories {
+    of: &[Preopen],
+    next: usize,
+}
+
+impl Iterator for Directories {
+    type Item = i32;
+
+    fn next(&mut self) -> Option<i32> {
+        let p = self.of.get(self.next)?;
+        self.next +%= 1;
+        Some(p.fd)
+    }
+}
+
+// Opens `path` as a directory, by its own name and from anywhere.
+pub fn open(path: &[u8], flags: i32) -> Result<i32, Errno> with Alloc, Files {
+    let b: Buf<u8> = Buf::from_slice(path);
+    b.push(0);
+    openat(HERE, Name::of(&b), flags | directory() | CLOEXEC, 0)
+}
+
+export "C" fn weir_dev_preopen(name: &[u8], path: usize) -> i32 with Alloc, Files {
+    let h = handed();
+    if h.preopens.iter().any(|p| p.name.as_slice() == name) { return EXIST.0 };
+    match openat(HERE, Name::at(path), directory() | CLOEXEC, 0) {
+        Ok(fd) => {
+            h.preopens.push(Preopen { name: Buf::from_slice(name), fd });
+            0
+        },
+        Err(e) => e.0,
+    }
+}
+
+export "C" fn weir_dev_args(args: usize) {
+    handed().args = args
+}
+
+// The text C keeps at `at`, to its NUL.
+pub fn text(at: usize) -> &[u8] {
+    let n = 0;
+    let p: At<u8> = At(at);
+    while *p.nth(n).get() != 0 { n +%= 1 };
+    bytes(at, n)
+}
+
+// The directory part of `p`: what is before its last component, or the whole where that is `.`,
+// `..` or slashes alone; empty for a bare name. `std::fs::named` splits alike.
+fn directory_part(p: &[u8]) -> &[u8] {
+    let end = p.len();
+    while 1 < end <= p.len() && p[end - 1] == b'/' { end -= 1 };
+    let at = end;
+    while 0 < at <= p.len() && p[at - 1] != b'/' { at -= 1 };
+    if at <= end <= p.len() && p[at..end] is b"" | b"." | b".." { return &p[..end] };
+    while 1 < at <= p.len() && p[at - 1] == b'/' { at -= 1 };
+    if at <= p.len() { &p[..at] } else { b"" }
+}
+
+// The directory part of each path the arguments name (R-Path clause 9): an argument, and what
+// follows its first `=`. A bare name has none.
+pub struct Named {
+    arg: At<usize>,
+    // Whether what follows the `=` is next.
+    value: Bool,
+}
+
+pub fn named() -> Named {
+    Named { arg: At(handed().args), value: false }
+}
+
+impl Iterator for Named {
+    type Item = &[u8];
+
+    fn next(&mut self) -> Option<&[u8]> {
+        loop {
+            if self.arg.is_none() || *self.arg.get() == 0 { return None };
+            let arg = text(*self.arg.get());
+            let path = if self.value {
+                self.arg = self.arg.nth(1);
+                if let Some((_, v)) = arg.split_once(b'=') { Some(v) } else { None }
+            } else {
+                Some(arg)
+            };
+            self.value = !self.value;
+            if let Some(p) = path {
+                let d = directory_part(p);
+                if !d.is_empty() { return Some(d) }
+            }
+        }
+    }
+}
+
+// The directory handed under `name`, opened anew, since a listing moves the descriptor's place.
+pub fn preopen(name: &[u8]) -> Result<i32, Errno> with Alloc, Files {
+    if let Some(p) = handed().preopens.iter().find(|p| p.name.as_slice() == name) {
+        return openat(p.fd, Name::of(b".\0"), directory() | CLOEXEC, 0)
+    };
+    for d in named() { if d == name { return open(name, 0) } };
+    Err(NOENT)
+}

@@ -1,0 +1,311 @@
+// The program's standard streams.
+//
+// Standard output is gathered here and written when it fills, at a line's end where a terminal reads
+// it, and before any thread waits for something: what a program printed is seen before it sleeps.
+// Standard error is written at once, after what standard output holds.
+//
+// A write that fails is kept, by its errno, until a `try_write` answers it, and what is written to
+// that stream meanwhile is lost. One nobody asked about fails a run that would have ended well.
+use std::raw::{ptr_addr};
+use rt::errno::{message};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::flags::{is_real, reports};
+use rt::halt::{halt_now};
+use rt::sys::{At, Runtime};
+use rt::unix::{DEFAULT, EINTR, EPIPE, Files, IGNORED, Process, SIGPIPE, Signals, answer, exit_now};
+use rt::unix::{place, send};
+use std::scan::{find};
+use std::string::{fit};
+
+const ROOM: usize = 8192;
+
+enum Reader: forget copy {
+    Unasked,
+    Terminal,
+    Other,
+}
+
+// All but `len` under the runtime's lock.
+struct Streams: forget {
+    // How many bytes standard output holds. Read without the lock by a thread about to wait, which
+    // sees what it printed itself.
+    len: Atomic<usize>,
+    // The kept failure of each stream, 0 for none.
+    out_failed: i32,
+    err_failed: i32,
+    // Whether the program's last byte of standard output leaves a line open.
+    open: Bool,
+    // Whether the process started with SIGPIPE ignored: a pipe nobody reads is then a failure as any.
+    ignores_pipe: Bool,
+    // Whether what is gathered is the last line of a run, for standard error.
+    last_line: Bool,
+    reader: Reader,
+    held: [u8; ROOM],
+}
+
+static STREAMS: Streams;
+
+fn streams() -> &mut Streams {
+    At::of(STREAMS).get()
+}
+
+impl Streams {
+    fn is_fatal(&self, e: i32) -> Bool {
+        e == EPIPE && !self.ignores_pipe
+    }
+
+    // Writes what is held. What fails to go is dropped, so that it does not follow what comes later.
+    fn flush(&mut self) with Files {
+        let n = self.len.load(Relaxed);
+        if n == 0 || ROOM < n { return };
+        self.len.store(0, Relaxed);
+        let e = send(if self.last_line { 2 } else { 1 }, &self.held[..n]);
+        self.fails(e)
+    }
+
+    fn fails(&mut self, e: i32) {
+        if self.out_failed == 0 { self.out_failed = e }
+    }
+
+    fn put(&mut self, b: &[u8]) with Files {
+        let n = self.len.load(Relaxed);
+        if ROOM < n +% b.len() {
+            self.flush();
+            n = 0;
+            if ROOM <= b.len() {
+                let e = send(1, b);
+                return self.fails(e)
+            }
+        };
+        if ROOM < n { return };
+        place(b, &mut self.held[n..]);
+        self.len.store(n +% b.len(), Relaxed);
+        if self.reads_lines() && find(b, 0, b'\n') < b.len() { self.flush() }
+    }
+
+    fn reads_lines(&mut self) -> Bool with Files {
+        if self.reader is Unasked {
+            self.reader = if is_terminal(1) { Reader::Terminal } else { Other }
+        };
+        self.reader is Reader::Terminal
+    }
+}
+
+// Ends the process as C's programs end whose reader has gone. It takes no lock, which another
+// thread may hold for good.
+fn end_by_pipe() -> ! with Process, Signals {
+    let _ = action(SIGPIPE, DEFAULT, 0);
+    unblock(SIGPIPE);
+    raise(SIGPIPE);
+    exit_now(128 + SIGPIPE)
+}
+
+// Has a write to a pipe or socket nobody reads answer an error, whichever part makes it.
+pub fn ignore_pipes() with Signals {
+    streams().ignores_pipe = action(SIGPIPE, IGNORED, 0) == IGNORED
+}
+
+// Under the runtime's lock: writes what standard output holds.
+pub export "C" fn weir_rt_out_flush() with Files {
+    streams().flush()
+}
+
+// The same of a thread without the lock, before it waits.
+export "C" fn weir_rt_out_flush_waiting() with Files, Runtime {
+    if streams().len.load(Relaxed) == 0 { return };
+    enter();
+    streams().flush();
+    leave()
+}
+
+export "C" fn weir_rt_stdout(b: &[u8]) with Files, Process, Runtime, Signals {
+    enter();
+    let s = streams();
+    if s.is_fatal(s.out_failed) { end_by_pipe() };
+    if let [.., last] = b { s.open = *last != b'\n' };
+    if s.out_failed == 0 {
+        s.put(b);
+        if s.is_fatal(s.out_failed) { end_by_pipe() }
+    };
+    leave()
+}
+
+// Under the runtime's lock: `b` to standard error.
+export "C" fn weir_rt_stream_err(b: &[u8]) with Files, Process, Signals {
+    let s = streams();
+    s.flush();
+    if s.is_fatal(s.err_failed) { end_by_pipe() };
+    if s.err_failed != 0 { return };
+    s.err_failed = send(2, b);
+    if s.is_fatal(s.err_failed) { end_by_pipe() }
+}
+
+// Under the runtime's lock: `b` of the run's report to standard output, whatever failed before.
+export "C" fn weir_rt_stream_out(b: &[u8]) with Files {
+    streams().put(b)
+}
+
+// Where the report's text goes: after what the program wrote.
+pub handler Report for Stdout with Files {
+    fn write(s) {
+        streams().put(s.as_bytes())
+    }
+    fn write_bytes(b) {
+        streams().put(b)
+    }
+    fn try_write(b) {
+        streams().put(b);
+        Ok(())
+    }
+}
+
+// Where the runtime says what is wrong before the program starts.
+pub handler ToError for Stderr with Files {
+    fn write(s) {
+        let _ = send(2, s.as_bytes());
+    }
+    fn write_bytes(b) {
+        let _ = send(2, b);
+    }
+    fn try_write(b) {
+        let _ = send(2, b);
+        Ok(())
+    }
+}
+
+// Starts the report's part: ends the line the program left open.
+pub fn end_line() with Files {
+    if streams().open { streams().put(b"\n") }
+}
+
+// From here to the run's end, with the lock kept: the text goes to standard error, in one write
+// where it fits.
+pub fn turn_to_error() with Files {
+    let s = streams();
+    s.flush();
+    s.last_line = true
+}
+
+extern "C" fn c_stderr_event(b: &[u8]) with {block} link "weir_rt_stderr_bytes";
+
+// The trace's part.
+effect Event {
+    fn stderr_event(b: &[u8]);
+}
+
+handler Traced: link shared for Event {
+    fn stderr_event(b) {
+        c_stderr_event(b)
+    }
+}
+
+// `b` to a stream, all of it before this returns, and the first failure since the last such call.
+// It never ends the process.
+export "C" fn weir_rt_stream_try(b: &[u8], err: i8, to: usize) with Event, Files, Runtime {
+    if err != 0 && reports() {
+        if 0 < b.len() { stderr_event(b) };
+        return answer(to, Ok(0))
+    };
+    enter();
+    let s = streams();
+    let failed = if err != 0 {
+        s.flush();
+        if s.err_failed == 0 { s.err_failed = send(2, b) };
+        replace(&mut s.err_failed, 0)
+    } else {
+        if let [.., last] = b { s.open = *last != b'\n' };
+        if s.out_failed == 0 { s.put(b) };
+        s.flush();
+        replace(&mut s.out_failed, 0)
+    };
+    answer(to, if failed == 0 { Ok(0) } else { Err(failed) });
+    leave()
+}
+
+// At the end of a run, under the lock, whose status is `status`: a failure nobody asked about ends
+// one that went well as a halt does.
+pub fn end_streams(status: i32) with Files, Process, Signals {
+    let s = streams();
+    s.flush();
+    let (stream, e) = if s.out_failed != 0 {
+        ("standard output", s.out_failed)
+    } else {
+        ("standard error", s.err_failed)
+    };
+    if status != 0 || e == 0 { return };
+    if s.is_fatal(e) { end_by_pipe() };
+    let why = [0u8; 128];
+    let n = fit(f"{stream}: {message(e)}", &mut why);
+    halt_now(if n <= 128 { &why[..n] } else { stream.as_bytes() })
+}
+
+// ── Standard input ──
+
+const READ: usize = 65536;
+
+struct Input: forget {
+    held: Atomic<u32>,
+    // What was read and not yet handed on.
+    at: usize,
+    end: usize,
+    bytes: [u8; READ],
+}
+
+static INPUT: Input;
+
+// Reads into `b`: what is held, or what one read brings; where `line`, up to a line's end, reading
+// on until one comes. An error after some bytes answers the bytes. The simulated world's input is at
+// its end.
+//
+// Its lock is its own: a thread that waits for input holds no other up.
+export "C" fn weir_rt_stdin_read(b: &mut [u8], line: i8, to: usize) with Files, Futex, Runtime {
+    if !is_real() { return answer(to, Ok(0)) };
+    weir_rt_out_flush_waiting();
+    let at = ptr_addr(INPUT);
+    let i: At<Input> = At(at);
+    // The lock is its first word.
+    let l = Word::new(at);
+    lock(l);
+    let r = read_in(i.get(), b, line != 0);
+    unlock(l);
+    answer(to, r)
+}
+
+fn read_in(i: &mut Input, b: &mut [u8], line: Bool) -> Result<usize, i32> with Files {
+    let n = 0;
+    while n < b.len() {
+        if i.at == i.end {
+            match Files.read(0, &mut i.bytes) {
+                Ok(0) => break,
+                Ok(k) => {
+                    i.at = 0;
+                    i.end = k
+                },
+                Err(EINTR) => continue,
+                Err(e) => if n == 0 { return Err(e) } else { break },
+            }
+        };
+        let (at, end) = (i.at, i.end);
+        if end < at || READ < end { break };
+        let to = &mut b[n..];
+        let some = &i.bytes[at..end];
+        if to.len() < some.len() { some = &some[..to.len()] };
+        let done = !line;
+        if line {
+            let e = find(some, 0, b'\n');
+            if e < some.len() {
+                some = &some[..e + 1];
+                done = true
+            }
+        };
+        place(some, to);
+        i.at = at +% some.len();
+        n +%= some.len();
+        if done { break }
+    }
+    Ok(n)
+}
+
+export "C" fn weir_rt_is_terminal(fd: i8) -> Bool with Files {
+    is_real() && !reports() && is_terminal(i32::from(fd))
+}

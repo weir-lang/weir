@@ -1,0 +1,236 @@
+// What the runtime asks of a Unix kernel by way of C's library: descriptors, signals and the
+// process's end. An op that fails answers its errno and leaves C's own as it was, so a flush in the
+// middle of another part's work changes nothing that part reads.
+use rt::sys::{At, bytes};
+
+pub effect Files {
+    // `path` is the first byte of a text a NUL ends.
+    fn open(path: &u8, flags: i32) -> Result<i32, i32>;
+    // How many bytes came; 0 is the end.
+    fn read(fd: i32, to: &mut [u8]) -> Result<usize, i32>;
+    // How many bytes went.
+    fn write(fd: i32, b: &[u8]) -> Result<usize, i32>;
+    fn close(fd: i32);
+    fn is_terminal(fd: i32) -> Bool;
+}
+
+extern "C" fn c_errno() -> usize with {block} link "__errno_location";
+
+extern "C" fn c_open(path: &u8, flags: i32, mode: u32) -> i32 with {block} link "open";
+
+extern "C" fn c_read(fd: i32, to: &mut [u8]) -> isize with {block} link "read";
+
+extern "C" fn c_write(fd: i32, b: &[u8]) -> isize with {block} link "write";
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+extern "C" fn c_isatty(fd: i32) -> i32 with {block} link "isatty";
+
+handler CFiles: link shared for Files {
+    fn open(path, flags) {
+        let e = Errno::now(c_errno());
+        e.count(i64::from(c_open(path, flags, 0o666))).map(|fd| fd.wrap::<i32>())
+    }
+    fn read(fd, to) {
+        let e = Errno::now(c_errno());
+        e.count(c_read(fd, to).wrap::<i64>())
+    }
+    fn write(fd, b) {
+        let e = Errno::now(c_errno());
+        e.count(c_write(fd, b).wrap::<i64>())
+    }
+    fn close(fd) {
+        let e = Errno::now(c_errno());
+        let _ = e.count(i64::from(c_close(fd)));
+    }
+    fn is_terminal(fd) {
+        let e = Errno::now(c_errno());
+        e.count(i64::from(c_isatty(fd))) == Ok(1)
+    }
+}
+
+// The thread's errno, and what it was before a call.
+struct Errno: copy {
+    at: At<i32>,
+    was: i32,
+}
+
+impl Errno {
+    fn now(at: usize) -> Errno {
+        let at: At<i32> = At(at);
+        Errno { at, was: *at.get() }
+    }
+
+    // What the call that answered `r` did.
+    fn count(self, r: i64) -> Result<usize, i32> {
+        let e = self.at.get();
+        let why = *e;
+        *e = self.was;
+        if r < 0 { Err(why) } else { Ok(r.wrap::<usize>()) }
+    }
+}
+
+pub const ENOENT: i32 = 2;
+
+pub const EINTR: i32 = 4;
+
+pub const EIO: i32 = 5;
+
+pub const EINVAL: i32 = 22;
+
+pub const EPIPE: i32 = 32;
+
+pub const O_CLOEXEC: i32 = 0x80000;
+
+// For writing: made where it is not, emptied where it is.
+pub const O_REPLACE: i32 = 0x241;
+
+// Writes all of `b`: 0, or the errno that stopped it.
+pub fn send(fd: i32, b: &[u8]) -> i32 with Files {
+    while 0 < b.len() {
+        match Files.write(fd, b) {
+            Ok(n) if 0 < n <= b.len() => b = &b[n..],
+            Ok(_) => return EIO,
+            Err(EINTR) => (),
+            Err(e) => return e,
+        }
+    }
+    0
+}
+
+pub effect Process {
+    // Ends the process once what C's `atexit` was given has run. It does not come back.
+    fn exit(status: i32);
+    // Ends it at once.
+    fn exit_now(status: i32);
+    // Runs the C function at `run` as the process ends by `exit`.
+    fn at_exit(run: usize);
+    // Sleeps until a signal.
+    fn pause();
+}
+
+extern "C" fn c_exit(status: i32) with {block} link "exit";
+
+extern "C" fn c_exit_now(status: i32) with {block} link "_exit";
+
+extern "C" fn c_atexit(run: usize) -> i32 with {block} link "atexit";
+
+extern "C" fn c_pause() -> i32 with {block} link "pause";
+
+handler CProcess: link shared for Process {
+    fn exit(status) {
+        c_exit(status)
+    }
+    fn exit_now(status) {
+        c_exit_now(status)
+    }
+    fn at_exit(run) {
+        let _ = c_atexit(run);
+    }
+    fn pause() {
+        let _ = c_pause();
+    }
+}
+
+pub fn exit(status: i32) -> ! with Process {
+    Process.exit(status);
+    loop {}
+}
+
+pub fn exit_now(status: i32) -> ! with Process {
+    Process.exit_now(status);
+    loop {}
+}
+
+pub effect Signals {
+    // Has `signal` do `what`, `DEFAULT`, `IGNORED` or a C function's address, called as `flags` say;
+    // what it did.
+    fn action(signal: i32, what: usize, flags: u64) -> usize;
+    fn unblock(signal: i32);
+    fn raise(signal: i32);
+    // Has the thread's handlers run on the `size` bytes at `at`.
+    fn stack(at: usize, size: usize);
+}
+
+pub const DEFAULT: usize = 0;
+
+pub const IGNORED: usize = 1;
+
+pub const SIGBUS: i32 = 7;
+
+pub const SIGSEGV: i32 = 11;
+
+pub const SIGPIPE: i32 = 13;
+
+// C's `struct sigaction`: what it does, 1,024 bits of a mask, the flags, a word of C's own.
+extern "C" fn c_sigaction(
+    signal: i32,
+    to: &[u64; 19],
+    was: &mut [u64; 19],
+) -> i32 with {block} link "sigaction";
+
+extern "C" fn c_sigmask(
+    how: i32,
+    set: &[u64; 16],
+    was: usize,
+) -> i32 with {block} link "pthread_sigmask";
+
+extern "C" fn c_raise(signal: i32) -> i32 with {block} link "raise";
+
+// C's `stack_t`: the address, the flags, the size.
+extern "C" fn c_sigaltstack(to: &[usize; 3], was: usize) -> i32 with {block} link "sigaltstack";
+
+const UNBLOCK: i32 = 1;
+
+handler CSignals: link shared for Signals {
+    fn action(signal, what, flags) {
+        let to = [0u64; 19];
+        to[0] = what.wrap::<u64>();
+        to[17] = flags;
+        let was = [0u64; 19];
+        let _ = c_sigaction(signal, &to, &mut was);
+        was[0].wrap::<usize>()
+    }
+    fn unblock(signal) {
+        let set = [0u64; 16];
+        set[0] = 1u64.rotate_left((signal -% 1).wrap::<u64>());
+        let _ = c_sigmask(UNBLOCK, &set, 0);
+    }
+    fn raise(signal) {
+        let _ = c_raise(signal);
+    }
+    fn stack(at, size) {
+        let _ = c_sigaltstack(&[at, 0, size], 0);
+    }
+}
+
+// Copies `b` to where `to` starts, which has its room.
+pub fn place(b: &[u8], to: &mut [u8]) {
+    if b.len() <= to.len() {
+        let there = &mut to[..b.len()];
+        if there.len() == b.len() { there.copy_from_slice(b) }
+    }
+}
+
+// The bytes at `at` up to a NUL, none where there is no text.
+pub fn text_at(at: usize) -> &[u8] {
+    if at == 0 { return b"" };
+    let c: At<u8> = At(at);
+    let n = 0;
+    while *c.nth(n).get() != 0 { n +%= 1 };
+    bytes(at, n)
+}
+
+// A `Result<T, Int>` as compiled code reads one, `T` a word or nothing.
+struct Answer: forget {
+    failed: u8,
+    value: i64,
+}
+
+pub fn answer(to: usize, r: Result<usize, i32>) {
+    let a: At<Answer> = At(to);
+    *a.get() = match r {
+        Ok(n) => Answer { failed: 0, value: n.wrap::<i64>() },
+        Err(e) => Answer { failed: 1, value: i64::from(e) },
+    }
+}

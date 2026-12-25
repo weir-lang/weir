@@ -1,0 +1,758 @@
+// A heap over the kernel's pages, under C's names: what `malloc` and its kin are to the whole program
+// where this is linked.
+//
+// Each thread allocates from a heap of its own with no lock. Memory is mapped a segment of 4 MiB at a
+// time, aligned to its size and cut in 64 slices, the first of which says what the others hold: so
+// the segment of an address, and the page in it, are found by a mask and a shift. A page is one
+// slice or a few with blocks of one size class, or a run of slices that is one block. A block no
+// segment has room for is mapped by itself, after a first slice as a segment has.
+//
+// A thread that frees another's block puts it on that heap's `given`, which its owner goes through
+// when a class has no block left. The heap of a thread that ended is the next new thread's.
+//
+// Most threads never fill a segment, and starting one is to cost the kernel little. So a heap's first
+// segment, where the heap itself is too, comes from a mapping of 16 that all threads share.
+use std::raw::{fn_addr, ptr_addr};
+use std::num::{};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::sys::{At, Thread, copy, too_large, zero};
+
+pub effect Memory {
+    // `n` bytes of zeros, a multiple of a slice, or 0.
+    fn map(n: usize) -> usize;
+    fn unmap(at: usize, n: usize);
+    // Has the kernel take what is touched of them, and not 2 MiB at once.
+    fn sparing(at: usize, n: usize);
+    // Moves the pages of `n` bytes at `from` over the `m` mapped at `to`, those past `n` zeros.
+    fn remap(from: usize, n: usize, to: usize, m: usize) -> Bool;
+}
+
+extern "C" fn c_mmap(
+    at: usize,
+    n: usize,
+    may: i32,
+    how: i32,
+    fd: i32,
+    from: i64,
+) -> usize with {block} link "mmap";
+
+extern "C" fn c_munmap(at: usize, n: usize) -> i32 with {block} link "munmap";
+
+extern "C" fn c_madvise(at: usize, n: usize, what: i32) -> i32 with {block} link "madvise";
+
+extern "C" fn c_mremap(
+    from: usize,
+    n: usize,
+    m: usize,
+    how: i32,
+    to: usize,
+) -> usize with {block} link "mremap";
+
+const READ_WRITE: i32 = 1 | 2;
+
+const PRIVATE_ANONYMOUS_NORESERVE: i32 = 0x02 | 0x20 | 0x4000;
+
+const MAYMOVE_FIXED: i32 = 1 | 2;
+
+const NO_HUGE_PAGE: i32 = 15;
+
+// Its error is every bit set.
+handler Kernel: link shared for Memory {
+    fn map(n) {
+        let at = c_mmap(0, n, READ_WRITE, PRIVATE_ANONYMOUS_NORESERVE, -1, 0);
+        if at +% 1 == 0 { 0 } else { at }
+    }
+    fn unmap(at, n) {
+        let _ = c_munmap(at, n);
+    }
+    fn sparing(at, n) {
+        let _ = c_madvise(at, n, NO_HUGE_PAGE);
+    }
+    fn remap(from, n, to, m) {
+        c_mremap(from, n, m, MAYMOVE_FIXED, to) == to
+    }
+}
+
+const SEGMENT: usize = 1 << 22;
+
+const SLICE: usize = 1 << 16;
+
+// ── Classes ──
+
+// Steps of 16 bytes to 128, then four to each doubling, to `SMALL`. A class of a power of two is
+// aligned to it, as its pages' blocks start at a slice's start.
+const CLASSES: usize = 8 + 8 * 4;
+
+const SMALL: usize = 32768;
+
+fn class(n: usize) -> usize {
+    if n <= 128 { return if n == 0 { 0 } else { (n -% 1) >> 4 } };
+    // `2^k < n <= 2^(k + 1)`.
+    let k = 63 -% (n -% 1).leading_zeros();
+    8 +% (k -% 7) *% 4 +% (((n -% 1) >> (k -% 2 & 31)) & 3)
+}
+
+fn class_size(c: usize) -> usize {
+    if c < 8 { return (c +% 1) << 4 };
+    let d = c -% 8;
+    (5 +% d % 4) << (5 +% d / 4 & 31)
+}
+
+// How many slices a page of it has: at least 8 blocks.
+fn class_slices(c: usize) -> usize {
+    if class_size(c) <= 8192 { 1 } else { 4 }
+}
+
+// ── What a segment holds ──
+
+// A free block.
+struct Block: forget {
+    next: At<Block>,
+}
+
+// What a run of slices holds, told at the place of its first; the places of the others say which that
+// is.
+struct Page: forget {
+    free: At<Block>,
+    heap: At<Heap>,
+    // The bytes of a block; of a page of one block, all it has.
+    size: usize,
+    // From where no block was handed out yet, and the page's end.
+    fresh: usize,
+    end: usize,
+    used: u32,
+    // The class, or `CLASSES` for a page of one block, or `ALONE` for one mapped by itself.
+    class: u32,
+    // Its slices.
+    n: u32,
+    // Whether its heap lists it as one that may have a block to give.
+    listed: Bool,
+    next: At<Page>,
+    back: At<Page>,
+}
+
+const ALONE: usize = CLASSES + 1;
+
+// One of a segment's 64 places, the first of which is the segment's own.
+struct Segment: forget {
+    // A bit for each slice nothing holds.
+    room: u64,
+    heap: At<Heap>,
+    next: At<Segment>,
+    back: At<Segment>,
+    listed: Bool,
+}
+
+// The place of slice `i` of segment `s`, a page's or, for `i` 0, the segment's.
+fn place(s: usize, i: usize) -> At<Page> {
+    At(s +% 1024 +% i *% 128)
+}
+
+// Of each slice, how many slices before it its page starts.
+fn starts(s: usize) -> At<u8> {
+    At(s +% 512)
+}
+
+fn segment_of(p: usize) -> usize {
+    p & (0 -% SEGMENT)
+}
+
+#[inline]
+fn page_of(p: usize) -> At<Page> {
+    let s = segment_of(p);
+    let i = (p -% s) >> 16;
+    place(s, i -% usize::from(*starts(s).nth(i).get()))
+}
+
+// ── A thread's heap ──
+
+struct Heap: forget {
+    // The pages of each class that may have a block.
+    pages: [At<Page>; 40],
+    // What other threads freed.
+    given: Atomic<usize>,
+    // The segments with a slice free, and how many are wholly so.
+    segments: At<Segment>,
+    empty: usize,
+    // The next heap whose thread ended.
+    next: At<Heap>,
+}
+
+struct Mine: forget {
+    heap: At<Heap>,
+}
+
+#[thread_local]
+static MINE: Mine;
+
+#[inline]
+fn mine() -> &mut Mine {
+    At::of(MINE).get()
+}
+
+// Every thread's: the heaps no thread has, and the blocks mapped alone that were freed.
+struct Shared: forget {
+    _held: Atomic<u32>,
+    once: u32,
+    key: u32,
+    heaps: At<Heap>,
+    alone: [usize; 32],
+    // The bytes of those, and which is the next to go.
+    bytes: usize,
+    oldest: usize,
+    // The segments mapped for heaps to be: the next one's address, and where they end.
+    first: usize,
+    end: usize,
+}
+
+static SHARED: Shared;
+
+fn shared() -> (Word, &mut Shared) {
+    let at = ptr_addr(SHARED);
+    let s: At<Shared> = At(at);
+    (Word::new(at), s.get())
+}
+
+export "C" fn weir_rt_pages_once() with Thread {
+    let (_l, s) = shared();
+    s.key = key(ptr_addr(fn_addr(weir_rt_pages_end)))
+}
+
+export "C" fn weir_rt_pages_end(_v: usize) with Futex {
+    let me = mine();
+    let h = me.heap;
+    if h.is_none() { return };
+    me.heap = At(0);
+    let (l, s) = shared();
+    lock(l);
+    h.get().next = s.heaps;
+    s.heaps = h;
+    unlock(l)
+}
+
+const FIRSTS: usize = 16 * SEGMENT;
+
+// Where in its first segment a heap is, past what the segment says of its slices.
+const HEAP: usize = 16_384;
+
+// A heap with one segment, none of whose pages is touched but its first; or none.
+fn made(s: &mut Shared) -> At<Heap> with Memory {
+    if s.first == s.end {
+        let n = FIRSTS;
+        let at = map_aligned(n);
+        if at == 0 {
+            n = SEGMENT;
+            at = map_aligned(n)
+        };
+        if at == 0 { return At(0) };
+        sparing(at, n);
+        s.first = at;
+        s.end = at +% n
+    };
+    let at: At<Segment> = At(s.first);
+    s.first +%= SEGMENT;
+    let h: At<Heap> = At(at.0 +% HEAP);
+    at.get().room = ROOM;
+    at.get().heap = h;
+    h.get().empty = 1;
+    list_segment(h.get(), at);
+    h
+}
+
+// This thread's heap, or none where the kernel has no memory.
+#[inline(never)]
+fn new_heap() -> At<Heap> with Futex, Memory, Thread {
+    let (l, s) = shared();
+    lock(l);
+    let h = s.heaps;
+    if h.is_none() { h = made(s) } else { s.heaps = h.get().next };
+    unlock(l);
+    // First, as what follows may allocate.
+    mine().heap = h;
+    once(&mut s.once, ptr_addr(fn_addr(weir_rt_pages_once)));
+    ends(s.key);
+    h
+}
+
+// ── Lists ──
+
+fn list_page(h: &mut Heap, at: At<Page>) {
+    let p = at.get();
+    if p.listed { return };
+    let Some(first) = h.pages.get_mut(p.class.wrap()) else { return };
+    p.listed = true;
+    p.back = At(0);
+    p.next = *first;
+    if !p.next.is_none() { p.next.get().back = at };
+    *first = at
+}
+
+fn unlist_page(h: &mut Heap, at: At<Page>) {
+    let p = at.get();
+    if !p.listed { return };
+    p.listed = false;
+    if !p.next.is_none() { p.next.get().back = p.back };
+    if !p.back.is_none() {
+        p.back.get().next = p.next
+    } else if let Some(first) = h.pages.get_mut(p.class.wrap()) {
+        *first = p.next
+    }
+}
+
+fn list_segment(h: &mut Heap, at: At<Segment>) {
+    let s = at.get();
+    if s.listed { return };
+    s.listed = true;
+    s.back = At(0);
+    s.next = h.segments;
+    if !s.next.is_none() { s.next.get().back = at };
+    h.segments = at
+}
+
+fn unlist_segment(h: &mut Heap, at: At<Segment>) {
+    let s = at.get();
+    if !s.listed { return };
+    s.listed = false;
+    if !s.next.is_none() { s.next.get().back = s.back };
+    if s.back.is_none() { h.segments = s.next } else { s.back.get().next = s.next }
+}
+
+// ── Slices ──
+
+// Every slice but the first is free.
+const ROOM: u64 = !1u64;
+
+fn bits(n: usize) -> u64 {
+    if n < 64 { (1u64 << (n & 63)) -% 1 } else { !0u64 }
+}
+
+// Where in `room` a run of `n` is, or 0.
+fn run_in(room: u64, n: usize) -> usize {
+    // A bit of `r` stays where the `i` after it are free too.
+    let r = room;
+    for _ in 1..n { r &= r >> 1 };
+    if r == 0 { 0 } else { r.trailing_zeros().wrap() }
+}
+
+// Maps `n` bytes and more aligned to a segment.
+fn map_aligned(n: usize) -> usize with Memory {
+    let whole = n +% SEGMENT;
+    let at = map(whole);
+    if at == 0 { return 0 };
+    let start = segment_of(at +% SEGMENT -% 1);
+    if at < start { unmap(at, start -% at) };
+    let end = at +% whole;
+    if start +% n < end { unmap(start +% n, end -% (start +% n)) };
+    start
+}
+
+// A page of `n` slices for blocks of `size` bytes, or none.
+#[inline(never)]
+fn new_page(at: At<Heap>, n: usize, size: usize, class: usize) -> At<Page> with Memory {
+    let h = at.get();
+    let s = h.segments;
+    let i = 0usize;
+    while !s.is_none() {
+        i = run_in(s.get().room, n);
+        if i != 0 { break };
+        s = s.get().next
+    };
+    if s.is_none() {
+        let new_ = map_aligned(SEGMENT);
+        if new_ == 0 { return At(0) };
+        s = At(new_);
+        s.get().room = ROOM;
+        s.get().heap = at;
+        h.empty +%= 1;
+        list_segment(h, s);
+        i = 1
+    };
+    let seg = s.get();
+    if seg.room == ROOM { h.empty -%= 1 };
+    let taken = bits(n);
+    seg.room &= !(taken << (i & 63));
+    if seg.room == 0 { unlist_segment(h, s) };
+    for j in 0..n { *starts(s.0).nth(i +% j).get() = j.wrap() };
+    let start = s.0 +% i *% SLICE;
+    let page = place(s.0, i);
+    *page.get() = Page {
+        free: At(0),
+        heap: at,
+        size,
+        fresh: start,
+        end: start +% n *% SLICE,
+        used: 0,
+        class: class.wrap(),
+        n: n.wrap(),
+        listed: false,
+        next: At(0),
+        back: At(0),
+    };
+    page
+}
+
+// How many segments a heap keeps with nothing in them.
+const KEPT: usize = 16;
+
+fn free_page(h: &mut Heap, at: At<Page>) with Memory {
+    unlist_page(h, at);
+    let s: At<Segment> = At(segment_of(at.0));
+    let i = (at.0 -% s.0 -% 1024) / 128;
+    let seg = s.get();
+    let freed = bits(at.get().n.wrap());
+    seg.room |= freed << (i & 63);
+    if seg.room == ROOM && KEPT <= h.empty && segment_of(seg.heap.0) != s.0 {
+        unlist_segment(h, s);
+        return unmap(s.0, SEGMENT)
+    };
+    if seg.room == ROOM { h.empty +%= 1 };
+    list_segment(h, s)
+}
+
+// ── Blocks ──
+
+fn take(p: &mut Page) -> usize {
+    let b = p.free;
+    if !b.is_none() {
+        p.free = b.get().next;
+        p.used +%= 1;
+        return b.0
+    };
+    let b = p.fresh;
+    if p.end < b +% p.size { return 0 };
+    p.fresh = b +% p.size;
+    p.used +%= 1;
+    b
+}
+
+fn give(at: At<Heap>, p: usize) with Memory {
+    let h = at.get();
+    let page = page_of(p);
+    let own = page.get();
+    let b: At<Block> = At(p);
+    b.get().next = own.free;
+    own.free = b;
+    own.used -%= 1;
+    if own.used != 0 { return list_page(h, page) };
+    // One page of a class is kept, so that a block made and freed again costs no page.
+    let first = h.pages.get(own.class.wrap());
+    let only = first.is_some_and(|f| f.is_none() || f.0 == page.0 && own.next.is_none());
+    if only { list_page(h, page) } else { free_page(h, page) }
+}
+
+// Takes back what other threads freed.
+fn take_given(at: At<Heap>) -> Bool with Memory {
+    if at.get().given.load(Relaxed) == 0 { return false };
+    let b: At<Block> = At(at.get().given.swap(0, Acquire));
+    while !b.is_none() {
+        let next = b.get().next;
+        give(at, b.0);
+        b = next
+    };
+    true
+}
+
+#[inline(never)]
+fn more(c: usize) -> usize with Futex, Memory, Thread {
+    let at = mine().heap;
+    if at.is_none() { at = new_heap() };
+    if at.is_none() { return 0 };
+    let h = at.get();
+    loop {
+        let page = h.pages.get(c).map(|p| *p) ?? At(0);
+        if page.is_none() {
+            if take_given(at) { continue };
+            page = new_page(at, class_slices(c), class_size(c), c);
+            if page.is_none() { return 0 };
+            list_page(h, page)
+        };
+        let b = take(page.get());
+        if b != 0 { return b };
+        unlist_page(h, page)
+    }
+}
+
+#[inline]
+fn alloc_small(c: usize) -> usize with Futex, Memory, Thread {
+    let h = mine().heap;
+    if !h.is_none() {
+        // The classes are the heap's first words.
+        let pages: At<At<Page>> = At(h.0);
+        let page = *pages.nth(c).get();
+        if !page.is_none() {
+            let p = page.get();
+            let b = p.free;
+            if !b.is_none() {
+                p.free = b.get().next;
+                p.used +%= 1;
+                return b.0
+            }
+        }
+    };
+    more(c)
+}
+
+// A block of its own slices.
+#[inline(never)]
+fn alloc_run(n: usize) -> usize with Futex, Memory, Thread {
+    let at = mine().heap;
+    if at.is_none() { at = new_heap() };
+    if at.is_none() { return 0 };
+    take_given(at);
+    let slices = (n +% SLICE -% 1) / SLICE;
+    let page = new_page(at, slices, slices *% SLICE, CLASSES);
+    if page.is_none() { 0 } else { take(page.get()) }
+}
+
+// ── Blocks mapped alone ──
+
+// The most bytes of those that are kept once freed, whose pages need no fault again.
+const ALONE_KEPT: usize = 64 << 20;
+
+fn whole_of(at: usize) -> usize {
+    place(at, 0).get().size +% SLICE
+}
+
+// The least of the freed that has `whole` bytes, if it has not four times as many; or none.
+fn kept_alone(whole: usize) -> usize with Futex {
+    let (l, s) = shared();
+    lock(l);
+    let best: Option<usize> = None;
+    let least = whole *% 4;
+    for &k in &s.alone, i in 0.. {
+        if k == 0 { continue };
+        let has = whole_of(k);
+        if whole <= has && has <= least {
+            best = Some(i);
+            least = has
+        }
+    };
+    let got = if let Some(i) = best { let_alone(s, i) } else { 0usize };
+    unlock(l);
+    got
+}
+
+// Takes out what is kept at `i`.
+fn let_alone(s: &mut Shared, i: usize) -> usize {
+    let at = replace(&mut s.alone[i & 31], 0);
+    if at != 0 { s.bytes -%= whole_of(at) };
+    at
+}
+
+fn alone(at: usize, whole: usize) -> usize {
+    let page = place(at, 0);
+    *starts(at).nth(1).get() = 1;
+    page.get().size = whole -% SLICE;
+    page.get().class = ALONE.wrap();
+    at +% SLICE
+}
+
+fn alone_whole(n: usize) -> usize {
+    (n +% 2 *% SLICE -% 1) & (0 -% SLICE)
+}
+
+#[inline(never)]
+fn alloc_alone(n: usize) -> usize with Futex, Memory {
+    if too_large(n) { return 0 };
+    let whole = alone_whole(n);
+    let kept = kept_alone(whole);
+    if kept != 0 { return kept +% SLICE };
+    let at = map_aligned(whole);
+    if at == 0 { 0 } else { alone(at, whole) }
+}
+
+#[inline(never)]
+fn free_alone(p: usize) with Futex, Memory {
+    let at = p -% SLICE;
+    let whole = whole_of(at);
+    if ALONE_KEPT / 2 < whole { return unmap(at, whole) };
+    let (l, s) = shared();
+    lock(l);
+    // The oldest go, one at a time, until there is room for it.
+    loop {
+        let i = s.oldest;
+        s.oldest = i +% 1;
+        let old = let_alone(s, i);
+        let done = s.bytes +% whole <= ALONE_KEPT;
+        if done {
+            s.alone[i & 31] = at;
+            s.bytes +%= whole
+        };
+        if old != 0 { unmap(old, whole_of(old)) };
+        if done { break }
+    };
+    unlock(l)
+}
+
+// Moves the pages, not the bytes.
+fn realloc_alone(p: usize, n: usize) -> usize with Memory {
+    if too_large(n) { return 0 };
+    let whole = alone_whole(n);
+    let from = p -% SLICE;
+    let was = whole_of(from);
+    if whole == was { return p };
+    if whole < was {
+        unmap(from +% whole, was -% whole);
+        place(from, 0).get().size = whole -% SLICE;
+        return p
+    };
+    let to = map_aligned(whole);
+    if to == 0 { return 0 };
+    if !remap(from, was, to, whole) {
+        unmap(to, whole);
+        return 0
+    };
+    place(to, 0).get().size = whole -% SLICE;
+    to +% SLICE
+}
+
+// ── C's names ──
+
+#[inline]
+fn alloc(n: usize) -> usize with Futex, Memory, Thread {
+    if n <= SMALL { return alloc_small(class(n)) };
+    alloc_large(n)
+}
+
+fn alloc_large(n: usize) -> usize with Futex, Memory, Thread {
+    // Half a segment, so that two runs fit in one.
+    if n <= SEGMENT / 2 { alloc_run(n) } else { alloc_alone(n) }
+}
+
+export "C" fn malloc(n: usize) -> usize with Futex, Memory, Thread {
+    alloc(n)
+}
+
+export "C" fn calloc(n: usize, size: usize) -> usize with Futex, Memory, Thread {
+    let bytes = n.saturating_mul(size);
+    let p = alloc(bytes);
+    // A block may be one that was freed.
+    if p != 0 { zero(p, bytes +% 7) };
+    p
+}
+
+export "C" fn free(p: usize) with Futex, Memory {
+    if p == 0 { return };
+    let page = page_of(p);
+    let own = page.get();
+    let h = mine().heap;
+    if own.heap.0 == h.0 && !h.is_none() {
+        // What most frees are: of a page that stays listed.
+        if 1 < own.used && own.listed {
+            let b: At<Block> = At(p);
+            b.get().next = own.free;
+            own.free = b;
+            own.used -%= 1;
+            return
+        };
+        return give(h, p)
+    };
+    free_others(p, own)
+}
+
+#[inline(never)]
+fn free_others(p: usize, page: &Page) with Futex, Memory {
+    if page.class == ALONE.wrap() { return free_alone(p) };
+    let given = &page.heap.get().given;
+    let b: At<Block> = At(p);
+    let first = given.load(Relaxed);
+    loop {
+        b.get().next = At(first);
+        match given.compare_exchange_weak(first, p, Release, Relaxed) {
+            Ok(_) => return,
+            Err(now) => {
+                first = now;
+            },
+        }
+    }
+}
+
+// How many bytes the block at `p` has.
+export "C" fn malloc_usable_size(p: usize) -> usize {
+    if p == 0 { 0 } else { page_of(p).get().size }
+}
+
+export "C" fn realloc(p: usize, n: usize) -> usize with Futex, Memory, Thread {
+    if p == 0 { return alloc(n) };
+    let page = page_of(p).get();
+    let has = page.size;
+    if page.class == ALONE.wrap() && SEGMENT / 2 < n { return realloc_alone(p, n) };
+    // It stays where it would not waste half.
+    if n <= has && (has / 2 < n || has <= 64) { return p };
+    let to = alloc(n);
+    if to == 0 { return 0 };
+    copy(p, to, if has < n { has } else { n });
+    free(p);
+    to
+}
+
+// Aligned to `align`, a power of two of at most a slice, or none.
+fn alloc_aligned(align: usize, n: usize) -> usize with Futex, Memory, Thread {
+    if align <= 16 { return alloc(n) };
+    if SLICE < align { return 0 };
+    let whole = if n < align { align } else { n };
+    if SMALL < whole { return alloc_large(whole) };
+    // A power of two that both fit in.
+    let size = 1usize << (64 -% (whole -% 1).leading_zeros() & 31);
+    alloc(size)
+}
+
+export "C" fn posix_memalign(out: &mut usize, align: usize, n: usize) -> i32 with
+    Futex,
+    Memory,
+    Thread,
+{
+    let p = alloc_aligned(align, n);
+    if p == 0 { return ENOMEM };
+    *out = p;
+    0
+}
+
+const ENOMEM: i32 = 12;
+
+export "C" fn aligned_alloc(align: usize, n: usize) -> usize with Futex, Memory, Thread {
+    alloc_aligned(align, n)
+}
+
+export "C" fn memalign(align: usize, n: usize) -> usize with Futex, Memory, Thread {
+    alloc_aligned(align, n)
+}
+
+#[test]
+fn a_class_is_the_least_that_holds_it() with Alloc, Panic {
+    for n in 1..=SMALL {
+        let c = class(n);
+        std::test::assert(c < CLASSES && n <= class_size(c), "it has room");
+        std::test::assert(c == 0 || class_size(c - 1) < n, "and one less has not");
+        // What a block of a power of two is aligned to.
+        if n & (n - 1) == 0 && 16 <= n { std::test::assert_eq(class_size(c), n) };
+        std::test::assert(
+            8 <= class_slices(c) * SLICE / class_size(c) || c == CLASSES - 1,
+            "8 blocks a page",
+        )
+    }
+}
+
+#[test]
+fn a_run_is_the_first_of_free_slices() with Alloc, Panic {
+    let bits = 0x9E37_79B9_7F4A_7C15u64;
+    for k in 0..20000u64 {
+        bits = bits *% 0x5851_F42D_4C95_7F2D +% 1;
+        // Of dense ones and of thin; slice 0 is the segment's own.
+        let room = (if k % 3 == 0 {
+            bits
+        } else if k % 3 == 1 {
+            bits | bits << 17
+        } else {
+            bits | bits >> 9 | bits << 9
+        }) & !1;
+        let n = (bits >> 50).wrap::<usize>() % 9 + 1;
+        let want = 0;
+        for i in 1..=64 - n {
+            let all = true;
+            for j in i..i + n { if room >> j & 1 == 0 { all = false } };
+            if want == 0 && all { want = i }
+        }
+        std::test::assert_eq(run_in(room, n), want)
+    }
+}

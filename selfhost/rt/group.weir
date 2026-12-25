@@ -1,0 +1,261 @@
+// Groups of tasks (R-Device clause 15), and the cancels that reach more than one task.
+//
+// A group is a slot of its table in state `GROUP`, made and named as a key is. It counts the tasks in
+// it that have not ended, and while its join waits holds the join's continuation.
+use std::buf::{Buf};
+use std::num::{};
+use std::slice::{sort_by_key};
+use rt::flight::{cancel_op, wake_all};
+use rt::futex::{Futex};
+use rt::host::{Host};
+use rt::label::{label_in, label_of};
+use rt::park::{group_of, make, oldest_parked, plain, unpark, wake, word_of};
+use rt::shard::{free_slot, my_shard, ready};
+use rt::slots::{GROUP, INFLIGHT, JOINED, JOINING, ONE, PARKED, Slot, Table, Ticket, members, named};
+use rt::slots::{shared, slot, table};
+use rt::sys::{At, Backed, Heap, halt};
+use rt::wait::{enter, leave};
+
+export "C" fn weir_rt_slot_group(t: usize, out: &mut Ticket) with Alloc, Backed, Futex, Heap {
+    shared().groups.store(1, Relaxed);
+    make(t, out, GROUP)
+}
+
+// The slot of the group `g`; no checked program names one closed.
+fn open(t: At<Table>, g: Ticket) -> At<Slot> {
+    if let Some(s) = named(t, g) { if s.get().seen().state() == GROUP { return s } };
+    halt("a group of another table")
+}
+
+// One more task is in group `g`. The word its frame has.
+export "C" fn weir_rt_group_enter(t: usize, g: &Ticket) -> i64 {
+    members(open(table(t), *g)).fetch_add(ONE, Relaxed);
+    (g.slot +% 1).wrap()
+}
+
+// A task of the group that `word` names ended. The last lets the join go; the code after it happens
+// after every task's writes, since each end releases what it wrote and the last acquires them.
+export "C" fn weir_rt_group_leave(t: usize, word: i64) with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    let at = group_of(t, word);
+    let n = members(at);
+    let old = n.load(Acquire);
+    loop {
+        let last = old == ONE + JOINING;
+        // Published with `JOINING`.
+        let k = at.get().cont;
+        match n.compare_exchange(old, if last { 0 } else { old -% ONE }, AcqRel, Acquire) {
+            Ok(_) => {
+                if last {
+                    at.get().cont = At(0);
+                    ready(t, k, 0)
+                };
+                return
+            },
+            Err(now) => {
+                old = now;
+            },
+        }
+    }
+}
+
+// Parks `k` until group `g` has no task, or readies it where it has none. The group's slot gets the
+// word of the joiner's own task, by which a cancel of that one's group reaches this. Under the
+// runtime's lock, as a cancel's walk is.
+export "C" fn weir_rt_slot_group_join(t: usize, g: &Ticket, k: usize, body: usize, byte: i64) with
+    Alloc,
+    Futex,
+    Heap,
+    Host,
+{
+    let t = table(t);
+    let at = open(t, *g);
+    let s = at.get();
+    let outer = plain(word_of(k, body, byte));
+    let k = At(k);
+    label_in(t, k);
+    k.get().slot = JOINED;
+    enter();
+    let n = members(at);
+    let old = n.load(Acquire);
+    if old & JOINING != 0 { halt("a join of a group closed or joined") };
+    s.cont = k;
+    s.group.store(outer.wrap(), Relaxed);
+    // The joiner's group was cancelled: this one is too, as a cancel after the join would have it.
+    // Counted as a walk before the join is published, for the last task may end then, and whoever
+    // closes the group must see the walk. A cancel that this read misses walks after this one leaves
+    // the lock, and finds the join.
+    let walks = ONE <= old
+        && outer != 0
+        && s.cancel.load(Acquire) == 0
+        && group_of(t, outer).get().cancel.load(Acquire) != 0;
+    if walks {
+        shared().walks.fetch_add(1, SeqCst);
+    };
+    while ONE <= old {
+        match n.compare_exchange(old, old | JOINING, AcqRel, Acquire) {
+            Ok(_) => {
+                if !walks { return leave() };
+                s.cancel.store(1, Release);
+                return cancel_from(t, (g.slot +% 1).wrap())
+            },
+            Err(now) => {
+                old = now;
+            },
+        }
+    };
+    if walks {
+        shared().walks.fetch_sub(1, Release);
+    };
+    s.cont = At(0);
+    leave();
+    ready(t, k, 0)
+}
+
+// Frees the slot of group `g`, which has no task.
+export "C" fn weir_rt_slot_group_close(t: usize, g: &Ticket) with Alloc, Futex, Heap {
+    let t = table(t);
+    if members(open(t, *g)).load(Acquire) != 0 {
+        halt("`slot_group_close` of a group with a task not ended")
+    };
+    // A walk that saw the slot a group's must be over before the slot is another's. It is free here
+    // on this thread's shard alone, and a walk counts itself, then with a fence between reads its
+    // first slot: so either it finds this one free, or it is seen here, and its lock waited for.
+    free_slot(t, my_shard(t), g.slot);
+    fence(SeqCst);
+    if shared().walks.load(Acquire) != 0 {
+        enter();
+        leave()
+    }
+}
+
+// Whether the group was cancelled of the task with frame `running`, which this thread steps, or 0.
+export "C" fn weir_rt_slot_group_cancelled(t: usize, running: usize, at: i64) -> Bool {
+    let t = table(t);
+    let word = if running == 0 { 0 } else { plain(word_of(running, 0, at)) };
+    word != 0 && group_of(t, word).get().cancel.load(Acquire) != 0
+}
+
+// The first parked continuation of a task whose group's join waits. The word is read between two
+// reads of the tag, so it is of one that stayed parked meanwhile.
+fn joined_parked(t: At<Table>) -> Option<Ticket> {
+    oldest_parked(t, |s| {
+        let tag = s.seen();
+        let word = plain(i64::from(s.group.load(Relaxed)));
+        word != 0 && s.seen().is(tag) && members(group_of(t, word)).load(Acquire) & JOINING != 0
+    })
+}
+
+export "C" fn weir_rt_slot_joined_parked(t: usize) -> Bool {
+    joined_parked(table(t)).is_some()
+}
+
+export "C" fn weir_rt_slot_take_joined_parked(t: usize) -> usize with Alloc, Futex, Heap {
+    let t = table(t);
+    loop {
+        let Some(w) = joined_parked(t) else {
+            halt("`slot_take_joined_parked` with no task of a joined group parked")
+        };
+        let k = unpark(t, w);
+        if !k.is_none() { return k.0 }
+    }
+}
+
+// ── Cancels ──
+
+// Every op in flight that may be is asked to cancel, and every blocking call; and each that comes
+// after, until the table is dropped. The flag is first, then what a call with no worker polls, then
+// the waits.
+export "C" fn weir_rt_slot_cancel_all(t: usize) with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    enter();
+    t.get().cancelled.store(1, SeqCst);
+    let signal = t.get().signal.load(SeqCst);
+    if signal != 0 { signal_send((signal -% 1).wrap()) };
+    for i in 0..t.get().len.load(Relaxed) {
+        let s = slot(t, i);
+        let tag = s.get().seen();
+        if tag.state() == INFLIGHT { cancel_op(s, tag.gen()) }
+    };
+    wake_all();
+    leave()
+}
+
+// Wakes the slots of `ws`, the oldest first, as the interpreter goes through its table.
+fn wake_each(t: At<Table>, ws: Buf<Ticket>) with Alloc, Futex, Heap, Host {
+    let ws = ws;
+    sort_by_key(&mut ws[..], |w| w.gen);
+    for &w in &ws {
+        let _ = wake(t, w);
+    }
+}
+
+// Ends the tasks labelled `label`: the parked ones are readied, for who resumes them to cancel, and
+// the ops of the others asked to cancel.
+export "C" fn weir_rt_slot_kill(t: usize, label: i64) with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    enter();
+    t.get().killed.push(label);
+    let parked: Buf<Ticket> = Buf::new();
+    for i in 0..t.get().len.load(Relaxed) {
+        let s = slot(t, i);
+        let tag = s.get().seen();
+        let state = tag.state();
+        if state != INFLIGHT && state != PARKED || label_of(t, s.get().cont) != label { continue };
+        if state == INFLIGHT {
+            cancel_op(s, tag.gen())
+        } else {
+            parked.push(Ticket { slot: i, gen: tag.gen() })
+        }
+    };
+    wake_all();
+    leave();
+    wake_each(t, parked)
+}
+
+// Cancels group `g`, and each group whose join a task of one cancelled here waits in.
+export "C" fn weir_rt_slot_group_cancel(t: usize, g: &Ticket) with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    open(t, *g).get().cancel.store(1, Release);
+    enter();
+    shared().walks.fetch_add(1, SeqCst);
+    cancel_from(t, (g.slot +% 1).wrap())
+}
+
+// The walk from the group whose word is `first`, its flag set. Entered with the runtime's lock held
+// and the walk counted, both of which end here. A group joins only once its task left its scope, so
+// the groups are a forest by who waits in whose join, and each is met once: one is added only as its
+// flag is set. What a slot says is read between two reads of its tag, and no frame is read.
+fn cancel_from(t: At<Table>, first: i64) with Alloc, Futex, Heap, Host {
+    let parked: Buf<Ticket> = Buf::new();
+    let todo = Buf::from_slice(&[first]);
+    while let Some(word) = todo.pop() {
+        fence(SeqCst);
+        for i in 0..t.get().len.load(Relaxed) {
+            let at = slot(t, i);
+            let s = at.get();
+            let tag = s.seen();
+            let state = tag.state();
+            if state == GROUP {
+                if members(at).load(Acquire) & JOINING == 0 { continue }
+            } else if state != INFLIGHT && state != PARKED {
+                continue
+            };
+            if i64::from(s.group.load(Relaxed)) != word { continue };
+            if state == GROUP && s.cancel.load(Acquire) != 0 || !s.seen().is(tag) { continue };
+            if state == GROUP {
+                s.cancel.store(1, Release);
+                todo.push((i +% 1).wrap())
+            } else if state == INFLIGHT {
+                cancel_op(at, tag.gen())
+            } else {
+                parked.push(Ticket { slot: i, gen: tag.gen() })
+            }
+        }
+    };
+    wake_all();
+    // While the lock is held: who closes a group and sees the walk waits for the lock.
+    shared().walks.fetch_sub(1, Release);
+    leave();
+    wake_each(t, parked)
+}

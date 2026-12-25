@@ -1,0 +1,305 @@
+// The simulated device of a native run (rt::simdev): the process's one, whose operations rt.c hands over
+// with their operands as addresses. All but the disk's are called with the runtime's lock held.
+use std::id::{Id};
+use std::raw::{ptr_addr, ptr_align_offset, slice_ptr};
+use std::result::{catch};
+use rt::simdev::{Addr, Handle, Sim};
+use rt::simfs::{EINVAL, ENOENT, Refused};
+use rt::sys::{At, Runtime, bytes, bytes_mut, halt};
+
+// rt.c's `WeirPending`. `fd` is where the descriptor is that the operation's first operand names.
+struct Pending: forget {
+    op: i64,
+    fd: At<i64>,
+    at: usize,
+    len: usize,
+    at2: usize,
+    len2: usize,
+    x: i64,
+    y: i64,
+    _seen: u64,
+}
+
+// rt.c's `WeirCompletion`: a `Result`, its tag 1 for an error.
+struct Completion: forget {
+    tag: i64,
+    val: i64,
+    cancelled: i64,
+}
+
+// rt_dev.h numbers them.
+const RECV: i64 = 0;
+const SEND: i64 = 1;
+const READ_AT: i64 = 2;
+const WRITE_AT: i64 = 3;
+const ACCEPT: i64 = 4;
+const LISTEN: i64 = 5;
+const OPENAT: i64 = 6;
+const CLOSE: i64 = 7;
+const POLL: i64 = 8;
+const TIMEOUT: i64 = 9;
+const CONNECT: i64 = 10;
+const CWD: i64 = 12;
+const MKDIRAT: i64 = 13;
+const REMOVEAT: i64 = 14;
+const RENAMEAT: i64 = 15;
+const SIZE: i64 = 16;
+const LIST: i64 = 17;
+const PREOPEN: i64 = 18;
+const SYNC: i64 = 20;
+const STATAT: i64 = 22;
+const FSTAT: i64 = 23;
+const READLINKAT: i64 = 24;
+const SYMLINKAT: i64 = 25;
+const SHUTDOWN: i64 = 26;
+const SOCKNAME: i64 = 27;
+
+// The flag of an open that maps.
+const MAP: i64 = 64;
+
+// Storage of the process is zeros at first, which are an enum's first variant.
+enum Held {
+    Nothing,
+    Device(Sim),
+}
+
+static SIM: Held;
+
+fn sim() -> &mut Sim with Alloc, Panic {
+    let s: At<Held> = At(ptr_addr(SIM));
+    let s = s.get();
+    if s is Nothing { *s = Device(Sim::new()) };
+    match s {
+        Device(d) => d,
+        Nothing => Panic.panic("a device just made"),
+    }
+}
+
+// ── Descriptors ──
+
+// A program's number of descriptor 0; the first three are the standard streams'.
+const FIRST: i64 = 3;
+
+// The bit of a mapping's number that tells it from one the kernel gave (rt.c `SIM_MAP_TAG`).
+const MAPPED: i64 = 1 << 40;
+
+fn number(fd: Handle) -> i64 {
+    fd.index().wrap::<i64>() +% FIRST
+}
+
+// The descriptor numbered `n`; for a number that is none's, one that no run reaches.
+fn handle(n: i64) -> Handle with Panic {
+    let i = usize::try_from((n & !MAPPED) -% FIRST) ?? 0xFFFF_FFFF;
+    Handle::of(i).or(Handle::of(0xFFFF_FFFF)).expect("a descriptor of 32 bits")
+}
+
+// ── Operands ──
+
+// `weir_dev_addr` packs one: the port in the low 16 bits, the IP above them.
+fn address(x: i64) -> Option<Addr> {
+    if x >> 48 != 0 { return None };
+    Some(Addr { ip: (x >> 16).wrap::<u32>(), port: x.wrap::<u16>() })
+}
+
+impl Pending {
+    fn handle(&self) -> Handle with Panic {
+        handle(*self.fd.get())
+    }
+
+    fn view(&self) -> &[u8] {
+        bytes(self.at, self.len)
+    }
+
+    fn view2(&self) -> &[u8] {
+        bytes(self.at2, self.len2)
+    }
+
+    fn room(&self) -> &mut [u8] {
+        bytes_mut(self.at, self.len)
+    }
+
+    fn room2(&self) -> &mut [u8] {
+        bytes_mut(self.at2, self.len2)
+    }
+
+    // Where in a file it starts. One below 0 is past any place a file has.
+    fn offset(&self) -> usize {
+        self.x.wrap::<usize>()
+    }
+}
+
+// ── Operations ──
+
+fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
+    match p.op {
+        RECV => count(s.recv(p.handle(), p.room())),
+        SEND => count(s.send(p.handle(), p.view())),
+        READ_AT => count(s.read_at(p.handle(), p.offset(), p.room())),
+        WRITE_AT => count(s.write_at(p.handle(), p.offset(), p.view())),
+        ACCEPT => number(s.accept(p.handle())),
+        LISTEN => number(s.listen(address(p.x) ?? throw(EINVAL), p.y)),
+        CONNECT => number(s.connect(address(p.x) ?? throw(EINVAL))),
+        POLL => s.poll(p.handle(), p.x),
+        SHUTDOWN => done(s.shutdown(p.handle(), p.x)),
+        SOCKNAME => count(s.sockname(p.handle(), p.x, p.room())),
+        CLOSE => done(s.close(handle(p.x))),
+        CWD => number(s.cwd()),
+        // A simulated run is handed no directory but the root.
+        PREOPEN => throw(ENOENT),
+        OPENAT => {
+            let fd = number(s.open(p.handle(), p.view(), p.x));
+            if p.x & MAP != 0 { fd | MAPPED } else { fd }
+        },
+        MKDIRAT => done(s.mkdir(p.handle(), p.view())),
+        REMOVEAT => done(s.remove(p.handle(), p.view())),
+        RENAMEAT => done(s.rename(p.handle(), p.view(), p.view2())),
+        SYMLINKAT => done(s.symlink(p.handle(), p.view(), p.view2())),
+        READLINKAT => count(s.readlink(p.handle(), p.view(), p.room2())),
+        SIZE => count(s.size(p.handle())),
+        LIST => count(s.list(p.handle(), p.offset(), p.room())),
+        SYNC => done(s.sync(p.handle())),
+        STATAT => count(s.statat(p.handle(), p.view(), p.x, p.room2())),
+        FSTAT => count(s.fstat(p.handle(), p.room())),
+        // Who completes it moves the clock.
+        TIMEOUT => 0,
+        _ => throw(Refused::Ill("unknown device op")),
+    }
+}
+
+fn count(n: usize) -> i64 {
+    n.wrap::<i64>()
+}
+
+fn done(_u: Unit) -> i64 {
+    0
+}
+
+extern "C" fn inconclusive(why: &[u8]) -> ! link "weir_rt_inconclusive" {
+    loop {}
+}
+
+// The errno of what the device refused; what is no answer to a program ends the run.
+fn errno(r: Refused) -> i64 {
+    match r {
+        Errno(e) => e,
+        Ill(why) => halt(why),
+        Away(_) => halt("the device's files are its own"),
+        Memory => inconclusive(b"memory limit exhausted"),
+    }
+}
+
+// Whether `p` can complete now: an accept and a receive may have to wait.
+export "C" fn weir_rt_sim_enabled(p: &Pending) -> Bool with Alloc, Panic {
+    match p.op {
+        ACCEPT => sim().accepts(p.handle()),
+        RECV => sim().receives(p.handle()),
+        _ => true,
+    }
+}
+
+// Completes `p`, which can, as an operation of the process labelled `by`.
+export "C" fn weir_rt_sim_complete(p: &Pending, by: i64, out: &mut Completion) with Alloc, Panic {
+    let s = sim();
+    s.run_as(by);
+    let r = catch(|| run(s, p));
+    let (tag, val) = match r {
+        Ok(v) => (0, v),
+        Err(e) => (1, errno(e)),
+    };
+    *out = Completion { tag, val, cancelled: 0 }
+}
+
+// The bytes that `p` would move whole now, -1 where it would fail or moves none.
+export "C" fn weir_rt_sim_full(p: &Pending) -> i64 with Alloc, Panic {
+    let n = match p.op {
+        RECV => sim().recv_room(p.handle(), p.len),
+        SEND => sim().send_room(p.handle(), p.len),
+        READ_AT => sim().read_room(p.handle(), p.offset(), p.len),
+        WRITE_AT => sim().write_room(p.handle(), p.offset(), p.len),
+        _ => None,
+    };
+    n.map(|n| count(n)) ?? -1
+}
+
+export "C" fn weir_rt_sim_close(fd: i64) with Alloc, Panic {
+    let s = sim();
+    if let Err(e) = catch(|| s.close(handle(fd))) {
+        errno(e);
+    }
+}
+
+// The label of the socket that `p` reaches, -1 where it reaches none.
+export "C" fn weir_rt_sim_peer_label(p: &Pending) -> i64 with Alloc, Panic {
+    match p.op {
+        RECV | SEND | POLL => sim().peer_label(p.handle()),
+        CONNECT => match address(p.x) {
+            Some(to) if to.port != 0 => sim().serving_label(to),
+            _ => -1,
+        },
+        _ => -1,
+    }
+}
+
+export "C" fn weir_rt_sim_label(fd: i64, label: i64) with Alloc, Panic {
+    sim().label(handle(fd), label)
+}
+
+// ── The clock and entropy ──
+
+export "C" fn weir_rt_sim_now() -> i64 with Alloc, Panic {
+    sim().now()
+}
+
+export "C" fn weir_rt_sim_wall() -> i64 with Alloc, Panic {
+    sim().wall()
+}
+
+export "C" fn weir_rt_sim_deadline(delay: i64) -> i64 with Alloc, Panic {
+    sim().deadline(delay)
+}
+
+export "C" fn weir_rt_sim_clock_to(due: i64) with Alloc, Panic {
+    sim().clock_to(due)
+}
+
+export "C" fn weir_rt_sim_entropy(to: &mut [u8]) with Alloc, Panic {
+    sim().entropy(to)
+}
+
+// ── Mappings ──
+
+// Where the bytes are that `fd` mapped, and in `len` how many; never null. They stay until it closes.
+export "C" fn weir_rt_sim_map(fd: i64, len: &mut usize) -> usize with Alloc, Panic {
+    let b = sim().mapped(handle(fd));
+    *len = b.len();
+    if b.is_empty() { 1 } else { place(b) }
+}
+
+// The address of `b`, under 2^62 as every one of a process is: that power less how far it is from it.
+fn place(b: &[u8]) -> usize {
+    let top = 1usize << 31 << 31;
+    top -% ptr_align_offset(slice_ptr(b), top)
+}
+
+// ── The disk ──
+
+export "C" fn weir_rt_disk_unsynced(who: i64) -> i64 with Alloc, Panic, Runtime {
+    enter();
+    let n = sim().unsynced(who);
+    leave();
+    n
+}
+
+export "C" fn weir_rt_disk_settle(who: i64, how: i64) -> i64 with Alloc, Panic, Runtime {
+    enter();
+    let n = sim().settle(who, how);
+    leave();
+    n
+}
+
+export "C" fn weir_rt_disk_lose(fd: &i64, how: i64) -> i64 with Alloc, Panic, Runtime {
+    enter();
+    let any = sim().lose(handle(*fd), how);
+    leave();
+    if any { 1 } else { 0 }
+}

@@ -1,0 +1,340 @@
+// `sys_run` and its kin (R-Sys): a device op run to its end on the calling thread, with nothing left in
+// flight.
+//
+// On the real device a thread with no worker makes the call itself, with no lock and no ring. One
+// with a worker submits there and pumps until its op is done, so that its other ops go on. On the
+// simulated device the thread waits until the op can complete; a sleep waits until no thread but
+// sleepers can run and its deadline is the first.
+use rt::flags::{in_par, is_real};
+use std::num::{};
+use rt::block::{block_on, deadlock, give_turn, pump_locked, regain_turn};
+use rt::flight::{fire_timer, is_cancelled, run_blocking, wake_all};
+use rt::futex::{Futex};
+use rt::host::{ECANCELED, GETRANDOM, Host, NOW, REALTIME, TIMEOUT};
+use rt::slots::{Answer, DEVICE, Pending, RUN_IN, Ran, RunIn, SLEEP, Sleep, Table};
+use rt::slots::{mine, own_asked, own_completion, own_ran, own_run_in, own_sleep, own_val};
+use rt::slots::{table};
+use rt::sys::{At, Heap, halt};
+use rt::wait::{enter, leave, unlocked};
+use rt::worker::{ask, crossing, did_run, lock_worker, new_key, sit, submit_as, unlock_worker, will_run};
+
+// To where the program wants it, which is nowhere for an op that answers `Unit`.
+fn give(to: usize, a: Answer) {
+    let out: At<Answer> = At(to);
+    if to != 0 { *out.get() = a }
+}
+
+fn result(ok: Bool, val: i64) -> Answer {
+    Answer { tag: if ok { 0 } else { 1 }, val }
+}
+
+// The op, at an address of this thread's.
+fn asked(p: Pending) -> At<Pending> {
+    let at = own_asked();
+    *at.get() = p;
+    at
+}
+
+// ── The simulated device ──
+
+// Does op `p`, which can complete now, and wakes who waits for what that changes. A thread that no
+// table knows is of the process labelled 0.
+fn simulate(p: At<Pending>) -> Answer with Futex, Host {
+    let c = own_completion();
+    sim_complete(p.0, 0, c.0);
+    wake_all();
+    Answer::of(*c.get())
+}
+
+// Of a cancel of `t` and a completion, both there, whether the next coin says the cancel.
+fn cancel_wins(t: At<Table>) -> Bool with Host {
+    is_cancelled(t) && toss()
+}
+
+// Waits for its turn where `p` is a sleep. Whether it slept out, and no cancel of `t`, if any, was
+// first.
+fn slept(p: &Pending, t: At<Table>) -> Bool with Alloc, Futex, Heap, Host {
+    if p.op != TIMEOUT || p.x <= 0 { return true };
+    let until = sim_deadline(p.x);
+    let due = true;
+    if *in_par() != 0 {
+        let z = own_sleep();
+        *z.get() = Sleep { until, table: t, due: false };
+        block_on(SLEEP, z.0, 0);
+        due = z.get().due;
+        // A timer that its deadline kept back may complete now.
+        wake_all()
+    } else {
+        while fire_timer(until) {}
+    };
+    if due && !t.is_none() && cancel_wins(t) { return false };
+    if due { sim_clock_to(until) };
+    due
+}
+
+// ── `sys_run` ──
+
+export "C" fn weir_rt_sys_run(
+    op: i64,
+    a: usize,
+    b: usize,
+    len: i64,
+    b2: usize,
+    len2: i64,
+    x: i64,
+    y: i64,
+    out: usize,
+) with Alloc, Futex, Heap, Host {
+    // Three that never wait. A clock's answer is the number alone.
+    if op == NOW || op == REALTIME {
+        let to: At<i64> = At(out);
+        *to.get() = read_clock(op);
+        return
+    };
+    if op == GETRANDOM { return random(b, len) };
+    let p = asked(Pending { op, a, b, len, b2, len2, x, y, seen: 0 });
+    if is_real() { return give(out, run_real(p.get())) };
+    enter();
+    if !sim_enabled(p.0) {
+        if *in_par() == 0 { deadlock() };
+        block_on(DEVICE, p.0, 0)
+    };
+    let _ = slept(p.get(), At(0));
+    let r = simulate(p);
+    leave();
+    give(out, r)
+}
+
+fn read_clock(op: i64) -> i64 with Futex, Host {
+    if is_real() { return if op == NOW { clock() } else { wall_clock() } };
+    enter();
+    let t = if op == NOW { sim_clock() } else { sim_wall_clock() };
+    leave();
+    t
+}
+
+fn random(to: usize, len: i64) with Futex, Host {
+    if is_real() {
+        // It fails only where the kernel has none or the address is bad, which no program handles.
+        if entropy(to, len) != 0 { halt("the device's entropy could not be read (getrandom)") };
+        return
+    };
+    enter();
+    sim_entropy(to, len);
+    leave()
+}
+
+fn run_real(p: &mut Pending) -> Answer with Alloc, Futex, Heap, Host {
+    will_run(p);
+    let (ok, val) = if mine().seat == 0 && mine().depth == 0 { call(p) } else { run_seated(p) };
+    if ok { did_run(p, val) };
+    result(ok, val)
+}
+
+// The call itself, on a thread with no worker and no lock.
+fn call(p: &Pending) -> (Bool, i64) with Alloc, Futex, Heap, Host {
+    let op = crossing(p);
+    let val = own_val();
+    flush();
+    let ok = around_kernel(|| run(op, val.0) != 0);
+    (ok, *val.get())
+}
+
+// Has `f` wait in the kernel with this thread's turn, if it takes turns, given to another. Without
+// the runtime's lock.
+fn around_kernel<T>(f: fn() -> T with Host) -> T with Alloc, Futex, Heap, Host {
+    if mine().serial.is_none() { return f() };
+    enter();
+    give_turn();
+    leave();
+    let r = f();
+    enter();
+    regain_turn();
+    leave();
+    r
+}
+
+// On this thread's worker. A thread in the kernel reaps its own completions alone, so its worker
+// runs the op, and it pumps meanwhile. One that can have no worker makes the call after all.
+fn run_seated(p: &Pending) -> (Bool, i64) with Alloc, Futex, Heap, Host {
+    enter();
+    give_turn();
+    let r = if sit() == 0 {
+        let ran = submit_here(p).1;
+        while !ran.get().done { pump_locked() };
+        (ran.get().tag == 0, ran.get().val)
+    } else {
+        run_blocking(p)
+    };
+    regain_turn();
+    leave();
+    r
+}
+
+// Submits `p` on this thread's worker: its key, and where its result comes.
+fn submit_here(p: &Pending) -> (usize, At<Ran>) with Alloc, Futex, Heap, Host {
+    let ran = own_ran();
+    *ran.get() = Ran { tag: 0, val: 0, done: false };
+    let key = new_key(At(0), 0, ran);
+    submit_as(p, key);
+    (key, ran)
+}
+
+// ── `sys_try` ──
+
+// One attempt that never waits: whether the op completed.
+export "C" fn weir_rt_sys_try(
+    op: i64,
+    a: usize,
+    b: usize,
+    len: i64,
+    b2: usize,
+    len2: i64,
+    x: i64,
+    y: i64,
+    out: usize,
+) -> Bool with Alloc, Futex, Host {
+    let p = asked(Pending { op, a, b, len, b2, len2, x, y, seen: 0 });
+    if is_real() {
+        let val = own_val();
+        *val.get() = 0;
+        let r = attempt(crossing(p.get()), val.0);
+        if r != 0 { give(out, result(0 < r, *val.get())) };
+        return r != 0
+    };
+    enter();
+    if !sim_enabled(p.0) {
+        leave();
+        return false
+    };
+    let r = simulate(p);
+    leave();
+    give(out, r);
+    true
+}
+
+// ── `sys_run_in` ──
+
+// `sys_run` until `t` is cancelled: whether the op ran. Of a cancel and a completion that is there,
+// the completion is first on the real device, and a coin says on the simulated one.
+export "C" fn weir_rt_sys_run_in(
+    t: usize,
+    op: i64,
+    a: usize,
+    b: usize,
+    len: i64,
+    b2: usize,
+    len2: i64,
+    x: i64,
+    y: i64,
+    out: usize,
+) -> Bool with Alloc, Futex, Heap, Host {
+    let t = table(t);
+    let p = asked(Pending { op, a, b, len, b2, len2, x, y, seen: 0 });
+    t.get().blocking.fetch_add(1, SeqCst);
+    let r = if is_real() { real_until(p, t) } else { simulated_until(p, t) };
+    t.get().blocking.fetch_sub(1, SeqCst);
+    if let Some(r) = r { give(out, r) };
+    r.is_some()
+}
+
+fn simulated_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Alloc, Futex, Heap, Host {
+    enter();
+    let runs = !is_cancelled(t);
+    if runs && !sim_enabled(p.0) {
+        if *in_par() == 0 { deadlock() };
+        wait_run(RunIn { p: p.0, ran: At(0), table: t });
+        runs = sim_enabled(p.0) && !cancel_wins(t)
+    };
+    let r = if runs && slept(p.get(), t) { Some(simulate(p)) } else { None };
+    leave();
+    r
+}
+
+fn wait_run(w: RunIn) with Alloc, Futex, Heap, Host {
+    let at = own_run_in();
+    *at.get() = w;
+    block_on(RUN_IN, at.0, 0)
+}
+
+fn real_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Alloc, Futex, Heap, Host {
+    will_run(p.get());
+    // What `slot_cancel_all` signals is made before the cancel is read, and it cancels before it
+    // reads that, so one of the two sees the other.
+    let by = signal_of(t);
+    if is_cancelled(t) { return None };
+    let r = if mine().seat == 0 && mine().depth == 0 {
+        flush();
+        let op = crossing(p.get());
+        let val = own_val();
+        until_signal(around_kernel(|| run_until(op, val.0, by)))
+    } else {
+        until_seated(p, t, by)
+    };
+    if let Some((ok, val)) = r {
+        if ok { did_run(p.get(), val) };
+        return Some(result(ok, val))
+    };
+    None
+}
+
+// What `run_until` answered, `None` for the signal.
+fn until_signal(r: i32) -> Option<(Bool, i64)> {
+    if r < 0 { None } else { Some((r == 1, *own_val().get())) }
+}
+
+// The descriptor by which the calls in `t` with no worker are told of its cancel.
+fn signal_of(t: At<Table>) -> i32 with Host {
+    let signal = &t.get().signal;
+    let was = signal.load(SeqCst);
+    if was != 0 { return (was -% 1).wrap() };
+    let made = signal_new();
+    if made < 0 { halt("a `sys_run_in` cancel descriptor could not be made") };
+    match signal.compare_exchange(0, i64::from(made) +% 1, SeqCst, SeqCst) {
+        Ok(_) => made,
+        Err(other) => {
+            signal_close(made);
+            (other -% 1).wrap()
+        },
+    }
+}
+
+fn until_seated(p: At<Pending>, t: At<Table>, by: i32) -> Option<(Bool, i64)> with
+    Alloc,
+    Futex,
+    Heap,
+    Host,
+{
+    enter();
+    let r = if sit() == 0 {
+        let (key, ran) = submit_here(p.get());
+        wait_run(RunIn { p: p.0, ran, table: t });
+        let ran = ran.get();
+        let asks = !ran.done;
+        if asks {
+            let seat = mine().seat;
+            lock_worker(seat);
+            ask(key);
+            unlock_worker(seat);
+            give_turn();
+            while !ran.done { pump_locked() };
+            regain_turn()
+        };
+        if asks && ran.tag != 0 && ran.val == ECANCELED {
+            None
+        } else {
+            Some((ran.tag == 0, ran.val))
+        }
+    } else {
+        // No worker is to be had.
+        let op = crossing(p.get());
+        let val = own_val();
+        give_turn();
+        flush();
+        let r = unlocked(|| run_until(op, val.0, by));
+        regain_turn();
+        until_signal(r)
+    };
+    leave();
+    r
+}

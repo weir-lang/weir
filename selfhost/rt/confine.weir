@@ -1,0 +1,416 @@
+// `weir build --confine` (docs/systems.md §26): the process gives up, for good, what the program's
+// root authority does not hold. Landlock keeps files to the directories it was handed, and a filter
+// of system calls refuses the rest, to the program's C as to its Weir.
+//
+// It runs before any thread starts, and only where the program was built confined.
+use std::buf::{Buf};
+use std::bytes::{put_int};
+use rt::errno::{name_of};
+use rt::handed::{directories, named, open};
+use rt::paths::{AARCH64, AGAIN, CLOEXEC, Errno, Files, HERE, INVAL, Name, Opened, PATH, X86_64};
+use rt::paths::{directory, done, failure, known, machine, syscall};
+use rt::sys::{At, halt};
+
+// What the root may hold, of what can be kept from it.
+const NET: i64 = 1;
+
+const FILES: i64 = 2;
+
+pub effect Kernel {
+    // Landlock's version here, and a set of rules over `rights`: files, ports, scopes.
+    fn landlock() -> Result<i64, Errno>;
+    fn ruleset(rights: &[u64; 3]) -> Result<i32, Errno>;
+    // Allows `rights` beneath directory `dir`.
+    fn allow(rules: i32, dir: i32, rights: u64) -> Result<Unit, Errno>;
+    // Holds this thread to `rules`, or every one.
+    fn enter(rules: i32, all: Bool) -> Result<Unit, Errno>;
+    fn no_new_privileges() -> Result<Unit, Errno>;
+    // Installs the program at `filter`, C's `sock_fprog`, on every thread.
+    fn filter(filter: usize) -> Result<Unit, Errno>;
+    // Has the device wait by epoll: `false` where a ring is in use.
+    fn no_rings() -> Bool;
+    // The text C keeps for `e`.
+    fn said(e: Errno) -> &[u8];
+}
+
+// Landlock's calls have one number on every architecture.
+const CREATE: i64 = 444;
+
+const ADD_RULE: i64 = 445;
+
+const RESTRICT: i64 = 446;
+
+const VERSION: i64 = 1;
+
+const BENEATH: i64 = 1;
+
+const EVERY_THREAD: i64 = 8;
+
+extern "C" fn c_create(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    rights: Option<&[u64; 3]>,
+    size: usize,
+    how: i64,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_add_rule(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    rules: i64,
+    kind: i64,
+    rule: &[u8; 12],
+    how: i64,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_restrict(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    rules: i64,
+    how: i64,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_seccomp(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    mode: i64,
+    how: i64,
+    filter: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 with {block} link "prctl";
+
+extern "C" fn c_pin() -> i32 with {block} link "weir_dev_pin_epoll";
+
+const NO_NEW_PRIVS: i32 = 38;
+
+const MODE_FILTER: i64 = 1;
+
+const FILTER_TSYNC: i64 = 1;
+
+handler LinuxKernel: link shared for Kernel {
+    fn landlock() {
+        known(c_create(syscall(), CREATE, None, 0, VERSION))
+    }
+    fn ruleset(rights) {
+        known(c_create(syscall(), CREATE, Some(rights), 24, 0)).map(|fd| fd.wrap::<i32>())
+    }
+    fn allow(rules, dir, rights) {
+        // C's packed struct of the two.
+        let r = [0u8; 12];
+        store_le(&mut r, 0, rights);
+        store_le(&mut r, 8, dir);
+        known(c_add_rule(syscall(), ADD_RULE, i64::from(rules), BENEATH, &r, 0)).map(|_| ())
+    }
+    fn enter(rules, all) {
+        let how = if all { EVERY_THREAD } else { 0 };
+        known(c_restrict(syscall(), RESTRICT, i64::from(rules), how)).map(|_| ())
+    }
+    fn no_new_privileges() {
+        done(c_prctl(NO_NEW_PRIVS, 1, 0, 0, 0))
+    }
+    fn filter(filter) {
+        let n = if machine() == AARCH64 { 277 } else { 317 };
+        let r = c_seccomp(syscall(), n, MODE_FILTER, FILTER_TSYNC, filter);
+        // Above 0 it names a thread it could not reach.
+        if r == 0 { Ok(()) } else if r < 0 { Err(failure()) } else { Err(AGAIN) }
+    }
+    fn no_rings() {
+        c_pin() != 0
+    }
+    fn said(e) {
+        name_of(e.0).as_bytes()
+    }
+}
+
+// ── Landlock ──
+
+// The rights over files version `abi` knows: 13 at first, then to link across directories (2), to cut
+// a file (3), a device's own calls (5), sockets by a path (9).
+fn rights(abi: i64) -> u64 {
+    let since = |v: i64, bit: u64| if v <= abi { bit } else { 0 };
+    0x1FFF | since(2, 1 << 13) | since(3, 1 << 14) | since(5, 1 << 15) | since(9, 1 << 16)
+}
+
+const EXECUTE: u64 = 1;
+
+// To bind and to connect by TCP, in version 4.
+const TCP: u64 = 3;
+
+// Abstract sockets and signals beyond the domain, in version 6.
+const SCOPES: u64 = 3;
+
+// The directories the program was handed: the working one, those named to it, and the directory
+// part of each path in its arguments. Every right but to run what is there.
+fn grant(rules: i32, rights: u64) -> Result<Unit, Errno> with Alloc, Files, Kernel {
+    let all = rights & !EXECUTE;
+    let here = Opened { fd: openat(HERE, Name::of(b".\0"), PATH | CLOEXEC | directory(), 0)? };
+    allow(rules, here.fd, all)?;
+    for fd in directories() { allow(rules, fd, all)? };
+    for path in named() {
+        // Where there is none, the program learns that as it opens it.
+        let fd = open(path, PATH).ok() ?? continue;
+        let d = Opened { fd };
+        allow(rules, d.fd, all)?
+    };
+    Ok(())
+}
+
+// Confines the process by Landlock, version `abi`, or says what the kernel refused.
+fn restrict(abi: i64, held: i64) -> Result<Unit, (&[u8], Errno)> with Alloc, Files, Kernel {
+    let rights = rights(abi);
+    let net = if 4 <= abi && held & NET == 0 { TCP } else { 0 };
+    let rules = ruleset(&[rights, net, if 6 <= abi { SCOPES } else { 0 }]);
+    let fd = rules.map_err(|e| (b"Landlock refused the ruleset", e))?;
+    let rules = Opened { fd };
+    entered(rules.fd, if held & FILES != 0 { Some(rights) } else { None }).map_err(|e| {
+        (b"Landlock refused the working directory's rule or the domain", e)
+    })
+}
+
+fn entered(rules: i32, granted: Option<u64>) -> Result<Unit, Errno> with Alloc, Files, Kernel {
+    if let Some(rights) = granted { grant(rules, rights)? };
+    match enter(rules, true) {
+        // A version that knows no such flag: every later thread inherits this one's domain.
+        Err(INVAL) => enter(rules, false),
+        r => r,
+    }
+}
+
+// ── The filter ──
+//
+// A list of what is denied, by what authority would allow it: never a list of what C's library
+// happens to call today.
+
+// What no authority of a root grants.
+const NEVER: i64 = 0;
+
+// Arm never had the call.
+const NONE: u32 = u32::MAX;
+
+// A call's authority, and its number on x86-64 and on Arm.
+const DENIED: [(i64, u32, u32); 63] = [
+    (NET, 41, 198), // socket
+    (NET, 53, 199), // socketpair
+    (NET, 49, 200), // bind
+    (NET, 50, 201), // listen
+    (NET, 42, 203), // connect
+    (NET, 43, 202), // accept
+    (NET, 288, 242), // accept4
+    (FILES, 2, NONE), // open
+    (FILES, 85, NONE), // creat
+    (FILES, 83, NONE), // mkdir
+    (FILES, 133, NONE), // mknod
+    (FILES, 87, NONE), // unlink
+    (FILES, 84, NONE), // rmdir
+    (FILES, 82, NONE), // rename
+    (FILES, 264, 38), // renameat
+    (FILES, 86, NONE), // link
+    (FILES, 88, NONE), // symlink
+    (FILES, 257, 56), // openat
+    (FILES, 437, 437), // openat2
+    (FILES, 304, 265), // open_by_handle_at
+    (FILES, 258, 34), // mkdirat
+    (FILES, 259, 33), // mknodat
+    (FILES, 263, 35), // unlinkat
+    (FILES, 316, 276), // renameat2
+    (FILES, 265, 37), // linkat
+    (FILES, 266, 36), // symlinkat
+    (FILES, 76, 45), // truncate
+    (NEVER, 57, NONE), // fork
+    (NEVER, 58, NONE), // vfork
+    (NEVER, 90, NONE), // chmod
+    (NEVER, 92, NONE), // chown
+    (NEVER, 94, NONE), // lchown
+    (NEVER, 132, NONE), // utime
+    (NEVER, 235, NONE), // utimes
+    (NEVER, 261, NONE), // futimesat
+    (NEVER, 452, 452), // fchmodat2
+    (NEVER, 442, 442), // mount_setattr
+    (NEVER, 428, 428), // open_tree
+    (NEVER, 429, 429), // move_mount
+    (NEVER, 430, 430), // fsopen
+    (NEVER, 431, 431), // fsconfig
+    (NEVER, 432, 432), // fsmount
+    (NEVER, 433, 433), // fspick
+    (NEVER, 59, 221), // execve
+    (NEVER, 322, 281), // execveat
+    (NEVER, 101, 117), // ptrace
+    (NEVER, 310, 270), // process_vm_readv
+    (NEVER, 311, 271), // process_vm_writev
+    (NEVER, 425, 425), // io_uring_setup
+    (NEVER, 426, 426), // io_uring_enter
+    (NEVER, 427, 427), // io_uring_register
+    (NEVER, 268, 53), // fchmodat
+    (NEVER, 260, 54), // fchownat
+    (NEVER, 280, 88), // utimensat
+    (NEVER, 188, 5), // setxattr
+    (NEVER, 189, 6), // lsetxattr
+    (NEVER, 197, 14), // removexattr
+    (NEVER, 198, 15), // lremovexattr
+    (NEVER, 80, 49), // chdir
+    (NEVER, 161, 51), // chroot
+    (NEVER, 165, 40), // mount
+    (NEVER, 166, 39), // umount2
+    (NEVER, 155, 41), // pivot_root
+];
+
+const CLONE3: u32 = 435;
+
+const CLONE_THREAD: u32 = 0x1_0000;
+
+const PERM: u32 = 1;
+
+const NOSYS: u32 = 38;
+
+// The kernel's little machine: load a word of the call, compare, answer.
+const LOAD: u32 = 0x20;
+
+const EQUAL: u32 = 0x15;
+
+const AT_LEAST: u32 = 0x35;
+
+const ANY_BIT: u32 = 0x45;
+
+const RETURN: u32 = 0x06;
+
+// The call's words: its number, the architecture, the low half of its first argument.
+const NUMBER: u32 = 0;
+
+const ARCHITECTURE: u32 = 4;
+
+const FIRST: u32 = 16;
+
+const KILL: u32 = 0x8000_0000;
+
+const FAIL: u32 = 0x5_0000;
+
+const PASS: u32 = 0x7FFF_0000;
+
+const STEPS: usize = 256;
+
+// C's `sock_fprog`, and the steps it points to.
+struct Program: forget {
+    len: usize,
+    at: usize,
+    steps: [u64; STEPS],
+}
+
+static FILTER: Program;
+
+impl Program {
+    // Does `code` with `k`; a comparison skips `yes` steps where it holds, `no` where not.
+    fn step(&mut self, code: u32, k: u32, yes: u64, no: u64) {
+        let at = self.len;
+        if STEPS <= at { halt("--confine: the filter has more steps than its room") };
+        self.steps[at] = u64::from(code) | yes << 16 | no << 24 | u64::from(k) << 32;
+        self.len = at + 1
+    }
+
+    fn load(&mut self, word: u32) {
+        self.step(LOAD, word, 0, 0)
+    }
+
+    fn answer(&mut self, a: u32) {
+        self.step(RETURN, a, 0, 0)
+    }
+
+    // Answers `a` to call `n`.
+    fn on(&mut self, n: u32, a: u32) {
+        self.step(EQUAL, n, 0, 1);
+        self.answer(a)
+    }
+}
+
+// The filter for a root that holds `held`, at the address C takes it by.
+fn program(held: i64) -> usize {
+    let at: At<Program> = At::of(FILTER);
+    let p = at.get();
+    let x86 = machine() == X86_64;
+    p.at = at.0 +% 16;
+    p.load(ARCHITECTURE);
+    p.step(EQUAL, 0xC000_0000 | machine(), 1, 0);
+    p.answer(KILL);
+    p.load(NUMBER);
+    if x86 {
+        // The table of x32, in this one's upper half.
+        p.step(AT_LEAST, 0x4000_0000, 0, 1);
+        p.answer(KILL)
+    };
+    for &(by, there, arm) in &DENIED {
+        let n = if x86 { there } else { arm };
+        if held & by == 0 && n != NONE { p.on(n, FAIL | PERM) }
+    };
+    // Its flags are in memory, which no filter reads: C's library asks `clone` instead, and may make
+    // a thread but no process.
+    p.on(CLONE3, FAIL | NOSYS);
+    p.step(EQUAL, if x86 { 56 } else { 220 }, 0, 3);
+    p.load(FIRST);
+    p.step(ANY_BIT, CLONE_THREAD, 1, 0);
+    p.answer(FAIL | PERM);
+    p.answer(PASS);
+    at.0
+}
+
+// ── The seam ──
+
+// Why the process cannot be confined, a text of C's: its last byte stays the NUL it started as.
+struct Why: forget {
+    text: [u8; 256],
+    len: usize,
+}
+
+static WHY: Why;
+
+impl Why {
+    fn put(&mut self, b: &[u8]) {
+        for &c in b {
+            let at = self.len;
+            if at < 255 {
+                self.text[at] = c;
+                self.len = at + 1
+            }
+        }
+    }
+}
+
+// `parts` in a row behind the option's name.
+fn why(parts: &[&[u8]]) -> usize {
+    let w: At<Why> = At::of(WHY);
+    w.get().put(b"--confine: ");
+    for &b in parts { w.get().put(b) };
+    w.0
+}
+
+fn confine(held: i64) -> Result<Unit, usize> with Alloc, Files, Kernel {
+    if machine() != X86_64 && machine() != AARCH64 {
+        return Err(why(&[b"the runtime's seccomp filter is built for x86_64 and aarch64 only"]))
+    };
+    if !no_rings() {
+        const RINGS: &[u8] = b"io_uring's operations bypass seccomp, so a confined binary runs on ";
+        return Err(why(&[RINGS, b"epoll; unset WEIR_DEVICE=uring"]))
+    };
+    let abi = landlock();
+    if held & FILES != 0 && !(abi is Ok(2..)) {
+        const NEEDS: &[u8] = b"the program holds files, which needs Landlock ABI 2 (Linux 5.19); this kernel";
+        return Err(match abi {
+            Err(e) => why(&[NEEDS, b" has no Landlock (", said(e), b")"]),
+            Ok(v) => {
+                let n: Buf<u8> = Buf::new();
+                put_int(&mut n, Int::from(v));
+                why(&[NEEDS, b"'s is ABI ", n.as_slice()])
+            },
+        })
+    };
+    let refused = |what: &[u8], e: Errno| why(&[what, b" (", said(e), b")"]);
+    no_new_privileges().map_err(|e| refused(b"the kernel refused PR_SET_NO_NEW_PRIVS", e))?;
+    if let Ok(v) = abi { restrict(v, held).map_err(|(what, e)| refused(what, e))? };
+    filter(program(held)).map_err(|e| {
+        refused(b"the kernel refused the seccomp filter (CONFIG_SECCOMP_FILTER)", e)
+    })
+}
+
+// Confines the process to `held`, NET and FILES of it: 0, or why it cannot be, a text of C's.
+export "C" fn weir_dev_confine(held: i64) -> usize with Alloc, Files, Kernel {
+    confine(held).err() ?? 0
+}

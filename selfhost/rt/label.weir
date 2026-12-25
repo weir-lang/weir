@@ -1,0 +1,74 @@
+// Labels (`slot_label`): the process of a simulated world each continuation is of. What a thread puts
+// in a table takes the thread's label, and the thread takes that of what it takes out. A label of 0
+// is kept nowhere, so a table that never labels pays one load.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::option::{};
+use rt::futex::{Futex};
+use rt::shard::{my_shard};
+use rt::slots::{Frame, Labelled, Table, table};
+use rt::sys::{At, Heap};
+use rt::wait::{enter, leave};
+
+// `k` enters `t` from this thread.
+#[inline]
+pub fn label_in(t: At<Table>, k: At<Frame>) with Alloc, Futex, Heap {
+    let label = my_shard(t).get().label;
+    if label != 0 { keep(t.get(), Labelled { k, label }) }
+}
+
+#[inline(never)]
+fn keep(t: &mut Table, l: Labelled) with Alloc, Futex {
+    enter();
+    t.labels.push(l);
+    t.labelled.store(t.labels.len(), Release);
+    leave()
+}
+
+// `k` leaves `t` for this thread.
+#[inline]
+pub fn label_out(t: At<Table>, k: At<Frame>) with Alloc, Futex, Heap {
+    let label = if t.get().labelled.load(Acquire) == 0 { 0i64 } else { taken(t.get(), k) };
+    my_shard(t).get().label = label
+}
+
+#[inline(never)]
+fn taken(t: &mut Table, k: At<Frame>) -> i64 with Futex {
+    enter();
+    let label = 0i64;
+    if let Some(i) = t.labels.iter().position(|l| l.k.0 == k.0) {
+        if i < t.labels.len() { label = t.labels.swap_remove(i).label };
+        t.labelled.store(t.labels.len(), Release)
+    };
+    leave();
+    label
+}
+
+// That of `k`, in `t`. Under the runtime's lock.
+pub fn label_of(t: At<Table>, k: At<Frame>) -> i64 {
+    match t.get().labels.iter().find(|l| l.k.0 == k.0) {
+        Some(l) => l.label,
+        None => 0,
+    }
+}
+
+// This thread's label is `label` from now on. What it was.
+export "C" fn weir_rt_slot_label(t: usize, label: i64) -> i64 with Alloc, Futex, Heap {
+    let me = my_shard(table(t)).get();
+    let was = me.label;
+    me.label = label;
+    was
+}
+
+// Whether `slot_kill` ended this thread's label.
+export "C" fn weir_rt_slot_killed(t: usize) -> Bool with Alloc, Futex, Heap {
+    is_killed(table(t))
+}
+
+pub fn is_killed(t: At<Table>) -> Bool with Alloc, Futex, Heap {
+    let label = my_shard(t).get().label;
+    enter();
+    let dead = t.get().killed.contains(&label);
+    leave();
+    dead
+}

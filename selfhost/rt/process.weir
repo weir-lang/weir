@@ -1,0 +1,575 @@
+// How a program linked with no C library starts, starts threads and ends, on Linux and x86-64.
+//
+// A thread's own storage is found from a register of the CPU's: it lies below the address that it
+// holds, or on another machine above. What the linker laid out for each thread (PT_TLS) is copied
+// there. Beside it is the thread's control block. A thread that this file starts has one
+// mapping: a guard that no access is allowed to, its stack, the stack of its fault handlers, its
+// storage and its block. The kernel writes the thread's number in the block, and zeroes and wakes it
+// once the thread is over.
+use std::raw::{fn_addr, ptr_addr, ptr_from_addr};
+use std::iter::{Iterator};
+use std::num::{};
+use rt::libc::{wide};
+use rt::linux::{CLOCK_GETTIME, EXIT_GROUP, FUTEX, MADVISE, MMAP, MPROTECT, MUNMAP, READS_CLOCK};
+use rt::linux::{IS_ABOVE, SET_TID_ADDRESS, call, set_thread};
+use rt::sys::{At, copy, zero};
+use rt::words::{set_words};
+
+// ── The program's storage of each thread ──
+
+// Where the first bytes of it are, how many, how many with the zeros after them, and what the whole
+// is aligned to.
+struct Image: copy {
+    from: usize,
+    len: usize,
+    whole: usize,
+    align: usize,
+}
+
+struct Process {
+    image: Image,
+    environment: At<usize>,
+    // The kernel's own code for reading a clock, or 0.
+    clock: usize,
+    // What to run as the process ends, the last first, and how many.
+    at_exit: [usize; 32],
+    exits: Atomic<usize>,
+    // What to run with a thread's value of each key as the thread ends.
+    keys: [usize; 8],
+    keyed: Atomic<usize>,
+    // Mappings of threads that are over, all of one size, or 0: to start one takes the kernel less.
+    spare: [Atomic<usize>; 8],
+}
+
+static PROCESS: Process;
+
+fn process() -> &mut Process {
+    At::of(PROCESS).get()
+}
+
+// A thread's control block. The first word, its own address, and the sixth, where compiled code may
+// look for a number to guard its frames with, are the machine's convention.
+struct Block: forget {
+    own: usize,
+    _unused: [usize; 4],
+    _canary: usize,
+    // Not 0 while the thread is.
+    number: Atomic<u32>,
+    detached: Bool,
+    // Its mapping, 0 for the first thread's, and of that its stack's part.
+    map: usize,
+    mapped: usize,
+    stack: usize,
+    stacked: usize,
+    run: usize,
+    with_: usize,
+    // Its value of each key.
+    values: [usize; 8],
+}
+
+// This thread's, kept in its storage, since no code here reads the register.
+#[thread_local]
+static BLOCK: At<Block>;
+
+fn own_block() -> &mut At<Block> {
+    At::of(BLOCK).get()
+}
+
+fn up(n: usize, align: usize) -> usize {
+    (n +% align -% 1) & (0 -% align)
+}
+
+pub const PAGE: usize = 4096;
+
+// What a thread's storage takes beside its block.
+fn beside() -> usize {
+    let i = &process().image;
+    let own = up(up(i.whole, i.align), 64);
+    if IS_ABOVE { own +% up(HEAD, i.align) +% i.align } else { own }
+}
+
+// What the two words above the address that the register holds take, where the storage follows them.
+const HEAD: usize = 16;
+
+// What the register is to hold for the thread of block `b`.
+fn held(b: At<Block>) -> usize {
+    if IS_ABOVE { b.0 +% size_of::<Block>() } else { b.0 }
+}
+
+// Lays out the block and the storage, zeros at first, which end at `end`.
+fn lay_out(end: usize) -> At<Block> {
+    let i = process().image;
+    let align = if i.align < 64 { 64usize } else { i.align };
+    if IS_ABOVE {
+        let from = up(HEAD, i.align);
+        let at = end -% i.whole -% from & (0 -% align);
+        if i.len != 0 { copy(i.from, at +% from, i.len) };
+        let b: At<Block> = At(at -% size_of::<Block>());
+        b.get().own = b.0;
+        return b
+    };
+    let at = end -% size_of::<Block>() & (0 -% align);
+    if i.len != 0 { copy(i.from, at -% up(i.whole, i.align), i.len) };
+    let b: At<Block> = At(at);
+    b.get().own = at;
+    b
+}
+
+// ── The kernel's calls ──
+
+const GUARD_INSTALL: usize = 102;
+
+// MAP_PRIVATE, _ANONYMOUS, _NORESERVE, and _STACK, by which the kernel gives none of it 2 MiB at once.
+const ANONYMOUS: usize = 0x02 | 0x20 | 0x4000 | 0x2_0000;
+
+pub fn map(n: usize) -> usize {
+    let at = call(MMAP, 0, n, 3, ANONYMOUS, wide(-1), 0);
+    if at < 0 && -4096 < at { 0 } else { at.wrap() }
+}
+
+pub fn unmap(at: usize, n: usize) {
+    let _ = call(MUNMAP, at, n, 0, 0, 0, 0);
+}
+
+// ── The start ──
+
+const AT_PHDR: usize = 3;
+
+const AT_PHNUM: usize = 5;
+
+const PT_TLS: u32 = 7;
+
+const PT_PHDR: u32 = 6;
+
+// A program header of ELF's 64-bit files.
+struct Header: forget {
+    kind: u32,
+    _flags: u32,
+    _offset: usize,
+    address: usize,
+    _physical: usize,
+    len: usize,
+    whole: usize,
+    align: usize,
+}
+
+// Reads the image from the headers that the kernel, after the environment on the first stack, says
+// the place of.
+fn read_image(environment: At<usize>) {
+    process().environment = environment;
+    let w = environment;
+    while *w.get() != 0 { w = w.nth(1) };
+    let pair = w.nth(1);
+    let headers: At<Header> = At(0);
+    let n = 0usize;
+    while *pair.get() != 0 {
+        match *pair.get() {
+            AT_PHDR => headers = At(*pair.nth(1).get()),
+            AT_PHNUM => n = *pair.nth(1).get(),
+            AT_SYSINFO_EHDR => process().clock = kernels_clock(*pair.nth(1).get()),
+            _ => (),
+        };
+        pair = pair.nth(2)
+    };
+    // How far the program lies from where it was linked for.
+    let moved = 0usize;
+    for i in 0..n {
+        let h = headers.nth(i).get();
+        if h.kind == PT_PHDR { moved = headers.0 -% h.address }
+    };
+    process().image = Image { from: 0, len: 0, whole: 0, align: 64 };
+    for i in 0..n {
+        let h = headers.nth(i).get();
+        if h.kind == PT_TLS {
+            process().image = Image {
+                from: h.address +% moved,
+                len: h.len,
+                whole: h.whole,
+                align: if h.align == 0 { 1 } else { h.align },
+            }
+        }
+    }
+}
+
+// ── The clock ──
+//
+// The kernel maps a small shared library in each process, with a function that reads a
+// clock with no call of the kernel.
+
+const AT_SYSINFO_EHDR: usize = 33;
+
+const PT_LOAD: u32 = 1;
+
+const PT_DYNAMIC: u32 = 2;
+
+const DT_HASH: usize = 4;
+
+const DT_STRTAB: usize = 5;
+
+const DT_SYMTAB: usize = 6;
+
+struct Symbol: forget {
+    name: u32,
+    _info: u8,
+    _other: u8,
+    // Not 0 for one that is defined.
+    section: u16,
+    address: usize,
+    _size: usize,
+}
+
+// Of the library whose file lies at `at`; 0 where it has no such function.
+fn kernels_clock(at: usize) -> usize {
+    let first: At<usize> = At(at +% 32);
+    let headers: At<Header> = At(at +% *first.get());
+    let count: At<u16> = At(at +% 56);
+    let (moved, dynamic) = (0usize, 0usize);
+    for i in 0..usize::from(*count.get()) {
+        let h = headers.nth(i).get();
+        if h.kind == PT_LOAD && moved == 0 { moved = at +% h._offset -% h.address };
+        if h.kind == PT_DYNAMIC { dynamic = at +% h._offset }
+    };
+    let (names, symbols, hash) = (0usize, 0usize, 0usize);
+    let d: At<usize> = At(dynamic);
+    if d.is_none() { return 0 };
+    while *d.get() != 0 {
+        let v = *d.nth(1).get() +% moved;
+        match *d.get() {
+            DT_STRTAB => names = v,
+            DT_SYMTAB => symbols = v,
+            DT_HASH => hash = v,
+            _ => (),
+        };
+        d = d.nth(2)
+    };
+    if names == 0 || symbols == 0 || hash == 0 { return 0 };
+    // The second word of the hash table is how many symbols there are.
+    let n: At<u32> = At(hash +% 4);
+    for i in 0..usize::from(*n.get()) {
+        let s = At::<Symbol>(symbols).nth(i).get();
+        if s.section != 0 && is_text(names +% usize::from(s.name), READS_CLOCK) {
+            return s.address +% moved
+        }
+    };
+    0
+}
+
+fn is_text(at: usize, want: &[u8]) -> Bool {
+    let has: At<u8> = At(at);
+    for &c in want, i in 0.. { if *has.nth(i).get() != c { return false } };
+    *has.nth(want.len()).get() == 0
+}
+
+// Calls of what only an address names: the kernel's own code, and what runs as a thread or the
+// process ends.
+effect Calls {
+    fn read_clock(f: usize, clock: i32, to: usize) -> i32;
+    fn run(f: usize, with_: usize) -> usize;
+}
+
+extern "C" fn c_read_clock(
+    f: Ptr<u8> in foreign,
+    clock: i32,
+    to: usize,
+) -> i32 with {block} link *f;
+
+extern "C" fn c_run(f: Ptr<u8> in foreign, with_: usize) -> usize with {block} link *f;
+
+handler CCalls: link shared for Calls {
+    fn read_clock(f, clock, to) {
+        c_read_clock(ptr_from_addr(f), clock, to)
+    }
+    fn run(f, with_) {
+        c_run(ptr_from_addr(f), with_)
+    }
+}
+
+export "C" fn clock_gettime(clock: i32, to: usize) -> i32 with Calls {
+    let f = process().clock;
+    if f != 0 { return read_clock(f, clock, to) };
+    call(CLOCK_GETTIME, wide(clock), to, 0, 0, 0, 0).wrap()
+}
+
+// Where the value of the variable `name` starts, or 0; both end with a NUL.
+export "C" fn getenv(name: usize) -> usize {
+    let want: At<u8> = At(name);
+    let w = process().environment;
+    while *w.get() != 0 {
+        let has: At<u8> = At(*w.get());
+        let i = 0usize;
+        while *want.nth(i).get() != 0 && *has.nth(i).get() == *want.nth(i).get() { i +%= 1 };
+        if *want.nth(i).get() == 0 && *has.nth(i).get() == b'=' { return has.0 +% i +% 1 };
+        w = w.nth(1)
+    };
+    0
+}
+
+extern "C" fn c_main(argc: i32, argv: usize) -> i32 link "main" {
+    argc +% argv.wrap()
+}
+
+// What `_start` calls with the stack the kernel made: how many arguments, their addresses and a 0,
+// and those of the environment's variables and a 0.
+export "C" fn weir_rt_start(stack: usize) with Calls {
+    let words: At<usize> = At(stack);
+    let argc = *words.get();
+    let argv = words.nth(1);
+    read_image(argv.nth(argc +% 1));
+    // Nothing of a thread's own is used before its storage is there.
+    let n = up(beside() +% size_of::<Block>() +% 128, PAGE);
+    let at = map(n);
+    if at == 0 { exit_now(127) };
+    let b = lay_out(at +% n);
+    if !set_thread(held(b)) { exit_now(127) };
+    b.get().number.store(call(SET_TID_ADDRESS, b.0 +% NUMBER, 0, 0, 0, 0, 0).wrap(), Relaxed);
+    *own_block() = b;
+    set_words();
+    exit(c_main(argc.wrap(), argv.0))
+}
+
+// ── The end ──
+
+fn exit_now(status: i32) -> ! {
+    let _ = call(EXIT_GROUP, wide(status), 0, 0, 0, 0, 0);
+    loop {}
+}
+
+export "C" fn atexit(run: usize) -> i32 {
+    let p = process();
+    let i = p.exits.fetch_add(1, SeqCst);
+    if 32 <= i { return -1 };
+    p.at_exit[i & 31] = run;
+    0
+}
+
+export "C" fn exit(status: i32) with Calls {
+    let p = process();
+    let n = p.exits.swap(0, SeqCst);
+    while 0 < n {
+        n -%= 1;
+        let _ = Calls.run(p.at_exit[n & 31], 0);
+    };
+    exit_now(status)
+}
+
+pub export "C" fn exit_at_once(status: i32) link "_exit" {
+    exit_now(status)
+}
+
+// ── Threads ──
+
+// Of a thread to be: words 0 to 2 are, of one that is, its stack's lowest address, its size and its
+// guard's; word 3, whether nobody waits for its end.
+export "C" fn pthread_attr_init(how: usize) -> i32 {
+    let w: At<usize> = At(how);
+    for i in 0..7 { *w.nth(i).get() = 0 };
+    0
+}
+
+export "C" fn pthread_attr_destroy(_how: usize) -> i32 {
+    0
+}
+
+export "C" fn pthread_attr_setdetachstate(how: usize, is: i32) -> i32 {
+    let w: At<usize> = At(how);
+    *w.nth(3).get() = wide(is);
+    0
+}
+
+export "C" fn pthread_self() -> usize {
+    own_block().0
+}
+
+export "C" fn pthread_getattr_np(thread: usize, to: usize) -> i32 {
+    let b: At<Block> = At(thread);
+    let w: At<usize> = At(to);
+    // The kernel alone knows the first thread's.
+    if b.get().map == 0 { return ENOSYS };
+    *w.get() = b.get().stack;
+    *w.nth(1).get() = b.get().stacked;
+    *w.nth(2).get() = PAGE;
+    0
+}
+
+const ENOSYS: i32 = 38;
+
+export "C" fn pthread_attr_getstack(how: usize, lo: usize, size: usize) -> i32 {
+    let w: At<usize> = At(how);
+    let (to_lo, to_size): (At<usize>, At<usize>) = (At(lo), At(size));
+    *to_lo.get() = *w.get();
+    *to_size.get() = *w.nth(1).get();
+    0
+}
+
+export "C" fn pthread_attr_getguardsize(how: usize, size: usize) -> i32 {
+    let w: At<usize> = At(how);
+    let to: At<usize> = At(size);
+    *to.get() = *w.nth(2).get();
+    0
+}
+
+pub extern "C" fn c_clone(
+    flags: usize,
+    stack: usize,
+    tls: usize,
+    number: usize,
+    run: usize,
+    with_: usize,
+) -> i64 link "rt_clone" {
+    (flags +% stack +% tls +% number +% run +% with_).wrap()
+}
+
+// CLONE_VM, _FS, _FILES, _SIGHAND, _THREAD, _SYSVSEM, _SETTLS, _PARENT_SETTID, _CHILD_CLEARTID.
+const FLAGS: usize = 0x003D_0F00;
+
+// A resumed task runs on its thread's own stack, and chains of them are deep.
+const STACK: usize = 8 << 20;
+
+pub const HANDLERS: usize = 65_536;
+
+// Where the stack of this thread's fault handlers starts, a thread that this file started.
+pub fn handlers() -> usize {
+    let b = own_block().get();
+    b.stack +% b.stacked
+}
+
+// Where in a block its number is.
+const NUMBER: usize = 48;
+
+const EAGAIN: i32 = 11;
+
+// A thread's mapping, its guard set and its last `extra` bytes zeros, or 0.
+fn room(whole: usize, extra: usize) -> usize {
+    for s in &process().spare {
+        if s.load(Relaxed) == 0 { continue };
+        let at = s.swap(0, Acquire);
+        if at == 0 { continue };
+        zero(at +% whole -% extra, extra);
+        return at
+    };
+    let at = map(whole);
+    if at == 0 { return 0 };
+    // A guard that is no mapping of its own costs the kernel less, where it has them (Linux 6.13).
+    if call(MADVISE, at, PAGE, GUARD_INSTALL, 0, 0, 0) == 0 { return at };
+    if call(MPROTECT, at, PAGE, 0, 0, 0, 0) != 0 {
+        unmap(at, whole);
+        return 0
+    };
+    at
+}
+
+fn give_back(at: usize, whole: usize) {
+    for s in &process().spare {
+        if s.load(Relaxed) == 0 && s.compare_exchange(0, at, Release, Relaxed).is_ok() { return }
+    };
+    unmap(at, whole)
+}
+
+export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: usize) -> i32 {
+    let extra = up(beside() +% size_of::<Block>() +% 128, PAGE);
+    let whole = PAGE +% STACK +% HANDLERS +% extra;
+    let at = room(whole, extra);
+    if at == 0 { return EAGAIN };
+    let b = lay_out(at +% whole);
+    let t = b.get();
+    let asks: At<usize> = At(how);
+    t.detached = how != 0 && *asks.nth(3).get() != 0;
+    t.map = at;
+    t.mapped = whole;
+    t.stack = at +% PAGE;
+    t.stacked = STACK;
+    t.run = run;
+    t.with_ = with_;
+    // Before the thread runs, as it may be waited for by then.
+    let to: At<usize> = At(thread);
+    *to.get() = b.0;
+    let r = c_clone(
+        FLAGS,
+        at +% PAGE +% STACK,
+        held(b),
+        b.0 +% NUMBER,
+        ptr_addr(fn_addr(weir_rt_thread)),
+        b.0,
+    );
+    if r < 0 {
+        give_back(at, whole);
+        return (0 -% r).wrap()
+    };
+    0
+}
+
+// What a started thread runs first. The mapping of one that nobody waits for stays: the only such
+// are the device's, which never end.
+export "C" fn weir_rt_thread(at: usize) with Calls {
+    let b: At<Block> = At(at);
+    *own_block() = b;
+    let _ = Calls.run(b.get().run, b.get().with_);
+    end_values(b.get())
+}
+
+export "C" fn pthread_join(thread: usize, _result: usize) -> i32 {
+    let b: At<Block> = At(thread);
+    loop {
+        let n = b.get().number.load(Acquire);
+        if n == 0 { break };
+        // The kernel wakes it as a word that processes share.
+        let _ = call(FUTEX, b.0 +% NUMBER, 0, n.wrap(), 0, 0, 0);
+    };
+    give_back(b.get().map, b.get().mapped);
+    0
+}
+
+// ── Once, and at each thread's end ──
+
+const RUNNING: u32 = 1;
+
+const RAN: u32 = 2;
+
+export "C" fn pthread_once(state: usize, run: usize) -> i32 with Calls {
+    let s: At<Atomic<u32>> = At(state);
+    let s = s.get();
+    loop {
+        match s.compare_exchange(0, RUNNING, Acquire, Acquire) {
+            Ok(_) => {
+                let _ = Calls.run(run, 0);
+                s.store(RAN, Release);
+                let _ = call(FUTEX, state, 1, 0x7FFF_FFFF, 0, 0, 0);
+                return 0
+            },
+            Err(RAN) => return 0,
+            Err(_) => {
+                let _ = call(FUTEX, state, 0, 1, 0, 0, 0);
+            },
+        }
+    }
+}
+
+export "C" fn pthread_key_create(key: usize, end: usize) -> i32 {
+    let p = process();
+    let i = p.keyed.fetch_add(1, SeqCst);
+    if 8 <= i { return EAGAIN };
+    p.keys[i & 7] = end;
+    let to: At<u32> = At(key);
+    *to.get() = i.wrap();
+    0
+}
+
+export "C" fn pthread_setspecific(key: u32, v: usize) -> i32 {
+    own_block().get().values[usize::from(key) & 7] = v;
+    0
+}
+
+// Hands each value to its key's function, and again those that such a one set, a few times at most.
+fn end_values(b: &mut Block) with Calls {
+    for _ in 0..4 {
+        let any = false;
+        for (i, &end) in process().keys.iter().enumerate() {
+            let v = replace(&mut b.values[i & 7], 0);
+            if v != 0 && end != 0 {
+                let _ = Calls.run(end, v);
+                any = true
+            }
+        };
+        if !any { break }
+    }
+}

@@ -1,0 +1,175 @@
+// The runtime's lock, and how a thread that holds it waits and is woken.
+//
+// The lock is over what threads share and rarely touch: who waits, the simulated device, the ops in
+// flight that a table lists, the making of tables and shards. A thread may enter again while it is
+// in, since a program's code that the runtime runs may. What independent threads touch at every
+// step stays off it: a slot's tag, a shard's queue, a worker's keys, a program's lock.
+use std::iter::{Iterator};
+use std::num::{};
+use rt::futex::{Condition, Futex, Word, lock, try_lock, unlock};
+use rt::host::{Host};
+use rt::slots::{ALL, ALSO, Link, Shard, Waiter, mine, shared, shared_address, waiters_at};
+use rt::sys::{At};
+
+fn the_lock() -> Word {
+    Word::new(shared_address())
+}
+
+fn changed() -> Condition {
+    Condition::new(shared_address() +% 4)
+}
+
+#[inline]
+pub fn enter() with Futex {
+    let me = mine();
+    me.depth +%= 1;
+    if me.depth == 1 {
+        lock(the_lock());
+        if shared().exiting { hang() }
+    }
+}
+
+#[inline]
+pub fn leave() with Futex {
+    let me = mine();
+    me.depth -%= 1;
+    if me.depth == 0 { unlock(the_lock()) }
+}
+
+// Another thread ends the process.
+#[inline(never)]
+fn hang() with Futex {
+    loop { changed().wait(the_lock(), None) }
+}
+
+// Leaves the lock around a call that may take long, however often this thread entered.
+pub fn unlocked<T>(run: fn() -> T with Host) -> T with Futex, Host {
+    unlock(the_lock());
+    let r = run();
+    lock(the_lock());
+    r
+}
+
+export "C" fn weir_rt_enter() with Futex {
+    enter()
+}
+
+export "C" fn weir_rt_leave() with Futex {
+    leave()
+}
+
+// Takes the lock where no other thread has it.
+export "C" fn weir_rt_enter_now() -> Bool {
+    let me = mine();
+    if me.depth == 0 && !try_lock(the_lock()) { return false };
+    me.depth +%= 1;
+    true
+}
+
+// Takes the lock for good, so that only this thread prints and ends the process.
+export "C" fn weir_rt_end() with Futex {
+    enter();
+    shared().exiting = true
+}
+
+// Waits for a signal of `c` with the lock left, until `until` at the latest.
+fn wait_by(c: Condition, until: Option<i64>) with Futex, Host {
+    flush();
+    let me = mine();
+    let depth = me.depth;
+    me.depth = 0;
+    c.wait(the_lock(), until);
+    me.depth = depth;
+    if shared().exiting { hang() }
+}
+
+// Waits for the two words at `signal`.
+pub fn wait_at(signal: usize, until: Option<i64>) with Futex, Host {
+    wait_by(Condition::new(signal), until)
+}
+
+pub fn signal_at(signal: usize) with Futex {
+    Condition::new(signal).signal(false)
+}
+
+// Waits until any thread changed what others may wait for.
+pub fn wait_change() with Futex, Host {
+    let s = shared();
+    s.idle.fetch_add(1, SeqCst);
+    wait_by(changed(), None);
+    s.idle.fetch_sub(1, SeqCst);
+}
+
+pub fn tell_change() with Futex {
+    if shared().idle.load(SeqCst) != 0 { changed().signal(true) }
+}
+
+// Wakes the thread whose wait is `w`.
+pub fn wake_waiter(w: At<Waiter>) with Futex, Host {
+    let seat = w.get().seat;
+    if seat == 0 { return signal_at(w.0 +% 64) };
+    if seat != mine().seat { rouse(seat -% 1) }
+}
+
+export "C" fn weir_rt_wake_waiter(w: usize) with Futex, Host {
+    wake_waiter(At(w))
+}
+
+// ── Lists of waiters, by the place in one that is `at` bytes into it ──
+
+fn link_at(w: usize, at: usize) -> &mut Link {
+    let l: At<Link> = At(w +% at);
+    l.get()
+}
+
+// Puts `w` first in the list whose first is at `list`.
+pub fn insert(list: usize, w: At<Waiter>, at: usize) {
+    let first: At<usize> = At(list);
+    let l = link_at(w.0, at);
+    l.next = *first.get();
+    l.back = list;
+    if l.next != 0 { link_at(l.next, at).back = w.0 +% at };
+    *first.get() = w.0
+}
+
+// Takes `w` off the list it is in, if any.
+pub fn remove(w: At<Waiter>, at: usize) {
+    let l = link_at(w.0, at);
+    if l.back == 0 { return };
+    let before: At<usize> = At(l.back);
+    *before.get() = l.next;
+    if l.next != 0 { link_at(l.next, at).back = l.back };
+    l.back = 0
+}
+
+// Each waiter of the list that starts with `w`; the next is read before `w` is given.
+pub struct Waiters: forget {
+    w: usize,
+    at: usize,
+}
+
+pub fn all_waiters() -> Waiters {
+    let first: At<usize> = At(waiters_at());
+    Waiters { w: *first.get(), at: ALL }
+}
+
+pub fn waiters_from(w: usize) -> Waiters {
+    Waiters { w, at: ALSO }
+}
+
+impl Iterator for Waiters {
+    type Item = At<Waiter>;
+
+    fn next(&mut self) -> Option<At<Waiter>> {
+        if self.w == 0 { return None };
+        let w: At<Waiter> = At(self.w);
+        self.w = link_at(self.w, self.at).next;
+        Some(w)
+    }
+}
+
+// Whether a thread that waits on shard `s` was chosen or has something to take.
+pub fn may_look(w: &Waiter) -> Bool {
+    let s: At<Shard> = At(w.of);
+    s.get().len.load(SeqCst) > 0 || w.chosen.load(SeqCst) != 0
+}

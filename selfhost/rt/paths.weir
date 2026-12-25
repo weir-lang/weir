@@ -1,0 +1,668 @@
+// Paths beneath a directory (docs/core.md R-Path), and the calls of the kernel the file parts make.
+//
+// A path never leaves the directory it is resolved from: not by a `..`, not by a link, not by
+// another process's rename in between. Linux's `openat2` answers that whole. Where a kernel or a
+// sandbox has none, `walked` opens one name at a time, each from the descriptor of the one before.
+use std::buf::{Buf};
+use std::bytes::{};
+use std::cmp::{DeriveEq, Eq};
+use std::raw::{fn_addr, ptr_from_addr, slice_ptr};
+use rt::futex::{c_futex};
+use rt::sys::{At, bytes};
+
+// ── The calls ──
+
+// Why a call failed, by the kernel's number.
+pub struct Errno(pub i32): copy;
+
+impl Eq for Errno = DeriveEq;
+
+pub const NOENT: Errno = Errno(2);
+
+pub const INTR: Errno = Errno(4);
+
+pub const AGAIN: Errno = Errno(11);
+
+pub const EXIST: Errno = Errno(17);
+
+const XDEV: Errno = Errno(18);
+
+const NOTDIR: Errno = Errno(20);
+
+pub const ISDIR: Errno = Errno(21);
+
+pub const INVAL: Errno = Errno(22);
+
+pub const SPIPE: Errno = Errno(29);
+
+pub const RANGE: Errno = Errno(34);
+
+const NAMETOOLONG: Errno = Errno(36);
+
+pub const NOSYS: Errno = Errno(38);
+
+const LOOP: Errno = Errno(40);
+
+extern "C" fn errno_at() -> usize link "__errno_location" {
+    0
+}
+
+// The calling thread's last failure.
+pub fn failure() -> Errno {
+    let e: At<i32> = At(errno_at());
+    Errno(*e.get())
+}
+
+// Puts back what a signal handler's own calls overwrote.
+pub fn set_failure(e: Errno) {
+    let at: At<i32> = At(errno_at());
+    *at.get() = e.0
+}
+
+// What a call that answers -1 for a failure answered.
+pub fn known(r: i64) -> Result<i64, Errno> {
+    if r == -1 { Err(failure()) } else { Ok(r) }
+}
+
+fn descriptor(r: i32) -> Result<i32, Errno> {
+    if r < 0 { Err(failure()) } else { Ok(r) }
+}
+
+pub fn done(r: i32) -> Result<Unit, Errno> {
+    if r < 0 { Err(failure()) } else { Ok(()) }
+}
+
+fn moved(r: isize) -> Result<usize, Errno> {
+    if r < 0 { Err(failure()) } else { Ok(r.wrap::<usize>()) }
+}
+
+// A text C reads to its NUL, there for as long as the call it is given to, as whoever makes one
+// promises.
+pub struct Name(pub Ptr<u8> in foreign): copy;
+
+impl Name {
+    pub fn at(address: usize) -> Name {
+        // SAFETY: the promise above.
+        unsafe { Name(ptr_from_addr(address)) }
+    }
+
+    // `b`, whose last byte is a NUL.
+    pub fn of(b: &[u8]) -> Name {
+        // SAFETY: the promise above.
+        unsafe { Name(slice_ptr(b)) }
+    }
+}
+
+// What `statx` writes; `Stat`'s methods read it.
+pub struct Stat {
+    raw: [u8; 256],
+}
+
+pub effect Files {
+    fn openat(dir: i32, path: Name, flags: i32, mode: u32) -> Result<i32, Errno>;
+    // `how` is `openat2`'s flags, mode and resolution.
+    fn openat2(dir: i32, path: Name, how: &[u64; 3]) -> Result<i32, Errno>;
+    fn close(fd: i32) -> Result<Unit, Errno>;
+    fn mkdirat(dir: i32, path: Name, mode: u32) -> Result<Unit, Errno>;
+    fn unlinkat(dir: i32, path: Name, flags: i32) -> Result<Unit, Errno>;
+    fn renameat(dir: i32, from_: Name, to_dir: i32, to: Name) -> Result<Unit, Errno>;
+    fn symlinkat(target: Name, dir: i32, path: Name) -> Result<Unit, Errno>;
+    fn readlinkat(dir: i32, path: Name, to: &mut [u8]) -> Result<usize, Errno>;
+    fn statx(
+        dir: i32,
+        path: Name,
+        flags: i32,
+        mask: u32,
+        to: &mut [u8; 256],
+    ) -> Result<Unit, Errno>;
+    fn getdents64(dir: i32, to: &mut [u8]) -> Result<usize, Errno>;
+    fn lseek(fd: i32, to: i64, from_: i32) -> Result<Unit, Errno>;
+    fn fdatasync(fd: i32) -> Result<Unit, Errno>;
+    fn read(fd: i32, to: &mut [u8]) -> Result<usize, Errno>;
+    fn pread(fd: i32, to: usize, n: usize, at: i64) -> Result<usize, Errno>;
+    fn pwrite(fd: i32, b: usize, n: usize, at: i64) -> Result<usize, Errno>;
+}
+
+extern "C" fn c_openat(
+    dir: i32,
+    path: Ptr<u8> in foreign,
+    flags: i32,
+    mode: u32,
+) -> i32 with {block} link "openat";
+
+// C's `syscall`, for an `extern` that calls it with arguments of its own: `link *run`.
+pub fn syscall() -> Ptr<u8> in foreign {
+    fn_addr(c_futex)
+}
+
+extern "C" fn c_openat2(
+    run: Ptr<u8> in foreign,
+    number: i64,
+    dir: i64,
+    path: Ptr<u8> in foreign,
+    how: &[u64; 3],
+    size: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+extern "C" fn c_mkdirat(
+    dir: i32,
+    path: Ptr<u8> in foreign,
+    mode: u32,
+) -> i32 with {block} link "mkdirat";
+
+extern "C" fn c_unlinkat(
+    dir: i32,
+    path: Ptr<u8> in foreign,
+    flags: i32,
+) -> i32 with {block} link "unlinkat";
+
+extern "C" fn c_renameat(
+    dir: i32,
+    from_: Ptr<u8> in foreign,
+    to_dir: i32,
+    to: Ptr<u8> in foreign,
+) -> i32 with {block} link "renameat";
+
+extern "C" fn c_symlinkat(
+    target: Ptr<u8> in foreign,
+    dir: i32,
+    path: Ptr<u8> in foreign,
+) -> i32 with {block} link "symlinkat";
+
+extern "C" fn c_readlinkat(
+    dir: i32,
+    path: Ptr<u8> in foreign,
+    to: &mut [u8],
+) -> isize with {block} link "readlinkat";
+
+extern "C" fn c_statx(
+    dir: i32,
+    path: Ptr<u8> in foreign,
+    flags: i32,
+    mask: u32,
+    to: &mut [u8; 256],
+) -> i32 with {block} link "statx";
+
+extern "C" fn c_getdents64(dir: i32, to: &mut [u8]) -> isize with {block} link "getdents64";
+
+extern "C" fn c_lseek(fd: i32, to: i64, from_: i32) -> i64 with {block} link "lseek";
+
+extern "C" fn c_fdatasync(fd: i32) -> i32 with {block} link "fdatasync";
+
+extern "C" fn c_read(fd: i32, to: &mut [u8]) -> isize with {block} link "read";
+
+extern "C" fn c_pread(fd: i32, to: usize, n: usize, at: i64) -> isize with {block} link "pread";
+
+extern "C" fn c_pwrite(fd: i32, b: usize, n: usize, at: i64) -> isize with {block} link "pwrite";
+
+// The number is one on every architecture.
+const OPENAT2: i64 = 437;
+
+handler Linux: link shared for Files {
+    fn openat(dir, path, flags, mode) {
+        descriptor(c_openat(dir, path.0, flags, mode))
+    }
+    fn openat2(dir, path, how) {
+        let r = c_openat2(syscall(), OPENAT2, i64::from(dir), path.0, how, 24);
+        known(r).map(|fd| fd.wrap::<i32>())
+    }
+    fn close(fd) {
+        done(c_close(fd))
+    }
+    fn mkdirat(dir, path, mode) {
+        done(c_mkdirat(dir, path.0, mode))
+    }
+    fn unlinkat(dir, path, flags) {
+        done(c_unlinkat(dir, path.0, flags))
+    }
+    fn renameat(dir, from_, to_dir, to) {
+        done(c_renameat(dir, from_.0, to_dir, to.0))
+    }
+    fn symlinkat(target, dir, path) {
+        done(c_symlinkat(target.0, dir, path.0))
+    }
+    fn readlinkat(dir, path, to) {
+        moved(c_readlinkat(dir, path.0, to))
+    }
+    fn statx(dir, path, flags, mask, to) {
+        done(c_statx(dir, path.0, flags, mask, to))
+    }
+    fn getdents64(dir, to) {
+        moved(c_getdents64(dir, to))
+    }
+    fn lseek(fd, to, from_) {
+        known(c_lseek(fd, to, from_)).map(|_| ())
+    }
+    fn fdatasync(fd) {
+        done(c_fdatasync(fd))
+    }
+    fn read(fd, to) {
+        moved(c_read(fd, to))
+    }
+    fn pread(fd, to, n, at) {
+        moved(c_pread(fd, to, n, at))
+    }
+    fn pwrite(fd, b, n, at) {
+        moved(c_pwrite(fd, b, n, at))
+    }
+}
+
+// ── Flags ──
+
+pub const WRONLY: i32 = 1;
+
+pub const RDWR: i32 = 2;
+
+pub const CREAT: i32 = 0x40;
+
+pub const EXCL: i32 = 0x80;
+
+pub const NOCTTY: i32 = 0x100;
+
+pub const TRUNC: i32 = 0x200;
+
+pub const NONBLOCK: i32 = 0x800;
+
+pub const CLOEXEC: i32 = 0x8_0000;
+
+// In a directory's place: the working one.
+pub const HERE: i32 = -100;
+
+// A descriptor that only names what it was opened at.
+pub const PATH: i32 = 0x20_0000;
+
+// The machine this runtime was compiled for, as ELF numbers it.
+extern "C" fn c_machine() -> u32 link "rt_dev_machine" {
+    62
+}
+
+pub const X86_64: u32 = 62;
+
+pub const AARCH64: u32 = 183;
+
+pub fn machine() -> u32 {
+    c_machine()
+}
+
+// Arm took other numbers for these two than the rest of Linux.
+pub fn directory() -> i32 {
+    if machine() == AARCH64 { 0x4000 } else { 0x1_0000 }
+}
+
+pub fn nofollow() -> i32 {
+    if machine() == AARCH64 { 0x8000 } else { 0x2_0000 }
+}
+
+// `unlinkat`'s, for a directory.
+pub const REMOVEDIR: i32 = 0x200;
+
+// ── What a name is ──
+
+const AT_NOFOLLOW: i32 = 0x100;
+
+const AT_EMPTY: i32 = 0x1000;
+
+// Every field but the birth time, and that one.
+const BASIC: u32 = 0x7FF;
+
+const BIRTH: u32 = 0x800;
+
+pub const FOLDER: u32 = 4;
+
+pub const REGULAR: u32 = 8;
+
+pub const LINK: u32 = 10;
+
+pub const SOCKET: u32 = 12;
+
+// A time as the kernel keeps it.
+pub struct Moment: copy {
+    pub sec: i64,
+    pub nsec: u32,
+}
+
+impl Stat {
+    // What descriptor `fd` names, whatever it is.
+    pub fn of(fd: i32) -> Result<Stat, Errno> with Files {
+        let s = Stat { raw: [0; 256] };
+        statx(fd, Name::of(b"\0"), AT_EMPTY, BASIC | BIRTH, &mut s.raw)?;
+        Ok(s)
+    }
+
+    // The entry `name` of `dir`, a link itself.
+    pub fn at(dir: i32, name: Name) -> Result<Stat, Errno> with Files {
+        let s = Stat { raw: [0; 256] };
+        statx(dir, name, AT_NOFOLLOW, BASIC, &mut s.raw)?;
+        Ok(s)
+    }
+
+    fn u32_at(&self, at: usize) -> u32 requires at <= 252 {
+        load_le(&self.raw, at)
+    }
+
+    fn u64_at(&self, at: usize) -> u64 requires at <= 248 {
+        load_le(&self.raw, at)
+    }
+
+    fn moment(&self, at: usize) -> Moment requires at <= 244 {
+        Moment { sec: self.u64_at(at).wrap::<i64>(), nsec: self.u32_at(at + 8) }
+    }
+
+    // Which fields the file system gave, as `statx` numbers them.
+    pub fn mask(&self) -> u32 {
+        self.u32_at(0) & (BASIC | BIRTH)
+    }
+
+    pub fn mode(&self) -> u32 {
+        u32::from(load_le::<u16>(&self.raw, 28))
+    }
+
+    // `REGULAR`, `FOLDER` and the like.
+    pub fn kind(&self) -> u32 {
+        self.mode() >> 12
+    }
+
+    pub fn links(&self) -> u32 {
+        self.u32_at(16)
+    }
+
+    pub fn user(&self) -> u32 {
+        self.u32_at(20)
+    }
+
+    pub fn group(&self) -> u32 {
+        self.u32_at(24)
+    }
+
+    pub fn block_size(&self) -> u32 {
+        self.u32_at(4)
+    }
+
+    pub fn inode(&self) -> u64 {
+        self.u64_at(32)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.u64_at(40)
+    }
+
+    pub fn blocks(&self) -> u64 {
+        self.u64_at(48)
+    }
+
+    pub fn device(&self) -> u64 {
+        numbered(self.u32_at(136), self.u32_at(140))
+    }
+
+    // What a device file stands for.
+    pub fn stands_for(&self) -> u64 {
+        numbered(self.u32_at(128), self.u32_at(132))
+    }
+
+    pub fn accessed(&self) -> Moment {
+        self.moment(64)
+    }
+
+    pub fn born(&self) -> Option<Moment> {
+        if self.mask() & BIRTH == 0 { None } else { Some(self.moment(80)) }
+    }
+
+    pub fn changed(&self) -> Moment {
+        self.moment(96)
+    }
+
+    pub fn modified(&self) -> Moment {
+        self.moment(112)
+    }
+}
+
+// Linux's one number of a device's two.
+fn numbered(major: u32, minor: u32) -> u64 {
+    let (ma, mi) = (u64::from(major), u64::from(minor));
+    (ma & 0xFFF) << 8 | (ma & 0xFFFF_F000) << 32 | mi & 0xFF | (mi & 0xFFFF_FF00) << 12
+}
+
+// ── Paths ──
+
+// A descriptor opened for a step on the way, closed when it is dropped.
+pub struct Opened {
+    pub fd: i32,
+} drop with Files {
+    let _ = Files.close(self.fd);
+}
+
+// A path of the program's, a NUL behind its last byte: `[start, end)` is its last component, and
+// `end` is short of `len` where slashes follow it. Its bytes are this op's own, to write in.
+pub struct Path: copy {
+    at: usize,
+    len: usize,
+    start: usize,
+    end: usize,
+}
+
+impl Path {
+    // Split, or refused for what it says before any lookup (R-Path clause 2).
+    pub fn of(at: usize, len: usize) -> Result<Path, Errno> {
+        let b = bytes(at, len);
+        if b.contains(0) { return Err(INVAL) };
+        match b {
+            [] => return Err(NOENT),
+            [b'/', ..] => return Err(XDEV),
+            _ => (),
+        };
+        let end = len;
+        while 0 < end <= b.len() && b[end - 1] == b'/' { end -= 1 };
+        let start = end;
+        while 0 < start <= b.len() && b[start - 1] != b'/' { start -= 1 };
+        Ok(Path { at, len, start, end })
+    }
+
+    pub fn whole(self) -> Name {
+        Name::at(self.at)
+    }
+
+    // The last component, slashes behind it kept: with them the kernel takes a directory alone.
+    pub fn last(self) -> Name {
+        Name::at(self.at +% self.start)
+    }
+
+    // Whether the last component is `.` or `..`, which names no entry to make, remove or rename.
+    pub fn is_dots(self) -> Bool {
+        bytes(self.at +% self.start, self.end -% self.start) is b"." | b".."
+    }
+
+    fn is_name(self) -> Bool {
+        self.start == 0 && self.end == self.len && !self.is_dots()
+    }
+
+    // The path beneath `dir` opened with `flags`.
+    //
+    // One name is an entry of `dir` whatever it is, unless a link, which `O_NOFOLLOW` finds out
+    // before it opens, makes or cuts anything: so most opens are one plain `openat`.
+    pub fn open(self, dir: i32, flags: i32, mode: u32) -> Result<i32, Errno> with Alloc, Files {
+        if self.is_name() {
+            match opened(dir, self.whole(), flags | nofollow(), mode) {
+                Err(LOOP) => (),
+                Err(NOTDIR) if flags & directory() != 0 => (),
+                r => return r,
+            }
+        };
+        self.beneath(dir, flags, mode)
+    }
+
+    // The same whatever the path is, which a descriptor that only names a link needs.
+    pub fn beneath(self, dir: i32, flags: i32, mode: u32) -> Result<i32, Errno> with Alloc, Files {
+        beneath(dir, self.at, self.len, flags, mode)
+    }
+
+    // The directory the last component is an entry of: `dir` itself where nothing leads to it.
+    pub fn parent(self, dir: i32) -> Result<Parent, Errno> with Alloc, Files {
+        if self.start == 0 { return Ok(Parent { fd: dir, _held: None }) };
+        let cut: At<u8> = At(self.at +% self.start);
+        let c = *cut.get();
+        *cut.get() = 0;
+        let r = beneath(dir, self.at, self.start, PATH | CLOEXEC | directory(), 0);
+        *cut.get() = c;
+        r.map(|fd| Parent { fd, _held: Some(Opened { fd }) })
+    }
+}
+
+pub struct Parent {
+    pub fd: i32,
+    _held: Option<Opened>,
+}
+
+fn opened(dir: i32, name: Name, flags: i32, mode: u32) -> Result<i32, Errno> with Files {
+    loop {
+        let r = openat(dir, name, flags, mode);
+        if r != Err(INTR) { return r }
+    }
+}
+
+// No step above the directory, no absolute link, none of `/proc`'s.
+const BENEATH: u64 = 8;
+
+// The `len` bytes at `at`, a NUL behind them, opened beneath `dir`.
+fn beneath(dir: i32, at: usize, len: usize, flags: i32, mode: u32) -> Result<i32, Errno> with
+    Alloc,
+    Files,
+{
+    let how = [u64::from(flags.wrap::<u32>()), u64::from(mode), BENEATH];
+    loop {
+        match openat2(dir, Name::at(at), &how) {
+            Err(INTR) => (),
+            Err(NOSYS) => return walked(dir, bytes(at, len), flags, mode),
+            r => return r,
+        }
+    }
+}
+
+// ── Without `openat2` ──
+
+// The links one path follows, Linux's number.
+const LINKS_MAX: usize = 40;
+
+const PATH_MAX: usize = 4096;
+
+// Where a step from a directory by a name led.
+enum Step: copy {
+    To(i32),
+    // A link, to be followed.
+    Linked,
+}
+
+// The first component of `b` from `at` on: where it starts and ends, one place where none is left.
+fn component(b: &[u8], at: usize) -> (
+    usize,
+    usize,
+) ensures result.0 <= result.1, result.1 <= b.len {
+    let start = at.min(b.len());
+    while start < b.len() && b[start] == b'/' { start += 1 };
+    let end = start;
+    while end < b.len() && b[end] != b'/' { end += 1 };
+    (start, end)
+}
+
+// The directories a walk is in, each beneath the one before.
+struct Way {
+    held: Buf<i32>,
+} drop with Alloc, Files {
+    for &fd in &self.held {
+        let _ = Files.close(fd);
+    }
+}
+
+// `path` opened beneath `dir` as `openat2` opens it. Each directory on the way stays open until the
+// end, so a `..` goes back to where the walk came from and looks nothing up.
+#[inline(never)]
+fn walked(dir: i32, path: &[u8], flags: i32, mode: u32) -> Result<i32, Errno> with Alloc, Files {
+    let rest: Buf<u8> = Buf::from_slice(path);
+    let way = Way { held: Buf::new() };
+    let name: Buf<u8> = Buf::new();
+    let (at, links) = (0, 0);
+    loop {
+        let here = way.held.last().copied() ?? dir;
+        let b = rest.as_slice();
+        let (start, end) = component(b, at);
+        name.clear();
+        match &b[start..end] {
+            // The path ends at a directory it already reached, which is there to be made no more.
+            b"" => {
+                if flags & CREAT != 0 && flags & EXCL != 0 { return Err(EXIST) };
+                name.push(b'.')
+            },
+            b"." => {
+                at = end;
+                continue
+            },
+            b".." => {
+                let Some(fd) = way.held.pop() else { return Err(XDEV) };
+                let _ = Files.close(fd);
+                at = end;
+                continue
+            },
+            c => name.extend_from_slice(c),
+        };
+        name.push(0);
+        let onward = b[end..].split(b'/').any(|c| !c.is_empty());
+        let r = if onward {
+            step(here, Name::of(&name), PATH | CLOEXEC, 0, true)
+        } else {
+            let slash = start == end || end < b.len();
+            step(here, Name::of(&name), flags, mode, slash)
+        };
+        match r? {
+            To(fd) => {
+                if !onward { return Ok(fd) };
+                way.held.push(fd);
+                at = end;
+                continue
+            },
+            Linked => (),
+        };
+        links +%= 1;
+        if LINKS_MAX < links { return Err(LOOP) };
+        let to = [0u8; PATH_MAX];
+        let n = match readlinkat(here, Name::of(&name), &mut to) {
+            Ok(n) => n,
+            // No link any more: the name is looked up again.
+            Err(INVAL) => continue,
+            Err(e) => return Err(e),
+        };
+        if PATH_MAX <= n { return Err(NAMETOOLONG) };
+        match &to[..n] {
+            [] => return Err(NOENT),
+            [b'/', ..] => return Err(XDEV),
+            target => {
+                let whole: Buf<u8> = Buf::from_slice(target);
+                whole.extend_from_slice(&b[end..]);
+                rest = whole;
+                at = 0
+            },
+        }
+    }
+}
+
+// Opens entry `name` of `dir`, or finds a link there that is to be followed: any one where `slash`
+// follows it, for that asks for a directory, else one `flags` say nothing against.
+fn step(dir: i32, name: Name, flags: i32, mode: u32, slash: Bool) -> Result<Step, Errno> with
+    Files,
+{
+    if slash && flags & CREAT != 0 { return Err(ISDIR) };
+    let follows = slash || flags & nofollow() == 0;
+    let asked = if slash { flags | directory() } else { flags } | nofollow();
+    let r = opened(dir, name, asked, mode);
+    let found = match r {
+        // `O_PATH` opens the link itself.
+        Ok(fd) => follows && flags & PATH != 0 && Stat::of(fd).is_ok_and(|s| s.kind() == LINK),
+        Err(LOOP | NOTDIR) => follows && Stat::at(dir, name).is_ok_and(|s| s.kind() == LINK),
+        Err(_) => false,
+    };
+    if !found { return r.map(|fd| To(fd)) };
+    if let Ok(fd) = r {
+        let _ = Files.close(fd);
+    };
+    Ok(Linked)
+}

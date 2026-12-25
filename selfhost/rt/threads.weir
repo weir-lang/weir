@@ -1,0 +1,337 @@
+// `par` (R-Par): its branches on threads of the system, the first on the caller's, which waits for the
+// others; or, where the program does not let them run at once, on the caller in turns, each run
+// until it waits. And what a branch's thread has of its own: its number, its copies of the comm area
+// of frames that several threads drive.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::num::{};
+use rt::block::{block_on, deadlock, give_turn, join_turns, leave_turns, pass_turn, pump_locked, settle};
+use rt::block::{take_turn};
+use rt::flags::{at_once, in_par, is_real, number};
+use rt::flight::{wake_all};
+use rt::futex::{Futex};
+use rt::host::{Host, WORKERS};
+use rt::shard::{release_shards};
+use rt::slots::{Comm, JOIN, Serial, fresh_number, mine, own_progress, shared};
+use rt::sys::{ALIGNED, At, Heap, halt, out_of_memory, too_large, zero};
+use rt::wait::{enter, leave, wait_change};
+use rt::worker::{on_worker, stand};
+
+struct Branch: forget {
+    f: usize,
+    env: usize,
+    // Its frame, or 0 for a branch that is one call.
+    frame: usize,
+    index: i64,
+    number: i64,
+    unwound: usize,
+    // How many of its `par`'s threads ended.
+    ended: At<i64>,
+    // Where the branches take turns, its place.
+    turn: At<Serial>,
+}
+
+// `n` blocks of `size` bytes, not counted as the program's.
+fn block(n: usize, size: usize) -> usize with Heap {
+    let bytes = n.saturating_mul(size);
+    let at = if too_large(bytes) { 0 } else { malloc(bytes) };
+    if at == 0 { out_of_memory() };
+    at
+}
+
+// ── A branch on a thread ──
+
+// It never waits by returning: `slot_next` blocks here.
+fn run_whole(b: &mut Branch) with Host {
+    let _ = step(b.f, b.env, b.index, b.frame, true, &mut b.unwound);
+    if b.frame != 0 && step(b.f, b.env, b.index, b.frame, false, &mut b.unwound) != 0 {
+        halt("par branch suspended in threaded mode")
+    }
+}
+
+// A thread that the system started, for branch `b`.
+export "C" fn weir_rt_branch(b: usize) with Alloc, Futex, Heap, Host {
+    let b: At<Branch> = At(b);
+    let b = b.get();
+    let me = mine();
+    me.spawned = true;
+    enter();
+    count_progress();
+    if !b.turn.is_none() {
+        me.serial = b.turn;
+        take_turn()
+    };
+    leave();
+    *number() = b.number;
+    *in_par() = 1;
+    run_whole(b);
+    drop_comms();
+    enter();
+    if me.seat != 0 {
+        // The ops still on its worker end first, and may wait on a branch beside this one.
+        if on_worker() != 0 { give_turn() };
+        while on_worker() != 0 { pump_locked() };
+        stand()
+    };
+    release_shards();
+    retire_progress();
+    shared().live -%= 1;
+    *b.ended.get() +%= 1;
+    if me.serial.is_none() {
+        // It was perhaps the last that could go on.
+        if !is_real() {
+            let _ = settle();
+        }
+    } else {
+        leave_turns(me.serial);
+        if shared().turn.0 == me.serial.0 { pass_turn() };
+        me.serial = At(0)
+    };
+    wake_all();
+    leave()
+}
+
+// ── Progress ──
+
+// Adds this thread's count to those that say whether any table changed. Under the runtime's lock.
+fn count_progress() with Alloc {
+    let me = mine();
+    if me.counted { return };
+    me.counted = true;
+    shared().progress.push(own_progress())
+}
+
+fn retire_progress() with Alloc {
+    let own = own_progress();
+    let s = shared();
+    s.retired +%= own.get().n.load(Relaxed);
+    s.progress.retain(|p| p.0 != own.0)
+}
+
+fn progress() -> i64 with Alloc, Futex {
+    enter();
+    count_progress();
+    let n = shared().retired;
+    for p in shared().progress.iter() { n +%= p.get().n.load(Relaxed) };
+    leave();
+    n
+}
+
+// ── The descriptor table ──
+
+// Linux grows a table that threads share only after a wait of milliseconds, in which every thread
+// that opens waits too. So before a `par` of many threads starts them it is grown for them, while
+// no other shares it. A larger table than the first costs each open and close a little, and few
+// threads seldom fill that.
+const MANY: i64 = 14;
+
+const EACH: i32 = 8;
+
+const MOST: i32 = 1024;
+
+fn reserve_descriptors(n: i64) with Host {
+    if n < MANY || table_shared() != 0 { return };
+    let slots = 64i32;
+    while slots < n.wrap::<i32>() *% EACH && slots < MOST { slots = slots *% 2 };
+    let had = &mut shared().descriptors;
+    if 64 < slots && *had < slots && grow_table(slots) { *had = slots }
+}
+
+// ── `par` ──
+
+extern "C" fn too_many() -> ! link "rt_threads_limit" {
+    loop {}
+}
+
+// The branches of a `par` of width `n`, each with a frame of `size` bytes aligned to `align`, or none.
+// By what the first of them unwound, or 0.
+export "C" fn weir_rt_par(
+    n: i64,
+    f: usize,
+    env: usize,
+    size: i64,
+    align: i64,
+    threadable: Bool,
+) -> usize with Alloc, Futex, Heap, Host {
+    if i64::from(WORKERS) < n { too_many() };
+    if n <= 0 { return 0 };
+    let align: usize = if align < 1 { 1 } else { align.wrap() };
+    let stride = (size.wrap::<usize>() +% align -% 1) & (0 -% align);
+    let frames = 0usize;
+    if size != 0 {
+        if align <= ALIGNED {
+            frames = block(n.wrap(), stride)
+        } else {
+            let bytes = n.wrap::<usize>().saturating_mul(stride);
+            if !too_large(bytes) { frames = memalign(align, bytes) };
+            if frames == 0 { out_of_memory() }
+        }
+    };
+    let u = if threadable {
+        on_threads(n, f, env, frames, stride)
+    } else if frames == 0 {
+        one_by_one(n, f, env)
+    } else {
+        in_steps(n, f, env, frames, stride)
+    };
+    if frames != 0 { Heap.free(frames) };
+    u
+}
+
+fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with
+    Alloc,
+    Futex,
+    Heap,
+    Host,
+{
+    let width: usize = n.wrap();
+    let ended: At<i64> = At(block(1, 8));
+    *ended.get() = 0;
+    let bs: At<Branch> = At(block(width, size_of::<Branch>()));
+    let threads: At<usize> = At(block(width, 8));
+    let turns: At<Serial> = At(if at_once() { 0 } else { block(width, size_of::<Serial>()) });
+    let me = mine();
+    let outer = *in_par();
+    let s = shared();
+    enter();
+    count_progress();
+    s.live +%= if outer != 0 { n -% 1 } else { n };
+    // The first `par` in turns makes this thread the first that takes one, and it has it.
+    let first = !turns.is_none() && me.serial.is_none();
+    if first {
+        join_turns(turns);
+        me.serial = turns;
+        s.turn = turns
+    };
+    for i in 0..width {
+        let turn = if turns.is_none() || i == 0 { At(0) } else { turns.nth(i) };
+        if !turn.is_none() { join_turns(turn) };
+        *bs.nth(i).get() = Branch {
+            f,
+            env,
+            frame: if frames == 0 { 0 } else { frames +% i *% stride },
+            index: i.wrap(),
+            number: if i == 0 { *number() } else { fresh_number() },
+            unwound: 0,
+            ended,
+            turn,
+        }
+    };
+    leave();
+    if is_real() && outer == 0 { reserve_descriptors(n) };
+    for i in 1..width {
+        let t = start(bs.nth(i).0);
+        if t == 0 { halt("thread start failed") };
+        *threads.nth(i).get() = t
+    };
+    *in_par() = 1;
+    run_whole(bs.get());
+    *in_par() = outer;
+    enter();
+    block_on(JOIN, ended.0, n -% 1);
+    // Each thread started took itself off as it ended.
+    if outer == 0 { s.live -%= 1 };
+    if first {
+        leave_turns(turns);
+        me.serial = At(0);
+        s.turn = At(0)
+    };
+    leave();
+    let u = 0usize;
+    for i in 1..width { join(*threads.nth(i).get()) };
+    for i in 0..width { if u == 0 { u = bs.nth(i).get().unwound } };
+    Heap.free(threads.0);
+    Heap.free(bs.0);
+    Heap.free(ended.0);
+    if !turns.is_none() { Heap.free(turns.0) };
+    u
+}
+
+// Branches that never wait.
+fn one_by_one(n: i64, f: usize, env: usize) -> usize with Host {
+    let own = *number();
+    let u = 0usize;
+    for i in 0..n {
+        if i != 0 { *number() = fresh_number() };
+        let _ = step(f, env, i, 0, true, &mut u);
+        *number() = own;
+        if u != 0 { break }
+    };
+    u
+}
+
+// Each is started, in order; then those not ended are stepped, round after round.
+fn in_steps(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with
+    Alloc,
+    Futex,
+    Heap,
+    Host,
+{
+    let own = *number();
+    let u = 0usize;
+    // Of each, its thread's number, or -1 once it ended.
+    let numbers: Buf<i64> = Buf::with_capacity(n.wrap());
+    for i in 0..n {
+        numbers.push(if i == 0 { own } else { fresh_number() });
+        let _ = step(f, env, i, frames +% i.wrap::<usize>() *% stride, true, &mut u);
+    };
+    loop {
+        let before = progress();
+        let live = false;
+        for of in &mut numbers, i in 0.. {
+            if *of < 0 { continue };
+            *number() = *of;
+            let waits = step(f, env, i.wrap(), frames +% i *% stride, false, &mut u) != 0;
+            *number() = own;
+            if waits {
+                live = true
+            } else {
+                *of = -1;
+                if u != 0 { return u }
+            }
+        };
+        if !live { return u };
+        if progress() == before { await_device() }
+    }
+}
+
+// Every branch waits, and no table changed: on the real device for a completion, on whichever
+// worker, which only an op in flight can bring.
+fn await_device() with Alloc, Futex, Heap, Host {
+    if !is_real() || shared().keys.load(Relaxed) == 0 { deadlock() };
+    enter();
+    if on_worker() != 0 { pump_locked() } else { wait_change() };
+    leave()
+}
+
+// ── Comm areas ──
+
+// The pair compiled code keeps of the last area asked for.
+#[thread_local]
+extern static COMM_KEY: usize link "weir_rt_comm_key";
+
+#[thread_local]
+extern static COMM_VAL: usize link "weir_rt_comm_val";
+
+// Where the comm area of `frame`, its first `size` bytes, is for this thread: the frame itself on
+// the thread that has it, a copy on one that a `par` started, since a suspension and the drive that
+// handles it are one thread's.
+export "C" fn weir_rt_comm(frame: usize, size: i64, align: i64) -> usize with Alloc, Heap {
+    let me = mine();
+    if !me.spawned { return frame };
+    if let Some(c) = me.comms.iter().find(|c| c.frame == frame) { return c.copy };
+    let bytes = (if size < 8 { 8usize } else { size.wrap() }) +% 7 & (0 -% 8);
+    let align: usize = align.wrap();
+    let copy = if align <= ALIGNED { malloc(bytes) } else { memalign(align, bytes) };
+    if copy == 0 { out_of_memory() };
+    zero(copy, bytes);
+    me.comms.push(Comm { frame, copy });
+    copy
+}
+
+fn drop_comms() with Alloc, Heap {
+    let me = mine();
+    for c in &replace(&mut me.comms, Buf::new()) { Heap.free(c.copy) };
+    *At::of(COMM_KEY).get() = 0;
+    *At::of(COMM_VAL).get() = 0
+}

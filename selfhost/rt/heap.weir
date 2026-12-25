@@ -1,0 +1,526 @@
+// The root's heap: C's, and before it two caches of blocks a thread gave back, which the thread
+// takes again with no lock: of task frames, and of the chunks arenas and frames are carved from.
+//
+// A block of a cache counts as an allocation, as one of C's does, so the count is the program's and
+// not the schedule's.
+use std::raw::{fn_addr, ptr_addr};
+use rt::flags::{count_live, counts};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::sys::{ALIGNED, At, Backed, Backing, Heap, Thread, copy, counted, is_nowhere, nowhere};
+use rt::sys::{out_of_memory, too_large};
+
+// ── Frames ──
+//
+// A task's frame comes from its thread's magazine of its size class. One freed goes to the freeing
+// thread's; a full magazine goes whole to the depot, where a thread with none takes one. A spawner
+// and the workers that free its tasks so pass frames a magazine at a time, where each `free` of
+// another thread's block would take a lock of C's heap.
+
+// A free frame: the next of its magazine; of a magazine's first in the depot, the next magazine and
+// how many frames this one has.
+struct Frame: forget {
+    next: At<Frame>,
+    after: At<Frame>,
+    count: usize,
+}
+
+struct Magazine: copy {
+    first: At<Frame>,
+    count: usize,
+}
+
+// 32 to 512 bytes in steps of 16, then eight classes to each doubling, so a block is at most an
+// eighth larger than the frame.
+const SMALL: usize = 31;
+
+const CLASSES: usize = SMALL + 5 * 8;
+
+const FRAME_MAX: usize = 16384;
+
+fn class(size: usize) -> usize ensures result < 71 {
+    if size <= 32 { return 0 };
+    if size <= 512 { return ((size +% 15) >> 4) -% 2 & 31 };
+    // `2^k < size <= 2^(k + 1)`: which eighth of that doubling it ends in.
+    let k = 63 -% (size -% 1).leading_zeros();
+    let c = SMALL +% usize::from(k -% 9) *% 8 +% (((size -% 1) >> (k -% 3 & 31)) & 7);
+    if c < CLASSES { c } else { 0 }
+}
+
+// The bytes of each block of class `c`.
+fn class_size(c: usize) -> usize {
+    if c < SMALL { return (c +% 2) << 4 };
+    let d = c -% SMALL;
+    (9 +% d % 8) << (6 +% d / 8 & 31)
+}
+
+// How many frames a full magazine has: 64, or 64 KiB of them, but at least 4.
+fn full(c: usize) -> usize {
+    if c < SMALL + 8 { return 64 };
+    let bytes = class_size(c);
+    if bytes == 0 || 16384 <= bytes { 4 } else { 65536 / bytes }
+}
+
+// The most bytes the depot keeps, what a burst of tasks leaves resident.
+const DEPOT_MAX: usize = 32 << 20;
+
+// Magazines by class, each the first of a list. Written with the lock held; read without it only to
+// see whether taking it is worth it.
+struct Depot: forget {
+    held: Atomic<u32>,
+    bytes: usize,
+    first: [Atomic<usize>; 71],
+}
+
+static DEPOT: Depot;
+
+fn depot() -> (Word, &mut Depot) {
+    let at = ptr_addr(DEPOT);
+    let d: At<Depot> = At(at);
+    // The lock is its first word.
+    (Word::new(at), d.get())
+}
+
+// Gives magazine `m` of class `c` to the depot, or its frames to C's heap where that is full.
+#[inline(never)]
+fn deposit(c: usize, m: Magazine) with Futex, Heap requires c < 71 {
+    let bytes = m.count *% class_size(c);
+    let (l, d) = depot();
+    lock(l);
+    let kept = d.bytes +% bytes <= DEPOT_MAX;
+    if kept {
+        let f = m.first.get();
+        f.after = At(d.first[c].load(Relaxed));
+        f.count = m.count;
+        d.first[c].store(m.first.0, Relaxed);
+        d.bytes +%= bytes
+    };
+    unlock(l);
+    if kept { return };
+    let f = m.first;
+    while !f.is_none() {
+        let next = f.get().next;
+        free(f.0);
+        f = next
+    }
+}
+
+// A magazine of class `c` from the depot, empty where it has none.
+#[inline(never)]
+fn withdraw(c: usize) -> Magazine with Futex requires c < 71 {
+    let (l, d) = depot();
+    lock(l);
+    let m = Magazine { first: At(d.first[c].load(Relaxed)), count: 0 };
+    if !m.first.is_none() {
+        let f = m.first.get();
+        d.first[c].store(f.after.0, Relaxed);
+        d.bytes -%= f.count *% class_size(c);
+        m.count = f.count
+    };
+    unlock(l);
+    m
+}
+
+// `size` bytes aligned to `align`, a frame's layout.
+export "C" fn weir_rt_frame_alloc(size: usize, align: usize) -> usize with Futex, Heap {
+    if size > FRAME_MAX { return block(size, align) };
+    let c = class(size);
+    let m = &mut mine().frames[c];
+    if m.first.is_none() {
+        let (_, d) = depot();
+        if d.first[c].load(Relaxed) != 0 { *m = withdraw(c) }
+    };
+    let f = m.first;
+    // One aligned past what C's heap gives serves where it happens to; else a fresh block of the
+    // class's size, which any magazine of the class takes.
+    if f.is_none() || f.0 & (align -% 1) != 0 { return block(class_size(c), align) };
+    m.first = f.get().next;
+    m.count -%= 1;
+    counted();
+    f.0
+}
+
+// `size` is what its allocation asked for.
+export "C" fn weir_rt_frame_free(p: usize, size: usize) with Futex, Heap, Thread {
+    if size > FRAME_MAX { return free(p) };
+    let c = class(size);
+    let t = mine();
+    let m = &mut t.frames[c];
+    if m.count == full(c) {
+        deposit(c, *m);
+        *m = Magazine { first: At::none(), count: 0 }
+    };
+    if !t.ends { ends_here() };
+    let f: At<Frame> = At(p);
+    f.get().next = m.first;
+    m.first = f;
+    m.count +%= 1
+}
+
+// ── Chunks ──
+
+// A free chunk: the next of its class.
+struct Chunk: forget {
+    next: At<Chunk>,
+}
+
+// A frame's chunk, 2 KiB, then an arena's, 4 KiB to 1 MiB.
+const CHUNK_CLASSES: usize = 10;
+
+pub const FRAME_CHUNK: usize = 2048;
+
+const CHUNK_MAX: usize = 1 << 20;
+
+// The most bytes of chunks a thread keeps. A destroyed arena's serve the next: given back to C's
+// heap they were unmapped, and every page faulted in again.
+const KEPT_MAX: usize = 32 << 20;
+
+fn chunk_class(size: usize) -> Option<usize> {
+    if size < FRAME_CHUNK || size > CHUNK_MAX || size & (size -% 1) != 0 { return None };
+    Some(usize::from(size.trailing_zeros()) -% 11)
+}
+
+// What the calling thread keeps: zeros as it starts.
+struct Mine: forget {
+    frames: [Magazine; 71],
+    // The chunks by class, the one freed last first, and their bytes.
+    chunks: [At<Chunk>; 10],
+    kept: usize,
+    // The frame's chunk going back through its allocator now (`weir_rt_frame_chunk_free`).
+    going: usize,
+    // Whether `weir_rt_thread_end` runs as the thread ends.
+    ends: Bool,
+}
+
+#[thread_local]
+static MINE: Mine;
+
+fn mine() -> &mut Mine {
+    At::of(MINE).get()
+}
+
+// The chunk of class `c`, `size` bytes, freed last here, where it is aligned enough.
+#[inline(always)]
+fn take(c: usize, size: usize, align: usize) -> Option<usize> {
+    let t = mine();
+    if c >= CHUNK_CLASSES { return None };
+    let k = t.chunks[c];
+    if k.is_none() || k.0 & (align -% 1) != 0 { return None };
+    t.chunks[c] = k.get().next;
+    t.kept -%= size;
+    counted();
+    Some(k.0)
+}
+
+// Whether chunk `p` of class `c`, `size` bytes, was kept.
+#[inline(always)]
+fn keep(p: usize, c: usize, size: usize) -> Bool with Thread {
+    let t = mine();
+    if c >= CHUNK_CLASSES || t.kept +% size > KEPT_MAX { return false };
+    if !t.ends { ends_here() };
+    let k: At<Chunk> = At(p);
+    k.get().next = t.chunks[c];
+    t.chunks[c] = k;
+    t.kept +%= size;
+    true
+}
+
+// ── A thread's end ──
+
+struct Key: forget {
+    made: u32,
+    key: u32,
+}
+
+static KEY: Key;
+
+fn key() -> &mut Key {
+    At::of(KEY).get()
+}
+
+// Has the thread give what it keeps back as it ends.
+#[inline(never)]
+fn ends_here() with Thread {
+    let k = key();
+    once(&mut k.made, ptr_addr(fn_addr(weir_rt_thread_key)));
+    ends(k.key);
+    mine().ends = true
+}
+
+export "C" fn weir_rt_thread_key() with Thread {
+    key().key = Thread.key(ptr_addr(fn_addr(weir_rt_thread_end)))
+}
+
+// Its magazines go to the depot, its chunks to C's heap.
+export "C" fn weir_rt_thread_end(_key: usize) with Futex, Heap {
+    let t = mine();
+    for c in 0..CLASSES {
+        let m = t.frames[c];
+        if !m.first.is_none() { deposit(c, m) };
+        t.frames[c] = Magazine { first: At::none(), count: 0 }
+    };
+    for c in 0..CHUNK_CLASSES {
+        let k = t.chunks[c];
+        while !k.is_none() {
+            let next = k.get().next;
+            free(k.0);
+            k = next
+        };
+        t.chunks[c] = At::none()
+    };
+    t.kept = 0;
+    t.ends = false
+}
+
+// ── Blocks ──
+
+// `n` bytes aligned to `align` of C's heap.
+#[inline(always)]
+fn block(n: usize, align: usize) -> usize with Heap {
+    let p = if align <= ALIGNED {
+        if too_large(n) { 0 } else { malloc(n) }
+    } else {
+        aligned(n, align)
+    };
+    if p == 0 { out_of_memory() };
+    counted();
+    p
+}
+
+#[inline(never)]
+fn aligned(n: usize, align: usize) -> usize with Heap {
+    if too_large(n) || too_large(align) || too_large(n +% align) { return 0 };
+    memalign(align, if n == 0 { 1 } else { n })
+}
+
+// Notes `n` more blocks of the root's in use, under `--alloc-count-file` alone.
+#[inline(always)]
+fn live(n: i64) {
+    if counts() { count_live(n) }
+}
+
+// The program's `alloc` of the root: `size` is its count of bytes, one that overflowed past any
+// block's.
+export "C" fn weir_rt_heap_alloc(size: usize, align: usize) -> usize with Heap {
+    let p = if size == 0 {
+        counted();
+        nowhere(align)
+    } else if size == FRAME_CHUNK {
+        // A frame's chunk by way of an allocator of the program's that asks the root.
+        take(0, size, align) ?? block(size, align)
+    } else {
+        block(size, align)
+    };
+    live(1);
+    p
+}
+
+export "C" fn weir_rt_heap_free(p: usize) with Heap, Thread {
+    if p != 0 { live(-1) };
+    given_back(p)
+}
+
+#[inline(always)]
+fn given_back(p: usize) with Heap, Thread {
+    if p == mine().going && p != 0 && keep(p, 0, FRAME_CHUNK) { return };
+    if !is_nowhere(p) { free(p) }
+}
+
+// Up to here a block is moved by hand: C's `realloc` of a small one costs more than the three calls
+// it stands for.
+const MOVED_MAX: usize = 4096;
+
+// The block at `p`, `old` bytes, as one of `size`: one allocation, however it went.
+export "C" fn weir_rt_heap_realloc(p: usize, old: usize, size: usize, align: usize) -> usize with
+    Heap,
+    Thread,
+{
+    if size > MOVED_MAX { return regrown(p, old, size, align) };
+    let q = if size == 0 {
+        counted();
+        nowhere(align)
+    } else {
+        block(size, align)
+    };
+    // The new block is one more in use and the old one fewer, where there was one.
+    if p == 0 { live(1) };
+    let n = if old < size { old } else { size };
+    if n != 0 { copy(p, q, n) };
+    given_back(p);
+    q
+}
+
+// By C's `realloc`, which extends a block where it stands or moves its pages, but keeps no
+// alignment past its own: one it left misaligned is moved once more.
+#[inline(never)]
+fn regrown(p: usize, old: usize, size: usize, align: usize) -> usize with Heap {
+    if old == 0 { return block(size, align) };
+    let q = if too_large(size) { 0 } else { realloc(p, size) };
+    if q == 0 { out_of_memory() };
+    if ALIGNED < align && q & (align -% 1) != 0 {
+        let r = block(size, align);
+        copy(q, r, if old < size { old } else { size });
+        free(q);
+        return r
+    };
+    counted();
+    q
+}
+
+// The root as what a region's blocks come from.
+export "C" fn weir_rt_root_backing(_env: usize, p: usize, size: usize, align: usize) -> usize with
+    Heap,
+    Thread,
+{
+    let c = chunk_class(size) ?? CHUNK_CLASSES;
+    if p == 0 { return take(c, size, align) ?? block(if size == 0 { 1 } else { size }, align) };
+    if !keep(p, c, size) { free(p) };
+    0
+}
+
+// ── The runtime's own ──
+//
+// What the root's `Alloc` is in the runtime's parts: no block of these is the program's.
+
+export "C" fn weir_rt_own_heap_alloc(size: usize, align: usize) -> usize with Heap {
+    if size == 0 { return nowhere(align) };
+    let p = if ALIGNED < align {
+        aligned(size, align)
+    } else if too_large(size) {
+        0
+    } else {
+        malloc(size)
+    };
+    if p == 0 { out_of_memory() };
+    p
+}
+
+export "C" fn weir_rt_own_heap_free(p: usize) with Heap {
+    if !is_nowhere(p) { free(p) }
+}
+
+export "C" fn weir_rt_own_heap_realloc(
+    p: usize,
+    old: usize,
+    size: usize,
+    align: usize,
+) -> usize with Heap {
+    if ALIGNED < align || old == 0 || size == 0 {
+        let q = weir_rt_own_heap_alloc(size, align);
+        copy(p, q, if old < size { old } else { size });
+        weir_rt_own_heap_free(p);
+        return q
+    };
+    let q = if too_large(size) { 0 } else { realloc(p, size) };
+    if q == 0 { out_of_memory() };
+    q
+}
+
+// ── Frames' chunks from the program's own allocator ──
+
+export "C" fn weir_rt_frame_chunk(run: usize, env: usize, size: usize, align: usize) -> usize with
+    Backed,
+{
+    Backing::of(run, env).alloc(size, align)
+}
+
+// A frame larger than its chunk, or aligned past it: the layout it was asked at, by which it goes
+// back. No program has more than a few.
+struct Over: forget {
+    frame: usize,
+    size: usize,
+    align: usize,
+    next: At<Over>,
+}
+
+struct Overs: forget {
+    held: Atomic<u32>,
+    // Whether a chunk that goes back is looked up.
+    count: Atomic<u32>,
+    first: At<Over>,
+}
+
+static OVERS: Overs;
+
+fn overs() -> (Word, &mut Overs) {
+    let at = ptr_addr(OVERS);
+    let o: At<Overs> = At(at);
+    // The lock is its first word.
+    (Word::new(at), o.get())
+}
+
+// A frame of `whole` bytes aligned to `needs`: one request, in whole chunks of `size`.
+export "C" fn weir_rt_frame_chunk_over(
+    run: usize,
+    env: usize,
+    size: usize,
+    align: usize,
+    whole: usize,
+    needs: usize,
+) -> usize with Backed, Futex, Heap {
+    let size = if size == 0 { whole } else { (whole +% size -% 1) / size *% size };
+    let align = if align < needs { needs } else { align };
+    let o: At<Over> = At(malloc(size_of::<Over>()));
+    if o.is_none() { out_of_memory() };
+    let frame = Backing::of(run, env).alloc(size, align);
+    let (l, all) = overs();
+    lock(l);
+    *o.get() = Over { frame, size, align, next: all.first };
+    all.first = o;
+    all.count.fetch_add(1, Release);
+    unlock(l);
+    frame
+}
+
+// The layout frame `p` was asked at, if it is no plain chunk; it is forgotten.
+#[inline(never)]
+fn over(p: usize) -> Option<(usize, usize)> with Futex, Heap {
+    let (l, all) = overs();
+    lock(l);
+    let link = &mut all.first;
+    while !link.is_none() && link.get().frame != p { link = &mut link.get().next };
+    let o = *link;
+    let layout = if o.is_none() {
+        None
+    } else {
+        let Over { size, align, next, .. } = o.get();
+        *link = *next;
+        all.count.fetch_sub(1, Release);
+        Some((*size, *align))
+    };
+    unlock(l);
+    if !o.is_none() { free(o.0) };
+    layout
+}
+
+export "C" fn weir_rt_frame_chunk_free(
+    run: usize,
+    env: usize,
+    p: usize,
+    size: usize,
+    align: usize,
+) with Backed, Futex, Heap {
+    let (_, all) = overs();
+    let (size, align) = if all.count.load(Acquire) == 0 {
+        (size, align)
+    } else {
+        over(p) ?? (size, align)
+    };
+    // Where the allocator hands it on to the root, the thread keeps it. A `free` clause cannot
+    // suspend, so no other chunk goes back meanwhile.
+    mine().going = if size == FRAME_CHUNK { p } else { 0 };
+    Backing::of(run, env).free(p, size, align);
+    mine().going = 0
+}
+
+#[test]
+fn a_frames_class_is_the_least_that_holds_it() with Panic {
+    for n in 1..=FRAME_MAX {
+        let c = class(n);
+        std::test::assert(n <= class_size(c), "it has room");
+        std::test::assert(c == 0 || class_size(c - 1) < n, "and one less has not");
+        std::test::assert(
+            4 <= full(c) && full(c) * class_size(c) <= 65536,
+            "a magazine is of 64 KiB at most",
+        )
+    }
+}

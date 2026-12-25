@@ -1,0 +1,254 @@
+// The simulated disk against a list of paths and what each has: every operation answers as the list
+// says Linux does, what was synced a crash leaves, and what was not it may take back.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose, coin, next_u64};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use rt::simfs::{Access, NodeId, Opened, Refused, Tree};
+
+const ENOENT: i64 = 2;
+
+const EEXIST: i64 = 17;
+
+const ENOTDIR: i64 = 20;
+
+const EISDIR: i64 = 21;
+
+const EINVAL: i64 = 22;
+
+const ENOTEMPTY: i64 = 39;
+
+// What is there: a path from the root and a file's bytes, none a directory's.
+struct Item {
+    path: Buf<u8>,
+    bytes: Option<Buf<u8>>,
+}
+
+// The first refusal, by its number.
+handler Told(mut to: &mut i64) for Throw<Refused> -> Unit {
+    fn throw(e) {
+        *self.to = match e {
+            Refused::Errno(n) => n,
+            _ => -1,
+        }
+    }
+}
+
+fn find(all: &[Item], path: &[u8]) -> Option<usize> {
+    all.iter().position(|i| i.path.as_slice() == path)
+}
+
+// What keeps `path` from having an entry made: 0 where its directory is there.
+fn way(all: &[Item], path: &[u8]) -> i64 with Panic {
+    for k in 0..path.len() {
+        if path[k] != b'/' { continue };
+        match find(all, &path[..k]) {
+            None => return ENOENT,
+            Some(i) => if all[i].bytes.is_some() { return ENOTDIR },
+        }
+    }
+    0
+}
+
+fn within(path: &[u8], dir: &[u8]) -> Bool with Panic {
+    dir.len() < path.len() && path.starts_with(dir) && path[dir.len()] == b'/'
+}
+
+fn holds_any(all: &[Item], dir: &[u8]) -> Bool with Panic {
+    all.iter().any(|i| within(&i.path, dir))
+}
+
+fn removed(all: &mut Buf<Item>, path: &[u8]) -> i64 with Free, Panic {
+    let e = way(all, path);
+    if e != 0 { return e };
+    let Some(i) = find(all, path) else { return ENOENT };
+    if holds_any(all, path) { return ENOTEMPTY };
+    all.remove(i);
+    0
+}
+
+fn renamed(all: &mut Buf<Item>, from: &[u8], to: &[u8]) -> i64 with Alloc, Panic {
+    let e = way(all, from);
+    if e != 0 { return e };
+    let Some(i) = find(all, from) else { return ENOENT };
+    let e = way(all, to);
+    if e != 0 { return e };
+    let dir = all[i].bytes.is_none();
+    if dir && within(to, from) { return EINVAL };
+    if from == to { return 0 };
+    if let Some(o) = find(all, to) {
+        match (all[o].bytes.is_none(), dir) {
+            (true, false) => return EISDIR,
+            (false, true) => return ENOTDIR,
+            _ => (),
+        };
+        if holds_any(all, to) { return ENOTEMPTY };
+        all.remove(o);
+    };
+    for i in all.iter_mut() {
+        if i.path.as_slice() != from && !within(&i.path, from) { continue };
+        let path = to.to_buf();
+        path.extend_from_slice(&i.path[from.len()..]);
+        i.path = path
+    }
+    0
+}
+
+fn said(all: &[Item]) -> String with Alloc, Panic {
+    let lines: Buf<String> = Buf::new();
+    for i in all {
+        lines.push(match &i.bytes {
+            Some(b) => String::from_fmt(f"{i.path} = {b:?}\n"),
+            None => String::from_fmt(f"{i.path}\n"),
+        })
+    };
+    lines.sort();
+    let out = String::new();
+    for l in &lines { out.push_fmt(l) };
+    out
+}
+
+// What the disk has beneath directory `d`, at `path`, and the nodes of it all.
+fn walked(t: &mut Tree, d: NodeId, path: &[u8], out: &mut Buf<Item>, nodes: &mut Buf<NodeId>) with
+    Alloc,
+    Panic,
+    Throw<Refused>,
+{
+    nodes.push(d);
+    let room: Buf<u8> = Buf::new();
+    room.resize(512, 0);
+    let n = t.list(Some(d), 0, &mut room);
+    let names: Buf<Buf<u8>> = Buf::new();
+    for r in room.split(b'\0').take(n) { names.push(r[1..].to_buf()) };
+    for name in &names {
+        let whole = path.to_buf();
+        whole.extend_from_slice(name);
+        let read = Access::of(1).expect("a read");
+        match t.open(Some(d), name, read) {
+            Opened::File(f) => {
+                nodes.push(f);
+                out.push(Item { path: whole, bytes: Some(t.bytes(f).to_buf()) });
+                t.closed(f)
+            },
+            Opened::Dir(e) => {
+                out.push(Item { path: whole.clone(), bytes: None });
+                whole.push(b'/');
+                walked(t, e, &whole, out, nodes)
+            },
+        }
+    }
+}
+
+fn there(t: &mut Tree) -> (String, Buf<NodeId>) with Alloc, Panic {
+    let (all, nodes, e): (Buf<Item>, Buf<NodeId>, i64) = (Buf::new(), Buf::new(), 0);
+    {
+        with Told(&mut e);
+        let root = t.root();
+        walked(t, root, b"", &mut all, &mut nodes)
+    };
+    assert_eq(e, 0);
+    (said(&all), nodes)
+}
+
+fn path() -> Buf<u8> with Alloc, Panic, Random {
+    let out: Buf<u8> = Buf::new();
+    for k in 0..below(3) + 1 {
+        if 0 < k { out.push(b'/') };
+        out.extend_from_str(*choose(&["a", "b", "c"]).expect("a name"))
+    };
+    out
+}
+
+// Does one operation on both, and holds the one's answer to the other's.
+fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Panic, Random {
+    let (root, p, got) = (Some(t.root()), path(), 0i64);
+    let want = match below(8) {
+        0 | 1 => {
+            {
+                with Told(&mut got);
+                t.mkdir(root, &p)
+            };
+            let e = way(all, &p);
+            if e == 0 && find(all, &p).is_some() { e = EEXIST };
+            if e == 0 { all.push(Item { path: p, bytes: None }) };
+            e
+        },
+        2 => {
+            {
+                with Told(&mut got);
+                t.remove(root, &p)
+            };
+            removed(all, &p)
+        },
+        3 | 4 => {
+            let to = path();
+            {
+                with Told(&mut got);
+                t.rename(root, &p, &to)
+            };
+            renamed(all, &p, &to)
+        },
+        _ => {
+            let b = [next_u64().wrap::<u8>(); 3];
+            let off = below(6).wrap::<usize>();
+            {
+                with Told(&mut got);
+                if let Opened::File(f) = t.open(root, &p, Access::of(7).expect("a write")) {
+                    t.write(f, off, &b);
+                    t.closed(f)
+                }
+            };
+            let e = way(all, &p);
+            let i = match find(all, &p) {
+                _ if e != 0 => 0,
+                Some(i) => i,
+                None => {
+                    all.push(Item { path: p, bytes: Some(Buf::new()) });
+                    all.len() - 1
+                },
+            };
+            if e == 0 {
+                match &mut all[i].bytes {
+                    None => e = EISDIR,
+                    Some(held) => {
+                        while held.len() < off + 3 { held.push(0) };
+                        for k in 0..3 { held[off + k] = b[k] }
+                    },
+                }
+            };
+            e
+        },
+    };
+    assert_eq(got, want)
+}
+
+#[test]
+fn it_answers_as_linux_does_and_a_crash_leaves_what_was_synced() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..300 {
+        let (t, all) = (Tree::new(0), Buf::new());
+        for _ in 0..below(4) + 1 {
+            for _ in 0..below(20) { step(&mut t, &mut all) };
+            let (now, nodes) = there(&mut t);
+            assert_eq(now.clone(), said(&all));
+            // Durable, all of it.
+            for &n in &nodes { t.sync(n) };
+            assert_eq(t.unsynced(-1), 0);
+            for _ in 0..below(20) { step(&mut t, &mut all) };
+            let kept = coin();
+            let turns = 0;
+            while t.unsynced(-1) != 0 {
+                t.settle(-1, if kept { 1 } else { 0 });
+                turns += 1;
+                assert(turns < 100, "each item is settled once")
+            };
+            let (after, _) = there(&mut t);
+            if kept {
+                assert_eq(after, said(&all))
+            } else {
+                assert_eq(after, now);
+                break
+            }
+        }
+    }
+}

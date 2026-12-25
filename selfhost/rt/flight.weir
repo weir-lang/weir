@@ -1,0 +1,594 @@
+// The ops in flight: how each completes, and which waits are over by it.
+//
+// An op on a worker completes there. The others a table lists, in the order they were submitted: every
+// op of the simulated device, a `Loopback` one on any, and the timers that reached no worker, here
+// called loose, which complete once due, woken or cancelled. The list is under the runtime's lock.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::num::{};
+use rt::flags::{at_once, in_par, is_real};
+use rt::futex::{Futex};
+use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, Host, LISTEN, PARK_TIMEOUT, POLL, READ_AT};
+use rt::host::{RECV, SEND, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT, is_timer};
+use rt::op::{is_file};
+use rt::label::{label_of};
+use rt::shard::{notify, ready};
+use rt::slots::{BATCH, Completion, DEVICE, DONE, Finished, Frame, INFLIGHT, JOIN, LOCK, NEXT, Pending};
+use rt::slots::{REAP, RUN_IN, RunIn, SLEEP, Sleep, Slot, Table, Tag, Waiter, done_at};
+use rt::slots::{mine, my_waiter, own_cqes, own_finished, own_val, pend_at, shared, slot};
+use rt::sys::{At, Heap};
+use rt::wait::{all_waiters, enter, leave, may_look, tell_change, unlocked, wake_waiter};
+use rt::worker::{ask_owner, crossing, did_run, lock_worker, pass_cancels, take_key, unlock_worker};
+
+// ── A completion ──
+
+// Slot `i` of `t`, in flight, is done: its op did what it was asked, with `val`, or failed with it.
+// Its continuation, to be readied. Under its worker's lock, or the runtime's for a loose one.
+fn finish(t: At<Table>, i: usize, ok: Bool, val: i64) -> At<Frame> with Alloc, Futex {
+    let s = slot(t, i).get();
+    if ok { did_run(&s.pend, val) };
+    let cancelled = !ok && val == ECANCELED && s.cancel.load(Relaxed) != 0;
+    s.done = if s.pend.op == PARK_TIMEOUT {
+        if cancelled && s.woken == 0 {
+            Completion::cancel()
+        } else {
+            Completion::ok(i64::from(s.woken))
+        }
+    } else if ok {
+        Completion::ok(val)
+    } else if cancelled {
+        Completion::cancel()
+    } else {
+        Completion::err(val)
+    };
+    s.key = -1;
+    s.set(s.seen().gen(), DONE);
+    s.cont
+}
+
+// Readies `k`, whose op slot `i` holds done, and only then counts the op out of flight: until it is
+// queued the table is not quiet and the count has it, so no thread leaves its loop past it.
+fn land(t: At<Table>, i: usize, k: At<Frame>) with Alloc, Futex, Heap, Host {
+    ready(t, k, (i +% 1).wrap());
+    t.get().inflight.fetch_sub(1, SeqCst);
+    t.get().reaped.fetch_add(1, SeqCst);
+}
+
+// Applies the first `n` of this thread's completions. With the runtime's lock held (`locked`) any
+// wakes who waits; without it, only where one may wait for these.
+pub fn apply(n: usize, locked: Bool) with Alloc, Futex, Heap, Host {
+    pass_cancels();
+    if n == 0 { return };
+    pause();
+    let seat = mine().seat;
+    let landed = 0usize;
+    let ran = false;
+    lock_worker(seat);
+    for j in 0..n {
+        let c = *own_cqes().nth(j).get();
+        let (t, i, r) = take_key(c.key);
+        if r.is_none() {
+            let k = finish(t, i, c.ok != 0, c.val);
+            *own_finished().nth(landed).get() = Finished { table: t, slot: i, k };
+            landed +%= 1
+        } else {
+            let r = r.get();
+            r.tag = if c.ok != 0 { 0 } else { 1 };
+            r.val = c.val;
+            r.done = true;
+            ran = true
+        }
+    };
+    unlock_worker(seat);
+    for j in 0..landed {
+        let f = *own_finished().nth(j).get();
+        land(f.table, f.slot, f.k)
+    };
+    let s = shared();
+    if locked || ran || 0 < s.reapers.load(SeqCst) || 0 < s.idle.load(SeqCst) {
+        enter();
+        wake_all();
+        leave()
+    }
+}
+
+// Completions of this thread's worker, up to `until`, applied. With no lock held but the
+// runtime's, which is left meanwhile.
+pub fn pump(until: i64, locked: Bool) with Alloc, Futex, Heap, Host {
+    let worker = mine().seat -% 1;
+    let to = own_cqes().0;
+    let n = if locked {
+        unlocked(|| reap(worker, to, BATCH.wrap(), until))
+    } else {
+        reap(worker, to, BATCH.wrap(), until)
+    };
+    dozing(worker, 0);
+    apply(n.wrap(), locked)
+}
+
+// ── Which waits are over ──
+
+fn is_word_let_go(word: usize) -> Bool {
+    let w: At<Atomic<i64>> = At(word);
+    let w = w.get().load(Relaxed);
+    // Free, or taken since by one that says nobody is parked: the waiter takes it or says so again.
+    w == 0 || w & 1 == 0
+}
+
+// Whether what `w` waits for holds. Under the runtime's lock.
+pub fn is_over(w: &Waiter) -> Bool with Host {
+    match w.kind {
+        NEXT => may_look(w),
+        LOCK => is_word_let_go(w.of),
+        JOIN => {
+            let done: At<i64> = At(w.of);
+            *done.get() >= w.need
+        },
+        REAP => {
+            let t: At<Table> = At(w.of);
+            // Any completion of the table's, or on the simulated device nothing left in flight; an
+            // op listed that completes now; or it was chosen to look for work.
+            let moved = if is_real() {
+                t.get().reaped.load(SeqCst) != w.need
+            } else {
+                t.get().inflight.load(SeqCst) == 0
+            };
+            moved || is_any_ready(t) || w.chosen.load(SeqCst) != 0
+        },
+        DEVICE => sim_enabled(w.of),
+        RUN_IN => {
+            let r: At<RunIn> = At(w.of);
+            let r = r.get();
+            is_cancelled(r.table)
+                || (if r.ran.is_none() { sim_enabled(r.p) } else { r.ran.get().done })
+        },
+        _ => {
+            let z: At<Sleep> = At(w.of);
+            let z = z.get();
+            z.due || !z.table.is_none() && is_cancelled(z.table)
+        },
+    }
+}
+
+pub fn is_cancelled(t: At<Table>) -> Bool {
+    t.get().cancelled.load(SeqCst) != 0
+}
+
+// Wakes each thread whose wait is over, but for this one, which looks itself. While a thread has
+// the turn none is woken: each waits for the turn too, and is woken when it is given.
+pub fn wake_all() with Futex, Host {
+    if at_once() || shared().turn.is_none() {
+        for w in all_waiters() { if w.0 != my_waiter().0 && is_over(w.get()) { wake_waiter(w) } }
+    };
+    tell_change()
+}
+
+// The earliest deadline of a simulated sleep that still waits, or -1.
+pub fn next_sleep() -> i64 {
+    let at = -1i64;
+    if *in_par() == 0 { return at };
+    for w in all_waiters() {
+        if let Some(until) = sleeps(w) { if at < 0 || until < at { at = until } }
+    };
+    at
+}
+
+// When `w` is due, if it is a sleep that still waits.
+pub fn sleeps(w: At<Waiter>) -> Option<i64> {
+    let w = w.get();
+    if w.kind != SLEEP { return None };
+    let z: At<Sleep> = At(w.of);
+    let z = z.get();
+    if z.due || !z.table.is_none() && is_cancelled(z.table) { None } else { Some(z.until) }
+}
+
+// ── The list ──
+
+struct Listed: forget {
+    t: At<Table>,
+    // Index + 1.
+    j: usize,
+}
+
+impl Iterator for Listed {
+    type Item = (usize, At<Slot>);
+
+    fn next(&mut self) -> Option<(usize, At<Slot>)> {
+        if self.j == 0 { return None };
+        let i = self.j -% 1;
+        let s = slot(self.t, i);
+        self.j = s.get().next;
+        Some((i, s))
+    }
+}
+
+// Each op listed, by its slot.
+fn listed(t: At<Table>) -> Listed {
+    Listed { t, j: t.get().first.load(Relaxed) }
+}
+
+pub fn list(t: At<Table>, i: usize) {
+    let table = t.get();
+    slot(t, i).get().next = 0;
+    if table.last == 0 {
+        table.first.store(i +% 1, Relaxed)
+    } else {
+        slot(t, table.last -% 1).get().next = i +% 1
+    };
+    table.last = i +% 1
+}
+
+// Takes slot `i` off the list, whose place there is after slot `before`, if any is before it.
+fn unlist(t: At<Table>, before: Option<usize>, i: usize) {
+    let table = t.get();
+    let next = slot(t, i).get().next;
+    match before {
+        Some(b) => {
+            slot(t, b).get().next = next;
+        },
+        None => table.first.store(next, Relaxed),
+    };
+    if table.last == i +% 1 { table.last = before.map(|b| b +% 1) ?? 0 }
+}
+
+// Whether the simulated device has `s`, listed.
+#[inline]
+pub fn is_simulated(s: &Slot) -> Bool {
+    !is_real() || s.loopback.load(Acquire) != 0
+}
+
+fn is_asked(s: &Slot) -> Bool {
+    s.once != 0 && s.cancel.load(Relaxed) != 0
+}
+
+// Whether op `s`, listed, completes now; `wake` is `next_sleep`, since sleeps and timers fall due in
+// one order.
+fn completes(s: At<Slot>, wake: i64) -> Bool with Host {
+    let at = s.get();
+    if is_asked(at) { return true };
+    if !is_simulated(at) { return at.woken != 0 || clock() >= at.pend.y };
+    sim_enabled(pend_at(s))
+        && (!is_timer(at.pend.op) || at.woken != 0 || wake < 0 || at.pend.y <= wake)
+}
+
+fn is_any_ready(t: At<Table>) -> Bool with Host {
+    if t.get().first.load(Relaxed) == 0 { return false };
+    let wake = next_sleep();
+    for (_, s) in listed(t) { if completes(s, wake) { return true } };
+    false
+}
+
+// Whether every op in flight waits for a reap alone.
+pub fn is_all_simulated(t: At<Table>) -> Bool {
+    let n = 0i64;
+    for (_, s) in listed(t) {
+        if !is_simulated(s.get()) { return false };
+        n +%= 1
+    };
+    n == t.get().inflight.load(SeqCst)
+}
+
+// The `Loopback` ops listed that complete now, which the program counts from 0; `f` has each with
+// its number until it answers `false`.
+pub fn each_loopback(t: At<Table>, f: fn(i64, At<Slot>) -> Bool with Host) with Host {
+    let n = 0i64;
+    let wake = next_sleep();
+    for (_, s) in listed(t) {
+        if s.get().loopback.load(Relaxed) == 0 || !completes(s, wake) { continue };
+        if !f(n, s) { return };
+        n +%= 1
+    }
+}
+
+// Takes the `n`th of those off the list.
+pub fn take_loopback(t: At<Table>, n: i64) -> Option<usize> with Host {
+    let before: Option<usize> = None;
+    let left = n;
+    let wake = next_sleep();
+    if n < 0 { return None };
+    for (i, s) in listed(t) {
+        if s.get().loopback.load(Relaxed) != 0 && completes(s, wake) {
+            if left == 0 {
+                unlist(t, before, i);
+                return Some(i)
+            };
+            left -%= 1
+        };
+        before = Some(i)
+    };
+    None
+}
+
+// Takes off the list the op that completes now and is first in the device's order: what is due now,
+// then the simulated timers by deadline, and among equals as they were submitted.
+fn take_first(t: At<Table>) -> Option<usize> with Host {
+    if t.get().first.load(Relaxed) == 0 { return None };
+    let best: Option<(Option<usize>, usize)> = None;
+    let best_due = 0i64;
+    let before: Option<usize> = None;
+    let wake = next_sleep();
+    for (i, s) in listed(t) {
+        if completes(s, wake) {
+            let s = s.get();
+            let due = if is_simulated(s) && is_timer(s.pend.op) && s.woken == 0 {
+                s.pend.y
+            } else {
+                -1
+            };
+            if best.is_none() || due < best_due {
+                best = Some((before, i));
+                best_due = due;
+                if due < 0 { break }
+            }
+        };
+        before = Some(i)
+    };
+    let (before, i) = best?;
+    unlist(t, before, i);
+    Some(i)
+}
+
+// Completes the first op listed that completes now. Whether there was one.
+pub fn reap_listed(t: At<Table>) -> Bool with Alloc, Futex, Heap, Host {
+    let Some(i) = take_first(t) else { return false };
+    if is_simulated(slot(t, i).get()) {
+        complete(t, i, How::Device)
+    } else {
+        land_loose(t, i);
+        wake_reapers()
+    };
+    true
+}
+
+// A reaper waits for `reaped` to move, whoever completed the op.
+pub fn wake_reapers() with Futex, Host {
+    if 0 < shared().reapers.load(SeqCst) { wake_all() }
+}
+
+// ── The simulated device's ──
+
+// How an op ends: as the device has it, or on the loopback network as the program says: with an
+// error, or having moved fewer bytes, by a draw.
+pub enum How: forget copy {
+    Device,
+    Fail(i64),
+    Short(i64),
+}
+
+// Whether a fault can befall op `op`.
+pub fn is_faultable(op: i64) -> Bool {
+    op is RECV | SEND | ACCEPT | READ_AT | WRITE_AT | CONNECT | POLL
+}
+
+// Completes op `i`, off the list. Under the runtime's lock.
+pub fn complete(t: At<Table>, i: usize, how: How) with Alloc, Futex, Heap, Host {
+    let at = slot(t, i);
+    let s = at.get();
+    let op = s.pend.op;
+    let loopback = s.loopback.load(Relaxed) != 0;
+    t.get().inflight.fetch_sub(1, SeqCst);
+    // A wake that answered `true` is never undone. An op that could complete now is cancelled where
+    // the next coin says so, but not the program's own.
+    let cancels = is_asked(s)
+        && s.woken == 0
+        && (op == TIMEOUT || !sim_enabled(pend_at(at)) || !loopback && toss());
+    if cancels {
+        // A close closes nonetheless.
+        if op == CLOSE { sim_close(s.pend.x) };
+        s.done = Completion::cancel()
+    } else {
+        run_simulated(t, at, how)
+    };
+    if loopback && s.done.cancelled == 0 && s.done.tag == 0 {
+        if op is LISTEN | CONNECT | ACCEPT { sim_label(s.done.val, label_of(t, s.cont)) }
+    };
+    s.set(s.seen().gen(), DONE);
+    ready(t, s.cont, (i +% 1).wrap());
+    t.get().reaped.fetch_add(1, SeqCst);
+    // The op may let a `sys_run` go on too.
+    wake_all()
+}
+
+fn run_simulated(t: At<Table>, at: At<Slot>, how: How) with Host {
+    let s = at.get();
+    if let How::Fail(e) = how {
+        if is_faultable(s.pend.op) {
+            s.done = Completion::err(e);
+            return
+        }
+    };
+    if s.pend.op == PARK_TIMEOUT {
+        if s.woken == 0 { sim_clock_to(s.pend.y) };
+        s.done = Completion::ok(i64::from(s.woken));
+        return
+    };
+    if s.pend.op == TIMEOUT { sim_clock_to(s.pend.y) };
+    // What it leaves unsynced is of its process.
+    let by = label_of(t, s.cont);
+    let whole = s.pend.len;
+    if let How::Short(draw) = how {
+        let full = sim_full(pend_at(at));
+        if 1 < full {
+            let m = draw % (full - 1);
+            s.pend.len = 1 +% (if m < 0 { m +% (full -% 1) } else { m })
+        }
+    };
+    sim_complete(pend_at(at), by, done_at(at));
+    s.pend.len = whole
+}
+
+// Where no thread can run, the device completes the listed timer that is due before `wake`, a
+// sleep's deadline, or the earliest where `wake` is negative. But not the program's own. Of equals
+// the oldest table's is first, and in it the first submitted. Whether there was one.
+pub fn fire_timer(wake: i64) -> Bool with Alloc, Futex, Heap, Host {
+    let best: Option<(At<Table>, Option<usize>, usize)> = None;
+    let best_due = if wake < 0 { i64::MAX } else { wake };
+    for t in shared().tables.iter() {
+        let t = *t;
+        let before: Option<usize> = None;
+        for (i, at) in listed(t) {
+            let s = at.get();
+            let timer = is_timer(s.pend.op)
+                && is_simulated(s)
+                && s.woken == 0
+                && s.loopback.load(Relaxed) == 0;
+            if timer
+                && (s.pend.y < best_due || wake < 0 && best.is_none() && s.pend.y == best_due)
+            {
+                best = Some((t, before, i));
+                best_due = s.pend.y
+            };
+            before = Some(i)
+        }
+    };
+    let Some((t, before, i)) = best else { return false };
+    unlist(t, before, i);
+    complete(t, i, How::Device);
+    true
+}
+
+// ── Loose timers, and what else reached no worker ──
+
+fn land_loose(t: At<Table>, i: usize) with Alloc, Futex, Heap, Host {
+    let s = slot(t, i).get();
+    shared().loose.fetch_sub(1, SeqCst);
+    // As a worker's timer answers.
+    let cancelled = s.woken == 0 && s.cancel.load(Relaxed) != 0;
+    let ok = !cancelled && s.pend.op == TIMEOUT;
+    land(t, i, finish(t, i, ok, if cancelled { ECANCELED } else { ETIME }))
+}
+
+// Applies every loose timer that completes now, in every table. Whether any did; the caller then
+// wakes who waits. Under the runtime's lock.
+#[inline]
+pub fn apply_loose() -> Bool with Alloc, Futex, Heap, Host {
+    is_real() && shared().loose.load(SeqCst) != 0 && apply_all_loose()
+}
+
+#[inline(never)]
+fn apply_all_loose() -> Bool with Alloc, Futex, Heap, Host {
+    let any = false;
+    for t in shared().tables.iter() {
+        let t = *t;
+        let before: Option<usize> = None;
+        for (i, s) in listed(t) {
+            if is_simulated(s.get()) || !completes(s, -1) {
+                before = Some(i);
+                continue
+            };
+            unlist(t, before, i);
+            land_loose(t, i);
+            any = true
+        }
+    };
+    any
+}
+
+// When the first loose timer is due that only time completes, or `i64::MAX`: no thread waits past
+// it, for nothing else completes it. Under the runtime's lock.
+pub fn next_loose() -> i64 {
+    let at = i64::MAX;
+    if shared().loose.load(SeqCst) == 0 { return at };
+    for t in shared().tables.iter() {
+        let t = *t;
+        for (_, s) in listed(t) {
+            let s = s.get();
+            if is_timer(s.pend.op)
+                && s.loopback.load(Relaxed) == 0
+                && s.woken == 0
+                && s.cancel.load(Relaxed) == 0
+                && s.pend.y < at
+            {
+                at = s.pend.y
+            }
+        }
+    };
+    at
+}
+
+// Op `i` of `t` is in flight, but its thread could have no worker, with error `e`. One that a
+// worker runs at once, or as a call that blocks, runs here so. A timer is listed, with its deadline
+// in `pend.y`: a task that this thread is to run may wake or cancel it. Any other waits on a
+// descriptor, perhaps for this thread's own tasks, and fails with `e`. Under the runtime's lock.
+pub fn submit_loose(t: At<Table>, i: usize, e: i64) with Alloc, Futex, Heap, Host {
+    let s = slot(t, i).get();
+    if is_timer(s.pend.op) {
+        let now = clock();
+        let d = if 0 < s.pend.x { s.pend.x } else { 0 };
+        s.pend.y = now.saturating_add(d);
+        list(t, i);
+        shared().loose.fetch_add(1, SeqCst);
+        // Each that waits already goes round, to wait no longer than this.
+        for w in all_waiters() { if w.0 != my_waiter().0 { wake_waiter(w) } };
+        let _ = notify(t, true, At(0), At(0));
+        return
+    };
+    let (ok, val) = if s.pend.op is LISTEN | CLOSE | SHUTDOWN | SOCKNAME || is_file(s.pend.op) {
+        run_blocking(&s.pend)
+    } else {
+        (false, e)
+    };
+    land(t, i, finish(t, i, ok, val));
+    wake_all()
+}
+
+// Runs `p` as a call that blocks, with the runtime's lock left meanwhile.
+pub fn run_blocking(p: &Pending) -> (Bool, i64) with Alloc, Futex, Host {
+    let op = crossing(p);
+    let val = own_val();
+    flush();
+    let ok = unlocked(|| run(op, val.0));
+    (ok != 0, *val.get())
+}
+
+// ── Cancels and wakes ──
+
+// Asks for the cancel of slot `at`, seen in flight at `gen`: the simulated device's op notes it, as
+// it stays in flight while the runtime's lock is held; another's owner is asked. One on a worker may
+// complete and its slot be used again meanwhile, so what was read before the tag was read again
+// counts only where the tag still is as it was. Under the runtime's lock.
+pub fn cancel_op(at: At<Slot>, gen: i64) with Alloc, Futex, Heap, Host {
+    let s = at.get();
+    let was = Tag::of(gen, INFLIGHT);
+    if is_simulated(s) && s.seen().is(was) {
+        if s.once != 0 { s.cancel.store(1, Relaxed) };
+        return
+    };
+    if !is_real() { return };
+    let worker = s.worker.load(Acquire);
+    if worker < 0 {
+        if s.seen().is(was) {
+            if s.once != 0 { s.cancel.store(1, Relaxed) };
+            if apply_loose() { wake_all() }
+        };
+        return
+    };
+    let roused = false;
+    lock_worker(worker +% 1);
+    if s.seen().is(was) && s.once != 0 && s.cancel.load(Relaxed) == 0 {
+        s.cancel.store(1, Relaxed);
+        roused = ask_owner(worker +% 1, s.key.wrap())
+    };
+    unlock_worker(worker +% 1);
+    if roused { rouse(worker) }
+}
+
+// A wake of slot `at`, seen in flight at `gen`, which a timed park alone takes: it is to complete
+// `true`, whatever its timer or a cancel says, and its timer goes. Under the lock its completion is
+// applied under, so of a wake and a completion the first wins. Whether this one did.
+pub fn wake_park(at: At<Slot>, gen: i64) -> Bool with Alloc, Futex, Heap, Host {
+    let s = at.get();
+    let worker = s.worker.load(Acquire);
+    if worker < 0 { enter() } else { lock_worker(worker +% 1) };
+    let woke = s.seen().is(Tag::of(gen, INFLIGHT)) && s.pend.op == PARK_TIMEOUT && s.woken == 0;
+    if woke { s.woken = 1 };
+    if worker < 0 {
+        if woke && apply_loose() { wake_all() };
+        leave();
+        return woke
+    };
+    let roused = woke && ask_owner(worker +% 1, s.key.wrap());
+    unlock_worker(worker +% 1);
+    if roused { rouse(worker) };
+    woke
+}

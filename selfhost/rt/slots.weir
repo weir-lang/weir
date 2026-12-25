@@ -1,0 +1,685 @@
+// What the scheduler's files share: a `Slots` table, its slots and its shards, a thread that waits,
+// and what each thread and the process keep.
+//
+// A slot holds one continuation, parked or in flight, or a group. Its generation and its state are
+// one atomic word, its tag, since most steps on a slot take no lock: with one word a stale waker's
+// compare fails, where with two it could act on the slot's next use. Every other field is written
+// before the tag is stored with release and read after it is loaded with acquire.
+use std::raw::{fn_addr, ptr_addr};
+use rt::flags::{waiter_at};
+use std::buf::{Buf};
+use std::num::{};
+use std::option::{};
+use rt::sys::{At, Backed, Backing, halt};
+
+// A continuation's frame starts so.
+pub struct Frame: forget {
+    _state: i32,
+    // Of a ready one, index + 1 of the slot that holds its completion; once taken, -(index + 1) of
+    // the record that does until it is driven (`held`); or `JOINED`; 0 for none.
+    pub slot: i32,
+}
+
+// The continuation of a group's join, which a cancel halts.
+pub const JOINED: i32 = i32::MIN;
+
+// What a program's `Waker` is: a slot at a generation. Generations are the run's, so another
+// table's matches nothing.
+pub struct Ticket: copy {
+    pub slot: usize,
+    pub gen: i64,
+}
+
+// A device op and its operands: `a` the address of the descriptor its first operand names, each
+// buffer its address and length, `x` and `y` the numbers.
+pub struct Pending: copy {
+    pub op: i64,
+    pub a: usize,
+    pub b: usize,
+    pub len: i64,
+    pub b2: usize,
+    pub len2: i64,
+    pub x: i64,
+    pub y: i64,
+    // Of a real SYNC, the writes through its descriptor that had completed when it was asked for.
+    pub seen: u64,
+}
+
+impl Pending {
+    // The descriptor its first operand names.
+    pub fn fd(&self) -> i64 {
+        let fd: At<i64> = At(self.a);
+        *fd.get()
+    }
+}
+
+// An op's result: `tag` 0 for `Ok`, 1 for `Err`. A cancelled op's continuation is cancelled.
+pub struct Completion: copy {
+    pub tag: i64,
+    pub val: i64,
+    pub cancelled: i64,
+}
+
+impl Completion {
+    pub fn ok(val: i64) -> Completion {
+        Completion { tag: 0, val, cancelled: 0 }
+    }
+
+    pub fn err(val: i64) -> Completion {
+        Completion { tag: 1, val, cancelled: 0 }
+    }
+
+    pub fn cancel() -> Completion {
+        Completion { tag: 0, val: 0, cancelled: 1 }
+    }
+}
+
+// The states of a slot. One in flight, once done, keeps its completion until its continuation is
+// taken.
+pub const EMPTY: i64 = 0;
+
+pub const NOTIFIED: i64 = 1;
+
+pub const PARKED: i64 = 2;
+
+pub const FREE: i64 = 3;
+
+pub const INFLIGHT: i64 = 4;
+
+pub const DONE: i64 = 5;
+
+pub const GROUP: i64 = 6;
+
+pub struct Slot: forget {
+    // The generation, shifted left by 8, and the state. A free slot's generation is 0.
+    pub tag: Atomic<i64>,
+    pub cont: At<Frame>,
+    // Index + 1 of the next free slot, or the next in flight that the table lists.
+    pub next: usize,
+    // A group's slot has `members` here.
+    pub pend: Pending,
+    // Whether its op may be cancelled.
+    pub once: i64,
+    // Whether that was asked of its op, or of a group's tasks.
+    pub cancel: Atomic<i64>,
+    // Whether its op is on the simulated network, whatever the process's device is.
+    pub loopback: Atomic<i32>,
+    // A timed park that a wake reached: it completes `true`, whatever its timer or a cancel says.
+    // Written under the lock its completion is applied under.
+    pub woken: i32,
+    pub done: Completion,
+    // The device worker whose key its op has, or -1.
+    pub worker: Atomic<i32>,
+    // The group word of its continuation's task (`group`), 0 for none. The scans of a table read it
+    // here, since a wake may free the frame meanwhile.
+    pub group: Atomic<i32>,
+    pub key: i64,
+}
+
+impl Slot {
+    #[inline]
+    pub fn seen(&self) -> Tag {
+        Tag(self.tag.load(Acquire))
+    }
+
+    #[inline]
+    pub fn set(&self, gen: i64, state: i64) {
+        self.tag.store(Tag::of(gen, state).0, Release)
+    }
+
+    // Whether it was in `from` of `gen`, and so is in `to`.
+    #[inline]
+    pub fn moves(&self, gen: i64, from: i64, to: i64) -> Bool {
+        self.tag.compare_exchange(Tag::of(gen, from).0, Tag::of(gen, to).0, AcqRel, Acquire).is_ok()
+    }
+}
+
+pub struct Tag(i64): copy;
+
+impl Tag {
+    #[inline]
+    pub fn of(gen: i64, state: i64) -> Tag {
+        Tag(gen << 8 | state)
+    }
+
+    #[inline]
+    pub fn gen(self) -> i64 {
+        self.0 >> 8
+    }
+
+    #[inline]
+    pub fn state(self) -> i64 {
+        self.0 & 255
+    }
+
+    #[inline]
+    pub fn is(self, other: Tag) -> Bool {
+        self.0 == other.0
+    }
+}
+
+// Where the op of slot `s` is, and the completion it is to have.
+pub fn pend_at(s: At<Slot>) -> usize {
+    s.0 +% 24
+}
+
+pub fn done_at(s: At<Slot>) -> usize {
+    s.0 +% 120
+}
+
+// The members of the group whose slot is `s`: `ONE` for each task that has not ended, and
+// `JOINING` while its join's continuation waits.
+pub fn members(s: At<Slot>) -> &Atomic<i64> {
+    let m: At<Atomic<i64>> = At(pend_at(s));
+    m.get()
+}
+
+pub const JOINING: i64 = 1;
+
+pub const ONE: i64 = 2;
+
+// A `Result` whose payload is a word, as the program has it.
+pub struct Answer: copy {
+    pub tag: u8,
+    pub val: i64,
+}
+
+impl Answer {
+    pub fn of(c: Completion) -> Answer {
+        Answer { tag: c.tag.wrap(), val: c.val }
+    }
+}
+
+// ── Tables ──
+
+// How many shards the bitmaps cover. One past it is found by a walk of the shards.
+pub const MAPPED: usize = 1024;
+
+// How many chunks of slots there may be. Chunk `c` starts where the ones before it end and has as
+// many slots as they, but for the first two, of 8. So slots never move.
+pub const CHUNKS: usize = 48;
+
+pub fn chunk_of(i: usize) -> usize {
+    if i < 8 { 0 } else { 64 -% (i >> 3).leading_zeros() }
+}
+
+pub fn chunk_start(c: usize) -> usize {
+    if c == 0 { 0 } else { 8usize << (c -% 1 & 31) }
+}
+
+// The bytes of chunk `c`.
+pub fn chunk_bytes(c: usize) -> usize {
+    (if c == 0 { 8 } else { chunk_start(c) }) *% size_of::<Slot>()
+}
+
+// A table's state. What is not atomic is written under the runtime's lock.
+pub struct Table {
+    // The run's, so a thread's note of a table that is gone matches no other.
+    pub id: i64,
+    pub sleeping: usize,
+    pub chunks: [Atomic<usize>; 48],
+    pub len: Atomic<usize>,
+    pub inflight: Atomic<i64>,
+    // The threads asleep in `slot_next` or `slot_reap`, and those of them that wait under the
+    // runtime's lock, each of which is in `sleeping` until it is chosen to look for work.
+    pub sleepers: Atomic<i32>,
+    pub locked_sleepers: Atomic<i32>,
+    // The newest first.
+    pub shards: Atomic<usize>,
+    pub nshards: usize,
+    // By shard: whether its queue has a continuation, and whether its owner naps and was not
+    // chosen yet.
+    pub ready: [Atomic<u64>; 16],
+    pub napping: [Atomic<u64>; 16],
+    pub by_index: [Atomic<usize>; 1024],
+    pub parked: Atomic<i64>,
+    // Index + 1 of the first free slot its shards had too many of.
+    pub free: usize,
+    // Index + 1 of the first and the last op in flight that is listed, in the order they were
+    // submitted.
+    pub first: Atomic<usize>,
+    pub last: usize,
+    // How many ops in flight completed.
+    pub reaped: Atomic<i64>,
+    // Whether every op and blocking call was asked to cancel; then each later call is.
+    pub cancelled: Atomic<i64>,
+    // What that signals, a descriptor + 1, 0 before the first blocking call.
+    pub signal: Atomic<i64>,
+    pub blocking: Atomic<i64>,
+    // How many `labels` has, which a table that never labels reads instead of taking the lock.
+    pub labelled: Atomic<usize>,
+    // The continuations in the table whose label is not 0, and the labels that were killed.
+    pub labels: Buf<Labelled>,
+    pub killed: Buf<i64>,
+}
+
+pub struct Labelled: copy {
+    pub k: At<Frame>,
+    pub label: i64,
+}
+
+// What a table's state takes of its backing: src/layout.rs `SLOTS_STATE`, which the interpreter
+// counts too.
+pub const TABLE: usize = 9016;
+
+// A `Slots` value, as the lowering lays it out.
+pub struct Store: forget {
+    pub table: Atomic<usize>,
+    run: usize,
+    env: usize,
+}
+
+extern "C" fn root_backing(
+    env: usize,
+    p: usize,
+    size: usize,
+    align: usize,
+) -> usize with {block} link "weir_rt_root_backing";
+
+impl Store {
+    // Where its storage comes from: the root's heap where it names no other.
+    pub fn backing(&self) -> Backing {
+        let run = if self.run == 0 { ptr_addr(fn_addr(root_backing)) } else { self.run };
+        Backing::of(run, self.env)
+    }
+}
+
+pub fn alloc(t: usize, bytes: usize) -> usize with Backed {
+    let s: At<Store> = At(t);
+    s.get().backing().alloc(bytes, 8)
+}
+
+pub fn free(t: usize, p: usize, bytes: usize) with Backed {
+    let s: At<Store> = At(t);
+    s.get().backing().free(p, bytes, 8)
+}
+
+// The table of the `Slots` at `t`.
+#[inline]
+pub fn table(t: usize) -> At<Table> {
+    let s: At<Store> = At(t);
+    let at = s.get().table.load(Acquire);
+    if at == 0 { gone() };
+    At(at)
+}
+
+// The address of its `sleeping`.
+pub fn sleeping_at(t: At<Table>) -> usize {
+    t.0 +% 8
+}
+
+#[inline(never)]
+fn gone() {
+    halt("a `Slots` table used after `slot_drop`")
+}
+
+// Slot `i` of `t`, below its `len`.
+#[inline]
+pub fn slot(t: At<Table>, i: usize) -> At<Slot> {
+    let c = chunk_of(i);
+    // The chunks are after two words.
+    let chunks: At<Atomic<usize>> = At(t.0 +% 16);
+    let chunk: At<Slot> = At(chunks.nth(c).get().load(Acquire));
+    chunk.nth(i -% chunk_start(c))
+}
+
+// The slot `w` names, or `None` where it is another table's or was freed since.
+#[inline]
+pub fn named(t: At<Table>, w: Ticket) -> Option<At<Slot>> {
+    if w.gen == 0 || w.slot >= t.get().len.load(Acquire) { return None };
+    let s = slot(t, w.slot);
+    let tag = s.get().seen();
+    if tag.state() != FREE && tag.gen() == w.gen { Some(s) } else { None }
+}
+
+// ── Shards ──
+
+// One thread's part of a table. Its queue is its owner's, and others steal from it under the lock.
+pub struct Shard: forget {
+    // Its lock, the first word.
+    _held: Atomic<u32>,
+    // Whether a live thread uses it. Under the runtime's lock.
+    pub owned: Bool,
+    // The queue: a ring of `room` frames, a power of two or 0, whose oldest is at `head`.
+    pub ring: At<At<Frame>>,
+    pub room: usize,
+    pub head: usize,
+    pub len: Atomic<i64>,
+    // What its owner took and has not finished. Another may finish it, so only the sum over a
+    // table's shards is a count.
+    pub running: Atomic<i64>,
+    // The changes of the queue, and the raises of `running`, under the lock.
+    pub changes: Atomic<i64>,
+    // Whether its owner waits, and takes the queue's oldest itself.
+    pub idle: Atomic<i64>,
+    // What `slot_next` took for `slot_take`.
+    pub hand: Atomic<usize>,
+    // Index + 1 of its first free slot. The owner's alone, as the rest is.
+    pub free: usize,
+    pub free_len: usize,
+    // The count in flight read with the last answer "none" of `slot_next` in a `par` on threads,
+    // which the next `slot_inflight` answers, or -1; and the thread in turns that was told.
+    pub none_inflight: i64,
+    pub none_by: usize,
+    pub table: At<Table>,
+    pub index: usize,
+    // Whether its napping owner was chosen to look for work, and the device worker it naps on.
+    pub chosen: Atomic<i64>,
+    pub worker: Atomic<i32>,
+    pub next: Atomic<usize>,
+    // The label its thread gives what it puts in the table.
+    pub label: i64,
+    // Whether its last `slot_reap` ended with nothing completed, and it has not looked for work
+    // since: the next passes the choice on.
+    pub owes: Bool,
+}
+
+// This thread's shard of a table.
+pub struct Mapped: copy {
+    pub table: At<Table>,
+    pub id: i64,
+    pub shard: At<Shard>,
+}
+
+// ── Threads ──
+
+// What a thread waits for, and what `of` is the address of.
+// A continuation; its shard.
+pub const NEXT: i32 = 0;
+
+// A program's lock; the lock's word.
+pub const LOCK: i32 = 1;
+
+// The end of a `par`'s branches; how many ended.
+pub const JOIN: i32 = 2;
+
+// A completion; the table.
+pub const REAP: i32 = 3;
+
+// That an op of the simulated device can go on; its `Pending`.
+pub const DEVICE: i32 = 4;
+
+// The end of a `sys_run_in`; its `RunIn`.
+pub const RUN_IN: i32 = 5;
+
+// Its turn; its `Sleep`.
+pub const SLEEP: i32 = 6;
+
+// A place in a list: the next one's, and the address of what holds this one's.
+pub struct Link: copy {
+    pub next: usize,
+    pub back: usize,
+}
+
+// A thread that waits. rt/lock.weir reads the same.
+pub struct Waiter: forget {
+    pub kind: i32,
+    pub of: usize,
+    pub need: i64,
+    // Among all.
+    pub all: Link,
+    // Its device worker + 1, or 0. One with a worker waits in the kernel, so a wake writes to that.
+    pub seat: i32,
+    // Whether it was chosen to look for work.
+    pub chosen: Atomic<i32>,
+    // Among those of its table, or of its lock's bucket.
+    pub also: Link,
+    pub signal: [u32; 2],
+}
+
+// Where in a `Waiter` those are.
+pub const ALL: usize = 24;
+
+pub const ALSO: usize = 48;
+
+pub const SIGNAL: usize = 64;
+
+// A `sys_run` op's result, once `done`.
+pub struct Ran: copy {
+    pub tag: i64,
+    pub val: i64,
+    pub done: Bool,
+}
+
+// The op at `p` on the simulated device, or with the result `ran` to come from a worker, until the
+// table cancels.
+pub struct RunIn: copy {
+    pub p: usize,
+    pub ran: At<Ran>,
+    pub table: At<Table>,
+}
+
+pub struct Sleep: copy {
+    pub until: i64,
+    // Whose cancel ends it, or none.
+    pub table: At<Table>,
+    pub due: Bool,
+}
+
+// A thread of a `par` whose branches take turns (`--sequential-par`).
+pub struct Serial: forget {
+    // What it waits by before its first turn, and after a kernel call.
+    pub signal: [u32; 2],
+    // Its wait in `block_on`, or none.
+    pub waiter: At<Waiter>,
+    // Whether it is in a kernel call, with the turn given away.
+    pub kernel: Bool,
+}
+
+// rt_dev.h's `WeirDevOp`.
+pub struct DevOp: copy {
+    pub op: i64,
+    pub fd: i64,
+    pub buf: usize,
+    pub len: i64,
+    pub x: i64,
+    pub y: i64,
+    pub buf2: usize,
+    pub len2: i64,
+}
+
+// Its `WeirDevCqe`.
+pub struct Cqe: copy {
+    pub key: usize,
+    pub ok: i64,
+    pub val: i64,
+}
+
+// A slot whose op completed and whose continuation is to be readied.
+pub struct Finished: copy {
+    pub table: At<Table>,
+    pub slot: usize,
+    pub k: At<Frame>,
+}
+
+pub const BATCH: usize = 64;
+
+// How often a thread changed what a `slot_next` may wait for.
+pub struct Progress: forget {
+    pub n: Atomic<i64>,
+}
+
+// A copy of a frame's comm area for this thread.
+pub struct Comm: copy {
+    pub frame: usize,
+    pub copy: usize,
+}
+
+// What a thread keeps, zeros at first; and after it what others read of it by its address.
+pub struct Mine {
+    // How often it entered the runtime's lock.
+    pub depth: i32,
+    // Its device worker + 1, or 0.
+    pub seat: i32,
+    // Whether a `par` started it.
+    pub spawned: Bool,
+    // Whether `progress` is among the process's.
+    pub counted: Bool,
+    pub serial: At<Serial>,
+    // The shard it used last, before all it has.
+    pub last: Mapped,
+    pub shards: Buf<Mapped>,
+    pub comms: Buf<Comm>,
+    // The completion for the perform site that this thread drove last.
+    pub taken: Completion,
+    pub shields: i64,
+    // How many of its waits are one inside the other.
+    pub waits: usize,
+}
+
+#[thread_local]
+static MINE: Mine;
+
+#[inline]
+pub fn mine() -> &mut Mine {
+    let m: At<Mine> = At(ptr_addr(MINE));
+    m.get()
+}
+
+#[thread_local]
+static PROGRESS: Progress;
+
+pub fn own_progress() -> At<Progress> {
+    At::of(PROGRESS)
+}
+
+#[thread_local]
+static WAITS: [Waiter; 4];
+
+// Its first wait; three more may be inside it.
+pub fn own_waits() -> At<Waiter> {
+    At(ptr_addr(WAITS))
+}
+
+// The op of a `sys_run`, what a worker answers it, and what a `sys_run_in` and a sleep wait for.
+#[thread_local]
+static ASKED: Pending;
+
+pub fn own_asked() -> At<Pending> {
+    At::of(ASKED)
+}
+
+#[thread_local]
+static COMPLETED: Completion;
+
+// What the simulated device answers it.
+pub fn own_completion() -> At<Completion> {
+    At::of(COMPLETED)
+}
+
+#[thread_local]
+static RAN: Ran;
+
+pub fn own_ran() -> At<Ran> {
+    At::of(RAN)
+}
+
+#[thread_local]
+static ASKED_IN: RunIn;
+
+pub fn own_run_in() -> At<RunIn> {
+    At(ptr_addr(ASKED_IN))
+}
+
+#[thread_local]
+static ASLEEP: Sleep;
+
+pub fn own_sleep() -> At<Sleep> {
+    At(ptr_addr(ASLEEP))
+}
+
+// The op and the result that cross to the real device, and the completions that come back.
+#[thread_local]
+static OP: DevOp;
+
+pub fn own_op() -> At<DevOp> {
+    At::of(OP)
+}
+
+#[thread_local]
+static VAL: i64;
+
+pub fn own_val() -> At<i64> {
+    At::of(VAL)
+}
+
+#[thread_local]
+static CQES: [Cqe; 64];
+
+pub fn own_cqes() -> At<Cqe> {
+    At(ptr_addr(CQES))
+}
+
+#[thread_local]
+static FINISHED: [Finished; 64];
+
+pub fn own_finished() -> At<Finished> {
+    At(ptr_addr(FINISHED))
+}
+
+// ── The process ──
+
+// Zeros at first. Under the runtime's lock but for what is atomic.
+pub struct Shared {
+    // The runtime's lock, the first word; what a thread that enters as the process ends waits by,
+    // never signalled then; and what `idle` threads wait by.
+    _held: Atomic<u32>,
+    pub changed: [u32; 2],
+    pub exiting: Bool,
+    // The threads in a `par` on threads.
+    pub live: i64,
+    // Those that take turns, in the order they were made, and whose turn it is.
+    pub serials: Buf<At<Serial>>,
+    pub turn: At<Serial>,
+    // The threads of a `par` on one thread that wait for any change.
+    pub idle: Atomic<i64>,
+    // Those in `slot_reap`'s wait.
+    pub reapers: Atomic<i64>,
+    pub gens: Atomic<i64>,
+    pub ids: i64,
+    // The oldest first.
+    pub tables: Buf<At<Table>>,
+    pub progress: Buf<At<Progress>>,
+    pub retired: i64,
+    // The timers in flight that reached no worker.
+    pub loose: Atomic<i64>,
+    // Whether the run made a group, and the walks of a group's cancel in progress.
+    pub groups: Atomic<i32>,
+    pub walks: Atomic<i64>,
+    // The ops on every worker.
+    pub keys: Atomic<i64>,
+    pub threads: Atomic<i64>,
+    // The slots the descriptor table was grown to, 0 before.
+    pub descriptors: i32,
+}
+
+static SHARED: Shared;
+
+// The address of the runtime's lock, and of what is shared.
+#[inline]
+pub fn shared_address() -> usize {
+    ptr_addr(SHARED)
+}
+
+#[inline]
+pub fn shared() -> &mut Shared {
+    let s: At<Shared> = At(shared_address());
+    s.get()
+}
+
+// Where the first of all waiters is.
+static WAITERS: usize;
+
+pub fn waiters_at() -> usize {
+    ptr_addr(WAITERS)
+}
+
+// This thread's innermost wait, or none.
+#[inline]
+pub fn my_waiter() -> &mut At<Waiter> {
+    At::<At<Waiter>>(waiter_at()).get()
+}
+
+pub fn fresh_number() -> i64 {
+    shared().threads.fetch_add(1, Relaxed) +% 1
+}

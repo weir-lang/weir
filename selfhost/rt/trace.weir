@@ -1,0 +1,192 @@
+// The trace of a run under `--report`: what the program's events, signals and standard error said, in
+// order, as the interpreter writes it. Without the flag an event goes nowhere and standard error
+// to its descriptor.
+//
+// It is one text that grows, its entries joined as they are printed.
+use rt::flags::{reports};
+use rt::sys::{At, Heap, Runtime, bytes, out_of_memory, text_of};
+
+// How the text of a run leaves it, which is rt.c's still: under the runtime's lock, to the buffered
+// standard output, and to standard error after what that holds.
+effect Streams {
+    fn out(b: &[u8]);
+    fn err(b: &[u8]);
+}
+
+extern "C" fn c_out(b: &[u8]) with {block} link "rt_stream_out";
+
+extern "C" fn c_err(b: &[u8]) with {block} link "rt_stream_err";
+
+handler CStreams: link shared for Streams {
+    fn out(b) {
+        c_out(b)
+    }
+    fn err(b) {
+        c_err(b)
+    }
+}
+
+struct Trace: forget {
+    at: usize,
+    len: usize,
+    room: usize,
+    // Whether it has an entry; one may be empty.
+    begun: Bool,
+}
+
+static TRACE: Trace;
+
+fn trace() -> &mut Trace {
+    At::of(TRACE).get()
+}
+
+impl Trace {
+    // Room for `n` more bytes.
+    fn reserve(&mut self, n: usize) with Heap {
+        let need = self.len +% n;
+        if need <= self.room { return };
+        let room = if self.room == 0 { 1024 } else { self.room };
+        while room < need { room = room *% 2 };
+        let at = realloc(self.at, room);
+        if at == 0 { out_of_memory() };
+        self.at = at;
+        self.room = room
+    }
+
+    fn push(&mut self, b: &[u8]) with Heap {
+        self.reserve(b.len());
+        put(b, self.at +% self.len);
+        self.len +%= b.len()
+    }
+
+    // Starts the next entry.
+    fn entry(&mut self) with Heap {
+        if self.begun { self.push(b", ") };
+        self.begun = true
+    }
+
+    // `b` as text can hold it, its last line's end left out where `line`.
+    fn text(&mut self, b: &[u8], line: Bool) with Heap {
+        self.reserve(3 *% b.len());
+        let n = readable(b, self.at +% self.len);
+        let end = self.len +% n;
+        self.len = if line && ends_line(b) { end -% 1 } else { end }
+    }
+}
+
+fn put(b: &[u8], to: usize) {
+    for &c in b, i in 0.. {
+        let p: At<u8> = At(to +% i);
+        *p.get() = c
+    }
+}
+
+fn ends_line(b: &[u8]) -> Bool {
+    b is [.., b'\n']
+}
+
+// How many bytes the character `b` starts with takes, 0 where none is (Unicode, Table 3-7) or it is
+// a NUL, which the interpreter shows as no character too.
+fn character(b: &[u8]) -> usize {
+    match b {
+        [0x01..=0x7F, ..] => 1,
+        [0xC2..=0xDF, 0x80..=0xBF, ..] => 2,
+        [0xE0, 0xA0..=0xBF, 0x80..=0xBF, ..] => 3,
+        [0xE1..=0xEC, 0x80..=0xBF, 0x80..=0xBF, ..] => 3,
+        [0xED, 0x80..=0x9F, 0x80..=0xBF, ..] => 3,
+        [0xEE..=0xEF, 0x80..=0xBF, 0x80..=0xBF, ..] => 3,
+        [0xF0, 0x90..=0xBF, 0x80..=0xBF, 0x80..=0xBF, ..] => 4,
+        [0xF1..=0xF3, 0x80..=0xBF, 0x80..=0xBF, 0x80..=0xBF, ..] => 4,
+        [0xF4, 0x80..=0x8F, 0x80..=0xBF, 0x80..=0xBF, ..] => 4,
+        _ => 0,
+    }
+}
+
+// Writes `b` at `to`, which has three times its room, each byte of no character as U+FFFD; how many
+// bytes that made.
+fn readable(b: &[u8], to: usize) -> usize {
+    let (i, n) = (0, 0);
+    while i < b.len() {
+        let k = character(&b[i..]);
+        if k == 0 {
+            put(b"\xEF\xBF\xBD", to +% n);
+            n +%= 3;
+            i += 1
+        } else {
+            let end = i +% k;
+            if i <= end <= b.len() { put(&b[i..end], to +% n) };
+            n +%= k;
+            i = end
+        }
+    };
+    n
+}
+
+export "C" fn weir_rt_trace_text(to: usize, b: &[u8]) -> usize {
+    readable(b, to)
+}
+
+// Under the runtime's lock: an entry of `kind` then `what`.
+export "C" fn weir_rt_trace_note(kind: &[u8], what: &[u8]) with Heap {
+    let t = trace();
+    t.entry();
+    t.push(kind);
+    t.push(what)
+}
+
+// Under the runtime's lock: the trace's line.
+export "C" fn weir_rt_trace_print() with Streams {
+    let t = trace();
+    out(b"trace: ");
+    if t.len != 0 { out(bytes(t.at, t.len)) };
+    out(b"\n")
+}
+
+export "C" fn weir_rt_event(s: usize) with Heap, Runtime {
+    if !reports() { return };
+    enter();
+    weir_rt_trace_note(b"", text_of(s));
+    leave()
+}
+
+export "C" fn weir_rt_signal(s: usize) with Heap, Runtime {
+    if !reports() { return };
+    enter();
+    weir_rt_trace_note(b"signal:", text_of(s));
+    leave()
+}
+
+export "C" fn weir_rt_event_bytes(b: &[u8]) with Heap, Runtime {
+    if !reports() { return };
+    enter();
+    let t = trace();
+    t.entry();
+    t.text(b, false);
+    leave()
+}
+
+// The trace's separator stands for a line's end.
+export "C" fn weir_rt_stderr(s: usize) with Heap, Runtime, Streams {
+    let b = text_of(s);
+    enter();
+    if reports() {
+        let line = if ends_line(b) && 0 < b.len() { &b[..b.len() - 1] } else { b };
+        weir_rt_trace_note(b"stderr:", line)
+    } else {
+        err(b)
+    };
+    leave()
+}
+
+export "C" fn weir_rt_stderr_bytes(b: &[u8]) with Heap, Runtime, Streams {
+    enter();
+    if reports() {
+        let t = trace();
+        t.entry();
+        t.push(b"stderr:");
+        t.text(b, true)
+    } else {
+        err(b)
+    };
+    leave()
+}

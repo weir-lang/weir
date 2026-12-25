@@ -1,0 +1,834 @@
+// The simulated device (docs/core.md §4, R-Device, R-Path): descriptors of listeners, connections, files
+// and directories, a clock that moves only where a timer completes, and a stream of bytes for entropy.
+//
+// It makes no choice. Which operation completes, whether a fault takes it and how short a transfer is
+// are its caller's: a fault is a call not made, a short transfer one given fewer bytes. So the runtime
+// (rt::sim) and the interpreter (interp::device) are callers alike, and a run is told by its choices.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::deque::{Deque};
+use std::id::{DeriveId, Id, Table};
+use std::result::{catch};
+use rt::simfs::{Access, NodeId, Opened, Refused, Stat, Told, Tree};
+use rt::simfs::{EBADF, EINVAL, EIO, EISDIR, ERANGE};
+
+const ESPIPE: Refused = Refused::Errno(29);
+const EPIPE: Refused = Refused::Errno(32);
+const ENOTSOCK: Refused = Refused::Errno(88);
+const EADDRINUSE: Refused = Refused::Errno(98);
+const EADDRNOTAVAIL: Refused = Refused::Errno(99);
+const ECONNRESET: Refused = Refused::Errno(104);
+const ENOTCONN: Refused = Refused::Errno(107);
+const ECONNREFUSED: Refused = Refused::Errno(111);
+
+// What the wall clock reads as a run begins, in nanoseconds since 1970.
+pub const EPOCH: i64 = 1_000_000_000_000_000_000;
+
+// A descriptor, by its number from 0 on; none is used again.
+pub struct Handle(u32): forget copy;
+
+impl Id for Handle = DeriveId;
+impl Eq for Handle = DeriveEq;
+
+// ── Addresses ──
+
+pub struct Addr: forget copy {
+    pub ip: u32,
+    pub port: u16,
+}
+
+// Every address of the host to a listener, the host itself to a connect.
+const ANY: u32 = 0;
+
+const LOOPBACK: u32 = 0x7f00_0001;
+
+impl Addr {
+    // Whether two sockets, one at each, would share an address.
+    fn overlaps(self, o: Addr) -> Bool {
+        self.port == o.port && (self.ip == o.ip || self.ip == ANY || o.ip == ANY)
+    }
+
+    // Whether a listener here takes a connect to `to`; the host has 127.0.0.0/8.
+    fn serves(self, to: Addr) -> Bool {
+        self.port == to.port && (self.ip == to.ip || self.ip == ANY && to.ip >> 24 == 127)
+    }
+}
+
+// The first port the device picks by itself.
+const EPHEMERAL: u16 = 32768;
+
+// How many sockets hold each port from `EPHEMERAL` on.
+struct Ports {
+    held: Buf<u32>,
+    // No port under it is free.
+    from: usize,
+}
+
+impl Ports {
+    fn hold(&mut self, port: u16) with Alloc, Panic {
+        if port < EPHEMERAL { return };
+        let i = usize::from(port - EPHEMERAL);
+        if self.held.len() <= i { self.held.resize(i + 1, 0) };
+        self.held[i] += 1
+    }
+
+    fn leave(&mut self, port: u16) with Panic {
+        if port < EPHEMERAL { return };
+        let i = usize::from(port - EPHEMERAL);
+        self.held[i] -= 1;
+        if self.held[i] == 0 { self.from = self.from.min(i) }
+    }
+
+    fn is_held(&self, port: u16) -> Bool {
+        if port < EPHEMERAL { return false };
+        (self.held.as_slice().get(usize::from(port - EPHEMERAL)).copied() ?? 0) != 0
+    }
+
+    // The lowest port no socket holds.
+    fn free(&mut self) -> Option<u16> with Panic {
+        while self.from < self.held.len() && self.held[self.from] != 0 { self.from += 1 };
+        EPHEMERAL.checked_add(u16::try_from(self.from)?)
+    }
+}
+
+// ── Connections ──
+
+// The bytes a peer sent that are still to be read, from `read` on.
+struct Inbox {
+    bytes: Buf<u8>,
+    read: usize,
+}
+
+impl Inbox {
+    fn len(&self) -> usize {
+        self.bytes.len() -| self.read
+    }
+
+    fn push(&mut self, b: &[u8]) with Alloc, Panic {
+        let left = self.len();
+        // What is moved was read past once: each byte moves at most once for one read.
+        if left <= self.read {
+            let end = self.bytes.len();
+            self.bytes.copy_within(self.read, end, 0);
+            self.bytes.truncate(left);
+            self.read = 0
+        };
+        self.bytes.extend_from_slice(b)
+    }
+
+    // Reads as many as `to` takes.
+    fn take(&mut self, to: &mut [u8]) -> usize with Panic {
+        let n = to.len().min(self.len());
+        to[..n].copy_from_slice(&self.bytes[self.read..self.read + n]);
+        self.read += n;
+        n
+    }
+}
+
+// What the peer did to the bytes that come from it.
+enum Incoming: forget copy {
+    Open,
+    // It shut its writing: once the inbox is empty this end reads the end, while its own sends go on.
+    Done,
+    // It closed: a send is refused too.
+    Gone,
+}
+
+// A connection as one end of it has it, Linux's TCP as a loopback shows it.
+enum Link: forget copy {
+    // What this end shut and what its peer did.
+    Up { no_read: Bool, no_write: Bool, incoming: Incoming },
+    // Bytes came with both directions shut, which reset it: its next receive past the inbox says so.
+    Refusing,
+    Reset,
+}
+
+struct Conn {
+    peer: Handle,
+    inbox: Inbox,
+    link: Link,
+    // Whether a connect made this end, which then holds its port against a listener.
+    dialed: Bool,
+    here: Addr,
+    there: Addr,
+}
+
+impl Conn {
+    fn new(peer: Handle, here: Addr, there: Addr, dialed: Bool) -> Conn with Alloc {
+        let link = Up { no_read: false, no_write: false, incoming: Open };
+        Conn { peer, inbox: Inbox { bytes: Buf::new(), read: 0 }, link, dialed, here, there }
+    }
+
+    // Whether a receive is answered now.
+    fn receives(&self) -> Bool {
+        self.inbox.len() != 0 || !(self.link is Up { no_read: false, incoming: Open, .. })
+    }
+
+    fn sends(&self) -> Bool {
+        self.link is Up { no_write: false, incoming: Open | Done, .. }
+    }
+
+    // Whether both directions ended: it has no peer then, and nothing left to shut.
+    fn is_over(&self) -> Bool {
+        !(self.link is Up { no_write: false, .. } | Up { incoming: Open, .. })
+    }
+
+    // Its peer sent `b`; whether the connection stands.
+    fn push(&mut self, b: &[u8]) -> Bool with Alloc, Panic {
+        if b.is_empty() { return true };
+        if (self.link is Up { no_read: true, no_write: true, .. }) {
+            self.link = Refusing;
+            return false
+        };
+        self.inbox.push(b);
+        true
+    }
+
+    fn take(&mut self, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
+        if self.link is Refusing && self.inbox.len() == 0 {
+            self.link = Reset;
+            throw(ECONNRESET)
+        };
+        self.inbox.take(to)
+    }
+
+    fn shut(&mut self, read: Bool, write: Bool) {
+        if let Up { no_read, no_write, .. } = &mut self.link {
+            *no_read |= read;
+            *no_write |= write
+        }
+    }
+
+    // The peer closed, or shut its writing.
+    fn ends(&mut self, how: Incoming) {
+        if let Up { incoming, .. } = &mut self.link { if !(incoming is Gone) { *incoming = how } }
+    }
+}
+
+struct Listener {
+    addr: Addr,
+    backlog: usize,
+    // The accepted ends nobody took yet, the oldest first; `None` once a read shutdown stopped it.
+    waiting: Option<Deque<Handle>>,
+}
+
+impl Listener {
+    fn is_full(&self) -> Bool {
+        match &self.waiting {
+            Some(q) => self.backlog <= q.len(),
+            None => true,
+        }
+    }
+}
+
+// ── Descriptors ──
+
+struct OpenFile {
+    node: NodeId,
+    read: Bool,
+    write: Bool,
+    // Whether a write through it is not synced, which its close does.
+    dirty: Bool,
+    // The file's bytes as a mapping took them.
+    snapshot: Buf<u8>,
+}
+
+enum Desc {
+    Listener(Listener),
+    Conn(Conn),
+    File(OpenFile),
+    Dir(NodeId),
+    Closed,
+}
+
+struct Row {
+    desc: Desc,
+    // The label of the process that a socket is of, -1 for none.
+    label: i64,
+    // Whether its next sync tells of one that failed.
+    owes: Bool,
+}
+
+pub struct Sim {
+    rows: Table<Handle, Row>,
+    // The listeners that take connections.
+    listening: Buf<Handle>,
+    ports: Ports,
+    pub tree: Tree,
+    clock: i64,
+    // How many bytes of entropy it gave.
+    drawn: u64,
+}
+
+impl Clone for Ports = DeriveClone;
+impl Clone for Inbox = DeriveClone;
+impl Clone for Conn = DeriveClone;
+impl Clone for Listener = DeriveClone;
+impl Clone for OpenFile = DeriveClone;
+impl Clone for Desc = DeriveClone;
+impl Clone for Row = DeriveClone;
+impl Clone for Sim = DeriveClone;
+
+const NOT_OPEN: Refused = Refused::Ill("a device op names no open descriptor");
+
+impl Sim {
+    pub fn new() -> Sim with Alloc, Panic {
+        Sim {
+            rows: Table::new(),
+            listening: Buf::new(),
+            ports: Ports { held: Buf::new(), from: 0 },
+            tree: Tree::new(EPOCH),
+            clock: 0,
+            drawn: 0,
+        }
+    }
+
+    // ── The clock ──
+
+    pub fn now(&self) -> i64 {
+        self.clock
+    }
+
+    // The wall clock, which the device's moves.
+    pub fn wall(&self) -> i64 {
+        self.tree.now
+    }
+
+    // When a timer of `delay` started now is due.
+    pub fn deadline(&self, delay: i64) -> i64 {
+        self.clock +| delay.max(0)
+    }
+
+    // A timer due at `due` completes. The clock never goes back.
+    pub fn clock_to(&mut self, due: i64) {
+        self.clock = self.clock.max(due);
+        self.tree.now = EPOCH +| self.clock
+    }
+
+    // Fills `to` with the next bytes of the run's stream, SplitMix64's numbers from a seed of 0. No key is
+    // to be made of them.
+    pub fn entropy(&mut self, to: &mut [u8]) {
+        let at = self.drawn;
+        let word = split_mix(at / 8);
+        for b in &mut *to {
+            if at % 8 == 0 { word = split_mix(at / 8) };
+            *b = (word >> (at.wrap::<u32>() *% 8 & 63)).wrap::<u8>();
+            at +%= 1
+        };
+        self.drawn = at
+    }
+
+    // ── Descriptors ──
+
+    // What `fd` is; `None` once it is closed.
+    fn desc(&self, fd: Handle) -> Option<&Desc> {
+        let r = self.rows.as_slice().get(fd.index())?;
+        if r.desc is Closed { None } else { Some(&r.desc) }
+    }
+
+    // The open descriptor `fd`.
+    fn row(&mut self, fd: Handle) -> &mut Row with Panic, Throw<Refused> {
+        if self.desc(fd).is_none() { throw(NOT_OPEN) };
+        self.rows.at_mut(fd)
+    }
+
+    fn conn(&self, fd: Handle) -> Option<&Conn> {
+        match self.desc(fd)? {
+            Conn(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn conn_mut(&mut self, fd: Handle) -> Option<&mut Conn> with Panic {
+        match &mut self.rows.at_mut(fd).desc {
+            Conn(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    // The node a descriptor's paths start from; `None` for one of no directory.
+    fn dir(&mut self, fd: Handle) -> Option<NodeId> with Panic, Throw<Refused> {
+        match &self.row(fd).desc {
+            Dir(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn add(&mut self, desc: Desc, owes: Bool) -> Handle with Alloc, Panic {
+        self.rows.push(Row { desc, label: -1, owes })
+    }
+
+    // Closes `fd`. A connection's peer reads the end, those that wait at a listener close with it, and a
+    // file's writes through it are synced first.
+    pub fn close(&mut self, fd: Handle) with Alloc, Panic, Throw<Refused> {
+        let r = self.row(fd);
+        let was = replace(&mut r.desc, Desc::Closed);
+        match was {
+            Conn(c) => {
+                self.ports.leave(c.here.port);
+                if let Some(p) = self.conn_mut(c.peer) { p.ends(Gone) }
+            },
+            Listener(l) => {
+                let Listener { addr, waiting, .. } = l;
+                self.ports.leave(addr.port);
+                self.stop(fd, waiting)
+            },
+            File(f) => {
+                if f.dirty { self.tree.sync(f.node) };
+                self.tree.closed(f.node)
+            },
+            Dir(_) | Closed => (),
+        }
+    }
+
+    // Listener `fd` takes no more connections, and `waiting` close.
+    fn stop(&mut self, fd: Handle, waiting: Option<Deque<Handle>>) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        self.listening.retain(|l| *l != fd);
+        let q = waiting ?? return;
+        while let Some(s) = q.pop_front() { self.close(s) }
+    }
+
+    // ── Sockets ──
+
+    // The listener that a connect to `to` reaches: one at most serves an address.
+    fn serving(&self, to: Addr) -> Option<Handle> {
+        let to = if to.ip == ANY { Addr { ip: LOOPBACK, ..to } } else { to };
+        for &fd in &self.listening {
+            if let Some(Listener(l)) = self.desc(fd) { if l.addr.serves(to) { return Some(fd) } }
+        };
+        None
+    }
+
+    // Whether a listener at `a` would share its address: with a listener, or with a connect's own end.
+    fn is_taken(&self, a: Addr) -> Bool {
+        for &fd in &self.listening {
+            if let Some(Listener(l)) = self.desc(fd) { if l.addr.overlaps(a) { return true } }
+        };
+        self.ports.is_held(a.port)
+            && self.rows.iter().any(
+                |r| match &r.desc {
+                    Conn(c) => c.dialed && c.here.overlaps(a),
+                    _ => false,
+                },
+            )
+    }
+
+    // Port 0 is one the device picks.
+    pub fn listen(&mut self, addr: Addr, backlog: i64) -> Handle with Alloc, Panic, Throw<Refused> {
+        let backlog = usize::try_from(backlog) ?? 0;
+        if backlog == 0 { throw(EINVAL) };
+        if addr.port == 0 { addr.port = self.ports.free() ?? throw(EADDRINUSE) };
+        if self.is_taken(addr) { throw(EADDRINUSE) };
+        self.ports.hold(addr.port);
+        let l = Listener { addr, backlog, waiting: Some(Deque::new()) };
+        let fd = self.add(Desc::Listener(l), false);
+        self.listening.push(fd);
+        fd
+    }
+
+    pub fn connect(&mut self, to: Addr) -> Handle with Alloc, Panic, Throw<Refused> {
+        if to.port == 0 { throw(EINVAL) };
+        let at = self.serving(to) ?? throw(ECONNREFUSED);
+        if let Some(Listener(l)) = self.desc(at) { if l.is_full() { throw(ECONNREFUSED) } };
+        let port = self.ports.free() ?? throw(EADDRNOTAVAIL);
+        let here = Addr { ip: LOOPBACK, port };
+        let there = Addr { ip: if to.ip == ANY { LOOPBACK } else { to.ip }, port: to.port };
+        self.ports.hold(here.port);
+        self.ports.hold(there.port);
+        // The two ends are the next two descriptors, each the other's peer.
+        let theirs = Handle(self.rows.next_id().0 + 1);
+        let ours = self.add(Desc::Conn(Conn::new(theirs, here, there, true)), false);
+        self.add(Desc::Conn(Conn::new(ours, there, here, false)), false);
+        // Until it is accepted an end is its listener's.
+        self.rows.at_mut(theirs).label = self.rows.at(at).label;
+        if let Listener(l) = &mut self.rows.at_mut(at).desc {
+            if let Some(q) = &mut l.waiting { q.push_back(theirs) }
+        };
+        ours
+    }
+
+    // Whether an accept of `fd` is answered now.
+    pub fn accepts(&self, fd: Handle) -> Bool {
+        match self.desc(fd) {
+            Some(Listener(l)) => match &l.waiting {
+                Some(q) => !q.is_empty(),
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    pub fn accept(&mut self, fd: Handle) -> Handle with Panic, Throw<Refused> {
+        let Listener(l) = &mut self.row(fd).desc else { throw(EINVAL) };
+        let Some(q) = &mut l.waiting else { throw(EINVAL) };
+        q.pop_front() ?? throw(Refused::Ill("an accept with no pending connection completed"))
+    }
+
+    // Whether a receive from `fd` is answered now.
+    pub fn receives(&self, fd: Handle) -> Bool {
+        match self.conn(fd) {
+            Some(c) => c.receives(),
+            None => true,
+        }
+    }
+
+    // How many bytes came; 0 is the end, or `to`'s.
+    pub fn recv(&mut self, fd: Handle, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
+        let Conn(c) = &mut self.row(fd).desc else { throw(EINVAL) };
+        c.take(to)
+    }
+
+    pub fn send(&mut self, fd: Handle, from: &[u8]) -> usize with Alloc, Panic, Throw<Refused> {
+        let Conn(c) = &self.row(fd).desc else { throw(EINVAL) };
+        if !c.sends() { throw(EPIPE) };
+        let peer = c.peer;
+        let stands = match self.conn_mut(peer) {
+            Some(p) => p.push(from),
+            None => true,
+        };
+        if !stands { if let Some(c) = self.conn_mut(fd) { c.link = Reset } };
+        from.len()
+    }
+
+    // Ends `fd`'s reading (0), writing (1) or both (2). A listener whose reading ends takes no connection
+    // any more.
+    pub fn shutdown(&mut self, fd: Handle, how: i64) with Alloc, Panic, Throw<Refused> {
+        if !(how is 0 | 1 | 2) { throw(EINVAL) };
+        match &mut self.row(fd).desc {
+            Listener(l) => {
+                if l.waiting.is_none() { throw(ENOTCONN) };
+                if how != 1 {
+                    let waiting = l.waiting.take();
+                    self.stop(fd, waiting)
+                }
+            },
+            Conn(c) => {
+                if c.is_over() { throw(ENOTCONN) };
+                c.shut(how != 1, how != 0);
+                let peer = c.peer;
+                if how != 0 { if let Some(p) = self.conn_mut(peer) { p.ends(Done) } }
+            },
+            _ => throw(ENOTSOCK),
+        }
+    }
+
+    // The address record of `fd`'s own end, or of its peer's (1); its length.
+    pub fn sockname(&mut self, fd: Handle, peer: i64, to: &mut [u8]) -> usize with
+        Panic,
+        Throw<Refused>,
+    {
+        if !(peer is 0 | 1) { throw(EINVAL) };
+        let a = match &self.row(fd).desc {
+            Listener(l) => if peer == 0 { l.addr } else { throw(ENOTCONN) },
+            Conn(c) if peer == 0 => c.here,
+            Conn(c) => if c.is_over() { throw(ENOTCONN) } else { c.there },
+            _ => throw(ENOTSOCK),
+        };
+        if to.len() < 8 { throw(ERANGE) };
+        // The family, IPv4.
+        store_le(to, 0, 4u16);
+        store_le(to, 2, a.port);
+        store_be(to, 4, a.ip);
+        8
+    }
+
+    // Everything asked for is ready: input, 1, output, 4, or both.
+    pub fn poll(&mut self, fd: Handle, mask: i64) -> i64 with Panic, Throw<Refused> {
+        if mask == 0 || mask & !5 != 0 { throw(EINVAL) };
+        self.row(fd);
+        mask
+    }
+
+    // ── Labels ──
+
+    // Says that process `label` made socket `fd`.
+    pub fn label(&mut self, fd: Handle, label: i64) with Panic {
+        self.rows.at_mut(fd).label = label
+    }
+
+    // The label of the socket that connection `fd` reaches, -1 where that one closed.
+    pub fn peer_label(&self, fd: Handle) -> i64 {
+        let c = self.conn(fd) ?? return -1;
+        if self.desc(c.peer).is_none() { return -1 };
+        self.label_of(c.peer)
+    }
+
+    // The label of the listener that a connect to `to` reaches, or -1.
+    pub fn serving_label(&self, to: Addr) -> i64 {
+        self.label_of(self.serving(to) ?? return -1)
+    }
+
+    fn label_of(&self, fd: Handle) -> i64 {
+        match self.rows.as_slice().get(fd.index()) {
+            Some(r) => r.label,
+            None => -1,
+        }
+    }
+
+    // ── Files ──
+
+    // The operations from here on are process `label`'s.
+    pub fn run_as(&mut self, label: i64) {
+        self.tree.by = label
+    }
+
+    // The root of the tree, which is all it has.
+    pub fn cwd(&mut self) -> Handle with Alloc, Panic {
+        self.open_dir(self.tree.root())
+    }
+
+    // Opens directory `n` of the tree.
+    pub fn open_dir(&mut self, n: NodeId) -> Handle with Alloc, Panic {
+        let owes = self.tree.owes(n);
+        self.add(Desc::Dir(n), owes)
+    }
+
+    pub fn open(&mut self, dir: Handle, path: &[u8], flags: i64) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let dir = self.dir(dir);
+        let how = Access::of(flags) ?? throw(EINVAL);
+        match self.tree.open(dir, path, how) {
+            Dir(n) => self.open_dir(n),
+            File(n) => {
+                let snapshot = if how.map {
+                    Buf::from_slice(self.tree.bytes(n))
+                } else {
+                    Buf::new()
+                };
+                let Access { read, write, .. } = how;
+                let f = OpenFile { node: n, read, write, dirty: false, snapshot };
+                let owes = self.tree.owes(n);
+                self.add(Desc::File(f), owes)
+            },
+        }
+    }
+
+    pub fn mkdir(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
+        let dir = self.dir(dir);
+        self.tree.mkdir(dir, path)
+    }
+
+    pub fn remove(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
+        let dir = self.dir(dir);
+        self.tree.remove(dir, path)
+    }
+
+    pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8]) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let dir = self.dir(dir);
+        self.tree.rename(dir, from, to)
+    }
+
+    pub fn symlink(&mut self, dir: Handle, target: &[u8], path: &[u8]) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let dir = self.dir(dir);
+        self.tree.symlink(dir, target, path)
+    }
+
+    // The length of link `path`'s target, put in `to`, which has a byte to spare.
+    pub fn readlink(&mut self, dir: Handle, path: &[u8], to: &mut [u8]) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let dir = self.dir(dir);
+        self.tree.readlink(dir, path, to)
+    }
+
+    // Puts the entries from the `from`th on that fit in `to`; how many.
+    pub fn list(&mut self, dir: Handle, from: usize, to: &mut [u8]) -> usize with
+        Panic,
+        Throw<Refused>,
+    {
+        let dir = self.dir(dir);
+        self.tree.list(dir, from, to)
+    }
+
+    // The record of `path`, its last link followed where `follow` is 1 and not where it is 0; its length.
+    pub fn statat(&mut self, dir: Handle, path: &[u8], follow: i64, to: &mut [u8]) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !(follow is 0 | 1) { throw(EINVAL) };
+        let dir = self.dir(dir);
+        self.tree.stat_at(dir, path, follow == 1, to)
+    }
+
+    pub fn fstat(&mut self, fd: Handle, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
+        match self.row(fd).node() {
+            Some(n) => self.tree.stat(n, to),
+            None => Stat::SOCKET.put(to),
+        }
+    }
+
+    pub fn size(&self, fd: Handle) -> usize with Panic, Throw<Refused> {
+        match self.desc(fd) {
+            Some(File(f)) => self.tree.bytes(f.node).len(),
+            Some(Dir(_)) => throw(EISDIR),
+            None => throw(NOT_OPEN),
+            _ => throw(ESPIPE),
+        }
+    }
+
+    // Makes what was written to `fd`'s file durable, or the changes of a directory's names. One that owes
+    // a failed sync's error tells it, once, and does no more.
+    pub fn sync(&mut self, fd: Handle) with Alloc, Panic, Throw<Refused> {
+        let r = self.row(fd);
+        let n = r.node() ?? throw(EINVAL);
+        if r.owes {
+            r.owes = false;
+            self.tree.owe(n, false);
+            throw(EIO)
+        };
+        if let File(f) = &mut r.desc { f.dirty = false };
+        self.tree.sync(n)
+    }
+
+    // The file `fd` was opened to read, or to write, from `off` on for `len` bytes, as `pread` and `pwrite`
+    // refuse one.
+    fn at(&self, fd: Handle, off: usize, len: usize, write: Bool) -> NodeId with Throw<Refused> {
+        if !is_offset(off) { throw(EINVAL) };
+        let n = match self.desc(fd) {
+            Some(File(f)) => if if write {
+                f.write
+            } else {
+                f.read
+            } {
+                f.node
+            } else {
+                throw(EBADF)
+            },
+            Some(Dir(_)) => throw(if write { EBADF } else { EISDIR }),
+            None => throw(NOT_OPEN),
+            _ => throw(ESPIPE),
+        };
+        if !is_offset(off +| len) { throw(EINVAL) };
+        n
+    }
+
+    pub fn read_at(&self, fd: Handle, off: usize, to: &mut [u8]) -> usize with
+        Panic,
+        Throw<Refused>,
+    {
+        let bytes = self.tree.bytes(self.at(fd, off, to.len(), false));
+        if bytes.len() <= off { return 0 };
+        let n = to.len().min(bytes.len() - off);
+        to[..n].copy_from_slice(&bytes[off..off + n]);
+        n
+    }
+
+    pub fn write_at(&mut self, fd: Handle, off: usize, from: &[u8]) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let n = self.at(fd, off, from.len(), true);
+        self.tree.write(n, off, from);
+        if !from.is_empty() { if let File(f) = &mut self.rows.at_mut(fd).desc { f.dirty = true } };
+        from.len()
+    }
+
+    // The bytes that descriptor `fd` mapped as it was opened; none for any other.
+    pub fn mapped(&self, fd: Handle) -> &[u8] {
+        match self.desc(fd) {
+            Some(File(f)) => f.snapshot.as_bytes(),
+            _ => b"",
+        }
+    }
+
+    // ── How much an operation would move ──
+    //
+    // Whole, now; `None` where it would fail.
+
+    pub fn recv_room(&self, fd: Handle, len: usize) -> Option<usize> {
+        Some(self.conn(fd)?.inbox.len().min(len))
+    }
+
+    pub fn send_room(&self, fd: Handle, len: usize) -> Option<usize> {
+        if self.conn(fd)?.sends() { Some(len) } else { None }
+    }
+
+    pub fn read_room(&self, fd: Handle, off: usize, len: usize) -> Option<usize> with Panic {
+        let n = catch(|| self.at(fd, off, len, false)).ok()?;
+        Some((self.tree.bytes(n).len() -| off).min(len))
+    }
+
+    pub fn write_room(&self, fd: Handle, off: usize, len: usize) -> Option<usize> {
+        if catch(|| self.at(fd, off, len, true)).is_ok() { Some(len) } else { None }
+    }
+
+    // ── The disk ──
+
+    // In how many ways a crash of process `who`, or of all of them, -1, can leave the first thing it holds
+    // that no sync made durable, its changes of names or a file; 0 where there is none.
+    pub fn unsynced(&self, who: i64) -> i64 with Alloc, Panic {
+        self.tree.unsynced(who)
+    }
+
+    // Leaves that as a crash with outcome `how` does; `unsynced(who)` of what is left.
+    pub fn settle(&mut self, who: i64, how: i64) -> i64 with Alloc, Panic {
+        self.tree.settle(who, how)
+    }
+
+    // A sync of `fd` failed: what it was for is not durable and no sync makes it so (`how` 0 or less), or is
+    // gone now. Whether there was any. Each descriptor of its file, and the next one, tells of it.
+    pub fn lose(&mut self, fd: Handle, how: i64) -> Bool with Alloc, Panic {
+        let r = self.rows.as_slice().get(fd.index()) ?? return false;
+        let n = r.node() ?? return false;
+        for fd in self.rows.ids() {
+            let r = self.rows.at_mut(fd);
+            if r.node() == Some(n) { r.owes = true }
+        };
+        self.tree.lose(n, 0 < how)
+    }
+
+    // What `settle` and `lose` will do to each change, before they do.
+    pub fn settling(&self, who: i64, how: i64) -> Buf<Told> with Alloc, Panic {
+        self.tree.settling(who, how)
+    }
+
+    pub fn losing(&self, fd: Handle, how: i64) -> Buf<Told> with Alloc, Panic {
+        let r = self.rows.as_slice().get(fd.index()) ?? return Buf::new();
+        let n = r.node() ?? return Buf::new();
+        self.tree.losing(n, 0 < how)
+    }
+}
+
+impl Row {
+    // The node of the tree it names.
+    fn node(&self) -> Option<NodeId> {
+        match &self.desc {
+            File(f) => Some(f.node),
+            Dir(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+// Whether a file has a place `n` bytes from its start, an `i64` for the kernel.
+fn is_offset(n: usize) -> Bool {
+    0 <= n.wrap::<i64>()
+}
+
+// The `k`th number, from 0, of SplitMix64 seeded with 0.
+fn split_mix(k: u64) -> u64 {
+    let z = (k +% 1) *% 0x9e37_79b9_7f4a_7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+    z ^ (z >> 31)
+}

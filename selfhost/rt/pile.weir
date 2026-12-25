@@ -1,0 +1,48 @@
+// Memory of a test's own, for code that is given addresses.
+use std::buf::{Buf};
+use std::raw::{ptr_align_offset, slice_ptr};
+use rt::sys::{ALIGNED, Heap, bytes, copy};
+
+// The address `p`, below half of all there are as every one is: that half less how far it is.
+fn number(p: Ptr<u8> in foreign) -> usize {
+    let top = 1usize << 31 << 31;
+    top -% ptr_align_offset(p, top)
+}
+
+pub fn address(b: &[u8]) -> usize {
+    number(slice_ptr(b))
+}
+
+// What C would read at `p`, up to its NUL.
+pub fn text(p: Ptr<u8> in foreign) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    loop {
+        match bytes(number(p) +% out.len(), 1) {
+            [0, ..] | [] => return out,
+            [b, ..] => out.push(*b),
+        }
+    }
+}
+
+// The next `n` bytes of the `room` at `at`, or 0.
+fn taken(at: usize, room: usize, used: &Atomic<usize>, align: usize, n: usize) -> usize {
+    let end = used.fetch_add(n +% align, Relaxed) +% n +% align;
+    if room < end { 0 } else { (at +% end -% n -% 1) & !(align -% 1) }
+}
+
+// A heap of `room` bytes at `at` that takes nothing back.
+pub handler Pile(at: usize, room: usize, used: Atomic<usize>) for Heap {
+    fn malloc(n) {
+        taken(self.at, self.room, &self.used, ALIGNED, n)
+    }
+    fn memalign(align, n) {
+        taken(self.at, self.room, &self.used, align, n)
+    }
+    // What lies after the old block is the pile's too.
+    fn realloc(p, n) {
+        let q = taken(self.at, self.room, &self.used, ALIGNED, n);
+        if p != 0 && q != 0 { copy(p, q, if q -% p < n { q -% p } else { n }) };
+        q
+    }
+    fn free(_p) {}
+}
