@@ -1,0 +1,344 @@
+// How the blocks of a function nest, whose jumps WebAssembly has only out of a block, to its end, or
+// back to the start of a loop.
+//
+// The code stays in the order it is in. A jump back makes what lies from its target up to it a loop,
+// and two loops that overlap are nested by stretching the first over the second. A jump ahead is to
+// the end of a block, which starts at the first jump there, or before the loops that one leaves.
+//
+// A jump into the middle of a loop has no such form. It goes to the loop's start with a number in a
+// local, the label, and the loop starts with a choice by that: 0 goes on to its first block. Code
+// that `native::step` split has such jumps, where a task goes on inside a loop. What such a choice
+// costs the others is one more constant at each jump to that loop's start.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::id::{IdMap};
+use std::test::{assert, assert_eq};
+use native::mir::{Fun, FunId, Inst, Label, Mir, Val, ends};
+use machine::live::{each_target};
+
+// One stretch of code between two places where scopes start or end.
+pub enum Node: forget copy {
+    // The block, by its place.
+    Code(usize),
+    // What a loop that is jumped into starts with.
+    Choice(usize),
+}
+
+pub struct Loop: forget copy {
+    // Its first block and its last.
+    pub head: usize,
+    pub end: usize,
+    pub outer: Option<usize>,
+    // Whether it starts with a choice.
+    pub chooses: Bool,
+    // The nodes it is from and up to.
+    pub first: usize,
+    pub last: usize,
+}
+
+// Where a jump goes.
+pub struct Goal: forget copy {
+    pub node: usize,
+    // The loop it goes back to the start of.
+    pub back: Option<usize>,
+    // What the label has to be.
+    pub label: Option<u32>,
+}
+
+pub struct Flow {
+    pub nodes: Buf<Node>,
+    // Each block's first instruction and the one past its last.
+    pub blocks: Buf<(usize, usize)>,
+    pub loops: Buf<Loop>,
+    // The innermost loop each block is in.
+    pub inner: Buf<Option<usize>>,
+    // The blocks that are jumped to inside a loop, by their labels less 1.
+    pub chosen: Buf<usize>,
+    block_of: IdMap<Label, usize>,
+    node_of: Buf<usize>,
+    // By a block: the last that jumps back to it, 0 for none.
+    ranges: Buf<usize>,
+    labels: Buf<u32>,
+    // By a node: from which one on a block ends there, past the last for none; the blocks that start
+    // there, the longest first.
+    pub starts: Buf<usize>,
+    pub opens: Buf<Buf<usize>>,
+    stack: Buf<usize>,
+}
+
+impl Flow {
+    pub fn new() -> Flow with Alloc {
+        Flow {
+            nodes: Buf::new(),
+            blocks: Buf::new(),
+            loops: Buf::new(),
+            inner: Buf::new(),
+            chosen: Buf::new(),
+            block_of: IdMap::new(),
+            node_of: Buf::new(),
+            ranges: Buf::new(),
+            labels: Buf::new(),
+            starts: Buf::new(),
+            opens: Buf::new(),
+            stack: Buf::new(),
+        }
+    }
+
+    pub fn make(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        let code = f.code.of(&m.code);
+        self.find(m, code);
+        self.nest();
+        self.choose(m, code);
+        self.number();
+        self.enclose(m, code)
+    }
+
+    fn find(&mut self, m: &Mir, code: &[Inst]) with Alloc, Panic {
+        self.blocks.clear();
+        self.block_of.clear();
+        self.ranges.clear();
+        let start = 0usize;
+        for &i in code, at in 0.. {
+            if let Inst::Label(l) = i {
+                self.block_of.insert(l, self.blocks.len());
+            };
+            if ends(&i) {
+                self.blocks.push((start, at + 1));
+                start = at + 1
+            }
+        }
+        self.ranges.resize(self.blocks.len(), 0);
+        for b in 0..self.blocks.len() {
+            each_target(m, code[self.blocks[b].1 - 1], |l| {
+                let t = self.block(l);
+                // The entry has no label, so 0 is none.
+                if t <= b { self.ranges[t] = max(self.ranges[t], b) }
+            })
+        }
+    }
+
+    pub fn block(&self, l: Label) -> usize with Panic {
+        *self.block_of.get(l).expect("a label's block")
+    }
+
+    fn nest(&mut self) with Alloc, Panic {
+        let n = self.blocks.len();
+        for h in (0..n).iter().rev() {
+            if self.ranges[h] == 0 { continue };
+            let j = h + 1;
+            while j <= self.ranges[h] {
+                let e = self.ranges[j];
+                if e == 0 {
+                    j += 1
+                } else {
+                    self.ranges[h] = max(self.ranges[h], e);
+                    j = e + 1
+                }
+            }
+        }
+        self.loops.clear();
+        self.inner.clear();
+        let around: Option<usize> = None;
+        for b in 0..n {
+            while let Some(l) = around {
+                if b <= self.loops[l].end { break };
+                around = self.loops[l].outer
+            }
+            if self.ranges[b] != 0 {
+                let l = self.loops.len();
+                let end = self.ranges[b];
+                self.loops.push(Loop {
+                    head: b,
+                    end,
+                    outer: around,
+                    chooses: false,
+                    first: 0,
+                    last: 0,
+                });
+                around = Some(l)
+            };
+            self.inner.push(around)
+        }
+    }
+
+    fn has(&self, l: usize, b: usize) -> Bool with Panic {
+        let l = self.loops[l];
+        l.head <= b && b <= l.end
+    }
+
+    // The outermost loop with `t` past its start that `from` is not in.
+    fn entered(&self, from: usize, t: usize) -> Option<usize> with Panic {
+        let found: Option<usize> = None;
+        let at = self.inner[t];
+        while let Some(l) = at {
+            if self.has(l, from) { break };
+            if self.loops[l].head != t { found = Some(l) };
+            at = self.loops[l].outer
+        }
+        found
+    }
+
+    // Finds the jumps into loops.
+    fn choose(&mut self, m: &Mir, code: &[Inst]) with Alloc, Panic {
+        self.chosen.clear();
+        self.labels.clear();
+        self.labels.resize(self.blocks.len(), 0);
+        for b in 0..self.blocks.len() {
+            each_target(m, code[self.blocks[b].1 - 1], |l| self.enters(b, self.block(l)))
+        }
+    }
+
+    fn enters(&mut self, from: usize, t: usize) with Alloc, Panic {
+        if self.entered(from, t).is_none() { return };
+        if self.labels[t] == 0 {
+            self.chosen.push(t);
+            self.labels[t] = u32::try_from(self.chosen.len()).expect("a function's labels")
+        };
+        let at = self.inner[t];
+        while let Some(l) = at {
+            if self.has(l, from) { break };
+            if self.loops[l].head != t { self.loops[l].chooses = true };
+            at = self.loops[l].outer
+        }
+    }
+
+    fn number(&mut self) with Alloc, Panic {
+        self.nodes.clear();
+        self.node_of.clear();
+        let next = 0usize;
+        for b in 0..self.blocks.len() {
+            if next < self.loops.len() && self.loops[next].head == b {
+                self.loops[next].first = self.nodes.len();
+                if self.loops[next].chooses { self.nodes.push(Choice(next)) };
+                next += 1
+            };
+            self.node_of.push(self.nodes.len());
+            self.nodes.push(Code(b))
+        }
+        for l in &mut self.loops { l.last = self.node_of[l.end] }
+    }
+
+    // Where a jump from block `from` to block `t` goes.
+    pub fn goal(&self, from: usize, t: usize) -> Goal with Panic {
+        if let Some(l) = self.entered(from, t) {
+            return Goal { node: self.loops[l].first, back: None, label: Some(self.labels[t]) }
+        };
+        let node = self.node_of[t];
+        let Some(l) = self.inner[t] else { return Goal { node, back: None, label: None } };
+        let l_ = self.loops[l];
+        if l_.head != t { return Goal { node, back: None, label: None } };
+        let label = if l_.chooses { Some(0) } else { None };
+        Goal { node: l_.first, back: if t <= from { Some(l) } else { None }, label }
+    }
+
+    // Where the choice of loop `l` goes for its label `k` + 1.
+    pub fn choice(&self, l: usize, k: usize) -> Goal with Panic {
+        let t = self.chosen[k];
+        if !self.has(l, t) || t == self.loops[l].head {
+            return Goal { node: self.loops[l].first + 1, back: None, label: None }
+        };
+        Goal { label: None, ..self.goal(self.loops[l].head, t) }
+    }
+
+    // Finds where each block starts that ends at a jump's target.
+    fn enclose(&mut self, m: &Mir, code: &[Inst]) with Alloc, Panic {
+        let n = self.nodes.len();
+        self.starts.clear();
+        self.starts.resize(n, n);
+        for k in 0..n {
+            match self.nodes[k] {
+                Choice(l) => {
+                    let b = self.loops[l].head;
+                    self.reaches(k, b, k + 1);
+                    for c in 0..self.chosen.len() { self.reaches(k, b, self.choice(l, c).node) }
+                },
+                Code(b) => {
+                    let i = code[self.blocks[b].1 - 1];
+                    each_target(m, i, |l| {
+                        let g = self.goal(b, self.block(l));
+                        // A switch says each of its ways, and a jump none to what follows.
+                        if g.back.is_none() && (g.node != k + 1 || i is Switch(_, _, _, _)) {
+                            self.reaches(k, b, g.node)
+                        }
+                    })
+                },
+            }
+        };
+        // Two that would cross start together.
+        self.stack.clear();
+        for v in 0..n {
+            if self.starts[v] == n { continue };
+            while let Some(&u) = self.stack.last() {
+                if u <= self.starts[v] { break };
+                self.starts[v] = min(self.starts[v], self.starts[u]);
+                self.stack.pop();
+            }
+            self.stack.push(v)
+        };
+        for o in &mut self.opens { o.clear() };
+        while self.opens.len() < n { self.opens.push(Buf::new()) };
+        for v in (0..n).iter().rev() {
+            let s = self.starts[v];
+            if s != n { self.opens[s].push(v) }
+        }
+    }
+
+    // Notes a jump ahead from node `k`, of block `b` or before it, to node `to`.
+    fn reaches(&mut self, k: usize, b: usize, to: usize) with Panic {
+        let start = k;
+        let at = self.inner[b];
+        while let Some(l) = at {
+            let l = self.loops[l];
+            if to <= l.last { break };
+            start = l.first;
+            at = l.outer
+        }
+        self.starts[to] = min(self.starts[to], start)
+    }
+}
+
+// The nodes and blocks of a function whose blocks end as `last` says, block `k` with label `k`.
+fn shape(last: &[Inst]) -> Flow with Alloc, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    for &i in last, k in 0u32.. {
+        if 0 < k { m.code.push(Inst::Label(Label(k))) };
+        m.code.push(i)
+    }
+    m.finish();
+    let f = Flow::new();
+    f.make(&m, *m.funs.at(FunId(0)));
+    f
+}
+
+#[test]
+fn a_loop_and_the_block_after_it() with Alloc, Panic {
+    let c = Val::Bits(1);
+    let f: Flow = shape(
+        &[Jump(Label(1)), Branch(c, Label(2), Label(3)), Jump(Label(1)), Return(Val::Null, None)],
+    );
+    assert_eq(f.loops.len(), 1);
+    assert_eq((f.loops[0].head, f.loops[0].end), (1, 2));
+    // The block that ends at the last starts before the loop.
+    assert_eq(f.starts[3], 1);
+    assert(!f.loops[0].chooses, "nothing jumps into it");
+    assert_eq(f.goal(2, 1).back, Some(0))
+}
+
+#[test]
+fn a_jump_into_a_loop_is_a_choice() with Alloc, Panic {
+    let c = Val::Bits(1);
+    let f = shape(
+        &[
+            Branch(c, Label(2), Label(1)),
+            Jump(Label(2)),
+            Branch(c, Label(1), Label(3)),
+            Return(Val::Null, None),
+        ],
+    );
+    assert(f.loops[0].chooses, "the entry jumps past its start");
+    assert_eq(f.goal(0, 2).label, Some(1));
+    assert_eq(f.goal(0, 1).label, Some(0));
+    assert_eq(f.goal(1, 2).label, None);
+    assert_eq(f.choice(0, 0).node, 3)
+}

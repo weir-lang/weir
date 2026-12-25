@@ -1,0 +1,154 @@
+// The functions of a module as they are written, and once more without those that are the same.
+//
+// A function that is compiled for each handler it runs under is often the same bytes: what differs is
+// far below it or in none of its calls. Two are the same where their types and bytes are and each
+// calls, in the same places, functions that are the same. So all of one type and bytes are taken for
+// the same at first, and told apart by what they call until no more are.
+use std::buf::{Buf};
+use std::id::{DeriveId, Id, Interner};
+use std::test::{assert_eq};
+use std::wire::{put_u32_le};
+use wasm::ins::{put_leb, put_len};
+
+struct Class(u32): forget copy;
+
+impl Id for Class = DeriveId;
+
+// A function's bytes, and its rows of `calls`.
+struct Row: forget copy {
+    kind: u32,
+    from: usize,
+    to: usize,
+    first: usize,
+    last: usize,
+}
+
+pub struct Bodies {
+    bytes: Buf<u8>,
+    // Where in `bytes` a call has its function's number still to come, and which that is.
+    calls: Buf<(usize, u32)>,
+    rows: Buf<Row>,
+    // How many functions are the host's: their numbers come first.
+    imports: u32,
+}
+
+impl Bodies {
+    pub fn new(imports: u32) -> Bodies with Alloc {
+        Bodies { bytes: Buf::new(), calls: Buf::new(), rows: Buf::new(), imports }
+    }
+
+    // Appends the function of type `kind` whose bytes are `head`, then `code`; `calls` are places in
+    // `code`.
+    pub fn push(&mut self, kind: u32, head: &[u8], code: &[u8], calls: &[(usize, u32)]) with
+        Alloc,
+        Panic,
+    {
+        let from = self.bytes.len();
+        self.bytes.extend_from_slice(head);
+        self.bytes.extend_from_slice(code);
+        let first = self.calls.len();
+        for &(at, n) in calls { self.calls.push((from + head.len() + at, n)) };
+        self.rows.push(Row { kind, from, to: self.bytes.len(), first, last: self.calls.len() })
+    }
+
+    // Which class each function is of.
+    fn classes(&self) -> Buf<Class> with Alloc, Panic {
+        let of: Buf<Class> = Buf::new();
+        let key: Buf<u8> = Buf::new();
+        let met: Interner<Class, Buf<u8>> = Interner::new();
+        for r in &self.rows {
+            key.clear();
+            put_u32_le(&mut key, r.kind);
+            // Where the calls are, too: the bytes between them may be alike.
+            for &(at, _) in &self.calls[r.first..r.last] {
+                put_u32_le(&mut key, (at - r.from).wrap::<u32>())
+            };
+            key.extend_from_slice(&self.bytes[r.from..r.to]);
+            of.push(met.id_view(key.as_bytes(), |b| b.to_buf()))
+        };
+        let count = met.len();
+        loop {
+            let met: Interner<Class, Buf<u8>> = Interner::new();
+            let next: Buf<Class> = Buf::new();
+            for r in &self.rows, &c in &of {
+                key.clear();
+                put_u32_le(&mut key, c.0);
+                for &(_, n) in &self.calls[r.first..r.last] {
+                    put_u32_le(&mut key, match n.checked_sub(self.imports) {
+                        Some(k) => of[usize::from(k)].0 | 1 << 31,
+                        None => n,
+                    })
+                };
+                next.push(met.id_view(key.as_bytes(), |b| b.to_buf()))
+            };
+            of = next;
+            if met.len() == count { return of };
+            count = met.len()
+        }
+    }
+
+    // The functions kept, by their places, and the number each one has, itself or another's.
+    pub fn folded(&self) -> (Buf<usize>, Buf<u32>) with Alloc, Panic {
+        let (kept, numbers): (Buf<usize>, Buf<u32>) = (Buf::new(), Buf::new());
+        // The number of the first of each class.
+        let first: Buf<u32> = Buf::new();
+        for &c in &self.classes(), k in 0.. {
+            // A class is numbered where it is first met.
+            if c.index() == first.len() {
+                first.push(self.imports + kept.len().wrap::<u32>());
+                kept.push(k)
+            };
+            numbers.push(first[c.index()])
+        }
+        (kept, numbers)
+    }
+
+    pub fn kind(&self, k: usize) -> u32 with Panic {
+        self.rows[k].kind
+    }
+
+    // Appends function `k`, its length before it, each call of one of `numbers`.
+    pub fn put(&self, k: usize, numbers: &[u32], out: &mut Buf<u8>) with Alloc, Panic {
+        let r = self.rows[k];
+        let b: Buf<u8> = Buf::with_capacity(r.to - r.from + 2 * (r.last - r.first));
+        let at = r.from;
+        for &(to, n) in &self.calls[r.first..r.last] {
+            b.extend_from_slice(&self.bytes[at..to]);
+            put_leb(&mut b, u64::from(renumbered(n, self.imports, numbers)));
+            at = to
+        }
+        b.extend_from_slice(&self.bytes[at..r.to]);
+        put_len(out, b.len());
+        out.extend_from_slice(&b)
+    }
+}
+
+// The number that function `n` has among `numbers`, or its own where it is the host's.
+pub fn renumbered(n: u32, imports: u32, numbers: &[u32]) -> u32 with Panic {
+    match n.checked_sub(imports) {
+        Some(k) => numbers[usize::from(k)],
+        None => n,
+    }
+}
+
+#[test]
+fn two_are_the_same_where_what_they_call_is() with Alloc, Panic {
+    let b = Bodies::new(1);
+    // Two leaves alike and a third; what calls each; and two that call themselves.
+    b.push(0, b"", b"a", &[]);
+    b.push(0, b"", b"a", &[]);
+    b.push(0, b"", b"b", &[]);
+    b.push(0, b"", b"c", &[(1, 1)]);
+    b.push(0, b"", b"c", &[(1, 2)]);
+    b.push(0, b"", b"c", &[(1, 3)]);
+    b.push(0, b"", b"d", &[(1, 7)]);
+    b.push(0, b"", b"d", &[(1, 8)]);
+    // The host's.
+    b.push(0, b"", b"c", &[(1, 0)]);
+    let (kept, numbers) = b.folded();
+    assert_eq(kept, Buf::from_slice(&[0usize, 2, 3, 5, 6, 8]));
+    let out: Buf<u8> = Buf::new();
+    b.put(5, &numbers, &mut out);
+    assert_eq(&out[..], b"\x02c\x02");
+    assert_eq(numbers, Buf::from_slice(&[1u32, 1, 2, 3, 3, 4, 5, 5, 6]))
+}

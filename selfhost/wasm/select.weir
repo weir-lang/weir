@@ -1,0 +1,834 @@
+// A function's instructions as the machine's: what makes a value is written where the plan says, the
+// rest in order, and the blocks nested as the flow says.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use native::mir::{Bin, Case, Inst, Label, Reg, Rep, Rmw, Rt, Run, Test, Val, param};
+use native::mir::{written};
+use wasm::flow::{Goal, Node};
+use wasm::hold::{Callee, Cx, Link, Opd, Outer, STACK, bits, const32, constant, cut, fit, get, int};
+use wasm::hold::{is_wide, ones, zero};
+use wasm::ins::{Access, Body, EXTEND_U, Ins, IntOp, Ty, WRAP};
+use wasm::lanes::{is_vector};
+use wasm::lanes;
+use wasm::plan::{Home, count, part};
+use wasm::scalar;
+
+// The most bytes a copy or a fill moves by loads and stores of its own.
+const IN_PLACE: u64 = 64;
+
+// What a function called by its address takes: this many words, whatever it reads of them.
+pub const WORDS: u32 = 7;
+
+// What is open where code is written.
+enum Scope: forget copy {
+    // A block that ends before the node.
+    Before(usize),
+    Again(usize),
+    Inner,
+}
+
+// ── Values ──
+
+// Puts what `i`, which makes a value and changes nothing, or a call's one, makes on the stack.
+pub fn value(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
+    match i {
+        Inst::Load(_, r, p, align) => load(cx, r, p, align.wrap::<u32>()),
+        LoadAtomic(_, r, p, _) => load(cx, r, p, 8),
+        Offset(_, p, k, s) | Within(_, p, k, s) => offset(cx, p, k, s),
+        Inst::Bin(_, o, r, a, b) => {
+            if is_vector(r) {
+                lanes::binary(cx, o, r, a, b)
+            } else {
+                scalar::binary(cx, o, r, V(a), V(b))
+            }
+        },
+        Inst::Un(_, o, r, a) => {
+            if is_vector(r) { lanes::unary(cx, o, r, a) } else { scalar::unary(cx, o, r, V(a)) }
+        },
+        Inst::Test(_, o, r, a, b) => {
+            if is_vector(r) {
+                lanes::test(cx, o, r, a, b)
+            } else {
+                scalar::test(cx, o, r, V(a), V(b))
+            }
+        },
+        Inst::Cast(_, o, from, to, a) => {
+            if is_vector(from) || is_vector(to) {
+                lanes::convert(cx, o, from, to, a)
+            } else {
+                scalar::convert(cx, o, from, to, V(a))
+            }
+        },
+        Inst::Select(_, r, c, a, b) => {
+            if is_vector(r) { return lanes::select(cx, r, c, a, b) };
+            if r is Rep::View {
+                let on = cx.held(c, Rep::I1);
+                for second in [false, true] {
+                    cx.half(a, second);
+                    cx.half(b, second);
+                    cx.put(on, Rep::I1);
+                    ins(Ins::Select)
+                }
+                return
+            };
+            cx.push(a, r);
+            cx.push(b, r);
+            cx.push(c, Rep::I1);
+            ins(Ins::Select)
+        },
+        MulAdd(_, r, a, b, c) => {
+            if is_vector(r) {
+                lanes::mul_add(cx, r, a, b, c)
+            } else {
+                scalar::mul_add(cx, r, V(a), V(b), V(c))
+            }
+        },
+        Pair(_, p, n) => {
+            cx.push(p, Rep::Ptr);
+            cx.push(n, Rep::I64)
+        },
+        First(_, v) => cx.half(v, false),
+        Second(_, v) => cx.half(v, true),
+        _ => Panic.panic("an instruction that makes a value"),
+    }
+}
+
+fn load(cx: Cx, r: Rep, p: Val, align: u32) with Alloc, Body, Link, Panic {
+    // A variable, which a later store writes before the value is used.
+    if let Val::Slot(s) = p { if cx.plan.variable(s).is_some() { return cx.push(p, r) } };
+    if is_vector(r) { return lanes::load(cx, r, p, align) };
+    if r is Rep::View {
+        let (base, at) = cx.reached(p);
+        cx.put(base, Rep::Ptr);
+        ins(Ins::Load(Word32, at, align));
+        cx.put(base, Rep::Ptr);
+        return ins(Ins::Load(Word64, at + 8, align))
+    };
+    let (base, at) = cx.root(p);
+    cx.base(base);
+    ins(Ins::Load(access(r), at, align))
+}
+
+// What a scalar held as `r` is read as; an address, the low half of its word.
+fn access(r: Rep) -> Access {
+    match r {
+        Rep::I1 | Rep::I8 => Word8,
+        Rep::I16 => Word16,
+        Rep::I32 | Rep::Ptr => Word32,
+        Rep::F32 => Real32,
+        Rep::F64 => Real64,
+        _ => Word64,
+    }
+}
+
+// Puts the address `k * s` bytes past `p` on the stack.
+fn offset(cx: Cx, p: Val, k: Val, s: u64) with Alloc, Body, Link, Panic {
+    if let Val::Bits(n) = k {
+        cx.push(p, Rep::Ptr);
+        const32((n *% s).wrap::<u32>());
+        return int(IntOp::Add)
+    };
+    let (base, at) = cx.root(p);
+    cx.base(base);
+    cx.push(k, Rep::I64);
+    ins(Convert(WRAP));
+    if s & (s -% 1) == 0 && s != 0 {
+        if s != 1 {
+            const32(s.trailing_zeros().wrap::<u32>());
+            int(IntOp::Shl)
+        }
+    } else {
+        const32(s.wrap::<u32>());
+        int(IntOp::Mul)
+    };
+    int(IntOp::Add);
+    if at != 0 {
+        const32(at);
+        int(IntOp::Add)
+    }
+}
+
+// ── What changes memory ──
+
+fn store(cx: Cx, r: Rep, v: Val, p: Val, align: u32) with Alloc, Body, Link, Panic {
+    if v is Val::Undef { return };
+    if is_vector(r) { return lanes::store(cx, r, v, p, align) };
+    if r is Rep::View {
+        if let Some(from) = cx.copied(v) {
+            // The upper half of an address's word is zeros there too.
+            let (base, at) = cx.root(p);
+            cx.base(base);
+            let (base, past) = cx.root(from);
+            cx.base(base);
+            ins(Ins::Load(Access::Vector, past, 8));
+            return ins(Ins::Store(Access::Vector, at, align))
+        };
+        // Its halves are read before either is written: they may be from there.
+        let halves = if cx.is_apart(v) {
+            None
+        } else {
+            cx.push(v, r);
+            let (a, n) = (spare(Ty::I32), spare(Ty::I64));
+            ins(Set(n));
+            ins(Set(a));
+            Some((a, n))
+        };
+        let (base, at) = cx.reached(p);
+        for second in [false, true] {
+            cx.put(base, Rep::Ptr);
+            match halves {
+                Some((a, n)) => get(if second { n } else { a }),
+                None => cx.half(v, second),
+            };
+            if !second { ins(Convert(EXTEND_U)) };
+            ins(Ins::Store(Word64, if second { at + 8 } else { at }, align))
+        }
+        return
+    };
+    let (base, at) = cx.root(p);
+    cx.base(base);
+    cx.push(v, r);
+    if r is Rep::Ptr { ins(Convert(EXTEND_U)) };
+    ins(Ins::Store(if r is Rep::Ptr { Word64 } else { access(r) }, at, align))
+}
+
+// Runs `f` for the pieces of `n` bytes: where one starts and how long it is.
+fn pieces<F: Fn(u32, Access)>(n: u32, f: F) with F::E {
+    let at = 0u32;
+    while at < n {
+        let left = n - at;
+        let (size, a): (u32, Access) = if 16 <= left {
+            (16, Access::Vector)
+        } else if 8 <= left {
+            (8, Word64)
+        } else if 4 <= left {
+            (4, Word32)
+        } else if 2 <= left {
+            (2, Word16)
+        } else {
+            (1, Word8)
+        };
+        f(at, a);
+        at +%= size
+    }
+}
+
+fn copy(cx: Cx, to: Val, from: Val, n: Val) with Alloc, Body, Link, Panic {
+    if let Val::Bits(k) = n {
+        if k <= IN_PLACE {
+            let ((a, at), (b, past)) = (cx.reached(to), cx.reached(from));
+            return pieces(k.wrap::<u32>(), |i, w| {
+                cx.put(a, Rep::Ptr);
+                cx.put(b, Rep::Ptr);
+                ins(Ins::Load(w, past + i, 1));
+                ins(Ins::Store(w, at + i, 1))
+            })
+        }
+    };
+    moved(cx, to, from, n)
+}
+
+fn moved(cx: Cx, to: Val, from: Val, n: Val) with Alloc, Body, Link, Panic {
+    cx.push(to, Rep::Ptr);
+    cx.push(from, Rep::Ptr);
+    length(cx, n);
+    ins(Ins::Copy)
+}
+
+fn length(cx: Cx, n: Val) with Alloc, Body, Link, Panic {
+    if let Val::Bits(k) = n { return const32(k.wrap::<u32>()) };
+    cx.push(n, Rep::I64);
+    ins(Convert(WRAP))
+}
+
+fn fill(cx: Cx, to: Val, b: Val, n: Val) with Alloc, Body, Link, Panic {
+    if let (Val::Bits(k), Val::Bits(x)) = (n, b) {
+        if k <= IN_PLACE {
+            let (a, at) = cx.reached(to);
+            let all = (x & 0xFF) *% 0x0101_0101_0101_0101;
+            return pieces(k.wrap::<u32>(), |i, w| {
+                cx.put(a, Rep::Ptr);
+                match w {
+                    Access::Vector => ins(Const128(all, all)),
+                    Word64 => ins(Ins::Const64(all.wrap::<i64>())),
+                    _ => const32(all.wrap::<u32>()),
+                };
+                ins(Ins::Store(w, at + i, 1))
+            })
+        }
+    };
+    cx.push(to, Rep::Ptr);
+    cx.push(b, Rep::I8);
+    length(cx, n);
+    ins(Ins::Fill)
+}
+
+// Writes the scalar on the stack, held as `r`, at an address below it.
+fn written_word(r: Rep, at: u32) with Body {
+    if r is Rep::Ptr { ins(Convert(EXTEND_U)) };
+    ins(Ins::Store(if r is Rep::Ptr { Word64 } else { access(r) }, at, 8))
+}
+
+// One thread runs, so what is atomic is what is done.
+fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Alloc, Body, Link, Panic {
+    let (base, at) = cx.reached(p);
+    let x = cx.held(v, r);
+    let was = spare(part(r, 0));
+    cx.put(base, Rep::Ptr);
+    ins(Ins::Load(access(r), at, 8));
+    ins(Set(was));
+    cx.put(base, Rep::Ptr);
+    let plain = match how {
+        Swap => None,
+        Rmw::Add => Some(Bin::Add),
+        Rmw::Sub => Some(Bin::Sub),
+        Rmw::And => Some(Bin::And),
+        Rmw::Or => Some(Bin::Or),
+        Rmw::Xor => Some(Bin::Xor),
+        _ => {
+            // Which of the two stays.
+            let (o, least) = match how {
+                MaxS => (Test::LtS, false),
+                MaxU => (Test::LtU, false),
+                MinS => (Test::LtS, true),
+                _ => (Test::LtU, true),
+            };
+            get(was);
+            cx.put(x, r);
+            if least {
+                scalar::test(cx, o, r, L(was), x)
+            } else {
+                scalar::test(cx, o, r, x, L(was))
+            };
+            ins(Ins::Select);
+            written_word(r, at);
+            get(was);
+            return cx.write(Val::Reg(d))
+        },
+    };
+    match plain {
+        Some(o) => scalar::binary(cx, o, r, L(was), x),
+        None => cx.put(x, r),
+    };
+    written_word(r, at);
+    get(was);
+    cx.write(Val::Reg(d))
+}
+
+// ── Calls ──
+
+// Puts the arguments of `f` on the stack, `v`s held as `reps` says, as `f` takes them.
+fn passed(cx: Cx, f: Callee, args: &[Val], reps: &[Rep]) with Alloc, Body, Link, Panic {
+    let at = 0u32;
+    for &v in args, &r in reps {
+        for k in 0..count(r) {
+            let want = if at < f.count { taken(f.first + at) } else { part(r, k) };
+            at += 1;
+            if r is Rep::View {
+                cx.half(v, k == 1)
+            } else if k == 0 {
+                // All the parts of a vector at once.
+                cx.push(v, r)
+            };
+            fit(if k == 0 { cx.kind(v, r) } else { part(r, k) }, want)
+        }
+    }
+    // C lets a caller leave the last out, where the callee does not read them.
+    for k in at..f.count { zero(taken(f.first + k)) }
+}
+
+// Leaves the value of a call of `f` for `d`, which is held as `r`; the unwind word goes.
+fn answered(cx: Cx, f: Callee, d: Option<Reg>, r: Option<Rep>) with Body, Panic {
+    if let Some(own) = f.ret {
+        match (d, r) {
+            (Some(d), Some(r)) => {
+                fit(part(own, 0), part(r, 0));
+                cx.write(Val::Reg(d))
+            },
+            _ => for _ in 0..count(own) { ins(Ins::Drop) },
+        }
+    };
+    if f.unwinds { ins(Ins::Drop) }
+}
+
+fn letters(b: &[u8]) -> Buf<Rep> with Alloc, Panic {
+    let out: Buf<Rep> = Buf::new();
+    for &c in b { out.push(param(c).0) };
+    out
+}
+
+fn runtime(cx: Cx, d: Option<Reg>, g: Rt, args: Run) with Alloc, Body, Link, Panic {
+    let s = g.sig();
+    let given = args.of(&cx.m.args);
+    // The branches of a `par` run in turns.
+    let own: Buf<Val> = Buf::from_slice(given);
+    if g is Par { if let Some(last) = own.last_mut() { *last = Val::Bits(0) } };
+    let f = outside(g.prefix(cx.m.library), s.name);
+    passed(cx, f, &own, &letters(s.params));
+    ins(Ins::Call(f.number));
+    answered(cx, f, d, s.ret)
+}
+
+fn foreign(cx: Cx, d: Option<Reg>, g: native::mir::Import, args: Run) with
+    Alloc,
+    Body,
+    Link,
+    Panic,
+{
+    let c = *cx.m.imports.at(g);
+    let reps = letters(cx.m.texts.at(c.params).as_bytes());
+    let given = args.of(&cx.m.args);
+    match import(g) {
+        Outer::Calls(f) => {
+            passed(cx, f, given, &reps);
+            ins(Ins::Call(f.number));
+            answered(cx, f, d, c.ret)
+        },
+        Outer::Pointer => {
+            words(cx, &given[1..], &reps[1..]);
+            cx.push(given[0], reps[0]);
+            fit(part(reps[0], 0), Ty::I32);
+            ins(Ins::CallAt(pointed()));
+            result(cx, d, c.ret)
+        },
+        Lies(at) => {
+            const32(at);
+            fit(Ty::I32, part(c.ret ?? Rep::I64, 0));
+            into(cx, d, 1)
+        },
+        Machine(i) => {
+            for &v in given, &r in &reps { cx.push(v, r) };
+            ins(i);
+            if c.ret.is_some() { into(cx, d, 1) }
+        },
+    }
+}
+
+// The `n` values on the stack go to `d`, or nowhere.
+fn into(cx: Cx, d: Option<Reg>, n: u32) with Body, Panic {
+    match d {
+        Some(d) => cx.write(Val::Reg(d)),
+        None => for _ in 0..n { ins(Ins::Drop) },
+    }
+}
+
+// Puts arguments on the stack as a function called by its address takes them, each a word.
+fn words(cx: Cx, args: &[Val], reps: &[Rep]) with Alloc, Body, Link, Panic {
+    let n = 0u32;
+    for &v in args, &r in reps {
+        if r is Rep::View {
+            cx.half(v, false);
+            fit(Ty::I32, Ty::I64);
+            cx.half(v, true);
+            n += 2;
+            continue
+        };
+        cx.push(v, r);
+        fit(cx.kind(v, r), Ty::I64);
+        n += 1
+    };
+    for _ in n..WORDS { ins(Ins::Const64(0)) }
+}
+
+// The word on the stack is what such a call answered.
+fn result(cx: Cx, d: Option<Reg>, r: Option<Rep>) with Body, Panic {
+    match (d, r) {
+        (Some(d), Some(r)) => {
+            fit(Ty::I64, part(r, 0));
+            cut(r);
+            cx.write(Val::Reg(d))
+        },
+        _ => ins(Ins::Drop),
+    }
+}
+
+// ── Control ──
+
+struct Scopes {
+    open: Buf<Scope>,
+}
+
+impl Scopes {
+    // How many scopes out the one a jump to `g` leaves by is.
+    fn depth(&self, g: Goal) -> u32 with Panic {
+        let n = 0u32;
+        for s in self.open.iter().rev() {
+            let found = match (*s, g.back) {
+                (Again(l), Some(to)) => l == to,
+                (Before(node), None) => node == g.node,
+                _ => false,
+            };
+            if found { return n };
+            n += 1
+        }
+        Panic.panic("a jump leaves an open scope")
+    }
+
+    // Goes to `g`.
+    fn jump(&self, cx: Cx, g: Goal) with Body, Panic {
+        labelled(cx, g);
+        ins(Br(self.depth(g)))
+    }
+
+    // Goes to `g` where the integer on the stack is not 0.
+    fn jump_if(&mut self, cx: Cx, g: Goal) with Alloc, Body, Panic {
+        if g.label.is_none() { return ins(BrIf(self.depth(g))) };
+        ins(If);
+        self.open.push(Inner);
+        self.jump(cx, g);
+        self.open.pop();
+        ins(Ins::End)
+    }
+}
+
+fn labelled(cx: Cx, g: Goal) with Body {
+    if let Some(k) = g.label {
+        const32(k);
+        ins(Set(cx.label))
+    }
+}
+
+// Writes the function `cx` is of.
+pub fn function(cx: Cx) with Alloc, Body, Link, Panic {
+    enter(cx);
+    let s = Scopes { open: Buf::new() };
+    let flow = cx.flow;
+    let closed = false;
+    let loops = 0usize;
+    for &node in &flow.nodes, at in 0.. {
+        // What ends here.
+        while let Some(&top) = s.open.last() {
+            let over = match top {
+                Before(n) => n == at,
+                Again(l) => flow.loops[l].last < at,
+                Inner => false,
+            };
+            if !over { break };
+            s.open.pop();
+            ins(Ins::End);
+            closed = true
+        }
+        let starts = loops < flow.loops.len() && flow.loops[loops].first == at;
+        for &v in &flow.opens[at] {
+            if starts && v <= flow.loops[loops].last {
+                again(&mut s, loops);
+                loops += 1;
+                starts = false
+            };
+            ins(Ins::Block);
+            s.open.push(Before(v))
+        }
+        if starts {
+            again(&mut s, loops);
+            loops += 1
+        };
+        match node {
+            Choice(l) => {
+                let to: Buf<u32> = Buf::new();
+                let own = s.depth(Goal { node: at + 1, back: None, label: None });
+                to.push(own);
+                for k in 0..flow.chosen.len() { to.push(s.depth(flow.choice(l, k))) };
+                get(cx.label);
+                table(&to, own)
+            },
+            Code(b) => {
+                let (from, end) = flow.blocks[b];
+                for k in from..end - 1 {
+                    one(cx, cx.code(k));
+                    done()
+                }
+                last(cx, &mut s, cx.code(end - 1), b, at);
+                done()
+            },
+        }
+    }
+    while let Some(_) = s.open.pop() {
+        ins(Ins::End);
+        closed = true
+    };
+    // The end of a block is code nothing goes past.
+    if closed { ins(Ins::Unreachable) }
+}
+
+fn again(s: &mut Scopes, l: usize) with Alloc, Body {
+    ins(Ins::Loop);
+    s.open.push(Again(l))
+}
+
+// Makes room for what of the frame is memory.
+fn enter(cx: Cx) with Body {
+    if cx.plan.size == 0 { return };
+    ins(GlobalGet(STACK));
+    if 16 < cx.plan.align { ins(Tee(cx.caller)) };
+    const32(cx.plan.size);
+    int(IntOp::Sub);
+    if 16 < cx.plan.align {
+        const32(0 -% cx.plan.align);
+        int(IntOp::And)
+    };
+    ins(Tee(cx.frame));
+    ins(GlobalSet(STACK))
+}
+
+// The stack's end is where the caller had it. A frame aligned to more than the stack is starts below
+// where its size says, so its caller's end was kept.
+fn leave(cx: Cx) with Body {
+    if cx.plan.size == 0 { return };
+    if 16 < cx.plan.align {
+        get(cx.caller)
+    } else {
+        get(cx.frame);
+        const32(cx.plan.size);
+        int(IntOp::Add)
+    };
+    ins(GlobalSet(STACK))
+}
+
+// The last instruction of block `b`, at node `at`.
+fn last(cx: Cx, s: &mut Scopes, i: Inst, b: usize, at: usize) with Alloc, Body, Link, Panic {
+    let flow = cx.flow;
+    let goal = |l: Label| flow.goal(b, flow.block(l));
+    let next = |g: Goal| g.back.is_none() && g.node == at + 1;
+    match i {
+        Inst::Jump(l) => {
+            let g = goal(l);
+            if next(g) { labelled(cx, g) } else { s.jump(cx, g) }
+        },
+        Branch(c, x, y) => either(cx, s, c, Rep::I1, goal(x), goal(y), at),
+        Unwinds(u, x, y) => either(cx, s, u, Rep::Ptr, goal(x), goal(y), at),
+        Switch(r, v, cases, l) => {
+            let to: Buf<Goal> = Buf::new();
+            let cases = cases.of(&cx.m.cases);
+            for c in cases { to.push(goal(c.to)) };
+            switch(cx, s, r, v, cases, &to, goal(l))
+        },
+        Inst::Return(u, v) => {
+            if cx.loud { cx.push(u, Rep::Ptr) };
+            if let Some(r) = cx.f.ret { cx.push(v ?? Val::Undef, r) };
+            leave(cx);
+            ins(Ins::Return)
+        },
+        _ => ins(Ins::Unreachable),
+    }
+}
+
+// Goes to `x` where `c` is not 0, else to `y`.
+fn either(cx: Cx, s: &mut Scopes, c: Val, r: Rep, x: Goal, y: Goal, at: usize) with
+    Alloc,
+    Body,
+    Link,
+    Panic,
+{
+    let next = |g: Goal| g.back.is_none() && g.node == at + 1;
+    if next(x) && next(y) {
+        // One place, but it may be a choice that each tells another number.
+        if let (Some(m), Some(n)) = (x.label, y.label) {
+            const32(m);
+            const32(n);
+            cx.push(c, r);
+            ins(Ins::Select);
+            ins(Set(cx.label))
+        };
+        return
+    };
+    if next(x) {
+        // The other way round.
+        match cx.plan.tests(cx.f.code.of(&cx.m.code), c) {
+            Some(k) => negated(cx, cx.code(k)),
+            None => {
+                cx.push(c, r);
+                int(IntOp::Eqz)
+            },
+        };
+        s.jump_if(cx, y);
+        return labelled(cx, x)
+    };
+    cx.push(c, r);
+    s.jump_if(cx, x);
+    if next(y) { labelled(cx, y) } else { s.jump(cx, y) }
+}
+
+// Puts whether the test `i` does not hold on the stack.
+fn negated(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
+    if let Inst::Test(_, o, r, a, b) = i {
+        let turned = match o {
+            Test::Eq => Some((Test::Ne, a, b)),
+            Test::Ne => Some((Test::Eq, a, b)),
+            Test::LtS => Some((Test::LeS, b, a)),
+            Test::LeS => Some((Test::LtS, b, a)),
+            Test::LtU => Some((Test::LeU, b, a)),
+            Test::LeU => Some((Test::LtU, b, a)),
+            _ => None,
+        };
+        if let Some((o, a, b)) = turned { return scalar::test(cx, o, r, V(a), V(b)) }
+    };
+    value(cx, i);
+    int(IntOp::Eqz)
+}
+
+// Where a switch jumps by a table: from this many cases on, that fill a quarter of it or more.
+const TABLED: usize = 4;
+
+fn switch(cx: Cx, s: &mut Scopes, r: Rep, v: Val, cases: &[Case], to: &[Goal], other: Goal) with
+    Alloc,
+    Body,
+    Link,
+    Panic,
+{
+    let mask = ones(bits(r));
+    let (least, most) = (u64::MAX, 0u64);
+    for c in cases {
+        least = min(least, c.value & mask);
+        most = max(most, c.value & mask)
+    };
+    let plain = other.label.is_none() && !to.iter().any(|g| g.label.is_some());
+    if plain && TABLED <= cases.len() && (most - least) / 4 < u64::from(cases.len()) {
+        // A few numbers below the least cost less than taking it away.
+        if least < 4 { least = 0 };
+        let rows: Buf<u32> = Buf::new();
+        let out = s.depth(other);
+        rows.resize(usize::try_from(most - least + 1).expect("a table's size"), out);
+        for &c in cases, &g in to {
+            rows[usize::try_from((c.value & mask) - least).expect("a table's size")] = s.depth(g)
+        };
+        cx.push(v, r);
+        if least != 0 {
+            constant(least, r);
+            ins(Ins::Int(IntOp::Sub, is_wide(r)))
+        };
+        if is_wide(r) {
+            // What is past 4 bytes is past the table.
+            let t = spare(Ty::I64);
+            ins(Tee(t));
+            ins(Convert(WRAP));
+            const32(u32::MAX);
+            get(t);
+            ins(Ins::Const64(0x1_0000_0000));
+            ins(Ins::Int(IntOp::LtU, true));
+            ins(Ins::Select)
+        };
+        return table(&rows, out)
+    };
+    let x = cx.held(v, r);
+    for &c in cases, &g in to {
+        scalar::test(cx, Test::Eq, r, x, V(Val::Bits(c.value)));
+        s.jump_if(cx, g)
+    };
+    s.jump(cx, other)
+}
+
+// ── The rest ──
+
+// An instruction that ends no block.
+fn one(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
+    match i {
+        Inst::Label(_) | Inst::Prefetch(_, _) | Inst::Fence(_, _) => (),
+        Inst::Store(r, v, Val::Slot(s), _) if cx.plan.variable(s).is_some() => {
+            if v is Val::Undef { return };
+            let (_, at) = cx.plan.variable(s).expect("a variable");
+            cx.push(v, r);
+            for k in (0..count(r)).iter().rev() { ins(Set(cx.plan.parts[at + usize::from(k)])) }
+        },
+        Inst::Store(r, v, p, align) => store(cx, r, v, p, align.wrap::<u32>()),
+        StoreAtomic(r, v, p, _) => store(cx, r, v, p, 8),
+        Inst::Copy(to, from, n) => copy(cx, to, from, n),
+        Move(to, from, n) => moved(cx, to, from, n),
+        Inst::Fill(to, b, n) => fill(cx, to, b, n),
+        Exchange(d, how, r, p, v, _) => exchange(cx, d, how, r, p, v),
+        Inst::Trade { was, ok, rep, cell, old, next, .. } => {
+            let (base, at) = cx.reached(cell);
+            let (a, b) = (cx.held(old, rep), cx.held(next, rep));
+            let (had, same) = (spare(part(rep, 0)), spare(Ty::I32));
+            cx.put(base, Rep::Ptr);
+            ins(Ins::Load(access(rep), at, 8));
+            ins(Set(had));
+            scalar::test(cx, Test::Eq, rep, L(had), a);
+            ins(Tee(same));
+            ins(If);
+            cx.put(base, Rep::Ptr);
+            cx.put(b, rep);
+            written_word(rep, at);
+            ins(Ins::End);
+            get(had);
+            cx.write(Val::Reg(was));
+            get(same);
+            cx.write(Val::Reg(ok))
+        },
+        Inst::Trap(d, past, o, r, a, b) => {
+            if is_vector(r) {
+                lanes::trap(cx, o, r, a, b);
+                cx.write(Val::Reg(past));
+                return cx.write(Val::Reg(d))
+            };
+            let to = match cx.plan.home(Val::Reg(d)).0 {
+                Home::In(at) => cx.plan.parts[at],
+                _ => spare(part(r, 0)),
+            };
+            scalar::trap(cx, o, r, V(a), V(b), to);
+            cx.write(Val::Reg(past))
+        },
+        Inst::Call(d, u, g, args) => {
+            let callee = *cx.m.funs.at(g);
+            let f = function_of(g);
+            passed(cx, f, args.of(&cx.m.args), callee.params.of(&cx.m.reps));
+            ins(Ins::Call(f.number));
+            if let Some(r) = callee.ret {
+                match d {
+                    Some(d) => cx.write(Val::Reg(d)),
+                    None => for _ in 0..count(r) { ins(Ins::Drop) },
+                }
+            };
+            if !f.unwinds { const32(0) };
+            cx.write(Val::Reg(u))
+        },
+        Inst::Runtime(d, g, args) => runtime(cx, d, g, args),
+        Inst::Foreign(d, g, args) => foreign(cx, d, g, args),
+        Inst::CallAt(u, g, k, how) => {
+            words(cx, &[k, how], &[Rep::Ptr, Rep::I8]);
+            cx.push(g, Rep::Ptr);
+            ins(Ins::CallAt(pointed()));
+            fit(Ty::I64, Ty::I32);
+            cx.write(Val::Reg(u))
+        },
+        _ => {
+            let (Some(d), _) = written(&i) else {
+                Panic.panic("`native::step` splits what suspends")
+            };
+            if cx.plan.home(Val::Reg(d)).0 is Home::In(_) {
+                value(cx, i);
+                cx.write(Val::Reg(d))
+            } else if i is LoadAtomic(_, _, _, _) {
+                ()
+            }
+        },
+    }
+}
+
+fn function_of(g: native::mir::FunId) -> Callee with Link {
+    Link.function(g)
+}
+
+// What a function called by its address is: it takes `WORDS` words, hands `f` those it reads, and
+// answers a word: `f`'s value or, for one of the program's (`own`), its unwind word.
+pub fn face(f: Callee, own: Bool) with Body, Link, Panic {
+    for k in 0..f.count {
+        if WORDS <= k { Panic.panic("a function called by its address takes seven words at most") };
+        get(k);
+        fit(Ty::I64, taken(f.first + k))
+    }
+    ins(Ins::Call(f.number));
+    if let Some(r) = f.ret {
+        if own || 1 < count(r) || part(r, 0) is Ty::F32 | Ty::F64 | V128 {
+            for _ in 0..count(r) { ins(Ins::Drop) }
+        } else {
+            fit(part(r, 0), Ty::I64);
+            if !f.unwinds { return };
+            // The unwind word is below the value.
+            let t = spare(Ty::I64);
+            ins(Set(t));
+            ins(Ins::Drop);
+            return get(t)
+        }
+    };
+    if f.unwinds { fit(Ty::I32, Ty::I64) } else { zero(Ty::I64) }
+}

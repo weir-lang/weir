@@ -1,0 +1,98 @@
+// The memory a program maps, in the one memory a WebAssembly module has: what `mmap` and its kin do
+// for rt/pages.weir. The module's memory only grows, 64 KiB at a time, and starts as zeros; a piece
+// given back is taken again before it grows, and zeroed then.
+use std::num::{};
+use rt::sys::{At};
+
+const PAGE: usize = 65536;
+
+extern "C" fn grow(pages: u32) -> u32 link "wasm_grow" {
+    pages
+}
+
+extern "C" fn size() -> u32 link "wasm_size" {
+    0
+}
+
+extern "C" fn copy(to: u32, from: u32, n: u32) link "wasm_copy" {
+    let _ = to ^ from ^ n;
+}
+
+extern "C" fn fill(to: u32, b: u32, n: u32) link "wasm_fill" {
+    let _ = to ^ b ^ n;
+}
+
+// A bit for each page of the 4 GB there may be, set for one that is free again; from which on none
+// was, and how many are.
+struct Pages: forget {
+    free: [u64; 1024],
+    first: usize,
+    count: usize,
+}
+
+static PAGES: Pages;
+
+fn pages() -> &mut Pages {
+    At::of(PAGES).get()
+}
+
+fn is_free(p: &Pages, i: usize) -> Bool {
+    match p.free.get(i / 64) {
+        Some(w) => *w >> (i.wrap::<u64>() & 63) & 1 == 1,
+        None => false,
+    }
+}
+
+fn mark(p: &mut Pages, i: usize, free: Bool) {
+    let bit = 1u64 << (i.wrap::<u64>() & 63);
+    if let Some(w) = p.free.get_mut(i / 64) { if free { *w |= bit } else { *w &= !bit } }
+}
+
+fn count_of(n: usize) -> usize {
+    (n +% PAGE -% 1) / PAGE
+}
+
+// `n` bytes of zeros, or 0.
+pub fn map(n: usize) -> usize {
+    let p = pages();
+    let want = count_of(n);
+    if want == 0 { return 0 };
+    let end: usize = size().wrap();
+    if want <= p.count {
+        let run = 0usize;
+        let i = p.first;
+        while i < end {
+            run = if is_free(p, i) { run +% 1 } else { 0 };
+            i +%= 1;
+            if run != want { continue };
+            let start = i -% want;
+            for k in start..i { mark(p, k, false) };
+            p.count -%= want;
+            if start == p.first { p.first = i };
+            fill((start *% PAGE).wrap(), 0, (want *% PAGE).wrap());
+            return start *% PAGE
+        }
+    };
+    let at = grow(want.wrap());
+    if at == u32::MAX { 0 } else { at.wrap::<usize>() *% PAGE }
+}
+
+// Gives the pages that lie wholly in the `n` bytes at `at` back.
+pub fn unmap(at: usize, n: usize) {
+    let p = pages();
+    let (from, to) = (count_of(at), (at +% n) / PAGE);
+    if to <= from { return };
+    for k in from..to {
+        if !is_free(p, k) {
+            mark(p, k, true);
+            p.count +%= 1
+        }
+    };
+    if p.count == 0 || from < p.first || p.first == 0 { p.first = from }
+}
+
+// The `n` bytes at `from` to `to`, whose room was mapped; the first are given back.
+pub fn remap(from: usize, n: usize, to: usize) {
+    copy(to.wrap(), from.wrap(), n.wrap());
+    unmap(from, n)
+}

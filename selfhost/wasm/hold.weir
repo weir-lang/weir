@@ -1,0 +1,434 @@
+// Between the values of the mid-level code and the machine's: the function being written, and how a
+// value gets on the stack.
+//
+// An address is an integer of 4 bytes on the stack and a word of 8 in memory, its upper half zeros:
+// the layouts are `Mir`'s, made for 64 bits. An integer narrower than 4 bytes has zeros above its
+// bits, always, so a test of two for being equal and an extension by zeros have no code.
+use native::mir::{Fun, FunId, Global, Import, Inst, Mir, Rep, Rt, Text, Val};
+use wasm::flow::{Flow};
+use wasm::ins::{Body, Ins, IntOp, Ty, WRAP, EXTEND_U};
+use wasm::plan::{Home, Plan, count, part};
+use wasm::select::{value};
+
+// A function as a call has it: its number, the types of the machine's values it takes, by their first
+// row and how many, what it answers, and whether an unwind word comes before that.
+pub struct Callee: forget copy {
+    pub number: u32,
+    pub first: u32,
+    pub count: u32,
+    pub ret: Option<Rep>,
+    pub unwinds: Bool,
+}
+
+// What a call of an import is.
+pub enum Outer: forget copy {
+    Calls(Callee),
+    // The address of what has its name.
+    Lies(u32),
+    // A call of the function its first argument is the address of.
+    Pointer,
+    // An instruction.
+    Machine(Ins),
+}
+
+// What a function is written against: the numbers and addresses of the rest of the module.
+pub effect Link {
+    fn function(f: FunId) -> Callee;
+    // By its name, which the program or another part defines.
+    fn outside(prefix: Str, name: Str) -> Callee;
+    fn import(i: Import) -> Outer;
+    // The type of row `k` of those that callees name.
+    fn taken(k: u32) -> Ty;
+    // The number of the type of what is called by its address.
+    fn pointed() -> u32;
+    fn text(t: Text) -> u32;
+    fn global(g: Global) -> u32;
+    // The addresses of functions.
+    fn pointer(f: FunId) -> u32;
+    fn named(prefix: Str, name: Str) -> u32;
+}
+
+// The global that holds where the stack of what lies in memory ends.
+pub const STACK: u32 = 0;
+
+pub struct Cx: copy {
+    pub m: &Mir,
+    pub f: Fun,
+    // Whether it answers an unwind word: it is not known never to unwind.
+    pub loud: Bool,
+    pub plan: &Plan,
+    pub flow: &Flow,
+    // The locals of the frame's address, of the label and, for a frame aligned past the stack, of the
+    // stack's end as the caller had it.
+    pub frame: u32,
+    pub label: u32,
+    pub caller: u32,
+}
+
+// An operand: a value, one of the machine's in a local, or a lane of a vector that is in one, by the
+// instruction that takes it out.
+pub enum Opd: forget copy {
+    V(Val),
+    L(u32),
+    Lane(u32, u32, u8),
+}
+
+pub fn int(o: IntOp) with Body {
+    ins(Ins::Int(o, false))
+}
+
+pub fn get(n: u32) with Body {
+    ins(Ins::Get(n))
+}
+
+pub fn const32(n: u32) with Body {
+    ins(Ins::Const32(n.wrap::<i32>()))
+}
+
+// The bits a value held as `r` has.
+pub fn bits(r: Rep) -> u32 {
+    match r {
+        Rep::I1 => 1,
+        Rep::I8 => 8,
+        Rep::I16 => 16,
+        Rep::I32 | Rep::F32 | Rep::Ptr => 32,
+        _ => 64,
+    }
+}
+
+// The number whose low `n` bits, from 1 to 64, are ones and no other.
+pub fn ones(n: u32) -> u64 {
+    if n < 64 { (1 << n) -% 1 } else { u64::MAX }
+}
+
+pub fn is_wide(r: Rep) -> Bool {
+    r is Rep::I64
+}
+
+// The constant of the bits `n`, as `r` holds it.
+pub fn constant(n: u64, r: Rep) with Body {
+    match r {
+        Rep::I64 => ins(Ins::Const64(n.wrap::<i64>())),
+        Rep::F32 => ins(Ins::Bits32(n.wrap::<u32>())),
+        Rep::F64 => ins(Ins::Bits64(n)),
+        _ => const32((n & ones(bits(r))).wrap::<u32>()),
+    }
+}
+
+// A zero of the type.
+pub fn zero(t: Ty) with Body {
+    ins(match t {
+        Ty::I32 => Ins::Const32(0),
+        Ty::I64 => Ins::Const64(0),
+        Ty::F32 => Ins::Bits32(0),
+        Ty::F64 => Ins::Bits64(0),
+        V128 => Ins::Const128(0, 0),
+    })
+}
+
+pub fn zeros(r: Rep) with Body {
+    for k in 0..count(r) { zero(part(r, k)) }
+}
+
+// Cuts the integer of 4 bytes on the stack to what `r` holds.
+pub fn cut(r: Rep) with Body {
+    if bits(r) < 32 {
+        const32(ones(bits(r)).wrap::<u32>());
+        int(IntOp::And)
+    }
+}
+
+// Whether the `f64` with the bits `n` and what `r` holds of it.
+fn real_bits(n: u64, r: Rep) -> u64 {
+    if r is Rep::F32 { u64::from(f64::from_bits(n).nearest::<f32>().to_bits()) } else { n }
+}
+
+// Changes the machine's value on the stack from one type to another: an address and a word.
+pub fn fit(from: Ty, to: Ty) with Body {
+    match (from, to) {
+        (Ty::I32, Ty::I64) => ins(Convert(EXTEND_U)),
+        (Ty::I64, Ty::I32) => ins(Convert(WRAP)),
+        _ => (),
+    }
+}
+
+impl Cx {
+    pub fn code(self, k: usize) -> Inst with Panic {
+        self.m.code[self.f.code.at + k]
+    }
+
+    // Puts `v`, held as `r`, on the stack.
+    pub fn push(self, v: Val, r: Rep) with Alloc, Body, Link, Panic {
+        match v {
+            Val::Bits(n) => constant(n, r),
+            Val::Real(n) => constant(real_bits(n, r), r),
+            Val::Null => const32(0),
+            Val::Undef => zeros(r),
+            Val::Text(t) => const32(text(t)),
+            Val::Global(g) => const32(global(g)),
+            Val::Fun(f) => const32(pointer(f)),
+            Val::Runtime(g) => const32(self.runtime_address(g)),
+            Val::Slot(s) => match self.plan.variable(s) {
+                Some((r, at)) => self.locals(at, count(r)),
+                None => self.push_past(v, 0),
+            },
+            Val::Reg(_) | Val::Param(_) => {
+                let (home, own) = self.plan.home(v);
+                match home {
+                    Home::Nowhere => zeros(own),
+                    Home::In(at) => self.locals(at, count(own)),
+                    Home::Written(k) => value(self, self.code(k)),
+                    Home::Stacked => (),
+                    Home::Past(_, _) => self.push_past(v, 0),
+                    Half(w, second) => self.half(w, second),
+                    Home::Same(w) => self.push(w, r),
+                }
+            },
+        }
+    }
+
+    // The type that `push` of `v` as `r` leaves first: an import's parameter may be a word where its
+    // argument is an address.
+    pub fn kind(self, v: Val, r: Rep) -> Ty with Panic {
+        match v {
+            Val::Reg(_) | Val::Param(_) => part(self.plan.home(v).1, 0),
+            Val::Bits(_) | Val::Real(_) | Val::Undef => part(r, 0),
+            _ => Ty::I32,
+        }
+    }
+
+    fn runtime_address(self, g: Rt) -> u32 with Link {
+        named(g.prefix(self.m.library), g.sig().name)
+    }
+
+    fn locals(self, at: usize, n: u32) with Body, Panic {
+        for k in 0..n { get(self.plan.parts[at + usize::from(k)]) }
+    }
+
+    // Puts half of the view `v` on the stack: its address, or how many it is of.
+    pub fn half(self, v: Val, second: Bool) with Alloc, Body, Link, Panic {
+        let k = if second { 1u32 } else { 0 };
+        match v {
+            Val::Slot(s) => {
+                let (_, at) = self.plan.variable(s).expect("a view in memory is loaded");
+                get(self.plan.parts[at + usize::from(k)])
+            },
+            Val::Reg(_) | Val::Param(_) => {
+                let (home, _) = self.plan.home(v);
+                match home {
+                    Home::In(at) => get(self.plan.parts[at + usize::from(k)]),
+                    Home::Same(w) => self.half(w, second),
+                    Home::Written(n) => match self.code(n) {
+                        Pair(_, p, n) => if second {
+                            self.push(n, Rep::I64)
+                        } else {
+                            self.push(p, Rep::Ptr)
+                        },
+                        Inst::Load(_, _, p, align) => {
+                            let (base, at) = self.root(p);
+                            self.base(base);
+                            if second {
+                                ins(Ins::Load(Word64, at +% 8, align.wrap::<u32>()))
+                            } else {
+                                ins(Ins::Load(Word32, at, align.wrap::<u32>()))
+                            }
+                        },
+                        i => {
+                            value(self, i);
+                            // The other half is above or below it.
+                            if second {
+                                let t = spare(Ty::I64);
+                                ins(Set(t));
+                                ins(Ins::Drop);
+                                get(t)
+                            } else {
+                                ins(Ins::Drop)
+                            }
+                        },
+                    },
+                    _ => zero(part(Rep::View, k)),
+                }
+            },
+            _ => zero(part(Rep::View, k)),
+        }
+    }
+
+    // The address `v` as another and a distance past it, which an access has in it.
+    pub fn root(self, v: Val) -> (Val, u32) with Panic {
+        match v {
+            Val::Reg(_) | Val::Param(_) => match self.plan.home(v).0 {
+                Home::Past(w, n) => {
+                    let (base, m) = self.root(w);
+                    (base, m + n)
+                },
+                Home::Same(w) if !self.is_variable(w) => self.root(w),
+                _ => (v, 0),
+            },
+            // Its distance into the frame.
+            Val::Slot(s) if !self.is_variable(v) => (v, self.plan.slot(s)),
+            _ => (v, 0),
+        }
+    }
+
+    fn is_variable(self, v: Val) -> Bool with Panic {
+        if let Val::Slot(s) = v { self.plan.variable(s).is_some() } else { false }
+    }
+
+    // Puts the address that `root` answered the first of on the stack.
+    pub fn base(self, v: Val) with Alloc, Body, Link, Panic {
+        if v is Val::Slot(_) && !self.is_variable(v) {
+            get(self.frame)
+        } else {
+            self.push(v, Rep::Ptr)
+        }
+    }
+
+    // Puts `n` bytes past the address `v` on the stack.
+    pub fn push_past(self, v: Val, n: u32) with Alloc, Body, Link, Panic {
+        let (base, at) = self.root(v);
+        let at = at +% n;
+        match base {
+            Val::Text(t) => return const32(text(t) +% at),
+            Val::Global(g) => return const32(global(g) +% at),
+            _ => self.base(base),
+        };
+        if at != 0 {
+            const32(at);
+            int(IntOp::Add)
+        }
+    }
+
+    // Whether putting `v` on the stack again costs what a local would.
+    fn is_near(self, v: Val) -> Bool with Panic {
+        match v {
+            Val::Reg(_) | Val::Param(_) => match self.plan.home(v).0 {
+                Home::In(_) | Home::Nowhere => true,
+                Home::Same(w) => self.is_near(w),
+                Half(w, _) => self.is_near(w),
+                _ => false,
+            },
+            Val::Slot(_) => true,
+            _ => true,
+        }
+    }
+
+    // Whether the halves of the view `v` may be put on the stack one apart from the other, a write of
+    // memory between them.
+    pub fn is_apart(self, v: Val) -> Bool with Panic {
+        match v {
+            Val::Reg(_) | Val::Param(_) => match self.plan.home(v).0 {
+                Home::In(_) | Home::Nowhere => true,
+                Home::Same(w) => self.is_apart(w),
+                Home::Written(k) => match self.code(k) {
+                    Pair(_, p, n) => self.is_still(p) && self.is_still(n),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+
+    // Whether no write of memory changes what is put on the stack for the scalar `v`.
+    fn is_still(self, v: Val) -> Bool with Panic {
+        match v {
+            Val::Reg(_) | Val::Param(_) => match self.plan.home(v).0 {
+                Home::In(_) | Home::Nowhere => true,
+                Home::Same(w) | Home::Past(w, _) => self.is_still(w),
+                Half(w, _) => self.is_apart(w),
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+
+    // Where the view `v` is loaded from as it is put on the stack.
+    pub fn copied(self, v: Val) -> Option<Val> with Panic {
+        if !(v is Val::Reg(_)) { return None };
+        let Home::Written(k) = self.plan.home(v).0 else { return None };
+        if let Inst::Load(_, _, p, _) = self.code(k) { Some(p) } else { None }
+    }
+
+    // `v`, a scalar held as `r`, as an operand that may be read more than once.
+    pub fn held(self, v: Val, r: Rep) -> Opd with Alloc, Body, Link, Panic {
+        if self.is_near(v) { return V(v) };
+        self.push(v, r);
+        let t = spare(part(r, 0));
+        ins(Set(t));
+        L(t)
+    }
+
+    // The same of the address `v`, and a distance past it.
+    pub fn reached(self, v: Val) -> (Opd, u32) with Alloc, Body, Link, Panic {
+        let (base, at) = self.root(v);
+        if base is Val::Slot(_) && !self.is_variable(base) { return (L(self.frame), at) };
+        (self.held(base, Rep::Ptr), at)
+    }
+
+    pub fn put(self, o: Opd, r: Rep) with Alloc, Body, Link, Panic {
+        match o {
+            V(v) => self.push(v, r),
+            L(n) => get(n),
+            Opd::Lane(n, by, k) => {
+                get(n);
+                ins(Ins::Lane(by, k))
+            },
+        }
+    }
+
+    // `o` as one that may be read more than once.
+    pub fn again(self, o: Opd, r: Rep) -> Opd with Alloc, Body, Link, Panic {
+        match o {
+            V(v) => self.held(v, r),
+            L(_) => o,
+            Opd::Lane(_, _, _) => {
+                self.put(o, r);
+                let t = spare(part(r, 0));
+                ins(Set(t));
+                L(t)
+            },
+        }
+    }
+
+    // `o`, held as `r`, with its sign above it.
+    pub fn put_signed(self, o: Opd, r: Rep) with Alloc, Body, Link, Panic {
+        if let V(Val::Bits(n)) = o {
+            if bits(r) < 32 {
+                let up = 64 -% bits(r);
+                return ins(Ins::Const32(((n << up).wrap::<i64>() >> up).wrap::<i32>()))
+            }
+        };
+        self.put(o, r);
+        sign(r)
+    }
+
+    // Where the value `d` goes from the stack.
+    pub fn write(self, d: Val) with Body, Panic {
+        let (home, r) = self.plan.home(d);
+        let n = count(r);
+        match home {
+            Home::In(at) => for k in (0..n).iter().rev() {
+                ins(Set(self.plan.parts[at + usize::from(k)]))
+            },
+            Home::Stacked => (),
+            _ => for _ in 0..n { ins(Ins::Drop) },
+        }
+    }
+}
+
+// Has the integer of 4 bytes on the stack, held as `r`, its sign above it.
+pub fn sign(r: Rep) with Body {
+    match r {
+        Rep::I8 => ins(Convert(wasm::ins::SIGN8)),
+        Rep::I16 => ins(Convert(wasm::ins::SIGN16)),
+        // A truth's one bit.
+        Rep::I1 => {
+            let t = spare(Ty::I32);
+            ins(Set(t));
+            const32(0);
+            get(t);
+            int(IntOp::Sub)
+        },
+        _ => (),
+    }
+}

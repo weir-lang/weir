@@ -1,0 +1,636 @@
+// Several mid-level programs as one WebAssembly module: a program, and the runtime it calls.
+//
+// There is no object file and no linker. What one part calls by a name another exports is found here
+// (`native::library` says what the names mean), and a function is written once something written
+// before it calls it or takes its address, from the start on: what nothing reaches is not there. So
+// is each text and each constant laid down.
+//
+// Memory, from 0: the stack of what lies in memory, downward, so that one past its end is an access
+// of no page; what starts as zeros; the texts and constants; then the heap's, which `wasm::rt` asks
+// for.
+//
+// A name that no part has is the host's, imported from `host`; one that starts with `wasm_` is an
+// instruction.
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::id::{DeriveId, Id, Interner};
+use std::map::{HashMap};
+use std::wire::{put_u64_le};
+use native::mir::{Export, Fun, FunId, Global, Import, Means, Mir, Rep, Text, Val, Whose, param};
+use opt::quiet::{Quiet, quiet};
+use wasm::bodies::{Bodies, renumbered};
+use wasm::flow::{Flow};
+use wasm::hold::{Callee, Cx, Link, Outer, const32, get};
+use wasm::ins::{Ins, Ty, code_of, encode, put_leb, put_len};
+use wasm::page::{Page, Writing};
+use wasm::plan::{Plan, count, part};
+use wasm::select::{WORDS, face, function};
+
+struct TypeId(u32): forget copy;
+
+impl Id for TypeId = DeriveId;
+
+// How much memory the stack of what lies there has.
+const STACK_BYTES: u32 = 1 << 22;
+
+const PAGE: u32 = 65536;
+
+// What has a name that several parts know it by.
+enum Known: forget copy {
+    Exported(usize, Export),
+    Lying(u32),
+}
+
+// What a function of the module is made of.
+enum Maker: forget copy {
+    // A part's own.
+    Of(usize, FunId),
+    // What the callee is where it is called by its address, and whether it answers its unwind word.
+    Face(Callee, Bool),
+    // C's `main`: it starts the runtime and runs the program.
+    Main,
+}
+
+// A row that is laid down or numbered once it is asked for; 0 is none yet.
+struct Part {
+    funs: Buf<u32>,
+    pointers: Buf<u32>,
+    texts: Buf<u32>,
+    globals: Buf<u32>,
+    // Which of its functions never unwind, which then answer no word that says so.
+    quiet: Quiet,
+}
+
+struct Module {
+    units: &[Mir],
+    parts: Buf<Part>,
+    known: HashMap<Buf<u8>, Known>,
+    start: FunId,
+    types: Interner<TypeId, Buf<u8>>,
+    // The machine's types that callees take, a run of rows each.
+    taken: Buf<Ty>,
+    callees: Buf<Callee>,
+    // How many of those are the host's, and their names.
+    imports: Buf<(Buf<u8>, u32)>,
+    makers: Buf<(Maker, u32)>,
+    main: Option<Callee>,
+    // The functions that have an address, from 1.
+    table: Buf<u32>,
+    // The addresses of the functions that others know by a name.
+    named: HashMap<Buf<u8>, u32>,
+    // Where what starts as zeros ends, and what lies after it.
+    zeros: u32,
+    data: Buf<u8>,
+}
+
+fn up(n: u32, align: u32) -> u32 {
+    (n +% align -% 1) & (0 -% align)
+}
+
+// A type's bytes: what a function takes and answers.
+fn signature(takes: &[Ty], answers: &[Ty]) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.push(0x60);
+    for all in [takes, answers] {
+        put_len(&mut b, all.len());
+        for &t in all { b.push(code_of(t)) }
+    }
+    b
+}
+
+fn flat(out: &mut Buf<Ty>, r: Rep) with Alloc {
+    for k in 0..count(r) { out.push(part(r, k)) }
+}
+
+impl Module {
+    // The next callee, which takes `takes` and answers `ret`.
+    fn callee(&mut self, takes: &[Ty], ret: Option<Rep>, unwinds: Bool) -> (Callee, u32) with
+        Alloc,
+        Panic,
+    {
+        let first = self.taken.len().wrap::<u32>();
+        self.taken.extend_from_slice(takes);
+        let answers: Buf<Ty> = Buf::new();
+        if unwinds { answers.push(Ty::I32) };
+        if let Some(r) = ret { flat(&mut answers, r) };
+        let t = self.types.id(signature(takes, &answers)).0;
+        let number = self.callees.len().wrap::<u32>();
+        let c = Callee { number, first, count: takes.len().wrap::<u32>(), ret, unwinds };
+        self.callees.push(c);
+        (c, t)
+    }
+
+    fn function(&mut self, u: usize, f: FunId) -> Callee with Alloc, Panic {
+        let n = self.parts[u].funs[f.index()];
+        if n != 0 { return self.callees[usize::from(n) - 1] };
+        let units = self.units;
+        let m = &units[u];
+        let g = *m.funs.at(f);
+        let takes: Buf<Ty> = Buf::new();
+        for &r in g.params.of(&m.reps) { flat(&mut takes, r) };
+        let loud = !self.parts[u].quiet.is(f);
+        let (c, t) = self.callee(&takes, g.ret, loud);
+        self.parts[u].funs[f.index()] = c.number + 1;
+        self.makers.push((Maker::Of(u, f), t));
+        c
+    }
+
+    // The function that others know by `name`.
+    fn outside(&mut self, name: &[u8]) -> Callee with Alloc, Panic {
+        if let Some(&Exported(u, e)) = self.known.get_view(name) { return self.function(u, e.fun) };
+        if name == b"main" { return self.entry() };
+        Panic.panic("a function that no part of the program has")
+    }
+
+    fn entry(&mut self) -> Callee with Alloc, Panic {
+        if let Some(c) = self.main { return c };
+        let (c, t) = self.callee(&[Ty::I32, Ty::I64], Some(Rep::I32), false);
+        self.makers.push((Main, t));
+        self.main = Some(c);
+        c
+    }
+
+    // The address of what is called as `c`.
+    fn faced(&mut self, c: Callee, own: Bool) -> u32 with Alloc, Panic {
+        let (f, t) = self.callee(&[Ty::I64; 7], Some(Rep::I64), false);
+        self.makers.push((Face(c, own), t));
+        self.table.push(f.number);
+        self.table.len().wrap::<u32>()
+    }
+
+    fn pointer(&mut self, u: usize, f: FunId) -> u32 with Alloc, Panic {
+        let n = self.parts[u].pointers[f.index()];
+        if n != 0 { return n };
+        let c = self.function(u, f);
+        let n = self.faced(c, true);
+        self.parts[u].pointers[f.index()] = n;
+        n
+    }
+
+    // The address of what others know by `name`.
+    fn address(&mut self, name: &[u8]) -> u32 with Alloc, Panic {
+        if let Some(&Lying(at)) = self.known.get_view(name) { return at };
+        if let Some(&n) = self.named.get_view(name) { return n };
+        let c = self.outside(name);
+        let n = self.faced(c, false);
+        self.named.insert(name.to_buf(), n);
+        n
+    }
+
+    // Lays `b` down at a multiple of `align`.
+    fn lay(&mut self, b: &[u8], align: u32) -> u32 with Alloc, Panic {
+        while up(self.data.len().wrap::<u32>(), align) != self.data.len().wrap::<u32>() {
+            self.data.push(0)
+        }
+        let at = self.zeros + self.data.len().wrap::<u32>();
+        self.data.extend_from_slice(b);
+        at
+    }
+
+    // The bytes of a text, which its length is before and a NUL after.
+    fn text(&mut self, u: usize, t: Text) -> u32 with Alloc, Panic {
+        let n = self.parts[u].texts[t.index()];
+        if n != 0 { return n };
+        let units = self.units;
+        let b = units[u].texts.at(t).as_bytes();
+        let out: Buf<u8> = Buf::with_capacity(b.len() + 9);
+        put_u64_le(&mut out, u64::from(b.len()));
+        out.extend_from_slice(b);
+        out.push(0);
+        let at = self.lay(&out, 8) + 8;
+        self.parts[u].texts[t.index()] = at;
+        at
+    }
+
+    fn global(&mut self, u: usize, g: Global) -> u32 with Alloc, Panic {
+        let n = self.parts[u].globals[g.index()];
+        if n != 0 { return n };
+        let units = self.units;
+        let m = &units[u];
+        let s = *m.globals.at(g);
+        let size = usize::try_from(s.room.size).expect("a constant's size");
+        let out: Buf<u8> = Buf::new();
+        out.resize(size, 0);
+        let at = self.lay(&out, max(s.room.align.wrap::<u32>(), 8));
+        self.parts[u].globals[g.index()] = at;
+        let rows = s.value.expect("a constant is known before the program runs");
+        for k in rows.at..rows.at + rows.len {
+            let h = self.units[u].held[k];
+            let (n, size) = match h.val {
+                Val::Bits(n) => (n, native::mir::bytes(h.rep)),
+                Val::Real(n) => {
+                    if h.rep is Rep::F32 {
+                        (u64::from(f64::from_bits(n).nearest::<f32>().to_bits()), 4)
+                    } else {
+                        (n, 8)
+                    }
+                },
+                Val::Text(t) => (u64::from(self.text(u, t)), 8),
+                Val::Global(g) => (u64::from(self.global(u, g)), 8),
+                Val::Fun(f) => (u64::from(self.pointer(u, f)), 8),
+                Val::Null | Undef => continue,
+                _ => Panic.panic("a constant's part known before the program runs"),
+            };
+            let from = usize::from(at - self.zeros) + usize::try_from(h.at).expect("a place in it");
+            for k in 0..usize::try_from(size).expect("a scalar's size") {
+                self.data[from + k] = (n >> u64::from(8 * k)).wrap::<u8>()
+            }
+        }
+        at
+    }
+
+    // Room for `size` bytes that start as zeros.
+    fn room(&mut self, size: u64, align: u64) -> u32 with Panic {
+        let at = up(self.zeros, max(align.wrap::<u32>(), 16));
+        self.zeros = at + u32::try_from(size).expect("storage of 4 GB");
+        at
+    }
+
+    // What the import `c` of part `u` is.
+    fn import(&mut self, u: usize, i: Import) -> Outer with Alloc, Panic {
+        let m = &self.units[u];
+        let c = *m.imports.at(i);
+        let symbol = m.texts.at(c.symbol).to_buf();
+        match c.means {
+            Means::Function => match symbol.as_bytes() {
+                b"wasm_size" => Machine(Size),
+                b"wasm_grow" => Machine(Grow),
+                b"wasm_copy" => Machine(Ins::Copy),
+                b"wasm_fill" => Machine(Ins::Fill),
+                _ => {
+                    for (name, n) in &self.imports {
+                        if *name == symbol { return Outer::Calls(self.callees[usize::from(*n)]) }
+                    }
+                    Outer::Calls(self.outside(&symbol))
+                },
+            },
+            Means::Through => Outer::Pointer,
+            Kept { whose: Whose::Own, .. } => Lies(self.address(&own_name(u, &symbol))),
+            Means::Address | Kept { .. } => Lies(self.address(&symbol)),
+        }
+    }
+
+    // Finds what the parts give each other, and what is the host's.
+    fn join(&mut self) with Alloc, Panic {
+        let units = self.units;
+        for m in units, u in 0.. {
+            for &e in &m.exports {
+                self.known.insert(m.texts.at(e.symbol).to_buf(), Exported(u, e));
+            };
+            for &c in m.imports.iter() {
+                let symbol = m.texts.at(c.symbol).as_bytes();
+                let Kept { room: r, whose, .. } = c.means else { continue };
+                let name = match whose {
+                    Whose::Own => own_name(u, symbol),
+                    Whose::Named => symbol.to_buf(),
+                    Theirs => continue,
+                };
+                if self.known.contains_key(&name) { continue };
+                let at = self.room(r.size, r.align);
+                self.known.insert(name, Lying(at));
+            };
+            for (g, s) in m.globals.enumerate() {
+                if s.value.is_none() {
+                    self.parts[u].globals[g.index()] = self.room(s.room.size, s.room.align)
+                }
+            }
+        };
+        self.zeros = up(self.zeros, 16);
+        for m in units {
+            for &c in m.imports.iter() {
+                let symbol = m.texts.at(c.symbol).to_buf();
+                if !(c.means is Means::Function) || symbol.starts_with(b"wasm_") { continue };
+                // `main` is made here (`entry`).
+                let known = symbol.as_bytes() == b"main"
+                    || self.known.contains_key(&symbol)
+                    || self.imports.iter().any(|(name, _)| *name == symbol);
+                if known { continue };
+                let takes: Buf<Ty> = Buf::new();
+                for &l in m.texts.at(c.params).as_bytes() { flat(&mut takes, param(l).0) };
+                let ret = c.ret;
+                let (f, _) = self.callee(&takes, ret, false);
+                self.imports.push((symbol, f.number))
+            }
+        }
+    }
+}
+
+// Storage that one part alone knows: no other says this name.
+fn own_name(u: usize, symbol: &[u8]) -> Buf<u8> with Alloc {
+    let b = symbol.to_buf();
+    b.push(0);
+    b.push(u.wrap::<u8>());
+    b
+}
+
+handler Linked_(mut m: &mut Module, u: usize) for Link with Alloc, Panic {
+    fn function(f) {
+        self.m.function(self.u, f)
+    }
+    fn outside(prefix, name) {
+        let whole = prefix.as_bytes().to_buf();
+        whole.extend_from_slice(name.as_bytes());
+        self.m.outside(&whole)
+    }
+    fn import(i) {
+        self.m.import(self.u, i)
+    }
+    fn taken(k) {
+        self.m.taken[usize::from(k)]
+    }
+    fn pointed() {
+        self.m.types.id(signature(&[Ty::I64; 7], &[Ty::I64])).0
+    }
+    fn text(t) {
+        self.m.text(self.u, t)
+    }
+    fn global(g) {
+        self.m.global(self.u, g)
+    }
+    fn pointer(f) {
+        self.m.pointer(self.u, f)
+    }
+    fn named(prefix, name) {
+        let whole = prefix.as_bytes().to_buf();
+        whole.extend_from_slice(name.as_bytes());
+        self.m.address(&whole)
+    }
+}
+
+// What a function's code is made with, one function after another.
+struct Desk {
+    flow: Flow,
+    plan: Plan,
+}
+
+// Writes the function `of`, of type `kind`, to `out`.
+fn write(m: &mut Module, units: &[Mir], of: Maker, kind: u32, d: &mut Desk, out: &mut Bodies) with
+    Alloc,
+    Panic,
+{
+    // The locals past the parameters, as runs of one type.
+    let runs: Buf<(u32, u8)> = Buf::new();
+    let page = match of {
+        Maker::Of(u, f) => {
+            let unit = &units[u];
+            let loud = !m.parts[u].quiet.is(f);
+            let f: Fun = *unit.funs.at(f);
+            d.flow.make(unit, f);
+            d.plan.make(unit, f, &d.flow);
+            for &n in &d.plan.counts, &t in &[Ty::I32, Ty::I64, Ty::F32, Ty::F64, V128] {
+                if n != 0 { runs.push((n, code_of(t))) }
+            };
+            let own = if 16 < d.plan.align || !d.flow.chosen.is_empty() {
+                3u32
+            } else if d.plan.size != 0 {
+                1
+            } else {
+                0
+            };
+            if own != 0 { runs.push((own, code_of(Ty::I32))) };
+            let frame = d.plan.next;
+            let page = Page::new(frame + own);
+            {
+                with Linked_(m, u);
+                with Writing(&mut page);
+                function(Cx {
+                    m: unit,
+                    f,
+                    loud,
+                    plan: &d.plan,
+                    flow: &d.flow,
+                    frame,
+                    label: frame + 1,
+                    caller: frame + 2,
+                })
+            };
+            page
+        },
+        Face(c, own) => {
+            let page = Page::new(WORDS);
+            {
+                with Linked_(m, 0);
+                with Writing(&mut page);
+                face(c, own)
+            };
+            page
+        },
+        Main => {
+            let init = m.outside(b"weir_rt_init");
+            let start = m.function(0, m.start);
+            let page = Page::new(2);
+            {
+                with Writing(&mut page);
+                get(0);
+                get(1);
+                for c in [init, start] {
+                    ins(Ins::Call(c.number));
+                    if c.unwinds { ins(Ins::Drop) }
+                };
+                const32(0)
+            };
+            page
+        },
+    };
+    for s in &page.spares { runs.push((1, code_of(s.0))) };
+    let head: Buf<u8> = Buf::new();
+    put_len(&mut head, runs.len());
+    for &(n, t) in &runs {
+        put_leb(&mut head, u64::from(n));
+        head.push(t)
+    };
+    page.bytes.push(0x0B);
+    out.push(kind, &head, &page.bytes, &page.calls)
+}
+
+// What the host calls.
+const ENTRIES: [&[u8]; 2] = [b"weir_rt_wasm_start", b"weir_rt_wasm_overflow"];
+
+// The module of the program `units[0]`, which starts at `start`, and of the parts it is linked with;
+// `names`: with the functions' names, for whoever reads a trace of it.
+pub fn module(units: &[Mir], start: FunId, names: Bool) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let parts: Buf<Part> = Buf::new();
+    for m in units {
+        let none = |n: usize| {
+            let b: Buf<u32> = Buf::new();
+            b.resize(n, 0);
+            b
+        };
+        parts.push(Part {
+            funs: none(m.funs.len()),
+            pointers: none(m.funs.len()),
+            texts: none(m.texts.len()),
+            globals: none(m.globals.len()),
+            quiet: quiet(m),
+        })
+    };
+    let m = Module {
+        units,
+        parts,
+        known: HashMap::new(),
+        start,
+        types: Interner::new(),
+        taken: Buf::new(),
+        callees: Buf::new(),
+        imports: Buf::new(),
+        makers: Buf::new(),
+        main: None,
+        table: Buf::new(),
+        named: HashMap::new(),
+        zeros: STACK_BYTES,
+        data: Buf::new(),
+    };
+    m.join();
+    let entries: Buf<u32> = Buf::new();
+    for e in &ENTRIES { entries.push(m.outside(*e).number) };
+    let d = Desk { flow: Flow::new(), plan: Plan::new() };
+    let bodies = Bodies::new(m.imports.len().wrap::<u32>());
+    let n = 0usize;
+    while n < m.makers.len() {
+        let (of, kind) = m.makers[n];
+        write(&mut m, units, of, kind, &mut d, &mut bodies);
+        n += 1
+    };
+    m.assembled(&entries, &bodies, names)
+}
+
+// Appends the section `id`: `count` rows of the bytes `rows`.
+fn section(out: &mut Buf<u8>, id: u8, n: usize, rows: &[u8]) with Alloc, Panic {
+    let head: Buf<u8> = Buf::new();
+    put_len(&mut head, n);
+    out.push(id);
+    put_len(out, head.len() + rows.len());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(rows)
+}
+
+fn put_name(out: &mut Buf<u8>, name: &[u8]) with Alloc {
+    put_len(out, name.len());
+    out.extend_from_slice(name)
+}
+
+impl Module {
+    fn assembled(&self, entries: &[u32], bodies: &Bodies, names: Bool) -> Buf<u8> with
+        Alloc,
+        Panic,
+    {
+        let (kept, numbers) = bodies.folded();
+        let imports = self.imports.len().wrap::<u32>();
+        let code: Buf<u8> = Buf::new();
+        for &k in &kept { bodies.put(k, &numbers, &mut code) };
+        let out: Buf<u8> = Buf::with_capacity(code.len() + self.data.len() + 4096);
+        out.extend_from_slice(b"\0asm\x01\0\0\0");
+        let b: Buf<u8> = Buf::new();
+        for t in self.types.iter() { b.extend_from_slice(t.as_bytes()) };
+        section(&mut out, 1, self.types.len(), &b);
+
+        b.clear();
+        for (name, n) in &self.imports {
+            put_name(&mut b, b"host");
+            put_name(&mut b, name);
+            b.push(0);
+            put_leb(&mut b, u64::from(self.type_of(*n)))
+        };
+        section(&mut out, 2, self.imports.len(), &b);
+
+        b.clear();
+        for &k in &kept { put_leb(&mut b, u64::from(bodies.kind(k))) };
+        section(&mut out, 3, kept.len(), &b);
+
+        // Addresses of functions start at 1.
+        b.clear();
+        b.push(0x70);
+        b.push(0);
+        put_len(&mut b, self.table.len() + 1);
+        section(&mut out, 4, 1, &b);
+
+        b.clear();
+        b.push(0);
+        let end = self.zeros + self.data.len().wrap::<u32>();
+        put_leb(&mut b, u64::from(up(end, PAGE) / PAGE));
+        section(&mut out, 5, 1, &b);
+
+        b.clear();
+        b.push(code_of(Ty::I32));
+        b.push(1);
+        encode(&mut b, Ins::Const32(STACK_BYTES.wrap::<i32>()));
+        b.push(0x0B);
+        section(&mut out, 6, 1, &b);
+
+        b.clear();
+        put_name(&mut b, b"memory");
+        b.push(2);
+        b.push(0);
+        for name in &ENTRIES, &n in entries {
+            put_name(&mut b, *name);
+            b.push(0);
+            put_leb(&mut b, u64::from(renumbered(n, imports, &numbers)))
+        };
+        section(&mut out, 7, 1 + entries.len(), &b);
+
+        b.clear();
+        b.push(0);
+        encode(&mut b, Ins::Const32(1));
+        b.push(0x0B);
+        put_len(&mut b, self.table.len());
+        for &f in &self.table { put_leb(&mut b, u64::from(renumbered(f, imports, &numbers))) };
+        section(&mut out, 9, 1, &b);
+
+        section(&mut out, 10, kept.len(), &code);
+
+        b.clear();
+        b.push(0);
+        encode(&mut b, Ins::Const32(self.zeros.wrap::<i32>()));
+        b.push(0x0B);
+        put_len(&mut b, self.data.len());
+        b.extend_from_slice(&self.data);
+        section(&mut out, 11, 1, &b);
+
+        if names {
+            b.clear();
+            for &k in &kept, n in self.imports.len().. {
+                let (of, _) = self.makers[k];
+                put_len(&mut b, n);
+                match of {
+                    Maker::Of(u, f) => put_name(
+                        &mut b,
+                        self.units[u].texts.at(self.units[u].funs.at(f).label),
+                    ),
+                    Face(c, _) => {
+                        let name = b"address of ".to_buf();
+                        if let Some(k) = usize::from(c.number).checked_sub(self.imports.len()) {
+                            if let (Maker::Of(u, f), _) = self.makers[k] {
+                                name.extend_from_slice(
+                                    self.units[u].texts.at(self.units[u].funs.at(f).label),
+                                )
+                            }
+                        };
+                        put_name(&mut b, &name)
+                    },
+                    Main => put_name(&mut b, b"main"),
+                }
+            };
+            let rows: Buf<u8> = Buf::new();
+            put_name(&mut rows, b"name");
+            rows.push(1);
+            let head: Buf<u8> = Buf::new();
+            put_len(&mut head, kept.len());
+            put_len(&mut rows, head.len() + b.len());
+            rows.extend_from_slice(&head);
+            rows.extend_from_slice(&b);
+            out.push(0);
+            put_name(&mut out, &rows)
+        };
+        out
+    }
+
+    // The type of the host's function `n`.
+    fn type_of(&self, n: u32) -> u32 with Alloc, Panic {
+        let c = self.callees[usize::from(n)];
+        let first = usize::from(c.first);
+        let answers: Buf<Ty> = Buf::new();
+        if let Some(r) = c.ret { flat(&mut answers, r) };
+        let b = signature(&self.taken[first..first + usize::from(c.count)], &answers);
+        self.types.id_of(&b).expect("a callee's type").0
+    }
+}

@@ -1,0 +1,264 @@
+// The runtime of a program that is a WebAssembly module: every part of `rt`, over a kernel that is
+// this file. What Linux does for a call, a few functions of the host do here (`host_…`), or nobody:
+// there is one thread, no socket and no signal, so what needs one says ENOSYS.
+//
+// The host runs `weir_rt_wasm_start`. It answers nothing: the program's end is `host_exit`, which does
+// not come back.
+use rt::alone::{};
+use rt::arena::{};
+use rt::files::{};
+use rt::halt::{halt_now};
+use rt::heap::{};
+use rt::lock::{};
+use rt::math::{};
+use rt::mem::{};
+use rt::pages::{};
+use rt::reactor::{};
+use rt::report::{};
+use rt::sched::{};
+use rt::sim::{};
+use rt::sys::{At};
+use rt::trace::{};
+use rt::unix::{Files, Process};
+use wasm::disk;
+use wasm::memory;
+use wasm::numbers::{};
+
+// How many of the `n` bytes at `at` the host took for a descriptor, or an errno below 0.
+extern "C" fn host_write(fd: i32, at: u32, n: u32) -> i32 link "host_write" {
+    fd ^ (at ^ n).wrap()
+}
+
+extern "C" fn host_read(at: u32, n: u32) -> i32 link "host_read" {
+    (at ^ n).wrap()
+}
+
+// Nanoseconds: since 1970 for 0, else of a clock that never goes back.
+extern "C" fn host_clock(which: i32) -> i64 link "host_clock" {
+    i64::from(which)
+}
+
+extern "C" fn host_sleep(ns: i64) link "host_sleep" {
+    let _ = ns;
+}
+
+extern "C" fn host_random(at: u32, n: u32) link "host_random" {
+    let _ = at ^ n;
+}
+
+extern "C" fn host_exit(status: i32) link "host_exit" {
+    let _ = status;
+}
+
+const ENOSYS: i64 = 0 - 38;
+
+const EAGAIN: i64 = 0 - 11;
+
+const ETIMEDOUT: i64 = 0 - 110;
+
+// The working directory, as the calls that name none have it.
+const HERE: i64 = 0 - 100;
+
+const SECOND: i64 = 1_000_000_000;
+
+fn signed(a: usize) -> i64 {
+    i64::from(a.wrap::<i32>())
+}
+
+const EIO: i64 = 0 - 5;
+
+// A fault of the files' own ends the call, not the program.
+handler Fails for Panic -> i64 {
+    fn panic(_m) {
+        EIO
+    }
+}
+
+export "C" fn rt_syscall(
+    n: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+) -> i64 with Alloc {
+    with Fails;
+    called(n, a, b, c, d, e, f)
+}
+
+fn called(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64 with
+    Alloc,
+    Panic,
+{
+    let fd = signed(a);
+    match n {
+        0 if fd == 0 => i64::from(host_read(b.wrap(), c.wrap())),
+        0 => disk::read(fd, b, c, None),
+        1 if fd is 1 | 2 => i64::from(host_write(fd.wrap(), b.wrap(), c.wrap())),
+        1 => disk::write(fd, b, c, None),
+        2 => disk::open(HERE, a, b, false),
+        3 => disk::close(fd),
+        8 => disk::seek(fd, b.wrap(), c),
+        9 => mapped(b, signed(e), f),
+        11 => {
+            memory::unmap(a, b);
+            0
+        },
+        17 => disk::read(fd, b, c, Some(d)),
+        18 => disk::write(fd, b, c, Some(d)),
+        // Whether it is a terminal, which the host's is not.
+        16 => 0 - 25,
+        25 => {
+            memory::remap(a, b, e);
+            e.wrap()
+        },
+        39 | 186 | 218 => 1,
+        72 => 0,
+        82 => disk::rename(HERE, a, HERE, b),
+        83 => disk::make_directory(HERE, a),
+        84 => disk::remove(HERE, a, disk::REMOVE_DIRECTORY),
+        87 => disk::remove(HERE, a, 0),
+        89 => disk::read_link(a, b, c),
+        97 => {
+            let to: At<u64> = At(b);
+            *to.get() = u64::MAX;
+            *to.nth(1).get() = u64::MAX;
+            0
+        },
+        // Protection, signals, a yield, a sync and where each thread's storage is.
+        10 | 13 | 14 | 24 | 75 | 131 | 158 => 0,
+        202 => waited(b & 127, c, d),
+        217 => disk::list(fd, b, c),
+        228 => {
+            let t = host_clock(signed(a).wrap());
+            let to: At<i64> = At(b);
+            *to.get() = t / SECOND;
+            *to.nth(1).get() = t % SECOND;
+            0
+        },
+        231 => {
+            host_exit(fd.wrap());
+            0
+        },
+        234 => {
+            host_exit((128 +% c).wrap());
+            0
+        },
+        257 => disk::open(fd, b, c, false),
+        258 => disk::make_directory(fd, b),
+        263 => disk::remove(fd, b, c),
+        264 => disk::rename(fd, b, signed(c), d),
+        // No file is a link.
+        267 => disk::EINVAL,
+        290 => 1 << 20,
+        318 => {
+            host_random(a.wrap(), b.wrap());
+            b.wrap()
+        },
+        332 => disk::stat(fd, b, c, e),
+        437 => {
+            // How it is opened, the mode of one made, and how far the path may lead.
+            let how: At<usize> = At(c);
+            disk::open(fd, b, *how.get(), *how.nth(2).get() & 0x18 != 0)
+        },
+        _ => ENOSYS,
+    }
+}
+
+// Memory of zeros, or of a file's bytes from `from` on.
+fn mapped(n: usize, fd: i64, from: usize) -> i64 with Alloc, Panic {
+    let at = memory::map(n);
+    if at == 0 { return 0 - 12 };
+    if 0 <= fd {
+        disk::read(fd, at, n, Some(from));
+    };
+    at.wrap()
+}
+
+// A wait for a wake that nobody is left to give: until its time, or for good.
+fn waited(op: usize, was: usize, until: usize) -> i64 {
+    // Wakes one.
+    if op is 1 | 10 { return 0 };
+    if until == 0 {
+        // The word's change, which only another thread makes.
+        let _ = was;
+        host_exit(134);
+        return 0
+    };
+    let t: At<i64> = At(until);
+    let end = *t.get() *% SECOND +% *t.nth(1).get();
+    let left = if op == 0 { end } else { end -% host_clock(1) };
+    if 0 < left { host_sleep(left) };
+    ETIMEDOUT
+}
+
+export "C" fn rt_clone(
+    _flags: usize,
+    _stack: usize,
+    _tls: usize,
+    _number: usize,
+    _run: usize,
+    _with: usize,
+) -> i64 {
+    EAGAIN
+}
+
+export "C" fn rt_restorer() {}
+
+// A processor with every feature (rt/start.weir): the module has one form of each function, whatever
+// it was to be compiled for, and vectors past 16 bytes are several.
+export "C" fn rt_cpuid(leaf: u32, _part: u32, to: usize) {
+    let r: At<[u32; 4]> = At(to);
+    *r.get() = match leaf {
+        0 => [7, 0, 0, 0],
+        0x8000_0000 => [0x8000_0001, 0, 0, 0],
+        _ => [u32::MAX; 4],
+    }
+}
+
+export "C" fn rt_xgetbv() -> u64 {
+    u64::MAX
+}
+
+export "C" fn rt_pause() {}
+
+// ── The start ──
+
+extern "C" fn start(stack: usize) link "weir_rt_start" {
+    let _ = stack;
+}
+
+// Lays out what the kernel puts on a program's first stack: how many arguments, their addresses, a
+// 0, the variables', a 0, and no word more about the machine.
+export "C" fn weir_rt_wasm_start() {
+    let (given, set) = (disk::taken(0, 0, 0), disk::taken(1, 0, 0));
+    // Each has a byte at least, so no more addresses than bytes.
+    let text = memory::map(given +% set +% 1);
+    disk::taken(0, text, given);
+    disk::taken(1, text +% given, set);
+    let stack: At<usize> = At(memory::map((given +% set +% 8) *% 8));
+    let to = stack.nth(1);
+    let count = 0usize;
+    for (from, n, own) in [(text, given, true), (text +% given, set, false)] {
+        let starts = true;
+        for i in 0..n {
+            let c: At<u8> = At(from +% i);
+            if starts {
+                *to.get() = c.0;
+                to = to.nth(1);
+                if own { count +%= 1 }
+            };
+            starts = *c.get() == 0
+        };
+        to = to.nth(1)
+    };
+    // With no argument the variables start where those would.
+    *stack.get() = count;
+    start(stack.0)
+}
+
+// What the host calls when its own stack ran out under the program.
+export "C" fn weir_rt_wasm_overflow() with Files, Process {
+    halt_now(b"stack overflow")
+}

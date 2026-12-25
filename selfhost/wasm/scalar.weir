@@ -1,0 +1,517 @@
+// The operations on scalars. Each puts its result on the stack, from operands that may as well be the
+// lanes of a vector.
+//
+// The machine has no flags, so a sum that may not fit is told by its sign or its size, and a product
+// by a constant that bounds the other factor, or by one of twice the width. What it has nothing for
+// is a function of `wasm::rt`, named for what it does.
+use std::cmp::{Eq};
+use native::mir::{Bin, Cast, Rep, Test, Trap, Un, Val};
+use wasm::hold::{Cx, Link, Opd, bits, const32, constant, cut, get, int, is_wide, ones, sign};
+use wasm::ins::{Body, DEMOTE, EXTEND_S, EXTEND_U, F32_OF_BITS, F64_OF_BITS, BITS_OF_F32};
+use wasm::ins::{BITS_OF_F64, Ins, IntOp, PROMOTE, RealOp, Ty, WRAP, from_int, to_int};
+use wasm::plan::{part};
+
+fn op(o: IntOp, r: Rep) with Body {
+    ins(Ins::Int(o, is_wide(r)))
+}
+
+fn real(o: RealOp, r: Rep) with Body {
+    ins(Ins::Real(o, r is Rep::F64))
+}
+
+// Calls the runtime's function of this name, which is of numbers alone, and leaves its value alone.
+fn answer(name: Str, t: Ty) with Body, Link {
+    let f = outside("weir_rt_wasm_", name);
+    ins(Ins::Call(f.number));
+    if !f.unwinds { return };
+    let v = spare(t);
+    ins(Set(v));
+    ins(Ins::Drop);
+    get(v)
+}
+
+// `n` as a constant of `r` where `o` is one.
+fn known(o: Opd, r: Rep) -> Option<u64> {
+    if let V(Val::Bits(n)) = o { Some(n & ones(bits(r))) } else { None }
+}
+
+pub fn binary(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+    match r {
+        Rep::F32 | Rep::F64 => return reals(cx, o, r, a, b),
+        _ => (),
+    };
+    let plain = match o {
+        Bin::Add | FitAddS | FitAddU => Some(IntOp::Add),
+        Bin::Sub | FitSubS | FitSubU => Some(IntOp::Sub),
+        Bin::Mul | FitMulS | FitMulU => Some(IntOp::Mul),
+        Bin::And => Some(IntOp::And),
+        Bin::Or => Some(IntOp::Or),
+        Bin::Xor => Some(IntOp::Xor),
+        Bin::DivU => Some(IntOp::DivU),
+        Bin::RemU => Some(IntOp::RemU),
+        Bin::Shl => Some(IntOp::Shl),
+        Bin::ShrU => Some(IntOp::ShrU),
+        _ => None,
+    };
+    if let Some(p) = plain {
+        cx.put(a, r);
+        cx.put(b, r);
+        op(p, r);
+        if !(o is Bin::And | Bin::Or | Bin::Xor | Bin::DivU | Bin::RemU | Bin::ShrU) { cut(r) };
+        return
+    };
+    match o {
+        Bin::DivS | Bin::RemS => {
+            cx.put_signed(a, r);
+            cx.put_signed(b, r);
+            op(if o is Bin::DivS { IntOp::DivS } else { IntOp::RemS }, r);
+            cut(r)
+        },
+        Bin::ShrS => {
+            cx.put_signed(a, r);
+            cx.put(b, r);
+            op(IntOp::ShrS, r);
+            cut(r)
+        },
+        RotateLeft | RotateRight => {
+            let left = o is RotateLeft;
+            if bits(r) >= 32 {
+                cx.put(a, r);
+                cx.put(b, r);
+                return op(if left { IntOp::Rotl } else { IntOp::Rotr }, r)
+            };
+            // Both shifts are of what lies twice in 4 bytes.
+            let w = bits(r);
+            cx.put(a, r);
+            const32((ones(32) / ones(w)).wrap::<u32>());
+            int(IntOp::Mul);
+            cx.put(b, r);
+            int(if left { IntOp::Rotl } else { IntOp::Rotr });
+            cut(r)
+        },
+        SatAddS | SatSubS | SatAddU | SatSubU => saturating(cx, o, r, a, b),
+        MulHighS | MulHighU => {
+            let signed = o is MulHighS;
+            if is_wide(r) {
+                cx.put(a, r);
+                cx.put(b, r);
+                return answer(if signed { "high_signed" } else { "high" }, Ty::I64)
+            };
+            twice(cx, IntOp::Mul, r, signed, a, b);
+            ins(Ins::Const64(i64::from(bits(r))));
+            ins(Ins::Int(IntOp::ShrU, true));
+            ins(Convert(WRAP));
+            cut(r)
+        },
+        CarrylessMul => {
+            for x in [a, b] {
+                cx.put(x, r);
+                if !is_wide(r) { ins(Convert(EXTEND_U)) }
+            };
+            answer("carryless", Ty::I64);
+            if !is_wide(r) {
+                ins(Convert(WRAP));
+                cut(r)
+            }
+        },
+        _ => ins(Ins::Unreachable),
+    }
+}
+
+// `a o b`, of a width below 8 bytes, in 8.
+fn twice(cx: Cx, o: IntOp, r: Rep, signed: Bool, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+    for x in [a, b] {
+        if signed { cx.put_signed(x, r) } else { cx.put(x, r) };
+        ins(Convert(if signed { EXTEND_S } else { EXTEND_U }))
+    };
+    ins(Ins::Int(o, true))
+}
+
+fn saturating(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+    let add = o is SatAddS | SatAddU;
+    let signed = o is SatAddS | SatSubS;
+    let (x, y) = (cx.again(a, r), cx.again(b, r));
+    if !signed {
+        // Zero, or all ones, where it would wrap.
+        if add { constant(u64::MAX, r) } else { constant(0, r) };
+        cx.put(x, r);
+        cx.put(y, r);
+        op(if add { IntOp::Add } else { IntOp::Sub }, r);
+        cut(r);
+        let s = spare(part(r, 0));
+        ins(Tee(s));
+        if add {
+            get(s);
+            cx.put(x, r);
+            op(IntOp::LtU, r)
+        } else {
+            cx.put(x, r);
+            cx.put(y, r);
+            op(IntOp::LtU, r)
+        };
+        return ins(Ins::Select)
+    };
+    // The end on the side `a` is of.
+    cx.put_signed(x, r);
+    let last = if is_wide(r) { 63u64 } else { 31 };
+    constant(last, if is_wide(r) { r } else { Rep::I32 });
+    op(IntOp::ShrS, r);
+    let most = ones(bits(r) -% 1);
+    constant(most, if is_wide(r) { r } else { Rep::I32 });
+    op(IntOp::Xor, r);
+    cut(r);
+    let s = spare(part(r, 0));
+    cx.put(x, r);
+    cx.put(y, r);
+    op(if add { IntOp::Add } else { IntOp::Sub }, r);
+    cut(r);
+    ins(Tee(s));
+    wrapped(cx, add, r, x, y, s);
+    ins(Ins::Select)
+}
+
+// Whether the sum or difference `s` of `a` and `b`, signed, wrapped: its sign is not theirs.
+fn wrapped(cx: Cx, add: Bool, r: Rep, a: Opd, b: Opd, s: u32) with Alloc, Body, Link, Panic {
+    if let Some(n) = known(b, r) {
+        // Past a constant, it is on the wrong side of `a`.
+        let below = n >> u64::from(bits(r) -% 1) & 1 == 1;
+        get(s);
+        sign(r);
+        cx.put_signed(a, r);
+        return op(if below != add { IntOp::LtS } else { IntOp::GtS }, r)
+    };
+    cx.put(a, r);
+    if add { get(s) } else { cx.put(b, r) };
+    op(IntOp::Xor, r);
+    if add { cx.put(b, r) } else { cx.put(a, r) };
+    get(s);
+    op(IntOp::Xor, r);
+    op(IntOp::And, r);
+    if is_wide(r) {
+        ins(Ins::Const64(0));
+        return op(IntOp::LtS, r)
+    };
+    sign(r);
+    const32(0);
+    int(IntOp::LtS)
+}
+
+// Puts whether `a o b` did not fit on the stack, and what is left of it in `to`.
+pub fn trap(cx: Cx, o: Trap, r: Rep, a: Opd, b: Opd, to: u32) with Alloc, Body, Link, Panic {
+    let (a, b) = (cx.again(a, r), cx.again(b, r));
+    let plain = match o {
+        AddS | AddU => IntOp::Add,
+        SubS | SubU => IntOp::Sub,
+        MulS | MulU => IntOp::Mul,
+    };
+    let signed = o is AddS | SubS | MulS;
+    if plain == IntOp::Mul && !is_wide(r) {
+        // Of twice the width it fits.
+        twice(cx, plain, r, signed, a, b);
+        let s = spare(Ty::I64);
+        ins(Tee(s));
+        ins(Convert(WRAP));
+        cut(r);
+        ins(Tee(to));
+        if signed { sign(r) };
+        ins(Convert(if signed { EXTEND_S } else { EXTEND_U }));
+        get(s);
+        return ins(Ins::Int(IntOp::Ne, true))
+    };
+    cx.put(a, r);
+    cx.put(b, r);
+    op(plain, r);
+    cut(r);
+    ins(Set(to));
+    match o {
+        AddU => {
+            get(to);
+            cx.put(a, r);
+            op(IntOp::LtU, r)
+        },
+        SubU => {
+            cx.put(a, r);
+            cx.put(b, r);
+            op(IntOp::LtU, r)
+        },
+        AddS | SubS => wrapped(cx, o is AddS, r, a, b, to),
+        MulU => match known(b, r) {
+            Some(0) => const32(0),
+            Some(n) => {
+                cx.put(a, r);
+                constant(u64::MAX / n, r);
+                op(IntOp::GtU, r)
+            },
+            None => {
+                cx.put(a, r);
+                cx.put(b, r);
+                answer("product_past", Ty::I32)
+            },
+        },
+        MulS => match known(b, r) {
+            Some(n) if 0 < n < 1 << 63 => {
+                // `a` is from the least over it up to the most over it.
+                let n = n.wrap::<i64>();
+                let (least, most) = (i64::MIN / n, i64::MAX / n);
+                cx.put(a, r);
+                ins(Ins::Const64(least));
+                op(IntOp::Sub, r);
+                ins(Ins::Const64(most -% least));
+                op(IntOp::GtU, r)
+            },
+            _ => {
+                cx.put(a, r);
+                cx.put(b, r);
+                answer("signed_product_past", Ty::I32)
+            },
+        },
+    }
+}
+
+fn reals(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+    let plain = match o {
+        FAdd => RealOp::Add,
+        FSub => RealOp::Sub,
+        FMul => RealOp::Mul,
+        FDiv => RealOp::Div,
+        FRem => {
+            cx.put(a, r);
+            cx.put(b, r);
+            return answer(if r is Rep::F64 { "remainder" } else { "remainder_single" }, part(r, 0))
+        },
+        _ => {
+            // The machine's is a NaN where either is.
+            let (x, y) = (cx.again(a, r), cx.again(b, r));
+            cx.put(y, r);
+            cx.put(x, r);
+            cx.put(x, r);
+            cx.put(y, r);
+            real(if o is FMin { RealOp::Min } else { RealOp::Max }, r);
+            for z in [y, x] {
+                cx.put(z, r);
+                cx.put(z, r);
+                real(RealOp::Ne, r);
+                ins(Ins::Select)
+            };
+            return
+        },
+    };
+    cx.put(a, r);
+    cx.put(b, r);
+    real(plain, r)
+}
+
+pub fn unary(cx: Cx, o: Un, r: Rep, a: Opd) with Alloc, Body, Link, Panic {
+    let w = bits(r);
+    match o {
+        Un::Not => {
+            cx.put(a, r);
+            if r is Rep::I1 { return int(IntOp::Eqz) };
+            constant(u64::MAX, r);
+            op(IntOp::Xor, r)
+        },
+        CountOnes => {
+            cx.put(a, r);
+            op(IntOp::Popcnt, r)
+        },
+        LeadingZeros => {
+            cx.put(a, r);
+            op(IntOp::Clz, r);
+            if w < 32 {
+                const32(32 -% w);
+                int(IntOp::Sub)
+            }
+        },
+        TrailingZeros => {
+            cx.put(a, r);
+            if w < 32 {
+                const32(1 << w);
+                int(IntOp::Or)
+            };
+            op(IntOp::Ctz, r)
+        },
+        SwapBytes => match r {
+            Rep::I16 => {
+                // Of what lies twice in 4 bytes, the middle ones.
+                cx.put(a, r);
+                const32(0x1_0001);
+                int(IntOp::Mul);
+                const32(8);
+                int(IntOp::ShrU);
+                cut(r)
+            },
+            Rep::I32 | Rep::I64 => {
+                let x = cx.again(a, r);
+                let steps: &[(u64, u64)] = if is_wide(r) {
+                    &[(8, 0x00FF_00FF_00FF_00FF), (16, 0x0000_FFFF_0000_FFFF)]
+                } else {
+                    &[(8, 0x00FF_00FF)]
+                };
+                // Neighbours of each size change places; the two halves by a rotation.
+                for &(by, low) in steps {
+                    cx.put(x, r);
+                    constant(low, r);
+                    op(IntOp::And, r);
+                    constant(by, r);
+                    op(IntOp::Shl, r);
+                    cx.put(x, r);
+                    constant(by, r);
+                    op(IntOp::ShrU, r);
+                    constant(low, r);
+                    op(IntOp::And, r);
+                    op(IntOp::Or, r);
+                    let t = spare(part(r, 0));
+                    ins(Set(t));
+                    x = L(t)
+                };
+                cx.put(x, r);
+                constant(u64::from(w / 2), r);
+                op(IntOp::Rotl, r)
+            },
+            _ => cx.put(a, r),
+        },
+        FNeg | FAbs | FSqrt | FFloor | FCeil | Un::FTrunc => {
+            cx.put(a, r);
+            real(
+                match o {
+                    FNeg => RealOp::Neg,
+                    FAbs => RealOp::Abs,
+                    FSqrt => RealOp::Sqrt,
+                    FFloor => RealOp::Floor,
+                    FCeil => RealOp::Ceil,
+                    _ => RealOp::Trunc,
+                },
+                r,
+            )
+        },
+        // The float below a half, with its sign, takes no whole number to the next.
+        FRound => {
+            let x = cx.again(a, r);
+            cx.put(x, r);
+            constant(if r is Rep::F64 { 0x3FDF_FFFF_FFFF_FFFF } else { 0x3EFF_FFFF }, r);
+            cx.put(x, r);
+            real(RealOp::Copysign, r);
+            real(RealOp::Add, r);
+            real(RealOp::Trunc, r)
+        },
+        _ => ins(Ins::Unreachable),
+    }
+}
+
+pub fn test(cx: Cx, o: Test, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+    let float = match o {
+        FEq => Some(RealOp::Eq),
+        FNe => Some(RealOp::Ne),
+        FLt => Some(RealOp::Lt),
+        FLe => Some(RealOp::Le),
+        _ => None,
+    };
+    if let Some(f) = float {
+        cx.put(a, r);
+        cx.put(b, r);
+        return real(f, r)
+    };
+    if o is Test::LtS | Test::LeS {
+        cx.put_signed(a, r);
+        cx.put_signed(b, r);
+        return op(if o is Test::LtS { IntOp::LtS } else { IntOp::LeS }, r)
+    };
+    let zero = b is V(Val::Null) || known(b, r) == Some(0);
+    cx.put(a, r);
+    if zero && o is Test::Eq { return op(IntOp::Eqz, r) };
+    cx.put(b, r);
+    op(
+        match o {
+            Test::Eq => IntOp::Eq,
+            Test::Ne => IntOp::Ne,
+            Test::LtU => IntOp::LtU,
+            _ => IntOp::LeU,
+        },
+        r,
+    )
+}
+
+fn is_real(r: Rep) -> Bool {
+    r is Rep::F32 | Rep::F64
+}
+
+pub fn convert(cx: Cx, o: Cast, from: Rep, to: Rep, a: Opd) with Alloc, Body, Link, Panic {
+    match o {
+        Cast::Trunc => {
+            cx.put(a, from);
+            if is_wide(from) && !is_wide(to) { ins(Convert(WRAP)) };
+            cut(to)
+        },
+        ExtS => {
+            cx.put_signed(a, from);
+            if is_wide(to) && !is_wide(from) { ins(Convert(EXTEND_S)) } else { cut(to) }
+        },
+        ExtU => {
+            cx.put(a, from);
+            if is_wide(to) && !is_wide(from) { ins(Convert(EXTEND_U)) }
+        },
+        FToS | FToU => {
+            let signed = o is FToS;
+            let w = bits(to);
+            cx.put(a, from);
+            ins(Saturate(to_int(from is Rep::F64, is_wide(to), signed)));
+            if 32 <= w { return };
+            // The ends of the narrow one.
+            let ends = if signed {
+                [(ones(w -% 1), IntOp::LtS), (!ones(w -% 1), IntOp::GtS)]
+            } else {
+                [(ones(w), IntOp::LtU), (0, IntOp::GeU)]
+            };
+            for (end, inside) in ends {
+                if end == 0 { continue };
+                let t = spare(Ty::I32);
+                ins(Tee(t));
+                const32(end.wrap::<u32>());
+                get(t);
+                const32(end.wrap::<u32>());
+                int(inside);
+                ins(Ins::Select)
+            };
+            cut(to)
+        },
+        SToF | UToF => {
+            let signed = o is SToF;
+            if signed { cx.put_signed(a, from) } else { cx.put(a, from) };
+            ins(Convert(from_int(to is Rep::F64, is_wide(from), signed)))
+        },
+        Cast::FTrunc | FExt => {
+            cx.put(a, from);
+            match (from, to) {
+                (Rep::F64, Rep::F32) => ins(Convert(DEMOTE)),
+                (Rep::F32, Rep::F64) => ins(Convert(PROMOTE)),
+                _ => (),
+            }
+        },
+        PtrToInt => {
+            cx.put(a, from);
+            if is_wide(to) { ins(Convert(EXTEND_U)) } else { cut(to) }
+        },
+        IntToPtr => {
+            cx.put(a, from);
+            if is_wide(from) { ins(Convert(WRAP)) }
+        },
+        Cast::Same => {
+            cx.put(a, from);
+            match (from, to) {
+                (Rep::F32, _) if !is_real(to) => ins(Convert(BITS_OF_F32)),
+                (Rep::F64, _) if !is_real(to) => ins(Convert(BITS_OF_F64)),
+                (_, Rep::F32) if !is_real(from) => ins(Convert(F32_OF_BITS)),
+                (_, Rep::F64) if !is_real(from) => ins(Convert(F64_OF_BITS)),
+                (Rep::I64, Rep::Ptr) => ins(Convert(WRAP)),
+                (Rep::Ptr, Rep::I64) => ins(Convert(EXTEND_U)),
+                _ => (),
+            }
+        },
+    }
+}
+
+// `a * b + c`, rounded once.
+pub fn mul_add(cx: Cx, r: Rep, a: Opd, b: Opd, c: Opd) with Alloc, Body, Link, Panic {
+    for x in [a, b, c] { cx.put(x, r) };
+    answer(if r is Rep::F64 { "fused" } else { "fused_single" }, part(r, 0))
+}

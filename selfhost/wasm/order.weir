@@ -1,0 +1,219 @@
+// The blocks of each function in an order WebAssembly can nest: every block after those that lead to
+// it but where a loop goes back, and the blocks of a loop with nothing between them.
+//
+// `Mir` promises the first alone. A block that leaves a loop may stand among the loop's, where a
+// jump to it from before the loop would go into the loop's middle, which no structure says.
+use std::buf::{Buf};
+use std::id::{IdMap};
+use native::mir::{Inst, Label, Mir, Run, ends};
+use machine::live::{each_target, is_note};
+
+// No place.
+const NONE: usize = 0xFFFF_FFFF;
+
+struct Order {
+    // Each block's first instruction and the one past its last, the entry's first, and where its
+    // successors end among `next`.
+    blocks: Buf<(usize, usize)>,
+    block_of: IdMap<Label, usize>,
+    next: Buf<usize>,
+    goes: Buf<usize>,
+    // The blocks from the entry on, each after those that lead to it, and each block's place there.
+    line: Buf<usize>,
+    place: Buf<usize>,
+    path: Buf<(usize, usize)>,
+    // By a place: those of the blocks that lead there, as rows that end where `leads` says.
+    from: Buf<usize>,
+    leads: Buf<usize>,
+    // By a place: the innermost loop it is in, by the place of the loop's first block, and by such a
+    // one the loop around it.
+    inner: Buf<usize>,
+    outer: Buf<usize>,
+    left: Buf<usize>,
+    // What lies in each loop, and past the loops' the function: blocks by their places, and past
+    // those loops, each list by its first and last and each item's next.
+    first: Buf<usize>,
+    last: Buf<usize>,
+    after: Buf<usize>,
+}
+
+// Puts the blocks of every function of `m` in order; those nothing leads to go.
+pub fn ordered(m: &mut Mir) with Alloc, Panic {
+    let o = Order {
+        blocks: Buf::new(),
+        block_of: IdMap::new(),
+        next: Buf::new(),
+        goes: Buf::new(),
+        line: Buf::new(),
+        place: Buf::new(),
+        path: Buf::new(),
+        from: Buf::new(),
+        leads: Buf::new(),
+        inner: Buf::new(),
+        outer: Buf::new(),
+        left: Buf::new(),
+        first: Buf::new(),
+        last: Buf::new(),
+        after: Buf::new(),
+    };
+    let code: Buf<Inst> = Buf::with_capacity(m.code.len());
+    for f in m.funs.ids() {
+        let run = m.funs.at(f).code;
+        let at = code.len();
+        if run.len != 0 {
+            o.find(m, run);
+            o.visit();
+            o.nest();
+            o.write(m, run, &mut code)
+        };
+        m.funs.at_mut(f).code = Run { at, len: code.len() - at }
+    }
+    m.code = code
+}
+
+impl Order {
+    fn find(&mut self, m: &Mir, run: Run) with Alloc, Panic {
+        self.blocks.clear();
+        self.block_of.clear();
+        self.next.clear();
+        self.goes.clear();
+        let code = run.of(&m.code);
+        let start = 0usize;
+        for &i in code, at in 0.. {
+            if let Inst::Label(l) = i {
+                self.block_of.insert(l, self.blocks.len());
+            };
+            if ends(&i) {
+                self.blocks.push((start, at + 1));
+                start = at + 1
+            }
+        }
+        for b in 0..self.blocks.len() {
+            let (_, end) = self.blocks[b];
+            let i = code[end - 1];
+            match i {
+                Branch(_, x, y) => {
+                    self.goes_to(y);
+                    self.goes_to(x)
+                },
+                // Of an `Unwinds` the way that is not rare is the last, and follows.
+                _ => each_target(m, i, |l| self.goes_to(l)),
+            };
+            self.goes.push(self.next.len())
+        }
+    }
+
+    fn goes_to(&mut self, l: Label) with Alloc, Panic {
+        self.next.push(*self.block_of.get(l).expect("a label's block"))
+    }
+
+    fn successors(&self, b: usize) -> (usize, usize) with Panic {
+        (if b == 0 { 0 } else { self.goes[b - 1] }, self.goes[b])
+    }
+
+    // Lists the blocks that can be reached, a depth-first walk's from its end.
+    fn visit(&mut self) with Alloc, Panic {
+        self.line.clear();
+        self.place.clear();
+        self.place.resize(self.blocks.len(), NONE);
+        self.path.clear();
+        self.place[0] = 0;
+        self.path.push((0, 0));
+        while let Some((b, k)) = self.path.pop() {
+            let (from, to) = self.successors(b);
+            if from + k == to {
+                self.line.push(b);
+                continue
+            };
+            self.path.push((b, k + 1));
+            let t = self.next[from + k];
+            if self.place[t] == NONE {
+                self.place[t] = 0;
+                self.path.push((t, 0))
+            }
+        };
+        self.line.reverse();
+        for &b in &self.line, p in 0.. { self.place[b] = p }
+    }
+
+    // Finds each block's loops. One is all that leads to a jump back without a way through what is
+    // before the block it goes to.
+    fn nest(&mut self) with Alloc, Panic {
+        let n = self.line.len();
+        self.from.clear();
+        self.leads.clear();
+        self.leads.resize(n + 2, 0);
+        let edges = 0usize;
+        for &b in &self.line {
+            let (from, to) = self.successors(b);
+            edges += to - from;
+            for k in from..to { self.leads[self.place[self.next[k]] + 2] += 1 }
+        }
+        for k in 2..n + 2 { self.leads[k] += self.leads[k - 1] };
+        self.from.resize(edges, 0);
+        for &b in &self.line, p in 0.. {
+            let (from, to) = self.successors(b);
+            for k in from..to {
+                let t = self.place[self.next[k]];
+                self.from[self.leads[t + 1]] = p;
+                self.leads[t + 1] += 1
+            }
+        }
+        self.inner.clear();
+        self.inner.resize(n, NONE);
+        self.outer.clear();
+        self.outer.resize(n, NONE);
+        for head in 0..n {
+            self.left.clear();
+            for k in self.leads[head]..self.leads[head + 1] {
+                if head <= self.from[k] { self.left.push(self.from[k]) }
+            }
+            if self.left.is_empty() { continue };
+            self.outer[head] = self.inner[head];
+            self.inner[head] = head;
+            while let Some(p) = self.left.pop() {
+                if p <= head || self.inner[p] == head { continue };
+                self.inner[p] = head;
+                for k in self.leads[p]..self.leads[p + 1] {
+                    if head < self.from[k] { self.left.push(self.from[k]) }
+                }
+            }
+        }
+    }
+
+    // Appends `x` to the list `l`.
+    fn list(&mut self, l: usize, x: usize) with Panic {
+        if self.first[l] == NONE { self.first[l] = x } else { self.after[self.last[l]] = x };
+        self.last[l] = x
+    }
+
+    fn write(&mut self, m: &Mir, run: Run, out: &mut Buf<Inst>) with Alloc, Panic {
+        let n = self.line.len();
+        self.first.clear();
+        self.first.resize(n + 1, NONE);
+        self.last.clear();
+        self.last.resize(n + 1, NONE);
+        self.after.clear();
+        self.after.resize(2 * n, NONE);
+        for p in 0..n {
+            let l = self.inner[p];
+            if l == p {
+                let o = self.outer[p];
+                self.list(if o == NONE { n } else { o }, n + p)
+            };
+            self.list(if l == NONE { n } else { l }, p)
+        }
+        self.left.clear();
+        self.left.push(self.first[n]);
+        while let Some(x) = self.left.pop() {
+            if x == NONE { continue };
+            self.left.push(self.after[x]);
+            if n <= x {
+                self.left.push(self.first[x - n]);
+                continue
+            };
+            let (from, to) = self.blocks[self.line[x]];
+            for &i in &m.code[run.at + from..run.at + to] { if !is_note(i) { out.push(i) } }
+        }
+    }
+}

@@ -10,7 +10,9 @@ const STORE = "weir-playground-files";
 const ENTRY = "main.weir";
 
 // ── Engine ────────────────────────────────────────────────────────────────
-const worker = new Worker("worker.js", { type: "module" });
+// `?engine=weir` answers with the toolchain written in Weir (weir.js).
+const own = new URLSearchParams(location.search).get("engine") === "weir";
+const worker = new Worker(`worker.js${own ? "?engine=weir" : ""}`, { type: "module" });
 const pending = new Map();
 let nextId = 0;
 worker.onmessage = ({ data }) => {

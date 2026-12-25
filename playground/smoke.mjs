@@ -8,19 +8,27 @@
 // CLI call runs beside its wasm call. A trap is a failure naming the command, the file and the
 // panic's message (`TRAP explore examples/hello.weir: unreachable: panicked at …`), and the
 // worker goes on with a fresh instance.
-// Usage: node playground/smoke.mjs   (after `just playground` and `cargo build --release`)
+// Usage: node playground/smoke.mjs [--self] [file.weir…]   (after `just playground` and `cargo build
+// --release`). `--self` judges the toolchain written in Weir (web/play/weir.js, after `just
+// playground-self`) in the engine's place, and counts apart what it says it does not have yet.
+// `WEIR` names the CLI to compare with, `WEIR_SMOKE_JOBS` the number of workers.
 import { closeSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { load } from "./web/play/engine.js";
+import * as rust from "./web/play/engine.js";
+import * as weir from "./web/play/weir.js";
 
 const root = new URL("..", import.meta.url).pathname;
+const given = isMainThread ? process.argv.slice(2) : workerData.given;
+const self = given.includes("--self");
+const ABSENT = /not in this toolchain yet/;
 
 if (isMainThread) {
   // tests/std first: its explorations are the longest, so none of them starts last.
-  const files = [
+  const named = given.filter((a) => a !== "--self");
+  const files = named.length ? named : [
     ...readdirSync(join(root, "tests/std")).filter((f) => f.endsWith(".weir")).map((f) => `tests/std/${f}`),
     ...["examples", "examples/bugs", "playground/landing"].flatMap((d) =>
       readdirSync(join(root, d)).filter((f) => f.endsWith(".weir")).map((f) => `${d}/${f}`)),
@@ -29,14 +37,16 @@ if (isMainThread) {
   ];
   const failures = new Array(files.length);
   let compared = 0;
+  let absent = 0;
   let next = 0;
   const scratch = mkdtempSync(join(tmpdir(), "weir-smoke-"));
-  await Promise.all(Array.from({ length: Math.min(availableParallelism(), files.length) }, (_, k) =>
+  await Promise.all(Array.from({ length: Math.min(+(process.env.WEIR_SMOKE_JOBS ?? availableParallelism()), files.length) }, (_, k) =>
     new Promise((resolve, reject) => {
-      const w = new Worker(new URL(import.meta.url), { workerData: { printed: join(scratch, `${k}`) } });
+      const w = new Worker(new URL(import.meta.url), { workerData: { given, printed: join(scratch, `${k}`) } });
       const give = () => (next < files.length ? w.postMessage({ i: next, path: files[next++] }) : w.terminate().then(resolve));
       w.on("message", (r) => {
         compared += r.compared;
+        absent += r.absent;
         failures[r.i] = r.failures;
         give();
       });
@@ -47,23 +57,26 @@ if (isMainThread) {
   // In file order, whichever worker finished first.
   const fails = failures.flat();
   for (const f of fails) console.log(f);
-  console.log(`${files.length} files, ${compared} comparisons, ${fails.length} mismatches`);
+  console.log(`${files.length} files, ${compared} comparisons, ${fails.length} mismatches${self ? `, ${absent} not in the toolchain yet` : ""}`);
   process.exit(fails.length ? 1 : 0);
 } else {
-  const module = await WebAssembly.compile(readFileSync(join(root, "playground/web/play/weir_playground.wasm")));
-  let evaluate = await load(module);
+  const play = join(root, "playground/web/play");
+  const module = await WebAssembly.compile(readFileSync(join(play, self ? "weir_self.wasm" : "weir_playground.wasm")));
+  const load = self ? () => weir.load({ module, std: readFileSync(join(play, "std.pack")) }) : () => rust.load(module);
+  let evaluate = await load();
   const cli = (args, path) => new Promise((resolve) => {
     // stdout and stderr into one file, in the order the CLI wrote them, as a terminal shows
     // them and the engine's one text holds them; stdin empty, as the engine's simulated world's.
     const fd = openSync(workerData.printed, "w");
     const env = { ...process.env, WEIR_DEVICE: "sim" };
-    spawn(join(root, "target/release/weir"), [...args, path], { cwd: root, env, stdio: ["ignore", fd, fd] })
+    spawn(process.env.WEIR ?? join(root, "target/release/weir"), [...args, path], { cwd: root, env, stdio: ["ignore", fd, fd] })
       .on("close", (exit) => resolve({ exit, text: readFileSync(workerData.printed, "utf8") }));
     closeSync(fd);
   });
   parentPort.on("message", async ({ i, path }) => {
     const failures = [];
     let compared = 0;
+    let absent = 0;
     // A trap is a failure naming the file, the command and the panic (engine.js), and leaves the
     // instance unusable: the next request gets a fresh one, as the page's worker does.
     const ask = async (label, req) => {
@@ -71,7 +84,7 @@ if (isMainThread) {
         return evaluate(req);
       } catch (e) {
         failures.push(`TRAP ${label} ${path}: ${e.message}`);
-        evaluate = await load(module);
+        evaluate = await load();
         return null;
       }
     };
@@ -79,6 +92,10 @@ if (isMainThread) {
       const pending = cli(args, path);
       const got = await ask(label, { ...req, files: { "main.weir": src } });
       const want = await pending;
+      if (self && got && ABSENT.test(got.text)) {
+        absent++;
+        return got;
+      }
       const norm = (s) => s.split(path).join("main.weir").trimEnd();
       compared++;
       if (got && (want.exit !== got.exit || norm(want.text) !== got.text.trimEnd())) {
@@ -115,6 +132,6 @@ if (isMainThread) {
       }
     };
     await check();
-    parentPort.postMessage({ i, compared, failures });
+    parentPort.postMessage({ i, compared, absent, failures });
   });
 }

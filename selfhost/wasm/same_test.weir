@@ -1,0 +1,193 @@
+// The WebAssembly backend against `native::model`: the module of a program, read and run as its
+// bytes are, does what the program says.
+//
+//   weir test --native selfhost/wasm/same_test.weir
+use std::buf::{Buf};
+use std::rand::{Xoshiro, XoshiroRandom, below};
+use std::result::{catch};
+use std::test::{assert, assert_eq};
+use native::drawn::{Kinds, knot, program};
+use many::{Alone};
+use native::mir::{Build, Export, FunId, Inst, Means, Mir, Rep, Val, param};
+use native::model::{World, aligned, run};
+use opt::program::{shortened};
+use wasm::engine::{Engine};
+use wasm::module::{module};
+use wasm::order::{ordered};
+
+// A runtime of no more than a drawn program needs: each of its functions is one of the host's.
+fn runtime() -> Mir with Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    let whole = Some(I64);
+    for (name, host, letters, ret) in [
+        ("weir_rt_wasm_start", "main", "", None),
+        ("weir_rt_wasm_overflow", "", "", None),
+        ("weir_rt_init", "", "il", None),
+        ("weir_rt_out_int", "host_out", "l", None),
+        ("weir_rt_out_uint", "host_out", "l", None),
+        ("weir_rt_wasm_high", "host_high", "ll", whole),
+        ("weir_rt_wasm_high_signed", "host_high_signed", "ll", whole),
+        ("weir_rt_wasm_carryless", "host_carryless", "ll", whole),
+        ("weir_rt_wasm_product_past", "host_product_past", "ll", Some(I32)),
+        ("weir_rt_wasm_signed_product_past", "host_signed_product_past", "ll", Some(I32)),
+        ("weir_rt_wasm_remainder", "host_remainder", "dd", Some(F64)),
+        ("weir_rt_wasm_remainder_single", "host_remainder_single", "ff", Some(F32)),
+        ("weir_rt_wasm_fused", "host_fused", "ddd", Some(F64)),
+        ("weir_rt_wasm_fused_single", "host_fused_single", "fff", Some(F32)),
+    ] {
+        let params: Buf<Rep> = Buf::new();
+        for &c in letters.as_bytes() { params.push(param(c).0) };
+        m.start(name.as_bytes(), &params, ret);
+        {
+            with Build(&mut m);
+            let v = if ret.is_some() { Some(reg()) } else { None };
+            if host == "main" {
+                let f = import(host.as_bytes(), b"ip", Some(I32), Means::Function);
+                imported(f, &[Val::Bits(0), Val::Null], Some(reg()))
+            } else if !host.is_empty() {
+                let args: Buf<Val> = Buf::new();
+                for k in 0..letters.len() { args.push(Val::Param(k.wrap::<u32>())) };
+                let f = import(host.as_bytes(), letters.as_bytes(), ret, Means::Function);
+                imported(f, &args, v)
+            };
+            put(Inst::Return(Val::Null, v.map(|v| Val::Reg(v))))
+        };
+        m.finish();
+        let n = (m.funs.len() - 1).wrap::<u32>();
+        let symbol = m.text(name.as_bytes());
+        m.exports.push(Export { symbol, fun: FunId(n), signed: false })
+    };
+    m.library = true;
+    m
+}
+
+// What the module of `m` told the host, and what the program's globals, of these sizes, hold after.
+fn ran(m: Mir, f: FunId, sizes: &[u64]) -> Result<(Buf<u64>, Buf<u8>), Str> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    ordered(&mut m);
+    let units: Buf<Mir> = Buf::new();
+    units.push(m);
+    units.push(runtime());
+    let bytes = module(&units, f, false);
+    catch(|| {
+        let e = Engine::new(&bytes);
+        e.call(b"weir_rt_wasm_start");
+        let held: Buf<u8> = Buf::new();
+        // They lie past the stack, in their order.
+        let at = 1u64 << 22;
+        for &n in sizes {
+            for k in 0..n { held.push(e.read(at + k, 1).wrap::<u8>()) };
+            at = aligned(at + n, 16)
+        }
+        let Engine { heard, .. } = e;
+        (heard, held)
+    })
+}
+
+// What the module of `m` does otherwise than `w` says.
+fn differs(m: Mir, f: FunId, w: &World) -> Option<Str> with Alloc {alloc: tail}, Panic {
+    let sizes: Buf<u64> = Buf::new();
+    for g in m.globals.iter() { sizes.push(g.room.size) };
+    let (heard, held) = match ran(m, f, &sizes) {
+        Ok(x) => x,
+        Err(why) => return Some(why),
+    };
+    if heard != w.heard { return Some("the host is told otherwise") };
+    let k = 0usize;
+    for &n in &sizes, &at in &w.globals {
+        for j in 0..n {
+            if let Some(b) = w.byte(at + j) {
+                if held[k] != b { return Some("the globals differ") }
+            };
+            k += 1
+        }
+    }
+    None
+}
+
+fn copied(m: &Mir) -> Mir with Alloc, Panic {
+    let o = Mir::new();
+    for t in m.texts.iter() {
+        o.text(t.as_bytes());
+    };
+    for f in m.funs.iter() {
+        o.funs.push(*f);
+    };
+    for g in m.globals.iter() {
+        o.globals.push(*g);
+    };
+    o.code.extend_from_slice(&m.code);
+    o.reps.extend_from_slice(&m.reps);
+    o.slots.extend_from_slice(&m.slots);
+    o.args.extend_from_slice(&m.args);
+    o.cases.extend_from_slice(&m.cases);
+    o.places.extend_from_slice(&m.places);
+    o
+}
+
+// Holds the module of `m` to what `m` does, as it is and made shorter; whether that is anything.
+fn held(m: Mir, f: FunId) -> Bool with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    let w = catch(|| {
+        let w = World::new(&m, true);
+        let floor = w.free;
+        run(&m, &mut w, f, &[], floor);
+        w
+    });
+    let Ok(w) = w else { return false };
+    assert_eq(differs(copied(&m), f, &w), None);
+    {
+        with Alone;
+        shortened(&mut m, Some(f))
+    };
+    assert_eq(differs(m, f, &w), None);
+    true
+}
+
+// How many of `count` programs drawn from `seed` say something.
+fn all(seed: u64, count: usize, kinds: Kinds) -> usize with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    with XoshiroRandom(Xoshiro::seed(seed));
+    let said = 0;
+    for _ in 0..count {
+        let (m, f) = program(kinds);
+        if held(m, f) { said += 1 }
+    }
+    said
+}
+
+#[test]
+fn a_programs_module_does_what_it_says() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    assert(450 < all(1, 500, Kinds {}), "most programs say something")
+}
+
+#[test]
+fn a_long_ones_too() with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    assert(90 < all(2, 100, Kinds { steps: 80 }), "most programs say something")
+}
+
+#[test]
+fn and_that_of_vectors() with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    assert(270 < all(3, 300, Kinds { lanes: true }), "most programs say something")
+}
+
+#[test]
+fn and_that_of_loops_entered_anywhere() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    with XoshiroRandom(Xoshiro::seed(4));
+    for _ in 0..300 {
+        let (m, f) = knot(below(12).wrap::<usize>() + 2, 0);
+        assert(held(m, f), "it ends")
+    }
+}

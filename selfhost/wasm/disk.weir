@@ -1,0 +1,441 @@
+// The files a program has in a WebAssembly module: those its host hands it as it starts, in memory
+// from then on, and those it writes, which the host is told of. A path is of the one directory `/`,
+// which is also where the program runs.
+//
+// What each function does is what Linux's call of its name does, an error its number below 0.
+use std::raw::{ptr_addr, slice_ptr};
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::num::{};
+use rt::sys::{At, bytes, bytes_mut, zero};
+use rt::unix::{place, text_at};
+
+pub const ENOENT: i64 = 0 - 2;
+
+pub const EBADF: i64 = 0 - 9;
+
+pub const EEXIST: i64 = 0 - 17;
+
+pub const EXDEV: i64 = 0 - 18;
+
+pub const ENOTDIR: i64 = 0 - 20;
+
+pub const EISDIR: i64 = 0 - 21;
+
+pub const EINVAL: i64 = 0 - 22;
+
+pub const ENOTEMPTY: i64 = 0 - 39;
+
+struct File {
+    path: Buf<u8>,
+    directory: Bool,
+    // What the host gave stays where it lay until it is written.
+    given: usize,
+    given_len: usize,
+    own: Option<Buf<u8>>,
+    gone: Bool,
+}
+
+impl File {
+    fn text(&self) -> &[u8] {
+        match &self.own {
+            Some(b) => b.as_bytes(),
+            None => bytes(self.given, self.given_len),
+        }
+    }
+}
+
+// An open file: which, where it reads next, whether it is written to at its end, and whether any
+// write changed it.
+struct Open: forget copy {
+    file: usize,
+    at: usize,
+    appends: Bool,
+    wrote: Bool,
+    free: Bool,
+}
+
+struct Disk {
+    // The rest is zeros until then.
+    known: Bool,
+    files: Buf<File>,
+    by_path: HashMap<Buf<u8>, usize>,
+    open: Buf<Open>,
+}
+
+static DISK: Disk;
+
+// The host's bytes of what is asked for, at `at` as far as they fit in `room`; how many there are.
+// 0 are the arguments and 1 the variables, each with a NUL after it; 2 the files, as `load` reads
+// them.
+extern "C" fn host_take(what: u32, at: u32, room: u32) -> u32 link "host_take" {
+    what ^ at ^ room
+}
+
+// Tells the host what a file holds, or, with none, that it is gone.
+extern "C" fn host_keep(path: &[u8], text: &[u8], there: u32) link "host_keep" {
+    let _ = path.len() ^ text.len() ^ there.wrap();
+}
+
+pub fn taken(what: u32, at: usize, room: usize) -> usize {
+    host_take(what, at.wrap(), room.wrap()).wrap()
+}
+
+extern "C" fn malloc(n: usize) -> usize link "malloc" {
+    n -% n
+}
+
+fn disk() -> &mut Disk with Alloc, Panic {
+    let d: At<Disk> = At(ptr_addr(DISK));
+    let d = d.get();
+    if !d.known {
+        d.known = true;
+        d.files = Buf::new();
+        d.by_path = HashMap::new();
+        d.open = Buf::new();
+        d.make(b"".to_buf(), true, b"");
+        d.load()
+    };
+    d
+}
+
+fn word(b: &[u8], at: usize) -> usize {
+    if 4 <= b.len() && at <= b.len() - 4 { usize::from(load_le::<u32>(b, at)) } else { 0 }
+}
+
+impl Disk {
+    fn make(&mut self, path: Buf<u8>, directory: Bool, given: &[u8]) -> usize with Alloc, Panic {
+        // The directories it is in.
+        if let Some(cut) = path.rfind_byte(b'/') {
+            let up = path[..cut].to_buf();
+            if !self.by_path.contains_key(&up) {
+                self.make(up, true, b"");
+            }
+        };
+        let n = self.files.len();
+        self.by_path.insert(path.clone(), n);
+        self.files.push(File {
+            path,
+            directory,
+            given: ptr_addr(slice_ptr(given)),
+            given_len: given.len(),
+            own: None,
+            gone: false,
+        });
+        n
+    }
+
+    // The host's files: of each the lengths of its path and its text, 4 bytes each, then the two.
+    fn load(&mut self) with Alloc, Panic {
+        let n = taken(2, 0, 0);
+        if n == 0 { return };
+        let at = malloc(n);
+        taken(2, at, n);
+        let all = bytes(at, n);
+        let i = 0usize;
+        while i +% 8 <= n {
+            let (p, t) = (word(all, i), word(all, i +% 4));
+            let path = i +% 8;
+            let text = path +% p;
+            i = text +% t;
+            if n < i || text < path || i < text { break };
+            self.make(all[path..text].to_buf(), false, bytes(at +% text, t));
+        }
+    }
+
+    fn find(&self, path: &[u8]) -> Option<usize> {
+        let n = *self.by_path.get_view(path)?;
+        if self.files.as_slice().get(n)?.gone { None } else { Some(n) }
+    }
+}
+
+// The path that `path` is from the directory `dir`, a descriptor or the working one: `.` and `..`
+// gone. Below 0 where `within` and it leaves the directory.
+fn resolved(d: &Disk, dir: i64, path: &[u8], within: Bool) -> Result<Buf<u8>, i64> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<u8> = Buf::new();
+    if path.starts_with(b"/") {
+        if within { return Err(EXDEV) }
+    } else if let Some(o) = opened(d, dir) {
+        out.extend_from_slice(&d.files[o.file].path)
+    };
+    let least = out.len();
+    for part in path.split(b'/') {
+        match part {
+            b"" | b"." => (),
+            b".." => {
+                if within && out.len() == least { return Err(EXDEV) };
+                let cut = out.rfind_byte(b'/') ?? 0;
+                out.truncate(cut)
+            },
+            _ => {
+                if !out.is_empty() { out.push(b'/') };
+                out.extend_from_slice(part)
+            },
+        }
+    };
+    Ok(out)
+}
+
+const FIRST: i64 = 3;
+
+fn opened(d: &Disk, fd: i64) -> Option<Open> {
+    let o = *d.open.as_slice().get(usize::try_from(fd -% FIRST)?)?;
+    if o.free { None } else { Some(o) }
+}
+
+const WRITES: usize = 3;
+
+const CREATES: usize = 0o100;
+
+const ALONE: usize = 0o200;
+
+const EMPTIES: usize = 0o1000;
+
+const APPENDS: usize = 0o2000;
+
+const A_DIRECTORY: usize = 0o200000;
+
+pub fn open(dir: i64, path: usize, flags: usize, within: Bool) -> i64 with Alloc, Panic {
+    let d = disk();
+    let path = match resolved(d, dir, text_at(path), within) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let n = match d.find(&path) {
+        Some(n) => {
+            if flags & (CREATES | ALONE) == CREATES | ALONE { return EEXIST };
+            n
+        },
+        None => {
+            if flags & CREATES == 0 { return ENOENT };
+            d.make(path, false, b"")
+        },
+    };
+    let f = &mut d.files[n];
+    if f.directory && flags & WRITES != 0 { return EISDIR };
+    if !f.directory && flags & A_DIRECTORY != 0 { return ENOTDIR };
+    let empties = flags & EMPTIES != 0 && flags & WRITES != 0;
+    if empties { f.own = Some(Buf::new()) };
+    let o = Open {
+        file: n,
+        at: 0,
+        appends: flags & APPENDS != 0,
+        wrote: empties || flags & CREATES != 0,
+        free: false,
+    };
+    for k in 0..d.open.len() {
+        if d.open[k].free {
+            d.open[k] = o;
+            return k.wrap::<i64>() + FIRST
+        }
+    };
+    d.open.push(o);
+    d.open.len().wrap::<i64>() - 1 + FIRST
+}
+
+pub fn close(fd: i64) -> i64 with Alloc, Panic {
+    let d = disk();
+    let Some(o) = opened(d, fd) else { return EBADF };
+    let k = usize::try_from(fd - FIRST).expect("an open file");
+    d.open[k].free = true;
+    if o.wrote { keep(&d.files[o.file]) };
+    0
+}
+
+// Tells the host of the file as it is now.
+fn keep(f: &File) {
+    host_keep(&f.path, f.text(), if f.gone { 0 } else { 1 })
+}
+
+// Reads at `from`, or where the last read ended.
+pub fn read(fd: i64, to: usize, n: usize, from: Option<usize>) -> i64 with Alloc, Panic {
+    let d = disk();
+    let Some(o) = opened(d, fd) else { return EBADF };
+    let f = &d.files[o.file];
+    if f.directory { return EISDIR };
+    let all = f.text();
+    let at = from ?? o.at;
+    let left = if at < all.len() { &all[at..] } else { b"" };
+    let some = if left.len() < n { left } else { &left[..n] };
+    place(some, bytes_mut(to, n));
+    if from.is_none() {
+        d.open[usize::try_from(fd - FIRST).expect("an open file")].at = at + some.len()
+    };
+    some.len().wrap::<i64>()
+}
+
+pub fn write(fd: i64, b: usize, n: usize, to: Option<usize>) -> i64 with Alloc, Panic {
+    let d = disk();
+    let Some(o) = opened(d, fd) else { return EBADF };
+    let k = usize::try_from(fd - FIRST).expect("an open file");
+    let f = &mut d.files[o.file];
+    if f.directory { return EISDIR };
+    if f.own.is_none() { f.own = Some(bytes(f.given, f.given_len).to_buf()) };
+    let own = f.own.as_mut().expect("it was made");
+    let at = to ?? (if o.appends { own.len() } else { o.at });
+    let some = bytes(b, n);
+    if at == own.len() {
+        own.extend_from_slice(some)
+    } else {
+        if own.len() < at + n { own.resize(at + n, 0) };
+        own[at..at + n].copy_from_slice(&some[..n])
+    };
+    d.open[k].wrote = true;
+    if to.is_none() { d.open[k].at = at + n };
+    n.wrap::<i64>()
+}
+
+pub fn seek(fd: i64, by: i64, from: usize) -> i64 with Alloc, Panic {
+    let d = disk();
+    let Some(o) = opened(d, fd) else { return EBADF };
+    let base = match from {
+        0 => 0,
+        1 => o.at.wrap::<i64>(),
+        2 => d.files[o.file].text().len().wrap::<i64>(),
+        _ => return EINVAL,
+    };
+    let at = base +% by;
+    if at < 0 { return EINVAL };
+    d.open[usize::try_from(fd - FIRST).expect("an open file")].at = at.wrap::<usize>();
+    at
+}
+
+const EMPTY_PATH: usize = 0x1000;
+
+// Which file `path` from `dir` is, or the open one itself.
+fn which(d: &Disk, dir: i64, path: usize, flags: usize) -> Result<usize, i64> with Alloc, Panic {
+    let text = text_at(path);
+    if text.is_empty() && flags & EMPTY_PATH != 0 {
+        return opened(d, dir).map(|o| o.file).ok_or(EBADF)
+    };
+    let p = resolved(d, dir, text, false)?;
+    d.find(&p).ok_or(ENOENT)
+}
+
+// No file is a link but the kernel's own name of an open one, which says its path.
+pub fn read_link(path: usize, to: usize, room: usize) -> i64 with Alloc, Panic {
+    let d = disk();
+    let Some(n) = text_at(path).strip_prefix(b"/proc/self/fd/") else { return EINVAL };
+    let Some(o) = n.parse_int().ok().and_then(|n| opened(d, i64::from(n))) else { return ENOENT };
+    let whole = b"/".to_buf();
+    whole.extend_from_slice(&d.files[o.file].path);
+    let n = if room < whole.len() { room } else { whole.len() };
+    place(&whole[..n], bytes_mut(to, room));
+    n.wrap::<i64>()
+}
+
+// The kernel's `struct statx`, of 256 bytes.
+pub fn stat(dir: i64, path: usize, flags: usize, to: usize) -> i64 with Alloc, Panic {
+    let d = disk();
+    let n = match which(d, dir, path, flags) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let f = &d.files[n];
+    zero(to, 256);
+    let words: At<u32> = At(to);
+    // The basic fields.
+    *words.get() = 0x7FF;
+    *words.nth(1).get() = 4096;
+    *words.nth(4).get() = 1;
+    let mode: At<u16> = At(to +% 28);
+    *mode.get() = if f.directory { 0o040755 } else { 0o100644 };
+    let long: At<u64> = At(to +% 32);
+    *long.get() = u64::from(n) + 1;
+    let len = u64::from(f.text().len());
+    *long.nth(1).get() = len;
+    *long.nth(2).get() = (len + 511) / 512;
+    0
+}
+
+// The entries of the directory `fd`, as the kernel's `struct linux_dirent64` lays them out.
+pub fn list(fd: i64, to: usize, room: usize) -> i64 with Alloc, Panic {
+    let d = disk();
+    let Some(o) = opened(d, fd) else { return EBADF };
+    if !d.files[o.file].directory { return ENOTDIR };
+    let within = d.files[o.file].path.clone();
+    if !within.is_empty() { within.push(b'/') };
+    let used = 0usize;
+    let i = o.at;
+    while i < d.files.len() {
+        let f = &d.files[i];
+        i += 1;
+        if f.gone || f.path.is_empty() { continue };
+        let Some(name) = f.path.strip_prefix(&within) else { continue };
+        if name.is_empty() || name.contains(&b'/') { continue };
+        let size = (19 + name.len() + 1 + 7) / 8 * 8;
+        if room < used + size {
+            i -= 1;
+            break
+        };
+        let at = to + used;
+        zero(at, size);
+        let long: At<u64> = At(at);
+        *long.get() = u64::from(i);
+        *long.nth(1).get() = u64::from(i);
+        let short: At<u16> = At(at + 16);
+        *short.get() = size.wrap::<u16>();
+        let kind: At<u8> = At(at + 18);
+        *kind.get() = if f.directory { 4 } else { 8 };
+        place(name, bytes_mut(at + 19, name.len()));
+        used += size
+    };
+    d.open[usize::try_from(fd - FIRST).expect("an open file")].at = i;
+    used.wrap::<i64>()
+}
+
+pub fn make_directory(dir: i64, path: usize) -> i64 with Alloc, Panic {
+    let d = disk();
+    let p = match resolved(d, dir, text_at(path), false) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if d.find(&p).is_some() { return EEXIST };
+    d.make(p, true, b"");
+    0
+}
+
+pub const REMOVE_DIRECTORY: usize = 0x200;
+
+pub fn remove(dir: i64, path: usize, flags: usize) -> i64 with Alloc, Panic {
+    let d = disk();
+    let n = match which(d, dir, path, 0) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let wants = flags & REMOVE_DIRECTORY != 0;
+    if d.files[n].directory != wants { return if wants { ENOTDIR } else { EISDIR } };
+    if wants {
+        let within = d.files[n].path.clone();
+        within.push(b'/');
+        if d.files.iter().any(|f| !f.gone && f.path.starts_with(&within)) { return ENOTEMPTY }
+    };
+    let f = &mut d.files[n];
+    f.gone = true;
+    if !wants { keep(f) };
+    0
+}
+
+pub fn rename(dir: i64, path: usize, to_dir: i64, to: usize) -> i64 with Alloc, Panic {
+    let d = disk();
+    let n = match which(d, dir, path, 0) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let p = match resolved(d, to_dir, text_at(to), false) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if d.files[n].directory { return EINVAL };
+    let text = d.files[n].text().to_buf();
+    let m = d.find(&p) ?? d.make(p, false, b"");
+    if m == n { return 0 };
+    d.files[m].own = Some(text);
+    d.files[n].gone = true;
+    keep(&d.files[n]);
+    keep(&d.files[m]);
+    0
+}

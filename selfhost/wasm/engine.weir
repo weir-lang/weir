@@ -1,0 +1,1000 @@
+// A WebAssembly engine, as far as `wasm::module` needs one: it reads a module's bytes by the
+// format's own description and runs them, so what a test holds to `native::model` is the file a
+// browser gets, its sections, its numbers and its nesting with it (`wasm::same_test`).
+//
+// It is stricter than the format where a compiler's mistake would show: a block leaves on the stack
+// what was there, and memory is only the data and the last of the stack before it.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::map::{HashMap};
+use native::mir::{Bin, Cast, Rep, Test, Un};
+use native::model::{binary, cast, fused, ones, signed, test, unary};
+
+// Any value: a vector's halves, else the first alone, one of 4 bytes with zeros above.
+struct V(pub [u64; 2]): forget copy;
+
+fn one(n: u64) -> V {
+    V([n, 0])
+}
+
+struct Kind {
+    takes: Buf<u8>,
+    answers: usize,
+}
+
+struct Body: forget copy {
+    // Its code's first byte and the one past its last, and how many locals it declares.
+    from: usize,
+    to: usize,
+    locals: usize,
+}
+
+pub struct Engine {
+    bytes: Buf<u8>,
+    kinds: Buf<Kind>,
+    // The type of each function, the host's first, and those's names.
+    kind_of: Buf<usize>,
+    host: Buf<Buf<u8>>,
+    bodies: Buf<Body>,
+    table: Buf<u32>,
+    exports: HashMap<Buf<u8>, usize>,
+    globals: Buf<u64>,
+    // Where each block's code ends, by where it starts.
+    ends: HashMap<usize, usize>,
+    // The memory from `low` on; the rest has not been asked for.
+    low: usize,
+    memory: Buf<u8>,
+    stack: Buf<V>,
+    // What the program told the host.
+    pub heard: Buf<u64>,
+    left: usize,
+}
+
+// How much of the stack a program may use.
+const DEEP: usize = 1 << 16;
+
+// Reads the bytes in order.
+struct Reader: copy {
+    b: &[u8],
+    at: usize,
+}
+
+impl Reader {
+    fn byte(&mut self) -> u8 with Throw<Str> {
+        let k = self.at;
+        if self.b.len() <= k { throw("the module ends too soon") };
+        self.at = k +% 1;
+        self.b[k]
+    }
+
+    fn leb(&mut self) -> u64 with Throw<Str> {
+        let (n, by) = (0u64, 0u64);
+        loop {
+            let c = u64::from(self.byte());
+            if by < 64 { n |= (c & 0x7F) << by };
+            by +%= 7;
+            if c & 0x80 == 0 { return n };
+            if 63 < by { throw("a number too long") }
+        }
+    }
+
+    fn len(&mut self) -> usize with Throw<Str> {
+        self.leb().wrap::<usize>()
+    }
+
+    fn whole(&mut self) -> i64 with Throw<Str> {
+        let (n, by) = (0u64, 0u64);
+        loop {
+            let c = u64::from(self.byte());
+            if by < 64 { n |= (c & 0x7F) << by };
+            by +%= 7;
+            if c & 0x80 != 0 { continue };
+            if by < 64 && c & 0x40 != 0 { n |= u64::MAX << by };
+            return n.wrap::<i64>()
+        }
+    }
+
+    fn fixed(&mut self, n: u32) -> u64 with Throw<Str> {
+        let v = 0u64;
+        for k in 0..n { v |= u64::from(self.byte()) << (u64::from(k) *% 8 & 63) };
+        v
+    }
+
+    fn run(&mut self, n: usize) -> &[u8] with Throw<Str> {
+        let (b, k) = (self.b, self.at);
+        if b.len() < k { throw("the module ends too soon") };
+        let rest = &b[k..];
+        if rest.len() < n { throw("the module ends too soon") };
+        self.at = k +% n;
+        &rest[..n]
+    }
+
+    fn expect(&mut self, c: u8) with Throw<Str> {
+        if self.byte() != c { throw("another byte than the format has there") }
+    }
+
+    // Past what follows the opcode `o`.
+    fn past(&mut self, o: u8) with Throw<Str> {
+        match o {
+            0x02..=0x04 => self.expect(0x40),
+            0x0C | 0x0D | 0x10 | 0x20..=0x24 => {
+                self.leb();
+            },
+            0x0E => for _ in 0..self.len() +% 1 {
+                self.leb();
+            },
+            0x11 | 0x28..=0x3E => {
+                self.leb();
+                self.leb();
+            },
+            0x3F | 0x40 => self.expect(0),
+            0x41 | 0x42 => {
+                self.whole();
+            },
+            0x43 => {
+                self.fixed(4);
+            },
+            0x44 => {
+                self.fixed(8);
+            },
+            0xFC => match self.leb() {
+                10 => {
+                    self.expect(0);
+                    self.expect(0)
+                },
+                11 => self.expect(0),
+                0..=7 => (),
+                _ => throw("an opcode unknown here"),
+            },
+            0xFD => match self.leb() {
+                0 | 11 | 0x5C | 0x5D => {
+                    self.leb();
+                    self.leb();
+                },
+                12 | 13 => {
+                    self.run(16);
+                },
+                0x15..=0x22 => {
+                    self.byte();
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+}
+
+fn constant(r: &mut Reader) -> u64 with Throw<Str> {
+    r.expect(0x41);
+    let n = r.whole().wrap::<u64>() & 0xFFFF_FFFF;
+    r.expect(0x0B);
+    n
+}
+
+impl Engine {
+    // The module `bytes`.
+    pub fn new(bytes: &[u8]) -> Engine with Alloc, Panic, Throw<Str> {
+        let e = Engine {
+            bytes: bytes.to_buf(),
+            kinds: Buf::new(),
+            kind_of: Buf::new(),
+            host: Buf::new(),
+            bodies: Buf::new(),
+            table: Buf::new(),
+            exports: HashMap::new(),
+            globals: Buf::new(),
+            ends: HashMap::new(),
+            low: 0,
+            memory: Buf::new(),
+            stack: Buf::new(),
+            heard: Buf::new(),
+            left: 400_000,
+        };
+        let r = Reader { b: bytes, at: 0 };
+        if r.run(8) != b"\0asm\x01\0\0\0" { throw("no module") };
+        let (last, pages) = (0u8, 0usize);
+        while r.at < r.b.len() {
+            let id = r.byte();
+            let n = r.len();
+            let end = r.at + n;
+            if id == 0 {
+                r.at = end;
+                continue
+            };
+            if id <= last { throw("sections out of order") };
+            last = id;
+            if id == 5 {
+                r.expect(1);
+                r.expect(0);
+                pages = r.len()
+            } else {
+                r.at = e.section(id, r)
+            };
+            if r.at != end { throw("a section of another size than it says") }
+        }
+        if e.low + e.memory.len() > pages * 65536 { throw("data past the memory") };
+        e
+    }
+
+    // Reads the section `id`; where it ends.
+    fn section(&mut self, id: u8, r: Reader) -> usize with Alloc, Panic, Throw<Str> {
+        for _ in 0..r.len() {
+            match id {
+                1 => {
+                    r.expect(0x60);
+                    let n = r.len();
+                    let takes = r.run(n).to_buf();
+                    let answers = r.len();
+                    r.run(answers);
+                    self.kinds.push(Kind { takes, answers })
+                },
+                2 => {
+                    let n = r.len();
+                    r.run(n);
+                    let n = r.len();
+                    self.host.push(r.run(n).to_buf());
+                    r.expect(0);
+                    self.kind_of.push(r.len())
+                },
+                3 => self.kind_of.push(r.len()),
+                4 => {
+                    r.expect(0x70);
+                    r.expect(0);
+                    self.table.resize(r.len(), u32::MAX)
+                },
+                6 => {
+                    r.expect(0x7F);
+                    r.expect(1);
+                    self.globals.push(constant(&mut r))
+                },
+                7 => {
+                    let n = r.len();
+                    let name = r.run(n).to_buf();
+                    let sort = r.byte();
+                    let k = r.len();
+                    if sort == 0 {
+                        self.exports.insert(name, k);
+                    }
+                },
+                9 => {
+                    r.expect(0);
+                    let at = constant(&mut r).wrap::<usize>();
+                    for k in 0..r.len() { self.table[at + k] = r.leb().wrap::<u32>() }
+                },
+                10 => {
+                    let n = r.len();
+                    let end = r.at + n;
+                    let locals = 0usize;
+                    for _ in 0..r.len() {
+                        locals += r.len();
+                        r.byte();
+                    }
+                    self.bodies.push(Body { from: r.at, to: end, locals });
+                    self.nested(r, end);
+                    r.at = end
+                },
+                11 => {
+                    r.expect(0);
+                    let at = constant(&mut r).wrap::<usize>();
+                    let n = r.len();
+                    // What lies below are the zeros and, below those, the stack.
+                    let top = usize::try_from(self.globals[0]).expect("an address");
+                    self.low = top - DEEP;
+                    self.memory.resize(at - self.low, 0);
+                    self.memory.extend_from_slice(r.run(n))
+                },
+                _ => throw("a section unknown here"),
+            }
+        }
+        r.at
+    }
+
+    // Finds where each block of the code up to `end` ends.
+    fn nested(&mut self, r: Reader, end: usize) with Alloc, Throw<Str> {
+        let open: Buf<usize> = Buf::new();
+        while r.at < end {
+            let o = r.byte();
+            r.past(o);
+            match o {
+                0x02..=0x04 => open.push(r.at),
+                0x0B => match open.pop() {
+                    Some(from) => {
+                        self.ends.insert(from, r.at);
+                    },
+                    None => if r.at != end { throw("code past a function's end") },
+                },
+                _ => (),
+            }
+        }
+        if !open.is_empty() { throw("a block without an end") }
+    }
+
+    // ── Memory ──
+
+    fn at(&self, a: u64, n: usize) -> usize with Throw<Str> {
+        let a = a.wrap::<usize>();
+        if a < self.low || self.memory.len() < a -% self.low +| n {
+            throw("an access of no memory")
+        };
+        a -% self.low
+    }
+
+    pub fn read(&self, a: u64, n: usize) -> u64 with Panic, Throw<Str> {
+        let k = self.at(a, n);
+        let v = 0u64;
+        for j in 0..n { v |= u64::from(self.memory[k + j]) << u64::from(8 * j) };
+        v
+    }
+
+    fn write(&mut self, a: u64, n: usize, v: u64) with Panic, Throw<Str> {
+        let k = self.at(a, n);
+        for j in 0..n { self.memory[k + j] = (v >> u64::from(8 * j)).wrap::<u8>() }
+    }
+
+    // ── Running ──
+
+    fn pop(&mut self) -> V with Throw<Str> {
+        self.stack.pop() ?? throw("nothing on the stack")
+    }
+
+    fn low(&mut self) -> u64 with Throw<Str> {
+        self.pop().0[0]
+    }
+
+    fn push(&mut self, n: u64) with Alloc {
+        self.stack.push(one(n))
+    }
+
+    // Calls the function exported as `name`, of no parameters.
+    pub fn call(&mut self, name: &[u8]) with Alloc, Panic, Throw<Str> {
+        let f = *(self.exports.get_view(name) ?? throw("no such export"));
+        self.run(f)
+    }
+
+    fn outer(&mut self, f: usize) with Alloc, Panic, Throw<Str> {
+        let name = self.host[f].clone();
+        let (d, s) = (Rep::F64, Rep::F32);
+        match name.as_bytes() {
+            b"host_out" => {
+                let v = self.low();
+                self.heard.push(v);
+                return
+            },
+            b"host_fused" | b"host_fused_single" => {
+                let (c, b, a) = (self.low(), self.low(), self.low());
+                return self.push(fused(if name == b"host_fused".to_buf() { d } else { s }, a, b, c))
+            },
+            _ => (),
+        };
+        let (b, a) = (self.low(), self.low());
+        let v = match name.as_bytes() {
+            b"host_high" => binary(Bin::MulHighU, Rep::I64, a, b),
+            b"host_high_signed" => binary(Bin::MulHighS, Rep::I64, a, b),
+            b"host_carryless" => binary(Bin::CarrylessMul, Rep::I64, a, b),
+            b"host_product_past" => if a.checked_mul(b) is None { 1 } else { 0 },
+            b"host_signed_product_past" => {
+                if a.wrap::<i64>().checked_mul(b.wrap::<i64>()) is None { 1 } else { 0 }
+            },
+            b"host_remainder" => binary(Bin::FRem, d, a, b),
+            b"host_remainder_single" => binary(Bin::FRem, s, a, b),
+            _ => throw("a function of the host no test has"),
+        };
+        self.push(v)
+    }
+
+    fn run(&mut self, f: usize) with Alloc, Panic, Throw<Str> {
+        if f < self.host.len() { return self.outer(f) };
+        let body = self.bodies[f - self.host.len()];
+        let k = self.kind_of[f];
+        let (takes, answers) = (self.kinds[k].takes.len(), self.kinds[k].answers);
+        let locals: Buf<V> = Buf::new();
+        for _ in 0..takes { locals.push(self.pop()) };
+        locals.reverse();
+        locals.resize(takes + body.locals, one(0));
+        let floor = self.stack.len();
+        // What is open: where it starts, whether it is a loop, and the stack there.
+        let open: Buf<(usize, Bool, usize)> = Buf::new();
+        let pc = body.from;
+        loop {
+            if self.left == 0 { throw("a program that goes on") };
+            self.left -= 1;
+            let r = Reader { b: &self.bytes[..], at: pc };
+            let o = r.byte();
+            match o {
+                0x00 => throw("code said not to be reached"),
+                0x02 | 0x03 | 0x04 => {
+                    r.expect(0x40);
+                    pc = r.at;
+                    if o == 0x04 && self.low() == 0 {
+                        pc = *self.ends.get(&pc).expect("a block's end");
+                        continue
+                    };
+                    open.push((pc, o == 0x03, self.stack.len()))
+                },
+                0x0B => {
+                    pc = r.at;
+                    let Some((_, _, height)) = open.pop() else {
+                        if self.stack.len() != floor + answers {
+                            throw("a function that leaves more")
+                        };
+                        return
+                    };
+                    if self.stack.len() != height { throw("a block that leaves a value") }
+                },
+                0x0C | 0x0D | 0x0E => {
+                    let out = if o == 0x0E {
+                        let rows: Buf<usize> = Buf::new();
+                        for _ in 0..r.len() +% 1 { rows.push(r.len()) };
+                        pc = r.at;
+                        rows[min(self.low().wrap::<usize>(), rows.len() - 1)]
+                    } else {
+                        let n = r.len();
+                        pc = r.at;
+                        if o == 0x0D && self.low() == 0 { continue };
+                        n
+                    };
+                    if open.len() <= out { throw("a jump out of no block") };
+                    open.truncate(open.len() - out);
+                    let (from, again, height) = open[open.len() - 1];
+                    if self.stack.len() < height { throw("a jump that lacks a value") };
+                    self.stack.truncate(height);
+                    if again {
+                        pc = from
+                    } else {
+                        open.pop();
+                        pc = *self.ends.get(&from).expect("a block's end")
+                    }
+                },
+                0x0F => {
+                    if self.stack.len() < floor + answers { throw("a function that answers less") };
+                    // What it answers takes the place of the rest.
+                    let first = self.stack.len() - answers;
+                    for k in 0..answers { self.stack[floor + k] = self.stack[first + k] };
+                    self.stack.truncate(floor + answers);
+                    return
+                },
+                0x10 | 0x11 => {
+                    let n = r.len();
+                    if o == 0x11 { r.expect(0) };
+                    pc = r.at;
+                    let g = if o == 0x10 {
+                        n
+                    } else {
+                        let g = usize::from(self.table[self.low().wrap::<usize>()]);
+                        if self.kind_of[g] != n { throw("a call of a function of another type") };
+                        g
+                    };
+                    self.run(g)
+                },
+                0x20..=0x24 => {
+                    let n = r.len();
+                    pc = r.at;
+                    match o {
+                        0x20 => self.stack.push(locals[n]),
+                        0x21 => locals[n] = self.pop(),
+                        0x22 => locals[n] = self.stack[self.stack.len() - 1],
+                        0x23 => self.push(self.globals[n]),
+                        _ => self.globals[n] = self.low(),
+                    }
+                },
+                _ => {
+                    let next = r.at;
+                    pc = self.simple(o, next)
+                },
+            }
+        }
+    }
+
+    // Does what the opcode `o` does, whose operands are at `at`; where the next one is.
+    fn simple(&mut self, o: u8, at: usize) -> usize with Alloc, Panic, Throw<Str> {
+        let r = Reader { b: &self.bytes[..], at };
+        match o {
+            0x1A => {
+                self.pop();
+            },
+            0x1B => {
+                let (c, b, a) = (self.low(), self.pop(), self.pop());
+                self.stack.push(if c != 0 { a } else { b })
+            },
+            0x28..=0x35 => {
+                r.leb();
+                let past = r.leb();
+                let at = r.at;
+                let (n, of): (usize, u32) = match o {
+                    0x28 | 0x2A => (4, 32),
+                    0x29 | 0x2B => (8, 64),
+                    0x2C | 0x2D => (1, 32),
+                    0x2E | 0x2F => (2, 32),
+                    0x30 | 0x31 => (1, 64),
+                    0x32 | 0x33 => (2, 64),
+                    _ => (4, 64),
+                };
+                let a = self.low() + past;
+                let v = self.read(a, n);
+                let v = if o is 0x2C | 0x2E | 0x30 | 0x32 | 0x34 {
+                    signed(v, u32::try_from(8 * n).expect("a width")).wrap::<u64>() & ones(of)
+                } else {
+                    v
+                };
+                self.push(v);
+                return at
+            },
+            0x36..=0x3E => {
+                r.leb();
+                let past = r.leb();
+                let at = r.at;
+                let n: usize = match o {
+                    0x36 | 0x38 | 0x3E => 4,
+                    0x37 | 0x39 => 8,
+                    0x3A | 0x3C => 1,
+                    _ => 2,
+                };
+                let v = self.low();
+                let a = self.low() + past;
+                self.write(a, n, v);
+                return at
+            },
+            0x41 => {
+                let v = r.whole().wrap::<u64>() & 0xFFFF_FFFF;
+                let at = r.at;
+                self.push(v);
+                return at
+            },
+            0x42 => {
+                let v = r.whole().wrap::<u64>();
+                let at = r.at;
+                self.push(v);
+                return at
+            },
+            0x43 | 0x44 => {
+                let v = r.fixed(if o == 0x43 { 4 } else { 8 });
+                let at = r.at;
+                self.push(v);
+                return at
+            },
+            0x45..=0xC4 => self.number(o),
+            0xFC => {
+                let k = r.leb();
+                r.at = at;
+                r.past(0xFC);
+                let at = r.at;
+                match k {
+                    0..=7 => {
+                        let from = if k & 2 == 0 { Rep::F32 } else { Rep::F64 };
+                        let to = if k < 4 { Rep::I32 } else { Rep::I64 };
+                        let v = self.low();
+                        self.push(
+                            cast(if k & 1 == 0 { Cast::FToS } else { Cast::FToU }, from, to, v),
+                        )
+                    },
+                    10 => {
+                        let (n, from, to) = (self.low(), self.low(), self.low());
+                        let all: Buf<u8> = Buf::new();
+                        for j in 0..n { all.push(self.read(from + j, 1).wrap::<u8>()) };
+                        for &b in &all, j in 0u64.. { self.write(to + j, 1, u64::from(b)) }
+                    },
+                    _ => {
+                        let (n, b, to) = (self.low(), self.low(), self.low());
+                        for j in 0..n { self.write(to + j, 1, b) }
+                    },
+                };
+                return at
+            },
+            0xFD => return self.vector(at),
+            _ => throw("an opcode unknown here"),
+        };
+        at
+    }
+
+    fn two(&mut self) -> (u64, u64) with Throw<Str> {
+        let b = self.low();
+        (self.low(), b)
+    }
+
+    // An operation on numbers.
+    fn number(&mut self, o: u8) with Alloc, Panic, Throw<Str> {
+        let truth = |b: Bool| if b { 1u64 } else { 0 };
+        let (i, l, f, d) = (Rep::I32, Rep::I64, Rep::F32, Rep::F64);
+        let v = match o {
+            0x45 | 0x50 => truth(self.low() == 0),
+            0x46..=0x4F | 0x51..=0x5A => {
+                let (r, k) = if o < 0x50 { (i, o - 0x46) } else { (l, o - 0x51) };
+                let (a, b) = self.two();
+                truth(ordered(k, r, a, b))
+            },
+            0x5B..=0x66 => {
+                let (r, k) = if o < 0x61 { (f, o - 0x5B) } else { (d, o - 0x61) };
+                let (a, b) = self.two();
+                truth(real_ordered(k, r, a, b))
+            },
+            0x67..=0x69 | 0x79..=0x7B => {
+                let (r, k) = if o < 0x79 { (i, o - 0x67) } else { (l, o - 0x79) };
+                let by = [Un::LeadingZeros, Un::TrailingZeros, Un::CountOnes][usize::from(k)];
+                unary(by, r, self.low())
+            },
+            0x6A..=0x78 | 0x7C..=0x8A => {
+                let (r, k) = if o < 0x79 { (i, o - 0x6A) } else { (l, o - 0x7C) };
+                let by = [
+                    Bin::Add,
+                    Bin::Sub,
+                    Bin::Mul,
+                    Bin::DivS,
+                    Bin::DivU,
+                    Bin::RemS,
+                    Bin::RemU,
+                    Bin::And,
+                    Bin::Or,
+                    Bin::Xor,
+                    Bin::Shl,
+                    Bin::ShrS,
+                    Bin::ShrU,
+                    Bin::RotateLeft,
+                    Bin::RotateRight,
+                ][usize::from(k)];
+                let (a, b) = self.two();
+                // A shift takes its amount as it goes around.
+                let b = if 10 <= k { b & if r is Rep::I32 { 31 } else { 63 } } else { b };
+                binary(by, r, a, b)
+            },
+            0x8B..=0x91 | 0x99..=0x9F => {
+                let (r, k) = if o < 0x99 { (f, o - 0x8B) } else { (d, o - 0x99) };
+                real_one(k, r, self.low())
+            },
+            0x92..=0x98 | 0xA0..=0xA6 => {
+                let (r, k) = if o < 0x99 { (f, o - 0x92) } else { (d, o - 0xA0) };
+                let (a, b) = self.two();
+                real_two(k, r, a, b)
+            },
+            _ => {
+                let a = self.low();
+                match o {
+                    0xA7 => a & 0xFFFF_FFFF,
+                    0xAC => cast(Cast::ExtS, i, l, a),
+                    0xAD => a & 0xFFFF_FFFF,
+                    0xB2 | 0xB3 | 0xB7 | 0xB8 => {
+                        let r = if o < 0xB7 { f } else { d };
+                        cast(if o is 0xB2 | 0xB7 { Cast::SToF } else { Cast::UToF }, i, r, a)
+                    },
+                    0xB4 | 0xB5 | 0xB9 | 0xBA => {
+                        let r = if o < 0xB7 { f } else { d };
+                        cast(if o is 0xB4 | 0xB9 { Cast::SToF } else { Cast::UToF }, l, r, a)
+                    },
+                    0xB6 => cast(Cast::FTrunc, d, f, a),
+                    0xBB => cast(Cast::FExt, f, d, a),
+                    0xBC..=0xBF => a,
+                    0xC0 => cast(Cast::ExtS, Rep::I8, i, a),
+                    0xC1 => cast(Cast::ExtS, Rep::I16, i, a),
+                    _ => throw("an opcode unknown here"),
+                }
+            },
+        };
+        self.push(v)
+    }
+
+    // An operation on vectors, whose opcode is at `at`; where the next one is.
+    fn vector(&mut self, at: usize) -> usize with Alloc, Panic, Throw<Str> {
+        let r = Reader { b: &self.bytes[..], at };
+        r.past(0xFD);
+        let next = r.at;
+        r.at = at;
+        let o = r.leb();
+        match o {
+            0 | 0x5C | 0x5D => {
+                r.leb();
+                let past = r.leb();
+                let a = self.low() + past;
+                self.stack.push(match o {
+                    0 => V([self.read(a, 8), self.read(a + 8, 8)]),
+                    0x5C => one(self.read(a, 4)),
+                    _ => one(self.read(a, 8)),
+                })
+            },
+            11 => {
+                r.leb();
+                let past = r.leb();
+                let v = self.pop();
+                let a = self.low() + past;
+                self.write(a, 8, v.0[0]);
+                self.write(a + 8, 8, v.0[1])
+            },
+            12 => {
+                let v = V([r.fixed(8), r.fixed(8)]);
+                self.stack.push(v)
+            },
+            13 => {
+                let which = [0u8; 16];
+                for k in &mut which { *k = r.byte() };
+                let (b, a) = (self.pop(), self.pop());
+                let v = one(0);
+                for &k in &which, j in 0u32.. {
+                    if 32 <= k { throw("a byte of neither operand") };
+                    let k = u32::from(k);
+                    v.put(j, 8, if k < 16 { a.lane(k, 8) } else { b.lane(k - 16, 8) })
+                };
+                self.stack.push(v)
+            },
+            14 => {
+                let (b, a) = (self.pop(), self.pop());
+                let v = one(0);
+                for j in 0u32..16 {
+                    let k = b.lane(j, 8);
+                    v.put(j, 8, if k < 16 { a.lane(k.wrap::<u32>(), 8) } else { 0 })
+                };
+                self.stack.push(v)
+            },
+            0x0F..=0x14 => {
+                let w = [8u32, 16, 32, 64, 32, 64][usize::try_from(o - 0x0F).expect("a row")];
+                let a = self.low();
+                let v = one(0);
+                for k in 0..128 / w { v.put(k, w, a) };
+                self.stack.push(v)
+            },
+            0x15..=0x22 => {
+                let k = u32::from(r.byte());
+                let (w, takes): (u32, Bool) = match o {
+                    0x15 | 0x16 => (8, true),
+                    0x17 => (8, false),
+                    0x18 | 0x19 => (16, true),
+                    0x1A => (16, false),
+                    0x1B | 0x1F => (32, true),
+                    0x1C | 0x20 => (32, false),
+                    0x1D | 0x21 => (64, true),
+                    _ => (64, false),
+                };
+                if 128 / w <= k { throw("a lane past the last") };
+                if takes {
+                    let v = self.pop().lane(k, w);
+                    let v = if o is 0x15 | 0x18 {
+                        signed(v, w).wrap::<u64>() & ones(32)
+                    } else {
+                        v
+                    };
+                    self.push(v)
+                } else {
+                    let x = self.low();
+                    let v = self.pop();
+                    v.put(k, w, x);
+                    self.stack.push(v)
+                }
+            },
+            0x52 => {
+                let (c, b, a) = (self.pop().0, self.pop().0, self.pop().0);
+                self.stack.push(V([a[0] & c[0] | b[0] & !c[0], a[1] & c[1] | b[1] & !c[1]]))
+            },
+            0x53 | 0x63 | 0x83 | 0xA3 | 0xC3 => {
+                let v = self.pop();
+                let w = wide(o);
+                let all = o != 0x53;
+                let so = all;
+                for k in 0..128 / w {
+                    if all { so &= v.lane(k, w) != 0 } else { so |= v.lane(k, w) != 0 }
+                };
+                self.push(if so { 1 } else { 0 })
+            },
+            0x64 | 0x84 | 0xA4 | 0xC4 => {
+                let v = self.pop();
+                let w = wide(o);
+                let n = 0u64;
+                for k in 0..128 / w { n |= (v.lane(k, w) >> u64::from(w - 1)) << u64::from(k) };
+                self.push(n)
+            },
+            0x6B..=0x6D | 0x8B..=0x8D | 0xAB..=0xAD | 0xCB..=0xCD => {
+                let w = wide(o);
+                let by = self.low() & u64::from(w - 1);
+                let v = self.pop();
+                let k = [Bin::Shl, Bin::ShrS, Bin::ShrU][usize::try_from((o & 0xF) - 0xB).expect(
+                    "a row",
+                )];
+                for j in 0..128 / w { v.put(j, w, binary(k, int(w), v.lane(j, w), by)) };
+                self.stack.push(v)
+            },
+            0x87..=0x8A | 0xA7..=0xAA | 0xC7..=0xCA => {
+                let k = (o & 0xF) - 7;
+                let to = wide(o);
+                let from = to / 2;
+                let a = self.pop();
+                let v = one(0);
+                let first = if k & 1 == 1 { 128 / to } else { 0 };
+                for j in 0..128 / to {
+                    let x = a.lane(first + j, from);
+                    v.put(j, to, if k < 2 { signed(x, from).wrap::<u64>() } else { x })
+                };
+                self.stack.push(v)
+            },
+            0xBA => {
+                let (b, a) = (self.pop(), self.pop());
+                let v = one(0);
+                for k in 0u32..4 {
+                    let n = 0i64;
+                    for j in 2 * k..2 * k + 2 {
+                        n += signed(a.lane(j, 16), 16) * signed(b.lane(j, 16), 16)
+                    };
+                    v.put(k, 32, n.wrap::<u64>())
+                };
+                self.stack.push(v)
+            },
+            _ => self.lanes(o),
+        };
+        next
+    }
+
+    // An operation that does the same to each lane, or to those of two.
+    fn lanes(&mut self, o: u64) with Alloc, Panic, Throw<Str> {
+        let how: Each = match o {
+            0x23..=0x2C => Each::Asks(int(8), o - 0x23),
+            0x2D..=0x36 => Each::Asks(int(16), o - 0x2D),
+            0x37..=0x40 => Each::Asks(int(32), o - 0x37),
+            0x41..=0x46 => Each::Asks(Rep::F32, o - 0x41),
+            0x47..=0x4C => Each::Asks(Rep::F64, o - 0x47),
+            0xD6..=0xDB => Each::Asks(
+                int(64),
+                [0u64, 1, 2, 4, 6, 8][usize::try_from(o - 0xD6).expect("a row")],
+            ),
+            0x4D => Each::One(int(64), Un::Not),
+            0x62 => Each::One(int(8), Un::CountOnes),
+            0x67 => Each::One(Rep::F32, Un::FCeil),
+            0x68 => Each::One(Rep::F32, Un::FFloor),
+            0x69 => Each::One(Rep::F32, Un::FTrunc),
+            0x74 => Each::One(Rep::F64, Un::FCeil),
+            0x75 => Each::One(Rep::F64, Un::FFloor),
+            0x7A => Each::One(Rep::F64, Un::FTrunc),
+            0xE0 => Each::One(Rep::F32, Un::FAbs),
+            0xE1 => Each::One(Rep::F32, Un::FNeg),
+            0xE3 => Each::One(Rep::F32, Un::FSqrt),
+            0xEC => Each::One(Rep::F64, Un::FAbs),
+            0xED => Each::One(Rep::F64, Un::FNeg),
+            0xEF => Each::One(Rep::F64, Un::FSqrt),
+            0x4E => Each::Two(int(64), Bin::And),
+            0x50 => Each::Two(int(64), Bin::Or),
+            0x51 => Each::Two(int(64), Bin::Xor),
+            0x6E | 0x8E | 0xAE | 0xCE => Each::Two(int(wide(o)), Bin::Add),
+            0x71 | 0x91 | 0xB1 | 0xD1 => Each::Two(int(wide(o)), Bin::Sub),
+            0x95 | 0xB5 | 0xD5 => Each::Two(int(wide(o)), Bin::Mul),
+            0x6F | 0x8F => Each::Two(int(wide(o)), Bin::SatAddS),
+            0x70 | 0x90 => Each::Two(int(wide(o - 1)), Bin::SatAddU),
+            0x72 | 0x92 => Each::Two(int(wide(o)), Bin::SatSubS),
+            0x73 | 0x93 => Each::Two(int(wide(o)), Bin::SatSubU),
+            0xE4..=0xE9 => Each::Real(Rep::F32, (o - 0xE4).wrap::<u8>()),
+            0xF0..=0xF5 => Each::Real(Rep::F64, (o - 0xF0).wrap::<u8>()),
+            0xF8 => Each::To(Rep::F32, Cast::FToS, int(32)),
+            0xF9 => Each::To(Rep::F32, Cast::FToU, int(32)),
+            0xFA => Each::To(int(32), Cast::SToF, Rep::F32),
+            0xFB => Each::To(int(32), Cast::UToF, Rep::F32),
+            _ => throw("an opcode unknown here"),
+        };
+        let b = if how is Each::One(_, _) | Each::To(_, _, _) { one(0) } else { self.pop() };
+        let a = self.pop();
+        let v = one(0);
+        let w = match how {
+            Each::Asks(r, _) | Each::One(r, _) | Each::Two(r, _) | Each::Real(r, _) => width(r),
+            Each::To(r, _, _) => width(r),
+        };
+        for k in 0..128 / w {
+            let (x, y) = (a.lane(k, w), b.lane(k, w));
+            v.put(k, w, match how {
+                Each::Asks(r, n) => {
+                    let so = if r is Rep::F32 | Rep::F64 {
+                        real_ordered(n.wrap::<u8>(), r, x, y)
+                    } else {
+                        ordered(n.wrap::<u8>(), r, x, y)
+                    };
+                    if so { u64::MAX } else { 0 }
+                },
+                Each::One(r, u) => unary(u, r, x),
+                Each::Two(r, u) => binary(u, r, x, y),
+                Each::Real(r, n) => real_two(n, r, x, y),
+                Each::To(r, u, s) => cast(u, r, s, x),
+            })
+        };
+        self.stack.push(v)
+    }
+}
+
+enum Each: forget copy {
+    // By its place among the ten comparisons of integers, or the six of floats.
+    Asks(Rep, u64),
+    One(Rep, Un),
+    Two(Rep, Bin),
+    // By its place among those from the sum on.
+    Real(Rep, u8),
+    To(Rep, Cast, Rep),
+}
+
+impl V {
+    fn lane(self, k: u32, w: u32) -> u64 with Panic {
+        let bit = k * w;
+        self.0[usize::from(bit / 64)] >> u64::from(bit % 64) & ones(w)
+    }
+
+    fn put(&mut self, k: u32, w: u32, n: u64) with Panic {
+        let bit = k * w;
+        let (i, by) = (usize::from(bit / 64), u64::from(bit % 64));
+        self.0[i] = self.0[i] & !(ones(w) << by) | (n & ones(w)) << by
+    }
+}
+
+// How wide the lanes are of an opcode of integers: each width has 32 of them.
+fn wide(o: u64) -> u32 {
+    if o < 0x74 { 8 } else if o < 0xA0 { 16 } else if o < 0xC0 { 32 } else { 64 }
+}
+
+fn int(w: u32) -> Rep {
+    match w {
+        8 => Rep::I8,
+        16 => Rep::I16,
+        32 => Rep::I32,
+        _ => Rep::I64,
+    }
+}
+
+fn width(r: Rep) -> u32 {
+    match r {
+        Rep::I8 => 8,
+        Rep::I16 => 16,
+        Rep::I32 | Rep::F32 => 32,
+        _ => 64,
+    }
+}
+
+// `eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u`.
+fn ordered(k: u8, r: Rep, a: u64, b: u64) -> Bool with Panic {
+    match k {
+        0 => test(Test::Eq, r, a, b),
+        1 => test(Test::Ne, r, a, b),
+        2 => test(Test::LtS, r, a, b),
+        3 => test(Test::LtU, r, a, b),
+        4 => test(Test::LtS, r, b, a),
+        5 => test(Test::LtU, r, b, a),
+        6 => test(Test::LeS, r, a, b),
+        7 => test(Test::LeU, r, a, b),
+        8 => test(Test::LeS, r, b, a),
+        _ => test(Test::LeU, r, b, a),
+    }
+}
+
+// `eq ne lt gt le ge`.
+fn real_ordered(k: u8, r: Rep, a: u64, b: u64) -> Bool with Panic {
+    match k {
+        0 => test(Test::FEq, r, a, b),
+        1 => test(Test::FNe, r, a, b),
+        2 => test(Test::FLt, r, a, b),
+        3 => test(Test::FLt, r, b, a),
+        4 => test(Test::FLe, r, a, b),
+        _ => test(Test::FLe, r, b, a),
+    }
+}
+
+// `abs neg ceil floor trunc nearest sqrt`.
+fn real_one(k: u8, r: Rep, a: u64) -> u64 with Panic, Throw<Str> {
+    unary(
+        match k {
+            0 => Un::FAbs,
+            1 => Un::FNeg,
+            2 => Un::FCeil,
+            3 => Un::FFloor,
+            4 => Un::FTrunc,
+            6 => Un::FSqrt,
+            _ => throw("an opcode unknown here"),
+        },
+        r,
+        a,
+    )
+}
+
+// `add sub mul div min max copysign`; the lesser and the greater of a NaN are one.
+fn real_two(k: u8, r: Rep, a: u64, b: u64) -> u64 with Panic, Throw<Str> {
+    let nan = test(Test::FNe, r, a, a) || test(Test::FNe, r, b, b);
+    match k {
+        0 => binary(Bin::FAdd, r, a, b),
+        1 => binary(Bin::FSub, r, a, b),
+        2 => binary(Bin::FMul, r, a, b),
+        3 => binary(Bin::FDiv, r, a, b),
+        4 | 5 if nan => binary(Bin::FAdd, r, a, b),
+        4 => binary(Bin::FMin, r, a, b),
+        5 => binary(Bin::FMax, r, a, b),
+        _ => {
+            let sign = 1u64 << u64::from(max(width(r), 1) - 1);
+            a & !sign | b & sign
+        },
+    }
+}

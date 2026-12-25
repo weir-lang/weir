@@ -1,0 +1,502 @@
+// Where each value of a function is while its code runs: in locals, or nowhere, its instruction
+// written where its one use is.
+//
+// WebAssembly's stack takes an expression in the shape its source had. So a value used once, in the
+// block that makes it, is written at its use where nothing in between changes what it reads, and only
+// the rest needs locals. A constant distance past an address goes in the instruction that reads
+// there, half of a view is one of its two locals, and a value loaded from a variable is the variable
+// until the next store.
+//
+// Locals have no count to run out of, but an engine gives each a place in the frame until its better
+// compiler has run: lives that do not meet share one, by the scan `machine::place` makes without its
+// registers. A slot that is a variable (`machine::live`) is a value written more than once.
+use std::buf::{Buf};
+use std::cmp::{Reverse, max};
+use std::heap::{BinaryHeap};
+use native::mir::{Cast, Fun, Inst, Mir, Reg, Rep, Slot, Val, each_def, each_use, written};
+use wasm::flow::{Flow};
+use wasm::ins::{Ty};
+use machine::live::{Vars};
+
+pub enum Home: forget copy {
+    // Nothing reads it.
+    Nowhere,
+    // In the locals from this row of `Plan::parts` on.
+    In(usize),
+    // Written where it is used, by its instruction's place.
+    Written(usize),
+    // On the stack, as the instruction before its use leaves it.
+    Stacked,
+    Past(Val, u32),
+    Half(Val, Bool),
+    Same(Val),
+}
+
+// How deep a value written at its use may lie in others.
+const DEEP: u32 = 64;
+
+// What is known of a parameter or a register. Instruction `n`, from 1, reads at `2 * n` and writes at
+// `2 * n + 1`.
+struct Value: forget copy {
+    rep: Rep = Rep::I64,
+    // The instruction that writes it, 0 for a parameter, and its block.
+    def: u32 = 0,
+    block: usize = 0,
+    uses: u32 = 0,
+    // The last instruction whose code reads it, and how deep in that one's.
+    reach: u32 = 0,
+    deep: u32 = 0,
+    // Whether another block reads it.
+    crosses: Bool = false,
+    // The end of its life.
+    to: u32 = 0,
+}
+
+enum Part: forget copy {
+    Given(u32),
+    // By its type and its place among those of it.
+    Own(u32, u32),
+}
+
+pub struct Plan {
+    // The parameters, then the registers.
+    values: Buf<Value>,
+    homes: Buf<Home>,
+    params: usize,
+    vars: Vars,
+    var_homes: Buf<usize>,
+    var_to: Buf<u32>,
+    // The locals each value or variable has a row for, one for each of its parts.
+    pub parts: Buf<u32>,
+    given: Buf<Part>,
+    // How many locals there are of each type past the parameters.
+    pub counts: [u32; 5],
+    // How many the parameters are, and the first past all of these.
+    pub taken: u32,
+    pub next: u32,
+    // The frame's bytes and alignment, and where each slot that is memory starts.
+    pub size: u32,
+    pub align: u32,
+    slots: Buf<u32>,
+    // How many instructions up to each may write memory, and the next store to each variable.
+    writes: Buf<u32>,
+    stores: Buf<u32>,
+    lives: Buf<(u32, u32, usize)>,
+    free: [Buf<Part>; 5],
+}
+
+// How many of the machine's values one held as `r` is.
+pub fn count(r: Rep) -> u32 {
+    match r {
+        Rep::View => 2,
+        Rep::Lanes(n, w) | Rep::Truths(n, w) | Rep::Reals(n, w) => max((n *% w +% 127) / 128, 1),
+        _ => 1,
+    }
+}
+
+// The type of the `k`th of them.
+pub fn part(r: Rep, k: u32) -> Ty {
+    match r {
+        Rep::I64 => Ty::I64,
+        Rep::F32 => Ty::F32,
+        Rep::F64 => Ty::F64,
+        Rep::View => if k == 0 { Ty::I32 } else { Ty::I64 },
+        Rep::Lanes(_, _) | Rep::Truths(_, _) | Rep::Reals(_, _) => Ty::V128,
+        _ => Ty::I32,
+    }
+}
+
+// Whether the code of `i` may change what a load reads.
+fn writes(i: Inst) -> Bool {
+    i is Inst::Store(_, _, _, _)
+        | Inst::Copy(_, _, _)
+        | Move(_, _, _)
+        | Inst::Fill(_, _, _)
+        | StoreAtomic(_, _, _, _)
+        | Exchange(_, _, _, _, _, _)
+        | Inst::Trade { .. }
+        | Inst::Call(_, _, _, _)
+        | Inst::Runtime(_, _, _)
+        | Inst::Foreign(_, _, _)
+        | Inst::CallAt(_, _, _, _)
+}
+
+// Whether `i` does nothing but make a value of its operands.
+fn computes(i: Inst) -> Bool {
+    i is Offset(_, _, _, _)
+        | Within(_, _, _, _)
+        | Inst::Bin(_, _, _, _, _)
+        | Inst::Un(_, _, _, _)
+        | Inst::Test(_, _, _, _, _)
+        | Inst::Cast(_, _, _, _, _)
+        | Inst::Select(_, _, _, _, _)
+        | MulAdd(_, _, _, _, _)
+}
+
+// Whether a value held as `r` is in memory as it is: a cast between two such has no code.
+fn plain(r: Rep) -> Bool {
+    r is Rep::I1 | Rep::I8 | Rep::I16 | Rep::I32
+}
+
+// What the value `i` makes is where another is.
+fn alias(i: Inst, vars: &Vars) -> Option<Home> with Panic {
+    match i {
+        Within(_, p, Val::Bits(n), s) => {
+            let past = n.checked_mul(s)?;
+            if past < 1 << 30 { Some(Home::Past(p, past.wrap::<u32>())) } else { None }
+        },
+        First(_, v) => Some(Half(v, false)),
+        Second(_, v) => Some(Half(v, true)),
+        // What is above a constant's own bits is cut where it is put at its own width.
+        Inst::Cast(_, ExtU | Cast::Same, from, to, v) if !(v is Val::Bits(_)) => {
+            if plain(from) && plain(to) || from is Rep::I64 && to is Rep::I64 {
+                Some(Home::Same(v))
+            } else {
+                None
+            }
+        },
+        Inst::Load(_, _, Val::Slot(s), _) if vars.rep(s).is_some() => Some(
+            Home::Same(Val::Slot(s)),
+        ),
+        _ => None,
+    }
+}
+
+impl Plan {
+    pub fn new() -> Plan with Alloc {
+        Plan {
+            values: Buf::new(),
+            homes: Buf::new(),
+            params: 0,
+            vars: Vars::new(),
+            var_homes: Buf::new(),
+            var_to: Buf::new(),
+            parts: Buf::new(),
+            given: Buf::new(),
+            counts: [0; 5],
+            taken: 0,
+            next: 0,
+            size: 0,
+            align: 16,
+            slots: Buf::new(),
+            writes: Buf::new(),
+            stores: Buf::new(),
+            lives: Buf::new(),
+            free: [Buf::new(), Buf::new(), Buf::new(), Buf::new(), Buf::new()],
+        }
+    }
+
+    fn name(&self, v: Val) -> Option<usize> {
+        match v {
+            Val::Param(i) => Some(usize::from(i)),
+            Val::Reg(r) => Some(self.params +% usize::from(r.0)),
+            _ => None,
+        }
+    }
+
+    // Where `v`, a parameter or a register, is, and how it is held.
+    pub fn home(&self, v: Val) -> (Home, Rep) with Panic {
+        let Some(n) = self.name(v) else { Panic.panic("a constant has no home") };
+        (self.homes[n], self.values[n].rep)
+    }
+
+    // The test of integers that makes `v`, where that is written at its use.
+    pub fn tests(&self, code: &[Inst], v: Val) -> Option<usize> with Panic {
+        let Home::Written(k) = self.homes[self.name(v)?] else { return None };
+        let Inst::Test(_, Eq | Ne | LtS | LeS | LtU | LeU, r, _, _) = code[k] else { return None };
+        if part(r, 0) is Ty::I32 | Ty::I64 { Some(k) } else { None }
+    }
+
+    // The instruction that makes the register `v`.
+    pub fn made(&self, v: Val) -> Option<usize> with Panic {
+        if !(v is Val::Reg(_)) { return None };
+        Some(usize::from(self.values[self.name(v)?].def) - 1)
+    }
+
+    // How the variable `s` is held, and its row of `parts`.
+    pub fn variable(&self, s: Slot) -> Option<(Rep, usize)> with Panic {
+        self.vars.rep(s).map(|r| (r, self.var_homes[usize::from(s.0)]))
+    }
+
+    pub fn slot(&self, s: Slot) -> u32 with Panic {
+        self.slots[usize::from(s.0)]
+    }
+
+    pub fn make(&mut self, m: &Mir, f: Fun, flow: &Flow) with Alloc, Panic {
+        self.vars.make(m, f);
+        self.read(m, f, flow);
+        self.settle(m, f, flow);
+        self.scan(m, f);
+        self.frame(m, f)
+    }
+
+    // Notes what writes each value, and the writes of memory.
+    fn read(&mut self, m: &Mir, f: Fun, flow: &Flow) with Alloc, Panic {
+        self.values.clear();
+        self.homes.clear();
+        self.writes.clear();
+        self.writes.push(0);
+        self.params = f.params.len;
+        for &rep in f.params.of(&m.reps) { self.values.push(Value { rep }) };
+        let code = f.code.of(&m.code);
+        let wrote = 0u32;
+        for &(from, to) in &flow.blocks, block in 0.. {
+            for k in from..to {
+                let i = code[k];
+                if writes(i) { wrote += 1 };
+                self.writes.push(wrote);
+                let def = u32::try_from(k + 1).expect("a function's instructions");
+                each_def(m, i, |d, rep| {
+                    let n = self.params + usize::from(d.0);
+                    if self.values.len() <= n { self.values.resize(n + 1, Value {}) };
+                    self.values[n] = Value { rep, def, block }
+                })
+            }
+        };
+        self.homes.resize(self.values.len(), Home::Nowhere);
+        self.var_to.clear();
+        self.var_to.resize(f.slots.len, 0);
+        self.stores.clear();
+        self.stores.resize(f.slots.len, u32::MAX)
+    }
+
+    // Reads the code from its end: every use of a value is known before what writes it.
+    fn settle(&mut self, m: &Mir, f: Fun, flow: &Flow) with Panic {
+        let code = f.code.of(&m.code);
+        for b in (0..flow.blocks.len()).iter().rev() {
+            let (from, to) = flow.blocks[b];
+            for k in (from..to).iter().rev() {
+                let i = code[k];
+                let n = u32::try_from(k + 1).expect("a function's instructions");
+                // Where its operands are read, and how deep.
+                let (at, deep) = (n, 0u32);
+                let (first, second) = written(&i);
+                // An alias has its operand read as often as it is.
+                let (times, crosses, until) = (1u32, false, 0u32);
+                if let (Some(d), None) = (first, second) {
+                    let v = self.values[self.params + usize::from(d.0)];
+                    let home = self.choose(i, k, v);
+                    self.homes[self.params + usize::from(d.0)] = home;
+                    match home {
+                        Home::Nowhere if computes(i) || i is Inst::Load(_, _, _, _) => continue,
+                        Home::Nowhere if i is Pair(_, _, _)
+                            | First(_, _)
+                            | Second(_, _) => continue,
+                        Home::Written(_) | Home::Past(_, _) | Half(_, _) | Home::Same(_) => {
+                            at = v.reach;
+                            deep = v.deep + 1;
+                            times = v.uses;
+                            crosses = v.crosses;
+                            until = v.to
+                        },
+                        _ => (),
+                    }
+                } else {
+                    for d in [first, second] {
+                        let Some(d) = d else { continue };
+                        self.homes[self.params + usize::from(d.0)] = self.pushed(i, d, code, k)
+                    }
+                };
+                if let Inst::Store(_, _, Val::Slot(s), _) = i { self.stores[usize::from(s.0)] = n };
+                if let Inst::Load(_, _, Val::Slot(s), _) = i {
+                    // As long as what stands for it.
+                    let to = &mut self.var_to[usize::from(s.0)];
+                    *to = max(*to, max(2 * at, until))
+                };
+                let params = self.params;
+                let values = &mut self.values;
+                each_use(m, f, i, |v, _| {
+                    let n = match v {
+                        Val::Param(p) => usize::from(p),
+                        Val::Reg(r) => params + usize::from(r.0),
+                        _ => return,
+                    };
+                    let v = &mut values[n];
+                    v.uses = v.uses +| times;
+                    v.reach = max(v.reach, at);
+                    v.deep = max(v.deep, deep);
+                    v.crosses |= crosses || v.block != b;
+                    v.to = max(max(v.to, until), lived(flow, v.block, b, at))
+                })
+            }
+        }
+    }
+
+    // Where the value `v`, which instruction `k` alone writes, is to be.
+    fn choose(&self, i: Inst, k: usize, v: Value) -> Home with Panic {
+        if v.uses == 0 { return Home::Nowhere };
+        let near = !v.crosses && v.deep < DEEP;
+        if let Some(h) = alias(i, &self.vars) {
+            let Home::Same(Val::Slot(s)) = h else {
+                return if v.deep < DEEP { h } else { Home::In(0) }
+            };
+            // The variable holds it until it is written again: the next store after it in the text, since
+            // a way back to one before leads through what loads it, or ends past its life.
+            let at = self.stores[usize::from(s.0)];
+            return if v.deep < DEEP && v.to <= 2 *| at { h } else { Home::In(0) }
+        };
+        if i is Pair(_, _, _) && v.deep < DEEP { return Home::Written(k) };
+        if !near || v.uses != 1 { return Home::In(0) };
+        if computes(i) { return Home::Written(k) };
+        if i is Inst::Load(_, _, _, _) {
+            // Nothing between it and its use writes memory.
+            let before = self.writes[usize::from(v.reach) - 1];
+            if self.writes[k + 1] == before { return Home::Written(k) }
+        };
+        Home::In(0)
+    }
+
+    // Where `d`, one of the two values that instruction `k` writes, is to be: what the branch after it
+    // asks for stays on the stack.
+    fn pushed(&self, i: Inst, d: Reg, code: &[Inst], k: usize) -> Home with Panic {
+        let v = self.values[self.params + usize::from(d.0)];
+        if v.uses == 0 { return Home::Nowhere };
+        let last = match i {
+            Inst::Call(_, u, _, _) => u == d,
+            Inst::Trap(_, o, _, r, _, _) => o == d && count(r) == 1 && part(r, 0) != Ty::V128,
+            _ => false,
+        };
+        let next = if k + 1 < code.len() { code[k + 1] } else { return Home::In(0) };
+        let asked = next is Branch(Val::Reg(_), _, _) | Unwinds(Val::Reg(_), _, _);
+        if last && asked && v.uses == 1 && usize::from(v.reach) == k + 2 {
+            Home::Stacked
+        } else {
+            Home::In(0)
+        }
+    }
+
+    // Gives locals to what is to be in some, in the order the lives start.
+    fn scan(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        self.lives.clear();
+        self.given.clear();
+        self.counts = [0; 5];
+        for f in &mut self.free { f.clear() };
+        let code = f.code.of(&m.code);
+        let active: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+        self.taken = 0;
+        for n in 0..self.params {
+            let v = self.values[n];
+            self.homes[n] = Home::In(self.given.len());
+            for _ in 0..count(v.rep) {
+                active.push(Reverse((v.to, self.given.len())));
+                self.given.push(Given(self.taken));
+                self.taken += 1
+            }
+        };
+        for n in self.params..self.values.len() {
+            let v = self.values[n];
+            if !(self.homes[n] is Home::In(_)) { continue };
+            // What takes several steps writes before it has read all.
+            let i = code[usize::from(v.def) - 1];
+            let early = i is Inst::Trap(_, _, _, _, _, _) | Inst::Trade { .. } || 1 < count(v.rep);
+            let from = 2 * v.def + (if early { 0 } else { 1 });
+            self.lives.push((from, v.to, n))
+        };
+        self.var_homes.clear();
+        self.var_homes.resize(f.slots.len, 0);
+        for s in 0..f.slots.len {
+            let slot = Slot(s.wrap::<u32>());
+            if self.vars.rep(slot).is_none() { continue };
+            let span = self.vars.span(slot);
+            self.lives.push((span.from, max(span.to, self.var_to[s]), self.values.len() + s))
+        };
+        self.lives.sort();
+        for at in 0..self.lives.len() {
+            let (from, to, n) = self.lives[at];
+            while let Some(next) = active.peek() {
+                let (end, p) = next.0;
+                if from <= end { break };
+                active.pop();
+                self.release(m, f, p)
+            };
+            let row = self.given.len();
+            let r = if n < self.values.len() {
+                self.homes[n] = Home::In(row);
+                self.values[n].rep
+            } else {
+                let s = n - self.values.len();
+                self.var_homes[s] = row;
+                self.vars.rep(Slot(s.wrap::<u32>())).expect("a variable")
+            };
+            for k in 0..count(r) {
+                active.push(Reverse((to, self.given.len())));
+                let t = part(r, k).ordinal();
+                let p = self.free[t].pop() ?? {
+                    self.counts[t] += 1;
+                    Own(t.wrap::<u32>(), self.counts[t] - 1)
+                };
+                self.given.push(p)
+            }
+        };
+        self.name_locals()
+    }
+
+    // Has the local of row `p` free again.
+    fn release(&mut self, m: &Mir, f: Fun, p: usize) with Alloc, Panic {
+        let g = self.given[p];
+        let t = match g {
+            Own(t, _) => usize::from(t),
+            Given(n) => given_type(f.params.of(&m.reps), n),
+        };
+        self.free[t].push(g)
+    }
+
+    // Numbers the locals, those of one type together.
+    fn name_locals(&mut self) with Alloc, Panic {
+        let starts = [0u32; 5];
+        self.next = self.taken;
+        for t in 0..5 {
+            starts[t] = self.next;
+            self.next += self.counts[t]
+        };
+        self.parts.clear();
+        for &p in &self.given {
+            self.parts.push(match p {
+                Given(n) => n,
+                Own(t, k) => starts[usize::from(t)] + k,
+            })
+        }
+    }
+
+    // Places the slots that are memory.
+    fn frame(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        self.size = 0;
+        self.align = 16;
+        self.slots.clear();
+        for s in f.slots.of(&m.slots), k in 0u32.. {
+            let at = 0;
+            if self.vars.is_memory(Slot(k)) {
+                let align = max(s.align, 1).wrap::<u32>();
+                self.align = max(self.align, align);
+                at = (self.size + align - 1) & !(align - 1);
+                self.size = at + u32::try_from(s.size).expect("a frame of 4 GB")
+            };
+            self.slots.push(at)
+        };
+        self.size = (self.size + self.align - 1) & !(self.align - 1)
+    }
+}
+
+// The type of the parameters' `n`th local.
+fn given_type(params: &[Rep], n: u32) -> usize {
+    let left = n;
+    for &r in params {
+        if left < count(r) { return part(r, left).ordinal() };
+        left -%= count(r)
+    }
+    0
+}
+
+// To where a value of block `def` lives that instruction `at`, of block `b`, reads: to the end of the
+// outermost loop that holds the use alone.
+fn lived(flow: &Flow, def: usize, b: usize, at: u32) -> u32 with Panic {
+    let to = 2 * at;
+    let next = flow.inner[b];
+    while let Some(l) = next {
+        let l = flow.loops[l];
+        if l.head <= def && def <= l.end { break };
+        to = 2 * u32::try_from(flow.blocks[l.end].1).expect("a function's instructions") + 1;
+        next = l.outer
+    }
+    to
+}

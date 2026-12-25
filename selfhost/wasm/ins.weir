@@ -1,0 +1,389 @@
+// The instructions of WebAssembly the backend writes: the first version's, with several results,
+// sign extension, conversions that saturate, bulk memory, and vectors of 128 bits.
+//
+// `Ins` holds an instruction as it is written, `Body` takes them in order, and `encode` gives each
+// its bytes. The operations on numbers are listed in the order of their opcodes, so the tables are
+// where each list starts.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use std::string::{ToBuf};
+use std::test::{assert_eq};
+use std::wire::{put_u32_le, put_u64_le};
+
+// The type of a value of the machine.
+pub enum Ty: forget copy {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+}
+
+// On integers of 4 bytes or 8.
+pub enum IntOp: forget copy {
+    Eqz,
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+    Clz,
+    Ctz,
+    Popcnt,
+    Add,
+    Sub,
+    Mul,
+    DivS,
+    DivU,
+    RemS,
+    RemU,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+}
+
+// On floats of 4 bytes or 8.
+pub enum RealOp: forget copy {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Abs,
+    Neg,
+    Ceil,
+    Floor,
+    Trunc,
+    Nearest,
+    Sqrt,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+    Copysign,
+}
+
+// Which bytes an access has in memory, and what of them in the value: a narrow one zeros above.
+pub enum Access: forget copy {
+    Word8,
+    Word16,
+    Word32,
+    Word64,
+    Real32,
+    Real64,
+    // The low bytes of an integer of 8, zeros above.
+    Low32,
+    Vector,
+    // The low part of a vector, zeros above; loaded only.
+    Vector32,
+    Vector64,
+}
+
+pub enum Ins: forget copy {
+    Int(IntOp, Bool),
+    Real(RealOp, Bool),
+    // By its opcode: one that converts, or sees the bits as another type's.
+    Convert(u8),
+    // To an integer, from a float, by the second byte of its opcode.
+    Saturate(u8),
+    Drop,
+    Select,
+    Get(u32),
+    Set(u32),
+    Tee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+    Const32(i32),
+    Const64(i64),
+    Bits32(u32),
+    Bits64(u64),
+    // What is read or written, the bytes past the address, and what the address is a multiple of.
+    Load(Access, u32, u32),
+    Store(Access, u32, u32),
+    Block,
+    Loop,
+    If,
+    End,
+    // Out of as many blocks.
+    Br(u32),
+    BrIf(u32),
+    Return,
+    Unreachable,
+    Call(u32),
+    // By the type's number.
+    CallAt(u32),
+    Copy,
+    Fill,
+    Size,
+    Grow,
+    // A vector's, by its opcode's number.
+    Vec(u32),
+    // One that names a lane.
+    Lane(u32, u8),
+    // The two halves, the low first.
+    Const128(u64, u64),
+    // Which byte of the two operands' 32 each byte is.
+    Shuffle([u8; 16]),
+}
+
+impl Eq for Ty = DeriveEq;
+impl Ordinal for Ty = DeriveOrdinal;
+impl Eq for IntOp = DeriveEq;
+impl Ordinal for IntOp = DeriveOrdinal;
+impl Ordinal for RealOp = DeriveOrdinal;
+
+// A function's code as it is written.
+pub effect Body {
+    fn ins(i: Ins);
+    // Goes out of as many blocks as the row of the table says that the integer on the stack is of,
+    // or, past its end, as `other` does.
+    fn table(to: &[u32], other: u32);
+    // A local of the type that no value lives in, and that no other `spare` answers until `done`, which
+    // gives all of them back.
+    fn spare(t: Ty) -> u32;
+    fn done();
+}
+
+// The opcodes of `Convert`.
+pub const WRAP: u8 = 0xA7;
+pub const EXTEND_S: u8 = 0xAC;
+pub const EXTEND_U: u8 = 0xAD;
+pub const DEMOTE: u8 = 0xB6;
+pub const PROMOTE: u8 = 0xBB;
+pub const BITS_OF_F32: u8 = 0xBC;
+pub const BITS_OF_F64: u8 = 0xBD;
+pub const F32_OF_BITS: u8 = 0xBE;
+pub const F64_OF_BITS: u8 = 0xBF;
+pub const SIGN8: u8 = 0xC0;
+pub const SIGN16: u8 = 0xC1;
+
+// The opcode of the float, of 8 bytes if `double`, nearest to an integer, of 8 if `wide`.
+pub fn from_int(double: Bool, wide: Bool, signed: Bool) -> u8 {
+    (if double { 0xB7u8 } else { 0xB2 }) +% (if wide { 2 } else { 0 }) +% (if signed {
+        0
+    } else {
+        1
+    })
+}
+
+// The second byte of the opcode of the integer nearest to a float toward zero.
+pub fn to_int(double: Bool, wide: Bool, signed: Bool) -> u8 {
+    (if wide { 4u8 } else { 0 }) +% (if double { 2 } else { 0 }) +% (if signed { 0 } else { 1 })
+}
+
+// The bytes a type is written by.
+pub fn code_of(t: Ty) -> u8 {
+    0x7F -% t.ordinal().wrap::<u8>()
+}
+
+// Appends `n` as the format has numbers without a sign.
+pub fn put_leb(out: &mut Buf<u8>, n: u64) with Alloc {
+    let n = n;
+    while 0x80 <= n {
+        out.push(n.wrap::<u8>() | 0x80);
+        n >>= 7
+    }
+    out.push(n.wrap::<u8>())
+}
+
+pub fn put_len(out: &mut Buf<u8>, n: usize) with Alloc {
+    put_leb(out, u64::from(n))
+}
+
+fn put_signed(out: &mut Buf<u8>, n: i64) with Alloc {
+    let n = n;
+    loop {
+        let low = n.wrap::<u8>() & 0x7F;
+        n >>= 7;
+        // The last byte's sixth bit is the sign.
+        if n == 0 && low & 0x40 == 0 || n == -1 && low & 0x40 != 0 { return out.push(low) };
+        out.push(low | 0x80)
+    }
+}
+
+// Appends the bytes of `i`.
+pub fn encode(out: &mut Buf<u8>, i: Ins) with Alloc {
+    match i {
+        Ins::Int(o, wide) => {
+            let n = o.ordinal().wrap::<u8>();
+            // The tests, then the rest.
+            out.push(
+                if n < 11 {
+                    n +% 0x45 +% (if wide { 0x0B } else { 0 })
+                } else {
+                    n -% 11 +% 0x67 +% (if wide { 0x12 } else { 0 })
+                },
+            )
+        },
+        Ins::Real(o, double) => {
+            let n = o.ordinal().wrap::<u8>();
+            out.push(
+                if n < 6 {
+                    n +% 0x5B +% (if double { 6 } else { 0 })
+                } else {
+                    n -% 6 +% 0x8B +% (if double { 0x0E } else { 0 })
+                },
+            )
+        },
+        Convert(o) => out.push(o),
+        Saturate(o) => {
+            out.push(0xFC);
+            out.push(o)
+        },
+        Ins::Drop => out.push(0x1A),
+        Ins::Select => out.push(0x1B),
+        Get(n) => numbered(out, 0x20, n),
+        Set(n) => numbered(out, 0x21, n),
+        Tee(n) => numbered(out, 0x22, n),
+        GlobalGet(n) => numbered(out, 0x23, n),
+        GlobalSet(n) => numbered(out, 0x24, n),
+        Const32(n) => {
+            out.push(0x41);
+            put_signed(out, i64::from(n))
+        },
+        Const64(n) => {
+            out.push(0x42);
+            put_signed(out, n)
+        },
+        Bits32(n) => {
+            out.push(0x43);
+            put_u32_le(out, n)
+        },
+        Bits64(n) => {
+            out.push(0x44);
+            put_u64_le(out, n)
+        },
+        Ins::Load(a, at, align) => access(out, a, false, at, align),
+        Ins::Store(a, at, align) => access(out, a, true, at, align),
+        Ins::Block => shaped(out, 0x02),
+        Ins::Loop => shaped(out, 0x03),
+        If => shaped(out, 0x04),
+        Ins::End => out.push(0x0B),
+        Br(n) => numbered(out, 0x0C, n),
+        BrIf(n) => numbered(out, 0x0D, n),
+        Ins::Return => out.push(0x0F),
+        Ins::Unreachable => out.push(0x00),
+        Ins::Call(n) => numbered(out, 0x10, n),
+        Ins::CallAt(t) => {
+            numbered(out, 0x11, t);
+            out.push(0)
+        },
+        Ins::Copy => out.extend_from_slice(b"\xFC\x0A\0\0"),
+        Ins::Fill => out.extend_from_slice(b"\xFC\x0B\0"),
+        Size => out.extend_from_slice(b"\x3F\0"),
+        Grow => out.extend_from_slice(b"\x40\0"),
+        Vec(n) => numbered(out, 0xFD, n),
+        Ins::Lane(n, k) => {
+            numbered(out, 0xFD, n);
+            out.push(k)
+        },
+        Const128(a, b) => {
+            numbered(out, 0xFD, 12);
+            put_u64_le(out, a);
+            put_u64_le(out, b)
+        },
+        Shuffle(which) => {
+            numbered(out, 0xFD, 13);
+            out.extend_from_slice(&which)
+        },
+    }
+}
+
+fn numbered(out: &mut Buf<u8>, code: u8, n: u32) with Alloc {
+    out.push(code);
+    put_leb(out, u64::from(n))
+}
+
+// One that opens a block of no value.
+fn shaped(out: &mut Buf<u8>, code: u8) with Alloc {
+    out.push(code);
+    out.push(0x40)
+}
+
+fn access(out: &mut Buf<u8>, a: Access, store: Bool, at: u32, align: u32) with Alloc {
+    // Its bytes, as the power of 2 they are.
+    let (load, stores, size) = match a {
+        Word8 => (0x2Du8, 0x3Au8, 0u32),
+        Word16 => (0x2F, 0x3B, 1),
+        Word32 => (0x28, 0x36, 2),
+        Word64 => (0x29, 0x37, 3),
+        Real32 => (0x2A, 0x38, 2),
+        Real64 => (0x2B, 0x39, 3),
+        Low32 => (0x35, 0x3E, 2),
+        Vector => (0, 11, 4),
+        Vector32 => (0x5C, 0, 2),
+        Vector64 => (0x5D, 0, 3),
+    };
+    let code = if store { stores } else { load };
+    if a is Vector | Vector32 | Vector64 { out.push(0xFD) };
+    out.push(code);
+    // More than its own size is no hint.
+    let known = align.trailing_zeros().wrap::<u32>();
+    put_leb(out, u64::from(if known < size { known } else { size }));
+    put_leb(out, u64::from(at))
+}
+
+#[test]
+fn each_form_has_its_bytes() with Alloc, Panic {
+    for (i, want) in [
+        (Ins::Int(IntOp::Eqz, false), "45"),
+        (Ins::Int(IntOp::GeU, false), "4f"),
+        (Ins::Int(IntOp::Eqz, true), "50"),
+        (Ins::Int(IntOp::GeU, true), "5a"),
+        (Ins::Int(IntOp::Clz, false), "67"),
+        (Ins::Int(IntOp::Add, false), "6a"),
+        (Ins::Int(IntOp::Rotr, false), "78"),
+        (Ins::Int(IntOp::Clz, true), "79"),
+        (Ins::Int(IntOp::Rotr, true), "8a"),
+        (Ins::Real(RealOp::Eq, false), "5b"),
+        (Ins::Real(RealOp::Ge, true), "66"),
+        (Ins::Real(RealOp::Abs, false), "8b"),
+        (Ins::Real(RealOp::Copysign, false), "98"),
+        (Ins::Real(RealOp::Abs, true), "99"),
+        (Ins::Real(RealOp::Copysign, true), "a6"),
+        (Convert(from_int(false, false, true)), "b2"),
+        (Convert(from_int(true, true, false)), "ba"),
+        (Saturate(to_int(true, true, false)), "fc07"),
+        (Get(300), "20ac02"),
+        (Const32(63), "413f"),
+        (Const32(64), "41c000"),
+        (Const32(-64), "4140"),
+        (Const32(-65), "41bf7f"),
+        (Const64(i64::MIN), "428080808080808080807f"),
+        (Bits32(0x3F80_0000), "430000803f"),
+        (Ins::Load(Word8, 0, 1), "2d0000"),
+        (Ins::Load(Word32, 8, 8), "280208"),
+        (Ins::Store(Word64, 200, 1), "3700c801"),
+        (Ins::Load(Vector, 16, 16), "fd000410"),
+        (Ins::Store(Vector, 0, 4), "fd0b0200"),
+        (Ins::Load(Vector64, 0, 8), "fd5d0300"),
+        (Ins::Block, "0240"),
+        (Br(1), "0c01"),
+        (Ins::CallAt(2), "110200"),
+        (Ins::Copy, "fc0a0000"),
+        (Vec(0xAE), "fdae01"),
+        (Ins::Lane(0x16, 15), "fd160f"),
+    ] {
+        let out: Buf<u8> = Buf::new();
+        encode(&mut out, i);
+        let hex: Buf<u8> = Buf::new();
+        {
+            with ToBuf(&mut hex);
+            for &b in &out { f"{b:02x}".fmt() }
+        };
+        assert_eq(&hex[..], want.as_bytes())
+    }
+}

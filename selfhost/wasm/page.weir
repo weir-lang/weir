@@ -1,0 +1,97 @@
+// The code of one function as it is written: its bytes, the calls in it, whose numbers come last, and
+// the locals its instructions take beside those its values have.
+//
+// What an instruction leaves in a local and the next one reads is not read again: `Body`'s handler
+// looks back at what it wrote since code was last jumped to, and takes pairs that undo each other
+// out.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use wasm::ins::{Body, Ins, Ty, encode, put_leb, put_len};
+
+pub struct Page {
+    pub bytes: Buf<u8>,
+    // Where each call's number is to come, and whose.
+    pub calls: Buf<(usize, u32)>,
+    // The locals no value has, and whether one is taken. They are numbered from `first` on.
+    pub spares: Buf<(Ty, Bool)>,
+    pub first: u32,
+    // The instructions since the last that code may come to from elsewhere, each with where it is.
+    recent: Buf<(usize, Ins)>,
+}
+
+impl Page {
+    pub fn new(first: u32) -> Page with Alloc {
+        Page { bytes: Buf::new(), calls: Buf::new(), spares: Buf::new(), first, recent: Buf::new() }
+    }
+
+    fn write(&mut self, i: Ins) with Alloc, Panic {
+        let at = self.bytes.len();
+        match i {
+            Ins::Call(n) => {
+                self.bytes.push(0x10);
+                self.calls.push((at + 1, n))
+            },
+            _ => encode(&mut self.bytes, i),
+        };
+        if i is Ins::Block | Ins::Loop | If | Ins::End {
+            self.recent.clear()
+        } else {
+            self.recent.push((at, i))
+        }
+    }
+
+    // Takes the last instruction back.
+    fn back(&mut self) with Free {
+        if let Some((at, _)) = self.recent.pop() { self.bytes.truncate(at) }
+    }
+
+    fn put(&mut self, i: Ins) with Alloc, Panic {
+        let last = self.recent.last().map(|r| r.1);
+        match (last, i) {
+            (Some(Set(a)), Get(b)) if a == b => {
+                self.back();
+                self.write(Tee(a))
+            },
+            (Some(Tee(a)), Set(b)) if a == b => {
+                self.back();
+                self.write(Set(a))
+            },
+            (Some(Tee(a)), Ins::Drop) => {
+                self.back();
+                self.write(Set(a))
+            },
+            // To where it is, or to nowhere.
+            (Some(Get(a)), Set(b)) if a == b => self.back(),
+            (Some(Get(_) | Const32(_) | Const64(_)), Ins::Drop) => self.back(),
+            _ => self.write(i),
+        }
+    }
+}
+
+pub handler Writing(mut p: &mut Page) for Body with Alloc, Panic {
+    fn ins(i) {
+        self.p.put(i)
+    }
+    fn table(to, other) {
+        let out = &mut self.p.bytes;
+        out.push(0x0E);
+        put_len(out, to.len());
+        for &n in to { put_leb(out, u64::from(n)) };
+        put_leb(out, u64::from(other));
+        self.p.recent.clear()
+    }
+    fn spare(t) {
+        let first = self.p.first;
+        for s in &mut self.p.spares, k in first.. {
+            if s.0 == t && !s.1 {
+                s.1 = true;
+                return k
+            }
+        }
+        self.p.spares.push((t, true));
+        first + self.p.spares.len().wrap::<u32>() - 1
+    }
+    fn done() {
+        for s in &mut self.p.spares { s.1 = false }
+    }
+}
