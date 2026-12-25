@@ -163,6 +163,8 @@ module.exports = grammar({
     // `ensures V(…) =>`: a guard's pattern, or a call in a fact term until `=>` (parse.rs
     // `at_guard` looks past the `)`).
     [$._struct_name, $.struct_pattern],
+    // `ensures a < b, {`: the body, or a fact that starts with a block.
+    [$.ensures_clause],
     // `if x is S { … }`: a struct pattern, or `S` and the body (parse.rs `bare_pattern`).
     [$._pattern_alt, $.struct_pattern],
     [$._expression, $._pattern_alt],
@@ -965,7 +967,7 @@ module.exports = grammar({
     _type_path: $ => choice(alias($.identifier, $.type_identifier), $.scoped_type_identifier),
 
     scoped_type_identifier: $ => seq(
-      field('path', $._path),
+      field('path', choice($._path, alias($._path_word, $.identifier))),
       '::',
       field('name', alias($.identifier, $.type_identifier)),
     ),
@@ -1053,7 +1055,7 @@ module.exports = grammar({
     ),
 
     // `resume::held(3)`: a word that starts an expression names a module before `::`.
-    _path_word: _ => choice('new', 'destroy', 'forget', 'discard', 'cancel', 'resume', 'par'),
+    _path_word: _ => choice('new', 'destroy', 'forget', 'discard', 'cancel', 'resume', 'par', 'comptime'),
 
     // `f::<T>`, `Simd::<f32, 4>`: a path with type arguments, before a call or a `::op`.
     generic_function: $ => seq(
@@ -1067,7 +1069,14 @@ module.exports = grammar({
     block: $ => seq(
       '{',
       repeat($._statement),
-      optional(field('value', choice($._expression, $.assignment_expression))),
+      optional(choice(
+        field('value', choice($._expression, $.assignment_expression)),
+        // A local `is` after a statement that ends in `}`, where the word is no operator.
+        prec(PREC.block_statement, seq(
+          $._blocklike_expression,
+          field('value', alias('is', $.identifier)),
+        )),
+      )),
       '}',
     ),
 
@@ -1401,7 +1410,11 @@ module.exports = grammar({
 
     dyn_expression: $ => seq('dyn', optional($.mutable_specifier), $.closure_expression),
 
-    return_expression: $ => prec.right(seq('return', optional($._expression))),
+    // `return is` returns a local `is`: no `return` is an operand of the operator.
+    return_expression: $ => prec.right(seq(
+      'return',
+      optional(choice($._expression, alias('is', $.identifier))),
+    )),
 
     break_expression: $ => prec.right(seq('break', optional($.label), optional($._expression))),
 
@@ -1582,8 +1595,7 @@ module.exports = grammar({
     _pattern_alt: $ => choice(
       '_',
       $.identifier,
-      // A local `par`, a word here for the pattern `par::V`.
-      prec(-3, alias('par', $.identifier)),
+      $._contextual_identifier,
       $.scoped_identifier,
       $.integer_literal,
       $.byte_literal,
