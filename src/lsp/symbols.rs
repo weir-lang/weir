@@ -65,6 +65,7 @@ fn item_symbol(item: &ast::Item, lines: &Lines<'_>) -> Json {
         ast::ItemKind::Effect(e) => sym(&e.name, SymbolKind::Interface, Vec::new()),
         ast::ItemKind::Handler(h) => sym(&h.name, SymbolKind::Class, Vec::new()),
         ast::ItemKind::Limit(b) => sym(&b.name, SymbolKind::TypeParameter, Vec::new()),
+        ast::ItemKind::Row(r) => sym(&r.name, SymbolKind::Interface, Vec::new()),
         ast::ItemKind::Const(c) => sym(&c.name, SymbolKind::Constant, Vec::new()),
         ast::ItemKind::Builtin(b) => match b.form {
             ast::BuiltinForm::Fn { .. } => sym(&b.name, SymbolKind::Function, Vec::new()),

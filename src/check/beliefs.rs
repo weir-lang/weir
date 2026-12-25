@@ -208,6 +208,7 @@ pub(super) fn render_summary(f: Callee, s: &InstSummary) -> String {
     let x = |e: &bool| if *e { "!" } else { "" };
     let loans = (l.caps.iter())
         .map(|(a, b, e)| format!("{}{}->{}", cap(a), x(e), cap(b)))
+        .chain((l.over.iter()).map(|(a, b, e)| format!("{}{}->over {}", cap(a), x(e), cap(b))))
         .chain((l.calls.iter()).map(|(a, g, e)| format!("{}{}->{g}()", cap(a), x(e))));
     // Printed only where there is one, as few summaries have it (decision 1500).
     let tokens = match s.holds_tokens.is_empty() {

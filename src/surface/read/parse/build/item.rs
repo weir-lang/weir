@@ -25,6 +25,7 @@ impl<'s> Builder<'s> {
                 }
                 SyntaxKind::Effect
                 | SyntaxKind::LimitItem
+                | SyntaxKind::RowItem
                 | SyntaxKind::Struct
                 | SyntaxKind::Enum
                 | SyntaxKind::Fn
@@ -103,6 +104,9 @@ impl<'s> Builder<'s> {
             SyntaxKind::LimitItem => Some(
                 "a limit, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
             ),
+            SyntaxKind::RowItem => Some(
+                "a named row, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
+            ),
             SyntaxKind::Struct => Some(
                 "a struct, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
             ),
@@ -130,6 +134,10 @@ impl<'s> Builder<'s> {
             _ if builtin => ItemKind::Builtin(self.builtin_decl(n)),
             SyntaxKind::Effect => ItemKind::Effect(self.effect_decl(n)),
             SyntaxKind::LimitItem => ItemKind::Limit(self.limit_item(n)),
+            SyntaxKind::RowItem => ItemKind::Row(RowItem {
+                name: self.first_ident(n),
+                atoms: self.row_in(n),
+            }),
             SyntaxKind::Struct => ItemKind::Struct(self.struct_decl(n)),
             SyntaxKind::Enum => ItemKind::Enum(self.enum_decl(n)),
             SyntaxKind::Fn => ItemKind::Fn(self.fn_decl(n)),

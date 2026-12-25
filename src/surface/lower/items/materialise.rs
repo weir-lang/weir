@@ -478,6 +478,10 @@ pub(super) fn materialise<'a>(
                     Some(r.add(unit(Role::Plain, whole), [b.name.name.as_str()])),
                     Vec::new(),
                 ),
+                ast::ItemKind::Row(x) => (
+                    Some(r.add(unit(Role::Plain, whole), [x.name.name.as_str()])),
+                    Vec::new(),
+                ),
                 ast::ItemKind::Effect(e) => {
                     let names = std::iter::once(e.name.name.as_str())
                         .chain(e.ops.iter().map(|o| o.name.name.as_str()));

@@ -25,7 +25,7 @@ use self::load::{Loading, Root, place, same_file, std_file, std_uses};
 #[cfg(test)]
 pub(crate) use self::lower::VIEW_METHODS;
 pub use self::lower::builtin_methods;
-pub(crate) use self::lower::{ROUTES, Route, RouteKind};
+pub(crate) use self::lower::{ROUTES, Route, RouteKind, RowUse};
 use self::nav::Nav;
 pub use self::partial::PartialTypes;
 use self::read::ast::{self, Bodies};
@@ -796,6 +796,8 @@ pub struct NameRecords {
     pub panic_rows: BTreeMap<ItemId, EditFix>,
     /// Per handler with no `Alloc`, the fix that adds it to its row.
     pub alloc_rows: BTreeMap<ItemId, EditFix>,
+    /// Each named row written in a `with` row, by its file and offset there.
+    pub(crate) row_uses: HashMap<(FileId, u32), lower::RowUse>,
 }
 
 /// The Core W name of every item and inherent method of a surface program, by its path: the
@@ -885,6 +887,14 @@ impl Names {
     /// The fix that adds `Alloc` to the row of the handler lowered as `item`, if it has none.
     pub fn alloc_row_fix(&self, item: ItemId) -> Option<&EditFix> {
         self.records.alloc_rows.get(&item)
+    }
+
+    /// The named row written at `at`, a capability parameter's place, if one is.
+    pub(crate) fn row_use(&self, sources: &SourceMap, at: Span) -> Option<&lower::RowUse> {
+        if self.records.row_uses.is_empty() {
+            return None;
+        }
+        self.records.row_uses.get(&(at.file, sources.offset(at)))
     }
 
     /// The `default` effect `core` declares, the bound a bare atom of it takes (§3).

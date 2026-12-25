@@ -152,6 +152,7 @@ impl<'p> Checker<'p> {
             // value, and with it the enclosing callbacks the body could call, their envelopes
             // and what it holds across them.
             captured: _,
+            self_fields: _,
             opaque: _,
             callbacks: _,
             pins: _,
@@ -167,6 +168,8 @@ impl<'p> Checker<'p> {
             captured_puts: _,
             holds_params,
             cap_param_uids,
+            // Its own parameters' (`loans_params`): it captures no capability.
+            param_backs: _,
             borrows_out,
             // A box's captures are its own copies (clause 3), so it writes no shape outside it.
             keeps_shapes: _,
@@ -345,6 +348,11 @@ impl<'p> Checker<'p> {
         // only the type.
         if sig.param_loans().0 != Loans::default() {
             let msg = "the boxed closure holds a borrow of a capability parameter's state where another capability parameter may enter that instance; its type does not show that, so no call can check what it supplies";
+            self.err(Rule::Dyn, span, msg);
+        }
+        // Nor one held where the backing of an owner it is handed runs.
+        if sig.loans_params() {
+            let msg = "the boxed closure holds a loan of a capability parameter where the backing of an owner it is handed runs; its type does not show that, so no call can check what it supplies";
             self.err(Rule::Dyn, span, msg);
         }
         // Nor that it hands an op of one capability parameter code entering another.

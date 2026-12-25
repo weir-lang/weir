@@ -171,7 +171,7 @@ impl<'p> Checker<'p> {
     /// likewise), or one converted losslessly (`from`), the same integer.
     pub(super) fn affine_of(&self, ctx: &Ctx, flow: &Flow, e: &Expr) -> Option<Affine> {
         // A call's result its declared result facts name (R-EnsureFact clause 3).
-        if let Some(g) = ctx.result_term(e) {
+        if let Some(g) = ctx.result_term(e, None) {
             return Some(Affine::term(g));
         }
         match &e.kind {
@@ -735,6 +735,43 @@ impl<'p> Checker<'p> {
         {
             flow.facts.assign(t, v, r.assume);
         }
+    }
+
+    /// An assignment of `rhs` to local `id`, `place`, no integer: forgets the terms it may
+    /// change, then records the length of the view it now is. `v = &v[1..]` shifts `v.len`, whose
+    /// old value the new length is told by, as `assign_place_fact` shifts a field.
+    pub(super) fn assign_local_fact(
+        &self,
+        ctx: &Ctx,
+        flow: &mut Flow,
+        (id, place): (usize, &Expr),
+        rhs: &Expr,
+    ) {
+        let (p, ty) = ctx.local_path(id);
+        let own = (self.extend_path(p, ty, [Step::field("len")]))
+            .and_then(|(p, ty)| ctx.path_term(flow, p, ty));
+        // Another term the store changes would speak of the new value: no length then.
+        let view = (self.view_len(ctx, flow, rhs)).filter(|v| match v.term {
+            Some(Term::Field(i)) if v.term != own => !self.read_out_of(ctx, flow, i, (id, place)),
+            _ => true,
+        });
+        let shift = own.filter(|_| view.is_some_and(|v| v.term == own));
+        self.forget_writes_but(ctx, flow, (place, &Footprint::All), WriteSpan::Now, shift);
+        if let (Some(t), Some(v)) = (own, view)
+            && let Some(r) = ctx.term_range(t)
+        {
+            flow.facts.assign(t, Some(v), r.assume);
+        }
+    }
+
+    /// Whether field term `i` reads local `id`, `place`, or through a borrow that may point at it.
+    fn read_out_of(&self, ctx: &Ctx, flow: &Flow, i: usize, (id, place): (usize, &Expr)) -> bool {
+        let (root, deref) = {
+            let fields = ctx.fields.borrow();
+            let q = fields.path(i);
+            (q.root, q.deref)
+        };
+        root == id || deref && self.reaches(ctx, flow, root, &self.place_storage(ctx, flow, place))
     }
 
     /// Forgets (for `WriteSpan::FromNow`, from now on) the terms a write to `place` covering
@@ -2018,7 +2055,7 @@ impl<'p> Checker<'p> {
                     let what = path.join(".");
                     let msg = match &e.guard {
                         None => format!(
-                            "`{what}` in `ensures` is not the integer result or an integer field path of it: `{}` returns `{}`{}",
+                            "`{what}` in `ensures` is not the integer result, an integer field path of it or the `len` of a view: `{}` returns `{}`{}",
                             p.name,
                             p.ret,
                             self.guard_hint(p.ret)
@@ -2165,11 +2202,18 @@ impl<'p> Checker<'p> {
     }
 
     /// The type of the integer field path `fields` of a result of type `ret` (`ret` itself
-    /// for none), through struct fields.
+    /// for none), through struct fields, a view's or `Str`'s `len` among them.
     fn result_path_ty(&self, ret: &Ty, fields: &[String]) -> Option<Ty> {
         let Some((first, rest)) = fields.split_first() else {
             return int_range(ret).is_some().then(|| ret.clone());
         };
+        let sized = match ret {
+            Ty::Borrow(_, t, _) => matches!(**t, Ty::Slice(..)),
+            _ => *ret == Ty::Str,
+        };
+        if sized && rest.is_empty() && first == "len" {
+            return Some(Ty::Fixed(IntTy::Usize));
+        }
         let Ty::Named(n, _, args) = ret else {
             return None;
         };
@@ -2995,6 +3039,9 @@ impl<'p> Checker<'p> {
     /// (`view_len`); `str_bytes(s)`'s is `s`'s, a `len` field (a `Buf`'s, a slice's or a
     /// `Str`'s) its term.
     pub(super) fn len_term(&self, ctx: &Ctx, flow: &Flow, e: &Expr) -> Option<Affine> {
+        if let Some(g) = ctx.result_term(e, Some("len")) {
+            return Some(Affine::term(g));
+        }
         let place = match &e.kind {
             ExprKind::Str(s) => return Some(Affine::constant(s.len() as i128)),
             ExprKind::ByteStr(b) => return Some(Affine::constant(b.len() as i128)),
@@ -3770,9 +3817,10 @@ impl Ctx {
     }
 
     /// The ghost term of a call's result, or of an integer field path read from it (`f(x).n`),
-    /// when the call's declared result facts name it (`assume_ensured`).
-    fn result_term(&self, e: &Expr) -> Option<Term> {
-        let mut fields = Vec::new();
+    /// `last` after what `e` reads, when the call's declared result facts name it
+    /// (`assume_ensured`).
+    fn result_term(&self, e: &Expr, last: Option<&str>) -> Option<Term> {
+        let mut fields: Vec<String> = last.into_iter().map(str::to_string).collect();
         let mut e = e;
         while let ExprKind::Field(b, f) = &e.kind {
             fields.push(f.clone());

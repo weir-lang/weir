@@ -76,6 +76,7 @@ pub enum Kind {
     Effect,
     Op,
     Limit,
+    Row,
     Struct,
     Field,
     Enum,
@@ -103,6 +104,7 @@ impl Kind {
             Kind::Effect => "effect",
             Kind::Op => "op",
             Kind::Limit => "limit",
+            Kind::Row => "row",
             Kind::Struct => "struct",
             Kind::Field => "field",
             Kind::Enum => "enum",
@@ -126,6 +128,7 @@ impl Kind {
             self,
             Kind::Effect
                 | Kind::Limit
+                | Kind::Row
                 | Kind::Struct
                 | Kind::Enum
                 | Kind::Handler
@@ -226,6 +229,7 @@ pub fn load(
         _ => loader,
     };
     let an = Analysis::load(&path, &src, loader, opts);
+    crate::package::Packages::of(&an).map_err(Refusal::Usage)?;
     if an.program().is_err() {
         let ds = diagnostics::collect(&an, diagnostics::Scope::Elaboration);
         let text = diagnostics::render(&ds, layout, an.sources());
@@ -307,7 +311,9 @@ pub fn reference(
                 return Facts::None;
             }
             let at = ItemPath(sf.module.iter().chain(item).cloned().collect());
-            let Some(core) = names.core(&at) else {
+            // A method of a type no module declares (`Int`, `Option`) is under the type alone.
+            let of_built_in = || (item.len() > 1).then(|| names.core(&ItemPath(item.to_vec())))?;
+            let Some(core) = names.core(&at).or_else(of_built_in) else {
                 return Facts::None;
             };
             match prog.interfaces.entries.get(core) {
@@ -527,6 +533,7 @@ impl Builder<'_> {
         let kind = match n.kind {
             K::Effect => Kind::Effect,
             K::LimitItem => Kind::Limit,
+            K::RowItem => Kind::Row,
             K::Struct => Kind::Struct,
             K::Enum => Kind::Enum,
             K::Fn => Kind::Fn,

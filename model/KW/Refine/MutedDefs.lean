@@ -20,7 +20,8 @@ once the arm ends, so `MI` keeps what each name is bound to (`ScpOK`) beside eve
 module
 
 public import Lean.Elab.Tactic
-public import KW.Refine.FrameInst
+public import KW.Refine.Atom
+public import KW.Refine.Lawful
 public import KW.Refine.FragFacts
 
 @[expose] public section
@@ -582,25 +583,43 @@ macro_rules | `(tactic| mut_side) => `(tactic| exact isAnswer_of _)
 
 open Lean Meta Elab Tactic in
 /-- A `do` block's join point `have jp := v; b` heading a `PS` goal, proved once: leaves `b` with
-`jp` opaque and `mut_hjp : ∀ r, PS p md (jp r) Q`, then `v`'s body. Inlining it instead copies the
-rest of the block into every jump. -/
+`jp` opaque and `mut_hjp : ∀ rs, PS p md (jp rs) Q`, then `v`'s body. Inlining it instead copies the
+rest of the block into every jump. An `if` updating `let mut` variables gives it several
+arguments, them and the branch's unit. One given a handler's interface is inlined: what comes after
+rests on the answer each jump gives it (`chkHandlerBody`). -/
 elab "mut_jp" : tactic => liftMetaTactic fun g => do
   let ty ← instantiateMVars (← g.getType)
   unless ty.isAppOfArity ``PS 5 do throwError "mut_jp: not PS"
   let .letE nm t v b _ := (ty.getArg! 3).consumeMData | throwError "mut_jp: no join point"
-  let .forallE _ γ cod _ := t | throwError "mut_jp: not a join point"
-  unless !cod.hasLooseBVars && (← isDefEq cod (← inferType (ty.getArg! 3))) do
-    throwError "mut_jp: not a join point"
   let (ps, α, p, md, Q) := (ty.getAppFn, ty.getArg! 0, ty.getArg! 1, ty.getArg! 2, ty.getArg! 4)
+  let act ← inferType (ty.getArg! 3)
+  let ok ← forallTelescope t fun xs cod => do
+    if xs.isEmpty || cod.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return false
+    if ← xs.anyM fun x => return (← inferType x).isConstOf ``Check.HandlerIface then return false
+    isDefEq cod act
+  unless ok do throwError "mut_jp: not a join point"
   let hTy ← withLocalDeclD nm t fun j => do
-    let hjTy ← withLocalDeclD `r γ fun r => mkForallFVars #[r] (mkApp5 ps α p md (mkApp j r) Q)
+    let hjTy ← forallTelescope t fun xs _ => mkForallFVars xs (mkApp5 ps α p md (mkAppN j xs) Q)
     withLocalDeclD `mut_hjp hjTy fun hj => mkForallFVars #[j, hj] (mkApp5 ps α p md (b.instantiate1 j) Q)
-  let hvTy ← withLocalDeclD `r γ fun r => mkForallFVars #[r] (mkApp5 ps α p md (v.beta #[r]) Q)
+  let hvTy ← forallTelescope t fun xs _ => mkForallFVars xs (mkApp5 ps α p md (v.beta xs) Q)
   let h ← mkFreshExprSyntheticOpaqueMVar hTy
   let hv ← mkFreshExprSyntheticOpaqueMVar hvTy
   g.assign (mkApp2 h v hv)
   let (_, g1) ← h.mvarId!.introN 2 [nm, `mut_hjp]
   return [g1, hv.mvarId!]
+
+open Lean Meta Elab Tactic in
+/-- A value `have` heading a `PS` goal's action, substituted there alone: `dsimp only` would
+inline every join point after it too, and `split`, tried before it, would split what lies below,
+each time with a copy of the whole block. -/
+elab "mut_have" : tactic => liftMetaTactic fun g => do
+  let ty ← instantiateMVars (← g.getType)
+  unless ty.isAppOfArity ``PS 5 do throwError "mut_have: not PS"
+  let .letE _ t v b _ := (ty.getArg! 3).consumeMData | throwError "mut_have: no have"
+  if (← whnfR t).isForall then throwError "mut_have: a join point"
+  let ty' := mkApp5 ty.getAppFn (ty.getArg! 0) (ty.getArg! 1) (ty.getArg! 2) (b.instantiate1 v)
+    (ty.getArg! 4)
+  return [← g.replaceTargetDefEq ty']
 
 open Lean Elab Tactic in
 /-- `atom ps` in the main goal's local context: a `PS` goal's mode may be a local of the goal,
@@ -610,6 +629,7 @@ elab "mut_atomps" : tactic => withMainContext do evalTactic (← `(tactic| atom 
 macro_rules
   | `(tactic| mut_tac) => `(tactic| repeat' (first
       | mut_jp
+      | mut_have
       | (intro _a _h; subst _a)
       | (with_reducible intro)
       | (with_reducible apply mut_bind; with_reducible (first | mut_atomps | mut_atom))

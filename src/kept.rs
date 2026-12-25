@@ -22,8 +22,8 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::cache::{CHECK as PREFIX, read_entry as read, write_entry};
-use crate::cache::{binary, cache_dir, enabled, field, maybe, owner, seal, tidy, unseal};
+use crate::cache::{Kept, read_entry as read, write_entry};
+use crate::cache::{binary, cache_dir, enabled, field, maybe, owner, seal, unseal};
 use crate::check::{Literals, decode_facts, encode_run_facts};
 use crate::sha256::Sha256;
 use crate::surface::{LoadOptions, Loader, PackageRoot};
@@ -31,8 +31,6 @@ use crate::surface::{LoadOptions, Loader, PackageRoot};
 /// The entry layout's version: bumped when it, or what of `Literals` a run reads, changes.
 const FORMAT: u32 = 2;
 const MAGIC: &[u8] = b"weir-check\n";
-/// Entries kept at most: a write past it removes the least recently used.
-const MAX_ENTRIES: usize = 1024;
 /// `0` turns the cache off (docs/commands.md).
 const SWITCH: &str = "WEIR_CHECK_CACHE";
 /// The variables in the key: where fetched dependencies live (`package::lock::home`), and the
@@ -40,12 +38,11 @@ const SWITCH: &str = "WEIR_CHECK_CACHE";
 const KEY_VARS: [&str; 4] = ["WEIR_HOME", "XDG_CACHE_HOME", "HOME", "WEIR_SCHEMA_MUTANT"];
 
 /// A program's key (the binary, the cache's format, the key's variables, the load's options and
-/// every text the load read, by name) and the cache directory its entry is in, made by `owner`.
+/// every text the load read, by name) and the cache directory its entry is in.
 #[derive(Debug)]
 pub struct Key {
     hash: String,
     dir: PathBuf,
-    owner: u32,
 }
 
 /// `inner`, recording every answer it gives into the key of the program loaded through it.
@@ -76,11 +73,7 @@ impl<'a> Recorder<'a> {
     pub fn key_in(self, dir: PathBuf, path: &str, src: &str, opts: LoadOptions) -> Option<Key> {
         let vars = KEY_VARS.map(std::env::var_os);
         let hash = self.digest(&binary()?, &vars, path, src, opts);
-        Some(Key {
-            hash,
-            dir,
-            owner: owner()?,
-        })
+        Some(Key { hash, dir })
     }
 
     /// The key's hash for the binary whose build id is `binary` under `vars` (`KEY_VARS`' values).
@@ -150,16 +143,14 @@ impl Loader for Recorder<'_> {
 /// The run facts kept under `key`, when an intact entry of this format holds them; its use
 /// refreshes its time, which eviction reads.
 pub fn kept(key: &Key) -> Option<Literals> {
-    decode(&read(&key.dir.join(format!("{PREFIX}{}", key.hash)))?, key)
+    decode(&read(&Kept::Check.path(&key.dir, &key.hash))?, key)
 }
 
 /// Keeps `lits`' run facts under `key`, unless one of their types does not read back as
 /// itself.
 pub fn keep(key: &Key, lits: &Literals) {
-    if let Some(bytes) = encode(key, lits)
-        && write_entry(&key.dir, PREFIX, &key.hash, &bytes)
-    {
-        tidy(&key.dir, key.owner, PREFIX, MAX_ENTRIES);
+    if let Some(bytes) = encode(key, lits) {
+        write_entry(&key.dir, Kept::Check, &key.hash, &bytes);
     }
 }
 
@@ -334,7 +325,6 @@ mod tests {
         Key {
             hash: format!("{n:064x}"),
             dir: dir.to_path_buf(),
-            owner: owner().unwrap_or(0),
         }
     }
 
@@ -391,7 +381,7 @@ mod tests {
         let tmp = Scratch::in_temp(SCRATCH).expect("scratch");
         let k = key(9, tmp.path());
         keep(&k, &facts());
-        let path = tmp.path().join(format!("{PREFIX}{}", k.hash));
+        let path = Kept::Check.path(tmp.path(), &k.hash);
         let old = SystemTime::now() - Duration::from_secs(3600);
         let f = fs::File::options().write(true).open(&path).expect("open");
         f.set_modified(old).expect("age");

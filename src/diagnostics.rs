@@ -861,8 +861,20 @@ fn check(sm: &SourceMap, prog: &Program, names: Option<&Names>, d: &Diag) -> Dia
     if names.is_some() {
         out.fixes.extend(dyn_fix(sm, prog, d));
     }
-    if let Some(at) = d.unused_cap() {
-        out.fixes.extend(delete_cap(sm, at));
+    let named = names.and_then(|n| n.row_use(sm, d.span));
+    if let Some(u) = named {
+        let row = rename(sm, d.span, &format!("`{}`", u.row)).into_owned();
+        let atoms: Vec<&str> = u.atoms.iter().filter_map(|a| sm.slice(a.written)).collect();
+        if let Some(first) = u.atoms.first() {
+            out.notes.push(Note {
+                location: location(sm, first.written),
+                message: format!("row {row} is `{}`", atoms.join(", ")),
+            });
+        }
+    }
+    if let Some((at, effect)) = d.unused_cap() {
+        let rest = named.and_then(|u| spell_out(sm, at, u, effect));
+        out.fixes.extend(rest.or_else(|| delete_cap(sm, at)));
     }
     // R-Bound at a `pub` function's capability parameter: declare the bound it names (design
     // §3.5); machine-applicable only where that keeps every other verdict.
@@ -943,6 +955,35 @@ fn check(sm: &SourceMap, prog: &Program, names: Option<&Names>, d: &Diag) -> Dia
             .retain(|f| !f.edits.iter().any(|e| std(&e.location)));
     }
     out
+}
+
+/// R-UnusedCap at the named row `u` written at `at`: its atoms but `effect`'s in its place. None
+/// where it stands for nothing else, whose name goes as an atom does.
+fn spell_out(sm: &SourceMap, at: Span, u: &crate::surface::RowUse, effect: &str) -> Option<Fix> {
+    let gone = u.atoms.iter().position(|a| a.effect == effect)?;
+    let rest = || (u.atoms.iter().enumerate()).filter(move |&(i, _)| i != gone);
+    let texts: Option<Vec<String>> = rest()
+        .map(|(_, a)| {
+            let after = Span {
+                lo: a.name.hi,
+                ..a.written
+            };
+            let name = a.spelled.as_deref().or_else(|| sm.slice(a.name))?;
+            Some(format!("{name}{}", sm.slice(after)?))
+        })
+        .collect();
+    let new_text = texts.filter(|t| !t.is_empty())?.join(", ");
+    Some(Fix {
+        class: match rest().all(|(_, a)| a.spelled.is_some()) {
+            true => FixClass::MachineApplicable,
+            false => FixClass::Suggestion,
+        },
+        title: format!("write the rest of `{}`: `{new_text}`", sm.slice(at)?),
+        edits: vec![TextEdit {
+            location: location(sm, at),
+            new_text,
+        }],
+    })
 }
 
 /// R-UnusedCap: delete the unused capability parameter `at`, a Core W `c: E` of a `[…]` list

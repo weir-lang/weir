@@ -936,8 +936,7 @@ fn tf() with Panic { if b() == 2 { Panic.panic(\"two\") } }
         let an = Analysis::load("t.weir", SRC, &NoFiles, OPTS);
         let idx = an.accepted().expect("accepted");
         let dir = tmp.path().to_path_buf();
-        let memo =
-            outcomes::Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", dir, 0).expect("memo");
+        let memo = outcomes::Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", dir).expect("memo");
         let coins = CoinPath::default();
         let key = memo.key(name, &coins).expect("a key");
         before(&memo, &key);

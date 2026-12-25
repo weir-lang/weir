@@ -7,7 +7,9 @@
 # product matrices with `WEIR` unset; a merge changing src/ runs no mutation pass and no fixed
 # mutation set (`mutants-owed`, `mutate-set` and the driver are stubs that leave a marker) and
 # leaves `refs/weir/mutated` where it was; a merge changing model/ runs `just model`, whose failure refuses the landing, and one
-# changing nothing there does not; a merge changing model/, the checker or a matrix runs `just
+# changing nothing there does not; the proofs start before the build ends, in a copy of model/; a
+# merge moving a std module runs `std_demand`, which any other leaves to the background; a merge
+# changing model/, the checker or a matrix runs `just
 # model-matrices-diff` (whole, or over the matrices it changes), whose failure refuses the landing,
 # and a docs-only one does not; a merge changing src/ checks the wasm playground crate, whose
 # failure refuses the landing, and a docs-only one does not; a branch that moves while it is gated
@@ -128,10 +130,12 @@ else
 fi
 EOF
 cp "$work/bins/a" "$work/bins/b"
-chmod +x "$work/bin/cargo" "$work/bin/rustc" "$work/bins/a" "$work/bins/b"
+# A sweep left to the background but where a std module moves; it leaves what it was told.
+printf '#!/bin/sh\necho "$WEIR_STD_DEMAND_SINCE" >>"$LAND_TEST_DEMAND"\n' >"$work/bins/std_demand"
+chmod +x "$work/bin/cargo" "$work/bin/rustc" "$work"/bins/*
 # `WEIR` set here: the landing must run the matrices on its own build, so the stub fails if it sees it.
 export PATH="$work/bin:$PATH" LAND_TEST_SLOW="$work/slow.pid" LAND_TEST_MATRICES="$work/matrices" LAND_TEST_MUTATION="$work/mutation" LAND_TEST_MODEL="$work/model" LAND_TEST_MMD="$work/mmd" LAND_TEST_PLAY="$work/play" LAND_TEST_REPO="$repo" WEIR=/nonexistent
-export LAND_TEST_BINS="$work/bins" LAND_TEST_PLAYPID="$work/play.pid" LAND_TEST_B_DONE="$work/b.done" LAND_TEST_RAN="$work/ran" LAND_TEST_MDIFF="$work/mdiff"
+export LAND_TEST_BINS="$work/bins" LAND_TEST_PLAYPID="$work/play.pid" LAND_TEST_B_DONE="$work/b.done" LAND_TEST_RAN="$work/ran" LAND_TEST_MDIFF="$work/mdiff" LAND_TEST_DEMAND="$work/demand"
 
 cd "$repo"
 git init -q -b master
@@ -156,10 +160,10 @@ matrices *args:
     echo "{{args}}" >>"$LAND_TEST_MATRICES"
     [ -z "${WEIR+x}" ] || { echo "matrices: WEIR is set"; exit 1; }
     case " {{args}} " in *" hole "*) exit 1 ;; esac
-model:
+model dir="model":
     #!/usr/bin/env bash
-    echo run >>"$LAND_TEST_MODEL"
-    ! grep -rqs BADPROOF model
+    echo "{{dir}} $([ -e target/land/5.log ] && echo late)" >>"$LAND_TEST_MODEL"
+    ! grep -rqs BADPROOF {{dir}}
 model-matrices-diff *names:
     #!/usr/bin/env bash
     echo "run:{{names}}" >>"$LAND_TEST_MMD"
@@ -175,9 +179,10 @@ EOF
 cp "$here/scripts/land_dispatch.sh" "$here/scripts/land_sched.py" "$here/scripts/land_reads.py" "$here/scripts/land_generated.py" scripts/
 printf '%s\n' /target >.gitignore
 echo 'fn f() {}' >src/lib.rs
+mkdir -p std/net && echo m >std/net/m.weir
 echo facts >src/stdlib/checked.txt
 : >tests/cli/inline-hints.elab
-echo '// a' >tests/a.rs; echo '// b' >tests/b.rs
+echo '// a' >tests/a.rs; echo '// b' >tests/b.rs; echo '// demand' >tests/std_demand.rs
 echo 'case a' >tests/corpus/accept/a.w
 printf '# by hand\n**tests/corpus/accept/a.w** ✅\n' >docs/corpus.md
 echo '<!-- n:accept -->1<!-- /n --> cases' >README.md
@@ -280,7 +285,8 @@ c=$(land docs-only)
 [ ! -e "$LAND_TEST_MMD" ] || fail "docs-only: a merge changing no model, checker or matrix ran \`just model-matrices-diff\`"
 c=$(land proof)
 [ "$c" = 0 ] && [ "$(tail -n1 "$work/out")" = "land: ok" ] || fail "proof: exit $c"
-[ -s "$LAND_TEST_MODEL" ] || fail "proof: a merge changing model/ did not run \`just model\`"
+[ "$(cat "$LAND_TEST_MODEL")" = "target/proofs/model " ] || fail "proof: a merge changing model/ was to run \`just model\` once, over a copy, before the build ended: \`$(cat "$LAND_TEST_MODEL" 2>/dev/null)\`"
+[ -e "$repo-landing/target/proofs/model/T.lean" ] || fail "proof: the copy proved is not the merge's model/"
 [ "$(cat "$LAND_TEST_MMD")" = "run:" ] || fail "proof: a merge changing model/ did not run \`just model-matrices-diff\` whole"
 # A commit made on the branch while it is gated stays out of the merge, and the landing says so.
 gated=$(git rev-parse moving) start=$(git rev-parse HEAD)
@@ -319,6 +325,13 @@ c=$(land src-moves)
 [ "$c" = 0 ] && [ "$(ran)" = "a b " ] || fail "src-moves: exit $c, or a merge changing src/ did not run every binary"
 ! grep -q 'kept from' "$work/out" || fail "src-moves: a merge changing src/ kept a verdict"
 [ -s "$LAND_TEST_MDIFF" ] || fail "src-moves: model-diff did not run"
+rm -f "$LAND_TEST_MDIFF"
+# `std_demand` runs over the std modules a merge moves, and only then (decision 16407).
+[ ! -e "$LAND_TEST_DEMAND" ] || fail "a merge moving no std module ran std_demand"
+start=$(git rev-parse HEAD)
+branch std-moves 'echo "m, moved" >std/net/m.weir'
+c=$(land std-moves)
+[ "$c" = 0 ] && [ "$(ran)" = "a b " ] && [ "$(cat "$LAND_TEST_DEMAND" 2>/dev/null)" = "$start" ] || fail "std-moves: exit $c, or a merge moving a std module did not run std_demand since $start"
 rm -f "$LAND_TEST_MDIFF"
 branch half 'echo BINFAIL >tests/a.rs; echo "// b, moved" >tests/b.rs'
 expect_refused half 1 'failed: '

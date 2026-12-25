@@ -85,9 +85,12 @@ def resolve(repo):
             left.append(path)
         else:
             done.append((path, text))
-    if left or not done:
+    if left:
         print("conflicts to resolve by hand: " + " ".join(left))
         return 1
+    # rerere may have settled every one, by a resolution recorded in this repository.
+    if not done:
+        return 0 if git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD", ok=(0, 1)) else 1
     for path, text in done:
         (Path(repo) / path).write_text(text)
         git(repo, "add", "--", path)

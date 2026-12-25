@@ -2988,3 +2988,37 @@ The runtime written in Weir (`selfhost/rt/`, 46 modules) names what the language
 ### 30.6 Cases
 
 Accept: **A-static-counter** (an `Atomic<u64>` counted from two `par` branches), **A-static-enum-first-empty**, **A-unsafe-fn**, **A-ptr-addr-cast**, **A-link-struct-atomic**, **A-link-shared-symbol**, **A-export-called**. Reject: **R-static-zeros** and **R-static-holds** (W-Static), **R-unsafe-fn-call** and **R-unsafe-fn-value** (R-UnsafeScope), **R-link-symbol** and **R-link-pointer-forms** (W-Link), **R-export-form**, **R-export-root**, **R-export-types**.
+
+---
+
+## 31. A name for a row (built, round r15753; decision 16520; surface.md §3 "Named rows")
+
+`Alloc, Panic, Syntax, Fail` ends 157 signatures of `selfhost/`, `Alloc, Panic, Report, Refuse` 71 and `Alloc, Panic, Code, Refuse` 54; the runtime's reactor repeats eight effects before nine functions, 80 of its 2,800 lines.
+
+```
+pub row Device = Alloc {alloc: tail}, Bells, Epoll, std::net::Net;
+
+fn step(d: &mut Dev) with Device, Panic { … }
+```
+
+**The item.** `[ "pub" ] "row" name "=" ratom ( "," ratom )* ";"`. In a `with` row, `Device` stands for its atoms, in their order and with the bounds written on them, as if written there. It is gone before Core W: no Core W form, no rule of core.md, nothing for a handler to handle. An associated row (`row E;` in a trait, `T::E`) keeps its meaning and its place, and an `impl` gives it one by its own `with Device`.
+
+1. *Names.* It is in the module's one name space with effects, traits and limits, private or `pub`, imported by `use` as they are. Its atoms resolve where it is declared, so a private effect in a `pub row` is what it is in a `pub fn`'s signature.
+2. *What it lists.* Effects with their type arguments and bounds, and other rows, in no cycle. Not a binder (`up: Alloc`), which would bring a name no signature shows; not a region but `heap`, which is all it could name; not `reserve`, which is a function's to say; not a limit.
+3. *Overlap.* An atom two rows bring, or a row and the signature, is one capability when the effect, arguments, region and bound are the same: `with Lexer, Printer` where both hold `Alloc` is the common case. Where the bounds differ it is `S-Name` at the second, naming both.
+4. *Where.* In every `with`: a function's, a method's, a trait's method's, a handler's, drop glue's, a `fn` or `dyn Fn` type's, a closure's. Rows are compared after expansion, so a trait's method may say `with Device` and its `impl` list the atoms. Elsewhere it is `S-Name`, saying what it is: `within Device` (a limit says what may not happen, a row what is needed), `handler H for Device`, a `names only { … }` list, a `weir.pkg` ceiling.
+5. *Unused.* R-UnusedCap stays per atom: `with Device` on a function that never reaches `Epoll` is refused there. So a named row is exact, a name for what a family of functions all need, and does not grow into a word for "everything".
+6. *Generic in types or effects:* no. None of the 282 signatures above wants it, and it can be added with no change to these.
+
+**What is shown.** A message names the effect, at `Device` in the signature, and a note at the item says what `Device` is. R-UnusedCap's fix writes `Device`'s other atoms in its place, `machine-applicable` where the file can name each. The committed `.iface`, `weir interface` and Core W print the atoms: they are what a caller is checked against, and an edit of `Device` shows as a change of each `pub fn` that names it, which it is. `weir doc` prints the signature as written, `Device` linked to its item.
+
+| Elsewhere | What it taught |
+|---|---|
+| Koka: `alias io = <exn, ioc>`, `alias pure = <exn, div>` | the same expansion, over rows that are sets. `io` holds exception, divergence, non-determinism, console, net, files, UI and global state, so `: io` says little. Weir's clause 5 keeps a name from saying more than the body does |
+| Effekt: `effect Pretty = { Emit, Layout, LayoutChoice }` | written as an effect, so a handler could name the alias: that crashed the compiler (effekt#1318). A keyword of its own here, and clause 4's refusal |
+| Rust: `trait Alias = A + B;` (RFC 1733) | its tracking issue (rust#41517) is open since 2017. A bound may stand in an `impl`, a `dyn` and a `where`; a `row` in one place, after `with` |
+| `effect Device : Alloc, Bells {}` in Weir today | no substitute: one capability, which some handler must provide whole |
+
+**Declined.** An alias that merges two bounds into the weaker or the stronger: a reader would have to compute it. `with Device - Epoll`: a subset is a name of its own. A type alias, which Weir refuses: a struct gives a type a name, and nothing gives a row one.
+
+**Cases.** Accept: **A-row-alias** (each place of clause 4, a row of rows, an `impl` that lists the atoms), **A-row-alias-overlap**. Reject: **S-row-alias-forms** (clauses 1, 2 and 4), **S-row-alias-bounds-differ**, **R-row-alias-unused**. Across modules: tests/cli.rs `a_named_row_crosses_modules`.

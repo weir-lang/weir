@@ -805,7 +805,7 @@ impl<'s> Builder<'s> {
         bounds
     }
 
-    fn row_in(&self, n: &Node) -> Vec<RowAtom> {
+    pub(super) fn row_in(&self, n: &Node) -> Vec<RowAtom> {
         let Some(r) = n.child_node(SyntaxKind::Row) else {
             return Vec::new();
         };
@@ -866,6 +866,7 @@ impl<'s> Builder<'s> {
             with,
             gap: None,
             comma: None,
+            by: None,
         }
     }
 

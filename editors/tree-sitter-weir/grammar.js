@@ -187,6 +187,7 @@ module.exports = grammar({
     [$.array_type, $._literal],
     // `dyn[c](x)` calls a local `dyn` with a capability; `dyn[0]` indexes it.
     [$._contextual_identifier, $._contextual_callee],
+    [$._contextual_identifier, $._pattern_alt],
   ],
 
   rules: {
@@ -328,6 +329,7 @@ module.exports = grammar({
     _item: $ => choice(
       $.effect_item,
       $.limit_item,
+      $.row_item,
       $.struct_item,
       $.enum_item,
       $.function_item,
@@ -423,6 +425,17 @@ module.exports = grammar({
       field('name', $.identifier),
       '=',
       $.bound_expression,
+      ';',
+    ),
+
+    // `row Device = Alloc, Bells;`: a name for a row's atoms (surface.md §3 "Named rows").
+    row_item: $ => seq(
+      repeat($.attribute_item),
+      optional($.visibility_modifier),
+      'row',
+      field('name', alias($.identifier, $.type_identifier)),
+      '=',
+      sepTrailing1($.row_atom, ','),
       ';',
     ),
 
@@ -1038,7 +1051,7 @@ module.exports = grammar({
     ),
 
     // `resume::held(3)`: a word that starts an expression names a module before `::`.
-    _path_word: _ => choice('new', 'destroy', 'forget', 'discard', 'cancel', 'resume'),
+    _path_word: _ => choice('new', 'destroy', 'forget', 'discard', 'cancel', 'resume', 'par'),
 
     // `f::<T>`, `Simd::<f32, 4>`: a path with type arguments, before a call or a `::op`.
     generic_function: $ => seq(
@@ -1556,6 +1569,8 @@ module.exports = grammar({
     _pattern_alt: $ => choice(
       '_',
       $.identifier,
+      // A local `par`, a word here for the pattern `par::V`.
+      prec(-3, alias('par', $.identifier)),
       $.scoped_identifier,
       $.integer_literal,
       $.byte_literal,

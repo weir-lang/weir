@@ -63,7 +63,8 @@ EOF
     chmod +x "$1"
 }
 # The test binaries a landing leaves to `just background`'s `check` on master (decision 16340):
-# sweeps that set a landing's length, a third of its CPU-seconds, and refused none on record.
+# sweeps that set a landing's length, a third of its CPU-seconds, and refused none on record. The
+# recipe takes `std_demand` out where the merge moves a std module (decision 16407).
 later=" steps por incremental_sweep std_base std_demand steer fmt_widths "
 # `queue_bins <tree>`: every binary the capture under $cap/run holds but those of `later`, queued
 # as `t:<name>`.

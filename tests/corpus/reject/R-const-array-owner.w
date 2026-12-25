@@ -4,12 +4,14 @@
 struct P: forget { x: Int }
 struct Held: forget { ps: Array[2] Box[heap] P }
 struct Homed: destruct { b: Box[home] P, o: Pool }
+fn held() -> Option<Held> { None<Held> }
+fn homed() -> Option<Array[1] Homed> { None<Array[1] Homed> }
 // --- case ---
-//~ ERROR W-Const @11
-//~ ERROR W-Const @12
 //~ ERROR W-Const @13
+//~ ERROR W-Const @14
+//~ ERROR W-Const @15
 const BOXES: Array[2] Box[ct] P = [new[Alloc] P { x: 1 }, new[Alloc] P { x: 2 }];
-const HELD: Option<Held> = None<Held>;
-const HOMED: Option<Array[1] Homed> = None<Array[1] Homed>;
+const HELD: Option<Held> = held();
+const HOMED: Option<Array[1] Homed> = homed();
 fn main() -> Int { 1 }
 //| const BOXES: [Box<P>; 2] = [Box::new(P { x: 1 }), Box::new(P { x: 2 })];

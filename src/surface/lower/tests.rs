@@ -82,6 +82,7 @@ fn ratom(
         with: sp(0, 1),
         gap: None,
         comma: None,
+        by: None,
     }
 }
 

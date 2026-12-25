@@ -292,6 +292,9 @@ struct HandlerInst {
     targs: Vec<Ty>,
     effect: EffectKey,
     caps: Vec<CapId>,
+    /// Which of its handler's `state_pools` the installation holds a pool of, whose address its
+    /// frame has.
+    pools: Vec<usize>,
     ans: Option<MirTy>,
     /// An allocator's served region; else the instance's `_` where its effect's op signatures
     /// name it (R-Home clause 14): the region a perform reads their `_` as.
@@ -2139,7 +2142,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         fb.in_shield = inst.in_shield;
         fb.clause_suspends = fb.cx.kinds.kind(cl).suspends();
 
-        fb.bind_frame_caps(self_lid, frame_sname, decl, &inst.caps, &inst.shielded)?;
+        fb.bind_frame_caps(self_lid, frame_sname, decl, inst)?;
 
         for (i, p) in cl.params.iter().enumerate() {
             let pty = fb.subst_ty(&p.ty);
@@ -2546,6 +2549,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 targs: Vec::new(),
                 effect: EffectKey::of(idx, &link.effect, &[]),
                 caps,
+                pools: Vec::new(),
                 // Its ops are `tail` or `terminal`: no abort lands at the root's installation.
                 ans: None,
                 // The root's one region is the heap.

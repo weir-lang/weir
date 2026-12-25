@@ -457,6 +457,9 @@ fn eff_piece(tc: &TestCase) -> Eff {
             caps: (uids().into_iter().zip(uids()).zip(flags()))
                 .map(|((a, b), x)| (a, b, x))
                 .collect(),
+            over: (uids().into_iter().zip(uids()).zip(flags()))
+                .map(|((a, b), x)| (a, b, x))
+                .collect(),
             calls: (uids().into_iter())
                 .zip(tc.draw(gs::vecs(cb()).max_size(2)))
                 .zip(flags())
@@ -642,6 +645,7 @@ fn eff_le(a: &Eff, b: &Eff) -> bool {
         && ka.kept.is_subset(&kb.kept)
         && ka.held.is_subset(&kb.held)
         && ka.loans.caps.is_subset(&kb.loans.caps)
+        && ka.loans.over.is_subset(&kb.loans.over)
         && ka.loans.calls.is_subset(&kb.loans.calls)
         && ka.sited.names.is_subset(&kb.sited.names)
         && ka.sited.levels.is_subset(&kb.sited.levels)
@@ -1096,6 +1100,7 @@ fn head_flow(s: &HeadSpec) -> (Ctx, Flow) {
         holder: false,
         repoint: None,
         may: BTreeMap::new(),
+        below: Vec::new(),
         recv: None,
     };
     let mut ctx = Ctx::default();

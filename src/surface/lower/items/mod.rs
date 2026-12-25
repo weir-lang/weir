@@ -116,6 +116,8 @@ struct ProvidedDecl<'a> {
 struct Decls<'a> {
     effects: Vec<Decl<'a, ast::Effect>>,
     bounds: Vec<Decl<'a, ast::Limit>>,
+    /// Each `row` item by its Core W name: it lowers to nothing.
+    rows: Vec<(String, &'a ast::RowItem)>,
     structs: Vec<Decl<'a, ast::Struct>>,
     enums: Vec<Decl<'a, ast::Enum>>,
     fns: Vec<Decl<'a, ast::Fn>>,
@@ -171,6 +173,7 @@ impl<'a> Decls<'a> {
         let mut d = Decls {
             effects: Vec::new(),
             bounds: Vec::new(),
+            rows: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
             fns: Vec::new(),
@@ -293,6 +296,16 @@ impl<'a> Decls<'a> {
                     }
                     // Lowers to nothing (surface.md §3 "Built-in declarations").
                     ast::ItemKind::Builtin(_) => {}
+                    ast::ItemKind::Row(r) => match own {
+                        true => {
+                            // A second of one name is reported where the names are declared.
+                            let core = env.scope.mangle(f, &r.name.name);
+                            if !d.rows.iter().any(|(c, _)| *c == core) {
+                                d.rows.push((core, r));
+                            }
+                        }
+                        false => _ = left_out.insert(env.scope.mangle(f, &r.name.name)),
+                    },
                     // An impl of `#[builtin]` methods alone documents the compiler's methods of
                     // its type, which no coherence or declaration pass reads.
                     ast::ItemKind::Impl(imp)
@@ -715,6 +728,15 @@ fn lower_set(
             );
         }
     }
+    for b in &d.bounds {
+        let placeholder = LimitItem {
+            name: b.cname.clone(),
+            expr: crate::syntax::BoundExpr { terms: Vec::new() },
+            span: b.span,
+        };
+        env.decls.announce_bound(b.cname.clone(), placeholder);
+    }
+    super::named_rows::declare(&mut env, &d.rows);
     for e in &d.effects {
         let tparams = lower_tparams(&mut env, &e.ast.tparams, e.span, None);
         insert_effect_header(&mut env, e.cname.clone(), e.span, tparams);
@@ -739,15 +761,7 @@ fn lower_set(
         sig.assoc = assoc_names.into_iter().collect();
     }
 
-    // Every bound is known before any is lowered, so one may name a later one.
-    for b in &d.bounds {
-        let placeholder = LimitItem {
-            name: b.cname.clone(),
-            expr: crate::syntax::BoundExpr { terms: Vec::new() },
-            span: b.span,
-        };
-        env.decls.announce_bound(b.cname.clone(), placeholder);
-    }
+    // Every bound is known by now (announced before the named rows), so one may name a later one.
     for b in &d.bounds {
         let bd = LimitItem {
             name: b.cname.clone(),
@@ -1107,7 +1121,26 @@ fn lower_set(
         instances: Vec::new(),
         failed_bodies,
     };
-    let mut demand = Demand::new(&early, bodies, |s| root_file(s.file), unwritten, prior);
+    let mut symbols: FxMap<String, Vec<Item>> = FxMap::default();
+    let linked = (d.externs.iter().enumerate()).filter_map(|(i, x)| {
+        let symbol = env.decls.extern_decl(&x.cname)?.symbol()?.to_string();
+        Some((symbol, Item::Body(Pass::Extern, i)))
+    });
+    let exported = (tasks.iter().enumerate()).filter_map(|(i, t)| {
+        let symbol = env.decls.fn_sig(t.name)?.export.clone()?;
+        Some((symbol, Item::Body(Pass::Fn, i)))
+    });
+    for (symbol, item) in linked.chain(exported) {
+        symbols.entry(symbol).or_default().push(item);
+    }
+    let mut demand = Demand::new(
+        &early,
+        bodies,
+        |s| root_file(s.file),
+        unwritten,
+        symbols,
+        prior,
+    );
     demand.follow_runs(!imports.is_empty());
     // The private items of the judged files, each judged by whether a root reaches it
     // (`unused::unreached`), with what its warning says.

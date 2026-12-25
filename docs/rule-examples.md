@@ -1445,20 +1445,32 @@ error[S-Name]: `nope` is not in scope
 
 ## S-Parse
 
-From tests/surface/reject/S-parse-type-alias.weir.
+From tests/surface/reject/S-parse-interpolated-brace.weir.
 
 ```weir
-type Id = u64;
-
-fn main() -> Int { 0 }
+fn main() -> usize { f"{\"a\":1}".len() }
 ```
 
 ```text
-error[S-Parse]: Weir has no type aliases: write the type itself, or a struct wrapping it
- --> example.weir:1:1
+error[S-Parse]: unexpected character '\\' in a hole of an interpolated literal, which a `{` opens
+ --> example.weir:1:25
   |
-1 | type Id = u64;
-  | ^^^^
+1 | fn main() -> usize { f"{\"a\":1}".len() }
+  |                         ^
+  = the character `{` is written `{{`, and `}` is `}}`
+
+error[S-Parse]: unterminated interpolated literal
+ --> example.weir:1:22
+  |
+1 | fn main() -> usize { f"{\"a\":1}".len() }
+  |                      ^^^^^^^^^^^^^^^^^^^^
+  = it ends on its line with `"`, each `{` of its holes closed by a `}`
+
+error[S-Parse]: expected `}`, found end of input
+ --> example.weir:2:1
+  |
+2 |
+  | ^
 ```
 
 ## S-Type

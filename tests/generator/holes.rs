@@ -226,6 +226,8 @@
 //! And R-Spawn clause 25's: a capability whose instance state views the region its receiver
 //! writes, supplied to a function, handed as a handler's Δ_inst, or a handler generic over a
 //! type installed over such a view (`capability_handing`).
+//! And decision 16500's: a handler generic in `S` whose clause or `finally` writes behind it,
+//! installed beside a task reading there (`generic_handler_writes`).
 //! And decision 15301's: a holder of the `&mut` a call reads out of its local's slot
 //! (`pick(&mut m)`), a shared reborrow through it, the holder handed to a writer
 //! (`holder_call_result`). And decision 15420's: a call result reached through a shared borrow
@@ -455,6 +457,8 @@ holes! { |o, d|
     compare_operand_write 30 [OverflowFact, EnsureFact] (o);
     inst_alias_reentry 60 [NoReentry] (o);
     glue_alias_reentry 40 [NoReentry, Loan] (o);
+    installed_alias_reentry 40 [NoReentry] (o);
+    owner_over_loan 30 [Loan] (o);
     array_range_escape 30 [Escape, Loan] (o);
     self_loan_escape 30 [Escape, Loan] (o);
     self_reborrow_escape 30 [Loan, Escape] (o);
@@ -479,6 +483,7 @@ holes! { |o, d|
     task_region_handle 40 [Spawn, Escape] (o);
     region_handing 40 [Spawn] (o);
     capability_handing 40 [Spawn] (o);
+    generic_handler_writes 40 [Spawn] (o);
     holder_call_result 30 [Loan] (o);
     shared_holder_freeze 30 [Loan] (o);
     finally_move_result 30 [Loan] (o);
@@ -3234,6 +3239,174 @@ impl<S: Source> Gen<S> {
                 inst(&hv, &gv)
             ),
         });
+    }
+
+    /// Code over two capabilities `h` and `d` of one effect that hands a callee, which hands
+    /// `h.run` a closure performing on its other parameter, a handler it installs over `d`,
+    /// directly or over another handler: a function, a function calling it, a clause, or a
+    /// closure handed on over both or over `d` alone, `h` captured and its holder supplying a
+    /// handler over what it is given (decisions 16510, 16511: a pair is of all that entering its
+    /// first capability enters, and a holder makes what it supplies of what it is given).
+    /// Neighbours: two instances, `h` a handler over `d`.
+    fn installed_alias_reentry(&mut self, out: &mut Vec<String>) {
+        let (e, hd, fw) = (self.fresh("Ed"), self.fresh("Hd"), self.fresh("Fd"));
+        let (ge, gw, gg) = (self.fresh("Gd"), self.fresh("Kd"), self.fresh("Jd"));
+        let k = self.fresh("calld");
+        self.items.push(format!(
+            "effect {e} {{ tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; }}"
+        ));
+        self.items.push(format!(
+            "handler {hd}(mut n: Int) for {e} {{ tail run(f: fn() -> Unit) {{ self.n = 1; f(); self.n = self.n +% 1 }} tail ping() {{ self.n = self.n +% 10 }} }}"
+        ));
+        self.items.push(format!(
+            "handler {fw}[h: {e}] for {e} {{ tail run(f: fn() -> Unit) {{ h.ping(); f() }} tail ping() {{ h.ping() }} }}"
+        ));
+        self.items
+            .push(format!("effect {ge} {{ tail op go() -> Unit; }}"));
+        self.items.push(format!(
+            "handler {gw}[h: {e}] for {ge} {{ tail go() {{ h.ping() }} }}"
+        ));
+        self.items.push(format!(
+            "handler {gg}[g: {ge}] for {ge} {{ tail go() {{ g.go() }} }}"
+        ));
+        self.items.push(format!(
+            "fn {k}[h: {e}, g: {ge}]() -> Unit {{ h.run(|| -> Unit {{ g.go() }}) }}"
+        ));
+        let deep = self.chance(0.3);
+        let body = |h: &str, d: &str| match deep {
+            false => format!("with x = {gw}[{d}] {{ {k}[{h}, x]() }}"),
+            true => format!("with y = {gw}[{d}] {{ with x = {gg}[y] {{ {k}[{h}, x]() }} }}"),
+        };
+        let (hv, dv) = (self.fresh("hd"), self.fresh("dd"));
+        let (caps, own) = (format!("h: {e}, d: {e}"), body("h", "d"));
+        let u = self.fresh("overd");
+        let code = match self.rng.below(5) {
+            0 => {
+                self.items
+                    .push(format!("fn {u}[{caps}]() -> Unit {{ {own} }}"));
+                format!("{u}[{hv}, {dv}]()")
+            }
+            1 => {
+                let u2 = self.fresh("overd");
+                self.items
+                    .push(format!("fn {u}[{caps}]() -> Unit {{ {own} }}"));
+                self.items
+                    .push(format!("fn {u2}[{caps}]() -> Unit {{ {u}[h, d]() }}"));
+                format!("{u2}[{hv}, {dv}]()")
+            }
+            2 => {
+                let (w, c) = (self.fresh("Wd"), self.fresh("wd"));
+                self.items.push(format!(
+                    "handler {w}[{caps}] for {ge} {{ tail go() {{ {own} }} }}"
+                ));
+                format!("with {c} = {w}[{hv}, {dv}] {{ {c}.go() }}")
+            }
+            3 => {
+                self.items.push(format!(
+                    "fn {u}[{caps}](j: fn[h: {e} any, d: {e} any]() -> Unit) -> Unit {{ j[h, d]() }}"
+                ));
+                let by_name = self.chance(0.5);
+                let literal = format!("fn[h: {e} any, d: {e} any] || -> Unit {{ {own} }}");
+                match by_name {
+                    true => {
+                        let j = self.fresh("jd");
+                        format!("let {j} = {literal}; {j}[{hv}, {dv}]()")
+                    }
+                    false => format!("{u}[{hv}, {dv}]({literal})"),
+                }
+            }
+            _ => {
+                self.items.push(format!(
+                    "fn {u}[d: {e}](j: fn[d: {e} any]() -> Unit) -> Unit {{ with x = {fw}[d] {{ j[x]() }} }}"
+                ));
+                let own = body(&hv, "d");
+                format!("{u}[{dv}](fn[d: {e} any] || -> Unit {{ {own} }})")
+            }
+        };
+        out.push(match self.rng.below(4) {
+            0 => {
+                let code = code.replace(dv.as_str(), hv.as_str());
+                format!("with {hv} = {hd}(0) {{ {code} }};")
+            }
+            1 => format!("with {hv} = {hd}(0) {{ with {dv} = {fw}[{hv}] {{ {code} }} }};"),
+            2 => format!("with {hv} = {hd}(0) {{ with {dv} = {hd}(0) {{ {code} }} }};"),
+            _ => format!("with {dv} = {hd}(0) {{ with {hv} = {fw}[{dv}] {{ {code} }} }};"),
+        });
+    }
+
+    /// Code holding a loan of `a` (a borrow `peek` lent, or `run`'s receiver) where the backing
+    /// of an arena over an `Alloc` handler that performs on `b` runs: a closure handed the arena
+    /// by a function or op that makes it, a function handing its callee one it makes over its
+    /// parameter, or an op of its parameter `s` whose clause holds the loan (decisions 16513,
+    /// 16514). `b` is `a`, or, the neighbour, another instance.
+    fn owner_over_loan(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let (e, hd, tr) = (self.fresh("Eo"), self.fresh("Ho"), self.fresh("To"));
+        let (v, uses, mk) = (self.fresh("Vo"), self.fresh("useo"), self.fresh("mko"));
+        self.items.push(format!(
+            "effect {e} {{ tail op run(f: fn() -> Int) -> Int; tail op ping() -> Int; tail op peek() -> &Int; }}"
+        ));
+        self.items.push(format!(
+            "handler {hd}(k: Int, mut n: Int) for {e} {{ tail run(f: fn() -> Int) {{ self.n = 1; let v = f(); self.n = self.n +% 1; v }} tail ping() {{ self.n = self.n +% 10; self.n }} tail peek() {{ &self.k }} }}"
+        ));
+        self.items.push(format!(
+            "handler {tr}[up: Alloc, k: {e}] for Alloc region up {{ tail alloc(l: Layout) {{ let r = k.ping(); up.alloc(l) }} tail free(m: Mem[_]) {{ let r = k.ping(); up.free(m) }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
+        ));
+        self.items
+            .push(format!("struct {v}: forget copy {{ x: Int }}"));
+        let put = format!("let p = alloc_ref(r, {v} {{ x: 1 }}); p.x");
+        let body = match self.chance(0.5) {
+            true => format!("c.run(|| -> Int {{ {put} }})"),
+            false => format!("let q = c.peek(); let n = {{ {put} }}; n +% *q"),
+        };
+        self.items
+            .push(format!("fn {uses}[c: {e}](r: &Arena) -> Int {{ {body} }}"));
+        self.items.push(format!(
+            "fn {mk}[t: Alloc](j: fn(&Arena) -> Int) -> Int {{ let r = arena[t](); let n = j(&r); destroy r; n }}"
+        ));
+        let (a, b, t) = (self.fresh("ao"), self.fresh("bo"), self.fresh("to"));
+        let (x, s) = (self.fresh("xo"), self.fresh("so"));
+        let code = match self.rng.below(4) {
+            0 => format!("{mk}[{t}](|r: &Arena| -> Int {{ {uses}[{a}](r) }})"),
+            1 => {
+                let (o, h) = (self.fresh("Oo"), self.fresh("Qo"));
+                self.items.push(format!(
+                    "effect {o} {{ tail op o(j: fn(&Arena) -> Int) -> Int; }}"
+                ));
+                self.items.push(format!(
+                    "handler {h}[t: Alloc] for {o} {{ tail o(j: fn(&Arena) -> Int) {{ {mk}[t](j) }} }}"
+                ));
+                format!("with {s} = {h}[{t}] {{ {s}.o(|r: &Arena| -> Int {{ {uses}[{a}](r) }}) }}")
+            }
+            2 => {
+                let f = self.fresh("ovo");
+                self.items.push(format!(
+                    "fn {f}[c: {e}, t: Alloc]() -> Int {{ let r = arena[t](); let n = {uses}[c](&r); destroy r; n }}"
+                ));
+                format!("{f}[{a}, {t}]()")
+            }
+            _ => {
+                let (o, h, f) = (self.fresh("Oo"), self.fresh("Qo"), self.fresh("ovo"));
+                self.items
+                    .push(format!("effect {o} {{ tail op o(r: Arena) -> Int; }}"));
+                self.items.push(format!(
+                    "fn {f}b(r: Arena, j: fn(&Arena) -> Int) -> Int {{ let n = j(&r); destroy r; n }}"
+                ));
+                self.items.push(format!(
+                    "handler {h}[k: {e}] for {o} {{ tail o(r: Arena) {{ {f}b(r, |r: &Arena| -> Int {{ {uses}[k](r) }}) }} }}"
+                ));
+                self.items.push(format!(
+                    "fn {f}[s: {o}, t: Alloc]() -> Int {{ s.o(arena[t]()) }}"
+                ));
+                format!("with {s} = {h}[{a}] {{ {f}[{s}, {t}]() }}")
+            }
+        };
+        let over = if self.chance(0.5) { &a } else { &b };
+        out.push(format!(
+            "with {a} = {hd}(0, 0) {{ with {b} = {hd}(0, 0) {{ with {t} = {tr}[{al}, {over}] {{ let {x} = {code}; }} }} }};"
+        ));
     }
 
     /// Drop glue over two capability parameters `h` and `g` (of one effect, or `g` of a second
@@ -19547,6 +19720,66 @@ impl<S: Source> Gen<S> {
             "let {a} = arena[{al}](); let {y} = alloc_ref({a}, N {{ x: {v} }}); let {b} = arena[{al}](); let {z} = alloc_ref({b}, N {{ x: 4 }});"
         );
         let code = format!("{{ {make} {callee}{targs}[{al}, {rx}, {th}]({arg}) }}");
+        self.let_val(out, Ty::Int, Val::int(code), 0.0);
+    }
+
+    /// R-Spawn clause 13 (decision 16500): a handler `H<S>` whose clause or `finally` runs a
+    /// canonical writer of what its field `s: &S` reaches, entered beside a `TExec` task that
+    /// reads a node `y` of arena `a`: in a function generic in `S`, whose caller hands it both,
+    /// or where `S` is `Ref[a] N`. Every form was accepted at the base; the sloppy one fixes `S`
+    /// at `y`'s handle and is refused, the neighbour at `z`'s, in arena `b`.
+    fn generic_handler_writes(&mut self, out: &mut Vec<String>) {
+        let (Some(th), Some(al)) = (self.root_cap(CapK::Threads), self.root_cap(CapK::Alloc))
+        else {
+            return;
+        };
+        self.need("TExec");
+        self.need("N");
+        let ill = self.chance(self.sloppy);
+        let v = self.simple_int().code;
+        let [eff, wr, go, h, f, a, b, y, z] = [
+            "Egw", "Wgw", "Ggw", "Hgw", "fgw", "agw", "bgw", "ygw", "zgw",
+        ]
+        .map(|n| self.fresh(n));
+        let bound = format!("S: forget portable owned canon({eff})");
+        self.items.push(format!(
+            "effect {eff}<S> {{ tail op bump(s: &S) -> Unit; }}"
+        ));
+        self.items.push(format!(
+            "handler {wr} for {eff}<Ref[_] N> {{ tail bump(s: &Ref[_] N) {{ (**s).x = 9 }} }}"
+        ));
+        self.items.push(format!("canon {eff}<Ref[_] N> = {wr};"));
+        self.items
+            .push(format!("effect {go} {{ tail op go() -> Unit; }}"));
+        let write = format!("with c = canon {eff}<S> {{ c.bump(self.s) }}");
+        let code = if self.rng.below(2) == 0 {
+            format!("tail go() {{ {write} }}")
+        } else {
+            format!("tail go() {{ () }}\n    finally {{ {write} }}")
+        };
+        self.items.push(format!(
+            "handler {h}<{bound}>(s: &S) for {go} shared {{\n    {code}\n}}"
+        ));
+        let beside = |caps: (&str, &str), s: &str, arg: &str| {
+            let (th, al) = caps;
+            format!(
+                "with t = TExec[{th}](slots[{al}]()) {{ t.spawn(|| -> Unit {{ let k = (*p).x; () }}); t.yield_now(); with g = {h}<{s}>({arg}) {{ g.go() }} }}"
+            )
+        };
+        let (other, oa) = if ill { (&y, &a) } else { (&z, &b) };
+        let used = if self.rng.below(2) == 0 {
+            self.items.push(format!(
+                "fn {f}<{bound}>[th: Threads, al: Alloc](p: &N, s: &S) -> Unit {{\n    {}\n}}",
+                beside(("th", "al"), "S", "s")
+            ));
+            format!("{f}<Ref[{oa}] N>[{th}, {al}](&*{y}, &{other})")
+        } else {
+            let with = beside((&th, &al), &format!("Ref[{oa}] N"), &format!("&{other}"));
+            format!("let p = &*{y}; {with}")
+        };
+        let code = format!(
+            "{{ let {a} = arena[{al}](); let {y} = alloc_ref({a}, N {{ x: {v} }}); let {b} = arena[{al}](); let {z} = alloc_ref({b}, N {{ x: 4 }}); {used}; {y}.x +% {z}.x }}"
+        );
         self.let_val(out, Ty::Int, Val::int(code), 0.0);
     }
 

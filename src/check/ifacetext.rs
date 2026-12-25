@@ -34,6 +34,10 @@ pub(super) const CLEANUP_ON: &str = "its cleanup may suspend on ";
 pub(super) const IN_CLEANUP: &str = "called as cleanup";
 pub(super) const QUIET: &str = "its cleanup may not suspend on ";
 
+/// How a line says a loan is held where a backing over another capability runs
+/// (`Loans::over`, R-Loan clause 12).
+pub(super) const OVER: &str = " across a backing over ";
+
 /// One item's interface: its header line, whether the item is `pub`, and its indented lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemInterface {

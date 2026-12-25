@@ -140,6 +140,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             targs,
             effect: EffectKey::of(self.cx.idx, &h.effect, &eff_args),
             caps: cap_ids,
+            pools: Vec::new(),
             ans: None,
             region: None,
             args: args.to_vec(),

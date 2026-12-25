@@ -49,8 +49,8 @@ impl BodyLowerer<'_> {
     /// else { b }`, a struct each field in place, a variant
     /// `match &occ { V(p₀, …) => <its fields' tests>, … => false }` with each tested field a
     /// shared borrow of the payload. `lent` is the borrow a tree's test would reach `occ` through
-    /// (`MatchEmit::lent` there), which decides, as there, whether a `&E` is tested through: a
-    /// payload's binder here is a borrow whatever a tree's would be.
+    /// (`MatchEmit::lent` there), which decides, as there, whether a box is by value: a payload's
+    /// binder here is a borrow whatever a tree's would be.
     fn emit_pure(
         &mut self,
         occ: &Occ,
@@ -144,7 +144,11 @@ impl BodyLowerer<'_> {
         (span, tested): (Span, Option<Mutability>),
         em: &mut MatchEmit<'_>,
     ) -> Expr {
-        let occ_ty = self.unboxed(&em.occs[occ].ty);
+        // Through the borrows it is, as `emit_struct` reads one.
+        let held = &em.occs[occ].ty;
+        let (held_ty, _, tested) = through(&self.infer, held, tested);
+        let (_, _, lent) = through(&self.infer, held, em.lent(occ));
+        let occ_ty = self.unboxed(&held_ty);
         let sd = self.env.decls.struct_decl(st).cloned();
         let inst = match (self.infer.shallow_resolve(&occ_ty), &sd) {
             (ITy::Named(n, h, a), Some(_)) if n == st => Some((h.clone(), a.clone())),
@@ -171,7 +175,6 @@ impl BodyLowerer<'_> {
             return self.mk_bool(false, span);
         };
         let sub = ISubst::new(subst_for(&sd.tparams, &targs));
-        let lent = em.lent(occ);
         let mut conds = Vec::new();
         for (i, (f, a)) in sd.fields.iter().zip(args).enumerate() {
             if a.is_any() {
@@ -200,7 +203,7 @@ impl BodyLowerer<'_> {
     }
 
     /// `emit_pure` of variant `variant` of `en`: a shared borrowing Core W `match` on the value
-    /// at `occ` (through the reference it is, as `emit_switch` tests one), whose tested fields
+    /// at `occ` (through the references it is, as `emit_switch` tests one), whose tested fields
     /// are shared borrows of the payload.
     fn emit_pure_variant(
         &mut self,
@@ -210,13 +213,7 @@ impl BodyLowerer<'_> {
         (span, lent): (Span, Option<Mutability>),
         em: &mut MatchEmit<'_>,
     ) -> Expr {
-        let through = match self.infer.shallow_resolve(&em.occs[occ].ty) {
-            ITy::Borrow(m, inner, _) if lent.is_none() => Some((*m, (**inner).clone())),
-            _ => None,
-        };
-        let tested = through.as_ref().map(|(m, _)| *m).or(lent);
-        let through = through.map(|(_, inner)| inner);
-        let held_ty = through.clone().unwrap_or_else(|| em.occs[occ].ty.clone());
+        let (held_ty, depth, tested) = through(&self.infer, &em.occs[occ].ty, lent);
         let occ_ty = self.unboxed(&held_ty);
         let Some((home, targs)) = self.enum_instance(&occ_ty, en, span) else {
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
@@ -234,12 +231,8 @@ impl BodyLowerer<'_> {
             }
             return self.mk_bool(false, span);
         };
-        let mut scrut = self.occ_value(occ, span, em);
-        if through.is_some() {
-            let deref = ExprKind::Deref(Box::new(scrut), Vec::new());
-            scrut = self.mk(deref, span, held_ty.clone());
-        }
-        scrut = self.through_boxes(scrut, &held_ty, span).0;
+        let scrut = self.occ_value(occ, span, em);
+        let scrut = self.held_at(scrut, &em.occs[occ].ty, depth, span);
         let ed = (self.env.decls.enum_decl(en).expect("declared")).clone();
         let sub = ISubst::new(subst_for(&ed.tparams, &targs));
         let mut arms = Vec::new();

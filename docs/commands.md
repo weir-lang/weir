@@ -898,13 +898,15 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `TMPDIR` | `weir build` | scratch files, and the runtime cache when no home is known |
 | `WEIR_COMMIT` | the build of weir itself | the commit `weir --version` names |
 
-`weir check` without `--explain` or `--format json`, `weir build`, `weir test` and checked runs and explorations keep a clean check in `$XDG_CACHE_HOME/weir` (`check-<key>`, the 1,024 most recently used). The same binary can reuse it without repeating the check. A build can use a run's check, including the types and proofs only native code reads. A check with std headers and a build with std bodies have separate keys. Errors and warnings are not cached.
+`weir check` without `--explain` or `--format json`, `weir build`, `weir test` and checked runs and explorations keep a clean check in `$XDG_CACHE_HOME/weir` (`check-<key>`, up to 1,024). The same binary can reuse it without repeating the check. A build can use a run's check, including the types and proofs only native code reads. A check with std headers and a build with std bodies have separate keys. Errors and warnings are not cached.
 The key includes the running binary's identity (GNU build id on Linux, Mach-O UUID on macOS), every text and package the load read by name, the load's options and `WEIR_HOME`, `XDG_CACHE_HOME`, `HOME` and `WEIR_SCHEMA_MUTANT`; a torn or stale entry is a miss.
 Nothing is kept under `WEIR_CHECK_CACHE=0`, under `WEIR_SCHEMA_REACH` (a mutation pass's recording, whose tests share one cache directory) unless the switch is named (`WEIR_CHECK_CACHE=1`, `WEIR_TEST_CACHE=1`: a test with a directory of its own), by a binary with no build id or UUID, or on Linux by a static `weir` or one started through the dynamic loader (`ld.so ./weir`); a build with debug assertions runs the check on a hit too and stops if the two differ.
 
-After a body edit a check can reuse individual clean function checks, including prelude functions, if the declarations, body and recorded dependencies still agree. A declaration edit can force a full check. The `units-` files hold candidates for the 512 most recently used declaration environments, not verdicts. Removing them loses only reuse.
+After a body edit a check can reuse individual clean function checks, including prelude functions, if the declarations, body and recorded dependencies still agree. A declaration edit can force a full check. The `units-` files hold candidates for up to 512 declaration environments, not verdicts. Removing them loses only reuse.
 
-`weir build --emit-llvm` keeps the eight most recently used IR dumps (`llvm-`). A parallel `-O` build keeps up to 128 ordered lists of its program objects (`link-`), not executables. An unchanged build can skip lowering and emission. It still checks the target, verifies each object and runs the linker, so changing a library or `-o` takes effect. An absent or damaged object means emitting again and compiling only missing units.
+`weir build --emit-llvm` keeps up to eight IR dumps (`llvm-`). A parallel `-O` build keeps up to 128 ordered lists of its program objects (`link-`), not executables. An unchanged build can skip lowering and emission. It still checks the target, verifies each object and runs the linker, so changing a library or `-o` takes effect. An absent or damaged object means emitting again and compiling only missing units.
+
+The cache also holds compiled objects (up to 4,096, each `.o` with its `.ref`) and the copies of std an editor opens (`std-<hash>`, up to 16). Each kind is bounded by itself: the least recently used go first, checked once every so many files stored (an eighth of the bound; `stored-<kind>` counts them), so a full cache costs a command no more than an empty one. An object used in the last hour, or a std copy used in the last day, stays past the bound. What is unused for 30 days is removed too. Deleting the directory is always safe between commands.
 
 Both entries include Weir's build notes and distinguish options such as `--instances`, `--confine`, claims and `WEIR_KEEP_ELIDED`. `-g`, `--remarks`, `--manifest` and `--cost-report` ask for a fresh lowering. A unit that produced clang warnings is not reused. `--emit-llvm` needs no clang and never uses a target's object list.
 
@@ -1067,7 +1069,8 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - `just rebless --but-model`, the blessing (below);
 - when it touches `src/`, `std/`, `Cargo.toml`, `Cargo.lock` or `playground/`, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types and no other step compiles it; decision 10057);
 - when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
-  Lake's content-addressed cache reuses every module a branch's own build made);
+  Lake's content-addressed cache, one for every checkout, gives each module that any of them built with the same text over the same imports: 228 jobs in 4 s in a new worktree of a proved tip).
+  It runs from the end of the seconds-long checks, in a copy of the merge's `model/` (`just model target/proofs/model`), beside the build and model-diff (decision 16408);
 - `MODEL_DIFF_PIN=1 just model-diff` (re-pins `model/inside.txt`, fails on a disagreement);
 - fail when the blessing or the pin moved or added a file a person judges (the branch merges master and runs `just rebless` in its own worktree, where the moved golden or interface is reviewed; generated text, below, joins the merge instead);
 - when the merge touches `model/` or `scripts/matrices.py` (one moving the checker alone leaves it to `just background`, decision 16341), `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
@@ -1076,13 +1079,15 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - `just matrices <names>` on the landing tree's release build (`WEIR` unset) over every matrix whose directory the merge adds or changes and, when it touches `src/check/`, the 13 loan and entry matrices (depth, handle-copy, state-handle, op-result, op-result-field, loan-lent, loan-hunt, loan-handle-field, holder-write, entry-identity, entry-hunt, entry-child, entry-exit;
   609 CPU-s at the base) and the product matrix (262 CPU-s at `38c1220ec` with its pair rows and guard writers, decisions 8260, 8269;
   830.7 CPU-s cold on 4 cpus at `68f713bf0` with its widened values, 120,622 programs, decision 8462);
-- when it touches `src/`, `std/` or `tests/`, the test binaries (the suites no stream's own gate named, `--test metamorphic` among them; decision 10611) but the seven `later` names in scripts/land_dispatch.sh, sweeps `just background`'s `check` runs on master (decision 16340): `cargo test --profile gate --no-fail-fast` builds them and runs the doc tests, its runner recording how cargo runs each binary (directory, environment, arguments) and running none;
+- when it touches `src/`, `std/` or `tests/`, the test binaries (the suites no stream's own gate named, `--test metamorphic` among them; decision 10611) but the seven `later` names in scripts/land_dispatch.sh, sweeps `just background`'s `check` runs on master (decision 16340);
+  of those, `std_demand` runs where the merge moves a `std/` module, over the programs naming it (`WEIR_STD_DEMAND_SINCE=<the commit landed on>`, decision 16407);
+  `cargo test --profile gate --no-fail-fast` builds them and runs the doc tests, its runner recording how cargo runs each binary (directory, environment, arguments) and running none;
   then each binary runs as recorded, on cpus of its own (below), every one whatever another did, and the step fails when its build or any binary failed, ``(exit 101; log <n>.log; failed: <n>/<binary>.log …)``;
   `--test native` runs under `WEIR_NATIVE_SINCE=<the commit landed on>`: its differentials build at -O0 alone, and, unless the merge touches the backend, the interpreter, the prelude or `std/` (`RUNS_ON`), those over whole sets (the corpus, tests/std, the surface cases, the generated seeds) cover the programs it changes and a tenth of the rest, another tenth each landing; `just background`'s `check` runs all of it at -O0 and -O2;
   `bash scripts/land_dispatch.sh <tree> <logs dir>` runs the binaries of a built tree the same way, alone;
   `<n>.log` ends with a line a binary: its exit status, seconds, CPU-seconds, cpus and log.
 
-The order they start in (decision 10610): the two checks; the release build; once the build passed, the blessing beside `just model` and model-diff;
+The order they start in (decision 10610): the checks; `just model` and the release build; once the build passed, the blessing beside model-diff;
 once the blessing ended, what it moved is read (the pin, in model/, once model-diff ended: no other step writes there) and every other step starts, `model-matrices-diff` once model-diff ended, each test binary once built.
 The cpus are the caller's affinity mask, a core's two threads together (decision 10613):
 each test binary, the matrices and `model-matrices-diff` hold whole cores of their own, as `scripts/land_sched.py plan` decides (decision 12350): its width is its share of the mask in proportion to the CPU-seconds it spent at the last landing among all the work left, the binaries still building and what the running jobs have left counted;
@@ -1121,7 +1126,8 @@ the next `just land` reports the interrupted landing from `.git/weir-land.state`
 - a failing case, a format error, a stale blessing, a failing matrix the branch adds, a failing proof, a failing `model-matrices-diff`, a dirty checkout, a conflict and a SIGTERM mid-gate each leave the checkout at its commit;
 - a checker change runs the 14 matrices with `WEIR` unset;
 - a branch changing `src/` lands calling no mutation recipe, `refs/weir/mutated` where it was;
-- a branch changing `model/` runs `just model` and one changing only `docs/` does not;
+- a branch changing `model/` runs `just model`, in a copy and before the build ends, and one changing only `docs/` does not;
+- one moving a std module runs `std_demand`, and one changing only `src/` does not;
 - a branch changing `model/` runs `model-matrices-diff` whole and one adding a matrix runs it over that matrix, while one changing only `docs/` or `src/` does not;
 - a branch that gains a commit mid-gate lands as it was, and the last line names the move;
 - each test binary runs from the landing tree with cargo's environment, and one failing while the other runs leaves the other to run to its end, the last line naming the failed one's log;

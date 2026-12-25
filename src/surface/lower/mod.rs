@@ -14,6 +14,7 @@ mod generic;
 mod infer;
 mod items;
 mod ity;
+mod named_rows;
 mod pattern;
 mod rows;
 #[cfg(test)]
@@ -24,8 +25,8 @@ mod unused;
 pub use base::KeptBase;
 pub(crate) use base::{StdBase, StdKey};
 pub use closure::literal_rows;
-pub(crate) use env::Made;
 pub use env::methods::builtin_methods;
+pub(crate) use env::{Made, RowUse};
 #[cfg(test)]
 pub(crate) use expr::route::VIEW_METHODS;
 pub(super) use expr::route::byte_method;

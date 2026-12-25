@@ -10,7 +10,7 @@ use super::rows::Rows;
 use super::{GeneratedItem, Made};
 use crate::surface::read::ast;
 use crate::surface::{EditFix, ItemPath, ItemPaths, NameRecords};
-use crate::syntax::{BoundDecl, ItemId, Span, Ty};
+use crate::syntax::{BoundDecl, FileId, ItemId, Span, Ty};
 
 #[derive(Clone, Default)]
 pub struct Records {
@@ -37,6 +37,29 @@ pub struct Records {
     panic_rows: Layered<ItemId, EditFix>,
     /// Per handler with no `Alloc`, the fix that adds it to its row, which R-FrameAlloc offers.
     alloc_rows: Layered<ItemId, EditFix>,
+    /// What each named row written in a `with` row stands for, by its file and where it starts.
+    row_uses: Layered<(FileId, u32), RowUse>,
+}
+
+/// A named row written in a `with` row.
+#[derive(Clone, Debug)]
+pub struct RowUse {
+    /// The row's Core W name.
+    pub row: String,
+    pub atoms: Vec<RowUseAtom>,
+}
+
+/// An atom a named row stands for where the row is written.
+#[derive(Clone, Debug)]
+pub struct RowUseAtom {
+    /// Its effect's Core W name.
+    pub effect: String,
+    /// The atom in the `row` item, and the effect's name there.
+    pub written: Span,
+    pub name: Span,
+    /// How the file naming the row may write the effect; none where the atom says more that
+    /// reads otherwise there.
+    pub spelled: Option<String>,
 }
 
 impl Records {
@@ -53,6 +76,7 @@ impl Records {
             shown: self.shown,
             panic_rows: self.panic_rows.freeze(),
             alloc_rows: self.alloc_rows.freeze(),
+            row_uses: self.row_uses.freeze(),
         }
     }
 }
@@ -121,6 +145,11 @@ impl Records {
     /// `fix` adds `Alloc` to the row of the handler `item` lowered.
     pub fn alloc_row(&mut self, item: ItemId, fix: EditFix) {
         self.alloc_rows.insert(item, fix);
+    }
+
+    /// The named row written at `at` in a `with` row is `u`.
+    pub fn row_use(&mut self, at: Span, u: RowUse) {
+        self.row_uses.insert((at.file, at.lo), u);
     }
 
     /// Where an attribute is inserted in surface `handler` item `core`.
@@ -244,6 +273,9 @@ impl Records {
                 .collect(),
             alloc_rows: (self.alloc_rows.iter())
                 .map(|(item, fix)| (*item, fix.clone()))
+                .collect(),
+            row_uses: (self.row_uses.iter())
+                .map(|(at, u)| (*at, u.clone()))
                 .collect(),
         }
     }

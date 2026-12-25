@@ -74,6 +74,7 @@ fn declared(item: &ast::Item) -> Option<&str> {
     let name = match &item.kind {
         ItemKind::Effect(e) => &e.name,
         ItemKind::Limit(b) => &b.name,
+        ItemKind::Row(r) => &r.name,
         ItemKind::Struct(s) => &s.name,
         ItemKind::Enum(e) => &e.name,
         ItemKind::Fn(f) => &f.name,

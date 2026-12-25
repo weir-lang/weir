@@ -27,6 +27,7 @@ use crate::syntax::{
 };
 
 use records::Records;
+pub(crate) use records::{RowUse, RowUseAtom};
 use report::Report;
 
 /// The substitution instantiating `tparams`' type (not region) parameters with `args`.
@@ -382,6 +383,8 @@ pub struct ModuleInfo {
     /// The Core W names of the variants the module's enums declare, by surface name: several
     /// when enums share one (surface.md §11 "Variant names", step 4).
     pub variants: HashMap<String, Vec<String>>,
+    /// The module's effects that declare each op, by the op's name, as messages name them.
+    pub ops: HashMap<String, Vec<String>>,
     /// The Core W names of the variants of the enums a `use` imports by type name, by surface
     /// name (step 5), each with the enum's import.
     pub enum_variants: HashMap<String, Vec<(String, Option<ImportId>)>>,
@@ -1085,6 +1088,13 @@ impl Env {
 
     /// `S-Name` at `q`: it names no `what`.
     pub fn unknown_qual(&mut self, from_file: FileId, q: &ast::QualName, what: &str, hint: &str) {
+        if self.resolve_named_row_in(from_file, q).is_some() {
+            let what = crate::syntax::articled(what);
+            let msg = format!(
+                "`{q}` is a named row, which only a `with` row may write, and here goes {what}"
+            );
+            return self.err(SRule::Name, q.span(), msg);
+        }
         let why = self.qual_why(from_file, q);
         self.err(
             SRule::Name,
@@ -1687,9 +1697,11 @@ impl Env {
     /// Var` and `enum Expr { Var(Int) }`): naming both, with the fix writing the variant
     /// qualified by the enum's name in this file (an alias, `E::Var`). `None` otherwise.
     pub fn hidden_variant(&self, id: &ast::Ident, core: &str, msg: &str) -> Option<SurfaceError> {
-        if !self.decls.is_struct(core) {
-            return None;
-        }
+        let hides = match (self.decls.is_struct(core), self.decls.is_effect(core)) {
+            (true, _) => "struct",
+            (_, true) => "effect",
+            _ => return None,
+        };
         let name = &id.name;
         let file = id.span.file;
         let mut enums = (self.decls.variant_names())
@@ -1697,7 +1709,7 @@ impl Env {
             .filter_map(|(en, _)| self.scope.name_in(file, en));
         let e = enums.next().filter(|_| enums.next().is_none())?;
         let msg =
-            format!("{msg}: struct `{name}` hides the variant of `{e}` written `{e}::{name}`");
+            format!("{msg}: {hides} `{name}` hides the variant of `{e}` written `{e}::{name}`");
         let mut err = SurfaceError::new(SRule::Name, id.span, msg);
         let title = format!("write `{e}::{name}`");
         err.fix = Some(Box::new(EditFix::one(
@@ -1763,6 +1775,14 @@ impl Env {
         }
         let bare = q.module.is_empty() && self.decls.is_effect(&q.name.name);
         bare.then(|| self.global_item(from_file, &q.name))
+    }
+
+    /// The Core W name of the `row` item `q` names in `from_file`, if it names one.
+    pub fn resolve_named_row_in(&mut self, from_file: FileId, q: &ast::QualName) -> Option<String> {
+        if !self.decls.has_named_rows() {
+            return None;
+        }
+        self.qual_item(from_file, q, |e, c| e.decls.named_row(c).is_some())
     }
 
     /// The Core W name of the `bound` item `q` names in `from_file`, if it names one.

@@ -56,9 +56,10 @@ fn std_interfaces_only(prog: &Program) -> bool {
 /// holds a borrow handing on all its argument reaches; so a function or op with a parameter
 /// naming a region stays outside beside a borrow parameter, and where a parameter whose region
 /// the unit may write holds a borrow under its outer borrows (`&Ref[_] S`, `S` with a borrow
-/// field) or another parameter's value may hold one (`holds_borrow`). A function may write any
-/// region its parameters name (its body's writes); an op only what its parameter types name
-/// through `Ref` and `Gen` handles or a type parameter (`Checker::declared_puts`).
+/// field) or another parameter's value may hold one (`holds_borrow`). So does a handler given a
+/// capability, over its fields. A function may write any region its parameters name (its body's
+/// writes); an op only what its parameter types name through `Ref` and `Gen` handles or a type
+/// parameter (`Checker::declared_puts`).
 fn region_beside_borrow(prog: &Program, params: &[Param], op: bool) -> bool {
     let names = |t: &Ty| {
         let mut rs = Vec::new();
@@ -711,6 +712,22 @@ impl<'p> W<'p> {
         }
         self.open('{');
         self.field("name", name);
+        // A `with` giving its handler a capability judges the handler's fields and ops as a
+        // call its callee's parameters: what the clauses write of a region a field or an op
+        // parameter names, beside a field that holds a borrow (`region_beside_borrow`).
+        let borrows =
+            |t: &Ty| matches!(t, Ty::Borrow(..)) || holds_borrow(self.prog, t, &mut Vec::new());
+        let handed = (clauses.iter().flat_map(|c| &c.params))
+            .any(|p| names_handle(self.prog, &p.ty, &mut Vec::new()));
+        if !caps.is_empty()
+            && (region_beside_borrow(self.prog, fields, false)
+                || handed && fields.iter().any(|f| borrows(&f.ty)))
+        {
+            self.reject(
+                "a handler naming a region beside a borrow field (R-Spawn clause 15)",
+                *span,
+            )?;
+        }
         self.key("caps").cap_params(caps)?;
         if let Some(f) = fields.iter().find(|f| names_storage(&f.ty)) {
             self.reject("`Mem` or `Layout` in a handler field", f.ty_span)?;

@@ -19,6 +19,7 @@ use crate::surface::SRule;
 use crate::surface::drops::WILD_SLOT;
 use crate::surface::lower::caps::Moved;
 use crate::surface::lower::env::{Env, subst_for};
+use crate::surface::lower::infer::InferTable;
 use crate::surface::lower::ity::{IRegion, ISubst, ITy, member_ty};
 use crate::surface::lower::pattern::{self, Occ, Pat};
 use crate::surface::read::ast;
@@ -157,6 +158,22 @@ impl MatchEmit<'_> {
     fn under_lazy(&self, occ: &[u32]) -> bool {
         (1..=occ.len()).any(|k| self.lazy.contains_key(&occ[..k]))
     }
+}
+
+/// A position's type `ty` behind the borrows it is, their number, and the mode a part of it is
+/// borrowed in: the weakest of theirs and of `outer`, the borrow the position is reached through.
+fn through(
+    infer: &InferTable,
+    ty: &ITy,
+    outer: Option<Mutability>,
+) -> (ITy, usize, Option<Mutability>) {
+    let (mut ty, mut depth, mut mode) = (infer.shallow_resolve(ty), 0, outer);
+    while let ITy::Borrow(m, inner, _) = ty {
+        mode = Some(mode.filter(|o| !o.is_mut()).unwrap_or(*m));
+        ty = infer.shallow_resolve(inner);
+        depth += 1;
+    }
+    (ty.clone(), depth, mode)
 }
 
 /// The instance of the enum a Core W `match` tests.
@@ -1077,6 +1094,17 @@ impl BodyLowerer<'_> {
         (place, ty)
     }
 
+    /// The struct that `place`, of type `ty`, is or holds behind boxes and borrows.
+    fn struct_at(&mut self, place: Expr, ty: &ITy, span: Span) -> Expr {
+        let (mut place, mut ty) = self.through_boxes(place, ty, span);
+        while let ITy::Borrow(_, inner, _) = ty {
+            let deref = ExprKind::Deref(Box::new(place), Vec::new());
+            let held = self.mk(deref, span, (*inner).clone());
+            (place, ty) = self.through_boxes(held, &inner, span);
+        }
+        place
+    }
+
     /// The place a test at `occ` reads or takes apart, and its type: the value there, or what
     /// it holds when it is a box (surface.md §5), reached through a borrow (`box_by_value`).
     fn tested_value(&mut self, occ: &[u32], span: Span, em: &MatchEmit<'_>) -> (Expr, ITy) {
@@ -1116,7 +1144,9 @@ impl BodyLowerer<'_> {
         let st = &em.occs[occ];
         let ty = st.ty.clone();
         if let Some(f) = st.field.clone() {
-            let (base, _) = self.tested_value(&occ[..occ.len() - 1], span, em);
+            let above = &occ[..occ.len() - 1];
+            let base = self.occ_value(above, span, em);
+            let base = self.struct_at(base, &em.occs[above].ty, span);
             return self.mk(ExprKind::Field(Box::new(base), f), span, ty);
         }
         let local = st
@@ -1147,7 +1177,10 @@ impl BodyLowerer<'_> {
         then: &pattern::Tree,
         em: &mut MatchEmit<'_>,
     ) -> (Expr, ITy) {
-        let occ_ty = self.unboxed(&em.occs[occ].ty);
+        // A struct behind borrows its position holds is read through them, and its parts are
+        // borrowed as a variant's are (`emit_switch`).
+        let (held_ty, _, lent) = through(&self.infer, &em.occs[occ].ty, em.lent(occ));
+        let occ_ty = self.unboxed(&held_ty);
         let Some(sd) = self.env.decls.struct_decl(st).cloned() else {
             return self.error_node(span);
         };
@@ -1185,7 +1218,7 @@ impl BodyLowerer<'_> {
         // not `copy` (a copy reads in place). A `linear` struct is taken apart whatever the arm
         // binds: read in place, nothing would consume it.
         let st_state = &em.occs[occ];
-        let apart = em.lent(occ).is_none()
+        let apart = lent.is_none()
             && st_state.field.is_none()
             && st_state.local.is_some()
             && self.may_take_apart(st, span)
@@ -1213,7 +1246,7 @@ impl BodyLowerer<'_> {
                 field: Some(f.name.clone()),
                 in_place: true,
                 rebuilt: None,
-                lent: em.lent(occ),
+                lent,
             };
             em.occs.insert(child.clone(), state);
             children.push(child);
@@ -1593,17 +1626,9 @@ impl BodyLowerer<'_> {
         cases: &[pattern::Case],
         em: &mut MatchEmit<'_>,
     ) -> (Expr, ITy) {
-        let lent = em.lent(occ);
-        // By value, a variant at a `&E` (`&mut E`), a component of a tuple of references, is
-        // tested through it: a borrowing `match` on `*e`, whose binders are borrows (decision 9444).
-        let through = match self.infer.shallow_resolve(&em.occs[occ].ty) {
-            ITy::Borrow(m, inner, _) if lent.is_none() => Some((*m, (**inner).clone())),
-            _ => None,
-        };
-        let held_ty = match &through {
-            Some((_, inner)) => inner.clone(),
-            None => em.occs[occ].ty.clone(),
-        };
+        // A variant at a `&E` (`&mut E`), a component of a tuple of references, is tested
+        // through it: a borrowing `match` on `*e`, whose binders are borrows (decision 9444).
+        let (held_ty, depth, lend) = through(&self.infer, &em.occs[occ].ty, em.lent(occ));
         let occ_ty = self.unboxed(&held_ty);
         let Some((home, targs)) = self.enum_instance(&occ_ty, en, span) else {
             // An error type was reported where it arose.
@@ -1629,12 +1654,7 @@ impl BodyLowerer<'_> {
                 self.occ_value(occ, span, em)
             }
         };
-        let lend = through.as_ref().map(|(m, _)| *m).or(lent);
-        if through.is_some() {
-            let deref = ExprKind::Deref(Box::new(scrut), Vec::new());
-            scrut = self.mk(deref, span, held_ty.clone());
-        }
-        scrut = self.through_boxes(scrut, &held_ty, span).0;
+        scrut = self.held_at(scrut, &em.occs[occ].ty, depth, span);
         // By value, a struct's field is tested in place: a non-`copy` one through a shared
         // borrow, which binds nothing it holds (surface.md §5 "Patterns").
         let mut mode = lend.map_or(MatchMode::Value, MatchMode::Borrow);
@@ -1714,6 +1734,17 @@ impl BodyLowerer<'_> {
             ty.clone(),
         );
         (e, ty)
+    }
+
+    /// What `place`, of type `ty`, holds behind the `depth` borrows it is and the boxes in them.
+    fn held_at(&mut self, mut place: Expr, ty: &ITy, depth: usize, span: Span) -> Expr {
+        let mut ty = ty.clone();
+        for _ in 0..depth {
+            ty = self.deref_ty(&ty);
+            let deref = ExprKind::Deref(Box::new(place), Vec::new());
+            place = self.mk(deref, span, ty.clone());
+        }
+        self.through_boxes(place, &ty, span).0
     }
 
     /// The arm of one variant: its fields bound as `alt` says, borrowed when `lend` is a mode,

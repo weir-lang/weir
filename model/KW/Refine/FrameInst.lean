@@ -1,33 +1,17 @@
 /-
-`Fr` of the instance checks (`chkFnInst`, `chkDropInst`, `chkHandlerBody`), and lawful `==` on
-what `stable` and `finish` compare. `infer` and `chkInst` are not `Fr`: inference clears the
+`Fr` of the instance checks (`chkFnInst`, `chkDropInst`, `chkHandlerBody`). `infer` and `chkInst` are not `Fr`: inference clears the
 report between its checks (`Bridge.lean` reads them).
 -/
 module
 
 public import KW.Refine.FrameChk
 public import KW.Refine.EffWhy
+public import KW.Refine.Lawful
 
 @[expose] public section
 
 namespace KW.Refine
 open KW.Check
-
-deriving instance ReflBEq, LawfulBEq for Destr
-deriving instance ReflBEq, LawfulBEq for CapSig
-deriving instance ReflBEq, LawfulBEq for TParam
-deriving instance ReflBEq, LawfulBEq for Inst
-deriving instance ReflBEq, LawfulBEq for Bound
-deriving instance ReflBEq, LawfulBEq for AnswerKind
-deriving instance ReflBEq, LawfulBEq for CTy
-deriving instance ReflBEq, LawfulBEq for Answer
-deriving instance ReflBEq, LawfulBEq for ResumeEnv
-deriving instance ReflBEq, LawfulBEq for Eff
-deriving instance ReflBEq, LawfulBEq for OpRes
-deriving instance ReflBEq, LawfulBEq for WithFacts
-deriving instance ReflBEq, LawfulBEq for HandlerIface
-deriving instance ReflBEq, LawfulBEq for Footprint
-deriving instance ReflBEq, LawfulBEq for Summary
 
 theorem fr_chkBlock (n e) : Fr (chkBlock n e) := (fr_chk n).2.2.1 e
 fr_register fr_chkBlock

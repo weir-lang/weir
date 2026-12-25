@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::places::{Landing, NODE_MOVE, RegionStore, derefs, is_node};
+use super::places::{Landing, NODE_MOVE, RegionStore, derefs, is_handle_target, is_node};
 use super::*;
 
 /// The passes an outermost loop's fixpoint may run, its nested loops' passes included, before
@@ -1572,6 +1572,7 @@ impl<'p> Checker<'p> {
         ctx.release(flow, mark);
         for (i, info) in ops.infos.iter().enumerate() {
             self.check_value_deps(ctx, flow, &info.ty, &info.origins, i + 1, span);
+            self.note_operand(ctx, flow, (&args[i], &info.ty, &info.origins));
         }
         ops
     }
@@ -2378,17 +2379,14 @@ impl<'p> Checker<'p> {
                 if factstate::int_range(&ty).is_none() {
                     // A new value for every field read through the local, and through any
                     // borrow of it.
-                    let all = (place, &Footprint::All);
-                    self.forget_writes(ctx, flow, all, facts::WriteSpan::Now);
+                    self.assign_local_fact(ctx, flow, (id, place), rhs);
                 }
                 let fact = self.affine_of(ctx, flow, rhs);
                 let bounds = self.result_bounds(ctx, flow, rhs);
                 let picked = self.picked(ctx, flow, rhs);
-                let view = self.view_len(ctx, flow, rhs);
                 ctx.bind_fact(flow, id, fact);
                 flow.bind_result_bounds(id, bounds);
                 ctx.bind_picked(flow, id, picked);
-                self.bind_view_fact(ctx, flow, id, view);
                 if ctx.locals[id].captured && !origins.is_empty() {
                     self.err(
                         Rule::ClosureBorrow,
@@ -2590,13 +2588,17 @@ impl<'p> Checker<'p> {
         let Some(root) = ctx.place_root_local(place) else {
             return;
         };
+        let past = self.passes(ctx, place, |c| is_node(c) || is_handle_target(c));
         let l = &ctx.locals[root];
         // Through a borrow, the write lands on what the root points at.
         let through = ctx.through_root_borrow(place, root);
         // A write through a captured borrow leaves the capture itself alone: the closure's
         // exclusive borrow carries it (R-Spawn's capture rule, `value_writes_in`).
         if l.captured && matches!(l.kind, LocalKind::Var(_)) && !through {
-            ctx.cap_writes.insert(CapWrite::Local(root));
+            ctx.cap_writes.insert(match past {
+                true => CapWrite::Region(root),
+                false => CapWrite::Local(root),
+            });
         }
         // Through a borrow a field holds (`*s.r`), it lands on what that borrow points at,
         // which the root's origins name, or in a box the root holds.
@@ -2661,12 +2663,24 @@ impl<'p> Checker<'p> {
         lent: &[&Ty],
         (destroys, sub): (&BTreeSet<String>, &[(String, Ty)]),
     ) -> Vec<(Storage, BTreeSet<Storage>)> {
+        let behind: BTreeSet<String> = (destroys.iter())
+            .filter(|n| {
+                let one = BTreeSet::from([(*n).clone()]);
+                lent.iter().any(|p| super::tywalk::names_destroyed(p, &one))
+            })
+            .cloned()
+            .collect();
+        self.glue_puts((&behind, sub))
+    }
+
+    /// The region storage the glue of values at a type parameter of `destroys` writes, per such
+    /// parameter instantiated (`sub`) at a type whose glue writes some.
+    pub(super) fn glue_puts(
+        &mut self,
+        (destroys, sub): (&BTreeSet<String>, &[(String, Ty)]),
+    ) -> Vec<(Storage, BTreeSet<Storage>)> {
         let mut puts = Vec::new();
         for (n, t) in sub.iter().filter(|(n, _)| destroys.contains(n)) {
-            let one = BTreeSet::from([n.clone()]);
-            if !lent.iter().any(|p| super::tywalk::names_destroyed(p, &one)) {
-                continue;
-            }
             let dr = self.drop_row(t);
             if !dr.puts.is_empty() {
                 puts.push((Storage::Param(n.clone()), dr.puts));
@@ -2692,14 +2706,15 @@ impl<'p> Checker<'p> {
     /// capability instance): it races a cross-thread child (R-Spawn), and may change a variant
     /// (R-ShapeStable) unless `shapes` is `None` (an `&mut` handed to a callee that changes no
     /// shape behind it, R-Footprint clause 4); the holders `shapes` names write through the
-    /// `&mut` and keep the shapes enclosing it (`retire_variants_but`). The region storage it
-    /// writes is written here too.
+    /// `&mut` and keep the shapes enclosing it (`retire_variants_by`), and of a type it names
+    /// alone the shapes change (`callee_shapes`). The region storage it writes is written here
+    /// too.
     pub(super) fn run_writes(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
         id: usize,
-        shapes: Option<&[usize]>,
+        shapes: Option<(&[usize], Option<&Ty>)>,
         span: Span,
     ) {
         let t = self.held_writes(ctx, flow, id, (Grain::Nodes, Writes::All));
@@ -2708,10 +2723,10 @@ impl<'p> Checker<'p> {
             self.write_beside(ctx, flow, &atoms, span, ctx.via(id));
             let l = &ctx.locals[id];
             // Writing elements through an `Element` node keeps the storage's shape.
-            if let Some(writers) = shapes
+            if let Some((writers, written)) = shapes
                 && (l.closure.is_some() || l.kind.is_node() || self.idx.writes_variant(l.ty()))
             {
-                self.retire_variants_but(ctx, flow, &atoms, writers);
+                self.retire_variants_by(ctx, flow, &atoms, writers, (written, &[]));
             }
         }
         for r in ctx.held_puts(id).all {
@@ -4429,10 +4444,11 @@ impl<'p> Checker<'p> {
         let mut state = flow.fork();
         // A jump to a loop that crosses no `with` runs only the scope ends a block
         // end runs with its facts, so the target keeps what held at the jump (R-OverflowFact
-        // clause 6); the loop forgets the body's locals when it takes the exit.
+        // clause 6); the loop forgets the body's locals when it takes the exit. So does the
+        // `return` of a closure whose body runs where it is called (`run_closure_here`).
         let len = ctx.scopes.len();
         let crosses_with = (ctx.with_scopes.iter()).any(|&d| target_scope < d && d <= len);
-        if target.0 != OUTER && !crosses_with {
+        if (target.0 != OUTER || !ctx.layers.is_empty()) && !crosses_with {
             state.facts = flow.facts.clone();
         }
         // A pending operand that holds an owner is released by the jump (R-Owner clause 5).

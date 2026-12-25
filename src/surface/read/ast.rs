@@ -211,6 +211,7 @@ pub struct Item {
 pub enum ItemKind {
     Effect(Effect),
     Limit(Limit),
+    Row(RowItem),
     Struct(Struct),
     Enum(Enum),
     Fn(Fn),
@@ -349,6 +350,13 @@ pub struct OpParam {
 pub struct Limit {
     pub name: Ident,
     pub expr: BoundExpr,
+}
+
+/// `row Name = atoms;`: a name a `with` row may write for them (surface.md §3 "Named rows").
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowItem {
+    pub name: Ident,
+    pub atoms: Vec<RowAtom>,
 }
 
 /// `within BEXPR` written before an item's row: a function's limit, refused at every other site.
@@ -782,6 +790,19 @@ pub struct RowAtom {
     pub gap: Option<Span>,
     /// The comma after it.
     pub comma: Option<Span>,
+    /// Where it stands for a named row's atom: which row, and the Core W effect it names there.
+    pub by: Option<ByRow>,
+}
+
+/// The named row an atom comes from: its spans are the use's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ByRow {
+    /// The Core W name of the `row` item written.
+    pub row: String,
+    /// The atom's effect, resolved where the atom is written.
+    pub effect: String,
+    /// The atom where it is written.
+    pub written: Span,
 }
 
 /// A region name: `_`, `caller`, `home`, `heap`, or a binder.

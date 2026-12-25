@@ -253,7 +253,10 @@ pub(super) fn lower_handler_sig(env: &mut Env, d: &Decl<'_, ast::Handler>) -> Ha
     }
     let effect = env
         .resolve_effect_atom_in(d.file, &h.effect)
-        .or_else(|| env.lookup_qual(d.file, &h.effect))
+        .or_else(|| {
+            let other = env.lookup_qual(d.file, &h.effect)?;
+            env.decls.named_row(&other).is_none().then_some(other)
+        })
         .unwrap_or_else(|| {
             env.unknown_qual(d.file, &h.effect, "effect", "");
             h.effect.name.name.clone()

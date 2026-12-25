@@ -46,12 +46,6 @@ macro_rules | `(tactic| fr_atom) => `(tactic| (apply fr_chkVariant; intro; fr_ih
 macro_rules | `(tactic| fr_atom) => `(tactic| (apply fr_chkFieldLit; intro; fr_ih))
 macro_rules | `(tactic| fr_atom) => `(tactic| (apply fr_chkMatch <;> (intro; fr_ih)))
 
-open Lean Elab Tactic in
-/-- `t` recording no info trees, which keep every step's goals for the editor: `fr_tac`'s steps
-over `chkWith`'s `do` block kept 25 GB of them, past the 16 GB of CI's runner; the case peaks at
-5 GB without. -/
-elab "fr_no_info " t:tactic : tactic => withEnableInfoTree false (evalTactic t)
-
 set_option maxHeartbeats 40000000 in
 /-- `Fr` of the expression checker, by fuel. -/
 theorem fr_chk (n : Nat) :
@@ -78,7 +72,7 @@ theorem fr_chk (n : Nat) :
     · rw [chkBlock]; fr_tac
     · rw [chkArgs]; fr_tac
     · rename_i e; cases e <;> (rw [chkKind]; dsimp only; fr_tac)
-    · rw [chkWith]; fr_no_info fr_tac
+    · rw [chkWith]; fr_tac
     · rw [chkClauses]; fr_tac
     · rw [chkClause]; fr_tac
     · rw [chkFinally]; fr_tac

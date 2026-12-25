@@ -88,7 +88,7 @@ pub(super) fn ends_in_fn_ty(n: &Node, src: &str) -> bool {
 
 /// The item keywords, `bound` among them: the old form of `limit`, parsed as it with its fix.
 const ITEM_KWS: &[&str] = &[
-    "pub", "effect", "limit", "bound", "struct", "enum", "fn", "extern", "export", "static",
+    "pub", "effect", "limit", "row", "bound", "struct", "enum", "fn", "extern", "export", "static",
     "handler", "trait", "impl", "const",
 ];
 
@@ -418,8 +418,10 @@ impl<'s> Parser<'s> {
         match word {
             "impl" => true,
             "unsafe" => self.word_at(next) == "fn",
-            "fn" | "struct" | "enum" | "trait" | "effect" | "handler" | "limit" | "bound"
-            | "extern" | "static" | "const" => self.peek_at(next).kind == TokenKind::Ident,
+            "fn" | "struct" | "enum" | "trait" | "effect" | "handler" | "limit" | "row"
+            | "bound" | "extern" | "static" | "const" => {
+                self.peek_at(next).kind == TokenKind::Ident
+            }
             _ => self.is_sym(Sym::Hash) && self.is_sym_at(1, Sym::LBracket),
         }
     }

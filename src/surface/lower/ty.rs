@@ -33,6 +33,10 @@ impl TpNames {
     /// Up to this many names are scanned.
     const SCAN: usize = 8;
 
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
     /// The names of `tparams`' type (not region) parameters.
     pub fn of(tparams: &[TypeParam]) -> TpNames {
         TypeParam::types(tparams)
@@ -365,6 +369,14 @@ fn within_fix(row: &[ast::RowAtom], limits: &[&ast::RowAtom], slot: LimitSlot) -
     }
 }
 
+/// The item of type `t`, lowered under no type parameter, whose Core W name is one of `tparams`.
+fn hidden<'t>(t: &'t Ty, tparams: &TpNames) -> Option<&'t str> {
+    match t {
+        Ty::Named(n, _, _) if tparams.contains(n) => Some(n),
+        _ => t.children().find_map(|t| hidden(t, tparams)),
+    }
+}
+
 /// Lowers a surface `with` row into `(Vec<CapParam>, atom_to_cap_map)`; a limit's name in it is
 /// `S-Name` with `site`'s sentence (`limits_in_row`). `taken` contains names already used by the
 /// item's other binders (`tparams`, `params`, etc.).
@@ -378,9 +390,12 @@ pub fn lower_row(
     let mut caps = Vec::new();
     let mut limits = Vec::new();
     let mut atom_to_caps: HashMap<String, Vec<String>> = HashMap::new();
-    let mut bare_atoms: HashMap<String, Span> = HashMap::new();
+    // Per effect of an atom with no written name, the first such atom's place in `caps`.
+    let mut bare_atoms: HashMap<String, (usize, &ast::RowAtom)> = HashMap::new();
+    let row = super::named_rows::expand(env, row, sc.tparams);
+    let no_tparams = TpNames::default();
 
-    for ra in row {
+    for ra in row.iter() {
         let from_file = ra.atom.name.span.file;
         let is_bare = ra.name.is_none()
             && ra.targs.is_empty()
@@ -449,12 +464,16 @@ pub fn lower_row(
             continue;
         }
 
-        if is_bare && env.resolve_bound_in(from_file, &ra.atom).is_some() {
+        if is_bare && ra.by.is_none() && env.resolve_bound_in(from_file, &ra.atom).is_some() {
             limits.push(ra);
             continue;
         }
 
-        let Some(effect) = env.resolve_effect_atom_in(from_file, &ra.atom) else {
+        let effect = match &ra.by {
+            Some(by) => Some(by.effect.clone()),
+            None => env.resolve_effect_atom_in(from_file, &ra.atom),
+        };
+        let Some(effect) = effect else {
             let declared = pascal(&ra.atom.name.name);
             let hint = if ra.atom.module.is_empty()
                 && declared != ra.atom.name.name
@@ -468,44 +487,24 @@ pub fn lower_row(
             continue;
         };
 
-        if ra.name.is_none() {
-            if bare_atoms.contains_key(&effect) {
-                env.err(
-                    SRule::Name,
-                    ra.span,
-                    format!(
-                        "two capabilities of `{}` in one row need written names (`c: {}`)",
-                        ra.atom, ra.atom
-                    ),
-                );
-            } else {
-                bare_atoms.insert(effect.clone(), ra.span);
-            }
-        }
-
-        let cap_name = match &ra.name {
-            Some(n) => {
-                if taken.contains(&n.name) {
-                    env.err(
-                        SRule::Name,
-                        n.span,
-                        format!("duplicate binder `{}`", n.name),
-                    );
-                }
-                taken.insert(n.name.clone());
-                n.name.clone()
-            }
-            None => choose_cap_name(&ra.atom.name.name, taken),
-        };
-
-        atom_to_caps
-            .entry(ra.atom.to_string())
-            .or_default()
-            .push(cap_name.clone());
-
         let effect_args: Vec<(Ty, Span)> = (ra.targs.iter())
-            .map(|t| (lower_ty(env, t, sc.in_region(AMBIENT)), t.span))
+            .map(|t| match &ra.by {
+                // Read where the row is declared, and reported where it is named.
+                Some(_) => (lower_ty(env, t, TyScope::new(&no_tparams)), ra.span),
+                None => (lower_ty(env, t, sc.in_region(AMBIENT)), t.span),
+            })
             .collect();
+
+        // Core W tells a type parameter from an item by name alone.
+        if let Some(by) = &ra.by
+            && let Some(n) = effect_args.iter().find_map(|(t, _)| hidden(t, sc.tparams))
+        {
+            let msg = format!(
+                "type parameter `{n}` hides the type `{n}` that row `{}` names: rename the parameter",
+                by.row
+            );
+            env.err(SRule::Name, ra.span, msg);
+        }
 
         if let Some(r) = &ra.region {
             record_region_use(env, r);
@@ -552,6 +551,73 @@ pub fn lower_row(
             }
         }
 
+        if ra.name.is_none() {
+            let first = bare_atoms.get(&effect).copied();
+            if let Some((i, first)) = first
+                && (first.by.is_some() || ra.by.is_some())
+            {
+                // Two rows, or a row and the signature, that say the same are one capability.
+                let had: &CapParam = &caps[i];
+                let bare = |b: &BoundDecl| BoundDecl {
+                    span: None,
+                    ..b.clone()
+                };
+                let args =
+                    |of: &[(Ty, Span)]| of.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>();
+                let same = args(&had.effect_args) == args(&effect_args)
+                    && had.region == region
+                    && bare(&had.bound) == bare(&bound);
+                if !same {
+                    let by = |a: &ast::RowAtom| match &a.by {
+                        Some(by) => format!("in row `{}`", by.row),
+                        None => "in the signature".to_string(),
+                    };
+                    let msg = format!(
+                        "`{0}` is written {1} and otherwise {2}: write that row's atoms in its place, with one `{0}` or each named (`c: {0}`)",
+                        ra.atom,
+                        by(first),
+                        by(ra)
+                    );
+                    env.err(SRule::Name, ra.span, msg);
+                }
+                let name = had.name.clone();
+                (atom_to_caps.entry(ra.atom.to_string()).or_default()).push(name);
+                continue;
+            }
+            if first.is_some() {
+                env.err(
+                    SRule::Name,
+                    ra.span,
+                    format!(
+                        "two capabilities of `{}` in one row need written names (`c: {}`)",
+                        ra.atom, ra.atom
+                    ),
+                );
+            } else {
+                bare_atoms.insert(effect.clone(), (caps.len(), ra));
+            }
+        }
+
+        let cap_name = match &ra.name {
+            Some(n) => {
+                if taken.contains(&n.name) {
+                    env.err(
+                        SRule::Name,
+                        n.span,
+                        format!("duplicate binder `{}`", n.name),
+                    );
+                }
+                taken.insert(n.name.clone());
+                n.name.clone()
+            }
+            None => choose_cap_name(&ra.atom.name.name, taken),
+        };
+
+        atom_to_caps
+            .entry(ra.atom.to_string())
+            .or_default()
+            .push(cap_name.clone());
+
         if let Some(n) = &ra.name {
             env.nav.record_decl(Target::Local(n.span), n.span);
         }
@@ -572,7 +638,7 @@ pub fn lower_row(
     }
 
     if !limits.is_empty() {
-        limits_in_row(env, row, &limits, site);
+        limits_in_row(env, &row, &limits, site);
     }
     (caps, atom_to_caps)
 }
@@ -1086,6 +1152,16 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
                 return Ty::Error;
             };
             let name = ident.name;
+            if env.decls.named_row(&name).is_some()
+                && let [module @ .., last] = &path[..]
+            {
+                let q = ast::QualName {
+                    module: module.to_vec(),
+                    name: last.clone(),
+                };
+                env.unknown_qual(last.span.file, &q, "type", "");
+                return Ty::Error;
+            }
             let lowered_args: Vec<Ty> = args.iter().map(|a| lower_ty(env, a, sc)).collect();
             let home = reg.or_else(|| (env.decls.is_homed(&name)).then(|| sc.region.to_string()));
             Ty::Named(name.into(), home.map(Into::into), lowered_args)

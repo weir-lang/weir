@@ -77,6 +77,7 @@ const NAMING: &[&str] = &[
     "op",
     "parameter",
     "region",
+    "row",
     "struct",
     "trait",
     "type",

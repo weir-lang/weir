@@ -30,6 +30,10 @@ pub struct CapSig {
     /// A clause or `finally` writes the state plainly, so the token stays on one thread
     /// (R-SharedState).
     pub writes_state: bool,
+    /// A clause, or one of a Δ_inst token's, writes storage behind a type parameter that its
+    /// state reaches. This code sees each such write where the token runs, wherever it goes;
+    /// code a `portable` bound lets hand it to several threads does not (R-SharedState).
+    pub writes_behind: bool,
     /// A suspending clause keeps a value across `resume` that may not move to another thread
     /// (its resume envelope admits no migration). Entered from another thread, the clause
     /// would return from `resume` on the `with`'s, so the token stays on one thread (R-ShareCap).
@@ -135,6 +139,9 @@ impl CapSig {
         }
         if self.writes_state {
             why.push("its clauses write its state plainly".to_string());
+        } else if self.writes_behind && self.portable_state {
+            // A Δ_inst token it is given that is not portable may be the writer.
+            why.push("its clauses write what its state reaches through a type parameter".into());
         }
         if !self.portable_state {
             why.push(match (given, self.stateless) {
@@ -148,7 +155,7 @@ impl CapSig {
         if self.pins_resume {
             why.push("a clause keeps a value across `resume` that may not change threads".into());
         }
-        let rules = match self.writes_state {
+        let rules = match self.writes_state || self.writes_behind && self.portable_state {
             true => "R-ShareCap, R-SharedState",
             false => "R-ShareCap",
         };
@@ -267,6 +274,7 @@ impl CapBound {
         base.stateless = false;
         base.inst_shared = false;
         base.writes_state = true;
+        base.writes_behind = true;
         base.pins_resume = true;
         let calm = base.role.allocator();
         let ops = |keep: fn(Kind) -> bool| -> BTreeSet<String> {
@@ -342,6 +350,7 @@ impl CapBound {
                 s.stateless = s.attrs.recv != Recv::Shared;
                 s.portable_state = true;
                 s.writes_state = false;
+                s.writes_behind = false;
                 s.pins_resume = false;
             }
             Narrowing::Attr(BoundAttr::Local) => s.attrs.dispatch = Dispatch::Same,
@@ -417,7 +426,7 @@ fn misses(
         && !(s.attrs.recv == Recv::Shared && s.portable_state && s.inst_shared)
     {
         miss(Narrowing::Attr(BoundAttr::Shared), None);
-    } else if b.portable_token() && !s.portable_token() {
+    } else if b.portable_token() && (!s.portable_token() || s.writes_behind) {
         miss(Narrowing::Attr(BoundAttr::Portable), None);
     } else if let Some(why) = at.filter(|_| b.portable_token()).and_then(|a| a.lent()) {
         // A token portable by its signature whose instance's fields borrow storage that

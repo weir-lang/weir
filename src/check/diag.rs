@@ -279,7 +279,7 @@ pub struct Diag {
     /// (`SourceMap::method_call`), counting the arguments its parentheses hold, not the receiver.
     pub(super) method: Option<String>,
     /// R-UnusedCap: the unused capability parameter, which deleting removes the diagnostic.
-    pub(super) unused: Option<Span>,
+    pub(super) unused: Option<(Span, String)>,
     /// R-Migrate, and an R-Bound it comes down to: the parameter whose bound admits the
     /// migrating handler, which a private function's row may narrow.
     pub(super) admits: Option<Box<Admits>>,
@@ -489,9 +489,9 @@ impl Diag {
     }
 
     /// R-UnusedCap: the capability parameter (a Core W `c: E`, a surface row atom) whose
-    /// deletion removes this diagnostic.
-    pub fn unused_cap(&self) -> Option<Span> {
-        self.unused
+    /// deletion removes this diagnostic, and its effect.
+    pub fn unused_cap(&self) -> Option<(Span, &str)> {
+        self.unused.as_ref().map(|(at, effect)| (*at, &**effect))
     }
 
     /// The written `fn` type a `dyn` type would replace (`--format json`'s fix).

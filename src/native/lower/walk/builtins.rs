@@ -564,16 +564,29 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// The address of the region owner `e` names as a built-in's operand, the region it owns
     /// and its type (R-Home clause 6): an owner local or one a variable borrows, through any
     /// borrows and derefs (`p`, `*p`, `**m`), the field holding its holder's home owner
-    /// (`c.nodes`, `(*c).nodes`), or a handler's state field (`self.nodes`, the instance's `_`).
+    /// (`c.nodes`, `(*c).nodes`), or a handler's state field (`self.nodes`, `*self.nodes`: the
+    /// region its brand names, the instance's `_`).
     fn owner_operand(&mut self, e: &'p Expr, span: Span) -> Res<(Operand, String, Ty)> {
+        let mut root = e;
+        while let ExprKind::Deref(b, _) = &root.kind {
+            root = b;
+        }
+        let of_self = matches!(&root.kind, ExprKind::Field(b, _)
+            if matches!(&b.kind, ExprKind::Var(v) if v == "self"));
         let (mut place, mut ty, region) = match &e.kind {
-            ExprKind::Field(b, _) if matches!(&b.kind, ExprKind::Var(v) if v == "self") => {
+            _ if of_self => {
+                let (p, t) = self.lower_place(e)?;
                 let region = match (&self.clause_self, &self.drop_self) {
-                    (Some(_), _) => Some(self.region_of(crate::syntax::AMBIENT)),
+                    (Some(_), _) => {
+                        let brand = match under_borrows(&t) {
+                            Ty::Owner(_, Some(b), _) if b != HEAP_REG => b,
+                            _ => crate::syntax::AMBIENT,
+                        };
+                        Some(self.region_of(brand))
+                    }
                     (None, Some((_, _, _, home))) => home.clone(),
                     (None, None) => None,
                 };
-                let (p, t) = self.lower_place(e)?;
                 (p, t, region)
             }
             ExprKind::Field(b, f) => {

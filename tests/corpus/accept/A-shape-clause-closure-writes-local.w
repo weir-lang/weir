@@ -3,7 +3,7 @@
 //~ TRACE x
 enum Opt: forget copy { Full(Str), Empty }
 effect E { tail op get() -> Int; }
-handler H(e: Opt) for E {
+handler H(mut e: Opt) for E {
     tail get() {
         let n = 0;
         match &mut self.e {

@@ -855,6 +855,31 @@ def opaqueIn (t : CTy) : Bool :=
       | .struct n | .enum n | .hstruct n _ | .henum n _ => (namedParts p n).isNone
       | _ => false
 
+/-- Whether every borrow a value of type `t` holds or reaches is shared (`shared`), or every one an
+`&mut`, there being one, and no part of it opaque. -/
+def borrowsAll (shared : Bool) (t : CTy) : Bool :=
+  let n := (declParts p).length + 1
+  match partsIn p t with
+  | some parts => go ((t.size + ((declParts p).map tySize).sum + 1) * n + n) parts []
+  | none => false
+where
+  past (v : CTy) (rest pointees : List CTy) (go : List CTy → List CTy → Bool) : Bool :=
+    if pointees.contains v then go rest pointees
+    else match partsIn p v with
+      | some vs => go (rest ++ vs) (v :: pointees)
+      | none => false
+  go : Nat → List CTy → List CTy → Bool
+  | 0, _, _ => false
+  | _, [], pointees => !pointees.isEmpty
+  | k + 1, .ref v :: rest, pointees => shared && past v rest pointees (go k)
+  | k + 1, .refMut v :: rest, pointees => !shared && past v rest pointees (go k)
+  | k + 1, _ :: rest, pointees => go k rest pointees
+
+/-- Whether what a value of type `handed` borrows can be stored in no part of a value of type
+`holder` (`borrows_unlike`, R-Store clause 16): no code makes an `&mut` of a shared borrow. -/
+def borrowsUnlike (handed holder : CTy) : Bool :=
+  borrowsAll p true handed && borrowsAll p false holder
+
 /-- Whether a value of type `holder` may reach storage of type `storage` (`may_borrow_into`):
 through the borrows among its parts and theirs, a borrow whose pointee may be one of
 `storage`'s parts; an opaque part may be anything. Each pointee is walked once: the pointees are
@@ -1127,13 +1152,24 @@ def unboxTy : CTy → CTy
   | .box u | .rbox _ u => unboxTy u
   | u => u
 
-/-- The type at field path `q` below a value of `t` (`foot_ty`), a box's dereference being no
-step (R-Footprint clause 1); `none` past a step no struct of `t` names. -/
+/-- The type of payload step `f` (`Some.0`) of enum `n` (`ty_at_path`). -/
+def payloadStepTy (n f : String) : Option CTy :=
+  (enumDecl p n).bind fun e => e.variants.findSome? fun v =>
+    (v.payload.zipIdx.find? fun (_, i) => s!"{v.name}.{i}" == f).map (CTy.of ·.1)
+
+/-- The type at field path `q` below a value of `t` (`foot_ty`, `ty_at_path`), a box's dereference
+being no step of a footprint (R-Footprint clause 1) and `*` in a loan's path; `none` past a step no
+struct or enum of `t` names. -/
 def tyAtPath (t : CTy) : List String → Option CTy
   | [] => some t
-  | f :: q => match unboxTy t with
-    | .struct n | .hstruct n _ => (fieldTy p n f).bind (tyAtPath · q)
-    | _ => none
+  | f :: q => if f == "*" then
+      match t with
+      | .box u | .rbox _ u => tyAtPath u q
+      | _ => none
+    else match unboxTy t with
+      | .struct n | .hstruct n _ => (fieldTy p n f).bind (tyAtPath · q)
+      | .enum n => (payloadStepTy p n f).bind (tyAtPath · q)
+      | _ => none
 
 /-- The home a field step's struct has (S6 R6): `t`'s own, behind its borrows and boxes, when
 it is homed (`N[r]`). -/
@@ -1376,8 +1412,8 @@ def placeSelfPath : Place → Option String
   | _ => none
 
 /-- R-SharedState's plain writes in an expression (`plain_writes`): an assignment to or `&mut`
-borrow of a place rooted at `self`, or `push`/`pop` on a queue there, with its line and field
-(`none`: `self` whole). `match &mut` is no plain write. -/
+borrow of a place rooted at `self`, `match &mut p`'s included, or `push`/`pop` on a queue there,
+with its line (that borrow's `p`'s) and field (`none`: `self` whole). -/
 def plainWrites (e : Expr) : List (Nat × Option String) :=
   go e
 where
@@ -1392,6 +1428,7 @@ where
   | .call _ _ _ _ as | .perform _ _ _ as | .variant _ _ _ as => goList as
   | .fieldLit _ _ _ as => goList as
   | .with_ _ _ _ _ as b => goList as ++ go b
+  | .match_ _ (some true) (.read l q) _ bs => write l q ++ goList bs
   | .match_ _ _ x _ bs => go x ++ goList bs
   | .project _ x _ | .new _ _ x | .activate _ _ x | .allocRef _ _ _ x => go x
   | .genNew _ _ x | .genGet _ _ x | .genFree _ _ _ x | .genLive _ _ x => go x
@@ -2083,13 +2120,17 @@ inductive Binding
   deriving Inhabited
 
 /-- A place as loans see it (`LoanPlace`): the storage it lies in, the part of it behind the
-`&mut`s held at the place (`Loan.behind`), its field path there, and the loans it is reached
-through. -/
+`&mut`s held at the place (`Loan.behind`), its field path there, the loans it is reached
+through, and the borrows it lies below (`Loan.below`). -/
 structure LoanPlace where
   base : List Nat := []
   path : List String := []
   through : List Nat := []
   behind : List Nat := []
+  below : List (Nat × Nat) := []
+  /-- Where the borrow it was reached through may lend one of several places, the loans it holds
+  that lend them (`LoanPlace::lent_by`): a use may go by any one of these alone. -/
+  lentBy : List Nat := []
 
 /-- An `on_abort` guard in force (weir's `GuardFrame`): an abort path that crosses it runs its
 block (`unwind`, `runGuard`) in its own lexical context (`LexMark`): the scopes, `with`s and
@@ -2157,18 +2198,29 @@ structure ClauseCtx where
 def noUid : Nat := 1000000000
 def BELOW_OUTER : Int := -2
 
+/-- The path step a loan does not know (`ANY`): the place lies somewhere below the path before
+it (a borrow a call returned). No field has its spelling. -/
+def ANY_STEP : String := ".."
+
 /-- The loan one borrow expression takes (`src/check/loans.rs` `Loan`): the place it lends, as
 the storage nodes it lies in and its field path there (`self.f`'s `f`; a prefix covers its
-extensions), the loans the place was reached through, which this one refines, and the part of
+extensions), the loans the place was reached through, which this one refines, the part of
 `base` behind the `&mut`s held at the place (`behindMut`), which loans meet but no write through
-the borrow lands on directly (`frontierBy`). -/
+the borrow lands on directly (`frontierBy`), and the borrows the place lies below that lend one no
+path names, each the loan its holder has and how much of `path` is that loan's (`Below`). -/
 structure Loan where
   excl : Bool
   base : List Nat
   path : List String
   via : List Nat
   behind : List Nat := []
+  below : List (Nat × Nat) := []
   deriving Inhabited
+
+/-- The borrows a place below that of loan `l`, `ln`, lies below (`Loan::under`): `l`'s holder
+among them where it lends a place no path names. -/
+def Loan.under (ln : Loan) (l : Nat) : List (Nat × Nat) :=
+  ln.below ++ if ln.path.getLast? == some ANY_STEP then [(l, ln.path.length)] else []
 
 structure Ctx where
   locals : Array Local := #[]
@@ -2735,12 +2787,20 @@ def keptBorrowers (p : Program) (c : Ctx) (f : Flow) (lv : List Nat) : List (Boo
 def loanContents (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
   uniq ((os.filter (!c.loanMarker ·)).flatMap fun y => f.reach (f.orig y))
 
-/-- The path step a loan does not know (`ANY`): the place lies somewhere below the path before
-it (a borrow a call returned). No field has its spelling. -/
-def ANY_STEP : String := ".."
-
 /-- `p` up to its first unknown step (`known`). -/
 def knownPath (p : List String) : List String := p.takeWhile (· != ANY_STEP)
+
+/-- Whether an `&mut` of type `borrow` may point into what lies at `path` in storage of type `t`
+(`may_write_at`): past a step no loan knows, into what the steps after it name in any of its
+parts. -/
+def mayWriteAt (p : Program) (borrow t : CTy) (path : List String) : Bool :=
+  let past := (path.reverse.takeWhile (· != ANY_STEP)).reverse
+  let inPart (known : CTy) : Bool := (partsIn p known).all fun parts =>
+    let named := parts.filterMap (tyAtPath p · past)
+    named.isEmpty || named.any (mayWriteInto p borrow)
+  (tyAtPath p t (knownPath path)).all fun known =>
+    mayWriteInto p borrow known &&
+      (past.isEmpty || past.length == path.length || inPart known)
 
 /-- Whether a write through a value of type `wt` (none: no type says) lands on node `x`
 (`frontier`): a node one type says (`stoodTy`) only if `may_write_into` admits it. -/
@@ -2992,6 +3052,22 @@ where
       let new := uniq (ln.via.filter (!out.contains ·))
       go n (work ++ new) (out ++ new)
 
+/-- Whether an `&mut` `t` may point at the place loan `l` lends, by the type of that place
+(`lies_in`): where no type is known, it may. -/
+def liesIn (p : Program) (c : Ctx) (l : Nat) (t : Option CTy) : Bool :=
+  let ln := (c.loans.lookup l).getD default
+  let places := ln.base.filter (!ln.behind.contains ·)
+  places.isEmpty || places.any fun x => match t, c.stoodTy x with
+    | some t, some s => mayWriteAt p t s ln.path
+    | _, _ => true
+
+/-- The loans a pointer of type `t`, an `&mut`, that holds `loan` may be lent by where `loan` lends
+one of several places (`lending`, `LoanPlace.lentBy`): those it was taken through whose place it
+may point at. -/
+def lending (p : Program) (c : Ctx) (loan : Loan) (t : Option CTy) : List Nat :=
+  if t.isNone || !loan.path.contains ANY_STEP then [] else
+  loan.via.filter fun l => ((c.loans.lookup l).map (·.excl)).getD false && liesIn p c l t
+
 /-- Where a borrow of type `ty` holding `os`, read out of storage `src`, points (`target_of`), one
 dereference of R-Store clause 9's walk: its loan's place when it holds one not refined by another
 it holds and may point besides at no storage no loan lends (an `&mut` parameter's referent or a
@@ -3014,12 +3090,7 @@ def targetOf (p : Program) (c : Ctx) (f : Flow) (os : List Nat) (ty : Option CTy
     | some (.refMut u) => (true, some (.refMut u))
     | some (.ref u) => (false, some (.refMut u))
     | _ => (false, none)
-  let liesIn (l : Nat) (t : Option CTy) : Bool :=
-    let ln := (c.loans.lookup l).getD default
-    let places := ln.base.filter (!ln.behind.contains ·)
-    places.isEmpty || places.any fun x => match t, c.stoodTy x with
-      | some t, some s => (tyAtPath p s (knownPath ln.path)).all (mayWriteInto p t)
-      | _, _ => true
+  let liesIn := liesIn p c
   let own := (uniq os).filter fun l => match c.loans.lookup l with
     | none => false
     | some ln => (!mutable || ln.excl) &&
@@ -3047,12 +3118,29 @@ def targetOf (p : Program) (c : Ctx) (f : Flow) (os : List Nat) (ty : Option CTy
       (c.locals.getD x default).kind == .referent &&
       (let behind := f.reach (f.orig x); loan.base.all behind.contains)
     if storage.all (fun x => loan.base.contains x || passed x) then
-      { base := loan.base, path := loan.path, through, behind := loan.behind }
+      let lentBy := lending p c loan (if mutable then wt else none)
+      -- A value holding a loan of what holds `l`, not `l` itself, points some unknown steps below
+      -- `l`'s place.
+      let past := gonePast c [l]
+      let holds (m : Nat) : Bool :=
+        let ln := (c.loans.lookup m).getD default
+        (ln.base.filter (!ln.behind.contains ·)).any fun x => (f.reach (f.orig x)).contains l
+      if itself.any fun m => m != l && !past.contains m && holds m then
+        let path := if loan.path.getLast? == some ANY_STEP then loan.path
+          else loan.path ++ [ANY_STEP]
+        let refined := itself.flatMap fun m => ((c.loans.lookup m).map (·.via)).getD []
+        let below := match itself.filter (!refined.contains ·) with
+          | [of] => [(of, path.length)]
+          | _ => []
+        { base := loan.base, path, through, behind := loan.behind, below, lentBy }
+      else
+        { base := loan.base, path := loan.path, through, behind := loan.behind,
+          below := loan.under l, lentBy }
     else
-      { base := storage, path := [ANY_STEP], through }
+      { base := storage, path := [ANY_STEP], through, lentBy := own }
   | none =>
     { base := if storage.isEmpty then os.filter (!c.loanMarker ·) else storage,
-      path := if own.isEmpty then [] else [ANY_STEP], through }
+      path := if own.isEmpty then [] else [ANY_STEP], through, lentBy := own }
 
 /-- Where a borrow held in this unit's handler state points when the flow names no storage it does
 (`state_target`, decision 7359): `lp`, its target so far, is empty and `held`, the place holding it,
@@ -3079,12 +3167,20 @@ def frozenField (c : Ctx) (fld : String) : Bool :=
 
 /-- What the borrow held at place `b` (whose own place is `held`) lends (`borrow_target`). A field
 of `self` points into `*self`, never wherever `self`'s storage reaches: a borrow held in the
-state's storage points where `stateTarget` says. -/
+state's storage points where `stateTarget` says. Of several storages a place may lie in, the borrow
+is read out of one that holds a borrow of its type: `r.h` of `r = id(&mut g)` out of `g`, not out
+of the struct behind. -/
 def borrowTarget (p : Program) (c : Ctx) (f : Flow) (b : Place) (held : LoanPlace) : LoanPlace :=
+  let ty := c.placeTyOf p b
+  let stores (x : Nat) : Bool := match ty, c.stoodTy x with
+    | some t, some s => (partsIn p s).all (·.any t.maySame)
+    | _, _ => true
+  let kept := held.base.filter stores
+  let src := if kept.isEmpty then held.base else kept
   let os := match b with
     | .selfField _ => []
-    | _ => uniq (held.base.flatMap f.orig)
-  let lp := targetOf p c f os (c.placeTyOf p b) held.base held.through
+    | _ => uniq (src.flatMap f.orig)
+  let lp := targetOf p c f os ty src held.through
   let frozen := match b with
     | .selfField fld => frozenField c fld
     | _ => false
@@ -3193,11 +3289,18 @@ def pathsMeet (a b : List String) : Bool :=
   let fields (p : List String) := (knownPath p).filter (· != "*")
   ((fields a).zip (fields b)).all fun (x, y) => x == y
 
+/-- Whether two places, each with the borrows it lies below, are apart by their steps past one of
+those, wherever it points (`apart_below`, R-Loan clause 30): distinct fields of what one value
+points to. The fragment has no loop and no closure, so each loan is taken once. -/
+def apartBelow (a : List (Nat × Nat)) (ap : List String) (b : List (Nat × Nat))
+    (bp : List String) : Bool :=
+  a.any fun x => b.contains x && !pathsMeet (ap.drop x.2) (bp.drop x.2)
+
 /-- Whether `loan`'s place and `lp` may share storage (`places_meet`): a storage node in both, on
-paths one of which covers the other. -/
+paths one of which covers the other, not apart below one borrow (`apartBelow`). -/
 def placesMeet (c : Ctx) (loan : Loan) (lp : LoanPlace) : Bool :=
   loan.base.any (fun x => lp.base.contains x && (c.locals.getD x default).kind != .frame) &&
-    pathsMeet loan.path lp.path
+    pathsMeet loan.path lp.path && !apartBelow loan.below loan.path lp.below lp.path
 
 /-! ## Instances and summaries -/
 
@@ -5053,6 +5156,22 @@ def retireVariantsBut (targets keep : List Nat) (at_ : List (List Nat × List St
       let g ← replacedNode v
       modifyFlow (renameOriginBut v g (keep ++ apart))
 
+/-- The holders a write of storage of type `written`, whole, leaves their variant nodes: those
+whose type can borrow into no shape of it (R-ShapeStable clause 11). -/
+def keepsShapeOf (p : Program) (c : Ctx) (written : CTy) : List Nat :=
+  let ls := c.locals
+  (List.range ls.size).filter fun h =>
+    let l := ls.getD h default
+    (l.kind == .var || l.kind == .pending || l.kind == .selfField)
+      && !mayBorrowIntoShape p l.ty written
+
+/-- What `keepsShapeOf` says of a callee handed an operand of type `t` (`callee_shapes`,
+R-ShapeStable clause 14): handed an `&mut` of storage holding no borrow, it changes the shapes
+inside that storage alone. -/
+def calleeKeeps (p : Program) (c : Ctx) : CTy → List Nat
+  | .refMut u => if carriesBorrow p u then [] else keepsShapeOf p c u
+  | _ => []
+
 /-- `retireVariantsBut` for an assignment of a place of type `written` (`retire_variants_by`,
 R-ShapeStable clauses 4 and 11): it changes the shapes inside that place and no other, so a holder
 whose type can borrow into none of them keeps its variant nodes. -/
@@ -5060,12 +5179,7 @@ def retireVariantsBy (targets keep : List Nat) (written : CTy) (q : Place) : M U
   let p ← prog
   let c ← getCtx
   let f ← getFlow
-  let ls := c.locals
-  let held := (List.range ls.size).filter fun h =>
-    let l := ls.getD h default
-    (l.kind == .var || l.kind == .pending || l.kind == .selfField)
-      && !mayBorrowIntoShape p l.ty written
-  retireVariantsBut targets (keep ++ held)
+  retireVariantsBut targets (keep ++ keepsShapeOf p c written)
     ((loanPlace p c f q).toList.map fun lp => (lp.base, lp.path))
 
 /-- The `&mut` local a store into `*r` goes through, when what it points to holds no borrow
@@ -5095,7 +5209,20 @@ def renewLoan (l line : Nat) : M Unit := do
   modifyCtx fun c => { c with loanEnds := (l, line) :: c.loanEnds }
   modifyFlow (renameOrigin l g)
 
-/-- Ends at `line` every loan of a place overlapping `lp` but those in `keep` (`end_loans`,
+/-- Whether loan `l`, which a use of place `lp` goes through or hands on, is one of a part of `lp`
+that `lp`'s own storage holds (`holds_own_part`: `h.m = &mut h.n`, then `h` used whole). The use
+reaches that part beside the loan as well as through it, so it ends the loan as one held anywhere
+else (R-Loan clause 15, decision 16297). Through a pointer to one of several places the use may go
+by `l` alone (`lentBy`), as may what it reaches of storage other than the one holding `l`; a loan a
+held one was only taken through is not held by it. -/
+def holdsOwnPart (c : Ctx) (f : Flow) (l : Nat) (loan : Loan) (lp : LoanPlace) : Bool :=
+  !lp.lentBy.contains l && !loan.path.isPrefixOf lp.path && placesMeet c loan lp &&
+    lp.base.any fun x => loan.base.contains x &&
+      let held := f.reach (f.orig x)
+      held.contains l && !(gonePast c (held.filter (· != l))).contains l
+
+/-- Ends at `line` every loan of a place overlapping `lp` but those in `keep`, unless `lp` holds it
+of its own part (`holdsOwnPart`) (`end_loans`,
 `ended_by`); one nothing holds ends nothing anyone can see. The write lands on `lp`'s storage but
 what only the shared loans it is reached through lend (`frozenStorage`). The `&mut`s it goes
 through (`excl_through`) are the exclusive loans it is reached through and those from outside this
@@ -5114,7 +5241,8 @@ def endLoans (lp : LoanPlace) (keep : List Nat) (line : Nat) : M Unit := do
     (loanContents c f0 (loan.base.filter fun b => (c.locals.getD b default).kind != .frame)).any
       exclThrough.contains
   for (l, loan) in c.loans do
-    if keep.contains l || !(placesMeet c loan lp || (!loan.excl && freezes loan)) then continue
+    if keep.contains l && !holdsOwnPart c f0 l loan lp ||
+        !(placesMeet c loan lp || (!loan.excl && freezes loan)) then continue
     if !(← getFlow).origins.any (·.contains l) then continue
     renewLoan l line
 
@@ -5140,8 +5268,10 @@ def sharedEndsExclusive (lp : LoanPlace) (l line : Nat) : M Unit := do
   let c ← getCtx
   if unfrozenState c lp then return
   let keep := reachedThrough c lp l ++ c.twoPhase
+  let f ← getFlow
   for (x, ln) in c.loans do
-    if keep.contains x || !ln.excl || !placesMeet c ln lp then continue
+    if keep.contains x && (x == l || !holdsOwnPart c f x ln lp) || !ln.excl ||
+        !placesMeet c ln lp then continue
     if !(← getFlow).origins.any (·.contains x) then continue
     renewLoan x line
 
@@ -5161,7 +5291,7 @@ def movedEndsReborrows (os : List Nat) (line : Nat) : M Unit := do
   let above := excl.filter fun a => excl.any fun l => ((c.loans.lookup l).map (·.via.contains a)).getD false
   let direct : List LoanPlace := (excl.filter (!above.contains ·)).map fun l =>
     let d := (c.loans.lookup l).getD default
-    { base := d.base, behind := d.behind, path := d.path, through := d.via }
+    { base := d.base, behind := d.behind, path := d.path, through := d.via, below := d.below }
   for (x, ln) in c.loans do
     if reach.contains x then continue
     if !(← getFlow).origins.any (·.contains x) then continue
@@ -5200,7 +5330,7 @@ def writerEndsLoansAs (excl written keep : List Nat) (line : Nat) : M Unit := do
   let c ← getCtx
   let keep := uniq (keep ++ excl)
   let lents : List LoanPlace := excl.filterMap fun l => (c.loans.lookup l).map fun ln =>
-    { base := ln.base, behind := ln.behind, path := ln.path, through := keep }
+    { base := ln.base, behind := ln.behind, path := ln.path, through := keep, below := ln.below }
   let lent := lents.flatMap (·.base)
   let rest := uniq (written.filter fun x =>
     !lent.contains x && (c.locals.getD x default).kind != .loan)
@@ -5282,7 +5412,8 @@ def takeLoan (q : Place) (excl : Bool) (line : Nat) (reserved : Bool := false)
   let held := if behind && !excl then
       lp.behind ++ (behindMut p c f lp.base).filter (!lp.base.contains ·)
     else lp.behind
-  modifyCtx fun c => { c with loans := c.loans ++ [(l, ⟨excl, lp.base, lp.path, lp.through, held⟩)] }
+  modifyCtx fun c => { c with
+    loans := c.loans ++ [(l, ⟨excl, lp.base, lp.path, lp.through, held, lp.below⟩)] }
   if excl && !reserved then endLoans lp (goneThrough c lp.through ++ [l]) line
   if !excl then sharedEndsExclusive lp l line
   if behind then heldMutStep lp (goneThrough c lp.through ++ [l]) l excl line
@@ -5313,7 +5444,7 @@ def holderCopy (q : Place) (reserved : Bool) (line : Nat) : M (Option Nat) := do
     ((c.loans.lookup x).map (·.excl)).getD false
   let through := uniq (lp.through ++ held)
   let l ← newLocal ⟨"loan", .loan, .unit, c.level, line⟩ false []
-  modifyCtx fun c => { c with loans := c.loans ++ [(l, ⟨true, behind, [], through, []⟩)] }
+  modifyCtx fun c => { c with loans := c.loans ++ [(l, ⟨true, behind, [], through, [], []⟩)] }
   if !reserved then
     endLoans { base := behind, through := through } (goneThrough c through ++ [l]) line
   return some l
@@ -5366,7 +5497,8 @@ def behindLoan (q : Place) (own : Option Nat) (line : Nat) : M (Option Nat) := d
   let some tp := heldMutTarget (← prog) c (← getFlow) q | return none
   let tp := { tp with through := uniq (tp.through ++ own.toList) }
   let l ← newLocal ⟨"loan", .loan, .unit, c.level, line⟩ false []
-  modifyCtx fun c => { c with loans := c.loans ++ [(l, ⟨false, tp.base, tp.path, tp.through, tp.behind⟩)] }
+  modifyCtx fun c => { c with
+    loans := c.loans ++ [(l, ⟨false, tp.base, tp.path, tp.through, tp.behind, tp.below⟩)] }
   sharedEndsExclusive tp l line
   return some l
 
@@ -5395,22 +5527,33 @@ theorem resultSources_free {p : Program} (h : usesMut p = false) (c : Ctx) (own 
 places of loans `srcs` (`resultSources`), at an unknown step, refining them, and below an
 exclusive one's place what the `&mut`s held there point to too (`behindMut`), which the callee
 may reach through them and hand out, or a write through the result may reach: the loan covers
-that storage whole, as its `behind`. One loan's place keeps its known path; several places share
-none, nor does `self`'s state, which a result reaching it through the own capability lends
-(`state`) at a path no loan knows. -/
+that storage whole, as its `behind`. One loan's place keeps its known path, whole where it lies
+below a borrow (`Loan.below`); several places share none, nor does `self`'s state, which a result
+reaching it through the own capability lends (`state`) at a path no loan knows. -/
 def resultLoanOf (p : Program) (c : Ctx) (f : Flow) (excl : Bool) (srcs : List Nat)
     (state : Option Nat) : Loan :=
   let lns := srcs.map fun s => (s, (c.loans.lookup s).getD default)
   let behinds := lns.map fun (_, ln) => if ln.excl then behindMut p c f ln.base else []
   let path := match lns, behinds, state with
-    | [(_, ln)], [[]], none => knownPath ln.path ++ [ANY_STEP]
+    | [(_, ln)], [[]], none =>
+      if ln.below.isEmpty then knownPath ln.path ++ [ANY_STEP]
+      else if ln.path.getLast? == some ANY_STEP then ln.path
+      else ln.path ++ [ANY_STEP]
     | _, _, _ => [ANY_STEP]
+  -- A path ending in unknown steps has no room for the result's own past it, so a borrow whose
+  -- steps end there says nothing of the result.
+  let under := lns.map fun (s, ln) =>
+    if ln.path == path then ln.below.filter fun (x : Nat × Nat) => x.2 < path.length
+    else if ln.path.isPrefixOf path then ln.under s else []
+  let below := match under, state with
+    | u :: us, none => u.filter fun x => us.all (·.contains x)
+    | _, _ => []
   -- Below an `&mut` held there it was taken through the loans held there now (`lends_behind`).
   let past := (lns.zip behinds).flatMap fun ((_, ln), b) => if b.isEmpty then [] else
     ((ln.base ++ b).flatMap f.orig).filter fun x => ((c.loans.lookup x).map (·.excl)).getD false
   ⟨excl, uniq (lns.flatMap (·.2.base) ++ behinds.flatten ++ state.toList), path,
     uniq ((lns.flatMap fun (s, ln) => ln.via ++ [s]) ++ past),
-    uniq (lns.flatMap (·.2.behind) ++ behinds.flatten)⟩
+    uniq (lns.flatMap (·.2.behind) ++ behinds.flatten), below⟩
 
 /-- The exclusive loans the `&mut`s an instance's state among `os` holds were taken by
 (`result_loan`'s `own_exclusive` of what each state node not below another origin reaches),
@@ -5782,6 +5925,14 @@ def writeBack (tys : List CTy) (holders : List Landed) (oss : List (List Nat))
   if extra.isEmpty && handed.all (·.isEmpty) then return
   for (t, i) in tys.zipIdx do
     if !hasMutBorrow p t then continue
+    let into := match t with
+      | .ref u | .refMut u => u
+      | t => t
+    -- An argument whose borrows are all shared hands an `&mut`'s storage none.
+    let holds := hasMutBorrow p into
+    let handed := handed.zipIdx.map fun (s, j) =>
+      if holds && j != i && (tys[j]?).any (borrowsUnlike p · into) then [] else s
+    let all := uniq (handed.flatten ++ extra)
     let c ← getCtx
     let f ← getFlow
     let handed := handed.zipIdx.map fun (s, j) =>
@@ -5847,7 +5998,8 @@ def operandTarget (a : Expr) (t : CTy) (os : List Nat) : M (Option LoanPlace) :=
     | some ln =>
       if ln.excl && !ln.base.isEmpty then
         some { base := ln.base, behind := ln.behind, path := ln.path,
-               through := uniq (ln.via ++ [own]) }
+               through := uniq (ln.via ++ [own]), below := ln.below,
+               lentBy := lending p c ln (some t) }
       else none
     | none => none
   let reserved : Option LoanPlace := match a with
@@ -6006,7 +6158,7 @@ def handedPlace (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : Option LoanPlac
     if c.loans.isEmpty then none else
     (directLoan c (ownLoans c f os)).bind fun l => (c.loans.lookup l).map fun ln =>
       { base := ln.base, path := ln.path, through := go (c.loans.length + 1) ln.via [],
-        behind := ln.behind }
+        behind := ln.behind, below := ln.below }
   | _ => none
 where
   go : Nat → List Nat → List Nat → List Nat
@@ -6020,7 +6172,7 @@ where
 paths are apart (`places_apart`): the storage both lie in, its variant nodes, and the loans both
 are taken through. -/
 def placesApart (c : Ctx) (f : Flow) (a b : LoanPlace) : List Nat :=
-  if pathsMeet a.path b.path then [] else
+  if pathsMeet a.path b.path && !apartBelow a.below a.path b.below b.path then [] else
   let behind := loanContents c f (uniq (a.base ++ b.base))
   let storage := (a.base.filter b.base.contains).filter fun x =>
     (c.locals.getD x default).kind != .frame && !behind.contains x
@@ -6100,7 +6252,7 @@ def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (he
       let paths := match foots[i]? with
         | some (.paths ps) => ps
         | _ => [[]]
-      retireVariantsBut w (← ownWriter a)
+      retireVariantsBut w ((← ownWriter a) ++ calleeKeeps p (← getCtx) t)
         (lent.toList.flatMap fun lp => paths.map fun q => (lp.base, lp.path ++ q))
   let all := given ++ heldGiven
   if !all.any (!·.1.isEmpty) then return
@@ -6152,7 +6304,8 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
     let f ← getFlow
     let lt := (c.locals.getD r default).ty
     let atoms := valueWrites p c f lt (f.orig r)
-    if !atoms.isEmpty && writesVariant p lt then retireVariantsBut atoms (← ownWriter a)
+    if !atoms.isEmpty && writesVariant p lt then
+      retireVariantsBut atoms ((← ownWriter a) ++ calleeKeeps p c t)
   let atys := tys.zipIdx.map fun (t, i) => match exps[i]? with
     | some e@(.ref _) => e
     | _ => t
@@ -9260,7 +9413,9 @@ def matchBinders (borrow : Option Bool) (vd? : Option VariantDecl) (sOs : List N
           let ln := (c.loans.lookup src).getD default
           let l ← newLocal ⟨"loan", .loan, .unit, c.level, bl⟩ false []
           let path := ln.path ++ [s!"{vd.name}.{j}"]
-          modifyCtx fun c => { c with loans := c.loans ++ [(l, ⟨ln.excl, ln.base, path, uniq (ln.via ++ [src]), ln.behind⟩)] }
+          modifyCtx fun c => { c with
+            loans := c.loans ++
+              [(l, ⟨ln.excl, ln.base, path, uniq (ln.via ++ [src]), ln.behind, ln.under src⟩)] }
           bos := uniq (bos ++ [l])
       modifyFlow fun f => ((f.recordStores id bos bl true).setOrig id bos).setOwner id sOwner
       ids := ids ++ [id]

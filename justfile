@@ -331,6 +331,9 @@ land branch: _host-room
     # Every suite, not the ones a stream chose to run: a landing that skips one lands what only
     # `--test metamorphic` or another unrun binary sees (decision 7327).
     ! changed src std tests || plan tests "cargo test --profile gate --no-fail-fast"
+    # Two faults of a std module's lowering on demand landed while no landing ran its cases
+    # (decision 16407): one that moves a module runs those naming it (`WEIR_STD_DEMAND_SINCE`).
+    ! changed 'std/*.weir' || later=${later/ std_demand / }
 
     # What each job that holds cpus spent at the last landing, kept beside the lock so a new
     # landing tree plans with the old one's; the binaries' share is planned before they are built.
@@ -352,12 +355,12 @@ land branch: _host-room
             # The model's pin is `mdiff`'s, beside it.
             bless) set -- env XDG_CACHE_HOME="$tree/target/test-cache" just rebless --but-model ;;
             play) set -- env RUSTC_WRAPPER= cargo check -q --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown ;;
-            model) set -- just model ;;
+            model) set -- just model target/proofs/model ;;
             mdiff) set -- env MODEL_DIFF_PIN=1 just model-diff ;;
             mmd) set -- just model-matrices-diff $mmd ;;
             mats) set -- env -u WEIR just matrices $mats ;;
             # Builds the binaries and records how cargo runs each (the runner), running none.
-            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_NATIVE_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']" ;;
+            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_NATIVE_SINCE="$start" WEIR_STD_DEMAND_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']" ;;
             t:*) start_bin "$id" "$cpus"; return ;;
         esac
         launch "$id" "$cpus" "$tree" "$log" "$@"
@@ -385,22 +388,35 @@ land branch: _host-room
     # The seconds-long checks first; a failure there stops before the build.
     for id in fmt lint reads; do start "$id" "$all"; reap; judged; done
     if [ ${#fail[@]} = 0 ]; then
+        keeps "$merged" ${num[model]:+model} mdiff ${num[mmd]:+mmd}
+        # The proofs of a joined model no tree proved are the landing's longest chain, one module
+        # after another (landing 18 ended 83 minutes after every other step), so they start first,
+        # and in a copy of the merge's model/, since two `lake` builds in one directory race and
+        # model-diff's would wait. What any checkout proved comes out of lake's cache
+        # (model/lakefile.toml; decision 16408).
+        if [ -n "${num[model]:-}" ] && ! skip model; then
+            rm -rf "$tree/target/proofs" && mkdir -p "$tree/target/proofs"
+            git -C "$tree" archive HEAD model | tar -x -C "$tree/target/proofs"
+            start model "$(loose)"
+        fi
         start build "$(loose)"
-        until [ -n "${rc[build]+x}" ]; do reap; done
+        until [ -n "${rc[build]+x}" ]; do
+            reap
+            [ "$ended" != model ] || { verdict "$merged" model; judged; }
+        done
         ended=build; judged
+        [ "${rc[build]}" = 0 ] || halt "${!running[@]}"
     fi
-    if [ ${#fail[@]} = 0 ]; then
+    if [ "${rc[build]:-1}" = 0 ]; then
         if [ -n "${num[tests]:-}" ]; then
             host=$(cd "$tree" && rustc -vV | sed -n 's/^host: //p')
             mkdir -p "$cap/run"
             runner "$logs/runner"
         fi
         start bless "$(loose)"
-        keeps "$merged" ${num[model]:+model} mdiff ${num[mmd]:+mmd}
-        # Each as the one before it ends, or at once where that one is kept.
+        # As model-diff ends, or at once where that is kept.
         after_mdiff() { [ -z "${num[mmd]:-}" ] || skip mmd || queue+=(mmd); }
-        after_model() { if skip mdiff; then after_mdiff; else start mdiff "$(loose)"; fi; }
-        if [ -n "${num[model]:-}" ] && ! skip model; then start model "$(loose)"; else after_model; fi
+        if skip mdiff; then after_mdiff; else start mdiff "$(loose)"; fi
         while gating; do
             reap
             # The re-pin's verdict waits for what it moved, below.
@@ -424,7 +440,6 @@ land branch: _host-room
                 *) judged ;;
             esac
             case $ended in
-                model) after_model ;;
                 bless)
                     # What the blessing moved, read before a step that writes in the tree starts:
                     # the generated files join the merge, the rest refuses it. `gated` is the tree
@@ -670,9 +685,9 @@ stable:
 
 # Build every Lean library, proofs included (no `sorry`: process.md §4), failing on any warning
 # (`--wfail`; Lake replays a cached module's warnings, so an unchanged file's still count).
-model: _host-room
-    cd model && PATH="$HOME/.elan/bin:$PATH" lake build --wfail KW kw
-    ! grep -rnw sorry model/KW --include='*.lean'
+model dir="model": _host-room
+    cd {{dir}} && PATH="$HOME/.elan/bin:$PATH" lake build --wfail KW kw
+    ! grep -rnw sorry {{dir}}/KW --include='*.lean'
 
 # Convergence metrics (docs/metrics.md): `just metrics --row` prints the row to append,
 # `just metrics --compile` the compile-cost rows (needs `perf`; builds weir with `--profile measure`).

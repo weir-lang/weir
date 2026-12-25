@@ -35,9 +35,9 @@ use super::ity::{ICapParam, ITy, subst_ty_to_ity};
 use super::ty::{TpNames, TyScope, lower_bound_expr, lower_ty};
 use super::unused::{BinderId, Bits};
 use crate::syntax::{
-    ANSWERED, ArrayOp, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, ChildMut, Destr,
-    Expr, ExprId, ExprKind, GenOp, Guard, IntTy, ItemId, ItemNodes, Kind, MAX_NESTING, Mutability,
-    Param, SELF_PARAM, Span, Stmt, Ty, TypeParam,
+    AMBIENT, ANSWERED, ArrayOp, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, ChildMut,
+    Destr, Expr, ExprId, ExprKind, GenOp, Guard, IntTy, ItemId, ItemNodes, Kind, MAX_NESTING,
+    Mutability, Param, SELF_PARAM, Span, Stmt, Ty, TypeParam,
 };
 use arith::{Deferred, compound_op};
 use construct::PendingAlloc;
@@ -83,6 +83,18 @@ enum Seen {
     Use(PlaceUse),
     /// It is the value of the body of a `with` of an executor (`with_value`).
     BodyValue,
+}
+
+/// The array literal of the bytes `b`, at `span`.
+fn byte_array(b: &[u8], span: Span) -> ast::Expr {
+    let byte = |&b: &u8| ast::Expr {
+        kind: ast::ExprKind::Byte(b),
+        span,
+    };
+    ast::Expr {
+        kind: ast::ExprKind::ArrayList(b.iter().map(byte).collect()),
+        span,
+    }
 }
 
 /// Whether `e` stands for no expression the program wrote, so neither claims its span nor is
@@ -976,8 +988,55 @@ impl<'a> BodyLowerer<'a> {
     /// type (surface.md §8).
     fn lower_const_use(&mut self, core: &str, span: Span, expected: Option<&ITy>) -> (Expr, ITy) {
         let ty = ITy::from_ty(self.env.decls.const_ty(core).expect("declared"));
+        if let Some(variant) = self.empty_variant(core, &ty) {
+            self.env.uses.match_const(core);
+            // Its type may own a home, which each use has its own of.
+            let home = self.infer.fresh_reg(self.caps.ambient_region());
+            let ty = ty.subst_region(AMBIENT, &home);
+            self.unify_expected(expected, &ty);
+            let ITy::Named(_, _, targs) = &ty else {
+                unreachable!("an enum's type")
+            };
+            if targs.is_empty() {
+                return self.typed(ExprKind::Var(variant), span, ty);
+            }
+            let targs = targs.iter().map(|t| (t.clone(), span)).collect();
+            let call = ExprKind::Call {
+                callee: variant,
+                targs: Vec::new(),
+                caps: Vec::new(),
+                args: Vec::new(),
+            };
+            let (call, ty) = self.typed(call, span, ty);
+            self.per.targs_itys.insert(call.id, targs);
+            return (call, ty);
+        }
         self.unify_expected(expected, &ty);
         self.typed(ExprKind::Const(core.to_string(), None), span, ty)
+    }
+
+    /// The variant that holds nothing `const` `core` is written as, where its type `ty` is not
+    /// frozen (core.md W-Const clause 1): each use of the `const` is the variant's.
+    fn empty_variant(&self, core: &str, ty: &ITy) -> Option<String> {
+        let ITy::Named(en, ..) = ty else {
+            return None;
+        };
+        if self.is_frozen(ty, &mut Vec::new()) {
+            return None;
+        }
+        let init = self.env.decls.const_init(core)?;
+        let name = match &init.expr.kind {
+            ast::ExprKind::Name(v) => v,
+            ast::ExprKind::Path(path) => path.last()?,
+            _ => return None,
+        };
+        let decl = self.env.decls.enum_decl(en)?;
+        let i = self
+            .env
+            .decls
+            .variant_index(en, self.env.decls.variant_core(en, &name.name)?)?;
+        let v = &decl.variants[i];
+        v.fields.is_empty().then(|| v.name.clone())
     }
 
     /// The node an `S-` error leaves: Core W's `()` typed `{error}`.
@@ -1346,7 +1405,8 @@ impl<'a> BodyLowerer<'a> {
                 let (te, tty) = self.lower_expr(t, expected);
                 let (te, tty) = match expected {
                     Some(e) if body_tail => self.weaken_arg(e, &[], te, tty),
-                    _ => (te, tty),
+                    Some(e) => self.unsize_arg(e, te, tty),
+                    None => (te, tty),
                 };
                 stmts.extend(self.pop_stmt());
                 self.unify_expected(expected, &tty);
@@ -1508,11 +1568,26 @@ impl<'a> BodyLowerer<'a> {
     /// block of its own.
     fn lower_scoped(&mut self, e: &ast::Expr, expected: Option<&ITy>) -> (Expr, ITy) {
         let (pre, ex, ty) = self.lower_stmt_expr(e, expected);
+        self.scoped(pre, ex, ty, e.span)
+    }
+
+    /// `lower_scoped` of a `match` arm's body, or of what follows `??`, whose value is viewed
+    /// where a view is expected (`unsize_arg`), as a block's tail is.
+    fn lower_arm_body(&mut self, e: &ast::Expr, expected: &ITy) -> (Expr, ITy) {
+        self.push_stmt();
+        let (ex, ty) = self.lower_expr(e, Some(expected));
+        let (ex, ty) = self.unsize_arg(expected, ex, ty);
+        let pre = self.pop_stmt();
+        self.scoped(pre, ex, ty, e.span)
+    }
+
+    /// `ex` after the `let`s `pre` of its temporaries, in a block of its own.
+    fn scoped(&mut self, pre: Vec<Stmt>, ex: Expr, ty: ITy, at: Span) -> (Expr, ITy) {
         if pre.is_empty() {
             return (ex, ty);
         }
-        let b = self.mk_block(pre, Some(Box::new(ex)), e.span, e.span);
-        self.typed(ExprKind::Block(b), e.span, ty)
+        let b = self.mk_block(pre, Some(Box::new(ex)), at, at);
+        self.typed(ExprKind::Block(b), at, ty)
     }
 
     fn mark(&mut self) -> LowerMark {
@@ -1655,6 +1730,12 @@ impl<'a> BodyLowerer<'a> {
         self.nested(e, |bl| bl.lower_expr_inner(e, expected))
     }
 
+    /// Whether `t` is a `[u8; n]`, as far as inference knows it here.
+    fn is_byte_array(&self, t: &ITy) -> bool {
+        matches!(self.infer.shallow_resolve(t), ITy::Array(_, e)
+            if self.infer.shallow_resolve(e).is_u8())
+    }
+
     /// `e`, built by the sugar at a span no written expression has (a slice pattern's length
     /// and parts), lowered under a claim of that span: nothing there is marked a value.
     fn lower_sugar(&mut self, e: &ast::Expr, expected: Option<&ITy>) -> (Expr, ITy) {
@@ -1712,6 +1793,22 @@ impl<'a> BodyLowerer<'a> {
             ast::ExprKind::Bool(b) => self.typed(ExprKind::Bool(*b), span, ITy::Bool),
             ast::ExprKind::Char(c) => self.typed(ExprKind::Char(*c), span, ITy::Char),
             ast::ExprKind::Str(s) => self.typed(ExprKind::Str(s.clone()), span, ITy::Str),
+            // Where the expected type is an array's, the array of its bytes (surface.md §8).
+            ast::ExprKind::ByteStr(b)
+                if let Some(ITy::Borrow(Mutability::Shared, t, _)) =
+                    expected.map(|t| self.infer.shallow_resolve(t))
+                    && self.is_byte_array(t) =>
+            {
+                let array = byte_array(b, span);
+                let kind = ast::ExprKind::Borrow(false, Box::new(array));
+                self.lower_sugar(&ast::Expr { kind, span }, expected)
+            }
+            ast::ExprKind::Unary(ast::UnOp::Deref, inner)
+                if let ast::ExprKind::ByteStr(b) = &inner.kind
+                    && expected.is_some_and(|t| self.is_byte_array(t)) =>
+            {
+                self.lower_sugar(&byte_array(b, span), expected)
+            }
             // A shared view of static bytes, borrowing nothing (decision 4298).
             ast::ExprKind::ByteStr(b) => self.typed(
                 ExprKind::ByteStr(b.clone()),
@@ -2275,8 +2372,14 @@ impl<'a> BodyLowerer<'a> {
         if let Some(out) = self.lower_array_unsize(mutable, inner, span, expected) {
             return out;
         }
+        // No value is a slice: where a view is expected, what `inner` makes is viewed.
         let inner_exp = match expected.map(|t| self.infer.shallow_resolve(t)) {
-            Some(ITy::Borrow(_, t, _)) => Some((**t).clone()),
+            Some(ITy::Borrow(_, t, _))
+                if !matches!(inner.kind, ast::ExprKind::Try(_))
+                    || !matches!(self.infer.shallow_resolve(t), ITy::Slice(_)) =>
+            {
+                Some((**t).clone())
+            }
             _ => None,
         };
         let m = Mutability::of(mutable);
@@ -2620,6 +2723,61 @@ impl<'a> BodyLowerer<'a> {
         var
     }
 
+    /// `(p, q) = e`: `{ let (__b1, __b2) = e; p = __b1; q = __b2; }`, `e` evaluated whole before
+    /// the first place is written.
+    fn lower_tuple_assign(
+        &mut self,
+        places: &[ast::Expr],
+        value: &ast::Expr,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        let mut binders = Vec::with_capacity(places.len());
+        let mut stmts = Vec::with_capacity(places.len() + 1);
+        for p in places {
+            if matches!(&p.kind, ast::ExprKind::Name(n) if n.name == "_") {
+                binders.push(ast::Pattern::Wildcard(p.span));
+                continue;
+            }
+            self.next_b += 1;
+            let part = ast::Ident {
+                name: format!("__b{}", self.next_b),
+                span: p.span,
+            };
+            binders.push(ast::Pattern::Binder(part.clone()));
+            stmts.push(ast::Stmt::Expr(ast::Expr {
+                kind: ast::ExprKind::Assign {
+                    op: ast::AssignOp::Set,
+                    place: Box::new(p.clone()),
+                    value: Box::new(ast::Expr {
+                        kind: ast::ExprKind::Name(part),
+                        span: p.span,
+                    }),
+                },
+                span: p.span,
+            }));
+        }
+        let taken = ast::Stmt::LetPat {
+            pattern: ast::Pattern::Tuple(binders, span),
+            ty: None,
+            init: value.clone(),
+            els: None,
+            span,
+        };
+        stmts.insert(0, taken);
+        let block = ast::Block {
+            stmts,
+            tail: None,
+            span,
+            end: span,
+        };
+        let e = ast::Expr {
+            kind: ast::ExprKind::Block(block),
+            span,
+        };
+        self.lower_expr(&e, expected)
+    }
+
     /// `place = value`, `place op= value` (as `place = place op value`); a byte or buffer index
     /// place is the views' sugar, and `*g = v` on `g: Gen<T> in p` is `gen_set[pa](g, v)`
     /// (surface.md §10).
@@ -2631,6 +2789,11 @@ impl<'a> BodyLowerer<'a> {
         span: Span,
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
+        if let ast::ExprKind::Tuple(places) = &place.kind
+            && matches!(op, ast::AssignOp::Set)
+        {
+            return self.lower_tuple_assign(places, value, span, expected);
+        }
         if let ast::ExprKind::Index { base, index } = &place.kind {
             return self.lower_byte_assign(op, base, index, value, span, expected);
         }

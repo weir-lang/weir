@@ -315,6 +315,7 @@ impl Checker<'_> {
             path: lp.path.clone(),
             via: BTreeSet::new(),
             may: BTreeMap::new(),
+            below: lp.below.clone(),
             what: what.clone(),
             span: e.span,
             lent: None,
@@ -327,6 +328,7 @@ impl Checker<'_> {
         join_into(&mut loan.path, &lp.path);
         loan.via
             .extend(lp.through.iter().copied().filter(|&x| x != l));
+        loan.also_below(&lp.below);
         loan.lend_instead(&lp);
         let end = LoanEnd::Shared {
             borrow: what,
@@ -409,13 +411,14 @@ impl Checker<'_> {
         reserved: bool,
     ) -> usize {
         let l = ctx.loan_node(LoanAt::Borrow(e.id), || site.name());
-        if let LoanSite::Borrow(_, place) = &site {
-            lp.below = self.below_cursor(ctx, flow, place);
-        }
+        let cursor = match &site {
+            LoanSite::Borrow(_, place) => self.below_cursor(ctx, flow, place, &lp),
+            _ => None,
+        };
         // One loan stands for every take of its site still held, so none says where it lies.
-        match &lp.below {
+        match &cursor {
             Some(b) if flow.origins.holders_of(l).next().is_none() => {
-                flow.below.insert(l, b.clone());
+                (flow.below).insert(l, (b.of, lp.path[b.depth..].to_vec()));
             }
             _ => _ = flow.below.remove(&l),
         }
@@ -429,6 +432,7 @@ impl Checker<'_> {
             path: lp.path.clone(),
             via: BTreeSet::new(),
             may: BTreeMap::new(),
+            below: lp.below.clone(),
             what: site.name(),
             span: e.span,
             lent: None,
@@ -444,7 +448,9 @@ impl Checker<'_> {
         // and its place would drop out of a write's.
         loan.via
             .extend(lp.through.iter().copied().filter(|&x| x != l));
+        loan.also_below(&lp.below);
         loan.lend_instead(&lp);
+        lp.below.extend(cursor);
         // R-Loan clause 14 [from Rust: E0502, `&mut w` or `&w` beside a borrow through `*w`]:
         // a loan lends too what the `&mut`s held at its place point to, so it ends the loans
         // taken through them as code writing through them does, a shared one only the exclusive
@@ -639,6 +645,7 @@ impl Checker<'_> {
             path: tp.path.clone(),
             via: BTreeSet::new(),
             may: BTreeMap::new(),
+            below: tp.below.clone(),
             what: what.clone(),
             span: e.span,
             lent: None,
@@ -650,6 +657,7 @@ impl Checker<'_> {
         loan.behind.extend(tp.behind.iter().copied());
         join_into(&mut loan.path, &tp.path);
         loan.via.extend(tp.through.iter().copied());
+        loan.also_below(&tp.below);
         loan.lend_instead(&tp);
         let end = LoanEnd::Shared {
             borrow: what,
@@ -728,7 +736,7 @@ impl Checker<'_> {
         keep.extend(ctx.two_phase_loans());
         let given = instead(lp);
         let ended: Vec<(usize, Option<usize>)> = (flow.origins.held_loans())
-            .filter(|x| !keep.contains(x))
+            .filter(|&x| !keep.contains(&x) || x != l && self.holds_own_part(ctx, flow, x, lp))
             .filter_map(|x| {
                 let ln = ctx
                     .nodes
@@ -792,7 +800,8 @@ impl Checker<'_> {
                     depth: None,
                     through: d.via.clone(),
                     may: d.may.clone(),
-                    below: None,
+                    below: d.below.clone(),
+                    lent_by: Vec::new(),
                 }
             })
             .collect();
@@ -909,6 +918,7 @@ impl Checker<'_> {
             path: Vec::new(),
             via: BTreeSet::new(),
             may: BTreeMap::new(),
+            below: Vec::new(),
             what: site.name(),
             span: e.span,
             lent: None,
@@ -1052,8 +1062,14 @@ impl Checker<'_> {
         // One loan's place, below which the callee chose a path; several places share none.
         let path = match &srcs[..] {
             [of] if behinds[0].is_empty() && state.is_none() => {
-                let mut p = known(&ctx.nodes.loans[of].path).to_vec();
-                p.push(Step::Any);
+                let loan = &ctx.nodes.loans[of];
+                let mut p = match loan.below.is_empty() {
+                    true => known(&loan.path).to_vec(),
+                    false => loan.path.clone(),
+                };
+                if p.last() != Some(&Step::Any) {
+                    p.push(Step::Any);
+                }
                 p
             }
             _ => vec![Step::Any],
@@ -1077,6 +1093,7 @@ impl Checker<'_> {
                 path: path.clone(),
                 via: BTreeSet::new(),
                 may: BTreeMap::new(),
+                below: Vec::new(),
                 what: result_text(e),
                 span: e.span,
                 lent: None,
@@ -1086,6 +1103,7 @@ impl Checker<'_> {
             });
             join_into(&mut loan.path, &path);
             loan.excl = excl;
+            loan.below.clear();
             loan.base.insert(s);
         }
         if let Some(what) = own_name {
@@ -1162,8 +1180,9 @@ impl Checker<'_> {
             path: Vec::new(),
             depth: None,
             may: ctx.given_whole(&via),
+            below: Vec::new(),
             through: via,
-            below: None,
+            lent_by: Vec::new(),
         };
         if excl {
             let mut keep = ctx.gone_through(&lp.through);
@@ -1316,6 +1335,46 @@ impl Checker<'_> {
         ctx.nodes.loan_ends.insert(l, end);
     }
 
+    /// Whether loan `l`, which a use of place `lp` goes through or hands on, is one of a part of
+    /// `lp` that `lp`'s own storage holds (`h.m = &mut h.n`, then `h` used whole). The use reaches
+    /// that part beside the loan as well as through it, so it ends the loan as one held anywhere
+    /// else (R-Loan clause 15, decision 16297).
+    fn holds_own_part(&self, ctx: &Ctx, flow: &Flow, l: usize, lp: &LoanPlace) -> bool {
+        let Some(loan) = ctx.nodes.loans.get(&l) else {
+            return false;
+        };
+        // Through a pointer to one of several places the use may go by `l` alone.
+        if lp.lent_by.contains(&l) || !self.places_meet(ctx, flow, loan, lp) {
+            return false;
+        }
+        // Whether it lends a part of `lp` in storage `x`: a loan of all of it is the pointer it
+        // is reached by (`g.h` of `g`). Elements it lends are a part of what holds them.
+        let ranges = loan.base.iter().flat_map(|&x| ctx.element_ancestors(x));
+        let held_in: BTreeSet<usize> = ranges
+            .flat_map(|e| {
+                let r = &ctx.nodes.elements[&e];
+                let at = r.at.iter().flat_map(|s| s.base.iter());
+                r.of.iter().chain(at).copied().collect::<Vec<usize>>()
+            })
+            .collect();
+        let part = |x: &usize| match loan.base.contains(x) {
+            true => !lp.path.starts_with(&loan.path),
+            false => held_in.contains(x),
+        };
+        // The storage it lends from holds it: other storage may be reached through `l` alone
+        // (`h.m = &mut k.n`, then `h` used).
+        (lp.base.iter()).any(|&x| {
+            part(&x) && {
+                let held = flow.reach(flow.origins(x));
+                held.contains(&l) && {
+                    // One a held loan was only taken through is not held by it.
+                    let others: Vec<usize> = held.into_iter().filter(|&o| o != l).collect();
+                    !ctx.gone_past(&others).contains(&l)
+                }
+            }
+        })
+    }
+
     /// The loans `end_loans(lp, keep)` ends in `flow`. One ended with nothing holding it ends
     /// nothing anyone can see. The write lands on `lp`'s storage but what only the shared
     /// loans it is reached through lend (`frozen_storage`), or where the `&mut` it goes through
@@ -1359,7 +1418,7 @@ impl Checker<'_> {
         // Only a loan some local holds can end: walk those, not every loan made so far, by
         // the index of the nodes held that may be loans, not every holder's set.
         let held: Vec<usize> = (flow.origins.held_loans())
-            .filter(|l| !keep.contains(l))
+            .filter(|&l| !keep.contains(&l) || self.holds_own_part(ctx, flow, l, lp))
             .filter(|l| (ctx.nodes.loans.get(l)).is_some_and(|loan| loan.repoint.is_none()))
             .collect();
         // Where it may lie instead, each asked what its own place is.
@@ -1408,6 +1467,7 @@ impl Checker<'_> {
                 let at = Loan {
                     base: s.base.clone(),
                     path: s.path.clone(),
+                    below: Vec::new(),
                     ..loan.clone()
                 };
                 self.places_meet(ctx, flow, &at, lp)
@@ -1418,8 +1478,12 @@ impl Checker<'_> {
     /// Whether `loan`'s place and `lp` may share storage: the same storage node on paths one
     /// of which covers the other, or an element range and storage it lends from, whole or its
     /// element storage (`Step::Elems`, a callee's footprint). Below a range, its element
-    /// storage is the range itself.
+    /// storage is the range itself. Two places below one borrow are apart where their steps past
+    /// it are, wherever it points (`apart_below`).
     fn places_meet(&self, ctx: &Ctx, flow: &Flow, loan: &Loan, lp: &LoanPlace) -> bool {
+        if ctx.apart_below((&loan.below, &loan.path), (&lp.below, &lp.path)) {
+            return false;
+        }
         let elementwise = |b: &BTreeSet<usize>| b.iter().any(|&x| ctx.is_element(x));
         let storage = |x: &&usize| ctx.locals[**x].kind != LocalKind::Frame;
         if loan.base.intersection(&lp.base).any(|x| storage(&x)) {
@@ -1609,7 +1673,11 @@ impl Checker<'_> {
     /// pool or arena built-in, or a callee. Handles into `r` are copies, so no one local stands
     /// for that storage: every local whose type reaches `r`, and its owner, does. A write of
     /// `r`'s allocator state (an allocation through its owner) lands on the owner alone: a
-    /// local that is or borrows an owner branded `r`, and `r`'s binder (R-Owner clause 5).
+    /// local that is or borrows an owner branded `r`, and `r`'s binder (R-Owner clause 5). A
+    /// capability this code received may hand out values of a type naming type parameter `r`,
+    /// so its instance reaches the storage behind them too (`cap_hands`), as does the state of
+    /// the handler this code is in where a field's type names `r` (a field holding a handle
+    /// keeps that state off other threads by its declaration, R-SharedState clause 4).
     pub(super) fn region_write(&mut self, ctx: &mut Ctx, flow: &Flow, r: Storage, span: Span) {
         let binder = (r.region()).and_then(|g| ctx.region_binder(g));
         // A closure's capture its body does not name (a dependency of one it does, a stand-in
@@ -1618,7 +1686,14 @@ impl Checker<'_> {
         let unbound = (ctx.locals.iter().enumerate())
             .filter(|(_, l)| l.captured_storage())
             .map(|(id, _)| id);
-        let holders: BTreeSet<usize> = (ctx.bindings())
+        let lenders: Vec<usize> = match &r {
+            Storage::Param(t) => (ctx.caps())
+                .filter(|(_, c)| c.handler.is_none() && self.cap_hands(c, t))
+                .filter_map(|(_, c)| c.node)
+                .collect(),
+            Storage::Region(_) | Storage::Allocator(_) => Vec::new(),
+        };
+        let mut holders: BTreeSet<usize> = (ctx.bindings())
             .filter_map(|(_, b)| match b {
                 Binding::Local(id) => Some(*id),
                 Binding::Cap(_) | Binding::Region(_) => None,
@@ -1636,6 +1711,17 @@ impl Checker<'_> {
                     }
             })
             .collect();
+        holders.extend(lenders);
+        // The state, which a child reaching no field that names `r` holds nothing of.
+        let mut behind = None;
+        if let (Storage::Param(_), Some(s), Some(cl)) = (&r, ctx.self_state, &ctx.clause)
+            && cl.fields.iter().any(|f| self.type_reaches(&f.ty, &r))
+        {
+            holders.insert(s);
+            behind = Some((s, r.clone()));
+            // A closure that writes there is no code several threads may run.
+            ctx.cap_writes.insert(CapWrite::BehindSelf);
+        }
         let msg = || {
             let what = match &r {
                 Storage::Param(t) => format!("the storage behind `{t}`'s values"),
@@ -1647,18 +1733,31 @@ impl Checker<'_> {
             )
         };
         let alloc = matches!(r, Storage::Allocator(_));
-        self.storage_write(ctx, flow, (&holders, alloc), span, msg);
+        self.storage_write(ctx, flow, (&holders, alloc, behind), span, msg);
         ctx.region_writes.insert(r);
+    }
+
+    /// Whether an instance supplied for `c`, a capability this code received, may hand it
+    /// values that reach the storage behind type parameter `t` (R-Spawn clause 25).
+    fn cap_hands(&self, c: &CapInfo, t: &str) -> bool {
+        let mut parts = Vec::new();
+        let tps = self.scope.tparams.tps();
+        self.cap_positions((&c.sig.effect, &c.sig.args), tps, false, &mut parts);
+        let mut named = BTreeSet::new();
+        for p in &parts {
+            self.idx.named_storage(p, tps, &mut named);
+        }
+        named.contains(&Storage::Param(t.into()))
     }
 
     /// R-Spawn, R-Par: a write of storage that every local of `holders` stands for (region
     /// storage, which handles reach as copies; with `alloc`, an owner's allocator state, which
-    /// is no place of theirs).
+    /// is no place of theirs), one of them the state `behind` names, for the storage it names.
     fn storage_write(
         &mut self,
         ctx: &mut Ctx,
         flow: &Flow,
-        (holders, alloc): (&BTreeSet<usize>, bool),
+        (holders, alloc, behind): (&BTreeSet<usize>, bool, Option<(usize, Storage)>),
         span: Span,
         msg: impl Fn() -> String,
     ) {
@@ -1668,12 +1767,42 @@ impl Checker<'_> {
                 let w = if alloc {
                     CapWrite::Allocator(h)
                 } else {
-                    CapWrite::Local(h)
+                    CapWrite::Region(h)
                 };
                 ctx.cap_writes.insert(w);
             }
         }
-        self.write_beside(ctx, flow, holders, span, msg);
+        self.write_beside_but(ctx, flow, (holders, behind), span, msg);
+    }
+
+    /// Whether the storage `r` stands for is reached by a value of type `t`.
+    fn type_reaches(&self, t: &Ty, r: &Storage) -> bool {
+        let mut regions = BTreeSet::new();
+        self.storage_regions(t, &mut regions);
+        regions.contains(r)
+    }
+
+    /// Whether child `c` of handler code, though it depends on `self`, reaches nothing of `r`,
+    /// the storage behind a type parameter: what its literal captures says so by its type, the
+    /// fields of `self` it names, the locals and the capabilities, none whose instance reaches
+    /// the state. A type holding code hides what that code captured, and a child with no literal
+    /// in view what it is.
+    fn child_apart(&self, ctx: &Ctx, flow: &Flow, c: usize, (s, r): (usize, &Storage)) -> bool {
+        let (Some(sig), Some(cl)) = (&ctx.locals[c].closure, &ctx.clause) else {
+            return false;
+        };
+        let apart = |t: &Ty| !self.idx.holds_code(t) && !self.type_reaches(t, r);
+        let fields = (cl.fields.iter()).filter(|f| sig.self_fields.contains(&f.name));
+        let used = |c: &CapInfo| sig.eff.caps.contains(&c.uid) || sig.eff.enters.contains(&c.uid);
+        sig.opaque.is_empty()
+            && (sig.captured.iter().map(|(_, t)| t))
+                .chain(fields.map(|f| &f.ty))
+                .all(apart)
+            && (ctx.caps().filter(|(_, c)| used(c))).all(|(_, c)| {
+                Some(c.uid) != ctx.own_cap
+                    && c.node
+                        .is_none_or(|n| !ctx.reach_atoms(flow, &BTreeSet::from([n])).contains(&s))
+            })
     }
 
     /// R-Par, R-Spawn: code running here writes `targets`, which nothing running beside it may
@@ -1693,6 +1822,19 @@ impl Checker<'_> {
         span: Span,
         msg: impl Fn() -> String,
     ) {
+        self.write_beside_but(ctx, flow, (targets, None), span, msg);
+    }
+
+    /// `write_beside`, where one of `targets` is the state, `behind`, written behind the type
+    /// parameter it names alone: no child apart from that storage meets it (`child_apart`).
+    fn write_beside_but(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (targets, behind): (&BTreeSet<usize>, Option<(usize, Storage)>),
+        span: Span,
+        msg: impl Fn() -> String,
+    ) {
         if targets.iter().any(|&x| ctx.beside.shares(x)) {
             self.err(Rule::Par, span, PAR_RACE);
         }
@@ -1702,8 +1844,17 @@ impl Checker<'_> {
             let cross = l.kind.deferred() && l.elsewhere && flow.get(c);
             // Element ranges stand for their slots alone (R-Disjoint): a child holding one
             // races only writes that reach the same slots or the storage whole.
-            if cross && self.atoms_meet(ctx, flow, &ctx.reach_atoms(flow, flow.origins(c)), targets)
+            if !cross {
+                continue;
+            }
+            let mut reach = ctx.reach_atoms(flow, flow.origins(c));
+            if let Some((s, r)) = &behind
+                && reach.contains(s)
+                && self.child_apart(ctx, flow, c, (*s, r))
             {
+                reach.remove(s);
+            }
+            if self.atoms_meet(ctx, flow, &reach, targets) {
                 self.err_noted(Rule::Spawn, span, msg(), LocalInfo::held_note(l));
             }
         }
@@ -1864,6 +2015,12 @@ impl Ctx {
                 via: (now.via.iter().map(|&v| named(v)))
                     .filter(|&v| v != p)
                     .collect(),
+                below: (now.below.iter())
+                    .map(|b| Below {
+                        of: named(b.of),
+                        ..*b
+                    })
+                    .collect(),
                 may: BTreeMap::new(),
                 repoint: now.repoint.map(|r| match r {
                     Repoint::Past(of) => Repoint::Past(named(of)),
@@ -1880,6 +2037,7 @@ impl Ctx {
                     loan.base.extend(then.base);
                     loan.behind.extend(then.behind);
                     loan.via.extend(then.via);
+                    loan.also_below(&then.below);
                     join_into(&mut loan.path, &then.path);
                     for (way, s) in then.may {
                         join_spot(&mut loan.may, way, s);
@@ -2078,11 +2236,25 @@ impl Ctx {
     /// not taken through when it was taken, and an `&mut` taken since ended `of` (decision 7340).
     fn refining_loan(&mut self, (l, of): (usize, usize), path: Vec<Step>) -> usize {
         let src = self.nodes.loans[&of].clone();
+        // What lies there is some steps, unknown, past `of`'s place: where `of`'s path ends in
+        // unknown ones already, `path` has no room for them, and the borrows whose own end there
+        // say nothing of it.
+        let depth = src.path.len();
+        let lies_below = match path.strip_prefix(&src.path[..]) {
+            Some([]) => (src.below.iter().filter(|b| b.depth < depth).copied()).collect(),
+            Some(_) => src.under(of),
+            None => Vec::new(),
+        };
         // Below what `of` lends instead, the same steps.
-        let below = path.strip_prefix(&src.path[..]).unwrap_or(&[Step::Any]);
+        let below = match path.strip_prefix(&src.path[..]) {
+            Some([]) | None => &[Step::Any],
+            Some(below) => below,
+        };
         let may: Vec<(Way, Spot)> = (src.may.into_iter())
             .map(|(g, mut s)| {
-                s.path.extend_from_slice(below);
+                if below != [Step::Any] || s.path.last() != Some(&Step::Any) {
+                    s.path.extend_from_slice(below);
+                }
                 (g, s)
             })
             .collect();
@@ -2093,6 +2265,7 @@ impl Ctx {
             path: path.clone(),
             via: BTreeSet::new(),
             may: BTreeMap::new(),
+            below: lies_below.clone(),
             what: src.what,
             span: src.span,
             lent: None,
@@ -2101,6 +2274,7 @@ impl Ctx {
             recv: src.recv,
         });
         join_into(&mut loan.path, &path);
+        loan.also_below(&lies_below);
         loan.base.extend(src.base);
         loan.behind.extend(src.behind);
         loan.via
@@ -2253,6 +2427,29 @@ impl Ctx {
         excl.into_iter().filter(|x| !below.contains(x)).collect()
     }
 
+    /// Whether two places, each with the borrows it lies below, are apart by their steps past
+    /// one of those (R-Loan clause 30): distinct fields of what one value points to, though no
+    /// path says where that is. A loan node stands for each time its site ran. Of two pointers
+    /// one site gave, places lent at once overlap only where the later pointer was reached
+    /// through the earlier place, which then lies on the way to the borrow: such a borrow says
+    /// nothing.
+    pub(super) fn apart_below(
+        &self,
+        (a, at): (&[Below], &[Step]),
+        (b, bt): (&[Below], &[Step]),
+    ) -> bool {
+        (a.iter().filter(|x| b.contains(x))).any(|x| {
+            let (Some(p), Some(q)) = (at.get(x.depth..), bt.get(x.depth..)) else {
+                return false;
+            };
+            let again = |v: &usize| {
+                let loan = self.nodes.loans.get(v);
+                *v == x.of || loan.is_some_and(|l| l.below.iter().any(|y| y.of == x.of))
+            };
+            !range_paths_meet(p, q) && !self.gone_past(&[x.of]).iter().any(again)
+        })
+    }
+
     /// What two handed borrows lending places `a` and `b` share only as those places, where
     /// their paths are apart (R-Loan *Handing*, as *Exclusivity* compares loans): the storage
     /// both lie in, its variant nodes, and the loans both are taken through. What that storage
@@ -2269,7 +2466,12 @@ impl Ctx {
         // Two places of one storage, an element range among it, are apart by their paths there;
         // one below a range and another elsewhere, by where the range lies.
         let (ab, bb) = match a.base.is_disjoint(&b.base) {
-            false if paths_meet(&a.path, &b.path) => return BTreeSet::new(),
+            false
+                if paths_meet(&a.path, &b.path)
+                    && !self.apart_below((&a.below, &a.path), (&b.below, &b.path)) =>
+            {
+                return BTreeSet::new();
+            }
             false => (a.base.clone(), b.base.clone()),
             true => {
                 let (at, bt) = (self.place_spots(a), self.place_spots(b));
@@ -2544,7 +2746,8 @@ impl Ctx {
             depth: None,
             through,
             may: loan.may.clone(),
-            below: None,
+            below: loan.below.clone(),
+            lent_by: Vec::new(),
         })
     }
 }

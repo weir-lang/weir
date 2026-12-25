@@ -207,8 +207,16 @@ impl<'s> Parser<'s> {
         if !self.is_kw("with") {
             return Ok(());
         }
-        self.sub(SyntaxKind::Row, |p| {
+        self.row(|p| {
             p.bump_kw();
+            Ok(())
+        })
+    }
+
+    /// A row's atoms after the token `head` takes, `with` or a `row` item's `=`.
+    pub(super) fn row(&mut self, head: impl FnOnce(&mut Self) -> PResult<()>) -> PResult<()> {
+        self.sub(SyntaxKind::Row, |p| {
+            head(p)?;
             loop {
                 p.row_atom()?;
                 if !p.eat_sym(Sym::Comma) {
@@ -785,7 +793,12 @@ impl<'s> Parser<'s> {
                     }
                 }
             })?;
-            if !self.eat_sym(Sym::Comma) {
+            // A trailing `,` ends the list, as a row's does.
+            if !self.eat_sym(Sym::Comma)
+                || self.is_sym(Sym::LBrace)
+                || self.is_sym(Sym::Semi)
+                || self.is_kw("where")
+            {
                 return Ok(());
             }
         }
@@ -967,6 +980,11 @@ impl<'s> Parser<'s> {
     /// A fn-item parameter: `name: &out T` is a `&mut T` the callee must initialise (R-Init).
     fn fn_param(&mut self) -> PResult<()> {
         self.sub(SyntaxKind::Param, |p| {
+            if p.is_sym(Sym::LParen) {
+                return p.expected(
+                    "a parameter's name: a pattern takes it apart in the body (`p: (A, B)`, then `let (a, b) = p;`)",
+                );
+            }
             p.value_name("parameter")?;
             p.expect_sym(Sym::Colon)?;
             if p.is_sym(Sym::Amp) && p.word_at(1) == "out" && !matches!(p.word_at(2), "" | "mut") {

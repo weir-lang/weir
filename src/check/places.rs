@@ -1173,26 +1173,16 @@ impl<'p> Checker<'p> {
         flow: &mut Flow,
         targets: &BTreeSet<usize>,
     ) {
-        self.retire_variants_but(ctx, flow, targets, &[]);
+        self.retire_variants_by(ctx, flow, targets, &[], (None, &[]));
     }
 
     /// `retire_variants` for a write made through the `&mut` borrows `writers` (R-ShapeStable
     /// clause 5): it lands inside what they point to, so every shape enclosing that keeps its
     /// variant for them, and they keep their dependence on it, as do the elements a call lent
     /// them (`Element`): the write changes a variant inside those elements, not which elements
-    /// the storage holds.
-    pub(super) fn retire_variants_but(
-        &mut self,
-        ctx: &mut Ctx,
-        flow: &mut Flow,
-        targets: &BTreeSet<usize>,
-        writers: &[usize],
-    ) {
-        self.retire_variants_by(ctx, flow, targets, writers, (None, &[]));
-    }
-
-    /// `retire_variants_but` for an assignment of a place of type `written`, which changes the
-    /// shapes inside that place and no other (R-ShapeStable clause 11): a holder whose type
+    /// the storage holds. An assignment of a place of type `written`, or a callee's write
+    /// through an `&mut` of one (`callee_shapes`), changes the shapes inside that place and no
+    /// other (clauses 11 and 14): a holder whose type
     /// can borrow into none of them (a borrow of an element or a payload of other storage, of
     /// the written place whole, of a part outside its shapes) keeps its variant nodes, as do
     /// the elements a call lent, by their element type. `at`, where the write lands, if known: a
@@ -1499,8 +1489,9 @@ impl<'p> Checker<'p> {
         flow.rename_but(&ctx.locals, id, g, keep);
     }
 
-    /// The type of the place `path` below storage of type `ty`, through struct fields, a
-    /// trailing unknown step being somewhere below the steps before it; `None` past any other.
+    /// The type of the place `path` below storage of type `ty`, through struct fields, boxes and
+    /// payloads, a trailing unknown step being somewhere below the steps before it; `None` past
+    /// any other.
     pub(super) fn ty_at_path(&self, ty: &Ty, path: &[Step]) -> Option<Ty> {
         let mut t = ty.clone();
         for s in path {
@@ -1509,10 +1500,40 @@ impl<'p> Checker<'p> {
                 (Step::Field(f), Ty::Named(n, home, args)) => {
                     t = self.idx.field_ty_at(n, home.as_deref(), args, f)?;
                 }
+                (Step::Deref, Ty::Boxed(_, u)) => t = (**u).clone(),
+                (Step::Payload(v, i), Ty::Named(n, _, args)) => {
+                    let e = self.idx.enum_decl(n)?;
+                    let v = e.variants.iter().find(|x| *x.name == **v)?;
+                    let (u, _) = v.fields.get(*i)?;
+                    t = u.subst_ty(&subst_for(&e.tparams, args));
+                }
                 _ => return None,
             }
         }
         Some(t)
+    }
+
+    /// Whether an `&mut` of type `borrow` may point into what lies at `path` in storage of type
+    /// `ty`: past a step no loan knows, into what the steps after it name in any of its parts
+    /// (`?.n` of a struct `H { m: &mut Int, n: Int }` is no `H`).
+    pub(super) fn may_write_at(&self, borrow: &Ty, ty: &Ty, path: &[Step]) -> bool {
+        let Some(known) = self.ty_at_path(ty, path) else {
+            return true;
+        };
+        if !self.idx.may_write_into(borrow, &known) {
+            return false;
+        }
+        let last = path.iter().rposition(|s| *s == Step::Any);
+        let Some(past) = last.map(|i| &path[i + 1..]).filter(|p| !p.is_empty()) else {
+            return true;
+        };
+        let Some(parts) = self.idx.parts_seen(&known) else {
+            return true;
+        };
+        let mut named = (parts.iter())
+            .filter_map(|t| self.ty_at_path(t, past))
+            .peekable();
+        named.peek().is_none() || named.any(|t| self.idx.may_write_into(borrow, &t))
     }
 
     /// The borrows a value of `ty` holds directly, its borrow positions one level down: every

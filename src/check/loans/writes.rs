@@ -18,7 +18,7 @@ impl Checker<'_> {
             return;
         }
         if let Some(mut lp) = self.loan_place(ctx, flow, place) {
-            lp.below = self.below_cursor(ctx, flow, place);
+            lp.below.extend(self.below_cursor(ctx, flow, place, &lp));
             let cause = format!("the write to `{}`", print::expr(place));
             let keep = ctx.gone_through(&lp.through);
             self.end_loans(ctx, flow, &lp, &keep, (cause, span));
@@ -144,7 +144,8 @@ impl Checker<'_> {
                 depth: None,
                 through: keep.clone(),
                 may,
-                below: None,
+                below: l.below.clone(),
+                lent_by: Vec::new(),
             }
         };
         let places: Vec<LoanPlace> = excl.iter().map(|l| place(&ctx.nodes.loans[l])).collect();
@@ -394,7 +395,8 @@ impl Checker<'_> {
                 depth: None,
                 through,
                 may: loan.may.clone(),
-                below: None,
+                below: loan.below.clone(),
+                lent_by: self.lending(ctx, loan, Some(ty)),
             });
         }
         // It goes through the operand's own loan too: a copy of the `&mut` held at a place is a

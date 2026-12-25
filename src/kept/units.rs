@@ -5,8 +5,6 @@ use super::*;
 use crate::check::{self, Certificates, Persisted, Prior, Report, Watch};
 use crate::syntax::Program;
 
-use crate::cache::UNITS as PREFIX;
-
 fn name(environment: &str) -> Option<String> {
     let mut h = Sha256::default();
     field(&mut h, &FORMAT.to_le_bytes());
@@ -32,7 +30,7 @@ pub(crate) fn report(
     let environment = check::certificate_key(prog);
     let file = name(&environment);
     let prior = file.as_ref().and_then(|n| {
-        let bytes = read(&key.dir.join(format!("{PREFIX}{n}")))?;
+        let bytes = read(&Kept::Units.path(&key.dir, n))?;
         let body = unseal(&bytes)?.strip_suffix(n.as_bytes())?;
         Certificates::decode(body)
     });
@@ -57,9 +55,7 @@ pub(crate) fn report(
     {
         let mut bytes = certs.encode();
         bytes.extend_from_slice(n.as_bytes());
-        if write_entry(&key.dir, PREFIX, &n, &seal(bytes)) {
-            tidy(&key.dir, key.owner, PREFIX, 512);
-        }
+        write_entry(&key.dir, Kept::Units, &n, &seal(bytes));
     }
     Some(r)
 }

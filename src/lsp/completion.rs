@@ -32,9 +32,9 @@ use crate::{Analysis, query};
 pub const KEYWORDS: &[&str] = &[
     "fn", "let", "mut", "if", "else", "match", "loop", "while", "for", "in", "is", "return",
     "break", "continue", "struct", "enum", "effect", "handler", "trait", "impl", "use", "pub",
-    "const", "extern", "limit", "within", "type", "with", "where", "requires", "ensures", "self",
-    "Self", "true", "false", "move", "dyn", "unsafe", "shield", "wrapping", "comptime", "resume",
-    "cancel", "destroy", "discard", "forget", "finally", "cont", "on_abort", "par", "as",
+    "const", "extern", "limit", "row", "within", "type", "with", "where", "requires", "ensures",
+    "self", "Self", "true", "false", "move", "dyn", "unsafe", "shield", "wrapping", "comptime",
+    "resume", "cancel", "destroy", "discard", "forget", "finally", "cont", "on_abort", "par", "as",
 ];
 
 /// The document's last analysis whose program elaborated, the user file of it the document
@@ -253,7 +253,8 @@ enum AttrSite {
 /// the hints before a `fn`.
 fn attributes(source: &str, tokens: &[Token], at: u32, std: bool) -> Vec<CompletionItem<'static>> {
     const OWNERS: &[&str] = &[
-        "effect", "limit", "struct", "enum", "fn", "extern", "handler", "trait", "impl", "const",
+        "effect", "limit", "row", "struct", "enum", "fn", "extern", "handler", "trait", "impl",
+        "const",
     ];
     let words = |t: &Token| matches!(t.kind, TokenKind::Ident | TokenKind::Kw);
     // The item keyword owning each open `{`, outermost first.
@@ -607,6 +608,7 @@ fn member<'a>(n: &Node, src: &'a str) -> Option<CompletionItem<'a>> {
         K::Handler => Kind::Class,
         K::Const | K::Static => Kind::Constant,
         K::LimitItem => Kind::TypeParameter,
+        K::RowItem => Kind::Interface,
         K::Variant => Kind::EnumMember,
         K::Param => Kind::Field,
         _ => return None,

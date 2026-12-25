@@ -286,9 +286,11 @@ fn loan_lines<'a>(
             name(b)
         )
     });
+    let over = (l.over.iter())
+        .map(move |&(a, b, x)| format!("loan of {}{}{OVER}{}", name(a), excl(x), name(b)));
     let calls = (l.calls.iter())
         .map(move |(a, g, x)| format!("loan of {}{} across {g}", name(*a), excl(*x)));
-    caps.chain(calls)
+    caps.chain(over).chain(calls)
 }
 
 impl Driver<'_> {

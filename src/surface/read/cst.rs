@@ -25,6 +25,8 @@ pub enum SyntaxKind {
     OpParam,
     /// `limit NAME = BEXPR;` (effect-bounds.md §4.2).
     LimitItem,
+    /// `row Name = atoms;`: its atoms a `Row` whose first token is `=`.
+    RowItem,
     /// A bound expression: terms joined by `+`, each a `QualName` (a `limit` item) or a
     /// `BoundParts`.
     BoundExpr,
@@ -389,6 +391,7 @@ impl SyntaxKind {
             self,
             K::Effect
                 | K::LimitItem
+                | K::RowItem
                 | K::Struct
                 | K::Enum
                 | K::Fn

@@ -239,6 +239,13 @@ impl<'s> Parser<'s> {
             return Ok(());
         }
         self.bump();
+        if let TokenKind::Sym(Sym::RParen | Sym::RBrace | Sym::RBracket | Sym::Semi | Sym::Comma) =
+            self.peek().kind
+        {
+            return self.expected(
+                "the value for `None` after `??`, which is one operator (`?` twice is `(e?)?`)",
+            );
+        }
         let r = self.nested(Self::coalesce_expr);
         self.end(m, SyntaxKind::ExprCoalesce);
         r
@@ -622,8 +629,13 @@ impl<'s> Parser<'s> {
         self.expect_sym(Sym::LBracket)?;
         self.with_struct_lit(true, |p| {
             p.with_range(false, |p| {
-                if !p.is_sym(Sym::DotDot) {
+                if !p.is_sym(Sym::DotDot) && !p.is_sym(Sym::DotDotEq) {
                     p.expr()?;
+                }
+                if p.is_sym(Sym::DotDotEq) {
+                    return p.expected(
+                        "`]` or `..`: the range of a view ends before its bound, `..end + 1` for the elements through `end`",
+                    );
                 }
                 if p.eat_sym(Sym::DotDot) && !p.is_sym(Sym::RBracket) {
                     p.expr()?;

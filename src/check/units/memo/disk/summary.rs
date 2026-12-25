@@ -65,7 +65,7 @@ record!(CallbackSummary {
 
 record!(Edges { a, s });
 
-record!(Loans { caps, calls });
+record!(Loans { caps, over, calls });
 
 record!(Constraint {
     need,
@@ -116,6 +116,7 @@ record!(CapSig {
     stateless,
     inst_shared,
     writes_state,
+    writes_behind,
     pins_resume,
     migrates,
     op_migration,

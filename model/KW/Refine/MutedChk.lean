@@ -1070,64 +1070,10 @@ theorem mut_chkVariant {p : Program} {md : Md} {chk : Expr → Check.M Info} {l 
     dsimp only
     mut_tac
 
-open Lean Meta Elab Tactic in
-/-- `mut_jp` for a join point of any arity (a `do` block's `if` updating `let mut` variables
-takes them and the branch's unit): proved once for all its arguments, not inlined. -/
-elab "mut_jpN" : tactic => liftMetaTactic fun g => do
-  let ty ← instantiateMVars (← g.getType)
-  unless ty.isAppOfArity ``PS 5 do throwError "mut_jpN: not PS"
-  let .letE nm t v b _ := (ty.getArg! 3).consumeMData | throwError "mut_jpN: no join point"
-  let (ps, α, p, md, Q) := (ty.getAppFn, ty.getArg! 0, ty.getArg! 1, ty.getArg! 2, ty.getArg! 4)
-  let act ← inferType (ty.getArg! 3)
-  let ok ← forallTelescope t fun xs cod => do
-    if xs.isEmpty || cod.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return false
-    isDefEq cod act
-  unless ok do throwError "mut_jpN: not a join point"
-  let hTy ← withLocalDeclD nm t fun j => do
-    let hjTy ← forallTelescope t fun xs _ => mkForallFVars xs (mkApp5 ps α p md (mkAppN j xs) Q)
-    withLocalDeclD `mut_hjp hjTy fun hj => mkForallFVars #[j, hj] (mkApp5 ps α p md (b.instantiate1 j) Q)
-  let hvTy ← forallTelescope t fun xs _ => mkForallFVars xs (mkApp5 ps α p md (v.beta xs) Q)
-  let h ← mkFreshExprSyntheticOpaqueMVar hTy
-  let hv ← mkFreshExprSyntheticOpaqueMVar hvTy
-  g.assign (mkApp2 h v hv)
-  let (_, g1) ← h.mvarId!.introN 2 [nm, `mut_hjp]
-  return [g1, hv.mvarId!]
-
-open Lean Meta Elab Tactic in
-/-- A value `have` heading a `PS` goal's action, substituted there alone: `dsimp only` would
-inline every join point after it too. -/
-elab "mut_have" : tactic => liftMetaTactic fun g => do
-  let ty ← instantiateMVars (← g.getType)
-  unless ty.isAppOfArity ``PS 5 do throwError "mut_have: not PS"
-  let .letE _ t v b _ := (ty.getArg! 3).consumeMData | throwError "mut_have: no have"
-  if (← whnfR t).isForall then throwError "mut_have: a join point"
-  let ty' := mkApp5 ty.getAppFn (ty.getArg! 0) (ty.getArg! 1) (ty.getArg! 2) (b.instantiate1 v)
-    (ty.getArg! 4)
-  return [← g.replaceTargetDefEq ty']
-
-/-- `mut_tac` with `mut_jpN` and `mut_have`, keeping every join point opaque. -/
-macro "mut_tacN" : tactic => `(tactic| repeat' (first
-      | mut_jpN
-      | mut_have
-      | (intro _a _h; subst _a)
-      | (with_reducible intro)
-      | (with_reducible apply mut_bind; with_reducible (first | mut_atomps | mut_atom))
-      | (with_reducible refine mut_bind_ty ?_ ?_)
-      | (with_reducible refine mut_bind_info ?_ ?_)
-      | (with_reducible refine mut_bind_true ?_ ?_)
-      | (with_reducible refine mut_pure ?_)
-      | (with_reducible apply mut_forIn_true)
-      | (with_reducible apply mut_ite)
-      | with_reducible mut_mod
-      | with_reducible (first | mut_atomps | mut_atom)
-      | (with_reducible apply mut_mono; with_reducible (first | mut_atomps | mut_atom))
-      | split
-      | mut_side
-      | (dsimp only)))
-
 /-- `mut_tac` keeping each `if`'s condition (an `abort`'s test of its clause's kind). -/
 macro "mut_tacS" : tactic => `(tactic| repeat' (first
       | mut_jp
+      | mut_have
       | (intro _a _h; subst _a)
       | (with_reducible intro)
       | (with_reducible apply mut_bind; with_reducible (first | mut_atomps | mut_atom))
@@ -1191,6 +1137,7 @@ set_option hygiene false in
 where the program is read: a refined program uses no region (`usesMut_false`). -/
 macro "mut_tacR" : tactic => `(tactic| repeat' (first
       | mut_jp
+      | mut_have
       | (intro _a _h; subst _a; try simp only [Check.letAnn_free hum, Check.brandOwner_free hum,
           Check.letRegionEnd_free hum, Check.callTypes_free hum, Check.performTy_free hum,
           Check.storeTy_free hum, pure_bind])
@@ -1403,18 +1350,18 @@ theorem psx_bind_info {x : Check.M Info} {f : Info → Check.M β} {Q : β → P
 end
 
 open Lean Meta Elab Tactic in
-/-- `mut_jpN` for a `PSX` goal (a clause body that borrows, between its entry and its restore). -/
-elab "mutx_jpN" : tactic => liftMetaTactic fun g => do
+/-- `mut_jp` for a `PSX` goal (a clause body that borrows, between its entry and its restore). -/
+elab "mutx_jp" : tactic => liftMetaTactic fun g => do
   let ty ← instantiateMVars (← g.getType)
-  unless ty.isAppOfArity ``PSX 6 do throwError "mutx_jpN: not PSX"
-  let .letE nm t v b _ := (ty.getArg! 4).consumeMData | throwError "mutx_jpN: no join point"
+  unless ty.isAppOfArity ``PSX 6 do throwError "mutx_jp: not PSX"
+  let .letE nm t v b _ := (ty.getArg! 4).consumeMData | throwError "mutx_jp: no join point"
   let (ps, α, p, md, md', Q) :=
     (ty.getAppFn, ty.getArg! 0, ty.getArg! 1, ty.getArg! 2, ty.getArg! 3, ty.getArg! 5)
   let act ← inferType (ty.getArg! 4)
   let ok ← forallTelescope t fun xs cod => do
     if xs.isEmpty || cod.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return false
     isDefEq cod act
-  unless ok do throwError "mutx_jpN: not a join point"
+  unless ok do throwError "mutx_jp: not a join point"
   let hTy ← withLocalDeclD nm t fun j => do
     let hjTy ← forallTelescope t fun xs _ => mkForallFVars xs (mkApp6 ps α p md md' (mkAppN j xs) Q)
     withLocalDeclD `mut_hjp hjTy fun hj =>
@@ -1437,12 +1384,12 @@ elab "mutx_have" : tactic => liftMetaTactic fun g => do
     (b.instantiate1 v) (ty.getArg! 5)
   return [← g.replaceTargetDefEq ty']
 
-/-- `mut_tacN` across a clause body that borrows: each action before the clause's restore in the
+/-- `mut_tac` across a clause body that borrows: each action before the clause's restore in the
 clause's mode, the restore back to the mode the clause was entered from (`mut_restoreUnit_x`). -/
 macro "mutx_tac" : tactic => `(tactic| repeat' (first
-      | mutx_jpN
+      | mutx_jp
       | mutx_have
-      | mut_jpN
+      | mut_jp
       | mut_have
       | (intro _a _h; subst _a)
       | (with_reducible intro)
@@ -1471,9 +1418,9 @@ macro "mutx_tac" : tactic => `(tactic| repeat' (first
 set_option hygiene false in
 /-- `mutx_tac`, rewriting the S6 R5 helpers by their `_free` forms (`hum`), as `mut_tacR`. -/
 macro "mutx_tacR" : tactic => `(tactic| repeat' (first
-      | mutx_jpN
+      | mutx_jp
       | mutx_have
-      | mut_jpN
+      | mut_jp
       | mut_have
       | (intro _a _h; subst _a; try simp only [Check.letAnn_free hum, Check.brandOwner_free hum,
           Check.letRegionEnd_free hum, Check.callTypes_free hum, Check.performTy_free hum,
@@ -1902,7 +1849,7 @@ theorem mut_chkWith_cons (hw : FragW4R p) (hd : DeclW3 p) (md l c h cs a as b)
   refine mut_bind mut_prog fun p' hp' => ?_
   subst hp'
   simp only [withFieldTys_free (usesMut_false hw hd), withFieldFix_free (usesMut_false hw hd), pure_bind]
-  mut_tacN
+  mut_tac
   all_goals first | exact has | exact hma | simp_all [usesMut_false hw hd]
 
 set_option maxHeartbeats 8000000 in
@@ -1914,7 +1861,7 @@ theorem mut_chkWith_succ (hw : FragW4R p) (hd : DeclW3 p) (md l c h cs as b) (ha
   | nil =>
   obtain ⟨i1, i2, i3, i4, i5, i6, i7, i8, i9, i10⟩ := ih
   rw [chkWith]
-  mut_tacN
+  mut_tac
   -- a refined program gives no instance an `&mut` (decision 2460)
   all_goals simp_all
 

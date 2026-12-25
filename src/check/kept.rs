@@ -178,16 +178,6 @@ impl ClosureSig {
     }
 }
 
-impl ClosureSig {
-    /// Whether its body hands an op of one of its capability parameters code that may enter
-    /// another, which its holder may supply the same instance for (R-NoReentry clause 9): it is
-    /// called by name.
-    pub(super) fn reenters_params(&self) -> bool {
-        let own = |u: &usize| self.cap_param_uids.contains(u);
-        (self.eff.reenter_caps.iter()).any(|(x, u)| own(x) && own(u))
-    }
-}
-
 /// The records of `kept` over capability parameters alone, by index (`index` of a uid).
 pub(super) fn export_kept(
     kept: &VecSet<Kept>,

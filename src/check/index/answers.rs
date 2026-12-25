@@ -1476,6 +1476,17 @@ impl<'p> Index<'p> {
             && self.parts_in(storage, &mut parts, self.walk().top())
             && !parts[1..].iter().any(|p| may_same(to, p, &[]))
     }
+    /// What a value of type `t` stores, itself first (`parts_in`); `None` where a part may be or
+    /// hold anything.
+    pub(in crate::check) fn parts_seen(&self, t: &Ty) -> Option<Vec<Ty>> {
+        let mut parts = Vec::new();
+        (self.expansive.is_empty() && self.parts_in(t, &mut parts, self.walk().top()))
+            .then_some(parts)
+    }
+    /// Whether storage of type `storage` may hold a value of type `t`, whole or as a part.
+    pub(in crate::check) fn may_store(&self, storage: &Ty, t: &Ty) -> bool {
+        (self.parts_seen(storage)).is_none_or(|ps| ps.iter().any(|p| may_same(t, p, &[])))
+    }
     /// Whether a value of type `t` may be the whole of storage of type `storage`, not a part.
     pub(in crate::check) fn may_be_whole(&self, t: &Ty, storage: &Ty) -> bool {
         !self.expansive.is_empty() || may_same(t, storage, &[])
@@ -1538,6 +1549,39 @@ impl<'p> Index<'p> {
         a.parts.entry(s).or_insert(parts);
         a.pointees.entry((h, written)).or_insert(pointees);
         b
+    }
+    /// Whether what a value of type `handed` borrows can be stored in no part of a value of type
+    /// `holder` (R-Store clause 16): every borrow `handed` holds or reaches is shared, every one
+    /// `holder` does is an `&mut`, which no code makes of a shared one (W-Type clause 15), and
+    /// neither has an opaque part or a raw pointer.
+    pub(in crate::check) fn borrows_unlike(&self, handed: &Ty, holder: &Ty) -> bool {
+        let all = |t: &Ty, m: Mutability| {
+            let mut reached = Vec::new();
+            if !self.parts_in(t, &mut reached, self.walk().top()) {
+                return false;
+            }
+            let (mut i, mut walked) = (0, Vec::new());
+            while i < reached.len() {
+                if matches!(reached[i], Ty::Ptr(..)) {
+                    return false;
+                }
+                if let Ty::Borrow(n, v, _) = &reached[i] {
+                    if *n != m {
+                        return false;
+                    }
+                    let v = (**v).clone();
+                    if !walked.contains(&v) {
+                        if !self.parts_in(&v, &mut reached, self.walk().top()) {
+                            return false;
+                        }
+                        walked.push(v);
+                    }
+                }
+                i += 1;
+            }
+            !walked.is_empty()
+        };
+        self.expansive.is_empty() && all(handed, Mutability::Shared) && all(holder, Mutability::Mut)
     }
     /// What the borrows among `holder`'s parts, and among theirs, point to; with `written`, what
     /// those among its own parts a write goes through do. `None` where one of them is opaque.

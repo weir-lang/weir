@@ -162,7 +162,18 @@ impl<'p> Checker<'p> {
                                 self.drop_walk = None;
                             }
                             out.gets.extend(gets);
-                            out.puts.extend(puts);
+                            // The glue is checked once, generic in the struct's parameters: what
+                            // it writes behind one is what this type's argument reaches.
+                            for p in puts {
+                                match p {
+                                    Storage::Param(t) => {
+                                        out.puts.extend(self.param_storage(inst.sub(), &t));
+                                    }
+                                    Storage::Region(_) | Storage::Allocator(_) => {
+                                        out.puts.insert(p);
+                                    }
+                                }
+                            }
                             own = Some(Glue {
                                 s,
                                 home: home.clone(),
@@ -632,7 +643,7 @@ impl<'p> Checker<'p> {
             if c.level != OPAQUE
                 && let Some(h) = c.node
             {
-                self.run_writes(ctx, flow, h, Some(&[]), span);
+                self.run_writes(ctx, flow, h, Some((&[], None)), span);
             }
         }
         let resolved = used.iter().chain(&frees).map(|c| c.uid);
@@ -683,7 +694,7 @@ impl<'p> Checker<'p> {
             here.schedule(glue.sched);
         }
         here.join(glue.held);
-        here.reenter_caps.extend(glue.reenter_caps);
+        here.reenter_caps.union(glue.reenter_caps);
         here.kept.union(glue.kept);
         let mut entry = here.clone();
         entry.join(beside.clone());
@@ -751,7 +762,7 @@ impl<'p> Checker<'p> {
             let given = [BTreeSet::new()];
             let loans = self.glue_loans(ctx, flow, &glue.loans, (&ty, &given), at);
             eff.loans.join(loans);
-            eff.reenter_caps.extend(glue.reenter_caps);
+            eff.reenter_caps.union(glue.reenter_caps);
             eff.kept.union(glue.kept);
         }
     }
@@ -852,7 +863,8 @@ impl<'p> Checker<'p> {
                 if got.len() == d.caps.len() {
                     c.glue_regions(g, d, &got, blame.at);
                     let (sum, nested) = c.glue_instance(ctx, g, d, &got, blame.at);
-                    c.glue_reenters(g.s, d, &sum, &got, blame);
+                    let pairs = c.glue_reenters(ctx, (g.s, d), &sum, &got, blame);
+                    out.reenter_caps.union(pairs);
                     if let Some(ctx) = ctx {
                         let by = format!("the drop glue of `{}`", g.s.name);
                         let supplied = |i: usize| got.get(i).cloned();
@@ -874,28 +886,26 @@ impl<'p> Checker<'p> {
     /// a closure that may enter another recorded the pair (`InstSummary::cap_reenters`), and
     /// only the capabilities its supply gives it (`got`, R-DropRow clause 15) tell whether the
     /// one for the first is, or reaches through its Δ_inst, the one for the second, as a call
-    /// judges its callee's (`check_fn_call`) and a `with` its handler's (`site_exit`).
+    /// judges its callee's (`check_fn_call`) and a `with` its handler's (`site_exit`). Returns
+    /// the pairs over what was supplied.
     fn glue_reenters(
         &mut self,
-        s: &StructDecl,
-        d: &DropDecl,
+        ctx: Option<&Ctx>,
+        (s, d): (&StructDecl, &DropDecl),
         sum: &InstSummary,
         got: &[CapInfo],
         blame: Blame<'_>,
-    ) {
-        for &(x, u) in &sum.cap_reenters {
-            let (Some(gx), Some(gu)) = (got.get(x), got.get(u)) else {
-                continue;
-            };
-            if gx.uid == gu.uid || gx.reach.contains_key(&gu.uid) {
-                let by = blame.by.unwrap_or("the destruction");
-                self.err(
-                    Rule::NoReentry,
-                    blame.at,
-                    format!("{} runs the drop glue of `{}`, which hands a closure that may enter `{}` to an op of `{}`; the capabilities {by} supplies make that clause re-enter itself", blame.what, s.name, d.caps[x].name, d.caps[u].name),
-                );
-            }
-        }
+    ) -> Pairs {
+        let by = blame.by.unwrap_or("the destruction");
+        self.meet_reentry(
+            ctx,
+            sum.cap_reenters.iter().copied(),
+            |i| got.get(i),
+            |x, u| {
+                format!("{} runs the drop glue of `{}`, which hands a closure that may enter `{}` to an op of `{}`; the capabilities {by} supplies make that clause re-enter itself", blame.what, s.name, d.caps[x].name, d.caps[u].name)
+            },
+            blame.at,
+        )
     }
 
     /// R-Home at a glue instance, as at a call (`fix_call_slots`): the capabilities `got` for

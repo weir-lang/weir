@@ -110,6 +110,38 @@ fn an_error_names_the_form_to_write() {
             &["Weir has no lifetime parameters, so drop it"],
         ),
         (
+            "reject/S-parse-double-question",
+            &["`??`, which is one operator (`?` twice is `(e?)?`)"],
+        ),
+        (
+            "reject/S-parse-interpolated-brace",
+            &["the character `{` is written `{{`"],
+        ),
+        (
+            "reject/S-parse-view-inclusive",
+            &["`..end + 1` for the elements through `end`"],
+        ),
+        (
+            "reject/S-parse-parameter-pattern",
+            &["`p: (A, B)`, then `let (a, b) = p;`"],
+        ),
+        (
+            "reject/S-name-import-op",
+            &["`now` is an op of its effect `Clock` and of `WallClock`: import the effect"],
+        ),
+        (
+            "reject/S-name-effect-hides-variant",
+            &["effect `Ring` hides the variant of `Engine` written `Engine::Ring`"],
+        ),
+        (
+            "reject/R-bound-callback-row-any",
+            &["write `Stdout any` in the row that gives it"],
+        ),
+        (
+            "reject/R-handler-self-method",
+            &["which has fields and no methods", "`name(&mut self.f)`"],
+        ),
+        (
             "reject/S-parse-glob-import",
             &["there is no glob import: name the items"],
         ),
@@ -123,7 +155,7 @@ fn an_error_names_the_form_to_write() {
         (
             "reject/S-type-closure-calls-callback",
             &[
-                "cannot call `g`, a callback of the code around it",
+                "holds no `fn` value such as `g`, a closure or a callback of the code around it",
                 "from a `for` loop",
             ],
         ),

@@ -20,7 +20,8 @@ use crate::syntax::{
     MatchMode, Mutability, Span, Stmt, Ty, TyName, TypeParam,
 };
 
-/// Puts the operands of `body`, whose capability parameters are `caps`, in written order.
+/// Puts the operands of `body`, whose capability parameters are `caps`, in written order. The
+/// locals it assigns whole.
 pub(super) fn order_body(
     idx: &Index<'_>,
     tparams: &[TypeParam],
@@ -28,7 +29,7 @@ pub(super) fn order_body(
     types: &mut ExprTypes,
     ids: &mut IdGen,
     body: &mut Block,
-) {
+) -> HashSet<String> {
     let mut order = Order {
         idx,
         tparams,
@@ -37,6 +38,7 @@ pub(super) fn order_body(
         next: 0,
         effects: HashMap::new(),
         locals: HashMap::new(),
+        assigned: HashSet::new(),
         held: Vec::new(),
         paths: RefCell::new(Paths {
             up: vec![WHOLE],
@@ -49,6 +51,7 @@ pub(super) fn order_body(
     order.name(Child::Block(body));
     order.hold(Child::Block(body));
     order.node(ChildMut::Block(body));
+    order.assigned
 }
 
 /// What an operand reads or writes. One spot overlaps another it is, is part of, or holds.
@@ -154,6 +157,8 @@ struct Order<'a, 'p> {
     effects: HashMap<String, Option<String>>,
     /// The number of each local, capability and region the body names.
     locals: HashMap<String, u32>,
+    /// The locals the body assigns whole.
+    assigned: HashSet<String>,
     /// Per local, what its `Spot::Behind` may be besides itself, and whether it can write it.
     held: Vec<Vec<(Spot, bool)>>,
     paths: RefCell<Paths>,
@@ -408,6 +413,11 @@ impl Order<'_, '_> {
             Child::Expr(e) => match &e.kind {
                 ExprKind::Var(x) => {
                     self.local(x);
+                }
+                ExprKind::Assign(place, _) => {
+                    if let ExprKind::Var(x) = &place.kind {
+                        self.assigned.insert(x.clone());
+                    }
                 }
                 ExprKind::Match { arms, .. } => {
                     for p in arms.iter().flat_map(|a| &a.pats) {

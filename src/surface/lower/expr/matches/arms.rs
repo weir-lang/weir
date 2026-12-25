@@ -5,9 +5,10 @@ use super::super::discard::consumers;
 use super::*;
 
 impl BodyLowerer<'_> {
-    /// A field part of an element `MatchEmit::lazy` borrows, borrowed `&mut` through the
-    /// local its arm holds the element's `get_mut` in (`emit_leaf`): `&mut (*__pN).f.g`, the
-    /// fields from that element down; none when no such element is above it.
+    /// A field part of an element `MatchEmit::lazy` borrows, borrowed through the local its arm
+    /// holds the element's `get_mut` in (`emit_leaf`): `&mut (*__pN).f.g`, the fields from that
+    /// element down, `&` where a borrow the element holds is one; none when no such element is
+    /// above it.
     fn lazy_field(&mut self, occ: &[u32], span: Span, em: &MatchEmit<'_>) -> Option<(Expr, ITy)> {
         let mut fields = Vec::new();
         let mut at = occ;
@@ -22,12 +23,17 @@ impl BodyLowerer<'_> {
         let elem_ty = em.occs[at].ty.clone();
         let var_ty = ITy::Borrow(Mutability::Mut, Box::new(elem_ty.clone()), None);
         let var = self.mk(ExprKind::Var(held), span, var_ty);
-        let mut place = self.mk(ExprKind::Deref(Box::new(var), Vec::new()), span, elem_ty);
+        let deref = ExprKind::Deref(Box::new(var), Vec::new());
+        let mut place = self.mk(deref, span, elem_ty.clone());
+        let mut ty = elem_ty;
         for (f, t) in fields.into_iter().rev() {
-            place = self.mk(ExprKind::Field(Box::new(place), f), span, t);
+            place = self.struct_at(place, &ty, span);
+            place = self.mk(ExprKind::Field(Box::new(place), f), span, t.clone());
+            ty = t;
         }
-        let t = ITy::Borrow(Mutability::Mut, Box::new(em.occs[occ].ty.clone()), None);
-        Some(self.typed(ExprKind::Borrow(Mutability::Mut, Box::new(place)), span, t))
+        let m = em.lent(occ).unwrap_or(Mutability::Mut);
+        let t = ITy::Borrow(m, Box::new(ty), None);
+        Some(self.typed(ExprKind::Borrow(m, Box::new(place)), span, t))
     }
 
     /// The value at `occ` for a binder: its local, or (by value, once tested) the variant
@@ -218,7 +224,7 @@ impl BodyLowerer<'_> {
         let arms = em.arms;
         let a = &arms[arm];
         let (errors, env_mark) = (self.errors.len(), self.env.report.mark());
-        let (body, bty) = self.lower_scoped(&a.body, Some(&em.arm_exp));
+        let (body, bty) = self.lower_arm_body(&a.body, &em.arm_exp);
         if arm + 1 == arms.len() {
             self.else_leaves(em.form, &body, a.span);
         }

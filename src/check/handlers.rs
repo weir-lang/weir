@@ -26,29 +26,43 @@ pub(super) enum OpProvider<'a> {
 }
 /// R-SharedState: every plain write to state in `h`'s clauses and `finally` (closures in them
 /// included), with the field whose place it writes (`None`: `self` whole): an assignment to or
-/// `&mut` borrow of a place under `self`, or `push`/`pop` on a queue there.
+/// `&mut` borrow of a place under `self`, a `match`'s (`match &mut p`, reported at `p`) among
+/// them, or `push`/`pop` on a queue there.
 pub fn plain_writes(h: &HandlerDecl) -> Vec<(Span, Option<String>)> {
-    let written = |e: &Expr| -> Option<Option<String>> {
-        let p = match &e.kind {
-            ExprKind::Assign(p, _) | ExprKind::Borrow(Mutability::Mut, p) => &**p,
+    let written = |e: &Expr| -> Option<(Span, Option<String>)> {
+        let (at, p) = match &e.kind {
+            ExprKind::Assign(p, _) | ExprKind::Borrow(Mutability::Mut, p) => (e.span, &**p),
+            ExprKind::Match {
+                mode: MatchMode::Borrow(Mutability::Mut),
+                scrutinee,
+                ..
+            }
+            | ExprKind::VariantMatch {
+                mutability: Mutability::Mut,
+                scrutinee,
+                ..
+            }
+            | ExprKind::ReflectMatch {
+                mutability: Mutability::Mut,
+                scrutinee,
+                ..
+            } => (scrutinee.span, &**scrutinee),
             ExprKind::Call { callee, args, .. }
                 if matches!(
                     Builtin::from_name(callee),
                     Some(Builtin::Push | Builtin::Pop)
                 ) =>
             {
-                args.first()?
+                (e.span, args.first()?)
             }
             _ => return None,
         };
-        self_rooted(p).then(|| self_root_field(p).map(str::to_string))
+        self_rooted(p).then(|| (at, self_root_field(p).map(str::to_string)))
     };
     let mut out = Vec::new();
     for b in (h.clauses.iter().map(|c| &c.body)).chain(h.finally.as_ref()) {
         walk_block(b, &mut |e| {
-            if let Some(f) = written(e) {
-                out.push((e.span, f));
-            }
+            out.extend(written(e));
         });
     }
     out
@@ -1027,6 +1041,7 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &[],
             settle: false,
+            perform: false,
         };
         let footed = (&fpts[..], &[][..], &[][..]);
         let types = (ArgTypes::Deferred, seed);
@@ -1142,18 +1157,31 @@ impl<'p> Checker<'p> {
         if let Some(r) = &own_region {
             regions.insert(SELF_REGION.to_string(), r.name().to_string());
         }
+        // The glue of what the clauses and `finally` destroy at a type parameter runs in them,
+        // which see none of the region storage it writes, as in a callee (R-Spawn clause 13).
+        let glue = self.glue_puts((destroyed, &sub));
+        let glue_puts: BTreeSet<Storage> =
+            glue.iter().flat_map(|(_, puts)| puts).cloned().collect();
         // What the arguments and Δ_inst hand the handler's code, generic in its parameters
         // (R-Spawn clause 15).
         let inst_of = (&sub[..], &regions);
-        self.install_handing((ctx, flow), h, inst_of, (&ctor_args, &inst), span);
+        let given = (&ctor_args, &inst[..]);
+        self.install_handing((ctx, flow), (h, &facts), inst_of, given, glue, span);
+        let reaches_params = self.state_reaches_params(h, &sub);
         let before = WithSite {
             inst: &inst,
             own: (None, ctx.level),
+            sub: &sub,
             regions: &regions,
+            unfixed: &unfixed,
+            reaches_params,
             body: None,
             answer: BTreeMap::new(),
         };
         let mut pre = self.site_precheck(h, &facts, &before);
+        pre.puts.extend(glue_puts.iter().cloned());
+        sig.writes_behind |=
+            reaches_params && self.writes_params(&sub, facts.puts.values().flatten());
         let uid = self.uid();
         let mut info =
             self.instance_cap(ctx, flow, (h, cap, uid), &inst, sig, deps, owns, &mut pre);
@@ -1162,16 +1190,6 @@ impl<'p> Checker<'p> {
         if ctor_args.tys.iter().any(|t| self.has_mut_borrow(t)) {
             ctx.locals[node].set_ty(Ty::Borrow(Mutability::Mut, Box::new(Ty::Unit), None));
         }
-        // What it writes in this code's regions: those its fields and Δ_inst are instantiated
-        // at (their storage and their allocators), and what its Δ_inst write; a region a clause
-        // creates is the clause's (R-Spawn), and one nothing fixed it is handed at each perform,
-        // which charges it.
-        let known: BTreeSet<Storage> = (regions.iter())
-            .filter(|(slot, _)| *slot != SELF_REGION && !unfixed.contains(slot))
-            .flat_map(|(_, r)| [Storage::Region(r.clone()), Storage::Allocator(r.clone())])
-            .chain(inst.iter().flat_map(|c| c.puts.iter().cloned()))
-            .collect();
-        info.puts = Rc::new(info.puts.intersection(&known).cloned().collect());
         // A field that holds an owner is the state's: the state's drop at every exit of the
         // `with` releases it (`run_finally`), through the backings its constructor argument
         // brings (R-Owner clause 5, decision 704).
@@ -1472,12 +1490,16 @@ impl<'p> Checker<'p> {
         let after = WithSite {
             inst: &inst,
             own: (Some(&info), my_level),
+            sub: &sub,
             regions: &regions,
+            unfixed: &unfixed,
+            reaches_params,
             body: Some(&handled),
             answer,
         };
         let AtExit {
             mut esc,
+            puts,
             fin,
             fin_puts,
             fin_span,
@@ -1616,15 +1638,22 @@ impl<'p> Checker<'p> {
             eff.caps.insert(inst[j].uid);
         }
         // Region storage written at every exit of the `with`: by `finally`, and by the code a
-        // suspending clause runs after its `resume`, at the end of the body (R-Spawn).
-        let exit_puts: BTreeSet<Storage> = (fin_puts.intersection(&known).cloned())
-            .chain(
-                drives_on
-                    .then(|| info.puts.iter().cloned())
-                    .into_iter()
-                    .flatten(),
-            )
-            .collect();
+        // suspending clause runs after its `resume`, at the end of the body, what its op's
+        // arguments brought it included (R-Spawn).
+        let mut exit_puts = fin_puts;
+        if h.finally.is_some() {
+            exit_puts.extend(glue_puts);
+            // What it performs on, or supplies to other code, writes there as at any perform.
+            for c in inst.iter().chain([&info]) {
+                if fin.caps.contains(&c.uid) || fin.enters.contains(&c.uid) {
+                    exit_puts.extend(c.puts.iter().cloned());
+                }
+            }
+        }
+        if drives_on {
+            exit_puts.extend(info.puts.iter().cloned());
+            exit_puts.extend(puts);
+        }
         // What every exit's code enters: `finally`'s effect, the backings of the owners the
         // state holds that `finally` uses, and, when a clause's code after its `resume` or
         // `cancel` runs there (`drives_on`), the Δ_inst and backings a perform of its op enters
@@ -2144,6 +2173,11 @@ impl<'p> Checker<'p> {
         for (at, msg) in std::mem::take(&mut pre.excess) {
             self.err(Rule::HandOut, at, msg);
         }
+        let own: Vec<(String, Ty)> = (TypeParam::types(&h.tparams))
+            .map(|tp| (tp.name.clone(), Ty::Param(tp.name.clone())))
+            .collect();
+        sig.writes_behind |=
+            self.state_reaches_params(h, &own) && self.writes_params(&own, &pre.puts);
         // `instance_cap` takes the writes, joining Δ_inst's into them, and the results; the
         // facts keep the clauses'.
         let (op_puts, results) = (
@@ -2357,6 +2391,8 @@ impl<'p> Checker<'p> {
             inst_shared: inst.iter().all(|c| c.sig.shared_portable()),
             // R-SharedState: by its declaration (`mut` fields, region handles).
             writes_state: declared_writes_state(&self.idx, h, sub),
+            // Its own clauses' writes are its facts' (`check_with`, `check_handler_body`).
+            writes_behind: inst.iter().any(|c| c.sig.writes_behind),
             pins_resume: resume.pinned,
             migrates: false,
             op_migration: None,
@@ -2479,8 +2515,10 @@ impl<'p> Checker<'p> {
             }
             w.unshared.extend(cause);
         }
+        // A Δ_inst capability's own bound may yet rule its writes out: `w.portable` names it.
+        let bounded = (inst.iter()).any(|c| c.sig.writes_behind && !c.sig.portable_token());
         w.writes = (h.attrs.recv == Recv::Shared || sig.stateless)
-            && (sig.writes_state || sig.pins_resume);
+            && (sig.writes_state || sig.writes_behind && !bounded || sig.pins_resume);
         if strict_moves(h) {
             w.migrates.insert(Cause::Fixed);
         }
@@ -2502,6 +2540,18 @@ impl<'p> Checker<'p> {
             w.diverge.insert(Cause::Fixed);
         }
         w
+    }
+
+    /// Whether clauses writing `puts` (a handler's facts') write the storage behind a type
+    /// parameter that `sub` fixes at a type reaching some (R-SharedState clause 9,
+    /// `CapSig::writes_behind`).
+    fn writes_params<'a>(
+        &self,
+        sub: &[(String, Ty)],
+        puts: impl IntoIterator<Item = &'a Storage>,
+    ) -> bool {
+        (puts.into_iter())
+            .any(|s| matches!(s, Storage::Param(t) if !self.param_storage(sub, t).is_empty()))
     }
 
     /// Why `h`'s clauses and `finally` may not run `par` (R-Par clause 2): its branches run the
@@ -2907,6 +2957,8 @@ impl<'p> Checker<'p> {
         info.reach = Rc::new(inst.iter().flat_map(CapInfo::reached).collect());
         // Entering it runs its clauses, which may enter its Δ_inst's (R-Spawn).
         let mut puts = std::mem::take(&mut pre.puts);
+        let given = |s: &Storage| inst.iter().any(|c| c.puts.contains(s));
+        info.own_puts = Rc::new(puts.iter().filter(|s| !given(s)).cloned().collect());
         puts.extend(inst.iter().flat_map(|c| c.puts.iter().cloned()));
         info.puts = Rc::new(puts);
         // What a clause run on its perform site aborts with through what the instance was given

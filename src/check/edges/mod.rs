@@ -1117,11 +1117,11 @@ impl<'p> Checker<'p> {
         // caller's handing check kept that apart from what they borrow.
         if closure.is_some() || l.kind.is_node() {
             let writers = self.capture_writers(ctx, flow, closure.as_deref(), flow.origins(id));
-            self.retire_variants_but(ctx, flow, &atoms, &writers);
+            self.retire_variants_by(ctx, flow, &atoms, &writers, (None, &[]));
         }
         if let Some(c) = closure {
             let own = BTreeSet::from([id]);
-            let places = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::Places));
+            let places = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::Lent));
             let direct = ClosureSig::assigned(&c);
             self.run_ends_loans(ctx, flow, (&direct, &own), (&places, keep), cause, span);
         }

@@ -34,10 +34,7 @@ pub(in crate::surface::lower) fn resolve(
     ty: Option<&ITy>,
     errors: &mut Vec<PatError>,
 ) -> Pat {
-    let pat = match p {
-        ast::Pattern::Ref(q, span) => ref_pat(env, (q, *span), self_head, ty, errors, true),
-        _ => resolve_inner(env, p, self_head, ty, errors),
-    };
+    let pat = resolve_inner(env, p, self_head, ty, errors);
     let mut seen = HashSet::new();
     check_binders(&pat, &mut seen, errors);
     pat
@@ -248,7 +245,7 @@ pub(super) fn resolve_inner(
             b.clone(),
             Rc::new(resolve_inner(env, p, self_head, ty, errors)),
         ),
-        ast::Pattern::Ref(p, span) => ref_pat(env, (p, *span), self_head, ty, errors, false),
+        ast::Pattern::Ref(p, span) => ref_pat(env, (p, *span), self_head, ty, errors),
         ast::Pattern::Char(c, span) => {
             let v = i128::from(u32::from(*c));
             Pat::Char {
@@ -859,19 +856,16 @@ fn segment_over_array((b, _, w, at): &(Ident, u32, u32, Span)) -> PatError {
     (SRule::Match, *at, msg)
 }
 
-/// `&p` (`p` and the `&`'s span), the whole pattern when `top`: `p` at what the borrow points
-/// to, no test of its own; each name `p` binds is bound through the borrow (`matches/arms.rs`,
-/// `bound_value`). `p` is a name, `_`, a number or a `char`, a range of them, or a variant, which
-/// the compiler tests through a borrow, and at the top also a tuple or a struct, which it tests
-/// through the scrutinee's borrow;
-/// another `p` is refused (surface.md §5).
+/// `&p` (`p` and the `&`'s span): `p` at what the borrow points to, no test of its own; each
+/// name `p` binds is bound through the borrow (`matches/arms.rs`, `bound_value`). `p` is a name,
+/// `_`, a number or a `char`, a range of them, or a variant, a tuple or a struct, which the
+/// compiler reads through a borrow; another `p` is refused (surface.md §5).
 fn ref_pat(
     env: &mut Env,
     (p, span): (&ast::Pattern, Span),
     self_head: Option<&str>,
     ty: Option<&ITy>,
     errors: &mut Vec<PatError>,
-    top: bool,
 ) -> Pat {
     let pointee = match ty {
         Some(ITy::Borrow(_, t, _)) => Some(&**t),
@@ -883,16 +877,11 @@ fn ref_pat(
         _ => None,
     };
     let inner = resolve_inner(env, p, self_head, pointee, errors);
-    let refused = match &inner {
-        Pat::Struct { .. } if top => None,
-        _ => ref_refused(&inner),
-    };
-    if let Some(kind) = refused {
+    if let Some(kind) = ref_refused(&inner) {
         let msg = format!(
-            "`&` takes a name, `_`, a number, a `char`, a range or a variant (`&x`, `&_`, `&0`, \
-             `&Some(x)`), and at the top of a pattern a tuple or a struct (`let &(a, b) = r;`), \
-             not {kind} here: bind the borrow \
-             (`b`) and test what it points to in the arm (`if *b == …`, `match *b {{ … }}`)"
+            "`&` takes a name, `_`, a number, a `char`, a range, a variant, a tuple or a struct \
+             (`&x`, `&_`, `&0`, `&Some(x)`, `&(a, b)`), not {kind}: bind the borrow (`b`) and test \
+             what it points to in the arm (`if *b == …`, `match *b {{ … }}`)"
         );
         errors.push((SRule::Match, span, msg));
         return Pat::Any(None);
@@ -912,15 +901,16 @@ pub(in crate::surface::lower) fn not_a_borrow(t: &ITy) -> String {
 }
 
 /// What `p` under `&` tests that the compiler does not test through a borrow, as a message
-/// names it: `None` for a name, `_`, a number, a `char`, a range and a variant, the forms `&p`
-/// takes (surface.md §5).
+/// names it: `None` for the forms `&p` takes (surface.md §5).
 fn ref_refused(p: &Pat) -> Option<&'static str> {
     match p {
-        Pat::Any(_) | Pat::Ctor { .. } | Pat::Int { .. } | Pat::Char { .. } => None,
+        Pat::Any(_)
+        | Pat::Ctor { .. }
+        | Pat::Struct { .. }
+        | Pat::Int { .. }
+        | Pat::Char { .. } => None,
         Pat::At(_, q) => ref_refused(q),
         Pat::Or(alts) => alts.iter().find_map(|q| ref_refused(q)),
-        Pat::Struct { written, .. } if written.starts_with('(') => Some("a tuple"),
-        Pat::Struct { .. } => Some("a struct"),
         Pat::Array { .. } | Pat::Slice { .. } => Some("an array or slice"),
         Pat::Bool(..) => Some("a `Bool`"),
         Pat::Str { .. } => Some("a string"),

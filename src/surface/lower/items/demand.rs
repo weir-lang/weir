@@ -13,7 +13,7 @@ use crate::syntax::{
     Block, BoundDecl, BoundExpr, BoundRowAtom, CanonBound, CanonDecl, CapParam, Child, Clause,
     ConstDecl, DropDecl, EffectDecl, EffectParent, EnumDecl, Expr, ExprKind, ExternDecl, FactTerm,
     FileId, FnDecl, FnTy, Guard, HandlerDecl, Inside, Len, LimitItem, LoopDomain, MatchArm, Moved,
-    OpDecl, Param, ReflectBound, ReflectQuery, Require, Stmt, StructDecl, Ty, TypeBoundDecl,
+    OpDecl, Param, RawOp, ReflectBound, ReflectQuery, Require, Stmt, StructDecl, Ty, TypeBoundDecl,
     TypeParam, VariantDecl, VariantPat,
 };
 
@@ -228,6 +228,8 @@ impl Named {
 pub(super) struct Demand<'n> {
     /// Each item by its Core W name, an enum's variants by the enum's.
     named: FxMap<&'n str, Item>,
+    /// The linked externs and the exports by their C symbols, which `fn_addr` names.
+    symbols: FxMap<String, Vec<Item>>,
     /// Per `Early` effect, what reaching it reaches: its `canon` declarations and its `link`
     /// and `model` handlers.
     with_effect: Vec<Vec<Item>>,
@@ -276,6 +278,7 @@ impl<'n> Demand<'n> {
         bodies: PerPass<Vec<Entry<'n, '_>>>,
         early_root: impl Fn(crate::syntax::Span) -> bool,
         unwritten: usize,
+        symbols: FxMap<String, Vec<Item>>,
         prior: &'n FxMap<String, FileId>,
     ) -> Self {
         let mut named: FxMap<&'n str, Item> = FxMap::default();
@@ -361,6 +364,7 @@ impl<'n> Demand<'n> {
         let clone = !copies.is_empty() && !named.contains_key(super::impls::CLONE);
         let mut demand = Demand {
             named,
+            symbols,
             with_effect,
             reached: FxSet::default(),
             names: bodies.map(|_, list| list.iter().map(|e| e.name).collect()),
@@ -487,23 +491,25 @@ impl<'n> Demand<'n> {
             }
             return;
         };
-        {
-            let to = self.edges.dense(item);
-            if let Some(from) = self.from {
-                let file = self.edges.files[to as usize];
-                self.edges.cross(from, file);
-            }
-            if self.edges.candidates.contains(to) {
-                match self.from {
-                    Some(from) if from != to && self.edges.edges.last() != Some(&(from, to)) => {
-                        self.edges.edges.push((from, to))
-                    }
-                    Some(_) => {}
-                    None => self.edges.rooted.insert(to),
-                }
-            }
-            self.mark(item);
+        self.reach_item(item);
+    }
+
+    fn reach_item(&mut self, item: Item) {
+        let to = self.edges.dense(item);
+        if let Some(from) = self.from {
+            let file = self.edges.files[to as usize];
+            self.edges.cross(from, file);
         }
+        if self.edges.candidates.contains(to) {
+            match self.from {
+                Some(from) if from != to && self.edges.edges.last() != Some(&(from, to)) => {
+                    self.edges.edges.push((from, to))
+                }
+                Some(_) => {}
+                None => self.edges.rooted.insert(to),
+            }
+        }
+        self.mark(item);
     }
 
     /// The next reached body of `pass` not yet lowered, in list order.
@@ -1061,10 +1067,22 @@ impl<'n> Demand<'n> {
                 callee,
                 targs,
                 caps: _,
-                args: _,
+                args,
             } => {
                 self.reach(callee);
                 self.targs(targs);
+                if callee == RawOp::FnAddr.name()
+                    && let [
+                        Expr {
+                            kind: ExprKind::Str(s),
+                            ..
+                        },
+                    ] = &args[..]
+                {
+                    for item in self.symbols.get(s).cloned().unwrap_or_default() {
+                        self.reach_item(item);
+                    }
+                }
             }
             ExprKind::With {
                 cap: _,

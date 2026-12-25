@@ -118,6 +118,20 @@ impl Checker<'_> {
         }
     }
 
+    /// R-Footprint clause 2: a built-in's operand `a`, an `&mut` that a call or a block answered
+    /// (`store_le(&mut b[0..4], …)`): the built-in may write anything it reaches. A read or a
+    /// borrow of a place noted its own.
+    pub(super) fn note_operand(
+        &self,
+        ctx: &mut Ctx,
+        flow: &Flow,
+        (a, ty, origins): (&Expr, &Ty, &BTreeSet<usize>),
+    ) {
+        if matches!(ty, Ty::Borrow(Mutability::Mut, ..)) && lent(a, ty).is_none() {
+            self.note_handed(ctx, flow, (a, ty, origins), &Footprint::All);
+        }
+    }
+
     /// Records what a value handed on may write: through an `&mut` place or a borrow local
     /// whose callee footprint is `foot`, below the place handed; through anything else it
     /// reaches that code may write, everything.

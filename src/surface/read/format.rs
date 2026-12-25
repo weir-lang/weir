@@ -1025,6 +1025,14 @@ impl<'a> Fmt<'a> {
             K::Block => self.block(n, false, true),
             K::ExprInterp => self.verbatim(n),
             K::ExprBinary if chain_op(n).is_some() => self.chain(n, false),
+            K::Ensures => match elements(n)[..] {
+                // On one line, it keeps no trailing comma.
+                [ref facts @ .., El::Tok(t)] if is_sym(t, Sym::Comma) => {
+                    let facts = self.seq(n.kind, facts);
+                    Doc::Cat(vec![facts, self.drop_tok(t)])
+                }
+                ref all => self.seq(n.kind, all),
+            },
             _ => self.seq(n.kind, &elements(n)),
         }
     }

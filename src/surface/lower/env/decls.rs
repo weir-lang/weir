@@ -59,6 +59,8 @@ pub struct Decls {
     effect_defaults: Table<BoundDecl>,
     /// Every `bound` item, by Core W name: the prelude's and those lowered so far.
     bounds: Table<LimitItem>,
+    /// Every `row` item by Core W name, its atoms with those of the rows it names in place.
+    named_rows: Table<Arc<[ast::RowAtom]>>,
     structs: Table<Arc<StructDecl>>,
     /// User structs' drop capability parameters (`struct_name` -> `caps`).
     drop_caps: Table<Vec<CapParam>>,
@@ -133,6 +135,7 @@ impl Default for Decls {
             op_effects: Layered::default(),
             effect_defaults: Layered::default(),
             bounds: Layered::default(),
+            named_rows: Layered::default(),
             structs: Layered::default(),
             drop_caps: Layered::default(),
             enums: Layered::default(),
@@ -176,6 +179,7 @@ impl Decls {
             op_effects: self.op_effects.freeze(),
             effect_defaults: self.effect_defaults.freeze(),
             bounds: self.bounds.freeze(),
+            named_rows: self.named_rows.freeze(),
             structs: self.structs.freeze(),
             drop_caps: self.drop_caps.freeze(),
             enums: self.enums.freeze(),
@@ -248,6 +252,10 @@ impl Decls {
     /// Declares bound `name` as `placeholder` unless it is declared.
     pub fn announce_bound(&mut self, name: String, placeholder: LimitItem) {
         self.bounds.or_insert(name, placeholder);
+    }
+
+    pub fn declare_named_row(&mut self, name: String, atoms: Arc<[ast::RowAtom]>) {
+        self.named_rows.insert(name, atoms);
     }
 
     pub fn declare_struct(&mut self, name: String, decl: Arc<StructDecl>) {
@@ -567,6 +575,18 @@ impl Decls {
     #[inline]
     pub fn bound(&self, name: &str) -> Option<&LimitItem> {
         self.taken(name, self.bounds.get(name))
+    }
+
+    /// The atoms `row` item `name` stands for.
+    #[inline]
+    pub fn named_row(&self, name: &str) -> Option<&Arc<[ast::RowAtom]>> {
+        self.named_rows.get(name)
+    }
+
+    /// Whether any `row` item is declared.
+    #[inline]
+    pub fn has_named_rows(&self) -> bool {
+        !self.named_rows.is_empty()
     }
 
     #[inline]

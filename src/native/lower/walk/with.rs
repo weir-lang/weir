@@ -232,6 +232,17 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         if let Some(r) = self.reg_subst.get(AMBIENT) {
             regions.entry(AMBIENT.into()).or_insert_with(|| r.clone());
         }
+        // No pool moves while the instance, which borrows it, is installed (R-Escape).
+        let mut pools = Vec::new();
+        for (i, r) in self.cx.state_pools(hdecl).iter().enumerate() {
+            let at = regions.get(r).unwrap_or(r);
+            if let Some(pool) = self.pool_places.get(at).cloned() {
+                let addr = self.addr_of_place(pool);
+                let fplace = self.frame_field_place(frame_ptr, frame_sname, HField::Pool(i))?;
+                self.assign(fplace, Rvalue::Use(addr));
+                pools.push(i);
+            }
+        }
         let region = if allocator {
             match &hdecl.attrs.region_from {
                 Some(from) => hdecl
@@ -264,6 +275,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             targs: inst_targs.clone(),
             effect: EffectKey::of(self.cx.idx, &hdecl.effect, &eff_args),
             caps: cap_ids.clone(),
+            pools,
             ans: ans_mty,
             region,
             args: inst_args,
@@ -860,7 +872,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             FnBuilder::for_unit(self.cx, sym.clone(), MirTy::Unit, FnShape::Fallible, env);
         let self_lid = sub.add_param(MirTy::Ptr);
         sub.enter_clause(self_lid, (frame_sname, hdecl, inst.ans), inst.site.clone());
-        sub.bind_frame_caps(self_lid, frame_sname, hdecl, &inst.caps, &inst.shielded)?;
+        sub.bind_frame_caps(self_lid, frame_sname, hdecl, inst)?;
         if let Some(own_name) = &hdecl.finally_cap {
             let at = Operand::local(self_lid, MirTy::Ptr);
             sub.bind_cap(own_name, CapId::User(inst.clone()), at, false);

@@ -233,6 +233,7 @@ impl<'s> Parser<'s> {
         let (kind, decl): (SyntaxKind, fn(&mut Self) -> PResult<()>) = match self.word() {
             "effect" => (SyntaxKind::Effect, Self::effect_decl),
             "limit" => (SyntaxKind::LimitItem, Self::limit_item),
+            "row" => (SyntaxKind::RowItem, Self::row_item),
             "bound" => {
                 let at = self.span();
                 let msg = "a limit is declared `limit NAME = …;`: `bound` is its old keyword";
@@ -287,7 +288,7 @@ impl<'s> Parser<'s> {
             }
             _ => {
                 return self.expected(
-                    "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `export`, `static`, `handler`, `trait`, `impl` or `const`)",
+                    "an item (`effect`, `limit`, `row`, `struct`, `enum`, `fn`, `extern`, `export`, `static`, `handler`, `trait`, `impl` or `const`)",
                 );
             }
         };
@@ -431,6 +432,16 @@ impl<'s> Parser<'s> {
         self.decl_name("limit")?;
         self.expect_sym(Sym::Assign)?;
         self.bound_expr()?;
+        self.expect_sym(Sym::Semi)
+    }
+
+    /// `Name = atoms;`, after `row`: the atoms are a row whose first token is `=`.
+    fn row_item(&mut self) -> PResult<()> {
+        self.decl_name("row")?;
+        if !self.is_sym(Sym::Assign) {
+            return self.expected("`=` after a named row's name");
+        }
+        self.row(|p| p.expect_sym(Sym::Assign))?;
         self.expect_sym(Sym::Semi)
     }
 

@@ -20,6 +20,7 @@ impl<'p> Checker<'p> {
             self.scope = UnitScope::default();
             if self.check_ty_wf(&c.ty, c.ty_span)
                 && let Some(t) = not_frozen(&self.idx, &c.ty, &mut Vec::new())
+                && !self.holds_nothing(&c.body)
             {
                 let why = if t == c.ty {
                     String::new()
@@ -95,6 +96,20 @@ impl<'p> Checker<'p> {
         self.scope = UnitScope::default();
         self.const_graph = Some(graph);
         evals
+    }
+
+    /// Whether `b` is a variant that holds nothing (`None`), a value that owns nothing whatever
+    /// its type is.
+    fn holds_nothing(&self, b: &Block) -> bool {
+        let x = match b.tail.as_deref().map(|e| &e.kind) {
+            Some(ExprKind::Var(x)) => x,
+            Some(ExprKind::Call { callee, args, .. }) if args.is_empty() => callee,
+            Some(ExprKind::Block(b)) => return self.holds_nothing(b),
+            _ => return false,
+        };
+        // A local may hide the variant.
+        let hides = |s: &Stmt| matches!(s, Stmt::Let { name, .. } if name == x);
+        self.idx.variant(x).is_some() && !b.stmts.iter().any(hides)
     }
 
     /// R-Comptime at `const` `c` whose evaluation gave no value: an evaluation's own report,

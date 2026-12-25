@@ -34,33 +34,50 @@ macro_rules
   | `(tactic| fr_mod) => `(tactic| (apply fr_modifyGet; intro _; exact keeps_triv rfl rfl rfl rfl rfl rfl rfl))
 
 open Lean Meta Elab Tactic in
-/-- A `do` block's join point `have jp := v; b` heading an `Fr` goal, proved once: leaves `b` with
-`jp` opaque and `fr_hjp : ∀ r, Fr (jp r)`, then `v`'s body. Inlining it instead copies the rest
-of the block into every jump (`mut_jp` is the same step for `PS`). -/
-elab "fr_jp" : tactic => liftMetaTactic fun g => do
+/-- A `do` block's `have x := v; b` heading an `Fr` goal: `b` with `x` opaque. An action, or a join
+point (`have jp := fun rs => m; b`), is proved once: `b` has `fr_hjp : ∀ rs, Fr (jp rs)`, and `m`
+is a goal of its own, where inlining it would copy the rest of the block into every jump (`mut_jp`
+is the same step for `PS`). A `have` left in place would have `split` split what lies below it,
+each time with a copy of the whole block. -/
+elab "fr_have" : tactic => liftMetaTactic fun g => do
   let ty ← instantiateMVars (← g.getType)
-  unless ty.isAppOfArity ``Fr 2 do throwError "fr_jp: not Fr"
-  let .letE nm t v b _ := (ty.getArg! 1).consumeMData | throwError "fr_jp: no join point"
-  let .forallE _ γ cod _ := t | throwError "fr_jp: not a join point"
-  unless !cod.hasLooseBVars && (← isDefEq cod (← inferType (ty.getArg! 1))) do
-    throwError "fr_jp: not a join point"
-  let (fr, α) := (ty.getAppFn, ty.getArg! 0)
-  let hTy ← withLocalDeclD nm t fun j => do
-    let hjTy ← withLocalDeclD `r γ fun r => mkForallFVars #[r] (mkApp2 fr α (mkApp j r))
-    withLocalDeclD `fr_hjp hjTy fun hj => mkForallFVars #[j, hj] (mkApp2 fr α (b.instantiate1 j))
-  let hvTy ← withLocalDeclD `r γ fun r => mkForallFVars #[r] (mkApp2 fr α (v.beta #[r]))
-  let h ← mkFreshExprSyntheticOpaqueMVar hTy
-  let hv ← mkFreshExprSyntheticOpaqueMVar hvTy
+  unless ty.isAppOfArity ``Fr 2 do throwError "fr_have: not Fr"
+  let .letE nm t v b _ := (ty.getArg! 1).headBeta.consumeMData | throwError "fr_have: no have"
+  let fr := ty.appFn!
+  let jump (f : Lean.Expr) : MetaM (Option Lean.Expr) := forallTelescope t fun rs cod => do
+    unless (← whnfR cod).isAppOf ``StateT do return none
+    mkForallFVars rs (← mkAppM ``Fr #[f.beta rs])
+  let rest ← withLocalDeclD nm t fun x => do
+    let body := .app fr (b.instantiate1 x)
+    match ← jump x with
+    | some hj => withLocalDeclD `fr_hjp hj fun h => mkForallFVars #[x, h] body
+    | none => mkForallFVars #[x] body
+  let h ← mkFreshExprSyntheticOpaqueMVar rest
+  let some hv ← jump v | do
+    g.assign (.app h v)
+    return [(← h.mvarId!.intro nm).2]
+  let hv ← mkFreshExprSyntheticOpaqueMVar hv
   g.assign (mkApp2 h v hv)
   let (_, g1) ← h.mvarId!.introN 2 [nm, `fr_hjp]
   return [g1, hv.mvarId!]
 
 -- `fr_mod` unfolds at default transparency: atoms and `split` are tried first.
 macro_rules
-  | `(tactic| fr_tac) => `(tactic| repeat (first | fr_jp | (with_reducible intro) | with_reducible apply fr_bind | with_reducible exact fr_pure _ | with_reducible exact fr_get | with_reducible apply fr_forIn | assumption | with_reducible (first | atom fr | fr_atom) | split | fr_mod | (dsimp only)))
+  | `(tactic| fr_tac) => `(tactic| repeat (first | fr_have | (with_reducible intro) | with_reducible apply fr_bind | with_reducible exact fr_pure _ | with_reducible exact fr_get | with_reducible apply fr_forIn | assumption | with_reducible (first | atom fr | fr_atom) | split | fr_mod | (dsimp only)))
 
-set_option hygiene false in
-macro_rules | `(tactic| fr_atom) => `(tactic| apply fr_hjp)
+open Lean Meta Elab Tactic in
+/-- A jump, by the fact `fr_have` left of its join point, an outer one's too, or an induction
+hypothesis about the goal's function. -/
+elab "fr_jump" : tactic => liftMetaTactic fun g => g.withContext do
+  let f := (← instantiateMVars (← g.getType)).getAppArgs.back!.consumeMData.getAppFn
+  for h in (← getLCtx).decls.toList.reverse.reduceOption do
+    -- The theorem being proved is in its own context: `termination_by` could not follow it here.
+    if h.isImplementationDetail then continue
+    if ← forallTelescope (← instantiateMVars h.type) fun _ p =>
+        return p.isAppOfArity ``Fr 2 && p.appArg!.getAppFn == f then
+      return ← g.apply h.toExpr
+  throwError "fr_jump: no fact"
+macro_rules | `(tactic| fr_atom) => `(tactic| fr_jump)
 
 /-- Registers `fr_<name>` as an atom. -/
 macro "fr_register " n:ident : command => `(atom_register fr $n)

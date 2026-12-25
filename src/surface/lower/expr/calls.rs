@@ -743,7 +743,7 @@ impl BodyLowerer<'_> {
             // value (W-FnValue).
             if local.core.starts_with(PLACEHOLDER) {
                 let msg = format!(
-                    "a closure passed for an `Fn` bound cannot call `{callee_name}`, a callback of the code around it, which lives only for the call it was passed to: call it from a `for` loop over the items"
+                    "a closure passed for an `Fn` bound is a value, which holds no `fn` value such as `{callee_name}`, a closure or a callback of the code around it: write what `{callee_name}` does here, make it a function that takes what it reads, or call it from a `for` loop over the items"
                 );
                 self.err(SRule::Type, callee.span, msg);
                 for a in args {
@@ -862,7 +862,12 @@ impl BodyLowerer<'_> {
                 crate::stdlib::builtin_home(&callee_name) == Some(crate::stdlib::PRELUDE)
             }),
         };
-        if let Some(b) = builtin {
+        let op_first = matches!(callee.kind, ast::ExprKind::Name(_))
+            && !resolved
+            && targs.is_none()
+            && caps.is_none()
+            && self.own_op(&callee_name, args.len());
+        if let Some(b) = builtin.filter(|_| !op_first) {
             // A bare prelude built-in's use, for hover, when `std::prelude` is loaded.
             if let ast::ExprKind::Name(id) = &callee.kind
                 && !resolved
@@ -1717,6 +1722,16 @@ impl BodyLowerer<'_> {
         self.lower_receiver_method_call(recv, method, targs, args, span, expected)
     }
 
+    /// Whether a capability in scope of an effect a module declares, no trait, has an op `op` of
+    /// `args` parameters: it is read before the prelude's built-in of its name (surface.md §7).
+    fn own_op(&self, op: &str, args: usize) -> bool {
+        let (scope, decls) = (&self.env.scope, &self.env.decls);
+        (self.caps.performing(self.env, op).iter())
+            .map(|c| c.effect.name())
+            .filter(|e| !scope.is_prelude(e) && !decls.is_trait(e))
+            .any(|e| (decls.op_decl(e, op)).is_some_and(|o| o.params.len() == args))
+    }
+
     /// The `S-Name` of a call `id(…)` of `args` arguments, `core` the function this file imports
     /// as `id`, that an op of a capability in scope could answer too: the import would win and the
     /// error, if any, speak of its row or its types. An effect the file neither declares nor
@@ -2296,6 +2311,14 @@ impl BodyLowerer<'_> {
                 method.span,
                 format!("unknown method `{mname}` on {on}{hint}"),
             );
+        } else if let ast::ExprKind::Name(id) = &recv.kind
+            && id.name == "self"
+            && self.self_state
+        {
+            let msg = format!(
+                "`self` here is the state of a handler or of what a `drop` block destroys, which has fields and no methods: write `{mname}` as a function of the fields it uses, `{mname}(&mut self.f)`"
+            );
+            self.err(SRule::Name, method.span, msg);
         }
 
         for a in args {

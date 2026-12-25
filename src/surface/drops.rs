@@ -184,7 +184,7 @@ impl<'p> Pass<'_, 'p> {
     ) -> Block {
         self.ids.item = body.id.item;
         let mut body = body.clone();
-        order::order_body(
+        let assigned = order::order_body(
             self.idx,
             tparams,
             caps,
@@ -193,6 +193,7 @@ impl<'p> Pass<'_, 'p> {
             &mut body,
         );
         let mut elab = self.elab(body.id.item, tparams);
+        elab.assigned = assigned;
         scope(&mut elab);
         elab.elaborate_body_root(&mut body);
         body
@@ -444,6 +445,8 @@ struct BodyElab<'a, 'p> {
     in_scope: HashMap<String, Vec<usize>>,
     /// The body's `&out` parameters, whose referents start uninitialised (`Flow::unset`).
     entry_unset: BTreeMap<usize, BTreeSet<String>>,
+    /// The locals the body assigns whole.
+    assigned: HashSet<String>,
     /// The block whose value answers the op of the clause elaborated, not yet entered, and the
     /// clause's parameters, which are its slots (surface.md §3 "Answering clauses").
     answering: Option<(BlockId, &'a [Param])>,
@@ -513,6 +516,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             scopes: Vec::new(),
             in_scope: HashMap::new(),
             entry_unset: BTreeMap::new(),
+            assigned: HashSet::new(),
             answering: None,
             implicit_slots: Vec::new(),
             refills: BTreeMap::new(),
@@ -1678,8 +1682,9 @@ impl<'a, 'p> BodyElab<'a, 'p> {
     /// exit may destroy or consume while that borrow is in flight: `f.write(b, f.size()?)` is
     /// `{ let __t1 = b; let __t2 = f.size()?; f.write(__t1, __t2) }`.
     /// A borrow of a place, a literal and a closure stay where they are: evaluating them later
-    /// observes nothing. So does an operand bound already (`order::is_bound`), whose own slot an
-    /// exit drops in its turn. `true` when `e` was rewritten.
+    /// observes nothing. So do an `&mut` a local holds that is never re-pointed, `&mut *m` as an
+    /// operand (R-Loan clause 14), and an operand bound already (`order::is_bound`), whose own
+    /// slot an exit drops in its turn. `true` when `e` was rewritten.
     fn bind_operands(&mut self, e: &mut Expr) -> bool {
         if self.unsafe_depth > 0 {
             return false;
@@ -1737,7 +1742,9 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     | ExprKind::Const(..)
                     | ExprKind::Closure { .. }
             ) || matches!(&op.kind, ExprKind::Borrow(_, p) if p.is_place())
-                || matches!(&op.kind, ExprKind::Var(x) if order::is_bound(x));
+                || matches!(&op.kind, ExprKind::Var(x) if order::is_bound(x)
+                    || !self.assigned.contains(x)
+                        && matches!(self.expr_ty(op.id), Ty::Borrow(Mutability::Mut, ..)));
             if stays {
                 continue;
             }

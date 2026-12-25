@@ -85,6 +85,9 @@ pub(super) fn perform_target(c: CapArg) -> String {
     }
 }
 
+/// `Tr<P, τ̄>`: `P`, the trait and its arguments past `Self`.
+type TraitAt<'a> = (ITy, &'a str, &'a [(Ty, Span)]);
+
 impl BodyLowerer<'_> {
     /// Pushes `err`, an `S-Cap` for a missing capability of `effect<args>` serving `region`,
     /// with the row atom that supplies it when one atom of the function's row can (surface.md
@@ -654,37 +657,61 @@ impl BodyLowerer<'_> {
         inst: &Inst,
         span: Span,
     ) {
-        let mut pending: Vec<(ITy, &CanonBound)> = (tparams.iter())
+        let pending = (tparams.iter())
             .flat_map(|tp| {
                 let p = inst.ty(&Ty::Param(tp.name.clone()));
-                tp.bound.canon.iter().map(move |b| (p.clone(), b))
+                (tp.bound.canon.iter()).map(move |b| (p.clone(), &b.effect[..], &b.args[..]))
             })
             .collect();
+        self.determine(pending, inst, span);
+    }
+
+    /// `determine_through_bounds` of a callee's type parameters before all its arguments are
+    /// lowered, its capability parameters that are bounds on a trait of associated types alone
+    /// (`T: Tr` with no row) included: a closure literal's parameters (`each: fn(I::Item)`,
+    /// `F: Fn(I::Item)`) have types where its body reads them.
+    pub(super) fn determine_items(
+        &mut self,
+        tparams: &[TypeParam],
+        caps: &[crate::syntax::CapParam],
+        inst: &Inst,
+        span: Span,
+    ) {
+        self.determine_through_bounds(tparams, inst, span);
+        let decls = &self.env.decls;
+        let pending = (caps.iter())
+            .filter_map(|c| {
+                let ((p, _), items) = c.effect_args.split_first()?;
+                let assoc = decls.trait_sig(&c.effect)?.assoc.len();
+                let only_items = assoc != 0 && assoc == items.len();
+                only_items.then(|| (inst.ty(p), &c.effect[..], items))
+            })
+            .collect();
+        self.determine(pending, inst, span);
+    }
+
+    /// Resolves each `(P, Tr, τ̄)` of `pending` with `P` known, until none progresses.
+    fn determine(&mut self, mut pending: Vec<TraitAt<'_>>, inst: &Inst, span: Span) {
         while !pending.is_empty() {
             let before = pending.len();
             let mut open = Vec::new();
-            for (p, b) in pending {
+            for (p, tr, args) in pending {
                 let p = self.infer.resolve(&p);
                 if matches!(p, ITy::Var(_)) {
-                    open.push((p, b));
+                    open.push((p, tr, args));
                     continue;
                 }
                 let mut want = vec![p];
-                want.extend(b.args.iter().map(|(a, _)| inst.ty(a)));
-                let want = self.env.decls.effect_iargs(&b.effect, want);
+                want.extend(args.iter().map(|(a, _)| inst.ty(a)));
+                let want = self.env.decls.effect_iargs(tr, want);
                 let infer = &mut self.infer;
-                let in_scope = resolve_cap_param(
-                    &self.caps,
-                    &b.effect,
-                    &want,
-                    None,
-                    &[],
-                    span,
-                    &mut |w, g| infer.trial_unify_up_to_regions(w, g),
-                )
-                .is_ok();
+                let in_scope =
+                    resolve_cap_param(&self.caps, tr, &want, None, &[], span, &mut |w, g| {
+                        infer.trial_unify_up_to_regions(w, g)
+                    })
+                    .is_ok();
                 if !in_scope {
-                    self.match_canonical_impl(&b.effect, &want, span);
+                    self.match_canonical_impl(tr, &want, span);
                 }
             }
             if open.len() == before {
@@ -725,15 +752,19 @@ impl BodyLowerer<'_> {
         let targs: Vec<(ITy, Span)> = (want_args.iter())
             .map(|t| (self.infer.resolve(t), span))
             .collect();
-        let inst = self.instantiate(&tsig.tparams, targs.clone());
-        let row: Vec<ICapParam> = match &tsig.assoc_row {
-            None => tsig.row.iter().map(ICapParam::from_cap_param).collect(),
-            // An associated row's effects are `Self`'s, resolved where it is installed (§10).
+        let (inst, row): (Inst, Vec<ICapParam>) = match &tsig.assoc_row {
+            None => (
+                self.instantiate(&tsig.tparams, targs.clone()),
+                tsig.row.iter().map(ICapParam::from_cap_param).collect(),
+            ),
+            // An associated row's effects are `Self`'s, resolved where it is installed (§10): in
+            // this item's names, of which a type parameter may have one of the trait's.
             Some(_) => {
                 let effects = self.assoc_row_of(trait_core, &targs[0].0, span)?;
-                (effects.iter())
+                let row = (effects.iter())
                     .map(|e| ICapParam::from_cap_param(&row_cap_param(e, span)))
-                    .collect()
+                    .collect();
+                (self.instantiate(&[], Vec::new()), row)
             }
         };
         // R-Canon clause 8: the installation's row capabilities bind the handler's region, so a

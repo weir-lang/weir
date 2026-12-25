@@ -16,10 +16,14 @@ pub(super) fn export_loans(
     is_cb: impl Fn(&String) -> bool,
 ) -> Loans {
     let index = |u: &usize| cap_uids.iter().position(|c| c == u);
-    Loans {
-        caps: (loans.caps.iter())
+    let pairs = |of: &VecSet<(usize, usize, bool)>| {
+        (of.iter())
             .filter_map(|(a, b, x)| Some((index(a)?, index(b)?, *x)))
-            .collect(),
+            .collect()
+    };
+    Loans {
+        caps: pairs(&loans.caps),
+        over: pairs(&loans.over),
         calls: (loans.calls.iter())
             .filter(|(_, g, _)| match g {
                 LoanSite::Callback(n) => is_cb(n),
@@ -240,6 +244,10 @@ pub(super) struct Loans {
     /// (loaned, entered, exclusive): a borrow of the first's state is live where the second
     /// may be entered; `exclusive`: some such borrow is `&mut` (R-Loan's Mode).
     pub(super) caps: VecSet<(usize, usize, bool)>,
+    /// (loaned, running, exclusive): a loan of the first where the backing of an owner made
+    /// over the second runs, or one its op lent: a borrow of its state, or the receiver a
+    /// clause of it, or of one it was given, holds (`CapInfo::lent`).
+    pub(super) over: VecSet<(usize, usize, bool)>,
     /// (loaned, site, exclusive): a borrow of the state is live across a call of a callback or
     /// a backing's entry.
     pub(super) calls: VecSet<(usize, LoanSite, bool)>,
@@ -248,6 +256,7 @@ pub(super) struct Loans {
 impl Loans {
     pub(super) fn join(&mut self, o: Loans) {
         self.caps.union(o.caps);
+        self.over.union(o.over);
         self.calls.union(o.calls);
     }
 }
@@ -448,16 +457,10 @@ impl Eff {
         e.reenter = (reenter.iter())
             .filter_map(|(g, u)| Some((g.clone(), (r.uid)(*u)?)))
             .collect();
-        e.reenter_caps = match r.reach {
-            // A closure entering an instance enters its Δ_inst too.
-            Some(reach) => (reenter_caps.iter())
-                .filter_map(|(a, b)| Some((reach(*a).0, (r.uid)(*b)?)))
-                .flat_map(|(xs, b)| xs.into_iter().map(move |x| (x, b)))
-                .collect(),
-            None => (reenter_caps.iter())
-                .filter_map(|(a, b)| Some(((r.uid)(*a)?, (r.uid)(*b)?)))
-                .collect(),
-        };
+        // What entering the first runs, where a `with` supplies it, `site_exit` adds.
+        e.reenter_caps = (reenter_caps.iter())
+            .filter_map(|(a, b)| Some(((r.uid)(*a)?, (r.uid)(*b)?)))
+            .collect();
         e.takes = (takes.iter())
             .filter_map(|t| {
                 let cap = (r.uid)(t.cap)?;
@@ -514,10 +517,14 @@ impl Eff {
         if !r.loans {
             return e;
         }
-        e.loans = Loans {
-            caps: (loans.caps.iter())
+        let pairs = |of: &VecSet<(usize, usize, bool)>| {
+            (of.iter())
                 .filter_map(|(a, b, x)| Some(((r.uid)(*a)?, (r.uid)(*b)?, *x)))
-                .collect(),
+                .collect()
+        };
+        e.loans = Loans {
+            caps: pairs(&loans.caps),
+            over: pairs(&loans.over),
             calls: (loans.calls.iter())
                 .filter_map(|(a, g, x)| Some(((r.uid)(*a)?, g.clone(), *x)))
                 .collect(),
@@ -573,6 +580,7 @@ impl Eff {
             loans:
                 Loans {
                     caps: loan_caps,
+                    over: loan_over,
                     calls: loan_calls,
                 },
             sites:
@@ -605,6 +613,7 @@ impl Eff {
             && kept.is_empty()
             && held.is_empty()
             && loan_caps.is_empty()
+            && loan_over.is_empty()
             && loan_calls.is_empty()
             && site_atoms.is_empty()
             && site_aborts.is_empty()
@@ -1018,6 +1027,9 @@ pub(super) struct CapInfo {
     /// the op's declared parameter types, whatever the handler (R-Spawn clause 22). Empty for a
     /// capability parameter: the code supplying it charges its state's writes at that call.
     pub(super) puts: Rc<BTreeSet<Storage>>,
+    /// Those of `puts` its handler's own code alone writes: its `with` judged them against the
+    /// types of its ops' parameters (R-Spawn clause 25).
+    pub(super) own_puts: Rc<BTreeSet<Storage>>,
     /// Why a handler instance's properties that come from its Δ_inst hold (R-Bound); `None`
     /// when they are its own.
     pub(super) why: Option<Rc<SigWhy>>,
@@ -1090,6 +1102,7 @@ impl CapInfo {
             reach: Rc::default(),
             loan_reach,
             puts: Rc::default(),
+            own_puts: Rc::default(),
             backs: Rc::default(),
             escapes: Rc::default(),
             inside: Rc::default(),
@@ -1125,6 +1138,7 @@ impl CapInfo {
             reach,
             loan_reach,
             puts,
+            own_puts,
             why,
             backs,
             escapes,
@@ -1147,6 +1161,7 @@ impl CapInfo {
             reach: reach.clone(),
             loan_reach: loan_reach.clone(),
             puts: puts.clone(),
+            own_puts: own_puts.clone(),
             why: why.clone(),
             backs: backs.clone(),
             escapes: escapes.clone(),
@@ -1191,7 +1206,7 @@ impl CapInfo {
     /// Δ_inst instances its clauses may run (`reach`). The one answer every entry reads: a
     /// perform or call (`enter_cap`), a `with` instantiating an entry of its Δ_inst
     /// (`site_eff`), an instance installed with this capability in its Δ_inst (`reached`).
-    pub(super) fn entered(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn entered(&self) -> impl Iterator<Item = usize> + Clone + '_ {
         std::iter::once(self.uid).chain(self.reach.keys().copied())
     }
     /// `entered`, each with its `excl` fact: what an instance given this capability reaches.

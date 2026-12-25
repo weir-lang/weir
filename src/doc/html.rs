@@ -231,7 +231,7 @@ fn index(s: &mut String, r: &Reference, ix: &Index<'_>, modules: &[(&str, String
 }
 
 /// The groups of a module's summary, in order: each one's heading and the kinds it holds.
-const GROUPS: [(&str, &[Kind]); 11] = [
+const GROUPS: [(&str, &[Kind]); 12] = [
     ("Types", &[Kind::Type]),
     ("Effects", &[Kind::Effect]),
     ("Handlers", &[Kind::Handler]),
@@ -241,6 +241,7 @@ const GROUPS: [(&str, &[Kind]); 11] = [
     ("Functions", &[Kind::Fn]),
     ("Externs", &[Kind::Extern]),
     ("Limits", &[Kind::Limit]),
+    ("Named rows", &[Kind::Row]),
     ("Constants", &[Kind::Const]),
     ("Implementations", &[Kind::Impl, Kind::Block]),
 ];

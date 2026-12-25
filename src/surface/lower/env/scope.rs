@@ -121,6 +121,7 @@ impl Scope {
             Some(match &item.kind {
                 ast::ItemKind::Effect(x) => &x.name,
                 ast::ItemKind::Limit(x) => &x.name,
+                ast::ItemKind::Row(x) => &x.name,
                 ast::ItemKind::Struct(x) => &x.name,
                 ast::ItemKind::Enum(x) => &x.name,
                 ast::ItemKind::Fn(x) => &x.name,
@@ -196,6 +197,15 @@ impl Scope {
     /// Struct `core` has fields private to its module.
     pub fn declare_struct_vis(&mut self, core: String, vis: StructVis) {
         self.struct_vis.insert(core, vis);
+    }
+
+    /// Declares the ops of effect `e` of `file`'s module.
+    pub fn declare_ops(&mut self, file: FileId, e: &ast::Effect) {
+        if let Some(m) = self.modules.get_mut(&file) {
+            for o in &e.ops {
+                (m.ops.entry(o.name.name.clone()).or_default()).push(e.name.name.clone());
+            }
+        }
     }
 
     /// Declares variant `name`, Core W name `core`, of an enum of `file`'s module.
@@ -556,6 +566,31 @@ impl Scope {
             true => core.strip_suffix("__0").unwrap_or(core),
             false => core.strip_suffix(suffix.as_str()).unwrap_or(core),
         })
+    }
+
+    /// How `file` may write Core W item `core`: the name it declares or imports it by, a prelude
+    /// item's name, else its path from the module declaring it, which a private item has none of.
+    pub fn spelling_in(&self, file: FileId, core: &str) -> Option<String> {
+        let m = self.modules.get(&file)?;
+        let named = |t: &HashMap<String, ItemEntry>| {
+            (t.iter().filter(|(_, e)| e.core_name == core))
+                .map(|(n, _)| n)
+                .min()
+                .cloned()
+        };
+        if let Some(n) = named(&m.items).or_else(|| named(&m.imported_items)) {
+            return Some(n);
+        }
+        if self.prelude_names.contains_key(core) {
+            return Some(core.to_string());
+        }
+        let &(home, public) = self.item_vis.get(core)?;
+        let home = self.modules.get(&home).filter(|_| public)?;
+        let name = (home.items.iter())
+            .find(|(_, e)| e.core_name == core)?
+            .0
+            .clone();
+        Some(format!("{}::{name}", home.path.join("::")))
     }
 
     /// Declares a type or region parameter binder.

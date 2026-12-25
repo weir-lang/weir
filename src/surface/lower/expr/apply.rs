@@ -184,7 +184,13 @@ impl BodyLowerer<'_> {
         let first = core_args.len();
         for (i, a) in args.iter().enumerate() {
             let param = sig.params.get(first + i);
-            let p_exp = param.map(|p| self.infer.resolve(&inst.ty(&p.ty)));
+            let mut p_exp = param.map(|p| self.infer.resolve(&inst.ty(&p.ty)));
+            if matches!(a.kind, ast::ExprKind::Closure { .. })
+                && p_exp.as_ref().is_some_and(|t| self.infer.has_unsolved(t))
+            {
+                self.determine_items(sig.tparams, sig.caps, &inst, span);
+                p_exp = p_exp.map(|t| self.infer.resolve(&t));
+            }
             let declared = param.map(|p| ITy::from_ty(&p.ty));
             let (ae, at) = self.lower_arg(a, declared.as_ref(), sig.tparams, p_exp.as_ref());
             if let Some(pe) = &p_exp
@@ -320,7 +326,7 @@ impl BodyLowerer<'_> {
 
     /// At an expected slice, turn a borrowed array or buffer into its view. Reborrow shared
     /// before taking the view.
-    fn unsize_arg(&mut self, declared: &ITy, ae: Expr, at: ITy) -> (Expr, ITy) {
+    pub(super) fn unsize_arg(&mut self, declared: &ITy, ae: Expr, at: ITy) -> (Expr, ITy) {
         let ITy::Borrow(pm, p0, _) = self.infer.shallow_resolve(declared) else {
             return (ae, at);
         };

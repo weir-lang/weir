@@ -14,6 +14,8 @@ pub(super) enum HField<'a> {
     State(&'a str),
     /// The instance of a Δ_inst capability, by its parameter name.
     Cap(&'a str),
+    /// The pool of region `i` of the handler's `state_pools`.
+    Pool(usize),
     /// Argument `i` of op `op`, which a `raise` clause's catch at the `with` reads.
     Raise(&'a str, usize),
     /// Which unwind reached the `with` (`tags_unwinds`): the `raise` op's index in the effect
@@ -51,7 +53,7 @@ impl HField<'_> {
     /// frame driven from several threads keeps these per thread (`weir_rt_comm`).
     pub(super) fn per_drive(self) -> bool {
         match self {
-            HField::State(_) | HField::Cap(_) | HField::Body => false,
+            HField::State(_) | HField::Cap(_) | HField::Pool(_) | HField::Body => false,
             HField::Raise(..)
             | HField::Raised
             | HField::Req
@@ -139,6 +141,41 @@ pub(super) fn tags_unwinds(decl: &HandlerDecl) -> bool {
 }
 
 impl<'a, 'p> LowerCtx<'a, 'p> {
+    /// The regions, as handler `decl` names them, whose pools its clauses may reach through a
+    /// `Gen` handle in its state: the frame holds each pool's address, a clause having only its
+    /// frame. A `_` a region owner field owns is that field.
+    pub(super) fn state_pools(&self, decl: &HandlerDecl) -> Vec<String> {
+        let mut named = Vec::new();
+        for f in &decl.fields {
+            if self.reaches_gen(&f.ty, &mut HashSet::new()) {
+                f.ty.regions(&mut named);
+            }
+        }
+        let owned = decl.fields.iter().any(|f| matches!(f.ty, Ty::Owner(..)));
+        let mut seen = HashSet::new();
+        named.retain(|r| r != HEAP_REG && !(owned && r == AMBIENT) && seen.insert(r.clone()));
+        named
+    }
+
+    /// Whether a value of type `ty` reaches a `Gen` handle.
+    fn reaches_gen<'t>(&'t self, ty: &'t Ty, seen: &mut HashSet<&'t str>) -> bool {
+        if matches!(ty, Ty::Gen(..)) || ty.children().any(|t| self.reaches_gen(t, seen)) {
+            return true;
+        }
+        let Ty::Named(n, ..) = ty else { return false };
+        if !seen.insert(n) {
+            return false;
+        }
+        let idx = self.idx;
+        let fields = (idx.struct_decl(n).into_iter()).flat_map(|s| s.fields.iter().map(|f| &f.ty));
+        let payloads = (idx.enum_decl(n).into_iter()).flat_map(|e| {
+            e.variants
+                .iter()
+                .flat_map(|v| v.fields.iter().map(|(t, _)| t))
+        });
+        fields.chain(payloads).any(|t| self.reaches_gen(t, seen))
+    }
+
     /// The `with` frame of handler `decl` at `targs` whose answer is `ans`.
     pub(super) fn handler_frame(
         &mut self,
@@ -172,6 +209,9 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         }
         for cp in &decl.caps {
             hf.push(HField::Cap(&cp.name), MirTy::Ptr);
+        }
+        for i in 0..self.state_pools(decl).len() {
+            hf.push(HField::Pool(i), MirTy::Ptr);
         }
         if let Some(effect) = self.idx.effect_decl(&decl.effect) {
             let mut eff_args: Vec<Ty> = decl

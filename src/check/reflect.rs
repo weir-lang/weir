@@ -1957,7 +1957,10 @@ impl<'p> Checker<'p> {
         let site = WithSite {
             inst: &inst,
             own: (None, Level::nth(inst.len())),
+            sub: &[],
             regions: &BTreeMap::new(),
+            unfixed: &[],
+            reaches_params: false,
             body: None,
             answer: BTreeMap::new(),
         };

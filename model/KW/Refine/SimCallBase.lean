@@ -388,7 +388,9 @@ theorem ofx_sharedEndsExclusive (lp : Check.LoanPlace) (l n : Nat) :
   refine ofx_getCtx_bind fun s => ?_
   split
   · exact ofc_of (ofx_pure _)
-  · refine ofc_forIn fun ⟨x, ln⟩ hm _ => ?_
+  · dsimp only
+    refine ofc_bind (ofc_of (ofx_inert inert_getFlow)) fun _ => ?_
+    refine ofc_forIn fun ⟨x, ln⟩ hm _ => ?_
     have hx : x ∈ s.ctx.loans.map (·.1) := List.mem_map_of_mem (f := (·.1)) hm
     ofc_tac
 atom_register ofx ofx_sharedEndsExclusive

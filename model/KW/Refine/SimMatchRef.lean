@@ -166,7 +166,7 @@ theorem qs_takeLoan_shared {q : Place} {l : Nat} {s : St} {P : Option Nat → St
   split
   · rename_i lp _
     dsimp only
-    have hk := (pushLoan_winv ⟨false, lp.base, lp.path, lp.through, lp.behind⟩ l hw).loanK
+    have hk := (pushLoan_winv ⟨false, lp.base, lp.path, lp.through, lp.behind, lp.below⟩ l hw).loanK
     qs_bindc; exact asg_qs_newLocal fun _ _ => by
       qs_bindc; apply qs_modifyCtx; intro _ _
       simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]

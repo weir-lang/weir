@@ -26,7 +26,7 @@ pub struct Error(pub String);
 
 /// A scratch directory a killed build left is removed by a later build once it is this old.
 const STALE_SCRATCH: Duration = Duration::from_secs(24 * 3600);
-/// A cached runtime object unused this long is removed when a build compiles a new one.
+/// A kept file unused this long is removed by the next `tidy`.
 const STALE_OBJECT: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Names tried before `Scratch::new` gives up on a parent full of collisions.
 const SCRATCH_TRIES: usize = 16;
@@ -178,7 +178,8 @@ pub(crate) fn cached(dir: &Path, unit: &str, key: &str) -> Option<PathBuf> {
 /// Moves the object clang built at `built` (in `tmp`, a scratch directory inside cache `dir`)
 /// into the cache as unit `unit`'s object for `key`, and returns its cached path. The object is
 /// renamed into place before its index names it, and each rename within one file system is
-/// atomic, so a concurrent build sees either no entry or a whole one.
+/// atomic, so a concurrent build sees either no entry or a whole one. Eviction leaves an object
+/// used this last hour, so the path outlives the link it is for.
 pub(crate) fn store(
     dir: &Path,
     tmp: &Scratch,
@@ -193,6 +194,7 @@ pub(crate) fn store(
     let part = tmp.write(&format!("{unit}.ref"), format!("{key}:{sum}").as_bytes())?;
     let idx = dir.join(format!("{unit}-{key}.ref"));
     fs::rename(&part, &idx).map_err(|e| io_err("cannot write", &idx, e))?;
+    stored(dir, tmp.owner(), Kept::Object, 2);
     Ok(obj)
 }
 
@@ -248,7 +250,7 @@ fn std_copy(dir: &Path, owner: Option<u32>, files: &[(&str, &str)]) -> Result<Pa
             return Err(io_err("cannot move the copy to", &tree, e));
         }
     }
-    sweep(dir, owner, true);
+    tidy(dir, owner, Kept::Std);
     Ok(tree)
 }
 
@@ -264,16 +266,91 @@ fn tree_intact(tree: &Path, owner: Option<u32>, files: &[(&str, &str)]) -> bool 
     })
 }
 
-/// What a kept check's entry's file name starts with, before its key (`kept::kept`).
-pub(crate) const CHECK: &str = "check-";
-/// A program's certified instance checks, by its declaration environment (`kept::units`).
-pub(crate) const UNITS: &str = "units-";
-/// A kept test outcome, and a load's test summary (`kept::outcomes`).
-pub(crate) const TEST: &str = "test-";
-/// A build's generic LLVM IR (`kept::build`).
-pub(crate) const IR: &str = "llvm-";
-/// A build's ordered object keys (`kept::build`).
-pub(crate) const LINK: &str = "link-";
+/// A kind of file the cache keeps, each with a bound of its own (decision 16426).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// A clean check (`kept::kept`).
+    Check,
+    /// A program's certified instance checks, by its declaration environment (`kept::units`).
+    Units,
+    /// A kept test outcome, or a load's test summary (`kept::outcomes`).
+    Test,
+    /// A build's generic LLVM IR (`kept::build`).
+    Ir,
+    /// A build's ordered object keys (`kept::build`).
+    Link,
+    /// An object or the index naming it (`store`).
+    Object,
+    /// A copy of std (`cached_std`).
+    Std,
+}
+
+impl Kept {
+    /// What the kind's file names start with, before a key; objects' start with their unit's.
+    const fn prefix(self) -> &'static str {
+        match self {
+            Kept::Check => "check-",
+            Kept::Units => "units-",
+            Kept::Test => "test-",
+            Kept::Ir => "llvm-",
+            Kept::Link => "link-",
+            Kept::Object => "",
+            Kept::Std => "std-",
+        }
+    }
+
+    /// The kind of the cache's file `name`; `None` for one weir does not name so.
+    fn of(name: &str) -> Option<Kept> {
+        if name.ends_with(".o") || name.ends_with(".ref") {
+            return Some(Kept::Object);
+        }
+        if name.strip_prefix(Kept::Std.prefix()).is_some_and(hex16) {
+            return Some(Kept::Std);
+        }
+        [Kept::Check, Kept::Units, Kept::Test, Kept::Ir, Kept::Link]
+            .into_iter()
+            .find(|k| {
+                name.strip_prefix(k.prefix())
+                    .is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+    }
+
+    /// The entry of the kind under `key` in cache `dir`.
+    pub(crate) fn path(self, dir: &Path, key: &str) -> PathBuf {
+        dir.join(format!("{}{key}", self.prefix()))
+    }
+
+    /// The most files of the kind the cache keeps.
+    const fn max(self) -> usize {
+        match self {
+            Kept::Check => 1024,
+            Kept::Units => 512,
+            Kept::Test => 4096,
+            // One dump can be tens of MiB.
+            Kept::Ir => 8,
+            Kept::Link => 128,
+            // An object and its index each.
+            Kept::Object => 2 * 4096,
+            Kept::Std => 16,
+        }
+    }
+
+    /// How many files are stored between two scans of the cache for the kind.
+    const fn slack(self) -> usize {
+        self.max() / 8
+    }
+
+    /// How recent a use keeps a file from eviction, past the bound too: a build links objects by
+    /// the paths it was given, an editor opens std's files by theirs. An entry is read whole.
+    const fn in_use(self) -> Duration {
+        match self {
+            Kept::Object => Duration::from_secs(3600),
+            Kept::Std => Duration::from_secs(24 * 3600),
+            _ => Duration::ZERO,
+        }
+    }
+}
+
 /// The scratch directories an entry is written in before its rename.
 pub(crate) const SCRATCH: &str = "chk";
 
@@ -444,22 +521,39 @@ pub(crate) fn read_entry(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Writes `bytes` as the entry `<prefix><hash>` of cache `dir`: in a scratch directory, then
-/// renamed into place, so a reader sees no entry or a whole one. Best effort: whether it was
-/// kept. A writer calls `tidy` once after its last write.
-pub(crate) fn write_entry(dir: &Path, prefix: &str, hash: &str, bytes: &[u8]) -> bool {
+/// Writes `bytes` as the entry of `kind` under `key` in cache `dir`: in a scratch directory, then
+/// renamed into place, so a reader sees no entry or a whole one. Best effort.
+pub(crate) fn write_entry(dir: &Path, kind: Kept, key: &str, bytes: &[u8]) {
     let Ok(tmp) = Scratch::new(dir, SCRATCH) else {
-        return false;
+        return;
     };
-    (tmp.write("entry", bytes))
-        .is_ok_and(|part| fs::rename(&part, dir.join(format!("{prefix}{hash}"))).is_ok())
+    if (tmp.write("entry", bytes)).is_ok_and(|p| fs::rename(p, kind.path(dir, key)).is_ok()) {
+        stored(dir, tmp.owner(), kind, 1);
+    }
 }
 
-/// Sweeps what is stale in cache `dir` (made by `owner`) and keeps the `max` most recently used
-/// entries of `prefix`: two listings of the directory, once per writer, not per entry.
-pub(crate) fn tidy(dir: &Path, owner: u32, prefix: &str, max: usize) {
-    sweep(dir, Some(owner), true);
-    evict(dir, prefix, max);
+/// Counts `files` more files of `kind` stored in cache `dir`, made by `owner`, and tidies it once
+/// `slack` were stored since the last time. The length of `stored-<kind>` is one more than their
+/// number, so a store reads no directory; a cache without that file is tidied at once.
+fn stored(dir: &Path, owner: Option<u32>, kind: Kept, files: usize) {
+    let log = dir.join(format!("stored-{kind:?}").to_ascii_lowercase());
+    if let Ok(mut f) = fs::File::options().append(true).create(true).open(log) {
+        let n = f.metadata().map_or(0, |m| m.len());
+        if n != 0 && n + files as u64 <= 1 + kind.slack() as u64 {
+            let _ = f.write_all(&[0; 2][..files]);
+            return;
+        }
+        // Before the scan, so stores beside it do not scan too.
+        let _ = f.set_len(1);
+    }
+    tidy(dir, owner, kind);
+}
+
+/// Sweeps what is stale in cache `dir` and evicts down to `slack` under the bound of `kind`, so
+/// the files stored before the next scan stay within it.
+fn tidy(dir: &Path, owner: Option<u32>, kind: Kept) {
+    sweep(dir, owner, true);
+    evict(dir, kind, kind.max() - kind.slack());
 }
 
 /// `body` followed by the SHA-256 of it, which `unseal` checks.
@@ -478,37 +572,35 @@ pub(crate) fn unseal(bytes: &[u8]) -> Option<&[u8]> {
     (h.hex().as_bytes() == sum).then_some(body)
 }
 
-/// Removes the least recently used entries of `prefix` in `dir` past `max`.
-fn evict(dir: &Path, prefix: &str, max: usize) {
+/// Removes the least recently used files of `kind` in `dir` past `max`, but those `in_use`.
+fn evict(dir: &Path, kind: Kept, max: usize) {
     let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut entries: Vec<(SystemTime, PathBuf)> = (rd.flatten())
-        .filter(|e| (e.file_name().to_str()).is_some_and(|n| entry_of(prefix, n)))
+    let mut files: Vec<(SystemTime, PathBuf)> = (rd.flatten())
+        .filter(|e| e.file_name().to_str().and_then(Kept::of) == Some(kind))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    entries.sort();
-    for (_, p) in &entries[..entries.len().saturating_sub(max)] {
-        let _ = fs::remove_file(p);
+    let excess = files.len().saturating_sub(max);
+    if excess == 0 {
+        return;
     }
-}
-
-/// Whether `name` is a kept entry's, a check's or a test run's: its prefix and a key's 64 hex
-/// digits. The sweep removes one unused for long.
-fn is_entry(name: &str) -> bool {
-    [CHECK, UNITS, TEST, IR, LINK]
-        .iter()
-        .any(|p| entry_of(p, name))
-}
-
-/// Whether `name` is `prefix` and a key's 64 hex digits.
-fn entry_of(prefix: &str, name: &str) -> bool {
-    name.strip_prefix(prefix)
-        .is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+    files.sort_unstable();
+    let now = SystemTime::now();
+    for (used, p) in &files[..excess] {
+        if now.duration_since(*used).unwrap_or_default() < kind.in_use() {
+            break;
+        }
+        let _ = if kind == Kept::Std {
+            fs::remove_dir_all(p)
+        } else {
+            fs::remove_file(p)
+        };
+    }
 }
 
 /// Best-effort removal of what is stale in `dir`, among entries owned by `owner` that are not
 /// symlinks: scratch directories a killed build left (`stale_scratch`) older than
-/// `STALE_SCRATCH`; with `cache`, also objects, index files, kept checks and `cached_tree`
-/// copies unused for `STALE_OBJECT`.
+/// `STALE_SCRATCH`; with `cache`, also what the cache keeps (`Kept::of`) unused for
+/// `STALE_OBJECT`.
 pub(crate) fn sweep(dir: &Path, owner: Option<u32>, cache: bool) {
     let Some(owner) = owner else { return };
     let Ok(entries) = fs::read_dir(dir) else {
@@ -519,12 +611,8 @@ pub(crate) fn sweep(dir: &Path, owner: Option<u32>, cache: bool) {
         let name = e.file_name();
         let Some(name) = name.to_str() else { continue };
         let scratch = stale_scratch(name);
-        let object = cache && (name.ends_with(".o") || name.ends_with(".ref") || is_entry(name));
-        let tree = cache
-            && (name.strip_prefix(STD))
-                .and_then(|r| r.strip_prefix('-'))
-                .is_some_and(hex16);
-        if scratch.is_none() && !object && !tree {
+        let kept = if cache { Kept::of(name) } else { None };
+        if scratch.is_none() && kept.is_none() {
             continue;
         }
         // `DirEntry::metadata` does not follow a symlink.
@@ -532,8 +620,8 @@ pub(crate) fn sweep(dir: &Path, owner: Option<u32>, cache: bool) {
         let limit = match scratch {
             Some(Kind::Dir) if m.is_dir() => STALE_SCRATCH,
             Some(Kind::File) if m.is_file() => STALE_SCRATCH,
-            _ if object && m.is_file() => STALE_OBJECT,
-            _ if tree && m.is_dir() => STALE_OBJECT,
+            _ if kept == Some(Kept::Std) && m.is_dir() => STALE_OBJECT,
+            _ if kept.is_some_and(|k| k != Kept::Std) && m.is_file() => STALE_OBJECT,
             _ => continue,
         };
         let age = m.modified().ok().and_then(|t| now.duration_since(t).ok());
@@ -696,7 +784,7 @@ mod tests {
     #[test]
     fn eviction_removes_the_least_recently_used_entries_past_the_bound() {
         let tmp = Scratch::in_temp(SCRATCH).expect("scratch");
-        let names: Vec<String> = (0..4).map(|i| format!("{CHECK}{i:064x}")).collect();
+        let names: Vec<String> = (0..4).map(|i| format!("check-{i:064x}")).collect();
         let old = SystemTime::now() - Duration::from_secs(3600);
         for (i, n) in names.iter().enumerate() {
             let p = tmp.write(n, b"x").expect("write");
@@ -705,14 +793,66 @@ mod tests {
                 .expect("touch");
         }
         tmp.write("check-other", b"x").expect("write");
-        let test = format!("{TEST}{:064x}", 0);
+        let test = format!("test-{:064x}", 0);
         tmp.write(&test, b"x").expect("write");
-        evict(tmp.path(), CHECK, 2);
+        evict(tmp.path(), Kept::Check, 2);
         let mut left: Vec<String> = (fs::read_dir(tmp.path()).expect("read").flatten())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
         assert_eq!(left, [&names[2], &names[3], "check-other", &test]);
+    }
+
+    /// Objects have a bound too, but one a build may be linking stays past it.
+    #[test]
+    fn eviction_keeps_the_objects_in_use() {
+        let tmp = Scratch::in_temp(SCRATCH).expect("scratch");
+        let made: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = tmp.write(&format!("rt-{i}.o"), b"x").expect("write");
+                if i < 2 {
+                    age(&p);
+                }
+                p
+            })
+            .collect();
+        evict(tmp.path(), Kept::Object, 3);
+        let left: Vec<bool> = made.iter().map(|p| p.exists()).collect();
+        assert_eq!(left, [false, false, true, true, true, true]);
+    }
+
+    /// The first store in a cache tidies it, the next `slack` stores scan nothing though it is
+    /// full (what is stale stays), the one after tidies again, and the bound holds throughout.
+    #[test]
+    fn a_store_into_a_full_cache_scans_it_once_in_slack() {
+        let tmp = Scratch::in_temp(SCRATCH).expect("scratch");
+        let (dir, kind) = (tmp.path(), Kept::Link);
+        for i in 0..2 * kind.max() {
+            let p = kind.path(dir, &format!("{i:064x}"));
+            fs::write(&p, "x").expect("write");
+            age(&p);
+        }
+        let stale = dir.join("weir-chk-1-0123456789abcdef");
+        let mut next = 2 * kind.max();
+        let mut store = || {
+            fs::create_dir_all(&stale).expect("mkdir");
+            age(&stale);
+            let key = format!("{next:064x}");
+            next += 1;
+            write_entry(dir, kind, &key, b"x");
+            assert!(kind.path(dir, &key).exists());
+            let n = (fs::read_dir(dir).expect("list").flatten())
+                .filter(|e| e.file_name().to_str().and_then(Kept::of) == Some(kind))
+                .count();
+            assert!(n <= kind.max(), "{n} entries");
+            !stale.exists()
+        };
+        for _ in 0..3 {
+            assert!(store(), "tidied");
+            for i in 0..kind.slack() {
+                assert!(!store(), "store {i} scanned the cache");
+            }
+        }
     }
 
     /// Sets `p`'s modification time three days back, past both stale limits' shorter one.

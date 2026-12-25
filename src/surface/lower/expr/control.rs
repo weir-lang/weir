@@ -517,7 +517,7 @@ impl BodyLowerer<'_> {
                 ITy::Error
             }
         };
-        let (none_body, none_ty) = self.lower_scoped(rhs, Some(&payload));
+        let (none_body, none_ty) = self.lower_arm_body(rhs, &payload);
         // `a ?? b` of two `Option`s: the first that holds a value is `a.or(b)`.
         if !self.infer.unify(&payload, &none_ty)
             && let ITy::Named(n, _, args) = self.infer.shallow_resolve(&none_ty).clone()

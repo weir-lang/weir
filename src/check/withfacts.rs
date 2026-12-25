@@ -6,12 +6,18 @@ use super::*;
 use moves_body;
 
 /// What one `with` supplies for its handler's facts: Δ_inst, its own instance (uid and level),
-/// the regions it instantiates the handler's binders at, and, once the body is checked, the
-/// handled body's effect past the `with` and its type.
+/// the types and regions it instantiates the handler's binders at, and, once the body is
+/// checked, the handled body's effect past the `with` and its type.
 pub(super) struct WithSite<'a> {
     pub(super) inst: &'a [CapInfo],
     pub(super) own: (Option<&'a CapInfo>, Level),
+    pub(super) sub: &'a [(String, Ty)],
     pub(super) regions: &'a BTreeMap<String, String>,
+    /// The region parameters among `regions` that neither a field nor Δ_inst fixed.
+    pub(super) unfixed: &'a [String],
+    /// Whether the instance's state or Δ_inst reaches storage behind a type parameter
+    /// (`state_reaches_params`).
+    pub(super) reaches_params: bool,
     pub(super) body: Option<&'a Eff>,
     /// The answer-bound components the `with`'s type lacks, with their facts (`answer_lacks`).
     pub(super) answer: BTreeMap<IfaceStep, Fact>,
@@ -30,6 +36,8 @@ pub(super) struct AtExit {
     /// ω_esc: what the clauses that run at the delimiter, and the bodies clauses resume, take
     /// at the `with`, its loans checked against the instances supplied.
     pub(super) esc: Eff,
+    /// The region storage the clauses write, through what their ops hand them too.
+    pub(super) puts: BTreeSet<Storage>,
     /// `finally`'s effect (its loans checked as `esc`'s), the region storage it writes and
     /// where it is; empty without a `finally`.
     pub(super) fin: Eff,
@@ -137,6 +145,55 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// The storage `puts` names in a handler's facts, as `site` instantiates it (R-Spawn clause
+    /// 13), as a call does its callee's: a region at what the handler's binder for it is fixed
+    /// to, the storage behind a type parameter at what the handles its type argument holds
+    /// reach. An allocator's own region is no storage of this code's. With `held`, only what
+    /// the instance reaches by itself, for each point that enters it: a region nothing fixed,
+    /// and storage behind type parameters its state reaches none of, a clause is handed by the
+    /// perform, which charges them where it stands.
+    fn site_puts<'a>(
+        &self,
+        puts: impl IntoIterator<Item = &'a Storage>,
+        site: &WithSite,
+        held: bool,
+    ) -> BTreeSet<Storage> {
+        let mut out = BTreeSet::new();
+        for s in puts {
+            match s {
+                Storage::Param(t) => {
+                    if !held || site.reaches_params {
+                        out.extend(self.param_storage(site.sub, t));
+                    }
+                }
+                Storage::Region(r) | Storage::Allocator(r) => {
+                    let own = r == SELF_REGION || held && site.unfixed.contains(r);
+                    if let Some(here) = site.regions.get(r).filter(|_| !own) {
+                        out.insert(s.map_region(|_| here.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether an instance of `h`, its type parameters fixed by `sub`, reaches storage behind
+    /// one by itself: a field's type names one whose type argument reaches some, or a part
+    /// through which a Δ_inst capability hands its clauses values does (`cap_positions`).
+    /// Which one is not asked: code at another parameter's bound may lead from one to the other.
+    pub(super) fn state_reaches_params(&self, h: &HandlerDecl, sub: &[(String, Ty)]) -> bool {
+        let mut parts: Vec<Ty> = Vec::new();
+        for c in &h.caps {
+            let args = self.cap_param_args(c, &[]);
+            self.cap_positions((&c.effect, &args), (&h.tparams).into(), false, &mut parts);
+        }
+        let mut named = Vec::new();
+        for t in h.fields.iter().map(|f| &f.ty).chain(&parts) {
+            tywalk::ty_params(t, &mut named);
+        }
+        (named.iter()).any(|t| !self.param_storage(sub, t).is_empty())
+    }
+
     /// Fact `f` of a handler's facts at `site`: a cause of Δ_inst capability `i` holds as a
     /// call's does (`supplied_cause`), a cause of the resume envelope or answer bound if the
     /// handled body or the `with`'s type has that property.
@@ -239,10 +296,6 @@ impl<'p> Checker<'p> {
         let migrates = !fin_moves.is_empty()
             || (h.clauses.iter().zip(&effs))
                 .any(|(cl, e)| moves_body(cl) && e.as_ref().is_some_and(Eff::migrates));
-        let rename = renamed(site.regions);
-        let region = |g: &Storage| g.map_region(&rename);
-        // Entering a Δ_inst capability writes what its clauses write (`CapInfo::puts`).
-        let inst_puts = site.inst.iter().flat_map(|c| c.puts.iter().cloned());
         Precheck {
             pinned: holds
                 .values()
@@ -256,9 +309,7 @@ impl<'p> Checker<'p> {
             sched: effs.iter().flatten().any(|e| e.sched),
             effs,
             fin_moves,
-            puts: (facts.puts.values().flatten().map(region))
-                .chain(inst_puts)
-                .collect(),
+            puts: self.site_puts(facts.puts.values().flatten(), site, true),
             op_puts: BTreeMap::new(),
             holds,
             pins,
@@ -287,6 +338,7 @@ impl<'p> Checker<'p> {
         let esc = checked(self, &facts.esc);
         let mut out = AtExit {
             esc,
+            puts: self.site_puts(facts.puts.values().flatten(), site, false),
             fin: Eff::default(),
             fin_puts: BTreeSet::new(),
             fin_span: Span::default(),
@@ -296,9 +348,7 @@ impl<'p> Checker<'p> {
         };
         if let Some((e, resumed, puts)) = &facts.fin {
             out.fin = checked(self, e);
-            out.fin_puts = (puts.iter())
-                .map(|g| g.map_region(renamed(site.regions)))
-                .collect();
+            out.fin_puts = self.site_puts(puts, site, false);
             out.fin_span = facts.fin_span;
             if let Some(r) = resumed {
                 out.admitted = Some(out.admitted.map_or(*r, |a| a.intersect(*r)));
@@ -311,18 +361,16 @@ impl<'p> Checker<'p> {
         let pairs: BTreeSet<(usize, usize)> = (std::iter::once(&facts.esc).chain(fin))
             .flat_map(|e| e.reenter_caps.iter().copied())
             .collect();
-        for (x, u) in pairs {
-            let (Some(gx), Some(gu)) = (site.inst.get(x), site.inst.get(u)) else {
-                continue;
-            };
-            if gx.uid == gu.uid || gx.reach.contains_key(&gu.uid) {
-                self.err(
-                    Rule::NoReentry,
-                    span,
-                    format!("a clause or `finally` of `{handler}` hands a closure that may enter the capability supplied for its parameter {} to an op of the one supplied for parameter {}; the capabilities supplied make that clause re-enter itself", x + 1, u + 1),
-                );
-            }
-        }
+        let pairs = self.meet_reentry(
+            Some(ctx),
+            pairs,
+            |i| site.inst.get(i),
+            |x, u| {
+                format!("a clause or `finally` of `{handler}` hands a closure that may enter the capability supplied for its parameter {} to an op of the one supplied for parameter {}; the capabilities supplied make that clause re-enter itself", x + 1, u + 1)
+            },
+            span,
+        );
+        out.esc.reenter_caps.union(pairs);
         // Or handing a suspending op code that takes edges to another of them (R-Envelope
         // clause 13).
         let fin = facts.fin.iter().map(|(e, ..)| e);

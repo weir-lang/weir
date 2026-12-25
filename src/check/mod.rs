@@ -93,6 +93,7 @@ use places::Leaving;
 mod points;
 mod probe;
 mod raw;
+mod reentry;
 mod reflect;
 mod shared;
 mod sigtext;
@@ -217,6 +218,7 @@ pub use memo::{Prior, Read, UnitName};
 pub use names::ItemSet;
 use names::{NameMap, NameSet};
 use places::STATE_WHOLE;
+use reentry::{Holder, Pairs, beside_closures};
 pub use sigtext::fn_header;
 pub use unused::caps_named;
 use vecset::{VecMap, VecSet};
@@ -1586,6 +1588,7 @@ impl<'p> Checker<'p> {
             stateless: false,
             inst_shared: true,
             writes_state: false,
+            writes_behind: false,
             pins_resume: false,
             migrates: false,
             op_migration: None,

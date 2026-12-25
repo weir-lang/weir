@@ -6790,6 +6790,29 @@ enum Dependent {
     Fails,
 }
 
+/// A module takes the address of a C function that another, read by its `.iface`, links: `fn_addr`
+/// names it by its symbol alone.
+#[test]
+fn fn_addr_reaches_an_extern_of_a_module_read_by_its_interface() {
+    let dir = Scratch::new("cli-fn-addr");
+    let takes = "use std::raw::{fn_addr};\nuse links::{c_pid};\n\n\
+                 pub fn at() -> Ptr<u8> in foreign {\n    fn_addr(c_pid)\n}\n";
+    for (file, text) in [
+        ("weir.pkg", "package lib\nunsafe links\n"),
+        (
+            "links.weir",
+            "pub extern \"C\" fn c_pid() -> i32 with {block} link \"getpid\";\n",
+        ),
+        ("takes.weir", takes),
+    ] {
+        std::fs::write(dir.join(file), text).expect("write");
+    }
+    let (code, _, err) = weir_in(dir.path(), &["interface", "--bless", "--lib", "takes.weir"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = weir_in(dir.path(), &["check", "--lib", "takes.weir"]);
+    assert_eq!(code, 0, "{err}");
+}
+
 /// A change to a package `lib` and a dependent `app` that uses it: what `weir interface --since`
 /// is judged against. Each version's files are `lib.weir` and any other module, with
 /// `weir.pkg` `package lib` unless the list holds one.
@@ -10638,12 +10661,12 @@ fn tuple_struct_ref_pattern_and_array_loop_messages() {
         (
             case("reject", "R-ref-pattern-refused"),
             &[
-                "main.weir:16:17: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a \
-                 range or a variant (`&x`, `&_`, `&0`, `&Some(x)`), and at the top of a pattern a \
-                 tuple or a struct (`let &(a, b) = r;`), not a tuple here:",
-                "main.weir:21:20: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a \
-                 range or a variant (`&x`, `&_`, `&0`, `&Some(x)`), and at the top of a pattern a \
-                 tuple or a struct (`let &(a, b) = r;`), not a struct here:",
+                "main.weir:15:15: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a \
+                 range, a variant, a tuple or a struct (`&x`, `&_`, `&0`, `&Some(x)`, `&(a, b)`), \
+                 not an array or slice:",
+                "main.weir:18:15: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a \
+                 range, a variant, a tuple or a struct (`&x`, `&_`, `&0`, `&Some(x)`, `&(a, b)`), \
+                 not a `Bool`:",
             ],
         ),
         (
@@ -13050,6 +13073,30 @@ fn trait_associated_items_cross_modules() {
     );
 }
 
+/// The committed fixture `tests/cli/named_row`: `dev` declares a `pub row` with an effect of its
+/// own, which `main` does not import. The published interface lists the row's atoms, and
+/// R-UnusedCap's fix spells the ones left as the file may write them.
+#[test]
+fn a_named_row_crosses_modules() {
+    let dir = Path::new(ROOT).join("tests/cli/named_row");
+    let (code, out, err) = weir_in(&dir, &["run", "main.weir"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "outcome: value 108\ntrace: \n"),
+        "{err}"
+    );
+    let (_, out, _) = weir_in(&dir, &["interface", "main.weir"]);
+    assert!(
+        !out.contains("Device") && out.contains("bound Bells: dev::Bells any"),
+        "{out}"
+    );
+    let (_, _, err) = weir_in(&dir, &["check", "--format", "short", "unused.weir"]);
+    assert!(
+        err.contains("help: write the rest of `Device`: `Alloc, dev::Bells {ring: tail}`"),
+        "{err}"
+    );
+}
+
 /// The committed fixture `tests/cli/inherent_const`: `units` and `main` each declare a struct
 /// `Meters` with a const `STEP`; `Meters::STEP` in each resolves the type its module sees
 /// (`inherent_const`), so `units::step()` reads 7, not `main`'s private 1.
@@ -14289,6 +14336,35 @@ fn test_exit_codes() {
         err.contains("outside the fragment: `#[test]` function"),
         "{err}"
     );
+}
+
+/// `weir kernel` leaves out a handler R-Spawn clause 25 may refuse, which `KW.check` does not
+/// transcribe: one given a capability, with a field naming a region beside a borrow field
+/// (decision 16503). Given none it stays inside, as `weir check` accepts it.
+#[test]
+fn kernel_leaves_out_a_handler_judged_as_a_call() {
+    let program = |caps: &str, given: &str, clause: &str| {
+        format!(
+            "struct Node: forget copy {{ v: Int }}\neffect Go {{ tail op go() -> Unit; }}\nhandler I for Go {{ tail go() {{ () }} }}\nhandler H{caps}(p: &Node, n: Ref[_] Node) for Go {{ tail go() {{ {clause}let n = self.n; n.v = 9 }} }}\nfn main[al: Alloc]() -> Int {{\n    let a = arena[al]();\n    let y = alloc_ref(a, Node {{ v: 1 }});\n    with i = I {{ i.go(); with g = H{given}(&*y, y) {{ g.go() }} }};\n    y.v\n}}\n"
+        )
+    };
+    let given = program("[i: Go]", "[i]", "i.go(); ");
+    let (code, _, err) = run("given.w", &given, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("8:26: error[R-Spawn]: `H` writes"), "{err}");
+    let (code, _, err) = run("given.w", &given, &["kernel"]);
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            2,
+            "outside the fragment: a handler naming a region beside a borrow field (R-Spawn clause 15) at given.w:4\n"
+        )
+    );
+    let alone = program("", "", "");
+    let (code, _, err) = run("alone.w", &alone, &["check"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = run("alone.w", &alone, &["kernel"]);
+    assert_eq!(code, 0, "{err}");
 }
 
 /// `weir kernel` refuses a program R-UnusedCap rejects, which the model does not state, at the
@@ -17095,6 +17171,32 @@ fn doc_writes_a_packages_reference() {
     assert_eq!(code, 2, "{stderr}");
     let (code, _, stderr) = run("bad.weir", "pub fn f( {\n", &["doc"]);
     assert_eq!(code, 1, "{stderr}");
+}
+
+/// Decision 16449: `weir doc` of a file whose package's `weir.pkg` does not read names its line and
+/// exits 2, as `weir check` does.
+#[test]
+fn doc_names_the_bad_line_of_a_manifest() {
+    let dir = Scratch::new("doc-bad-pkg");
+    std::fs::write(dir.join("weir.pkg"), "packge x\n").expect("write");
+    std::fs::write(dir.join("main.weir"), "pub fn f() -> Int { 1 }\n").expect("write");
+    let (code, out, stderr) = weir_in(dir.path(), &["doc", "main.weir"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(out.is_empty(), "{out}");
+    assert!(stderr.contains("weir.pkg:1: "), "{stderr}");
+}
+
+/// Decision 16449: `weir doc --std` shows the committed interface of a method of a type no module
+/// declares (`Option`, `char`), as of any other.
+#[test]
+fn doc_std_shows_the_interface_of_built_in_types_methods() {
+    let dir = Scratch::new("doc-std-built-in");
+    let (code, out, stderr) = weir_in(dir.path(), &["doc", "--std"]);
+    assert_eq!(code, 0, "{stderr}");
+    for m in ["option", "char"] {
+        let of = format!("Committed interface (`std/{m}.iface`): the signature alone.");
+        assert!(out.contains(&of), "std::{m}");
+    }
 }
 
 /// Decision 4214: a `use` of a package beside the user's own that no `dep` line names is

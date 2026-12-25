@@ -29,6 +29,7 @@ fn main() -> Int {
 | `VecDeque<T>` | `std::deque::Deque<T>` (`use std::deque::{Deque};`) |
 | `s.to_vec()`, `Vec::from(s)` | `Buf::from_slice(&v[..])` for `copy` elements, a byte view's among them |
 | `type Id = u64;` | no type aliases: write the type, or a newtype `struct Id(pub u64): copy;`, which costs nothing natively; `type` at an item is a parse error |
+| `trait IoLog = Io + Log;` | for a function's effects, a named row: `row IoLog = Io, Log;`, then `fn f() with IoLog` |
 | `#[derive(Clone, Copy)] struct Meters(pub f64);` | `struct Meters(pub f64): copy;`: `copy` is `Clone` too; a tuple struct's kinds follow its fields; built `Meters(1.5)`, read `m.0`, matched `Meters(x)`, and `Meters` alone is a function value, as in Rust |
 | `rng.u64()`, `fn f64(…)` | `rng.next_u64()`, `next_f64()`: a built-in type's name cannot name a function (`S-Name`) |
 | `struct Marker;` | `struct Marker {}`: a struct with no fields keeps its braces |

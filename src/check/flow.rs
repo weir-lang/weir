@@ -435,7 +435,7 @@ pub(super) struct Flow {
     pub(super) uninit: BTreeMap<usize, BTreeSet<String>>,
     /// The loans taken below a cursor a loop re-pointed and not written since, by where below
     /// (`Checker::below_cursor`): kept by a join only where both paths say the same.
-    pub(super) below: BTreeMap<usize, super::loanstate::Below>,
+    pub(super) below: BTreeMap<usize, (usize, Vec<Step>)>,
 }
 
 /// Which abort an unwinding path is: its target, the point it leaves through, and whether it
@@ -718,6 +718,7 @@ impl HeadState {
                     path,
                     via,
                     may,
+                    below,
                     what,
                     span,
                     lent,
@@ -741,6 +742,7 @@ impl HeadState {
                             (way, s)
                         })
                         .collect(),
+                    below: below.iter().filter(|b| b.of < n0).copied().collect(),
                     what: what.clone(),
                     span: *span,
                     lent: *lent,
@@ -1155,10 +1157,11 @@ impl Flow {
     /// Whether loan `l` was taken below the cursor `lp` is written below, and not written since,
     /// on a path apart from its.
     pub(super) fn apart_below(&self, l: usize, lp: &super::loanstate::LoanPlace) -> bool {
-        let (Some((x, steps)), Some((y, at))) = (self.below.get(&l), &lp.below) else {
+        let Some((x, steps)) = self.below.get(&l) else {
             return false;
         };
-        x == y && !super::loanstate::paths_meet(steps, at)
+        (lp.below.iter().filter(|b| b.of == *x))
+            .any(|b| !super::loanstate::paths_meet(steps, &lp.path[b.depth..]))
     }
     /// Every holder of node `from` holds `to` instead (a new generation of `from`'s storage),
     /// except the holders in `keep`.
@@ -1702,6 +1705,10 @@ pub(super) struct Ctx {
     /// (`Checker::hold_task` in its captured scope), in its own nodes; the enclosing code holds
     /// them from the literal on (R-Held clause 6).
     pub(super) held_out: Option<Vec<Task>>,
+    /// The referents of closure literals' own parameters, here or in the code around this one,
+    /// each with the level its literal binds its own capability parameters at: what the caller
+    /// hands one may be made over any capability bound up to there (`Ctx::judges`).
+    pub(super) handed: BTreeMap<usize, Level>,
     /// Regions whose storage this code unit writes (through a `Ref`/`Gen`, a pool or arena
     /// built-in, a callee, or a closure it builds): a `fn` body's summary exports them.
     pub(super) region_writes: BTreeSet<Storage>,
@@ -1959,6 +1966,14 @@ impl NodeFacts {
                         base: set(&loan.base),
                         behind: set(&loan.behind),
                         via: set(&loan.via),
+                        below: (loan.below.iter())
+                            .filter_map(|b| {
+                                Some(super::loanstate::Below {
+                                    of: get(&b.of)?,
+                                    ..*b
+                                })
+                            })
+                            .collect(),
                         // One whose loan the body does not reach is told by this one's node.
                         may: (loan.may.iter())
                             .filter_map(|((g, by), s)| {
@@ -2186,6 +2201,7 @@ impl Ctx {
             pool_glue: _,
             cap_writes: _,
             held_out: _,
+            handed: _,
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
@@ -2727,6 +2743,7 @@ impl Ctx {
             pool_glue: _,
             cap_writes: _,
             held_out: _,
+            handed: _,
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
@@ -2996,9 +3013,6 @@ impl GlueUse {
         self.migrates.extend(supplied(&sum.migrates, &got));
         self.sched.extend(supplied(&sum.sched, &got));
         sum.hold_loans_at(&got, &mut self.held);
-        let pairs = (sum.cap_reenters.iter())
-            .filter_map(|&(x, u)| Some((got.get(x)?.uid, got.get(u)?.uid)));
-        self.reenter_caps.extend(pairs);
         self.loans
             .push((sum.loans.clone(), got.clone(), s.name.clone()));
         self.used.extend(got);
@@ -3008,7 +3022,7 @@ impl GlueUse {
     /// it was given (`glue_instance`), which this destruction meets as its own glue's.
     pub(super) fn absorb(&mut self, nested: GlueUse) {
         self.loans.extend(nested.loans);
-        self.reenter_caps.extend(nested.reenter_caps);
+        self.reenter_caps.union(nested.reenter_caps);
         self.kept.union(nested.kept);
     }
 }
@@ -3018,7 +3032,7 @@ impl GlueUse {
 /// (R-Loan), empty if it may not (R-Bound), the receiver loans it may hold at one (`held`), and
 /// per glue the loans it holds on its capability parameters with what was supplied for them
 /// (R-Loan). `own`: per glue, what it does by itself (`Acts::own`). `reenter_caps`: its
-/// R-NoReentry pairs (`InstSummary::cap_reenters`) over the uids supplied, which the
+/// R-NoReentry pairs (`InstSummary::cap_reenters`) over what was supplied, which the
 /// destruction judged (`supply_glue`) and the code around it exports as a call's. `kept`: the
 /// R-Envelope records it could not judge, which that code exports too.
 #[derive(Default)]
@@ -3029,7 +3043,7 @@ pub(super) struct GlueUse {
     pub(super) held: Eff,
     pub(super) loans: Vec<(Loans, Vec<CapInfo>, String)>,
     pub(super) own: Vec<(String, Acts)>,
-    pub(super) reenter_caps: Vec<(usize, usize)>,
+    pub(super) reenter_caps: Pairs,
     pub(super) kept: VecSet<Kept>,
 }
 
@@ -3053,6 +3067,9 @@ pub(super) enum Writes {
     /// Writes of places, which end and meet loans (R-Loan): no loan lends an owner's allocator
     /// state (R-Owner clause 12), so a write of it is none.
     Places,
+    /// `Places`, but the region storage a closure writes through the handles it captured,
+    /// which no loan lends either (R-Loan clause 24): what a closure's run ends loans of.
+    Lent,
 }
 
 /// The region writes of a code local (`Ctx::held_puts`).
@@ -3486,6 +3503,8 @@ pub(super) struct ClosureSig {
     pub(super) eff: Eff,
     /// Captured locals the body names.
     pub(super) captured: Vec<(String, Ty)>,
+    /// The fields of `self` the body names (`self_fields_named`).
+    pub(super) self_fields: BTreeSet<String>,
     /// Captured capabilities the body uses, by name, with the fact that the token is not
     /// portable (R-Bound).
     pub(super) cap_sigs: Vec<(String, Rc<CapSig>, Fact)>,
@@ -3517,6 +3536,9 @@ pub(super) struct ClosureSig {
     pub(super) holds_params: BTreeMap<usize, Fact>,
     /// Uids of the closure's own capability parameters (`fn[a: Alloc[r]] |…|`).
     pub(super) cap_param_uids: Vec<usize>,
+    /// The capabilities whose state it holds a loan of, exclusive or not, where the backing of
+    /// an owner a parameter brings runs (`Marks::backed_loans`), which only its holder sees.
+    pub(super) param_backs: VecSet<(usize, bool)>,
     /// Whether a borrow leaves its body other than where it runs: it stores one outside it,
     /// or its result borrows the code it is written in. A call by name runs the body there;
     /// handed on, it would leave unseen (W-ClosureBorrow clause 6).
@@ -3633,6 +3655,7 @@ impl ClosureSig {
         let ClosureSig {
             eff,
             captured,
+            self_fields,
             cap_sigs,
             cap_tokens,
             opaque,
@@ -3644,6 +3667,7 @@ impl ClosureSig {
             captured_puts,
             holds_params,
             cap_param_uids,
+            param_backs,
             borrows_out,
             keeps_shapes,
             ended,
@@ -3656,6 +3680,7 @@ impl ClosureSig {
         ClosureSig {
             eff: eff.clone(),
             captured: captured.clone(),
+            self_fields: self_fields.clone(),
             cap_sigs: cap_sigs.clone(),
             cap_tokens: cap_tokens.clone(),
             opaque: opaque.clone(),
@@ -3672,6 +3697,7 @@ impl ClosureSig {
             captured_puts: captured_puts.clone(),
             holds_params: holds_params.clone(),
             cap_param_uids: cap_param_uids.clone(),
+            param_backs: param_backs.clone(),
             borrows_out: *borrows_out,
             keeps_shapes: *keeps_shapes,
             ended: ended.clone(),
@@ -3693,8 +3719,8 @@ impl ClosureSig {
     pub(super) fn param_loans(&self) -> (Loans, Vec<usize>) {
         let n = self.cap_param_uids.len();
         let l = &self.eff.loans;
-        let named =
-            (l.caps.iter().flat_map(|&(a, b, _)| [a, b])).chain(l.calls.iter().map(|(a, _, _)| *a));
+        let named = (l.caps.iter().chain(&l.over).flat_map(|&(a, b, _)| [a, b]))
+            .chain(l.calls.iter().map(|(a, _, _)| *a));
         let mut uids = self.cap_param_uids.clone();
         for u in named.collect::<BTreeSet<_>>() {
             if !uids.contains(&u) {
@@ -3703,6 +3729,7 @@ impl ClosureSig {
         }
         let mut out = export_loans(l, &uids, |_| false);
         out.caps.retain(|&(a, b, _)| a < n || b < n);
+        out.over.retain(|&(a, b, _)| a < n || b < n);
         out.calls.retain(|(a, _, _)| *a < n);
         (out, uids)
     }
@@ -3710,13 +3737,16 @@ impl ClosureSig {
 
 /// Storage of the code a closure is written in that its body writes (R-Spawn): a local, the
 /// allocator state of the owner a local is or borrows (an allocation through it, R-Owner clause
-/// 13), which is no place of the local's, or the state of the handler it is written in, which
-/// no scope names.
+/// 13), which is no place of the local's, the region storage the handles a local holds reach
+/// (a payload, a cell), which is none either, the state of the handler it is written in, which
+/// no scope names, or the storage behind a type parameter that state reaches (`BehindSelf`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CapWrite {
     Local(usize),
     Allocator(usize),
+    Region(usize),
     SelfState,
+    BehindSelf,
 }
 
 impl CapWrite {
@@ -3725,15 +3755,16 @@ impl CapWrite {
         match self {
             CapWrite::Local(x) => f(x).map(CapWrite::Local),
             CapWrite::Allocator(x) => f(x).map(CapWrite::Allocator),
-            CapWrite::SelfState => Some(CapWrite::SelfState),
+            CapWrite::Region(x) => f(x).map(CapWrite::Region),
+            CapWrite::SelfState | CapWrite::BehindSelf => Some(self),
         }
     }
 
-    /// The local it writes, or whose owner's allocator state it writes.
+    /// The local it writes, or whose owner's allocator state or handles' storage it writes.
     pub(super) fn local(self) -> Option<usize> {
         match self {
-            CapWrite::Local(x) | CapWrite::Allocator(x) => Some(x),
-            CapWrite::SelfState => None,
+            CapWrite::Local(x) | CapWrite::Allocator(x) | CapWrite::Region(x) => Some(x),
+            CapWrite::SelfState | CapWrite::BehindSelf => None,
         }
     }
 }
@@ -3772,15 +3803,17 @@ impl LocalInfo {
 }
 
 impl ClosureSig {
-    /// The storage closure `c`'s body writes directly: the captured locals it assigns, the
-    /// captured storage holding the handles it writes through (`region_write`), a captured
-    /// parameter's stand-ins among it (`LocalInfo::captured_storage`), and the stand-ins it
-    /// writes through a received `&mut`, whatever copy of it (`end_loans`).
+    /// The storage closure `c`'s body writes directly: the captured locals it assigns, and the
+    /// stand-ins it writes through a received `&mut`, whatever copy of it (`end_loans`). Not
+    /// what holds the handles it writes through, whose storage no loan lends (R-Loan clause 24).
     pub(super) fn assigned(&self) -> BTreeSet<usize> {
         (self.writes.iter())
             .filter_map(|w| match *w {
                 CapWrite::Local(x) => Some(x),
-                CapWrite::Allocator(_) | CapWrite::SelfState => None,
+                CapWrite::Allocator(_)
+                | CapWrite::Region(_)
+                | CapWrite::SelfState
+                | CapWrite::BehindSelf => None,
             })
             .collect()
     }

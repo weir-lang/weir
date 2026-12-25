@@ -1198,17 +1198,25 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self_lid: LocalId,
         frame: LayoutId,
         decl: &HandlerDecl,
-        caps: &[CapId],
-        shielded: &[usize],
+        inst: &Inst,
     ) -> Res<()> {
-        for (slot, r) in cap_param_regions(&decl.caps, caps) {
+        for (slot, r) in cap_param_regions(&decl.caps, &inst.caps) {
             self.reg_subst.entry(slot).or_insert(r);
         }
-        for (i, (cp, cid)) in decl.caps.iter().zip(caps).enumerate() {
+        for (i, (cp, cid)) in decl.caps.iter().zip(&inst.caps).enumerate() {
             let fplace = self.frame_field_place(self_lid, frame, HField::Cap(&cp.name))?;
             let tmp = self.temp_local(MirTy::Ptr, Rvalue::Use(Operand::Place(fplace)));
             let at = Operand::local(tmp, MirTy::Ptr);
-            self.bind_cap(&cp.name, cid.clone(), at, shielded.contains(&i));
+            self.bind_cap(&cp.name, cid.clone(), at, inst.shielded.contains(&i));
+        }
+        if !inst.pools.is_empty() {
+            let named = self.cx.state_pools(decl);
+            for &i in &inst.pools {
+                let fplace = self.frame_field_place(self_lid, frame, HField::Pool(i))?;
+                let at = self.temp_local(MirTy::Ptr, Rvalue::Use(Operand::Place(fplace)));
+                let r = self.region_of(&named[i]);
+                (self.pool_places.entry(r)).or_insert(Place::deref(at, MirTy::Pool));
+            }
         }
         // A region owner field of the state owns the instance's `_` (R-Home clause 15).
         let region = self.region_of(crate::syntax::AMBIENT);

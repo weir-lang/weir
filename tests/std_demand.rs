@@ -7,14 +7,16 @@
 //! whole program's check instantiates, so an under-approximation fails here. Its std bodies
 //! beyond those units, the reach's over-approximation, are counted and printed.
 //!
-//! One case per load, `<path> (headers)` or `<path> (bodies)`, run one per worker.
+//! One case per load, `<path> (headers)` or `<path> (bodies)`, run one per worker. Under
+//! `WEIR_STD_DEMAND_SINCE=<rev>`, as `just land` sets it to the commit it lands on, only the loads
+//! naming a std module changed since (`moved`).
 
 mod common;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use weir::Analysis;
@@ -41,6 +43,29 @@ fn programs(dir: &Path, out: &mut Vec<PathBuf>) {
             false => {}
         }
     }
+}
+
+/// The std modules whose text differs from `rev`'s, as a program names them (`std::a::b`).
+fn moved(rev: &str) -> Vec<String> {
+    let out = Command::new("git")
+        .args(["diff", "--name-only", rev, "--", "std/*.weir"])
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git diff {rev}: {out:?}");
+    let files = String::from_utf8(out.stdout).expect("UTF-8 from git");
+    (files.lines())
+        .map(|f| f.trim_end_matches(".weir").replace('/', "::"))
+        .collect()
+}
+
+/// Whether the program at `path` names one of `modules`, or a module below it.
+fn names(path: &Path, modules: &[String]) -> bool {
+    let text = std::fs::read_to_string(path).expect("a program");
+    modules.iter().any(|m| {
+        (text.match_indices(m.as_str())).any(|(i, _)| {
+            !text[i + m.len()..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
+        })
+    })
 }
 
 /// `Err` naming `what` when the whole program's `w` and the one on demand's `d` differ.
@@ -172,6 +197,14 @@ fn main() -> ExitCode {
         programs(Path::new(dir), &mut paths);
     }
     paths.sort();
+    if let Ok(rev) = std::env::var("WEIR_STD_DEMAND_SINCE") {
+        let modules = moved(&rev);
+        paths.retain(|p| names(p, &modules));
+        println!("std_demand: {} programs name {modules:?}", paths.len());
+        if paths.is_empty() {
+            return ExitCode::SUCCESS;
+        }
+    }
     let loads: Vec<Load> = (paths.into_iter())
         .flat_map(|path| {
             [true, false].map(|headers| Load {

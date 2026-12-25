@@ -3,8 +3,8 @@
 //! checked against (`stdlib`'s tests, over the embedded `FILES`).
 
 /// The keywords opening an item `module_of` answers for.
-const KINDS: [&str; 8] = [
-    "struct", "enum", "fn", "effect", "trait", "handler", "const", "limit",
+const KINDS: [&str; 9] = [
+    "struct", "enum", "fn", "effect", "trait", "handler", "const", "limit", "row",
 ];
 
 /// Which items an index holds.

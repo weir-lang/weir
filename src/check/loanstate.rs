@@ -24,6 +24,8 @@ pub(super) struct Loan {
     /// Where it lends instead if a pointer it was taken through holds an `&mut` it may
     /// (`repoint`): `p.v` of `&mut p.v`, wherever `p` points.
     pub(super) may: BTreeMap<Way, Spot>,
+    /// The borrows its place lies below that lend one no path names (`under`).
+    pub(super) below: Vec<Below>,
     /// The borrow as written, for diagnostics.
     pub(super) what: String,
     pub(super) span: Span,
@@ -65,8 +67,16 @@ impl Receiver {
     }
 }
 
-/// A local holding an `&mut` a loop re-pointed, and a path below where it points.
-pub(super) type Below = (usize, Vec<Step>);
+/// A place below what one borrow lends, wherever that is (`w.a` of `w = pick(&mut all)`): the
+/// loan the borrow holds, or the local cursor a loop re-pointed (`Checker::below_cursor`, of a
+/// `LoanPlace` alone, `Flow::below` saying which loans were taken below it), and how much of the
+/// place's path is that borrow's. Two places below one lie where their steps past it say
+/// (`Ctx::apart_below`, `Flow::apart_below`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Below {
+    pub(super) of: usize,
+    pub(super) depth: usize,
+}
 
 /// A place as loans see it: the storage it lies in, its field path there, and the loans it is
 /// reached through.
@@ -83,9 +93,11 @@ pub(super) struct LoanPlace {
     /// Where the borrow it was reached through may lend instead (`Loan::may`), each without the
     /// steps past `depth` (`spots`).
     pub(super) may: BTreeMap<Way, Spot>,
-    /// The local cursor the place is written below, and the steps from where that points
-    /// (`Checker::below_cursor`).
-    pub(super) below: Option<Below>,
+    /// As `Loan::below`, and the local cursor the place is written below.
+    pub(super) below: Vec<Below>,
+    /// Where the borrow it was reached through may lend one of several places, the loans it
+    /// holds that lend them: a use may go by any one of these alone.
+    pub(super) lent_by: Vec<usize>,
 }
 
 /// How a borrow may come to lend another place than its own (`Loan::may`): the node of the
@@ -149,6 +161,7 @@ impl LoanPlace {
     pub(super) fn loan(self, excl: bool, what: String, span: Span, lent: Option<Span>) -> Loan {
         Loan {
             may: self.spots().collect(),
+            below: self.below,
             excl,
             base: self.base,
             behind: self.behind,
@@ -329,6 +342,22 @@ pub(super) enum LoanAt {
 }
 
 impl Loan {
+    /// The borrows a place below that of this loan, `l`, lies below: `l`'s holder among them
+    /// where the loan lends a place no path names, and no pointer on the way may hold another.
+    pub(super) fn under(&self, l: usize) -> Vec<Below> {
+        let mut out = self.below.clone();
+        if self.path.last() == Some(&Step::Any) && self.may.is_empty() {
+            let depth = self.path.len();
+            out.push(Below { of: l, depth });
+        }
+        out
+    }
+
+    /// Taken again below `below`, as a loop's next pass takes it: below what both say.
+    pub(super) fn also_below(&mut self, below: &[Below]) {
+        self.below.retain(|b| below.contains(b));
+    }
+
     /// What a report notes of a later use of the loan, its other borrow.
     pub(super) fn used_later(&self) -> String {
         let kind = if self.excl { "mutable" } else { "shared" };

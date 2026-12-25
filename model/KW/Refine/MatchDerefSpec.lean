@@ -20,7 +20,7 @@ unowned and with no origins, and its shared loan of the place `id` lends (`borro
 force. -/
 def loanStD (s : St) (x : String) (id l : Nat) : St :=
   let lp := Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }
-  pushLoan s ⟨false, lp.base, lp.path, lp.through, lp.behind⟩ l
+  pushLoan s ⟨false, lp.base, lp.path, lp.through, lp.behind, lp.below⟩ l
 
 /-- One step of `shapeOf … false` at storage node `i` (`shapeSt`, accumulating). -/
 def shapeStep (s : St) (out : List Nat) (i : Nat) : List Nat × St :=
@@ -74,7 +74,8 @@ theorem qs_takeLoan_derefVar {p : Program} {x : String} {id l : Nat} {u : CTy} {
   have hk := (pushLoan_winv ⟨false, (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).base,
     (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).path,
     (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).through,
-    (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).behind⟩ l hw).loanK
+    (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).behind,
+    (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).below⟩ l hw).loanK
   unfold Check.takeLoan
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_prog; intro _ _

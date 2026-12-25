@@ -4,7 +4,7 @@
 //! read them.
 
 use super::*;
-use loanstate::{LoanPlace, Repoint, Spot, Way, join_spot};
+use loanstate::{Below, Loan, LoanPlace, Repoint, Spot, Way, join_spot, known};
 
 /// What the origins `frontier` reads are (`Checker::frontier`).
 #[derive(Clone, Copy, PartialEq)]
@@ -146,6 +146,29 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Whether an `&mut` `t` may point at the place `loan` lends, by the type of that place:
+    /// where no type is known, it may.
+    fn lies_in(&self, ctx: &Ctx, loan: &Loan, t: Option<&Ty>) -> bool {
+        let mut places = loan.base.difference(&loan.behind).peekable();
+        places.peek().is_none()
+            || places.any(|&x| match (t, ctx.stood_ty(x)) {
+                (Some(t), Some(s)) => self.may_write_at(t, s, &loan.path),
+                _ => true,
+            })
+    }
+
+    /// The loans a pointer of type `t`, an `&mut`, that holds `loan` may be lent by where `loan`
+    /// lends one of several places (`LoanPlace::lent_by`): those `loan` was taken through whose
+    /// place it may point at.
+    pub(super) fn lending(&self, ctx: &Ctx, loan: &Loan, t: Option<&Ty>) -> Vec<usize> {
+        if t.is_none() || known(&loan.path).len() == loan.path.len() {
+            return Vec::new();
+        }
+        (loan.via.iter().copied())
+            .filter(|l| (ctx.nodes.loans.get(l)).is_some_and(|l| l.excl && self.lies_in(ctx, l, t)))
+            .collect()
+    }
+
     /// The place a borrow value holding `origins` lends: the place of its own loan (not one
     /// taken through it, nor one held in what it points to), else the storage it points to
     /// directly: whole when it holds no loan of its own, at a path no loan knows when it holds
@@ -191,6 +214,7 @@ impl<'p> Checker<'p> {
             false => origins,
         };
         let own = ctx.loans_held_in(flow, origins, from);
+        let itself = own.clone();
         // A write lands past what the place was read out of, where a capture may have been given
         // that: `may_lie_in` read what it holds.
         through.retain(|l| !ctx.may_hold_only(l));
@@ -210,9 +234,7 @@ impl<'p> Checker<'p> {
         through.extend(ctx.gone_past(&own).into_iter().filter(excl));
         let fits = |s: &Spot| {
             (s.base.iter()).any(|&b| match (point, ctx.stood_ty(b)) {
-                (Some(t), Some(ty)) => {
-                    (self.ty_at_path(ty, &s.path)).is_none_or(|ty| self.idx.may_write_into(t, &ty))
-                }
+                (Some(t), Some(ty)) => self.may_write_at(t, ty, &s.path),
                 _ => true,
             })
         };
@@ -254,16 +276,7 @@ impl<'p> Checker<'p> {
         // lend (W-Type clause 15; decision 7351). One held below is the value's own as well where
         // its type may point there: a callee may have stored either in either (`t` handed beside
         // `&mut h`), so the write lands in both, and goes through both.
-        let lies_in = |l: &usize, t: Option<&Ty>| {
-            let loan = &ctx.nodes.loans[l];
-            let mut places = loan.base.difference(&loan.behind).peekable();
-            places.peek().is_none()
-                || places.any(|&x| match (t, ctx.stood_ty(x)) {
-                    (Some(t), Some(s)) => (self.ty_at_path(s, &loan.path))
-                        .is_none_or(|s| self.idx.may_write_into(t, &s)),
-                    _ => true,
-                })
-        };
+        let lies_in = |l: &usize, t: Option<&Ty>| self.lies_in(ctx, &ctx.nodes.loans[l], t);
         let held = match from.is_empty() {
             true => Taken::Fresh,
             false => Taken::Stored,
@@ -314,14 +327,40 @@ impl<'p> Checker<'p> {
             && (storage.iter()).all(|x| ctx.nodes.loans[&l].base.contains(x) || passed(x, l))
         {
             let loan = &ctx.nodes.loans[&l];
+            let mut path = loan.path.clone();
+            let mut below = loan.under(l);
+            // A value holding a loan of what holds `l`, not `l` itself (`q = get(&mut r)`, `l`
+            // the loan `r` holds), points some unknown steps below `l`'s place.
+            let past = ctx.gone_past(&[l]);
+            let holds_l = |m: &&usize| {
+                let m = &ctx.nodes.loans[*m];
+                (m.base.difference(&m.behind)).any(|&x| flow.reach(flow.origins(x)).contains(&l))
+            };
+            if (itself.iter().filter(|m| **m != l && !past.contains(m))).any(|m| holds_l(&m)) {
+                if path.last() != Some(&Step::Any) {
+                    path.push(Step::Any);
+                }
+                let mut top = ctx.top_loans(&itself);
+                below = match (top.next(), top.next()) {
+                    (Some(of), None) => vec![Below {
+                        of,
+                        depth: path.len(),
+                    }],
+                    _ => Vec::new(),
+                };
+            }
+            if !may.is_empty() {
+                below.clear();
+            }
             return LoanPlace {
                 base: loan.base.clone(),
                 behind: loan.behind.clone(),
-                depth: Some(loan.path.len()),
-                path: loan.path.clone(),
+                depth: Some(path.len()),
+                path,
+                below,
                 through,
                 may,
-                below: None,
+                lent_by: self.lending(ctx, loan, point),
             };
         }
         let is_loan = |x: usize| ctx.loan_marker(x);
@@ -351,29 +390,29 @@ impl<'p> Checker<'p> {
             path,
             through,
             may,
-            below: None,
+            below: Vec::new(),
+            lent_by: own,
         }
     }
 
-    /// Where `place` is written below one local cursor, an `&mut` a loop re-pointed (it holds a
-    /// loan an earlier iteration took, `LoanAt::Last`): the cursor, and the fields and boxes from
-    /// where it points. Its loans lend several places at no path, but while it is not written, two
-    /// places below it are apart where their paths are (R-Loan clause 28; `Flow::below`).
+    /// Where `place`, `lp`, is written below one local cursor, an `&mut` a loop re-pointed (it
+    /// holds a loan an earlier iteration took, `LoanAt::Last`): the cursor, `lp`'s steps past
+    /// where it points being fields and boxes. Its loans lend several places at no path, but
+    /// while it is not written, two places below it are apart where their steps are (R-Loan
+    /// clause 30; `Flow::below`).
     pub(super) fn below_cursor(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         place: &Expr,
-    ) -> Option<super::loanstate::Below> {
-        let mut steps = Vec::new();
+        lp: &LoanPlace,
+    ) -> Option<Below> {
+        let depth = lp.depth.filter(|&n| n <= lp.path.len())?;
         let mut p = place;
         loop {
             let (ExprKind::Field(b, _) | ExprKind::Deref(b, _)) = &p.kind else {
                 return None;
             };
-            if let ExprKind::Field(_, f) = &p.kind {
-                steps.push(Step::Field(f.as_str().into()));
-            }
             p = b;
             match &*self.pure_place(ctx, b)?.ty {
                 Ty::Borrow(Mutability::Mut, to, _) if !matches!(**to, Ty::Borrow(..)) => break,
@@ -382,12 +421,11 @@ impl<'p> Checker<'p> {
                 _ => return None,
             }
         }
-        steps.reverse();
         let x = ctx.var_local(p).filter(|&x| !ctx.locals[x].captured)?;
         let held = flow.origins(x);
         (ctx.nodes.loan_sites.iter())
             .any(|(at, l)| matches!(at, super::loanstate::LoanAt::Last(_)) && held.contains(l))
-            .then_some((x, steps))
+            .then_some(Below { of: x, depth })
     }
 
     /// What a value holding `origins` may point at directly, its frontier, kept apart from what
@@ -512,7 +550,17 @@ impl<'p> Checker<'p> {
     ) -> LoanPlace {
         // A field of `self` no local holds points into `*self` (below), never wherever `self`'s
         // storage reaches: one not declared `mut` is never re-pointed.
-        let from = ctx.may_lie_in(&held);
+        let place = self.pure_place(ctx, b);
+        let ty = place.as_ref().map_or(&Ty::Error, |p| &*p.ty);
+        // Of several storages a place may lie in, the borrow is read out of one that holds a
+        // borrow of its type: `r.h` of `r = id(&mut g)` out of `g`, not out of the struct behind.
+        let mut from = ctx.may_lie_in(&held);
+        if from.len() > 1 {
+            let stores = |x: &usize| ctx.stood_ty(*x).is_none_or(|s| self.idx.may_store(s, ty));
+            if from.iter().any(stores) {
+                from.retain(stores);
+            }
+        }
         let origins = match walk::self_field(b).is_some() {
             true => BTreeSet::new(),
             false => ctx.held_directly(flow, &from),
@@ -521,8 +569,6 @@ impl<'p> Checker<'p> {
         let LoanPlace { base, through, .. } = held;
         // An `&mut` read out of the place (`u = *e`) is judged by its type (`target_of`); a shared
         // borrow keeps every own loan, as a handle's storage past it lends none (W-Type clause 15).
-        let place = self.pure_place(ctx, b);
-        let ty = place.as_ref().map_or(&Ty::Error, |p| &*p.ty);
         let mut lp = self.target_of(ctx, flow, (&origins, ty, &from), through);
         ctx.state_target(&base, frozen, &mut lp);
         lp
@@ -736,6 +782,7 @@ impl<'p> Checker<'p> {
                 let written = |x: usize| {
                     c.writes.contains(&CapWrite::Local(x))
                         || (which == Writes::All && c.writes.contains(&CapWrite::Allocator(x)))
+                        || (which != Writes::Lent && c.writes.contains(&CapWrite::Region(x)))
                 };
                 // Through an `&mut` it only reads through, it writes nothing.
                 let through: BTreeSet<usize> = match c.read_only.is_disjoint(origins) {

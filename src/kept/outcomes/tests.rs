@@ -57,7 +57,7 @@ static REACHED: LazyLock<Host> = LazyLock::new(Host::default);
 fn keys(src: &str, limits: Limits, tests: &[&str]) -> Vec<Option<String>> {
     let an = Analysis::load("t.weir", src, &NoFiles, OPTS);
     let idx = an.accepted().expect("accepted");
-    let memo = Memo::new_in(&idx, limits, None, b"bin", PathBuf::new(), 0).expect("a memo");
+    let memo = Memo::new_in(&idx, limits, None, b"bin", PathBuf::new()).expect("a memo");
     (tests.iter())
         .map(|t| memo.key(t, &CoinPath::default()).map(|k| k.0))
         .collect()
@@ -131,8 +131,7 @@ fn limits_choices_and_the_host_a_test_reads_are_in_its_key() {
     );
     let an = Analysis::load("t.weir", BASE, &NoFiles, OPTS);
     let idx = an.accepted().expect("accepted");
-    let memo =
-        Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", PathBuf::new(), 0).expect("a memo");
+    let memo = Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", PathBuf::new()).expect("a memo");
     let path = CoinPath::of_coins(vec![true]);
     assert_ne!(
         memo.key("tb", &path).map(|k| k.0),
@@ -141,7 +140,7 @@ fn limits_choices_and_the_host_a_test_reads_are_in_its_key() {
     );
     let reached = at(&REACHED);
     assert!(
-        Memo::new_in(&idx, reached, None, b"bin", PathBuf::new(), 0).is_none(),
+        Memo::new_in(&idx, reached, None, b"bin", PathBuf::new()).is_none(),
         "a host reached itself, as `weir run` reaches it, keeps nothing"
     );
 }
@@ -171,7 +170,7 @@ fn a_load_s_summary_reads_back_under_that_load_alone() {
     let dir = tmp.path().to_path_buf();
     let memo = |load: u8| {
         let load = Some(format!("{load:064x}"));
-        Memo::new_in(&idx, Limits::DEFAULT, load, b"bin", dir.clone(), 0).expect("memo")
+        Memo::new_in(&idx, Limits::DEFAULT, load, b"bin", dir.clone()).expect("memo")
     };
     let first = memo(1);
     assert!(first.summary.borrow().is_empty());
@@ -229,7 +228,7 @@ fn a_kept_run_reads_back_from_its_directory() {
     let an = Analysis::load("t.weir", BASE, &NoFiles, OPTS);
     let idx = an.accepted().expect("accepted");
     let dir = tmp.path().to_path_buf();
-    let memo = Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", dir, 0).expect("memo");
+    let memo = Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", dir).expect("memo");
     let key = memo.key("ta", &CoinPath::default()).expect("kept");
     assert_eq!(memo.kept(&key), None);
     memo.keep(&key, End::Failed, "no load: not kept");

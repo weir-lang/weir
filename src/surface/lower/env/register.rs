@@ -18,6 +18,7 @@ enum DeclKind {
     Handler,
     Trait,
     Limit,
+    Row,
     Const,
 }
 
@@ -32,6 +33,7 @@ impl DeclKind {
             DeclKind::Handler => "handler",
             DeclKind::Trait => "trait",
             DeclKind::Limit => "limit",
+            DeclKind::Row => "named row",
             DeclKind::Const => "const",
         }
     }
@@ -152,9 +154,13 @@ impl Env {
         match &item.kind {
             ast::ItemKind::Effect(e) => {
                 self.declare_item_name(file, public, &e.name, DeclKind::Effect);
+                self.scope.declare_ops(file, e);
             }
             ast::ItemKind::Limit(a) => {
                 self.declare_item_name(file, public, &a.name, DeclKind::Limit);
+            }
+            ast::ItemKind::Row(r) => {
+                self.declare_item_name(file, public, &r.name, DeclKind::Row);
             }
             ast::ItemKind::Struct(s) => {
                 let core_name = self.declare_item_name(file, public, &s.name, DeclKind::Struct);
@@ -460,8 +466,14 @@ impl Env {
                     let module = self.scope.module_display(target_file);
                     format!("a `use` of a module itself is its path alone: write `use {module};`")
                 } else {
-                    let stem = (self.scope.module(target_file)).map_or("?", |tm| tm.stem.as_str());
-                    format!("module `{stem}` has no item `{}`", id.name)
+                    let module = self.scope.module(target_file);
+                    let stem = module.map_or("?", |tm| tm.stem.as_str());
+                    let name = &id.name;
+                    let of = (module.and_then(|tm| tm.ops.get(name)))
+                        .map_or(String::new(), |es| {
+                            format!(": `{name}` is an op of its effect `{}`: import the effect, and call `{name}(…)` where the row has it", es.join("` and of `"))
+                        });
+                    format!("module `{stem}` has no item `{name}`{of}")
                 };
                 self.err(SRule::Name, id.span, msg);
                 return;

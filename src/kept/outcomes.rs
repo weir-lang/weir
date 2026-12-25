@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use super::{KEY_VARS, Key};
-use crate::cache::{self, TEST as PREFIX, cache_dir, field, maybe};
+use crate::cache::{self, Kept as Stored, cache_dir, field, maybe};
 use crate::check::{ConstGraph, Index, Literals};
 use crate::coins::CoinPath;
 use crate::fxhash::FxMap;
@@ -40,8 +40,6 @@ const FORMAT: u32 = 1;
 const MAGIC: &[u8] = b"weir-test\n";
 /// A summary's magic: a program's tests' reach digests (`Memo::summary`).
 const SUMMARY: &[u8] = b"weir-tests\n";
-/// Entries kept at most: a write past it removes the least recently used.
-const MAX_ENTRIES: usize = 4096;
 /// `0` turns the cache off (docs/commands.md).
 const SWITCH: &str = "WEIR_TEST_CACHE";
 
@@ -105,9 +103,6 @@ pub struct Memo<'i, 'p> {
     /// The digest of the host's variables and program name, made on first use.
     vars: RefCell<Option<String>>,
     dir: PathBuf,
-    owner: u32,
-    /// Whether an entry was written, so the directory is tidied when the memo is dropped.
-    wrote: Cell<bool>,
 }
 
 /// The program as reach digests read it.
@@ -139,12 +134,11 @@ impl<'i, 'p> Memo<'i, 'p> {
             return None;
         }
         let load = Some(load?.hash().to_string());
-        let owner = cache::owner()?;
-        let dir = cache_dir(Some(owner)).ok()?;
-        Self::new_in(idx, limits, load, &cache::binary()?, dir, owner)
+        let dir = cache_dir(Some(cache::owner()?)).ok()?;
+        Self::new_in(idx, limits, load, &cache::binary()?, dir)
     }
 
-    /// `new` with binary build id `binary`, entries in `dir` made by `owner`, whatever the
+    /// `new` with binary build id `binary`, entries in `dir`, whatever the
     /// switches say (the tests' entry).
     pub(crate) fn new_in(
         idx: &'i Index<'p>,
@@ -152,7 +146,6 @@ impl<'i, 'p> Memo<'i, 'p> {
         load: Option<String>,
         binary: &[u8],
         dir: PathBuf,
-        owner: u32,
     ) -> Option<Self> {
         if limits.world.is_some_and(|h| h.overlay.is_none()) {
             return None;
@@ -192,7 +185,7 @@ impl<'i, 'p> Memo<'i, 'p> {
             h.hex()
         });
         let summary = (summary_key.as_ref())
-            .and_then(|k| decode_summary(&cache::read_entry(&dir.join(format!("{PREFIX}{k}")))?, k))
+            .and_then(|k| decode_summary(&cache::read_entry(&Stored::Test.path(&dir, k))?, k))
             .unwrap_or_default();
         Some(Memo {
             idx,
@@ -205,8 +198,6 @@ impl<'i, 'p> Memo<'i, 'p> {
             grew: Cell::new(false),
             vars: RefCell::default(),
             dir,
-            owner,
-            wrote: Cell::new(false),
         })
     }
 
@@ -298,34 +289,27 @@ impl<'i, 'p> Memo<'i, 'p> {
     /// passed, it was kept under this program's load. Its use refreshes its time, which
     /// eviction reads.
     pub fn kept(&self, key: &TestKey) -> Option<Kept> {
-        let bytes = cache::read_entry(&self.dir.join(format!("{PREFIX}{}", key.0)))?;
+        let bytes = cache::read_entry(&Stored::Test.path(&self.dir, &key.0))?;
         decode(&bytes, key, self.load.as_deref())
     }
 
     /// Keeps the run of `key` that ended `end`, printing `text`: a pass always, another end
     /// only under a known load.
     pub fn keep(&self, key: &TestKey, end: End, text: &str) {
-        if let Some(bytes) = encode(key, end, self.load.as_deref(), text)
-            && cache::write_entry(&self.dir, PREFIX, &key.0, &bytes)
-        {
-            self.wrote.set(true);
+        if let Some(bytes) = encode(key, end, self.load.as_deref(), text) {
+            cache::write_entry(&self.dir, Stored::Test, &key.0, &bytes);
         }
     }
 }
 
 impl Drop for Memo<'_, '_> {
-    /// Once per `weir test`, after its last write: the summary when it grew, the sweep and the
-    /// eviction.
+    /// Once per `weir test`, after its last run: the summary when it grew.
     fn drop(&mut self) {
         if self.grew.get()
             && let Some(k) = &self.summary_key
         {
             let bytes = encode_summary(k, &self.summary.borrow());
-            self.wrote
-                .set(cache::write_entry(&self.dir, PREFIX, k, &bytes) || self.wrote.get());
-        }
-        if self.wrote.get() {
-            cache::tidy(&self.dir, self.owner, PREFIX, MAX_ENTRIES);
+            cache::write_entry(&self.dir, Stored::Test, k, &bytes);
         }
     }
 }

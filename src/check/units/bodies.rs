@@ -468,6 +468,8 @@ impl<'p> Checker<'p> {
                 Storage::Param(t) => Some(Storage::Param(t.clone())),
             })
             .collect();
+        let states = cap_uids.iter().zip(&cap_nodes).map(|(&u, n)| (u, n.1));
+        eff.loans.over.union(ctx.lent_loans(states));
         let mut loans = export_loans(&eff.loans, &cap_uids, |g| {
             f.params.iter().any(|p| &p.name == g)
         });
@@ -937,7 +939,7 @@ impl<'p> Checker<'p> {
         let caps = assumed_caps(&drop.caps, bounds);
         let (mut ctx, mut flow) = self.new_ctx(caps);
         let (cap_uids, cap_nodes) = self.bind_cap_params(&mut ctx, &mut flow);
-        ctx.outer_nodes = cap_nodes.into_iter().flat_map(|(n, s)| [n, s]).collect();
+        ctx.outer_nodes = cap_nodes.iter().flat_map(|&(n, s)| [n, s]).collect();
         ctx.self_ty = Some(self.glue_self_ty(s));
         ctx.ret_ty = Some(Ty::Unit);
         ctx.body_scope = ctx.scopes.len();
@@ -953,7 +955,7 @@ impl<'p> Checker<'p> {
             .first()
             .map(|f| (f.name.as_str(), HOME));
         self.own_self_fields(&mut ctx, &mut flow, &s.fields, true, home);
-        let ExprInfo { ty, eff, .. } = self.check_block(&mut ctx, &mut flow, &drop.body);
+        let ExprInfo { ty, mut eff, .. } = self.check_block(&mut ctx, &mut flow, &drop.body);
         self.expect_ty(&Ty::Unit, &ty, drop.body.span);
         if let Some((rf, _)) = flow.exits.remove(&(OUTER, false)) {
             self.absorb(&mut ctx, &mut flow, rf, drop.body.span);
@@ -989,9 +991,11 @@ impl<'p> Checker<'p> {
         // Loans between the glue's own capability parameters: the destroy site checks them
         // against what it supplies, as a call does (R-Loan). Its `get⟨r⟩` atoms reach destroy
         // sites through `drop_body_gets`, not this summary.
+        let states = cap_uids.iter().zip(&cap_nodes).map(|(&u, n)| (u, n.1));
+        eff.loans.over.union(ctx.lent_loans(states));
         let mut loans = eff::export_loans(&eff.loans, &cap_uids, |_| false);
         // Loans held where the backing of an owner `self` holds runs, which only the
-        // destruction, supplying `self`, sees (R-Loan clause 12, `caller_checks`).
+        // destruction, supplying `self`, sees (R-Loan clause 12, `Ctx::judges`).
         for &(u, x) in &ctx.marks_of(ctx.self_deps).backed_loans {
             if let Some(a) = cap_uids.iter().position(|c| *c == u) {
                 let site = LoanSite::Backing(crate::syntax::SELF_PARAM.to_string());

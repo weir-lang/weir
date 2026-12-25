@@ -1081,6 +1081,7 @@ mod tests {
                 ast::ItemKind::Struct(s) => s.drop.iter_mut().for_each(|d| empty(&mut d.body)),
                 ast::ItemKind::Effect(_)
                 | ast::ItemKind::Limit(_)
+                | ast::ItemKind::Row(_)
                 | ast::ItemKind::Enum(_)
                 | ast::ItemKind::Const(_)
                 | ast::ItemKind::Builtin(_) => {}

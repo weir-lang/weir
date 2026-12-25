@@ -3,8 +3,6 @@
 
 use super::*;
 
-use crate::cache::{IR, LINK};
-
 pub(crate) enum Product<'a> {
     Llvm,
     Objects {
@@ -16,7 +14,7 @@ pub(crate) enum Product<'a> {
 
 pub(crate) struct Entry<'a> {
     load: &'a Key,
-    prefix: &'static str,
+    kind: Kept,
     hash: String,
 }
 
@@ -25,8 +23,8 @@ impl<'a> Entry<'a> {
         let mut h = Sha256::default();
         field(&mut h, load.hash.as_bytes());
         field(&mut h, settings.as_bytes());
-        let prefix = match product {
-            Product::Llvm => IR,
+        let kind = match product {
+            Product::Llvm => Kept::Ir,
             Product::Objects {
                 isa,
                 driver,
@@ -35,13 +33,13 @@ impl<'a> Entry<'a> {
                 field(&mut h, isa.as_bytes());
                 field(&mut h, driver.as_bytes());
                 field(&mut h, version);
-                LINK
+                Kept::Link
             }
         };
-        field(&mut h, prefix.as_bytes());
+        field(&mut h, format!("{kind:?}").as_bytes());
         Self {
             load,
-            prefix,
+            kind,
             hash: h.hex(),
         }
     }
@@ -49,7 +47,7 @@ impl<'a> Entry<'a> {
     /// Keep the large payload in its original buffer. A valid record copied from another
     /// invocation still has to name this exact key.
     pub(crate) fn get(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        let mut bytes = read(&self.load.dir.join(format!("{}{}", self.prefix, self.hash)))?;
+        let mut bytes = read(&self.kind.path(&self.load.dir, &self.hash))?;
         let body = unseal(&bytes)?.strip_suffix(self.hash.as_bytes())?;
         let (data, len) = body.split_last_chunk::<8>()?;
         let end = usize::try_from(u64::from_le_bytes(*len)).ok()?;
@@ -64,10 +62,6 @@ impl<'a> Entry<'a> {
         payload.extend_from_slice(notes);
         payload.extend_from_slice(&len.to_le_bytes());
         payload.extend_from_slice(self.hash.as_bytes());
-        if write_entry(&self.load.dir, self.prefix, &self.hash, &seal(payload)) {
-            // Object lists are kilobytes; a single IR dump can be tens of MiB.
-            let max = if self.prefix == IR { 8 } else { 128 };
-            tidy(&self.load.dir, self.load.owner, self.prefix, max);
-        }
+        write_entry(&self.load.dir, self.kind, &self.hash, &seal(payload));
     }
 }

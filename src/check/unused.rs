@@ -121,7 +121,7 @@ impl<'p> Checker<'p> {
             if let Some(d) = self.err_blamed(Rule::UnusedCap, p.span, msg, Vec::new(), Blame::new())
             {
                 self.diags[d].surface = Some(surface);
-                self.diags[d].unused = Some(p.span);
+                self.diags[d].unused = Some((p.span, p.effect.clone()));
             }
         }
     }

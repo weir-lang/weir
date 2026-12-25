@@ -335,6 +335,15 @@ fn prose(s: &mut String, doc: Option<&str>) {
 
 /// Why `name` shows nothing: the names nearest to it, else the search.
 fn unknown(rows: &[Row<'_>], modules: &[Module], name: &str) -> String {
+    if let Some((of @ ("Buf" | "String"), method)) = name.split_once("::") {
+        let of_a_view = ["slice", "bytes"].map(|m| format!("std::{m}::{method}"));
+        if let Some(r) = (rows.iter()).find(|r| r.item && of_a_view.contains(&r.path)) {
+            return format!(
+                "std has no `{name}` of its own: a method of a view, which a `{of}` is taken as, it is `{}`",
+                r.path
+            );
+        }
+    }
     let segments = name.split("::").count();
     let want = name.to_lowercase();
     let mut near: Vec<(usize, &str)> = (rows.iter().map(|r| r.path.as_str()))

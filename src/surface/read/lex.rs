@@ -607,11 +607,14 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<SurfaceError>) {
         } else {
             let ch = src[i..].chars().next().unwrap_or_default();
             i += ch.len_utf8();
-            errors.push(SurfaceError::new(
-                SRule::Parse,
-                span(start, i),
-                format!("unexpected character {ch:?}"),
-            ));
+            let mut msg = format!("unexpected character {ch:?}");
+            if ch == '\\' && !holes.is_empty() {
+                msg.push_str(
+                    " in a hole of an interpolated literal, which a `{` opens: the character `{` is \
+                     written `{{`, and `}` is `}}`",
+                );
+            }
+            errors.push(SurfaceError::new(SRule::Parse, span(start, i), msg));
             TokenKind::Error
         };
         out.push(Token {

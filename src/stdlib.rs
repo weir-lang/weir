@@ -263,11 +263,13 @@ const COPY_RETRY: Duration = Duration::from_secs(30);
 pub fn on_disk() -> Result<&'static Path, String> {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
-    if let Some(dir) = DIR.get() {
+    // A cache may be emptied, or evict the copy, under a server that runs for days.
+    let copied = || DIR.get().filter(|dir| dir.is_dir());
+    if let Some(dir) = copied() {
         return Ok(dir);
     }
     let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(dir) = DIR.get() {
+    if let Some(dir) = copied() {
         return Ok(dir);
     }
     if let Some((at, why)) = &*failed

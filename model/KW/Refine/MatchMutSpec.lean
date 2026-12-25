@@ -26,10 +26,10 @@ then the renewal of every other loan of `x` (`endLoans`). -/
 theorem qs_takeLoan_mut {x : String} {id l : Nat} {s : St} {P : Option Nat → St → Prop}
     (hw : WInv p s) (hx : x ≠ "self")
     (hb : ((binds s.ctx).find? (·.1 == x)).map (·.2) = some (.loc id))
-    (h : ∀ s', RenewSt (pushLoan s ⟨true, [id], [], [], []⟩ l) s' → P (some s.ctx.locals.size) s') :
+    (h : ∀ s', RenewSt (pushLoan s ⟨true, [id], [], [], [], []⟩ l) s' → P (some s.ctx.locals.size) s') :
     QS (Check.takeLoan (.var x) true l) s P := by
   have hxs : (x == "self") = false := by simpa using hx
-  have hk := (pushLoan_winv ⟨true, [id], [], [], []⟩ l hw).loanK
+  have hk := (pushLoan_winv ⟨true, [id], [], [], [], []⟩ l hw).loanK
   unfold Check.takeLoan
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_prog; intro _ _
@@ -58,7 +58,7 @@ theorem qs_matchScrut_mut {chk : Expr → Check.M Check.Info} {lx : Nat} {x : St
     (h : ∀ id, ((binds s.ctx).find? (·.1 == x)).map (·.2) = some (.loc id) →
       ¬ (s.flow.get id = false ∧ Check.isCopy s.prog (s.ctx.locals.getD id default).ty = false) →
       (∀ o ∈ s.flow.reach (s.flow.orig id), o ≠ id → DeadF s.prog s s.flow o = false) →
-      ∀ s', RenewSt (pushLoan s ⟨true, [id], [], [], []⟩ lx) s' →
+      ∀ s', RenewSt (pushLoan s ⟨true, [id], [], [], [], []⟩ lx) s' →
       P ((s.ctx.locals.getD id default).ty, {},
           Check.uniq (Check.uniq (Check.uniq (s.flow.reach (s.flow.orig id) ++ [id]) ++
             [s.ctx.locals.size]) ++ (shapeSt p s' id).1),
@@ -106,9 +106,9 @@ theorem pushLoan_keep {s : St} {L : Check.Loan} {l : Nat} (hw : WInv p s) (N : L
 
 /-- The exclusive loan, the renewal it makes, then `x`'s variant node keep the frame. -/
 theorem scrutM {s s' : St} {id lx : Nat} (hw : WInv p s)
-    (h : RenewSt (pushLoan s ⟨true, [id], [], [], []⟩ lx) s') : ScrutR p s (shapeSt p s' id).2 := by
-  have hw0 := pushLoan_winv ⟨true, [id], [], [], []⟩ lx hw
-  have hc0 := pushLoan_ctl ⟨true, [id], [], [], []⟩ lx hw
+    (h : RenewSt (pushLoan s ⟨true, [id], [], [], [], []⟩ lx) s') : ScrutR p s (shapeSt p s' id).2 := by
+  have hw0 := pushLoan_winv ⟨true, [id], [], [], [], []⟩ lx hw
+  have hc0 := pushLoan_ctl ⟨true, [id], [], [], [], []⟩ lx hw
   have hw1 := h.winv hw0
   have hc1 := hc0.trans (h.ctl hw0)
   exact ⟨hc1.trans (shapeSt_ctl hw1), shapeSt_winv hw1,
@@ -556,7 +556,7 @@ theorem withScopes_seqDeclL (X : St) (ps : List (String × Binding))
 /-- The loan a binder of `match &mut` takes: the scrutinee's loan `ln` (local `src`) refined to
 the `j`th payload of variant `vd`. -/
 def binderLoan (ln : Check.Loan) (vd : VariantDecl) (j src : Nat) : Check.Loan :=
-  ⟨ln.excl, ln.base, ln.path ++ [s!"{vd.name}.{j}"], Check.uniq (ln.via ++ [src]), ln.behind⟩
+  ⟨ln.excl, ln.base, ln.path ++ [s!"{vd.name}.{j}"], Check.uniq (ln.via ++ [src]), ln.behind, ln.under src⟩
 
 /-- What `matchBinders (some true)` leaves from `a` (`MbSpec`'s form): binders `ds`, each a `let`
 of a `.refMut` of its payload, with or without its binder loan, in one scope. -/

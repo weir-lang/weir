@@ -442,6 +442,9 @@ impl<'p> Checker<'p> {
                     .ok_or("no entered capability")?;
                 let (a, x) = excl(a);
                 s.loans.caps.insert((n.cap(&a)?, n.cap(b)?, x));
+            } else if let Some((a, b)) = r.split_once(ifacetext::OVER) {
+                let (a, x) = excl(a);
+                s.loans.over.insert((n.cap(&a)?, n.cap(b)?, x));
             } else if let Some((a, site)) = r.split_once(" across ") {
                 let (a, x) = excl(a);
                 let site = match site.strip_prefix("the backing of ") {
@@ -487,10 +490,12 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         holds_tokens,
         holds_frames,
         holds_aborts,
-        loans: Loans {
-            caps: loan_caps,
-            calls: loan_calls,
-        },
+        loans:
+            Loans {
+                caps: loan_caps,
+                over: loan_over,
+                calls: loan_calls,
+            },
         // The signature fixes them: `a.bounds` (the lines) compare them.
         bounds: _,
         why: _,
@@ -566,9 +571,11 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         }
     };
     let writes = (writes.iter()).all(|(k, f)| y.writes.get(k).is_some_and(|g| foot(f, g)));
-    let loan_caps = (loan_caps.iter()).all(|&(p, q, e)| {
-        y.loans.caps.contains(&(p, q, e)) || y.loans.caps.contains(&(p, q, true))
-    });
+    let within = |of: &VecSet<(usize, usize, bool)>, y: &VecSet<(usize, usize, bool)>| {
+        (of.iter()).all(|&(p, q, e)| y.contains(&(p, q, e)) || y.contains(&(p, q, true)))
+    };
+    let loan_caps = within(loan_caps, &y.loans.caps);
+    let loan_over = within(loan_over, &y.loans.over);
     let loan_calls = (loan_calls.iter()).all(|(p, g, e)| {
         y.loans.calls.contains(&(*p, g.clone(), *e))
             || y.loans.calls.contains(&(*p, g.clone(), true))
@@ -606,6 +613,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         && writes
         && moves.is_subset(&y.moves)
         && loan_caps
+        && loan_over
         && loan_calls
         && destroys.is_subset(&y.destroys)
         && stores

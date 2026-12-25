@@ -1934,7 +1934,7 @@ impl<'p> Checker<'p> {
         };
         let ops = self.check_operands(ctx, flow, (name, args), hint, span);
         if let Some(h) = held {
-            self.run_writes(ctx, flow, h, Some(&[]), span);
+            self.run_writes(ctx, flow, h, Some((&[], None)), span);
         }
         let mut t: Option<Ty> = None;
         let mut amount = None;
@@ -1999,7 +1999,7 @@ impl<'p> Checker<'p> {
         span: Span,
     ) -> ExprInfo {
         let Some(t) = self.written_pointee(ctx, &args[0]) else {
-            let msg = "`replace` takes `&mut place` or an `&mut` local as its first argument";
+            let msg = "`replace` takes `&mut place` or an `&mut` local as its first argument: of a call's `&mut` result, `&mut *f(…)`";
             self.err(Rule::Type, args[0].span, msg);
             return ExprInfo::of(Ty::Error);
         };
@@ -2970,7 +2970,7 @@ impl<'p> Checker<'p> {
     /// instance may write when it runs (R-Spawn, R-ShapeStable).
     fn panic_writes(&mut self, ctx: &mut Ctx, flow: &mut Flow, p: Option<&CapInfo>, span: Span) {
         if let Some(h) = p.and_then(|c| c.node) {
-            self.run_writes(ctx, flow, h, Some(&[]), span);
+            self.run_writes(ctx, flow, h, Some((&[], None)), span);
         }
     }
 
