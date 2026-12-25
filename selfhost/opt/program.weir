@@ -1,0 +1,248 @@
+// Makes a lowered program shorter and faster before a backend writes it: each function after those
+// it calls, so what it takes in is as short as it gets.
+//
+// The code says what it said: every halt, every call of the runtime and what they are given. What
+// goes are the calls of small functions, the tests of words that are always null, and slots, each
+// of which a debugger could have shown.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::id::{Id};
+use ast::{InlineHint};
+use many::{Many, cut, each};
+use native::mir::{Fun, FunId, Inst, Mir};
+use opt::body::{Body};
+use opt::calls::{Calls, calls};
+use opt::dead::{Dead};
+use opt::effects::{Effect, Effects, Pasts};
+use opt::fields::{Fields};
+use opt::inline::{Counts, Inline};
+use opt::last::{last};
+use opt::order::{Order};
+use opt::quiet::{Quiet, quiet};
+use opt::reach::{emptied};
+use opt::simplify::{Simplify};
+use opt::stand::{Stand};
+use opt::sums::{summed};
+use opt::turn::{Turns};
+
+// How many instructions a function may have for each of its calls to be its code: always; where
+// that adds no more than `ADDED` to the program; and of one with but one call, whose code then
+// goes. Past these the passes and the processor hold more than the call is worth.
+const FAST: Sizes = Sizes { small: 50, middle: 100 };
+// Where size counts, one that is no more than the call and what is asked after it.
+const TIGHT: Sizes = Sizes { small: 10, middle: 10 };
+const ONCE: usize = 400;
+const ADDED: usize = 4000;
+
+struct Sizes: forget copy {
+    small: usize,
+    middle: usize,
+}
+
+impl Sizes {
+    // How many instructions of a function with `calls` calls may be copied.
+    fn most(self, calls: usize) -> usize {
+        if calls <= 1 { ONCE } else { max(self.small, min(self.middle, ADDED / calls)) }
+    }
+}
+
+// How many bytes the functions it takes in may add to the frame of one that calls itself.
+const DEEPER: u64 = 256;
+
+// The fewest instructions a thread is asked to shorten.
+const LEAST: usize = 4096;
+
+// What a thread needs to shorten a function.
+struct Passes {
+    inline: Inline,
+    order: Order,
+    turns: Turns,
+    stand: Stand,
+    fields: Fields,
+    simplify: Simplify,
+    dead: Dead,
+    past: Pasts,
+    a: Body,
+    b: Body,
+}
+
+// What is known of the functions shortened so far: what each does to memory, and what each that may
+// be taken in counts.
+struct Known {
+    sizes: Sizes,
+    calls: Calls,
+    effects: Effects,
+    small: Buf<Option<Counts>>,
+}
+
+// A function shortened, and what is known of it then.
+struct Made {
+    of: FunId,
+    body: Body,
+    does: Effect,
+    small: Option<Counts>,
+}
+
+// `start` is where the program does, for one that is no library.
+pub fn shortened(m: &mut Mir, start: Option<FunId>) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic portable,
+{
+    all(m, start, FAST)
+}
+
+// As `shortened`, for a program whose size counts for more than its speed: a large one is half the
+// size and runs for a third longer.
+pub fn smaller(m: &mut Mir, start: Option<FunId>) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic portable,
+{
+    all(m, start, TIGHT)
+}
+
+// The functions go in turns, each made of those whose callees all went before, so what one takes in
+// is as short as it gets. Those of a turn know nothing of each other, and are shortened at once.
+fn all(m: &mut Mir, start: Option<FunId>, sizes: Sizes) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic portable,
+{
+    let q = quiet(m);
+    let effects = Effects::new(m.funs.len());
+    let known = Known { sizes, calls: calls(m), effects, small: Buf::new() };
+    known.small.resize(m.funs.len(), None);
+    let idle: Mutex<Buf<Passes>> = mutex(Buf::new());
+    for turn in &turns(m, &known.calls) {
+        let made = {
+            let (m, known) = (&*m, &known);
+            made_of(m, turn, &idle, |p, f| p.first(m, &q, known, f))
+        };
+        for x in &made {
+            x.body.write(m, x.of);
+            known.effects.set(x.of, x.does);
+            known.small[x.of.index()] = x.small
+        }
+    };
+    // One whose every call has its code in its place is no more.
+    emptied(m, start);
+    // Those that were taken in were kept as they are read best.
+    let (a, b) = (Body::new(), Body::new());
+    for n in 0..m.funs.len() {
+        let f = FunId(n.wrap::<u32>());
+        let fun = *m.funs.at(f);
+        if known.small[n].is_none() || fun.code.len == 0 { continue };
+        a.read(m, fun);
+        if last(&a, &mut b) { b.write(m, f) }
+    }
+}
+
+// What `by` makes of each of `funs`, in their order. `idle`: what no thread is at work with.
+fn made_of(
+    m: &Mir,
+    funs: &[FunId],
+    idle: &Mutex<Buf<Passes>>,
+    by: fn(&mut Passes, FunId) -> Made within edges {A} portable,
+) -> Buf<Made> with Many, Lock portable, Alloc portable, Panic portable {
+    let runs = cut(funs.len(), LEAST, |i| m.funs.at(funs[i]).code.len);
+    let out: Buf<Made> = Buf::with_capacity(funs.len());
+    for made in &mut each(runs.len(), |r| {
+        let p = idle.with_lock(|ps| ps.pop()) ?? Passes::new(m);
+        let out: Buf<Made> = Buf::new();
+        for i in runs[r] { out.push(by(&mut p, funs[i])) };
+        let done = Some(p);
+        idle.with_lock(|ps| if let Some(p) = done.take() { ps.push(p) });
+        out
+    }) { out.append(made) };
+    out
+}
+
+impl Passes {
+    fn new(m: &Mir) -> Passes with Alloc, Panic {
+        Passes {
+            inline: Inline::new(),
+            order: Order::new(),
+            turns: Turns::new(),
+            stand: Stand::new(),
+            fields: Fields::new(),
+            simplify: Simplify::new(m),
+            dead: Dead::new(),
+            past: Pasts::new(),
+            a: Body::new(),
+            b: Body::new(),
+        }
+    }
+
+    // `f` with the small functions it calls taken in, which are done.
+    fn first(&mut self, m: &Mir, q: &Quiet, known: &Known, f: FunId) -> Made with Alloc, Panic {
+        let fun = *m.funs.at(f);
+        let calls = &known.calls;
+        let room = if calls.is_recursive(f) { DEEPER } else { u64::MAX };
+        self.inline.write(m, q, fun, &mut self.a, |g| {
+            let c = known.small[g.index()]?;
+            if calls.is_cycle(f, g) || c.features != fun.features || room < c.frame { return None };
+            room -= c.frame;
+            Some(c)
+        });
+        let loops = self.order.write(&mut self.a, &mut self.b);
+        swap(&mut self.a, &mut self.b);
+        // Much of what lowering writes nothing reads, and less stands between what is.
+        self.dead.sweep(&mut self.a);
+        let most = known.sizes.most(q.calls(f));
+        self.shorten(fun, most, &known.effects, loops);
+        let small = if self.a.cost() <= most && !(fun.inline is Some(InlineHint::Never | Cold)) {
+            Some(Counts {
+                regs: self.a.regs,
+                labels: self.a.labels,
+                frame: self.a.frame(),
+                features: fun.features,
+            })
+        } else {
+            None
+        };
+        let does = known.effects.read(&self.a, &mut self.past);
+        if small.is_none() && last(&self.a, &mut self.b) { swap(&mut self.a, &mut self.b) };
+        Made { of: f, does, body: self.a.clone(), small }
+    }
+
+    // Makes the body in `a`, which is in order, shorter, there, for the function `of`.
+    // One that comes to `most` instructions or fewer is to be copied, so it has its registers and
+    // slots numbered without gaps. It has `loops` that ask at their start.
+    fn shorten(&mut self, of: Fun, most: usize, calls: &Effects, loops: Bool) with Alloc, Panic {
+        if self.stand.write(&self.a, &mut self.b, calls, of) { swap(&mut self.a, &mut self.b) };
+        if self.fields.write(&self.a, &mut self.b) { swap(&mut self.a, &mut self.b) };
+        if loops && self.turns.write(&self.a, &mut self.b) { swap(&mut self.a, &mut self.b) };
+        self.simplify.write(&self.a, &mut self.b, calls, of);
+        let _ = self.order.write(&mut self.b, &mut self.a);
+        self.dead.sweep(&mut self.a);
+        if summed(&mut self.a) { self.dead.sweep(&mut self.a) };
+        if self.a.cost() <= most {
+            self.dead.pack(&self.a, &mut self.b);
+            swap(&mut self.a, &mut self.b)
+        }
+    }
+}
+
+// The functions that have code, each in a turn after those of what it calls but where they call each
+// other.
+fn turns(m: &Mir, calls: &Calls) -> Buf<Buf<FunId>> with Alloc, Panic {
+    let out: Buf<Buf<FunId>> = Buf::new();
+    // The turn of each function, from 1; 0 of one not met.
+    let turn: Buf<usize> = Buf::new();
+    turn.resize(m.funs.len(), 0);
+    for &f in &calls.order {
+        let n = 0usize;
+        for &i in m.funs.at(f).code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = i { n = n.max(turn[g.index()]) }
+        };
+        turn[f.index()] = n + 1;
+        if m.funs.at(f).code.len == 0 { continue };
+        while out.len() <= n { out.push(Buf::new()) };
+        out[n].push(f)
+    };
+    out
+}

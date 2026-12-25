@@ -1,0 +1,132 @@
+// The ways through a body as it is written: which blocks were seen to go to which, and so, as each
+// block is come to, whether it can be reached at all and which others stand on every way to it.
+//
+// In the order the blocks are in, all that lead to one are written before it but those that go back
+// in a loop, which change nothing: they are reached through it alone.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+
+pub struct Ways {
+    // The last jump to each block, and of each jump the block it is from and the one before it.
+    into: Buf<u32>,
+    jumps: Buf<(u32, u32)>,
+    // The last block on every way to each, and one further up, so that few steps lead far.
+    over: Buf<u32>,
+    far: Buf<u32>,
+    depth: Buf<u32>,
+}
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+// The blocks that go to one.
+pub struct From: forget {
+    ways: &Ways,
+    next: u32,
+}
+
+impl Iterator for From {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        let k = usize::from(self.next);
+        if k < self.ways.jumps.len() {
+            let (from, next) = self.ways.jumps[k];
+            self.next = next;
+            Some(usize::from(from))
+        } else {
+            None
+        }
+    }
+}
+
+impl Ways {
+    pub fn new() -> Ways with Alloc {
+        Ways {
+            into: Buf::new(),
+            jumps: Buf::new(),
+            over: Buf::new(),
+            far: Buf::new(),
+            depth: Buf::new(),
+        }
+    }
+
+    // For a body of `count` blocks, the first of which is where it starts.
+    pub fn start(&mut self, count: usize) with Alloc, Panic {
+        self.into.clear();
+        self.into.resize(count, NONE);
+        self.jumps.clear();
+        self.over.clear();
+        self.over.resize(count, NONE);
+        self.far.clear();
+        self.far.resize(count, 0);
+        self.depth.clear();
+        self.depth.resize(count, 0);
+        self.over[0] = 0
+    }
+
+    // Block `from` goes to block `to`; back in a loop is no way into it.
+    pub fn go(&mut self, from: usize, to: usize) with Alloc, Panic {
+        if to <= from { return };
+        let row = self.jumps.len().wrap::<u32>();
+        self.jumps.push((from.wrap::<u32>(), self.into[to]));
+        self.into[to] = row
+    }
+
+    // Comes to block `b`; whether any way leads there. `up` is a block on every way there where a
+    // loop is entered past its first block, and so not all ways are seen.
+    pub fn arrive(&mut self, b: usize, up: Option<usize>) -> Bool with Panic {
+        let over = if let Some(u) = up { u.wrap::<u32>() } else { NONE };
+        let at = self.into[b];
+        while at != NONE {
+            let (from, next) = self.jumps[usize::from(at)];
+            over = if over == NONE { from } else { self.meet(over, from) };
+            at = next
+        };
+        if over == NONE { return false };
+        let up = usize::from(over);
+        self.over[b] = over;
+        self.depth[b] = self.depth[up] + 1;
+        // Twice as far as the block above where that one's step is as long as the next.
+        let (one, two) = (self.far[up], self.far[usize::from(self.far[up])]);
+        let (first, next) = (self.depth[up] - self.depth[usize::from(one)], self.depth[usize::from(
+            one,
+        )] - self.depth[usize::from(two)]);
+        self.far[b] = if first == next { two } else { over };
+        true
+    }
+
+    fn meet(&self, a: u32, b: u32) -> u32 with Panic {
+        let (a, b) = (a, b);
+        while a != b {
+            if a > b { a = self.over[usize::from(a)] } else { b = self.over[usize::from(b)] }
+        }
+        a
+    }
+
+    // The last block on every way to `b` but itself; `None` for the first.
+    pub fn above(&self, b: usize) -> Option<usize> with Panic {
+        if b == 0 { None } else { Some(usize::from(self.over[b])) }
+    }
+
+    // Whether every way to `b`, which was come to, goes through `a`.
+    pub fn is_over(&self, a: usize, b: usize) -> Bool with Panic {
+        let b = b;
+        while b > a {
+            let far = usize::from(self.far[b]);
+            b = if far >= a { far } else { usize::from(self.over[b]) }
+        }
+        a == b
+    }
+
+    // The blocks seen to go to `b`, the last first.
+    pub fn from(&self, b: usize) -> From with Panic {
+        From { ways: self, next: self.into[b] }
+    }
+
+    // The one block that goes to `b`, where no other does.
+    pub fn lone(&self, b: usize) -> Option<usize> with Panic {
+        let at = self.into[b];
+        if at == NONE { return None };
+        let (from, next) = self.jumps[usize::from(at)];
+        if next == NONE { Some(usize::from(from)) } else { None }
+    }
+}

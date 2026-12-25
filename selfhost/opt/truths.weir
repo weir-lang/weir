@@ -1,0 +1,190 @@
+// What a branch taken says of values from there on: that one is a constant, or no null, and so
+// what a comparison that holds says of the two it compares.
+//
+// A value is written once, so what is true where a block starts is so in each it stands on every
+// way to: what is known is a list that a branch puts one more in front of.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use native::mir::{Bin, Inst, Rep, Test, Val};
+use opt::body::{Body};
+use opt::fold::{constant};
+use opt::ranges::{Less, Range, less};
+use opt::values::{Makers, Values};
+
+// `val`, held as `rep`, is `is`; or, where `rep` is `NOT_NULL`, `is` says whether it is no null.
+struct Truth: forget copy {
+    val: Val,
+    rep: Rep,
+    is: u64,
+    // The one known before it.
+    next: u32,
+}
+
+pub const NOT_NULL: Rep = Rep::Truths(0, 0);
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+// How many are looked at: those from far up say little of what is done here.
+const MOST: usize = 24;
+
+// How many instructions back a value's range is looked for.
+const DEEP: u32 = 3;
+
+// What is known at one place, by the last thing learnt.
+pub struct Known(u32): forget copy;
+
+pub const NOTHING: Known = Known(NONE);
+
+pub struct Truths {
+    rows: Buf<Truth>,
+    pub now: Known,
+}
+
+impl Truths {
+    pub fn new() -> Truths with Alloc {
+        Truths { rows: Buf::new(), now: NOTHING }
+    }
+
+    pub fn clear(&mut self) with Free {
+        self.rows.clear();
+        self.now = NOTHING
+    }
+
+    // What is known here and that `v`, held as `r`, is `n`, with what that says of what it is of.
+    pub fn told(&mut self, v: Val, r: Rep, n: u64, values: &Values, a: &Body) -> Known with
+        Alloc,
+        Panic,
+    {
+        let was = self.now;
+        if v is Val::Reg(_) | Val::Param(_) { self.tell(v, r, n) };
+        // What a comparison that is so says of what it compares.
+        if let Some(Inst::Test(_, o, s, x, Val::Bits(k))) = values.makers(a).of(v) {
+            if n == 1 && o is Test::Eq || n == 0 && o is Test::Ne {
+                if let Some(k) = constant(Val::Bits(k), s) { self.tell(x, s, k) }
+            }
+        };
+        let is = self.now;
+        self.now = was;
+        is
+    }
+
+    fn tell(&mut self, val: Val, rep: Rep, is: u64) with Alloc {
+        let row = self.rows.len().wrap::<u32>();
+        self.rows.push(Truth { val, rep, is, next: self.now.0 });
+        self.now = Known(row)
+    }
+
+    // The constant `v`, held as an `r`, is known to be.
+    pub fn of(&self, v: Val, r: Rep) -> Option<u64> with Panic {
+        let at = self.now.0;
+        for _ in 0..MOST {
+            if at == NONE { break };
+            let t = &self.rows[usize::from(at)];
+            if t.val == v && t.rep == r { return Some(t.is) };
+            at = t.next
+        }
+        None
+    }
+
+    // The comparisons known to hold.
+    fn each<F: Fn(Less) -> Bool>(&self, made: Makers, f: F) with F::E, Panic {
+        let at = self.now.0;
+        for _ in 0..MOST {
+            if at == NONE { return };
+            let t = &self.rows[usize::from(at)];
+            at = t.next;
+            if !(t.rep is Rep::I1) { continue };
+            let i = made.of(t.val) ?? continue;
+            if let Some(l) = less(i, t.is & 1 == 1) { if !f(l) { return } }
+        }
+    }
+
+    // What they say of `v`, an `r`.
+    pub fn range(&self, v: Val, r: Rep, signed: Bool, made: Makers) -> Range with Panic {
+        self.found(v, r, signed, made, DEEP)
+    }
+
+    // As `range`, by what `deep` instructions back from it do, too.
+    fn found(&self, v: Val, r: Rep, signed: Bool, made: Makers, deep: u32) -> Range with Panic {
+        if let Some(n) = constant(v, r) { return Range::one(n, r, signed) };
+        let is = Range::all(r);
+        if deep != 0 {
+            if let Some(i) = made.of(v) {
+                let most = is.most;
+                let is_made = made_in(i, r, |v, r| self.found(v, r, false, made, deep - 1));
+                // A signed number is in the same order where neither end is negative.
+                if let Some(at) = is_made {
+                    if !signed {
+                        is = at
+                    } else if at.most <= most / 2 {
+                        is = Range::up_to(at.most, r, true);
+                        is.least += at.least
+                    }
+                }
+            }
+        };
+        self.each(made, |l| {
+            if l.held() != r || l.is_signed() != signed || l.a != v && l.b != v { return true };
+            let below = l.a == v;
+            let other = if below { l.b } else { l.a };
+            let other = match constant(other, r) {
+                Some(n) => Range::one(n, r, signed),
+                None => Range::all(r),
+            };
+            is.narrow(l, below, other);
+            true
+        });
+        is
+    }
+
+    // Whether the comparison `i` holds, by those made before.
+    pub fn answer(&self, i: Inst, made: Makers) -> Option<Bool> with Panic {
+        let asked = less(i, true)?;
+        let found: Option<Bool> = None;
+        self.each(made, |l| {
+            found = l.answers(asked);
+            found.is_none()
+        });
+        if found.is_some() { return found };
+        let (r, signed) = (asked.held(), asked.is_signed());
+        asked.is_so(self.range(asked.a, r, signed, made), self.range(asked.b, r, signed, made))
+    }
+}
+
+// Where what `i` writes, an `r`, is as an unsigned number, by where each it is made of is.
+fn made_in<F: Fn(Val, Rep) -> Range>(i: Inst, r: Rep, of: F) -> Option<Range> with F::E, Panic {
+    let all = Range::all(r);
+    let (o, x, y) = match i {
+        Inst::Cast(_, ExtU, from, _, v) if from is I1 | I8 | I16 | I32 => {
+            return Some(if from is I1 { Range { least: 0, most: 1 } } else { of(v, from) })
+        },
+        Inst::Bin(_, o, s, x, y) if s == r => (o, x, y),
+        _ => return None,
+    };
+    if !(o is RemU | DivU | And | ShrU | Mul | FitMulU | Bin::Add | FitAddU) { return None };
+    let b = of(y, r);
+    Some(match o {
+        RemU => Range { least: 0, most: b.most.saturating_sub(1) },
+        DivU => Range { least: 0, most: of(x, r).most / max(b.least, 1) },
+        And => Range { least: 0, most: min(of(x, r).most, b.most) },
+        ShrU if b.least == b.most && b.most < 64 => Range {
+            least: 0,
+            most: all.most >> b.most.wrap::<u32>(),
+        },
+        Mul | FitMulU => {
+            let a = of(x, r);
+            match a.most.checked_mul(b.most) {
+                Some(most) if most <= all.most => Range { least: a.least *% b.least, most },
+                _ => all,
+            }
+        },
+        Bin::Add | FitAddU => {
+            let a = of(x, r);
+            match a.most.checked_add(b.most) {
+                Some(most) if most <= all.most => Range { least: a.least +% b.least, most },
+                _ => all,
+            }
+        },
+        _ => all,
+    })
+}

@@ -1,0 +1,206 @@
+// A function's code with that of the small ones it calls in the place of the calls.
+use std::buf::{Buf};
+use native::cpu::{Features};
+use native::mir::{Case, Fun, FunId, Inst, Label, Mir, Reg, Rep, Run, Slot, Val, bytes};
+use opt::body::{Body, operands, redirect, rename, replace_each, with_operands};
+use opt::quiet::{Quiet};
+
+// How many registers and labels a function that may be inlined has.
+pub struct Counts: forget copy {
+    pub regs: u32,
+    pub labels: u32,
+    // The bytes of its slots that are more than a variable.
+    pub frame: u64,
+    pub features: Features,
+}
+
+pub struct Inline {
+    // The caller as it was.
+    from: Body,
+    // What each register of the caller is, one whose value is an inlined function's or known.
+    is: Buf<Val>,
+    row: Buf<Val>,
+}
+
+// What an inlined function hands back goes by a slot where it returns in more than one place, each
+// of which goes to `end`, or to `out` where its word is not null and the caller asks at once.
+struct Back: forget copy {
+    word: Option<Slot>,
+    value: Option<Slot>,
+    end: Label,
+    out: Label,
+}
+
+impl Inline {
+    pub fn new() -> Inline with Alloc {
+        Inline { from: Body::new(), is: Buf::new(), row: Buf::new() }
+    }
+
+    // Writes the code of `f` to `to`, that of each function `small` has the counts of in the place
+    // of its calls.
+    pub fn write<F: Fn(FunId) -> Option<Counts>>(
+        &mut self,
+        m: &Mir,
+        q: &Quiet,
+        f: Fun,
+        to: &mut Body,
+        small: F,
+    ) with F::E, Alloc, Panic {
+        self.from.read(m, f);
+        to.starts_as(&self.from);
+        to.cases.extend_from_slice(&self.from.cases);
+        self.is.clear();
+        for r in 0..to.regs { self.is.push(Val::Reg(Reg(r))) };
+        let (k, row) = (0usize, 0usize);
+        while k < self.from.code.len() {
+            to.follow(&self.from.places, &mut row, k);
+            let i = self.from.code[k];
+            replace_each(&mut i, |v| self.value(v));
+            k += 1;
+            let Some(run) = operands(&i) else {
+                to.put(i);
+                continue
+            };
+            self.row.clear();
+            for &v in run.of(&self.from.args) { self.row.push(self.value(v)) };
+            if let Inst::Call(v, u, g, _) = i {
+                if q.is(g) { self.is[usize::from(u.0)] = Val::Null };
+                if let Some(counts) = small(g) {
+                    let asked = if k < self.from.code.len() && !q.is(g) {
+                        match self.from.code[k] {
+                            Unwinds(Val::Reg(w), a, b) if w == u => Some((a, b)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let callee = Callee { fun: *m.funs.at(g), counts, quiet: q.is(g), asked };
+                    let (word, value) = body(m, callee, &self.row, to, v, u);
+                    if word.is_none() && asked.is_some() { k += 1 };
+                    if let Some(w) = word { self.is[usize::from(u.0)] = w };
+                    if let (Some(v), Some(x)) = (v, value) { self.is[usize::from(v.0)] = x };
+                    continue
+                }
+            };
+            let at = to.args.len();
+            to.args.extend_from_slice(&self.row);
+            to.put(with_operands(i, Run { at, len: run.len }))
+        }
+    }
+
+    fn value(&self, v: Val) -> Val with Panic {
+        if let Val::Reg(r) = v { self.is[usize::from(r.0)] } else { v }
+    }
+}
+
+// A call whose callee's code is written in its place: the arguments, and where the numbers of the
+// callee's registers and slots start.
+struct Taken: forget copy {
+    args: &[Val],
+    regs: u32,
+    slots: u32,
+}
+
+impl Taken {
+    // What `v` of the callee is in the caller.
+    fn value(self, v: Val) -> Val with Panic {
+        match v {
+            Val::Param(n) => self.args[usize::from(n)],
+            Val::Reg(r) => Val::Reg(Reg(r.0 + self.regs)),
+            Val::Slot(s) => Val::Slot(Slot(s.0 + self.slots)),
+            _ => v,
+        }
+    }
+}
+
+struct Callee: forget copy {
+    fun: Fun,
+    counts: Counts,
+    quiet: Bool,
+    // Where the caller goes on right after the call, the word not null and null.
+    asked: Option<(Label, Label)>,
+}
+
+// Writes a callee's code, called with `args`, for a call that wants its value in `v` and its unwind
+// word in `u`; what these are where no instruction written writes them. Where one writes the word,
+// the caller's question is answered too.
+fn body(m: &Mir, callee: Callee, args: &[Val], to: &mut Body, v: Option<Reg>, u: Reg) -> (
+    Option<Val>,
+    Option<Val>,
+) with Alloc, Panic {
+    let Callee { fun: g, counts, quiet, asked } = callee;
+    let code = g.code.of(&m.code);
+    let (regs, labels) = (to.regs, to.labels);
+    let slots = u32::try_from(to.slots.len()).expect("a function's slots");
+    to.slots.extend_from_slice(g.slots.of(&m.slots));
+    to.regs = regs + counts.regs;
+    to.labels = labels + counts.labels;
+    let call = Taken { args, regs, slots };
+    let returns = code.iter().filter(|i| **i is Inst::Return(_, _)).count();
+    let back = if returns == 1 && code[code.len() - 1] is Inst::Return(_, _) {
+        None
+    } else {
+        let word = if quiet { None } else { Some(to.slot(8, 8)) };
+        let value = match (v, g.ret) {
+            (Some(_), Some(r)) => {
+                let n = bytes(r);
+                Some(to.slot(n, n))
+            },
+            _ => None,
+        };
+        Some(Back { word, value, end: to.label(), out: to.label() })
+    };
+    let handed: (Option<Val>, Option<Val>) = (None, None);
+    let row = m.row_of(g.code.at);
+    for &i in code, k in g.code.at.. {
+        to.follow(&m.places, &mut row, k);
+        if let Inst::Return(w, x) = i {
+            let (w, x) = (call.value(w), x.map(|x| call.value(x)));
+            match back {
+                None => handed = (if quiet { None } else { Some(w) }, x),
+                Some(b) => {
+                    if let Some(s) = b.word { to.put(Store(Rep::Ptr, w, Val::Slot(s), 8)) };
+                    if let (Some(s), Some(x), Some(r)) = (b.value, x, g.ret) {
+                        to.put(Store(r, x, Val::Slot(s), bytes(r)))
+                    };
+                    to.put(if asked.is_some() { Unwinds(w, b.out, b.end) } else { Jump(b.end) })
+                },
+            };
+            continue
+        };
+        replace_each(&mut i, |v| call.value(v));
+        rename(&mut i, |r| Reg(r.0 + regs));
+        redirect(&mut i, |l| Label(l.0 + labels));
+        match &mut i {
+            Switch(_, _, run, _) => {
+                let at = to.cases.len();
+                for &c in run.of(&m.cases) {
+                    to.cases.push(Case { to: Label(c.to.0 + labels), ..c })
+                };
+                run.at = at
+            },
+            Inst::Call(_, _, _, run) | Inst::Runtime(_, _, run) | Inst::Foreign(_, _, run) => {
+                let at = to.args.len();
+                for &v in run.of(&m.args) { to.args.push(call.value(v)) };
+                run.at = at
+            },
+            _ => (),
+        };
+        to.put(i)
+    }
+    if let Some(b) = back {
+        let word = b.word.map(|s| Load(u, Rep::Ptr, Val::Slot(s), 8));
+        if let (Some((a, _)), Some(i)) = (asked, word) {
+            to.put(Inst::Label(b.out));
+            to.put(i);
+            to.put(Jump(a))
+        };
+        to.put(Inst::Label(b.end));
+        if let (None, Some(i)) = (asked, word) { to.put(i) };
+        if let (Some(s), Some(v), Some(r)) = (b.value, v, g.ret) {
+            to.put(Load(v, r, Val::Slot(s), bytes(r)))
+        };
+        if let Some((_, b)) = asked { to.put(Jump(b)) }
+    };
+    handed
+}

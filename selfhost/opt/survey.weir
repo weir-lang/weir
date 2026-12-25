@@ -1,0 +1,373 @@
+// What a body does with its registers and its slots, read before a pass rewrites it: who reads
+// what, which slots nothing else can reach, and where it writes memory.
+//
+// The memory of a parameter that `Fun::own` names is the function's alone as a slot is, and is
+// taken for one, past the body's own. What no one writes to while it runs, `Fun::frozen` says, is
+// as one more, `STILL`, with all that is reached from there.
+use std::buf::{Buf};
+use native::mir::{Fun, Inst, Reg, Rep, Slot, Val, bytes, written};
+use opt::blocks::{Blocks};
+use opt::body::{Body, each_operand, operands};
+use opt::effects::{Effects, is_freeing, is_quiet, is_shared};
+
+// What the code does with a slot.
+struct Known: forget copy {
+    // Its address is a value somewhere, so any code may write there.
+    escapes: Bool,
+    // Something reads or writes it in part, or not as `rep`.
+    odd: Bool,
+    // Whether something reads or writes it as `rep`, and how many stores name it.
+    seen: Bool,
+    stores: u32,
+    rep: Rep,
+    // The first and the last row of `blocks` that say where it is written.
+    first: u32,
+    last: u32,
+}
+
+// Bytes that are written: `len` of them `at` bytes past `base`, `ALL` for any there may be; past
+// `Undef`, wherever code that is not the body's may write.
+pub struct Write: forget copy {
+    pub block: usize,
+    pub base: Val,
+    pub at: u64,
+    pub len: u64,
+}
+
+pub const ALL: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+// Something is freed there, which changes nothing the body may still read.
+const FREED: Write = Write { block: 0, base: Val::Null, at: 0, len: 0 };
+
+impl Write {
+    pub fn is_free(self) -> Bool {
+        self.base is Val::Null
+    }
+}
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+// Its place past those of the parameters.
+const STILL: usize = 64;
+
+pub struct Survey {
+    // How many operands each register is; the block that writes it, and the last one on every way
+    // to each other that reads it.
+    pub uses: Buf<u32>,
+    written_in: Buf<usize>,
+    read_in: Buf<Option<usize>>,
+    // The slot each register is an address in, and what it is past, by how much where that is known.
+    in_slot: Buf<Option<Slot>>,
+    past: Buf<(Val, u64)>,
+    slots: Buf<Known>,
+    own: u64,
+    frozen: u64,
+    named: u32,
+    // The blocks each slot is written in, each with the row of the next.
+    blocks: Buf<(u32, u32)>,
+    // The writes to memory others may know, in order.
+    wild: Buf<Write>,
+    // The blocks that call something and go on, in order.
+    calls: Buf<usize>,
+}
+
+impl Survey {
+    pub fn new() -> Survey with Alloc {
+        Survey {
+            uses: Buf::new(),
+            written_in: Buf::new(),
+            read_in: Buf::new(),
+            in_slot: Buf::new(),
+            past: Buf::new(),
+            slots: Buf::new(),
+            own: 0,
+            frozen: 0,
+            named: 0,
+            blocks: Buf::new(),
+            wild: Buf::new(),
+            calls: Buf::new(),
+        }
+    }
+
+    // Reads `a`, the code of the function `of`.
+    pub fn read(&mut self, a: &Body, all: &Blocks, calls: &Effects, of: Fun) with Alloc, Panic {
+        let regs = usize::from(a.regs);
+        self.own = of.own;
+        self.frozen = of.frozen;
+        self.named = a.slots.len().wrap::<u32>();
+        self.uses.clear();
+        self.uses.resize(regs, 0);
+        self.written_in.clear();
+        self.written_in.resize(regs, 0);
+        self.read_in.clear();
+        self.read_in.resize(regs, None);
+        self.in_slot.clear();
+        self.in_slot.resize(regs, None);
+        self.past.clear();
+        self.past.resize(regs, (Val::Undef, 0));
+        self.slots.clear();
+        self.slots.resize(
+            a.slots.len() + (if of.own | of.frozen == 0 { 0 } else { STILL + 1 }),
+            Known {
+                escapes: false,
+                odd: false,
+                seen: false,
+                stores: 0,
+                rep: I64,
+                first: NONE,
+                last: NONE,
+            },
+        );
+        self.blocks.clear();
+        self.wild.clear();
+        self.calls.clear();
+        let at = 0usize;
+        for i in &a.code, k in 0.. {
+            if let Inst::Label(_) = *i { at += 1 };
+            each_operand(i, &a.args, |v| {
+                let Val::Reg(r) = v else { return };
+                let k = usize::from(r.0);
+                self.uses[k] = self.uses[k] +% 1;
+                if self.written_in[k] == at { return };
+                self.read_in[k] = Some(
+                    if let Some(b) = self.read_in[k] { all.meet(b, at) } else { at },
+                )
+            });
+            let (x, y) = written(i);
+            if let Some(r) = x { self.written_in[usize::from(r.0)] = at };
+            if let Some(r) = y { self.written_in[usize::from(r.0)] = at };
+            if operands(i).is_some() || *i is CallAt(_, _, _, _) {
+                if !(a.code[k + 1] is Inst::Unreachable) { self.calls.push(at) }
+            };
+            self.one(a, calls, i, at)
+        }
+    }
+
+    fn one(&mut self, a: &Body, calls: &Effects, i: &Inst, at: usize) with Alloc, Panic {
+        match *i {
+            Offset(d, p, k, s) | Within(d, p, k, s) => {
+                self.derive(d, p, if let Val::Bits(n) = k { Some(n *% s) } else { None });
+                self.escape(k)
+            },
+            Pair(d, p, n) => {
+                self.derive(d, p, None);
+                self.escape(n)
+            },
+            First(d, v) => self.derive(d, v, None),
+            Second(_, _) => (),
+            Load(d, r, p, _) => {
+                if r is Rep::Ptr | Rep::View && self.is_still(p) { self.stay(d) };
+                self.access(p, r)
+            },
+            Store(r, v, p, _) => {
+                self.escape(v);
+                self.access(p, r);
+                if let Val::Slot(s) = p { self.known(s).stores += 1 };
+                self.write(at, p, bytes(r))
+            },
+            Copy(p, q, n) | Move(p, q, n) => {
+                self.partly(p);
+                self.partly(q);
+                self.escape(n);
+                self.write(at, p, if let Val::Bits(n) = n { n } else { ALL })
+            },
+            Fill(p, b, n) => {
+                self.partly(p);
+                self.escape(b);
+                self.escape(n);
+                self.write(at, p, if let Val::Bits(n) = n { n } else { ALL })
+            },
+            Inst::Call(_, _, g, run) => {
+                if calls.is_wild(g) {
+                    self.write(at, Val::Undef, ALL)
+                } else if calls.frees(g) {
+                    self.wild.push(Write { block: at, ..FREED })
+                };
+                for &v in run.of(&a.args), n in 0.. {
+                    if calls.keeps(g, n) { self.escape(v) } else { self.partly(v) };
+                    if calls.writes(g, n) && v is Val::Reg(_) | Val::Param(_) | Val::Slot(_) {
+                        self.write(at, v, ALL)
+                    }
+                }
+            },
+            Inst::Runtime(_, g, run) => {
+                for &v in run.of(&a.args) { self.escape(v) };
+                if !is_quiet(g) {
+                    self.write(at, Val::Undef, ALL)
+                } else if is_freeing(g) {
+                    self.wild.push(Write { block: at, ..FREED })
+                }
+            },
+            _ => {
+                each_operand(i, &a.args, |v| self.escape(v));
+                if is_shared(i) { self.write(at, Val::Undef, ALL) }
+            },
+        }
+    }
+
+    // `d` is an address past `p`, by `by` bytes where that is known.
+    fn derive(&mut self, d: Reg, p: Val, by: Option<u64>) with Panic {
+        let k = usize::from(d.0);
+        if let Some(s) = self.slot_of(p) {
+            self.in_slot[k] = Some(s);
+            self.known(s).odd = true
+        };
+        let (base, at) = self.root(p);
+        self.past[k] = match by {
+            Some(n) if at != ALL => (base, at +% n),
+            _ => (base, ALL),
+        }
+    }
+
+    // What `p` is past, and by how much; `ALL` where that is not known.
+    fn root(&self, p: Val) -> (Val, u64) with Panic {
+        if let Val::Reg(r) = p {
+            let was = self.past[usize::from(r.0)];
+            if was.0 is Val::Undef { (p, 0) } else { was }
+        } else {
+            (p, 0)
+        }
+    }
+
+    // Block `at` writes `len` bytes at `p`.
+    fn write(&mut self, at: usize, p: Val, len: u64) with Alloc, Panic {
+        if self.is_still(p) { return };
+        if let Some(s) = self.slot_of(p) { self.mark(s, at.wrap::<u32>()) };
+        let (base, off) = self.root(p);
+        self.wild.push(
+            if off == ALL {
+                Write { block: at, base, at: 0, len: ALL }
+            } else {
+                Write { block: at, base, at: off, len }
+            },
+        )
+    }
+
+    // Block `at` writes to `s`.
+    fn mark(&mut self, s: Slot, at: u32) with Alloc, Panic {
+        let row = self.blocks.len().wrap::<u32>();
+        let last = self.known(s).last;
+        if last == NONE {
+            self.known(s).first = row
+        } else {
+            let last = &mut self.blocks[usize::from(last)];
+            if last.0 == at { return };
+            last.1 = row
+        };
+        self.known(s).last = row;
+        self.blocks.push((at, NONE))
+    }
+
+    // The last block on every way to those that read `r` but the one that writes it.
+    pub fn read_in(&self, r: Reg) -> Option<usize> with Panic {
+        self.read_in[usize::from(r.0)]
+    }
+
+    // The block that writes `r`.
+    pub fn written_in(&self, r: Reg) -> usize with Panic {
+        self.written_in[usize::from(r.0)]
+    }
+
+    fn known(&mut self, s: Slot) -> &mut Known with Panic {
+        &mut self.slots[usize::from(s.0)]
+    }
+
+    // The slot `v` is an address in.
+    pub fn slot_of(&self, v: Val) -> Option<Slot> with Panic {
+        match v {
+            Val::Slot(s) => Some(s),
+            Val::Reg(r) => self.in_slot[usize::from(r.0)],
+            Val::Param(n) if n < 64 && self.own >> n & 1 == 1 => Some(Slot(n + self.named)),
+            Val::Param(n) if n < 64 && self.frozen >> n & 1 == 1 => Some(self.still()),
+            _ => None,
+        }
+    }
+
+    // The slot only code that names it writes to, if `v` is an address in one.
+    pub fn private(&self, v: Val) -> Option<Slot> with Panic {
+        let s = self.slot_of(v)?;
+        if self.slots[usize::from(s.0)].escapes { None } else { Some(s) }
+    }
+
+    fn still(&self) -> Slot with Panic {
+        Slot(self.named + STILL.wrap::<u32>())
+    }
+
+    // Whether nothing writes at `v`, nor at what is reached from there, while the function runs.
+    pub fn is_still(&self, v: Val) -> Bool with Panic {
+        self.frozen != 0 && self.slot_of(v) == Some(self.still())
+    }
+
+    // The register `d` is an address read there.
+    pub fn stay(&mut self, d: Reg) with Panic {
+        self.place(d, self.still())
+    }
+
+    // How `s` is held where it is one variable: only loaded and stored whole, and always as that.
+    pub fn variable(&self, s: Slot) -> Option<Rep> with Panic {
+        let k = &self.slots[usize::from(s.0)];
+        if k.escapes || k.odd { None } else { Some(k.rep) }
+    }
+
+    // Whether nothing stores to `s` by its name.
+    pub fn is_unset(&self, s: Slot) -> Bool with Panic {
+        self.slots[usize::from(s.0)].stores == 0
+    }
+
+    // Whether a block from `first` to `last` writes to `s`, which is private.
+    pub fn is_written(&self, s: Slot, first: usize, last: usize) -> Bool with Panic {
+        let k = &self.slots[usize::from(s.0)];
+        if k.first == NONE || usize::from(self.blocks[usize::from(k.last)].0) < first {
+            return false
+        };
+        let row = k.first;
+        while row != NONE {
+            let (at, next) = self.blocks[usize::from(row)];
+            if usize::from(at) >= first { return usize::from(at) <= last };
+            row = next
+        }
+        false
+    }
+
+    // Whether a block from `first` to `last` calls something.
+    pub fn is_calling(&self, first: usize, last: usize) -> Bool with Panic {
+        let k = self.calls.partition_point(|b| *b < first);
+        k < self.calls.len() && self.calls[k] <= last
+    }
+
+    // The writes of the blocks from `first` to `last`.
+    pub fn written(&self, first: usize, last: usize) -> &[Write] with Panic {
+        let from = self.wild.partition_point(|w| w.block < first);
+        let rest = &self.wild[from..];
+        &rest[..rest.partition_point(|w| w.block <= last)]
+    }
+
+    // A register of the pass's own, an address in `s`.
+    pub fn add(&mut self, s: Option<Slot>) with Alloc {
+        self.in_slot.push(s)
+    }
+
+    // Has `r` be an address in `s`.
+    pub fn place(&mut self, r: Reg, s: Slot) with Panic {
+        self.in_slot[usize::from(r.0)] = Some(s)
+    }
+
+    fn escape(&mut self, v: Val) with Panic {
+        // Who else has an address there does not write either.
+        if self.is_still(v) { return };
+        if let Some(s) = self.slot_of(v) { self.known(s).escapes = true }
+    }
+
+    fn partly(&mut self, v: Val) with Panic {
+        if let Some(s) = self.slot_of(v) { self.known(s).odd = true }
+    }
+
+    // `p` is read or written as an `r`.
+    fn access(&mut self, p: Val, r: Rep) with Panic {
+        let Some(s) = self.slot_of(p) else { return };
+        let k = self.known(s);
+        if !(p is Val::Slot(_)) || k.seen && k.rep != r { k.odd = true };
+        k.seen = true;
+        k.rep = r
+    }
+}

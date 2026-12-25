@@ -1,0 +1,32 @@
+// Which functions still run once others were written in the place of their calls. Of the rest the
+// code goes, and the number stays.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use native::mir::{FunId, Inst, Mir, Run, Val};
+use opt::body::{each_operand};
+use place::{NOWHERE};
+
+// Empties each function of `m` that nothing reaches from `start` or from what C calls
+pub fn emptied(m: &mut Mir, start: Option<FunId>) with Alloc, Panic {
+    let met: BitSet<FunId> = BitSet::new();
+    let left: Buf<FunId> = Buf::new();
+    let reach = |g: FunId| if met.insert(g) { left.push(g) };
+    if let Some(f) = start { reach(f) };
+    for &e in &m.exports { reach(e.fun) };
+    for &h in &m.held { if let Val::Fun(g) = h.val { reach(g) } };
+    while let Some(f) = left.pop() {
+        for i in m.funs.at(f).code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = *i { if met.insert(g) { left.push(g) } };
+            each_operand(
+                i,
+                &m.args,
+                |v| if let Val::Fun(g) = v { if met.insert(g) { left.push(g) } },
+            )
+        }
+    }
+    // One code for them all.
+    let none = Run { at: m.code.len(), len: 1 };
+    m.places.push((none.at, NOWHERE));
+    m.code.push(Inst::Unreachable);
+    for f in m.funs.ids() { if !met.contains(f) { m.funs.at_mut(f).code = none } }
+}

@@ -1,0 +1,131 @@
+// Values that were computed already: a table of what instructions answer, by what they do and what
+// to, each with the block it stands in.
+//
+// An entry gives way to the next that falls on it, so the table is one read and one write for an
+// instruction and never grows; what it forgets is computed again.
+use std::buf::{Buf};
+use std::cmp::{Ordinal};
+use native::mir::{Inst, Reg, Rep, Val};
+use opt::ways::{Ways};
+
+// Two instructions of equal keys answer the same.
+struct Key: forget copy {
+    what: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+struct Entry: forget copy {
+    key: Key,
+    reg: Reg,
+    block: usize,
+    // Which function's it is.
+    turn: u32,
+}
+
+pub struct Numbers {
+    entries: Buf<Entry>,
+    turn: u32,
+}
+
+const ROOM: usize = 1024;
+
+impl Numbers {
+    pub fn new() -> Numbers with Alloc {
+        let entries: Buf<Entry> = Buf::new();
+        let key = Key { what: 0, a: 0, b: 0, c: 0 };
+        entries.resize(ROOM, Entry { key, reg: Reg(0), block: 0, turn: 0 });
+        Numbers { entries, turn: 0 }
+    }
+
+    // Forgets all, for another function.
+    pub fn clear(&mut self) {
+        self.turn = self.turn +% 1
+    }
+
+    // The register that has what `i` answers and the block it was written in, if known; if not, or
+    // where that block is not on every way to `block`, where `i` stands, `i`'s own from now on.
+    pub fn known(&mut self, i: &Inst, d: Reg, block: usize, ways: &Ways) -> Option<Reg> with Panic {
+        self.look(key(i)?, d, block, ways)
+    }
+
+    // The register that has what is `at` bytes past `base`, an `r`, all through the loop entered
+    // from `block`; if none is known `d` from now on.
+    pub fn loaded(
+        &mut self,
+        base: Val,
+        at: u64,
+        r: Rep,
+        d: Reg,
+        block: usize,
+        ways: &Ways,
+    ) -> Option<Reg> with Panic {
+        let what = 11 | (held(r) << 16);
+        let key = Key { what, a: named(base)?, b: at, c: u64::from(block) + 1 };
+        self.look(key, d, block, ways)
+    }
+
+    fn look(&mut self, key: Key, d: Reg, block: usize, ways: &Ways) -> Option<Reg> with Panic {
+        let h = (key.what *% 0x9E37_79B9_7F4A_7C15) ^ (key.a *% 0xC2B2_AE3D_27D4_EB4F) ^ (key.b *% 0x1656_67B1_9E37_79F9) ^ (key.c *% 0xD6E8_FEB8_6659_FD93);
+        let e = &mut self.entries[(h ^ (h >> 32)).wrap::<usize>() & (ROOM - 1)];
+        let k = e.key;
+        let same = k.what == key.what && k.a == key.a && k.b == key.b && k.c == key.c;
+        if same && e.turn == self.turn && ways.is_over(e.block, block) { return Some(e.reg) };
+        *e = Entry { key, reg: d, block, turn: self.turn };
+        None
+    }
+}
+
+fn key(i: &Inst) -> Option<Key> {
+    // Where the representation is no question.
+    let any = Rep::Ptr;
+    let two = |kind: u64, o: usize, r: Rep, s: Rep, a: Val, b: Val| {
+        let what = kind | (u64::from(o) << 8) | (held(r) << 16) | (held(s) << 40);
+        Some(Key { what, a: named(a)?, b: named(b)?, c: 0 })
+    };
+    match *i {
+        Offset(_, p, k, s) => Some(Key { c: s, ..two(1, 0, any, any, p, k)? }),
+        Within(_, p, k, s) => Some(Key { c: s, ..two(2, 0, any, any, p, k)? }),
+        Inst::Bin(_, o, r, a, b) => two(3, o.ordinal(), r, r, a, b),
+        Inst::Un(_, o, r, a) => two(4, o.ordinal(), r, r, a, Val::Null),
+        Inst::Test(_, o, r, a, b) => two(5, o.ordinal(), r, r, a, b),
+        Inst::Cast(_, o, r, s, a) => two(6, o.ordinal(), r, s, a, Val::Null),
+        Inst::Select(_, r, c, a, b) => Some(Key { c: named(c)?, ..two(7, 0, r, r, a, b)? }),
+        Pair(_, a, b) => two(8, 0, any, any, a, b),
+        First(_, a) => two(9, 0, any, any, a, Val::Null),
+        Second(_, a) => two(10, 0, any, any, a, Val::Null),
+        _ => None,
+    }
+}
+
+fn held(r: Rep) -> u64 {
+    match r {
+        Lanes(n, w) => 0x20 | (u64::from(n) << 10) | u64::from(w),
+        Truths(n, w) => 0x200 | (u64::from(n) << 10) | u64::from(w),
+        Reals(n, w) => 0x100 | (u64::from(n) << 10) | u64::from(w),
+        _ => u64::from(r.ordinal()),
+    }
+}
+
+// `v` as one word; none for a constant that has no room in it.
+fn named(v: Val) -> Option<u64> {
+    let (kind, n) = match v {
+        Val::Reg(r) => (0u64, u64::from(r.0)),
+        Val::Param(n) => (1, u64::from(n)),
+        Val::Bits(n) => (2, n),
+        Val::Real(n) => (3, n.rotate_right(4)),
+        Val::Null => (4, 0),
+        Val::Slot(s) => (5, u64::from(s.0)),
+        Val::Text(t) => (6, u64::from(t.0)),
+        Val::Global(g) => (7, u64::from(g.0)),
+        Val::Fun(g) => (8, u64::from(g.0)),
+        Val::Runtime(g) => (9, u64::from(g.ordinal())),
+        Val::Undef => return None,
+    };
+    match n >> 60 {
+        0 => Some(n << 4 | kind),
+        15 if v is Val::Bits(_) => Some(n << 4 | 10),
+        _ => None,
+    }
+}

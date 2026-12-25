@@ -1,0 +1,203 @@
+// What the variables of a body hold as it is written: slots that are only loaded and stored whole,
+// by their names alone.
+//
+// A variable holds at the end of a block what the last store on every way to it left, unless
+// another store may come between: where ways join that bring different values, or where a loop goes
+// round again. There it holds what it is loaded as, which is one value from the join on; no store
+// goes, so it can be loaded wherever that is asked.
+use std::buf::{Buf};
+use native::mir::{Slot, Val};
+use opt::blocks::{Blocks};
+use opt::survey::{Survey};
+use opt::ways::{Ways};
+
+// What a variable holds from the end of a block on.
+pub struct Held: forget copy {
+    // `Undef` where no register has it.
+    pub val: Val,
+    // The block where what it holds was joined, if it was: at each place that says the same it is
+    // the same.
+    join: u32,
+}
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+struct Row: forget copy {
+    block: u32,
+    held: Held,
+    // The one before it, of a block no later.
+    prev: u32,
+}
+
+pub struct Vars {
+    rows: Buf<Row>,
+    // The last row of each, and how many of them the body had before.
+    last: Buf<u32>,
+    count: usize,
+}
+
+// How many joins past one another are looked behind.
+const DEEP: u32 = 24;
+
+impl Held {
+    fn is(self, o: Held) -> Bool {
+        self.join != NONE && self.join == o.join || !(self.val is Val::Undef) && self.val == o.val
+    }
+
+    // Whether it was joined, and so is what it is loaded as.
+    pub fn is_joined(self) -> Bool {
+        self.join != NONE
+    }
+}
+
+impl Vars {
+    pub fn new() -> Vars with Alloc {
+        Vars { rows: Buf::new(), last: Buf::new(), count: 0 }
+    }
+
+    // For a body of `count` slots.
+    pub fn start(&mut self, count: usize) with Alloc {
+        self.rows.clear();
+        self.last.clear();
+        self.last.resize(count, NONE);
+        self.count = count
+    }
+
+    // Counts one that the pass makes, for what is written and read in one turn of any loop that is
+    // entered by its first block.
+    pub fn grow(&mut self) with Alloc {
+        self.last.push(NONE)
+    }
+
+    // Block `b`, the one being written, stores `v` to `s`.
+    pub fn store(&mut self, s: Slot, b: usize, v: Val) with Alloc, Panic {
+        self.add(s, b, Held { val: v, join: NONE })
+    }
+
+    // Block `b`, the one being written, loaded `v` from `s`, which held `was`.
+    pub fn load(&mut self, s: Slot, b: usize, v: Val, was: Held) with Alloc, Panic {
+        self.add(s, b, Held { val: v, ..was })
+    }
+
+    // Puts a row for block `b` after those of no later ones.
+    fn add(&mut self, s: Slot, b: usize, held: Held) with Alloc, Panic {
+        let row = self.rows.len().wrap::<u32>();
+        let block = b.wrap::<u32>();
+        let k = usize::from(s.0);
+        let after = NONE;
+        let at = self.last[k];
+        while at != NONE && self.rows[usize::from(at)].block > block {
+            after = at;
+            at = self.rows[usize::from(at)].prev
+        };
+        self.rows.push(Row { block, held, prev: at });
+        if after == NONE { self.last[k] = row } else { self.rows[usize::from(after)].prev = row }
+    }
+
+    // What `s` holds at the end of `b`, or where the code is if that is being written; `None` where
+    // nothing was stored on any way there.
+    pub fn at(
+        &mut self,
+        s: Slot,
+        b: usize,
+        ways: &Ways,
+        all: &Blocks,
+        of: &Survey,
+    ) -> Option<Held> with Alloc, Panic {
+        self.reach(s, b, ways, all, of, 0)
+    }
+
+    fn reach(
+        &mut self,
+        s: Slot,
+        b: usize,
+        ways: &Ways,
+        all: &Blocks,
+        of: &Survey,
+        deep: u32,
+    ) -> Option<Held> with Alloc, Panic {
+        // The last row of a block on every way here, others passed over.
+        let row = self.last[usize::from(s.0)];
+        let passed = !all.plain;
+        while row != NONE {
+            let from = usize::from(self.rows[usize::from(row)].block);
+            if ways.is_over(from, b) { break };
+            passed |= from < b;
+            row = self.rows[usize::from(row)].prev
+        };
+        let (start, held) = if row == NONE {
+            (0, None)
+        } else {
+            let r = self.rows[usize::from(row)];
+            (usize::from(r.block), Some(r.held))
+        };
+        // Whether a loop around both turns with it changed.
+        let again = false;
+        let l = all.loop_of(b);
+        while let Some(k) = l {
+            let is = all.loops[k];
+            if is.head <= start { break };
+            again |= usize::from(s.0) < self.count && of.is_written(s, is.head, is.last);
+            l = if again { None } else { is.outer }
+        };
+        if !passed && !again { return held };
+        // Up the blocks on every way here to where ways that differ join.
+        let x = b;
+        while start < x {
+            // One the pass makes has a value for each way in where there are several.
+            let changes = usize::from(s.0) < self.count || !all.plain;
+            if changes && turns(all, of, s, x) { return self.join(s, x, b) };
+            let up = ways.above(x) ?? break;
+            if ways.lone(x).is_none() && self.is_between(s, up, x) {
+                if deep == DEEP { return self.join(s, x, b) };
+                let all_hold: Option<Held> = None;
+                let first = true;
+                for p in ways.from(x) {
+                    let h = self.reach(s, p, ways, all, of, deep + 1);
+                    match (h, all_hold) {
+                        (Some(h), None) if first => all_hold = Some(h),
+                        (Some(h), Some(g)) if h.is(g) => {
+                            // Of two registers that have it neither is known here.
+                            if h.val != g.val { all_hold = Some(Held { val: Val::Undef, ..g }) }
+                        },
+                        _ => return self.join(s, x, b),
+                    };
+                    first = false
+                };
+                if let Some(h) = all_hold { self.add(s, b, h) };
+                return all_hold
+            };
+            x = up
+        };
+        if let Some(h) = held { self.add(s, b, h) };
+        held
+    }
+
+    // Whether a row of `s` is of a block after `up` and before `x`.
+    fn is_between(&self, s: Slot, up: usize, x: usize) -> Bool with Panic {
+        let row = self.last[usize::from(s.0)];
+        while row != NONE {
+            let r = self.rows[usize::from(row)];
+            let b = usize::from(r.block);
+            if b <= up { return false };
+            if b < x { return true };
+            row = r.prev
+        }
+        false
+    }
+
+    // `s` was joined at `x`, and holds that at the end of `b`.
+    fn join(&mut self, s: Slot, x: usize, b: usize) -> Option<Held> with Alloc, Panic {
+        let h = Held { val: Val::Undef, join: x.wrap::<u32>() };
+        self.add(s, b, h);
+        Some(h)
+    }
+}
+
+// Whether a loop goes back to block `x` in which `s` is stored to.
+fn turns(all: &Blocks, of: &Survey, s: Slot, x: usize) -> Bool with Panic {
+    // Where a loop is entered past its first block not all ways are seen.
+    if !all.plain { return !all.is_lone(x) };
+    let l = all.loops[all.loop_of(x) ?? return false];
+    l.head == x && of.is_written(s, x, l.last)
+}

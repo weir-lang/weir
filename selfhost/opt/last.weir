@@ -1,0 +1,214 @@
+// What is done to a function last: what the machine does sooner in another way, once nothing is left
+// to learn from how it was said.
+//
+// The address of an element whose size is none that an access can count an index by has its index
+// made one of a size that is, once for all the addresses that the block makes of it. Whether a
+// constant divides a number is asked without dividing, and what is left of one is taken from the
+// quotient where the block makes that too.
+use std::buf::{Buf};
+use native::mir::{Bin, Inst, Reg, Rep, Test, Val};
+use opt::body::{Body, each_operand};
+use opt::fold::{low};
+
+// The most an access multiplies an index by.
+const MOST: u64 = 8;
+
+// An index `of`, `by` times which is in `is`.
+struct Scaled: forget copy {
+    of: Val,
+    by: u64,
+    is: Reg,
+}
+
+// The quotient `is` of `of` by `by`.
+struct Quotient: forget copy {
+    signed: Bool,
+    rep: Rep,
+    of: Val,
+    by: u64,
+    is: Reg,
+}
+
+impl Quotient {
+    // Whether `r` is what is left there.
+    fn is_beside(&self, r: &Rest) -> Bool {
+        self.signed == r.signed && self.rep == r.rep && self.of == r.of && self.by == r.by
+    }
+}
+
+// The remainder `reg` of `of` by `by`, and how many read it.
+struct Rest: forget copy {
+    reg: Reg,
+    signed: Bool,
+    rep: Rep,
+    of: Val,
+    by: u64,
+    uses: u32,
+}
+
+// Writes to `b` the body `a` with those made so; whether it has any, for else `b` holds nothing.
+pub fn last(a: &Body, b: &mut Body) -> Bool with Alloc, Panic {
+    let rests = rests(a);
+    if !a.code.iter().any(|i| parts(*i).is_some() || rest(*i).is_some()) { return false };
+    b.starts_as(a);
+    let made: Buf<Scaled> = Buf::new();
+    // Those of the block, made or, where a remainder needs one before, made there.
+    let quotients: Buf<Quotient> = Buf::new();
+    let row = 0usize;
+    for &i in &a.code, k in 0usize.. {
+        b.follow(&a.places, &mut row, k);
+        if i is Inst::Label(_) {
+            made.clear();
+            quotients.clear()
+        };
+        if let Some(q) = quotient(i) {
+            if quotients.iter().any(|p| p.is == q.is) { continue };
+            quotients.push(q)
+        };
+        if let Some(r) = rest(i) {
+            if rests.iter().any(|s| s.reg == r.reg) { continue };
+            let q = quotients.iter().find(|q| q.is_beside(&r)).copied();
+            if q.is_none() {
+                q = coming(&a.code[k + 1..], &r);
+                if let Some(q) = q {
+                    let o = if q.signed { Bin::DivS } else { Bin::DivU };
+                    b.put(Inst::Bin(q.is, o, q.rep, q.of, Val::Bits(q.by)));
+                    quotients.push(q)
+                }
+            };
+            if let Some(q) = q {
+                let whole = b.reg();
+                b.put(Inst::Bin(whole, Bin::Mul, r.rep, Val::Reg(q.is), Val::Bits(r.by)));
+                b.put(Inst::Bin(r.reg, Bin::Sub, r.rep, r.of, Val::Reg(whole)));
+                continue
+            }
+        };
+        if let Inst::Test(d, o, _, Val::Reg(v), _) = i {
+            if let Some(&r) = rests.iter().find(|r| r.reg == v) {
+                divides(b, d, o, r);
+                continue
+            }
+        };
+        let Some((of, by, scale)) = parts(i) else {
+            b.push(i, &a.args, &a.cases);
+            continue
+        };
+        let is = match made.iter().position(|s| s.of == of && s.by == by) {
+            Some(n) => made[n].is,
+            None => {
+                let is = b.reg();
+                b.put(Inst::Bin(is, Bin::Mul, Rep::I64, of, Val::Bits(by)));
+                made.push(Scaled { of, by, is });
+                is
+            },
+        };
+        let k = Val::Reg(is);
+        b.put(match i {
+            Inst::Offset(d, p, _, _) => Inst::Offset(d, p, k, scale),
+            Within(d, p, _, _) => Within(d, p, k, scale),
+            _ => i,
+        })
+    };
+    true
+}
+
+// The index of an address of such an element, and the two factors of the element's size, the second
+// one that an access has.
+fn parts(i: Inst) -> Option<(Val, u64, u64)> {
+    let (Inst::Offset(_, _, k, s) | Within(_, _, k, s)) = i else { return None };
+    if !(k is Val::Reg(_) | Val::Param(_)) || s == 0 { return None };
+    let (by, scale) = (s, 1u64);
+    while by % 2 == 0 && scale < MOST {
+        by /= 2;
+        scale = scale *% 2
+    };
+    if by == 1 { None } else { Some((k, by, scale)) }
+}
+
+// What `i` divides and by what constant, if it does: none that is a power of two, which is as soon
+// asked of the low bits, or below 0.
+fn divided(i: Inst) -> Option<(Reg, Bin, Rep, Val, u64)> with Panic {
+    let Inst::Bin(d, o, rep, of, Val::Bits(n)) = i else { return None };
+    if !(o is DivS | DivU | RemS | RemU) || !(rep is I32 | I64) { return None };
+    let w = bits(rep);
+    let by = low(n, w);
+    if by.count_ones() < 2 || o is DivS | RemS && by >> (w - 1) != 0 { return None };
+    Some((d, o, rep, of, by))
+}
+
+fn quotient(i: Inst) -> Option<Quotient> with Panic {
+    let (is, o, rep, of, by) = divided(i)?;
+    if o is DivS | DivU { Some(Quotient { signed: o is DivS, rep, of, by, is }) } else { None }
+}
+
+fn rest(i: Inst) -> Option<Rest> with Panic {
+    let (reg, o, rep, of, by) = divided(i)?;
+    if o is DivS | DivU { return None };
+    Some(Rest { reg, signed: o is RemS, rep, of, by, uses: 0 })
+}
+
+// The quotient beside `r` that `code` makes before its block ends.
+fn coming(code: &[Inst], r: &Rest) -> Option<Quotient> with Panic {
+    for &i in code {
+        if i is Inst::Label(_) { return None };
+        if let Some(q) = quotient(i) { if q.is_beside(r) { return Some(q) } }
+    }
+    None
+}
+
+// The remainders of which all that is asked, once, is whether there is any.
+fn rests(a: &Body) -> Buf<Rest> with Alloc, Panic {
+    let out: Buf<Rest> = Buf::new();
+    for &i in &a.code { if let Some(r) = rest(i) { out.push(r) } };
+    if out.is_empty() { return out };
+    for i in &a.code {
+        let asks = if let Inst::Test(_, Test::Eq | Test::Ne, _, Val::Reg(v), Val::Bits(0)) = *i {
+            Some(v)
+        } else {
+            None
+        };
+        each_operand(i, &a.args, |v| {
+            let Val::Reg(v) = v else { return };
+            // One that anything else reads is made all the same.
+            for r in &mut out { if r.reg == v { r.uses += if asks == Some(v) { 1 } else { 2 } } }
+        })
+    };
+    out.retain(|r| r.uses == 1);
+    out
+}
+
+fn bits(r: Rep) -> u64 {
+    if r is I32 { 32 } else { 64 }
+}
+
+// Has `d` say whether `r` is 0, or is not, as `o` asks. What the odd part of a constant divides are
+// the numbers that its inverse makes small ones of, those of its even part having no low bits set:
+// with them turned to the top, they are the small ones again. Signed ones are small on both sides
+// of 0, so half of them is added.
+fn divides(b: &mut Body, d: Reg, o: Test, r: Rest) with Alloc, Panic {
+    let w = bits(r.rep);
+    let turn = u64::from(r.by.trailing_zeros());
+    let odd = r.by >> turn;
+    // Each step doubles how many of the low bits are right, of which the first 3 are.
+    let inverse = odd;
+    for _ in 0..5 { inverse = inverse *% (2 -% odd *% inverse) };
+    let all = low(u64::MAX, w);
+    let half = if r.signed { (all >> 1) / odd >> turn << turn } else { 0 };
+    let most = if r.signed { half * 2 >> turn } else { all / r.by };
+    let v = b.reg();
+    b.put(Inst::Bin(v, Bin::Mul, r.rep, r.of, Val::Bits(low(inverse, w))));
+    let step = |v: Reg, o: Bin, n: u64| {
+        if n == 0 { return v };
+        let to = b.reg();
+        b.put(Inst::Bin(to, o, r.rep, Val::Reg(v), Val::Bits(n)));
+        to
+    };
+    let v = step(step(v, Bin::Add, half), Bin::RotateRight, turn);
+    b.put(
+        if o is Test::Eq {
+            Inst::Test(d, LeU, r.rep, Val::Reg(v), Val::Bits(most))
+        } else {
+            Inst::Test(d, LtU, r.rep, Val::Bits(most), Val::Reg(v))
+        },
+    )
+}

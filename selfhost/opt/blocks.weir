@@ -1,0 +1,193 @@
+// The blocks of a body in `opt::order`'s order: which go to which, which stand on every way to
+// which, and the loops.
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::id::{IdMap};
+use native::mir::{Inst, Label};
+use opt::body::{Body};
+
+// A loop: the block it goes back to, the last that goes back there, and the loop it is in. Its
+// blocks are those from the first to the last, as `opt::order` puts them.
+pub struct Loop: forget copy {
+    pub head: usize,
+    pub last: usize,
+    pub outer: Option<usize>,
+}
+
+pub struct Blocks {
+    // The block each label starts.
+    of: IdMap<Label, usize>,
+    // Where each block's code starts.
+    starts: Buf<usize>,
+    // The jumps, each from a block to a block.
+    jumps: Buf<(usize, usize)>,
+    // How many lead to each block, and the last block on every way to it; none yet known is `NONE`.
+    refs: Buf<u32>,
+    over: Buf<usize>,
+    pub loops: Buf<Loop>,
+    // The innermost loop each block is in.
+    inner: Buf<Option<usize>>,
+    // Whether each loop is entered by its first block alone.
+    pub plain: Bool,
+}
+
+const NONE: usize = 0xFFFF_FFFF;
+
+impl Blocks {
+    pub fn new() -> Blocks with Alloc {
+        Blocks {
+            of: IdMap::new(),
+            starts: Buf::new(),
+            jumps: Buf::new(),
+            refs: Buf::new(),
+            over: Buf::new(),
+            loops: Buf::new(),
+            inner: Buf::new(),
+            plain: true,
+        }
+    }
+
+    pub fn read(&mut self, a: &Body) with Alloc, Panic {
+        self.of.clear();
+        self.jumps.clear();
+        self.refs.clear();
+        self.over.clear();
+        self.plain = true;
+        self.refs.push(1);
+        self.starts.clear();
+        self.starts.push(0);
+        for i in &a.code, at in 0.. {
+            if let Inst::Label(l) = *i {
+                self.of.insert(l, self.refs.len());
+                self.starts.push(at);
+                self.refs.push(0)
+            }
+        }
+        for b in 0..self.starts.len() {
+            // The one jump of a block is its last instruction.
+            let end = if b + 1 < self.starts.len() { self.starts[b + 1] } else { a.code.len() };
+            match a.code[end - 1] {
+                Jump(l) => self.jump(b, l),
+                Branch(_, x, y) | Unwinds(_, x, y) => {
+                    self.jump(b, x);
+                    self.jump(b, y)
+                },
+                Switch(_, _, run, l) => {
+                    for c in run.of(&a.cases) { self.jump(b, c.to) };
+                    self.jump(b, l)
+                },
+                _ => (),
+            }
+        }
+        self.over.resize(self.refs.len(), NONE);
+        self.over[0] = 0;
+        let _ = self.settle();
+        self.find();
+        // Once is enough where each loop has one way in.
+        if !self.plain { while self.settle() {} }
+    }
+
+    // Finds the last block on every way to each, by those of the blocks that go there; whether one
+    // is another than before.
+    fn settle(&mut self) -> Bool with Panic {
+        let more = false;
+        for k in 0..self.jumps.len() {
+            let (from, to) = self.jumps[k];
+            let was = self.over[to];
+            let is = if was == NONE { from } else { self.meet(was, from) };
+            if is != was {
+                self.over[to] = is;
+                more = true
+            }
+        }
+        more
+    }
+
+    // Finds the loops.
+    fn find(&mut self) with Alloc, Panic {
+        self.loops.clear();
+        self.inner.clear();
+        self.inner.resize(self.refs.len(), None);
+        // For now the last block that goes back to each, as a loop of its own number.
+        for &(from, to) in &self.jumps {
+            if to <= from {
+                self.inner[to] = Some(from);
+                self.plain &= self.is_over(to, from)
+            }
+        };
+        if self.inner.iter().all(|l| l.is_none()) { return };
+        let open: Option<usize> = None;
+        for b in 0..self.inner.len() {
+            while let Some(l) = open {
+                if b <= self.loops[l].last { break };
+                open = self.loops[l].outer
+            };
+            if let Some(last) = self.inner[b] {
+                // One that ends past the loop it starts in has that one last as long.
+                let around = open;
+                while let Some(l) = around {
+                    self.loops[l].last = max(self.loops[l].last, last);
+                    around = self.loops[l].outer
+                };
+                self.loops.push(Loop { head: b, last, outer: open });
+                open = Some(self.loops.len() - 1)
+            };
+            self.inner[b] = open
+        }
+    }
+
+    // How many there are.
+    pub fn count(&self) -> usize {
+        self.refs.len()
+    }
+
+    // The innermost loop `b` is in, by its place in `loops`.
+    pub fn loop_of(&self, b: usize) -> Option<usize> with Panic {
+        self.inner[b]
+    }
+
+    // Whether a loop goes back to `b`.
+    pub fn is_head(&self, b: usize) -> Bool with Panic {
+        if let Some(l) = self.inner[b] { self.loops[l].head == b } else { false }
+    }
+
+    fn jump(&mut self, from: usize, l: Label) with Alloc, Panic {
+        let to = self.block(l);
+        self.refs[to] += 1;
+        self.jumps.push((from, to))
+    }
+
+    // The last block on every way to both.
+    pub fn meet(&self, a: usize, b: usize) -> usize with Panic {
+        let (a, b) = (a, b);
+        while a != b { if a > b { a = self.over[a] } else { b = self.over[b] } }
+        a
+    }
+
+    // The block `l` starts.
+    pub fn block(&self, l: Label) -> usize with Panic {
+        *self.of.get(l).expect("a label's block")
+    }
+
+    // The last block on every way to `b` but itself.
+    pub fn above(&self, b: usize) -> usize with Panic {
+        self.over[b]
+    }
+
+    // Where the code of `b` starts.
+    pub fn start(&self, b: usize) -> usize with Panic {
+        self.starts[b]
+    }
+
+    // Whether one jump alone leads to `b`.
+    pub fn is_lone(&self, b: usize) -> Bool with Panic {
+        self.refs[b] == 1
+    }
+
+    // Whether every way to `b` goes through `a`.
+    pub fn is_over(&self, a: usize, b: usize) -> Bool with Panic {
+        let b = b;
+        while b > a { b = self.over[b] }
+        a == b
+    }
+}

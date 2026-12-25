@@ -1,0 +1,293 @@
+// What `opt` leaves of small functions: that what it can know of is gone, and that where one thing
+// is otherwise it is not. Each says the same after it, by `native::model`.
+//
+//   weir test --native selfhost/opt/left_test.weir
+use std::buf::{Buf};
+use std::result::{catch};
+use std::test::{assert_eq, assert_eq_ref};
+use ast::{InlineHint};
+use many::{Alone};
+use native::mir::{Bin, Build, Code, FunId, Inst, Label, Mir, Rep, Rmw, Rt, Test, Val};
+use native::mir::{bin, load, offset, past, test};
+use native::model::{World, run};
+use opt::program::{shortened};
+
+fn heard(m: &Mir) -> Buf<u64> with Alloc, Panic {
+    let r = catch(|| {
+        let w = World::new(m, true);
+        let floor = w.free;
+        run(m, &mut w, FunId(0), &[], floor);
+        let World { heard, .. } = w;
+        heard
+    });
+    match r {
+        Ok(h) => h,
+        Err(why) => Panic.panic(why),
+    }
+}
+
+// The code of function `f` of `m`, which starts at its first, once it is shortened.
+fn left(m: Mir, f: FunId) -> Buf<Inst> with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    let was = heard(&m);
+    {
+        with Alone;
+        shortened(&mut m, Some(FunId(0)))
+    };
+    assert_eq_ref(&heard(&m), &was);
+    Buf::from_slice(m.funs.at(f).code.of(&m.code))
+}
+
+fn count(code: &[Inst], is: fn(&Inst) -> Bool) -> usize {
+    let n = 0;
+    for i in code { if is(i) { n +%= 1 } };
+    n
+}
+
+fn say(v: Val) with Code {
+    runtime(Rt::OutUint, &[v], None)
+}
+
+fn back() with Code {
+    put(Inst::Return(Val::Null, None))
+}
+
+// Does what another thread may be waiting for: what `g` holds is not known after it.
+fn forgotten(g: Val) with Code {
+    put(Inst::Exchange(reg(), Rmw::Add, I64, g, Val::Bits(0), SeqCst))
+}
+
+// Goes on at `l`, from here too.
+fn at(l: Label) with Code {
+    put(Inst::Jump(l));
+    put(Inst::Label(l))
+}
+
+// Says whether a remainder of 100, doubled, is below `most`.
+fn doubled(most: u64) -> usize with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(8, 8));
+        let n = bin(
+            Bin::Mul,
+            I64,
+            bin(Bin::RemU, I64, load(I64, g, 8), Val::Bits(100)),
+            Val::Bits(2),
+        );
+        let (a, b) = (label(), label());
+        put(Inst::Branch(test(Test::LtU, I64, n, Val::Bits(most)), a, b));
+        put(Inst::Label(a));
+        say(Val::Bits(1));
+        back();
+        put(Inst::Label(b));
+        say(Val::Bits(2));
+        back()
+    };
+    m.finish();
+    count(&left(m, FunId(0)), |i| *i is Inst::Branch(_, _, _))
+}
+
+#[test]
+fn what_a_number_is_made_of_answers_for_it() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    assert_eq(doubled(199), 0);
+    assert_eq(doubled(198), 1)
+}
+
+// A loop that takes 1 from what is at `s` as often as the global says, by `step` more each turn.
+fn emptied(step: u64) -> usize with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(8, 8));
+        put(Inst::Store(I64, Val::Bits(6), g, 8));
+        let n = load(I64, g, 8);
+        let (s, i) = (Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)));
+        put(Inst::Store(I64, Val::Bits(9), s, 8));
+        put(Inst::Store(I64, Val::Bits(0), i, 8));
+        let (again, body, done) = (label(), label(), label());
+        at(again);
+        let k = load(I64, i, 8);
+        put(Inst::Branch(test(Test::LtU, I64, k, n), body, done));
+        put(Inst::Label(body));
+        put(Inst::Store(I64, bin(Bin::Sub, I64, load(I64, s, 8), Val::Bits(1)), s, 8));
+        put(Inst::Store(I64, bin(Bin::Add, I64, k, Val::Bits(step)), i, 8));
+        put(Inst::Jump(again));
+        put(Inst::Label(done));
+        say(load(I64, s, 8));
+        back()
+    };
+    m.finish();
+    let code = left(m, FunId(0));
+    // Ways back.
+    let found = 0usize;
+    for i in &code, k in 0.. {
+        if let Inst::Branch(_, x, y) = *i {
+            for j in &code[..k] {
+                if let Inst::Label(l) = *j { if l == x || l == y { found += 1 } }
+            }
+        }
+    };
+    found
+}
+
+#[test]
+fn a_loop_that_only_counts_is_done_at_once() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    assert_eq(emptied(1), 0);
+    assert_eq(emptied(2), 1)
+}
+
+fn is_load(i: &Inst) -> Bool {
+    *i is Inst::Load(_, _, _, _)
+}
+
+// How often a function loads what its parameter leads to, said to be frozen if `still`, before and
+// after a write that may be there.
+fn frozen(is: Bool) -> usize with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    let m = Mir::new();
+    let (main, reads) = (FunId(0), FunId(1));
+    m.start(b"main", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(16, 8));
+        put(Inst::Store(I64, Val::Bits(7), g, 8));
+        call(reads, &[g, past(g, 8)], reg(), None);
+        back()
+    };
+    m.finish();
+    m.start(b"reads", &[Rep::Ptr, Rep::Ptr], None);
+    m.mark(Some(InlineHint::Never));
+    {
+        with Build(&mut m);
+        let (p, q) = (Val::Param(0), Val::Param(1));
+        if is { still(p) };
+        say(load(I64, p, 8));
+        put(Inst::Store(I64, Val::Bits(3), q, 8));
+        say(load(I64, p, 8));
+        back()
+    };
+    m.finish();
+    assert_eq(main.0, 0);
+    count(&left(m, reads), is_load)
+}
+
+#[test]
+fn what_no_one_writes_is_read_once() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    assert_eq(frozen(true), 1);
+    assert_eq(frozen(false), 2)
+}
+
+// How many copies are left in a function that takes one of the value handed to it, and reads that
+// at a place found as it runs; and writes to what it copied from between, if `writes`.
+fn copies(writes: Bool) -> usize with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    let m = Mir::new();
+    let reads = FunId(1);
+    m.start(b"main", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(8, 8));
+        let s = Val::Slot(slot(32, 8));
+        for k in 0..4u64 { put(Inst::Store(I64, Val::Bits(k + 5), past(s, k * 8), 8)) };
+        call(reads, &[s, load(I64, g, 8)], reg(), None);
+        back()
+    };
+    m.finish();
+    m.start(b"reads", &[Rep::Ptr, I64], None);
+    m.mark(Some(InlineHint::Never));
+    {
+        with Build(&mut m);
+        own(Val::Param(0));
+        let s = Val::Slot(slot(32, 8));
+        put(Inst::Copy(s, Val::Param(0), Val::Bits(32)));
+        let k = bin(Bin::And, I64, Val::Param(1), Val::Bits(3));
+        if writes { put(Inst::Store(I64, Val::Bits(1), offset(Val::Param(0), k, 8), 8)) };
+        say(load(I64, offset(s, k, 8), 8));
+        back()
+    };
+    m.finish();
+    count(&left(m, reads), |i| *i is Inst::Copy(_, _, _))
+}
+
+#[test]
+fn a_copy_of_what_stays_is_no_copy() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    assert_eq(copies(false), 0);
+    assert_eq(copies(true), 1)
+}
+
+// How many loads a loop that adds up what a global holds makes each turn, which it writes to
+// itself, if `writes`, by an address found as it runs.
+fn turns(writes: Bool) -> usize with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(64, 8));
+        put(Inst::Store(I64, Val::Bits(4), g, 8));
+        put(Inst::Store(I64, Val::Bits(9), past(g, 56), 8));
+        let (n, i, sum) = (load(I64, g, 8), Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)));
+        put(Inst::Store(I64, Val::Bits(0), i, 8));
+        put(Inst::Store(I64, Val::Bits(0), sum, 8));
+        forgotten(g);
+        let (again, body, done) = (label(), label(), label());
+        at(again);
+        let k = load(I64, i, 8);
+        put(Inst::Branch(test(Test::LtU, I64, k, n), body, done));
+        put(Inst::Label(body));
+        let x = load(I64, past(g, 56), 8);
+        put(
+            Inst::Store(
+                I64,
+                bin(Bin::Add, I64, bin(Bin::Mul, I64, load(I64, sum, 8), Val::Bits(3)), x),
+                sum,
+                8,
+            ),
+        );
+        if writes { put(Inst::Store(I64, k, offset(g, bin(Bin::Or, I64, k, Val::Bits(4)), 8), 8)) };
+        put(Inst::Store(I64, bin(Bin::Add, I64, k, Val::Bits(1)), i, 8));
+        put(Inst::Jump(again));
+        put(Inst::Label(done));
+        say(load(I64, sum, 8));
+        back()
+    };
+    m.finish();
+    let code = left(m, FunId(0));
+    // Loads of no slot, from the first label to the last branch, are each turn's.
+    let first = code.position(|i| *i is Inst::Label(_)) ?? 0;
+    let last = first;
+    for i in &code, k in 0.. { if *i is Inst::Branch(_, _, _) { last = k } };
+    count(
+        &code[first..last],
+        |i| if let Inst::Load(_, _, p, _) = *i { !(p is Val::Slot(_)) } else { false },
+    )
+}
+
+#[test]
+fn what_each_turn_of_a_loop_reads_alike_is_read_before_it() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    assert_eq(turns(false), 0);
+    assert_eq(turns(true), 1)
+}

@@ -1,0 +1,1150 @@
+// One walk of a body in order that has each instruction read values in place of the registers they
+// were copied to: a constant is folded, what was computed is not computed again, a load of what is
+// known to be there is no load, a branch on what is known goes one way, and code no way leads to is
+// not written.
+//
+// What is the same at each turn of a loop is computed before it: at the end of the block that
+// enters it, which `Body::late` says.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::id::{IdMap};
+use native::mir::{Bin, Case, Fun, Held, Inst, Label, Mir, Reg, Rep, Run, Slot, Test, Un, Val, bytes, written};
+use opt::blocks::{Blocks};
+use opt::body::{Body, each_operand, held, is_pure, operands, rename, replace_each, with_operands};
+use opt::effects::{Effects, is_freeing, is_quiet};
+use opt::fold::{constant, folded, trapped};
+use opt::memory::{Memory};
+use opt::numbers::{Numbers};
+use opt::ranges::{fits};
+use opt::survey::{ALL, Survey};
+use opt::truths::{Known, NOTHING, NOT_NULL, Truths};
+use opt::values::{Values};
+use opt::vars::{Vars};
+use opt::ways::{Ways};
+
+// Of a constant of more scalars than this no load is of one that is known here: a table.
+const FEW: usize = 8;
+
+// How many values a loop may have computed before it.
+const KEPT: u32 = 4;
+
+// How many instructions of a block are looked at to go past it, and how many of them may be written
+// where it is gone past, stores for what is read after it among them.
+const LOOKED: usize = 20;
+const COPIED: usize = 4;
+
+// A register of a block a jump may go past.
+struct Tried: forget copy {
+    reg: Reg,
+    rep: Option<Rep>,
+    // What it is there, the register itself where that has to be computed, by `code`.
+    val: Val,
+    code: Option<Inst>,
+    // How many of its uses are not in the block.
+    uses: u32,
+    // Whether code past the block reads it, so that it goes by a slot; whether its code is needed.
+    is_read: Bool,
+    is_wanted: Bool,
+}
+
+pub struct Simplify {
+    blocks: Blocks,
+    survey: Survey,
+    ways: Ways,
+    values: Values,
+    truths: Truths,
+    memory: Memory,
+    vars: Vars,
+    numbers: Numbers,
+    // The block being written; whether all of it written yet runs wherever it starts to.
+    block: usize,
+    sure: Bool,
+    // How many blocks are written, and of each which it is among them, and whether all it does in
+    // the end is go to one other.
+    count: usize,
+    placed: Buf<usize>,
+    // How many values each loop has had computed before it.
+    moved: Buf<u32>,
+    only: Buf<Bool>,
+    // What is known where each block starts, and by the last jump to each.
+    known: Buf<Known>,
+    told: Buf<Known>,
+    // What a jump's target would make of its registers.
+    tried: Buf<Tried>,
+    // What it would store to variables.
+    puts: Buf<(Slot, Rep, Val)>,
+    // The registers a jump goes past the block of though they are read after, each with the slot it
+    // goes by from there and how it is held; whether there are any.
+    splits: IdMap<Reg, (Slot, Rep)>,
+    is_split: Bool,
+    needs: Buf<Reg>,
+    args: Buf<Val>,
+    // The scalars of the small constants, and which are each global's.
+    held: Buf<Held>,
+    fixed: Buf<Option<Run>>,
+    // How long each text is.
+    texts: Buf<u64>,
+}
+
+impl Simplify {
+    // For the functions of `m`.
+    pub fn new(m: &Mir) -> Simplify with Alloc, Panic {
+        let (held, fixed): (Buf<Held>, Buf<Option<Run>>) = (Buf::new(), Buf::new());
+        for g in m.globals.iter() {
+            fixed.push(match g.value {
+                Some(run) if run.len <= FEW => {
+                    let at = held.len();
+                    held.extend_from_slice(run.of(&m.held));
+                    Some(Run { at, ..run })
+                },
+                _ => None,
+            })
+        };
+        let texts: Buf<u64> = Buf::new();
+        for t in m.texts.iter() { texts.push(u64::from(t.len())) }
+        Simplify {
+            blocks: Blocks::new(),
+            survey: Survey::new(),
+            ways: Ways::new(),
+            values: Values::new(),
+            truths: Truths::new(),
+            memory: Memory::new(),
+            vars: Vars::new(),
+            numbers: Numbers::new(),
+            block: 0,
+            sure: false,
+            count: 0,
+            placed: Buf::new(),
+            moved: Buf::new(),
+            only: Buf::new(),
+            known: Buf::new(),
+            told: Buf::new(),
+            tried: Buf::new(),
+            puts: Buf::new(),
+            splits: IdMap::new(),
+            is_split: false,
+            needs: Buf::new(),
+            args: Buf::new(),
+            held,
+            fixed,
+            texts,
+        }
+    }
+
+    // Writes `a`, the code of the function `of`, to `to`.
+    pub fn write(&mut self, a: &Body, to: &mut Body, calls: &Effects, of: Fun) with Alloc, Panic {
+        self.blocks.read(a);
+        self.survey.read(a, &self.blocks, calls, of);
+        let count = self.blocks.count();
+        self.ways.start(count);
+        self.values.start(a.regs);
+        self.truths.clear();
+        self.memory.start(count);
+        self.vars.start(a.slots.len());
+        self.numbers.clear();
+        self.splits.clear();
+        self.is_split = false;
+        self.count = 0;
+        self.placed.clear();
+        self.placed.resize(count, 0);
+        self.moved.clear();
+        self.moved.resize(self.blocks.loops.len(), 0);
+        self.only.clear();
+        self.only.resize(count, false);
+        self.known.clear();
+        self.known.resize(count, NOTHING);
+        self.told.clear();
+        self.told.resize(count, NOTHING);
+        to.starts_as(a);
+        let (row, given) = (0usize, 0usize);
+        for b in 0..count {
+            if !self.arrive(b, to) { continue };
+            let end = if b + 1 < count { self.blocks.start(b + 1) } else { a.code.len() };
+            for k in self.blocks.start(b)..end {
+                to.follow(&a.places, &mut row, k);
+                let i = a.code[k];
+                self.one(a, to, &mut i, calls);
+                while given < a.given.len() && a.given[given].0 <= k {
+                    let (at, holds) = a.given[given];
+                    given += 1;
+                    if at == k { self.learn(to, &a.code[k], holds) }
+                }
+            }
+        }
+    }
+
+    // Comes to block `b`; whether it can be reached.
+    fn arrive(&mut self, b: usize, to: &Body) -> Bool with Alloc, Panic {
+        let plain = self.blocks.plain;
+        if b != 0 {
+            let up = if plain { None } else { Some(self.blocks.above(b)) };
+            if !self.ways.arrive(b, up) { return false }
+        };
+        self.block = b;
+        self.placed[b] = self.count;
+        self.count += 1;
+        self.sure = false;
+        if b == 0 { return true };
+        // Where a loop is entered past its first block not all that go to one are seen.
+        let lone = self.ways.lone(b).is_some() && (plain || self.blocks.is_lone(b));
+        self.truths.now = if lone {
+            self.told[b]
+        } else if let Some(up) = self.ways.above(b) {
+            self.known[up]
+        } else {
+            NOTHING
+        };
+        self.known[b] = self.truths.now;
+        if !plain && !lone {
+            self.memory.clear();
+            return true
+        };
+        self.memory.arrive(b, &self.ways);
+        if self.blocks.is_head(b) {
+            if let Some(l) = self.blocks.loop_of(b) {
+                self.sure = true;
+                self.memory.enter(self.blocks.loops[l], &self.survey, &self.values, to)
+            }
+        };
+        true
+    }
+
+    // The block being written goes to the block `l` starts, where `known` is.
+    fn go(&mut self, l: Label, known: Known) with Alloc, Panic {
+        let b = self.blocks.block(l);
+        self.ways.go(self.block, b);
+        self.told[b] = known
+    }
+
+    // Writes `i`, which does no more than write `d`.
+    fn put(&mut self, to: &mut Body, i: &Inst, d: Reg) with Alloc, Panic {
+        self.values.next(d, self.block, to);
+        to.add(i)
+    }
+
+    // Writes `i`, whose registers are read as they are.
+    fn plain(&mut self, to: &mut Body, i: &Inst) with Alloc, Panic {
+        let (x, y) = written(i);
+        if let Some(d) = x { self.values.bear(d, self.block) };
+        if let Some(d) = y { self.values.bear(d, self.block) };
+        to.add(i)
+    }
+
+    // Folds `i` as far as it goes; what it is, where that is at hand.
+    fn least(&self, i: &mut Inst, to: &Body) -> Option<Val> with Panic {
+        let made = self.values.makers(to);
+        // Each turn leaves less to do; the bound is for a rule that would undo another.
+        for _ in 0..8 {
+            if let Inst::Test(d, o, r, v, n) = *i {
+                let (sort, zero) = if n is Val::Null { (NOT_NULL, true) } else { (r, false) };
+                if let Some(b) = self.truths.of(v, sort) {
+                    if zero && o is Test::Eq | Test::Ne {
+                        return Some(Val::Bits(if o is Test::Ne { b } else { 1 -% b }))
+                    };
+                    if !zero && n is Val::Bits(_) { *i = Inst::Test(d, o, r, Val::Bits(b), n) }
+                }
+            };
+            match folded(i, made) {
+                Some(Is(v)) => return Some(v),
+                Some(Do(j)) => *i = j,
+                None => break,
+            }
+        };
+        if !(*i is Inst::Test(_, _, _, _, _)) { return None };
+        self.truths.answer(*i, made).map(|b| Val::Bits(if b { 1 } else { 0 }))
+    }
+
+    // Writes `i`, or has what reads its register read what it is.
+    fn pure(&mut self, to: &mut Body, i: &mut Inst, d: Reg) with Alloc, Panic {
+        if let Some(v) = self.least(i, to) { return self.values.set(d, v) };
+        let here = self.block;
+        let b = if self.blocks.loop_of(here).is_some() && is_worth(i) {
+            self.outside(self.born(i)) ?? here
+        } else {
+            here
+        };
+        if let Some(r) = self.numbers.known(i, d, b, &self.ways) {
+            return self.values.set(d, Val::Reg(r))
+        };
+        if b == here { self.put(to, i, d) } else { self.put_at(to, *i, d, b) }
+    }
+
+    // Writes `i`, which does no more than write `d`, at the end of block `b`, written before.
+    fn put_at(&mut self, to: &mut Body, i: Inst, d: Reg, b: usize) with Alloc, Panic {
+        self.values.late(d, b, to);
+        to.late.push((self.placed[b], i))
+    }
+
+    // The last block that writes what `i` reads.
+    fn born(&self, i: &Inst) -> usize with Panic {
+        let last = 0usize;
+        each_operand(i, &[], |v| { last = max(last, self.values.born(v)) });
+        last
+    }
+
+    // The block that enters the outermost loop here that `born` is outside, if any.
+    fn outside(&mut self, born: usize) -> Option<usize> with Panic {
+        if !self.blocks.plain { return None };
+        let found: Option<usize> = None;
+        let l = self.blocks.loop_of(self.block);
+        while let Some(k) = l {
+            let is = self.blocks.loops[k];
+            if is.head <= born || !self.is_kept(k) { break };
+            found = Some(self.entry(is.head) ?? break);
+            self.moved[k] += 1;
+            l = is.outer
+        }
+        found
+    }
+
+    // Whether what the loop `k` does not change is worth a register all through it here: where each
+    // turn comes by, no call takes most registers, and not too many are taken.
+    fn is_kept(&self, k: usize) -> Bool with Panic {
+        let is = self.blocks.loops[k];
+        self.moved[k] < KEPT
+            && self.blocks.is_over(self.block, is.last)
+            && !self.survey.is_calling(is.head, is.last)
+    }
+
+    // The block that only goes to `head`, as no other does but from its loop.
+    fn entry(&self, head: usize) -> Option<usize> with Panic {
+        let p = self.ways.lone(head)?;
+        if self.only[p] { Some(p) } else { None }
+    }
+
+    // A register `a` does not have.
+    fn fresh(&mut self, to: &mut Body) -> Reg with Alloc, Panic {
+        let d = to.reg();
+        self.values.add(d);
+        self.survey.add(None);
+        d
+    }
+
+    // The variable `p` is the address of.
+    fn variable(&self, p: Val) -> Option<Slot> with Panic {
+        let Val::Slot(s) = p else { return None };
+        if self.survey.variable(s).is_some() { Some(s) } else { None }
+    }
+
+    // Where `p` is: how far past what.
+    fn root(&self, p: Val, to: &Body) -> (Val, u64) with Panic {
+        self.values.makers(to).root(p)
+    }
+
+    // Whether `len` bytes from `at` bytes past `base` on do not fit the slot that is: what does
+    // that is in code nothing reaches.
+    fn is_outside(&self, to: &Body, base: Val, at: u64, len: u64) -> Bool with Panic {
+        let Val::Slot(s) = base else { return false };
+        let size = to.slots[usize::from(s.0)].size;
+        size < at || size -% at < len
+    }
+
+    // The address `at` bytes past `p`.
+    fn beyond(&mut self, to: &mut Body, p: Val, at: u64) -> Val with Alloc, Panic {
+        if at == 0 { return p };
+        let d = self.fresh(to);
+        let i = Within(d, p, Val::Bits(at), 1);
+        self.pure(to, &mut i, d);
+        let q = self.values.of(Val::Reg(d));
+        if let (Val::Reg(r), Some(s)) = (q, self.survey.slot_of(p)) { self.survey.place(r, s) };
+        q
+    }
+
+    // `p`, or where what is there was copied from.
+    fn source(&mut self, to: &mut Body, p: Val, len: u64) -> Val with Alloc, Panic {
+        let p = p;
+        for _ in 0..4 {
+            let (base, at) = self.root(p, to);
+            let (q, off) = self.memory.copied(base, at, len) ?? return p;
+            p = self.beyond(to, q, off)
+        }
+        p
+    }
+
+    // The `r` that is `at` bytes into `base` for good.
+    fn constant_at(&self, base: Val, at: u64, r: Rep) -> Option<Val> with Panic {
+        // A text's length is in front of it.
+        if let (Val::Text(t), Rep::I64) = (base, r) {
+            return if at == 0 -% 8 { Some(Val::Bits(self.texts[usize::from(t.0)])) } else { None }
+        };
+        let Val::Global(g) = base else { return None };
+        for h in self.fixed[usize::from(g.0)]?.of(&self.held) {
+            if h.at == at && h.rep == r && !(r is Rep::View) { return Some(h.val) }
+        }
+        None
+    }
+
+    // Writes `i`, of a view or half of one.
+    fn half(&mut self, to: &mut Body, i: Inst, d: Reg) with Alloc, Panic {
+        self.pure(to, &mut i, d)
+    }
+
+    // Writes the load `i` of the variable `s`, unless what it holds is known.
+    fn recall(&mut self, to: &mut Body, i: &Inst, s: Slot) with Alloc, Panic {
+        let Load(d, r, _, _) = *i else { return };
+        // The padding of a struct read as one word: anything will do.
+        let was = if self.survey.is_unset(s) {
+            None
+        } else {
+            self.vars.at(s, self.block, &self.ways, &self.blocks, &self.survey)
+        };
+        let Some(h) = was else {
+            if r is I8 | I16 | I32 | I64 { return self.values.set(d, Val::Bits(0)) };
+            return self.plain(to, i)
+        };
+        if !(h.val is Val::Undef) { return self.values.set(d, h.val) };
+        self.plain(to, i);
+        self.vars.load(s, self.block, Val::Reg(d), h)
+    }
+
+    fn load(&mut self, to: &mut Body, i: &Inst) with Alloc, Panic {
+        let Load(d, r, p, align) = *i else { return };
+        if let Some(s) = self.variable(p) { return self.recall(to, i, s) };
+        if r is Rep::Ptr | Rep::View && self.survey.is_still(p) { self.survey.stay(d) };
+        let q = self.source(to, p, bytes(r));
+        if q != p { return self.load(to, &Load(d, r, q, 1)) };
+        let (base, at) = self.root(p, to);
+        if self.is_outside(to, base, at, bytes(r)) { return self.values.set(d, Val::Undef) };
+        if let Some(v) = self.memory.there(base, at, r) { return self.values.set(d, v) };
+        if let Some(v) = self.constant_at(base, at, r) { return self.values.set(d, v) };
+        match r {
+            Rep::Ptr => {
+                if let Some(v) = self.memory.there(base, at, Rep::View) {
+                    return self.half(to, First(d, v), d)
+                }
+            },
+            Rep::I64 => {
+                if let Some(v) = self.memory.there(base, at -% 8, Rep::View) {
+                    return self.half(to, Second(d, v), d)
+                }
+            },
+            Rep::View => {
+                if let (Some(x), Some(n)) = (self.memory.there(
+                    base,
+                    at,
+                    Rep::Ptr,
+                ), self.memory.there(base, at +% 8, Rep::I64)) {
+                    return self.half(to, Pair(d, x, n), d)
+                };
+                // Most code reads a half.
+                let (x, n) = (self.fresh(to), self.fresh(to));
+                let q = self.beyond(to, p, 8);
+                self.load(to, &Load(x, Rep::Ptr, p, align));
+                self.load(to, &Load(n, I64, q, align));
+                let i = Pair(d, self.values.of(Val::Reg(x)), self.values.of(Val::Reg(n)));
+                return self.half(to, i, d)
+            },
+            _ => (),
+        };
+        let v = self.lifted(to, i, base, at) ?? {
+            self.plain(to, i);
+            Val::Reg(d)
+        };
+        self.memory.note(base, at, r, v)
+    }
+
+    // Has the load `i`, of `at` bytes past `base`, be made before the outermost loop here that
+    // leaves what is there so, where it cannot fail there; what holds it.
+    fn lifted(&mut self, to: &mut Body, i: &Inst, base: Val, at: u64) -> Option<Val> with
+        Alloc,
+        Panic,
+    {
+        let Load(d, r, _, align) = *i else { return None };
+        if !self.blocks.plain { return None };
+        let l = self.blocks.loop_of(self.block);
+        let (born, len) = (self.values.born(base), bytes(r));
+        let (sure, out) = (self.sure, None);
+        let here = self.block;
+        while let Some(k) = l {
+            let is = self.blocks.loops[k];
+            if is.head <= born || !self.is_kept(k) { break };
+            let p = self.entry(is.head) ?? break;
+            let made = self.values.makers(to);
+            if !Memory::stays(base, at, len, is, &self.survey, &self.values, made) { break };
+            // What a loop does first it does wherever it is entered.
+            sure = sure && here == is.head;
+            here = p;
+            let safe = sure
+                || base is Val::Text(_) | Val::Global(_)
+                || self.survey.private(base).is_some() && !self.survey.is_still(base)
+                || self.memory.was_there(p, base, at, len);
+            if !safe { break };
+            out = Some(p);
+            self.moved[k] += 1;
+            l = is.outer
+        };
+        let p = out?;
+        if let Some(q) = self.numbers.loaded(base, at, r, d, p, &self.ways) {
+            self.values.set(d, Val::Reg(q));
+            return Some(Val::Reg(q))
+        };
+        let from = if at == 0 {
+            base
+        } else {
+            let e = self.fresh(to);
+            if let Some(s) = self.survey.slot_of(base) { self.survey.place(e, s) };
+            self.put_at(to, Within(e, base, Val::Bits(at), 1), e, p);
+            Val::Reg(e)
+        };
+        self.values.late(d, p, to);
+        self.values.bear(d, p);
+        to.late.push((self.placed[p], Load(d, r, from, align)));
+        Some(Val::Reg(d))
+    }
+
+    fn store(&mut self, to: &mut Body, i: &Inst) with Alloc, Panic {
+        let Store(r, v, p, align) = *i else { return };
+        if v is Val::Undef { return };
+        if let Some(s) = self.variable(p) {
+            to.add(i);
+            return self.vars.store(s, self.block, v)
+        };
+        if r is Rep::View {
+            if let Some(Pair(_, x, n)) = self.values.makers(to).of(v) {
+                let q = self.beyond(to, p, 8);
+                self.store(to, &Store(Rep::Ptr, x, p, align));
+                return self.store(to, &Store(I64, n, q, align))
+            }
+        };
+        let (base, at) = self.root(p, to);
+        if self.memory.there(base, at, r) == Some(v) { return };
+        self.memory.wrote(base, at, bytes(r), &self.survey);
+        to.add(i);
+        self.memory.note(base, at, r, v)
+    }
+
+    // What is known where `c`, held as an `r`, is `n`.
+    fn keep(&mut self, to: &Body, c: Val, r: Rep, n: u64) -> Known with Alloc, Panic {
+        self.truths.told(c, r, n, &self.values, to)
+    }
+
+    // Knows from here on in this block, and in those it is on every way to, whether the comparison
+    // `i`, just written, holds.
+    fn learn(&mut self, to: &Body, i: &Inst, holds: Bool) with Alloc, Panic {
+        let Some(d) = written(i).0 else { return };
+        let c = self.values.of(Val::Reg(d));
+        let known = self.keep(to, c, I1, if holds { 1 } else { 0 });
+        self.truths.now = known;
+        self.known[self.block] = known
+    }
+
+    // Where a jump to `l` ends that knows what is known here: past each block whose way on is known
+    // from here. What such a block writes that is read past it is written here.
+    fn goal(&mut self, a: &Body, to: &mut Body, l: Label) -> Label with Alloc, Panic {
+        let l = l;
+        for _ in 0..8 { l = self.asked(a, to, l, true) ?? return l }
+        l
+    }
+
+    // Where the block `l` starts goes as it is come to from here, if it only computes; `None` where
+    // that is not known or, unless `free`, where something has to be written here.
+    fn asked(&mut self, a: &Body, to: &mut Body, l: Label, free: Bool) -> Option<Label> with
+        Alloc,
+        Panic,
+    {
+        let l = self.look(a, to, l, free);
+        self.values.forget();
+        l
+    }
+
+    fn look(&mut self, a: &Body, to: &mut Body, l: Label, free: Bool) -> Option<Label> with
+        Alloc,
+        Panic,
+    {
+        let b = self.blocks.block(l);
+        // One already written has told its successors what it knew, and a loop is entered by its
+        // first block, before which all it does in each turn alike is done.
+        if b <= self.block || self.blocks.is_head(b) { return None };
+        self.tried.clear();
+        self.puts.clear();
+        let start = self.blocks.start(b) + 1;
+        for k in start..min(start + LOOKED, a.code.len()) {
+            let i = a.code[k];
+            if operands(&i).is_some() || self.is_split && !self.unite(&i, &[], None) {
+                return None
+            };
+            replace_each(&mut i, |v| self.met(v));
+            let (reg, rep) = (written(&i).0, held(&i));
+            let v = match i {
+                Load(d, r, p, _) => {
+                    let v = if let Some(s) = self.variable(p) {
+                        if let Some(p) = self.puts.iter().rfind(|p| p.0 == s) {
+                            Some(p.2)
+                        } else {
+                            self.holds(s)
+                        }
+                    } else {
+                        let (base, at) = self.root(p, to);
+                        self.memory.there(base, at, r)
+                    };
+                    v ?? Val::Reg(d)
+                },
+                Store(r, v, p, _) => {
+                    let s = self.variable(p)?;
+                    if v is Val::Undef { return None };
+                    self.puts.push((s, r, v));
+                    continue
+                },
+                Jump(l) => {
+                    if k > start + 4 || self.blocks.block(l) <= b { return None };
+                    return self.past(a, to, &i, l, free)
+                },
+                _ if is_pure(&i) && !(i is Inst::Trap(_, _, _, _, _, _)) => {
+                    self.least(&mut i, to) ?? Val::Reg(reg?)
+                },
+                _ => {
+                    let l = self.way(a, i)?;
+                    return self.past(a, to, &i, l, free)
+                },
+            };
+            let reg = reg?;
+            let code = if v == Val::Reg(reg) {
+                self.values.try_as(reg, &i);
+                Some(i)
+            } else {
+                None
+            };
+            let uses = self.survey.uses[usize::from(reg.0)];
+            self.tried.push(Tried {
+                reg,
+                rep,
+                val: v,
+                uses,
+                code,
+                is_read: false,
+                is_wanted: false,
+            })
+        }
+        None
+    }
+
+    // Goes past the block tried, which ends in `i`, to `l`: writes here what it stores, and what of
+    // its registers is read past it, which goes by slots from now on. `None` where that is too much.
+    fn past(
+        &mut self,
+        a: &Body,
+        to: &mut Body,
+        i: &Inst,
+        l: Label,
+        free: Bool,
+    ) -> Option<Label> with Alloc, Panic {
+        let count = self.puts.len();
+        for k in 0..self.tried.len() {
+            let t = &self.tried[k];
+            if t.uses == 0 || self.keeps(a, i, l, t.reg) { continue };
+            // An address in a slot of the body's own is to be seen for one.
+            let named = |v: Val| self.survey.slot_of(v).is_some() && !self.survey.is_still(v);
+            if t.rep.is_none() || named(Val::Reg(t.reg)) || named(t.val) { return None };
+            self.tried[k].is_read = true;
+            count += 1
+        };
+        if !free && count != 0 { return None };
+        for k in 0..self.puts.len() { self.want(self.puts[k].2) };
+        for k in (0..self.tried.len()).iter().rev() {
+            let t = &self.tried[k];
+            if !t.is_read && !t.is_wanted { continue };
+            let Some(i) = t.code else {
+                self.want(t.val);
+                continue
+            };
+            count += 1;
+            each_operand(&i, &[], |v| self.want(v))
+        };
+        if count > COPIED { return None };
+        for k in 0..self.tried.len() {
+            let t = &self.tried[k];
+            if !t.is_read && !t.is_wanted { continue };
+            let v = t.val;
+            if let Some(i) = t.code {
+                let d = self.fresh(to);
+                replace_each(&mut i, |v| self.tried_as(v));
+                rename(&mut i, |_| d);
+                if i is Load(_, _, _, _) { self.load(to, &i) } else { self.pure(to, &mut i, d) };
+                v = self.values.of(Val::Reg(d));
+                self.tried[k].val = v
+            } else {
+                v = self.tried_as(v)
+            };
+            let t = self.tried[k];
+            if let (true, Some(r)) = (t.is_read, t.rep) {
+                let s = self.split(to, t.reg, r);
+                self.save(to, s, r, v)
+            }
+        };
+        for k in 0..self.puts.len() {
+            let (s, r, v) = self.puts[k];
+            self.save(to, s, r, self.tried_as(v))
+        };
+        Some(l)
+    }
+
+    // Has the code of `v`, if it is a register of the block tried that has to be computed, be
+    // written.
+    fn want(&mut self, v: Val) with Panic {
+        for t in &mut self.tried {
+            if t.code.is_some() && v == Val::Reg(t.reg) { t.is_wanted = true }
+        }
+    }
+
+    // What `v` is once the code of the block tried that is wanted is written.
+    fn tried_as(&self, v: Val) -> Val with Panic {
+        for t in &self.tried { if t.code.is_some() && v == Val::Reg(t.reg) { return t.val } };
+        v
+    }
+
+    // Writes a store of `v` to the variable `s`.
+    fn save(&mut self, to: &mut Body, s: Slot, r: Rep, v: Val) with Alloc, Panic {
+        if v is Val::Undef { return };
+        to.put(Store(r, v, Val::Slot(s), bytes(r)));
+        self.vars.store(s, self.block, v)
+    }
+
+    // The slot the register `d` of the block tried goes by wherever another block reads it, one way
+    // there going past the one that writes it.
+    fn split(&mut self, to: &mut Body, d: Reg, r: Rep) -> Slot with Alloc, Panic {
+        if let Some(at) = self.splits.get(d) { return at.0 };
+        let s = to.slot(bytes(r), bytes(r));
+        self.vars.grow();
+        self.splits.insert(d, (s, r));
+        self.is_split = true;
+        s
+    }
+
+    // What the variable `s` holds here, if a register has it.
+    fn holds(&mut self, s: Slot) -> Option<Val> with Alloc, Panic {
+        let h = self.vars.at(s, self.block, &self.ways, &self.blocks, &self.survey)?;
+        if h.val is Val::Undef { None } else { Some(h.val) }
+    }
+
+    // Has each register `i` reads that goes by a slot be what that holds here; `to` is where it may
+    // be loaded, and whether each is known.
+    fn unite(&mut self, i: &Inst, args: &[Val], to: Option<&mut Body>) -> Bool with Alloc, Panic {
+        self.needs.clear();
+        each_operand(
+            i,
+            args,
+            |v| if let Val::Reg(r) = v {
+                if self.splits.contains_key(r) && !self.is_own(r) { self.needs.push(r) }
+            },
+        );
+        for k in 0..self.needs.len() {
+            let d = self.needs[k];
+            let &(s, r) = self.splits.get(d) ?? continue;
+            if let Some(v) = self.holds(s) {
+                self.values.set(d, v);
+                continue
+            };
+            let Some(to) = to else { return false };
+            let e = self.fresh(to);
+            let was = self.vars.at(s, self.block, &self.ways, &self.blocks, &self.survey);
+            self.plain(to, &Load(e, r, Val::Slot(s), bytes(r)));
+            if let Some(h) = was { self.vars.load(s, self.block, Val::Reg(e), h) };
+            self.values.set(d, Val::Reg(e))
+        };
+        true
+    }
+
+    // Whether `d` is a register of the block being written, or of the one tried.
+    fn is_own(&self, d: Reg) -> Bool with Panic {
+        self.survey.written_in(d) == self.block || self.tried.iter().any(|t| t.reg == d)
+    }
+
+    // Writes a branch that asks whether a value is a constant, and where it is not goes to blocks
+    // that do nothing but ask the same of others, as one switch; `false` where they are too few.
+    fn chain(&mut self, a: &Body, to: &mut Body, c: Val, x: Label, y: Label) -> Bool with
+        Alloc,
+        Panic,
+    {
+        let Some(Inst::Test(_, Test::Eq, r, v, Val::Bits(n))) = self.values.makers(to).of(c) else {
+            return false
+        };
+        let run = Run { at: to.cases.len(), len: 1 };
+        let values = 1u64;
+        to.cases.push(Case { value: constant(Val::Bits(n), r) ?? n, to: x });
+        let rest = y;
+        while let Some((m, p, q)) = self.case(a, to, rest, v, r) {
+            // The first of two alike has it, and the second may have a block of its own to go to.
+            if to.cases[run.at..].iter().any(|c| c.value == m) { break };
+            to.cases.push(Case { value: m, to: p });
+            values += 1;
+            rest = q
+        }
+        if values < 3 {
+            to.cases.truncate(run.at);
+            return false
+        };
+        for k in run.at..to.cases.len() {
+            let c = to.cases[k];
+            let known = self.keep(to, v, r, c.value);
+            self.go(c.to, known)
+        };
+        self.go(rest, self.truths.now);
+        to.put(Switch(r, v, Run { len: to.cases.len() - run.at, ..run }, rest));
+        true
+    }
+
+    // The constant the block `l` starts asks whether `v`, held as an `r`, is, and where it goes if so
+    // and if not, where it does nothing else and is come to from here alone.
+    fn case(&mut self, a: &Body, to: &Body, l: Label, v: Val, r: Rep) -> Option<(
+        u64,
+        Label,
+        Label,
+    )> with Alloc, Panic {
+        let b = self.blocks.block(l);
+        if b <= self.block || !self.blocks.is_lone(b) { return None };
+        self.tried.clear();
+        let asks: Option<(Reg, u64)> = None;
+        let start = self.blocks.start(b) + 1;
+        for k in start..min(start + LOOKED, a.code.len()) {
+            let i = a.code[k];
+            if operands(&i).is_some() || self.is_split && !self.unite(&i, &[], None) {
+                return None
+            };
+            replace_each(&mut i, |v| self.met(v));
+            let is = match i {
+                Branch(Val::Reg(c), x, y) => {
+                    let (d, n) = asks?;
+                    if c != d || self.survey.uses[usize::from(d.0)] != 1 { return None };
+                    // What it computed is at hand where it is gone past.
+                    for t in &self.tried { self.values.set(t.reg, t.val) };
+                    return Some((n, x, y))
+                },
+                Inst::Test(d, Test::Eq, s, w, Val::Bits(n)) if s == r && w == v => {
+                    if asks.is_some() { return None };
+                    asks = Some((d, constant(Val::Bits(n), r) ?? n));
+                    continue
+                },
+                Load(_, r, p, _) => if let Some(s) = self.variable(p) {
+                    self.holds(s)
+                } else {
+                    let (base, at) = self.root(p, to);
+                    self.memory.there(base, at, r)
+                },
+                _ if is_pure(&i) && !(i is Inst::Trap(_, _, _, _, _, _)) => self.least(&mut i, to),
+                _ => None,
+            };
+            let (reg, val) = (written(&i).0?, is?);
+            // A way that does not come by here reads the slot of one that has it.
+            if self.splits.contains_key(reg) { return None };
+            self.tried.push(Tried {
+                reg,
+                rep: None,
+                val,
+                uses: 0,
+                code: None,
+                is_read: false,
+                is_wanted: false,
+            })
+        }
+        None
+    }
+
+    // Whether each block that reads `r` but the one `i` ends is behind a way `i` goes that is not
+    // `to`, and that no other jump leads to.
+    fn keeps(&self, a: &Body, i: &Inst, to: Label, r: Reg) -> Bool with Panic {
+        let Some(at) = self.survey.read_in(r) else { return true };
+        let behind = |l: Label| {
+            let b = self.blocks.block(l);
+            l != to && self.blocks.is_lone(b) && self.blocks.is_over(b, at)
+        };
+        match *i {
+            Branch(_, x, y) | Unwinds(_, x, y) => behind(x) || behind(y),
+            Switch(_, _, run, l) => {
+                for c in run.of(&a.cases) { if behind(c.to) { return true } }
+                behind(l)
+            },
+            _ => false,
+        }
+    }
+
+    // What `v` is in a block being tried, one of its uses met.
+    fn met(&mut self, v: Val) -> Val with Panic {
+        if let Val::Reg(r) = v {
+            for t in &mut self.tried {
+                if t.reg == r {
+                    t.uses -%= 1;
+                    return t.val
+                }
+            }
+        };
+        self.values.of(v)
+    }
+
+    // The one way the terminator `i` goes by what is known here.
+    fn way(&self, a: &Body, i: Inst) -> Option<Label> with Panic {
+        match i {
+            Branch(c, x, y) => {
+                let n = if let Val::Bits(n) = c { n } else { self.truths.of(c, I1)? };
+                Some(if n & 1 == 1 { x } else { y })
+            },
+            Unwinds(Val::Null, _, y) => Some(y),
+            Unwinds(Val::Slot(_) | Val::Text(_) | Val::Global(_), x, _) => Some(x),
+            Unwinds(u, x, y) => Some(if self.truths.of(u, NOT_NULL)? == 1 { x } else { y }),
+            Switch(r, v, run, l) => {
+                let n = constant(v, r) ?? self.truths.of(v, r)?;
+                for c in run.of(&a.cases) {
+                    if constant(Val::Bits(c.value), r) == Some(n) { return Some(c.to) }
+                }
+                Some(l)
+            },
+            _ => None,
+        }
+    }
+
+    // Writes the jump `l` is reached by.
+    fn jump(&mut self, a: &Body, to: &mut Body, l: Label) with Alloc, Panic {
+        let l = self.goal(a, to, l);
+        self.only[self.block] = true;
+        self.go(l, self.truths.now);
+        to.put(Jump(l))
+    }
+
+    // Where the jump to `l` of a branch ends, which is only made where `known` is.
+    fn edge(&mut self, a: &Body, to: &mut Body, l: Label, known: Known) -> Label with Alloc, Panic {
+        let l = l;
+        if !self.blocks.is_lone(self.blocks.block(l)) {
+            let was = self.truths.now;
+            self.truths.now = known;
+            for _ in 0..4 { l = self.asked(a, to, l, false) ?? break };
+            self.truths.now = was
+        };
+        self.go(l, known);
+        l
+    }
+
+    // Writes the last instruction of a block, of what is read there.
+    fn end(&mut self, a: &Body, to: &mut Body, i: Inst) with Alloc, Panic {
+        if let Some(l) = self.way(a, i) { return self.jump(a, to, l) };
+        match i {
+            Jump(l) => self.jump(a, to, l),
+            Branch(c, x, y) => {
+                let (c, x, y) = match self.values.makers(to).of(c) {
+                    Some(Inst::Un(_, Un::Not, I1, n)) => (n, y, x),
+                    _ => (c, x, y),
+                };
+                // Of code nothing reaches.
+                if c is Val::Undef { return to.put(Inst::Unreachable) };
+                if self.chain(a, to, c, x, y) { return };
+                let known = self.keep(to, c, I1, 1);
+                x = self.edge(a, to, x, known);
+                let known = self.keep(to, c, I1, 0);
+                y = self.edge(a, to, y, known);
+                to.put(Branch(c, x, y))
+            },
+            Unwinds(u, x, y) => {
+                let known = self.keep(to, u, NOT_NULL, 1);
+                self.go(x, known);
+                let known = self.keep(to, u, NOT_NULL, 0);
+                self.go(y, known);
+                to.put(i)
+            },
+            Switch(r, v, run, l) => {
+                // Where it is always one of the cases, the last needs no question.
+                let run = run;
+                if 0 < run.len
+                    && a.code[self.blocks.start(self.blocks.block(l)) + 1] is Inst::Unreachable
+                {
+                    run.len -= 1;
+                    l = a.cases[run.at + run.len].to
+                };
+                if run.len == 1 {
+                    let c = a.cases[run.at];
+                    let d = self.fresh(to);
+                    let asks = Inst::Test(d, Test::Eq, r, v, Val::Bits(c.value));
+                    self.pure(to, &mut asks, d);
+                    return self.end(a, to, Branch(self.values.of(Val::Reg(d)), c.to, l))
+                };
+                for c in run.of(&a.cases) {
+                    let known = match constant(Val::Bits(c.value), r) {
+                        Some(n) => self.keep(to, v, r, n),
+                        None => self.truths.now,
+                    };
+                    self.go(c.to, known)
+                };
+                self.go(l, self.truths.now);
+                to.push(Switch(r, v, run, l), &a.args, &a.cases)
+            },
+            _ => to.put(i),
+        }
+    }
+
+    // Writes the call `i` with the arguments `run`.
+    fn call(&mut self, a: &Body, to: &mut Body, i: Inst, run: Run, calls: &Effects) with
+        Alloc,
+        Panic,
+    {
+        self.sure = false;
+        self.args.clear();
+        self.args.extend_from_slice(run.of(&a.args));
+        for k in 0..self.args.len() {
+            let v = self.values.of(self.args[k]);
+            // A copy the callee only reads may be what it was copied from, where that is out of the
+            // callee's reach.
+            if let (Inst::Call(_, _, g, _), (Val::Slot(s), at)) = (i, self.root(v, to)) {
+                let size = a.slots[usize::from(s.0)].size;
+                if !calls.writes(g, k) && !calls.keeps(g, k) && at < size {
+                    // Whatever is there, it ends where the slot does.
+                    let q = self.source(to, v, size - at);
+                    if !calls.is_wild(g) || self.survey.private(q).is_some() { v = q }
+                }
+            };
+            self.args[k] = v
+        };
+        match i {
+            Inst::Call(_, _, g, _) => {
+                if calls.is_wild(g) { self.memory.forget(&self.survey) };
+                if calls.frees(g) { self.memory.freed(&self.survey) };
+                for k in 0..self.args.len() {
+                    let v = self.args[k];
+                    if calls.writes(g, k) && v is Val::Reg(_) | Val::Param(_) | Val::Slot(_) {
+                        let (base, _) = self.root(v, to);
+                        self.memory.wrote(base, 0, ALL, &self.survey)
+                    }
+                }
+            },
+            Inst::Runtime(_, g, _) => {
+                if !is_quiet(g) { self.memory.forget(&self.survey) };
+                if is_freeing(g) { self.memory.freed(&self.survey) }
+            },
+            _ => {
+                self.memory.forget(&self.survey);
+                self.memory.freed(&self.survey)
+            },
+        };
+        // Its row begins where this copy of the arguments does.
+        let row = Run { at: 0, len: run.len };
+        let (x, y) = written(&i);
+        if let Some(d) = x { self.values.bear(d, self.block) };
+        if let Some(d) = y { self.values.bear(d, self.block) };
+        to.push(with_operands(i, row), &self.args, &a.cases)
+    }
+
+    fn one(&mut self, a: &Body, to: &mut Body, i: &mut Inst, calls: &Effects) with Alloc, Panic {
+        let d = written(i).0;
+        if self.is_split {
+            self.tried.clear();
+            let _ = self.unite(i, &a.args, Some(to));
+            // What went past may have had it be another.
+            if let Some(d) = d { self.values.set(d, Val::Reg(d)) }
+        };
+        self.each(a, to, i, calls);
+        // What is gone past elsewhere is read by its slot.
+        if let (true, Some(d)) = (self.is_split, d) {
+            if let Some(&at) = self.splits.get(d) {
+                let (s, r) = at;
+                self.save(to, s, r, self.values.of(Val::Reg(d)))
+            }
+        }
+    }
+
+    fn each(&mut self, a: &Body, to: &mut Body, i: &mut Inst, calls: &Effects) with Alloc, Panic {
+        // Of code nothing reaches, or what a function that unwinds hands back beside its word.
+        let undef = false;
+        replace_each(i, |v| {
+            let w = self.values.of(v);
+            undef |= w is Val::Undef;
+            w
+        });
+        if undef && is_pure(i) {
+            let (x, y) = written(i);
+            if let Some(d) = x { self.values.set(d, Val::Undef) };
+            if let Some(d) = y { self.values.set(d, Val::Undef) };
+            return
+        };
+        match *i {
+            Inst::Label(_) | Inst::Return(_, _) | Inst::Unreachable => to.add(i),
+            Load(_, _, _, _) => self.load(to, i),
+            Store(_, _, _, _) => self.store(to, i),
+            Copy(_, _, Val::Bits(0)) | Move(_, _, Val::Bits(0)) | Fill(_, _, Val::Bits(0)) => (),
+            Copy(p, q, Val::Bits(n)) => {
+                let q = self.source(to, q, n);
+                if p == q { return };
+                let ((base, at), (val, off)) = (self.root(p, to), self.root(q, to));
+                if self.is_outside(to, base, at, n) || self.is_outside(to, val, off, n) { return };
+                self.memory.wrote(base, at, n, &self.survey);
+                to.put(Copy(p, q, Val::Bits(n)));
+                self.memory.copy(base, at, val, off, n)
+            },
+            Copy(p, q, n) | Move(p, q, n) | Fill(p, q, n) => {
+                let (base, at) = self.root(p, to);
+                if let Some(n) = constant(n, I64) {
+                    if self.is_outside(to, base, at, n) { return };
+                    let (val, off) = self.root(q, to);
+                    if !(*i is Fill(_, _, _)) && self.is_outside(to, val, off, n) { return }
+                };
+                self.memory.wrote(base, at, constant(n, I64) ?? ALL, &self.survey);
+                to.add(i)
+            },
+            Inst::Trap(d, o, t, r, x, y) => match trapped(t, r, x, y) {
+                Some((v, not)) => {
+                    self.values.set(d, v);
+                    self.values.set(o, Val::Bits(if not { 1 } else { 0 }))
+                },
+                None => {
+                    let signed = t is AddS | SubS;
+                    let plain = match t {
+                        AddS => Bin::FitAddS,
+                        AddU => Bin::FitAddU,
+                        SubS => Bin::FitSubS,
+                        SubU => Bin::FitSubU,
+                        _ => return self.plain(to, i),
+                    };
+                    let made = self.values.makers(to);
+                    let (p, q) = (self.truths.range(x, r, signed, made), self.truths.range(
+                        y,
+                        r,
+                        signed,
+                        made,
+                    ));
+                    let inside = r is I8 | I16 | I32 | I64
+                        && (fits(t, r, p, q)
+                            || t is SubU
+                                && self.truths.answer(Inst::Test(d, LeU, r, y, x), made) == Some(
+                                    true,
+                                ));
+                    if !inside { return self.plain(to, i) };
+                    self.values.set(o, Val::Bits(0));
+                    *i = Inst::Bin(d, plain, r, x, y);
+                    self.pure(to, i, d)
+                },
+            },
+            Offset(d, _, _, _)
+            | Within(d, _, _, _)
+            | Inst::Bin(d, _, _, _, _)
+            | Inst::Un(d, _, _, _)
+            | Inst::Test(d, _, _, _, _)
+            | Inst::Cast(d, _, _, _, _)
+            | Inst::Select(d, _, _, _, _)
+            | Pair(d, _, _)
+            | First(d, _)
+            | Second(d, _) => self.pure(to, i, d),
+            Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => {
+                self.memory.close(self.block);
+                self.end(a, to, *i)
+            },
+            Inst::Call(_, _, _, run) | Inst::Runtime(_, _, run) | Inst::Foreign(_, _, run) => {
+                self.call(a, to, *i, run, calls)
+            },
+            MulAdd(_, _, _, _, _) => self.plain(to, i),
+            _ => {
+                self.sure = false;
+                self.memory.forget(&self.survey);
+                self.memory.freed(&self.survey);
+                self.plain(to, i)
+            },
+        }
+    }
+}
+
+// Whether to compute `i` once before a loop is worth a register all through it: a sum or a
+// comparison is as soon made again.
+fn is_worth(i: &Inst) -> Bool {
+    match *i {
+        Inst::Bin(_, o, _, _, y) => match o {
+            DivS | DivU | RemS | RemU => y is Val::Bits(_) && y != Val::Bits(0),
+            _ => true,
+        },
+        Inst::Un(_, o, _, _) => !(o is Un::Not),
+        _ => false,
+    }
+}

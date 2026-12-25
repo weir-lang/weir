@@ -1,0 +1,141 @@
+// What comparisons known to hold say of integers: whether another holds, and from where to where
+// each integer is.
+//
+// A signed number is held with its sign bit turned over, so that both kinds are in one order.
+use std::cmp::{max, min};
+use native::mir::{Inst, Rep, Test, Trap, Val, bytes};
+
+// That `a` is less than `b`, or, where not `strict`, no more.
+pub struct Less: forget copy {
+    rep: Rep,
+    signed: Bool,
+    strict: Bool,
+    pub a: Val,
+    pub b: Val,
+}
+
+// What the comparison `i` says where it holds, or where it does not.
+pub fn less(i: Inst, holds: Bool) -> Option<Less> {
+    let Inst::Test(_, o, rep, a, b) = i else { return None };
+    if !(rep is I8 | I16 | I32 | I64) { return None };
+    let (strict, signed) = match o {
+        LtU => (true, false),
+        LeU => (false, false),
+        LtS => (true, true),
+        LeS => (false, true),
+        _ => return None,
+    };
+    Some(
+        if holds {
+            Less { rep, signed, strict, a, b }
+        } else {
+            Less { rep, signed, strict: !strict, a: b, b: a }
+        },
+    )
+}
+
+impl Less {
+    // Whether `asked` holds, where this says.
+    pub fn answers(self, asked: Less) -> Option<Bool> {
+        if self.rep != asked.rep || self.signed != asked.signed { return None };
+        if self.a == asked.a && self.b == asked.b && (self.strict || !asked.strict) {
+            Some(true)
+        } else if self.a == asked.b && self.b == asked.a && (self.strict || asked.strict) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    // Whether it holds, `a` and `b` being in these.
+    pub fn is_so(self, a: Range, b: Range) -> Option<Bool> {
+        if self.strict {
+            if a.most < b.least { return Some(true) };
+            if b.most <= a.least { return Some(false) }
+        } else {
+            if a.most <= b.least { return Some(true) };
+            if b.most < a.least { return Some(false) }
+        };
+        None
+    }
+
+    pub fn is_signed(self) -> Bool {
+        self.signed
+    }
+
+    pub fn held(self) -> Rep {
+        self.rep
+    }
+}
+
+// The integers from `least` to `most`.
+pub struct Range: forget copy {
+    pub least: u64,
+    pub most: u64,
+}
+
+// The sign bit of an `r`.
+fn sign(r: Rep) -> u64 {
+    match r {
+        I8 => 0x80,
+        I16 => 0x8000,
+        I32 => 0x8000_0000,
+        _ => 0x8000_0000_0000_0000,
+    }
+}
+
+impl Range {
+    // All of an `r`.
+    pub fn all(r: Rep) -> Range {
+        Range { least: 0, most: sign(r) *% 2 -% 1 }
+    }
+
+    // From 0 to `most`, which is no negative number of `r`.
+    pub fn up_to(most: u64, r: Rep, signed: Bool) -> Range {
+        let up = if signed { sign(r) } else { 0 };
+        Range { least: up, most: up +% most }
+    }
+
+    // `n` alone, whose bits past an `r` are zeros.
+    pub fn one(n: u64, r: Rep, signed: Bool) -> Range {
+        let n = if signed { n ^ sign(r) } else { n };
+        Range { least: n, most: n }
+    }
+
+    // Narrows it, of an `r` or a signed one, `v`, by `l`; `other` is the other's of the two.
+    pub fn narrow(&mut self, l: Less, below: Bool, other: Range) {
+        let by = if l.strict { 1 } else { 0 };
+        // Where nothing fits, the code is never reached.
+        if below {
+            if by <= other.most { self.most = min(self.most, other.most -% by) }
+        } else if other.least <= u64::MAX -% by {
+            self.least = max(self.least, other.least +% by)
+        }
+    }
+}
+
+// Whether `t` of any two integers of `r` in these fits.
+pub fn fits(t: Trap, r: Rep, a: Range, b: Range) -> Bool with Panic {
+    let all = Range::all(r);
+    let signed = |k: u64| -> i64 {
+        // Its own number, from where the order starts.
+        let by = 64 - (bytes(r) * 8).wrap::<u32>();
+        ((k ^ sign(r)) << by).wrap::<i64>() >> by
+    };
+    let inside = |n: Option<i64>| -> Bool {
+        let n = n ?? return false;
+        signed(0) <= n && n <= signed(all.most)
+    };
+    match t {
+        AddU => match a.most.checked_add(b.most) {
+            Some(n) => n <= all.most,
+            None => false,
+        },
+        SubU => b.most <= a.least,
+        AddS => inside(signed(a.least).checked_add(signed(b.least)))
+            && inside(signed(a.most).checked_add(signed(b.most))),
+        SubS => inside(signed(a.least).checked_sub(signed(b.most)))
+            && inside(signed(a.most).checked_sub(signed(b.least))),
+        _ => false,
+    }
+}

@@ -1,0 +1,89 @@
+// The order the functions are taken in, each after those it calls, and which call themselves by way
+// of others: a function of such a cycle is in the place of none of its calls, and its frame, which
+// is there as often as it is deep, takes in little of what it calls.
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::id::{Id};
+use native::mir::{FunId, Inst, Mir};
+
+pub struct Calls {
+    pub order: Buf<FunId>,
+    // The cycle each function is in, by one number for all of its functions, and whether that is one.
+    cycle: Buf<u32>,
+    turns: Buf<Bool>,
+}
+
+impl Calls {
+    pub fn is_recursive(&self, f: FunId) -> Bool with Panic {
+        self.turns[f.index()]
+    }
+
+    // Whether each of `f` and `g` may be called while the other runs.
+    pub fn is_cycle(&self, f: FunId, g: FunId) -> Bool with Panic {
+        self.cycle[f.index()] == self.cycle[g.index()]
+    }
+}
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+// Tarjan's: a function met again while it is still open closes a cycle over those met since.
+pub fn calls(m: &Mir) -> Calls with Alloc, Panic {
+    let count = m.funs.len();
+    let c = Calls { order: Buf::new(), cycle: Buf::new(), turns: Buf::new() };
+    c.cycle.resize(count, NONE);
+    c.turns.resize(count, false);
+    // When each was met, and the first met that is reached from it and open.
+    let (met, low): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+    met.resize(count, NONE);
+    low.resize(count, NONE);
+    let time = 0u32;
+    let open: Buf<FunId> = Buf::new();
+    // The functions being read, each with where its code is read next.
+    let path: Buf<(FunId, usize)> = Buf::new();
+    for f in m.funs.ids() {
+        if met[f.index()] != NONE { continue };
+        path.push((f, 0));
+        while let Some((g, at)) = path.pop() {
+            let k = g.index();
+            if met[k] == NONE {
+                met[k] = time;
+                low[k] = time;
+                time += 1;
+                open.push(g)
+            };
+            let code = m.funs.at(g).code.of(&m.code);
+            let next: Option<FunId> = None;
+            let at = at;
+            while at < code.len() && next.is_none() {
+                if let Inst::Call(_, _, h, _) = code[at] {
+                    let n = h.index();
+                    if met[n] == NONE {
+                        next = Some(h)
+                    } else if c.cycle[n] == NONE {
+                        low[k] = min(low[k], met[n]);
+                        if n == k { c.turns[k] = true }
+                    }
+                };
+                at += 1
+            };
+            if let Some(h) = next {
+                path.push((g, at));
+                path.push((h, 0));
+                continue
+            };
+            c.order.push(g);
+            if let Some(p) = path.last() {
+                let caller = p.0.index();
+                low[caller] = min(low[caller], low[k])
+            };
+            if low[k] != met[k] { continue };
+            let alone = if let Some(h) = open.last() { *h == g } else { false };
+            while let Some(h) = open.pop() {
+                c.cycle[h.index()] = met[k];
+                if !alone { c.turns[h.index()] = true };
+                if h == g { break }
+            }
+        }
+    }
+    c
+}

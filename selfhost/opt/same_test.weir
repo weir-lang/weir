@@ -1,0 +1,156 @@
+// `opt` against `native::model`: a program does after it what it did before.
+//
+//   weir test --native selfhost/opt/same_test.weir
+use std::buf::{Buf};
+use std::rand::{Xoshiro, XoshiroRandom, below};
+use std::result::{catch};
+use std::test::{assert, assert_eq, assert_eq_ref};
+use many::{Alone};
+use native::check::{Fault, check};
+use native::drawn::{Kinds, Pauses, divided, knot, program};
+use native::mir::{Build, FunId, Inst, Mir, Rep, Rt, Test, Val, load, offset, past, select, test};
+use native::model::{World, run};
+use native::step::{split};
+use opt::program::{shortened};
+use refuse::{Refuse};
+
+// The first thing wrong with a `Mir`.
+handler First(mut out: &mut Option<Str>) for Fault {
+    fn wrong(_f, _name, _at, what) {
+        if self.out.is_none() { *self.out = Some(what) }
+    }
+}
+
+fn wrong(m: &Mir) -> Option<Str> with Alloc, Panic {
+    let out: Option<Str> = None;
+    {
+        with First(&mut out);
+        check(m)
+    };
+    out
+}
+
+handler All for Refuse with Panic {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        Panic.panic("it can be split")
+    }
+}
+
+// What `m` does from `f` on, and the memory it leaves; why it does nothing that says anything.
+fn done(m: &Mir, f: FunId, strict: Bool) -> Result<World, Str> with Alloc, Panic {
+    catch(|| {
+        let w = World::new(m, strict);
+        let floor = w.free;
+        run(m, &mut w, f, &[], floor);
+        w
+    })
+}
+
+// Holds `m` to what it does; whether that is anything.
+fn held(m: Mir, f: FunId) -> Bool with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    assert_eq(wrong(&m), None);
+    let Ok(w) = done(&m, f, true) else { return false };
+    {
+        with Alone;
+        shortened(&mut m, Some(f))
+    };
+    assert_eq(wrong(&m), None);
+    let v = match done(&m, f, false) {
+        Ok(v) => v,
+        Err(why) => Panic.panic(why),
+    };
+    assert_eq_ref(&v.heard, &w.heard);
+    assert(w.agrees(&v), "the globals differ");
+    true
+}
+
+// How many of `count` programs drawn from `seed` say something, each of which is held to it.
+fn all(seed: u64, count: usize, kinds: Kinds) -> usize with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    with XoshiroRandom(Xoshiro::seed(seed));
+    let said = 0;
+    for _ in 0..count {
+        let (m, f) = program(kinds);
+        if kinds.pauses is Pauses::Split {
+            with All;
+            let _ = split(&mut m, f);
+        };
+        if held(m, f) { said += 1 }
+    }
+    said
+}
+
+#[test]
+fn a_program_does_what_it_did() with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    assert(900 < all(1, 1000, Kinds {}), "most programs say something")
+}
+
+#[test]
+fn a_long_one_too() with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    assert(180 < all(2, 200, Kinds { steps: 80 }), "most programs say something")
+}
+
+#[test]
+fn and_one_of_vectors() with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    assert(450 < all(3, 500, Kinds { lanes: true }), "most programs say something")
+}
+
+#[test]
+fn and_one_that_suspends() with Alloc {alloc: tail} portable, Lock portable, Panic portable {
+    assert(200 < all(5, 500, Kinds { pauses: Pauses::Split }), "many programs say something")
+}
+
+#[test]
+fn and_one_whose_loops_are_entered_anywhere() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    with XoshiroRandom(Xoshiro::seed(4));
+    for _ in 0..500 {
+        for crowd in [0u64, 12] {
+            let (m, f) = knot(below(12).wrap::<usize>() + 2, crowd);
+            assert(held(m, f), "it ends")
+        }
+    }
+}
+
+#[test]
+fn what_a_constant_divides_is_what_it_did() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    for whole in [false, true] {
+        let (m, f) = divided(whole);
+        assert(held(m, f), "it ends")
+    }
+}
+
+// A step knows its frame by an address in the middle.
+#[test]
+fn what_is_below_an_address_is_no_part_of_what_ends_there() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(256, 16));
+        let which = test(Test::Eq, Rep::I8, load(Rep::I8, g, 1), Val::Bits(0));
+        let middle = select(Rep::Ptr, which, past(g, 64), past(g, 128));
+        let at = |k: u64| offset(middle, Val::Bits(k), 1);
+        put(Inst::Copy(at(0 -% 24), at(24), Val::Bits(8)));
+        put(Inst::Store(Rep::I64, Val::Bits(5), at(0 -% 8), 8));
+        runtime(Rt::OutUint, &[load(Rep::I64, at(0 -% 8), 8)], None);
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    assert(held(m, FunId(0)), "it ends")
+}

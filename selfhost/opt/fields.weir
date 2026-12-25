@@ -1,0 +1,764 @@
+// Takes a slot apart into the scalars it holds: a struct whose address goes nowhere is as many slots
+// as code reads parts of it, each of which is then a variable, and a copy of one is a move for each.
+//
+// Each access cuts its slot where it starts and ends, and a copy has its two sides cut alike. What
+// is between two cuts is a field where any access names it, and an access of more than one field
+// puts them together or takes its value apart: nothing is lost where a struct is read as one word,
+// or two variants hold values of other widths in one place, and `opt::fold` undoes what goes
+// together and comes apart in one function.
+//
+// A slot stays whole where its address is a value (given to a call, stored, indexed by what is not
+// known), where it is large, and where bytes no access names would be carried from memory to
+// memory by it.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::test::{assert, assert_eq};
+use native::mir::{Bin, Cast, Inst, Reg, Rep, Slot, Val, bytes};
+use opt::body::{Body, each_operand, is_scalar};
+
+// Bytes into a slot.
+struct Place: forget copy {
+    slot: usize,
+    at: u64,
+}
+
+// A set of the bytes of a slot that may be taken apart, of up to 256.
+struct Bytes: forget copy {
+    words: [u64; 4],
+}
+
+const LARGEST: u64 = 256;
+
+impl Bytes {
+    const NONE: Bytes = Bytes { words: [0; 4] };
+
+    fn run(at: u64, len: u64) -> Bytes with Panic {
+        let b = Bytes::NONE;
+        for k in 0u64..4 {
+            let (lo, hi) = (max(at, k * 64), min(at + len, k * 64 + 64));
+            if lo < hi {
+                let n = hi - lo;
+                let ones = if n == 64 { u64::MAX } else { (1 << n) - 1 };
+                b.words[k.wrap::<usize>()] = ones << (lo - k * 64)
+            }
+        }
+        b
+    }
+
+    fn has(&self, at: u64) -> Bool with Panic {
+        at < LARGEST && self.words[(at / 64).wrap::<usize>()] >> (at % 64) & 1 == 1
+    }
+
+    fn and(self, o: Bytes) -> Bytes with Panic {
+        for k in 0..4 { self.words[k] &= o.words[k] }
+        self
+    }
+
+    // Adds `o`; whether that is more.
+    fn add(&mut self, o: Bytes) -> Bool with Panic {
+        let more = false;
+        for k in 0..4 {
+            more |= o.words[k] & !self.words[k] != 0;
+            self.words[k] |= o.words[k]
+        }
+        more
+    }
+
+    // Each byte that was `from` or more bytes in, `to` bytes in with those after it.
+    fn moved(self, from: u64, to: u64) -> Bytes with Panic {
+        let b = Bytes::NONE;
+        for k in 0u64..256 / 64 {
+            let w = self.words[k.wrap::<usize>()];
+            if w == 0 { continue };
+            // The word starts here now, which may be before the first byte.
+            let at = k * 64 + to;
+            if at + 64 <= from { continue };
+            let (w, at) = if at < from { (w >> (from - at), 0) } else { (w, at - from) };
+            if LARGEST <= at { continue };
+            let (n, off) = ((at / 64).wrap::<usize>(), at % 64);
+            b.words[n] |= w << off;
+            if off != 0 && n < 3 { b.words[n + 1] |= w >> (64 - off) }
+        }
+        b
+    }
+
+    fn is_none(&self) -> Bool {
+        self.words.iter().all(|w| *w == 0)
+    }
+
+    fn count(&self) -> u32 {
+        let n = 0u32;
+        for w in &self.words { n = n +% w.count_ones().wrap::<u32>() };
+        n
+    }
+}
+
+// How a part of a slot is read or written.
+struct Seen: forget copy {
+    at: u64,
+    rep: Rep,
+    next: Option<usize>,
+}
+
+struct Field: forget copy {
+    at: u64,
+    rep: Rep,
+    made: Slot,
+}
+
+// `len` bytes from one place to another, each in a slot or in memory.
+struct Moved: forget copy {
+    to: Option<Place>,
+    from: Option<Place>,
+    len: u64,
+}
+
+pub struct Fields {
+    // The place each register is the address of.
+    places: Buf<Option<Place>>,
+    // Of each slot: whether it may be taken apart, where it is cut, which bytes an access names, and
+    // whether bytes of memory are copied to it.
+    open: Buf<Bool>,
+    cuts: Buf<Bytes>,
+    named: Buf<Bytes>,
+    foreign: Buf<Bool>,
+    // The accesses of each, one of a place and a width, by the first's row.
+    first: Buf<Option<usize>>,
+    seen: Buf<Seen>,
+    copies: Buf<Moved>,
+    // The fields of each in order, by where its rows start and end.
+    rows: Buf<(usize, usize)>,
+    fields: Buf<Field>,
+    // What a copy has read and not yet written.
+    held: Buf<(u64, Rep, Reg)>,
+    // The words of slots taken to hold one address for good, and the places of those found not to;
+    // what the code writes to slots, and what it reads of them as more than that address.
+    kept: Buf<Kept>,
+    barred: Buf<Place>,
+    touches: Buf<Touch>,
+    // The last of `kept` and of `touches` of each slot, each with the one before.
+    last: Buf<(u32, u32)>,
+}
+
+// A word of a slot that holds the address of a place in another: what a closure captured, or the
+// address of its captures.
+struct Kept: forget copy {
+    at: Place,
+    to: Place,
+    before: u32,
+}
+
+// The code writes the `len` bytes `at` bytes into a slot, or reads them as no address known.
+struct Touch: forget copy {
+    at: u64,
+    len: u64,
+    is_read: Bool,
+    before: u32,
+}
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+// How often the code is read to find them.
+const TURNS: usize = 4;
+
+// A slot cut in more places than this is an array.
+const MOST: u32 = 32;
+
+// How many bytes nothing names are carried in registers: the padding after an enum's tag.
+const CARRIED: u32 = 4;
+
+fn whole(bytes: u64) -> Rep {
+    match bytes {
+        1 => Rep::I8,
+        2 => Rep::I16,
+        4 => Rep::I32,
+        _ => Rep::I64,
+    }
+}
+
+impl Fields {
+    pub fn new() -> Fields with Alloc {
+        Fields {
+            places: Buf::new(),
+            open: Buf::new(),
+            cuts: Buf::new(),
+            named: Buf::new(),
+            foreign: Buf::new(),
+            first: Buf::new(),
+            seen: Buf::new(),
+            copies: Buf::new(),
+            rows: Buf::new(),
+            fields: Buf::new(),
+            held: Buf::new(),
+            touches: Buf::new(),
+            last: Buf::new(),
+            kept: Buf::new(),
+            barred: Buf::new(),
+        }
+    }
+
+    // Writes `a` to `to` with its slots taken apart; `false` where none can be and nothing is
+    // written.
+    pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+        self.barred.clear();
+        let some = true;
+        for k in 0..TURNS {
+            // Not all was settled: none is taken for one.
+            if k + 1 == TURNS { some = false };
+            self.scan(a, some);
+            if !self.bar() { break }
+        };
+        if !self.open.contains(true) { return false };
+        self.settle();
+        self.loosen();
+        to.starts_as(a);
+        self.lay(a, to);
+        if self.fields.is_empty() { return false };
+        let row = 0usize;
+        for i in &a.code, k in 0.. {
+            to.follow(&a.places, &mut row, k);
+            self.one(a, to, i)
+        };
+        true
+    }
+
+    fn place(&self, v: Val) -> Option<Place> with Panic {
+        match v {
+            Val::Slot(s) => Some(Place { slot: usize::from(s.0), at: 0 }),
+            Val::Reg(r) => self.places[usize::from(r.0)],
+            _ => None,
+        }
+    }
+
+    // `v`'s place, where its slot is taken apart.
+    fn apart(&self, v: Val) -> Option<Place> with Panic {
+        self.still(self.place(v))
+    }
+
+    fn still(&self, p: Option<Place>) -> Option<Place> with Panic {
+        let p = p?;
+        if self.open[p.slot] { Some(p) } else { None }
+    }
+
+    fn spoil(&mut self, v: Val) with Panic {
+        if let Some(p) = self.place(v) { self.open[p.slot] = false }
+    }
+
+    // Reads the code for where each slot's address goes.
+    fn scan(&mut self, a: &Body, some: Bool) with Alloc, Panic {
+        self.places.clear();
+        self.open.clear();
+        self.cuts.clear();
+        self.named.clear();
+        self.foreign.clear();
+        self.first.clear();
+        self.seen.clear();
+        self.copies.clear();
+        self.kept.clear();
+        self.touches.clear();
+        self.last.clear();
+        self.last.resize(a.slots.len(), (NONE, NONE));
+        self.places.resize(usize::from(a.regs), None);
+        for s in &a.slots { self.open.push(s.size <= LARGEST) };
+        self.cuts.resize(a.slots.len(), Bytes::NONE);
+        self.named.resize(a.slots.len(), Bytes::NONE);
+        self.foreign.resize(a.slots.len(), false);
+        self.first.resize(a.slots.len(), None);
+        for i in &a.code {
+            match *i {
+                Offset(d, p, k, s) | Within(d, p, k, s) => {
+                    if let Some(q) = self.place(p) {
+                        match k {
+                            Val::Bits(n) if q.at +% n *% s <= a.slots[q.slot].size => {
+                                self.places[usize::from(d.0)] = Some(Place {
+                                    at: q.at +% n *% s,
+                                    ..q
+                                })
+                            },
+                            _ => self.open[q.slot] = false,
+                        }
+                    };
+                    self.spoil(k)
+                },
+                Load(d, r, p, _) => {
+                    if r is Rep::Ptr | Rep::I64 | Rep::View {
+                        let at = self.place(p);
+                        let to = if r is Rep::Ptr { self.known(at) } else { None };
+                        self.places[usize::from(d.0)] = to;
+                        // An address that is read before it is known, or as a number.
+                        if let (Some(q), None) = (at, to) { self.touch(q, bytes(r), true) }
+                    };
+                    self.access(a, p, r)
+                },
+                Store(r, v, p, _) => {
+                    let at = self.place(p);
+                    match (at, self.place(v)) {
+                        (Some(at), Some(to)) if some && !self.is_barred(at) => self.keep(at, to),
+                        _ => self.spoil(v),
+                    };
+                    if let Some(at) = at { self.touch(at, bytes(r), false) };
+                    self.access(a, p, r)
+                },
+                Copy(p, q, Val::Bits(len)) | Move(p, q, Val::Bits(len)) => self.copy(
+                    a,
+                    p,
+                    Some(q),
+                    len,
+                ),
+                Fill(p, Val::Bits(_), Val::Bits(len)) => self.copy(a, p, None, len),
+                _ => each_operand(i, &a.args, |v| self.spoil(v)),
+            }
+        }
+    }
+
+    // Where the address kept at `p` leads, if one is known to be.
+    fn known(&self, p: Option<Place>) -> Option<Place> with Panic {
+        let p = p?;
+        let row = self.last[p.slot].0;
+        while row != NONE {
+            let k = &self.kept[usize::from(row)];
+            if k.at.at == p.at { return Some(k.to) };
+            row = k.before
+        };
+        None
+    }
+
+    fn is_barred(&self, p: Place) -> Bool {
+        self.barred.iter().any(|b| b.slot == p.slot && b.at == p.at)
+    }
+
+    // The word at `at` is stored the address of `to`.
+    fn keep(&mut self, at: Place, to: Place) with Alloc, Panic {
+        let last = &mut self.last[at.slot];
+        self.kept.push(Kept { at, to, before: last.0 });
+        last.0 = (self.kept.len() - 1).wrap::<u32>()
+    }
+
+    fn touch(&mut self, p: Place, len: u64, is_read: Bool) with Alloc, Panic {
+        let last = &mut self.last[p.slot];
+        self.touches.push(Touch { at: p.at, len, is_read, before: last.1 });
+        last.1 = (self.touches.len() - 1).wrap::<u32>()
+    }
+
+    // Bars the words taken to hold one address for good that do not, by what the code was read to
+    // do: another store writes there, or something copies it. Whether there is any.
+    fn bar(&mut self) -> Bool with Alloc, Panic {
+        let was = self.barred.len();
+        let more = true;
+        while more {
+            more = false;
+            for &k in &self.kept {
+                if self.is_barred(k.at) || self.is_one_store(k.at) { continue };
+                // The address is anywhere then, and what that slot holds is written by anyone.
+                self.barred.push(k.at);
+                self.open[k.to.slot] = false;
+                more = true
+            }
+        }
+        was < self.barred.len()
+    }
+
+    // Whether one store writes the word at `p`, and nothing reads it but as the address it is.
+    fn is_one_store(&self, p: Place) -> Bool with Panic {
+        if !self.open[p.slot] { return false };
+        let writes = 0u32;
+        let row = self.last[p.slot].1;
+        while row != NONE {
+            let t = &self.touches[usize::from(row)];
+            if t.at < p.at + 8 && p.at < t.at +% t.len {
+                if t.is_read { return false };
+                writes += 1
+            };
+            row = t.before
+        }
+        writes == 1
+    }
+
+    // The code reads or writes an `r` at address `p`.
+    fn access(&mut self, a: &Body, p: Val, r: Rep) with Alloc, Panic {
+        let Some(q) = self.still(self.place(p)) else { return };
+        if a.slots[q.slot].size < q.at + bytes(r) || !(r is Rep::View || is_scalar(r)) {
+            self.open[q.slot] = false;
+            return
+        };
+        if r is Rep::View {
+            self.see(q, Rep::Ptr);
+            self.see(Place { at: q.at + 8, ..q }, Rep::I64);
+            return
+        };
+        self.see(q, r);
+    }
+
+    // The code copies `len` bytes to `p`, of memory `q` is the address of or of none.
+    fn copy(&mut self, a: &Body, p: Val, q: Option<Val>, len: u64) with Alloc, Panic {
+        let sides = [Some(p), q];
+        for v in sides {
+            let Some(v) = v else { continue };
+            let Some(x) = self.place(v) else { continue };
+            if a.slots[x.slot].size < x.at +% len {
+                self.open[x.slot] = false
+            } else {
+                self.cut(x, len);
+            }
+        }
+        let from = if let Some(q) = q { self.place(q) } else { None };
+        if let Some(x) = self.place(p) { self.touch(x, len, false) };
+        if let Some(x) = from { self.touch(x, len, true) };
+        self.copies.push(Moved { to: self.place(p), from, len })
+    }
+
+    // Cuts `p`'s slot there and `len` bytes on; whether it was not.
+    fn cut(&mut self, p: Place, len: u64) -> Bool with Panic {
+        if !self.open[p.slot] { return false };
+        let ends = Bytes::run(p.at, 1);
+        ends.add(Bytes::run(p.at + len, 1));
+        self.cuts[p.slot].add(ends)
+    }
+
+    // An access of `p` as an `r`; whether none was known of that width.
+    fn see(&mut self, p: Place, r: Rep) -> Bool with Alloc, Panic {
+        let n = bytes(r);
+        let f = self.first[p.slot];
+        while let Some(k) = f {
+            let g = self.seen[k];
+            if g.at == p.at && bytes(g.rep) == n {
+                if g.rep == r || g.rep == whole(n) { return false };
+                self.seen[k].rep = whole(n);
+                return true
+            };
+            f = g.next
+        }
+        self.cut(p, n);
+        self.named[p.slot].add(Bytes::run(p.at, n));
+        self.seen.push(Seen { at: p.at, rep: r, next: self.first[p.slot] });
+        self.first[p.slot] = Some(self.seen.len() - 1);
+        true
+    }
+
+    // Has both sides of each copy cut alike, or neither taken apart.
+    fn settle(&mut self) with Alloc, Panic {
+        let more = true;
+        while more {
+            more = false;
+            for k in 0..self.copies.len() {
+                let Moved { to, from, len } = self.copies[k];
+                match (self.still(to), self.still(from)) {
+                    (Some(p), Some(q)) => {
+                        for s in [p.slot, q.slot] {
+                            if MOST < self.cuts[s].count() {
+                                self.open[s] = false;
+                                more = true
+                            }
+                        };
+                        if !self.open[p.slot] || !self.open[q.slot] { continue };
+                        more |= self.hand(q, p, len);
+                        more |= self.hand(p, q, len);
+                        if self.foreign[q.slot] && !self.foreign[p.slot] {
+                            self.foreign[p.slot] = true;
+                            more = true
+                        }
+                    },
+                    (Some(p), None) => if !self.foreign[p.slot] {
+                        self.foreign[p.slot] = true;
+                        more = true
+                    },
+                    (None, Some(q)) => {
+                        if !self.foreign[q.slot] { continue };
+                        let all = Bytes::run(q.at, len);
+                        let left = all;
+                        for w in 0..4 { left.words[w] &= !self.named[q.slot].words[w] };
+                        if left.is_none() { continue };
+                        if left.count() <= CARRIED {
+                            self.named[q.slot].add(all);
+                        } else {
+                            self.open[q.slot] = false
+                        };
+                        more = true
+                    },
+                    (None, None) => (),
+                }
+            }
+        }
+    }
+
+    // Marks the slots a byte may come to that no access names as it is there: another variant's,
+    // read or written as part of a word, or from memory.
+    fn loosen(&mut self) with Panic {
+        for s in 0..self.open.len() {
+            let f = self.first[s];
+            while let Some(k) = f {
+                let g = self.seen[k];
+                f = g.next;
+                if !self.is_one(s, g.at, bytes(g.rep)) { self.foreign[s] = true }
+            }
+        };
+        let more = true;
+        while more {
+            more = false;
+            for &c in &self.copies {
+                let (Some(p), Some(q)) = (c.to, c.from) else { continue };
+                if self.foreign[q.slot] && !self.foreign[p.slot] {
+                    self.foreign[p.slot] = true;
+                    more = true
+                }
+            }
+        }
+    }
+
+    // Has the `len` bytes at `to` be cut and named as those at `from` are; whether they were not.
+    fn hand(&mut self, from: Place, to: Place, len: u64) -> Bool with Alloc, Panic {
+        let part = Bytes::run(from.at, len);
+        let cuts = self.cuts[from.slot].and(part).moved(from.at, to.at);
+        let named = self.named[from.slot].and(part).moved(from.at, to.at);
+        let more = self.cuts[to.slot].add(cuts) | self.named[to.slot].add(named);
+        // Only the kinds are left to hand over, which matter where both are known.
+        let f = self.first[from.slot];
+        while let Some(k) = f {
+            let g = self.seen[k];
+            f = g.next;
+            if from.at <= g.at && g.at + bytes(g.rep) <= from.at + len {
+                more |= self.see(Place { slot: to.slot, at: g.at - from.at + to.at }, g.rep)
+            }
+        }
+        more
+    }
+
+    // Makes the fields and their slots.
+    fn lay(&mut self, a: &Body, to: &mut Body) with Alloc, Panic {
+        self.rows.clear();
+        self.fields.clear();
+        for s in 0..self.open.len() {
+            let start = self.fields.len();
+            if !self.open[s] {
+                self.rows.push((start, start));
+                continue
+            };
+            let (at, size) = (0u64, a.slots[s].size);
+            while at < size {
+                if !self.named[s].has(at) {
+                    at += 1;
+                    continue
+                };
+                // By where it was cut alone, so the other side of a copy has the same.
+                let n = 1u64;
+                while n < 8 && at + n * 2 <= size && self.is_one(s, at, n * 2) { n *= 2 };
+                self.fields.push(Field { at, rep: self.kind(s, at, n), made: Slot(0) });
+                at += n
+            }
+            for k in start..self.fields.len() {
+                let n = bytes(self.fields[k].rep);
+                self.fields[k].made = to.slot(n, n)
+            };
+            self.rows.push((start, self.fields.len()))
+        }
+    }
+
+    // Whether the `n` bytes at `at` of slot `s` are named and not cut.
+    fn is_one(&self, s: usize, at: u64, n: u64) -> Bool with Panic {
+        for k in at + 1..at + n {
+            if self.cuts[s].has(k) || !self.named[s].has(k) { return false }
+        };
+        true
+    }
+
+    // How the code holds the `n` bytes at `at` of slot `s`.
+    fn kind(&self, s: usize, at: u64, n: u64) -> Rep with Panic {
+        let f = self.first[s];
+        while let Some(k) = f {
+            let g = self.seen[k];
+            if g.at == at && bytes(g.rep) == n {
+                if !self.foreign[s] { return g.rep };
+                // A truth would lose the rest of a byte that is none, and an address, where one is
+                // narrower than its place in memory, half of a word that is none.
+                return match g.rep {
+                    Rep::I1 => Rep::I8,
+                    Rep::Ptr => Rep::I64,
+                    r => r,
+                }
+            };
+            f = g.next
+        }
+        whole(n)
+    }
+
+    // The rows of the fields of the `len` bytes at `p`.
+    fn within(&self, p: Place, len: u64) -> (usize, usize) with Panic {
+        let (start, end) = self.rows[p.slot];
+        while start < end && self.fields[start].at < p.at { start += 1 };
+        let last = start;
+        while last < end && self.fields[last].at < p.at + len { last += 1 };
+        (start, last)
+    }
+
+    // Writes instruction `i`.
+    fn one(&mut self, a: &Body, to: &mut Body, i: &Inst) with Alloc, Panic {
+        match *i {
+            Offset(_, p, _, _) | Within(_, p, _, _) => { if self.apart(p).is_none() { to.add(i) } },
+            Load(d, r, p, _) => {
+                // An address only a slot taken apart was reached by is needed no more.
+                if self.apart(Val::Reg(d)).is_some() { return };
+                let Some(q) = self.apart(p) else { return to.add(i) };
+                if r is Rep::View {
+                    let x = self.get(to, q, Rep::Ptr);
+                    let n = self.get(to, Place { at: q.at + 8, ..q }, Rep::I64);
+                    return to.put(Pair(d, x, n))
+                };
+                let v = self.get(to, q, r);
+                // The register the rest of the code knows.
+                to.put(Inst::Cast(d, Same, r, r, v))
+            },
+            Store(r, v, p, _) => {
+                if self.apart(v).is_some() { return };
+                let Some(q) = self.apart(p) else { return to.add(i) };
+                if r is Rep::View {
+                    let (x, n) = (to.reg(), to.reg());
+                    to.put(First(x, v));
+                    to.put(Second(n, v));
+                    self.set(to, q, Rep::Ptr, Val::Reg(x));
+                    return self.set(to, Place { at: q.at + 8, ..q }, Rep::I64, Val::Reg(n))
+                };
+                self.set(to, q, r, v)
+            },
+            Copy(p, q, Val::Bits(len)) | Move(p, q, Val::Bits(len)) => {
+                let (into, from) = (self.apart(p), self.apart(q));
+                let Some(side) = (match from {
+                    Some(_) => from,
+                    None => into,
+                }) else { return to.add(i) };
+                // All is read before any is written.
+                self.held.clear();
+                let (start, end) = self.within(side, len);
+                for k in start..end {
+                    let g = self.fields[k];
+                    let (d, at) = (to.reg(), g.at - side.at);
+                    if from.is_some() {
+                        to.put(Load(d, g.rep, Val::Slot(g.made), bytes(g.rep)))
+                    } else {
+                        let there = beyond(to, q, at);
+                        to.put(Load(d, g.rep, there, 1))
+                    };
+                    self.held.push((at, g.rep, d))
+                }
+                for k in 0..self.held.len() {
+                    let (at, r, d) = self.held[k];
+                    match into {
+                        Some(p) => {
+                            self.set(to, Place { slot: p.slot, at: p.at + at }, r, Val::Reg(d))
+                        },
+                        None => {
+                            let there = beyond(to, p, at);
+                            to.put(Store(r, Val::Reg(d), there, 1))
+                        },
+                    }
+                }
+            },
+            Fill(p, Val::Bits(b), Val::Bits(len)) => {
+                let Some(q) = self.apart(p) else { return to.add(i) };
+                let n = (b & 0xFF) *% 0x0101_0101_0101_0101;
+                let (start, end) = self.within(q, len);
+                for k in start..end {
+                    let g = self.fields[k];
+                    let r = whole(bytes(g.rep));
+                    self.set(to, Place { slot: q.slot, at: g.at }, r, Val::Bits(n))
+                }
+            },
+            _ => to.push(*i, &a.args, &a.cases),
+        }
+    }
+
+    // The value at `p` as an `r`.
+    fn get(&self, to: &mut Body, p: Place, r: Rep) -> Val with Alloc, Panic {
+        let word = whole(bytes(r));
+        let (start, end) = self.within(p, bytes(r));
+        let all: Option<Val> = None;
+        for k in start..end {
+            let g = self.fields[k];
+            let d = to.reg();
+            to.put(Load(d, g.rep, Val::Slot(g.made), bytes(g.rep)));
+            if end == start + 1 { return turned(to, Val::Reg(d), g.rep, r) };
+            let v = turned(to, Val::Reg(d), g.rep, word);
+            let v = shifted(to, Shl, word, v, g.at - p.at);
+            all = Some(if let Some(w) = all { bin(to, Bin::Or, word, w, v) } else { v })
+        }
+        turned(to, all ?? Val::Bits(0), word, r)
+    }
+
+    fn set(&self, to: &mut Body, p: Place, r: Rep, v: Val) with Alloc, Panic {
+        let word = whole(bytes(r));
+        let (start, end) = self.within(p, bytes(r));
+        let all = if end == start + 1 { v } else { turned(to, v, r, word) };
+        for k in start..end {
+            let g = self.fields[k];
+            let v = if end == start + 1 {
+                turned(to, all, r, g.rep)
+            } else {
+                let v = shifted(to, ShrU, word, all, g.at - p.at);
+                turned(to, v, word, g.rep)
+            };
+            to.put(Store(g.rep, v, Val::Slot(g.made), bytes(g.rep)))
+        }
+    }
+}
+
+fn bin(to: &mut Body, o: Bin, r: Rep, a: Val, b: Val) -> Val with Alloc, Panic {
+    let d = to.reg();
+    to.put(Inst::Bin(d, o, r, a, b));
+    Val::Reg(d)
+}
+
+// `v` shifted by `at` bytes.
+fn shifted(to: &mut Body, o: Bin, r: Rep, v: Val, at: u64) -> Val with Alloc, Panic {
+    if at == 0 { v } else { bin(to, o, r, v, Val::Bits(at * 8)) }
+}
+
+// The address `at` bytes past `p`.
+fn beyond(to: &mut Body, p: Val, at: u64) -> Val with Alloc, Panic {
+    if at == 0 { return p };
+    let d = to.reg();
+    to.put(Within(d, p, Val::Bits(at), 1));
+    Val::Reg(d)
+}
+
+// The low bytes of `v`, held as `from`, as a `to`, or `v` in the low bytes of one with zeros above.
+fn turned(b: &mut Body, v: Val, from: Rep, to: Rep) -> Val with Alloc, Panic {
+    if from == to { return v };
+    let cast = |o: Cast, r: Rep, s: Rep, v: Val| {
+        let d = b.reg();
+        b.code.push(Inst::Cast(d, o, r, s, v));
+        Val::Reg(d)
+    };
+    let (x, y) = (whole(bytes(from)), whole(bytes(to)));
+    let v = match from {
+        Rep::Ptr => cast(PtrToInt, from, x, v),
+        Rep::F32 | Rep::F64 => cast(Same, from, x, v),
+        Rep::I1 => cast(ExtU, from, x, v),
+        _ => v,
+    };
+    let v = if x == y {
+        v
+    } else if bytes(x) < bytes(y) {
+        cast(ExtU, x, y, v)
+    } else {
+        cast(Cast::Trunc, x, y, v)
+    };
+    match to {
+        Rep::Ptr => cast(IntToPtr, y, to, v),
+        Rep::F32 | Rep::F64 => cast(Same, y, to, v),
+        Rep::I1 => cast(Cast::Trunc, y, to, v),
+        _ => v,
+    }
+}
+
+#[test]
+fn a_word_from_memory_is_not_read_as_an_address() with Alloc, Panic {
+    let a = Body::new();
+    let s = Val::Slot(a.slot(8, 8));
+    let d = a.reg();
+    a.put(Copy(s, Val::Param(0), Val::Bits(8)));
+    a.put(Load(d, Rep::Ptr, s, 8));
+    a.put(Copy(Val::Param(1), s, Val::Bits(8)));
+    let to = Body::new();
+    assert(Fields::new().write(&a, &mut to), "the slot is taken apart");
+    let words = to.code.iter().filter(|&i| i is Load(_, Rep::I64, Val::Param(_), _)).count();
+    assert_eq(words, 1)
+}

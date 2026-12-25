@@ -1,0 +1,407 @@
+// One function's mid-level code while a pass of `opt` works on it: its own rows, out of `Mir`'s
+// tables and back.
+//
+// A pass reads a body from its first instruction to its last and writes another, so none inserts.
+// The order is one in which a value is written before it is read, as `Mir`'s is.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{max};
+use native::mir::{Case, Fun, FunId, Inst, Label, Mir, Reg, Rep, Run, Slot, Storage, Val};
+use native::mir::{written};
+use place::{NOWHERE};
+
+pub struct Body {
+    pub code: Buf<Inst>,
+    // Where the code is from, as `Mir::places` says it, and the place of what is `put` next.
+    pub places: Buf<(usize, u32)>,
+    pub place: u32,
+    // The place the last row says.
+    last: u32,
+    pub args: Buf<Val>,
+    pub cases: Buf<Case>,
+    // What goes to the end of a block, before it jumps, by the block's place in the code.
+    pub late: Buf<(usize, Inst)>,
+    // Of comparisons, by their places in the code, whether they are known to hold there.
+    pub given: Buf<(usize, Bool)>,
+    pub slots: Buf<Storage>,
+    // How many registers and labels it has.
+    pub regs: u32,
+    pub labels: u32,
+}
+
+impl Clone for Body = DeriveClone;
+
+impl Body {
+    pub fn new() -> Body with Alloc {
+        Body {
+            code: Buf::new(),
+            places: Buf::new(),
+            place: NOWHERE,
+            last: NOWHERE,
+            args: Buf::new(),
+            cases: Buf::new(),
+            late: Buf::new(),
+            given: Buf::new(),
+            slots: Buf::new(),
+            regs: 0,
+            labels: 0,
+        }
+    }
+
+    pub fn clear(&mut self) with Free {
+        self.code.clear();
+        self.places.clear();
+        self.place = NOWHERE;
+        self.last = NOWHERE;
+        self.args.clear();
+        self.cases.clear();
+        self.late.clear();
+        self.given.clear();
+        self.slots.clear();
+        self.regs = 0;
+        self.labels = 0
+    }
+
+    // Appends `i`.
+    pub fn put(&mut self, i: Inst) with Alloc {
+        if self.last != self.place || self.places.is_empty() {
+            self.places.push((self.code.len(), self.place));
+            self.last = self.place
+        };
+        self.code.push(i)
+    }
+
+    // The same of one that is somewhere already.
+    pub fn add(&mut self, i: &Inst) with Alloc {
+        if self.last != self.place || self.places.is_empty() {
+            self.places.push((self.code.len(), self.place));
+            self.last = self.place
+        };
+        self.code.push(*i)
+    }
+
+    // Empties it but for the slots and the counts of `a`, whose code a pass is to write to it.
+    pub fn starts_as(&mut self, a: &Body) with Alloc {
+        self.clear();
+        self.slots.extend_from_slice(&a.slots);
+        self.regs = a.regs;
+        self.labels = a.labels
+    }
+
+    // Has what is `put` next be from where instruction `k` is, by the rows `places`, which `row` is
+    // the next to read of.
+    pub fn follow(&mut self, places: &[(usize, u32)], row: &mut usize, k: usize) with Panic {
+        while *row < places.len() && places[*row].0 <= k {
+            self.place = places[*row].1;
+            *row += 1
+        }
+    }
+
+    // Appends the instructions of `a` from `from` up to `end`, whose rows are here already.
+    pub fn take(&mut self, a: &Body, from: usize, end: usize) with Alloc, Panic {
+        if from >= end { return };
+        let at = self.code.len();
+        self.code.extend_from_slice(&a.code[from..end]);
+        let row = a.places.partition_point(|&(k, _)| k <= from);
+        if 0 < row {
+            self.place = a.places[row - 1].1;
+            self.places.push((at, self.place))
+        };
+        while row < a.places.len() && a.places[row].0 < end {
+            let (k, p) = a.places[row];
+            self.places.push((k - from + at, p));
+            self.place = p;
+            row += 1
+        };
+        self.last = self.place
+    }
+
+    pub fn reg(&mut self) -> Reg with Panic {
+        let r = self.regs;
+        self.regs = r + 1;
+        Reg(r)
+    }
+
+    pub fn label(&mut self) -> Label with Panic {
+        let l = self.labels;
+        self.labels = l + 1;
+        Label(l)
+    }
+
+    pub fn slot(&mut self, size: u64, align: u64) -> Slot with Alloc, Panic {
+        let n = u32::try_from(self.slots.len()).expect("a function's slots");
+        self.slots.push(Storage { size, align });
+        Slot(n)
+    }
+
+    // Takes a function's code, but for the notes `native::frame` read.
+    pub fn read(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        self.clear();
+        self.slots.extend_from_slice(f.slots.of(&m.slots));
+        let row = m.row_of(f.code.at);
+        for &i in f.code.of(&m.code), k in f.code.at.. {
+            self.follow(&m.places, &mut row, k);
+            if i is Inst::Fresh(_) | Inst::Lent(_, _) | Inst::Over(_, _, _) { continue };
+            self.count(i);
+            self.push(i, &m.args, &m.cases)
+        }
+    }
+
+    // How many instructions come of it, about: a field's address, a half of a view and a label are
+    // none of their own, and a call is one for each argument besides.
+    pub fn cost(&self) -> usize with Panic {
+        let sum = 0usize;
+        for i in &self.code {
+            sum += match *i {
+                Inst::Label(_) | Within(_, _, Val::Bits(_), _) | First(_, _) | Second(_, _) => 0,
+                Jump(_) | Pair(_, _, _) | Inst::Cast(_, PtrToInt | IntToPtr | Same, _, _, _) => 0,
+                _ => 1 + (if let Some(run) = operands(i) { run.len } else { 0 }),
+            }
+        }
+        sum
+    }
+
+    // The bytes of its slots that are more than a word, which a variable may be.
+    pub fn frame(&self) -> u64 with Panic {
+        let sum = 0u64;
+        for s in &self.slots { if 8 < s.size { sum += s.size } };
+        sum
+    }
+
+    // Counts what `i` writes and starts.
+    pub fn count(&mut self, i: Inst) with Panic {
+        if let Inst::Label(l) = i { self.labels = max(self.labels, l.0 + 1) };
+        let (a, b) = written(&i);
+        if let Some(r) = a { self.regs = max(self.regs, r.0 + 1) };
+        if let Some(r) = b { self.regs = max(self.regs, r.0 + 1) }
+    }
+
+    // Appends `i`, whose rows are in `args` and `cases`.
+    pub fn push(&mut self, i: Inst, args: &[Val], cases: &[Case]) with Alloc, Panic {
+        if let Switch(r, v, run, l) = i {
+            let at = self.cases.len();
+            self.cases.extend_from_slice(run.of(cases));
+            return self.put(Switch(r, v, Run { at, len: run.len }, l))
+        };
+        let Some(run) = operands(&i) else { return self.put(i) };
+        let at = self.args.len();
+        self.args.extend_from_slice(run.of(args));
+        self.put(with_operands(i, Run { at, len: run.len }))
+    }
+
+    // Makes this function `f`'s code.
+    pub fn write(&self, m: &mut Mir, f: FunId) with Alloc, Panic {
+        let code = Run { at: m.code.len(), len: self.code.len() };
+        let slots = Run { at: m.slots.len(), len: self.slots.len() };
+        m.slots.extend_from_slice(&self.slots);
+        let (args, cases) = (m.args.len(), m.cases.len());
+        m.args.extend_from_slice(&self.args);
+        m.cases.extend_from_slice(&self.cases);
+        m.code.extend_from_slice(&self.code);
+        for i in &mut m.code[code.at..] {
+            match i {
+                Switch(_, _, run, _) => run.at += cases,
+                Inst::Call(_, _, _, run) | Inst::Runtime(_, _, run) | Inst::Foreign(_, _, run) => {
+                    run.at += args
+                },
+                _ => (),
+            }
+        }
+        for &(k, p) in &self.places { m.places.push((code.at + k, p)) };
+        let g = m.funs.at_mut(f);
+        g.code = code;
+        g.slots = slots
+    }
+}
+
+// The rows of arguments `i` has.
+pub fn operands(i: &Inst) -> Option<Run> {
+    match *i {
+        Inst::Call(_, _, _, args) | Inst::Runtime(_, _, args) | Inst::Foreign(_, _, args) => {
+            Some(args)
+        },
+        _ => None,
+    }
+}
+
+// `i` with its rows there.
+pub fn with_operands(i: Inst, args: Run) -> Inst {
+    match i {
+        Inst::Call(v, u, g, _) => Inst::Call(v, u, g, args),
+        Inst::Runtime(v, g, _) => Inst::Runtime(v, g, args),
+        Inst::Foreign(v, g, _) => Inst::Foreign(v, g, args),
+        _ => i,
+    }
+}
+
+// Has each operand of `i`'s own, not those in rows, be what `f` makes of it.
+pub fn replace_each<F: Fn(Val) -> Val>(i: &mut Inst, f: F) with F::E, Panic {
+    match i {
+        Load(_, _, p, _) | LoadAtomic(_, _, p, _) | Prefetch(p, _) => *p = f(*p),
+        Store(_, a, b, _)
+        | StoreAtomic(_, a, b, _)
+        | Offset(_, a, b, _)
+        | Within(_, a, b, _)
+        | Inst::Bin(_, _, _, a, b)
+        | Inst::Test(_, _, _, a, b)
+        | Inst::Trap(_, _, _, _, a, b)
+        | Exchange(_, _, _, a, b, _)
+        | Pair(_, a, b) => {
+            *a = f(*a);
+            *b = f(*b)
+        },
+        Inst::Un(_, _, _, a) | Inst::Cast(_, _, _, _, a) | First(_, a) | Second(_, a) => *a = f(*a),
+        Branch(a, _, _) | Unwinds(a, _, _) | Switch(_, a, _, _) => *a = f(*a),
+        Copy(a, b, c)
+        | Move(a, b, c)
+        | Fill(a, b, c)
+        | Inst::Select(_, _, a, b, c)
+        | MulAdd(_, _, a, b, c)
+        | CallAt(_, a, b, c) => {
+            *a = f(*a);
+            *b = f(*b);
+            *c = f(*c)
+        },
+        Inst::Trade { cell, old, next, .. } => {
+            *cell = f(*cell);
+            *old = f(*old);
+            *next = f(*next)
+        },
+        Return(u, v) => {
+            *u = f(*u);
+            if let Some(v) = v { *v = f(*v) }
+        },
+        Inst::Label(_) | Jump(_) | Inst::Fence(_, _) | Unreachable => (),
+        Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Inst::Foreign(_, _, _) => (),
+        _ => Panic.panic("a form `native::step` writes away"),
+    }
+}
+
+// Hands `f` each operand of `i`, those in rows of `args` too.
+pub fn each_operand<F: Fn(Val)>(i: &Inst, args: &[Val], f: F) with F::E, Panic {
+    match *i {
+        Load(_, _, p, _) | LoadAtomic(_, _, p, _) | Prefetch(p, _) => f(p),
+        Store(_, a, b, _)
+        | StoreAtomic(_, a, b, _)
+        | Offset(_, a, b, _)
+        | Within(_, a, b, _)
+        | Inst::Bin(_, _, _, a, b)
+        | Inst::Test(_, _, _, a, b)
+        | Inst::Trap(_, _, _, _, a, b)
+        | Exchange(_, _, _, a, b, _)
+        | Pair(_, a, b) => {
+            f(a);
+            f(b)
+        },
+        Inst::Un(_, _, _, a) | Inst::Cast(_, _, _, _, a) | First(_, a) | Second(_, a) => f(a),
+        Branch(a, _, _) | Unwinds(a, _, _) | Switch(_, a, _, _) => f(a),
+        Copy(a, b, c)
+        | Move(a, b, c)
+        | Fill(a, b, c)
+        | Inst::Select(_, _, a, b, c)
+        | MulAdd(_, _, a, b, c)
+        | CallAt(_, a, b, c) => {
+            f(a);
+            f(b);
+            f(c)
+        },
+        Inst::Trade { cell, old, next, .. } => {
+            f(cell);
+            f(old);
+            f(next)
+        },
+        Return(u, v) => {
+            f(u);
+            if let Some(v) = v { f(v) }
+        },
+        Inst::Label(_) | Jump(_) | Inst::Fence(_, _) | Unreachable => (),
+        Inst::Call(_, _, _, run) | Inst::Runtime(_, _, run) | Inst::Foreign(_, _, run) => {
+            for &v in run.of(args) { f(v) }
+        },
+        _ => Panic.panic("a form `native::step` writes away"),
+    }
+}
+
+// Has each register `i` writes be what `f` makes of it.
+pub fn rename<F: Fn(Reg) -> Reg>(i: &mut Inst, f: F) with F::E {
+    match i {
+        Load(d, _, _, _)
+        | Offset(d, _, _, _)
+        | Within(d, _, _, _)
+        | Inst::Bin(d, _, _, _, _)
+        | Inst::Un(d, _, _, _)
+        | Inst::Test(d, _, _, _, _)
+        | Inst::Cast(d, _, _, _, _)
+        | Inst::Select(d, _, _, _, _)
+        | MulAdd(d, _, _, _, _)
+        | LoadAtomic(d, _, _, _)
+        | Exchange(d, _, _, _, _, _)
+        | Pair(d, _, _)
+        | First(d, _)
+        | Second(d, _)
+        | CallAt(d, _, _, _) => *d = f(*d),
+        Inst::Trap(d, o, _, _, _, _) | Inst::Trade { was: d, ok: o, .. } => {
+            *d = f(*d);
+            *o = f(*o)
+        },
+        Inst::Call(v, u, _, _) => {
+            if let Some(d) = v { *d = f(*d) };
+            *u = f(*u)
+        },
+        Inst::Runtime(v, _, _) | Inst::Foreign(v, _, _) => if let Some(d) = v { *d = f(*d) },
+        // These write none, or `native::step` wrote them away.
+        _ => (),
+    }
+}
+
+// Has each label `i` starts or goes to, but by its rows, be what `f` makes of it.
+pub fn redirect<F: Fn(Label) -> Label>(i: &mut Inst, f: F) with F::E {
+    match i {
+        Inst::Label(l) | Jump(l) | Switch(_, _, _, l) => *l = f(*l),
+        Branch(_, x, y) | Unwinds(_, x, y) => {
+            *x = f(*x);
+            *y = f(*y)
+        },
+        _ => (),
+    }
+}
+
+// Whether `i` does nothing but write its register.
+pub fn is_pure(i: &Inst) -> Bool {
+    *i is Load(_, _, _, _)
+        | Offset(_, _, _, _)
+        | Within(_, _, _, _)
+        | Inst::Bin(_, _, _, _, _)
+        | Inst::Un(_, _, _, _)
+        | Inst::Test(_, _, _, _, _)
+        | Inst::Cast(_, _, _, _, _)
+        | Inst::Select(_, _, _, _, _)
+        | Inst::Trap(_, _, _, _, _, _)
+        | MulAdd(_, _, _, _, _)
+        | Pair(_, _, _)
+        | First(_, _)
+        | Second(_, _)
+}
+
+// Whether a value held as `r` is one register's: neither a view nor a vector nor memory.
+pub fn is_scalar(r: Rep) -> Bool {
+    !(r is Rep::View | Rep::Memory | Rep::Lanes(_, _) | Rep::Truths(_, _) | Rep::Reals(_, _))
+}
+
+// How what `i` writes is held, where it does no more than write one scalar and cannot fail.
+pub fn held(i: &Inst) -> Option<Rep> {
+    let r = match *i {
+        Load(_, r, _, _) | Inst::Cast(_, _, _, r, _) | Inst::Select(_, r, _, _, _) => r,
+        Offset(_, _, _, _) | Within(_, _, _, _) | First(_, _) => Rep::Ptr,
+        Second(_, _) => I64,
+        Inst::Test(_, _, r, _, _) => if is_scalar(r) { I1 } else { return None },
+        Inst::Un(_, Un::Not, r, _) => r,
+        Inst::Bin(_, o, r, _, _) => if o is DivS | DivU | RemS | RemU | FRem {
+            return None
+        } else {
+            r
+        },
+        _ => return None,
+    };
+    if is_scalar(r) { Some(r) } else { None }
+}

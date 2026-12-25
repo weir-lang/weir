@@ -1,0 +1,284 @@
+// What memory holds as a body is written: what was last stored at an address or loaded from it, and
+// which bytes were copied from where, for as long as nothing may have written there.
+//
+// What is known where ways join is what is known at the end of each, and in a loop only what no
+// write of the loop may change. A slot that is one variable is not here (`opt::vars`).
+use std::buf::{Buf};
+use std::cmp::{max};
+use native::mir::{Rep, Slot, Val, bytes};
+use opt::blocks::{Loop};
+use opt::body::{Body};
+use opt::survey::{ALL, Survey};
+use opt::values::{Makers, Values};
+use opt::ways::{Ways};
+
+// Memory `at` bytes past `base` holds `val` as a `rep`. Where `rep` is `Memory`, the `len` bytes
+// there are those `off` bytes past the address `val`.
+struct Fact: forget copy {
+    base: Val,
+    at: u64,
+    rep: Rep,
+    val: Val,
+    len: u64,
+    off: u64,
+}
+
+// The oldest fact gives way beyond this many.
+const MOST: usize = 32;
+
+pub struct Memory {
+    // Each fact there was, and by their rows those that hold here.
+    facts: Buf<Fact>,
+    now: Buf<u32>,
+    // Those that hold at the end of each block written.
+    ends: Buf<u32>,
+    end_of: Buf<(usize, usize)>,
+    // The first fact noted since memory was last freed, here and at the end of each block.
+    since: usize,
+    since_of: Buf<usize>,
+    // When each was last seen to hold at the end of a block, for the ways into one.
+    met: Buf<u32>,
+}
+
+impl Memory {
+    pub fn new() -> Memory with Alloc {
+        Memory {
+            facts: Buf::new(),
+            now: Buf::new(),
+            ends: Buf::new(),
+            end_of: Buf::new(),
+            since: 0,
+            since_of: Buf::new(),
+            met: Buf::new(),
+        }
+    }
+
+    // For a body of `count` blocks.
+    pub fn start(&mut self, count: usize) with Alloc {
+        self.facts.clear();
+        self.now.clear();
+        self.ends.clear();
+        self.end_of.clear();
+        self.end_of.resize(count, (0, 0));
+        self.since = 0;
+        self.since_of.clear();
+        self.since_of.resize(count, 0);
+        self.met.clear()
+    }
+
+    // Block `b` ends.
+    pub fn close(&mut self, b: usize) with Alloc, Panic {
+        let at = self.ends.len();
+        self.ends.extend_from_slice(&self.now);
+        self.end_of[b] = (at, self.ends.len());
+        self.since_of[b] = self.since
+    }
+
+    // Comes to block `b`, all that go there but back in a loop being written.
+    pub fn arrive(&mut self, b: usize, ways: &Ways) with Alloc, Panic {
+        self.now.clear();
+        self.since = 0;
+        let first = true;
+        let seen = 0u32;
+        for p in ways.from(b) {
+            let (from, to) = self.end_of[p];
+            self.since = max(self.since, self.since_of[p]);
+            if first {
+                self.now.extend_from_slice(&self.ends[from..to]);
+                first = false;
+                continue
+            };
+            if self.now.is_empty() { continue };
+            if seen == 0 {
+                self.met.clear();
+                self.met.resize(self.facts.len(), 0)
+            };
+            seen += 1;
+            for &f in &self.ends[from..to] { self.met[usize::from(f)] = seen };
+            let k = 0usize;
+            while k < self.now.len() {
+                if self.met[usize::from(self.now[k])] == seen {
+                    k += 1
+                } else {
+                    self.now.swap_remove(k);
+                }
+            }
+        }
+    }
+
+    // Leaves of what is known where the loop `l` is entered what each turn of it leaves so.
+    pub fn enter(&mut self, l: Loop, s: &Survey, v: &Values, a: &Body) with Panic {
+        if self.now.is_empty() { return };
+        // A slot of the body's own first, which is written by its name.
+        self.keep(|f| {
+            let still = |p: Val| match s.private(p) {
+                Some(t) => !s.is_written(t, l.head, l.last),
+                None => true,
+            };
+            still(f.base) && (!(f.rep is Rep::Memory) || still(f.val))
+        });
+        for w in s.written(l.head, l.last) {
+            if self.now.is_empty() { return };
+            if w.is_free() {
+                self.freed(s);
+                continue
+            };
+            if s.private(w.base).is_some() { continue };
+            if w.base is Val::Undef {
+                self.freed(s);
+                return self.forget(s)
+            };
+            let (base, at) = v.makers(a).root(v.of(w.base));
+            self.wrote(base, at +% w.at, w.len, s)
+        }
+    }
+
+    fn keep<F: Fn(Fact) -> Bool>(&mut self, f: F) with F::E, Panic {
+        let k = 0usize;
+        while k < self.now.len() {
+            if f(self.facts[usize::from(self.now[k])]) {
+                k += 1
+            } else {
+                self.now.swap_remove(k);
+            }
+        }
+    }
+
+    // Forgets what `len` bytes written `at` bytes past `base` may have changed; with `len` `ALL`,
+    // what any near it may.
+    pub fn wrote(&mut self, base: Val, at: u64, len: u64, s: &Survey) with Panic {
+        if self.now.is_empty() || s.is_still(base) { return };
+        let w = Written { base, at, len, mine: s.private(base), s };
+        self.keep(
+            |f| if f.rep is Rep::Memory {
+                w.spares(f.base, f.at, f.len) && w.spares(f.val, f.off, f.len)
+            } else {
+                w.spares(f.base, f.at, bytes(f.rep))
+            },
+        )
+    }
+
+    // Forgets what code no one knows here may have changed.
+    pub fn forget(&mut self, s: &Survey) with Panic {
+        self.keep(|f| is_safe(f.base, s) && (!(f.rep is Rep::Memory) || is_safe(f.val, s)))
+    }
+
+    // Something was freed: it is not to be read where it was copied to can be, and what was known to
+    // be there may not be.
+    pub fn freed(&mut self, s: &Survey) with Panic {
+        self.since = self.facts.len();
+        self.keep(|f| !(f.rep is Rep::Memory) || is_safe(f.val, s))
+    }
+
+    // Forgets all, where not each way here is known.
+    pub fn clear(&mut self) with Free {
+        self.now.clear()
+    }
+
+    // Whether no write of the loop `l` may change the `len` bytes `at` bytes past `base`.
+    pub fn stays(
+        base: Val,
+        at: u64,
+        len: u64,
+        l: Loop,
+        s: &Survey,
+        v: &Values,
+        made: Makers,
+    ) -> Bool with Panic {
+        if base is Val::Text(_) { return true };
+        if let Some(t) = s.private(base) { return !s.is_written(t, l.head, l.last) };
+        for w in s.written(l.head, l.last) {
+            if w.is_free() || s.private(w.base).is_some() { continue };
+            if w.base is Val::Undef { return false };
+            let (to, off) = made.root(v.of(w.base));
+            let w = Written { base: to, at: off +% w.at, len: w.len, mine: None, s };
+            if !w.spares(base, at, len) { return false }
+        }
+        true
+    }
+
+    // Notes that memory `at` bytes past `base` holds `val`.
+    pub fn note(&mut self, base: Val, at: u64, rep: Rep, val: Val) with Alloc, Panic {
+        self.add(Fact { base, at, rep, val, len: 0, off: 0 })
+    }
+
+    // Notes that the `len` bytes there are those `off` bytes past `val`.
+    pub fn copy(&mut self, base: Val, at: u64, val: Val, off: u64, len: u64) with Alloc, Panic {
+        self.add(Fact { base, at, rep: Rep::Memory, val, len, off })
+    }
+
+    fn add(&mut self, f: Fact) with Alloc, Panic {
+        if self.now.len() >= MOST {
+            self.now.swap_remove(0);
+        };
+        self.now.push(self.facts.len().wrap::<u32>());
+        self.facts.push(f)
+    }
+
+    // What is known to be `at` bytes past `base`, held as an `r`.
+    pub fn there(&self, base: Val, at: u64, r: Rep) -> Option<Val> with Panic {
+        for &k in &self.now {
+            let f = &self.facts[usize::from(k)];
+            if f.at == at && f.rep == r && f.base == base { return Some(f.val) }
+        }
+        None
+    }
+
+    // Where the `len` bytes there were copied from, if they are still what is there.
+    pub fn copied(&self, base: Val, at: u64, len: u64) -> Option<(Val, u64)> with Panic {
+        for &k in &self.now {
+            let f = &self.facts[usize::from(k)];
+            // An address may be below its base, so only how far apart two are is compared.
+            let past = at -% f.at;
+            if f.rep is Rep::Memory && f.base == base && past <= f.len && len <= f.len -% past {
+                return Some((f.val, f.off +% past))
+            }
+        }
+        None
+    }
+
+    // Whether the `len` bytes `at` bytes past `base` were seen to be there as block `b` ended: the
+    // code read or wrote as far past it, and nothing was freed since.
+    pub fn was_there(&self, b: usize, base: Val, at: u64, len: u64) -> Bool with Panic {
+        let (from, to) = self.end_of[b];
+        if 1 << 32 <= at { return false };
+        for &k in &self.ends[from..to] {
+            if usize::from(k) < self.since_of[b] { continue };
+            let f = &self.facts[usize::from(k)];
+            let long = if f.rep is Rep::Memory { f.len } else { bytes(f.rep) };
+            let reaches = |from: u64, long: u64| from < 1 << 32 && at +% len <= from +% long;
+            if f.base == base && reaches(f.at, long) { return true };
+            if f.rep is Rep::Memory && f.val == base && reaches(f.off, f.len) { return true }
+        }
+        false
+    }
+}
+
+// Bytes just written: `len` of them `at` bytes past `base`, an address in the slot `mine` if any.
+struct Written: forget copy {
+    base: Val,
+    at: u64,
+    len: u64,
+    mine: Option<Slot>,
+    s: &Survey,
+}
+
+impl Written {
+    // Whether the `n` bytes `start` bytes past `q` are others.
+    fn spares(self, q: Val, start: u64, n: u64) -> Bool with Panic {
+        if q is Val::Text(_) { return true };
+        if q == self.base {
+            return self.len != ALL && self.len <= start -% self.at && n <= self.at -% start
+        };
+        match (self.mine, self.s.private(q)) {
+            (None, None) => q is Val::Slot(_) && self.base is Val::Slot(_),
+            (Some(s), Some(t)) => s != t,
+            _ => true,
+        }
+    }
+}
+
+// Whether only what names `v` writes there.
+fn is_safe(v: Val, s: &Survey) -> Bool with Panic {
+    v is Val::Text(_) || s.private(v).is_some()
+}

@@ -1,0 +1,192 @@
+// What a call does to memory its caller knows of, read off the callee's code once it is done: by
+// which parameters it writes, which it puts somewhere that lasts, and whether it writes anywhere
+// else. What a caller knows of all other memory is so after the call.
+use std::buf::{Buf};
+use std::id::{Id};
+use native::mir::{FunId, Inst, Rt, Val};
+use opt::body::{Body, each_operand};
+
+// Which memory a call of one function writes: a bit for each of its first 64 parameters.
+pub struct Effect: forget copy {
+    // It writes past the address, by no other way than from it.
+    writes: u64,
+    // The address is a value somewhere after the call, or read as more than one.
+    keeps: u64,
+    // It writes where another address leads.
+    elsewhere: Bool,
+    // It may free memory.
+    frees: Bool,
+}
+
+// What a register is an address past.
+enum Past: forget copy {
+    Unknown,
+    Param(u32),
+    // A slot of the function read.
+    Own,
+}
+
+pub struct Effects {
+    of: Buf<Effect>,
+}
+
+// What each register of the function being read is.
+pub struct Pasts {
+    of: Buf<Past>,
+}
+
+impl Pasts {
+    pub fn new() -> Pasts with Alloc {
+        Pasts { of: Buf::new() }
+    }
+
+    fn write(&self, is: &mut Effect, p: Val) with Panic {
+        match self.source(p) {
+            Param(n) if n < 64 => is.writes |= 1 << n,
+            Own => (),
+            _ => is.elsewhere = true,
+        }
+    }
+
+    fn source(&self, v: Val) -> Past with Panic {
+        match v {
+            Val::Param(n) => Param(n),
+            Val::Reg(r) => self.of[usize::from(r.0)],
+            Val::Slot(_) => Own,
+            _ => Unknown,
+        }
+    }
+
+    fn bit(&self, v: Val) -> u64 with Panic {
+        match self.source(v) {
+            Param(n) if n < 64 => 1 << n,
+            _ => 0,
+        }
+    }
+}
+
+// Whether the runtime's `f` changes no memory the program goes on to read.
+pub fn is_quiet(f: Rt) -> Bool {
+    match f {
+        HeapAlloc | HeapFree | HeapRealloc | Fatal | FatalBounds | FatalDetail | Halt => true,
+        Rt::Stdout | Rt::Stderr | StderrBytes | Event | EventBytes | Rt::Signal => true,
+        OutUnit | OutInt | OutUint | OutFloat | OutBool | OutChar | OutStr | OutTag => true,
+        _ => false,
+    }
+}
+
+// Whether the runtime's `f` may free memory.
+pub fn is_freeing(f: Rt) -> Bool {
+    f is HeapFree | HeapRealloc || !is_quiet(f)
+}
+
+impl Effects {
+    // Of `count` functions, none read yet.
+    pub fn new(count: usize) -> Effects with Alloc {
+        let of: Buf<Effect> = Buf::new();
+        of.resize(count, Effect {
+            writes: u64::MAX,
+            keeps: u64::MAX,
+            elsewhere: true,
+            frees: true,
+        });
+        Effects { of }
+    }
+
+    // Whether `g` writes by its parameter `n`.
+    pub fn writes(&self, g: FunId, n: usize) -> Bool with Panic {
+        n >= 64 || self.of[g.index()].writes >> n.wrap::<u32>() & 1 == 1
+    }
+
+    // Whether the address `g` is given as its parameter `n` may be somewhere after the call.
+    pub fn keeps(&self, g: FunId, n: usize) -> Bool with Panic {
+        n >= 64 || self.of[g.index()].keeps >> n.wrap::<u32>() & 1 == 1
+    }
+
+    // Whether `g` writes to memory none of its parameters is the address of.
+    pub fn is_wild(&self, g: FunId) -> Bool with Panic {
+        self.of[g.index()].elsewhere
+    }
+
+    // Whether `g` may free memory.
+    pub fn frees(&self, g: FunId) -> Bool with Panic {
+        self.of[g.index()].frees
+    }
+
+    // Notes `is`, what `f`'s code was `read` to do.
+    pub fn set(&mut self, f: FunId, is: Effect) with Panic {
+        self.of[f.index()] = is
+    }
+
+    // What the function of code `a` does.
+    pub fn read(&self, a: &Body, past: &mut Pasts) -> Effect with Alloc, Panic {
+        past.of.clear();
+        past.of.resize(usize::from(a.regs), Unknown);
+        let is = Effect { writes: 0, keeps: 0, elsewhere: false, frees: false };
+        for i in &a.code {
+            match *i {
+                Offset(d, p, k, _) | Within(d, p, k, _) | Pair(d, p, k) => {
+                    past.of[usize::from(d.0)] = past.source(p);
+                    is.keeps |= past.bit(k)
+                },
+                // The address of a view.
+                First(d, v) => past.of[usize::from(d.0)] = past.source(v),
+                Load(_, _, _, _) | Second(_, _) => (),
+                Store(_, v, p, _) => {
+                    is.keeps |= past.bit(v);
+                    past.write(&mut is, p)
+                },
+                Copy(p, _, n) | Move(p, _, n) | Fill(p, _, n) => {
+                    is.keeps |= past.bit(n);
+                    past.write(&mut is, p)
+                },
+                Inst::Call(_, _, g, run) => {
+                    is.elsewhere |= self.is_wild(g);
+                    is.frees |= self.frees(g);
+                    for &v in run.of(&a.args), n in 0.. {
+                        if self.keeps(g, n) { is.keeps |= past.bit(v) };
+                        if self.writes(g, n) && is_address(v) { past.write(&mut is, v) }
+                    }
+                },
+                Inst::Runtime(_, g, run) => {
+                    let params = g.sig().params;
+                    for &v in run.of(&a.args), n in 0.. {
+                        if n >= params.len() || params[n] != b'n' { is.keeps |= past.bit(v) };
+                        if !is_quiet(g) { is.writes |= past.bit(v) }
+                    };
+                    is.elsewhere |= !is_quiet(g);
+                    is.frees |= is_freeing(g)
+                },
+                // The word tells null from a frame's address, and asks nothing of memory.
+                Inst::Test(_, _, _, _, _) | Branch(_, _, _) | Unwinds(_, _, _) => (),
+                _ => {
+                    // What other threads wrote may be seen from here on.
+                    is.elsewhere |= is_shared(i);
+                    is.frees |= is_shared(i);
+                    each_operand(i, &a.args, |v| {
+                        is.keeps |= past.bit(v);
+                        is.writes |= past.bit(v)
+                    })
+                },
+            }
+        }
+        is
+    }
+}
+
+// Whether `i` runs code no one knows here, or has what other threads wrote be seen.
+pub fn is_shared(i: &Inst) -> Bool {
+    *i is LoadAtomic(_, _, _, _)
+        | StoreAtomic(_, _, _, _)
+        | Exchange(_, _, _, _, _, _)
+        | Inst::Trade { .. }
+        | Inst::Fence(_, _)
+        | CallAt(_, _, _, _)
+        | Inst::Foreign(_, _, _)
+}
+
+// Whether `v` may be an address: a callee that writes by a parameter does not where it is given
+// a number.
+fn is_address(v: Val) -> Bool {
+    !(v is Val::Bits(_) | Val::Real(_) | Val::Null | Val::Undef)
+}

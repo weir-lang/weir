@@ -1,0 +1,429 @@
+// Has a loop that asks at its start whether to go on ask that before it is entered and at its end:
+// each turn is then one jump, and what follows the question in the loop runs wherever the loop is
+// entered, so `opt::simplify` may compute there what is the same at each turn.
+//
+// The question is written twice, so what it computed is two registers where the code past it reads
+// one: what costs nothing is computed there again, and the rest goes by a slot, which is a variable.
+use std::buf::{Buf};
+use native::mir::{Case, Inst, Label, Reg, Rep, Run, Slot, Val, bytes, ends, written};
+use opt::blocks::{Blocks, Loop};
+use opt::body::{Body, each_operand, held, is_pure, operands, redirect, rename, replace_each, with_operands};
+
+// A question of more instructions than this is not written twice.
+const MOST: usize = 12;
+
+// A loop to turn: the block it goes on to and the one it leaves to, the labels of its second
+// question and of the block that enters it, and its rows of `made`.
+struct Turn: forget copy {
+    is: Loop,
+    on: usize,
+    out: usize,
+    again: Label,
+    entry: Label,
+    from: usize,
+    to: usize,
+    // The row of what the question comes to, if it has one, and whether it goes on where that holds.
+    asks: usize,
+    holds: Bool,
+}
+
+// A register a question writes: how it is held, whether it costs nothing to compute again, the slot
+// it goes by if the code needs one, and what it is from the block gone on to and the one left to.
+struct Made: forget copy {
+    reg: Reg,
+    rep: Rep,
+    cheap: Bool,
+    slot: Option<Slot>,
+    on: Option<Reg>,
+    out: Option<Reg>,
+    // In the second question; and what it was last loaded as.
+    again: Reg,
+    got: Val,
+}
+
+// Where a register of a question is read.
+enum Read: forget copy {
+    // By the question itself.
+    Here,
+    // Only after it was gone on from, or left.
+    On,
+    Out,
+    // After either.
+    Either,
+}
+
+const NONE: usize = 0xFFFF_FFFF;
+
+pub struct Turns {
+    blocks: Blocks,
+    turns: Buf<Turn>,
+    // By the block a loop starts with, and by the one it goes on to and leaves to where that is
+    // seen by it alone, which of `turns` it is.
+    of: Buf<usize>,
+    into: Buf<usize>,
+    made: Buf<Made>,
+    // The row of `made` of each register that has one.
+    row: Buf<usize>,
+    // The turn each row is of.
+    turn: Buf<usize>,
+    // The rows of what the instruction looked at reads.
+    needs: Buf<usize>,
+}
+
+impl Turns {
+    pub fn new() -> Turns with Alloc {
+        Turns {
+            blocks: Blocks::new(),
+            turns: Buf::new(),
+            of: Buf::new(),
+            into: Buf::new(),
+            made: Buf::new(),
+            row: Buf::new(),
+            turn: Buf::new(),
+            needs: Buf::new(),
+        }
+    }
+
+    // Writes `a`, which is in order, to `to` with its loops turned; `false` where none is to be and
+    // nothing is written.
+    pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+        self.blocks.read(a);
+        if !self.blocks.plain { return false };
+        self.turns.clear();
+        self.made.clear();
+        self.turn.clear();
+        self.row.clear();
+        self.row.resize(usize::from(a.regs), NONE);
+        self.of.clear();
+        self.of.resize(self.blocks.count(), NONE);
+        self.into.clear();
+        self.into.resize(self.blocks.count(), NONE);
+        to.starts_as(a);
+        for k in 0..self.blocks.loops.len() { self.find(a, to, self.blocks.loops[k]) }
+        if self.turns.is_empty() { return false };
+        self.ask(a, to);
+        let count = self.blocks.count();
+        let row = 0usize;
+        for b in 0..count {
+            for k in self.blocks.start(b)..self.end(a, b) {
+                to.follow(&a.places, &mut row, k);
+                self.one(a, to, a.code[k], b)
+            };
+            if self.of[b] != NONE {
+                let t = self.turns[self.of[b]];
+                to.put(Inst::Label(t.entry));
+                to.put(Jump(self.name(a, t.on)))
+            };
+            // The inner of two that end here first.
+            for k in (0..self.turns.len()).iter().rev() {
+                if self.turns[k].is.last == b { self.again(a, to, k) }
+            }
+        }
+        true
+    }
+
+    // The instruction past the last of `b`.
+    fn end(&self, a: &Body, b: usize) -> usize with Panic {
+        if b + 1 < self.blocks.count() { self.blocks.start(b + 1) } else { a.code.len() }
+    }
+
+    fn name(&self, a: &Body, b: usize) -> Label with Panic {
+        if let Inst::Label(l) = a.code[self.blocks.start(b)] {
+            l
+        } else {
+            Panic.panic("a block's label")
+        }
+    }
+
+    // Notes the loop `l`, if it is to be turned.
+    fn find(&mut self, a: &Body, to: &mut Body, l: Loop) with Alloc, Panic {
+        let inside = |b: usize| l.head <= b <= l.last;
+        let (start, end) = (self.blocks.start(l.head) + 1, self.end(a, l.head) - 1);
+        if end - start > MOST { return };
+        let Branch(c, x, y) = a.code[end] else { return };
+        let (x, y) = (self.blocks.block(x), self.blocks.block(y));
+        let (on, out) = if inside(x) && !inside(y) {
+            (x, y)
+        } else if inside(y) && !inside(x) {
+            (y, x)
+        } else {
+            return
+        };
+        if on == l.head || !self.blocks.is_lone(on) { return };
+        let holds = on == x;
+        // An index out of bounds is no way a loop ends.
+        if a.code[self.end(a, out) - 1] is Inst::Unreachable { return };
+        // One that asks at its end already.
+        if let Branch(_, p, q) = a.code[self.end(a, l.last) - 1] {
+            if !inside(self.blocks.block(p)) || !inside(self.blocks.block(q)) { return }
+        };
+        for k in start..end { if held(&a.code[k]).is_none() { return } };
+        let from = self.made.len();
+        // Memory the loop does not write is as well loaded again: that is done once, before it.
+        let still = !self.writes(a, l);
+        for k in start..end {
+            let i = a.code[k];
+            let (Some(reg), Some(rep)) = (written(&i).0, held(&i)) else { continue };
+            let cheap = i is Load(_, _, Val::Slot(_), _)
+                | Offset(_, _, _, _)
+                | Within(_, _, _, _)
+                | First(_, _)
+                | Second(_, _)
+                | Inst::Un(_, _, _, _)
+                | Inst::Cast(_, _, _, _, _)
+                || still && i is Load(_, _, _, _);
+            each_operand(
+                &i,
+                &[],
+                |v| if let Val::Reg(r) = v {
+                    let n = self.row[usize::from(r.0)];
+                    if n != NONE && from <= n { cheap = cheap && self.made[n].cheap }
+                },
+            );
+            // What it comes to is known where it is gone on from and left.
+            cheap = cheap || i is Inst::Test(_, _, _, _, _);
+            self.row[usize::from(reg.0)] = self.made.len();
+            self.made.push(Made {
+                reg,
+                rep,
+                cheap,
+                slot: None,
+                on: None,
+                out: None,
+                again: to.reg(),
+                got: Val::Undef,
+            });
+            self.turn.push(self.turns.len())
+        }
+        let t = Turn {
+            is: l,
+            on,
+            out: if self.blocks.is_lone(out) { out } else { NONE },
+            again: to.label(),
+            entry: to.label(),
+            from,
+            to: self.made.len(),
+            asks: match c {
+                Val::Reg(r) if self.row[usize::from(r.0)] != NONE
+                    && from <= self.row[usize::from(r.0)] => { self.row[usize::from(r.0)] },
+                _ => NONE,
+            },
+            holds,
+        };
+        self.of[l.head] = self.turns.len();
+        self.into[on] = self.turns.len();
+        if t.out != NONE { self.into[out] = self.turns.len() };
+        self.turns.push(t)
+    }
+
+    // Whether the loop `l` may write to memory that is no slot by its name.
+    fn writes(&self, a: &Body, l: Loop) -> Bool with Panic {
+        a.code[self.blocks.start(l.head)..self.end(a, l.last)].iter().any(
+            |i| match *i {
+                Store(_, _, p, _) => !(p is Val::Slot(_)),
+                _ => !is_pure(i) && !ends(i) && !(i is Inst::Label(_)),
+            },
+        )
+    }
+
+    // Where block `b` reads the register of row `n`.
+    fn read(&self, n: usize, b: usize) -> Read with Panic {
+        let t = self.turns[self.turn[n]];
+        if b == t.is.head {
+            Here
+        } else if self.blocks.is_over(t.on, b) {
+            On
+        } else if t.out != NONE && self.blocks.is_over(t.out, b) {
+            Out
+        } else {
+            Either
+        }
+    }
+
+    // Finds how the registers of the questions are read.
+    fn ask(&mut self, a: &Body, to: &mut Body) with Alloc, Panic {
+        let b = 0usize;
+        for &i in &a.code {
+            if let Inst::Label(_) = i { b += 1 };
+            self.need(i, &a.args);
+            for k in 0..self.needs.len() { self.note(to, self.needs[k], b) }
+        }
+        for k in 0..self.turns.len() {
+            let t = self.turns[k];
+            if t.asks == NONE { continue };
+            self.note(to, t.asks, t.on);
+            if t.out != NONE { self.note(to, t.asks, t.out) }
+        };
+        for n in (0..self.made.len()).iter().rev() {
+            let is = self.made[n];
+            if is.on.is_none() && is.out.is_none() { continue };
+            if !is.cheap {
+                self.hold(to, n);
+                continue
+            };
+            // What it is computed of is read there too.
+            let t = self.turns[self.turn[n]];
+            let start = self.blocks.start(t.is.head) + 1;
+            self.need(a.code[start + (n - t.from)], &[]);
+            for k in 0..self.needs.len() {
+                let m = self.needs[k];
+                if is.on.is_some() { self.note(to, m, t.on) };
+                if is.out.is_some() { self.note(to, m, t.out) }
+            }
+        }
+    }
+
+    // Notes that block `b` reads the register of row `n`.
+    fn note(&mut self, to: &mut Body, n: usize, b: usize) with Alloc, Panic {
+        match self.read(n, b) {
+            Here => (),
+            On => if self.made[n].on.is_none() { self.made[n].on = Some(to.reg()) },
+            Out => if self.made[n].out.is_none() { self.made[n].out = Some(to.reg()) },
+            Either => self.hold(to, n),
+        }
+    }
+
+    // Lists the rows of what `i` reads.
+    fn need(&mut self, i: Inst, args: &[Val]) with Alloc, Panic {
+        self.needs.clear();
+        each_operand(
+            &i,
+            args,
+            |v| if let Val::Reg(r) = v {
+                let n = self.row[usize::from(r.0)];
+                if n != NONE { self.needs.push(n) }
+            },
+        )
+    }
+
+    // Loads what `i` of block `b` reads that goes by a slot there.
+    fn fetch(&mut self, to: &mut Body, i: Inst, args: &[Val], b: usize) with Alloc, Panic {
+        self.need(i, args);
+        for k in 0..self.needs.len() {
+            let n = self.needs[k];
+            let is = self.made[n];
+            let (Either, Some(s)) = (self.read(n, b), is.slot) else { continue };
+            let d = to.reg();
+            to.put(Load(d, is.rep, Val::Slot(s), bytes(is.rep)));
+            self.made[n].got = Val::Reg(d)
+        }
+    }
+
+    // Has the register of row `n` go by a slot.
+    fn hold(&mut self, to: &mut Body, n: usize) with Alloc, Panic {
+        if self.made[n].slot.is_some() { return };
+        let size = bytes(self.made[n].rep);
+        self.made[n].slot = Some(to.slot(size, size))
+    }
+
+    // What `v` is as block `b` reads it, once it was fetched.
+    fn value(&self, v: Val, b: usize) -> Val with Panic {
+        let Val::Reg(r) = v else { return v };
+        let n = self.row[usize::from(r.0)];
+        if n == NONE { return v };
+        let is = self.made[n];
+        let known = match self.read(n, b) {
+            Here => Some(is.reg),
+            On => is.on,
+            Out => is.out,
+            Either => None,
+        };
+        if let Some(d) = known { Val::Reg(d) } else { is.got }
+    }
+
+    // Where a jump of block `b` to `l` goes: to the second question where that is of a loop around.
+    fn goal(&self, l: Label, b: usize) -> Label with Panic {
+        let k = self.of[self.blocks.block(l)];
+        if k == NONE { return l };
+        let t = self.turns[k];
+        if t.is.head <= b <= t.is.last { t.again } else { l }
+    }
+
+    // Writes instruction `i` of block `b`.
+    fn one(&mut self, a: &Body, to: &mut Body, i: Inst, b: usize) with Alloc, Panic {
+        self.fetch(to, i, &a.args, b);
+        replace_each(&mut i, |v| self.value(v, b));
+        if let Switch(r, v, run, l) = i {
+            let at = to.cases.len();
+            for &c in run.of(&a.cases) { to.cases.push(Case { to: self.goal(c.to, b), ..c }) };
+            return to.put(Switch(r, v, Run { at, len: run.len }, self.goal(l, b)))
+        };
+        if let Some(run) = operands(&i) {
+            let at = to.args.len();
+            for &v in run.of(&a.args) { to.args.push(self.value(v, b)) };
+            return to.put(with_operands(i, Run { at, len: run.len }))
+        };
+        let k = self.of[b];
+        if k == NONE {
+            redirect(&mut i, |l| self.goal(l, b));
+            to.put(i);
+            if i is Inst::Label(_) && self.into[b] != NONE { self.enter(a, to, b) }
+        } else {
+            let t = self.turns[k];
+            if let Branch(c, x, y) = i {
+                let on = self.name(a, t.on);
+                return to.put(
+                    Branch(c, if x == on { t.entry } else { x }, if y == on { t.entry } else { y }),
+                )
+            };
+            to.put(i);
+            self.keep(to, i, false)
+        }
+    }
+
+    // Puts what `i` of a question wrote, or of the second one, in its slot, if it has one.
+    fn keep(&self, to: &mut Body, i: Inst, again: Bool) with Alloc, Panic {
+        let Some(r) = written(&i).0 else { return };
+        let is = self.made[self.row[usize::from(r.0)]];
+        if let Some(s) = is.slot {
+            let v = Val::Reg(if again { is.again } else { r });
+            to.put(Store(is.rep, v, Val::Slot(s), bytes(is.rep)))
+        }
+    }
+
+    // Has the block `b`, which a question alone leads to, start with what of it is read past there.
+    fn enter(&mut self, a: &Body, to: &mut Body, b: usize) with Alloc, Panic {
+        let t = self.turns[self.into[b]];
+        let on = b == t.on;
+        let start = self.blocks.start(t.is.head) + 1;
+        for n in t.from..t.to {
+            let is = self.made[n];
+            let Some(d) = (if on { is.on } else { is.out }) else { continue };
+            if is.cheap {
+                let i = a.code[start + (n - t.from)];
+                self.fetch(to, i, &[], b);
+                replace_each(&mut i, |v| self.value(v, b));
+                rename(&mut i, |_| d);
+                to.put(i);
+                if n == t.asks { to.given.push((to.code.len() - 1, on == t.holds)) }
+            } else if let Some(s) = is.slot {
+                to.put(Load(d, is.rep, Val::Slot(s), bytes(is.rep)))
+            }
+        }
+    }
+
+    // Writes the question of turn `k` again, past the last block of its loop.
+    fn again(&mut self, a: &Body, to: &mut Body, k: usize) with Alloc, Panic {
+        let t = self.turns[k];
+        let h = t.is.head;
+        to.put(Inst::Label(t.again));
+        for k in self.blocks.start(h) + 1..self.end(a, h) {
+            let i = a.code[k];
+            self.fetch(to, i, &[], h);
+            replace_each(&mut i, |v| {
+                if let Val::Reg(r) = v {
+                    let n = self.row[usize::from(r.0)];
+                    if n != NONE && t.from <= n < t.to { return Val::Reg(self.made[n].again) }
+                };
+                self.value(v, h)
+            });
+            if let Branch(c, x, y) = i {
+                return to.put(Branch(c, self.goal(x, t.is.last), self.goal(y, t.is.last)))
+            };
+            let w = i;
+            rename(&mut i, |r| self.made[self.row[usize::from(r.0)]].again);
+            to.put(i);
+            self.keep(to, w, true)
+        }
+    }
+}

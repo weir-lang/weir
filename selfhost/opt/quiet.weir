@@ -1,0 +1,141 @@
+// Which functions never unwind. Most do not, since a panic ends the run where nothing catches it,
+// and each call of one is followed by a test of its word and the code that would hand it on.
+//
+// All are taken for quiet at first. A function is not where some `Return` that can be reached hands
+// on another word than null; the test after a call of a quiet one goes one way alone. One found not
+// to be has its callers read again, until none changes.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use native::mir::{FunId, Inst, Label, Mir, Reg, Val};
+use machine::live::{each_target};
+
+pub struct Quiet {
+    loud: BitSet<FunId>,
+    callers: Callers,
+    // Of the function being read: the words known to be null, the labels reached, and those read
+    // past before they were.
+    null: BitSet<Reg>,
+    reached: BitSet<Label>,
+    passed: BitSet<Label>,
+}
+
+impl Quiet {
+    // Whether `f` never unwinds.
+    pub fn is(&self, f: FunId) -> Bool {
+        !self.loud.contains(f)
+    }
+
+    // How many calls name `f`, whose address may be a value elsewhere.
+    pub fn calls(&self, f: FunId) -> usize with Panic {
+        self.callers.of(f).len()
+    }
+}
+
+pub fn quiet(m: &Mir) -> Quiet with Alloc, Panic {
+    let q = Quiet {
+        loud: BitSet::new(),
+        callers: callers(m),
+        null: BitSet::new(),
+        reached: BitSet::new(),
+        passed: BitSet::new(),
+    };
+    let left: Buf<FunId> = Buf::new();
+    // From the last, since a callee is lowered after what asked for it.
+    for f in m.funs.ids() { left.push(f) };
+    while let Some(f) = left.pop() {
+        if q.loud.contains(f) || !q.unwinds(m, f) { continue };
+        q.loud.insert(f);
+        for &g in q.callers.of(f) { if !q.loud.contains(g) { left.push(g) } }
+    }
+    q
+}
+
+// Who calls each function: rows of one buffer, by where each function's start.
+struct Callers {
+    starts: Buf<usize>,
+    rows: Buf<FunId>,
+}
+
+impl Callers {
+    fn of(&self, f: FunId) -> &[FunId] with Panic {
+        &self.rows[self.starts[f.index()]..self.starts[f.index() + 1]]
+    }
+}
+
+fn callers(m: &Mir) -> Callers with Alloc, Panic {
+    let starts: Buf<usize> = Buf::new();
+    starts.resize(m.funs.len() + 2, 0);
+    let each = |g: FunId| { starts[g.index() + 2] += 1 };
+    for f in m.funs.iter() {
+        for i in f.code.of(&m.code) { if let Inst::Call(_, _, g, _) = *i { each(g) } }
+    }
+    for k in 2..starts.len() { starts[k] += starts[k - 1] };
+    let rows: Buf<FunId> = Buf::new();
+    rows.resize(starts[starts.len() - 1], FunId(0));
+    for (n, f) in m.funs.enumerate() {
+        for i in f.code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = *i {
+                let at = starts[g.index() + 1];
+                rows[at] = n;
+                starts[g.index() + 1] = at + 1
+            }
+        }
+    }
+    Callers { starts, rows }
+}
+
+impl Quiet {
+    // Whether a `Return` of `f` that can be reached hands on a word.
+    fn unwinds(&mut self, m: &Mir, f: FunId) -> Bool with Alloc, Panic {
+        self.null.clear();
+        self.reached.clear();
+        let code = m.funs.at(f).code.of(&m.code);
+        // A jump back to code not reached till then has it read again.
+        loop {
+            let (live, again) = (true, false);
+            self.passed.clear();
+            for i in code {
+                if let Inst::Label(l) = *i {
+                    live = live || self.reached.contains(l);
+                    if !live {
+                        self.passed.insert(l);
+                    }
+                };
+                if !live { continue };
+                match *i {
+                    Inst::Call(_, u, g, _) => if !self.loud.contains(g) {
+                        self.null.insert(u);
+                    },
+                    Inst::Return(u, _) => {
+                        if !self.is_null(u) { return true };
+                        live = false
+                    },
+                    Unwinds(u, _, b) if self.is_null(u) => {
+                        again |= self.reach(b);
+                        live = false
+                    },
+                    Inst::Unreachable => live = false,
+                    Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => {
+                        each_target(m, *i, |l| { again |= self.reach(l) });
+                        live = false
+                    },
+                    _ => (),
+                }
+            }
+            if !again { return false }
+        }
+    }
+
+    // Notes that `l` is reached; whether its code has to be read again.
+    fn reach(&mut self, l: Label) -> Bool with Alloc {
+        self.reached.insert(l) && self.passed.contains(l)
+    }
+
+    fn is_null(&self, u: Val) -> Bool {
+        match u {
+            Val::Null => true,
+            Val::Reg(r) => self.null.contains(r),
+            _ => false,
+        }
+    }
+}

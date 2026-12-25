@@ -1,0 +1,355 @@
+// A body's blocks as they are best read and run: those that can be reached alone, each after the
+// blocks that lead to it but where a loop goes back, a jump to a jump gone to where that goes, a
+// block that one jump leads to written on in its place, and each loop's blocks together.
+//
+// The order is a reverse postorder, so a value is still written before it is read, and what goes
+// back in it are the loops, by which `machine::place` tells how long a value lives: what comes after a
+// loop is written after it, though a block of the loop goes there early.
+use std::buf::{Buf};
+use std::id::{IdMap};
+use native::mir::{Inst, Label, Val, ends};
+use opt::body::{Body};
+
+// A loop: its first block, the loop it is in, and the first and the last row of `rows` that say
+// what it has.
+struct Loop: forget copy {
+    head: usize,
+    outer: Option<usize>,
+    first: usize,
+    last: usize,
+}
+
+const NONE: usize = 0xFFFF_FFFF;
+
+// Says of a row's block that the loop it starts is meant.
+const WHOLE: usize = 0x8000_0000;
+
+pub struct Order {
+    // Each block's first instruction and the one past its last, the entry's first.
+    blocks: Buf<(usize, usize)>,
+    block_of: IdMap<Label, usize>,
+    // Each block's terminator, its jumps gone to their ends, and its cases' targets.
+    last: Buf<Inst>,
+    // The blocks in the order they are written; how many jumps lead to each; whether it was met,
+    // and its place in the postorder once it is left.
+    list: Buf<usize>,
+    refs: Buf<u32>,
+    met: Buf<Bool>,
+    post: Buf<usize>,
+    // The blocks being visited, each with the next of its successors.
+    path: Buf<(usize, usize)>,
+    next: Buf<usize>,
+    // Whether any jump goes back; then those that lead to each block, by its last and of each the
+    // one before.
+    back: Bool,
+    into: Buf<usize>,
+    jumps: Buf<(usize, usize)>,
+    // The loops, the inner of two first, and the innermost each block is in.
+    loops: Buf<Loop>,
+    inner: Buf<Option<usize>>,
+    // What each loop has in order, blocks and first blocks of loops, each with the next's row.
+    rows: Buf<(usize, usize)>,
+    // The first and the next row of what goes to the end of each block.
+    late: Buf<usize>,
+    later: Buf<usize>,
+}
+
+impl Order {
+    pub fn new() -> Order with Alloc {
+        Order {
+            blocks: Buf::new(),
+            block_of: IdMap::new(),
+            last: Buf::new(),
+            list: Buf::new(),
+            refs: Buf::new(),
+            met: Buf::new(),
+            post: Buf::new(),
+            path: Buf::new(),
+            next: Buf::new(),
+            back: false,
+            into: Buf::new(),
+            jumps: Buf::new(),
+            loops: Buf::new(),
+            inner: Buf::new(),
+            rows: Buf::new(),
+            late: Buf::new(),
+            later: Buf::new(),
+        }
+    }
+
+    // Writes `a` in order to `to`; `a` is no body after. Whether it has a loop.
+    pub fn write(&mut self, a: &mut Body, to: &mut Body) -> Bool with Alloc, Panic {
+        self.find(a);
+        self.visit(a);
+        if self.back { self.gather(a) };
+        to.starts_as(a);
+        swap(&mut a.args, &mut to.args);
+        swap(&mut a.cases, &mut to.cases);
+        // Whether the block before runs on into this one.
+        let joined = true;
+        for k in 0..self.list.len() {
+            let b = self.list[k];
+            let (start, end) = self.blocks[b];
+            let from = if joined && a.code[start] is Inst::Label(_) { start + 1 } else { start };
+            to.take(a, from, end - 1);
+            let row = self.end_of(b);
+            while row != NONE {
+                to.put(a.late[row].1);
+                row = self.later[row]
+            };
+            joined = false;
+            let i = self.last[b];
+            if let Jump(l) = i {
+                let t = *self.block_of.get(l).expect("a label's block");
+                if k + 1 < self.list.len() && self.list[k + 1] == t && self.refs[t] == 1 {
+                    joined = true;
+                    continue
+                }
+            };
+            to.put(i)
+        };
+        self.back
+    }
+
+    // Finds what goes to the end of each block.
+    fn hold(&mut self, a: &Body) with Alloc, Panic {
+        self.late.clear();
+        self.later.clear();
+        if a.late.is_empty() { return };
+        self.late.resize(self.blocks.len(), NONE);
+        self.later.resize(a.late.len(), NONE);
+        for k in (0..a.late.len()).iter().rev() {
+            let b = a.late[k].0;
+            self.later[k] = self.late[b];
+            self.late[b] = k
+        }
+    }
+
+    // Finds the blocks.
+    fn find(&mut self, a: &mut Body) with Alloc, Panic {
+        self.blocks.clear();
+        self.block_of.clear();
+        self.last.clear();
+        let start = 0usize;
+        for i in &a.code, at in 0.. {
+            if let Inst::Label(l) = *i {
+                self.block_of.insert(l, self.blocks.len());
+            };
+            if ends(i) {
+                self.blocks.push((start, at + 1));
+                self.last.push(*i);
+                start = at + 1
+            }
+        }
+        self.hold(a);
+        for b in 0..self.last.len() { self.last[b] = self.led(a, self.last[b]) }
+    }
+
+    // The first row of what goes to the end of `b`.
+    fn end_of(&self, b: usize) -> usize with Panic {
+        if self.late.is_empty() { NONE } else { self.late[b] }
+    }
+
+    // The terminator `i` with each jump gone to its end, and one that has one way to go a jump.
+    fn led(&self, a: &mut Body, i: Inst) -> Inst with Panic {
+        match i {
+            Jump(l) => Jump(self.goal(a, l)),
+            Branch(c, x, y) => {
+                let (x, y) = (self.goal(a, x), self.goal(a, y));
+                match c {
+                    _ if x == y => Jump(x),
+                    Val::Bits(n) => Jump(if n & 1 == 1 { x } else { y }),
+                    _ => Branch(c, x, y),
+                }
+            },
+            Unwinds(u, x, y) => {
+                let (x, y) = (self.goal(a, x), self.goal(a, y));
+                if u is Val::Null || x == y { Jump(y) } else { Unwinds(u, x, y) }
+            },
+            Switch(r, v, run, l) => {
+                let l = self.goal(a, l);
+                let alike = true;
+                for k in run.at..run.at + run.len {
+                    let to = self.goal(a, a.cases[k].to);
+                    a.cases[k].to = to;
+                    alike &= to == l
+                }
+                if alike { Jump(l) } else { Switch(r, v, run, l) }
+            },
+            _ => i,
+        }
+    }
+
+    // Where a jump to `l` ends: past the blocks that only jump on.
+    fn goal(&self, a: &Body, l: Label) -> Label with Panic {
+        let l = l;
+        // A loop of nothing but jumps has no end.
+        for _ in 0..64 {
+            let b = *self.block_of.get(l).expect("a label's block");
+            let (start, end) = self.blocks[b];
+            if end - start != 2 || self.end_of(b) != NONE { return l };
+            let Jump(to) = a.code[start + 1] else { return l };
+            l = to
+        }
+        l
+    }
+
+    // Lists the blocks that can be reached in reverse postorder.
+    fn visit(&mut self, a: &Body) with Alloc, Panic {
+        let count = self.blocks.len();
+        self.list.clear();
+        self.refs.clear();
+        self.met.clear();
+        self.post.clear();
+        self.path.clear();
+        self.back = false;
+        self.refs.resize(count, 0);
+        self.met.resize(count, false);
+        self.post.resize(count, NONE);
+        self.next.clear();
+        self.enter(a, 0);
+        while let Some(p) = self.path.last() {
+            let (b, first) = *p;
+            if self.next.len() == first {
+                self.path.pop();
+                self.post[b] = self.list.len();
+                self.list.push(b);
+                continue
+            };
+            let t = self.next.pop().expect("a successor left");
+            self.refs[t] += 1;
+            if !self.met[t] { self.enter(a, t) } else if self.post[t] == NONE { self.back = true }
+        };
+        self.list.reverse()
+    }
+
+    // Has the blocks of each loop follow one another, in the order they are in.
+    fn gather(&mut self, a: &Body) with Alloc, Panic {
+        self.join(a);
+        self.loops.clear();
+        self.inner.clear();
+        self.inner.resize(self.blocks.len(), None);
+        for k in (0..self.list.len()).iter().rev() { self.close(self.list[k]) };
+        self.rows.clear();
+        let (first, last) = (0usize, NONE);
+        for k in 0..self.list.len() {
+            let b = self.list[k];
+            // Of a loop its first block stands for all in what is around it.
+            let around = match self.inner[b] {
+                Some(l) if self.loops[l].head == b => {
+                    let row = self.rows.len();
+                    self.rows.push((b, NONE));
+                    let is = &mut self.loops[l];
+                    is.first = row;
+                    is.last = row;
+                    is.outer
+                },
+                l => l,
+            };
+            let row = self.rows.len();
+            self.rows.push((if around == self.inner[b] { b } else { b | WHOLE }, NONE));
+            if let Some(l) = around {
+                self.rows[self.loops[l].last].1 = row;
+                self.loops[l].last = row
+            } else {
+                if last == NONE { first = row } else { self.rows[last].1 = row };
+                last = row
+            }
+        };
+        self.list.clear();
+        self.next.clear();
+        self.next.push(first);
+        while let Some(row) = self.next.pop() {
+            if row == NONE { continue };
+            let (b, next) = self.rows[row];
+            self.next.push(next);
+            if b & WHOLE == 0 {
+                self.list.push(b)
+            } else if let Some(l) = self.inner[b ^ WHOLE] {
+                self.next.push(self.loops[l].first)
+            }
+        }
+    }
+
+    // Lists who leads to each block.
+    fn join(&mut self, a: &Body) with Alloc, Panic {
+        self.into.clear();
+        self.into.resize(self.blocks.len(), NONE);
+        self.jumps.clear();
+        self.next.clear();
+        for k in 0..self.list.len() {
+            let b = self.list[k];
+            self.leave(a, b);
+            while let Some(t) = self.next.pop() {
+                self.jumps.push((b, self.into[t]));
+                self.into[t] = self.jumps.len() - 1
+            }
+        }
+    }
+
+    // Finds the loop that goes back to `h`, if one does: what leads there from after it. Those of
+    // the blocks after it are found.
+    fn close(&mut self, h: usize) with Alloc, Panic {
+        self.next.clear();
+        self.reach(h, self.post[h] + 1);
+        if self.next.is_empty() { return };
+        let l = self.loops.len();
+        self.loops.push(Loop { head: h, outer: None, first: NONE, last: NONE });
+        self.inner[h] = Some(l);
+        while let Some(x) = self.next.pop() {
+            let Some(m) = self.inner[x] else {
+                self.inner[x] = Some(l);
+                self.reach(x, self.post[h]);
+                continue
+            };
+            let m = m;
+            while let Some(o) = self.loops[m].outer { m = o }
+            if m != l {
+                self.loops[m].outer = Some(l);
+                self.reach(self.loops[m].head, self.post[h])
+            }
+        }
+    }
+
+    // Has the blocks that lead to `b` be looked at that are before `end` in the postorder.
+    fn reach(&mut self, b: usize, end: usize) with Alloc, Panic {
+        let row = self.into[b];
+        while row != NONE {
+            let (p, before) = self.jumps[row];
+            if self.post[p] < end { self.next.push(p) };
+            row = before
+        }
+    }
+
+    // Starts the visit of block `b`: its successors, the one to follow it first, which is visited
+    // last.
+    fn enter(&mut self, a: &Body, b: usize) with Alloc, Panic {
+        self.met[b] = true;
+        self.path.push((b, self.next.len()));
+        self.leave(a, b)
+    }
+
+    // Puts the blocks `b` goes to on `next`.
+    fn leave(&mut self, a: &Body, b: usize) with Alloc, Panic {
+        match self.last[b] {
+            Jump(l) => self.goes(l),
+            Branch(_, x, y) => {
+                self.goes(x);
+                self.goes(y)
+            },
+            Unwinds(_, x, y) => {
+                self.goes(y);
+                self.goes(x)
+            },
+            Switch(_, _, run, l) => {
+                for c in run.of(&a.cases) { self.goes(c.to) };
+                self.goes(l)
+            },
+            _ => (),
+        }
+    }
+
+    fn goes(&mut self, l: Label) with Alloc, Panic {
+        self.next.push(*self.block_of.get(l).expect("a label's block"))
+    }
+}

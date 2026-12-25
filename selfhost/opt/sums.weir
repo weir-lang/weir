@@ -1,0 +1,188 @@
+// Loops that only count: each turn adds 1 to some variables or takes 1 from them, until the first
+// is at an end. What a `clear` leaves of elements that need no drop. The turns are done at once.
+use std::buf::{Buf};
+use std::cmp::{min};
+use native::mir::{Bin, Inst, Label, Reg, Rep, Slot, Test, Val, written};
+use opt::fold::{constant};
+use opt::ranges::{Range};
+use opt::body::{Body, each_operand, redirect};
+
+// A variable such a loop steps: what it held, and what it holds then.
+struct Step: forget copy {
+    slot: Slot,
+    align: u64,
+    was: Reg,
+    is: Reg,
+    op: Bin,
+}
+
+// How many it may step, and so how long the block is at most: the end, the test and the branch, and
+// a load, a sum and a store of each.
+const STEPS: usize = 4;
+const LONG: usize = 3 * STEPS + 2;
+
+// What the loop goes by: `test` answers whether it goes on, by the first of `steps`.
+struct Count {
+    test: Reg,
+    rep: Rep,
+    op: Test,
+    until: Val,
+    end: usize,
+    steps: Buf<Step>,
+}
+
+// Has each such loop of `a`, where nothing is left that no code reads, do all its turns in one;
+// whether there was one.
+pub fn summed(a: &mut Body) -> Bool with Alloc, Panic {
+    let found = false;
+    for h in 0..a.code.len() {
+        let Inst::Label(head) = a.code[h] else { continue };
+        let c = count(a, h, head) ?? continue;
+        if !is_entered_below(a, head, &c) || is_seen(a, h, &c) { continue };
+        // It starts below the end, so there are as many turns as from there to the end.
+        let turns = c.test;
+        let n = c.steps.len();
+        for s in &c.steps, k in h + 1.. {
+            a.code[k] = Load(s.was, c.rep, Val::Slot(s.slot), s.align);
+            a.code[k + n + 1] = Inst::Bin(s.is, s.op, c.rep, Val::Reg(s.was), Val::Reg(turns));
+            a.code[k + 2 * n + 1] = Store(c.rep, Val::Reg(s.is), Val::Slot(s.slot), s.align)
+        };
+        a.code[h + n + 1] = Inst::Bin(turns, Bin::Sub, c.rep, c.until, Val::Reg(c.steps[0].was));
+        let Branch(_, _, out) = a.code[c.end] else { continue };
+        a.code[c.end] = Jump(out);
+        found = true
+    };
+    found
+}
+
+// The loop that is the one block from the label `head`, at `h`, on.
+fn count(a: &Body, h: usize, head: Label) -> Option<Count> with Alloc, Panic {
+    let end = None;
+    for k in h + 1..min(h + 1 + LONG, a.code.len()) {
+        match a.code[k] {
+            Load(_, I8 | I16 | I32 | I64, Val::Slot(_), _) | Inst::Bin(_, _, _, _, _) => (),
+            Store(_, _, Val::Slot(_), _) | Inst::Test(_, _, _, _, _) => (),
+            Branch(_, x, _) if x == head => {
+                end = Some(k);
+                break
+            },
+            _ => return None,
+        }
+    };
+    let end = end?;
+    let Branch(Val::Reg(test), _, _) = a.code[end] else { return None };
+    let goes: Option<(Test, Rep, Val, Val)> = None;
+    let steps: Buf<Step> = Buf::new();
+    for k in h + 1..end {
+        match a.code[k] {
+            Inst::Test(d, op, r, v, n) if d == test && op is LtU | LtS => goes = Some(
+                (op, r, v, n),
+            ),
+            Load(was, rep, Val::Slot(slot), align) => {
+                let (is, op) = stepped(&a.code[h..end], was, slot, rep)?;
+                steps.push(Step { slot, align, was, is, op })
+            },
+            Inst::Test(_, _, _, _, _) => return None,
+            _ => (),
+        }
+    };
+    let (op, rep, v, until) = goes?;
+    // Nothing but what steps them, all of them held alike, and what the end is compared to stays.
+    if end - h != 3 * steps.len() + 2 || is_written(&a.code[h..end], until) { return None };
+    for k in h + 1..end { if let Load(_, r, _, _) = a.code[k] { if r != rep { return None } } };
+    let first = (steps.iter().position(|s| Val::Reg(s.is) == v))?;
+    if !(steps[first].op is Bin::Add) { return None };
+    steps.swap(0, first);
+    Some(Count { test, rep, op, until, end, steps })
+}
+
+// The register `code` puts in the variable `slot`, which it loads as `was`, and how it makes that of
+// it and 1.
+fn stepped(code: &[Inst], was: Reg, slot: Slot, rep: Rep) -> Option<(Reg, Bin)> {
+    let made: Option<(Reg, Bin)> = None;
+    for i in code {
+        match *i {
+            Inst::Bin(d, o, r, Val::Reg(v), Val::Bits(1)) if v == was && r == rep => {
+                let op = match o {
+                    Add | FitAddS | FitAddU => Bin::Add,
+                    Sub | FitSubS | FitSubU => Bin::Sub,
+                    _ => return None,
+                };
+                if made.is_some() { return None };
+                made = Some((d, op))
+            },
+            Store(r, v, Val::Slot(s), _) if s == slot => {
+                if r != rep || v != Val::Reg(made?.0) { return None }
+            },
+            _ => (),
+        }
+    }
+    made
+}
+
+fn is_written(code: &[Inst], v: Val) -> Bool {
+    let Val::Reg(r) = v else { return false };
+    code.iter().any(|i| written(i).0 == Some(r))
+}
+
+// Whether the one way into the loop at `head` that is not its own is one where what the first
+// variable was stored is below the end: by the branch it is, or both being constants.
+fn is_entered_below(a: &Body, head: Label, c: &Count) -> Bool with Panic {
+    let from: Option<usize> = None;
+    for k in 0..a.code.len() {
+        if k == c.end || a.code[k] is Inst::Label(_) { continue };
+        let (goes, i) = (false, a.code[k]);
+        if let Switch(_, _, run, _) = i { goes = run.of(&a.cases).iter().any(|c| c.to == head) };
+        redirect(&mut i, |l| {
+            goes |= l == head;
+            l
+        });
+        if !goes { continue };
+        if from.is_some() { return false };
+        from = Some(k)
+    };
+    let from = from ?? return false;
+    let start = stored(&a.code[..from], c.steps[0].slot) ?? return false;
+    match a.code[from] {
+        Jump(_) => {
+            let signed = c.op is LtS;
+            let (Some(x), Some(n)) = (constant(start, c.rep), constant(c.until, c.rep)) else {
+                return false
+            };
+            Range::one(x, c.rep, signed).most < Range::one(n, c.rep, signed).least
+        },
+        Branch(Val::Reg(t), x, _) if x == head => a.code[..from].iter().any(
+            |i| match (*i, c.op) {
+                (Inst::Test(d, LtU, r, v, n), LtU) | (Inst::Test(d, LtS, r, v, n), LtS) => {
+                    d == t && r == c.rep && v == start && n == c.until
+                },
+                _ => false,
+            },
+        ),
+        _ => false,
+    }
+}
+
+// What the last block of `code` stores to `slot`.
+fn stored(code: &[Inst], slot: Slot) -> Option<Val> {
+    for i in code.iter().rev() {
+        match *i {
+            Inst::Label(_) => return None,
+            Store(_, v, Val::Slot(s), _) if s == slot => return Some(v),
+            _ => (),
+        }
+    }
+    None
+}
+
+// Whether code outside the loop at `h` reads what it answers, or a variable as it was before a turn.
+fn is_seen(a: &Body, h: usize, c: &Count) -> Bool with Panic {
+    let found = false;
+    for k in 0..a.code.len() {
+        if h <= k <= c.end { continue };
+        each_operand(&a.code[k], &a.args, |v| {
+            found |= v == Val::Reg(c.test) || c.steps.iter().any(|s| v == Val::Reg(s.was))
+        })
+    }
+    found
+}

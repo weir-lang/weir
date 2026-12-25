@@ -1,0 +1,318 @@
+// What of a body nothing reads: registers, and what is written to slots no code reads.
+use std::buf::{Buf};
+use native::mir::{Case, Inst, Label, Reg, Slot, Val, ends};
+use opt::body::{Body, each_operand, redirect, rename, replace_each};
+
+// What has no number yet.
+const NONE: u32 = 0xFFFF_FFFF;
+
+// What reads a register: how many operands, whether a branch is among them, and the instruction that
+// writes it, `NONE` where that is a call's.
+struct Known: forget copy {
+    uses: u32,
+    asked: Bool,
+    by: u32,
+}
+
+pub struct Dead {
+    known: Buf<Known>,
+    // How often each slot is read, by its own name or through another address, and the last of the
+    // instructions that write to it, each with the one before.
+    reads: Buf<u32>,
+    last: Buf<u32>,
+    before: Buf<u32>,
+    // Whether each instruction is left, and those that may go since what read them did.
+    kept: Buf<Bool>,
+    left: Buf<u32>,
+    // The slot each register is an address in.
+    in_slot: Buf<Option<Slot>>,
+    regs: Buf<u32>,
+    labels: Buf<u32>,
+    slots: Buf<u32>,
+    // The slots that have one, in its order, and how many registers and labels do.
+    rooms: Buf<usize>,
+    count: (u32, u32),
+}
+
+impl Dead {
+    pub fn new() -> Dead with Alloc {
+        Dead {
+            known: Buf::new(),
+            reads: Buf::new(),
+            last: Buf::new(),
+            before: Buf::new(),
+            kept: Buf::new(),
+            left: Buf::new(),
+            in_slot: Buf::new(),
+            regs: Buf::new(),
+            labels: Buf::new(),
+            slots: Buf::new(),
+            rooms: Buf::new(),
+            count: (0, 0),
+        }
+    }
+
+    // Leaves of `a` what does something.
+    pub fn sweep(&mut self, a: &mut Body) with Alloc, Panic {
+        self.read(a);
+        // From the last, since what one reads is written before it.
+        for k in (0..a.code.len()).iter().rev() {
+            if !self.kept[k] || self.stays(&a.code[k]) { continue };
+            self.drop(a, k);
+            while let Some(k) = self.left.pop() {
+                let k = usize::from(k);
+                if self.kept[k] && !self.stays(&a.code[k]) { self.drop(a, k) }
+            }
+        };
+        // A comparison that a branch alone reads, but not right after it, is written there, where
+        // the processor's flags are what it answers: the last of its block, and where it was.
+        let last: Option<(Reg, Inst)> = None;
+        let to = 0usize;
+        // The rows of places read, and those written, of which the last starts at `at`.
+        let (row, rows, place) = (0usize, 0usize, None);
+        for k in 0..a.code.len() {
+            while row < a.places.len() && a.places[row].0 <= k {
+                place = Some(a.places[row].1);
+                row += 1
+            };
+            if !self.kept[k] { continue };
+            if let Some(p) = place {
+                // No more than were read: each is written once something of it is left.
+                a.places[rows] = (to, p);
+                rows += 1;
+                place = None
+            };
+            match a.code[k] {
+                Inst::Label(_) => last = None,
+                Inst::Test(d, _, _, _, _) if self.is_asked(d) => {
+                    if let Some((_, j)) = last {
+                        a.code[to] = j;
+                        to += 1
+                    };
+                    last = Some((d, a.code[k]));
+                    continue
+                },
+                _ if last.is_some() && ends(&a.code[k]) => if let Some((_, j)) = last {
+                    a.code[to] = j;
+                    to += 1;
+                    last = None
+                },
+                _ => (),
+            };
+            if to != k { a.code[to] = a.code[k] };
+            to += 1
+        }
+        a.code.truncate(to);
+        a.places.truncate(rows)
+    }
+
+    fn slot_of(&self, v: Val) -> Option<Slot> with Panic {
+        match v {
+            Val::Slot(s) => Some(s),
+            Val::Reg(r) => self.in_slot[usize::from(r.0)],
+            _ => None,
+        }
+    }
+
+    // Whether one branch alone reads `r`.
+    fn is_asked(&self, r: Reg) -> Bool with Panic {
+        let k = self.known[usize::from(r.0)];
+        k.asked && k.uses == 1
+    }
+
+    // Whether `i` does anything but write registers nothing reads or a slot nothing reads.
+    fn stays(&self, i: &Inst) -> Bool with Panic {
+        match *i {
+            Store(_, _, p, _) | Copy(p, _, _) | Move(p, _, _) | Fill(p, _, _) => {
+                if let Some(s) = self.slot_of(p) { self.reads[usize::from(s.0)] != 0 } else { true }
+            },
+            Inst::Trap(d, o, _, _, _, _) => {
+                self.known[usize::from(d.0)].uses != 0 || self.known[usize::from(o.0)].uses != 0
+            },
+            _ => match only(i) {
+                Some(d) => self.known[usize::from(d.0)].uses != 0,
+                None => true,
+            },
+        }
+    }
+
+    // Counts what reads each register and each slot of `a`.
+    fn read(&mut self, a: &Body) with Alloc, Panic {
+        self.known.clear();
+        self.known.resize(usize::from(a.regs), Known { uses: 0, asked: false, by: NONE });
+        self.in_slot.clear();
+        self.in_slot.resize(usize::from(a.regs), None);
+        self.reads.clear();
+        self.reads.resize(a.slots.len(), 0);
+        self.last.clear();
+        self.last.resize(a.slots.len(), NONE);
+        self.before.clear();
+        self.before.resize(a.code.len(), NONE);
+        self.kept.clear();
+        self.kept.resize(a.code.len(), true);
+        self.left.clear();
+        for i in &a.code, k in 0.. {
+            let row = k.wrap::<u32>();
+            match *i {
+                Offset(d, p, _, _) | Within(d, p, _, _) => {
+                    self.in_slot[usize::from(d.0)] = self.slot_of(p);
+                    self.known[usize::from(d.0)].by = row
+                },
+                Store(_, _, p, _) | Copy(p, _, _) | Move(p, _, _) | Fill(p, _, _) => {
+                    if let Some(s) = self.slot_of(p) {
+                        self.before[k] = self.last[usize::from(s.0)];
+                        self.last[usize::from(s.0)] = row
+                    }
+                },
+                Inst::Trap(d, o, _, _, _, _) => {
+                    self.known[usize::from(d.0)].by = row;
+                    self.known[usize::from(o.0)].by = row
+                },
+                _ => if let Some(d) = only(i) { self.known[usize::from(d.0)].by = row },
+            };
+            let (at, asks) = (goal(i), *i is Branch(_, _, _));
+            each_operand(i, &a.args, |v| {
+                if let Val::Reg(r) = v {
+                    let k = &mut self.known[usize::from(r.0)];
+                    k.uses +%= 1;
+                    k.asked |= asks
+                };
+                if at != Some(v) {
+                    if let Some(s) = self.slot_of(v) {
+                        let n = &mut self.reads[usize::from(s.0)];
+                        *n = *n +% 1
+                    }
+                }
+            })
+        }
+    }
+
+    // Instruction `k` goes, and with it what reads it was: those that wrote what no other reads are
+    // `left`.
+    fn drop(&mut self, a: &Body, k: usize) with Alloc, Panic {
+        self.kept[k] = false;
+        let i = &a.code[k];
+        let at = goal(i);
+        each_operand(i, &a.args, |v| {
+            if let Val::Reg(r) = v {
+                let k = &mut self.known[usize::from(r.0)];
+                k.uses -%= 1;
+                if k.uses == 0 && k.by != NONE { self.left.push(k.by) }
+            };
+            if at != Some(v) {
+                if let Some(s) = self.slot_of(v) {
+                    let n = &mut self.reads[usize::from(s.0)];
+                    *n = *n -% 1;
+                    if *n == 0 {
+                        let row = self.last[usize::from(s.0)];
+                        while row != NONE {
+                            self.left.push(row);
+                            row = self.before[usize::from(row)]
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    // Writes `a` to `to`, its registers, labels and slots numbered from 0 again.
+    pub fn pack(&mut self, a: &Body, to: &mut Body) with Alloc, Panic {
+        to.clear();
+        self.regs.clear();
+        self.regs.resize(usize::from(a.regs), NONE);
+        self.labels.clear();
+        self.labels.resize(usize::from(a.labels), NONE);
+        self.slots.clear();
+        self.slots.resize(a.slots.len(), NONE);
+        self.rooms.clear();
+        self.count = (0, 0);
+        let row = 0usize;
+        for &i in &a.code, k in 0.. {
+            to.follow(&a.places, &mut row, k);
+            // What it reads was written, and so is numbered.
+            replace_each(&mut i, |v| self.value(v));
+            rename(&mut i, |r| self.reg(r));
+            redirect(&mut i, |l| self.label(l));
+            match &mut i {
+                Switch(_, _, run, _) => {
+                    let at = to.cases.len();
+                    for &c in run.of(&a.cases) {
+                        to.cases.push(Case { to: self.label(c.to), ..c })
+                    };
+                    run.at = at
+                },
+                Inst::Call(_, _, _, run) | Inst::Runtime(_, _, run) | Inst::Foreign(_, _, run) => {
+                    let at = to.args.len();
+                    for &v in run.of(&a.args) { to.args.push(self.value(v)) };
+                    run.at = at
+                },
+                _ => (),
+            };
+            to.put(i)
+        };
+        to.regs = self.count.0;
+        to.labels = self.count.1;
+        for &k in &self.rooms { to.slots.push(a.slots[k]) }
+    }
+
+    // The new number of `r`, which is written there.
+    fn reg(&mut self, r: Reg) -> Reg with Panic {
+        let d = self.count.0;
+        self.count.0 = d + 1;
+        self.regs[usize::from(r.0)] = d;
+        Reg(d)
+    }
+
+    // The new number of `l`, given where it is first named.
+    fn label(&mut self, l: Label) -> Label with Panic {
+        let k = usize::from(l.0);
+        if self.labels[k] == NONE {
+            self.labels[k] = self.count.1;
+            self.count.1 += 1
+        };
+        Label(self.labels[k])
+    }
+
+    fn value(&mut self, v: Val) -> Val with Alloc, Panic {
+        match v {
+            Val::Reg(r) => Val::Reg(Reg(self.regs[usize::from(r.0)])),
+            Val::Slot(s) => {
+                let k = usize::from(s.0);
+                if self.slots[k] == NONE {
+                    self.slots[k] = self.rooms.len().wrap::<u32>();
+                    self.rooms.push(k)
+                };
+                Val::Slot(Slot(self.slots[k]))
+            },
+            _ => v,
+        }
+    }
+}
+
+// The register `i` writes, where it does nothing else.
+fn only(i: &Inst) -> Option<Reg> {
+    match *i {
+        Load(d, _, _, _)
+        | Offset(d, _, _, _)
+        | Within(d, _, _, _)
+        | Inst::Bin(d, _, _, _, _)
+        | Inst::Un(d, _, _, _)
+        | Inst::Test(d, _, _, _, _)
+        | Inst::Cast(d, _, _, _, _)
+        | Inst::Select(d, _, _, _, _)
+        | MulAdd(d, _, _, _, _)
+        | Pair(d, _, _)
+        | First(d, _)
+        | Second(d, _) => Some(d),
+        _ => None,
+    }
+}
+
+// The address `i` writes at or is past, which is no read of a slot it is in.
+fn goal(i: &Inst) -> Option<Val> {
+    match *i {
+        Offset(_, p, _, _) | Within(_, p, _, _) => Some(p),
+        Store(_, _, p, _) | Copy(p, _, _) | Move(p, _, _) | Fill(p, _, _) => Some(p),
+        _ => None,
+    }
+}
