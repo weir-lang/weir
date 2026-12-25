@@ -1,0 +1,110 @@
+// Atomic accesses, for a processor of the first version of the architecture: a cell is watched from
+// its read to its write, and all of it is done again where another thread wrote there meanwhile.
+// Every read of them is as `Acquire` and every write as `Release`, which are in one order with each
+// other, and so as `SeqCst`.
+use native::mir::{Reg, Rep, Rmw, Val};
+use arm64::hold::{Cx, Place, lea, width, wide};
+use arm64::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, Pick, Width};
+
+// The address `p` in a register.
+fn cell(cx: Cx, p: Val) -> Gpr with Asm, Panic {
+    let at = cx.at(p, X12);
+    if let Place::At(g, 0) = at { if !(g is Sp) { return g } };
+    lea(X12, at);
+    X12
+}
+
+pub fn load(cx: Cx, d: Reg, r: Rep, p: Val, order: Ordering) with Asm, Panic {
+    let to = cx.target(d);
+    let from = cell(cx, p);
+    ins(
+        if order is Relaxed {
+            Ins::Load(width(r), to, Addr::At { base: from, disp: 0 })
+        } else {
+            LoadAcquire(width(r), to, from)
+        },
+    );
+    cx.write(d, to)
+}
+
+pub fn store(cx: Cx, r: Rep, v: Val, p: Val, order: Ordering) with Asm, Panic {
+    let to = cell(cx, p);
+    let from = cx.given(v, width(r), X9);
+    ins(
+        if order is Relaxed {
+            Ins::Store(width(r), Addr::At { base: to, disp: 0 }, from)
+        } else {
+            StoreRelease(width(r), to, from)
+        },
+    )
+}
+
+// What `how` does to the cell at `p` with `v`; `d` is what it held.
+pub fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Asm, Panic {
+    let w = width(r);
+    let to = cell(cx, p);
+    let turn = mark();
+    // The operand, with what a comparison of narrow ones asks.
+    let v = match how {
+        MinS | MaxS => cx.whole(v, w, true, X10),
+        MinU | MaxU => cx.whole(v, w, false, X10),
+        _ => cx.read(v, w, X10),
+    };
+    // `X9` is what the cell holds, `X11` what it is to hold.
+    bind(turn);
+    ins(LoadWatch(w, X9, to));
+    let next = match how {
+        Rmw::Swap => v,
+        Rmw::Add | Rmw::Sub | Rmw::And | Rmw::Or | Rmw::Xor => {
+            let o = match how {
+                Rmw::Add => Alu::Add,
+                Rmw::Sub => Alu::Sub,
+                Rmw::And => Alu::And,
+                Rmw::Or => Orr,
+                _ => Eor,
+            };
+            ins(Ins::Alu(o, wide(w), X11, X9, v));
+            X11
+        },
+        _ => {
+            let held = if how is MinS | MaxS && w is B | H {
+                ins(Extend(true, w, W, X11, X9));
+                X11
+            } else {
+                X9
+            };
+            ins(Ins::Alu(Subs, wide(w), Zr, held, v));
+            let stays = match how {
+                MinS => LessEq,
+                MinU => BelowEq,
+                MaxS => GreaterEq,
+                _ => AboveEq,
+            };
+            ins(Choose(AsIs, stays, wide(w), X11, X9, v));
+            X11
+        },
+    };
+    ins(StoreWatch(w, X16, to, next));
+    ins(JumpZero(false, W, X16, turn));
+    cx.write(d, X9)
+}
+
+// Puts `next` in the cell at `p` where it holds `old`: `was` is what it held, `ok` whether it did.
+pub fn trade(cx: Cx, was: Reg, ok: Reg, r: Rep, p: Val, old: Val, next: Val) with Asm, Panic {
+    let w = width(r);
+    let to = cell(cx, p);
+    let old = cx.whole(old, w, false, X10);
+    let next = cx.given(next, w, X11);
+    let (turn, done) = (mark(), mark());
+    bind(turn);
+    ins(LoadWatch(w, X9, to));
+    ins(Ins::Alu(Subs, wide(w), Zr, X9, old));
+    ins(JumpIf(NotEqual, done));
+    ins(StoreWatch(w, X16, to, next));
+    ins(JumpZero(false, W, X16, turn));
+    bind(done);
+    // Of the comparison, whose flags nothing since has changed.
+    ins(Choose(PlusOne, NotEqual, W, X10, Zr, Zr));
+    cx.write(was, X9);
+    cx.write(ok, X10)
+}

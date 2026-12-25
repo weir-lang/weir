@@ -1,0 +1,460 @@
+// An instruction's word, by the fields of the Arm Architecture Reference Manual (C4.1): the constant of
+// its form, then its operands where they lie. A distance to a mark or a symbol is left as a `Hole`
+// for whoever places them.
+use std::cmp::{Ordinal};
+use machine::object::{Mark, Sym};
+use arm64::ins::{Across, Addr, Alu, Float1, Gpr, Ins, Lanes2, Lanes3, LanesShift, One, Real, Vec};
+use arm64::ins::{Weave, Width, bitmask, is_unscaled};
+
+// What a word is still to hold.
+pub enum Hole: forget copy {
+    // The distance to a mark, in 26 bits, in 19, and in the 21 of an address.
+    Jump(Mark),
+    Branch(Mark),
+    Near(Mark),
+    Called(Sym),
+    // Of a symbol and the bytes past it: its page; its place there, of an `add` and of an access of
+    // so many bytes.
+    Page(Sym, i32),
+    Low(Sym, i32, u32),
+    // The same of the word that holds its address.
+    SlotPage(Sym),
+    SlotLow(Sym),
+    // How far it is past the thread's register, above its low 12 bits and those.
+    OwnHigh(Sym),
+    OwnLow(Sym),
+}
+
+// Whether on all 8 bytes, in the first bit.
+fn sf(w: Width) -> u32 {
+    if w == X { 0x8000_0000 } else { 0 }
+}
+
+fn d(g: Gpr) -> u32 {
+    u32::from(g.number())
+}
+
+fn n(g: Gpr) -> u32 {
+    d(g) << 5
+}
+
+fn m(g: Gpr) -> u32 {
+    d(g) << 16
+}
+
+fn vd(v: Vec) -> u32 {
+    u32::from(v.0 & 31)
+}
+
+fn vn(v: Vec) -> u32 {
+    vd(v) << 5
+}
+
+fn vm(v: Vec) -> u32 {
+    vd(v) << 16
+}
+
+fn alu(o: Alu) -> u32 {
+    match o {
+        Alu::And => 0x0A00_0000,
+        Bic => 0x0A20_0000,
+        Orr => 0x2A00_0000,
+        Orn => 0x2A20_0000,
+        Eor => 0x4A00_0000,
+        Eon => 0x4A20_0000,
+        Ands => 0x6A00_0000,
+        Bics => 0x6A20_0000,
+        Alu::Add => 0x0B00_0000,
+        Adds => 0x2B00_0000,
+        Alu::Sub => 0x4B00_0000,
+        Subs => 0x6B00_0000,
+    }
+}
+
+// Whether a float is `f64`, where its type is said.
+fn kind(r: Real) -> u32 {
+    if r == Double { 1 << 22 } else { 0 }
+}
+
+// An access of `bytes`: `size` and `code` as its form has them, `vector` where of a vector register.
+fn access(bytes: u32, code: u32, vector: Bool, a: Addr) -> (u32, Option<Hole>) {
+    let rank = bytes.trailing_zeros().wrap::<u32>();
+    // 16 bytes are said by the code, not the size.
+    let head = (rank & 3) << 30 | (if vector { 1 << 26 } else { 0 }) | code << 22;
+    match a {
+        At { base, disp } if is_unscaled(
+            bytes,
+            a,
+        ) => (0x3800_0000 | head | (disp.wrap::<u32>() & 0x1FF) << 12 | n(base), None),
+        At { base, disp } => {
+            let k = disp.wrap::<u32>() >> (rank & 7);
+            (0x3900_0000 | head | (k & 0xFFF) << 10 | n(base), None)
+        },
+        Addr::Index { base, index, scaled } => {
+            let s: u32 = if scaled && rank != 0 { 1 << 12 } else { 0 };
+            (0x3820_6800 | head | m(index) | s | n(base), None)
+        },
+        Addr::Low { base, sym, more } => (0x3900_0000 | head | n(base), Some(
+            Hole::Low(sym, more, bytes),
+        )),
+    }
+}
+
+// By lanes: whether of 16 bytes, and the lanes' size.
+fn rows(all: Bool, w: Width) -> u32 {
+    (if all { 1 << 30 } else { 0 }) | w.rank() << 22
+}
+
+const U: u32 = 1 << 29;
+
+// Three vectors of the same shape: its bit `U`, its number, and what of the size it says itself: all
+// of it for the logical ones, its high bit for those of floats.
+fn three(o: Lanes3) -> (u32, u32, Option<u32>) {
+    match o {
+        VAdd => (0, 0x10, None),
+        VSub => (U, 0x10, None),
+        VMul => (0, 0x13, None),
+        VEq => (U, 0x11, None),
+        VGtS => (0, 0x06, None),
+        VGeS => (0, 0x07, None),
+        VGtU => (U, 0x06, None),
+        VGeU => (U, 0x07, None),
+        VMaxS => (0, 0x0C, None),
+        VMinS => (0, 0x0D, None),
+        VMaxU => (U, 0x0C, None),
+        VMinU => (U, 0x0D, None),
+        VSatAddS => (0, 0x01, None),
+        VSatAddU => (U, 0x01, None),
+        VSatSubS => (0, 0x05, None),
+        VSatSubU => (U, 0x05, None),
+        VShiftS => (0, 0x08, None),
+        VShiftU => (U, 0x08, None),
+        VPairs => (0, 0x17, None),
+        VAnd => (0, 0x03, Some(0)),
+        VBic => (0, 0x03, Some(1)),
+        VOrr => (0, 0x03, Some(2)),
+        VOrn => (0, 0x03, Some(3)),
+        VEor => (U, 0x03, Some(0)),
+        VSelect => (U, 0x03, Some(1)),
+        VFAdd => (0, 0x1A, Some(0)),
+        VFSub => (0, 0x1A, Some(2)),
+        VFMul => (U, 0x1B, Some(0)),
+        VFDiv => (U, 0x1F, Some(0)),
+        VFMaxNum => (0, 0x18, Some(0)),
+        VFMinNum => (0, 0x18, Some(2)),
+        VFEq => (0, 0x1C, Some(0)),
+        VFGe => (U, 0x1C, Some(0)),
+        VFGt => (U, 0x1C, Some(2)),
+        VFMulAdd => (0, 0x19, Some(0)),
+    }
+}
+
+// Two, the same way.
+fn two(o: Lanes2) -> (u32, u32, Option<u32>) {
+    match o {
+        VRev64 => (0, 0x00, None),
+        VRev32 => (U, 0x00, None),
+        VRev16 => (0, 0x01, None),
+        VNot => (U, 0x05, Some(0)),
+        VBits => (U, 0x05, Some(1)),
+        VCount => (0, 0x05, Some(0)),
+        VLeading => (U, 0x04, None),
+        VNeg => (U, 0x0B, None),
+        VLess0 => (0, 0x0A, None),
+        VNarrow => (0, 0x12, None),
+        VNarrowS => (0, 0x14, None),
+        VNarrowU => (U, 0x14, None),
+        VPairsLong => (U, 0x02, None),
+        VFAbs => (0, 0x0F, Some(2)),
+        VFNeg => (U, 0x0F, Some(2)),
+        VFRoot => (U, 0x1F, Some(2)),
+        VFUp => (0, 0x18, Some(2)),
+        VFDown => (0, 0x19, Some(0)),
+        VFToward0 => (0, 0x19, Some(2)),
+        VFAway => (U, 0x18, Some(0)),
+        VToS => (0, 0x1B, Some(2)),
+        VToU => (U, 0x1B, Some(2)),
+        VFromS => (0, 0x1D, Some(0)),
+        VFromU => (U, 0x1D, Some(0)),
+        VFLong => (0, 0x17, Some(1)),
+        VFShort => (0, 0x16, Some(1)),
+    }
+}
+
+// Where the lane `k` of size `w` is said.
+fn lane(w: Width, k: u8) -> u32 {
+    let r = w.rank();
+    (u32::from(k) << 1 | 1) << (r & 3) << 16
+}
+
+fn weave(o: Weave) -> u32 {
+    match o {
+        Zip1 => 3,
+        Zip2 => 7,
+        Even => 1,
+        Odd => 5,
+    }
+}
+
+// Whether `k` is more than 12 bits, and so 12 above 12 zeros.
+fn constant(k: u32) -> u32 {
+    if k < 4096 { k << 10 } else { 1 << 22 | (k >> 12 & 0xFFF) << 10 }
+}
+
+// The word of `i`, and what of it is missing.
+pub fn encode(i: Ins) -> (u32, Option<Hole>) {
+    let word = match i {
+        Ins::Alu(o, w, to, a, b) => alu(o) | sf(w) | m(b) | n(a) | d(to),
+        AluShift(o, w, to, a, b, s, k) => {
+            alu(o) | sf(w) | s.ordinal().wrap::<u32>() << 22 | m(b) | u32::from(k & 63) << 10 | n(
+                a,
+            ) | d(to)
+        },
+        Ins::AddTo(to, a, b, k) => 0x8B20_6000 | m(b) | u32::from(k & 7) << 10 | n(a) | d(to),
+        AddImm(o, w, to, a, k) => {
+            let base = match o {
+                Alu::Add => 0x1100_0000,
+                Adds => 0x3100_0000,
+                Alu::Sub => 0x5100_0000,
+                _ => 0x7100_0000,
+            };
+            base | sf(w) | constant(k) | n(a) | d(to)
+        },
+        BitsImm(o, w, to, a, k) => {
+            let base = match o {
+                Alu::And => 0x1200_0000,
+                Orr => 0x3200_0000,
+                Eor => 0x5200_0000,
+                _ => 0x7200_0000,
+            };
+            base | sf(w) | (bitmask(k, w) ?? 0) << 10 | n(a) | d(to)
+        },
+        MovSp(to, from) => 0x9100_0000 | n(from) | d(to),
+        MovOnes(w, to, k, by) => 0x1280_0000 | sf(w) | wide(k, by) | d(to),
+        MovZeros(w, to, k, by) => 0x5280_0000 | sf(w) | wide(k, by) | d(to),
+        MovKeep(w, to, k, by) => 0x7280_0000 | sf(w) | wide(k, by) | d(to),
+        Ins::MulAdd(w, to, a, b, c) => 0x1B00_0000 | sf(w) | m(b) | d(c) << 10 | n(a) | d(to),
+        Ins::MulSub(w, to, a, b, c) => 0x1B00_8000 | sf(w) | m(b) | d(c) << 10 | n(a) | d(to),
+        MulLong(signed, to, a, b) => {
+            (if signed { 0x9B20_7C00 } else { 0x9BA0_7C00 }) | m(b) | n(a) | d(to)
+        },
+        Ins::MulHigh(signed, to, a, b) => {
+            (if signed { 0x9B40_7C00 } else { 0x9BC0_7C00 }) | m(b) | n(a) | d(to)
+        },
+        Ins::Div(signed, w, to, a, b) => {
+            (if signed { 0x1AC0_0C00 } else { 0x1AC0_0800 }) | sf(w) | m(b) | n(a) | d(to)
+        },
+        Ins::Shift(s, w, to, a, b) => {
+            0x1AC0_2000 | sf(w) | m(b) | s.ordinal().wrap::<u32>() << 10 | n(a) | d(to)
+        },
+        ShiftImm(s, w, to, a, k) => {
+            let (last, k) = (w.bytes() *% 8 -% 1, u32::from(k));
+            match s {
+                Lsl => field(true, w, to, a, last +% 1 -% k & last, last -% k),
+                Lsr => field(true, w, to, a, k, last),
+                Asr => field(false, w, to, a, k, last),
+                Ror => 0x1380_0000 | sf(w) | sf(w) >> 9 | m(a) | (k & 63) << 10 | n(a) | d(to),
+            }
+        },
+        Extend(false, W, _, to, a) => 0x2A00_03E0 | m(a) | d(to),
+        Extend(signed, v, w, to, a) => {
+            let w = if signed { w } else { W };
+            field(!signed, w, to, a, 0, v.bytes() *% 8 -% 1)
+        },
+        Extract(signed, w, to, a, from, count) => {
+            field(!signed, w, to, a, u32::from(from), u32::from(from) +% u32::from(count) -% 1)
+        },
+        Ins::One(o, w, to, a) => {
+            let k: u32 = match o {
+                ReverseBits => 0,
+                Swap16 => 1,
+                One::Swap => if w == X { 3 } else { 2 },
+                CountZeros => 4,
+            };
+            0x5AC0_0000 | sf(w) | k << 10 | n(a) | d(to)
+        },
+        Choose(p, c, w, to, a, b) => {
+            let k = p.ordinal().wrap::<u32>();
+            0x1A80_0000 | sf(w) | (k & 2) << 29 | m(
+                b,
+            ) | c.ordinal().wrap::<u32>() << 12 | (k & 1) << 10 | n(a) | d(to)
+        },
+        Ins::Page(to, s, k) => return (0x9000_0000 | d(to), Some(Hole::Page(s, k))),
+        AddLow(to, a, s, k) => return (0x9100_0000 | n(a) | d(to), Some(Hole::Low(s, k, 1))),
+        Ins::SlotPage(to, s) => return (0x9000_0000 | d(to), Some(Hole::SlotPage(s))),
+        SlotLoad(to, a, s) => return (0xF940_0000 | n(a) | d(to), Some(Hole::SlotLow(s))),
+        LeaMark(to, k) => return (0x1000_0000 | d(to), Some(Near(k))),
+        ThreadBase(to) => 0xD53B_D040 | d(to),
+        SetThreadBase(from) => 0xD51B_D040 | d(from),
+        Ins::OwnHigh(to, a, s) => { return (0x9140_0000 | n(a) | d(to), Some(Hole::OwnHigh(s))) },
+        Ins::OwnLow(to, a, s) => return (0x9100_0000 | n(a) | d(to), Some(Hole::OwnLow(s))),
+        Ins::Load(w, to, a) => {
+            let (k, h) = access(w.bytes(), 1, false, a);
+            return (k | d(to), h)
+        },
+        LoadSign(w, v, to, a) => {
+            let (k, h) = access(w.bytes(), if v == X { 2 } else { 3 }, false, a);
+            return (k | d(to), h)
+        },
+        Ins::Store(w, a, from) => {
+            let (k, h) = access(w.bytes(), 0, false, a);
+            return (k | d(from), h)
+        },
+        LoadTwo(a, b, base, k) => 0xA940_0000 | pair(k) | d(b) << 10 | n(base) | d(a),
+        StoreTwo(a, b, base, k) => 0xA900_0000 | pair(k) | d(b) << 10 | n(base) | d(a),
+        Push(a, b) => 0xA980_0000 | pair(-16) | d(b) << 10 | n(Sp) | d(a),
+        Pop(a, b) => 0xA8C0_0000 | pair(16) | d(b) << 10 | n(Sp) | d(a),
+        LoadVec(bytes, to, a) => {
+            let (k, h) = access(bytes, if bytes == 16 { 3 } else { 1 }, true, a);
+            return (k | vd(to), h)
+        },
+        StoreVec(bytes, a, from) => {
+            let (k, h) = access(bytes, if bytes == 16 { 2 } else { 0 }, true, a);
+            return (k | vd(from), h)
+        },
+        LoadAcquire(w, to, at) => 0x08DF_FC00 | w.rank() << 30 | n(at) | d(to),
+        StoreRelease(w, at, from) => 0x089F_FC00 | w.rank() << 30 | n(at) | d(from),
+        LoadWatch(w, to, at) => 0x085F_FC00 | w.rank() << 30 | n(at) | d(to),
+        StoreWatch(w, lost, at, from) => {
+            0x0800_FC00 | w.rank() << 30 | m(lost) | n(at) | d(from)
+        },
+        Barrier(loads) => if loads { 0xD503_39BF } else { 0xD503_3BBF },
+        Ins::Prefetch(written, a) => {
+            let (k, h) = access(8, 2, false, a);
+            return (k | (if written { 16 } else { 0 }), h)
+        },
+        Ins::Jump(k) => return (0x1400_0000, Some(Hole::Jump(k))),
+        JumpIf(c, k) => { return (0x5400_0000 | c.ordinal().wrap::<u32>(), Some(Hole::Branch(k))) },
+        JumpZero(zero, w, g, k) => {
+            let base = if zero { 0x3400_0000 } else { 0x3500_0000 };
+            return (base | sf(w) | d(g), Some(Hole::Branch(k)))
+        },
+        JumpTo(g) => 0xD61F_0000 | n(g),
+        Ins::Call(s) => return (0x9400_0000, Some(Called(s))),
+        CallTo(g) => 0xD63F_0000 | n(g),
+        Ret => 0xD65F_03C0,
+        Ins::Trap => 0xD420_0020,
+        Syscall => 0xD400_0001,
+        Pause => 0xD503_3FDF,
+        Ins::Float2(o, r, to, a, b) => {
+            0x1E20_0800 | kind(r) | vm(b) | o.ordinal().wrap::<u32>() << 12 | vn(a) | vd(to)
+        },
+        Ins::Float1(o, r, to, a) => {
+            let k: u32 = match o {
+                Copied => 0,
+                Absolute => 1,
+                Negated1 => 2,
+                Root => 3,
+                Up => 9,
+                Down => 10,
+                Toward0 => 11,
+                Away => 12,
+            };
+            0x1E20_4000 | kind(r) | k << 15 | vn(a) | vd(to)
+        },
+        Resize(r, to, a) => {
+            let k: u32 = if r == Single { 5 } else { 4 };
+            0x1E20_4000 | kind(r) | k << 15 | vn(a) | vd(to)
+        },
+        FusedAdd(r, to, a, b, c) => 0x1F00_0000 | kind(r) | vm(b) | vd(c) << 10 | vn(a) | vd(to),
+        FCmp(r, a, b) => 0x1E20_2000 | kind(r) | vm(b) | vn(a),
+        FChoose(c, r, to, a, b) => {
+            0x1E20_0C00 | kind(r) | vm(b) | c.ordinal().wrap::<u32>() << 12 | vn(a) | vd(to)
+        },
+        FromBits(w, to, from) => 0x1E27_0000 | sf(w) | sf(w) >> 9 | n(from) | vd(to),
+        ToBits(w, to, from) => 0x1E26_0000 | sf(w) | sf(w) >> 9 | vn(from) | d(to),
+        FromInt(signed, r, w, to, from) => {
+            (if signed { 0x1E22_0000 } else { 0x1E23_0000 }) | sf(w) | kind(r) | n(from) | vd(to)
+        },
+        ToInt(signed, r, w, to, from) => {
+            (if signed { 0x1E38_0000 } else { 0x1E39_0000 }) | sf(w) | kind(r) | vn(from) | d(to)
+        },
+        Ins::Lanes3(o, q, w, to, a, b) => {
+            let (u, k, high) = three(o);
+            0x0E20_0400 | u | sized(q, w, k < 0x18, high) | vm(b) | k << 11 | vn(a) | vd(to)
+        },
+        Ins::Lanes2(o, q, w, to, a) => {
+            let (u, k, high) = two(o);
+            // One whose lanes are of two sizes takes 16 bytes or makes them, but of the low half.
+            let q = q && !(o is VNarrow | VNarrowS | VNarrowU | VFLong | VFShort);
+            0x0E20_0800 | u | sized(q, w, k < 0x0F || k is 0x12 | 0x14, high) | k << 12 | vn(
+                a,
+            ) | vd(to)
+        },
+        Ins::Across(o, q, w, to, a) => {
+            let (u, k) = match o {
+                Sum => (0u32, 0x1Bu32),
+                MaxS1 => (0, 0x0A),
+                MinS1 => (0, 0x1A),
+                MaxU1 => (U, 0x0A),
+                MinU1 => (U, 0x1A),
+            };
+            0x0E30_0800 | u | rows(q, w) | k << 12 | vn(a) | vd(to)
+        },
+        Ins::LanesShift(o, q, w, to, a, k) => {
+            let (u, code) = match o {
+                VShl => (0u32, 0x0Au32),
+                VShrS => (0, 0x00),
+                VShrU => (U, 0x00),
+                VLongS => (0, 0x14),
+                VLongU => (U, 0x14),
+            };
+            // The size is the place of the first bit set, and the distance is from there.
+            let size = w.bytes() *% 8;
+            let k = if o is VShrS | VShrU {
+                size *% 2 -% u32::from(k)
+            } else {
+                size +% u32::from(k)
+            };
+            let q: u32 = if q && !(o is VLongS | VLongU) { 1 << 30 } else { 0 };
+            0x0F00_0400 | q | u | k << 16 | code << 11 | vn(a) | vd(to)
+        },
+        MulLanes(signed, high, w, to, a, b) => {
+            0x0E20_C000 | (if signed { 0 } else { U }) | rows(high, w) | vm(b) | vn(a) | vd(to)
+        },
+        Ins::Weave(o, q, w, to, a, b) => {
+            0x0E00_0800 | rows(q, w) | vm(b) | weave(o) << 12 | vn(a) | vd(to)
+        },
+        Slide(to, a, b, k) => 0x6E00_0000 | vm(b) | u32::from(k & 15) << 11 | vn(a) | vd(to),
+        Look(q, to, a, by) => 0x0E00_0000 | (if q { 1 << 30 } else { 0 }) | vm(by) | vn(a) | vd(to),
+        Ins::Splat(q, w, to, from) => {
+            0x0E00_0C00 | (if q { 1 << 30 } else { 0 }) | lane(w, 0) | n(from) | vd(to)
+        },
+        SplatLane(q, w, to, from, k) => {
+            0x0E00_0400 | (if q { 1 << 30 } else { 0 }) | lane(w, k) | vn(from) | vd(to)
+        },
+        MoveLane(w, to, k, from, j) => {
+            0x6E00_0400 | lane(w, k) | u32::from(j) << (w.rank() & 3) << 11 | vn(from) | vd(to)
+        },
+        PutLane(w, to, k, from) => 0x4E00_1C00 | lane(w, k) | n(from) | vd(to),
+        GetLane(w, to, from, k) => {
+            0x0E00_3C00 | (if w == X { 1 << 30 } else { 0 }) | lane(w, k) | vn(from) | d(to)
+        },
+        Zeros(v) => 0x6F00_E400 | vd(v),
+        Ones(v) => 0x4F07_E7E0 | vd(v),
+    };
+    (word, None)
+}
+
+// The bits that say 16 bytes and the lanes' size, of which an operation on floats or on whole
+// registers has some for its own.
+fn sized(q: Bool, w: Width, ints: Bool, high: Option<u32>) -> u32 {
+    let own = high ?? return rows(q, w);
+    let size = if ints { own } else { own & 2 | (if w == X { 1 } else { 0 }) };
+    (if q { 1 << 30 } else { 0 }) | (size & 3) << 22
+}
+
+fn wide(k: u16, by: u8) -> u32 {
+    u32::from(by >> 4 & 3) << 21 | u32::from(k) << 5
+}
+
+// The bits from `right` to `last`, or, `last` below it, the lowest up to `last` put that far from the
+// end.
+fn field(zeros: Bool, w: Width, to: Gpr, a: Gpr, right: u32, last: u32) -> u32 {
+    let base = if zeros { 0x5300_0000 } else { 0x1300_0000 };
+    base | sf(w) | sf(w) >> 9 | (right & 63) << 16 | (last & 63) << 10 | n(a) | d(to)
+}
+
+fn pair(k: i32) -> u32 {
+    ((k >> 3).wrap::<u32>() & 0x7F) << 15
+}

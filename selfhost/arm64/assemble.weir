@@ -1,0 +1,213 @@
+// The code of a run of functions written an instruction at a time: `Asm` over a `Code`.
+//
+// A branch on a condition reaches a megabyte and a jump 128, so a function of more than the first
+// may have branches that do not reach: each of those is made a branch over a jump, and what follows
+// it moved up.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::slice::{copy_within};
+use std::wire::{put_u32_le};
+use machine::object::{Code, Kind, Mark, Reloc, Sym, moved};
+use machine::walk::{Held, NOTHING};
+use arm64::encode::{Hole, encode};
+use arm64::ins::{Asm};
+use arm64::wire::{ADD_LOW, CALL, OWN_HIGH, OWN_LOW, PAGE, SLOT_LOW, SLOT_PAGE};
+
+pub struct Writer {
+    pub code: Code,
+    held: Held,
+    // Of the function being written, what its words are still to hold, and where.
+    holes: Buf<(usize, Hole)>,
+    // The entries of its tables: where, the table's start, the mark.
+    rows: Buf<(usize, usize, Mark)>,
+    // The branches that are to be a word longer, and by how much what follows moves from each place
+    // on.
+    long: BitSet<usize>,
+    moves: Buf<(usize, i64)>,
+}
+
+fn to_i64(n: usize) -> i64 {
+    n.wrap::<i64>()
+}
+
+// Whether `d` bytes are a distance of `bits` bits in words.
+fn reaches(d: i64, bits: u32) -> Bool {
+    let most = 1i64 << (u64::from(bits +% 1) & 63);
+    0 -% most <= d < most
+}
+
+impl Writer {
+    // Over `code`, which holds no function yet.
+    pub fn new(code: Code) -> Writer with Alloc {
+        Writer {
+            code,
+            held: NOTHING,
+            holes: Buf::new(),
+            rows: Buf::new(),
+            long: BitSet::new(),
+            moves: Buf::new(),
+        }
+    }
+
+    // Starts the code of `s`, whose first `marks` marks its writer numbers.
+    pub fn begin(&mut self, s: Sym, marks: u32) with Alloc {
+        self.holes.clear();
+        self.rows.clear();
+        self.held = NOTHING;
+        self.code.begin(s, marks)
+    }
+
+    // Ends the code of the function last begun: its jumps are resolved, its addresses recorded.
+    pub fn end(&mut self) with Alloc, Panic {
+        self.lengthen();
+        self.move_up();
+        self.code.end();
+        for k in 0..self.holes.len() {
+            let (from, h) = self.holes[k];
+            let at = moved(&self.moves, from);
+            let (kind, to, addend) = match h {
+                Jump(m) => {
+                    let d = self.distance(at, m);
+                    self.or(at, 0x03FF_FFFF & d);
+                    continue
+                },
+                Branch(m) => {
+                    if self.long.contains(from) {
+                        // The jump is the word after it.
+                        let d = self.distance(at + 4, m);
+                        self.or(at + 4, 0x03FF_FFFF & d)
+                    } else {
+                        let d = self.distance(at, m);
+                        self.or(at, (d & 0x7FFFF) << 5)
+                    };
+                    continue
+                },
+                Near(m) => {
+                    let d = to_i64(moved(&self.moves, self.code.bound(m))) - to_i64(at);
+                    if !reaches(d, 19) { Panic.panic("a table near its jump") };
+                    let d = d.wrap::<u32>();
+                    self.or(at, (d & 3) << 29 | (d >> 2 & 0x7FFFF) << 5);
+                    continue
+                },
+                Called(s) => (CALL, s, 0),
+                Page(s, n) => (PAGE, s, i64::from(n)),
+                Low(s, n, _) => (ADD_LOW, s, i64::from(n)),
+                SlotPage(s) => (SLOT_PAGE, s, 0),
+                SlotLow(s) => (SLOT_LOW, s, 0),
+                OwnHigh(s) => (OWN_HIGH, s, 0),
+                OwnLow(s) => (OWN_LOW, s, 0),
+            };
+            self.code.relocs.push(Reloc { section: Text, at, kind: Kind::Coded(kind), to, addend })
+        }
+        for k in 0..self.rows.len() {
+            let (at, start, m) = self.rows[k];
+            let to = to_i64(moved(&self.moves, self.code.bound(m)));
+            let d = to - to_i64(moved(&self.moves, start));
+            let at = moved(&self.moves, at);
+            store_le(&mut self.code.text[..], at, d.wrap::<u32>())
+        }
+    }
+
+    // How many words `m` is from `at`.
+    fn distance(&self, at: usize, m: Mark) -> u32 with Panic {
+        let d = to_i64(moved(&self.moves, self.code.bound(m))) - to_i64(at);
+        (d >> 2).wrap::<u32>()
+    }
+
+    fn or(&mut self, at: usize, bits: u32) with Panic {
+        let was = load_le::<u32>(&self.code.text[..], at);
+        store_le(&mut self.code.text[..], at, was | bits)
+    }
+
+    // Finds the branches that do not reach. Each that is made longer puts others further off, so it
+    // looks until there are no more.
+    fn lengthen(&mut self) with Alloc, Panic {
+        self.long.clear();
+        self.moves.clear();
+        // Almost none is so long that any might not.
+        if self.code.text.len() - self.code.start() < 1 << 19 { return };
+        loop {
+            let more = false;
+            for &(at, h) in &self.holes {
+                let Branch(m) = h else { continue };
+                if self.long.contains(at) { continue };
+                let to = to_i64(moved(&self.moves, self.code.bound(m)));
+                if !reaches(to - to_i64(moved(&self.moves, at)), 19) {
+                    self.long.insert(at);
+                    more = true
+                }
+            };
+            if !more { return };
+            self.moves.clear();
+            let by = 0i64;
+            for &(at, _) in &self.holes {
+                if self.long.contains(at) {
+                    by += 4;
+                    self.moves.push((at + 4, by))
+                }
+            }
+        }
+    }
+
+    // Moves what follows each of those up, and puts a jump in each room made.
+    fn move_up(&mut self) with Alloc, Panic {
+        let (count, end) = (self.moves.len(), self.code.text.len());
+        if count == 0 { return };
+        let text = &mut self.code.text;
+        text.resize(end + 4 * count, 0);
+        // The last first, so that none is written over before it is read.
+        let last = end;
+        for k in (0..count).iter().rev() {
+            let (from, _) = self.moves[k];
+            let to = moved(&self.moves, from);
+            copy_within(&mut text[..], from, last, to);
+            // The branch before it, by the other condition, to the word after the jump. That of a
+            // register that is zero is told from the one of a register that is not by another bit.
+            let at = to - 8;
+            let was = load_le::<u32>(&text[..], from - 4);
+            let not: u32 = if was >> 24 == 0x54 { 1 } else { 1 << 24 };
+            store_le(&mut text[..], at, was ^ not | 2 << 5);
+            store_le(&mut text[..], at + 4, 0x1400_0000u32);
+            last = from - 4
+        };
+        self.code.moved(&self.moves)
+    }
+}
+
+// Appends to the function begun.
+pub handler Assemble(mut to: &mut Writer) for Asm with Alloc, Panic {
+    fn ins(i) {
+        let (word, hole) = encode(i);
+        let at = self.to.code.text.len();
+        put_u32_le(&mut self.to.code.text, word);
+        if let Some(h) = hole { self.to.holes.push((at, h)) }
+    }
+    fn held() {
+        self.to.held
+    }
+    fn hold(h) {
+        self.to.held = h
+    }
+    fn mark() {
+        self.to.code.mark()
+    }
+    fn bind(m) {
+        let at = self.to.code.text.len();
+        self.to.code.bind(m, at)
+    }
+    fn from(place) {
+        self.to.code.from(place)
+    }
+    fn here() {
+        self.to.code.here()
+    }
+    fn table(at, to) {
+        let start = self.to.code.text.len();
+        for &m in to, k in 0usize.. { self.to.rows.push((start + 4 * k, start, m)) };
+        self.to.code.text.resize(start + 4 * to.len(), 0);
+        self.to.code.bind(at, start)
+    }
+    fn outside(prefix, name) {
+        self.to.code.outside(prefix, name)
+    }
+}

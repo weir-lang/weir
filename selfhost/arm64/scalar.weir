@@ -1,0 +1,313 @@
+// The operations on integers from registers to a register, `X16` and `X17` lost and no other. What
+// makes one the operands' extensions needs its own registers for them: `X9` and `X10`, which the
+// operands may be in and the result may be made in.
+//
+// An operand says nothing above its own bits, nor does a result.
+use native::mir::{Bin, Test, Trap, Un};
+use arm64::hold::{bits, imm, ones, wide};
+use arm64::ins::{Alu, Asm, Cond, Gpr, Ins, Lanes2, Shift, Vec, Width};
+
+// The instruction of an operation whose result's low bits depend on its operands' low bits alone.
+pub fn plain(o: Bin) -> Option<Alu> {
+    match o {
+        Bin::Add | FitAddS | FitAddU => Some(Alu::Add),
+        Bin::Sub | FitSubS | FitSubU => Some(Alu::Sub),
+        Bin::And => Some(Alu::And),
+        Bin::Or => Some(Orr),
+        Bin::Xor => Some(Eor),
+        _ => None,
+    }
+}
+
+// `a` with nothing but its sign or zeros as far as 4 bytes, in `to` where it is of fewer.
+fn full(w: Width, signed: Bool, to: Gpr, a: Gpr) -> Gpr with Asm {
+    if w is W | X { return a };
+    ins(Extend(signed, w, W, to, a));
+    to
+}
+
+pub fn binary(o: Bin, w: Width, to: Gpr, a: Gpr, b: Gpr) with Asm {
+    let v = wide(w);
+    if let Some(p) = plain(o) { return ins(Ins::Alu(p, v, to, a, b)) };
+    match o {
+        Bin::Mul | FitMulS | FitMulU => ins(Ins::MulAdd(v, to, a, b, Zr)),
+        Bin::DivS | Bin::DivU | RemS | RemU => {
+            let signed = o is Bin::DivS | RemS;
+            let (a, b) = (full(w, signed, X9, a), full(w, signed, X10, b));
+            if o is Bin::DivS | Bin::DivU { return ins(Ins::Div(signed, v, to, a, b)) };
+            ins(Ins::Div(signed, v, X17, a, b));
+            ins(Ins::MulSub(v, to, X17, b, a))
+        },
+        Bin::Shl => ins(Ins::Shift(Lsl, v, to, a, b)),
+        ShrS => ins(Ins::Shift(Asr, v, to, full(w, true, X9, a), b)),
+        ShrU => ins(Ins::Shift(Lsr, v, to, full(w, false, X9, a), b)),
+        RotateLeft | RotateRight => {
+            let a = repeated(w, a);
+            let by = if o is RotateLeft {
+                ins(Ins::Alu(Alu::Sub, W, X17, Zr, b));
+                X17
+            } else {
+                b
+            };
+            ins(Ins::Shift(Ror, v, to, a, by))
+        },
+        MulHighS | MulHighU => {
+            let signed = o is MulHighS;
+            match w {
+                X => ins(Ins::MulHigh(signed, to, a, b)),
+                W => {
+                    ins(MulLong(signed, to, a, b));
+                    ins(ShiftImm(Lsr, X, to, to, 32))
+                },
+                _ => {
+                    let (a, b) = (full(w, signed, X9, a), full(w, signed, X10, b));
+                    ins(Ins::MulAdd(W, to, a, b, Zr));
+                    ins(ShiftImm(Lsr, W, to, to, bits(w).wrap::<u8>()))
+                },
+            }
+        },
+        SatAddU | SatSubU | SatAddS | SatSubS => saturating(o, w, to, a, b),
+        CarrylessMul => {
+            // The first operand moved up a bit a turn, added without carries where the second has
+            // that bit.
+            let turn = mark();
+            ins(Ins::Alu(Orr, X, X16, Zr, a));
+            ins(Ins::Alu(Orr, X, X17, Zr, b));
+            imm(to, 0);
+            bind(turn);
+            // All ones where the bit is set.
+            ins(Extract(true, X, X10, X17, 0, 1));
+            ins(Ins::Alu(Alu::And, X, X10, X16, X10));
+            ins(Ins::Alu(Eor, X, to, to, X10));
+            ins(ShiftImm(Lsl, X, X16, X16, 1));
+            ins(ShiftImm(Lsr, X, X17, X17, 1));
+            ins(JumpZero(false, X, X17, turn))
+        },
+        _ => ins(Ins::Trap),
+    }
+}
+
+// `a` again and again over 4 bytes, by way of `X9`, so that to turn those round turns it.
+fn repeated(w: Width, a: Gpr) -> Gpr with Asm {
+    if w is W | X { return a };
+    ins(Extend(false, w, W, X9, a));
+    if w == B { ins(AluShift(Orr, W, X9, X9, X9, Lsl, 8)) };
+    ins(AluShift(Orr, W, X9, X9, X9, Lsl, 16));
+    X9
+}
+
+fn saturating(o: Bin, w: Width, to: Gpr, a: Gpr, b: Gpr) with Asm {
+    let (add, signed) = (o is SatAddU | SatAddS, o is SatAddS | SatSubS);
+    if w is W | X {
+        ins(Ins::Alu(if add { Adds } else { Subs }, w, X17, a, b));
+        if !signed {
+            // Past the top all ones, past the bottom none.
+            return ins(
+                if add {
+                    Choose(Inverted, Below, w, to, X17, Zr)
+                } else {
+                    Choose(AsIs, AboveEq, w, to, X17, Zr)
+                },
+            )
+        };
+        // Past the end the first operand is nearest to: all ones but the sign, flipped where it is
+        // negative.
+        ins(ShiftImm(Asr, w, X16, a, (bits(w) -% 1).wrap::<u8>()));
+        ins(BitsImm(Eor, w, X16, X16, ones(bits(w) -% 1)));
+        return ins(Choose(AsIs, NoOverflow, w, to, X17, X16))
+    };
+    let (a, b) = (full(w, signed, X9, a), full(w, signed, X10, b));
+    ins(Ins::Alu(if add { Alu::Add } else { Alu::Sub }, W, X17, a, b));
+    clamp(w, signed, W, X17);
+    if to != X17 { ins(Ins::Alu(Orr, W, to, Zr, X17)) }
+}
+
+// The nearest number of `w`, `signed` or not, to the signed one of `v` in `g`, by way of `X16`.
+pub fn clamp(w: Width, signed: Bool, v: Width, g: Gpr) with Asm {
+    let top = ones(if signed { bits(w) -% 1 } else { bits(w) });
+    imm(X16, top);
+    ins(Ins::Alu(Subs, v, Zr, g, X16));
+    ins(Choose(AsIs, LessEq, v, g, g, X16));
+    // The least is the same with every bit changed, or 0.
+    if signed {
+        ins(Ins::Alu(Orn, v, X16, Zr, X16));
+        ins(Ins::Alu(Subs, v, Zr, g, X16));
+        ins(Choose(AsIs, GreaterEq, v, g, g, X16))
+    } else {
+        ins(Ins::Alu(Subs, v, Zr, g, Zr));
+        ins(Choose(AsIs, GreaterEq, v, g, g, Zr))
+    }
+}
+
+// The vector register that bits are counted in.
+const COUNT: Vec = Vec(7);
+
+pub fn unary(o: Un, w: Width, to: Gpr, a: Gpr) with Asm {
+    let v = wide(w);
+    match o {
+        Un::Not => ins(Ins::Alu(Orn, v, to, Zr, a)),
+        SwapBytes => match w {
+            B => ins(Ins::Alu(Orr, W, to, Zr, a)),
+            H => ins(Ins::One(Swap16, W, to, a)),
+            _ => ins(Ins::One(One::Swap, w, to, a)),
+        },
+        LeadingZeros => {
+            ins(Ins::One(CountZeros, v, to, full(w, false, X9, a)));
+            if w is B | H { ins(AddImm(Alu::Sub, W, to, to, 32 -% bits(w))) }
+        },
+        TrailingZeros => {
+            // A bit past a narrow one's own ends the search.
+            let a = if w is B | H {
+                ins(BitsImm(Orr, W, X9, a, 1 << (u64::from(bits(w)) & 31)));
+                X9
+            } else {
+                a
+            };
+            ins(Ins::One(ReverseBits, v, to, a));
+            ins(Ins::One(CountZeros, v, to, to))
+        },
+        CountOnes => {
+            ins(FromBits(v, COUNT, full(w, false, X9, a)));
+            ins(Ins::Lanes2(VCount, false, B, COUNT, COUNT));
+            ins(Ins::Across(Sum, false, B, COUNT, COUNT));
+            ins(ToBits(W, to, COUNT))
+        },
+        _ => ins(Ins::Trap),
+    }
+}
+
+// Where the first of two compared is to the second as `o` says, `o` one of integers.
+pub fn truth(o: Test) -> Cond {
+    match o {
+        Test::Ne => NotEqual,
+        LtS => Cond::Less,
+        LeS => LessEq,
+        LtU => Below,
+        LeU => BelowEq,
+        _ => Cond::Equal,
+    }
+}
+
+// Compares `a` with the constant `n` of `w`, both of nothing but their own bits as far as 4 bytes.
+pub fn compare_with(w: Width, a: Gpr, n: u64) with Asm {
+    let v = wide(w);
+    // As a signed number: what is below 0 is compared by its sum with what makes it 0.
+    let n = if v == W { (n << 32).wrap::<i64>() >> 32 } else { n.wrap::<i64>() };
+    let fits = |k: i64| 0 <= k < 4096 || 0 <= k < 0x100_0000 && k & 0xFFF == 0;
+    if fits(n) {
+        ins(AddImm(Subs, v, Zr, a, n.wrap::<u32>()))
+    } else if fits(0 -% n) {
+        ins(AddImm(Adds, v, Zr, a, (0 -% n).wrap::<u32>()))
+    } else {
+        imm(X17, if v == W { n.wrap::<u64>() & 0xFFFF_FFFF } else { n.wrap::<u64>() });
+        ins(Ins::Alu(Subs, v, Zr, a, X17))
+    }
+}
+
+// The result that wraps, in `to`; where the flags say it did not fit. `to` is neither operand but
+// where the operation is a sum or a difference of 4 bytes or 8.
+pub fn trap(o: Trap, w: Width, to: Gpr, a: Gpr, b: Gpr) -> Cond with Asm {
+    let signed = o is AddS | SubS | MulS;
+    if w is W | X && !(o is MulS | MulU) {
+        let add = o is AddS | AddU;
+        ins(Ins::Alu(if add { Adds } else { Subs }, w, to, a, b));
+        return flag(o)
+    };
+    match w {
+        X => {
+            ins(Ins::MulHigh(signed, X17, a, b));
+            ins(Ins::MulAdd(X, to, a, b, Zr));
+            if signed {
+                ins(AluShift(Subs, X, Zr, X17, to, Asr, 63))
+            } else {
+                ins(Ins::Alu(Subs, X, Zr, X17, Zr))
+            }
+        },
+        W => {
+            ins(MulLong(signed, to, a, b));
+            again(w, signed, X, to)
+        },
+        _ => {
+            let (a, b) = (full(w, signed, X9, a), full(w, signed, X10, b));
+            ins(match o {
+                AddS | AddU => Ins::Alu(Alu::Add, W, to, a, b),
+                SubS | SubU => Ins::Alu(Alu::Sub, W, to, a, b),
+                _ => Ins::MulAdd(W, to, a, b, Zr),
+            });
+            again(w, signed, W, to)
+        },
+    };
+    NotEqual
+}
+
+// Compares `g`, of `v`, with what its low `w` say alone.
+fn again(w: Width, signed: Bool, v: Width, g: Gpr) with Asm {
+    ins(Extend(signed, w, v, X17, g));
+    ins(Ins::Alu(Subs, v, Zr, g, X17))
+}
+
+// Where the flags of a sum or a difference say that it did not fit.
+pub fn flag(o: Trap) -> Cond {
+    match o {
+        AddU => AboveEq,
+        SubU => Below,
+        _ => Overflow,
+    }
+}
+
+// `to = a * n`, with no product where one instruction does it.
+pub fn times(w: Width, to: Gpr, a: Gpr, n: u64) with Asm {
+    let v = wide(w);
+    let power = |n: u64| if n.count_ones() == 1 {
+        Some(n.trailing_zeros().wrap::<u8>())
+    } else {
+        None
+    };
+    if n == 0 { return imm(to, 0) };
+    if n == 1 { return ins(Ins::Alu(Orr, v, to, Zr, a)) };
+    if let Some(k) = power(n) { return ins(ShiftImm(Lsl, v, to, a, k)) };
+    if let Some(k) = power(n -% 1) { return ins(AluShift(Alu::Add, v, to, a, a, Lsl, k)) };
+    imm(X17, n);
+    ins(Ins::MulAdd(v, to, a, X17, Zr))
+}
+
+// `a` divided by the constant `n` of `w`, a power of 2 above 1: its quotient in `to`, or, where
+// `rest`, its remainder; `false` where it is none.
+pub fn divided(w: Width, signed: Bool, rest: Bool, to: Gpr, a: Gpr, n: u64) -> Bool with Asm {
+    let sort = bits(w);
+    if n < 2 || n.count_ones() != 1 || signed && n >> (u64::from(sort -% 1) & 63) == 1 {
+        return false
+    };
+    let v = wide(w);
+    let k = n.trailing_zeros().wrap::<u8>();
+    if !signed {
+        ins(
+            if rest {
+                BitsImm(Alu::And, v, to, a, n -% 1)
+            } else {
+                Extract(false, v, to, a, k, sort.wrap::<u8>() -% k)
+            },
+        );
+        return true
+    };
+    // Toward zero: one less than the divisor is added below zero.
+    let a = full(w, true, X9, a);
+    let last = bits(v).wrap::<u8>() -% 1;
+    ins(ShiftImm(Asr, v, X17, a, last));
+    ins(AluShift(Alu::Add, v, X17, a, X17, Lsr, last +% 1 -% k));
+    if rest {
+        ins(BitsImm(Alu::And, v, X17, X17, !(n -% 1) & ones(bits(v))));
+        ins(Ins::Alu(Alu::Sub, v, to, a, X17))
+    } else {
+        ins(ShiftImm(Asr, v, to, X17, k))
+    };
+    true
+}
+
+// `a` where it is to `b` as `stays` says, else `b`, in `a`.
+pub fn lesser(stays: Cond, w: Width, a: Gpr, b: Gpr) with Asm {
+    let signed = stays is LessEq | GreaterEq;
+    let (x, y) = (full(w, signed, a, a), full(w, signed, b, b));
+    ins(Ins::Alu(Subs, wide(w), Zr, x, y));
+    ins(Choose(AsIs, stays, wide(w), a, x, y))
+}

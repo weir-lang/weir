@@ -1,0 +1,38 @@
+// What the scan (`machine::place`) asks of selection for A64: which instructions call, and that a
+// vector of 16 bytes is worked on in registers by all others. No operand is read from memory but by a load.
+use native::mir::{Bin, Inst, Rep, Val};
+use machine::regs::{Selects};
+
+// How many bytes a copy or a fill written in place moves; past them it is a call of C's.
+pub const IN_PLACE: u64 = 128;
+
+pub handler Scan for Selects {
+    fn calls(i) {
+        match i {
+            Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Inst::Foreign(_, _, _) => true,
+            CallAt(_, _, _, _) => true,
+            Inst::Bin(_, o, _, _, _) => o is Bin::FRem,
+            // Two that may overlap are not copied piece by piece.
+            Copy(_, _, Val::Bits(n)) | Fill(_, _, Val::Bits(n)) => IN_PLACE < n,
+            Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => true,
+            _ => false,
+        }
+    }
+    // A callee reads its vectors by their addresses, and answers one so.
+    fn in_registers(i) {
+        !(i is Inst::Call(_, _, _, _)
+            | Inst::Runtime(_, _, _)
+            | Inst::Foreign(_, _, _)
+            | CallAt(_, _, _, _))
+    }
+    fn fills(r) {
+        match r {
+            Rep::Lanes(n, bits) | Rep::Reals(n, bits) => n *% bits == 128,
+            Rep::Truths(n, _) => n == 16,
+            _ => false,
+        }
+    }
+    fn folds(_i) {
+        ([None, None], I1)
+    }
+}

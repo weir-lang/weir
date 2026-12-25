@@ -1,0 +1,57 @@
+// How a call passes what it passes, and which registers hold a value: by AAPCS64, but that a
+// function of the program answers its unwind word besides. Where the runtime may call it
+// (`Fun::cited`) that is in `X0`, as C answers, and any value past it; else the value is in `X0` and
+// the word in `X9`, which holds no value between two instructions.
+//
+// `X9` to `X12`, `X16`, `X17` and the first eight vector registers are selection's own: the operands
+// of an instruction in `X9` and `X10`, a third in `X11`, an address in `X12`. `X16` and `X17` hold
+// what an access or a move needs on the way, so no two lines of selection may count on them. `X18` is
+// the platform's.
+//
+// An argument below 4 bytes is extended to 4 where C is called and says nothing above its own
+// bits where the program is.
+use native::mir::{Fun, Rep};
+use machine::regs::{Home, List, Registers, Spot};
+use arm64::ins::{Gpr, Vec};
+
+fn n(g: Gpr) -> u8 {
+    g.number()
+}
+
+// The registers a function gives back as it found them. `X29` holds no value where it is the
+// frame's.
+pub const KEPT: [Gpr; 11] = [X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, X29];
+
+pub const REGISTERS: Registers = Registers {
+    lost: List::new(&[8, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0]),
+    kept: List::new(&[19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]),
+    frame: n(X29),
+    floats: (16, 32),
+    args: List::new(&[0, 1, 2, 3, 4, 5, 6, 7]),
+    own_args: List::new(&[0, 1, 2, 3, 4, 5, 6, 7]),
+    float_args: 8,
+    answers: [n(X1), n(X2)],
+    own_answers: [n(X0), n(X1)],
+    // A signal's handler may write right below the stack's pointer.
+    below: 0,
+    pushed: 0,
+};
+
+// Where the unwind word of `f` is.
+pub fn word(f: Fun) -> Gpr {
+    if f.cited { X0 } else { X9 }
+}
+
+// `h` and `s` by the names their registers have here.
+pub fn home(h: Home<u8, u8>) -> Home<Gpr, Vec> {
+    h.named(|g| Gpr::numbered(g), |x| Vec(x))
+}
+
+pub fn spot(s: Spot<u8, u8>) -> Spot<Gpr, Vec> {
+    s.named(|g| Gpr::numbered(g), |x| Vec(x))
+}
+
+// Where `f` answers a value of `r` that is no vector.
+pub fn answer(f: Fun, r: Rep) -> Spot<Gpr, Vec> {
+    spot(REGISTERS.answer(f, r))
+}

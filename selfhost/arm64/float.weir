@@ -1,0 +1,72 @@
+// The operations on scalar floats, from registers to a register. `V7` is lost.
+use native::mir::{Bin, Test, Un};
+use arm64::hold::{bits, ones};
+use arm64::ins::{Alu, Asm, Cond, Float1, Float2, Gpr, Ins, Pick, Real, Vec, Width};
+use arm64::scalar::{clamp};
+
+const SPARE: Vec = Vec(7);
+
+// The one instruction `o` is, if it is.
+fn plain(o: Bin) -> Option<Float2> {
+    match o {
+        FAdd => Some(FAddF),
+        FSub => Some(FSubF),
+        FMul => Some(FMulF),
+        FDiv => Some(FDivF),
+        _ => None,
+    }
+}
+
+// `to = a o b`. `FRem` calls, and is of the first two registers.
+pub fn binary(o: Bin, r: Real, to: Vec, a: Vec, b: Vec) with Asm {
+    match plain(o) {
+        Some(p) => ins(Ins::Float2(p, r, to, a, b)),
+        None if o is FRem => {
+            ins(Ins::Call(outside("", if r == Single { "fmodf" } else { "fmod" })))
+        },
+        None => {
+            let p = if o is FMin { FMinNum } else { FMaxNum };
+            // A NaN that signals would win, so each is made quiet by itself first.
+            ins(Ins::Float2(p, r, SPARE, a, a));
+            ins(Ins::Float2(p, r, to, b, b));
+            ins(Ins::Float2(p, r, to, SPARE, to))
+        },
+    }
+}
+
+pub fn unary(o: Un, r: Real, to: Vec, a: Vec) with Asm {
+    let p = match o {
+        FNeg => Negated1,
+        FAbs => Absolute,
+        FSqrt => Root,
+        FFloor => Down,
+        FCeil => Up,
+        Un::FTrunc => Toward0,
+        FRound => Away,
+        _ => return ins(Ins::Trap),
+    };
+    ins(Ins::Float1(p, r, to, a))
+}
+
+// Compares two; where they are as `o` says, which no comparison with a NaN is but `FNe`.
+pub fn compare(o: Test, r: Real, a: Vec, b: Vec) -> Cond with Asm {
+    ins(FCmp(r, a, b));
+    match o {
+        FEq => Cond::Equal,
+        FNe => NotEqual,
+        FLt => Negative,
+        _ => BelowEq,
+    }
+}
+
+// The integer of `w` nearest to the float in `a` toward zero, in `to`: the least and the greatest
+// past the ends, 0 for a NaN.
+pub fn to_int(r: Real, w: Width, signed: Bool, to: Gpr, a: Vec) with Asm {
+    if w is W | X { return ins(ToInt(signed, r, w, to, a)) };
+    ins(ToInt(signed, r, W, to, a));
+    if signed { return clamp(w, true, W, to) };
+    // None is below 0, and the greatest of 4 bytes is not to be taken for one that is.
+    ins(MovZeros(W, X16, ones(bits(w)).wrap::<u16>(), 0));
+    ins(Ins::Alu(Subs, W, Zr, to, X16));
+    ins(Choose(AsIs, BelowEq, W, to, to, X16))
+}

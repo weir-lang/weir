@@ -1,0 +1,1128 @@
+// The A64 instructions this backend uses, as values, and the effect selection writes them by.
+//
+// An instruction is one the CPU has. Where an encoding holds only some constants or distances, its
+// line says which, and the helpers beside it (`bitmask`, `reach`) say whether one is. Its text, in
+// the syntax `llvm-mc` reads, is what the encoder's table is generated from, and a listing.
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use std::string::{Display, Fmt, put_str};
+use machine::object::{Mark, Sym};
+use machine::walk::{Held};
+
+// In the order of their numbers; `Sp` and `Zr` share the last: which one it means is the
+// instruction's to say.
+pub enum Gpr: forget copy {
+    X0,
+    X1,
+    X2,
+    X3,
+    X4,
+    X5,
+    X6,
+    X7,
+    X8,
+    X9,
+    X10,
+    X11,
+    X12,
+    X13,
+    X14,
+    X15,
+    X16,
+    X17,
+    X18,
+    X19,
+    X20,
+    X21,
+    X22,
+    X23,
+    X24,
+    X25,
+    X26,
+    X27,
+    X28,
+    X29,
+    X30,
+    Sp,
+    Zr,
+}
+
+impl Eq for Gpr = DeriveEq;
+impl Ordinal for Gpr = DeriveOrdinal;
+
+const GPRS: [Gpr; 31] = [
+    X0,
+    X1,
+    X2,
+    X3,
+    X4,
+    X5,
+    X6,
+    X7,
+    X8,
+    X9,
+    X10,
+    X11,
+    X12,
+    X13,
+    X14,
+    X15,
+    X16,
+    X17,
+    X18,
+    X19,
+    X20,
+    X21,
+    X22,
+    X23,
+    X24,
+    X25,
+    X26,
+    X27,
+    X28,
+    X29,
+    X30,
+];
+
+impl Gpr {
+    pub fn number(self) -> u8 {
+        let n = self.ordinal();
+        if n < 31 { n.wrap::<u8>() } else { 31 }
+    }
+
+    // The one of that number, `Sp` past the others.
+    pub fn numbered(n: u8) -> Gpr {
+        if n < 31 { GPRS[usize::from(n)] } else { Sp }
+    }
+}
+
+// One of the 32 of 128 bits, by its number.
+pub struct Vec(pub u8): forget copy;
+
+impl Eq for Vec = DeriveEq;
+
+// How much of a register an instruction works on: 1, 2, 4 or 8 bytes. A write of 4 or fewer clears
+// the rest of the register.
+pub enum Width: forget copy {
+    B,
+    H,
+    W,
+    X,
+}
+
+impl Eq for Width = DeriveEq;
+impl Ordinal for Width = DeriveOrdinal;
+
+impl Width {
+    pub fn bytes(self) -> u32 {
+        match self {
+            B => 1,
+            H => 2,
+            W => 4,
+            X => 8,
+        }
+    }
+
+    // Its place among the four, the logarithm of its bytes.
+    pub fn rank(self) -> u32 {
+        match self {
+            B => 0,
+            H => 1,
+            W => 2,
+            X => 3,
+        }
+    }
+}
+
+// A scalar float: `f32` or `f64`.
+pub enum Real: forget copy {
+    Single,
+    Double,
+}
+
+impl Eq for Real = DeriveEq;
+
+impl Real {
+    pub fn bytes(self) -> u32 {
+        match self {
+            Single => 4,
+            Double => 8,
+        }
+    }
+}
+
+pub enum Addr: forget copy {
+    // `disp` as `reach` allows.
+    At { base: Gpr, disp: i32 },
+    // `index` times the bytes accessed, or as it is.
+    Index { base: Gpr, index: Gpr, scaled: Bool },
+    // Past the page's start in `base`, the symbol's place there.
+    Low { base: Gpr, sym: Sym, more: i32 },
+}
+
+impl Addr {
+    // Whether it is found by what `g` holds.
+    pub fn reads(self, g: Gpr) -> Bool {
+        match self {
+            At { base, .. } => base == g,
+            Addr::Index { base, index, .. } => base == g || index == g,
+            Low { base, .. } => base == g,
+        }
+    }
+}
+
+// Whether an access of `bytes` can be `disp` past its base: a multiple of its size up to 4,095 of
+// them, or anything of nine signed bits.
+pub fn reach(disp: i32, bytes: u32) -> Bool {
+    let n = bytes.wrap::<i32>();
+    -256 <= disp < 256 || 0 <= disp && 0 < n && disp % n == 0 && disp / n < 4096
+}
+
+pub enum Alu: forget copy {
+    And,
+    Bic,
+    Orr,
+    Orn,
+    Eor,
+    Eon,
+    Ands,
+    Bics,
+    Add,
+    Adds,
+    Sub,
+    Subs,
+}
+
+impl Eq for Alu = DeriveEq;
+impl Ordinal for Alu = DeriveOrdinal;
+
+// In the order of their numbers.
+pub enum Shift: forget copy {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+impl Ordinal for Shift = DeriveOrdinal;
+
+// In the order of their numbers.
+pub enum Cond: forget copy {
+    Equal,
+    NotEqual,
+    // Of what is unsigned, or, for a sum or a difference, whether a bit was carried out.
+    AboveEq,
+    Below,
+    Negative,
+    Positive,
+    Overflow,
+    NoOverflow,
+    Above,
+    BelowEq,
+    GreaterEq,
+    Less,
+    Greater,
+    LessEq,
+}
+
+impl Eq for Cond = DeriveEq;
+impl Ordinal for Cond = DeriveOrdinal;
+
+impl Cond {
+    pub fn not(self) -> Cond {
+        match self {
+            Cond::Equal => NotEqual,
+            NotEqual => Cond::Equal,
+            AboveEq => Below,
+            Below => AboveEq,
+            Negative => Positive,
+            Positive => Negative,
+            Overflow => NoOverflow,
+            NoOverflow => Overflow,
+            Above => BelowEq,
+            BelowEq => Above,
+            GreaterEq => Cond::Less,
+            Cond::Less => GreaterEq,
+            Cond::Greater => LessEq,
+            LessEq => Cond::Greater,
+        }
+    }
+}
+
+// What a choice makes of its second operand where the condition does not hold.
+pub enum Pick: forget copy {
+    AsIs,
+    PlusOne,
+    Inverted,
+    Negated,
+}
+
+impl Ordinal for Pick = DeriveOrdinal;
+
+pub enum One: forget copy {
+    ReverseBits,
+    // The bytes of each 2, and of all of it.
+    Swap16,
+    Swap,
+    CountZeros,
+}
+
+// In the order of their numbers.
+pub enum Float2: forget copy {
+    FMulF,
+    FDivF,
+    FAddF,
+    FSubF,
+    FMaxF,
+    FMinF,
+    // A number wins over a NaN that is quiet.
+    FMaxNum,
+    FMinNum,
+}
+
+impl Ordinal for Float2 = DeriveOrdinal;
+
+pub enum Float1: forget copy {
+    Copied,
+    Absolute,
+    Negated1,
+    Root,
+    // To a whole number: up, down, toward zero, and half away from it.
+    Up,
+    Down,
+    Toward0,
+    Away,
+}
+
+// On each lane of one or two vectors.
+pub enum Lanes3: forget copy {
+    VAdd,
+    VSub,
+    VMul,
+    VEq,
+    VGtS,
+    VGeS,
+    VGtU,
+    VGeU,
+    VMaxS,
+    VMinS,
+    VMaxU,
+    VMinU,
+    VSatAddS,
+    VSatAddU,
+    VSatSubS,
+    VSatSubU,
+    // By a lane's low byte, to the right where that is below 0.
+    VShiftS,
+    VShiftU,
+    // Neighbours added, the first operand's before the second's.
+    VPairs,
+    // Of all the bits, whatever the lanes.
+    VAnd,
+    VBic,
+    VOrr,
+    VOrn,
+    VEor,
+    // The second's bits where the result's own are set, the third's elsewhere.
+    VSelect,
+    VFAdd,
+    VFSub,
+    VFMul,
+    VFDiv,
+    VFMaxNum,
+    VFMinNum,
+    VFEq,
+    VFGe,
+    VFGt,
+    // Added to the result.
+    VFMulAdd,
+}
+
+pub enum Lanes2: forget copy {
+    // The bytes of each 8, of each 4 and of each 2 in reverse, by lanes of a size.
+    VRev64,
+    VRev32,
+    VRev16,
+    VNot,
+    VCount,
+    VBits,
+    VLeading,
+    VNeg,
+    VLess0,
+    // To lanes half as wide: their low bits, or the nearest they hold of a signed or an unsigned one.
+    VNarrow,
+    VNarrowS,
+    VNarrowU,
+    // Neighbours added, unsigned, in lanes twice as wide as the size.
+    VPairsLong,
+    VFAbs,
+    VFNeg,
+    VFRoot,
+    VFUp,
+    VFDown,
+    VFToward0,
+    VFAway,
+    // From and to integers as wide.
+    VToS,
+    VToU,
+    VFromS,
+    VFromU,
+    // Between `f32` lanes in the low half and `f64` ones, whose size is meant.
+    VFLong,
+    VFShort,
+}
+
+// Of all lanes, one.
+pub enum Across: forget copy {
+    Sum,
+    MaxS1,
+    MinS1,
+    MaxU1,
+    MinU1,
+}
+
+pub enum LanesShift: forget copy {
+    VShl,
+    VShrS,
+    VShrU,
+    // From lanes of the size to those twice as wide, of the low half.
+    VLongS,
+    VLongU,
+}
+
+// Two vectors' lanes in turn: those of their low halves, of their high ones; the even and the odd
+// ones of both.
+pub enum Weave: forget copy {
+    Zip1,
+    Zip2,
+    Even,
+    Odd,
+}
+
+pub enum Ins: forget copy {
+    // `to = a op b`, the last shifted by a constant; `Zr` where a register is the last.
+    Alu(Alu, Width, Gpr, Gpr, Gpr),
+    AluShift(Alu, Width, Gpr, Gpr, Gpr, Shift, u8),
+    // `to = a + (b << k)`, `k` up to 4, where `a` may be `Sp`.
+    AddTo(Gpr, Gpr, Gpr, u8),
+    // `Add`, `Sub` and those that set flags, by 12 bits, or 12 above 12 zeros; `Sp` may be the first
+    // two.
+    AddImm(Alu, Width, Gpr, Gpr, u32),
+    // `And`, `Orr`, `Eor` or `Ands` by a constant `bitmask` has.
+    BitsImm(Alu, Width, Gpr, Gpr, u64),
+    // Between registers, `Sp` one of them.
+    MovSp(Gpr, Gpr),
+    // 16 bits at a multiple of 16, the rest zeros, ones, or kept.
+    MovZeros(Width, Gpr, u16, u8),
+    MovOnes(Width, Gpr, u16, u8),
+    MovKeep(Width, Gpr, u16, u8),
+    // `to = c + a * b`, and `c - a * b`.
+    MulAdd(Width, Gpr, Gpr, Gpr, Gpr),
+    MulSub(Width, Gpr, Gpr, Gpr, Gpr),
+    // Of 4 bytes each, signed or not, to 8; and the high 8 of a product of 8.
+    MulLong(Bool, Gpr, Gpr, Gpr),
+    MulHigh(Bool, Gpr, Gpr, Gpr),
+    // Whether signed. By 0 it is 0.
+    Div(Bool, Width, Gpr, Gpr, Gpr),
+    // By a register, modulo the width.
+    Shift(Shift, Width, Gpr, Gpr, Gpr),
+    // `Lsl` and so on by a constant below the width.
+    ShiftImm(Shift, Width, Gpr, Gpr, u8),
+    // From the low 1, 2 or 4 bytes to the second width, with their sign or zeros above.
+    Extend(Bool, Width, Width, Gpr, Gpr),
+    // `count` bits from bit `from` on, with the sign of the last or zeros above.
+    Extract(Bool, Width, Gpr, Gpr, u8, u8),
+    One(One, Width, Gpr, Gpr),
+    // `to = a` where the condition holds, else what is made of `b`.
+    Choose(Pick, Cond, Width, Gpr, Gpr, Gpr),
+    // The page of a symbol, and its place there; the same of the word that holds its address.
+    Page(Gpr, Sym, i32),
+    AddLow(Gpr, Gpr, Sym, i32),
+    SlotPage(Gpr, Sym),
+    SlotLoad(Gpr, Gpr, Sym),
+    LeaMark(Gpr, Mark),
+    // The thread's register, and the two halves of how far a symbol is past it.
+    ThreadBase(Gpr),
+    SetThreadBase(Gpr),
+    OwnHigh(Gpr, Gpr, Sym),
+    OwnLow(Gpr, Gpr, Sym),
+    // Memory to a register, zeros above, or the sign as far as the second width; and back.
+    Load(Width, Gpr, Addr),
+    LoadSign(Width, Width, Gpr, Addr),
+    Store(Width, Addr, Gpr),
+    // Two words, a multiple of 8 from -512 to 504 past the base.
+    LoadTwo(Gpr, Gpr, Gpr, i32),
+    StoreTwo(Gpr, Gpr, Gpr, i32),
+    // The same from the top of the stack, which moves by 16; the second may be `Zr`.
+    Push(Gpr, Gpr),
+    Pop(Gpr, Gpr),
+    // Of 1, 2, 4, 8 or 16 bytes; fewer than 16 clear the rest of the register.
+    LoadVec(u32, Vec, Addr),
+    StoreVec(u32, Addr, Vec),
+    // In one order with every other: what comes after waits for the first, and it for what is before
+    // the second.
+    LoadAcquire(Width, Gpr, Gpr),
+    StoreRelease(Width, Gpr, Gpr),
+    // The same, of a cell watched from the first to the second, which says in a register whether it
+    // did not write.
+    LoadWatch(Width, Gpr, Gpr),
+    StoreWatch(Width, Gpr, Gpr, Gpr),
+    // Whether for loads alone before it.
+    Barrier(Bool),
+    // Whether to be written.
+    Prefetch(Bool, Addr),
+    Jump(Mark),
+    JumpIf(Cond, Mark),
+    // Where a register is 0, or is not.
+    JumpZero(Bool, Width, Gpr, Mark),
+    JumpTo(Gpr),
+    Call(Sym),
+    CallTo(Gpr),
+    Ret,
+    Trap,
+    // The kernel's call `X8`.
+    Syscall,
+    // A turn of a loop that waits for another thread.
+    Pause,
+    Float2(Float2, Real, Vec, Vec, Vec),
+    Float1(Float1, Real, Vec, Vec),
+    // From this float to the other.
+    Resize(Real, Vec, Vec),
+    // `to = a * b + c`, rounded once.
+    FusedAdd(Real, Vec, Vec, Vec, Vec),
+    // Of a NaN, neither `Less` nor `Equal`: `Overflow` and `AboveEq`.
+    FCmp(Real, Vec, Vec),
+    FChoose(Cond, Real, Vec, Vec, Vec),
+    // The same bits, 4 or 8 bytes.
+    FromBits(Width, Vec, Gpr),
+    ToBits(Width, Gpr, Vec),
+    // Whether signed: from an integer of 4 or 8 bytes, and to one, toward zero, the nearest it holds,
+    // and 0 for a NaN.
+    FromInt(Bool, Real, Width, Vec, Gpr),
+    ToInt(Bool, Real, Width, Gpr, Vec),
+    // The `Bool` whether of 16 bytes, not 8; a lane's size by its width.
+    Lanes3(Lanes3, Bool, Width, Vec, Vec, Vec),
+    Lanes2(Lanes2, Bool, Width, Vec, Vec),
+    Across(Across, Bool, Width, Vec, Vec),
+    LanesShift(LanesShift, Bool, Width, Vec, Vec, u8),
+    // Products of 16 bits' low half and high half to 32, signed or not.
+    MulLanes(Bool, Bool, Width, Vec, Vec, Vec),
+    Weave(Weave, Bool, Width, Vec, Vec, Vec),
+    // The bytes of `a` then `b` from the `k`th on.
+    Slide(Vec, Vec, Vec, u8),
+    // The bytes of the second picked by those of the third, 0 past 15.
+    Look(Bool, Vec, Vec, Vec),
+    // Each lane of the result, one lane set, one lane read.
+    Splat(Bool, Width, Vec, Gpr),
+    SplatLane(Bool, Width, Vec, Vec, u8),
+    // From lane `.4` of the other.
+    MoveLane(Width, Vec, u8, Vec, u8),
+    PutLane(Width, Vec, u8, Gpr),
+    GetLane(Width, Gpr, Vec, u8),
+    // Every bit clear, every bit set.
+    Zeros(Vec),
+    Ones(Vec),
+}
+
+// Writes the function being compiled.
+pub effect Asm {
+    fn ins(i: Ins);
+    // What the code written so far leaves in the registers a call does not keep.
+    fn held() -> Held;
+    fn hold(h: Held);
+    // A place yet to be bound, and its binding to the next instruction.
+    fn mark() -> Mark;
+    fn bind(m: Mark);
+    // What is written next is from the source's place of this number.
+    fn from(place: u32);
+    // What is written next is the code of the function's next instruction, for one told of where its
+    // locals are.
+    fn here();
+    // The distance of each mark from the table's start, 4 bytes each, which `at` is bound to.
+    fn table(at: Mark, to: &[Mark]);
+    // The symbol of a function another file may define: what its name begins with, the runtime's
+    // alike and nothing C's, and the rest.
+    fn outside(prefix: Str, name: Str) -> Sym;
+}
+
+// ── Constants ──
+
+// How a logical instruction of `w` has the constant `n`, if it does: a run of ones, turned round, in
+// each of the equal parts of the register, neither none of it nor all.
+pub fn bitmask(n: u64, w: Width) -> Option<u32> {
+    let n = if w == X { n } else { n & 0xFFFF_FFFF | n << 32 };
+    if n == 0 || n == u64::MAX { return None };
+    // The size of the least part that all of it is copies of.
+    let size: u32 = 64;
+    while 2 < size {
+        let half = size / 2;
+        let mask = low(half);
+        if n & mask != n >> (half & 63) & mask { break };
+        size = half
+    };
+    let part = n & low(size);
+    // How far the run's first bit is from bit 0, up.
+    let count = part.count_ones().wrap::<u32>();
+    let start = if part & 1 == 0 {
+        part.trailing_zeros().wrap::<u32>()
+    } else {
+        // It goes round, or starts at 0.
+        let zeros = !part & low(size);
+        if zeros == 0 { return None };
+        let end = zeros.trailing_zeros().wrap::<u32>();
+        if end == count { 0 } else { size -% (count -% end) }
+    };
+    // The run, back at bit 0.
+    let run = low(count);
+    let back = if start == 0 {
+        part
+    } else {
+        (part >> (start & 63) | part << ((size -% start) & 63)) & low(size)
+    };
+    if back != run { return None };
+    let right = size -% start & (size -% 1);
+    // The size is said by the ones above the run's length less one.
+    let length = (0 -% size *% 2) & 0x3F | count -% 1;
+    let whole: u32 = if size == 64 { 1 } else { 0 };
+    Some(whole << 12 | right << 6 | length)
+}
+
+// The number whose low `n` bits are ones and no other.
+fn low(n: u32) -> u64 {
+    if n < 64 { (1 << n) -% 1 } else { u64::MAX }
+}
+
+// ── The text ──
+
+// A register at a width, `sp` where the number is the last and that is meant.
+struct Part(Width, Gpr): copy;
+
+impl Display for Part {
+    fn fmt(&self) with Fmt {
+        let wide = self.0 == X;
+        match self.1 {
+            Sp => put_str(if wide { "sp" } else { "wsp" }),
+            Zr => put_str(if wide { "xzr" } else { "wzr" }),
+            g => f"{if wide { "x" } else { "w" }}{g.number()}".fmt(),
+        }
+    }
+}
+
+impl Display for Gpr {
+    fn fmt(&self) with Fmt {
+        Part(X, *self).fmt()
+    }
+}
+
+// The low bytes of a vector register, as many.
+struct Bytes(u32, Vec): copy;
+
+impl Display for Bytes {
+    fn fmt(&self) with Fmt {
+        let name = match self.0 {
+            1 => "b",
+            2 => "h",
+            4 => "s",
+            8 => "d",
+            _ => "q",
+        };
+        f"{name}{self.1.0}".fmt()
+    }
+}
+
+fn scalar(r: Real, v: Vec) -> Bytes {
+    Bytes(r.bytes(), v)
+}
+
+// A vector by its lanes.
+struct Row(Bool, Width, Vec): copy;
+
+impl Display for Row {
+    fn fmt(&self) with Fmt {
+        let Row(all, w, v) = *self;
+        let name = match (all, w) {
+            (false, B) => "8b",
+            (true, B) => "16b",
+            (false, H) => "4h",
+            (true, H) => "8h",
+            (false, W) => "2s",
+            (true, W) => "4s",
+            (false, X) => "1d",
+            (true, X) => "2d",
+        };
+        f"v{v.0}.{name}".fmt()
+    }
+}
+
+struct Lane(Width, Vec, u8): copy;
+
+impl Display for Lane {
+    fn fmt(&self) with Fmt {
+        let Lane(w, v, k) = *self;
+        let name = match w {
+            B => "b",
+            H => "h",
+            W => "s",
+            X => "d",
+        };
+        f"v{v.0}.{name}[{k}]".fmt()
+    }
+}
+
+struct Named(Sym, i32): copy;
+
+impl Display for Named {
+    fn fmt(&self) with Fmt {
+        f".L{self.0}".fmt();
+        if self.1 != 0 { f"{self.1:+}".fmt() }
+    }
+}
+
+// Memory that `.0` bytes of are accessed.
+struct Sized(u32, Addr): copy;
+
+impl Display for Sized {
+    fn fmt(&self) with Fmt {
+        match self.1 {
+            At { base, disp } => if disp == 0 {
+                f"[{base}]".fmt()
+            } else {
+                f"[{base}, #{disp}]".fmt()
+            },
+            Addr::Index { base, index, scaled } => {
+                let k = self.0.trailing_zeros();
+                if scaled && k != 0 {
+                    f"[{base}, {index}, lsl #{k}]".fmt()
+                } else {
+                    f"[{base}, {index}]".fmt()
+                }
+            },
+            Low { base, sym, more } => f"[{base}, :lo12:{Named(sym, more)}]".fmt(),
+        }
+    }
+}
+
+// Whether an access is one of the forms whose distance is any of nine bits.
+pub fn is_unscaled(bytes: u32, a: Addr) -> Bool {
+    let At { disp, .. } = a else { return false };
+    let n = bytes.wrap::<i32>();
+    !(0 <= disp && 0 < n && disp % n == 0 && disp / n < 4096)
+}
+
+fn letter(w: Width) -> Str {
+    match w {
+        B => "b",
+        H => "h",
+        _ => "",
+    }
+}
+
+impl Display for Alu {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            Alu::And => "and",
+            Bic => "bic",
+            Orr => "orr",
+            Orn => "orn",
+            Eor => "eor",
+            Eon => "eon",
+            Ands => "ands",
+            Bics => "bics",
+            Alu::Add => "add",
+            Adds => "adds",
+            Alu::Sub => "sub",
+            Subs => "subs",
+        })
+    }
+}
+
+impl Display for Shift {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            Lsl => "lsl",
+            Lsr => "lsr",
+            Asr => "asr",
+            Ror => "ror",
+        })
+    }
+}
+
+impl Display for Cond {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            Cond::Equal => "eq",
+            NotEqual => "ne",
+            AboveEq => "hs",
+            Below => "lo",
+            Negative => "mi",
+            Positive => "pl",
+            Overflow => "vs",
+            NoOverflow => "vc",
+            Above => "hi",
+            BelowEq => "ls",
+            GreaterEq => "ge",
+            Cond::Less => "lt",
+            Cond::Greater => "gt",
+            LessEq => "le",
+        })
+    }
+}
+
+impl Display for Lanes3 {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            VAdd => "add",
+            VSub => "sub",
+            VMul => "mul",
+            VEq => "cmeq",
+            VGtS => "cmgt",
+            VGeS => "cmge",
+            VGtU => "cmhi",
+            VGeU => "cmhs",
+            VMaxS => "smax",
+            VMinS => "smin",
+            VMaxU => "umax",
+            VMinU => "umin",
+            VSatAddS => "sqadd",
+            VSatAddU => "uqadd",
+            VSatSubS => "sqsub",
+            VSatSubU => "uqsub",
+            VShiftS => "sshl",
+            VShiftU => "ushl",
+            VPairs => "addp",
+            VAnd => "and",
+            VBic => "bic",
+            VOrr => "orr",
+            VOrn => "orn",
+            VEor => "eor",
+            VSelect => "bsl",
+            VFAdd => "fadd",
+            VFSub => "fsub",
+            VFMul => "fmul",
+            VFDiv => "fdiv",
+            VFMaxNum => "fmaxnm",
+            VFMinNum => "fminnm",
+            VFEq => "fcmeq",
+            VFGe => "fcmge",
+            VFGt => "fcmgt",
+            VFMulAdd => "fmla",
+        })
+    }
+}
+
+impl Display for Lanes2 {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            VRev64 => "rev64",
+            VRev32 => "rev32",
+            VRev16 => "rev16",
+            VNot => "not",
+            VCount => "cnt",
+            VBits => "rbit",
+            VLeading => "clz",
+            VNeg => "neg",
+            VLess0 => "cmlt",
+            VNarrow => "xtn",
+            VNarrowS => "sqxtn",
+            VNarrowU => "uqxtn",
+            VPairsLong => "uaddlp",
+            VFAbs => "fabs",
+            VFNeg => "fneg",
+            VFRoot => "fsqrt",
+            VFUp => "frintp",
+            VFDown => "frintm",
+            VFToward0 => "frintz",
+            VFAway => "frinta",
+            VToS => "fcvtzs",
+            VToU => "fcvtzu",
+            VFromS => "scvtf",
+            VFromU => "ucvtf",
+            VFLong => "fcvtl",
+            VFShort => "fcvtn",
+        })
+    }
+}
+
+fn twice(w: Width) -> Width {
+    match w {
+        B => H,
+        H => W,
+        _ => X,
+    }
+}
+
+// The register an address is past, and by how much, as its access has them.
+fn access(name: Str, bytes: u32, a: Addr) with Fmt {
+    if is_unscaled(bytes, a) {
+        put_str(match name {
+            "ldr" => "ldur",
+            "ldrb" => "ldurb",
+            "ldrh" => "ldurh",
+            "ldrsb" => "ldursb",
+            "ldrsh" => "ldursh",
+            "ldrsw" => "ldursw",
+            "strb" => "sturb",
+            "strh" => "sturh",
+            _ => "stur",
+        })
+    } else {
+        put_str(name)
+    }
+}
+
+impl Display for Ins {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Ins::Alu(o, w, to, a, b) => f"{o} {Part(w, to)}, {Part(w, a)}, {Part(w, b)}".fmt(),
+            AluShift(o, w, to, a, b, s, k) => {
+                f"{o} {Part(w, to)}, {Part(w, a)}, {Part(w, b)}, {s} #{k}".fmt()
+            },
+            Ins::AddTo(to, a, b, 0) => f"add {to}, {a}, {b}, uxtx".fmt(),
+            Ins::AddTo(to, a, b, k) => f"add {to}, {a}, {b}, uxtx #{k}".fmt(),
+            AddImm(o, w, to, a, k) => f"{o} {Part(w, to)}, {Part(w, a)}, #{k}".fmt(),
+            BitsImm(o, w, to, a, n) => f"{o} {Part(w, to)}, {Part(w, a)}, #{n:#x}".fmt(),
+            MovSp(to, from) => f"mov {to}, {from}".fmt(),
+            MovZeros(w, to, n, by) => f"movz {Part(w, to)}, #{n}, lsl #{by}".fmt(),
+            MovOnes(w, to, n, by) => f"movn {Part(w, to)}, #{n}, lsl #{by}".fmt(),
+            MovKeep(w, to, n, by) => f"movk {Part(w, to)}, #{n}, lsl #{by}".fmt(),
+            Ins::MulAdd(w, to, a, b, c) => {
+                f"madd {Part(w, to)}, {Part(w, a)}, {Part(w, b)}, {Part(w, c)}".fmt()
+            },
+            Ins::MulSub(w, to, a, b, c) => {
+                f"msub {Part(w, to)}, {Part(w, a)}, {Part(w, b)}, {Part(w, c)}".fmt()
+            },
+            MulLong(signed, to, a, b) => {
+                f"{sign(signed)}mull {to}, {Part(W, a)}, {Part(W, b)}".fmt()
+            },
+            Ins::MulHigh(signed, to, a, b) => f"{sign(signed)}mulh {to}, {a}, {b}".fmt(),
+            Ins::Div(signed, w, to, a, b) => {
+                f"{sign(signed)}div {Part(w, to)}, {Part(w, a)}, {Part(w, b)}".fmt()
+            },
+            Ins::Shift(s, w, to, a, b) => f"{s} {Part(w, to)}, {Part(w, a)}, {Part(w, b)}".fmt(),
+            ShiftImm(s, w, to, a, k) => f"{s} {Part(w, to)}, {Part(w, a)}, #{k}".fmt(),
+            Extend(true, B, w, to, a) => f"sxtb {Part(w, to)}, {Part(W, a)}".fmt(),
+            Extend(true, H, w, to, a) => f"sxth {Part(w, to)}, {Part(W, a)}".fmt(),
+            Extend(true, _, _, to, a) => f"sxtw {to}, {Part(W, a)}".fmt(),
+            Extend(false, B, _, to, a) => f"uxtb {Part(W, to)}, {Part(W, a)}".fmt(),
+            Extend(false, H, _, to, a) => f"uxth {Part(W, to)}, {Part(W, a)}".fmt(),
+            Extend(false, _, _, to, a) => f"mov {Part(W, to)}, {Part(W, a)}".fmt(),
+            Extract(signed, w, to, a, from, count) => {
+                f"{sign(signed)}bfx {Part(w, to)}, {Part(w, a)}, #{from}, #{count}".fmt()
+            },
+            Ins::One(o, w, to, a) => {
+                put_str(match o {
+                    ReverseBits => "rbit",
+                    Swap16 => "rev16",
+                    One::Swap => "rev",
+                    CountZeros => "clz",
+                });
+                f" {Part(w, to)}, {Part(w, a)}".fmt()
+            },
+            Choose(p, c, w, to, a, b) => {
+                put_str(match p {
+                    AsIs => "csel",
+                    PlusOne => "csinc",
+                    Inverted => "csinv",
+                    Negated => "csneg",
+                });
+                f" {Part(w, to)}, {Part(w, a)}, {Part(w, b)}, {c}".fmt()
+            },
+            Page(to, s, n) => f"adrp {to}, {Named(s, n)}".fmt(),
+            AddLow(to, a, s, n) => f"add {to}, {a}, :lo12:{Named(s, n)}".fmt(),
+            SlotPage(to, s) => f"adrp {to}, :got:{Named(s, 0)}".fmt(),
+            SlotLoad(to, a, s) => f"ldr {to}, [{a}, :got_lo12:{Named(s, 0)}]".fmt(),
+            LeaMark(to, m) => f"adr {to}, .L{m}".fmt(),
+            ThreadBase(to) => f"mrs {to}, TPIDR_EL0".fmt(),
+            SetThreadBase(from) => f"msr TPIDR_EL0, {from}".fmt(),
+            OwnHigh(to, a, s) => f"add {to}, {a}, :tprel_hi12:{Named(s, 0)}".fmt(),
+            OwnLow(to, a, s) => f"add {to}, {a}, :tprel_lo12_nc:{Named(s, 0)}".fmt(),
+            Ins::Load(w, to, m) => {
+                access(
+                    match w {
+                        B => "ldrb",
+                        H => "ldrh",
+                        _ => "ldr",
+                    },
+                    w.bytes(),
+                    m,
+                );
+                f" {Part(w, to)}, {Sized(w.bytes(), m)}".fmt()
+            },
+            LoadSign(w, v, to, m) => {
+                access(
+                    match w {
+                        B => "ldrsb",
+                        H => "ldrsh",
+                        _ => "ldrsw",
+                    },
+                    w.bytes(),
+                    m,
+                );
+                f" {Part(v, to)}, {Sized(w.bytes(), m)}".fmt()
+            },
+            Ins::Store(w, m, from) => {
+                access(
+                    match w {
+                        B => "strb",
+                        H => "strh",
+                        _ => "str",
+                    },
+                    w.bytes(),
+                    m,
+                );
+                f" {Part(w, from)}, {Sized(w.bytes(), m)}".fmt()
+            },
+            LoadTwo(a, b, base, k) => f"ldp {a}, {b}, [{base}, #{k}]".fmt(),
+            StoreTwo(a, b, base, k) => f"stp {a}, {b}, [{base}, #{k}]".fmt(),
+            Push(a, b) => f"stp {a}, {b}, [sp, #-16]!".fmt(),
+            Pop(a, b) => f"ldp {a}, {b}, [sp], #16".fmt(),
+            LoadVec(n, to, m) => {
+                access("ldr", n, m);
+                f" {Bytes(n, to)}, {Sized(n, m)}".fmt()
+            },
+            StoreVec(n, m, from) => {
+                access("str", n, m);
+                f" {Bytes(n, from)}, {Sized(n, m)}".fmt()
+            },
+            LoadAcquire(w, to, at) => f"ldar{letter(w)} {Part(w, to)}, [{at}]".fmt(),
+            StoreRelease(w, at, from) => f"stlr{letter(w)} {Part(w, from)}, [{at}]".fmt(),
+            LoadWatch(w, to, at) => f"ldaxr{letter(w)} {Part(w, to)}, [{at}]".fmt(),
+            StoreWatch(w, lost, at, from) => {
+                f"stlxr{letter(w)} {Part(W, lost)}, {Part(w, from)}, [{at}]".fmt()
+            },
+            Barrier(loads) => put_str(if loads { "dmb ishld" } else { "dmb ish" }),
+            Ins::Prefetch(written, m) => {
+                f"prfm {if written { "pstl1keep" } else { "pldl1keep" }}, {Sized(8, m)}".fmt()
+            },
+            Ins::Jump(m) => f"b .L{m}".fmt(),
+            JumpIf(c, m) => f"b.{c} .L{m}".fmt(),
+            JumpZero(zero, w, g, m) => {
+                f"{if zero { "cbz" } else { "cbnz" }} {Part(w, g)}, .L{m}".fmt()
+            },
+            JumpTo(g) => f"br {g}".fmt(),
+            Ins::Call(s) => f"bl {Named(s, 0)}".fmt(),
+            CallTo(g) => f"blr {g}".fmt(),
+            Ret => put_str("ret"),
+            Ins::Trap => put_str("brk #0x1"),
+            Syscall => put_str("svc #0"),
+            Pause => put_str("isb"),
+            Ins::Float2(o, r, to, a, b) => {
+                put_str(match o {
+                    FMulF => "fmul",
+                    FDivF => "fdiv",
+                    FAddF => "fadd",
+                    FSubF => "fsub",
+                    FMaxF => "fmax",
+                    FMinF => "fmin",
+                    FMaxNum => "fmaxnm",
+                    FMinNum => "fminnm",
+                });
+                f" {scalar(r, to)}, {scalar(r, a)}, {scalar(r, b)}".fmt()
+            },
+            Ins::Float1(o, r, to, a) => {
+                put_str(match o {
+                    Copied => "fmov",
+                    Absolute => "fabs",
+                    Negated1 => "fneg",
+                    Root => "fsqrt",
+                    Up => "frintp",
+                    Down => "frintm",
+                    Toward0 => "frintz",
+                    Away => "frinta",
+                });
+                f" {scalar(r, to)}, {scalar(r, a)}".fmt()
+            },
+            Resize(Single, to, a) => f"fcvt {Bytes(8, to)}, {Bytes(4, a)}".fmt(),
+            Resize(Double, to, a) => f"fcvt {Bytes(4, to)}, {Bytes(8, a)}".fmt(),
+            FusedAdd(r, to, a, b, c) => {
+                f"fmadd {scalar(r, to)}, {scalar(r, a)}, {scalar(r, b)}, {scalar(r, c)}".fmt()
+            },
+            FCmp(r, a, b) => f"fcmp {scalar(r, a)}, {scalar(r, b)}".fmt(),
+            FChoose(c, r, to, a, b) => {
+                f"fcsel {scalar(r, to)}, {scalar(r, a)}, {scalar(r, b)}, {c}".fmt()
+            },
+            FromBits(w, to, from) => f"fmov {Bytes(w.bytes(), to)}, {Part(w, from)}".fmt(),
+            ToBits(w, to, from) => f"fmov {Part(w, to)}, {Bytes(w.bytes(), from)}".fmt(),
+            FromInt(signed, r, w, to, from) => {
+                f"{sign(signed)}cvtf {scalar(r, to)}, {Part(w, from)}".fmt()
+            },
+            ToInt(signed, r, w, to, from) => {
+                f"fcvtz{sign(signed)} {Part(w, to)}, {scalar(r, from)}".fmt()
+            },
+            Ins::Lanes3(o, q, w, to, a, b) => {
+                let w = if o is VAnd | VBic | VOrr | VOrn | VEor | VSelect { B } else { w };
+                f"{o} {Row(q, w, to)}, {Row(q, w, a)}, {Row(q, w, b)}".fmt()
+            },
+            Ins::Lanes2(VLess0, q, w, to, a) => {
+                f"cmlt {Row(q, w, to)}, {Row(q, w, a)}, #0".fmt()
+            },
+            Ins::Lanes2(o, q, w, to, a) => {
+                let (from, to_w) = match o {
+                    VPairsLong => (Row(q, w, a), Row(q, twice(w), to)),
+                    VNarrow | VNarrowS | VNarrowU => (Row(true, twice(w), a), Row(false, w, to)),
+                    VFLong => (Row(false, W, a), Row(true, X, to)),
+                    VFShort => (Row(true, X, a), Row(false, W, to)),
+                    _ => (Row(q, w, a), Row(q, w, to)),
+                };
+                f"{o} {to_w}, {from}".fmt()
+            },
+            Ins::Across(o, q, w, to, a) => {
+                put_str(match o {
+                    Sum => "addv",
+                    MaxS1 => "smaxv",
+                    MinS1 => "sminv",
+                    MaxU1 => "umaxv",
+                    MinU1 => "uminv",
+                });
+                f" {Bytes(w.bytes(), to)}, {Row(q, w, a)}".fmt()
+            },
+            Ins::LanesShift(o, q, w, to, a, k) => match o {
+                VLongS => f"sshll {Row(true, twice(w), to)}, {Row(false, w, a)}, #{k}".fmt(),
+                VLongU => f"ushll {Row(true, twice(w), to)}, {Row(false, w, a)}, #{k}".fmt(),
+                _ => {
+                    put_str(match o {
+                        VShl => "shl",
+                        VShrS => "sshr",
+                        _ => "ushr",
+                    });
+                    f" {Row(q, w, to)}, {Row(q, w, a)}, #{k}".fmt()
+                },
+            },
+            MulLanes(signed, high, w, to, a, b) => {
+                let more = if high { "2" } else { "" };
+                f"{sign(signed)}mull{more} {Row(true, twice(w), to)}, {Row(high, w, a)}, {Row(high, w, b)}".fmt()
+            },
+            Ins::Weave(o, q, w, to, a, b) => {
+                put_str(match o {
+                    Zip1 => "zip1",
+                    Zip2 => "zip2",
+                    Even => "uzp1",
+                    Odd => "uzp2",
+                });
+                f" {Row(q, w, to)}, {Row(q, w, a)}, {Row(q, w, b)}".fmt()
+            },
+            Slide(to, a, b, k) => {
+                f"ext {Row(true, B, to)}, {Row(true, B, a)}, {Row(true, B, b)}, #{k}".fmt()
+            },
+            Look(q, to, a, by) => {
+                f"tbl {Row(q, B, to)}, {{{Row(true, B, a)}}}, {Row(q, B, by)}".fmt()
+            },
+            Ins::Splat(q, w, to, from) => {
+                f"dup {Row(q, w, to)}, {Part(if w == X { X } else { W }, from)}".fmt()
+            },
+            SplatLane(q, w, to, from, k) => f"dup {Row(q, w, to)}, {Lane(w, from, k)}".fmt(),
+            MoveLane(w, to, k, from, j) => f"ins {Lane(w, to, k)}, {Lane(w, from, j)}".fmt(),
+            PutLane(w, to, k, from) => {
+                f"ins {Lane(w, to, k)}, {Part(if w == X { X } else { W }, from)}".fmt()
+            },
+            GetLane(w, to, from, k) => {
+                f"umov {Part(if w == X { X } else { W }, to)}, {Lane(w, from, k)}".fmt()
+            },
+            Zeros(v) => f"movi {Row(true, X, v)}, #0".fmt(),
+            Ones(v) => f"movi {Row(true, B, v)}, #255".fmt(),
+        }
+    }
+}
+
+fn sign(signed: Bool) -> Str {
+    if signed { "s" } else { "u" }
+}
