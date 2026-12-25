@@ -1,19 +1,27 @@
 // `e?` and `a ?? b` (docs/surface.md §5, §9): each a `match` on an `Option` or a `Result` whose
 // failing arm leaves, by a `return`, a `throw`, or whatever `b` does.
 use std::buf::{Buf};
+use std::bytes::{trim_start};
+use std::string::{String, joined};
 use ast::{MatchMode};
 use elab::cap;
 use elab::control::{exit};
 use elab::core::{Arm, Call, Callee, Cap, Node, NodeId, Pat, Stmt, Written};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir::{Expr, ExprId};
-use elab::lower::{expr, scoped};
-use elab::matching::{around};
+use elab::lower;
+use elab::lower::{expr};
 use elab::name::{ERR, Fresh, NONE_VARIANT, Name, OK, OPTION, RESULT, SOME, THROW, THROW_OP};
 use elab::place;
 use elab::place::{Use};
 use elab::prog::{Item};
-use elab::types::{DataId, NEVER, Region, Ty, TyId, UNIT};
+use elab::show;
+use elab::show::{shown};
+use elab::testing::{around};
+use elab::types::{DataId, NEVER, Region, Ty, TyId, UNIT, WRONG};
+use diag::{Diagnostic, Edit, Fix, FixClass};
+use place::{Place};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 
@@ -38,24 +46,6 @@ fn argument(cx: &Cx, t: TyId, name: Name, i: usize) -> Option<TyId> with Panic {
     if d == given(cx, name) { Some(cx.types.tys(args)[i]) } else { None }
 }
 
-// The regions `t` names, solutions followed.
-fn regions(cx: &Cx, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
-    match cx.form_of(t) {
-        Ty::Named(_, home, args) => {
-            if let Some(r) = home { out.push(cx.infer.region(r)) };
-            for &a in cx.types.tys(args) { regions(cx, a, out) }
-        },
-        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
-            out.push(cx.infer.region(r));
-            regions(cx, u, out)
-        },
-        Ty::Mem(r) | Ty::Dyn(r, _, _, _) => out.push(cx.infer.region(r)),
-        Ty::Borrow(_, u, _) | Ty::Atomic(u) | Ty::Mutex(u) | Ty::Cont(u, _) => regions(cx, u, out),
-        Ty::Queue(u, _) | Ty::Slots(u, _) | Ty::Slice(u) | Ty::Array(_, u) => regions(cx, u, out),
-        _ => (),
-    }
-}
-
 // What `x` is lowered expecting where the whole is expected in a region, `want`, and the payload
 // of `x` names one its call leaves open: the call takes its region from there.
 pub fn placed(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> Option<TyId> with
@@ -65,7 +55,7 @@ pub fn placed(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> Option<TyId> with
 {
     let want = want?;
     let rs: Buf<Region> = Buf::new();
-    regions(cx, want, &mut rs);
+    cx.infer.regions(&cx.types, want, &mut rs);
     let elsewhere = false;
     for &r in &rs { if cx.infer.settled_region(r) != Region::Ambient { elsewhere = true } };
     if !elsewhere { return None };
@@ -77,7 +67,7 @@ pub fn placed(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> Option<TyId> with
             (OPTION, argument(cx, cx.ty(n), OPTION, 0))
         };
         let rs: Buf<Region> = Buf::new();
-        if let Some(p) = payload { regions(cx, p, &mut rs) };
+        if let Some(p) = payload { cx.infer.regions(&cx.types, p, &mut rs) };
         (name, rs.iter().any(|r| *r is Region::Var(_)))
     });
     if !open { return None };
@@ -137,6 +127,57 @@ fn payload(cx: &mut Cx, want: Option<TyId>) -> TyId with Alloc, Panic {
     cx.fresh_ty()
 }
 
+// What a `?` on an `Option` in code that answers another type, `ret`, says.
+fn not_optional(cx: &Cx, ret: TyId) -> String with Alloc, Panic {
+    let how = if argument(cx, ret, RESULT, 0).is_some() {
+        "which returns `Err(err)` on `None`"
+    } else {
+        "which throws `err` on `None` through the row's `Throw`"
+    };
+    // What a clause answers where its handler declares nothing.
+    let open = cx.here.closure.is_none() && cx.form_of(ret) is Ty::Var(_);
+    let ret = if open { String::from_str("R") } else { shown(cx, ret) };
+    String::from_fmt(
+        f"`?` on an `Option` returns `None` early, so it needs code returning an `Option`, and this returns `{ret}`: write `.ok_or(err)?`, {how}, or `match` on the `Option`",
+    )
+}
+
+// Where nothing has fixed the type of the closure being read, what each such `?` says.
+const OPEN_CLOSURE: Str = "`?` on an `Option` returns `None` from the closure, and nothing has fixed the closure's result type yet: write it, `|…| -> Option<…> { … }`";
+
+// At a closure's end: each `?` on an `Option` told of while the result was open, which the rest of
+// the body has fixed as another type, says that type, since writing `-> Option<…>` would not check.
+pub fn settle_tries(cx: &mut Cx) with Alloc, Panic {
+    let open: Buf<(Place, TyId)> = Buf::new();
+    for (at, ret) in replace(&mut cx.here.tries, Buf::new()).into_iter() {
+        if cx.form_of(ret) is Ty::Var(_) {
+            open.push((at, ret));
+            continue
+        };
+        if argument(cx, ret, OPTION, 0).is_some() { continue };
+        let said = OPEN_CLOSURE.as_bytes();
+        let told = cx.faults.iter().position(|d| d.at == at && d.text.as_bytes() == said);
+        if let Some(i) = told { cx.faults[i].text = not_optional(cx, ret) }
+    };
+    cx.here.tries = open
+}
+
+// `return None`, from a `?` on an `Option`.
+fn leave_empty(cx: &mut Cx) -> NodeId with Alloc, Panic, Refuse {
+    let ret = cx.here.ret;
+    if argument(cx, ret, OPTION, 0).is_some() {
+        let none = cx.hir.made(Expr::Name(NONE_VARIANT));
+        let v = exit(cx, Some(none), ret);
+        return cx.mk(Node::Return(v, true), NEVER)
+    };
+    if cx.form_of(ret) is Ty::Var(_) && cx.here.answer != Some(ret) {
+        cx.here.tries.push((cx.hir.site, ret));
+        return cx.wrong(Rule::Type, &OPEN_CLOSURE)
+    };
+    let text = not_optional(cx, ret);
+    cx.wrong(Rule::Type, &text)
+}
+
 // `a ?? b`: `b` runs where `a` is `None`, as that arm's body.
 pub fn coalesce(cx: &mut Cx, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with
     Alloc,
@@ -153,14 +194,102 @@ pub fn coalesce(cx: &mut Cx, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId
         p
     } else {
         let o = of(cx, OPTION, &[w]);
-        cx.unify(o, cx.ty(on));
-        w
+        if cx.unify(o, cx.ty(on)) { w } else { not_option(cx, a, cx.ty(on)) }
     };
-    let other = scoped(cx, b, Some(ty));
-    cx.unify(ty, cx.ty(other));
+    let other = lower::arm(cx, b, ty);
+    if !cx.unify(ty, cx.ty(other)) {
+        if let Some(p) = argument(cx, cx.ty(other), OPTION, 0) {
+            if cx.unify(ty, p) { return first_of(cx, a, b, ty) }
+        }
+    };
     let n = split(cx, on, OPTION, SOME, NONE_VARIANT, None, other, ty);
     cx.expect(want, n);
     if cx.here.stmts.len() == from { n } else { around(cx, from, n) }
+}
+
+// Tells that `a`, of type `t`, is no `Option` for `??`.
+fn not_option(cx: &mut Cx, a: ExprId, t: TyId) -> TyId with Alloc, Panic {
+    let at = cx.hir.place(a);
+    if cx.form_of(t) is Ty::Var(_) {
+        cx.fault(
+            Rule::Type,
+            at,
+            f"`??` takes an `Option` on its left, and this is no `Option`: `match` on the value instead",
+        );
+        return WRONG
+    };
+    let how = if argument(cx, t, RESULT, 0).is_some() {
+        "on a `Result`, write `r.ok() ?? d`, or `r.unwrap_or(d)`"
+    } else if cx.form_of(t) is Ty::Bool
+        && cx.hir.get(a) is Expr::Binary(_, _, _)
+        && !is_grouped(cx, at)
+    {
+        "`??` binds looser than a comparison and `&&`, so parenthesise the default, `a == (b ?? d)`"
+    } else {
+        "`match` on the value instead"
+    };
+    let t = shown(cx, t);
+    cx.fault(Rule::Type, at, f"`??` takes an `Option` on its left, and this is `{t}`: {how}");
+    WRONG
+}
+
+// Whether what is written at `at` stands in parentheses.
+fn is_grouped(cx: &Cx, at: Place) -> Bool with Panic {
+    let text = &cx.hir.sources.at(at.file).text;
+    trim_start(&text[usize::from(at.hi)..]).starts_with(b")")
+}
+
+// Tells of `a ?? b`, both `Option`s of a `t`: `a.or(b)` is meant.
+fn first_of(cx: &mut Cx, a: ExprId, b: ExprId, t: TyId) -> NodeId with Alloc, Panic {
+    let whole = cx.hir.site;
+    let (l, r) = (cx.hir.place(a), cx.hir.place(b));
+    let t = shown(cx, t);
+    let d = Diagnostic::error(
+        Rule::Type.name(),
+        r,
+        f"`a ?? d` is `a`'s payload or `d`, so `d` has type `{t}`, and this is an `Option<{t}>`: the first of two `Option`s that holds a value is `a.or(b)`, both evaluated, or `a.or_else(|| b)`",
+    );
+    let text = &cx.hir.sources.at(whole.file).text;
+    let between = &text[usize::from(l.hi)..usize::from(r.lo)];
+    let Some(k) = between.find(b"??") else {
+        cx.report(d);
+        return cx.nothing()
+    };
+    // The operator with the space around it.
+    let before = between[..k].trim_end().len();
+    let after = between.len() - between[k + 2..].trim_start().len();
+    let from = |i: usize| l.hi + u32::try_from(i).expect("a file fits 32 bits");
+    let op = Place { lo: from(before), hi: from(after), ..whole };
+    let edits: Buf<Edit> = Buf::new();
+    // `(a) ?? b` has its parentheses.
+    let grouped = between[..k].contains(b')');
+    let bare = !grouped && !stands_alone(cx, a);
+    if bare {
+        edits.push(Edit { at: Place { hi: l.lo, ..l }, text: String::from_str("(") });
+        if op.lo != l.hi {
+            edits.push(Edit { at: Place { lo: l.hi, ..l }, text: String::from_str(")") })
+        }
+    };
+    let or = if bare && op.lo == l.hi { ").or(" } else { ".or(" };
+    edits.push(Edit { at: op, text: String::from_str(or) });
+    edits.push(Edit { at: Place { lo: whole.hi, ..whole }, text: String::from_str(")") });
+    d.fixes.push(Fix {
+        class: FixClass::Applicable,
+        title: String::from_str("take the first that holds a value"),
+        edits,
+    });
+    cx.report(d);
+    cx.nothing()
+}
+
+// Whether `.m()` after `e` as it is written calls `m` on all of it.
+pub fn stands_alone(cx: &Cx, e: ExprId) -> Bool with Panic {
+    match cx.hir.get(e) {
+        Expr::Name(_) | Expr::Path(_) | Expr::Call(_) | Expr::Method(_) | Expr::Field(_, _) => true,
+        Expr::Index(_, _) | Expr::Str(_) | Expr::ByteStr(_) | Expr::Interp(_) => true,
+        Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(_, _) => true,
+        _ => false,
+    }
 }
 
 // How an error of one type becomes one of another: the enum and its `from` variant.
@@ -215,13 +344,25 @@ pub fn try_(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Alloc, Pa
     let hint = placed(cx, x, want);
     let on = operand(cx, x, hint);
     let n = if let Some(p) = argument(cx, cx.ty(on), OPTION, 0) {
-        let none = cx.hir.expr(Expr::Name(NONE_VARIANT), cx.hir.at(x));
-        let v = exit(cx, Some(none), cx.here.ret);
-        let leave = cx.mk(Node::Return(v, true), NEVER);
+        let leave = leave_empty(cx);
         split(cx, on, OPTION, SOME, NONE_VARIANT, None, leave, p)
     } else {
+        // Neither an `Option` nor a `Result`, nor a type inference may still make one.
+        let other = match cx.form_of(cx.ty(on)) {
+            Ty::Var(_) | Ty::Wrong | Ty::Never => false,
+            Ty::Named(d, _, _) => cx.prog.data(d).core != RESULT,
+            _ => true,
+        };
+        if other {
+            let t = shown(cx, cx.ty(on));
+            return cx.wrong_at(
+                Rule::Type,
+                cx.hir.place(x),
+                f"`?` takes an `Option` or a `Result`, and this is `{t}`",
+            )
+        };
         let ok = payload(cx, want);
-        let error = cx.fresh_ty();
+        let error = cx.asked_ty();
         let r = of(cx, RESULT, &[ok, error]);
         cx.unify(r, cx.ty(on));
         let e = cx.names.of(b"__e");
@@ -232,12 +373,36 @@ pub fn try_(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Alloc, Pa
     if cx.here.stmts.len() == from { n } else { around(cx, from, n) }
 }
 
+// Tells that a `?` could wrap its error in more than one enum thrown here, `by`, the nearest first.
+fn ambiguous(cx: &mut Cx, error: TyId, by: &Buf<Conversion>) -> NodeId with Alloc, Panic {
+    let each: Buf<String> = Buf::new();
+    for c in by {
+        let v = show::item(cx, Item::Variant(c.data, c.variant));
+        each.push(String::from_fmt(f"`{v}`"))
+    };
+    let error = shown(cx, error);
+    let nearest = by[0];
+    let first = show::item(cx, Item::Variant(nearest.data, nearest.variant));
+    cx.wrong(
+        Rule::Cap,
+        f"`?` could wrap this `{error}` error by {joined(&each[..], " or ")}, a `Throw` of each enum being in scope; pick one with `.map_err(|e| {first}(e))?`",
+    )
+}
+
 // Leaves with the error `e`: as the `Err` of a function that answers a `Result`, else through a
 // `Throw`; converted where the error's type is another.
-fn leave(cx: &mut Cx, e: Name, error: TyId) -> NodeId with Alloc, Panic, Refuse {
+fn leave(cx: &mut Cx, e: Name, error: TyId) -> NodeId with Alloc, Panic {
     let ret = cx.here.ret;
     if let Some(d) = argument(cx, ret, RESULT, 1) {
-        let c = if matches(cx, error, d) { None } else { conversion(cx, error, d) };
+        let same = matches(cx, error, d);
+        let c = if same { None } else { conversion(cx, error, d) };
+        if !same && c.is_none() {
+            let (e, d, ret) = (shown(cx, error), shown(cx, d), shown(cx, ret));
+            return cx.wrong(
+                Rule::Type,
+                f"`?` returns this `{e}` error as the `Err` of `{ret}`, and `{d}` is not `{e}` and has no conversion variant `from V({e})`: add one to `{d}`, or convert with `.map_err(|e| …)?`",
+            )
+        };
         let v = cx.mk(Node::Var(e), error);
         if let Some(c) = c { v = wrapped(cx, c.of, c.data, c.variant, v) };
         let v = in_result(cx, ret, ERR, v);
@@ -250,14 +415,29 @@ fn leave(cx: &mut Cx, e: Name, error: TyId) -> NodeId with Alloc, Panic, Refuse 
         b
     } else {
         // The one enum thrown here that the error converts to.
-        let found: Option<Conversion> = None;
-        for i in 0..cx.here.caps.len() {
+        let found: Buf<Conversion> = Buf::new();
+        for i in (0..cx.here.caps.len()).iter().rev() {
             let b = cx.here.caps[i];
             if !cx.prog.includes(b.effect, throw) { continue };
             let to = cx.types.tys(b.args)[0];
-            if let Some(c) = conversion(cx, error, to) { found = Some(c) }
+            if found.iter().any(|c| c.of == to) { continue };
+            if let Some(c) = conversion(cx, error, to) { found.push(c) }
         };
-        let Some(c) = found else { cx.later("a `?` that no `Throw` takes") };
+        if 1 < found.len() { return ambiguous(cx, error, &found) };
+        let Some(&c) = found.first() else {
+            let lacks = cx.here.lacks.len();
+            cap::need(cx, throw, args, Region::Ambient);
+            // A closure of a type nothing has fixed may be meant to return it.
+            let open = cx.here.closure.is_some() && cx.form_of(ret) is Ty::Var(_);
+            if open && lacks < cx.here.lacks.len() {
+                let e = shown(cx, error);
+                let how = String::from_fmt(
+                    f"`?` returns its `Err` from a closure whose result type is a `Result`, and nothing has fixed this closure's yet: write it, `|…| -> Result<…, {e}> {{ … }}`",
+                );
+                cap::advise(cx, how)
+            };
+            return cx.nothing()
+        };
         v = wrapped(cx, c.of, c.data, c.variant, v);
         let args = cx.types.list(&[c.of]);
         cap::need(cx, throw, args, Region::Ambient)

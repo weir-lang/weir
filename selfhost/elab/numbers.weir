@@ -1,0 +1,880 @@
+// What one thread's context knows by a number, told to the context it was copied from (elab::bodies).
+//
+// Two ways, as check::numbers has them. `Carry` has the other's tables of types and lists hold what the
+// one's do, each table's rows in the order the one met them, so that they get the numbers the other
+// would have given them; `Way` remembers which. `Renumber` then changes the numbers in rows where they
+// lie, from what `Way` remembers and from where the rows go in the other's tables (`Shifts`): it writes
+// nothing else, so any number of threads work on their rows at once.
+use std::buf::{Buf};
+use std::id::{Id};
+use ast;
+use builtin;
+use elab::core;
+use elab::core::{FnId, HandlerId};
+use elab::hir;
+use elab::hir::{ExprId, PatId, TypeId};
+use elab::name::{Name, Names};
+use elab::prog;
+use elab::prog::{CanonId, Item};
+use elab::rowtab;
+use elab::types::{Addend, Bound, BoundExpr, BoundId, BoundTerm, CapParam, ConstId, DataId, EffectId};
+use elab::types::{FnTy, FnTyId, Inside, Len, LimitId, Listed, Met, NO_ORIGINS, OpKind, Origin};
+use elab::types::{Origins, Range, Region, RowAtom, RowId, Term, Ty, TyId, Types};
+use elab::uses;
+use place::{Place};
+use table::{List, Shift, Span};
+use token::{FloatTy, IntTy};
+
+// Where the rows go that one item's body added, in the tables of the other.
+pub struct Shifts: forget copy {
+    pub datas: Shift,
+    pub effects: Shift,
+    pub handlers: Shift,
+    pub canons: Shift,
+    pub tparams: Shift,
+    pub params: Shift,
+    pub fields: Shift,
+    pub ops: Shift,
+    pub clauses: Shift,
+    pub slots: Shift,
+    pub has: Shift,
+    pub exprs: Shift,
+    pub pats: Shift,
+    pub types: Shift,
+    pub expr_lists: Shift,
+    pub type_lists: Shift,
+    pub pat_lists: Shift,
+    pub stmts: Shift,
+    pub binders: Shift,
+    pub arms: Shift,
+    pub names: Shift,
+}
+
+impl Shifts {
+    pub const NONE: Shifts = Shifts {
+        datas: Shift::NONE,
+        effects: Shift::NONE,
+        handlers: Shift::NONE,
+        canons: Shift::NONE,
+        tparams: Shift::NONE,
+        params: Shift::NONE,
+        fields: Shift::NONE,
+        ops: Shift::NONE,
+        clauses: Shift::NONE,
+        slots: Shift::NONE,
+        has: Shift::NONE,
+        exprs: Shift::NONE,
+        pats: Shift::NONE,
+        types: Shift::NONE,
+        expr_lists: Shift::NONE,
+        type_lists: Shift::NONE,
+        pat_lists: Shift::NONE,
+        stmts: Shift::NONE,
+        binders: Shift::NONE,
+        arms: Shift::NONE,
+        names: Shift::NONE,
+    };
+}
+
+// The other's number of each row of a table from `known` on, below which both have the same.
+struct Kept<I> {
+    known: usize,
+    to: Buf<I>,
+}
+
+impl<I: Id + copy + forget + owned> Kept<I> {
+    fn new(known: usize) -> Kept<I> with Alloc {
+        Kept { known, to: Buf::new() }
+    }
+
+    // How many rows of the table are known.
+    fn len(&self) -> usize {
+        self.known +% self.to.len()
+    }
+
+    fn get(&self, i: I) -> I with Panic {
+        let n = i.index();
+        if n < self.known { i } else { self.to[n - self.known] }
+    }
+}
+
+// What the numbers of a context are in the one it was copied from.
+pub struct Way {
+    name: Kept<Name>,
+    ty: Kept<TyId>,
+    tys: Kept<List<TyId>>,
+    fns: Kept<FnTyId>,
+    bounds: Kept<BoundId>,
+    caps: Kept<List<CapParam>>,
+    names: Kept<List<Name>>,
+    origins: Kept<List<Origin>>,
+    addends: Kept<List<Addend>>,
+    effects: Kept<List<EffectId>>,
+    kinds: Kept<List<OpKind>>,
+    attrs: Kept<List<ast::BoundAttr>>,
+    opt_ins: Kept<List<ast::BoundOptIn>>,
+    atoms: Kept<List<RowAtom>>,
+    insides: Kept<List<Inside>>,
+    terms: Kept<List<BoundTerm>>,
+    // Where the closures of the body whose types are carried go.
+    data: Shift,
+    effect: Shift,
+}
+
+impl Way {
+    // Between a context of these names and types and one copied of it now.
+    pub fn new(names: &Names, types: &Types) -> Way with Alloc {
+        let m = types.met();
+        Way {
+            name: Kept::new(names.len()),
+            ty: Kept::new(m.types),
+            tys: Kept::new(m.tys),
+            fns: Kept::new(m.fns),
+            bounds: Kept::new(m.bounds),
+            caps: Kept::new(m.caps),
+            names: Kept::new(m.names),
+            origins: Kept::new(m.origins),
+            addends: Kept::new(m.addends),
+            effects: Kept::new(m.effects),
+            kinds: Kept::new(m.kinds),
+            attrs: Kept::new(m.attrs),
+            opt_ins: Kept::new(m.opt_ins),
+            atoms: Kept::new(m.atoms),
+            insides: Kept::new(m.insides),
+            terms: Kept::new(m.terms),
+            data: Shift::NONE,
+            effect: Shift::NONE,
+        }
+    }
+
+    // The other's number of type `t`; `None` for one that was not carried.
+    pub fn type_of(&self, t: TyId) -> Option<TyId> with Panic {
+        if t.index() < self.ty.len() { Some(self.ty.get(t)) } else { None }
+    }
+
+    // Has `to` know the names that `of` has below `upto`, and what each was made for.
+    pub fn follows_names(&mut self, upto: usize, of: &Names, to: &mut Names) with Alloc, Panic {
+        while self.name.len() < upto {
+            let n = Name(self.name.len().wrap::<u32>());
+            let text = of.text(n);
+            self.name.to.push(
+                if let Some(x) = of.made_as(n) { to.made_of(text, x) } else { to.of(text) },
+            )
+        }
+    }
+
+    // Has `to` know every type and list that `of` had when it had met `upto`, the closures' structs
+    // and effects in them going as `at` says.
+    pub fn follows(&mut self, upto: Met, at: &Shifts, of: &Types, to: &mut Types) with
+        Alloc,
+        Panic,
+    {
+        self.data = at.datas;
+        self.effect = at.effects;
+        names_upto(upto.names, self, of, to);
+        kinds_upto(upto.kinds, self, of, to);
+        attrs_upto(upto.attrs, self, of, to);
+        opt_ins_upto(upto.opt_ins, self, of, to);
+        insides_upto(upto.insides, self, of, to);
+        effects_upto(upto.effects, self, of, to);
+        addends_upto(upto.addends, self, of, to);
+        atoms_upto(upto.atoms, self, of, to);
+        terms_upto(upto.terms, self, of, to);
+        origins_upto(upto.origins, self, of, to);
+        bounds_upto(upto.bounds, self, of, to);
+        types_upto(upto.types, self, of, to);
+        tys_upto(upto.tys, self, of, to);
+        caps_upto(upto.caps, self, of, to);
+        fns_upto(upto.fns, self, of, to)
+    }
+}
+
+// Each carries the rows of one table below `n`, in their order: what a row is made of was met before
+// it, so none asks for a row of its own table that is not there yet.
+fn types_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.ty.len() < n {
+        let t = of.get(TyId(by.ty.len().wrap::<u32>())).carried(by, of, to);
+        by.ty.to.push(to.of(t))
+    }
+}
+
+fn fns_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.fns.len() < n {
+        let f = of.fn_of(FnTyId(by.fns.len().wrap::<u32>())).carried(by, of, to);
+        by.fns.to.push(to.fn_id(f))
+    }
+}
+
+fn bounds_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.bounds.len() < n {
+        let b = of.bound_of(BoundId(by.bounds.len().wrap::<u32>())).carried(by, of, to);
+        by.bounds.to.push(to.bound(b))
+    }
+}
+
+fn tys_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.tys.len() < n {
+        let l = each(of.tys(List(by.tys.len().wrap::<u32>())), by, of, to);
+        by.tys.to.push(to.list(&l))
+    }
+}
+
+fn caps_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.caps.len() < n {
+        let l = each(of.caps.at(List(by.caps.len().wrap::<u32>())), by, of, to);
+        by.caps.to.push(to.caps.id(&l))
+    }
+}
+
+fn names_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.names.len() < n {
+        let l = each(of.names.at(List(by.names.len().wrap::<u32>())), by, of, to);
+        by.names.to.push(to.names.id(&l))
+    }
+}
+
+fn origins_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.origins.len() < n {
+        let l = each(of.origins.at(List(by.origins.len().wrap::<u32>())), by, of, to);
+        by.origins.to.push(to.origins.id(&l))
+    }
+}
+
+fn addends_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.addends.len() < n {
+        let l = each(of.addends.at(List(by.addends.len().wrap::<u32>())), by, of, to);
+        by.addends.to.push(to.addends.id(&l))
+    }
+}
+
+fn effects_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.effects.len() < n {
+        let l = each(of.effects.at(List(by.effects.len().wrap::<u32>())), by, of, to);
+        by.effects.to.push(to.effects.id(&l))
+    }
+}
+
+fn kinds_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.kinds.len() < n {
+        let l = each(of.kinds.at(List(by.kinds.len().wrap::<u32>())), by, of, to);
+        by.kinds.to.push(to.kinds.id(&l))
+    }
+}
+
+fn attrs_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.attrs.len() < n {
+        let l = to.attrs.id(of.attrs.at(List(by.attrs.len().wrap::<u32>())));
+        by.attrs.to.push(l)
+    }
+}
+
+fn opt_ins_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.opt_ins.len() < n {
+        let l = to.opt_ins.id(of.opt_ins.at(List(by.opt_ins.len().wrap::<u32>())));
+        by.opt_ins.to.push(l)
+    }
+}
+
+fn atoms_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.atoms.len() < n {
+        let l = each(of.atoms.at(List(by.atoms.len().wrap::<u32>())), by, of, to);
+        by.atoms.to.push(to.atoms.id(&l))
+    }
+}
+
+fn insides_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.insides.len() < n {
+        let l = each(of.insides.at(List(by.insides.len().wrap::<u32>())), by, of, to);
+        by.insides.to.push(to.insides.id(&l))
+    }
+}
+
+fn terms_upto(n: usize, by: &mut Way, of: &Types, to: &mut Types) with Alloc, Panic {
+    while by.terms.len() < n {
+        let l = each(of.terms.at(List(by.terms.len().wrap::<u32>())), by, of, to);
+        by.terms.to.push(to.terms.id(&l))
+    }
+}
+
+fn each<T: Carry + copy + forget + owned>(
+    xs: &[T],
+    by: &mut Way,
+    of: &Types,
+    to: &mut Types,
+) -> Buf<T> with Alloc, Panic {
+    let out: Buf<T> = Buf::with_capacity(xs.len());
+    for x in xs { out.push(x.carried(by, of, to)) };
+    out
+}
+
+trait Carry {
+    // This value of a context's whose types are `of`, as the one whose are `to` has it.
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> Self with Alloc, Panic;
+}
+
+// What has no number of its own context's in it.
+impl Plain<T: copy> Carry for T {
+    fn carried(&self, _by: &mut Way, _of: &Types, _to: &mut Types) -> T {
+        *self
+    }
+}
+
+impl DeriveCarry<T: reflect(Carry) + copy> Carry for T {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> T with Alloc, Panic {
+        comptime match self { [v](a) => [v] { [f]: a.[f].carried(by, of, to) } }
+    }
+}
+
+impl Carry for Bool = Plain;
+impl Carry for u32 = Plain;
+impl Carry for u64 = Plain;
+impl Carry for IntTy = Plain;
+impl Carry for FloatTy = Plain;
+impl Carry for ast::Mutability = Plain;
+impl Carry for ast::Count = Plain;
+impl Carry for ast::Kind = Plain;
+impl Carry for ast::RegionClass = Plain;
+impl Carry for ast::Lane = Plain;
+impl Carry for ast::GroundSpec = Plain;
+impl Carry for ast::Edges = Plain;
+impl Carry for ConstId = Plain;
+impl Carry for LimitId = Plain;
+impl Carry for Ty = DeriveCarry;
+impl Carry for Region = DeriveCarry;
+impl Carry for Len = DeriveCarry;
+impl Carry for FnTy = DeriveCarry;
+impl Carry for CapParam = DeriveCarry;
+impl Carry for Bound = DeriveCarry;
+impl Carry for BoundExpr = DeriveCarry;
+impl Carry for BoundTerm = DeriveCarry;
+impl Carry for Listed = DeriveCarry;
+impl Carry for OpKind = DeriveCarry;
+impl Carry for RowAtom = DeriveCarry;
+impl Carry for Inside = DeriveCarry;
+impl Carry for Origin = DeriveCarry;
+impl Carry for Range = DeriveCarry;
+impl Carry for Term = DeriveCarry;
+impl Carry for Addend = DeriveCarry;
+
+impl<T: Carry + copy> Carry for Option<T> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> Option<T> with Alloc, Panic {
+        match self {
+            Some(x) => Some(x.carried(by, of, to)),
+            None => None,
+        }
+    }
+}
+
+impl Carry for Name {
+    fn carried(&self, by: &mut Way, _of: &Types, _to: &mut Types) -> Name with Panic {
+        by.name.get(*self)
+    }
+}
+
+impl Carry for DataId {
+    fn carried(&self, by: &mut Way, _of: &Types, _to: &mut Types) -> DataId with Panic {
+        DataId(by.data.at(self.0))
+    }
+}
+
+impl Carry for EffectId {
+    fn carried(&self, by: &mut Way, _of: &Types, _to: &mut Types) -> EffectId with Panic {
+        EffectId(by.effect.at(self.0))
+    }
+}
+
+impl Carry for TyId {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> TyId with Alloc, Panic {
+        types_upto(self.index() + 1, by, of, to);
+        by.ty.get(*self)
+    }
+}
+
+impl Carry for FnTyId {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> FnTyId with Alloc, Panic {
+        fns_upto(self.index() + 1, by, of, to);
+        by.fns.get(*self)
+    }
+}
+
+impl Carry for BoundId {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> BoundId with Alloc, Panic {
+        bounds_upto(self.index() + 1, by, of, to);
+        by.bounds.get(*self)
+    }
+}
+
+impl Carry for Origins {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> Origins with Alloc, Panic {
+        if *self == NO_ORIGINS { return *self };
+        // As `Types::origins_from` has it.
+        let l: List<Origin> = List(self.0 - 1);
+        Origins(l.carried(by, of, to).0 + 1)
+    }
+}
+
+impl Carry for List<TyId> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<TyId> with Alloc, Panic {
+        tys_upto(self.index() + 1, by, of, to);
+        by.tys.get(*self)
+    }
+}
+
+impl Carry for List<CapParam> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<CapParam> with
+        Alloc,
+        Panic,
+    {
+        caps_upto(self.index() + 1, by, of, to);
+        by.caps.get(*self)
+    }
+}
+
+impl Carry for List<Name> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<Name> with Alloc, Panic {
+        names_upto(self.index() + 1, by, of, to);
+        by.names.get(*self)
+    }
+}
+
+impl Carry for List<Origin> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<Origin> with Alloc, Panic {
+        origins_upto(self.index() + 1, by, of, to);
+        by.origins.get(*self)
+    }
+}
+
+impl Carry for List<Addend> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<Addend> with Alloc, Panic {
+        addends_upto(self.index() + 1, by, of, to);
+        by.addends.get(*self)
+    }
+}
+
+impl Carry for List<EffectId> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<EffectId> with
+        Alloc,
+        Panic,
+    {
+        effects_upto(self.index() + 1, by, of, to);
+        by.effects.get(*self)
+    }
+}
+
+impl Carry for List<OpKind> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<OpKind> with Alloc, Panic {
+        kinds_upto(self.index() + 1, by, of, to);
+        by.kinds.get(*self)
+    }
+}
+
+impl Carry for List<ast::BoundAttr> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<ast::BoundAttr> with
+        Alloc,
+        Panic,
+    {
+        attrs_upto(self.index() + 1, by, of, to);
+        by.attrs.get(*self)
+    }
+}
+
+impl Carry for List<ast::BoundOptIn> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<ast::BoundOptIn> with
+        Alloc,
+        Panic,
+    {
+        opt_ins_upto(self.index() + 1, by, of, to);
+        by.opt_ins.get(*self)
+    }
+}
+
+impl Carry for List<RowAtom> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<RowAtom> with Alloc, Panic {
+        atoms_upto(self.index() + 1, by, of, to);
+        by.atoms.get(*self)
+    }
+}
+
+impl Carry for List<Inside> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<Inside> with Alloc, Panic {
+        insides_upto(self.index() + 1, by, of, to);
+        by.insides.get(*self)
+    }
+}
+
+impl Carry for List<BoundTerm> {
+    fn carried(&self, by: &mut Way, of: &Types, to: &mut Types) -> List<BoundTerm> with
+        Alloc,
+        Panic,
+    {
+        terms_upto(self.index() + 1, by, of, to);
+        by.terms.get(*self)
+    }
+}
+
+// What says where numbers go.
+pub struct To: copy {
+    pub way: &Way,
+    pub at: &Shifts,
+}
+
+pub trait Renumber {
+    // Has the numbers in it be those of the other context.
+    fn renumbers(&mut self, to: To) with Panic;
+}
+
+// What has no number but those of its own body and of what is declared.
+impl Same<T> Renumber for T {
+    fn renumbers(&mut self, _to: To) {}
+}
+
+impl DeriveRenumber<T: reflect(Renumber)> Renumber for T {
+    fn renumbers(&mut self, to: To) with Panic {
+        comptime match self { [v](a) => comptime for f in v.fields() { a.[f].renumbers(to) } }
+    }
+}
+
+// An empty list stays where it is.
+fn slides<T>(s: &mut Span<T>, by: Shift) with Panic {
+    if s.len != 0 { s.at = by.at(s.at) }
+}
+
+impl<T: Renumber> Renumber for Option<T> {
+    fn renumbers(&mut self, to: To) with Panic {
+        if let Some(x) = self { x.renumbers(to) }
+    }
+}
+
+impl<T: Renumber> Renumber for Buf<T> {
+    fn renumbers(&mut self, to: To) with Panic {
+        for x in self { x.renumbers(to) }
+    }
+}
+
+impl<A: Renumber, B: Renumber> Renumber for (A, B) {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0.renumbers(to);
+        self.1.renumbers(to)
+    }
+}
+
+impl<A: Renumber, B: Renumber, C: Renumber> Renumber for (A, B, C) {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0.renumbers(to);
+        self.1.renumbers(to);
+        self.2.renumbers(to)
+    }
+}
+
+impl Renumber for Bool = Same;
+impl Renumber for u8 = Same;
+impl Renumber for u32 = Same;
+impl Renumber for u64 = Same;
+impl Renumber for usize = Same;
+impl Renumber for char = Same;
+impl Renumber for IntTy = Same;
+impl Renumber for FloatTy = Same;
+impl Renumber for Place = Same;
+impl Renumber for ast::BinOp = Same;
+impl Renumber for ast::Destr = Same;
+impl Renumber for ast::Foreign = Same;
+impl Renumber for ast::InlineHint = Same;
+impl Renumber for ast::Kind = Same;
+impl Renumber for ast::MatchMode = Same;
+impl Renumber for ast::Mutability = Same;
+impl Renumber for ast::Policy = Same;
+impl Renumber for ast::Recv = Same;
+impl Renumber for ast::RegionCap = Same;
+impl Renumber for builtin::Bits = Same;
+impl Renumber for builtin::Op = Same;
+impl Renumber for ConstId = Same;
+impl Renumber for FnId = Same;
+
+// Of the types' tables.
+impl Renumber for Name {
+    fn renumbers(&mut self, to: To) with Panic {
+        *self = to.way.name.get(*self)
+    }
+}
+
+impl Renumber for TyId {
+    fn renumbers(&mut self, to: To) with Panic {
+        *self = to.way.ty.get(*self)
+    }
+}
+
+impl Renumber for List<TyId> {
+    fn renumbers(&mut self, to: To) with Panic {
+        *self = to.way.tys.get(*self)
+    }
+}
+
+impl Renumber for BoundId {
+    fn renumbers(&mut self, to: To) with Panic {
+        *self = to.way.bounds.get(*self)
+    }
+}
+
+impl Renumber for BoundExpr {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.way.terms.get(self.0)
+    }
+}
+
+impl Renumber for List<CapParam> {
+    fn renumbers(&mut self, to: To) with Panic {
+        *self = to.way.caps.get(*self)
+    }
+}
+
+impl Renumber for List<Name> {
+    fn renumbers(&mut self, to: To) with Panic {
+        *self = to.way.names.get(*self)
+    }
+}
+
+impl Renumber for List<EffectId> {
+    fn renumbers(&mut self, to: To) with Panic {
+        *self = to.way.effects.get(*self)
+    }
+}
+
+// Of the program's.
+impl Renumber for DataId {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.at.datas.at(self.0)
+    }
+}
+
+impl Renumber for EffectId {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.at.effects.at(self.0)
+    }
+}
+
+impl Renumber for HandlerId {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.at.handlers.at(self.0)
+    }
+}
+
+impl Renumber for CanonId {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.at.canons.at(self.0)
+    }
+}
+
+impl Renumber for LimitId = Same;
+impl Renumber for RowId = Same;
+impl Renumber for Item = DeriveRenumber;
+impl Renumber for uses::Target = DeriveRenumber;
+impl Renumber for uses::How = Same;
+impl Renumber for uses::Use = DeriveRenumber;
+
+impl Renumber for Span<prog::TParam> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.tparams)
+    }
+}
+
+impl Renumber for Span<prog::Param> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.params)
+    }
+}
+
+impl Renumber for Span<prog::Field> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.fields)
+    }
+}
+
+impl Renumber for Span<prog::Op> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.ops)
+    }
+}
+
+impl Renumber for Span<prog::Clause> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.clauses)
+    }
+}
+
+impl Renumber for Span<rowtab::Slot> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.slots)
+    }
+}
+
+impl Renumber for Span<rowtab::Has> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.has)
+    }
+}
+
+// A body adds none of these: a type parameter of its closures is one of its item, copied.
+impl Renumber for Span<Name> = Same;
+impl Renumber for Span<prog::CanonBound> = Same;
+impl Renumber for Span<prog::Variant> = Same;
+impl Renumber for Span<prog::Fact> = Same;
+impl Renumber for Span<EffectId> = Same;
+impl Renumber for Span<u32> = Same;
+impl Renumber for hir::FileId = Same;
+impl Renumber for prog::Order = Same;
+impl Renumber for prog::Sort = Same;
+impl Renumber for prog::HandlerText = Same;
+impl Renumber for prog::Trait = Same;
+impl Renumber for prog::Reflect = Same;
+impl Renumber for prog::Held = DeriveRenumber;
+impl Renumber for prog::TParam = DeriveRenumber;
+impl Renumber for prog::Param = DeriveRenumber;
+impl Renumber for prog::Field = DeriveRenumber;
+impl Renumber for prog::Shape = DeriveRenumber;
+impl Renumber for prog::Glue = DeriveRenumber;
+impl Renumber for prog::Data = DeriveRenumber;
+impl Renumber for prog::Op = DeriveRenumber;
+impl Renumber for prog::Effect = DeriveRenumber;
+impl Renumber for prog::Answer = DeriveRenumber;
+impl Renumber for prog::Clause = DeriveRenumber;
+impl Renumber for prog::Handler = DeriveRenumber;
+impl Renumber for prog::Canon = DeriveRenumber;
+impl Renumber for rowtab::Row = DeriveRenumber;
+impl Renumber for rowtab::Slot = DeriveRenumber;
+impl Renumber for rowtab::Has = DeriveRenumber;
+impl Renumber for rowtab::RowImpl = DeriveRenumber;
+
+// Of the core: a node, a block and a list of a body's are its item's own.
+impl Renumber for core::NodeId = Same;
+impl Renumber for core::BlockId = Same;
+impl Renumber for Span<core::NodeId> = Same;
+impl Renumber for Span<core::Cap> = Same;
+impl Renumber for Span<core::Init> = Same;
+impl Renumber for Span<core::Param> = Same;
+impl Renumber for Span<core::Moved> = Same;
+impl Renumber for Span<core::Arm> = Same;
+impl Renumber for Span<core::Pat> = Same;
+impl Renumber for Span<core::Stmt> = Same;
+impl Renumber for core::Cap = DeriveRenumber;
+impl Renumber for core::Callee = DeriveRenumber;
+impl Renumber for core::Call = DeriveRenumber;
+impl Renumber for core::Init = DeriveRenumber;
+impl Renumber for core::NewInit = DeriveRenumber;
+impl Renumber for core::New = DeriveRenumber;
+impl Renumber for core::With = DeriveRenumber;
+impl Renumber for core::WithCanon = DeriveRenumber;
+impl Renumber for core::Param = DeriveRenumber;
+impl Renumber for core::Guard = DeriveRenumber;
+impl Renumber for core::Moved = DeriveRenumber;
+impl Renumber for core::Closure = DeriveRenumber;
+impl Renumber for core::Pat = DeriveRenumber;
+impl Renumber for core::Arm = DeriveRenumber;
+impl Renumber for core::Domain = DeriveRenumber;
+impl Renumber for core::Query = DeriveRenumber;
+impl Renumber for core::VariantMatch = DeriveRenumber;
+impl Renumber for core::ArithOp = Same;
+impl Renumber for core::Waiting = DeriveRenumber;
+impl Renumber for core::Node = DeriveRenumber;
+impl Renumber for core::Written = DeriveRenumber;
+impl Renumber for core::Stmt = DeriveRenumber;
+impl Renumber for core::Block = DeriveRenumber;
+
+// Of the source tree, to which lowering adds the forms it makes.
+impl Renumber for ExprId {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.at.exprs.at(self.0)
+    }
+}
+
+impl Renumber for PatId {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.at.pats.at(self.0)
+    }
+}
+
+impl Renumber for TypeId {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.0 = to.at.types.at(self.0)
+    }
+}
+
+impl Renumber for Span<ExprId> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.expr_lists)
+    }
+}
+
+impl Renumber for Span<TypeId> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.type_lists)
+    }
+}
+
+impl Renumber for Span<PatId> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.pat_lists)
+    }
+}
+
+impl Renumber for Span<hir::Stmt> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.stmts)
+    }
+}
+
+impl Renumber for Span<(PatId, Option<TypeId>)> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.binders)
+    }
+}
+
+impl Renumber for Span<hir::Arm> {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(self, to.at.arms)
+    }
+}
+
+impl Renumber for hir::Path {
+    fn renumbers(&mut self, to: To) with Panic {
+        slides(&mut self.segs, to.at.names)
+    }
+}
+
+// Lowering makes none of these: they are the text's.
+impl Renumber for Span<hir::Init> = Same;
+impl Renumber for Span<hir::Cap> = Same;
+impl Renumber for Span<hir::Moved> = Same;
+impl Renumber for Span<hir::Input> = Same;
+impl Renumber for Span<hir::Piece> = Same;
+impl Renumber for Span<hir::Atom> = Same;
+impl Renumber for Span<hir::Limiting> = Same;
+impl Renumber for Span<hir::Origin> = Same;
+impl Renumber for Span<(Name, PatId)> = Same;
+impl Renumber for hir::Extent = Same;
+impl Renumber for hir::FnRow = Same;
+impl Renumber for hir::Form = Same;
+impl Renumber for hir::UnOp = Same;
+impl Renumber for hir::BinOp = Same;
+impl Renumber for hir::FnType = DeriveRenumber;
+impl Renumber for hir::Type = DeriveRenumber;
+impl Renumber for hir::Block = DeriveRenumber;
+impl Renumber for hir::Stmt = DeriveRenumber;
+impl Renumber for hir::Index = DeriveRenumber;
+impl Renumber for hir::Init = DeriveRenumber;
+impl Renumber for hir::Inits = DeriveRenumber;
+impl Renumber for hir::Cap = DeriveRenumber;
+impl Renumber for hir::New = DeriveRenumber;
+impl Renumber for hir::Arm = DeriveRenumber;
+impl Renumber for hir::Guard = DeriveRenumber;
+impl Renumber for hir::Closure = DeriveRenumber;
+impl Renumber for hir::Domain = DeriveRenumber;
+impl Renumber for hir::Call = DeriveRenumber;
+impl Renumber for hir::Method = DeriveRenumber;
+impl Renumber for hir::StructLit = DeriveRenumber;
+impl Renumber for hir::NewExpr = DeriveRenumber;
+impl Renumber for hir::Match = DeriveRenumber;
+impl Renumber for hir::Count = DeriveRenumber;
+impl Renumber for hir::With = DeriveRenumber;
+impl Renumber for hir::Expr = DeriveRenumber;
+impl Renumber for hir::Pat = DeriveRenumber;
+impl Renumber for hir::LetAt = DeriveRenumber;

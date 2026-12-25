@@ -1,0 +1,140 @@
+// Where the parts of a lowered expression are: the capabilities, type arguments, names and fields that
+// the expression it was lowered from writes. A node lowering made beside has none of its own, and a
+// list of another length than the one written has more than the program wrote; each is `NOWHERE`, or
+// where the expression is.
+use elab::core;
+use elab::core::{NodeId};
+use elab::cx::{Cx};
+use elab::emit::{Placing};
+use elab::hir;
+use elab::hir::{Expr, ExprId, Extent, New, NO_TEXT, Path, TypeId};
+use elab::name::{Name};
+use elab::naming;
+use place::{NOWHERE, Place};
+use table::{Span, rows};
+
+// What `n` was lowered from.
+fn source(cx: &Cx, n: NodeId) -> Option<(ExprId, Expr)> with Panic, Placing {
+    let e = cx.core.site_of(n)?;
+    Some((e, written(e) ?? cx.hir.get(e)))
+}
+
+fn extent(p: Place) -> Extent {
+    Extent { lo: p.lo, hi: p.hi }
+}
+
+// The place of the `i`th of the `n` capabilities `at` is given.
+pub fn cap(cx: &Cx, at: NodeId, i: usize, n: usize) -> u32 with Panic, Placing {
+    let cs = match source(cx, at) {
+        Some((_, Expr::Call(c))) => c.caps,
+        Some((_, Expr::With(w))) => w.caps,
+        Some((_, Expr::Destroy(cs, _))) => cs,
+        Some((_, Expr::New(w))) => return here(w.cap_at),
+        _ => None,
+    };
+    let cs = cs ?? return NOWHERE;
+    if cs.count() == n { here(cx.hir.cap_at[usize::from(cs.at) + i]) } else { NOWHERE }
+}
+
+fn written_targs(cx: &Cx, at: NodeId) -> Option<(ExprId, Span<TypeId>)> with Panic, Placing {
+    let (e, of) = source(cx, at)?;
+    let ts = match of {
+        Expr::Call(c) => c.targs,
+        Expr::Method(m) => m.targs,
+        Expr::Struct(s) => s.targs,
+        Expr::New(w) => w.targs,
+        Expr::With(w) => w.targs,
+        _ => None,
+    };
+    Some((e, ts?))
+}
+
+// The place of the first of the `n` type arguments of `at`, the others' following it: a method's are
+// after those of its receiver's type, which are where the call is.
+pub fn targs(cx: &Cx, at: NodeId, n: usize) -> u32 with Panic, Placing {
+    let (e, ts) = written_targs(cx, at) ?? return NOWHERE;
+    let k = ts.count();
+    if k == 0 || n < k { return NOWHERE };
+    let first = NOWHERE;
+    for i in 0..n {
+        let p = if i < n - k {
+            cx.hir.place(e)
+        } else {
+            cx.hir.ty_place(rows(&cx.hir.type_lists, ts)[i - (n - k)])
+        };
+        let to = place(p);
+        if i == 0 { first = to }
+    };
+    first
+}
+
+// The name of the handler that `at` installs.
+pub fn handler(cx: &Cx, at: NodeId) -> u32 with Panic, Placing {
+    let Some((_, Expr::With(w))) = source(cx, at) else { return NOWHERE };
+    here(extent(whole(cx, w.target)))
+}
+
+// All of `p`, a path of the item's file, as `naming::whole` has it.
+pub fn whole(cx: &Cx, p: Path) -> Place with Panic, Placing {
+    let (f, i) = (cx.here.file, p.segs.count() - 1);
+    Place { lo: p.at, ..segment(f, p, i) ?? naming::segment_in(cx, f, p, i) }
+}
+
+// The name of the `i`th field that the literal `at` gives, `f`.
+pub fn field(cx: &Cx, at: NodeId, i: usize, f: Name) -> u32 with Panic, Placing {
+    let fs = match source(cx, at) {
+        Some((_, Expr::Struct(s))) => s.init.fields,
+        Some((_, Expr::New(w))) => if let New::Fields(s) = w.init {
+            s.fields
+        } else {
+            Span::none()
+        },
+        _ => Span::none(),
+    };
+    let fs = rows(&cx.hir.inits, fs);
+    let found = fs.get(i).filter(|x| x.name == f).or(fs.iter().find(|x| x.name == f));
+    found.map_or(NOWHERE, |x| here(extent(cx.named_at(f, x.at))))
+}
+
+// The name `n` that `at` binds or is run by, a loop's variable, or the capability of a `par`.
+pub fn name(cx: &Cx, at: NodeId, n: Name) -> u32 with Panic, Placing {
+    match source(cx, at) {
+        Some((e, Expr::Count(_) | Expr::Par { .. } | Expr::FieldLoop { .. })) => {
+            let whole = cx.hir.place(e);
+            let p = spelled(n, whole) ?? cx.spelled(n, whole);
+            if p == whole { NOWHERE } else { place(p) }
+        },
+        _ => NOWHERE,
+    }
+}
+
+// The `i`th parameter of the closure `at`, and its type.
+pub fn param(cx: &Cx, at: NodeId, i: usize) -> (u32, u32) with Panic, Placing {
+    let Some((_, Expr::Closure(c))) = source(cx, at) else { return (NOWHERE, NOWHERE) };
+    let Some((p, t)) = rows(&cx.hir.binders, c.params).get(i).copied() else {
+        return (NOWHERE, NOWHERE)
+    };
+    let (at, of) = (cx.hir.pat_place(p), t.map(|t| cx.hir.ty_place(t)));
+    let whole = Place { hi: of.map_or(at.hi, |t| t.hi), ..at };
+    (place(whole), of.map_or(NOWHERE, |t| place(t)))
+}
+
+// The name of the `i`th value that the closure `at` moves in.
+pub fn moved(cx: &Cx, at: NodeId, i: usize) -> u32 with Panic, Placing {
+    let Some((_, Expr::Closure(c))) = source(cx, at) else { return NOWHERE };
+    match rows(&cx.hir.moves, c.moves).get(i) {
+        Some(m) => here(extent(cx.named_at(m.name, m.at))),
+        None => NOWHERE,
+    }
+}
+
+// The consumer that `at`, an `on_abort`, names as its guard; it ends the expression.
+pub fn guard(cx: &Cx, at: NodeId, g: core::Guard) -> u32 with Panic, Placing {
+    let core::Guard::Canonical(_) = g else { return NOWHERE };
+    let Some((e, Expr::OnAbort(_, hir::Guard::Canonical(n)))) = source(cx, at) else {
+        return NOWHERE
+    };
+    let whole = cx.hir.place(e);
+    let len = cx.names.text(n).len().wrap::<u32>();
+    if whole.hi < len { here(NO_TEXT) } else { place(Place { lo: whole.hi - len, ..whole }) }
+}

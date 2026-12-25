@@ -3,15 +3,19 @@
 use std::buf::{Buf};
 use std::string::{String};
 use ast;
-use ast::{Ty as CoreTy};
+use ast::{Evaluable, Ty as CoreTy};
+use elab::core::{BlockId};
 use elab::cx::{Cx};
-use elab::emit::{block};
+use elab::emit::{Placing, block};
+use elab::hir::{Extent, Linked};
 use elab::name::{Name};
 use elab::prog;
 use elab::prog::{Fact, Held, Item, Param, Shape, Sort, TParam};
 use elab::served::{served};
+use elab::spot::{Spot};
 use elab::types::{BoundExpr, BoundId, BoundTerm, CapParam, DataId, EffectId, FnTyId, Inside};
 use elab::types::{Len, Listed, NO_BOUND, NO_ORIGINS, Origin, Range, Region, RowAtom, Term, Ty, TyId};
+use place::{NOWHERE, Place, either};
 use refuse::{Refuse};
 use table::{List, Span, rows};
 
@@ -62,42 +66,87 @@ fn atom_name(cx: &Cx, a: RowAtom) -> String with Alloc, Panic {
     }
 }
 
-pub fn item(cx: &Cx, i: Item) -> ast::Item with Alloc, Panic, Refuse {
+// The number of the place `p` is of.
+fn at(p: Option<Place>) -> u32 with Placing {
+    match p {
+        Some(p) => place(p),
+        None => NOWHERE,
+    }
+}
+
+// The number of the first of `ps`, those of a list of `n` following it; `last` for each that `ps`
+// has not, which lowering added.
+fn run(ps: &[Place], n: usize, last: Place) -> u32 with Placing {
+    let first = NOWHERE;
+    for i in 0..n {
+        let k = place(if i < ps.len() { ps[i] } else { last });
+        if i == 0 { first = k }
+    };
+    first
+}
+
+// Item `i`, which is at `s`.
+pub fn item(cx: &Cx, i: Item, s: Option<Spot>) -> ast::Item with Alloc, Panic, Placing, Refuse {
+    if let Some(s) = s { within(s.place().file) };
+    let line = at(s.map(|s| s.place()));
     match i {
-        Item::Fn(f) => function(cx, cx.prog.fn_of(f)),
+        Item::Fn(f) => function(cx, cx.prog.fn_of(f), s, line),
         Item::Const(c) => {
             let r = cx.prog.const_of(c);
             ast::Item::Const(ast::ConstDecl {
                 public: r.public,
                 name: text(cx, r.core),
                 ty: ty(cx, r.ty),
-                body: block(cx, r.body.expect("a `const` reached has its value")),
+                body: const_body(cx, r.body.expect("a `const` reached has its value"), s),
+                line,
+                ty_line: at(s.map(|s| s.ret(cx))),
             })
         },
-        Item::Data(d) => data(cx, d),
-        Item::Effect(e) => effect(cx, cx.prog.effect(e)),
-        Item::Handler(h) => handler(cx, cx.prog.handler(h)),
+        Item::Data(d) => data(cx, d, s, line),
+        Item::Effect(e) => effect(cx, cx.prog.effect(e), s, line),
+        Item::Handler(h) => handler(cx, cx.prog.handler(h), s, line),
         Item::Limit(l) => {
             let l = *cx.prog.limits.at(l);
-            ast::Item::Limit(ast::LimitItem { name: text(cx, l.core), expr: limit(cx, l.expr) })
+            let expr = limit(cx, l.expr);
+            ast::Item::Limit(ast::LimitItem { name: text(cx, l.core), expr, line })
         },
         Item::Canon(c) => {
             let c = cx.prog.canon(c);
+            let named = s.map(|s| s.canon(cx));
+            let last = named.map(|n| n.1);
+            let targs_line = if let (Some(s), Some(p)) = (s, last) {
+                run(&s.targs(cx), cx.types.tys(c.targs).len(), p)
+            } else {
+                NOWHERE
+            };
             ast::Item::Canon(ast::CanonDecl {
-                tparams: tparams(cx, c.tparams),
+                tparams: tparams(cx, c.tparams, s),
                 effect: effect_name(cx, c.effect),
                 effect_args: tys(cx, c.args),
                 handler: text(cx, cx.prog.handler(c.handler).core),
                 targs: tys(cx, c.targs),
+                line,
+                effect_line: at(named.map(|n| n.0)),
+                handler_line: at(named.map(|n| n.1)),
+                args_line: args_line(cx, s, c.args),
+                targs_line,
             })
         },
-        Item::Variant(_, _) | Item::Builtin(_) => Panic.panic("no item of its own is printed"),
+        Item::Variant(_, _) | Item::Row(_) | Item::Builtin(_) => {
+            Panic.panic("no item of its own is printed")
+        },
     }
 }
 
-fn function(cx: &Cx, r: prog::Fn) -> ast::Item with Alloc, Panic, Refuse {
+fn function(cx: &Cx, r: prog::Fn, s: Option<Spot>, line: u32) -> ast::Item with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let name = text(cx, r.core);
-    let (params, ret) = (params(cx, r.params), ty(cx, r.ret));
+    let (params, ret) = (params(cx, r.params, s), ty(cx, r.ret));
+    let ret_line = at(s.map(|s| s.ret(cx)));
     if let Some(l) = r.linkage {
         return ast::Item::Extern(ast::ExternDecl {
             abi: l.abi,
@@ -109,8 +158,20 @@ fn function(cx: &Cx, r: prog::Fn) -> ast::Item with Alloc, Panic, Refuse {
                 for &a in cx.types.atoms.at(l) { out.push(atom_name(cx, a)) };
                 out
             }),
-            link: l.link.map(|s| Buf::from_slice(cx.names.text(s))),
+            link: l.link.map(
+                |k| match k {
+                    Linked::Symbol(s) => ast::ExternLink::Symbol(symbol(cx, s)),
+                    Linked::Through(p) => ast::ExternLink::Through(text(cx, p)),
+                    Linked::Static { thread, sym, external } => ast::ExternLink::Static(ast::Store {
+                        thread,
+                        sym: sym.map(|s| symbol(cx, s)),
+                        external,
+                    }),
+                },
+            ),
             body: r.body.map(|b| block(cx, b)),
+            line,
+            ret_line,
         })
     };
     let requires: Buf<ast::Require> = Buf::new();
@@ -118,30 +179,58 @@ fn function(cx: &Cx, r: prog::Fn) -> ast::Item with Alloc, Panic, Refuse {
     ast::Item::Fn(ast::FnDecl {
         public: r.public,
         evaluable: r.evaluable,
+        promised: r.promised,
+        export: r.export.map(|s| symbol(cx, s)),
+        copies_const: r.evaluable is Evaluable::Implied
+            && r.from.is_some_and(|f| cx.hir.fn_row(f).evaluable is Evaluable::Declared),
         test: r.test,
         inline: r.inline,
         name,
-        caps: caps(cx, r.caps),
+        caps: caps(cx, r.caps, s),
         params,
         ret,
         limit: r.limit.map(|l| limit(cx, l)),
+        limit_line: if r.limit.is_some() { at(s.map(|s| s.limit())) } else { NOWHERE },
         requires,
         ensures: ensures(cx, r.ensures),
         body: block(cx, r.body.expect("a function reached has its body")),
-        tparams: tparams(cx, r.tparams),
+        tparams: tparams(cx, r.tparams, s),
+        line,
+        ret_line,
     })
 }
 
-fn effect(cx: &Cx, r: prog::Effect) -> ast::Item with Alloc, Panic, Refuse {
+fn symbol(cx: &Cx, s: Name) -> Buf<u8> with Alloc, Panic {
+    Buf::from_slice(cx.names.text(s))
+}
+
+fn effect(cx: &Cx, r: prog::Effect, s: Option<Spot>, line: u32) -> ast::Item with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let parents: Buf<String> = Buf::new();
     for &p in rows(&cx.prog.parents, r.parents) { parents.push(effect_name(cx, p)) };
+    let parent_lines: Buf<u32> = Buf::new();
+    if let Some(s) = s { for &p in &s.parents(cx) { parent_lines.push(place(p)) } };
     let ops: Buf<ast::OpDecl> = Buf::new();
     for &o in rows(&cx.prog.ops, r.ops) {
+        let s = s.map(|s| s.op(cx, o.name));
         ops.push(ast::OpDecl {
+            line: at(s.map(|s| s.place())),
             kind: o.kind,
             name: text(cx, o.name),
-            params: params(cx, o.params),
+            params: params(cx, o.params, s),
             ret: ty(cx, o.ret),
+            ret_line: at(s.map(|s| s.ret(cx))),
+            row_line: if let (Some(s), Some(es)) = (s, o.row) {
+                let ps: Buf<Place> = Buf::new();
+                for &e in cx.types.effects.at(es) { ps.push(s.row_atom(cx, e)) };
+                run(&ps, ps.len(), s.place())
+            } else {
+                NOWHERE
+            },
             row: o.row.map(|es| effect_names(cx, es)),
             terminates: o.terminates,
             ensures: ensures(cx, o.ensures),
@@ -150,20 +239,28 @@ fn effect(cx: &Cx, r: prog::Effect) -> ast::Item with Alloc, Panic, Refuse {
     ast::Item::Effect(ast::EffectDecl {
         name: text(cx, r.core),
         parents,
-        parent_lines: Buf::new(),
+        parent_lines,
         ops,
-        tparams: tparams(cx, r.tparams),
+        tparams: tparams(cx, r.tparams, s),
+        line,
     })
 }
 
-fn handler(cx: &Cx, r: prog::Handler) -> ast::Item with Alloc, Panic, Refuse {
+fn handler(cx: &Cx, r: prog::Handler, s: Option<Spot>, line: u32) -> ast::Item with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let clauses: Buf<ast::Clause> = Buf::new();
-    for &c in rows(&cx.prog.clauses, r.clauses) {
+    for &c in rows(&cx.prog.clauses, r.clauses), i in 0usize.. {
+        let s = s.map(|s| s.clause(cx, i, c.op));
         clauses.push(ast::Clause {
+            line: at(s.map(|s| s.place())),
             kind: c.kind,
             inline: c.inline,
             op: text(cx, c.op),
-            params: params(cx, c.params),
+            params: params(cx, c.params, s),
             cont: maybe(cx, c.cont),
             body: block(cx, c.body.expect("a handler reached has its clauses' bodies")),
         })
@@ -173,11 +270,12 @@ fn handler(cx: &Cx, r: prog::Handler) -> ast::Item with Alloc, Panic, Refuse {
     } else {
         (None, None)
     };
+    let finally_line = finally.as_ref().map_or(NOWHERE, |b| either(b.line, line));
     ast::Item::Handler(ast::HandlerDecl {
         name: text(cx, r.core),
         effect: effect_name(cx, r.effect),
-        caps: caps(cx, r.caps),
-        fields: params(cx, r.fields),
+        caps: caps(cx, r.caps, s),
+        fields: params(cx, r.fields, s),
         attrs: ast::HandlerAttrs {
             recv: r.recv,
             policy: r.policy,
@@ -190,22 +288,33 @@ fn handler(cx: &Cx, r: prog::Handler) -> ast::Item with Alloc, Panic, Refuse {
         clauses,
         finally,
         finally_cap,
-        tparams: tparams(cx, r.tparams),
+        tparams: tparams(cx, r.tparams, s),
         effect_args: tys(cx, r.args),
+        line,
+        finally_line,
+        args_line: args_line(cx, s, r.args),
     })
 }
 
-fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
+fn data(cx: &Cx, d: DataId, s: Option<Spot>, line: u32) -> ast::Item with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let r = cx.prog.data(d);
     match r.shape {
         Shape::Struct(fs) => {
             let fields: Buf<ast::Param> = Buf::new();
-            for f in rows(&cx.prog.fields, fs) { fields.push(param(cx, f.param)) };
+            for f in rows(&cx.prog.fields, fs), i in 0usize.. {
+                fields.push(param(cx, f.param, i, s))
+            };
             let invariant: Buf<ast::Require> = Buf::new();
             for &f in rows(&cx.prog.facts, r.invariant) { invariant.push(fact(cx, f)) };
             let drop = r.drop.map(|g| {
                 let body = block(cx, g.body.expect("a struct reached has its `drop`'s body"));
-                ast::DropDecl { caps: caps(cx, g.caps), body }
+                let line = either(body.line, line);
+                ast::DropDecl { caps: caps(cx, g.caps, s), body, line }
             });
             ast::Item::Struct(ast::StructDecl {
                 name: text(cx, r.core),
@@ -215,12 +324,14 @@ fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
                 affine: r.affine,
                 copy: r.copy,
                 align: r.align,
+                align_line: if r.align.is_some() { at(s.map(|s| s.align())) } else { NOWHERE },
                 unsafe_portable: listed(cx, r.unsafe_portable),
                 invariant,
                 fields,
                 on_abort: r.on_abort.map(|f| text(cx, cx.prog.fn_of(f).core)),
                 drop,
-                tparams: tparams(cx, r.tparams),
+                tparams: tparams(cx, r.tparams, s),
+                line,
             })
         },
         Shape::Enum(vs) => {
@@ -228,7 +339,11 @@ fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
             for v in rows(&cx.prog.variants, vs) {
                 let names: Buf<String> = Buf::new();
                 for f in rows(&cx.prog.fields, v.named) { names.push(text(cx, f.param.name)) };
+                let s = s.map(|s| s.variant(cx, v.name));
+                let n = cx.types.tys(v.fields).len();
                 variants.push(ast::VariantDecl {
+                    line: at(s.map(|s| s.place())),
+                    fields_line: s.map_or(NOWHERE, |s| run(&s.fields(cx), n, s.place())),
                     name: text(cx, v.core),
                     shown: shown(cx, v.core, v.name),
                     fields: tys(cx, v.fields),
@@ -243,28 +358,68 @@ fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
                 affine: r.affine,
                 copy: r.copy,
                 align: r.align,
+                align_line: if r.align.is_some() { at(s.map(|s| s.align())) } else { NOWHERE },
                 variants,
-                tparams: tparams(cx, r.tparams),
+                tparams: tparams(cx, r.tparams, s),
+                line,
             })
         },
     }
+}
+
+// The value of a `const`, from where it starts to the `;`, which ends it.
+fn const_body(cx: &Cx, b: BlockId, s: Option<Spot>) -> ast::Block with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
+    let to = block(cx, b);
+    let Some(p) = s.map(|s| s.place()) else { return to };
+    let (tail, hi) = (cx.core.block_of(b).tail, p.hi);
+    let lo = tail.map_or(p.lo, |n| cx.node_place(n).lo);
+    let (line, end) = Placing.block(Extent { lo, hi });
+    ast::Block { line, end, ..to }
+}
+
+// The places of the arguments of what the handler or the `canon` at `s` is for.
+fn args_line(cx: &Cx, s: Option<Spot>, args: List<TyId>) -> u32 with Alloc, Panic, Placing {
+    s.map_or(NOWHERE, |s| run(&s.args(cx), cx.types.tys(args).len(), s.place()))
 }
 
 fn listed(cx: &Cx, ns: Option<Span<Name>>) -> Option<Buf<String>> with Alloc, Panic {
     ns.map(|ns| texts(cx, rows(&cx.prog.names, ns)))
 }
 
-pub fn tparams(cx: &Cx, ps: Span<TParam>) -> Buf<ast::TypeParam> with Alloc, Panic, Refuse {
+fn tparams(cx: &Cx, ps: Span<TParam>, s: Option<Spot>) -> Buf<ast::TypeParam> with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let out: Buf<ast::TypeParam> = Buf::new();
     for p in rows(&cx.prog.tparams, ps) {
         let canon: Buf<ast::CanonBound> = Buf::new();
         for c in rows(&cx.prog.canon_bounds, p.canon) {
-            canon.push(ast::CanonBound { effect: effect_name(cx, c.effect), args: tys(cx, c.args) })
+            let line = at(s.map(|s| s.bound(cx, p.name, c.effect)));
+            let (effect, args) = (effect_name(cx, c.effect), tys(cx, c.args));
+            canon.push(ast::CanonBound { effect, args, line })
         };
+        let names = |n: usize, drops: Bool| {
+            let Some(s) = s else { return NOWHERE };
+            if n == 0 { return NOWHERE };
+            run(&s.bound_names(cx, p.name, drops), n, s.tparam(cx, p.name))
+        };
+        let traits_line = names(
+            p.reflect.map_or(0, |r| cx.types.effects.at(r.traits).len()),
+            false,
+        );
+        let drops_line = names(p.drops.map_or(0, |d| d.count()), true);
         let reflect = p.reflect.map(
             |r| ast::ReflectBound {
                 structs_only: r.structs_only,
                 traits: effect_names(cx, r.traits),
+                traits_line,
             },
         );
         let bound = ast::TypeBoundDecl {
@@ -278,18 +433,32 @@ pub fn tparams(cx: &Cx, ps: Span<TParam>) -> Buf<ast::TypeParam> with Alloc, Pan
             fix: p.fix,
             owned: p.owned,
             drops: listed(cx, p.drops),
+            drops_line,
             reflect,
             canon,
         };
         let default = p.default.map(|t| ty(cx, t));
-        out.push(ast::TypeParam { name: text(cx, p.name), bound, default })
+        let line = at(s.map(|s| s.tparam(cx, p.name)));
+        out.push(ast::TypeParam { name: text(cx, p.name), bound, default, line })
     };
     out
 }
 
-pub fn caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Alloc, Panic, Refuse {
+fn caps(cx: &Cx, l: List<CapParam>, s: Option<Spot>) -> Buf<ast::CapParam> with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let out: Buf<ast::CapParam> = Buf::new();
-    for &c in cx.types.caps.at(l) { out.push(cap_param(cx, c)) };
+    for &c in cx.types.caps.at(l) {
+        let line = at(s.map(|s| s.cap(cx, c)));
+        let to = cap_param(cx, c);
+        to.bound.line = at(s.and_then(|s| s.cap_bound(cx, c)));
+        // An atom without one has its effect's.
+        if s.is_some() { to.bound.written = to.bound.line != NOWHERE };
+        out.push(ast::CapParam { line, ..to })
+    };
     out
 }
 
@@ -391,11 +560,11 @@ fn term(cx: &Cx, t: Term) -> ast::FactTerm with Alloc, Panic {
     }
 }
 
-fn fact(cx: &Cx, f: Fact) -> ast::Require with Alloc, Panic {
-    ast::Require { lhs: term(cx, f.lhs), op: f.op, rhs: term(cx, f.rhs) }
+fn fact(cx: &Cx, f: Fact) -> ast::Require with Alloc, Panic, Placing {
+    ast::Require { lhs: term(cx, f.lhs), op: f.op, rhs: term(cx, f.rhs), line: here(f.whole) }
 }
 
-fn ensures(cx: &Cx, fs: Span<Fact>) -> Buf<ast::Ensure> with Alloc, Panic {
+fn ensures(cx: &Cx, fs: Span<Fact>) -> Buf<ast::Ensure> with Alloc, Panic, Placing {
     let out: Buf<ast::Ensure> = Buf::new();
     for &f in rows(&cx.prog.facts, fs) {
         let guard = f.guard.map(|(d, v, binder)| {
@@ -407,19 +576,31 @@ fn ensures(cx: &Cx, fs: Span<Fact>) -> Buf<ast::Ensure> with Alloc, Panic {
     out
 }
 
-pub fn params(cx: &Cx, ps: Span<Param>) -> Buf<ast::Param> with Alloc, Panic, Refuse {
+fn params(cx: &Cx, ps: Span<Param>, s: Option<Spot>) -> Buf<ast::Param> with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let out: Buf<ast::Param> = Buf::new();
-    for &p in rows(&cx.prog.params, ps) { out.push(param(cx, p)) };
+    for &p in rows(&cx.prog.params, ps), i in 0usize.. { out.push(param(cx, p, i, s)) };
     out
 }
 
-fn param(cx: &Cx, p: Param) -> ast::Param with Alloc, Panic, Refuse {
+// Parameter or field `p`, the `i`th of what is at `s`.
+fn param(cx: &Cx, p: Param, i: usize, s: Option<Spot>) -> ast::Param with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let held = match p.held {
         Held::No => ast::Held::No,
         Held::Task => ast::Held::Task,
         Held::Group(g) => ast::Held::Group(text(cx, g)),
     };
     let of = ty(cx, p.ty);
+    let found = s.map(|s| s.param(cx, i, p.name));
     ast::Param {
         name: text(cx, p.name),
         ty: of,
@@ -427,6 +608,8 @@ fn param(cx: &Cx, p: Param) -> ast::Param with Alloc, Panic, Refuse {
         keep: p.keep,
         mutable: p.mutable,
         out: p.out,
+        line: at(found.map(|f| f.0)),
+        ty_line: at(found.map(|f| f.1)),
     }
 }
 
@@ -455,7 +638,7 @@ fn fn_ty(cx: &Cx, f: FnTyId) -> ast::FnTy with Alloc, Panic, Refuse {
     }
 }
 
-fn origin(cx: &Cx, o: Origin) -> ast::OriginPath with Alloc, Panic {
+pub fn origin(cx: &Cx, o: Origin) -> ast::OriginPath with Alloc, Panic {
     let range = match o.range {
         Range::Whole => None,
         Range::At(t) => Some(ast::OriginRange::At(term(cx, t))),
@@ -512,6 +695,9 @@ pub fn ty(cx: &Cx, t: TyId) -> CoreTy with Alloc, Panic, Refuse {
         Ty::Simd(n, l) => CoreTy::Simd(len(cx, n), l),
         Ty::Mask(n, l) => CoreTy::Mask(len(cx, n), l),
         Ty::Array(n, u) => CoreTy::Array(len(cx, n), Box::new(ty(cx, u))),
+        // The checker says nothing of a type without a name (check::written).
+        Ty::Var(_) | Ty::Wrong if cx.broken() => CoreTy::Named(String::new(), None, Buf::new()),
         Ty::Var(_) => cx.later("a type that inference left open"),
+        Ty::Wrong => cx.later("a type that a fault left out"),
     }
 }

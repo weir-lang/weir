@@ -1,18 +1,25 @@
 // Values built (docs/surface.md §5, §11): structs, variants, tuples, ranges and `new`.
 use std::buf::{Buf};
+use std::string::{Display, String, joined};
 use elab::call::{weaken};
+use elab::cap::{Need, absent};
 use elab::constant::{is_constant};
 use elab::core::{Call, Callee, Cap, Init, New, NewInit, Node, NodeId, Stmt, Waiting, Written};
 use elab::cx::{Bound, Cx, Pending};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{ExprId};
 use elab::lower::{after, expr, wanted_form};
 use elab::name::{ALLOC, Fresh, NONE, Name, SELF_TY, tuple_core};
+use elab::naming;
+use elab::naming::{Sought};
 use elab::place::{constant, member, own, own_variant};
-use elab::prog::{Item};
+use elab::prog::{Field, Item, Shape};
 use elab::scope::{Resolved};
+use elab::show;
 use elab::types::{DataId, EffectId, NO_TYS, Region, Ty, TyId};
 use elab::update::{update};
+use elab::uses;
 use elab::view::{std_call};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
@@ -57,6 +64,15 @@ pub fn variant(
     args: Option<Span<ExprId>>,
     want: Option<TyId>,
 ) -> NodeId with Alloc, Panic, Refuse {
+    let named = cx.prog.variant(d, i).named;
+    if named.len != 0 {
+        let (v, fields) = (show::variant(cx, d, i), listed(cx, named));
+        return misbuilt(
+            cx,
+            args ?? Span::none(),
+            f"variant `{v}` names its fields, so its value is written with them: `{v} {{ {fields} }}`",
+        )
+    };
     let m = instance(cx, d, ts, None, want);
     if args.is_none() && cx.types.tys(m.targs).is_empty() {
         return cx.mk(Node::Variant(d, i), m.ty)
@@ -66,6 +82,30 @@ pub fn variant(
     cx.mk(Node::Call(Call { callee, targs: m.targs, caps: Span::none(), args }), m.ty)
 }
 
+// Tells that a value is not built so, its operands read all the same.
+fn misbuilt<T: Display>(cx: &mut Cx, args: Span<ExprId>, text: &T) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let n = cx.wrong(Rule::Type, text);
+    for k in 0..args.count() {
+        expr(cx, cx.hir.nth(args, k), None);
+    };
+    n
+}
+
+// `f: …, g: …`, as a literal gives the fields `fs`.
+fn listed(cx: &Cx, fs: Span<Field>) -> String with Alloc, Panic {
+    let out = String::new();
+    for f in rows(&cx.prog.fields, fs) {
+        if !out.is_empty() { out.push_str(", ") };
+        out.push_utf8_lossy(cx.names.text(f.param.name));
+        out.push_str(": …")
+    };
+    out
+}
+
 fn payload(cx: &mut Cx, d: DataId, i: u32, m: Made, args: Span<ExprId>) -> Span<NodeId> with
     Alloc,
     Panic,
@@ -73,9 +113,20 @@ fn payload(cx: &mut Cx, d: DataId, i: u32, m: Made, args: Span<ExprId>) -> Span<
 {
     let fields = cx.prog.variant(d, i).fields;
     let given: Buf<NodeId> = Buf::new();
+    let takes = cx.types.tys(fields).len();
+    if args.count() != takes {
+        let v = show::variant(cx, d, i);
+        cx.miscounted(f"variant `{v}`", takes, args.count())
+    };
     for k in 0..args.count() {
-        let declared = cx.types.tys(fields)[k];
-        given.push(value(cx, d, m, declared, cx.hir.nth(args, k)))
+        let e = cx.hir.nth(args, k);
+        given.push(
+            if let Some(&t) = cx.types.tys(fields).get(k) {
+                value(cx, d, m, t, e)
+            } else {
+                expr(cx, e, None)
+            },
+        )
     };
     cx.list(&given)
 }
@@ -96,28 +147,54 @@ pub fn placed(cx: &mut Cx, s: hir::StructLit, r: Option<Region>, want: Option<Ty
     Refuse,
 {
     let d = match named(cx, s.path) {
-        Item::Data(d) => d,
-        Item::Variant(d, i) => return named_variant(cx, s, d, i, r, want),
-        _ => cx.later("a literal of this path"),
+        Some(Item::Data(d)) if cx.prog.data(d).shape is Shape::Struct(_) => d,
+        Some(Item::Variant(d, i)) => return named_variant(cx, s, d, i, r, want),
+        found => {
+            if let Some(i) = found { cx.whole(i) };
+            no_literal(cx, s.path, found);
+            return cx.nothing()
+        },
     };
+    naming::built_here(cx, d, naming::last(cx, s.path), s.init.fields);
+    uses::inits(cx, d, 0, s.init.fields);
     let m = instance(cx, d, s.targs, r, want);
     let out: Buf<Init> = Buf::new();
     for k in 0..s.init.fields.count() {
         let f = rows(&cx.hir.inits, s.init.fields)[k];
-        let p = cx.prog.field_named(d, f.name).expect("the struct has the field").param;
-        out.push(init(cx, d, m, p.name, p.ty, f.value))
+        // Of a field `d` has not, or given twice, Core W's checker tells.
+        out.push(
+            if let Some(of) = cx.prog.field_named(d, f.name) {
+                init(cx, d, m, of.param.name, of.param.ty, f.value)
+            } else {
+                Init { name: f.name, value: expr(cx, f.value, None) }
+            },
+        )
     };
     if let Some(base) = s.init.base { return update(cx, d, m, &mut out, base) };
     let inits = defaulted(cx, d, &mut out);
     cx.mk(Node::Struct(d, m.targs, inits), m.ty)
 }
 
-// What the head of a braced literal names.
-fn named(cx: &mut Cx, p: hir::Path) -> Item with Alloc, Panic, Refuse {
-    if cx.hir.last(p) == (SELF_TY, true) { return Item::Data(own(cx)) };
-    if let Some((d, i)) = own_variant(cx, p) { return Item::Variant(d, i) };
-    let Some(Resolved::Item(i)) = cx.resolve(p) else { cx.later("a literal of this path") };
-    i
+// What the head of a braced literal names, if it is an item.
+fn named(cx: &mut Cx, p: hir::Path) -> Option<Item> with Alloc, Panic, Refuse {
+    if cx.hir.last(p) == (SELF_TY, true) { return Some(Item::Data(own(cx)?)) };
+    if let Some((d, i)) = own_variant(cx, p) { return Some(Item::Variant(d, i)) };
+    if let Some(Resolved::Item(i)) = cx.resolve(p) { Some(i) } else { None }
+}
+
+// Tells that `p`, the head of a braced literal, which is `found`, names no struct and no variant.
+fn no_literal(cx: &mut Cx, p: hir::Path, found: Option<Item>) with Alloc, Panic {
+    let (last, alone) = cx.hir.last(p);
+    let at = naming::last(cx, p);
+    if found.is_none() && !alone { return naming::path(cx, p) };
+    if alone && naming::ambiguous(cx, last, at) { return };
+    let hint = naming::path_hint(cx, p);
+    let text = String::from_fmt(f"unknown struct or variant `{show::name(cx, last)}`{hint}");
+    if alone && hint.is_empty() {
+        naming::lacks(cx, last, at, Sought::Owner, &text)
+    } else {
+        cx.fault(Rule::Name, at, &text)
+    }
 }
 
 // `V { f: e, … }`, `V` variant `i` of `d`: its payload in declared order. Where the operands are
@@ -130,17 +207,56 @@ fn named_variant(
     r: Option<Region>,
     want: Option<TyId>,
 ) -> NodeId with Alloc, Panic, Refuse {
-    let m = instance(cx, d, s.targs, r, want);
     let declared = cx.prog.variant(d, i).named;
+    if let Some(text) = no_braces(cx, s.init, d, i) {
+        let n = cx.wrong(Rule::Type, &text);
+        for k in 0..s.init.fields.count() {
+            let f = rows(&cx.hir.inits, s.init.fields)[k];
+            expr(cx, f.value, None);
+        };
+        return n
+    };
+    let m = instance(cx, d, s.targs, r, want);
+    uses::inits(cx, d, i, s.init.fields);
     // Each value given with its place in the payload.
     let given: Buf<(usize, NodeId)> = Buf::new();
+    let failed = false;
     for k in 0..s.init.fields.count() {
         let f = rows(&cx.hir.inits, s.init.fields)[k];
         let fields = rows(&cx.prog.fields, declared);
-        let at = fields.iter().position(|p| p.param.name == f.name).expect("the variant has it");
-        let of = fields[at].param.ty;
-        given.push((at, value(cx, d, m, of, f.value)))
+        let at = fields.iter().position(|p| p.param.name == f.name);
+        let there = at.map(|at| (at, fields[at].param.ty));
+        let Some((at, of)) = there else {
+            expr(cx, f.value, None);
+            let (v, name) = (show::variant(cx, d, i), show::name(cx, f.name));
+            cx.fault(Rule::Name, cx.named_at(f.name, f.at), f"variant `{v}` has no field `{name}`");
+            failed = true;
+            continue
+        };
+        let v = value(cx, d, m, of, f.value);
+        if given.iter().any(|g| g.0 == at) {
+            let name = show::name(cx, f.name);
+            let place = cx.named_at(f.name, f.at);
+            cx.fault(Rule::Name, place, f"field `{name}` is given twice");
+            failed = true
+        } else {
+            given.push((at, v))
+        }
     };
+    let lacks: Buf<String> = Buf::new();
+    for p in rows(&cx.prog.fields, declared), k in 0.. {
+        if p.default.is_some() || given.iter().any(|g| g.0 == k) { continue };
+        lacks.push(String::from_fmt(f"`{show::name(cx, p.param.name)}`"))
+    };
+    if !lacks.is_empty() {
+        let s = if lacks.len() == 1 { "" } else { "s" };
+        let v = show::variant(cx, d, i);
+        return cx.wrong(
+            Rule::Type,
+            f"this `{v}` literal does not give field{s} {joined(&lacks[..], ", ")}",
+        )
+    };
+    if failed { return cx.nothing() };
     let (last, in_order) = (0usize, true);
     for &(at, v) in &given {
         if stays(cx, v) { continue };
@@ -165,6 +281,28 @@ fn named_variant(
     let call = Call { callee: Callee::Variant(d, i), targs: m.targs, caps: Span::none(), args };
     let v = cx.mk(Node::Call(call), m.ty);
     after(cx, from, v)
+}
+
+// Why a value of variant `i` of `d` is not written with the braces `init`.
+fn no_braces(cx: &Cx, init: hir::Inits, d: DataId, i: u32) -> Option<String> with Alloc, Panic {
+    let v = cx.prog.variant(d, i);
+    if v.named.len != 0 && init.base.is_none() { return None };
+    let shown = show::variant(cx, d, i);
+    let n = cx.types.tys(v.fields).len();
+    Some(
+        if n == 0 {
+            String::from_fmt(f"variant `{shown}` has no fields: its value is its name, `{shown}`")
+        } else if v.named.len == 0 {
+            let holes = String::new();
+            for k in 0..n { holes.push_str(if k == 0 { "…" } else { ", …" }) };
+            String::from_fmt(f"variant `{shown}` has fields by position: write `{shown}({holes})`")
+        } else {
+            let e = show::item(cx, Item::Data(d));
+            String::from_fmt(
+                f"`..base` gives a struct's other fields, and `{shown}` is a variant, which a value of `{e}` may not hold: `match` on it and give each field",
+            )
+        },
+    )
 }
 
 // Whether nothing tells where `n` is evaluated: a value written out that holds no struct, whose
@@ -196,15 +334,47 @@ pub fn positional(
     args: Span<ExprId>,
     want: Option<TyId>,
 ) -> NodeId with Alloc, Panic, Refuse {
+    let fs = cx.prog.fields_of(d);
+    if !is_positional(cx, d) || args.len != fs.len {
+        let text = no_parentheses(cx, d, fs, args.len);
+        return misbuilt(cx, args, &text)
+    };
     let m = instance(cx, d, ts, None, want);
     let out: Buf<Init> = Buf::new();
-    let fs = cx.prog.fields_of(d);
     for k in 0..args.count() {
         let p = rows(&cx.prog.fields, fs)[k].param;
         out.push(init(cx, d, m, p.name, p.ty, cx.hir.nth(args, k)))
     };
     let inits = defaulted(cx, d, &mut out);
     cx.mk(Node::Struct(d, m.targs, inits), m.ty)
+}
+
+// Why no value of struct `d`, of fields `fs`, is written `N(…)` with `given` operands.
+fn no_parentheses(cx: &mut Cx, d: DataId, fs: Span<Field>, given: u32) -> String with Alloc, Panic {
+    let n = show::item(cx, Item::Data(d));
+    if is_positional(cx, d) {
+        let s = if fs.len == 1 { "" } else { "s" };
+        return String::from_fmt(f"tuple struct `{n}` has {fs.len} field{s}; `{n}(…)` gives {given}")
+    };
+    // Its fields are not named to one who may not write them.
+    let hidden = cx.prog.data(d).file != cx.here.file
+        && rows(&cx.prog.fields, fs).iter().any(|f| !f.public);
+    if hidden {
+        return String::from_fmt(
+            f"struct `{n}` names its fields, so `{n}(…)` builds none: build it with what its module offers",
+        )
+    };
+    let fields = listed(cx, fs);
+    String::from_fmt(
+        f"struct `{n}` names its fields, so its value is written with them: `{n} {{ {fields} }}`",
+    )
+}
+
+// Whether the fields of struct `d` are its positions': it is built by `N(…)`, a tuple's by `(…)`.
+pub fn is_positional(cx: &mut Cx, d: DataId) -> Bool with Alloc, Panic {
+    let first = cx.names.position(0);
+    let Some(f) = rows(&cx.prog.fields, cx.prog.fields_of(d)).first() else { return false };
+    f.param.name == first
 }
 
 fn init(cx: &mut Cx, d: DataId, m: Made, name: Name, declared: TyId, e: ExprId) -> Init with
@@ -238,18 +408,23 @@ fn value(cx: &mut Cx, d: DataId, m: Made, declared: TyId, e: ExprId) -> NodeId w
 }
 
 // A literal's fields: those given, then the default of each it does not give.
-fn defaulted(cx: &mut Cx, d: DataId, given: &mut Buf<Init>) -> Span<Init> with Alloc, Panic {
+fn defaulted(cx: &mut Cx, d: DataId, given: &mut Buf<Init>) -> Span<Init> with
+    Alloc,
+    Panic,
+    Refuse,
+{
     let fs = cx.prog.fields_of(d);
     let written = given.len();
     for k in 0..fs.count() {
         let f = rows(&cx.prog.fields, fs)[k];
-        let Some(c) = f.default else { continue };
-        let there = false;
-        for g in &given[..written] { if g.name == f.param.name { there = true } };
-        if !there {
-            let value = constant(cx, c, None);
-            given.push(Init { name: f.param.name, value })
-        }
+        if given[..written].iter().any(|g| g.name == f.param.name) { continue };
+        let Some(c) = f.default else {
+            let (of, field) = (show::item(cx, Item::Data(d)), show::name(cx, f.param.name));
+            cx.told_below("W-Arity", f"this `{of}` literal does not give field `{field}`");
+            continue
+        };
+        let value = constant(cx, c, None);
+        given.push(Init { name: f.param.name, value })
     };
     put(&mut cx.core.inits, &given[..])
 }
@@ -260,6 +435,13 @@ pub fn tuple(cx: &mut Cx, es: Span<ExprId>, want: Option<TyId>) -> NodeId with
     Panic,
     Refuse,
 {
+    if !(es.len in 2..=6) {
+        return misbuilt(
+            cx,
+            es,
+            f"a tuple has 2 to 6 components, not {es.len}: name a struct instead",
+        )
+    };
     let Some(Item::Data(d)) = cx.prog.item(tuple_core(es.len)) else { cx.later("a tuple") };
     positional(cx, d, None, es, want)
 }
@@ -301,7 +483,6 @@ pub fn served(cx: &Cx, c: Cap) -> Region with Panic {
 pub fn serving(cx: &mut Cx, written: Option<hir::Cap>, want: Option<Region>) -> Serving with
     Alloc,
     Panic,
-    Refuse,
 {
     if let Some(c) = written {
         let cap = cx.cap_given(c);
@@ -313,7 +494,10 @@ pub fn serving(cx: &mut Cx, written: Option<hir::Cap>, want: Option<Region>) -> 
     let here = cx.ambient();
     let region = if open { here } else { want ?? here };
     if let Some(cap) = serves(cx, alloc, region) { return Serving { cap, region, waits: false } };
-    if !open { cx.later("an allocation in a region no `Alloc` serves") };
+    if !open {
+        absent(cx, Need { region: Some(region), ..Need::of(alloc) });
+        return Serving { cap: Cap::Name(ALLOC), region, waits: false }
+    };
     let region = want ?? cx.infer.fresh_region(here);
     Serving { cap: Cap::Name(NONE), region, waits: true }
 }
@@ -325,13 +509,8 @@ pub fn serves(cx: &Cx, alloc: EffectId, r: Region) -> Option<Cap> {
 
 // The innermost capability in scope that `fits` and whose handler has not moved.
 pub fn innermost(cx: &Cx, fits: fn(&Bound) -> Bool) -> Option<Cap> {
-    for c in cx.here.caps.iter().rev() { if fits(c) && is_live(cx, c) { return Some(c.cap) } };
+    for c in cx.here.caps.iter().rev() { if fits(c) && cx.is_live(c) { return Some(c.cap) } };
     None
-}
-
-fn is_live(cx: &Cx, c: &Bound) -> Bool {
-    let Some(o) = c.owner else { return true };
-    !cx.here.moved.contains(&o)
 }
 
 // Allocation `form` of type `ty`, which takes `s`: made now, or once its region is known.
@@ -343,7 +522,7 @@ pub fn allocate(cx: &mut Cx, s: Serving, form: Node, ty: TyId) -> NodeId with Al
     while 0 < i {
         i -= 1;
         let c = cx.here.caps[i];
-        if c.effect == alloc && is_live(cx, &c) {
+        if c.effect == alloc && cx.is_live(&c) {
             if let Some(r) = c.region { cx.here.serving.push((r, c.cap)) }
         }
     };
@@ -353,8 +532,9 @@ pub fn allocate(cx: &mut Cx, s: Serving, form: Node, ty: TyId) -> NodeId with Al
     cx.mk(Node::Waits(Waiting::Alloc(row)), ty)
 }
 
-// What an allocation that waited is, its region settled.
-pub fn allocated(cx: &Cx, row: u32) -> Node with Panic, Refuse {
+// What an allocation that waited is, its region settled; that nothing serves it is told at the
+// expression being read.
+pub fn allocated(cx: &mut Cx, row: u32) -> Node with Alloc, Panic {
     let p = cx.here.pending[usize::from(row)];
     let region = cx.infer.settled_region(p.region);
     for i in p.from..p.to {
@@ -366,7 +546,9 @@ pub fn allocated(cx: &Cx, row: u32) -> Node with Panic, Refuse {
             n => n,
         }
     };
-    cx.later("an allocation in a region no `Alloc` serves")
+    let alloc = cx.prelude_effect(ALLOC);
+    absent(cx, Need { region: Some(region), ..Need::of(alloc) });
+    p.form
 }
 
 // What a box is expected to hold, and its region.
@@ -396,13 +578,13 @@ pub fn new(cx: &mut Cx, n: hir::NewExpr, want: Option<TyId>) -> NodeId with Allo
             (targs, init, cx.ty(v))
         },
         hir::New::Args(args) => {
-            let (d, i) = variant_named(cx, n.path);
+            let Some((d, i)) = variant_named(cx, n.path) else { return cx.nothing() };
             let m = instance(cx, d, n.targs, Some(s.region), held);
             let args = payload(cx, d, i, m, args);
             (m.targs, NewInit::Variant(d, i, Some(args)), m.ty)
         },
         hir::New::Bare => {
-            let (d, i) = variant_named(cx, n.path);
+            let Some((d, i)) = variant_named(cx, n.path) else { return cx.nothing() };
             let m = instance(cx, d, n.targs, Some(s.region), held);
             // Written with parentheses where it takes type arguments, as outside a `new`.
             let args = if cx.types.tys(m.targs).is_empty() { None } else { Some(Span::none()) };
@@ -412,12 +594,20 @@ pub fn new(cx: &mut Cx, n: hir::NewExpr, want: Option<TyId>) -> NodeId with Allo
     boxed(cx, s, Node::New(New { cap: s.cap, targs, init }), ty, want)
 }
 
-fn variant_named(cx: &mut Cx, p: hir::Path) -> (DataId, u32) with Alloc, Panic, Refuse {
-    if let Some(v) = own_variant(cx, p) { return v };
-    let Some(Resolved::Item(Item::Variant(d, i))) = cx.resolve(p) else {
-        cx.later("a `new` of this path")
+// The variant `new` is given; none where that is told.
+fn variant_named(cx: &mut Cx, p: hir::Path) -> Option<(DataId, u32)> with Alloc, Panic, Refuse {
+    if let Some(v) = own_variant(cx, p) { return Some(v) };
+    let found = cx.resolve(p);
+    if let Some(Resolved::Item(Item::Variant(d, i))) = found { return Some((d, i)) };
+    let (last, alone) = cx.hir.last(p);
+    let at = naming::last(cx, p);
+    if found.is_none() && !alone {
+        naming::path(cx, p)
+    } else if !naming::ambiguous(cx, last, at) {
+        let last = show::name(cx, last);
+        cx.fault(Rule::Name, at, f"`{last}` is not a variant")
     };
-    (d, i)
+    None
 }
 
 // `Box::new(e)`.

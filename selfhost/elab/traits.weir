@@ -3,23 +3,30 @@
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{String};
-use ast::{Destr, Kind, Policy, Recv as Receiving};
+use ast::{BoundAttr, BoundOptIn, Destr, Kind, Policy, Recv as Receiving};
+use diag::{Diagnostic};
 use elab::bounds::{bound, facts};
 use elab::core::{FnId, HandlerId};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
-use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Recv, TBound};
+use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Path, Recv, TBound};
 use elab::forward;
-use elab::name::{Name, NONE, SELF_PARAM, SELF_PARAM_TY, SELF_TY};
+use elab::name::{Name, NONE, SELF_PARAM, SELF_PARAM_TY, SELF_TY, WILD};
+use elab::naming;
 use elab::prog::{Answer, Canon, CanonBound, Clause, Effect, Handler, HandlerText, Held, Item, Op};
-use elab::prog::{CanonId, Param, Sort, TParam, Trait};
+use elab::prog::{CanonId, Kin, PRELUDE, Param, Sort, TParam, Trait};
 use elab::rowtab;
 use elab::rowtab::{Has, RowImpl, Slot, enter_impl, has_row, leave};
 use elab::scope::{Resolved};
-use elab::sig::{Signed, add_method, head_of, mangle, order};
+use elab::show;
+use elab::sig::{Signed, add_method, head_of, item_at, mangle, order};
 use elab::sig_ty::{Binders, Reading, Site, effect as effect_named, in_signature, is_rowful, row};
-use elab::sig_ty::{bounding, names_region, tparams, ty, tys};
+use elab::sig_ty::{atom_place, bounding, impl_drops, is_bare, names_region, tparams, ty, tys};
+use elab::template;
 use elab::types::{Binds, CapParam, EffectId, Leaves, NO_BOUND, REGIONS, Region, Ty, TyId, UNIT};
+use elab::types::{WRONG};
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 
@@ -133,8 +140,9 @@ pub fn header(cx: &mut Cx, e: EffectId, text: hir::Item) with Alloc, Panic, Refu
             let h = cx.hir.effects[usize::from(h)];
             let ps = tparams(cx, h.tparams, Span::none(), in_signature(h.tparams), &mut b);
             cx.prog.effects.at_mut(e).tparams = ps;
-            if let Some(d) = h.default {
-                let d = bound(cx, e, d, Site::Clauses);
+            if let Some((at, d)) = h.default {
+                if conflicts(cx, h.name, at, d) { return };
+                let d = bound(cx, e, d, Site::Handler);
                 cx.prog.effects.at_mut(e).default = d
             }
         },
@@ -148,6 +156,27 @@ pub fn header(cx: &mut Cx, e: EffectId, text: hir::Item) with Alloc, Panic, Refu
         },
         _ => Panic.panic("an effect or a trait"),
     }
+}
+
+// Whether `d`, the default bound of effect `e`, written at `at`, says two things that no bound may
+// say together, which is told.
+fn conflicts(cx: &mut Cx, e: Name, at: Place, d: hir::Bound) -> Bool with Alloc, Panic {
+    let attrs = rows(&cx.hir.attrs, d.attrs);
+    let clash: Option<(Str, Str)> = None;
+    for &o in rows(&cx.hir.opt_ins, d.opt_in) {
+        let (met, both) = match o {
+            BoundOptIn::Migrates => (attrs.iter().any(
+                |a| *a is BoundAttr::Any,
+            ), ("migrates", "any")),
+            BoundOptIn::Cross => (attrs.iter().any(|a| *a is BoundAttr::Local), ("cross", "local")),
+        };
+        if met && clash.is_none() { clash = Some(both) }
+    };
+    let Some((opt_in, instead)) = clash else { return false };
+    let name = show::name(cx, e);
+    let text = f"the default of `{name}` declares both `{opt_in}` and `{instead}`";
+    cx.fault(Rule::Type, at, text);
+    true
 }
 
 // A parameter without bounds.
@@ -183,12 +212,72 @@ pub fn effect(cx: &mut Cx, e: EffectId, n: Named, fns: &mut Buf<Signed>) with Al
     }
 }
 
-fn effect_ops(cx: &mut Cx, e: EffectId, h: hir::Effect) with Alloc, Panic, Refuse {
-    let parents: Buf<EffectId> = Buf::new();
+// The effects that `e`, written `h`, includes: declared ones, with no type parameters on either
+// side, and never itself through one of them, where it includes none. Any other is told.
+fn included(cx: &mut Cx, e: EffectId, h: hir::Effect) -> Buf<EffectId> with Alloc, Panic, Refuse {
+    let out: Buf<EffectId> = Buf::new();
+    let child = show::name(cx, h.name);
+    let whole = true;
     for i in 0..h.parents.count() {
         let p = rows(&cx.hir.paths, h.parents)[i];
-        parents.push(effect_named(cx, p))
+        let shown = naming::written(cx, p);
+        let Some(q) = effect_named(cx, p) else {
+            naming::unknown_as(
+                cx,
+                p,
+                String::from_fmt(f"effect `{child}` includes unknown effect `{shown}`"),
+            );
+            continue
+        };
+        let of = cx.prog.effect(q);
+        let text = if of.of_trait.is_some() {
+            String::from_fmt(f"`{shown}` is a trait; an effect includes only a declared effect")
+        } else if of.order.file == PRELUDE.file {
+            String::from_fmt(
+                f"`{shown}` is a root effect of the prelude; an effect includes only a declared effect",
+            )
+        } else if h.tparams.len != 0 || of.tparams.len != 0 {
+            String::from_fmt(
+                f"effect `{child}` includes `{shown}`; an effect with type parameters neither includes nor is included",
+            )
+        } else if reaches(cx, q, e) {
+            whole = false;
+            String::from_fmt(
+                f"effect `{child}` includes `{shown}`, which includes it: inclusion has no cycles",
+            )
+        } else {
+            out.push(q);
+            continue
+        };
+        cx.fault(Rule::Type, naming::whole(cx, p), &text)
     };
+    if whole { out } else { Buf::new() }
+}
+
+// Whether effect `from` is `to` or includes it, as their declarations are written.
+fn reaches(cx: &mut Cx, from: EffectId, to: EffectId) -> Bool with Alloc, Panic {
+    let met: Buf<EffectId> = Buf::from_slice(&[from]);
+    let next = 0usize;
+    while next < met.len() {
+        let e = met[next];
+        next += 1;
+        if e == to { return true };
+        let of = cx.prog.effect(e);
+        if of.order.file == PRELUDE.file || of.tparams.len != 0 { continue };
+        let hir::Item::Effect(h) = item_at(cx, of.order) else { continue };
+        let parents = cx.hir.effects[usize::from(h)].parents;
+        for i in 0..parents.count() {
+            let p = rows(&cx.hir.paths, parents)[i];
+            let r = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, of.file, p);
+            let Some(Resolved::Item(Item::Effect(q))) = r else { continue };
+            if cx.prog.effect(q).tparams.len == 0 && !met.contains(&q) { met.push(q) }
+        }
+    };
+    false
+}
+
+fn effect_ops(cx: &mut Cx, e: EffectId, h: hir::Effect) with Alloc, Panic, Refuse {
+    let parents = included(cx, e, h);
     let r = in_signature(h.tparams);
     let out: Buf<Op> = Buf::new();
     for i in 0..h.ops.count() {
@@ -205,7 +294,7 @@ fn effect_ops(cx: &mut Cx, e: EffectId, h: hir::Effect) with Alloc, Panic, Refus
             params.push(of)
         };
         let ret = if let Some(t) = o.ret { ty(cx, t, r) } else { UNIT };
-        let ensures = facts(cx, o.ensures, r, ret);
+        let ensures = facts(cx, o.ensures, Reading { params: o.params, ..r }, ret);
         out.push(Op {
             name: o.name,
             kind: o.kind ?? Kind::Tail,
@@ -244,12 +333,32 @@ fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Alloc, Panic, Refuse 
     let r = in_signature(t.tparams);
     r.self_ty = Some(this);
     let out: Buf<Op> = Buf::new();
+    for x in &Buf::from_slice(rows(&cx.hir.names, t.types)), k in 0.. {
+        let before = rows(&cx.hir.names, t.types)[..k].contains(x);
+        if !before && !rows(&cx.hir.tparams, t.tparams).iter().any(|p| p.name == *x) { continue };
+        let (x, tr) = (show::name(cx, *x), show::name(cx, t.name));
+        cx.fault(Rule::Name, cx.named_at(t.name, t.at), f"`{x}` is declared twice in trait `{tr}`")
+    };
+    for c in &Buf::from_slice(rows(&cx.hir.consts, t.consts)) {
+        if c.name != WILD { continue };
+        let text = "a `const _` is an item of its module, never of a trait";
+        cx.fault(Rule::Name, cx.named_at(c.name, c.at), text)
+    };
     // What an installation supplies: each effect a method's row names, once.
     let supplied: Buf<EffectId> = Buf::new();
     let in_row: Buf<Name> = Buf::new();
     for k in 0..t.methods.count() {
         let m = rows(&cx.hir.fns, t.methods)[k];
-        if m.body.is_some() || m.tparams.len != 0 { continue };
+        if m.body.is_some() { continue };
+        if m.tparams.len != 0 {
+            if m.terminates || m.ensures.len != 0 {
+                let at = naming::from_last(cx, b"fn", cx.named_at(m.name, m.at));
+                at.hi = m.whole.hi;
+                let text = "a trait method with type parameters is no op of the trait, so no canonical clause of it is checked to terminate or to establish result facts: drop `terminates` and `ensures`";
+                cx.fault(Rule::Type, at, text)
+            };
+            continue
+        };
         r.recv = m.recv.is_some();
         let params: Buf<Param> = Buf::new();
         if let Some(v) = m.recv { params.push(receiver(cx, v, this)) };
@@ -260,18 +369,22 @@ fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Alloc, Panic, Refuse 
             params.push(of)
         };
         let ret = if let Some(x) = m.ret { ty(cx, x, r) } else { UNIT };
-        let b = Binders::new(Site::Clauses);
+        let b = Binders::new(Site::Method);
         let (atoms, own) = without_own(cx, m.row, t.row);
         if own { in_row.push(m.name) };
         row(cx, atoms, r, &mut b);
         let effects: Buf<EffectId> = Buf::new();
-        for c in &b.caps {
+        for &c in &b.caps {
+            if cx.prog.effect(c.effect).of_trait.is_some() {
+                names_trait(cx, m.name, atoms, c, &b);
+                continue
+            };
             if !effects.contains(&c.effect) { effects.push(c.effect) };
             if !supplied.contains(&c.effect) { supplied.push(c.effect) }
         };
         let kind = Kind::Tail;
         for &x in &effects { if may_abort(cx, x) { kind = Kind::Fallible } };
-        let ensures = facts(cx, m.ensures, r, ret);
+        let ensures = facts(cx, m.ensures, Reading { params: m.params, ..r }, ret);
         out.push(Op {
             name: m.name,
             kind,
@@ -307,6 +420,23 @@ fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Alloc, Panic, Refuse 
     t.effects = effects;
     t.in_row = in_row;
     row.of_trait = Some(t)
+}
+
+// Tells that the row `atoms` of trait method `m`, which binds `b`, names a trait by capability `c`.
+fn names_trait(cx: &mut Cx, m: Name, atoms: Span<Atom>, c: CapParam, b: &Binders) with
+    Alloc,
+    Panic,
+{
+    let (tr, m) = (show::name(cx, cx.prog.effect(c.effect).name), show::name(cx, m));
+    let of = match cx.types.tys(c.args) {
+        [t, ..] => show::shown(cx, *t),
+        [] => String::from_str("T"),
+    };
+    let Some(at) = b.written_at(c.name) else { return };
+    let atom = rows(&cx.hir.atoms, atoms).iter().find(|a| a.at == at).copied();
+    let Some(atom) = atom else { return };
+    let text = f"the row of trait method `{m}` names trait `{tr}`, which an installation cannot supply: bound the impl's type parameter instead (`impl<{of}: {tr}>`), whose methods take `{tr}` from the bound";
+    cx.fault(Rule::Type, atom_place(cx, atom), text)
 }
 
 // A method's row without `Self::E`, the row its trait declares, and whether it was there: what
@@ -352,6 +482,15 @@ fn provided(cx: &mut Cx, e: EffectId, i: u32, t: hir::Trait, fns: &mut Buf<Signe
         let r = FnRow(t.methods.at + k);
         let m = cx.hir.fn_row(r);
         if m.body.is_none() { continue };
+        let methods = rows(&cx.hir.fns, t.methods);
+        let twice = methods.iter().any(|o| o.name == m.name && (o.body.is_none() || o.at < m.at))
+            || rows(&cx.hir.consts, t.consts).iter().any(|c| c.name == m.name);
+        if twice {
+            let at = cx.named_at(m.name, m.at);
+            let name = show::name(cx, m.name);
+            cx.fault(Rule::Name, at, f"method `{name}` is declared more than once");
+            continue
+        };
         let core = cx.names.joined(of.core, m.name);
         let id = add_method(cx, of.file, order(of.file, i, part), core, r, this);
         part += 1;
@@ -406,8 +545,21 @@ fn instance(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Binds with Alloc, Pan
 pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Alloc, Panic, Refuse {
     let hir::Item::Handler(row_of) = text else { return };
     let h = cx.hir.handlers[usize::from(row_of)];
+    // One with its shape is a function (elab::template).
+    if template::is_generic(cx, row_of) {
+        template::rest(cx, h);
+        cx.give_up()
+    };
+    // One that was read without its clause `_` answers less than it is written to (elab::generic).
+    let short = cx.faults.iter().any(|d| {
+        d.code == Rule::EffectGeneric.name()
+            && d.at.file == cx.here.file.0
+            && h.whole.lo <= d.at.lo
+            && d.at.hi <= h.whole.hi
+    });
+    if short { cx.prog.blame(Item::Handler(id)) };
     let r = in_signature(h.tparams);
-    let b = Binders::new(Site::Clauses);
+    let b = Binders::new(Site::Handler);
     for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
     for p in rows(&cx.hir.params, h.fields) { b.taken.push(p.name) };
     row(cx, h.row, r, &mut b);
@@ -420,20 +572,26 @@ pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Alloc, Panic, R
         of.out = p.out;
         fields.push(of)
     };
-    let e = effect_named(cx, h.effect);
+    let Some(e) = effect_named(cx, h.effect) else {
+        let of = cx.resolve(h.effect);
+        if !(of is None | Some(Resolved::Item(Item::Row(_)))) {
+            cx.later("a handler of what is no effect")
+        };
+        naming::unknown(cx, h.effect, "effect", &String::new());
+        cx.give_up()
+    };
     let args = tys(cx, h.args, r);
     let answer = if let Some(t) = h.answer { Answer::Declared(ty(cx, t, r)) } else { Answer::Open };
     // The capability it serves the region of is written as the row's atom, or by its name.
     let serves = if let Some(n) = h.serves {
-        let alone = [n];
-        let p = hir::Path { segs: put(&mut cx.hir.names, &alone) };
+        let p = cx.hir.path(&[n], h.at);
         Some(b.cap_of(cx, p) ?? n)
     } else {
         None
     };
     let written = h.clauses;
     if let Some(to) = h.forward {
-        written = forward::clauses(cx, h, e, &b, to);
+        written = forward::clauses(cx, h, e, args, &b, to);
         cx.hir.handlers[usize::from(row_of)].clauses = written
     };
     let clauses = clause_heads(cx, e, args, written, r);
@@ -476,7 +634,8 @@ pub fn clause_heads(
             let of = if let Some(t) = p.ty {
                 ty(cx, t, r)
             } else {
-                let of = rows(&cx.prog.params, o.params)[k].ty;
+                // Core W tells of one its op has not.
+                let of = rows(&cx.prog.params, o.params).get(k).map(|p| p.ty) ?? WRONG;
                 cx.types.subst(of, &at)
             };
             params.push(clause_param(cx, p, of))
@@ -536,22 +695,28 @@ pub fn implement(
 ) with Alloc, Panic, Refuse {
     let h = cx.hir.impls[usize::from(m)];
     let (p, args) = h.of.expect("a trait's `impl`");
+    outside(cx, h);
+    let found = effect_named(cx, p);
+    let of_trait = if let Some(e) = found { cx.prog.effect(e).of_trait } else { None };
+    let (Some(e), Some(tr)) = (found, of_trait) else {
+        naming::unknown(cx, p, "trait", &String::new());
+        cx.give_up()
+    };
     // The name counts whether or not the rest is refused, as it does for the `impl`s after it.
     let core = if let Some(n) = h.name {
         mangle(cx, f, n)
     } else if h.alias.is_some() {
         NONE
     } else {
-        let tr = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, f, p);
-        let Some(Resolved::Item(Item::Effect(e))) = tr else { cx.later("a trait not found") };
         let base = cx.prog.effect(e).core;
         let of = head_of(cx, h.ty, h.tparams) ?? cx.names.of(b"Ty");
         let base = cx.names.joined(base, of);
         named.next(cx, base)
     };
     if core != NONE { cx.here.unit = core };
-    let e = effect_named(cx, p);
+    impl_drops(cx, h.tparams, &binders(cx, h));
     let target = ty(cx, h.ty, in_signature(h.tparams));
+    if target == WRONG { cx.give_up() };
     let r = in_signature(h.tparams);
     r.self_ty = Some(target);
     r.types = h.types;
@@ -560,8 +725,26 @@ pub fn implement(
         let t = rows(&cx.hir.type_lists, args)[k];
         of.push(ty(cx, t, r))
     };
+    for k in 0..h.methods.count() {
+        let ws = rows(&cx.hir.fns, h.methods)[k].wheres;
+        if ws.len == 0 { continue };
+        let w = rows(&cx.hir.wheres, ws)[0];
+        let text = "a trait impl's method takes its trait method's bounds: write the `where` on the trait";
+        cx.fault(Rule::Type, Place { hi: w.end, ..cx.named_at(w.owner, w.at) }, text)
+    };
+    if h.name.is_some() || h.alias.is_some() {
+        let generic = rows(&cx.hir.fns, h.methods).iter().find(|m| m.tparams.len != 0).copied();
+        if let Some(m) = generic {
+            let text = "a named impl, and an impl naming one, implements no method with type parameters of its own: write the method in an `impl Tr for T` of the type";
+            cx.fault(Rule::Type, cx.named_at(m.name, m.at), text)
+        }
+    };
+    if h.name.is_none() && !coheres(cx, f, h, p, e, target) { return };
     if let Some(a) = h.alias { return alias(cx, order(f, i, 0), h, a, e, r, &mut of) };
-    let tr = cx.prog.effect(e).of_trait.expect("an `impl` is of a trait");
+    if !fits(cx, h, tr) {
+        cx.prog.refused.push((e, target));
+        cx.give_up()
+    };
     for k in 0..tr.assoc.count() {
         let x = rows(&cx.prog.names, tr.assoc)[k];
         let given = None;
@@ -584,7 +767,14 @@ pub fn implement(
         let row = FnRow(h.methods.at + k);
         let g = cx.hir.fn_row(row);
         if g.tparams.len == 0 { continue };
-        let Some(head) = elab::sig::head(cx, target) else { cx.later("a method of this type") };
+        // One its trait declares with none is told (`fits`).
+        let of = asked(cx, tr, g.name);
+        if !(of.map(|o| (o.tparams.len != 0, o.body.is_none())) is Some((true, true))) { continue };
+        let Some(head) = elab::sig::head(cx, target) else {
+            let text = "a method with type parameters is a function of the impl's type, which needs a struct, enum or built-in type to name it by";
+            cx.fault(Rule::Coherence, cx.named_at(g.name, g.at), text);
+            continue
+        };
         let of = head_of(cx, h.ty, h.tparams).expect("a type with a head");
         let core = cx.names.joined(of, g.name);
         let id = add_method(cx, f, order(f, i, part), core, row, target);
@@ -599,6 +789,11 @@ pub fn implement(
     let id = blank_handler(cx, core, f, i, HandlerText::Impl(text));
     cx.prog.handlers.at_mut(id).effect = e;
     let ps = row_params(cx, h.tparams);
+    if let (None, Some((q, _))) = (tr.row, ps.first().copied()) {
+        let (q, shown) = (show::name(cx, q), naming::written(cx, p));
+        let text = f"`{q}` is bounded by a trait with an associated row, which an impl of `{shown}`, a trait with none, cannot name: its canonical impl is one for all rows";
+        cx.fault(Rule::Type, impl_place(cx, h), text)
+    };
     let stand_in = if tr.row.is_some() { Some(enter_impl(cx, id, &ps)) } else { None };
     let b = impl_caps(cx, own, r);
     let tps = tparams(cx, h.tparams, Span::none(), r, &mut b);
@@ -641,6 +836,252 @@ pub fn implement(
     }
 }
 
+// All of `impl` `h`.
+pub fn impl_place(cx: &Cx, h: hir::Impl) -> Place with Panic {
+    Place { lo: h.at, hi: h.end, ..cx.hir.ty_place(h.ty) }
+}
+
+// The module of type `t`, where its inherent `impl`s are and any trait's may be: a type of the
+// prelude has one of std's, and so has a built-in one with methods written in Weir.
+pub fn home(cx: &mut Cx, t: TyId) -> Option<FileId> with Alloc, Panic {
+    let module: &[u8] = match cx.types.get(t) {
+        Ty::Named(d, _, _) => {
+            let d = cx.prog.data(d);
+            if d.order.file != PRELUDE.file { return Some(d.file) };
+            match cx.names.text(d.name) {
+                b"Option" => b"std__option",
+                b"Result" => b"std__result",
+                b"ExitCode" => b"std__process",
+                _ => return None,
+            }
+        },
+        Ty::Char => b"std__char",
+        Ty::Str => b"std__str",
+        Ty::Int | Ty::Fixed(_) => b"std__num",
+        Ty::Float(_) => b"std__math",
+        _ => return None,
+    };
+    let module = cx.names.of(module);
+    cx.scopes.module_at(module)
+}
+
+// Whether `h` of file `f`, an `impl` of trait `e`, written `p`, for `target`, is the first for that
+// type. One that is not, and one in neither the trait's module nor the type's, is told.
+fn coheres(cx: &mut Cx, f: FileId, h: hir::Impl, p: Path, e: EffectId, target: TyId) -> Bool with
+    Alloc,
+    Panic,
+{
+    if cx.scopes.module(f).std {
+        // The program's files are read first, and its `impl` is the one too many.
+        let Some(own) = overlapping(cx, f, h, e, target) else { return true };
+        let own = cx.prog.canon(own);
+        let hir::Item::Impl(m) = item_at(cx, own.order) else { return true };
+        let m = cx.hir.impls[usize::from(m)];
+        cx.here.file = FileId(own.order.file);
+        twice(cx, m, cx.types.tys(own.args)[0], h);
+        cx.prog.blame(Item::Handler(own.handler));
+        // It is no fault of this one.
+        cx.turn(cx.here.unit, f);
+        return true
+    };
+    let at = impl_place(cx, h);
+    let tr = naming::written(cx, p);
+    if cx.prog.effect(e).file != f && home(cx, target) != Some(f) {
+        let of = String::from_utf8_lossy(cx.hir.sources.slice(cx.hir.ty_place(h.ty)));
+        let text = f"`impl {tr} for {of}` must be written in the module of `{tr}` or of `{of}`";
+        cx.fault(Rule::Coherence, at, text)
+    };
+    let Some(other) = overlapping(cx, f, h, e, target) else { return true };
+    let hir::Item::Impl(m) = item_at(cx, cx.prog.canon(other).order) else { return true };
+    twice(cx, h, target, cx.hir.impls[usize::from(m)]);
+    false
+}
+
+// Tells that `h`, an `impl` of a trait for `target`, is one too many beside `other`.
+fn twice(cx: &mut Cx, h: hir::Impl, target: TyId, other: hir::Impl) with Alloc, Panic {
+    let Some((p, _)) = h.of else { return };
+    let text = f"duplicate `impl` of `{naming::written(cx, p)}` for `{show::shown(cx, target)}`";
+    let d = Diagnostic::error(Rule::Coherence.name(), impl_place(cx, h), text);
+    let there = impl_place(cx, other);
+    cx.report(d.note(there, "the other `impl` is here"))
+}
+
+// The `impl` of trait `e` met before `h`, one for `target`, that some type is an instance of both,
+// regions aside: one of `h`'s file `f` where there is one, and never two of std's.
+fn overlapping(
+    cx: &mut Cx,
+    f: FileId,
+    h: hir::Impl,
+    e: EffectId,
+    target: TyId,
+) -> Option<CanonId> with Alloc, Panic {
+    let s = cx.infer.trial();
+    let own = Binds::new();
+    for i in 0..h.tparams.count() {
+        let p = rows(&cx.hir.tparams, h.tparams)[i];
+        if p.sort is hir::Sort::Type { own.types.push((p.name, cx.fresh_ty())) }
+    };
+    let this = cx.types.subst(target, &own);
+    let found: Option<CanonId> = None;
+    let of_std = cx.scopes.module(f).std;
+    // Of a struct or an enum, those for it and those for any type; of any type, all.
+    let all = cx.types.get(target) is Ty::Param(_);
+    let kin = cx.kin(e, target);
+    let next = if all { cx.prog.canons_of(e) } else { cx.prog.kin_of(kin) };
+    loop {
+        let Some(id) = next else {
+            if all || kin.for_data.is_none() { break };
+            kin = Kin { for_data: None, ..kin };
+            next = cx.prog.kin_of(kin);
+            continue
+        };
+        let c = cx.prog.canon(id);
+        next = if all { c.next } else { c.kin };
+        if of_std && cx.scopes.module(FileId(c.order.file)).std { continue };
+        let theirs = Binds::new();
+        for i in 0..c.tparams.count() {
+            let p = rows(&cx.prog.tparams, c.tparams)[i];
+            if p.sort is Sort::Type { theirs.types.push((p.name, cx.fresh_ty())) }
+        };
+        let of = cx.types.subst(cx.types.tys(c.args)[0], &theirs);
+        let (a, b) = (cx.types.list(&[this]), cx.types.list(&[of]));
+        let met = cx.infer.trial();
+        let overlap = cx.infer.matches(&cx.types, a, b);
+        cx.infer.undo(met);
+        if !overlap { continue };
+        found = Some(id);
+        if c.order.file == f.0 { break }
+    };
+    cx.infer.undo(s);
+    found
+}
+
+// Tells of what `impl` `h` holds that none does, or only another kind of one.
+pub fn outside(cx: &mut Cx, h: hir::Impl) with Alloc, Panic {
+    for c in &Buf::from_slice(rows(&cx.hir.consts, h.consts)) {
+        let at = cx.named_at(c.name, c.at);
+        if c.name == WILD {
+            let text = "a `const _` is an item of its module, never of an `impl`";
+            cx.fault(Rule::Name, at, text)
+        } else if h.of.is_none() && h.tparams.len != 0 {
+            let text = "an associated const of an `impl` with parameters has no single value: write it in an `impl` without `<…>`";
+            cx.fault(Rule::Type, at, text)
+        }
+    };
+    if h.of.is_some() { return };
+    let start = cx.hir.ty_place(h.ty);
+    for &(x, _) in &Buf::from_slice(rows(&cx.hir.assocs, h.types)) {
+        let at = cx.spelled(x, Place { lo: start.hi, ..start });
+        let text = "an associated type belongs to a trait impl: `impl Tr for T { type X = U; }`";
+        cx.fault(Rule::Name, at, text)
+    };
+    let at = if let Some(n) = h.name {
+        cx.spelled(n, cx.named_at(n, h.at))
+    } else if let Some(a) = h.alias {
+        naming::whole(cx, a)
+    } else {
+        return
+    };
+    let text = "a named impl, and an impl naming one, implement a trait: write `Tr for`";
+    cx.fault(Rule::Name, at, text);
+}
+
+// The names that the rows of the methods of `h` give their capabilities.
+pub fn binders(cx: &Cx, h: hir::Impl) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for m in rows(&cx.hir.fns, h.methods) {
+        for a in rows(&cx.hir.atoms, m.row) { if let Some(n) = a.name { out.push(n) } }
+    };
+    out
+}
+
+// Whether `h`, an `impl` of trait `e`, gives what the trait asks an `impl` for and nothing it
+// provides itself: each departure is told.
+fn fits(cx: &mut Cx, h: hir::Impl, tr: Trait) -> Bool with Alloc, Panic {
+    let t = cx.hir.traits[usize::from(tr.text)];
+    let name = show::name(cx, t.name);
+    let whole = true;
+    let types: Buf<Name> = Buf::from_slice(rows(&cx.prog.names, tr.assoc));
+    let start = cx.hir.ty_place(h.ty);
+    for &(x, _) in &Buf::from_slice(rows(&cx.hir.assocs, h.types)) {
+        if types.contains(&x) { continue };
+        let at = cx.spelled(x, Place { lo: start.hi, ..start });
+        let x = show::name(cx, x);
+        cx.fault(Rule::Name, at, f"`{name}` declares no associated type `{x}`")
+    };
+    let given = rows(&cx.hir.assocs, h.types);
+    if let Some(&x) = types.iter().find(|x| !given.iter().any(|g| g.0 == **x)) {
+        let x = show::name(cx, x);
+        cx.fault(
+            Rule::Name,
+            start,
+            f"this impl of `{name}` does not give its associated type `{x}`: write `type {x} = …;`",
+        );
+        whole = false
+    };
+    for c in &Buf::from_slice(rows(&cx.hir.consts, h.consts)) {
+        if c.name == WILD || rows(&cx.hir.consts, t.consts).iter().any(|d| d.name == c.name) {
+            continue
+        };
+        let (at, c) = (cx.named_at(c.name, c.at), show::name(cx, c.name));
+        cx.fault(Rule::Name, at, f"`{name}` declares no associated const `{c}`")
+    };
+    let asked: Buf<hir::Fn> = Buf::from_slice(rows(&cx.hir.fns, t.methods));
+    for m in &Buf::from_slice(rows(&cx.hir.fns, h.methods)) {
+        let (at, shown) = (cx.named_at(m.name, m.at), show::name(cx, m.name));
+        let of = asked.iter().find(|o| o.name == m.name);
+        let provided = if let Some(o) = of { o.body.is_some() } else { false };
+        if provided {
+            cx.fault(
+                Rule::Name,
+                at,
+                f"`{shown}` is a provided method of `{name}`, which no impl overrides",
+            )
+        } else if m.tparams.len != 0 {
+            if let Some(o) = of {
+                if o.tparams.len != 0 {
+                    if !same_shape(*o, *m) {
+                        let recv = if o.recv.is_some() { "a" } else { "no" };
+                        cx.fault(
+                            Rule::Type,
+                            at,
+                            f"`{shown}` of `{name}` takes {o.tparams.len} type parameters, {o.params.len} parameters and {recv} receiver: its impl takes the same",
+                        )
+                    };
+                    continue
+                }
+            };
+            cx.fault(
+                Rule::Name,
+                at,
+                f"`{name}` declares no method `{shown}` with type parameters: an impl's method takes the type parameters its trait's method declares",
+            )
+        }
+    };
+    for o in &asked {
+        if o.tparams.len == 0 || o.body.is_some() { continue };
+        let given = rows(&cx.hir.fns, h.methods);
+        if given.iter().any(|m| m.name == o.name && m.tparams.len != 0) { continue };
+        let m = show::name(cx, o.name);
+        cx.fault(
+            Rule::Name,
+            Place { lo: h.at, hi: h.end, ..start },
+            f"this impl of `{name}` lacks `{m}`, a method of `{name}` with type parameters",
+        )
+    };
+    whole
+}
+
+// Whether two methods with type parameters take as many of them and of values, and `self` alike.
+fn same_shape(a: hir::Fn, b: hir::Fn) -> Bool {
+    let recv = match (a.recv, b.recv) {
+        (None, None) | (Some(Recv::Value), Some(Recv::Value)) => true,
+        (Some(Recv::Borrow(m)), Some(Recv::Borrow(n))) => m == n,
+        _ => false,
+    };
+    recv && a.tparams.len == b.tparams.len && a.params.len == b.params.len
+}
+
 // The type parameters of `ps` bounded by a trait with a row, each with the first such.
 pub fn row_params(cx: &mut Cx, ps: Span<hir::TParam>) -> Buf<(Name, EffectId)> with
     Alloc,
@@ -673,9 +1114,7 @@ fn row_impl(
     own: EffectId,
     b: &mut Binders,
 ) -> RowImpl with Alloc, Panic {
-    let named = false;
-    for c in &b.caps { if c.effect == own { named = true } };
-    if !named {
+    if !b.caps.iter().any(|c| c.effect == own) {
         let name = cx.names.of(b"row");
         let name = b.choose(cx, name);
         b.caps.push(CapParam {
@@ -710,6 +1149,12 @@ fn row_impl(
     }
 }
 
+// The method `n` of trait `tr`, required or provided.
+fn asked(cx: &Cx, tr: Trait, n: Name) -> Option<hir::Fn> with Panic {
+    let t = cx.hir.traits[usize::from(tr.text)];
+    rows(&cx.hir.fns, t.methods).iter().find(|o| o.name == n).copied()
+}
+
 // The `impl` whose methods are the clauses of `h`'s handler: those without type parameters, then
 // each `const` it gives or its trait does, answering its value.
 fn clause_text(cx: &mut Cx, f: FileId, e: EffectId, h: hir::Impl) -> hir::Impl with
@@ -718,10 +1163,18 @@ fn clause_text(cx: &mut Cx, f: FileId, e: EffectId, h: hir::Impl) -> hir::Impl w
     Refuse,
 {
     let out: Buf<hir::Fn> = Buf::new();
-    for &m in rows(&cx.hir.fns, h.methods) { if m.tparams.len == 0 { out.push(m) } };
-    for &c in rows(&cx.hir.consts, h.consts) { out.push(const_method(c, c.init)) };
     let of = cx.prog.effect(e);
-    let t = cx.hir.traits[usize::from(of.of_trait.expect("a trait").text)];
+    let tr = of.of_trait.expect("a trait");
+    let t = cx.hir.traits[usize::from(tr.text)];
+    // One the trait provides, and a `const` it has not, are told (`fits`).
+    for &m in rows(&cx.hir.fns, h.methods) {
+        let provided = asked(cx, tr, m.name).map(|o| o.body.is_some()) ?? false;
+        if m.tparams.len == 0 && !provided { out.push(m) }
+    };
+    for &c in rows(&cx.hir.consts, h.consts) {
+        let known = rows(&cx.hir.consts, t.consts).iter().any(|k| k.name == c.name);
+        if known { out.push(const_method(c, c.init)) }
+    };
     for &c in rows(&cx.hir.consts, t.consts) {
         let Some(init) = c.init else { continue };
         if gives(cx, h, c.name) { continue };
@@ -741,23 +1194,20 @@ fn gives(cx: &Cx, h: hir::Impl, n: Name) -> Bool with Panic {
 }
 
 fn is_literal(cx: &Cx, e: ExprId) -> Bool with Panic {
-    cx.hir.get(e) is Expr::Bool(_)
-        | Expr::Int(_, _)
-        | Expr::Byte(_)
-        | Expr::Char(_)
-        | Expr::Str(_)
-        | Expr::Float(_, _)
-        | Expr::ByteStr(_)
-        | Expr::Unit
+    cx.hir.is_scalar(e) || cx.hir.get(e) is Expr::Str(_) | Expr::ByteStr(_) | Expr::Unit
 }
 
 // `fn c() -> T { init }`.
 fn const_method(c: hir::Const, init: Option<ExprId>) -> hir::Fn {
     hir::Fn {
+        at: c.at,
+        whole: c.whole,
         name: c.name,
         public: false,
         test: false,
         evaluable: ast::Evaluable::Implied,
+        promised: false,
+        export: None,
         inline: None,
         tparams: Span::none(),
         recv: None,
@@ -765,11 +1215,12 @@ fn const_method(c: hir::Const, init: Option<ExprId>) -> hir::Fn {
         ret: c.ty,
         limit: None,
         row: Span::none(),
+        row_end: None,
         terminates: false,
         requires: Span::none(),
         ensures: Span::none(),
         wheres: Span::none(),
-        body: Some(hir::Block { stmts: Span::none(), tail: init }),
+        body: Some(hir::Text::Read(hir::Block { stmts: Span::none(), tail: init })),
     }
 }
 
@@ -790,16 +1241,10 @@ fn impl_caps(cx: &mut Cx, h: hir::Impl, r: Reading) -> Binders with Alloc, Panic
         }
     };
     let atoms = put(&mut cx.hir.atoms, &out);
-    let b = Binders::new(Site::Clauses);
+    let b = Binders::new(Site::Handler);
     for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
     row(cx, atoms, r, &mut b);
     b
-}
-
-fn is_bare(a: Atom) -> Bool {
-    let b = a.bound;
-    let bound = b.kinds.len != 0 || b.attrs.len != 0 || b.opt_in.len != 0 || b.inside.len != 0;
-    a.name.is_none() && a.args.len == 0 && a.region.is_none() && !bound && b.row.is_none()
 }
 
 // The signature of the handler of an `impl` of `e` at `args`, whose text is `text`.
@@ -865,8 +1310,7 @@ pub fn narrowed(
     let out: Buf<TParam> = Buf::new();
     for i in 0..ps.count() {
         let p = rows(&cx.prog.tparams, ps)[i];
-        let own = false;
-        for q in rows(&cx.hir.tparams, of) { if q.name == p.name { own = true } };
+        let own = rows(&cx.hir.tparams, of).iter().any(|q| q.name == p.name);
         if let Some(ds) = p.drops {
             if own && ds.len != 0 {
                 let kept: Buf<Name> = Buf::new();
@@ -919,12 +1363,20 @@ fn alias(
     r: Reading,
     of: &mut Buf<TyId>,
 ) with Alloc, Panic, Refuse {
-    let found = cx.resolve(a);
-    let Some(Resolved::Item(Item::Handler(id))) = found else {
-        let (last, _) = cx.hir.last(a);
-        cx.later_of("the named `impl`", last)
+    let named = match cx.resolve(a) {
+        Some(Resolved::Item(Item::Handler(id))) => match cx.prog.handler(id).from {
+            HandlerText::Impl(_) if cx.prog.handler(id).effect == e => Some(id),
+            _ => None,
+        },
+        _ => None,
     };
-    let b = Binders::new(Site::Clauses);
+    let Some(id) = named else {
+        let (h, tr) = (naming::written(cx, a), show::name(cx, cx.prog.effect(e).name));
+        let at = naming::whole(cx, a);
+        cx.fault(Rule::Name, at, f"`{h}` is no named impl of `{tr}`");
+        cx.give_up()
+    };
+    let b = Binders::new(Site::Handler);
     for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
     let ps = tparams(cx, h.tparams, Span::none(), r, &mut b);
     let to = cx.prog.handler(id);
@@ -940,7 +1392,13 @@ fn alias(
         open.push(v)
     };
     let this = cx.types.subst(to.self_ty.expect("a named `impl` has its type"), &at_x);
-    if !cx.unify(this, of[0]) { cx.later("a named `impl` of another type") };
+    if !cx.unify(this, of[0]) {
+        let (named, given) = (naming::written(cx, a), show::shown(cx, of[0]));
+        let its = show::shown(cx, to.self_ty.expect("a named `impl` has its type"));
+        let text = f"`{named}` implements its trait for `{its}`, of which `{given}` is no instance";
+        cx.fault(Rule::Type, naming::whole(cx, a), text);
+        cx.give_up()
+    };
     let targs: Buf<TyId> = Buf::new();
     for &v in &open { targs.push(cx.infer.settle(&mut cx.types, v)) };
     // Its associated types follow the trait's arguments.
@@ -951,6 +1409,12 @@ fn alias(
     };
     let tparams = canonical(cx, ps, &b.caps);
     let (args, targs) = (cx.types.list(of), cx.types.list(&targs));
+    let told = cx.faults.len();
+    naming::reflected(cx, to.tparams, targs, naming::whole(cx, a));
+    if told < cx.faults.len() {
+        cx.prog.refused.push((e, cx.types.tys(args)[0]));
+        return
+    };
     cx.add_canon(Canon {
         order: at,
         tparams,

@@ -1,0 +1,83 @@
+// What the elaborator knows of a file that its text does not say: the type of each expression, and
+// the row of each closure written where a type parameter bounded by `Fn` is expected. Read off the
+// tables once the bodies are lowered, for an editor to show; it changes none of them.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use elab::core::{HandlerId, NodeId};
+use elab::cx::{Cx};
+use elab::hir::{Expr, ExprId};
+use elab::prog::{HandlerText};
+use elab::show;
+use elab::types::{TyId, UNIT, WRONG};
+use table::{rows};
+
+// The type of the expression at bytes `lo..hi`.
+pub struct Typed: forget copy {
+    pub lo: u32,
+    pub hi: u32,
+    pub ty: TyId,
+}
+
+// The expressions of `file` that were given a type, by where they start and then by where they end.
+pub fn types_of(cx: &Cx, file: u32) -> Buf<Typed> with Alloc, Panic {
+    // By the expression.
+    let of: HashMap<ExprId, TyId> = HashMap::new();
+    for core in &cx.lowered() {
+        for i in 0..core.count() {
+            let n = NodeId(i);
+            let Some(e) = core.site_of(n) else { continue };
+            let t = core.ty(n);
+            if t == WRONG || cx.hir.place(e).file != file { continue };
+            // What names a place is made first, then what borrows or reads it where a type expects
+            // that; of any other form the node of its value is the last made for it. Before the
+            // field of a clause's `self` comes that `self`, a node of type `Unit`. A closure a `let`
+            // names is made again at each `Fn` bound it is passed for, and an index is the integer
+            // written.
+            let form = cx.hir.get(e);
+            if form is Expr::AsIndex(_) { continue };
+            let first = is_place(form) || form is Expr::Closure(_);
+            if first && of.get(&e).is_some_and(|t| *t != UNIT) { continue };
+            of.insert(e, t);
+        }
+    };
+    let out: Buf<Typed> = Buf::with_capacity(of.len());
+    for (&e, &ty) in &of {
+        let p = cx.hir.place(e);
+        out.push(Typed { lo: p.lo, hi: p.hi, ty })
+    };
+    out.sort_by_key(|t| (t.lo, t.hi));
+    out
+}
+
+fn is_place(e: Expr) -> Bool {
+    e is Expr::Name(_) | Expr::Path(_) | Expr::Field(_, _) | Expr::Index(_, _)
+}
+
+// The bytes of each closure of `types`, the types of its file, that has a struct of its own, and its
+// row as the file being read would write it, `with A, B<T>`; none where that is empty.
+pub fn closure_rows(cx: &Cx, types: &Buf<Typed>) -> Buf<(u32, u32, String)> with Alloc, Panic {
+    // The handler that lowering made for each closure's type.
+    let of: HashMap<TyId, HandlerId> = HashMap::new();
+    for (_, c) in cx.prog.canons.enumerate() {
+        if !(cx.prog.handler(c.handler).from is HandlerText::None) { continue };
+        if let Some(&t) = cx.types.tys(c.args).first() {
+            of.insert(t, c.handler);
+        }
+    };
+    let out: Buf<(u32, u32, String)> = Buf::new();
+    for t in types {
+        let h = of.get(&t.ty).copied() ?? continue;
+        let row = String::new();
+        for &a in cx.types.caps.at(cx.prog.handler(h).caps) {
+            row.push_str(if row.is_empty() { "with " } else { ", " });
+            match cx.rowful.slot(a.effect) {
+                // The row of a type parameter of the function around it.
+                Some(s) => row.push_fmt(f"{cx.names.text(s.param)}::E"),
+                None => row.push_fmt(&show::effect(cx, a.effect, a.args)),
+            }
+        };
+        if !row.is_empty() { out.push((t.lo, t.hi, row)) }
+    };
+    out
+}

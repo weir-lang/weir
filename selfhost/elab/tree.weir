@@ -1,22 +1,26 @@
 // The arms of a `match` compiled to a tree of tests, by splitting a matrix, a row an arm and a
-// column a position, at the first column its first row tests. `weir check` has judged what the arms
-// cover: a path no arm takes ends in `Tree::Fail`, and an arm no value reaches is in no leaf.
+// column a position, at the first column its first row tests. Splitting one tells what the arms
+// cover too (docs/surface.md §5 "Coverage"): a matrix with no row is a value that no arm takes, and
+// an arm in no leaf is one that no value reaches.
 //
 // A tree that would grow past its budget is a chain instead: only the positions an arm binds under
 // are split, and the rows are then tried one after another, each by all its tests (`Tree::Test`).
+//
+// A step makes its matrices on stacks (`Work`) that the split it is of leaves as it met them, so
+// millions of steps allocate only what the deepest path holds.
 use std::buf::{Buf};
-use std::cmp::{max};
+use std::cmp::{DeriveEq, Eq, max};
 use std::id::{ListInterner};
 use std::map::{HashMap};
-use std::slice::{sort, sort_by};
+use std::slice::{reverse, sort, sort_by};
 use elab::cx::{Cx};
+use elab::hir::{PatId};
 use elab::name::{Name};
-use elab::pattern::{ANY, Alt, Binder, Bound, Case, IntCase, IntTest, Length, Match, OccId};
-use elab::pattern::{Pat, ResolvedId, ROOT, SlicePat, SliceTest, Slot, Step, Tree, TreeId};
+use elab::pattern::{ANY, Alt, Binder, Bound, Case, Chosen, IntCase, IntTest, Length, Match, OccId};
+use elab::pattern::{Pat, ResolvedId, ROOT, SlicePat, SliceTest, Slot, Step, Tree, TreeId, Way};
 use elab::types::{DataId};
-use elab::wide::{LEAST, MOST, Wide, bounds};
-use refuse::{Refuse};
-use table::{List, Span, put, rows};
+use elab::wide::{Domain, LEAST, MOST, Wide};
+use table::{List, Span, end, put, rows, since};
 use token::{IntTy};
 
 // A name bound on the way to a row, and the ones before it.
@@ -34,13 +38,36 @@ struct Row: forget copy {
     from: u32,
 }
 
+// What stands in place of one column's cell: `front`, as many `_`, `back`.
+struct Fill: forget copy {
+    front: Span<ResolvedId>,
+    wild: u32,
+    back: Span<ResolvedId>,
+}
+
+impl Fill {
+    fn wild(n: u32) -> Fill {
+        Fill { front: Span::none(), wild: n, back: Span::none() }
+    }
+
+    fn of(ps: Span<ResolvedId>) -> Fill {
+        Fill { front: ps, wild: 0, back: Span::none() }
+    }
+}
+
 // What the matrix is split for.
 enum Mode: forget copy {
     Tree,
     Chain,
-    // The arms that values reach: of a matrix met again, the rows that they did.
+    // The arms that values reach, and the first value that no arm takes, positions from the left and
+    // the values of each in the order declared: of a matrix met again, the rows that they reached.
+    // Its patterns bind no name, and its tree is `UNREAD`.
     Reach,
 }
+
+impl Eq for Mode = DeriveEq;
+
+const UNREAD: TreeId = TreeId(0);
 
 // What a search may still meet. One past it is given up: its tree is no tree.
 effect Budget {
@@ -58,28 +85,95 @@ struct Work {
     mode: Mode,
     guarded: Buf<Bool>,
     by_value: Bool,
-    links: Buf<Link>,
     // The cells met, and how many a tree of this size may meet.
     met: usize,
     limit: usize,
     // `Row::from` of each row a leaf took.
     taken: Buf<u32>,
+    // What the value is on the way to the matrix being split, and to the first with no row.
+    path: Buf<Way>,
+    missing: Option<Buf<Way>>,
+    mixed: Buf<(ResolvedId, ResolvedId)>,
+    strings: Option<Fault>,
     // The matrices met by `Mode::Reach`, and the rows reached of each.
     lists: ListInterner<List<u32>, u32>,
     searched: HashMap<u32, List<u32>>,
+    // Whether some pattern is an `x @ p`.
+    named: Bool,
+    // For a chain: whether it takes the position of each pattern apart, and whether two patterns of
+    // one position may be of two kinds of value.
+    opens: Buf<Bool>,
+    mixes: Bool,
+    // The stacks of the splits under way (`Mark`): the rows of the matrices, their cells in
+    // `Match::lists`, their positions, and what a test keeps while its cases are split.
+    rows: Buf<Row>,
+    occs: Buf<OccId>,
+    links: Buf<Link>,
+    takes: Buf<(u32, u32)>,
+    from: Buf<u32>,
+    thens: Buf<TreeId>,
+    picked: Buf<(u32, Alt)>,
+    shared: Buf<(Span<Row>, u32)>,
+    // What one step makes, done with before the next split.
+    line: Buf<ResolvedId>,
+    key: Buf<u32>,
+    // What each row of a matrix searched tests, row after row, where each row's end, and a number
+    // for each that equal rows share.
+    spots: Buf<Spot>,
+    ends: Buf<u32>,
+    sums: Buf<u64>,
+    ranks: Buf<u32>,
+    // By position, how many of its first parts are numbered one after another, and from where.
+    parts: Buf<(u32, u32)>,
+}
+
+// The test a row has in column `at`.
+struct Spot: forget copy {
+    at: u32,
+    of: ResolvedId,
+}
+
+// Where the stacks of a `Work` end.
+struct Mark: forget copy {
+    cells: usize,
+    rows: usize,
+    occs: usize,
+    links: usize,
+    takes: usize,
+    from: usize,
+    thens: usize,
+    picked: usize,
+    shared: usize,
 }
 
 // The cells a chain and a search for the arms reached may meet.
-const CHAIN: usize = 1 << 22;
-const REACH: usize = 1 << 24;
+pub const CHAIN: usize = 1 << 22;
+pub const REACH: usize = 1 << 24;
 
 // An integer test of more values than this is a search whose leaves test at most as many in turn.
 pub const IN_TURN: usize = 32;
 
-// A `match` compiled: which arms a value reaches, and the tree.
+// The strings one position may be compared with: each is an `else if` inside the last.
+pub const STRINGS: usize = 1000;
+
+// Why the arms of a `match` make no tree.
+pub enum Fault {
+    // Each pattern of another kind of value than the first at its position, and that one.
+    Mixed(Buf<(ResolvedId, ResolvedId)>),
+    // They bind under too many positions.
+    Bound,
+    // The position of `at` is compared with more than `STRINGS`.
+    Strings { at: ResolvedId, count: usize },
+    // What they cover takes too long to judge.
+    Judged,
+    // What the first value that none of them takes is, where its parts are tested.
+    Missing(Buf<Way>),
+}
+
+// A `match` compiled: the tree, and which arms a value reaches where that is known.
 pub struct Compiled {
     pub m: Match,
-    pub root: TreeId,
+    pub tree: Result<TreeId, Fault>,
     pub reached: Buf<Bool>,
 }
 
@@ -91,7 +185,7 @@ pub fn compile(
     pats: &[ResolvedId],
     guarded: Buf<Bool>,
     by_value: Bool,
-) -> Compiled with Alloc, Panic, Refuse {
+) -> Compiled with Alloc, Panic {
     let size = 0usize;
     for &p in pats { size += nodes(&m, p) };
     let budget = if size < 64 { 4096 } else { 64 * size };
@@ -100,34 +194,79 @@ pub fn compile(
         mode: Mode::Tree,
         guarded,
         by_value,
-        links: Buf::new(),
         met: 0,
         limit: budget,
         taken: Buf::new(),
+        path: Buf::new(),
+        missing: None,
+        mixed: Buf::new(),
+        strings: None,
         lists: ListInterner::new(),
         searched: HashMap::new(),
+        named: false,
+        opens: Buf::new(),
+        mixes: false,
+        rows: Buf::new(),
+        occs: Buf::new(),
+        links: Buf::new(),
+        takes: Buf::new(),
+        from: Buf::new(),
+        thens: Buf::new(),
+        picked: Buf::new(),
+        shared: Buf::new(),
+        line: Buf::new(),
+        key: Buf::new(),
+        spots: Buf::new(),
+        ends: Buf::new(),
+        sums: Buf::new(),
+        ranks: Buf::new(),
+        parts: Buf::new(),
     };
-    let every: Buf<Bool> = Buf::new();
-    for _ in pats { every.push(true) };
-    let whole = attempt(cx, &mut w, Mode::Tree, budget, pats, &every);
-    if whole.is_none() {
+    for (_, &p) in w.m.pats.enumerate() { if p is Pat::At(_, _) { w.named = true } };
+    let reached: Buf<Bool> = Buf::new();
+    reached.resize(pats.len(), true);
+    let tree = judged(cx, &mut w, budget, pats, &mut reached);
+    let Work { m, .. } = w;
+    Compiled { m, tree, reached }
+}
+
+// The tree, and in `reached` the arms it takes, every one of them at first.
+fn judged(
+    cx: &Cx,
+    w: &mut Work,
+    budget: usize,
+    pats: &[ResolvedId],
+    reached: &mut Buf<Bool>,
+) -> Result<TreeId, Fault> with Alloc, Panic {
+    let tree = attempt(cx, w, Mode::Tree, budget, pats, reached);
+    let whole = tree.is_some();
+    if !whole {
+        for i in 0..w.m.pats.len() {
+            let p = w.m.pat(ResolvedId(u32::try_from(i).expect("few")));
+            let opens = opens(&w.m, p);
+            w.opens.push(opens)
+        };
+        w.mixes = mixes(cx, w, pats);
+        tree = attempt(cx, w, Mode::Chain, CHAIN, pats, reached)
+    };
+    if tree.is_none() { return Err(Bound) };
+    if let Some(f) = w.strings.take() { return Err(f) };
+    if !w.mixed.is_empty() { return Err(Mixed(replace(&mut w.mixed, Buf::new()))) };
+    // The tree tests what the first arm does first, and so meets another value no arm takes.
+    if !whole || w.missing.is_some() {
         let (bare, met): (Buf<ResolvedId>, Buf<ResolvedId>) = (Buf::new(), Buf::new());
         for &p in pats { bare.push(nameless(&mut w.m, p, &mut met)) };
-        if attempt(cx, &mut w, Mode::Reach, REACH, &bare, &every).is_none() {
-            cx.later("a `match` whose arms are too many to judge")
-        }
+        if attempt(cx, w, Mode::Reach, REACH, &bare, reached).is_none() { return Err(Judged) }
     };
-    let reached: Buf<Bool> = Buf::new();
-    for _ in pats { reached.push(false) };
+    for r in &mut *reached { *r = false };
     for &arm in &w.taken { reached[usize::from(arm)] = true };
+    if let Some(way) = w.missing.take() { return Err(Missing(way)) };
     // An arm no value reaches would still cut the values the others test.
-    if reached.contains(&false) { whole = attempt(cx, &mut w, Mode::Tree, budget, pats, &reached) };
-    let root = whole ?? {
-        let t = attempt(cx, &mut w, Mode::Chain, CHAIN, pats, &reached);
-        t ?? cx.later("a `match` too large for a chain")
+    if reached.contains(&false) {
+        tree = attempt(cx, w, Mode::Tree, budget, pats, reached);
+        if tree.is_none() { tree = attempt(cx, w, Mode::Chain, CHAIN, pats, reached) }
     };
-    let Work { m, .. } = w;
-    Compiled { m, root, reached }
+    if let Some(t) = tree { Ok(t) } else { Err(Bound) }
 }
 
 // The tree of the arms `kept`; `None` when it meets more than `limit` cells.
@@ -139,18 +278,34 @@ fn attempt(
     pats: &[ResolvedId],
     kept: &[Bool],
 ) -> Option<TreeId> with Alloc, Panic {
-    with Within;
     w.met = 0;
     w.mode = mode;
     w.limit = limit;
     w.taken.clear();
-    let start: Buf<Row> = Buf::new();
+    w.path.clear();
+    w.missing = None;
+    w.mixed.clear();
+    w.strings = None;
+    let mark = w.mark();
+    let tree = within(cx, w, pats, kept);
+    w.release(mark);
+    tree
+}
+
+fn within(cx: &Cx, w: &mut Work, pats: &[ResolvedId], kept: &[Bool]) -> Option<TreeId> with
+    Alloc,
+    Panic,
+{
+    with Within;
+    let from = end(&w.rows);
     for &p in pats, &keep in kept, arm in 0u32.. {
         if !keep { continue };
         let cells = put(&mut w.m.lists, &[p]);
-        start.push(Row { cells, links: None, arm, from: arm })
+        w.rows.push(Row { cells, links: None, arm, from: arm })
     };
-    Some(split(cx, w, &[ROOT], &start))
+    let rs = since(&w.rows, from);
+    let occs = put(&mut w.occs, &[ROOT]);
+    Some(split(cx, w, occs, rs))
 }
 
 // `p` without its names, the one of `met` where one is the same.
@@ -174,7 +329,7 @@ fn nameless(m: &mut Match, p: ResolvedId, met: &mut Buf<ResolvedId>) -> Resolved
         leaf => leaf,
     };
     for &q in &*met { if alike(m, of, m.pat(q)) { return q } };
-    let q = m.add_pat(of);
+    let q = m.add_pat(of, m.written(p));
     met.push(q);
     q
 }
@@ -204,10 +359,9 @@ fn alike(m: &Match, p: Pat, q: Pat) -> Bool with Panic {
                 && equal(m, s.suffix, t.suffix)
         },
         // One literal at two types has two sets of values beside it.
-        (Pat::Ints { chars, lo, hi, dom, .. }, Pat::Ints { chars: c, lo: l, hi: h, dom: d, .. }) => chars == c
-            && lo == l
-            && hi == h
-            && dom == d,
+        (Pat::Ints { lo, hi, of, .. }, Pat::Ints { lo: l, hi: h, of: o, .. }) => {
+            lo == l && hi == h && of == o
+        },
         (Pat::Bool(a), Pat::Bool(b)) => a == b,
         (Pat::Str(a, s), Pat::Str(b, t)) => a == b && s == t,
         _ => false,
@@ -216,8 +370,25 @@ fn alike(m: &Match, p: Pat, q: Pat) -> Bool with Panic {
 
 fn equal(m: &Match, ps: Span<ResolvedId>, qs: Span<ResolvedId>) -> Bool with Panic {
     if ps.len != qs.len { return false };
+    if ps.at == qs.at { return true };
     for &p in rows(&m.lists, ps), &q in rows(&m.lists, qs) { if p != q { return false } };
     true
+}
+
+// Whether two patterns that test a value may be of values of one type, as far as they say it.
+fn akin(p: Pat, q: Pat) -> Bool {
+    match (p, q) {
+        (Pat::Variant(d, _, _), Pat::Variant(e, _, _)) => d == e,
+        (Pat::Struct(d, _), Pat::Struct(e, _)) => d == e,
+        (Pat::Array(ps), Pat::Array(qs)) => ps.len == qs.len,
+        (Pat::Slice(_), Pat::Slice(_) | Pat::Str(true, _)) => true,
+        (Pat::Ints { of, .. }, Pat::Ints { of: o, .. }) => {
+            (of is Some(Domain::Char)) == (o is Some(Domain::Char))
+        },
+        (Pat::Bool(_), Pat::Bool(_)) => true,
+        (Pat::Str(a, _), Pat::Str(b, _)) => a == b,
+        _ => false,
+    }
 }
 
 fn nodes(m: &Match, p: ResolvedId) -> usize with Panic {
@@ -237,27 +408,131 @@ fn nodes(m: &Match, p: ResolvedId) -> usize with Panic {
 }
 
 impl Work {
+    fn mark(&self) -> Mark {
+        Mark {
+            cells: self.m.lists.len(),
+            rows: self.rows.len(),
+            occs: self.occs.len(),
+            links: self.links.len(),
+            takes: self.takes.len(),
+            from: self.from.len(),
+            thens: self.thens.len(),
+            picked: self.picked.len(),
+            shared: self.shared.len(),
+        }
+    }
+
+    // Leaves the stacks as they were at `m`.
+    fn release(&mut self, m: Mark) with Free {
+        self.m.lists.truncate(m.cells);
+        self.rows.truncate(m.rows);
+        self.occs.truncate(m.occs);
+        self.links.truncate(m.links);
+        self.takes.truncate(m.takes);
+        self.from.truncate(m.from);
+        self.thens.truncate(m.thens);
+        self.picked.truncate(m.picked);
+        self.shared.truncate(m.shared)
+    }
+
     // Counts `cells` more.
     fn meet(&mut self, cells: usize) with Panic, Budget {
         self.met += cells;
         if self.limit < self.met { spent() }
     }
 
-    fn cell(&self, r: Row, c: usize) -> Pat with Panic {
-        self.m.pat(rows(&self.m.lists, r.cells)[c])
+    // `t`, a test first of `p`.
+    fn tree(&mut self, t: Tree, p: ResolvedId) -> TreeId with Alloc, Panic {
+        if self.mode == Reach { UNREAD } else { self.m.add_tree(t, p) }
     }
 
-    fn any(&self, r: Row, c: usize) -> Bool with Panic {
-        self.cell(r, c) is Pat::Any | Pat::Bind(_)
+    fn row(&self, rs: Span<Row>, i: usize) -> Row with Panic {
+        rows(&self.rows, rs)[i]
+    }
+
+    fn occ(&self, occs: Span<OccId>, c: usize) -> OccId with Panic {
+        rows(&self.occs, occs)[c]
+    }
+
+    fn id(&self, r: Row, c: usize) -> ResolvedId with Panic {
+        rows(&self.m.lists, r.cells)[c]
+    }
+
+    fn cell(&self, r: Row, c: usize) -> Pat with Panic {
+        self.m.pat(self.id(r, c))
+    }
+
+    // Whether `p` takes every value.
+    fn any(&self, p: ResolvedId) -> Bool with Panic {
+        p == ANY || self.mode != Reach && self.m.pat(p) is Pat::Bind(_)
     }
 
     fn all_any(&self, r: Row) -> Bool with Panic {
-        (0..r.cells.count()).iter().all(|c| self.any(r, c))
+        for &p in rows(&self.m.lists, r.cells) { if !self.any(p) { return false } };
+        true
     }
 
     // Whether `r` takes every value and no guard can refuse it.
     fn takes_all(&self, r: Row) -> Bool with Panic {
         !self.guarded[usize::from(r.arm)] && self.all_any(r)
+    }
+
+    // `rs` up to the first that takes every value: no value is tried against more.
+    fn tried(&self, rs: Span<Row>) -> Span<Row> with Panic {
+        for &r in rows(&self.rows, rs), n in 1u32.. {
+            if self.takes_all(r) { return Span { len: n, ..rs } }
+        };
+        rs
+    }
+
+    // The first column where one of `rs` has a test, or where a chain has one to take apart, and
+    // the first such cell there.
+    fn first(&self, rs: Span<Row>, open: Bool) -> Option<(usize, ResolvedId)> with Panic {
+        let found: Option<(usize, ResolvedId)> = None;
+        let before = usize::MAX;
+        for &r in rows(&self.rows, rs) {
+            for &p in rows(&self.m.lists, r.cells), c in 0usize.. {
+                if before <= c { break };
+                if p == ANY { continue };
+                let is = if open {
+                    self.opens[..].get(usize::from(p.0)).copied() ?? false
+                } else {
+                    !self.any(p)
+                };
+                if is {
+                    found = Some((c, p));
+                    before = c;
+                    break
+                }
+            }
+        };
+        found
+    }
+
+    // The rows of `rs` with no pattern at column `c` of another kind than `p`, the first there, each
+    // of which is told; none when no row has one.
+    fn alike(&mut self, rs: Span<Row>, c: usize, p: ResolvedId) -> Option<Span<Row>> with
+        Alloc,
+        Panic,
+    {
+        let first = self.m.pat(p);
+        let all = true;
+        for &r in rows(&self.rows, rs) {
+            let q = self.id(r, c);
+            if !self.any(q) && !akin(first, self.m.pat(q)) { all = false }
+        };
+        if all { return None };
+        let from = end(&self.rows);
+        for i in 0..rs.count() {
+            let r = self.row(rs, i);
+            let q = self.id(r, c);
+            if self.any(q) || akin(first, self.m.pat(q)) {
+                self.rows.push(r)
+            } else {
+                self.mixed.push((q, p))
+            }
+        };
+        Some(since(&self.rows, from))
     }
 
     fn bind(&mut self, before: Option<u32>, by: Binder, at: OccId) -> Option<u32> with
@@ -268,36 +543,48 @@ impl Work {
         Some(u32::try_from(self.links.len() - 1).expect("a `match` has few binders"))
     }
 
-    // `r` with column `c`, at `at`, replaced by `by`; a name there binds it.
-    fn replace(&mut self, r: Row, c: usize, by: &[ResolvedId], at: OccId) -> Row with Alloc, Panic {
-        let links = r.links;
-        if let Pat::Bind(b) = self.cell(r, c) { links = self.bind(links, b, at) };
-        let cells: Buf<ResolvedId> = Buf::new();
+    // Row `r` with `by` in place of its `n` cells from column `c`.
+    fn spliced(&mut self, r: Row, c: usize, n: usize, by: Fill) -> Row with Alloc, Panic {
+        self.line.clear();
         let old = rows(&self.m.lists, r.cells);
-        cells.extend_from_slice(&old[..c]);
-        cells.extend_from_slice(by);
-        cells.extend_from_slice(&old[c + 1..]);
-        Row { cells: put(&mut self.m.lists, &cells), links, arm: r.arm, from: r.from }
+        self.line.extend_from_slice(&old[..c]);
+        self.line.extend_from_slice(rows(&self.m.lists, by.front));
+        for _ in 0..by.wild { self.line.push(ANY) };
+        self.line.extend_from_slice(rows(&self.m.lists, by.back));
+        self.line.extend_from_slice(&old[c + n..]);
+        Row { cells: put(&mut self.m.lists, &self.line), ..r }
+    }
+
+    // `r` with column `c`, at `at`, replaced by `by`; a name there binds it.
+    fn replace(&mut self, r: Row, c: usize, by: Fill, at: OccId) -> Row with Alloc, Panic {
+        if self.mode != Reach {
+            if let Pat::Bind(b) = self.cell(r, c) { r.links = self.bind(r.links, b, at) }
+        };
+        self.spliced(r, c, 1, by)
     }
 
     // The rows of `rs` that any value takes at column `c`, without it.
-    fn others(&mut self, rs: &[Row], c: usize, at: OccId) -> Buf<Row> with Alloc, Panic {
-        let out: Buf<Row> = Buf::new();
-        for &r in rs { if self.any(r, c) { out.push(self.replace(r, c, &[ANY; 0], at)) } };
-        out
+    fn others(&mut self, rs: Span<Row>, c: usize, at: OccId) -> Span<Row> with Alloc, Panic {
+        let from = end(&self.rows);
+        for i in 0..rs.count() {
+            let r = self.row(rs, i);
+            if !self.any(self.id(r, c)) { continue };
+            let r = self.replace(r, c, Fill::wild(0), at);
+            self.rows.push(r)
+        };
+        since(&self.rows, from)
     }
 
-    fn same(&self, xs: &[Row], ys: &[Row]) -> Bool with Panic {
-        if xs.len() != ys.len() { return false };
-        for &x in xs, &y in ys { if !self.same_row(x, y) { return false } };
+    fn same(&self, xs: Span<Row>, ys: Span<Row>) -> Bool with Panic {
+        if xs.len != ys.len { return false };
+        for &x in rows(&self.rows, xs), &y in rows(&self.rows, ys) {
+            if !self.same_row(x, y) { return false }
+        };
         true
     }
 
     fn same_row(&self, x: Row, y: Row) -> Bool with Panic {
-        if x.arm != y.arm || x.cells.len != y.cells.len { return false };
-        for &p in rows(&self.m.lists, x.cells), &q in rows(&self.m.lists, y.cells) {
-            if p != q { return false }
-        };
+        if x.arm != y.arm || !equal(&self.m, x.cells, y.cells) { return false };
         let (a, b) = (x.links, y.links);
         while a != b {
             let (Some(i), Some(j)) = (a, b) else { return false };
@@ -310,163 +597,357 @@ impl Work {
     }
 
     // What `r`, its cells all taken, binds: the names met on the way first.
-    fn bound(&mut self, r: Row, occs: &[OccId]) -> Span<Bound> with Alloc, Panic {
-        let out: Buf<Bound> = Buf::new();
+    fn bound(&mut self, r: Row, occs: Span<OccId>) -> Span<Bound> with Alloc, Panic {
+        let from = end(&self.m.binds);
         let at = r.links;
         while let Some(i) = at {
             let l = self.links[usize::from(i)];
-            out.push(l.bound);
+            self.m.binds.push(l.bound);
             at = l.before
         };
-        out.reverse();
-        for &o in occs, c in 0.. {
-            if let Pat::Bind(by) = self.cell(r, c) { out.push(Bound { by, at: o }) }
+        reverse(&mut self.m.binds[usize::from(from.at)..]);
+        for c in 0..occs.count() {
+            if let Pat::Bind(by) = self.cell(r, c) {
+                let at = self.occ(occs, c);
+                self.m.binds.push(Bound { by, at })
+            }
         };
-        put(&mut self.m.binds, &out)
+        since(&self.m.binds, from)
+    }
+
+    // The positions `occs` without that at `c`.
+    fn without(&mut self, occs: Span<OccId>, c: usize) -> Span<OccId> with Alloc, Panic {
+        let from = end(&self.occs);
+        for i in 0..occs.count() {
+            if i == c { continue };
+            let o = self.occ(occs, i);
+            self.occs.push(o)
+        };
+        since(&self.occs, from)
+    }
+
+    // The positions `occs`, that at `c` replaced by its first `front` parts and its last `back`.
+    fn deeper(&mut self, occs: Span<OccId>, c: usize, front: u32, back: u32) -> Span<OccId> with
+        Alloc,
+        Panic,
+    {
+        let from = end(&self.occs);
+        for i in 0..occs.count() {
+            let o = self.occ(occs, i);
+            if i != c {
+                self.occs.push(o);
+                continue
+            };
+            let (first, n) = self.parts[..].get(usize::from(o.0)).copied() ?? (0, 0);
+            for k in 0..front {
+                let part = if k < n { OccId(first + k) } else { self.m.part(o, Step::At(k)) };
+                self.occs.push(part)
+            };
+            if n < front {
+                self.parted(o, since(&self.occs, Span { at: end(&self.occs).at - front, len: 0 }))
+            };
+            for k in 0..back {
+                let part = self.m.part(o, Step::FromEnd(back - k));
+                self.occs.push(part)
+            }
+        };
+        since(&self.occs, from)
+    }
+
+    // Notes that `ps` are the first parts of `o`, where they are numbered one after another.
+    fn parted(&mut self, o: OccId, ps: Span<OccId>) with Alloc, Panic {
+        let first = self.occ(ps, 0).0;
+        for &p in rows(&self.occs, ps), k in 0u32.. { if p.0 != first + k { return } };
+        let i = usize::from(o.0);
+        if self.parts.len() <= i { self.parts.resize(i + 1, (0, 0)) };
+        self.parts[i] = (first, ps.len)
     }
 }
 
-// The positions `occs` with that at `c` replaced by `by`.
-fn at_column(occs: &[OccId], c: usize, by: &[OccId]) -> Buf<OccId> with Alloc, Panic {
-    let out: Buf<OccId> = Buf::from_slice(&occs[..c]);
-    out.extend_from_slice(by);
-    out.extend_from_slice(&occs[c + 1..]);
-    out
-}
-
-fn split(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row]) -> TreeId with Alloc, Panic, Budget {
-    w.meet(rs.len() * max(occs.len(), 1));
-    if rs.is_empty() { return w.m.add_tree(Tree::Fail) };
-    if let Some(rs) = without_at(w, occs, rs) { return split(cx, w, occs, &rs) };
-    match w.mode {
-        Mode::Tree => (),
-        Mode::Chain => return chain(cx, w, occs, rs),
-        Mode::Reach => {
-            search(cx, w, occs, rs);
-            return w.m.add_tree(Tree::Fail)
-        },
-    };
-    by_first(cx, w, occs, rs)
-}
-
-// Adds to `Work::taken` the rows of `rs` that values reach.
-fn search(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row]) with Alloc, Panic, Budget {
-    // A row like an earlier one with no guard is not reached.
-    let kept: Buf<Row> = Buf::new();
-    let from: Buf<u32> = Buf::new();
-    for &r in rs {
-        let again = false;
-        for &k in &kept {
-            if !w.guarded[usize::from(k.arm)] && equal(&w.m, k.cells, r.cells) { again = true }
-        };
-        if again { continue };
-        from.push(r.from);
-        r.from = u32::try_from(kept.len()).expect("few rows");
-        kept.push(r)
-    };
-    kept.truncate(tried(w, &kept));
-    let key = matrix(w, occs.len(), &kept);
-    let known = w.searched.get(&key).copied();
-    let hit = known ?? {
-        let start = w.taken.len();
-        by_first(cx, w, occs, &kept);
-        std::slice::sort(&mut w.taken[start..]);
-        let found: Buf<u32> = Buf::from_slice(&w.taken[start..]);
-        w.taken.truncate(start);
-        found.dedup();
-        let l = w.lists.id(&found);
-        w.searched.insert(key, l);
-        l
-    };
-    for k in 0..w.lists.at(hit).len() {
-        let i = w.lists.at(hit)[k];
-        w.taken.push(from[usize::from(i)])
-    }
-}
-
-// The number of a matrix of `n` columns, those no row tests left out.
-fn matrix(w: &mut Work, n: usize, rs: &[Row]) -> u32 with Alloc, Panic {
-    let key: Buf<u32> = Buf::new();
-    for &r in rs { key.push(if w.guarded[usize::from(r.arm)] { 1 } else { 0 }) };
-    for c in 0..n {
-        let tested = false;
-        for &r in rs { if !w.any(r, c) { tested = true } };
-        if !tested { continue };
-        for &r in rs { key.push(rows(&w.m.lists, r.cells)[c].0) }
-    };
-    key.push(u32::try_from(rs.len()).expect("few rows"));
-    w.lists.id(&key).0
-}
-
-// A test of the first position the first row tests, or in a search any row: one order for every
-// matrix, so that more of them are met again.
-fn by_first(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row]) -> TreeId with Alloc, Panic, Budget {
-    if w.all_any(rs[0]) { return leaf(cx, w, occs, rs) };
-    let read = if w.mode is Mode::Reach { rs } else { &rs[..1] };
-    for c in 0..occs.len() {
-        for &r in read {
-            if w.any(r, c) { continue };
-            if let Some(rs) = without_or(w, c, rs) { return split(cx, w, occs, &rs) };
-            return test(cx, w, occs, rs, c, w.cell(r, c))
-        }
-    };
-    Panic.panic("the first row tests a position")
-}
-
-// A test at column `c` of what `p`, a cell of it, is a pattern of.
-fn test(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, p: Pat) -> TreeId with
+fn split(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> TreeId with
     Alloc,
     Panic,
     Budget,
 {
-    match p {
-        Pat::Variant(d, _, _) => switch(cx, w, occs, rs, c, d),
+    w.meet(rs.count() * max(occs.count(), 1));
+    if rs.len == 0 {
+        if w.missing.is_none() { w.missing = Some(Buf::from_slice(&w.path)) };
+        return w.tree(Tree::Fail, ANY)
+    };
+    let mark = w.mark();
+    let t = if let Some(rs) = without_at(w, occs, rs) {
+        split(cx, w, occs, rs)
+    } else {
+        match w.mode {
+            Mode::Tree => by_first(cx, w, occs, rs),
+            Mode::Chain => chain(cx, w, occs, rs),
+            Mode::Reach => {
+                search(cx, w, occs, rs);
+                UNREAD
+            },
+        }
+    };
+    w.release(mark);
+    t
+}
+
+// `split`, where the value at `at` is `is`.
+fn under(
+    cx: &Cx,
+    w: &mut Work,
+    at: OccId,
+    is: Chosen,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+) -> TreeId with Alloc, Panic, Budget {
+    w.path.push(Way { at, is });
+    let t = split(cx, w, occs, rs);
+    w.path.pop();
+    t
+}
+
+// Adds to `Work::taken` the rows of `rs` that values reach.
+fn search(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) with Alloc, Panic, Budget {
+    let from = w.from.len();
+    let kept = unlike(w, rs);
+    let key = matrix(w, occs.count(), kept);
+    let known = w.searched.get(&key).copied();
+    let hit = known ?? {
+        let start = w.taken.len();
+        // The first position any row tests: one order for every matrix, so that more of them are met
+        // again.
+        let first: Option<Spot> = None;
+        for &s in &w.spots { if first.is_none_or(|f| s.at < f.at) { first = Some(s) } };
+        if w.ends[0] == 0 {
+            leaf(cx, w, occs, kept);
+        } else if let Some(s) = first {
+            at_first(cx, w, occs, kept, usize::from(s.at), s.of);
+        };
+        std::slice::sort(&mut w.taken[start..]);
+        w.key.clear();
+        for &i in &w.taken[start..] { w.key.push(i) };
+        w.key.dedup();
+        w.taken.truncate(start);
+        let l = w.lists.id(&w.key);
+        w.searched.insert(key, l);
+        l
+    };
+    for &i in w.lists.at(hit) { w.taken.push(w.from[from + usize::from(i)]) }
+}
+
+// The rows of `rs` that a value may be tried against, each `from` its place among them: up to the
+// first that takes every value, without those like an earlier one with no guard. Where each is from
+// is put on `Work::from`, and what it tests in `Work::spots`.
+fn unlike(w: &mut Work, rs: Span<Row>) -> Span<Row> with Alloc, Panic {
+    let from = end(&w.rows);
+    w.spots.clear();
+    w.ends.clear();
+    w.sums.clear();
+    // A bit for each of 1024 kinds of sum met: most rows are like none, and compared with none.
+    let met = [0u64; 16];
+    for i in 0..rs.count() {
+        let r = w.row(rs, i);
+        let (start, sum) = (w.spots.len(), 0u64);
+        for &of in rows(&w.m.lists, r.cells), at in 0u32.. {
+            if of == ANY { continue };
+            sum = (sum +% u64::from(of.0)) *% 0x9E37_79B9_7F4A_7C15 +% u64::from(at);
+            w.spots.push(Spot { at, of })
+        };
+        let kind = (sum *% 0x9E37_79B9_7F4A_7C15) >> 54;
+        let (word, bit) = ((kind >> 6).wrap::<usize>(), 1u64 << (kind & 63));
+        if met[word] & bit != 0 && is_again(w, since(&w.rows, from), r, sum) {
+            w.spots.truncate(start);
+            continue
+        };
+        met[word] = met[word] | bit;
+        w.from.push(r.from);
+        r.from = u32::try_from(w.sums.len()).expect("few rows");
+        w.sums.push(sum);
+        w.ends.push(u32::try_from(w.spots.len()).expect("few tests"));
+        w.rows.push(r);
+        if w.spots.len() == start && !w.guarded[usize::from(r.arm)] { break }
+    };
+    since(&w.rows, from)
+}
+
+// Whether `r`, of sum `sum`, is like one of `kept` with no guard.
+fn is_again(w: &Work, kept: Span<Row>, r: Row, sum: u64) -> Bool with Panic {
+    for &k in rows(&w.rows, kept), &s in &w.sums {
+        if s != sum || w.guarded[usize::from(k.arm)] { continue };
+        if equal(&w.m, k.cells, r.cells) { return true }
+    };
+    false
+}
+
+// The number of the matrix `rs` of `n` columns that `Work::spots` is of: what each row tests, a
+// column by its place among those that some row tests.
+fn matrix(w: &mut Work, n: usize, rs: Span<Row>) -> u32 with Alloc, Panic {
+    w.ranks.clear();
+    w.ranks.resize(n, 0);
+    for s in &w.spots { w.ranks[usize::from(s.at)] = 1 };
+    let rank = 0u32;
+    for r in &mut w.ranks {
+        rank += *r;
+        *r = rank
+    };
+    w.key.clear();
+    let from = 0u32;
+    for &r in rows(&w.rows, rs), &to in &w.ends {
+        w.key.push((to - from) * 2 + if w.guarded[usize::from(r.arm)] { 1 } else { 0 });
+        for &s in &w.spots[usize::from(from)..usize::from(to)] {
+            w.key.push(w.ranks[usize::from(s.at)]);
+            w.key.push(s.of.0)
+        };
+        from = to
+    };
+    w.lists.id(&w.key).0
+}
+
+// A test of the first position the first row tests.
+fn by_first(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> TreeId with
+    Alloc,
+    Panic,
+    Budget,
+{
+    let Some((c, p)) = w.first(Span { len: 1, ..rs }, false) else { return leaf(cx, w, occs, rs) };
+    at_first(cx, w, occs, rs, c, p)
+}
+
+// A test at column `c`, where `p` is the first cell that is one.
+fn at_first(
+    cx: &Cx,
+    w: &mut Work,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+    c: usize,
+    p: ResolvedId,
+) -> TreeId with Alloc, Panic, Budget {
+    if let Some(rs) = without_or(w, c, rs) { return split(cx, w, occs, rs) };
+    test(cx, w, occs, rs, c, p)
+}
+
+// A test at column `c` of what `p`, the first cell of it that is a test, is a pattern of.
+fn test(
+    cx: &Cx,
+    w: &mut Work,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+    c: usize,
+    p: ResolvedId,
+) -> TreeId with Alloc, Panic, Budget {
+    let p = p;
+    if w.m.pat(p) is Pat::Str(true, _) {
+        // Byte strings among slice patterns are slices of their bytes.
+        for &r in rows(&w.rows, rs) {
+            if w.cell(r, c) is Pat::Slice(_) {
+                p = w.id(r, c);
+                break
+            }
+        }
+    };
+    if let Some(rs) = w.alike(rs, c, p) { return test(cx, w, occs, rs, c, p) };
+    let at = w.occ(occs, c);
+    match w.m.pat(p) {
+        Pat::Variant(d, _, _) => switch(cx, w, occs, rs, c, p, d),
         Pat::Struct(d, ps) => {
             let (occs, rs) = parts(w, occs, rs, c, ps.len);
-            let then = split(cx, w, &occs.0, &rs);
-            w.m.add_tree(Tree::Struct(occs.1, d, then))
+            let then = under(cx, w, at, Chosen::Struct(d, p), occs, rs);
+            w.tree(Tree::Struct(at, d, then), p)
         },
         Pat::Array(ps) => {
             let (occs, rs) = parts(w, occs, rs, c, ps.len);
-            let then = split(cx, w, &occs.0, &rs);
-            w.m.add_tree(Tree::Array(occs.1, ps.len, then))
+            let then = under(cx, w, at, Chosen::Array(ps.len), occs, rs);
+            w.tree(Tree::Array(at, ps.len, then), p)
         },
-        Pat::Ints { chars, .. } => ints(cx, w, occs, rs, c, chars),
-        Pat::Bool(_) => bools(cx, w, occs, rs, c),
-        Pat::Str(bytes, _) => {
-            // Byte strings among slice patterns are slices of their bytes.
-            for &r in rs { if w.cell(r, c) is Pat::Slice(_) { return slices(cx, w, occs, rs, c) } };
-            strs(cx, w, occs, rs, c, bytes)
-        },
-        Pat::Slice(_) => slices(cx, w, occs, rs, c),
+        Pat::Ints { .. } => ints(cx, w, occs, rs, c, p),
+        Pat::Bool(_) => bools(cx, w, occs, rs, c, p),
+        Pat::Str(bytes, _) => strs(cx, w, occs, rs, c, p, bytes),
+        Pat::Slice(_) => slices(cx, w, occs, rs, c, p),
         Pat::Any | Pat::Bind(_) | Pat::Or(_) | Pat::At(_, _) => Panic.panic("a column tested"),
     }
 }
 
-// A chain: the positions some row must have taken apart are, then each row is tried in turn, up to
-// the first that takes every value.
-fn chain(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row]) -> TreeId with Alloc, Panic, Budget {
-    for c in 0..occs.len() {
-        for &r in rs {
-            let p = w.cell(r, c);
-            if !opens(&w.m, p) { continue };
-            if let Some(rs) = without_or(w, c, rs) { return split(cx, w, occs, &rs) };
-            return test(cx, w, occs, rs, c, p)
+// Whether two of `pats`, the arms, may be of two kinds of value at one position.
+fn mixes(cx: &Cx, w: &mut Work, pats: &[ResolvedId]) -> Bool with Alloc, Panic {
+    // `agree` reads no element.
+    for (_, &p) in w.m.pats.enumerate() { if p is Pat::Array(_) | Pat::Slice(_) { return true } };
+    agree(cx, w, pats);
+    let mixed = !w.mixed.is_empty();
+    w.mixed.clear();
+    mixed
+}
+
+// Tells of each of `ps`, patterns of one position, of another kind than the first, and of those of
+// one part of it.
+fn agree(cx: &Cx, w: &mut Work, ps: &[ResolvedId]) with Alloc, Panic {
+    let each: Buf<ResolvedId> = Buf::new();
+    for &p in ps { kinds(&w.m, p, &mut each) };
+    each.retain(|&p| !(w.m.pat(p) is Pat::Any | Pat::Bind(_)));
+    let Some(&first) = each.first() else { return };
+    let of = w.m.pat(first);
+    for &p in &each { if !akin(of, w.m.pat(p)) { w.mixed.push((p, first)) } };
+    each.retain(|&p| akin(of, w.m.pat(p)));
+    match of {
+        Pat::Struct(_, qs) => for k in 0..qs.count() { agree_part(cx, w, &each, k) },
+        Pat::Variant(d, _, _) => for i in 0..cx.prog.variants_of(d).len {
+            let own: Buf<ResolvedId> = Buf::new();
+            for &p in &each {
+                if let Pat::Variant(_, j, _) = w.m.pat(p) { if i == j { own.push(p) } }
+            };
+            if own.is_empty() { continue };
+            for k in 0..cx.types.tys(cx.prog.variant(d, i).fields).len() {
+                agree_part(cx, w, &own, k)
+            }
+        },
+        _ => (),
+    }
+}
+
+// `agree`, of part `k` of each of `ps`.
+fn agree_part(cx: &Cx, w: &mut Work, ps: &[ResolvedId], k: usize) with Alloc, Panic {
+    let parts: Buf<ResolvedId> = Buf::new();
+    for &p in ps {
+        match w.m.pat(p) {
+            Pat::Struct(_, qs) | Pat::Variant(_, _, qs) => parts.push(rows(&w.m.lists, qs)[k]),
+            _ => (),
         }
     };
-    let t = w.m.add_tree(Tree::Fail);
-    for &r in rs[..tried(w, rs)].iter().rev() {
-        let tests: Buf<(OccId, ResolvedId)> = Buf::new();
-        for &o in occs, c in 0.. {
-            if !w.any(r, c) { tests.push((o, rows(&w.m.lists, r.cells)[c])) }
+    agree(cx, w, &parts)
+}
+
+// A chain: the positions some row must have taken apart are, then each row is tried in turn, up to
+// the first that takes every value.
+fn chain(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> TreeId with
+    Alloc,
+    Panic,
+    Budget,
+{
+    if let Some((c, p)) = w.first(rs, true) {
+        if let Some(rs) = without_or(w, c, rs) { return split(cx, w, occs, rs) };
+        return test(cx, w, occs, rs, c, p)
+    };
+    if w.mixes {
+        for c in 0..occs.count() {
+            let ps: Buf<ResolvedId> = Buf::new();
+            for &r in rows(&w.rows, rs) { ps.push(w.id(r, c)) };
+            agree(cx, w, &ps)
+        }
+    };
+    let t = w.tree(Tree::Fail, ANY);
+    let n = w.tried(rs).count();
+    for k in 0..n {
+        let r = w.row(rs, n - 1 - k);
+        let from = end(&w.m.tests);
+        for &o in rows(&w.occs, occs), &p in rows(&w.m.lists, r.cells) {
+            if !w.any(p) { w.m.tests.push((o, p)) }
         };
+        let tests = since(&w.m.tests, from);
         let bound = w.bound(r, occs);
-        let ts = put(&mut w.m.tests, &tests);
         t = if w.guarded[usize::from(r.arm)] {
-            w.m.add_tree(Tree::Guard(r.arm, bound, ts, t))
+            w.tree(Tree::Guard(r.arm, bound, tests, t), ANY)
         } else {
-            let then = w.m.add_tree(Tree::Leaf(r.arm, bound));
-            if tests.is_empty() { then } else { w.m.add_tree(Tree::Test(ts, then, t)) }
+            let then = w.tree(Tree::Leaf(r.arm, bound), ANY);
+            if tests.len == 0 { then } else { w.tree(Tree::Test(tests, then, t), ANY) }
         }
     };
     t
@@ -494,44 +975,52 @@ fn tests_only(m: &Match, p: Pat) -> Bool with Panic {
 }
 
 // The rows with each `x @ p` made `p`, `x` bound; none when no row has one.
-fn without_at(w: &mut Work, occs: &[OccId], rs: &[Row]) -> Option<Buf<Row>> with Alloc, Panic {
-    let out: Buf<Row> = Buf::new();
+fn without_at(w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> Option<Span<Row>> with
+    Alloc,
+    Panic,
+{
+    if !w.named || w.mode == Reach { return None };
     let any = false;
-    for &r in rs {
-        let cells: Buf<ResolvedId> = Buf::from_slice(rows(&w.m.lists, r.cells));
-        let links = r.links;
-        let named = false;
-        for &o in occs, c in 0.. {
-            while let Pat::At(b, p) = w.m.pat(cells[c]) {
-                links = w.bind(links, b, o);
-                cells[c] = p;
-                named = true
+    for &r in rows(&w.rows, rs) {
+        for &p in rows(&w.m.lists, r.cells) { if w.m.pat(p) is Pat::At(_, _) { any = true } }
+    };
+    if !any { return None };
+    let from = end(&w.rows);
+    for i in 0..rs.count() {
+        let r = w.row(rs, i);
+        r.cells = {
+            let cells: Buf<ResolvedId> = Buf::from_slice(rows(&w.m.lists, r.cells));
+            put(&mut w.m.lists, &cells)
+        };
+        for c in 0..occs.count() {
+            while let Pat::At(b, p) = w.cell(r, c) {
+                r.links = w.bind(r.links, b, w.occ(occs, c));
+                w.m.lists[usize::from(r.cells.at) + c] = p
             }
         };
-        if named { any = true };
-        let cells = if named { put(&mut w.m.lists, &cells) } else { r.cells };
-        out.push(Row { cells, links, arm: r.arm, from: r.from })
+        w.rows.push(r)
     };
-    if any { Some(out) } else { None }
+    Some(since(&w.rows, from))
 }
 
 // The rows with each or-pattern at column `c` a row an alternative; none when no row has one.
-fn without_or(w: &mut Work, c: usize, rs: &[Row]) -> Option<Buf<Row>> with Alloc, Panic {
+fn without_or(w: &mut Work, c: usize, rs: Span<Row>) -> Option<Span<Row>> with Alloc, Panic {
     let any = false;
-    for &r in rs { if w.cell(r, c) is Pat::Or(_) { any = true } };
+    for &r in rows(&w.rows, rs) { if w.cell(r, c) is Pat::Or(_) { any = true } };
     if !any { return None };
-    let out: Buf<Row> = Buf::new();
-    for &r in rs {
-        let ps: Buf<ResolvedId> = Buf::new();
-        alternatives(&w.m, rows(&w.m.lists, r.cells)[c], &mut ps);
+    let from = end(&w.rows);
+    let ps: Buf<ResolvedId> = Buf::new();
+    for i in 0..rs.count() {
+        let r = w.row(rs, i);
+        ps.clear();
+        alternatives(&w.m, w.id(r, c), &mut ps);
         for &p in &ps {
-            let cells: Buf<ResolvedId> = Buf::from_slice(rows(&w.m.lists, r.cells));
-            cells[c] = p;
-            let cells = put(&mut w.m.lists, &cells);
-            out.push(Row { cells, links: r.links, arm: r.arm, from: r.from })
+            let by = put(&mut w.m.lists, &[p]);
+            let r = w.spliced(r, c, 1, Fill::of(by));
+            w.rows.push(r)
         }
     };
-    Some(out)
+    Some(since(&w.rows, from))
 }
 
 // What `p` is one of, a nested or-pattern's in its place.
@@ -540,68 +1029,66 @@ fn alternatives(m: &Match, p: ResolvedId, out: &mut Buf<ResolvedId>) with Alloc,
     for &q in rows(&m.lists, ps) { alternatives(m, q, out) }
 }
 
+// `alternatives`, each without the name of the value it tests.
+fn kinds(m: &Match, p: ResolvedId, out: &mut Buf<ResolvedId>) with Alloc, Panic {
+    match m.pat(p) {
+        Pat::Or(ps) => for &q in rows(&m.lists, ps) { kinds(m, q, out) },
+        Pat::At(_, q) => kinds(m, q, out),
+        _ => out.push(p),
+    }
+}
+
 // The first row, taken: its names, and where its guard may fail what is after it.
-fn leaf(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row]) -> TreeId with Alloc, Panic, Budget {
-    let bound = w.bound(rs[0], occs);
-    let arm = rs[0].arm;
-    w.taken.push(rs[0].from);
-    if !w.guarded[usize::from(arm)] { return w.m.add_tree(Tree::Leaf(arm, bound)) };
-    let rest = split(cx, w, occs, &rs[1..]);
-    w.m.add_tree(Tree::Guard(arm, bound, Span::none(), rest))
+fn leaf(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> TreeId with
+    Alloc,
+    Panic,
+    Budget,
+{
+    let r = w.row(rs, 0);
+    w.taken.push(r.from);
+    let bound = if w.mode == Reach { Span::none() } else { w.bound(r, occs) };
+    if !w.guarded[usize::from(r.arm)] { return w.tree(Tree::Leaf(r.arm, bound), ANY) };
+    let rest = split(cx, w, occs, Span { at: rs.at + 1, len: rs.len - 1 });
+    w.tree(Tree::Guard(r.arm, bound, Span::none(), rest), ANY)
 }
 
-// The matrix of `n` parts in place of column `c`, and the position they are parts of.
-fn parts(w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, n: u32) -> (
-    (Buf<OccId>, OccId),
-    Buf<Row>,
+// The matrix of `n` parts in place of column `c`.
+fn parts(w: &mut Work, occs: Span<OccId>, rs: Span<Row>, c: usize, n: u32) -> (
+    Span<OccId>,
+    Span<Row>,
 ) with Alloc, Panic {
-    let at = occs[c];
-    let fill = wild(n);
-    let out: Buf<Row> = Buf::new();
-    for &r in rs {
-        let by: Buf<ResolvedId> = match w.cell(r, c) {
-            Pat::Struct(_, ps) | Pat::Array(ps) => Buf::from_slice(rows(&w.m.lists, ps)),
-            _ => Buf::from_slice(&fill),
+    let at = w.occ(occs, c);
+    let from = end(&w.rows);
+    for i in 0..rs.count() {
+        let r = w.row(rs, i);
+        let by = match w.cell(r, c) {
+            Pat::Struct(_, ps) | Pat::Array(ps) => Fill::of(ps),
+            _ => Fill::wild(n),
         };
-        out.push(w.replace(r, c, &by, at))
+        let r = w.replace(r, c, by, at);
+        w.rows.push(r)
     };
-    ((at_column(occs, c, &components(w, at, n)), at), out)
+    let rs = since(&w.rows, from);
+    (w.deeper(occs, c, n, 0), rs)
 }
 
-fn wild(n: u32) -> Buf<ResolvedId> with Alloc {
-    let out: Buf<ResolvedId> = Buf::new();
-    for _ in 0..n { out.push(ANY) };
-    out
-}
-
-fn components(w: &mut Work, at: OccId, n: u32) -> Buf<OccId> with Alloc, Panic {
-    let out: Buf<OccId> = Buf::new();
-    for i in 0..n { out.push(w.m.part(at, Step::At(i))) };
-    out
-}
-
-// What the `n` components at column `c` are bound to where `rs` are tried, and whether the tree
-// below is the same whatever variant holds them.
-fn slots(w: &Work, rs: &[Row], c: usize, n: u32, at: OccId) -> (Buf<Slot>, Bool) with Alloc, Panic {
-    let taken = !rs.is_empty() && w.takes_all(rs[0]);
-    let live = if taken { &rs[..1] } else { rs };
+// Adds to `Match::slots` what the `n` components at column `c` are bound to where `rs` are tried;
+// whether the tree below is the same whatever variant holds them.
+fn slots(w: &mut Work, rs: Span<Row>, c: usize, n: u32, at: OccId) -> Bool with Alloc, Panic {
+    let taken = rs.len != 0 && w.takes_all(w.row(rs, 0));
+    let live = if taken { Span { len: 1, ..rs } } else { rs };
     // A name for the value, or for what holds it, builds it again from its components.
     let rebuilt = false;
-    if w.by_value { for &r in live { if rebuilds(w, r, at) { rebuilt = true } } };
-    let out: Buf<Slot> = Buf::new();
+    if w.by_value { for &r in rows(&w.rows, live) { if rebuilds(w, r, at) { rebuilt = true } } };
     let shared = !rebuilt;
     for i in 0..n {
         let i = c + usize::from(i);
         let (read, name) = (false, None);
-        for &r in live {
-            match w.cell(r, i) {
-                Pat::Any => (),
-                Pat::Bind(b) => {
-                    read = true;
-                    if name.is_none() { name = Some(b.name) }
-                },
-                _ => read = true,
-            }
+        for &r in rows(&w.rows, live) {
+            let p = w.id(r, i);
+            if p == ANY { continue };
+            read = true;
+            if let Pat::Bind(b) = w.m.pat(p) { if name.is_none() { name = Some(b.name) } }
         };
         let s = if read {
             match name {
@@ -614,9 +1101,9 @@ fn slots(w: &Work, rs: &[Row], c: usize, n: u32, at: OccId) -> (Buf<Slot>, Bool)
             Slot::Wild
         };
         if read { shared = false };
-        out.push(s)
+        w.m.slots.push(s)
     };
-    (out, shared)
+    shared
 }
 
 fn rebuilds(w: &Work, r: Row, at: OccId) -> Bool with Panic {
@@ -629,185 +1116,214 @@ fn rebuilds(w: &Work, r: Row, at: OccId) -> Bool with Panic {
     false
 }
 
-// How many of `rs` a value may be tried against: up to the first that takes every one.
-fn tried(w: &Work, rs: &[Row]) -> usize with Panic {
-    for &r in rs, n in 1.. { if w.takes_all(r) { return n } };
-    rs.len()
+// The rows of a matrix that take each value of a test, by their places, on `Work::takes`: those
+// that name one up to `any`, sorted by its number and then their places, and those that take any.
+struct Takers: forget copy {
+    own: usize,
+    any: usize,
+    end: usize,
 }
 
-// The rows of a matrix that take each value of a test: those that name it, sorted by its number and
-// then their places, and those that take any.
-struct Takers {
-    own: Buf<(u32, usize)>,
-    any: Buf<usize>,
+// Those that take one value and are still to come.
+struct Taking: forget copy {
+    own: usize,
+    past: usize,
+    any: usize,
+    end: usize,
 }
 
 impl Takers {
-    fn new() -> Takers with Alloc {
-        Takers { own: Buf::new(), any: Buf::new() }
-    }
-
-    // Row `k` names value `i`, or takes any.
-    fn add(&mut self, i: Option<u32>, k: usize) with Alloc {
-        if let Some(i) = i { self.own.push((i, k)) } else { self.any.push(k) }
-    }
-
-    fn names(&self, i: u32) -> Bool {
-        let at = self.own.partition_point(|x| x.0 < i);
-        self.own[..].get(at).is_some_and(|x| x.0 == i)
-    }
-
-    // The rows that take value `i`, in their order.
-    fn of(&self, i: u32) -> Buf<usize> with Alloc, Panic {
-        let out: Buf<usize> = Buf::from_slice(&self.any);
-        let at = self.own.partition_point(|x| x.0 < i);
-        while at < self.own.len() && self.own[at].0 == i {
-            out.push(self.own[at].1);
-            at += 1
+    // Of the rows `rs`, those that name a value being on `Work::takes` from `own`.
+    fn of(w: &mut Work, own: usize, rs: Span<Row>, c: usize) -> Takers with Alloc, Panic {
+        sort(&mut w.takes[own..]);
+        let any = w.takes.len();
+        for i in 0..rs.len {
+            let p = w.id(w.row(rs, usize::from(i)), c);
+            if w.any(p) { w.takes.push((0, i)) }
         };
-        sort(&mut out[..]);
-        out
+        Takers { own, any, end: w.takes.len() }
+    }
+
+    // The rows that take value `i`.
+    fn at(self, w: &Work, i: u32) -> Taking with Panic {
+        let own = &w.takes[self.own..self.any];
+        let from = self.own + own.partition_point(|x| x.0 < i);
+        let past = self.own + own.partition_point(|x| x.0 <= i);
+        Taking { own: from, past, any: self.any, end: self.end }
+    }
+}
+
+impl Taking {
+    // Whether a row names the value.
+    fn named(self) -> Bool {
+        self.own < self.past
+    }
+
+    // The place of the next, in their order.
+    fn next(&mut self, w: &Work) -> Option<usize> with Panic {
+        let own = if self.own < self.past { w.takes[self.own].1 } else { u32::MAX };
+        let any = if self.any < self.end { w.takes[self.any].1 } else { u32::MAX };
+        if own == any { return None };
+        if own < any { self.own += 1 } else { self.any += 1 };
+        Some(usize::from(if own < any { own } else { any }))
     }
 }
 
 // A test of the variant at column `c`. Variants whose rows are the same and read no component
 // share a case.
-fn switch(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, d: DataId) -> TreeId with
-    Alloc,
-    Panic,
-    Budget,
-{
-    let at = occs[c];
-    let without = at_column(occs, c, &[ROOT; 0]);
+fn switch(
+    cx: &Cx,
+    w: &mut Work,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+    c: usize,
+    p: ResolvedId,
+    d: DataId,
+) -> TreeId with Alloc, Panic, Budget {
+    let at = w.occ(occs, c);
+    let without = w.without(occs, c);
     let others = w.others(rs, c, at);
-    let (_, others_shared) = slots(w, &others, 0, 0, at);
-    others.truncate(tried(w, &others));
-    let vs = cx.prog.variants_of(d);
-    let takers = Takers::new();
-    for &r in rs, k in 0.. {
-        takers.add(if let Pat::Variant(_, i, _) = w.cell(r, c) { Some(i) } else { None }, k)
+    let others_shared = slots(w, others, 0, 0, at);
+    let others = w.tried(others);
+    let own = w.takes.len();
+    for k in 0..rs.len {
+        let r = w.row(rs, usize::from(k));
+        if let Pat::Variant(_, i, _) = w.cell(r, c) { w.takes.push((i, k)) }
     };
-    sort(&mut takers.own[..]);
-    let thens: Buf<TreeId> = Buf::new();
-    let alts: Buf<(usize, Alt)> = Buf::new();
-    // The matrices shared, one after another, and each one's case.
-    let kept: Buf<Row> = Buf::new();
-    let shared: Buf<(usize, usize, usize)> = Buf::new();
-    for i in 0..vs.len {
+    let takers = Takers::of(w, own, rs, c);
+    let (thens, picked, shared) = (w.thens.len(), w.picked.len(), w.shared.len());
+    for i in 0..cx.prog.variants_of(d).len {
         let n = u32::try_from(cx.types.tys(cx.prog.variant(d, i).fields).len()).expect("few");
-        let own: Option<(Buf<Row>, Buf<Slot>)> = None;
-        let named = takers.names(i);
-        let matrix: Buf<Row> = if named || !others_shared {
-            let fill = wild(n);
-            let vrs: Buf<Row> = Buf::new();
-            for &k in &takers.of(i) {
-                let r = rs[k];
-                match w.cell(r, c) {
-                    Pat::Variant(_, _, ps) => {
-                        let by: Buf<ResolvedId> = Buf::from_slice(rows(&w.m.lists, ps));
-                        vrs.push(w.replace(r, c, &by, at))
-                    },
-                    _ => vrs.push(w.replace(r, c, &fill, at)),
-                }
+        let taking = takers.at(w, i);
+        let own = w.m.slots.len();
+        let k = w.thens.len() - thens;
+        let matrix = others;
+        if taking.named() || !others_shared {
+            let named = taking.named();
+            let from = end(&w.rows);
+            while let Some(k) = taking.next(w) {
+                let r = w.row(rs, k);
+                let by = if let Pat::Variant(_, _, ps) = w.cell(r, c) {
+                    Fill::of(ps)
+                } else {
+                    Fill::wild(n)
+                };
+                let r = w.replace(r, c, by, at);
+                w.rows.push(r)
             };
-            let (ss, same) = slots(w, &vrs, c, n, at);
-            if same && named {
-                let out: Buf<Row> = Buf::new();
-                for &r in &vrs { out.push(cut(w, r, c, usize::from(n))) };
-                out.truncate(tried(w, &out));
-                out
-            } else {
-                own = Some((vrs, ss));
-                Buf::new()
-            }
-        } else {
-            Buf::from_slice(&others)
+            matrix = since(&w.rows, from);
+            let same = slots(w, matrix, c, n, at);
+            if !same || !named {
+                let read = picking(w, own);
+                let deeper = w.deeper(occs, c, n, 0);
+                let then = under(cx, w, at, Chosen::Variant(d, i), deeper, matrix);
+                w.picked.push((u32::try_from(k).expect("few"), Alt { variant: i, slots: read }));
+                w.thens.push(then);
+                continue
+            };
+            w.m.slots.truncate(own);
+            let read = matrix;
+            let from = end(&w.rows);
+            for i in 0..read.count() {
+                let r = w.spliced(w.row(read, i), c, usize::from(n), Fill::wild(0));
+                w.rows.push(r)
+            };
+            matrix = w.tried(since(&w.rows, from))
         };
-        if let Some((vrs, ss)) = own {
-            let deeper = at_column(occs, c, &components(w, at, n));
-            let then = split(cx, w, &deeper, &vrs);
-            let slots = put(&mut w.m.slots, &ss);
-            alts.push((thens.len(), Alt { variant: i, slots }));
-            thens.push(then);
-            continue
-        };
-        let known: Option<usize> = None;
-        for &(lo, hi, k) in &shared { if w.same(&kept[lo..hi], &matrix) { known = Some(k) } };
-        let k = if let Some(k) = known {
+        let known: Option<u32> = None;
+        for &(m, k) in &w.shared[shared..] { if w.same(m, matrix) { known = Some(k) } };
+        let k = known ?? {
+            let then = under(cx, w, at, Chosen::Variant(d, i), without, matrix);
+            let k = u32::try_from(k).expect("few");
+            w.shared.push((matrix, k));
+            w.thens.push(then);
             k
-        } else {
-            let then = split(cx, w, &without, &matrix);
-            let lo = kept.len();
-            kept.extend_from_slice(&matrix);
-            shared.push((lo, kept.len(), thens.len()));
-            thens.push(then);
-            thens.len() - 1
         };
-        let none: Buf<Slot> = Buf::new();
-        for _ in 0..n { none.push(Slot::Wild) };
-        let slots = put(&mut w.m.slots, &none);
-        alts.push((k, Alt { variant: i, slots }))
+        // The trees under it have put theirs there since.
+        let own = w.m.slots.len();
+        for _ in 0..n { w.m.slots.push(Slot::Wild) };
+        let slots = picking(w, own);
+        w.picked.push((k, Alt { variant: i, slots }))
     };
+    if w.mode == Reach { return UNREAD };
     // The variants of each case together, in their order.
-    sort_by(&mut alts[..], |a, b| (a.0, a.1.variant) < (b.0, b.1.variant));
-    let cases: Buf<Case> = Buf::new();
-    let from = 0usize;
-    for &then in &thens, k in 0.. {
-        let mine: Buf<Alt> = Buf::new();
-        while from < alts.len() && alts[from].0 == k {
-            mine.push(alts[from].1);
-            from += 1
+    sort_by(&mut w.picked[picked..], |a, b| (a.0, a.1.variant) < (b.0, b.1.variant));
+    let cases = end(&w.m.cases);
+    let next = picked;
+    for k in thens..w.thens.len() {
+        let alts = end(&w.m.alts);
+        while next < w.picked.len() && usize::from(w.picked[next].0) == k - thens {
+            w.m.alts.push(w.picked[next].1);
+            next += 1
         };
-        cases.push(Case { alts: put(&mut w.m.alts, &mine), then })
+        w.m.cases.push(Case { alts: since(&w.m.alts, alts), then: w.thens[k] })
     };
-    let cases = put(&mut w.m.cases, &cases);
-    w.m.add_tree(Tree::Switch(at, d, cases))
+    let cases = since(&w.m.cases, cases);
+    w.m.add_tree(Tree::Switch(at, d, cases), p)
 }
 
-// `r` without its `n` cells from `c`.
-fn cut(w: &mut Work, r: Row, c: usize, n: usize) -> Row with Alloc, Panic {
-    let old = rows(&w.m.lists, r.cells);
-    let cells: Buf<ResolvedId> = Buf::from_slice(&old[..c]);
-    cells.extend_from_slice(&old[c + n..]);
-    Row { cells: put(&mut w.m.lists, &cells), links: r.links, arm: r.arm, from: r.from }
+// The slots put on `Match::slots` since `from`, which a search reads none of.
+fn picking(w: &mut Work, from: usize) -> Span<Slot> with Free, Panic {
+    if w.mode == Reach { w.m.slots.truncate(from) };
+    since(&w.m.slots, Span { at: u32::try_from(from).expect("few"), len: 0 })
 }
 
-fn bools(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize) -> TreeId with
+fn bools(
+    cx: &Cx,
+    w: &mut Work,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+    c: usize,
+    p: ResolvedId,
+) -> TreeId with Alloc, Panic, Budget {
+    let at = w.occ(occs, c);
+    let without = w.without(occs, c);
+    let from = end(&w.rows);
+    for i in 0..rs.count() {
+        let r = w.replace(w.row(rs, i), c, Fill::wild(0), at);
+        w.rows.push(r)
+    };
+    let all = since(&w.rows, from);
+    let yes = holding(w, rs, all, c, true);
+    let no = holding(w, rs, all, c, false);
+    let t = under(cx, w, at, Chosen::Bool(true), without, yes);
+    if w.same(yes, no) { return t };
+    let f = under(cx, w, at, Chosen::Bool(false), without, no);
+    w.tree(Tree::Bool(at, t, f), p)
+}
+
+// Those of `to`, `rs` without column `c`, that take `b` there.
+fn holding(w: &mut Work, rs: Span<Row>, to: Span<Row>, c: usize, b: Bool) -> Span<Row> with
     Alloc,
     Panic,
-    Budget,
 {
-    let at = occs[c];
-    let without = at_column(occs, c, &[ROOT; 0]);
-    let (yes, no): (Buf<Row>, Buf<Row>) = (Buf::new(), Buf::new());
-    for &r in rs {
-        let to = if let Pat::Bool(b) = w.cell(r, c) { Some(b) } else { None };
-        let row = w.replace(r, c, &[ANY; 0], at);
-        if to != Some(false) { yes.push(row) };
-        if to != Some(true) { no.push(row) }
+    let from = end(&w.rows);
+    for i in 0..rs.count() {
+        if let Pat::Bool(a) = w.cell(w.row(rs, i), c) { if a != b { continue } };
+        let r = w.row(to, i);
+        w.rows.push(r)
     };
-    if w.same(&yes, &no) { return split(cx, w, &without, &yes) };
-    let t = split(cx, w, &without, &yes);
-    let f = split(cx, w, &without, &no);
-    w.m.add_tree(Tree::Bool(at, t, f))
+    since(&w.rows, from)
 }
 
 // A test for each literal, in the order of the rows, then for any other.
-fn strs(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, bytes: Bool) -> TreeId with
-    Alloc,
-    Panic,
-    Budget,
-{
-    let at = occs[c];
-    let without = at_column(occs, c, &[ROOT; 0]);
+fn strs(
+    cx: &Cx,
+    w: &mut Work,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+    c: usize,
+    p: ResolvedId,
+    bytes: Bool,
+) -> TreeId with Alloc, Panic, Budget {
+    let at = w.occ(occs, c);
+    let without = w.without(occs, c);
     let texts: Buf<Name> = Buf::new();
     let numbers: HashMap<Name, u32> = HashMap::new();
-    let takers = Takers::new();
-    for &r in rs, k in 0.. {
-        let Pat::Str(_, s) = w.cell(r, c) else {
-            takers.add(None, k);
-            continue
-        };
+    let own = w.takes.len();
+    for k in 0..rs.len {
+        let r = w.row(rs, usize::from(k));
+        let Pat::Str(_, s) = w.cell(r, c) else { continue };
         let i = if let Some(&i) = numbers.get(&s) {
             i
         } else {
@@ -816,19 +1332,28 @@ fn strs(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, bytes: Bool
             texts.push(s);
             i
         };
-        takers.add(Some(i), k)
+        w.takes.push((i, k))
     };
-    sort(&mut takers.own[..]);
+    if STRINGS < texts.len() && w.mode != Reach {
+        if w.strings.is_none() { w.strings = Some(Strings { at: p, count: texts.len() }) };
+        return w.tree(Tree::Fail, ANY)
+    };
+    let takers = Takers::of(w, own, rs, c);
     let cases: Buf<(Name, TreeId)> = Buf::new();
     for &s in &texts, i in 0u32.. {
-        let srs: Buf<Row> = Buf::new();
-        for &k in &takers.of(i) { srs.push(w.replace(rs[k], c, &[ANY; 0], at)) };
-        cases.push((s, split(cx, w, &without, &srs)))
+        let from = end(&w.rows);
+        let taking = takers.at(w, i);
+        while let Some(k) = taking.next(w) {
+            let r = w.replace(w.row(rs, k), c, Fill::wild(0), at);
+            w.rows.push(r)
+        };
+        let srs = since(&w.rows, from);
+        cases.push((s, under(cx, w, at, Chosen::Str(bytes, s), without, srs)))
     };
     let others = w.others(rs, c, at);
-    let rest = split(cx, w, &without, &others);
+    let rest = split(cx, w, without, others);
     let cases = put(&mut w.m.strs, &cases);
-    w.m.add_tree(Tree::Str(at, bytes, cases, rest))
+    w.tree(Tree::Str(at, bytes, cases, rest), p)
 }
 
 // The values some rows hold alone, in the order of the first of those rows.
@@ -840,23 +1365,30 @@ struct Held: forget copy {
 }
 
 // A test of an integer or a `char`: its type's values cut where a row's begin or end.
-fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool) -> TreeId with
-    Alloc,
-    Panic,
-    Budget,
-{
-    let at = occs[c];
-    let without = at_column(occs, c, &[ROOT; 0]);
-    let dom: Option<(Wide, Wide)> = None;
+fn ints(
+    cx: &Cx,
+    w: &mut Work,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+    c: usize,
+    p: ResolvedId,
+) -> TreeId with Alloc, Panic, Budget {
+    let at = w.occ(occs, c);
+    let without = w.without(occs, c);
+    let of: Option<Domain> = None;
+    let (refs, odd) = (w.m.refs(p), None);
     let cuts: Buf<Wide> = Buf::new();
-    for &r in rs {
-        let Pat::Ints { lo, hi, dom: own, .. } = w.cell(r, c) else { continue };
-        if dom.is_none() { dom = own };
+    for &r in rows(&w.rows, rs) {
+        let q = w.id(r, c);
+        let Pat::Ints { lo, hi, of: own, .. } = w.m.pat(q) else { continue };
+        if odd.is_none() && w.m.refs(q) != refs { odd = Some(q) };
+        if of.is_none() { of = own };
         cuts.push(lo);
         cuts.push(hi.next())
     };
+    let chars = of is Some(Domain::Char);
     // A type not known yet has values that no literal is.
-    let (least, most) = dom ?? (LEAST, MOST);
+    let (least, most) = of.map(|d| d.bounds()) ?? (LEAST, MOST);
     cuts.push(least);
     cuts.push(most.next());
     if chars {
@@ -868,7 +1400,7 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
     cuts.dedup();
     // The rows that take the values from each cut to the next, in their order.
     let takes: Buf<(usize, usize)> = Buf::new();
-    for &r in rs, i in 0.. {
+    for &r in rows(&w.rows, rs), i in 0usize.. {
         let (from, to) = if let Pat::Ints { lo, hi, .. } = w.cell(r, c) {
             let end = hi.next();
             (cuts.partition_point(|k| *k < lo), cuts.partition_point(|k| *k < end))
@@ -880,10 +1412,10 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
     std::slice::sort(&mut takes[..]);
     let next = 0usize;
     let held: Buf<Held> = Buf::new();
-    // Each one's rows, one after another.
-    let kept: Buf<Row> = Buf::new();
-    let spans: Buf<(usize, usize)> = Buf::new();
-    let gap = false;
+    // Each one's rows.
+    let kept: Buf<Span<Row>> = Buf::new();
+    // The least value that none holds.
+    let gap: Option<Wide> = None;
     for k in 1..cuts.len() {
         let (lo, hi) = (cuts[k - 1], cuts[k].prior());
         let from = next;
@@ -891,29 +1423,29 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
         if lo < least || most < hi { continue };
         if chars && lo == Wide::of(false, 0xD800) { continue };
         let first: Option<(usize, Option<IntTy>)> = None;
-        let srs: Buf<Row> = Buf::new();
+        let rows_from = end(&w.rows);
         for &(_, i) in &takes[from..next] {
-            let r = rs[i];
+            let r = w.row(rs, i);
             if first.is_none() {
                 if let Pat::Ints { suffix, .. } = w.cell(r, c) { first = Some((i, suffix)) }
             };
-            srs.push(w.replace(r, c, &[ANY; 0], at))
+            let r = w.replace(r, c, Fill::wild(0), at);
+            w.rows.push(r)
         };
+        let srs = since(&w.rows, rows_from);
         let Some((first, suffix)) = first else {
-            gap = true;
+            if gap.is_none() { gap = Some(lo) };
             continue
         };
         let n = held.len();
         if 0 < n && held[n - 1].hi.next() == lo {
-            let (from, to) = spans[n - 1];
-            if w.same(&kept[from..to], &srs) {
+            if w.same(kept[n - 1], srs) {
                 held[n - 1].hi = hi;
                 if first < held[n - 1].first { held[n - 1].first = first };
                 continue
             }
         };
-        spans.push((kept.len(), kept.len() + srs.len()));
-        kept.extend_from_slice(&srs);
+        kept.push(srs);
         held.push(Held { lo, hi, first, suffix })
     };
     let order: Buf<usize> = Buf::new();
@@ -922,14 +1454,21 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
     let cases: Buf<IntCase> = Buf::new();
     for &i in &order {
         let h = held[i];
-        let (from, to) = spans[i];
-        let then = split(cx, w, &without, &kept[from..to]);
+        let then = if let Some(d) = of {
+            under(cx, w, at, Chosen::Int(d, h.lo), without, kept[i])
+        } else {
+            split(cx, w, without, kept[i])
+        };
         cases.push(IntCase { lo: h.lo, hi: h.hi, suffix: h.suffix, then })
     };
-    let rest = if gap {
+    let rest = if let Some(least) = gap {
         let before = w.met;
         let others = w.others(rs, c, at);
-        let t = split(cx, w, &without, &others);
+        let t = if let Some(d) = of {
+            under(cx, w, at, Chosen::Int(d, least), without, others)
+        } else {
+            split(cx, w, without, others)
+        };
         // Each of a search's leaves ends in it.
         w.meet((w.met - before) * (leaves(cases.len()) - 1));
         Some(t)
@@ -937,18 +1476,18 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
         None
     };
     let cases = put(&mut w.m.ints, &cases);
-    w.m.add_tree(Tree::Ints(IntTest { at, chars, dom, cases, rest }))
+    w.tree(Tree::Ints(IntTest { at, refs, odd, of, cases, rest }), p)
 }
 
 fn leaves(n: usize) -> usize with Panic {
     if n <= IN_TURN { 1 } else { leaves(n / 2) + leaves(n - n / 2) }
 }
 
-// The byte `b` as a pattern of a byte view's element.
-fn byte(w: &mut Work, b: u8) -> ResolvedId with Alloc, Panic {
+// The byte `b` of the string `from` as a pattern of a byte view's element.
+fn byte(w: &mut Work, b: u8, from: PatId) -> ResolvedId with Alloc, Panic {
     let v = Wide::of(false, u64::from(b));
-    let dom = Some(bounds(Some(IntTy::U8)));
-    w.m.add_pat(Pat::Ints { chars: false, lo: v, hi: v, suffix: None, dom })
+    let of = Some(Domain::Fixed(IntTy::U8));
+    w.m.add_pat(Pat::Ints { lo: v, hi: v, suffix: None, of }, from)
 }
 
 // The cell of a slice's column as a slice pattern, `None` where it takes every one.
@@ -957,7 +1496,8 @@ fn slice_cell(cx: &Cx, w: &mut Work, r: Row, c: usize) -> Option<SlicePat> with 
         Pat::Slice(s) => Some(s),
         Pat::Str(_, t) => {
             let bytes: Buf<ResolvedId> = Buf::new();
-            for &b in cx.names.text(t) { bytes.push(byte(w, b)) };
+            let from = w.m.written(w.id(r, c));
+            for &b in cx.names.text(t) { bytes.push(byte(w, b, from)) };
             Some(SlicePat {
                 prefix: put(&mut w.m.lists, &bytes),
                 rest: None,
@@ -970,7 +1510,7 @@ fn slice_cell(cx: &Cx, w: &mut Work, r: Row, c: usize) -> Option<SlicePat> with 
 }
 
 // The cells of `s` at a length of `at`; `None` when it holds none.
-fn elements(w: &Work, s: SlicePat, at: Length) -> Option<Buf<ResolvedId>> with Alloc, Panic {
+fn elements(s: SlicePat, at: Length) -> Option<Fill> with Panic {
     let (p, q) = (s.prefix.len, s.suffix.len);
     let between = match (s.rest, at) {
         (None, Length::Exactly(n)) if n == p => 0,
@@ -978,22 +1518,22 @@ fn elements(w: &Work, s: SlicePat, at: Length) -> Option<Buf<ResolvedId>> with A
         (Some(_), Length::AtLeast(a, b)) => (a - p) + (b - q),
         _ => return None,
     };
-    let out: Buf<ResolvedId> = Buf::from_slice(rows(&w.m.lists, s.prefix));
-    for _ in 0..between { out.push(ANY) };
-    out.extend_from_slice(rows(&w.m.lists, s.suffix));
-    Some(out)
+    Some(Fill { front: s.prefix, wild: between, back: s.suffix })
 }
 
 // A test of a slice's length: each that a row holds alone, then every one from the longest any
 // row tells apart.
-fn slices(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize) -> TreeId with
-    Alloc,
-    Panic,
-    Budget,
-{
-    let at = occs[c];
+fn slices(
+    cx: &Cx,
+    w: &mut Work,
+    occs: Span<OccId>,
+    rs: Span<Row>,
+    c: usize,
+    p: ResolvedId,
+) -> TreeId with Alloc, Panic, Budget {
+    let at = w.occ(occs, c);
     let cells: Buf<Option<SlicePat>> = Buf::new();
-    for &r in rs { cells.push(slice_cell(cx, w, r, c)) };
+    for i in 0..rs.count() { cells.push(slice_cell(cx, w, w.row(rs, i), c)) };
     let fixed: Option<u32> = None;
     let open: Option<(u32, u32)> = None;
     for &s in &cells {
@@ -1013,28 +1553,21 @@ fn slices(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize) -> TreeId
         ((fixed ?? 0) + 1, None)
     };
     let exact: Buf<(u32, TreeId)> = Buf::new();
-    let gap = longer.is_none();
-    for n in 0..end {
-        if holds(&cells, n) {
+    // What is tried at a length no row holds, first met at the least of them.
+    let rest: Option<TreeId> = None;
+    for n in 0..end + if longer.is_none() { 1 } else { 0 } {
+        if n < end && holds(&cells, n) {
             exact.push((n, class(cx, w, occs, rs, &cells, c, Length::Exactly(n))))
-        } else {
-            gap = true
+        } else if rest.is_none() {
+            let without = w.without(occs, c);
+            let others = w.others(rs, c, at);
+            let is = Chosen::Slice(Length::Exactly(n));
+            rest = Some(under(cx, w, at, is, without, others))
         }
     };
-    let longer = if let Some(l) = longer {
-        Some((l, class(cx, w, occs, rs, &cells, c, l)))
-    } else {
-        None
-    };
-    let rest = if gap {
-        let without = at_column(occs, c, &[ROOT; 0]);
-        let others = w.others(rs, c, at);
-        Some(split(cx, w, &without, &others))
-    } else {
-        None
-    };
+    let longer = longer.map(|l| (l, class(cx, w, occs, rs, &cells, c, l)));
     let exact = put(&mut w.m.lengths, &exact);
-    w.m.add_tree(Tree::Slice(SliceTest { at, exact, longer, rest }))
+    w.tree(Tree::Slice(SliceTest { at, exact, longer, rest }), p)
 }
 
 fn holds(cells: &[Option<SlicePat>], n: u32) -> Bool with Panic {
@@ -1053,25 +1586,27 @@ fn holds(cells: &[Option<SlicePat>], n: u32) -> Bool with Panic {
 fn class(
     cx: &Cx,
     w: &mut Work,
-    occs: &[OccId],
-    rs: &[Row],
+    occs: Span<OccId>,
+    rs: Span<Row>,
     cells: &[Option<SlicePat>],
     c: usize,
     l: Length,
 ) -> TreeId with Alloc, Panic, Budget {
-    let at = occs[c];
+    let at = w.occ(occs, c);
     let (front, back) = match l {
         Length::Exactly(n) => (n, 0),
         Length::AtLeast(p, q) => (p, q),
     };
-    let out: Buf<Row> = Buf::new();
-    for &r in rs, &s in cells {
+    let from = end(&w.rows);
+    for &s in cells, i in 0usize.. {
+        let r = w.row(rs, i);
         let Some(s) = s else {
-            out.push(w.replace(r, c, &wild(front + back), at));
+            let r = w.replace(r, c, Fill::wild(front + back), at);
+            w.rows.push(r);
             continue
         };
-        let by = elements(w, s, l) ?? continue;
-        let row = w.replace(r, c, &by, at);
+        let by = elements(s, l) ?? continue;
+        let row = w.replace(r, c, by, at);
         for i in 0..s.parts.count() {
             let (b, step) = rows(&w.m.parts, s.parts)[i];
             let o = w.m.part(at, step);
@@ -1081,10 +1616,9 @@ fn class(
             let o = w.m.part(at, Step::Rest(s.prefix.len, s.suffix.len));
             row.links = w.bind(row.links, b, o)
         };
-        out.push(row)
+        w.rows.push(row)
     };
-    let steps = components(w, at, front);
-    for k in 0..back { steps.push(w.m.part(at, Step::FromEnd(back - k))) };
-    let deeper = at_column(occs, c, &steps);
-    split(cx, w, &deeper, &out)
+    let out = since(&w.rows, from);
+    let deeper = w.deeper(occs, c, front, back);
+    under(cx, w, at, Chosen::Slice(l), deeper, out)
 }

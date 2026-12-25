@@ -1,0 +1,703 @@
+// Which declaration each name of the program's own files means: what a warning of an unused one
+// reads (elab::unused), and what an editor answers definitions, references and renames from.
+//
+// Lowering records a use where it finds what the name means, so no name is resolved twice. A row it
+// writes for a form that is another's (elab::hir) stands at the form's place, which spells no such
+// name, and `add` keeps only what the text spells there: `x.len()` made for `for x in …` is no use
+// of `x`. A trial's uses go with it (`Cx::tried`).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{Expr, ExprId, FileId, Index, Pat, PatId, Path, TypeId};
+use elab::name::{Name, SELF, SELF_PARAM};
+use elab::naming::{declared_at, segment};
+use elab::numbers::{Renumber, To};
+use elab::poison::{is_core};
+use elab::prog::{Fact, Head, Item};
+use elab::scope::{Resolved};
+use elab::types::{DataId, EffectId, NO_ORIGINS, Range, Ty, TyId};
+use place::{Place};
+use table::{Span, rows};
+
+pub enum Target: forget copy {
+    // What a `let`, a parameter, a pattern, a `for` or a `cont` binds, by the place of its name: the
+    // first alternative's, where several bind it.
+    Local(Place),
+    Item(Item),
+    Module(FileId),
+    // Of a struct, or of the variant so numbered.
+    Field(DataId, u32, Name),
+    // An op, or a trait's method, of the effect or trait that declares it.
+    Op(EffectId, Name),
+    // What `use m::{f as g}` or `use m as g` calls `g`, by its place there: `Import::of` says what
+    // that is.
+    Alias(Place),
+}
+
+impl Eq for Target = DeriveEq;
+
+pub enum How: forget copy {
+    Read,
+    // `x = e`, which reads nothing.
+    Write,
+    // The name of a `use`, of an alternative after the first that binds it, or of the clause or the
+    // method that answers an op.
+    Names,
+    Declares,
+}
+
+impl Eq for How = DeriveEq;
+
+pub struct Use: forget copy {
+    // Its name alone, without the path around it.
+    pub at: Place,
+    pub of: Target,
+    pub how: How,
+}
+
+impl Eq for Use = DeriveEq;
+
+// A name that a `use` binds.
+pub struct Import: forget copy {
+    // The whole `use`.
+    pub line: Place,
+    // What it binds, and the name as written, `f as g`.
+    pub bound: Place,
+    pub written: Place,
+    pub module: FileId,
+    pub of: Target,
+}
+
+pub struct Uses {
+    // Whether anyone asks: a compiler does not.
+    pub on: Bool,
+    // In the order of the text once `settle` has run.
+    pub rows: Buf<Use>,
+    pub imports: Buf<Import>,
+    // The binders that must be read, each as often as it was lowered.
+    pub binders: Buf<Place>,
+    // The code at fault.
+    doubts: Buf<Doubt>,
+    // What a file calls otherwise than its module does.
+    aliases: HashMap<(u32, Name), Place>,
+    // Where the binder is that one at a file's byte is an alternative of.
+    first: HashMap<(u32, u32), Place>,
+    // The fields of struct patterns that bind their own name, `x` of `P { x }`.
+    short: HashSet<(u32, u32)>,
+    // The closure traits, by file, that its bounds `Fn(A) -> B` stand for.
+    pub closures: HashSet<(u32, Name)>,
+}
+
+// What one body used (`Uses::took`).
+pub struct Took {
+    rows: Buf<Use>,
+    binders: Buf<Place>,
+    first: HashMap<(u32, u32), Place>,
+    short: HashSet<(u32, u32)>,
+}
+
+impl Renumber for Took {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.rows.renumbers(to)
+    }
+}
+
+// How long the tables were, to cut them back.
+pub struct Mark: forget copy {
+    rows: usize,
+    binders: usize,
+}
+
+// Binders `from..to` and what was told of the code that reads them.
+struct Doubt {
+    from: usize,
+    to: usize,
+    told: Buf<Place>,
+}
+
+// Leaves out the binders of code that breaks a rule of the surface. What only Core W tells of, a
+// type that is unknown, leaves the rest of the text read; which it is, naming::settle says.
+pub fn doubted(cx: &mut Cx) with Alloc, Panic {
+    let all = replace(&mut cx.uses.doubts, Buf::new());
+    if all.is_empty() { return };
+    let broken: Buf<(usize, usize)> = Buf::new();
+    for x in &all { if !is_core(cx, &x.told) { broken.push((x.from, x.to)) } };
+    let binders = replace(&mut cx.uses.binders, Buf::new());
+    for &at in &binders, i in 0usize.. {
+        if !broken.iter().any(|b| b.0 <= i && i < b.1) { cx.uses.binders.push(at) }
+    }
+}
+
+fn key(p: Place) -> (u32, u32) {
+    (p.file, p.lo)
+}
+
+impl Uses {
+    pub fn new() -> Uses with Alloc {
+        Uses {
+            on: false,
+            rows: Buf::new(),
+            imports: Buf::new(),
+            binders: Buf::new(),
+            doubts: Buf::new(),
+            aliases: HashMap::new(),
+            first: HashMap::new(),
+            short: HashSet::new(),
+            closures: HashSet::new(),
+        }
+    }
+
+    // For another thread, whose uses are to be `took`.
+    pub fn anew(&self) -> Uses with Alloc {
+        Uses { on: self.on, aliases: self.aliases.clone(), ..Uses::new() }
+    }
+
+    // Takes what one item's body used.
+    pub fn took(&mut self) -> Took with Alloc {
+        Took {
+            rows: replace(&mut self.rows, Buf::new()),
+            binders: replace(&mut self.binders, Buf::new()),
+            first: replace(&mut self.first, HashMap::new()),
+            short: replace(&mut self.short, HashSet::new()),
+        }
+    }
+
+    // Adds what another's body used, renumbered.
+    pub fn append(&mut self, t: Took) with Alloc {
+        self.rows.append(&mut t.rows);
+        self.binders.append(&mut t.binders);
+        for (&k, &p) in t.first.iter() {
+            self.first.insert(k, p);
+        };
+        for &k in t.short.iter() {
+            self.short.insert(k);
+        }
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark { rows: self.rows.len(), binders: self.binders.len() }
+    }
+
+    pub fn cut(&mut self, m: Mark) with Free {
+        self.rows.truncate(m.rows);
+        self.binders.truncate(m.binders)
+    }
+
+    // The binders since `m` need no reader: the code that reads them was not lowered whole.
+    pub fn excuse(&mut self, m: Mark) with Free {
+        self.binders.truncate(m.binders)
+    }
+
+    // The code whose binders are those since `m` is at fault at `told`.
+    pub fn doubt(&mut self, m: Mark, told: Buf<Place>) with Alloc {
+        self.doubts.push(Doubt { from: m.binders, to: self.binders.len(), told })
+    }
+
+    pub fn is_short(&self, at: Place) -> Bool {
+        self.short.contains(&key(at))
+    }
+
+    // The use whose name is at byte `byte` of file `file`, or ends there.
+    pub fn at(&self, file: u32, byte: u32) -> Option<Use> with Panic {
+        let after = self.rows[..].partition_point(|u| (u.at.file, u.at.lo) <= (file, byte));
+        for u in self.rows[..after].iter().rev() {
+            if u.at.file != file || u.at.hi < byte { return None };
+            // Of a shorthand's two, the field is before the local.
+            let twin = self.rows[..after].iter().rfind(
+                |v| v.at == u.at && v.of is Target::Field(_, _, _),
+            );
+            return Some(twin.copied() ?? *u)
+        };
+        None
+    }
+
+    // Each use of `t` but its declaration, in the order of the text.
+    pub fn of(&self, t: Target) -> Buf<Place> with Alloc {
+        let out: Buf<Place> = Buf::new();
+        for u in &self.rows { if u.of == t && u.how != How::Declares { out.push(u.at) } };
+        out
+    }
+}
+
+// Whether what is read now is recorded: it is not std's.
+fn is_own(cx: &Cx) -> Bool with Panic {
+    cx.uses.on && !cx.scopes.module(cx.here.file).std
+}
+
+// Whether the text at `at` is `n`.
+fn spells(cx: &Cx, n: Name, at: Place) -> Bool with Panic {
+    let text = &cx.hir.sources.at(at.file).text;
+    let (lo, hi) = (usize::from(at.lo), usize::from(at.hi));
+    lo <= hi && hi <= text.len() && &text[lo..hi] == cx.names.text(n)
+}
+
+fn add(cx: &mut Cx, n: Name, at: Place, of: Target, how: How) with Alloc, Panic {
+    if spells(cx, n, at) { cx.uses.rows.push(Use { at, of, how }) }
+}
+
+// `add`, of `n` as the file calls it.
+fn called(cx: &mut Cx, n: Name, at: Place, of: Target) with Alloc, Panic {
+    let to = cx.uses.aliases.get(&(cx.here.file.0, n)).map(|&p| Target::Alias(p)) ?? of;
+    add(cx, n, at, to, How::Read)
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the program binds.
+
+// The local bound last is one the program writes at `at`.
+pub fn binder(cx: &mut Cx, at: Place) with Alloc, Panic {
+    if !is_own(cx) { return };
+    let l = *cx.here.locals.last().expect("a local is bound");
+    if !spells(cx, l.name, at) { return };
+    let first = cx.uses.first.get(&key(at)).copied() ?? at;
+    cx.here.locals.last_mut().expect("a local is bound").at = Some(first);
+    cx.uses.rows.push(Use { at: first, of: Local(first), how: How::Declares });
+    // The types and capabilities a region serves name its owner, and are no reads.
+    if cx.names.text(l.name).starts_with(b"_") || cx.names_region(l.ty) { return };
+    cx.uses.binders.push(first)
+}
+
+// `binder`, of parameter `i` of `ps`; one bound twice is W-Name's to tell.
+pub fn param(cx: &mut Cx, ps: Span<hir::Param>, i: usize) with Alloc, Panic {
+    let p = rows(&cx.hir.params, ps)[i];
+    let several = rows(&cx.hir.params, ps).iter().filter(|q| q.name == p.name).count();
+    listed(cx, cx.named_at(p.name, p.at), 1 < several)
+}
+
+// Parameter `n`, named at `at`, of code that is lowered nowhere and does not name it.
+pub fn unlowered(cx: &mut Cx, n: Name, at: Place) with Alloc, Panic {
+    let own = cx.uses.on && !cx.scopes.module(FileId(at.file)).std;
+    if own && !cx.names.text(n).starts_with(b"_") { cx.uses.binders.push(at) }
+}
+
+// `binder`, of parameter `i` of a closure's `ps`.
+pub fn closure_param(cx: &mut Cx, ps: Span<(PatId, Option<TypeId>)>, i: usize) with Alloc, Panic {
+    let p = rows(&cx.hir.binders, ps)[i].0;
+    let Pat::Bind(n) = cx.hir.pat_of(p) else { return };
+    let several = 0;
+    for q in rows(&cx.hir.binders, ps) {
+        if let Pat::Bind(m) = cx.hir.pat_of(q.0) { if m == n { several += 1 } }
+    };
+    listed(cx, cx.hir.pat_place(p), 1 < several)
+}
+
+fn listed(cx: &mut Cx, at: Place, several: Bool) with Alloc, Panic {
+    let m = cx.uses.mark();
+    binder(cx, at);
+    if several { cx.uses.excuse(m) }
+}
+
+// The names that pattern `p` binds, and where.
+pub fn binders(cx: &Cx, p: PatId, out: &mut Buf<(Name, Place)>) with Alloc, Panic {
+    if let Pat::Bind(n) | Pat::At(n, _) | Pat::Rest(Some(n), _) = cx.hir.pat_of(p) {
+        out.push((n, starts(cx, n, cx.hir.pat_place(p))))
+    };
+    let under: Buf<PatId> = Buf::new();
+    cx.hir.pats_under(p, &mut under);
+    for &q in &under { binders(cx, q, out) }
+}
+
+// Where `n` is, which what is at `at` starts with.
+pub fn starts(cx: &Cx, n: Name, at: Place) -> Place with Panic {
+    cx.spelled_at(at.file, n, at.lo)
+}
+
+// Reads what the shape of pattern `p` says of its binders, before any is bound: which are one
+// variable, and which are a field's own name.
+pub fn pattern(cx: &mut Cx, p: PatId) with Alloc, Panic {
+    if is_own(cx) { shape(cx, p) }
+}
+
+fn shape(cx: &mut Cx, p: PatId) with Alloc, Panic {
+    match cx.hir.pat_of(p) {
+        Pat::Or(ps) => {
+            let first: Buf<(Name, Place)> = Buf::new();
+            for k in 0..ps.count() {
+                let these: Buf<(Name, Place)> = Buf::new();
+                binders(cx, rows(&cx.hir.pat_lists, ps)[k], &mut these);
+                if k == 0 {
+                    first = these;
+                    continue
+                };
+                for &(n, at) in &these {
+                    let Some(to) = first.iter().find(|f| f.0 == n).map(|f| f.1) else { continue };
+                    let to = cx.uses.first.get(&key(to)).copied() ?? to;
+                    if to == at { continue };
+                    cx.uses.first.get_or_insert(key(at), to);
+                    add(cx, n, at, Local(to), How::Names)
+                }
+            }
+        },
+        Pat::Struct(_, fs, _) => {
+            for k in 0..fs.count() {
+                let (f, q) = rows(&cx.hir.fields, fs)[k];
+                let at = cx.hir.pat_place(q);
+                let own = if let Pat::Bind(n) = cx.hir.pat_of(q) { n == f } else { false };
+                if !own || !spells(cx, f, at) { continue };
+                let before = &cx.hir.sources.at(at.file).text[..usize::from(at.lo)];
+                if !before.trim_end().ends_with(b":") {
+                    cx.uses.short.insert(key(at));
+                }
+            }
+        },
+        _ => (),
+    };
+    let under: Buf<PatId> = Buf::new();
+    cx.hir.pats_under(p, &mut under);
+    for &q in &under { shape(cx, q) }
+}
+
+// The names that `p`, the guard of an `ensures`, binds for its facts.
+pub fn guard(cx: &mut Cx, p: PatId) with Alloc, Panic {
+    if !is_own(cx) { return };
+    shape(cx, p);
+    let all: Buf<(Name, Place)> = Buf::new();
+    binders(cx, p, &mut all);
+    for &(n, at) in &all {
+        cx.uses.rows.push(Use { at, of: Local(at), how: How::Declares });
+        if !cx.names.text(n).starts_with(b"_") { cx.uses.binders.push(at) }
+    }
+}
+
+// The name `n` of a fact, from `at` on, is what guard `p` binds, if it binds one.
+pub fn guarded(cx: &mut Cx, n: Name, at: u32, p: PatId) with Alloc, Panic {
+    if !is_own(cx) { return };
+    let all: Buf<(Name, Place)> = Buf::new();
+    binders(cx, p, &mut all);
+    let Some(to) = all.iter().find(|b| b.0 == n).map(|b| b.1) else { return };
+    let at = cx.spelled(n, Place { file: to.file, lo: at, hi: at });
+    add(cx, n, at, Local(to), How::Read)
+}
+
+// `use` line `line` of the file being read binds `bound`: what module `module` has as `name`, or
+// with `whole` the module, whose name that is.
+pub fn import(
+    cx: &mut Cx,
+    line: Place,
+    module: FileId,
+    whole: Bool,
+    name: (Name, Place),
+    bound: (Name, Place),
+) with Alloc, Panic {
+    if !is_own(cx) { return };
+    let (n, at) = name;
+    let of = if whole {
+        Target::Module(module)
+    } else {
+        let i = cx.scopes.declared_in(module, n);
+        Target::Item(i ?? cx.scopes.item(&cx.names, cx.here.file, bound.0) ?? return)
+    };
+    add(cx, n, at, of, How::Names);
+    if bound.1 != at {
+        cx.uses.aliases.insert((cx.here.file.0, bound.0), bound.1);
+        add(cx, bound.0, bound.1, Alias(bound.1), How::Declares)
+    };
+    // Of a module's path only the last name is a list's.
+    let written = if whole { bound.1 } else { Place { hi: bound.1.hi, ..at } };
+    cx.uses.imports.push(Import { line, bound: bound.1, written, module, of })
+}
+
+// ---------------------------------------------------------------------------------------------
+// What it names.
+
+// The name at `at` is that of local `n`.
+pub fn local(cx: &mut Cx, n: Name, at: Place) with Alloc, Panic {
+    names_local(cx, n, at, How::Read)
+}
+
+// `local`, at the first place in `within` that spells `n`.
+pub fn local_in(cx: &mut Cx, n: Name, within: Place) with Alloc, Panic {
+    if is_own(cx) { local(cx, n, cx.spelled(n, within)) }
+}
+
+// The locals that the place `e` names, of which only the type is asked: `a.len()` of an array `a`.
+pub fn place(cx: &mut Cx, e: ExprId) with Alloc, Panic {
+    if !is_own(cx) { return };
+    match cx.hir.get(e) {
+        Expr::Name(n) => local(cx, n, cx.hir.place(e)),
+        Expr::Field(b, _) | Expr::Unary(_, b) | Expr::Borrow(_, b) => place(cx, b),
+        Expr::AsIndex(b) => place(cx, b),
+        Expr::Index(b, i) => {
+            place(cx, b);
+            if let Index::At(i) = i { place(cx, i) }
+        },
+        _ => (),
+    }
+}
+
+// The name at `at` was read as a value, and is assigned whole.
+pub fn assigned(cx: &mut Cx, at: Place) {
+    if let Some(u) = cx.uses.rows.last_mut() {
+        if u.at == at && u.of is Target::Local(_) { u.how = How::Write }
+    }
+}
+
+fn names_local(cx: &mut Cx, n: Name, at: Place, how: How) with Alloc, Panic {
+    if !is_own(cx) { return };
+    let n = if n == SELF { SELF_PARAM } else { n };
+    let Some(l) = cx.local(n) else { return };
+    if let Some(to) = l.at { add(cx, n, at, Local(to), how) }
+}
+
+// A signature's parameter of `ps`, or a local, that a fact or an origin starts with at `at`.
+pub fn value(cx: &mut Cx, n: Name, at: u32, ps: Span<hir::Param>) with Alloc, Panic {
+    if !is_own(cx) { return };
+    let at = cx.spelled(n, Place { file: cx.here.file.0, lo: at, hi: at });
+    let Some(&p) = rows(&cx.hir.params, ps).iter().find(|p| p.name == n) else {
+        return local(cx, n, at)
+    };
+    let to = cx.named_at(p.name, p.at);
+    add(cx, n, at, Local(to), How::Read)
+}
+
+// `value`, or what guard `g` binds, where the text at `at`, told of as no constant, is `n`.
+pub fn misread(cx: &mut Cx, n: Name, at: Place, ps: Span<hir::Param>, g: Option<PatId>) with
+    Alloc,
+    Panic,
+{
+    if !spells(cx, n, at) { return };
+    if let Some(g) = g { guarded(cx, n, at.lo, g) };
+    value(cx, n, at.lo, ps)
+}
+
+// Item `i`, which the name `n` at `at` means.
+pub fn item(cx: &mut Cx, n: Name, at: Place, i: Item) with Alloc, Panic {
+    if is_own(cx) { called(cx, n, at, Target::Item(i)) }
+}
+
+// What the segments of `p` mean, all of which is `r`.
+pub fn path(cx: &mut Cx, p: Path, r: Resolved) with Alloc, Panic {
+    if !is_own(cx) { return };
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
+    let last = segs.len() - 1;
+    if !spells(cx, segs[0], cx.named_at(segs[0], p.at)) { return };
+    let (of, owner) = match r {
+        Resolved::Item(i @ Item::Variant(d, _)) => (Some(i), Some(Item::Data(d))),
+        Resolved::Item(i) => {
+            let owner = if last == 1 {
+                cx.scopes.item(&cx.names, cx.here.file, segs[0])
+            } else {
+                None
+            };
+            (Some(i), owner)
+        },
+        Resolved::Member(i, n) => (member(cx, i, n), Some(i)),
+        Resolved::Builtin(_, _) => return,
+    };
+    if last == 0 {
+        if let Some(i) = of { called(cx, segs[0], segment(cx, p, 0), Target::Item(i)) };
+        return
+    };
+    if let Some(i) = of { add(cx, segs[last], segment(cx, p, last), Target::Item(i), How::Read) };
+    let k = last;
+    let m = cx.scopes.named_module(&mut cx.names, cx.here.file, &segs[..k]);
+    if m.is_none() {
+        // `E::V`, `m::T::f`: the type.
+        k -= 1;
+        let at = segment(cx, p, k);
+        if k == 0 {
+            if let Some(i) = owner { called(cx, segs[0], at, Target::Item(i)) };
+            return
+        };
+        if let Some(i) = owner { add(cx, segs[k], at, Target::Item(i), How::Read) };
+        m = cx.scopes.named_module(&mut cx.names, cx.here.file, &segs[..k])
+    };
+    let Some(m) = m else { return };
+    let at = segment(cx, p, k - 1);
+    if k == 1 {
+        called(cx, segs[0], at, Module(m))
+    } else {
+        add(cx, segs[k - 1], at, Module(m), How::Read)
+    }
+}
+
+// The method or the `const` `n` of a type.
+fn member(cx: &Cx, i: Item, n: Name) -> Option<Item> {
+    let Item::Data(d) = i else { return None };
+    if let Some(f) = cx.prog.method(Head::Data(d), n) { return Some(Item::Fn(f)) };
+    Some(Item::Const(cx.prog.assoc_const(Head::Data(d), n)?))
+}
+
+// Field `f` of `d`, which the name at `at` means.
+pub fn field(cx: &mut Cx, d: DataId, f: Name, at: Place) with Alloc, Panic {
+    if is_own(cx) { add(cx, f, at, Field(d, 0, f), How::Read) }
+}
+
+// The fields of `d`, or of its variant `i`, that the literal `fs` gives.
+pub fn inits(cx: &mut Cx, d: DataId, i: u32, fs: Span<hir::Init>) with Alloc, Panic {
+    if !is_own(cx) { return };
+    for k in 0..fs.count() {
+        let f = rows(&cx.hir.inits, fs)[k];
+        add(cx, f.name, cx.named_at(f.name, f.at), Field(d, i, f.name), How::Read)
+    }
+}
+
+// Those that a pattern takes apart: `x` in `P { x }`, and before the `:` in `P { x: p }`.
+pub fn fields(cx: &mut Cx, d: DataId, i: u32, fs: Span<(Name, PatId)>) with Alloc, Panic {
+    if !is_own(cx) { return };
+    for k in 0..fs.count() {
+        let (f, p) = rows(&cx.hir.fields, fs)[k];
+        let at = cx.hir.pat_place(p);
+        let before = cx.hir.sources.at(at.file).text[..usize::from(at.lo)].trim_end();
+        if let Some(b) = before.strip_suffix(b":") {
+            let hi = u32::try_from(b.trim_end().len()).expect("a file fits 32 bits");
+            let len = u32::try_from(cx.names.text(f).len()).expect("a file fits 32 bits");
+            at = Place { lo: hi -| len, hi, ..at }
+        };
+        add(cx, f, at, Field(d, i, f), How::Read)
+    }
+}
+
+// Op `n` of effect or trait `e`, or of one it includes, which the name at `at` means.
+pub fn op(cx: &mut Cx, e: EffectId, n: Name, at: Place, how: How) with Alloc, Panic {
+    if !is_own(cx) { return };
+    if let Some(of) = cx.prog.op_home(e, n) { add(cx, n, at, Op(of, n), how) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a signature speaks of.
+
+// The names that the origins in `t` start with, added to `out`.
+pub fn origins(cx: &Cx, t: TyId, out: &mut Buf<Name>) with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Borrow(_, u, os) => {
+            if os != NO_ORIGINS {
+                for o in cx.types.origins_of(os) {
+                    if let Some(&n) = cx.types.names.at(o.path).first() { out.push(n) };
+                    let (lo, hi) = match o.range {
+                        Range::Whole => continue,
+                        Range::At(t) => (t, t),
+                        Range::Span(lo, hi) => (lo, hi),
+                    };
+                    for t in [lo, hi] {
+                        if let Some(&n) = cx.types.names.at(t.path).first() { out.push(n) }
+                    }
+                }
+            };
+            origins(cx, u, out)
+        },
+        Ty::Named(_, _, ts) | Ty::Owner(_, ts) => for &t in cx.types.tys(ts) {
+            origins(cx, t, out)
+        },
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+            origins(cx, u, out)
+        },
+        Ty::Slice(u) | Ty::Atomic(u) | Ty::Mutex(u) | Ty::Array(_, u) => origins(cx, u, out),
+        Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => origins(cx, u, out),
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+            let f = cx.types.fn_of(f);
+            for &t in cx.types.tys(f.params) { origins(cx, t, out) };
+            origins(cx, f.ret, out)
+        },
+        _ => (),
+    }
+}
+
+// Those that the terms of `fs` do.
+pub fn roots(cx: &Cx, fs: Span<Fact>, out: &mut Buf<Name>) with Alloc, Panic {
+    for f in rows(&cx.prog.facts, fs) {
+        for t in [f.lhs, f.rhs] {
+            if let Some(&n) = cx.types.names.at(t.path).first() { out.push(n) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What is asked of it.
+
+// Puts the uses in the order of the text, each once, and adds where the program's items are named.
+pub fn settle(cx: &mut Cx) with Alloc, Panic {
+    for f in 0..cx.hir.files.len() {
+        let file = FileId(u32::try_from(f).expect("a program has fewer than 2^32 files"));
+        cx.turn(cx.here.unit, file);
+        if !is_own(cx) { continue };
+        let items = cx.hir.files[f].items;
+        for k in 0..items.count() {
+            let at = declared_at(cx, file, rows(&cx.hir.items, items)[k]);
+            let word: Buf<u8> = Buf::from_slice(cx.hir.sources.slice(at));
+            let n = cx.names.of(&word);
+            let Some(i) = cx.scopes.declared_in(file, n) else { continue };
+            add(cx, n, at, Target::Item(i), How::Declares);
+            parts(cx, rows(&cx.hir.items, items)[k], i)
+        }
+    };
+    for f in cx.prog.fns.ids() {
+        let of = cx.prog.fn_of(f);
+        // A method, which no file declares by its name.
+        let (Some(row), Some(_)) = (of.from, of.self_ty) else { continue };
+        cx.turn(cx.here.unit, of.file);
+        let row = cx.hir.fn_row(row);
+        if is_own(cx) {
+            add(
+                cx,
+                row.name,
+                cx.named_at(row.name, row.at),
+                Target::Item(Item::Fn(f)),
+                How::Declares,
+            )
+        }
+    };
+    cx.uses.rows.sort_by_key(|u| (u.at.file, u.at.lo, u.at.hi, rank(u.of)));
+    cx.uses.rows.dedup()
+}
+
+// The order of the uses of one name: the field of `P { x }` before the local.
+fn rank(t: Target) -> u32 {
+    match t {
+        Field(_, _, _) => 0,
+        Local(_) => 1,
+        _ => 2,
+    }
+}
+
+// Adds where the parts of `i`, written as `of`, are named: fields, variants, ops.
+fn parts(cx: &mut Cx, of: hir::Item, i: Item) with Alloc, Panic {
+    match (of, i) {
+        (hir::Item::Struct(s), Item::Data(d)) => {
+            let fs = cx.hir.structs[usize::from(s)].fields;
+            for k in 0..fs.count() {
+                let f = rows(&cx.hir.params, fs)[k];
+                add(cx, f.name, cx.named_at(f.name, f.at), Field(d, 0, f.name), How::Declares)
+            }
+        },
+        (hir::Item::Enum(e), Item::Data(d)) => {
+            let vs = cx.hir.enums[usize::from(e)].variants;
+            for k in 0..vs.len {
+                let v = rows(&cx.hir.variants, vs)[usize::from(k)];
+                let to = Target::Item(Item::Variant(d, k));
+                add(cx, v.name, cx.named_at(v.name, v.at), to, How::Declares);
+                for j in 0..v.named.count() {
+                    let f = rows(&cx.hir.params, v.named)[j];
+                    add(cx, f.name, cx.named_at(f.name, f.at), Field(d, k, f.name), How::Declares)
+                }
+            }
+        },
+        (hir::Item::Effect(e), Item::Effect(to)) => {
+            let os = cx.hir.effects[usize::from(e)].ops;
+            for k in 0..os.count() {
+                let o = rows(&cx.hir.ops, os)[k];
+                add(cx, o.name, cx.named_at(o.name, o.at), Op(to, o.name), How::Declares)
+            }
+        },
+        (hir::Item::Trait(t), Item::Effect(to)) => {
+            let ms = cx.hir.traits[usize::from(t)].methods;
+            for k in 0..ms.count() {
+                let m = rows(&cx.hir.fns, ms)[k];
+                add(cx, m.name, cx.named_at(m.name, m.at), Op(to, m.name), How::Declares)
+            }
+        },
+        _ => (),
+    }
+}
+
+// Where `t` is declared; `None` for the prelude's and std's.
+pub fn declared(cx: &Cx, t: Target) -> Option<Place> {
+    match t {
+        Local(at) | Alias(at) => Some(at),
+        Module(f) => Some(Place { file: f.0, lo: 0, hi: 0 }),
+        _ => Some(cx.uses.rows.iter().find(|u| u.of == t && u.how == How::Declares)?.at),
+    }
+}

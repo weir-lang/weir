@@ -1,0 +1,210 @@
+// Named rows (docs/surface.md §3 "Named rows"): `row Device = Alloc, Bells;` is read into the atoms it
+// stands for, those of each row it names in the place of that. A `with` row that names one reads them
+// there (`elab::sig_ty::row`), where the text does (`elab::reading`) says so; Core W knows of neither.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use diag::{Diagnostic, Edit, Fix, FixClass, Note};
+use elab::cx::{Cx};
+use elab::fault::{Rule};
+use elab::hir::{Atom, FileId};
+use elab::lose::{Halted, Lose, OneItem};
+use elab::name::{HEAP};
+use elab::naming;
+use elab::prog::{Item, NamedRow, RowPart, RowUse};
+use elab::scope::{Resolved};
+use elab::show;
+use elab::sig::{at, done};
+use elab::sig_ty::{atom_place, is_alone, not_one};
+use elab::types::{EffectId, RowId};
+use place::{Place};
+use refuse::{Refuse};
+use table::{put, rows};
+
+// An atom of a `row` item: one of its own, or the name, at a place, of another.
+enum Step: forget copy {
+    Own(RowPart),
+    Through(RowId, Place),
+}
+
+// Reads every `row` item, once every name of the program is known.
+pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
+    let steps: Buf<Buf<Step>> = Buf::new();
+    for r in cx.prog.named_rows.ids() {
+        at(cx, Item::Row(r));
+        let own: Buf<Step> = Buf::new();
+        let ok = with OneItem {
+            with Halted;
+            let row = *cx.prog.named_rows.at(r);
+            read(cx, row, &mut own);
+            true
+        };
+        done(cx, Item::Row(r), ok);
+        steps.push(own)
+    };
+    let state: Buf<State> = Buf::new();
+    state.resize(steps.len(), Unread);
+    for r in cx.prog.named_rows.ids() { whole(cx, r, &steps, &mut state) }
+}
+
+// Adds to `out` what the atoms of `r` name.
+fn read(cx: &mut Cx, r: NamedRow, out: &mut Buf<Step>) with Alloc, Panic, Refuse {
+    let atoms = cx.hir.named_rows[usize::from(r.from)].atoms;
+    for i in 0..atoms.count() {
+        let a = rows(&cx.hir.atoms, atoms)[i];
+        let of = cx.resolve(a.effect);
+        if let Some(Resolved::Item(Item::Row(to))) = of {
+            if is_alone(a) { out.push(Through(to, atom_place(cx, a))) } else { not_one(cx, a) };
+            continue
+        };
+        let n = naming::written(cx, a.effect);
+        if let Some(why) = refused(cx, a, &n) {
+            cx.fault(Rule::Name, atom_place(cx, a), &why);
+            continue
+        };
+        match of {
+            Some(Resolved::Item(Item::Effect(effect))) => {
+                out.push(Own(RowPart { atom: a, file: cx.here.file, effect }))
+            },
+            Some(Resolved::Item(Item::Limit(_))) => cx.fault(
+                Rule::Name,
+                atom_place(cx, a),
+                f"`{n}` is a limit, and a row names what code needs: write `within {n}` at the function",
+            ),
+            _ => naming::unknown(cx, a.effect, "effect or row", &String::new()),
+        }
+    }
+}
+
+// Why a `row` item takes no atom like `a`, which names `n`.
+fn refused(cx: &Cx, a: Atom, n: &String) -> Option<String> with Alloc, Panic {
+    if let Some(c) = a.name {
+        let c = show::name(cx, c);
+        return Some(
+            String::from_fmt(
+                f"a named row names no capability: `{c}` would be in scope of code that never wrote it; write `{c}: {n}` in the signature",
+            ),
+        )
+    };
+    if a.reserve {
+        return Some(
+            String::from_str(
+                "`reserve` is a `pub fn`'s to say of its own row, not a named row's (R-UnusedCap)",
+            ),
+        )
+    };
+    if let Some(&x) = rows(&cx.hir.insides, a.bound.inside).first() {
+        let x = x.map(|x| show::name(cx, x)) ?? String::from_str("captures");
+        return Some(
+            String::from_fmt(
+                f"`inside({x})` names a capability of the signature that writes it, and a named row is in none: write `{n}` with its bound in the signature",
+            ),
+        )
+    };
+    let r = a.region?;
+    if r == HEAP { return None };
+    Some(
+        String::from_fmt(
+            f"a named row is in no scope of a region: `{n}` may serve `heap` or, with no `in`, the region of the code that names the row, not `{show::name(cx, r)}`",
+        ),
+    )
+}
+
+enum State: forget copy {
+    Unread,
+    Begun,
+    Read,
+}
+
+// Gives row `r` its atoms, those of each row it names first. One that leads back to itself does so
+// without the atom that closes the ring.
+fn whole(cx: &mut Cx, r: RowId, steps: &Buf<Buf<Step>>, state: &mut Buf<State>) with Alloc, Panic {
+    let i = usize::from(r.0);
+    if !(state[i] is Unread) { return };
+    state[i] = Begun;
+    let parts: Buf<RowPart> = Buf::new();
+    for &s in &steps[i] {
+        match s {
+            Own(p) => parts.push(p),
+            Through(to, at) => {
+                whole(cx, to, steps, state);
+                if state[usize::from(to.0)] is Begun {
+                    let n = show::name(cx, cx.prog.named_rows.at(r).name);
+                    cx.fault(Rule::Name, at, f"row `{n}` is declared through itself");
+                    continue
+                };
+                let of = cx.prog.named_rows.at(to).parts;
+                parts.extend_from_slice(rows(&cx.prog.row_parts, of))
+            },
+        }
+    };
+    let parts = put(&mut cx.prog.row_parts, &parts);
+    cx.prog.named_rows.at_mut(r).parts = parts;
+    state[i] = Read
+}
+
+// ---------------------------------------------------------------------------------------------
+// What is said where a row is named.
+
+fn written(p: RowPart) -> Place {
+    Place { file: p.file.0, lo: p.atom.at, hi: p.atom.end }
+}
+
+// Adds to each of `ds` that is told where a `with` row names a row what that stands for.
+pub fn noted(cx: &mut Cx, ds: &mut Buf<Diagnostic>) with Alloc, Panic {
+    if cx.prog.row_uses.is_empty() { return };
+    for d in ds {
+        let Some(&u) = cx.prog.row_uses.get(&(d.at.file, d.at.lo)) else { continue };
+        let parts = rows(&cx.prog.row_parts, cx.prog.named_rows.at(u.of).parts);
+        let Some(&first) = parts.first() else { continue };
+        let all: Buf<String> = Buf::new();
+        for &p in parts { all.push(String::from_utf8_lossy(cx.hir.sources.slice(written(p)))) };
+        cx.here.file = FileId(d.at.file);
+        let row = show::item(cx, Item::Row(u.of));
+        let text = String::from_fmt(f"row `{row}` is `{joined(&all, ", ")}`");
+        d.notes.push(Note { at: written(first), text })
+    }
+}
+
+// What replaces the row that a `with` row names at `at`, whose atom of `effect` is unused: its other
+// atoms. `None` where `at` names no row, or one that stands for nothing else.
+pub fn spelled_out(cx: &mut Cx, at: Place, effect: EffectId) -> Option<Fix> with Alloc, Panic {
+    let u = *cx.prog.row_uses.get(&(at.file, at.lo))?;
+    let parts: Buf<RowPart> = Buf::from_slice(cx.prog.row_at(at.file, at.lo));
+    let gone = parts.iter().position(|p| p.effect == effect)?;
+    let (texts, class): (Buf<String>, FixClass) = (Buf::new(), FixClass::Applicable);
+    for &p in &parts, i in 0.. {
+        if i == gone { continue };
+        cx.here.file = p.file;
+        let (atom, name) = (written(p), naming::whole(cx, p.atom.effect));
+        let out = if let Some(n) = spelling(cx, u, p, at.file) {
+            n
+        } else {
+            class = FixClass::Suggestion;
+            String::from_utf8_lossy(cx.hir.sources.slice(name))
+        };
+        out.push_utf8_lossy(cx.hir.sources.slice(Place { lo: name.hi, ..atom }));
+        texts.push(out)
+    };
+    if texts.is_empty() { return None };
+    let text = String::from_fmt(f"{joined(&texts, ", ")}");
+    let row = String::from_utf8_lossy(cx.hir.sources.slice(at));
+    let title = String::from_fmt(f"write the rest of `{row}`: `{text}`");
+    let edits: Buf<Edit> = Buf::new();
+    edits.push(Edit { at, text });
+    Some(Fix { class, title, edits })
+}
+
+// How file `file` may write the effect of `p`, which use `u` of a row brings. What follows the name is
+// the row's own text, whose names read alike only in its file and under no type parameter.
+fn spelling(cx: &mut Cx, u: RowUse, p: RowPart, file: u32) -> Option<String> with Alloc, Panic {
+    let a = p.atom;
+    if p.file.0 == file {
+        if a.args.len != 0 && u.generic { return None };
+        return Some(naming::written(cx, a.effect))
+    };
+    if a.args.len != 0 || a.bound.row.is_some() { return None };
+    let e = Item::Effect(p.effect);
+    cx.here.file = FileId(file);
+    let named = cx.scopes.name_of(cx.here.file, e).is_some() || naming::is_public(cx, e);
+    if named { Some(show::item(cx, e)) } else { None }
+}

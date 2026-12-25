@@ -2,39 +2,139 @@
 // item of the program's own files, and of std's those that an item elaborated names, whose bodies
 // are lowered as they are reached. What an item names is read off its rows, before its drops.
 use std::buf::{Buf};
+use std::map::{HashMap};
 use std::set::{HashSet};
+use std::string::{String};
 use ast::{Kind};
+use builtin::{Op, Raw};
+use many::{Many};
+use elab::cap::{bind_comptime, fold};
 use elab::capture;
 use elab::clauses;
-use elab::core::{Callee, Domain, FnId, Guard, HandlerId, Mark, NewInit, Node, NodeId, Query, Stmt};
-use elab::core::{Written};
+use elab::core::{Callee, Core, Domain, FnId, Guard, HandlerId, Mark, NewInit, Node, NodeId, Query};
+use elab::core::{Stmt, Written};
 use elab::cx::{Cx};
-use elab::emit::{order_of};
+use elab::emit::{item_place, order_of};
+use elab::build;
+use elab::fault::{Rule};
 use elab::hir::{FileId};
-use elab::lose::{Lose, OneItem};
+use elab::lose::{Halted, Lose, OneItem};
 use elab::lower;
-use elab::name::{ALLOC, FREE, Name, PANIC};
+use elab::bodies::{functions};
+use elab::numbers::{Renumber, To};
+use elab::poison::{note};
+use elab::name::{Name};
+use elab::naming::{lifted};
 use elab::prog::{Answer, CanonId, Fact, Handler, HandlerText, Item, Order, PRELUDE, Param, Shape};
 use elab::prog::{TParam};
 use elab::rowtab::{again};
 use elab::settle::{settle};
+use elab::show;
 use elab::types::{BoundExpr, BoundTerm, CapParam, ConstId, DataId, EffectId, Len, Listed};
-use elab::types::{NO_BOUND, RowAtom, Ty, TyId};
+use elab::types::{RowAtom, Ty, TyId};
+use elab::uses;
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, rows};
+
+// Whose bodies are lowered: a function, a `drop` or an impl of another file stands by what it
+// declares (elab::heads).
+pub enum Bodies: forget copy {
+    Every,
+    Of(FileId),
+    None,
+}
 
 pub struct Reached {
     seen: HashSet<Item>,
     // In the order reached.
     pub items: Buf<Item>,
+    // The rows of the core that the bodies of each are.
+    pub spans: HashMap<Item, (Mark, Mark)>,
     // Whether the item being read is of a module the program names, and what those name.
     outside: Bool,
     named: HashSet<Item>,
     // The handlers that a foreign effect's root installs.
     roots: Buf<HandlerId>,
+    bodies: Bodies,
+    // The item being read, and each `const` a pattern of an item names, which no row of it does.
+    now: Option<Item>,
+    pub matched: Buf<(Item, ConstId)>,
+    // The functions whose bodies name a type that nothing declares, and where (elab::poison).
+    pub untyped: Buf<(Item, Buf<Place>)>,
 }
 
 impl Reached {
+    fn new(bodies: Bodies) -> Reached with Alloc {
+        Reached {
+            seen: HashSet::new(),
+            items: Buf::new(),
+            spans: HashMap::new(),
+            outside: false,
+            named: HashSet::new(),
+            roots: Buf::new(),
+            bodies,
+            now: None,
+            matched: Buf::new(),
+            untyped: Buf::new(),
+        }
+    }
+
+    // Adds what `of`, an item lowered apart and renumbered, names; its rows are `span` of the core.
+    pub fn takes(&mut self, of: &Reached, i: Item, span: (Mark, Mark)) with Alloc {
+        self.outside = of.outside;
+        for &j in &of.items { add(self, j) };
+        self.matched.extend_from_slice(&of.matched);
+        self.spans.insert(i, span);
+    }
+
+    // Whether every body it names was lowered.
+    pub fn is_every(&self) -> Bool {
+        self.bodies is Bodies::Every
+    }
+
+    // Whether what is in `file` stands by what it declares.
+    pub fn stands(&self, file: FileId) -> Bool {
+        match self.bodies {
+            Bodies::Every => false,
+            Bodies::Of(f) => f.0 != file.0,
+            Bodies::None => true,
+        }
+    }
+
+    // The items of `file`, and the others: a function copied for a row that `file` asks, or an impl
+    // made for a type of its, is another file's where its body was left out, and so is a function
+    // whose body a fault left out (elab::poison).
+    pub fn split(self, cx: &Cx, file: FileId) -> (Reached, Reached) with Alloc, Panic {
+        let Reached { items, named, bodies, .. } = self;
+        let of = |items: Buf<Item>, named: HashSet<Item>| Reached {
+            seen: HashSet::new(),
+            items,
+            spans: HashMap::new(),
+            outside: false,
+            named,
+            roots: Buf::new(),
+            bodies,
+            now: None,
+            matched: Buf::new(),
+            untyped: Buf::new(),
+        };
+        let (own, rest): (Buf<Item>, Buf<Item>) = (Buf::new(), Buf::new());
+        for &i in &items {
+            let bare = match i {
+                Item::Fn(f) => cx.prog.fn_of(f).body.is_none() || cx.prog.is_absent(i),
+                Item::Handler(h) => {
+                    let cs = rows(&cx.prog.clauses, cx.prog.handler(h).clauses);
+                    cs.iter().any(|c| c.body.is_none())
+                },
+                _ => false,
+            };
+            let here = order_of(cx, i).is_some_and(|o| o.file == file.0);
+            if here && !bare { own.push(i) } else { rest.push(i) }
+        };
+        (of(own, HashSet::new()), of(rest, named))
+    }
+
     pub fn has(&self, i: Item) -> Bool {
         self.seen.contains(&i)
     }
@@ -42,7 +142,15 @@ impl Reached {
     // Whether a module loaded without a `use` has an item that one of another module names: such
     // modules are printed only then (docs/surface.md §11).
     pub fn names_implied(&self, cx: &Cx) -> Bool with Panic {
-        self.items.iter().any(|&i| self.named.contains(&i) && is_implied(cx, i))
+        for &i in &self.items { if self.named.contains(&i) && is_implied(cx, i) { return true } };
+        false
+    }
+}
+
+impl Renumber for Reached {
+    fn renumbers(&mut self, to: To) with Panic {
+        self.items.renumbers(to);
+        self.matched.renumbers(to)
     }
 }
 
@@ -54,43 +162,137 @@ pub fn is_implied(cx: &Cx, i: Item) -> Bool with Panic {
     }
 }
 
-// Lowers the program's items and all they reach.
-pub fn reach(cx: &mut Cx) -> Reached with Alloc, Panic, Refuse, Lose {
-    let r = Reached {
-        seen: HashSet::new(),
-        items: Buf::new(),
-        outside: false,
-        named: HashSet::new(),
-        roots: Buf::new(),
-    };
+// Lowers the program's items and all they reach; of `Bodies::Of` a file, that file's.
+pub fn reach(cx: &mut Cx, bodies: Bodies) -> Reached with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+{
+    let r = Reached::new(bodies);
     let p = &cx.prog;
-    for (i, h) in p.handlers.enumerate() { if h.foreign.is_some() { r.roots.push(i) } };
+    let own = |cx: &Cx, r: &Reached, o: Order| own(cx, o) && !r.stands(FileId(o.file));
     // Handlers first: a `with` reads the answer its handler's clauses give, which one of std's
     // whose clauses fix it is lowered for whether or not anything names it.
     for (i, h) in p.handlers.enumerate() {
-        let first = h.from is HandlerText::Handler(_) && (own(cx, h.order) || infers(cx, *h));
+        let first = h.from is HandlerText::Handler(_) && (own(cx, &r, h.order) || infers(cx, *h));
         if first { add(&mut r, Item::Handler(i)) }
     };
-    for (i, h) in p.handlers.enumerate() { if own(cx, h.order) { add(&mut r, Item::Handler(i)) } };
-    for (i, d) in p.datas.enumerate() { if own(cx, d.order) { add(&mut r, Item::Data(i)) } };
-    for (i, e) in p.effects.enumerate() { if own(cx, e.order) { add(&mut r, Item::Effect(i)) } };
-    for (i, l) in p.limits.enumerate() { if own(cx, l.order) { add(&mut r, Item::Limit(i)) } };
+    for (i, h) in p.handlers.enumerate() {
+        if own(cx, &r, h.order) { add(&mut r, Item::Handler(i)) }
+    };
+    for (i, d) in p.datas.enumerate() { if own(cx, &r, d.order) { add(&mut r, Item::Data(i)) } };
+    for (i, e) in p.effects.enumerate() {
+        if own(cx, &r, e.order) { add(&mut r, Item::Effect(i)) }
+    };
+    for (i, l) in p.limits.enumerate() { if own(cx, &r, l.order) { add(&mut r, Item::Limit(i)) } };
     for (i, c) in p.canons.enumerate() {
-        if own(cx, c.order) && copied(cx, i).is_none() { add(&mut r, Item::Canon(i)) }
+        if own(cx, &r, c.order) && copied(cx, i).is_none() { add(&mut r, Item::Canon(i)) }
     };
-    for (i, f) in p.fns.enumerate() { if own(cx, f.order) { add(&mut r, Item::Fn(i)) } };
-    for (i, c) in p.consts.enumerate() { if own(cx, c.order) { add(&mut r, Item::Const(i)) } };
-    let next = 0usize;
-    while next < r.items.len() {
-        let i = r.items[next];
-        next += 1;
-        if cx.prog.is_lost(i) { continue };
-        // No code names what a type's being `copy` gives it, nor by that what it names.
-        let given = if let Item::Canon(c) = i { copied(cx, c).is_some() } else { false };
-        r.outside = !given && !is_implied(cx, i);
-        if !item(cx, &mut r, i) { cx.prog.lose(i) }
-    };
+    let from = r.items.len();
+    for (i, f) in p.fns.enumerate() { if own(cx, &r, f.order) { add(&mut r, Item::Fn(i)) } };
+    let to = r.items.len();
+    for (i, c) in p.consts.enumerate() { if own(cx, &r, c.order) { add(&mut r, Item::Const(i)) } };
+    serves_foreign(cx, &mut r);
+    // What is before the functions, the handlers among it, is what lowering them may read of.
+    for k in 0..from { step(cx, &mut r, k) };
+    functions(cx, &mut r, from, to);
+    follow(cx, &mut r, to);
     r
+}
+
+// Lowers `i` alone, to be put with the others: whether it was not refused, and what it names.
+pub fn alone(cx: &mut Cx, i: Item) -> (Bool, Reached) with Alloc, Panic, Refuse, Lose {
+    let r = Reached::new(Bodies::Every);
+    r.outside = !is_implied(cx, i);
+    r.now = Some(i);
+    let kept = item(cx, &mut r, i);
+    (kept, r)
+}
+
+// Lowers `roots` and all they reach.
+pub fn reach_from(cx: &mut Cx, roots: &[Item]) -> Reached with Alloc, Panic, Refuse, Lose {
+    let r = Reached::new(Bodies::Every);
+    r.outside = true;
+    for &i in roots { add(&mut r, i) };
+    serves_foreign(cx, &mut r);
+    follow(cx, &mut r, 0);
+    r
+}
+
+// Adds `roots` and what their declarations reach; of code, only `const`s and the clauses of a
+// written handler are lowered.
+pub fn reach_heads(cx: &mut Cx, roots: &[Item]) -> Reached with Alloc, Panic, Refuse, Lose {
+    let r = Reached::new(Bodies::None);
+    r.outside = true;
+    for &i in roots { add(&mut r, i) };
+    serves_foreign(cx, &mut r);
+    follow(cx, &mut r, 0);
+    r
+}
+
+fn serves_foreign(cx: &Cx, r: &mut Reached) with Alloc {
+    for (i, h) in cx.prog.handlers.enumerate() { if h.foreign.is_some() { r.roots.push(i) } }
+}
+
+// Lowers the items of `r` from the one at `next` on, and what they reach.
+fn follow(cx: &mut Cx, r: &mut Reached, next: usize) with Alloc, Panic, Refuse, Lose {
+    let k = next;
+    while k < r.items.len() {
+        step(cx, r, k);
+        k += 1
+    }
+}
+
+// Lowers the item at `k` of `r`, and adds what it names.
+pub fn step(cx: &mut Cx, r: &mut Reached, k: usize) with Alloc, Panic, Refuse, Lose {
+    poll();
+    let i = r.items[k];
+    if cx.prog.is_lost(i) { return };
+    // No code names what a type's being `copy` gives it, nor by that what it names.
+    let given = if let Item::Canon(c) = i { copied(cx, c).is_some() } else { false };
+    r.outside = !given && !is_implied(cx, i);
+    r.now = Some(i);
+    let uses = cx.uses.mark();
+    let kept = item(cx, r, i);
+    if !kept {
+        cx.uses.excuse(uses);
+        cx.prog.lose(i)
+    } else if cx.failed() {
+        let told: Buf<Place> = Buf::new();
+        for d in cx.told() { told.push(d.at) };
+        cx.uses.doubt(uses, told)
+    }
+}
+
+// What the declaration of item `i` names, not its bodies.
+pub fn declaration(cx: &Cx, i: Item) -> Buf<Item> with Alloc, Panic {
+    let r = Reached::new(Bodies::None);
+    match i {
+        Item::Fn(f) => {
+            signature(cx, &mut r, f);
+            params(cx, &mut r, cx.prog.fn_of(f).params)
+        },
+        Item::Data(d) => data(cx, &mut r, d),
+        Item::Effect(e) => effect(cx, &mut r, e),
+        Item::Handler(h) => handler(cx, &mut r, h),
+        Item::Canon(c) => canon(cx, &mut r, c),
+        Item::Const(c) => names(cx, &mut r, cx.prog.const_of(c).ty),
+        Item::Limit(l) => limit(cx, &mut r, cx.prog.limits.at(l).expr),
+        Item::Variant(_, _) | Item::Row(_) | Item::Builtin(_) => (),
+    };
+    let Reached { items, .. } = r;
+    items
+}
+
+// What the rows of `core` from `from` to `to` name.
+pub fn names_between(cx: &Cx, core: &Core, from: Mark, to: Mark) -> Buf<Item> with Alloc, Panic {
+    let r = Reached::new(Bodies::None);
+    body(cx, &mut r, core, from, to);
+    let Reached { items, .. } = r;
+    items
 }
 
 // Whether what is at `o` is the program's own; the prelude's `order` is no file's.
@@ -132,7 +334,7 @@ pub fn instance(cx: &Cx, r: &mut Reached, e: EffectId) with Alloc, Panic {
 }
 
 // The type whose being `copy` gives `canon` `c`.
-fn copied(cx: &Cx, c: CanonId) -> Option<DataId> with Panic {
+pub fn copied(cx: &Cx, c: CanonId) -> Option<DataId> with Panic {
     let Ty::Named(d, _, _) = cx.types.get(cx.types.tys(cx.prog.canon(c).args)[0]) else {
         return None
     };
@@ -176,20 +378,18 @@ fn item(cx: &mut Cx, r: &mut Reached, i: Item) -> Bool with Alloc, Panic, Refuse
             return true
         },
         Item::Canon(c) => {
-            let c = cx.prog.canon(c);
-            add(r, Item::Effect(c.effect));
-            add(r, Item::Handler(c.handler));
-            tparams(cx, r, c.tparams);
-            all(cx, r, c.args);
-            all(cx, r, c.targs);
+            canon(cx, r, c);
             return true
         },
-        Item::Variant(_, _) | Item::Builtin(_) | Item::Handler(_) => return true,
+        Item::Variant(_, _) | Item::Row(_) | Item::Builtin(_) | Item::Handler(_) => return true,
     };
     cx.enter(unit, file);
     if let Some(o) = order { cx.here.order = o };
+    cx.opens(i);
+    cx.hir.site = item_place(cx, i);
     let from = cx.core.mark();
     let ok = with OneItem {
+        with Halted;
         match i {
             Item::Fn(f) => function(cx, r, f, from),
             Item::Const(c) => constant(cx, r, c, from),
@@ -200,28 +400,76 @@ fn item(cx: &mut Cx, r: &mut Reached, i: Item) -> Bool with Alloc, Panic, Refuse
                         bring(r, Item::Canon(c))
                     }
                 };
-                if row.drop.is_some() { clauses::glue(cx, r, d) };
+                if row.drop.is_some() && !r.stands(file) { clauses::glue(cx, r, d) };
                 data(cx, r, d)
             },
             Item::Handler(h) => {
-                let row = cx.prog.handler(h);
-                add(r, Item::Effect(row.effect));
-                tparams(cx, r, row.tparams);
-                caps(cx, r, row.caps);
-                params(cx, r, row.fields);
-                all(cx, r, row.args);
-                for c in rows(&cx.prog.clauses, row.clauses) { params(cx, r, c.params) };
+                handler(cx, r, h);
+                let made = cx.prog.handler(h).from is HandlerText::Impl(_);
+                if made && r.stands(file) { return true };
                 clauses::handler(cx, r, h)
             },
             _ => (),
         };
         true
     };
+    fold(cx);
+    let spoiled = if i is Item::Fn(_) { cx.spoiled() } else { cx.failed() };
+    if spoiled {
+        cx.core.cut(from);
+        // A fault told as the body settled comes after it is in its row.
+        if let Item::Fn(f) = i { cx.prog.fns.at_mut(f).body = None };
+        note(cx, i, i is Item::Fn(_));
+        return true
+    };
+    if ok && cx.failed() {
+        let at: Buf<Place> = Buf::new();
+        for d in cx.told() { at.push(d.at) };
+        r.untyped.push((i, at))
+    } else if ok && i is Item::Fn(_) && cx.broken() && cx.core.has_nothing(from) {
+        // It names what is at fault elsewhere, where that was told of.
+        cx.prog.leave_out(i)
+    };
     if !ok {
         cx.core.cut(from);
         lose(cx.names.text(unit))
     };
+    r.spans.insert(i, (from, cx.core.mark()));
     ok
+}
+
+fn canon(cx: &Cx, r: &mut Reached, c: CanonId) with Alloc, Panic {
+    let c = cx.prog.canon(c);
+    add(r, Item::Effect(c.effect));
+    add(r, Item::Handler(c.handler));
+    tparams(cx, r, c.tparams);
+    all(cx, r, c.args);
+    all(cx, r, c.targs)
+}
+
+fn handler(cx: &Cx, r: &mut Reached, h: HandlerId) with Alloc, Panic {
+    let row = cx.prog.handler(h);
+    add(r, Item::Effect(row.effect));
+    tparams(cx, r, row.tparams);
+    caps(cx, r, row.caps);
+    params(cx, r, row.fields);
+    all(cx, r, row.args);
+    for c in rows(&cx.prog.clauses, row.clauses) { params(cx, r, c.params) }
+}
+
+fn signature(cx: &Cx, r: &mut Reached, f: FnId) with Alloc, Panic {
+    let sig = cx.prog.fn_of(f);
+    // The rows of its type parameters, whether or not its own names them.
+    if let Some(ss) = cx.rowful.of_fn(f) {
+        for s in rows(&cx.rowful.slots, ss) { add(r, Item::Effect(s.stand_in)) }
+    };
+    tparams(cx, r, sig.tparams);
+    caps(cx, r, sig.caps);
+    names(cx, r, sig.ret);
+    if let Some(l) = sig.limit { limit(cx, r, l) };
+    facts(cx, r, sig.requires);
+    facts(cx, r, sig.ensures);
+    if let Some(l) = sig.linkage { if let Some(row) = l.row { atoms(cx, r, row) } }
 }
 
 fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic, Refuse {
@@ -234,22 +482,18 @@ fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic
     cx.here.text = h.tparams;
     cx.here.outer = sig.outer;
     cx.here.types = sig.types;
-    // The rows of its type parameters, whether or not its own names them.
-    if let Some(ss) = cx.rowful.of_fn(f) {
-        for s in rows(&cx.rowful.slots, ss) { add(r, Item::Effect(s.stand_in)) }
-    };
-    tparams(cx, r, sig.tparams);
-    caps(cx, r, sig.caps);
-    names(cx, r, sig.ret);
-    if let Some(l) = sig.limit { limit(cx, r, l) };
-    facts(cx, r, sig.requires);
-    facts(cx, r, sig.ensures);
-    if let Some(l) = sig.linkage { if let Some(row) = l.row { atoms(cx, r, row) } };
+    signature(cx, r, f);
+    // Nothing is published of a private one, which a handler's clause of its file may call.
+    let private = r.bodies is Bodies::Of(_) && !sig.public && !cx.scopes.module(sig.file).std;
+    if r.stands(sig.file) && !private { return };
     for i in 0..cx.types.caps.at(sig.caps).len() {
         let c = cx.types.caps.at(sig.caps)[i];
         cx.bind_cap(c)
     };
     cx.names_row(h.row);
+    // An `extern`'s are named for its readers.
+    let linked = if let Some(l) = sig.linkage { l.link.is_some() } else { false };
+    let read = h.body.is_some() && !linked;
     for i in 0..sig.params.count() {
         let p = rows(&cx.prog.params, sig.params)[i];
         names(cx, r, p.ty);
@@ -259,40 +503,57 @@ fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic
         } else {
             rows(&cx.hir.params, h.params)[i - if sig.recv { 1 } else { 0 }].name
         };
-        cx.bind_as(written, p.name, p.ty)
+        cx.bind_as(written, p.name, p.ty);
+        if read && (!sig.recv || i != 0) {
+            uses::param(cx, h.params, i - if sig.recv { 1 } else { 0 })
+        }
     };
     let Some(b) = h.body else { return };
     again(cx, f);
+    let b = build::text(cx, b);
     let b = lower::body(cx, b, sig.ret);
     finish(cx, r, from);
-    cx.prog.fns.at_mut(f).body = Some(b)
+    // The rows of a body at fault are cut.
+    if !cx.spoiled() { cx.prog.fns.at_mut(f).body = Some(b) }
 }
 
 // Ends the lowering of the body whose rows are those since `from`: its types settled, then what it
 // names reached.
 pub fn finish(cx: &mut Cx, r: &mut Reached, from: Mark) with Alloc, Panic, Refuse {
+    cx.told_unfixed();
     settle(cx, from);
+    // What a faulty body names is not reached by it.
+    if cx.spoiled() { return };
     capture::settle(cx, from);
-    body(cx, r, from)
+    while let Some(c) = cx.here.matched.pop() {
+        add(r, Item::Const(c));
+        if let Some(i) = r.now { r.matched.push((i, c)) }
+    };
+    body(cx, r, &cx.core, from, cx.core.mark())
 }
 
 fn constant(cx: &mut Cx, r: &mut Reached, c: ConstId, from: Mark) with Alloc, Panic, Refuse {
     let row = cx.prog.const_of(c);
     names(cx, r, row.ty);
     cx.here.ret = row.ty;
-    // It is evaluated where the compiler runs, which allocates, frees and traps for it.
-    for name in [ALLOC, FREE, PANIC] {
-        let effect = cx.prelude_effect(name);
-        let args = List(0);
-        cx.bind_cap(CapParam { name, effect, args, region: None, bound: NO_BOUND, reserve: false })
-    };
+    bind_comptime(cx);
     let of = cx.hir.consts[usize::from(row.from)];
     let b = elab::hir::Block { stmts: Span::none(), tail: of.init };
     // One lifted from a fact writes no type: it is its value's.
     let t = if of.ty.is_some() { row.ty } else { cx.fresh_ty() };
     let b = lower::body(cx, b, t);
+    lifted(cx, of.name);
     finish(cx, r, from);
     let t = cx.infer.settle(&mut cx.types, t);
+    // Core W compares integers alone.
+    if let (None, Some(e), false) = (of.ty, of.init, cx.failed()) {
+        if !(cx.types.get(t) is Ty::Int | Ty::Fixed(_) | Ty::Wrong) {
+            let at = cx.hir.place(e);
+            let shown = String::from_utf8_lossy(cx.hir.sources.slice(at));
+            let text = f"`{shown}` is a `{show::shown(cx, t)}`: a fact term's constant part is an integer";
+            cx.fault(Rule::Type, at, text)
+        }
+    };
     let of = cx.prog.consts.at_mut(c);
     of.ty = t;
     of.body = Some(b)
@@ -384,16 +645,20 @@ fn facts(cx: &Cx, r: &mut Reached, fs: Span<Fact>) with Alloc, Panic {
     }
 }
 
-// What the rows since `from` name.
-fn body(cx: &mut Cx, r: &mut Reached, from: Mark) with Alloc, Panic {
-    while let Some(c) = cx.here.matched.pop() { add(r, Item::Const(c)) };
-    let end = cx.core.mark();
+// What the rows of `core` from `from` to `end` name.
+fn body(cx: &Cx, r: &mut Reached, core: &Core, from: Mark, end: Mark) with Alloc, Panic {
     for i in from.nodes..end.nodes {
-        match cx.core.get(NodeId(i)) {
+        match core.get(NodeId(i)) {
             Node::Call(c) => {
                 match c.callee {
                     Callee::Fn(f) => add(r, Item::Fn(f)),
                     Callee::Variant(d, _) => add(r, Item::Data(d)),
+                    Callee::Op(Op::Raw(Raw::FnAddr)) => {
+                        let Node::Str(s) = core.get(core.nth(c.args, 0)) else { continue };
+                        for (f, _) in cx.prog.fns.enumerate() {
+                            if cx.prog.symbol(f) == Some(s) { add(r, Item::Fn(f)) }
+                        }
+                    },
                     Callee::Local(_) | Callee::Op(_) => (),
                 };
                 all(cx, r, c.targs)
@@ -422,9 +687,9 @@ fn body(cx: &mut Cx, r: &mut Reached, from: Mark) with Alloc, Panic {
             Node::Within(l, _) => limit(cx, r, l),
             Node::Closure(c) => {
                 caps(cx, r, c.caps);
-                for p in rows(&cx.core.params, c.params) { names(cx, r, p.ty) };
+                for p in rows(&core.params, c.params) { names(cx, r, p.ty) };
                 names(cx, r, c.ret);
-                for m in rows(&cx.core.moves, c.moves) {
+                for m in rows(&core.moves, c.moves) {
                     if let Some(Guard::Canonical(n)) = m.guard { consumer(cx, r, n) }
                 }
             },
@@ -435,15 +700,15 @@ fn body(cx: &mut Cx, r: &mut Reached, from: Mark) with Alloc, Panic {
                 Domain::Of(_) => (),
             },
             Node::Match(_, _, arms) => {
-                for a in rows(&cx.core.arms, arms) {
-                    for p in rows(&cx.core.pats, a.pats) { add(r, Item::Data(p.data)) }
+                for a in rows(&core.arms, arms) {
+                    for p in rows(&core.pats, a.pats) { add(r, Item::Data(p.data)) }
                 }
             },
             _ => (),
         }
     };
     for i in from.stmts..end.stmts {
-        if let Stmt::Let(_, Written::Yes(t), _) = cx.core.stmts[i] { names(cx, r, t) }
+        if let Stmt::Let(_, Written::Yes(t), _) = core.stmts[i] { names(cx, r, t) }
     }
 }
 

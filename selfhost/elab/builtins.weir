@@ -2,15 +2,18 @@
 // methods, `event`, `abort` and `type_name`. Each built-in types its operands in order and says
 // its result; the families over raw memory, vectors and the device are modules of their own.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{Count, Mutability, RegionClass};
 use builtin;
 use builtin::{Arith, Bits, Convert, Float, Generational, Op, Raw, Word};
+use check::sig::{sig};
 use elab::call;
-use elab::call::{weaken};
-use elab::cap::{panic_cap};
+use elab::call::{misused, weaken};
+use elab::cap::{Need, absent, lacks, need_panic, panic_cap};
 use elab::core::{Call, Callee, Cap, Node, NodeId, Query};
 use elab::cx::{Cx};
 use elab::device;
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Expr, ExprId, Index, TypeId};
 use elab::infer::{Lit};
@@ -19,14 +22,17 @@ use elab::lower::{expr, wanted_form, written};
 use elab::make;
 use elab::name::{ABORT, ALLOC, AS_BYTES, BOX, CHAR as CHAR_NAME, EVENT, F32 as F32_NAME};
 use elab::name::{F64 as F64_NAME, INT as INT_NAME, LEN, MASK, Name, OPTION, RESULT, SIMD, TYPE_NAME};
+use elab::naming;
+use elab::naming::{Sought};
 use elab::op::{amount, is_float, shared};
 use elab::place;
 use elab::place::{Use};
-use elab::prog::{Item};
+use elab::prog::{Item, PRELUDE};
 use elab::raw;
+use elab::show;
 use elab::trait_call::{bare_op, lock};
 use elab::types::{BOOL, BYTES, CHAR, EffectId, F64, INT, NEVER, NO_TYS, Region, STR, Ty, TyId};
-use elab::types::{U32, U64, U8, UNIT, USIZE};
+use elab::types::{U32, U64, U8, UNIT, USIZE, WRONG};
 use elab::view;
 use elab::view::{Shape, view_at};
 use refuse::{Refuse};
@@ -94,14 +100,52 @@ impl Made {
         if let Some(c) = panic_cap(cx) { self.caps.push(c) }
     }
 
+    // The `Panic` in scope, unless one is written, of a call that has no proved form.
+    pub fn panics(&mut self, cx: &mut Cx) with Alloc, Panic {
+        if !self.capped { self.caps.push(need_panic(cx)) }
+    }
+
     // The `Alloc` a new owner's storage comes from: the ambient region's, else the innermost.
-    pub fn backed(&mut self, cx: &mut Cx) with Alloc, Panic, Refuse {
+    pub fn backed(&mut self, cx: &mut Cx) with Alloc, Panic {
         if self.capped { return };
         let alloc = cx.prelude_effect(ALLOC);
         let here = cx.ambient();
-        if let Some(c) = make::serves(cx, alloc, here) { return self.caps.push(c) };
-        let c = make::innermost(cx, |c| c.effect == alloc);
-        self.caps.push(c ?? cx.later("a new owner with no `Alloc`"))
+        let c = make::serves(cx, alloc, here).or(make::innermost(cx, |c| c.effect == alloc));
+        if let Some(c) = c { return self.caps.push(c) };
+        absent(cx, Need { region: Some(here), ..Need::of(alloc) })
+    }
+
+    // The capability in scope that `r` is, which a call of `o` that writes none takes.
+    pub fn rooted(&mut self, cx: &mut Cx, r: Root, o: Op) with Alloc, Panic {
+        if self.capped { return };
+        let effects = effects_of(cx, r);
+        let served: Buf<Cap> = Buf::new();
+        for i in (0..cx.here.caps.len()).iter().rev() {
+            let c = cx.here.caps[i];
+            if !effects.contains(&c.effect) { continue };
+            if let Some(o) = c.owner { if cx.here.moved.contains(&o) { continue } };
+            served.push(c.cap)
+        };
+        let (site, name) = (cx.hir.site, o.name());
+        let of = String::new();
+        for &e in &effects {
+            if !of.is_empty() { of.push_str(" or ") };
+            of.push_fmt(f"`{show::item(cx, Item::Effect(e))}`")
+        };
+        match &served[..] {
+            [c] => self.caps.push(*c),
+            [] => {
+                let text = String::from_fmt(
+                    f"`{name}` needs a {of} capability, and none is in scope",
+                );
+                lacks(cx, site, Need::of(effects[0]), &text)
+            },
+            _ => cx.fault(
+                Rule::Cap,
+                site,
+                f"several {of} capabilities are in scope; name the one `{name}` uses: `{name}[c](…)`",
+            ),
+        }
     }
 }
 
@@ -126,17 +170,55 @@ pub fn bare(cx: &mut Cx, n: Name, c: hir::Call, want: Option<TyId>) -> NodeId wi
         return cx.expect(want, n)
     };
     if n == elab::name::SELF_TY {
-        return make::positional(cx, place::own(cx), c.targs, c.args, want)
+        if let Some(d) = place::own(cx) { return make::positional(cx, d, c.targs, c.args, want) }
     };
     if let Some(o) = cx.names.op(n) {
-        if o.in_prelude() { return call(cx, o, c.targs, c.caps, c.args, want) }
+        if o.in_prelude() && !is_op_first(cx, n, c) {
+            return call(cx, o, c.targs, c.caps, c.args, want)
+        }
     };
-    if let Some(n) = bare_op(cx, n, c.args, want) { return n };
-    cx.later_of("a call of", n)
+    if let Some(n) = bare_op(cx, n, c, want) { return n };
+    let text = cx.names.text(n);
+    if text is b"fields" | b"variants" {
+        let n = show::name(cx, n);
+        return cx.wrong(
+            Rule::Type,
+            f"`{n}::<T>()` is only the domain of a `comptime for`: `comptime for x in {n}::<T>() {{ … }}`",
+        )
+    };
+    // The form of an effect-generic handler's clause, which is at fault where it is none.
+    if text == b"forward" { cx.later_of("a call of", n) };
+    let at = cx.hir.place(c.callee);
+    if !naming::ambiguous(cx, n, at) {
+        let text = String::from_fmt(f"unknown function `{show::name(cx, n)}`");
+        naming::lacks(cx, n, at, Sought::Value, &text)
+    };
+    misused(cx, c.args)
+}
+
+// Whether `c`, a call of `n`, the prelude's built-in, is of an op all the same: one of as many
+// parameters, of an effect in scope that a module declares and is no trait.
+fn is_op_first(cx: &Cx, n: Name, c: hir::Call) -> Bool with Panic {
+    if c.targs.is_some() || c.caps.is_some() { return false };
+    cx.here.caps.iter().any(|b| {
+        let e = cx.prog.effect(b.effect);
+        if e.of_trait.is_some() || e.order.file == PRELUDE.file { return false };
+        let o = cx.prog.op(b.effect, n) ?? return false;
+        o.params.len == c.args.len
+    })
 }
 
 // `event(x)`: a `Str`, or the bytes of a view, an array, a `Buf` or a `String`.
 fn traced(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    if let Expr::Interp(_) = cx.hir.get(x) {
+        // No sink has formatted it: the call that makes its text is named.
+        expr(cx, x, None);
+        return cx.wrong_at(
+            Rule::Type,
+            cx.hir.place(x),
+            f"`event` takes a `Str` or bytes, and an `f\"…\"` is a `Display` value no sink has formatted: trace its text as `event(String::from_fmt(f\"…\"))`",
+        )
+    };
     let m = hir::Method { recv: x, name: AS_BYTES, targs: None, args: Span::none() };
     let n = if view::has_elem(cx, x) && view::is_text(cx, x) {
         call::method(cx, m, None)
@@ -181,8 +263,18 @@ pub fn of_type(
         b"from_bits" if of == F32_NAME || of == F64_NAME => {
             (Op::Float(Float::FromBits), Buf::from_slice(&[to?]))
         },
-        b"into_inner" if of == BOX => (Op::Unbox, Buf::new()),
-        b"new" if of == BOX => {
+        b"into_inner" if of == BOX => {
+            if c.args.len != 1 || c.targs.is_some() {
+                return Some(
+                    cx.wrong(
+                        Rule::Type,
+                        f"`Box::into_inner` takes one argument, the box, and no type arguments",
+                    ),
+                )
+            };
+            (Op::Unbox, Buf::new())
+        },
+        b"new" if of == BOX && c.args.len == 1 => {
             let e = cx.hir.nth(c.args, 0);
             let cap = c.caps.map(|cs| rows(&cx.hir.caps, cs)[0]);
             if let Expr::Closure(_) = cx.hir.get(e) {
@@ -249,7 +341,19 @@ pub fn made(
         args: Buf::new(),
     };
     let es: Buf<ExprId> = Buf::from_slice(rows(&cx.hir.expr_lists, args));
-    let ret = operands(cx, &mut m, o, &es, want);
+    let takes = sig(o);
+    let least = takes.params.len();
+    let fits = es.len() in least..=least + takes.optional;
+    if !fits { cx.miscounted(f"`{o.name()}`", least, es.len()) };
+    // What a device op answers is known whatever it is given.
+    let ret = if fits || o is Op::Device(_) {
+        operands(cx, &mut m, o, &es, want)
+    } else {
+        for &e in &es {
+            m.arg(cx, e, None);
+        };
+        WRONG
+    };
     if let Some(w) = want {
         cx.unify(w, ret);
     };
@@ -401,7 +505,7 @@ fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>)
 {
     match o {
         Op::Arith(a) => {
-            if a is Add | Sub | Mul | Div | Rem | Shl | Shr { m.traps(cx) };
+            if a is Add | Sub | Mul | Div | Rem | Shl | Shr { m.panics(cx) };
             by_sig(cx, m, arith_sig(a), es, want)
         },
         Op::Bits(b) => by_sig(cx, m, bits_sig(b), es, want),
@@ -468,7 +572,7 @@ fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>)
             INT
         },
         Op::Unwrap | Op::Expect => {
-            m.traps(cx);
+            m.panics(cx);
             let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
             if m.written.is_none() {
                 if let Some(w) = want {
@@ -484,14 +588,14 @@ fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>)
             t
         },
         Op::PanicBounds => {
-            m.traps(cx);
+            m.panics(cx);
             for &e in es {
                 m.arg(cx, e, Some(USIZE));
             };
             NEVER
         },
         Op::PanicDetail => {
-            m.traps(cx);
+            m.panics(cx);
             for &e in es {
                 let n = expr(cx, e, None);
                 m.args.push(weaken(cx, BYTES, Span::none(), n))
@@ -543,19 +647,19 @@ fn generational(
             cx.types.of(Ty::Gen(r, t))
         },
         Get => {
-            m.traps(cx);
+            m.panics(cx);
             let t = m.arg(cx, es[0], None);
             generation(cx, t)
         },
         Set => {
-            m.traps(cx);
+            m.panics(cx);
             let t = m.arg(cx, es[0], None);
             let t = generation(cx, t);
             m.arg(cx, es[1], Some(t));
             t
         },
         Free => {
-            m.traps(cx);
+            m.panics(cx);
             m.at(cx, es[0]);
             let t = m.arg(cx, es[1], None);
             generation(cx, t)
@@ -619,10 +723,10 @@ fn counted(cx: &mut Cx, m: &mut Made, c: Count, es: &[ExprId], want: Option<TyId
             Some(r) => r,
         };
         let alloc = cx.prelude_effect(ALLOC);
-        let Some(cap) = make::serves(cx, alloc, at) else {
-            cx.later("a count in a region no `Alloc` serves")
+        match make::serves(cx, alloc, at) {
+            Some(c) => m.caps.push(c),
+            None => absent(cx, Need { region: Some(at), ..Need::of(alloc) }),
         };
-        m.caps.push(cap);
         at
     };
     let t = m.arg(cx, es[0], held);
@@ -646,8 +750,8 @@ fn convert(cx: &mut Cx, m: &mut Made, c: Convert, es: &[ExprId], want: Option<Ty
     Refuse,
 {
     let both = m.targs.len() == 2;
-    let from = if both { m.targs[0] } else { cx.fresh_ty() };
-    let to = m.targs.last().copied() ?? cx.fresh_ty();
+    let from = if both { m.targs[0] } else { cx.asked_ty() };
+    let to = m.targs.last().copied() ?? cx.asked_ty();
     let ret = if c is Convert::TryFrom { option(cx, to) } else { to };
     if let Some(w) = want {
         cx.unify(ret, w);
@@ -666,7 +770,7 @@ fn word(cx: &mut Cx, m: &mut Made, w: Word, es: &[ExprId], want: Option<TyId>) -
     Refuse,
 {
     let stores = w is Word::StoreLe | Word::StoreBe;
-    let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+    let t = if let Some(t) = m.first() { t } else { cx.asked_ty() };
     if !stores {
         if let Some(w) = want {
             cx.unify(t, w);
@@ -729,7 +833,7 @@ fn bytes(cx: &mut Cx, m: &mut Made, v: builtin::View, es: &[ExprId]) -> TyId wit
             },
         }
     };
-    if traps { m.traps(cx) };
+    if v is PutStr | PutBytes { m.panics(cx) } else if traps { m.traps(cx) };
     match v {
         At | StrByte => U8,
         Get => option(cx, U8),
@@ -749,19 +853,32 @@ pub enum Root: forget copy {
     Sys,
 }
 
-// The capability in scope that `r` is, which a call that writes none takes.
-pub fn root(cx: &mut Cx, r: Root) -> Option<Cap> with Alloc, Panic {
+// Tells, beside Core W's checker, that an operand of type `t` is not `what` is needed there.
+pub fn misfit(cx: &mut Cx, t: TyId, what: Str) with Alloc, Panic {
+    if cx.form_of(t) is Ty::Wrong { return };
+    let t = show::shown(cx, t);
+    cx.told_below("W-Type", f"expected {what}, found `{t}`")
+}
+
+// The effects of the prelude that `r` is.
+fn effects_of(cx: &mut Cx, r: Root) -> Buf<EffectId> with Alloc, Panic {
     let effects: Buf<EffectId> = Buf::new();
-    let (first, second) = match r {
-        Root::Device => ("Reactor", "Loopback"),
-        Root::Loopback => ("Loopback", "Loopback"),
-        Root::Sys => ("Sys", "Sys"),
+    let names: &[Str] = match r {
+        Root::Device => &["Reactor", "Loopback"],
+        Root::Loopback => &["Loopback"],
+        Root::Sys => &["Sys"],
     };
-    for s in [first, second] {
+    for s in names {
         let n = cx.names.of(s.as_bytes());
         if let Some(Item::Effect(e)) = cx.scopes.given(n) { effects.push(e) }
     };
-    make::innermost(cx, |c| effects.contains(&c.effect))
+    effects
+}
+
+// Whether a capability in scope is `r`.
+pub fn has_root(cx: &mut Cx, r: Root) -> Bool with Alloc, Panic {
+    let effects = effects_of(cx, r);
+    make::innermost(cx, |c| effects.contains(&c.effect)).is_some()
 }
 
 // How a built-in method takes its receiver: as it is, or as a method declared so does.
@@ -919,12 +1036,12 @@ pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<T
 {
     let (of, _) = method_of(cx, t, cx.names.text(m.name)).expect("the caller asked `receiver`");
     let args: Buf<ExprId> = Buf::new();
-    let take = |cx: &mut Cx, n: NodeId| cx.hir.expr(Expr::Lowered(n.0), 0);
+    let take = |cx: &mut Cx, n: NodeId| cx.hir.made(Expr::Lowered(n.0));
     if let Method::Buf = of {
         if m.name == LEN {
             let n = cx.hoist(recv);
             let x = take(cx, n);
-            let e = cx.hir.expr(Expr::Field(x, LEN), 0);
+            let e = cx.hir.made(Expr::Field(x, LEN));
             return expr(cx, e, want)
         };
         args.push(take(cx, recv));

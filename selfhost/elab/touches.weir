@@ -129,15 +129,6 @@ pub struct Touches {
     asked: u32,
 }
 
-// The local place `p` is rooted at.
-fn root(cx: &Cx, p: NodeId) -> Option<Name> with Panic {
-    match cx.core.get(p) {
-        Node::Var(x) => Some(x),
-        Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) => root(cx, b),
-        _ => None,
-    }
-}
-
 impl Touches {
     // Of `body`, whose capability parameters are `caps`.
     pub fn new(cx: &mut Cx, caps: List<CapParam>, body: BlockId) -> Touches with Alloc, Panic {
@@ -223,7 +214,7 @@ impl Touches {
                 }
             },
             Part::Node(n) => match cx.core.get(n) {
-                Node::Assign(p, v) => if let Some(x) = root(cx, p) {
+                Node::Assign(p, v) => if let Some(x) = cx.core.root(p) {
                     self.pointers(cx, Part::Node(v), &mut to);
                     self.gives(x, &to)
                 },
@@ -332,7 +323,7 @@ impl Touches {
                 _ => (),
             };
             if cx.core.is_place(n) {
-                let Some(x) = root(cx, n) else { return };
+                let Some(x) = cx.core.root(n) else { return };
                 let Some(x) = self.known(x) else { return };
                 out.push(Lead { to: Spot::Behind(x, WHOLE), written: of.code || of.muts });
                 return
@@ -347,7 +338,7 @@ impl Touches {
         Alloc,
         Panic,
     {
-        let x = if let Some(x) = root(cx, p) { self.known(x) } else { None };
+        let x = if let Some(x) = cx.core.root(p) { self.known(x) } else { None };
         let Some(x) = x else { return self.pointers(cx, Part::Node(p), out) };
         let ty = cx.ty(p);
         let written = m == Mutability::Mut || carries(cx, ty).code;
@@ -646,8 +637,25 @@ impl Touches {
         all
     }
 
+    // What an operand that lends place `p` `&mut` lends, or what `p` holds where it is lent `on`,
+    // and the pointers that lead there. None past a handle, where others may write.
+    pub fn lent(&mut self, cx: &Cx, p: NodeId, on: Bool) -> Option<(u32, Buf<u32>)> with
+        Alloc,
+        Panic,
+    {
+        let x = self.known(cx.core.root(p)?)?;
+        let way = self.way(cx, p);
+        if way.shares { return None };
+        let leads: Buf<u32> = Buf::new();
+        for &(behind, path) in &way.loaded { leads.push(self.number(at_path(x, behind, path))) };
+        let place = self.number(at_path(x, way.behind, way.path));
+        if !on { return Some((place, leads)) };
+        leads.push(place);
+        Some((self.number(Spot::Behind(x, WHOLE)), leads))
+    }
+
     // Whether a spot of `a` is one of `b` or part of one.
-    fn within(&mut self, a: &Buf<u32>, b: &Buf<u32>) -> Bool with Panic {
+    fn within(&mut self, a: &[u32], b: &[u32]) -> Bool with Panic {
         self.asked += 1;
         for &i in b { *self.met.at_mut(i) = self.asked };
         for &i in a {
@@ -660,7 +668,7 @@ impl Touches {
         false
     }
 
-    fn overlap(&mut self, a: &Buf<u32>, b: &Buf<u32>) -> Bool with Panic {
+    pub fn overlap(&mut self, a: &[u32], b: &[u32]) -> Bool with Panic {
         self.within(a, b) || self.within(b, a)
     }
 

@@ -1,6 +1,9 @@
 // A `const` named in a pattern (docs/surface.md §5 "Patterns"): its value, read off its initialiser,
 // which the tree of tests needs before any code runs. A literal, another such `const`, a bound of an
 // integer type, or operators over them; elab::resolve reads one made of parts.
+//
+// `None` is a value that only running code gives, one that traps too.
+use std::buf::{Buf};
 use ast::{Mutability};
 use elab::cx::{Cx};
 use elab::hir::{BinOp, Expr, ExprId, FileId, Path, UnOp};
@@ -32,16 +35,8 @@ pub struct Width: forget copy {
 
 impl Width {
     fn of(ty: Option<IntTy>) -> Width {
-        let (signed, bits) = match ty {
-            Some(IntTy::I8) => (true, 8),
-            Some(IntTy::I16) => (true, 16),
-            Some(IntTy::I32) => (true, 32),
-            None | Some(IntTy::I64 | IntTy::Isize) => (true, 64),
-            Some(IntTy::U8) => (false, 8),
-            Some(IntTy::U16) => (false, 16),
-            Some(IntTy::U32) => (false, 32),
-            Some(IntTy::U64 | IntTy::Usize) => (false, 64),
-        };
+        let of = ty ?? IntTy::I64;
+        let (signed, bits) = (of.is_signed(), u64::from(of.bits()));
         Width { ty, signed, bits }
     }
 
@@ -55,12 +50,40 @@ impl Width {
         if self.signed { (v.wrap::<i64>() >> by).wrap::<u64>() } else { v >> by }
     }
 
-    fn div(self, a: u64, b: u64) -> u64 with Panic {
-        if self.signed { (a.wrap::<i64>() / b.wrap::<i64>()).wrap::<u64>() } else { a / b }
+    // `v`, where it is one of the type's values.
+    fn fit(self, v: u64) -> Option<u64> with Panic {
+        if self.wrap(v) == v { Some(v) } else { None }
     }
 
-    fn rem(self, a: u64, b: u64) -> u64 with Panic {
-        if self.signed { (a.wrap::<i64>() % b.wrap::<i64>()).wrap::<u64>() } else { a % b }
+    // The literal `n`, or `-n`.
+    fn number(self, negative: Bool, n: u64) -> Option<u64> with Panic {
+        let past = if self.signed { self.least().wrap::<i64>().unsigned_abs() } else { 0 };
+        if negative { return if n <= past { Some(0 -% n) } else { None } };
+        if self.signed && past <= n { None } else { self.fit(n) }
+    }
+
+    // `a o b`, one of the operators that trap out of the type.
+    fn trapping(self, o: BinOp, a: u64, b: u64) -> Option<u64> with Panic {
+        let v = if self.signed {
+            let (a, b) = (a.wrap::<i64>(), b.wrap::<i64>());
+            let v = match o {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                _ => a.checked_rem(b),
+            };
+            v?.wrap::<u64>()
+        } else {
+            match o {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                _ => a.checked_rem(b),
+            }?
+        };
+        self.fit(v)
     }
 
     fn least(self) -> u64 with Panic {
@@ -98,9 +121,9 @@ pub fn is_whole(cx: &Cx, t: TyId) -> Bool with Panic {
 }
 
 // The initialiser of `c`, which is written in its file.
-pub fn initial(cx: &Cx, c: ConstId) -> ExprId with Panic {
+pub fn initial(cx: &Cx, c: ConstId) -> Option<ExprId> with Panic {
     let from = usize::from(cx.prog.const_of(c).from);
-    cx.hir.consts[from].init.expect("a pattern's `const` has a value")
+    cx.hir.consts[from].init
 }
 
 // The `const` that a bare `n` names in file `f`.
@@ -125,64 +148,99 @@ pub fn at(cx: &mut Cx, f: FileId, p: Path, own: Option<TyId>) -> Option<ConstId>
     cx.prog.assoc_const(of, last)
 }
 
+// `at`, in the initialiser of the last of `open`. `Self` there is told of where the `const` is read,
+// and its value is found all the same.
+pub fn inside(cx: &mut Cx, f: FileId, p: Path, open: &[ConstId]) -> Option<ConstId> with
+    Alloc,
+    Panic,
+{
+    let segs = rows(&cx.hir.names, p.segs);
+    if segs.len() != 2 || segs[0] != SELF_TY { return at(cx, f, p, None) };
+    cx.prog.assoc_const(cx.prog.home_of(*open.last()?)?, segs[1])
+}
+
 // What `c` is worth, read once for every pattern and `const` that names it.
-pub fn value(cx: &mut Cx, c: ConstId) -> Value with Alloc, Panic, Refuse {
-    if let Some(&v) = cx.worth.get(&c) { return v };
-    let row = cx.prog.const_of(c);
-    let v = eval(cx, initial(cx, c), row.file, width(cx, row.ty));
-    cx.worth.insert(c, v);
-    v
+pub fn value(cx: &mut Cx, c: ConstId) -> Option<Value> with Alloc, Panic, Refuse {
+    let open: Buf<ConstId> = Buf::new();
+    read(cx, c, &mut open)
 }
 
-fn computed(cx: &Cx) -> ! with Panic, Refuse {
-    cx.later("a `const` in a pattern that code computes")
-}
-
-fn int(cx: &mut Cx, e: ExprId, f: FileId, w: Width) -> u64 with Alloc, Panic, Refuse {
-    if let Value::Int(v) = eval(cx, e, f, Some(w)) { v } else { computed(cx) }
-}
-
-fn truth(cx: &mut Cx, e: ExprId, f: FileId) -> Bool with Alloc, Panic, Refuse {
-    if let Value::Bool(b) = eval(cx, e, f, None) { b } else { computed(cx) }
-}
-
-// `e`, written in file `f` in an initialiser whose integers are `w`. The checker has judged that
-// each step is in its type.
-pub fn eval(cx: &mut Cx, e: ExprId, f: FileId, w: Option<Width>) -> Value with
+// `value`, while the `const`s `open` are read: one that names itself has none.
+fn read(cx: &mut Cx, c: ConstId, open: &mut Buf<ConstId>) -> Option<Value> with
     Alloc,
     Panic,
     Refuse,
 {
-    match (cx.hir.get(e), w) {
-        (Expr::Int(n, _), _) => Value::Int(n),
-        (Expr::Byte(b), _) => Value::Int(u64::from(b)),
+    if let Some(&v) = cx.worth.get(&c) { return Some(v) };
+    if open.contains(&c) { return None };
+    let row = cx.prog.const_of(c);
+    let e = initial(cx, c)?;
+    open.push(c);
+    let v = eval(cx, e, row.file, width(cx, row.ty), open);
+    open.pop();
+    let v = v?;
+    cx.worth.insert(c, v);
+    Some(v)
+}
+
+fn int(cx: &mut Cx, e: ExprId, f: FileId, w: Width, open: &mut Buf<ConstId>) -> Option<u64> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Value::Int(v) = eval(cx, e, f, Some(w), open)? { Some(v) } else { None }
+}
+
+fn truth(cx: &mut Cx, e: ExprId, f: FileId, open: &mut Buf<ConstId>) -> Option<Bool> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Value::Bool(b) = eval(cx, e, f, None, open)? { Some(b) } else { None }
+}
+
+// `e`, written in file `f` in an initialiser whose integers are `w`.
+pub fn eval(
+    cx: &mut Cx,
+    e: ExprId,
+    f: FileId,
+    w: Option<Width>,
+    open: &mut Buf<ConstId>,
+) -> Option<Value> with Alloc, Panic, Refuse {
+    Some(match (cx.hir.get(e), w) {
+        (Expr::Int(n, _), Some(w)) => Value::Int(w.number(false, n)?),
+        (Expr::Byte(b), Some(w)) => Value::Int(w.number(false, u64::from(b))?),
         (Expr::Bool(b), _) => Value::Bool(b),
         (Expr::Char(c), _) => Value::Char(c),
         (Expr::Str(text), _) => Value::Text { bytes: false, text },
         (Expr::ByteStr(text), _) => Value::Text { bytes: true, text },
-        (Expr::Name(n), _) => {
-            let c = named(cx, f, n) ?? computed(cx);
-            value(cx, c)
-        },
+        (Expr::Name(n), _) => return read(cx, named(cx, f, n)?, open),
         (Expr::Path(p), _) => {
-            if let Some(v) = bound(cx, p) { return Value::Int(v) };
-            let c = at(cx, f, p, None) ?? computed(cx);
-            value(cx, c)
+            if let Some(v) = bound(cx, p) { return Some(Value::Int(v)) };
+            let c = inside(cx, f, p, open)?;
+            return read(cx, c, open)
         },
-        (Expr::Unary(UnOp::Neg, x), Some(w)) => Value::Int(0 -% int(cx, x, f, w)),
-        (Expr::Unary(UnOp::Not, x), Some(w)) => Value::Int(w.wrap(!int(cx, x, f, w))),
-        (Expr::Unary(UnOp::Not, x), None) => Value::Bool(!truth(cx, x, f)),
-        (Expr::Binary(BinOp::And, a, b), None) => Value::Bool(truth(cx, a, f) & truth(cx, b, f)),
-        (Expr::Binary(BinOp::Or, a, b), None) => Value::Bool(truth(cx, a, f) | truth(cx, b, f)),
+        (Expr::Unary(UnOp::Neg, x), Some(w)) => {
+            // The operand of `-128` is past `i8`.
+            if let Expr::Int(n, _) = cx.hir.get(x) { return Some(Value::Int(w.number(true, n)?)) };
+            Value::Int(w.trapping(BinOp::Sub, 0, int(cx, x, f, w, open)?)?)
+        },
+        (Expr::Unary(UnOp::Not, x), Some(w)) => Value::Int(w.wrap(!int(cx, x, f, w, open)?)),
+        (Expr::Unary(UnOp::Not, x), None) => Value::Bool(!truth(cx, x, f, open)?),
+        (Expr::Binary(op, a, b), None) => {
+            let (a, b) = (truth(cx, a, f, open)?, truth(cx, b, f, open)?);
+            match op {
+                BinOp::And => Value::Bool(a & b),
+                BinOp::Or => Value::Bool(a | b),
+                _ => return None,
+            }
+        },
         (Expr::Binary(op, a, b), Some(w)) => {
-            let a = int(cx, a, f, w);
-            let b = int(cx, b, f, w);
+            let (a, b) = (int(cx, a, f, w, open)?, int(cx, b, f, w, open)?);
             Value::Int(match op {
-                BinOp::Add => a +% b,
-                BinOp::Sub => a -% b,
-                BinOp::Mul => a *% b,
-                BinOp::Div if b != 0 => w.div(a, b),
-                BinOp::Rem if b != 0 => w.rem(a, b),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    w.trapping(op, a, b)?
+                },
                 BinOp::WrapAdd => w.wrap(a +% b),
                 BinOp::WrapSub => w.wrap(a -% b),
                 BinOp::BitAnd => a & b,
@@ -190,11 +248,11 @@ pub fn eval(cx: &mut Cx, e: ExprId, f: FileId, w: Option<Width>) -> Value with
                 BinOp::BitXor => a ^ b,
                 BinOp::Shl if b < w.bits => w.wrap(a << b),
                 BinOp::Shr if b < w.bits => w.shr(a, b),
-                _ => computed(cx),
+                _ => return None,
             })
         },
-        _ => computed(cx),
-    }
+        _ => return None,
+    })
 }
 
 // `u8::MAX`, `MIN` or `BITS` of an integer type; one as wide as a pointer is the target's.

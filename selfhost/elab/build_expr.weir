@@ -11,12 +11,15 @@ use elab::build::{constant};
 use elab::build_chain::{chain, hoisted, is_chain, membership};
 use elab::build_pattern::{binder, literal, named, pattern, piece};
 use elab::build_ty::{At, lanes, lift_len, limiting, mutability, opt_ty, path, regions, row, targs};
-use elab::build_ty::{ty};
+use elab::build_ty::{no_limit, ty};
 use elab::cx::{Cx};
 use elab::hir::{Arm, BinOp, Block, Call, Cap, Closure, Count, Domain, Expr, ExprId};
 use elab::hir::{Form, Guard, Index, Init, Inits, Input, Match, Method, Moved, New, NewExpr};
-use elab::hir::{Pat, PatId, Piece, Source, Stmt, StructLit, Type, TypeId, UnOp, With};
+use elab::hir::{NO_TEXT, Pat, PatId, Piece, Source, Stmt, StructLit, Type, TypeId, UnOp, With};
 use elab::name::{Fresh, Name, NONE, WILD};
+use elab::naming;
+use elab::sig_ty::{Site};
+use place::{Place};
 use refuse::{Refuse};
 use surface::token::{Sym, Tok};
 use surface::tree::{Id, Kind};
@@ -47,15 +50,17 @@ pub fn block(cx: &mut Cx, a: &At, i: Id) -> Block with Alloc, Panic, Refuse {
             _ => tail = Some(expr(cx, a, c)),
         }
     };
+    let at = a.place(i);
     // From the last `with` out: each takes what follows it as its body.
     while let Some(o) = opened.pop() {
-        let body = Block { stmts: put(&mut cx.hir.stmts, &stmts[o.at..]), tail };
+        let open = a.place(o.head).hi;
+        let body = Block { stmts: put(&mut cx.hir.stmts, &stmts[o.at..]), tail, open, end: at.hi };
         stmts.truncate(o.at);
         let e = with_head(cx, a, o.head, body);
-        tail = Some(cx.hir.expr(e, a.tree.lo(o.head)))
+        tail = Some(cx.hir.expr(e, Place { hi: at.hi, ..a.place(o.head) }))
     };
     cx.hir.block_consts.truncate(outer);
-    Block { stmts: put(&mut cx.hir.stmts, &stmts), tail }
+    Block { stmts: put(&mut cx.hir.stmts, &stmts), tail, open: at.lo, end: at.hi }
 }
 
 // Brings the `const`s of block `i` into scope, each in the whole of it, as an item's name is.
@@ -89,6 +94,9 @@ fn block_const(cx: &mut Cx, a: &At, i: Id) with Alloc, Panic, Refuse {
     };
     let c = constant(cx, a, i);
     cx.hir.lift(item, c.ty, c.init.expect("a block's `const` has a value"));
+    let last = cx.hir.consts.len() - 1;
+    cx.hir.consts[last].at = c.at;
+    cx.hir.consts[last].whole = c.whole
 }
 
 fn let_stmt(cx: &mut Cx, a: &At, i: Id) -> Stmt with Alloc, Panic, Refuse {
@@ -96,7 +104,8 @@ fn let_stmt(cx: &mut Cx, a: &At, i: Id) -> Stmt with Alloc, Panic, Refuse {
     let of = opt_ty(cx, a, i);
     let p = if let Some(p) = t.child(i, Kind::Pattern) { Some(pattern(cx, a, p)) } else { None };
     let otherwise = if let Some(b) = t.child(i, Kind::Block) {
-        Some(block(cx, a, b))
+        let of = Expr::Block(block(cx, a, b));
+        Some(cx.hir.expr(of, a.place(b)))
     } else {
         None
     };
@@ -107,11 +116,19 @@ fn let_stmt(cx: &mut Cx, a: &At, i: Id) -> Stmt with Alloc, Panic, Refuse {
             _ => init = Some(expr(cx, a, c)),
         }
     };
-    let init = init ?? cx.hir.expr(Expr::Uninit, t.lo(i));
-    if let Some(p) = p { return Stmt::LetPat(p, of, init, otherwise) };
+    let init = init ?? cx.hir.expr(Expr::Uninit, a.place(i));
+    if let Some(p) = p {
+        cx.hir.name_let(init, a.place(i));
+        return Stmt::LetPat(p, of, init, otherwise)
+    };
     let name = a.first(cx, i);
-    if otherwise.is_none() { return Stmt::Let(name, of, init) };
-    let p = named(cx, name);
+    if otherwise.is_none() {
+        naming::hides_const(cx, name, a.place(i));
+        cx.hir.written_let(init, a.first_at(i), a.place(i), of);
+        return Stmt::Let(name, of, init)
+    };
+    cx.hir.name_let(init, a.place(i));
+    let p = named(cx, name, a.first_at(i));
     Stmt::LetPat(p, of, init, otherwise)
 }
 
@@ -144,8 +161,8 @@ fn inits(cx: &mut Cx, a: &At, i: Id) -> Inits with Alloc, Panic, Refuse {
         let name = a.first(cx, c);
         // A name alone is the value of that name.
         let read = cx.hir.block_const(name);
-        let value = optional(cx, a, c) ?? cx.hir.expr(Expr::Name(read), a.tree.lo(c));
-        out.push(Init { name, value })
+        let value = optional(cx, a, c) ?? cx.hir.expr(Expr::Name(read), a.place(c));
+        out.push(Init { at: a.tree.lo(c), name, value })
     };
     let base = if let Some(b) = a.tree.child(i, Kind::StructBase) {
         Some(operand(cx, a, b, 0))
@@ -158,7 +175,10 @@ fn inits(cx: &mut Cx, a: &At, i: Id) -> Inits with Alloc, Panic, Refuse {
 fn caps(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Cap>> with Alloc, Panic {
     let l = a.tree.child(i, Kind::CapArgs)?;
     let out: Buf<Cap> = Buf::new();
-    for c in a.tree.nodes(l) { out.push(cap(cx, a, c)) };
+    for c in a.tree.nodes(l) {
+        out.push(cap(cx, a, c));
+        cx.hir.cap_at.push(a.extent(c))
+    };
     Some(put(&mut cx.hir.caps, &out))
 }
 
@@ -178,7 +198,8 @@ fn with_head(cx: &mut Cx, a: &At, i: Id, body: Block) -> Expr with Alloc, Panic,
     let names = a.idents(cx, i);
     let bound = a.symbol(i, Sym::Assign);
     let binder = if bound { Some(names[0]) } else { None };
-    let target = cx.hir.path(&names[(if bound { 1 } else { 0 })..]);
+    let from = if bound { 1 } else { 0 };
+    let target = cx.hir.path(&names[from..], a.nth_at(i, from).lo);
     let targs = targs(cx, a, i);
     let caps = caps(cx, a, i);
     let args = if a.tree.child(i, Kind::Args).is_some() { Some(args(cx, a, i)) } else { None };
@@ -219,7 +240,9 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
             Expr::Struct(StructLit { path: p, targs, init })
         },
         Kind::ExprNew => {
-            let c = if let Some(c) = t.child(i, Kind::CapArg) { Some(cap(cx, a, c)) } else { None };
+            let c = t.child(i, Kind::CapArg);
+            let cap_at = c.map_or(NO_TEXT, |c| a.extent(c));
+            let c = if let Some(c) = c { Some(cap(cx, a, c)) } else { None };
             let p = path(cx, a, i);
             let targs = targs(cx, a, i);
             let init = if t.child(i, Kind::Args).is_some() {
@@ -229,7 +252,7 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
             } else {
                 New::Bare
             };
-            Expr::New(NewExpr { cap: c, path: p, targs, init })
+            Expr::New(NewExpr { cap: c, cap_at, path: p, targs, init })
         },
         Kind::ExprUnary => {
             let op = if a.symbol(i, Sym::Minus) {
@@ -301,9 +324,21 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
         Kind::ExprWhile => {
             let label = a.label(cx, i);
             let b = body(cx, a, i);
-            if let Some(l) = t.child(i, Kind::LetCond) {
-                let then = cx.hir.expr(Expr::Block(b), t.lo(i));
-                let out = cx.hir.expr(Expr::Break(None, None), t.lo(i));
+            let on = t.nodes(i).next().expect("a `while` has a condition");
+            if let Some(parts) = let_chain(a, on) {
+                let at = a.place(i);
+                let out = cx.hir.expr(Expr::Break(None, None), at);
+                let of = tests(cx, a, &parts, b, a.place(a.part(i, Kind::Block)), Some(out), at);
+                let step = cx.hir.expr(of, at);
+                Expr::Loop(label, Block {
+                    stmts: Span::none(),
+                    tail: Some(step),
+                    open: at.lo,
+                    end: b.end,
+                })
+            } else if let Some(l) = t.child(i, Kind::LetCond) {
+                let then = cx.hir.expr(Expr::Block(b), a.place(a.part(i, Kind::Block)));
+                let out = cx.hir.expr(Expr::Break(None, None), a.place(i));
                 Expr::WhileLet(label, let_match(cx, a, l, then, out))
             } else {
                 Expr::While(label, operand(cx, a, i, 0), b)
@@ -349,7 +384,7 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
                 expr(cx, a, p)
             } else {
                 let n = a.first(cx, i);
-                cx.hir.expr(Expr::Name(n), t.lo(i))
+                cx.hir.expr(Expr::Name(n), a.first_at(i))
             };
             Expr::Destroy(caps, x)
         },
@@ -371,9 +406,10 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
             Expr::Break(l, optional(cx, a, i))
         },
         Kind::ExprContinue => Expr::Continue(a.label(cx, i)),
-        _ => cx.later("a hole"),
+        Kind::ExprHole => Expr::Hole(a.label(cx, i).expect("a hole's name")),
+        _ => Panic.panic("the grammar has no other expression"),
     };
-    cx.hir.expr(e, t.lo(i))
+    cx.hir.expr(e, a.place(i))
 }
 
 fn body(cx: &mut Cx, a: &At, i: Id) -> Block with Alloc, Panic, Refuse {
@@ -388,7 +424,9 @@ fn call(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
         if !a.tree.is(c, Kind::ExprPath) || a.tree.child(c, Kind::TArgs).is_none() { break };
         let w = a.tree.tok(a.opening(c)).expect("a path has a token").word();
         let of = lanes(cx, a, c, w);
-        let of = cx.hir.ty(of);
+        // The type ends before the `::op`.
+        let hi = a.place(a.part(c, Kind::TArgs)).hi;
+        let of = cx.hir.ty(of, Place { hi, ..a.place(c) });
         targs = Some(put(&mut cx.hir.type_lists, &[of]));
         break
     };
@@ -409,7 +447,7 @@ fn field(cx: &mut Cx, a: &At, i: Id, base: ExprId) -> Expr with Alloc, Panic {
         let dot = if two { text.find(b".").expect("two numbers have a dot") } else { text.len() };
         let first = Expr::Field(base, numbered(cx, &text[..dot]));
         if !two { return first };
-        let inner = cx.hir.expr(first, a.tree.lo(i));
+        let inner = cx.hir.expr(first, a.place(i));
         return Expr::Field(inner, numbered(cx, &text[dot + 1..]))
     };
     Expr::Field(base, a.first(cx, i))
@@ -440,8 +478,13 @@ fn interpolated(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
                 let Some(Piece::Hole(e, _)) = out.pop() else {
                     Panic.panic("a format specification follows its hole")
                 };
+                let end = a.tree.hi(c);
                 // `{e:}` is `{e}`.
-                let spec = if text.len() == 1 { None } else { Some(cx.names.of(&text[1..])) };
+                let spec = if text.len() == 1 {
+                    None
+                } else {
+                    Some((cx.names.of(&text[1..]), end))
+                };
                 out.push(Piece::Hole(e, spec))
             },
             _ => (),
@@ -457,6 +500,7 @@ fn guard(cx: &mut Cx, a: &At, i: Id) -> Guard with Alloc, Panic, Refuse {
 
 fn closure(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
     let t = a.tree;
+    cx.hir.closures.insert((a.file, t.lo(i)), t.hi(i));
     let regions = regions(cx, a, i);
     let out: Buf<(PatId, Option<TypeId>)> = Buf::new();
     // A parameter that is a pattern is a name, `__argN`, whose `let` the body starts with.
@@ -467,20 +511,23 @@ fn closure(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
         does = c;
         if !t.is(c, Kind::Param) { continue };
         let of = opt_ty(cx, a, c);
+        let at = a.place(c);
         let name = if let Some(p) = t.child(c, Kind::Pattern) {
             let k = u32::try_from(out.len()).expect("few parameters");
             let name = cx.names.fresh(Fresh::Argument, k);
             let p = pattern(cx, a, p);
-            let init = cx.hir.expr(Expr::Name(name), t.lo(c));
+            let init = cx.hir.expr(Expr::Name(name), at);
             opened.push(Stmt::LetPat(p, None, init, None));
             name
         } else {
+            at = a.first_at(c);
             a.first(cx, c)
         };
-        out.push((binder(cx, name), of))
+        out.push((binder(cx, name, at), of))
     };
     let params = put(&mut cx.hir.binders, &out);
     let ret = opt_ty(cx, a, i);
+    no_limit(cx, a, i, Site::Closure);
     let row = if t.child(i, Kind::Row).is_some() { Some(row(cx, a, i)) } else { None };
     let moves: Buf<Moved> = Buf::new();
     if let Some(l) = t.child(i, Kind::MoveList) {
@@ -491,14 +538,14 @@ fn closure(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
             } else {
                 None
             };
-            moves.push(Moved { name, guard })
+            moves.push(Moved { at: a.first_at(m).lo, name, guard })
         }
     };
     let moves = put(&mut cx.hir.moves, &moves);
     let body = expr(cx, a, does);
     if !opened.is_empty() {
         let b = Block { stmts: put(&mut cx.hir.stmts, &opened), tail: Some(body) };
-        body = cx.hir.expr(Expr::Block(b), t.lo(does))
+        body = cx.hir.expr(Expr::Block(b), a.place(does))
     };
     Expr::Closure(Closure { regions, params, ret, row, moves, body })
 }
@@ -516,20 +563,23 @@ fn reflected(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
     for c in a.tree.nodes(i) {
         if a.tree.is(c, Kind::TArgs) { continue };
         let name = names.pop().expect("a reflected field has a binder");
-        init = Some(Init { name, value: expr(cx, a, c) })
+        init = Some(Init { at: a.nth_at(i, names.len()).lo, name, value: expr(cx, a, c) })
     };
     let of = if let Some(Tok::Sym(_)) = a.tree.tok(a.opening(i)) {
         Domain::Of(names[0])
     } else {
         let args = targs(cx, a, i) ?? Span::none();
-        let p = cx.hir.path(&names);
-        Domain::Fields(cx.hir.ty(Type::Path(p, args, None)))
+        let p = cx.hir.path(&names, a.tree.lo(i));
+        Domain::Fields(cx.hir.ty(Type::Path(p, args, None), a.place(i)))
     };
     Expr::ReflectLit(of, init)
 }
 
 fn index(cx: &mut Cx, a: &At, i: Id) -> Index with Alloc, Panic, Refuse {
-    if !a.symbol(i, Sym::DotDot) { return Index::At(operand(cx, a, i, 0)) };
+    if !a.symbol(i, Sym::DotDot) {
+        let e = operand(cx, a, i, 0);
+        return Index::At(as_index(cx, e))
+    };
     let (lo, hi) = (None, None);
     let past = false;
     for c in a.tree.parts(i) {
@@ -537,12 +587,19 @@ fn index(cx: &mut Cx, a: &At, i: Id) -> Index with Alloc, Panic, Refuse {
             Some(Tok::Sym(Sym::DotDot)) => past = true,
             Some(_) => (),
             None => {
-                let e = Some(expr(cx, a, c));
+                let e = expr(cx, a, c);
+                let e = Some(as_index(cx, e));
                 if past { hi = e } else { lo = e }
             },
         }
     };
     Index::Range(lo, hi)
+}
+
+// `e` between an index's brackets. A literal with no suffix takes the type it needs.
+fn as_index(cx: &mut Cx, e: ExprId) -> ExprId with Alloc, Panic {
+    if cx.hir.get(e) is Expr::Int(_, None) { return e };
+    cx.hir.expr(Expr::AsIndex(e), cx.hir.place(e))
 }
 
 // The operator of binary expression `i`.
@@ -623,14 +680,14 @@ fn for_(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
             p
         } else {
             let name = a.first(cx, i);
-            binder(cx, name)
+            binder(cx, name, a.first_at(i))
         };
         return Expr::For { label, pattern, source: ends[0], body: b }
     };
     let var = if let Some(p) = p {
         // The counter, which the body's first statement matches.
         let var = cx.names.of(b"__for");
-        let value = cx.hir.expr(Expr::Name(var), a.tree.lo(i));
+        let value = cx.hir.expr(Expr::Name(var), a.place(i));
         let stmts: Buf<Stmt> = Buf::new();
         stmts.push(Stmt::LetPat(p, None, value, None));
         stmts.extend_from_slice(rows(&cx.hir.stmts, b.stmts));
@@ -652,7 +709,7 @@ fn lockstep(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
         match a.tree.tok(c) {
             Some(Tok::Ident(_)) => {
                 let n = a.name(cx, c);
-                binds = Some(cx.hir.pat(Pat::Bind(n)))
+                binds = Some(cx.hir.pat(Pat::Bind(n), a.place(c)))
             },
             Some(Tok::Sym(s @ (Sym::DotDot | Sym::DotDotEq))) => {
                 let last = inputs.last_mut().expect("a counter has its start");
@@ -684,16 +741,108 @@ fn branch(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
     // The condition, the branch, and the `else`: a block or another `if`.
     let parts: Buf<Id> = Buf::new();
     for c in a.tree.nodes(i) { parts.push(c) };
-    let at = a.tree.lo(i);
+    let at = a.place(i);
     let then = block(cx, a, parts[1]);
     let other = if 2 < parts.len() { Some(expr(cx, a, parts[2])) } else { None };
-    if a.tree.is(parts[0], Kind::LetCond) {
-        let then = cx.hir.expr(Expr::Block(then), a.tree.lo(parts[1]));
+    let then_at = a.place(parts[1]);
+    if let Some(all) = let_chain(a, parts[0]) {
+        return tests(cx, a, &all, then, then_at, other, at)
+    };
+    branch_on(cx, a, parts[0], then, then_at, other, at)
+}
+
+// The operands of the condition `i` where it is an `&&` chain with a `let` among them.
+fn let_chain(a: &At, i: Id) -> Option<Buf<Id>> with Alloc, Panic {
+    let parts: Buf<Id> = Buf::new();
+    while a.tree.is(i, Kind::ExprBinary) && operator(a, i) == BinOp::And {
+        let sides = a.tree.nodes(i);
+        i = sides.next()?;
+        parts.push(sides.next()?)
+    };
+    parts.push(i);
+    parts.reverse();
+    let binds = parts.iter().any(|p| a.tree.is(*p, Kind::LetCond));
+    if parts.len() > 1 && binds { Some(parts) } else { None }
+}
+
+// `if t0 && t1 && … { then } else { other }` at `at`, some of `parts` a `let`: each test an `if` in
+// the block of the one before. An `else` that runs nothing is written at each; any other once, after
+// them in a loop of one round that `then` leaves, as a `match` with a guard copies its other arm.
+fn tests(
+    cx: &mut Cx,
+    a: &At,
+    parts: &[Id],
+    then: Block,
+    then_at: Place,
+    other: Option<ExprId>,
+    at: Place,
+) -> Expr with Alloc, Panic, Refuse {
+    let other = match other {
+        Some(e) if !runs_nothing(cx, e) => e,
+        _ => return nested(cx, a, parts, then, then_at, other, at),
+    };
+    let label = cx.names.fresh(Fresh::Else, cx.hir.chained);
+    cx.hir.chained += 1;
+    let value = cx.hir.expr(Expr::Block(then), then_at);
+    let leave = cx.hir.expr(Expr::Break(Some(label), Some(value)), then_at);
+    let then = Block { stmts: Span::none(), tail: Some(leave), open: then_at.lo, end: then.end };
+    let of = nested(cx, a, parts, then, then_at, None, at);
+    let all = Stmt::Expr(cx.hir.expr(of, at));
+    let last = cx.hir.expr(Expr::Break(Some(label), Some(other)), cx.hir.place(other));
+    let stmts = put(&mut cx.hir.stmts, &[all]);
+    Expr::Loop(Some(label), Block { stmts, tail: Some(last), open: at.lo, end: then.end })
+}
+
+// `if t0 { if t1 { … { then } else other } else other }`.
+fn nested(
+    cx: &mut Cx,
+    a: &At,
+    parts: &[Id],
+    then: Block,
+    then_at: Place,
+    other: Option<ExprId>,
+    at: Place,
+) -> Expr with Alloc, Panic, Refuse {
+    let [first, rest @ ..] = parts else { Panic.panic("a condition has a test") };
+    for &p in rest.iter().rev() {
+        let here = Place { hi: then_at.hi, ..a.place(p) };
+        let e = branch_on(cx, a, p, then, then_at, other, here);
+        let tail = Some(cx.hir.expr(e, here));
+        then = Block { stmts: Span::none(), tail, open: here.lo, end: then.end };
+        then_at = here
+    };
+    branch_on(cx, a, *first, then, then_at, other, at)
+}
+
+// Whether `e` only makes a literal's or a name's value, or leaves with one.
+fn runs_nothing(cx: &Cx, e: ExprId) -> Bool with Panic {
+    match cx.hir.get(e) {
+        Expr::Unit | Expr::Bool(_) | Expr::Int(_, _) | Expr::Byte(_) | Expr::Char(_) => true,
+        Expr::Str(_) | Expr::ByteStr(_) | Expr::Name(_) | Expr::Path(_) | Expr::Continue(_) => true,
+        Expr::Unary(UnOp::Neg, x) => cx.hir.get(x) is Expr::Int(_, _) | Expr::Float(_, _),
+        Expr::Return(v) | Expr::Break(_, v) => v.is_none_or(|v| runs_nothing(cx, v)),
+        Expr::Block(b) => b.stmts.len == 0 && b.tail.is_none_or(|v| runs_nothing(cx, v)),
+        _ => false,
+    }
+}
+
+// `if t { then } else { other }` at `at`, `t` one test: a `let` or an expression.
+fn branch_on(
+    cx: &mut Cx,
+    a: &At,
+    t: Id,
+    then: Block,
+    then_at: Place,
+    other: Option<ExprId>,
+    at: Place,
+) -> Expr with Alloc, Panic, Refuse {
+    if a.tree.is(t, Kind::LetCond) {
+        let then = cx.hir.expr(Expr::Block(then), then_at);
         let other = other ?? cx.hir.expr(Expr::Unit, at);
-        let m = let_match(cx, a, parts[0], then, other);
+        let m = let_match(cx, a, t, then, other);
         return cx.hir.get(m)
     };
-    let c = expr(cx, a, parts[0]);
+    let c = expr(cx, a, t);
     let (stmts, c) = hoisted(cx, c);
     let e = Expr::If(c, then, other);
     if stmts.len == 0 { return e };
@@ -709,8 +858,8 @@ fn let_match(cx: &mut Cx, a: &At, i: Id, then: ExprId, otherwise: ExprId) -> Exp
     let on = operand(cx, a, i, 1);
     let borrow = lent(a, i);
     let p = pattern(cx, a, a.part(i, Kind::Pattern));
-    let m = either(cx, p, then, otherwise);
-    cx.hir.expr(Expr::Match(Match { borrow, on, arms: m, form: Form::IfLet }), a.tree.lo(i))
+    let m = either(cx, p, then, otherwise, cx.hir.place(otherwise));
+    cx.hir.expr(Expr::Match(Match { borrow, on, arms: m, form: Form::IfLet }), a.place(i))
 }
 
 // `e is p`: `match e { p => true, _ => false }`, a written borrow being the match's.
@@ -722,15 +871,18 @@ fn test(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
         borrow = Some(m);
         on = of
     };
-    let at = a.tree.lo(i);
+    let at = a.place(i);
     let (yes, no) = (cx.hir.expr(Expr::Bool(true), at), cx.hir.expr(Expr::Bool(false), at));
-    let arms = either(cx, p, yes, no);
+    let arms = either(cx, p, yes, no, at);
     Expr::Match(Match { borrow, on, arms, form: Form::Is })
 }
 
-// `p => then, _ => otherwise`.
-fn either(cx: &mut Cx, p: PatId, then: ExprId, otherwise: ExprId) -> Span<Arm> with Alloc, Panic {
-    let wild = cx.hir.pat(Pat::Wild);
+// `p => then, _ => otherwise`, its `_` at `at`.
+fn either(cx: &mut Cx, p: PatId, then: ExprId, otherwise: ExprId, at: Place) -> Span<Arm> with
+    Alloc,
+    Panic,
+{
+    let wild = cx.hir.pat(Pat::Wild, at);
     put(
         &mut cx.hir.arms,
         &[

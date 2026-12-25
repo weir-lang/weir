@@ -4,10 +4,14 @@ use std::buf::{Buf};
 use std::string::{String};
 use ast::{BoundAttr, BoundOptIn, Destr, Edges, GroundSpec, Kind as Control, Mutability};
 use elab::build_expr::{expr};
+use diag::{Diagnostic};
 use elab::cx::{Cx};
-use elab::hir::{Atom, Bound, Expr, ExprId, FnType, Limiting, Listed, Origin, Path};
+use elab::fault::{Rule};
+use elab::hir::{Atom, Bound, Expr, ExprId, Extent, FnType, Limiting, Listed, Origin, Path};
 use elab::hir::{RowAtom, Sort, TBound, TParam, Term, Type, TypeId, Where};
 use elab::name::{CAPTURES, Name, USIZE};
+use elab::sig_ty::{Site};
+use place::{Place};
 use refuse::{Refuse};
 use surface::lex::{int_of};
 use surface::token::{Sym, Tok};
@@ -15,13 +19,37 @@ use surface::tree::{Id, Kind, Tree};
 use surface::word::{Word};
 use table::{Span, put, rows};
 
-// A tree and the text it was read from.
+// A tree and the text it was read from, file `file` of the program.
 pub struct At: copy {
     pub tree: &Tree,
     pub src: &[u8],
+    pub file: u32,
 }
 
 impl At {
+    pub fn place(&self, i: Id) -> Place with Panic {
+        Place { file: self.file, lo: self.tree.lo(i), hi: self.tree.hi(i) }
+    }
+
+    pub fn extent(&self, i: Id) -> Extent with Panic {
+        Extent { lo: self.tree.lo(i), hi: self.tree.hi(i) }
+    }
+
+    // Where the `n`th identifier among the tokens of `i` is, else `i` itself.
+    pub fn nth_at(&self, i: Id, n: usize) -> Place with Panic {
+        let k = 0usize;
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Ident(_)) = self.tree.tok(t) {
+                if k == n { return self.place(t) };
+                k += 1
+            }
+        };
+        self.place(i)
+    }
+
+    pub fn first_at(&self, i: Id) -> Place with Panic {
+        self.nth_at(i, 0)
+    }
     // The identifier at token `t`; `r#name` is `name`.
     pub fn name(&self, cx: &mut Cx, t: Id) -> Name with Alloc, Panic {
         let text = self.tree.text(self.src, t);
@@ -66,6 +94,17 @@ impl At {
         false
     }
 
+    // What stands between the `;` among the tokens of `i` and its end, else `i`.
+    fn after_semi(&self, i: Id) -> Place with Panic {
+        let whole = self.place(i);
+        let past = false;
+        for c in self.tree.parts(i) {
+            if past { return Place { lo: self.tree.lo(c), ..whole } };
+            if let Some(Tok::Sym(Sym::Semi | Sym::Comma)) = self.tree.tok(c) { past = true }
+        };
+        whole
+    }
+
     // The value of the integer among the tokens of `i`.
     pub fn int(&self, i: Id) -> Option<u64> with Panic {
         for t in self.tree.tokens(i) {
@@ -97,7 +136,8 @@ impl At {
     // The label of a loop, a `break` or a `continue`, without its `'`.
     pub fn label(&self, cx: &mut Cx, i: Id) -> Option<Name> with Alloc, Panic {
         for t in self.tree.tokens(i) {
-            if let Some(Tok::Label) = self.tree.tok(t) {
+            // A label's `'` and a hole's `?` are no part of its name.
+            if let Some(Tok::Label | Tok::Hole) = self.tree.tok(t) {
                 let text = self.tree.text(self.src, t);
                 return Some(cx.names.of(&text[1..]))
             }
@@ -114,7 +154,7 @@ impl At {
 // The path at node `i`, a `QualName` or a path expression.
 pub fn path(cx: &mut Cx, a: &At, i: Id) -> Path with Alloc, Panic {
     let segs = a.idents(cx, i);
-    cx.hir.path(&segs)
+    cx.hir.path(&segs, a.first_at(i).lo)
 }
 
 // The paths among the children of `i`.
@@ -173,12 +213,24 @@ pub fn ty(cx: &mut Cx, a: &At, i: Id) -> TypeId with Alloc, Panic, Refuse {
             }
         },
         Some(Tok::Sym(Sym::Bang)) => Type::Never,
-        Some(Tok::Kw(Word::Dyn)) => cx.later("a `dyn` type outside a `Box`"),
+        // Told, it is taken for the box that would hold it.
+        Some(Tok::Kw(Word::Dyn)) => {
+            let mutability = if a.has(i, Word::FnMutTrait) {
+                Mutability::Mut
+            } else {
+                Mutability::Shared
+            };
+            let f = if mutability == Mutability::Mut { "FnMut" } else { "Fn" };
+            let text = f"`dyn {f}(…)` is unsized: write `Box<dyn {f}(…)>`";
+            cx.hir.refused.push(Diagnostic::error(Rule::Type.name(), a.place(i), text));
+            let sig = fn_type(cx, a, i);
+            Type::Dyn { mutability, sig, holds: a.symbol(i, Sym::Plus), region: None }
+        },
         Some(Tok::Kw(_)) => Type::Fn(fn_type(cx, a, i)),
         Some(Tok::Ident(w)) => named(cx, a, i, w),
         _ => Panic.panic("a type starts with a name, a keyword or a symbol"),
     };
-    cx.hir.ty(of)
+    cx.hir.ty(of, a.place(i))
 }
 
 pub fn mutability(a: &At, i: Id) -> Mutability with Panic {
@@ -202,7 +254,7 @@ fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Alloc, Panic, Refuse 
     };
     let args = targs(cx, a, i) ?? Span::none();
     let at = region(cx, a, i);
-    Type::Path(cx.hir.path(&segs), args, at)
+    Type::Path(cx.hir.path(&segs, a.first_at(i).lo), args, at)
 }
 
 // `Simd<T, N>` or `Mask<T, N>`, whose `<…>` is a child of `i`.
@@ -229,12 +281,12 @@ fn boxed_closure(cx: &mut Cx, a: &At, i: Id) -> Option<Type> with Alloc, Panic, 
 // The length after the `;` of an array's type `i`, or the lane count of a vector's `<…>`: a
 // literal, a `const`'s name, or the `usize` `const` another expression becomes.
 fn length(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
-    let at = a.tree.lo(i);
+    let at = a.after_semi(i);
     if let Some(n) = a.int(i) { return cx.hir.expr(Expr::Int(n, None), at) };
     let segs = a.idents(cx, i);
     if segs.len() == 1 { return cx.hir.expr(Expr::Name(cx.hir.block_const(segs[0])), at) };
     if 1 < segs.len() {
-        let p = cx.hir.path(&segs);
+        let p = cx.hir.path(&segs, at.lo);
         return cx.hir.expr(Expr::Path(p), at)
     };
     for c in a.tree.nodes(i) {
@@ -247,11 +299,12 @@ fn length(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
 
 // The `const` that length `e` becomes, named.
 pub fn lift_len(cx: &mut Cx, e: ExprId) -> ExprId with Alloc, Panic {
-    let segs = cx.hir.path(&[USIZE]);
-    let of = cx.hir.ty(Type::Path(segs, Span::none(), None));
+    let at = cx.hir.place(e);
+    let segs = cx.hir.path(&[USIZE], at.lo);
+    let of = cx.hir.ty(Type::Path(segs, Span::none(), None), at);
     let name = numbered(cx, "len");
     let n = cx.hir.lift(name, Some(of), e);
-    cx.hir.expr(Expr::Name(n), cx.hir.at(e))
+    cx.hir.expr(Expr::Name(n), at)
 }
 
 // `prefix__k`, `k` how many `const`s expressions of the file have become so far.
@@ -302,7 +355,7 @@ fn origins(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Origin>> with Alloc, Panic
             },
             _ => Some((ends[0], ends[1])),
         };
-        out.push(Origin { path, range })
+        out.push(Origin { at: a.tree.lo(o), path, range })
     };
     Some(put(&mut cx.hir.origins, &out))
 }
@@ -310,7 +363,7 @@ fn origins(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Origin>> with Alloc, Panic
 // An end of an origin's range: a place, an integer, or a place and an integer.
 fn bound_term(cx: &mut Cx, a: &At, i: Id) -> Term with Alloc, Panic {
     let segs = a.idents(cx, i);
-    let to = Term::zero();
+    let to = Term::zero(a.tree.lo(i));
     to.place = put(&mut cx.hir.names, &segs);
     let negative = a.tree.child(i, Kind::FactSign).is_some() || a.symbol(i, Sym::Minus);
     add(&mut to, negative, a.int(i) ?? 0);
@@ -344,7 +397,8 @@ pub fn tparams(cx: &mut Cx, a: &At, i: Id) -> Span<TParam> with Alloc, Panic, Re
             Sort::Type
         };
         let bounds = tbounds(cx, a, c);
-        out.push(TParam { name, sort, bounds, default: opt_ty(cx, a, c) })
+        let (at, whole) = (a.first_at(c).lo, a.extent(c));
+        out.push(TParam { at, whole, name, sort, bounds, default: opt_ty(cx, a, c) })
     };
     put(&mut cx.hir.tparams, &out)
 }
@@ -431,7 +485,8 @@ pub fn wheres(cx: &mut Cx, a: &At, i: Id) -> Span<Where> with Alloc, Panic, Refu
     for c in a.tree.nodes(l) {
         let ns = a.idents(cx, c);
         let name = if ns.len() == 1 { None } else { Some(ns[1]) };
-        out.push(Where { owner: ns[0], name, bounds: tbounds(cx, a, c) })
+        let (at, end) = (a.tree.lo(c), a.tree.hi(c));
+        out.push(Where { at, end, owner: ns[0], name, bounds: tbounds(cx, a, c) })
     };
     put(&mut cx.hir.wheres, &out)
 }
@@ -451,7 +506,9 @@ pub fn row(cx: &mut Cx, a: &At, i: Id) -> Span<Atom> with Alloc, Panic, Refuse {
         } else {
             Bound::none()
         };
-        out.push(Atom { name, effect, args, region: at, bound, reserve: a.has(c, Word::Reserve) })
+        let reserve = a.has(c, Word::Reserve);
+        let (lo, end) = (a.tree.lo(c), a.tree.hi(c));
+        out.push(Atom { at: lo, end, name, effect, args, region: at, bound, reserve })
     };
     put(&mut cx.hir.atoms, &out)
 }
@@ -461,7 +518,7 @@ pub fn bound(cx: &mut Cx, a: &At, i: Id) -> Bound with Alloc, Panic {
     let kinds: Buf<(Name, Control)> = Buf::new();
     let attrs: Buf<BoundAttr> = Buf::new();
     let opt_in: Buf<BoundOptIn> = Buf::new();
-    let to = Bound::none();
+    let to = Bound { whole: a.extent(i), ..Bound::none() };
     for c in a.tree.parts(i) {
         match a.tree.kind(c) {
             Some(Kind::BoundOpKind) => {
@@ -509,14 +566,16 @@ fn bound_row(cx: &mut Cx, a: &At, i: Id) -> Span<RowAtom> with Alloc, Panic {
     for c in a.tree.parts(i) {
         if let Some(Tok::Ident(_)) = a.tree.tok(c) {
             let n = a.name(cx, c);
-            out.push(RowAtom::Name(cx.hir.path(&[n])));
+            out.push(RowAtom::Name(cx.hir.path(&[n], a.tree.lo(c))));
             continue
         };
         if !a.tree.is(c, Kind::BoundParts) { continue };
         let names = a.part(c, Kind::BoundNames);
         let except = if a.has(names, Word::Except) {
             let ps: Buf<Path> = Buf::new();
-            for n in &a.idents(cx, names) { ps.push(cx.hir.path(&[*n])) };
+            for &n in &a.idents(cx, names), k in 0.. {
+                ps.push(cx.hir.path(&[n], a.nth_at(names, k).lo))
+            };
             Some(put(&mut cx.hir.paths, &ps))
         } else {
             None
@@ -544,6 +603,17 @@ fn ground(a: &At, i: Id) -> Option<GroundSpec> with Panic {
         }
     };
     Some(GroundSpec { except: a.has(g, Word::Except), atoms })
+}
+
+// Notes the limit among the children of `i`, when one is written: `i` is of a kind that takes none.
+pub fn no_limit(cx: &mut Cx, a: &At, i: Id, of: Site) with Alloc, Panic {
+    let Some(l) = a.tree.child(i, Kind::BoundExpr) else { return };
+    let text = String::from_utf8_lossy(a.tree.text(a.src, l).trim());
+    for t in a.tree.tokens(i) {
+        if !(a.tree.tok(t) is Some(Tok::Kw(Word::Within))) { continue };
+        let d = Diagnostic::error(Rule::Name.name(), a.place(t), &of.limited(&text));
+        cx.hir.refused.push(d)
+    }
 }
 
 // The limit among the children of `i`, when one is written.

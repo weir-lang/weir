@@ -4,6 +4,8 @@
 // An expected type only guides: a literal takes its width from it, a `None` its argument. What
 // it unifies with is unified where the form is lowered, so a callback's result, a branch's or a
 // block's needs nothing done by the form around it.
+use std::buf::{Buf};
+use ast::{Mutability};
 use elab::builtins;
 use elab::call;
 use elab::closure;
@@ -20,20 +22,27 @@ use elab::loops;
 use elab::make;
 use elab::matching;
 use elab::name::{Name};
+use elab::naming;
 use elab::op;
 use elab::place;
 use elab::place::{Use};
 use elab::reflect;
 use elab::sig_ty::{in_body};
 use elab::types::{BOOL, BYTES, CHAR, NEVER, STR, Ty, TyId, UNIT};
+use elab::uses;
 use elab::view;
 use refuse::{Refuse};
-use table::{Span, rows};
+use table::{Span, put, rows};
 use token::{IntTy};
 
 pub fn expr(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
     cx.deeper(1);
+    let place = cx.hir.place(e);
+    let around = replace(&mut cx.hir.site, place);
+    let site = replace(&mut cx.core.site, Some(e));
     let n = form(cx, e, want);
+    cx.hir.site = around;
+    cx.core.site = site;
     cx.shallower(1);
     n
 }
@@ -44,7 +53,17 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         Expr::Bool(b) => cx.mk(Node::Bool(b), BOOL),
         Expr::Char(c) => cx.mk(Node::Char(c), CHAR),
         Expr::Str(s) => cx.mk(Node::Str(s), STR),
-        Expr::ByteStr(s) => cx.mk(Node::ByteStr(s), BYTES),
+        Expr::ByteStr(s) => {
+            // Where an array's borrow is expected, that of the array of its bytes.
+            if let Some(Ty::Borrow(Mutability::Shared, t, _)) = wanted_form(cx, want) {
+                if is_byte_array(cx, t) {
+                    let array = byte_array(cx, s);
+                    let lent = cx.hir.made(Expr::Borrow(Mutability::Shared, array));
+                    return expr(cx, lent, want)
+                }
+            };
+            cx.mk(Node::ByteStr(s), BYTES)
+        },
         Expr::Int(n, suffix) => int(cx, n, suffix, false, want),
         Expr::Byte(b) => int(cx, u64::from(b), None, true, want),
         Expr::Float(digits, suffix) => {
@@ -57,7 +76,7 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
             cx.expect(want, n)
         },
         Expr::Interp(ps) => interp::text(cx, ps, want),
-        Expr::Name(n) => place::name(cx, n, cx.hir.at(e), want),
+        Expr::Name(n) => closure::passed(cx, n, want) ?? place::name(cx, n, want),
         Expr::Path(p) => place::path(cx, p, want),
         Expr::Const(c) => place::constant(cx, elab::types::ConstId(c), want),
         Expr::Lowered(n) => NodeId(n),
@@ -70,7 +89,15 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         Expr::Struct(s) => make::fields(cx, s, want),
         Expr::New(n) => make::new(cx, n, want),
         Expr::Field(_, _) => place::place(cx, e, Use::Read, want),
-        Expr::Unary(hir::UnOp::Deref, _) => place::place(cx, e, Use::Read, want),
+        Expr::Unary(hir::UnOp::Deref, x) => {
+            if let (Expr::ByteStr(s), Some(w)) = (cx.hir.get(x), want) {
+                if is_byte_array(cx, w) {
+                    let array = byte_array(cx, s);
+                    return expr(cx, array, want)
+                }
+            };
+            place::place(cx, e, Use::Read, want)
+        },
         Expr::Unary(o, x) => op::unary(cx, o, x, want),
         Expr::Borrow(m, x) => place::borrow(cx, m, x, want),
         Expr::Binary(o, a, b) => op::binary(cx, o, a, b, want),
@@ -78,6 +105,7 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         Expr::Try(x) => fail::try_(cx, x, want),
         Expr::Coalesce(a, b) => fail::coalesce(cx, a, b, want),
         Expr::Index(x, i) => view::read(cx, x, i, want),
+        Expr::AsIndex(i) => view::as_index(cx, i),
         Expr::Range { lo, hi, inclusive } => make::range(cx, lo, hi, inclusive, want),
         Expr::Repeat(x, n) => view::repeat(cx, x, n, want),
         Expr::Array(es) => view::array(cx, es, want),
@@ -125,12 +153,33 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         Expr::Par { cap, var, n, body } => install::par(cx, cap, var, n, body),
         Expr::Return(v) => control::return_(cx, v),
         Expr::Break(l, v) => control::break_(cx, l, v),
-        Expr::Continue(l) => cx.mk(Node::Continue(l), NEVER),
+        Expr::Continue(l) => control::continue_(cx, l),
         Expr::Uninit => {
             let t = cx.wanted(want);
             cx.mk(Node::Uninit, t)
         },
+        Expr::Hole(x) => {
+            let t = cx.wanted(want);
+            let n = cx.mk(Node::Hole(x), t);
+            cx.here.holes.push(n);
+            n
+        },
     }
+}
+
+// Whether `t` is an array of bytes, as far as is known here.
+fn is_byte_array(cx: &Cx, t: TyId) -> Bool with Panic {
+    let Ty::Array(_, u) = cx.form_of(t) else { return false };
+    cx.form_of(u) is Ty::Fixed(IntTy::U8)
+}
+
+// The array literal of the bytes of `s`.
+fn byte_array(cx: &mut Cx, s: Name) -> ExprId with Alloc, Panic {
+    let bytes: Buf<u8> = Buf::from_slice(cx.names.text(s));
+    let all: Buf<ExprId> = Buf::new();
+    for &b in &bytes { all.push(cx.hir.made(Expr::Byte(b))) };
+    let all = put(&mut cx.hir.expr_lists, &all);
+    cx.hir.made(Expr::Array(all))
 }
 
 // The form of the type expected, if one is.
@@ -159,6 +208,16 @@ pub fn scoped(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, 
     let from = cx.here.stmts.len();
     let s = cx.begin();
     let n = expr(cx, e, want);
+    cx.end(s);
+    after(cx, from, n)
+}
+
+// `scoped` of an arm's body, or of what follows `??`, whose value is viewed where a view is wanted.
+pub fn arm(cx: &mut Cx, e: ExprId, want: TyId) -> NodeId with Alloc, Panic, Refuse {
+    let from = cx.here.stmts.len();
+    let s = cx.begin();
+    let n = expr(cx, e, Some(want));
+    let n = call::arrives(cx, want, n);
     cx.end(s);
     after(cx, from, n)
 }
@@ -201,6 +260,16 @@ pub fn block_here(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) ->
     BlockId,
     TyId,
 ) with Alloc, Panic, Refuse {
+    let out = statements(cx, b, want, body);
+    cx.core.place_block(out.0, hir::Extent { lo: b.open, hi: b.end });
+    out
+}
+
+fn statements(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) -> (BlockId, TyId) with
+    Alloc,
+    Panic,
+    Refuse,
+{
     let from = cx.here.stmts.len();
     let leaves = false;
     for i in 0..b.stmts.count() {
@@ -217,6 +286,7 @@ pub fn block_here(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) ->
                 let rest = hir::Block {
                     stmts: Span { at, len: b.stmts.at + b.stmts.len - at },
                     tail: b.tail,
+                    end: b.end,
                 };
                 let n = matching::let_(cx, matching::Let { pattern: p, ty, init, els, rest }, want);
                 let ty = cx.ty(n);
@@ -241,7 +311,9 @@ pub fn block_here(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) ->
     };
     let s = cx.begin();
     let n = expr(cx, t, want);
-    if body { if let Some(w) = want { n = call::weaken(cx, w, Span::none(), n) } };
+    if let Some(w) = want {
+        n = if body { call::weaken(cx, w, Span::none(), n) } else { call::arrives(cx, w, n) }
+    };
     cx.end(s);
     cx.expect(want, n);
     let ty = cx.ty(n);
@@ -254,6 +326,7 @@ pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with
     Panic,
     Refuse,
 {
+    let told = cx.faults.len();
     let (n, how, of) = if let Some(t) = ty {
         let w = written(cx, t);
         (wanted(cx, w, init), Written::Yes(w), w)
@@ -264,7 +337,20 @@ pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with
         let literal = cx.infer.lit(&cx.types, cx.ty(n)).is_some();
         (n, if literal { Written::Literal } else { Written::No }, cx.ty(n))
     };
+    let at = cx.hir.let_of(init);
+    if let Some(l) = at { naming::binder(cx, name, l.name) };
     let core = cx.bind(name, of);
+    if let Expr::Closure(c) = cx.hir.get(init) {
+        if c.moves.len == 0 && cx.faults.len() == told {
+            let c = cx.named_closure(init);
+            cx.here.locals.last_mut().expect("the local bound").closure = Some(c)
+        }
+    };
+    if let Some(l) = at { uses::binder(cx, l.name) };
+    // Where the `let` is goes by its value's row (`Hir::let_of`), not by one lowering made for it.
+    if cx.node_place(n) == cx.hir.place(init) { cx.core.stands_for(n, init) };
+    // A `match` stands at its first pattern.
+    if at.is_some() && cx.core.site_of(n) != Some(init) { cx.core.place_let(n, init) };
     cx.here.stmts.push(Stmt::Let(core, how, n))
 }
 

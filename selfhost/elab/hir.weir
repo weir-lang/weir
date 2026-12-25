@@ -6,14 +6,26 @@
 // Lowering appends to these tables too: a form that is defined as another (`for x in &v`, a
 // compound assignment, an index) is written as that other form's rows and lowered, so each rule
 // is applied once. A row is never changed once made, and an undone trial cuts the tables back.
+//
+// Where a row is: an expression, a pattern and a type each have their `Place`, a form folded into
+// others giving each row it makes the text that row stands for, and a row that lowering writes the
+// place of the expression it is written for. An item's row, and a part's, has the byte its name
+// starts at (`at`), and a path the byte of its first segment. A name inside an expression has no
+// place of its own: it is the first token that spells it past what stands before it
+// (`elab::fault`).
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id, Table};
+use std::map::{HashMap};
 use ast::{Abi, Destr, Edges, Evaluable, FactOp, GroundSpec, InlineHint, Kind, Mutability};
 use ast::{BoundAttr, BoundOptIn, Policy, Recv as Receiving, Foreign};
 use builtin::{Op as Builtin};
+use diag::{Diagnostic};
 use elab::name::{Name};
-use table::{Span, put, rows};
+use elab::numbers::{DeriveRenumber, Renumber};
+use place::{Place, Sources};
+use table::{Span, past, put, rows};
 use token::{FloatTy, IntTy};
 
 // A source file, in the order loaded: the entry first.
@@ -39,6 +51,7 @@ impl Eq for FnRow = DeriveEq;
 // `a::b::X`.
 pub struct Path: forget copy {
     pub segs: Span<Name>,
+    pub at: u32,
 }
 
 // A type as written.
@@ -74,12 +87,14 @@ pub struct FnType: forget copy {
 }
 
 pub struct Origin: forget copy {
+    pub at: u32,
     pub path: Span<Name>,
     pub range: Option<(Term, Term)>,
 }
 
 // `place ± const ± … ± offset` of a fact or an origin's bound.
 pub struct Term: forget copy {
+    pub at: u32,
     // The root and its fields; `.len()` last is the field `len`.
     pub place: Span<Name>,
     pub negative: Bool,
@@ -88,8 +103,8 @@ pub struct Term: forget copy {
 }
 
 impl Term {
-    pub fn zero() -> Term {
-        Term { place: Span::none(), negative: false, offset: 0, consts: Span::none() }
+    pub fn zero(at: u32) -> Term {
+        Term { at, place: Span::none(), negative: false, offset: 0, consts: Span::none() }
     }
 }
 
@@ -105,10 +120,29 @@ pub struct Fact: forget copy {
     pub rhs: Term,
     // `V(p) =>`.
     pub guard: Option<PatId>,
+    pub whole: Extent,
 }
+
+// Bytes `lo..hi` of the file a row was read from: all of what the row is of, where its `at` is where
+// its name starts.
+pub struct Extent: forget copy {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Extent {
+    pub fn of(self, file: FileId) -> Place {
+        Place { file: file.0, lo: self.lo, hi: self.hi }
+    }
+}
+
+// That of a row lowering writes.
+pub const NO_TEXT: Extent = Extent { lo: 0, hi: 0 };
 
 // A row's atom, `[reserve] [name:] E<args> [in r] bound`.
 pub struct Atom: forget copy {
+    pub at: u32,
+    pub end: u32,
     pub name: Option<Name>,
     pub effect: Path,
     pub args: Span<TypeId>,
@@ -123,6 +157,7 @@ pub struct Bound: forget copy {
     pub opt_in: Span<BoundOptIn>,
     pub row: Option<Span<RowAtom>>,
     pub inside: Span<Option<Name>>,
+    pub whole: Extent,
 }
 
 impl Bound {
@@ -133,8 +168,24 @@ impl Bound {
             opt_in: Span::none(),
             row: None,
             inside: Span::none(),
+            whole: NO_TEXT,
         }
     }
+}
+
+// Where an atom is added to the row of a declaration, and what the atom follows there.
+pub struct RowEnd: forget copy {
+    pub at: u32,
+    pub after: After,
+}
+
+pub enum After: forget copy {
+    // The row's last atom.
+    Atom,
+    // What a row that is not written follows.
+    Head,
+    // The space before the body.
+    Space,
 }
 
 pub enum RowAtom: forget copy {
@@ -162,6 +213,8 @@ pub enum Sort: forget copy {
 }
 
 pub struct TParam: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub sort: Sort,
     pub bounds: Span<TBound>,
@@ -183,6 +236,8 @@ pub enum TBound: forget copy {
 }
 
 pub struct Where: forget copy {
+    pub at: u32,
+    pub end: u32,
     pub owner: Name,
     pub name: Option<Name>,
     pub bounds: Span<TBound>,
@@ -194,6 +249,8 @@ pub enum Recv: forget copy {
 }
 
 pub struct Param: forget copy {
+    pub at: u32,
+    pub whole: Extent = NO_TEXT,
     pub name: Name,
     pub ty: Option<TypeId>,
     pub out: Bool,
@@ -210,6 +267,10 @@ pub struct Param: forget copy {
 pub struct Block: forget copy {
     pub stmts: Span<Stmt>,
     pub tail: Option<ExprId>,
+    // Where the file it was read from has its `{`, and the byte after its `}`; 0 for one that
+    // lowering writes.
+    pub open: u32 = 0,
+    pub end: u32 = 0,
 }
 
 pub enum Stmt: forget copy {
@@ -217,8 +278,8 @@ pub enum Stmt: forget copy {
     // What lowering writes, never `build`: a `let` of no written type whose value is wanted at a
     // type inference found, by its row.
     LetAt(Name, u32, ExprId),
-    // `let p = e;`, with `else { … }` its block.
-    LetPat(PatId, Option<TypeId>, ExprId, Option<Block>),
+    // `let p = e;`, with `else { … }` its block, a `Block`.
+    LetPat(PatId, Option<TypeId>, ExprId, Option<ExprId>),
     Expr(ExprId),
 }
 
@@ -264,6 +325,7 @@ pub enum Index: forget copy {
 }
 
 pub struct Init: forget copy {
+    pub at: u32,
     pub name: Name,
     pub value: ExprId,
 }
@@ -309,6 +371,7 @@ pub enum Guard: forget copy {
 }
 
 pub struct Moved: forget copy {
+    pub at: u32,
     pub name: Name,
     pub guard: Option<Guard>,
 }
@@ -342,10 +405,10 @@ pub enum Source: forget copy {
     Range { lo: ExprId, hi: ExprId, inclusive: Bool },
 }
 
-// A piece of an `f"…"`: its text, or a hole and its format specification.
+// A piece of an `f"…"`: its text, or a hole and its format specification, with where that ends.
 pub enum Piece: forget copy {
     Text(Name),
-    Hole(ExprId, Option<Name>),
+    Hole(ExprId, Option<(Name, u32)>),
 }
 
 pub struct Call: forget copy {
@@ -371,6 +434,7 @@ pub struct StructLit: forget copy {
 
 pub struct NewExpr: forget copy {
     pub cap: Option<Cap>,
+    pub cap_at: Extent,
     pub path: Path,
     pub targs: Option<Span<TypeId>>,
     pub init: New,
@@ -426,6 +490,8 @@ pub enum Expr: forget copy {
     Try(ExprId),
     Coalesce(ExprId, ExprId),
     Index(ExprId, Index),
+    // What stands between an index's brackets, as a `usize`: a narrower unsigned integer widens.
+    AsIndex(ExprId),
     Range { lo: ExprId, hi: ExprId, inclusive: Bool },
     // `[x; n]`, `[a, b]`.
     Repeat(ExprId, ExprId),
@@ -469,6 +535,8 @@ pub enum Expr: forget copy {
     Break(Option<Name>, Option<ExprId>),
     Continue(Option<Name>),
     Uninit,
+    // `?name`, which stands for an expression not written yet.
+    Hole(Name),
     // What lowering writes, never `build`: a `const` by its row, a function of the program or a
     // built-in that no name in scope shadows, and an operand already lowered (elab::core).
     Const(u32),
@@ -507,24 +575,41 @@ pub enum Pat: forget copy {
     Reflect(Name, Option<Name>),
 }
 
+// The block a function or a clause runs: its rows, or where its text is, which `build::text` reads.
+pub enum Text: forget copy {
+    Read(Block),
+    Unread(Place),
+}
+
 pub struct Fn: forget copy {
+    pub at: u32,
+    // An item, or a trait's method without a body; of a method with one, the body.
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     pub test: Bool,
     pub evaluable: Evaluable,
+    // `unsafe fn`.
+    pub promised: Bool,
+    // The bytes of an `export "C" fn`'s symbol.
+    pub export: Option<Name>,
     pub inline: Option<InlineHint>,
     pub tparams: Span<TParam>,
     pub recv: Option<Recv>,
+    pub recv_at: Extent = NO_TEXT,
     pub params: Span<Param>,
     pub ret: Option<TypeId>,
     pub limit: Option<Span<Limiting>>,
+    pub limit_at: Option<Extent> = None,
     pub row: Span<Atom>,
+    // `None`: where a row goes is not known.
+    pub row_end: Option<RowEnd>,
     pub terminates: Bool,
     pub requires: Span<Fact>,
     pub ensures: Span<Fact>,
     pub wheres: Span<Where>,
     // `None`: a trait's required method, or a `#[builtin]` declaration.
-    pub body: Option<Block>,
+    pub body: Option<Text>,
 }
 
 // A struct's or enum's attributes.
@@ -534,9 +619,12 @@ pub struct Attrs: forget copy {
     pub affine: Bool,
     pub copy: Bool,
     pub align: Option<u64>,
+    pub align_at: Extent = NO_TEXT,
 }
 
 pub struct Struct: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     pub tparams: Span<TParam>,
@@ -555,6 +643,8 @@ pub struct Glue: forget copy {
 
 // Its fields are all `positional` or all `named`.
 pub struct Variant: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub positional: Span<TypeId>,
     pub named: Span<Param>,
@@ -563,6 +653,8 @@ pub struct Variant: forget copy {
 }
 
 pub struct Enum: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     pub tparams: Span<TParam>,
@@ -571,6 +663,8 @@ pub struct Enum: forget copy {
 }
 
 pub struct Op: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub kind: Option<Kind>,
     pub name: Name,
     pub params: Span<Param>,
@@ -579,15 +673,20 @@ pub struct Op: forget copy {
 }
 
 pub struct Effect: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     pub tparams: Span<TParam>,
     pub parents: Span<Path>,
-    pub default: Option<Bound>,
+    // With where it is written, from its `default` on.
+    pub default: Option<(Place, Bound)>,
     pub ops: Span<Op>,
 }
 
 pub struct Trait: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     pub tparams: Span<TParam>,
@@ -598,6 +697,9 @@ pub struct Trait: forget copy {
 }
 
 pub struct Impl: forget copy {
+    // From its `impl`.
+    pub at: u32,
+    pub end: u32,
     // `impl H<…> …`.
     pub name: Option<Name>,
     pub tparams: Span<TParam>,
@@ -611,6 +713,8 @@ pub struct Impl: forget copy {
 }
 
 pub struct Clause: forget copy {
+    pub at: u32,
+    pub whole: Extent = NO_TEXT,
     pub kind: Option<Kind>,
     pub inline: Option<InlineHint>,
     // `_`: an effect-generic handler's.
@@ -619,10 +723,12 @@ pub struct Clause: forget copy {
     pub params: Span<Param>,
     pub ret: Option<TypeId>,
     pub cont: Option<Name>,
-    pub body: Block,
+    pub body: Text,
 }
 
 pub struct Handler: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     pub tparams: Span<TParam>,
@@ -638,6 +744,7 @@ pub struct Handler: forget copy {
     pub serves: Option<Name>,
     pub answer: Option<TypeId>,
     pub row: Span<Atom>,
+    pub row_end: Option<RowEnd>,
     pub clauses: Span<Clause>,
     pub finally: Option<(Option<Name>, Block)>,
     // `..c`: the ops with no clause go to this capability of the row.
@@ -645,6 +752,8 @@ pub struct Handler: forget copy {
 }
 
 pub struct Const: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     // `None`: a lifted operand of a fact, typed by its initialiser.
@@ -654,16 +763,36 @@ pub struct Const: forget copy {
 }
 
 pub struct Limit: forget copy {
+    pub at: u32,
+    pub whole: Extent,
     pub name: Name,
     pub public: Bool,
     pub terms: Span<Limiting>,
+}
+
+// `row Name = atoms;`.
+pub struct NamedRow: forget copy {
+    pub at: u32,
+    pub whole: Extent,
+    pub name: Name,
+    pub public: Bool,
+    pub atoms: Span<Atom>,
+}
+
+// What an `extern` is linked to; a symbol is its bytes.
+pub enum Linked: forget copy {
+    Symbol(Name),
+    // The C function at its first parameter, of this name.
+    Through(Name),
+    // A `static`, which has no parameters, row or model: `ret` is what it holds.
+    Static { thread: Bool, sym: Option<Name>, external: Bool },
 }
 
 pub struct Extern: forget copy {
     pub abi: Abi,
     pub sig: Fn,
     pub row: Option<Span<Path>>,
-    pub link: Option<Name>,
+    pub link: Option<Linked>,
 }
 
 pub enum Item: forget copy {
@@ -676,6 +805,7 @@ pub enum Item: forget copy {
     Handler(u32),
     Const(u32),
     Limit(u32),
+    Row(u32),
     Extern(u32),
     // `#[builtin]`: a name of its module, which elaborates to nothing.
     Builtin(Name),
@@ -689,10 +819,19 @@ pub enum Imported: forget copy {
     // `use a::m [as n];`: the last segment, or its alias.
     Module(Name),
     // `use a::m::{x [as y], …};`.
-    Items(Span<(Name, Name)>),
+    Items(Span<Import>),
+}
+
+// `x [as y]`: the item's name, and the one it is bound to.
+pub struct Import: forget copy {
+    pub at: u32,
+    pub name: Name,
+    pub bound: Name,
 }
 
 pub struct Use: forget copy {
+    // The text of its line.
+    pub place: Place,
     // From the root of the package the module is in, whose name comes first (elab::load).
     pub path: Path,
     pub what: Imported,
@@ -703,13 +842,26 @@ pub struct File: forget copy {
     pub items: Span<Item>,
 }
 
+// Where a `let` is, its value `value`: its name, or itself where it binds a pattern; all of it, to
+// its `;`; and its type as written.
+pub struct LetAt: forget copy {
+    pub value: ExprId,
+    pub name: Place,
+    pub whole: Place,
+    pub ty: Option<TypeId>,
+}
+
 // Every loaded file's rows. A table is written through `put` or by a push of one row.
 pub struct Hir {
+    // The files' texts, for what is said of the program.
+    pub sources: Sources,
+    // What is wrong with the text whatever its names mean, for the declarations to tell.
+    pub refused: Buf<Diagnostic>,
     pub files: Buf<File>,
     pub names: Buf<Name>,
     pub paths: Buf<Path>,
     pub uses: Buf<Use>,
-    pub imports: Buf<(Name, Name)>,
+    pub imports: Buf<Import>,
     pub items: Buf<Item>,
     pub fns: Buf<Fn>,
     pub structs: Buf<Struct>,
@@ -723,6 +875,7 @@ pub struct Hir {
     pub clauses: Buf<Clause>,
     pub consts: Buf<Const>,
     pub limits: Buf<Limit>,
+    pub named_rows: Buf<NamedRow>,
     pub externs: Buf<Extern>,
     pub params: Buf<Param>,
     pub tparams: Buf<TParam>,
@@ -739,21 +892,30 @@ pub struct Hir {
     pub insides: Buf<Option<Name>>,
     pub origins: Buf<Origin>,
     pub types: Table<TypeId, Type>,
+    type_at: Table<TypeId, Place>,
     pub type_lists: Buf<TypeId>,
     pub assocs: Buf<(Name, TypeId)>,
-    pub exprs: Table<ExprId, Expr>,
-    // The first byte of each expression in its file, for a refusal.
-    pub at: Table<ExprId, u32>,
+    exprs: Table<ExprId, Expr>,
+    expr_at: Table<ExprId, Place>,
+    // What the expression being lowered is, for the rows written for it.
+    pub site: Place,
+    // Where each `let` of one is, in the order of their values.
+    lets: Buf<LetAt>,
+    // Where each closure ends, by its file and the byte it starts at.
+    pub closures: HashMap<(u32, u32), u32>,
     pub expr_lists: Buf<ExprId>,
     pub stmts: Buf<Stmt>,
     pub inits: Buf<Init>,
     pub caps: Buf<Cap>,
+    // Where each of `caps` is.
+    pub cap_at: Buf<Extent>,
     pub arms: Buf<Arm>,
     pub moves: Buf<Moved>,
     pub inputs: Buf<Input>,
     pub pieces: Buf<Piece>,
     pub binders: Buf<(PatId, Option<TypeId>)>,
     pub pats: Table<PatId, Pat>,
+    pat_at: Table<PatId, Place>,
     pub pat_lists: Buf<PatId>,
     pub fields: Buf<(Name, PatId)>,
     // The `const`s that expressions of the file being built became, which are its last items.
@@ -766,9 +928,72 @@ pub struct Hir {
     pub chained: u32,
 }
 
+impl Clone for Hir = DeriveClone;
+
+// How many rows there are of the tables that lowering a body adds to, and in all the others.
+pub struct Grown: forget copy {
+    pub exprs: usize,
+    lets: usize,
+    pub expr_lists: usize,
+    pub type_lists: usize,
+    pub pat_lists: usize,
+    pub stmts: usize,
+    pub binders: usize,
+    pub arms: usize,
+    pub pats: usize,
+    pub types: usize,
+    pub names: usize,
+    pub others: usize,
+}
+
+// The rows that lowering a body added (`Hir::splits`).
+pub struct Added {
+    exprs: Buf<Expr>,
+    expr_at: Buf<Place>,
+    lets: Buf<LetAt>,
+    expr_lists: Buf<ExprId>,
+    type_lists: Buf<TypeId>,
+    pat_lists: Buf<PatId>,
+    stmts: Buf<Stmt>,
+    binders: Buf<(PatId, Option<TypeId>)>,
+    arms: Buf<Arm>,
+    pats: Buf<Pat>,
+    pat_at: Buf<Place>,
+    types: Buf<Type>,
+    type_at: Buf<Place>,
+    names: Buf<Name>,
+}
+
+impl Renumber for Added = DeriveRenumber;
+
+impl Added {
+    // Counts its rows into where those noted after go.
+    pub fn counts(&self, to: &mut Grown) with Panic {
+        to.exprs += self.exprs.len();
+        to.lets += self.lets.len();
+        to.expr_lists += self.expr_lists.len();
+        to.type_lists += self.type_lists.len();
+        to.pat_lists += self.pat_lists.len();
+        to.stmts += self.stmts.len();
+        to.binders += self.binders.len();
+        to.arms += self.arms.len();
+        to.pats += self.pats.len();
+        to.types += self.types.len();
+        to.names += self.names.len()
+    }
+}
+
+// What `Hir::takes` took.
+pub struct Written {
+    sources: Sources,
+    exprs: Table<ExprId, Expr>,
+}
+
 impl Hir {
     pub fn new() -> Hir with Alloc {
         Hir {
+            sources: Sources::new(),
+            refused: Buf::new(),
             files: Buf::new(),
             names: Buf::new(),
             paths: Buf::new(),
@@ -787,6 +1012,7 @@ impl Hir {
             clauses: Buf::new(),
             consts: Buf::new(),
             limits: Buf::new(),
+            named_rows: Buf::new(),
             externs: Buf::new(),
             params: Buf::new(),
             tparams: Buf::new(),
@@ -803,20 +1029,26 @@ impl Hir {
             insides: Buf::new(),
             origins: Buf::new(),
             types: Table::new(),
+            type_at: Table::new(),
             type_lists: Buf::new(),
             assocs: Buf::new(),
             exprs: Table::new(),
-            at: Table::new(),
+            expr_at: Table::new(),
+            site: Place { file: 0, lo: 0, hi: 0 },
+            lets: Buf::new(),
+            closures: HashMap::new(),
             expr_lists: Buf::new(),
             stmts: Buf::new(),
             inits: Buf::new(),
             caps: Buf::new(),
+            cap_at: Buf::new(),
             arms: Buf::new(),
             moves: Buf::new(),
             inputs: Buf::new(),
             pieces: Buf::new(),
             binders: Buf::new(),
             pats: Table::new(),
+            pat_at: Table::new(),
             pat_lists: Buf::new(),
             fields: Buf::new(),
             lifted: Buf::new(),
@@ -826,31 +1058,248 @@ impl Hir {
         }
     }
 
-    // A row for `e`, written at byte `at`.
-    pub fn expr(&mut self, e: Expr, at: u32) -> ExprId with Alloc, Panic {
-        self.at.push(at);
-        self.exprs.push(e)
+    // A row for `e`, written at `at`.
+    pub fn expr(&mut self, e: Expr, at: Place) -> ExprId with Alloc, Panic {
+        self.exprs.push(e);
+        self.expr_at.push(at)
+    }
+
+    // A row for `e`, written for the expression being lowered.
+    pub fn made(&mut self, e: Expr) -> ExprId with Alloc, Panic {
+        self.expr(e, self.site)
+    }
+
+    // `&e` or `&mut e` that the program does not write: its place is that of `e`.
+    pub fn lent(&mut self, m: Mutability, e: ExprId) -> ExprId with Alloc, Panic {
+        self.expr(Expr::Borrow(m, e), self.place(e))
+    }
+
+    // Where the clause `p in e` of a `for` is written.
+    pub fn clause(&self, p: PatId, e: ExprId) -> Place with Panic {
+        Place { lo: self.pat_place(p).lo, ..self.place(e) }
+    }
+
+    // Whether `e` is a literal of a number, a character or a truth, a negated one too.
+    pub fn is_scalar(&self, e: ExprId) -> Bool with Panic {
+        match self.get(e) {
+            Expr::Bool(_) | Expr::Int(_, _) | Expr::Byte(_) | Expr::Char(_) => true,
+            Expr::Float(_, _) => true,
+            Expr::Unary(UnOp::Neg, x) => self.get(x) is Expr::Int(_, _) | Expr::Float(_, _),
+            _ => false,
+        }
     }
 
     pub fn get(&self, e: ExprId) -> Expr with Panic {
         *self.exprs.at(e)
     }
 
-    pub fn at(&self, e: ExprId) -> u32 with Panic {
-        *self.at.at(e)
+    pub fn grown(&self) -> Grown {
+        let others = 0usize;
+        for n in [
+            self.refused.len(),
+            self.paths.len(),
+            self.fns.len(),
+            self.handlers.len(),
+            self.clauses.len(),
+            self.consts.len(),
+            self.params.len(),
+            self.facts.len(),
+            self.addends.len(),
+            self.atoms.len(),
+            self.limitings.len(),
+            self.kinds.len(),
+            self.origins.len(),
+            self.assocs.len(),
+            self.inits.len(),
+            self.caps.len(),
+            self.moves.len(),
+            self.inputs.len(),
+            self.pieces.len(),
+            self.fields.len(),
+            self.lifted.len(),
+        ] { others +%= n };
+        Grown {
+            exprs: self.exprs.len(),
+            lets: self.lets.len(),
+            expr_lists: self.expr_lists.len(),
+            type_lists: self.type_lists.len(),
+            pat_lists: self.pat_lists.len(),
+            stmts: self.stmts.len(),
+            binders: self.binders.len(),
+            arms: self.arms.len(),
+            pats: self.pats.len(),
+            types: self.types.len(),
+            names: self.names.len(),
+            others,
+        }
     }
 
-    pub fn pat(&mut self, p: Pat) -> PatId with Alloc, Panic {
+    // Takes off the rows that lowering added since there were `m`.
+    pub fn splits(&mut self, m: Grown) -> Added with Alloc, Panic {
+        Added {
+            exprs: past(&mut self.exprs, m.exprs),
+            expr_at: past(&mut self.expr_at, m.exprs),
+            lets: self.lets.split_off_checked(m.lets),
+            expr_lists: self.expr_lists.split_off_checked(m.expr_lists),
+            type_lists: self.type_lists.split_off_checked(m.type_lists),
+            pat_lists: self.pat_lists.split_off_checked(m.pat_lists),
+            stmts: self.stmts.split_off_checked(m.stmts),
+            binders: self.binders.split_off_checked(m.binders),
+            arms: self.arms.split_off_checked(m.arms),
+            pats: past(&mut self.pats, m.pats),
+            pat_at: past(&mut self.pat_at, m.pats),
+            types: past(&mut self.types, m.types),
+            type_at: past(&mut self.type_at, m.types),
+            names: self.names.split_off_checked(m.names),
+        }
+    }
+
+    // Adds the rows of another's, renumbered.
+    pub fn append(&mut self, a: Added) with Alloc, Panic {
+        for &x in &a.exprs {
+            self.exprs.push(x);
+        };
+        for &x in &a.expr_at {
+            self.expr_at.push(x);
+        };
+        self.lets.append(&mut a.lets);
+        self.expr_lists.append(&mut a.expr_lists);
+        self.type_lists.append(&mut a.type_lists);
+        self.pat_lists.append(&mut a.pat_lists);
+        self.stmts.append(&mut a.stmts);
+        self.binders.append(&mut a.binders);
+        self.arms.append(&mut a.arms);
+        for &x in &a.pats {
+            self.pats.push(x);
+        };
+        for &x in &a.pat_at {
+            self.pat_at.push(x);
+        };
+        for &x in &a.types {
+            self.types.push(x);
+        };
+        for &x in &a.type_at {
+            self.type_at.push(x);
+        };
+        self.names.append(&mut a.names)
+    }
+
+    // How many expressions there are.
+    pub fn count(&self) -> u32 with Panic {
+        self.expr_at.next_id().0
+    }
+
+    // Takes the texts and the expressions, most of what there is, away: a copy of the rest is made
+    // for a thread that asks for them where they are (`elab::cx::Cx::twin`).
+    pub fn takes(&mut self) -> Written with Alloc {
+        Written {
+            sources: replace(&mut self.sources, Sources::new()),
+            exprs: replace(&mut self.exprs, Table::new()),
+        }
+    }
+
+    pub fn returns(&mut self, w: Written) with Free {
+        let Written { sources, exprs } = w;
+        self.sources = sources;
+        self.exprs = exprs
+    }
+
+    // Whether `e` is a local or a field path from one, which reads the same each time.
+    pub fn is_path(&self, e: ExprId) -> Bool with Panic {
+        match self.get(e) {
+            Expr::Name(_) => true,
+            Expr::Field(b, _) => self.is_path(b),
+            _ => false,
+        }
+    }
+
+    pub fn place(&self, e: ExprId) -> Place with Panic {
+        *self.expr_at.at(e)
+    }
+
+    // The `let` whose value is `e` binds a name written at `at`, or is there itself where it binds a
+    // pattern.
+    pub fn name_let(&mut self, e: ExprId, at: Place) with Alloc {
+        self.written_let(e, at, at, None)
+    }
+
+    // `name_let`, the `let` being at `whole` and its type `ty`.
+    pub fn written_let(&mut self, e: ExprId, name: Place, whole: Place, ty: Option<TypeId>) with
+        Alloc,
+    {
+        self.lets.push(LetAt { value: e, name, whole, ty })
+    }
+
+    // Where the name of the `let` whose value is `e` is, or the `let` of a pattern.
+    pub fn let_name(&self, e: ExprId) -> Option<Place> with Panic {
+        self.let_of(e).map(|l| l.name)
+    }
+
+    // The type a `let` writes of which `p` is a part, else the type that `p` starts, its arguments with
+    // it.
+    pub fn type_of_part(&self, p: Place) -> Option<Place> with Panic {
+        for l in &self.lets {
+            let at = self.ty_place(l.ty ?? continue);
+            if at.file == p.file && at.lo <= p.lo && p.hi <= at.hi { return Some(at) }
+        };
+        for i in self.types.ids() {
+            let at = self.ty_place(i);
+            if at.file == p.file && at.lo == p.lo && p.hi <= at.hi { return Some(at) }
+        };
+        None
+    }
+
+    // Where the `let` whose value is `e` is.
+    pub fn let_of(&self, e: ExprId) -> Option<LetAt> with Panic {
+        let (lo, hi) = (0usize, self.lets.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.lets[mid].value.0 < e.0 { lo = mid + 1 } else { hi = mid }
+        };
+        let l = self.lets[..].get(lo).copied()?;
+        if l.value == e { Some(l) } else { None }
+    }
+
+    pub fn pat(&mut self, p: Pat, at: Place) -> PatId with Alloc, Panic {
+        self.pat_at.push(at);
         self.pats.push(p)
+    }
+
+    pub fn made_pat(&mut self, p: Pat) -> PatId with Alloc, Panic {
+        self.pat(p, self.site)
+    }
+
+    pub fn pat_place(&self, p: PatId) -> Place with Panic {
+        *self.pat_at.at(p)
     }
 
     pub fn pat_of(&self, p: PatId) -> Pat with Panic {
         *self.pats.at(p)
     }
 
-    // The path of the segments `segs`.
-    pub fn path(&mut self, segs: &[Name]) -> Path with Alloc, Panic {
-        Path { segs: put(&mut self.names, segs) }
+    // The patterns that `p` is made of, in the order written.
+    pub fn pats_under(&self, p: PatId, out: &mut Buf<PatId>) with Alloc, Panic {
+        match self.pat_of(p) {
+            Pat::Tuple(ps) | Pat::Or(ps) | Pat::Array(ps) | Pat::Variant(_, Some(ps)) => {
+                out.extend_from_slice(rows(&self.pat_lists, ps))
+            },
+            Pat::Struct(_, fs, _) => for f in rows(&self.fields, fs) { out.push(f.1) },
+            Pat::Range(lo, hi, _) => {
+                if let Some(p) = lo { out.push(p) };
+                if let Some(p) = hi { out.push(p) }
+            },
+            Pat::At(_, q) | Pat::Ref(q) => out.push(q),
+            _ => (),
+        }
+    }
+
+    // The path of the segments `segs`, written at byte `at`.
+    pub fn path(&mut self, segs: &[Name], at: u32) -> Path with Alloc, Panic {
+        Path { segs: put(&mut self.names, segs), at }
+    }
+
+    pub fn made_path(&mut self, segs: &[Name]) -> Path with Alloc, Panic {
+        self.path(segs, self.site.lo)
     }
 
     // The item that `n`, read as a value, is of a block being built: its `const`, else `n`.
@@ -863,13 +1312,20 @@ impl Hir {
     // in a block, is: an item of the file, so `init` is read at module scope. Its name.
     pub fn lift(&mut self, name: Name, ty: Option<TypeId>, init: ExprId) -> Name with Alloc, Panic {
         let i = u32::try_from(self.consts.len()).expect("a program has fewer than 2^32 `const`s");
-        self.consts.push(Const { name, public: false, ty, init: Some(init) });
+        let Place { lo, hi, .. } = self.place(init);
+        let whole = Extent { lo, hi };
+        self.consts.push(Const { at: lo, whole, name, public: false, ty, init: Some(init) });
         self.lifted.push(Item::Const(i));
         name
     }
 
-    pub fn ty(&mut self, t: Type) -> TypeId with Alloc, Panic {
+    pub fn ty(&mut self, t: Type, at: Place) -> TypeId with Alloc, Panic {
+        self.type_at.push(at);
         self.types.push(t)
+    }
+
+    pub fn ty_place(&self, t: TypeId) -> Place with Panic {
+        *self.type_at.at(t)
     }
 
     pub fn ty_of(&self, t: TypeId) -> Type with Panic {

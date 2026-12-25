@@ -1,16 +1,22 @@
 // `comptime` forms (docs/surface.md §10): a loop over a type's variants or fields, the literals
 // built and the variants matched by its binders, and what a binder answers. A field's binder also
 // names its field's type while it is in scope.
+use std::string::{String};
 use ast::{Mutability};
 use elab::core::{BlockId, Domain as CoreDomain, Node, NodeId, Query, VariantMatch};
 use elab::cx::{Cx, Loop, Reflected};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Arm, Domain, Expr, ExprId, Init, Match, Pat};
 use elab::lower::{block_here, expr, scoped, written};
 use elab::name::{NAME, Name};
+use elab::naming;
 use elab::place;
 use elab::place::{Use, one_deref};
-use elab::types::{EffectId, STR, Ty, TyId, UNIT, USIZE};
+use elab::show;
+use elab::types::{EffectId, STR, Ty, TyId, UNIT, USIZE, WRONG};
+use elab::uses;
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, rows};
 
@@ -32,8 +38,9 @@ fn ranged(cx: &mut Cx, d: Domain) -> Ranged with Alloc, Panic, Refuse {
             Ranged { domain: CoreDomain::Fields(of), traits: traits(cx, of), of }
         },
         Domain::Of(v) => {
-            let b = binder(cx, v).expect("a variant's binder is in scope");
-            Ranged { domain: CoreDomain::Of(v), traits: b.traits, of: b.of }
+            let b = named(cx, v, false, cx.spelled(v, cx.hir.site));
+            let (traits, of) = if let Some(b) = b { (b.traits, b.of) } else { (None, WRONG) };
+            Ranged { domain: CoreDomain::Of(v), traits, of }
         },
     }
 }
@@ -42,6 +49,26 @@ fn ranged(cx: &mut Cx, d: Domain) -> Ranged with Alloc, Panic, Refuse {
 pub fn binder(cx: &Cx, n: Name) -> Option<Reflected> {
     if cx.local(n).is_some() { return None };
     cx.here.reflected.iter().rev().find(|b| b.name == n).copied()
+}
+
+// Binder `n`, written at `at` where a field's is meant (`field`) or a variant's; none where it is
+// the other's, or nothing's, which is told.
+pub fn named(cx: &mut Cx, n: Name, field: Bool, at: Place) -> Option<Reflected> with Alloc, Panic {
+    let b = binder(cx, n);
+    if let Some(b) = b { if b.field == field { return Some(b) } };
+    let n = show::name(cx, n);
+    let text = if b.is_none() {
+        let what = if field { "field" } else { "variant" };
+        String::from_fmt(f"`{n}` is no {what} binder of an enclosing `comptime for`")
+    } else if field {
+        String::from_fmt(f"`{n}` is a variant binder, which names a variant, not a field")
+    } else {
+        String::from_fmt(
+            f"`{n}` is a field binder, which names a field, not a variant: `[v] {{}}`, `[v] {{ [f]: e }}`, `[v](p)` and `v.fields()` take the binder of `comptime for v in variants::<T>()` or `comptime match`",
+        )
+    };
+    cx.fault(Rule::Name, at, &text);
+    None
 }
 
 // The traits the types of `t`'s fields have canonical impls of: those its `reflect` bound names
@@ -82,6 +109,16 @@ pub fn query(cx: &mut Cx, b: ExprId, f: Name, want: Option<TyId>) -> Option<Node
     binder(cx, n)?;
     let node = if f == NAME {
         cx.mk(Node::Reflect(Query::Name(n)), STR)
+    } else if cx.names.text(f) != b"index" {
+        let at = naming::stepped(cx, b, f);
+        let f = show::name(cx, f);
+        return Some(
+            cx.wrong_at(
+                Rule::Type,
+                at,
+                f"a `comptime for` binder has `.name` and `.index`, not `.{f}`",
+            ),
+        )
     } else {
         cx.mk(Node::Reflect(Query::Index(n)), USIZE)
     };
@@ -95,6 +132,10 @@ pub fn field(cx: &mut Cx, x: ExprId, f: Name, want: Option<TyId>) -> NodeId with
     Refuse,
 {
     let n = place::place(cx, x, Use::Read, None);
+    let at = cx.hir.place(x);
+    if named(cx, f, true, cx.spelled(f, Place { lo: at.hi, ..at })).is_none() {
+        return cx.nothing()
+    };
     let ty = cx.types.of(Ty::Param(f));
     let n = cx.mk(Node::ReflectField(n, f), ty);
     cx.expect(want, n)
@@ -134,29 +175,39 @@ fn value(cx: &mut Cx, e: ExprId, want: TyId) -> BlockId with Alloc, Panic, Refus
 }
 
 // The place a by-borrow match reads and how it borrows it: `&x` as written, or a borrow `r`
-// matched as `&*r`.
-fn lent(cx: &mut Cx, m: Option<Mutability>, x: ExprId) -> (NodeId, Mutability) with
+// matched as `&*r`; none, which is told, for another value.
+fn lent(cx: &mut Cx, m: Option<Mutability>, x: ExprId) -> Option<(NodeId, Mutability)> with
     Alloc,
     Panic,
     Refuse,
 {
     let n = place::place(cx, x, Use::Read, None);
-    if let Some(m) = m { return (n, m) };
-    let Ty::Borrow(m, _, _) = cx.form(n) else { cx.later("a reflected match by value") };
-    (one_deref(cx, n), m)
+    if let Some(m) = m { return Some((n, m)) };
+    let Ty::Borrow(m, _, _) = cx.form(n) else {
+        if cx.form(n) is Ty::Wrong { return None };
+        let t = show::shown(cx, cx.ty(n));
+        let text = f"a `[v](p)` match is by borrow: write `match &x`, or match a borrow (this is `{t}`)";
+        cx.fault(Rule::Type, cx.hir.place(x), text);
+        return None
+    };
+    Some((one_deref(cx, n), m))
 }
 
 // The arm `[v](p) => e`: `p`'s name in Core W and `e`.
-fn arm(cx: &mut Cx, on: NodeId, m: Mutability, p: Option<Name>, e: ExprId, want: Option<TyId>) -> (
+fn arm(cx: &mut Cx, on: NodeId, m: Mutability, a: Arm, want: Option<TyId>) -> (
     Option<Name>,
     NodeId,
 ) with Alloc, Panic, Refuse {
+    let Pat::Reflect(v, p) = cx.hir.pat_of(a.pattern) else { cx.later("a reflected pattern") };
     let d = cx.open();
     let p = p.map(|p| {
         let t = cx.types.borrow(m, cx.ty(on));
-        cx.bind(p, t)
+        let core = cx.bind(p, t);
+        let after = cx.spelled(v, cx.hir.pat_place(a.pattern));
+        uses::binder(cx, cx.spelled(p, Place { lo: after.hi, ..after }));
+        core
     });
-    let n = scoped(cx, e, want);
+    let n = scoped(cx, a.body, want);
     cx.close(d);
     (p, n)
 }
@@ -169,11 +220,17 @@ pub fn match_(
     a: Arm,
     want: Option<TyId>,
 ) -> NodeId with Alloc, Panic, Refuse {
-    let Pat::Reflect(v, p) = cx.hir.pat_of(a.pattern) else { cx.later("a `comptime match`") };
-    let (on, m) = lent(cx, m, x);
+    let Pat::Reflect(v, _) = cx.hir.pat_of(a.pattern) else {
+        return cx.wrong_at(
+            Rule::Match,
+            cx.hir.pat_place(a.pattern),
+            "a `comptime match` has one arm, `[v](p) => …` or `[v] => …`",
+        )
+    };
+    let (on, m) = lent(cx, m, x) ?? return cx.nothing();
     let of = cx.infer.resolve(&mut cx.types, cx.ty(on));
     cx.here.reflected.push(Reflected { name: v, field: false, traits: traits(cx, of), of });
-    let (binder, then) = arm(cx, on, m, p, a.body, want);
+    let (binder, then) = arm(cx, on, m, a, want);
     cx.here.reflected.pop();
     let ty = cx.ty(then);
     let row = VariantMatch { mutability: m, on, variant: v, binder, then, otherwise: None };
@@ -181,15 +238,13 @@ pub fn match_(
     cx.expect(want, n)
 }
 
-// Whether the first of `arms` is for the variant a binder stands for; `[v]` where `v` is none is an
-// array's pattern.
+// Whether one of `arms` is for the variant a binder stands for; `[v]` where `v` is none is an array's
+// pattern.
 pub fn tests(cx: &Cx, arms: Span<Arm>) -> Bool with Panic {
-    if arms.len == 0 { return false };
-    let Pat::Reflect(v, p) = cx.hir.pat_of(rows(&cx.hir.arms, arms)[0].pattern) else {
-        return false
+    for a in rows(&cx.hir.arms, arms) {
+        let Pat::Reflect(v, p) = cx.hir.pat_of(a.pattern) else { continue };
+        if p.is_some() || binder(cx, v).is_some() { return true }
     };
-    if p.is_some() { return true };
-    for r in &cx.here.reflected { if r.name == v { return true } };
     false
 }
 
@@ -199,12 +254,25 @@ pub fn variant_match(cx: &mut Cx, of: Match, want: Option<TyId>) -> NodeId with
     Panic,
     Refuse,
 {
-    let arms = rows(&cx.hir.arms, of.arms);
-    let (first, second) = (arms[0], arms[1]);
-    let Pat::Reflect(v, p) = cx.hir.pat_of(first.pattern) else { cx.later("a reflected `match`") };
-    let (on, m) = lent(cx, of.borrow, of.on);
+    let shape = if let [first, second] = rows(&cx.hir.arms, of.arms) {
+        match (cx.hir.pat_of(first.pattern), cx.hir.pat_of(second.pattern)) {
+            (Pat::Reflect(v, _), Pat::Wild) => Some((v, *first, *second)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let Some((v, first, second)) = shape else {
+        return cx.wrong(
+            Rule::Match,
+            "a `[v](p)` arm is the first of exactly two, the second `_ => …`",
+        )
+    };
+    let (on, m) = lent(cx, of.borrow, of.on) ?? return cx.nothing();
+    let at = cx.spelled(v, cx.hir.pat_place(first.pattern));
+    if named(cx, v, false, at).is_none() { return cx.nothing() };
     let answer = if let Some(w) = want { w } else { cx.fresh_ty() };
-    let (binder, then) = arm(cx, on, m, p, first.body, Some(answer));
+    let (binder, then) = arm(cx, on, m, first, Some(answer));
     let otherwise = scoped(cx, second.body, Some(answer));
     let ty = if let Ty::Never = cx.form(then) { cx.ty(otherwise) } else { cx.ty(then) };
     cx.unify(ty, cx.ty(otherwise));

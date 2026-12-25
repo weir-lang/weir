@@ -7,11 +7,12 @@
 // open, and skips to the next. So a function with `Fail` in its row may end its member, one
 // without it cannot, and no signature carries an error.
 use std::buf::{Buf};
+use std::bytes::{is_ascii_digit};
 use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
-use lex::{is_digit};
+use surface::expr::{block};
 use surface::item::{file};
-use surface::lex::{Lexed, int_of, lex};
+use surface::lex::{Lexed, int_of, lex_at};
 use surface::token::{Sym, Syntax, Tok, Token, text};
 use surface::token::{Doc, Hole, Ident, Interp, Kw, Label, Outer};
 use surface::tree::{Builder, Form, Kind, Mark, Open, Tree};
@@ -34,14 +35,48 @@ pub handler Failed<T> for Fail -> Option<T> {
 
 // The tree of `src`, UTF-8, every byte of it in a token; each error goes to `Syntax`.
 pub fn parse(src: &[u8]) -> Tree with Alloc, Panic, Syntax {
-    let Lexed { toks, solid, faults } = lex(src);
-    let p = Parser::new(src, &toks[..], &solid[..], &faults[..]);
-    let root = p.tree.mark(0);
-    file(&mut p);
+    read(src, 0, Reads::File)
+}
+
+// `parse` of a file that has no error, as `weir fmt` writes it, the block of each function and
+// clause left `Unread` for `body`. One is read that has what is numbered in its file or its item: a
+// text that makes a `const` of its own, or the operands of a chain of comparisons or an `in`.
+pub fn outline(src: &[u8]) -> Tree with Alloc, Panic, Syntax {
+    read(src, 0, Outline)
+}
+
+// The tree of the block that is `src`, which starts at byte `base` of its file.
+pub fn body(src: &[u8], base: u32) -> Tree with Alloc, Panic, Syntax {
+    read(src, base, Reads::Block)
+}
+
+// What a text is, and how it is read.
+enum Reads: copy {
+    File,
+    Outline,
+    Block,
+}
+
+fn read(src: &[u8], base: u32, what: Reads) -> Tree with Alloc, Panic, Syntax {
+    let Lexed { toks, solid, faults } = lex_at(src, base);
+    let p = Parser::new(src, base, &toks[..], &solid[..], &faults[..]);
+    p.outline = what is Outline;
+    let root = p.tree.mark(base);
+    if what is Reads::Block {
+        with Failed { Some(block(&mut p)) };
+    } else {
+        file(&mut p)
+    };
     while p.raw < toks.len() { p.place(toks[p.raw].tok) };
     p.tree.node(root, Kind::File, toks[toks.len() - 1].hi);
     let Parser { tree, .. } = p;
-    tree.finish()
+    tree.finish(base)
+}
+
+// Whether no comparison goes on past `t`, a token as deep as it.
+fn ends_comparison(t: Tok) -> Bool {
+    let Tok::Sym(s) = t else { return false };
+    s is AndAnd | OrOr | Comma | Semi | LBrace | RBrace | Assign | FatArrow
 }
 
 // Bytes `lo..hi` of the source.
@@ -76,6 +111,12 @@ pub struct Reading: copy {
     pub limited: Bool,
     // In a pattern after `is` in such a head, outside its delimiters: a `{` opens the body.
     pub bare: Bool,
+    // The next operand of `&&` may be a `let`, one of the tests of an `if` or a `while`; and
+    // whether one was, which nothing looser than `&&` goes on with.
+    pub lets: Bool,
+    pub bound: Bool,
+    // In what such a `let` matches, outside its delimiters: `&&` and `||` end it.
+    pub matched: Bool,
 }
 
 // Where recovery looks for the next member.
@@ -102,6 +143,9 @@ pub struct Start: copy {
 // takes it beside a borrow of the caller's (docs/research/selfhost.md gap 25).
 pub struct Parser {
     src: &[u8],
+    // Where `src` starts in its file, whose offsets the tokens hold.
+    base: u32,
+    outline: Bool,
     toks: &[Token],
     // Where in `toks` the tokens that are not trivia are, `pos` the current one's place in it.
     solid: &[u32],
@@ -125,9 +169,14 @@ pub struct Parser {
 }
 
 impl Parser {
-    fn new(src: &[u8], toks: &[Token], solid: &[u32], faults: &[u32]) -> Parser with Alloc, Panic {
+    fn new(src: &[u8], base: u32, toks: &[Token], solid: &[u32], faults: &[u32]) -> Parser with
+        Alloc,
+        Panic,
+    {
         Parser {
             src,
+            base,
+            outline: false,
             toks,
             solid,
             faults,
@@ -142,6 +191,9 @@ impl Parser {
                 dots: Dots::Range,
                 limited: false,
                 bare: false,
+                lets: false,
+                bound: false,
+                matched: false,
             },
             told: None,
             row_end: None,
@@ -164,7 +216,7 @@ impl Parser {
 
     // The source's bytes `s`.
     pub fn text(&self, s: Span) -> &[u8] with Panic {
-        text(self.src, s.lo, s.hi)
+        text(self.src, s.lo - self.base, s.hi - self.base)
     }
 
     // The token `n` after the current one, trivia aside, or the last, `Eof`.
@@ -172,7 +224,7 @@ impl Parser {
     pub fn at(&self, n: usize) -> Token with Panic {
         let i = self.pos + n;
         let last = self.solid.len() - 1;
-        self.toks[usize::from(self.solid[if i < last { i } else { last }])]
+        self.toks[usize::from(self.solid[i.min(last)])]
     }
 
     pub fn is_eof(&self) -> Bool {
@@ -217,7 +269,7 @@ impl Parser {
     }
 
     pub fn starts_upper(&self, s: Span) -> Bool with Panic {
-        s.lo < s.hi && self.src[usize::from(s.lo)] in b'A'..=b'Z'
+        s.lo < s.hi && self.src[usize::from(s.lo - self.base)] in b'A'..=b'Z'
     }
 
     // The digits of `s` when it is a tuple struct's field's name, `_` and digits, which no braced
@@ -225,7 +277,7 @@ impl Parser {
     pub fn tuple_index(&self, s: Span) -> Option<&[u8]> with Panic {
         match self.text(s) {
             [b'_', digits @ ..] if !digits.is_empty() => {
-                for &d in digits { if !is_digit(d) { return None } };
+                for &d in digits { if !is_ascii_digit(d) { return None } };
                 Some(digits)
             },
             _ => None,
@@ -303,6 +355,66 @@ impl Parser {
         self.bump_as(self.cur.tok)
     }
 
+    // Steps past the block at the current `{` in an outline, a node with none of its tokens;
+    // `false`, and nothing, where it is to be read.
+    pub fn passes_block(&mut self) -> Bool with Alloc, Panic {
+        if !self.outline || !self.is_sym(Sym::LBrace) { return false };
+        let end = self.pos;
+        let open: Buf<Sym> = Buf::new();
+        // How deep the comparison is that a second one may go on with, as `0 <= x < n` does.
+        let compared: Option<usize> = None;
+        // Whether the head of a `for` is being read, whose `in`s are no tests.
+        let looped = false;
+        loop {
+            let t = self.toks[usize::from(self.solid[end])];
+            if ends_comparison(t.tok) && compared.is_some_and(|d| open.len() <= d) {
+                compared = None
+            };
+            match t.tok {
+                Tok::Sym(s) => match s {
+                    // A type's bracket has no space before it.
+                    Lt | Le | Gt | Ge | EqEq | Ne if self.toks[usize::from(
+                        self.solid[end - 1],
+                    )].hi < t.lo => {
+                        if compared.is_some() { return false };
+                        compared = Some(open.len())
+                    },
+                    LBrace => {
+                        looped = false;
+                        open.push(s)
+                    },
+                    LParen | LBracket => open.push(s),
+                    RBrace | RParen | RBracket => {
+                        open.pop();
+                    },
+                    // The length of `[x; n * 2]` becomes a `const`; that of `[x; N]` does not.
+                    Semi if open.last() is Some(Sym::LBracket) => {
+                        if !self.at(end + 2 - self.pos).tok.is_sym(Sym::RBracket) { return false }
+                    },
+                    _ => (),
+                },
+                Ident(Word::For) => looped = true,
+                Ident(Word::In) if !looped => return false,
+                Ident(Word::Const) | Eof => return false,
+                _ => (),
+            };
+            if open.is_empty() { break };
+            end += 1
+        };
+        let m = self.mark();
+        for k in self.pos..end {
+            let t = self.toks[usize::from(self.solid[k])];
+            if t.tok.is_ident() { self.tree.word(t) }
+        };
+        let last = usize::from(self.solid[end]);
+        self.raw = last + 1;
+        self.prev_hi = self.toks[last].hi;
+        self.node(m, Kind::Unread);
+        self.pos = end + 1;
+        self.cur = self.at(0);
+        true
+    }
+
     // Reads the current identifier as a keyword.
     pub fn bump_kw(&mut self) with Alloc, Panic {
         self.bump_as(Kw(self.word()))
@@ -321,8 +433,9 @@ impl Parser {
     }
 
     // Whether an error at byte `lo` is the parser's to report: a token the lexer rejected was
-    // reported there.
-    fn tells(&mut self, lo: u32) -> Bool {
+    // reported there. One with a fix is performed where this says so: `self` could keep the
+    // borrows of a `Mend` it were handed.
+    pub fn tells(&mut self, lo: u32) -> Bool {
         self.told = Some(lo);
         for &f in self.faults { if f == lo { return false } };
         true
@@ -330,11 +443,11 @@ impl Parser {
 
     // Reports `msg` at `s`; the parse goes on.
     pub fn note(&mut self, s: Span, msg: String) with Alloc, Syntax {
-        if self.tells(s.lo) { error(s.lo, s.hi, msg.as_bytes()) }
+        if self.tells(s.lo) { error(s.lo, s.hi, msg.as_bytes(), None) }
     }
 
     pub fn note_str(&mut self, s: Span, msg: Str) with Syntax {
-        if self.tells(s.lo) { error(s.lo, s.hi, msg.as_bytes()) }
+        if self.tells(s.lo) { error(s.lo, s.hi, msg.as_bytes(), None) }
     }
 
     // Reports `msg` at `s` and gives up the member, unless an inner one reported an error there: a
@@ -498,7 +611,7 @@ impl Parser {
     // Reads expressions as `brace` and `dots` say until `reading` is set back to the answer.
     pub fn read_as(&mut self, brace: Brace, dots: Dots) -> Reading {
         let was = self.reading;
-        self.reading = Reading { brace, dots, ..was };
+        self.reading = Reading { brace, dots, lets: false, bound: false, matched: false, ..was };
         was
     }
 
@@ -556,7 +669,10 @@ impl Parser {
     pub fn at_decl(&self) -> Bool with Panic {
         let n: usize = if self.is_kw(Word::Pub) { 1 } else { 0 };
         let w = self.word_at(n);
-        w == Word::Impl || (w.is_decl() && self.is_ident_at(n + 1)) || self.at_attr()
+        w == Word::Impl
+            || (w.is_decl() && self.is_ident_at(n + 1))
+            || (w == Word::Unsafe && self.word_at(n + 1) == Word::Fn)
+            || self.at_attr()
     }
 
     pub fn at_attr(&self) -> Bool with Panic {
@@ -565,7 +681,7 @@ impl Parser {
 
     fn at_item(&self) -> Bool with Panic {
         let w = self.word();
-        w.is_decl() || w == Word::Pub || w == Word::Impl || w == Word::Use || self.at_attr()
+        w.is_decl() || w is Word::Pub | Word::Impl | Word::Use | Word::Export || self.at_attr()
     }
 
     // Reads to an item's start or past a `;` or `}` outside every brace opened on the way.

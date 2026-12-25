@@ -1,0 +1,170 @@
+// `S-UnusedHandler` (docs/surface.md §12): a `with H { … }` around a callback's call that never
+// reaches `H`, since the callback performs where it was written. It is judged on the finished tree,
+// where every use of a capability is written, those of the drops too: a body that does not name the
+// capability runs no clause of `H`. One with a `finally` runs that, and one that calls no callback
+// misleads nobody.
+use std::buf::{Buf};
+use diag::{Diagnostic};
+use elab::core::{Callee, Cap, Guard, Node, NodeId, With};
+use elab::cx::{Cx};
+use elab::emit::{order_of};
+use elab::fault::{Rule};
+use elab::hir::{Expr, ExprId, FileId};
+use elab::name::{Name};
+use elab::prog::{Item, PRELUDE, Param};
+use elab::show;
+use elab::types::{Ty};
+use elab::walk::{Part, under};
+use place::{Place};
+use table::{Span, rows};
+
+// Tells of each `with` in the bodies of those of `items` that are the program's, whose drops are
+// written; `of`: what `cx` is a copy of, where it is one, which has the text.
+pub fn idle(cx: &mut Cx, of: Option<&Cx>, items: &[Item]) with Alloc, Panic {
+    let out: Buf<Diagnostic> = Buf::new();
+    for &i in items {
+        let Some(o) = order_of(cx, i) else { continue };
+        if o.file == PRELUDE.file || cx.scopes.module(FileId(o.file)).std { continue };
+        if cx.prog.is_lost(i) || cx.prog.is_absent(i) { continue };
+        cx.here.file = FileId(o.file);
+        cx.opens(i);
+        let cx = &*cx;
+        let of = of ?? cx;
+        match i {
+            Item::Fn(f) => {
+                let f = cx.prog.fn_of(f);
+                if let Some(b) = f.body { below(cx, of, Part::Block(b), f.params, &mut out) }
+            },
+            Item::Handler(h) => {
+                let h = cx.prog.handler(h);
+                for c in rows(&cx.prog.clauses, h.clauses) {
+                    if let Some(b) = c.body { below(cx, of, Part::Block(b), c.params, &mut out) }
+                };
+                if let Some((_, b)) = h.finally {
+                    below(cx, of, Part::Block(b), Span::none(), &mut out)
+                }
+            },
+            _ => (),
+        }
+    };
+    cx.faults.append(&mut out)
+}
+
+fn below(cx: &Cx, of: &Cx, p: Part, params: Span<Param>, out: &mut Buf<Diagnostic>) with
+    Alloc,
+    Panic,
+{
+    if let Part::Node(n) = p {
+        if let Node::With(w) = cx.core.get(n) {
+            if let Some(d) = judge(cx, of, n, w, params) { out.push(d) }
+        }
+    };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { below(cx, of, q, params, out) }
+}
+
+// The warning of `w`, at node `n`, if it is idle.
+fn judge(cx: &Cx, of: &Cx, n: NodeId, w: With, params: Span<Param>) -> Option<Diagnostic> with
+    Alloc,
+    Panic,
+{
+    let h = cx.prog.handler(w.handler);
+    if h.finally.is_some() { return None };
+    let at = installed(of, cx.core.site_of(n)?)?;
+    let (name, call) = callback(cx, Part::Block(w.body), params)?;
+    if unsettled(cx, Part::Block(w.body)) || names(cx, Part::Block(w.body), w.cap) { return None };
+    let effect = show::item(cx, Item::Effect(h.effect));
+    let d = Diagnostic::warning(
+        Rule::UnusedHandler.name(),
+        at,
+        f"nothing in this `with` performs `{effect}`, so `{show::item(cx, Item::Handler(w.handler))}` handles nothing",
+    );
+    Some(
+        d.note(
+            call,
+            f"`{show::name(cx, name)}` performs where it was written, whatever handler is installed around its call: name the effect in its type's row, `with {effect}`, to supply it here",
+        ),
+    )
+}
+
+// Where the handler of the `with` `e` is named; `None` for one that the program did not write.
+fn installed(cx: &Cx, e: ExprId) -> Option<Place> with Panic {
+    if cx.hir.count() <= e.0 { return None };
+    let Expr::With(w) = cx.hir.get(e) else { return None };
+    let (last, _) = cx.hir.last(w.target);
+    let from = Place { file: cx.hir.place(e).file, lo: w.target.at, hi: w.target.at };
+    Some(Place { lo: from.lo, ..cx.spelled(last, from) })
+}
+
+// The first call under `p` of a callback among `params`: its name, and where it is.
+fn callback(cx: &Cx, p: Part, params: Span<Param>) -> Option<(Name, Place)> with Panic {
+    if let Part::Node(n) = p {
+        if let Node::Call(c) = cx.core.get(n) {
+            if let Callee::Local(x) = c.callee {
+                if is_callback(cx, x, params) {
+                    return Some((x, cx.hir.place(cx.core.site_of(n)?)))
+                }
+            }
+        }
+    };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) {
+        if let Some(f) = callback(cx, q, params) { return Some(f) }
+    };
+    None
+}
+
+fn is_callback(cx: &Cx, x: Name, params: Span<Param>) -> Bool with Panic {
+    for p in rows(&cx.prog.params, params) {
+        if p.name == x && cx.types.get(p.ty) is Ty::Fn(_) { return true }
+    };
+    false
+}
+
+// Whether something under `p` takes its capabilities from the scope by Core W's own rules, or is a
+// hole that something may yet fill.
+fn unsettled(cx: &Cx, p: Part) -> Bool with Panic {
+    if let Part::Node(n) = p {
+        match cx.core.get(n) {
+            Node::Destroy(None, _) | Node::Discard(_) | Node::Hole(_) => return true,
+            Node::OnAbort(_, Guard::Canonical(_)) => return true,
+            Node::Closure(k) => {
+                let ms = rows(&cx.core.moves, k.moves);
+                if ms.iter().any(|m| m.guard is Some(Guard::Canonical(_))) { return true }
+            },
+            _ => (),
+        }
+    };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { if unsettled(cx, q) { return true } };
+    false
+}
+
+// Whether something under `p` is given the capability `c`, or performs on it.
+fn names(cx: &Cx, p: Part, c: Name) -> Bool with Panic {
+    if let Part::Node(n) = p { if gives(cx, cx.core.get(n), c) { return true } };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { if names(cx, q, c) { return true } };
+    false
+}
+
+fn gives(cx: &Cx, n: Node, c: Name) -> Bool with Panic {
+    let caps = match n {
+        Node::Perform(x, _, _) | Node::Var(x) => return x == c,
+        Node::Par { cap, .. } => return cap == c,
+        Node::New(w) => return is_named(w.cap, c),
+        Node::Dyn(k, _, _, _) => return is_named(k, c),
+        Node::Call(k) => k.caps,
+        Node::With(w) => w.caps,
+        Node::WithCanon(w) => w.caps,
+        Node::Deref(_, cs) | Node::Destroy(Some(cs), _) => cs,
+        _ => return false,
+    };
+    rows(&cx.core.caps, caps).iter().any(|k| is_named(*k, c))
+}
+
+fn is_named(k: Cap, c: Name) -> Bool {
+    match k {
+        Cap::Name(x) | Cap::Region(x, _) => x == c,
+    }
+}

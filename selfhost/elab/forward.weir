@@ -2,57 +2,171 @@
 // each op that the handler writes none for and that capability `c` of its row provides, written as a
 // program would and lowered as any clause that answers its op.
 use std::buf::{Buf};
+use std::string::{String};
+use ast::{Kind};
+use diag::{Diagnostic, FixClass};
+use elab::cap::{added, filled};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Expr, Path};
 use elab::name::{Name};
-use elab::prog::{Op};
+use elab::naming;
+use elab::prog::{Held, Op};
+use elab::show;
 use elab::sig_ty::{Binders, effect};
 use elab::template::{answering, each_named, named, numbered, ops_of};
-use elab::types::{CapParam, EffectId};
+use elab::types::{CapParam, EffectId, NO_ORIGINS, Origin, Origins, Ty, TyId};
 use refuse::{Refuse};
-use table::{Span, put, rows};
+use table::{List, Span, put, rows};
 
-// The clauses of `h`, a handler of `e` whose row's capabilities are `b`'s: those written, then those
-// its `..to` stands for, in the effect's order.
+// The clauses of `h`, a handler of `e<args>` whose row's capabilities are `b`'s: those written, then
+// those its `..to` stands for, in the effect's order.
 pub fn clauses(
     cx: &mut Cx,
     h: hir::Handler,
     e: EffectId,
+    args: List<TyId>,
     b: &Binders,
     to: Path,
 ) -> Span<hir::Clause> with Alloc, Panic, Refuse {
-    let c = capability(cx, h, b, to);
+    let Some(c) = capability(cx, h, b, to) else { return h.clauses };
+    let at = naming::whole(cx, to);
+    let at = naming::from_last(cx, b"..", at);
+    let (shown, name) = (naming::written(cx, to), show::name(cx, h.name));
+    if c.effect == e && filled(cx, e, c.args) != filled(cx, e, args) {
+        let of = show::name(cx, cx.prog.effect(e).name);
+        let text = f"`..{shown}` forwards to a capability of another instance of `{of}` than `{name}` handles";
+        cx.fault(Rule::Forward, at, text);
+        return h.clauses
+    };
     let out: Buf<hir::Clause> = Buf::from_slice(rows(&cx.hir.clauses, h.clauses));
-    let written = out.len();
     let ops: Buf<Op> = Buf::new();
     ops_of(cx, e, &mut ops);
-    for &o in &ops {
-        // An op both have is declared by one effect that each is or includes.
+    // An op both have is declared by one effect that each is or includes.
+    ops.retain(|o| {
         let of = cx.prog.op_home(c.effect, o.name);
-        if of.is_none() || of != cx.prog.op_home(e, o.name) { continue };
-        if out[..written].iter().any(|w| w.op == o.name) { continue };
+        of.is_some() && of == cx.prog.op_home(e, o.name)
+    });
+    let shared = ops.len();
+    ops.retain(|o| !out.iter().any(|w| w.op == o.name));
+    if ops.is_empty() {
+        let why = if shared == 0 {
+            String::from_fmt(f"`{shown}` has no op of the effect `{name}` handles")
+        } else {
+            String::from_fmt(f"`{name}` has a clause for each op; drop it")
+        };
+        cx.fault(Rule::Forward, at, f"`..{shown}` forwards nothing: {why}");
+        return h.clauses
+    };
+    for &o in &ops {
+        if let Some(why) = refused(cx, o) {
+            let (op, ps) = (show::name(cx, o.name), String::new());
+            for p in rows(&cx.prog.params, o.params), k in 0usize.. {
+                if k != 0 { ps.push_str(", ") };
+                ps.push_fmt(&show::name(cx, p.name))
+            };
+            let text = f"`..{shown}` cannot forward `{op}`: {why}: write its clause, `fn {op}({ps}) {{ … }}`";
+            cx.fault(Rule::Forward, at, text);
+            continue
+        };
         let params = numbered(cx, "__f", o.params.count());
         let args = each_named(cx, &params);
         let recv = named(cx, c.name);
         let call = Expr::Method(hir::Method { recv, name: o.name, targs: None, args });
-        let call = cx.hir.expr(call, 0);
+        let call = cx.hir.made(call);
         out.push(answering(cx, None, o.name, &params, call))
     };
     put(&mut cx.hir.clauses, &out)
 }
 
-// The capability of the row of `h` that `to` names: by its own name, else by its effect's.
-fn capability(cx: &mut Cx, h: hir::Handler, b: &Binders, to: Path) -> CapParam with
+// Why no clause passes `o` on, whatever the handler outside.
+fn refused(cx: &Cx, o: Op) -> Option<String> with Alloc, Panic {
+    for p in rows(&cx.prog.params, o.params) {
+        let why = if !(p.held is Held::No) {
+            "is a `held` task, which a clause starts in a `Group` of its handler's own (core.md R-Held)"
+        } else if cx.types.get(p.ty) is Ty::Fn(_) {
+            "is a callback, which a clause may call and not hand on (core.md R-NoReentry)"
+        } else if o.kind is Kind::Raise && borrows_caller(cx, p.ty) {
+            "borrows from the caller, which a `raise` unwinds before the clause runs (core.md R-Escape)"
+        } else {
+            continue
+        };
+        return Some(String::from_fmt(f"its parameter `{show::name(cx, p.name)}` {why}"))
+    };
+    let Ty::Borrow(_, _, from) = cx.types.get(o.ret) else { return None };
+    for from in origins(cx, from) {
+        if !(root(cx, from.path) is Some(b"self" | b"__self")) { continue };
+        return Some(
+            String::from_str(
+                "its result borrows the state of the handler that answers it, and a clause lends only its own handler's (core.md R-HandOut)",
+            ),
+        )
+    };
+    None
+}
+
+// What a borrow writes that it borrows.
+fn origins(cx: &Cx, from: Origins) -> &[Origin] with Panic {
+    if from == NO_ORIGINS { &[] } else { cx.types.origins_of(from) }
+}
+
+// What path `p` starts at.
+fn root(cx: &Cx, p: List<Name>) -> Option<&[u8]> with Panic {
+    let &n = cx.types.names.at(p).first()?;
+    Some(cx.names.text(n))
+}
+
+// Whether a value of type `t` holds a borrow of what its maker owns, not one of static storage.
+fn borrows_caller(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.types.get(t) {
+        Ty::Borrow(_, u, from) => {
+            let from = origins(cx, from);
+            let lasts = !from.is_empty()
+                && from.iter().all(|o| root(cx, o.path) is Some(b"static"));
+            !lasts || borrows_caller(cx, u)
+        },
+        Ty::Named(_, _, ts) => cx.types.tys(ts).iter().any(|&u| borrows_caller(cx, u)),
+        _ => false,
+    }
+}
+
+// The capability of the row of `h` that `to` names: by its own name, else by its effect's; `None`
+// where that is none, or more than one, which is told.
+fn capability(cx: &mut Cx, h: hir::Handler, b: &Binders, to: Path) -> Option<CapParam> with
     Alloc,
     Panic,
     Refuse,
 {
     let (n, alone) = cx.hir.last(to);
     if alone && rows(&cx.hir.atoms, h.row).iter().any(|a| a.name == Some(n)) {
-        for &c in &b.caps { if c.name == n { return c } }
+        for &c in &b.caps { if c.name == n { return Some(c) } }
     };
-    let e = effect(cx, to);
-    for &c in &b.caps { if c.effect == e { return c } };
-    cx.later_of("a row that forwards to", n)
+    let (at, name, shown) = (naming::whole(cx, to), show::name(cx, h.name), naming::written(
+        cx,
+        to,
+    ));
+    let Some(e) = effect(cx, to) else {
+        cx.fault(Rule::Cap, at, f"no capability `{shown}` in the row of `{name}`, to forward to");
+        return None
+    };
+    let of: Buf<CapParam> = Buf::new();
+    for &c in &b.caps { if c.effect == e { of.push(c) } };
+    match &of[..] {
+        [c] => return Some(*c),
+        [] => (),
+        _ => {
+            let text = f"the row of `{name}` has two capabilities of `{shown}`: forward to one by its name";
+            cx.fault(Rule::Cap, at, text);
+            return None
+        },
+    };
+    let text = f"the row of `{name}` has no `{shown}` to forward to: write `with {shown}` in its declaration";
+    let d = Diagnostic::error(Rule::Cap.name(), at, text);
+    if let Some(end) = h.row_end {
+        let title = String::from_fmt(f"add `{shown}` to the row of `{name}`");
+        d = added(d, at.file, end, &shown, &title, FixClass::Applicable)
+    };
+    cx.report(d);
+    None
 }

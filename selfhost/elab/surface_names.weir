@@ -1,0 +1,128 @@
+// The path of each item that has another name in Core W, and what each file imports it as: what a
+// message that names items by their Core W names is read with.
+use std::buf::{Buf};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{FileId};
+use elab::name::{Name, NONE};
+use elab::prog::{Item, Order, PRELUDE, Shape};
+use table::{rows};
+
+pub effect Paths {
+    // The item `core` of Core W is at `path`.
+    fn name(core: &[u8], path: &[u8]);
+    // File `file` calls what is at `path` `bound`; the entry's own module is empty.
+    fn import(file: u32, path: &[u8], bound: &[u8]);
+    // Item `core`, no function or `const`, is written `pub`.
+    fn exposed(core: &[u8]);
+    // Field `name` of struct `core` is not.
+    fn hidden(core: &[u8], name: &[u8]);
+}
+
+// Tells the paths of the program's items: a method's and an associated `const`'s are read off its
+// type's.
+pub fn paths(cx: &Cx) with Alloc, Panic, Paths {
+    for d in cx.prog.datas.iter() {
+        told(cx, d.core, d.file, d.name);
+        if is_public(cx, d.order) { exposed(cx.names.text(d.core)) };
+        let Shape::Struct(fs) = d.shape else { continue };
+        for f in rows(&cx.prog.fields, fs) {
+            if !f.public { hidden(cx.names.text(d.core), cx.names.text(f.param.name)) }
+        }
+    };
+    for e in cx.prog.effects.iter() {
+        told(cx, e.core, e.file, e.name);
+        if is_public(cx, e.order) { exposed(cx.names.text(e.core)) }
+    };
+    for h in cx.prog.handlers.iter() {
+        suffixed(cx, h.core, h.file);
+        if is_public(cx, h.order) { exposed(cx.names.text(h.core)) }
+    };
+    for l in cx.prog.limits.iter() { if is_public(cx, l.order) { exposed(cx.names.text(l.core)) } };
+    for c in cx.prog.consts.iter() { suffixed(cx, c.core, c.file) };
+    for f in cx.prog.fns.iter() { suffixed(cx, f.core, f.file) };
+    // The entry's own.
+    let p = module(cx, FileId(0));
+    if !p.is_empty() { import(0, &p, b"") };
+    for (k, i) in cx.scopes.imports().iter() {
+        if let Some(p) = path_of(cx, *i) { import(k.file, &p, cx.names.text(k.name)) }
+    };
+    for (k, m) in cx.scopes.aliases().iter() {
+        let p = module(cx, FileId(*m));
+        if !p.is_empty() { import(k.file, &p, cx.names.text(k.name)) }
+    }
+}
+
+// Whether the item of the text at `o` is `pub`; a named `impl` is.
+fn is_public(cx: &Cx, o: Order) -> Bool with Panic {
+    if o.file == PRELUDE.file { return false };
+    let its = rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items);
+    match its.get(usize::from(o.item)).copied() ?? return false {
+        hir::Item::Struct(i) => cx.hir.structs[usize::from(i)].public,
+        hir::Item::Enum(i) => cx.hir.enums[usize::from(i)].public,
+        hir::Item::Effect(i) => cx.hir.effects[usize::from(i)].public,
+        hir::Item::Trait(i) => cx.hir.traits[usize::from(i)].public,
+        hir::Item::Handler(i) => cx.hir.handlers[usize::from(i)].public,
+        hir::Item::Limit(i) => cx.hir.limits[usize::from(i)].public,
+        hir::Item::Row(i) => cx.hir.named_rows[usize::from(i)].public,
+        hir::Item::Impl(i) => cx.hir.impls[usize::from(i)].name.is_some(),
+        _ => false,
+    }
+}
+
+// The path of an item an import names.
+fn path_of(cx: &Cx, i: Item) -> Option<Buf<u8>> with Alloc, Panic {
+    let (core, file) = match i {
+        Item::Data(d) => return Some(joined(cx, cx.prog.data(d).file, cx.prog.data(d).name)),
+        Item::Effect(e) => return Some(joined(cx, cx.prog.effect(e).file, cx.prog.effect(e).name)),
+        Item::Fn(f) => (cx.prog.fn_of(f).core, cx.prog.fn_of(f).file),
+        Item::Handler(h) => (cx.prog.handler(h).core, cx.prog.handler(h).file),
+        Item::Const(c) => (cx.prog.const_of(c).core, cx.prog.const_of(c).file),
+        _ => return None,
+    };
+    let out = module(cx, file);
+    if !out.is_empty() { out.extend_from_str("::") };
+    out.extend_from_slice(own(cx, core, file) ?? return None);
+    Some(out)
+}
+
+fn joined(cx: &Cx, f: FileId, n: Name) -> Buf<u8> with Alloc, Panic {
+    let out = module(cx, f);
+    if !out.is_empty() { out.extend_from_str("::") };
+    out.extend_from_slice(cx.names.text(n));
+    out
+}
+
+fn told(cx: &Cx, core: Name, f: FileId, n: Name) with Alloc, Panic, Paths {
+    name(cx.names.text(core), &joined(cx, f, n))
+}
+
+// An item whose Core W name is its own and its module's.
+fn suffixed(cx: &Cx, core: Name, f: FileId) with Alloc, Panic, Paths {
+    let n = own(cx, core, f) ?? return;
+    let path = module(cx, f);
+    if path.is_empty() { return };
+    path.extend_from_str("::");
+    path.extend_from_slice(n);
+    name(cx.names.text(core), &path)
+}
+
+// What `core` is called in file `f`, whose module's path it ends in.
+fn own(cx: &Cx, core: Name, f: FileId) -> Option<&{cx} [u8]> with Panic {
+    let text = cx.names.text(core);
+    let path = cx.scopes.module(f).path;
+    if path == NONE { return Some(text) };
+    text.strip_suffix(cx.names.text(path))?.strip_suffix(b"__")
+}
+
+// The path of the module of file `f`, empty for a file in no package.
+fn module(cx: &Cx, f: FileId) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let path = cx.scopes.module(f).path;
+    if path == NONE { return out };
+    for s in cx.names.text(path).split_str(b"__"), i in 0.. {
+        if i != 0 { out.extend_from_str("::") };
+        out.extend_from_slice(s)
+    };
+    out
+}

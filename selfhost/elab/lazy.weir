@@ -12,6 +12,7 @@ use elab::name::{Name, STD};
 use surface::token::{Sym, Tok};
 use surface::tree::{Id, Kind};
 use table::{Span, put, rows};
+use word::{first_word};
 
 // A prelude type and the std module its methods are in.
 const TYPES: [(Str, Str); 18] = [
@@ -216,11 +217,12 @@ impl Demand {
             let Some(rest) = line.strip_prefix(b"pub ") else { continue };
             // `const` starts a const's line and a `const fn`'s.
             let shared = rest.strip_prefix(b"const ");
-            let method = (shared ?? rest).strip_prefix(b"fn ");
+            let f = shared ?? rest;
+            let method = (f.strip_prefix(b"unsafe ") ?? f).strip_prefix(b"fn ");
             let konst = if method.is_some() { None } else { shared };
             let item = method ?? (konst ?? continue);
             let i = item.find(b"__") ?? continue;
-            let (of, name) = (&item[..i], word(&item[i + 2..]));
+            let (of, name) = (&item[..i], first_word(&item[i + 2..]));
             if module == "bytes" {
                 // Neither is a method: `contains` is a slice's, `&b[lo..hi]` is the range.
                 if of == b"contains" || of == b"range" { continue };
@@ -249,7 +251,7 @@ impl Demand {
             let binds: Buf<Name> = Buf::new();
             match u.what {
                 Imported::Module(n) => binds.push(n),
-                Imported::Items(ns) => for n in rows(&cx.hir.imports, ns) { binds.push(n.1) },
+                Imported::Items(ns) => for n in rows(&cx.hir.imports, ns) { binds.push(n.bound) },
             };
             let binds = put(&mut self.names, &binds);
             self.waiting.push(Line { file: f, module: key, binds, reach: None })
@@ -366,7 +368,7 @@ fn is_gated(cx: &Cx, l: Line, p: Path) -> Bool with Panic {
             for u in rows(&cx.hir.uses, cx.hir.files[usize::from(l.file.0)].uses) {
                 let Imported::Items(ns) = u.what else { continue };
                 if rows(&cx.hir.names, u.path.segs)[1] != l.module { continue };
-                for x in rows(&cx.hir.imports, ns) { if x.1 == *n { declared = Some(x.0) } }
+                for x in rows(&cx.hir.imports, ns) { if x.bound == *n { declared = Some(x.name) } }
             };
             declared ?? return false
         },
@@ -403,16 +405,9 @@ fn is_member(a: &At, i: Id) -> Bool with Panic {
 fn idents(cx: &mut Cx, a: &At, i: Id, out: &mut Buf<Name>) with Alloc, Panic {
     for t in a.tree.leaves(i) {
         if let Some(Tok::Ident(_)) = a.tree.tok(t) { out.push(a.name(cx, t)) }
+    };
+    for &(lo, hi) in a.tree.unread(i) {
+        let text = &a.src[usize::from(lo)..usize::from(hi)];
+        out.push(cx.names.of(text.strip_prefix(b"r#") ?? text))
     }
-}
-
-// The identifier `t` starts with.
-fn word(t: &[u8]) -> &{t} [u8] with Panic {
-    let i = 0usize;
-    while i < t.len() && is_word(t[i]) { i += 1 };
-    &t[..i]
-}
-
-fn is_word(c: u8) -> Bool {
-    c in b'a'..=b'z' || c in b'A'..=b'Z' || c in b'0'..=b'9' || c == b'_'
 }

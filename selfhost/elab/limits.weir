@@ -1,0 +1,116 @@
+// The fix of a limit named in a row (docs/surface.md §3): it goes `within` before the row, which
+// keeps its effects.
+use std::buf::{Buf};
+use std::string::{String};
+use diag::{Edit, Fix, FixClass};
+use elab::cx::{Cx};
+use elab::hir::{Atom, Type, TypeId};
+use elab::naming;
+use place::{Place};
+use table::{Span, rows};
+
+// Where a function or a `fn` type writes its limit.
+pub struct Slot: forget copy {
+    // One is written.
+    pub limited: Bool,
+    // A `fn` type's `portable` is, which comes after it.
+    pub portable: Bool,
+    // The type that would take the `within` for its own, or whose own is closed: it is put in
+    // parentheses.
+    pub closed: Option<Place>,
+}
+
+// The slot of a function that returns `ret`, where that ends in a `fn` type.
+pub fn of_fn(cx: &Cx, ret: Option<TypeId>, limited: Bool) -> Slot with Panic {
+    let ends = if let Some(t) = ret { ends_open(cx, t) } else { false };
+    let closed = if let (true, Some(t)) = (ends, ret) { Some(cx.hir.ty_place(t)) } else { None };
+    Slot { limited, portable: false, closed }
+}
+
+fn ends_open(cx: &Cx, t: TypeId) -> Bool with Panic {
+    match cx.hir.ty_of(t) {
+        Type::Fn(_) => {
+            let at = cx.hir.ty_place(t);
+            let rest = &cx.hir.sources.at(at.file).text[usize::from(at.hi)..];
+            !rest.trim_start().starts_with(b")")
+        },
+        Type::Borrow(_, u, _) => ends_open(cx, u),
+        _ => false,
+    }
+}
+
+// The slot of the `fn` type at `at`. Before a `{`, a closure's body, it takes no `within`.
+pub fn of_type(cx: &Cx, at: Place, limited: Bool, portable: Bool) -> Slot with Panic {
+    let rest = &cx.hir.sources.at(at.file).text[usize::from(at.hi)..];
+    let closed = if rest.trim_start().starts_with(b"{") { Some(at) } else { None };
+    Slot { limited, portable, closed }
+}
+
+// Takes `limits` out of the row `atoms` and writes them before it. Each deletion stays on its line:
+// an atom goes with its comma and the spaces around it, the last with the comma before it.
+pub fn moved(cx: &Cx, atoms: Span<Atom>, limits: &Buf<Atom>, slot: Slot) -> Fix with Alloc, Panic {
+    let all = limits.len() == atoms.count();
+    let start = rows(&cx.hir.atoms, atoms)[0].at;
+    let file = cx.here.file.0;
+    let text = &cx.hir.sources.at(file).text;
+    let at = |lo: usize, hi: usize| Place {
+        file,
+        lo: u32::try_from(lo).expect("a file fits 32 bits"),
+        hi: u32::try_from(hi).expect("a file fits 32 bits"),
+    };
+    let edits: Buf<Edit> = Buf::new();
+    let names = String::new();
+    for a in limits {
+        if !names.is_empty() { names.push_str(" + ") };
+        names.push_fmt(&naming::written(cx, a.effect));
+        let (lo, hi) = (usize::from(a.at), usize::from(a.end));
+        let next = spaces_after(text, hi);
+        if text[next..].starts_with(b",") {
+            hi = spaces_after(text, next + 1);
+            if all { lo = spaces_before(text, lo) }
+        } else {
+            lo = spaces_before(text, lo);
+            if text[..lo].ends_with(b",") { lo = spaces_before(text, lo - 1) }
+        };
+        // One that follows another goes with it.
+        if let Some(e) = edits.last_mut() {
+            if usize::from(e.at.hi) >= lo {
+                e.at = at(usize::from(e.at.lo), hi);
+                continue
+            }
+        };
+        edits.push(Edit { at: at(lo, hi), text: String::new() })
+    };
+    let with_end = text[..usize::from(start)].trim_end().len();
+    let with_at = with_end - 4;
+    let before = text[..with_at].trim_end().len();
+    if slot.limited {
+        edits.push(Edit { at: at(before, before), text: String::from_fmt(f" + {names}") });
+        if all { edits.push(Edit { at: at(with_at, with_end), text: String::new() }) }
+    } else if slot.portable {
+        let word = before - b"portable".len();
+        edits.push(Edit { at: at(word, word), text: String::from_fmt(f"within {names} ") });
+        if all { edits.push(Edit { at: at(with_at, with_end), text: String::new() }) }
+    } else if all {
+        edits.push(Edit { at: at(with_at, with_end), text: String::from_fmt(f"within {names}") })
+    } else {
+        edits.push(Edit { at: at(with_at, with_at), text: String::from_fmt(f"within {names} ") })
+    };
+    if let (Some(p), false) = (slot.closed, slot.limited) {
+        edits.push(Edit { at: Place { hi: p.lo, ..p }, text: String::from_str("(") });
+        edits.push(Edit { at: Place { lo: p.hi, ..p }, text: String::from_str(")") })
+    };
+    Fix { class: FixClass::Applicable, title: String::from_str("write `within`"), edits }
+}
+
+fn spaces_after(text: &[u8], at: usize) -> usize with Panic {
+    let i = at;
+    while i < text.len() && text[i] == b' ' { i += 1 };
+    i
+}
+
+fn spaces_before(text: &[u8], at: usize) -> usize with Panic {
+    let i = at;
+    while 0 < i && text[i - 1] == b' ' { i -= 1 };
+    i
+}

@@ -6,8 +6,10 @@
 // name that means nothing are never met, and a lookup that fails answers `None` for its caller to
 // try what the name is otherwise (a local, an op, a variant of the expected type).
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::map::{HashMap};
+use std::slice::{sort_by};
 use elab::builtin::{is_type};
 use elab::hir::{FileId, Hir, Path};
 use elab::name::{Name, Names, NONE, STD};
@@ -24,6 +26,13 @@ pub struct Module: forget copy {
     pub std: Bool,
     // Loaded for what the program writes, with no `use` of it needed, or by one so loaded.
     pub implied: Bool,
+}
+
+impl Module {
+    // Whether it is a module of std's package, which is judged as a program's where one is the entry.
+    pub fn in_std(&self) -> Bool {
+        self.std || self.package == STD
+    }
 }
 
 // `name` in file `file`.
@@ -57,6 +66,8 @@ pub struct Scopes {
     // The packages a file's own depends on, by the name its manifest gives each.
     roots: HashMap<Key, Name>,
 }
+
+impl Clone for Scopes = DeriveClone;
 
 // What a path's last segment is of.
 pub enum Resolved: forget copy {
@@ -98,9 +109,32 @@ impl Scopes {
         self.modules[usize::from(f.0)].implied = true
     }
 
+    // Each item a file imports by name, and each module, by the name it is given there.
+    pub fn imports(&self) -> &HashMap<Key, Item> {
+        &self.imported
+    }
+
+    pub fn aliases(&self) -> &HashMap<Key, u32> {
+        &self.aliases
+    }
+
     // How many files there are.
     pub fn len(&self) -> usize {
         self.modules.len()
+    }
+
+    // The files in the order things of them are put: the program's as loaded, and std's by the
+    // bytes of their names, which come first where `std_first`.
+    pub fn ordered(&self, names: &Names, std_first: Bool) -> Buf<u32> with Alloc, Panic {
+        let files: Buf<u32> = Buf::new();
+        for i in 0..u32::try_from(self.len()).expect("few files") { files.push(i) };
+        sort_by(&mut files[..], |a, b| {
+            let (x, y) = (self.module(FileId(*a)), self.module(FileId(*b)));
+            if x.std != y.std { return x.std == std_first };
+            if !x.std { return *a < *b };
+            names.text(x.path) < names.text(y.path)
+        });
+        files
     }
 
     pub fn module(&self, f: FileId) -> Module with Panic {
@@ -140,6 +174,69 @@ impl Scopes {
     // File `f` names package `of` as `alias`.
     pub fn add_root(&mut self, f: FileId, alias: Name, of: Name) with Alloc {
         self.roots.insert(Key { file: f.0, name: alias }, of);
+    }
+
+    // The package that file `f` names `alias`, and what it names package `of`.
+    pub fn root_of(&self, f: FileId, alias: Name) -> Option<Name> {
+        self.roots.get(&Key { file: f.0, name: alias }).copied()
+    }
+
+    pub fn alias_of(&self, f: FileId, of: Name) -> Option<Name> {
+        for (k, p) in self.roots.iter() { if k.file == f.0 && *p == of { return Some(k.name) } };
+        None
+    }
+
+    // The item that module `f` declares as `name`, but a variant.
+    pub fn declared_in(&self, f: FileId, name: Name) -> Option<Item> {
+        self.declared.get(&Key { file: f.0, name }).copied()
+    }
+
+    // Whether an enum that file `f` declares or imports has a variant `name`.
+    pub fn has_variant(&self, f: FileId, name: Name) -> Bool {
+        let k = Key { file: f.0, name };
+        self.variants.contains_key(&k) || self.enum_variants.contains_key(&k)
+    }
+
+    // Whether an enum that file `f` declares, or a `use` of it, names a variant `name` of its own.
+    pub fn owns_variant(&self, f: FileId, name: Name) -> Bool {
+        self.variants.contains_key(&Key { file: f.0, name })
+    }
+
+    // The module that a `use` in file `f` binds `name` to.
+    pub fn bound_module(&self, f: FileId, name: Name) -> Option<FileId> {
+        Some(FileId(*self.aliases.get(&Key { file: f.0, name })?))
+    }
+
+    // How file `f` has `name` but as a variant, as a message says it.
+    pub fn binding(&self, f: FileId, name: Name) -> Option<Str> {
+        let k = Key { file: f.0, name };
+        if self.declared.contains_key(&k) { return Some("declares an item") };
+        if self.aliases.contains_key(&k) { return Some("imports a module") };
+        if self.imported.contains_key(&k) { return Some("imports an item") };
+        None
+    }
+
+    // The enums whose variant a bare `name` may be in file `f`: a search, for messages.
+    pub fn variants_named(&self, prog: &Prog, f: FileId, name: Name) -> Buf<DataId> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<DataId> = Buf::new();
+        let k = Key { file: f.0, name };
+        if self.variants.contains_key(&k) {
+            for (d, row) in prog.datas.enumerate() {
+                if row.file == f && prog.variant_named(d, name).is_some() { out.push(d) }
+            };
+            if let Some(&Found::One(d, _)) = self.variants.get(&k) {
+                if !out.contains(&d) { out.push(d) }
+            };
+            return out
+        };
+        for (k, i) in self.imported.iter() {
+            let (true, &Item::Data(d)) = (k.file == f.0, i) else { continue };
+            if prog.variant_named(d, name).is_some() && !out.contains(&d) { out.push(d) }
+        };
+        out
     }
 
     // `use a::m [as bound];`.
@@ -198,6 +295,21 @@ impl Scopes {
         let k = Key { file: f.0, name };
         let here = self.declared.get(&k) ?? self.imported.get(&k) ?? return true;
         *here != i
+    }
+
+    // The name file `f` has for item `i`, one it declares or imports, or the prelude's: a search,
+    // for messages.
+    pub fn name_of(&self, f: FileId, i: Item) -> Option<Name> {
+        for m in [&self.imported, &self.declared] {
+            for (k, v) in m.iter() { if k.file == f.0 && *v == i { return Some(k.name) } }
+        };
+        for (n, v) in self.prelude.iter() { if *v == i { return Some(*n) } };
+        None
+    }
+
+    // Whether more than one enum that file `f` names has a variant `name`.
+    pub fn shares_variant(&self, f: FileId, name: Name) -> Bool {
+        self.variants.get(&Key { file: f.0, name }) is Some(Found::Several)
     }
 
     // Whether file `f` declares or imports item `i`, under any name.

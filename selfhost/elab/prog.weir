@@ -6,17 +6,21 @@
 // A Core W name is made once, when its item is declared, and is what the text prints; between
 // here and there an item is its row's number.
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id, Table};
 use std::map::{HashMap};
 use std::set::{HashSet};
+use std::string::{String};
 use ast::{Abi, Destr, Evaluable, FactOp, Foreign, InlineHint, Kind, Policy, Recv};
 use elab::core::{BlockId, FnId, HandlerId};
-use elab::hir::{FileId, FnRow, TParam as TextParam, TypeId};
-use elab::name::{Name};
+use elab::hir::{Atom, Extent, FileId, FnRow, Linked, TParam as TextParam, TypeId};
+use elab::name::{MAIN, Name, tuple_core};
+use elab::numbers::{DeriveRenumber, Renumber};
 use elab::types::{BoundExpr, BoundId, CapParam, ConstId, DataId, EffectId, LimitId, Term};
-use elab::types::{RowAtom, TyId};
-use table::{List, Span, rows};
+use elab::types::{RowAtom, RowId, TyId};
+use place::{Place};
+use table::{List, Span, after, rows};
 
 pub struct CanonId(pub u32): forget copy;
 
@@ -33,6 +37,7 @@ pub enum Item: forget copy {
     Handler(HandlerId),
     Const(ConstId),
     Limit(LimitId),
+    Row(RowId),
     Canon(CanonId),
     // A `#[builtin]` function: a call of the built-in so named.
     Builtin(Name),
@@ -106,14 +111,15 @@ pub struct Fact: forget copy {
     pub rhs: Term,
     // `V(x) =>`: the variant and the binder.
     pub guard: Option<(DataId, u32, Name)>,
+    // Where it is written.
+    pub whole: Extent,
 }
 
 // What only an `extern` has.
 pub struct Linkage: forget copy {
     pub abi: Abi,
     pub row: Option<List<RowAtom>>,
-    // Its symbol's bytes.
-    pub link: Option<Name>,
+    pub link: Option<Linked>,
 }
 
 pub struct Fn: forget copy {
@@ -123,6 +129,8 @@ pub struct Fn: forget copy {
     pub public: Bool,
     pub test: Bool,
     pub evaluable: Evaluable,
+    pub promised: Bool,
+    pub export: Option<Name>,
     pub inline: Option<InlineHint>,
     pub tparams: Span<TParam>,
     pub caps: List<CapParam>,
@@ -342,6 +350,31 @@ pub struct Limit: forget copy {
     pub expr: BoundExpr,
 }
 
+// `row Name = atoms;`, which only the elaborator knows: Core W has its atoms.
+pub struct NamedRow: forget copy {
+    pub core: Name,
+    pub name: Name,
+    pub order: Order,
+    // Its row in the hir.
+    pub from: u32,
+    pub parts: Span<RowPart>,
+}
+
+// An atom that a named row stands for, those of the rows it names among them.
+pub struct RowPart: forget copy {
+    pub atom: Atom,
+    // Where it is written, and what it names there.
+    pub file: FileId,
+    pub effect: EffectId,
+}
+
+// A named row written in a `with` row.
+pub struct RowUse: forget copy {
+    pub of: RowId,
+    // Type parameters are in scope, one of which may have a name that the row's atoms use.
+    pub generic: Bool,
+}
+
 // `name`, a member of the type whose head is `head` (`Prog::head`).
 struct Member: forget copy {
     head: Head,
@@ -366,6 +399,17 @@ pub struct Declaring: forget copy {
     pub next: Option<u32>,
 }
 
+pub struct Copied {
+    // The use that asks for it, and what is said of it there.
+    pub at: Place,
+    pub note: String,
+    // What it copies, and whether that is std's.
+    pub of: Item,
+    pub std: Bool,
+}
+
+impl Clone for Copied = DeriveClone;
+
 pub struct Prog {
     pub fns: Table<FnId, Fn>,
     pub datas: Table<DataId, Data>,
@@ -374,6 +418,10 @@ pub struct Prog {
     pub consts: Table<ConstId, Const>,
     pub canons: Table<CanonId, Canon>,
     pub limits: Table<LimitId, Limit>,
+    pub named_rows: Table<RowId, NamedRow>,
+    pub row_parts: Buf<RowPart>,
+    // By its file and the byte it starts at.
+    pub row_uses: HashMap<(u32, u32), RowUse>,
     pub tparams: Buf<TParam>,
     pub canon_bounds: Buf<CanonBound>,
     pub params: Buf<Param>,
@@ -392,6 +440,8 @@ pub struct Prog {
     // (elab::number).
     pub given: u32,
     pub firsts: Buf<u32>,
+    // The copies made for a row (elab::rows).
+    pub copies: HashMap<Item, Copied>,
     // Every item by its Core W name.
     items: HashMap<Name, Item>,
     // A type's inherent methods, and its consts.
@@ -409,6 +459,109 @@ pub struct Prog {
     pub late: HashSet<HandlerId>,
     // The items refused: what names one is refused too.
     lost: HashSet<Item>,
+    // The items a fault was told of, and the functions whose bodies it is in (elab::poison).
+    blamed: HashSet<Item>,
+    absent: HashSet<Item>,
+    // Each `impl` of a trait that is at fault itself, by the trait and its target.
+    pub refused: Buf<(EffectId, TyId)>,
+}
+
+impl Clone for Prog = DeriveClone;
+
+// How many rows there are of the tables that the closures of a body are in, and in all the others.
+pub struct Grown: forget copy {
+    pub datas: usize,
+    pub effects: usize,
+    pub handlers: usize,
+    pub canons: usize,
+    pub tparams: usize,
+    pub params: usize,
+    pub fields: usize,
+    pub ops: usize,
+    pub clauses: usize,
+    pub others: usize,
+}
+
+// The rows that the closures of a body are.
+pub struct Added {
+    pub datas: Buf<Data>,
+    pub effects: Buf<Effect>,
+    pub handlers: Buf<Handler>,
+    pub canons: Buf<Canon>,
+    tparams: Buf<TParam>,
+    params: Buf<Param>,
+    fields: Buf<Field>,
+    ops: Buf<Op>,
+    clauses: Buf<Clause>,
+}
+
+impl Renumber for Added = DeriveRenumber;
+
+impl Prog {
+    pub fn grown(&self) -> Grown {
+        let others = 0usize;
+        for n in [
+            self.fns.len(),
+            self.consts.len(),
+            self.limits.len(),
+            self.canon_bounds.len(),
+            self.variants.len(),
+            self.facts.len(),
+            self.names.len(),
+            self.converts.len(),
+            self.provided.len(),
+            self.parents.len(),
+            self.templates.len(),
+            self.installs.len(),
+            self.refused.len(),
+            self.named_rows.len(),
+            self.row_parts.len(),
+            self.row_uses.len(),
+        ] { others +%= n };
+        Grown {
+            datas: self.datas.len(),
+            effects: self.effects.len(),
+            handlers: self.handlers.len(),
+            canons: self.canons.len(),
+            tparams: self.tparams.len(),
+            params: self.params.len(),
+            fields: self.fields.len(),
+            ops: self.ops.len(),
+            clauses: self.clauses.len(),
+            others,
+        }
+    }
+
+    // The rows added since there were `m`.
+    pub fn since(&self, m: Grown) -> Added with Alloc, Panic {
+        Added {
+            datas: after(&self.datas, m.datas),
+            effects: after(&self.effects, m.effects),
+            handlers: after(&self.handlers, m.handlers),
+            canons: after(&self.canons, m.canons),
+            tparams: Buf::from_slice(&self.tparams[m.tparams..]),
+            params: Buf::from_slice(&self.params[m.params..]),
+            fields: Buf::from_slice(&self.fields[m.fields..]),
+            ops: Buf::from_slice(&self.ops[m.ops..]),
+            clauses: Buf::from_slice(&self.clauses[m.clauses..]),
+        }
+    }
+
+    // Adds the lists that another's rows, renumbered, are made of.
+    pub fn append(&mut self, a: &Added) with Alloc {
+        self.tparams.extend_from_slice(&a.tparams);
+        self.params.extend_from_slice(&a.params);
+        self.fields.extend_from_slice(&a.fields);
+        self.ops.extend_from_slice(&a.ops);
+        self.clauses.extend_from_slice(&a.clauses)
+    }
+}
+
+impl Fn {
+    // Whether nothing of the program calls it: `main`, a test or what C calls.
+    pub fn is_root(self) -> Bool {
+        self.test || self.core == MAIN || self.export.is_some()
+    }
 }
 
 impl Prog {
@@ -421,6 +574,9 @@ impl Prog {
             consts: Table::new(),
             canons: Table::new(),
             limits: Table::new(),
+            named_rows: Table::new(),
+            row_parts: Buf::new(),
+            row_uses: HashMap::new(),
             tparams: Buf::new(),
             canon_bounds: Buf::new(),
             params: Buf::new(),
@@ -437,6 +593,7 @@ impl Prog {
             installs: Buf::new(),
             given: 0,
             firsts: Buf::new(),
+            copies: HashMap::new(),
             items: HashMap::new(),
             methods: HashMap::new(),
             assoc_consts: HashMap::new(),
@@ -447,6 +604,9 @@ impl Prog {
             by_kin: HashMap::new(),
             late: HashSet::new(),
             lost: HashSet::new(),
+            blamed: HashSet::new(),
+            absent: HashSet::new(),
+            refused: Buf::new(),
         }
     }
 
@@ -485,6 +645,21 @@ impl Prog {
         let i = self.limits.push(l);
         self.items.insert(l.core, Item::Limit(i));
         i
+    }
+
+    pub fn add_row(&mut self, r: NamedRow) -> RowId with Alloc, Panic {
+        let i = self.named_rows.push(r);
+        self.items.insert(r.core, Item::Row(i));
+        i
+    }
+
+    // The atoms of the named row that a `with` row of file `file` writes at byte `at`; none where that
+    // is another atom.
+    pub fn row_at(&self, file: u32, at: u32) -> &[RowPart] with Panic {
+        match self.row_uses.get(&(file, at)) {
+            Some(u) => rows(&self.row_parts, self.named_rows.at(u.of).parts),
+            None => &[],
+        }
     }
 
     // A `canon` declaration for `for_data`, found again by its trait (`canons_of`) and by its kin
@@ -539,8 +714,38 @@ impl Prog {
         self.lost.insert(i);
     }
 
+    // Whether an item was left out.
+    pub fn lacks(&self) -> Bool {
+        !self.lost.is_empty()
+    }
+
     pub fn is_lost(&self, i: Item) -> Bool {
         self.lost.contains(&i)
+    }
+
+    pub fn blame(&mut self, i: Item) with Alloc {
+        self.blamed.insert(i);
+    }
+
+    pub fn lose_blamed(&mut self) with Alloc {
+        for &i in &self.blamed {
+            self.lost.insert(i);
+        }
+    }
+
+    // The body of function `i` is not judged, nor printed: it stands by its signature.
+    pub fn leave_out(&mut self, i: Item) with Alloc {
+        self.absent.insert(i);
+    }
+
+    // `leave_out` of a function that was lost.
+    pub fn keep_signature(&mut self, i: Item) with Alloc {
+        self.lost.remove(&i);
+        self.absent.insert(i);
+    }
+
+    pub fn is_absent(&self, i: Item) -> Bool {
+        self.absent.contains(&i)
     }
 
     pub fn item(&self, core: Name) -> Option<Item> {
@@ -549,6 +754,27 @@ impl Prog {
 
     pub fn fn_of(&self, f: FnId) -> Fn with Panic {
         *self.fns.at(f)
+    }
+
+    // Whether `f` is a `static`, whose name is its address and which Core W text calls.
+    pub fn is_static(&self, f: FnId) -> Bool with Panic {
+        self.fns.at(f).linkage is Some(Linkage { link: Some(Linked::Static { .. }), .. })
+    }
+
+    // The symbol of the C function `f` is, if it is one.
+    pub fn symbol(&self, f: FnId) -> Option<Name> with Panic {
+        let f = self.fns.at(f);
+        match f.linkage {
+            Some(Linkage { link: Some(Linked::Symbol(s)), .. }) => Some(s),
+            Some(_) => None,
+            None => f.export,
+        }
+    }
+
+    // Whether `d` is a struct of `std::tuple`, which a program writes `(A, B)`.
+    pub fn is_tuple(&self, d: DataId) -> Bool with Panic {
+        let core = self.data(d).core;
+        (2..=6).iter().any(|n| tuple_core(n) == core)
     }
 
     pub fn data(&self, d: DataId) -> Data with Panic {
@@ -664,6 +890,12 @@ impl Prog {
 
     pub fn assoc_const(&self, head: Head, name: Name) -> Option<ConstId> {
         self.assoc_consts.get(&Member { head, name }).copied()
+    }
+
+    // `c` is an associated const of a type: its head, found by looking at each.
+    pub fn home_of(&self, c: ConstId) -> Option<Head> {
+        for (m, &d) in &self.assoc_consts { if c == d { return Some(m.head) } };
+        None
     }
 
     // Trait `e` requires or provides a method named `name`.

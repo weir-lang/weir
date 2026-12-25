@@ -6,9 +6,11 @@ use elab::cx::{Cx, Loop};
 use elab::hir;
 use elab::hir::{ExprId};
 use elab::lower::{as_block, block, block_here, expr, scoped};
-use elab::name::{Name};
+use elab::name::{Fresh, Name};
 use elab::op::{operands};
+use elab::show;
 use elab::types::{BOOL, NEVER, Ty, TyId, UNIT};
+use elab::uses;
 use refuse::{Refuse};
 use table::{Span};
 
@@ -76,6 +78,12 @@ fn chosen(
     cx.expect(want, n)
 }
 
+// Ends the innermost loop: its label in Core W, and whether a `break` leaves it.
+fn left(cx: &mut Cx) -> (Option<Name>, Bool) with Panic {
+    let l = cx.here.loops.pop().expect("the loop is open");
+    (if l.label.is_some() { l.label } else { l.named }, l.broken)
+}
+
 pub fn loop_(cx: &mut Cx, label: Option<Name>, b: hir::Block, want: Option<TyId>) -> NodeId with
     Alloc,
     Panic,
@@ -84,9 +92,9 @@ pub fn loop_(cx: &mut Cx, label: Option<Name>, b: hir::Block, want: Option<TyId>
     let ty = cx.wanted(want);
     cx.here.loops.push(Loop { label, ty, broken: false });
     let (b, _) = block(cx, b, None);
-    let l = cx.here.loops.pop().expect("the loop is open");
+    let (label, broken) = left(cx);
     // One nothing leaves never ends; what a `break` answers may not be known yet.
-    let ty = if cx.form_of(ty) is Ty::Var(_) && !l.broken { NEVER } else { ty };
+    let ty = if cx.form_of(ty) is Ty::Var(_) && !broken { NEVER } else { ty };
     cx.mk(Node::Loop(label, b), ty)
 }
 
@@ -100,7 +108,7 @@ pub fn while_(cx: &mut Cx, label: Option<Name>, c: ExprId, b: hir::Block) -> Nod
     let c = scoped(cx, c, Some(BOOL));
     cx.unify(BOOL, cx.ty(c));
     let (b, _) = block(cx, b, Some(UNIT));
-    cx.here.loops.pop();
+    let (label, _) = left(cx);
     let out = cx.mk(Node::Break(None, None, false), NEVER);
     let at = cx.here.stmts.len();
     let out = cx.block_from(at, Some(out));
@@ -116,7 +124,7 @@ pub fn while_let(cx: &mut Cx, label: Option<Name>, m: ExprId) -> NodeId with All
     let s = cx.begin();
     let step = expr(cx, m, Some(UNIT));
     cx.end(s);
-    cx.here.loops.pop();
+    let (label, _) = left(cx);
     let b = cx.block_from(from, Some(step));
     cx.mk(Node::Loop(label, b), UNIT)
 }
@@ -127,10 +135,14 @@ pub fn count(cx: &mut Cx, c: hir::Count) -> NodeId with Alloc, Panic, Refuse {
     cx.here.loops.push(Loop { label: c.label, ty: UNIT, broken: false });
     let depth = cx.open();
     let var = cx.bind(c.var, ty);
+    // It is the first name of the loop, but one that lowering counts by is in no text.
+    if !cx.names.text(c.var).starts_with(b"__") {
+        uses::binder(cx, cx.spelled(c.var, cx.hir.site))
+    };
     let (body, _) = block_here(cx, c.body, Some(UNIT), false);
     cx.close(depth);
-    cx.here.loops.pop();
-    cx.mk(Node::For { label: c.label, var, lo, hi, inclusive: c.inclusive, body }, UNIT)
+    let (label, _) = left(cx);
+    cx.mk(Node::For { label, var, lo, hi, inclusive: c.inclusive, body }, UNIT)
 }
 
 // What a `return` or a `break` answers, as its target's type takes it.
@@ -150,19 +162,66 @@ pub fn return_(cx: &mut Cx, v: Option<ExprId>) -> NodeId with Alloc, Panic, Refu
     cx.mk(Node::Return(n, false), NEVER)
 }
 
+// The loop an exit leaves: the one `label` names, else the innermost the program wrote.
+fn target(cx: &Cx, label: Option<Name>) -> Option<usize> with Panic {
+    for i in (0..cx.here.loops.len()).iter().rev() {
+        let l = cx.here.loops[i];
+        if if label.is_some() { l.label == label } else { !is_round(cx, l) } { return Some(i) }
+    };
+    None
+}
+
+// Whether `l` is the round that the tests of a condition share an `else` by.
+fn is_round(cx: &Cx, l: Loop) -> Bool {
+    if let Some(n) = l.label { cx.names.made_as(n) is Some((Fresh::Else, _)) } else { false }
+}
+
+// The label in Core W of an exit written with `label` that leaves loop `at`.
+fn label_of(cx: &mut Cx, label: Option<Name>, at: Option<usize>) -> Option<Name> with Alloc, Panic {
+    if label.is_some() { return label };
+    let at = at?;
+    if at + 1 == cx.here.loops.len() { return None };
+    let l = cx.here.loops[at];
+    // One around another that the program wrote is no exit's without a label.
+    if l.label.is_some() { return l.label };
+    let named = cx.names.fresh(Fresh::Loop, u32::try_from(at).expect("few loops"));
+    cx.here.loops[at].named = Some(named);
+    Some(named)
+}
+
+pub fn continue_(cx: &mut Cx, label: Option<Name>) -> NodeId with Alloc, Panic {
+    let at = target(cx, label);
+    if at.is_none() { outside(cx, "continue", label) };
+    let label = label_of(cx, label, at);
+    cx.mk(Node::Continue(label), NEVER)
+}
+
+// Tells of an exit that leaves no loop around it.
+fn outside(cx: &mut Cx, what: Str, label: Option<Name>) with Alloc, Panic {
+    if let Some(l) = label {
+        let l = show::name(cx, l);
+        let text = f"`{what} '{l}` has no enclosing loop `'l` in this body";
+        cx.told_below("W-Exit", text)
+    } else {
+        cx.told_below("W-Exit", f"`{what}` is outside any `loop` in this body")
+    }
+}
+
 pub fn break_(cx: &mut Cx, label: Option<Name>, v: Option<ExprId>) -> NodeId with
     Alloc,
     Panic,
     Refuse,
 {
-    let i = cx.here.loops.len();
-    let to = loop {
-        i -= 1;
-        let l = cx.here.loops[i];
-        if label.is_none() || l.label == label { break l.ty }
+    let at = target(cx, label);
+    let to = if let Some(i) = at {
+        cx.here.loops[i].ty
+    } else {
+        outside(cx, "break", label);
+        cx.fresh_ty()
     };
+    let label = label_of(cx, label, at);
     let n = exit(cx, v, to);
     let ends = if let Some(n) = n { cx.form(n) is Ty::Never } else { false };
-    if !ends { cx.here.loops[i].broken = true };
+    if let (false, Some(i)) = (ends, at) { cx.here.loops[i].broken = true };
     cx.mk(Node::Break(label, n, false), NEVER)
 }

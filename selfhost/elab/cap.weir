@@ -7,16 +7,23 @@
 // also gives the trait's associated types. Asking whether one is there (`resolves`) follows the
 // impls' own bounds; using one does not, the program being accepted.
 use std::buf::{Buf};
-use ast::{RegionCap};
-use elab::core::{Cap, Node, NodeId, WithCanon};
-use elab::cx::{Bound, Cx};
+use std::string::{Display, String, joined};
+use ast::{Foreign, RegionCap};
+use diag::{Diagnostic, FixClass, Note};
+use elab::core::{Cap, FnId, Node, NodeId, WithCanon};
+use elab::cx::{Bound, Cx, Instance, Lack};
+use elab::fault::{Rule};
+use elab::hir::{After, FnRow, RowEnd};
 use elab::infer::{Lit};
-use elab::name::{ALLOC, FREE, Name, PANIC};
+use elab::name::{ALLOC, FREE, HEAP, HOME, MAIN, Name, PANIC, THROW};
 use elab::place::{bind_types};
-use elab::prog::{Kin, Sort, TParam};
+use elab::naming::{renumber};
+use elab::prog::{Effect, Fn, HandlerText, Item, Kin, PRELUDE, Sort, TParam};
 use elab::rowtab::{Row, row_here, supplies};
-use elab::types::{Binds, CapParam, EffectId, NO_BOUND, NO_TYS, Region, Ty, TyId};
-use refuse::{Refuse};
+use elab::show;
+use elab::sig::{head};
+use elab::types::{Binds, CapParam, EffectId, NO_BOUND, NO_TYS, Region, STR, Ty, TyId};
+use place::{Place};
 use table::{List, Span, rows};
 
 // A canonical installation a construct needs around it, the outermost first.
@@ -29,6 +36,10 @@ pub struct Installed: forget copy {
 
 // How many impls deep `resolves` follows their bounds; past it a bound is taken as holding.
 const DEPTH: u32 = 8;
+
+// What one search for an impl may spend, with those it makes in turn through the impls' bounds,
+// each the size of its `Self`, as Core W's does (docs/core.md R-Canon clause 13).
+const SPENDS: usize = 8192;
 
 // Whether `e` serves a region: `Alloc` and `Free`.
 pub fn serves_region(cx: &Cx, e: EffectId) -> Bool with Panic {
@@ -57,18 +68,452 @@ pub fn panic_cap(cx: &mut Cx) -> Option<Cap> with Alloc, Panic {
     Some(find(cx, e, NO_TYS, Region::Ambient)?.cap)
 }
 
-// `find`, for a form that `weir check` accepted, so one is in scope.
-pub fn need(cx: &mut Cx, e: EffectId, args: List<TyId>, region: Region) -> Bound with
-    Alloc,
-    Panic,
-    Refuse,
-{
+// `find`, for a use that needs one: with none in scope that is a fault, and what is answered stands
+// for the capability it lacks.
+pub fn need(cx: &mut Cx, e: EffectId, args: List<TyId>, region: Region) -> Bound with Alloc, Panic {
     if let Some(c) = find(cx, e, args, region) { return c };
+    let region = if serves_region(cx, e) { Some(region) } else { None };
+    absent(cx, Need { effect: e, args, region, op: None });
     let name = cx.prog.effect(e).name;
-    // An operand looked at apart is not told the region expected, which may be the one served.
-    if !cx.infer.on_trial() { cx.later_of("the capability of", name) };
     let (cap, name) = (Cap::Name(name), Some(name));
-    Bound { cap, name, written: false, effect: e, args, region: None, owner: None, depth: 0 }
+    let instance = Instance { cap, with: None };
+    Bound {
+        cap,
+        name,
+        written: false,
+        effect: e,
+        args,
+        region: None,
+        owner: None,
+        depth: 0,
+        instance,
+    }
+}
+
+// The `Panic` in scope, for a use that has no form without one.
+pub fn need_panic(cx: &mut Cx) -> Cap with Alloc, Panic {
+    need(cx, cx.prelude_effect(PANIC), NO_TYS, Region::Ambient).cap
+}
+
+// A capability that a use needs.
+pub struct Need: forget copy {
+    pub effect: EffectId,
+    pub args: List<TyId>,
+    // What an `Alloc` or a `Free` is to serve.
+    pub region: Option<Region>,
+    // The op performed on it.
+    pub op: Option<Name>,
+}
+
+impl Need {
+    // The prelude's `effect`, which takes no arguments and serves no region.
+    pub fn of(effect: EffectId) -> Need {
+        Need { effect, args: NO_TYS, region: None, op: None }
+    }
+}
+
+// Tells at the expression being lowered that no capability in scope is `n`.
+pub fn absent(cx: &mut Cx, n: Need) with Alloc, Panic {
+    // What an argument at fault makes missing is its doing, or an `impl` that is itself refused.
+    if is_wrong(cx, n.args) || refused(cx, n) { return };
+    let text = absence(cx, n);
+    // A trait's method whose row names an effect with type parameters is refused at its declaration.
+    let whole = cx.types.tys(n.args).len() == arity(cx, cx.prog.effect(n.effect).tparams);
+    if !whole { return cx.told_below("R-Canon", &text) };
+    // A `const` is in the root's scope, which has at compile time less than at run time.
+    if let Some(Item::Const(c)) = cx.prog.item(cx.here.unit) {
+        if cx.scopes.is_prelude(cx.prog.effect(n.effect).core) {
+            let (of, e) = (show::item(cx, Item::Const(c)), show::item(cx, Item::Effect(n.effect)));
+            return cx.told_below(
+                "R-Bound",
+                f"the initialiser of `{of}` uses `{e}`, which the compile-time root does not supply: it supplies only `Alloc` and `Free` over `ct`, and `Panic`",
+            )
+        }
+    };
+    lacks(cx, cx.hir.site, n, &text)
+}
+
+// Whether `n` is a trait that an `impl` at fault, of a type of the form of its `Self`, is of.
+fn refused(cx: &Cx, n: Need) -> Bool with Panic {
+    let Some(&t) = cx.types.tys(n.args).first() else { return false };
+    let t = cx.infer.shallow(&cx.types, t);
+    cx.prog.refused.iter().any(
+        |&(e, of)| e == n.effect
+            && match (cx.types.get(t), cx.types.get(of)) {
+                (Ty::Named(a, _, _), Ty::Named(b, _, _)) => a == b,
+                (Ty::Named(_, _, _), of) => of is Ty::Param(_),
+                (_, Ty::Named(_, _, _)) => false,
+                _ => true,
+            },
+    )
+}
+
+// What says that no capability in scope is `n`.
+pub fn absence(cx: &Cx, n: Need) -> String with Alloc, Panic {
+    let what = show::effect(cx, n.effect, n.args);
+    if let Some(r) = served_name(cx, n.region) {
+        return String::from_fmt(f"no `{what}` capability serving region `{r}` in scope")
+    };
+    if !iterates_slice(cx, n) { return String::from_fmt(f"no `{what}` capability in scope") };
+    String::from_fmt(
+        f"no `{what}` capability in scope: a slice is no iterator; loop over it, `for x in s`, or make an iterator of it, `s.iter()`",
+    )
+}
+
+// Whether a type among `args` is of something at fault.
+pub fn is_wrong(cx: &Cx, args: List<TyId>) -> Bool with Panic {
+    cx.types.tys(args).iter().any(|&t| cx.form_of(t) is Ty::Wrong)
+}
+
+fn iterates_slice(cx: &Cx, n: Need) -> Bool with Panic {
+    if cx.names.text(cx.prog.effect(n.effect).name) != b"Iterator" { return false };
+    cx.types.tys(n.args).iter().any(
+        |&t| match cx.form_of(t) {
+            Ty::Borrow(_, u, _) => cx.form_of(u) is Ty::Slice(_),
+            _ => false,
+        },
+    )
+}
+
+// The name of a region to be served that is not the one everything is in unless told otherwise.
+pub fn served_name(cx: &Cx, r: Option<Region>) -> Option<String> with Alloc, Panic {
+    let n = match cx.infer.region(r?) {
+        Region::Named(n) => n,
+        Region::Heap => HEAP,
+        Region::Home => HOME,
+        _ => return None,
+    };
+    Some(show::name(cx, n))
+}
+
+// The effects of the prelude that the root gives no program.
+const UNGIVEN: [&[u8]; 5] = [b"Isa", b"Sse42", b"Avx2", b"Bmi2", b"Avx512"];
+
+// The instruction sets among them: the op of `Cpu` that says the processor has it, and the handler
+// that is then installed.
+const FEATURES: [(&[u8], Str, Str); 4] = [
+    (b"Sse42", "sse42", "HasSse42"),
+    (b"Avx2", "avx2", "HasAvx2"),
+    (b"Bmi2", "bmi2", "HasBmi2"),
+    (b"Avx512", "avx512", "HasAvx512"),
+];
+
+// Tells at `at` that `n`, which is not in scope, is needed there, as `text` says, with the row atom
+// that gives it or else what does. What one function, closure or handler lacks is told once
+// (docs/surface.md §12), by `fold`.
+pub fn lacks<T: Display>(cx: &mut Cx, at: Place, n: Need, text: &T) with Alloc, Panic {
+    let d = Diagnostic::error(Rule::Cap.name(), at, text);
+    let advice = None;
+    if let (false, Some(f)) = (is_trait(cx, n.effect), reader(cx)) {
+        let r = cx.prog.fn_of(f);
+        if r.is_root() && !given_by_root(cx, r, n.effect) {
+            advice = Some(root_advice(cx, r, n.effect))
+        } else if let Some((e, atom)) = r.from.and_then(|t| row_atom(cx, t, n)) {
+            let named = cx.hir.fn_row(r.from.expect("its text")).name;
+            let title = String::from_fmt(f"add `{atom}` to the row of `{show::name(cx, named)}`");
+            let class = if r.is_root() || r.public {
+                FixClass::Suggestion
+            } else {
+                FixClass::Applicable
+            };
+            d = added(d, at.file, e, &atom, &title, class)
+        }
+    };
+    let open = false;
+    for i in 0..cx.types.tys(n.args).len() {
+        let t = cx.types.tys(n.args)[i];
+        if cx.infer.open(&mut cx.types, t, false) { open = true }
+    };
+    // Which instance of an effect with type parameters an op is of, its operands say.
+    let unsaid = n.op.is_some()
+        && !is_trait(cx, n.effect)
+        && arity(cx, cx.prog.effect(n.effect).tparams) != 0;
+    let cap = if open || unsaid {
+        None
+    } else {
+        let what = show::effect(cx, n.effect, n.args);
+        if let Some(r) = served_name(cx, n.region) {
+            what.push_str(" in ");
+            what.push_fmt(&r)
+        };
+        Some(what)
+    };
+    let by = n.op.map(|o| show::name(cx, o));
+    cx.here.lacks.push(Lack { fault: cx.faults.len(), cap, by, within: cx.here.closure, advice });
+    cx.report(d)
+}
+
+// `d` with the fix `title`, which adds `atom` to the row that ends at `e` in file `file`.
+pub fn added(
+    d: Diagnostic,
+    file: u32,
+    e: RowEnd,
+    atom: &String,
+    title: &String,
+    class: FixClass,
+) -> Diagnostic with Alloc {
+    let (at, text) = inserted(file, e, atom);
+    d.fix(title, class, at, &text)
+}
+
+// What adds `atom` to the row that ends at `e` in file `file`, and where.
+pub fn inserted(file: u32, e: RowEnd, atom: &String) -> (Place, String) with Alloc {
+    let text = match e.after {
+        After::Atom => String::from_fmt(f", {atom}"),
+        After::Head => String::from_fmt(f" with {atom}"),
+        After::Space => String::from_fmt(f"with {atom} "),
+    };
+    (Place { file, lo: e.at, hi: e.at }, text)
+}
+
+// The function being read, where that is outside its closures.
+fn reader(cx: &Cx) -> Option<FnId> {
+    if cx.here.closure.is_some() { return None };
+    match cx.prog.item(cx.here.unit)? {
+        Item::Fn(f) => Some(f),
+        _ => None,
+    }
+}
+
+// Whether the root of `f` gives `e`: an effect of its own or, to `main`, a foreign one that a `link`
+// handler answers.
+fn given_by_root(cx: &Cx, f: Fn, e: EffectId) -> Bool with Panic {
+    for (k, r) in cx.prog.effects.enumerate() {
+        if is_given(cx, *r) && cx.prog.includes(k, e) { return true }
+    };
+    f.core == MAIN && cx.prog.handlers.iter().any(|h| h.effect == e && is_link(h.foreign))
+}
+
+// Whether `r` is an effect of the prelude that a root supplies.
+fn is_given(cx: &Cx, r: Effect) -> Bool with Panic {
+    r.order.file == PRELUDE.file
+        && r.of_trait.is_none()
+        && !UNGIVEN.contains(&cx.names.text(r.name))
+}
+
+// Brings in scope what a `const`'s value may name: `Alloc`, `Free` and `Panic`, which it is
+// evaluated with, and the rest of a root's, which Core W refuses there and says why.
+pub fn bind_comptime(cx: &mut Cx) with Alloc, Panic {
+    let given: Buf<EffectId> = Buf::new();
+    for (k, r) in cx.prog.effects.enumerate() {
+        // The prelude's are the first.
+        if r.order.file != PRELUDE.file { break };
+        if is_given(cx, *r) { given.push(k) }
+    };
+    let own = [cx.prelude_effect(ALLOC), cx.prelude_effect(FREE), cx.prelude_effect(PANIC)];
+    given.retain(|e| !own.contains(e));
+    // The innermost serves.
+    given.extend_from_slice(&own);
+    let throw = cx.prelude_effect(THROW);
+    for &effect in &given {
+        let name = cx.prog.effect(effect).name;
+        let args = if effect == throw { cx.types.list(&[STR]) } else { NO_TYS };
+        cx.bind_cap(CapParam { name, effect, args, region: None, bound: NO_BOUND, reserve: false })
+    }
+}
+
+fn is_link(f: Option<Foreign>) -> Bool {
+    f is Some(Foreign::Link)
+}
+
+// What gives `e` to `f`, which the root runs and gives no `e`.
+fn root_advice(cx: &Cx, f: Fn, e: EffectId) -> String with Alloc, Panic {
+    let name = show::name(cx, cx.hir.fn_row(f.from.expect("its text")).name);
+    let effect = show::item(cx, Item::Effect(e));
+    let text = cx.names.text(cx.prog.effect(e).name);
+    if let Some((_, op, handler)) = FEATURES.iter().find(|x| x.0 == text).copied() {
+        return String::from_fmt(
+            f"the root supplies `{name}` no `{effect}`, which is the proof that the CPU has it: ask, then install it, `if Cpu.{op}() {{ with {handler} {{ … }} }}`",
+        )
+    };
+    let named: Buf<String> = Buf::new();
+    for (i, h) in cx.prog.handlers.enumerate() {
+        if h.effect != e || is_link(h.foreign) { continue };
+        let there = cx.scopes.names_item(cx.here.file, Item::Handler(i));
+        if there || cx.scopes.is_prelude(h.core) {
+            named.push(String::from_fmt(f"`{show::item(cx, Item::Handler(i))}`"))
+        }
+    };
+    named.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    let which = if named.is_empty() {
+        String::new()
+    } else {
+        String::from_fmt(f" (in scope: {joined(&named[..], ", ")})")
+    };
+    String::from_fmt(
+        f"the root supplies `{name}` no `{effect}`; install a handler: `with <H> {{ … }}`{which}",
+    )
+}
+
+// The atom that gives `n` to `f`, and where it goes; none where the entry's file does not write it
+// so, or the row has one of its name.
+pub fn row_atom(cx: &mut Cx, f: FnRow, n: Need) -> Option<(RowEnd, String)> with Alloc, Panic {
+    let row = cx.hir.fn_row(f);
+    let end = row.row_end?;
+    if served_name(cx, n.region).is_some() { return None };
+    let name = spelling(cx, Item::Effect(n.effect))?;
+    for a in rows(&cx.hir.atoms, row.row) {
+        if (a.name ?? cx.hir.last(a.effect).0) == name { return None }
+    };
+    let out = show::name(cx, name);
+    let given = cx.types.tys(n.args).len();
+    if given != arity(cx, cx.prog.effect(n.effect).tparams) { return None };
+    let args = cx.infer.settle_all(&mut cx.types, n.args);
+    if filled(cx, n.effect, NO_TYS) != args {
+        out.push('<');
+        for i in 0..given {
+            if i != 0 { out.push_str(", ") };
+            if !plain(cx, cx.types.tys(args)[i], &mut out) { return None }
+        };
+        out.push('>')
+    };
+    Some((end, out))
+}
+
+// The name of the entry's own item or the prelude's; none of the row of a type parameter's bound,
+// which only `F::E` names.
+fn spelling(cx: &Cx, i: Item) -> Option<Name> with Panic {
+    let (core, file, name) = match i {
+        Item::Effect(e) if cx.rowful.is_stand_in(e) => return None,
+        Item::Effect(e) => (cx.prog.effect(e).core, cx.prog.effect(e).file, cx.prog.effect(e).name),
+        Item::Data(d) => (cx.prog.data(d).core, cx.prog.data(d).file, cx.prog.data(d).name),
+        _ => return None,
+    };
+    if cx.scopes.is_prelude(core) || file.0 == 0 { Some(name) } else { None }
+}
+
+// Adds type `t` to a row's atom; `false` for one that a row does not write plainly.
+fn plain(cx: &Cx, t: TyId, out: &mut String) -> Bool with Alloc, Panic {
+    match cx.form_of(t) {
+        Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str => {
+            out.push_fmt(&show::shown(cx, t));
+            true
+        },
+        Ty::Named(d, None, args) => {
+            let Some(n) = spelling(cx, Item::Data(d)) else { return false };
+            out.push_utf8_lossy(cx.names.text(n));
+            if cx.types.tys(args).is_empty() { return true };
+            out.push('<');
+            for &a in cx.types.tys(args), k in 0.. {
+                if k != 0 { out.push_str(", ") };
+                if !plain(cx, a, out) { return false }
+            };
+            out.push('>');
+            true
+        },
+        _ => false,
+    }
+}
+
+// Says of each capability found missing since fault `from` that calling `f` needs it.
+pub fn needed_by(cx: &mut Cx, from: usize, f: FnId) with Alloc, Panic {
+    if from == cx.faults.len() { return };
+    let by = show::callee(cx, f);
+    for d in &mut cx.faults[from..] {
+        if d.code != Rule::Cap.name() { continue };
+        d.text.push_fmt(f", which `{by}` needs");
+        let text = d.text.as_bytes();
+        if text.find(b"<_").is_none() && text.find(b", _").is_none() { continue };
+        // Inference does not wait for a later use to pick the capability's type.
+        d.text.push_str(
+            "; the type `_` is not known at this call, as inference does not read a later use: write it, on the `let` (`let m: Mutex<HashMap<char, usize>> = …`) or as the call's type arguments (`HashMap::<char, usize>::new()`)",
+        )
+    };
+    for l in &mut cx.here.lacks { if from <= l.fault { l.by = Some(String::from_fmt(&by)) } }
+}
+
+// Says what supplies the capability last found missing.
+pub fn advise(cx: &mut Cx, advice: String) with Alloc {
+    if let Some(l) = cx.here.lacks.last_mut() { l.advice = Some(advice) }
+}
+
+// Why a stored closure's body has not the capabilities around it.
+pub const STORED: Str = "a stored closure is supplied its row per call, by effect, where it is pulled: it names no capability, its `Alloc` or `Free` serves the region its puller's serves, and its row holds no effect that lends";
+
+// Says so of each capability found missing in a stored closure, since fault `from`; one whose notes
+// show which is meant (`closure::same_caps`) needs no more.
+pub fn in_stored(cx: &mut Cx, from: usize) with Alloc, Panic {
+    for d in &mut cx.faults[from..] {
+        if d.code != Rule::Cap.name() || !d.notes.is_empty() { continue };
+        if d.text.as_bytes().ends_with(STORED.as_bytes()) { continue };
+        d.text.push_str("; ");
+        d.text.push_str(STORED)
+    }
+}
+
+// Ends an item: the uses in one function, closure or handler of one capability it lacks become one
+// fault, at the first of them, which says how many others there are and notes each.
+pub fn fold(cx: &mut Cx) with Alloc, Panic {
+    if cx.here.lacks.is_empty() { return };
+    let all: Buf<Lack> = replace(&mut cx.here.lacks, Buf::new());
+    let gone: Buf<usize> = Buf::new();
+    let seen: Buf<Bool> = Buf::new();
+    seen.resize(all.len(), false);
+    for i in 0..all.len() {
+        if seen[i] { continue };
+        let uses: Buf<usize> = Buf::new();
+        for j in i..all.len() {
+            if j != i && (seen[j] || !alike(&all[i], &all[j])) { continue };
+            seen[j] = true;
+            uses.push(j)
+        };
+        uses.sort_by_key(|&j| (cx.faults[all[j].fault].at.lo, cx.faults[all[j].fault].at.hi));
+        let first = &all[uses[0]];
+        let others: Buf<usize> = Buf::new();
+        let last = cx.faults[first.fault].at;
+        for &j in &uses[1..] {
+            let at = cx.faults[all[j].fault].at;
+            gone.push(all[j].fault);
+            // An interpolated literal's calls are one use.
+            if at != last { others.push(j) };
+            last = at
+        };
+        if let (false, Some(cap)) = (others.is_empty(), &first.cap) {
+            let n = others.len();
+            let (noun, verb) = if n == 1 { ("use", "needs") } else { ("uses", "need") };
+            let unit = unit_name(cx, first);
+            cx.faults[first.fault].text.push_fmt(f"; {n} other {noun}{unit} {verb} `{cap}` too");
+            for &j in &others {
+                let at = cx.faults[all[j].fault].at;
+                let text = match &all[j].by {
+                    Some(by) => String::from_fmt(f"`{by}` needs `{cap}` here too"),
+                    None => String::from_fmt(f"`{cap}` is needed here too"),
+                };
+                cx.faults[first.fault].notes.push(Note { at, text });
+                if cx.faults[first.fault].fixes.is_empty() {
+                    let fixes = replace(&mut cx.faults[all[j].fault].fixes, Buf::new());
+                    cx.faults[first.fault].fixes = fixes
+                }
+            }
+        };
+        if let Some(a) = &first.advice { cx.faults[first.fault].text.push_fmt(f"; {a}") }
+    };
+    if gone.is_empty() { return };
+    renumber(cx, &gone[..]);
+    let told = replace(&mut cx.faults, Buf::new());
+    for d in told.into_iter(), k in 0usize.. { if !gone.contains(&k) { cx.faults.push(d) } }
+}
+
+// Whether two uses lack one capability in one body.
+fn alike(a: &Lack, b: &Lack) -> Bool {
+    let (Some(x), Some(y)) = (&a.cap, &b.cap) else { return false };
+    a.within == b.within && x.as_bytes() == y.as_bytes()
+}
+
+// ` in …`, where use `l` is.
+fn unit_name(cx: &Cx, l: &Lack) -> String with Alloc, Panic {
+    if l.within.is_some() { return String::from_str(" in this closure") };
+    match cx.prog.item(cx.here.unit) {
+        Some(Item::Fn(f)) => if let Some(r) = cx.prog.fn_of(f).from {
+            return String::from_fmt(f" in `{show::name(cx, cx.hir.fn_row(r).name)}`")
+        },
+        Some(Item::Handler(h)) => if let HandlerText::Handler(i) = cx.prog.handler(h).from {
+            let name = cx.hir.handlers[usize::from(i)].name;
+            return String::from_fmt(f" in handler `{show::name(cx, name)}`")
+        },
+        _ => (),
+    };
+    String::new()
 }
 
 // How a perform names capability `c`.
@@ -149,7 +594,36 @@ fn resolves(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: u32) -> Bool with
 
 // Whether a canonical impl of trait `e` serves `want`, `Self` first, and unifies them with its
 // arguments; with `depth`, only one whose bounds resolve too. On `false` inference is as it was.
+//
+// A search that spends all it may unifies nothing and is taken to serve: Core W's own then reports
+// that it does not end.
 pub fn canonical(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: Option<u32>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if cx.search.is_some() { return searched(cx, e, want, depth) };
+    let s = cx.infer.trial();
+    cx.search = Some(SPENDS);
+    let ok = searched(cx, e, want, depth);
+    let spent = cx.search == Some(0);
+    cx.search = None;
+    if spent {
+        cx.infer.undo(s);
+        let (tr, this) = (show::item(cx, Item::Effect(e)), show::shown(cx, cx.types.tys(want)[0]));
+        for i in 1..cx.types.tys(want).len() {
+            cx.infer.explain(
+                &cx.types,
+                cx.types.tys(want)[i],
+                f"the associated types of `{tr}` for `{this}` cannot be inferred: finding its impl through the impls' bounds did not end within the limit (core.md R-Canon clause 13: {SPENDS} type constructors matched)",
+            )
+        };
+        return true
+    };
+    cx.infer.keep(s);
+    ok
+}
+
+fn searched(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: Option<u32>) -> Bool with
     Alloc,
     Panic,
 {
@@ -157,9 +631,14 @@ pub fn canonical(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: Option<u32>)
     match cx.types.get(this) {
         Ty::Param(p) => return bounded(cx, e, p, want),
         Ty::Var(_) => return serves_literal(cx, e, this),
-        Ty::Never => return false,
+        Ty::Never | Ty::Wrong => return false,
         _ => (),
     };
+    let left = cx.search ?? SPENDS;
+    let whole = cx.infer.resolve(&mut cx.types, this);
+    left -= cx.types.size(whole, left);
+    cx.search = Some(left);
+    if left == 0 { return true };
     let kin = cx.kin(e, this);
     let next = cx.prog.kin_of(kin);
     loop {
@@ -191,10 +670,67 @@ pub fn canonical(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: Option<u32>)
     }
 }
 
+// The type parameters, and what they are, of the impl over `reflect` types that serves trait `e` at
+// `want`, whose first type is its `Self`; `None` where one of its own does.
+pub fn reflecting(cx: &mut Cx, e: EffectId, want: List<TyId>) -> Option<(
+    Span<TParam>,
+    List<TyId>,
+)> with Alloc, Panic {
+    let kin = cx.kin(e, cx.types.tys(want)[0]);
+    kin.for_data = None;
+    let next = cx.prog.kin_of(kin);
+    while let Some(id) = next {
+        let c = cx.prog.canon(id);
+        next = c.kin;
+        if !rows(&cx.prog.tparams, c.tparams).iter().any(|p| p.reflect.is_some()) { continue };
+        let s = cx.infer.trial();
+        let b = fresh(cx, c.tparams);
+        let got = cx.types.subst_all(c.args, &b);
+        let targs: Buf<TyId> = Buf::new();
+        let serves = cx.infer.matches(&cx.types, want, got);
+        if serves { for &(_, t) in &b.types { targs.push(cx.infer.resolve(&mut cx.types, t)) } };
+        cx.infer.undo(s);
+        if serves { return Some((c.tparams, cx.types.list(&targs))) }
+    };
+    None
+}
+
 // Whether type `t` may be one an impl for `of`, no struct or enum, serves, by their outermost
 // forms alone.
 fn may_match(cx: &Cx, t: TyId, of: TyId) -> Bool with Panic {
     cx.types.get(of) is Ty::Param(_) || !(cx.types.get(t) is Ty::Named(_, _, _))
+}
+
+// Whether trait `e` has an impl whose target is of the form of `t`, whatever its arguments are.
+pub fn may_serve(cx: &mut Cx, e: EffectId, t: TyId) -> Bool with Alloc, Panic {
+    let t = cx.infer.shallow(&cx.types, t);
+    let of = head(cx, t);
+    let next = cx.prog.canons_of(e);
+    while let Some(id) = next {
+        let c = cx.prog.canon(id);
+        next = c.next;
+        let target = cx.types.tys(c.args)[0];
+        if cx.types.get(target) is Ty::Param(_) || head(cx, target) == of { return true }
+    };
+    false
+}
+
+// Whether method `f` is one of a receiver of type `this`, and what its row takes resolves there.
+pub fn serves_method(cx: &mut Cx, f: FnId, this: TyId) -> Bool with Alloc, Panic {
+    let sig = cx.prog.fn_of(f);
+    let s = cx.infer.trial();
+    let b = fresh(cx, sig.tparams);
+    let recv = cx.types.subst(rows(&cx.prog.params, sig.params)[0].ty, &b);
+    let recv = cx.types.stripped(recv);
+    let ok = cx.unify(recv, this);
+    for i in 0..cx.types.caps.at(sig.caps).len() {
+        let c = cx.types.caps.at(sig.caps)[i];
+        let args = cx.types.subst_all(c.args, &b);
+        let args = filled(cx, c.effect, args);
+        ok = ok && resolves(cx, c.effect, args, DEPTH)
+    };
+    cx.infer.undo(s);
+    ok
 }
 
 // The parameters `ps` at variables.
@@ -288,45 +824,71 @@ fn bounds_hold(cx: &mut Cx, ps: Span<TParam>, b: &Binds, depth: u32) -> Bool wit
         let p = rows(&cx.prog.tparams, ps)[i];
         for k in 0..p.canon.count() {
             let c = rows(&cx.prog.canon_bounds, p.canon)[k];
-            let Some(want) = wanted(cx, p.name, c.effect, c.args, b) else { continue };
+            let args = whole(cx, p.name, c.args);
+            let Some(want) = wanted(cx, c.effect, args, b) else { continue };
             if !resolves(cx, c.effect, want, depth - 1) { return false }
         }
     };
     true
 }
 
-// The arguments bound `e<args>` of parameter `p` asks for at `b`; none while `p` is open.
-fn wanted(cx: &mut Cx, p: Name, e: EffectId, args: List<TyId>, b: &Binds) -> Option<List<TyId>> with
+// The arguments of a trait that parameter `p` has a bound on at `args`, those past its `Self`.
+fn whole(cx: &mut Cx, p: Name, args: List<TyId>) -> List<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    out.push(cx.types.of(Ty::Param(p)));
+    out.extend_from_slice(cx.types.tys(args));
+    cx.types.list(&out)
+}
+
+// The arguments that a bound on `e<args>` asks for at `b`; none while its `Self` is open.
+fn wanted(cx: &mut Cx, e: EffectId, args: List<TyId>, b: &Binds) -> Option<List<TyId>> with
     Alloc,
     Panic,
 {
-    let t = cx.types.of(Ty::Param(p));
-    let t = cx.types.subst(t, b);
-    let t = cx.infer.shallow(&cx.types, t);
-    if let Ty::Var(_) = cx.types.get(t) { return None };
-    let out: Buf<TyId> = Buf::new();
-    out.push(t);
     let args = cx.types.subst_all(args, b);
-    out.extend_from_slice(cx.types.tys(args));
-    let out = cx.types.list(&out);
-    Some(filled(cx, e, out))
+    if cx.form_of(cx.types.tys(args)[0]) is Ty::Var(_) { return None };
+    Some(filled(cx, e, args))
 }
 
 // Solves what the bounds of `ps` determine at `b`: an `I: Iterator<Item = T>` whose `I` is known
 // gives `T`, which may give another bound its type; until none does.
 pub fn determine(cx: &mut Cx, ps: Span<TParam>, b: &Binds) with Alloc, Panic {
-    let left: Buf<(Name, EffectId, List<TyId>)> = Buf::new();
+    let bounds: Buf<(EffectId, List<TyId>)> = Buf::new();
     for i in 0..ps.count() {
         let p = rows(&cx.prog.tparams, ps)[i];
-        for c in rows(&cx.prog.canon_bounds, p.canon) { left.push((p.name, c.effect, c.args)) }
+        for k in 0..p.canon.count() {
+            let c = rows(&cx.prog.canon_bounds, p.canon)[k];
+            bounds.push((c.effect, whole(cx, p.name, c.args)))
+        }
     };
+    solve(cx, bounds, b)
+}
+
+// `determine` before all the arguments of a call are lowered, with the capabilities of `row` that are
+// bounds on a trait of associated types alone, `T: Tr` with no row: a closure literal's parameters,
+// of `each: fn(I::Item)`, have types where its body reads them.
+pub fn determine_items(cx: &mut Cx, ps: Span<TParam>, row: List<CapParam>, b: &Binds) with
+    Alloc,
+    Panic,
+{
+    determine(cx, ps, b);
+    let bounds: Buf<(EffectId, List<TyId>)> = Buf::new();
+    for c in cx.types.caps.at(row) {
+        let Some(tr) = cx.prog.effect(c.effect).of_trait else { continue };
+        let items = tr.assoc.count();
+        if items != 0 && cx.types.tys(c.args).len() == items + 1 { bounds.push((c.effect, c.args)) }
+    };
+    solve(cx, bounds, b)
+}
+
+fn solve(cx: &mut Cx, left: Buf<(EffectId, List<TyId>)>, b: &Binds) with Alloc, Panic {
     let before = left.len() + 1;
     while left.len() < before {
         before = left.len();
-        let open: Buf<(Name, EffectId, List<TyId>)> = Buf::new();
-        for &(p, e, args) in &left {
-            let Some(want) = wanted(cx, p, e, args, b) else {
-                open.push((p, e, args));
+        let open: Buf<(EffectId, List<TyId>)> = Buf::new();
+        for &(e, args) in &left {
+            let Some(want) = wanted(cx, e, args, b) else {
+                open.push((e, args));
                 continue
             };
             if find(cx, e, want, cx.ambient()).is_none() {
@@ -363,44 +925,59 @@ fn defaulted(cx: &mut Cx, e: EffectId, args: List<TyId>) -> List<TyId> with Allo
 }
 
 // The capability of trait `e` at `want`: one in scope, else its canonical impl's, which is added to
-// `installed` with the capabilities its row takes.
+// `installed` with the capabilities its row takes; `None` where there is neither, for the caller to
+// tell. `called`: for a method of it, whose receiver, a literal, is of its default type.
 pub fn of_trait(
     cx: &mut Cx,
     e: EffectId,
     want: List<TyId>,
+    called: Bool,
     installed: &mut Buf<Installed>,
-) -> Cap with Alloc, Panic, Refuse {
-    if let Some(c) = find(cx, e, want, cx.ambient()) { return c.cap };
+) -> Option<Cap> with Alloc, Panic {
+    if let Some(c) = find(cx, e, want, cx.ambient()) { return Some(c.cap) };
     let this = cx.types.tys(want)[0];
+    if called {
+        cx.infer.default_literal(&cx.types, this);
+    };
     let want = defaulted(cx, e, want);
-    if !canonical(cx, e, want, None) { cx.later_of("the impl of", cx.prog.effect(e).name) };
+    if !canonical(cx, e, want, None) { return None };
     let tr = cx.prog.effect(e).of_trait.expect("a canonical impl is a trait's");
     // The row serves the region the value is in (docs/core.md R-Canon clause 8).
     let at = home(cx, this) ?? cx.ambient();
     let row: Buf<EffectId> = if tr.row.is_some() {
-        let r = row_at(cx, e, this);
+        let r = row_at(cx, e, this)?;
         supplies(cx, e, r)
     } else {
         Buf::from_slice(cx.types.effects.at(tr.effects))
     };
     let caps: Buf<Cap> = Buf::new();
     for &e in &row {
+        // What it takes and has no default for is the capability's.
         let args = filled(cx, e, NO_TYS);
+        let args: Buf<TyId> = Buf::from_slice(cx.types.tys(args));
+        for _ in args.len()..arity(cx, cx.prog.effect(e).tparams) { args.push(cx.fresh_ty()) };
+        let args = cx.types.list(&args);
         caps.push(need(cx, e, args, at).cap)
     };
     let caps = cx.cap_list(&caps);
     let name = cx.handler_name();
     installed.push(Installed { name, effect: e, targs: want, caps });
-    Cap::Name(name)
+    Some(Cap::Name(name))
 }
 
-// The row type `t` has as an implementer of `e`.
-fn row_at(cx: &mut Cx, e: EffectId, t: TyId) -> Row with Alloc, Panic, Refuse {
+// The row type `t` has as an implementer of `e`; that it has none is told.
+fn row_at(cx: &mut Cx, e: EffectId, t: TyId) -> Option<Row> with Alloc, Panic {
     let t = cx.infer.settle(&mut cx.types, t);
-    match row_here(cx, e, t) {
-        Some(r) => r,
-        None => cx.later_of("the row of a type as", cx.prog.effect(e).name),
-    }
+    let r = row_here(cx, e, t);
+    if r.is_none() && !(cx.types.get(t) is Ty::Wrong) {
+        let (t, tr) = (show::shown(cx, t), show::name(cx, cx.prog.effect(e).name));
+        cx.fault(
+            Rule::Type,
+            cx.hir.site,
+            f"the row of `{t}` as `{tr}` is not known here: its type must be one with an impl of `{tr}`, or a type parameter bounded by it",
+        )
+    };
+    r
 }
 
 // `n` inside its canonical installations.
@@ -421,7 +998,7 @@ pub fn supplied(
     ps: List<CapParam>,
     b: &Binds,
     installed: &mut Buf<Installed>,
-) -> Buf<Cap> with Alloc, Panic, Refuse {
+) -> Buf<Cap> with Alloc, Panic {
     let n = cx.types.caps.at(ps).len();
     // A trait's whose `Self` another capability determines comes after it.
     let late: Buf<usize> = Buf::new();
@@ -448,13 +1025,13 @@ fn given(
     b: &Binds,
     installed: &mut Buf<Installed>,
     found: &mut Buf<(usize, Cap)>,
-) with Alloc, Panic, Refuse {
+) with Alloc, Panic {
     let Some(s) = cx.rowful.slot(p.effect) else {
         return found.push((i, one(cx, p, b, installed)))
     };
     let t = cx.types.of(Ty::Param(s.param));
     let t = cx.types.subst(t, b);
-    let r = row_at(cx, s.of, t);
+    let Some(r) = row_at(cx, s.of, t) else { return };
     for k in 0..cx.types.effects.at(r.0).len() {
         let q = CapParam {
             name: p.name,
@@ -482,12 +1059,15 @@ fn opens(cx: &mut Cx, p: CapParam, b: &Binds) -> Bool with Alloc, Panic {
 fn one(cx: &mut Cx, p: CapParam, b: &Binds, installed: &mut Buf<Installed>) -> Cap with
     Alloc,
     Panic,
-    Refuse,
 {
     let args = cx.types.subst_all(p.args, b);
     let args = filled(cx, p.effect, args);
     let args = defaulted(cx, p.effect, args);
-    if is_trait(cx, p.effect) { return of_trait(cx, p.effect, args, installed) };
+    if is_trait(cx, p.effect) {
+        if let Some(c) = of_trait(cx, p.effect, args, false, installed) { return c };
+        absent(cx, Need { effect: p.effect, args, region: None, op: None });
+        return Cap::Name(cx.prog.effect(p.effect).name)
+    };
     // One tied to a region already is chosen by it; else the innermost ambient one is.
     let slot = match p.region ?? Region::Ambient {
         Region::Named(n) => named(b, n),

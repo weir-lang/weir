@@ -4,12 +4,14 @@ use std::buf::{Buf};
 use ast::{Lane, Mutability};
 use builtin::{Convert, Fold, Lanes, Op, Word};
 use elab::builtins::{Made, call, option};
-use elab::core::{NodeId};
+use elab::core::{Node, NodeId};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{ExprId};
 use elab::op::{lane, lane_ty};
-use elab::types::{BOOL, Len, Ty, TyId, U64, UNIT, USIZE};
+use elab::show::{shown};
+use elab::types::{BOOL, Len, Ty, TyId, U64, UNIT, USIZE, WRONG};
 use elab::view::{Shape, lent, view_of};
 use refuse::{Refuse};
 use table::{put, rows};
@@ -29,10 +31,13 @@ pub fn path(cx: &mut Cx, name: &[u8], c: hir::Call, want: Option<TyId>) -> NodeI
         b"from_array" => Op::Lanes(Lanes::FromArray),
         b"from" => Op::Convert(Convert::From),
         b"try_from" => Op::Convert(Convert::TryFrom),
-        _ => {
+        b"load" | b"store" if !args.is_empty() => {
             let v = view_of(cx, args[0]);
             if v.is_bytes() && v.borrow.is_some() {
-                Op::Word(if stores { Word::StoreLe } else { Word::LoadLe })
+                let o = if stores { Word::StoreLe } else { Word::LoadLe };
+                let args = put(&mut cx.hir.expr_lists, &args);
+                let n = call(cx, Op::Word(o), c.targs, c.caps, args, want);
+                return over_bytes(cx, stores, n)
             } else {
                 if let Shape::Slice = v.shape {
                     let m = if stores { Mutability::Mut } else { Mutability::Shared };
@@ -41,9 +46,37 @@ pub fn path(cx: &mut Cx, name: &[u8], c: hir::Call, want: Option<TyId>) -> NodeI
                 Op::Lanes(if stores { Lanes::Store } else { Lanes::Load })
             }
         },
+        b"load" => Op::Lanes(Lanes::Load),
+        b"store" => Op::Lanes(Lanes::Store),
+        _ => cx.later("this path of a vector"),
     };
     let args = put(&mut cx.hir.expr_lists, &args);
     call(cx, op, c.targs, c.caps, args, want)
+}
+
+// `n`, a load or a store of a vector in bytes, which say no order: it is known to be of lanes one
+// byte wide.
+fn over_bytes(cx: &mut Cx, stores: Bool, n: NodeId) -> NodeId with Alloc, Panic {
+    let t = match cx.core.get(n) {
+        Node::Call(c) if stores => cx.types.tys(c.targs).first().copied() ?? cx.ty(n),
+        _ => cx.ty(n),
+    };
+    let (name, operands) = if stores { ("store", "b, at, v") } else { ("load", "b, at") };
+    match cx.form_of(t) {
+        Ty::Simd(_, Lane::Int(IntTy::I8 | IntTy::U8)) | Ty::Wrong => n,
+        Ty::Simd(_, l) => {
+            let (l, t) = (lane(cx, l), shown(cx, t));
+            let l = shown(cx, l);
+            cx.wrong(
+                Rule::Type,
+                f"a byte view's `{l}` lanes have a byte order: write `{name}_le::<{t}>({operands})` or `{name}_be::<{t}>({operands})`",
+            )
+        },
+        _ => cx.wrong(
+            Rule::Type,
+            f"`Simd::{name}` over a byte view needs its vector type here: write `Simd::<u8, N>::{name}`, or `{name}_le::<Simd<T, N>>({operands})`/`{name}_be` for a wider lane",
+        ),
+    }
 }
 
 // The built-in a method of a vector, or with `mask` of a mask, is.
@@ -88,7 +121,7 @@ pub fn method(m: &[u8], mask: Bool) -> Option<Op> {
 // The vector type a built-in makes: the one written, else a variable the type expected fixes.
 fn made(cx: &mut Cx, m: &mut Made, want: Option<TyId>) -> TyId with Alloc, Panic {
     if let Some(t) = m.first() { return t };
-    let t = cx.fresh_ty();
+    let t = cx.asked_ty();
     if let Some(w) = want {
         cx.unify(w, t);
     };
@@ -96,11 +129,9 @@ fn made(cx: &mut Cx, m: &mut Made, want: Option<TyId>) -> TyId with Alloc, Panic
     t
 }
 
-fn vector(cx: &Cx, t: TyId) -> (Len, Lane) with Panic, Refuse {
-    match cx.form_of(t) {
-        Ty::Simd(n, l) | Ty::Mask(n, l) => (n, l),
-        _ => cx.later("a vector of a type not known"),
-    }
+// The lanes of `t`; of an operand that is no vector, Core W's checker tells.
+fn vector(cx: &Cx, t: TyId) -> Option<(Len, Lane)> with Panic {
+    if let Ty::Simd(n, l) | Ty::Mask(n, l) = cx.form_of(t) { Some((n, l)) } else { None }
 }
 
 fn simd(cx: &mut Cx, n: Len, l: Lane) -> TyId with Alloc, Panic {
@@ -108,9 +139,8 @@ fn simd(cx: &mut Cx, n: Len, l: Lane) -> TyId with Alloc, Panic {
 }
 
 // Vector `t` with half its lanes, each an `i` of twice the width.
-fn halved(cx: &mut Cx, t: TyId, i: IntTy) -> TyId with Alloc, Panic, Refuse {
-    let (n, _) = vector(cx, t);
-    let Len::Lit(n) = n else { cx.later("half of a `const` number of lanes") };
+fn halved(cx: &mut Cx, t: TyId, i: IntTy) -> TyId with Alloc, Panic {
+    let Some((Len::Lit(n), _)) = vector(cx, t) else { return WRONG };
     simd(cx, Len::Lit(n / 2), Lane::Int(i))
 }
 
@@ -158,26 +188,42 @@ pub fn operands(cx: &mut Cx, m: &mut Made, o: Lanes, es: &[ExprId], want: Option
                 None
             };
             let a = m.arg(cx, es[0], of);
-            let Ty::Array(n, u) = cx.form_of(a) else { cx.later("a vector of no array") };
+            let Ty::Array(n, u) = cx.form_of(a) else { return WRONG };
             let l = match cx.form_of(u) {
                 Ty::Fixed(i) => Lane::Int(i),
                 Ty::Float(f) => Lane::Float(f),
-                _ => cx.later("a vector of these elements"),
+                _ => return WRONG,
             };
             let v = simd(cx, n, l);
-            cx.unify(t, v);
-            v
+            if cx.unify(t, v) { return v };
+            let (v, t) = (shown(cx, v), shown(cx, t));
+            cx.wrong(
+                Rule::Type,
+                f"`Simd::from_array` makes a `{v}` from this array, but its type here is `{t}`",
+            );
+            WRONG
         },
         ToArray => {
             let t = m.arg(cx, es[0], None);
-            let (n, l) = vector(cx, t);
+            let Some((n, l)) = vector(cx, t) else { return WRONG };
             let l = lane(cx, l);
-            cx.types.of(Ty::Array(n, l))
+            let a = cx.types.of(Ty::Array(n, l));
+            if let Some(w) = want {
+                if cx.form_of(w) is Ty::Array(_, _) && !cx.unify(w, a) {
+                    let (a, w) = (shown(cx, a), shown(cx, w));
+                    cx.wrong(
+                        Rule::Type,
+                        f"`to_array` makes a `{a}` from this vector, but its type here is `{w}`",
+                    );
+                    return WRONG
+                }
+            };
+            a
         },
         Lane => {
             let t = m.arg(cx, es[0], None);
             m.arg(cx, es[1], Some(USIZE));
-            let (_, l) = vector(cx, t);
+            let Some((_, l)) = vector(cx, t) else { return WRONG };
             lane(cx, l)
         },
         WithLane => {
@@ -196,7 +242,7 @@ pub fn operands(cx: &mut Cx, m: &mut Made, o: Lanes, es: &[ExprId], want: Option
         Eq | Lt | Le | Gt | Ge => {
             let t = m.arg(cx, es[0], None);
             m.arg(cx, es[1], Some(t));
-            let (n, l) = vector(cx, t);
+            let Some((n, l)) = vector(cx, t) else { return WRONG };
             cx.types.of(Ty::Mask(n, l))
         },
         Madd => {
@@ -206,19 +252,13 @@ pub fn operands(cx: &mut Cx, m: &mut Made, o: Lanes, es: &[ExprId], want: Option
         },
         SaturatingMadd => {
             let t = m.arg(cx, es[0], None);
-            let (n, _) = vector(cx, t);
-            let by = simd(cx, n, Lane::Int(IntTy::I8));
-            m.arg(cx, es[1], Some(by));
+            let by = vector(cx, t).map(|(n, _)| simd(cx, n, Lane::Int(IntTy::I8)));
+            m.arg(cx, es[1], by);
             halved(cx, t, IntTy::I16)
         },
         Select => {
             let t = m.arg(cx, es[0], None);
-            let of = if want.is_some() {
-                want
-            } else {
-                let (n, l) = vector(cx, t);
-                Some(simd(cx, n, l))
-            };
+            let of = if want.is_some() { want } else { vector(cx, t).map(|(n, l)| simd(cx, n, l)) };
             let t = m.arg(cx, es[1], of);
             m.arg(cx, es[2], Some(t));
             t
@@ -245,6 +285,6 @@ pub fn operands(cx: &mut Cx, m: &mut Made, o: Lanes, es: &[ExprId], want: Option
 // The operand of a `Fold` of a vector's lanes; one lane's type.
 pub fn reduced(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
     let t = m.arg(cx, e, None);
-    let (_, l) = vector(cx, t);
+    let Some((_, l)) = vector(cx, t) else { return WRONG };
     lane(cx, l)
 }

@@ -2,10 +2,12 @@
 // here too (`Buf__std__buf`), so an item, a local or a capability is compared, hashed and kept as
 // four bytes from the reader to the printer.
 use std::buf::{Buf};
+use std::clone::{Clone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id, ListInterner};
 use std::map::{HashMap};
 use std::string::{String};
+use table::{relisted};
 use builtin;
 use builtin::{Op};
 
@@ -49,7 +51,7 @@ impl Innermost {
 }
 
 // The names the elaborator itself writes or looks for, each the `Name` after the one before it.
-const KNOWN: [Str; 109] = [
+const KNOWN: [Str; 110] = [
     "self",
     "Self",
     "_",
@@ -112,6 +114,7 @@ const KNOWN: [Str; 109] = [
     "Sys",
     "with_lock",
     "resize",
+    "alloc",
     "event",
     "abort",
     "type_name",
@@ -245,6 +248,7 @@ pub const LOOPBACK: Name = known("Loopback");
 pub const SYS: Name = known("Sys");
 pub const WITH_LOCK: Name = known("with_lock");
 pub const RESIZE: Name = known("resize");
+pub const ALLOC_OP: Name = known("alloc");
 
 // The instruction set a function is compiled for, and the extension `Isa` does not order.
 pub const ISA: Name = known("Isa");
@@ -270,8 +274,6 @@ pub const NAME: Name = known("name");
 
 // Items of std by their Core W names, and the ops lowering calls on them.
 pub const BUF: Name = known("Buf__std__buf");
-pub const BUF_AS_SLICE: Name = known("Buf__std__buf__as_slice");
-pub const BUF_AS_MUT_SLICE: Name = known("Buf__std__buf__as_mut_slice");
 pub const STRING: Name = known("String__std__string");
 pub const RANGE: Name = known("Range__std__iter");
 pub const RANGE_INCLUSIVE: Name = known("RangeInclusive__std__iter");
@@ -354,6 +356,10 @@ pub enum Fresh: forget copy {
     Item,
     // An operand of a chain of comparisons.
     Compared,
+    // The loop of one round by which the tests of a condition share an `else`, and a loop that an
+    // exit in such a round leaves by a label the program did not write.
+    Else,
+    Loop,
     // A parameter written as a pattern.
     Argument,
     // An operand bound to keep the order it is written in.
@@ -391,6 +397,8 @@ impl Fresh {
             Zip => "__z",
             Item => "__item",
             Compared => "__cmp",
+            Else => "__else",
+            Loop => "__loop",
             Argument => "__arg",
             Ordered => "__o",
             Operand => "__u",
@@ -420,6 +428,29 @@ impl Names {
         n
     }
 
+    // The same names at the same numbers.
+    pub fn copied(&self) -> Names with Alloc, Panic {
+        Names { texts: relisted(&self.texts), made: self.made.clone(), ops: self.ops.clone() }
+    }
+
+    // What the names from number `from` on were made for, by their texts.
+    pub fn made_since(&self, from: usize) -> Buf<(Buf<u8>, Fresh, u32)> with Alloc, Panic {
+        let out: Buf<(Buf<u8>, Fresh, u32)> = Buf::new();
+        for i in from..self.texts.len() {
+            let n = Name(i.wrap::<u32>());
+            let (f, k) = self.made_as(n) ?? continue;
+            out.push((Buf::from_slice(self.text(n)), f, k))
+        };
+        out
+    }
+
+    // The name `text`, made for `of`.
+    pub fn made_of(&mut self, text: &[u8], of: (Fresh, u32)) -> Name with Alloc, Panic {
+        let n = self.of(text);
+        self.made.insert(n, of);
+        n
+    }
+
     // The built-in of Core W named `n`.
     pub fn op(&self, n: Name) -> Option<Op> {
         let at = usize::from(n.0);
@@ -428,6 +459,11 @@ impl Names {
 
     pub fn of(&mut self, text: &[u8]) -> Name with Alloc, Panic {
         self.texts.id(text)
+    }
+
+    // How many there are.
+    pub fn len(&self) -> usize {
+        self.texts.len()
     }
 
     pub fn text(&self, n: Name) -> &[u8] with Panic {

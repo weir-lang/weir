@@ -5,6 +5,7 @@ use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use ast::{Kind};
+use elab::cap::{serves_region};
 use elab::core;
 use elab::core::{BlockId, Callee, Cap, HandlerId, Node, NodeId};
 use elab::cx::{Cx};
@@ -15,7 +16,7 @@ use elab::place::{leaves_owner};
 use elab::prog::{Param};
 use elab::types::{BoundExpr, BoundId, BoundTerm, EffectId, Ty, TyId};
 use elab::walk::{Part, under};
-use table::{Span, rows};
+use table::{List, Span, rows};
 
 // Where an abort lands: out of the body, or at the body of its `n`th `with`.
 pub enum Target: forget copy {
@@ -99,6 +100,8 @@ pub struct Flow {
     pub dead: Bool,
     // Slots whose storage has no value yet, each with the fields that have.
     pub unset: Buf<Unset>,
+    // The moves, by their places in `Trace.moves`, whose values nothing has taken yet.
+    pub in_flight: Buf<usize>,
 }
 
 pub struct Unset {
@@ -108,7 +111,7 @@ pub struct Unset {
 
 impl Flow {
     pub fn new() -> Flow with Alloc {
-        Flow { owned: Buf::new(), dead: false, unset: Buf::new() }
+        Flow { owned: Buf::new(), dead: false, unset: Buf::new(), in_flight: Buf::new() }
     }
 
     pub fn copy(&self) -> Flow with Alloc {
@@ -116,7 +119,20 @@ impl Flow {
         for u in &self.unset {
             unset.push(Unset { slot: u.slot, fields: Buf::from_slice(&u.fields) })
         };
-        Flow { owned: Buf::from_slice(&self.owned), dead: self.dead, unset }
+        Flow {
+            owned: Buf::from_slice(&self.owned),
+            dead: self.dead,
+            unset,
+            in_flight: Buf::from_slice(&self.in_flight),
+        }
+    }
+
+    // What the moves since the `from`th gave has reached what takes it.
+    pub fn settle(&mut self, from: usize) {
+        while let Some(&i) = self.in_flight.last() {
+            if i < from { return };
+            self.in_flight.pop();
+        }
     }
 
     pub fn has(&self, s: Slot) -> Bool with Panic {
@@ -135,16 +151,27 @@ pub struct Point {
     pub owned: Buf<Bool>,
 }
 
+// A slot moved: where, and how many `with`s had been numbered there.
+pub struct Move: forget copy {
+    pub slot: usize,
+    pub at: NodeId,
+    pub mark: u32,
+}
+
 // What a guard may wrap: a statement, or what may abort itself.
 pub struct Site {
     pub at: NodeId,
+    // The statement it is, or `at`: an assignment's guard is its right side's.
+    pub of: NodeId,
     // The slots its block declared before a statement.
     pub cands: Buf<usize>,
     pub point: Option<usize>,
     pub children: Buf<usize>,
-    // The points inside it.
+    // The points inside it, and the moves.
     pub from: usize,
     pub to: usize,
+    pub moves: usize,
+    pub moved: usize,
     pub mark: u32,
     pub slots: usize,
     pub tick: u32,
@@ -153,12 +180,15 @@ pub struct Site {
     pub in_unsafe: Bool,
     // The capabilities in scope, where some slot is a box with a consumer.
     pub caps: Buf<Sig>,
+    // The slots in scope whose consumer needs an effect that none of those serves, each with it.
+    pub lacks: Buf<(usize, EffectId)>,
 }
 
 pub struct Trace {
     pub points: Buf<Point>,
-    // The slots moved, in order.
-    pub moves: Buf<usize>,
+    pub moves: Buf<Move>,
+    // The node being walked, which a move is told at.
+    pub at: NodeId,
     // Those and the ones given a value after their declaration: two paths differ in no other
     // declared before they part.
     pub changed: Buf<usize>,
@@ -172,6 +202,7 @@ impl Trace {
         Trace {
             points: Buf::new(),
             moves: Buf::new(),
+            at: NodeId(0),
             changed: Buf::new(),
             sites: Buf::new(),
             open: Buf::new(),
@@ -275,6 +306,8 @@ pub struct Ends {
     closures: Buf<Buf<Target>>,
     // The slots each guarded node's guard ends.
     pub guards: HashMap<NodeId, Buf<usize>>,
+    // Whether some slot has a consumer that takes capabilities.
+    pub served: Bool,
     // Whether some slot is a box with a consumer, and what the guards do for each.
     pub boxes: Bool,
     pub consumed: Buf<Consumed>,
@@ -288,11 +321,30 @@ pub struct Ends {
     pub holds: HashMap<usize, Buf<usize>>,
     pub tick: u32,
     pub in_unsafe: Bool,
+    // The body whose ends these are; none of a `finally` that is only made here.
+    pub whole: Option<BlockId>,
+    // The locals it assigns whole, once one was asked for.
+    assigned: Option<HashSet<Name>>,
+}
+
+// Adds to `out` the locals `q` assigns whole.
+fn assigns(cx: &Cx, q: Part, out: &mut HashSet<Name>) with Alloc, Panic {
+    if let Part::Node(n) = q {
+        if let Node::Assign(p, _) = cx.core.get(n) {
+            if let Node::Var(x) = cx.core.get(p) {
+                out.insert(x);
+            }
+        }
+    };
+    let at = under(q);
+    while let Some(r) = at.next(&cx.core) { assigns(cx, r, out) }
 }
 
 impl Ends {
-    pub fn new() -> Ends with Alloc {
+    pub fn new(whole: Option<BlockId>) -> Ends with Alloc {
         Ends {
+            whole,
+            assigned: None,
             types: Owned::new(),
             slots: Buf::new(),
             live: Buf::new(),
@@ -311,6 +363,7 @@ impl Ends {
             tails: HashSet::new(),
             closures: Buf::new(),
             guards: HashMap::new(),
+            served: false,
             boxes: false,
             consumed: Buf::new(),
             refills: Buf::new(),
@@ -320,6 +373,16 @@ impl Ends {
             tick: 0,
             in_unsafe: false,
         }
+    }
+
+    // Whether the body assigns local `x` whole.
+    pub fn is_assigned(&mut self, cx: &Cx, x: Name) -> Bool with Alloc, Panic {
+        if let Some(all) = &self.assigned { return all.contains(&x) };
+        let all: HashSet<Name> = HashSet::new();
+        if let Some(b) = self.whole { assigns(cx, Part::Block(b), &mut all) };
+        let is = all.contains(&x);
+        self.assigned = Some(all);
+        is
     }
 
     pub fn open(&mut self) -> Level with Alloc {
@@ -351,6 +414,7 @@ impl Ends {
         let consumer = self.consumer(cx, ty);
         let boxed = cx.types.get(ty) is Ty::Boxed(_, _) && consumer.is_some();
         if boxed { self.boxes = true };
+        if let Some(g) = consumer { if cx.prog.fn_of(g).caps != List(0) { self.served = true } };
         let s = Slot::new(name, None, ty, implicit);
         s.consumer = consumer;
         s.boxed = boxed;
@@ -420,9 +484,39 @@ impl Ends {
     pub fn moved(&self, i: usize, f: &mut Flow, t: &mut Trace) with Alloc, Panic {
         if !f.dead && f.has(self.slots[i]) {
             f.set(self.slots[i], false);
-            t.moves.push(i);
+            f.in_flight.push(t.moves.len());
+            t.moves.push(Move { slot: i, at: t.at, mark: self.next_with });
             t.changed.push(i)
         }
+    }
+
+    // The capabilities `caps`, innermost last, that the consumer of slot `i` takes, or the first
+    // effect of its row that none of them serves.
+    pub fn consumer_caps(&self, cx: &Cx, i: usize, caps: &[Sig]) -> Result<Buf<Cap>, EffectId> with
+        Alloc,
+        Panic,
+    {
+        let g = self.slots[i].consumer.expect("a linear slot has a consumer");
+        let out: Buf<Cap> = Buf::new();
+        for c in cx.types.caps.at(cx.prog.fn_of(g).caps) {
+            let found = caps.iter().rev().find(|s| cx.prog.includes(s.effect, c.effect));
+            let Some(s) = found else { return Err(c.effect) };
+            out.push(Cap::Name(s.name))
+        };
+        Ok(out)
+    }
+
+    // The slots in scope whose consumer's row no capability in scope serves whole. What a region
+    // serves, which only a box's consumer is given by name, is Core W's checker's to judge.
+    pub fn unserved(&self, cx: &Cx) -> Buf<(usize, EffectId)> with Alloc, Panic {
+        let out: Buf<(usize, EffectId)> = Buf::new();
+        if !self.served { return out };
+        for &i in &self.live {
+            if self.slots[i].consumer.is_none() { continue };
+            let Err(e) = self.consumer_caps(cx, i, &self.caps[self.visible..]) else { continue };
+            if self.slots[i].boxed || !serves_region(cx, e) { out.push((i, e)) }
+        };
+        out
     }
 
     fn sig(&self, n: Name) -> Option<Sig> {

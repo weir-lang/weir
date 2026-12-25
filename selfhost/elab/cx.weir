@@ -8,24 +8,35 @@
 // `let` before the statement holding it, wherever it stands there; what is written before it is
 // bound ahead of it once the body is whole, where the program could tell (elab::order).
 use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
-use std::string::{String};
+use std::set::{HashSet};
+use std::string::{Display, String};
+use ast;
 use ast::{RegionCap};
 use builtin::{Op};
+use diag::{Diagnostic, Severity};
 use elab::cap::{filled};
 use elab::core::{BlockId, Cap, Callee, Core, HandlerId, Mark as CoreMark, Node, NodeId, Stmt};
-use elab::core::{Written};
-use elab::hir::{Atom, ExprId, FileId, Hir, Path, TParam as TextParam, TypeId};
+use elab::core::{FnId, Written};
+use elab::fault::{Rule, spelled};
+use elab::hir::{Atom, Expr, ExprId, FileId, Hir, Path, TParam as TextParam, TypeId};
 use elab::infer::{Infer};
 use elab::lent::{Carries};
 use elab::name::{CALLER, CT, FOREIGN, Fresh, HEAP, HOME, Innermost, Name, Names, NONE, WILD};
+use elab::naming::{Missing, reached};
+use elab::prog;
 use elab::prog::{Canon, CanonId, Item, Kin, Order, PRELUDE, Prog, TParam};
+use elab::rowtab;
 use elab::rowtab::{RowTab};
 use elab::scope::{Resolved, Scopes};
 use elab::types::{BOOL, CapParam, ConstId, DataId, EffectId, NEVER, Region, Ty, TyId, Types, UNIT};
+use elab::types::{WRONG};
+use elab::uses::{Mark as UsesMark, Uses, path};
 use elab::view::{View};
 use elab::worth::{Value};
-use refuse::{Refuse, refuse, refuse_name};
+use place::{Place, Places, Shown};
+use refuse::{Refuse, refuse_at};
 use table::{List, Span, put, put_from, rows};
 
 pub struct Local: forget copy {
@@ -33,9 +44,29 @@ pub struct Local: forget copy {
     // Its Core W name: `name`, but a fresh one where it shadows a local or a built-in.
     pub core: Name,
     pub ty: TyId,
+    // Where the program names it, if it does (elab::uses).
+    pub at: Option<Place>,
     // The local of its name that it hides.
     hides: Option<u32>,
+    pub closure: Option<NamedClosure> = None,
 }
+
+// The literal, with no `move(…)` list, that a `let` binds to a local. It sees the locals before that
+// one, from the one at `from` on.
+pub struct NamedClosure: forget copy {
+    pub literal: ExprId,
+    pub from: usize,
+    // The capabilities in scope there: a row of `Here::around`.
+    pub around: usize,
+}
+
+// Which capability one is: the name Core W passes it by, and the `with` that installs it.
+pub struct Instance: forget copy {
+    pub cap: Cap,
+    pub with: Option<Place>,
+}
+
+impl Eq for Instance = DeriveEq;
 
 // A capability in scope (docs/surface.md §7).
 pub struct Bound: forget copy {
@@ -54,6 +85,8 @@ pub struct Bound: forget copy {
     pub owner: Option<Name>,
     // How many scopes are open around it.
     pub depth: u32,
+    // Itself; of one in the row of a closure passed for an `Fn` bound, the one it stands for.
+    pub instance: Instance,
 }
 
 // A callee's `F: Fn(A) -> R` at a call, `F` open still: a closure written where `F` is expected is
@@ -97,12 +130,29 @@ pub struct Closing: forget copy {
     pub captures: Span<Capture>,
 }
 
+// A use of a capability that is not in scope, which a fault tells: those of one capability in one
+// function, closure or handler are told once (`elab::cap` `fold`).
+pub struct Lack {
+    // The fault, by its place in `Cx::faults`.
+    pub fault: usize,
+    // The capability as a row writes it; `None` where each use is told alone.
+    pub cap: Option<String>,
+    // What needs it, a callee or an op.
+    pub by: Option<String>,
+    // The closure the use is in.
+    pub within: Option<Place>,
+    // What supplies it, where no row does.
+    pub advice: Option<String>,
+}
+
 pub struct Loop: forget copy {
     pub label: Option<Name>,
     // What a `break` answers.
     pub ty: TyId,
     // Whether one leaves it.
     pub broken: Bool,
+    // The label of one without, which an exit in a shared `else`'s round (`Fresh::Else`) names it by.
+    pub named: Option<Name> = None,
 }
 
 // A `comptime` binder in scope.
@@ -153,6 +203,8 @@ pub struct Here {
     // The item, for a refusal.
     pub unit: Name,
     pub file: FileId,
+    // How many faults were told before it.
+    told: usize,
     // How many levels of its body are being lowered, by `Cx::deeper`.
     nested: usize,
     // Where it is printed, and the closures it holds after it.
@@ -180,6 +232,8 @@ pub struct Here {
     pub callbacks: Buf<Callback>,
     pub closings: Buf<Closing>,
     pub captures: Buf<Capture>,
+    // The capabilities in scope at each `let` of a closure, innermost last.
+    pub around: Buf<Buf<Bound>>,
     // How many scopes are open.
     depth: u32,
     // The owners activated, and the owners moved on this path.
@@ -200,11 +254,19 @@ pub struct Here {
     handlers: u32,
     // Inside `wrapping { … }`.
     pub wrapping: Bool,
+    pub lacks: Buf<Lack>,
+    // The closure being read, and what a stored one may not name of the capabilities around it.
+    pub closure: Option<Place>,
+    pub hidden: Buf<Name>,
     // The borrow an exclusive place `v[i].f` bound, which a compound assignment reads again.
     pub elem: Option<(ExprId, NodeId)>,
     // What each expression indexed or sliced is, once its type is known whole.
     pub seen: HashMap<ExprId, View>,
     pub pending: Buf<Pending>,
+    // The holes, whose types are what the context says by the end of the body.
+    pub holes: Buf<NodeId>,
+    // Each `?` on an `Option` in a closure of no type yet, and its result (elab::fail).
+    pub tries: Buf<(Place, TyId)>,
     // Each `Alloc` in scope where an allocation waits, innermost first, and its region.
     pub serving: Buf<(Region, Cap)>,
 }
@@ -214,6 +276,7 @@ impl Here {
         Here {
             unit: NONE,
             file: FileId(0),
+            told: 0,
             nested: 0,
             order: PRELUDE,
             self_ty: None,
@@ -233,6 +296,7 @@ impl Here {
             callbacks: Buf::new(),
             closings: Buf::new(),
             captures: Buf::new(),
+            around: Buf::new(),
             depth: 0,
             regions: Buf::new(),
             moved: Buf::new(),
@@ -245,38 +309,70 @@ impl Here {
             places: 0,
             handlers: 0,
             wrapping: false,
+            lacks: Buf::new(),
+            closure: None,
+            hidden: Buf::new(),
             elem: None,
             seen: HashMap::new(),
             pending: Buf::new(),
+            holes: Buf::new(),
+            tries: Buf::new(),
             serving: Buf::new(),
         }
     }
 }
 
 pub struct Cx {
+    // What is wrong with the program, in the order met (elab::fault).
+    pub faults: Buf<Diagnostic>,
+    // The faults of Core W met on the way, which its checker finds in the tree; a compiler that runs
+    // none tells these (`elab::program::elaborate`).
+    pub unsound: Buf<Diagnostic>,
+    // Those about a name that nothing has, whose text `elab::naming::settle` ends.
+    pub missing: Buf<Missing>,
+    // Which declaration each name means.
+    pub uses: Uses,
     pub names: Names,
     pub types: Types,
     pub infer: Infer,
     pub hir: Hir,
     pub scopes: Scopes,
     pub prog: Prog,
+    // The rows of the bodies of the item being worked on (`opens`), and those of the others.
     pub core: Core,
+    open: Option<Item>,
+    pub cores: HashMap<Item, Core>,
+    // The item that each closure is written in, whose rows its body's are among.
+    pub within: HashMap<HandlerId, Item>,
     pub rowful: RowTab,
     // Of each type asked about that names no type parameter (`elab::lent`).
     pub carries: HashMap<TyId, Carries>,
+    // The first function of each row of `hir.fns` that lowering calls for a form (`elab::call`).
+    pub called: HashMap<u32, FnId>,
     // Of each `const` that a pattern names, or one of those does (`elab::worth`).
     pub worth: HashMap<ConstId, Value>,
+    // The sources of lockstep loops that are arrays, or borrows of one (elab::reading).
+    pub arrays: HashSet<ExprId>,
+    // What the search for an impl under way may still spend (elab::cap).
+    pub search: Option<usize>,
     pub here: Here,
+    // The program's items and their places, where many threads emitted them (elab::apart).
+    pub made: Option<(Buf<ast::Item>, Places)>,
 }
 
 // Everything a trial writes, as it was.
 struct Trial: forget copy {
+    faults: usize,
+    unsound: usize,
+    missing: usize,
+    uses: UsesMark,
     core: CoreMark,
     borrows: u32,
     places: u32,
     handlers: u32,
     moved: usize,
     callbacks: usize,
+    holes: usize,
     closings: usize,
     begun: usize,
     pre: usize,
@@ -286,6 +382,10 @@ struct Trial: forget copy {
 impl Cx {
     pub fn new() -> Cx with Alloc, Panic {
         Cx {
+            faults: Buf::new(),
+            unsound: Buf::new(),
+            missing: Buf::new(),
+            uses: Uses::new(),
             names: Names::new(),
             types: Types::new(),
             infer: Infer::new(),
@@ -293,21 +393,170 @@ impl Cx {
             scopes: Scopes::new(),
             prog: Prog::new(),
             core: Core::new(),
+            open: None,
+            cores: HashMap::new(),
+            within: HashMap::new(),
             rowful: RowTab::new(),
             carries: HashMap::new(),
+            called: HashMap::new(),
             worth: HashMap::new(),
+            arrays: HashSet::new(),
+            search: None,
             here: Here::new(),
+            made: None,
+        }
+    }
+
+    // A copy for another thread, which has no body's rows and to which nothing was told yet. Every
+    // field is named: one is copied for what the ends of values and emission read of it, and
+    // `Hir::takes` has taken what they ask for where it is.
+    pub fn twin(&self) -> Cx with Alloc, Panic {
+        Cx {
+            faults: Buf::new(),
+            unsound: Buf::new(),
+            missing: Buf::new(),
+            uses: Uses::new(),
+            names: self.names.copied(),
+            types: self.types.copied(),
+            infer: Infer::new(),
+            hir: self.hir.clone(),
+            scopes: self.scopes.clone(),
+            prog: self.prog.clone(),
+            core: Core::new(),
+            open: None,
+            cores: HashMap::new(),
+            within: self.within.clone(),
+            rowful: self.rowful.clone(),
+            carries: self.carries.clone(),
+            called: self.called.clone(),
+            worth: self.worth.clone(),
+            arrays: HashSet::new(),
+            search: None,
+            here: Here::new(),
+            made: None,
         }
     }
 
     // Starts the item `unit` of file `f`, forgetting the last one.
     pub fn enter(&mut self, unit: Name, f: FileId) with Alloc {
         self.infer.clear();
+        self.search = None;
         self.rowful.here.clear();
         self.rowful.atoms.clear();
+        self.core.site = None;
         self.here = Here::new();
         self.here.unit = unit;
-        self.here.file = f
+        self.here.file = f;
+        self.here.told = self.faults.len()
+    }
+
+    // The item whose rows those of the bodies of `i` are among.
+    pub fn holder(&self, i: Item) -> Item {
+        if let Item::Handler(h) = i { self.within.get(&h).copied() ?? i } else { i }
+    }
+
+    // Has `core` be the rows of the bodies of `i`: every number of a node or a block is of one
+    // item's.
+    pub fn opens(&mut self, i: Item) with Alloc {
+        let i = self.holder(i);
+        if self.open == Some(i) { return };
+        let next = self.cores.remove(&i) ?? Core::new();
+        let last = replace(&mut self.core, next);
+        if let Some(j) = replace(&mut self.open, Some(i)) {
+            self.cores.insert(j, last);
+        }
+    }
+
+    // The rows of the bodies of `i`, those of `opens` where it has none.
+    pub fn core_of(&self, i: Item) -> &Core {
+        self.cores.get(&self.holder(i)) ?? &self.core
+    }
+
+    // The rows of the bodies that the program writes: not those copied for a row.
+    pub fn lowered(&self) -> Buf<&Core> with Alloc {
+        let out: Buf<&Core> = Buf::new();
+        if let Some(i) = self.open {
+            if !self.prog.copies.contains_key(&i) { out.push(&self.core) }
+        };
+        for (i, c) in &self.cores { if !self.prog.copies.contains_key(i) { out.push(c) } };
+        out
+    }
+
+    // Adds the items of the closures of `i`, whose rows are another context's, renumbered.
+    pub fn takes_closures(&mut self, i: Item, of: &prog::Added, rows: &rowtab::Added) with
+        Alloc,
+        Panic,
+    {
+        self.prog.append(of);
+        for &e in &of.effects {
+            let e = self.prog.add_effect(e);
+            self.rowful.closure(e)
+        };
+        for &d in &of.datas {
+            let at = self.prog.add_data(d);
+            self.prog.set_shape(at, d.shape)
+        };
+        for &h in &of.handlers {
+            let h = self.prog.add_handler(h);
+            self.within.insert(h, i);
+        };
+        for &c in &of.canons {
+            self.add_canon(c);
+        };
+        self.rowful.slots.extend_from_slice(&rows.slots);
+        self.rowful.has.extend_from_slice(&rows.has);
+        for &m in &rows.impls { self.rowful.add(self.kin(m.of, m.target), m) }
+    }
+
+    // Says that closure `h` is written in the item being worked on.
+    pub fn closes_in(&mut self, h: HandlerId) with Alloc {
+        if let Some(i) = self.open {
+            self.within.insert(h, i);
+        }
+    }
+
+    // Puts the rows of `opens` with the others, in `cores`.
+    pub fn shuts(&mut self) with Alloc {
+        if let Some(i) = self.open.take() {
+            self.cores.insert(i, replace(&mut self.core, Core::new()));
+        }
+    }
+
+    // Whether a fault of the item is told, and no mere warning: what it leaves open is then its doing,
+    // and says nothing.
+    pub fn failed(&self) -> Bool {
+        self.faults.iter().skip(self.here.told).any(|f| f.severity == Severity::Error)
+    }
+
+    // Whether one of them leaves nothing of its body to judge. A type that nothing declares leaves
+    // the rest (`Ty::Wrong`).
+    pub fn spoiled(&self) -> Bool {
+        for d in &self.faults, i in 0usize.. {
+            if i < self.here.told || d.severity != Severity::Error { continue };
+            if !self.missing.iter().any(|m| m.is_type(i)) { return true }
+        };
+        false
+    }
+
+    // The faults told of the item.
+    pub fn told(&self) -> &[Diagnostic] with Panic {
+        &self.faults[self.here.told..]
+    }
+
+    // Starts item `unit` of file `f`, only read so far: what was found of the last one stays.
+    pub fn turn(&mut self, unit: Name, f: FileId) {
+        self.here.unit = unit;
+        self.here.file = f;
+        self.here.told = self.faults.len()
+    }
+
+    // Tells of each type the body read leaves open.
+    pub fn told_unfixed(&mut self) with Alloc, Panic {
+        // Core W tells of a field its struct has not, so what follows from one is told beside it.
+        let lost = self.missing.iter().filter(|m| m.is_field(self.here.told)).count();
+        let open = self.infer.unfixed(&mut self.types, lost != 0);
+        if lost != self.told().len() { return };
+        for d in open.into_iter() { self.report(d) }
     }
 
     // Starts code nested `by` levels in what is being lowered, which `shallower` ends. Every pass
@@ -321,14 +570,109 @@ impl Cx {
         self.here.nested -= by
     }
 
+    // Records a fault: of the item being read, also where another's reading met it (`once`).
+    pub fn report(&mut self, d: Diagnostic) with Alloc {
+        self.faults.push(d)
+    }
+
+    // Records that Core W's `rule` is broken where the program is being read.
+    pub fn told_below<T: Display>(&mut self, rule: Str, text: &T) with Alloc {
+        self.unsound.push(Diagnostic::error(rule, self.hir.site, text))
+    }
+
+    // `told_below` of `what`, given `given` operands where it takes `takes`.
+    pub fn miscounted<T: Display>(&mut self, what: &T, takes: usize, given: usize) with Alloc {
+        let s = if takes == 1 { "" } else { "s" };
+        self.told_below("W-Arity", f"{what} takes {takes} argument{s}, {given} given")
+    }
+
+    // Leaves of the faults said twice at one place one, in the order of the text.
+    pub fn once(&mut self) with Alloc, Panic {
+        let all = replace(&mut self.faults, Buf::new());
+        all.sort_by_key(|d| (d.at.file, d.at.lo, d.at.hi));
+        for d in all.into_iter() {
+            let told = self.faults.iter().rev().take_while(|e| e.at == d.at).any(|e| {
+                e.code == d.code && e.text.as_bytes() == d.text.as_bytes()
+            });
+            if !told { self.faults.push(d) }
+        }
+    }
+
+    // Whether the program breaks a rule: a warning breaks none.
+    pub fn broken(&self) -> Bool {
+        self.faults.iter().any(|f| f.severity == Severity::Error)
+    }
+
+    // Records that `rule` is broken at `at`; `report` takes one with notes or a fix.
+    pub fn fault<T: Display>(&mut self, rule: Rule, at: Place, text: &T) with Alloc {
+        self.report(Diagnostic::error(rule.name(), at, text))
+    }
+
+    // Records that `rule` is broken by the expression being lowered, and answers what stands for it.
+    pub fn wrong<T: Display>(&mut self, rule: Rule, text: &T) -> NodeId with Alloc, Panic {
+        self.wrong_at(rule, self.hir.site, text)
+    }
+
+    pub fn wrong_at<T: Display>(&mut self, rule: Rule, at: Place, text: &T) -> NodeId with
+        Alloc,
+        Panic,
+    {
+        self.fault(rule, at, text);
+        self.nothing()
+    }
+
+    // What stands for an expression whose fault is told.
+    pub fn nothing(&mut self) -> NodeId with Alloc, Panic {
+        self.mk(Node::Unit, WRONG)
+    }
+
+    // The place of the expression that node `n` was made for.
+    pub fn node_place(&self, n: NodeId) -> Place with Panic {
+        if let Some(e) = self.core.site_of(n) { self.hir.place(e) } else { self.hir.site }
+    }
+
+    // The first identifier spelled `n` from the start of `within` on, else `within`.
+    pub fn spelled(&self, n: Name, within: Place) -> Place with Panic {
+        let word = self.names.text(n);
+        let text = &self.hir.sources.at(within.file).text;
+        let Some(i) = spelled(text, usize::from(within.lo), word) else { return within };
+        let lo = u32::try_from(i).expect("a file fits 32 bits");
+        Place { lo, hi: lo + u32::try_from(word.len()).expect("a file fits 32 bits"), ..within }
+    }
+
+    // The place of `name`, which starts at byte `at` of the file being read.
+    pub fn named_at(&self, name: Name, at: u32) -> Place with Panic {
+        self.spelled_at(self.here.file.0, name, at)
+    }
+
+    // `named_at`, of file `file`.
+    pub fn spelled_at(&self, file: u32, name: Name, at: u32) -> Place with Panic {
+        let len = u32::try_from(self.names.text(name).len()).expect("a file fits 32 bits");
+        Place { file, lo: at, hi: at + len }
+    }
+
+    // Ends the item, whose fault is told: nothing in it can be read without what is missing.
+    pub fn give_up(&self) -> ! with Refuse {
+        stop()
+    }
+
     // Refuses a form with no elaboration yet.
     pub fn later(&self, what: Str) -> ! with Panic, Refuse {
-        refuse(what, self.names.text(self.here.unit))
+        refuse_at(&what, self.told_at(), self.names.text(self.here.unit))
+    }
+
+    // Where the expression being lowered is, for a refusal; none outside one.
+    fn told_at(&self) -> Option<Shown> with Panic {
+        self.core.site?;
+        // The file's text is kept once it is read whole.
+        if self.hir.sources.count() <= usize::from(self.hir.site.file) { return None };
+        Some(self.hir.sources.shown(self.hir.site))
     }
 
     // `later`, naming what it is of.
-    pub fn later_of(&self, what: Str, name: Name) -> ! with Alloc, Panic, Refuse {
-        refuse_name(what, self.names.text(name), self.names.text(self.here.unit))
+    pub fn later_of(&self, what: Str, name: Name) -> ! with Panic, Refuse {
+        let of = self.names.text(name);
+        refuse_at(f"{what} `{of}`", self.told_at(), self.names.text(self.here.unit))
     }
 
     // What `p` names in the file being read; an item refused is refused wherever it is named.
@@ -338,6 +682,8 @@ impl Cx {
             Resolved::Item(i) | Resolved::Member(i, _) => i,
             Resolved::Builtin(_, _) => return Some(r),
         };
+        reached(self, p, r);
+        path(self, p, r);
         self.whole(i);
         Some(r)
     }
@@ -350,6 +696,20 @@ impl Cx {
 
     pub fn mk(&mut self, n: Node, ty: TyId) -> NodeId with Alloc, Panic {
         self.core.mk(n, ty)
+    }
+
+    // Has the nodes made next be where `n` is, which they lend or read as what is around wants it;
+    // answers what to put back into `core.site`.
+    pub fn beside(&mut self, n: NodeId) -> Option<ExprId> with Panic {
+        let around = self.core.site;
+        if let Some(e) = self.core.site_of(n) { self.core.site = Some(e) };
+        around
+    }
+
+    // `beside`, of what runs at `p` and the program does not write.
+    pub fn stands_at(&mut self, p: Place) -> Option<ExprId> with Alloc, Panic {
+        let e = self.hir.expr(Expr::Unit, p);
+        replace(&mut self.core.site, Some(e))
     }
 
     pub fn ty(&self, n: NodeId) -> TyId with Panic {
@@ -390,6 +750,15 @@ impl Cx {
 
     pub fn fresh_ty(&mut self) -> TyId with Alloc, Panic {
         self.infer.fresh(&mut self.types)
+    }
+
+    // A variable that the program must fix, or be told to at the expression being lowered.
+    pub fn asked_ty(&mut self) -> TyId with Alloc, Panic {
+        self.asked_ty_at(self.hir.site)
+    }
+
+    pub fn asked_ty_at(&mut self, at: Place) -> TyId with Alloc, Panic {
+        self.infer.ask(&mut self.types, at)
     }
 
     // The type expected, or a variable when none is, or it is `!`.
@@ -440,16 +809,49 @@ impl Cx {
         self.here.regions.truncate(regions)
     }
 
+    // Where the innermost local written `name` is among those in scope.
+    pub fn local_at(&self, name: Name) -> Option<usize> {
+        self.here.named.get(name)
+    }
+
     // The innermost local written `name`.
     pub fn local(&self, name: Name) -> Option<Local> {
         let i = self.here.named.get(name)?;
         self.here.locals[..].get(i).copied()
     }
 
+    // Has in scope what closure `c`, bound to the local at `at`, sees and no other local, until
+    // `see` is given the answer.
+    pub fn see_as(&mut self, c: NamedClosure, at: usize) -> (Buf<Local>, Innermost) with
+        Alloc,
+        Panic,
+    {
+        let was = (replace(&mut self.here.locals, Buf::new()), replace(
+            &mut self.here.named,
+            Innermost::new(),
+        ));
+        for &l in &was.0[c.from..at] { self.hold_as(l, l.core, c.from, 0) };
+        was
+    }
+
+    pub fn see(&mut self, was: (Buf<Local>, Innermost)) with Free {
+        let (locals, named) = was;
+        self.here.locals = locals;
+        self.here.named = named
+    }
+
+    // Holds `l` again, as `core`, where what it sees from `was` on is from `now` on.
+    pub fn hold_as(&mut self, l: Local, core: Name, was: usize, now: usize) with Alloc, Panic {
+        self.hold(l.name, core, l.ty);
+        let held = self.here.locals.last_mut().expect("the local held");
+        held.at = l.at;
+        held.closure = l.closure.map(|c| NamedClosure { from: c.from - was + now, ..c })
+    }
+
     // `name` is the local `core` from here on.
     pub fn hold(&mut self, name: Name, core: Name, ty: TyId) with Alloc, Panic {
         let hides = self.here.named.bind(name, self.here.locals.len());
-        self.here.locals.push(Local { name, core, ty, hides })
+        self.here.locals.push(Local { name, core, ty, at: None, hides })
     }
 
     // Binds a `let`'s, a pattern's or a `for`'s `name`; its Core W name. One that shadows a local
@@ -488,11 +890,38 @@ impl Cx {
         }
     }
 
+    // The capability bound last is `c`.
+    pub fn stands_for(&mut self, c: Instance) with Panic {
+        self.here.caps.last_mut().expect("a capability is bound").instance = c
+    }
+
+    // The capability bound last is what the `with` being lowered installs.
+    pub fn installed_here(&mut self) with Panic {
+        let site = self.hir.site;
+        self.here.caps.last_mut().expect("a capability is bound").instance.with = Some(site)
+    }
+
+    // The closure `literal`, which a `let` binds here.
+    pub fn named_closure(&mut self, literal: ExprId) -> NamedClosure with Alloc, Panic {
+        let live: Buf<Bound> = Buf::new();
+        for &c in &self.here.caps { if self.is_live(&c) { live.push(c) } };
+        self.here.around.push(live);
+        NamedClosure { literal, from: 0, around: self.here.around.len() - 1 }
+    }
+
+    // Whether the owner that serves `c`, if one does, has not moved.
+    pub fn is_live(&self, c: &Bound) -> Bool {
+        let Some(o) = c.owner else { return true };
+        !self.here.moved.contains(&o)
+    }
+
     // Brings `core.free` or `core.alloc` in scope, `effect`'s capability for owner `core`.
     pub fn bind_region(&mut self, core: Name, effect: Name, of: RegionCap) with Alloc, Panic {
         let effect = self.prelude_effect(effect);
+        let cap = Cap::Region(core, of);
         self.here.caps.push(Bound {
-            cap: Cap::Region(core, of),
+            cap,
+            instance: Instance { cap, with: None },
             name: None,
             written: false,
             effect,
@@ -512,8 +941,10 @@ impl Cx {
         args: List<TyId>,
         region: Option<Region>,
     ) with Alloc {
+        let cap = Cap::Name(core);
         self.here.caps.push(Bound {
-            cap: Cap::Name(core),
+            cap,
+            instance: Instance { cap, with: None },
             name: Some(name),
             written: false,
             effect,
@@ -591,7 +1022,8 @@ impl Cx {
         self.bind_handler(c.name, name, c.effect, args, region)
     }
 
-    fn names_region(&self, ty: TyId) -> Bool with Panic {
+    // Whether `ty` is a region owner's, or a borrow of one.
+    pub fn names_region(&self, ty: TyId) -> Bool with Panic {
         let t = self.types.stripped(self.infer.shallow(&self.types, ty));
         self.form_of(t) is Ty::Owner(_, _)
     }
@@ -654,7 +1086,10 @@ impl Cx {
         if let Node::Field(b, f) = self.core.get(n) {
             if !self.is_const_path(n) {
                 let b = self.hoist(b);
-                return self.mk(Node::Field(b, f), self.ty(n))
+                let around = self.beside(n);
+                let to = self.mk(Node::Field(b, f), self.ty(n));
+                self.core.site = around;
+                return to
             }
         };
         self.temporary(n)
@@ -665,7 +1100,10 @@ impl Cx {
         if self.here.begun.is_empty() { Panic.panic("a temporary of no statement") };
         let name = self.borrow_name();
         self.here.pre.push(Stmt::Let(name, Written::No, n));
-        self.mk(Node::Var(name), self.ty(n))
+        let around = self.beside(n);
+        let to = self.mk(Node::Var(name), self.ty(n));
+        self.core.site = around;
+        to
     }
 
     // The next `__bN`.
@@ -730,9 +1168,9 @@ impl Cx {
 
     // What `f` answers of forms lowered to look at, a statement of their own: all else it did is
     // forgotten, but rows of the hir, which nothing names after.
-    pub fn tried<R: owned>(
+    pub fn tried<R: owned + drops {Alloc}>(
         &mut self,
-        f: fn(&mut Cx) -> R with Alloc, Panic {panic: terminal}, Refuse any,
+        f: fn(&mut Cx) -> R with Alloc, Panic, Refuse any,
     ) -> R with Alloc, Panic, Refuse {
         let (solved, t) = (self.infer.trial(), self.trial());
         let s = self.begin();
@@ -745,12 +1183,17 @@ impl Cx {
 
     fn trial(&self) -> Trial with Panic {
         Trial {
+            faults: self.faults.len(),
+            unsound: self.unsound.len(),
+            missing: self.missing.len(),
+            uses: self.uses.mark(),
             core: self.core.mark(),
             borrows: self.here.borrows,
             places: self.here.places,
             handlers: self.here.handlers,
             moved: self.here.moved.len(),
             callbacks: self.here.callbacks.len(),
+            holes: self.here.holes.len(),
             closings: self.here.closings.len(),
             begun: self.here.begun.len(),
             pre: self.here.pre.len(),
@@ -759,14 +1202,26 @@ impl Cx {
     }
 
     fn undo(&mut self, t: Trial) with Free, Panic {
+        self.faults.truncate(t.faults);
+        while let Some(l) = self.here.lacks.last() {
+            if l.fault < t.faults { break };
+            self.here.lacks.pop();
+        };
+        self.unsound.truncate(t.unsound);
+        self.missing.truncate(t.missing);
+        self.uses.cut(t.uses);
         self.core.cut(t.core);
         self.here.borrows = t.borrows;
         self.here.places = t.places;
         self.here.handlers = t.handlers;
         self.here.moved.truncate(t.moved);
         self.here.callbacks.truncate(t.callbacks);
+        self.here.holes.truncate(t.holes);
         while t.closings < self.here.closings.len() {
-            if let Some(c) = self.here.closings.pop() { self.rowful.retract(c.handler, c.data) };
+            if let Some(c) = self.here.closings.pop() {
+                self.rowful.retract(c.handler, c.data);
+                self.within.remove(&c.handler);
+            };
             self.prog.retract()
         };
         self.here.begun.truncate(t.begun);

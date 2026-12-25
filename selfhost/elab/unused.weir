@@ -1,0 +1,560 @@
+// What the program's own files write that does nothing (docs/surface.md §12): a binder nothing reads
+// (`S-UnusedVar`), a name a `use` binds that its file never names (`S-UnusedImport`), a handler's
+// `mut` field nothing writes (`S-UnusedMut`), an item no root reaches (`S-UnusedItem`). Lowering
+// says which declaration each name means (elab::uses); the rows it made say what an item names.
+//
+// A warning may not be the doing of an error: a body at fault has binders whose readers were not
+// lowered, an unresolved name may be meant for an import, and the item nothing reaches may be what
+// the fix calls.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{Display, Fmt, String};
+use builtin::{Op, Tasks};
+use diag::{Diagnostic, Edit, Fix, Severity, refuses};
+use elab::core::{Callee, Core, HandlerId, Node, NodeId};
+use elab::cx::{Cx};
+use elab::emit::{order_of};
+use elab::fault::{Rule};
+use elab::hir;
+use elab::hir::{FileId};
+use elab::maps::{maps};
+use elab::name::{Name, SELF, WILD};
+use elab::naming::{declared_at, is_lifted};
+use elab::prog::{HandlerText, Item, Order, PRELUDE};
+use elab::reach::{Reached, copied, declaration, names_between};
+use elab::show::{quoted};
+use elab::uses;
+use elab::uses::{How, Import, Target};
+use ast::{Mutability};
+use place::{Place};
+use table::{rows};
+
+// Tells of each in what `r` reached, whose bodies are lowered.
+pub fn unused(cx: &mut Cx, r: &Reached) with Alloc, Panic {
+    let out: Buf<Diagnostic> = Buf::new();
+    uses::doubted(cx);
+    variables(cx, &mut out);
+    fields(cx, r, &mut out);
+    // Nor of a program some item of which was refused, which may name anything.
+    if !cx.broken() && !cx.prog.lacks() {
+        let names = named(cx, r);
+        imports(cx, r, &names, &mut out);
+        items(cx, &names, &mut out);
+        maps(cx, r, &mut out)
+    };
+    cx.faults.append(&mut out);
+    uses::settle(cx)
+}
+
+// Takes back what only an accepted program is told, where the phases after this one found an error.
+pub fn accepted_only(found: &mut Buf<Diagnostic>) with Free {
+    let (item, map) = (Rule::UnusedItem.name(), Rule::ManualMap.name());
+    if refuses(found) { found.retain(|d| d.code != item && d.code != map) }
+}
+
+// Puts each warning of `ds` before the first error that is after it; the errors stay in their order.
+pub fn in_place(ds: &mut Buf<Diagnostic>) with Alloc, Free {
+    let (errors, warnings): (Buf<Diagnostic>, Buf<Diagnostic>) = (Buf::new(), Buf::new());
+    for d in replace(ds, Buf::new()).into_iter() {
+        if d.severity == Severity::Error { errors.push(d) } else { warnings.push(d) }
+    };
+    warnings.sort_by_key(|d| start(d));
+    warnings.reverse();
+    for e in errors.into_iter() {
+        while warnings.last().is_some_and(|w| start(w) < start(&e)) {
+            if let Some(w) = warnings.pop() { ds.push(w) }
+        };
+        ds.push(e)
+    };
+    while let Some(w) = warnings.pop() { ds.push(w) }
+}
+
+fn start(d: &Diagnostic) -> (u32, u32) {
+    (d.at.file, d.at.lo)
+}
+
+fn warned<T: Display>(rule: Rule, at: Place, text: &T) -> Diagnostic with Alloc {
+    Diagnostic::warning(rule.name(), at, text)
+}
+
+// `d` with a fix of several edits.
+fn mended(d: Diagnostic, title: String, edits: Buf<Edit>) -> Diagnostic with Alloc {
+    let d = d;
+    d.fixes.push(Fix { class: Applicable, title, edits });
+    d
+}
+
+// The text at `at`, as a message shows it.
+fn shown(cx: &Cx, at: Place) -> String with Alloc, Panic {
+    String::from_utf8_lossy(cx.hir.sources.slice(at))
+}
+
+// Whether what is at `o` is written in a file whose bodies `r` lowered, and not std's.
+fn judged(cx: &Cx, r: &Reached, o: Order) -> Bool with Panic {
+    o.file != PRELUDE.file && !cx.scopes.module(FileId(o.file)).std && !r.stands(FileId(o.file))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Binders.
+
+// What is written at one binder.
+struct Sites {
+    // Its other alternatives, and each assignment of it.
+    others: Buf<Place>,
+    writes: Buf<Place>,
+}
+
+fn variables(cx: &Cx, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+    let read: HashSet<(u32, u32)> = HashSet::new();
+    for u in &cx.uses.rows {
+        if let (Local(at), How::Read) = (u.of, u.how) {
+            read.insert((at.file, at.lo));
+        }
+    };
+    let left: Buf<Place> = Buf::new();
+    let sites: HashMap<(u32, u32), Sites> = HashMap::new();
+    for &at in &cx.uses.binders {
+        let k = (at.file, at.lo);
+        if read.contains(&k) || sites.contains_key(&k) || misnamed(cx, at) { continue };
+        sites.insert(k, Sites { others: Buf::new(), writes: Buf::new() });
+        left.push(at)
+    };
+    for u in &cx.uses.rows {
+        let Local(at) = u.of else { continue };
+        let Some(s) = sites.get_mut(&(at.file, at.lo)) else { continue };
+        let to = match u.how {
+            How::Names => &mut s.others,
+            How::Write => &mut s.writes,
+            _ => continue,
+        };
+        if !to.contains(&u.at) { to.push(u.at) }
+    };
+    for &at in &left {
+        let s = sites.get(&(at.file, at.lo)).expect("a binder's sites");
+        out.push(variable(cx, at, s))
+    }
+}
+
+// Whether the `let` that binds what is named at `at` was told of whole: its name is not its to give.
+fn misnamed(cx: &Cx, at: Place) -> Bool {
+    cx.faults.iter().any(|d| {
+        d.code == "W-Name" && d.at.file == at.file && d.at.lo < at.lo && at.hi <= d.at.hi
+    })
+}
+
+// `x` renamed `_x`, or `x: _x` where it is a field's own name.
+struct Renamed {
+    x: String,
+    short: Bool,
+}
+
+impl Display for Renamed {
+    fn fmt(&self) with Fmt {
+        if self.short { f"{self.x}: _{self.x}".fmt() } else { f"_{self.x}".fmt() }
+    }
+}
+
+fn variable(cx: &Cx, at: Place, s: &Sites) -> Diagnostic with Alloc, Panic {
+    let x = shown(cx, at);
+    let to = Renamed { x: x.clone(), short: cx.uses.is_short(at) };
+    let what = if s.writes.is_empty() {
+        String::from_fmt(f"unused variable `{x}`")
+    } else {
+        String::from_fmt(f"`{x}` is assigned but never read")
+    };
+    let edits: Buf<Edit> = Buf::new();
+    for &w in &s.writes { edits.push(renames(cx, w)) };
+    edits.push(renames(cx, at));
+    for &o in &s.others { edits.push(renames(cx, o)) };
+    let d = warned(Rule::UnusedVar, at, f"{what}; if that is meant, write `{to}`");
+    mended(d, String::from_fmt(f"write `{to}`"), edits)
+}
+
+fn renames(cx: &Cx, at: Place) -> Edit with Alloc, Panic {
+    if cx.uses.is_short(at) {
+        return Edit { at, text: String::from_fmt(&Renamed { x: shown(cx, at), short: true }) }
+    };
+    Edit { at: Place { hi: at.lo, ..at }, text: String::from_str("_") }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What each item names.
+
+// The items that each item read names, its declaration and its bodies.
+fn named(cx: &Cx, r: &Reached) -> HashMap<Item, Buf<Item>> with Alloc, Panic {
+    let out: HashMap<Item, Buf<Item>> = HashMap::new();
+    for &i in &r.items {
+        let Some(o) = order_of(cx, i) else { continue };
+        if !judged(cx, r, o) { continue };
+        let to = declaration(cx, i);
+        if let Some((from, end)) = r.spans.get(&i).copied() {
+            to.append(&mut names_between(cx, cx.core_of(i), from, end))
+        };
+        out.insert(i, to);
+    };
+    for &(i, c) in &r.matched { if let Some(to) = out.get_mut(&i) { to.push(Item::Const(c)) } };
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Imports.
+
+fn imports(cx: &Cx, r: &Reached, names: &HashMap<Item, Buf<Item>>, out: &mut Buf<Diagnostic>) with
+    Alloc,
+    Panic,
+{
+    let all = &cx.uses.imports;
+    if all.is_empty() { return };
+    let used: Buf<Bool> = Buf::new();
+    let (texts, enums) = met(cx);
+    for &(file, n) in &cx.uses.closures { texts.insert((file, cx.names.text(n).to_buf())) };
+    for i in all { used.push(is_named(cx, i, &texts, &enums)) };
+    rescue(cx, all, names, &mut used);
+    let k = 0usize;
+    while k < all.len() {
+        let end = k + 1;
+        while end < all.len() && all[end].line == all[k].line { end += 1 };
+        if !r.stands(FileId(all[k].line.file)) && used[k..end].iter().any(|u| !*u) {
+            out.push(line(cx, &all[k..end], &used[k..end]))
+        };
+        k = end
+    }
+}
+
+// What the program's names mean, each by its file and its spelling, and the enums whose variants a
+// file names, but one that a `use` of its own brings.
+fn met(cx: &Cx) -> (HashSet<(u32, Buf<u8>)>, HashSet<(u32, Item)>) with Alloc, Panic {
+    let texts: HashSet<(u32, Buf<u8>)> = HashSet::new();
+    let enums: HashSet<(u32, Item)> = HashSet::new();
+    let brought: HashSet<(u32, Item)> = HashSet::new();
+    for i in &cx.uses.imports {
+        if let Target::Item(e) = i.of {
+            brought.insert((i.line.file, e));
+        }
+    };
+    for u in &cx.uses.rows {
+        if u.how != How::Read || u.of is Local(_) | Field(_, _, _) | Op(_, _) { continue };
+        if let Target::Item(Item::Variant(d, k)) = u.of {
+            if !brought.contains(&(u.at.file, Item::Variant(d, k))) {
+                enums.insert((u.at.file, Item::Data(d)));
+            }
+        };
+        texts.insert((u.at.file, Buf::from_slice(cx.hir.sources.slice(u.at))));
+    };
+    (texts, enums)
+}
+
+fn is_named(
+    cx: &Cx,
+    i: &Import,
+    texts: &HashSet<(u32, Buf<u8>)>,
+    enums: &HashSet<(u32, Item)>,
+) -> Bool with Alloc, Panic {
+    let file = i.line.file;
+    if texts.contains(&(file, Buf::from_slice(cx.hir.sources.slice(i.bound)))) { return true };
+    if let Target::Item(e) = i.of { enums.contains(&(file, e)) } else { false }
+}
+
+// A module whose items a file's code reaches unnamed, a method, a trait's impls, is loaded by a
+// `use` of it: the first is used, where no other of that module is.
+fn rescue(cx: &Cx, all: &Buf<Import>, names: &HashMap<Item, Buf<Item>>, used: &mut Buf<Bool>) with
+    Alloc,
+    Panic,
+{
+    if used.iter().all(|u| *u) { return };
+    let crossed: HashSet<(u32, u32)> = HashSet::new();
+    for (i, to) in names.iter() {
+        let Some(o) = order_of(cx, *i) else { continue };
+        for &j in to {
+            if let Some(p) = order_of(cx, j) {
+                crossed.insert((o.file, p.file));
+            }
+        }
+    };
+    for k in 0..all.len() {
+        let of = (all[k].line.file, all[k].module.0);
+        if used[k] || !crossed.contains(&of) { continue };
+        let other = false;
+        for i in all, j in 0usize.. {
+            if (used[j] || j < k) && (i.line.file, i.module.0) == of { other = true }
+        };
+        if !other { used[k] = true }
+    }
+}
+
+// The warning of one `use`, some of whose names are not used.
+fn line(cx: &Cx, all: &[Import], used: &[Bool]) -> Diagnostic with Alloc, Panic {
+    let line = all[0].line;
+    let names: Buf<Place> = Buf::new();
+    for i in all, &u in used { if !u { names.push(i.bound) } };
+    let first = names[0];
+    let (many, them) = if names.len() == 1 { ("", "it") } else { ("s", "them") };
+    let said: Buf<String> = Buf::new();
+    for &at in &names { said.push(shown(cx, at)) };
+    let d = warned(
+        Rule::UnusedImport,
+        first,
+        f"unused import{many} {quoted(&said)}: the file never names {them}",
+    );
+    let before = Place { hi: first.lo, ..line };
+    if cx.hir.sources.slice(before).contains(b'\n') {
+        d = d.note(line, f"the `use` that binds {them}")
+    };
+    let edits: Buf<Edit> = Buf::new();
+    if names.len() == all.len() {
+        edits.push(Edit { at: whole_lines(cx, line), text: String::new() })
+    } else {
+        for &at in &cuts(all, used) { edits.push(Edit { at, text: String::new() }) }
+    };
+    mended(d, String::from_fmt(f"remove the unused import{many}"), edits)
+}
+
+// What deleting the names of a list that are not used deletes, a place for each run of them with its
+// separators: up to the next name kept, or from the one kept before a run that ends the list.
+fn cuts(all: &[Import], used: &[Bool]) -> Buf<Place> with Alloc, Panic {
+    let out: Buf<Place> = Buf::new();
+    let k = 0usize;
+    while k < all.len() {
+        if used[k] {
+            k += 1;
+            continue
+        };
+        let end = k;
+        while end < all.len() && !used[end] { end += 1 };
+        out.push(
+            if end < all.len() {
+                Place { hi: all[end].written.lo, ..all[k].written }
+            } else {
+                Place { lo: all[k - 1].written.hi, ..all[all.len() - 1].written }
+            },
+        );
+        k = end
+    };
+    out
+}
+
+// `at` widened to the lines it covers, where nothing else is on them.
+fn whole_lines(cx: &Cx, at: Place) -> Place with Panic {
+    let text = &cx.hir.sources.at(at.file).text;
+    let (lo, hi) = (usize::from(at.lo), usize::from(at.hi));
+    let start = text[..lo].rfind(b"\n").map(|i| i + 1) ?? 0;
+    let end = text[hi..].find(b"\n").map(|i| hi + i + 1) ?? text.len();
+    if !text[start..lo].trim().is_empty() || !text[hi..end].trim().is_empty() { return at };
+    let of = |n: usize| u32::try_from(n).expect("a file fits 32 bits");
+    Place { file: at.file, lo: of(start), hi: of(end) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Items.
+
+fn item_at(cx: &Cx, o: Order) -> Option<hir::Item> with Panic {
+    // The prelude's stand in no file.
+    if o.file == PRELUDE.file { return None };
+    rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items).get(usize::from(o.item)).copied()
+}
+
+// What item `i` is to the reach from the roots.
+enum Standing: forget copy {
+    // A private item so called, where it is named, which something must reach.
+    Private(Str, Place),
+    // What a closure of an item, or a type's being `copy`, made: reached or not, no one wrote it.
+    Made,
+    // Reached; `true`: it says that the files are a program's or a library's.
+    Root(Bool),
+}
+
+fn standing(cx: &Cx, i: Item, o: Order) -> Standing with Panic {
+    if o.closure != 0 { return Made };
+    let file = FileId(o.file);
+    // What the type's being `copy` gives it is after the last item.
+    let of = item_at(cx, o) ?? return Made;
+    let (public, what) = match i {
+        Item::Fn(f) => {
+            let f = cx.prog.fn_of(f);
+            let method = match of {
+                hir::Item::Fn(_) => false,
+                hir::Item::Impl(_) => true,
+                // A trait's own method, and the function of an effect-generic handler.
+                hir::Item::Trait(_) => return Root(true),
+                _ => return Root(false),
+            };
+            // A module's own `main` is that of the program it is when it is the entry.
+            if f.is_root()
+                || !method && cx.names.text(cx.hir.fn_row(f.from ?? return Made).name) == b"main"
+            {
+                return Root(true)
+            };
+            if method && !f.public {
+                let row = cx.hir.fn_row(f.from.expect("a method has its text"));
+                return Private("method", cx.spelled_at(o.file, row.name, row.at))
+            };
+            (f.public, "function")
+        },
+        Item::Const(c) => {
+            let c = cx.prog.const_of(c);
+            let row = cx.hir.consts[usize::from(c.from)];
+            if row.name == WILD || is_lifted(cx.names.text(row.name)) { return Root(false) };
+            if !c.public {
+                if let hir::Item::Impl(_) = of {
+                    return Private("const", cx.spelled_at(o.file, row.name, row.at))
+                }
+            };
+            (c.public, "const")
+        },
+        Item::Data(d) => {
+            (cx.prog.data(d).public, if of is hir::Item::Enum(_) { "enum" } else { "struct" })
+        },
+        Item::Effect(_) => match of {
+            hir::Item::Effect(e) => (cx.hir.effects[usize::from(e)].public, "effect"),
+            hir::Item::Trait(t) => (cx.hir.traits[usize::from(t)].public, "trait"),
+            _ => return Root(false),
+        },
+        Item::Handler(h) => match cx.prog.handler(h).from {
+            HandlerText::Handler(t) => {
+                let t = cx.hir.handlers[usize::from(t)];
+                if t.foreign.is_some() { return Root(t.public) };
+                (t.public, "handler")
+            },
+            HandlerText::Impl(_) => return Root(true),
+            HandlerText::None => return Made,
+        },
+        Item::Canon(c) => {
+            return if copied(cx, c).is_some() { Made } else { Root(of is hir::Item::Impl(_)) }
+        },
+        Item::Limit(_) | Item::Row(_) | Item::Variant(_, _) | Item::Builtin(_) => {
+            return Root(false)
+        },
+    };
+    if public { Root(true) } else { Private(what, declared_at(cx, file, of)) }
+}
+
+fn items(cx: &Cx, names: &HashMap<Item, Buf<Item>>, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+    let private: Buf<(Item, Str, Place)> = Buf::new();
+    let next: Buf<Item> = Buf::new();
+    let rooted = false;
+    for (&i, _) in names.iter() {
+        let o = order_of(cx, i).expect("an item of a file");
+        match standing(cx, i, o) {
+            Private(what, at) => private.push((i, what, at)),
+            Made => (),
+            Root(says) => {
+                rooted |= says;
+                next.push(i)
+            },
+        }
+    };
+    // Of files with no root every item would be one.
+    if !rooted || private.is_empty() { return };
+    let reached: HashSet<Item> = HashSet::new();
+    for &i in &next {
+        reached.insert(i);
+    };
+    while let Some(i) = next.pop() {
+        let Some(to) = names.get(&i) else { continue };
+        for &j in to { if reached.insert(j) { next.push(j) } }
+    };
+    for &(i, what, at) in &private {
+        if !reached.contains(&i) { out.push(unreached(cx, what, at)) }
+    }
+}
+
+fn unreached(cx: &Cx, what: Str, at: Place) -> Diagnostic with Alloc, Panic {
+    let n = shown(cx, at);
+    let d = warned(
+        Rule::UnusedItem,
+        at,
+        f"{what} `{n}` is never used: no `pub` item, `main`, test, `const _` or `canon` declaration reaches it",
+    );
+    if what != "const" { return d };
+    d.fix(
+        f"`{n}` is evaluated all the same: if it is a compile-time check, name it `_`",
+        Suggestion,
+        at,
+        "_",
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// A handler's fields.
+
+fn fields(cx: &Cx, r: &Reached, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+    for &i in &r.items {
+        let Item::Handler(h) = i else { continue };
+        let of = cx.prog.handler(h);
+        let HandlerText::Handler(t) = of.from else { continue };
+        // One whose clauses are at fault may be written by what was not lowered.
+        if !judged(cx, r, of.order) || !r.spans.contains_key(&i) { continue };
+        let fields = cx.hir.handlers[usize::from(t)].fields;
+        if !rows(&cx.hir.params, fields).iter().any(|p| p.mutable) { continue };
+        let Some(written) = writes(cx, r, h) else { continue };
+        for p in rows(&cx.hir.params, fields) {
+            if !p.mutable || written.contains(&p.name) { continue };
+            let name = cx.spelled_at(of.order.file, p.name, p.at);
+            out.push(unwritten(cx, name))
+        }
+    }
+}
+
+fn unwritten(cx: &Cx, name: Place) -> Diagnostic with Alloc, Panic {
+    let before = cx.hir.sources.at(name.file).text[..usize::from(name.lo)].trim_end();
+    let lo = u32::try_from(before.len() - 3).expect("a file fits 32 bits");
+    let d = warned(
+        Rule::UnusedMut,
+        Place { lo, hi: lo + 3, ..name },
+        f"field `{shown(cx, name)}` is declared `mut`, but no clause or `finally` writes it or borrows it `&mut`",
+    );
+    d.fix("remove `mut`", Applicable, Place { lo, hi: name.lo, ..name }, "")
+}
+
+// The fields of its state that the bodies of `h` write plainly, as R-SharedState reads its writes;
+// `None`: all of them.
+fn writes(cx: &Cx, r: &Reached, h: HandlerId) -> Option<HashSet<Name>> with Alloc, Panic {
+    let out: HashSet<Name> = HashSet::new();
+    let &(from, end) = r.spans.get(&Item::Handler(h))?;
+    let core = cx.core_of(Item::Handler(h));
+    for i in from.nodes..end.nodes {
+        let to = match core.get(NodeId(i)) {
+            Node::Assign(p, _) | Node::Borrow(Mutability::Mut, p) => p,
+            Node::Call(c) => match c.callee {
+                Callee::Op(Op::Tasks(Tasks::Push | Tasks::Pop)) if c.args.len != 0 => {
+                    core.nth(c.args, 0)
+                },
+                _ => continue,
+            },
+            _ => continue,
+        };
+        match state(core, to) {
+            Elsewhere => (),
+            Whole => return None,
+            Field(f) => {
+                out.insert(f);
+            },
+        }
+    };
+    Some(out)
+}
+
+enum State: forget copy {
+    Elsewhere,
+    // The state, or a node of a pool that a handle in it names.
+    Whole,
+    Field(Name),
+}
+
+// What of the handler's state the place `n` is in.
+fn state(core: &Core, n: NodeId) -> State with Panic {
+    match core.get(n) {
+        Node::Var(x) => if x == SELF { Whole } else { Elsewhere },
+        Node::Field(b, f) => match core.get(b) {
+            Node::Var(x) => if x == SELF { State::Field(f) } else { Elsewhere },
+            _ => state(core, b),
+        },
+        Node::Deref(b, caps) => match state(core, b) {
+            State::Field(f) => if caps.len == 0 { State::Field(f) } else { Whole },
+            s => s,
+        },
+        Node::ReflectField(b, _) => state(core, b),
+        _ => Elsewhere,
+    }
+}

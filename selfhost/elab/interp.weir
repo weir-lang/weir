@@ -6,11 +6,13 @@ use std::buf::{Buf};
 use ast::{Mutability};
 use elab::core::{NodeId};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir::{Expr, ExprId, Piece, UnOp};
-use elab::lower::{expr};
-use elab::name::{NONE, Name};
-use elab::types::{TyId};
+use elab::lower::{expr, wanted_form};
+use elab::name::{NONE, Name, STRING};
+use elab::types::{Ty, TyId};
 use elab::view::{Number, printed, std_call};
+use place::{Place};
 use refuse::{Refuse};
 use surface::spec::{Align, Format, Show, Spec, spec_of};
 use table::{Span, rows};
@@ -23,6 +25,15 @@ struct Item: forget copy {
 }
 
 pub fn text(cx: &mut Cx, ps: Span<Piece>, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    // Where a `String` is expected, the call that makes one is named.
+    if let Some(Ty::Named(d, _, _)) = wanted_form(cx, want) {
+        if cx.prog.data(d).core == STRING {
+            return cx.wrong(
+                Rule::Type,
+                f"an `f\"…\"` is a borrowed `Display` value, not a `String`: `String::from_fmt(f\"…\")` makes one",
+            )
+        }
+    };
     let items: Buf<Item> = Buf::new();
     for i in 0..ps.count() {
         match rows(&cx.hir.pieces, ps)[i] {
@@ -39,38 +50,47 @@ pub fn text(cx: &mut Cx, ps: Span<Piece>, want: Option<TyId>) -> NodeId with All
     let all = items[0].e;
     for i in 1..items.len() {
         let name = if i == 1 { "formatted__std__string" } else { "formatted_then__std__string" };
+        // It is where the last hole that it writes is.
+        let at = cx.hir.place(if items[i].hole { items[i].e } else { all });
+        let around = replace(&mut cx.hir.site, at);
         let call = std_call(cx, name, &[all, items[i].e]);
-        all = borrowed(cx, call)
+        cx.hir.site = around;
+        // The whole is what the program writes.
+        let at = if i + 1 == items.len() { around } else { at };
+        all = cx.hir.expr(Expr::Borrow(Mutability::Shared, call), at)
     };
     expr(cx, all, want)
 }
 
 fn borrowed(cx: &mut Cx, e: ExprId) -> ExprId with Alloc, Panic {
-    cx.hir.expr(Expr::Borrow(Mutability::Shared, e), 0)
+    cx.hir.expr(Expr::Borrow(Mutability::Shared, e), cx.hir.place(e))
 }
 
 fn borrowed_text(cx: &mut Cx, t: Name) -> ExprId with Alloc, Panic {
-    let e = cx.hir.expr(Expr::Str(t), 0);
+    let e = cx.hir.made(Expr::Str(t));
     borrowed(cx, e)
 }
 
 // `&e`, `e` read through its borrows, or what writes it as `spec` asks, borrowed.
-fn hole(cx: &mut Cx, e: ExprId, spec: Option<Name>) -> ExprId with Alloc, Panic, Refuse {
+fn hole(cx: &mut Cx, e: ExprId, spec: Option<(Name, u32)>) -> ExprId with Alloc, Panic, Refuse {
     let (layers, number) = printed(cx, e);
     let e = e;
-    for _ in 0..layers { e = cx.hir.expr(Expr::Unary(UnOp::Deref, e), 0) };
+    let at = cx.hir.place(e);
+    for _ in 0..layers { e = cx.hir.expr(Expr::Unary(UnOp::Deref, e), at) };
     let x = borrowed(cx, e);
-    let Some(s) = spec else { return x };
+    let Some((s, hi)) = spec else { return x };
     let text: Buf<u8> = Buf::from_slice(cx.names.text(s));
     let Spec::Taken(f) = spec_of(&text) else { cx.later("this format specification") };
+    let around = replace(&mut cx.hir.site, Place { hi, ..at });
     let v = viewed(cx, x, f, number);
-    borrowed(cx, v)
+    cx.hir.site = around;
+    cx.hir.expr(Expr::Borrow(Mutability::Shared, v), at)
 }
 
 // The view writing `x` as `f` asks: its type's, or a number's where it asks what only numbers
 // have.
 fn viewed(cx: &mut Cx, x: ExprId, f: Format, number: Number) -> ExprId with Alloc, Panic, Refuse {
-    let fill = cx.hir.expr(Expr::Char(f.fill), 0);
+    let fill = cx.hir.made(Expr::Char(f.fill));
     let flags = count(cx, flags(f), IntTy::U32);
     let width = count(cx, u64::from(f.width ?? 0), IntTy::Usize);
     let precision = count(cx, u64::from(f.precision ?? 0), IntTy::Usize);
@@ -98,7 +118,7 @@ fn viewed(cx: &mut Cx, x: ExprId, f: Format, number: Number) -> ExprId with Allo
 }
 
 fn count(cx: &mut Cx, n: u64, t: IntTy) -> ExprId with Alloc, Panic {
-    cx.hir.expr(Expr::Int(n, Some(t)), 0)
+    cx.hir.made(Expr::Int(n, Some(t)))
 }
 
 // A specification's flags as `std::string`'s views read them: the alignment in bits 0 and 1, `+`

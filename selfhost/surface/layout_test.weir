@@ -1,0 +1,312 @@
+// The formatter over programs drawn at random, their spaces, lines and comments wherever a token
+// ends: it loses no token and no comment, and what it wrote it leaves as it is.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose, coin};
+use std::string::{String, append_fmt};
+use std::test::{assert_eq};
+use surface::layout::{format};
+use surface::lex::{lex};
+use surface::parse::{parse};
+use surface::token::{Syntax, Tok, text};
+
+handler Sound for Syntax with Panic {
+    fn error(_lo, _hi, _msg, _mend) {
+        Panic.panic("it parses")
+    }
+}
+
+// A program as it is written: its tokens, each after a gap of its own.
+struct Draft {
+    out: Buf<u8>,
+    // How deep the form being written may still go.
+    deep: u32,
+    comments: u32,
+}
+
+const NAMES: [Str; 6] = ["a", "b", "count", "x1", "a_name_that_takes_some_room", "of_another"];
+
+const TYPES: [Str; 5] = [
+    "Int",
+    "Bool",
+    "Buf<u8>",
+    "Option<(Int, Str)>",
+    "&mut Table<usize, Buf<Str>>",
+];
+
+const BINARY: [Str; 12] = ["+", "-", "*", "/", "&&", "||", "==", "<", "+%", "&", "|", "??"];
+
+impl Draft {
+    // A comment that no other is, between `before` and `after`.
+    fn note(&mut self, before: Str, after: Str) with Alloc, Panic {
+        self.comments += 1;
+        let n = self.comments;
+        append_fmt(&mut self.out, f"{before} note {n}{after}")
+    }
+
+    // White space of any kind, and now and then a comment.
+    fn gap(&mut self) with Alloc, Panic, Random {
+        match below(40) {
+            0 => self.note(" //", "\n"),
+            1 => self.note("\n\n    //", "\n\n"),
+            2 => self.note(" /*", " */ "),
+            3 | 4 => self.out.extend_from_str("\n"),
+            5 => self.out.extend_from_str("\n\n\n  "),
+            6 => self.out.extend_from_str("   "),
+            _ => self.out.push(b' '),
+        }
+    }
+
+    // Tokens with a space between each two of `s`.
+    fn put(&mut self, s: Str) with Alloc, Panic, Random {
+        for t in s.as_bytes().split(b' ') {
+            self.gap();
+            self.out.extend_from_slice(t)
+        }
+    }
+
+    fn name(&mut self) with Alloc, Panic, Random {
+        self.put(*choose(&NAMES).expect("a name"))
+    }
+
+    // `f` between none and three times, each after the first behind a comma.
+    fn list(&mut self, f: fn(&mut Draft)) with Alloc, Panic, Random {
+        let n = below(4);
+        for k in 0..n {
+            f(self);
+            if k + 1 < n || coin() { self.put(",") }
+        }
+    }
+
+    fn expr(&mut self) with Alloc, Panic, Random {
+        if self.deep == 0 { return self.name() };
+        self.deep -= 1;
+        match below(14) {
+            0 | 1 => self.name(),
+            2 => self.put(
+                *choose(&["1", "0x_ff", "2.5", "'c'", "\"text\"", "b\"bytes\"", "true"]).expect(
+                    "one",
+                ),
+            ),
+            3 => {
+                self.name();
+                self.put("(");
+                self.list(|d| d.expr());
+                self.put(")")
+            },
+            4 => {
+                self.name();
+                self.put(". get (");
+                self.list(|d| d.expr());
+                self.put(") . len ( )")
+            },
+            5 | 6 => {
+                self.name();
+                self.put(*choose(&BINARY).expect("an operator"));
+                self.put("(");
+                self.expr();
+                self.put(")")
+            },
+            7 => {
+                self.put("if");
+                self.name();
+                self.block();
+                self.put("else");
+                self.block()
+            },
+            8 => {
+                self.put("match");
+                self.name();
+                self.put("{");
+                for _ in 0..below(3) {
+                    self.put(
+                        *choose(&["Some ( x )", "1 | 2", "( a , _ )", "[ first , .. ]"]).expect(
+                            "a pattern",
+                        ),
+                    );
+                    if below(3) == 0 { self.put("if b") };
+                    self.put("=>");
+                    self.expr();
+                    self.put(",")
+                };
+                self.put("_ =>");
+                self.expr();
+                if coin() { self.put(",") };
+                self.put("}")
+            },
+            9 => {
+                self.put("Point { x :");
+                self.expr();
+                self.put(", y");
+                if coin() {
+                    self.put(", ..");
+                    self.name()
+                };
+                self.put("}")
+            },
+            10 => {
+                self.put("[");
+                self.list(|d| d.expr());
+                self.put("]")
+            },
+            11 => {
+                self.put(*choose(&["| x |", "||", "| a , b : Int |"]).expect("some parameters"));
+                if coin() { self.block() } else { self.expr() }
+            },
+            12 => {
+                self.put(*choose(&["!", "-", "&", "&mut", "*"]).expect("an operator"));
+                self.name()
+            },
+            _ => self.block(),
+        };
+        self.deep += 1
+    }
+
+    fn block(&mut self) with Alloc, Panic, Random {
+        self.put("{");
+        if 0 < self.deep {
+            self.deep -= 1;
+            for _ in 0..below(4) { self.statement() };
+            if coin() { self.expr() };
+            self.deep += 1
+        };
+        self.put("}")
+    }
+
+    fn statement(&mut self) with Alloc, Panic, Random {
+        match below(7) {
+            0 | 1 => {
+                self.put("let");
+                self.name();
+                if coin() {
+                    self.put(":");
+                    self.ty()
+                };
+                self.put("=");
+                self.expr()
+            },
+            2 => {
+                self.name();
+                self.put(*choose(&["=", "+=", "|="]).expect("one"));
+                self.expr()
+            },
+            3 => {
+                self.put("for x in");
+                self.name();
+                self.block()
+            },
+            4 => {
+                self.put("while");
+                self.name();
+                self.block()
+            },
+            5 => {
+                self.put("return");
+                self.name()
+            },
+            _ => {
+                self.name();
+                self.put("(");
+                self.list(|d| d.expr());
+                self.put(")")
+            },
+        };
+        self.put(";")
+    }
+
+    fn ty(&mut self) with Alloc, Panic, Random {
+        self.put(*choose(&TYPES).expect("a type"))
+    }
+
+    fn item(&mut self) with Alloc, Panic, Random {
+        if below(4) == 0 { self.out.extend_from_str("\n/// What it is.\n") };
+        if coin() { self.put("pub") };
+        match below(4) {
+            0 => {
+                self.put("struct Point {");
+                self.list(|d| {
+                    d.name();
+                    d.put(":");
+                    d.ty()
+                });
+                self.put("}")
+            },
+            1 => {
+                self.put("enum Kind {");
+                self.list(
+                    |d| d.put(
+                        *choose(&["One", "Two ( Int , Str )", "Three { a : Int }"]).expect("one"),
+                    ),
+                );
+                self.put("}")
+            },
+            _ => {
+                self.put("fn");
+                self.name();
+                self.put("(");
+                self.list(|d| {
+                    d.name();
+                    d.put(":");
+                    d.ty()
+                });
+                self.put(")");
+                if coin() {
+                    self.put("->");
+                    self.ty()
+                };
+                if coin() { self.put("with Alloc , Panic") };
+                self.block()
+            },
+        }
+    }
+}
+
+// The tokens of `src` with a space between, but for the commas a list may end with; and its comments.
+fn read(src: &[u8]) -> (String, String) with Alloc, Panic, Syntax {
+    let (solid, notes): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    for t in &lex(src).toks {
+        let b = text(src, t.lo, t.hi);
+        match t.tok {
+            Space => (),
+            LineComment | BlockComment | Doc(_) => notes.push(b.to_buf()),
+            _ => {
+                // A row's list ends at the body.
+                if b is b")" | b"]" | b"}" | b"{"
+                    && solid.last().is_some_and(|l| l.as_slice() == b",")
+                {
+                    solid.pop();
+                };
+                solid.push(b.to_buf())
+            },
+        }
+    };
+    notes.sort();
+    (joined(&solid), joined(&notes))
+}
+
+fn joined(all: &[Buf<u8>]) -> String with Alloc {
+    let out = String::new();
+    for b in all { out.push_fmt(f"{b} ") };
+    out
+}
+
+#[test]
+fn a_layout_keeps_what_is_written_and_is_its_own() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    with Sound;
+    for k in 0..400u32 {
+        let d = Draft { out: Buf::new(), deep: 0, comments: 0 };
+        for _ in 0..below(3) + 1 {
+            d.deep = below(6).wrap::<u32>();
+            d.item();
+            d.out.push(b'\n')
+        };
+        let Draft { out: src, .. } = d;
+        let width = if k % 4 == 0 { 40 } else { 100 };
+        let once = format(&parse(&src), &src, width);
+        let ((solid, notes), (kept, noted)) = (read(&src), read(&once));
+        assert_eq(kept, solid);
+        assert_eq(noted, notes);
+        let twice = format(&parse(&once), &once, width);
+        assert_eq(String::from_fmt(f"{twice}"), String::from_fmt(f"{once}"))
+    }
+}

@@ -13,6 +13,7 @@ use surface::token::{DocKind, Sym, Tok};
 use surface::token::{text as bytes_at};
 use surface::tree::{Id, Kind, Tree};
 use surface::word;
+use word::{is_word};
 
 // The text of the file `tree` was read from, `src`, on lines of `width` columns where its lists
 // can break to get there.
@@ -260,10 +261,6 @@ fn joins_every_prefix() with Panic {
 
 const _: Unit = joins_every_prefix();
 
-fn is_word_byte(c: u8) -> Bool {
-    c in b'a'..=b'z' || c in b'A'..=b'Z' || c in b'0'..=b'9' || c == b'_'
-}
-
 fn is_sym(t: Tok) -> Bool {
     t is Sym(_)
 }
@@ -274,8 +271,7 @@ fn glues(src: &[u8], a: &Solid, b: &Solid) -> Bool with Panic {
     if let Sym(x) = a.tok { return is_sym(b.tok) && joins(x, next) };
     let last = src[usize::from(a.text.hi) - 1];
     // `b'` opens a byte literal.
-    is_word_byte(last) && is_word_byte(next)
-        || next == b'\'' && bytes_at(src, a.text.lo, a.text.hi) == b"b"
+    is_word(last) && is_word(next) || next == b'\'' && bytes_at(src, a.text.lo, a.text.hi) == b"b"
 }
 
 // Whether `b` follows `a` with no space between them, by what each is and the node holding it.
@@ -306,7 +302,7 @@ fn tight(a: &Solid, b: &Solid) -> Bool {
         (Sym(LParen | LBracket | Dot | ColonColon | Hash | DotDot | DotDotEq), _) => true,
         (Sym(Lt), TArgs | TParams | FnRParams) => true,
         // A prefix operator, a negative literal's sign, a reference's `&` (`&&` in a pattern is two).
-        (Sym(Star | Bang | Minus), ExprUnary | FactSign) => true,
+        (Sym(Star | Bang | Minus), ExprUnary | FactSign | ExternLink) => true,
         (Sym(Minus | Amp | AndAnd), PatternAlt) => true,
         (Sym(Amp), ExprBorrow | Ty | Recv | ExprMatch | LetCond | Param) => true,
         _ => b.tok.is_sym(Sym::LParen) && takes_arguments(a, b.by),
@@ -421,6 +417,7 @@ enum Group: forget copy {
     Alone,
     Uses,
     Consts,
+    Statics,
     // An `impl … = H;`, which has no body.
     NamedImpls,
 }
@@ -452,11 +449,13 @@ enum Body: forget copy {
 }
 
 // The order a member's attributes are written in.
-const ATTRS: [word::Word; 4] = [
+const ATTRS: [word::Word; 6] = [
     word::Word::Test,
     word::Word::Builtin,
     word::Word::OnAbort,
     word::Word::Inline,
+    word::Word::Cold,
+    word::Word::ThreadLocal,
 ];
 
 fn body_of(by: Kind) -> Body {
@@ -698,6 +697,7 @@ impl Walk {
         match self.tree.kind(i) {
             Some(Use) => Group::Uses,
             Some(Const) => Group::Consts,
+            Some(Static) => Group::Statics,
             Some(Impl) if self.tree.child(i, Kind::ImplAlias).is_some() => Group::NamedImpls,
             _ => Group::Alone,
         }
@@ -709,9 +709,23 @@ impl Walk {
             Some(Block) => self.block(n, Body::Inner),
             Some(ExprInterp) => self.verbatim(n),
             Some(ExprBinary) if self.chain_op(n).is_some() => self.chain(n, Then::Other),
+            Some(Ensures) => self.ensures(n),
             Some(k) => self.seq(k, self.parts(n)),
             None => self.tok(n),
         }
+    }
+
+    // On one line, it keeps no trailing comma.
+    fn ensures(&mut self, n: Id) with Page, Panic {
+        let all = self.parts(n);
+        let (r, last) = (all, all.at);
+        while r.at != r.end {
+            last = r.at;
+            r = self.after(r)
+        };
+        if !(self.tree.tok(last) is Some(Sym(Comma))) { return self.seq(Kind::Ensures, all) };
+        self.seq(Kind::Ensures, Run { end: last, ..all });
+        self.put(self.first(last), How::Dropped)
     }
 
     // An interpolated literal as written: it is one line, and laying out its holes could break one.

@@ -1,15 +1,21 @@
 // The built-ins over raw memory (docs/systems.md §3): their operands and results. The `Alloc` or
 // `Free` one performs through is the innermost in scope that serves its pointer's region.
+use std::string::{String};
 use ast::{Mutability};
 use builtin;
-use elab::builtins::{Made, given, placed};
-use elab::core::{Cap};
+use elab::builtins::{Made, given, misfit, placed};
+use elab::cap::{Need, absent, lacks, served_name};
 use elab::cx::{Cx};
-use elab::hir::{ExprId};
+use elab::core::{Node};
+use elab::fault::{Rule};
+use elab::hir::{Expr, ExprId};
 use elab::lower::{wanted_form};
 use elab::make::{innermost, served, serves};
-use elab::name::{ALLOC, FREE, LAYOUT};
-use elab::types::{BOOL, CHAR, NO_TYS, Region, Ty, TyId, U32, U8, UNIT, USIZE};
+use elab::name::{ALLOC, FOREIGN, FREE, LAYOUT, NONE, Name};
+use elab::prog::{Item};
+use elab::scope::{Resolved};
+use elab::types::{BOOL, CHAR, NO_TYS, Region, STR, Ty, TyId, U32, U8, UNIT, USIZE, WRONG};
+use elab::uses;
 use refuse::{Refuse};
 
 // A raw pointer's region and what it points at.
@@ -18,9 +24,10 @@ struct Raw: forget copy {
     of: TyId,
 }
 
-fn raw(cx: &Cx, t: TyId) -> Raw with Panic, Refuse {
-    let Ty::Ptr(region, of) = cx.form_of(t) else { cx.later("a raw pointer of this type") };
-    Raw { region, of }
+fn raw(cx: &mut Cx, t: TyId) -> Raw with Alloc, Panic {
+    if let Ty::Ptr(region, of) = cx.form_of(t) { return Raw { region, of } };
+    misfit(cx, t, "a raw pointer");
+    Raw { region: Region::Ambient, of: WRONG }
 }
 
 fn ptr(cx: &mut Cx, r: Region, t: TyId) -> TyId with Alloc, Panic {
@@ -33,8 +40,9 @@ fn expected(cx: &Cx, want: Option<TyId>) -> Option<Raw> with Panic {
     Some(Raw { region, of })
 }
 
-// The capability `free_raw` and the like take for region `r`: an `Alloc` or, `frees`, a `Free`.
-fn through(cx: &mut Cx, m: &mut Made, r: Region, frees: Bool) with Alloc, Panic, Refuse {
+// The capability that `o`, `free_raw` or the like, takes for region `r`: an `Alloc` or, `frees`, a
+// `Free`.
+fn through(cx: &mut Cx, m: &mut Made, o: builtin::Raw, r: Region, frees: Bool) with Alloc, Panic {
     if m.capped { return };
     let r = known(cx, r);
     let alloc = cx.prelude_effect(ALLOC);
@@ -42,7 +50,13 @@ fn through(cx: &mut Cx, m: &mut Made, r: Region, frees: Bool) with Alloc, Panic,
     let c = innermost(cx, |c| {
         c.region == Some(r) && (c.effect == alloc || frees && c.effect == free)
     });
-    m.caps.push(c ?? cx.later("raw storage in a region nothing serves"))
+    if let Some(c) = c { return m.caps.push(c) };
+    let region = served_name(cx, Some(r)) ?? String::from_str("_");
+    let (effect, name) = if frees { (free, "Free") } else { (alloc, "Alloc") };
+    let text = String::from_fmt(
+        f"`{builtin::Op::Raw(o).name()}` needs an `{name}` capability serving region `{region}`, and none is in scope",
+    );
+    lacks(cx, cx.hir.site, Need { region: Some(r), ..Need::of(effect) }, &text)
 }
 
 // A region inference has not fixed is the ambient one.
@@ -60,7 +74,7 @@ fn element(cx: &mut Cx, m: &mut Made, want: Option<TyId>) -> TyId with Alloc, Pa
     } else if let Some(p) = expected(cx, want) {
         p.of
     } else {
-        cx.fresh_ty()
+        cx.asked_ty()
     };
     m.infers(t);
     t
@@ -90,10 +104,10 @@ pub fn operands(
                 served(cx, m.caps[0])
             } else {
                 let alloc = cx.prelude_effect(ALLOC);
-                let Some(c) = serves(cx, alloc, at) else {
-                    cx.later("raw storage in a region nothing serves")
+                match serves(cx, alloc, at) {
+                    Some(c) => m.caps.push(c),
+                    None => absent(cx, Need { region: Some(at), ..Need::of(alloc) }),
                 };
-                m.caps.push(c);
                 at
             };
             sizes(cx, m, es);
@@ -110,7 +124,8 @@ pub fn operands(
         },
         PtrWrite => {
             let t = m.arg(cx, es[0], None);
-            m.arg(cx, es[1], Some(raw(cx, t).of));
+            let of = raw(cx, t).of;
+            m.arg(cx, es[1], Some(of));
             UNIT
         },
         PtrRef | PtrMut => {
@@ -126,7 +141,8 @@ pub fn operands(
         },
         FreeRaw => {
             let t = m.arg(cx, es[0], None);
-            through(cx, m, raw(cx, t).region, true);
+            let r = raw(cx, t).region;
+            through(cx, m, o, r, true);
             sizes(cx, m, &es[1..]);
             UNIT
         },
@@ -138,7 +154,8 @@ pub fn operands(
             let moves = o is ReallocRaw;
             let same = if moves { same(cx, want) } else { None };
             let t = m.arg(cx, es[0], same);
-            through(cx, m, raw(cx, t).region, false);
+            let r = raw(cx, t).region;
+            through(cx, m, o, r, false);
             sizes(cx, m, &es[1..]);
             if moves { t } else { BOOL }
         },
@@ -150,7 +167,12 @@ pub fn operands(
         },
         SlicePtr => {
             let t = held(cx, m, es[0]);
-            let Ty::Slice(u) = cx.types.get(t) else { cx.later("a pointer to this view") };
+            let u = if let Ty::Slice(u) = cx.types.get(t) {
+                u
+            } else {
+                misfit(cx, t, "a view");
+                WRONG
+            };
             let r = if let Some(p) = expected(cx, want) { p.region } else { cx.ambient() };
             ptr(cx, r, u)
         },
@@ -165,7 +187,7 @@ pub fn operands(
             sizes(cx, m, &es[1..]);
             USIZE
         },
-        PtrTagOf => {
+        PtrTagOf | PtrAddr => {
             m.arg(cx, es[0], None);
             USIZE
         },
@@ -181,8 +203,18 @@ pub fn operands(
         PtrFromAddr => {
             let t = element(cx, m, want);
             sizes(cx, m, es);
-            let r = elab::name::FOREIGN;
-            ptr(cx, Region::Named(r), t)
+            ptr(cx, Region::Named(FOREIGN), t)
+        },
+        PtrCast => {
+            let t = element(cx, m, want);
+            m.arg(cx, es[0], None);
+            ptr(cx, Region::Named(FOREIGN), t)
+        },
+        FnAddr => {
+            let s = c_symbol(cx, es[0]);
+            let n = cx.mk(Node::Str(s), STR);
+            m.args.push(n);
+            ptr(cx, Region::Named(FOREIGN), U8)
         },
         MemPtr | MemIntoPtr => {
             let t = held(cx, m, es[0]);
@@ -195,13 +227,13 @@ pub fn operands(
             cx.types.of(Ty::Mem(raw(cx, t).region))
         },
         LayoutOf | LayoutArray => {
-            let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+            let t = if let Some(t) = m.first() { t } else { cx.asked_ty() };
             m.infers(t);
             sizes(cx, m, es);
             layout(cx)
         },
         SizeOf | AlignOf => {
-            let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+            let t = if let Some(t) = m.first() { t } else { cx.asked_ty() };
             m.infers(t);
             USIZE
         },
@@ -214,6 +246,30 @@ pub fn operands(
             CHAR
         },
     }
+}
+
+// The symbol of the C function that `e`, the operand of `fn_addr`, names; one that names none is
+// told.
+fn c_symbol(cx: &mut Cx, e: ExprId) -> Name with Alloc, Panic, Refuse {
+    let found = match cx.hir.get(e) {
+        Expr::Name(n) if cx.local(n).is_none() => {
+            let i = cx.scopes.item(&cx.names, cx.here.file, n);
+            if let Some(i) = i { uses::item(cx, n, cx.hir.place(e), i) };
+            i
+        },
+        Expr::Path(p) => match cx.resolve(p) {
+            Some(Resolved::Item(i)) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(Item::Fn(f)) = found {
+        cx.whole(Item::Fn(f));
+        if let Some(s) = cx.prog.symbol(f) { return s }
+    };
+    let text = "`fn_addr` takes the name of a C function: an extern that links a symbol, or an `export \"C\" fn`";
+    cx.fault(Rule::Type, cx.hir.place(e), text);
+    NONE
 }
 
 fn layout(cx: &mut Cx) -> TyId with Alloc, Panic {

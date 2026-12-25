@@ -13,16 +13,20 @@ use builtin::{Arith, Op};
 use elab::control::{join};
 use elab::core::{Node, NodeId, Stmt, Written};
 use elab::cx::{Cx};
+use elab::emitting::{Emit, Held};
+use elab::fault::{Rule};
 use elab::hir::{Expr, ExprId, UnOp};
 use elab::lower::{expr};
-use elab::matching;
-use elab::matching::{Emit, Held, around, in_turn};
-use elab::name::{LEN, Name};
+use elab::name::{BUF, LEN, Name};
 use elab::pattern::{Length, OccId, ROOT, Seen, SliceTest, Step, TreeId};
 use elab::place;
 use elab::place::{is_copy};
+use elab::show::{shown};
+use elab::testing;
+use elab::testing::{around, in_turn};
 use elab::types::{BOOL, NEVER, Ty, TyId, U8, USIZE};
 use elab::view::{std_call};
+use place::{Place};
 use refuse::{Refuse};
 use table::{put, rows};
 use token::{IntTy};
@@ -41,29 +45,37 @@ struct View: forget copy {
 // `on` as an argument: a `&mut` view is reborrowed, but where a byte built-in reads it.
 fn arg(cx: &mut Cx, v: View, m: Mutability, builtin: Bool) -> ExprId with Alloc, Panic {
     if !v.exclusive || v.bytes && builtin { return v.on };
-    let d = cx.hir.expr(Expr::Unary(UnOp::Deref, v.on), 0);
-    cx.hir.expr(Expr::Borrow(m, d), 0)
+    let d = cx.hir.made(Expr::Unary(UnOp::Deref, v.on));
+    cx.hir.made(Expr::Borrow(m, d))
 }
 
 fn count(cx: &mut Cx, n: u32) -> ExprId with Alloc, Panic {
-    cx.hir.expr(Expr::Int(u64::from(n), Some(IntTy::Usize)), 0)
+    cx.hir.made(Expr::Int(u64::from(n), Some(IntTy::Usize)))
 }
 
 fn proved(cx: &mut Cx, o: Op, args: &[ExprId]) -> ExprId with Alloc, Panic {
     let args = put(&mut cx.hir.expr_lists, args);
-    cx.hir.expr(Expr::Proved(o, args), 0)
+    cx.hir.made(Expr::Proved(o, args))
 }
 
 // The length less `m`, which it is at least.
 fn from_end(cx: &mut Cx, v: View, m: u32) -> ExprId with Alloc, Panic {
-    let len = cx.hir.expr(Expr::Name(v.len), 0);
+    let len = cx.hir.made(Expr::Name(v.len));
     if m == 0 { return len };
     let m = count(cx, m);
     proved(cx, Op::Arith(Arith::SubProved), &[len, m])
 }
 
-pub fn emit(cx: &mut Cx, e: &mut Emit, s: SliceTest) -> NodeId with Alloc, Panic, Refuse {
-    let (n, ty, elem) = view(cx, e, s.at);
+// The test `s`, whose first pattern is at `at`.
+pub fn emit(cx: &mut Cx, e: &mut Emit, s: SliceTest, at: Place) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Some((n, ty, elem)) = view(cx, e, s.at) else {
+        no_view(cx, e.get(s.at).ty, at);
+        return cx.nothing()
+    };
     let Ty::Borrow(m, _, _) = cx.form_of(ty) else { Panic.panic("a view is a borrow") };
     let exclusive = m == Mutability::Mut;
     let elem_ty = cx.infer.shallow(&cx.types, elem);
@@ -73,14 +85,14 @@ pub fn emit(cx: &mut Cx, e: &mut Emit, s: SliceTest) -> NodeId with Alloc, Panic
     // name it.
     let own = s.at == ROOT
         && !e.guarded
-        && is_path(cx, e.on)
+        && cx.hir.is_path(e.on)
         && !(exclusive && binds_past_guard(e, s));
     let on = if own {
         e.on
     } else {
         let name = cx.place_name();
         hold(cx, name, n);
-        cx.hir.expr(Expr::Name(name), 0)
+        cx.hir.made(Expr::Name(name))
     };
     let len = cx.place_name();
     let v = View { on, ty, len, elem, bytes: elem_ty == U8, exclusive };
@@ -88,7 +100,7 @@ pub fn emit(cx: &mut Cx, e: &mut Emit, s: SliceTest) -> NodeId with Alloc, Panic
         let a = arg(cx, v, Mutability::Shared, true);
         proved(cx, Op::View(builtin::View::Len), &[a])
     } else {
-        cx.hir.expr(Expr::Field(v.on, LEN), 0)
+        cx.hir.made(Expr::Field(v.on, LEN))
     };
     let n = expr(cx, length, Some(USIZE));
     hold(cx, len, n);
@@ -103,11 +115,7 @@ pub fn emit(cx: &mut Cx, e: &mut Emit, s: SliceTest) -> NodeId with Alloc, Panic
     let thens: Buf<NodeId> = Buf::new();
     let ty: Option<TyId> = None;
     for &(l, t) in &classes, i in 0.. {
-        let n = if let Some(l) = l {
-            class(cx, e, s.at, v, l, t)
-        } else {
-            matching::emit(cx, e, t)
-        };
+        let n = if let Some(l) = l { class(cx, e, s.at, v, l, t) } else { testing::emit(cx, e, t) };
         ty = Some(join(cx, ty, cx.ty(n)));
         thens.push(n);
         if i + 1 == classes.len() { break };
@@ -131,29 +139,41 @@ fn hold(cx: &mut Cx, name: Name, n: NodeId) with Alloc, Panic {
     cx.here.stmts.push(Stmt::Let(name, Written::No, n))
 }
 
+// Tells that a slice pattern at `at` is of no `t`.
+fn no_view(cx: &mut Cx, t: TyId, at: Place) with Alloc, Panic {
+    let core = t;
+    while let Ty::Borrow(_, u, _) = cx.form_of(core) { core = u };
+    let t = shown(cx, t);
+    match cx.form_of(core) {
+        Ty::Wrong => (),
+        Ty::Var(_) => cx.fault(
+            Rule::Type,
+            at,
+            "the type a slice pattern matches is not known here: annotate the scrutinee where it is bound, `let w: &[u8] = …;` or a closure's parameter `|w: &[u8]|`",
+        ),
+        Ty::Named(d, _, _) if cx.prog.data(d).core == BUF => cx.fault(
+            Rule::Type,
+            at,
+            f"a slice pattern where `{t}` is matched: match a view of it, `match &v[..] {{ [first, ..] => … }}`",
+        ),
+        _ => cx.fault(Rule::Type, at, f"a slice pattern where `{t}` is matched"),
+    }
+}
+
 // The view at `o`, its type and its elements'.
-fn view(cx: &mut Cx, e: &Emit, o: OccId) -> (NodeId, TyId, TyId) with Alloc, Panic, Refuse {
+fn view(cx: &mut Cx, e: &Emit, o: OccId) -> Option<(NodeId, TyId, TyId)> with Alloc, Panic {
     let h = e.get(o);
-    let n = matching::value(cx, e, o);
+    let n = testing::value(cx, e, o);
     if let Some(m) = e.lent(o) {
         if let Ty::Slice(u) = cx.form_of(h.ty) {
             let n = place::one_borrow(cx, m, n);
-            return (n, cx.ty(n), u)
+            return Some((n, cx.ty(n), u))
         }
     };
     if let Ty::Borrow(_, u, _) = cx.form_of(h.ty) {
-        if let Ty::Slice(u) = cx.form_of(u) { return (n, h.ty, u) }
+        if let Ty::Slice(u) = cx.form_of(u) { return Some((n, h.ty, u)) }
     };
-    cx.later("a slice pattern at a value of this type")
-}
-
-// Whether `x` is a local or a field path from one.
-fn is_path(cx: &Cx, x: ExprId) -> Bool with Panic {
-    match cx.hir.get(x) {
-        Expr::Name(_) => true,
-        Expr::Field(b, _) => is_path(cx, b),
-        _ => false,
-    }
+    None
 }
 
 // Whether a part is bound where a guard has run.
@@ -295,7 +315,7 @@ fn class(cx: &mut Cx, e: &mut Emit, o: OccId, v: View, l: Length, then: TreeId) 
         };
         e.set(r.at, Some(h))
     };
-    let n = matching::emit(cx, e, then);
+    let n = testing::emit(cx, e, then);
     for r in &parts { e.set(r.at, None) };
     cx.close(depth);
     around(cx, from, n)

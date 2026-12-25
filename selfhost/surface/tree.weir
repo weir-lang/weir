@@ -8,6 +8,7 @@ use std::clone::{Clone, CopyClone};
 use std::cmp::{DeriveEq, Eq};
 use std::debug::{Debug, DeriveDebug};
 use std::iter::{Iterator};
+use std::slice::{partition_point};
 use std::test::{assert};
 use surface::token::{Tok, Token, text};
 use surface::token::{Doc, Kw, Outer};
@@ -15,6 +16,9 @@ use surface::word::{Word};
 
 pub enum Kind: forget copy {
     File,
+    // The block of a function or a clause that `parse::outline` left unread: a node of no token,
+    // whose identifiers `Tree::unread` has.
+    Unread,
     Use,
     UseList,
     // `as name` after an imported item or module.
@@ -31,6 +35,8 @@ pub enum Kind: forget copy {
     OpParam,
     // `limit NAME = BEXPR;`.
     LimitItem,
+    // `row Name = atoms;`: its atoms a `Row` whose first token is `=`.
+    RowItem,
     // A bound expression: terms joined by `+`, each a `QualName` (a `limit` item) or a
     // `BoundParts`.
     BoundExpr,
@@ -56,8 +62,10 @@ pub enum Kind: forget copy {
     Param,
     Extern,
     ExternRow,
-    // `link "sym"` in an extern's row's place.
+    // `link "sym"` in an extern's row's place, or `link *p`.
     ExternLink,
+    // `[extern] static NAME: ty [link "sym"];`
+    Static,
     // `const NAME: ty = e;`
     Const,
     Handler,
@@ -287,6 +295,10 @@ const _: Unit = assert(size_of::<Row>() == 16, "a row is not 16 bytes");
 
 pub struct Tree {
     rows: Buf<Row>,
+    // Where the text it was read from starts in its file, whose offsets the rows hold.
+    base: u32,
+    // The identifiers of the blocks left unread, in the text's order.
+    words: Buf<(u32, u32)>,
 }
 
 // A token and the kind of the node holding it.
@@ -338,10 +350,18 @@ impl Tree {
         self.row(i).hi
     }
 
+    // The identifiers of the blocks under `i` left unread, each by its bytes `lo..hi` of the file.
+    pub fn unread(&self, i: Id) -> &[(u32, u32)] with Panic {
+        let (lo, hi) = (self.lo(i), self.hi(i));
+        let from = partition_point(&self.words, |w| w.0 < lo);
+        let to = partition_point(&self.words, |w| w.0 < hi);
+        &self.words[from..to]
+    }
+
     // The bytes of `i` in `src`, the source the tree was read from.
     pub fn text(&self, src: &[u8], i: Id) -> &{src} [u8] with Panic {
         let r = self.row(i);
-        text(src, r.lo, r.hi)
+        text(src, r.lo - self.base, r.hi - self.base)
     }
 
     // The row past the subtree of `i`: its next sibling, if it has one.
@@ -556,16 +576,22 @@ struct Pending: forget copy {
 pub struct Builder {
     rows: Buf<Row>,
     open: Buf<Pending>,
+    words: Buf<(u32, u32)>,
 }
 
 impl Builder {
     // An empty tree with room for `n` rows.
     pub fn new(n: usize) -> Builder with Alloc {
-        Builder { rows: Buf::with_capacity(n), open: Buf::new() }
+        Builder { rows: Buf::with_capacity(n), open: Buf::new(), words: Buf::new() }
     }
 
     pub fn token(&mut self, t: Token) with Alloc {
         self.rows.push(Row { form: Leaf(t.tok), lo: t.lo, hi: t.hi, size: 1 })
+    }
+
+    // Notes an identifier of a block left unread.
+    pub fn word(&mut self, t: Token) with Alloc {
+        self.words.push((t.lo, t.hi))
     }
 
     // Marks where a node starting at byte `lo` would start.
@@ -634,8 +660,8 @@ impl Builder {
     }
 
     // The tree, whose root is the node ended last and holds every other row.
-    pub fn finish(self) -> Tree with Alloc, Panic {
-        let Builder { rows: post, open: _open } = self;
+    pub fn finish(self, base: u32) -> Tree with Alloc, Panic {
+        let Builder { rows: post, open: _open, words } = self;
         let n = post.len();
         let pre: Buf<Row> = Buf::with_capacity(n);
         let around: Buf<Around> = Buf::new();
@@ -655,13 +681,13 @@ impl Builder {
             pre[at] = r;
             if 1 < size { around.push(Around { first: i + 1 - size, end: at + size }) }
         };
-        Tree { rows: pre }
+        Tree { rows: pre, base, words }
     }
 }
 
 // The row of a node ending at `hi` over the `n` rows since `m`.
 fn node_row(m: Mark, kind: Kind, hi: u32, n: u32) -> Row with Panic {
-    Row { form: Node(kind), lo: m.lo, hi: if hi < m.lo { m.lo } else { hi }, size: n + 1 }
+    Row { form: Node(kind), lo: m.lo, hi: hi.max(m.lo), size: n + 1 }
 }
 
 // A node around the rows `Builder::finish` is placing: the first row of its subtree in postorder,

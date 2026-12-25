@@ -5,10 +5,11 @@
 // An occurrence is a position in the value matched: the root, or a step from another.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord};
-use std::id::{DeriveId, Id, Table};
+use std::id::{DeriveId, Id, IdMap, Table};
+use elab::hir::{PatId};
 use elab::name::{Name};
 use elab::types::{DataId};
-use elab::wide::{Wide};
+use elab::wide::{Domain, Wide};
 use table::{Span, rows};
 use token::{IntTy};
 
@@ -49,10 +50,18 @@ impl Id for TreeId = DeriveId;
 // `_`, whatever wrote it.
 pub const ANY: ResolvedId = ResolvedId(0);
 
-// A name bound. One under a `&` pattern copies out: `reads` counts the `&`s at its own position.
+// What a `&` pattern reads through: how many of them stand at the very position, and the innermost
+// one around it.
+pub struct Reads: forget copy {
+    pub own: u32,
+    pub amp: PatId,
+}
+
+// A name bound, which pattern `from` starts with. One under a `&` pattern copies out.
 pub struct Binder: forget copy {
     pub name: Name,
-    pub reads: Option<u32>,
+    pub from: PatId,
+    pub reads: Option<Reads>,
 }
 
 // A slice's elements: all of them, or with a rest those before and after it.
@@ -73,9 +82,9 @@ pub enum Pat: forget copy {
     Struct(DataId, Span<ResolvedId>),
     Array(Span<ResolvedId>),
     Slice(SlicePat),
-    // Inclusive bounds of integers, or of `char`s by scalar value; `dom`: the type's own, when
-    // known.
-    Ints { chars: Bool, lo: Wide, hi: Wide, suffix: Option<IntTy>, dom: Option<(Wide, Wide)> },
+    // Inclusive bounds of integers, or of `char`s by scalar value; no domain where the type of the
+    // integers is not known.
+    Ints { lo: Wide, hi: Wide, suffix: Option<IntTy>, of: Option<Domain> },
     Bool(Bool),
     // `true`: bytes.
     Str(Bool, Name),
@@ -122,8 +131,11 @@ pub struct IntCase: forget copy {
 // Disjoint intervals in the arms' order; with no `rest` they cover the type.
 pub struct IntTest: forget copy {
     pub at: OccId,
-    pub chars: Bool,
-    pub dom: Option<(Wide, Wide)>,
+    // How many borrows it reads through.
+    pub refs: u32,
+    // A pattern of it that reads through another number of them.
+    pub odd: Option<ResolvedId>,
+    pub of: Option<Domain>,
     pub cases: Span<IntCase>,
     pub rest: Option<TreeId>,
 }
@@ -161,6 +173,25 @@ pub enum Tree: forget copy {
     Fail,
 }
 
+// What the value at a position is, on the way to values that no arm takes.
+pub enum Chosen: forget copy {
+    Variant(DataId, u32),
+    // What takes it apart, by the first pattern that does.
+    Struct(DataId, ResolvedId),
+    Array(u32),
+    // An interval, by its least value.
+    Int(Domain, Wide),
+    Bool(Bool),
+    // `true`: bytes.
+    Str(Bool, Name),
+    Slice(Length),
+}
+
+pub struct Way: forget copy {
+    pub at: OccId,
+    pub is: Chosen,
+}
+
 // How a tree names an occurrence.
 pub enum Seen: forget copy {
     // `true`: where a guard has run.
@@ -172,10 +203,18 @@ pub enum Seen: forget copy {
 
 pub struct Match {
     pub pats: Table<ResolvedId, Pat>,
+    // The pattern as written that each is, or is a part of.
+    from: Table<ResolvedId, PatId>,
+    // How many `&`s stand around each literal or range that has any.
+    amps: IdMap<ResolvedId, u32>,
+    // Whether a fault of the patterns is told: what they cover then says nothing.
+    pub wrong: Bool,
     pub lists: Buf<ResolvedId>,
     pub parts: Buf<(Binder, Step)>,
     pub occs: Table<OccId, Occ>,
     pub trees: Table<TreeId, Tree>,
+    // The first pattern each is a test of.
+    first: Table<TreeId, ResolvedId>,
     pub binds: Buf<Bound>,
     pub slots: Buf<Slot>,
     pub alts: Buf<Alt>,
@@ -190,10 +229,14 @@ impl Match {
     pub fn new() -> Match with Alloc, Panic {
         let m = Match {
             pats: Table::new(),
+            from: Table::new(),
+            amps: IdMap::new(),
+            wrong: false,
             lists: Buf::new(),
             parts: Buf::new(),
             occs: Table::new(),
             trees: Table::new(),
+            first: Table::new(),
             binds: Buf::new(),
             slots: Buf::new(),
             alts: Buf::new(),
@@ -204,6 +247,7 @@ impl Match {
             tests: Buf::new(),
         };
         m.pats.push(Pat::Any);
+        m.from.push(PatId(0));
         m.occs.push(Occ { of: ROOT, step: Step::At(0) });
         m
     }
@@ -220,22 +264,60 @@ impl Match {
         *self.occs.at(o)
     }
 
-    pub fn add_pat(&mut self, p: Pat) -> ResolvedId with Alloc, Panic {
+    // `p`, which `from` writes.
+    pub fn add_pat(&mut self, p: Pat, from: PatId) -> ResolvedId with Alloc, Panic {
         if p is Pat::Any { return ANY };
+        self.from.push(from);
         self.pats.push(p)
     }
 
-    pub fn add_tree(&mut self, t: Tree) -> TreeId with Alloc, Panic {
+    // What writes `p`, which is not `_`.
+    pub fn written(&self, p: ResolvedId) -> PatId with Panic {
+        *self.from.at(p)
+    }
+
+    // How many `&`s stand around the literal or range `p`.
+    pub fn refs(&self, p: ResolvedId) -> u32 {
+        self.amps.get(p).copied() ?? 0
+    }
+
+    // Says that `n` `&`s stand around the literals and ranges of `p`, but for those that stand inside
+    // of more.
+    pub fn stands_behind(&mut self, p: ResolvedId, n: u32) with Alloc, Panic {
+        match self.pat(p) {
+            Pat::Ints { .. } => if self.amps.get(p).is_none() {
+                self.amps.insert(p, n);
+            },
+            Pat::At(_, q) => self.stands_behind(q, n),
+            Pat::Or(ps) => for k in 0..ps.count() {
+                self.stands_behind(rows(&self.lists, ps)[k], n)
+            },
+            _ => (),
+        }
+    }
+
+    // `t`, a test first of `p`.
+    pub fn add_tree(&mut self, t: Tree, p: ResolvedId) -> TreeId with Alloc, Panic {
+        self.first.push(p);
         self.trees.push(t)
+    }
+
+    pub fn tested(&self, t: TreeId) -> ResolvedId with Panic {
+        *self.first.at(t)
     }
 
     // The part of `of` one `step` away.
     pub fn part(&mut self, of: OccId, step: Step) -> OccId with Alloc, Panic {
+        self.found(of, step) ?? self.occs.push(Occ { of, step })
+    }
+
+    // `part`, where something names it.
+    pub fn found(&self, of: OccId, step: Step) -> Option<OccId> {
         // The first is the value matched, no part.
         for (i, o) in self.occs.enumerate() {
-            if i != ROOT && o.of == of && o.step == step { return i }
+            if i != ROOT && o.of == of && o.step == step { return Some(i) }
         };
-        self.occs.push(Occ { of, step })
+        None
     }
 
     // Whether `o` is `of` or a part of it.

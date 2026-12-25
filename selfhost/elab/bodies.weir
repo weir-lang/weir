@@ -1,0 +1,321 @@
+// The program's own functions lowered on many cores. A body is lowered from what is declared and from
+// nothing that lowering another found, so they go in runs, each to whichever thread is free: in a copy
+// of the context, as it stood once every handler whose clauses fix its answer was lowered.
+//
+// What a body adds to the context is a `Lowered`. Those are put into the context in the order of the
+// program, with the numbers their rows have there, its closures' items first (elab::numbers). So every
+// number is what one thread would give it, however many there were, and so are the items reached, in the
+// order they are. A body that did more, was refused or is at fault is lowered again by the thread that
+// asks, in its turn, which tells of it; once anything is wrong with the program, so are those after it.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use diag::{Diagnostic, Severity};
+use elab::core::{BlockId, Core, FnId, Mark};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{ExprId};
+use elab::lent::{Carries};
+use elab::lose::{Every, Lose};
+use elab::name::{Names};
+use elab::number::{number};
+use elab::numbers::{Shifts, To, Way};
+use elab::prog;
+use elab::prog::{Item};
+use elab::reach::{Reached, alone, step};
+use elab::rowtab;
+use elab::types::{Met, TyId, Types};
+use elab::uses::{Took};
+use many::{Many, apart, cut, each_or, taken};
+use place::{Place};
+use refuse::{Refuse};
+use table::{Shift};
+
+// How much text a run of functions has at least: a copy of the context takes its time to make.
+const LEAST: usize = 20_000;
+
+// What the numbers of one thread's bodies are of, until all are put into the context.
+struct Known {
+    names: Names,
+    types: Types,
+    // What it found of its types, which the next that ask need not find again.
+    carries: HashMap<TyId, Carries>,
+}
+
+struct Lowered {
+    // Which thread's, and which of the copies it had.
+    by: usize,
+    copy: usize,
+    of: FnId,
+    body: Option<BlockId>,
+    core: Core,
+    span: (Mark, Mark),
+    // How many names and types there were once it was lowered.
+    names: usize,
+    met: Met,
+    // Where its rows started, and they.
+    prog_from: prog::Grown,
+    prog: prog::Added,
+    rows_from: rowtab::Grown,
+    rows: rowtab::Added,
+    hir_from: hir::Grown,
+    hir: hir::Added,
+    // The items it names.
+    reached: Reached,
+    warned: Buf<Diagnostic>,
+    uses: Took,
+    arrays: Buf<ExprId>,
+    site: Place,
+    // Where its rows go.
+    at: Shifts,
+}
+
+handler Spoils(mut spoilt: &mut Bool) for Refuse -> Unit {
+    fn outside(_what, _unit) {
+        *self.spoilt = true
+    }
+    fn stop() {}
+}
+
+// Lowers the functions that are items `from..to` of `r` and adds what they name.
+pub fn functions(cx: &mut Cx, r: &mut Reached, from: usize, to: usize) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+{
+    let runs = if width() < 2 || !is_whole(cx) || !r.is_every() {
+        Buf::new()
+    } else {
+        cut(to - from, LEAST, |k| text_of(cx, r.items[from + k]))
+    };
+    if runs.len() < 2 {
+        for k in from..to { step(cx, r, k) };
+        return
+    };
+    // The number of each file's first item is found once, for all.
+    let _ = number(cx, prog::Order { file: 0, item: 0, part: 0, closure: 0 });
+    cx.shuts();
+    let items = Buf::from_slice(&r.items[from..to]);
+    let next: Atomic<usize> = atomic(0);
+    let done = {
+        let of = &*cx;
+        each_or(width().min(runs.len()), |by| {
+            let known: Buf<Known> = Buf::new();
+            let out: Buf<(usize, Lowered)> = Buf::new();
+            let cx: Option<Cx> = None;
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                if runs.len() <= i { break };
+                for k in runs[i] {
+                    let own = cx.take() ?? copy_of(of);
+                    match lowered(&mut own, by, known.len(), items[k]) {
+                        Some(l) => {
+                            out.push((k, l));
+                            cx = Some(own)
+                        },
+                        // What it left there is not what the next starts from.
+                        None => {
+                            let Cx { names, types, carries, .. } = own;
+                            known.push(Known { names, types, carries })
+                        },
+                    }
+                }
+            };
+            if let Some(own) = cx {
+                let Cx { names, types, carries, .. } = own;
+                known.push(Known { names, types, carries })
+            };
+            (known, out)
+        })
+    };
+    let all: Buf<Option<Lowered>> = Buf::new();
+    all.resize_with(items.len(), || None);
+    let (known, ways): (Buf<Buf<Known>>, Buf<Buf<Way>>) = (Buf::new(), Buf::new());
+    for (ks, ls) in done.into_iter() {
+        let ws: Buf<Way> = Buf::new();
+        for _ in &ks { ws.push(Way::new(&cx.names, &cx.types)) };
+        known.push(ks);
+        ways.push(ws);
+        for (k, l) in ls.into_iter() {
+            if let Some(to) = all.as_mut_slice().get_mut(k) { *to = Some(l) }
+        }
+    };
+    let ready: Buf<Lowered> = Buf::new();
+    let ends = cx.hir.grown();
+    for l in all.into_iter(), k in from.. {
+        let whole = is_whole(cx);
+        match l {
+            Some(l) if whole => {
+                let of = &known[l.by][l.copy];
+                l.goes_to(cx, r, of, &mut ways[l.by][l.copy], &mut ends);
+                ready.push(l)
+            },
+            _ => {
+                settles(cx, replace(&mut ready, Buf::new()), &ways);
+                step(cx, r, k);
+                ends = cx.hir.grown()
+            },
+        }
+    };
+    settles(cx, ready, &ways);
+    for (ks, ws) in known.iter().zip(ways.iter()) {
+        for (k, w) in ks.iter().zip(ws.iter()) {
+            for (&t, &c) in k.carries.iter() {
+                let t = w.type_of(t) ?? continue;
+                if !cx.carries.contains_key(&t) {
+                    cx.carries.insert(t, c);
+                }
+            }
+        }
+    }
+}
+
+fn is_whole(cx: &Cx) -> Bool {
+    !cx.broken() && !cx.prog.lacks()
+}
+
+fn text_of(cx: &Cx, i: Item) -> usize with Panic {
+    let Item::Fn(f) = i else { return 0 };
+    let row = cx.hir.fn_row(cx.prog.fn_of(f).from ?? return 0);
+    usize::from(row.whole.hi.saturating_sub(row.whole.lo))
+}
+
+fn copy_of(of: &Cx) -> Cx with Alloc, Panic {
+    let cx = of.twin();
+    cx.uses = of.uses.anew();
+    cx
+}
+
+// Lowers function `i` in `cx`, copy `copy` of thread `by`; `None` where that is not all it did.
+fn lowered(cx: &mut Cx, by: usize, copy: usize, i: Item) -> Option<Lowered> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let Item::Fn(of) = i else { return None };
+    let (hir_from, prog_from, rows_from) = (cx.hir.grown(), cx.prog.grown(), cx.rowful.grown());
+    let spoilt = false;
+    let done: Option<(Bool, Reached)> = None;
+    {
+        with Every;
+        with Spoils(&mut spoilt);
+        done = Some(alone(cx, i))
+    };
+    let (kept, reached) = done?;
+    let warned = replace(&mut cx.faults, Buf::new());
+    let others = cx.hir.grown().others != hir_from.others
+        || cx.prog.grown().others != prog_from.others;
+    let told = warned.iter().any(|d| d.severity == Severity::Error)
+        || !cx.unsound.is_empty()
+        || !cx.missing.is_empty();
+    if spoilt || !kept || told || others || !is_whole(cx) || cx.prog.is_absent(i) { return None };
+    let hir = cx.hir.splits(hir_from);
+    cx.shuts();
+    let core = cx.cores.remove(&i) ?? Core::new();
+    Some(Lowered {
+        by,
+        copy,
+        of,
+        body: cx.prog.fn_of(of).body,
+        core,
+        span: reached.spans.get(&i).copied().expect("the rows of one lowered"),
+        names: cx.names.len(),
+        met: cx.types.met(),
+        prog_from,
+        prog: cx.prog.since(prog_from),
+        rows_from,
+        rows: cx.rowful.since(rows_from),
+        hir_from,
+        hir,
+        reached,
+        warned,
+        uses: cx.uses.took(),
+        arrays: replace(&mut cx.arrays, HashSet::new()).iter().copied().collect(),
+        site: cx.hir.site,
+        at: Shifts::NONE,
+    })
+}
+
+impl Lowered {
+    // Has `cx` meet what the thread, whose names and types are `of`, met in this body, adds the items of
+    // its closures and what it names, and takes the place of its rows after those of `ends`.
+    fn goes_to(
+        &mut self,
+        cx: &mut Cx,
+        r: &mut Reached,
+        of: &Known,
+        way: &mut Way,
+        ends: &mut hir::Grown,
+    ) with Alloc, Panic {
+        let (p, q) = (self.prog_from, cx.prog.grown());
+        let (s, t) = (self.rows_from, cx.rowful.grown());
+        let h = self.hir_from;
+        let to = *ends;
+        let at = Shifts {
+            datas: Shift::new(p.datas, q.datas),
+            effects: Shift::new(p.effects, q.effects),
+            handlers: Shift::new(p.handlers, q.handlers),
+            canons: Shift::new(p.canons, q.canons),
+            tparams: Shift::new(p.tparams, q.tparams),
+            params: Shift::new(p.params, q.params),
+            fields: Shift::new(p.fields, q.fields),
+            ops: Shift::new(p.ops, q.ops),
+            clauses: Shift::new(p.clauses, q.clauses),
+            slots: Shift::new(s.slots, t.slots),
+            has: Shift::new(s.has, t.has),
+            exprs: Shift::new(h.exprs, to.exprs),
+            pats: Shift::new(h.pats, to.pats),
+            types: Shift::new(h.types, to.types),
+            expr_lists: Shift::new(h.expr_lists, to.expr_lists),
+            type_lists: Shift::new(h.type_lists, to.type_lists),
+            pat_lists: Shift::new(h.pat_lists, to.pat_lists),
+            stmts: Shift::new(h.stmts, to.stmts),
+            binders: Shift::new(h.binders, to.binders),
+            arms: Shift::new(h.arms, to.arms),
+            names: Shift::new(h.names, to.names),
+        };
+        self.at = at;
+        self.hir.counts(ends);
+        way.follows_names(self.names, &of.names, &mut cx.names);
+        way.follows(self.met, &at, &of.types, &mut cx.types);
+        let to = To { way: &*way, at: &at };
+        self.prog.renumbers(to);
+        self.rows.renumbers(to);
+        self.reached.renumbers(to);
+        cx.takes_closures(Item::Fn(self.of), &self.prog, &self.rows);
+        cx.prog.fns.at_mut(self.of).body = self.body;
+        cx.faults.append(&mut self.warned);
+        cx.hir.site = self.site;
+        r.takes(&self.reached, Item::Fn(self.of), self.span)
+    }
+}
+
+// Renumbers the rows of `ls`, each of which has its place, and adds them to `cx` in their order.
+fn settles(cx: &mut Cx, ls: Buf<Lowered>, ways: &Buf<Buf<Way>>) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+{
+    if ls.is_empty() { return };
+    let cells = apart(&mut ls);
+    let done = each_or(cells.len(), |k| {
+        let Lowered { by, copy, of, at, core, hir, uses, arrays, .. } = taken(&cells[k]);
+        let to = To { way: &ways[by][copy], at: &at };
+        core.renumbers(to);
+        hir.renumbers(to);
+        uses.renumbers(to);
+        arrays.renumbers(to);
+        (of, core, hir, uses, arrays)
+    });
+    for (of, core, hir, uses, arrays) in done.into_iter() {
+        cx.cores.insert(Item::Fn(of), core);
+        cx.hir.append(hir);
+        cx.uses.append(uses);
+        for &e in &arrays {
+            cx.arrays.insert(e);
+        }
+    }
+}

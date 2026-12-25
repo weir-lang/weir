@@ -7,26 +7,37 @@ use ast::{Kind};
 use elab::cap;
 use elab::core::{BlockId, Guard, HandlerId, Node, Stmt, Written};
 use elab::cx::{Cx};
+use elab::build;
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{FnRow};
-use elab::lower::{body};
+use elab::lower::{block_here, body};
 use elab::name::{Name, SELF, SELF_PARAM, WILD};
 use elab::place::{bind_types};
-use elab::prog::{Answer, Handler, HandlerText, Sort};
+use elab::prog::{Answer, Clause, Handler, HandlerText, Op, Param, Sort};
 use elab::reach::{Reached, finish};
 use elab::rowtab::{again_impl};
+use elab::show;
+use elab::show::{shown};
 use elab::types::{Binds, DataId, NEVER, Region, Ty, TyId, UNIT};
+use elab::uses;
+use elab::uses::{How};
 use elab::walk::{Part, under};
+use place::{Place};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 
 // A clause as written.
 struct Text: forget copy {
+    // Where its op is named.
+    at: u32,
     params: Span<hir::Param>,
-    body: hir::Block,
+    body: hir::Text,
     cont: Option<Name>,
     // An `impl`'s method with a receiver, the first of the clause's parameters.
     recv: Bool,
+    // Where it starts in its file.
+    lo: u32,
 }
 
 // Lowers the clauses of `h`. A handler whose answer is not written is typed by them:
@@ -91,7 +102,11 @@ pub fn handler(cx: &mut Cx, r: &mut Reached, h: HandlerId) with Alloc, Panic, Re
         let t = cx.infer.settle(&mut cx.types, t);
         match cx.types.get(t) {
             Ty::Never | Ty::Var(_) => (),
-            _ => cx.prog.handlers.at_mut(h).answer = Answer::Inferred(t),
+            // What stays open in it was told of, and is of this body alone.
+            _ => {
+                let t = cx.infer.fixed(&mut cx.types, t);
+                cx.prog.handlers.at_mut(h).answer = Answer::Inferred(t)
+            },
         }
     }
 }
@@ -100,12 +115,13 @@ fn text(cx: &Cx, h: Handler, k: u32) -> Text with Panic {
     match h.from {
         HandlerText::Handler(i) => {
             let c = cx.hir.clauses[usize::from(cx.hir.handlers[usize::from(i)].clauses.at + k)];
-            Text { params: c.params, body: c.body, cont: c.cont, recv: false }
+            let (lo, at) = (c.whole.lo, c.at);
+            Text { at, params: c.params, body: c.body, cont: c.cont, recv: false, lo }
         },
         HandlerText::Impl(i) => {
             let m = cx.hir.fn_row(FnRow(cx.hir.impls[usize::from(i)].methods.at + k));
             let body = m.body.expect("an `impl`'s method has a body");
-            Text { params: m.params, body, cont: None, recv: m.recv.is_some() }
+            Text { at: m.at, params: m.params, body, cont: None, recv: m.recv.is_some(), lo: m.at }
         },
         HandlerText::None => Panic.panic("a handler with clauses to lower has its text"),
     }
@@ -131,6 +147,7 @@ fn clause(cx: &mut Cx, r: &mut Reached, h: Handler, k: u32, b: &Binds) with Allo
             _ => cx.here.answer.expect("a handler has an answer"),
         }
     };
+    uses::op(cx, h.effect, c.op, cx.named_at(c.op, t.at), How::Names);
     cx.here.method = t.recv;
     let d = cx.open();
     let blank = 0;
@@ -147,17 +164,43 @@ fn clause(cx: &mut Cx, r: &mut Reached, h: Handler, k: u32, b: &Binds) with Allo
             cx.prog.params[usize::from(c.params.at) + i].name = name
         } else {
             cx.bind_as(written, p.name, p.ty)
-        }
+        };
+        if !t.recv || i != 0 { uses::param(cx, t.params, i - if t.recv { 1 } else { 0 }) }
     };
+    answered(cx, o, t.params);
     let cont = t.cont.map(|n| {
         let ty = cx.types.of(Ty::Cont(of, c.kind));
-        cx.bind_param(n, ty)
+        let core = cx.bind_param(n, ty);
+        // It is named after the parameters.
+        let last = rows(&cx.hir.params, t.params).last().map(|p| p.at) ?? t.at;
+        uses::binder(cx, cx.spelled(n, Place { file: cx.here.file.0, lo: last, hi: last }));
+        core
     });
-    let out = body(cx, t.body, ret);
+    let b = build::text(cx, t.body);
+    cx.here.ret = ret;
+    let (out, ty) = block_here(cx, b, Some(ret), true);
+    if !cx.unify(ret, ty) {
+        let start = Place { file: cx.here.file.0, lo: t.lo, hi: t.lo + 2 };
+        if answers {
+            let at = b.tail.map(|e| cx.hir.place(e)) ?? start;
+            answers_other(cx, c.op, ret, ty, at)
+        } else if let (Answer::Declared(a), Kind::Raise | Kind::Linear | Kind::Once) = (h.answer, c.kind) {
+            let (is, declared) = (shown(cx, ty), shown(cx, a));
+            cx.fault(
+                Rule::Type,
+                start,
+                f"this clause answers `{is}`; the handler declares `-> {declared}`",
+            )
+        }
+    };
     cx.close(d);
     if answers {
         let k = cx.names.caller(c.op);
-        out = answer(cx, out, of, c.kind, k);
+        // What is made around the body is there.
+        let at = Place { file: cx.here.file.0, lo: b.open, hi: b.end };
+        let site = replace(&mut cx.core.site, Some(cx.hir.expr(hir::Expr::Unit, at)));
+        out = answer(cx, out, of, c, k);
+        cx.core.site = site;
         cont = Some(k)
     };
     finish(cx, r, from);
@@ -166,12 +209,39 @@ fn clause(cx: &mut Cx, r: &mut Reached, h: Handler, k: u32, b: &Binds) with Allo
     if let Some(n) = cont { row.cont = Some(n) }
 }
 
-// The clause of `b`, whose value of type `t` answers its op, whose continuation is `k`: `{ let __r =
-// b on_abort { cancel k }; resume k(__r) }`, a `linear` one's with no guard. A `return v` in `b`
-// leaves a loop around it with `v`.
-fn answer(cx: &mut Cx, b: BlockId, t: TyId, kind: Kind, k: Name) -> BlockId with Alloc, Panic {
+// Tells at `at` that a clause answers `op`, which returns `ret`, with a value of type `t`.
+fn answers_other(cx: &mut Cx, op: Name, ret: TyId, t: TyId, at: Place) with Alloc, Panic {
+    let (op, t, ret) = (show::name(cx, op), shown(cx, t), shown(cx, ret));
+    cx.fault(Rule::Type, at, f"this clause answers `{op}` with `{t}`; the op returns `{ret}`")
+}
+
+// A parameter among `ps` that the signature of `o` names is part of the contract the clause answers,
+// so it has a reader.
+fn answered(cx: &mut Cx, o: Op, ps: Span<hir::Param>) with Alloc, Panic {
+    let named: Buf<Name> = Buf::new();
+    let of: Buf<Param> = Buf::from_slice(rows(&cx.prog.params, o.params));
+    for p in &of { uses::origins(cx, p.ty, &mut named) };
+    uses::origins(cx, o.ret, &mut named);
+    uses::roots(cx, o.ensures, &mut named);
+    if named.is_empty() { return };
+    // An `impl`'s receiver is the op's first parameter.
+    let skip = of.len() -| ps.count();
+    for i in skip..of.len() {
+        if !named.contains(&of[i].name) { continue };
+        let p = rows(&cx.hir.params, ps)[i - skip];
+        uses::local(cx, p.name, cx.named_at(p.name, p.at))
+    }
+}
+
+// Clause `c` of body `b`, whose value of type `t` answers its op, whose continuation is `k`: `{ let
+// __r = b on_abort { cancel k }; resume k(__r) }`, a `linear` one's with no guard. A `return v` in
+// `b` leaves a loop around it with `v`.
+fn answer(cx: &mut Cx, b: BlockId, t: TyId, c: Clause, k: Name) -> BlockId with Alloc, Panic {
     let label = cx.names.of(b"__answer");
-    let early = returns_to(cx, Part::Block(b), label);
+    let to = Early { label, op: c.op, ty: t };
+    let early = returns_to(cx, Part::Block(b), to);
+    // With no `return` there is no loop, and Core W tells of them.
+    if early { strays(cx, Part::Block(b), c.op) };
     // A block, where the clause's parameters end (elab::drops).
     let v = cx.mk(Node::Block(b), t);
     if early {
@@ -179,7 +249,7 @@ fn answer(cx: &mut Cx, b: BlockId, t: TyId, kind: Kind, k: Name) -> BlockId with
         let once = cx.core.block(Span::none(), Some(out));
         v = cx.mk(Node::Loop(Some(label), once), t)
     };
-    if let Kind::Once = kind {
+    if let Kind::Once = c.kind {
         let end = cx.mk(Node::Cancel(k), UNIT);
         let ends = put(&mut cx.core.stmts, &[Stmt::Expr(end)]);
         let guard = Guard::Block(cx.core.block(ends, None));
@@ -192,22 +262,65 @@ fn answer(cx: &mut Cx, b: BlockId, t: TyId, kind: Kind, k: Name) -> BlockId with
     cx.core.block(stmts, Some(on))
 }
 
-// Makes each `return` under `p` a `break` of loop `label`, an error exit where it was one; whether
-// there is any. A closure's are its own.
-fn returns_to(cx: &mut Cx, p: Part, label: Name) -> Bool with Panic {
+// Tells of each `break` and `continue` under `p`, no loop's of the clause that answers `op`, that the
+// loop around it would take.
+fn strays(cx: &mut Cx, p: Part, op: Name) with Alloc, Panic {
+    if let Part::Node(n) = p {
+        let what = match cx.core.get(n) {
+            Node::Closure(_) => return,
+            Node::Break(None, _, _) => "break",
+            Node::Continue(None) => "continue",
+            _ => "",
+        };
+        if !what.is_empty() {
+            let (at, op) = (cx.node_place(n), show::name(cx, op));
+            cx.fault(
+                Rule::Name,
+                at,
+                f"`{what}` is outside any `loop` in this clause; `return v` answers `{op}` early",
+            )
+        }
+    };
+    let looped = if let Part::Node(n) = p {
+        cx.core.get(n) is Node::Loop(_, _) | Node::For { .. } | Node::FieldLoop(_, _, _)
+    } else {
+        false
+    };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) {
+        if looped && q is Part::Block(_) { continue };
+        strays(cx, q, op)
+    }
+}
+
+// What a `return` in a clause that answers `op` leaves: loop `label`, with a value of type `ty`.
+struct Early: forget copy {
+    label: Name,
+    op: Name,
+    ty: TyId,
+}
+
+// Makes each `return` under `p` a `break` of loop `to`, an error exit where it was one; whether there
+// is any. A closure's are its own.
+fn returns_to(cx: &mut Cx, p: Part, to: Early) -> Bool with Alloc, Panic {
     let found = false;
     if let Part::Node(n) = p {
         match cx.core.get(n) {
             Node::Closure(_) => return false,
             Node::Return(v, error) => {
-                cx.core.set(n, Node::Break(Some(label), v, error));
+                let (of, t) = if let Some(v) = v { (v, cx.ty(v)) } else { (n, UNIT) };
+                if !error && !cx.unify(to.ty, t) {
+                    let at = cx.node_place(of);
+                    answers_other(cx, to.op, to.ty, t, at)
+                };
+                cx.core.set(n, Node::Break(Some(to.label), v, error));
                 found = true
             },
             _ => (),
         }
     };
     let at = under(p);
-    while let Some(q) = at.next(&cx.core) { if returns_to(cx, q, label) { found = true } };
+    while let Some(q) = at.next(&cx.core) { if returns_to(cx, q, to) { found = true } };
     found
 }
 

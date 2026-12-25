@@ -1,0 +1,204 @@
+// The shape of an effect-generic handler (docs/surface.md §3): `handler H<E: effect> for E with E`
+// of one clause, `fn _<A, R>(op: Op, args: A) -> R`, and nothing a handler of one effect has. The
+// text alone shows it, whatever its names mean, so it is judged where the text is read.
+use std::buf::{Buf};
+use std::string::{Display, String};
+use ast::{Foreign};
+use diag::{Diagnostic};
+use elab::build_ty::{At};
+use elab::builtin::{is_type};
+use elab::cx::{Cx};
+use elab::fault::{Rule};
+use elab::hir::{Atom, Clause, Handler, Param, Sort, TParam, Type, TypeId};
+use elab::name::{Name, WILD};
+use elab::naming;
+use elab::show;
+use elab::uses;
+use place::{Place};
+use print_ty::{kind_name};
+use surface::tree::{Id, Kind};
+use surface::word::{Word};
+use table::{rows};
+
+// Whether handler `h` at `i` has the shape, or is of one effect and has no clause `_`; what breaks
+// it is told, each at its place.
+pub fn judge(cx: &mut Cx, a: &At, i: Id, h: &Handler) -> Bool with Alloc, Panic {
+    let told = cx.hir.refused.len();
+    let clauses: Buf<Id> = nodes(a, i, Kind::Clause);
+    let name = show::name(cx, h.name);
+    let e = rows(&cx.hir.tparams, h.tparams).iter().find(|p| p.sort is Sort::Effect).copied();
+    if let Some(e) = e {
+        head(cx, a, i, h, e.name);
+        body(cx, a, i, h, e.name, &clauses)
+    } else {
+        for &c in &clauses {
+            if a.first(cx, c) != WILD { continue };
+            let text = f"`{name}` has a generic clause `_`, which only an effect-generic handler has (`handler {name}<E: effect> for E`)";
+            tell(cx, a.first_at(c), text);
+            for p in a.tree.nodes(c) {
+                if !a.tree.is(p, Kind::Param) { continue };
+                let n = a.first(cx, p);
+                if !names_it(cx, a, a.part(c, Kind::Block), n) {
+                    uses::unlowered(cx, n, a.first_at(p))
+                }
+            }
+        }
+    };
+    told == cx.hir.refused.len()
+}
+
+// Whether an identifier under `i` is `n`.
+fn names_it(cx: &mut Cx, a: &At, i: Id, n: Name) -> Bool with Alloc, Panic {
+    for &x in &a.idents(cx, i) { if x == n { return true } };
+    for c in a.tree.nodes(i) { if names_it(cx, a, c, n) { return true } };
+    false
+}
+
+fn tell<T: Display>(cx: &mut Cx, at: Place, text: &T) with Alloc {
+    cx.hir.refused.push(Diagnostic::error(Rule::EffectGeneric.name(), at, text))
+}
+
+fn nodes(a: &At, i: Id, k: Kind) -> Buf<Id> with Alloc, Panic {
+    let out: Buf<Id> = Buf::new();
+    for c in a.tree.nodes(i) { if a.tree.is(c, k) { out.push(c) } };
+    out
+}
+
+// Judges what `h`, generic in effect `e`, is and is for: its parameters, attributes and row.
+fn head(cx: &mut Cx, a: &At, i: Id, h: &Handler, e: Name) with Alloc, Panic {
+    let (name, shown) = (show::name(cx, h.name), show::name(cx, e));
+    let own = a.first_at(i);
+    if let Some(l) = a.tree.child(i, Kind::TParams) {
+        for p in a.tree.nodes(l) {
+            if a.first(cx, p) == e { continue };
+            let text = f"effect-generic handler `{name}` takes no parameter but its effect `{shown}`";
+            tell(cx, a.place(p), text);
+            break
+        }
+    };
+    if let Some(f) = h.foreign {
+        let role = if f is Foreign::Link { "link" } else { "model" };
+        for c in a.tree.nodes(i) {
+            if !a.tree.is(c, Kind::HandlerAttr) { continue };
+            if !(a.tree.tok(a.opening(c)).map(|t| t.word()) is Some(Word::Link | Word::Model)) {
+                continue
+            };
+            let text = f"effect-generic handler `{name}` is no `{role}` handler: the root supplies a foreign effect one handler of that effect";
+            tell(cx, a.place(c), text);
+            break
+        }
+    };
+    if cx.hir.last(h.effect) != (e, true) || h.args.len != 0 {
+        let at = a.place(a.part(i, Kind::QualName));
+        let text = f"effect-generic handler `{name}` handles its effect parameter: write `for {shown}`";
+        tell(cx, at, text)
+    };
+    let met = 0usize;
+    if let Some(r) = a.tree.child(i, Kind::Row) {
+        for c in a.tree.nodes(r), k in 0usize.. {
+            let atom = rows(&cx.hir.atoms, h.row)[k];
+            if !names(cx, atom, e) { continue };
+            met += 1;
+            if met == 2 {
+                tell(cx, a.place(c), f"`{shown}` is named twice in the row of `{name}`")
+            } else if atom.bound.kinds.len != 0 {
+                let text = f"the atom of effect parameter `{shown}` names no op kinds: `{shown}` is any effect";
+                tell(cx, a.place(c), text)
+            }
+        }
+    };
+    if met == 0 {
+        let text = f"`{shown}` is missing from the row of `{name}`: its clause performs each op it intercepts on the next `{shown}` out (write `with {shown}, …`)";
+        tell(cx, own, text)
+    }
+}
+
+// Whether atom `a` is effect parameter `e`.
+fn names(cx: &Cx, a: Atom, e: Name) -> Bool with Panic {
+    cx.hir.last(a.effect) == (e, true) && a.args.len == 0 && a.region.is_none()
+}
+
+// Judges what `h`, generic in effect `e`, does: that its one clause is `_`, among `clauses`, and
+// that it has nothing of a handler with state.
+fn body(cx: &mut Cx, a: &At, i: Id, h: &Handler, e: Name, clauses: &Buf<Id>) with Alloc, Panic {
+    let (name, shown) = (show::name(cx, h.name), show::name(cx, e));
+    let state = "state belongs to a handler of an effect its clause performs";
+    let without = |cx: &mut Cx, at: Place, what: &String, why: Str| {
+        tell(cx, at, f"effect-generic handler `{name}` has no {*what}: {why}")
+    };
+    if let Some(f) = a.tree.child(i, Kind::Param) {
+        without(cx, a.place(f), &String::from_str("state"), state)
+    };
+    if let Some(f) = a.tree.child(i, Kind::Finally) {
+        without(cx, a.place(f), &String::from_str("`finally`"), state)
+    };
+    if let (Some(p), Some(f)) = (h.forward, a.tree.child(i, Kind::Forward)) {
+        let what = String::from_fmt(f"`..{naming::written(cx, p)}`");
+        let why = "its clause `_` handles every op, and `forward(args)` passes one on";
+        without(cx, a.place(f), &what, why)
+    };
+    if let Some(t) = h.answer {
+        let why = "the answer of each op is the clause's result `R`";
+        without(cx, cx.hir.ty_place(t), &String::from_str("answer type `-> T`"), why)
+    };
+    if let Some(s) = a.tree.child(i, Kind::HandlerServes) {
+        let what = String::from_str("served region `in c`");
+        without(cx, a.first_at(s), &what, "it handles no `Alloc`")
+    };
+    let one = String::from_fmt(
+        f"effect-generic handler `{name}` has one clause, `fn _<A, R>(op: Op, args: A) -> R`, for every op of `{shown}`",
+    );
+    let met = false;
+    for &c in clauses, k in 0usize.. {
+        let of = rows(&cx.hir.clauses, h.clauses)[k];
+        let at = a.first_at(c);
+        if of.op != WILD {
+            tell(cx, at, f"{one}; `{show::name(cx, of.op)}` is a clause for one op")
+        } else if met {
+            tell(cx, at, f"{one}; this is a second")
+        } else {
+            met = true;
+            clause(cx, a, c, of)
+        }
+    };
+    if !met { tell(cx, a.first_at(i), &one) }
+}
+
+// Judges the clause `_` that `c` at `i` is.
+fn clause(cx: &mut Cx, a: &At, i: Id, c: Clause) with Alloc, Panic {
+    if let Some(k) = c.kind {
+        let text = f"clause `_` takes the kind of each op it handles, so it writes none (not `{kind_name(k)}`)";
+        tell(cx, a.place(a.opening(i)), text)
+    };
+    if c.cont.is_some() {
+        let text = "clause `_` binds no continuation: it answers each op by returning";
+        tell(cx, a.nth_at(i, 1), text)
+    };
+    if !is_generic(cx, c) {
+        let text = "clause `_` is `fn _<A, R>(op: Op, args: A) -> R`, `A` and `R` two of its own type parameters: the op, its arguments and its result";
+        tell(cx, a.first_at(i), text)
+    }
+}
+
+// Whether `c` is `(op: X, args: A) -> R`, `A` and `R` two of its type parameters; that `X` is
+// std's `Op`, its signature says (elab::template).
+fn is_generic(cx: &Cx, c: Clause) -> Bool with Panic {
+    let ps: &[Param] = rows(&cx.hir.params, c.params);
+    let [op, args] = ps else { return false };
+    if op.out || args.out { return false };
+    let Some(Type::Path(p, ts, None)) = op.ty.map(|t| cx.hir.ty_of(t)) else { return false };
+    let (n, alone) = cx.hir.last(p);
+    if ts.len != 0 || alone && is_type(cx.names.text(n)) { return false };
+    let (Some(x), Some(r)) = (parameter(cx, c, args.ty), parameter(cx, c, c.ret)) else {
+        return false
+    };
+    x != r
+}
+
+// The type parameter of `c` that `t` is.
+fn parameter(cx: &Cx, c: Clause, t: Option<TypeId>) -> Option<Name> with Panic {
+    let Type::Path(p, args, None) = cx.hir.ty_of(t?) else { return None };
+    let (n, alone) = cx.hir.last(p);
+    let ps: &[TParam] = rows(&cx.hir.tparams, c.tparams);
+    if alone && args.len == 0 && ps.iter().any(|q| q.name == n) { Some(n) } else { None }
+}

@@ -5,20 +5,29 @@
 use std::buf::{Buf};
 use std::string::{String};
 use ast::{Count as Counting, Kind, Lane, RegionClass};
+use diag::{Diagnostic};
 use elab::bounds::{bound, limit, origins};
 use elab::cap::{serves_region};
 use elab::core::{Cap};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Atom, Expr, ExprId, Path, TBound, Type, TypeId};
-use elab::lose::{Lose, OneItem};
+use elab::limits;
+use elab::limits::{Slot};
+use elab::lose::{Halted, Lose, OneItem};
 use elab::name::{ARC, ARENA, ATOMIC, BOX, CONT, FNS, GEN, GROUP, HEAP, HOME, MEM, MUTEX, Name, POOL};
 use elab::name::{PTR, QUEUE, RC, REF, SELF, SELF_PARAM, SELF_TY, TRACKED, WILD, tuple_core};
-use elab::prog::{CanonBound, Item, Reflect, Sort, TParam};
+use elab::naming;
+use elab::naming::{Sought};
+use elab::prog::{CanonBound, Item, Reflect, RowUse, Sort, TParam};
 use elab::scope::{Resolved};
-use elab::sig::{lost};
+use elab::show;
+use elab::sig::{done};
 use elab::types::{Bound, BoundId, CapParam, DataId, EffectId, FnTy, Leaves, Len, NO_BOUND, NO_ORIGINS};
-use elab::types::{FnTyId, REGIONS, Region, RowAtom, Ty, TyId, UNIT};
+use elab::types::{FnTyId, REGIONS, Region, RowAtom, RowId, Ty, TyId, UNIT, WRONG};
+use elab::uses;
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 use token::{FloatTy, IntTy};
@@ -85,19 +94,45 @@ fn body(cx: &Cx) -> Reading {
 
 // What the item whose row or type parameters are read is.
 pub enum Site: forget copy {
-    // A function, a function type or a closure.
-    Code,
-    // A handler, a trait's method or a `drop`: what installs or destroys it fixes its bounds.
-    Clauses,
+    Function,
+    // A function's type, and a boxed closure's.
+    FnType,
+    Dyn,
+    Closure,
+    // What installs a handler or destroys a value fixes the bounds of these.
+    Handler,
+    Method,
+    Drop,
     // A type, an effect or a trait, whose parameters carry no capability.
     Type,
 }
 
 impl Site {
     pub fn fills_defaults(self) -> Bool {
+        self is Function | FnType | Dyn | Closure
+    }
+
+    // What it says of limit `l`, written in its row or after `within`.
+    pub fn limited(self, l: &String) -> String with Alloc {
         match self {
-            Code => true,
-            Clauses | Type => false,
+            Function | FnType | Type => {
+                String::from_fmt(f"`{l}` is a limit: write `within {l}` before `with`")
+            },
+            Dyn => String::from_fmt(
+                f"a boxed closure's type takes no limit: its row is all a call of it may do (R-Dyn); limit the code that calls it, `within {l} {{ … }}`",
+            ),
+            Closure => String::from_fmt(
+                f"a closure literal takes no limit: write its body `within {l} {{ … }}`, or limit the `fn` type it is passed as, `fn(…) within {l}`",
+            ),
+            Handler => String::from_fmt(
+                f"a handler takes no limit: its clauses run within the limit of the code that installs it or is handed it (R-Residual, R-BoundSupply); write `within {l}` on that function, or `within {l} {{ … }}` around the `with`",
+            ),
+            Drop => String::from_str(
+                "drop glue takes no limit: it runs within the limit of the code that destroys the value (R-Residual); limit that function",
+            ),
+            Method => String::from_str(
+                "a trait method takes no limit: limit the functions that call it",
+            ),
         }
     }
 }
@@ -105,15 +140,24 @@ impl Site {
 // The capabilities an item binds, and every name a generated one must avoid.
 pub struct Binders {
     pub site: Site,
+    // Where its limit goes, of what has one.
+    pub slot: Option<Slot>,
     pub caps: Buf<CapParam>,
     pub taken: Buf<Name>,
     // The row's atoms and their capabilities, by which a `drops` names one.
-    atoms: Buf<(Path, Name)>,
+    atoms: Buf<Bringing>,
+}
+
+// An atom of a row, written at byte `at` or brought by the named row there, and its capability.
+struct Bringing: forget copy {
+    path: Path,
+    cap: Name,
+    at: u32,
 }
 
 impl Binders {
     pub fn new(site: Site) -> Binders with Alloc {
-        Binders { site, caps: Buf::new(), taken: Buf::new(), atoms: Buf::new() }
+        Binders { site, slot: None, caps: Buf::new(), taken: Buf::new(), atoms: Buf::new() }
     }
 
     // `base`, with `_` after it until nothing of the item has it.
@@ -126,8 +170,31 @@ impl Binders {
 
     // The capability the row's atom `p` names.
     pub fn cap_of(&self, cx: &Cx, p: Path) -> Option<Name> with Panic {
-        for &(q, n) in &self.atoms { if cx.hir.same_path(q, p) { return Some(n) } };
+        for &a in &self.atoms { if cx.hir.same_path(a.path, p) { return Some(a.cap) } };
         None
+    }
+
+    // Where the first atom that binds capability `n` starts.
+    pub fn written_at(&self, n: Name) -> Option<u32> {
+        self.atoms.iter().find(|a| a.cap == n).map(|a| a.at)
+    }
+
+    // How many of the capabilities are of atoms before byte `at`.
+    pub fn before(&self, at: u32) -> usize {
+        self.caps.iter().filter(|c| self.written_at(c.name).is_some_and(|w| w < at)).count()
+    }
+
+    // Capability `cap` is that of the atom `path` at byte `at`.
+    fn bring(&mut self, cx: &Cx, path: Path, cap: Name, at: u32) with Alloc, Panic {
+        for a in &self.atoms { if a.cap == cap && cx.hir.same_path(a.path, path) { return } };
+        self.atoms.push(Bringing { path, cap, at })
+    }
+
+    // How many capabilities of the row the atom `p` names.
+    fn named_by(&self, cx: &Cx, p: Path) -> usize with Panic {
+        let n = 0usize;
+        for a in &self.atoms { if cx.hir.same_path(a.path, p) { n += 1 } };
+        n
     }
 }
 
@@ -178,34 +245,73 @@ pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Alloc, Panic, Refuse 
     let of = match cx.hir.ty_of(t) {
         Type::Unit => Ty::Unit,
         Type::Never => Ty::Never,
-        Type::SelfTy => return r.self_ty.expect("`Self` is written in an `impl` or a trait"),
-        Type::Tuple(ts) => return tuple(cx, ts, r),
+        Type::SelfTy => {
+            if let Some(t) = r.self_ty { return t };
+            cx.fault(Rule::Name, cx.hir.ty_place(t), "`Self` is only valid in traits and impls");
+            return WRONG
+        },
+        Type::Tuple(ts) => {
+            if !(ts.len in 2..=6) {
+                let text = f"a tuple has 2 to 6 components, not {ts.len}: name a struct instead";
+                cx.fault(Rule::Type, cx.hir.ty_place(t), text);
+                return WRONG
+            };
+            return tuple(cx, ts, r)
+        },
         Type::Borrow(m, u, o) => {
             let o = if let Some(os) = o { origins(cx, os, r) } else { NO_ORIGINS };
-            let u = ty(cx, u, r);
+            let u = if let Type::Slice(e) = cx.hir.ty_of(u) {
+                let e = ty(cx, e, r);
+                cx.types.of(Ty::Slice(e))
+            } else {
+                ty(cx, u, r)
+            };
             Ty::Borrow(m, u, o)
         },
-        Type::Slice(u) => Ty::Slice(ty(cx, u, r)),
+        Type::Slice(u) => {
+            let e = ty(cx, u, r);
+            if e != WRONG {
+                let e = show::shown(cx, e);
+                let at = cx.hir.ty_place(t);
+                cx.fault(
+                    Rule::Type,
+                    at,
+                    f"`[{e}]` is unsized: write `[{e}; N]`, `&[{e}]` or `&mut [{e}]`",
+                )
+            };
+            return WRONG
+        },
         Type::Array(u, n) => {
             let u = ty(cx, u, r);
-            Ty::Array(len(cx, n), u)
+            let Some(n) = len(cx, n) else { return WRONG };
+            Ty::Array(n, u)
         },
         Type::Lanes { mask, lane, count } => {
             let u = ty(cx, lane, r);
-            let lane = match cx.types.get(u) {
+            let of = match cx.types.get(u) {
                 Ty::Fixed(i) => Lane::Int(i),
                 Ty::Float(f) => Lane::Float(f),
-                _ => cx.later("a vector of these lanes"),
+                Ty::Wrong => return WRONG,
+                _ => {
+                    let (u, at) = (show::shown(cx, u), cx.hir.ty_place(lane));
+                    cx.fault(
+                        Rule::Type,
+                        at,
+                        f"a vector's lanes are a fixed-width integer or float type, not `{u}`",
+                    );
+                    return WRONG
+                },
             };
-            let n = len(cx, count);
-            if mask { Ty::Mask(n, lane) } else { Ty::Simd(n, lane) }
+            let Some(n) = len(cx, count) else { return WRONG };
+            if mask { Ty::Mask(n, of) } else { Ty::Simd(n, of) }
         },
         Type::Suspended(n, u, k) => {
             let u = ty(cx, u, r);
             suspended(n, u, k)
         },
         Type::Fn(f) => {
-            let row = Binders::new(Site::Code);
+            let row = Binders::new(Site::FnType);
+            row.slot = Some(limits::of_type(cx, cx.hir.ty_place(t), f.limit.is_some(), f.portable));
             for &n in rows(&cx.hir.names, f.regions) { row.taken.push(n) };
             let regions: Buf<Name> = Buf::from_slice(&row.taken);
             let r = in_fn(r);
@@ -220,7 +326,7 @@ pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Alloc, Panic, Refuse 
             let at = if let Some(n) = at { region(cx, n) } else { r.unwritten };
             Ty::Dyn(at, mutability, holds, boxed_sig(cx, sig, r))
         },
-        Type::Path(p, args, at) => return named(cx, p, args, at, r),
+        Type::Path(p, args, at) => return named(cx, t, p, args, at, r),
     };
     cx.types.of(of)
 }
@@ -253,23 +359,26 @@ fn tuple(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> TyId with Alloc, Panic, R
     cx.types.of(Ty::Named(d, None, ts))
 }
 
-// An array's length or a vector's count: a literal, or a `const` by its name.
-pub fn len(cx: &mut Cx, n: ExprId) -> Len with Alloc, Panic, Refuse {
-    let found = match cx.hir.get(n) {
-        Expr::Int(n, _) => return Len::Lit(n),
-        Expr::Name(n) => {
-            let i = cx.scopes.item(&cx.names, cx.here.file, n);
+// An array's length or a vector's count: a literal, or a `const` by its name; `None` for another
+// name, which is told.
+pub fn len(cx: &mut Cx, n: ExprId) -> Option<Len> with Alloc, Panic, Refuse {
+    let c = match cx.hir.get(n) {
+        Expr::Int(n, _) => return Some(Len::Lit(n)),
+        Expr::Name(x) => {
+            let i = cx.scopes.item(&cx.names, cx.here.file, x);
             if let Some(i) = i { cx.whole(i) };
-            i
+            let at = cx.spelled(x, cx.hir.place(n));
+            if let Some(i) = i { uses::item(cx, x, at, i) };
+            if let Some(Item::Const(c)) = i { return Some(Len::Const(c)) };
+            if i.is_none() && naming::ambiguous(cx, x, at) { return None };
+            let x = show::name(cx, x);
+            cx.fault(Rule::Name, at, f"`{x}` is not a `const`");
+            return None
         },
-        Expr::Path(p) => match cx.resolve(p) {
-            Some(Resolved::Item(i)) => Some(i),
-            _ => None,
-        },
-        _ => None,
+        Expr::Path(p) => naming::const_of(cx, p)?,
+        _ => cx.later("this length"),
     };
-    let Some(Item::Const(c)) = found else { cx.later("this length") };
-    Len::Const(c)
+    Some(Len::Const(c))
 }
 
 // A function type's own scope: what it writes nothing for is its caller's, but a pointer's region.
@@ -301,7 +410,7 @@ fn fn_caps(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) -> List<
 // own, `__rN`, which a borrowed result takes when there is one.
 fn boxed_sig(cx: &mut Cx, f: hir::FnType, r: Reading) -> FnTyId with Alloc, Panic, Refuse {
     let r = in_fn(r);
-    let b = Binders::new(Site::Code);
+    let b = Binders::new(Site::Dyn);
     let caps = fn_caps(cx, f.row, r, &mut b);
     let regions: Buf<Name> = Buf::new();
     let params: Buf<TyId> = Buf::new();
@@ -371,11 +480,15 @@ fn is_param(cx: &Cx, n: Name, r: Reading) -> Bool with Panic {
     false
 }
 
-fn named(cx: &mut Cx, p: Path, args: Span<TypeId>, at: Option<Name>, r: Reading) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+// Type `t`, the name `p` with what follows it.
+fn named(
+    cx: &mut Cx,
+    t: TypeId,
+    p: Path,
+    args: Span<TypeId>,
+    at: Option<Name>,
+    r: Reading,
+) -> TyId with Alloc, Panic, Refuse {
     let (last, alone) = cx.hir.last(p);
     if alone {
         if args.len == 0 && at.is_none() && is_param(cx, last, r) {
@@ -408,10 +521,12 @@ fn named(cx: &mut Cx, p: Path, args: Span<TypeId>, at: Option<Name>, r: Reading)
         if args.len == 1 { if let Some(t) = pointer(cx, last, args, slot, r) { return t } }
     } else if args.len == 0 && at.is_none() && p.segs.len == 2 {
         let owner = rows(&cx.hir.names, p.segs)[0];
-        if owner == SELF_TY || is_param(cx, owner, r) { return projection(cx, owner, last, r) }
+        if owner == SELF_TY || is_param(cx, owner, r) { return projection(cx, p, r) }
     };
-    let found = cx.resolve(p);
-    let Some(Resolved::Item(Item::Data(d))) = found else { cx.later_of("the type", last) };
+    let Some(Resolved::Item(Item::Data(d))) = cx.resolve(p) else {
+        unknown(cx, p, cx.hir.ty_place(t), args.len != 0 || at.is_some());
+        return WRONG
+    };
     let ts = tys(cx, args, r);
     let home = if let Some(n) = at {
         Some(region(cx, n))
@@ -423,6 +538,37 @@ fn named(cx: &mut Cx, p: Path, args: Span<TypeId>, at: Option<Name>, r: Reading)
     cx.types.of(Ty::Named(d, home, ts))
 }
 
+// Tells that `p`, the head of the type at `at`, names no type; `applied`: something follows it.
+fn unknown(cx: &mut Cx, p: Path, at: Place, applied: Bool) with Alloc, Panic {
+    let (n, alone) = cx.hir.last(p);
+    if !alone {
+        if cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, cx.here.file, p).is_none() {
+            return naming::path(cx, p)
+        };
+        return naming::lacks(cx, n, at, Sought::Type, f"unknown type `{naming::written(cx, p)}`")
+    };
+    let text = cx.names.text(n);
+    if text == b"Bytes" && !applied {
+        return cx.fault(
+            Rule::Name,
+            at,
+            "there is no `Bytes` type: write `[u8]` (unsized, behind `&` or `&mut`) or `[u8; N]`",
+        )
+    };
+    if text == b"Slice" && applied {
+        return cx.fault(
+            Rule::Name,
+            at,
+            "write `[T]` instead of `Slice<T>` behind `&` or `&mut`; a slice names no region",
+        )
+    };
+    let at = naming::whole(cx, p);
+    if cx.scopes.item(&cx.names, cx.here.file, n).is_none() {
+        naming::ambiguous(cx, n, at);
+    };
+    naming::lacks(cx, n, at, Sought::Type, f"unknown type `{show::name(cx, n)}`")
+}
+
 // The parameter an item takes for associated type `x` of its parameter `owner`: no written name
 // holds `__`.
 fn hidden(cx: &mut Cx, owner: Name, x: Name) -> Name with Alloc, Panic {
@@ -430,31 +576,84 @@ fn hidden(cx: &mut Cx, owner: Name, x: Name) -> Name with Alloc, Panic {
 }
 
 // `Self::X`, `I::X`: the type an `impl` or a bound gives it, else the parameter that stands for it.
-fn projection(cx: &mut Cx, owner: Name, x: Name, r: Reading) -> TyId with Alloc, Panic, Refuse {
+fn projection(cx: &mut Cx, p: Path, r: Reading) -> TyId with Alloc, Panic, Refuse {
+    let [owner, x] = rows(&cx.hir.names, p.segs) else { Panic.panic("a path of two names") };
+    let (owner, x) = (*owner, *x);
     if owner == SELF_TY {
         for i in 0..r.types.count() {
             let (n, t) = rows(&cx.hir.assocs, r.types)[i];
             if n == x { return ty(cx, t, r) }
         };
+        let of_trait = if let Some(t) = r.self_ty {
+            cx.types.get(t) is Ty::Param(_)
+        } else {
+            false
+        };
+        if !of_trait || !has_assoc(cx, x) {
+            let x = show::name(cx, x);
+            cx.fault(
+                Rule::Type,
+                naming::last(cx, p),
+                f"`Self::{x}` names no associated type: only a trait declaring `type {x};` and its impls have one",
+            );
+            return WRONG
+        };
         return cx.types.of(Ty::Param(x))
     };
+    let declared = !is_own(cx, owner, r);
     for ps in [r.tparams, r.outer] {
         for i in 0..ps.count() {
             let p = rows(&cx.hir.tparams, ps)[i];
             if p.name != owner { continue };
             for k in 0..p.bounds.count() {
-                let TBound::Trait(_, _, fixed) = rows(&cx.hir.bounds, p.bounds)[k] else {
+                let TBound::Trait(q, _, fixed) = rows(&cx.hir.bounds, p.bounds)[k] else {
                     continue
                 };
                 for j in 0..fixed.count() {
                     let (n, t) = rows(&cx.hir.assocs, fixed)[j];
                     if n == x { return ty(cx, t, r) }
+                };
+                // One that is not found is told where the bound is read.
+                let of = if let Some(e) = trait_of(cx, q) {
+                    cx.prog.effect(e).of_trait
+                } else {
+                    None
+                };
+                if let Some(t) = of {
+                    if rows(&cx.prog.names, t.assoc).contains(&x) { declared = true }
+                } else {
+                    declared = true
                 }
             }
         }
     };
+    if !declared {
+        let (o, x) = (show::name(cx, owner), show::name(cx, x));
+        cx.fault(
+            Rule::Type,
+            naming::last(cx, p),
+            f"`{o}::{x}` names no associated type: no trait bound of `{o}` declares `type {x};`",
+        );
+        return WRONG
+    };
     let n = hidden(cx, owner, x);
     cx.types.of(Ty::Param(n))
+}
+
+// Whether `n` is a type parameter of the item, and no `comptime` binder.
+fn is_own(cx: &Cx, n: Name, r: Reading) -> Bool with Panic {
+    rows(&cx.hir.tparams, r.tparams).iter().any(|p| p.name == n)
+        || rows(&cx.hir.tparams, r.outer).iter().any(|p| p.name == n)
+}
+
+// Whether a trait of the file being read declares associated type `x`.
+fn has_assoc(cx: &Cx, x: Name) -> Bool with Panic {
+    for (_, e) in cx.prog.effects.enumerate() {
+        if e.file != cx.here.file { continue };
+        let Some(t) = e.of_trait else { continue };
+        if rows(&cx.prog.names, t.assoc).contains(&x) { return true }
+    };
+    false
 }
 
 // A built-in type of one argument; what it holds is read in its region.
@@ -529,16 +728,16 @@ pub fn homes(cx: &mut Cx, ds: &Buf<Fields>) with Alloc, Panic, Refuse, Lose {
         again = false;
         for &d in ds {
             if cx.prog.data(d.of).homed || cx.prog.is_lost(Item::Data(d.of)) { continue };
-            cx.here.file = d.file;
-            cx.here.unit = cx.prog.data(d.of).core;
+            cx.turn(cx.prog.data(d.of).core, d.file);
             let ok = with OneItem {
+                with Halted;
                 if any_home(cx, d) {
                     cx.prog.datas.at_mut(d.of).homed = true;
                     again = true
                 };
                 true
             };
-            if !ok { lost(cx, Item::Data(d.of)) }
+            done(cx, Item::Data(d.of), ok)
         }
     }
 }
@@ -552,27 +751,53 @@ fn any_home(cx: &mut Cx, d: Fields) -> Bool with Alloc, Panic, Refuse {
     false
 }
 
-// The effect or trait `p` names in the file being read.
-pub fn effect(cx: &mut Cx, p: Path) -> EffectId with Alloc, Panic, Refuse {
-    let found = cx.resolve(p);
-    if let Some(Resolved::Item(Item::Effect(e))) = found { return e };
-    let (last, _) = cx.hir.last(p);
-    cx.later_of("the effect", last)
+// The effect or trait `p` names in the file being read, if it names one.
+pub fn effect(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse {
+    match cx.resolve(p) {
+        Some(Resolved::Item(Item::Effect(e))) => Some(e),
+        _ => None,
+    }
 }
 
-// The trait `p` names in a bound: `Fn1` and its siblings are `std::fun`'s wherever it is loaded.
-fn trait_of(cx: &mut Cx, p: Path) -> EffectId with Alloc, Panic, Refuse {
-    let (last, alone) = cx.hir.last(p);
-    if alone && FNS.contains(&last) { closure_trait(cx, last) } else { effect(cx, p) }
+// `effect`, told as an unknown `what` where there is none.
+pub fn effect_or(cx: &mut Cx, p: Path, what: Str, hint: Str) -> Option<EffectId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let e = effect(cx, p);
+    if e.is_none() { naming::unknown(cx, p, what, &String::from_str(hint)) };
+    e
 }
+
+// The trait `p` names in a bound, if it names one: `Fn1` and its siblings are `std::fun`'s wherever
+// it is loaded.
+fn trait_of(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse {
+    let (last, alone) = cx.hir.last(p);
+    if alone && FNS.contains(&last) { return closure_trait(cx, last) };
+    let e = effect(cx, p)?;
+    if cx.prog.effect(e).of_trait.is_some() { Some(e) } else { None }
+}
+
+// `trait_of`, told where there is none.
+fn bound_to(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse {
+    let e = trait_of(cx, p);
+    if e.is_some() { return e };
+    let (last, alone) = cx.hir.last(p);
+    let hint = if alone && FNS.contains(&last) { UNLOADED } else { "" };
+    naming::unknown(cx, p, "trait", &String::from_str(hint));
+    None
+}
+
+const UNLOADED: Str = "; the closure traits are `std::fun`'s: load it (`use std::fun::{};`)";
 
 // The trait bound `b` names, if it is one.
 pub fn bounding(cx: &mut Cx, b: TBound) -> Option<EffectId> with Alloc, Panic, Refuse {
     match b {
-        TBound::Trait(p, _, _) => Some(trait_of(cx, p)),
+        TBound::Trait(p, _, _) => trait_of(cx, p),
         TBound::Fn(ps, _) => {
             let n = closure_name(cx, ps.len);
-            Some(closure_trait(cx, n))
+            closure_trait(cx, n)
         },
         _ => None,
     }
@@ -583,40 +808,227 @@ fn closure_name(cx: &mut Cx, n: u32) -> Name with Alloc, Panic {
     cx.names.of(String::from_fmt(f"Fn{n}").as_bytes())
 }
 
-// The file's own trait of the name, else `std::fun`'s.
-fn closure_trait(cx: &mut Cx, name: Name) -> EffectId with Alloc, Panic, Refuse {
-    if let Some(Item::Effect(e)) = cx.scopes.item(&cx.names, cx.here.file, name) { return e };
-    let core = cx.names.suffixed(name, "__std__fun");
-    let Some(Item::Effect(e)) = cx.prog.item(core) else {
-        cx.later("a closure without `std::fun`")
+// The file's own trait of the name, else `std::fun`'s; `None` where that is not loaded.
+fn closure_trait(cx: &mut Cx, name: Name) -> Option<EffectId> with Alloc, Panic, Refuse {
+    if let Some(Item::Effect(e)) = cx.scopes.item(&cx.names, cx.here.file, name) {
+        cx.uses.closures.insert((cx.here.file.0, name));
+        return Some(e)
     };
+    let core = cx.names.suffixed(name, "__std__fun");
+    let Item::Effect(e) = cx.prog.item(core)? else { return None };
     cx.whole(Item::Effect(e));
-    e
+    Some(e)
 }
 
 // Adds a row's capabilities to `b`, each named as written, else after its effect.
 pub fn row(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) with Alloc, Panic, Refuse {
     let r = in_fn(r);
+    let bare: Buf<Unnamed> = Buf::new();
+    let limits: Buf<Atom> = Buf::new();
     for i in 0..atoms.count() {
         let a = rows(&cx.hir.atoms, atoms)[i];
         if let Some(e) = stand_in(cx, a.effect) {
             associated(cx, a, e, b);
             continue
         };
-        let e = effect(cx, a.effect);
-        let (last, _) = cx.hir.last(a.effect);
-        let name = if let Some(n) = a.name {
-            b.taken.push(n);
-            n
-        } else {
-            b.choose(cx, last)
+        if is_associated(cx, a.effect) {
+            unbound_row(cx, a);
+            continue
         };
-        let args = tys(cx, a.args, r);
-        let at = a.region.map(|n| region(cx, n));
-        let bound = bound(cx, e, a.bound, b.site);
-        b.caps.push(CapParam { name, effect: e, args, region: at, bound, reserve: a.reserve });
-        b.atoms.push((a.effect, name))
+        let (last, alone) = cx.hir.last(a.effect);
+        if alone && is_effect_param(cx, last, r) { cx.later("an effect parameter") };
+        match cx.resolve(a.effect) {
+            Some(Resolved::Item(Item::Effect(e))) => capability(cx, a, e, None, r, b, &mut bare),
+            Some(Resolved::Item(Item::Row(of))) => {
+                if !is_alone(a) { not_one(cx, a) };
+                let row = *cx.prog.named_rows.at(of);
+                let generic = r.tparams.len != 0 || r.outer.len != 0;
+                cx.prog.row_uses.insert((cx.here.file.0, a.at), RowUse { of, generic });
+                for k in 0..row.parts.count() {
+                    let p = rows(&cx.prog.row_parts, row.parts)[k];
+                    let by = Named { row: of, file: p.file, at: atom_place(cx, a) };
+                    capability(cx, p.atom, p.effect, Some(by), r, b, &mut bare)
+                }
+            },
+            Some(Resolved::Item(Item::Limit(_))) if is_bare(a) => limits.push(a),
+            _ => {
+                let hint = declared_as(cx, a.effect);
+                naming::unknown(cx, a.effect, "effect or limit", &hint)
+            },
+        }
+    };
+    for &a in &limits {
+        let l = b.site.limited(&naming::written(cx, a.effect));
+        let d = Diagnostic::error(Rule::Name.name(), atom_place(cx, a), &l);
+        if let Some(s) = b.slot { d.fixes.push(limits::moved(cx, atoms, &limits, s)) };
+        cx.report(d)
     }
+}
+
+// The named row that brings an atom where it is written: the file whose names the atom's are, and where
+// the row is named.
+struct Named: forget copy {
+    row: RowId,
+    file: hir::FileId,
+    at: Place,
+}
+
+// The first capability of an effect whose atom names none.
+struct Unnamed: forget copy {
+    effect: EffectId,
+    // Its place among the item's.
+    cap: usize,
+    by: Option<RowId>,
+}
+
+// Adds the capability of atom `a`, of `e`, to `b`. Two unnamed atoms of one effect that say the same are
+// one capability where a named row brings either.
+fn capability(
+    cx: &mut Cx,
+    a: Atom,
+    e: EffectId,
+    by: Option<Named>,
+    r: Reading,
+    b: &mut Binders,
+    bare: &mut Buf<Unnamed>,
+) with Alloc, Panic, Refuse {
+    let at = by.map_or(atom_place(cx, a), |by| by.at);
+    let here = cx.here.file;
+    let read = r;
+    if let Some(by) = by {
+        cx.here.file = by.file;
+        read = in_fn(in_signature(Span::none()))
+    };
+    let args = tys(cx, a.args, read);
+    let region = a.region.map(|n| region(cx, n));
+    let bound = bound(cx, e, a.bound, b.site);
+    cx.here.file = here;
+    if let Some(by) = by { hidden_type(cx, args, r, by) };
+    if a.name.is_none() {
+        if let Some(&first) = bare.iter().find(|u| u.effect == e) {
+            let of = naming::written(cx, a.effect);
+            if first.by.is_some() || by.is_some() {
+                let had = b.caps[first.cap];
+                if had.args != args || had.region != region || had.bound != bound {
+                    let (one, other) = (brought(cx, first.by), brought(cx, by.map(|by| by.row)));
+                    let text = f"`{of}` is written {one} and otherwise {other}: write that row's atoms in its place, with one `{of}` or each named (`c: {of}`)";
+                    cx.fault(Rule::Name, at, text)
+                };
+                return b.bring(cx, a.effect, had.name, at.lo)
+            };
+            let text = f"two capabilities of `{of}` in one row need written names (`c: {of}`)";
+            cx.fault(Rule::Name, at, text)
+        } else {
+            bare.push(Unnamed { effect: e, cap: b.caps.len(), by: by.map(|by| by.row) })
+        }
+    };
+    let name = if let Some(n) = a.name {
+        if b.taken.contains(&n) {
+            let shown = show::name(cx, n);
+            let at = cx.spelled(n, cx.named_at(n, a.at));
+            cx.fault(Rule::Name, at, f"duplicate binder `{shown}`")
+        };
+        b.taken.push(n);
+        n
+    } else {
+        b.choose(cx, cx.hir.last(a.effect).0)
+    };
+    b.caps.push(CapParam { name, effect: e, args, region, bound, reserve: a.reserve });
+    b.atoms.push(Bringing { path: a.effect, cap: name, at: at.lo })
+}
+
+// Where an atom is written, by the row that brings it.
+fn brought(cx: &Cx, by: Option<RowId>) -> String with Alloc, Panic {
+    match by {
+        Some(r) => String::from_fmt(f"in row `{show::item(cx, Item::Row(r))}`"),
+        None => String::from_str("in the signature"),
+    }
+}
+
+// Tells that a type parameter of `r` has the name of a type among `args`, an atom's that `by` brings:
+// Core W tells the two apart by nothing else.
+fn hidden_type(cx: &mut Cx, args: List<TyId>, r: Reading, by: Named) with Alloc, Panic {
+    let named: Buf<DataId> = Buf::new();
+    for &t in cx.types.tys(args) { cx.types.datas(t, &mut named) };
+    for &d in &named {
+        let n = cx.prog.data(d).core;
+        if !is_own(cx, n, r) { continue };
+        let (n, row) = (show::name(cx, n), show::item(cx, Item::Row(by.row)));
+        return cx.fault(
+            Rule::Name,
+            by.at,
+            f"type parameter `{n}` hides the type `{n}` that row `{row}` names: rename the parameter",
+        )
+    }
+}
+
+// Whether atom `a` is a name alone, as that of a named row is.
+pub fn is_alone(a: Atom) -> Bool {
+    is_bare(a) && !a.reserve
+}
+
+// Tells that atom `a` names a row and says more of it.
+pub fn not_one(cx: &mut Cx, a: Atom) with Alloc, Panic {
+    let n = naming::written(cx, a.effect);
+    cx.fault(
+        Rule::Name,
+        atom_place(cx, a),
+        f"`{n}` is a named row, not one capability: write `{n}` alone, with no name, argument, region or bound",
+    )
+}
+
+pub fn atom_place(cx: &Cx, a: Atom) -> Place {
+    Place { file: cx.here.file.0, lo: a.at, hi: a.end }
+}
+
+// Whether atom `a` is its effect's name alone.
+pub fn is_bare(a: Atom) -> Bool {
+    let b = a.bound;
+    let bound = b.kinds.len != 0 || b.attrs.len != 0 || b.opt_in.len != 0 || b.inside.len != 0;
+    a.name.is_none() && a.args.len == 0 && a.region.is_none() && !bound && b.row.is_none()
+}
+
+// Whether `n` is an effect parameter of the handler whose row is read.
+fn is_effect_param(cx: &Cx, n: Name, r: Reading) -> Bool with Panic {
+    rows(&cx.hir.tparams, r.tparams).iter().any(|p| p.name == n && p.sort is hir::Sort::Effect)
+}
+
+// That `p`, no effect's name, is one but for its capitals: `log` for `Log`.
+fn declared_as(cx: &mut Cx, p: Path) -> String with Alloc, Panic {
+    let (n, alone) = cx.hir.last(p);
+    if !alone { return String::new() };
+    let out: Buf<u8> = Buf::new();
+    for part in cx.names.text(n).split(b'_') {
+        for &c in part, k in 0usize.. {
+            out.push(if k == 0 && c in b'a'..=b'z' { c -% b'a' +% b'A' } else { c })
+        }
+    };
+    let of = cx.names.of(&out);
+    if of == n || !(cx.scopes.item(&cx.names, cx.here.file, of) is Some(Item::Effect(_))) {
+        return String::new()
+    };
+    String::from_fmt(f" (a row names an effect as declared: `{show::name(cx, of)}`)")
+}
+
+// Whether `p` is written `T::E`, `E` the row that some trait declares.
+fn is_associated(cx: &Cx, p: Path) -> Bool with Panic {
+    let [head, row] = rows(&cx.hir.names, p.segs) else { return false };
+    if !(cx.names.text(*head)[0] in b'A'..=b'Z') { return false };
+    for (_, e) in cx.prog.effects.enumerate() {
+        if let Some(t) = e.of_trait { if t.row == Some(*row) { return true } }
+    };
+    false
+}
+
+// Tells that atom `a`, `T::E`, is of a `T` that has no such row here.
+fn unbound_row(cx: &mut Cx, a: Atom) with Alloc, Panic {
+    let segs = rows(&cx.hir.names, a.effect.segs);
+    let (t, e) = (show::name(cx, segs[0]), show::name(cx, segs[1]));
+    cx.fault(
+        Rule::Type,
+        atom_place(cx, a),
+        f"`{t}::{e}` has no associated row here: `{t}` must be a type parameter of this item bounded by a trait declaring `row {e};`",
+    )
 }
 
 // The stand-in of row `T::E` or `Self::E` in the item being read (elab::rowtab).
@@ -628,11 +1040,8 @@ fn stand_in(cx: &Cx, p: Path) -> Option<EffectId> with Panic {
 // Atom `a`, the associated row `e` stands for: one capability however many atoms name it, whose
 // name no written one is.
 fn associated(cx: &mut Cx, a: Atom, e: EffectId, b: &mut Binders) with Alloc, Panic, Refuse {
-    for c in &b.caps {
-        if c.effect == e {
-            b.atoms.push((a.effect, c.name));
-            return
-        }
+    if let Some(&c) = b.caps.iter().find(|c| c.effect == e) {
+        return b.bring(cx, a.effect, c.name, a.at)
     };
     let name = if let Some(n) = a.name {
         b.taken.push(n);
@@ -643,9 +1052,17 @@ fn associated(cx: &mut Cx, a: Atom, e: EffectId, b: &mut Binders) with Alloc, Pa
         let n = cx.names.of(t.as_bytes());
         b.choose(cx, n)
     };
-    let bound = bound(cx, e, a.bound, Site::Clauses);
+    if a.bound.kinds.len != 0 || a.bound.row.is_some() || a.bound.inside.len != 0 {
+        let of = naming::written(cx, a.effect);
+        cx.fault(
+            Rule::Name,
+            atom_place(cx, a),
+            f"`{of}` is a row, not one capability: its bound takes attributes only (`{of} portable`)",
+        )
+    };
+    let bound = bound(cx, e, a.bound, Site::Handler);
     b.caps.push(CapParam { name, effect: e, args: List(0), region: None, bound, reserve: false });
-    b.atoms.push((a.effect, name))
+    b.atoms.push(Bringing { path: a.effect, cap: name, at: a.at })
 }
 
 // What the row of a canonical impl of `e` may hold, which a capability of a trait bound says; none
@@ -726,17 +1143,71 @@ pub fn tparams(
             open_types(cx, p.name, q, fixed, &mut out)
         }
     };
+    let bounded: Buf<Name> = Buf::new();
     for k in 0..ws.count() {
         let w = rows(&cx.hir.wheres, ws)[k];
         let Some(x) = w.name else { continue };
-        let of = projection(cx, w.owner, x, r);
-        let Ty::Param(n) = cx.types.get(of) else { cx.later("a bound on a type given") };
+        let p = cx.hir.path(&[w.owner, x], w.at);
+        let of = projection(cx, p, r);
+        let (o, x) = (show::name(cx, w.owner), show::name(cx, x));
+        let at = Place { hi: w.end, ..naming::whole(cx, p) };
+        let n = match cx.types.get(of) {
+            Ty::Param(n) => n,
+            Ty::Wrong => continue,
+            _ => {
+                cx.fault(
+                    Rule::Type,
+                    at,
+                    f"`{o}::{x}` is a type written here, not an open associated type: bound that type where it is declared",
+                );
+                continue
+            },
+        };
+        if is_own(cx, n, r) {
+            let n = show::name(cx, n);
+            cx.fault(
+                Rule::Type,
+                at,
+                f"`{o}::{x}` is the type parameter `{n}` here: write its bounds in its declaration",
+            );
+            continue
+        };
+        if bounded.contains(&n) {
+            cx.fault(Rule::Name, at, f"`{o}::{x}` is bounded twice: join its bounds with `+`");
+            continue
+        };
+        bounded.push(n);
+        if leaves_open(cx, w.bounds) { continue };
         let to = param_named(n, Sort::Type);
         bounds(cx, n, w.bounds, r, b, &mut to);
         let at = position(&out, n);
-        if let Some(i) = at { out[i] = to } else { out.push(to) }
+        if let Some(i) = at {
+            let Bounded { to, canon } = to;
+            out[i].to = to;
+            out[i].canon = canon
+        } else {
+            out.push(to)
+        }
     };
     finish(cx, &out)
+}
+
+// Tells of each trait among bounds `bs`, a `where`'s of an associated type, that does not fix its
+// own associated types: they would have no parameter. Whether one does not.
+fn leaves_open(cx: &mut Cx, bs: Span<TBound>) -> Bool with Alloc, Panic, Refuse {
+    let some = false;
+    for k in 0..bs.count() {
+        let TBound::Trait(p, _, fixed) = rows(&cx.hir.bounds, bs)[k] else { continue };
+        let Some(e) = trait_of(cx, p) else { continue };
+        let t = cx.prog.effect(e).of_trait.expect("a bound names a trait");
+        let assoc = rows(&cx.prog.names, t.assoc);
+        let Some(&x) = assoc.iter().find(|x| fixes(cx, fixed, **x).is_none()) else { continue };
+        let (tr, x, at) = (naming::written(cx, p), show::name(cx, x), naming::whole(cx, p));
+        let text = f"a `where` bound fixes each associated type of its trait: write `{tr}<{x} = …>`";
+        cx.fault(Rule::Type, at, text);
+        some = true
+    };
+    some
 }
 
 fn position(ps: &Buf<Bounded>, n: Name) -> Option<usize> {
@@ -762,7 +1233,7 @@ fn open_types(
     fixed: Span<(Name, TypeId)>,
     out: &mut Buf<Bounded>,
 ) with Alloc, Panic, Refuse {
-    let e = trait_of(cx, q);
+    let Some(e) = trait_of(cx, q) else { return };
     let t = cx.prog.effect(e).of_trait.expect("a bound names a trait");
     for i in 0..t.assoc.count() {
         let x = rows(&cx.prog.names, t.assoc)[i];
@@ -797,13 +1268,13 @@ fn bounds(
                 let ds: Buf<Name> = Buf::new();
                 for i in 0..ps.count() {
                     let p = rows(&cx.hir.paths, ps)[i];
-                    ds.push(dropping(cx, p, b))
+                    if let Some(d) = dropping(cx, p, b) { ds.push(d) }
                 };
                 to.to.drops = Some(put(&mut cx.prog.names, &ds))
             },
             TBound::Trait(p, args, fixed) => {
+                let Some(e) = bound_to(cx, p) else { continue };
                 if let Site::Type = b.site { continue };
-                let e = trait_of(cx, p);
                 let (last, _) = cx.hir.last(p);
                 let ts: Buf<TyId> = Buf::from_slice(&[cx.types.of(Ty::Param(owner))]);
                 for i in 0..args.count() {
@@ -811,6 +1282,13 @@ fn bounds(
                     ts.push(ty(cx, t, r))
                 };
                 let t = cx.prog.effect(e).of_trait.expect("a bound names a trait");
+                for i in 0..fixed.count() {
+                    let (n, _) = rows(&cx.hir.assocs, fixed)[i];
+                    if rows(&cx.prog.names, t.assoc).contains(&n) { continue };
+                    let (of, x) = (show::name(cx, cx.prog.effect(e).name), show::name(cx, n));
+                    let at = cx.spelled(n, naming::last(cx, p));
+                    cx.fault(Rule::Name, at, f"`{of}` declares no associated type `{x}`")
+                };
                 for i in 0..t.assoc.count() {
                     let x = rows(&cx.prog.names, t.assoc)[i];
                     ts.push(
@@ -827,7 +1305,9 @@ fn bounds(
             TBound::Fn(params, ret) => {
                 if let Site::Type = b.site { continue };
                 let name = closure_name(cx, params.len);
-                let e = closure_trait(cx, name);
+                let Some(e) = closure_trait(cx, name) else {
+                    cx.later("a closure without `std::fun`")
+                };
                 let ts: Buf<TyId> = Buf::from_slice(&[cx.types.of(Ty::Param(owner))]);
                 for i in 0..params.count() {
                     let t = rows(&cx.hir.type_lists, params)[i];
@@ -837,23 +1317,55 @@ fn bounds(
                 implemented(cx, e, name, &ts, b, to)
             },
             TBound::Reflect(structs_only, ps) => {
-                let traits = elab::bounds::effects(cx, ps);
+                let traits: Buf<EffectId> = Buf::new();
+                for i in 0..ps.count() {
+                    let p = rows(&cx.hir.paths, ps)[i];
+                    if let Some(e) = effect(cx, p) {
+                        if cx.prog.effect(e).of_trait.is_some() {
+                            traits.push(e);
+                            continue
+                        }
+                    };
+                    naming::unknown(cx, p, "trait", &String::from_str(" in `reflect`"))
+                };
+                let traits = cx.types.effects.id(&traits);
                 to.to.reflect = Some(Reflect { structs_only, traits })
             },
         }
     }
 }
 
-// What `drops { p }` names: a capability of the item, or, of a type, an effect.
-fn dropping(cx: &mut Cx, p: Path, b: &Binders) -> Name with Alloc, Panic, Refuse {
-    if let Some(n) = b.cap_of(cx, p) { return n };
-    let (last, alone) = cx.hir.last(p);
-    match b.site {
-        Site::Type => (),
-        Site::Code | Site::Clauses => if alone { return last },
+// What `drops { p }` names, if anything: a capability of the item, or, of a type, an effect.
+fn dropping(cx: &mut Cx, p: Path, b: &Binders) -> Option<Name> with Alloc, Panic, Refuse {
+    if let Some(n) = b.cap_of(cx, p) {
+        if 1 < b.named_by(cx, p) {
+            let (of, at) = (naming::written(cx, p), naming::whole(cx, p));
+            cx.fault(Rule::Name, at, f"ambiguous capability atom `{of}` in `drops` bound")
+        };
+        return Some(n)
     };
-    let e = effect(cx, p);
-    cx.prog.effect(e).core
+    let (last, alone) = cx.hir.last(p);
+    if alone && !(b.site is Site::Type) { return Some(last) };
+    let e = effect_or(cx, p, "effect", " in `drops`")?;
+    Some(cx.prog.effect(e).core)
+}
+
+// Judges the `drops` that an `impl` writes on its parameters `ps`, whose methods' rows bind
+// `binders`: each atom is one of those or an effect, though no method's row may have it.
+pub fn impl_drops(cx: &mut Cx, ps: Span<hir::TParam>, binders: &[Name]) with Alloc, Panic, Refuse {
+    for i in 0..ps.count() {
+        let of = rows(&cx.hir.tparams, ps)[i].bounds;
+        for k in 0..of.count() {
+            let TBound::Drops(ds) = rows(&cx.hir.bounds, of)[k] else { continue };
+            for j in 0..ds.count() {
+                let p = rows(&cx.hir.paths, ds)[j];
+                let (n, alone) = cx.hir.last(p);
+                if alone && !binders.contains(&n) {
+                    effect_or(cx, p, "effect", " in `drops`");
+                }
+            }
+        }
+    }
 }
 
 // The bound on trait `e`, written `name`, at `ts`, its parameter first: a capability after the

@@ -4,46 +4,58 @@
 // build_pattern.weir.
 use std::buf::{Buf};
 use std::bytes::{find_byte};
-use std::string::{String};
+use std::string::{Display, String};
 use ast::{Abi, Evaluable, Foreign, InlineHint, Policy, Recv as Receiving};
+use diag::{Diagnostic};
 use elab::build_expr::{block, expr};
 use elab::build_fact::{ensures, facts};
 use elab::build_pattern::{literal};
 use elab::build_ty::{At, assoc, bound, destruction, limiting, mutability, opt_ty, path, paths_in};
-use elab::build_ty::{row, targs, tparams, ty, tys, wheres};
+use elab::build_ty::{no_limit, row, targs, tparams, ty, tys, wheres};
+use elab::builtin::{is_core_type, is_type};
 use elab::cx::{Cx};
-use elab::hir::{Attrs, Clause, Const, Effect, Enum, Expr, Extern, File, Fn, FnRow, Glue, Handler};
-use elab::hir::{Impl, Imported, Item, Limit, Op, Param, Recv, Struct, TParam, Trait, Type, TypeId};
+use elab::fault::{Rule};
+use elab::generic;
+use elab::hir::{After, Attrs, Clause, Const, Effect, Enum, Expr, Extent, Extern, File, FileId, Fn};
+use elab::hir::{FnRow, Glue, Handler, Linked, NO_TEXT, NamedRow, RowEnd};
+use elab::hir::{Impl, Import, Imported, Item, Limit, Op, Param, Recv, Struct, TParam, Trait, Type};
+use elab::hir::{Block, Text, TypeId};
 use elab::hir::{Use, Variant, Where};
-use elab::lose::{Lose, OneItem};
-use elab::name::{Name, SELF};
+use elab::lose::{Halted, Lose, OneItem};
+use elab::name::{Name, SELF, UNIT, WILD};
+use elab::show;
+use elab::sig_ty::{Site};
+use place::{Place};
 use refuse::{Refuse};
-use surface::token::{Sym, Tok};
-use surface::tree::{Id, Kind, Tree};
+use surface::parse::{body};
+use surface::token::{Sym, Syntax, Tok};
+use surface::tree::{Id, Kind};
 use surface::word::{Word};
 use table::{Span, put, rows};
 
-// Adds the file whose tree is `tree` and text `src`.
-pub fn file(cx: &mut Cx, tree: &Tree, src: &[u8]) with Alloc, Panic, Refuse, Lose {
-    let a = At { tree, src };
+// Adds the file `a` is of.
+pub fn file(cx: &mut Cx, a: &At) with Alloc, Panic, Refuse, Lose {
+    let tree = a.tree;
     let uses: Buf<Use> = Buf::new();
     let items: Buf<Item> = Buf::new();
     cx.hir.lifted.clear();
     cx.hir.block_const_count = 0;
     for i in tree.nodes(tree.root()) {
         if tree.is(i, Kind::Use) {
-            uses.push(use_line(cx, &a, i));
+            hint(cx, a, i);
+            uses.push(use_line(cx, a, i));
             continue
         };
         cx.hir.chained = 0;
         cx.hir.block_consts.clear();
         let ok = with OneItem {
-            items.push(item(cx, &a, i));
+            with Halted;
+            items.push(item(cx, a, i));
             true
         };
         if !ok {
             items.push(Item::Lost);
-            let t = tree.text(src, i);
+            let t = tree.text(a.src, i);
             lose(&t[..(find_byte(t, b'\n') ?? t.len())])
         }
     };
@@ -55,6 +67,7 @@ pub fn file(cx: &mut Cx, tree: &Tree, src: &[u8]) with Alloc, Panic, Refuse, Los
 
 fn use_line(cx: &mut Cx, a: &At, i: Id) -> Use with Alloc, Panic {
     let segs = a.idents(cx, i);
+    let (place, at) = (a.place(i), a.first_at(i).lo);
     let Some(list) = a.tree.child(i, Kind::UseList) else {
         // `use a::b;`: whether `b` is a module or an item, `load` says.
         let bound = if let Some(x) = a.tree.child(i, Kind::UseAlias) {
@@ -63,22 +76,21 @@ fn use_line(cx: &mut Cx, a: &At, i: Id) -> Use with Alloc, Panic {
             segs[segs.len() - 1]
         };
         let what = Imported::Module(bound);
-        return Use { path: cx.hir.path(&segs), what }
+        return Use { place, path: cx.hir.path(&segs, at), what }
     };
     // `x`, `y as z`: each name but an alias's own starts an entry.
-    let names: Buf<(Name, Name)> = Buf::new();
+    let names: Buf<Import> = Buf::new();
     for c in a.tree.parts(list) {
         if a.tree.is(c, Kind::UseAlias) {
             let bound = a.first(cx, c);
-            let (name, _) = names.pop().expect("an alias follows a name");
-            names.push((name, bound))
+            names.last_mut().expect("an alias follows a name").bound = bound
         } else if let Some(Tok::Ident(_)) = a.tree.tok(c) {
-            let n = a.name(cx, c);
-            names.push((n, n))
+            let name = a.name(cx, c);
+            names.push(Import { at: a.tree.lo(c), name, bound: name })
         }
     };
     let what = Imported::Items(put(&mut cx.hir.imports, &names));
-    Use { path: cx.hir.path(&segs), what }
+    Use { place, path: cx.hir.path(&segs, at), what }
 }
 
 // The number of the row pushed last on a table of `n`.
@@ -87,10 +99,24 @@ fn last(n: usize) -> u32 with Panic {
 }
 
 fn item(cx: &mut Cx, a: &At, i: Id) -> Item with Alloc, Panic, Refuse {
-    if attribute(a, i, Word::Builtin).is_some() { return Item::Builtin(a.first(cx, i)) };
-    match a.tree.kind(i).expect("an item is a node") {
+    let kind = a.tree.kind(i).expect("an item is a node");
+    let test = attribute(a, i, Word::Test);
+    if let (Some(t), false) = (test, kind is Kind::Fn) {
+        refuse(cx, Rule::Test, a.place(t), "`#[test]` applies only to a `fn`")
+    };
+    if let Some(b) = attribute(a, i, Word::Builtin) {
+        hint(cx, a, i);
+        builtin(cx, a, i, b);
+        return Item::Builtin(a.first(cx, i))
+    };
+    // `function` reads the hint of one.
+    if !(kind is Kind::Fn | Kind::Extern) {
+        hint(cx, a, i);
+    };
+    match kind {
         Kind::Fn => {
             let f = function(cx, a, i);
+            if let Some(t) = test { test_shape(cx, a, i, t, f) };
             cx.hir.fns.push(f);
             Item::Fn(FnRow(last(cx.hir.fns.len())))
         },
@@ -132,16 +158,35 @@ fn item(cx: &mut Cx, a: &At, i: Id) -> Item with Alloc, Panic, Refuse {
         Kind::LimitItem => {
             let name = a.first(cx, i);
             let terms = limiting(cx, a, i).expect("a `limit` item has a limit");
-            cx.hir.limits.push(Limit { name, public: a.has(i, Word::Pub), terms });
+            let (at, whole) = (a.first_at(i).lo, item_extent(a, i));
+            cx.hir.limits.push(Limit { at, whole, name, public: a.has(i, Word::Pub), terms });
             Item::Limit(last(cx.hir.limits.len()))
         },
-        Kind::Extern => {
+        Kind::RowItem => {
+            let (name, atoms) = (a.first(cx, i), row(cx, a, i));
+            let (at, whole) = (a.first_at(i).lo, item_extent(a, i));
+            let r = NamedRow { at, whole, name, public: a.has(i, Word::Pub), atoms };
+            cx.hir.named_rows.push(r);
+            Item::Row(last(cx.hir.named_rows.len()))
+        },
+        Kind::Extern | Kind::Static => {
             let x = foreign(cx, a, i);
             cx.hir.externs.push(x);
             Item::Extern(last(cx.hir.externs.len()))
         },
         _ => Panic.panic("a file's nodes are its items"),
     }
+}
+
+// Item `i` from the first of it that is no inline hint on.
+fn item_extent(a: &At, i: Id) -> Extent with Panic {
+    let whole = a.extent(i);
+    for c in a.tree.parts(i) {
+        if a.tree.tok(c).is_some_and(|t| t.is_trivia()) { continue };
+        if a.tree.is(c, Kind::ItemAttr) && a.tree.attr(c) == Some(Word::Inline) { continue };
+        return Extent { lo: a.tree.lo(c), ..whole }
+    };
+    whole
 }
 
 // The attribute `w` before item or member `i`.
@@ -152,13 +197,166 @@ fn attribute(a: &At, i: Id, w: Word) -> Option<Id> with Panic {
     None
 }
 
-fn inline(a: &At, i: Id) -> Option<InlineHint> with Panic {
-    for t in a.tree.tokens(attribute(a, i, Word::Inline)?) {
-        let text = a.tree.text(a.src, t);
-        if text == b"always" { return Some(InlineHint::Always) };
-        if text == b"never" { return Some(InlineHint::Never) }
+// Notes that `rule` is broken at `at`, whatever the names of the file mean.
+fn refuse<T: Display>(cx: &mut Cx, rule: Rule, at: Place, text: &T) with Alloc {
+    cx.hir.refused.push(Diagnostic::error(rule.name(), at, text))
+}
+
+const HINTED: Str = "an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own";
+
+// Why a declaration takes no inline hint.
+enum Unhinted: forget copy {
+    // It is `what`, no call; `instead`: where the hint would go.
+    NoCall { what: Str, instead: Str },
+    // What it is, and why.
+    Because(Str),
+}
+
+// Why `i` takes no inline hint, native code compiling no call of it; `None` where it takes one.
+fn unhinted(a: &At, i: Id) -> Option<Unhinted> with Panic {
+    if attribute(a, i, Word::Builtin).is_some() {
+        return Some(
+            Because(
+                "a `#[builtin]` declaration: the compiler implements it, so native code has no Weir body of it to inline or keep out of line",
+            ),
+        )
     };
-    Some(InlineHint::Inline)
+    let (what, instead) = match a.tree.kind(i)? {
+        Kind::Extern => return Some(
+            Because(
+                "an `extern` function: its body stands for foreign code: where the program links it the body is not compiled at all, and whether a build links it is the build's choice, so a hint there could mean something in one build and nothing in another",
+            ),
+        ),
+        Kind::TraitMethod => return Some(
+            Because(
+                "a trait method with no body: there is nothing to inline; write the hint before each impl's method, or give this one a body to make it a provided method",
+            ),
+        ),
+        Kind::Finally => return Some(
+            Because(
+                "a `finally` block, which is no call: it runs where its handler's `with` ends; an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
+            ),
+        ),
+        Kind::Use => ("a `use`", ""),
+        Kind::Effect => ("an effect", "; write it before the clause of the handler it is for"),
+        Kind::Op => ("an effect's op", "; write it before the clause of the handler it is for"),
+        Kind::LimitItem => ("a limit", ""),
+        Kind::RowItem => ("a named row", ""),
+        Kind::Struct => ("a struct", ""),
+        Kind::Enum => ("an enum", ""),
+        Kind::Handler => ("a handler", "; write it before the clause it is for"),
+        Kind::Trait => ("a trait", "; write it before the provided method it is for"),
+        Kind::Impl => ("an `impl` block", "; write it before the method it is for"),
+        Kind::Const => ("a `const`", ""),
+        Kind::Static => ("a `static`", ""),
+        Kind::AssocType => ("an associated type", ""),
+        Kind::AssocRow => ("an associated row", ""),
+        Kind::Forward => ("`..`", ""),
+        _ => return None,
+    };
+    Some(NoCall { what, instead })
+}
+
+// The hint that attribute `c`, an `inline` or a `cold`, is.
+fn hint_form(a: &At, c: Id) -> Option<InlineHint> with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    for t in a.tree.tokens(c) {
+        if a.tree.tok(t) is Some(Tok::Sym(Sym::Hash | Sym::LBracket | Sym::RBracket)) { continue };
+        text.extend_from_slice(a.tree.text(a.src, t))
+    };
+    for h in [InlineHint::Inline, InlineHint::Always, InlineHint::Never, InlineHint::Cold] {
+        if h.name().as_bytes() == &text[..] { return Some(h) }
+    };
+    None
+}
+
+// The inline hint `i` is written with (docs/surface.md §3); each that it does not take is told, and
+// leaves `i` what it is without it.
+fn hint(cx: &mut Cx, a: &At, i: Id) -> Option<InlineHint> with Alloc, Panic {
+    let taken: Option<InlineHint> = None;
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::ItemAttr) { continue };
+        if !(a.tree.attr(c) is Some(Word::Inline | Word::Cold)) { continue };
+        let written = String::from_utf8_lossy(a.tree.text(a.src, c).trim());
+        let text = match (hint_form(a, c), taken, unhinted(a, i)) {
+            (None, _, _) => String::from_fmt(
+                f"`{written}` is no inline hint: write `#[inline]` (a hint to inline its calls), `#[inline(always)]` (inline every call), `#[inline(never)]` (inline none) or `#[cold]` (seldom called)",
+            ),
+            (Some(_), Some(first), _) => String::from_fmt(
+                f"`{written}` after `#[{first.name()}]`: a function, method or clause takes one inline hint",
+            ),
+            (Some(_), None, Some(NoCall { what, instead })) => {
+                String::from_fmt(f"`{written}` on {what}, which is no call: {HINTED}{instead}")
+            },
+            (Some(_), None, Some(Because(why))) => String::from_fmt(f"`{written}` on {why}"),
+            (Some(h), None, None) => {
+                taken = Some(h);
+                continue
+            },
+        };
+        refuse(cx, Rule::Inline, a.place(c), &text)
+    };
+    taken
+}
+
+// Judges item `i`, which attribute `b` says the compiler implements: it is std's to say, of what
+// there is.
+fn builtin(cx: &mut Cx, a: &At, i: Id, b: Id) with Alloc, Panic {
+    if !cx.scopes.module(FileId(a.file)).in_std() {
+        let text = "`#[builtin]` declares what the compiler implements, which only std's modules do";
+        return refuse(cx, Rule::Builtin, a.place(b), text)
+    };
+    let name = a.first(cx, i);
+    let given = cx.scopes.is_prelude(name);
+    let (known, what) = match a.tree.kind(i) {
+        Some(Kind::Fn) => (cx.names.op(name).is_some(), "built-in function"),
+        Some(Kind::Effect) => (given, "built-in or prelude effect"),
+        Some(Kind::Handler) => (given, "built-in or prelude handler"),
+        _ => {
+            let text = cx.names.text(name);
+            (given || is_type(text) || is_core_type(text), "built-in or prelude type")
+        },
+    };
+    if known { return };
+    let text = String::from_fmt(f"`{show::name(cx, name)}` is no {what}");
+    refuse(cx, Rule::Builtin, a.first_at(i), &text)
+}
+
+// Tells what function `f` at `i` has that no test may, `t` its attribute.
+fn test_shape(cx: &mut Cx, a: &At, i: Id, t: Id, f: Fn) with Alloc, Panic {
+    let name = show::name(cx, f.name);
+    if f.public { refuse(cx, Rule::Test, a.place(t), f"test `{name}` may not be `pub`") };
+    if let Some(ps) = a.tree.child(i, Kind::TParams) {
+        for p in a.tree.nodes(ps) {
+            refuse(cx, Rule::Test, a.place(p), f"test `{name}` takes no type parameters");
+            break
+        }
+    };
+    if let Some(p) = a.tree.child(i, Kind::Param) {
+        refuse(cx, Rule::Test, a.first_at(p), f"test `{name}` takes no parameters")
+    };
+    if let Some(r) = a.tree.child(i, Kind::Requires) {
+        let at = a.place(a.tree.child(r, Kind::FactAtom) ?? r);
+        refuse(cx, Rule::Test, at, f"test `{name}` may not have `requires`")
+    };
+    if let (Some(r), false) = (f.ret, answers_unit(cx, f)) {
+        refuse(cx, Rule::Test, cx.hir.ty_place(r), f"test `{name}` must return `Unit`")
+    }
+}
+
+// Whether test `f` has the shape of one (`test_shape`).
+pub fn is_test(cx: &Cx, f: Fn) -> Bool with Panic {
+    let bare = f.tparams.len == 0 && f.params.len == 0 && f.requires.len == 0;
+    !f.public && bare && answers_unit(cx, f)
+}
+
+fn answers_unit(cx: &Cx, f: Fn) -> Bool with Panic {
+    let Some(t) = f.ret else { return true };
+    match cx.hir.ty_of(t) {
+        Type::Unit => true,
+        Type::Path(p, args, None) => args.len == 0 && cx.hir.last(p) == (UNIT, true),
+        _ => false,
+    }
 }
 
 // A function, a method or a trait's method.
@@ -166,7 +364,9 @@ fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
     let t = a.tree;
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
-    let recv = t.child(i, Kind::Recv).map(|r| receiver(a, r));
+    let recv = t.child(i, Kind::Recv);
+    let recv_at = recv.map_or(NO_TEXT, |r| a.extent(r));
+    let recv = recv.map(|r| receiver(a, r));
     let params = params(cx, a, i, Kind::Param);
     let ret = opt_ty(cx, a, i);
     let limit = limiting(cx, a, i);
@@ -177,26 +377,84 @@ fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
     let ensures = ensures(cx, a, i, &values);
     let wheres = wheres(cx, a, i);
     let (tparams, wheres) = in_place(cx, tparams, wheres);
-    let body = if let Some(b) = t.child(i, Kind::Block) { Some(block(cx, a, b)) } else { None };
+    let body = blocked(cx, a, i);
     let test = attribute(a, i, Word::Test).is_some();
+    let bare = !(t.child(i, Kind::Requires).is_some()
+        || t.child(i, Kind::Ensures).is_some()
+        || t.child(i, Kind::Where).is_some());
+    let row_end = row_end(a, i).or(
+        if bare {
+            t.child(i, Kind::Block).map(|b| RowEnd { at: t.lo(b), after: After::Space })
+        } else {
+            ret.map(|r| RowEnd { at: cx.hir.ty_place(r).hi, after: After::Head })
+        },
+    );
+    let whole = match t.child(i, Kind::Block).or(t.child(i, Kind::Unread)) {
+        Some(b) if t.is(i, Kind::ImplMethod) => a.extent(b),
+        _ => item_extent(a, i),
+    };
     Fn {
+        at: a.first_at(i).lo,
+        whole,
         name,
         public: a.has(i, Word::Pub),
         test,
         evaluable: if a.has(i, Word::Const) { Evaluable::Declared } else { Evaluable::Implied },
-        inline: inline(a, i),
+        promised: a.has(i, Word::Unsafe),
+        export: if a.has(i, Word::Export) { linked(cx, a, i).or(Some(name)) } else { None },
+        inline: hint(cx, a, i),
         tparams,
         recv,
+        recv_at,
         params,
         ret,
         limit,
+        limit_at: t.child(i, Kind::BoundExpr).map(|l| a.extent(l)),
         row,
+        row_end,
         terminates: a.has(i, Word::Terminates),
         requires,
         ensures,
         wheres,
         body,
     }
+}
+
+// The body of the function or clause `i`.
+fn blocked(cx: &mut Cx, a: &At, i: Id) -> Option<Text> with Alloc, Panic, Refuse {
+    if let Some(b) = a.tree.child(i, Kind::Block) { return Some(Text::Read(block(cx, a, b))) };
+    Some(Text::Unread(a.place(a.tree.child(i, Kind::Unread)?)))
+}
+
+// The rows of `t`, read now where they were not. It is std's, which has no mistake.
+pub fn text(cx: &mut Cx, t: Text) -> Block with Alloc, Panic, Refuse {
+    let at = match t {
+        Text::Read(b) => return b,
+        Text::Unread(at) => at,
+    };
+    let src: Buf<u8> = Buf::from_slice(cx.hir.sources.slice(at));
+    let tree = with Sound { body(&src, at.lo) };
+    let a = At { tree: &tree, src: &src, file: at.file };
+    cx.hir.chained = 0;
+    cx.hir.block_consts.clear();
+    let lifted = cx.hir.lifted.len();
+    let b = block(cx, &a, a.part(tree.root(), Kind::Block));
+    // `outline` reads what makes one: it is an item, and those are declared by now.
+    if cx.hir.lifted.len() != lifted { Panic.panic("a body read late has no `const` of its own") };
+    b
+}
+
+handler Sound for Syntax with Panic {
+    fallible fn error(_lo, _hi, _msg, _mend) {
+        Panic.panic("a body of std parses")
+    }
+}
+
+// Where an atom is added to the row that declaration `i` writes.
+fn row_end(a: &At, i: Id) -> Option<RowEnd> with Panic {
+    let last: Option<Id> = None;
+    for c in a.tree.nodes(a.tree.child(i, Kind::Row)?) { last = Some(c) };
+    Some(RowEnd { at: a.tree.hi(last?), after: After::Atom })
 }
 
 fn receiver(a: &At, i: Id) -> Recv with Panic {
@@ -248,11 +506,13 @@ fn param(cx: &mut Cx, a: &At, i: Id) -> Param with Alloc, Panic, Refuse {
     let out = a.has(i, Word::Out);
     // `&out T` is a `&mut T`.
     if let (Some(t), true) = (of, out) {
-        of = Some(cx.hir.ty(Type::Borrow(ast::Mutability::Mut, t, None)))
+        of = Some(cx.hir.ty(Type::Borrow(ast::Mutability::Mut, t, None), cx.hir.ty_place(t)))
     };
     // `held(g)`: the parameter's second name.
     let names = a.idents(cx, i);
     Param {
+        at: a.first_at(i).lo,
+        whole: a.extent(i),
         name: names[0],
         ty: of,
         out,
@@ -268,7 +528,10 @@ fn param(cx: &mut Cx, a: &At, i: Id) -> Param with Alloc, Panic, Refuse {
 fn attrs(a: &At, i: Id) -> Attrs with Panic {
     let out = Attrs { destr: None, fix: false, affine: false, copy: false, align: None };
     for c in a.tree.nodes(i) {
-        if a.tree.is(c, Kind::AlignAttr) { out.align = a.int(c) };
+        if a.tree.is(c, Kind::AlignAttr) {
+            out.align = a.int(c);
+            out.align_at = a.extent(c)
+        };
         if !a.tree.is(c, Kind::Attr) { continue };
         match a.tree.tok(a.opening(c)).expect("an attribute is a word").word() {
             Word::Fix => out.fix = true,
@@ -287,9 +550,10 @@ fn strukt(cx: &mut Cx, a: &At, i: Id) -> Struct with Alloc, Panic, Refuse {
     let fields = if t.child(i, Kind::TupleField).is_some() {
         positional(cx, a, i)
     } else {
-        fields(cx, a, i, name)
+        fields(cx, a, i, name, (name, tparams))
     };
     let drop = if let Some(d) = t.child(i, Kind::DropGlue) {
+        no_limit(cx, a, d, Site::Drop);
         let row = row(cx, a, d);
         Some(Glue { row, body: block(cx, a, a.part(d, Kind::Block)) })
     } else {
@@ -309,6 +573,8 @@ fn strukt(cx: &mut Cx, a: &At, i: Id) -> Struct with Alloc, Panic, Refuse {
         None
     };
     Struct {
+        at: a.first_at(i).lo,
+        whole: item_extent(a, i),
         name,
         public: a.has(i, Word::Pub),
         tparams,
@@ -329,6 +595,8 @@ fn positional(cx: &mut Cx, a: &At, i: Id) -> Span<Param> with Alloc, Panic, Refu
         let of = opt_ty(cx, a, c);
         let name = cx.names.position(out.len());
         out.push(Param {
+            at: a.tree.lo(c),
+            whole: a.extent(c),
             name,
             ty: of,
             out: false,
@@ -344,24 +612,61 @@ fn positional(cx: &mut Cx, a: &At, i: Id) -> Span<Param> with Alloc, Panic, Refu
 }
 
 // The braced fields of `i`, a struct `S` or a variant `E__0V` by `name`. A default is a `const` of
-// the field's type, named after both, so that it does not number the file's others.
-fn fields(cx: &mut Cx, a: &At, i: Id, name: Name) -> Span<Param> with Alloc, Panic, Refuse {
+// the field's type, named after both, so that it does not number the file's others. `of`: the type
+// and its parameters, none of which the type of a field with a default may name.
+fn fields(cx: &mut Cx, a: &At, i: Id, name: Name, of: (Name, Span<TParam>)) -> Span<Param> with
+    Alloc,
+    Panic,
+    Refuse,
+{
     let out: Buf<Param> = Buf::new();
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::Param) { continue };
         let f = param(cx, a, c);
         for d in a.tree.nodes(c) {
             if a.tree.is(d, Kind::Ty) { continue };
+            if let Some(t) = a.tree.child(c, Kind::Ty) {
+                if let Some(p) = names_tparam(cx, a, t, of.1) {
+                    let (f, s, p) = (show::name(cx, f.name), show::name(cx, of.0), show::name(
+                        cx,
+                        p,
+                    ));
+                    let text = f"field `{f}`'s type names `{s}`'s type parameter `{p}`, so it takes no default: a default is a `const`, one value for every `{s}`";
+                    refuse(cx, Rule::Type, a.place(t), text);
+                    continue
+                }
+            };
             let e = expr(cx, a, d);
             // The digit keeps `A_`'s `b` apart from `A`'s `_b`.
             let t = String::from_fmt(f"default__{cx.names.text(name)}__0{cx.names.text(f.name)}");
             let n = cx.names.of(t.as_bytes());
             let n = cx.hir.lift(n, f.ty, e);
-            f.default = Some(cx.hir.expr(Expr::Name(n), a.tree.lo(d)))
+            // It is written from its type on.
+            if let Some(t) = f.ty {
+                let last = cx.hir.consts.len() - 1;
+                cx.hir.consts[last].whole.lo = cx.hir.ty_place(t).lo
+            };
+            f.default = Some(cx.hir.expr(Expr::Name(n), a.place(d)))
         };
         out.push(f)
     };
     put(&mut cx.hir.params, &out)
+}
+
+// The first of `ps` that the type at `i` names, a segment of no longer path.
+fn names_tparam(cx: &mut Cx, a: &At, i: Id, ps: Span<TParam>) -> Option<Name> with Alloc, Panic {
+    if ps.len == 0 { return None };
+    let qualified = false;
+    for t in a.tree.leaves(i) {
+        let tok = a.tree.tok(t)?;
+        if tok.is_trivia() { continue };
+        if let (Tok::Ident(_), false) = (tok, qualified) {
+            let n = a.name(cx, t);
+            if rows(&cx.hir.tparams, ps).iter().any(|p| p.name == n) { return Some(n) }
+        };
+        qualified = tok is Tok::Sym(Sym::ColonColon)
+    };
+    None
 }
 
 fn enumeration(cx: &mut Cx, a: &At, i: Id) -> Enum with Alloc, Panic, Refuse {
@@ -374,38 +679,44 @@ fn enumeration(cx: &mut Cx, a: &At, i: Id) -> Enum with Alloc, Panic, Refuse {
         let named = if a.tree.child(c, Kind::Param).is_some() {
             let owner = String::from_fmt(f"{cx.names.text(name)}__0{cx.names.text(v)}");
             let owner = cx.names.of(owner.as_bytes());
-            fields(cx, a, c, owner)
+            fields(cx, a, c, owner, (name, tparams))
         } else {
             Span::none()
         };
         let positional = tys(cx, a, c);
-        out.push(Variant { name: v, positional, named, converts: a.has(c, Word::From) })
+        let converts = a.has(c, Word::From);
+        let (at, whole) = (a.first_at(c).lo, a.extent(c));
+        out.push(Variant { at, whole, name: v, positional, named, converts })
     };
     let variants = put(&mut cx.hir.variants, &out);
-    Enum { name, public: a.has(i, Word::Pub), tparams, attrs: attrs(a, i), variants }
+    let (at, whole) = (a.first_at(i).lo, item_extent(a, i));
+    Enum { at, whole, name, public: a.has(i, Word::Pub), tparams, attrs: attrs(a, i), variants }
 }
 
 fn effect(cx: &mut Cx, a: &At, i: Id) -> Effect with Alloc, Panic, Refuse {
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
     let default = if let Some(d) = a.tree.child(i, Kind::EffectDefault) {
-        Some(bound(cx, a, d))
+        Some((a.place(d), bound(cx, a, d)))
     } else {
         None
     };
     let out: Buf<Op> = Buf::new();
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::Op) { continue };
+        hint(cx, a, c);
         let name = a.first(cx, c);
         let params = params(cx, a, c, Kind::OpParam);
         let ret = opt_ty(cx, a, c);
         let values = named(cx, params);
         let ensures = ensures(cx, a, c, &values);
-        out.push(Op { kind: a.control(c), name, params, ret, ensures })
+        let (at, whole) = (a.first_at(c).lo, a.extent(c));
+        out.push(Op { at, whole, kind: a.control(c), name, params, ret, ensures })
     };
     let ops = put(&mut cx.hir.ops, &out);
     let parents = paths_in(cx, a, i);
-    Effect { name, public: a.has(i, Word::Pub), tparams, parents, default, ops }
+    let (at, whole) = (a.first_at(i).lo, item_extent(a, i));
+    Effect { at, whole, name, public: a.has(i, Word::Pub), tparams, parents, default, ops }
 }
 
 // A trait: its required methods are the ones without a body.
@@ -418,18 +729,27 @@ fn trait_(cx: &mut Cx, a: &At, i: Id) -> Trait with Alloc, Panic, Refuse {
     let consts: Buf<Const> = Buf::new();
     let row = None;
     for c in t.nodes(i) {
+        if t.kind(c) is Some(Kind::AssocType | Kind::AssocRow | Kind::Const) {
+            hint(cx, a, c);
+        };
         match t.kind(c) {
             Some(Kind::AssocType) => types.push(a.first(cx, c)),
             Some(Kind::AssocRow) => row = Some(a.first(cx, c)),
             Some(Kind::Const) => consts.push(constant(cx, a, c)),
-            Some(Kind::TraitMethod | Kind::ImplMethod) => methods.push(function(cx, a, c)),
+            Some(Kind::TraitMethod | Kind::ImplMethod) => {
+                let m = function(cx, a, c);
+                // A provided one is a function.
+                if m.body.is_none() { no_limit(cx, a, c, Site::Method) };
+                methods.push(m)
+            },
             _ => (),
         }
     };
     let types = put(&mut cx.hir.names, &types);
     let methods = put(&mut cx.hir.fns, &methods);
     let consts = put(&mut cx.hir.consts, &consts);
-    Trait { name, public: a.has(i, Word::Pub), tparams, types, row, consts, methods }
+    let (at, whole) = (a.first_at(i).lo, item_extent(a, i));
+    Trait { at, whole, name, public: a.has(i, Word::Pub), tparams, types, row, consts, methods }
 }
 
 // A `const`: an item, an associated one, a block's, or a trait's, which may have no value.
@@ -443,7 +763,8 @@ pub fn constant(cx: &mut Cx, a: &At, i: Id) -> Const with Alloc, Panic, Refuse {
             _ => init = Some(expr(cx, a, c)),
         }
     };
-    Const { name, public: a.has(i, Word::Pub), ty: of, init }
+    let (at, whole) = (a.first_at(i).lo, item_extent(a, i));
+    Const { at, whole, name, public: a.has(i, Word::Pub), ty: of, init }
 }
 
 fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Alloc, Panic, Refuse {
@@ -469,10 +790,25 @@ fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Alloc, Panic, Refuse 
     let methods: Buf<Fn> = Buf::new();
     let types: Buf<(Name, TypeId)> = Buf::new();
     let consts: Buf<Const> = Buf::new();
+    let outside = !cx.scopes.module(FileId(a.file)).in_std();
     for c in t.nodes(i) {
+        if t.kind(c) is Some(Kind::AssocType | Kind::Const) {
+            hint(cx, a, c);
+        };
         match t.kind(c) {
-            Some(Kind::ImplMethod) if attribute(a, c, Word::Builtin).is_none() => {
-                methods.push(function(cx, a, c))
+            Some(Kind::ImplMethod) if attribute(a, c, Word::Builtin).is_some() => {
+                hint(cx, a, c);
+                // The first says it for the `impl`.
+                if let (true, Some(b)) = (outside, attribute(a, c, Word::Builtin)) {
+                    builtin(cx, a, c, b);
+                    outside = false
+                }
+            },
+            Some(Kind::ImplMethod) => {
+                let m = function(cx, a, c);
+                // One of a trait without type parameters is a clause.
+                if of.is_some() && m.tparams.len == 0 { no_limit(cx, a, c, Site::Handler) };
+                methods.push(m)
             },
             Some(Kind::Const) => consts.push(constant(cx, a, c)),
             Some(Kind::AssocType) => types.push(assoc(cx, a, c)),
@@ -482,7 +818,8 @@ fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Alloc, Panic, Refuse 
     let methods = put(&mut cx.hir.fns, &methods);
     let types = put(&mut cx.hir.assocs, &types);
     let consts = put(&mut cx.hir.consts, &consts);
-    Impl { name, tparams, of, ty: target, alias, methods, types, consts }
+    let (at, end) = (t.lo(i), t.hi(i));
+    Impl { at, end, name, tparams, of, ty: target, alias, methods, types, consts }
 }
 
 fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Alloc, Panic, Refuse {
@@ -498,10 +835,24 @@ fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Alloc, Panic, Refuse {
         None
     };
     let answer = opt_ty(cx, a, i);
+    no_limit(cx, a, i, Site::Handler);
     let row = row(cx, a, i);
+    // A row not written follows the last of what stands before it.
+    let head = if let Some(r) = answer {
+        Some(cx.hir.ty_place(r).hi)
+    } else if let Some(s) = t.child(i, Kind::HandlerServes) {
+        Some(t.hi(s))
+    } else if args.len == 0 {
+        Some(t.hi(a.part(i, Kind::QualName)))
+    } else {
+        None
+    };
+    let end = row_end(a, i).or(head.map(|at| RowEnd { at, after: After::Head }));
     let clauses: Buf<Clause> = Buf::new();
     let finally = None;
     let to = Handler {
+        at: a.first_at(i).lo,
+        whole: item_extent(a, i),
         name,
         public: a.has(i, Word::Pub),
         tparams,
@@ -517,6 +868,7 @@ fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Alloc, Panic, Refuse {
         serves,
         answer,
         row,
+        row_end: end,
         clauses: Span::none(),
         finally: None,
         forward: None,
@@ -534,26 +886,38 @@ fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Alloc, Panic, Refuse {
             },
             Some(Kind::Clause) => clauses.push(clause(cx, a, c)),
             Some(Kind::Finally) => {
+                hint(cx, a, c);
                 let cap = a.idents(cx, c).pop();
                 finally = Some((cap, block(cx, a, a.part(c, Kind::Block))))
             },
-            Some(Kind::Forward) => { to.forward = Some(path(cx, a, a.part(c, Kind::QualName))) },
+            Some(Kind::Forward) => {
+                hint(cx, a, c);
+                to.forward = Some(path(cx, a, a.part(c, Kind::QualName)))
+            },
             _ => (),
         }
     };
     to.clauses = put(&mut cx.hir.clauses, &clauses);
     to.finally = finally;
+    // Without its clause `_` one at fault is no handler of every effect (elab::template), and one of
+    // a single effect is judged by its others.
+    if !generic::judge(cx, a, i, &to) {
+        clauses.retain(|c| c.op != WILD);
+        to.clauses = put(&mut cx.hir.clauses, &clauses)
+    };
     to
 }
 
 fn clause(cx: &mut Cx, a: &At, i: Id) -> Clause with Alloc, Panic, Refuse {
     let names = a.idents(cx, i);
     let params = params(cx, a, i, Kind::Param);
-    let body = block(cx, a, a.part(i, Kind::Block));
+    let body = blocked(cx, a, i).expect("a clause has a body");
     let tparams = tparams(cx, a, i);
     Clause {
+        at: a.first_at(i).lo,
+        whole: a.extent(i),
         kind: a.control(i),
-        inline: inline(a, i),
+        inline: hint(cx, a, i),
         op: names[0],
         tparams,
         params,
@@ -573,13 +937,27 @@ fn foreign(cx: &mut Cx, a: &At, i: Id) -> Extern with Alloc, Panic, Refuse {
     } else {
         None
     };
-    let link = None;
-    if let Some(l) = t.child(i, Kind::ExternLink) {
-        for c in t.tokens(l) {
-            if let Some(Tok::Str) = t.tok(c) {
-                if let Expr::Str(s) = literal(cx, a, c) { link = Some(s) }
-            }
-        }
+    let sym = linked(cx, a, i);
+    let link = if t.is(i, Kind::Static) {
+        let thread = attribute(a, i, Word::ThreadLocal).is_some();
+        Some(Linked::Static { thread, sym, external: a.has(i, Word::Extern) })
+    } else if let Some(s) = sym {
+        Some(Linked::Symbol(s))
+    } else if let Some(l) = t.child(i, Kind::ExternLink) {
+        Some(Linked::Through(a.first(cx, l)))
+    } else {
+        None
     };
     Extern { abi, sig, row, link }
+}
+
+// The symbol `i` is linked by, `link "sym"`.
+fn linked(cx: &mut Cx, a: &At, i: Id) -> Option<Name> with Alloc, Panic {
+    let l = a.tree.child(i, Kind::ExternLink)?;
+    for c in a.tree.tokens(l) {
+        if let Some(Tok::Str) = a.tree.tok(c) {
+            if let Expr::Str(s) = literal(cx, a, c) { return Some(s) }
+        }
+    };
+    None
 }

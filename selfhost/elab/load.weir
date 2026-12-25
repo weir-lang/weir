@@ -5,30 +5,66 @@
 // Where files come from is the entry's to say (`Source`): this module names paths alone.
 use std::buf::{Buf};
 use std::map::{HashMap};
+use std::string::{String};
 use std::utf8::{valid_up_to};
+use diag::{Diagnostic, Edit, Fix, FixClass};
 use elab::build::{file};
 use elab::build_ty::{At};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
+use elab::hir;
 use elab::hir::{FileId, Imported, Path};
 use elab::lazy::{Demand, NAMED};
 use elab::lose::{Lose};
 use elab::name::{Name, NONE, STD};
+use elab::naming::{collides, importable, own_place};
 use elab::scope::{Module, joined};
+use elab::uses::{import};
+use many::{Many, each_or};
+use place::{Place};
 use refuse::{Refuse, refuse_name};
-use surface::parse::{parse};
-use surface::token::{Syntax};
-use table::{rows};
+use surface::parse::{outline, parse};
+use surface::token::{Syntax, Tok};
+use surface::tree::{Tree};
+use table::{Span, rows};
+use word::{is_segment};
 
 pub effect Source {
     // Appends the text of the file at `path` to `to`; `false` where there is none.
     fallible fn read(path: &[u8], to: &mut Buf<u8>) -> Bool;
 }
 
-// A text the surface reader refuses is no program `weir check` accepts.
-handler Unread for Syntax with Refuse {
-    fallible fn error(_lo, _hi, msg) {
-        outside(msg, b"");
-        stop()
+// Where the file of the module at `path` is that the directory `home` beside it has, which stands for
+// the module's own for one machine (`machine::target`).
+pub fn in_home(path: &[u8], home: Str) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let name = path;
+    if let Some((dir, last)) = path.rsplit_once(b'/') {
+        out.extend_from_slice(dir);
+        out.push(b'/');
+        name = last
+    };
+    out.extend_from_str(home);
+    out.push(b'/');
+    out.extend_from_slice(name);
+    out
+}
+
+// Keeps what the surface reader finds wrong in file `file`.
+handler Unread(faults: &mut Buf<Diagnostic>, file: u32) for Syntax with Alloc {
+    fallible fn error(lo, hi, msg, mend) {
+        let file = self.file;
+        let at = Place { file, lo, hi };
+        let d = Diagnostic::error(Rule::Parse.name(), at, &String::from_utf8_lossy(msg));
+        if let Some(m) = mend {
+            let edits: Buf<Edit> = Buf::new();
+            for &(lo, hi, text) in m.edits {
+                edits.push(Edit { at: Place { file, lo, hi }, text: String::from_utf8_lossy(text) })
+            };
+            let class = if m.applicable { FixClass::Applicable } else { FixClass::Suggestion };
+            d.fixes.push(Fix { class, title: String::from_utf8_lossy(m.title), edits })
+        };
+        self.faults.push(d)
     }
 }
 
@@ -48,6 +84,14 @@ struct Wanted {
     stem: Name,
     package: usize,
     src: Buf<u8>,
+    // Its tree, where it was read ahead (`parses`).
+    parsed: Option<Parsed>,
+}
+
+struct Parsed {
+    tree: Tree,
+    // What the surface reader finds wrong in it.
+    faults: Buf<Diagnostic>,
 }
 
 struct Loading {
@@ -59,6 +103,10 @@ struct Loading {
     named: HashMap<Name, u32>,
     // The modules asked for without a `use`, by their paths.
     implied: Buf<Name>,
+    // The directories that have no manifest.
+    bare: Buf<Name>,
+    // Why the module last asked for is not there, but that it has no file.
+    why: Option<String>,
     demand: Demand,
 }
 
@@ -69,13 +117,96 @@ const OWN: usize = 1;
 // The modules every program outside std loads (docs/surface.md §11), by their path in std.
 const ALWAYS: [Str; 3] = ["slice", "cmp", "tuple"];
 
+// Std's modules, in the order in which the first that has a name is the one a message names.
+pub const MODULES: [Str; 69] = [
+    "alloc",
+    "args",
+    "base64",
+    "btree",
+    "buf",
+    "bytes",
+    "calendar",
+    "cell",
+    "char",
+    "clone",
+    "cmp",
+    "codec",
+    "debug",
+    "default",
+    "deque",
+    "device",
+    "durable",
+    "effect",
+    "env",
+    "error",
+    "fs",
+    "fun",
+    "glob",
+    "hash",
+    "heap",
+    "hex",
+    "id",
+    "io",
+    "iter",
+    "json",
+    "lend",
+    "lockfree",
+    "log",
+    "map",
+    "math",
+    "memfs",
+    "net",
+    "num",
+    "option",
+    "panic",
+    "path",
+    "percent",
+    "prelude",
+    "process",
+    "rand",
+    "raw",
+    "regex",
+    "result",
+    "retire",
+    "scan",
+    "sched",
+    "set",
+    "sim",
+    "simd",
+    "slice",
+    "str",
+    "string",
+    "sync",
+    "task",
+    "test",
+    "text",
+    "time",
+    "toml",
+    "tuple",
+    "ucd",
+    "unicode",
+    "utf8",
+    "width",
+    "wire",
+];
+
 // Reads the program whose entry is the file at `path`.
-pub fn load(cx: &mut Cx, path: &[u8]) with Alloc, Panic, Refuse, Lose, Source {
+pub fn load(cx: &mut Cx, path: &[u8]) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
     let l = Loading {
         packages: Buf::new(),
         wanted: Buf::new(),
         named: HashMap::new(),
         implied: Buf::new(),
+        bare: Buf::new(),
+        why: None,
         demand: Demand::new(),
     };
     l.packages.push(Package { dir: cx.names.of(b"std/"), name: STD, deps: Buf::new() });
@@ -96,12 +227,20 @@ pub fn load(cx: &mut Cx, path: &[u8]) with Alloc, Panic, Refuse, Lose, Source {
         refuse_name("a program outside the directory this runs in,", path, b"")
     };
     let stem: Buf<u8> = Buf::from_slice(stem);
+    if l.packages[OWN].name != NONE && !is_module_path(&stem) {
+        let text = no_module_path(cx, &l, OWN, &stem);
+        cx.fault(Rule::Module, Place { file: 0, lo: 0, hi: 0 }, &text)
+    };
     if !want(cx, &mut l, OWN, &stem) { refuse_name("a program with no file,", path, b"") };
     let next = 0usize;
     // How many modules the program names, once they are read.
     let named: Option<usize> = None;
     loop {
         while next < l.wanted.len() {
+            // Those that the modules read so far use, once it is their turn.
+            if l.wanted[next].parsed.is_none() && next + 1 < l.wanted.len() && 1 < width() {
+                parses(&mut l, next, in_std)
+            };
             read_file(cx, &mut l, next, in_std);
             next += 1
         };
@@ -121,6 +260,41 @@ pub fn load(cx: &mut Cx, path: &[u8]) with Alloc, Panic, Refuse, Lose, Source {
     l.demand.leave_out(cx)
 }
 
+// The tree of `src`, file `file`: of a file of `std`, but for the bodies, each read when it is lowered
+// (elab::build::text).
+fn parsed(src: &[u8], file: u32, std: Bool) -> Parsed with Alloc, Panic {
+    let faults: Buf<Diagnostic> = Buf::new();
+    let tree = with Unread(&mut faults, file) { if std { outline(src) } else { parse(src) } };
+    Parsed { tree, faults }
+}
+
+// Parses the modules wanted from the `next`th on, several at once: a file is parsed for itself alone.
+fn parses(l: &mut Loading, next: usize, in_std: Bool) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+{
+    let made = {
+        let l = &*l;
+        each_or(l.wanted.len() - next, |i| {
+            let w = &l.wanted[next + i];
+            if w.parsed.is_some() || valid_up_to(&w.src) != w.src.len() { return None };
+            Some(
+                parsed(
+                    &w.src,
+                    (next + i).wrap::<u32>(),
+                    l.packages[w.package].name == STD && !in_std,
+                ),
+            )
+        })
+    };
+    for p in made.into_iter(), k in next.. {
+        if p.is_none() { continue };
+        if let Some(w) = l.wanted.as_mut_slice().get_mut(k) { w.parsed = p }
+    }
+}
+
 // Reads the `k`th module wanted, asking for those it uses.
 fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with
     Alloc,
@@ -137,18 +311,35 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with
     if valid_up_to(&src) != src.len() {
         refuse_name("bytes that are no UTF-8 in module", cx.names.text(stem), b"")
     };
-    let tree = with Unread { parse(&src) };
     // Beside an entry of std, its modules are the program's own files: whole, and as loaded.
     let std = of == STD && !in_std;
     let f = cx.scopes.add_module(Module { path, package: of, std, implied: false });
     for d in &l.packages[package].deps { cx.scopes.add_root(f, d.0, l.packages[d.1].name) };
     cx.here.unit = path;
-    file(cx, &tree, &src);
+    cx.here.file = f;
+    let found = cx.faults.len();
+    let Parsed { tree, faults } = l.wanted[k].parsed.take() ?? parsed(&src, f.0, std);
+    cx.faults.append(&mut faults);
+    if cx.faults.len() != found {
+        // Nothing of it is read: what follows a mistake may be text that is no code.
+        cx.hir.files.push(hir::File { uses: Span::none(), items: Span::none() });
+        keep(cx, l, package, stem, src);
+        return
+    };
+    let a = At { tree: &tree, src: &src, file: f.0 };
+    if !std && of != STD && !names_free(cx, &a) {
+        cx.hir.files.push(hir::File { uses: Span::none(), items: Span::none() });
+        keep(cx, l, package, stem, src);
+        return
+    };
+    file(cx, &a);
     let uses = cx.hir.files[k].uses;
+    // Each path as it is written.
+    let written: Buf<Path> = Buf::new();
     for i in usize::from(uses.at)..usize::from(uses.at + uses.len) {
+        written.push(cx.hir.uses[i].path);
         cx.hir.uses[i].path = rooted(cx, l, package, cx.hir.uses[i].path)
     };
-    let a = At { tree: &tree, src: &src };
     let (first, paths) = (l.demand.waiting.len(), l.demand.paths.len());
     if of != STD {
         l.demand.read(cx, &a)
@@ -165,21 +356,147 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with
         if waits || want_path(cx, l, package, &segs) { continue };
         // Of `use a::b;`, the module `a`, whose item `b` is.
         let above = &segs[..segs.len() - 1];
-        if u.what is Imported::Module(_) && want_path(cx, l, package, above) { continue };
-        let whole = joined(&mut cx.names, &segs);
-        refuse_name("a module with no file,", cx.names.text(whole), cx.names.text(path))
+        let one = u.what is Imported::Module(_);
+        if one && want_path(cx, l, package, above) { continue };
+        // Of `use a::b;`, `b` is an item where no file is `a::b`.
+        let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, written[i].segs));
+        if one && 1 < segs.len() {
+            segs.pop();
+        };
+        let text = missing(cx, l, package, &segs);
+        cx.fault(Rule::Module, u.place, &text)
     };
     // A path from std or a dependency needs no `use`: it loads the module its longest leading
     // segments name.
     for i in paths..l.demand.paths.len() {
         let segs: Buf<Name> = Buf::from_slice(l.demand.segs(l.demand.paths[i]));
         if segs[0] != STD && !l.packages[package].deps.iter().any(|d| d.0 == segs[0]) { continue };
-        let p = cx.hir.path(&segs);
+        let p = cx.hir.path(&segs, 0);
         let p = rooted(cx, l, package, p);
         let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
         let n = segs.len() - 1;
         while 1 < n && !want_path(cx, l, package, &segs[..n]) { n -= 1 }
-    }
+    };
+    keep(cx, l, package, stem, src)
+}
+
+// Tells of each identifier of a file that a name elaboration makes could be; `true` where there is
+// none.
+fn names_free(cx: &mut Cx, a: &At) -> Bool with Alloc, Panic {
+    let free = true;
+    for t in a.tree.leaves(a.tree.root()) {
+        if !(a.tree.tok(t) is Some(Tok::Ident(_) | Tok::Label)) { continue };
+        let text = a.tree.text(a.src, t);
+        if text.find(b"__").is_none() { continue };
+        let name = String::from_utf8_lossy(text);
+        cx.fault(
+            Rule::Name,
+            a.place(t),
+            f"identifier `{name}` may not contain `__` (reserved for generated names)",
+        );
+        free = false
+    };
+    free
+}
+
+// Why `use` path `segs` of a file of package `from`, as written, loads nothing.
+fn missing(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> String with
+    Alloc,
+    Panic,
+    Source,
+{
+    if let Some(why) = l.why.take() { return why };
+    let key = String::new();
+    let stem = String::new();
+    for &s in segs, k in 0.. {
+        if k != 0 {
+            key.push_str("::");
+            stem.push('/')
+        };
+        key.push_utf8_lossy(cx.names.text(s));
+        stem.push_utf8_lossy(cx.names.text(s))
+    };
+    let first = String::from_utf8_lossy(cx.names.text(segs[0]));
+    let of = String::from_utf8_lossy(cx.names.text(l.packages[from].name));
+    let dir = String::from_utf8_lossy(cx.names.text(l.packages[from].dir));
+    let dep = l.packages[from].deps.iter().find(|d| d.0 == segs[0]).map(|d| d.1);
+    if let Some(d) = dep {
+        if segs.len() == 1 {
+            return String::from_fmt(
+                f"`{first}` is a dependency, a package: `use` one of its modules, `{first}::<module>`",
+            )
+        };
+        let rest = String::from_utf8_lossy(&stem.as_bytes()[first.byte_len() + 1..]);
+        let dir = String::from_utf8_lossy(cx.names.text(l.packages[d].dir));
+        return String::from_fmt(f"cannot load module `{key}` ({dir}{rest}.weir)")
+    };
+    if segs[0] == STD {
+        let rest = String::from_utf8_lossy(
+            &stem.as_bytes()[(first.byte_len() + 1).min(stem.byte_len())..],
+        );
+        return String::from_fmt(f"cannot load module `{key}` (<std>/{rest}.weir)")
+    };
+    if !of.is_empty() {
+        if let Some((name, at)) = sibling(cx, l, from, segs[0]) {
+            return String::from_fmt(
+                f"`{key}` names no file of package `{of}`, and `{first}` is no dependency of it; package `{name}` is at `{at}`: add `dep {first} path {at}` to `{of}`'s weir.pkg",
+            )
+        };
+    };
+    String::from_fmt(f"cannot load module `{key}` ({dir}{stem}.weir)")
+}
+
+// The package in a directory `name` beside that of package `own`, or beside one of the two above it:
+// its name, and the way there.
+fn sibling(cx: &mut Cx, l: &mut Loading, own: usize, name: Name) -> Option<(String, String)> with
+    Alloc,
+    Panic,
+    Source,
+{
+    let up = String::new();
+    for _ in 0..3 {
+        up.push_str("../");
+        let to = String::from_str("");
+        to.push_fmt(&up);
+        to.push_utf8_lossy(cx.names.text(name));
+        let from: Buf<u8> = Buf::from_slice(cx.names.text(l.packages[own].dir));
+        let dir = beside(&from, to.as_bytes());
+        // Files are opened under the directory this runs in alone.
+        if dir.starts_with(b"../") { return None };
+        let k = l.packages.len();
+        if named_dir(cx, l, &dir).is_none() && !manifest(cx, l, &dir) { continue };
+        let k = named_dir(cx, l, &dir) ?? k;
+        if k == own { continue };
+        return Some((String::from_utf8_lossy(cx.names.text(l.packages[k].name)), to))
+    };
+    None
+}
+
+// Whether each part of `stem` is an identifier that a module may have.
+fn is_module_path(stem: &[u8]) -> Bool {
+    stem.split(b'/').all(|s| is_segment(s))
+}
+
+fn no_module_path(cx: &Cx, l: &Loading, k: usize, stem: &[u8]) -> String with Alloc, Panic {
+    let of = String::from_utf8_lossy(cx.names.text(l.packages[k].name));
+    let at = String::from_utf8_lossy(stem);
+    let dir = String::from_utf8_lossy(cx.names.text(l.packages[k].dir));
+    String::from_fmt(
+        f"`{dir}{at}.weir` is at `{at}` in package `{of}`, which is not a module path: each directory and the file stem must be an identifier without `__`",
+    )
+}
+
+// Keeps the text of the file last read, the module `stem` of package `k`.
+fn keep(cx: &mut Cx, l: &Loading, k: usize, stem: Name, src: Buf<u8>) with Alloc, Panic {
+    let std = cx.scopes.module(cx.here.file).std;
+    let name = if std {
+        String::from_str("<std>/")
+    } else {
+        String::from_utf8_lossy(cx.names.text(l.packages[k].dir))
+    };
+    name.push_utf8_lossy(cx.names.text(stem));
+    name.push_str(".weir");
+    cx.hir.sources.add(name, src, std);
 }
 
 // `use` path `p` of a file of package `from`, from the root of the package it is in, whose name
@@ -190,12 +507,12 @@ fn rooted(cx: &mut Cx, l: &Loading, from: usize, p: Path) -> Path with Alloc, Pa
     for d in &l.packages[from].deps {
         if d.0 == segs[0] {
             segs[0] = l.packages[d.1].name;
-            return cx.hir.path(&segs)
+            return cx.hir.path(&segs, p.at)
         }
     };
     let n = l.packages[from].name;
     if n != NONE { segs.insert(0, n) };
-    cx.hir.path(&segs)
+    cx.hir.path(&segs, p.at)
 }
 
 // Asks for the module `segs`, a path from the root of a package that one of `from` reaches; `true`
@@ -221,14 +538,23 @@ fn want_path(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> Bool w
 
 // Asks for the module at `stem` under package `k`; `true` when there is one, asked for or not.
 fn want(cx: &mut Cx, l: &mut Loading, k: usize, stem: &[u8]) -> Bool with Alloc, Panic, Source {
+    l.why = None;
     let written = module_path(cx, l, k, stem);
-    if l.named.contains_key(&written) { return true };
     let at: Buf<u8> = Buf::from_slice(cx.names.text(l.packages[k].dir));
     at.extend_from_slice(stem);
     let end = at.len();
     at.extend_from_str(".weir");
+    if let Some(&i) = l.named.get(&written) { return is_same(cx, l, usize::from(i), written, &at) };
     let src: Buf<u8> = Buf::new();
     if !read(&at, &mut src) { return false };
+    // A package reaches another's files through its `dep` line alone.
+    if k != STD_AT && l.packages[k].name != NONE {
+        let of = package_of(cx, l, &at) ?? k;
+        if of != k {
+            l.why = Some(foreign(cx, l, k, of, &at));
+            return false
+        }
+    };
     // One named from outside every package is in the package it is a file of.
     let (path, stem) = (written, cx.names.of(stem));
     if l.packages[k].name == NONE {
@@ -240,14 +566,65 @@ fn want(cx: &mut Cx, l: &mut Loading, k: usize, stem: &[u8]) -> Bool with Alloc,
         }
     };
     let i = l.named.get(&path).copied();
+    if let Some(i) = i {
+        let from: Buf<u8> = Buf::from_slice(&at);
+        if !is_same(cx, l, usize::from(i), path, &from) { return false }
+    };
     if i.is_none() {
         i = Some(u32::try_from(l.wanted.len()).expect("few files"));
-        l.wanted.push(Wanted { path, stem, package: k, src })
+        l.wanted.push(Wanted { path, stem, package: k, src, parsed: None })
     };
     for n in [written, path] {
         l.named.insert(n, i.expect("its place"));
     };
     true
+}
+
+// Whether module `path`, the `i`th wanted, is the file `at`: two of one path are told.
+fn is_same(cx: &mut Cx, l: &mut Loading, i: usize, path: Name, at: &[u8]) -> Bool with
+    Alloc,
+    Panic,
+{
+    let w = &l.wanted[i];
+    // An entry of std's own package is the file its other modules name, by another directory.
+    if l.packages[w.package].name == STD { return true };
+    let is_std = w.package == STD_AT;
+    let first = String::from_utf8_lossy(
+        if is_std { b"<std>/" } else { cx.names.text(l.packages[w.package].dir) },
+    );
+    first.push_utf8_lossy(cx.names.text(w.stem));
+    first.push_str(".weir");
+    let of = cx.names.text(l.packages[w.package].dir);
+    let same = at.starts_with(of)
+        && at[of.len()..].strip_suffix(b".weir") == Some(cx.names.text(w.stem));
+    if same { return true };
+    let text = String::new();
+    let whole = cx.names.text(path);
+    let k = 0usize;
+    while k < whole.len() {
+        let n = whole[k..].find(b"__") ?? whole.len() - k;
+        if k != 0 { text.push_str("::") };
+        text.push_utf8_lossy(&whole[k..k + n]);
+        k += n + 2
+    };
+    let second = String::from_utf8_lossy(at);
+    l.why = Some(String::from_fmt(f"`{first}` and `{second}` are both module `{text}`"));
+    false
+}
+
+// That the file `at`, asked for as one of package `k`, is one of package `of`.
+fn foreign(cx: &Cx, l: &Loading, k: usize, of: usize, at: &[u8]) -> String with Alloc, Panic {
+    let own = cx.names.text(l.packages[k].dir);
+    let to = cx.names.text(l.packages[of].dir);
+    let to = to.strip_prefix(own) ?? to;
+    let to = String::from_utf8_lossy(to.strip_suffix(b"/") ?? to);
+    let (file, name) = (String::from_utf8_lossy(at), String::from_utf8_lossy(
+        cx.names.text(l.packages[of].name),
+    ));
+    let own = String::from_utf8_lossy(cx.names.text(l.packages[k].name));
+    String::from_fmt(
+        f"`{file}` is in package `{name}`, which package `{own}` reaches only as a dependency: add `dep {name} path {to}` to its weir.pkg",
+    )
 }
 
 // The path of the module at `stem` under package `k`.
@@ -326,10 +703,15 @@ fn package_of(cx: &mut Cx, l: &mut Loading, path: &[u8]) -> Option<usize> with
 
 // Adds the package whose manifest is in `dir`, if there is one, and those it depends on.
 fn manifest(cx: &mut Cx, l: &mut Loading, dir: &[u8]) -> Bool with Alloc, Panic, Source {
+    let name = cx.names.of(dir);
+    if l.bare.contains(&name) { return false };
     let at: Buf<u8> = Buf::from_slice(dir);
     at.extend_from_str("weir.pkg");
     let text: Buf<u8> = Buf::new();
-    if !read(&at, &mut text) { return false };
+    if !read(&at, &mut text) {
+        l.bare.push(name);
+        return false
+    };
     let k = l.packages.len();
     l.packages.push(Package { dir: cx.names.of(dir), name: NONE, deps: Buf::new() });
     for line in text.lines() {
@@ -380,10 +762,20 @@ fn beside(dir: &[u8], path: &[u8]) -> Buf<u8> with Alloc, Panic {
     out
 }
 
+// Where the names that the `use`s of a file bind are written, items and modules apart.
+struct Bound {
+    items: HashMap<Name, Place>,
+    modules: HashMap<Name, Place>,
+}
+
 // Resolves every `use` line, once each file's items are declared (elab::sig).
 pub fn uses(cx: &mut Cx) with Alloc, Panic {
     for f in 0..cx.hir.files.len() {
         let id = FileId(u32::try_from(f).expect("a program has fewer than 2^32 files"));
+        cx.turn(NONE, id);
+        // Std's are right, and name what the program did not load.
+        let told = !cx.scopes.module(id).std;
+        let met = Bound { items: HashMap::new(), modules: HashMap::new() };
         let uses = cx.hir.files[f].uses;
         for i in 0..uses.count() {
             let u = rows(&cx.hir.uses, uses)[i];
@@ -391,23 +783,93 @@ pub fn uses(cx: &mut Cx) with Alloc, Panic {
             let whole = joined(&mut cx.names, &segs);
             match u.what {
                 Imported::Module(bound) => {
-                    if let Some(m) = cx.scopes.module_at(whole) {
-                        cx.scopes.import_module(id, bound, m)
+                    let n = segs.len() - 1;
+                    // Its last segment ends the line, but for an alias.
+                    let start = Place { file: id.0, lo: u.path.at, hi: u.path.at };
+                    let last = in_line(cx, u.place, segs[n], start);
+                    let at = if bound == segs[n] {
+                        last
                     } else {
-                        let n = segs.len() - 1;
+                        in_line(cx, u.place, bound, last)
+                    };
+                    if let Some(m) = cx.scopes.module_at(whole) {
+                        let other = cx.scopes.bound_module(id, bound);
+                        if told && other.is_some() && other != Some(m) {
+                            let first = met.modules.get(&bound).copied() ?? at;
+                            collides(cx, bound, at, "imported", first);
+                            continue
+                        };
+                        met.modules.insert(bound, at);
+                        cx.scopes.import_module(id, bound, m);
+                        import(cx, u.place, m, true, (segs[n], last), (bound, at))
+                    } else {
                         let init = joined(&mut cx.names, &segs[..n]);
                         let Some(m) = cx.scopes.module_at(init) else { continue };
-                        cx.scopes.import(&cx.prog, id, m, segs[n], bound)
+                        if told && !takes(cx, &mut met, id, m, (segs[n], last), (bound, at)) {
+                            continue
+                        };
+                        cx.scopes.import(&cx.prog, id, m, segs[n], bound);
+                        import(cx, u.place, m, false, (segs[n], last), (bound, at))
                     }
                 },
                 Imported::Items(names) => {
                     let Some(m) = cx.scopes.module_at(whole) else { continue };
                     for k in 0..names.count() {
-                        let (name, bound) = rows(&cx.hir.imports, names)[k];
-                        cx.scopes.import(&cx.prog, id, m, name, bound)
+                        let x = rows(&cx.hir.imports, names)[k];
+                        if !told {
+                            cx.scopes.import(&cx.prog, id, m, x.name, x.bound);
+                            continue
+                        };
+                        let name = cx.named_at(x.name, x.at);
+                        let at = if x.bound == x.name {
+                            name
+                        } else {
+                            cx.spelled(x.bound, Place { lo: name.hi, ..name })
+                        };
+                        if !takes(cx, &mut met, id, m, (x.name, name), (x.bound, at)) { continue };
+                        cx.scopes.import(&cx.prog, id, m, x.name, x.bound);
+                        import(cx, u.place, m, false, (x.name, name), (x.bound, at))
                     }
                 },
             }
         }
     }
+}
+
+// The last place in `line` past the start of `from` that spells `n`.
+fn in_line(cx: &Cx, line: Place, n: Name, from: Place) -> Place with Panic {
+    let at = cx.spelled(n, from);
+    loop {
+        let next = cx.spelled(n, Place { lo: at.hi, ..at });
+        // Where there is none more it is the empty place asked from.
+        if line.hi < next.hi || next.hi <= next.lo { return at };
+        at = next
+    }
+}
+
+// Whether file `f` takes name `of` of module `m` as `into`, each with its place: a name the module
+// has not, and one the file has already, are told.
+fn takes(
+    cx: &mut Cx,
+    met: &mut Bound,
+    f: FileId,
+    m: FileId,
+    of: (Name, Place),
+    into: (Name, Place),
+) -> Bool with Alloc, Panic {
+    if !importable(cx, m, of.0, of.1) { return false };
+    let (bound, to) = into;
+    if let Some(i) = cx.scopes.declared_in(f, bound) {
+        // Which of the two the program means by the name is not known.
+        cx.prog.blame(i);
+        let other = own_place(cx, f, bound) ?? to;
+        collides(cx, bound, to, "declared", other);
+        return false
+    };
+    if let Some(&other) = met.items.get(&bound) {
+        collides(cx, bound, to, "imported", other);
+        return false
+    };
+    met.items.insert(bound, to);
+    true
 }

@@ -4,18 +4,28 @@
 use std::buf::{Buf};
 use builtin::{Op};
 use elab::core::{BlockId, Call, Callee, Mark, Node, NodeId, Stmt, Waiting, Written};
+use elab::cap::{reflecting};
 use elab::cx::{Cx};
 use elab::make::{allocated};
 use elab::name::{Name, WILD};
-use elab::op::{arith_node, bool_bits, negative};
-use elab::types::{BOOL, NO_TYS, Region, Ty, TyId};
+use elab::naming;
+use elab::op::{arith_node, bool_bits, holds_negative, negative};
+use elab::prog::{TParam};
+use elab::types::{BOOL, NO_TYS, Region, Ty, TyId, WRONG};
 use elab::walk::{Part, under};
 use refuse::{Refuse};
-use table::{Span, rows};
+use table::{List, Span, rows};
 use token::{FloatTy};
 
 pub fn settle(cx: &mut Cx, from: Mark) with Alloc, Panic, Refuse {
     let end = cx.core.mark();
+    // A hole nothing gives a type agrees with whatever is made of it.
+    while let Some(n) = cx.here.holes.pop() {
+        let t = cx.ty(n);
+        if cx.infer.open(&mut cx.types, t, false) {
+            cx.unify(WRONG, t);
+        }
+    };
     for i in from.nodes..end.nodes {
         let n = NodeId(i);
         let ty = cx.infer.settle(&mut cx.types, cx.ty(n));
@@ -29,6 +39,12 @@ pub fn settle(cx: &mut Cx, from: Mark) with Alloc, Panic, Refuse {
         let b = cx.core.block_of(BlockId(i));
         lets(cx, b.stmts)
     }
+}
+
+// Judges the type arguments `targs` that node `n` gives the parameters `ps` (elab::naming).
+fn reflects(cx: &mut Cx, n: NodeId, ps: Span<TParam>, targs: List<TyId>) with Alloc, Panic {
+    if !rows(&cx.prog.tparams, ps).iter().any(|p| p.reflect.is_some()) { return };
+    if let Some(e) = cx.core.site_of(n) { naming::reflected(cx, ps, targs, cx.hir.place(e)) }
 }
 
 fn node(cx: &mut Cx, n: NodeId, ty: TyId) with Alloc, Panic, Refuse {
@@ -46,7 +62,8 @@ fn node(cx: &mut Cx, n: NodeId, ty: TyId) with Alloc, Panic, Refuse {
             let form = if let Some(b) = b {
                 arith_node(cx, op, a, b, panic, wraps)
             } else if let Node::Int(k, _) = cx.core.get(a) {
-                negative(cx, k, ty)
+                if let Some(e) = cx.core.site_of(n) { cx.hir.site = cx.hir.place(e) };
+                if holds_negative(cx, k, ty) { negative(cx, k, ty) } else { Node::Unit }
             } else {
                 Panic.panic("a negated literal")
             };
@@ -67,6 +84,7 @@ fn node(cx: &mut Cx, n: NodeId, ty: TyId) with Alloc, Panic, Refuse {
             cx.core.set(n, form)
         },
         Node::Waits(Waiting::Alloc(i)) => {
+            cx.hir.site = cx.node_place(n);
             let form = allocated(cx, i);
             cx.core.set(n, form);
             node(cx, n, ty)
@@ -78,6 +96,7 @@ fn node(cx: &mut Cx, n: NodeId, ty: TyId) with Alloc, Panic, Refuse {
         Node::Call(c) => {
             let targs = cx.infer.settle_all(&mut cx.types, c.targs);
             c.targs = targs;
+            if let Callee::Fn(f) = c.callee { reflects(cx, n, cx.prog.fn_of(f).tparams, targs) };
             cx.core.set(n, Node::Call(c))
         },
         Node::Struct(d, targs, fs) => {
@@ -86,10 +105,14 @@ fn node(cx: &mut Cx, n: NodeId, ty: TyId) with Alloc, Panic, Refuse {
         },
         Node::With(w) => {
             w.targs = cx.infer.settle_all(&mut cx.types, w.targs);
+            reflects(cx, n, cx.prog.handler(w.handler).tparams, w.targs);
             cx.core.set(n, Node::With(w))
         },
         Node::WithCanon(w) => {
             w.targs = cx.infer.settle_all(&mut cx.types, w.targs);
+            if let Some((ps, targs)) = reflecting(cx, w.effect, w.targs) {
+                reflects(cx, n, ps, targs)
+            };
             cx.core.set(n, Node::WithCanon(w))
         },
         Node::Closure(c) => {

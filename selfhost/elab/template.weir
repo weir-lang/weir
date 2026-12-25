@@ -4,23 +4,30 @@
 // of `Forward` that performs it on the next `X` out. Their clauses are written here as a program
 // would write them, and lowered as any handler's.
 use std::buf::{Buf};
-use std::string::{String};
+use std::string::{Display, String};
 use ast::{Kind, Recv};
 use elab::bounds::{bound};
+use elab::builtin::{is_type};
 use elab::cap;
 use elab::core::{FnId, HandlerId};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Init, Pat, Stmt};
 use elab::lower::{written};
 use elab::name::{EFFECT, FORWARD, Name, STD, WILD};
+use elab::naming;
 use elab::place::{bind_types};
-use elab::prog::{Answer, Handler, HandlerText, Installs, Item, Op, Order, Template};
+use elab::prog::{Answer, Handler, HandlerText, Held, Installs, Item, Op, Order, Param, Template};
+use elab::scope::{Resolved};
+use elab::show;
 use elab::sig::{fn_name, mangle};
 use elab::sig_ty::{Binders, Site, effect, in_signature, row, tuple_of};
 use elab::traits::{clause_heads};
-use elab::types::{Binds, CapParam, EffectId, Ty, TyId, UNIT};
+use elab::types::{Binds, CapParam, EffectId, PARAMS, Ty, TyId, UNIT, WRONG};
+use place::{Place};
 use refuse::{Refuse};
+use print_ty::{kind_name};
 use table::{List, Span, put, rows};
 use token::{IntTy};
 
@@ -41,8 +48,13 @@ fn atom_of(cx: &Cx, h: hir::Handler, e: Name) -> Option<usize> with Panic {
     None
 }
 
+// Whether the handler at row `h` of the hir is effect-generic.
+pub fn is_generic(cx: &Cx, h: u32) -> Bool with Panic {
+    parameter(cx, cx.hir.handlers[usize::from(h)]).is_some()
+}
+
 // The function of the generic handler at row `h` of the hir, which its name names: the program
-// says `H` only to install it.
+// says `H` only to install it. `None` for any other, and for one at fault (elab::generic).
 pub fn function(cx: &mut Cx, f: FileId, at: Order, h: u32) -> Option<FnId> with Alloc, Panic {
     let t = cx.hir.handlers[usize::from(h)];
     let e = parameter(cx, t)?;
@@ -58,7 +70,7 @@ pub fn function(cx: &mut Cx, f: FileId, at: Order, h: u32) -> Option<FnId> with 
     a.name = Some(
         a.name ?? {
             // Named by the program nowhere, so it gives way to the clause's own type parameters.
-            let b = Binders::new(Site::Code);
+            let b = Binders::new(Site::Function);
             for p in rows(&cx.hir.tparams, c.tparams) { b.taken.push(p.name) };
             for p in rows(&cx.hir.params, c.params) { b.taken.push(p.name) };
             b.choose(cx, e)
@@ -67,13 +79,24 @@ pub fn function(cx: &mut Cx, f: FileId, at: Order, h: u32) -> Option<FnId> with 
     a.effect = of;
     a.args = args;
     atoms[i] = a;
+    // The program loads `std::effect` where it names its `Op`; one that does not is told of its own
+    // (`signed`).
+    let module = cx.names.of(b"std__effect");
+    if cx.scopes.module_at(module).is_none() {
+        atoms.remove(i);
+    };
     let row = put(&mut cx.hir.atoms, &atoms);
     let text = u32::try_from(cx.hir.fns.len()).expect("few functions");
     cx.hir.fns.push(hir::Fn {
+        at: t.at,
+        whole: c.whole,
         name: t.name,
+        // Only what elaboration writes calls it.
         public: false,
         test: false,
         evaluable: ast::Evaluable::Implied,
+        promised: false,
+        export: None,
         inline: c.inline,
         tparams: c.tparams,
         recv: None,
@@ -81,6 +104,7 @@ pub fn function(cx: &mut Cx, f: FileId, at: Order, h: u32) -> Option<FnId> with 
         ret: c.ret,
         limit: None,
         row,
+        row_end: None,
         terminates: false,
         requires: Span::none(),
         ensures: Span::none(),
@@ -97,36 +121,285 @@ pub fn function(cx: &mut Cx, f: FileId, at: Order, h: u32) -> Option<FnId> with 
 // `std::effect::x`.
 fn in_effect(cx: &mut Cx, x: Str) -> hir::Path with Alloc, Panic {
     let segs = [STD, EFFECT, cx.names.of(x.as_bytes())];
-    cx.hir.path(&segs)
+    cx.hir.made_path(&segs)
 }
 
-// The handler `H::<X>` installs, `f` the function of `H` and `xs` the `X` written: made where the
-// program first does. `None` where `f` is any other.
-pub fn installed(cx: &mut Cx, f: FnId, xs: Option<Span<hir::TypeId>>) -> Option<HandlerId> with
-    Alloc,
-    Panic,
-    Refuse,
-{
-    let t = *cx.prog.templates.iter().find(|t| t.each == f)?;
-    let x = rows(&cx.hir.type_lists, xs?)[0];
-    let hir::Type::Path(p, ts, _) = cx.hir.ty_of(x) else { return None };
-    let e = effect(cx, p);
+// Judges `f`, whose signature of parameters `params` was read, where it is an effect-generic
+// handler's: what its clause is given is `std::effect`'s `Op`. One at fault is installed nowhere.
+pub fn signed(cx: &mut Cx, f: FnId, params: Span<Param>) with Alloc, Panic, Refuse {
+    if !cx.prog.templates.iter().any(|t| t.each == f) { return };
+    let op = rows(&cx.prog.params, params)[0].ty;
+    let std_op = cx.names.of(b"Op__std__effect");
+    let is_op = if let Ty::Named(d, _, _) = cx.types.get(op) {
+        cx.prog.item(std_op) == Some(Item::Data(d))
+    } else {
+        op == WRONG
+    };
+    if !is_op {
+        let text = cx.hir.fn_row(cx.prog.fn_of(f).from.expect("its clause's text"));
+        let of = rows(&cx.hir.params, text.params)[0].ty.expect("a parameter has a type");
+        cx.fault(
+            Rule::EffectGeneric,
+            cx.hir.ty_place(of),
+            "the first parameter of clause `_` is the op it handles, a `std::effect::Op` (`use std::effect::{Op};` brings it in)",
+        )
+    };
+    if cx.failed() { cx.give_up() }
+}
+
+// Reads the row of `h`, an effect-generic handler at fault, but for its effect's own atoms: what
+// its names mean is told all the same.
+pub fn rest(cx: &mut Cx, h: hir::Handler) with Alloc, Panic, Refuse {
+    let e = parameter(cx, h).expect("an effect-generic handler");
+    let others: Buf<Atom> = Buf::from_slice(rows(&cx.hir.atoms, h.row));
+    others.retain(|a| cx.hir.last(a.effect) != (e, true));
+    let others = put(&mut cx.hir.atoms, &others);
+    let b = Binders::new(Site::Handler);
+    row(cx, others, in_signature(Span::none()), &mut b)
+}
+
+// Whether `p` names an effect-generic handler that is itself at fault, of whose installations
+// nothing more is said.
+pub fn is_faulty(cx: &mut Cx, p: hir::Path) -> Bool with Alloc, Panic {
+    let r = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, cx.here.file, p);
+    match r {
+        Some(Resolved::Item(Item::Handler(h))) => match cx.prog.handler(h).from {
+            HandlerText::Handler(t) => is_generic(cx, t),
+            _ => false,
+        },
+        Some(Resolved::Item(Item::Fn(f))) => {
+            cx.prog.is_lost(Item::Fn(f)) && cx.prog.templates.iter().any(|t| t.each == f)
+        },
+        _ => false,
+    }
+}
+
+// What `with H::<X>` installs, `H` a function of the program.
+pub enum Instance: forget copy {
+    // `H` is no effect-generic handler.
+    Nothing,
+    // `X` is no effect it can be for, which is told.
+    Faulty,
+    Of(HandlerId),
+}
+
+// What `w` installs, `f` the function its target names: made where the program first does.
+pub fn installed(cx: &mut Cx, f: FnId, w: hir::With) -> Instance with Alloc, Panic, Refuse {
+    let found = cx.prog.templates.iter().find(|t| t.each == f).copied();
+    let Some(t) = found else { return Nothing };
+    let name = show::name(cx, cx.hir.handlers[usize::from(t.text)].name);
+    let at = naming::applied(cx, w.target, w.targs ?? Span::none());
+    let xs: Buf<hir::TypeId> = match w.targs {
+        Some(xs) => Buf::from_slice(rows(&cx.hir.type_lists, xs)),
+        None => Buf::new(),
+    };
+    let [x] = &xs[..] else {
+        let text = f"`{name}` is effect-generic: install it for one effect, `with {name}::<E> {{ … }}`";
+        cx.fault(Rule::EffectGeneric, at, text);
+        return Faulty
+    };
+    let of_x = cx.hir.ty_place(*x);
+    let (p, ts) = match cx.hir.ty_of(*x) {
+        hir::Type::Path(p, ts, None) if !is_builtin(cx, p) => (p, ts),
+        _ => {
+            not_effect(cx, of_x, "this type", &name);
+            return Faulty
+        },
+    };
+    let shown = naming::written(cx, p);
+    let e = match effect(cx, p) {
+        Some(e) if cx.prog.effect(e).of_trait.is_none() => e,
+        _ => {
+            not_effect(cx, of_x, f"`{shown}`", &name);
+            return Faulty
+        },
+    };
     let args: Buf<TyId> = Buf::new();
     for i in 0..ts.count() { args.push(written(cx, rows(&cx.hir.type_lists, ts)[i])) };
+    if args.iter().any(|&t| cx.types.has(t, PARAMS)) {
+        let text = f"`{name}::<{shown}<…>>` installs one handler for the whole program: `{shown}`'s type arguments are concrete types, not type parameters";
+        cx.fault(Rule::EffectGeneric, of_x, text);
+        return Faulty
+    };
     let args = cx.types.list(&args);
     let args = cap::filled(cx, e, args);
     for i in &cx.prog.installs {
-        if i.each == f && i.effect == e && i.args == args { return Some(i.handler) }
+        if i.each == f && i.effect == e && i.args == args { return Of(i.handler) }
     };
+    if !handles(cx, t, e, args, at, f"{name}::<{with_args(cx, &shown, args)}>") { return Faulty };
     // A closure made since is the last item of its kind, until what is tried is undone.
     if cx.infer.on_trial() && !cx.here.closings.is_empty() {
         cx.later("an effect-generic handler installed beside a closure")
     };
     let (shown, _) = cx.hir.last(p);
+    // What it does is told of where it is named.
+    let around = replace(&mut cx.hir.site, at);
     let handler = make(cx, t, e, args, shown);
+    cx.hir.site = around;
     cx.prog.installs.push(Installs { each: f, effect: e, args, handler });
-    Some(handler)
+    Of(handler)
 }
+
+fn is_builtin(cx: &Cx, p: hir::Path) -> Bool with Panic {
+    let (n, alone) = cx.hir.last(p);
+    alone && is_type(cx.names.text(n))
+}
+
+fn not_effect<T: Display>(cx: &mut Cx, at: Place, what: &T, name: &String) with Alloc {
+    cx.fault(
+        Rule::EffectGeneric,
+        at,
+        f"{*what} is not an effect: `{name}::<E>` installs `{name}` for an effect `E`",
+    )
+}
+
+// `X<A, B>`.
+fn with_args(cx: &Cx, x: &String, args: List<TyId>) -> String with Alloc, Panic {
+    let out = x.clone();
+    for &t in cx.types.tys(args), k in 0.. {
+        out.push_str(if k == 0 { "<" } else { ", " });
+        out.push_fmt(&show::shown(cx, t))
+    };
+    if !cx.types.tys(args).is_empty() { out.push('>') };
+    out
+}
+
+// Whether the clause of `t` can handle each op of `e<args>`; `shown`, installed at `at`, is told of
+// each it cannot.
+fn handles<T: Display>(
+    cx: &mut Cx,
+    t: Template,
+    e: EffectId,
+    args: List<TyId>,
+    at: Place,
+    shown: &T,
+) -> Bool with Alloc, Panic, Refuse {
+    let ops: Buf<Op> = Buf::new();
+    ops_of(cx, e, &mut ops);
+    let whole = true;
+    for &o in &ops {
+        let whys: Buf<String> = Buf::new();
+        unhandled(cx, o, &mut whys);
+        for why in &whys {
+            let text = f"`{*shown}` cannot handle op `{show::name(cx, o.name)}`: {why}";
+            cx.fault(Rule::EffectGeneric, at, text);
+            whole = false
+        }
+    };
+    if !whole { return false };
+    let sub = Binds::new();
+    bind_types(cx, &mut sub, cx.prog.effect(e).tparams, args);
+    for &o in &ops {
+        let whys: Buf<String> = Buf::new();
+        unbounded(cx, t.each, o, &sub, &mut whys);
+        for why in &whys {
+            let text = f"`{*shown}` cannot handle op `{show::name(cx, o.name)}`: {why}";
+            cx.fault(Rule::EffectGeneric, at, text);
+            whole = false
+        }
+    };
+    whole
+}
+
+// The most arguments of an op that reach the clause as one tuple.
+const MOST: usize = 6;
+
+// Adds to `out` why no clause for every op handles `o`: a kind without an answer to give, or whose
+// abort the forward cannot carry; arguments that are no owned values; more than a tuple has.
+fn unhandled(cx: &Cx, o: Op, out: &mut Buf<String>) with Alloc, Panic {
+    match o.kind {
+        Kind::Fallible => out.push(
+            String::from_str(
+                "it is `fallible`, and its abort cannot cross the `once` forward to the next handler",
+            ),
+        ),
+        Kind::Raise | Kind::Terminal => out.push(
+            String::from_fmt(
+                f"it is `{kind_name(o.kind)}`, which never answers, so the generic clause has no result to give",
+            ),
+        ),
+        Kind::Tail | Kind::Linear | Kind::Once => (),
+    };
+    if o.ensures.len != 0 {
+        out.push(
+            String::from_str(
+                "it declares `ensures`, which the generic clause's forwarded answer cannot establish (core.md R-EnsureFact clause 7): install a handler written for the effect",
+            ),
+        )
+    };
+    let n = o.params.count();
+    if MOST < n {
+        let text = f"it has {n} parameters, and its arguments reach the clause as one tuple of at most {MOST}";
+        out.push(String::from_fmt(text))
+    };
+    for p in rows(&cx.prog.params, o.params) {
+        let what = if !(p.held is Held::No) {
+            "is `held`"
+        } else if p.keep {
+            "is `keep`"
+        } else if cx.types.get(p.ty) is Ty::Borrow(_, _, _) {
+            "is a borrow"
+        } else {
+            continue
+        };
+        let text = f"its parameter `{show::name(cx, p.name)}` {what}, and the generic clause takes owned arguments";
+        out.push(String::from_fmt(text))
+    }
+}
+
+// Adds to `out` each trait that the clause, function `f`, bounds its arguments' type or its
+// result's by and that the type op `o` has there, at `sub`, does not implement.
+fn unbounded(cx: &mut Cx, f: FnId, o: Op, sub: &Binds, out: &mut Buf<String>) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let f = cx.prog.fn_of(f);
+    let args = rows(&cx.prog.params, f.params)[1].ty;
+    let (Ty::Param(a), Ty::Param(r)) = (cx.types.get(args), cx.types.get(f.ret)) else { return };
+    let given = Binds::new();
+    given.types.push((a, held(cx, o, sub)));
+    given.types.push((r, cx.types.subst(o.ret, sub)));
+    // A bound is `canon`, or a capability of the trait.
+    let asked: Buf<(Name, EffectId, List<TyId>)> = Buf::new();
+    for p in rows(&cx.prog.tparams, f.tparams) {
+        for c in rows(&cx.prog.canon_bounds, p.canon) { asked.push((p.name, c.effect, c.args)) }
+    };
+    for i in 0..cx.types.caps.at(f.caps).len() {
+        let c = cx.types.caps.at(f.caps)[i];
+        if cx.prog.effect(c.effect).of_trait.is_none() { continue };
+        let ts: Buf<TyId> = Buf::from_slice(cx.types.tys(c.args));
+        if let Ty::Param(p) = cx.types.get(ts[0]) {
+            asked.push((p, c.effect, cx.types.list(&ts[1..])))
+        }
+    };
+    for &(p, e, rest) in &asked {
+        if p != a && p != r { continue };
+        let this = cx.types.of(Ty::Param(p));
+        let want: Buf<TyId> = Buf::from_slice(&[cx.types.subst(this, &given)]);
+        let rest = cx.types.subst_all(rest, &given);
+        want.extend_from_slice(cx.types.tys(rest));
+        let list = cx.types.list(&want);
+        let list = cap::filled(cx, e, list);
+        let s = cx.infer.trial();
+        let found = cap::find(cx, e, list, cx.ambient()).is_some();
+        let holds = found || cap::canonical(cx, e, list, Some(BOUNDS));
+        cx.infer.undo(s);
+        if holds { continue };
+        let (tr, ty) = (show::name(cx, cx.prog.effect(e).name), show::shown(cx, want[0]));
+        let at = if want.len() == 1 {
+            String::new()
+        } else {
+            let rest = with_args(cx, &tr, rest);
+            String::from_fmt(f" at `{rest}`")
+        };
+        let text = f"the generic clause bounds `{show::name(cx, p)}` by `{tr}`, and `{ty}`{at} has no impl of it";
+        out.push(String::from_fmt(text))
+    }
+}
+
+// How many impls deep the bounds of one that an op's type needs are followed.
+const BOUNDS: u32 = 8;
 
 // The first of `a__b`, `a__b__2`, `a__b__3`, … that no item has.
 fn unused(cx: &mut Cx, a: Name, b: Name) -> Name with Alloc, Panic {
@@ -166,14 +439,14 @@ fn make(cx: &mut Cx, t: Template, e: EffectId, args: List<TyId>, shown: Name) ->
     let others: Buf<Atom> = Buf::from_slice(rows(&cx.hir.atoms, h.row));
     others.remove(at);
     let others = put(&mut cx.hir.atoms, &others);
-    let b = Binders::new(Site::Clauses);
+    let b = Binders::new(Site::Handler);
     row(cx, others, in_signature(Span::none()), &mut b);
     let name = b.choose(cx, atom.name ?? of);
-    let bound = bound(cx, e, atom.bound, Site::Clauses);
+    let bound = bound(cx, e, atom.bound, Site::Handler);
     cx.here.file = here;
     let next = CapParam { name, effect: e, args, region: None, bound, reserve: false };
     let caps: Buf<CapParam> = Buf::from_slice(&b.caps[..]);
-    caps.insert(at, next);
+    caps.insert(b.before(atom.at), next);
     let caps = cx.types.caps.id(&caps);
     let core = mangle(cx, file, h.name);
     let core = unused(cx, core, cx.prog.effect(e).core);
@@ -183,7 +456,7 @@ fn make(cx: &mut Cx, t: Template, e: EffectId, args: List<TyId>, shown: Name) ->
     let clauses: Buf<hir::Clause> = Buf::new();
     let forward = {
         let p = in_effect(cx, "Forward");
-        effect(cx, p)
+        effect(cx, p) ?? cx.later("a generic handler without `std::effect`")
     };
     let ops: Buf<Op> = Buf::new();
     ops_of(cx, e, &mut ops);
@@ -294,16 +567,16 @@ fn forwards(cx: &mut Cx, next: Name, o: Op) -> hir::Clause with Alloc, Panic {
     };
     let recv = named(cx, next);
     let done = Expr::Method(hir::Method { recv, name: o.name, targs: None, args });
-    let done = cx.hir.expr(done, 0);
+    let done = cx.hir.made(done);
     let value = if parts.len() < 2 {
         done
     } else {
         let ps: Buf<hir::PatId> = Buf::new();
-        for &n in &parts { ps.push(cx.hir.pat(Pat::Bind(n))) };
+        for &n in &parts { ps.push(cx.hir.made_pat(Pat::Bind(n))) };
         let ps = put(&mut cx.hir.pat_lists, &ps);
-        let split = Stmt::LetPat(cx.hir.pat(Pat::Tuple(ps)), None, named(cx, all), None);
+        let split = Stmt::LetPat(cx.hir.made_pat(Pat::Tuple(ps)), None, named(cx, all), None);
         let stmts = put(&mut cx.hir.stmts, &[split]);
-        cx.hir.expr(Expr::Block(hir::Block { stmts, tail: Some(done) }), 0)
+        cx.hir.made(Expr::Block(hir::Block { stmts, tail: Some(done) }))
     };
     answering(cx, Some(o.kind), FORWARD, &[all], value)
 }
@@ -316,11 +589,11 @@ fn calls(cx: &mut Cx, each: FnId, to: Name, shown: Name, o: Op, index: usize) ->
 {
     let params = numbered(cx, "__ga", o.params.count());
     let args = match params.len() {
-        0 => cx.hir.expr(Expr::Unit, 0),
+        0 => cx.hir.made(Expr::Unit),
         1 => named(cx, params[0]),
         _ => {
             let es = each_named(cx, &params);
-            cx.hir.expr(Expr::Tuple(es), 0)
+            cx.hir.made(Expr::Tuple(es))
         },
     };
     let index = Expr::Int(u64::try_from(index).expect("few ops"), Some(IntTy::Usize));
@@ -328,20 +601,20 @@ fn calls(cx: &mut Cx, each: FnId, to: Name, shown: Name, o: Op, index: usize) ->
     let inits: Buf<Init> = Buf::new();
     for (n, e) in fields {
         let name = cx.names.of(n.as_bytes());
-        inits.push(Init { name, value: cx.hir.expr(e, 0) })
+        inits.push(Init { at: cx.hir.site.lo, name, value: cx.hir.made(e) })
     };
     let fields = put(&mut cx.hir.inits, &inits);
     let path = in_effect(cx, "Op");
     let init = hir::Inits { fields, base: None };
     let lit = Expr::Struct(hir::StructLit { path, targs: None, init });
-    let op = cx.hir.expr(lit, 0);
+    let op = cx.hir.made(lit);
     let args = put(&mut cx.hir.expr_lists, &[op, args]);
     let text = cx.prog.fn_of(each).from.expect("its clause's text");
-    let call = cx.hir.expr(Expr::CallFn(text, args), 0);
-    let target = cx.hir.path(&[to]);
+    let call = cx.hir.made(Expr::CallFn(text, args));
+    let target = cx.hir.made_path(&[to]);
     let body = hir::Block { stmts: Span::none(), tail: Some(call) };
     let with_ = hir::With { binder: None, target, targs: None, caps: None, args: None, body };
-    let value = cx.hir.expr(Expr::With(with_), 0);
+    let value = cx.hir.made(Expr::With(with_));
     answering(cx, Some(o.kind), o.name, &params, value)
 }
 
@@ -354,8 +627,10 @@ pub fn answering(
     value: ExprId,
 ) -> hir::Clause with Alloc, Panic {
     let ps: Buf<hir::Param> = Buf::new();
+    let at = cx.hir.site.lo;
     for &name in params {
         ps.push(hir::Param {
+            at,
             name,
             ty: None,
             out: false,
@@ -368,6 +643,7 @@ pub fn answering(
         })
     };
     hir::Clause {
+        at,
         kind,
         inline: None,
         op,
@@ -375,7 +651,7 @@ pub fn answering(
         params: put(&mut cx.hir.params, &ps),
         ret: None,
         cont: None,
-        body: hir::Block { stmts: Span::none(), tail: Some(value) },
+        body: hir::Text::Read(hir::Block { stmts: Span::none(), tail: Some(value) }),
     }
 }
 
@@ -389,7 +665,7 @@ pub fn numbered(cx: &mut Cx, base: Str, n: usize) -> Buf<Name> with Alloc, Panic
 }
 
 pub fn named(cx: &mut Cx, n: Name) -> ExprId with Alloc, Panic {
-    cx.hir.expr(Expr::Name(n), 0)
+    cx.hir.made(Expr::Name(n))
 }
 
 pub fn each_named(cx: &mut Cx, ns: &[Name]) -> Span<ExprId> with Alloc, Panic {

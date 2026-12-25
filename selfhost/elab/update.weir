@@ -1,16 +1,19 @@
 // Struct updates, `S { f: e, …, ..base }` (docs/surface.md §5): `base` runs last and gives every
 // field not written, read from it where each is `copy`, else moved out as it is taken apart.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{Destr, MatchMode};
 use elab::core::{Arm, Init, Node, NodeId, Pat};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir::{Expr, ExprId, UnOp};
 use elab::lower::{after};
-use elab::make::{Made, operand, stays};
+use elab::make::{Made, is_positional, operand, stays};
 use elab::name::{Fresh, Name, SELF};
 use elab::place;
 use elab::place::{is_copy, member};
-use elab::prog::{Param, Sort};
+use elab::prog::{Item, Param, Sort};
+use elab::show;
 use elab::types::{Binds, DataId, NEVER, Region, Ty, TyId, UNIT};
 use refuse::{Refuse};
 use table::{put, rows};
@@ -26,6 +29,22 @@ pub fn update(cx: &mut Cx, d: DataId, m: Made, given: &mut Buf<Init>, base: Expr
         if !given.iter().any(|g| g.name == f.param.name) { taken.push(f.param) }
     };
     let at = lowered(cx, d, m, &taken, base);
+    if is_positional(cx, d) {
+        let d = show::item(cx, Item::Data(d));
+        return cx.wrong_at(
+            Rule::Type,
+            cx.hir.place(base),
+            f"tuple struct `{d}` has no field to name beside `..base`: build it with `{d}(…)`",
+        )
+    };
+    if taken.is_empty() {
+        let d = show::item(cx, Item::Data(d));
+        return cx.wrong_at(
+            Rule::Type,
+            cx.hir.place(base),
+            f"this `{d}` literal gives every field, so `..base` gives none: drop it",
+        )
+    };
     let from = cx.here.stmts.len();
     let home = match cx.form(at) {
         Ty::Named(e, home, args) if e == d => {
@@ -35,17 +54,15 @@ pub fn update(cx: &mut Cx, d: DataId, m: Made, given: &mut Buf<Init>, base: Expr
             };
             home
         },
-        Ty::Var(_) => {
-            cx.unify(m.ty, cx.ty(at));
-            m.home
-        },
+        Ty::Var(_) if cx.unify(m.ty, cx.ty(at)) => m.home,
         // The fields given run, then `base`, which never gives the others.
         Ty::Never => {
             bind(cx, given);
             let b = cx.block_from(from, Some(at));
             return cx.mk(Node::Block(b), NEVER)
         },
-        _ => cx.later("an update from a value of another type"),
+        Ty::Wrong => return cx.nothing(),
+        _ => return another(cx, d, base, cx.ty(at)),
     };
     let copies = true;
     for p in &mut taken {
@@ -63,12 +80,79 @@ pub fn update(cx: &mut Cx, d: DataId, m: Made, given: &mut Buf<Init>, base: Expr
     let linear = cx.prog.data(d).destr is Destr::Linear;
     let made = if !linear && (copies || !owned) {
         read(cx, d, m, given, &taken, at)
-    } else if owned {
-        apart(cx, d, m, given, &taken, at)
+    } else if !owned {
+        // The move a `linear` base would need, alone: Core W's checker refuses it there.
+        let around = cx.beside(at);
+        operand(cx, at);
+        cx.core.site = around;
+        endless(cx)
+    } else if let Some(text) = drops_unseen(cx, d, given) {
+        cx.wrong_at(Rule::Match, cx.hir.place(base), &text)
     } else {
-        cx.later("an update that moves out of a borrow")
+        apart(cx, d, m, given, &taken, at)
     };
     after(cx, from, made)
+}
+
+// `loop {}`, of any type.
+fn endless(cx: &mut Cx) -> NodeId with Alloc, Panic {
+    let b = cx.block_from(cx.here.stmts.len(), None);
+    cx.mk(Node::Loop(None, b), NEVER)
+}
+
+// Why `d`, whose `drop` has code, is not taken apart with the fields `given`.
+fn drops_unseen(cx: &Cx, d: DataId, given: &Buf<Init>) -> Option<String> with Alloc, Panic {
+    if cx.prog.data(d).drop.is_none() { return None };
+    let shown = show::item(cx, Item::Data(d));
+    let home = cx.prog.data(d).file;
+    if home != cx.here.file {
+        let module = show::module(cx, home);
+        return Some(
+            String::from_fmt(
+                f"`{shown}` declares `drop` in module `{module}`, which alone takes one apart, and `..` moves fields out of this one that are not `copy`: build the new value with what the module offers",
+            ),
+        )
+    };
+    let old = given.iter().find(|g| !is_copy(cx, cx.ty(g.value)))?;
+    let f = show::name(cx, old.name);
+    Some(
+        String::from_fmt(
+            f"`..` takes this `{shown}` apart, which runs no drop glue for it, and its old `{f}` would be dropped unseen: take it apart by a pattern that names each field that is not `copy` (`{f}: _{f}` drops it where the scope ends)",
+        ),
+    )
+}
+
+// Tells that `base`, of type `t`, is no `d`.
+fn another(cx: &mut Cx, d: DataId, base: ExprId, t: TyId) -> NodeId with Alloc, Panic {
+    let shown = show::item(cx, Item::Data(d));
+    let stars = String::new();
+    let held = cx.infer.shallow(&cx.types, t);
+    while let Ty::Borrow(_, u, _) | Ty::Boxed(_, u) | Ty::Rc(_, _, u) = cx.types.get(held) {
+        stars.push('*');
+        held = cx.infer.shallow(&cx.types, u)
+    };
+    let reached = if let Ty::Named(e, _, _) = cx.types.get(held) { e == d } else { false };
+    let t = show::shown(cx, t);
+    let at = cx.hir.place(base);
+    if !reached {
+        return cx.wrong_at(
+            Rule::Type,
+            at,
+            f"`..` gives the other fields of a `{shown}`, and this is a `{t}`",
+        )
+    };
+    if let Some(e) = show::path(cx, base) {
+        return cx.wrong_at(
+            Rule::Type,
+            at,
+            f"`..` gives the other fields of a `{shown}`, and `{e}` is a `{t}`: write `..{stars}{e}`",
+        )
+    };
+    cx.wrong_at(
+        Rule::Type,
+        at,
+        f"`..` gives the other fields of a `{shown}`, and this is a `{t}`: write `{stars}` before it",
+    )
 }
 
 // `base` as a place, or a value of `d` whose home and type arguments are its own but where a field
@@ -125,10 +209,12 @@ fn read(
         bind(cx, given);
         held(cx, at)
     };
+    let around = cx.beside(at);
     for p in taken {
         let of = again(cx, place);
         given.push(Init { name: p.name, value: cx.mk(Node::Field(of, p.name), p.ty) })
     };
+    cx.core.site = around;
     literal(cx, d, m, given)
 }
 
@@ -143,6 +229,7 @@ fn apart(
     at: NodeId,
 ) -> NodeId with Alloc, Panic {
     bind(cx, given);
+    let around = cx.beside(at);
     let on = match cx.core.get(at) {
         Node::Var(x) => {
             cx.here.moved.push(x);
@@ -163,11 +250,15 @@ fn apart(
         binders.push(x);
         given.push(Init { name, value: cx.mk(Node::Var(x), p.ty) })
     };
+    cx.core.site = around;
     let body = literal(cx, d, m, given);
     let binders = put(&mut cx.core.names, &binders);
     let pats = put(&mut cx.core.pats, &[Pat { data: d, variant: 0, binders }]);
     let arms = put(&mut cx.core.arms, &[Arm { pats, body }]);
-    cx.mk(Node::Match(MatchMode::Value, on, arms), m.ty)
+    let around = cx.beside(at);
+    let n = cx.mk(Node::Match(MatchMode::Value, on, arms), m.ty);
+    cx.core.site = around;
+    n
 }
 
 fn literal(cx: &mut Cx, d: DataId, m: Made, given: &Buf<Init>) -> NodeId with Alloc, Panic {

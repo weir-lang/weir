@@ -1,0 +1,462 @@
+// Where the declarations of a program are in its text. A row of elab/prog.weir has no place of its
+// own: an item's is read here off the row it was built from, and a part's off that row's part of its
+// name. Each is whole, from its first word to its end or its `;`, but a method, a function of its own
+// that its `impl` holds: that is its body. What lowering makes has the place of what it is made for: a
+// part with none in the text its item's, a closure's struct and handler the closure's.
+use std::buf::{Buf};
+use elab::cx::{Cx};
+use elab::emit::{Placing};
+use elab::hir;
+use elab::hir::{Atom, Extent, FnRow, NO_TEXT, Param, TBound, TParam, TypeId};
+use elab::name::{Name, SELF_PARAM};
+use elab::parts;
+use elab::prog::{HandlerText, Item, Order, PRELUDE};
+use elab::rows::{COPY};
+use elab::types::{CapParam, EffectId, Ty};
+use place::{Place};
+use table::{Span, rows};
+
+pub struct Spot: forget copy {
+    file: u32,
+    whole: Extent,
+    // Its name, where a part that is not written is of a method.
+    name: Extent,
+    recv: Extent,
+    params: Span<Param>,
+    tparams: Span<TParam>,
+    // Those of the `impl` that a method is in.
+    outer: Span<TParam>,
+    row: Span<Atom>,
+    ret: Option<TypeId>,
+    limit: Option<Extent>,
+    align: Extent,
+    // The types of a variant's fields that have no names.
+    fields: Span<TypeId>,
+    // The variants of an enum, the ops of an effect, and what a handler's clauses are read from.
+    variants: Span<hir::Variant>,
+    ops: Span<hir::Op>,
+    clauses: Span<hir::Clause>,
+    methods: Span<hir::Fn>,
+    consts: Span<hir::Const>,
+    // What the row of a handler or of a `canon` was read from.
+    from: From,
+}
+
+enum From: forget copy {
+    Other,
+    Handler(u32),
+    Impl(u32),
+    Effect(u32),
+}
+
+fn blank(file: u32, whole: Extent, name: Extent) -> Spot {
+    Spot {
+        file,
+        whole,
+        name,
+        recv: NO_TEXT,
+        params: Span::none(),
+        tparams: Span::none(),
+        outer: Span::none(),
+        row: Span::none(),
+        ret: None,
+        limit: None,
+        align: NO_TEXT,
+        fields: Span::none(),
+        variants: Span::none(),
+        ops: Span::none(),
+        clauses: Span::none(),
+        methods: Span::none(),
+        consts: Span::none(),
+        from: From::Other,
+    }
+}
+
+// The name `n`, which starts at byte `at`.
+fn named(cx: &Cx, n: Name, at: u32) -> Extent with Panic {
+    Extent { lo: at, hi: at +| cx.names.text(n).len().wrap::<u32>() }
+}
+
+// Where item `i`, the one printed at `o`, is; none for the prelude's, and for one that no text is of.
+pub fn spot(cx: &Cx, i: Item, o: Order) -> Option<Spot> with Panic {
+    if o.file == PRELUDE.file { return None };
+    // One past the byte the closure's text starts at.
+    if o.closure != 0 {
+        let lo = o.closure - 1;
+        let at = Extent { lo, hi: cx.hir.closures.get(&(o.file, lo)).copied() ?? o.closure };
+        return Some(blank(o.file, at, at))
+    };
+    // A copy of an item for a row is printed in the file that asks for it, and is where the item is.
+    match i {
+        Item::Fn(f) => {
+            let f = cx.prog.fn_of(f);
+            f.from.map(|r| Spot { outer: f.outer, ..function(cx, f.file.0, r) })
+        },
+        Item::Const(c) => {
+            let c = cx.prog.const_of(c);
+            let r = cx.hir.consts[usize::from(c.from)];
+            Some(Spot { ret: r.ty, ..blank(c.file.0, r.whole, named(cx, r.name, r.at)) })
+        },
+        Item::Limit(l) => {
+            let r = cx.hir.limits[usize::from(cx.prog.limits.at(l).from)];
+            Some(blank(o.file, r.whole, named(cx, r.name, r.at)))
+        },
+        Item::Handler(h) => match cx.prog.handler(h).from {
+            HandlerText::Handler(k) => Some(handler(cx, cx.prog.handler(h).file.0, k)),
+            HandlerText::Impl(k) => Some(impl_(cx, k)),
+            HandlerText::None => built(cx, o),
+        },
+        Item::Effect(e) => match cx.prog.effect(e).of_trait {
+            Some(t) => Some(trait_(cx, cx.prog.effect(e).file.0, t.text)),
+            None => built(cx, o),
+        },
+        Item::Canon(c) if cx.hir.files[usize::from(o.file)].items.len <= o.item => {
+            // That a type is `copy` gives, where the type's name is, or a copy's, where its handler is.
+            match cx.prog.handler(cx.prog.canon(c).handler).from {
+                HandlerText::Impl(k) if COPY < o.item => Some(impl_(cx, k)),
+                _ => built(cx, Order { item: o.part, part: 0, ..o }).map(
+                    |s| Spot { whole: s.name, tparams: Span::none(), ..s },
+                ),
+            }
+        },
+        _ => built(cx, o),
+    }
+}
+
+// The item of a file's text that `o` counts.
+fn built(cx: &Cx, o: Order) -> Option<Spot> with Panic {
+    let items = rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items);
+    Some(match *items.get(usize::from(o.item))? {
+        hir::Item::Struct(k) => {
+            let r = cx.hir.structs[usize::from(k)];
+            Spot {
+                params: r.fields,
+                tparams: r.tparams,
+                row: r.drop.map_or(Span::none(), |g| g.row),
+                align: r.attrs.align_at,
+                ..blank(o.file, r.whole, named(cx, r.name, r.at))
+            }
+        },
+        hir::Item::Enum(k) => {
+            let r = cx.hir.enums[usize::from(k)];
+            Spot {
+                tparams: r.tparams,
+                variants: r.variants,
+                align: r.attrs.align_at,
+                ..blank(o.file, r.whole, named(cx, r.name, r.at))
+            }
+        },
+        hir::Item::Effect(k) => {
+            let r = cx.hir.effects[usize::from(k)];
+            Spot {
+                tparams: r.tparams,
+                ops: r.ops,
+                from: From::Effect(k),
+                ..blank(o.file, r.whole, named(cx, r.name, r.at))
+            }
+        },
+        hir::Item::Trait(k) => trait_(cx, o.file, k),
+        hir::Item::Handler(k) => handler(cx, o.file, k),
+        hir::Item::Impl(k) => impl_(cx, k),
+        hir::Item::Fn(k) => function(cx, o.file, k),
+        _ => return None,
+    })
+}
+
+fn function(cx: &Cx, file: u32, r: FnRow) -> Spot with Panic {
+    let r = cx.hir.fn_row(r);
+    let name = named(cx, r.name, r.at);
+    // A method's own place is its body.
+    let name = if r.whole.lo <= r.at { r.whole } else { name };
+    Spot {
+        recv: r.recv_at,
+        params: r.params,
+        tparams: r.tparams,
+        row: r.row,
+        ret: r.ret,
+        limit: r.limit_at,
+        ..blank(file, r.whole, name)
+    }
+}
+
+fn handler(cx: &Cx, file: u32, k: u32) -> Spot with Panic {
+    let r = cx.hir.handlers[usize::from(k)];
+    Spot {
+        params: r.fields,
+        tparams: r.tparams,
+        row: r.row,
+        clauses: r.clauses,
+        from: From::Handler(k),
+        ..blank(file, r.whole, named(cx, r.name, r.at))
+    }
+}
+
+fn impl_(cx: &Cx, k: u32) -> Spot with Panic {
+    let r = cx.hir.impls[usize::from(k)];
+    let whole = Extent { lo: r.at, hi: r.end };
+    Spot {
+        tparams: r.tparams,
+        methods: r.methods,
+        consts: r.consts,
+        from: From::Impl(k),
+        ..blank(cx.hir.ty_place(r.ty).file, whole, whole)
+    }
+}
+
+fn trait_(cx: &Cx, file: u32, k: u32) -> Spot with Panic {
+    let r = cx.hir.traits[usize::from(k)];
+    let name = named(cx, r.name, r.at);
+    Spot { tparams: r.tparams, methods: r.methods, consts: r.consts, ..blank(file, r.whole, name) }
+}
+
+impl Spot {
+    pub fn place(self) -> Place {
+        self.at(self.whole)
+    }
+
+    fn at(self, e: Extent) -> Place {
+        Place { file: self.file, lo: e.lo, hi: e.hi }
+    }
+
+    // The `i`th parameter or field, `n`, a receiver being the first; and its type.
+    pub fn param(self, cx: &Cx, i: usize, n: Name) -> (Place, Place) with Panic {
+        let own = self.recv.hi != 0;
+        if n == SELF_PARAM && own { return (self.at(self.recv), self.at(self.recv)) };
+        let ps = rows(&cx.hir.params, self.params);
+        let i = if own { i.saturating_sub(1) } else { i };
+        let found = ps.get(i).filter(|p| p.name == n).or(ps.iter().find(|p| p.name == n));
+        // One that Core W must call something else, as `rc`, is found by where it stands.
+        let Some(p) = found.or(ps.get(i)) else { return (self.place(), self.place()) };
+        let at = self.at(p.whole);
+        (at, p.ty.map_or(at, |t| cx.hir.ty_place(t)))
+    }
+
+    pub fn tparam(self, cx: &Cx, n: Name) -> Place with Panic {
+        match self.tparam_row(cx, n) {
+            Some(p) => self.at(p.whole),
+            None => self.at(self.name),
+        }
+    }
+
+    fn tparam_row(self, cx: &Cx, n: Name) -> Option<TParam> with Panic {
+        for ps in [self.tparams, self.outer] {
+            for p in rows(&cx.hir.tparams, ps) { if p.name == n { return Some(*p) } }
+        };
+        None
+    }
+
+    // The paths of the `drops` bound, or of the `reflect` one, of type parameter `n`.
+    pub fn bound_names(self, cx: &Cx, n: Name, drops: Bool) -> Buf<Place> with
+        Alloc,
+        Panic,
+        Placing,
+    {
+        let ps = self.tparam_row(cx, n) ?? return Buf::new();
+        for b in rows(&cx.hir.bounds, ps.bounds) {
+            match *b {
+                TBound::Drops(of) if drops => return self.paths(cx, of),
+                TBound::Reflect(_, of) if !drops => return self.paths(cx, of),
+                _ => (),
+            }
+        };
+        Buf::new()
+    }
+
+    // The bound of type parameter `n` by the trait `e`.
+    pub fn bound(self, cx: &Cx, n: Name, e: EffectId) -> Place with Panic, Placing {
+        self.trait_bound(cx, n, e) ?? self.tparam(cx, n)
+    }
+
+    fn trait_bound(self, cx: &Cx, n: Name, e: EffectId) -> Option<Place> with Panic, Placing {
+        let p = self.tparam_row(cx, n)?;
+        let of = cx.prog.effect(e).name;
+        for b in rows(&cx.hir.bounds, p.bounds) {
+            let TBound::Trait(q, _, _) = *b else { continue };
+            if cx.hir.last(q).0 == of { return Some(self.path(cx, q)) }
+        };
+        None
+    }
+
+    fn atom(self, cx: &Cx, c: CapParam) -> Option<Atom> with Panic {
+        let atoms = rows(&cx.hir.atoms, self.row);
+        for a in atoms {
+            if a.name == Some(c.name) || a.name.is_none() && cx.hir.last(a.effect).0 == c.name {
+                return Some(*a)
+            }
+        };
+        // An atom whose name another took has one of its own.
+        let of = cx.prog.effect(c.effect).name;
+        for a in atoms { if a.name.is_none() && cx.hir.last(a.effect).0 == of { return Some(*a) } };
+        for a in atoms { if self.brought(cx, *a, c.effect).is_some() { return Some(*a) } };
+        // `F::E`, a row that stands for what `F` performs.
+        let head = cx.names.text(c.name).strip_prefix(b"__row_")?;
+        for a in atoms {
+            let segs = rows(&cx.hir.names, a.effect.segs);
+            if segs.len() == 2 && cx.names.text(segs[0]) == head { return Some(*a) }
+        };
+        None
+    }
+
+    // The atom of `e` that the named row `a` stands for, where `a` is one.
+    fn brought(self, cx: &Cx, a: Atom, e: EffectId) -> Option<Atom> with Panic {
+        let parts = cx.prog.row_at(self.file, a.at);
+        parts.iter().find(|p| p.effect == e).map(|p| p.atom)
+    }
+
+    // The bound that the atom of capability `c` writes; one of a named row's is at the row's name.
+    pub fn cap_bound(self, cx: &Cx, c: CapParam) -> Option<Place> with Panic {
+        let a = self.atom(cx, c)?;
+        if let Some(p) = self.brought(cx, a, c.effect) {
+            if p.bound.whole.hi == 0 { return None };
+            return Some(self.at(Extent { lo: a.at, hi: a.end }))
+        };
+        if a.bound.whole.hi == 0 { None } else { Some(self.at(a.bound.whole)) }
+    }
+
+    // The atom of a trait's method's row that names the effect `e`.
+    pub fn row_atom(self, cx: &Cx, e: EffectId) -> Place with Panic {
+        let of = cx.prog.effect(e).name;
+        for a in rows(&cx.hir.atoms, self.row) {
+            if cx.hir.last(a.effect).0 == of || self.brought(cx, *a, e).is_some() {
+                return self.at(Extent { lo: a.at, hi: a.end })
+            }
+        };
+        self.place()
+    }
+
+    // Capability `c` of its row: the atom it is, or the bound that asks for it.
+    pub fn cap(self, cx: &Cx, c: CapParam) -> Place with Panic, Placing {
+        if let Some(a) = self.atom(cx, c) { return self.at(Extent { lo: a.at, hi: a.end }) };
+        if let Some(&t) = cx.types.tys(c.args).first() {
+            if let Ty::Param(n) = cx.types.get(t) {
+                if let Some(p) = self.trait_bound(cx, n, c.effect) { return p }
+            }
+        };
+        self.at(self.name)
+    }
+
+    // Its result's type, or what stands for one not written.
+    pub fn ret(self, cx: &Cx) -> Place with Panic {
+        self.ret.map_or(self.at(self.name), |t| cx.hir.ty_place(t))
+    }
+
+    // Its limit.
+    pub fn limit(self) -> Place {
+        self.at(self.limit ?? self.name)
+    }
+
+    // The variant that the program calls `n`, whose named fields are its parameters.
+    pub fn variant(self, cx: &Cx, n: Name) -> Spot with Panic {
+        for v in rows(&cx.hir.variants, self.variants) {
+            if v.name == n {
+                let to = blank(self.file, v.whole, v.whole);
+                return Spot { params: v.named, fields: v.positional, ..to }
+            }
+        };
+        self
+    }
+
+    // The fields of a variant: their types, or each with its name.
+    pub fn fields(self, cx: &Cx) -> Buf<Place> with Alloc, Panic {
+        let out: Buf<Place> = Buf::new();
+        for &t in rows(&cx.hir.type_lists, self.fields) { out.push(cx.hir.ty_place(t)) };
+        for p in rows(&cx.hir.params, self.params) { out.push(self.at(p.whole)) };
+        out
+    }
+
+    // The op, or a trait's method or `const`, `n`.
+    pub fn op(self, cx: &Cx, n: Name) -> Spot with Panic {
+        for o in rows(&cx.hir.ops, self.ops) {
+            if o.name == n {
+                return Spot { params: o.params, ret: o.ret, ..blank(self.file, o.whole, o.whole) }
+            }
+        };
+        self.method(cx, n)
+    }
+
+    // The `i`th clause, or an impl's method, for the op `n`.
+    pub fn clause(self, cx: &Cx, i: usize, n: Name) -> Spot with Panic {
+        let cs = rows(&cx.hir.clauses, self.clauses);
+        let found = cs.get(i).filter(|c| c.op == n).or(cs.iter().find(|c| c.op == n));
+        let Some(c) = found else { return self.method(cx, n) };
+        Spot { params: c.params, ret: c.ret, ..blank(self.file, c.whole, c.whole) }
+    }
+
+    fn method(self, cx: &Cx, n: Name) -> Spot with Panic {
+        for m in rows(&cx.hir.fns, self.methods) {
+            if m.name == n {
+                return Spot {
+                    recv: m.recv_at,
+                    params: m.params,
+                    row: m.row,
+                    ret: m.ret,
+                    ..blank(self.file, m.whole, m.whole)
+                }
+            }
+        };
+        for c in rows(&cx.hir.consts, self.consts) {
+            if c.name == n { return Spot { ret: c.ty, ..blank(self.file, c.whole, c.whole) } }
+        };
+        self
+    }
+
+    // The effects that an effect includes.
+    pub fn parents(self, cx: &Cx) -> Buf<Place> with Alloc, Panic, Placing {
+        let From::Effect(k) = self.from else { return Buf::new() };
+        self.paths(cx, cx.hir.effects[usize::from(k)].parents)
+    }
+
+    fn paths(self, cx: &Cx, ps: Span<hir::Path>) -> Buf<Place> with Alloc, Panic, Placing {
+        let out: Buf<Place> = Buf::new();
+        for &p in rows(&cx.hir.paths, ps) { out.push(self.path(cx, p)) };
+        out
+    }
+
+    fn path(self, cx: &Cx, p: hir::Path) -> Place with Panic, Placing {
+        Place { file: self.file, ..parts::whole(cx, p) }
+    }
+
+    // Its `align(…)`.
+    pub fn align(self) -> Place {
+        self.at(self.align)
+    }
+
+    // The type arguments that an `impl` gives its handler: its own type parameters, or what the
+    // one it names is given.
+    pub fn targs(self, cx: &Cx) -> Buf<Place> with Alloc, Panic {
+        let out: Buf<Place> = Buf::new();
+        let From::Impl(k) = self.from else { return out };
+        if cx.hir.impls[usize::from(k)].alias.is_some() { return out };
+        for p in rows(&cx.hir.tparams, self.tparams) { out.push(self.at(p.whole)) };
+        out
+    }
+
+    // The arguments of what a handler is for: those written, or an `impl`'s type and its trait's.
+    pub fn args(self, cx: &Cx) -> Buf<Place> with Alloc, Panic {
+        let out: Buf<Place> = Buf::new();
+        match self.from {
+            From::Handler(k) => {
+                let args = cx.hir.handlers[usize::from(k)].args;
+                for &t in rows(&cx.hir.type_lists, args) { out.push(cx.hir.ty_place(t)) }
+            },
+            From::Impl(k) => {
+                let r = cx.hir.impls[usize::from(k)];
+                out.push(cx.hir.ty_place(r.ty));
+                if let Some((_, args)) = r.of {
+                    for &t in rows(&cx.hir.type_lists, args) { out.push(cx.hir.ty_place(t)) }
+                };
+                for &(_, t) in rows(&cx.hir.assocs, r.types) { out.push(cx.hir.ty_place(t)) }
+            },
+            _ => (),
+        };
+        out
+    }
+
+    // The trait an `impl` is of, and the named one it is where it names one.
+    pub fn canon(self, cx: &Cx) -> (Place, Place) with Panic, Placing {
+        let From::Impl(k) = self.from else { return (self.place(), self.place()) };
+        let r = cx.hir.impls[usize::from(k)];
+        let (of, to) = (r.of.map(|(p, _)| self.path(cx, p)), r.alias.map(|p| self.path(cx, p)));
+        (of ?? self.place(), to ?? self.place())
+    }
+}

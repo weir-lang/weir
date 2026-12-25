@@ -1,28 +1,39 @@
 // Names, places and what is done to them (docs/surface.md §5, §10): a field, a dereference, a
 // borrow, an assignment.
 use std::buf::{Buf};
+use std::bytes::{is_ascii_digit};
 use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
 use ast::{Mutability};
 use builtin::{Generational, Op};
-use elab::cap::{panic_cap};
+use diag::{Diagnostic, FixClass};
+use elab::builtin::{is_type};
+use elab::cap::{need_panic};
 use elab::constant;
-use elab::call::{weaken};
-use elab::core::{Call, Callee, Cap, Node, NodeId};
-use elab::cx::{Cx};
+use elab::call::{weaken, whole_fn};
+use elab::core::{Call, Callee, Node, NodeId};
+use elab::cx::{Cx, Reflected};
+use elab::emit::{order_of};
+use elab::fault::{Rule};
 use elab::hir;
-use elab::hir::{Expr, ExprId, Path};
+use elab::hir::{Expr, ExprId, Pat, PatId, Path};
 use elab::lower::{expr};
 use elab::make;
-use elab::name::{Name, SELF, SELF_PARAM, SELF_TY};
+use elab::make::{is_positional};
+use elab::name::{Fresh, Name, SELF, SELF_PARAM, SELF_TY, WILD};
+use elab::naming;
+use elab::naming::{Sought};
 use elab::op;
-use elab::prog::{Head, Item};
+use elab::prog::{Head, Item, PRELUDE, Shape};
 use elab::reflect;
 use elab::scope::{Resolved};
+use elab::show;
 use elab::sig::{head};
-use elab::types::{Binds, ConstId, DataId, NO_TYS, Region, Ty, TyId, UNIT, USIZE};
+use elab::types::{Binds, ConstId, DataId, NO_TYS, Region, Ty, TyId, UNIT, USIZE, WRONG};
 use elab::trait_call;
+use elab::uses;
 use elab::view;
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 
@@ -40,35 +51,111 @@ pub fn exclusive(u: Use) -> Bool {
     u is Use::Borrow(Mutability::Mut) | Use::Assign
 }
 
-// A name as a value, written at byte `at`.
-pub fn name(cx: &mut Cx, n: Name, at: u32, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+// A name as a value.
+pub fn name(cx: &mut Cx, n: Name, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
     let n = if n == SELF { SELF_PARAM } else { n };
     if let Some(l) = cx.local(n) {
         if let Ty::Owner(_, _) = cx.form_of(l.ty) { cx.here.moved.push(l.core) };
+        uses::local(cx, n, cx.hir.site);
         let v = cx.mk(Node::Var(l.core), l.ty);
         return cx.expect(want, v)
     };
     // A handler's state is no value: only its fields are read (`state`).
     if n == SELF_PARAM { return cx.mk(Node::Var(SELF), UNIT) };
     let found = cx.scopes.item(&cx.names, cx.here.file, n);
-    if let Some(i) = found { cx.whole(i) };
+    if let Some(i) = found {
+        cx.whole(i);
+        uses::item(cx, n, cx.hir.site, i)
+    };
+    if let Some(w) = want { if let Some(v) = shadowed(cx, n, found, w) { return v } };
     match found {
         Some(Item::Variant(d, i)) => return make::variant(cx, d, i, None, None, want),
         Some(Item::Const(c)) => return constant(cx, c, want),
+        Some(Item::Fn(f)) if cx.prog.is_static(f) => { return whole_fn(cx, f, Span::none(), want) },
         _ => (),
     };
+    if let Some(b) = reflect::binder(cx, n) { return bound(cx, b) };
+    // A capability is no value: Core W tells of one used so.
+    if cx.here.caps.iter().any(|c| c.name == Some(n)) { return cx.mk(Node::Var(n), WRONG) };
     if let Some(v) = expected(cx, None, n, want) { return v };
+    let of_self = if n == SELF_TY && found.is_none() { own(cx) } else { None };
     let count = match found {
         Some(Item::Fn(f)) => {
             let sig = cx.prog.fn_of(f);
             sig.params.count()
         },
-        Some(Item::Data(d)) => cx.prog.fields_of(d).count(),
-        None if n == SELF_TY => cx.prog.fields_of(own(cx)).count(),
-        _ => cx.later_of("the name", n),
+        Some(Item::Data(d)) if is_positional(cx, d) => cx.prog.fields_of(d).count(),
+        _ => if let Some(d) = of_self {
+            cx.prog.fields_of(d).count()
+        } else {
+            unnamed(cx, n);
+            return cx.nothing()
+        },
     };
-    let f = function(cx, n, at, count);
+    let f = function(cx, n, count);
     expr(cx, f, want)
+}
+
+// Tells that `n`, the expression being lowered, is no value in scope.
+fn unnamed(cx: &mut Cx, n: Name) with Alloc, Panic {
+    let at = cx.hir.site;
+    if cx.scopes.item(&cx.names, cx.here.file, n).is_none() && naming::ambiguous(cx, n, at) {
+        return
+    };
+    let hint = naming::variant_hint(cx, None, n);
+    let text = String::from_fmt(f"`{show::name(cx, n)}` is not in scope{hint}");
+    if hint.is_empty() {
+        naming::lacks(cx, n, at, Sought::Value, &text)
+    } else {
+        cx.fault(Rule::Name, at, &text)
+    }
+}
+
+// Tells that a `comptime` binder is no value.
+fn bound(cx: &mut Cx, b: Reflected) -> NodeId with Alloc, Panic {
+    let n = show::name(cx, b.name);
+    if b.field {
+        return cx.wrong(
+            Rule::Type,
+            f"`{n}` is a field binder: write `x.[{n}]`, `{n}.name` or `{n}.index`",
+        )
+    };
+    cx.wrong(
+        Rule::Type,
+        f"`{n}` is a variant binder: write `[{n}](p)`, `{n}.fields()`, `{n}.name` or `{n}.index`; the variant itself is `[{n}] {{}}` where no variant of the type has a payload field, else `[{n}] {{ [f]: e }}` builds it from a value per field",
+    )
+}
+
+// Refuses `n` alone where it is the prelude's or a built-in type's name, `found`, and the enum
+// `want` expects has a variant of its own of that name.
+pub fn shadowed(cx: &mut Cx, n: Name, found: Option<Item>, want: TyId) -> Option<NodeId> with
+    Alloc,
+    Panic,
+{
+    let form = cx.form_of(want);
+    while let Ty::Borrow(_, t, _) = form { form = cx.form_of(t) };
+    let Ty::Named(d, _, _) = form else { return None };
+    let own = cx.prog.variant(d, cx.prog.variant_named(d, n)?);
+    if own.core == n { return None };
+    let text = show::name(cx, n);
+    let what = match found {
+        Some(Item::Variant(p, _)) if cx.prog.data(p).order.file == PRELUDE.file => {
+            String::from_fmt(f"the prelude's `{show::name(cx, cx.prog.data(p).name)}::{text}`")
+        },
+        Some(i) if order_of(cx, i).is_none() => String::from_fmt(f"the prelude's `{text}`"),
+        None if is_type(cx.names.text(n)) => String::from_fmt(f"the built-in type `{text}`"),
+        _ => return None,
+    };
+    let e = show::item(cx, Item::Data(d));
+    let at = cx.spelled(n, cx.hir.site);
+    let d = Diagnostic::error(
+        Rule::Type.name(),
+        at,
+        f"`{text}` here is {what}, but a `{e}` is expected, whose own variant `{text}` is written `{e}::{text}`",
+    );
+    let d = d.fix(f"write `{e}::{text}`", FixClass::Applicable, at, f"{e}::{text}");
+    cx.report(d);
+    Some(cx.nothing())
 }
 
 // The variant `n` of the enum expected, written `of::n` or alone, which no name in scope is.
@@ -82,35 +169,35 @@ fn expected(cx: &mut Cx, of: Option<Name>, n: Name, want: Option<TyId>) -> Optio
     let Ty::Named(d, _, _) = form else { return None };
     if let Some(e) = of { if cx.prog.data(d).name != e { return None } };
     let i = cx.prog.variant_named(d, n)?;
+    if of.is_none() { uses::item(cx, n, cx.hir.site, Item::Variant(d, i)) };
     Some(make::variant(cx, d, i, None, None, want))
 }
 
 // `|a, …| n(a, …)`, what a function's or a tuple struct's name is as a value: a closure written
-// where the name is, at byte `at`.
-fn function(cx: &mut Cx, n: Name, at: u32, count: usize) -> ExprId with Alloc, Panic {
+// where the name is.
+fn function(cx: &mut Cx, n: Name, count: usize) -> ExprId with Alloc, Panic {
     let params: Buf<(hir::PatId, Option<hir::TypeId>)> = Buf::new();
     let args: Buf<ExprId> = Buf::new();
     for i in 0..count {
         let t = String::from_fmt(f"__f{i}");
         let a = cx.names.of(t.as_bytes());
-        params.push((cx.hir.pat(hir::Pat::Bind(a)), None));
-        args.push(cx.hir.expr(Expr::Name(a), 0))
+        params.push((cx.hir.made_pat(hir::Pat::Bind(a)), None));
+        args.push(cx.hir.made(Expr::Name(a)))
     };
-    let callee = cx.hir.expr(Expr::Name(n), 0);
+    let callee = cx.hir.made(Expr::Name(n));
     let args = put(&mut cx.hir.expr_lists, &args);
     let call = Expr::Call(hir::Call { callee, targs: None, caps: None, args });
-    let body = cx.hir.expr(call, at);
+    let body = cx.hir.made(call);
     let params = put(&mut cx.hir.binders, &params);
     let regions = Span::none();
     let moves = Span::none();
     let c = hir::Closure { regions, params, ret: None, row: None, moves, body };
-    cx.hir.expr(Expr::Closure(c), 0)
+    cx.hir.made(Expr::Closure(c))
 }
 
-// The struct or enum `Self` names.
-pub fn own(cx: &Cx) -> DataId with Panic, Refuse {
-    if let Some(t) = cx.here.self_ty { if let Ty::Named(d, _, _) = cx.types.get(t) { return d } };
-    cx.later("`Self` of this type")
+// The struct or enum `Self` names, if it is one.
+pub fn own(cx: &Cx) -> Option<DataId> with Panic {
+    if let Ty::Named(d, _, _) = cx.types.get(cx.here.self_ty?) { Some(d) } else { None }
 }
 
 // The variant `Self::V` names.
@@ -128,7 +215,10 @@ pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Alloc, Pani
     let of_self = segs.len() == 2 && segs[0] == SELF_TY;
     if let Some((d, i)) = own_variant(cx, p) { return make::variant(cx, d, i, None, None, want) };
     let of = if of_self {
-        let t = cx.here.self_ty.expect("`Self` is written in an `impl` or a trait");
+        let Some(t) = cx.here.self_ty else {
+            naming::path(cx, p);
+            return cx.nothing()
+        };
         head(cx, t)
     } else {
         match cx.resolve(p) {
@@ -136,6 +226,9 @@ pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Alloc, Pani
                 return make::variant(cx, d, i, None, None, want)
             },
             Some(Resolved::Item(Item::Const(c))) => return constant(cx, c, want),
+            Some(Resolved::Item(Item::Fn(f))) if cx.prog.is_static(f) => {
+                return whole_fn(cx, f, Span::none(), want)
+            },
             Some(Resolved::Member(Item::Data(d), _)) => Some(Head::Data(d)),
             Some(Resolved::Builtin(of, _)) => Some(Head::Builtin(of)),
             _ => None,
@@ -154,12 +247,59 @@ pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Alloc, Pani
         let e = rows(&cx.hir.names, p.segs)[0];
         if let Some(v) = expected(cx, Some(e), n, want) { return v }
     };
-    trait_call::constant(cx, p, want) ?? cx.later_of("the path to", n)
+    let first = rows(&cx.hir.names, p.segs)[0];
+    let found = cx.resolve(p);
+    if of_self
+        || found is Some(Resolved::Member(_, _) | Resolved::Builtin(_, _))
+        || trait_call::is_param(cx, p)
+    {
+        if let Some(n) = trait_call::constant(cx, p, want) { return n }
+    };
+    // Core W tells of a trait's `const` that the type has not.
+    if !of_self && p.segs.len == 2 && !(found is Some(_)) {
+        let hint = naming::variant_hint(cx, Some(first), n);
+        if !hint.is_empty() {
+            let (at, first) = (naming::segment(cx, p, 0), show::name(cx, first));
+            return cx.wrong_at(Rule::Name, at, f"`{first}` is not in scope{hint}")
+        }
+    };
+    if let Some(Resolved::Item(_)) = found {
+        let (at, n) = (naming::last(cx, p), show::name(cx, n));
+        return cx.wrong_at(Rule::Name, at, f"`{n}` is not a value")
+    };
+    naming::path(cx, p);
+    cx.nothing()
 }
 
-pub fn constant(cx: &mut Cx, c: ConstId, want: Option<TyId>) -> NodeId with Alloc, Panic {
-    let n = cx.mk(Node::Const(c), cx.prog.const_of(c).ty);
+pub fn constant(cx: &mut Cx, c: ConstId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let ty = cx.prog.const_of(c).ty;
+    if let Some((d, i)) = empty_variant(cx, c) {
+        cx.here.matched.push(c);
+        // Its type may have a home, which each use has its own of.
+        let here = cx.ambient();
+        let home = cx.infer.fresh_region(here);
+        let ty = cx.types.rehomed(ty, Region::Ambient, home);
+        let n = make::variant(cx, d, i, None, None, Some(ty));
+        return cx.expect(want, n)
+    };
+    let n = cx.mk(Node::Const(c), ty);
     cx.expect(want, n)
+}
+
+// The variant that holds nothing that `const` `c` is written as, where its type is not frozen
+// (docs/core.md W-Const clause 1): each use of the `const` is the variant's.
+fn empty_variant(cx: &mut Cx, c: ConstId) -> Option<(DataId, u32)> with Alloc, Panic {
+    let of = cx.prog.const_of(c);
+    let Ty::Named(d, _, _) = cx.types.get(of.ty) else { return None };
+    let v = match cx.hir.get(cx.hir.consts[usize::from(of.from)].init?) {
+        Expr::Name(v) => v,
+        Expr::Path(p) => cx.hir.last(p).0,
+        _ => return None,
+    };
+    let i = cx.prog.variant_named(d, v)?;
+    let row = cx.prog.variant(d, i);
+    if !cx.types.tys(row.fields).is_empty() { return None };
+    if constant::is_frozen(cx, of.ty, &mut Buf::new()) { None } else { Some((d, i)) }
 }
 
 // `e` as a place under `u`; an expression that is none is lowered as a value.
@@ -169,6 +309,7 @@ pub fn place(cx: &mut Cx, e: ExprId, u: Use, want: Option<TyId>) -> NodeId with
     Refuse,
 {
     let moved = cx.here.moved.len();
+    let around = replace(&mut cx.core.site, Some(e));
     let n = match cx.hir.get(e) {
         Expr::Field(b, f) => field(cx, b, f, u, want),
         Expr::Unary(hir::UnOp::Deref, x) => deref(cx, x, u, want),
@@ -178,6 +319,7 @@ pub fn place(cx: &mut Cx, e: ExprId, u: Use, want: Option<TyId>) -> NodeId with
         },
         _ => expr(cx, e, want),
     };
+    cx.core.site = around;
     // Naming a place reads nothing out of it.
     if cx.core.is_place(n) { cx.here.moved.truncate(moved) };
     n
@@ -215,8 +357,7 @@ pub fn one_deref(cx: &mut Cx, n: NodeId) -> NodeId with Alloc, Panic {
 
 // The call of built-in `o`, which traps under the `Panic` in scope.
 fn trapping(cx: &mut Cx, o: Op, args: &[NodeId], ty: TyId) -> NodeId with Alloc, Panic {
-    let caps: Buf<Cap> = Buf::new();
-    if let Some(c) = panic_cap(cx) { caps.push(c) };
+    let caps = [need_panic(cx)];
     let caps = cx.cap_list(&caps);
     let args = cx.list(args);
     cx.mk(Node::Call(Call { callee: Callee::Op(o), targs: NO_TYS, caps, args }), ty)
@@ -231,7 +372,7 @@ fn field(cx: &mut Cx, b: ExprId, f: Name, u: Use, want: Option<TyId>) -> NodeId 
     if let Some(n) = reflect::query(cx, b, f, want) { return n };
     if let Some(n) = state(cx, b, f) { return cx.expect(want, n) };
     let base = base(cx, b, u);
-    let n = project(cx, base, f);
+    let n = project(cx, base, b, f);
     cx.expect(want, n)
 }
 
@@ -255,7 +396,10 @@ fn state(cx: &mut Cx, b: ExprId, f: Name) -> Option<NodeId> with Alloc, Panic {
 // reference that is no place is bound first.
 pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse {
     if let Expr::Index(x, _) = cx.hir.get(b) {
-        if let Some(n) = view::elem(cx, b, x, u) { return n }
+        let around = replace(&mut cx.core.site, Some(b));
+        let n = view::elem(cx, b, x, u);
+        cx.core.site = around;
+        if let Some(n) = n { return n }
     };
     let starred = if let Expr::Unary(hir::UnOp::Deref, g) = cx.hir.get(b) { Some(g) } else { None };
     let n = if let Some(g) = starred {
@@ -265,14 +409,16 @@ pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse 
         place(cx, b, u, None)
     };
     if let Ty::Gen(_, t) = cx.form(n) {
-        let caps: Buf<Cap> = Buf::new();
-        if let Some(c) = panic_cap(cx) { caps.push(c) };
+        let caps = [need_panic(cx)];
         let caps = cx.cap_list(&caps);
         return cx.mk(Node::Deref(n, caps), t)
     };
     if starred.is_some() {
+        let around = replace(&mut cx.core.site, Some(b));
         let n = cx.hoist(n);
-        return one_deref(cx, n)
+        let to = one_deref(cx, n);
+        cx.core.site = around;
+        return to
     };
     match cx.form(n) {
         Ty::Borrow(_, _, _) => cx.hoist(n),
@@ -280,15 +426,35 @@ pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse 
     }
 }
 
-// `n.f`, through every borrow, as Core W projects.
-pub fn project(cx: &mut Cx, n: NodeId, f: Name) -> NodeId with Alloc, Panic, Refuse {
+// `n.f`, `n` written `b`, through every borrow, as Core W projects.
+fn project(cx: &mut Cx, n: NodeId, b: ExprId, f: Name) -> NodeId with Alloc, Panic, Refuse {
+    let at = naming::stepped(cx, b, f);
     let t = cx.infer.shallow(&cx.types, cx.ty(n));
     while let Some(u) = target(cx, t) { t = cx.infer.shallow(&cx.types, u) };
     // A view's one field.
     if let Ty::Slice(_) = cx.types.get(t) { return cx.mk(Node::Field(n, f), USIZE) };
-    let Ty::Named(d, home, args) = cx.types.get(t) else { cx.later("a field of this type") };
-    let Some(row) = cx.prog.field_named(d, f) else { cx.later("a field of an enum") };
-    let ty = member(cx, d, home, args, row.param.ty);
+    let found = match cx.types.get(t) {
+        Ty::Wrong => return cx.nothing(),
+        Ty::Var(_) if cx.infer.lit(&cx.types, t).is_none() => cx.later("a field of this type"),
+        Ty::Named(d, home, args) => cx.prog.field_named(d, f).map(|f| (d, home, args, f.param.ty)),
+        _ => None,
+    };
+    let Some((d, home, args, of)) = found else {
+        let text = match cx.types.get(t) {
+            Ty::Named(d, _, _) if cx.prog.data(d).shape is Shape::Struct(_) => {
+                let (of, name) = (show::item(cx, Item::Data(d)), naming::field_text(cx, f));
+                let dot = if is_ascii_digit(name.as_bytes()[0]) { "." } else { "" };
+                String::from_fmt(f"`{of}` has no field `{dot}{name}`")
+            },
+            _ => String::from_fmt(f"`{show::shown(cx, t)}` has no fields"),
+        };
+        let whole = Place { lo: cx.hir.place(b).lo, ..at };
+        naming::lacks(cx, f, whole, Sought::Field, &text);
+        return cx.nothing()
+    };
+    naming::field_visible(cx, d, f, at);
+    uses::field(cx, d, f, at);
+    let ty = member(cx, d, home, args, of);
     cx.mk(Node::Field(n, f), ty)
 }
 
@@ -328,6 +494,9 @@ pub fn borrow(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> Node
 {
     if let Some(n) = view::borrow(cx, m, x, want) { return n };
     let inner = match elab::lower::wanted_form(cx, want) {
+        // No value is a slice: where a view is wanted, what `x` makes is viewed.
+        Some(Ty::Borrow(_, u, _)) if cx.hir.get(x) is Expr::Try(_)
+            && cx.form_of(u) is Ty::Slice(_) => None,
         Some(Ty::Borrow(_, u, _)) => Some(u),
         _ => None,
     };
@@ -353,12 +522,40 @@ pub fn derefs(cx: &mut Cx, n: NodeId, k: usize) -> NodeId with Alloc, Panic {
     n
 }
 
+// `(p, q) = v`: `{ let (__b1, __b2) = v; p = __b1; q = __b2; }`, `v` evaluated whole before the first
+// place is written.
+fn apart(cx: &mut Cx, places: Span<ExprId>, v: ExprId) -> NodeId with Alloc, Panic, Refuse {
+    let whole = cx.hir.site;
+    let parts: Buf<PatId> = Buf::new();
+    let stmts: Buf<hir::Stmt> = Buf::new();
+    for i in 0..places.count() {
+        let p = cx.hir.nth(places, i);
+        let at = cx.hir.place(p);
+        let drops = if let Expr::Name(n) = cx.hir.get(p) { n == WILD } else { false };
+        if drops {
+            parts.push(cx.hir.pat(Pat::Wild, at));
+            continue
+        };
+        let part = cx.temp_name(Fresh::Borrow);
+        parts.push(cx.hir.pat(Pat::Bind(part), at));
+        let value = cx.hir.expr(Expr::Name(part), at);
+        stmts.push(hir::Stmt::Expr(cx.hir.expr(Expr::Assign(None, p, value), at)))
+    };
+    let parts = put(&mut cx.hir.pat_lists, &parts);
+    let taken = hir::Stmt::LetPat(cx.hir.pat(Pat::Tuple(parts), whole), None, v, None);
+    stmts.insert(0, taken);
+    let b = hir::Block { stmts: put(&mut cx.hir.stmts, &stmts), tail: None };
+    let b = cx.hir.expr(Expr::Block(b), whole);
+    expr(cx, b, None)
+}
+
 // `p = v`, `p op= v`: the latter is `p = p op v`.
 pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeId with
     Alloc,
     Panic,
     Refuse,
 {
+    if let (Expr::Tuple(places), None) = (cx.hir.get(p), o) { return apart(cx, places, v) };
     if let Expr::Index(x, i) = cx.hir.get(p) { return view::assign(cx, o, x, i, v) };
     if let Some(n) = view::assign_field(cx, o, p, v) { return n };
     if let Some(o) = o {
@@ -389,9 +586,9 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
             cx.unify(t, cx.ty(value));
             // The value replaced is discarded as a statement's is.
             let old = trapping(cx, Op::Gen(Generational::Set), &[n, value], t);
-            let old = cx.hir.expr(Expr::Lowered(old.0), 0);
+            let old = cx.hir.made(Expr::Lowered(old.0));
             let stmts = put(&mut cx.hir.stmts, &[hir::Stmt::Expr(old)]);
-            let whole = cx.hir.expr(Expr::Block(hir::Block { stmts, tail: None }), 0);
+            let whole = cx.hir.made(Expr::Block(hir::Block { stmts, tail: None }));
             return expr(cx, whole, None)
         };
         let n = cx.hoist(n);
@@ -399,7 +596,9 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
         if cx.core.is_place(n) { cx.here.moved.truncate(moved) };
         n
     } else {
-        place(cx, p, Use::Assign, None)
+        let n = place(cx, p, Use::Assign, None);
+        if let Expr::Name(_) = cx.hir.get(p) { uses::assigned(cx, cx.hir.place(p)) };
+        n
     };
     let value = expr(cx, v, Some(cx.ty(to)));
     let value = weaken(cx, cx.ty(to), Span::none(), value);
@@ -448,7 +647,8 @@ pub fn leaves_owner(cx: &Cx, t: TyId) -> Bool with Panic {
 // Whether `t` is `copy`, an `&mut` being as `muts` says.
 fn copies(cx: &Cx, t: TyId, muts: Bool) -> Bool with Panic {
     match cx.form_of(t) {
-        Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Fixed(_) => true,
+        Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Wrong => true,
+        Ty::Fixed(_) => true,
         Ty::Float(_) | Ty::Simd(_, _) | Ty::Mask(_, _) | Ty::Ptr(_, _) | Ty::RRef(_, _) => true,
         Ty::Gen(_, _) | Ty::Fn(_) => true,
         Ty::Borrow(m, _, _) => muts || m == Mutability::Shared,

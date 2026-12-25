@@ -1,0 +1,931 @@
+// The tests of a tree (`elab::tree`) as Core W, by the kind of value that each is of, and what is
+// said of a pattern that no value of the type matched is.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq};
+use std::string::{Display, String};
+use ast;
+use ast::{MatchMode, Mutability};
+use builtin::{Array, Op};
+use elab::call;
+use elab::chain::{all};
+use elab::control::{join};
+use elab::core::{Arm, Node, NodeId, Pat, Stmt, Written};
+use elab::cover::{shape, text_kind};
+use elab::cx::{Cx};
+use elab::emitting::{Emit, Held, Rebuild};
+use elab::fault::{Rule};
+use elab::hir;
+use elab::hir::{Expr, ExprId};
+use elab::leaves::{guard, leaf};
+use elab::lower::{expr};
+use elab::name::{Name, STRING, WILD};
+use elab::op::{starred};
+use elab::pattern::{Alt, IntCase, IntTest, Match, OccId, ROOT, ResolvedId, Seen, Slot, Step};
+use elab::pattern::{Tree, TreeId};
+use elab::place;
+use elab::place::{is_copy, member};
+use elab::prog::{Item};
+use elab::resolve::{not_a_borrow};
+use elab::show;
+use elab::show::{shown, shown_open};
+use elab::slices;
+use elab::tree::{IN_TURN};
+use elab::types::{BOOL, BYTES, DataId, Len, NEVER, Region, STR, Ty, TyId, USIZE, WRONG};
+use elab::wide::{Domain, Wide};
+use diag::{Diagnostic, Fix, FixClass};
+use place::{Place};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+use token::{IntTy};
+
+// `n` after the statements since `from`, a block when there are any.
+pub fn around(cx: &mut Cx, from: usize, n: NodeId) -> NodeId with Alloc, Panic {
+    let ty = cx.ty(n);
+    let b = cx.block_from(from, Some(n));
+    cx.mk(Node::Block(b), ty)
+}
+
+// `if c { t } else { f }`, of the type the two join to.
+pub fn choose(cx: &mut Cx, c: NodeId, t: NodeId, f: NodeId) -> NodeId with Alloc, Panic {
+    let ty = join(cx, None, cx.ty(t));
+    let ty = join(cx, Some(ty), cx.ty(f));
+    let from = cx.here.stmts.len();
+    let t = cx.block_from(from, Some(t));
+    let f = cx.block_from(from, Some(f));
+    cx.mk(Node::If(c, t, f), ty)
+}
+
+pub fn emit(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Alloc, Panic, Refuse {
+    cx.deeper(2);
+    let n = tree(cx, e, t);
+    cx.shallower(2);
+    n
+}
+
+fn tree(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Alloc, Panic, Refuse {
+    let of = e.m.tree(t);
+    let at = e.place(cx, t);
+    if let Some(o) = tested(of) {
+        if is_owned_box(cx, e, o, at, e.lent(o)) { return cx.nothing() }
+    };
+    // What tests stands where the first pattern it is a test of does.
+    let was = (cx.core.site, cx.hir.site);
+    if tested(of).is_some() && e.arms.len != 0 {
+        cx.stands_at(at);
+        // What takes a slice apart is made as the program would write it.
+        if of is Tree::Slice(_) { cx.hir.site = at }
+    };
+    let n = match of {
+        Tree::Leaf(arm, bs) => leaf(cx, e, arm, bs),
+        Tree::Guard(arm, bs, ts, rest) => guard(cx, e, arm, bs, ts, rest),
+        Tree::Test(ts, then, rest) => {
+            let start = cx.core.mark();
+            let c = all(cx, e, ts);
+            // The last row's tests always hold.
+            if e.m.tree(rest) is Tree::Fail {
+                cx.core.blank(start, cx.core.mark());
+                return emit(cx, e, then)
+            };
+            chain(cx, e, &[c], &[then], rest)
+        },
+        Tree::Switch(o, d, cases) => switch(cx, e, o, d, cases, at),
+        Tree::Ints(i) => {
+            fits_int(cx, e, i.at, i.refs, i.of is Some(Domain::Char), at);
+            // One written under another number of `&`s is of another type.
+            if let Some(p) = i.odd {
+                let at = cx.hir.pat_place(e.m.written(p));
+                fits_int(cx, e, i.at, e.m.refs(p), i.of is Some(Domain::Char), at)
+            };
+            let cases: Buf<IntCase> = Buf::from_slice(rows(&e.m.ints, i.cases));
+            if IN_TURN < cases.len() { std::slice::sort_by(&mut cases[..], |a, b| a.lo < b.lo) };
+            search(cx, e, i, &cases)
+        },
+        Tree::Bool(o, t, f) => {
+            let c = opened(cx, e, o);
+            fits_bool(cx, e, o, c, at);
+            let t = emit(cx, e, t);
+            let f = emit(cx, e, f);
+            choose(cx, c, t, f)
+        },
+        Tree::Str(o, bytes, cases, rest) => {
+            let tests: Buf<NodeId> = Buf::new();
+            let fits = fits_text(cx, e, o, bytes, at);
+            for k in 0..cases.count() {
+                let (s, then) = rows(&e.m.strs, cases)[k];
+                let was = stand(cx, e, then);
+                tests.push(if fits { string(cx, e, o, bytes, s) } else { cx.nothing() });
+                stand_back(cx, was)
+            };
+            let thens: Buf<TreeId> = Buf::new();
+            for c in rows(&e.m.strs, cases) { thens.push(c.1) };
+            chain(cx, e, &tests, &thens, rest)
+        },
+        Tree::Struct(o, d, then) => strukt(cx, e, o, d, e.m.tested(t), then),
+        Tree::Array(o, n, then) => array(cx, e, o, n, then, at),
+        Tree::Slice(s) => slices::emit(cx, e, s, at),
+        Tree::Fail => Panic.panic("some arm takes each value"),
+    };
+    stand_back(cx, was);
+    n
+}
+
+// Has what is made next stand at the pattern of the first arm that `t` reaches, for a test of it,
+// but for one that is `_` or a name, which tests nothing; where it stood.
+fn stand(cx: &mut Cx, e: &Emit, t: TreeId) -> (Option<ExprId>, Place) with Alloc, Panic {
+    let was = (cx.core.site, cx.hir.site);
+    let arm = loop {
+        match e.m.tree(t) {
+            Tree::Leaf(arm, _) | Tree::Guard(arm, _, _, _) => break arm,
+            Tree::Fail => return was,
+            _ => (),
+        };
+        let next = e.m.branches(t);
+        if next.is_empty() { return was };
+        t = next[0]
+    };
+    let p = rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern;
+    if cx.hir.pat_of(p) is hir::Pat::Wild | hir::Pat::Bind(_) { return was };
+    stand_at(cx, cx.hir.pat_place(p))
+}
+
+// Has what is made next stand at `at`; where it stood.
+pub fn stand_at(cx: &mut Cx, at: Place) -> (Option<ExprId>, Place) with Alloc, Panic {
+    (cx.stands_at(at), replace(&mut cx.hir.site, at))
+}
+
+pub fn stand_back(cx: &mut Cx, was: (Option<ExprId>, Place)) {
+    cx.core.site = was.0;
+    cx.hir.site = was.1
+}
+
+// The position `t` tests or takes apart.
+fn tested(t: Tree) -> Option<OccId> {
+    Some(match t {
+        Tree::Switch(o, _, _) | Tree::Bool(o, _, _) | Tree::Str(o, _, _, _) => o,
+        Tree::Struct(o, _, _) | Tree::Array(o, _, _) => o,
+        Tree::Ints(i) => i.at,
+        Tree::Slice(s) => s.at,
+        Tree::Leaf(_, _)
+        | Tree::Guard(_, _, _, _)
+        | Tree::Test(_, _, _)
+        | Tree::Fail => return None,
+    })
+}
+
+// Tells of a pattern at `at` that reaches into the box that `o` owns, which only a borrow does;
+// `lent` is what `o` is reached through.
+pub fn is_owned_box(
+    cx: &mut Cx,
+    e: &Emit,
+    o: OccId,
+    at: Place,
+    lent: Option<Mutability>,
+) -> Bool with Alloc, Panic {
+    if lent.is_some() || !(cx.form_of(e.get(o).ty) is Ty::Boxed(_, _)) { return false };
+    let t = shown_open(cx, e.get(o).ty);
+    cx.fault(
+        Rule::Match,
+        at,
+        f"a pattern reaches what a `{t}` holds only through a borrow, and here the box is matched by value: match on a borrow (`match &e`), or move the value out of the box first (`Box::into_inner(b)`)",
+    );
+    true
+}
+
+// `t` past each box.
+fn unboxed_ty(cx: &Cx, t: TyId) -> TyId with Panic {
+    let t = t;
+    while let Ty::Boxed(_, u) = cx.form_of(t) { t = u };
+    t
+}
+
+// Tells that `what` is no pattern of the value at `o`, unless a fault gave it its type.
+fn misfit<T: Display>(cx: &mut Cx, e: &Emit, what: &T, o: OccId, at: Place) with Alloc, Panic {
+    let t = unboxed_ty(cx, e.get(o).ty);
+    if cx.form_of(t) is Ty::Wrong { return };
+    // What a signature says that it borrows is no part of what is matched.
+    let bare = if let Ty::Borrow(m, u, _) = cx.form_of(t) { cx.types.borrow(m, u) } else { t };
+    let text = String::from_fmt(f"{what} pattern where `{shown_open(cx, bare)}` is matched");
+    let (held, stars) = (t, String::new());
+    while let Ty::Borrow(_, u, _) = cx.form_of(held) {
+        held = u;
+        stars.push('*')
+    };
+    let read = cx.infer.lit(&cx.types, held).is_some()
+        || cx.form_of(held) is Ty::Int | Ty::Fixed(_) | Ty::Char | Ty::Bool | Ty::Str;
+    if o != ROOT || e.lent.is_some() || stars.is_empty() || !read {
+        return cx.fault(Rule::Type, at, &text)
+    };
+    text.push_fmt(f": write `{stars}` before it, for what it points to");
+    let d = Diagnostic::error(Rule::Type.name(), at, &text);
+    let edits = starred(cx, e.on, &stars);
+    let title = String::from_str("match what it points to");
+    d.fixes.push(Fix { class: FixClass::Applicable, title, edits });
+    cx.report(d)
+}
+
+// Judges that the value at `o`, read through `refs` borrows, is an integer, or a `char`.
+pub fn fits_int(cx: &mut Cx, e: &Emit, o: OccId, refs: u32, chars: Bool, at: Place) with
+    Alloc,
+    Panic,
+{
+    let t = unboxed_ty(cx, e.get(o).ty);
+    for _ in 0..refs {
+        t = match cx.form_of(t) {
+            Ty::Borrow(_, u, _) => u,
+            Ty::Wrong => return,
+            _ => {
+                let text = not_a_borrow(cx, t);
+                return cx.fault(Rule::Type, at, &text)
+            },
+        }
+    };
+    if chars {
+        cx.infer.default_literal(&cx.types, t);
+    };
+    let fits = match cx.form_of(t) {
+        Ty::Wrong => true,
+        Ty::Char => chars,
+        Ty::Int | Ty::Fixed(_) => !chars,
+        _ => cx.infer.lit(&cx.types, t).is_some(),
+    };
+    if !fits { misfit(cx, e, if chars { "a `char`" } else { "an integer" }, o, at) }
+}
+
+// Judges that `n`, the value at `o`, is a `Bool`.
+pub fn fits_bool(cx: &mut Cx, e: &Emit, o: OccId, n: NodeId, at: Place) with Alloc, Panic {
+    if !cx.unify(cx.ty(n), BOOL) { misfit(cx, e, "a `Bool`", o, at) }
+}
+
+// Whether the value at `o` is a `Str`, or a `&[u8]`, as one not known yet becomes.
+pub fn fits_text(cx: &mut Cx, e: &Emit, o: OccId, bytes: Bool, at: Place) -> Bool with
+    Alloc,
+    Panic,
+{
+    let t = unboxed_ty(cx, e.get(o).ty);
+    let fits = match cx.form_of(t) {
+        Ty::Wrong => true,
+        Ty::Str => !bytes,
+        Ty::Borrow(Mutability::Shared, u, _) if bytes => if let Ty::Slice(x) = cx.form_of(u) {
+            cx.form_of(x) is Ty::Fixed(IntTy::U8)
+        } else {
+            false
+        },
+        Ty::Var(_) => cx.unify(t, if bytes { BYTES } else { STR }),
+        _ => false,
+    };
+    if fits { return true };
+    let owner = t;
+    while let Ty::Borrow(_, u, _) = cx.form_of(owner) { owner = u };
+    let is_string = match cx.form_of(owner) {
+        Ty::Named(d, _, _) => cx.prog.data(d).core == STRING,
+        _ => false,
+    };
+    if is_string {
+        let t = shown(cx, t);
+        cx.fault(
+            Rule::Type,
+            at,
+            f"{text_kind(bytes)} pattern where `{t}` is matched: match its bytes, `match s.as_bytes() {{ b\"…\" => … }}`",
+        )
+    } else {
+        misfit(cx, e, text_kind(bytes), o, at)
+    };
+    false
+}
+
+// `if t₁ { … } else if … else { rest }`, the tests made already.
+fn chain(cx: &mut Cx, e: &mut Emit, tests: &[NodeId], thens: &[TreeId], rest: TreeId) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let ns: Buf<NodeId> = Buf::new();
+    let ty: Option<TyId> = None;
+    for &t in thens {
+        let n = emit(cx, e, t);
+        ty = Some(join(cx, ty, cx.ty(n)));
+        ns.push(n)
+    };
+    let n = emit(cx, e, rest);
+    let ty = join(cx, ty, cx.ty(n));
+    in_turn(cx, tests, &ns, n, ty)
+}
+
+// `if t₁ { b₁ } else if … else { last }`, of type `ty`, the tests and the branches made already.
+pub fn in_turn(
+    cx: &mut Cx,
+    tests: &[NodeId],
+    bodies: &[NodeId],
+    last: NodeId,
+    ty: TyId,
+) -> NodeId with Alloc, Panic, Refuse {
+    // An `if` and its block each.
+    let levels = tests.len() * 2;
+    cx.deeper(levels);
+    let from = cx.here.stmts.len();
+    let n = last;
+    let site = cx.core.site;
+    for i in (0..tests.len()).iter().rev() {
+        cx.core.site = cx.core.site_of(tests[i]).or(site);
+        let t = cx.block_from(from, Some(bodies[i]));
+        let f = cx.block_from(from, Some(n));
+        n = cx.mk(Node::If(tests[i], t, f), ty)
+    };
+    cx.core.site = site;
+    cx.shallower(levels);
+    n
+}
+
+// The value at `o`, a place.
+pub fn value(cx: &mut Cx, e: &Emit, o: OccId) -> NodeId with Alloc, Panic {
+    let h = e.get(o);
+    if let Some(f) = h.field {
+        let b = value(cx, e, e.m.occ(o).of);
+        let b = under(cx, b);
+        return cx.mk(Node::Field(b, f), h.ty)
+    };
+    let x = h.local.expect("a position tested is held in a local");
+    let Some(m) = e.lent(o) else { return cx.mk(Node::Var(x), h.ty) };
+    let v = lent_local(cx, x, m, h.ty);
+    cx.mk(Node::Deref(v, Span::none()), h.ty)
+}
+
+// The local `x`, a borrow of a `t`.
+pub fn lent_local(cx: &mut Cx, x: Name, m: Mutability, t: TyId) -> NodeId with Alloc, Panic {
+    let ty = cx.types.borrow(m, t);
+    cx.mk(Node::Var(x), ty)
+}
+
+// What a test at `o` reads: the value there, or what it holds when it is a box.
+pub fn opened(cx: &mut Cx, e: &Emit, o: OccId) -> NodeId with Alloc, Panic {
+    let n = value(cx, e, o);
+    unboxed(cx, n)
+}
+
+pub fn unboxed(cx: &mut Cx, n: NodeId) -> NodeId with Alloc, Panic {
+    let n = n;
+    while let Ty::Boxed(_, u) = cx.form(n) { n = cx.mk(Node::Deref(n, Span::none()), u) };
+    n
+}
+
+// Place `n` read through every borrow and box to the struct it leads to.
+pub fn under(cx: &mut Cx, n: NodeId) -> NodeId with Alloc, Panic {
+    let n = n;
+    while let Ty::Borrow(_, u, _) | Ty::Boxed(_, u) = cx.form(n) {
+        n = cx.mk(Node::Deref(n, Span::none()), u)
+    };
+    n
+}
+
+// What a value of type `t`, reached through a borrow of `lent`, is behind the borrows it is itself:
+// its type, how many those are, and how a part of it is lent, by the weakest of all.
+pub fn through(cx: &Cx, t: TyId, lent: Option<Mutability>) -> (TyId, u32, Option<Mutability>) with
+    Panic,
+{
+    let (t, depth, mode) = (t, 0u32, lent);
+    while let Ty::Borrow(m, u, _) = cx.form_of(t) {
+        mode = Some(if mode is Some(Mutability::Shared) { Mutability::Shared } else { m });
+        t = u;
+        depth += 1
+    };
+    (t, depth, mode)
+}
+
+// Adds the row of the literal `v`.
+fn literal(cx: &mut Cx, chars: Bool, v: Wide, suffix: Option<IntTy>) -> ExprId with Alloc, Panic {
+    let at = cx.hir.site;
+    let (negative, n) = v.parts();
+    if chars {
+        let c = u32::try_from(n).expect("a `char`");
+        return cx.hir.expr(Expr::Char(char::from_u32(c).expect("no surrogate")), at)
+    };
+    let x = cx.hir.expr(Expr::Int(n, suffix), at);
+    if negative { cx.hir.expr(Expr::Unary(hir::UnOp::Neg, x), at) } else { x }
+}
+
+// `o <op> v`, `o` read through the borrows the literal's `&`s name.
+fn compared(
+    cx: &mut Cx,
+    e: &Emit,
+    i: IntTest,
+    op: ast::BinOp,
+    v: Wide,
+    suffix: Option<IntTy>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let l = opened(cx, e, i.at);
+    for _ in 0..i.refs { if cx.form(l) is Ty::Borrow(_, _, _) { l = place::one_deref(cx, l) } };
+    let r = literal(cx, i.of is Some(Domain::Char), v, suffix);
+    let r = expr(cx, r, Some(cx.ty(l)));
+    cx.mk(Node::Binary(op, l, r), BOOL)
+}
+
+// Whether the value is one of `c`'s; an end at the type's own is not tested.
+pub fn holds(cx: &mut Cx, e: &Emit, i: IntTest, c: IntCase) -> NodeId with Alloc, Panic, Refuse {
+    if c.lo == c.hi { return compared(cx, e, i, ast::BinOp::Eq, c.lo, c.suffix) };
+    let (least, most) = if let Some(d) = i.of {
+        let (l, m) = d.bounds();
+        (Some(l), Some(m))
+    } else {
+        (None, None)
+    };
+    let lo = if Some(c.lo) == least {
+        None
+    } else {
+        Some(compared(cx, e, i, ast::BinOp::Ge, c.lo, c.suffix))
+    };
+    let hi = if Some(c.hi) == most {
+        None
+    } else {
+        Some(compared(cx, e, i, ast::BinOp::Le, c.hi, c.suffix))
+    };
+    match (lo, hi) {
+        (Some(l), Some(h)) => {
+            let no = cx.mk(Node::Bool(false), BOOL);
+            choose(cx, l, h, no)
+        },
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => cx.mk(Node::Bool(true), BOOL),
+    }
+}
+
+// The integer test `i` over `cases`: each in turn, or where they are many a search by value.
+fn search(cx: &mut Cx, e: &mut Emit, i: IntTest, cases: &[IntCase]) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let n = cases.len();
+    if n <= IN_TURN {
+        let tested = if i.rest.is_some() { n } else { n - 1 };
+        let tests: Buf<NodeId> = Buf::new();
+        let thens: Buf<TreeId> = Buf::new();
+        for &c in &cases[..tested] {
+            let was = stand(cx, e, c.then);
+            tests.push(holds(cx, e, i, c));
+            stand_back(cx, was);
+            thens.push(c.then)
+        };
+        return chain(cx, e, &tests, &thens, i.rest ?? cases[n - 1].then)
+    };
+    let half = n / 2;
+    let was = stand(cx, e, cases[half].then);
+    let c = compared(cx, e, i, ast::BinOp::Lt, cases[half].lo, cases[half].suffix);
+    stand_back(cx, was);
+    let t = search(cx, e, i, &cases[..half]);
+    let f = search(cx, e, i, &cases[half..]);
+    choose(cx, c, t, f)
+}
+
+// `o == s`, as the surface compares.
+pub fn string(cx: &mut Cx, e: &Emit, o: OccId, bytes: Bool, s: Name) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let at = cx.hir.site;
+    let l = opened(cx, e, o);
+    cx.unify(cx.ty(l), if bytes { BYTES } else { STR });
+    let l = cx.hir.expr(Expr::Lowered(l.0), at);
+    let r = cx.hir.expr(if bytes { Expr::ByteStr(s) } else { Expr::Str(s) }, at);
+    let test = cx.hir.expr(Expr::Binary(hir::BinOp::Eq, l, r), at);
+    expr(cx, test, Some(BOOL))
+}
+
+// A type a position is tested as, `d`: its home and its arguments; one not known yet becomes one,
+// and none is of another type.
+pub fn instance(cx: &mut Cx, t: TyId, d: DataId) -> Option<(Option<Region>, List<TyId>)> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let t = unboxed_ty(cx, t);
+    Some(match cx.form_of(t) {
+        Ty::Named(e, home, targs) if d == e => (home, targs),
+        Ty::Var(_) if cx.infer.lit(&cx.types, t).is_none() => {
+            let targs = call::targs(cx, cx.prog.data(d).tparams, 0, None);
+            let home = if cx.prog.data(d).homed {
+                let here = cx.ambient();
+                Some(cx.infer.fresh_region(here))
+            } else {
+                None
+            };
+            let of = cx.types.of(Ty::Named(d, home, targs));
+            cx.unify(t, of);
+            (home, targs)
+        },
+        _ => return None,
+    })
+}
+
+// Tells that `t` has no variant of `d`, a pattern of which is at `at`.
+pub fn no_variant(cx: &mut Cx, d: DataId, t: TyId, at: Place) with Alloc, Panic {
+    let t = unboxed_ty(cx, t);
+    if cx.form_of(t) is Ty::Wrong { return };
+    let (d, t) = (show::item(cx, Item::Data(d)), shown_open(cx, t));
+    cx.fault(Rule::Type, at, f"a variant of `{d}` where `{t}` is matched")
+}
+
+// Tells that a value of type `t` is not of `d`, which `p` takes apart.
+pub fn no_struct(cx: &mut Cx, e: &Emit, d: DataId, p: ResolvedId, t: TyId) with Alloc, Panic {
+    let t = unboxed_ty(cx, t);
+    if cx.form_of(t) is Ty::Wrong { return };
+    let (s, t) = (shape(cx, &e.m, p, d), shown_open(cx, t));
+    let at = cx.hir.pat_place(e.m.written(p));
+    cx.fault(Rule::Type, at, f"a `{s}` pattern where `{t}` is matched")
+}
+
+// The types of the parts of `d`, variant `i` of an enum, at an instance.
+pub fn part_types(
+    cx: &mut Cx,
+    d: DataId,
+    i: Option<u32>,
+    home: Option<Region>,
+    targs: List<TyId>,
+) -> Buf<TyId> with Alloc, Panic {
+    let declared: Buf<TyId> = Buf::new();
+    if let Some(i) = i {
+        declared.extend_from_slice(cx.types.tys(cx.prog.variant(d, i).fields))
+    } else {
+        for f in rows(&cx.prog.fields, cx.prog.fields_of(d)) { declared.push(f.param.ty) }
+    };
+    let out: Buf<TyId> = Buf::new();
+    for &t in &declared { out.push(member(cx, d, home, targs, t)) };
+    out
+}
+
+fn switch(
+    cx: &mut Cx,
+    e: &mut Emit,
+    o: OccId,
+    d: DataId,
+    cases: Span<elab::pattern::Case>,
+    at: Place,
+) -> NodeId with Alloc, Panic, Refuse {
+    let h = e.get(o);
+    // A variant at a reference is tested through it.
+    let (held, depth, lend) = through(cx, h.ty, e.lent(o));
+    let (home, targs) = instance(cx, held, d) ?? {
+        no_variant(cx, d, held, at);
+        return cx.nothing()
+    };
+    let on = match e.root {
+        Some(n) if o == ROOT => {
+            e.root = None;
+            n
+        },
+        _ => value(cx, e, o),
+    };
+    for _ in 0..depth { on = place::one_deref(cx, on) };
+    let on = unboxed(cx, on);
+    let mode = if let Some(m) = lend {
+        MatchMode::Borrow(m)
+    } else if let (Some(f), false) = (h.field, is_copy(cx, cx.ty(on))) {
+        // A field is tested where it is.
+        if reads_some(&e.m, cases) {
+            let f = show::name(cx, f);
+            return cx.wrong_at(
+                Rule::Match,
+                at,
+                f"binding what field `{f}` holds would move it out of its struct, whose drop glue keeps it whole: match on a borrow (`match &e`) to bind it",
+            )
+        };
+        MatchMode::Borrow(Mutability::Shared)
+    } else {
+        MatchMode::Value
+    };
+    let arms: Buf<Arm> = Buf::new();
+    let ty: Option<TyId> = None;
+    for k in 0..cases.count() {
+        let c = rows(&e.m.cases, cases)[k];
+        if e.m.tree(c.then) is Tree::Fail { continue };
+        let was = stand(cx, e, c.then);
+        let site = cx.core.site;
+        let shared: Buf<Alt> = Buf::new();
+        for j in 0..c.alts.count() {
+            let a = rows(&e.m.alts, c.alts)[j];
+            let types = part_types(cx, d, Some(a.variant), home, targs);
+            // By value a `_` holds what is not `copy`, which the arm's end drops, so the variant
+            // takes an arm of its own.
+            let own = c.alts.len == 1 || lend.is_none() && !all_copy(cx, &types);
+            if !own {
+                shared.push(a);
+                continue
+            };
+            let arm = case(cx, e, o, d, (home, targs), a, &types, lend, c.then);
+            ty = Some(join(cx, ty, cx.ty(arm.body)));
+            arms.push(Arm { site, ..arm })
+        };
+        if shared.is_empty() {
+            stand_back(cx, was);
+            continue
+        };
+        let pats: Buf<Pat> = Buf::new();
+        for a in &shared {
+            let names: Buf<Name> = Buf::new();
+            names.resize(usize::from(a.slots.len), WILD);
+            let binders = put(&mut cx.core.names, &names);
+            pats.push(Pat { data: d, variant: a.variant, binders })
+        };
+        let body = emit(cx, e, c.then);
+        ty = Some(join(cx, ty, cx.ty(body)));
+        arms.push(Arm { pats: put(&mut cx.core.pats, &pats), body, site });
+        stand_back(cx, was)
+    };
+    let arms = put(&mut cx.core.arms, &arms);
+    cx.mk(Node::Match(mode, on, arms), ty ?? NEVER)
+}
+
+fn all_copy(cx: &Cx, ts: &[TyId]) -> Bool with Panic {
+    ts.iter().all(|&t| is_copy(cx, t))
+}
+
+// The arm of one variant, whose components `a` names.
+fn case(
+    cx: &mut Cx,
+    e: &mut Emit,
+    o: OccId,
+    d: DataId,
+    inst: (Option<Region>, List<TyId>),
+    a: Alt,
+    types: &[TyId],
+    lend: Option<Mutability>,
+    then: TreeId,
+) -> Arm with Alloc, Panic, Refuse {
+    let whole = e.get(o);
+    // Tested through a reference it holds, the position is that reference, never built again.
+    let through = lend.is_some() && e.lent(o).is_none();
+    let depth = cx.open();
+    let names: Buf<Name> = Buf::new();
+    let parts: Buf<OccId> = Buf::new();
+    for &t in types, k in 0u32.. {
+        let slot = rows(&e.m.slots, a.slots)[usize::from(k)];
+        // Read where it is, the value is never built again.
+        if slot is Slot::Rebuild && whole.in_place { slot = Slot::Wild };
+        let held = if let Some(m) = lend { cx.types.borrow(m, t) } else { t };
+        let name = match slot {
+            Slot::User(n) => cx.bind(n, held),
+            Slot::Wild if lend.is_some() || is_copy(cx, t) => WILD,
+            Slot::Wild => cx.wild_name(),
+            Slot::Fresh(Some(n)) => cx.place_of(n),
+            Slot::Fresh(None) | Slot::Rebuild => cx.place_name(),
+        };
+        if !(slot is Slot::User(_)) && name != WILD { cx.bind_as(name, name, held) };
+        names.push(name);
+        let p = e.m.part(o, Step::At(k));
+        let h = Held::of(t, if name == WILD { None } else { Some(name) });
+        h.in_place = whole.in_place;
+        h.lent = lend;
+        e.set(p, Some(h));
+        parts.push(p)
+    };
+    if !through {
+        let parts = put(&mut e.parts, &parts);
+        let (home, targs) = inst;
+        let h = whole;
+        h.rebuilt = Some(Rebuild { data: d, variant: Some(a.variant), home, targs, parts });
+        e.set(o, Some(h));
+    };
+    let body = emit(cx, e, then);
+    e.set(o, Some(whole));
+    for &p in &parts { e.set(p, None) };
+    cx.close(depth);
+    let binders = put(&mut cx.core.names, &names);
+    let at = e.pattern_of(cx, o, then);
+    let pats = put(&mut cx.core.pats, &[Pat { data: d, variant: a.variant, binders, at }]);
+    Arm { pats, body }
+}
+
+// A struct, whose fields are places under it, or by value moved out of it where an arm takes one;
+// `p` is the first pattern of it.
+fn strukt(
+    cx: &mut Cx,
+    e: &mut Emit,
+    o: OccId,
+    d: DataId,
+    p: ResolvedId,
+    then: TreeId,
+) -> NodeId with Alloc, Panic, Refuse {
+    let whole = e.get(o);
+    // One behind references it holds is read through them, and its parts are lent as a variant's are.
+    let (held, _, lent) = through(cx, whole.ty, e.lent(o));
+    let (home, targs) = instance(cx, held, d) ?? {
+        no_struct(cx, e, d, p, held);
+        return cx.nothing()
+    };
+    let types = part_types(cx, d, None, home, targs);
+    let linear = cx.prog.data(d).destr is ast::Destr::Linear;
+    let apart = lent.is_none()
+        && whole.field.is_none()
+        && whole.local.is_some()
+        && may_open(cx, d)
+        && !is_copy(cx, whole.ty)
+        && (linear || moves_part(cx, e, o, &types, then));
+    let on = if apart { Some(value(cx, e, o)) } else { None };
+    let depth = cx.open();
+    let names: Buf<Name> = Buf::new();
+    let parts: Buf<OccId> = Buf::new();
+    for &t in &types, k in 0u32.. {
+        let p = e.m.part(o, Step::At(k));
+        let h = if apart {
+            let name = cx.place_name();
+            cx.bind_as(name, name, t);
+            names.push(name);
+            Held::of(t, Some(name))
+        } else {
+            let name = rows(&cx.prog.fields, cx.prog.fields_of(d))[usize::from(k)].param.name;
+            Held::field(t, name, lent)
+        };
+        e.set(p, Some(h));
+        parts.push(p)
+    };
+    let row = cx.prog.data(d);
+    let glue = row.drop.is_some();
+    if apart {
+        let parts = put(&mut e.parts, &parts);
+        let h = whole;
+        h.rebuilt = Some(Rebuild { data: d, variant: None, home, targs, parts });
+        e.set(o, Some(h));
+        if glue { e.apart.push(o) }
+    };
+    let body = emit(cx, e, then);
+    if apart {
+        e.set(o, Some(whole));
+        if glue {
+            e.apart.pop();
+        }
+    };
+    for &p in &parts { e.set(p, None) };
+    cx.close(depth);
+    let Some(on) = on else { return body };
+    let binders = put(&mut cx.core.names, &names);
+    let pats = put(&mut cx.core.pats, &[Pat { data: d, variant: 0, binders }]);
+    let arms = put(&mut cx.core.arms, &[Arm { pats, body, site: cx.core.site }]);
+    cx.mk(Node::Match(MatchMode::Value, on, arms), cx.ty(body))
+}
+
+// Whether a pattern here may take struct `d` apart, which runs no glue for it: only the file that
+// declares its glue may.
+pub fn may_open(cx: &Cx, d: DataId) -> Bool with Panic {
+    let r = cx.prog.data(d);
+    r.drop.is_none() || r.file == cx.here.file
+}
+
+// Whether `t` moves a part, of one of `types`, out of the struct at `o`.
+fn moves_part(cx: &mut Cx, e: &mut Emit, o: OccId, types: &[TyId], t: TreeId) -> Bool with
+    Alloc,
+    Panic,
+{
+    for &ty in types, k in 0u32.. {
+        if is_copy(cx, ty) { continue };
+        let p = e.m.part(o, Step::At(k));
+        if moves(cx, e, p, ty, t) { return true }
+    };
+    false
+}
+
+// Whether `t` takes the value at `o`, of type `ty`, whole or in part.
+fn moves(cx: &mut Cx, e: &mut Emit, o: OccId, ty: TyId, t: TreeId) -> Bool with Alloc, Panic {
+    match e.m.tree(t) {
+        Tree::Leaf(_, bs) | Tree::Guard(_, bs, _, _) => {
+            for b in rows(&e.m.binds, bs) { if b.at == o { return true } }
+        },
+        Tree::Switch(p, _, cases) => if p == o && reads_some(&e.m, cases) { return true },
+        Tree::Struct(p, d, then) => {
+            if p == o && may_open(cx, d) {
+                if let Ty::Named(x, home, targs) = cx.form_of(ty) {
+                    if x == d {
+                        let types = part_types(cx, d, None, home, targs);
+                        if moves_part(cx, e, o, &types, then) { return true }
+                    }
+                }
+            }
+        },
+        _ => (),
+    };
+    for &b in &e.m.branches(t) { if moves(cx, e, o, ty, b) { return true } };
+    false
+}
+
+// `reads` of a variant of `cases`.
+fn reads_some(m: &Match, cases: Span<elab::pattern::Case>) -> Bool with Panic {
+    for c in rows(&m.cases, cases) {
+        for a in rows(&m.alts, c.alts) { if reads(m, *a) { return true } }
+    };
+    false
+}
+
+// Whether a test or a name reads a component of `a`.
+fn reads(m: &Match, a: Alt) -> Bool with Panic {
+    for s in rows(&m.slots, a.slots) {
+        match s {
+            Slot::User(_) | Slot::Fresh(_) => return true,
+            Slot::Wild | Slot::Rebuild => (),
+        }
+    };
+    false
+}
+
+// Tells that a pattern of `n` elements is none of an array of type `t`.
+fn no_array(cx: &mut Cx, n: u32, t: TyId, at: Place) with Alloc, Panic {
+    let text = match cx.form_of(t) {
+        Ty::Array(Len::Lit(k), _) => {
+            let s = if n == 1 { "" } else { "s" };
+            String::from_fmt(f"an array pattern of {n} element{s} where an array of {k} is matched")
+        },
+        Ty::Array(Len::Const(c), _) => {
+            let c = show::item(cx, Item::Const(c));
+            String::from_fmt(
+                f"an array pattern takes apart an array of literal length, and this one has the `const` length `{c}`: index it (`a[i]`)",
+            )
+        },
+        _ => String::from_fmt(f"an array pattern where `{shown_open(cx, t)}` is matched"),
+    };
+    cx.fault(Rule::Type, at, &text)
+}
+
+// Tells of the elements `read` of the array at `o`, of type `elem`, that no built-in reaches so.
+fn no_elements(cx: &mut Cx, e: &Emit, o: OccId, elem: TyId, read: &[u32], at: Place) with
+    Alloc,
+    Panic,
+{
+    match (e.lent(o), read) {
+        (None, [i, ..]) if !is_copy(cx, elem) => {
+            let t = shown(cx, elem);
+            cx.fault(
+                Rule::Match,
+                at,
+                f"binding element {i} of an array by value would move it out, and `{t}` is not `copy`: match a borrow (`let [a, b] = &arr;` binds `&` borrows of the elements), or take one with `replace(&mut arr[i], x)`",
+            )
+        },
+        (Some(Mutability::Mut), [_, _, ..]) => cx.fault(
+            Rule::Match,
+            at,
+            "a pattern on a `&mut` array reaches one element at most, since each element's `&mut` borrow lends the whole array (R-Loan): bind one, or match `&arr` to borrow them shared",
+        ),
+        _ => (),
+    }
+}
+
+// An array of `n`, each element that is read held in a local.
+fn array(cx: &mut Cx, e: &mut Emit, o: OccId, n: u32, then: TreeId, place: Place) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let whole = unboxed_ty(cx, e.get(o).ty);
+    let elem = match cx.form_of(whole) {
+        Ty::Array(Len::Lit(k), t) if k == u64::from(n) => t,
+        Ty::Wrong => WRONG,
+        Ty::Var(_) if cx.infer.lit(&cx.types, whole).is_none() => {
+            let t = cx.fresh_ty();
+            let of = cx.types.of(Ty::Array(Len::Lit(u64::from(n)), t));
+            cx.unify(whole, of);
+            t
+        },
+        _ => {
+            no_array(cx, n, whole, place);
+            WRONG
+        },
+    };
+    let lent = e.lent(o);
+    let (op, lend) = match lent {
+        None => (Array::Get, Mutability::Shared),
+        Some(Mutability::Mut) => (Array::Mut, Mutability::Mut),
+        Some(Mutability::Shared) => (Array::Ref, Mutability::Shared),
+    };
+    let held = if let Some(m) = lent { cx.types.borrow(m, elem) } else { elem };
+    let seen: Buf<(OccId, Seen)> = Buf::new();
+    e.m.seen(then, false, &mut seen);
+    let from = cx.here.stmts.len();
+    let depth = cx.open();
+    let parts: Buf<OccId> = Buf::new();
+    let read: Buf<u32> = Buf::new();
+    for i in 0..n {
+        let p = e.m.part(o, Step::At(i));
+        if seen.iter().any(|(q, how)| !(*how is Seen::Parts(_)) && e.m.within(p, *q)) {
+            read.push(i)
+        }
+    };
+    no_elements(cx, e, o, elem, &read, place);
+    for i in 0..n {
+        let p = e.m.part(o, Step::At(i));
+        let h = Held::of(elem, None);
+        h.lent = lent;
+        if read.contains(&i) {
+            let v = opened(cx, e, o);
+            let v = place::one_borrow(cx, lend, v);
+            let at = cx.mk(Node::Int(u64::from(i), None), USIZE);
+            let init = cx.op(Op::Array(op), &[v, at], held);
+            let name = cx.place_name();
+            cx.bind_as(name, name, held);
+            cx.here.stmts.push(Stmt::Let(name, Written::No, init));
+            h.local = Some(name)
+        };
+        e.set(p, Some(h));
+        parts.push(p)
+    };
+    let body = emit(cx, e, then);
+    for &p in &parts { e.set(p, None) };
+    cx.close(depth);
+    around(cx, from, body)
+}

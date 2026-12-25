@@ -1,12 +1,18 @@
 // Unwind guards (docs/surface.md §9.6): from the trace of a body, the slots each statement or
 // call must destroy when it aborts, `e on_abort { destroy … }`, placed outermost first.
 use std::buf::{Buf};
+use std::string::{String};
 use elab::core::{BlockId, Guard, Node, NodeId, Stmt};
 use elab::cx::{Cx};
 use elab::drops::{consume, destroys};
 use elab::ends::{Consumed, Ends, Flow, Point, Site, Target, Trace, encloses};
+use elab::fault::{Rule};
+use elab::prog::{Item};
+use elab::show;
+use elab::show::{shown};
+use elab::types::{EffectId};
 use elab::walk::{Part, under};
-use refuse::{Refuse};
+use place::{Place};
 use table::{put, rows};
 
 // A site begun and not ended; none where nothing it is opened for aborts. It is `linear`, so a site
@@ -23,40 +29,53 @@ fn left_open(o: Opened) {
 }
 
 // Starts the site of what may abort to `targets`, inside the innermost open one.
-pub fn open_call(p: &mut Ends, t: &mut Trace, targets: &[Target]) -> Opened with Alloc, Panic {
-    if targets.is_empty() { Opened { site: None, whole: false } } else { open_site(p, t, false) }
+pub fn open_call(cx: &Cx, p: &mut Ends, t: &mut Trace, targets: &[Target]) -> Opened with
+    Alloc,
+    Panic,
+{
+    if targets.is_empty() { return Opened { site: None, whole: false } };
+    open_site(cx, p, t, false)
 }
 
 // Starts a site inside the innermost open one, a statement's if `whole`.
-pub fn open_site(p: &mut Ends, t: &mut Trace, whole: Bool) -> Opened with Alloc, Panic {
+pub fn open_site(cx: &Cx, p: &mut Ends, t: &mut Trace, whole: Bool) -> Opened with Alloc, Panic {
     p.tick += 1;
     let i = t.sites.len();
     t.sites.push(Site {
         at: NodeId(0),
+        of: NodeId(0),
         cands: Buf::new(),
         point: None,
         children: Buf::new(),
         from: t.points.len(),
         to: t.points.len(),
+        moves: t.moves.len(),
+        moved: t.moves.len(),
         mark: p.next_with,
         slots: p.slots.len(),
         tick: p.tick,
         end: None,
         in_unsafe: p.in_unsafe,
         caps: if p.boxes { p.sigs() } else { Buf::new() },
+        lacks: p.unserved(cx),
     });
     t.open.push(i);
     Opened { site: Some(i), whole }
 }
 
-// Ends it: its guard would wrap `at`, and `f` is the path after it.
-pub fn close_site(p: &Ends, t: &mut Trace, o: Opened, at: NodeId, f: &Flow) with Alloc, Panic {
+// Ends it, which is `of`: its guard would wrap `at`, and `f` is the path after it.
+pub fn close_site(p: &Ends, t: &mut Trace, o: Opened, of: NodeId, at: NodeId, f: &Flow) with
+    Alloc,
+    Panic,
+{
     let Opened { site, whole } = o;
     let Some(i) = site else { return };
     t.open.pop();
     let s = &mut t.sites[i];
     s.at = at;
+    s.of = of;
     s.to = t.points.len();
+    s.moved = t.moves.len();
     // One nothing in it aborts has no guard, so what it could end is not looked for.
     if s.from != s.to {
         if whole { ending(p, s.slots, &mut s.cands) };
@@ -77,17 +96,34 @@ fn ending(p: &Ends, from: usize, out: &mut Buf<usize>) with Alloc, Panic {
     }
 }
 
-// Site `o` may abort here to `targets`, with what the path owns here.
-pub fn point(t: &mut Trace, f: &Flow, targets: &[Target], o: &Opened) with Alloc, Panic {
+// Site `o` may abort here to `targets`, with what the path owns here. A value that an operand before
+// it moved, and that nothing has taken, no guard ends (docs/surface.md §9.7).
+pub fn point(cx: &mut Cx, p: &Ends, t: &mut Trace, f: &Flow, targets: &[Target], o: &Opened) with
+    Alloc,
+    Panic,
+{
     let Some(i) = o.site else { return };
     if f.dead { return };
+    for &k in &f.in_flight {
+        if t.sites[i].moves <= k { break };
+        let m = t.moves[k];
+        if p.slots[m.slot].implicit && targets.iter().any(|&g| encloses(g, m.mark)) {
+            bind_first(cx, p, m.slot, cx.node_place(m.at))
+        }
+    };
     t.sites[i].point = Some(t.points.len());
     t.points.push(Point { targets: Buf::from_slice(targets), owned: Buf::from_slice(&f.owned) })
 }
 
+// Tells at `at` that slot `y` is moved before what may abort there.
+fn bind_first(cx: &mut Cx, p: &Ends, y: usize, at: Place) with Alloc, Panic {
+    let name = show::name(cx, p.slots[y].name);
+    cx.fault(Rule::Unwind, at, f"bind the call that may abort before moving `{name}`")
+}
+
 // Chooses the guards of a whole trace.
-pub fn place_all(p: &mut Ends, t: &Trace) with Alloc, Panic {
-    for &r in &t.roots { place(p, t, r, &Buf::new()) }
+pub fn place_all(cx: &mut Cx, p: &mut Ends, t: &Trace) with Alloc, Panic {
+    for &r in &t.roots { place(cx, p, t, r, &Buf::new()) }
 }
 
 // What a slot needs of a site.
@@ -107,7 +143,7 @@ fn has(p: &Ends, owned: &Buf<Bool>, y: usize) -> Bool with Panic {
 // A slot that every abort crossing site `x` must end, and that `x` leaves owned, is guarded
 // here. One that some must goes to the sites inside, with every slot declared after it, so that
 // each abort still ends them in reverse order of declaration.
-fn place(p: &mut Ends, t: &Trace, x: usize, inherited: &Buf<usize>) with Alloc, Panic {
+fn place(cx: &mut Cx, p: &mut Ends, t: &Trace, x: usize, inherited: &Buf<usize>) with Alloc, Panic {
     let s = &t.sites[x];
     if s.from == s.to { return };
     let cands: Buf<usize> = Buf::from_slice(inherited);
@@ -135,9 +171,39 @@ fn place(p: &mut Ends, t: &Trace, x: usize, inherited: &Buf<usize>) with Alloc, 
     for &n in &needs {
         let before = if let Some(m) = first { n.slot < m } else { true };
         let hold = !n.mixed && (before || own_needs(p, t, s, n.slot));
-        if hold && !shadowed(p, n.slot, s) { here.push(n.slot) } else if !hold { down.push(n.slot) }
+        if hold && !shadowed(p, n.slot, s) {
+            here.push(n.slot)
+        } else if p.slots[n.slot].consumer.is_none() && (hold || own_needs(p, t, s, n.slot)) {
+            let left = t.moves[s.moves..s.moved].iter().find(|m| m.slot == n.slot);
+            let at = if let Some(m) = left { cx.node_place(m.at) } else { origin(cx, s) };
+            bind_first(cx, p, n.slot, at)
+        } else if !hold {
+            // What no guard can consume is left to the aborts inside, and Core W's checker judges
+            // what none of theirs does (R-Edge).
+            down.push(n.slot)
+        }
     };
-    if !here.is_empty() && !s.in_unsafe {
+    for &(y, e) in &s.lacks {
+        if !here.contains(&y) { continue };
+        here.retain(|&z| z != y);
+        let at = origin(cx, &t.sites[first_point(t, x) ?? x]);
+        unconsumed(cx, p, y, e, at, "where this may abort")
+    };
+    if s.in_unsafe {
+        for &y in &here {
+            let name = show::name(cx, p.slots[y].name);
+            let written = if p.slots[y].consumer.is_some() {
+                String::from_fmt(f"on_abort {name}")
+            } else {
+                String::from_fmt(f"on_abort {{ destroy {name} }}")
+            };
+            cx.fault(
+                Rule::Unsafe,
+                origin(cx, s),
+                f"inside `unsafe {{ … }}` no unwind guard is placed implicitly, and `{name}` needs one where this may abort: write `{written}` on it, or abort outside the block, so the destructions `unsafe` code runs are written in it",
+            )
+        }
+    } else if !here.is_empty() {
         for &y in &here {
             if p.slots[y].boxed {
                 p.consumed.push(Consumed { at: s.at, slot: y, caps: Buf::from_slice(&s.caps) })
@@ -150,7 +216,47 @@ fn place(p: &mut Ends, t: &Trace, x: usize, inherited: &Buf<usize>) with Alloc, 
             },
         }
     };
-    for &c in &s.children { place(p, t, c, &down) }
+    for &c in &s.children { place(cx, p, t, c, &down) }
+}
+
+// Where site `s` is: a `let` whole, from the word to its `;`.
+fn origin(cx: &Cx, s: &Site) -> Place with Panic {
+    let at = cx.node_place(s.of);
+    let Some(e) = cx.core.site_of(s.of) else { return at };
+    if s.point.is_some() { return at };
+    match cx.hir.let_of(e) {
+        Some(l) if l.name != l.whole => l.whole,
+        _ => at,
+    }
+}
+
+// The first site in site `x` that aborts by itself.
+fn first_point(t: &Trace, x: usize) -> Option<usize> with Panic {
+    if t.sites[x].point.is_some() { return Some(x) };
+    for &c in &t.sites[x].children { if let Some(i) = first_point(t, c) { return Some(i) } };
+    None
+}
+
+// Tells at `at` that slot `y` is given to its type's consumer there, `how` it comes to be, whose row
+// has `e`, which nothing in scope serves.
+pub fn unconsumed(cx: &mut Cx, p: &Ends, y: usize, e: EffectId, at: Place, how: Str) with
+    Alloc,
+    Panic,
+{
+    let s = p.slots[y];
+    let g = s.consumer.expect("a linear slot has a consumer");
+    let row = String::new();
+    for c in cx.types.caps.at(cx.prog.fn_of(g).caps) {
+        if !row.is_empty() { row.push_str(", ") };
+        row.push_fmt(&show::effect(cx, c.effect, c.args))
+    };
+    let (name, ty) = (show::name(cx, s.name), shown(cx, s.ty));
+    let (g, e) = (show::item(cx, Item::Fn(g)), show::item(cx, Item::Effect(e)));
+    cx.fault(
+        Rule::Cap,
+        at,
+        f"`{name}: {ty}` is live {how}, so it is consumed here by its type's `#[on_abort = {g}]`, whose row is `with {row}`; no capability in scope serves its `{e}`: add `{e}` to the row, or consume `{name}` before this point",
+    )
 }
 
 // Whether what the site itself aborts by must end slot `y`.
@@ -176,7 +282,7 @@ fn shadowed(p: &Ends, y: usize, s: &Site) -> Bool with Panic {
 // Writes the guards chosen for body `b`: each run of `destroy`s one block, a consumer a guard of its
 // own around those of the slots declared after it, but a box's, which is called in the block. A
 // guard the program wrote keeps its block, the first run after it.
-pub fn write(cx: &mut Cx, p: &mut Ends, b: BlockId) with Alloc, Panic, Refuse {
+pub fn write(cx: &mut Cx, p: &mut Ends, b: BlockId) with Alloc, Panic {
     let order: Buf<NodeId> = Buf::new();
     if p.boxes {
         // Their temporaries are numbered as the guards stand.
@@ -204,7 +310,7 @@ fn named(p: &Ends, y: usize) -> Bool with Panic {
     p.slots[y].consumer.is_some() && !p.slots[y].boxed
 }
 
-fn guard(cx: &mut Cx, p: &mut Ends, n: NodeId, ys: &Buf<usize>) with Alloc, Panic, Refuse {
+fn guard(cx: &mut Cx, p: &mut Ends, n: NodeId, ys: &Buf<usize>) with Alloc, Panic {
     let k = ys.len();
     let written = true;
     while 0 < k {
@@ -230,7 +336,8 @@ fn guard(cx: &mut Cx, p: &mut Ends, n: NodeId, ys: &Buf<usize>) with Alloc, Pani
                             caps.extend_from_slice(&c.caps)
                         }
                     };
-                    consume(cx, p, ys[k], &caps, &mut out);
+                    // One that lacks a capability has no guard.
+                    let _ = consume(cx, p, ys[k], &caps, &mut out);
                     continue
                 };
                 let one: Buf<usize> = Buf::new();

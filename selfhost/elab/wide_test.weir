@@ -1,0 +1,73 @@
+// `elab::wide` against the sums and the order of numbers a width below its own.
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use elab::wide::{Domain, LEAST, MOST, Wide, bounds};
+use token::{IntTy};
+
+// About each end of a width, and about 0.
+fn edges() -> Buf<i64> with Alloc, Panic {
+    let out: Buf<i64> = Buf::new();
+    for k in [0i64, 7, 8, 31, 32, 61] {
+        for d in -2i64..=2 {
+            out.push((1i64 << k) + d);
+            out.push(-(1i64 << k) + d)
+        }
+    }
+    out
+}
+
+fn wide(n: i64) -> Wide {
+    Wide::of(n < 0, n.unsigned_abs())
+}
+
+#[test]
+fn sums_differences_and_order_are_those_of_the_numbers() with Alloc, Panic {
+    let all = edges();
+    for &a in &all {
+        assert_eq(wide(a).parts(), (a < 0, a.unsigned_abs()));
+        assert_eq(wide(a).neg(), wide(-a));
+        assert_eq(wide(a).next(), wide(a + 1));
+        assert_eq(wide(a).prior(), wide(a - 1));
+        assert_eq(String::from_fmt(&wide(a)), String::from_fmt(&a));
+        for &b in &all {
+            assert_eq(wide(a).plus(wide(b)), wide(a + b));
+            assert_eq(wide(a) < wide(b), a < b);
+            assert_eq(wide(a) == wide(b), a == b)
+        }
+    }
+}
+
+// Past what 8 bytes hold, where a carry goes from one word into the other.
+#[test]
+fn the_ends_of_every_type_have_a_number_past_them() with Alloc, Panic {
+    let top = Wide::of(false, u64::MAX);
+    assert_eq(top.next().prior(), top);
+    assert(top < top.next(), "one more is more");
+    assert_eq(top.next().plus(top.neg()), wide(1));
+    assert_eq(top.next().neg().plus(top.next()), wide(0));
+    assert_eq(top.next().neg().next(), top.neg());
+    let least = wide(i64::MIN);
+    assert(least.prior() < least, "one less is less");
+    for d in [
+        Domain::Int,
+        Domain::Char,
+        Domain::Fixed(IntTy::I8),
+        Domain::Fixed(IntTy::I16),
+        Domain::Fixed(IntTy::I32),
+        Domain::Fixed(IntTy::I64),
+        Domain::Fixed(IntTy::U8),
+        Domain::Fixed(IntTy::U16),
+        Domain::Fixed(IntTy::U32),
+        Domain::Fixed(IntTy::U64),
+    ] {
+        let (lo, hi) = d.bounds();
+        assert(d.holds(lo) && d.holds(hi) && d.holds(wide(0)), "its ends are its own");
+        assert(!d.holds(lo.prior()) && !d.holds(hi.next()), "and nothing past them");
+        assert(LEAST <= lo && hi <= MOST, "between the least of all and the most")
+    }
+    assert_eq(bounds(None), Domain::Int.bounds());
+    assert_eq(Domain::Fixed(IntTy::I8).bounds(), (wide(-128), wide(127)));
+    assert_eq(Domain::Fixed(IntTy::U64).bounds(), (wide(0), top))
+}

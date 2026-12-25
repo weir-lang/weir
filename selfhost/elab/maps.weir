@@ -1,0 +1,534 @@
+// `S-ManualMap` (docs/surface.md §12): an `if let` or a `match` on an `Option` that writes out
+// `Option::map`. Its shape is read off the text's rows, and whether a closure may hold its body off
+// the tree it was lowered to, once inference has settled it: what is not sure is not told.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use ast::{Evaluable, MatchMode, Mutability};
+use builtin::{Arith, Op};
+use diag::{Diagnostic, FixClass};
+use elab::core::{BlockId, Callee, FnId, Node, NodeId, Stmt};
+use elab::cx::{Cx};
+use elab::emit::{order_of};
+use elab::fault::{Rule};
+use elab::hir;
+use elab::hir::{Expr, ExprId, FileId, Form, Pat, PatId};
+use elab::name::{NONE_VARIANT, Name, SOME};
+use elab::owned::{held};
+use elab::place::{is_copy};
+use elab::prog::{Item, PRELUDE};
+use elab::reach::{Reached};
+use elab::types::{Region, Ty, TyId};
+use elab::walk::{Part, under};
+use place::{Place};
+use table::{Span, rows};
+
+// Tells of each in the functions of `r`, whose bodies are settled and hold no drops yet.
+pub fn maps(cx: &mut Cx, r: &Reached, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+    for &i in &r.items {
+        let (Item::Fn(f), Some(o)) = (i, order_of(cx, i)) else { continue };
+        if o.file == PRELUDE.file || cx.scopes.module(FileId(o.file)).std { continue };
+        if r.stands(FileId(o.file)) { continue };
+        function(cx, f, out)
+    }
+}
+
+// A closure that a `const`'s value or a contract reads would hide from them what it does.
+fn function(cx: &mut Cx, f: FnId, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+    let i = Item::Fn(f);
+    let f = cx.prog.fn_of(f);
+    let (Some(b), Evaluable::Implied) = (f.body, f.evaluable) else { return };
+    if f.ensures.len != 0 || f.limit.is_some() { return };
+    cx.turn(f.core, f.file);
+    cx.opens(i);
+    cx.here.tparams = f.tparams;
+    below(cx, Part::Block(b), out)
+}
+
+// Looks under `p`, but where a closure is not what the code around it is.
+fn below(cx: &mut Cx, p: Part, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+    if let Part::Node(n) = p {
+        match cx.core.get(n) {
+            Node::Unsafe(_) | Node::Within(_, _) | Node::Closure(_) => return,
+            Node::FieldLoop(_, _, _) | Node::ReflectLit(_, _, _) | Node::VariantMatch(_) => return,
+            Node::Match(MatchMode::Value, on, arms) => {
+                if let Some(d) = judge(cx, n, on, arms) { out.push(d) }
+            },
+            _ => (),
+        }
+    };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { below(cx, q, out) }
+}
+
+// The warning of the `match` at node `n`, if a `map` stands for it.
+fn judge(cx: &mut Cx, n: NodeId, on: NodeId, arms: Span<elab::core::Arm>) -> Option<Diagnostic> with
+    Alloc,
+    Panic,
+{
+    let e = cx.core.site_of(n)?;
+    let Expr::Match(m) = cx.hir.get(e) else { return None };
+    let w = written(cx, e, m)?;
+    let (from, to) = (payload(cx, on)?, payload(cx, n)?);
+    if may_borrow(cx, to) || names_region(cx, to) || w.wild && !is_copy(cx, from) { return None };
+    let writes = maps_to(cx, arms, from)?;
+    // Its place is up to what is matched.
+    let at = Place { hi: w.on.hi, ..w.whole };
+    let d = Diagnostic::warning(
+        Rule::ManualMap.name(),
+        at,
+        "this writes out `Option::map`: `None` stays `None`, and `Some` holds what is made of the value",
+    );
+    let Some(map) = as_map(cx, w) else { return Some(d) };
+    // A function that writes a capture says it writes the whole of it, which a caller may rest on.
+    let class = if writes { FixClass::Suggestion } else { FixClass::Applicable };
+    Some(d.fix("write the `map`", class, w.whole, &map))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The text.
+
+// Where the parts of a form that is a `map`'s are.
+struct Written: forget copy {
+    whole: Place,
+    // What is matched, and whether a method call follows it without parentheses.
+    on: Place,
+    chains: Bool,
+    // From the pattern to the body of an `if let`, else from the `match` to its first arm.
+    if_let: Bool,
+    head: Place,
+    param: Place,
+    // Whether the pattern leaves a part of the payload unnamed, which only a `copy` one may.
+    wild: Bool,
+    // The arm's body, the call `Some(e)` it ends with, and whether statements come before that.
+    arm: Place,
+    call: Place,
+    stmts: Bool,
+}
+
+fn written(cx: &Cx, e: ExprId, m: hir::Match) -> Option<Written> with Panic {
+    let [a, b] = rows(&cx.hir.arms, m.arms) else { return None };
+    let if_let = match m.form {
+        Form::IfLet => true,
+        Form::Match => false,
+        _ => return None,
+    };
+    let first = cx.hir.pat_of(a.pattern) is Pat::Variant(_, Some(_));
+    if !first && if_let { return None };
+    let (some, none) = if first { (a, b) } else { (b, a) };
+    if some.guard.is_some() || none.guard.is_some() || !is_none(cx, none.body) { return None };
+    let Pat::Variant(p, Some(args)) = cx.hir.pat_of(some.pattern) else { return None };
+    let other = match cx.hir.pat_of(none.pattern) {
+        Pat::Wild => first,
+        Pat::Variant(q, None) => cx.hir.last(q).0 == NONE_VARIANT,
+        _ => false,
+    };
+    if !other || cx.hir.last(p) != (SOME, true) { return None };
+    let [param] = rows(&cx.hir.pat_lists, args) else { return None };
+    let param = *param;
+    let wild = false;
+    if !is_param(cx, param, &mut wild) { return None };
+    let (call, stmts) = some_of(cx, some.body)?;
+    let Expr::Call(c) = cx.hir.get(call) else { return None };
+    // `Some(x) => Some(x)` is the value itself.
+    if let (Pat::Bind(x), Expr::Name(y)) = (cx.hir.pat_of(param), cx.hir.get(
+        cx.hir.nth(c.args, 0),
+    )) {
+        if x == y && !stmts { return None }
+    };
+    let (whole, arm) = (cx.hir.place(e), cx.hir.place(some.body));
+    let head = if if_let {
+        Place { lo: cx.hir.pat_place(a.pattern).hi, hi: arm.lo, ..whole }
+    } else {
+        Place { hi: cx.hir.pat_place(a.pattern).lo, ..whole }
+    };
+    let chains = cx.hir.get(m.on) is Expr::Name(_)
+        | Expr::Path(_)
+        | Expr::Call(_)
+        | Expr::Method(_)
+        | Expr::Field(_, _)
+        | Expr::Index(_, _);
+    Some(Written {
+        whole,
+        on: cx.hir.place(m.on),
+        chains,
+        if_let,
+        head,
+        param: cx.hir.pat_place(param),
+        wild,
+        arm,
+        call: cx.hir.place(call),
+        stmts,
+    })
+}
+
+// The call `Some(e)` that `body`, or the block it is, ends with, and whether statements come before.
+fn some_of(cx: &Cx, body: ExprId) -> Option<(ExprId, Bool)> with Panic {
+    let (end, stmts) = match cx.hir.get(body) {
+        Expr::Block(b) => (b.tail?, b.stmts.len != 0),
+        _ => (body, false),
+    };
+    let Expr::Call(c) = cx.hir.get(end) else { return None };
+    if c.targs.is_some() || c.caps.is_some() || c.args.len != 1 { return None };
+    if !is_name(cx, c.callee, SOME) { return None };
+    Some((end, stmts))
+}
+
+fn is_name(cx: &Cx, e: ExprId, n: Name) -> Bool with Panic {
+    if let Expr::Name(x) = cx.hir.get(e) { x == n } else { false }
+}
+
+// Whether `body` answers `None` and does nothing else.
+fn is_none(cx: &Cx, body: ExprId) -> Bool with Panic {
+    match cx.hir.get(body) {
+        Expr::Block(b) => {
+            let Some(t) = b.tail else { return false };
+            b.stmts.len == 0 && is_name(cx, t, NONE_VARIANT)
+        },
+        _ => is_name(cx, body, NONE_VARIANT),
+    }
+}
+
+// Whether `p` matches every value of its type, as a closure's parameter does.
+fn is_param(cx: &Cx, p: PatId, wild: &mut Bool) -> Bool with Panic {
+    match cx.hir.pat_of(p) {
+        Pat::Bind(_) => true,
+        Pat::Wild => {
+            *wild = true;
+            true
+        },
+        Pat::Ref(q) => cx.hir.pat_of(q) is Pat::Bind(_),
+        Pat::Tuple(ps) => {
+            for &q in rows(&cx.hir.pat_lists, ps) { if !is_param(cx, q, wild) { return false } };
+            true
+        },
+        _ => false,
+    }
+}
+
+fn text(cx: &Cx, at: Place) -> &[u8] with Panic {
+    cx.hir.sources.slice(at)
+}
+
+// The `o.map(|p| e)` that `w` is; `None` where a comment would be lost.
+fn as_map(cx: &Cx, w: Written) -> Option<Buf<u8>> with Alloc, Panic {
+    let head = text(cx, w.head).trim();
+    let on = if w.if_let {
+        head.strip_prefix(b"=")?
+    } else {
+        head.strip_prefix(b"match")?.strip_suffix(b"{")?
+    };
+    let on = on.trim();
+    let call = text(cx, w.call);
+    let value = call.strip_prefix(b"Some(")?.strip_suffix(b")")?.trim();
+    let value = value.strip_suffix(b",") ?? value;
+    // What an `else` is followed by is a block or an `if`.
+    let before = &cx.hir.sources.at(w.whole.file).text[..usize::from(w.whole.lo)];
+    let nested = before.trim_end().ends_with(b"else");
+    let out: Buf<u8> = Buf::new();
+    if nested { out.extend_from_str("{ ") };
+    // Its own parentheses are outside its place.
+    let bare = w.chains || text(cx, w.on).len() < on.len();
+    if !bare { out.push(b'(') };
+    out.extend_from_slice(on);
+    if !bare { out.push(b')') };
+    out.extend_from_str(".map(|");
+    out.extend_from_slice(text(cx, w.param));
+    out.extend_from_str("| ");
+    let arm = text(cx, w.arm);
+    let from = usize::from(w.call.lo - w.arm.lo);
+    if w.stmts { out.extend_from_slice(&arm[..from]) };
+    out.extend_from_slice(value);
+    if w.stmts { out.extend_from_slice(&arm[from + call.len()..]) };
+    out.push(b')');
+    if nested { out.extend_from_str(" }") };
+    if comments(text(cx, w.whole)) == comments(&out) { Some(out) } else { None }
+}
+
+fn comments(text: &[u8]) -> usize with Panic {
+    text.windows(2).filter(|w| *w == b"//" || *w == b"/*").count()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tree.
+
+// The `T` of the `Option<T>` that node `n` is.
+fn payload(cx: &Cx, n: NodeId) -> Option<TyId> with Panic {
+    let Ty::Named(d, _, args) = cx.types.get(cx.ty(n)) else { return None };
+    if cx.names.text(cx.prog.data(d).core) != b"Option" { return None };
+    cx.types.tys(args).first().copied()
+}
+
+// Whether the closure that `arms` leave of the body writes a capture; `None` where there is none
+// such: it leaves for code outside it, rests on a fact of the code around it or moves out of that.
+fn maps_to(cx: &mut Cx, arms: Span<elab::core::Arm>, from: TyId) -> Option<Bool> with Alloc, Panic {
+    let found = rows(&cx.core.arms, arms).iter().find(|a| {
+        let [p] = rows(&cx.core.pats, a.pats) else { return false };
+        cx.prog.variant(p.data, p.variant).name == SOME
+    });
+    let a = found.copied()?;
+    let loops: Buf<Option<Name>> = Buf::new();
+    if !closable(cx, Part::Node(a.body), &mut loops) { return None };
+    let bound: Buf<Name> = Buf::new();
+    bound.extend_from_slice(rows(&cx.core.names, rows(&cx.core.pats, a.pats)[0].binders));
+    let met: Buf<Met> = Buf::new();
+    uses(cx, Part::Node(a.body), At::Value, &mut bound, &mut met);
+    if met.iter().any(|m| m.moved) { return None };
+    let lent = may_borrow(cx, from);
+    let writes = met.iter().any(|m| m.written);
+    if !writes && !lent { return Some(false) };
+    // A closure is judged apart from the code around it, which alone knows that two borrows are
+    // distinct: one that writes a capture holds no other, and one whose payload may borrow, from a
+    // captured value too, only copies.
+    if writes && lent { return None };
+    for m in &met {
+        let t = m.ty;
+        if writes {
+            if m.written { if let Ty::Borrow(_, u, _) = cx.types.get(t) { t = u } };
+            if may_borrow(cx, t) { return None }
+        } else if !is_copy(cx, t) {
+            return None
+        }
+    };
+    Some(writes)
+}
+
+// Whether a value of type `t` may hold a borrow.
+fn may_borrow(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let seen: Buf<TyId> = Buf::new();
+    holds(cx, t, &mut seen)
+}
+
+fn holds(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Borrow(_, _, _) | Ty::Param(_) | Ty::Dyn(_, _, _, _) | Ty::Fn(_) => true,
+        Ty::Named(d, _, _) => {
+            if seen.contains(&t) { return false };
+            seen.push(t);
+            for &u in &held(cx, d, t) { if holds(cx, u, seen) { return true } };
+            false
+        },
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+            holds(cx, u, seen)
+        },
+        Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => holds(cx, u, seen),
+        Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => holds(cx, u, seen),
+        Ty::Owner(_, ts) => {
+            for i in 0..cx.types.tys(ts).len() {
+                if holds(cx, cx.types.tys(ts)[i], seen) { return true }
+            };
+            false
+        },
+        _ => false,
+    }
+}
+
+// Whether `t` names a region but `heap` and the caller's.
+fn names_region(cx: &Cx, t: TyId) -> Bool with Panic {
+    let other = |r: Region| !(r is Region::Heap | Region::Ambient);
+    match cx.types.get(t) {
+        Ty::Named(_, r, ts) => {
+            if let Some(r) = r { if other(r) { return true } };
+            for &u in cx.types.tys(ts) { if names_region(cx, u) { return true } };
+            false
+        },
+        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+            other(r) || names_region(cx, u)
+        },
+        Ty::Mem(r) => other(r),
+        Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => names_region(cx, u),
+        Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => names_region(cx, u),
+        _ => false,
+    }
+}
+
+// Whether `p`, code in the loops labelled `loops`, stands in a closure as it does here.
+fn closable(cx: &Cx, p: Part, loops: &mut Buf<Option<Name>>) -> Bool with Alloc, Panic {
+    let entered = false;
+    if let Part::Node(n) = p {
+        match cx.core.get(n) {
+            Node::Return(_, _)
+            | Node::Resume(_, _)
+            | Node::Cancel(_)
+            | Node::Abort(_) => return false,
+            Node::OnAbort(_, _)
+            | Node::Hole(_)
+            | Node::Par { .. }
+            | Node::Reflect(_) => return false,
+            Node::FieldLoop(_, _, _) | Node::ReflectField(_, _) => return false,
+            Node::ReflectLit(_, _, _) | Node::VariantLit(_) | Node::VariantMatch(_) => return false,
+            Node::Break(l, _, _) | Node::Continue(l) => if !stays(l, loops) { return false },
+            Node::Call(c) => if !factless(cx, c.callee) { return false },
+            Node::Struct(d, _, _) => if cx.prog.data(d).invariant.len != 0 { return false },
+            Node::Loop(l, _) => {
+                loops.push(l);
+                entered = true
+            },
+            Node::For { label, .. } => {
+                loops.push(label);
+                entered = true
+            },
+            _ => (),
+        }
+    };
+    let ok = true;
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { ok = ok && closable(cx, q, loops) };
+    if entered {
+        loops.pop();
+    };
+    ok
+}
+
+// Whether an exit of loop `l` leaves one of `loops`.
+fn stays(l: Option<Name>, loops: &Buf<Option<Name>>) -> Bool {
+    if l.is_none() { !loops.is_empty() } else { loops.contains(&l) }
+}
+
+// Whether a call of `c` asks for no fact at its entry: of the built-ins, those that surely do not.
+fn factless(cx: &Cx, c: Callee) -> Bool with Panic {
+    match c {
+        Callee::Fn(f) => cx.prog.fn_of(f).requires.len == 0,
+        // The closure `map` takes may call a callback of the code around it.
+        Callee::Variant(_, _) | Callee::Local(_) => true,
+        Callee::Op(Op::Arith(a)) => match a {
+            Arith::AddProved | Arith::SubProved | Arith::DivProved | Arith::RemProved => false,
+            Arith::ShlProved | Arith::ShrProved => false,
+            _ => true,
+        },
+        Callee::Op(Op::Bits(_) | Op::Convert(_) | Op::Float(_)) => true,
+        Callee::Op(Op::Unwrap | Op::Expect | Op::Replace | Op::Swap | Op::Unbox) => true,
+        Callee::Op(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the body does with the locals around it.
+
+struct Met: forget copy {
+    name: Name,
+    // The type of the first use of it.
+    ty: TyId,
+    written: Bool,
+    moved: Bool,
+}
+
+enum At: forget copy {
+    Value,
+    Read,
+    Write,
+}
+
+impl Eq for At = DeriveEq;
+
+// Notes in `out` each use under `p`, a place of which is used as `at`, of a local not in `bound`.
+fn uses(cx: &Cx, p: Part, at: At, bound: &mut Buf<Name>, out: &mut Buf<Met>) with Alloc, Panic {
+    let n = match p {
+        Part::Block(b) => return block(cx, b, bound, out),
+        Part::Node(n) => n,
+    };
+    let form = cx.core.get(n);
+    let place = form is Node::Var(_) | Node::Field(_, _) | Node::Deref(_, _);
+    let (at, moves) = if at != At::Value || !place {
+        (at, false)
+    } else if cx.form(n) is Ty::Borrow(Mutability::Mut, _, _) {
+        (At::Write, false)
+    } else {
+        (at, !is_copy(cx, cx.ty(n)))
+    };
+    let from = bound.len();
+    match form {
+        Node::Var(x) => met(cx, n, x, at == At::Write, moves, bound, out),
+        Node::Field(b, _) | Node::Deref(b, _) => {
+            if moves {
+                if let Some((x, r)) = root(cx, b) { met(cx, r, x, false, true, bound, out) }
+            };
+            uses(cx, Part::Node(b), if at == At::Value { At::Read } else { at }, bound, out)
+        },
+        Node::Borrow(m, b) => uses(cx, Part::Node(b), through(m), bound, out),
+        Node::Assign(l, r) => {
+            uses(cx, Part::Node(l), At::Write, bound, out);
+            uses(cx, Part::Node(r), At::Value, bound, out)
+        },
+        Node::Match(mode, on, arms) => {
+            let how = if let MatchMode::Borrow(m) = mode { through(m) } else { At::Value };
+            uses(cx, Part::Node(on), how, bound, out);
+            for a in rows(&cx.core.arms, arms) {
+                for p in rows(&cx.core.pats, a.pats) {
+                    bound.extend_from_slice(rows(&cx.core.names, p.binders))
+                };
+                uses(cx, Part::Node(a.body), At::Value, bound, out);
+                bound.truncate(from)
+            }
+        },
+        Node::Destroy(_, x) | Node::Forget(x) | Node::Discard(x) => {
+            met(cx, n, x, false, true, bound, out)
+        },
+        Node::For { var, lo, hi, body, .. } => {
+            uses(cx, Part::Node(lo), At::Value, bound, out);
+            uses(cx, Part::Node(hi), At::Value, bound, out);
+            bound.push(var);
+            uses(cx, Part::Block(body), At::Value, bound, out)
+        },
+        Node::Closure(k) => {
+            for p in rows(&cx.core.params, k.params) { bound.push(p.name) };
+            children(cx, p, bound, out)
+        },
+        _ => children(cx, p, bound, out),
+    };
+    bound.truncate(from)
+}
+
+fn block(cx: &Cx, b: BlockId, bound: &mut Buf<Name>, out: &mut Buf<Met>) with Alloc, Panic {
+    let from = bound.len();
+    let b = cx.core.block_of(b);
+    for s in rows(&cx.core.stmts, b.stmts) {
+        match *s {
+            Stmt::Let(x, _, n) => {
+                uses(cx, Part::Node(n), At::Value, bound, out);
+                bound.push(x)
+            },
+            Stmt::Expr(n) => uses(cx, Part::Node(n), At::Value, bound, out),
+        }
+    };
+    if let Some(n) = b.tail { uses(cx, Part::Node(n), At::Value, bound, out) };
+    bound.truncate(from)
+}
+
+fn children(cx: &Cx, p: Part, bound: &mut Buf<Name>, out: &mut Buf<Met>) with Alloc, Panic {
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { uses(cx, q, At::Value, bound, out) }
+}
+
+fn through(m: Mutability) -> At {
+    match m {
+        Mutability::Mut => At::Write,
+        Mutability::Shared => At::Read,
+    }
+}
+
+// The local that place `n` starts at, and its node.
+fn root(cx: &Cx, n: NodeId) -> Option<(Name, NodeId)> with Panic {
+    match cx.core.get(n) {
+        Node::Var(x) => Some((x, n)),
+        Node::Field(b, _) | Node::Deref(b, _) => root(cx, b),
+        _ => None,
+    }
+}
+
+fn met(
+    cx: &Cx,
+    n: NodeId,
+    x: Name,
+    written: Bool,
+    moved: Bool,
+    bound: &Buf<Name>,
+    out: &mut Buf<Met>,
+) with Alloc, Panic {
+    if bound.contains(&x) { return };
+    if let Some(i) = out.iter().position(|m| m.name == x) {
+        out[i].written |= written;
+        out[i].moved |= moved;
+        return
+    };
+    out.push(Met { name: x, ty: cx.ty(n), written, moved })
+}

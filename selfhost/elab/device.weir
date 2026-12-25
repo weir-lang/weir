@@ -1,14 +1,14 @@
 // The built-ins of tasks and the device (docs/systems.md §11): queues and slot tables of
 // continuations, the ops a device runs, atomics and fences.
 use ast::{Kind, Mutability};
-use builtin::{Cell, Device, Disk, Slot, Sys, Tasks};
-use elab::builtins::{Made, Root, given, option, result, root};
+use builtin::{Cell, Device, Disk, Op, Slot, Sys, Tasks};
+use elab::builtins::{Made, Root, given, has_root, misfit, option, result};
 use elab::call::{weaken};
 use elab::cx::{Cx};
 use elab::hir::{ExprId};
 use elab::lower::{expr, wanted_form};
 use elab::name::{ORDERING};
-use elab::types::{BOOL, BYTES, INT, NO_TYS, Ty, TyId, U8, UNIT, USIZE};
+use elab::types::{BOOL, BYTES, INT, NO_TYS, Ty, TyId, U8, UNIT, USIZE, WRONG};
 use refuse::{Refuse};
 use table::{Span};
 use token::{IntTy};
@@ -88,7 +88,7 @@ pub fn tasks(cx: &mut Cx, m: &mut Made, o: Tasks, es: &[ExprId], want: Option<Ty
 }
 
 pub fn disk(cx: &mut Cx, m: &mut Made, o: Disk, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
-    rooted(cx, m, Root::Loopback);
+    m.rooted(cx, Root::Loopback, Op::Disk(o));
     for &e in es, i in 0.. {
         let t = if o is Disk::Lose && i == 0 { descriptor(cx) } else { INT };
         m.arg(cx, e, Some(t));
@@ -103,16 +103,16 @@ pub fn sys(cx: &mut Cx, m: &mut Made, o: Sys, es: &[ExprId], want: Option<TyId>)
 {
     match o {
         Run => {
-            rooted(cx, m, Root::Sys);
+            m.rooted(cx, Root::Sys, Op::Sys(o));
             m.arg(cx, es[0], want)
         },
         Try => {
-            rooted(cx, m, Root::Sys);
+            m.rooted(cx, Root::Sys, Op::Sys(o));
             let t = m.arg(cx, es[0], None);
             option(cx, t)
         },
         RunIn => {
-            rooted(cx, m, Root::Sys);
+            m.rooted(cx, Root::Sys, Op::Sys(o));
             table(cx, m, es[0]);
             let t = m.arg(cx, es[1], None);
             for &e in &es[2..] {
@@ -218,21 +218,16 @@ fn descriptor(cx: &mut Cx) -> TyId with Alloc, Panic {
     cx.types.borrow(Mutability::Shared, t)
 }
 
-// The root's capability the call takes, unless one is written.
-fn rooted(cx: &mut Cx, m: &mut Made, r: Root) with Alloc, Panic {
-    if m.capped { return };
-    if let Some(c) = root(cx, r) { m.caps.push(c) }
-}
-
 // A queue operand; the continuations it holds.
 fn queued(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
     let q = m.at(cx, e);
-    let f = match cx.form(q) {
-        Ty::Borrow(_, u, _) => cx.form_of(u),
-        f => f,
+    let of = match cx.form(q) {
+        Ty::Borrow(_, u, _) => u,
+        _ => cx.ty(q),
     };
-    let Ty::Queue(t, k) = f else { cx.later("a queue of this type") };
-    cx.types.of(Ty::Cont(t, k))
+    if let Ty::Queue(t, k) = cx.form_of(of) { return cx.types.of(Ty::Cont(t, k)) };
+    misfit(cx, of, "a queue");
+    WRONG
 }
 
 // A slot table operand; the continuations it holds, once its type says.
@@ -244,13 +239,15 @@ fn table(cx: &mut Cx, m: &mut Made, e: ExprId) -> Option<TyId> with Alloc, Panic
 
 pub fn slot(cx: &mut Cx, m: &mut Made, o: Slot, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
     match o {
-        Enabled | ReapAt | FailAt | ShortAt | BytesAt | LabelAt => rooted(cx, m, Root::Loopback),
+        Enabled | ReapAt | FailAt | ShortAt | BytesAt | LabelAt => {
+            m.rooted(cx, Root::Loopback, Op::Slot(o))
+        },
         // A cancel request reaches the table's blocking calls too, through the handler's `Sys`.
         CancelAll => {
-            let device = root(cx, Root::Device).is_some();
-            rooted(cx, m, if device { Root::Device } else { Root::Sys })
+            let device = has_root(cx, Root::Device);
+            m.rooted(cx, if device { Root::Device } else { Root::Sys }, Op::Slot(o))
         },
-        Submit | Reap | Cancel | Kill => rooted(cx, m, Root::Device),
+        Submit | Reap | Cancel | Kill => m.rooted(cx, Root::Device, Op::Slot(o)),
         _ => (),
     };
     let held = table(cx, m, es[0]);

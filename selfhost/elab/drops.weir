@@ -14,18 +14,22 @@ use elab::core::{BlockId, Callee, Closure, Guard, HandlerId, Moved, NewInit, Nod
 use elab::core::{Stmt, Written};
 use elab::cx::{Cx};
 use elab::ends::{Ends, Flow, Loop, Refill, Served, Sig, Slot, Target, Trace, Unset};
-use elab::guards::{close_site, open_call, open_site, place_all, point, write};
+use elab::fault::{Rule};
+use elab::guards::{close_site, open_call, open_site, place_all, point, unconsumed, write};
 use elab::leave;
 use elab::leave::{To};
-use elab::lose::{Lose, OneItem};
-use elab::name::{Fresh, MAIN, Name, SELF, WILD};
+use elab::lose::{Halted, Lose, OneItem};
+use elab::name::{Fresh, Name, SELF, WILD};
 use elab::order::{order};
 use elab::place::{leaves_owner, member};
-use elab::emit::{name_of};
-use elab::prog::{Clause, Handler, Item, Param, Shape};
+use elab::poison;
+use elab::emit::{item_place, name_of};
+use elab::prog::{Clause, Handler, HandlerText, Item, Param, Shape};
 use elab::settle::{annotated};
-use elab::types::{CapParam, INT, NEVER, NO_BOUND, NO_TYS, Ty, TyId, UNIT};
+use elab::show;
+use elab::types::{CapParam, EffectId, INT, NEVER, NO_BOUND, NO_TYS, Ty, TyId, UNIT};
 use elab::walk::{Part, under};
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 
@@ -55,14 +59,26 @@ fn scope(params: Span<Param>, caps: List<CapParam>) -> Scope {
 // its item's row.
 pub fn all(cx: &mut Cx, items: &Buf<Item>) with Alloc, Panic, Refuse, Lose {
     leave::find(cx, items);
+    ends(cx, items)
+}
+
+// `all`, once the handlers of the program that end late are found.
+pub fn ends(cx: &mut Cx, items: &[Item]) with Alloc, Panic, Refuse, Lose {
     for &i in items {
-        if cx.prog.is_lost(i) { continue };
+        poll();
+        if cx.prog.is_lost(i) || cx.prog.is_absent(i) { continue };
         let unit = name_of(cx, i);
+        cx.turn(unit, cx.here.file);
+        cx.opens(i);
+        cx.hir.site = item_place(cx, i);
         let ok = with OneItem {
+            with Halted;
             item(cx, i, unit);
             true
         };
-        if !ok {
+        if cx.failed() {
+            poison::note(cx, i, i is Item::Fn(_))
+        } else if !ok {
             cx.prog.lose(i);
             lose(cx.names.text(unit))
         }
@@ -77,7 +93,7 @@ fn item(cx: &mut Cx, i: Item, unit: Name) with Alloc, Panic, Refuse {
             cx.enter(unit, r.file);
             cx.here.tparams = r.tparams;
             let s = scope(r.params, r.caps);
-            s.root = r.core == MAIN || r.test;
+            s.root = r.is_root();
             insert(cx, b, s)
         },
         Item::Const(c) => {
@@ -125,7 +141,7 @@ fn item(cx: &mut Cx, i: Item, unit: Name) with Alloc, Panic, Refuse {
                 s.fields = r.fields;
                 s.ends = true;
                 insert(cx, b, s)
-            } else if let Some(b) = state(cx, r.fields) {
+            } else if let Some(b) = state(cx, r) {
                 cx.prog.handlers.at_mut(h).finally = Some((None, b))
             }
         },
@@ -135,8 +151,9 @@ fn item(cx: &mut Cx, i: Item, unit: Name) with Alloc, Panic, Refuse {
 
 // The `finally` of a handler that writes none: its fields that end by themselves, in the order of
 // their declaration. None where one is linear, which only a written one can consume.
-fn state(cx: &mut Cx, fields: Span<Param>) -> Option<BlockId> with Alloc, Panic {
-    let p = Ends::new();
+fn state(cx: &mut Cx, h: Handler) -> Option<BlockId> with Alloc, Panic {
+    let fields = h.fields;
+    let p = Ends::new(None);
     let ends: Buf<usize> = Buf::new();
     for i in 0..fields.count() {
         let q = rows(&cx.prog.params, fields)[i];
@@ -147,7 +164,18 @@ fn state(cx: &mut Cx, fields: Span<Param>) -> Option<BlockId> with Alloc, Panic 
     };
     if ends.is_empty() { return None };
     let out: Buf<Stmt> = Buf::new();
-    destroys(cx, &p, &ends, &mut out);
+    for &k in &ends {
+        // Each is destroyed where it is declared.
+        if let HandlerText::Handler(i) = h.from {
+            let own = cx.hir.handlers[usize::from(i)].fields;
+            let whole = rows(&cx.hir.params, own)[k].whole;
+            cx.stands_at(Place { file: h.file.0, lo: whole.lo, hi: whole.hi });
+        };
+        let one: Buf<usize> = Buf::new();
+        one.push(k);
+        destroys(cx, &p, &one, &mut out)
+    };
+    cx.core.site = None;
     let ss = put(&mut cx.core.stmts, &out);
     Some(cx.core.block(ss, None))
 }
@@ -165,7 +193,7 @@ fn cont(cx: &mut Cx, h: Handler, c: Clause) -> TyId with Alloc, Panic {
 // Puts the ends of its values in body `b`.
 fn insert(cx: &mut Cx, b: BlockId, s: Scope) with Alloc, Panic, Refuse {
     order(cx, s.caps, b);
-    let p = Ends::new();
+    let p = Ends::new(Some(b));
     row(cx, &mut p, s.caps, s.root);
     if let Some((n, h)) = s.own {
         let effect = cx.prog.handler(h).effect;
@@ -199,7 +227,7 @@ fn insert(cx: &mut Cx, b: BlockId, s: Scope) with Alloc, Panic, Refuse {
     for &s in &p.slots { f.set(s, true) };
     let t = Trace::new();
     block_here(cx, &mut p, b, &mut f, &mut t);
-    place_all(&mut p, &t);
+    place_all(cx, &mut p, &t);
     p.close(whole, &mut f);
     write(cx, &mut p, b);
     if s.answers { lone_answer(cx, b) }
@@ -320,6 +348,28 @@ pub fn destroys(cx: &mut Cx, p: &Ends, slots: &Buf<usize>, out: &mut Buf<Stmt>) 
     }
 }
 
+// Tells, where the code is `unsafe`, which writes each `destroy` it runs, that `slots` would be
+// destroyed at `at`.
+fn unwritten(cx: &mut Cx, p: &Ends, slots: &Buf<usize>, at: Place) with Alloc, Panic {
+    if !p.in_unsafe { return };
+    for &i in slots {
+        let name = show::name(cx, p.slots[i].name);
+        cx.fault(
+            Rule::Unsafe,
+            at,
+            f"inside `unsafe {{ … }}` nothing is destroyed implicitly, and `{name}` would be destroyed here: write `destroy {name}` where it should end, or move it, so the destructions `unsafe` code runs are written in it",
+        )
+    }
+}
+
+// Where block `b` ends: its `}`, or its value where it has none.
+fn block_end(cx: &Cx, b: BlockId) -> Place with Panic {
+    let b = cx.core.block_of(b);
+    let hi = b.text.hi;
+    if hi != 0 { return Place { file: cx.here.file.0, lo: hi - 1, hi } };
+    if let Some(n) = b.tail { cx.node_place(n) } else { cx.hir.site }
+}
+
 fn is_never(cx: &Cx, n: NodeId) -> Bool with Panic {
     cx.ty(n) == NEVER
 }
@@ -377,7 +427,7 @@ fn block_here(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace
     for k in 0..was.stmts.count() {
         match cx.core.stmt(was.stmts, k) {
             Stmt::Let(x, how, n) => {
-                guarded(cx, p, n, f, t);
+                guarded(cx, p, n, n, f, t);
                 let ty = if let Written::Yes(w) = how { w } else { cx.ty(n) };
                 if ty == NEVER { f.dead = true };
                 let i = p.declare(cx, x, ty);
@@ -392,9 +442,18 @@ fn block_here(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace
                 statement(cx, p, n, f, t, &mut out);
                 // A value no one takes.
                 if p.types.implicit(cx, cx.ty(n)) {
+                    if p.in_unsafe {
+                        cx.fault(
+                            Rule::Unsafe,
+                            cx.node_place(n),
+                            f"inside `unsafe {{ … }}` nothing is destroyed implicitly, and this statement's value would be destroyed here: bind it and write its `destroy`, so the destructions `unsafe` code runs are written in it",
+                        )
+                    };
                     let (x, i) = bind(cx, p, n, &mut out);
                     f.set(p.slots[i], false);
-                    out.push(Stmt::Expr(cx.core.mk(Node::Destroy(None, x), UNIT)))
+                    let around = cx.beside(n);
+                    out.push(Stmt::Expr(cx.core.mk(Node::Destroy(None, x), UNIT)));
+                    cx.core.site = around
                 } else {
                     out.push(Stmt::Expr(n))
                 }
@@ -407,6 +466,9 @@ fn block_here(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace
     let ends: Buf<usize> = Buf::new();
     owned_in(p, p.scopes.len() - 1, f, false, &mut ends);
     if !ends.is_empty() {
+        let end = block_end(cx, b);
+        unwritten(cx, p, &ends, end);
+        let around = cx.stands_at(end);
         for &i in &ends { f.set(p.slots[i], false) };
         match tail {
             Some(n) if is_never(cx, n) => (),
@@ -416,13 +478,15 @@ fn block_here(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace
                 destroys(cx, p, &ends, &mut out)
             },
             Some(n) => {
+                if let Some(e) = cx.core.site { cx.core.place_let(n, e) };
                 let (x, i) = bind(cx, p, n, &mut out);
                 f.set(p.slots[i], false);
                 destroys(cx, p, &ends, &mut out);
                 tail = Some(held(cx, p, x, cx.ty(n)))
             },
             None => destroys(cx, p, &ends, &mut out),
-        }
+        };
+        cx.core.site = around
     };
     let ss = put(&mut cx.core.stmts, &out);
     cx.core.set_block(b, ss, tail)
@@ -438,32 +502,39 @@ fn held(cx: &mut Cx, p: &mut Ends, x: Name, ty: TyId) -> NodeId with Alloc, Pani
 // `destroy`s at the end of a block walked already.
 fn append(cx: &mut Cx, p: &mut Ends, b: BlockId, ends: &Buf<usize>) with Alloc, Panic {
     if ends.is_empty() { return };
+    let end = block_end(cx, b);
+    unwritten(cx, p, ends, end);
     let was = cx.core.block_of(b);
     let out: Buf<Stmt> = Buf::from_slice(rows(&cx.core.stmts, was.stmts));
     let tail = was.tail;
+    if tail.is_some_and(|n| is_never(cx, n)) { return };
+    let around = cx.stands_at(end);
     if let Some(n) = tail {
-        if is_never(cx, n) { return };
         if !p.tails.contains(&n) {
+            if let Some(e) = cx.core.site { cx.core.place_let(n, e) };
             let (x, _) = bind(cx, p, n, &mut out);
             tail = Some(held(cx, p, x, cx.ty(n)))
         }
     };
     destroys(cx, p, ends, &mut out);
+    cx.core.site = around;
     let ss = put(&mut cx.core.stmts, &out);
     cx.core.set_block(b, ss, tail)
 }
 
-// `n`, a statement or a tail of the innermost block, which a guard may wrap.
-fn guarded(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
+// `n`, a statement or a tail of the innermost block, or what is left of `of`, one, which a guard may
+// wrap.
+fn guarded(cx: &mut Cx, p: &mut Ends, n: NodeId, of: NodeId, f: &mut Flow, t: &mut Trace) with
     Alloc,
     Panic,
     Refuse,
 {
-    let s = open_site(p, t, true);
+    let (s, moves) = (open_site(cx, p, t, true), t.moves.len());
     visit(cx, p, n, f, t);
     // Only an assignment's right side can abort, and Core W has no guard around the whole.
     let at = if let Node::Assign(_, v) = cx.core.get(n) { v } else { n };
-    close_site(p, t, s, at, f)
+    f.settle(moves);
+    close_site(p, t, s, of, at, f)
 }
 
 // An expression statement, a tail or an arm's body. `x = v` where `x` holds a value ends it
@@ -477,15 +548,29 @@ fn statement(
     t: &mut Trace,
     out: &mut Buf<Stmt>,
 ) with Alloc, Panic, Refuse {
+    let around = cx.beside(n);
+    stated(cx, p, n, f, t, out);
+    cx.core.site = around
+}
+
+fn stated(
+    cx: &mut Cx,
+    p: &mut Ends,
+    n: NodeId,
+    f: &mut Flow,
+    t: &mut Trace,
+    out: &mut Buf<Stmt>,
+) with Alloc, Panic, Refuse {
     if let Node::Assign(to, v) = cx.core.get(n) {
         if overwrites(cx, p, to, f) { return overwrite(cx, p, n, to, v, f, t, out) };
         if let Some(i) = holds(cx, p, to, f) {
-            guarded(cx, p, v, f, t);
+            guarded(cx, p, v, n, f, t);
             note(cx, v, f);
             let (x, k) = bind(cx, p, v, out);
             if f.dead || f.has(p.slots[i]) {
                 let ends: Buf<usize> = Buf::new();
                 ends.push(i);
+                unwritten(cx, p, &ends, cx.node_place(n));
                 destroys(cx, p, &ends, out)
             };
             let x = cx.core.mk(Node::Var(x), p.slots[i].ty);
@@ -495,7 +580,7 @@ fn statement(
             return
         }
     };
-    guarded(cx, p, n, f, t);
+    guarded(cx, p, n, n, f, t);
     note(cx, n, f)
 }
 
@@ -608,11 +693,19 @@ fn overwrite(
     out: &mut Buf<Stmt>,
 ) with Alloc, Panic, Refuse {
     passed(cx, p, to);
+    if p.in_unsafe {
+        cx.fault(
+            Rule::Unsafe,
+            cx.node_place(n),
+            f"inside `unsafe {{ … }}` nothing is destroyed implicitly, and this assignment would destroy the place's old value: write `let old = replace(&mut place, value);` and `destroy old`, so the destructions `unsafe` code runs are written in it",
+        )
+    };
+    let around = replace(&mut cx.core.site, cx.core.site_of(n));
     let ty = cx.ty(to);
     let v = if cx.core.get(v) is Node::Var(_) | Node::Variant(_, _) {
         v
     } else {
-        guarded(cx, p, v, f, t);
+        guarded(cx, p, v, n, f, t);
         note(cx, v, f);
         let (x, i) = bind(cx, p, v, out);
         f.set(p.slots[i], true);
@@ -624,6 +717,7 @@ fn overwrite(
     let callee = Callee::Op(Op::Replace);
     let call = core::Call { callee, targs: NO_TYS, caps: Span::none(), args };
     let call = cx.core.mk(Node::Call(call), ty);
+    cx.core.site = around;
     visit(cx, p, call, f, t);
     p.temps += 1;
     let old = cx.names.fresh(Fresh::Old, p.temps);
@@ -640,6 +734,17 @@ fn value(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
 {
     visit(cx, p, n, f, t);
     note(cx, n, f)
+}
+
+// `value`, of what `n` is in takes at once: no move in it is in flight after it.
+fn taken(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let moves = t.moves.len();
+    value(cx, p, n, f, t);
+    f.settle(moves)
 }
 
 fn values(cx: &mut Cx, p: &mut Ends, ns: Span<NodeId>, f: &mut Flow, t: &mut Trace) with
@@ -663,10 +768,11 @@ fn call(
     f: &mut Flow,
     t: &mut Trace,
 ) with Alloc, Panic, Refuse {
-    let s = open_call(p, t, targets);
+    let (s, moves) = (open_call(cx, p, t, targets), t.moves.len());
     for &a in args { value(cx, p, a, f, t) };
-    point(t, f, targets, &s);
-    close_site(p, t, s, n, f)
+    point(cx, p, t, f, targets, &s);
+    f.settle(moves);
+    close_site(p, t, s, n, n, f)
 }
 
 // The operands of `n` that are its own once evaluated.
@@ -732,7 +838,8 @@ fn ends_caller(cx: &Cx, b: BlockId) -> Bool with Panic {
 // Operands that must be bound first, `{ let __tN = a; …; n }`: those up to the last that may abort
 // after an earlier one holds a value, so each is guarded from there on, or that may exit after an
 // earlier one holds one or borrows a place, which the exit ends. A borrow of a place, a literal and
-// a closure stay: evaluating them later observes nothing.
+// a closure stay: evaluating them later observes nothing. So does an `&mut` that a local never
+// assigned holds, `&mut *m` as an operand (R-Loan clause 14).
 fn bound(cx: &mut Cx, p: &mut Ends, n: NodeId) -> Bool with Alloc, Panic {
     if p.in_unsafe { return false };
     let ops = operands(cx, n);
@@ -756,7 +863,7 @@ fn bound(cx: &mut Cx, p: &mut Ends, n: NodeId) -> Bool with Alloc, Panic {
     let out: Buf<Stmt> = Buf::new();
     for k in 0..last + 1 {
         let o = ops[k];
-        if stays(cx, o) { continue };
+        if stays(cx, p, o) { continue };
         let ty = cx.ty(o);
         let x = temp(cx, p);
         let v = cx.core.wrap(o);
@@ -775,13 +882,13 @@ fn lends(cx: &Cx, n: NodeId) -> Bool with Panic {
     if let Node::Borrow(_, x) = cx.core.get(n) { cx.core.is_place(x) } else { false }
 }
 
-fn stays(cx: &Cx, n: NodeId) -> Bool with Panic {
+fn stays(cx: &Cx, p: &mut Ends, n: NodeId) -> Bool with Alloc, Panic {
     match cx.core.get(n) {
-        Node::Unit | Node::Int(_, _) | Node::Float(_, _) | Node::Bool(_) | Node::Char(_) => true,
-        Node::Str(_) | Node::ByteStr(_) | Node::Const(_) | Node::Closure(_) => true,
+        Node::Const(_) | Node::Closure(_) => true,
         // One bound already is dropped in its turn, from its own slot.
-        Node::Var(x) => cx.names.made_as(x) is Some((Fresh::Ordered | Fresh::Operand, _)),
-        _ => lends(cx, n),
+        Node::Var(x) => cx.names.made_as(x) is Some((Fresh::Ordered | Fresh::Operand, _))
+            || cx.types.get(cx.ty(n)) is Ty::Borrow(Mutability::Mut, _, _) && !p.is_assigned(cx, x),
+        of => of.is_literal() || lends(cx, n),
     }
 }
 
@@ -823,11 +930,22 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
     Panic,
     Refuse,
 {
-    if bound(cx, p, n) { return visit(cx, p, n, f, t) };
+    let around = cx.beside(n);
+    walked(cx, p, n, f, t);
+    cx.core.site = around
+}
+
+fn walked(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if bound(cx, p, n) { return walked(cx, p, n, f, t) };
+    t.at = n;
     match cx.core.get(n) {
         Node::Unit | Node::Bool(_) | Node::Int(_, _) | Node::Float(_, _) | Node::Char(_) => (),
         Node::Str(_) | Node::ByteStr(_) | Node::Variant(_, _) | Node::Const(_) => (),
-        Node::Uninit | Node::Reflect(_) | Node::VariantLit(_) => (),
+        Node::Uninit | Node::Hole(_) | Node::Reflect(_) | Node::VariantLit(_) => (),
         Node::Waits(_) => Panic.panic("a settled body"),
         Node::Var(x) => if x != SELF { p.move_named(cx, x, f, t) },
         Node::Field(b, x) => {
@@ -851,7 +969,7 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
         Node::Borrow(_, x) | Node::Deref(x, _) => named(cx, p, x, f, t),
         Node::Assign(to, v) => {
             passed(cx, p, to);
-            value(cx, p, v, f, t);
+            taken(cx, p, v, f, t);
             if let Some(x) = root(cx, to, false) {
                 if let Some(i) = p.slot(x) { leave::given(cx, p, i, v) }
             };
@@ -877,23 +995,25 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
             let Node::Closure(k) = cx.core.get(k) else { Panic.panic("a box holds a closure") };
             let targets: Buf<Target> = Buf::new();
             if let Some(g) = p.cap_target(cx, c) { targets.push(g) };
-            let s = open_call(p, t, &targets);
+            let (s, moves) = (open_call(cx, p, t, &targets), t.moves.len());
             closure(cx, p, k, f, t);
             // The box takes what the closure names.
             for &x in &captures(cx, k) { p.move_named(cx, x, f, t) };
-            point(t, f, &targets, &s);
-            close_site(p, t, s, n, f)
+            point(cx, p, t, f, &targets, &s);
+            f.settle(moves);
+            close_site(p, t, s, n, n, f)
         },
         Node::Call(c) => {
             let targets: Buf<Target> = Buf::new();
             p.call_targets(cx, c.callee, c.caps, &mut targets);
             p.callback_targets(cx, c.args, &mut targets);
             let ops = operands(cx, n);
-            let s = open_call(p, t, &targets);
+            let (s, moves) = (open_call(cx, p, t, &targets), t.moves.len());
             for &a in &ops { value(cx, p, a, f, t) };
-            point(t, f, &targets, &s);
+            point(cx, p, t, f, &targets, &s);
+            f.settle(moves);
             if let Callee::Fn(g) = c.callee { if !f.unset.is_empty() { outs(cx, p, c, g, f, t) } };
-            close_site(p, t, s, n, f)
+            close_site(p, t, s, n, n, f)
         },
         Node::Perform(c, o, args) => {
             let targets: Buf<Target> = Buf::new();
@@ -907,51 +1027,59 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
             // the `with` whole that does, with what is owned at its end.
             let targets: Buf<Target> = Buf::new();
             p.caps_targets(cx, w.caps, &mut targets);
-            let s = open_call(p, t, &targets);
+            let (s, moves) = (open_call(cx, p, t, &targets), t.moves.len());
             values(cx, p, w.args, f, t);
+            f.settle(moves);
             let effect = cx.prog.handler(w.handler).effect;
             let by = Served::Handler(w.handler);
             let c = Sig { name: w.cap, target: Target::Out, effect, by };
             let deferred = leave::run(cx, p, n, c, f, t);
-            point(t, f, &targets, &s);
+            point(cx, p, t, f, &targets, &s);
             let at = if let Some((d, before)) = &deferred {
                 leave::after(cx, p, n, d, before, t)
             } else {
                 n
             };
-            close_site(p, t, s, at, f)
+            close_site(p, t, s, n, at, f)
         },
         Node::WithCanon(w) => {
             let targets: Buf<Target> = Buf::new();
             p.caps_targets(cx, w.caps, &mut targets);
-            let s = open_call(p, t, &targets);
+            let s = open_call(cx, p, t, &targets);
             let c = Sig { name: w.cap, target: Target::Out, effect: w.effect, by: Served::Effect };
             block_of_value(cx, p, w.body, f, t, c);
-            point(t, f, &targets, &s);
-            close_site(p, t, s, n, f)
+            point(cx, p, t, f, &targets, &s);
+            close_site(p, t, s, n, n, f)
         },
         Node::Activate(_, b) | Node::Block(b) | Node::Within(_, b) => block(cx, p, b, f, t),
         Node::Discard(x) | Node::Forget(x) | Node::Cancel(x) | Node::Destroy(_, x) => {
-            p.move_named(cx, x, f, t)
+            let moves = t.moves.len();
+            p.move_named(cx, x, f, t);
+            f.settle(moves)
         },
-        Node::Event(x) => value(cx, p, x, f, t),
+        Node::Event(x) => taken(cx, p, x, f, t),
         Node::Binary(_, a, b) => {
+            let moves = t.moves.len();
             value(cx, p, a, f, t);
-            value(cx, p, b, f, t)
+            value(cx, p, b, f, t);
+            f.settle(moves)
         },
         Node::Resume(k, v) => {
-            let s = open_call(p, t, &[Target::Out]);
+            let (s, moves) = (open_call(cx, p, t, &[Target::Out]), t.moves.len());
             value(cx, p, v, f, t);
+            t.at = n;
             p.move_named(cx, k, f, t);
-            point(t, f, &[Target::Out], &s);
-            close_site(p, t, s, n, f)
+            point(cx, p, t, f, &[Target::Out], &s);
+            f.settle(moves);
+            close_site(p, t, s, n, n, f)
         },
         Node::Abort(v) => {
-            let s = open_call(p, t, &[Target::Out]);
+            let (s, moves) = (open_call(cx, p, t, &[Target::Out]), t.moves.len());
             value(cx, p, v, f, t);
-            point(t, f, &[Target::Out], &s);
+            point(cx, p, t, f, &[Target::Out], &s);
+            f.settle(moves);
             f.dead = true;
-            close_site(p, t, s, n, f)
+            close_site(p, t, s, n, n, f)
         },
         Node::Shield(b) => {
             let was = p.shield;
@@ -988,12 +1116,12 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
                     let own = f.copy();
                     let inner = Trace::new();
                     block(cx, p, b, &mut own, &mut inner);
-                    place_all(p, &inner);
-                    for &i in &inner.moves { if i < outer { taken.push(i) } }
+                    place_all(cx, p, &inner);
+                    for m in &inner.moves { if m.slot < outer { taken.push(m.slot) } }
                 },
                 Guard::Canonical(y) => {
                     if let Some(i) = p.slot(y) { taken.push(i) };
-                    if let Some(g) = spelled(cx, p, y) { cx.core.set(n, Node::OnAbort(x, g)) }
+                    if let Some(g) = spelled(cx, p, y, n) { cx.core.set(n, Node::OnAbort(x, g)) }
                 },
             };
             let from = t.points.len();
@@ -1022,7 +1150,7 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
             *f = joined(p, &paths, &changed);
         },
         Node::Match(mode, x, arms) => {
-            if let MatchMode::Value = mode { value(cx, p, x, f, t) } else { named(cx, p, x, f, t) };
+            if let MatchMode::Value = mode { taken(cx, p, x, f, t) } else { named(cx, p, x, f, t) };
             let on = cx.ty(x);
             let (outer, since) = (p.slots.len(), t.changed.len());
             let paths: Buf<Flow> = Buf::new();
@@ -1152,6 +1280,9 @@ pub fn joined(p: &Ends, paths: &Buf<Flow>, changed: &Buf<usize>) -> Flow with Al
             None => (),
             Some(o) => {
                 for &i in changed { if !g.has(p.slots[i]) { o.set(p.slots[i], false) } };
+                o.in_flight.extend_from_slice(&g.in_flight);
+                o.in_flight.sort();
+                o.in_flight.dedup();
                 // Storage a path left without a value has none, but the fields every path set.
                 for u in &g.unset {
                     if unset(o, u.slot).is_none() {
@@ -1321,9 +1452,8 @@ fn again(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &Flow, w: &Loop, changed: &Bu
     let ends: Buf<usize> = Buf::new();
     for &i in changed {
         if !p.slots[i].implicit || !f.has(p.slots[i]) { continue };
-        let gone = false;
-        for g in &w.continues { if !g.dead && !g.has(p.slots[i]) { gone = true } };
-        if gone { ends.push(i) }
+        let slot = p.slots[i];
+        if w.continues.iter().any(|g| !g.dead && !g.has(slot)) { ends.push(i) }
     };
     append(cx, p, b, &ends)
 }
@@ -1373,13 +1503,18 @@ pub fn exit(
     f: &mut Flow,
     t: &mut Trace,
 ) with Alloc, Panic, Refuse {
-    if let Some(x) = v { value(cx, p, x, f, t) };
+    if let Some(x) = v { taken(cx, p, x, f, t) };
     if f.dead { return };
     let form = cx.core.get(n);
     let to = match form {
-        Node::Break(l, _, _) => To::Break(p.loop_of(l).expect("the loop a `break` leaves")),
-        Node::Continue(l) => To::Continue(p.loop_of(l).expect("the loop a `continue` goes on")),
-        _ => To::Return,
+        Node::Break(l, _, _) => p.loop_of(l).map(|k| To::Break(k)),
+        Node::Continue(l) => p.loop_of(l).map(|k| To::Continue(k)),
+        _ => Some(To::Return),
+    };
+    let Some(to) = to else {
+        // It leaves no loop, which is a fault Core W's checker tells.
+        f.dead = true;
+        return
     };
     let depth = leave::depth(p, to);
     let held: Buf<usize> = Buf::new();
@@ -1408,7 +1543,7 @@ pub fn exit(
             _ => form,
         }
     };
-    give_up(cx, p, &ends, &mut out);
+    give_up(cx, p, &ends, cx.node_place(n), &mut out);
     let last = cx.core.mk(form, NEVER);
     let ss = put(&mut cx.core.stmts, &out);
     let b = cx.core.block(ss, Some(last));
@@ -1416,41 +1551,51 @@ pub fn exit(
     cx.core.set_ty(n, NEVER)
 }
 
-// Ends `slots` in their order as an exit does, a linear one by its consumer.
-pub fn give_up(cx: &mut Cx, p: &mut Ends, slots: &Buf<usize>, out: &mut Buf<Stmt>) with
+// Ends `slots` in their order as the exit at `at` does, a linear one by its consumer.
+pub fn give_up(cx: &mut Cx, p: &mut Ends, slots: &Buf<usize>, at: Place, out: &mut Buf<Stmt>) with
     Alloc,
     Panic,
-    Refuse,
 {
     for &i in slots {
         if p.slots[i].consumer.is_some() {
-            consume(cx, p, i, &p.sigs(), out)
+            let sigs = p.sigs();
+            if let Err(e) = consume(cx, p, i, &sigs, out) {
+                unconsumed(cx, p, i, e, at, "where this `?` returns its `Err`")
+            }
         } else {
             let one: Buf<usize> = Buf::new();
             one.push(i);
+            unwritten(cx, p, &one, at);
             destroys(cx, p, &one, out)
         }
     }
 }
 
 // `on_abort x` where `x` is a box, its consumer called: Core W's shorthand names no box. None for
-// another `x`, and in `unsafe`, whose code writes what it ends.
-fn spelled(cx: &mut Cx, p: &mut Ends, x: Name) -> Option<Guard> with Alloc, Panic, Refuse {
+// another `x`, and in `unsafe`, whose code writes what it ends. It is written on node `n`.
+fn spelled(cx: &mut Cx, p: &mut Ends, x: Name, n: NodeId) -> Option<Guard> with Alloc, Panic {
     let i = p.slot(x)?;
     if !p.slots[i].boxed || p.in_unsafe { return None };
     let out: Buf<Stmt> = Buf::new();
-    consume(cx, p, i, &p.sigs(), &mut out);
+    let sigs = p.sigs();
+    if let Err(e) = consume(cx, p, i, &sigs, &mut out) {
+        unconsumed(cx, p, i, e, cx.node_place(n), "where this may abort")
+    };
     let ss = put(&mut cx.core.stmts, &out);
     Some(Guard::Block(cx.core.block(ss, None)))
 }
 
 // `g[…](x);`: slot `i` given to its type's consumer, whose capabilities are the innermost of
-// `sigs`. What a box holds is moved out first, `let __tN = unbox(x);`.
-pub fn consume(cx: &mut Cx, p: &mut Ends, i: usize, sigs: &Buf<Sig>, out: &mut Buf<Stmt>) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+// `sigs`. What a box holds is moved out first, `let __tN = unbox(x);`. An effect of its row that none
+// of them serves is an error.
+pub fn consume(
+    cx: &mut Cx,
+    p: &mut Ends,
+    i: usize,
+    sigs: &Buf<Sig>,
+    out: &mut Buf<Stmt>,
+) -> Result<Unit, EffectId> with Alloc, Panic {
+    let caps = p.consumer_caps(cx, i, &sigs[..])?;
     let s = p.slots[i];
     let g = s.consumer.expect("a linear slot has a consumer");
     let of = if let Ty::Boxed(_, u) = cx.types.get(s.ty) { u } else { s.ty };
@@ -1467,24 +1612,12 @@ pub fn consume(cx: &mut Cx, p: &mut Ends, i: usize, sigs: &Buf<Sig>, out: &mut B
         out.push(Stmt::Let(name, how, n))
     };
     let sig = cx.prog.fn_of(g);
-    let caps: Buf<core::Cap> = Buf::new();
-    for k in 0..cx.types.caps.at(sig.caps).len() {
-        let c = cx.types.caps.at(sig.caps)[k];
-        let found = None;
-        for s in sigs.iter().rev() {
-            if cx.prog.includes(s.effect, c.effect) {
-                found = Some(s.name);
-                break
-            }
-        };
-        let Some(x) = found else { cx.later("a consumer's capability") };
-        caps.push(core::Cap::Name(x))
-    };
     let caps = cx.cap_list(&caps);
     let x = cx.core.mk(Node::Var(name), of);
     let args = cx.list(&[x]);
     let call = core::Call { callee: Callee::Fn(g), targs, caps, args };
-    out.push(Stmt::Expr(cx.core.mk(Node::Call(call), sig.ret)))
+    out.push(Stmt::Expr(cx.core.mk(Node::Call(call), sig.ret)));
+    Ok(())
 }
 
 // A closure's body: what it moves is moved where it is written, as its value carries it. Each of
@@ -1494,6 +1627,7 @@ fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) w
     Panic,
     Refuse,
 {
+    let (whole, moves) = (t.at, t.moves.len());
     let given: Buf<Option<TyId>> = Buf::new();
     for j in 0..k.moves.count() {
         let m = rows(&cx.core.moves, k.moves)[j];
@@ -1501,6 +1635,7 @@ fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) w
         given.push(i.map(|i| p.slots[i].ty));
         if let Some(i) = i { p.moved(i, f, t) }
     };
+    f.settle(moves);
     let outer = p.slots.len();
     let (was_body, was_captured, was_shield) = (p.body, p.captured, p.shield);
     let (was_unsafe, was_visible) = (p.in_unsafe, p.visible);
@@ -1519,7 +1654,7 @@ fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) w
     };
     row(cx, p, k.caps, false);
     p.body = p.scopes.len();
-    let whole = p.open();
+    let scope = p.open();
     for j in 0..k.params.count() {
         let q = rows(&cx.core.params, k.params)[j];
         p.declare(cx, q.name, q.ty);
@@ -1544,16 +1679,16 @@ fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) w
                 let own = g.copy();
                 let inner = Trace::new();
                 block(cx, p, b, &mut own, &mut inner);
-                place_all(p, &inner)
+                place_all(cx, p, &inner)
             },
             Some(Guard::Canonical(x)) => {
-                if let Some(g) = spelled(cx, p, x) {
+                if let Some(g) = spelled(cx, p, x, whole) {
                     cx.core.moves[at] = Moved { name: m.name, guard: Some(g) }
                 }
             },
             None => {
                 let guard = if s.consumer.is_some() {
-                    Some(spelled(cx, p, m.name) ?? Guard::Canonical(m.name))
+                    Some(spelled(cx, p, m.name, whole) ?? Guard::Canonical(m.name))
                 } else if s.implicit {
                     let one: Buf<usize> = Buf::new();
                     one.push(i);
@@ -1571,8 +1706,8 @@ fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) w
     };
     let inner = Trace::new();
     block_here(cx, p, k.body, &mut g, &mut inner);
-    place_all(p, &inner);
-    p.close(whole, &mut g);
+    place_all(cx, p, &inner);
+    p.close(scope, &mut g);
     p.caps.truncate(caps);
     p.visible = was_visible;
     p.body = was_body;
@@ -1581,7 +1716,7 @@ fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) w
     p.in_unsafe = was_unsafe;
     p.loops = loops;
     p.withs = withs;
-    for &i in &inner.moves { if i < outer { p.moved(i, f, t) } }
+    for m in &inner.moves { if m.slot < outer { p.moved(m.slot, f, t) } }
 }
 
 // The names a boxed closure takes with it, in the order of their bytes.

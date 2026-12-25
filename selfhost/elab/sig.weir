@@ -8,27 +8,39 @@ use std::set::{HashSet};
 use std::string::{String};
 use ast::{Count, Destr, RegionClass};
 use elab::bounds::{facts, limit, row_atom};
+use elab::build::{is_test};
 use elab::builtin::{is_core_type, is_type};
 use elab::core::{FnId};
 use elab::copies::{clones};
+use diag::{Diagnostic};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
-use elab::hir::{FileId, FnRow, TypeId};
+use elab::hir::{FileId, FnRow, Linked, TypeId};
+use elab::limits;
+use elab::named_row;
 use elab::load::{uses};
-use elab::lose::{Lose, OneItem};
-use elab::name::{Fresh, GROUP, MAIN, MEM, Name, NONE, PTR, SELF_PARAM_TY, UNIT as UNIT_NAME, WILD};
+use elab::lose::{Halted, Lose, OneItem};
+use elab::name::{FOREIGN, Fresh, GROUP, MAIN, MEM, Name, NONE, PTR, SELF_PARAM_TY, WILD};
+use elab::name::{UNIT as UNIT_NAME};
 use elab::name::{tuple_core};
+use elab::naming;
+use elab::naming::{Sought};
 use elab::prog::{CanonBound, Const, Data, Field, Fn, Glue, Head, Item, Limit, Linkage, Order, Param};
-use elab::prog::{PRELUDE, Shape, Sort, TParam, Variant};
+use elab::poison::{note};
+use elab::prog::{NamedRow, PRELUDE, Shape, Sort, TParam, Variant};
 use elab::rowtab::{enter_fn, has_row, leave};
 use elab::scope::{Key, Resolved};
-use elab::sig_ty::{Binders, Fields, Site, clause_row, homes, in_field, in_signature};
+use elab::show;
+use elab::sig_ty::{Binders, Fields, Site, clause_row, homes, impl_drops, in_field, in_signature};
 use elab::sig_ty::{param_name, row, tparams, ty, tys};
 use elab::template;
 use elab::traits;
 use elab::traits::{Impls, Named, plain};
-use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, Len, RowAtom, Ty, TyId};
-use elab::types::{NO_TYS, UNIT};
+use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, Len, PARAMS, Region, RowAtom, Ty};
+use elab::types::{TyId};
+use elab::types::{NO_TYS, UNIT, WRONG};
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 
@@ -45,20 +57,26 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
     let heads: Buf<Named> = Buf::new();
     let all = all_items(cx);
     let shared = shared_names(cx, &all);
+    // What the text of a file says wrong whatever its names mean.
+    for d in replace(&mut cx.hir.refused, Buf::new()).into_iter() { cx.report(d) };
+    let met: HashSet<Key> = HashSet::new();
+    all.retain(|&(f, _, item)| names_one(cx, &mut met, f, item));
     for &(f, i, item) in &all {
         cx.here.file = f;
         cx.here.unit = NONE;
         name_item(cx, f, i, item, &shared, &mut datas, &mut heads, &mut fns)
     };
     uses(cx);
+    named_row::declare(cx);
     for &h in &heads {
         let Item::Effect(e) = h.of else { continue };
         at(cx, h.of);
         let ok = with OneItem {
+            with Halted;
             traits::header(cx, e, h.text);
             true
         };
-        if !ok { lost(cx, h.of) }
+        done(cx, h.of, ok)
     };
     for l in cx.prog.limits.ids() {
         let r = *cx.prog.limits.at(l);
@@ -66,10 +84,11 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
         let id = Item::Limit(l);
         at(cx, id);
         let ok = with OneItem {
+            with Halted;
             cx.prog.limits.at_mut(l).expr = limit(cx, cx.hir.limits[usize::from(r.from)].terms);
             true
         };
-        if !ok { lost(cx, id) }
+        done(cx, id, ok)
     };
     let fields: Buf<Fields> = Buf::new();
     for &(of, item) in &datas {
@@ -95,13 +114,12 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
             if cx.prog.is_lost(Item::Data(d)) { continue };
             at(cx, Item::Data(d));
             let ok = with OneItem {
+                with Halted;
                 data(cx, d, item);
                 true
             };
-            if !ok {
-                lost(cx, Item::Data(d));
-                again = true
-            }
+            done(cx, Item::Data(d), ok);
+            if !ok { again = true }
         }
     };
     effects(cx, &heads, &mut fns);
@@ -109,10 +127,11 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
         let Item::Handler(x) = h.of else { continue };
         at(cx, h.of);
         let ok = with OneItem {
+            with Halted;
             traits::handler(cx, x, h.text);
             true
         };
-        if !ok { lost(cx, h.of) }
+        done(cx, h.of, ok)
     };
     // Methods are named after their type, so once the types are known; an `impl` that names
     // another's handler after it.
@@ -123,15 +142,23 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
             let hir::Item::Impl(m) = item else { continue };
             let h = cx.hir.impls[usize::from(m)];
             if h.alias.is_some() != aliased { continue };
-            cx.here.file = f;
-            cx.here.unit = NONE;
+            cx.turn(NONE, f);
+            let (handlers, methods) = (cx.prog.handlers.len(), fns.len());
             let ok = with OneItem {
+                with Halted;
                 if h.of.is_some() {
                     traits::implement(cx, f, i, m, &mut impls, &mut fns)
                 } else {
                     implementation(cx, f, i, h, &mut fns)
                 };
                 true
+            };
+            if cx.failed() {
+                // An impl of a trait is its handler; an inherent one its methods.
+                for x in cx.prog.handlers.ids() {
+                    if handlers <= usize::from(x.0) { note(cx, Item::Handler(x), false) }
+                };
+                for &m in &fns[methods..] { note(cx, Item::Fn(m.id), false) }
             };
             if !ok {
                 whole = false;
@@ -147,10 +174,11 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
     for &f in &fns {
         at(cx, Item::Fn(f.id));
         let ok = with OneItem {
+            with Halted;
             signature(cx, f);
             true
         };
-        if !ok { lost(cx, Item::Fn(f.id)) }
+        done(cx, Item::Fn(f.id), ok)
     };
     for c in cx.prog.consts.ids() {
         let r = cx.prog.const_of(c);
@@ -159,10 +187,11 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
         // A lifted operand of a fact has its value's type, which lowering finds.
         let Some(t) = cx.hir.consts[usize::from(r.from)].ty else { continue };
         let ok = with OneItem {
+            with Halted;
             cx.prog.consts.at_mut(c).ty = ty(cx, t, in_signature(Span::none()));
             true
         };
-        if !ok { lost(cx, id) }
+        done(cx, id, ok)
     }
 }
 
@@ -176,16 +205,17 @@ fn effects(cx: &mut Cx, heads: &Buf<Named>, fns: &mut Buf<Signed>) with Alloc, P
             if of.of_trait.is_some() != traits_ || cx.prog.is_lost(h.of) { continue };
             at(cx, h.of);
             let ok = with OneItem {
+                with Halted;
                 traits::effect(cx, e, h, fns);
                 true
             };
-            if !ok { lost(cx, h.of) }
+            done(cx, h.of, ok)
         }
     }
 }
 
 // What is read next is item `i`'s.
-fn at(cx: &mut Cx, i: Item) with Panic {
+pub fn at(cx: &mut Cx, i: Item) with Panic {
     let (file, core) = match i {
         Item::Data(d) => (cx.prog.data(d).file, cx.prog.data(d).core),
         Item::Fn(f) => (cx.prog.fn_of(f).file, cx.prog.fn_of(f).core),
@@ -196,14 +226,23 @@ fn at(cx: &mut Cx, i: Item) with Panic {
             let l = *cx.prog.limits.at(l);
             (FileId(l.order.file), l.core)
         },
+        Item::Row(r) => {
+            let r = *cx.prog.named_rows.at(r);
+            (FileId(r.order.file), r.core)
+        },
         Item::Variant(_, _) | Item::Canon(_) | Item::Builtin(_) => return,
     };
-    cx.here.file = file;
-    cx.here.unit = core
+    cx.turn(core, file)
+}
+
+// The declaration of `i` is read: whole where `ok`.
+pub fn done(cx: &mut Cx, i: Item, ok: Bool) with Alloc, Panic, Lose {
+    note(cx, i, false);
+    if !ok { lost(cx, i) }
 }
 
 // Item `i` is refused, and what names it.
-pub fn lost(cx: &mut Cx, i: Item) with Alloc, Panic, Lose {
+fn lost(cx: &mut Cx, i: Item) with Alloc, Panic, Lose {
     cx.prog.lose(i);
     lose(cx.names.text(cx.here.unit))
 }
@@ -217,6 +256,90 @@ fn all_items(cx: &Cx) -> Buf<(FileId, u32, hir::Item)> with Alloc, Panic {
         }
     };
     out
+}
+
+// Judges the name that `item` of file `f` declares: whether it is the file's to give, and none of
+// `met`, those declared before it.
+fn names_one(cx: &mut Cx, met: &mut HashSet<Key>, f: FileId, item: hir::Item) -> Bool with
+    Alloc,
+    Panic,
+{
+    if cx.scopes.module(f).in_std() || item is hir::Item::Builtin(_) { return true };
+    let Some(n) = declared(cx, item) else { return true };
+    cx.turn(NONE, f);
+    let at = naming::declared_at(cx, f, item);
+    if n == WILD {
+        if let hir::Item::Const(c) = item {
+            if cx.hir.consts[usize::from(c)].public {
+                let text = "no other module can name a `const _`: it cannot be `pub`";
+                cx.fault(Rule::Name, at, text)
+            }
+        };
+        return true
+    };
+    if let hir::Item::Enum(e) = item { variant_names(cx, cx.hir.enums[usize::from(e)]) };
+    let shown = naming::item_name(cx, n);
+    let what = kind(item);
+    let first = met.insert(Key { file: f.0, name: n });
+    if let Some(why) = reserved(
+        cx.names.text(n),
+        item is hir::Item::Handler(_) | hir::Item::Impl(_),
+    ) {
+        cx.fault(Rule::Name, at, f"`{shown}` is {why}; it cannot name {what}");
+        return false
+    };
+    // Of a module's, the Core W name is its own.
+    if cx.scopes.module(f).path == NONE && cx.scopes.is_prelude(n) {
+        let text = f"`{shown}` is declared by the prelude; it cannot name {what}";
+        naming::lacks(cx, n, at, Sought::Clash, text);
+        return false
+    };
+    if !first { cx.fault(Rule::Name, at, f"`{shown}` is declared more than once") };
+    first
+}
+
+// Judges the names of the variants of `e`.
+fn variant_names(cx: &mut Cx, e: hir::Enum) with Alloc, Panic {
+    for i in 0..e.variants.count() {
+        let v = rows(&cx.hir.variants, e.variants)[i];
+        let (at, shown) = (cx.named_at(v.name, v.at), show::name(cx, v.name));
+        if is_form(cx.names.text(v.name)) {
+            let text = f"`{shown}` is a built-in expression form; it cannot name a variant";
+            cx.fault(Rule::Name, at, text)
+        };
+        if rows(&cx.hir.variants, e.variants)[..i].iter().any(|w| w.name == v.name) {
+            let e = show::name(cx, e.name);
+            cx.fault(Rule::Name, at, f"enum `{e}` declares variant `{shown}` more than once")
+        }
+    }
+}
+
+// What `i` declares, with its article.
+fn kind(i: hir::Item) -> Str {
+    match i {
+        hir::Item::Effect(_) => "an effect",
+        hir::Item::Struct(_) => "a struct",
+        hir::Item::Enum(_) => "an enum",
+        hir::Item::Extern(_) => "an extern function",
+        hir::Item::Handler(_) | hir::Item::Impl(_) => "a handler",
+        hir::Item::Trait(_) => "a trait",
+        hir::Item::Limit(_) => "a limit",
+        hir::Item::Row(_) => "a named row",
+        hir::Item::Const(_) => "a const",
+        _ => "a function",
+    }
+}
+
+// Whether `name(…)` is a form of its own.
+pub fn is_form(name: &[u8]) -> Bool {
+    name is b"event" | b"abort"
+}
+
+// Why no item may have name `n`; the prelude's `Pool` and `Gen` are handlers too.
+fn reserved(n: &[u8], handler_: Bool) -> Option<Str> {
+    if is_form(n) { return Some("a built-in expression form") };
+    if handler_ && n is b"Pool" | b"Gen" { return None };
+    if is_type(n) { Some("a built-in type name") } else { None }
 }
 
 // The row and the name of an item but an `impl`.
@@ -242,11 +365,12 @@ fn name_item(
             let core = mangle(cx, f, h.name);
             let id = fn_name(cx, f, order(f, i, 0), core, r, None);
             cx.scopes.declare(f, h.name, Item::Fn(id));
+            if h.test && !is_test(cx, h) { cx.prog.blame(Item::Fn(id)) };
             fns.push(Signed { id, provides: None })
         },
         hir::Item::Const(c) => const_name(cx, f, i, c),
         // A type or an effect std documents is the prelude's.
-        hir::Item::Builtin(n) => {
+        hir::Item::Builtin(n) => if cx.scopes.module(f).in_std() {
             cx.scopes.declare(f, n, cx.scopes.given(n) ?? Item::Builtin(n))
         },
         hir::Item::Lost | hir::Item::LeftOut => (),
@@ -270,6 +394,13 @@ fn name_item(
             let expr = BoundExpr(List(0));
             let id = cx.prog.add_limit(Limit { core, order: order(f, i, 0), from: l, expr });
             cx.scopes.declare(f, name, Item::Limit(id))
+        },
+        hir::Item::Row(r) => {
+            let name = cx.hir.named_rows[usize::from(r)].name;
+            let core = mangle(cx, f, name);
+            let (order, parts) = (order(f, i, 0), Span::none());
+            let id = cx.prog.add_row(NamedRow { core, name, order, from: r, parts });
+            cx.scopes.declare(f, name, Item::Row(id))
         },
         hir::Item::Extern(x) => {
             let x = cx.hir.externs[usize::from(x)];
@@ -309,6 +440,7 @@ fn declared(cx: &Cx, i: hir::Item) -> Option<Name> with Panic {
         hir::Item::Handler(h) => cx.hir.handlers[usize::from(h)].name,
         hir::Item::Const(c) => cx.hir.consts[usize::from(c)].name,
         hir::Item::Limit(l) => cx.hir.limits[usize::from(l)].name,
+        hir::Item::Row(r) => cx.hir.named_rows[usize::from(r)].name,
         hir::Item::Extern(x) => cx.hir.externs[usize::from(x)].sig.name,
         hir::Item::Impl(m) => return cx.hir.impls[usize::from(m)].name,
         hir::Item::Builtin(_) | hir::Item::Lost | hir::Item::LeftOut => return None,
@@ -421,6 +553,8 @@ pub fn fn_name(
         public: h.public,
         test: h.test,
         evaluable: h.evaluable,
+        promised: h.promised,
+        export: h.export,
         inline: h.inline,
         tparams: Span::none(),
         caps: List(0),
@@ -507,7 +641,6 @@ fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Alloc, Panic, Refuse {
             let converts: Buf<u32> = Buf::new();
             for k in 0..h.variants.len {
                 let v = rows(&cx.hir.variants, h.variants)[usize::from(k)];
-                if v.converts { converts.push(k) };
                 let named = field_rows(cx, v.named, h.tparams);
                 let fields = if named.len == 0 {
                     tys(cx, v.positional, in_field(h.tparams))
@@ -518,7 +651,8 @@ fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Alloc, Panic, Refuse {
                 };
                 let to = &mut cx.prog.variants[usize::from(vs.at + k)];
                 to.fields = fields;
-                to.named = named
+                to.named = named;
+                if v.converts && is_conversion(cx, h, vs, k, &converts) { converts.push(k) }
             };
             let converts = put(&mut cx.prog.converts, &converts);
             let to = cx.prog.datas.at_mut(d);
@@ -529,6 +663,42 @@ fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Alloc, Panic, Refuse {
     }
 }
 
+// Whether `from` variant `k` of `e`, whose rows are `vs`, converts one type that the declaration
+// fixes and that none of `earlier` does: `?` picks a conversion by that type alone.
+fn is_conversion(
+    cx: &mut Cx,
+    e: hir::Enum,
+    vs: Span<Variant>,
+    k: u32,
+    earlier: &Buf<u32>,
+) -> Bool with Alloc, Panic {
+    let v = rows(&cx.hir.variants, e.variants)[usize::from(k)];
+    let (en, vn) = (show::name(cx, e.name), show::name(cx, v.name));
+    let fields = cx.prog.variants[usize::from(vs.at + k)].fields;
+    let at = naming::from_last(cx, b"from", cx.named_at(v.name, v.at));
+    at.hi = v.whole.hi;
+    let n = cx.types.tys(fields).len();
+    if n != 1 {
+        let text = f"conversion variant `{en}::{vn}` has {n} fields; `from` wraps one error, so it takes exactly one";
+        cx.fault(Rule::Type, at, text);
+        return false
+    };
+    if cx.types.has(cx.types.tys(fields)[0], PARAMS) {
+        let text = f"conversion variant `{en}::{vn}`'s field names a type parameter of `{en}`; `?` picks a conversion by the error's type alone, so the field type must be fixed by the declaration";
+        cx.fault(Rule::Type, at, text);
+        return false
+    };
+    for &j in earlier {
+        let of = cx.prog.variants[usize::from(vs.at + j)];
+        if !cx.infer.matches(&cx.types, fields, of.fields) { continue };
+        let other = show::name(cx, of.name);
+        let text = f"`{en}::{other}` already converts this error type; one conversion variant per source type, so `?` has one variant to wrap by (write `.map_err(…)` where another is wanted)";
+        cx.fault(Rule::Type, at, text);
+        return false
+    };
+    true
+}
+
 fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
     kinds(cx, d, h.attrs);
     let b = Binders::new(Site::Type);
@@ -536,17 +706,21 @@ fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
     let fs = field_rows(cx, h.fields, h.tparams);
     let read = in_signature(h.tparams);
     let invariant = facts(cx, h.invariant, read, UNIT);
-    let on_abort = h.on_abort.map(|n| {
+    // A name of no function designates no consumer: a value of the type is plain linear.
+    let on_abort = h.on_abort.and_then(|n| {
         let i = cx.scopes.item(&cx.names, cx.here.file, n);
-        let Some(Item::Fn(f)) = i else { cx.later("this `#[on_abort]`") };
-        f
+        if let Some(Item::Fn(f)) = i { return Some(f) };
+        // Told here in every run: the program that is made names no consumer.
+        let text = f"canonical consumer `{show::name(cx, n)}` is not a function";
+        cx.report(Diagnostic::error("R-Canonical", h.whole.of(cx.here.file), text));
+        None
     });
     let unsafe_portable = h.unsafe_portable.map(|ns| {
         let ns: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, ns));
         put(&mut cx.prog.names, &ns)
     });
     let drop = h.drop.map(|g| {
-        let b = Binders::new(Site::Clauses);
+        let b = Binders::new(Site::Drop);
         for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
         row(cx, g.row, read, &mut b);
         Glue { caps: cx.types.caps.id(&b.caps), body: None }
@@ -578,7 +752,7 @@ fn field_rows(cx: &mut Cx, fs: Span<hir::Param>, ps: Span<hir::TParam>) -> Span<
 
 // The `const` a field's default is.
 fn default_of(cx: &mut Cx, e: hir::ExprId) -> ConstId with Alloc, Panic, Refuse {
-    let Len::Const(c) = elab::sig_ty::len(cx, e) else { cx.later("a field's default") };
+    let Some(Len::Const(c)) = elab::sig_ty::len(cx, e) else { cx.later("a field's default") };
     c
 }
 
@@ -641,16 +815,38 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
     Panic,
     Refuse,
 {
+    traits::outside(cx, h);
     // One of built-ins alone (`impl<T, N> Simd<T, N>`) makes no item.
     if h.methods.len == 0 && h.consts.len == 0 { return };
-    let Some(of) = head_of(cx, h.ty, h.tparams) else { cx.later("an `impl` of this type") };
-    cx.here.unit = of;
+    impl_drops(cx, h.tparams, &traits::binders(cx, h));
     let target = ty(cx, h.ty, in_signature(h.tparams));
-    let head = head(cx, target).expect("a type with a head");
+    if !cx.scopes.module(f).std && traits::home(cx, target) != Some(f) {
+        let text = "inherent `impl` must be written in the module of its type";
+        cx.fault(Rule::Coherence, traits::impl_place(cx, h), text)
+    };
+    // A name that means no type is told as one.
+    if target == WRONG && cx.hir.ty_of(h.ty) is hir::Type::Path(_, _, _) { cx.give_up() };
+    let (Some(of), Some(head)) = (head_of(cx, h.ty, h.tparams), head(cx, target)) else {
+        let text = "invalid target type for inherent `impl`";
+        cx.fault(Rule::Coherence, cx.hir.ty_place(h.ty), text);
+        cx.give_up()
+    };
+    cx.here.unit = of;
     for k in 0..h.methods.len {
         let r = FnRow(h.methods.at + k);
-        let name = cx.hir.fn_row(r).name;
+        let m = cx.hir.fn_row(r);
+        let name = m.name;
         let core = cx.names.joined(of, name);
+        // Its `const`s share the type's names with its methods.
+        let twice = cx.prog.method(head, name).is_some()
+            || cx.prog.assoc_const(head, name).is_some()
+            || rows(&cx.hir.consts, h.consts).iter().any(|c| c.name == name);
+        if twice {
+            let at = cx.named_at(name, m.at);
+            let name = show::name(cx, name);
+            cx.fault(Rule::Name, at, f"method `{name}` is declared more than once");
+            continue
+        };
         let id = add_method(cx, f, order(f, i, k), core, r, target);
         // The `impl`'s parameters come before the method's own.
         cx.prog.add_method(head, name, id);
@@ -661,6 +857,12 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
         let from = h.consts.at + k;
         let c = cx.hir.consts[usize::from(from)];
         let core = cx.names.joined(of, c.name);
+        if cx.prog.assoc_const(head, c.name).is_some() {
+            let at = cx.named_at(c.name, c.at);
+            let name = show::name(cx, c.name);
+            cx.fault(Rule::Name, at, f"`{name}` is declared more than once");
+            continue
+        };
         let id = cx.prog.add_const(Const {
             core,
             file: f,
@@ -670,7 +872,14 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
             from,
             body: None,
         });
-        cx.prog.add_assoc_const(head, c.name, id)
+        cx.prog.add_assoc_const(head, c.name, id);
+        if h.tparams.len == 0 { continue };
+        cx.fault(
+            Rule::Type,
+            cx.named_at(c.name, c.at),
+            &"an associated const of an `impl` with parameters has no single value: write it in an `impl` without `<…>`",
+        );
+        cx.prog.blame(Item::Const(id))
     }
 }
 
@@ -684,11 +893,19 @@ fn signature(cx: &mut Cx, s: Signed) with Alloc, Panic, Refuse {
     read.types = f.types;
     read.params = h.params;
     read.recv = h.recv.is_some();
+    // What a `static` holds is made nowhere, so its unwritten region is the heap's.
+    let storage = cx.prog.is_static(s.id);
+    if storage {
+        read.region = Region::Heap;
+        read.unwritten = Region::Heap
+    };
     let generic = traits::row_params(cx, read.tparams);
     if let Some(e) = s.provides { if has_row(cx, e) { generic.insert(0, (SELF_PARAM_TY, e)) } };
     enter_fn(cx, s.id, &generic);
     // What a generated capability's name must avoid.
-    let b = Binders::new(Site::Code);
+    let b = Binders::new(Site::Function);
+    b.slot = Some(limits::of_fn(cx, h.ret, h.limit.is_some()));
+    unbound(cx, h, f.outer);
     for p in &all { b.taken.push(p.name) };
     for p in rows(&cx.hir.params, h.params) { b.taken.push(p.name) };
     row(cx, h.row, read, &mut b);
@@ -704,6 +921,7 @@ fn signature(cx: &mut Cx, s: Signed) with Alloc, Panic, Refuse {
     for k in 0..h.params.len {
         let p = rows(&cx.hir.params, h.params)[usize::from(k)];
         let of = ty(cx, p.ty.expect("a parameter has a type"), read);
+        naming::binder(cx, p.name, cx.named_at(p.name, p.at));
         // A `_` after the first is a parameter of its own.
         let name = if blank && p.name == WILD {
             cx.names.fresh(Fresh::Place, k)
@@ -716,7 +934,9 @@ fn signature(cx: &mut Cx, s: Signed) with Alloc, Panic, Refuse {
         out.push(to)
     };
     let params = put(&mut cx.prog.params, &out);
+    template::signed(cx, s.id, params);
     let ret = if let Some(t) = h.ret { ty(cx, t, read) } else { UNIT };
+    if storage { ret = cx.types.of(Ty::Ptr(Region::Named(FOREIGN), ret)) };
     let limit = h.limit.map(|l| limit(cx, l));
     let requires = facts(cx, h.requires, read, ret);
     let ensures = facts(cx, h.ensures, read, ret);
@@ -732,6 +952,30 @@ fn signature(cx: &mut Cx, s: Signed) with Alloc, Panic, Refuse {
     r.requires = requires;
     r.ensures = ensures;
     r.linkage = linkage
+}
+
+// Tells of each `where` of `h` on what is no type parameter of its own; those of its own are on
+// them (elab::build). `outer`: its `impl`'s.
+fn unbound(cx: &mut Cx, h: hir::Fn, outer: Span<hir::TParam>) with Alloc, Panic {
+    for i in 0..h.wheres.count() {
+        let w = rows(&cx.hir.wheres, h.wheres)[i];
+        if w.name.is_some() { continue };
+        let sort = rows(&cx.hir.tparams, outer).iter().find(|p| p.name == w.owner).map(|p| p.sort);
+        let at = cx.named_at(w.owner, w.at);
+        let o = show::name(cx, w.owner);
+        let text = match sort {
+            Some(hir::Sort::Region) => {
+                String::from_fmt(f"`{o}` is a region: a `where` bounds only a type parameter")
+            },
+            Some(_) => String::from_fmt(
+                f"`{o}` is a parameter of the enclosing `impl`: bound it in the `impl`'s list",
+            ),
+            None => String::from_fmt(
+                f"`{o}` is no type parameter of this item: a `where {o}: …` bounds one of its own",
+            ),
+        };
+        cx.fault(Rule::Name, at, &text)
+    }
 }
 
 // A provided method's type parameters: the trait's, `Self_` first and its associated types last,
@@ -754,9 +998,7 @@ fn over_self(cx: &mut Cx, e: EffectId, ps: Span<TParam>, b: &mut Binders) -> Spa
         out.push(bounded)
     };
     for &p in &ps[own..] {
-        let assoc = false;
-        for x in &trait_ps[1 + own..] { if x.name == p.name { assoc = true } };
-        if !assoc { out.push(p) }
+        if !trait_ps[1 + own..].iter().any(|x| x.name == p.name) { out.push(p) }
     };
     let args: Buf<TyId> = Buf::new();
     for p in &trait_ps {
@@ -784,14 +1026,33 @@ fn linkage(cx: &mut Cx, f: Fn, l: Linkage) -> Linkage with Alloc, Panic, Refuse 
     if let Some(ps) = row {
         for i in 0..ps.count() {
             let p = rows(&cx.hir.paths, ps)[i];
-            out.push(row_atom(cx, p))
+            if let Some(a) = row_atom(cx, p) {
+                out.push(a);
+                continue
+            };
+            if let Some(Resolved::Item(Item::Limit(_))) = cx.resolve(p) {
+                let text = "an extern's row names effects and takes no limit: limit its callers";
+                cx.fault(Rule::Name, naming::whole(cx, p), text);
+                continue
+            };
+            let name = show::name(cx, cx.hir.externs[usize::from(x)].sig.name);
+            let text = String::from_fmt(
+                f"extern `{name}` names unknown effect `{naming::written(cx, p)}`",
+            );
+            naming::unknown_as(cx, p, text)
         }
     };
     let l = l;
     if row.is_some() || l.link.is_some() { l.row = Some(cx.types.atoms.id(&out)) };
+    if let Some(Linked::Through(n)) = l.link {
+        let ps = cx.hir.externs[usize::from(x)].sig.params;
+        let to = rows(&cx.hir.params, ps).iter().find(|p| p.name == n).copied();
+        if let Some(p) = to { l.link = Some(Linked::Through(param_name(cx, p))) }
+    };
     l
 }
 
-fn item_at(cx: &Cx, o: Order) -> hir::Item with Panic {
+// The text of the item at `o`.
+pub fn item_at(cx: &Cx, o: Order) -> hir::Item with Panic {
     rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items)[usize::from(o.item)]
 }

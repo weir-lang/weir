@@ -2,6 +2,7 @@
 // of both, so that the value after the last of a type is a number too, and their differences.
 use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord};
 use std::debug::{Debug, DeriveDebug};
+use std::string::{Display, Fmt};
 use token::{IntTy};
 
 // `hi * 2^64 + lo`.
@@ -13,6 +14,14 @@ pub struct Wide: forget copy {
 impl Eq for Wide = DeriveEq;
 impl Ord for Wide = DeriveOrd;
 impl Debug for Wide = DeriveDebug;
+
+impl Display for Wide {
+    fn fmt(&self) with Fmt {
+        let (negative, n) = self.parts();
+        if negative { "-".fmt() };
+        n.fmt()
+    }
+}
 
 pub const ZERO: Wide = Wide { hi: 0, lo: 0 };
 
@@ -51,18 +60,53 @@ impl Wide {
     }
 }
 
+// The type whose values an interval is cut from: a `char` by its scalar value.
+pub enum Domain: forget copy {
+    Int,
+    Fixed(IntTy),
+    Char,
+}
+
+impl Eq for Domain = DeriveEq;
+
+impl Domain {
+    // That of a literal's suffix, `Int` where it has none.
+    pub fn of(suffix: Option<IntTy>) -> Domain {
+        if let Some(t) = suffix { Fixed(t) } else { Domain::Int }
+    }
+
+    // Its least value and its greatest.
+    pub fn bounds(self) -> (Wide, Wide) {
+        match self {
+            Fixed(IntTy::I8) => signed(0x7F),
+            Fixed(IntTy::I16) => signed(0x7FFF),
+            Fixed(IntTy::I32) => signed(0x7FFF_FFFF),
+            Int | Fixed(IntTy::I64 | IntTy::Isize) => signed(0x7FFF_FFFF_FFFF_FFFF),
+            Fixed(IntTy::U8) => (ZERO, Wide::of(false, 0xFF)),
+            Fixed(IntTy::U16) => (ZERO, Wide::of(false, 0xFFFF)),
+            Fixed(IntTy::U32) => (ZERO, Wide::of(false, 0xFFFF_FFFF)),
+            Fixed(IntTy::U64 | IntTy::Usize) => (ZERO, Wide::of(false, u64::MAX)),
+            Char => (ZERO, Wide::of(false, 0x10FFFF)),
+        }
+    }
+
+    pub fn holds(self, v: Wide) -> Bool {
+        let (least, most) = self.bounds();
+        least <= v && v <= most
+    }
+
+    pub fn name(self) -> Str {
+        match self {
+            Int => "Int",
+            Fixed(t) => t.name(),
+            Char => "char",
+        }
+    }
+}
+
 // The values of a fixed-width type, or of `Int` when none is given.
 pub fn bounds(t: Option<IntTy>) -> (Wide, Wide) {
-    match t {
-        Some(IntTy::I8) => signed(0x7F),
-        Some(IntTy::I16) => signed(0x7FFF),
-        Some(IntTy::I32) => signed(0x7FFF_FFFF),
-        None | Some(IntTy::I64 | IntTy::Isize) => signed(0x7FFF_FFFF_FFFF_FFFF),
-        Some(IntTy::U8) => (Wide::of(false, 0), Wide::of(false, 0xFF)),
-        Some(IntTy::U16) => (Wide::of(false, 0), Wide::of(false, 0xFFFF)),
-        Some(IntTy::U32) => (Wide::of(false, 0), Wide::of(false, 0xFFFF_FFFF)),
-        Some(IntTy::U64 | IntTy::Usize) => (Wide::of(false, 0), Wide::of(false, u64::MAX)),
-    }
+    Domain::of(t).bounds()
 }
 
 fn signed(most: u64) -> (Wide, Wide) {

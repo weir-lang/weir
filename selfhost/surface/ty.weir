@@ -2,9 +2,11 @@
 // terms and parameters.
 use surface::expr::{add_expr, cmp_op, chain_step, expr, pattern};
 use surface::parse::{Brace, Dots, Fail, Parser, Span, comma_list, opt_list};
-use surface::token::{Sym, Syntax, Tok};
+use surface::token::{Mend, Sym, Syntax, Tok};
 use surface::tree::{Kind};
 use surface::word::{Word};
+use std::buf::{Buf};
+use std::bytes::{contains, trim_start};
 use std::id::{BitSet};
 use std::string::{String};
 
@@ -15,7 +17,9 @@ pub enum Decl: copy {
     RegionParam,
     Effect,
     Limit,
+    Row,
     Const,
+    Static,
     Struct,
     Enum,
     Variant,
@@ -35,7 +39,9 @@ impl Decl {
             RegionParam => "a region parameter",
             Decl::Effect => "an effect",
             Limit => "a limit",
+            Decl::Row => "a row",
             Const => "a const",
+            Decl::Static => "a static",
             Struct => "a struct",
             Enum => "an enum",
             Variant => "a variant",
@@ -253,11 +259,23 @@ pub fn opt_row(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     if !p.is_kw(Word::With) { return };
     let n = p.open(Kind::Row);
     p.bump_kw();
+    row_atoms(p);
+    p.close(n)
+}
+
+// The atoms of a `row` item, from its `=` on.
+pub fn named_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Row);
+    p.bump();
+    row_atoms(p);
+    p.close(n)
+}
+
+fn row_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     loop {
         row_atom(p);
         if !p.eat_sym(Sym::Comma) || p.is_sym(Sym::LBrace) || p.is_sym(Sym::Semi) { break }
-    };
-    p.close(n)
+    }
 }
 
 fn row_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
@@ -466,6 +484,7 @@ fn paren_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 // `[for<r, …>] fn(τ̄) [-> τ] [within B] [portable] [with row]`. `portable` comes before the row,
 // whose last atom would take it.
 fn fn_ty(p: &mut Parser, at: Place) with Alloc, Panic, Syntax, Fail {
+    let start = p.span().lo;
     opt_fn_rparams(p);
     p.expect_kw(Word::Fn);
     comma_list(p, Sym::LParen, Sym::RParen, |p| {
@@ -479,16 +498,50 @@ fn fn_ty(p: &mut Parser, at: Place) with Alloc, Panic, Syntax, Fail {
         _ => opt_within(p),
     };
     p.eat_kw(Word::Portable);
+    let row = if p.is_kw(Word::With) { Some(p.span().lo) } else { None };
     type_row(p, at);
     if p.is_kw(Word::Env) {
-        let env = p.span();
+        let (before, env) = (p.prev_hi(), p.span());
         p.bump_kw();
         bound_expr(p);
         p.eat_kw(Word::Portable);
-        p.note_str(
-            env,
-            "a `fn` type's limit is written `within B` before its row: `env B` is its old form",
-        )
+        // A `within` after the type of a closure's result starts the closure's body, and a `with`
+        // after `env B` was the row of what holds the type: left as it is, it would be the type's.
+        let alone = at is Place::Closure || p.is_kw(Word::With);
+        old_env(p, env, before, row, if alone { Some(start) } else { None })
+    }
+}
+
+// Tells of the old limit `env B` of a `fn` type, `env` its keyword, `before` the end of what it
+// follows and the cursor after it. It is mended by `within B` before the type's row, which starts
+// at `row`, in parentheses from `paren` on where there is one. What was read after `env` moves as
+// it is written, a `portable` with it, which after the row would be the last atom's; a comment or
+// a line's end before `env` stays.
+fn old_env(p: &mut Parser, env: Span, before: u32, row: Option<u32>, paren: Option<u32>) with
+    Alloc,
+    Panic,
+    Syntax,
+{
+    let hi = p.prev_hi();
+    let limit = String::from_fmt(f"within {trim_start(p.text(Span { lo: env.hi, hi }))} ");
+    let edits: Buf<(u32, u32, &[u8])> = Buf::new();
+    if let Some(at) = paren { edits.push((at, at, b"(")) };
+    let applicable = true;
+    if let Some(at) = row {
+        edits.push((at, at, limit.as_bytes()));
+        let gap = p.text(Span { lo: before, hi: env.lo });
+        let stays = contains(gap, b"\n") || contains(gap, b"//") || contains(gap, b"/*");
+        let lo = if stays { env.lo } else { before };
+        applicable = !contains(p.text(Span { lo, hi }), b"\n");
+        edits.push((lo, hi, b""))
+    } else {
+        edits.push((env.lo, env.hi, b"within"))
+    };
+    if paren.is_some() { edits.push((hi, hi, b")")) };
+    if p.tells(env.lo) {
+        let msg = b"a `fn` type's limit is written `within B` before its row: `env B` is its old form";
+        let mend = Mend { title: b"write `within`", applicable, edits: &edits };
+        error(env.lo, env.hi, msg, Some(mend))
     }
 }
 
@@ -740,7 +793,7 @@ pub fn fact_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // An `ensures`' chains, separated by commas: `[V(pat) =>] fact { && fact }`, the guard scoping the
-// whole chain.
+// whole chain. A comma may end them, as it may a row.
 pub fn ensure_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     loop {
         let n = p.open(Kind::FactChain);
@@ -753,7 +806,8 @@ pub fn ensure_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
         fact_atom(p);
         while p.eat_sym(Sym::AndAnd) { fact_atom(p) };
         p.close(n);
-        if !p.eat_sym(Sym::Comma) { return }
+        if !p.eat_sym(Sym::Comma) { return };
+        if p.is_sym(Sym::LBrace) || p.is_sym(Sym::Semi) || p.is_kw(Word::Where) { return }
     }
 }
 
@@ -877,6 +931,11 @@ fn at_receiver(p: &Parser) -> Bool with Panic {
 // `name: ty`; `name: &out T` is a `&mut T` the function must initialise.
 fn fn_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     let n = p.open(Kind::Param);
+    if p.is_sym(Sym::LParen) {
+        p.expected(
+            "a parameter's name: a pattern takes it apart in the body (`p: (A, B)`, then `let (a, b) = p;`)",
+        )
+    };
     p.value_name("parameter");
     p.expect_sym(Sym::Colon);
     if p.is_sym(Sym::Amp)

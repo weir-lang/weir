@@ -6,43 +6,74 @@ use ast::{RegionCap};
 use elab::bounds::{limit};
 use elab::call;
 use elab::cap;
-use elab::cap::{Installed, instance, panic_cap, supplied, wrapped};
+use elab::cap::{Installed, Need, instance, lacks, panic_cap, supplied, wrapped};
 use elab::closure::{core_of, guard, owns};
 use elab::core;
 use elab::core::{Cap, HandlerId, Node, NodeId};
 use elab::cx::{Cx, Local};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Block, Expr, ExprId, Guard, Limiting, Stmt};
 use elab::loops::{halt};
 use elab::lower::{block, block_here, expr};
-use elab::name::{ALLOC, Fresh, NONE_VARIANT, Name, SOME};
+use elab::name::{ALLOC, Fresh, NONE_VARIANT, Name, PANIC, SELF, SELF_PARAM, SOME};
+use elab::naming;
+use elab::naming::{Sought};
 use elab::prog::{Answer, Handler, Item};
 use elab::scope::{Resolved};
+use elab::show;
+use elab::show::{shown};
 use elab::template;
+use elab::template::{Instance};
 use elab::types::{CapParam, Region, Ty, TyId, UNIT};
+use elab::uses;
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
+
+// A `with` of a handler at fault: nothing is made of its body, so none of the function's is judged.
+fn without(cx: &mut Cx) -> NodeId with Alloc, Panic {
+    if let Some(Item::Fn(f)) = cx.prog.item(cx.here.unit) { cx.prog.leave_out(Item::Fn(f)) };
+    cx.nothing()
+}
 
 pub fn with(cx: &mut Cx, w: hir::With, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
     let local = activated(cx, w);
     if let Some(l) = local {
         // An owner hides a handler of its name.
-        if cx.form_of(l.ty) is Ty::Owner(_, _) { return activate(cx, l.core, w.body, want) }
+        if cx.form_of(l.ty) is Ty::Owner(_, _) {
+            uses::local_in(cx, l.name, cx.hir.site);
+            return activate(cx, l.core, w.body, want)
+        }
     };
+    if cx.broken() && template::is_faulty(cx, w.target) { return without(cx) };
     match cx.resolve(w.target) {
         Some(Resolved::Item(Item::Handler(h))) => return install(cx, h, w, want),
         // An effect-generic one's name is its function's.
-        Some(Resolved::Item(Item::Fn(f))) => {
-            if let Some(h) = template::installed(cx, f, w.targs) {
+        Some(Resolved::Item(Item::Fn(f))) => match template::installed(cx, f, w) {
+            Of(h) => {
                 w.targs = None;
                 return install(cx, h, w, want)
-            }
+            },
+            Faulty => return without(cx),
+            Nothing => (),
         },
         _ => (),
     };
-    if let Some(l) = local { return activate(cx, l.core, w.body, want) };
-    let (last, _) = cx.hir.last(w.target);
-    cx.later_of("the handler", last)
+    if let Some(l) = local {
+        uses::local_in(cx, l.name, cx.hir.site);
+        return activate(cx, l.core, w.body, want)
+    };
+    let (last, alone) = cx.hir.last(w.target);
+    let text = String::from_fmt(f"unknown handler `{show::name(cx, last)}`");
+    if alone {
+        naming::lacks(cx, last, naming::whole(cx, w.target), Sought::Owner, &text)
+    } else if cx.resolve(w.target) is Some(Resolved::Item(_)) {
+        cx.fault(Rule::Name, naming::last(cx, w.target), &text)
+    } else {
+        naming::path(cx, w.target)
+    };
+    cx.nothing()
 }
 
 // The local that `with s { … }` activates, unless a handler of its name is installed.
@@ -62,6 +93,7 @@ fn activate(cx: &mut Cx, s: Name, b: Block, want: Option<TyId>) -> NodeId with
     let d = cx.open();
     cx.here.regions.push(s);
     cx.bind_region(s, ALLOC, RegionCap::Alloc);
+    cx.installed_here();
     let (b, ty) = block_here(cx, b, want, false);
     cx.close(d);
     if let Some(w) = want {
@@ -129,25 +161,31 @@ fn with_value(cx: &mut Cx, w: hir::With, v: ExprId, want: Option<TyId>) -> NodeI
     Panic,
     Refuse,
 {
+    let (last, _) = cx.hir.last(w.target);
+    let Some(c) = panic_cap(cx) else {
+        let text = String::from_fmt(
+            f"the value of this `with` needs `Panic`, and none is in scope: `{show::name(cx, last)}` may cancel its body before it ends, after a `stop()` or in a deadlock, and there is no value then; without `Panic`, set an `Option` declared before the `with`",
+        );
+        lacks(cx, cx.hir.site, Need::of(cx.prelude_effect(PANIC)), &text);
+        return cx.nothing()
+    };
     let t = String::from_fmt(f"__w{cx.numbered()}");
     let out = cx.names.of(t.as_bytes());
-    let held = cx.hir.expr(Expr::Name(out), 0);
-    let callee = cx.hir.expr(Expr::Name(SOME), 0);
+    let held = cx.hir.made(Expr::Name(out));
+    let callee = cx.hir.made(Expr::Name(SOME));
     let args = put(&mut cx.hir.expr_lists, &[v]);
-    let some = cx.hir.expr(Expr::Call(hir::Call { callee, targs: None, caps: None, args }), 0);
-    let set = cx.hir.expr(Expr::Assign(None, held, some), 0);
+    let some = cx.hir.made(Expr::Call(hir::Call { callee, targs: None, caps: None, args }));
+    let set = cx.hir.made(Expr::Assign(None, held, some));
     let body = Block { tail: Some(set), ..w.body };
-    let of = cx.hir.expr(Expr::With(hir::With { body, ..w }), 0);
-    let (last, _) = cx.hir.last(w.target);
-    let c = panic_cap(cx) ?? cx.later_of("the `Panic` of the value of `with`", last);
+    let of = cx.hir.made(Expr::With(hir::With { body, ..w }));
     let why = String::from_fmt(
         f"the body of `with {cx.names.text(last)}` was cancelled before its value",
     );
     let past = halt(cx, c, why.as_bytes());
-    let answer = cx.hir.expr(Expr::Coalesce(held, past), 0);
-    let none = cx.hir.expr(Expr::Name(NONE_VARIANT), 0);
+    let answer = cx.hir.made(Expr::Coalesce(held, past));
+    let none = cx.hir.made(Expr::Name(NONE_VARIANT));
     let stmts = put(&mut cx.hir.stmts, &[Stmt::Let(out, None, none), Stmt::Expr(of)]);
-    let whole = cx.hir.expr(Expr::Block(Block { stmts, tail: Some(answer) }), 0);
+    let whole = cx.hir.made(Expr::Block(Block { stmts, tail: Some(answer) }));
     expr(cx, whole, want)
 }
 
@@ -171,8 +209,18 @@ fn installed(cx: &mut Cx, i: Installing, w: hir::With, want: Option<TyId>) -> (N
     let given: Buf<NodeId> = Buf::new();
     let args = w.args ?? Span::none();
     for i in 0..args.count() {
-        let p = rows(&cx.prog.params, r.fields)[i];
-        given.push(call::argument(cx, cx.hir.nth(args, i), p.ty, r.tparams, &b))
+        let e = cx.hir.nth(args, i);
+        given.push(
+            if let Some(&p) = rows(&cx.prog.params, r.fields).get(i) {
+                call::argument(cx, e, p.ty, r.tparams, &b)
+            } else {
+                expr(cx, e, None)
+            },
+        )
+    };
+    if given.len() != r.fields.count() {
+        let of = show::item(cx, Item::Handler(h));
+        cx.miscounted(f"handler `{of}`", r.fields.count(), given.len())
     };
     let installed: Buf<Installed> = Buf::new();
     let caps = if let Some(cs) = w.caps {
@@ -191,12 +239,23 @@ fn installed(cx: &mut Cx, i: Installing, w: hir::With, want: Option<TyId>) -> (N
     let of = cap::filled(cx, r.effect, of);
     let d = cx.open();
     cx.bind_handler(cap, w.binder ?? cap, r.effect, of, region);
+    cx.installed_here();
     if let Some(n) = w.binder { cx.names_cap(n) };
     let expected = if answer.is_some() { answer } else { want };
     let (body, of_body) = block_here(cx, w.body, expected, false);
     cx.close(d);
     let ty = if let Some(a) = answer {
-        cx.unify(a, of_body);
+        if !cx.unify(a, of_body) && r.answer is Answer::Declared(_) {
+            let at = Place { file: cx.here.file.0, lo: w.body.open, hi: w.body.end };
+            let (is, declared) = (shown(cx, of_body), shown(cx, a));
+            let (last, _) = cx.hir.last(w.target);
+            let name = show::name(cx, last);
+            cx.fault(
+                Rule::Type,
+                at,
+                f"this `with` body is `{is}`; `{name}` declares `-> {declared}`",
+            )
+        };
         a
     } else {
         of_body
@@ -247,6 +306,7 @@ pub fn on_abort(cx: &mut Cx, x: ExprId, g: Guard, want: Option<TyId>) -> NodeId 
 
 // The local `x` whose value a form ends, with its region.
 fn ended(cx: &mut Cx, x: Name) -> Name with Alloc, Panic {
+    uses::local_in(cx, x, cx.hir.site);
     let core = core_of(cx, x);
     if owns(cx, core) { cx.here.moved.push(core) };
     core
@@ -261,10 +321,10 @@ pub fn destroy(
 ) -> NodeId with Alloc, Panic, Refuse {
     let Expr::Name(x) = cx.hir.get(place) else {
         let name = cx.temp_name(Fresh::Ended);
-        let at = cx.hir.expr(Expr::Name(name), 0);
-        let end = cx.hir.expr(Expr::Destroy(c, at), 0);
+        let at = cx.hir.made(Expr::Name(name));
+        let end = cx.hir.made(Expr::Destroy(c, at));
         let stmts = put(&mut cx.hir.stmts, &[Stmt::Let(name, None, place)]);
-        let whole = cx.hir.expr(Expr::Block(Block { stmts, tail: Some(end) }), 0);
+        let whole = cx.hir.made(Expr::Block(Block { stmts, tail: Some(end) }));
         return expr(cx, whole, want)
     };
     let x = ended(cx, x);
@@ -281,6 +341,8 @@ pub fn forget(cx: &mut Cx, x: Name) -> NodeId with Alloc, Panic {
 }
 
 pub fn discard(cx: &mut Cx, x: Name) -> NodeId with Alloc, Panic {
+    let held = cx.local(if x == SELF { SELF_PARAM } else { x });
+    if let Some(l) = held { naming::abandons(cx, x, l.ty, cx.hir.site) };
     let x = ended(cx, x);
     cx.mk(Node::Discard(x), UNIT)
 }
@@ -295,6 +357,7 @@ pub fn resume(cx: &mut Cx, k: Name, x: ExprId, want: Option<TyId>) -> NodeId wit
     } else {
         None
     };
+    uses::local_in(cx, k, cx.hir.site);
     let k = core_of(cx, k);
     let n = expr(cx, x, of);
     if let Some(u) = of {
@@ -308,6 +371,7 @@ pub fn resume(cx: &mut Cx, k: Name, x: ExprId, want: Option<TyId>) -> NodeId wit
 }
 
 pub fn cancel(cx: &mut Cx, k: Name) -> NodeId with Alloc, Panic {
+    uses::local_in(cx, k, cx.hir.site);
     cx.mk(Node::Cancel(core_of(cx, k)), UNIT)
 }
 
@@ -319,7 +383,9 @@ pub fn par(cx: &mut Cx, cap: Name, var: Name, n: ExprId, body: Block) -> NodeId 
     let n = expr(cx, n, None);
     let cap = cap::text(cx, cx.cap_given(hir::Cap::Name(cap)));
     let d = cx.open();
+    let at = cx.spelled(var, cx.hir.site);
     let var = cx.bind(var, cx.ty(n));
+    uses::binder(cx, at);
     let (body, ty) = block_here(cx, body, Some(UNIT), false);
     cx.unify(UNIT, ty);
     cx.close(d);

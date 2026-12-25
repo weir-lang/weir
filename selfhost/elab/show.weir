@@ -1,0 +1,381 @@
+// Types, items and capabilities as the program's author writes them, for what is said to him
+// (docs/surface.md §12): `Buf<u8>`, `Box<Int> in heap`, `fn(Int) -> Int with Alloc`; an item by the
+// name the file being read gives it, else by its path, `std::time::Clock`.
+//
+// What inference has not fixed is `_`, an unsuffixed literal's type its default.
+use std::string::{String};
+use ast::{Count, Kind, Lane, Mutability, RegionClass};
+use elab::core::{FnId};
+use elab::cx::{Cx};
+use elab::emit_item::{origin};
+use elab::hir::{Expr, ExprId, FileId};
+use elab::name::{HEAP, HOME, Name, NONE, SELF_PARAM_TY, SELF_TY};
+use elab::prog::{Item};
+use elab::types::{CapParam, DataId, EffectId, FnTyId, Len, NO_ORIGINS, Region, Ty, TyId};
+use print_ty::{In, kind_name};
+use table::{List, rows};
+
+// Type `t`.
+pub fn shown(cx: &Cx, t: TyId) -> String with Alloc, Panic {
+    let out = String::new();
+    ty(cx, t, &mut out);
+    out
+}
+
+// Type `t`, `_` for all of it that nothing has fixed, an unsuffixed literal's too.
+pub fn shown_open(cx: &mut Cx, t: TyId) -> String with Alloc, Panic {
+    let t = cx.infer.fixed(&mut cx.types, t);
+    shown(cx, t)
+}
+
+// Effect or trait `e` at `args`.
+pub fn effect(cx: &Cx, e: EffectId, args: List<TyId>) -> String with Alloc, Panic {
+    let out = String::new();
+    item_to(cx, Item::Effect(e), &mut out);
+    angled(cx, args, &mut out);
+    out
+}
+
+// Item `i`, where the file being read names it.
+pub fn item(cx: &Cx, i: Item) -> String with Alloc, Panic {
+    let out = String::new();
+    item_to(cx, i, &mut out);
+    out
+}
+
+// The function `f` as a call names it: `sort`, or `HashMap::new` where it is a type's or a trait's.
+pub fn callee(cx: &Cx, f: FnId) -> String with Alloc, Panic {
+    let r = cx.prog.fn_of(f);
+    let of = provider(cx, f) ?? if let Some(t) = r.self_ty {
+        match cx.types.get(t) {
+            Ty::Named(d, _, _) => String::from_fmt(f"{item(cx, Item::Data(d))}::"),
+            _ => return item(cx, Item::Fn(f)),
+        }
+    } else {
+        return item(cx, Item::Fn(f))
+    };
+    if let Some(row) = r.from { of.push_utf8_lossy(cx.names.text(cx.hir.fn_row(row).name)) };
+    of
+}
+
+// `Tr::`, of the trait that provides `f`.
+fn provider(cx: &Cx, f: FnId) -> Option<String> with Alloc, Panic {
+    for (e, row) in cx.prog.effects.enumerate() {
+        let Some(t) = row.of_trait else { continue };
+        // One copied for a row has the text of the one it was copied from.
+        let from = cx.prog.fn_of(f).from;
+        let provided = rows(&cx.prog.provided, t.provided).iter().any(
+            |g| *g == f || from.is_some() && cx.prog.fn_of(*g).from == from,
+        );
+        if !provided { continue };
+        return Some(String::from_fmt(f"{item(cx, Item::Effect(e))}::"))
+    };
+    None
+}
+
+// Variant `i` of `d`: `V`, or `E::V` where its module has another of that name.
+pub fn variant(cx: &Cx, d: DataId, i: u32) -> String with Alloc, Panic {
+    let n = cx.prog.variant(d, i).name;
+    if cx.scopes.shares_variant(cx.prog.data(d).file, n) { return item(cx, Item::Variant(d, i)) };
+    name(cx, n)
+}
+
+// Name `n`.
+pub fn name(cx: &Cx, n: Name) -> String with Alloc, Panic {
+    String::from_utf8_lossy(cx.names.text(n))
+}
+
+// The path `a.b.c` that `e` is, if it is one.
+pub fn path(cx: &Cx, e: ExprId) -> Option<String> with Alloc, Panic {
+    match cx.hir.get(e) {
+        Expr::Name(n) => Some(name(cx, n)),
+        Expr::Field(b, f) => {
+            let out = path(cx, b)?;
+            out.push('.');
+            out.push_utf8_lossy(cx.names.text(f));
+            Some(out)
+        },
+        _ => None,
+    }
+}
+
+// Module `f`, as a path names it.
+pub fn module(cx: &Cx, f: FileId) -> String with Alloc, Panic {
+    let out = String::new();
+    module_to(cx, f, &mut out);
+    out
+}
+
+fn module_to(cx: &Cx, f: FileId, out: &mut String) with Alloc, Panic {
+    let path = cx.scopes.module(f).path;
+    if path == NONE { return };
+    // `std__buf` is `std::buf`.
+    let text = cx.names.text(path);
+    let at = 0usize;
+    while at < text.len() {
+        let rest = &text[at..];
+        let len = rest.find(b"__") ?? rest.len();
+        if at != 0 { out.push_str("::") };
+        out.push_utf8_lossy(&rest[..len]);
+        at += len + 2
+    }
+}
+
+fn item_to(cx: &Cx, i: Item, out: &mut String) with Alloc, Panic {
+    if let Item::Effect(e) = i {
+        // The row `F::E` of a type parameter, which its stand-in is.
+        if let Some(s) = cx.rowful.slot(e) {
+            let p = if s.param == SELF_PARAM_TY { SELF_TY } else { s.param };
+            out.push_utf8_lossy(cx.names.text(p));
+            out.push_str("::");
+            let row = if let Some(t) = cx.prog.effect(s.of).of_trait { t.row } else { None };
+            if let Some(n) = row { out.push_utf8_lossy(cx.names.text(n)) };
+            return
+        }
+    };
+    if let Some(n) = cx.scopes.name_of(cx.here.file, i) {
+        out.push_utf8_lossy(cx.names.text(n));
+        return
+    };
+    let Some((of, n)) = home(cx, i) else { return out.push('_') };
+    // The entry's items, and the prelude's, are named from the root.
+    if of.0 != 0 {
+        module_to(cx, of, out);
+        if cx.scopes.module(of).path != NONE { out.push_str("::") }
+    };
+    if let Item::Variant(d, _) = i {
+        out.push_utf8_lossy(cx.names.text(cx.prog.data(d).name));
+        out.push_str("::")
+    };
+    out.push_utf8_lossy(cx.names.text(n))
+}
+
+// The file that declares `i`, and the name it declares it by.
+fn home(cx: &Cx, i: Item) -> Option<(FileId, Name)> with Panic {
+    Some(match i {
+        Item::Fn(f) => {
+            let f = cx.prog.fn_of(f);
+            (f.file, cx.hir.fn_row(f.from?).name)
+        },
+        Item::Data(d) => (cx.prog.data(d).file, cx.prog.data(d).name),
+        Item::Variant(d, k) => (cx.prog.data(d).file, cx.prog.variant(d, k).name),
+        Item::Effect(e) => (cx.prog.effect(e).file, cx.prog.effect(e).name),
+        Item::Handler(h) => (cx.prog.handler(h).file, cx.prog.handler(h).core),
+        Item::Const(c) => (cx.prog.const_of(c).file, cx.prog.const_of(c).core),
+        Item::Limit(l) => (FileId(0), cx.prog.limits.at(l).core),
+        Item::Row(r) => {
+            let r = cx.prog.named_rows.at(r);
+            (FileId(r.order.file), r.name)
+        },
+        Item::Builtin(n) => (FileId(0), n),
+        Item::Canon(_) => return None,
+    })
+}
+
+fn all(cx: &Cx, ts: List<TyId>, out: &mut String) with Alloc, Panic {
+    for &t in cx.types.tys(ts), k in 0.. {
+        if k != 0 { out.push_str(", ") };
+        ty(cx, t, out)
+    }
+}
+
+fn angled(cx: &Cx, ts: List<TyId>, out: &mut String) with Alloc, Panic {
+    if cx.types.tys(ts).is_empty() { return };
+    out.push('<');
+    all(cx, ts, out);
+    out.push('>')
+}
+
+// ` in r`, for a region that is written.
+fn placed(cx: &Cx, r: Region, out: &mut String) with Alloc, Panic {
+    let n = match cx.infer.region(r) {
+        Region::Heap => HEAP,
+        Region::Home => HOME,
+        Region::Named(n) => n,
+        Region::Ambient | Region::Owned | Region::Var(_) => return,
+    };
+    let text = cx.names.text(n);
+    // The binder of a boxed closure's parameter, `__r1`.
+    if let Some(k) = text.strip_prefix(b"__r") {
+        out.push_str(" in the region of argument ");
+        out.push_utf8_lossy(k);
+        return
+    };
+    out.push_str(" in ");
+    out.push_utf8_lossy(text)
+}
+
+// `Head<t> in r`.
+fn pointer(cx: &Cx, head: Str, r: Region, t: TyId, out: &mut String) with Alloc, Panic {
+    wrapped(cx, head, t, out);
+    placed(cx, r, out)
+}
+
+fn wrapped(cx: &Cx, head: Str, t: TyId, out: &mut String) with Alloc, Panic {
+    out.push_str(head);
+    out.push('<');
+    ty(cx, t, out);
+    out.push('>')
+}
+
+fn kinded(cx: &Cx, head: Str, t: TyId, k: Kind, out: &mut String) with Alloc, Panic {
+    out.push_str(head);
+    out.push('<');
+    ty(cx, t, out);
+    out.push_str(", ");
+    out.push_str(kind_name(k));
+    out.push('>')
+}
+
+fn len(cx: &Cx, n: Len, out: &mut String) with Alloc, Panic {
+    match n {
+        Len::Lit(n) => out.push_fmt(&n),
+        Len::Const(c) => out.push_utf8_lossy(cx.names.text(cx.prog.const_of(c).core)),
+    }
+}
+
+fn lanes(cx: &Cx, head: Str, n: Len, of: Lane, out: &mut String) with Alloc, Panic {
+    out.push_str(head);
+    out.push('<');
+    out.push_str(match of {
+        Lane::Int(i) => i.name(),
+        Lane::Float(f) => f.name(),
+    });
+    out.push_str(", ");
+    len(cx, n, out);
+    out.push('>')
+}
+
+fn ty(cx: &Cx, t: TyId, out: &mut String) with Alloc, Panic {
+    let t = cx.infer.shallow(&cx.types, t);
+    match cx.types.get(t) {
+        Ty::Unit => out.push_str("Unit"),
+        Ty::Int => out.push_str("Int"),
+        Ty::Bool => out.push_str("Bool"),
+        Ty::Char => out.push_str("char"),
+        Ty::Str => out.push_str("Str"),
+        Ty::Never => out.push('!'),
+        Ty::Wrong => out.push('_'),
+        Ty::Fixed(i) => out.push_str(i.name()),
+        Ty::Float(f) => out.push_str(f.name()),
+        Ty::Waker => out.push_str("Waker"),
+        Ty::Fd => out.push_str("Fd"),
+        Ty::Group => out.push_str("Group"),
+        Ty::NewQueue => out.push_str("Queue<_, _>"),
+        Ty::NewSlots => out.push_str("Slots<_, _>"),
+        Ty::Param(n) => out.push_utf8_lossy(cx.names.text(n)),
+        Ty::Var(_) => match cx.infer.shown(&cx.types, t) {
+            Some(d) => ty(cx, d, out),
+            None => out.push('_'),
+        },
+        Ty::Named(d, home, args) => {
+            // A tuple is one of std's structs.
+            if cx.prog.is_tuple(d) {
+                out.push('(');
+                all(cx, args, out);
+                return out.push(')')
+            };
+            item_to(cx, Item::Data(d), out);
+            angled(cx, args, out);
+            if let Some(r) = home { placed(cx, r, out) }
+        },
+        Ty::Boxed(r, u) => pointer(cx, "Box", r, u, out),
+        Ty::RRef(r, u) => pointer(cx, "Ref", r, u, out),
+        Ty::Ptr(r, u) => pointer(cx, "Ptr", r, u, out),
+        Ty::Gen(r, u) => pointer(cx, "Gen", r, u, out),
+        Ty::Rc(Count::Plain, r, u) => pointer(cx, "Rc", r, u, out),
+        Ty::Rc(Count::Atomic, r, u) => pointer(cx, "Arc", r, u, out),
+        Ty::Mem(r) => {
+            out.push_str("Mem");
+            placed(cx, r, out)
+        },
+        Ty::Borrow(m, u, o) => {
+            out.push_str(if m == Mutability::Mut { "&mut" } else { "&" });
+            if o != NO_ORIGINS {
+                let from = cx.types.origins_of(o);
+                for x in from, k in 0.. {
+                    out.push_str(if k == 0 { "{" } else { ", " });
+                    out.push_fmt(f"{In(&origin(cx, *x))}")
+                };
+                out.push_str(if from.is_empty() { "{}" } else { "}" })
+            };
+            if o != NO_ORIGINS || m == Mutability::Mut { out.push(' ') };
+            ty(cx, u, out)
+        },
+        Ty::Slice(u) => {
+            out.push('[');
+            ty(cx, u, out);
+            out.push(']')
+        },
+        Ty::Array(n, u) => {
+            out.push('[');
+            ty(cx, u, out);
+            out.push_str("; ");
+            len(cx, n, out);
+            out.push(']')
+        },
+        Ty::Simd(n, of) => lanes(cx, "Simd", n, of, out),
+        Ty::Mask(n, of) => lanes(cx, "Mask", n, of, out),
+        Ty::Atomic(u) => wrapped(cx, "Atomic", u, out),
+        Ty::Mutex(u) => wrapped(cx, "Mutex", u, out),
+        Ty::Cont(u, k) => kinded(cx, "Cont", u, k, out),
+        Ty::Queue(u, k) => kinded(cx, "Queue", u, k, out),
+        Ty::Slots(u, k) => kinded(cx, "Slots", u, k, out),
+        Ty::Owner(c, ts) => {
+            out.push_str(match c {
+                RegionClass::Arena => "Arena",
+                RegionClass::Tracked => "Tracked",
+                RegionClass::Pool => "Pool",
+            });
+            angled(cx, ts, out)
+        },
+        Ty::Fn(f) => function(cx, "fn", f, out),
+        Ty::Dyn(r, m, holds, f) => {
+            out.push_str("Box<dyn ");
+            function(cx, if m == Mutability::Mut { "FnMut" } else { "Fn" }, f, out);
+            if holds { out.push_str(" + &") };
+            out.push('>');
+            placed(cx, r, out)
+        },
+    }
+}
+
+// `head(A, B) -> R with Alloc`.
+fn function(cx: &Cx, head: Str, f: FnTyId, out: &mut String) with Alloc, Panic {
+    let f = cx.types.fn_of(f);
+    out.push_str(head);
+    out.push('(');
+    all(cx, f.params, out);
+    out.push(')');
+    if cx.types.get(cx.infer.shallow(&cx.types, f.ret)) != Ty::Unit {
+        out.push_str(" -> ");
+        ty(cx, f.ret, out)
+    };
+    if f.portable { out.push_str(" portable") };
+    for &c in cx.types.caps.at(f.caps), k in 0.. {
+        out.push_str(if k == 0 { " with " } else { ", " });
+        atom(cx, c, out)
+    }
+}
+
+// A row's atom.
+fn atom(cx: &Cx, c: CapParam, out: &mut String) with Alloc, Panic {
+    item_to(cx, Item::Effect(c.effect), out);
+    angled(cx, c.args, out);
+    if let Some(r) = c.region { placed(cx, r, out) }
+}
+
+// `` `a`, `b` and `c` ``, as a list in a message.
+pub fn quoted(xs: &[String]) -> String with Alloc, Panic {
+    listed(xs, " and ")
+}
+
+// `quoted`, with `last` before the last.
+pub fn listed(xs: &[String], last: Str) -> String with Alloc, Panic {
+    let out = String::new();
+    for x in xs, k in 0.. {
+        if k != 0 { out.push_str(if k + 1 == xs.len() { last } else { ", " }) };
+        out.push_fmt(f"`{x}`")
+    };
+    out
+}

@@ -8,7 +8,7 @@ use elab::build_ty::{At, add, numbered};
 use elab::build_pattern::{pattern};
 use elab::builtin::{is_type};
 use elab::cx::{Cx};
-use elab::hir::{Addend, BinOp, Expr, ExprId, Fact, Pat, PatId, Term, UnOp};
+use elab::hir::{Addend, BinOp, Expr, ExprId, Extent, Fact, Pat, PatId, Term, UnOp};
 use elab::name::{LEN, Name, RESULT_PLACE};
 use refuse::{Refuse};
 use surface::token::{Sym, Tok};
@@ -89,13 +89,20 @@ fn atoms(
                 _ => within = true,
             }
         };
+        let whole = a.extent(c);
         if within {
             // `x in lo..hi` is `x >= lo` and `x < hi`.
-            out.push(Fact { lhs: terms[0], op: FactOp::Ge, rhs: terms[1], guard });
-            out.push(Fact { lhs: terms[0], op: ops[0], rhs: terms[2], guard });
+            out.push(Fact { lhs: terms[0], op: FactOp::Ge, rhs: terms[1], guard, whole });
+            out.push(Fact { lhs: terms[0], op: ops[0], rhs: terms[2], guard, whole });
             continue
         };
-        for &op in &ops, k in 0.. { out.push(Fact { lhs: terms[k], op, rhs: terms[k + 1], guard }) }
+        // Each comparison of a chain is where its two terms are.
+        let at: Buf<Extent> = Buf::new();
+        for t in a.tree.nodes(c) { at.push(a.extent(t)) };
+        for &op in &ops, k in 0.. {
+            let whole = Extent { lo: at[k].lo, hi: at[k + 1].hi };
+            out.push(Fact { lhs: terms[k], op, rhs: terms[k + 1], guard, whole })
+        }
     }
 }
 
@@ -112,7 +119,7 @@ fn comparison(s: Sym) -> FactOp with Panic {
 }
 
 fn term(cx: &mut Cx, a: &At, i: Id, values: &[Name]) -> Term with Alloc, Panic, Refuse {
-    let to = Term::zero();
+    let to = Term::zero(a.tree.lo(i));
     let consts: Buf<Addend> = Buf::new();
     for c in a.tree.nodes(i) {
         let e = expr(cx, a, c);
@@ -183,5 +190,5 @@ fn constant(cx: &mut Cx, e: ExprId) -> elab::hir::Path with Alloc, Panic {
             cx.hir.lift(name, None, e)
         },
     };
-    cx.hir.path(&[n])
+    cx.hir.path(&[n], cx.hir.place(e).lo)
 }

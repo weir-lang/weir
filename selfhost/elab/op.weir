@@ -3,23 +3,30 @@
 // inside `wrapping { … }`. Where the type is a literal's still, the form waits (`Waiting::Arith`)
 // and `settle` picks it with `arith_form`, so the two agree.
 use std::buf::{Buf};
+use std::string::{String};
 use ast;
 use ast::{Lane, MatchMode, Mutability};
 use builtin;
 use builtin::{Bits, Convert, Float, Op};
+use diag::{Diagnostic, Edit, Fix, FixClass};
 use elab::call::{known_core, lowered};
-use elab::cap::{panic_cap};
+use elab::cap::{Need, lacks, panic_cap};
 use elab::core::{ArithOp, Arm, BlockId, Call, Callee, Cap, Node, NodeId, Pat, Stmt, Waiting};
 use elab::core::{Written};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir::{BinOp, Expr, ExprId, UnOp};
 use elab::infer::{Lit};
 use elab::lower::{expr, scoped};
-use elab::name::{BITS, CMP, EQ, EQ_OP, INT as INT_NAME, MAX, MIN, Name, ORD, ORDER, SIMD};
+use elab::name::{BITS, CMP, EQ, EQ_OP, INT as INT_NAME, MAX, MIN, Name, ORD, ORDER, PANIC};
+use elab::name::{SIMD};
 use elab::place::{one_borrow, one_deref};
 use elab::prog::{Item};
+use elab::show;
+use elab::show::{shown};
 use elab::trait_call;
 use elab::types::{BOOL, DataId, EffectId, INT, NO_TYS, Ty, TyId, U32, USIZE};
+use place::{Place};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 use token::{IntTy};
@@ -45,6 +52,8 @@ pub fn unary(cx: &mut Cx, o: UnOp, x: ExprId, want: Option<TyId>) -> NodeId with
             if is_float(cx, ty) { return cx.op(Op::Float(Float::Neg), &[n], ty) };
             if let Expr::Int(k, _) = cx.hir.get(x) {
                 if cx.infer.lit(&cx.types, ty).is_none() {
+                    if !(cx.form_of(ty) is Ty::Int | Ty::Fixed(_)) { return cx.nothing() };
+                    if !holds_negative(cx, k, ty) { return cx.nothing() };
                     let c = negative(cx, k, ty);
                     return cx.mk(c, ty)
                 };
@@ -54,11 +63,34 @@ pub fn unary(cx: &mut Cx, o: UnOp, x: ExprId, want: Option<TyId>) -> NodeId with
                 let form = Waiting::Arith { op, a: n, b: None, panic, wraps: false };
                 return cx.mk(Node::Waits(form), ty)
             };
+            if !negatable(cx, ty) { return cx.nothing() };
             let zero = cx.mk(Node::Int(0, None), ty);
             arith(cx, ArithOp::Sub, zero, n, ty)
         },
         UnOp::Deref => Panic.panic("a place"),
     }
+}
+
+// Whether `-` is of `t`, which is no float's; where it is not, that is told.
+fn negatable(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if cx.infer.lit(&cx.types, t).is_some() { return true };
+    let site = cx.hir.site;
+    match cx.form_of(t) {
+        Ty::Fixed(i) if !i.is_signed() => {
+            cx.fault(Rule::Type, site, f"cannot negate unsigned integer type `{i.name()}`")
+        },
+        Ty::Int | Ty::Fixed(_) => return true,
+        Ty::Simd(_, _) => {
+            cx.fault(Rule::Type, site, f"cannot negate a vector: subtract it from a splat")
+        },
+        Ty::Var(_) => { cx.fault(Rule::Type, site, f"operand type of `-` is unknown; annotate") },
+        Ty::Wrong => (),
+        _ => {
+            let t = shown(cx, t);
+            cx.fault(Rule::Type, site, f"cannot negate `{t}`")
+        },
+    };
+    false
 }
 
 // Whether `t` is an integer type, one's vector or an integer literal's.
@@ -74,21 +106,31 @@ pub fn is_float(cx: &Cx, t: TyId) -> Bool with Panic {
 }
 
 // The largest value of an integer type; the smallest signed one is one further from zero.
-fn largest(i: Option<IntTy>) -> u64 {
-    match i {
-        Some(IntTy::I8) => 0x7f,
-        Some(IntTy::I16) => 0x7fff,
-        Some(IntTy::I32) => 0x7fff_ffff,
-        None | Some(IntTy::I64 | IntTy::Isize) => 0x7fff_ffff_ffff_ffff,
-        Some(IntTy::U8) => 0xff,
-        Some(IntTy::U16) => 0xffff,
-        Some(IntTy::U32) => 0xffff_ffff,
-        Some(IntTy::U64 | IntTy::Usize) => u64::MAX,
-    }
+fn largest(i: Option<IntTy>) -> u64 with Panic {
+    let i = i ?? IntTy::I64;
+    let sign = if i.is_signed() { 1 } else { 0 };
+    u64::MAX >> (64 - i.bits() + sign)
 }
 
 fn fixed(cx: &Cx, ty: TyId) -> Option<IntTy> with Panic {
     if let Ty::Fixed(i) = cx.form_of(ty) { Some(i) } else { None }
+}
+
+// Whether integer type `ty` holds `-k`; where it does not, that is told of the expression being
+// lowered.
+pub fn holds_negative(cx: &mut Cx, k: u64, ty: TyId) -> Bool with Alloc, Panic {
+    let i = fixed(cx, ty);
+    let max = largest(i);
+    let unsigned = i.is_some_and(|i| !i.is_signed());
+    if k == 0 || (!unsigned && k <= max + 1) { return true };
+    let name = shown(cx, ty);
+    let (sign, least) = if unsigned { ("", 0) } else { ("-", max + 1) };
+    cx.fault(
+        Rule::Type,
+        cx.hir.site,
+        f"integer literal `-{k}` is out of range for `{name}` ({sign}{least}..={max})",
+    );
+    false
 }
 
 // The constant `-k` of integer type `ty`: a subtraction the checker proves, two for the smallest
@@ -125,7 +167,7 @@ pub fn bound(cx: &mut Cx, of: Name, name: Name, want: Option<TyId>) -> Option<No
     if i.is_none() && of != INT_NAME { return None };
     let ty = if let Some(i) = i { cx.types.of(Ty::Fixed(i)) } else { INT };
     let signed = match i {
-        Some(i) => !is_unsigned(i),
+        Some(i) => i.is_signed(),
         None => true,
     };
     let n = if name == BITS {
@@ -223,16 +265,29 @@ pub fn binary(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -
         BinOp::WrapAdd => wraps(cx, ast::BinOp::WrapAdd, a, b, want),
         BinOp::WrapSub => wraps(cx, ast::BinOp::WrapSub, a, b, want),
         BinOp::WrapMul => wraps(cx, ast::BinOp::WrapMul, a, b, want),
-        BinOp::SatAdd => total(cx, Op::Arith(builtin::Arith::SaturatingAdd), a, b, want),
-        BinOp::SatSub => total(cx, Op::Arith(builtin::Arith::SaturatingSub), a, b, want),
-        BinOp::SatMul => total(cx, Op::Arith(builtin::Arith::SaturatingMul), a, b, want),
+        BinOp::SatAdd => saturating(cx, builtin::Arith::SaturatingAdd, a, b, want),
+        BinOp::SatSub => saturating(cx, builtin::Arith::SaturatingSub, a, b, want),
+        BinOp::SatMul => saturating(cx, builtin::Arith::SaturatingMul, a, b, want),
         BinOp::BitAnd => bits(cx, Bits::And, a, b, want),
         BinOp::BitOr => bits(cx, Bits::Or, a, b, want),
         BinOp::BitXor => bits(cx, Bits::Xor, a, b, want),
         BinOp::Shl | BinOp::Shr => {
             let (ls, ty) = shared(cx, &[a], want);
             let r = amount(cx, b, ty, true);
+            if cx.here.wrapping {
+                return cx.wrong(
+                    Rule::Type,
+                    f"`<<` and `>>` are not allowed inside `wrapping {{ … }}`",
+                )
+            };
             let cap = panic_cap(cx);
+            if cap.is_none() && lane_ty(cx, ty).is_some() && lane_ty(cx, cx.ty(r)).is_some() {
+                return unproved(
+                    cx,
+                    ty,
+                    "a vector shift by a vector of amounts has no proved form; a shift by one amount of the lane type (`v >> 4`) needs no `Panic`",
+                )
+            };
             arith_form(cx, op_of(o), ls[0], r, cap, false, ty)
         },
         _ => {
@@ -242,17 +297,13 @@ pub fn binary(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -
     }
 }
 
-fn is_unsigned(i: IntTy) -> Bool {
-    i is IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::U64 | IntTy::Usize
-}
-
 // The amount `k` a `t` is shifted by: a scalar's is of its type or any unsigned one; a vector's of
 // its lanes' type, or with `each` a vector, an amount a lane.
 pub fn amount(cx: &mut Cx, k: ExprId, t: TyId, each: Bool) -> NodeId with Alloc, Panic, Refuse {
     let Some(lane) = lane_ty(cx, t) else {
         let n = expr(cx, k, None);
         let unsigned = match cx.form(n) {
-            Ty::Fixed(i) => is_unsigned(i),
+            Ty::Fixed(i) => !i.is_signed(),
             _ => false,
         };
         if !unsigned {
@@ -305,10 +356,18 @@ fn bits(cx: &mut Cx, o: Bits, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeI
     let (l, r, ty) = operands(cx, a, b, want);
     // An operand that never returns fits any type.
     let fits = |cx: &Cx, n: NodeId| cx.form(n) is Ty::Bool | Ty::Never;
-    if (cx.form(l) is Ty::Bool || cx.form(r) is Ty::Bool) && fits(cx, l) && fits(cx, r) {
-        let r = kept(cx, o, r);
-        let n = bool_bits(cx, o, l, r);
-        return cx.mk(n, BOOL)
+    if cx.form(l) is Ty::Bool || cx.form(r) is Ty::Bool {
+        if fits(cx, l) && fits(cx, r) {
+            let r = kept(cx, o, r);
+            let n = bool_bits(cx, o, l, r);
+            return cx.mk(n, BOOL)
+        };
+        if cx.form(l) is Ty::Wrong || cx.form(r) is Ty::Wrong { return cx.nothing() };
+        let (l, r) = (shown(cx, cx.ty(l)), shown(cx, cx.ty(r)));
+        return cx.wrong(
+            Rule::Type,
+            f"`|`, `&` and `^` take two `Bool`s or two integers of one type: the left is `{l}`, the right `{r}`",
+        )
     };
     if cx.form_of(ty) is Ty::Var(_) && cx.infer.lit(&cx.types, ty).is_none() {
         let r = kept(cx, o, r);
@@ -331,13 +390,12 @@ fn kept(cx: &mut Cx, o: Bits, r: NodeId) -> NodeId with Alloc, Panic {
 // alone or in an `if`.
 pub fn is_quiet(cx: &Cx, n: NodeId) -> Bool with Panic {
     match cx.core.get(n) {
-        Node::Unit | Node::Bool(_) | Node::Int(_, _) | Node::Float(_, _) | Node::Char(_) => true,
-        Node::Str(_) | Node::ByteStr(_) | Node::Var(_) | Node::Variant(_, _) => true,
+        Node::Var(_) | Node::Variant(_, _) => true,
         Node::Field(b, _) => is_quiet(cx, b),
         Node::Deref(b, caps) => caps.len == 0 && is_quiet(cx, b),
         Node::Binary(_, a, b) => is_quiet(cx, a) && is_quiet(cx, b),
         Node::If(c, t, f) => is_quiet(cx, c) && answers_quietly(cx, t) && answers_quietly(cx, f),
-        _ => false,
+        n => n.is_literal(),
     }
 }
 
@@ -368,13 +426,33 @@ fn alone(cx: &mut Cx, n: NodeId) -> BlockId with Alloc, Panic {
     cx.block_from(cx.here.stmts.len(), Some(n))
 }
 
-fn total(cx: &mut Cx, o: Op, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+// `a +| b` and its like, which stop at the bounds of an integer type.
+fn saturating(
+    cx: &mut Cx,
+    o: builtin::Arith,
+    a: ExprId,
+    b: ExprId,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
     let (l, r, ty) = operands(cx, a, b, want);
-    cx.op(o, &[l, r], ty)
+    if is_integer(cx, ty) { return cx.op(Op::Arith(o), &[l, r], ty) };
+    if cx.form_of(ty) is Ty::Wrong { return cx.nothing() };
+    let text = match o {
+        builtin::Arith::SaturatingAdd => "+|",
+        builtin::Arith::SaturatingSub => "-|",
+        _ => "*|",
+    };
+    if is_float(cx, ty) {
+        return cx.wrong(
+            Rule::Type,
+            f"`{text}` saturates at an integer type's bounds; float arithmetic never traps, so a float takes `+`, `-` or `*`",
+        )
+    };
+    let ty = shown(cx, ty);
+    cx.wrong(
+        Rule::Type,
+        f"`{text}` saturates at an integer type's bounds, and `{ty}` is none: it takes `Int`, a fixed-width integer or a vector of them",
+    )
 }
 
 // The type expected, where it is a number's.
@@ -461,7 +539,58 @@ fn arith(cx: &mut Cx, o: ArithOp, l: NodeId, r: NodeId, ty: TyId) -> NodeId with
         let form = Waiting::Arith { op: o, a: l, b: Some(r), panic: cap, wraps };
         return cx.mk(Node::Waits(form), ty)
     };
-    arith_form(cx, o, l, r, cap, cx.here.wrapping, ty)
+    let wraps = cx.here.wrapping;
+    match cx.form_of(ty) {
+        Ty::Int | Ty::Fixed(_) => {
+            if wraps && !(o is ArithOp::Add | ArithOp::Sub | ArithOp::Mul) {
+                return cx.wrong(
+                    Rule::Type,
+                    f"`/` and `%` are not allowed inside `wrapping {{ … }}`",
+                )
+            };
+            if o is ArithOp::Mul && cap.is_none() && !wraps {
+                let forms = if ty == INT {
+                    "`*%` needs no `Panic`"
+                } else {
+                    "`*%`, `saturating_mul` or `checked_mul` need no `Panic`"
+                };
+                return unproved(cx, ty, forms)
+            }
+        },
+        Ty::Simd(_, Lane::Int(_)) => {
+            if o is ArithOp::Div | ArithOp::Rem {
+                return cx.wrong(Rule::Type, f"a vector has no lane-wise `/` or `%`")
+            };
+            if cap.is_none() && !wraps {
+                return unproved(
+                    cx,
+                    ty,
+                    "a vector operation has no proved form; `+%`, `-%`, `*%` and the `saturating_*` methods need no `Panic`",
+                )
+            }
+        },
+        Ty::Var(_) => {
+            return cx.wrong(Rule::Type, f"operand type of arithmetic is unknown; annotate")
+        },
+        Ty::Wrong => return cx.nothing(),
+        // Core W's checker names the operand that is no number.
+        _ => {
+            if o is ArithOp::Div | ArithOp::Rem {
+                let ty = shown(cx, ty);
+                return cx.wrong(Rule::Type, f"cannot divide `{ty}`")
+            };
+            wraps = true
+        },
+    };
+    arith_form(cx, o, l, r, cap, wraps, ty)
+}
+
+// An operation of type `ty` that only traps where there is no `Panic` to trap with; `forms` need
+// none.
+fn unproved(cx: &mut Cx, ty: TyId, forms: Str) -> NodeId with Alloc, Panic {
+    let text = String::from_fmt(f"no `Panic` capability in scope; {forms}");
+    lacks(cx, cx.hir.site, Need::of(cx.prelude_effect(PANIC)), &text);
+    cx.mk(Node::Unit, ty)
 }
 
 fn float(o: ArithOp) -> Option<Float> {
@@ -546,11 +675,24 @@ fn compared(cx: &mut Cx, t: TyId) -> (Compared, usize) with Alloc, Panic {
         depth += 1
     };
     match cx.types.get(t) {
-        Ty::Int | Ty::Fixed(_) | Ty::Float(_) | Ty::Char | Ty::Var(_) | Ty::Never => {
+        Ty::Int | Ty::Fixed(_) | Ty::Float(_) | Ty::Char | Ty::Var(_) | Ty::Never | Ty::Wrong => {
             (Compared::Number, depth)
         },
         Ty::Bool => (Compared::Bool, depth),
         _ => (Compared::Trait(t), depth),
+    }
+}
+
+// How the surface writes comparison `o`, and the method that is it on vectors: a mask has no
+// negation, so `!=` has none.
+fn written_as(o: BinOp) -> (Str, Str) {
+    match o {
+        BinOp::Lt => ("<", "simd_lt"),
+        BinOp::Le => ("<=", "simd_le"),
+        BinOp::Gt => (">", "simd_gt"),
+        BinOp::Ge => (">=", "simd_ge"),
+        BinOp::Ne => ("!=", "simd_eq"),
+        _ => ("==", "simd_eq"),
     }
 }
 
@@ -561,12 +703,39 @@ fn compare(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -> N
     Refuse,
 {
     let (l, r, ty) = operands(cx, a, b, None);
+    let (text, method) = written_as(o);
+    if cx.form_of(ty) is Ty::Simd(_, _) | Ty::Mask(_, _) {
+        return cx.wrong(
+            Rule::Type,
+            f"`{text}` on vectors has no `Bool` to give: `a.{method}(b)` gives a `Mask` of the lanes",
+        )
+    };
     if let Some(w) = want {
         cx.unify(w, BOOL);
     };
     let from = cx.here.stmts.len();
     let equal = o == BinOp::Eq || o == BinOp::Ne;
     let (what, depth) = compared(cx, ty);
+    // Core W's checker tells of a number beside anything else.
+    let by_impl = what is Compared::Trait(_) || (what is Compared::Bool && !equal);
+    if by_impl && !cx.unify(ty, cx.ty(r)) {
+        let (l, r) = (shown(cx, ty), shown(cx, cx.ty(r)));
+        return cx.wrong(
+            Rule::Type,
+            f"`{text}` compares two values of one type: the left is `{l}`, the right `{r}`",
+        )
+    };
+    let borrowed = match (cx.hir.is_scalar(a), cx.hir.is_scalar(b)) {
+        (false, true) => Some((a, ty)),
+        (true, false) => Some((b, cx.ty(r))),
+        _ => None,
+    };
+    if let Some((e, t)) = borrowed {
+        let (what, depth) = compared(cx, t);
+        if depth != 0 && !(what is Compared::Trait(_)) {
+            return reads_through(cx, e, t, depth, text)
+        }
+    };
     let test = match what {
         Compared::Number => {
             let (l, r) = read(cx, l, r, depth);
@@ -592,6 +761,61 @@ fn compare(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -> N
         test
     };
     if o == BinOp::Ne { negate(cx, test) } else { test }
+}
+
+// Tells of `e`, a borrow of type `t` through `depth` borrows, that a comparison `text` has beside a
+// literal: a comparison goes through the borrows of both sides alike, and a literal has none.
+fn reads_through(cx: &mut Cx, e: ExprId, t: TyId, depth: usize, text: Str) -> NodeId with
+    Alloc,
+    Panic,
+{
+    let stars = String::new();
+    for _ in 0..depth { stars.push('*') };
+    let edits = starred(cx, e, &stars);
+    let first = edits[0].at;
+    // The middle operand of `0 <= x < 10` is one mistake in two comparisons.
+    for d in &cx.faults {
+        for f in &d.fixes {
+            if let Some(e) = f.edits.first() { if e.at == first { return cx.nothing() } }
+        }
+    };
+    let ty = shown(cx, t);
+    let d = Diagnostic::error(
+        Rule::Type.name(),
+        cx.hir.site,
+        f"`{text}` compares two values of one type, and here a literal with a `{ty}`: write `{stars}` before the borrow, for what it points to",
+    );
+    d.fixes.push(Fix {
+        class: FixClass::Applicable,
+        title: String::from_str("compare what it points to"),
+        edits,
+    });
+    cx.report(d);
+    cx.nothing()
+}
+
+// The edits that put `stars` before all of `e`: `*x`, or `*(a ?? b)` where a `*` before `e` would
+// take less than the whole of it.
+pub fn starred(cx: &Cx, e: ExprId, stars: &String) -> Buf<Edit> with Alloc, Panic {
+    let tight = match cx.hir.get(e) {
+        Expr::Name(_)
+        | Expr::Path(_)
+        | Expr::Field(_, _)
+        | Expr::Index(_, _)
+        | Expr::Call(_) => true,
+        Expr::Method(_) | Expr::Try(_) | Expr::Borrow(_, _) | Expr::Unary(UnOp::Deref, _) => true,
+        _ => false,
+    };
+    let at = cx.hir.place(e);
+    let before = Place { hi: at.lo, ..at };
+    let out: Buf<Edit> = Buf::new();
+    if tight {
+        out.push(Edit { at: before, text: String::from_fmt(stars) });
+        return out
+    };
+    out.push(Edit { at: before, text: String::from_fmt(f"{stars}(") });
+    out.push(Edit { at: Place { lo: at.hi, ..at }, text: String::from_str(")") });
+    out
 }
 
 fn core_op(o: BinOp) -> ast::BinOp {
@@ -651,7 +875,9 @@ fn through_std(cx: &mut Cx, o: BinOp, l: NodeId, r: NodeId, t: TyId, depth: usiz
 {
     let equal = o == BinOp::Eq || o == BinOp::Ne;
     let by = std_trait(cx, if equal { EQ } else { ORD });
-    let elements = !trait_call::implements(cx, by, t) && by_elements(cx, by, t);
+    let served = trait_call::implements(cx, by, t);
+    let elements = !served && by_elements(cx, by, t);
+    if !served && !elements { return no_impl(cx, o, t) };
     let bind_r = needs_temporary(cx, r, depth);
     let bind_l = needs_temporary(cx, l, depth) || (bind_r && !cx.core.is_place(l));
     let l = lent(cx, l, t, depth, bind_l);
@@ -680,10 +906,61 @@ fn through_std(cx: &mut Cx, o: BinOp, l: NodeId, r: NodeId, t: TyId, depth: usiz
     cx.mk(Node::Match(MatchMode::Value, call, arms), BOOL)
 }
 
+// Tells that `t` has no impl for `o` to compare by, and what to write.
+fn no_impl(cx: &mut Cx, o: BinOp, t: TyId) -> NodeId with Alloc, Panic {
+    let (text, _) = written_as(o);
+    let (by, derive) = if o == BinOp::Eq || o == BinOp::Ne {
+        ("Eq", "DeriveEq")
+    } else {
+        ("Ord", "DeriveOrd")
+    };
+    let of = element(cx, t) ?? t;
+    if of != t {
+        let alone = match cx.form_of(of) {
+            Ty::Float(_) => Some("a float"),
+            Ty::Borrow(_, s, _) if cx.form_of(s) is Ty::Slice(_) => Some("a slice"),
+            _ => None,
+        };
+        if let Some(what) = alone {
+            return cx.wrong(
+                Rule::Type,
+                f"`{text}` on two slices compares their elements by the impl of `{by}` for the element type, which {what} has none of, though `{text}` takes two of them: compare the lengths, then the elements in a loop, `for x in a, y in b {{ … }}`",
+            )
+        }
+    };
+    let ty = shown(cx, of);
+    match cx.form_of(of) {
+        Ty::Param(p) => {
+            let p = show::name(cx, p);
+            cx.wrong(Rule::Type, f"`{text}` on `{ty}` needs an `{by}` impl: bound `{p}: {by}`")
+        },
+        Ty::Array(_, _) => {
+            cx.wrong(Rule::Type, f"`{text}` on `{ty}` compares views: write `&a[..] {text} &b[..]`")
+        },
+        Ty::Named(d, _, _) if !cx.scopes.module(cx.prog.data(d).file).std => {
+            let name = show::name(cx, cx.prog.data(d).name);
+            cx.wrong(
+                Rule::Type,
+                f"`{text}` on `{ty}` needs an `{by}` impl: `impl {by} for {name} = {derive};` in its module, with `use std::cmp::{{{by}, {derive}}};`, or an impl of its own",
+            )
+        },
+        _ => cx.wrong(
+            Rule::Type,
+            f"`{text}` on `{ty}` needs an `{by}` impl, and `std::cmp` has none for it",
+        ),
+    }
+}
+
+// The `T` of a `&[T]`.
+fn element(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    let Ty::Borrow(_, s, _) = cx.form_of(t) else { return None };
+    let Ty::Slice(u) = cx.form_of(s) else { return None };
+    Some(u)
+}
+
 // Whether `t` is a `&[T]` whose `T` has an impl of `e`.
 fn by_elements(cx: &mut Cx, e: EffectId, t: TyId) -> Bool with Alloc, Panic {
-    let Ty::Borrow(_, s, _) = cx.form_of(t) else { return false };
-    let Ty::Slice(u) = cx.form_of(s) else { return false };
+    let Some(u) = element(cx, t) else { return false };
     trait_call::implements(cx, e, u)
 }
 
@@ -723,6 +1000,16 @@ fn needs_temporary(cx: &Cx, n: NodeId, depth: usize) -> Bool with Panic {
 
 // Operand `n`, `depth` borrows above `t`, as the `&t` an impl's method takes.
 fn lent(cx: &mut Cx, n: NodeId, t: TyId, depth: usize, bind: Bool) -> NodeId with Alloc, Panic {
+    let around = cx.beside(n);
+    let n = as_borrow(cx, n, t, depth, bind);
+    cx.core.site = around;
+    n
+}
+
+fn as_borrow(cx: &mut Cx, n: NodeId, t: TyId, depth: usize, bind: Bool) -> NodeId with
+    Alloc,
+    Panic,
+{
     let n = if bind { temporary(cx, n) } else { n };
     let n = through(cx, n, depth.saturating_sub(1));
     if 0 < depth || cx.types.get(t) is Ty::Borrow(_, _, _) {

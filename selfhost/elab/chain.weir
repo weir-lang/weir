@@ -5,11 +5,17 @@ use std::buf::{Buf};
 use ast::{MatchMode, Mutability};
 use elab::core::{Arm, Node, NodeId, Pat as CorePat};
 use elab::cx::{Cx};
-use elab::matching;
-use elab::matching::{Emit, Held, choose, instance, opened, part_types, string, unboxed, value};
+use elab::emitting::{Emit, Held};
 use elab::name::{Name, WILD};
 use elab::pattern::{IntCase, IntTest, OccId, Pat, ResolvedId, Step, TreeId};
-use elab::types::{BOOL, DataId, Ty};
+use elab::place::{one_deref};
+use elab::testing;
+use elab::testing::{choose, fits_bool, fits_int, fits_text, instance, is_owned_box, no_struct};
+use elab::testing::{no_variant, opened, part_types, stand_at, stand_back, string, through, unboxed};
+use elab::testing::{value};
+use elab::types::{BOOL, DataId};
+use elab::wide::{Domain};
+use place::{Place};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 
@@ -56,7 +62,7 @@ fn any(cx: &mut Cx, cs: &[NodeId]) -> NodeId with Alloc, Panic {
 }
 
 // Whether the value at `o` matches `p`, which has no name and no array. `lent`: the borrow a tree
-// would reach `o` through, which says whether a reference there is tested through.
+// would reach `o` through, which says whether a box there is by value.
 fn holds(
     cx: &mut Cx,
     e: &mut Emit,
@@ -64,7 +70,24 @@ fn holds(
     p: ResolvedId,
     lent: Option<Mutability>,
 ) -> NodeId with Alloc, Panic, Refuse {
-    match e.m.pat(p) {
+    let at = cx.hir.pat_place(e.m.written(p));
+    let was = stand_at(cx, at);
+    let n = holds_at(cx, e, o, p, lent, at);
+    stand_back(cx, was);
+    n
+}
+
+fn holds_at(
+    cx: &mut Cx,
+    e: &mut Emit,
+    o: OccId,
+    p: ResolvedId,
+    lent: Option<Mutability>,
+    at: Place,
+) -> NodeId with Alloc, Panic, Refuse {
+    let of = e.m.pat(p);
+    if !(of is Pat::Any | Pat::Or(_)) && is_owned_box(cx, e, o, at, lent) { return cx.nothing() };
+    match of {
         Pat::Any => truth(cx, true),
         Pat::Or(ps) => {
             let cs: Buf<NodeId> = Buf::new();
@@ -76,19 +99,23 @@ fn holds(
         },
         Pat::Bool(b) => {
             let v = opened(cx, e, o);
-            cx.unify(cx.ty(v), BOOL);
+            fits_bool(cx, e, o, v, at);
             if b { return v };
             let no = truth(cx, false);
             let yes = truth(cx, true);
             choose(cx, v, no, yes)
         },
-        Pat::Ints { chars, lo, hi, suffix, dom } => {
-            let t = IntTest { at: o, chars, dom, cases: Span::none(), rest: None };
-            matching::holds(cx, e, t, IntCase { lo, hi, suffix, then: TreeId(0) })
+        Pat::Ints { lo, hi, suffix, of } => {
+            let refs = e.m.refs(p);
+            fits_int(cx, e, o, refs, of is Some(Domain::Char), at);
+            let t = IntTest { at: o, refs, odd: None, of, cases: Span::none(), rest: None };
+            testing::holds(cx, e, t, IntCase { lo, hi, suffix, then: TreeId(0) })
         },
-        Pat::Str(bytes, s) => string(cx, e, o, bytes, s),
-        Pat::Struct(d, ps) => strukt(cx, e, o, d, ps, lent),
-        Pat::Variant(d, i, ps) => variant(cx, e, o, d, i, ps, lent),
+        Pat::Str(bytes, s) => {
+            if fits_text(cx, e, o, bytes, at) { string(cx, e, o, bytes, s) } else { cx.nothing() }
+        },
+        Pat::Struct(d, ps) => strukt(cx, e, o, d, p, ps, lent),
+        Pat::Variant(d, i, ps) => variant(cx, e, o, d, i, ps, lent, at),
         Pat::Bind(_) | Pat::At(_, _) | Pat::Array(_) | Pat::Slice(_) => {
             Panic.panic("a row's test binds nothing")
         },
@@ -101,12 +128,18 @@ fn strukt(
     e: &mut Emit,
     o: OccId,
     d: DataId,
+    p: ResolvedId,
     ps: Span<ResolvedId>,
     tested: Option<Mutability>,
 ) -> NodeId with Alloc, Panic, Refuse {
-    let (home, targs) = instance(cx, e.get(o).ty, d);
+    let of = e.get(o).ty;
+    let (held, _, tested) = through(cx, of, tested);
+    let (_, _, lent) = through(cx, of, e.lent(o));
+    let (home, targs) = instance(cx, held, d) ?? {
+        no_struct(cx, e, d, p, held);
+        return cx.nothing()
+    };
     let types = part_types(cx, d, None, home, targs);
-    let lent = e.lent(o);
     let cs: Buf<NodeId> = Buf::new();
     for &t in &types, k in 0u32.. {
         let p = rows(&e.m.lists, ps)[usize::from(k)];
@@ -144,20 +177,18 @@ fn variant(
     i: u32,
     ps: Span<ResolvedId>,
     lent: Option<Mutability>,
+    at: Place,
 ) -> NodeId with Alloc, Panic, Refuse {
-    let through = if let Ty::Borrow(m, u, _) = cx.form_of(e.get(o).ty) {
-        if lent.is_none() { Some((m, u)) } else { None }
-    } else {
-        None
+    let (held, depth, tested) = through(cx, e.get(o).ty, lent);
+    let (home, targs) = instance(cx, held, d) ?? {
+        no_variant(cx, d, held, at);
+        return cx.nothing()
     };
-    let tested = if let Some((m, _)) = through { Some(m) } else { lent };
-    let held = if let Some((_, u)) = through { u } else { e.get(o).ty };
-    let (home, targs) = instance(cx, held, d);
     let on = value(cx, e, o);
-    if through.is_some() { on = cx.mk(Node::Deref(on, Span::none()), held) };
+    for _ in 0..depth { on = one_deref(cx, on) };
     let on = unboxed(cx, on);
     let types = part_types(cx, d, Some(i), home, targs);
-    let depth = cx.open();
+    let scope = cx.open();
     let names: Buf<Name> = Buf::new();
     let cs: Buf<NodeId> = Buf::new();
     for &t in &types, k in 0u32.. {
@@ -175,7 +206,7 @@ fn variant(
         cs.push(at_part(cx, e, o, k, h, p, tested))
     };
     let body = every(cx, &cs);
-    cx.close(depth);
+    cx.close(scope);
     let binders = put(&mut cx.core.names, &names);
     let pats = put(&mut cx.core.pats, &[CorePat { data: d, variant: i, binders }]);
     let arms: Buf<Arm> = Buf::new();

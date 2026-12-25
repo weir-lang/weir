@@ -1,0 +1,489 @@
+// The arms that a tree of tests (`elab::tree`) ends in: the names an arm binds, each a local that holds
+// its part, a borrow of it, or a value built again from the parts it was tested as; and its guard.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{Mutability};
+use elab::chain::{all, both};
+use elab::core::{BlockId, Call, Callee, Init, Node, NodeId, Stmt, Written};
+use elab::cx::{Cx};
+use elab::emitting::{ArmName, Emit, Held, Rebuild};
+use elab::fault::{Rule};
+use elab::hir::{Form};
+use elab::lower;
+use elab::lower::{expr, scoped};
+use elab::name::{Name};
+use elab::naming;
+use elab::pattern::{Bound, OccId, ResolvedId, Seen};
+use elab::pattern::{TreeId};
+use elab::place;
+use elab::place::{Use, is_copy};
+use elab::prog::{Item};
+use elab::resolve::{binder_at, not_a_borrow};
+use elab::show;
+use elab::show::{shown, shown_open};
+use elab::testing::{around, choose, emit, lent_local, may_open, under, value};
+use elab::types::{BOOL, Ty, TyId};
+use elab::uses;
+use place::{Place};
+use refuse::{Refuse};
+use table::{Span, put, rows};
+
+// A field of a part of a `&mut` slice, borrowed through the local its arm holds that part in.
+fn lazy_field(cx: &mut Cx, e: &Emit, o: OccId) -> Option<NodeId> with Alloc, Panic {
+    let top = e.lazy_above(o)?;
+    let (h, mode) = (e.get(top), e.lent(o) ?? Mutability::Mut);
+    let v = lent_local(cx, h.held?, Mutability::Mut, h.ty);
+    let n = cx.mk(Node::Deref(v, Span::none()), h.ty);
+    let path: Buf<OccId> = Buf::new();
+    while o != top {
+        path.push(o);
+        o = e.m.occ(o).of
+    };
+    while let Some(p) = path.pop() {
+        let h = e.get(p);
+        n = under(cx, n);
+        n = cx.mk(Node::Field(n, h.field?), h.ty)
+    };
+    Some(place::one_borrow(cx, mode, n))
+}
+
+// Tells that the field at `o`, which a name at `at` takes by value, does not leave its struct.
+fn stays(cx: &mut Cx, e: &Emit, o: OccId, f: Name, at: Place) -> NodeId with Alloc, Panic {
+    let f = show::name(cx, f);
+    let of = e.get(e.m.occ(o).of).ty;
+    if let Ty::Named(d, _, _) = cx.form_of(of) {
+        if !may_open(cx, d) {
+            let row = cx.prog.data(d);
+            let (s, home) = (show::name(cx, row.name), naming::module(cx, row.file));
+            let how = naming::consumers(cx, d);
+            return cx.wrong_at(
+                Rule::Match,
+                at,
+                f"binding field `{f}` by value would take `{s}` apart, which runs no drop glue for it, and only module `{home}`, declaring it, may: match on a borrow (`match &e`) to bind it, or {how}",
+            )
+        }
+    };
+    cx.wrong_at(
+        Rule::Match,
+        at,
+        f"binding field `{f}` by value would move it out of its struct, whose drop glue keeps it whole: match on a borrow (`match &e`) to bind it",
+    )
+}
+
+// The value at `o` for a name at `at`: its local, or built again from the parts that hold it, or
+// borrowed.
+fn materialize(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Alloc, Panic, Refuse {
+    let h = e.get(o);
+    if let Some((x, _)) = h.lazy { return expr(cx, x, None) };
+    let lent = e.lent(o);
+    if let Some(f) = h.field {
+        if let Some(n) = lazy_field(cx, e, o) { return n };
+        if lent.is_none() && !is_copy(cx, h.ty) { return stays(cx, e, o, f, at) };
+        let n = value(cx, e, o);
+        return if let Some(m) = lent { place::one_borrow(cx, m, n) } else { n }
+    };
+    if let Some(m) = lent {
+        if let Some(x) = h.local { return lent_local(cx, x, m, h.ty) };
+        // The scrutinee itself.
+        let n = place::place(cx, e.on, Use::Read, None);
+        return place::one_borrow(cx, m, n)
+    };
+    if let Some(r) = h.rebuilt { if !h.in_place { return rebuild(cx, e, r, at) } };
+    cx.mk(Node::Var(h.local.expect("a value not tested is in a local")), h.ty)
+}
+
+fn rebuild(cx: &mut Cx, e: &Emit, r: Rebuild, at: Place) -> NodeId with Alloc, Panic, Refuse {
+    let ty = cx.types.of(Ty::Named(r.data, r.home, r.targs));
+    let parts: Buf<NodeId> = Buf::new();
+    for k in 0..r.parts.count() { parts.push(materialize(cx, e, rows(&e.parts, r.parts)[k], at)) };
+    let Some(i) = r.variant else {
+        let inits: Buf<Init> = Buf::new();
+        for &value in &parts, k in 0.. {
+            let name = rows(&cx.prog.fields, cx.prog.fields_of(r.data))[k].param.name;
+            inits.push(Init { name, value })
+        };
+        let inits = put(&mut cx.core.inits, &inits);
+        return cx.mk(Node::Struct(r.data, r.targs, inits), ty)
+    };
+    if parts.is_empty() && cx.types.tys(r.targs).is_empty() {
+        return cx.mk(Node::Variant(r.data, i), ty)
+    };
+    let args = cx.list(&parts);
+    let callee = Callee::Variant(r.data, i);
+    cx.mk(Node::Call(Call { callee, targs: r.targs, caps: Span::none(), args }), ty)
+}
+
+// `n` read through `k` borrows for a name under `&`; one that is no place is bound first.
+fn copied(cx: &mut Cx, n: NodeId, k: u32) -> NodeId with Alloc, Panic {
+    let n = n;
+    let from = cx.here.stmts.len();
+    for _ in 0..k {
+        if let Node::Borrow(_, x) = cx.core.get(n) {
+            n = x;
+            continue
+        };
+        if !cx.core.is_place(n) {
+            let name = cx.borrow_name();
+            let ty = cx.ty(n);
+            cx.here.stmts.push(Stmt::Let(name, Written::No, n));
+            n = cx.mk(Node::Var(name), ty)
+        };
+        n = place::one_deref(cx, n)
+    };
+    if cx.here.stmts.len() == from { n } else { around(cx, from, n) }
+}
+
+// What `b` is bound to, given what reaches its position: under a `&` the value there, which is
+// `copy`.
+fn bound_value(cx: &mut Cx, e: &Emit, b: Bound, n: NodeId) -> NodeId with Alloc, Panic {
+    let Some(r) = b.by.reads else { return n };
+    // A borrow the `match` made of the position is read through too.
+    let held = if let Ty::Borrow(_, u, _) = cx.form(n) {
+        let u = cx.infer.resolve(&mut cx.types, u);
+        let at = cx.infer.resolve(&mut cx.types, e.get(b.at).ty);
+        u == at
+    } else {
+        false
+    };
+    let reads = r.own + if held { 1 } else { 0 };
+    let ty = cx.ty(n);
+    for _ in 0..reads {
+        ty = match cx.form_of(ty) {
+            Ty::Borrow(_, u, _) => u,
+            Ty::Wrong => return cx.nothing(),
+            t => {
+                let text = if t is Ty::Var(_) {
+                    String::from_str(
+                        "the pattern `&…` matches a borrow, and the type matched here is not known: annotate it",
+                    )
+                } else {
+                    not_a_borrow(cx, ty)
+                };
+                return cx.wrong_at(Rule::Type, cx.hir.pat_place(r.amp), &text)
+            },
+        }
+    };
+    if !is_copy(cx, ty) {
+        let (x, t) = (show::name(cx, b.by.name), shown_open(cx, ty));
+        return cx.wrong_at(
+            Rule::Match,
+            binder_at(cx, b.by),
+            f"`{x}` under `&…` copies a `{t}` out of the borrow, and `{t}` is not `copy`: drop the `&` to bind the borrow itself",
+        )
+    };
+    copied(cx, n, reads)
+}
+
+// Tells of a name in `bs` for a value and one for a part of it that is not `copy`: both would move
+// that part.
+fn moved_twice(cx: &mut Cx, e: &Emit, bs: Span<Bound>) with Alloc, Panic {
+    for &a in rows(&e.m.binds, bs) {
+        for &b in rows(&e.m.binds, bs) {
+            let part = a.by.name != b.by.name && e.m.within(a.at, b.at);
+            if !part || e.lent(b.at).is_some() || is_copy(cx, e.get(b.at).ty) { continue };
+            let (x, y) = (show::name(cx, a.by.name), show::name(cx, b.by.name));
+            return cx.fault(
+                Rule::Match,
+                binder_at(cx, a.by),
+                f"`{x}` binds the whole value and `{y}` a part of it, which would move that part twice: match on a borrow (`match &e`)",
+            )
+        }
+    }
+}
+
+// Whether control never passes `n`.
+fn leaves(cx: &Cx, n: NodeId) -> Bool with Panic {
+    if cx.form(n) is Ty::Never | Ty::Wrong { return true };
+    match cx.core.get(n) {
+        Node::Block(b) => block_leaves(cx, b),
+        Node::If(_, t, f) => block_leaves(cx, t) && block_leaves(cx, f),
+        Node::Match(_, _, arms) => rows(&cx.core.arms, arms).iter().all(|a| leaves(cx, a.body)),
+        _ => false,
+    }
+}
+
+fn block_leaves(cx: &Cx, b: BlockId) -> Bool with Panic {
+    let b = cx.core.block_of(b);
+    for s in rows(&cx.core.stmts, b.stmts) {
+        if let Stmt::Expr(n) = *s { if leaves(cx, n) { return true } }
+    };
+    if let Some(n) = b.tail { leaves(cx, n) } else { false }
+}
+
+// An arm reached: its names bound, then its body.
+pub fn leaf(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern);
+    let site = cx.stands_at(at);
+    cx.here.moved.truncate(e.moved);
+    let depth = cx.open();
+    let from = cx.here.stmts.len();
+    if e.lent.is_none() {
+        moved_twice(cx, e, bs);
+        keep_glue(cx, e, arm, bs)
+    };
+    // An element whose fields the arm binds is borrowed once for them all.
+    let lazy: Buf<OccId> = Buf::new();
+    for k in 0..bs.count() {
+        let b = rows(&e.m.binds, bs)[k];
+        let top = e.lazy_above(b.at) ?? continue;
+        let h = e.get(top);
+        if top == b.at || h.held.is_some() { continue };
+        let Some((x, _)) = h.lazy else { continue };
+        let n = expr(cx, x, None);
+        let name = cx.place_name();
+        cx.bind_as(name, name, cx.ty(n));
+        cx.here.stmts.push(Stmt::Let(name, Written::No, n));
+        h.held = Some(name);
+        e.set(top, Some(h));
+        lazy.push(top)
+    };
+    for k in 0..bs.count() {
+        let b = rows(&e.m.binds, bs)[k];
+        let ty = bind(cx, e, b);
+        uses::binder(cx, binder_at(cx, b.by));
+        if let Some(t) = e.names.insert(ArmName { arm, name: b.by.name }, ty) {
+            if !cx.unify(t, ty) {
+                let x = show::name(cx, b.by.name);
+                let (here, there) = (shown(cx, ty), shown(cx, t));
+                let text = f"`{x}` is `{here}` here and `{there}` in another alternative";
+                cx.fault(Rule::Type, binder_at(cx, b.by), text)
+            }
+        }
+    };
+    let a = rows(&cx.hir.arms, e.arms)[usize::from(arm)];
+    let n = lower::arm(cx, a.body, e.want);
+    if e.form is Form::LetElse && arm + 1 == e.arms.len && !leaves(cx, n) {
+        cx.fault(
+            Rule::Type,
+            cx.hir.place(a.body),
+            "the `else` block of a `let … else` must diverge, since the code after the `let` reads what its pattern binds: end it with `return`, `break`, `continue`, a `raise` op or a call of type `!`",
+        )
+    };
+    cx.close(depth);
+    if cx.here.stmts.len() != from { n = around(cx, from, n) };
+    cx.core.site = site;
+    for &o in &lazy {
+        let h = e.get(o);
+        h.held = None;
+        e.set(o, Some(h));
+    };
+    e.gone.extend_from_slice(&cx.here.moved[e.moved..]);
+    cx.here.moved.truncate(e.moved);
+    n
+}
+
+// Binds `b`, unless the test above bound its position by that name; its type.
+fn bind(cx: &mut Cx, e: &mut Emit, b: Bound) -> TyId with Alloc, Panic, Refuse {
+    if let Some(l) = cx.local(b.by.name) {
+        if e.get(b.at).local == Some(l.core) || e.hoisted.contains(&l.core) {
+            cx.hold(l.name, l.core, l.ty);
+            return l.ty
+        }
+    };
+    let at = binder_at(cx, b.by);
+    let site = cx.stands_at(at);
+    let n = materialize(cx, e, b.at, at);
+    let n = bound_value(cx, e, b, n);
+    cx.core.site = site;
+    let ty = cx.ty(n);
+    let core = cx.bind(b.by.name, ty);
+    cx.here.stmts.push(Stmt::Let(core, Written::No, n));
+    ty
+}
+
+// A struct with glue taken apart on the way to an arm that moves none of its parts is built again,
+// for the arm's end to drop it, glue and all. One that moves a part names each that may own
+// something: what `_` leaves would be dropped where nothing says so.
+fn keep_glue(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) with Alloc, Panic, Refuse {
+    if e.apart.is_empty() { return };
+    let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern);
+    let whole: Buf<OccId> = Buf::new();
+    for i in 0..e.apart.len() {
+        let o = e.apart[i];
+        let binds = rows(&e.m.binds, bs);
+        if binds.iter().any(|b| e.m.within(b.at, o)) { continue };
+        if whole.iter().any(|w| e.m.within(*w, o)) { continue };
+        let moves = binds.iter().any(
+            |b| e.m.within(o, b.at) && e.lent(b.at).is_none() && !is_copy(cx, e.get(b.at).ty),
+        );
+        if moves { left_out(cx, e, o, bs, at) } else { whole.push(o) }
+    };
+    for &o in &whole {
+        let n = materialize(cx, e, o, at);
+        let name = cx.place_name();
+        cx.bind_as(name, name, cx.ty(n));
+        cx.here.stmts.push(Stmt::Let(name, Written::No, n))
+    }
+}
+
+// Tells of each field of the struct taken apart at `o` that is not `copy` and that `bs`, the names of
+// the pattern at `at`, leave out.
+fn left_out(cx: &mut Cx, e: &mut Emit, o: OccId, bs: Span<Bound>, at: Place) with Alloc, Panic {
+    let Some(r) = e.get(o).rebuilt else { return };
+    for k in 0..r.parts.count() {
+        let p = rows(&e.parts, r.parts)[k];
+        let named = rows(&e.m.binds, bs).iter().any(|b| e.m.within(p, b.at));
+        if named || is_copy(cx, e.get(p).ty) { continue };
+        let f = rows(&cx.prog.fields, cx.prog.fields_of(r.data))[k].param.name;
+        let (s, f) = (show::name(cx, cx.prog.data(r.data).name), show::name(cx, f));
+        cx.fault(
+            Rule::Match,
+            at,
+            f"pattern `{s} {{ … }}` takes `{s}` apart, which runs no drop glue for it, and leaves its field `{f}` to `_`: bind each field that is not `copy` by name (`{f}: _{f}` drops it where the scope ends)",
+        )
+    }
+}
+
+// What a guard sees where an arm would move or borrow for writing: a shared borrow. `at` is the name
+// it is for.
+fn seen_by_guard(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Alloc, Panic, Refuse {
+    let h = e.get(o);
+    if let Some((_, x)) = h.lazy { return expr(cx, x, None) };
+    match e.lent(o) {
+        None if h.field.is_some() || h.local.is_some() => {
+            let n = value(cx, e, o);
+            place::one_borrow(cx, Mutability::Shared, n)
+        },
+        None | Some(Mutability::Shared) => materialize(cx, e, o, at),
+        Some(Mutability::Mut) => {
+            let n = materialize(cx, e, o, at);
+            let n = match cx.core.get(n) {
+                Node::Borrow(Mutability::Mut, x) => x,
+                _ => cx.mk(Node::Deref(n, Span::none()), h.ty),
+            };
+            place::one_borrow(cx, Mutability::Shared, n)
+        },
+    }
+}
+
+// An arm behind its guard: `{ let b = …; if guard { the arm } else { what is after it } }`. A
+// `copy` name is bound once, for the guard and the arm; any other is a shared borrow in the guard,
+// so nothing moves until the arm is taken.
+//
+// In a chain `tests` go first, what the row still tests.
+pub fn guard(
+    cx: &mut Cx,
+    e: &mut Emit,
+    arm: u32,
+    bs: Span<Bound>,
+    tests: Span<(OccId, ResolvedId)>,
+    rest: TreeId,
+) -> NodeId with Alloc, Panic, Refuse {
+    let a = rows(&cx.hir.arms, e.arms)[usize::from(arm)];
+    let test = a.guard.expect("a guarded arm has a guard");
+    let site = cx.stands_at(cx.hir.pat_place(a.pattern));
+    // The rows after it are nested in it.
+    cx.deeper(3);
+    let from = cx.here.stmts.len();
+    let outer = cx.open();
+    // A value an earlier test took apart is built again first, for the guard, the arm and the rest.
+    let whole: Buf<(OccId, Held)> = Buf::new();
+    for k in 0..bs.count() {
+        let b = rows(&e.m.binds, bs)[k];
+        let h = e.get(b.at);
+        if e.lent(b.at).is_some() || h.rebuilt.is_none() || h.in_place || is_copy(cx, h.ty) {
+            continue
+        };
+        if in_parts(e, b.at, bs, rest) {
+            let x = show::name(cx, b.by.name);
+            cx.fault(
+                Rule::Match,
+                binder_at(cx, b.by),
+                f"the guard reads `{x}` whole, which an earlier arm's pattern took apart, and a later arm reads its parts: match on a borrow (`match &e`), or put this arm first",
+            );
+            continue
+        };
+        let n = materialize(cx, e, b.at, binder_at(cx, b.by));
+        let name = cx.place_of(b.by.name);
+        cx.bind_as(name, name, cx.ty(n));
+        cx.here.stmts.push(Stmt::Let(name, Written::No, n));
+        whole.push((b.at, h));
+        h.local = Some(name);
+        h.rebuilt = None;
+        e.set(b.at, Some(h));
+    };
+    cx.here.moved.truncate(e.moved);
+    let copies = cx.open();
+    let hoisted = e.hoisted.len();
+    for k in 0..bs.count() {
+        let b = rows(&e.m.binds, bs)[k];
+        if !hoists(cx, e, b.at) { continue };
+        let n = materialize(cx, e, b.at, binder_at(cx, b.by));
+        let n = bound_value(cx, e, b, n);
+        let core = cx.place_of(b.by.name);
+        cx.bind_as(b.by.name, core, cx.ty(n));
+        uses::binder(cx, binder_at(cx, b.by));
+        cx.here.stmts.push(Stmt::Let(core, Written::No, n));
+        e.hoisted.push(core)
+    };
+    let views = cx.open();
+    // A part of a `&mut` slice the guard does not read is not borrowed.
+    let lazy: Buf<(Name, NodeId, elab::core::Mark, elab::core::Mark)> = Buf::new();
+    for k in 0..bs.count() {
+        let b = rows(&e.m.binds, bs)[k];
+        if hoists(cx, e, b.at) { continue };
+        let start = cx.core.mark();
+        let n = seen_by_guard(cx, e, b.at, binder_at(cx, b.by));
+        let n = bound_value(cx, e, b, n);
+        let core = cx.place_of(b.by.name);
+        cx.bind_as(b.by.name, core, cx.ty(n));
+        uses::binder(cx, binder_at(cx, b.by));
+        if e.lazy_above(b.at).is_some() {
+            lazy.push((core, n, start, cx.core.mark()))
+        } else {
+            cx.here.stmts.push(Stmt::Let(core, Written::No, n))
+        }
+    };
+    let start = cx.core.mark();
+    let c = scoped(cx, test, Some(BOOL));
+    cx.unify(BOOL, cx.ty(c));
+    let end = cx.core.mark();
+    for &(name, n, a, b) in &lazy {
+        if cx.core.names_local(start, end, name) {
+            cx.here.stmts.push(Stmt::Let(name, Written::No, n))
+        } else {
+            cx.core.blank(a, b)
+        }
+    };
+    if tests.len != 0 {
+        let t = all(cx, e, tests);
+        c = both(cx, t, c)
+    };
+    cx.close(views);
+    // What the guard moved stays moved on both sides.
+    let moved = e.moved;
+    e.gone.extend_from_slice(&cx.here.moved[e.moved..]);
+    e.moved = cx.here.moved.len();
+    let t = leaf(cx, e, arm, bs);
+    e.hoisted.truncate(hoisted);
+    cx.close(copies);
+    e.guarded = true;
+    let f = emit(cx, e, rest);
+    e.moved = moved;
+    while let Some((o, h)) = whole.pop() { e.set(o, Some(h)) };
+    cx.close(outer);
+    let n = choose(cx, c, t, f);
+    cx.shallower(3);
+    if cx.here.stmts.len() != from { n = around(cx, from, n) };
+    cx.core.site = site;
+    n
+}
+
+// Whether a part of what is at `o` is of a name in `bs`, or `rest` tests, takes apart or names one.
+fn in_parts(e: &Emit, o: OccId, bs: Span<Bound>, rest: TreeId) -> Bool with Alloc, Panic {
+    if rows(&e.m.binds, bs).iter().any(|b| e.m.below(o, b.at).is_some()) { return true };
+    let seen: Buf<(OccId, Seen)> = Buf::new();
+    e.m.seen(rest, false, &mut seen);
+    seen.iter().any(|(q, _)| e.m.below(o, *q).is_some())
+}
+
+// Whether a guarded arm binds what is at `o` once, before its guard.
+fn hoists(cx: &Cx, e: &Emit, o: OccId) -> Bool with Panic {
+    e.lent(o).is_none() && e.lazy_above(o).is_none() && is_copy(cx, e.get(o).ty)
+}

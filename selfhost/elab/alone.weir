@@ -1,0 +1,157 @@
+// What Core W's checker judges of a program that may break a rule of the surface: all of it, or one
+// module by itself, as `weir check --lib` does. Then its items are lowered, and what they reach of
+// other modules stands by what those declare and what their `.iface` publishes, so that the work is
+// that of one file however large the program.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use ast::{Item, Program};
+use many::{Many};
+use elab::cx::{Cx};
+use elab::emit::{emit_items};
+use elab::heads::{Entry, Heads, Stands, hollow, published};
+use elab::hir::{FileId, Use};
+use elab::load::{Source};
+use elab::lose::{Lose};
+use elab::name::{Name};
+use elab::poison::{absent};
+use elab::prog;
+use elab::program::{Left, judged};
+use elab::reach::{Bodies, reach_from};
+use elab::scope::{joined};
+use place::{Place, Places};
+use refuse::{Refuse};
+use table::{rows};
+
+// The file a program is loaded from is its first.
+const ENTRY: FileId = FileId(0);
+
+pub struct Judged {
+    // Its `places` number `heads`' items too.
+    pub prog: Program,
+    // What stands by its declaration: of the other modules what `prog` names, and each function that
+    // a fault in its body left out, with an entry of no lines.
+    pub heads: Heads,
+    // Whether all of it could be written; else an item is missing that another may name.
+    pub whole: Bool,
+}
+
+// Tells whether an item was left out in the writing.
+handler Seen(mut whole: &mut Bool) for Lose with outer: Lose {
+    fallible fn lose(unit) {
+        *self.whole = false;
+        outer.lose(unit)
+    }
+    ..outer
+}
+
+// The program at `path`; `None` where nothing is left of it, which `Cx::faults` tells.
+pub fn whole(cx: &mut Cx, path: &[u8]) -> Option<Judged> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let Left { reached, headers, .. } = judged(cx, path, Bodies::Every)?;
+    let whole = true;
+    let places = Places::new();
+    let items = with Seen(&mut whole) { emit_items(cx, &reached, &mut places, true) };
+    let prog = Program { uses: Buf::new(), items, places };
+    let heads = Heads::none();
+    heads.absent = absent(cx);
+    for &n in &headers {
+        let _ = heads.takes(&mut prog, cx.names.text(n));
+    };
+    Some(Judged { prog, heads, whole })
+}
+
+// The module at `path`; `None` as of `whole`.
+pub fn alone(cx: &mut Cx, path: &[u8]) -> Option<Judged> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let Left { reached, headers, .. } = judged(cx, path, Bodies::Of(ENTRY))?;
+    let (own, rest) = reached.split(cx, ENTRY);
+    let entries = published(cx, &rest);
+    for &n in &headers { entries.push(Entry::bare(cx.names.text(n), Stands::Published)) };
+    for &i in &rest.items { hollow(cx, i) };
+    let whole = true;
+    // The checker cites an item of either by its place's number alone.
+    let places = Places::new();
+    let (items, others) = with Seen(&mut whole) {
+        (emit_items(cx, &own, &mut places, true), emit_items(cx, &rest, &mut places, true))
+    };
+    let others = Program { uses: Buf::new(), items: others, places: Places::new() };
+    let prog = Program { uses: Buf::new(), items, places };
+    Some(Judged { prog, heads: Heads { prog: others, entries, absent: absent(cx) }, whole })
+}
+
+// The `const`s called `names` of the program that `cx` elaborated and all they reach, bodies and all,
+// for a run of them: of a module judged alone the other modules' were left out. `None` where an item
+// of theirs is. Their places are added to `places`; what is wrong with them was told before.
+pub fn evaluable(cx: &mut Cx, names: &[Buf<u8>], places: &mut Places) -> Option<Buf<Item>> with
+    Alloc,
+    Panic,
+    Refuse,
+    Lose,
+{
+    let roots: Buf<prog::Item> = Buf::new();
+    for (i, c) in cx.prog.consts.enumerate() {
+        let of = cx.names.text(c.core);
+        if names.iter().any(|n| n.as_bytes() == of) { roots.push(prog::Item::Const(i)) }
+    };
+    let told = cx.faults.len();
+    let whole = true;
+    let items = with Seen(&mut whole) {
+        let r = reach_from(cx, &roots);
+        emit_items(cx, &r, places, false)
+    };
+    cx.faults.truncate(told);
+    if whole { Some(items) } else { None }
+}
+
+// The file of the module that `u` names.
+fn module_of(cx: &mut Cx, u: Use) -> Option<FileId> with Alloc, Panic {
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, u.path.segs));
+    let path = joined(&mut cx.names, &segs);
+    if let Some(f) = cx.scopes.module_at(path) { return Some(f) };
+    // Of `use a::b;`, `b` may be an item.
+    segs.pop();
+    if segs.is_empty() { return None };
+    let path = joined(&mut cx.names, &segs);
+    cx.scopes.module_at(path)
+}
+
+// The `use` line that loads file `f`: the first, in the order the files are read; the file's start
+// where none does.
+pub fn loaded_at(cx: &mut Cx, f: FileId) -> Place with Alloc, Panic {
+    for i in 0..cx.hir.uses.len() {
+        let u = cx.hir.uses[i];
+        if module_of(cx, u) == Some(f) { return u.place }
+    };
+    Place { file: 0, lo: 0, hi: 0 }
+}
+
+// The files that use file `f`, themselves or through others, and `f`.
+pub fn users(cx: &mut Cx, f: FileId) -> BitSet<u32> with Alloc, Panic {
+    let edges: Buf<(u32, u32)> = Buf::new();
+    for i in 0..cx.hir.uses.len() {
+        let u = cx.hir.uses[i];
+        if let Some(to) = module_of(cx, u) { edges.push((to.0, u.place.file)) }
+    };
+    let out: BitSet<u32> = BitSet::new();
+    let left: Buf<u32> = Buf::new();
+    left.push(f.0);
+    while let Some(to) = left.pop() {
+        if !out.insert(to) { continue };
+        for e in &edges { if e.0 == to { left.push(e.1) } }
+    };
+    out
+}

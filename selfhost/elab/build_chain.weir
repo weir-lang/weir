@@ -10,6 +10,7 @@ use elab::build_ty::{At};
 use elab::cx::{Cx};
 use elab::hir::{BinOp, Block, Expr, ExprId, Stmt, UnOp};
 use elab::name::{Fresh};
+use place::{Place};
 use refuse::{Refuse};
 use surface::token::{Sym};
 use surface::tree::{Id, Kind};
@@ -97,7 +98,7 @@ fn comparisons(cx: &mut Cx, a: &At, i: Id, nodes: &[Id], tests: &[Test]) -> Expr
     Panic,
     Refuse,
 {
-    let at = a.tree.lo(i);
+    let at = a.place(i);
     let of: Buf<Operand> = Buf::new();
     for &n in nodes {
         let e = expr(cx, a, n);
@@ -115,7 +116,7 @@ fn comparisons(cx: &mut Cx, a: &At, i: Id, nodes: &[Id], tests: &[Test]) -> Expr
         let local = None;
         if o.bound {
             let name = cx.names.fresh(Fresh::Compared, cx.hir.chained);
-            of[k].e = cx.hir.expr(Expr::Name(name), at);
+            of[k].e = cx.hir.expr(Expr::Name(name), cx.hir.place(o.e));
             local = Some(Stmt::Let(name, None, o.e))
         };
         locals.push(local);
@@ -124,7 +125,9 @@ fn comparisons(cx: &mut Cx, a: &At, i: Id, nodes: &[Id], tests: &[Test]) -> Expr
     let rest: Option<ExprId> = None;
     for n in (0..tests.len()).iter().rev() {
         let t = tests[n];
-        let e = cx.hir.expr(Expr::Binary(t.op, of[t.left].e, of[t.right].e), at);
+        let (l, r) = (of[t.left].e, of[t.right].e);
+        let both = Place { hi: cx.hir.place(r).hi, ..cx.hir.place(l) };
+        let e = cx.hir.expr(Expr::Binary(t.op, l, r), both);
         if let Some(r) = rest { e = cx.hir.expr(Expr::Binary(BinOp::And, e, r), at) };
         let lets: Buf<Stmt> = Buf::new();
         for k in (if n == 0 { 0 } else { tests[n - 1].turns })..t.turns {
@@ -190,7 +193,7 @@ pub fn hoisted(cx: &mut Cx, e: ExprId) -> (Span<Stmt>, ExprId) with Alloc, Panic
         Expr::Binary(op, l, r) if op == BinOp::And || op == BinOp::Or => {
             let (lets, l) = hoisted(cx, l);
             if lets.len == 0 { return (lets, e) };
-            (lets, cx.hir.expr(Expr::Binary(op, l, r), cx.hir.at(e)))
+            (lets, cx.hir.expr(Expr::Binary(op, l, r), cx.hir.place(e)))
         },
         Expr::Block(b) if b.stmts.len != 0 => {
             for s in rows(&cx.hir.stmts, b.stmts) {

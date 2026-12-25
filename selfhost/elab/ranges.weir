@@ -1,0 +1,185 @@
+// The patterns of integers and `char`s: a literal, and a range of them.
+use std::buf::{Buf};
+use std::string::{String};
+use elab::const_pattern::{constant};
+use elab::cx::{Cx};
+use elab::fault::{Rule};
+use elab::hir;
+use elab::hir::{PatId};
+use elab::naming::{written};
+use elab::pattern::{ANY, Match, Pat, ResolvedId};
+use elab::prog::{Item};
+use elab::resolve::{At, konst, matched, told};
+use elab::scope::{Resolved};
+use elab::types::{Ty};
+use elab::uses;
+use elab::wide::{Domain, Wide};
+use lex::{encode_char};
+use refuse::{Refuse};
+use token::{IntTy};
+
+// The type a literal is of: its suffix's, else the one matched.
+fn domain(cx: &Cx, suffix: Option<IntTy>, a: At) -> Option<Domain> with Panic {
+    if suffix.is_some() { return Some(Domain::of(suffix)) };
+    match matched(cx, a)? {
+        Ty::Int => Some(Domain::of(None)),
+        Ty::Fixed(i) => Some(Domain::of(Some(i))),
+        _ => None,
+    }
+}
+
+// The integers from `lo` to `hi`, which `p` writes.
+pub fn ints(
+    cx: &mut Cx,
+    m: &mut Match,
+    p: PatId,
+    lo: Wide,
+    hi: Wide,
+    suffix: Option<IntTy>,
+    a: At,
+) -> ResolvedId with Alloc, Panic {
+    let of = domain(cx, suffix, a);
+    if let Some(d) = of {
+        let out = if !d.holds(lo) { Some(lo) } else if !d.holds(hi) { Some(hi) } else { None };
+        if let Some(v) = out {
+            let (least, most) = d.bounds();
+            let text = f"integer literal `{v}` is out of range for `{d.name()}` ({least}..={most})";
+            return told(cx, m, Rule::Type, cx.hir.pat_place(p), text)
+        }
+    };
+    m.add_pat(Pat::Ints { lo, hi, suffix, of }, p)
+}
+
+pub fn scalar(c: char) -> Wide {
+    Wide::of(false, u64::from(u32::from(c)))
+}
+
+pub fn chars(lo: Wide, hi: Wide) -> Pat {
+    Pat::Ints { lo, hi, suffix: None, of: Some(Domain::Char) }
+}
+
+// An end of a range.
+enum End: forget copy {
+    Int(Wide, Option<IntTy>),
+    Char(char),
+}
+
+const MIXED: Str = "a range pattern's ends are both integers or both `char`s";
+
+// The end that `p` writes; none where its fault is told.
+fn end(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> Option<End> with Alloc, Panic, Refuse {
+    let at = cx.hir.pat_place(p);
+    match cx.hir.pat_of(p) {
+        hir::Pat::Int(neg, n, s) => Some(End::Int(Wide::of(neg, n), s)),
+        hir::Pat::Byte(b) => Some(End::Int(Wide::of(false, u64::from(b)), None)),
+        hir::Pat::Char(c) => Some(End::Char(c)),
+        hir::Pat::Variant(q, None) => {
+            let Some(c) = konst(cx, q) else {
+                let w = written(cx, q);
+                let text = f"`{w}` names no `const`: a range pattern's ends are literals and `const`s";
+                told(cx, m, Rule::Name, at, text);
+                return None
+            };
+            uses::path(cx, q, Resolved::Item(Item::Const(c)));
+            let r = constant(cx, m, p, c, a);
+            match m.pat(r) {
+                Pat::Ints { lo, of: Some(Domain::Char), .. } => {
+                    let c = u32::try_from(lo.parts().1).expect("a `char`");
+                    Some(End::Char(char::from_u32(c).expect("no surrogate")))
+                },
+                Pat::Ints { lo, suffix, .. } => Some(End::Int(lo, suffix)),
+                Pat::Any => {
+                    m.wrong = true;
+                    None
+                },
+                _ => {
+                    told(cx, m, Rule::Type, at, MIXED);
+                    None
+                },
+            }
+        },
+        _ => {
+            told(cx, m, Rule::Type, at, MIXED);
+            None
+        },
+    }
+}
+
+fn end_text(e: Option<End>, out: &mut String) with Alloc {
+    match e {
+        Some(End::Int(v, _)) => out.push_fmt(&v),
+        Some(End::Char(c)) => {
+            let text: Buf<u8> = Buf::new();
+            encode_char(&mut text, c);
+            out.push_fmt(f"'{&text[..]}'")
+        },
+        None => (),
+    }
+}
+
+// `lo..=hi` or `lo..hi`; an end left out is the type's own.
+pub fn range(
+    cx: &mut Cx,
+    m: &mut Match,
+    p: PatId,
+    lo: Option<PatId>,
+    hi: Option<PatId>,
+    inclusive: Bool,
+    a: At,
+) -> ResolvedId with Alloc, Panic, Refuse {
+    let ends: [Option<End>; 2] = [None, None];
+    let whole = true;
+    for &q in &[lo, hi], i in 0.. {
+        let Some(q) = q else { continue };
+        ends[i] = end(cx, m, q, a);
+        if ends[i].is_none() { whole = false }
+    };
+    if !whole { return ANY };
+    let at = cx.hir.pat_place(p);
+    let (first, last, suffix) = match (ends[0], ends[1]) {
+        (None | Some(End::Char(_)), None | Some(End::Char(_))) => {
+            let (least, most) = Domain::Char.bounds();
+            let first = if let Some(End::Char(c)) = ends[0] { scalar(c) } else { least };
+            let last = if let Some(End::Char(c)) = ends[1] {
+                if inclusive { scalar(c) } else { scalar(c).prior() }
+            } else {
+                most
+            };
+            (first, last, None)
+        },
+        (None | Some(End::Int(_, _)), None | Some(End::Int(_, _))) => {
+            let suffix: Option<IntTy> = None;
+            for &e in &ends { if let Some(End::Int(_, s)) = e { suffix = suffix.or(s) } };
+            let of = domain(cx, suffix, a);
+            let (least, most) = if let Some(d) = of {
+                let (l, h) = d.bounds();
+                (Some(l), Some(h))
+            } else {
+                (None, None)
+            };
+            let first = if let Some(End::Int(v, _)) = ends[0] { Some(v) } else { least };
+            let last = if let Some(End::Int(v, _)) = ends[1] {
+                Some(if inclusive { v } else { v.prior() })
+            } else {
+                most
+            };
+            let (Some(first), Some(last)) = (first, last) else {
+                let text = "an open range pattern ends at its type's bound, and the matched integer type is not known here: annotate it";
+                return told(cx, m, Rule::Type, at, text)
+            };
+            (first, last, suffix)
+        },
+        _ => return told(cx, m, Rule::Type, at, MIXED),
+    };
+    if last < first {
+        let text = String::new();
+        end_text(ends[0], &mut text);
+        text.push_str(if inclusive { "..=" } else { ".." });
+        end_text(ends[1], &mut text);
+        return told(cx, m, Rule::Match, at, f"range `{text}` matches no value")
+    };
+    if ends is [Some(End::Char(_)), _] | [_, Some(End::Char(_))] {
+        return m.add_pat(chars(first, last), p)
+    };
+    ints(cx, m, p, first, last, suffix, a)
+}

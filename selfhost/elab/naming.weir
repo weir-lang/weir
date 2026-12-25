@@ -1,0 +1,1243 @@
+// What is told of a name that means nothing where it is written, means several things, or is not the
+// reader's to use (docs/surface.md §12 `S-Name`): why, and the `use` that would bring it.
+//
+// A name that nothing in the file's scope has may be an item of std that the program does not load.
+// Which one is read off std's text only once such a name is met, when the rest is lowered: it is told
+// at once, so its item is at fault, and kept here (`Missing`) until `settle` ends what it says.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_digit, is_ascii_uppercase, is_ascii_whitespace};
+use std::cmp::{DeriveEq, Eq, Order};
+use std::string::{Display, String};
+use ast::{Destr};
+use diag::{Diagnostic, Severity};
+use elab::builtin::{is_type};
+use elab::core::{FnId};
+use elab::cx::{Cx};
+use elab::fault::{Rule};
+use elab::hir;
+use elab::hir::{Expr, ExprId, FileId, Imported, Path, TypeId};
+use elab::load::{MODULES, Source};
+use elab::make::{is_positional};
+use elab::name::{Name, NONE, SELF, SELF_TY, STD};
+use elab::place::{member as of_instance};
+use elab::prog::{HandlerText, Head, Item, Shape, Sort, TParam};
+use elab::scope::{Resolved};
+use elab::show;
+use elab::show::{listed};
+use elab::types::{ConstId, DataId, EffectId, Ty, TyId};
+use place::{Place};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+use word::{first_word};
+
+// What a name that nothing has was wanted as.
+pub enum Sought: forget copy {
+    // One that only std or another module may have is told here, any other as Core W does.
+    Type,
+    // Told at each use, one std has once a file.
+    Value,
+    // What a path starts at, and one whose fault says already what it is: once a file.
+    Owner,
+    // Told at each use, with the trait of std so named.
+    Trait,
+    // A field its struct has not, which Core W tells of a program that has no other fault.
+    Field,
+    // An item named as the prelude's are: what every other name means may follow from it.
+    Clash,
+}
+
+impl Eq for Sought = DeriveEq;
+
+pub struct Missing: forget copy {
+    // The row of its fault.
+    fault: usize,
+    name: Name,
+    what: Sought,
+    // No `use` is offered: something in scope has the name, or its fault says one.
+    closed: Bool,
+    // Ends what is told of it, unless Core W tells it: what a `const` may name.
+    tail: Str,
+}
+
+impl Missing {
+    // Whether it is a field, told since the fault numbered `from`.
+    pub fn is_field(&self, from: usize) -> Bool {
+        self.what is Sought::Field && from <= self.fault
+    }
+
+    // Whether fault `i` is of it, a type that nothing in scope says more of: Core W's to tell of,
+    // where std has none of the name (`settle`).
+    pub fn is_type(&self, i: usize) -> Bool {
+        self.fault == i && self.what is Sought::Type && !self.closed
+    }
+}
+
+// Keeps `Cx::missing` at the rows of its faults, from which the rows `gone` are being taken.
+pub fn renumber(cx: &mut Cx, gone: &[usize]) with Panic {
+    for m in &mut cx.missing { m.fault -= gone.iter().filter(|&&g| g < m.fault).count() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Places and texts.
+
+// Segment `i` of `p`; empty for one that the text does not write there.
+pub fn segment(cx: &Cx, p: Path, i: usize) -> Place with Panic {
+    segment_in(cx, cx.here.file, p, i)
+}
+
+// `segment`, of a path of file `f`.
+pub fn segment_in(cx: &Cx, f: FileId, p: Path, i: usize) -> Place with Panic {
+    let at = Place { file: f.0, lo: p.at, hi: p.at };
+    let text = &cx.hir.sources.at(at.file).text;
+    for &s in &rows(&cx.hir.names, p.segs)[..i + 1] {
+        let word = cx.names.text(s);
+        if text.len() < usize::from(at.hi) { return at };
+        let rest = &text[usize::from(at.hi)..];
+        let gap = rest.iter().position(|c| *c != b':' && !is_ascii_whitespace(*c)) ?? 0;
+        at.lo = at.hi;
+        if !rest[gap..].starts_with(word) { continue };
+        at.lo = at.hi + u32::try_from(gap).expect("a file fits 32 bits");
+        at.hi = at.lo + width(word)
+    };
+    at
+}
+
+// The last segment of `p`.
+pub fn last(cx: &Cx, p: Path) -> Place with Panic {
+    segment(cx, p, p.segs.count() - 1)
+}
+
+// All of `p`.
+pub fn whole(cx: &Cx, p: Path) -> Place with Panic {
+    Place { lo: p.at, ..last(cx, p) }
+}
+
+// `p` up to the last of `args`, the arguments written after it.
+pub fn applied(cx: &Cx, p: Path, args: Span<TypeId>) -> Place with Panic {
+    let at = whole(cx, p);
+    let Some(&last) = rows(&cx.hir.type_lists, args).last() else { return at };
+    Place { hi: cx.hir.ty_place(last).hi, ..at }
+}
+
+// `at` from the last `word` before it on: the `fn` of a method's name, the `..` of what it forwards
+// to.
+pub fn from_last(cx: &Cx, word: &[u8], at: Place) -> Place with Panic {
+    let text = &cx.hir.sources.at(at.file).text;
+    let i = text[..usize::from(at.lo)].rfind(word) ?? return at;
+    Place { lo: u32::try_from(i).expect("a file fits 32 bits"), ..at }
+}
+
+// `a::b`, the segments `segs`.
+fn spelled(cx: &Cx, segs: &[Name]) -> String with Alloc, Panic {
+    let out = String::new();
+    for &s in segs, k in 0.. {
+        if k != 0 { out.push_str("::") };
+        out.push_utf8_lossy(cx.names.text(s))
+    };
+    out
+}
+
+pub fn written(cx: &Cx, p: Path) -> String with Alloc, Panic {
+    spelled(cx, rows(&cx.hir.names, p.segs))
+}
+
+// Field `n` as it is written: that of a tuple struct is its position.
+pub fn field_text(cx: &Cx, n: Name) -> String with Alloc, Panic {
+    let text = cx.names.text(n);
+    if let Some(digits) = text.strip_prefix(b"_") {
+        if !digits.is_empty() && digits.iter().all(|&c| is_ascii_digit(c)) {
+            return String::from_utf8_lossy(digits)
+        }
+    };
+    String::from_utf8_lossy(text)
+}
+
+// Where the field or method `n` of `x.n` is written; one that lowering writes is where `x` is.
+pub fn stepped(cx: &Cx, x: ExprId, n: Name) -> Place with Alloc, Panic {
+    let at = cx.hir.place(x);
+    let (text, name) = (&cx.hir.sources.at(at.file).text, field_text(cx, n));
+    let i = usize::from(at.hi);
+    // The receiver may be in parentheses.
+    while i < text.len() && text[i] is b')' | b'.' | b' ' | b'\n' | b'\t' { i += 1 };
+    if !text[i..].starts_with(name.as_bytes()) { return at };
+    let lo = u32::try_from(i).expect("a file fits 32 bits");
+    Place { lo, hi: lo + width(name.as_bytes()), ..at }
+}
+
+// Module `f` as a message names it: its path, or the name of a file that has none.
+pub fn module(cx: &Cx, f: FileId) -> String with Alloc, Panic {
+    if cx.scopes.module(f).path != NONE { return show::module(cx, f) };
+    let name = cx.hir.sources.at(f.0).name.as_bytes();
+    let from = name.iter().rposition(|c| *c == b'/').map(|i| i + 1) ?? 0;
+    let stem = &name[from..];
+    String::from_utf8_lossy(stem.strip_suffix(b".weir") ?? stem)
+}
+
+// The path a `use` in the file being read names module `to` by; `None` where none would.
+fn module_from(cx: &Cx, to: FileId) -> Option<String> with Alloc, Panic {
+    let (a, b) = (cx.scopes.module(cx.here.file), cx.scopes.module(to));
+    let path = show::module(cx, to);
+    if b.std { return Some(path) };
+    if b.package == NONE { return if a.package == NONE { Some(path) } else { None } };
+    let rest = path.as_bytes().strip_prefix(cx.names.text(b.package))?;
+    if a.package == b.package {
+        return Some(String::from_utf8_lossy(rest.strip_prefix(b"::") ?? rest))
+    };
+    let out = show::name(cx, cx.scopes.alias_of(cx.here.file, b.package)?);
+    out.push_utf8_lossy(rest);
+    Some(out)
+}
+
+// `item` of module `f`, as a `use` in the file being read would write it, and `f` so.
+fn item_from(cx: &Cx, f: FileId, item: Name) -> (String, Option<String>) with Alloc, Panic {
+    let of = if f.0 == 0 { None } else { module_from(cx, f) };
+    let Some(m) = of else {
+        let out = if f.0 == 0 { String::new() } else { show::module(cx, f) };
+        if !out.is_empty() { out.push_str("::") };
+        out.push_utf8_lossy(cx.names.text(item));
+        return (out, None)
+    };
+    (String::from_fmt(f"{m}::{show::name(cx, item)}"), Some(m))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whose a name is to use.
+
+// Whether other modules may name item `i`.
+pub fn is_public(cx: &Cx, i: Item) -> Bool with Panic {
+    match i {
+        // An effect-generic handler's name is that of a function of its own.
+        Item::Fn(f) => match cx.prog.templates.iter().find(|t| t.each == f) {
+            Some(t) => cx.hir.handlers[usize::from(t.text)].public,
+            None => cx.prog.fn_of(f).public,
+        },
+        Item::Data(d) | Item::Variant(d, _) => cx.prog.data(d).public,
+        Item::Const(c) => cx.prog.const_of(c).public,
+        Item::Effect(e) => declared_public(cx, cx.prog.effect(e).order),
+        Item::Limit(l) => declared_public(cx, cx.prog.limits.at(l).order),
+        Item::Row(r) => declared_public(cx, cx.prog.named_rows.at(r).order),
+        // A named `impl` is visible wherever its trait is.
+        Item::Handler(h) => match cx.prog.handler(h).from {
+            HandlerText::Handler(h) => cx.hir.handlers[usize::from(h)].public,
+            HandlerText::Impl(_) | HandlerText::None => true,
+        },
+        Item::Canon(_) | Item::Builtin(_) => true,
+    }
+}
+
+fn declared_public(cx: &Cx, o: elab::prog::Order) -> Bool with Panic {
+    if o.file == elab::prog::PRELUDE.file { return true };
+    match declaration(cx, o) {
+        hir::Item::Effect(e) => cx.hir.effects[usize::from(e)].public,
+        hir::Item::Trait(t) => cx.hir.traits[usize::from(t)].public,
+        hir::Item::Limit(l) => cx.hir.limits[usize::from(l)].public,
+        hir::Item::Row(r) => cx.hir.named_rows[usize::from(r)].public,
+        _ => true,
+    }
+}
+
+// Whether a `const` of this name is what an expression of the program became, or a block's `const _`.
+pub fn is_lifted(name: &[u8]) -> Bool {
+    for made in [&b"fact__"[..], b"len__", b"default__", b"check__"] {
+        if name.starts_with(made) { return true }
+    };
+    false
+}
+
+// Where the name that `item` of file `f` declares is; empty for one that the text does not name.
+pub fn declared_at(cx: &Cx, f: FileId, item: hir::Item) -> Place with Panic {
+    let (n, at) = match item {
+        hir::Item::Fn(r) => (cx.hir.fn_row(r).name, cx.hir.fn_row(r).at),
+        hir::Item::Struct(s) => {
+            let s = cx.hir.structs[usize::from(s)];
+            (s.name, s.at)
+        },
+        hir::Item::Enum(e) => {
+            let e = cx.hir.enums[usize::from(e)];
+            (e.name, e.at)
+        },
+        hir::Item::Effect(e) => {
+            let e = cx.hir.effects[usize::from(e)];
+            (e.name, e.at)
+        },
+        hir::Item::Trait(t) => {
+            let t = cx.hir.traits[usize::from(t)];
+            (t.name, t.at)
+        },
+        hir::Item::Handler(h) => {
+            let h = cx.hir.handlers[usize::from(h)];
+            (h.name, h.at)
+        },
+        hir::Item::Const(c) => {
+            let c = cx.hir.consts[usize::from(c)];
+            let n = unlifted(cx, c.name);
+            return Place { file: f.0, lo: c.at, hi: c.at + if is_lifted(n) { 0 } else { width(n) } }
+        },
+        hir::Item::Limit(l) => {
+            let l = cx.hir.limits[usize::from(l)];
+            (l.name, l.at)
+        },
+        hir::Item::Row(r) => {
+            let r = cx.hir.named_rows[usize::from(r)];
+            (r.name, r.at)
+        },
+        hir::Item::Extern(x) => {
+            let x = cx.hir.externs[usize::from(x)].sig;
+            (x.name, x.at)
+        },
+        hir::Item::Impl(m) => {
+            let m = cx.hir.impls[usize::from(m)];
+            let at = Place { file: f.0, lo: m.at, hi: m.at };
+            return if let Some(n) = m.name { cx.spelled(n, at) } else { at }
+        },
+        hir::Item::Builtin(_) | hir::Item::Lost | hir::Item::LeftOut => (NONE, 0),
+    };
+    Place { file: f.0, lo: at, hi: at + width(cx.names.text(n)) }
+}
+
+fn width(text: &[u8]) -> u32 with Panic {
+    u32::try_from(text.len()).expect("a file fits 32 bits")
+}
+
+// The name of an item as written: a block's `const` `N__3b` is `N`.
+pub fn item_name(cx: &Cx, n: Name) -> String with Alloc, Panic {
+    String::from_utf8_lossy(unlifted(cx, n))
+}
+
+fn unlifted(cx: &Cx, n: Name) -> &[u8] with Panic {
+    let text = cx.names.text(n);
+    if is_of_block(text) { &text[..text.rfind(b"__") ?? text.len()] } else { text }
+}
+
+// Tells that a value may not have name `n`, which `at` gives it.
+pub fn binder(cx: &mut Cx, n: Name, at: Place) with Alloc, Panic {
+    if cx.scopes.module(cx.here.file).std { return };
+    let text = cx.names.text(n);
+    if text is b"event" | b"abort" {
+        let n = show::name(cx, n);
+        return cx.fault(
+            Rule::Name,
+            at,
+            f"`{n}` is a built-in expression form; it cannot name a local",
+        )
+    };
+    // A `const` of the root file outside every package keeps its name in Core W, which tells of it.
+    let Some(Item::Const(c)) = cx.scopes.item(&cx.names, cx.here.file, n) else { return };
+    if cx.prog.const_of(c).core == n { return };
+    let n = show::name(cx, n);
+    cx.fault(
+        Rule::Name,
+        at,
+        f"value `{n}` is named like the const `{n}`: a value is not named like a `const`",
+    )
+}
+
+// Tells that the value bound at `at` has name `n` of a `const` of a block around it, if it has: Core W
+// has that `const` by another name, and tells only of its own.
+pub fn hides_const(cx: &mut Cx, n: Name, at: Place) with Alloc, Panic {
+    if cx.hir.block_const(n) == n { return };
+    let n = show::name(cx, n);
+    cx.hir.refused.push(
+        Diagnostic::error(
+            "W-Name",
+            at,
+            f"value or region `{n}` is named like the const `{n}`: rename it, a bare `{n}` is the const",
+        ),
+    )
+}
+
+// The text of the item at `o`.
+fn declaration(cx: &Cx, o: elab::prog::Order) -> hir::Item with Panic {
+    rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items)[usize::from(o.item)]
+}
+
+// Tells that `n`, an item of file `f` written at `at`, is private, if it is.
+pub fn visible(cx: &mut Cx, i: Item, f: FileId, n: Name, at: Place) with Alloc, Panic {
+    if f == cx.here.file || is_public(cx, i) { return };
+    cx.fault(Rule::Name, at, f"`{show::name(cx, n)}` is private")
+}
+
+// Judges `p`, which names `r` through a module: that its root is one thing, and that what it names
+// there is not private.
+pub fn reached(cx: &mut Cx, p: Path, r: Resolved) with Alloc, Panic {
+    let n = p.segs.count();
+    if n == 1 || cx.scopes.module(cx.here.file).std { return };
+    rooted(cx, p);
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
+    let (i, of) = match r {
+        Resolved::Builtin(_, _) => return,
+        Resolved::Item(i) => (i, n - 1),
+        Resolved::Member(i, _) => (i, n - 2),
+    };
+    if let Some(m) = cx.scopes.named_module(&mut cx.names, cx.here.file, &segs[..n - 1]) {
+        return visible(cx, i, m, segs[n - 1], last(cx, p))
+    };
+    // `m::E::V`, `m::T::f`: the type.
+    if n < 3 { return };
+    let owner = if let Item::Variant(d, _) = i { Item::Data(d) } else { i };
+    let at = n - 2;
+    let m = cx.scopes.named_module(&mut cx.names, cx.here.file, &segs[..at]);
+    if let Some(m) = m { visible(cx, owner, m, segs[at], segment(cx, p, of.min(at))) }
+}
+
+// A path from std or a dependency, in a file where its first segment names something else too.
+fn rooted(cx: &mut Cx, p: Path) with Alloc, Panic {
+    let root = rows(&cx.hir.names, p.segs)[0];
+    let dep = cx.scopes.root_of(cx.here.file, root).is_some();
+    if root != STD && !dep { return };
+    let Some(other) = cx.scopes.binding(cx.here.file, root) else { return };
+    // `std::f()` of an item `std` is no module's.
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
+    let found = false;
+    for k in 2..segs.len() {
+        let m = cx.scopes.named_module(&mut cx.names, cx.here.file, &segs[..k]);
+        if m.is_some() { found = true }
+    };
+    if !found { return };
+    let name = show::name(cx, root);
+    let reached = if dep {
+        String::from_fmt(f"dependency `{name}`")
+    } else {
+        String::from_str("the standard library")
+    };
+    cx.fault(
+        Rule::Name,
+        whole(cx, p),
+        f"`{name}` is ambiguous: this path starts at {reached}, and this module also {other} `{name}`; rename that one",
+    )
+}
+
+// The fields of struct `d` that the file being read may not name.
+pub fn hidden(cx: &Cx, d: DataId) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    if cx.prog.data(d).file == cx.here.file { return out };
+    for f in rows(&cx.prog.fields, cx.prog.fields_of(d)) {
+        if !f.public { out.push(f.param.name) }
+    };
+    out
+}
+
+// `` `a`, `b` ``, fields `fs`.
+pub fn fields(cx: &Cx, fs: &[Name]) -> String with Alloc, Panic {
+    let out = String::new();
+    for &f in fs, k in 0.. {
+        if k != 0 { out.push_str(", ") };
+        out.push_fmt(f"`{field_text(cx, f)}`")
+    };
+    out
+}
+
+// Tells that field `f` of struct `d`, written at `at`, is private to its module, where it is.
+pub fn field_visible(cx: &mut Cx, d: DataId, f: Name, at: Place) -> Bool with Alloc, Panic {
+    let of = cx.prog.data(d);
+    if of.file == cx.here.file { return true };
+    let Some(row) = cx.prog.field_named(d, f) else { return true };
+    if row.public { return true };
+    let text = String::from_fmt(
+        f"field `{field_text(cx, f)}` of `{show::name(cx, of.name)}` is private to module `{module(cx, of.file)}`",
+    );
+    if let Some(m) = cx.prog.method(elab::prog::Head::Data(d), f) {
+        let m = cx.prog.fn_of(m);
+        if m.public && m.recv {
+            text.push_fmt(f"; its accessor is the method `{show::name(cx, f)}()`")
+        }
+    };
+    cx.fault(Rule::Name, at, &text);
+    false
+}
+
+// Tells of a literal of struct `d`, written at `at`, whose fields `given` are where they stand, that
+// its module alone builds it, where a field is private to it.
+pub fn built_here(cx: &mut Cx, d: DataId, at: Place, given: Span<hir::Init>) with Alloc, Panic {
+    let private = hidden(cx, d);
+    if private.is_empty() { return };
+    let named = false;
+    for i in 0..given.count() {
+        let f = rows(&cx.hir.inits, given)[i];
+        if !field_visible(cx, d, f.name, cx.named_at(f.name, f.at)) { named = true }
+    };
+    if named { return };
+    let of = cx.prog.data(d);
+    let name = show::name(cx, of.name);
+    let (s, are) = if private.len() == 1 { ("", "is") } else { ("s", "are") };
+    let text = String::from_fmt(
+        f"`{name}` is built only in module `{module(cx, of.file)}`: its field{s} {fields(cx, &private)} {are} private",
+    );
+    if let Some(c) = constructor(cx, d) { text.push_fmt(f"; call `{name}::{c}`") };
+    cx.fault(Rule::Name, at, &text)
+}
+
+// The first `pub` function of `d`'s `impl`s, as written, that takes no receiver and answers a `d`.
+fn constructor(cx: &Cx, d: DataId) -> Option<String> with Alloc, Panic {
+    for &f in &members(cx, d) {
+        if !f.public || f.recv.is_some() { continue };
+        if answers(cx, f.ret?, d) { return Some(show::name(cx, f.name)) }
+    };
+    None
+}
+
+// Whether written type `t` is `d`, or an `Option` or a `Result` of one.
+fn answers(cx: &Cx, t: hir::TypeId, d: DataId) -> Bool with Panic {
+    match cx.hir.ty_of(t) {
+        hir::Type::SelfTy => true,
+        hir::Type::Path(p, args, _) => {
+            let (n, _) = cx.hir.last(p);
+            if n == cx.prog.data(d).name { return true };
+            if n != elab::name::OPTION && n != elab::name::RESULT || args.len == 0 { return false };
+            answers(cx, rows(&cx.hir.type_lists, args)[0], d)
+        },
+        _ => false,
+    }
+}
+
+// The methods written in `d`'s inherent `impl`s, in their order.
+fn members(cx: &Cx, d: DataId) -> Buf<hir::Fn> with Alloc, Panic {
+    let out: Buf<hir::Fn> = Buf::new();
+    let of = cx.prog.data(d);
+    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(of.file.0)].items) {
+        let hir::Item::Impl(m) = i else { continue };
+        let m = cx.hir.impls[usize::from(m)];
+        if m.of.is_some() { continue };
+        let hir::Type::Path(p, _, _) = cx.hir.ty_of(m.ty) else { continue };
+        if cx.hir.last(p).0 == of.name { out.extend_from_slice(rows(&cx.hir.fns, m.methods)) }
+    };
+    out
+}
+
+// How values of `linear` type `d` are ended outside its module.
+pub fn consumers(cx: &Cx, d: DataId) -> String with Alloc, Panic {
+    let names: Buf<String> = Buf::new();
+    for f in &members(cx, d) {
+        if f.public && f.recv is Some(hir::Recv::Value) { names.push(show::name(cx, f.name)) }
+    };
+    match &names[..] {
+        [] => String::from_fmt(
+            f"`{show::name(cx, cx.prog.data(d).name)}` has no `pub` method taking `self`: its module's functions consume it",
+        ),
+        [one] => String::from_fmt(f"consume it with its method `{one}`"),
+        many => String::from_fmt(f"consume it with one of its methods {listed(many, ", ")}"),
+    }
+}
+
+// Tells that method `n`, function `f`, is private to its module, where it is; `at`: the call's name.
+pub fn method_visible(cx: &mut Cx, f: FnId, n: Name, at: Place) with Alloc, Panic {
+    let of = cx.prog.fn_of(f);
+    if of.public || of.order.file == cx.here.file.0 { return };
+    let n = show::name(cx, n);
+    cx.fault(Rule::Name, at, f"`{n}` is private")
+}
+
+// Tells that trait `e`, whose method a call at `at` names, is private to its module, where it is.
+pub fn trait_visible(cx: &mut Cx, e: EffectId, at: Place) with Alloc, Panic {
+    let of = cx.prog.effect(e).order;
+    if of.file == cx.here.file.0 || is_public(cx, Item::Effect(e)) { return };
+    let e = show::item(cx, Item::Effect(e));
+    cx.fault(Rule::Name, at, f"`{e}` is private")
+}
+
+// Tells of each parameter of `ps` that is `reflect` and, in `targs`, a struct whose fields the file
+// being read may not all name.
+pub fn reflected(cx: &mut Cx, ps: Span<TParam>, targs: List<TyId>, at: Place) with Alloc, Panic {
+    let k = 0usize;
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        let Sort::Type = p.sort else { continue };
+        let t = cx.types.tys(targs).get(k).copied();
+        k += 1;
+        if p.reflect.is_none() { continue };
+        let Ty::Named(d, _, _) = cx.types.get(t ?? continue) else { continue };
+        let private = hidden(cx, d);
+        if private.is_empty() { continue };
+        let of = cx.prog.data(d);
+        let (p, name) = (show::name(cx, p.name), show::name(cx, of.name));
+        let are = if private.len() == 1 { "is" } else { "are" };
+        let (list, m) = (fields(cx, &private), module(cx, of.file));
+        cx.fault(
+            Rule::Name,
+            at,
+            f"`{p}: reflect` reads every field of `{name}`, and {list} {are} private to module `{m}`; reflection over it is written in that module (`impl Tr for {name} = H;`)",
+        )
+    }
+}
+
+// What a discarded value may hold that only its module may abandon.
+enum Abandoned: forget copy {
+    Foreign(DataId),
+    // Of a type parameter that may be any linear type.
+    Param(Name),
+}
+
+// Tells that `discard name`, of type `t`, at `at`, abandons what only another module may.
+pub fn abandons(cx: &mut Cx, name: Name, t: TyId, at: Place) with Alloc, Panic {
+    let t = cx.infer.resolve(&mut cx.types, t);
+    let Some(a) = abandoned(cx, t, &mut Buf::new()) else { return };
+    let (x, ty) = (show::name(cx, name), show::shown(cx, t));
+    let (of, whole) = match (a, cx.types.get(t)) {
+        (Abandoned::Foreign(d), Ty::Named(e, _, _)) => (cx.prog.data(d).name, d == e),
+        (Abandoned::Foreign(d), _) => (cx.prog.data(d).name, false),
+        (Abandoned::Param(p), Ty::Param(q)) => (p, p == q),
+        (Abandoned::Param(p), _) => (p, false),
+    };
+    let of = show::name(cx, of);
+    let held = if whole {
+        String::from_fmt(f"`{x}: {ty}`")
+    } else {
+        String::from_fmt(f"the `{of}` that `{x}: {ty}` may hold")
+    };
+    let text = match a {
+        Abandoned::Foreign(d) => String::from_fmt(
+            f"`discard` abandons {held}, which only module `{module(cx, cx.prog.data(d).file)}`, declaring it, may discard (R-Linear clause 3); {consumers(cx, d)}",
+        ),
+        Abandoned::Param(_) => String::from_fmt(
+            f"`discard` abandons {held}, and `{of}` may be any linear type, which only the module declaring it may discard (R-Linear clause 3): hand the value on, or take a consumer `fn({of})` from the caller",
+        ),
+    };
+    cx.fault(Rule::Name, at, &text)
+}
+
+// What a value of type `t` holds by value, itself included, `open` the types being read. A box, a
+// count, a region's owner and a closure hold what R-Linear and R-Forget already refuse.
+fn abandoned(cx: &mut Cx, t: TyId, open: &mut Buf<TyId>) -> Option<Abandoned> with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Param(n) => {
+            for p in rows(&cx.prog.tparams, cx.here.tparams) {
+                if p.name == n && p.destr is Some(Destr::Linear) {
+                    return Some(Abandoned::Param(n))
+                }
+            };
+            None
+        },
+        Ty::Array(_, u) | Ty::Mutex(u) => abandoned(cx, u, open),
+        Ty::Named(d, home, args) => {
+            if open.contains(&t) { return None };
+            let of = cx.prog.data(d);
+            if of.destr is Destr::Linear && of.file != cx.here.file {
+                return Some(Abandoned::Foreign(d))
+            };
+            let held: Buf<TyId> = Buf::new();
+            match of.shape {
+                Shape::Struct(fs) => for f in rows(&cx.prog.fields, fs) { held.push(f.param.ty) },
+                Shape::Enum(vs) => for v in rows(&cx.prog.variants, vs) {
+                    held.extend_from_slice(cx.types.tys(v.fields))
+                },
+            };
+            open.push(t);
+            for &u in &held {
+                let u = of_instance(cx, d, home, args, u);
+                if let Some(a) = abandoned(cx, u, open) { return Some(a) }
+            };
+            open.pop();
+            None
+        },
+        _ => None,
+    }
+}
+
+// Tells that the pattern at `at` takes a value of struct `d` apart, where that is `linear` and has a
+// field private from here, whose obligation its `..` would drop.
+pub fn taken_apart(cx: &mut Cx, d: DataId, at: Place) with Alloc, Panic {
+    let of = cx.prog.data(d);
+    if !(of.destr is Destr::Linear) { return };
+    let private = hidden(cx, d);
+    if private.is_empty() { return };
+    let (n, m, end) = (show::name(cx, of.name), module(cx, of.file), consumers(cx, d));
+    let (s, list) = (if private.len() == 1 { "" } else { "s" }, fields(cx, &private));
+    cx.fault(
+        Rule::Name,
+        at,
+        f"pattern `{n} {{ … }}` takes apart a linear `{n}` outside module `{m}`, and drops its private field{s} {list}, whose obligation is that module's (R-Linear clause 3); {end}",
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names nothing has.
+
+// Tells, as `text`, that `n`, written at `at`, means nothing as `what`.
+pub fn lacks<T: Display>(cx: &mut Cx, n: Name, at: Place, what: Sought, text: &T) with
+    Alloc,
+    Panic,
+{
+    let text = String::from_fmt(text);
+    let (what, closed) = (what, what is Sought::Field | Sought::Clash);
+    if !closed {
+        closed = cx.scopes.binding(cx.here.file, n).is_some()
+            || cx.scopes.has_variant(cx.here.file, n);
+        if !closed {
+            let hint = alias(cx, n);
+            if hint.is_none() { hint = loaded(cx, n) };
+            if let Some(hint) = hint {
+                text.push_fmt(&hint);
+                closed = true;
+                if what != Sought::Trait { what = Sought::Owner }
+            }
+        }
+    };
+    cx.missing.push(Missing { fault: cx.faults.len(), name: n, what, closed, tail: "" });
+    cx.fault(Rule::Name, at, &text)
+}
+
+// That the file imports item `n` by another name.
+fn alias(cx: &Cx, n: Name) -> Option<String> with Alloc, Panic {
+    for u in rows(&cx.hir.uses, cx.hir.files[usize::from(cx.here.file.0)].uses) {
+        let Imported::Items(xs) = u.what else { continue };
+        for x in rows(&cx.hir.imports, xs) {
+            if x.name == n && x.bound != n {
+                let b = show::name(cx, x.bound);
+                return Some(String::from_fmt(f"; this file imports it as `{b}`: write `{b}`"))
+            }
+        }
+    };
+    None
+}
+
+// The `use` of a loaded module's item `n`; std's are looked up in all of std.
+fn loaded(cx: &Cx, n: Name) -> Option<String> with Alloc, Panic {
+    let found: Buf<(String, String)> = Buf::new();
+    for k in 1..cx.scopes.len() {
+        let f = FileId(u32::try_from(k).expect("few files"));
+        if f == cx.here.file || cx.scopes.module(f).std { continue };
+        let Some(i) = cx.scopes.declared_in(f, n) else { continue };
+        if !is_public(cx, i) { continue };
+        let (path, Some(m)) = item_from(cx, f, n) else { continue };
+        found.push((path, m))
+    };
+    found.sort_by(|a, b| a.0.cmp(&b.0) is Order::Less);
+    match &found[..] {
+        [] => None,
+        [(path, m)] => Some(
+            String::from_fmt(f"; it is `{path}`: add `use {m}::{{{show::name(cx, n)}}};`"),
+        ),
+        many => {
+            let paths: Buf<String> = Buf::new();
+            for p in many { paths.push(p.0.clone()) };
+            Some(String::from_fmt(f"; import the one meant of {listed(&paths, ", ")}"))
+        },
+    }
+}
+
+// How to write variant `v` of an enum that is loaded and not in scope, `of` its enum's name where
+// that is written; empty where there is none.
+pub fn variant_hint(cx: &Cx, of: Option<Name>, v: Name) -> String with Alloc, Panic {
+    let best: Option<(String, Option<String>, Name)> = None;
+    for (d, row) in cx.prog.datas.enumerate() {
+        if of.is_some() && of != Some(row.name) { continue };
+        if cx.prog.variant_named(d, v).is_none() { continue };
+        let (path, m) = item_from(cx, row.file, row.name);
+        let sooner = if let Some(b) = &best { path.cmp(&b.0) is Order::Less } else { true };
+        if sooner { best = Some((path, m, row.name)) }
+    };
+    let Some((path, m, e)) = best else { return String::new() };
+    let (e, v) = (show::name(cx, e), show::name(cx, v));
+    let out = String::from_fmt(f"; it is a variant of `{path}`: write `{e}::{v}`");
+    if let Some(m) = m { out.push_fmt(f" with `use {m}::{{{e}}};`") };
+    out
+}
+
+// `variant_hint` of a path `V` or `E::V`.
+pub fn path_hint(cx: &Cx, p: Path) -> String with Alloc, Panic {
+    match rows(&cx.hir.names, p.segs) {
+        [v] => variant_hint(cx, None, *v),
+        [e, v] => variant_hint(cx, Some(*e), *v),
+        _ => String::new(),
+    }
+}
+
+// Tells of the bare `n`, written at `at`, that several enums in scope have a variant of the name;
+// `false` where they have not.
+pub fn ambiguous(cx: &mut Cx, n: Name, at: Place) -> Bool with Alloc, Panic {
+    let ds = cx.scopes.variants_named(&cx.prog, cx.here.file, n);
+    if ds.len() < 2 { return false };
+    several(cx, n, at, &ds, None);
+    true
+}
+
+// Tells that `n` is a variant of each of `ds`, which module `of` declares.
+fn several(cx: &mut Cx, n: Name, at: Place, ds: &Buf<DataId>, of: Option<FileId>) with
+    Alloc,
+    Panic,
+{
+    let all: Buf<String> = Buf::new();
+    for &d in ds {
+        let e = show::name(cx, cx.prog.data(d).name);
+        all.push(if let Some(m) = of { String::from_fmt(f"{module(cx, m)}::{e}") } else { e })
+    };
+    all.sort();
+    let v = show::name(cx, n);
+    let full: Buf<String> = Buf::new();
+    for e in &all { full.push(String::from_fmt(f"{e}::{v}")) };
+    let ofs = String::new();
+    for e in &all, k in 0.. {
+        if k != 0 { ofs.push_str(if k + 1 == all.len() { " and of " } else { ", " }) };
+        ofs.push_fmt(f"`{e}`")
+    };
+    cx.fault(Rule::Name, at, f"`{v}` names a variant of {ofs}: write {listed(&full, " or ")}")
+}
+
+// Variant `n` of module `m` where several of its enums have it, told at `at`.
+pub fn ambiguous_in(cx: &mut Cx, m: FileId, n: Name, at: Place) -> Bool with Alloc, Panic {
+    if !cx.scopes.owns_variant(m, n) { return false };
+    let ds = cx.scopes.variants_named(&cx.prog, m, n);
+    if ds.len() < 2 { return false };
+    several(cx, n, at, &ds, Some(m));
+    true
+}
+
+// Why module path `segs` names no module here.
+fn no_module(cx: &Cx, segs: &[Name]) -> String with Alloc, Panic {
+    let path = spelled(cx, segs);
+    let first = show::name(cx, segs[0]);
+    let root = if segs[0] == STD {
+        Some(String::from_str("the standard library"))
+    } else if cx.scopes.root_of(cx.here.file, segs[0]).is_some() {
+        Some(String::from_fmt(f"dependency `{first}`"))
+    } else {
+        None
+    };
+    if let Some(root) = root {
+        return if segs.len() == 1 {
+            String::from_fmt(
+                f"`{first}` names {root}, whose items are each in one of its modules (`{first}::<module>::<item>`)",
+            )
+        } else {
+            String::from_fmt(f"{root} has no module `{path}`")
+        }
+    };
+    if segs.len() == 1 && MODULES.iter().any(|m| m.as_bytes() == path.as_bytes()) {
+        return String::from_fmt(
+            f"no module `{path}` is in scope here (`use std::{path};` brings it in, or write `std::{path}::…`)",
+        )
+    };
+    String::from_fmt(f"no module `{path}` is in scope here (`use {path};` brings it in)")
+}
+
+// `no_module` of the leading segments of `segs` written as a module's are.
+fn out_of_scope(cx: &Cx, segs: &[Name]) -> String with Alloc, Panic {
+    let n = 0usize;
+    while n + 1 < segs.len() && !is_upper(cx, segs[n]) { n += 1 };
+    no_module(cx, &segs[..n.max(1)])
+}
+
+fn is_upper(cx: &Cx, n: Name) -> Bool with Panic {
+    cx.names.text(n).first().map(|&c| is_ascii_uppercase(c)) ?? false
+}
+
+// Tells that `p` names no `what`, with `hint` after it, and why.
+pub fn unknown(cx: &mut Cx, p: Path, what: Str, hint: &String) with Alloc, Panic {
+    let r = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, cx.here.file, p);
+    if let Some(Resolved::Item(Item::Row(_))) = r {
+        let a = if what.as_bytes().starts_with(b"effect") { "an" } else { "a" };
+        let text = f"`{written(cx, p)}` is a named row, which only a `with` row may write, and here goes {a} {what}";
+        return cx.fault(Rule::Name, whole(cx, p), text)
+    };
+    let text = String::from_fmt(f"unknown {what} `{written(cx, p)}`{hint}");
+    unknown_as(cx, p, text)
+}
+
+// `unknown`, `text` what is said before why.
+pub fn unknown_as(cx: &mut Cx, p: Path, text: String) with Alloc, Panic {
+    // One that lowering writes is no fault of the program's: what it is for is told by itself.
+    if p.at == 0 { return };
+    let at = whole(cx, p);
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
+    let n = segs.len() - 1;
+    if n == 0 { return lacks(cx, segs[0], at, Sought::Trait, &text) };
+    let m = cx.scopes.named_module(&mut cx.names, cx.here.file, &segs[..n]);
+    if let Some(m) = m {
+        if cx.scopes.declared_in(m, segs[n]).is_some() || cx.scopes.owns_variant(m, segs[n]) {
+            text.push_fmt(f": `{written(cx, p)}` is another kind of item")
+        } else {
+            text.push_fmt(f": module `{module(cx, m)}` has no item `{show::name(cx, segs[n])}`")
+        }
+    } else {
+        text.push_fmt(f": {no_module(cx, &segs[..n])}")
+    };
+    cx.fault(Rule::Name, at, &text)
+}
+
+// Tells why path `p`, of two segments or more, names no item, or no member of the type it starts
+// with.
+pub fn path(cx: &mut Cx, p: Path) with Alloc, Panic {
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
+    let n = segs.len();
+    let f = cx.here.file;
+    if segs[0] == SELF_TY && n == 2 { return of_self(cx, p) };
+    if let Some(m) = cx.scopes.named_module(&mut cx.names, f, &segs[..n - 1]) {
+        let at = last(cx, p);
+        if ambiguous_in(cx, m, segs[n - 1], at) { return };
+        return no_item(cx, m, segs[n - 1], at)
+    };
+    if 3 <= n {
+        let of = cx.scopes.named_module(&mut cx.names, f, &segs[..n - 2]);
+        if let Some(m) = of {
+            return match cx.scopes.declared_in(m, segs[n - 2]) {
+                Some(i) => member(cx, p, i),
+                None => no_item(cx, m, segs[n - 2], segment(cx, p, n - 2)),
+            }
+        };
+        let text = out_of_scope(cx, &segs);
+        return cx.fault(Rule::Name, segment(cx, p, 0), &text)
+    };
+    let at = segment(cx, p, 0);
+    if is_type(cx.names.text(segs[0])) { return no_member(cx, p) };
+    match cx.scopes.item(&cx.names, f, segs[0]) {
+        Some(Item::Data(d)) => return member(cx, p, Item::Data(d)),
+        Some(_) => (),
+        None => if ambiguous(cx, segs[0], at) { return },
+    };
+    let text = if is_upper(cx, segs[0]) {
+        String::from_fmt(f"unknown enum, type, or module `{show::name(cx, segs[0])}`")
+    } else {
+        out_of_scope(cx, &segs)
+    };
+    lacks(cx, segs[0], at, Sought::Owner, &text)
+}
+
+// The `const` that path `p` names; none for another name, which is told.
+pub fn const_of(cx: &mut Cx, p: Path) -> Option<ConstId> with Alloc, Panic, Refuse {
+    match cx.resolve(p) {
+        Some(Resolved::Item(Item::Const(c))) => return Some(c),
+        Some(Resolved::Member(Item::Data(d), n)) => {
+            if let Some(c) = cx.prog.assoc_const(Head::Data(d), n) { return Some(c) };
+            if cx.prog.method(Head::Data(d), n).is_none() {
+                path(cx, p);
+                return None
+            }
+        },
+        Some(_) => (),
+        None => if 1 < p.segs.count() {
+            path(cx, p);
+            return None
+        },
+    };
+    let (n, _) = cx.hir.last(p);
+    let at = last(cx, p);
+    if ambiguous(cx, n, at) { return None };
+    let shown = show::name(cx, n);
+    cx.fault(Rule::Name, at, f"`{shown}` is not a `const`");
+    None
+}
+
+fn no_item(cx: &mut Cx, m: FileId, n: Name, at: Place) with Alloc, Panic {
+    let text = String::from_fmt(f"module `{module(cx, m)}` has no item `{show::name(cx, n)}`");
+    cx.fault(Rule::Name, at, &text)
+}
+
+// Tells that `i`, written before the last segment of `p`, has no member of that name.
+fn member(cx: &mut Cx, p: Path, i: Item) with Alloc, Panic {
+    let Item::Data(d) = i else { return no_member(cx, p) };
+    let segs = rows(&cx.hir.names, p.segs);
+    let (of, x) = (show::name(cx, segs[segs.len() - 2]), segs[segs.len() - 1]);
+    let shown = show::name(cx, x);
+    let row = cx.prog.data(d);
+    let text = match row.shape {
+        Shape::Enum(_) => String::from_fmt(f"enum `{of}` has no variant `{shown}`"),
+        Shape::Struct(fs) => {
+            let text = String::from_fmt(f"type `{of}` has no method or const `{shown}`");
+            if shown.as_bytes() == b"new" && is_positional(cx, d) {
+                let holes = String::new();
+                for k in 0..fs.count() { holes.push_str(if k == 0 { "…" } else { ", …" }) };
+                text.push_fmt(f": a tuple struct is built by calling its name, `{of}({holes})`")
+            };
+            text
+        },
+    };
+    cx.fault(Rule::Name, last(cx, p), &text)
+}
+
+fn no_member(cx: &mut Cx, p: Path) with Alloc, Panic {
+    let segs = rows(&cx.hir.names, p.segs);
+    let (of, x) = (show::name(cx, segs[segs.len() - 2]), show::name(cx, segs[segs.len() - 1]));
+    cx.fault(Rule::Name, last(cx, p), f"type `{of}` has no method or const `{x}`")
+}
+
+// `Self::x`, which names nothing.
+fn of_self(cx: &mut Cx, p: Path) with Alloc, Panic {
+    let Some(t) = cx.here.self_ty else {
+        return cx.fault(
+            Rule::Name,
+            segment(cx, p, 0),
+            "`Self` names the type of the enclosing `impl` or trait, and is meaningful only inside one",
+        )
+    };
+    match cx.types.get(t) {
+        Ty::Named(d, _, _) => member(cx, p, Item::Data(d)),
+        _ => no_member(cx, p),
+    }
+}
+
+// The names of a fact's constant operand `e` that `binds` has: a constant is read at module scope,
+// where no parameter of the item is.
+pub fn unreachable(cx: &mut Cx, e: ExprId, binds: &[Name]) with Alloc, Panic {
+    match cx.hir.get(e) {
+        Expr::Name(n) if binds.contains(&n) => {
+            let text = String::from_fmt(f"`{show::name(cx, n)}` is not in scope{FACT_TERM}");
+            cx.fault(Rule::Name, cx.hir.place(e), &text)
+        },
+        Expr::Path(p) => {
+            let first = rows(&cx.hir.names, p.segs)[0];
+            if !binds.contains(&first) { return };
+            let text = String::from_fmt(
+                f"unknown enum, type, or module `{show::name(cx, first)}`{FACT_TERM}",
+            );
+            cx.fault(Rule::Name, segment(cx, p, 0), &text)
+        },
+        Expr::Unary(_, x) | Expr::Field(x, _) | Expr::Borrow(_, x) => unreachable(cx, x, binds),
+        Expr::Binary(_, a, b) => {
+            unreachable(cx, a, binds);
+            unreachable(cx, b, binds)
+        },
+        Expr::Method(m) => {
+            unreachable(cx, m.recv, binds);
+            for i in 0..m.args.count() { unreachable(cx, cx.hir.nth(m.args, i), binds) }
+        },
+        Expr::Call(c) => {
+            unreachable(cx, c.callee, binds);
+            for i in 0..c.args.count() { unreachable(cx, cx.hir.nth(c.args, i), binds) }
+        },
+        _ => (),
+    }
+}
+
+// What the constant part of a fact's term may name.
+pub const FACT_TERM: Str = "; a fact term's constant part is read at module scope: a term is a parameter's path, added once, plus constants, which may name `const`s and the module's types (`i + N`, not `i * N`, `N - i` or `T::N`)";
+
+// Adds, to what was told of the names of `const` `n` that an expression or a block became, what one
+// may name.
+pub fn lifted(cx: &mut Cx, n: Name) with Alloc, Panic {
+    if !cx.failed() { return };
+    let text = cx.names.text(n);
+    let tail = if text.starts_with(b"len__") {
+        "; a length written in place is a constant read at module scope: it may name `const`s and the module's types, not a local or a type parameter"
+    } else if text.starts_with(b"default__") {
+        "; a field's default is a `const`, read at module scope: it may name the `const`s, functions and types of the struct's module, not another field or a type parameter"
+    } else if is_of_block(text) {
+        "; a `const` in a block is computed at compile time, before the code around it runs: it may name `const`s, functions and types, not a local or a type parameter"
+    } else {
+        return
+    };
+    let from = cx.faults.len() - cx.told().len;
+    let types: Buf<usize> = Buf::new();
+    for m in &mut cx.missing {
+        if m.what is Sought::Type && from <= m.fault {
+            m.tail = tail;
+            types.push(m.fault)
+        }
+    };
+    for i in from..cx.faults.len() {
+        if cx.faults[i].code == Rule::Name.name() && !types.contains(&i) {
+            cx.faults[i].text.push_str(tail)
+        }
+    }
+}
+
+// Whether `text` is `N__3b`, of a block.
+pub fn is_of_block(text: &[u8]) -> Bool with Panic {
+    let Some(i) = text.rfind(b"__") else { return false };
+    let [digits @ .., b'b'] = &text[i + 2..] else { return false };
+    !digits.is_empty() && digits.iter().all(|&c| is_ascii_digit(c))
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a file imports.
+
+// Whether module `m` has an item `x` for the file being read to import, written at `at`: what it has
+// not, or keeps, is told.
+pub fn importable(cx: &mut Cx, m: FileId, x: Name, at: Place) -> Bool with Alloc, Panic {
+    if let Some(i) = cx.scopes.declared_in(m, x) {
+        visible(cx, i, m, x, at);
+        return true
+    };
+    if ambiguous_in(cx, m, x, at) { return false };
+    if cx.scopes.owns_variant(m, x) {
+        if let Some(&d) = cx.scopes.variants_named(&cx.prog, m, x).first() {
+            visible(cx, Item::Data(d), m, x, at)
+        };
+        return true
+    };
+    let of = module(cx, m);
+    let text = if x == SELF {
+        String::from_fmt(f"a `use` of a module itself is its path alone: write `use {of};`")
+    } else {
+        let whole = of.as_bytes();
+        let stem = whole.iter().rposition(|c| *c == b':').map(|i| i + 1) ?? 0;
+        let stem = String::from_utf8_lossy(&whole[stem..]);
+        String::from_fmt(f"module `{stem}` has no item `{show::name(cx, x)}`")
+    };
+    cx.fault(Rule::Name, at, &text);
+    false
+}
+
+// Tells that a `use` binds `n` at `at`, which the file has `how` at `other`.
+pub fn collides(cx: &mut Cx, n: Name, at: Place, how: Str, other: Place) with Alloc, Panic {
+    let n = show::name(cx, n);
+    let d = Diagnostic::error(Rule::Name.name(), at, f"`{n}` is already in scope");
+    cx.report(d.note(other, f"`{n}` is {how} here"))
+}
+
+// Where the item that file `f` declares as `n` is named.
+pub fn own_place(cx: &Cx, f: FileId, n: Name) -> Option<Place> with Panic {
+    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(f.0)].items) {
+        let at = declared_at(cx, f, i);
+        if at.lo < at.hi && cx.hir.sources.slice(at) == cx.names.text(n) { return Some(at) }
+    };
+    None
+}
+
+// ---------------------------------------------------------------------------------------------
+// What std has.
+
+// Where std declares an item: the first of its modules that has one, and the first with a trait.
+struct Home: forget copy {
+    any: Option<Str>,
+    of_trait: Option<Str>,
+}
+
+// The names among `all` that std's modules declare `pub`.
+fn homes(cx: &Cx, all: &[Missing]) -> Buf<Home> with Alloc, Panic, Source {
+    let out: Buf<Home> = Buf::new();
+    out.resize(all.len(), Home { any: None, of_trait: None });
+    if !all.iter().any(|m| !(m.what is Sought::Field | Sought::Clash)) { return out };
+    for &m in &MODULES {
+        let at: Buf<u8> = Buf::from_slice(b"std/");
+        at.extend_from_str(m);
+        at.extend_from_str(".weir");
+        let text: Buf<u8> = Buf::new();
+        if !read(&at, &mut text) { continue };
+        for line in text.lines() {
+            let Some((kind, item)) = declares(line) else { continue };
+            for k in 0..all.len() {
+                if cx.names.text(all[k].name) != item { continue };
+                if out[k].any.is_none() { out[k].any = Some(m) };
+                if kind == b"trait" && out[k].of_trait.is_none() { out[k].of_trait = Some(m) }
+            }
+        }
+    };
+    out
+}
+
+// The keyword and the name of the `pub` item that `line` declares.
+fn declares(line: &[u8]) -> Option<(&[u8], &[u8])> with Panic {
+    let rest = line.strip_prefix(b"pub ")?;
+    // `pub const unsafe fn f` is a function.
+    let marked = rest.strip_prefix(b"const ") ?? rest;
+    let marked = marked.strip_prefix(b"unsafe ") ?? marked;
+    if marked.starts_with(b"fn ") { rest = marked };
+    let end = rest.find(b" ")?;
+    let (kind, rest) = (&rest[..end], &rest[end + 1..]);
+    match kind {
+        b"struct" | b"enum" | b"fn" | b"effect" | b"trait" | b"handler" | b"const" => (),
+        b"limit" | b"row" => (),
+        _ => return None,
+    };
+    Some((kind, first_word(rest)))
+}
+
+// The type meant by `n`, one of Rust's or a built-in's in another case.
+fn meant(n: &[u8]) -> Option<Str> {
+    Some(match n {
+        b"Vec" => "Buf",
+        b"string" => "String",
+        b"bool" => "Bool",
+        b"str" => "Str",
+        b"int" => "Int",
+        b"Char" => "char",
+        _ => return None,
+    })
+}
+
+// Ends what is said of the names that nothing has, once everything is lowered, `declared`: whether a
+// declaration is at fault.
+pub fn settle(cx: &mut Cx, declared: Bool) with Alloc, Panic, Source {
+    let all = replace(&mut cx.missing, Buf::new());
+    if all.is_empty() { return };
+    let homes = homes(cx, &all);
+    let gone: Buf<Bool> = Buf::new();
+    gone.resize(cx.faults.len(), false);
+    let once: Buf<(u32, Name)> = Buf::new();
+    let fields: Buf<usize> = Buf::new();
+    let clashes: Buf<usize> = Buf::new();
+    for &m in &all, h in &homes {
+        let d = &mut cx.faults[m.fault];
+        let known = h.any.is_some();
+        if known || m.closed { d.text.push_str(m.tail) };
+        let single = match m.what {
+            Owner => true,
+            Value => known && !m.closed,
+            Type => known,
+            Trait => {
+                if let (false, Some(of)) = (m.closed, h.of_trait) {
+                    let n = String::from_utf8_lossy(cx.names.text(m.name));
+                    d.text.push_fmt(f": `std::{of}` declares it (`use std::{of}::{{{n}}};`)")
+                };
+                false
+            },
+            Field => {
+                fields.push(m.fault);
+                false
+            },
+            Clash => {
+                clashes.push(m.fault);
+                false
+            },
+        };
+        if m.what == Sought::Type && !known && !m.closed {
+            // Core W's own, which the elaborated program has no way to name: of the whole type.
+            d.code = "W-Name";
+            if let Some(whole) = cx.hir.type_of_part(d.at) { d.at = whole };
+            if let Some(t) = meant(cx.names.text(m.name)) {
+                d.text.push_fmt(f"; did you mean `{t}`?");
+                if t == "Buf" {
+                    d.text.push_str(
+                        " Weir's growable array is `std::buf::Buf` (`use std::buf::{Buf};`)",
+                    )
+                }
+            }
+        };
+        if !single { continue };
+        let key = (d.at.file, m.name);
+        if once.iter().any(|k| k.0 == key.0 && k.1 == key.1) {
+            gone[m.fault] = true;
+            continue
+        };
+        once.push(key);
+        if let (false, Some(of)) = (m.closed, h.any) {
+            let n = String::from_utf8_lossy(cx.names.text(m.name));
+            d.text.push_fmt(f"; it is `std::{of}::{n}`: add `use std::{of}::{{{n}}};`")
+        }
+    };
+    // Core W tells of a field no struct has, of a program it is given.
+    let given = true;
+    for d in &cx.faults, i in 0usize.. {
+        if of_surface(d) && !fields.contains(&i) { given = false }
+    };
+    if given || declared { for &i in &fields { cx.faults[i].code = "W-Name" } };
+    // Nor is it given an item that breaks a rule of the surface.
+    for m in &all {
+        let d = &cx.faults[m.fault];
+        if d.code != "W-Name" || !(m.what is Sought::Type) { continue };
+        let of = item_at(cx, d.at);
+        gone[m.fault] = cx.faults.iter().any(
+            |s| of_surface(s) && s.at.file == d.at.file && item_at(cx, s.at) == of,
+        )
+    };
+    let old = replace(&mut cx.faults, Buf::new());
+    for d in old.into_iter(), i in 0usize.. {
+        let follows = !clashes.is_empty() && !clashes.contains(&i) && of_surface(&d);
+        if !gone[i] && !follows { cx.faults.push(d) }
+    }
+}
+
+// Which item of its file `p` is in, by where the name of each is: none before the first.
+fn item_at(cx: &Cx, p: Place) -> Option<usize> with Panic {
+    let out: Option<usize> = None;
+    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(p.file)].items), k in 0.. {
+        if i is hir::Item::Builtin(_) | hir::Item::Lost | hir::Item::LeftOut { continue };
+        if declared_at(cx, FileId(p.file), i).lo <= p.lo { out = Some(k) }
+    };
+    out
+}
+
+// Whether `d` says that a rule of the surface is broken.
+fn of_surface(d: &Diagnostic) -> Bool {
+    d.severity == Severity::Error && d.code.as_bytes().starts_with(b"S-")
+}

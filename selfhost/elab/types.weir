@@ -9,7 +9,7 @@ use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id, Interner, ListInterner, Table};
 use ast::{BoundAttr, BoundOptIn, Count, Edges, GroundSpec, Kind, Lane, Mutability, RegionClass};
 use elab::name::{Name};
-use table::{List};
+use table::{List, again, relisted};
 use token::{FloatTy, IntTy};
 
 pub struct TyId(pub u32): forget copy;
@@ -24,6 +24,9 @@ pub struct EffectId(pub u32): forget copy;
 pub struct ConstId(pub u32): forget copy;
 
 pub struct LimitId(pub u32): forget copy;
+
+// A `row` item.
+pub struct RowId(pub u32): forget copy;
 
 impl Id for TyId = DeriveId;
 impl Eq for TyId = DeriveEq;
@@ -40,6 +43,9 @@ impl Hash for ConstId = DeriveHash;
 impl Id for LimitId = DeriveId;
 impl Eq for LimitId = DeriveEq;
 impl Hash for LimitId = DeriveHash;
+impl Id for RowId = DeriveId;
+impl Eq for RowId = DeriveEq;
+impl Hash for RowId = DeriveHash;
 
 pub enum Region: forget copy {
     // `_`: the caller's.
@@ -66,6 +72,8 @@ pub enum Ty: forget copy {
     Char,
     Str,
     Never,
+    // What a fault left without a type: it agrees with every other (elab::fault).
+    Wrong,
     Fixed(IntTy),
     Float(FloatTy),
     // A struct or enum at its type arguments, in its home when it has one (R-Home).
@@ -254,6 +262,7 @@ pub const F32: TyId = TyId(10);
 pub const F64: TyId = TyId(11);
 // `&Slice u8`.
 pub const BYTES: TyId = TyId(13);
+pub const WRONG: TyId = TyId(14);
 
 pub const NO_TYS: List<TyId> = List(0);
 
@@ -265,18 +274,23 @@ pub const REGIONS: u8 = 4;
 
 // What `Types::rebuild` puts in a type's leaves; one handler a use: a callee's parameters at its
 // call's arguments (`Bind`), what inference has solved (elab::infer).
+//
+// `fallible`: a handler reads its tables, and what halts there ends the item (elab::lose), not the
+// run.
 pub effect Leaves {
     // The type to rebuild in place of variable `v`, if any is.
-    fn var(v: u32) -> Option<TyId>;
+    fallible fn var(v: u32) -> Option<TyId>;
     // The type for parameter `n`, taken as it is.
-    fn param(n: Name) -> Option<TyId>;
-    fn region(r: Region) -> Region;
+    fallible fn param(n: Name) -> Option<TyId>;
+    fallible fn region(r: Region) -> Region;
 }
 
 pub struct Types {
     rows: Interner<TyId, Ty>,
     // What each row mentions.
     marks: Table<TyId, u8>,
+    // How many types deep each row is, 255 for that or more.
+    depths: Table<TyId, u8>,
     tys: ListInterner<List<TyId>, TyId>,
     fns: Interner<FnTyId, FnTy>,
     bounds: Interner<BoundId, Bound>,
@@ -293,11 +307,74 @@ pub struct Types {
     pub terms: ListInterner<List<BoundTerm>, BoundTerm>,
 }
 
+// How many rows each table has.
+pub struct Met: forget copy {
+    pub types: usize,
+    pub tys: usize,
+    pub fns: usize,
+    pub bounds: usize,
+    pub caps: usize,
+    pub names: usize,
+    pub origins: usize,
+    pub addends: usize,
+    pub effects: usize,
+    pub kinds: usize,
+    pub attrs: usize,
+    pub opt_ins: usize,
+    pub atoms: usize,
+    pub insides: usize,
+    pub terms: usize,
+}
+
 impl Types {
+    // The same types at the same numbers.
+    pub fn copied(&self) -> Types with Alloc, Panic {
+        Types {
+            rows: again(&self.rows),
+            marks: self.marks.clone(),
+            depths: self.depths.clone(),
+            tys: relisted(&self.tys),
+            fns: again(&self.fns),
+            bounds: again(&self.bounds),
+            caps: relisted(&self.caps),
+            names: relisted(&self.names),
+            origins: relisted(&self.origins),
+            addends: relisted(&self.addends),
+            effects: relisted(&self.effects),
+            kinds: relisted(&self.kinds),
+            attrs: relisted(&self.attrs),
+            opt_ins: relisted(&self.opt_ins),
+            atoms: relisted(&self.atoms),
+            insides: relisted(&self.insides),
+            terms: relisted(&self.terms),
+        }
+    }
+
+    pub fn met(&self) -> Met {
+        Met {
+            types: self.rows.len(),
+            tys: self.tys.len(),
+            fns: self.fns.len(),
+            bounds: self.bounds.len(),
+            caps: self.caps.len(),
+            names: self.names.len(),
+            origins: self.origins.len(),
+            addends: self.addends.len(),
+            effects: self.effects.len(),
+            kinds: self.kinds.len(),
+            attrs: self.attrs.len(),
+            opt_ins: self.opt_ins.len(),
+            atoms: self.atoms.len(),
+            insides: self.insides.len(),
+            terms: self.terms.len(),
+        }
+    }
+
     pub fn new() -> Types with Alloc, Panic {
         let t = Types {
             rows: Interner::new(),
             marks: Table::new(),
+            depths: Table::new(),
             tys: ListInterner::new(),
             fns: Interner::new(),
             bounds: Interner::new(),
@@ -329,6 +406,7 @@ impl Types {
             (Ty::Float(FloatTy::F64), F64),
             (Ty::Slice(U8), slice),
             (Ty::Borrow(Mutability::Shared, slice, NO_ORIGINS), BYTES),
+            (Ty::Wrong, WRONG),
         ] { if t.of(ty) != id { Panic.panic("a well-known type is not where its number says") } };
         t.bound(Bound {
             kinds: List(0),
@@ -343,14 +421,77 @@ impl Types {
     pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
         let i = self.rows.id(t);
         if i.index() == self.marks.len() {
-            let m = self.mentions(t);
+            let (m, d) = (self.mentions(t), self.depth(t));
             self.marks.push(m);
+            self.depths.push(d);
         };
         i
     }
 
     pub fn get(&self, t: TyId) -> Ty with Panic {
         *self.rows.at(t)
+    }
+
+    // Whether `t` nests deeper than any type a program writes: one of a chain without end, as a
+    // struct that holds itself at a larger argument (docs/core.md W-Type) has.
+    pub fn is_deep(&self, t: TyId) -> Bool with Panic {
+        DEEP < *self.depths.at(t)
+    }
+
+    // How many types make up `t`, counted no further than `most`.
+    pub fn size(&self, t: TyId, most: usize) -> usize with Panic {
+        if most == 0 { return 0 };
+        let n = 1usize;
+        match self.get(t) {
+            Ty::Named(_, _, ts) | Ty::Owner(_, ts) => {
+                for &u in self.tys(ts) { n += self.size(u, most - n.min(most)) }
+            },
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = self.fn_of(f);
+                for &u in self.tys(f.params) { n += self.size(u, most - n.min(most)) };
+                n += self.size(f.ret, most - n.min(most))
+            },
+            f => if let Some(u) = held(f) { n += self.size(u, most - 1) },
+        };
+        n
+    }
+
+    // Adds to `out` the structs and enums that `t` names.
+    pub fn datas(&self, t: TyId, out: &mut Buf<DataId>) with Alloc, Panic {
+        match self.get(t) {
+            Ty::Named(d, _, ts) => {
+                out.push(d);
+                for &u in self.tys(ts) { self.datas(u, out) }
+            },
+            Ty::Owner(_, ts) => for &u in self.tys(ts) { self.datas(u, out) },
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = self.fn_of(f);
+                for &u in self.tys(f.params) { self.datas(u, out) };
+                self.datas(f.ret, out)
+            },
+            f => if let Some(u) = held(f) { self.datas(u, out) },
+        }
+    }
+
+    fn depth(&self, t: Ty) -> u8 with Panic {
+        let below: u8 = match t {
+            Ty::Named(_, _, ts) | Ty::Owner(_, ts) => self.deepest(ts),
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = self.fn_of(f);
+                self.deepest(f.params).max(*self.depths.at(f.ret))
+            },
+            f => match held(f) {
+                Some(u) => *self.depths.at(u),
+                None => return 0,
+            },
+        };
+        below +| 1
+    }
+
+    fn deepest(&self, ts: List<TyId>) -> u8 with Panic {
+        let most: u8 = 0;
+        for &t in self.tys(ts) { most = most.max(*self.depths.at(t)) };
+        most
     }
 
     // Whether `t` mentions one of `what`.
@@ -385,7 +526,9 @@ impl Types {
         Origins(self.origins.id(os).0 + 1)
     }
 
+    // The origins `o` lists: none for `&{} T`, and none for a borrow that writes none.
     pub fn origins_of(&self, o: Origins) -> &[Origin] with Panic {
+        if o == NO_ORIGINS { return &[] };
         self.origins.at(List(o.0 - 1))
     }
 
@@ -440,7 +583,8 @@ impl Types {
             Ty::Owner(_, ts) => self.all(ts),
             Ty::Fn(f) => self.fn_mark(f),
             Ty::Dyn(r, _, _, f) => region_mark(r) | self.fn_mark(f),
-            Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Fixed(_) => 0,
+            Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Wrong => 0,
+            Ty::Fixed(_) => 0,
             Ty::Float(_) | Ty::NewQueue | Ty::Waker | Ty::Fd | Ty::Group | Ty::NewSlots => 0,
             Ty::Simd(_, _) | Ty::Mask(_, _) => 0,
         }
@@ -612,6 +756,21 @@ impl Types {
     pub fn subst_caps(&mut self, l: List<CapParam>, b: &Binds) -> List<CapParam> with Alloc, Panic {
         with Bind(b);
         self.rebuild_caps(l, PARAMS | REGIONS)
+    }
+}
+
+// What `Types::is_deep` asks more than.
+const DEEP: u8 = 128;
+
+// The one type a form is made of.
+fn held(t: Ty) -> Option<TyId> {
+    match t {
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => Some(
+            u,
+        ),
+        Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) => Some(u),
+        Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => Some(u),
+        _ => None,
     }
 }
 

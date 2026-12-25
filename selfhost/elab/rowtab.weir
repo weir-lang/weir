@@ -5,6 +5,7 @@
 //
 // A row is a list of effects in the order of their names, each once.
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::map::{HashMap};
 use std::slice::{sort_by};
@@ -13,6 +14,7 @@ use elab::core::{FnId, HandlerId};
 use elab::cx::{Cx};
 use elab::hir::{FileId};
 use elab::name::{Name, SELF_PARAM_TY, SELF_TY};
+use elab::numbers::{DeriveRenumber, Renumber};
 use elab::prog::{CanonId, Effect, Kin, Op, Order, Sort, TParam};
 use elab::traits::{may_abort};
 use elab::types::{DataId, EffectId, NO_BOUND, Ty, TyId, UNIT};
@@ -73,6 +75,23 @@ pub struct RowTab {
     pub atoms: Buf<Slot>,
 }
 
+impl Clone for RowTab = DeriveClone;
+
+pub struct Grown: forget copy {
+    pub slots: usize,
+    pub has: usize,
+    pub impls: usize,
+}
+
+// The rows that the closures of a body have here.
+pub struct Added {
+    pub slots: Buf<Slot>,
+    pub has: Buf<Has>,
+    pub impls: Buf<RowImpl>,
+}
+
+impl Renumber for Added = DeriveRenumber;
+
 impl RowTab {
     pub fn new() -> RowTab with Alloc {
         RowTab {
@@ -121,6 +140,24 @@ impl RowTab {
     // The parameter and the trait of a function's stand-in.
     pub fn slot(&self, e: EffectId) -> Option<Slot> {
         *self.stand_ins.get(&e)?
+    }
+
+    // The rows added since there were `at`.
+    pub fn since(&self, at: Grown) -> Added with Alloc, Panic {
+        Added {
+            slots: Buf::from_slice(&self.slots[at.slots..]),
+            has: Buf::from_slice(&self.has[at.has..]),
+            impls: Buf::from_slice(&self.impls[at.impls..]),
+        }
+    }
+
+    pub fn grown(&self) -> Grown {
+        Grown { slots: self.slots.len(), has: self.has.len(), impls: self.impls.len() }
+    }
+
+    // Says that `e` is the stand-in of a closure's `impl`, which is no function's.
+    pub fn closure(&mut self, e: EffectId) with Alloc {
+        self.stand_ins.insert(e, None);
     }
 
     // The stand-in that `head::E` names in the item being read.
@@ -255,7 +292,7 @@ pub fn again_impl(cx: &mut Cx, h: HandlerId) with Alloc, Panic {
 pub fn closure_stand_in(cx: &mut Cx, h: HandlerId) -> EffectId with Alloc, Panic {
     let r = cx.prog.handler(h);
     let own = stand_in(cx, r.core, b"E", r.order, r.file);
-    cx.rowful.stand_ins.insert(own, None);
+    cx.rowful.closure(own);
     own
 }
 

@@ -1,0 +1,315 @@
+// A `const` that a pattern names, as the pattern of what it is worth (docs/surface.md §5 "Patterns"):
+// its value where it is a literal's (`elab::worth`), else the parts of its initialiser.
+use std::buf::{Buf};
+use std::string::{String};
+use elab::cx::{Cx};
+use elab::fault::{Rule};
+use elab::hir;
+use elab::hir::{Expr, ExprId, FileId, PatId};
+use elab::name::{EQ, Name};
+use elab::naming;
+use elab::naming::{written};
+use elab::pattern::{ANY, Match, Pat, ResolvedId};
+use elab::prog::{Item, Kin, PRELUDE};
+use elab::ranges::{chars, scalar};
+use elab::resolve::{At, is_open, matched, matched_ty, of_part, part, strukt, told, variant};
+use elab::scope::{Resolved};
+use elab::show::{name as named_as, shown};
+use elab::types::{ConstId, DataId, Len, Ty, TyId};
+use elab::wide::{Domain};
+use elab::worth;
+use elab::worth::{Value, Width};
+use refuse::{Refuse};
+use table::{Span, put, rows};
+
+// Why a `const` is no pattern.
+enum Unread: forget copy {
+    // It is, or holds, a value of a type that no pattern compares.
+    Type(TyId),
+    // Code computes it.
+    Runs,
+    // Two values of this type are equal by an impl the program wrote.
+    OwnEq(DataId),
+    Large,
+}
+
+// The most values and parts that hold them a `const`'s pattern is made of.
+const PARTS: usize = 1 << 12;
+
+struct Reading {
+    from: PatId,
+    // The `const`s being read, which one of a cycle names.
+    open: Buf<ConstId>,
+    parts: usize,
+}
+
+// The pattern of what `const` `c`, which `p` names, is worth.
+pub fn constant(cx: &mut Cx, m: &mut Match, p: PatId, c: ConstId, a: At) -> ResolvedId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    cx.here.matched.push(c);
+    let at = cx.hir.pat_place(p);
+    let ty = cx.prog.const_of(c).ty;
+    if cx.form_of(ty) is Ty::Wrong { return ANY };
+    let n = match cx.hir.pat_of(p) {
+        hir::Pat::Variant(q, _) if q.segs.len != 1 => written(cx, q),
+        _ => naming::item_name(cx, unlifted(cx, p, c)),
+    };
+    if let Some(on) = matched_ty(cx, a) {
+        if !agrees(cx, on, ty) {
+            // A `&[u8]` is matched as the slice it borrows.
+            let view = if cx.form_of(on) is Ty::Slice(_) { "&" } else { "" };
+            let (ty, on) = (shown(cx, ty), shown(cx, on));
+            let text = f"`{n}` is a `const` of type `{ty}`, matched against a `{view}{on}`";
+            return told(cx, m, Rule::Type, at, text)
+        }
+    };
+    let r = Reading { from: p, open: Buf::new(), parts: 0 };
+    let why = match worthy(cx, m, &mut r, c) {
+        Ok(q) => return q,
+        Err(Unread::Type(t)) => {
+            let how = if t == ty { "of type" } else { "holding a" };
+            String::from_fmt(
+                f"`{n}` is a `const` {how} `{shown(cx, t)}`, and a pattern compares integers, `char`s, `Bool`s, `Str`s, `&[u8]`s, and structs, enums and arrays of those only",
+            )
+        },
+        Err(Unread::Runs) => String::from_fmt(
+            f"the value of `{n}` is computed by running code, after its patterns are read: a `const` in a pattern is a literal, operators over literals and such `const`s, or a struct, a variant, a tuple or an array of those",
+        ),
+        Err(Unread::OwnEq(d)) => {
+            let d = named_as(cx, cx.prog.data(d).name);
+            String::from_fmt(
+                f"`{n}` holds a `{d}`, whose `Eq` is an impl the program wrote, and a pattern compares the parts of a value, which that impl need not",
+            )
+        },
+        Err(Unread::Large) => String::from_fmt(f"`{n}` holds more than {PARTS} values"),
+    };
+    told(cx, m, Rule::Match, at, f"{why}: test it in a guard, `x if x == {n}`")
+}
+
+// The name that `p` gives `c`.
+fn unlifted(cx: &Cx, p: PatId, c: ConstId) -> Name with Panic {
+    match cx.hir.pat_of(p) {
+        hir::Pat::Bind(n) => n,
+        hir::Pat::Variant(q, _) => cx.hir.last(q).0,
+        _ => cx.prog.const_of(c).core,
+    }
+}
+
+// Whether a value matched as an `on`, as far as that is known, may be a `want`.
+fn agrees(cx: &Cx, on: TyId, want: TyId) -> Bool with Panic {
+    match (cx.form_of(on), cx.form_of(want)) {
+        (t, _) if is_open(t) => true,
+        (Ty::Named(d, _, xs), Ty::Named(e, _, ys)) => {
+            let (xs, ys) = (cx.types.tys(xs), cx.types.tys(ys));
+            if d != e || xs.len() != ys.len() { return false };
+            for &x in xs, &y in ys { if !agrees(cx, x, y) { return false } };
+            true
+        },
+        (Ty::Array(Len::Lit(n), x), Ty::Array(Len::Lit(k), y)) => n == k && agrees(cx, x, y),
+        (Ty::Array(_, x), Ty::Array(_, y)) => agrees(cx, x, y),
+        (Ty::Slice(x), Ty::Borrow(_, y, _)) => {
+            if let Ty::Slice(y) = cx.form_of(y) { agrees(cx, x, y) } else { false }
+        },
+        (Ty::Borrow(_, x, _), Ty::Borrow(_, y, _)) => agrees(cx, x, y),
+        (Ty::Slice(x), Ty::Slice(y)) => agrees(cx, x, y),
+        _ => cx.infer.shallow(&cx.types, on) == cx.infer.shallow(&cx.types, want),
+    }
+}
+
+// A literal, or the pattern of the parts of a struct, a variant, a tuple or an array.
+fn worthy(
+    cx: &mut Cx,
+    m: &mut Match,
+    r: &mut Reading,
+    c: ConstId,
+) -> Result<ResolvedId, Unread> with Alloc, Panic, Refuse {
+    let row = cx.prog.const_of(c);
+    if worth::is_whole(cx, row.ty) {
+        let v = worth::value(cx, c) ?? return Err(Unread::Runs);
+        return literal(m, r, v, worth::width(cx, row.ty))
+    };
+    if !(cx.form_of(row.ty) is Ty::Named(_, _, _) | Ty::Array(_, _)) {
+        return Err(Unread::Type(row.ty))
+    };
+    let e = worth::initial(cx, c) ?? return Err(Unread::Runs);
+    if r.open.contains(&c) { return Err(Unread::Runs) };
+    r.open.push(c);
+    // An initialiser's names are its file's, where no `Self` is written.
+    let (file, own) = (cx.here.file, cx.here.self_ty);
+    cx.here.file = row.file;
+    cx.here.self_ty = None;
+    let p = of_value(cx, m, r, e, At { on: Some(row.ty), reads: None, lent: true });
+    cx.here.file = file;
+    cx.here.self_ty = own;
+    r.open.pop();
+    p
+}
+
+// The pattern of initialiser `e`, whose type `a` has.
+fn of_value(
+    cx: &mut Cx,
+    m: &mut Match,
+    r: &mut Reading,
+    e: ExprId,
+    a: At,
+) -> Result<ResolvedId, Unread> with Alloc, Panic, Refuse {
+    let t = a.on ?? return Err(Unread::Runs);
+    let file = cx.here.file;
+    if PARTS < r.parts { return Err(Unread::Large) };
+    if worth::is_whole(cx, t) {
+        let w = worth::width(cx, t);
+        let v = worth::eval(cx, e, file, w, &mut r.open) ?? return Err(Unread::Runs);
+        return literal(m, r, v, w)
+    };
+    if !(cx.form_of(t) is Ty::Named(_, _, _) | Ty::Array(_, _)) { return Err(Unread::Type(t)) };
+    let parts: Buf<Part> = Buf::new();
+    let q = match cx.hir.get(e) {
+        Expr::Name(n) => {
+            if let Some(c) = worth::named(cx, file, n) { return worthy(cx, m, r, c) };
+            cx.hir.made_path(&[n])
+        },
+        Expr::Path(q) => {
+            if let Some(c) = worth::inside(cx, file, q, &r.open) { return worthy(cx, m, r, c) };
+            q
+        },
+        Expr::Call(c) => {
+            unnamed(cx, c.args, &mut parts);
+            match cx.hir.get(c.callee) {
+                Expr::Name(n) => cx.hir.made_path(&[n]),
+                Expr::Path(q) => q,
+                _ => return Err(Unread::Runs),
+            }
+        },
+        Expr::Struct(s) if s.init.base.is_none() => {
+            for i in rows(&cx.hir.inits, s.init.fields) {
+                parts.push(Part { name: Some(i.name), value: i.value })
+            };
+            s.path
+        },
+        Expr::Tuple(es) => {
+            unnamed(cx, es, &mut parts);
+            let Some(Ty::Named(d, _, _)) = matched(cx, a) else { return Err(Unread::Runs) };
+            return fields_of_value(cx, m, r, d, &parts, a)
+        },
+        Expr::Array(es) => {
+            let Some(Ty::Array(_, u)) = matched(cx, a) else { return Err(Unread::Runs) };
+            r.parts += 1;
+            let out: Buf<ResolvedId> = Buf::new();
+            for k in 0..es.count() {
+                out.push(of_value(cx, m, r, cx.hir.nth(es, k), part(a, Some(u)))?)
+            };
+            let out = put(&mut m.lists, &out);
+            return Ok(m.add_pat(Pat::Array(out), r.from))
+        },
+        _ => return Err(Unread::Runs),
+    };
+    let Some((d, i)) = variant(cx, q, a) else {
+        let d = strukt(cx, q) ?? return Err(Unread::Runs);
+        return fields_of_value(cx, m, r, d, &parts, a)
+    };
+    own_eq(cx, d)?;
+    r.parts += 1;
+    let v = cx.prog.variant(d, i);
+    let n = cx.types.tys(v.fields).len();
+    if parts.len() != n { return Err(Unread::Runs) };
+    let out: Buf<ResolvedId> = Buf::new();
+    for k in 0..n {
+        let name = if v.named.len == 0 {
+            None
+        } else {
+            Some(rows(&cx.prog.fields, v.named)[k].param.name)
+        };
+        let on = of_part(cx, d, cx.types.tys(v.fields)[k], a);
+        out.push(of_part_value(cx, m, r, &parts, k, name, on)?)
+    };
+    let out = put(&mut m.lists, &out);
+    Ok(m.add_pat(Pat::Variant(d, i, out), r.from))
+}
+
+// Refuses `d` where an `impl Eq` for it is one the program wrote.
+fn own_eq(cx: &Cx, d: DataId) -> Result<Unit, Unread> with Panic {
+    let Some(Item::Effect(of)) = cx.prog.item(EQ) else { return Ok(()) };
+    let at = cx.prog.kin_of(Kin { of, for_data: Some(d) });
+    while let Some(c) = at {
+        let c = cx.prog.canon(c);
+        let derived = cx.names.text(cx.prog.handler(c.handler).core).starts_with(b"DeriveEq__std");
+        let std = c.order.file == PRELUDE.file || cx.scopes.module(FileId(c.order.file)).std;
+        if !derived && !std { return Err(Unread::OwnEq(d)) };
+        at = c.kin
+    };
+    Ok(())
+}
+
+// A part of a value, by its field's name where that is written.
+struct Part: forget copy {
+    name: Option<Name>,
+    value: ExprId,
+}
+
+fn unnamed(cx: &Cx, es: Span<ExprId>, out: &mut Buf<Part>) with Alloc, Panic {
+    for &value in rows(&cx.hir.expr_lists, es) { out.push(Part { name: None, value }) }
+}
+
+// The pattern of struct `d` from the parts written.
+fn fields_of_value(
+    cx: &mut Cx,
+    m: &mut Match,
+    r: &mut Reading,
+    d: DataId,
+    parts: &Buf<Part>,
+    a: At,
+) -> Result<ResolvedId, Unread> with Alloc, Panic, Refuse {
+    own_eq(cx, d)?;
+    r.parts += 1;
+    let fields = cx.prog.fields_of(d);
+    if parts.len() != fields.count() { return Err(Unread::Runs) };
+    let out: Buf<ResolvedId> = Buf::new();
+    for k in 0..fields.count() {
+        let f = rows(&cx.prog.fields, fields)[k].param;
+        let on = of_part(cx, d, f.ty, a);
+        out.push(of_part_value(cx, m, r, parts, k, Some(f.name), on)?)
+    };
+    let out = put(&mut m.lists, &out);
+    Ok(m.add_pat(Pat::Struct(d, out), r.from))
+}
+
+// The pattern of the part that is field `name`, the `k`th.
+fn of_part_value(
+    cx: &mut Cx,
+    m: &mut Match,
+    r: &mut Reading,
+    parts: &Buf<Part>,
+    k: usize,
+    name: Option<Name>,
+    a: At,
+) -> Result<ResolvedId, Unread> with Alloc, Panic, Refuse {
+    for p in parts, i in 0.. {
+        let here = if p.name.is_some() { p.name == name } else { i == k };
+        if here { return of_value(cx, m, r, p.value, a) }
+    };
+    Err(Unread::Runs)
+}
+
+// The literal pattern of `v`, of integer type `w` where it is one.
+fn literal(
+    m: &mut Match,
+    r: &mut Reading,
+    v: Value,
+    w: Option<Width>,
+) -> Result<ResolvedId, Unread> with Alloc, Panic {
+    r.parts += 1;
+    let p = match v {
+        Value::Int(v) => {
+            let w = w ?? return Err(Unread::Runs);
+            let v = w.wide(v);
+            Pat::Ints { lo: v, hi: v, suffix: w.ty, of: Some(Domain::of(w.ty)) }
+        },
+        Value::Bool(b) => Pat::Bool(b),
+        Value::Char(c) => chars(scalar(c), scalar(c)),
+        Value::Text { bytes, text } => Pat::Str(bytes, text),
+    };
+    Ok(m.add_pat(p, r.from))
+}

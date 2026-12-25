@@ -1,16 +1,26 @@
 // Limits, capability bounds, facts and origins as Core W's (docs/surface.md §3, §4, §7): the
 // clauses that say what a signature promises, none of which lowering reads.
 use std::buf::{Buf};
-use ast::{BoundAttr, BoundOptIn};
+use std::string::{String};
+use ast::{BoundAttr, BoundOptIn, GROUND};
+use elab::cover::{shape};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Limiting, Pat, PatId, Path};
-use elab::name::{Name};
+use elab::name::{Name, RESULT_PLACE, SELF};
+use elab::naming;
+use elab::pattern::{Match, Pat as Arm, ResolvedId};
+use elab::place::{member};
 use elab::prog::{Fact, Item};
+use elab::resolve::{resolve};
 use elab::scope::{Resolved};
-use elab::sig_ty::{Reading, Site, effect, value};
+use elab::show;
+use elab::sig_ty::{Reading, Site, effect, effect_or, value};
 use elab::types::{Addend, Bound, BoundExpr, BoundId, BoundTerm, ConstId, DataId, EffectId, Inside};
-use elab::types::{Listed, OpKind, Origin, Origins, Range, RowAtom, Term, Ty, TyId};
+use elab::types::{Listed, OpKind, Origin, Origins, Range, RowAtom, Term, Ty, TyId, WRONG};
+use elab::uses;
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 
@@ -59,25 +69,26 @@ fn writes_policy(attrs: &Buf<BoundAttr>, opt_in: &Buf<BoundOptIn>) -> Bool {
     !opt_in.is_empty()
 }
 
-const GROUND: [Str; 7] = ["heap", "block", "io", "halt", "thread", "diverge", "foreign"];
-
 fn is_ground(text: &[u8]) -> Bool {
-    for g in &GROUND { if g.as_bytes() == text { return true } };
-    false
+    GROUND.iter().any(|g| g.as_bytes() == text)
 }
 
-// An atom of an `extern`'s row or a bound's: an effect, or a ground atom written alone.
-pub fn row_atom(cx: &mut Cx, p: Path) -> RowAtom with Alloc, Panic, Refuse {
+// An atom of an `extern`'s row or a bound's, if `p` is one: an effect, or a ground atom written
+// alone.
+pub fn row_atom(cx: &mut Cx, p: Path) -> Option<RowAtom> with Alloc, Panic, Refuse {
     let (last, alone) = cx.hir.last(p);
-    if alone && is_ground(cx.names.text(last)) { return RowAtom::Ground(last) };
-    RowAtom::Effect(effect(cx, p))
+    if alone && is_ground(cx.names.text(last)) { return Some(RowAtom::Ground(last)) };
+    Some(RowAtom::Effect(effect(cx, p)?))
 }
 
 fn row_atoms(cx: &mut Cx, l: Span<hir::RowAtom>) -> List<RowAtom> with Alloc, Panic, Refuse {
     let out: Buf<RowAtom> = Buf::new();
     for i in 0..l.count() {
         let a = match rows(&cx.hir.row_atoms, l)[i] {
-            hir::RowAtom::Name(p) => row_atom(cx, p),
+            hir::RowAtom::Name(p) => row_atom(cx, p) ?? {
+                naming::unknown(cx, p, "effect", &String::new());
+                continue
+            },
             hir::RowAtom::Rest(except, ground) => {
                 let except = except.map(|ps| effects(cx, ps));
                 RowAtom::Rest(except, ground)
@@ -92,7 +103,7 @@ pub fn effects(cx: &mut Cx, ps: Span<Path>) -> List<EffectId> with Alloc, Panic,
     let out: Buf<EffectId> = Buf::new();
     for i in 0..ps.count() {
         let p = rows(&cx.hir.paths, ps)[i];
-        out.push(effect(cx, p))
+        if let Some(e) = effect_or(cx, p, "effect", "") { out.push(e) }
     };
     cx.types.effects.id(&out)
 }
@@ -105,8 +116,8 @@ pub fn limit(cx: &mut Cx, l: Span<Limiting>) -> BoundExpr with Alloc, Panic, Ref
             Limiting::Named(p) => {
                 let found = cx.resolve(p);
                 let Some(Resolved::Item(Item::Limit(l))) = found else {
-                    let (last, _) = cx.hir.last(p);
-                    cx.later_of("the limit", last)
+                    naming::unknown(cx, p, "limit", &String::new());
+                    continue
                 };
                 BoundTerm::Named(l)
             },
@@ -125,12 +136,20 @@ pub fn limit(cx: &mut Cx, l: Span<Limiting>) -> BoundExpr with Alloc, Panic, Ref
     BoundExpr(cx.types.terms.id(&out))
 }
 
-// What a guard `V(p) =>` or `V { f: p } =>` binds: the one name Core W gives the payload, and where
-// in it each name of `p` is.
+// A name that a guard's pattern binds: its fields from the payload, and its type.
+struct Bind: forget copy {
+    name: Name,
+    at: List<Name>,
+    ty: TyId,
+}
+
+// What a guard `V(p) =>` or `V { f: p } =>` binds: the one name Core W gives the payload, and the
+// names of `p`.
 struct Payload {
+    text: PatId,
     of: (DataId, u32),
     binder: Name,
-    names: Buf<(Name, List<Name>)>,
+    names: Buf<Bind>,
 }
 
 // The facts of a `requires`, an `ensures` or an `invariant` whose places start at what `r` says a
@@ -143,82 +162,214 @@ pub fn facts(cx: &mut Cx, fs: Span<hir::Fact>, r: Reading, ret: TyId) -> Span<Fa
     let out: Buf<Fact> = Buf::new();
     for i in 0..fs.count() {
         let f = rows(&cx.hir.facts, fs)[i];
-        let g = f.guard.map(|p| guard(cx, p, ret));
-        let lhs = term(cx, f.lhs, r, &g);
-        let rhs = term(cx, f.rhs, r, &g);
+        let g = None;
+        if let Some(p) = f.guard { g = Some(guard(cx, p, r, ret) ?? continue) };
+        let (Some(lhs), Some(rhs)) = (term(cx, f.lhs, r, &g), term(cx, f.rhs, r, &g)) else {
+            continue
+        };
         let guard = if let Some(g) = &g { Some((g.of.0, g.of.1, g.binder)) } else { None };
-        out.push(Fact { lhs, op: f.op, rhs, guard })
+        out.push(Fact { lhs, op: f.op, rhs, guard, whole: f.whole })
     };
     put(&mut cx.prog.facts, &out)
 }
 
-fn guard(cx: &mut Cx, p: PatId, ret: TyId) -> Payload with Alloc, Panic, Refuse {
-    let (v, first) = match cx.hir.pat_of(p) {
-        Pat::Variant(v, Some(args)) => (v, rows(&cx.hir.pat_lists, args)[0]),
-        Pat::Struct(v, fs, _) => (v, rows(&cx.hir.fields, fs)[0].1),
-        _ => cx.later("this guard"),
-    };
-    let (last, _) = cx.hir.last(v);
-    let Ty::Named(d, _, _) = cx.types.get(ret) else { cx.later("a guard on this result") };
-    let Some(k) = cx.prog.variant_named(d, last) else { cx.later_of("the variant", last) };
-    let names: Buf<(Name, List<Name>)> = Buf::new();
-    let at: Buf<Name> = Buf::new();
-    binds(cx, first, &mut at, &mut names);
-    let binder = if let Pat::Bind(n) = cx.hir.pat_of(first) {
-        n
-    } else {
-        cx.names.of(b"__payload")
-    };
-    Payload { of: (d, k), binder, names }
-}
-
-// The names pattern `p` binds, each with the fields to it from the payload; `at`: those to `p`.
-fn binds(cx: &mut Cx, p: PatId, at: &mut Buf<Name>, out: &mut Buf<(Name, List<Name>)>) with
+// Guard `p` of a fact on a result of type `ret`; `None` where it is no guard of it, which is told.
+fn guard(cx: &mut Cx, p: PatId, scope: Reading, ret: TyId) -> Option<Payload> with
     Alloc,
     Panic,
     Refuse,
 {
-    match cx.hir.pat_of(p) {
-        Pat::Wild => (),
-        Pat::Bind(n) => out.push((n, cx.types.names.id(at))),
-        Pat::At(n, q) => {
-            out.push((n, cx.types.names.id(at)));
-            binds(cx, q, at, out)
+    let here = cx.hir.pat_place(p);
+    // The fields given, by name where the pattern names them.
+    let given: Buf<(Option<Name>, PatId)> = Buf::new();
+    let v = match cx.hir.pat_of(p) {
+        Pat::Variant(v, Some(ps)) => {
+            for &q in rows(&cx.hir.pat_lists, ps) { given.push((None, q)) };
+            v
         },
-        Pat::Ref(q) => binds(cx, q, at, out),
-        Pat::Tuple(ps) | Pat::Variant(_, Some(ps)) => {
+        Pat::Struct(v, fs, _) => {
+            for &(f, q) in rows(&cx.hir.fields, fs) { given.push((Some(f), q)) };
+            v
+        },
+        _ => {
+            let text = "a guard is `V(p) =>` or `V { f: p } =>`: a variant and its payload's pattern";
+            cx.fault(Rule::Parse, here, text);
+            return None
+        },
+    };
+    let (last, _) = cx.hir.last(v);
+    let Ty::Named(d, _, _) = cx.types.get(ret) else {
+        if ret == WRONG { return None };
+        cx.later("a guard on this result")
+    };
+    let Some(k) = cx.prog.variant_named(d, last) else { cx.later_of("the variant", last) };
+    let of = cx.prog.variant(d, k);
+    let named = of.named.count();
+    let shown = show::name(cx, last);
+    if given.len() != 1 || 1 < named {
+        let (has, n) = if 1 < named { ("has", named) } else { ("is written with", given.len()) };
+        let text = f"a guard binds the one payload of its variant, and `{shown}` {has} {n}: a variant of more than one payload takes no guard (R-EnsureFact clause 1); return a tuple or a struct as its one payload";
+        cx.fault(Rule::Type, here, text);
+        return None
+    };
+    let (field, first) = given[0];
+    let own = rows(&cx.prog.fields, of.named).first().map(|f| f.param.name);
+    let why = match (field, own) {
+        (None, None) => None,
+        (Some(f), Some(n)) if f == n => None,
+        (Some(f), Some(_)) => {
+            here = cx.spelled(f, Place { lo: naming::last(cx, v).hi, ..here });
+            Some(String::from_fmt(f"variant `{shown}` has no field `{show::name(cx, f)}`"))
+        },
+        (None, Some(n)) => Some(
+            String::from_fmt(
+                f"variant `{shown}` names its field, so its guard does: `{shown} {{ {show::name(cx, n)} }} =>`",
+            ),
+        ),
+        (Some(f), None) => {
+            here = cx.spelled(f, Place { lo: naming::last(cx, v).hi, ..here });
+            Some(
+                String::from_fmt(
+                    f"variant `{shown}` has its field by position: its guard is `{shown}(…) =>`",
+                ),
+            )
+        },
+    };
+    if let Some(why) = why {
+        cx.fault(Rule::Name, here, &why);
+        return None
+    };
+    let names: Buf<Bind> = Buf::new();
+    let at: Buf<Name> = Buf::new();
+    // Core W tells of a variant that holds none, or several.
+    let held = match (cx.types.get(ret), cx.types.tys(cx.prog.variant(d, k).fields)) {
+        (Ty::Named(_, home, args), [t]) => {
+            let t = *t;
+            member(cx, d, home, args, t)
+        },
+        _ => WRONG,
+    };
+    let m = Match::new();
+    let told = cx.faults.len();
+    let r = resolve(cx, &mut m, first, held, true);
+    binds(cx, &m, r, held, &mut at, &mut names);
+    // Core W refuses one that a parameter or `result` is named like: a pattern that binds one is
+    // given that name.
+    let params = rows(&cx.hir.params, scope.params);
+    let had = names.iter().find(
+        |b| b.name == RESULT_PLACE || params.iter().any(|p| p.name == b.name),
+    );
+    let binder = if let Pat::Bind(n) = cx.hir.pat_of(first) {
+        n
+    } else if let Some(b) = had {
+        b.name
+    } else {
+        cx.names.of(b"__payload")
+    };
+    // Those of a pattern at fault need no reader.
+    if told == cx.faults.len() { uses::guard(cx, p) };
+    Some(Payload { text: p, of: (d, k), binder, names })
+}
+
+// The names that `p`, matched against a `t`, binds, each with the fields to it from the payload;
+// `at`: those to `p`. A pattern that some payload is none of, or that no field reaches, is told.
+fn binds(
+    cx: &mut Cx,
+    m: &Match,
+    p: ResolvedId,
+    t: TyId,
+    at: &mut Buf<Name>,
+    out: &mut Buf<Bind>,
+) with Alloc, Panic {
+    let t = t;
+    while let Ty::Borrow(_, u, _) = cx.form_of(t) { t = u };
+    match m.pat(p) {
+        Arm::Any => (),
+        Arm::Bind(b) => out.push(Bind { name: b.name, at: cx.types.names.id(at), ty: t }),
+        Arm::At(b, q) => {
+            out.push(Bind { name: b.name, at: cx.types.names.id(at), ty: t });
+            binds(cx, m, q, t, at, out)
+        },
+        Arm::Struct(d, ps) => {
+            let of = match cx.form_of(t) {
+                Ty::Named(e, home, args) if d == e => Some((home, args)),
+                Ty::Wrong | Ty::Var(_) => None,
+                _ => {
+                    let (s, t) = (shape(cx, m, p, d), show::shown(cx, t));
+                    let text = f"a `{s}` pattern where `{t}` is matched";
+                    return cx.fault(Rule::Type, cx.hir.pat_place(m.written(p)), text)
+                },
+            };
             for i in 0..ps.count() {
-                let q = rows(&cx.hir.pat_lists, ps)[i];
-                at.push(cx.names.position(i));
-                binds(cx, q, at, out);
+                let f = rows(&cx.prog.fields, cx.prog.fields_of(d))[i].param;
+                let u = if let Some((home, args)) = of {
+                    member(cx, d, home, args, f.ty)
+                } else {
+                    WRONG
+                };
+                at.push(f.name);
+                binds(cx, m, rows(&m.lists, ps)[i], u, at, out);
                 at.pop();
             }
         },
-        Pat::Struct(_, fs, _) => {
-            for i in 0..fs.count() {
-                let (f, q) = rows(&cx.hir.fields, fs)[i];
-                at.push(f);
-                binds(cx, q, at, out);
-                at.pop();
-            }
-        },
-        _ => cx.later("this guard's pattern"),
+        Arm::Array(_) | Arm::Slice(_) => cx.fault(
+            Rule::Match,
+            cx.hir.pat_place(m.written(p)),
+            "a guard reads the payload's fields, and an array's elements are none: bind the array by a name",
+        ),
+        _ => cx.fault(
+            Rule::Match,
+            cx.hir.pat_place(m.written(p)),
+            "this guard pattern may not match the payload: a guard binds the whole payload, as a `let` does, by names, `_`, `x @ p`, tuples and struct patterns of them",
+        ),
     }
 }
 
-fn const_named(cx: &mut Cx, p: Path) -> ConstId with Alloc, Panic, Refuse {
-    match cx.resolve(p) {
-        Some(Resolved::Item(Item::Const(c))) => return c,
-        Some(Resolved::Member(Item::Data(d), n)) => {
-            if let Some(c) = cx.prog.assoc_const(elab::prog::Head::Data(d), n) { return c }
-        },
-        _ => (),
+// The `const` that operand `p` of a term names, or that it became; none where that is told.
+fn const_named(cx: &mut Cx, p: Path, r: Reading, g: &Option<Payload>) -> Option<ConstId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let binds = binders(cx, r, g);
+    let first = rows(&cx.hir.names, p.segs)[0];
+    if binds.contains(&first) {
+        let at = naming::segment(cx, p, 0);
+        // It is no value there, and has a reader all the same.
+        if let Some(g) = g { uses::guarded(cx, first, p.at, g.text) };
+        uses::value(cx, first, p.at, r.params);
+        let first = show::name(cx, first);
+        cx.fault(Rule::Name, at, f"`{first}` is no constant{naming::FACT_TERM}");
+        return None
     };
-    let (last, _) = cx.hir.last(p);
-    cx.later_of("the `const`", last)
+    let c = naming::const_of(cx, p)?;
+    // One that is written nowhere, what an expression became.
+    let of = cx.hir.consts[usize::from(cx.prog.const_of(c).from)];
+    if of.ty.is_none() {
+        if let Some(e) = of.init {
+            let told = cx.faults.len();
+            naming::unreachable(cx, e, &binds);
+            if told < cx.faults.len() { cx.prog.lose(Item::Const(c)) };
+            for k in told..cx.faults.len() {
+                let at = cx.faults[k].at;
+                for &n in &binds { uses::misread(cx, n, at, r.params, g.as_ref().map(|g| g.text)) }
+            }
+        }
+    };
+    Some(c)
 }
 
-fn term(cx: &mut Cx, t: hir::Term, r: Reading, g: &Option<Payload>) -> Term with
+// The names that mean something in a clause read as `r` and nothing at module scope.
+fn binders(cx: &Cx, r: Reading, g: &Option<Payload>) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for p in rows(&cx.hir.params, r.params) { out.push(p.name) };
+    for ps in [r.tparams, r.outer] { for p in rows(&cx.hir.tparams, ps) { out.push(p.name) } };
+    if r.recv { out.push(SELF) };
+    if let Some(g) = g { for n in &g.names { out.push(n.name) } };
+    out
+}
+
+fn term(cx: &mut Cx, t: hir::Term, r: Reading, g: &Option<Payload>) -> Option<Term> with
     Alloc,
     Panic,
     Refuse,
@@ -227,10 +378,20 @@ fn term(cx: &mut Cx, t: hir::Term, r: Reading, g: &Option<Payload>) -> Term with
     if t.place.len != 0 {
         let place: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, t.place));
         let bound = if let Some(g) = g { payload(g, place[0]) } else { None };
-        if let (Some(at), Some(g)) = (bound, g) {
+        if let (Some(b), Some(g)) = (bound, g) {
+            let whole = place.len() == 1;
+            if whole && !(cx.types.get(b.ty) is Ty::Int | Ty::Fixed(_) | Ty::Wrong) {
+                let (n, ty) = (show::name(cx, b.name), show::shown(cx, b.ty));
+                let text = f"`{n}` binds a `{ty}`, and a fact compares integers (R-EnsureFact clause 1)";
+                cx.fault(Rule::Type, cx.named_at(b.name, t.at), text)
+            };
             path.push(g.binder);
-            path.extend_from_slice(cx.types.names.at(at))
+            path.extend_from_slice(cx.types.names.at(b.at));
+            uses::guarded(cx, place[0], t.at, g.text);
+            // Core W tells of one that hides a parameter, which is what the fact may have meant.
+            uses::value(cx, place[0], t.at, r.params)
         } else {
+            uses::value(cx, place[0], t.at, r.params);
             path.push(value(cx, place[0], r))
         };
         path.extend_from_slice(&place[1..])
@@ -238,20 +399,20 @@ fn term(cx: &mut Cx, t: hir::Term, r: Reading, g: &Option<Payload>) -> Term with
     let consts: Buf<Addend> = Buf::new();
     for i in 0..t.consts.count() {
         let a = rows(&cx.hir.addends, t.consts)[i];
-        consts.push(Addend { negative: a.negative, value: const_named(cx, a.value) })
+        let value = const_named(cx, a.value, r, g)?;
+        consts.push(Addend { negative: a.negative, value })
     };
-    Term {
+    Some(Term {
         path: cx.types.names.id(&path),
         negative: t.negative,
         offset: t.offset,
         consts: cx.types.addends.id(&consts),
-    }
+    })
 }
 
-// Where in the payload the name `n` its guard binds is.
-fn payload(g: &Payload, n: Name) -> Option<List<Name>> {
-    for &(m, at) in &g.names { if m == n { return Some(at) } };
-    None
+// What the name `n` that its guard binds is.
+fn payload(g: &Payload, n: Name) -> Option<Bind> {
+    g.names.iter().find(|b| b.name == n).copied()
 }
 
 // The origins a borrowed result writes, each rooted at a parameter's Core W name.
@@ -264,9 +425,12 @@ pub fn origins(cx: &mut Cx, os: Span<hir::Origin>, r: Reading) -> Origins with
     for i in 0..os.count() {
         let o = rows(&cx.hir.origins, os)[i];
         let path: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, o.path));
+        uses::value(cx, path[0], o.at, r.params);
         path[0] = value(cx, path[0], r);
         let range = if let Some((lo, hi)) = o.range {
-            let (lo, hi) = (term(cx, lo, r, &None), term(cx, hi, r, &None));
+            let (Some(lo), Some(hi)) = (term(cx, lo, r, &None), term(cx, hi, r, &None)) else {
+                continue
+            };
             if is_next(lo, hi) { Range::At(lo) } else { Range::Span(lo, hi) }
         } else {
             Range::Whole

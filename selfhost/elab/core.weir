@@ -9,10 +9,13 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id, Table};
+use std::map::{HashMap};
 use ast::{BinOp, MatchMode, Mutability, RegionCap};
 use builtin::{Bits, Op};
+use elab::hir::{ExprId, Extent, NO_TEXT, PatId};
 use elab::name::{Name};
-use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, TyId, UNIT};
+use elab::numbers::{Renumber, To};
+use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, TyId, UNIT, WRONG};
 use table::{List, Span, rows};
 use token::{FloatTy, IntTy};
 
@@ -125,11 +128,15 @@ pub struct Pat: forget copy {
     pub data: DataId,
     pub variant: u32,
     pub binders: Span<Name>,
+    // The one written that it is.
+    pub at: Option<PatId> = None,
 }
 
 pub struct Arm: forget copy {
     pub pats: Span<Pat>,
     pub body: NodeId,
+    // What stands where its pattern does, where it is not at its body.
+    pub site: Option<ExprId> = None,
 }
 
 pub enum Domain: forget copy {
@@ -208,6 +215,7 @@ pub enum Node: forget copy {
     Break(Option<Name>, Option<NodeId>, Bool),
     Continue(Option<Name>),
     Uninit,
+    Hole(Name),
     FieldLoop(Name, Domain, BlockId),
     ReflectField(NodeId, Name),
     Reflect(Query),
@@ -216,6 +224,15 @@ pub enum Node: forget copy {
     VariantMatch(VariantMatch),
     // What waits for a type; `settle` leaves none (elab::settle).
     Waits(Waiting),
+}
+
+impl Node {
+    pub fn is_literal(&self) -> Bool {
+        match self {
+            Unit | Bool(_) | Int(_, _) | Float(_, _) | Char(_) | Str(_) | ByteStr(_) => true,
+            _ => false,
+        }
+    }
 }
 
 // A form chosen once inference is done.
@@ -258,12 +275,20 @@ pub enum Stmt: forget copy {
 pub struct Block: forget copy {
     pub stmts: Span<Stmt>,
     pub tail: Option<NodeId>,
+    // Its text, to its `}`, where the program writes one.
+    pub text: Extent,
+    // The expression it was made for.
+    pub site: Option<ExprId>,
 }
 
 pub struct Core {
     nodes: Table<NodeId, Node>,
     // Each node's type.
     tys: Table<NodeId, TyId>,
+    // The expression each was lowered from; none for one that no expression asked for.
+    sites: Table<NodeId, Option<ExprId>>,
+    // The expression being lowered, `sites` of the nodes made now.
+    pub site: Option<ExprId>,
     blocks: Table<BlockId, Block>,
     pub stmts: Buf<Stmt>,
     pub lists: Buf<NodeId>,
@@ -274,9 +299,34 @@ pub struct Core {
     pub arms: Buf<Arm>,
     pub pats: Buf<Pat>,
     pub names: Buf<Name>,
+    // What stands where a `let` is that is not where its value is, by the value; and the values, in
+    // the order they were added.
+    let_sites: HashMap<NodeId, ExprId>,
+    let_values: Buf<NodeId>,
     // The nodes that read a place the program wrote once a second time, in order: an assignment
     // `p op= e`, and the call of a range without an end, which reads its base's length.
     again: Buf<NodeId>,
+}
+
+// Every number of a node, a block or a list is of its own tables.
+impl Renumber for Core {
+    fn renumbers(&mut self, to: To) with Panic {
+        for i in self.nodes.ids() {
+            self.nodes.at_mut(i).renumbers(to);
+            self.tys.at_mut(i).renumbers(to);
+            self.sites.at_mut(i).renumbers(to)
+        };
+        for i in self.blocks.ids() { self.blocks.at_mut(i).renumbers(to) };
+        self.stmts.renumbers(to);
+        self.caps.renumbers(to);
+        self.inits.renumbers(to);
+        self.params.renumbers(to);
+        self.moves.renumbers(to);
+        self.arms.renumbers(to);
+        self.pats.renumbers(to);
+        self.names.renumbers(to);
+        for (_, e) in self.let_sites.iter_mut() { e.renumbers(to) }
+    }
 }
 
 // How long the tables were, to cut them back.
@@ -285,6 +335,7 @@ pub struct Mark: forget copy {
     pub blocks: u32,
     pub stmts: usize,
     lists: usize,
+    let_values: usize,
 }
 
 impl Core {
@@ -292,6 +343,8 @@ impl Core {
         Core {
             nodes: Table::new(),
             tys: Table::new(),
+            sites: Table::new(),
+            site: None,
             blocks: Table::new(),
             stmts: Buf::new(),
             lists: Buf::new(),
@@ -302,6 +355,8 @@ impl Core {
             arms: Buf::new(),
             pats: Buf::new(),
             names: Buf::new(),
+            let_sites: HashMap::new(),
+            let_values: Buf::new(),
             again: Buf::new(),
         }
     }
@@ -326,7 +381,17 @@ impl Core {
 
     pub fn mk(&mut self, n: Node, ty: TyId) -> NodeId with Alloc, Panic {
         self.nodes.push(n);
+        self.sites.push(self.site);
         self.tys.push(ty)
+    }
+
+    // Says that `n` is what `e` was lowered to, whatever lowering made it of.
+    pub fn stands_for(&mut self, n: NodeId, e: ExprId) with Panic {
+        *self.sites.at_mut(n) = Some(e)
+    }
+
+    pub fn site_of(&self, n: NodeId) -> Option<ExprId> with Panic {
+        *self.sites.at(n)
     }
 
     pub fn get(&self, n: NodeId) -> Node with Panic {
@@ -365,13 +430,14 @@ impl Core {
     pub fn wrap(&mut self, n: NodeId) -> NodeId with Alloc, Panic {
         let (form, ty) = (self.get(n), self.ty(n));
         let to = self.mk(form, ty);
+        *self.sites.at_mut(to) = self.site_of(n);
         if self.reads_again(n) { self.mark_again(to) };
         to
     }
 
     // A block of statements already in `stmts`.
     pub fn block(&mut self, stmts: Span<Stmt>, tail: Option<NodeId>) -> BlockId with Alloc, Panic {
-        self.blocks.push(Block { stmts, tail })
+        self.blocks.push(Block { stmts, tail, text: NO_TEXT, site: self.site })
     }
 
     pub fn block_of(&self, b: BlockId) -> Block with Panic {
@@ -379,7 +445,13 @@ impl Core {
     }
 
     pub fn set_block(&mut self, b: BlockId, stmts: Span<Stmt>, tail: Option<NodeId>) with Panic {
-        *self.blocks.at_mut(b) = Block { stmts, tail }
+        let to = self.blocks.at_mut(b);
+        *to = Block { stmts, tail, ..*to }
+    }
+
+    // Says that block `b` is written at `text`.
+    pub fn place_block(&mut self, b: BlockId, text: Extent) with Panic {
+        self.blocks.at_mut(b).text = text
     }
 
     pub fn stmt(&self, s: Span<Stmt>, i: usize) -> Stmt with Panic {
@@ -396,20 +468,54 @@ impl Core {
             blocks: self.blocks.next_id().0,
             stmts: self.stmts.len(),
             lists: self.lists.len(),
+            let_values: self.let_values.len(),
         }
+    }
+
+    // Has the `let` of `n` stand where that of the value `at`, or `at` itself, does.
+    pub fn place_let(&mut self, n: NodeId, at: ExprId) with Alloc {
+        self.let_sites.insert(n, at);
+        self.let_values.push(n)
+    }
+
+    pub fn let_site(&self, n: NodeId) -> Option<ExprId> {
+        self.let_sites.get(&n).copied()
     }
 
     // Forgets every node and block since `m`; the smaller lists they held stay, unread.
     pub fn cut(&mut self, m: Mark) with Free {
+        while m.let_values < self.let_values.len() {
+            if let Some(n) = self.let_values.pop() {
+                self.let_sites.remove(&n);
+            }
+        };
         while let Some(n) = self.again.last() {
             if n.0 < m.nodes { break };
             self.again.pop();
         };
         self.nodes.truncate(usize::from(m.nodes));
         self.tys.truncate(usize::from(m.nodes));
+        self.sites.truncate(usize::from(m.nodes));
         self.blocks.truncate(usize::from(m.blocks));
         self.stmts.truncate(m.stmts);
         self.lists.truncate(m.lists)
+    }
+
+    // Whether a node since `m` stands for what could not be read (`Cx::nothing`).
+    pub fn has_nothing(&self, m: Mark) -> Bool with Panic {
+        for k in m.nodes..self.count() {
+            if self.ty(NodeId(k)) == WRONG && self.get(NodeId(k)) is Node::Unit { return true }
+        };
+        false
+    }
+
+    // The local that place `n` is in.
+    pub fn root(&self, n: NodeId) -> Option<Name> with Panic {
+        match self.get(n) {
+            Node::Var(x) => Some(x),
+            Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) => self.root(b),
+            _ => None,
+        }
     }
 
     // Whether `n` is a place: what a borrow or an assignment takes as it is.

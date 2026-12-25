@@ -11,14 +11,114 @@ use elab::core;
 use elab::core::{BlockId, Callee, NewInit, Node, NodeId, Stmt, Written};
 use elab::cx::{Cx};
 use elab::emit_item::{fn_caps, item, limit, maybe, text, ty, tys};
-use elab::hir::{FileId};
-use elab::lose::{Lose, OneItem};
+use elab::hir;
+use elab::hir::{ExprId, Extent, FileId, Path};
+use elab::lose::{Halted, Lose, OneItem};
 use elab::name::{Name};
+use elab::naming;
+use elab::parts;
 use elab::prog::{Item, Order};
 use elab::reach::{Reached, is_implied};
-use elab::types::{EffectId};
+use elab::spot::{spot};
+use elab::types::{EffectId, Ty, TyId};
+use place::{NOWHERE, Place, Places};
 use refuse::{Refuse};
-use table::{Span, rows};
+use table::{List, Span, rows};
+
+// Says where the parts of the tree are.
+pub effect Placing {
+    // The number of `p`, of a declaration or of a part of one.
+    fallible fn place(p: Place) -> u32;
+    // The number of `p`, where that is not the place of the expression around: what is made until
+    // `leave(.1)` is there.
+    fallible fn enter(p: Place) -> Option<(u32, Place)>;
+    fn leave(around: Place);
+    // Says that the item made next is of file `file`.
+    fn within(file: u32);
+    // The number of `text` in the item's file, `NOWHERE` for `NO_TEXT`.
+    fallible fn here(text: Extent) -> u32;
+    // The numbers of a block's text, in the item's file, and of its `}`.
+    fallible fn block(text: Extent) -> (u32, u32);
+    // What `Hir::get` answers where the context emitted from is a copy without the text, and what
+    // `Cx::spelled` and `naming::segment_in` do. `None`: it has the text itself.
+    fallible fn written(e: ExprId) -> Option<hir::Expr>;
+    fallible fn spelled(n: Name, within: Place) -> Option<Place>;
+    fallible fn segment(f: FileId, p: Path, i: usize) -> Option<Place>;
+}
+
+// Numbers each place in `places`; `around`: that of the expression being made, in the item's file;
+// `of`: what the context emitted from is a copy of.
+handler Numbered(places: &mut Places, of: Option<&Cx>, mut around: Place) for Placing with
+    Alloc,
+    Panic,
+{
+    fallible fn written(e) {
+        let of = self.of?;
+        // One made since the copy was is no text's.
+        Some(if e.0 < of.hir.count() { of.hir.get(e) } else { hir::Expr::Unit })
+    }
+    fallible fn spelled(n, within) {
+        Some(self.of?.spelled(n, within))
+    }
+    fallible fn segment(f, p, i) {
+        Some(naming::segment_in(self.of?, f, p, i))
+    }
+    fallible fn place(p) {
+        self.places.add(p)
+    }
+    fn within(file) {
+        self.around = Place { file, lo: 0, hi: 0 }
+    }
+    fallible fn enter(p) {
+        if p == self.around { return None };
+        let around = self.around;
+        self.around = p;
+        Some((self.places.add(p), around))
+    }
+    fallible fn here(text) {
+        if text.hi == 0 { return NOWHERE };
+        self.places.add(Place { file: self.around.file, lo: text.lo, hi: text.hi })
+    }
+    fallible fn block(text) {
+        if text.hi == 0 { return (NOWHERE, NOWHERE) };
+        let at = Place { file: self.around.file, lo: text.lo, hi: text.hi };
+        (self.places.add(at), self.places.add(Place { lo: at.hi - 1, ..at }))
+    }
+    fn leave(around) {
+        self.around = around
+    }
+}
+
+// Puts every place of an item at `at`.
+handler Moved(at: Place) for Placing with outer: Placing {
+    fallible fn written(e) {
+        outer.written(e)
+    }
+    fallible fn spelled(n, within) {
+        outer.spelled(n, within)
+    }
+    fallible fn segment(f, p, i) {
+        outer.segment(f, p, i)
+    }
+    fallible fn place(_p) {
+        outer.place(self.at)
+    }
+    fn within(_file) {
+        outer.within(self.at.file)
+    }
+    fallible fn enter(_p) {
+        outer.enter(self.at)
+    }
+    fallible fn here(text) {
+        outer.here(if text.hi == 0 { text } else { Extent { lo: self.at.lo, hi: self.at.hi } })
+    }
+    fallible fn block(text) {
+        outer.block(if text.hi == 0 { text } else { Extent { lo: self.at.lo, hi: self.at.hi } })
+    }
+    fn leave(around) {
+        outer.leave(around)
+    }
+}
 
 // An item and where it is printed.
 struct Placed: forget copy {
@@ -29,6 +129,28 @@ struct Placed: forget copy {
 
 // The items of `r` not refused.
 pub fn emit(cx: &mut Cx, r: &Reached) -> ast::Program with Alloc, Panic, Refuse, Lose {
+    let places = Places::new();
+    let items = emit_items(cx, r, &mut places, false);
+    ast::Program { uses: Buf::new(), items, places }
+}
+
+// The items of `r`, their places added to `places`. `judged`: for the checker, to which a copy made for
+// a row is at the use that asks for it.
+pub fn emit_items(
+    cx: &mut Cx,
+    r: &Reached,
+    places: &mut Places,
+    judged: Bool,
+) -> Buf<ast::Item> with Alloc, Panic, Refuse, Lose {
+    if let Some((items, at)) = cx.made.take() {
+        *places = at;
+        return items
+    };
+    emit_each(cx, None, &ordered(cx, r), places, judged)
+}
+
+// The items of `r` that Core W has, in the order they are printed.
+pub fn ordered(cx: &Cx, r: &Reached) -> Buf<Item> with Alloc, Panic {
     let ranks = ranks(cx);
     let placed: Buf<Placed> = Buf::new();
     let implied = r.names_implied(cx);
@@ -43,17 +165,57 @@ pub fn emit(cx: &mut Cx, r: &Reached) -> ast::Program with Alloc, Panic, Refuse,
         let y = (b.rank, q.item, q.part, q.closure, kind(b.item), made(b.item));
         x < y
     });
-    let items: Buf<ast::Item> = Buf::new();
-    for &i in &declared(cx, &placed) {
+    declared(cx, &placed)
+}
+
+// `emit_items`, of `items`; `of`: what `cx` is a copy of, where it is one, which has the text.
+pub fn emit_each(
+    cx: &mut Cx,
+    of: Option<&Cx>,
+    items: &[Item],
+    places: &mut Places,
+    judged: Bool,
+) -> Buf<ast::Item> with Alloc, Panic, Refuse, Lose {
+    for f in 0..cx.scopes.len() {
+        let f = FileId(u32::try_from(f).expect("few files"));
+        if cx.scopes.module(f).std { places.lends(f.0) }
+    };
+    let out: Buf<ast::Item> = Buf::with_capacity(items.len());
+    for &i in items {
         let unit = name_of(cx, i);
+        cx.opens(i);
         cx.here.unit = unit;
+        let s = order_of(cx, i).and_then(|o| spot(cx, i, o));
+        cx.hir.site = s.map_or(START, |s| s.place());
+        // Its names are found again in the text it is of.
+        if let Some(s) = s {
+            cx.here.file = FileId(s.place().file)
+        } else if let Some(o) = order_of(cx, i) {
+            cx.here.file = FileId(o.file)
+        };
+        let cx = &*cx;
+        let copy = if judged { cx.prog.copies.get(&i) } else { None };
+        let from = places.upto(places.count());
         let ok = with OneItem {
-            items.push(item(cx, i));
+            with Halted;
+            with Numbered(&mut *places, of, Place { file: 0, lo: 0, hi: 0 });
+            if let Some(c) = copy {
+                with Moved(c.at) { out.push(item(cx, i, s)) }
+            } else {
+                out.push(item(cx, i, s))
+            };
             true
+        };
+        if let Some(c) = copy {
+            places.copied(from, c.note.clone(), origin(cx, c.of) ?? c.at, c.std)
         };
         if !ok { lose(cx.names.text(unit)) }
     };
-    ast::Program { uses: Buf::new(), items }
+    out
+}
+
+fn origin(cx: &Cx, i: Item) -> Option<Place> with Panic {
+    Some(spot(cx, i, order_of(cx, i)?)?.place())
 }
 
 // The items at `ps` in their order, but each effect after its parents, which the program may write
@@ -90,7 +252,7 @@ fn after_parents(cx: &Cx, e: EffectId, left: &mut HashSet<EffectId>, out: &mut B
 fn kind(i: Item) -> u32 {
     match i {
         Item::Effect(_) => 0,
-        Item::Limit(_) => 1,
+        Item::Limit(_) | Item::Row(_) => 1,
         Item::Data(_) | Item::Variant(_, _) => 2,
         Item::Fn(_) => 3,
         Item::Handler(_) => 4,
@@ -111,21 +273,22 @@ fn made(i: Item) -> u32 {
 
 // Each file's place: the program's as loaded, then std's by the bytes of their names.
 fn ranks(cx: &Cx) -> Buf<u32> with Alloc, Panic {
-    let files: Buf<u32> = Buf::new();
-    for i in 0..u32::try_from(cx.scopes.len()).expect("few files") { files.push(i) };
-    sort_by(&mut files[..], |a, b| {
-        let (x, y) = (cx.scopes.module(FileId(*a)), cx.scopes.module(FileId(*b)));
-        if x.std != y.std { return y.std };
-        if !x.std { return *a < *b };
-        cx.names.text(x.path) < cx.names.text(y.path)
-    });
+    let files = cx.scopes.ordered(&cx.names, false);
     let out: Buf<u32> = Buf::new();
-    for _ in &files { out.push(0) };
+    out.resize(files.len(), 0);
     for &f in &files, k in 0u32.. { out[usize::from(f)] = k };
     out
 }
 
-// Where item `i` is; none for one of the prelude, which is not printed.
+// Where an item is that has no place of its own.
+const START: Place = Place { file: 0, lo: 0, hi: 0 };
+
+// Where item `i` is, which what lowering makes of no expression is said to be at.
+pub fn item_place(cx: &Cx, i: Item) -> Place with Panic {
+    order_of(cx, i).and_then(|o| spot(cx, i, o)).map_or(START, |s| s.place())
+}
+
+// The order of item `i`; none for one of the prelude, which is not printed.
 pub fn order_of(cx: &Cx, i: Item) -> Option<Order> with Panic {
     let o = match i {
         Item::Fn(f) => cx.prog.fn_of(f).order,
@@ -134,6 +297,7 @@ pub fn order_of(cx: &Cx, i: Item) -> Option<Order> with Panic {
         Item::Handler(h) => cx.prog.handler(h).order,
         Item::Const(c) => cx.prog.const_of(c).order,
         Item::Limit(l) => cx.prog.limits.at(l).order,
+        Item::Row(r) => cx.prog.named_rows.at(r).order,
         Item::Variant(d, _) => cx.prog.data(d).order,
         Item::Canon(c) => cx.prog.canon(c).order,
         Item::Builtin(_) => return None,
@@ -149,6 +313,7 @@ pub fn name_of(cx: &Cx, i: Item) -> Name with Panic {
         Item::Handler(h) => cx.prog.handler(h).core,
         Item::Const(c) => cx.prog.const_of(c).core,
         Item::Limit(l) => cx.prog.limits.at(l).core,
+        Item::Row(r) => cx.prog.named_rows.at(r).core,
         Item::Variant(d, k) => cx.prog.variant(d, k).core,
         // It has none: its trait's.
         Item::Canon(c) => cx.prog.effect(cx.prog.canon(c).effect).core,
@@ -156,43 +321,76 @@ pub fn name_of(cx: &Cx, i: Item) -> Name with Panic {
     }
 }
 
-pub fn block(cx: &Cx, b: BlockId) -> ast::Block with Alloc, Panic, Refuse {
+pub fn block(cx: &Cx, b: BlockId) -> ast::Block with Alloc, Panic, Placing, Refuse {
     let b = cx.core.block_of(b);
     let stmts: Buf<ast::Stmt> = Buf::new();
     for &s in rows(&cx.core.stmts, b.stmts) {
         stmts.push(match s {
             Stmt::Let(name, how, n) => {
                 let of = if let Written::Yes(t) = how { Some(Box::new(ty(cx, t))) } else { None };
-                let name = text(cx, name);
-                ast::Stmt::Let(Box::new(ast::LetStmt { name, ty: of, init: expr(cx, n) }))
+                let (whole, ty_line) = let_place(cx, n);
+                // Its value says where it is itself, as not every reader of the tree goes by the
+                // place of a `let`.
+                let (line, around) = match whole {
+                    Some(p) if p != cx.node_place(n) => match enter(p) {
+                        Some((line, around)) => (line, Some(around)),
+                        None => (place(p), None),
+                    },
+                    Some(p) => (place(p), None),
+                    None => (NOWHERE, None),
+                };
+                let (name, init) = (text(cx, name), expr(cx, n));
+                if let Some(p) = around { leave(p) };
+                ast::Stmt::Let(Box::new(ast::LetStmt { name, ty: of, init, line, ty_line }))
             },
             Stmt::Expr(n) => ast::Stmt::Expr(expr(cx, n)),
         })
     };
     let tail = b.tail.map(|n| Box::new(expr(cx, n)));
-    ast::Block { stmts, tail }
+    // One that lowering made is where what it was made for is.
+    let (line, end) = match b.site {
+        Some(e) if b.text.hi == 0 => {
+            let n = place(cx.hir.place(e));
+            (n, n)
+        },
+        _ => Placing.block(b.text),
+    };
+    ast::Block { stmts, tail, line, end }
 }
 
-fn cap(cx: &Cx, c: core::Cap) -> CapArg with Alloc, Panic {
+// Where the `let` of `value` is, and its type: its value where lowering made it.
+fn let_place(cx: &Cx, value: NodeId) -> (Option<Place>, u32) with Panic, Placing {
+    let site = cx.core.let_site(value).or(cx.core.site_of(value));
+    let of = site ?? return (None, NOWHERE);
+    let Some(l) = cx.hir.let_of(of) else { return (Some(cx.hir.place(of)), NOWHERE) };
+    (Some(l.whole), l.ty.map_or(NOWHERE, |t| place(cx.hir.ty_place(t))))
+}
+
+// Capability `c`, whose place is `at`'s number.
+fn cap(cx: &Cx, c: core::Cap, at: u32) -> CapArg with Alloc, Panic {
     match c {
-        core::Cap::Name(n) => CapArg::Name(text(cx, n)),
-        core::Cap::Region(n, k) => CapArg::Region(text(cx, n), k),
+        core::Cap::Name(n) => CapArg::Name(text(cx, n), at),
+        core::Cap::Region(n, k) => CapArg::Region(text(cx, n), k, at),
     }
 }
 
-fn cap_args(cx: &Cx, cs: Span<core::Cap>) -> Buf<CapArg> with Alloc, Panic {
+// The capabilities `cs` that `n` is given.
+fn cap_args(cx: &Cx, n: NodeId, cs: Span<core::Cap>) -> Buf<CapArg> with Alloc, Panic, Placing {
     let out: Buf<CapArg> = Buf::new();
-    for &c in rows(&cx.core.caps, cs) { out.push(cap(cx, c)) };
+    for &c in rows(&cx.core.caps, cs), i in 0usize.. {
+        out.push(cap(cx, c, parts::cap(cx, n, i, cs.count())))
+    };
     out
 }
 
-fn exprs(cx: &Cx, ns: Span<NodeId>) -> Buf<Expr> with Alloc, Panic, Refuse {
+fn exprs(cx: &Cx, ns: Span<NodeId>) -> Buf<Expr> with Alloc, Panic, Placing, Refuse {
     let out: Buf<Expr> = Buf::new();
     for &n in rows(&cx.core.lists, ns) { out.push(expr(cx, n)) };
     out
 }
 
-fn arm(cx: &Cx, a: core::Arm) -> ast::MatchArm with Alloc, Panic, Refuse {
+// Arm `a` of the `match` at `n`.
+fn arm(cx: &Cx, n: NodeId, a: core::Arm) -> ast::MatchArm with Alloc, Panic, Placing, Refuse {
     let pats: Buf<ast::VariantPat> = Buf::new();
     for p in rows(&cx.core.pats, a.pats) {
         let binders: Buf<String> = Buf::new();
@@ -205,16 +403,50 @@ fn arm(cx: &Cx, a: core::Arm) -> ast::MatchArm with Alloc, Panic, Refuse {
                 cx.prog.variant(p.data, p.variant).core,
             ), !binders.is_empty()),
         };
-        pats.push(ast::VariantPat { variant, binders, has_parens })
+        let (line, binders_line) = if let Some(at) = p.at {
+            let whole = cx.hir.pat_place(at);
+            let line = place(whole);
+            let first = NOWHERE;
+            for i in 0..binders.len() {
+                let k = place(whole);
+                if i == 0 { first = k }
+            };
+            (line, first)
+        } else {
+            (NOWHERE, NOWHERE)
+        };
+        pats.push(ast::VariantPat { variant, binders, has_parens, line, binders_line })
     };
-    ast::MatchArm { pats, body: expr(cx, a.body) }
+    let (whole, body) = (cx.node_place(n), cx.node_place(a.body));
+    // What takes a value apart for a literal around it has no arm of its own.
+    let around = body.lo < whole.lo && whole.hi <= body.hi;
+    let line = match a.site {
+        Some(e) => place(cx.hir.place(e)),
+        None => value_place(cx, if around { n } else { a.body }),
+    };
+    ast::MatchArm { pats, body: expr(cx, a.body), line }
 }
 
-fn boxed(cx: &Cx, n: NodeId) -> Box<Expr> with Alloc, Panic, Refuse {
+// Where what an arm or a field answers is, as the arm and the field are.
+fn value_place(cx: &Cx, n: NodeId) -> u32 with Panic, Placing {
+    let of = cx.core.site_of(n) ?? return NOWHERE;
+    place(cx.hir.place(of))
+}
+
+fn boxed(cx: &Cx, n: NodeId) -> Box<Expr> with Alloc, Panic, Placing, Refuse {
     Box::new(expr(cx, n))
 }
 
-fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
+// The expression at `n`, with its place where that is not the one around it.
+fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Placing, Refuse {
+    let Some(site) = cx.core.site_of(n) else { return form(cx, n) };
+    let Some((at, around)) = enter(cx.hir.place(site)) else { return form(cx, n) };
+    let e = form(cx, n);
+    leave(around);
+    Expr::At(at, Box::new(e))
+}
+
+fn form(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Placing, Refuse {
     match cx.core.get(n) {
         Node::Unit => Expr::Unit,
         Node::Bool(b) => Expr::Bool(b),
@@ -231,13 +463,15 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
         Node::Variant(d, i) => Expr::Var(text(cx, cx.prog.variant(d, i).core)),
         Node::Const(c) => Expr::Const(text(cx, cx.prog.const_of(c).core)),
         Node::Struct(d, ts, fs) => {
-            let (name, fields) = (text(cx, cx.prog.data(d).core), inits(cx, fs));
-            Expr::StructLit(Box::new(ast::StructLitExpr { name, targs: tys(cx, ts), fields }))
+            let (name, fields) = (text(cx, cx.prog.data(d).core), inits(cx, n, fs));
+            let targs_line = targs_line(cx, n, ts);
+            let targs = tys(cx, ts);
+            Expr::StructLit(Box::new(ast::StructLitExpr { name, targs, fields, targs_line }))
         },
         Node::Array(es) => Expr::ArrayLit(exprs(cx, es)),
         Node::Field(b, f) => Expr::Field(boxed(cx, b), text(cx, f)),
         Node::Borrow(m, x) => Expr::Borrow(m, boxed(cx, x)),
-        Node::Deref(x, cs) => Expr::Deref(boxed(cx, x), cap_args(cx, cs)),
+        Node::Deref(x, cs) => Expr::Deref(boxed(cx, x), cap_args(cx, n, cs)),
         Node::Assign(p, v) => Expr::Assign(boxed(cx, p), boxed(cx, v)),
         Node::Call(c) => {
             let callee = match c.callee {
@@ -250,7 +484,8 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
                 Box::new(ast::Call {
                     callee,
                     targs: tys(cx, c.targs),
-                    caps: cap_args(cx, c.caps),
+                    targs_line: targs_line(cx, n, c.targs),
+                    caps: cap_args(cx, n, c.caps),
                     args: exprs(cx, c.args),
                 }),
             )
@@ -266,7 +501,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
         Node::Discard(x) => Expr::Discard(text(cx, x)),
         Node::Forget(x) => Expr::Forget(text(cx, x)),
         Node::Destroy(cs, x) => {
-            let caps = cs.map(|cs| cap_args(cx, cs));
+            let caps = cs.map(|cs| cap_args(cx, n, cs));
             Expr::Destroy(Box::new(ast::DestroyExpr { caps, var: text(cx, x) }))
         },
         Node::Event(x) => Expr::Event(boxed(cx, x)),
@@ -278,6 +513,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
                 Box::new(ast::ForExpr {
                     label: maybe(cx, label),
                     var: text(cx, var),
+                    var_line: parts::name(cx, n, var),
                     lo: boxed(cx, lo),
                     hi: boxed(cx, hi),
                     inclusive,
@@ -294,7 +530,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
         Node::Abort(x) => Expr::Abort(boxed(cx, x)),
         Node::Match(m, x, arms) => {
             let out: Buf<ast::MatchArm> = Buf::new();
-            for &a in rows(&cx.core.arms, arms) { out.push(arm(cx, a)) };
+            for &a in rows(&cx.core.arms, arms) { out.push(arm(cx, n, a)) };
             Expr::Match(m, boxed(cx, x), out)
         },
         Node::Return(x, _) => { Expr::Return(x.map(|x| boxed(cx, x))) },
@@ -304,10 +540,18 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
         },
         Node::Continue(l) => Expr::Continue(maybe(cx, l)),
         Node::Uninit => Expr::Uninit,
+        Node::Hole(x) => {
+            // Where nothing fixes its type it has none, and agrees with any.
+            let t = match cx.types.get(cx.ty(n)) {
+                Ty::Wrong | Ty::Never => None,
+                _ => Some(Box::new(ty(cx, cx.ty(n)))),
+            };
+            Expr::Hole(text(cx, x), t)
+        },
         Node::New(w) => {
             let (name, init) = match w.init {
                 NewInit::Struct(d, fs) => {
-                    (text(cx, cx.prog.data(d).core), ast::NewInit::Struct(inits(cx, fs)))
+                    (text(cx, cx.prog.data(d).core), ast::NewInit::Struct(inits(cx, n, fs)))
                 },
                 NewInit::Variant(d, i, es) => {
                     let es = es.map(|es| exprs(cx, es));
@@ -315,16 +559,19 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
                 },
                 NewInit::Value(x) => (String::new(), ast::NewInit::Value(boxed(cx, x))),
             };
-            let cap = cap(cx, w.cap);
-            Expr::New(Box::new(ast::NewExpr { cap, name, targs: tys(cx, w.targs), init }))
+            let cap = cap(cx, w.cap, parts::cap(cx, n, 0, 1));
+            let (targs_line, targs) = (targs_line(cx, n, w.targs), tys(cx, w.targs));
+            Expr::New(Box::new(ast::NewExpr { cap, name, targs, init, targs_line }))
         },
         Node::With(w) => {
             Expr::With(
                 Box::new(ast::WithExpr {
                     cap: text(cx, w.cap),
                     handler: text(cx, cx.prog.handler(w.handler).core),
+                    handler_line: parts::handler(cx, n),
                     targs: tys(cx, w.targs),
-                    caps: cap_args(cx, w.caps),
+                    targs_line: targs_line(cx, n, w.targs),
+                    caps: cap_args(cx, n, w.caps),
                     args: exprs(cx, w.args),
                     body: block(cx, w.body),
                 }),
@@ -336,7 +583,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
                     cap: text(cx, w.cap),
                     effect: text(cx, cx.prog.effect(w.effect).core),
                     targs: tys(cx, w.targs),
-                    caps: cap_args(cx, w.caps),
+                    caps: cap_args(cx, n, w.caps),
                     body: block(cx, w.body),
                 }),
             )
@@ -349,13 +596,16 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
             Expr::Within(Box::new(ast::WithinExpr { bound, body: block(cx, b) }))
         },
         Node::OnAbort(x, g) => {
-            Expr::OnAbort(Box::new(ast::OnAbortExpr { body: expr(cx, x), guard: guard(cx, g) }))
+            let guard_line = parts::guard(cx, n, g);
+            let (body, guard) = (expr(cx, x), guard(cx, g));
+            Expr::OnAbort(Box::new(ast::OnAbortExpr { body, guard, guard_line }))
         },
         Node::Closure(k) => {
             let rparams: Buf<String> = Buf::new();
             for &r in cx.types.names.at(k.regions) { rparams.push(text(cx, r)) };
             let params: Buf<ast::Param> = Buf::new();
-            for q in rows(&cx.core.params, k.params) {
+            for q in rows(&cx.core.params, k.params), i in 0usize.. {
+                let (line, ty_line) = parts::param(cx, n, i);
                 let held = ast::Held::No;
                 let of = ty(cx, q.ty);
                 let name = text(cx, q.name);
@@ -366,23 +616,28 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
                     keep: false,
                     mutable: false,
                     out: false,
+                    line,
+                    ty_line,
                 })
             };
             let moves: Buf<ast::Moved> = Buf::new();
-            for m in rows(&cx.core.moves, k.moves) {
+            for m in rows(&cx.core.moves, k.moves), i in 0usize.. {
                 let guard = m.guard.map(|g| guard(cx, g));
-                moves.push(ast::Moved { name: text(cx, m.name), guard })
+                let line = parts::moved(cx, n, i);
+                moves.push(ast::Moved { name: text(cx, m.name), guard, line })
             };
             let (row, ret, body) = (fn_caps(cx, k.caps), ty(cx, k.ret), block(cx, k.body));
             Expr::Closure(Box::new(ast::Closure { rparams, caps: row, params, ret, body, moves }))
         },
         Node::Dyn(c, m, h, k) => {
-            let (cap, closure) = (cap(cx, c), expr(cx, k));
+            let (cap, closure) = (cap(cx, c, NOWHERE), expr(cx, k));
             Expr::Dyn(Box::new(ast::DynExpr { cap, mutability: m, holds: h, closure }))
         },
-        Node::Par { cap, var, n, body } => {
-            let (cap, var, n) = (text(cx, cap), text(cx, var), expr(cx, n));
-            Expr::Par(Box::new(ast::ParExpr { cap, var, n, body: block(cx, body) }))
+        Node::Par { cap: c, var: x, n: width, body } => {
+            let (cap, var, width) = (text(cx, c), text(cx, x), expr(cx, width));
+            let (cap_line, var_line) = (parts::name(cx, n, c), parts::name(cx, n, x));
+            let body = block(cx, body);
+            Expr::Par(Box::new(ast::ParExpr { cap, var, n: width, body, cap_line, var_line }))
         },
         Node::FieldLoop(x, d, b) => {
             let (var, domain) = (text(cx, x), domain(cx, d));
@@ -418,15 +673,27 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
     }
 }
 
-fn inits(cx: &Cx, fs: Span<core::Init>) -> Buf<ast::FieldInit> with Alloc, Panic, Refuse {
+fn targs_line(cx: &Cx, n: NodeId, ts: List<TyId>) -> u32 with Panic, Placing {
+    parts::targs(cx, n, cx.types.tys(ts).len())
+}
+
+// The fields `fs` that literal `n` gives.
+fn inits(cx: &Cx, n: NodeId, fs: Span<core::Init>) -> Buf<ast::FieldInit> with
+    Alloc,
+    Panic,
+    Placing,
+    Refuse,
+{
     let out: Buf<ast::FieldInit> = Buf::new();
-    for f in rows(&cx.core.inits, fs) {
-        out.push(ast::FieldInit { name: text(cx, f.name), value: expr(cx, f.value) })
+    for f in rows(&cx.core.inits, fs), i in 0usize.. {
+        let named = parts::field(cx, n, i, f.name);
+        let line = if named == NOWHERE { value_place(cx, f.value) } else { named };
+        out.push(ast::FieldInit { name: text(cx, f.name), value: expr(cx, f.value), line })
     };
     out
 }
 
-fn guard(cx: &Cx, g: core::Guard) -> ast::Guard with Alloc, Panic, Refuse {
+fn guard(cx: &Cx, g: core::Guard) -> ast::Guard with Alloc, Panic, Placing, Refuse {
     match g {
         core::Guard::Block(b) => ast::Guard::Block(block(cx, b)),
         core::Guard::Canonical(x) => ast::Guard::Canonical(text(cx, x)),

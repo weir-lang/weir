@@ -1,0 +1,290 @@
+// What a Core W file imports of std (docs/syntax.md "Modules"), as Core W's tree: the items its `use`
+// lines name and those their declarations reach. A function of std stands by its header and by what
+// its module's `.iface` publishes of it, as an impl's clauses and a `drop` do by their declarations,
+// so none of their bodies is lowered: each is empty here. A `const` has its value, and a handler the
+// file names its clauses, of which nothing is published.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use ast;
+use ast::{Use};
+use many::{Many};
+use elab::core::{BlockId, FnId};
+use elab::cx::{Cx};
+use elab::drops::{all};
+use elab::emit::{emit};
+use elab::given::{given};
+use elab::hir::{FileId};
+use elab::load::{Source, load};
+use elab::lose::{Lose};
+use elab::name::{Name};
+use elab::prog::{Item};
+use elab::reach::{Reached, reach_from, reach_heads};
+use elab::rows::{instantiate};
+use elab::share::{share};
+use elab::sig::{declare};
+use place::{Places};
+use refuse::{Refuse, refuse_name};
+use table::{Span};
+use word::{first_word};
+
+// What a `use` line reaches: its items, and the published entry of each function among them.
+pub struct Heads {
+    pub prog: ast::Program,
+    // The lines under each one's header, by its Core W name.
+    pub entries: Buf<Entry>,
+    // The `impl`s left out for a fault, whose want is no fault of its own: the trait, and the struct or
+    // the enum each is for, where it is for one.
+    pub absent: Buf<(String, Option<String>)>,
+}
+
+impl Heads {
+    // What a file with no `use` line reaches.
+    pub fn none() -> Heads with Alloc {
+        Heads::of(ast::Program { uses: Buf::new(), items: Buf::new(), places: Places::new() })
+    }
+
+    // Those of `prog`, of which nothing is published.
+    pub fn of(prog: ast::Program) -> Heads with Alloc {
+        Heads { prog, entries: Buf::new(), absent: Buf::new() }
+    }
+
+    // Whether each function stands by an entry of its own signature, where it is held to one.
+    pub fn is_published(&self) -> Bool {
+        self.entries.iter().all(|e| e.stands is Stands::Published)
+    }
+
+    // Takes function `name` out of `p`, whose callers are to read its signature alone: where it was.
+    pub fn takes(&mut self, p: &mut ast::Program, name: &[u8]) -> Option<usize> with Alloc, Panic {
+        self.entries.push(Entry::bare(name, Published));
+        let at = p.items.iter().position(
+            |i| match i {
+                ast::Item::Fn(f) => f.name.as_bytes() == name,
+                _ => false,
+            },
+        )?;
+        self.prog.items.push(p.items.remove(at));
+        Some(at)
+    }
+}
+
+pub struct Entry {
+    pub name: Buf<u8>,
+    // Its header in the file, to be held to its signature; empty where it is not, std's being its own
+    // suite's to judge.
+    pub header: Buf<u8>,
+    pub lines: Buf<u8>,
+    pub stands: Stands,
+}
+
+// By what a function without a body stands.
+pub enum Stands: forget copy {
+    // The lines of its entry, or its signature alone where it has none.
+    Published,
+    // Its signature alone: its module's `.iface` has no entry of it, or
+    Unpublished,
+    // has one of another signature.
+    Stale,
+}
+
+impl Entry {
+    // Of a function that stands by its signature.
+    pub fn bare(name: &[u8], stands: Stands) -> Entry with Alloc {
+        Entry { name: Buf::from_slice(name), header: Buf::new(), lines: Buf::new(), stands }
+    }
+}
+
+// The path of the program that is the `use` lines alone.
+const IMPORTS: &[u8] = b"imports.weir";
+
+// Serves the imports' text, and of the files std's alone: a package around is not the file's.
+handler Imports(text: &Buf<u8>) for Source with Source, Alloc {
+    fallible fn read(path, to) {
+        if path == IMPORTS {
+            to.extend_from_slice(self.text);
+            true
+        } else {
+            path.starts_with(b"std/") && read(path, to)
+        }
+    }
+}
+
+// What `uses` reach of std. A module or an item std does not have is refused.
+pub fn heads(cx: &mut Cx, uses: &Buf<Use>) -> Heads with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let roots = named(cx, uses);
+    let r = reach_heads(cx, &roots);
+    instantiate(cx, &mut r);
+    share(cx);
+    all(cx, &r.items);
+    // What std does not publish, no rule asks for.
+    let entries = published(cx, &r);
+    for &i in &r.items { hollow(cx, i) };
+    Heads { entries, ..Heads::of(emit(cx, &r)) }
+}
+
+// What `uses` reach of std with the bodies `heads` leaves out, for what runs them.
+pub fn bodies(cx: &mut Cx, uses: &Buf<Use>) -> ast::Program with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let roots = named(cx, uses);
+    let r = reach_from(cx, &roots);
+    instantiate(cx, &mut r);
+    share(cx);
+    all(cx, &r.items);
+    emit(cx, &r)
+}
+
+// The items `uses` name, std and all it loads declared.
+fn named(cx: &mut Cx, uses: &Buf<Use>) -> Buf<Item> with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let text = imports(uses);
+    given(cx);
+    with Imports(&text) { load(cx, IMPORTS) };
+    declare(cx);
+    let roots: Buf<Item> = Buf::new();
+    for u in uses {
+        for i in &u.items {
+            let n = cx.names.of(i.core.as_bytes());
+            let of = cx.prog.item(n) ?? refuse_name(
+                "an import std does not have,",
+                i.core.as_bytes(),
+                b"",
+            );
+            roots.push(of)
+        }
+    };
+    roots
+}
+
+// `uses` as a surface program that loads the same modules.
+fn imports(uses: &Buf<Use>) -> Buf<u8> with Alloc {
+    let text: Buf<u8> = Buf::new();
+    for u in uses {
+        text.extend_from_str("use ");
+        for s in &u.path, i in 0.. {
+            if i != 0 { text.extend_from_str("::") };
+            text.extend_from_slice(s.as_bytes())
+        };
+        text.extend_from_str("::{};\n")
+    };
+    text
+}
+
+// Gives each body of `i` left out an empty block.
+pub fn hollow(cx: &mut Cx, i: Item) with Alloc, Panic {
+    cx.opens(i);
+    let none: BlockId = cx.core.block(Span::none(), None);
+    match i {
+        Item::Fn(f) => {
+            let f = cx.prog.fns.at_mut(f);
+            f.body = f.body.or(Some(none))
+        },
+        Item::Data(d) => {
+            let d = cx.prog.datas.at_mut(d);
+            if let Some(g) = &mut d.drop { g.body = g.body.or(Some(none)) }
+        },
+        Item::Handler(h) => {
+            let cs = cx.prog.handler(h).clauses;
+            for c in &mut cx.prog.clauses[usize::from(cs.at)..usize::from(cs.at + cs.len)] {
+                c.body = c.body.or(Some(none))
+            }
+        },
+        _ => (),
+    }
+}
+
+// The entries of the functions of `r` left without a body, each read off its module's `.iface`.
+pub fn published(cx: &Cx, r: &Reached) -> Buf<Entry> with Alloc, Panic, Source {
+    let by_file: HashMap<u32, Buf<FnId>> = HashMap::new();
+    for &i in &r.items {
+        let Item::Fn(g) = i else { continue };
+        if cx.prog.is_lost(i) { continue };
+        let f = cx.prog.fn_of(g);
+        if f.body.is_some() || f.linkage.is_some() { continue };
+        by_file.get_or_insert_with(f.file.0, || Buf::new()).push(g)
+    };
+    let out: Buf<Entry> = Buf::new();
+    for (&f, fns) in &by_file {
+        let text: Buf<u8> = Buf::new();
+        let std = cx.scopes.module(FileId(f)).std;
+        let name = cx.hir.sources.at(f).name.as_bytes();
+        let path: Buf<u8> = Buf::new();
+        if std {
+            path.extend_from_str("std/");
+            name = name.strip_prefix(b"<std>/") ?? name
+        };
+        path.extend_from_slice(name.strip_suffix(b".weir") ?? name);
+        path.extend_from_str(".iface");
+        let before = out.len();
+        if read(&path, &mut text) { entries(cx, &text, fns, !std, &mut out) };
+        if std { continue };
+        for &g in fns {
+            let f = cx.prog.fn_of(g);
+            let name = cx.names.text(f.core);
+            if !f.public || out[before..].iter().any(|e| e.name.as_bytes() == name) { continue };
+            out.push(Entry::bare(name, Unpublished))
+        }
+    };
+    out
+}
+
+// Adds the entries that `text` has of `fns`, each with its header where it is `held` to it: of a
+// function copied for a row (elab::rows), that of the one it was copied from.
+fn entries(cx: &Cx, text: &[u8], fns: &Buf<FnId>, held: Bool, out: &mut Buf<Entry>) with
+    Alloc,
+    Panic,
+{
+    let from = out.len();
+    for line in text.lines() {
+        if let Some(l) = line.strip_prefix(b"  ") {
+            for e in &mut out[from..] {
+                e.lines.extend_from_slice(l);
+                e.lines.push(b'\n')
+            };
+            continue
+        };
+        from = out.len();
+        let name = declared(line) ?? continue;
+        for &g in fns {
+            let n = cx.names.text(cx.prog.fn_of(g).core);
+            if n != name && copied(n) != Some(name) { continue };
+            let e = Entry::bare(n, Published);
+            if held && n == name { e.header.extend_from_slice(line) };
+            out.push(e)
+        }
+    }
+}
+
+// What `name` was copied from, where it is a copy's: `f__row_0_1`.
+fn copied(name: &[u8]) -> Option<&[u8]> with Panic {
+    Some(&name[..std::bytes::find(name, b"__row_")?])
+}
+
+// The name of the function whose header `line` is.
+fn declared(line: &[u8]) -> Option<&[u8]> {
+    let l = line.strip_prefix(b"pub ")?;
+    let l = l.strip_prefix(b"const ") ?? l;
+    let l = (l.strip_prefix(b"unsafe ") ?? l).strip_prefix(b"fn ")?;
+    Some(first_word(l))
+}

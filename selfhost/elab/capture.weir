@@ -14,23 +14,32 @@ use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
 use ast::{Destr, MatchMode, Mutability};
 use elab::cap;
+use elab::cap::{STORED, in_stored};
 use elab::closure::{binder, blanks};
 use elab::core;
 use elab::core::{BlockId, Cap, HandlerId, Mark, Node, NodeId, Waiting};
-use elab::cx::{Bound, Callback, Capture, Closing, Cx, Loop, Mode};
+use elab::cx::{Bound, Callback, Capture, Closing, Cx, Instance, Loop, Mode};
+use elab::fail::{settle_tries};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Expr};
 use elab::lower::{block_here, scoped, written};
-use elab::name::{ALLOC, CALL, FREE, Fresh, Name, SELF_PARAM, SELF_PARAM_TY, SELF_TY};
+use elab::name::{ALLOC, CALL, FREE, Fresh, Name, OPTION, RESULT, SELF, SELF_PARAM, SELF_PARAM_TY};
+use elab::name::{SELF_TY};
 use elab::number::{number};
 use elab::place::{is_copy};
 use elab::prog::{CanonId};
-use elab::prog::{Answer, Canon, Clause, Data, Field, Handler, HandlerText, Held, Param, Shape};
+use elab::prog::{Answer, Canon, Clause, Data, Field, Handler, HandlerText, Param, Shape};
 use elab::prog::{Sort, TParam};
 use elab::rowtab;
 use elab::rowtab::{Has, RowImpl, Slot, closure_stand_in, has_row};
+use elab::show;
+use elab::show::{shown};
+use elab::traits::{plain};
 use elab::types::{CapParam, DataId, EffectId, NO_BOUND, NO_TYS, Region, Ty, TyId};
+use elab::uses;
 use elab::walk::{Part, under};
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 
@@ -58,20 +67,49 @@ pub fn closure(cx: &mut Cx, c: hir::Closure, at: Callback, want: Option<TyId>) -
     let of: Buf<TyId> = Buf::from_slice(cx.types.tys(at.args));
     let n = of.len() - 1;
     let ret = of[n];
+    // The trait, as its bound is told of.
+    let bound = show::name(cx, cx.prog.effect(at.of).name);
+    if c.regions.len != 0 || c.row.is_some() || c.moves.len != 0 {
+        cx.fault(
+            Rule::Type,
+            cx.hir.site,
+            f"a closure passed for an `{bound}` bound writes no region parameters, row or `move(…)` list; {STORED}",
+        )
+    };
+    if c.params.count() != n - 1 {
+        return cx.wrong(
+            Rule::Type,
+            f"this closure takes {c.params.count()} parameters; the bound `{bound}` takes {n - 1}",
+        )
+    };
     for i in 0..c.params.count() {
-        if let Some(t) = rows(&cx.hir.binders, c.params)[i].1 {
-            let t = written(cx, t);
-            cx.unify(of[i + 1], t);
+        if let Some(e) = rows(&cx.hir.binders, c.params)[i].1 {
+            let t = written(cx, e);
+            if cx.unify(of[i + 1], t) { continue };
+            let (t, wants) = (shown(cx, t), shown(cx, of[i + 1]));
+            cx.fault(
+                Rule::Type,
+                cx.hir.ty_place(e),
+                f"this parameter is written `{t}`, but the bound `{bound}` passes it `{wants}`",
+            )
         }
     };
-    if let Some(t) = c.ret {
-        let t = written(cx, t);
-        cx.unify(ret, t);
+    if let Some(e) = c.ret {
+        let t = written(cx, e);
+        if !cx.unify(ret, t) {
+            let (t, wants) = (shown(cx, t), shown(cx, ret));
+            cx.fault(
+                Rule::Type,
+                cx.hir.ty_place(e),
+                f"this closure's result is written `{t}`, but the bound `{bound}` wants `{wants}`",
+            )
+        }
     };
     let from = cx.core.mark();
     let held: Buf<Capture> = Buf::new();
     let params: Buf<Param> = Buf::new();
-    let (body, stands) = enclosed(cx, c, &of, &mut held, &mut params);
+    let (body, stands) = enclosed(cx, c, &of, &bound, &mut held, &mut params);
+    names_state(cx, from);
     let used: Buf<Name> = Buf::new();
     named_caps(cx, from, &mut used);
     frees(cx, from, &of[1..n], &mut stands, &mut used);
@@ -87,12 +125,21 @@ pub fn closure(cx: &mut Cx, c: hir::Closure, at: Callback, want: Option<TyId>) -
             reserve: false,
         })
     };
-    let captures: Buf<Capture> = Buf::new();
-    uses(cx, Part::Block(body), At::Value, &held, &mut captures);
+    let u = Uses { held, found: Buf::new(), moved: Buf::new() };
+    uses(cx, Part::Block(body), At::Value, &mut u);
+    let Uses { found: captures, moved, .. } = u;
+    for &(x, at) in &moved {
+        let name = written_name(cx, x);
+        cx.fault(
+            Rule::Type,
+            at,
+            f"this moves the captured `{name}`: a closure passed for an `{bound}` bound copies or borrows what it captures, never moves it (there is no `FnOnce`)",
+        )
+    };
     let home = home(cx, &captures);
     let ps = tparams(cx, from, &captures, &of[1..], &row);
     let row = cx.types.caps.id(&row);
-    let place = 1 + cx.hir.at(c.body);
+    let place = 1 + cx.hir.site.lo;
     declare(cx, at.of, body, place, from, &captures, home, ps, &of, &params, row, want)
 }
 
@@ -102,9 +149,19 @@ fn enclosed(
     cx: &mut Cx,
     c: hir::Closure,
     of: &Buf<TyId>,
+    bound: &String,
     held: &mut Buf<Capture>,
     params: &mut Buf<Param>,
 ) -> (BlockId, Buf<Stand>) with Alloc, Panic, Refuse {
+    let told = cx.faults.len();
+    let around = replace(&mut cx.here.closure, Some(cx.hir.site));
+    // What the program names of the capabilities around it.
+    let hidden: Buf<Name> = Buf::new();
+    for b in &cx.here.caps {
+        let Some(n) = b.name else { continue };
+        if !cx.names.text(n).starts_with(b"__") { hidden.push(n) }
+    };
+    let hidden = replace(&mut cx.here.hidden, hidden);
     let outer: Buf<Bound> = replace(&mut cx.here.caps, Buf::new());
     let regions: Buf<Name> = replace(&mut cx.here.regions, Buf::new());
     let moved: Buf<Name> = replace(&mut cx.here.moved, Buf::new());
@@ -114,17 +171,19 @@ fn enclosed(
     cx.here.ret = ret;
     let stands = stand_ins(cx, &outer, &moved);
     let d = cx.open();
-    for i in 0..cx.here.locals.len() {
+    let first = cx.here.locals.len();
+    for i in 0..first {
         let l = cx.here.locals[i];
         let core = cx.names.captured(l.core);
         held.push(Capture { placeholder: core, field: l.core, ty: l.ty, mode: Mode::Shared });
-        cx.hold(l.name, core, l.ty)
+        cx.hold_as(l, core, 0, first)
     };
     let several = blanks(cx, c);
     for i in 0..c.params.count() {
         let name = binder(cx, rows(&cx.hir.binders, c.params)[i].0);
         let ty = of[i + 1];
         let core = cx.bind_listed(several, name, ty);
+        uses::closure_param(cx, c.params, i);
         params.push(plain(core, ty))
     };
     let (body, ty) = if let Expr::Block(b) = cx.hir.get(c.body) {
@@ -133,8 +192,14 @@ fn enclosed(
         let n = scoped(cx, c.body, Some(ret));
         (cx.block_from(cx.here.stmts.len(), Some(n)), cx.ty(n))
     };
-    cx.unify(ret, ty);
+    // A block's own place is told of what it answers; an expression's is the closure's.
+    if !(cx.hir.get(c.body) is Expr::Block(_)) { place_body(cx, body) };
+    if !cx.unify(ret, ty) { steps(cx, of, ty, bound, cx.hir.place(c.body)) };
+    settle_tries(cx);
     cx.close(d);
+    in_stored(cx, told);
+    cx.here.hidden = hidden;
+    cx.here.closure = around;
     cx.here.ret = was;
     cx.here.loops = loops;
     cx.here.moved = moved;
@@ -143,26 +208,88 @@ fn enclosed(
     (body, stands)
 }
 
-fn plain(name: Name, ty: TyId) -> Param {
-    Param { name, ty, held: Held::No, keep: false, mutable: false, out: false }
+// A body at `at` of type `ty` does not answer what its bound wants, the last of `of`. Where the bound
+// passes an accumulator `&mut` and wants `Unit` or a `Result` of it, and the body answers the next
+// accumulator, the closure is a step written as Rust's `fold` takes it, which is told; Core W's
+// checker tells of any other.
+fn steps(cx: &mut Cx, of: &Buf<TyId>, ty: TyId, bound: &String, at: Place) with Alloc, Panic {
+    if of.len() != 4 { return };
+    let Ty::Borrow(Mutability::Mut, acc, _) = cx.form_of(of[1]) else { return };
+    let (next, shape, want) = match cx.form_of(of[3]) {
+        Ty::Unit => (ty, "`|acc, x| { *acc = … }`", String::from_str("Unit")),
+        Ty::Named(d, _, args) if cx.prog.data(d).core == RESULT => {
+            let args = cx.types.tys(args);
+            if !(cx.form_of(args[0]) is Ty::Unit) { return };
+            let next = match cx.form_of(ty) {
+                Ty::Named(g, _, got) if cx.prog.data(g).core == OPTION
+                    || cx.prog.data(g).core == RESULT => cx.types.tys(got)[0],
+                _ => ty,
+            };
+            let want = String::from_fmt(f"Result<Unit, {shown(cx, args[1])}>");
+            (next, "`|acc, x| { *acc = …; Ok(()) }`, or a `for` loop with `?`", want)
+        },
+        _ => return,
+    };
+    if let Ty::Borrow(_, u, _) = cx.form_of(next) { next = u };
+    let s = cx.infer.trial();
+    let answers = cx.unify(next, acc);
+    cx.infer.undo(s);
+    if !answers { return };
+    cx.fault(
+        Rule::Type,
+        at,
+        f"this step answers the next accumulator, and its bound `{bound}` wants `{want}`: it is passed its accumulator by `&mut` to write in place, as std's `fold`, `try_fold` and `reduce` take their step; write {shape}",
+    )
+}
+
+fn place_body(cx: &mut Cx, body: BlockId) with Panic {
+    let at = cx.hir.site;
+    cx.core.place_block(body, hir::Extent { lo: at.lo, hi: at.hi })
+}
+
+// Tells of each field of a handler's or a `drop`'s `self` that the rows since `from` read: that state
+// is no value a closure could capture.
+fn names_state(cx: &mut Cx, from: Mark) with Alloc, Panic {
+    let captured = cx.names.captured(SELF);
+    for i in from.nodes..cx.core.mark().nodes {
+        let Node::Field(b, f) = cx.core.get(NodeId(i)) else { continue };
+        let Node::Var(x) = cx.core.get(b) else { continue };
+        if x != SELF && x != captured { continue };
+        let at = cx.node_place(NodeId(i));
+        let f = show::name(cx, f);
+        cx.fault(
+            Rule::Type,
+            at,
+            f"a closure passed for an `Fn` bound cannot name the `self` of a handler or a `drop` block, whose state is no value it could capture: bind the field before the closure and name that, `let {f} = self.{f};` (`&self.{f}` or `&mut self.{f}` where it is not `copy`)",
+        )
+    }
+}
+
+// The name the program gives the local of Core W name `core`.
+fn written_name(cx: &Cx, core: Name) -> String with Alloc, Panic {
+    let l = cx.here.locals.iter().rev().find(|l| l.core == core);
+    show::name(cx, l.map(|l| l.name) ?? core)
 }
 
 // Brings in scope a capability for each effect `outer` has that a closure's row may hold, innermost
 // first: none at arguments of its own, and none whose ops lend.
 fn stand_ins(cx: &mut Cx, outer: &Buf<Bound>, moved: &Buf<Name>) -> Buf<Stand> with Alloc, Panic {
     let out: Buf<Stand> = Buf::new();
+    let of: Buf<Instance> = Buf::new();
     for &c in outer.iter().rev() {
         if let Some(o) = c.owner { if moved.contains(&o) { continue } };
         if lends(cx, c.effect) { continue };
         let defaults = cap::filled(cx, c.effect, NO_TYS);
         if defaults != c.args { continue };
         if out.iter().any(|s| s.effect == c.effect) { continue };
-        out.push(Stand { name: stand_in(cx, c.effect), effect: c.effect })
+        out.push(Stand { name: stand_in(cx, c.effect), effect: c.effect });
+        of.push(c.instance)
     };
-    for s in &out {
+    for s in &out, &i in &of {
         let region = if cap::serves_region(cx, s.effect) { Some(Region::Ambient) } else { None };
         let args = cap::filled(cx, s.effect, NO_TYS);
-        cx.bind_handler(s.name, s.name, s.effect, args, region)
+        cx.bind_handler(s.name, s.name, s.effect, args, region);
+        cx.stands_for(i)
     };
     out
 }
@@ -300,46 +427,74 @@ fn holds_storage(cx: &Cx, t: TyId, seen: &mut Buf<DataId>) -> Bool with Alloc, P
     }
 }
 
-// Adds to `out` the locals of `held` that `p`, used as `at`, names, in the order they are met.
-fn uses(cx: &Cx, p: Part, at: At, held: &Buf<Capture>, out: &mut Buf<Capture>) with Alloc, Panic {
-    let Part::Node(n) = p else { return children(cx, p, held, out) };
+// What a body does with the locals around it.
+struct Uses {
+    // Each of them, under its placeholder.
+    held: Buf<Capture>,
+    // Those it names, in the order they are met.
+    found: Buf<Capture>,
+    // Those it moves, by their Core W names, and where it first does.
+    moved: Buf<(Name, Place)>,
+}
+
+// Adds to `u` what `p`, used as `at`, names.
+fn uses(cx: &Cx, p: Part, at: At, u: &mut Uses) with Alloc, Panic {
+    let Part::Node(n) = p else { return children(cx, p, u) };
     let at = if at == At::Value && lent_on(cx, n) { At::Write } else { at };
     let below = if at == At::Value { At::Read } else { at };
+    if at == At::Value { taken(cx, n, u) };
     match cx.core.get(n) {
-        Node::Var(x) => met(cx, x, at, true, held, out),
+        Node::Var(x) => met(cx, x, at, true, u),
         Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) => {
             if let Node::Var(x) = cx.core.get(b) {
-                met(cx, x, below, false, held, out)
+                met(cx, x, below, false, u)
             } else {
-                uses(cx, Part::Node(b), below, held, out)
+                uses(cx, Part::Node(b), below, u)
             }
         },
-        Node::Borrow(m, b) => uses(cx, Part::Node(b), through(m), held, out),
+        Node::Borrow(m, b) => uses(cx, Part::Node(b), through(m), u),
         Node::Assign(l, r) => {
-            uses(cx, Part::Node(l), At::Write, held, out);
-            uses(cx, Part::Node(r), At::Value, held, out)
+            uses(cx, Part::Node(l), At::Write, u);
+            uses(cx, Part::Node(r), At::Value, u)
         },
         Node::Match(MatchMode::Borrow(m), on, arms) => {
-            uses(cx, Part::Node(on), through(m), held, out);
-            for a in rows(&cx.core.arms, arms) {
-                uses(cx, Part::Node(a.body), At::Value, held, out)
-            }
+            uses(cx, Part::Node(on), through(m), u);
+            for a in rows(&cx.core.arms, arms) { uses(cx, Part::Node(a.body), At::Value, u) }
         },
         Node::VariantMatch(m) => {
-            uses(cx, Part::Node(m.on), through(m.mutability), held, out);
-            uses(cx, Part::Node(m.then), At::Value, held, out);
-            if let Some(x) = m.otherwise { uses(cx, Part::Node(x), At::Value, held, out) }
+            uses(cx, Part::Node(m.on), through(m.mutability), u);
+            uses(cx, Part::Node(m.then), At::Value, u);
+            if let Some(x) = m.otherwise { uses(cx, Part::Node(x), At::Value, u) }
         },
         Node::Waits(Waiting::Arith { a, b, .. }) => {
-            uses(cx, Part::Node(a), At::Value, held, out);
-            if let Some(b) = b { uses(cx, Part::Node(b), At::Value, held, out) }
+            uses(cx, Part::Node(a), At::Value, u);
+            if let Some(b) = b { uses(cx, Part::Node(b), At::Value, u) }
         },
         Node::Waits(Waiting::Bits(_, a, b)) => {
-            uses(cx, Part::Node(a), At::Value, held, out);
-            uses(cx, Part::Node(b), At::Value, held, out)
+            uses(cx, Part::Node(a), At::Value, u);
+            uses(cx, Part::Node(b), At::Value, u)
         },
-        _ => children(cx, p, held, out),
+        _ => children(cx, p, u),
     }
+}
+
+// Notes the local that `n`, used by value, moves out of, if it does and that is a placeholder.
+fn taken(cx: &Cx, n: NodeId, u: &mut Uses) with Alloc, Panic {
+    let root = match cx.core.get(n) {
+        Node::Discard(x) | Node::Forget(x) | Node::Destroy(_, x) => Some(x),
+        Node::Var(_) | Node::Field(_, _) | Node::ReflectField(_, _) | Node::Deref(_, _) => {
+            let t = cx.ty(n);
+            let kept = is_copy(cx, t)
+                || cx.infer.lit(&cx.types, t).is_some()
+                || cx.form_of(t) is Ty::Wrong | Ty::Never;
+            if kept { None } else { cx.core.root(n) }
+        },
+        _ => None,
+    };
+    let Some(x) = root else { return };
+    let Some(c) = u.held.iter().find(|h| h.placeholder == x).copied() else { return };
+    if u.moved.iter().any(|m| m.0 == c.field) { return };
+    u.moved.push((c.field, cx.node_place(n)))
 }
 
 // Whether `n` is a place that holds an `&mut`: a use of its value lends it on.
@@ -351,9 +506,9 @@ fn lent_on(cx: &Cx, n: NodeId) -> Bool with Panic {
     place && cx.form(n) is Ty::Borrow(Mutability::Mut, _, _)
 }
 
-fn children(cx: &Cx, p: Part, held: &Buf<Capture>, out: &mut Buf<Capture>) with Alloc, Panic {
+fn children(cx: &Cx, p: Part, u: &mut Uses) with Alloc, Panic {
     let at = under(p);
-    while let Some(q) = at.next(&cx.core) { uses(cx, q, At::Value, held, out) }
+    while let Some(q) = at.next(&cx.core) { uses(cx, q, At::Value, u) }
 }
 
 fn through(m: Mutability) -> At {
@@ -365,15 +520,13 @@ fn through(m: Mutability) -> At {
 
 // Core W local `x` used as `at`, if it is a placeholder; `whole`: not to reach a field or what it
 // points to.
-fn met(cx: &Cx, x: Name, at: At, whole: Bool, held: &Buf<Capture>, out: &mut Buf<Capture>) with
-    Alloc,
-    Panic,
-{
+fn met(cx: &Cx, x: Name, at: At, whole: Bool, u: &mut Uses) with Alloc, Panic {
+    let out = &mut u.found;
     let i = 0usize;
     while i < out.len() && out[i].placeholder != x { i += 1 };
     if i == out.len() {
         let found: Option<Capture> = None;
-        for &h in held { if h.placeholder == x { found = Some(h) } };
+        for &h in &u.held { if h.placeholder == x { found = Some(h) } };
         let Some(c) = found else { return };
         c.mode = if cx.form_of(c.ty) is Ty::Borrow(Mutability::Mut, _, _) {
             Mode::Lent
@@ -392,38 +545,37 @@ fn met(cx: &Cx, x: Name, at: At, whole: Bool, held: &Buf<Capture>, out: &mut Buf
 }
 
 // The region the captures live in, which the struct is homed in; none where they name none but
-// `heap`.
+// `heap`. That they live in two is told.
 fn home(cx: &mut Cx, cs: &Buf<Capture>) -> Option<Region> with Alloc, Panic {
-    let found: Buf<Region> = Buf::new();
-    for c in cs { regions(cx, c.ty, &mut found) };
-    let out: Option<Region> = None;
-    for &r in &found {
-        let r = cx.infer.region(r);
-        if let Region::Heap = r { continue };
-        match out {
-            Some(h) => {
-                cx.infer.unify_region(h, r);
-            },
-            None => out = Some(r),
+    let out: Option<(Region, Name)> = None;
+    let told = false;
+    for c in cs {
+        let found: Buf<Region> = Buf::new();
+        cx.infer.regions(&cx.types, c.ty, &mut found);
+        for &r in &found {
+            if let Region::Heap = r { continue };
+            let Some((h, first)) = out else {
+                out = Some((r, c.field));
+                continue
+            };
+            if cx.infer.unify_region(h, r) || told { continue };
+            told = true;
+            let (a, b) = (written_name(cx, first), written_name(cx, c.field));
+            let (of, other) = (region_text(cx, h), region_text(cx, r));
+            cx.fault(
+                Rule::Type,
+                cx.hir.site,
+                f"this closure captures `{a}`, which lives in {of}, and `{b}`, in {other}; a closure's captures share one region, its home (R-Home)",
+            )
         }
     };
-    out
+    out.map(|o| o.0)
 }
 
-fn regions(cx: &Cx, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
-    match cx.form_of(t) {
-        Ty::Named(_, r, us) => {
-            if let Some(r) = r { out.push(r) };
-            for &u in cx.types.tys(us) { regions(cx, u, out) }
-        },
-        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
-            out.push(r);
-            regions(cx, u, out)
-        },
-        Ty::Mem(r) | Ty::Dyn(r, _, _, _) => out.push(r),
-        Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Atomic(u) | Ty::Mutex(u) => regions(cx, u, out),
-        Ty::Array(_, u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => regions(cx, u, out),
-        _ => (),
+fn region_text(cx: &Cx, r: Region) -> String with Alloc, Panic {
+    match cap::served_name(cx, Some(cx.infer.settled_region(r))) {
+        Some(n) => String::from_fmt(f"region `{n}`"),
+        None => String::from_str("the function's own region"),
     }
 }
 
@@ -630,6 +782,7 @@ fn declare(
         clauses,
         finally: None,
     });
+    cx.closes_in(handler);
     let canon = cx.add_canon(Canon {
         order,
         tparams: ps,
@@ -694,13 +847,9 @@ fn row_impl(
         let its = false;
         for &h in &cx.rowful.here {
             if !cx.types.effects.at(h.row.0).contains(&c.effect) { continue };
-            let named = false;
-            for p in rows(&cx.prog.tparams, ps) { if p.name == h.param { named = true } };
-            if !named { continue };
+            if !rows(&cx.prog.tparams, ps).iter().any(|p| p.name == h.param) { continue };
             its = true;
-            let seen = false;
-            for s in &slots { if s.param == h.param { seen = true } };
-            if seen { continue };
+            if slots.iter().any(|s| s.param == h.param) { continue };
             for &a in &cx.rowful.atoms {
                 let of = if a.param == SELF_TY { SELF_PARAM_TY } else { a.param };
                 if of != h.param { continue };

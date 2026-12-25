@@ -1,25 +1,143 @@
 // The passes in their order: the files read and built, the prelude and every item declared, the
 // bodies reached lowered, the rows' copies made and the ends of values written. What is left is the tree (elab::emit).
+use std::buf::{Buf};
+use many::{Alone, Many};
+use elab::apart::{finished};
 use elab::cx::{Cx};
 use elab::drops::{all};
+use elab::emit::{order_of};
 use elab::given::{given};
+use elab::hir::{FileId};
+use elab::idle::{idle};
 use elab::load::{Source, load};
 use elab::lose::{Lose};
-use elab::reach::{Reached, reach};
+use elab::name::{Name};
+use elab::naming::{settle};
+use elab::poison::{Gone, gone, headers, refused, spread, untyped};
+use elab::prog::{Item};
+use elab::reach::{Bodies, Reached, reach};
 use elab::rows::{instantiate};
 use elab::share::{share};
 use elab::sig::{declare};
+use elab::unused::{unused};
 use refuse::{Refuse};
 
 // Everything lowered of the program whose entry is the file at `path`, for `emit` to read; each item
-// refused is lost.
-pub fn elaborate(cx: &mut Cx, path: &[u8]) -> Reached with Alloc, Panic, Refuse, Lose, Source {
+// refused is lost. `None` for a program that breaks a rule of the surface, which `Cx::faults` tells.
+pub fn elaborate(cx: &mut Cx, path: &[u8]) -> Option<Reached> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let r = lowered(cx, path, Bodies::Every);
+    if !cx.broken() { cx.faults.append(&mut cx.unsound) };
+    if !cx.broken() {
+        if let Some(r) = &mut r {
+            if !finish(cx, r, false) {
+                *cx = Cx::new();
+                with Alone;
+                return elaborate(cx, path)
+            }
+        }
+    };
+    cx.once();
+    if cx.broken() { None } else { r }
+}
+
+// The program for Core W's checker: whole, or of one that breaks a rule what is left of it.
+pub struct Left {
+    pub reached: Reached,
+    // The Core W names of the functions left out by a fault in their bodies, which the check takes
+    // by their signatures as it does a header's.
+    pub headers: Buf<Name>,
+    // What is not in `reached`, of a program that breaks a rule.
+    pub gone: Buf<Gone>,
+}
+
+// `elaborate`, of a program that may break a rule, and of the files `bodies` says. `None`: nothing
+// is left to judge.
+pub fn judged(cx: &mut Cx, path: &[u8], bodies: Bodies) -> Option<Left> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    cx.uses.on = true;
+    let r = lowered(cx, path, bodies);
+    if let Some(r) = &mut r {
+        unused(cx, r);
+        let whole = !cx.broken();
+        // What reads an item refused is judged no more than what reads one at fault.
+        refused(cx, r);
+        if cx.broken() || cx.prog.lacks() { spread(cx, r) };
+        if !finish(cx, r, true) {
+            *cx = Cx::new();
+            with Alone;
+            return judged(cx, path, bodies)
+        };
+        if whole && cx.made.is_none() {
+            let own: Buf<Item> = Buf::new();
+            for &i in &r.items {
+                let Some(o) = order_of(cx, i) else { continue };
+                if !r.stands(FileId(o.file)) { own.push(i) }
+            };
+            idle(cx, None, &own)
+        };
+        // A rule on the ends of values may be broken too.
+        if cx.broken() || cx.prog.lacks() { spread(cx, r) }
+    };
+    cx.once();
+    let reached = r?;
+    let headers = headers(cx, &reached);
+    let gone = if cx.broken() { gone(cx, &reached) } else { Buf::new() };
+    Some(Left { reached, headers, gone })
+}
+
+// The program read, declared and its bodies lowered; `None` where a file does not parse or is not
+// there: what the others lack may be its.
+fn lowered(cx: &mut Cx, path: &[u8], bodies: Bodies) -> Option<Reached> with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
     given(cx);
     load(cx, path);
+    if cx.broken() { return None };
     declare(cx);
-    let r = reach(cx);
-    instantiate(cx, &mut r);
+    let declared = cx.broken();
+    let r = reach(cx, bodies);
+    settle(cx, declared);
+    untyped(cx, &r);
+    Some(r)
+}
+
+// The copies of its rows made, and the ends of its values written; of a whole program that nothing is
+// wrong with, its items are emitted too, on the threads there are. `false`: it is to be elaborated
+// again, by one thread.
+fn finish(cx: &mut Cx, r: &mut Reached, judged: Bool) -> Bool with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Refuse,
+    Lose,
+{
+    instantiate(cx, r);
     share(cx);
+    if r.is_every() && !cx.broken() && !cx.prog.lacks() {
+        if let Some(good) = finished(cx, r, judged) { return good }
+    };
     all(cx, &r.items);
-    r
+    true
 }

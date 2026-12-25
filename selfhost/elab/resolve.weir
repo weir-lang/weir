@@ -1,28 +1,42 @@
-// A pattern as written, its names resolved by the scope and by the type matched
-// (docs/surface.md §5 "Patterns", §11 "Variant names").
+// A pattern as written, its names resolved by the scope and by the type matched, and what is wrong
+// with it told (docs/surface.md §5 "Patterns", §11 "Variant names").
+//
+// A pattern at fault stands as `_`, and `Match::wrong` says that there is one: what the arms cover
+// is judged only of a `match` with none.
 use std::buf::{Buf};
+use std::string::{Display, String};
+use elab::const_pattern::{constant};
 use elab::cx::{Cx};
+use elab::fault::{Rule};
 use elab::hir;
-use elab::hir::{Expr, ExprId, Path, PatId};
+use elab::hir::{Path, PatId};
+use elab::make::{is_positional};
 use elab::name::{Name, SELF_TY, tuple_core};
-use elab::pattern::{ANY, Binder, Match, Pat, ResolvedId, SlicePat, Step};
+use elab::naming;
+use elab::naming::{field_visible, hidden, path_hint, written};
+use elab::pattern::{ANY, Binder, Match, Pat, Reads, ResolvedId, SlicePat, Step};
 use elab::place::{member};
-use elab::prog::{Field, Item};
+use elab::prog::{Field, Item, Shape};
+use elab::ranges::{chars, ints, range, scalar};
 use elab::scope::{Resolved};
+use elab::show::{name as named_as, shown, shown_open};
 use elab::types::{ConstId, DataId, Len, Ty, TyId};
-use elab::wide::{Wide, bounds};
+use elab::uses;
+use elab::wide::{Wide};
 use elab::worth;
-use elab::worth::{Value, Width};
+use place::{Place};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 use token::{IntTy};
 
 // Where a pattern stands.
-struct At: forget copy {
+pub struct At: forget copy {
     // The type matched, where it is known.
-    on: Option<TyId>,
-    // Under a `&` pattern: how many stand at this very position.
-    reads: Option<u32>,
+    pub on: Option<TyId>,
+    // Under a `&` pattern.
+    pub reads: Option<Reads>,
+    // Below a borrow, where nothing is taken apart.
+    pub lent: Bool,
 }
 
 // Whether `p` tests a variant or takes its value apart, somewhere.
@@ -41,7 +55,7 @@ pub fn opens(cx: &mut Cx, p: PatId) -> Bool with Alloc, Panic {
 }
 
 // The `const` that `q` names here.
-fn konst(cx: &mut Cx, q: Path) -> Option<ConstId> with Alloc, Panic {
+pub fn konst(cx: &mut Cx, q: Path) -> Option<ConstId> with Alloc, Panic {
     worth::at(cx, cx.here.file, q, cx.here.self_ty)
 }
 
@@ -67,283 +81,295 @@ fn any_binds(cx: &Cx, ps: Span<PatId>) -> Bool with Panic {
     false
 }
 
-// `p` in `m`, matched against a value of type `on`.
-pub fn resolve(cx: &mut Cx, m: &mut Match, p: PatId, on: TyId) -> ResolvedId with
+// Adds each name that `p` writes where a binder is, and where, to `out`; a `const`'s is one too.
+pub fn names(cx: &Cx, p: PatId, out: &mut Buf<(Name, Place)>) with Alloc, Panic {
+    let bound = match cx.hir.pat_of(p) {
+        hir::Pat::Bind(n) | hir::Pat::At(n, _) | hir::Pat::Rest(Some(n), _) => Some(n),
+        hir::Pat::Reflect(n, None) => Some(n),
+        _ => None,
+    };
+    if let Some(n) = bound {
+        let at = cx.hir.pat_place(p);
+        // `[v]`: past the bracket.
+        let at = if cx.hir.pat_of(p) is hir::Pat::Reflect(_, _) { cx.spelled(n, at) } else { at };
+        out.push((n, cx.spelled_at(at.file, n, at.lo)))
+    };
+    let under: Buf<PatId> = Buf::new();
+    cx.hir.pats_under(p, &mut under);
+    for &q in &under { names(cx, q, out) }
+}
+
+// Where `b` is written.
+pub fn binder_at(cx: &Cx, b: Binder) -> Place with Panic {
+    let at = cx.hir.pat_place(b.from);
+    cx.spelled_at(at.file, b.name, at.lo)
+}
+
+// `p` in `m`, matched against a value of type `on`; `lent`: through a borrow.
+pub fn resolve(cx: &mut Cx, m: &mut Match, p: PatId, on: TyId, lent: Bool) -> ResolvedId with
     Alloc,
     Panic,
     Refuse,
 {
-    one(cx, m, p, At { on: Some(on), reads: None })
+    let r = one(cx, m, p, At { on: Some(on), reads: None, lent });
+    let seen: Buf<Name> = Buf::new();
+    binders(cx, m, r, &mut seen);
+    r
+}
+
+// Tells of a fault of the pattern at `at`, which then stands as `_`.
+pub fn told<T: Display>(
+    cx: &mut Cx,
+    m: &mut Match,
+    rule: Rule,
+    at: Place,
+    text: &T,
+) -> ResolvedId with Alloc {
+    m.wrong = true;
+    cx.fault(rule, at, text);
+    ANY
+}
+
+// Adds the names that `p` binds to `seen`: one bound twice in an alternative, and alternatives that
+// bind different ones, are told.
+fn binders(cx: &mut Cx, m: &mut Match, p: ResolvedId, seen: &mut Buf<Name>) with Alloc, Panic {
+    match m.pat(p) {
+        Pat::Bind(b) => bound(cx, m, b, seen),
+        Pat::At(b, q) => {
+            bound(cx, m, b, seen);
+            binders(cx, m, q, seen)
+        },
+        Pat::Variant(_, _, ps) | Pat::Struct(_, ps) | Pat::Array(ps) => all_binders(
+            cx,
+            m,
+            ps,
+            seen,
+        ),
+        Pat::Slice(s) => {
+            all_binders(cx, m, s.prefix, seen);
+            for k in 0..s.parts.count() { bound(cx, m, rows(&m.parts, s.parts)[k].0, seen) };
+            if let Some(Some(b)) = s.rest { bound(cx, m, b, seen) };
+            all_binders(cx, m, s.suffix, seen)
+        },
+        Pat::Or(ps) => {
+            let before = seen.len();
+            let first: Option<Buf<Name>> = None;
+            for k in 0..ps.count() {
+                seen.truncate(before);
+                binders(cx, m, rows(&m.lists, ps)[k], seen);
+                let Some(f) = &first else {
+                    first = Some(Buf::from_slice(&seen[before..]));
+                    continue
+                };
+                let Some(lacks) = differs(cx, f, &seen[before..]) else { continue };
+                let hir::Pat::Or(qs) = cx.hir.pat_of(m.written(p)) else { continue };
+                let at = cx.hir.pat_place(rows(&cx.hir.pat_lists, qs)[k]);
+                let n = named_as(cx, lacks);
+                told(cx, m, Rule::Match, at, f"`{n}` is not bound in every alternative");
+            };
+            seen.truncate(before);
+            if let Some(f) = first { seen.extend_from_slice(&f) }
+        },
+        Pat::Any | Pat::Ints { .. } | Pat::Bool(_) | Pat::Str(_, _) => (),
+    }
+}
+
+fn all_binders(cx: &mut Cx, m: &mut Match, ps: Span<ResolvedId>, seen: &mut Buf<Name>) with
+    Alloc,
+    Panic,
+{
+    for k in 0..ps.count() { binders(cx, m, rows(&m.lists, ps)[k], seen) }
+}
+
+fn bound(cx: &mut Cx, m: &mut Match, b: Binder, seen: &mut Buf<Name>) with Alloc, Panic {
+    if seen.contains(&b.name) {
+        let n = named_as(cx, b.name);
+        told(cx, m, Rule::Match, binder_at(cx, b), f"`{n}` is bound twice in one pattern");
+        return
+    };
+    seen.push(b.name)
+}
+
+// The first in the alphabet of the names that one of `a` and `b` has alone.
+fn differs(cx: &Cx, a: &[Name], b: &[Name]) -> Option<Name> with Panic {
+    let least: Option<Name> = None;
+    for (these, those) in [(a, b), (b, a)] {
+        for &n in these {
+            if those.contains(&n) { continue };
+            if let Some(l) = least { if !(cx.names.text(n) < cx.names.text(l)) { continue } };
+            least = Some(n)
+        }
+    };
+    least
 }
 
 // What a pattern that tests a value or takes it apart does so at: past every borrow and box.
-fn matched(cx: &Cx, a: At) -> Option<Ty> with Panic {
-    let t = cx.form_of(a.on?);
-    while let Ty::Borrow(_, u, _) | Ty::Boxed(_, u) = t { t = cx.form_of(u) };
+pub fn matched_ty(cx: &Cx, a: At) -> Option<TyId> with Panic {
+    let t = a.on?;
+    while let Ty::Borrow(_, u, _) | Ty::Boxed(_, u) = cx.form_of(t) { t = u };
     Some(t)
 }
 
+pub fn matched(cx: &Cx, a: At) -> Option<Ty> with Panic {
+    Some(cx.form_of(matched_ty(cx, a)?))
+}
+
+// Whether type `t` says nothing of what a pattern there may be: not known, or of a fault.
+pub fn is_open(t: Ty) -> Bool {
+    t is Ty::Var(_) | Ty::Wrong | Ty::Never
+}
+
 fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Panic, Refuse {
+    let at = cx.hir.pat_place(p);
+    let a = a;
+    if let Some(t) = a.on { if cx.form_of(t) is Ty::Borrow(_, _, _) { a.lent = true } };
     let of = match cx.hir.pat_of(p) {
-        hir::Pat::Wild | hir::Pat::Unit => return ANY,
-        hir::Pat::Bind(name) => if let Some(c) = worth::named(cx, cx.here.file, name) {
-            constant(cx, m, c)
-        } else {
-            let b = Binder { name, reads: a.reads };
+        hir::Pat::Wild => return ANY,
+        hir::Pat::Unit => return unit(cx, m, at, a),
+        hir::Pat::Bind(name) => {
+            if let Some(c) = worth::named(cx, cx.here.file, name) {
+                uses::item(cx, name, at, Item::Const(c));
+                return constant(cx, m, p, c, a)
+            };
+            naming::binder(cx, name, at);
+            let b = Binder { name, from: p, reads: a.reads };
             // What a `&` copies out is bound apart from the borrow tested.
             if a.reads.is_some() { Pat::At(b, ANY) } else { Pat::Bind(b) }
         },
         hir::Pat::At(name, q) => {
+            naming::binder(cx, name, cx.spelled_at(at.file, name, at.lo));
             let q = one(cx, m, q, a);
-            Pat::At(Binder { name, reads: a.reads }, q)
+            Pat::At(Binder { name, from: p, reads: a.reads }, q)
         },
-        hir::Pat::Ref(q) => {
-            let on = match cx.form_of(a.on ?? return one(cx, m, q, under(a, None))) {
-                Ty::Borrow(_, u, _) => Some(u),
-                _ => None,
-            };
-            return one(cx, m, q, under(a, on))
-        },
+        hir::Pat::Ref(q) => return behind(cx, m, p, q, a),
         hir::Pat::Or(ps) => {
             let out: Buf<ResolvedId> = Buf::new();
             for k in 0..ps.count() { out.push(one(cx, m, rows(&cx.hir.pat_lists, ps)[k], a)) };
             Pat::Or(put(&mut m.lists, &out))
         },
-        hir::Pat::Variant(q, None) => if let Some(c) = konst(cx, q) {
-            constant(cx, m, c)
-        } else {
-            named(cx, m, q, Span::none(), a)
-        },
-        hir::Pat::Variant(q, Some(ps)) => named(cx, m, q, ps, a),
+        hir::Pat::Variant(q, ps) => return named(cx, m, p, q, ps, a),
         hir::Pat::Tuple(ps) => {
-            let Some(Item::Data(d)) = cx.prog.item(tuple_core(ps.len)) else {
-                cx.later("a tuple pattern")
+            let n = ps.count();
+            let Some(Item::Data(d)) = (if n in 2..=6 {
+                cx.prog.item(tuple_core(ps.len))
+            } else {
+                None
+            }) else {
+                let text = f"a tuple has 2 to 6 components, not {n}: name a struct instead";
+                return told(cx, m, Rule::Type, at, text)
             };
             Pat::Struct(d, positions(cx, m, d, ps, a))
         },
-        hir::Pat::Struct(q, fs, _) => {
-            if let Some((d, i)) = variant(cx, q, a) {
-                cx.whole(Item::Data(d));
-                let declared = cx.prog.variant(d, i).named;
-                Pat::Variant(d, i, braced(cx, m, d, declared, fs, a))
-            } else {
-                let d = strukt(cx, q);
-                Pat::Struct(d, braced(cx, m, d, cx.prog.fields_of(d), fs, a))
-            }
+        hir::Pat::Struct(q, fs, rest) => return braces(cx, m, p, q, fs, rest, a),
+        hir::Pat::Int(neg, n, s) => {
+            let v = Wide::of(neg, n);
+            return ints(cx, m, p, v, v, s, a)
         },
-        hir::Pat::Int(neg, n, s) => ints(cx, Wide::of(neg, n), Wide::of(neg, n), s, a),
         hir::Pat::Byte(b) => {
             let v = Wide::of(false, u64::from(b));
-            ints(cx, v, v, None, a)
+            return ints(cx, m, p, v, v, None, a)
         },
-        hir::Pat::Char(c) => chars(Wide::of(false, u64::from(u32::from(c))), None),
-        hir::Pat::Range(lo, hi, inclusive) => range(cx, lo, hi, inclusive, a),
+        hir::Pat::Char(c) => chars(scalar(c), scalar(c)),
+        hir::Pat::Range(lo, hi, inclusive) => return range(cx, m, p, lo, hi, inclusive, a),
         hir::Pat::Bool(b) => Pat::Bool(b),
         hir::Pat::Str(s) => Pat::Str(false, s),
         hir::Pat::ByteStr(s) => Pat::Str(true, s),
         hir::Pat::Array(ps) => {
             let es: Buf<PatId> = Buf::from_slice(rows(&cx.hir.pat_lists, ps));
-            array(cx, m, &es, a)
+            return array(cx, m, p, &es, a)
         },
         hir::Pat::Reflect(v, None) => {
-            for r in &cx.here.reflected { if r.name == v { cx.later("a variant's pattern") } };
-            let v = cx.hir.pat(hir::Pat::Bind(v));
-            array(cx, m, &[v], a)
+            let v = cx.hir.pat(hir::Pat::Bind(v), cx.spelled(v, at));
+            return array(cx, m, p, &[v], a)
         },
-        hir::Pat::Reflect(_, _) => cx.later("a variant's pattern"),
+        hir::Pat::Reflect(_, _) => {
+            let text = "a `[v](p)` pattern is a whole arm: `match &x { [v](p) => …, _ => … }`";
+            return told(cx, m, Rule::Match, at, text)
+        },
         hir::Pat::Rest(_, _) => Panic.panic("a rest stands in an array pattern"),
     };
-    m.add_pat(of)
+    m.add_pat(of, p)
 }
 
-// The pattern of what `const` `c`, which a pattern names, is worth.
-fn constant(cx: &mut Cx, m: &mut Match, c: ConstId) -> Pat with Alloc, Panic, Refuse {
-    cx.here.matched.push(c);
-    worthy(cx, m, c)
+// `()`, which tests nothing.
+fn unit(cx: &mut Cx, m: &mut Match, at: Place, a: At) -> ResolvedId with Alloc, Panic {
+    let t = a.on ?? return ANY;
+    while let Ty::Borrow(_, u, _) = cx.form_of(t) { t = u };
+    let form = cx.form_of(t);
+    if form is Ty::Unit || is_open(form) { return ANY };
+    let t = shown(cx, t);
+    told(cx, m, Rule::Type, at, f"the pattern `()` matches a value of type `()`, not `{t}`")
 }
 
-// A literal, or the pattern of the parts of a struct, a variant, a tuple or an array.
-fn worthy(cx: &mut Cx, m: &mut Match, c: ConstId) -> Pat with Alloc, Panic, Refuse {
-    let row = cx.prog.const_of(c);
-    if worth::is_whole(cx, row.ty) {
-        let v = worth::value(cx, c);
-        return literal(v, worth::width(cx, row.ty))
+// ---------------------------------------------------------------------------------------------
+// `&p`.
+
+// `&p` in `from`: `p` at what the borrow points to.
+fn behind(cx: &mut Cx, m: &mut Match, from: PatId, p: PatId, a: At) -> ResolvedId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let at = cx.hir.pat_place(from);
+    let form = a.on.map(|t| cx.form_of(t));
+    let on = match form {
+        Some(Ty::Borrow(_, u, _)) => Some(u),
+        Some(t) if !is_open(t) => {
+            let text = not_a_borrow(cx, a.on ?? elab::types::WRONG);
+            told(cx, m, Rule::Type, at, &text);
+            one(cx, m, p, At { reads: None, ..a });
+            return ANY
+        },
+        _ => None,
     };
-    // An initialiser's names are its file's, where no `Self` is written.
-    let (file, own) = (cx.here.file, cx.here.self_ty);
-    cx.here.file = row.file;
-    cx.here.self_ty = None;
-    let p = of_value(cx, m, worth::initial(cx, c), At { on: Some(row.ty), reads: None });
-    cx.here.file = file;
-    cx.here.self_ty = own;
-    p
+    let own = 1 + if let Some(r) = a.reads { r.own } else { 0 };
+    let reads = Some(Reads { own, amp: from });
+    let q = one(cx, m, p, At { on, reads, lent: true });
+    let Some(kind) = refused(m, q) else {
+        m.stands_behind(q, own);
+        return q
+    };
+    told(
+        cx,
+        m,
+        Rule::Match,
+        at,
+        f"`&` takes a name, `_`, a number, a `char`, a range, a variant, a tuple or a struct (`&x`, `&_`, `&0`, `&Some(x)`, `&(a, b)`), not {kind}: bind the borrow (`b`) and test what it points to in the arm (`if *b == …`, `match *b {{ … }}`)",
+    )
 }
 
-// The pattern of initialiser `e`, whose type `a` has.
-fn of_value(cx: &mut Cx, m: &mut Match, e: ExprId, a: At) -> Pat with Alloc, Panic, Refuse {
-    let t = a.on.expect("a part of a `const` has a type");
-    let file = cx.here.file;
-    if worth::is_whole(cx, t) {
-        let w = worth::width(cx, t);
-        return literal(worth::eval(cx, e, file, w), w)
-    };
-    let parts: Buf<Part> = Buf::new();
-    let q = match cx.hir.get(e) {
-        Expr::Name(n) => {
-            if let Some(c) = worth::named(cx, file, n) { return worthy(cx, m, c) };
-            cx.hir.path(&[n])
-        },
-        Expr::Path(q) => {
-            if let Some(c) = worth::at(cx, file, q, None) { return worthy(cx, m, c) };
-            q
-        },
-        Expr::Call(c) => {
-            unnamed(cx, c.args, &mut parts);
-            match cx.hir.get(c.callee) {
-                Expr::Name(n) => cx.hir.path(&[n]),
-                Expr::Path(q) => q,
-                _ => cx.later("a `const` in a pattern that code computes"),
-            }
-        },
-        Expr::Struct(s) if s.init.base.is_none() => {
-            for i in rows(&cx.hir.inits, s.init.fields) {
-                parts.push(Part { name: Some(i.name), value: i.value })
+// What is said of `&p` where a `t`, no borrow, is matched: a `match &e` borrows it by itself.
+pub fn not_a_borrow(cx: &mut Cx, t: TyId) -> String with Alloc, Panic {
+    String::from_fmt(
+        f"the pattern `&…` matches a borrow (`&T`, `&mut T`), not `{shown_open(cx, t)}`: drop the `&` (in `match &e` the patterns match `e`, which the `match` borrows: a name binds a borrow of its part)",
+    )
+}
+
+// What `p`, under a `&`, tests that no test reaches through a borrow.
+fn refused(m: &Match, p: ResolvedId) -> Option<Str> with Panic {
+    Some(match m.pat(p) {
+        Pat::Any | Pat::Bind(_) | Pat::Variant(_, _, _) | Pat::Struct(_, _) => return None,
+        Pat::Ints { .. } => return None,
+        Pat::At(_, q) => return refused(m, q),
+        Pat::Or(ps) => {
+            for &q in rows(&m.lists, ps) {
+                let r = refused(m, q);
+                if r.is_some() { return r }
             };
-            s.path
+            return None
         },
-        Expr::Tuple(es) => {
-            unnamed(cx, es, &mut parts);
-            let Some(Item::Data(d)) = cx.prog.item(tuple_core(es.len)) else {
-                cx.later("a tuple pattern")
-            };
-            return Pat::Struct(d, fields_of_value(cx, m, d, &parts, a))
-        },
-        Expr::Array(es) => {
-            let Some(Ty::Array(_, u)) = matched(cx, a) else { cx.later("an array of this type") };
-            let out: Buf<ResolvedId> = Buf::new();
-            for k in 0..es.count() {
-                let p = of_value(cx, m, cx.hir.nth(es, k), part(a, Some(u)));
-                out.push(m.add_pat(p))
-            };
-            return Pat::Array(put(&mut m.lists, &out))
-        },
-        _ => cx.later("a `const` in a pattern that code computes"),
-    };
-    let Some((d, i)) = variant(cx, q, a) else {
-        let d = strukt(cx, q);
-        return Pat::Struct(d, fields_of_value(cx, m, d, &parts, a))
-    };
-    cx.whole(Item::Data(d));
-    let v = cx.prog.variant(d, i);
-    let out: Buf<ResolvedId> = Buf::new();
-    for k in 0..cx.types.tys(v.fields).len() {
-        let name = if v.named.len == 0 {
-            None
-        } else {
-            Some(rows(&cx.prog.fields, v.named)[k].param.name)
-        };
-        let on = of_part(cx, d, cx.types.tys(v.fields)[k], a);
-        out.push(of_part_value(cx, m, &parts, k, name, on))
-    };
-    Pat::Variant(d, i, put(&mut m.lists, &out))
+        Pat::Array(_) | Pat::Slice(_) => "an array or slice",
+        Pat::Bool(_) => "a `Bool`",
+        Pat::Str(_, _) => "a string",
+    })
 }
 
-// A part of a value, by its field's name where that is written.
-struct Part: forget copy {
-    name: Option<Name>,
-    value: ExprId,
-}
+// ---------------------------------------------------------------------------------------------
+// Variants, structs and tuples.
 
-fn unnamed(cx: &Cx, es: Span<ExprId>, out: &mut Buf<Part>) with Alloc, Panic {
-    for &value in rows(&cx.hir.expr_lists, es) { out.push(Part { name: None, value }) }
-}
-
-// The patterns of struct `d`'s fields, in their order, from the parts written.
-fn fields_of_value(
-    cx: &mut Cx,
-    m: &mut Match,
-    d: DataId,
-    parts: &Buf<Part>,
-    a: At,
-) -> Span<ResolvedId> with Alloc, Panic, Refuse {
-    let fields = cx.prog.fields_of(d);
-    let out: Buf<ResolvedId> = Buf::new();
-    for k in 0..fields.count() {
-        let f = rows(&cx.prog.fields, fields)[k].param;
-        let on = of_part(cx, d, f.ty, a);
-        out.push(of_part_value(cx, m, parts, k, Some(f.name), on))
-    };
-    put(&mut m.lists, &out)
-}
-
-// The pattern of the part that is field `name`, the `k`th.
-fn of_part_value(
-    cx: &mut Cx,
-    m: &mut Match,
-    parts: &Buf<Part>,
-    k: usize,
-    name: Option<Name>,
-    a: At,
-) -> ResolvedId with Alloc, Panic, Refuse {
-    for p in parts, i in 0.. {
-        if if p.name.is_some() {
-            p.name == name
-        } else {
-            i == k
-        } {
-            let q = of_value(cx, m, p.value, a);
-            return m.add_pat(q)
-        }
-    };
-    cx.later("a `const` in a pattern that leaves a field to its default")
-}
-
-// The literal pattern of `v`, of integer type `w` where it is one.
-fn literal(v: Value, w: Option<Width>) -> Pat with Panic {
-    match v {
-        Value::Int(v) => {
-            let w = w.expect("an integer's type");
-            let v = w.wide(v);
-            Pat::Ints { chars: false, lo: v, hi: v, suffix: w.ty, dom: Some(bounds(w.ty)) }
-        },
-        Value::Bool(b) => Pat::Bool(b),
-        Value::Char(c) => chars(Wide::of(false, u64::from(u32::from(c))), None),
-        Value::Text { bytes, text } => Pat::Str(bytes, text),
-    }
-}
-
-// The patterns `{ f: p, g, .. }` gives the fields `declared` of a struct or a variant of `d`.
-fn braced(
-    cx: &mut Cx,
-    m: &mut Match,
-    d: DataId,
-    declared: Span<Field>,
-    given: Span<(Name, PatId)>,
-    a: At,
-) -> Span<ResolvedId> with Alloc, Panic, Refuse {
-    let out: Buf<ResolvedId> = Buf::new();
-    for i in 0..declared.count() {
-        let f = rows(&cx.prog.fields, declared)[i].param;
-        let found = rows(&cx.hir.fields, given).iter().find(|g| g.0 == f.name).copied();
-        out.push(
-            if let Some((_, p)) = found {
-                let on = of_part(cx, d, f.ty, a);
-                one(cx, m, p, on)
-            } else {
-                ANY
-            },
-        )
-    };
-    put(&mut m.lists, &out)
-}
-
-// One `&` further in, at a value of type `on`.
-fn under(a: At, on: Option<TyId>) -> At with Panic {
-    At { on, reads: Some((a.reads ?? 0) + 1) }
-}
-
-// Where a part of data `d` declared of type `t` stands, in a value matched at `a`.
-fn of_part(cx: &mut Cx, d: DataId, t: TyId, a: At) -> At with Alloc, Panic {
+// One `&`, that of `amp`, further in is `behind`'s; a part of data `d` declared of type `t` stands
+// here, in a value matched at `a`.
+pub fn of_part(cx: &mut Cx, d: DataId, t: TyId, a: At) -> At with Alloc, Panic {
     let on = match matched(cx, a) {
         Some(Ty::Named(e, home, args)) if d == e => Some(member(cx, d, home, args, t)),
         _ => None,
@@ -351,68 +377,191 @@ fn of_part(cx: &mut Cx, d: DataId, t: TyId, a: At) -> At with Alloc, Panic {
     part(a, on)
 }
 
-fn part(a: At, on: Option<TyId>) -> At {
-    At { on, reads: if a.reads.is_some() { Some(0) } else { None } }
+pub fn part(a: At, on: Option<TyId>) -> At {
+    At { on, reads: a.reads.map(|r| Reads { own: 0, ..r }), lent: a.lent }
 }
 
-// `V`, `V(p, …)`: a variant, or a tuple struct.
-fn named(cx: &mut Cx, m: &mut Match, q: Path, ps: Span<PatId>, a: At) -> Pat with
-    Alloc,
-    Panic,
-    Refuse,
-{
-    let Some((d, i)) = variant(cx, q, a) else {
-        let d = strukt(cx, q);
-        return Pat::Struct(d, positions(cx, m, d, ps, a))
-    };
-    cx.whole(Item::Data(d));
-    let fields = cx.prog.variant(d, i).fields;
-    let out: Buf<ResolvedId> = Buf::new();
-    for k in 0..ps.count() {
-        let t = cx.types.tys(fields)[k];
-        let on = of_part(cx, d, t, a);
-        out.push(one(cx, m, rows(&cx.hir.pat_lists, ps)[k], on))
-    };
-    Pat::Variant(d, i, put(&mut m.lists, &out))
-}
-
-// The variant `q` names: a bare name is first one of the enum matched, whatever else has it.
-fn variant(cx: &mut Cx, q: Path, a: At) -> Option<(DataId, u32)> with Alloc, Panic {
-    let segs = rows(&cx.hir.names, q.segs);
-    let last = segs[segs.len() - 1];
-    let alone = segs.len() == 1;
-    if segs.len() == 2 && segs[0] == SELF_TY {
-        if let Some(Ty::Named(d, _, _)) = own(cx) {
-            return Some((d, cx.prog.variant_named(d, last)?))
+// `V`, `V(p, …)` in `p`: a variant, a `const`, or a tuple struct.
+fn named(
+    cx: &mut Cx,
+    m: &mut Match,
+    p: PatId,
+    q: Path,
+    ps: Option<Span<PatId>>,
+    a: At,
+) -> ResolvedId with Alloc, Panic, Refuse {
+    let at = cx.hir.pat_place(p);
+    let first = by_type(cx, q, a);
+    if ps.is_none() {
+        if let Some(c) = konst(cx, q) {
+            uses::path(cx, q, Resolved::Item(Item::Const(c)));
+            let Some((d, _)) = first else { return constant(cx, m, p, c, a) };
+            let (n, e) = (written(cx, q), named_as(cx, cx.prog.data(d).name));
+            return told(
+                cx,
+                m,
+                Rule::Name,
+                at,
+                f"`{n}` is both a `const` in scope and a variant of `{e}`, the type matched: write the variant `{e}::{n}`, or test the `const` in a guard, `x if x == {n}`",
+            )
         }
     };
-    let on = if let Some(Ty::Named(d, _, _)) = matched(cx, a) {
-        cx.prog.variant_named(d, last).map(|i| (d, i))
-    } else {
-        None
+    let Some((d, i)) = first.or(variant(cx, q, a)) else {
+        if let Some(ps) = ps {
+            if let Some(d) = strukt(cx, q) {
+                if is_positional(cx, d) { return tuple_struct(cx, m, p, q, d, ps, a) }
+            }
+        };
+        m.wrong = true;
+        if !no_variant(cx, q) {
+            let text = f"unknown variant `{written(cx, q)}`{path_hint(cx, q)}";
+            cx.fault(Rule::Name, at, text)
+        };
+        return ANY
     };
-    if alone && on.is_some() { return on };
-    let found = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, cx.here.file, q);
-    match found {
-        Some(Resolved::Item(Item::Variant(d, i))) => Some((d, i)),
-        // `E::V` by its enum's name, which names no enum in this file.
-        _ => if alone { None } else { on },
+    cx.whole(Item::Data(d));
+    let v = cx.prog.variant(d, i);
+    let given = ps ?? Span::none();
+    let out: Buf<ResolvedId> = Buf::new();
+    let n = cx.types.tys(v.fields).len();
+    for k in 0..given.count() {
+        let on = if k < n {
+            let t = cx.types.tys(v.fields)[k];
+            of_part(cx, d, t, a)
+        } else {
+            part(a, None)
+        };
+        out.push(one(cx, m, rows(&cx.hir.pat_lists, given)[k], on))
+    };
+    if v.named.len != 0 {
+        let names = String::new();
+        for f in rows(&cx.prog.fields, v.named), k in 0.. {
+            if k != 0 { names.push_str(", ") };
+            names.push_utf8_lossy(cx.names.text(f.param.name))
+        };
+        let w = written(cx, q);
+        return told(
+            cx,
+            m,
+            Rule::Match,
+            at,
+            f"variant `{w}` names its fields, so its pattern does: `{w} {{ {names} }}`, `..` for those it leaves out",
+        )
+    };
+    if given.count() != n {
+        let w = written(cx, q);
+        let s = if n == 1 { "" } else { "s" };
+        let text = f"variant `{w}` has {n} field{s}; the pattern gives {given.count()}";
+        return told(cx, m, Rule::Match, at, text)
+    };
+    let out = put(&mut m.lists, &out);
+    m.add_pat(Pat::Variant(d, i, out), p)
+}
+
+// Tells of a path that names an enum, or a module, and no one variant of it; `false` where it names
+// neither, or of a bare name that is no variant's.
+fn no_variant(cx: &mut Cx, q: Path) -> Bool with Alloc, Panic {
+    let n = q.segs.count();
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, q.segs));
+    let v = segs[n - 1];
+    if n == 1 {
+        if cx.scopes.item(&cx.names, cx.here.file, v).is_some() { return false };
+        return naming::ambiguous(cx, v, naming::last(cx, q))
+    };
+    if let Some(m) = cx.scopes.named_module(&mut cx.names, cx.here.file, &segs[..n - 1]) {
+        return naming::ambiguous_in(cx, m, v, naming::last(cx, q))
+    };
+    if segs[0] == SELF_TY { return false };
+    let of = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, cx.here.file, q);
+    let Some(Resolved::Member(Item::Data(d), _)) = of else { return false };
+    let head = elab::prog::Head::Data(d);
+    let inherent = cx.prog.method(head, v).is_some() || cx.prog.assoc_const(head, v).is_some();
+    if inherent || !(cx.prog.data(d).shape is Shape::Enum(_)) { return false };
+    naming::path(cx, q);
+    true
+}
+
+// The variant that `q` names by the type matched: a bare name is first one of its enum, whatever
+// else has it, and `Self::V` one of `Self`.
+fn by_type(cx: &Cx, q: Path, a: At) -> Option<(DataId, u32)> with Panic {
+    match rows(&cx.hir.names, q.segs) {
+        [v] => of_enum(cx, a, *v),
+        [s, v] if *s == SELF_TY => {
+            let Some(Ty::Named(d, _, _)) = own(cx) else { return None };
+            cx.prog.variant_named(d, *v).map(|i| (d, i))
+        },
+        _ => None,
     }
+}
+
+fn of_enum(cx: &Cx, a: At, v: Name) -> Option<(DataId, u32)> with Panic {
+    let Some(Ty::Named(d, _, _)) = matched(cx, a) else { return None };
+    cx.prog.variant_named(d, v).map(|i| (d, i))
+}
+
+// The variant that `q` names.
+pub fn variant(cx: &mut Cx, q: Path, a: At) -> Option<(DataId, u32)> with Alloc, Panic {
+    let (d, i) = meant(cx, q, a)?;
+    uses::path(cx, q, Resolved::Item(Item::Variant(d, i)));
+    Some((d, i))
+}
+
+fn meant(cx: &mut Cx, q: Path, a: At) -> Option<(DataId, u32)> with Alloc, Panic {
+    if let Some(v) = by_type(cx, q, a) { return Some(v) };
+    let found = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, cx.here.file, q);
+    if let Some(Resolved::Item(Item::Variant(d, i))) = found {
+        naming::reached(cx, q, Resolved::Item(Item::Variant(d, i)));
+        return Some((d, i))
+    };
+    // `E::V` by its enum's name, which names no enum in this file.
+    let [e, v] = rows(&cx.hir.names, q.segs) else { return None };
+    let (d, i) = of_enum(cx, a, *v)?;
+    if cx.prog.data(d).name == *e { Some((d, i)) } else { None }
 }
 
 fn own(cx: &Cx) -> Option<Ty> with Panic {
     Some(cx.types.get(cx.here.self_ty?))
 }
 
-fn strukt(cx: &mut Cx, q: Path) -> DataId with Alloc, Panic, Refuse {
-    if cx.hir.last(q) == (SELF_TY, true) { if let Some(Ty::Named(d, _, _)) = own(cx) { return d } };
-    match cx.resolve(q) {
-        Some(Resolved::Item(Item::Data(d))) => d,
-        _ => cx.later("a pattern of this name"),
-    }
+// The struct that `q` names.
+pub fn strukt(cx: &mut Cx, q: Path) -> Option<DataId> with Alloc, Panic, Refuse {
+    let d = if cx.hir.last(q) == (SELF_TY, true) {
+        let Some(Ty::Named(d, _, _)) = own(cx) else { return None };
+        d
+    } else {
+        let Some(Resolved::Item(Item::Data(d))) = cx.resolve(q) else { return None };
+        d
+    };
+    if cx.prog.data(d).shape is Shape::Struct(_) { Some(d) } else { None }
 }
 
-// The patterns of a tuple's or a tuple struct's fields.
+fn tuple_struct(
+    cx: &mut Cx,
+    m: &mut Match,
+    p: PatId,
+    q: Path,
+    d: DataId,
+    ps: Span<PatId>,
+    a: At,
+) -> ResolvedId with Alloc, Panic, Refuse {
+    let n = cx.prog.fields_of(d).count();
+    if ps.count() != n {
+        let s = if n == 1 { "" } else { "s" };
+        let w = written(cx, q);
+        let text = f"tuple struct `{w}` has {n} field{s}; the pattern gives {ps.count()}";
+        return told(cx, m, Rule::Match, cx.hir.pat_place(p), text)
+    };
+    for k in 0..n {
+        let f = rows(&cx.prog.fields, cx.prog.fields_of(d))[k].param.name;
+        let at = cx.hir.pat_place(rows(&cx.hir.pat_lists, ps)[k]);
+        if !field_visible(cx, d, f, at) { m.wrong = true }
+    };
+    if !a.lent { naming::taken_apart(cx, d, cx.hir.pat_place(p)) };
+    let ps = positions(cx, m, d, ps, a);
+    m.add_pat(Pat::Struct(d, ps), p)
+}
+
+// The patterns of a tuple's or a tuple struct's fields, one for each.
 fn positions(cx: &mut Cx, m: &mut Match, d: DataId, ps: Span<PatId>, a: At) -> Span<ResolvedId> with
     Alloc,
     Panic,
@@ -428,86 +577,216 @@ fn positions(cx: &mut Cx, m: &mut Match, d: DataId, ps: Span<PatId>, a: At) -> S
     put(&mut m.lists, &out)
 }
 
-// The values of the integer type a literal is of: its suffix's, else the one matched.
-fn domain(cx: &Cx, suffix: Option<IntTy>, a: At) -> Option<(Wide, Wide)> with Panic {
-    if suffix.is_some() { return Some(bounds(suffix)) };
-    match matched(cx, a)? {
-        Ty::Int => Some(bounds(None)),
-        Ty::Fixed(i) => Some(bounds(Some(i))),
-        _ => None,
-    }
+// A struct pattern's braces.
+struct Braces: forget copy {
+    of: Path,
+    // `struct` or `variant`.
+    what: Str,
+    given: Span<(Name, PatId)>,
+    rest: Bool,
 }
 
-fn ints(cx: &Cx, lo: Wide, hi: Wide, suffix: Option<IntTy>, a: At) -> Pat with Panic {
-    Pat::Ints { chars: false, lo, hi, suffix, dom: domain(cx, suffix, a) }
+// `S { f: p, … }` in `p`, of a struct or of a variant that names its fields.
+fn braces(
+    cx: &mut Cx,
+    m: &mut Match,
+    p: PatId,
+    q: Path,
+    given: Span<(Name, PatId)>,
+    rest: Bool,
+    a: At,
+) -> ResolvedId with Alloc, Panic, Refuse {
+    let at = cx.hir.pat_place(p);
+    let Some((d, i)) = variant(cx, q, a) else {
+        let Some(d) = strukt(cx, q) else {
+            m.wrong = true;
+            let found = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, cx.here.file, q);
+            if q.segs.count() != 1 && !(found is Some(Resolved::Item(_))) {
+                naming::path(cx, q)
+            } else if !no_variant(cx, q) {
+                let text = f"unknown struct or variant `{written(cx, q)}`{path_hint(cx, q)}";
+                cx.fault(Rule::Name, at, text)
+            };
+            return ANY
+        };
+        if !a.lent { naming::taken_apart(cx, d, at) };
+        uses::fields(cx, d, 0, given);
+        let b = Braces { of: q, what: "struct", given, rest };
+        let ps = braced(cx, m, at, b, d, cx.prog.fields_of(d), a);
+        return m.add_pat(Pat::Struct(d, ps), p)
+    };
+    cx.whole(Item::Data(d));
+    let v = cx.prog.variant(d, i);
+    if v.named.len != 0 {
+        uses::fields(cx, d, i, given);
+        let b = Braces { of: q, what: "variant", given, rest };
+        let ps = braced(cx, m, at, b, d, v.named, a);
+        return m.add_pat(Pat::Variant(d, i, ps), p)
+    };
+    for k in 0..given.count() {
+        let (_, p) = rows(&cx.hir.fields, given)[k];
+        one(cx, m, p, part(a, None));
+    };
+    let w = written(cx, q);
+    let n = cx.types.tys(v.fields).len();
+    if n == 0 {
+        let text = f"variant `{w}` has no fields: its pattern is its name, `{w}`";
+        return told(cx, m, Rule::Match, at, text)
+    };
+    let holes = String::new();
+    for k in 0..n { holes.push_str(if k == 0 { "_" } else { ", _" }) };
+    let text = f"variant `{w}` has fields by position: its pattern is `{w}({holes})`";
+    told(cx, m, Rule::Match, at, text)
 }
 
-const LAST_CHAR: u64 = 0x10FFFF;
-
-// The `char`s from `lo`, to `hi` or alone.
-fn chars(lo: Wide, hi: Option<Wide>) -> Pat {
-    let dom = Some((Wide::of(false, 0), Wide::of(false, LAST_CHAR)));
-    Pat::Ints { chars: true, lo, hi: hi ?? lo, suffix: None, dom }
+// The patterns `{ f: p, g, .. }` gives the fields `declared` of a struct or a variant of `d`.
+fn braced(
+    cx: &mut Cx,
+    m: &mut Match,
+    at: Place,
+    b: Braces,
+    d: DataId,
+    declared: Span<Field>,
+    a: At,
+) -> Span<ResolvedId> with Alloc, Panic, Refuse {
+    let by: Buf<Option<ResolvedId>> = Buf::new();
+    by.resize(declared.count(), None);
+    let before = naming::whole(cx, b.of);
+    for i in 0..b.given.count() {
+        let (n, p) = rows(&cx.hir.fields, b.given)[i];
+        let there = cx.spelled(n, Place { lo: before.hi, hi: before.hi, ..at });
+        before = cx.hir.pat_place(p);
+        let k = rows(&cx.prog.fields, declared).iter().position(|f| f.param.name == n);
+        let on = if let Some(k) = k {
+            let t = rows(&cx.prog.fields, declared)[k].param.ty;
+            of_part(cx, d, t, a)
+        } else {
+            part(a, None)
+        };
+        let q = one(cx, m, p, on);
+        let Some(k) = k else {
+            let (w, n) = (written(cx, b.of), named_as(cx, n));
+            told(cx, m, Rule::Name, there, f"{b.what} `{w}` has no field `{n}`");
+            continue
+        };
+        if by[k].is_some() {
+            let n = named_as(cx, n);
+            told(cx, m, Rule::Match, there, f"field `{n}` is named twice in one pattern");
+            continue
+        };
+        if !field_visible(cx, d, n, there) { m.wrong = true };
+        by[k] = Some(q)
+    };
+    if !b.rest { unnamed_told(cx, m, at, b, d, declared, &by) };
+    let out: Buf<ResolvedId> = Buf::new();
+    for &p in &by { out.push(p ?? ANY) };
+    put(&mut m.lists, &out)
 }
 
-// An end left out is the type's own.
-fn range(cx: &mut Cx, lo: Option<PatId>, hi: Option<PatId>, inclusive: Bool, a: At) -> Pat with
+// Tells of the fields that a pattern without `..` does not name.
+fn unnamed_told(
+    cx: &mut Cx,
+    m: &mut Match,
+    at: Place,
+    b: Braces,
+    d: DataId,
+    declared: Span<Field>,
+    by: &[Option<ResolvedId>],
+) with Alloc, Panic {
+    let private = if cx.prog.data(d).shape is Shape::Struct(_) {
+        hidden(cx, d)
+    } else {
+        Buf::new()
+    };
+    let (kept, open): (Buf<Name>, Buf<Name>) = (Buf::new(), Buf::new());
+    for f in rows(&cx.prog.fields, declared), p in by {
+        if p.is_some() { continue };
+        let n = f.param.name;
+        if private.contains(&n) { kept.push(n) } else { open.push(n) }
+    };
+    let w = written(cx, b.of);
+    if !kept.is_empty() {
+        let (s, are) = if kept.len() == 1 { ("", "is") } else { ("s", "are") };
+        let (fs, of) = (naming::fields(cx, &kept), naming::module(cx, cx.prog.data(d).file));
+        let text = f"pattern `{w} {{ … }}` must end with `..`: field{s} {fs} of `{w}` {are} private to module `{of}`";
+        told(cx, m, Rule::Match, at, text);
+        return
+    };
+    if open.is_empty() { return };
+    let (s, them) = if open.len() == 1 { ("", "it") } else { ("s", "them") };
+    let fs = naming::fields(cx, &open);
+    let text = f"pattern `{w} {{ … }}` does not name field{s} {fs}: name {them} or end the pattern with `..`";
+    told(cx, m, Rule::Match, at, text);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arrays and slices.
+
+// The most elements that the segments of a pattern stand for together, each a `_` to the tree, and
+// the most on each side of its rest.
+const SEGMENTS: u64 = 256;
+const SIDE: u64 = 0x7FFF;
+
+// Tells of an array pattern that no array and no view has; whether there is no such fault.
+fn is_shaped(cx: &mut Cx, m: &mut Match, at: Place, ps: &[PatId]) -> Bool with Alloc, Panic {
+    let (front, back, segments, rests) = (0u64, 0u64, 0u64, 0u32);
+    let segmented = false;
+    for &p in ps {
+        let n = match cx.hir.pat_of(p) {
+            hir::Pat::Rest(_, None) => {
+                rests += 1;
+                if rests == 2 {
+                    let text = "a slice pattern has one `..` at most: `[first, .., last]`";
+                    told(cx, m, Rule::Match, cx.hir.pat_place(p), text);
+                    return false
+                };
+                continue
+            },
+            hir::Pat::Rest(_, Some(n)) => {
+                segmented = true;
+                segments = segments +| n;
+                n
+            },
+            _ => 1,
+        };
+        if rests == 0 { front = front +| n } else { back = back +| n }
+    };
+    if !segmented { return true };
+    let empty = ps.iter().find(|p| cx.hir.pat_of(**p) is hir::Pat::Rest(_, Some(0))).copied();
+    if let Some(p) = empty {
+        let text = "a segment `..[0]` holds no element: its count is at least 1";
+        told(cx, m, Rule::Match, cx.hir.pat_place(p), text);
+        return false
+    };
+    if SEGMENTS < segments {
+        let text = f"a slice pattern's segments stand for at most {SEGMENTS} elements together, not {segments}: match the rest as a view, `[head @ ..[4], rest @ ..]`, and take it apart in the arm";
+        told(cx, m, Rule::Match, at, text);
+        return false
+    };
+    if SIDE < front.max(back) {
+        let text = f"a slice pattern with a segment holds at most {SIDE} elements on each side of its `..`, a segment's counted";
+        told(cx, m, Rule::Match, at, text);
+        return false
+    };
+    true
+}
+
+// A segment's name, whether it is after the rest, where it starts there and its length.
+struct Segment: forget copy {
+    by: Binder,
+    after: Bool,
+    at: u32,
+    len: u32,
+}
+
+// `[p, …]`: an array's elements, a rest standing for those it leaves; of a view, a slice's.
+fn array(cx: &mut Cx, m: &mut Match, from: PatId, ps: &[PatId], a: At) -> ResolvedId with
     Alloc,
     Panic,
     Refuse,
 {
-    let (is_char, suffix) = (false, None);
-    let ends: [Option<Wide>; 2] = [None, None];
-    for &p in &[lo, hi], i in 0.. {
-        let Some(p) = p else { continue };
-        match cx.hir.pat_of(p) {
-            hir::Pat::Int(neg, n, s) => {
-                ends[i] = Some(Wide::of(neg, n));
-                if suffix.is_none() { suffix = s }
-            },
-            hir::Pat::Byte(b) => ends[i] = Some(Wide::of(false, u64::from(b))),
-            hir::Pat::Char(c) => {
-                is_char = true;
-                ends[i] = Some(Wide::of(false, u64::from(u32::from(c))))
-            },
-            hir::Pat::Variant(q, None) => {
-                let c = konst(cx, q) ?? cx.later("this end of a range");
-                cx.here.matched.push(c);
-                match worth::value(cx, c) {
-                    Value::Int(v) => {
-                        let w = worth::width(cx, cx.prog.const_of(c).ty).expect(
-                            "an integer's type",
-                        );
-                        ends[i] = Some(w.wide(v));
-                        if suffix.is_none() { suffix = w.ty }
-                    },
-                    Value::Char(c) => {
-                        is_char = true;
-                        ends[i] = Some(Wide::of(false, u64::from(u32::from(c))))
-                    },
-                    _ => cx.later("this end of a range"),
-                }
-            },
-            _ => cx.later("this end of a range"),
-        }
-    };
-    let (least, most) = if is_char {
-        (Wide::of(false, 0), Wide::of(false, LAST_CHAR))
-    } else if let Some(d) = domain(cx, suffix, a) {
-        d
-    } else if lo.is_some() && hi.is_some() {
-        // Neither is read.
-        bounds(None)
-    } else {
-        cx.later("an open range of a type not known")
-    };
-    let first = ends[0] ?? least;
-    let last = if let Some(h) = ends[1] { if inclusive { h } else { h.prior() } } else { most };
-    if is_char { chars(first, Some(last)) } else { ints(cx, first, last, suffix, a) }
-}
-
-// `[p, …]`: an array's elements, a rest standing for those it leaves; of a view, a slice's.
-fn array(cx: &mut Cx, m: &mut Match, ps: &[PatId], a: At) -> Pat with Alloc, Panic, Refuse {
+    let place = cx.hir.pat_place(from);
+    if !is_shaped(cx, m, place, ps) { return ANY };
     let form = matched(cx, a);
     let elem = match form {
         Some(Ty::Array(_, t)) | Some(Ty::Slice(t)) => Some(t),
@@ -516,20 +795,20 @@ fn array(cx: &mut Cx, m: &mut Match, ps: &[PatId], a: At) -> Pat with Alloc, Pan
     let inner = part(a, elem);
     let (front, back): (Buf<ResolvedId>, Buf<ResolvedId>) = (Buf::new(), Buf::new());
     let rest: Option<Option<Binder>> = None;
-    // Each segment's name, whether it is after the rest, where it starts there and its length.
-    let named: Buf<(Name, Bool, u32, u32)> = Buf::new();
-    let segments = false;
+    let segments: Buf<Segment> = Buf::new();
     for &p in ps {
         let after = rest.is_some();
         match cx.hir.pat_of(p) {
             hir::Pat::Rest(name, None) => {
-                rest = Some(name.map(|name| Binder { name, reads: None }))
+                rest = Some(name.map(|name| Binder { name, from: p, reads: None }))
             },
             hir::Pat::Rest(name, Some(n)) => {
-                segments = true;
-                let n = u32::try_from(n).expect("a segment is short");
+                let len = u32::try_from(n).expect("a segment is short");
                 let at = u32::try_from(if after { back.len() } else { front.len() }).expect("few");
-                if let Some(b) = name { named.push((b, after, at, n)) };
+                if let Some(name) = name {
+                    let by = Binder { name, from: p, reads: None };
+                    segments.push(Segment { by, after, at, len })
+                };
                 for _ in 0..n { if after { back.push(ANY) } else { front.push(ANY) } }
             },
             _ => {
@@ -538,30 +817,69 @@ fn array(cx: &mut Cx, m: &mut Match, ps: &[PatId], a: At) -> Pat with Alloc, Pan
             },
         }
     };
-    let view = form is Some(Ty::Slice(_));
-    if let Some(Ty::Array(Len::Lit(n), _)) = form {
-        if rest.is_some() {
-            let n = usize::try_from(n).expect("an array is short");
-            for _ in front.len() + back.len()..n { front.push(ANY) };
-            front.append(&mut back)
+    if form is Some(Ty::Array(_, _)) {
+        if let Some(Ty::Array(Len::Lit(n), _)) = form {
+            if rest.is_some() {
+                let given = front.len() + back.len();
+                let n = usize::try_from(n).expect("an array is short");
+                if n < given {
+                    let text = f"a pattern of at least {given} elements where an array of {n} is matched";
+                    return told(cx, m, Rule::Type, place, text)
+                };
+                if over_array(cx, m, &segments, rest) { return ANY };
+                for _ in given..n { front.push(ANY) };
+                front.append(&mut back);
+                rest = None
+            }
         };
-        return Pat::Array(put(&mut m.lists, &front))
+        if rest.is_none() && over_array(cx, m, &segments, rest) { return ANY }
     };
-    if rest.is_none() && !view && !segments { return Pat::Array(put(&mut m.lists, &front)) };
+    let view = form is Some(Ty::Slice(_));
+    if rest.is_none() && !view && segments.is_empty() {
+        let es = put(&mut m.lists, &front);
+        return m.add_pat(Pat::Array(es), from)
+    };
+    if rest.is_some()
+        && SIDE < u64::from(u32::try_from(front.len().max(back.len())).expect("few"))
+    {
+        let text = f"a slice pattern writes at most {SIDE} elements on each side of its `..`";
+        return told(cx, m, Rule::Match, place, text)
+    };
     let end = u32::try_from(back.len()).expect("few");
     let parts: Buf<(Binder, Step)> = Buf::new();
-    for &(name, after, at, n) in &named {
-        let step = if after {
-            Step::Segment(end - at, end - at - n)
+    for s in &segments {
+        let step = if s.after {
+            Step::Segment(end - s.at, end - s.at - s.len)
         } else {
-            Step::Segment(at, at + n)
+            Step::Segment(s.at, s.at + s.len)
         };
-        parts.push((Binder { name, reads: None }, step))
+        parts.push((s.by, step))
     };
-    Pat::Slice(SlicePat {
+    let s = SlicePat {
         prefix: put(&mut m.lists, &front),
         rest,
         suffix: put(&mut m.lists, &back),
         parts: put(&mut m.parts, &parts),
-    })
+    };
+    m.add_pat(Pat::Slice(s), from)
+}
+
+// Tells of a name for several elements of an array, which only a view's have; whether there is one.
+fn over_array(
+    cx: &mut Cx,
+    m: &mut Match,
+    segments: &[Segment],
+    rest: Option<Option<Binder>>,
+) -> Bool with Alloc, Panic {
+    if let Some(s) = segments.first() {
+        let n = named_as(cx, s.by.name);
+        let text = f"a segment binder `{n} @ ..[{s.len}]` over an array is not supported in this version: match a view of the array, `match &arr[..] {{ [{n} @ ..[{s.len}], ..] => … }}`, where it binds a slice";
+        told(cx, m, Rule::Match, cx.hir.pat_place(s.by.from), text);
+        return true
+    };
+    let Some(Some(b)) = rest else { return false };
+    let n = named_as(cx, b.name);
+    let text = f"a rest binder `{n} @ ..` over an array is not supported in this version: match a view of the array, `match &arr[..] {{ [a, {n} @ ..] => … }}`, where it binds a slice";
+    told(cx, m, Rule::Match, cx.hir.pat_place(b.from), text);
+    true
 }

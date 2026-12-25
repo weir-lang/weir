@@ -1,0 +1,182 @@
+// The end of elaboration on many cores: the ends of values written in each body (elab::drops), what is
+// told of a `with` that is idle (elab::idle), and the items as Core W has them (elab::emit). All of it
+// is asked of one item at a time, so the items go in runs, in the order they are printed, each to
+// whichever thread is free. A thread works in a copy of the context, whose names and types nobody
+// else needs: what it answers holds texts.
+//
+// A program that breaks a rule here, or that is refused, is told of in the order of its passes: it is
+// left to one thread, which starts it again.
+use std::buf::{Buf};
+use std::iter::{Range};
+use std::map::{HashMap};
+use ast;
+use diag::{Diagnostic};
+use elab::core::{Core};
+use elab::cx::{Cx};
+use elab::drops::{ends};
+use elab::emit::{emit_each, ordered};
+use elab::idle::{idle};
+use elab::leave;
+use elab::lose::{Every};
+use elab::name::{Fresh};
+use elab::prog::{Item};
+use elab::reach::{Reached};
+use many::{Many, apart, each_or, taken};
+use place::{Places};
+use refuse::{Refuse};
+
+// How many nodes the bodies of a run have at least, and the most runs there are about.
+const LEAST: usize = 20_000;
+const RUNS: usize = 64;
+
+struct Run {
+    // Which it is.
+    at: u32,
+    items: Buf<Item>,
+    // The rows of their bodies, by the items that hold them.
+    cores: Buf<(Item, Core)>,
+}
+
+struct Piece {
+    items: Buf<ast::Item>,
+    places: Places,
+    // The names it made, which a message says by what they are for.
+    names: Buf<(Buf<u8>, Fresh, u32)>,
+    idle: Buf<Diagnostic>,
+    // Nothing of it was refused or at fault.
+    good: Bool,
+}
+
+handler Spoils(mut spoilt: &mut Bool) for Refuse -> Unit {
+    fn outside(_what, _unit) {
+        *self.spoilt = true
+    }
+    fn stop() {}
+}
+
+// Writes the ends of values in the bodies of `r` and emits its items to `cx.made`, those of the
+// checker where `judged`. `None`: too little for more than one thread, and nothing is done;
+// `Some(false)`: something is told of the program, and nothing of `cx` is of use.
+pub fn finished(cx: &mut Cx, r: &Reached, judged: Bool) -> Option<Bool> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    if width() < 2 { return None };
+    cx.shuts();
+    let items = ordered(cx, r);
+    let runs = cut(cx, &items);
+    if runs.len() < 2 { return None };
+    leave::find(cx, &r.items);
+    cx.shuts();
+    let works: Buf<Run> = Buf::with_capacity(runs.len());
+    for of in &runs, at in 0u32.. {
+        let items = Buf::from_slice(&items[of.start..of.end]);
+        let cores: Buf<(Item, Core)> = Buf::new();
+        for &i in &items {
+            let i = cx.holder(i);
+            if let Some(c) = cx.cores.remove(&i) { cores.push((i, c)) }
+        };
+        works.push(Run { at, items, cores })
+    };
+    let written = cx.hir.takes();
+    let twins = {
+        let of = &*cx;
+        each_or(width().min(runs.len()), |_| of.twin())
+    };
+    cx.hir.returns(written);
+    let next: Atomic<usize> = atomic(0);
+    let cells = apart(&mut works);
+    let twins = apart(&mut twins);
+    let done = {
+        let of = &*cx;
+        each_or(twins.len(), |k| {
+            let cx = taken(&twins[k]);
+            let out: Buf<(usize, Piece)> = Buf::new();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                if cells.len() <= i { break };
+                out.push((i, goes(&mut cx, of, taken(&cells[i]), judged)))
+            };
+            out
+        })
+    };
+    let pieces: Buf<Option<Piece>> = Buf::new();
+    pieces.resize_with(runs.len(), || None);
+    for ps in done.into_iter() {
+        for (i, p) in ps.into_iter() {
+            if let Some(to) = pieces.as_mut_slice().get_mut(i) { *to = Some(p) }
+        }
+    };
+    let (made, places): (Buf<ast::Item>, Buf<Places>) = (Buf::new(), Buf::new());
+    for p in pieces.into_iter() {
+        let Piece { items, places: at, names, idle, good } = p.expect("each run is worked on");
+        if !good { return Some(false) };
+        for (text, f, n) in &names {
+            cx.names.made_of(text, (*f, *n));
+        };
+        made.append(&mut items);
+        cx.faults.append(&mut idle);
+        places.push(at)
+    };
+    let places = Places::joined(places) ?? return Some(false);
+    cx.made = Some((made, places));
+    Some(true)
+}
+
+// The runs of `items`, of about the same work. An item and the closures in it, whose bodies are
+// among its own, are of one.
+fn cut(cx: &Cx, items: &[Item]) -> Buf<Range<usize>> with Alloc, Panic {
+    let last: HashMap<Item, usize> = HashMap::new();
+    let total = 0usize;
+    for &i in items, k in 0usize.. {
+        let i = cx.holder(i);
+        if last.insert(i, k).is_none() { total += weight(cx, i) }
+    };
+    let full = LEAST.max(total / RUNS);
+    let out: Buf<Range<usize>> = Buf::new();
+    let (from, held, until) = (0usize, 0usize, 0usize);
+    let met: HashMap<Item, Unit> = HashMap::new();
+    for &i in items, k in 0usize.. {
+        let i = cx.holder(i);
+        if met.insert(i, ()).is_none() { held += weight(cx, i) };
+        until = until.max(last.get(&i).copied() ?? k);
+        if full <= held && until <= k {
+            out.push(from..k + 1);
+            from = k + 1;
+            held = 0
+        }
+    };
+    if from < items.len() { out.push(from..items.len()) };
+    out
+}
+
+fn weight(cx: &Cx, i: Item) -> usize with Panic {
+    1 + if let Some(c) = cx.cores.get(&i) { usize::from(c.count()) } else { 0 }
+}
+
+// Works on `run` in `cx`, a copy of `of`.
+fn goes(cx: &mut Cx, of: &Cx, run: Run, judged: Bool) -> Piece with Alloc, Panic {
+    let Run { at, items, cores } = run;
+    for (i, c) in cores.into_iter() {
+        cx.cores.insert(i, c);
+    };
+    let (made, places) = (Buf::new(), Places::of_run(at));
+    let (idles, told): (Buf<Diagnostic>, Buf<Diagnostic>) = (Buf::new(), Buf::new());
+    let known = cx.names.len();
+    let spoilt = false;
+    {
+        with Every;
+        with Spoils(&mut spoilt);
+        ends(cx, &items);
+        told.append(&mut cx.faults);
+        if judged { idle(cx, Some(of), &items) };
+        idles.append(&mut cx.faults);
+        made.append(&mut emit_each(cx, Some(of), &items, &mut places, judged))
+    };
+    cx.shuts();
+    cx.cores.clear();
+    let good = !spoilt && told.is_empty() && cx.faults.is_empty() && !cx.prog.lacks();
+    Piece { items: made, places, names: cx.names.made_since(known), idle: idles, good }
+}

@@ -3,8 +3,13 @@
 // trial undoes it, and dropping the variables the trial made is cutting the tables back.
 use std::buf::{Buf};
 use std::id::{Table};
+use std::string::{Display, String};
 use ast::{Lane};
+use diag::{Diagnostic, Fix};
+use elab::fault::{Rule};
 use elab::types::{CapParam, Leaves, Region, Ty, TyId, Types, Len, INT, U8, F64, VARS, FnTyId};
+use elab::types::{WRONG};
+use place::{Place};
 use table::{List};
 
 // Which unsuffixed literal a variable is the type of. It takes only a type of its kind, and is
@@ -31,9 +36,17 @@ enum Undo: forget copy {
     Region(u32, Placing),
 }
 
+// A variable the program must fix: what is told where it does not.
+struct Asked {
+    var: u32,
+    told: Diagnostic,
+}
+
 pub struct Infer {
     vars: Table<u32, Solving>,
     regions: Table<u32, Placing>,
+    // In the order of their variables.
+    asked: Buf<Asked>,
     log: Buf<Undo>,
     // How many trials are open.
     trials: u32,
@@ -89,6 +102,20 @@ handler Settled(n: &Infer) for Leaves with Panic {
     }
 }
 
+// `Solved`, and no type for what is still open.
+handler Fixed(n: &Infer) for Leaves with Panic {
+    fn var(v) {
+        let n = self.n;
+        Some(n.vars.at(v).solution ?? WRONG)
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        self.n.region(r)
+    }
+}
+
 fn default_of(l: Lit) -> TyId {
     match l {
         Lit::Int => INT,
@@ -99,19 +126,84 @@ fn default_of(l: Lit) -> TyId {
 
 impl Infer {
     pub fn new() -> Infer with Alloc {
-        Infer { vars: Table::new(), regions: Table::new(), log: Buf::new(), trials: 0 }
+        Infer {
+            vars: Table::new(),
+            regions: Table::new(),
+            asked: Buf::new(),
+            log: Buf::new(),
+            trials: 0,
+        }
     }
 
     // Forgets a body, for the next one.
     pub fn clear(&mut self) with Free {
         self.vars.truncate(0);
         self.regions.truncate(0);
+        self.asked.clear();
         self.log.clear();
         self.trials = 0
     }
 
     pub fn fresh(&mut self, ts: &mut Types) -> TyId with Alloc, Panic {
         self.var(ts, None)
+    }
+
+    // A variable the program must fix, for what stands at `at`.
+    pub fn ask(&mut self, ts: &mut Types, at: Place) -> TyId with Alloc, Panic {
+        let told = Diagnostic::error(Rule::Type.name(), at, f"type cannot be inferred; annotate");
+        let var = self.vars.push(Solving { solution: None, lit: None });
+        self.asked.push(Asked { var, told });
+        ts.of(Ty::Var(var))
+    }
+
+    // What is told of `t`, where it is a variable the program must fix and does not, is `text`.
+    pub fn explain<T: Display>(&mut self, ts: &Types, t: TyId, text: &T) with Alloc, Panic {
+        let Ty::Var(v) = self.form(ts, t) else { return };
+        for a in &mut self.asked { if a.var == v { a.told.text = String::from_fmt(text) } }
+    }
+
+    // `explain`, with what removes the fault.
+    pub fn offer<T: Display>(&mut self, ts: &Types, t: TyId, text: &T, fix: Fix) with Alloc, Panic {
+        let Ty::Var(v) = self.form(ts, t) else { return };
+        let Some(i) = self.asked.iter().position(|a| a.var == v) else { return };
+        let told = &mut self.asked[i].told;
+        told.text = String::from_fmt(text);
+        told.fixes.clear();
+        told.fixes.push(fix)
+    }
+
+    // What is told of each variable the program does not fix, once the item is read; `lost`: or that
+    // what is at fault fixes.
+    pub fn unfixed(&mut self, ts: &mut Types, lost: Bool) -> Buf<Diagnostic> with Alloc, Panic {
+        let out: Buf<Diagnostic> = Buf::new();
+        let asked = replace(&mut self.asked, Buf::new());
+        for Asked { var, told } in asked.into_iter() {
+            let t = ts.of(Ty::Var(var));
+            if self.open(ts, t, false) || lost && self.form(ts, t) is Ty::Wrong { out.push(told) }
+        };
+        out
+    }
+
+    // The regions `t` names, solutions followed.
+    pub fn regions(&self, ts: &Types, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
+        match self.form(ts, t) {
+            Ty::Named(_, home, args) => {
+                if let Some(r) = home { out.push(self.region(r)) };
+                for &a in ts.tys(args) { self.regions(ts, a, out) }
+            },
+            Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                out.push(self.region(r));
+                self.regions(ts, u, out)
+            },
+            Ty::Mem(r) | Ty::Dyn(r, _, _, _) => out.push(self.region(r)),
+            Ty::Borrow(_, u, _) | Ty::Atomic(u) | Ty::Mutex(u) | Ty::Cont(u, _) => {
+                self.regions(ts, u, out)
+            },
+            Ty::Queue(u, _) | Ty::Slots(u, _) | Ty::Slice(u) | Ty::Array(_, u) => {
+                self.regions(ts, u, out)
+            },
+            _ => (),
+        }
     }
 
     // The type of an unsuffixed literal.
@@ -149,6 +241,10 @@ impl Infer {
         };
         self.vars.truncate(vars);
         self.regions.truncate(regions);
+        while let Some(a) = self.asked.last() {
+            if usize::from(a.var) < vars { break };
+            self.asked.pop();
+        };
         self.close()
     }
 
@@ -189,6 +285,12 @@ impl Infer {
         ts.rebuild(t, VARS)
     }
 
+    // `t` with every solved variable replaced, and every open one by `WRONG`.
+    pub fn fixed(&self, ts: &mut Types, t: TyId) -> TyId with Alloc, Panic {
+        with Fixed(self);
+        ts.rebuild(t, VARS)
+    }
+
     // `t` as Core W names it once the body is lowered: literals and regions at their defaults.
     pub fn settle(&self, ts: &mut Types, t: TyId) -> TyId with Alloc, Panic {
         with Settled(self);
@@ -222,6 +324,11 @@ impl Infer {
             Region::Var(v) => self.regions.at(v).default,
             r => r,
         }
+    }
+
+    // What a message says of the open type `t`: an unsuffixed literal's default.
+    pub fn shown(&self, ts: &Types, t: TyId) -> Option<TyId> with Panic {
+        self.lit(ts, t).map(default_of)
     }
 
     // The kind of the unsuffixed literal whose open type `t` is.
@@ -321,7 +428,11 @@ impl Infer {
         let (a, b) = (self.shallow(ts, a), self.shallow(ts, b));
         if a == b { return true };
         match (ts.get(a), ts.get(b)) {
-            (Ty::Never, _) | (_, Ty::Never) => true,
+            (Ty::Wrong, Ty::Var(v)) | (Ty::Var(v), Ty::Wrong) => {
+                self.set(v, Solving { solution: Some(WRONG), lit: None });
+                true
+            },
+            (Ty::Never | Ty::Wrong, _) | (_, Ty::Never | Ty::Wrong) => true,
             // The newer is solved as the older, so what is unified again and again stays one step
             // from its solution.
             (Ty::Var(v), Ty::Var(w)) => if v < w {

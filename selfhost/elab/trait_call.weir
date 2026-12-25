@@ -2,33 +2,80 @@
 // `T::m(…)` through a trait, whose capability is the scope's or a canonical impl's, installed
 // around the call (`with canon`). A trait's provided method is a function over `Self_`.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{Kind};
+use diag::{Diagnostic, FixClass};
 use elab::call;
-use elab::call::{argument, lowered, targs};
+use elab::call::{argument, lowered, misused, targs};
 use elab::cap;
-use elab::cap::{Installed, arity, at_self, filled, wrapped};
+use elab::cap::{Installed, Need, arity, filled, wrapped};
 use elab::core::{FnId, Node, NodeId};
 use elab::cx::{Bound, Cx};
+use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{ExprId, Path, Type};
 use elab::lower::{expr, written};
-use elab::name::{LOCK, Name, SELF_PARAM, SELF_TY, WITH_LOCK};
+use elab::name::{ITER, LOCK, Name, SELF_PARAM, SELF_TY, WITH_LOCK};
+use elab::naming;
 use elab::place::{bind_types};
-use elab::prog::{Declaring, Item, Op};
+use elab::prog::{Declaring, Item, Op, Sort};
 use elab::scope::{Resolved};
+use elab::show;
+use elab::show::{shown};
 use elab::sig::{head};
-use elab::types::{Binds, EffectId, FnTy, NEVER, NO_TYS, Region, Ty, TyId};
+use elab::types::{Binds, EffectId, FnTy, NEVER, NO_TYS, Region, Ty, TyId, WRONG};
+use elab::uses;
+use elab::uses::{How};
+use place::{Place};
 use refuse::{Refuse};
 use table::{List, Span, rows};
 
 // A trait's method found for a type.
 pub struct Through: forget copy {
-    of: EffectId,
+    pub of: EffectId,
     // The function a provided one is; else the trait's op of the method's name.
     provided: Option<FnId>,
     // The trait's `Self`, and how many borrows the receiver is above it.
     this: TyId,
     above: usize,
+    // Whether `Self` has the trait.
+    met: Bool,
+}
+
+// Where a method is named.
+enum Written: forget copy {
+    Method(hir::Method),
+    Path(Path),
+}
+
+// The place of the name there.
+fn place_of(cx: &Cx, w: Written) -> Place with Panic {
+    match w {
+        Written::Method(m) => method_at(cx, m),
+        Written::Path(p) => last_at(cx, p),
+    }
+}
+
+// Where the name of method `m` is written; for one that lowering writes, all it is of.
+pub fn method_at(cx: &Cx, m: hir::Method) -> Place with Panic {
+    let site = cx.hir.site;
+    let after = cx.hir.place(m.recv).hi;
+    let text = &cx.hir.sources.at(site.file).text;
+    // The receiver may be in parentheses.
+    let named = after < site.hi
+        && text[usize::from(after)..usize::from(site.hi)].trim() is [b'.' | b')', ..];
+    if named { cx.spelled(m.name, Place { lo: after, ..site }) } else { site }
+}
+
+// Where the last segment of `p` is.
+fn last_at(cx: &Cx, p: Path) -> Place with Panic {
+    let within = Place { lo: p.at, ..cx.hir.site };
+    let at = within;
+    for &n in rows(&cx.hir.names, p.segs) {
+        at = cx.spelled(n, within);
+        within.lo = at.hi
+    };
+    at
 }
 
 // `x.op(…)`, `x` a capability's name or an effect's; `None` where `x` names neither.
@@ -44,8 +91,17 @@ pub fn perform(cx: &mut Cx, x: Name, m: hir::Method, want: Option<TyId>) -> Opti
         (Some(c), None) | (None, Some(c)) => c,
         (None, None) => return None,
     };
-    let o = cx.prog.op(c.effect, m.name).expect("the effect has the op");
-    Some(op(cx, c, o, m.args, want))
+    if let Some(o) = cx.prog.op(c.effect, m.name) {
+        uses::op(cx, c.effect, m.name, naming::stepped(cx, m.recv, m.name), How::Read);
+        return Some(op(cx, c, o, m.args, want))
+    };
+    let (e, o) = (show::item(cx, Item::Effect(c.effect)), show::name(cx, m.name));
+    cx.told_below("W-Name", f"effect `{e}` has no op `{o}`");
+    let given: Buf<NodeId> = Buf::new();
+    for i in 0..m.args.count() { given.push(expr(cx, cx.hir.nth(m.args, i), None)) };
+    let args = cx.list(&given);
+    let cap = cap::text(cx, c.cap);
+    Some(cx.mk(Node::Perform(cap, m.name, args), WRONG))
 }
 
 fn live(cx: &Cx, c: Bound) -> Bool {
@@ -60,23 +116,85 @@ fn of_effect(cx: &mut Cx, x: Name, op: Name) -> Option<Bound> with Alloc, Panic 
     let args: Buf<TyId> = Buf::new();
     for _ in 0..arity(cx, row.tparams) { args.push(cx.fresh_ty()) };
     let args = cx.types.list(&args);
+    uses::item(cx, x, uses::starts(cx, x, cx.hir.site), Item::Effect(e));
     let c = cap::find(cx, e, args, cx.ambient())?;
     if c.name.is_some() { Some(c) } else { None }
 }
 
-// `op(…)`, an op of a capability in scope; `None` where none has it.
-pub fn bare_op(cx: &mut Cx, n: Name, args: Span<ExprId>, want: Option<TyId>) -> Option<NodeId> with
+// `n(…)`, `n` an op of a capability in scope; `None` where no effect declares it.
+pub fn bare_op(cx: &mut Cx, n: Name, call: hir::Call, want: Option<TyId>) -> Option<NodeId> with
     Alloc,
     Panic,
     Refuse,
 {
+    let found: Option<(Bound, Op)> = None;
     for i in (0..cx.here.caps.len()).iter().rev() {
         let c = cx.here.caps[i];
         if !live(cx, c) { continue };
         let Some(o) = cx.prog.op(c.effect, n) else { continue };
-        return Some(op(cx, c, o, args, want))
+        let Some((first, _)) = found else {
+            found = Some((c, o));
+            continue
+        };
+        if first.effect == c.effect && alike(cx, first.args, c.args) { continue };
+        let (a, b) = (show::effect(cx, first.effect, first.args), show::effect(
+            cx,
+            c.effect,
+            c.args,
+        ));
+        let op = show::name(cx, n);
+        cx.fault(
+            Rule::Cap,
+            cx.hir.site,
+            f"bare op `{op}` is ambiguous between `{a}` and `{b}`; name the capability (`c.{op}(…)`)",
+        );
+        return Some(misused(cx, call.args))
     };
-    None
+    let Some((c, o)) = found else { return unserved_op(cx, n, call.args) };
+    let site = cx.hir.site;
+    uses::op(cx, c.effect, n, uses::starts(cx, n, site), How::Read);
+    if call.targs.is_some() {
+        cx.fault(Rule::Type, site, f"effect operations take no type arguments")
+    };
+    if call.caps.is_some() {
+        cx.fault(Rule::Cap, site, f"effect operations take no capability list")
+    };
+    Some(op(cx, c, o, call.args, want))
+}
+
+// Whether two instances of an effect are one, up to regions; nothing is solved.
+fn alike(cx: &mut Cx, a: List<TyId>, b: List<TyId>) -> Bool with Alloc, Panic {
+    if cx.types.tys(a).is_empty() { return true };
+    let s = cx.infer.trial();
+    let ok = cx.infer.matches(&cx.types, a, b);
+    cx.infer.undo(s);
+    ok
+}
+
+// Tells of a perform of `n`, an op of effects with no capability in scope; `None` where it is no
+// effect's.
+fn unserved_op(cx: &mut Cx, n: Name, args: Span<ExprId>) -> Option<NodeId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let first: Option<EffectId> = None;
+    let alone = true;
+    for (e, _) in cx.prog.effects.enumerate() {
+        if cx.prog.own_op(e, n).is_none() { continue };
+        if first.is_some() { alone = false } else { first = Some(e) }
+    };
+    let effect = first?;
+    let (at, text) = (cx.hir.site, String::from_fmt(
+        f"no capability in scope provides op `{show::name(cx, n)}`",
+    ));
+    if alone {
+        let given = filled(cx, effect, NO_TYS);
+        cap::lacks(cx, at, Need { effect, args: given, region: None, op: Some(n) }, &text)
+    } else {
+        cx.fault(Rule::Cap, at, &text)
+    };
+    Some(misused(cx, args))
 }
 
 // Op `o` performed on capability `c`.
@@ -100,8 +218,18 @@ fn op(cx: &mut Cx, c: Bound, o: Op, args: Span<ExprId>, want: Option<TyId>) -> N
     };
     let given: Buf<NodeId> = Buf::new();
     for i in 0..args.count() {
-        let p = rows(&cx.prog.params, o.params)[i];
-        given.push(argument(cx, cx.hir.nth(args, i), p.ty, ps, &b))
+        let e = cx.hir.nth(args, i);
+        given.push(
+            if let Some(&p) = rows(&cx.prog.params, o.params).get(i) {
+                argument(cx, e, p.ty, ps, &b)
+            } else {
+                expr(cx, e, None)
+            },
+        )
+    };
+    if given.len() != o.params.count() {
+        let of = show::name(cx, o.name);
+        cx.miscounted(f"op `{of}`", o.params.count(), given.len())
     };
     let args = cx.list(&given);
     cx.mk(Node::Perform(name, o.name, args), ret)
@@ -114,9 +242,13 @@ fn with_lock(cx: &mut Cx, cap: Name, o: Op, args: Span<ExprId>, want: Option<TyI
     Refuse,
 {
     let elem = cx.fresh_ty();
-    let ret = want ?? cx.fresh_ty();
+    let ret = want ?? cx.asked_ty();
     let m = cx.types.of(Ty::Mutex(elem));
     let m = cx.types.borrow(ast::Mutability::Shared, m);
+    if args.count() != 2 {
+        misused(cx, args);
+        return cx.mk(Node::Perform(cap, o.name, Span::none()), ret)
+    };
     let a = expr(cx, cx.hir.nth(args, 0), Some(m));
     cx.unify(m, cx.ty(a));
     if let Ty::Named(d, Some(_), _) = cx.form_of(elem) {
@@ -194,12 +326,11 @@ pub fn recv(cx: &Cx, t: Through, name: Name) -> Option<hir::Recv> with Panic {
 
 // Of the traits declaring `name` that `this` implements, the one a call names: a required method's
 // before a provided one's, one the file names before others, and one the program wrote before the
-// `Clone` of a `copy` type that writes none. `method`: only one with a receiver.
-fn pick(cx: &mut Cx, name: Name, this: TyId, method: Bool) -> Option<(EffectId, Option<FnId>)> with
-    Alloc,
-    Panic,
-    Refuse,
-{
+// `Clone` of a `copy` type that writes none. `method`: only one with a receiver; else none with.
+fn pick(cx: &mut Cx, name: Name, this: TyId, method: Bool, at: Written) -> Option<(
+    EffectId,
+    Option<FnId>,
+)> with Alloc, Panic, Refuse {
     let all: Buf<Declaring> = Buf::new();
     let next = cx.prog.traits_with(name);
     while let Some(d) = next {
@@ -226,8 +357,17 @@ fn pick(cx: &mut Cx, name: Name, this: TyId, method: Bool) -> Option<(EffectId, 
             for &(e, f) in &found {
                 if cx.scopes.names_item(cx.here.file, Item::Effect(e)) { kept.push((e, f)) }
             };
-            if kept.len() != 1 { cx.later_of("several traits' method", name) };
-            found = kept
+            if !kept.is_empty() { found = kept };
+            if 1 < found.len() {
+                let (a, b) = (found[0].0, found[1].0);
+                let (a, b) = (show::item(cx, Item::Effect(a)), show::item(cx, Item::Effect(b)));
+                let (m, t) = (show::name(cx, name), show::shown(cx, this));
+                cx.fault(
+                    Rule::Name,
+                    place_of(cx, at),
+                    f"method `{m}` is ambiguous: `{a}` and `{b}` both provide it for `{t}`",
+                )
+            }
         };
         for &(e, f) in &found {
             cx.whole(Item::Effect(e));
@@ -239,9 +379,43 @@ fn pick(cx: &mut Cx, name: Name, this: TyId, method: Bool) -> Option<(EffectId, 
     Some((e, f))
 }
 
-// The trait's method `m` names on a receiver of type `t`. A view is no trait's `Self`: its impls are
-// for the shared borrow of it.
+// What a call of `name` is told of where `this` has no trait that declares it: the first trait that
+// requires it, else the first that provides it.
+fn first_with(cx: &Cx, name: Name) -> Option<(EffectId, Option<FnId>)> with Panic {
+    let (requires, provides) = (None, None);
+    let next = cx.prog.traits_with(name);
+    // The last declared comes first.
+    while let Some(d) = next {
+        next = cx.prog.next_with(d);
+        if let Some(f) = provided(cx, d.of, name) {
+            provides = Some((d.of, Some(f)))
+        } else if cx.prog.own_op(d.of, name).is_some() {
+            requires = Some((d.of, None))
+        }
+    };
+    requires.or(provides)
+}
+
+// The trait's method `m` names on a receiver of type `t`.
 pub fn find(cx: &mut Cx, m: hir::Method, t: TyId) -> Option<Through> with Alloc, Panic, Refuse {
+    let (this, above) = receiver_of(cx, t);
+    let (of, provided) = pick(cx, m.name, this, true, Written::Method(m))?;
+    Some(Through { of, provided, this, above, met: true })
+}
+
+// The method of a trait that `m` is told of where `find` has none: a function of a trait the
+// receiver has, else a method of one it has not.
+pub fn unmet(cx: &mut Cx, m: hir::Method, t: TyId) -> Option<Through> with Alloc, Panic, Refuse {
+    let (this, above) = receiver_of(cx, t);
+    let of = pick(cx, m.name, this, false, Written::Method(m));
+    let met = of.is_some();
+    let (of, provided) = of.or(first_with(cx, m.name))?;
+    Some(Through { of, provided, this, above, met })
+}
+
+// The `Self` of a trait that a receiver of type `t` has, and how many borrows it is above it. A view
+// is no trait's `Self`: its impls are for the shared borrow of it.
+fn receiver_of(cx: &Cx, t: TyId) -> (TyId, usize) with Panic {
     let (this, above) = call::peeled(cx, t);
     if let Ty::Slice(_) = cx.form_of(this) {
         let at = cx.infer.shallow(&cx.types, t);
@@ -253,8 +427,7 @@ pub fn find(cx: &mut Cx, m: hir::Method, t: TyId) -> Option<Through> with Alloc,
             above -= 1
         }
     };
-    let (of, provided) = pick(cx, m.name, this, true)?;
-    Some(Through { of, provided, this, above })
+    (this, above)
 }
 
 // Method `m`, found as `t`, on receiver `n`.
@@ -265,14 +438,82 @@ pub fn through(
     n: NodeId,
     want: Option<TyId>,
 ) -> NodeId with Alloc, Panic, Refuse {
-    let r = recv(cx, t, m.name).expect("a method has a receiver");
+    let Some(r) = recv(cx, t, m.name) else {
+        let name = show::name(cx, m.name);
+        cx.fault(
+            Rule::Type,
+            method_at(cx, m),
+            f"`{name}` takes no receiver: call it on its type, `T::{name}(…)`",
+        );
+        return misused(cx, m.args)
+    };
+    if !t.met && t.provided.is_some() {
+        if let Some(applies) = bridges(cx, t.of, t.this) { return bridged(cx, t, m, applies) }
+    };
     let n = call::receiver(cx, n, t.above, r);
     if let Some(f) = t.provided {
         return given(cx, t.of, f, t.this, Some(n), m.targs, m.args, want)
     };
     let o = cx.prog.own_op(t.of, m.name).expect("the trait requires it");
     let args = arguments(cx, t.of, t.this, m.targs);
-    required(cx, t.of, o, args, None, Some(n), m.args, want)
+    required(cx, t.of, o, args, None, Some(n), m.args, Some(m), want)
+}
+
+// Whether `this`, which has not trait `e`, has an `iter()` whose result has it, as a range or a `Buf`
+// does; `Some(true)` where a call of that is all it takes.
+fn bridges(cx: &mut Cx, e: EffectId, this: TyId) -> Option<Bool> with Alloc, Panic {
+    let iterator = cx.names.of(b"Iterator__std__iter");
+    let Some(Item::Effect(iterator)) = cx.prog.item(iterator) else { return None };
+    let (base, _) = call::peeled(cx, this);
+    let h = head(cx, base)?;
+    let f = cx.prog.method(h, ITER)?;
+    let sig = cx.prog.fn_of(f);
+    if !sig.recv || !(sig.public || sig.file == cx.here.file) || sig.params.len != 1 {
+        return None
+    };
+    if head(cx, sig.ret).is_none() { return None };
+    let made = cap::may_serve(cx, iterator, sig.ret) && cap::may_serve(cx, e, sig.ret);
+    if !made || cap::may_serve(cx, e, base) { return None };
+    Some(cap::serves_method(cx, f, base))
+}
+
+// Tells that method `m`, trait `t`'s, is one of what the receiver's `iter()` makes.
+fn bridged(cx: &mut Cx, t: Through, m: hir::Method, applies: Bool) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let at = method_at(cx, m);
+    // An argument that is itself no iterator but has one would stay wrong.
+    for i in 0..m.args.count() {
+        let n = expr(cx, cx.hir.nth(m.args, i), None);
+        if bridges(cx, t.of, cx.ty(n)).is_some() { applies = false }
+    };
+    let (name, tr) = (show::name(cx, m.name), show::name(cx, cx.prog.effect(t.of).name));
+    let this = shown(cx, t.this);
+    let d = Diagnostic::error(
+        Rule::Cap.name(),
+        at,
+        f"no `{tr}` capability for `{this}`: `{name}` here is trait `{tr}`'s method, which it does not implement",
+    );
+    cx.report(on_iterator(cx, d, m, at, applies));
+    cx.nothing()
+}
+
+// `d` with the fix that calls `m`, named at `at`, on the receiver's iterator.
+fn on_iterator(cx: &Cx, d: Diagnostic, m: hir::Method, at: Place, applies: Bool) -> Diagnostic with
+    Alloc,
+    Panic,
+{
+    let name = show::name(cx, m.name);
+    let call = if m.args.len == 0 { "()" } else { "(…)" };
+    let class = if applies { FixClass::Applicable } else { FixClass::Suggestion };
+    d.fix(
+        f"call `{name}` on its iterator: `.iter().{name}{call}`",
+        class,
+        Place { hi: at.lo, ..at },
+        f"iter().",
+    )
 }
 
 // Method `name`, which trait `e` requires, on receiver `n`.
@@ -288,26 +529,28 @@ pub fn requires(
     let r = receives_in(cx, e, None, name).expect("a method has a receiver");
     let n = call::receiver(cx, n, above, r);
     let o = cx.prog.own_op(e, name).expect("the trait requires it");
-    let all = at_self(cx, e, this);
-    required(cx, e, o, all, None, Some(n), args, want)
+    let all = arguments(cx, e, this, None);
+    required(cx, e, o, all, None, Some(n), args, None, want)
 }
 
-// A trait's arguments: `this`, those written, a variable for each other.
-fn arguments(cx: &mut Cx, e: EffectId, this: TyId, ts: Option<Span<hir::TypeId>>) -> List<TyId> with
-    Alloc,
-    Panic,
-    Refuse,
-{
-    let Some(ts) = ts else { return at_self(cx, e, this) };
+// A trait's arguments: `this`, those written, for each other a variable that its impl must fix.
+pub fn arguments(
+    cx: &mut Cx,
+    e: EffectId,
+    this: TyId,
+    ts: Option<Span<hir::TypeId>>,
+) -> List<TyId> with Alloc, Panic, Refuse {
+    let ts = ts ?? Span::none();
     let out: Buf<TyId> = Buf::new();
     out.push(this);
     for i in 0..ts.count() { out.push(written(cx, rows(&cx.hir.type_lists, ts)[i])) };
-    while out.len() < arity(cx, cx.prog.effect(e).tparams) { out.push(cx.fresh_ty()) };
+    while out.len() < arity(cx, cx.prog.effect(e).tparams) { out.push(cx.asked_ty()) };
     cx.types.list(&out)
 }
 
 // A call of op `o` of trait `e` at `all`, its arguments, `Self` first: a perform on the trait's
-// capability. `bound`: what a closure's bound writes after `Self`, which its arguments weaken to.
+// capability. `bound`: what a closure's bound writes after `Self`, which its arguments weaken to;
+// `named`: the method the program wrote for it.
 pub fn required(
     cx: &mut Cx,
     e: EffectId,
@@ -316,6 +559,7 @@ pub fn required(
     bound: Option<List<TyId>>,
     recv: Option<NodeId>,
     args: Span<ExprId>,
+    named: Option<hir::Method>,
     want: Option<TyId>,
 ) -> NodeId with Alloc, Panic, Refuse {
     let ps = cx.prog.effect(e).tparams;
@@ -328,21 +572,85 @@ pub fn required(
     let given: Buf<NodeId> = Buf::new();
     if let Some(n) = recv { given.push(n) };
     for i in 0..args.count() {
-        let p = rows(&cx.prog.params, o.params)[given.len()];
-        let (of, ps) = if let Some(w) = bound {
-            (cx.types.tys(w)[i], cx.here.tparams)
+        let e = cx.hir.nth(args, i);
+        let of = if let Some(w) = bound {
+            cx.types.tys(w).get(i).copied()
         } else {
-            (p.ty, ps)
+            rows(&cx.prog.params, o.params).get(given.len()).map(|p| p.ty)
         };
-        given.push(argument(cx, cx.hir.nth(args, i), of, ps, &b))
+        let ps = if bound.is_some() { cx.here.tparams } else { ps };
+        given.push(if let Some(of) = of { argument(cx, e, of, ps, &b) } else { expr(cx, e, None) })
+    };
+    if given.len() != o.params.count() {
+        let own = given.len() - args.count();
+        let of = show::name(cx, o.name);
+        cx.miscounted(f"method `{of}`", o.params.count() - own, args.count())
     };
     let installed: Buf<Installed> = Buf::new();
     let all = filled(cx, e, all);
-    let c = cap::of_trait(cx, e, all, &mut installed);
-    let name = cap::text(cx, c);
+    let name = if let Some(c) = cap::of_trait(cx, e, all, true, &mut installed) {
+        cap::text(cx, c)
+    } else {
+        unserved(cx, e, o.name, all, named);
+        cx.prog.effect(e).name
+    };
     let args = cx.list(&given);
     let n = cx.mk(Node::Perform(name, o.name, args), ret);
     wrapped(cx, n, &installed)
+}
+
+// Tells that nothing serves trait `e` at `all`, for its op `o`; of a method the program wrote, `named`,
+// on a type with no impl of the trait at all, that the type does not implement it, and what it has.
+fn unserved(cx: &mut Cx, e: EffectId, o: Name, all: List<TyId>, named: Option<hir::Method>) with
+    Alloc,
+    Panic,
+{
+    if cap::is_wrong(cx, all) { return };
+    let n = Need { effect: e, args: all, region: None, op: Some(o) };
+    let (at, text) = (cx.hir.site, cap::absence(cx, n));
+    let this = cx.types.tys(all)[0];
+    let (base, _) = call::peeled(cx, this);
+    let known = !(cx.types.get(base) is Ty::Var(_) | Ty::Param(_));
+    let Some(m) = named else { return cap::lacks(cx, at, n, &text) };
+    let name = method_at(cx, m);
+    if !known || name == at || cap::may_serve(cx, e, this) { return cap::lacks(cx, at, n, &text) };
+    let (tr, method) = (show::name(cx, cx.prog.effect(e).name), show::name(cx, m.name));
+    let d = Diagnostic::error(
+        Rule::Cap.name(),
+        at,
+        f"{text}: `{method}` here is trait `{tr}`'s method, which `{shown(cx, this)}` does not implement",
+    );
+    if let Some(applies) = bridges(cx, e, this) {
+        d = on_iterator(cx, d, m, name, applies)
+    } else if let Some(near) = nearest(cx, base, m) {
+        let title = String::from_fmt(
+            f"write `{near}`, the type's own method whose name holds `{method}`",
+        );
+        d = d.fix(&title, FixClass::Suggestion, name, &near)
+    };
+    cx.report(d)
+}
+
+// The first by name of the methods of type `t` that take what `m` is given and have the name of `m`
+// among the words of theirs.
+fn nearest(cx: &mut Cx, t: TyId, m: hir::Method) -> Option<String> with Alloc, Panic {
+    let h = head(cx, t)?;
+    let found: Option<Name> = None;
+    for i in 0..cx.prog.fns.len() {
+        let f = FnId(u32::try_from(i).expect("few functions"));
+        let r = cx.prog.fn_of(f);
+        if !r.recv || !(r.public || r.file == cx.here.file) { continue };
+        if r.params.count() != m.args.count() + 1 { continue };
+        let Some(this) = r.self_ty else { continue };
+        let Some(row) = r.from else { continue };
+        let n = cx.hir.fn_row(row).name;
+        let word = cx.names.text(m.name);
+        if !cx.names.text(n).split(b'_').any(|w| w == word) { continue };
+        if head(cx, this) != Some(h) || cx.prog.method(h, n) != Some(f) { continue };
+        if let Some(best) = found { if cx.names.text(best) < cx.names.text(n) { continue } };
+        found = Some(n)
+    };
+    Some(show::name(cx, found?))
 }
 
 // Method `name` of trait `e` at `Self = this` on lowered operands, its receiver first.
@@ -360,8 +668,8 @@ pub fn on(
         return given(cx, e, f, this, Some(args[0]), None, rest, want)
     };
     let o = cx.prog.own_op(e, name).expect("the trait requires it");
-    let all = at_self(cx, e, this);
-    required(cx, e, o, all, None, Some(args[0]), rest, want)
+    let all = arguments(cx, e, this, None);
+    required(cx, e, o, all, None, Some(args[0]), rest, None, want)
 }
 
 // A call of `f`, trait `e`'s provided method, at `Self = this`. The trait's associated types are
@@ -412,7 +720,7 @@ fn names_param(cx: &Cx, n: Name) -> Bool with Panic {
 // The type all but the last segment of `p` name: a type parameter, `Self`, one of their associated
 // types, a built-in, or a struct or an enum at variables.
 fn owner(cx: &mut Cx, p: Path) -> TyId with Alloc, Panic, Refuse {
-    let up = Path { segs: Span { at: p.segs.at, len: p.segs.len - 1 } };
+    let up = Path { segs: Span { at: p.segs.at, len: p.segs.len - 1 }, at: p.at };
     let (last, alone) = cx.hir.last(up);
     if alone && last == SELF_TY {
         return cx.here.self_ty.expect("`Self` is written in an `impl` or a trait")
@@ -430,8 +738,18 @@ fn owner(cx: &mut Cx, p: Path) -> TyId with Alloc, Panic, Refuse {
             return cx.types.of(Ty::Named(d, home, ts))
         }
     };
-    let t = cx.hir.ty(Type::Path(up, Span::none(), None));
+    let t = cx.hir.ty(Type::Path(up, Span::none(), None), cx.hir.site);
     written(cx, t)
+}
+
+// Whether a trait declares a method `name` with type parameters, which is no op of it.
+fn is_generic(cx: &Cx, name: Name) -> Bool with Panic {
+    for (_, e) in cx.prog.effects.enumerate() {
+        let Some(tr) = e.of_trait else { continue };
+        let ms = cx.hir.traits[usize::from(tr.text)].methods;
+        for m in rows(&cx.hir.fns, ms) { if m.name == name && m.tparams.len != 0 { return true } }
+    };
+    false
 }
 
 // `T::m(…)`, a method named through a type.
@@ -441,17 +759,76 @@ pub fn associated(cx: &mut Cx, p: Path, c: hir::Call, want: Option<TyId>) -> Nod
     Refuse,
 {
     let (name, _) = cx.hir.last(p);
+    let first = rows(&cx.hir.names, p.segs)[0];
+    let known = names_param(cx, first)
+        || if first == SELF_TY {
+            cx.here.self_ty.is_some()
+        } else {
+            // A member of what is no type is none.
+            match cx.resolve(p) {
+                Some(Resolved::Member(i, _)) => i is Item::Data(_),
+                found => found.is_some(),
+            }
+        };
+    if !known {
+        naming::path(cx, p);
+        return misused(cx, c.args)
+    };
     let this = owner(cx, p);
+    if let Ty::Wrong = cx.types.get(this) { return misused(cx, c.args) };
     if let Some(h) = head(cx, this) {
         if let Some(f) = cx.prog.method(h, name) {
             cx.whole(Item::Fn(f));
+            naming::method_visible(cx, f, name, naming::last(cx, p));
             return call::named_fn(cx, f, c, want)
         }
     };
-    let Some((e, f)) = pick(cx, name, this, false) else {
-        cx.later_of("a call through a type of", name)
+    // Where a type's regions are parameters no trait's method is named through it.
+    let by_region = if let Ty::Named(d, _, _) = cx.types.get(this) {
+        let ps = cx.prog.data(d).tparams;
+        rows(&cx.prog.tparams, ps).iter().any(|p| p.sort is Sort::Region)
+    } else {
+        false
     };
+    let found = pick(cx, name, this, false, Written::Path(p));
+    if found.is_none() && !by_region { found = first_with(cx, name) };
+    let Some((e, f)) = found else {
+        if let Some(tr) = generic_method(cx, p, name) { return no_op(cx, p, tr) };
+        if !by_region && is_generic(cx, name) { cx.later_of("a call through a type of", name) };
+        naming::path(cx, p);
+        return misused(cx, c.args)
+    };
+    if receives_in(cx, e, f, name).is_some() {
+        let m = show::name(cx, name);
+        cx.fault(Rule::Type, last_at(cx, p), f"`{m}` takes a receiver: call it as `x.{m}(…)`");
+        return misused(cx, c.args)
+    };
+    naming::trait_visible(cx, e, naming::last(cx, p));
     member(cx, e, f, name, this, c.targs, c.args, want)
+}
+
+// The trait that declares method `name` with type parameters of its own, where `p` names it through
+// a type parameter.
+fn generic_method(cx: &Cx, p: Path, name: Name) -> Option<Name> with Panic {
+    if p.segs.len != 2 || !is_param(cx, p) { return None };
+    for e in &cx.prog.effects {
+        let Some(t) = e.of_trait else { continue };
+        let ms = cx.hir.traits[usize::from(t.text)].methods;
+        let has = rows(&cx.hir.fns, ms).iter().any(|m| m.name == name && m.tparams.len != 0);
+        if has { return Some(e.name) }
+    };
+    None
+}
+
+// Tells that what `p` names, a method of trait `tr` with type parameters, is no op of it.
+fn no_op(cx: &mut Cx, p: Path, tr: Name) -> NodeId with Alloc, Panic {
+    let segs = rows(&cx.hir.names, p.segs);
+    let (of, m, tr) = (show::name(cx, segs[0]), show::name(cx, segs[1]), show::name(cx, tr));
+    cx.wrong_at(
+        Rule::Type,
+        last_at(cx, p),
+        f"`{m}` is a method of `{tr}` with type parameters, a function of each implementing type and no op of the trait (Core W ops take no type parameters): call it on a type, `Stack::{m}(…)`, not through a bound on `{of}`",
+    )
 }
 
 // `T::N`, a trait's associated `const` through a type; `None` where no trait of `T` has it.
@@ -462,7 +839,9 @@ pub fn constant(cx: &mut Cx, p: Path, want: Option<TyId>) -> Option<NodeId> with
 {
     let (name, _) = cx.hir.last(p);
     let this = owner(cx, p);
-    let (e, f) = pick(cx, name, this, false)?;
+    let found = pick(cx, name, this, false, Written::Path(p));
+    let (e, f) = found.or(first_with(cx, name))?;
+    if receives_in(cx, e, f, name).is_some() { return None };
     Some(member(cx, e, f, name, this, None, Span::none(), want))
 }
 
@@ -480,5 +859,5 @@ fn member(
     if let Some(f) = f { return given(cx, e, f, this, None, ts, args, want) };
     let o = cx.prog.own_op(e, name).expect("the trait requires it");
     let all = arguments(cx, e, this, ts);
-    required(cx, e, o, all, None, None, args, want)
+    required(cx, e, o, all, None, None, args, None, want)
 }

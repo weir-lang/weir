@@ -5,6 +5,7 @@ use elab::cx::{Cx};
 use elab::hir::{Expr, Pat, PatId};
 use elab::name::{FALSE, Name, TRUE, WILD};
 use lex::{byte_str_value, char_of, float_digits, str_value};
+use place::{Place};
 use surface::lex::{int_of};
 use surface::token::{Piece, Sym, Tok};
 use surface::tree::{Id, Kind};
@@ -104,7 +105,7 @@ pub fn pattern(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
     for c in a.tree.nodes(i) {
         out.push(
             if a.tree.is(c, Kind::PatRest) {
-                cx.hir.pat(Pat::Rest(None, a.int(c)))
+                cx.hir.pat(Pat::Rest(None, a.int(c)), a.place(c))
             } else {
                 alternative(cx, a, c)
             },
@@ -112,23 +113,23 @@ pub fn pattern(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
     };
     if out.len() == 1 { return out[0] };
     let ps = put(&mut cx.hir.pat_lists, &out);
-    cx.hir.pat(Pat::Or(ps))
+    cx.hir.pat(Pat::Or(ps), a.place(i))
 }
 
 // A lone name: a variant when it starts with a capital, or a `const`, which only resolving tells.
-pub fn named(cx: &mut Cx, n: Name) -> PatId with Alloc, Panic {
+pub fn named(cx: &mut Cx, n: Name, at: Place) -> PatId with Alloc, Panic {
     let n = cx.hir.block_const(n);
     if is_upper(cx, n) {
-        let p = cx.hir.path(&[n]);
-        return cx.hir.pat(Pat::Variant(p, None))
+        let p = cx.hir.path(&[n], at.lo);
+        return cx.hir.pat(Pat::Variant(p, None), at)
     };
-    if n == TRUE || n == FALSE { return cx.hir.pat(Pat::Bool(n == TRUE)) };
-    binder(cx, n)
+    if n == TRUE || n == FALSE { return cx.hir.pat(Pat::Bool(n == TRUE), at) };
+    binder(cx, n, at)
 }
 
 // What a name binds, `_` nothing.
-pub fn binder(cx: &mut Cx, n: Name) -> PatId with Alloc, Panic {
-    cx.hir.pat(if n == WILD { Pat::Wild } else { Pat::Bind(n) })
+pub fn binder(cx: &mut Cx, n: Name, at: Place) -> PatId with Alloc, Panic {
+    cx.hir.pat(if n == WILD { Pat::Wild } else { Pat::Bind(n) }, at)
 }
 
 fn patterns(cx: &mut Cx, a: &At, i: Id) -> Span<PatId> with Alloc, Panic {
@@ -144,7 +145,8 @@ fn alternative(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
         Some(Tok::Sym(Sym::Amp)) => Pat::Ref(inner(cx, a, i)),
         Some(Tok::Sym(Sym::AndAnd)) => {
             let p = Pat::Ref(inner(cx, a, i));
-            Pat::Ref(cx.hir.pat(p))
+            let at = a.place(i);
+            Pat::Ref(cx.hir.pat(p, Place { lo: at.lo + 1, ..at }))
         },
         Some(Tok::Sym(Sym::LParen)) => {
             let ps = patterns(cx, a, i);
@@ -166,7 +168,7 @@ fn alternative(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
         _ if starts_range(a, i) => ranged(cx, a, i),
         _ => return with_name(cx, a, i),
     };
-    cx.hir.pat(of)
+    cx.hir.pat(of, a.place(i))
 }
 
 // The pattern that `&` or `x @` stands before.
@@ -200,46 +202,53 @@ fn starts_range(a: &At, i: Id) -> Bool with Panic {
 }
 
 // The path of a `const` at an end of a range; one name may be a `const` of the block.
-fn end_path(cx: &mut Cx, path: &Buf<Name>) -> Option<Pat> with Alloc, Panic {
+fn end_path(cx: &mut Cx, path: &Buf<Name>, at: Place) -> Option<PatId> with Alloc, Panic {
     let p = match &path[..] {
         [] => return None,
         [n] => {
             let n = cx.hir.block_const(*n);
-            cx.hir.path(&[n])
+            cx.hir.path(&[n], at.lo)
         },
-        ns => cx.hir.path(ns),
+        ns => cx.hir.path(ns, at.lo),
     };
-    Some(Pat::Variant(p, None))
+    Some(cx.hir.pat(Pat::Variant(p, None), at))
 }
 
 // A literal, or a range of them and of `const`s.
 fn ranged(cx: &mut Cx, a: &At, i: Id) -> Pat with Alloc, Panic {
-    let (lo, hi): (Option<Pat>, Option<Pat>) = (None, None);
-    let (negative, dots, inclusive) = (false, false, false);
+    let (lo, hi): (Option<PatId>, Option<PatId>) = (None, None);
+    let (dots, inclusive) = (false, false);
+    let minus: Option<u32> = None;
     let path: Buf<Name> = Buf::new();
+    // Where that path is.
+    let there = a.place(i);
     for t in a.tree.tokens(i) {
         match a.tree.tok(t) {
-            Some(Tok::Sym(Sym::Minus)) => negative = true,
+            Some(Tok::Sym(Sym::Minus)) => minus = Some(a.tree.lo(t)),
             Some(Tok::Sym(Sym::ColonColon)) => (),
             Some(Tok::Sym(s)) => {
-                if let Some(p) = end_path(cx, &path) { lo = Some(p) };
+                if let Some(p) = end_path(cx, &path, there) { lo = Some(p) };
                 path.clear();
                 dots = true;
                 inclusive = s == Sym::DotDotEq
             },
-            Some(Tok::Ident(_)) => path.push(a.name(cx, t)),
+            Some(Tok::Ident(_)) => {
+                let at = a.place(t);
+                there = if path.is_empty() { at } else { Place { hi: at.hi, ..there } };
+                path.push(a.name(cx, t))
+            },
             _ => {
-                let end = Some(constant(cx, a, t, negative));
-                negative = false;
+                let of = constant(cx, a, t, minus.is_some());
+                let at = a.place(t);
+                let end = Some(cx.hir.pat(of, Place { lo: minus ?? at.lo, ..at }));
+                minus = None;
                 if dots { hi = end } else { lo = end }
             },
         }
     };
-    if let Some(p) = end_path(cx, &path) { hi = Some(p) };
-    if !dots { return lo.expect("a pattern that is no range is a literal") };
-    let lo = lo.map(|p| cx.hir.pat(p));
-    let hi = hi.map(|p| cx.hir.pat(p));
-    Pat::Range(lo, hi, inclusive)
+    if let Some(p) = end_path(cx, &path, there) { hi = Some(p) };
+    if dots { return Pat::Range(lo, hi, inclusive) };
+    cx.hir.pat_of(lo.expect("a pattern that is no range is a literal"))
 }
 
 // The literal at token `t`, a `-` before it when `negative`.
@@ -258,13 +267,14 @@ fn constant(cx: &mut Cx, a: &At, t: Id, negative: Bool) -> Pat with Alloc, Panic
 // A pattern that starts with a name: a binder, `x @ p`, or a variant or a struct with its fields.
 fn with_name(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
     let ns = a.idents(cx, i);
+    let at = a.place(i);
     if a.symbol(i, Sym::At) {
         let of = if let Some(r) = a.tree.child(i, Kind::PatRest) {
             Pat::Rest(Some(ns[0]), a.int(r))
         } else {
             Pat::At(ns[0], inner(cx, a, i))
         };
-        return cx.hir.pat(of)
+        return cx.hir.pat(of, at)
     };
     if a.symbol(i, Sym::LBrace) {
         let fields: Buf<(Name, PatId)> = Buf::new();
@@ -273,16 +283,16 @@ fn with_name(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
             let p = if let Some(p) = a.tree.child(c, Kind::Pattern) {
                 pattern(cx, a, p)
             } else {
-                cx.hir.pat(Pat::Bind(n))
+                cx.hir.pat(Pat::Bind(n), a.place(c))
             };
             fields.push((n, p))
         };
         let fields = put(&mut cx.hir.fields, &fields);
-        let p = cx.hir.path(&ns);
-        return cx.hir.pat(Pat::Struct(p, fields, a.symbol(i, Sym::DotDot)))
+        let p = cx.hir.path(&ns, at.lo);
+        return cx.hir.pat(Pat::Struct(p, fields, a.symbol(i, Sym::DotDot)), at)
     };
     let args = if a.symbol(i, Sym::LParen) { Some(patterns(cx, a, i)) } else { None };
-    if args.is_none() && ns.len() == 1 { return named(cx, ns[0]) };
-    let p = cx.hir.path(&ns);
-    cx.hir.pat(Pat::Variant(p, args))
+    if args.is_none() && ns.len() == 1 { return named(cx, ns[0], at) };
+    let p = cx.hir.path(&ns, at.lo);
+    cx.hir.pat(Pat::Variant(p, args), at)
 }

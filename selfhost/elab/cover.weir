@@ -1,0 +1,191 @@
+// What is said of the patterns of a `match` (docs/surface.md §5 "Patterns"): how one that takes a
+// value apart is written, the kind of value one is of, and a value that no arm takes.
+use std::buf::{Buf};
+use std::string::{String};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::name::{Name};
+use elab::naming::{field_text, written};
+use elab::pattern::{Chosen, Length, Match, OccId, Pat, ResolvedId, ROOT, Step, Way};
+use elab::prog::{Field, Item};
+use elab::show;
+use elab::types::{DataId};
+use elab::wide::{Domain, Wide};
+use lex::{encode_bytes, encode_char, encode_str};
+use table::{Span, rows};
+
+// Whether the fields of struct `d` go by position, as those of `N(…)` and of a tuple do.
+fn by_position(cx: &Cx, d: DataId) -> Bool with Panic {
+    let f = rows(&cx.prog.fields, cx.prog.fields_of(d)).first() ?? return false;
+    cx.names.text(f.param.name) == b"_0"
+}
+
+// The name that `p`, a pattern of struct `d`, gives it; a tuple has none.
+fn head(cx: &Cx, m: &Match, p: ResolvedId, d: DataId) -> String with Alloc, Panic {
+    if cx.prog.is_tuple(d) { return String::new() };
+    match cx.hir.pat_of(m.written(p)) {
+        hir::Pat::Struct(q, _, _) | hir::Pat::Variant(q, Some(_)) => written(cx, q),
+        // A `const`'s.
+        _ => show::item(cx, Item::Data(d)),
+    }
+}
+
+// The pattern `p` of struct `d` by its name: `P`, `N(_, _)`, `(_, _)`.
+pub fn shape(cx: &Cx, m: &Match, p: ResolvedId, d: DataId) -> String with Alloc, Panic {
+    let out = head(cx, m, p, d);
+    if by_position(cx, d) {
+        let holes: Buf<String> = Buf::new();
+        for _ in 0..cx.prog.fields_of(d).count() { holes.push(String::from_str("_")) };
+        listed(&holes, "(", ")", &mut out)
+    };
+    out
+}
+
+// The kind of value that `p`, a test, is of: `` a variant of `E` ``, `an integer`.
+pub fn kind(cx: &Cx, m: &Match, p: ResolvedId) -> String with Alloc, Panic {
+    match m.pat(p) {
+        Pat::Variant(d, _, _) => String::from_fmt(
+            f"a variant of `{show::item(cx, Item::Data(d))}`",
+        ),
+        Pat::Struct(d, _) => String::from_fmt(f"a `{shape(cx, m, p, d)}`"),
+        Pat::Array(ps) => String::from_fmt(f"a `[_; {ps.len}]`"),
+        Pat::Slice(_) => String::from_str("a slice"),
+        Pat::Ints { of: Some(Domain::Char), .. } => String::from_str("a `char`"),
+        Pat::Ints { .. } => String::from_str("an integer"),
+        Pat::Bool(_) => String::from_str("a `Bool`"),
+        Pat::Str(bytes, _) => String::from_str(text_kind(bytes)),
+        Pat::Any | Pat::Bind(_) | Pat::At(_, _) | Pat::Or(_) => String::from_str("a value"),
+    }
+}
+
+pub fn text_kind(bytes: Bool) -> Str {
+    if bytes { "a byte string" } else { "a string" }
+}
+
+// The value that `way` leads to, written as the pattern that would take it.
+pub fn missing(cx: &Cx, m: &Match, way: &[Way]) -> String with Alloc, Panic {
+    let out = String::new();
+    value(cx, m, way, ROOT, &mut out);
+    out
+}
+
+// Variant `i` of `d`, whatever it holds.
+pub fn any_of(cx: &Cx, d: DataId, i: u32) -> String with Alloc, Panic {
+    let holes: Buf<String> = Buf::new();
+    for _ in cx.types.tys(cx.prog.variant(d, i).fields) { holes.push(String::from_str("_")) };
+    let out = String::new();
+    variant(cx, d, i, &holes, &mut out);
+    out
+}
+
+fn value(cx: &Cx, m: &Match, way: &[Way], at: OccId, out: &mut String) with Alloc, Panic {
+    let Some(w) = way.iter().rfind(|w| w.at == at) else { return out.push('_') };
+    match w.is {
+        Chosen::Variant(d, i) => {
+            let n = cx.types.tys(cx.prog.variant(d, i).fields).len();
+            variant(cx, d, i, &parts(cx, m, way, at, n), out)
+        },
+        Chosen::Struct(d, p) => {
+            let fields = cx.prog.fields_of(d);
+            let parts = parts(cx, m, way, at, fields.count());
+            out.push_string(&head(cx, m, p, d));
+            if by_position(cx, d) {
+                listed(&parts, "(", ")", out)
+            } else {
+                out.push(' ');
+                braced(cx, fields, &parts, out)
+            }
+        },
+        Chosen::Array(n) => listed(&parts(cx, m, way, at, usize::from(n)), "[", "]", out),
+        Chosen::Slice(l) => slice(cx, m, way, at, l, out),
+        Chosen::Int(d, v) => number(d, v, out),
+        Chosen::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        Chosen::Str(bytes, s) => {
+            let text: Buf<u8> = Buf::new();
+            if bytes {
+                encode_bytes(&mut text, cx.names.text(s))
+            } else {
+                encode_str(&mut text, cx.names.text(s))
+            };
+            if bytes { out.push('b') };
+            out.push('"');
+            out.push_utf8_lossy(&text);
+            out.push('"')
+        },
+    }
+}
+
+fn number(d: Domain, v: Wide, out: &mut String) with Alloc, Panic {
+    let (least, most) = d.bounds();
+    if d == Domain::Char {
+        let text: Buf<u8> = Buf::new();
+        let c = u32::try_from(v.parts().1).expect("a `char`");
+        encode_char(&mut text, char::from_u32(c).expect("no surrogate"));
+        out.push('\'');
+        out.push_utf8_lossy(&text);
+        out.push('\'')
+    } else if v == least || v == most {
+        out.push_str(d.name());
+        out.push_str(if v == least { "::MIN" } else { "::MAX" })
+    } else {
+        out.push_fmt(&v)
+    }
+}
+
+// The first `n` parts of what is at `at`.
+fn parts(cx: &Cx, m: &Match, way: &[Way], at: OccId, n: usize) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    for k in 0..n { out.push(part(cx, m, way, at, Step::At(u32::try_from(k).expect("few")))) };
+    out
+}
+
+fn part(cx: &Cx, m: &Match, way: &[Way], at: OccId, step: Step) -> String with Alloc, Panic {
+    let o = m.found(at, step) ?? return String::from_str("_");
+    let out = String::new();
+    value(cx, m, way, o, &mut out);
+    out
+}
+
+fn variant(cx: &Cx, d: DataId, i: u32, parts: &[String], out: &mut String) with Alloc, Panic {
+    out.push_string(&show::variant(cx, d, i));
+    if parts.is_empty() { return };
+    let v = cx.prog.variant(d, i);
+    if v.named.len == 0 { return listed(parts, "(", ")", out) };
+    out.push(' ');
+    braced(cx, v.named, parts, out)
+}
+
+fn listed(parts: &[String], open: Str, close: Str, out: &mut String) with Alloc, Panic {
+    out.push_str(open);
+    for p in parts, k in 0.. {
+        if k != 0 { out.push_str(", ") };
+        out.push_string(p)
+    };
+    out.push_str(close)
+}
+
+// `{ x: 1, .. }`: the fields that say something, then `..` for the others.
+fn braced(cx: &Cx, fields: Span<Field>, parts: &[String], out: &mut String) with Alloc, Panic {
+    let shown: Buf<String> = Buf::new();
+    for f in rows(&cx.prog.fields, fields), p in parts {
+        let n: Name = f.param.name;
+        if !p.eq_str("_") { shown.push(String::from_fmt(f"{field_text(cx, n)}: {p}")) }
+    };
+    if shown.len() < parts.len() { shown.push(String::from_str("..")) };
+    listed(&shown, "{ ", " }", out)
+}
+
+fn slice(cx: &Cx, m: &Match, way: &[Way], at: OccId, l: Length, out: &mut String) with
+    Alloc,
+    Panic,
+{
+    let (front, back) = match l {
+        Length::Exactly(n) => (n, 0),
+        Length::AtLeast(p, q) => (p, q),
+    };
+    let shown: Buf<String> = Buf::new();
+    for k in 0..front { shown.push(part(cx, m, way, at, Step::At(k))) };
+    if l is Length::AtLeast(_, _) { shown.push(String::from_str("..")) };
+    for k in 0..back { shown.push(part(cx, m, way, at, Step::FromEnd(back - k))) };
+    listed(&shown, "[", "]", out)
+}

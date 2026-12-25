@@ -12,7 +12,7 @@ use std::buf::{Buf};
 use std::deque::{Deque};
 use std::map::{HashMap};
 use std::set::{HashSet};
-use ast::{Mutability};
+use ast::{MatchMode, Mutability};
 use builtin::{Generational, Op};
 use elab::core::{BlockId, Callee, Node, NodeId, Stmt, Written as How};
 use elab::cx::{Cx};
@@ -119,8 +119,54 @@ fn quiet(cx: &Cx, n: NodeId) -> Bool with Panic {
         Node::Field(b, _) | Node::ReflectField(b, _) => quiet(cx, b),
         Node::Deref(b, caps) => caps.len == 0 && quiet(cx, b),
         Node::Binary(_, a, b) => quiet(cx, a) && quiet(cx, b),
-        _ => is_literal(cx, n),
+        n => n.is_literal(),
     }
+}
+
+// Whether evaluating `n` writes nothing, as its form shows.
+fn calm(cx: &Cx, n: NodeId) -> Bool with Panic {
+    let runs = match cx.core.get(n) {
+        Node::Var(_) | Node::Const(_) | Node::Closure(_) => return true,
+        Node::Field(_, _) | Node::ReflectField(_, _) | Node::Borrow(_, _) => false,
+        Node::Binary(_, _, _) => false,
+        Node::Deref(_, caps) => caps.len != 0,
+        Node::Call(k) => !(k.callee is Callee::Variant(_, _)),
+        n => return n.is_literal(),
+    };
+    if runs { return false };
+    let at = under(Part::Node(n));
+    while let Some(r) = at.next(&cx.core) {
+        if let Part::Node(x) = r { if !calm(cx, x) { return false } }
+    };
+    true
+}
+
+// The operands of the call or the perform `n`.
+fn operands(cx: &Cx, n: NodeId) -> Span<NodeId> with Panic {
+    match cx.core.get(n) {
+        Node::Call(k) => k.args,
+        Node::Perform(_, _, args) => args,
+        _ => Span::none(),
+    }
+}
+
+// The place operand `n` lends `&mut`, and whether that holds an `&mut`, which is lent on.
+fn lends(cx: &Cx, n: NodeId) -> Option<(NodeId, Bool)> with Panic {
+    if let Node::Borrow(Mutability::Mut, p) = cx.core.get(n) { return Some((p, false)) };
+    let on = cx.core.is_place(n) && cx.types.get(cx.ty(n)) is Ty::Borrow(Mutability::Mut, _, _);
+    if on { Some((n, true)) } else { None }
+}
+
+// Whether an operand of `n` that may write follows one that lends `&mut`.
+fn lends_early(cx: &Cx, n: NodeId) -> Bool with Panic {
+    let args = operands(cx, n);
+    let lent = false;
+    for i in 0..args.count() {
+        let a = cx.core.nth(args, i);
+        if lent && !calm(cx, a) { return true };
+        lent = lent || lends(cx, a).is_some()
+    };
+    false
 }
 
 // Whether form `n` puts ahead of an operand something written before it, which may change it.
@@ -132,7 +178,7 @@ fn swaps(cx: &Cx, n: NodeId) -> Bool with Panic {
     } else if let Some((_, x)) = generational_store(cx, n) {
         x
     } else {
-        return false
+        return lends_early(cx, n)
     };
     !quiet(cx, first)
 }
@@ -223,20 +269,12 @@ fn compound(cx: &Cx, n: NodeId) -> Option<(NodeId, NodeId)> with Panic {
         // Of `Bool`s an `if` on the first, the second in the branch that is no literal.
         Node::If(a, t, f) => {
             let (t, f) = (cx.core.block_of(t).tail?, cx.core.block_of(f).tail?);
-            (a, if is_literal(cx, f) { t } else { f })
+            (a, if cx.core.get(f).is_literal() { t } else { f })
         },
         Node::Call(k) if k.args.count() == 2 => (cx.core.nth(k.args, 0), cx.core.nth(k.args, 1)),
         _ => return None,
     };
     if cx.core.is_place(again) { Some((again, e)) } else { None }
-}
-
-fn is_literal(cx: &Cx, n: NodeId) -> Bool with Panic {
-    match cx.core.get(n) {
-        Node::Unit | Node::Bool(_) | Node::Int(_, _) | Node::Float(_, _) | Node::Char(_) => true,
-        Node::Str(_) | Node::ByteStr(_) => true,
-        _ => false,
-    }
 }
 
 // The view, the low bound and the length of a range without an end.
@@ -571,8 +609,12 @@ impl Order {
         if run.is_empty() && !any_swaps(cx, e) { return };
         let from = out.len();
         self.written(cx, run, lengths, e, out);
-        for i in from..out.len() { self.values_first(cx, init_of(out[i])) };
-        self.values_first(cx, e)
+        for i in from..out.len() {
+            self.values_first(cx, init_of(out[i]));
+            self.inner_first(cx, init_of(out[i]))
+        };
+        self.values_first(cx, e);
+        self.inner_first(cx, e)
     }
 
     // Pushes `run` to `out` in written order, each after the operands of `e` bound for it.
@@ -712,13 +754,80 @@ impl Order {
     }
 
     // `value_first` for each expression of a statement, those of a block in it aside, which were its
-    // statements'.
+    // statements', and `inner_first` for each it holds.
     fn values_first(&mut self, cx: &mut Cx, n: NodeId) with Alloc, Panic {
+        // What a place is read through stays the call it is.
+        let through = cx.core.get(n) is Node::Deref(_, _)
+            | Node::Field(_, _)
+            | Node::Match(MatchMode::Borrow(_), _, _);
         let at = under(Part::Node(n));
         while let Some(r) = at.next(&cx.core) {
-            if let Part::Node(x) = r { self.values_first(cx, x) }
+            if let Part::Node(x) = r {
+                self.values_first(cx, x);
+                if !through { self.inner_first(cx, x) }
+            };
+            through = false
         };
         self.value_first(cx, n)
+    }
+
+    // `f(b, g(b))` with `b` an `&mut`: a call lends `b` once its operands are values, so an operand
+    // that writes what an earlier one lends is bound ahead, `{ let __oN = g(b); f(b, __oN) }`, and
+    // with it each written earlier that it could change in turn. The operand that lends yields the
+    // same address after it, unless it writes a pointer that leads there.
+    fn inner_first(&mut self, cx: &mut Cx, n: NodeId) with Alloc, Panic {
+        if !lends_early(cx, n) { return };
+        let args = operands(cx, n);
+        // What each operand lends, and the pointers that lead there.
+        let lent: Buf<Option<(u32, Buf<u32>)>> = Buf::new();
+        for i in 0..args.count() {
+            let of = if let Some((p, on)) = lends(cx, cx.core.nth(args, i)) {
+                self.touches.lent(cx, p, on)
+            } else {
+                None
+            };
+            lent.push(of)
+        };
+        // Those bound ahead, the last first, with what each does.
+        let ahead: Buf<(NodeId, Does)> = Buf::new();
+        for i in (0..args.count()).iter().rev() {
+            let a = cx.core.nth(args, i);
+            if let Some((_, leads)) = &lent[i] {
+                for (_, d) in &ahead {
+                    let wrote = self.touches.reached(&d.writes, true);
+                    if self.touches.overlap(&wrote, leads) { return }
+                };
+                continue
+            };
+            let d = Does::new();
+            self.touches.does(cx, Part::Node(a), None, &mut d);
+            if !self.writes_lent(&d, &lent[..i]) && !self.apart_any(&d, &ahead) { continue };
+            // A borrow of what is written is refused where it stands.
+            if cx.types.get(cx.ty(a)) is Ty::Borrow(_, _, _) | Ty::Fn(_) { return };
+            ahead.push((a, d))
+        };
+        if ahead.is_empty() { return };
+        let binds: Buf<Stmt> = Buf::new();
+        while let Some((a, _)) = ahead.pop() { binds.push(self.bind(cx, a)) };
+        self.after(cx, &binds, n)
+    }
+
+    // Whether what `d` writes is a place that one of `lent` lends.
+    fn writes_lent(&mut self, d: &Does, lent: &[Option<(u32, Buf<u32>)>]) -> Bool with
+        Alloc,
+        Panic,
+    {
+        let wrote = self.touches.reached(&d.writes, true);
+        if wrote.is_empty() { return false };
+        for l in lent {
+            if let Some((s, _)) = l { if self.touches.overlap(&wrote, &[*s]) { return true } }
+        };
+        false
+    }
+
+    fn apart_any(&mut self, d: &Does, ahead: &[(NodeId, Does)]) -> Bool with Alloc, Panic {
+        for (_, a) in ahead { if self.touches.apart(a, d) { return true } };
+        false
     }
 
     // `place op= x` reads the place after `x`, and `*g = x` on a `Gen` checks `g` after it.

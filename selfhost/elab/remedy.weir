@@ -1,0 +1,510 @@
+// The edits of a surface program that rid it of what Core W's checker finds (docs/commands.md
+// "Output", `fixes`). The checker says what the program would declare, guard or leave out
+// (check::report `Cure`, `Bare`); where that is written, and how, only its text has. An edit goes at
+// a place of that text, so what elaboration made of it has none here.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphanumeric, is_ascii_whitespace};
+use std::string::{String, joined};
+use std::cmp::{max};
+use ast::{Expr, Program};
+use check::parts::{Part, Visit, walk};
+use check::report::{Bare, Cure, Found, Narrow, Requires, Rule, Told, diagnostics};
+use diag::{Diagnostic, Edit, Fix, FixClass};
+use elab::cap::{inserted, row_atom, Need};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{Extent, FnRow};
+use elab::name::{ALLOC, PANIC};
+use elab::named_row;
+use elab::prog::{HandlerText, Item, Sort};
+use elab::reading::{lockstep, named, read};
+use elab::show;
+use place::{NOWHERE, Place};
+use table::{rows};
+
+// What Core W's checker found of `prog`, which `cx` elaborated, as the program's author reads it.
+pub fn reported(cx: &mut Cx, prog: &Program, found: Buf<Found>) -> Buf<Diagnostic> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    remedies(cx, prog, &mut found);
+    let ds = diagnostics(found, prog, &cx.hir.sources, true);
+    named_row::noted(cx, &mut ds);
+    read(cx, prog, &mut ds);
+    ds
+}
+
+// Adds to each of `found`, faults of `prog`, the fixes it has, the best first.
+fn remedies(cx: &mut Cx, prog: &Program, found: &mut Buf<Found>) with Alloc, Panic {
+    for f in found {
+        let at = prog.places.get(f.at) ?? continue;
+        let t = &mut f.told;
+        let fixes: Buf<Fix> = Buf::new();
+        let again = !t.bare.is_empty() || t.cures.iter().any(|c| c is Cure::Declares { .. });
+        for b in &t.bare { if let Some(p) = prog.places.get(b.at) { guard(cx, b, p, &mut fixes) } };
+        if f.rule is Rule::OverflowFact && t.text.as_bytes().find(b"`Panic` in the row").is_some() {
+            if let Some(x) = panicking(cx, at) { fixes.push(x) }
+        };
+        cures(cx, prog, t, at, &mut fixes);
+        // Std is no text of the program's to edit.
+        if !cx.hir.sources.at(at.file).library {
+            fixes.retain(|f| !f.edits.iter().any(|e| cx.hir.sources.at(e.at.file).library))
+        };
+        // Those say in Core W's words what these do in the surface's.
+        if again { t.fixes.clear() };
+        t.made = fixes
+    };
+    // Of a loop beside others' lengths, one that a `requires` proves speaks for the one that none does.
+    let told: Buf<Place> = Buf::new();
+    for f in &*found {
+        if f.told.made.iter().any(|x| x.title.as_bytes().starts_with(REQUIRES.as_bytes())) {
+            told.push(prog.places.get(f.at) ?? continue)
+        }
+    };
+    if told.is_empty() { return };
+    found.retain(|f| {
+        let Some(at) = prog.places.get(f.at) else { return true };
+        let bare = f.rule is Rule::EntryFact && f.told.made.is_empty();
+        !(bare && told.contains(&at) && lockstep(cx, at).is_some())
+    });
+    merged(found)
+}
+
+fn cures(cx: &mut Cx, prog: &Program, t: &mut Told, at: Place, out: &mut Buf<Fix>) with
+    Alloc,
+    Panic,
+{
+    // A bound that leaves out a default's handler is offered before what may move the fault on.
+    let first: Option<Fix> = None;
+    for c in replace(&mut t.cures, Buf::new()).into_iter() {
+        let fix = match c {
+            Backs => {
+                let note = t.notes.first().and_then(|n| prog.places.get(n.0));
+                note.and_then(|p| backed(cx, p))
+            },
+            Shares(h, serves) => shared(cx, &h, &serves),
+            Catches => Some(caught(cx, at)),
+            Declares { line, bound, before, after } => {
+                let p = prog.places.get(line) ?? continue;
+                let atom = restated(cx, p, &bound);
+                t.surface = Some(String::from_fmt(f"{before}with {atom}`{after}"));
+                let was = String::from_utf8_lossy(cx.hir.sources.slice(p));
+                let title = String::from_fmt(f"declare `{atom}` for `{was}`");
+                Some(one(FixClass::Suggestion, title, p, atom))
+            },
+            Bounds(line, more) => {
+                let p = prog.places.get(line) ?? continue;
+                if !cx.hir.sources.at(p.file).library { t.text.push_fmt(&more) };
+                continue
+            },
+            Narrows(n) => {
+                let p = prog.places.get(n.line) ?? continue;
+                let fix = narrowed(cx, &n, p);
+                if n.leaves {
+                    first = Some(fix);
+                    continue
+                };
+                Some(fix)
+            },
+            Implements { of, debug, why } => implemented(cx, &of, debug, &why),
+            Requires(r) => required(cx, prog, at, &r),
+            Unlists(e) => {
+                let Some(Item::Effect(e)) = cx.prog.item(cx.names.of(e.as_bytes())) else {
+                    continue
+                };
+                let fix = named_row::spelled_out(cx, at, e) ?? continue;
+                // The row's name is not to be deleted then.
+                t.unlists = NOWHERE;
+                Some(fix)
+            },
+        };
+        if let Some(f) = fix { out.push(f) }
+    };
+    if let Some(f) = first { out.insert_checked(0, f) }
+}
+
+// Starts the title of a fix that writes a `requires`.
+pub const REQUIRES: Str = "write `requires ";
+
+// The `requires` for the function that `at` is in: after its last, before its `ensures` or its `where`,
+// or before its body. One that calls itself may not be able to show it.
+fn required(cx: &mut Cx, prog: &Program, at: Place, r: &Requires) -> Option<Fix> with Alloc, Panic {
+    let row = cx.hir.fn_row(function(cx, at)?);
+    let atom = if lockstep(cx, at).is_some() { &r.equal } else { &r.text };
+    let (from, text) = if let Some(f) = rows(&cx.hir.facts, row.requires).last() {
+        (f.whole.hi, String::from_fmt(f", {atom}"))
+    } else {
+        let b = &cx.hir.sources.at(at.file).text[..];
+        (byte(clause(b, usize::from(row.row_end?.at))?), String::from_fmt(f"requires {atom} "))
+    };
+    let name = &r.function;
+    let class = if recurs(prog, name) { FixClass::Suggestion } else { FixClass::Applicable };
+    let title = String::from_fmt(f"{REQUIRES}{atom}` on `{name}`");
+    Some(one(class, title, Place { file: at.file, lo: from, hi: from }, text))
+}
+
+// Where the `ensures`, the `where` or the body of a function starts, whose row ends at `from`.
+fn clause(b: &[u8], from: usize) -> Option<usize> with Panic {
+    let i = from;
+    while i < b.len {
+        if b[i] == b'{' { return Some(i) };
+        let end = path(b, i);
+        if &b[i..end] is b"ensures" | b"where" { return Some(i) };
+        i = max(end, i + 1)
+    };
+    None
+}
+
+// Whether a call of function `of` may run it again.
+fn recurs(prog: &Program, of: &String) -> Bool with Alloc, Panic {
+    let met: Buf<String> = Buf::new();
+    met.push(of.clone());
+    let k = 0usize;
+    while k < met.len() {
+        let of_it = met[k].clone();
+        for i in &prog.items {
+            let ast::Item::Fn(f) = i else { continue };
+            if f.name != of_it { continue };
+            let called: Buf<String> = Buf::new();
+            {
+                with Calls(&mut called);
+                walk(Part::Block(&f.body), 0, 0)
+            };
+            for c in called.into_iter() {
+                if c == *of { return true };
+                if !met.contains(&c) { met.push(c) }
+            }
+        };
+        k += 1
+    };
+    false
+}
+
+handler Calls(to: &mut Buf<String>) for Visit with Alloc {
+    fallible fn part(p, _line, _depth) {
+        if let Part::Expr(Expr::Call(c)) = p { self.to.push(c.callee.clone()) }
+    }
+}
+
+// Makes of those of `found` that would each write a `requires` at one place the first's one, and of
+// the others, which that applies, suggestions.
+fn merged(found: &mut Buf<Found>) with Alloc, Panic {
+    let all: Buf<(Place, Buf<String>, Bool)> = Buf::new();
+    for f in &*found {
+        for x in &f.told.made {
+            let Some(atom) = atom_of(x) else { continue };
+            let at = x.edits[0].at;
+            let k = all.iter().position(|a| a.0 == at) ?? {
+                all.push((at, Buf::new(), false));
+                all.len() - 1
+            };
+            if !all[k].1.contains(&atom) { all[k].1.push(atom) }
+        }
+    };
+    for f in found {
+        for x in &mut f.told.made {
+            let Some(atom) = atom_of(x) else { continue };
+            let e = x.edits.pop().expect("one edit writes it");
+            let k = all.iter().position(|a| a.0 == e.at).expect("each is listed");
+            if 1 < all[k].1.len() {
+                if replace(&mut all[k].2, true) {
+                    x.class = FixClass::Suggestion
+                } else {
+                    let whole = joined(&all[k].1, ", ");
+                    let from = REQUIRES.as_bytes().len + atom.byte_len();
+                    let of = String::from_utf8_lossy(&x.title.as_bytes()[from..]);
+                    x.title = String::from_fmt(f"{REQUIRES}{whole}{of}");
+                    e.text = if e.text.as_bytes().starts_with(b",") {
+                        String::from_fmt(f", {whole}")
+                    } else {
+                        String::from_fmt(f"requires {whole} ")
+                    }
+                }
+            };
+            x.edits.push(e)
+        }
+    }
+}
+
+// The atom of the `requires` that `x` writes.
+fn atom_of(x: &Fix) -> Option<String> with Alloc, Panic {
+    let rest = x.title.as_bytes().strip_prefix(REQUIRES.as_bytes())?;
+    Some(String::from_utf8_lossy(&rest[..rest.find(b"`")?]))
+}
+
+// The `impl` of `Debug`, or else `Display`, to write beside the declaration of `of`, one of the
+// program's own; `why` its fields let it derive none.
+fn implemented(cx: &mut Cx, of: &String, debug: Bool, why: &Option<String>) -> Option<Fix> with
+    Alloc,
+    Panic,
+{
+    let Some(Item::Data(d)) = cx.prog.item(cx.names.of(of.as_bytes())) else { return None };
+    let row = cx.prog.data(d);
+    if cx.scopes.module(row.file).std { return None };
+    let (t, tr) = (show::name(cx, row.name), if debug { "Debug" } else { "Display" });
+    let (ps, args): (Buf<String>, Buf<String>) = (Buf::new(), Buf::new());
+    for p in rows(&cx.prog.tparams, row.tparams) {
+        if !(p.sort is Sort::Type) { continue };
+        let p = show::name(cx, p.name);
+        ps.push(String::from_fmt(f"{p}: {tr}"));
+        args.push(p)
+    };
+    let head = if ps.is_empty() {
+        String::from_fmt(f"impl {tr} for {t}")
+    } else {
+        String::from_fmt(f"impl<{joined(&ps, ", ")}> {tr} for {t}<{joined(&args, ", ")}>")
+    };
+    let title = match why {
+        _ if !debug => String::from_fmt(
+            f"`Display` has no derive: write `{head} {{ fn fmt(&self) with Fmt {{ … }} }}` beside `{t}`'s declaration, with `use std::string::{{Display, Fmt}};`",
+        ),
+        None => String::from_fmt(
+            f"write `{head} = DeriveDebug;` beside `{t}`'s declaration, with `use std::debug::{{Debug, DeriveDebug}};`",
+        ),
+        Some(why) => String::from_fmt(
+            f"`DeriveDebug` does not apply to `{t}`: {why}; write `{head} {{ fn debug(&self) with Fmt {{ … }} }}` by hand, with `use std::debug::{{Debug}};` and `use std::string::{{Fmt}};`",
+        ),
+    };
+    Some(Fix { class: FixClass::Suggestion, title, edits: Buf::new() })
+}
+
+fn one(class: FixClass, title: String, at: Place, text: String) -> Fix with Alloc {
+    let edits: Buf<Edit> = Buf::new();
+    edits.push(Edit { at, text });
+    Fix { class, title, edits }
+}
+
+fn before(p: Place) -> Place {
+    Place { hi: p.lo, ..p }
+}
+
+fn after(p: Place) -> Place {
+    Place { lo: p.hi, ..p }
+}
+
+fn byte(i: usize) -> u32 with Panic {
+    u32::try_from(i).expect("a file fits 32 bits")
+}
+
+// The guard that ends `b`, what is at `p` aborting. The value a clause's caller holds has no name.
+fn guard(cx: &mut Cx, b: &Bare, p: Place, out: &mut Buf<Fix>) with Alloc, Panic {
+    if b.name.as_bytes().starts_with(b"__k_") { return };
+    let x = named(cx, b.name.as_bytes());
+    let ends = if b.rule is Rule::Edge { "discard" } else { "destroy" };
+    let title = String::from_fmt(f"guard `{x}` with `{ends} {x}` if this aborts");
+    let text = String::from_fmt(f" on_abort {{ {ends} {x} }}");
+    out.push(one(FixClass::Suggestion, title, after(p), text))
+}
+
+// A `Panic` for the function `at` is in. Its callers then need one too, so it is no more than a
+// suggestion.
+fn panicking(cx: &mut Cx, at: Place) -> Option<Fix> with Alloc, Panic {
+    let f = function(cx, at)?;
+    let n = Need::of(cx.prelude_effect(PANIC));
+    let (e, atom) = row_atom(cx, f, n)?;
+    let title = String::from_fmt(
+        f"add `{atom}` to the row of `{show::name(cx, cx.hir.fn_row(f).name)}`",
+    );
+    let (at, text) = inserted(at.file, e, &atom);
+    Some(one(FixClass::Suggestion, title, at, text))
+}
+
+// The function of the program's own whose text has `at`.
+fn function(cx: &Cx, at: Place) -> Option<FnRow> with Panic {
+    let holds = |f: FnRow| has(cx.hir.fn_row(f).whole, at);
+    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(at.file)].items) {
+        match i {
+            hir::Item::Fn(f) if holds(f) => return Some(f),
+            hir::Item::Impl(m) => {
+                let m = cx.hir.impls[usize::from(m)];
+                // The row of a trait's method is the trait's to give.
+                if m.of.is_some() { continue };
+                for k in 0..m.methods.len {
+                    let f = FnRow(m.methods.at + k);
+                    if holds(f) { return Some(f) }
+                }
+            },
+            _ => (),
+        }
+    };
+    None
+}
+
+fn has(e: Extent, at: Place) -> Bool {
+    e.lo <= at.lo && at.lo < e.hi
+}
+
+// An `Alloc` for the handler that a clause with `at` in it is of.
+fn backed(cx: &mut Cx, at: Place) -> Option<Fix> with Alloc, Panic {
+    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(at.file)].items) {
+        let hir::Item::Handler(h) = i else { continue };
+        let h = cx.hir.handlers[usize::from(h)];
+        if !rows(&cx.hir.clauses, h.clauses).iter().any(|c| has(c.whole, at)) { continue };
+        let alloc = cx.prelude_effect(ALLOC);
+        let given = rows(&cx.hir.atoms, h.row).iter().any(
+            |a| cx.hir.last(a.effect).0 == ALLOC
+                || cx.prog.row_at(at.file, a.at).iter().any(|p| p.effect == alloc),
+        );
+        if given { return None };
+        let title = String::from_fmt(f"add `Alloc` to the row of `{show::name(cx, h.name)}`");
+        let (at, text) = inserted(at.file, h.row_end?, &String::from_str("Alloc"));
+        return Some(one(FixClass::Suggestion, title, at, text))
+    };
+    None
+}
+
+// Where the white space that ends at `i`, or starts there, does so on its other side.
+fn back(b: &[u8], i: usize) -> usize with Panic {
+    let i = i;
+    while 0 < i && is_ascii_whitespace(b[i - 1]) { i -= 1 };
+    i
+}
+
+fn on(b: &[u8], i: usize) -> usize with Panic {
+    let i = i;
+    while i < b.len && is_ascii_whitespace(b[i]) { i += 1 };
+    i
+}
+
+// The atom at `p` with `bound` for its own.
+fn restated(cx: &Cx, p: Place, bound: &String) -> String with Alloc, Panic {
+    let b = cx.hir.sources.slice(p);
+    let out = String::from_utf8_lossy(&b[..bound_at(b)]);
+    out.push_fmt(bound);
+    out
+}
+
+// Where the bound of the row's atom `b` starts, or its length: `io: a::Io<Int> in r` is before it.
+fn bound_at(b: &[u8]) -> usize with Panic {
+    let i = if b.starts_with(b"reserve ") { 8 } else { 0 };
+    let end = path(b, i);
+    let to = on(b, end);
+    // `:` after a binder; that of a path is in it.
+    if to < b.len && b[to] == b':' { end = path(b, on(b, to + 1)) };
+    if end < b.len && b[end] == b'<' {
+        let depth = 0u32;
+        for i in end..b.len {
+            if b[i] == b'<' { depth += 1 };
+            if b[i] == b'>' && b[i - 1] != b'-' {
+                depth -= 1;
+                if depth == 0 {
+                    end = i + 1;
+                    break
+                }
+            }
+        }
+    };
+    let at = on(b, end);
+    let region = b[at..].starts_with(b"in") && at + 2 < b.len && is_ascii_whitespace(b[at + 2]);
+    if region { path(b, on(b, at + 2)) } else { end }
+}
+
+// The end of the path at `from`.
+fn path(b: &[u8], from: usize) -> usize with Panic {
+    let i = from;
+    while i < b.len {
+        if b[i] == b'_' || b[i] == b'#' || is_ascii_alphanumeric(b[i]) {
+            i += 1
+        } else if b[i..].starts_with(b"::") {
+            i += 2
+        } else {
+            break
+        }
+    };
+    i
+}
+
+fn narrowed(cx: &Cx, n: &Narrow, p: Place) -> Fix with Alloc, Panic {
+    let atom = restated(cx, p, &n.bound);
+    let title = if n.leaves {
+        String::from_fmt(
+            f"declare `{atom}` in the row of `{n.function}`, which only a handler that never moves the task meets",
+        )
+    } else {
+        String::from_fmt(
+            f"write `{atom}` in the row of `{n.function}`: without `migrates` its bound need not admit a migrating handler",
+        )
+    };
+    one(FixClass::Suggestion, title, p, atom)
+}
+
+// The handler that Core W calls `name` declared `shared`; of an `impl` there is nowhere to.
+fn shared(cx: &mut Cx, name: &String, serves: &Option<String>) -> Option<Fix> with Alloc, Panic {
+    let n = cx.names.of(name.as_bytes());
+    let Some(Item::Handler(h)) = cx.prog.item(n) else { return None };
+    let h = cx.prog.handler(h);
+    let HandlerText::Handler(row) = h.from else { return None };
+    let written = cx.hir.handlers[usize::from(row)];
+    let file = h.order.file;
+    let text = &cx.hir.sources.at(file).text;
+    let (at, listed) = attributes(text, usize::from(written.at))?;
+    let at = Place { file, lo: byte(at), hi: byte(at) };
+    let edit = if listed { " shared" } else { ": shared " };
+    let title = match serves {
+        None => String::from_fmt(f"make `{name}` a `shared` handler"),
+        Some(e) => {
+            let fields = if written.fields.len == 0 { "" } else { "(…)" };
+            String::from_fmt(
+                f"declare `{name}` `shared`, which makes its token portable: `handler {name}{fields}: shared for {e} {{ … }}`",
+            )
+        },
+    };
+    let class = if serves.is_none() { FixClass::Applicable } else { FixClass::Suggestion };
+    Some(one(class, title, at, String::from_str(edit)))
+}
+
+// Where an attribute more of the handler whose name is at `from` goes: after those it has, or, `false`,
+// before its `for`.
+fn attributes(b: &[u8], from: usize) -> Option<(usize, Bool)> with Panic {
+    let (i, depth, listed) = (from, 0usize, false);
+    while i < b.len {
+        let c = b[i];
+        if c == b'(' || c == b'<' || c == b'[' {
+            depth += 1
+        } else if c == b')' || c == b']' || c == b'>' && b[i - 1] != b'-' {
+            depth = depth -| 1
+        } else if depth == 0 && c == b':' {
+            listed = true
+        } else if depth == 0 && is_ascii_alphanumeric(c) {
+            let lo = i;
+            while i < b.len && (b[i] == b'_' || is_ascii_alphanumeric(b[i])) { i += 1 };
+            if &b[lo..i] == b"for" { return Some((if listed { back(b, lo) } else { lo }, listed)) };
+            continue
+        };
+        i += 1
+    };
+    None
+}
+
+// The call at `at` in `std::result::catch`, which a file that has it not from there imports before its
+// first `use`, or its first line that is no comment.
+fn caught(cx: &Cx, at: Place) -> Fix with Alloc, Panic {
+    let edits: Buf<Edit> = Buf::new();
+    edits.push(Edit { at: before(at), text: String::from_str("catch(|| ") });
+    edits.push(Edit { at: after(at), text: String::from_str(")") });
+    let (from, has, code, used): (
+        usize,
+        Bool,
+        Option<usize>,
+        Option<usize>,
+    ) = (0, false, None, None);
+    for l in cx.hir.sources.at(at.file).text.split(b'\n') {
+        let t = l.trim_start();
+        if t.starts_with(b"use std::result") && t.find(b"catch").is_some() { has = true };
+        if used.is_none() && t.starts_with(b"use ") { used = Some(from) };
+        if code.is_none() && !t.is_empty() && !t.starts_with(b"//") { code = Some(from) };
+        from += l.len + 1
+    };
+    if !has {
+        let lo = byte(used.or(code) ?? 0);
+        let text = String::from_str("use std::result::{catch};\n");
+        edits.push(Edit { at: Place { lo, hi: lo, ..at }, text })
+    };
+    Fix {
+        class: FixClass::Suggestion,
+        title: String::from_str(
+            "wrap the call in `std::result::catch(|| …)`, whose `Throw` is portable",
+        ),
+        edits,
+    }
+}
