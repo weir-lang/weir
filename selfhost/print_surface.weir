@@ -1,0 +1,206 @@
+// A type of the tree as a surface program writes it (docs/surface.md §4), which is how a message
+// about one quotes it (elab::reading): `Box<T>` for `Box[_] T`, `T in r` for a region that is not
+// the ambient one, `[T; n]` for `Array[n] T`, angle brackets for the built-ins in square ones, and a
+// `fn` type's capabilities as its row. Its names stay Core W's.
+use std::buf::{Buf};
+use std::string::{Display, Fmt, String, put_str};
+use ast::{CapParam, Count, FnTy, Mutability, Ty};
+use print_ty::{bound_expr, kind_name, lane_name, len, list, mut_prefix, region_class_name};
+
+const AMBIENT: &[u8] = b"_";
+
+pub struct Surface: copy {
+    of: &Ty,
+    // Whether each region is written, the ambient one as `in _` and an owner's as `in r`: how two
+    // types that differ in one alone are told apart.
+    regions: Bool,
+    // The binders of the `fn` type around it, of which those the program left out are not written.
+    binders: Option<&Buf<String>>,
+}
+
+pub fn surface(of: &Ty, regions: Bool) -> Surface {
+    Surface { of, regions, binders: None }
+}
+
+// The number of the parameter that region `r` is the unwritten one of: `__r1`, or `__r1#2` where
+// the checker tells two apart.
+fn elided(r: &String) -> Option<&[u8]> {
+    let n = r.as_bytes().strip_prefix(b"__r")?;
+    let n = if let Some(i) = n.find(b"#") { &n[..i] } else { n };
+    if !n.is_empty() && n.iter().all(|b| *b in b'0'..=b'9') { Some(n) } else { None }
+}
+
+impl Surface {
+    fn at(self, of: &Ty) -> Surface {
+        Surface { of, ..self }
+    }
+
+    fn region(self, r: &String) with Fmt {
+        if r.as_bytes() == AMBIENT && !self.regions { return };
+        let Some(n) = elided(r) else { return f" in {r}".fmt() };
+        if let Some(bs) = self.binders {
+            if bs.iter().any(|b| b.as_bytes() == r.as_bytes()) { return }
+        };
+        put_str(" in the region of argument ");
+        for b in n { char::from(*b).fmt() }
+    }
+
+    fn all(self, ts: &Buf<Ty>) with Fmt {
+        for t in ts, i in 0.. { f"{if i == 0 { "" } else { ", " }}{self.at(t)}".fmt() }
+    }
+
+    fn args(self, ts: &Buf<Ty>) with Fmt {
+        if ts.is_empty() { return };
+        put_str("<");
+        self.all(ts);
+        put_str(">")
+    }
+
+    // `Head<t> in r`.
+    fn pointer(self, head: Str, r: &String, t: &Ty) with Fmt {
+        f"{head}<{self.at(t)}>".fmt();
+        self.region(r)
+    }
+}
+
+impl Display for Surface {
+    fn fmt(&self) with Fmt {
+        let s = *self;
+        match s.of {
+            Ty::Named(n, home, args) => {
+                n.fmt();
+                s.args(args);
+                if let Some(r) = home { s.region(r) }
+            },
+            Ty::Boxed(r, t) => s.pointer("Box", r, t),
+            Ty::Borrow(m, t, from) => {
+                put_str(mut_prefix(*m));
+                if let Some(os) = from {
+                    put_str("{");
+                    list(os);
+                    put_str("} ")
+                };
+                s.at(t).fmt()
+            },
+            Ty::Slice(t) => f"[{s.at(t)}]".fmt(),
+            Ty::RRef(r, t) => s.pointer("Ref", r, t),
+            Ty::Ptr(r, t) => s.pointer("Ptr", r, t),
+            Ty::Gen(r, t) => s.pointer("Gen", r, t),
+            Ty::Rc(Count::Plain, r, t) => s.pointer("Rc", r, t),
+            Ty::Rc(Count::Atomic, r, t) => s.pointer("Arc", r, t),
+            Ty::Mem(r) => {
+                put_str("Mem");
+                s.region(r)
+            },
+            Ty::Cont(t, k) => f"Cont<{s.at(t)}, {kind_name(*k)}>".fmt(),
+            Ty::Queue(t, k) => f"Queue<{s.at(t)}, {kind_name(*k)}>".fmt(),
+            Ty::NewQueue => put_str("Queue<_, _>"),
+            Ty::Slots(t, k) => f"Slots<{s.at(t)}, {kind_name(*k)}>".fmt(),
+            Ty::NewSlots => put_str("Slots<_, _>"),
+            Ty::Atomic(t) => f"Atomic<{s.at(t)}>".fmt(),
+            Ty::Mutex(t) => f"Mutex<{s.at(t)}>".fmt(),
+            Ty::Array(n, t) => {
+                f"[{s.at(t)}; ".fmt();
+                len(n);
+                put_str("]")
+            },
+            Ty::Simd(n, lane) => {
+                f"Simd<{lane_name(*lane)}, ".fmt();
+                len(n);
+                put_str(">")
+            },
+            Ty::Mask(n, lane) => {
+                f"Mask<{lane_name(*lane)}, ".fmt();
+                len(n);
+                put_str(">")
+            },
+            Ty::Owner(class, r, ts) => {
+                put_str(region_class_name(*class));
+                s.args(ts);
+                if let (Some(r), true) = (r, s.regions) { f" in {r}".fmt() }
+            },
+            Ty::Fn(f) => signature(s, f, "fn"),
+            Ty::Dyn(r, m, lends, f) => {
+                put_str("Box<dyn ");
+                signature(s, f, match m {
+                    Mutability::Shared => "Fn",
+                    Mutability::Mut => "FnMut",
+                });
+                put_str(if *lends { " + &>" } else { ">" });
+                s.region(r)
+            },
+            Ty::Param(n) => n.fmt(),
+            Ty::Unit => put_str("Unit"),
+            Ty::Int => put_str("Int"),
+            Ty::Bool => put_str("Bool"),
+            Ty::Char => put_str("char"),
+            Ty::Str => put_str("Str"),
+            Ty::Never => put_str("!"),
+            Ty::Fixed(i) => put_str(i.name()),
+            Ty::Float(f) => put_str(f.name()),
+            Ty::Waker => put_str("Waker"),
+            Ty::Fd => put_str("Fd"),
+            Ty::Group => put_str("Group"),
+        }
+    }
+}
+
+// `fn(T) -> U within L portable with Alloc`, `named` its first word, the types in it without their
+// regions. A result that ends in a `fn` type is in parentheses where that one would take what this
+// writes after it.
+fn signature(s: Surface, f: &FnTy, named: Str) with Fmt {
+    let written = f.rparams.iter().filter(|r| elided(*r).is_none()).count();
+    if 0 < written {
+        put_str("for<");
+        let first = true;
+        for r in &f.rparams {
+            if elided(r).is_some() { continue };
+            f"{if first { "" } else { ", " }}{r}".fmt();
+            first = false
+        };
+        put_str("> ")
+    };
+    let of = Surface { of: s.of, regions: false, binders: Some(&f.rparams) };
+    f"{named}(".fmt();
+    of.all(&f.params);
+    put_str(")");
+    if !(&f.ret is Ty::Unit) {
+        let parens = if let Some(g) = last_fn(&f.ret) {
+            if f.limit.is_some() {
+                g.limit.is_none() && !g.portable && g.caps.is_empty()
+            } else {
+                f.portable || !f.caps.is_empty() && g.caps.is_empty()
+            }
+        } else {
+            false
+        };
+        put_str(if parens { " -> (" } else { " -> " });
+        of.at(&f.ret).fmt();
+        if parens { put_str(")") }
+    };
+    if let Some(l) = &f.limit {
+        put_str(" within ");
+        bound_expr(l)
+    };
+    if f.portable { put_str(" portable") };
+    for c in &f.caps, i in 0.. {
+        put_str(if i == 0 { " with " } else { ", " });
+        atom(of, c)
+    }
+}
+
+// `Throw<Box<Int>>`, `Alloc in r`.
+fn atom(s: Surface, c: &CapParam) with Fmt {
+    c.effect.fmt();
+    s.args(&c.effect_args);
+    if let Some(r) = &c.region { if r.as_bytes() != AMBIENT { f" in {r}".fmt() } }
+}
+
+// The `fn` type that the text of `t` ends in.
+fn last_fn(t: &Ty) -> Option<&FnTy> {
+    match t {
+        Ty::Fn(f) => Some(&**f),
+        Ty::Borrow(_, u, _) => last_fn(u),
+        _ => None,
+    }
+}

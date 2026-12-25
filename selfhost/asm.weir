@@ -1,0 +1,111 @@
+// The compiler without LLVM: reads a `.weir` program `weir check` accepts, or a `.w` one, and writes
+// the Linux program, linked with the objects and the shared libraries named after it: the
+// runtime's, which are C (src/native/rt.c and rt_dev.c), and C's. Run it where `std/` is.
+//
+//   weir build -O selfhost/asm.weir -o asm
+//   ./asm p.weir rt.o rt_dev.o /usr/lib/libc.so.6 /usr/lib/libm.so.6 -o p
+//
+// Without `-o` it prints the program's own object, with `--library` that of a file C calls
+// (selfhost/native/library.weir). With `-O` it takes longer for a program that runs faster
+// (selfhost/opt/program.weir). `-j <n>` has it use that many threads, else as many as it may run on;
+// what it writes is the same. With `-g` the program says its lines to a debugger. With `--sealed` its
+// runtime reads no WEIR_ variable. `--target` names the machine it is for, `x86_64-linux` or
+// `aarch64-linux`. With `--check` the mid-level code is checked first. It refuses what weirc does, and ends as it does
+// (selfhost/weirc.weir).
+use std::buf::{Buf};
+use std::env::{arg};
+use std::string::{eprintln};
+use cores::{threads};
+use entry::{Faults, Outside, Unparsed};
+use entry;
+use many::{Many, Threaded};
+use native::options::{Options};
+use native::program::{index};
+use machine::build::{Wanted, object, program};
+use machine::target::{Target, named};
+
+// The object of the program at `path`, or how the run ends without one.
+fn compiled(path: &[u8], of: &Wanted) -> Result<Buf<u8>, ExitCode> with
+    Many,
+    Sys,
+    Lock,
+    Alloc,
+    Panic,
+    Stderr,
+{
+    with Outside("asm");
+    with Unparsed("asm");
+    let ((idx, types), texts) = {
+        let Some((prog, texts)) = entry::program_for("asm", path, of.target.home()) else {
+            return Err(ExitCode::FAILURE)
+        };
+        (index(&mut prog, &texts), texts)
+    };
+    let faults: usize = 0;
+    let o = with Faults("asm", &mut faults) { object(&idx, types, &texts, of) };
+    if faults != 0 { return Err(ExitCode { code: 3 }) };
+    Ok(o)
+}
+
+fn main() -> ExitCode with Sys, Threads, Lock, Env, Alloc, Panic, Stdout, Stderr {
+    let (checked, library, short, lines, sealed) = (false, false, false, false, false);
+    let files: Buf<Buf<u8>> = Buf::new();
+    let to: Option<Buf<u8>> = None;
+    let jobs = threads();
+    let target = Target::X86_64;
+    let k = 0usize;
+    while let Some(a) = arg(k) {
+        k += 1;
+        match a.as_bytes() {
+            b"--check" => checked = true,
+            b"--library" => library = true,
+            b"-O" => short = true,
+            b"-g" => lines = true,
+            b"--sealed" => sealed = true,
+            b"-o" => {
+                to = arg(k);
+                k += 1
+            },
+            b"--target" => {
+                let Some(t) = arg(k).and_then(|n| named(&n)) else {
+                    eprintln("asm: `--target` takes `x86_64-linux` or `aarch64-linux`");
+                    return ExitCode::FAILURE
+                };
+                target = t;
+                k += 1
+            },
+            b"-j" => {
+                let n = arg(k).and_then(|n| n.as_bytes().parse_usize().ok());
+                let Some(n) = n.filter(|n| 0 < *n) else {
+                    eprintln("asm: `-j` takes a number of threads");
+                    return ExitCode::FAILURE
+                };
+                jobs = n;
+                k += 1
+            },
+            _ => files.push(a),
+        }
+    }
+    if files.is_empty() {
+        eprintln(
+            "usage: asm [-O] [-g] [-j <threads>] [--sealed] [--target <machine>] [--check] [--library] <file> [<object or library>.. -o <program>]",
+        );
+        return ExitCode::FAILURE
+    };
+    let path = files.remove(0);
+    let options = Options { sealed, ..Options::plain(checked) };
+    let of = Wanted { target, library, short, lines, options };
+    let made = with Threaded(jobs) { compiled(&path, &of) };
+    match (made, to) {
+        (Err(code), _) => code,
+        (Ok(o), Some(to)) => {
+            let Err(e) = program(target, o, &files, &to) else { return ExitCode::SUCCESS };
+            eprintln(f"asm: {e}");
+            ExitCode::FAILURE
+        },
+        (Ok(o), None) => {
+            Stdout.write_bytes(&o);
+            ExitCode::SUCCESS
+        },
+    }
+}

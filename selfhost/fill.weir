@@ -1,13 +1,12 @@
-// What `weir elaborate` prints beyond the text: the homes `fill_homes` (src/syntax/fill.rs) writes
-// into a parsed program's types (docs/syntax.md "Types": an omitted home is filled after parsing).
-// A port of `Homes` (`new`, `fill`, `fill_caps`), `brand_owners`, the walk `walk_items` makes
-// with `HomeSites`, and of `derive_canon_bounds` the `shared` receivers it writes, the one part
-// of it the printer reads.
+// The homes a program's types leave unwritten, filled after parsing (docs/syntax.md "Types"), and the
+// `shared` receivers its `canon` declarations derive: what `weir elaborate` prints beyond the text.
 use std::buf::{Buf};
+use std::set::{HashSet};
 use std::string::{String};
 use ast::{Program, Item, Ty, FnTy, TypeParam, Param, CapParam, EffectDecl, StructDecl, EnumDecl};
 use ast::{Block, Stmt, Expr, ConstDecl, FnDecl, ExternDecl, HandlerDecl, CanonDecl, FieldInit};
 use ast::{Closure, LoopDomain, Guard, VariantMatch, NewInit, ParamSort, Recv, ReflectQuery};
+use place::{Places};
 use std_names::{PRELUDE, STD_EFFECTS, STD_HOMED};
 
 // The ambient region and a homed struct's own region.
@@ -17,15 +16,14 @@ const HOME: &[u8] = b"home";
 // What normalising a written type needs: the homed structs and enums, the structs one of whose
 // fields holds their home's owner, and the effects whose capabilities serve a region.
 struct Homes {
-    homed: Buf<String>,
-    owned: Buf<String>,
-    served: Buf<String>,
+    homed: HashSet<String>,
+    owned: HashSet<String>,
+    served: HashSet<String>,
 }
 
 // Whether `names` holds `n`.
 fn has(names: &Buf<String>, n: &[u8]) -> Bool {
-    for x in names { if x.as_bytes() == n { return true } };
-    false
+    names.iter().any(|x| x.as_bytes() == n)
 }
 
 // Whether a `use` line of `prog` imports the std item with Core W name `core`.
@@ -34,23 +32,15 @@ fn imports(prog: &Program, core: Str) -> Bool {
     false
 }
 
-// `b` as a `String`.
-fn owned_str(b: &[u8]) -> String with Alloc {
-    let s = String::new();
-    s.push_utf8_lossy(b);
-    s
-}
-
-// The names of the type parameters among `tps` (`TypeParam::types`).
+// The names of the type parameters among `tps`.
 fn type_names(tps: &Buf<TypeParam>) -> Buf<String> with Alloc {
     let out: Buf<String> = Buf::new();
     for tp in tps { if let ParamSort::Type = tp.bound.sort { out.push(tp.name.clone()) } };
     out
 }
 
-// Whether `t`, filled under `tps` with unwritten homes `dflt`, mentions region `r`: whether
-// `Ty::regions` of `fill`'s result holds it, read off `t` with nothing filled or collected. Each
-// arm follows `fill`'s for the defaults it passes down and `Ty::regions`' for what it reports.
+// Whether `t`, filled under `tps` with unwritten homes `dflt`, mentions region `r`, read off `t`
+// with nothing filled. Each arm passes down the default `fill_at`'s does.
 fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Bool {
     match t {
         Ty::Named(n, h, args) => {
@@ -58,7 +48,7 @@ fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Boo
             if h.is_none() && args.len() == 0 && has(tps, n.as_bytes()) { return false };
             let home_is_r = match h {
                 Some(h) => h.as_bytes() == r,
-                None => dflt == r && has(&cx.homed, n.as_bytes()),
+                None => dflt == r && cx.homed.contains(n),
             };
             if home_is_r { return true };
             for a in args { if mentions(cx, a, tps, dflt, r) { return true } };
@@ -70,11 +60,7 @@ fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Boo
         | Ty::Gen(x, inner)
         | Ty::Rc(_, x, inner) => { x.as_bytes() == r || mentions(cx, inner, tps, x.as_bytes(), r) },
         Ty::Mutex(inner) => {
-            let owned_payload = match &**inner {
-                Ty::Named(n, None, _) => has(&cx.owned, n.as_bytes()),
-                _ => false,
-            };
-            mentions(cx, inner, tps, if owned_payload { HOME } else { dflt }, r)
+            mentions(cx, inner, tps, if holds_owner(cx, inner) { HOME } else { dflt }, r)
         },
         Ty::Borrow(_, x, _)
         | Ty::Atomic(x)
@@ -98,13 +84,19 @@ fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Boo
     }
 }
 
+// Whether the payload `t` of a `Mutex` holds its home's owner: its home is then the mutex's own
+// region, which `with_lock`'s callback binds (R-Home clause 15).
+fn holds_owner(cx: &Homes, t: &Ty) -> Bool {
+    if let Ty::Named(n, None, _) = t { cx.owned.contains(n) } else { false }
+}
+
 // Whether a `fn` or `dyn` type, filled (`fill_fn`), mentions region `r` outside its own binders.
 fn fn_mentions(cx: &Homes, f: &FnTy, tps: &Buf<String>, r: &[u8]) -> Bool {
     if has(&f.rparams, r) { return false };
     for c in &f.caps {
         let region_is_r = match &c.region {
             Some(x) => x.as_bytes() == r,
-            None => r == AMBIENT && has(&cx.served, c.effect.as_bytes()),
+            None => r == AMBIENT && cx.served.contains(&c.effect),
         };
         if region_is_r { return true };
         for a in &c.effect_args { if mentions(cx, a, tps, AMBIENT, r) { return true } }
@@ -114,16 +106,26 @@ fn fn_mentions(cx: &Homes, f: &FnTy, tps: &Buf<String>, r: &[u8]) -> Bool {
 }
 
 impl Homes {
-    // The structs and enums with home-relative fields or payloads, transitively (`Homes::new`).
+    // The structs and enums with home-relative fields or payloads, transitively.
     // Each set is the least fixpoint of a monotone test, reached here by rounds until none grows.
     fn new(prog: &Program) -> Homes with Alloc, Panic {
-        let cx = Homes { homed: Buf::new(), owned: Buf::new(), served: Buf::new() };
-        for e in &PRELUDE { if e.served { cx.served.push(String::from_str(e.name)) } };
+        let cx = Homes { homed: HashSet::new(), owned: HashSet::new(), served: HashSet::new() };
+        for e in &PRELUDE {
+            if e.served {
+                cx.served.insert(String::from_str(e.name));
+            }
+        };
         if !prog.uses.is_empty() {
             for e in &STD_EFFECTS {
-                if e.served && imports(prog, e.name) { cx.served.push(String::from_str(e.name)) }
+                if e.served && imports(prog, e.name) {
+                    cx.served.insert(String::from_str(e.name));
+                }
             };
-            for t in &STD_HOMED { if imports(prog, *t) { cx.homed.push(String::from_str(*t)) } }
+            for t in &STD_HOMED {
+                if imports(prog, *t) {
+                    cx.homed.insert(String::from_str(*t));
+                }
+            }
         };
         // An effect whose op signature holds a `fn` type with a capability of a served effect
         // names `_` once that capability's region is filled, so it is served too.
@@ -132,10 +134,8 @@ impl Homes {
             grew = false;
             for it in &prog.items {
                 let Item::Effect(e) = it else { continue };
-                if has(&cx.served, e.name.as_bytes()) { continue };
-                if serves(&cx, e) {
-                    cx.served.push(e.name.clone());
-                    grew = true
+                if !cx.served.contains(&e.name) && serves(&cx, e) {
+                    grew = cx.served.insert(e.name.clone())
                 }
             }
         };
@@ -144,20 +144,13 @@ impl Homes {
         while grew {
             grew = false;
             for it in &prog.items {
-                let found = match it {
-                    Item::Struct(s) => !has(&cx.homed, s.name.as_bytes()) && struct_homed(&cx, s),
-                    Item::Enum(e) => !has(&cx.homed, e.name.as_bytes()) && enum_homed(&cx, e),
-                    _ => false,
+                let homed = match it {
+                    Item::Struct(s) if !cx.homed.contains(&s.name)
+                        && struct_homed(&cx, s) => &s.name,
+                    Item::Enum(e) if !cx.homed.contains(&e.name) && enum_homed(&cx, e) => &e.name,
+                    _ => continue,
                 };
-                if found {
-                    let name = match it {
-                        Item::Struct(s) => s.name.clone(),
-                        Item::Enum(e) => e.name.clone(),
-                        _ => String::new(),
-                    };
-                    cx.homed.push(name);
-                    grew = true
-                }
+                grew = cx.homed.insert(homed.clone())
             }
         };
         // A homed struct with a region owner field, or a field of such a struct in the same home,
@@ -167,14 +160,9 @@ impl Homes {
             grew = false;
             for it in &prog.items {
                 let Item::Struct(s) = it else { continue };
-                if !has(&cx.homed, s.name.as_bytes()) || has(&cx.owned, s.name.as_bytes()) {
-                    continue
-                };
-                let any = false;
-                for f in &s.fields { any |= owner_field(&f.ty, &cx.owned) };
-                if any {
-                    cx.owned.push(s.name.clone());
-                    grew = true
+                if !cx.homed.contains(&s.name) || cx.owned.contains(&s.name) { continue };
+                if s.fields.iter().any(|f| owner_field(&f.ty, &cx.owned)) {
+                    grew = cx.owned.insert(s.name.clone())
                 }
             }
         };
@@ -209,135 +197,47 @@ fn enum_homed(cx: &Homes, e: &EnumDecl) -> Bool with Alloc, Panic {
 }
 
 // Whether a homed struct's field of type `t` holds its home's owner (R-Home clause 15): a region
-// owner, or an `owned` struct in the same home (`owner_field`).
-fn owner_field(t: &Ty, owned: &Buf<String>) -> Bool {
+// owner, or an `owned` struct in the same home.
+fn owner_field(t: &Ty, owned: &HashSet<String>) -> Bool {
     match t {
         Ty::Owner(_, _, _) => true,
-        Ty::Named(n, h, _) => {
-            let at_home = match h {
-                None => true,
-                Some(h) => h.as_bytes() == HOME,
-            };
-            at_home && has(owned, n.as_bytes())
-        },
+        Ty::Named(n, None, _) => owned.contains(n),
+        Ty::Named(n, Some(h), _) => h.as_bytes() == HOME && owned.contains(n),
         _ => false,
     }
 }
 
-// Gives `t`'s homed structs their homes (unwritten ones `dflt`) and turns the names in `tps` into
-// parameters (`Homes::fill`). By value; a named type's arguments and a boxed part are filled in
-// place (`fill_at`), a recursive walk that rewrites each variant through `&mut`.
-fn fill(cx: &Homes, t: Ty, tps: &Buf<String>, dflt: &[u8]) -> Ty with Alloc, Panic {
-    match t {
-        Ty::Named(n, h, args) => {
-            if h.is_none() && args.len() == 0 && has(tps, n.as_bytes()) { return Ty::Param(n) };
-            let h = if h.is_none() && has(&cx.homed, n.as_bytes()) {
-                Some(owned_str(dflt))
-            } else {
-                h
-            };
-            for a in args.iter_mut() { fill_at(cx, a, tps, dflt) };
-            Ty::Named(n, h, args)
-        },
-        Ty::Boxed(r, inner) => {
-            fill_at(cx, &mut *inner, tps, r.as_bytes());
-            Ty::Boxed(r, inner)
-        },
-        Ty::RRef(r, inner) => {
-            fill_at(cx, &mut *inner, tps, r.as_bytes());
-            Ty::RRef(r, inner)
-        },
-        Ty::Ptr(r, inner) => {
-            fill_at(cx, &mut *inner, tps, r.as_bytes());
-            Ty::Ptr(r, inner)
-        },
-        Ty::Slice(inner) => {
-            fill_at(cx, &mut *inner, tps, dflt);
-            Ty::Slice(inner)
-        },
-        Ty::Gen(r, inner) => {
-            fill_at(cx, &mut *inner, tps, r.as_bytes());
-            Ty::Gen(r, inner)
-        },
-        Ty::Rc(c, r, inner) => {
-            fill_at(cx, &mut *inner, tps, r.as_bytes());
-            Ty::Rc(c, r, inner)
-        },
-        Ty::Mutex(inner) => {
-            // A `Mutex` payload holding its home's owner is homed in the mutex's own region,
-            // which `with_lock`'s callback binds (R-Home clause 15).
-            let owned_payload = match &*inner {
-                Ty::Named(n, None, _) => has(&cx.owned, n.as_bytes()),
-                _ => false,
-            };
-            fill_at(cx, &mut *inner, tps, if owned_payload { HOME } else { dflt });
-            Ty::Mutex(inner)
-        },
-        Ty::Borrow(m, inner, o) => {
-            fill_at(cx, &mut *inner, tps, dflt);
-            Ty::Borrow(m, inner, o)
-        },
-        Ty::Atomic(inner) => {
-            fill_at(cx, &mut *inner, tps, dflt);
-            Ty::Atomic(inner)
-        },
-        Ty::Cont(inner, k) => {
-            fill_at(cx, &mut *inner, tps, dflt);
-            Ty::Cont(inner, k)
-        },
-        Ty::Queue(inner, k) => {
-            fill_at(cx, &mut *inner, tps, dflt);
-            Ty::Queue(inner, k)
-        },
-        Ty::Slots(inner, k) => {
-            fill_at(cx, &mut *inner, tps, dflt);
-            Ty::Slots(inner, k)
-        },
-        Ty::Array(n, inner) => {
-            fill_at(cx, &mut *inner, tps, dflt);
-            Ty::Array(n, inner)
-        },
-        Ty::Fn(f) => {
-            fill_fn(cx, &mut *f, tps);
-            Ty::Fn(f)
-        },
-        Ty::Dyn(r, m, h, f) => {
-            fill_fn(cx, &mut *f, tps);
-            Ty::Dyn(r, m, h, f)
-        },
-        // What a tracked owner lists lives in its own region.
-        Ty::Owner(c, b, ts) => {
-            fill_tys(cx, &mut ts, tps, HOME);
-            Ty::Owner(c, b, ts)
-        },
-        other => other,
-    }
-}
-
-// `fill` of the type at `t`, in place: a named type's arguments are filled where they lie, each
-// by recursion (its variant replaced in place where it is a type parameter), then its home; any
-// other type is taken out, rebuilt and stored back. The home is written by a second `match`:
-// in one, writing the binder `h` would retire the shape `args` depends on (R-ShapeStable), and
-// iterating `args` first ends `h`'s loan (docs/research/loan-precision.md §2).
+// Gives `t`'s homed structs their homes, an unwritten one `dflt`, and turns the names in `tps` into
+// parameters, in place.
 fn fill_at(cx: &Homes, t: &mut Ty, tps: &Buf<String>, dflt: &[u8]) with Alloc, Panic {
-    let param = match &*t {
-        Ty::Named(n, h, args) => h.is_none() && args.len() == 0 && has(tps, n.as_bytes()),
-        _ => false,
-    };
     match t {
-        Ty::Named(_, _, args) if !param => {
-            for a in args.iter_mut() { fill_at(cx, a, tps, dflt) };
+        Ty::Named(n, None, args) if args.is_empty() && has(tps, n.as_bytes()) => {
+            *t = Ty::Param(replace(n, String::new()))
         },
-        _ => {
-            let old = replace(t, Ty::Unit);
-            replace(t, fill(cx, old, tps, dflt));
+        Ty::Named(n, h, args) => {
+            fill_tys(cx, args, tps, dflt);
+            if h.is_none() && cx.homed.contains(n) { *h = Some(String::from_utf8_lossy(dflt)) }
         },
-    };
-    match t {
-        Ty::Named(n, h, _) if !param && h.is_none() && has(&cx.homed, n.as_bytes()) => {
-            replace(h, Some(owned_str(dflt)));
+        Ty::Boxed(r, inner)
+        | Ty::RRef(r, inner)
+        | Ty::Ptr(r, inner)
+        | Ty::Gen(r, inner)
+        | Ty::Rc(_, r, inner) => fill_at(cx, &mut **inner, tps, r.as_bytes()),
+        Ty::Mutex(inner) => {
+            let home = if holds_owner(cx, &**inner) { HOME } else { dflt };
+            fill_at(cx, &mut **inner, tps, home)
         },
-        _ => {},
+        Ty::Slice(inner)
+        | Ty::Borrow(_, inner, _)
+        | Ty::Atomic(inner)
+        | Ty::Cont(inner, _)
+        | Ty::Queue(inner, _)
+        | Ty::Slots(inner, _)
+        | Ty::Array(_, inner) => fill_at(cx, &mut **inner, tps, dflt),
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => fill_fn(cx, &mut **f, tps),
+        // What a tracked owner lists lives in its own region.
+        Ty::Owner(_, _, ts) => fill_tys(cx, ts, tps, HOME),
+        _ => (),
     }
 }
 
@@ -350,24 +250,21 @@ fn fill_fn(cx: &Homes, f: &mut FnTy, tps: &Buf<String>) with Alloc, Panic {
 
 // A `fn` or `dyn` type's capabilities, or a closure literal's: their effect arguments, and the
 // unwritten region of one whose effect carries a region, which is the `_` of the code that wrote
-// it (R-Home clause 5) (`Homes::fill_caps`).
+// it (R-Home clause 5).
 fn fill_caps(cx: &Homes, caps: &mut Buf<CapParam>, tps: &Buf<String>) with Alloc, Panic {
     for c in caps {
         fill_tys(cx, &mut c.effect_args, tps, AMBIENT);
-        if c.region.is_none() && has(&cx.served, c.effect.as_bytes()) {
-            replace(&mut c.region, Some(owned_str(AMBIENT)));
+        if c.region.is_none() && cx.served.contains(&c.effect) {
+            c.region = Some(String::from_utf8_lossy(AMBIENT))
         }
     }
 }
 
 // R-Owner: an owner field takes the region it owns as its brand: a homed struct's, `home`
-// (R-Home clause 15), and a handler's, the instance's `_`, unless the handler is an allocator
-// (`brand_owners`).
+// (R-Home clause 15), and a handler's, the instance's `_`, unless the handler is an allocator.
 fn brand(f: &mut Param, r: &[u8]) with Alloc {
     if let Ty::Owner(_, b, _) = &mut f.ty {
-        if b.is_none() {
-            replace(b, Some(owned_str(r)));
-        }
+        if b.is_none() { *b = Some(String::from_utf8_lossy(r)) }
     }
 }
 
@@ -376,18 +273,20 @@ fn brand_all(fs: &mut Buf<Param>, r: &[u8]) with Alloc {
     for f in fs { brand(f, r) }
 }
 
-// Fills every omitted home of `prog`'s types, as src/syntax/fill.rs `fill_homes` does: a field's
-// unwritten home is the holder's `home`, a value inside `Box[r]`/`Ref[r]` lives in `r`, and any
-// other unwritten home is the ambient region `_` (design §4.5 rule 2). Then brands the owners
-// whose region a binder names.
+// Fills every omitted home of `prog`'s types: a field's unwritten home is the holder's `home`, a
+// value inside `Box[r]`/`Ref[r]` lives in `r`, and any other unwritten home is the ambient region
+// `_` (design §4.5 rule 2). Then brands the owners whose region a binder names.
 pub fn fill_homes(prog: &mut Program) with Alloc, Panic {
+    fill_homes_over(prog, &Program { uses: Buf::new(), items: Buf::new(), places: Places::new() })
+}
+
+// The same, `prog` being a module whose code names effects of `others`, which have no `use` line.
+pub fn fill_homes_over(prog: &mut Program, others: &Program) with Alloc, Panic {
     let cx = Homes::new(prog);
     for it in &mut prog.items { fill_item(&cx, it) };
     for it in &mut prog.items {
         match it {
-            Item::Struct(s) => {
-                if has(&cx.homed, s.name.as_bytes()) { brand_all(&mut s.fields, HOME) }
-            },
+            Item::Struct(s) => { if cx.homed.contains(&s.name) { brand_all(&mut s.fields, HOME) } },
             Item::Handler(h) => {
                 if !(h.effect.eq_str("Alloc") || h.effect.eq_str("Free")) {
                     brand_all(&mut h.fields, AMBIENT)
@@ -396,20 +295,20 @@ pub fn fill_homes(prog: &mut Program) with Alloc, Panic {
             _ => (),
         }
     };
-    mark_shared(prog)
+    mark_shared(prog, others)
 }
 
-// The `shared` receivers `derive_canon_bounds` (src/syntax/derive.rs) writes: a trait effect
-// (one a `canon` declaration, or a `canon` or `reflect` bound, names, or one with an op declaring
-// a `row`) whose row names no effect is stateless (R-Canon clause 10), and each handler a `canon`
-// declaration installs for it has a `shared` receiver whatever it declares. The bound handlers
-// themselves are not printed, so they are not built.
-fn mark_shared(prog: &mut Program) with Alloc, Panic {
-    let traits: Buf<String> = Buf::new();
+// Writes the derived `shared` receivers: a trait effect (one a `canon` declaration, or a `canon` or
+// `reflect` bound, names, or one with an op declaring a `row`) whose row names no effect is
+// stateless (R-Canon clause 10), and each handler a `canon` declaration installs for it has a
+// `shared` receiver whatever it declares. The bound handlers themselves are not printed, so they are
+// not built.
+fn mark_shared(prog: &mut Program, others: &Program) with Alloc, Panic {
+    let traits: HashSet<String> = HashSet::new();
     for it in &prog.items {
         match it {
             Item::Canon(c) => {
-                traits.push(c.effect.clone());
+                traits.insert(c.effect.clone());
                 bound_traits(&c.tparams, &mut traits)
             },
             Item::Effect(e) => bound_traits(&e.tparams, &mut traits),
@@ -420,11 +319,17 @@ fn mark_shared(prog: &mut Program) with Alloc, Panic {
             _ => (),
         }
     };
-    let stateless: Buf<String> = Buf::new();
-    for e in &PRELUDE { if e.stateless { stateless.push(String::from_str(e.name)) } };
+    let stateless: HashSet<String> = HashSet::new();
+    for e in &PRELUDE {
+        if e.stateless {
+            stateless.insert(String::from_str(e.name));
+        }
+    };
     if !prog.uses.is_empty() {
         for e in &STD_EFFECTS {
-            if e.stateless && imports(prog, e.name) { stateless.push(String::from_str(e.name)) }
+            if e.stateless && imports(prog, e.name) {
+                stateless.insert(String::from_str(e.name));
+            }
         }
     };
     for it in &prog.items {
@@ -434,42 +339,55 @@ fn mark_shared(prog: &mut Program) with Alloc, Panic {
         for o in &e.ops {
             let Some(row) = &o.row else { continue };
             declared = true;
-            for n in row { stateful |= names_effect(prog, n) }
+            for n in row { stateful |= names_effect(prog, n) || has_effect(others, n) }
         };
-        if (declared || has(&traits, e.name.as_bytes())) && !stateful {
-            stateless.push(e.name.clone())
+        if (declared || traits.contains(&e.name)) && !stateful {
+            stateless.insert(e.name.clone());
         }
     };
-    let canonical: Buf<String> = Buf::new();
+    let canonical: HashSet<String> = HashSet::new();
     for it in &prog.items {
         let Item::Canon(c) = it else { continue };
-        if has(&stateless, c.effect.as_bytes()) { canonical.push(c.handler.clone()) }
+        if stateless.contains(&c.effect) {
+            canonical.insert(c.handler.clone());
+        }
     };
     for it in &mut prog.items {
         let Item::Handler(h) = it else { continue };
-        if has(&canonical, h.name.as_bytes()) { h.attrs.recv = Recv::Shared }
+        if canonical.contains(&h.name) { h.attrs.recv = Recv::Shared }
     }
 }
 
 // Pushes the traits the `reflect` and `canon` bounds of `tps` name onto `out`.
-fn bound_traits(tps: &Buf<TypeParam>, out: &mut Buf<String>) with Alloc {
+fn bound_traits(tps: &Buf<TypeParam>, out: &mut HashSet<String>) with Alloc {
     for tp in tps {
-        if let Some(r) = &tp.bound.reflect { for t in &r.traits { out.push(t.clone()) } };
-        for c in &tp.bound.canon { out.push(c.effect.clone()) }
+        if let Some(r) = &tp.bound.reflect {
+            for t in &r.traits {
+                out.insert(t.clone());
+            }
+        };
+        for c in &tp.bound.canon {
+            out.insert(c.effect.clone());
+        }
     }
 }
 
 // Whether `n` names an effect: the file's, the prelude's, or one a `use` line imports.
 fn names_effect(prog: &Program, n: &String) -> Bool {
-    for it in &prog.items { if let Item::Effect(e) = it { if e.name == *n { return true } } };
+    if has_effect(prog, n) { return true };
     for e in &PRELUDE { if n.eq_str(e.name) { return true } };
     if prog.uses.is_empty() { return false };
     for e in &STD_EFFECTS { if n.eq_str(e.name) { return imports(prog, e.name) } };
     false
 }
 
+fn has_effect(prog: &Program, n: &String) -> Bool {
+    for it in &prog.items { if let Item::Effect(e) = it { if e.name == *n { return true } } };
+    false
+}
+
 // The type parameter names of `tps`, after filling their defaults and `canon` bounds' arguments
-// under them (`walk_items`'s `tparams`).
+// under them.
 fn tparams(cx: &Homes, tps: &mut Buf<TypeParam>) -> Buf<String> with Alloc, Panic {
     let names = type_names(tps);
     for tp in &mut *tps { fill_tparam(cx, tp, &names) };
@@ -497,8 +415,7 @@ fn caps(cx: &Homes, cs: &mut Buf<CapParam>, tps: &Buf<String>) with Alloc, Panic
     for c in cs { targs(cx, &mut c.effect_args, tps) }
 }
 
-// Fills the written types of one item (`walk_items` with `HomeSites`), one function per kind of
-// item (see the gap log: a loop inside a `match` arm on `&mut Item` is refused).
+// Fills the written types of one item.
 fn fill_item(cx: &Homes, it: &mut Item) with Alloc, Panic {
     match it {
         Item::Const(c) => fill_const(cx, c),
@@ -552,7 +469,9 @@ fn fill_fn_decl(cx: &Homes, f: &mut FnDecl) with Alloc, Panic {
 fn fill_extern(cx: &Homes, x: &mut ExternDecl) with Alloc, Panic {
     let none: Buf<String> = Buf::new();
     params(cx, &mut x.params, &none, AMBIENT);
-    fill_at(cx, &mut x.ret, &none, AMBIENT);
+    // No code is around a `static`, so its `_` is the heap.
+    let home = if x.as_static().is_some() { b"heap" } else { AMBIENT };
+    fill_at(cx, &mut x.ret, &none, home);
     if let Some(b) = &mut x.body { walk_block(cx, b, &none) }
 }
 
@@ -641,8 +560,7 @@ fn variant_match(cx: &Homes, m: &mut VariantMatch, tps: &Buf<String>) with Alloc
     if let Some(x) = &mut m.otherwise { walk_expr(cx, &mut **x, tps) }
 }
 
-// The written types of the expression at `e`, and of every expression inside it, filled in place
-// (`walk_expr`).
+// The written types of the expression at `e`, and of every expression inside it, filled in place.
 fn walk_expr(cx: &Homes, e: &mut Expr, tps: &Buf<String>) with Alloc, Panic {
     match e {
         Expr::Reflect(ReflectQuery::TypeName(t)) => fill_at(cx, &mut **t, tps, AMBIENT),

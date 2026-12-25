@@ -145,6 +145,10 @@ pub enum Raw: forget copy {
     PtrTag,
     PtrTagOf,
     PtrFromAddr,
+    PtrAddr,
+    PtrCast,
+    // The address of a C function, which its operand, a string, names by its symbol.
+    FnAddr,
     AllocRef,
     // `alloc_ref` of a value its owner never destroys.
     LeakRef,
@@ -586,6 +590,9 @@ impl Raw {
             PtrTag => "ptr_tag",
             PtrTagOf => "ptr_tag_of",
             PtrFromAddr => "ptr_from_addr",
+            PtrAddr => "ptr_addr",
+            PtrCast => "ptr_cast",
+            FnAddr => "fn_addr",
             AllocRef => "alloc_ref",
             LeakRef => "leak_ref",
         }
@@ -804,6 +811,22 @@ pub fn each(f: fn(Op)) {
         f(Op::Prefetch(*b))
     };
     for o in &ALONE { f(*o) }
+}
+
+// Whether a call of `o` runs code but its own, or writes a field of a struct.
+pub fn is_loud(o: Op) -> Bool {
+    match o {
+        Tasks(t) => !(t is Tasks::Queue),
+        Gen(g) => !(g is Generational::Live),
+        Raw(r) => r is Raw::AllocRef | Raw::LeakRef | Raw::DestroyRaw,
+        Cell(c) => !(c is Cell::Load | Cell::IntoInner),
+        Sys(s) => s is Sys::Run | Sys::Try | Sys::RunIn,
+        View(v) => v is View::PutStr | View::PutBytes | View::Copy,
+        Array(a) => a is Array::Replace,
+        Slot(_) | Device(_) | Disk(_) | Counted(_) | Clone(_) => true,
+        Replace | Swap | Unbox | Mutex => true,
+        _ => false,
+    }
 }
 
 const ALONE: [Op; 15] = [

@@ -1,0 +1,391 @@
+// Where the parts of a program are in its text.
+//
+// A tree holds a place by its number, a `u32`: `ast::Expr::At` has an expression's, a
+// declaration's `line` its name's, and `ast::Program::places` the row each number names. So a place
+// costs a tree four bytes, whoever passes one on or compares two needs no table, and only what
+// prints one reads it, with the texts themselves (`Sources`).
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Ord};
+use std::scan::{count, find_all};
+use std::string::{Display, Fmt, String};
+
+// Bytes `lo..hi` of a file, `file` its row in `Sources`.
+pub struct Place: forget copy {
+    pub file: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+// A line and a column, both from 1, the column in characters; `0:0` where there is none.
+pub struct Loc: forget copy {
+    pub line: u32,
+    pub col: u32,
+}
+
+impl Eq for Place = DeriveEq;
+impl Hash for Place = DeriveHash;
+impl Eq for Loc = DeriveEq;
+impl Ord for Loc = DeriveOrd;
+
+// The number of no place: what the compiler made, or a tree read without its places.
+pub const NOWHERE: u32 = 0;
+
+pub const NO_LOC: Loc = Loc { line: 0, col: 0 };
+
+impl Display for Loc {
+    fn fmt(&self) with Fmt {
+        f"{self.line}:{self.col}".fmt()
+    }
+}
+
+// A place as a message starts with it, `path:line:col`.
+pub struct Shown {
+    pub name: &String,
+    pub loc: Loc,
+}
+
+impl Display for Shown {
+    fn fmt(&self) with Fmt {
+        f"{self.name}:{self.loc}".fmt()
+    }
+}
+
+// The place of the `i`th part of a list, `first` being its first's: the rows of a list's parts follow
+// each other, so that a tree holds one number for them all.
+pub fn nth(first: u32, i: usize) -> u32 {
+    if first == NOWHERE { NOWHERE } else { first +% i.wrap::<u32>() }
+}
+
+// `at`, or `other` where a tree says no place of the part itself.
+pub fn either(at: u32, other: u32) -> u32 {
+    if at == NOWHERE { other } else { at }
+}
+
+// How many places a run of a tree made on many cores may have, and how many runs there may be: a
+// place is numbered by its run, then by its row there, so none is numbered again once they are one.
+const RUN: u32 = 33_554_432;
+const RUNS: u32 = 127;
+
+// The places of a tree. A place's number is one past its row, in a tree that one thread made.
+pub struct Places {
+    rows: Buf<Place>,
+    // Which run they are of, and of the places of all runs, where the rows of each start but the
+    // first's.
+    run: u32,
+    starts: Buf<usize>,
+    // The files that are std's.
+    library: Buf<u32>,
+    // The items that are copies, in the order of their places.
+    copies: Buf<Copied>,
+}
+
+// An item copied for what one use of it asks, whose every place is that use's.
+struct Copied {
+    // The numbers of its places.
+    first: u32,
+    last: u32,
+    // What it is a copy of, which messages of it end with.
+    note: String,
+    library: Bool,
+    // The number of the place of what it copies.
+    origin: u32,
+}
+
+impl Places {
+    pub fn new() -> Places with Alloc {
+        Places::of_run(0)
+    }
+
+    // Those of run `run` of a tree, by its place among them; `RUNS` at most.
+    pub fn of_run(run: u32) -> Places with Alloc {
+        let (starts, library) = (Buf::new(), Buf::new());
+        Places { rows: Buf::new(), run, starts, library, copies: Buf::new() }
+    }
+
+    // The places of `all`, each run's, one after another. `None` where one has too many, or there are
+    // too many.
+    pub fn joined(all: Buf<Places>) -> Option<Places> with Alloc {alloc: tail}, Panic {
+        let out = Places::new();
+        for p in all.into_iter(), k in 0u32.. {
+            let Places { rows, library, copies, .. } = p;
+            if usize::from(RUN) <= rows.len() || RUNS <= k { return None };
+            if k != 0 { out.starts.push(out.rows.len()) };
+            out.rows.append(&mut rows);
+            for &f in &library { out.lends(f) };
+            out.copies.append(&mut copies)
+        };
+        Some(out)
+    }
+
+    // The row of the place whose number is `at`.
+    pub fn row(&self, at: u32) -> usize with Panic {
+        if self.starts.is_empty() { return usize::from(at - self.run * RUN) - 1 };
+        let from = if at < RUN { 0 } else { self.starts[usize::from(at / RUN) - 1] };
+        from + usize::from(at % RUN) - 1
+    }
+
+    // The number of the place at `row`.
+    pub fn number(&self, row: usize) -> u32 with Panic {
+        self.upto(row + 1)
+    }
+
+    // The number of the last of the first `n`, where there is one.
+    pub fn upto(&self, n: usize) -> u32 with Panic {
+        let k = self.starts.partition_point(|&s| s < n);
+        let from = if k == 0 { 0 } else { self.starts[k - 1] };
+        let run = self.run + u32::try_from(k).expect("few runs");
+        run * RUN + u32::try_from(n - from).expect("a program has fewer than 2^32 places")
+    }
+
+    // Says that the places past number `from` are of a copy, `note`, of the item at `of`, `library`
+    // one of std's.
+    pub fn copied(&mut self, from: u32, note: String, of: Place, library: Bool) with Alloc, Panic {
+        let last = self.upto(self.rows.len());
+        let origin = self.add(of);
+        self.copies.push(Copied { first: from + 1, last, note, library, origin })
+    }
+
+    // The place of the item whose place is `at`, or of what it copies.
+    pub fn origin(&self, at: u32) -> u32 with Panic {
+        if let Some(c) = self.copy_at(at) { c.origin } else { at }
+    }
+
+    // Whether a copy is at `p`.
+    pub fn copies_at(&self, p: Place) -> Bool with Panic {
+        self.copies.iter().any(|c| self.get(c.first) == Some(p))
+    }
+
+    fn copy_at(&self, at: u32) -> Option<&Copied> with Panic {
+        let i = self.copies.partition_point(|c| c.last < at);
+        if at == NOWHERE || i == self.copies.len() { return None };
+        let c = &self.copies[i];
+        if c.first <= at { Some(c) } else { None }
+    }
+
+    // What the item that place `at` is in is a copy of, where it is one.
+    pub fn copy_of(&self, at: u32) -> Option<&String> with Panic {
+        Some(&self.copy_at(at)?.note)
+    }
+
+    // Says that `file` is std's.
+    pub fn lends(&mut self, file: u32) with Alloc {
+        if !self.library.contains(&file) { self.library.push(file) }
+    }
+
+    // The first of `sites` that is of the program's own files; the first there is where none is.
+    pub fn own(&self, sites: &[u32]) -> u32 with Panic {
+        for &at in sites { if self.get(at).is_some() && !self.is_library(at) { return at } };
+        for &at in sites { if at != NOWHERE { return at } };
+        NOWHERE
+    }
+
+    // Whether place `at` is in a file of std, or of a copy of what is.
+    pub fn is_library(&self, at: u32) -> Bool with Panic {
+        if let Some(c) = self.copy_at(at) { return c.library };
+        if let Some(p) = self.get(at) { self.library.contains(&p.file) } else { false }
+    }
+
+    // Says that `n` files come before those they are in.
+    pub fn after_files(&mut self, n: u32) with Panic {
+        for p in &mut self.rows { p.file += n };
+        for f in &mut self.library { *f += n }
+    }
+
+    pub fn is_empty(&self) -> Bool {
+        self.rows.is_empty()
+    }
+
+    pub fn clone(&self) -> Places with Alloc {
+        let copies: Buf<Copied> = Buf::new();
+        for c in &self.copies { copies.push(Copied { note: c.note.clone(), ..*c }) };
+        Places {
+            rows: Buf::from_slice(&self.rows),
+            run: self.run,
+            starts: self.starts.clone(),
+            library: Buf::from_slice(&self.library),
+            copies,
+        }
+    }
+
+    // How many there are.
+    pub fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    // The number of `p`, which is new even where another names the same bytes.
+    pub fn add(&mut self, p: Place) -> u32 with Alloc, Panic {
+        self.rows.push(p);
+        self.upto(self.rows.len())
+    }
+
+    // The place `at` numbers; none for `NOWHERE`.
+    pub fn get(&self, at: u32) -> Option<Place> with Panic {
+        if at == NOWHERE { None } else { Some(self.rows[self.row(at)]) }
+    }
+
+    // Says that place `at` ends at `hi`, known once what is there was read.
+    pub fn ends(&mut self, at: u32, hi: u32) with Panic {
+        if at != NOWHERE {
+            let row = self.row(at);
+            self.rows[row].hi = hi
+        }
+    }
+}
+
+// One text of a program.
+pub struct Source {
+    // As messages write it.
+    pub name: String,
+    pub text: Buf<u8>,
+    // Whether it is std's or the prelude's: a panic there is placed at the call into it that the
+    // program's own code made.
+    pub library: Bool,
+    // Whether messages show its lines; one that only a fix edits, a committed `.iface`, has none.
+    pub shown: Bool,
+    // Where each line starts, the first after a byte-order mark.
+    starts: Buf<u32>,
+}
+
+impl Clone for Source {
+    fn clone(&self) -> Source with Alloc {
+        Source {
+            name: self.name.clone(),
+            text: Buf::from_slice(&self.text),
+            library: self.library,
+            shown: self.shown,
+            starts: Buf::from_slice(&self.starts),
+        }
+    }
+}
+
+// The texts of a program, the file its user named first.
+pub struct Sources {
+    files: Buf<Source>,
+}
+
+impl Clone for Sources = DeriveClone;
+
+impl Sources {
+    pub fn new() -> Sources with Alloc {
+        Sources { files: Buf::new() }
+    }
+
+    // The row of a file added after those before it.
+    pub fn add(&mut self, name: String, text: Buf<u8>, library: Bool) -> u32 with Alloc, Panic {
+        let at = u32::try_from(self.files.len()).expect("a program has few files");
+        let starts: Buf<u32> = Buf::with_capacity(count(&text, 0, b'\n') + 1);
+        starts.push(if text.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 });
+        for i in find_all(&text, 0, b'\n') {
+            starts.push(u32::try_from(i + 1).expect("a file has fewer than 2^32 bytes"))
+        };
+        self.files.push(Source { name, text, library, shown: true, starts });
+        at
+    }
+
+    // The row of a file that a message names and does not show, a manifest or an interface. Its
+    // lines are those of `text`, which where it is empty has one place, the first byte.
+    pub fn named(&mut self, name: String, text: Buf<u8>) -> u32 with Alloc, Panic {
+        let at = self.add(name, text, false);
+        self.files[usize::from(at)].shown = false;
+        at
+    }
+
+    // The same files, std's without their text: a halt names no place in one.
+    pub fn cited(&self) -> Sources with Alloc {
+        let files: Buf<Source> = Buf::new();
+        for s in &self.files {
+            let own = !s.library;
+            files.push(Source {
+                name: s.name.clone(),
+                text: if own { Buf::from_slice(&s.text) } else { Buf::new() },
+                library: s.library,
+                shown: s.shown,
+                starts: if own { Buf::from_slice(&s.starts) } else { Buf::new() },
+            })
+        };
+        Sources { files }
+    }
+
+    // Has messages write file `file` as `name`.
+    pub fn rename(&mut self, file: u32, name: String) with Free, Panic {
+        self.files[usize::from(file)].name = name
+    }
+
+    pub fn count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn at(&self, file: u32) -> &Source with Panic {
+        &self.files[usize::from(file)]
+    }
+
+    // Where `p` starts.
+    pub fn loc(&self, p: Place) -> Loc with Panic {
+        self.at(p.file).loc(p.lo)
+    }
+
+    // Where `p` starts, its file named.
+    pub fn shown(&self, p: Place) -> Shown with Panic {
+        Shown { name: &self.at(p.file).name, loc: self.loc(p) }
+    }
+
+    // Where `p` ends, one past its last character.
+    pub fn end(&self, p: Place) -> Loc with Panic {
+        self.at(p.file).loc(p.hi)
+    }
+
+    // The text of `p`.
+    pub fn slice(&self, p: Place) -> &[u8] with Panic {
+        &self.at(p.file).text[usize::from(p.lo)..usize::from(p.hi)]
+    }
+}
+
+impl Source {
+    pub fn loc(&self, byte: u32) -> Loc with Panic {
+        let line = self.starts.partition_point(|&s| s <= byte).max(1);
+        let lo = self.starts[line - 1].min(byte);
+        let col = 1u32;
+        for &b in &self.text[usize::from(lo)..usize::from(byte)] { if starts_char(b) { col += 1 } };
+        Loc { line: u32::try_from(line).expect("a line of a file"), col }
+    }
+
+    // The byte `loc` names, a column past the end of its line at that end; none for a line the
+    // file does not have.
+    pub fn offset(&self, loc: Loc) -> Option<u32> with Panic {
+        let (lo, hi) = self.line(loc.line)?;
+        let at = lo;
+        let left = loc.col;
+        for &b in &self.text[usize::from(lo)..usize::from(hi)] {
+            if starts_char(b) {
+                if left <= 1 { break };
+                left -= 1
+            };
+            at += 1
+        };
+        Some(at)
+    }
+
+    // The bytes of line `n`, the first 1, without its newline.
+    pub fn line(&self, n: u32) -> Option<(u32, u32)> with Panic {
+        if n == 0 || self.starts.len() < usize::from(n) { return None };
+        let n = usize::from(n);
+        let hi = if n < self.starts.len() {
+            self.starts[n] - 1
+        } else {
+            u32::try_from(self.text.len()).expect("a file has fewer than 2^32 bytes")
+        };
+        Some((self.starts[n - 1], hi))
+    }
+
+    // The text of line `n`.
+    pub fn line_text(&self, n: u32) -> Option<&[u8]> with Panic {
+        let (lo, hi) = self.line(n)?;
+        Some(&self.text[usize::from(lo)..usize::from(hi)])
+    }
+}
+
+// Whether `b` starts a UTF-8 character.
+fn starts_char(b: u8) -> Bool {
+    b & 0xC0 != 0x80
+}

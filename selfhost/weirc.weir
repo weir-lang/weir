@@ -5,12 +5,16 @@
 //   weir build -O selfhost/weirc.weir -o weirc && ./weirc p.weir > p.ll
 //
 // `--core` prints the Core W instead, as `weir elaborate` does. A program with a form either half does
-// not have is refused, naming what and in which item, and exits 2; nothing is then printed on stdout.
+// not have is refused, naming what, where and in which item, and exits 2; nothing is then printed on
+// stdout.
 //
-// `--check` checks both forms the program takes on the way. Of the Core W, each rule an item breaks
-// (check/program.weir) is printed on stderr with the item, and exits 1; that checker judges some of
-// the rules, and says nothing of what it does not judge. Of the mid-level code (native/check.weir),
-// what it finds is a fault of this compiler, printed on stderr, and exits 3.
+// `--library` compiles a file with no `main` whose `weir_rt_…` functions C calls (native/library.weir):
+// a part of the runtime, linked in the place of rt.c's.
+//
+// `--check` checks both forms the program takes on the way. Of the Core W, each fault found
+// (check/program.weir) is printed on stderr as `weir check --format short` lays one out, and exits 1;
+// that checker judges some of the rules, and says nothing of what it does not judge. Of the mid-level
+// code (native/check.weir), what it finds is a fault of this compiler, printed on stderr, and exits 3.
 //
 // `weir check` alone says whether a program is accepted: run it first, with `--check` as without. What
 // it refuses is its to refuse, for the surface as for the borrow checker: given a wrong type, a missing
@@ -21,65 +25,44 @@
 // tables are freed before the backend starts, and the tree once it is flattened.
 use std::buf::{Buf};
 use std::env::{arg};
-use std::fs::{Blocking, cwd};
-use std::string::{eprintln};
+use std::string::{ToBuf, eprintln};
+use cores::{threads};
 use check::program::{check};
-use check::report;
-use check::report::{Rule};
+use check::report::{Found, Kept, diagnostics};
+use diag::{Diagnostic, Layout, render};
 use elab::cx;
 use elab::emit::{emit};
-use elab::load::{Source};
-use elab::lose::{Lose};
+use elab::heads::{Heads};
+use elab::lose::{Every};
 use elab::program::{elaborate};
-use native::check::{Fault};
-use native::program::{compiled, index};
-use parse::{Diag};
+use entry::{Faults, Here, lacks};
+use many::{Threaded};
+use native::options::{Options};
+use native::program::{compiled, index, library};
+use place::{Sources};
 use print;
 use refuse::{Refuse};
 
 const REFUSED: ExitCode = ExitCode { code: 2 };
 
-// The files under the directory the program runs in.
-handler Files for Source with Sys, Alloc {
-    fallible fn read(path, to) {
-        with Blocking;
-        let Ok(d) = cwd() else { return false };
-        let Ok(f) = d.open(path) else { return false };
-        f.read_to_end(to).is_ok()
-    }
-}
-
 // What the elaborator does not have, each item's.
 handler Unelaborated<T>(mut count: &mut usize) for Refuse -> Option<T> with Stderr {
     fn outside(what, unit) {
         *self.count +%= 1;
-        told(what, unit)
+        lacks("weirc", what, unit)
     }
     fn stop() {
         None
     }
 }
 
-// The run goes on past an item refused, to name them all.
-handler Every for Lose {
-    fallible fn lose(_unit) {}
-}
-
 // What the backend does not have, which ends the run.
 handler Outside for Refuse -> ExitCode with Stderr {
     fn outside(what, unit) {
-        told(what, unit)
+        lacks("weirc", what, unit)
     }
     fn stop() {
         REFUSED
-    }
-}
-
-fn told(what: &[u8], unit: &[u8]) with Stderr {
-    if unit.is_empty() {
-        eprintln(f"weirc: outside the slice: {what}")
-    } else {
-        eprintln(f"weirc: outside the slice: {what} in `{unit}`")
     }
 }
 
@@ -91,49 +74,15 @@ handler Unjudged for Refuse -> Bool {
     }
 }
 
-// Prints each rule an item breaks, once: its tree has no lines.
-handler Broken(
-    mut count: &mut usize,
-    mut item: Buf<u8>,
-    mut told: Buf<Rule>,
-) for report::Report with Alloc, Free, Stderr {
-    fallible fn wrong(rule, _line) {
-        if self.told.contains(&rule) { return };
-        self.told.push(rule);
-        *self.count +%= 1;
-        if self.item.is_empty() {
-            eprintln(f"weirc: {rule.name()}")
-        } else {
-            eprintln(f"weirc: {rule.name()} in `{self.item}`")
-        }
-    }
-    fallible fn unit(name) {
-        self.item.clear();
-        self.item.extend_from_slice(name);
-        self.told.clear()
-    }
+// Prints `ds`, whose places are of `texts`, a line each.
+fn tell(ds: &[Diagnostic], texts: &Sources) with Alloc, Panic, Stderr {
+    let out: Buf<u8> = Buf::new();
+    { with ToBuf(&mut out) { render(ds, Layout::Short, texts) } };
+    Stderr.write_bytes(&out)
 }
 
-// The prelude is this compiler's own text, so what does not parse of it is a fault here.
-handler Report for Diag -> ExitCode with Stderr {
-    tail fn error(lo, hi, msg) {
-        eprintln(f"weirc: the prelude, {lo}..{hi}: {msg}")
-    }
-    fn stop() {
-        ExitCode { code: 3 }
-    }
-}
-
-// Counts the faults of the mid-level code, printing each.
-handler Faults(mut count: &mut usize) for Fault with Stderr {
-    fn wrong(f, name, at, what) {
-        *self.count +%= 1;
-        eprintln(f"weirc: function {f} `{name}`, instruction {at}: {what}")
-    }
-}
-
-fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
-    let (printed, checked) = (false, false);
+fn main() -> ExitCode with Sys, Threads, Env, Lock, Alloc, Panic, Stdout, Stderr {
+    let (printed, checked, given) = (false, false, false);
     let path: Option<Buf<u8>> = None;
     let k = 0usize;
     while let Some(a) = arg(k) {
@@ -141,27 +90,32 @@ fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
         match a.as_bytes() {
             b"--core" => printed = true,
             b"--check" => checked = true,
+            b"--library" => given = true,
             _ => path = Some(a),
         }
     };
     let Some(path) = path else {
-        eprintln(f"usage: weirc [--core] [--check] <file.weir>");
+        eprintln(f"usage: weirc [--core] [--check] [--library] <file.weir>");
         return ExitCode::FAILURE
     };
+    with Threaded(threads());
     with Outside;
-    with Report;
     let (idx, types) = {
         let refused: usize = 0;
         let made = {
-            with Files;
+            with Here("");
             with Every;
             with Unelaborated(&mut refused);
             let cx = cx::Cx::new();
-            let r = elaborate(&mut cx, path.as_bytes());
-            Some(emit(&mut cx, &r))
+            let Some(r) = elaborate(&mut cx, path.as_bytes()) else {
+                tell(&cx.faults, &cx.hir.sources);
+                return ExitCode::FAILURE
+            };
+            let prog = emit(&mut cx, &r);
+            Some((prog, replace(&mut cx.hir.sources, Sources::new())))
         };
         if refused != 0 { return REFUSED };
-        let Some(prog) = made else { return REFUSED };
+        let Some((prog, texts)) = made else { return REFUSED };
         if printed {
             let out: Buf<u8> = Buf::new();
             print::program(&mut out, &prog);
@@ -169,19 +123,30 @@ fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
             return ExitCode::SUCCESS
         };
         if checked {
-            let broken: usize = 0;
+            let found: Buf<Found> = Buf::new();
             {
                 with Unjudged;
-                with Broken(&mut broken, Buf::new(), Buf::new());
-                check(&mut prog);
+                with Kept(&mut found, 0, false);
+                check(&mut prog, &mut Heads::none());
                 true
             };
-            if broken != 0 { return ExitCode::FAILURE }
+            if !found.is_empty() {
+                let ds = diagnostics(found, &prog, &texts, true);
+                tell(&ds, &texts);
+                return ExitCode::FAILURE
+            }
         };
-        index(&mut prog)
+        index(&mut prog, &texts)
     };
     let faults: usize = 0;
-    let ir = with Faults(&mut faults) { compiled(&idx, types, checked) };
+    let ir = with Faults("weirc", &mut faults) {
+        if given {
+            library(&idx, types, checked)
+        } else {
+            let (ir, _) = compiled(&idx, types, &Options::plain(checked));
+            ir
+        }
+    };
     if faults != 0 { return ExitCode { code: 3 } };
     Stdout.write_bytes(&ir);
     ExitCode::SUCCESS

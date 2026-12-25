@@ -1,0 +1,260 @@
+// The interpreter: runs `main` of a `.w` file with every monitor on and prints what `weir run
+// --unchecked` does: what the program printed, how the run ended, and its trace; or, as `run
+// explore`, what `weir explore --unchecked` does: every path through its choices.
+//
+//   weir build -O selfhost/run.weir -o run && ./run p.w && ./run explore p.w
+//
+// The options are those of docs/commands.md. A form of Core W it does not run yet is refused by its
+// name where the run reaches it.
+//
+// Exit: 0 when `main` answers a value, its own code when it exits, 2 when the file is not read, does
+// not parse, or has a form that is refused, 3 for a violation, 4 for a run that a limit ended, 5 for
+// no well-formed Core W, 9 for an unwind or a halt. An exploration exits as the path that ended it, 4
+// where a budget or a limit left paths open, else 0.
+use std::args::{Error, Parser, Value};
+use std::buf::{Buf};
+use std::string::{Display, Fmt, String, eprintln};
+use elab::heads::{Heads};
+use entry;
+use entry::{Here};
+use front::{placed};
+use interp::compile::{compile};
+use interp::explore::{Search, Steer, explained, explore, report};
+use interp::explore::coins;
+use interp::explore::coins::{Coins};
+use interp::explore::explain::{tell};
+use interp::explore::path::{Path, Rarely, followed};
+use interp::explore::trace::{traced};
+use interp::host::{Features, Handed, Process, Reached};
+use interp::machine::{Machine};
+use interp::program::{told};
+use interp::trees::{Trees, reached};
+use cores::{threads};
+use many::{Many, Threaded};
+use parse::{Diag};
+use place::{Place, Sources};
+use refuse::{Refuse};
+
+// The trees of the program written in `src`: std's part is what its `use` lines reach.
+fn trees(src: &[u8]) -> Trees with Many, Sys, Lock portable, Alloc portable, Panic, Diag, Stderr {
+    let prog = placed(src, 0);
+    let std = with Here("") { with Unread { reached(&prog) } };
+    Trees::new(std, prog)
+}
+
+handler Unread for Refuse -> Heads with Stderr, Alloc {
+    fn outside(what, unit) {
+        eprintln(f"run: std has {what} in `{unit}`")
+    }
+    fn stop() {
+        Heads::none()
+    }
+}
+
+const REFUSED: ExitCode = ExitCode { code: 2 };
+
+const USAGE: Str = "usage: run [--coins <i>,..] [--explain-path] [--trace-steps] [--max-fuel <n>] <file.w>
+       run explore [--max-paths <n>] [--total-fuel <n>] [--max-fuel <n>] [--stop-on-failure]
+                   [--reduction none|sleep-sets] [--sample|--grow <seed> [--deviations <n>]] <file.w>
+either: [--unchecked] [--io-faults <n>] [--preemptions <n>] [--weak <n>]
+        [--sim]  the simulated device's files in place of the host's";
+
+struct Options {
+    file: Buf<u8>,
+    // One path, or all of them.
+    what: What,
+    rarely: Rarely,
+    // Whether the program has the simulated device's files, not the host's.
+    sim: Bool,
+}
+
+enum What {
+    Run { coins: Coins, explain: Bool, trace: Bool, fuel: u64 },
+    Explore(Search),
+}
+
+// What is wrong with the command line.
+enum Misuse: copy {
+    from Bad(Error),
+    NoFile,
+    TwoFiles,
+    NoPath,
+    NoReduction,
+    NoSample,
+    // An option of the other command.
+    Elsewhere,
+}
+
+impl Display for Misuse {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Bad(e) => e.fmt(),
+            NoFile => "missing <file>".fmt(),
+            TwoFiles => "more than one <file>".fmt(),
+            NoPath => "`--coins` takes a path as `explore` prints it".fmt(),
+            NoReduction => "`--reduction` takes `none` or `sleep-sets`".fmt(),
+            NoSample => "`--deviations` needs `--sample` or `--grow`".fmt(),
+            Elsewhere => {
+                "`--coins`, `--explain-path` and `--trace-steps` are of a run, every other option of `explore`".fmt()
+            },
+        }
+    }
+}
+
+fn number(p: &mut Parser) -> Result<u32, Error> with Free {
+    Ok(u32::try_from(p.value_u64()?) ?? u32::MAX)
+}
+
+fn options(p: &mut Parser) -> Result<Options, Misuse> with Alloc {
+    let file: Option<Buf<u8>> = None;
+    let exploring = false;
+    let search: Search = Search { rarely: Rarely {} };
+    // Whether an option asked for an exploration, and a run its path.
+    let explores = false;
+    let path: Option<Coins> = None;
+    let explain = false;
+    let trace = false;
+    let fuel: Option<u64> = None;
+    let sim = false;
+    let most: Option<usize> = None;
+    let first = true;
+    while let Some(arg) = p.next()? {
+        if arg.is(' ', "max-fuel") {
+            fuel = Some(p.value_u64()?)
+        } else if arg.is(' ', "io-faults") {
+            search.rarely.faults = number(p)?
+        } else if arg.is(' ', "preemptions") {
+            search.rarely.preemptions = number(p)?
+        } else if arg.is(' ', "weak") {
+            search.rarely.weak = number(p)?
+        } else if arg.is(' ', "coins") {
+            let text = p.value()?;
+            path = Some(coins::parse(&text).ok() ?? return Err(NoPath))
+        } else if arg.is(' ', "explain-path") {
+            explain = true
+        } else if arg.is(' ', "trace-steps") {
+            trace = true
+        } else if arg.is(' ', "max-paths") {
+            search.paths = p.value_u64()?;
+            explores = true
+        } else if arg.is(' ', "total-fuel") {
+            search.fuel = p.value_u64()?;
+            explores = true
+        } else if arg.is(' ', "sample") || arg.is(' ', "grow") {
+            let grow = arg.is(' ', "grow");
+            let seed = p.value_u64()?;
+            search.steer = Steer::Drawn { seed, most: 3, grow };
+            explores = true
+        } else if arg.is(' ', "deviations") {
+            most = Some(p.value_usize()?.max(1))
+        } else if arg.is(' ', "stop-on-failure") {
+            search.to_failure = true;
+            explores = true
+        } else if arg.is(' ', "reduction") {
+            search.reduce = match &p.value()?[..] {
+                b"none" => false,
+                b"sleep-sets" => true,
+                _ => return Err(NoReduction),
+            };
+            explores = true
+        } else if arg.is(' ', "sim") {
+            sim = true
+        } else if !arg.is(' ', "unchecked") {
+            match arg {
+                Value(f) if first && f.as_bytes() == b"explore" => exploring = true,
+                Value(f) => {
+                    if file.is_some() { return Err(TwoFiles) };
+                    file = Some(f)
+                },
+                other => return Err(Bad(other.unexpected())),
+            }
+        };
+        first = false
+    };
+    if let Some(n) = most {
+        let Steer::Drawn { seed, grow, .. } = search.steer else { return Err(NoSample) };
+        search.steer = Steer::Drawn { seed, most: n, grow }
+    };
+    let elsewhere = if exploring { path.is_some() || explain || trace } else { explores };
+    if elsewhere { return Err(Elsewhere) };
+    let what = if exploring {
+        What::Explore(Search { path_fuel: fuel ?? search.path_fuel, ..search })
+    } else {
+        What::Run {
+            coins: path ?? Coins { yes: Buf::new() },
+            explain,
+            trace,
+            fuel: fuel ?? 100_000_000,
+        }
+    };
+    Ok(Options { file: file ?? return Err(NoFile), what, rarely: search.rarely, sim })
+}
+
+// What the parser refuses, by the bytes it is about.
+handler Unparsed(src: &[u8]) for Diag -> Option<Trees> with Stderr, Alloc, Panic {
+    tail fn error(lo, hi, msg) {
+        let at = Sources::new();
+        let file = at.add(String::new(), Buf::from_slice(self.src), false);
+        let (Some(lo), Some(hi)) = (u32::try_from(lo), u32::try_from(hi)) else { return };
+        eprintln(f"run: {at.loc(Place { file, lo, hi })}: {msg}")
+    }
+    fn stop() {
+        None
+    }
+}
+
+fn main() -> ExitCode with Sys, Threads, Env, Stdin, Alloc, Lock, Panic, Stdout, Stderr {
+    with Threaded(threads());
+    let p = Parser::from_env();
+    match options(&mut p) {
+        Ok(o) => ran(o),
+        Err(e) => {
+            eprintln(f"run: {e}\n{USAGE}");
+            REFUSED
+        },
+    }
+}
+
+fn ran(o: Options) -> ExitCode with
+    Many,
+    Sys,
+    Env,
+    Stdin,
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic quiet portable,
+    Stdout,
+    Stderr,
+{
+    let Options { file, what, rarely, sim } = o;
+    let src = entry::text("run", &file) ?? return REFUSED;
+    let trees = with Unparsed(&src) { Some(trees(&src)) };
+    let Some(trees) = trees else { return REFUSED };
+    let code = compile(&mut trees);
+    let at = Sources::new();
+    at.add(String::from_utf8_lossy(&file), src, false);
+    let places = &trees.prog.places;
+    let out: Buf<u8> = Buf::new();
+    // An exploration keeps what each path writes from the host.
+    let files = if sim { None } else { Handed::here(what is What::Explore(_)) };
+    with Process(&[], &file, Features {}, files, Reached::nothing());
+    let exit = match what {
+        Run { coins, explain, trace, fuel } => {
+            if explain {
+                let (_, arms) = explained(&code, 0, &coins, rarely, fuel);
+                tell(&arms, places, &at, &mut out)
+            };
+            let path = mutex(Path::new(coins, rarely));
+            let m = Machine::new(&code, fuel);
+            let end = if trace {
+                traced(&path, &mut m, places, &at, None)
+            } else {
+                followed(&path, &mut m, false).expect("a run that is not cut short")
+            };
+            told(&end, places, &at, fuel, None, &mut out)
+        },
+        Explore(search) => report(&explore(&code, search), places, &at, &mut out),
+    };
+    String::from_utf8_lossy(&out).print();
+    ExitCode { code: exit }
+}

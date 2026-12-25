@@ -3,7 +3,7 @@
 // it is copied freely and no borrow of a table outlives the statement that reads it.
 use std::buf::{Buf};
 use std::cmp::{Eq, Hash, Hasher};
-use std::id::{DeriveId, Id};
+use std::id::{DeriveId, Id, Interner, ListInterner, Table};
 
 // Rows `at..at + len` of the table of `T`.
 pub struct Span<T>: forget copy {
@@ -55,6 +55,96 @@ pub fn put_from<T: copy + forget + owned>(
     let s = put(t, &from[at..]);
     from.truncate(at);
     s
+}
+
+// A row of the one table there is of `T`s: `Table<Row<T>, T>`.
+pub struct Row<T>(pub u32): forget copy;
+
+impl<T> Id for Row<T> {
+    fn of(n: usize) -> Option<Row<T>> {
+        Some(Row(u32::try_from(n)?))
+    }
+
+    fn index(&self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+impl<T> Eq for Row<T> {
+    fn eq(&self, o: &Row<T>) -> Bool {
+        self.0 == o.0
+    }
+}
+
+impl<T> Hash for Row<T> {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u32(self.0)
+    }
+}
+
+// Rows from `from` on are `by` further on in another's table; those before are the same in both.
+pub struct Shift: forget copy {
+    from: u32,
+    by: u32,
+}
+
+impl Shift {
+    pub const NONE: Shift = Shift { from: 0, by: 0 };
+
+    // The rows from `from` on go to `to`, no less.
+    pub fn new(from: usize, to: usize) -> Shift with Panic {
+        Shift { from: number(from), by: number(to - from) }
+    }
+
+    pub fn at(self, i: u32) -> u32 with Panic {
+        if i < self.from { i } else { i + self.by }
+    }
+}
+
+pub fn number(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("a table's rows fit 32 bits")
+}
+
+// The rows of `t` from `from` on.
+pub fn after<I: Id, T: copy + forget + owned>(t: &Table<I, T>, from: usize) -> Buf<T> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<T> = Buf::with_capacity(t.len() - from);
+    for k in from..t.len() { out.push(*t.at(I::of(k).expect("a row there is"))) };
+    out
+}
+
+// The same, taken off it.
+pub fn past<I: Id, T: copy + forget + owned>(t: &mut Table<I, T>, from: usize) -> Buf<T> with
+    Alloc,
+    Panic,
+{
+    let out = after(t, from);
+    t.truncate(from);
+    out
+}
+
+// `of`, its values at the same numbers.
+pub fn again<I: Id + copy + owned, T: Hash + Eq + copy + forget + owned>(
+    of: &Interner<I, T>,
+) -> Interner<I, T> with Alloc, Panic {
+    let to: Interner<I, T> = Interner::new();
+    for &x in of.iter() {
+        to.id(x);
+    };
+    to
+}
+
+// `of`, its lists at the same numbers.
+pub fn relisted<I: Id + copy + owned, T: Hash + Eq + copy + forget + owned>(
+    of: &ListInterner<I, T>,
+) -> ListInterner<I, T> with Alloc, Panic {
+    let to: ListInterner<I, T> = ListInterner::new();
+    for n in 0..of.len() {
+        to.id(of.at(I::of(n).expect("a list there is")));
+    };
+    to
 }
 
 // A list of a `ListInterner`, the empty one `List(0)`.

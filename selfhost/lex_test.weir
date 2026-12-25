@@ -1,0 +1,103 @@
+// What Core W's lexer reads of what the printer's side of it writes: the value that was written.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, next_u64};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq, assert_eq_ref, assert_ok};
+use lex::{CharScan, byte_str_value, char_literal, char_of, encode_bytes, encode_char, encode_str};
+use lex::{int_value, lex, str_value};
+use token::{Tok, Token};
+
+// Any character, those with an escape and those at an end of a length of UTF-8 often.
+fn letter() -> char with Random, Panic {
+    let c = match below(4) {
+        0 => below(0x80).wrap::<u32>(),
+        1 => [0, 9, 10, 13, 34, 39, 92, 127][below(8).wrap::<usize>()],
+        2 => [0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000, 0xFFFF, 0x10000][below(8).wrap::<usize>()],
+        _ => below(0x110000).wrap::<u32>(),
+    };
+    char::from_u32(c) ?? 'x'
+}
+
+// The one token of `text`, before the last.
+fn only(text: &[u8]) -> Token with Alloc, Panic {
+    let toks: Buf<Token> = Buf::new();
+    assert(lex(text, &mut toks).is_ok(), "it lexes");
+    assert_eq(toks.len(), 2);
+    assert_eq(usize::from(toks[0].len), text.len());
+    toks[0]
+}
+
+#[test]
+fn a_literal_is_read_as_what_was_written() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..2000 {
+        let c = letter();
+        let text = b"'".to_buf();
+        encode_char(&mut text, c);
+        text.push(b'\'');
+        assert_eq(char_of(&text, only(&text)), c);
+        // The surface's reads the same literal, and says where it ends.
+        let CharScan::Lit(d, n) = char_literal(&text, 0) else { Panic.panic("one character") };
+        assert_eq((d, n), (c, text.len()));
+
+        let s = String::new();
+        for _ in 0..below(9) { s.push(letter()) };
+        let text = b"\"".to_buf();
+        encode_str(&mut text, s.as_bytes());
+        text.push(b'"');
+        assert_eq_ref(&str_value(&text, only(&text)), &s.as_bytes().to_buf());
+
+        let b: Buf<u8> = Buf::new();
+        for _ in 0..below(9) { b.push(next_u64().wrap::<u8>()) };
+        let text = b"b\"".to_buf();
+        encode_bytes(&mut text, &b);
+        text.push(b'"');
+        let t = only(&text);
+        assert(t.tok is Tok::ByteStr, "bytes");
+        assert_eq_ref(&byte_str_value(&text, t), &b)
+    }
+}
+
+#[test]
+fn a_number_is_its_digits_in_any_radix() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(2));
+    for _ in 0..2000 {
+        let n = next_u64() >> below(64);
+        for k in 0..4 {
+            let digits: Buf<u8> = Buf::new();
+            let prefix = match k {
+                0 => {
+                    append_fmt(&mut digits, &n);
+                    ""
+                },
+                1 => {
+                    append_fmt(&mut digits, f"{n:x}");
+                    "0x"
+                },
+                2 => {
+                    append_fmt(&mut digits, f"{n:o}");
+                    "0o"
+                },
+                _ => {
+                    append_fmt(&mut digits, f"{n:b}");
+                    "0b"
+                },
+            };
+            let text = prefix.as_bytes().to_buf();
+            for &d in &digits {
+                text.push(d);
+                if below(5) == 0 { text.push(b'_') }
+            };
+            assert_eq(assert_ok(int_value(&text)), n)
+        }
+    }
+    assert_eq(assert_ok(int_value(b"18446744073709551615")), u64::MAX);
+    for past in [
+        &b"18446744073709551616"[..],
+        b"0x10000000000000000",
+        b"0b2",
+        b"0o8",
+        b"0x",
+        b"0b_",
+    ] { assert(int_value(past).is_err(), "no number of 8 bytes") }
+}

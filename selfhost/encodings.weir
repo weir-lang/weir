@@ -1,0 +1,259 @@
+// Every form of instruction `x86::encode` writes, at operands that take each path through it: prints
+// a line each, the instruction as `llvm-mc` reads it, a tab, and its bytes.
+//
+//   weir build selfhost/encodings.weir -o encodings && ./encodings | python3 scripts/encodings.py
+//
+// holds each line to `llvm-mc`'s bytes. With an argument it prints the count and the digest that the
+// test pins: they say that nothing has changed since (`weir test --native`).
+use std::buf::{Buf};
+use std::env::{arg};
+use std::string::{Display, Fmt, println};
+use std::test::{assert_eq};
+use machine::object::{Mark, Sym};
+use x86::encode::{encode};
+use x86::ins::{Addr, Alu, Cond, FloatOp, Gpr, Ins, One, Packed, Real, Rm, Shift, Width};
+use x86::ins::{Xm, Xmm};
+
+effect Cases {
+    fn case(i: Ins);
+}
+
+const WIDTHS: [Width; 4] = [B, W, D, Q];
+// The first registers, those a byte of needs a prefix for, those whose number is a form of its own
+// where memory is meant, and one of the last eight.
+const REGS: [Gpr; 9] = [Rax, Rcx, Rbx, Rsp, Rbp, Rsi, R8, R12, R13];
+const FLOATS: [Xmm; 3] = [Xmm(0), Xmm(3), Xmm(12)];
+
+fn places() -> [Addr; 14] {
+    [
+        At { base: Rax, disp: 0 },
+        At { base: Rbp, disp: 0 },
+        At { base: Rsp, disp: 0 },
+        At { base: R12, disp: 0 },
+        At { base: R13, disp: 0 },
+        At { base: Rbp, disp: -128 },
+        At { base: Rsp, disp: 127 },
+        At { base: Rsi, disp: 128 },
+        At { base: R12, disp: -129 },
+        Addr::Index { base: Rax, index: Rcx, scale: 1, disp: 0 },
+        Addr::Index { base: Rbp, index: R9, scale: 4, disp: 0 },
+        Addr::Index { base: R13, index: R12, scale: 8, disp: 64 },
+        Addr::Index { base: Rsp, index: Rbp, scale: 2, disp: 4096 },
+        Named(Sym(1), 0),
+    ]
+}
+
+// Each register, then each place in memory, as the operand that may be either.
+fn either<F: Fn(Rm)>(f: F) with F::E {
+    for g in REGS { f(R(g)) };
+    for m in places() { f(M(m)) }
+}
+
+fn either_x<F: Fn(Xm)>(f: F) with F::E {
+    for x in FLOATS { f(X(x)) };
+    for m in places() { f(F(m)) }
+}
+
+const ALUS: [Alu; 8] = [Alu::Add, Alu::Or, Adc, Sbb, Alu::And, Alu::Sub, Alu::Xor, Cmp];
+const ONES: [One; 6] = [One::Not, Neg, One::MulU, One::MulS, One::DivU, One::DivS];
+const SHIFTS: [Shift; 5] = [Rol, Ror, Shift::Shl, Shr, Sar];
+
+fn conds() -> [Cond; 16] {
+    [
+        Overflow,
+        NoOverflow,
+        Below,
+        AboveEq,
+        Cond::Equal,
+        NotEqual,
+        BelowEq,
+        Above,
+        Negative,
+        Positive,
+        Parity,
+        NoParity,
+        Cond::Less,
+        GreaterEq,
+        LessEq,
+        Cond::Greater,
+    ]
+}
+
+fn integers() with Cases {
+    for w in WIDTHS {
+        for o in ALUS {
+            for g in [Rax, Rsi, R9] { either(|m| case(Ins::Alu(o, w, g, m))) };
+            for m in places() { case(AluTo(o, w, m, Rdi)) };
+            for k in [1, -128, 127, 128, -129] { either(|m| case(AluImm(o, w, m, held(k, w)))) }
+        }
+        for g in REGS {
+            case(Ins::Test(w, g, Rdi));
+            case(Ins::Test(w, R14, g));
+            either(|m| case(Mov(w, g, m)))
+        }
+        for m in places() {
+            case(MovTo(w, m, Rsi));
+            case(MovTo(w, m, R11));
+            case(MovImmTo(w, m, held(-5, w)));
+            case(MovImmTo(w, m, held(1000, w)));
+            case(TradeTo(w, m, Rdx));
+            case(AddTo(w, m, R10));
+            case(SwapTo(w, m, Rsi))
+        }
+        for o in ONES { either(|m| case(Ins::One(o, w, m))) };
+        for o in SHIFTS {
+            either(|m| {
+                case(Ins::Shift(o, w, m));
+                case(ShiftImm(o, w, m, 1));
+                case(ShiftImm(o, w, m, 7))
+            })
+        }
+        if w == B { continue };
+        either(|m| {
+            case(Ins::Mul(w, R15, m));
+            case(MulImm(w, Rdi, m, -3));
+            case(MulImm(w, R9, m, 300));
+            case(LowBit(w, Rcx, m));
+            case(HighBit(w, R8, m));
+            for c in conds() { case(MovIf(c, w, Rdx, m)) }
+        });
+        case(Sign(w))
+    }
+    either(|m| {
+        for w in [B, W] { for g in [Rax, Rsp, R10] { case(MovZero(w, g, m)) } };
+        for w in [W, D, Q] { case(MovSign(B, w, Rdi, m)) };
+        for w in [D, Q] { case(MovSign(W, w, R12, m)) };
+        case(MovSign(D, Q, Rbx, m));
+        case(CallTo(m))
+    })
+}
+
+// `k` as a constant of `w`: past a byte's, one that is its own.
+fn held(k: i32, w: Width) -> i32 {
+    if w == B { i32::from(k.wrap::<i8>()) } else { k }
+}
+
+fn others() with Cases {
+    for g in REGS {
+        for k in [0u64, 5, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x1_0000_0000, !0u64, !0x7FFF_FFFFu64] {
+            case(MovImm(g, k))
+        };
+        for m in places() { case(Lea(g, m)) };
+        case(Mov(Q, g, M(Got(Sym(2)))));
+        case(Ins::Swap(D, g));
+        case(Ins::Swap(Q, g));
+        for c in conds() { case(Set(c, g)) };
+        case(Push(g));
+        case(Pop(g));
+        case(JumpTo(g));
+        case(ThreadEnd(g));
+        for x in FLOATS {
+            for w in [D, Q] {
+                case(FromBits(w, x, g));
+                case(ToBits(w, g, x))
+            }
+        }
+    }
+    for c in conds() { case(JumpIf(c, Mark(3))) };
+    for i in [Leave, Ret, Ins::Trap, Syscall, Pause, Cpuid, Xgetbv, Ins::Fence] { case(i) };
+    case(Ins::Jump(Mark(3)));
+    case(Ins::Call(Sym(1)));
+    for m in places() { case(Ins::Prefetch(m)) }
+}
+
+fn floats() with Cases {
+    for x in FLOATS {
+        for r in [Single, Double] {
+            either_x(|m| {
+                case(FMov(r, x, m));
+                for o in [AddF, MulF, SubF, DivF, MinF, MaxF, SqrtF] { case(Float(o, r, x, m)) };
+                case(FCmp(r, x, m));
+                case(ToInt(r, D, Rsi, m));
+                case(ToInt(r, Q, R9, m));
+                case(Resize(r, x, m))
+            });
+            either(|m| {
+                case(FromInt(r, D, x, m));
+                case(FromInt(r, Q, x, m))
+            });
+            for m in places() { case(FMovTo(r, m, x)) }
+        }
+        for m in places() {
+            case(Whole(x, m));
+            case(WholeTo(m, x));
+            case(Half(x, m));
+            case(HalfTo(m, x))
+        }
+        either_x(|m| {
+            for w in WIDTHS {
+                case(Ins::Packed(PAdd(w), x, m));
+                case(Ins::Packed(PSub(w), x, m));
+                case(Ins::Packed(UnpackLow(w), x, m));
+                if w != Q {
+                    case(Ins::Packed(PEq(w), x, m));
+                    case(Ins::Packed(PGt(w), x, m))
+                }
+            };
+            for o in [PAnd, PAndNot, POr, PXor, PMinUB, PMaxUB, PMulLowW, PMaddW] {
+                case(Ins::Packed(o, x, m))
+            }
+        });
+        for y in FLOATS { case(Pick(x, y, 0x1B)) };
+        for g in REGS { case(ByteSigns(g, x)) }
+    }
+}
+
+fn all() with Cases {
+    integers();
+    others();
+    floats()
+}
+
+handler Print(mut out: Buf<u8>) for Cases with Alloc, Free, Stdout {
+    fn case(i) {
+        self.out.clear();
+        encode(&mut self.out, i);
+        println(f"{i}\t{Hex(&self.out)}")
+    }
+}
+
+struct Hex(&[u8]): copy;
+
+impl Display for Hex {
+    fn fmt(&self) with Fmt {
+        for b in self.0 { f"{*b:02x}".fmt() }
+    }
+}
+
+// Counts the cases and mixes their bytes into one number (FNV-1a).
+handler Digest(mut out: Buf<u8>, mut count: &mut usize, mut sum: &mut u64) for Cases with
+    Alloc,
+    Free,
+{
+    fn case(i) {
+        self.out.clear();
+        encode(&mut self.out, i);
+        *self.count +%= 1;
+        for &b in self.out.as_slice() { *self.sum = (*self.sum ^ u64::from(b)) *% 0x100_0000_01B3 }
+    }
+}
+
+fn digest() -> (usize, u64) with Alloc {
+    let (count, sum) = (0usize, 0xCBF2_9CE4_8422_2325u64);
+    with Digest(Buf::new(), &mut count, &mut sum) { all() };
+    (count, sum)
+}
+
+fn main() with Alloc, Env, Stdout {
+    if arg(0).is_some() {
+        let (count, sum) = digest();
+        return println(f"{count} {sum:#x}")
+    };
+    with Print(Buf::new());
+    all()
+}
+
+#[test]
+fn encodes_as_llvm_does() with Alloc, Panic {
+    assert_eq(digest(), (14969, 0x71F5_2CE9_8660_9074))
+}

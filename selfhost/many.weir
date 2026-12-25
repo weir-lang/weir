@@ -1,0 +1,152 @@
+// A phase of the compiler on many cores: its work cut into parts, and what is made of each taken in
+// the order of the work and not of the threads' ends. So what comes out is the same however many
+// threads there are, one among them.
+//
+// A part reads what outlives the phase and writes what it answers, alone. A phase waits where it
+// stands, as at any call: nothing in it suspends, so what refuses a program ends the work around a
+// phase as it ends any other, and `std::task`, whose tasks wait for one another, is not needed.
+use std::buf::{Buf};
+use std::iter::{Range};
+
+// Who runs the parts of a phase.
+pub effect Many default migrates cross {
+    // How many threads there are.
+    fn width() -> usize;
+    // Calls `f` with each number below `n`, maybe several at once, and answers when all are done.
+    fn run(n: usize, f: fn(usize) portable);
+}
+
+// The thread that asks.
+pub handler Alone for Many {
+    fn width() {
+        1
+    }
+    fn run(n, f) {
+        for i in 0..n { f(i) }
+    }
+}
+
+// `jobs` threads, each of which takes the next part once it is done with one.
+pub handler Threaded(jobs: usize): shared cross for Many with th: Threads {
+    fn width() {
+        self.jobs
+    }
+    fn run(n, f) {
+        if self.jobs < 2 || n < 2 {
+            for i in 0..n { f(i) };
+            return
+        };
+        let next: Atomic<usize> = atomic(0);
+        par[th] _k in 0..self.jobs.min(n) {
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                if n <= i { break };
+                f(i)
+            }
+        }
+    }
+}
+
+// The threads there are, `jobs` of them at most.
+pub handler AtMost(jobs: usize) for Many with Many {
+    fn width() {
+        self.jobs.min(Many.width())
+    }
+    fn run(n, f) {
+        if self.jobs < 2 {
+            for i in 0..n { f(i) };
+            return
+        };
+        let next: Atomic<usize> = atomic(0);
+        Many.run(self.jobs.min(n), |_| {
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                if n <= i { break };
+                f(i)
+            }
+        })
+    }
+}
+
+// What `f` makes of each number below `n`, in their order.
+pub fn each<T: owned + portable + drops {Alloc}>(
+    n: usize,
+    f: fn(usize) -> T within edges {A} portable,
+) -> Buf<T> with Many, Lock portable, Alloc portable, Panic {
+    let made: Buf<Mutex<Option<T>>> = Buf::with_capacity(n);
+    made.resize_with(n, || mutex(None));
+    run(n, |i| {
+        let v = Some(f(i));
+        if let Some(to) = made.as_slice().get(i) { to.with_lock(|m| { *m = v.take() }) }
+    });
+    let out: Buf<T> = Buf::with_capacity(n);
+    for m in &made { out.push(taken(m)) };
+    out
+}
+
+// The same, where whoever asks for the phase says what a panic does: one in a part ends that part, and
+// is met again by the thread that asked, the first by the parts' order.
+pub fn each_or<T: owned + portable + drops {Alloc}>(
+    n: usize,
+    f: fn(usize) -> T within edges {A} portable with Panic {panic: raise},
+) -> Buf<T> with Many, Lock portable, Alloc portable, Panic {
+    let out: Buf<T> = Buf::with_capacity(n);
+    for r in each(n, |i| {
+        with Ended;
+        Ok(f(i))
+    }).into_iter() {
+        match r {
+            Ok(x) => out.push(x),
+            Err(m) => Panic.panic(m),
+        }
+    };
+    out
+}
+
+handler Ended<T> for Panic -> Result<T, Str> {
+    fn panic(m) {
+        Err(m)
+    }
+}
+
+// `all`, each to be `taken` by the thread that works on it: `each(n, |i| worked_on(taken(&cells[i])))`.
+pub fn apart<T: owned + portable + drops {Alloc}>(all: &mut Buf<T>) -> Buf<Mutex<Option<T>>> with
+    Alloc,
+{
+    let cells: Buf<Mutex<Option<T>>> = Buf::with_capacity(all.len());
+    for x in replace(all, Buf::new()).into_iter() { cells.push(mutex(Some(x))) };
+    cells
+}
+
+// What `cell` holds, once.
+pub fn taken<T: owned>(cell: &Mutex<Option<T>>) -> T with Lock, Panic {
+    cell.with_lock(|x| x.take()).expect("each is taken once")
+}
+
+// The most runs `cut` makes: enough that threads which end early find another, few enough that what
+// a task sets up costs little.
+const RUNS: usize = 64;
+
+// The numbers below `n` in runs of about the same weight, `weigh` that of each, and of `least` or
+// more but the last. How many there are says nothing of the threads.
+pub fn cut<F: Fn(usize) -> usize>(n: usize, least: usize, weigh: F) -> Buf<Range<usize>> with
+    F::E,
+    Alloc,
+    Panic,
+{
+    let total = 0usize;
+    for i in 0..n { total += weigh(i) };
+    let full = least.max(total / RUNS);
+    let out: Buf<Range<usize>> = Buf::new();
+    let (from, held) = (0usize, 0usize);
+    for i in 0..n {
+        held += weigh(i);
+        if full <= held {
+            out.push(from..i + 1);
+            from = i + 1;
+            held = 0
+        }
+    };
+    if from < n { out.push(from..n) };
+    out
+}

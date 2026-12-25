@@ -1,7 +1,8 @@
-// Core W's abstract syntax, as src/syntax/ast.rs has it, less what printing never reads (byte
-// spans, node ids, the checker's tables). The line a declaration starts at is its `line`, 0 where
-// its builder says none, and an expression's an `Expr::At` around it, which the parser writes only
-// for a reader that asks (parse.weir `Parser::with_lines`).
+// Core W's abstract syntax (docs/syntax.md). Where a part is in the program's text is the number of a place
+// (selfhost/place.weir), whose rows are `Program::places`: a declaration's is its `line`, 0 where
+// its builder says none, and an expression's an `Expr::At` around it, written where it starts
+// elsewhere than the expression around it does. The Core W parser writes them for a reader that
+// asks (parse.weir `Parser::with_places`), the elaborator always, places of the surface text.
 //
 // A variant is written with its enum, `Ty::Named`, `Expr::New`, `Kind::Tail`: many share their name
 // with another enum's (`Ty::Unit`, `Expr::Unit`) or with a built-in type (`Ty::Int`), which a bare
@@ -14,6 +15,7 @@ use std::string::{String};
 use std::clone::{Clone, CopyClone, DeriveClone};
 use std::cmp::{Eq, Hash, Ord, DeriveEq, DeriveHash, DeriveOrd};
 use std::test::{assert};
+use place::{Places};
 use token::{IntTy, FloatTy};
 
 // A control kind: an op's, a clause's or a continuation's.
@@ -26,11 +28,21 @@ pub enum Kind: forget copy {
     Once,
 }
 
-// An inline hint before a `fn` or a clause: `#[inline]`, `#[inline(always)]`, `#[inline(never)]`.
+impl Kind {
+    // Whether a clause of this kind takes the continuation of the code that performs its op.
+    pub fn suspends(self) -> Bool {
+        self is Kind::Linear | Kind::Once
+    }
+}
+
+// An inline hint before a `fn` or a clause: `#[inline]`, `#[inline(always)]`, `#[inline(never)]`,
+// `#[cold]`.
 pub enum InlineHint: forget copy {
     Inline,
     Always,
     Never,
+    // Seldom called: not inlined, and a branch that leads to a call is laid out as not taken.
+    Cold,
 }
 
 impl InlineHint {
@@ -40,6 +52,7 @@ impl InlineHint {
             InlineHint::Inline => "inline",
             InlineHint::Always => "inline(always)",
             InlineHint::Never => "inline(never)",
+            InlineHint::Cold => "cold",
         }
     }
 }
@@ -147,21 +160,14 @@ pub struct FnTy {
     pub portable: Bool,
 }
 
-// Whether `t`'s text ends in a `fn` type's (`Ty::ends_in_fn`): a `within` after it is that type's,
-// so a function with a limit writes such a return type in parentheses.
-pub fn ends_in_fn(t: &Ty) -> Bool {
+// The `fn` type that `t`'s text ends in, if any: a `within` or a `portable` after it is that one's.
+pub fn last_fn(t: &Ty) -> Option<&FnTy> {
     match t {
-        Ty::Boxed(_, u) => ends_in_fn(u),
-        Ty::Borrow(_, u, _) => ends_in_fn(u),
-        Ty::RRef(_, u) => ends_in_fn(u),
-        Ty::Ptr(_, u) => ends_in_fn(u),
-        Ty::Slice(u) => ends_in_fn(u),
-        Ty::Gen(_, u) => ends_in_fn(u),
-        Ty::Rc(_, _, u) => ends_in_fn(u),
-        Ty::Array(_, u) => ends_in_fn(u),
-        Ty::Dyn(_, _, _, f) => ends_in_fn(&f.ret),
-        Ty::Fn(_) => true,
-        _ => false,
+        Ty::Boxed(_, u) | Ty::Borrow(_, u, _) | Ty::RRef(_, u) | Ty::Ptr(_, u) => last_fn(u),
+        Ty::Slice(u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) | Ty::Array(_, u) => last_fn(u),
+        Ty::Dyn(_, _, _, f) => last_fn(&f.ret),
+        Ty::Fn(f) => Some(&**f),
+        _ => None,
     }
 }
 
@@ -174,12 +180,15 @@ pub enum ParamSort: forget copy {
 pub struct ReflectBound {
     pub structs_only: Bool,
     pub traits: Buf<String>,
+    // Its traits' (`place::nth`).
+    pub traits_line: u32 = 0,
 }
 
 // `canon(E<…>)`.
 pub struct CanonBound {
     pub effect: String,
     pub args: Buf<Ty>,
+    pub line: u32 = 0,
 }
 
 // A type parameter's bounds.
@@ -193,6 +202,8 @@ pub struct TypeBoundDecl {
     pub drops: Option<Buf<String>>,
     pub reflect: Option<ReflectBound>,
     pub canon: Buf<CanonBound>,
+    // Its `drops` names' (`place::nth`).
+    pub drops_line: u32 = 0,
 }
 
 pub struct TypeParam {
@@ -200,6 +211,7 @@ pub struct TypeParam {
     pub bound: TypeBoundDecl,
     pub default: Option<Ty>,
     pub line: u32 = 0,
+    pub default_line: u32 = 0,
 }
 
 // Whether an op's clause may keep a `fn` parameter past the perform (R-Held).
@@ -221,6 +233,8 @@ pub struct Param {
     pub mutable: Bool,
     pub out: Bool,
     pub line: u32 = 0,
+    // Its type's.
+    pub ty_line: u32 = 0,
 }
 
 // A capability parameter.
@@ -234,6 +248,8 @@ pub struct CapParam {
     pub effect_args: Buf<Ty>,
     pub reserve: Bool,
     pub line: u32 = 0,
+    // Its effect's arguments' (`place::nth`).
+    pub args_line: u32 = 0,
 }
 
 // `op: kind` in a bound.
@@ -251,6 +267,7 @@ pub struct BoundDecl {
     pub inside: Buf<Inside>,
     // Whether any of it was written.
     pub written: Bool,
+    pub line: u32 = 0,
 }
 
 // An atom of a bound's `row { … }`.
@@ -287,10 +304,10 @@ pub enum RegionCap: forget copy {
     Free,
 }
 
-// A capability argument: `c`, or `r.alloc`.
+// A capability argument, `c` or `r.alloc`, and its place: `NOWHERE` in a tree without places.
 pub enum CapArg {
-    Name(String),
-    Region(String, RegionCap),
+    Name(String, u32),
+    Region(String, RegionCap, u32),
 }
 
 // An effect's op.
@@ -303,13 +320,17 @@ pub struct OpDecl {
     pub terminates: Bool,
     pub ensures: Buf<Ensure>,
     pub line: u32 = 0,
+    // Its result type's.
+    pub ret_line: u32 = 0,
+    // Its `row`'s names' (`place::nth`).
+    pub row_line: u32 = 0,
 }
 
 // `ops` are the ones the effect declares itself; its capabilities also have its parents'.
 pub struct EffectDecl {
     pub name: String,
     pub parents: Buf<String>,
-    // The line of each parent; empty where the builder says none.
+    // The place of each parent; empty where the builder says none.
     pub parent_lines: Buf<u32>,
     pub ops: Buf<OpDecl>,
     pub tparams: Buf<TypeParam>,
@@ -350,6 +371,9 @@ pub enum GroundAtom: forget copy {
     Foreign,
 }
 
+// Their names, in that order.
+pub const GROUND: [Str; 7] = ["heap", "block", "io", "halt", "thread", "diverge", "foreign"];
+
 pub struct GroundSpec: forget copy {
     pub except: Bool,
     // Bit `k` for the `k`th atom of `GroundAtom`.
@@ -365,7 +389,7 @@ pub struct Edges: forget copy {
 pub struct DropDecl {
     pub caps: Buf<CapParam>,
     pub body: Block,
-    // Where the body starts.
+    // The body's place.
     pub line: u32 = 0,
 }
 
@@ -378,6 +402,7 @@ pub struct StructDecl {
     pub affine: Bool,
     pub copy: Bool,
     pub align: Option<u64>,
+    pub align_line: u32 = 0,
     pub unsafe_portable: Option<Buf<String>>,
     pub invariant: Buf<Require>,
     pub fields: Buf<Param>,
@@ -394,6 +419,8 @@ pub struct VariantDecl {
     // Each field's name, which reflection yields; empty where the fields have none.
     pub names: Buf<String>,
     pub line: u32 = 0,
+    // Its fields' types' (`place::nth`).
+    pub fields_line: u32 = 0,
 }
 
 pub struct EnumDecl {
@@ -404,6 +431,7 @@ pub struct EnumDecl {
     pub affine: Bool,
     pub copy: Bool,
     pub align: Option<u64>,
+    pub align_line: u32 = 0,
     pub variants: Buf<VariantDecl>,
     pub tparams: Buf<TypeParam>,
     pub line: u32 = 0,
@@ -423,6 +451,8 @@ pub struct Require {
     pub lhs: FactTerm,
     pub op: FactOp,
     pub rhs: FactTerm,
+    // Its own, or that of the guard before it.
+    pub line: u32 = 0,
 }
 
 // A result fact (R-EnsureFact): over the parameters and `result`, or under a guard over the
@@ -470,6 +500,12 @@ pub struct OriginPath {
 pub struct FnDecl {
     pub public: Bool,
     pub evaluable: Evaluable,
+    // `unsafe fn`: called only inside `unsafe` (R-UnsafeScope clause 12).
+    pub promised: Bool,
+    // The C symbol of an `export "C" fn` (W-Export).
+    pub export: Option<Buf<u8>>,
+    // Whether it is a copy, for a row, of one that is `const fn`: the copy is no compile-time root.
+    pub copies_const: Bool = false,
     pub test: Bool,
     pub inline: Option<InlineHint>,
     pub name: String,
@@ -484,6 +520,27 @@ pub struct FnDecl {
     pub line: u32 = 0,
     // Its result type's.
     pub ret_line: u32 = 0,
+    // Its limit's, where it has one.
+    pub limit_line: u32 = 0,
+}
+
+// What native code has in the place of an extern's body.
+pub enum ExternLink {
+    // The C function of this symbol, decoded.
+    Symbol(Buf<u8>),
+    // The one at the address its first parameter, of this name, is handed.
+    Through(String),
+    // Storage: the extern is a `static`, a call of which answers its address (W-Static).
+    Static(Store),
+}
+
+pub struct Store {
+    // Each thread has its own.
+    pub thread: Bool,
+    // Its name in C.
+    pub sym: Option<Buf<u8>>,
+    // C defines it.
+    pub external: Bool,
 }
 
 pub struct ExternDecl {
@@ -492,11 +549,32 @@ pub struct ExternDecl {
     pub params: Buf<Param>,
     pub ret: Ty,
     pub row: Option<Buf<String>>,
-    // The `link` symbol, decoded.
-    pub link: Option<Buf<u8>>,
+    pub link: Option<ExternLink>,
+    // None of a `static`, nor of a linked extern whose model is a handler.
     pub body: Option<Block>,
     pub line: u32 = 0,
     pub ret_line: u32 = 0,
+}
+
+impl FnDecl {
+    // Whether the root supplies its capabilities (W-Root).
+    pub fn is_root(&self) -> Bool {
+        self.test || self.export.is_some() || self.name.eq_str("main")
+    }
+}
+
+impl ExternDecl {
+    // The C function it links.
+    pub fn symbol(&self) -> Option<&[u8]> {
+        if let Some(Symbol(s)) = &self.link { Some(&s[..]) } else { None }
+    }
+
+    // The storage it is and what that holds, of a `static`.
+    pub fn as_static(&self) -> Option<(&Store, &Ty)> {
+        let Some(Static(s)) = &self.link else { return None };
+        let Ty::Ptr(_, t) = &self.ret else { return None };
+        Some((s, &**t))
+    }
 }
 
 pub struct ConstDecl {
@@ -505,6 +583,7 @@ pub struct ConstDecl {
     pub ty: Ty,
     pub body: Block,
     pub line: u32 = 0,
+    pub ty_line: u32 = 0,
 }
 
 // `canon<σ̄> E<τ̄> = H<ā>;`.
@@ -515,6 +594,11 @@ pub struct CanonDecl {
     pub handler: String,
     pub targs: Buf<Ty>,
     pub line: u32 = 0,
+    pub effect_line: u32 = 0,
+    pub handler_line: u32 = 0,
+    // Its effect's arguments' and its handler's (`place::nth`).
+    pub args_line: u32 = 0,
+    pub targs_line: u32 = 0,
 }
 
 // A handler's clause.
@@ -572,6 +656,8 @@ pub struct HandlerDecl {
     pub line: u32 = 0,
     // Its `finally`'s.
     pub finally_line: u32 = 0,
+    // Its effect's arguments' (`place::nth`).
+    pub args_line: u32 = 0,
 }
 
 // One name a `use` line imports: its path, the name it is bound to, whether only `r#name` reads
@@ -601,17 +687,70 @@ pub enum Item {
     Canon(CanonDecl),
 }
 
+impl Item {
+    // Says that its name is at place `at`.
+    pub fn set_line(&mut self, at: u32) {
+        match self {
+            Effect(d) => d.line = at,
+            Limit(d) => d.line = at,
+            Struct(d) => d.line = at,
+            Enum(d) => d.line = at,
+            Fn(d) => d.line = at,
+            Extern(d) => d.line = at,
+            Handler(d) => d.line = at,
+            Const(d) => d.line = at,
+            Canon(d) => d.line = at,
+        }
+    }
+}
+
 // A parsed `.w` file: its `use` lines and its items in source order.
 pub struct Program {
     pub uses: Buf<Use>,
     pub items: Buf<Item>,
+    // The rows its parts name places by.
+    pub places: Places,
+}
+
+impl Item {
+    // The name it declares, which a `canon` declaration has not.
+    pub fn name(&self) -> Option<&String> {
+        Some(match self {
+            Item::Effect(d) => &d.name,
+            Item::Limit(d) => &d.name,
+            Item::Struct(d) => &d.name,
+            Item::Enum(d) => &d.name,
+            Item::Fn(d) => &d.name,
+            Item::Extern(d) => &d.name,
+            Item::Handler(d) => &d.name,
+            Item::Const(d) => &d.name,
+            Item::Canon(_) => return None,
+        })
+    }
+
+    // Where it is declared.
+    pub fn line(&self) -> u32 {
+        match self {
+            Item::Effect(d) => d.line,
+            Item::Limit(d) => d.line,
+            Item::Struct(d) => d.line,
+            Item::Enum(d) => d.line,
+            Item::Fn(d) => d.line,
+            Item::Extern(d) => d.line,
+            Item::Handler(d) => d.line,
+            Item::Const(d) => d.line,
+            Item::Canon(d) => d.line,
+        }
+    }
 }
 
 pub struct Block {
     pub stmts: Buf<Stmt>,
     pub tail: Option<Box<Expr>>,
-    // The line of its `}`.
+    // The place of its `}`.
     pub end: u32 = 0,
+    // Its own, from its `{`.
+    pub line: u32 = 0,
 }
 
 // `let name: ty = init;`.
@@ -620,6 +759,7 @@ pub struct LetStmt {
     pub ty: Option<Box<Ty>>,
     pub init: Expr,
     pub line: u32 = 0,
+    pub ty_line: u32 = 0,
 }
 
 // A statement: a `let`, boxed so that a statement is an expression's size.
@@ -649,6 +789,7 @@ pub enum Guard {
 pub struct Moved {
     pub name: String,
     pub guard: Option<Guard>,
+    pub line: u32 = 0,
 }
 
 pub struct FieldInit {
@@ -669,6 +810,9 @@ pub struct VariantPat {
     pub variant: String,
     pub binders: Buf<String>,
     pub has_parens: Bool,
+    pub line: u32 = 0,
+    // Its binders' (`place::nth`).
+    pub binders_line: u32 = 0,
 }
 
 pub struct MatchArm {
@@ -701,6 +845,8 @@ pub struct Call {
     pub targs: Buf<Ty>,
     pub caps: Buf<CapArg>,
     pub args: Buf<Expr>,
+    // Its type arguments' (`place::nth`).
+    pub targs_line: u32 = 0,
 }
 
 // `new[cap] Name<targs> …`.
@@ -709,6 +855,8 @@ pub struct NewExpr {
     pub name: String,
     pub targs: Buf<Ty>,
     pub init: NewInit,
+    // Its type arguments' (`place::nth`).
+    pub targs_line: u32 = 0,
 }
 
 // `with cap = Handler<targs>[caps](args) { body }`.
@@ -719,6 +867,9 @@ pub struct WithExpr {
     pub caps: Buf<CapArg>,
     pub args: Buf<Expr>,
     pub body: Block,
+    pub handler_line: u32 = 0,
+    // Its type arguments' (`place::nth`).
+    pub targs_line: u32 = 0,
 }
 
 // `with cap = canon E<targs>[caps] { body }`.
@@ -728,6 +879,9 @@ pub struct WithCanon {
     pub targs: Buf<Ty>,
     pub caps: Buf<CapArg>,
     pub body: Block,
+    pub effect_line: u32 = 0,
+    // Its type arguments' (`place::nth`).
+    pub targs_line: u32 = 0,
 }
 
 // `'label: for var in lo..hi { body }`.
@@ -738,6 +892,7 @@ pub struct ForExpr {
     pub hi: Box<Expr>,
     pub inclusive: Bool,
     pub body: Block,
+    pub var_line: u32 = 0,
 }
 
 pub struct Closure {
@@ -759,6 +914,7 @@ pub struct VariantMatch {
     pub otherwise: Option<Box<Expr>>,
     // The variant binder's.
     pub line: u32 = 0,
+    pub binder_line: u32 = 0,
 }
 
 // `if cond { then } else { otherwise }`.
@@ -780,6 +936,8 @@ pub struct StructLitExpr {
     pub name: String,
     pub targs: Buf<Ty>,
     pub fields: Buf<FieldInit>,
+    // Its type arguments' (`place::nth`).
+    pub targs_line: u32 = 0,
 }
 
 // `loop 'label { body }`.
@@ -794,6 +952,8 @@ pub struct ParExpr {
     pub var: String,
     pub n: Expr,
     pub body: Block,
+    pub cap_line: u32 = 0,
+    pub var_line: u32 = 0,
 }
 
 // `comptime for var in domain { body }`.
@@ -801,6 +961,8 @@ pub struct FieldLoopExpr {
     pub var: String,
     pub domain: LoopDomain,
     pub body: Block,
+    pub var_line: u32 = 0,
+    pub domain_line: u32 = 0,
 }
 
 // `T { [field]: value }`, the value a block's tail.
@@ -808,6 +970,7 @@ pub struct ReflectLitExpr {
     pub domain: LoopDomain,
     pub field: String,
     pub value: Block,
+    pub field_line: u32 = 0,
 }
 
 // `with region { body }`: an owner's activation.
@@ -840,14 +1003,16 @@ pub struct WithinExpr {
 pub struct OnAbortExpr {
     pub body: Expr,
     pub guard: Guard,
+    // The canonical consumer's that is its guard.
+    pub guard_line: u32 = 0,
 }
 
-// An expression (`ExprKind` of src/syntax/ast.rs). A form whose operands pass 40 bytes is boxed
+// An expression. A form whose operands pass 40 bytes is boxed
 // whole, as a type written inside an expression is, so that every expression pays for the common
 // forms' size, 48 bytes, and not for an `if`'s or a closure's. A boxed form holds its operand
 // expression in its box: boxing `if`, `par`, `dyn` and `on_abort` allocates nothing more.
 pub enum Expr {
-    // `e`, which starts at another line than the expression or item around it.
+    // `e`, whose place is this number's: it starts elsewhere than the expression around it.
     At(u32, Box<Expr>),
     Unit,
     Int(Int),
@@ -910,6 +1075,14 @@ pub enum Expr {
 }
 
 const _: Unit = assert(size_of::<Expr>() == 48, "an expression is not 48 bytes");
+
+// `e` without the places written around it.
+pub fn bare(e: &Expr) -> &Expr {
+    match e {
+        Expr::At(_, x) => bare(x),
+        _ => e,
+    }
+}
 
 // Types, bounds and facts are copied where the parser and `fill_homes` substitute or reuse them;
 // a derive is installed only in the type's own module (S-Coherence), so they are all here.

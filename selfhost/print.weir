@@ -1,20 +1,19 @@
-// The Core W printer, a port of src/print.rs (and of the `Display` impls of src/syntax/ast.rs it
-// writes types, bounds and facts with): a program in one canonical layout, which is what
-// `weir elaborate file.w` prints. The items are here; types, bounds and literals are in
-// print_ty.weir, blocks and expressions in print_expr.weir.
+// The Core W printer: a program in one canonical layout, which is what `weir elaborate file.w`
+// prints. The items are here; types, bounds and literals are in print_ty.weir, blocks and
+// expressions in print_expr.weir.
 use std::buf::{Buf};
 use std::map::{HashMap};
 use lex::{next_ident, encode_str};
 use std::string::{Display, Fmt, String, ToBuf, append_fmt, put_str};
 use ast::{Program, Item, EffectDecl, OpDecl, LimitItem, CanonDecl, StructDecl, EnumDecl, FnDecl};
-use ast::{ConstDecl, ExternDecl, HandlerDecl, Clause, Use, InlineHint, ends_in_fn, Abi, Destr};
+use ast::{ConstDecl, ExternDecl, HandlerDecl, Clause, Use, InlineHint, last_fn, Abi, Destr};
 use ast::{Dispatch, Foreign, Policy, Recv, Evaluable, UseItem};
 use print_ty::{In, Name, Beside, BoundName, list, listed, type_args, type_params};
 use print_ty::{cap_params, params, ensures, bound_expr, kind_name, destr_name, in_parens};
 use print_ty::{fn_params, fields};
 use print_expr::{block, expr_at, separate_comparisons, Prec, Binders, Around};
 
-// Appends `prog` as `weir elaborate` prints it (`print::program`): its `use` lines, then its items
+// Appends `prog` as `weir elaborate` prints it: its `use` lines, then its items
 // in source order but each effect after its parents, each item's names as its file binds them.
 pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc {alloc: tail}, Panic {
     let binders: Buf<String> = Buf::new();
@@ -24,7 +23,7 @@ pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc {alloc: tail}, Pani
         print_items(out, prog, &order);
         return
     };
-    // Two aliases can name one item; the Rust printer's reverse map keeps the last.
+    // Two aliases can name one item: the last is printed.
     let bound: HashMap<String, String> = HashMap::new();
     for u in &prog.uses {
         with ToBuf(out) { use_line(u) };
@@ -50,6 +49,14 @@ pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc {alloc: tail}, Pani
     out.extend_from_slice(&text[copied..text.len()])
 }
 
+// Appends the item `i` alone, as `program` prints it: one text for two items that differ only in
+// layout.
+pub fn one(out: &mut Buf<u8>, i: &Item) with Alloc {alloc: tail}, Panic {
+    let binders: Buf<String> = Buf::new();
+    with Around(&mut binders);
+    item(out, i)
+}
+
 // The name a `use` binds, as its line and each use of it write it.
 fn binding(it: &UseItem) -> String with Alloc {
     if it.raw { String::from_fmt(f"r#{it.name}") } else { it.name.clone() }
@@ -63,7 +70,7 @@ fn use_line(u: &Use) with Fmt, Panic {
     for i in 0.., it in &u.items {
         if 0 < i { put_str(", ") };
         let last = it.path.len() - 1;
-        if it.path.get_ref_checked(last) == &it.name {
+        if it.path[last].as_bytes() == it.name.as_bytes() {
             path(&it.path[..last]);
             if 0 < last { put_str("::") }
         } else {
@@ -80,25 +87,13 @@ fn path(ps: &[String]) with Fmt {
     for i in 0.., p in ps { f"{if 0 < i { "::" } else { "" }}{Name(p)}".fmt() }
 }
 
-// The name of item `i` of `prog` when it is an effect.
-fn effect_name(prog: &Program, i: usize) -> Option<&String> with Panic {
-    match prog.items.get_ref_checked(i) {
-        Item::Effect(e) => Some(&e.name),
-        _ => None,
-    }
-}
-
 // Whether item `i` of `prog` is an effect named `name`.
 fn is_effect(prog: &Program, i: usize, name: &String) -> Bool with Panic {
-    match effect_name(prog, i) {
-        Some(n) => n.as_bytes() == name.as_bytes(),
-        None => false,
-    }
+    if let Item::Effect(e) = &prog.items[i] { e.name == *name } else { false }
 }
 
-// The indices of `prog`'s items in printing order (`collect_items`): source order, but each
-// effect after its parents. Core W declares an effect's parents before it (`effect E : P + Q`); a
-// program may declare one later. A well-formed program's inclusion has no cycles; an ill-formed
+// The indices of `prog`'s items in printing order: source order, but each effect after its parents.
+// Core W declares an effect's parents before it (`effect E : P + Q`); a program may declare one later. A well-formed program's inclusion has no cycles; an ill-formed
 // one's (two effects of one name) stops at the first effect the chain moving to position `i`
 // already passed through, which is left where it is.
 fn collect_items(prog: &Program) -> Buf<usize> with Alloc, Panic {
@@ -113,7 +108,7 @@ fn collect_items(prog: &Program) -> Buf<usize> with Alloc, Panic {
             // The parent moves before its child, and is looked at next: its own parents may
             // follow.
             Some(j) => {
-                chain.push(items.get_checked(i));
+                chain.push(items[i]);
                 let parent = items.remove_checked(i + 1 + j);
                 items.insert_checked(i, parent);
             },
@@ -135,7 +130,7 @@ fn later_parent(
     i: usize,
     chain: &Buf<usize>,
 ) -> Option<usize> with Panic {
-    let Item::Effect(e) = prog.items.get_ref_checked(items.get_checked(i)) else { return None };
+    let Item::Effect(e) = &prog.items[items[i]] else { return None };
     let after = &items[i + 1..];
     for p in &e.parents {
         let passed = false;
@@ -150,7 +145,7 @@ fn later_parent(
 fn print_items(out: &mut Buf<u8>, prog: &Program, order: &Buf<usize>) with Alloc, Panic, Binders {
     for k in 0.., &i in order {
         if 0 < k { out.push(b'\n') };
-        item(out, prog.items.get_ref_checked(i));
+        item(out, &prog.items[i]);
         out.push(b'\n');
     }
 }
@@ -290,8 +285,17 @@ fn inline_hint(hint: Option<InlineHint>, indent: Str) with Fmt {
     if let Some(h) = hint { f"#[{h.name()}]\n{indent}".fmt() }
 }
 
+// ` link "sym"`.
+fn symbol(out: &mut Buf<u8>, sym: &[u8]) with Alloc {
+    out.extend_from_str(" link \"");
+    encode_str(out, sym);
+    out.push(b'"')
+}
+
 fn fn_decl(out: &mut Buf<u8>, f: &FnDecl) with Alloc, Panic, Binders {
     with ToBuf(out) { fn_head(f) };
+    if let Some(s) = &f.export { if s.as_bytes() != f.name.as_bytes() { symbol(out, s) } };
+    out.push(b' ');
     block(out, &f.body, 0)
 }
 
@@ -300,20 +304,21 @@ fn fn_head(f: &FnDecl) with Fmt {
     inline_hint(f.inline, "");
     if f.public { put_str("pub ") };
     if let Evaluable::Declared = f.evaluable { put_str("const ") };
+    if f.promised { put_str("unsafe ") };
+    if f.export.is_some() { put_str("export \"C\" ") };
     f"fn {Name(&f.name)}".fmt();
     type_params(&f.tparams);
     cap_params(&f.caps);
     fn_params(&f.params);
     put_str(" -> ");
     // A return type ending in a `fn` type is parenthesised under a limit (`print::ret_with_limit`).
-    in_parens(&f.ret, f.limit.is_some() && ends_in_fn(&f.ret));
+    in_parens(&f.ret, f.limit.is_some() && last_fn(&f.ret).is_some());
     if let Some(b) = &f.limit {
         put_str(" within ");
         bound_expr(b)
     };
     listed(" requires ", &f.requires, "");
-    ensures(&f.ensures);
-    put_str(" ")
+    ensures(&f.ensures)
 }
 
 fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic, Binders {
@@ -331,11 +336,19 @@ fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic, Binders {
 }
 
 fn extern_decl(out: &mut Buf<u8>, x: &ExternDecl) with Alloc, Panic, Binders {
+    if let Some((s, ty)) = x.as_static() {
+        let of = if s.external { "extern " } else { "" };
+        let each = if s.thread { "thread " } else { "" };
+        append_fmt(out, f"{of}static {each}{Name(&x.name)}: {In(ty)}");
+        if let Some(sym) = &s.sym { symbol(out, sym) };
+        out.push(b';');
+        return
+    };
     with ToBuf(out) { extern_head(x) };
-    if let Some(sym) = &x.link {
-        out.extend_from_str(" link \"");
-        encode_str(out, sym.as_bytes());
-        out.push(b'"');
+    match &x.link {
+        Some(Symbol(sym)) => symbol(out, sym),
+        Some(Through(p)) => append_fmt(out, f" link *{Name(p)}"),
+        _ => (),
     };
     match &x.body {
         Some(b) => {

@@ -1,0 +1,422 @@
+// A program judged by the checker and the interpreter together: the checker names the `const`s whose
+// value it needs a run for, the interpreter runs those, and the program is judged again where what
+// they come to may change what was found (docs/core.md R-Comptime clause 6). Either alone knows
+// nothing of the other.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{Item, Program};
+use check::evaluated::{Evaluated};
+use check::report::{Found, Report, Rule, Told, told, unsaid};
+use elab::alone::{evaluable};
+use elab::cx::{Cx};
+use elab::heads::{Heads};
+use elab::lose::{Lose};
+use interp::comptime::{Outcome, outcomes};
+use interp::stop::{Limit, Monitor, Stopped};
+use interp::trees::{Trees};
+use place::{Places, Sources};
+use refuse::{Refuse};
+
+// What the checker held true at the statement or expression at `at`, in the code of `unit`
+// (`Report::believes`).
+pub struct Held {
+    pub what: Str,
+    pub at: u32,
+    pub unit: Buf<u8>,
+    pub text: String,
+}
+
+// What is asked of a check's beliefs: those at the places `near`, ascending, which it keeps in `of`.
+pub struct Beliefs {
+    pub near: Buf<u32>,
+    pub of: Buf<Held>,
+}
+
+impl Beliefs {
+    // None is asked for.
+    pub fn new() -> Beliefs with Alloc {
+        Beliefs { near: Buf::new(), of: Buf::new() }
+    }
+}
+
+// What `prog` breaks, in the order it is found; `std`: what its `use` lines reach of std, `library`:
+// of each file its places name, whether it is std's. What is not judged is refused once. The
+// caller's handler of `Lose` hears between two units and two rounds whether the work is wanted still.
+// `judge` is the checker's `check_knowing`, or does more. `runs` answers what the `const`s at some
+// lines come to, as `ran` does.
+pub fn judged(
+    prog: &mut Program,
+    std: &mut Heads,
+    library: &[Bool],
+    runs: fn(&mut Program, &[u32]) -> Buf<(u32, Outcome)> with Refuse any,
+    judge: fn(&mut Program, &mut Heads, &mut Evaluated) with Report any, Refuse any,
+) -> Buf<Found> with Alloc {alloc: tail} portable, Lose, Panic quiet, Refuse {
+    believed(prog, std, library, &mut Beliefs::new(), runs, judge)
+}
+
+// `judged`, which keeps in `held` what the last round believes at the places it asks for.
+pub fn believed(
+    prog: &mut Program,
+    std: &mut Heads,
+    library: &[Bool],
+    held: &mut Beliefs,
+    runs: fn(&mut Program, &[u32]) -> Buf<(u32, Outcome)> with Refuse any,
+    judge: fn(&mut Program, &mut Heads, &mut Evaluated) with Report any, Refuse any,
+) -> Buf<Found> with Alloc {alloc: tail} portable, Lose, Panic quiet, Refuse {
+    let e = Evaluated { ahead: true, ..Evaluated::new() };
+    let stopped: Buf<Found> = Buf::new();
+    loop {
+        e.wanted.clear();
+        held.of.clear();
+        let found: Buf<Found> = Buf::new();
+        let by = Units { rows: Buf::new(), names: Buf::new(), pass: 0 };
+        let gaps: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+        {
+            with Kept(&mut found, &mut by, &mut *held);
+            with Gaps(&mut gaps);
+            judge(prog, std, &mut e)
+        };
+        let again = match next(&mut e, prog, library, &by, found.len()) {
+            Next::Done => false,
+            Next::Run(ready, some) => {
+                let all = runs(&mut *prog, &ready);
+                learned(all, prog, &mut e, &mut stopped) || some
+            },
+            Next::Again => true,
+        };
+        if replace(&mut e.ahead, false) || again { continue };
+        for (what, unit) in &gaps { outside(what, unit) };
+        found.append(&mut stopped);
+        return found
+    }
+}
+
+// Of each file of `texts`, whether it is std's.
+pub fn library(texts: &Sources) -> Buf<Bool> with Alloc, Panic {
+    let out: Buf<Bool> = Buf::new();
+    for i in 0..texts.count() { out.push(texts.at(i.wrap::<u32>()).library) };
+    out
+}
+
+// Has the interpreter run the `const`s of `prog` at `lines`; `bodies` answers the whole of what its
+// `use` lines reach of std. `Lose` hears between two stretches of a run too.
+pub fn ran(prog: &mut Program, lines: &[u32], bodies: fn(&Program) -> Heads) -> Buf<(
+    u32,
+    Outcome,
+)> with Alloc {alloc: tail}, Lock, Lose, Panic quiet {
+    let std = if prog.uses.is_empty() { Heads::none() } else { bodies(&*prog) };
+    let none = Program { uses: Buf::new(), items: Buf::new(), places: Places::new() };
+    let t = Trees::new(std, replace(prog, none));
+    let all = outcomes(&mut t, lines);
+    let Trees { prog: whole, .. } = t;
+    *prog = whole;
+    all
+}
+
+// `ran`, of a program that `cx` elaborated and that may lack the bodies they reach.
+pub fn evaluated(cx: &mut Cx, p: &mut Program, lines: &[u32]) -> Buf<(u32, Outcome)> with
+    Alloc {alloc: tail},
+    Lock,
+    Lose,
+    Panic quiet,
+    Refuse,
+{
+    let of: Buf<(u32, Buf<u8>)> = Buf::new();
+    for i in &p.items {
+        let Item::Const(d) = i else { continue };
+        if lines.contains(&d.line) { of.push((d.line, Buf::from_slice(d.name.as_bytes()))) }
+    };
+    let names: Buf<Buf<u8>> = Buf::new();
+    for (_, n) in &of { names.push(n.clone()) };
+    let out: Buf<(u32, Outcome)> = Buf::new();
+    let Some(items) = evaluable(cx, &names, &mut p.places) else {
+        for &(line, _) in &of {
+            let why = String::from_str("what evaluating a `const` does");
+            out.push((line, Outcome::Stopped(Stopped::Later(why), line)))
+        };
+        return out
+    };
+    let q = Program { uses: Buf::new(), items, places: Places::new() };
+    // The same `const`s at the lines they have in it.
+    let now: Buf<(u32, u32)> = Buf::new();
+    for i in &q.items {
+        let Item::Const(d) = i else { continue };
+        let was = of.iter().find(|x| x.1.as_bytes() == d.name.as_bytes()) ?? continue;
+        now.push((d.line, was.0))
+    };
+    let at: Buf<u32> = Buf::new();
+    for &(n, _) in &now { at.push(n) };
+    for (line, o) in ran(&mut q, &at, |_| Heads::none()).into_iter() {
+        let was = now.iter().find(|x| x.0 == line) ?? continue;
+        out.push((was.1, o))
+    };
+    out
+}
+
+// What to do after a round.
+enum Next {
+    // Nothing: what was found stands.
+    Done,
+    // The `const`s at these lines are run. Whether some are left out for a fault in their code, which
+    // are wanted still.
+    Run(Buf<u32>, Bool),
+    // The program is judged again, some having no value.
+    Again,
+}
+
+// What to do of the `const`s that `e` wants, `n` faults having been found. One whose code is at fault
+// is not run (clause 2): it has no value once the others have theirs.
+fn next(e: &mut Evaluated, prog: &Program, library: &[Bool], by: &Units, n: usize) -> Next with
+    Alloc,
+    Panic,
+{
+    let ready: Buf<u32> = Buf::new();
+    if e.wanted.is_empty() { return Next::Done };
+    let bad = tainted(e, by, n);
+    let at: HashMap<u32, usize> = HashMap::new();
+    for i in &prog.items, k in 0.. {
+        if let Item::Const(d) = i {
+            at.insert(d.line, k);
+        }
+    };
+    let kept: Buf<u32> = Buf::new();
+    for w in &e.wanted {
+        // std's are judged by its own suite.
+        if !w.number && of_std(&prog.places, library, w.line) {
+            e.values.insert(w.line, None);
+            continue
+        };
+        let k = at.get(&w.line).copied() ?? continue;
+        if bad[k] { kept.push(w.line) } else { ready.push(w.line) }
+    };
+    if !ready.is_empty() { return Next::Run(ready, !kept.is_empty()) };
+    if kept.is_empty() { return Next::Done };
+    for &line in &kept {
+        e.blocked.insert(line);
+    };
+    Next::Again
+}
+
+fn of_std(places: &Places, library: &[Bool], line: u32) -> Bool with Panic {
+    places.get(line).and_then(|p| library.get(usize::from(p.file)).map(|l| *l)) ?? false
+}
+
+// Of each item, whether a fault was found in it or in what it names.
+fn tainted(e: &Evaluated, by: &Units, n: usize) -> Buf<Bool> with Alloc, Panic {
+    let out: Buf<Bool> = Buf::new();
+    out.resize(e.names.len(), false);
+    if n == 0 { return out };
+    let Some(faulty) = by.faulty(n) else {
+        for x in &mut out { *x = true };
+        return out
+    };
+    let left: Buf<usize> = Buf::new();
+    for name in &e.names, k in 0.. { if faulty.contains(&name.as_slice()) { left.push(k) } };
+    while let Some(to) = left.pop() {
+        if out[to] { continue };
+        out[to] = true;
+        for d in &e.edges { if usize::from(d.to) == to { left.push(usize::from(d.from)) } }
+    };
+    out
+}
+
+// Adds to `e` what the `const`s of `prog` that were run come to, and to `stopped` why one comes to
+// nothing. Whether any of it may change what was found.
+fn learned(
+    all: Buf<(u32, Outcome)>,
+    prog: &Program,
+    e: &mut Evaluated,
+    stopped: &mut Buf<Found>,
+) -> Bool with Alloc, Panic, Refuse {
+    let changes = false;
+    for (line, o) in all.into_iter() {
+        match o {
+            Outcome::Value(v, length, text) => {
+                if v.is_some() || e.stated && text.is_some() { changes = true };
+                if let Some(n) = length {
+                    e.lengths.insert(line, n);
+                    if e.wanted.iter().any(|w| w.line == line && w.view) { changes = true }
+                };
+                if let Some(t) = text {
+                    e.texts.insert(line, t);
+                };
+                e.values.insert(line, v);
+            },
+            Outcome::Without => {
+                changes = true;
+                e.never.insert(line);
+            },
+            Outcome::Wide(of, n) => {
+                let told = told(
+                    f"the value of `{name_of(prog, line)}` holds the `{of}` {n}, outside the 32-bit range: a compile-time `{of}` fits every target",
+                );
+                stopped.push(Found { rule: Rule::Comptime, at: line, told });
+                changes = true;
+                e.never.insert(line);
+            },
+            Outcome::Stopped(Stopped::Later(what), _) => {
+                outside(what.as_bytes(), name_of(prog, line));
+                e.values.insert(line, None);
+            },
+            Outcome::Stopped(why, at) => {
+                let at = if let Stopped::Fatal(_, sites) = &why {
+                    prog.places.own(sites)
+                } else {
+                    at
+                };
+                let told = words(name_of(prog, line), &why, at);
+                stopped.push(Found { rule: Rule::Comptime, at: line, told });
+                changes = true;
+                e.never.insert(line);
+            },
+        }
+    };
+    changes
+}
+
+fn name_of(prog: &Program, line: u32) -> &[u8] {
+    for i in &prog.items {
+        if let Item::Const(d) = i { if d.line == line { return d.name.as_bytes() } }
+    };
+    b""
+}
+
+// Why the evaluation of `n` gave no value, having stopped at `at`.
+fn words(n: &[u8], why: &Stopped, at: u32) -> Told with Alloc {
+    match why {
+        Stopped::Halt(m) | Stopped::Fatal(m, _) => told(f"evaluating `{n}` halts: \"{m}\"").note(
+            at,
+            "the panic site",
+        ),
+        Stopped::Limit(Limit::Fuel) => told(
+            f"evaluating `{n}` exhausts its 10 million units of fuel per `const`: split the computation over several `const`s, or compute the value at start-up",
+        ),
+        Stopped::Limit(l) => {
+            let l = match l {
+                Fuel => "fuel",
+                Depth => "depth",
+                Deadlock => "deadlock",
+                Memory => "memory",
+                Threads => "threads",
+                Model => "model",
+            };
+            told(f"evaluating `{n}` exhausts the compile-time {l} limit")
+        },
+        Stopped::Violation(m, d) => {
+            // The monitors of what `unsafe` code promises.
+            if m is Monitor::Raw | Monitor::Noalias | Monitor::DataRace {
+                told(f"evaluating `{n}` trips the `{m.name()}` monitor: {d}").note(
+                    at,
+                    "the `unsafe` code that broke its obligation",
+                )
+            } else {
+                told(
+                    f"internal error: evaluating `{n}`, which checked clean, trips the `{m.name()}` monitor: {d} (a soundness bug)",
+                ).note(at, "here")
+            }
+        },
+        Stopped::IllFormed(d) | Stopped::Later(d) => told(
+            f"internal error: evaluating `{n}`, which checked clean, ends ill-formed: {d} (a soundness bug)",
+        ).note(at, "here"),
+        Stopped::Needs(_) => told(f"`{n}` was not evaluated"),
+    }
+}
+
+// Which items the reports are of: the name of each, in one text, and how many were reported before it.
+struct Units {
+    rows: Buf<(usize, usize)>,
+    names: Buf<u8>,
+    // How many passes over the code were started (`Report::pass`).
+    pass: u32,
+    // What `Report::naming` was told last.
+    named: Bool = false,
+}
+
+impl Units {
+    // The name of the last.
+    fn last(&self) -> &[u8] with Panic {
+        let from = self.rows.last().map_or(0, |r| r.0);
+        self.names.slice_checked(from, self.names.len())
+    }
+
+    // The items that the `n` reports are of; `None` where one is of none that is named.
+    fn faulty(&self, n: usize) -> Option<Buf<&{self} [u8]>> with Alloc {
+        let out: Buf<&{self} [u8]> = Buf::new();
+        // Whether what comes before the first unit had any.
+        let Some(first) = self.rows.first() else { return if 0 < n { None } else { Some(out) } };
+        if 0 < first.1 { return None };
+        for i in 0..self.rows.len() {
+            let (from, before) = self.rows[i];
+            let (to, after) = if i + 1 < self.rows.len() {
+                self.rows[i + 1]
+            } else {
+                (self.names.len(), n)
+            };
+            if after <= before || to < from || self.names.len() < to { continue };
+            let of = &self.names[from..to];
+            if of.is_empty() { return None };
+            if !out.contains(&of) { out.push(of) }
+        };
+        Some(out)
+    }
+}
+
+// Keeps each in the order reported, and of which item.
+handler Kept(out: &mut Buf<Found>, mut units: &mut Units, mut held: &mut Beliefs) for Report with
+    Alloc,
+    Lose,
+    Panic,
+{
+    fallible fn tells(rule, at, say) {
+        let told = say();
+        let (pass, names) = (self.units.pass, self.units.named);
+        self.out.push(Found { rule, at, told, pass, names })
+    }
+    fallible fn wrong(rule, at) {
+        let (pass, names) = (self.units.pass, self.units.named);
+        self.out.push(Found { rule, at, told: unsaid(rule), pass, names })
+    }
+    fallible fn pass() {
+        self.units.pass +%= 1
+    }
+    fallible fn believes(what, at, say) {
+        if self.held.near.binary_search(&at) is Err(_) { return };
+        self.held.of.push(Held { what, at, unit: Buf::from_slice(self.units.last()), text: say() })
+    }
+    fallible fn naming(on) {
+        self.units.named = on
+    }
+    fallible fn unit(name) {
+        poll();
+        self.units.rows.push((self.units.names.len(), self.out.len()));
+        self.units.names.extend_from_slice(name)
+    }
+    tail fn hears() {
+        !self.held.near.is_empty()
+    }
+    tail fn reported() {
+        self.out.len()
+    }
+    tail fn nth_report(i) {
+        self.out.as_slice().get(i).map(|f| (f.rule, f.at))
+    }
+}
+
+// What a round refuses, which the next may not.
+handler Gaps(to: &mut Buf<(Buf<u8>, Buf<u8>)>) for Refuse with Alloc, Refuse {
+    fn outside(what, unit) {
+        self.to.push((Buf::from_slice(what), Buf::from_slice(unit)))
+    }
+    fn stop() {
+        Refuse.stop()
+    }
+}
+
+// For `bodies`: what std has that is not read was refused as its heads were.
+pub handler Unread for Refuse -> Heads with Alloc {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        Heads::none()
+    }
+}

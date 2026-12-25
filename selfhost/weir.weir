@@ -1,0 +1,149 @@
+// `weir`: the commands of the toolchain (docs/commands.md), each a function of selfhost/tool/.
+//
+//   weirc selfhost/weir.weir > weir.ll && clang -O1 weir.ll src/native/rt.c src/native/rt_dev.c -o weir
+//
+// This file chooses what the commands run on: the host's files, its programs and the whole toolchain.
+// A command reads std, the runtime and the documents from the tree this program is in, or
+// `$WEIR_ROOT`, or the one selfhost/pack.weir put after it (tool/home.weir).
+use std::buf::{Buf};
+use std::env::{args};
+use std::result::{catch};
+use std::string::{String, eprintln, print, println};
+use cores::{threads};
+use many::{Threaded};
+use tool::bind::{bind};
+use tool::build::{build};
+use tool::cli::{not_text, read};
+use tool::request::{Request};
+use tool::core::{check, elaborate};
+use tool::doc::{doc, search};
+use tool::environ::{Given, environment};
+use tool::exec::{Exec, OnHost};
+use tool::exit::{Exit};
+use tool::explain::{explain};
+use tool::fetch::{fetch};
+use tool::files::{Files, OnDisk, join};
+use tool::help::{Overview, command};
+use tool::home::{VERSION, root};
+use tool::interface::{interface};
+use tool::kernel::{kernel};
+use tool::layout::{fmt};
+use tool::os::{Os};
+use tool::query::{query};
+use tool::run::{explore, run};
+use tool::testing::{test};
+use tool::toolchain::{Toolchain};
+use tool::whole::{Whole};
+use lsp::run;
+
+fn main() -> ExitCode with
+    Os,
+    Sys,
+    Env,
+    Stdin,
+    Lock,
+    Threads,
+    Reactor,
+    Alloc,
+    Fatal,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    with OnDisk;
+    let environment = environment();
+    with Given(&environment);
+    with OnHost;
+    with Threaded(threads());
+    with Whole;
+    // Weir's own arguments; what follows `--` is the program's.
+    let (own, given): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    let past = false;
+    for a in &args() {
+        if past {
+            given.push(a.clone())
+        } else if a.as_bytes() == b"--" {
+            past = true
+        } else {
+            own.push(a.clone())
+        }
+    };
+    if let Some(a) = not_text(&own) {
+        return misused(&String::from_fmt(f"argument `{a}` is not UTF-8"), b"")
+    };
+    let done: Result<Exit, String> = catch(
+        || match read(&own, !given.is_empty()) {
+            // It alone has threads.
+            Request::Lsp => if lsp::run::run(&std()) { Exit::Done } else { Exit::Program(1) },
+            r => command_of(r, &given),
+        },
+    );
+    match done {
+        Ok(e) => e.code(),
+        Err(m) => misused(&m, if let Some(name) = own.first() { name.as_bytes() } else { b"" }),
+    }
+}
+
+// The directory of std's modules, as an editor opens them.
+fn std() -> Buf<u8> with Files, Env, Alloc {
+    let at = join(&root(), b"std");
+    match real_path(&at) {
+        Ok(real) => real,
+        Err(_) => at,
+    }
+}
+
+// Tells a misuse, under it the usage of the command `name` where it is one.
+fn misused(m: &String, name: &[u8]) -> ExitCode with Stderr {
+    eprintln(f"weir: {m}");
+    match command(name) {
+        Some(c) => eprintln(&c.usage),
+        None => eprintln("run `weir --help` for the commands"),
+    };
+    Exit::Refused.code()
+}
+
+// Runs the command `r`; `args` is what followed `--`.
+fn command_of(r: Request, args: &[Buf<u8>]) -> Exit with
+    Files,
+    Exec,
+    Toolchain,
+    Env,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String>,
+{
+    match r {
+        Request::Version => {
+            println(&VERSION);
+            Exit::Done
+        },
+        Request::Help(None) => {
+            print(&Overview {});
+            Exit::Done
+        },
+        Request::Help(Some(c)) => {
+            print(&c);
+            Exit::Done
+        },
+        Request::Explain(name) => explain(name),
+        Request::Fetch { dir, locked, layout } => fetch(&dir, locked, layout),
+        Request::Fmt { mode, paths, layout } => fmt(mode, &paths, layout),
+        Request::Check { file, lib, how } => check(&file, lib, how),
+        Request::Elaborate { file, reached, json } => elaborate(&file, reached, json),
+        Request::Build { file, of } => build(&file, &of),
+        Request::Run { file, of } => run(&file, &of, args),
+        Request::Explore { file, of } => explore(&file, &of, args),
+        Request::Test { file, of } => test(&file, &of, args),
+        Request::Doc { of, out, layout } => doc(of, out, layout),
+        Request::Search(words) => search(&words),
+        Request::Query { file, kind, about } => query(&file, &kind, &about),
+        Request::Interface { file, mode } => interface(&file, &mode),
+        Request::Kernel { file, coverage } => kernel(&file, coverage),
+        Request::Bind(of) => bind(&of),
+        // `main`'s.
+        Request::Lsp => Exit::Refused,
+    }
+}

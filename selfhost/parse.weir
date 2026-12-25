@@ -1,13 +1,11 @@
-// The Core W parser's cursor and the helpers every part of the grammar shares, a port of the
-// `Parser` methods of src/syntax/parse.rs. The grammar is split by what it parses: types,
-// capability lists, bounds and facts (parse_ty.weir), expressions, blocks and patterns
-// (parse_expr.weir), items and handlers (parse_item.weir). Each is a port of the Rust methods of
-// the same names, written as free functions over `&mut Parser`.
+// The Core W parser's cursor and the helpers every part of the grammar shares. The grammar is split
+// by what it parses: types, capability lists, bounds and facts (parse_ty.weir), expressions, blocks
+// and patterns (parse_expr.weir), items and handlers (parse_item.weir), each functions over
+// `&mut Parser`.
 //
-// The Rust parser answers `Result<T, ParseError>` everywhere and passes the error up with `?`.
-// Here a source that does not parse is an effect, `Diag`: the code that meets the error reports
-// it and stops, no signature between it and the handler carries it, and the program that runs
-// the parser decides what a rejected source becomes (docs/idioms.md §29).
+// A source that does not parse is an effect, `Diag`: the code that meets the error reports it and
+// stops, no signature between it and the handler carries it, and the program that runs the parser
+// decides what a rejected source becomes (docs/idioms.md §29).
 //
 // The parser borrows the source and its tokens, which own nothing, and builds the tree in the
 // region of its caller's `Alloc`: selfhost/roundtrip.weir parses into an arena it drops whole.
@@ -15,27 +13,26 @@ use std::buf::{Buf};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
-use token::{Sym, Tok, Token, LexError};
+use token::{FloatTy, IntTy, LexError, Sym, Tok, Token};
 use token::{Ident, RawIdent, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label};
 use token::{Hole, Eof};
 use lex::{lex, hi, int_of, char_of, str_value, byte_str_value, float_digits, encode_char};
 use lex::{encode_bytes};
-use ast::{Stmt, Expr};
+use ast::{Expr, Mutability, Stmt};
+use place::{NOWHERE, Place, Places};
 
-// The deepest nesting the parser accepts (`MAX_NESTING`, docs/syntax.md "Lexical").
-pub const MAX_NESTING: u32 = 1000;
+// The deepest nesting the parser accepts (docs/syntax.md "Lexical").
+const MAX_NESTING: u32 = 1000;
 
 // A source the front end rejects.
 //
-// The front end ends at its first error, as the Rust parser's `?` does: every `error` is followed
-// by `stop`, with nothing performed between them (`reject` and `Parser::fail_str` are the only
-// places either is performed), so a handler meets at most one error a `with` and nothing after it
-// runs on the parser's state.
+// The front end ends at its first error: every `error` is followed by `stop`, with nothing performed
+// between them (`reject` and `Parser::fail_str` are the only places either is performed), so a
+// handler meets at most one error a `with` and nothing after it runs on the parser's state.
 pub effect Diag {
-    // The source is wrong at bytes `lo..hi`, and `msg` says how, as src/syntax/lex.rs and
-    // src/syntax/parse.rs word it. The handler reads `msg` before it answers. `fallible`: a
-    // handler that keeps the error allocates, and the bare `Alloc` of a `pub fn` may fail
-    // (docs/idioms.md §7); an abort ends the parse as `stop` does.
+    // The source is wrong at bytes `lo..hi`, and `msg` says how. The handler reads `msg` before it
+    // answers. `fallible`: a handler that keeps the error allocates, and the bare `Alloc` of a
+    // `pub fn` may fail (docs/idioms.md §7); an abort ends the parse as `stop` does.
     fallible fn error(lo: usize, hi: usize, msg: &[u8]);
     // Ends the work the error was met in.
     raise fn stop() -> !;
@@ -103,10 +100,11 @@ pub struct Parser {
     // `expr_list`). A nested list is taken off before its element is pushed.
     pub stmts: Buf<Stmt>,
     pub exprs: Buf<Expr>,
-    // Where each line of the source starts, for a tree with its lines; none for one without.
-    pub starts: Buf<usize>,
-    // The line of the innermost expression being parsed.
-    pub around: u32,
+    // The places of the tree, for one that has them, and the source's file.
+    pub places: Places,
+    file: Option<u32>,
+    // Where the innermost expression being parsed starts.
+    pub around: usize,
 }
 
 // The names `toks` declares `const` where an item starts: at the first token, and outside every
@@ -135,10 +133,7 @@ fn const_names(src: &[u8], toks: &[Token]) -> HashSet<String> with Alloc, Panic 
                 false
             },
             Punct(RBrace | RBracket | RParen) => {
-                let ends = match open.pop() {
-                    Some(e) => e,
-                    None => false,
-                };
+                let ends = open.pop() ?? false;
                 ends && open.is_empty()
             },
             Punct(Semi) => open.is_empty(),
@@ -163,13 +158,17 @@ fn const_names(src: &[u8], toks: &[Token]) -> HashSet<String> with Alloc, Panic 
     out
 }
 
+fn is(t: Tok, s: Sym) -> Bool {
+    if let Punct(x) = t { x == s } else { false }
+}
+
 // Whether the token `back` before token `i` is the symbol `s`.
 fn is_punct(toks: &[Token], i: usize, back: usize, s: Sym) -> Bool with Panic {
-    if i < back { return false };
-    match toks[i - back].tok {
-        Punct(x) => x == s,
-        _ => false,
-    }
+    back <= i && is(toks[i - back].tok, s)
+}
+
+fn offset(at: usize) -> u32 with Panic {
+    u32::try_from(at).expect("a source has fewer than 2^32 bytes")
 }
 
 // The lexer admits only ASCII names, so their byte length is the exact capacity.
@@ -208,37 +207,60 @@ impl Parser {
             effects: Buf::new(),
             stmts: Buf::new(),
             exprs: Buf::new(),
-            starts: Buf::new(),
-            around: 0,
+            places: Places::new(),
+            file: None,
+            around: src.len(),
         }
     }
 
-    // `new`, whose tree says where each of its declarations and expressions starts.
-    pub fn with_lines(src: &[u8], toks: &[Token]) -> Parser with Alloc, Panic {
+    // `new`, whose tree says where each of its declarations and expressions is, `src` being the
+    // text of `file`.
+    pub fn with_places(src: &[u8], toks: &[Token], file: u32) -> Parser with Alloc, Panic {
         let p = Parser::new(src, toks);
-        p.starts.push(0);
-        for &b in src, i in 1usize.. { if b == b'\n' { p.starts.push(i) } };
+        p.file = Some(file);
         p
     }
 
-    // The line of the current token, the first 1; 0 in a tree without lines.
-    pub fn line(&self) -> u32 with Panic {
-        if self.starts.is_empty() { return 0 };
-        self.line_of(self.lo())
+    pub fn has_places(&self) -> Bool {
+        self.file.is_some()
     }
 
-    fn line_of(&self, at: usize) -> u32 with Panic {
-        let n = match self.starts.binary_search(&at) {
-            Ok(i) => i + 1,
-            Err(i) => i,
+    // The place of the current token; `NOWHERE` in a tree without places.
+    pub fn place(&mut self) -> u32 with Alloc, Panic {
+        self.place_of(self.pos)
+    }
+
+    // The place of the token `n` after the current one.
+    pub fn place_at(&mut self, n: usize) -> u32 with Alloc, Panic {
+        self.place_of(self.pos + n)
+    }
+
+    // The place of the last consumed token.
+    pub fn last_place(&mut self) -> u32 with Alloc, Panic {
+        if self.pos == 0 { return NOWHERE };
+        self.place_of(self.pos - 1)
+    }
+
+    fn place_of(&mut self, i: usize) -> u32 with Alloc, Panic {
+        let file = self.file ?? return NOWHERE;
+        let t = self.toks[i];
+        self.places.add(Place { file, lo: offset(t.lo), hi: offset(hi(self.src, t)) })
+    }
+
+    // The place of the first of the parts that start at the tokens `starts`, whose rows follow each
+    // other (`place::nth`).
+    pub fn places_at(&mut self, starts: &Buf<usize>) -> u32 with Alloc, Panic {
+        let first = NOWHERE;
+        for i in starts {
+            let at = self.place_of(*i);
+            if first == NOWHERE { first = at }
         };
-        u32::try_from(n).expect("a source has fewer than 2^32 lines")
+        first
     }
 
-    // The line of the last consumed token.
-    pub fn last_line(&self) -> u32 with Panic {
-        if self.starts.is_empty() || self.pos == 0 { return 0 };
-        self.line_of(self.toks[self.pos - 1].lo)
+    // Says that what is at place `at` ends with the last consumed token.
+    pub fn ends(&mut self, at: u32) with Panic {
+        self.places.ends(at, offset(self.prev_hi))
     }
 
     // The current token.
@@ -250,12 +272,17 @@ impl Parser {
     pub fn peek_at(&self, n: usize) -> Tok with Panic {
         let i = self.pos + n;
         let last = self.toks.len() - 1;
-        self.toks[if i < last { i } else { last }].tok
+        self.toks[i.min(last)].tok
     }
 
     // The byte range of the current token.
     pub fn lo(&self) -> usize with Panic {
         self.toks[self.pos].lo
+    }
+
+    // Where the token `n` after the current one starts.
+    pub fn lo_at(&self, n: usize) -> usize with Panic {
+        self.toks[self.pos + n].lo
     }
 
     pub fn hi(&self) -> usize with Panic {
@@ -292,76 +319,45 @@ impl Parser {
 
     // Rejects the source: `expected <what>, found <the current token>`.
     pub fn expected(&self, what: Str) -> ! with Alloc, Panic, Diag {
-        let m = String::from_str("expected ");
-        m.push_str(what);
-        m.push_str(", found ");
+        let m = String::from_fmt(f"expected {what}, found ");
         self.push_tok(&mut m);
         self.fail(m)
     }
 
     // Rejects the source: `expected `<what>`, found <the current token>`.
     pub fn expected_quoted(&self, what: &[u8]) -> ! with Alloc, Panic, Diag {
-        let m = String::from_str("expected `");
-        m.push_utf8_lossy(what);
-        m.push_str("`, found ");
+        let m = String::from_fmt(f"expected `{what}`, found ");
         self.push_tok(&mut m);
         self.fail(m)
     }
 
-    // Appends how parse errors name the current token (`Display for Tok` in src/syntax/lex.rs).
-    pub fn push_tok(&self, m: &mut String) with Alloc, Panic {
+    // Appends how parse errors name the current token.
+    fn push_tok(&self, m: &mut String) with Alloc, Panic {
         let t = self.toks[self.pos];
         match t.tok {
-            Ident => {
-                m.push('`');
-                m.push_utf8_lossy(self.word());
-                m.push('`')
-            },
-            StrLit => {
-                let v = str_value(self.src, t);
-                m.push_str("string \"");
-                m.push_utf8_lossy(&v[..]);
-                m.push('"')
-            },
+            Ident => m.push_fmt(f"`{self.word()}`"),
+            StrLit => m.push_fmt(f"string \"{str_value(self.src, t)}\""),
             ByteStr => {
                 let (v, body): (Buf<u8>, Buf<u8>) = (byte_str_value(self.src, t), Buf::new());
                 encode_bytes(&mut body, &v);
-                m.push_str("byte string b\"");
-                m.push_utf8_lossy(&body[..]);
-                m.push('"')
+                m.push_fmt(f"byte string b\"{body}\"")
             },
-            IntNum => {
-                m.push_str("integer ");
-                m.push_fmt(&int_of(self.src, t))
-            },
+            IntNum => m.push_fmt(f"integer {int_of(self.src, t)}"),
             IntLit(s) => {
-                m.push_str("integer ");
-                m.push_fmt(&int_of(self.src, t));
+                m.push_fmt(f"integer {int_of(self.src, t)}");
                 if let Some(s) = s { m.push_str(s.name()) }
             },
             CharLit => {
                 let body: Buf<u8> = Buf::new();
                 encode_char(&mut body, char_of(self.src, t));
-                m.push_str("character '");
-                m.push_utf8_lossy(&body[..]);
-                m.push('\'')
+                m.push_fmt(f"character '{body}'")
             },
             FloatLit(s) => {
-                let d = float_digits(self.src, t, s);
-                m.push_str("float ");
-                m.push_utf8_lossy(&d[..]);
+                m.push_fmt(f"float {float_digits(self.src, t, s)}");
                 if let Some(s) = s { m.push_str(s.name()) }
             },
-            Punct(s) => {
-                m.push('`');
-                m.push_str(s.text());
-                m.push('`')
-            },
-            RawIdent | Label | Hole => {
-                m.push('`');
-                m.push_utf8_lossy(&self.src[t.lo..hi(self.src, t)]);
-                m.push('`')
-            },
+            Punct(s) => m.push_fmt(f"`{s.text()}`"),
+            RawIdent | Label | Hole => m.push_fmt(f"`{&self.src[t.lo..hi(self.src, t)]}`"),
             Eof => m.push_str("end of input"),
         }
     }
@@ -377,19 +373,13 @@ impl Parser {
     }
 
     pub fn is_sym(&self, s: Sym) -> Bool with Panic {
-        match self.peek() {
-            Punct(x) => x == s,
-            _ => false,
-        }
+        is(self.peek(), s)
     }
 
     // The text of token `i` if it is an identifier a keyword may match, so no raw one, else
     // empty.
     pub fn text_at(&self, i: usize) -> &[u8] with Panic {
-        match self.toks[i].tok {
-            Ident => self.bound_text(i),
-            _ => b"",
-        }
+        if self.toks[i].tok is Ident { self.bound_text(i) } else { b"" }
     }
 
     // The name token `i` holds, raw or not: for one a `use` line binds, its Core W name, as
@@ -403,10 +393,7 @@ impl Parser {
     }
 
     fn is_raw_at(&self, i: usize) -> Bool with Panic {
-        match self.toks[i].tok {
-            RawIdent => true,
-            _ => false,
-        }
+        self.toks[i].tok is RawIdent
     }
 
     // Whether the current token is a raw identifier, which no word of the grammar matches.
@@ -417,18 +404,12 @@ impl Parser {
     // Whether token `i` is an attribute's word or a hint's argument (`#[inline(never)]`), which
     // name no item.
     fn in_attr(&self, i: usize) -> Bool with Panic {
-        let sym = |k: usize, s: Sym| match self.toks[i - k].tok {
-            Punct(x) => x == s,
-            _ => false,
-        };
-        if i < 2 { return false };
-        if sym(1, Sym::LBracket) { return sym(2, Sym::Hash) };
-        4 <= i
-            && sym(1, Sym::LParen)
+        if is_punct(self.toks, i, 1, Sym::LBracket) { return is_punct(self.toks, i, 2, Sym::Hash) };
+        is_punct(self.toks, i, 1, Sym::LParen)
+            && is_punct(self.toks, i, 3, Sym::LBracket)
+            && is_punct(self.toks, i, 4, Sym::Hash)
             && !self.is_raw_at(i - 2)
             && name_text(self.src, self.toks[i - 2]) == b"inline"
-            && sym(3, Sym::LBracket)
-            && sym(4, Sym::Hash)
     }
 
     // The current token's text if it is an identifier or a raw one, else empty.
@@ -449,18 +430,12 @@ impl Parser {
 
     // Whether the token `n` after the current one is the symbol `s`.
     pub fn is_sym_at(&self, n: usize, s: Sym) -> Bool with Panic {
-        match self.peek_at(n) {
-            Punct(x) => x == s,
-            _ => false,
-        }
+        is(self.peek_at(n), s)
     }
 
     // Whether the token `n` after the current one is an identifier, raw or not.
     pub fn is_ident_at(&self, n: usize) -> Bool with Panic {
-        match self.peek_at(n) {
-            Ident | RawIdent => true,
-            _ => false,
-        }
+        self.peek_at(n) is Ident | RawIdent
     }
 
     pub fn is_kw(&self, k: &[u8]) -> Bool with Panic {
@@ -484,15 +459,18 @@ impl Parser {
 
     pub fn expect_sym(&mut self, s: Sym) with Alloc, Panic, Diag {
         if self.eat_sym(s) { return };
-        let m = String::from_str("expected `");
-        m.push_str(s.text());
-        m.push_str("`, found ");
+        let m = String::from_fmt(f"expected `{s.text()}`, found ");
         self.push_tok(&mut m);
         self.fail(m)
     }
 
     pub fn expect_kw(&mut self, k: &[u8]) with Alloc, Panic, Diag {
         if !self.eat_kw(k) { self.expected_quoted(k) }
+    }
+
+    // `mut` after a `&`, if written, consumed.
+    pub fn mutability(&mut self) -> Mutability with Panic {
+        if self.eat_kw(b"mut") { Mutability::Mut } else { Mutability::Shared }
     }
 
     // An identifier, consumed; a bare `requires`, `ensures` or `uninit` is a keyword.
@@ -518,24 +496,20 @@ impl Parser {
         s
     }
 
-    // The name a declaration (`what`) introduces: no built-in type name (`reserved_decl_name`).
+    // The name a declaration (`what`) introduces: no built-in type name.
     pub fn decl_name(&mut self, what: Str) -> String with Alloc, Panic, Diag {
         let lo = self.lo();
         let hi = self.hi();
         let name = self.ident();
-        let handler = what == "handler";
-        if !is_type_keyword(name.as_bytes())
-            || (handler && (name.eq_str("Pool") || name.eq_str("Gen")))
-        {
-            return name
-        };
-        let m = String::from_str("`");
-        m.push_string(&name);
-        m.push_str("` is a built-in type name; it cannot name ");
-        m.push_str(articled(what));
-        m.push_str(" ");
-        m.push_str(what);
-        reject(lo, hi, m)
+        let free = what == "handler" && name.as_bytes() is b"Pool" | b"Gen";
+        if free || !is_type_keyword(name.as_bytes()) { return name };
+        reject(
+            lo,
+            hi,
+            String::from_fmt(
+                f"`{name}` is a built-in type name; it cannot name {articled(what)} {what}",
+            ),
+        )
     }
 
     // Whether the file declares a `const` named `n`.
@@ -547,9 +521,7 @@ impl Parser {
     // use.
     pub fn attr(&mut self, what: Str) -> String with Alloc, Panic, Diag {
         let Ident = self.peek() else {
-            let m = String::from_str("expected ");
-            m.push_str(what);
-            m.push_str(" attribute or `{`, found ");
+            let m = String::from_fmt(f"expected {what} attribute or `{{`, found ");
             self.push_tok(&mut m);
             self.fail(m)
         };
@@ -559,77 +531,29 @@ impl Parser {
 
 // Rejects the `what` attribute `a`, read at bytes `lo..hi`, if `seen` has it, and adds it.
 pub fn once(seen: &mut Buf<String>, a: &String, what: Str, lo: usize, hi: usize) with Alloc, Diag {
-    for s in &*seen {
-        if s.as_bytes() == a.as_bytes() {
-            let m = String::from_str("duplicate ");
-            m.push_str(what);
-            m.push_str(" attribute `");
-            m.push_string(a);
-            m.push('`');
-            reject(lo, hi, m)
-        }
-    };
+    if seen.contains(a) { reject(lo, hi, String::from_fmt(f"duplicate {what} attribute `{a}`")) };
     seen.push(a.clone())
 }
 
-// `a` or `an` before `what`, as `crate::surface::articled` chooses it.
+// `a` or `an`, before `what`.
 fn articled(what: Str) -> Str {
-    let first = match what.chars().next() {
-        Some(c) => c,
-        None => 'x',
-    };
-    if first == 'a' || first == 'e' || first == 'i' || first == 'o' || first == 'u' {
-        "an"
-    } else {
-        "a"
-    }
+    if what.as_bytes() is [b'a' | b'e' | b'i' | b'o' | b'u', ..] { "an" } else { "a" }
 }
 
 // Whether no position reads the bare word `w` as a name.
 pub fn is_reserved(w: &[u8]) -> Bool {
-    w == b"requires" || w == b"ensures" || w == b"uninit"
+    w is b"requires" | b"ensures" | b"uninit"
 }
 
-// Whether `n` is a type name built into the grammar (`TYPE_KEYWORDS`).
+// Whether `n` is a type name built into the grammar.
 pub fn is_type_keyword(n: &[u8]) -> Bool {
-    n == b"Unit"
-        || n == b"Int"
-        || n == b"Bool"
-        || n == b"Str"
-        || n == b"Bytes"
-        || n == b"Cont"
-        || n == b"Queue"
-        || n == b"Box"
-        || n == b"Ref"
-        || n == b"Ptr"
-        || n == b"Mem"
-        || n == b"Slice"
-        || n == b"Rc"
-        || n == b"Arc"
-        || n == b"Arena"
-        || n == b"Tracked"
-        || n == b"Pool"
-        || n == b"Gen"
-        || n == b"Waker"
-        || n == b"Fd"
-        || n == b"Mutex"
-        || n == b"Slots"
-        || n == b"Simd"
-        || n == b"Mask"
-        || n == b"char"
-        || n == b"i8"
-        || n == b"i16"
-        || n == b"i32"
-        || n == b"i64"
-        || n == b"isize"
-        || n == b"u8"
-        || n == b"u16"
-        || n == b"u32"
-        || n == b"u64"
-        || n == b"usize"
-        || n == b"f32"
-        || n == b"f64"
-        || n == b"dyn"
+    match n {
+        b"Unit" | b"Int" | b"Bool" | b"Str" | b"Bytes" | b"char" | b"dyn" => true,
+        b"Cont" | b"Queue" | b"Waker" | b"Fd" | b"Mutex" | b"Slots" | b"Simd" | b"Mask" => true,
+        b"Box" | b"Ref" | b"Ptr" | b"Mem" | b"Slice" | b"Rc" | b"Arc" => true,
+        b"Arena" | b"Tracked" | b"Pool" | b"Gen" => true,
+        _ => IntTy::from_name(n).is_some() || FloatTy::from_name(n).is_some(),
+    }
 }
 
 // `open f, … close`: zero or more items `f` parses, comma-separated, a trailing comma allowed.

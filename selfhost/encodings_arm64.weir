@@ -1,0 +1,396 @@
+// Every form of instruction `arm64::encode` writes, at operands that show each of its fields: prints a
+// line each, the instruction as `llvm-mc` reads it, a tab, and its word.
+//
+//   weir build selfhost/encodings_arm64.weir -o encodings
+//   ./encodings | python3 scripts/encodings.py aarch64
+//
+// holds each line to `llvm-mc`'s word. With an argument it prints the count and the digest that the
+// test pins: they say that nothing has changed since (`weir test --native`).
+use std::env::{arg};
+use std::string::{println};
+use std::test::{assert_eq};
+use arm64::encode::{encode};
+use arm64::ins::{Across, Addr, Alu, Cond, Float1, Float2, Gpr, Ins, Lanes2, Lanes3, LanesShift};
+use arm64::ins::{One, Pick, Real, Shift, Vec, Weave, Width};
+use machine::object::{Mark, Sym};
+
+effect Cases {
+    fn case(i: Ins);
+}
+
+const WIDTHS: [Width; 4] = [B, H, W, X];
+const REGS: [Gpr; 5] = [X0, X9, X16, X30, Zr];
+const VECS: [Vec; 3] = [Vec(0), Vec(13), Vec(31)];
+
+fn conds() -> [Cond; 14] {
+    [
+        Cond::Equal,
+        NotEqual,
+        AboveEq,
+        Below,
+        Negative,
+        Positive,
+        Overflow,
+        NoOverflow,
+        Above,
+        BelowEq,
+        GreaterEq,
+        Cond::Less,
+        Cond::Greater,
+        LessEq,
+    ]
+}
+
+const SHIFTS: [Shift; 4] = [Lsl, Lsr, Asr, Ror];
+
+// Each place an access of `bytes` can be of.
+fn places<F: Fn(Addr)>(bytes: u32, f: F) with F::E {
+    let n = bytes.wrap::<i32>();
+    for disp in [0, n, 4095 *% n, 255, -1, -256, 7] { f(At { base: X2, disp }) };
+    f(At { base: Sp, disp: n *% 3 });
+    for scaled in [false, true] {
+        f(Addr::Index { base: X21, index: X7, scaled });
+        f(Addr::Index { base: Sp, index: X30, scaled })
+    };
+    f(Low { base: X3, sym: Sym(1), more: 0 })
+}
+
+fn integers() with Cases {
+    for w in [W, X] {
+        for a in REGS {
+            for o in [
+                Alu::And,
+                Bic,
+                Orr,
+                Orn,
+                Eor,
+                Eon,
+                Ands,
+                Bics,
+                Alu::Add,
+                Adds,
+                Alu::Sub,
+                Subs,
+            ] {
+                case(Ins::Alu(o, w, X1, a, X25));
+                case(Ins::Alu(o, w, a, X2, X3));
+                for s in SHIFTS {
+                    if s is Ror && o is Alu::Add | Adds | Alu::Sub | Subs { continue };
+                    case(AluShift(o, w, X17, X4, a, s, 5));
+                    if w == X { case(AluShift(o, w, X17, a, X4, s, 63)) }
+                }
+            };
+            for s in SHIFTS {
+                case(Ins::Shift(s, w, X5, a, X6));
+                case(Ins::Shift(s, w, a, X7, X8));
+                for k in [1u8, 7, 31] { case(ShiftImm(s, w, X8, a, k)) };
+                if w == X { for k in [32u8, 63] { case(ShiftImm(s, w, a, X9, k)) } }
+            };
+            case(Ins::MulAdd(w, X1, a, X3, X4));
+            case(Ins::MulSub(w, a, X2, X3, X28));
+            for signed in [false, true] {
+                case(Ins::Div(signed, w, X10, a, X11));
+                for v in [B, H] { case(Extend(signed, v, w, X12, a)) }
+            };
+            for o in [ReverseBits, Swap16, One::Swap, CountZeros] { case(Ins::One(o, w, X13, a)) };
+            for (from, count) in [(0u8, 1u8), (3, 5), (8, 8), (31, 1)] {
+                case(Extract(false, w, X14, a, from, count));
+                case(Extract(true, w, X14, a, from, count))
+            };
+            case(JumpZero(false, w, a, Mark(3)));
+            case(JumpZero(true, w, a, Mark(3)));
+            for k in [0u16, 1, 0xFFFF, 0x8001] {
+                for by in [0u8, 16] {
+                    if by != 0 && k == 0 { continue };
+                    case(MovZeros(w, a, k, by));
+                    // By none, `movn` of these is shown as another.
+                    case(MovOnes(w, a, k, by));
+                    case(MovKeep(w, a, k, by))
+                }
+            }
+        }
+        for c in conds() {
+            for p in [AsIs, PlusOne, Inverted, Negated] { case(Choose(p, c, w, X1, X2, X30)) }
+        }
+        for o in [Alu::Add, Adds, Alu::Sub, Subs] {
+            for k in [0u32, 1, 4095, 4096, 0xFFF000] { case(AddImm(o, w, X6, X26, k)) }
+        }
+        case(AddImm(Alu::Add, w, Sp, Sp, 32));
+        case(AddImm(Alu::Sub, w, Sp, X29, 48));
+        for o in [Alu::And, Orr, Eor, Ands] { masks(o, w) }
+    }
+    for a in REGS {
+        for signed in [false, true] {
+            case(MulLong(signed, X1, a, X2));
+            case(Ins::MulHigh(signed, a, X3, X4))
+        };
+        case(Extend(true, W, X, X9, a));
+        case(Extend(false, W, X, X9, a));
+        case(MovKeep(X, a, 77, 32));
+        case(MovKeep(X, a, 77, 48));
+        case(ThreadBase(a));
+        case(SetThreadBase(a));
+        case(LoadTwo(X1, a, X2, 504));
+        case(StoreTwo(a, X1, Sp, -512));
+        case(Push(X4, a));
+        case(Pop(X19, a))
+    };
+    for k in 0u8..5 { case(Ins::AddTo(X1, Sp, X2, k)) };
+    case(MovSp(Sp, X29));
+    case(MovSp(X29, Sp))
+}
+
+// Every constant of a logical instruction whose run is of one of a few lengths, at a few turns.
+fn masks(o: Alu, w: Width) with Cases {
+    for size in [2u32, 4, 8, 16, 32, 64] {
+        if w == W && size == 64 { continue };
+        for count in [1u32, 2, 3, 5, 8, 13, 31, 33, 62, 63] {
+            if size <= count { continue };
+            for turn in [0u32, 1, 2, 7, 11, 31, 40, 63] {
+                if size <= turn { continue };
+                let run = (1u64 << (u64::from(count) & 63)) -% 1;
+                let (up, down) = (u64::from(turn) & 63, u64::from(size -% turn) & 63);
+                let part = if turn == 0 { run } else { run << (up & 63) | run >> (down & 63) };
+                if size < 64 { part &= (1u64 << (u64::from(size) & 63)) -% 1 };
+                let n = part;
+                let at = size;
+                while at < 64 {
+                    n |= n << (u64::from(at) & 63);
+                    at *%= 2
+                };
+                if w == W { n &= 0xFFFF_FFFF };
+                case(BitsImm(o, w, X1, X2, n))
+            }
+        }
+    }
+}
+
+fn memory() with Cases {
+    for w in WIDTHS {
+        places(w.bytes(), |m| {
+            case(Ins::Load(w, X1, m));
+            case(Ins::Store(w, m, X27));
+            case(Ins::Store(w, m, Zr));
+            if w is B | H { case(LoadSign(w, W, X3, m)) };
+            if w != X { case(LoadSign(w, X, X3, m)) }
+        });
+        case(LoadAcquire(w, X1, X2));
+        case(StoreRelease(w, X3, X4));
+        case(LoadWatch(w, X5, X6));
+        case(StoreWatch(w, X7, X8, X9))
+    }
+    places(8, |m| {
+        if arm64::ins::is_unscaled(8, m) { return };
+        case(Ins::Prefetch(false, m));
+        case(Ins::Prefetch(true, m))
+    });
+    for n in [1u32, 2, 4, 8, 16] {
+        for v in VECS {
+            places(n, |m| {
+                case(LoadVec(n, v, m));
+                case(StoreVec(n, m, v))
+            })
+        }
+    }
+    for i in [Barrier(false), Barrier(true), Ret, Ins::Trap, Syscall, Pause] { case(i) };
+    for g in REGS {
+        if g is Zr { continue };
+        case(JumpTo(g));
+        case(CallTo(g));
+        case(Page(g, Sym(1), 0));
+        case(AddLow(g, X1, Sym(1), 0));
+        case(Ins::SlotPage(g, Sym(2)));
+        case(SlotLoad(g, X2, Sym(2)));
+        case(LeaMark(g, Mark(3)));
+        case(Ins::OwnHigh(g, X3, Sym(4)));
+        case(Ins::OwnLow(g, X4, Sym(4)))
+    };
+    for c in conds() { case(JumpIf(c, Mark(3))) };
+    case(Ins::Jump(Mark(3)));
+    case(Ins::Call(Sym(1)))
+}
+
+fn floats() with Cases {
+    for r in [Single, Double] {
+        for v in VECS {
+            for o in [FMulF, FDivF, FAddF, FSubF, FMaxF, FMinF, FMaxNum, FMinNum] {
+                case(Ins::Float2(o, r, v, Vec(1), Vec(2)));
+                case(Ins::Float2(o, r, Vec(3), v, Vec(4)));
+                case(Ins::Float2(o, r, Vec(5), Vec(6), v))
+            };
+            for o in [Copied, Absolute, Negated1, Root, Up, Down, Toward0, Away] {
+                case(Ins::Float1(o, r, v, Vec(7)));
+                case(Ins::Float1(o, r, Vec(8), v))
+            };
+            case(Resize(r, v, Vec(9)));
+            case(FusedAdd(r, v, Vec(1), Vec(2), Vec(3)));
+            case(FusedAdd(r, Vec(1), Vec(2), Vec(3), v));
+            case(FCmp(r, v, Vec(10)));
+            case(FCmp(r, Vec(11), v));
+            for w in [W, X] {
+                for signed in [false, true] {
+                    case(FromInt(signed, r, w, v, X21));
+                    case(ToInt(signed, r, w, X22, v))
+                }
+            }
+        };
+        for c in conds() { case(FChoose(c, r, Vec(1), Vec(2), Vec(3))) }
+    }
+    for v in VECS {
+        for w in [W, X] {
+            case(FromBits(w, v, X30));
+            case(ToBits(w, X30, v))
+        }
+    }
+}
+
+fn vectors() with Cases {
+    for q in [false, true] {
+        for w in WIDTHS {
+            for o in [
+                VAdd,
+                VSub,
+                VEq,
+                VGtS,
+                VGeS,
+                VGtU,
+                VGeU,
+                VSatAddS,
+                VSatAddU,
+                VSatSubS,
+                VSatSubU,
+                VShiftS,
+                VShiftU,
+                VPairs,
+            ] {
+                if w == X && !q { continue };
+                case(Ins::Lanes3(o, q, w, Vec(1), Vec(20), Vec(31)))
+            };
+            for o in [VMul, VMaxS, VMinS, VMaxU, VMinU] {
+                if w == X { continue };
+                case(Ins::Lanes3(o, q, w, Vec(1), Vec(20), Vec(31)))
+            };
+            for o in [VLeading, VNeg, VLess0, VRev64] {
+                if w == X && (o is VLeading | VRev64 || !q) { continue };
+                case(Ins::Lanes2(o, q, w, Vec(1), Vec(30)))
+            };
+            for o in [Sum, MaxS1, MinS1, MaxU1, MinU1] {
+                if w == X || w == W && !q { continue };
+                case(Ins::Across(o, q, w, Vec(2), Vec(29)))
+            };
+            if !q && w != X {
+                case(Ins::Lanes2(VNarrow, q, w, Vec(3), Vec(28)));
+                case(Ins::Lanes2(VNarrowS, q, w, Vec(3), Vec(28)));
+                case(Ins::Lanes2(VNarrowU, q, w, Vec(3), Vec(28)));
+                for k in [0u8, 3] {
+                    case(Ins::LanesShift(VLongS, q, w, Vec(3), Vec(28), k));
+                    case(Ins::LanesShift(VLongU, q, w, Vec(3), Vec(28), k))
+                }
+            };
+            if q || w != X {
+                for k in [1u8, 7] {
+                    for o in [VShl, VShrS, VShrU] {
+                        case(Ins::LanesShift(o, q, w, Vec(4), Vec(27), k))
+                    }
+                };
+                for o in [Zip1, Zip2, Even, Odd] {
+                    case(Ins::Weave(o, q, w, Vec(5), Vec(26), Vec(6)))
+                };
+                case(Ins::Splat(q, w, Vec(7), X25));
+                case(SplatLane(q, w, Vec(7), Vec(25), 1))
+            };
+            if w != X {
+                case(Ins::Lanes2(VPairsLong, q, w, Vec(2), Vec(11)));
+                for signed in [false, true] {
+                    case(MulLanes(signed, q, w, Vec(8), Vec(24), Vec(9)))
+                }
+            }
+        }
+        for o in [VAnd, VBic, VOrr, VOrn, VEor, VSelect] {
+            case(Ins::Lanes3(o, q, B, Vec(1), Vec(20), Vec(31)))
+        };
+        for o in [VNot, VBits, VCount, VRev16] { case(Ins::Lanes2(o, q, B, Vec(1), Vec(30))) };
+        for w in [B, H] { case(Ins::Lanes2(VRev32, q, w, Vec(1), Vec(30))) };
+        for w in [W, X] {
+            if w == X && !q { continue };
+            for o in [VFAdd, VFSub, VFMul, VFDiv, VFMaxNum, VFMinNum, VFEq, VFGe, VFGt, VFMulAdd] {
+                case(Ins::Lanes3(o, q, w, Vec(1), Vec(20), Vec(31)))
+            };
+            for o in [
+                VFAbs,
+                VFNeg,
+                VFRoot,
+                VFUp,
+                VFDown,
+                VFToward0,
+                VFAway,
+                VToS,
+                VToU,
+                VFromS,
+                VFromU,
+            ] { case(Ins::Lanes2(o, q, w, Vec(1), Vec(30))) }
+        };
+        case(Look(q, Vec(1), Vec(2), Vec(23)))
+    }
+    case(Ins::Lanes2(VFLong, true, X, Vec(1), Vec(30)));
+    case(Ins::Lanes2(VFShort, true, X, Vec(1), Vec(30)));
+    for w in WIDTHS {
+        for k in 0u8..match w {
+            B => 16,
+            H => 8,
+            W => 4,
+            X => 2,
+        } {
+            case(PutLane(w, Vec(10), k, X22));
+            case(MoveLane(w, Vec(3), k, Vec(17), 1));
+            case(MoveLane(w, Vec(17), 0, Vec(3), k));
+            case(GetLane(w, X22, Vec(10), k))
+        }
+    };
+    for k in [0u8, 1, 15] { case(Slide(Vec(1), Vec(2), Vec(3), k)) };
+    for v in VECS {
+        case(Zeros(v));
+        case(Ones(v))
+    }
+}
+
+fn all() with Cases {
+    integers();
+    memory();
+    floats();
+    vectors()
+}
+
+handler Print for Cases with Stdout {
+    fn case(i) {
+        println(f"{i}\t{encode(i).0:08x}")
+    }
+}
+
+// Counts the cases and mixes their words into one number (FNV-1a).
+handler Digest(mut count: &mut usize, mut sum: &mut u64) for Cases {
+    fn case(i) {
+        *self.count +%= 1;
+        *self.sum = (*self.sum ^ u64::from(encode(i).0)) *% 0x100_0000_01B3
+    }
+}
+
+fn digest() -> (usize, u64) {
+    let (count, sum) = (0usize, 0xCBF2_9CE4_8422_2325u64);
+    with Digest(&mut count, &mut sum) { all() };
+    (count, sum)
+}
+
+fn main() with Alloc, Env, Stdout {
+    if arg(0).is_some() {
+        let (count, sum) = digest();
+        return println(f"{count} {sum:#x}")
+    };
+    with Print;
+    all()
+}
+
+#[test]
+fn encodes_as_llvm_does() with Alloc, Panic {
+    assert_eq(digest(), (4498, 0xDDA5_38E5_3FDE_D1A8))
+}

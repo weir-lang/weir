@@ -1,0 +1,71 @@
+// `place::Sources` against a walk of the text from its start.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose};
+use std::string::{String};
+use std::test::{assert_eq};
+use place::{Loc, Place, Sources};
+
+const PIECES: [Str; 8] = ["a", "\n", "é", "\n\n", "x y", "—", "\u{1F600}", "\r\n"];
+
+fn drawn() -> String with Random, Alloc, Panic {
+    let s = String::new();
+    if below(4) == 0 { s.push_str("\u{FEFF}") };
+    for _ in 0..below(30) { s.push_str(*choose(&PIECES).expect("a piece")) };
+    s
+}
+
+// The line and the column of byte `at`, as a reader counts them; the mark at the start is none.
+fn counted(text: &[u8], at: usize) -> (u32, u32) with Panic {
+    let (line, col) = (1u32, 1u32);
+    let from = if text.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    for i in from..at {
+        if text[i] == b'\n' {
+            line += 1;
+            col = 1
+        } else if text[i] & 0xC0 != 0x80 {
+            col += 1
+        }
+    };
+    // The bytes of a character after its first are of it.
+    if at < text.len() && text[at] & 0xC0 == 0x80 { col -= 1 };
+    (line, col)
+}
+
+#[test]
+fn a_byte_is_at_the_line_and_column_a_reader_counts() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..200 {
+        let s = drawn();
+        let text = s.as_bytes().to_buf();
+        let all = Sources::new();
+        // Not the first file, so its row tells.
+        all.add(String::from_str("other"), b"a\nb".to_buf(), false);
+        let file = all.add(String::from_str("p"), text.clone(), false);
+        for at in 0..text.len() + 1 {
+            if at < text.len() && text[at] & 0xC0 == 0x80 { continue };
+            // Within the mark there is no place.
+            if text.starts_with(b"\xEF\xBB\xBF") && at < 3 { continue };
+            let b = u32::try_from(at).expect("a small text");
+            let Loc { line, col } = all.loc(Place { file, lo: b, hi: b });
+            assert_eq((line, col), counted(&text, at));
+            assert_eq(all.at(file).offset(Loc { line, col }), Some(b))
+        }
+        let lines = 0u32;
+        for l in text.split(b'\n') {
+            lines += 1;
+            let l = if lines == 1 { l.strip_prefix(b"\xEF\xBB\xBF") ?? l } else { l };
+            assert_eq(all.at(file).line_text(lines), Some(l))
+        }
+        assert_eq(all.at(file).line_text(lines + 1), None);
+        assert_eq(all.at(file).offset(Loc { line: lines + 1, col: 1 }), None);
+        assert_eq(all.at(file).offset(Loc { line: 0, col: 0 }), None)
+    }
+}
+
+#[test]
+fn a_column_past_a_lines_end_is_its_end() with Alloc, Panic {
+    let all = Sources::new();
+    let file = all.add(String::from_str("p"), b"ab\ncd".to_buf(), false);
+    assert_eq(all.at(file).offset(Loc { line: 1, col: 9 }), Some(2));
+    assert_eq(all.at(file).offset(Loc { line: 2, col: 9 }), Some(5))
+}

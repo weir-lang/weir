@@ -12,78 +12,50 @@
 // Either way nothing is printed on stdout: a program is compiled whole or not at all.
 //
 // Everything is on the heap, the trees until they are flattened.
+use std::buf::{Buf};
 use std::env::{arg};
-use std::fs::{Blocking, named};
 use std::string::{eprintln};
-use std::utf8::{valid_up_to};
-use front::{parsed};
-use native::check::{Fault};
+use entry::{Faults, Outside, Unparsed};
+use entry;
+use many::{Alone};
+use native::options::{Options};
 use native::program::{compiled, index};
-use parse::{Diag};
-use refuse::{Refuse, refuse};
 
-handler Report for Diag -> ExitCode with Stderr {
-    tail fn error(lo, hi, msg) {
-        eprintln(f"error {lo} {hi} {msg}")
-    }
-    fn stop() {
-        ExitCode::FAILURE
-    }
-}
-
-handler Outside for Refuse -> ExitCode with Stderr {
-    fn outside(what, unit) {
-        if unit.is_empty() {
-            eprintln(f"outside the slice: {what}")
-        } else {
-            eprintln(f"outside the slice: {what} in `{unit}`")
-        }
-    }
-    fn stop() {
-        ExitCode { code: 2 }
-    }
-}
-
-// Counts the faults of the mid-level code, printing each.
-handler Faults(mut count: &mut usize) for Fault with Stderr {
-    fn wrong(f, name, at, what) {
-        *self.count +%= 1;
-        eprintln(f"compile: function {f} `{name}`, instruction {at}: {what}")
-    }
-}
-
-fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
-    let checked = if let Some(a) = arg(0) { a.as_bytes() == b"--check" } else { false };
-    let Some(path) = arg(if checked { 1 } else { 0 }) else {
-        eprintln(f"usage: compile [--check] <file.w>");
-        return ExitCode::FAILURE
-    };
-    let read = with Blocking {
-        match named(path.as_bytes()) {
-            Ok((d, rest)) => d.read_all(rest),
-            Err(e) => Err(e),
-        }
-    };
-    let Ok(src) = read else {
-        eprintln(f"compile: cannot read the file");
-        return ExitCode::FAILURE
-    };
-    if valid_up_to(src.as_bytes()) < src.len() {
-        eprintln(f"compile: the file is not UTF-8");
-        return ExitCode::FAILURE
-    };
-    with Outside;
-    with Report;
+// The IR of the program at `path`, or how the run ends without one.
+fn ir(path: &[u8], checked: Bool) -> Result<Buf<u8>, ExitCode> with
+    Sys,
+    Lock,
+    Alloc,
+    Panic,
+    Stderr,
+{
+    with Outside("compile");
+    with Unparsed("compile");
+    with Alone;
     let (idx, types) = {
-        let prog = parsed(src.as_bytes());
-        if !prog.uses.is_empty() {
-            refuse("a `use` (`weir elaborate` prints a program whole),", b"")
+        let Some((prog, texts)) = entry::core("compile", path) else {
+            return Err(ExitCode::FAILURE)
         };
-        index(&mut prog)
+        index(&mut prog, &texts)
     };
     let faults: usize = 0;
-    let ir = with Faults(&mut faults) { compiled(&idx, types, checked) };
-    if faults != 0 { return ExitCode { code: 3 } };
-    Stdout.write_bytes(&ir);
-    ExitCode::SUCCESS
+    let (ir, _) = with Faults("compile", &mut faults) {
+        compiled(&idx, types, &Options::plain(checked))
+    };
+    if faults != 0 { Err(ExitCode { code: 3 }) } else { Ok(ir) }
+}
+
+fn main() -> ExitCode with Sys, Env, Lock, Alloc, Panic, Stdout, Stderr {
+    let checked = arg(0).is_some_and(|a| a.as_bytes() == b"--check");
+    let Some(path) = arg(if checked { 1 } else { 0 }) else {
+        eprintln("usage: compile [--check] <file.w>");
+        return ExitCode::FAILURE
+    };
+    match ir(&path, checked) {
+        Ok(ir) => {
+            Stdout.write_bytes(&ir);
+            ExitCode::SUCCESS
+        },
+        Err(code) => code,
+    }
 }

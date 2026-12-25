@@ -1,0 +1,88 @@
+// Programs drawn at random (`native::drawn`) made for A64, each with what `native::model` says that it
+// prints, for qemu to run: `selfhost/x86/same_test.weir` does the same against a machine of its own.
+//
+//   drawn_arm64 <seed> <count> <plain|long|lanes> <prefix> <the runtime's objects>..
+//
+// writes <prefix><n>, the program, <prefix><n>o, the same made shorter, and <prefix><n>.want.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::fs::{Blocking, named};
+use std::rand::{Xoshiro, XoshiroRandom};
+use std::result::{catch};
+use std::string::{String, println};
+use many::{Alone};
+use native::drawn::{Kinds, program};
+use native::mir::{FunId, Inst, Mir, Rt};
+use native::model::{World, run};
+use opt::program::{shortened};
+use machine::build::{assembled, linked, whole};
+use machine::elf::{relocatable};
+
+fn written(path: &[u8], b: &[u8]) with Sys, Panic {
+    with Blocking;
+    let (d, rest) = named(path).expect("a path");
+    d.write_all(rest, b).expect("a file")
+}
+
+fn made(m: &Mir, f: FunId, rt: &Buf<Buf<u8>>, to: &String) with
+    Sys,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let files: Buf<Buf<u8>> = Buf::new();
+    let o = {
+        with Alone;
+        assembled(Aarch64, m, Some((f, "init")), false)
+    };
+    files.push(relocatable(&o));
+    for r in rt { files.push(r.clone()) };
+    match linked(Aarch64, files) {
+        Ok(b) => written(to.as_bytes(), &b),
+        Err(_) => Panic.panic("it does not link"),
+    }
+}
+
+fn main() with Sys, Lock, Env, Alloc, Panic, Stdout {
+    let number = |k: usize| {
+        arg(k).and_then(|a| a.as_bytes().parse_usize().ok()).expect("a number")
+    };
+    let (seed, count) = (number(0), number(1));
+    let kinds = match arg(2).expect("a kind").as_bytes() {
+        b"long" => Kinds { steps: 80 },
+        b"lanes" => Kinds { lanes: true },
+        _ => Kinds {},
+    };
+    let to = arg(3).expect("a prefix");
+    let rt: Buf<Buf<u8>> = Buf::new();
+    let k = 4usize;
+    while let Some(path) = arg(k) {
+        rt.push(whole(&path).expect("an object of the runtime's"));
+        k += 1
+    };
+    with XoshiroRandom(Xoshiro::seed(seed.wrap::<u64>()));
+    for n in 0..count {
+        let (m, f) = program(kinds);
+        // Which are signed the model does not keep.
+        for i in m.code.iter_mut() {
+            if let Inst::Runtime(v, Rt::OutInt, a) = *i { *i = Inst::Runtime(v, Rt::OutUint, a) }
+        };
+        let w = catch(|| {
+            let w = World::new(&m, true);
+            let floor = w.free;
+            run(&m, &mut w, f, &[], floor);
+            w
+        });
+        let Ok(w) = w else { continue };
+        let want = String::new();
+        for h in &w.heard { want.push_fmt(f"{h}") };
+        written(String::from_fmt(f"{to}{n}.want").as_bytes(), want.as_bytes());
+        made(&m, f, &rt, &String::from_fmt(f"{to}{n}"));
+        {
+            with Alone;
+            shortened(&mut m, Some(f))
+        };
+        made(&m, f, &rt, &String::from_fmt(f"{to}{n}o"))
+    };
+    println(f"{count}")
+}

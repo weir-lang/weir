@@ -1,0 +1,171 @@
+// Diagnostics read back from `weir check --format json` and printed again: what tests the layouts of
+// selfhost/diag.weir against the ones they follow.
+//
+//   weir check --format json p.weir > p.json; ./shown human p.json 2> p.txt
+//
+// The files the diagnostics name are read under the directory it runs in; one not there is named and
+// not shown.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::fs::{Blocking, Dir, cwd, named};
+use std::json::{Json, from_slice};
+use std::string::{String, ToBuf, eprintln};
+use check::report::{Rule};
+use diag::{Cause, Diagnostic, Edit, Error, Fix, FixClass, Layout, Note, Warning, render};
+use place::{Loc, Place, Sources};
+
+// The codes that are no `Rule`'s, whose names a diagnostic holds as literals.
+const CODES: [Str; 39] = [
+    "R-AllocNoSuspend",
+    "R-BoundSupply",
+    "R-Ceiling",
+    "R-DepCycle",
+    "R-DepName",
+    "R-DepSource",
+    "R-Envelope",
+    "R-Envelope-Decl",
+    "R-FFI-Unwind",
+    "R-Lock",
+    "R-Migrate",
+    "R-Owner",
+    "R-ShapeStable",
+    "R-ShareCap",
+    "R-SharedState",
+    "R-Spawn",
+    "R-UnsafeDep",
+    "S-Builtin",
+    "S-Cap",
+    "S-Coherence",
+    "S-EffectGeneric",
+    "S-Forward",
+    "S-Inline",
+    "S-ManualMap",
+    "S-Match",
+    "S-Module",
+    "S-Name",
+    "S-Parse",
+    "S-Test",
+    "S-Type",
+    "S-Unsafe",
+    "S-UnusedHandler",
+    "S-UnusedImport",
+    "S-UnusedItem",
+    "S-UnusedMut",
+    "S-UnusedVar",
+    "S-Unwind",
+    "W-ClosureBorrow",
+    "W-Parse",
+];
+
+fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
+    let (Some(layout), Some(path)) = (arg(0), arg(1)) else {
+        eprintln("usage: shown human|short|json <file.json>");
+        return ExitCode::FAILURE
+    };
+    let layout = match layout.as_bytes() {
+        b"human" => Layout::Human,
+        b"short" => Layout::Short,
+        _ => Layout::Json,
+    };
+    with Blocking;
+    let dir = cwd().expect("a working directory");
+    let (at, rest) = named(path.as_bytes()).expect("a path");
+    let text = at.read_all(rest).expect("the file");
+    let Ok(whole) = from_slice(&text) else { Panic.panic("the file is no JSON") };
+    let texts = Sources::new();
+    let ds: Buf<Diagnostic> = Buf::new();
+    for d in list(&whole, b"diagnostics") { ds.push(read(&dir, &mut texts, d)) };
+    let out: Buf<u8> = Buf::new();
+    {
+        with ToBuf(&mut out);
+        render(&ds, layout, &texts)
+    };
+    Stdout.write_bytes(&out);
+    ExitCode::SUCCESS
+}
+
+fn read(dir: &Dir, texts: &mut Sources, d: &Json) -> Diagnostic with Sys, Alloc, Panic {
+    let code = code_of(string(d, b"code"));
+    let at = place(dir, texts, d, b"primary");
+    let notes: Buf<Note> = Buf::new();
+    for n in list(d, b"notes") {
+        notes.push(Note { at: place(dir, texts, n, b"location"), text: owned(n, b"message") })
+    };
+    let causes: Buf<Cause> = Buf::new();
+    for c in list(d, b"chain") {
+        let code = code_of(string(c, b"code"));
+        let at = place(dir, texts, c, b"location");
+        causes.push(Cause { at, code, text: owned(c, b"message") })
+    };
+    let fixes: Buf<Fix> = Buf::new();
+    for f in list(d, b"fixes") {
+        let edits: Buf<Edit> = Buf::new();
+        for e in list(f, b"edits") {
+            edits.push(Edit { at: place(dir, texts, e, b"location"), text: owned(e, b"new_text") })
+        };
+        let class = if string(f, b"class") == b"suggestion" {
+            FixClass::Suggestion
+        } else {
+            FixClass::Applicable
+        };
+        fixes.push(Fix { class, title: owned(f, b"title"), edits })
+    };
+    let severity = if string(d, b"severity") == b"error" { Error } else { Warning };
+    Diagnostic { code, severity, at, text: owned(d, b"message"), notes, causes, fixes }
+}
+
+fn code_of(name: &[u8]) -> Str with Panic {
+    for c in &CODES { if c.as_bytes() == name { return *c } };
+    comptime for v in variants::<Rule>() {
+        let rule: Rule = [v] {};
+        if rule.name().as_bytes() == name { return rule.name() }
+    };
+    Panic.panic("a code this does not list")
+}
+
+// The place member `k` of `j` is, its file read where it is new.
+fn place(dir: &Dir, texts: &mut Sources, j: &Json, k: &[u8]) -> Place with Sys, Alloc, Panic {
+    let l = j.get(k).expect("a place");
+    let name = string(l, b"file");
+    let file = file_of(dir, texts, name);
+    let from = Loc { line: number(l, b"line"), col: number(l, b"col") };
+    let to = Loc { line: number(l, b"end_line"), col: number(l, b"end_col") };
+    let s = texts.at(file);
+    let (Some(lo), Some(hi)) = (s.offset(from), s.offset(to)) else {
+        Panic.panic("a place outside its file")
+    };
+    Place { file, lo, hi }
+}
+
+fn file_of(dir: &Dir, texts: &mut Sources, name: &[u8]) -> u32 with Sys, Alloc, Panic {
+    for i in 0u32..u32::try_from(texts.count()).expect("few files") {
+        if texts.at(i).name.as_bytes() == name { return i }
+    };
+    let owned = String::from_utf8_lossy(name);
+    with Blocking;
+    if name.ends_with(b".iface") { return texts.named(owned, Buf::new()) };
+    // Of std's, which are named as the ones `weir` carries.
+    let at: Buf<u8> = Buf::new();
+    at.extend_from_str(if name.starts_with(b"<std>/") { "std/" } else { "" });
+    at.extend_from_slice(name.strip_prefix(b"<std>/") ?? name);
+    match dir.read_all(&at) {
+        Ok(text) => texts.add(owned, text, false),
+        Err(_) => texts.named(owned, Buf::new()),
+    }
+}
+
+fn list(j: &Json, k: &[u8]) -> &{j} Buf<Json> with Panic {
+    j.get(k).expect("a member").as_array().expect("a list")
+}
+
+fn string(j: &Json, k: &[u8]) -> &{j} [u8] with Panic {
+    j.get(k).expect("a member").as_str().expect("a string").as_bytes()
+}
+
+fn owned(j: &Json, k: &[u8]) -> String with Alloc, Panic {
+    String::from_utf8_lossy(string(j, k))
+}
+
+fn number(j: &Json, k: &[u8]) -> u32 with Panic {
+    u32::try_from(j.get(k).expect("a member").as_u64().expect("a number")).expect("a small one")
+}

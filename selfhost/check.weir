@@ -1,7 +1,10 @@
 // The checker: reads `.w` files and prints, for each, the rules it breaks (docs/core.md) and where,
-// one `rule line` a line, by line and then by rule, each once.
+// one `rule line` a line, by line and then by rule, each once; with `--columns` first, one
+// `rule line:column`; with `--short` first, each with its words as `weir check --format short` does.
 //
 //   weir build -O selfhost/check.weir -o check && ./check p.w
+//
+// What a file's `use` lines import is read from `std/`, under the directory this runs in.
 //
 // It judges some of the rules (check/report.weir `Rule`), and what it does not judge of a program it
 // names on stderr. `weir check` alone says whether a program is accepted (design decision 20).
@@ -11,32 +14,36 @@
 // `= <file> <exit>`.
 use std::buf::{Buf};
 use std::env::{arg};
-use std::fs::{Blocking, cwd};
-use std::string::{eprintln, println};
-use std::utf8::{valid_up_to};
-use check::program::{check};
-use check::report::{Report, Rule};
-use front::{lined};
+use std::string::{Fmt, String, ToBuf, eprintln, println};
+use ast::{Program};
+use check::items::{rooted};
+use check::program::{check_knowing};
+use check::report::{Found, Kept, Rule, diagnostics};
+use diag::{Diagnostic, Layout, render};
+use elab::cx;
+use elab::heads::{Heads, bodies, heads};
+use elab::lose::{Every};
+use entry;
+use entry::{Here};
+use front::{placed};
 use parse::{Diag};
+use cores::{threads};
+use many::{Many, Threaded};
+use place::{Loc, Place, Sources};
 use refuse::{Refuse};
+use rounds;
 
 struct Wrong: forget copy {
-    line: u32,
+    at: Loc,
     rule: Rule,
 }
 
-// Keeps each report once.
-handler Kept(out: &mut Buf<Wrong>) for Report with Alloc {
-    fallible fn wrong(rule, line) {
-        for w in &*self.out { if w.rule == rule && w.line == line { return } };
-        self.out.push(Wrong { line, rule })
-    }
-    fallible fn unit(_name) {}
-}
-
-handler Unparsed for Diag -> Bool with Stderr {
-    tail fn error(lo, hi, msg) {
-        eprintln(f"error {lo} {hi} {msg}")
+// Answers `false` for a text that does not parse.
+handler Unparsed(faults: &mut Buf<Diagnostic>) for Diag -> Bool with Alloc, Panic {
+    fallible fn error(lo, hi, msg) {
+        let of = |n: usize| u32::try_from(n).expect("a text is under 4 GiB");
+        let at = Place { file: 0, lo: of(lo), hi: of(hi) };
+        self.faults.push(Diagnostic::error("W-Parse", at, &String::from_utf8_lossy(msg)))
     }
     fn stop() {
         false
@@ -54,66 +61,123 @@ handler Unjudged(mut count: &mut usize) for Refuse -> Bool with Stderr {
     }
 }
 
+// What is printed of each fault.
+enum How: forget copy {
+    // `rule line`, `rule line:column`.
+    Lines,
+    Columns,
+    // As `weir check --format short` does.
+    Short,
+}
+
 const BROKEN: u8 = 1;
 const PARTLY: u8 = 2;
 const UNREAD: u8 = 3;
 
-fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
-    let several = arg(1).is_some();
+fn main() -> ExitCode with Sys, Threads, Env, Lock, Alloc, Panic, Stdout, Stderr {
+    with Threaded(threads());
+    let how = match arg(0) {
+        Some(a) if a.as_bytes() == b"--columns" => How::Columns,
+        Some(a) if a.as_bytes() == b"--short" => How::Short,
+        _ => How::Lines,
+    };
+    let k: usize = if how is How::Lines { 0 } else { 1 };
+    let first = k;
+    let several = arg(k + 1).is_some();
     let worst: u8 = 0;
-    let k = 0usize;
     while let Some(path) = arg(k) {
         k += 1;
-        let read = with Blocking {
-            match cwd() {
-                Ok(d) => d.read_all(path.as_bytes()),
-                Err(e) => Err(e),
-            }
+        let src = entry::text("check", &path) ?? return ExitCode { code: UNREAD };
+        let out: Buf<u8> = Buf::new();
+        let code = {
+            with ToBuf(&mut out);
+            judged(String::from_utf8_lossy(&path), src, how)
         };
-        let Ok(src) = read else {
-            eprintln(f"check: cannot read `{path}`");
-            return ExitCode { code: UNREAD }
-        };
-        if valid_up_to(src.as_bytes()) < src.len() {
-            eprintln(f"check: `{path}` is not UTF-8");
-            return ExitCode { code: UNREAD }
-        };
-        let wrongs: Buf<Wrong> = Buf::new();
-        let code = judged(src.as_bytes(), &mut wrongs);
-        wrongs.sort_by_key(|w| (w.line, w.rule.ordinal()));
         if several { println(f"= {path} {code}") };
-        for w in &wrongs { println(f"{w.rule.name()} {w.line}") };
+        Stdout.write_bytes(&out);
         worst = worst.max(code)
     };
-    if k == 0 {
-        eprintln(f"usage: check <file.w> …");
+    if k == first {
+        eprintln(f"usage: check [--columns|--short] <file.w> …");
         return ExitCode { code: UNREAD }
     };
     ExitCode { code: if several { 0 } else { worst } }
 }
 
-// What `src` breaks, in `wrongs`, and the exit it earns.
-fn judged(src: &[u8], wrongs: &mut Buf<Wrong>) -> u8 with Alloc, Panic, Stderr {
-    let left: usize = 0;
-    let whole = {
-        with Unjudged(&mut left);
-        with Unparsed;
-        with Kept(wrongs);
-        let prog = lined(src);
-        if prog.uses.is_empty() {
-            check(&mut prog)
-        } else {
-            outside(b"a `use` (`weir elaborate` prints a program whole)", b"")
-        };
+// Prints what `src`, the text of `path`, breaks as `how` says, and the exit it earns.
+fn judged(path: String, src: Buf<u8>, how: How) -> u8 with
+    Many,
+    Sys,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Stderr,
+    Fmt,
+{
+    let texts = Sources::new();
+    texts.add(path, src, false);
+    let unread: Buf<Diagnostic> = Buf::new();
+    let read: Option<Program> = None;
+    with Unparsed(&mut unread) {
+        read = Some(placed(&texts.at(0).text, 0));
         true
     };
-    if !whole {
-        UNREAD
-    } else if !wrongs.is_empty() {
-        BROKEN
-    } else if left != 0 {
-        PARTLY
-    } else {
-        0
-    }
+    let Some(prog) = read else {
+        if how is How::Short {
+            render(&unread, Layout::Short, &texts)
+        } else {
+            let why: Buf<u8> = Buf::new();
+            { with ToBuf(&mut why) { render(&unread, Layout::Short, &texts) } };
+            Stderr.write_bytes(&why)
+        };
+        return UNREAD
+    };
+    let left: usize = 0;
+    let told: Buf<Found> = Buf::new();
+    {
+        with Unjudged(&mut left) {
+            with Here("");
+            with Every;
+            let std = if prog.uses.is_empty() {
+                Heads::none()
+            } else {
+                heads(&mut cx::Cx::new(), &prog.uses)
+            };
+            told = rounds::judged(
+                &mut prog,
+                &mut std,
+                &rounds::library(&texts),
+                |p, lines| rounds::ran(p, lines, |p| {
+                    with rounds::Unread;
+                    Heads::of(bodies(&mut cx::Cx::new(), &p.uses))
+                }),
+                |p, std, e| check_knowing(p, std, e),
+            );
+            with Kept(&mut told, 0, false) { rooted(&prog) };
+            true
+        }
+    };
+    let broken = !told.is_empty();
+    if how is How::Short {
+        render(&diagnostics(told, &prog, &texts, false), Layout::Short, &texts);
+        return if broken { BROKEN } else if left != 0 { PARTLY } else { 0 }
+    };
+    // By place and then by rule, each once.
+    let wrongs: Buf<Wrong> = Buf::new();
+    for f in &told {
+        // What is told of a file without an item stands at its start.
+        let at = prog.places.get(f.at).map(|p| texts.loc(p)) ?? Loc { line: 1, col: 1 };
+        let at = if how is How::Columns { at } else { Loc { col: 0, ..at } };
+        wrongs.push(Wrong { at, rule: f.rule })
+    };
+    wrongs.sort_by_key(|w| (w.at.line, w.at.col, w.rule.ordinal()));
+    wrongs.dedup_by_key(|w| (w.at.line, w.at.col, w.rule));
+    for w in &wrongs {
+        if how is How::Columns {
+            f"{w.rule.name()} {w.at}\n".fmt()
+        } else {
+            f"{w.rule.name()} {w.at.line}\n".fmt()
+        }
+    };
+    if broken { BROKEN } else if left != 0 { PARTLY } else { 0 }
 }

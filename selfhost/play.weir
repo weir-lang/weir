@@ -1,0 +1,202 @@
+// What the playground's page asks of the toolchain (playground/web/play/engine.js): the commands over
+// a program, by the arguments `weir` takes, and two questions about a place in one, `hover` and
+// `definition`, each with a file, a line and a column as an editor counts them.
+//
+// It runs as a WebAssembly module, once for each question, over files in memory. No program runs
+// beside it, so a binary is not made here. What a command found wrong with the program is left in
+// `found.json` too, as `weir check --format json` prints it.
+//
+//   ./wasm -Os selfhost/play.weir -o playground/web/play/weir_self.wasm
+use std::buf::{Buf};
+use std::env::{args};
+use std::result::{catch};
+use std::string::{String, ToBuf, eprintln, print, println};
+use diag::{Json, render};
+use lsp::answer::{Answer};
+use lsp::by_name::{ByName};
+use lsp::document::{Documents, path_of, uri_of};
+use lsp::features::{answer};
+use lsp::library;
+use lsp::library::{module_file};
+use lsp::protocol::{Ask, Opened};
+use lsp::semantics::{Outcome, Stop, View};
+use lsp::settled::{Unsettled};
+use lsp::text::{Position};
+use many::{Alone};
+use place::{Sources};
+use tool::build::{build};
+use tool::cli::{not_text, read};
+use tool::request::{Request};
+use tool::core::{check, elaborate};
+use tool::exec::{Exec, OnHost};
+use tool::exit::{Exit};
+use tool::explain::{explain};
+use tool::files::{Entry, Files, Kind, OnDisk, join, read_text};
+use tool::home::{root};
+use tool::interface::{interface};
+use tool::query::{query};
+use tool::layout::{fmt};
+use tool::os::{Os};
+use tool::run::{explore, run};
+use tool::toolchain::{Toolchain};
+use tool::whole::{Whole};
+use word::{is_segment};
+
+const FOUND: &[u8] = b"found.json";
+
+fn main() -> ExitCode with Os, Sys, Env, Stdin, Lock, Alloc, Panic, Stdout, Stderr {
+    with OnDisk;
+    with OnHost;
+    let given = args();
+    if let [what, file, line, col] = &given[..] {
+        if what.as_bytes() is b"hover" | b"definition" {
+            let number = |b: &Buf<u8>| b.parse_u32().ok() ?? 0;
+            let at = Position { line: number(line), character: number(col) };
+            return told(what, file, at).code()
+        }
+    };
+    if let Some(a) = not_text(&given) {
+        eprintln(f"weir: argument `{a}` is not UTF-8");
+        return Exit::Refused.code()
+    };
+    let done: Result<Exit, String> = {
+        with Alone;
+        with Whole;
+        with Noted;
+        catch(|| command(read(&given, false)))
+    };
+    match done {
+        Ok(e) => e.code(),
+        Err(m) => {
+            eprintln(f"weir: {m}");
+            Exit::Refused.code()
+        },
+    }
+}
+
+fn command(r: Request) -> Exit with
+    Files,
+    Exec,
+    Toolchain,
+    Env,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String>,
+{
+    match r {
+        Request::Explain(name) => explain(name),
+        Request::Fmt { mode, paths, layout } => fmt(mode, &paths, layout),
+        Request::Check { file, lib, how } => check(&file, lib, how),
+        Request::Elaborate { file, reached, json } => elaborate(&file, reached, json),
+        Request::Build { file, of } => build(&file, &of),
+        Request::Run { file, of } => run(&file, &of, &[]),
+        Request::Explore { file, of } => explore(&file, &of, &[]),
+        Request::Query { file, kind, about } => query(&file, &kind, &about),
+        Request::Interface { file, mode } => interface(&file, &mode),
+        _ => {
+            eprintln("weir: the playground has no such command");
+            Exit::Refused
+        },
+    }
+}
+
+// Keeps what is found wrong with the program a command reads and judges.
+handler Noted for Toolchain with inner: Toolchain, Files, Alloc {alloc: tail}, Panic {
+    fn load(path, text, reads) {
+        let r = inner.load(path, text, reads);
+        if let Ok(l) = &r { note(&l.found, &l.sources) };
+        r
+    }
+    fn judge(l, lib) {
+        inner.judge(l, lib);
+        note(&l.found, &l.sources)
+    }
+    ..inner
+}
+
+fn note(found: &[diag::Diagnostic], of: &Sources) with Files, Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    { with ToBuf(&mut out) { render(found, Json, of) } };
+    let _ = write_file(FOUND, &out);
+}
+
+// ── A place in a program ──
+
+// The files as the server of editors reads them, std's in the directory `std`.
+handler Beside(std: &[u8]): shared cross for library::Files with
+    Alloc {alloc: tail} portable,
+    Os portable,
+{
+    fn text(path) {
+        with OnDisk;
+        read_text(path).ok()
+    }
+    fn std() {
+        Buf::from_slice(self.std)
+    }
+    fn modules(dir) {
+        with OnDisk;
+        let out: Buf<Buf<u8>> = Buf::new();
+        list(dir, b"", &mut out);
+        out
+    }
+}
+
+// Adds the modules in `dir`, each named after `prefix`.
+fn list(dir: &[u8], prefix: &[u8], out: &mut Buf<Buf<u8>>) with Alloc {alloc: tail}, Files {
+    let entries: Buf<Entry> = Buf::new();
+    if list_dir(dir, &mut entries).is_err() { return };
+    for e in &entries {
+        let named: Buf<u8> = Buf::from_slice(prefix);
+        if e.kind == Kind::Dir {
+            if !is_segment(&e.name) { continue };
+            named.extend_from_slice(&e.name);
+            named.push(b'/');
+            list(&join(dir, &e.name), &named, out)
+        } else if let Some(stem) = module_file(&e.name) {
+            named.extend_from_slice(stem);
+            out.push(named)
+        }
+    }
+}
+
+// Prints what is known of the name at `at`, or the file, the line and the column where it is declared.
+fn told(what: &[u8], file: &[u8], at: Position) -> Exit with
+    Files,
+    Os portable,
+    Env,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+    Stdout,
+{
+    let std = join(&root(), b"std");
+    let whole = real_path(file).ok() ?? return Exit::Refused;
+    let text = read_text(&whole).ok() ?? return Exit::Refused;
+    let docs = mutex(Documents::new());
+    let uri = uri_of(&whole);
+    let doc = docs.with_lock(|d| {
+        d.open(&Opened { uri: uri.clone(), version: None, text: String::from_utf8_lossy(&text) });
+        d.get(uri.as_bytes()).map(|d| d.copied())
+    });
+    let doc = doc ?? return Exit::Refused;
+    let stop = Stop::new();
+    let ask = if what == b"hover" { Ask::Hover(at) } else { Ask::Definition(at) };
+    with Beside(&std);
+    with Unsettled;
+    with ByName;
+    match answer(View { docs: &docs, doc: &doc, stop: &stop }, &ask) {
+        Is(Answer::Hover(h)) => {
+            print(&h.contents.value);
+            Exit::Done
+        },
+        Is(Answer::Place(l)) => {
+            let from = l.range.start;
+            println(f"{path_of(l.uri.as_bytes())} {from.line} {from.character}");
+            Exit::Done
+        },
+        _ => Exit::Refused,
+    }
+}

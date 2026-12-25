@@ -1,0 +1,645 @@
+// What a phase says of a program, as a value: a code, where, a message, notes and fixes. The reader,
+// the elaborator and the checker report one by performing `Diagnose`, so no signature carries it, and
+// whoever runs a phase decides what becomes of it: a command keeps them all and prints them
+// (`render`), a trial drops them, a language server publishes them.
+//
+// `render` prints the three layouts of `weir check --format human|short|json` (docs/commands.md
+// "Output"), each a function of the diagnostics and the texts they point into alone.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphabetic};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::str::{trim_text_start};
+use std::string::{Display, Fmt, String, put_char, put_joined, put_str, put_utf8_lossy};
+use std::utf8::{chars_lossy};
+use std::width::{char_width};
+use place::{Place, Sources};
+
+pub enum Severity: forget copy {
+    Error,
+    // It never changes what is accepted.
+    Warning,
+}
+
+impl Eq for Severity = DeriveEq;
+
+impl Display for Severity {
+    fn fmt(&self) with Fmt {
+        match self {
+            Error => "error".fmt(),
+            Warning => "warning".fmt(),
+        }
+    }
+}
+
+// Something said of another place.
+pub struct Note {
+    pub at: Place,
+    pub text: String,
+}
+
+// What a diagnostic is caused by, each with the rule it breaks itself; only `json` lists them.
+pub struct Cause {
+    pub at: Place,
+    pub code: Str,
+    pub text: String,
+}
+
+// Puts `text` in the place of what is `at`; an empty place takes it as it is.
+pub struct Edit {
+    pub at: Place,
+    pub text: String,
+}
+
+pub enum FixClass: forget copy {
+    // It keeps what the program does, so it may be applied unasked.
+    Applicable,
+    Suggestion,
+}
+
+impl Display for FixClass {
+    fn fmt(&self) with Fmt {
+        match self {
+            Applicable => "machine-applicable".fmt(),
+            Suggestion => "suggestion".fmt(),
+        }
+    }
+}
+
+pub struct Fix {
+    pub class: FixClass,
+    pub title: String,
+    pub edits: Buf<Edit>,
+}
+
+pub struct Diagnostic {
+    // The rule as docs/core.md or docs/surface.md names it, `R-Loan`, `S-Cap`.
+    pub code: Str,
+    pub severity: Severity,
+    pub at: Place,
+    // Its first sentence is the headline (`headline`).
+    pub text: String,
+    pub notes: Buf<Note>,
+    pub causes: Buf<Cause>,
+    // The best first.
+    pub fixes: Buf<Fix>,
+}
+
+pub effect Diagnose {
+    // `fallible`: a handler that keeps it allocates.
+    fallible fn report(d: Diagnostic);
+}
+
+impl Clone for Note = DeriveClone;
+impl Clone for Cause = DeriveClone;
+impl Clone for Edit = DeriveClone;
+impl Clone for Fix = DeriveClone;
+impl Clone for Diagnostic = DeriveClone;
+
+impl Diagnostic {
+    // An error with no notes and no fixes yet: `Diagnostic::error("S-Name", at, f"no `{n}` here")`.
+    pub fn error<T: Display>(code: Str, at: Place, text: &T) -> Diagnostic with Alloc {
+        Diagnostic {
+            code,
+            severity: Error,
+            at,
+            text: String::from_fmt(text),
+            notes: Buf::new(),
+            causes: Buf::new(),
+            fixes: Buf::new(),
+        }
+    }
+
+    pub fn warning<T: Display>(code: Str, at: Place, text: &T) -> Diagnostic with Alloc {
+        let d = Diagnostic::error(code, at, text);
+        d.severity = Warning;
+        d
+    }
+
+    // It with a note more.
+    pub fn note<T: Display>(self, at: Place, text: &T) -> Diagnostic with Alloc {
+        self.notes.push(Note { at, text: String::from_fmt(text) });
+        self
+    }
+
+    // It with a fix more, of one edit.
+    pub fn fix<T: Display, U: Display>(
+        self,
+        title: &T,
+        class: FixClass,
+        at: Place,
+        to: &U,
+    ) -> Diagnostic with Alloc {
+        let edits: Buf<Edit> = Buf::new();
+        edits.push(Edit { at, text: String::from_fmt(to) });
+        self.fixes.push(Fix { class, title: String::from_fmt(title), edits });
+        self
+    }
+
+    // The fixes a text layout prints. The guard of an R-Edge or a W-ExplicitDrop is not: each picks
+    // how to clean up, and `json` and the editor list the choices.
+    fn printed(&self) -> &[Fix] {
+        if self.code is "R-Edge" | "W-ExplicitDrop" { &[] } else { &self.fixes[..] }
+    }
+}
+
+pub enum Layout: forget copy {
+    Human,
+    Short,
+    Json,
+}
+
+// Whether one of `ds` refuses the program: a warning does not.
+pub fn refuses(ds: &[Diagnostic]) -> Bool {
+    ds.iter().any(|d| d.severity == Error)
+}
+
+// Prints `ds`, whose places are of `texts`.
+pub fn render(ds: &[Diagnostic], layout: Layout, texts: &Sources) with Alloc, Fmt, Panic {
+    match layout {
+        Human => for d in ds {
+            human(d, texts);
+            put_str("\n")
+        },
+        Short => for d in ds { short(d, texts) },
+        Json => {
+            put_str("{\"diagnostics\":[");
+            put_joined(ds.iter(), ",", |d| json(d, texts));
+            put_str("]}\n")
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One line each: the diagnostic, its notes, and each fix where its first edit goes.
+
+fn short(d: &Diagnostic, texts: &Sources) with Fmt, Panic {
+    f"{texts.shown(d.at)}: {d.severity}[{d.code}]: {d.text}\n".fmt();
+    for n in &d.notes { f"{texts.shown(n.at)}: note: {n.text}\n".fmt() };
+    for f in d.printed() {
+        let to = if let Some(e) = f.edits.first() { e.at } else { d.at };
+        f"{texts.shown(to)}: help: {f.title}\n".fmt()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON, its members in the order docs/commands.md lists.
+
+fn json(d: &Diagnostic, texts: &Sources) with Fmt, Panic {
+    f"{{\"code\":\"{d.code}\",\"rule\":\"{d.code}\",\"severity\":\"{d.severity}\",\"primary\":".fmt();
+    json_place(d.at, texts);
+    put_str(",\"message\":");
+    json_text(d.text.as_bytes());
+    put_str(",\"notes\":[");
+    put_joined(d.notes.iter(), ",", |n| json_note(n, texts));
+    put_str("],\"chain\":[");
+    put_joined(d.causes.iter(), ",", |c| json_cause(c, texts));
+    put_str("],\"fixes\":[");
+    put_joined(d.fixes.iter(), ",", |f| json_fix(f, texts));
+    put_str("]}")
+}
+
+fn json_note(n: &Note, texts: &Sources) with Fmt, Panic {
+    json_located(n.at, texts);
+    put_str(",\"message\":");
+    json_text(n.text.as_bytes());
+    put_str("}")
+}
+
+fn json_cause(c: &Cause, texts: &Sources) with Fmt, Panic {
+    json_located(c.at, texts);
+    f",\"code\":\"{c.code}\",\"message\":".fmt();
+    json_text(c.text.as_bytes());
+    put_str("}")
+}
+
+fn json_fix(f: &Fix, texts: &Sources) with Fmt, Panic {
+    f"{{\"class\":\"{f.class}\",\"title\":".fmt();
+    json_text(f.title.as_bytes());
+    put_str(",\"edits\":[");
+    put_joined(f.edits.iter(), ",", |e| json_edit(e, texts));
+    put_str("]}")
+}
+
+fn json_edit(e: &Edit, texts: &Sources) with Fmt, Panic {
+    json_located(e.at, texts);
+    put_str(",\"new_text\":");
+    json_text(e.text.as_bytes());
+    put_str("}")
+}
+
+fn json_located(p: Place, texts: &Sources) with Fmt, Panic {
+    put_str("{\"location\":");
+    json_place(p, texts)
+}
+
+fn json_place(p: Place, texts: &Sources) with Fmt, Panic {
+    let (from, to) = (texts.loc(p), texts.end(p));
+    put_str("{\"file\":");
+    json_text(texts.at(p.file).name.as_bytes());
+    f",\"line\":{from.line},\"col\":{from.col},\"end_line\":{to.line},\"end_col\":{to.col}}}".fmt()
+}
+
+// `s` as a JSON string.
+pub fn json_text(s: &[u8]) with Fmt, Panic {
+    put_str("\"");
+    // Where what is not written yet starts.
+    let from = 0usize;
+    for &b in s, i in 0usize.. {
+        if b != b'"' && b != b'\\' && 0x20 <= b { continue };
+        put_utf8_lossy(&s[from..i]);
+        from = i + 1;
+        match b {
+            b'"' => put_str("\\\""),
+            b'\\' => put_str("\\\\"),
+            0x08 => put_str("\\b"),
+            0x0C => put_str("\\f"),
+            b'\n' => put_str("\\n"),
+            b'\r' => put_str("\\r"),
+            b'\t' => put_str("\\t"),
+            _ => f"\\u{b:04x}".fmt(),
+        }
+    };
+    put_utf8_lossy(&s[from..]);
+    put_str("\"")
+}
+
+// ---------------------------------------------------------------------------------------------
+// For a reader: the headline, the source under it, the rest, each note and each fix as it leaves
+// its line.
+
+// The column prose wraps at and a source line is cut to: never a terminal's, so that a pipe, a test
+// and a terminal show the same.
+const WIDTH: usize = 100;
+// The columns kept before a span on a line that is cut, and those of a tab.
+const CONTEXT: usize = 16;
+const TAB: usize = 4;
+// A span over more lines than this shows its first and its last.
+const SHOWN: u32 = 3;
+// Marks what was cut: the ends of a line, or the lines between.
+const CUT: Str = "...";
+
+fn human(d: &Diagnostic, texts: &Sources) with Alloc, Fmt, Panic {
+    let fixes = d.printed();
+    let last = texts.end(d.at).line;
+    for n in &d.notes { last = last.max(texts.end(n.at).line) };
+    let edits: Buf<Option<Edited>> = Buf::new();
+    for f in fixes {
+        let e = edited(f, texts);
+        if let Some(e) = &e { last = last.max(e.line) };
+        edits.push(e)
+    };
+    let g = Gutter { digits: decimals(last) };
+    let label = String::from_fmt(f"{d.severity}[{d.code}]");
+    let text = d.text.as_bytes();
+    let whole = label.byte_len() + 2 + width(text) <= WIDTH;
+    let (head, rest) = if whole { (text, None) } else { headline(text) };
+    heading(label.as_bytes(), head);
+    g.arrow(texts, d.at);
+    g.excerpt(texts, d.at);
+    if let Some(rest) = rest {
+        let pad = Pad(g.digits + 1);
+        let first = String::from_fmt(f"{pad}= ");
+        wrap(first.as_bytes(), g.digits + 3, rest)
+    };
+    for n in &d.notes {
+        heading(b"note", n.text.as_bytes());
+        g.arrow(texts, n.at);
+        g.excerpt(texts, n.at)
+    };
+    for f in fixes, e in &edits {
+        heading(b"help", f.title.as_bytes());
+        let Some(e) = e else { continue };
+        if e.at.file != d.at.file { g.arrow(texts, e.at) };
+        g.blank();
+        let l = Line::of(e.text.as_bytes());
+        match e.change {
+            Insert => g.row(e.line, &l, e.from, Some(e.to), '+'),
+            Replace => g.row(e.line, &l, e.from, Some(e.to), '~'),
+            Delete => g.plain(e.line, &l),
+        }
+    }
+}
+
+// The nouns that only name a thing: a head made of code and these alone says nothing of it
+// (`` `add_proved` ``, `` handler `GetSim` ``), so no sentence ends there.
+const NAMING: [&[u8]; 24] = [
+    b"bound",
+    b"capability",
+    b"const",
+    b"effect",
+    b"enum",
+    b"extern",
+    b"field",
+    b"fn",
+    b"function",
+    b"handler",
+    b"impl",
+    b"item",
+    b"limit",
+    b"local",
+    b"method",
+    b"module",
+    b"op",
+    b"parameter",
+    b"region",
+    b"row",
+    b"struct",
+    b"trait",
+    b"type",
+    b"variant",
+];
+
+// The first sentence of `text` and what follows it, if anything does. A sentence ends at the first
+// `. `, `; ` or `: ` outside backticks and brackets whose head says something.
+pub fn headline(text: &[u8]) -> (&[u8], Option<&[u8]>) with Panic {
+    let (depth, code) = (0usize, false);
+    for &c in text, i in 0usize.. {
+        match c {
+            b'`' => code = !code,
+            _ if code => (),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth -| 1,
+            b'.' | b';' | b':' if depth == 0 => {
+                if i + 2 < text.len() && text[i + 1] == b' ' && predicates(&text[..i]) {
+                    return (&text[..i], Some(&text[i + 2..]))
+                }
+            },
+            _ => (),
+        }
+    };
+    (text, None)
+}
+
+// Whether `head` holds, outside backticks, a word that is not in `NAMING`.
+fn predicates(head: &[u8]) -> Bool with Panic {
+    for prose in head.split(b'`'), k in 0usize.. {
+        if k % 2 == 1 { continue };
+        let from = 0usize;
+        for i in 0..prose.len() + 1 {
+            if i < prose.len() && is_ascii_alphabetic(prose[i]) { continue };
+            let word = &prose[from..i];
+            if !word.is_empty() && !NAMING.iter().any(|n| *n == word) { return true };
+            from = i + 1
+        }
+    };
+    false
+}
+
+// Text of `.0` spaces.
+struct Pad(usize): copy;
+
+impl Display for Pad {
+    fn fmt(&self) with Fmt {
+        for _ in 0..self.0 { put_str(" ") }
+    }
+}
+
+// `label: text`, wrapped under where `text` starts.
+fn heading(label: &[u8], text: &[u8]) with Alloc, Fmt, Panic {
+    let first = String::from_fmt(f"{label}: ");
+    wrap(first.as_bytes(), label.len() + 2, text)
+}
+
+// `text` after `first`, wrapped at `WIDTH`, the lines after its first indented by `indent`. A line
+// breaks at a space outside backticks, so code stays whole.
+fn wrap(first: &[u8], indent: usize, text: &[u8]) with Fmt, Panic {
+    for para in text.split(b'\n'), k in 0usize.. {
+        let used = if k == 0 { width(first) } else { indent };
+        if k == 0 { put_utf8_lossy(first) } else { Pad(indent).fmt() };
+        let empty = true;
+        let (from, code) = (0usize, false);
+        for i in 0..para.len() + 1 {
+            if i < para.len() {
+                code ^= para[i] == b'`';
+                if para[i] != b' ' || code { continue }
+            };
+            let word = &para[from..i];
+            from = i + 1;
+            if word.is_empty() { continue };
+            let w = width(word);
+            if !empty && WIDTH < used + 1 + w {
+                f"\n{Pad(indent)}".fmt();
+                used = indent;
+                empty = true
+            };
+            if !empty {
+                put_str(" ");
+                used += 1
+            };
+            for c in chars_lossy(word) { put_char(if hidden(c) { '\u{FFFD}' } else { c }) };
+            used += w;
+            empty = false
+        };
+        put_str("\n")
+    }
+}
+
+// Whether `c` is shown as U+FFFD: a control, or a bidirectional control, which would have a terminal
+// draw the line in another order than its marks count.
+fn hidden(c: char) -> Bool {
+    c.is_control()
+        || c is '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+}
+
+// The columns `c` takes in a shown line.
+fn columns(c: char) -> usize {
+    if c == '\t' { TAB } else if hidden(c) { 1 } else { char_width(c) ?? 1 }
+}
+
+fn width(text: &[u8]) -> usize with Panic {
+    let n = 0usize;
+    for c in chars_lossy(text) { n += columns(c) };
+    n
+}
+
+enum Change: forget copy {
+    Insert,
+    Replace,
+    // Marked by nothing.
+    Delete,
+}
+
+// The line a fix's one edit is in, as it leaves it.
+struct Edited {
+    at: Place,
+    line: u32,
+    text: Buf<u8>,
+    // Where the new text is in it.
+    from: usize,
+    to: usize,
+    change: Change,
+}
+
+// `fix` done, where it is one edit in one line of a text that is shown.
+fn edited(fix: &Fix, texts: &Sources) -> Option<Edited> with Alloc, Panic {
+    let [e] = &fix.edits[..] else { return None };
+    let line = texts.loc(e.at).line;
+    if line != texts.end(e.at).line || e.text.as_bytes().contains(b'\n') { return None };
+    let old = shown_line(texts, e.at.file, line)?;
+    let (from, to) = (byte_in(texts, e.at.file, line, e.at.lo), byte_in(
+        texts,
+        e.at.file,
+        line,
+        e.at.hi,
+    ));
+    let (from, to) = (from.min(old.len()), to.min(old.len()));
+    let text: Buf<u8> = Buf::from_slice(&old[..from]);
+    text.extend_from_slice(e.text.as_bytes());
+    let end = text.len();
+    text.extend_from_slice(&old[to..]);
+    let change = if e.text.is_empty() { Delete } else if from == to { Insert } else { Replace };
+    Some(Edited { at: e.at, line, text, from, to: end, change })
+}
+
+// Line `n` of a file that is shown, without its end.
+fn shown_line(texts: &Sources, file: u32, n: u32) -> Option<&[u8]> with Panic {
+    let s = texts.at(file);
+    if !s.shown { return None };
+    let l = s.line_text(n)?;
+    Some(l.strip_suffix(b"\r") ?? l)
+}
+
+// Byte `at` of a file as one of its line `n`.
+fn byte_in(texts: &Sources, file: u32, n: u32, at: u32) -> usize with Panic {
+    let (lo, _) = texts.at(file).line(n).expect("a place is in its file");
+    usize::from(at -| lo)
+}
+
+// The column of line numbers, as wide as a diagnostic's largest.
+struct Gutter: copy {
+    digits: usize,
+}
+
+impl Gutter {
+    // `--> path:line:col`.
+    fn arrow(self, texts: &Sources, p: Place) with Fmt, Panic {
+        f"{Pad(self.digits)}--> {texts.shown(p)}\n".fmt()
+    }
+
+    // The gutter with no line.
+    fn blank(self) with Fmt, Panic {
+        f"{Pad(self.digits + 1)}|\n".fmt()
+    }
+
+    // The lines of `p` with `^` under it, those between its first and last cut where they are many.
+    fn excerpt(self, texts: &Sources, p: Place) with Alloc, Fmt, Panic {
+        let (from, to) = (texts.loc(p), texts.end(p));
+        let Some(text) = shown_line(texts, p.file, from.line) else { return };
+        let first = Line::of(text);
+        let lo = byte_in(texts, p.file, from.line, p.lo).min(text.len());
+        // One that ends where a line starts ends with the line before.
+        let (last, hi) = if from.line < to.line && to.col <= 1 {
+            (to.line - 1, None)
+        } else {
+            (to.line, Some(byte_in(texts, p.file, to.line, p.hi)))
+        };
+        self.blank();
+        if last == from.line { return self.row(last, &first, lo, hi.map(|h| h.max(lo)), '^') };
+        self.row(from.line, &first, lo, None, '^');
+        if SHOWN < last - from.line + 1 {
+            f"{CUT}\n".fmt()
+        } else {
+            for n in from.line + 1..last {
+                self.plain(n, &Line::of(shown_line(texts, p.file, n) ?? b""))
+            }
+        };
+        let text = shown_line(texts, p.file, last) ?? b"";
+        let indent = text.len() - trim_text_start(text).len();
+        self.row(last, &Line::of(text), indent.min(hi ?? indent), hi, '^')
+    }
+
+    // Line `n` without marks.
+    fn plain(self, n: u32, l: &Line) with Fmt, Panic {
+        let (start, end) = l.window(self.digits, 0);
+        l.write(n, self.digits, start, end)
+    }
+
+    // Line `n` with `mark` under its bytes `from..to`, at least one column, to its end where there is
+    // no `to`; cut around `from` where it is wider than the page.
+    fn row(self, n: u32, l: &Line, from: usize, to: Option<usize>, mark: char) with Fmt, Panic {
+        let lo = l.col(from);
+        let hi = to.map(|t| l.col(t)) ?? l.width();
+        let (start, end) = l.window(self.digits, lo);
+        l.write(n, self.digits, start, end);
+        if let Some(e) = end { hi = hi.min(l.cols[e]) };
+        let offset = lo - l.cols[start] + if 0 < start { CUT.len() } else { 0 };
+        f"{Pad(self.digits + 1)}| {Pad(offset)}".fmt();
+        for _ in 0..(hi -| lo).max(1) { put_char(mark) };
+        put_str("\n")
+    }
+}
+
+// A line of source as it is shown, measured.
+struct Line {
+    text: &[u8],
+    // The byte and the column each character starts at, then the line's length and width.
+    bytes: Buf<usize>,
+    cols: Buf<usize>,
+}
+
+impl Line {
+    fn of(text: &[u8]) -> Line with Alloc, Panic {
+        let (bytes, cols): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+        let (byte, col) = (0usize, 0usize);
+        for c in chars_lossy(text) {
+            bytes.push(byte);
+            cols.push(col);
+            byte += c.len_utf8();
+            col += columns(c)
+        };
+        bytes.push(text.len());
+        cols.push(col);
+        Line { text, bytes, cols }
+    }
+
+    fn width(&self) -> usize with Panic {
+        self.cols[self.cols.len() - 1]
+    }
+
+    // The column byte `at` is at; the width past the end.
+    fn col(&self, at: usize) -> usize with Panic {
+        self.cols[self.bytes.partition_point(|&b| b < at).min(self.cols.len() - 1)]
+    }
+
+    // The characters shown beside a gutter of `digits`, from the first to before the second, or to
+    // the end: those around column `keep`, with `CONTEXT` columns before it.
+    fn window(&self, digits: usize, keep: usize) -> (usize, Option<usize>) with Panic {
+        let page = WIDTH - (digits + 3);
+        if self.width() <= page { return (0, None) };
+        let start = self.cols.partition_point(|&c| c < keep -| CONTEXT);
+        let left = self.cols[start];
+        let room = page - if 0 < start { CUT.len() } else { 0 };
+        if self.width() - left <= room { return (start, None) };
+        let right = left + room - CUT.len();
+        (start, Some(self.cols.partition_point(|&c| c <= right) - 1))
+    }
+
+    // It as line `n`, its characters `start..end`, marked where it is cut.
+    fn write(&self, n: u32, digits: usize, start: usize, end: Option<usize>) with Fmt, Panic {
+        f"{Pad(digits -| decimals(n))}{n} |".fmt();
+        let last = self.cols.len() - 1;
+        let end = end ?? last;
+        if 0 < last { put_str(" ") };
+        if 0 < start { put_str(CUT) };
+        for c in chars_lossy(&self.text[self.bytes[start]..self.bytes[end]]) {
+            if c == '\t' {
+                Pad(TAB).fmt()
+            } else {
+                put_char(if hidden(c) { '\u{FFFD}' } else { c })
+            }
+        };
+        if end < last { put_str(CUT) };
+        put_str("\n")
+    }
+}
+
+// How many digits `n` has.
+fn decimals(n: u32) -> usize {
+    let k = 1usize;
+    while 10 <= n {
+        n /= 10;
+        k +%= 1
+    };
+    k
+}

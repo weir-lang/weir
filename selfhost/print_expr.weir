@@ -1,20 +1,20 @@
-// Blocks and expressions in Core W's canonical layout: a port of the expression half of
-// src/print.rs (`Prec`, `prec`, `block`, `expr_at`, `expr_inner`, `borrowed_operand`,
-// `before_block`, `ends_in_variant_head`, `paren_from`, `args`, `field_inits`). Each appends to
-// `out`; `indent` is the nesting depth of the line the cursor is on, in units of four spaces.
+// Blocks and expressions in Core W's canonical layout. Each function appends to `out`, which a block
+// reads back to lay its tail out; `indent` is the nesting depth of the line the cursor is on, in
+// units of four spaces.
 use std::buf::{Buf};
-use std::bytes::{find_byte, is_ascii_uppercase, is_ascii_alphabetic, is_ascii_alphanumeric};
+use std::bytes::{find_byte, is_ascii_digit, is_ascii_uppercase};
 use std::cmp::{Ord, DeriveOrd, Eq, DeriveEq};
 use std::slice::{copy_within};
 use std::string::{Display, Fmt, String, ToBuf, append_fmt, put_str};
 use ast::{Block, Stmt, Expr, BinOp, FieldInit, NewExpr, NewInit, MatchMode, Mutability, LoopDomain};
-use ast::{ReflectQuery, VariantMatch, Closure, Ty, Guard};
+use ast::{ReflectQuery, VariantMatch, Closure, Ty, Guard, bare};
 use print_ty::{In, Name, list, listed, region_params, type_args, cap_args, cap_params};
 use print_ty::{bound_expr, mut_prefix};
 use lex::{encode_str, encode_bytes, encode_char, lex, hi, byte_at};
 use parse::{Parser};
 use parse_ty::{has_expr_type_args};
 use token::{Token, Sym, Punct, Ident, RawIdent};
+use word::{first_word, is_word, starts_word};
 
 // The `comptime` binders around the expression being printed: a field `name` or `index` of one
 // is written raw, since the bare word reads the binder's name or position.
@@ -34,8 +34,7 @@ pub handler Around(names: &mut Buf<String>) for Binders with Alloc {
         self.names.pop();
     }
     fn binds(name) {
-        for n in &*self.names { if *n == *name { return true } };
-        false
+        self.names.contains(name)
     }
 }
 
@@ -65,6 +64,7 @@ impl Ord for Prec = DeriveOrd;
 // The loosest level `e` prints at without parentheses.
 fn prec(e: &Expr) -> Prec {
     match e {
+        Expr::At(_, x) => prec(x),
         Expr::Assign(_, _) => Assign,
         Expr::OnAbort(_) | Expr::Return(_) | Expr::Break(_, _) | Expr::Continue(_) => Guard,
         // The written type extends to the right, as a `return`'s operand does.
@@ -165,25 +165,17 @@ fn exit_operand(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, B
     raw_from(out, start, b"on_abort")
 }
 
-// Whether `text` starts with the identifier `word`.
-fn starts_with_word(text: &[u8], word: &[u8]) -> Bool with Panic {
-    let n = word.len();
-    n <= text.len()
-        && &text[..n] == word
-        && !(n < text.len() && (is_ascii_alphanumeric(text[n]) || text[n] == b'_'))
-}
-
 // Writes the name `word`, which its place would take, raw where `out` holds it from byte
 // `start` on.
 fn raw_from(out: &mut Buf<u8>, start: usize, word: &[u8]) with Alloc, Panic {
-    if starts_with_word(&out.as_bytes()[start..out.len()], word) {
+    if first_word(&out[start..]) == word {
         out.insert_checked(start, b'#');
         out.insert_checked(start, b'r')
     }
 }
 
 // A name at the start of an expression, before the symbol of the second field, or 0 for a variable,
-// which any word or operator may follow (src/syntax/raw.rs `Name::head`).
+// which any word or operator may follow.
 struct Head(&String, u8): copy;
 
 impl Display for Head {
@@ -308,23 +300,16 @@ fn binary_parts(op: BinOp) -> (Str, Prec, Prec) {
 
 // Whether `e` is a `return` or `break` with an operand, which would swallow an `on_abort`.
 fn exit_with_value(e: &Expr) -> Bool {
-    match e {
-        Expr::Return(Some(_)) | Expr::Break(_, Some(_)) => true,
-        _ => false,
-    }
+    bare(e) is Expr::Return(Some(_)) | Expr::Break(_, Some(_))
 }
 
 // Whether `e` is an exit (`return`, `break`, `continue`).
 fn is_exit(e: &Expr) -> Bool {
-    match e {
-        Expr::Return(_) | Expr::Break(_, _) | Expr::Continue(_) => true,
-        _ => false,
-    }
+    bare(e) is Expr::Return(_) | Expr::Break(_, _) | Expr::Continue(_)
 }
 
 fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Binders {
     match e {
-        // A tree is printed from one parsed without lines, which has none.
         Expr::At(_, x) => expr_inner(out, x, indent),
         Expr::Unit => out.extend_from_str("()"),
         Expr::Uninit => out.extend_from_str("uninit"),
@@ -338,7 +323,7 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Bin
             match t {
                 Some(t) => out.extend_from_str(t.name()),
                 // Digits alone would read back as an integer.
-                None => if all_digits(s.as_bytes()) { out.extend_from_str(".0") },
+                None => if s.iter().all(|&c| is_ascii_digit(c)) { out.extend_from_str(".0") },
             };
         },
         Expr::Bool(b) => out.extend_from_str(if *b { "true" } else { "false" }),
@@ -359,8 +344,11 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Bin
         },
         // An uppercase name before `{` would start a struct literal (an `if` condition).
         Expr::Var(v) => {
-            let upper = 0 < v.byte_len() && is_ascii_uppercase(v.as_bytes()[0]);
-            if upper { append_fmt(out, f"({Head(v, 0)})") } else { append_fmt(out, &Head(v, 0)) };
+            if v.as_bytes() is [b'A'..=b'Z', ..] {
+                append_fmt(out, f"({Head(v, 0)})")
+            } else {
+                append_fmt(out, &Head(v, 0))
+            };
         },
         Expr::Const(v) => append_fmt(out, &Head(v, 0)),
         Expr::Hole(h, t) => append_fmt(out, f"?{h}{Typed(t)}"),
@@ -537,8 +525,8 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Bin
                     let start = out.len();
                     expr_at(out, scrutinee, indent, Cmp);
                     // A leading `&` (`&x`, `&x == y`) would read as a by-borrow `match`.
-                    let text = &out.as_bytes()[start..out.len()];
-                    let parens = (0 < text.len() && text[0] == b'&') || ends_in_variant_head(text);
+                    let text = &out[start..];
+                    let parens = text.starts_with(b"&") || ends_in_variant_head(text);
                     paren_from(out, start, parens);
                 },
                 MatchMode::Borrow(m) => borrowed_operand(out, scrutinee, indent, Prefix, *m),
@@ -651,26 +639,15 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Bin
 
 // Whether `e` is a `comptime` binder in scope.
 fn is_binder(e: &Expr) -> Bool with Binders {
-    match e {
-        Expr::Var(v) => binds(v),
-        _ => false,
-    }
-}
-
-// Whether `s` is all ASCII digits.
-fn all_digits(s: &[u8]) -> Bool {
-    for i in 0..s.len() { if !(s[i] in b'0'..=b'9') { return false } };
-    true
+    if let Expr::Var(v) = bare(e) { binds(v) } else { false }
 }
 
 // The `if` an `else` block is exactly, which prints as `else if …`.
 fn else_if(b: &Block) -> Option<&Expr> {
     if 0 < b.stmts.len() { return None };
     let Some(t) = &b.tail else { return None };
-    match &**t {
-        Expr::If(_) => Some(&**t),
-        _ => None,
-    }
+    let t = bare(t);
+    if t is Expr::If(_) { Some(t) } else { None }
 }
 
 // A closure literal: `move(…) for<r: region>[caps] |params| -> R { … }`.
@@ -737,7 +714,7 @@ fn borrowed_operand(out: &mut Buf<u8>, x: &Expr, indent: usize, min: Prec, m: Mu
     if let Mutability::Mut = m { return expr_at(out, x, indent, min) };
     let start = out.len();
     expr_at(out, x, indent, min);
-    let swallowed = starts_with_word(&out.as_bytes()[start..out.len()], b"mut");
+    let swallowed = first_word(&out[start..]) == b"mut";
     paren_from(out, start, swallowed)
 }
 
@@ -745,7 +722,7 @@ fn borrowed_operand(out: &mut Buf<u8>, x: &Expr, indent: usize, min: Prec, m: Mu
 fn before_block(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Binders {
     let start = out.len();
     expr_at(out, e, indent, Cmp);
-    let head = ends_in_variant_head(&out.as_bytes()[start..out.len()]);
+    let head = ends_in_variant_head(&out[start..]);
     paren_from(out, start, head)
 }
 
@@ -756,8 +733,8 @@ fn ends_in_variant_head(text: &[u8]) -> Bool {
     if n == 0 || text[n - 1] != b']' { return false };
     // The name is `text[w..n - 1]`.
     let w = n - 1;
-    while 0 < w && (is_ascii_alphanumeric(text[w - 1]) || text[w - 1] == b'_') { w -= 1 };
-    if w == n - 1 || !(is_ascii_alphabetic(text[w]) || text[w] == b'_') { return false };
+    while 0 < w && is_word(text[w - 1]) { w -= 1 };
+    if w == n - 1 || !starts_word(text[w]) { return false };
     if w == 0 || text[w - 1] != b'[' { return false };
     w == 1 || text[w - 2] != b'.'
 }
@@ -767,32 +744,30 @@ fn ends_in_variant_head(text: &[u8]) -> Bool {
 // lookahead decides (`has_expr_type_args`), over the printed text, where a comparison has a space
 // before its `<` and a type list none.
 pub fn separate_comparisons(out: &mut Buf<u8>, start: usize) with Alloc, Panic {
-    if !compares_both_ways(&out.as_bytes()[start..out.len()]) { return };
-    let text: Buf<u8> = Buf::new();
-    text.extend_from_slice(&out.as_bytes()[start..out.len()]);
+    if !compares_both_ways(&out[start..]) { return };
+    let text: Buf<u8> = Buf::from_slice(&out[start..]);
     let toks: Buf<Token> = Buf::new();
-    if let Err(_) = lex(text.as_bytes(), &mut toks) { return };
-    let p = Parser::new(text.as_bytes(), &toks[..]);
+    if lex(&text, &mut toks).is_err() { return };
+    let p = Parser::new(&text, &toks);
     out.truncate(start);
     let copied = 0usize;
     for i in 1..toks.len() {
-        let t = toks.get_checked(i);
-        let name = toks.get_checked(i - 1);
-        let end = hi(text.as_bytes(), name);
+        let (t, name) = (toks[i], toks[i - 1]);
+        let end = hi(&text, name);
         p.pos = i;
         if p.is_sym(Sym::Lt)
             && end < t.lo
             && is_variable(&p, i - 1)
             && has_expr_type_args(&p, false)
         {
-            out.extend_from_slice(&text.as_bytes()[copied..name.lo]);
+            out.extend_from_slice(&text[copied..name.lo]);
             out.push(b'(');
-            out.extend_from_slice(&text.as_bytes()[name.lo..end]);
+            out.extend_from_slice(&text[name.lo..end]);
             out.push(b')');
             copied = end
         }
     };
-    out.extend_from_slice(&text.as_bytes()[copied..text.len()])
+    out.extend_from_slice(&text[copied..])
 }
 
 // Whether token `i` is a name that may take type arguments: not a field (`x.f`, where `0..a` is a
@@ -808,10 +783,7 @@ fn is_variable(p: &Parser, i: usize) -> Bool with Panic {
 // Whether the token `back` before token `i` is a `.`.
 fn is_dot(p: &Parser, i: usize, back: usize) -> Bool with Panic {
     if i < back { return false };
-    match p.toks[i - back].tok {
-        Punct(s) => s == Sym::Dot,
-        _ => false,
-    }
+    p.toks[i - back].tok is Punct(Sym::Dot)
 }
 
 // Whether a statement of `text`, printed Core W, holds a `<` comparison and a `>` one after it:

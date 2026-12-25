@@ -1,0 +1,138 @@
+// The judge of the surface: reads a `.weir` program and the modules it names, and prints each rule
+// of the surface it breaks (docs/surface.md §12), where and how, in the order of the text:
+//
+//   weir build -O selfhost/vet.weir -o vet && ./vet p.weir
+//
+// `--json` prints them as `weir check --format json` does, with their notes and fixes.
+//
+// With `--whole` it prints what Core W's checker finds broken in the rest too, as `weir check` does.
+// What the elaborator does not have, or takes for granted of a program that some rule not judged yet
+// refuses, it names on stderr.
+//
+// Exit: 0 when nothing is broken, 1 when something is, 2 when nothing is and an item was refused.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::string::{ToBuf, eprintln};
+use check::items::{rooted};
+use check::program::{check_knowing};
+use diag::{Layout, Severity, render};
+use elab::alone::{Judged, whole};
+use elab::cx::{Cx};
+use elab::heads::{Heads};
+use elab::hir::{Item};
+use elab::lose;
+use elab::lose::{Halted, Lose};
+use elab::name::{MAIN};
+use elab::program::{judged};
+use elab::reach::{Bodies};
+use elab::remedy::{reported};
+use elab::unused::{accepted_only, in_place};
+use cores::{threads};
+use entry::{Here};
+use many::{Many, Threaded};
+use refuse::{Refuse};
+use rounds;
+use table::{rows};
+
+const BROKEN: ExitCode = ExitCode { code: 1 };
+const REFUSED: ExitCode = ExitCode { code: 2 };
+
+// What the elaborator does not have, each item's.
+handler Unjudged for Refuse -> Bool with Stderr {
+    fn outside(what, unit) {
+        eprintln(f"not judged: {what} in `{unit}`")
+    }
+    fn stop() {
+        false
+    }
+}
+
+// The run goes on past an item refused, and counts it.
+handler Every(mut lost: &mut usize) for Lose {
+    fallible fn lose(_unit) {
+        *self.lost +%= 1
+    }
+    fallible fn poll() {}
+}
+
+// Tells of what Core W's checker finds broken in `left` too.
+fn check_left(cx: &mut Cx, left: &mut Judged, lost: Bool) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Refuse,
+{
+    let Judged { prog, heads, .. } = left;
+    // One that a fault or a refusal took is no lack of the program's.
+    let lacks = !lost && !writes_main(cx);
+    let found = {
+        // The checker's run is wanted to its end, and leaves out no item.
+        with lose::Every;
+        rounds::judged(
+            prog,
+            heads,
+            &rounds::library(&cx.hir.sources),
+            |p, lines| rounds::ran(p, lines, |_p| Heads::none()),
+            |p, h, e| {
+                check_knowing(p, h, e);
+                if lacks { rooted(p) }
+            },
+        )
+    };
+    let ds = reported(cx, prog, found);
+    cx.faults.append(&mut ds);
+    accepted_only(&mut cx.faults);
+    in_place(&mut cx.faults)
+}
+
+// Whether the program's first file has a `main`.
+fn writes_main(cx: &Cx) -> Bool with Panic {
+    for &i in rows(&cx.hir.items, cx.hir.files[0].items) {
+        if let Item::Fn(f) = i { if cx.hir.fn_row(f).name == MAIN { return true } }
+    };
+    false
+}
+
+fn main() -> ExitCode with Sys, Threads, Env, Alloc, Lock, Panic quiet, Stdout, Stderr {
+    with Threaded(threads());
+    let (deep, layout, n) = (false, Layout::Short, 0usize);
+    while let Some(a) = arg(n) {
+        match a.as_bytes() {
+            b"--whole" => deep = true,
+            b"--json" => layout = Layout::Json,
+            _ => break,
+        };
+        n += 1
+    };
+    let Some(path) = arg(n) else {
+        eprintln("usage: vet [--whole] [--json] <file.weir>");
+        return REFUSED
+    };
+    let cx = Cx::new();
+    let lost: usize = 0;
+    let left: Option<Judged> = None;
+    let read = {
+        with Here("");
+        with Every(&mut lost);
+        with Unjudged;
+        with Halted;
+        if deep {
+            left = whole(&mut cx, path.as_bytes());
+            left.is_some()
+        } else {
+            judged(&mut cx, path.as_bytes(), Bodies::Every).is_some()
+        }
+    };
+    if let Some(l) = &mut left {
+        with Unjudged {
+            check_left(&mut cx, l, 0 < lost);
+            true
+        };
+    };
+    let out: Buf<u8> = Buf::new();
+    { with ToBuf(&mut out) { render(&cx.faults, layout, &cx.hir.sources) } };
+    Stdout.write_bytes(&out);
+    if cx.faults.iter().any(|f| f.severity == Severity::Error) { return BROKEN };
+    if read && lost == 0 { ExitCode::SUCCESS } else { REFUSED }
+}

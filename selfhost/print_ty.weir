@@ -1,13 +1,10 @@
-// Types, capability parameters, bounds, facts and literals as Core W writes them: a port of the
-// `fmt::Display` impls of src/syntax/ast.rs and src/bound.rs (`Ty`, `FnTy`, `BoundExpr`,
-// `FactTerm`, `OriginPath`, `Ground`, …), of the parameter and bound printers of src/print.rs
-// (`cap_param_into`, `bound`, `type_param`, `param`, …), each to `Fmt`.
+// Types, capability parameters, bounds, facts and literals as Core W writes them, each to `Fmt`.
 use std::buf::{Buf};
 use std::string::{Display, Fmt, String, put_str};
 use ast::{Kind, Destr, RegionClass, Count, Mutability, Len, Lane, Ty, FnTy, TypeParam, Param};
 use ast::{CapParam, BoundDecl, BoundRowAtom, Inside, BoundAttr, BoundOptIn, CapArg, BoundExpr};
 use ast::{BoundTerm, BoundNames, GroundSpec, Edges, FactOp, Require, FactTerm, OriginPath};
-use ast::{OriginRange, Ensure, Held, ParamSort, RegionCap, CanonBound, OpKind};
+use ast::{OriginRange, Ensure, Held, ParamSort, RegionCap, CanonBound, OpKind, GROUND, last_fn};
 use parse::{is_reserved, is_type_keyword};
 
 // A part of the tree with one text. `Display` for these types would have to be written beside them,
@@ -24,7 +21,7 @@ impl<T: Written> Display for In<T> {
     }
 }
 
-// A name, raw (`r#n`) when no position reads the bare word as a name (src/syntax/raw.rs `Name`).
+// A name, raw (`r#n`) when no position reads the bare word as a name.
 // A position that takes other words too has a type of its own.
 pub struct Name(pub &String): copy;
 
@@ -129,7 +126,7 @@ pub fn destr_name(d: Destr) -> Str {
     }
 }
 
-fn region_class_name(c: RegionClass) -> Str {
+pub fn region_class_name(c: RegionClass) -> Str {
     match c {
         RegionClass::Arena => "Arena",
         RegionClass::Tracked => "Tracked",
@@ -137,7 +134,7 @@ fn region_class_name(c: RegionClass) -> Str {
     }
 }
 
-// The borrow's written operator: `&` or `&mut ` (`Mutability::prefix`).
+// The borrow's written operator: `&` or `&mut `.
 pub fn mut_prefix(m: Mutability) -> Str {
     match m {
         Mutability::Shared => "&",
@@ -145,14 +142,14 @@ pub fn mut_prefix(m: Mutability) -> Str {
     }
 }
 
-fn lane_name(l: Lane) -> Str {
+pub fn lane_name(l: Lane) -> Str {
     match l {
         Lane::Int(it) => it.name(),
         Lane::Float(ft) => ft.name(),
     }
 }
 
-fn bound_attr_keyword(a: BoundAttr) -> Str {
+pub fn bound_attr_keyword(a: BoundAttr) -> Str {
     match a {
         BoundAttr::Any => "any",
         BoundAttr::Unpinned => "unpinned",
@@ -166,14 +163,14 @@ fn bound_attr_keyword(a: BoundAttr) -> Str {
     }
 }
 
-fn opt_in_keyword(o: BoundOptIn) -> Str {
+pub fn opt_in_keyword(o: BoundOptIn) -> Str {
     match o {
         BoundOptIn::Migrates => "migrates",
         BoundOptIn::Cross => "cross",
     }
 }
 
-fn fact_op_symbol(op: FactOp) -> Str {
+pub fn fact_op_symbol(op: FactOp) -> Str {
     match op {
         FactOp::Lt => "<",
         FactOp::Le => "<=",
@@ -184,14 +181,11 @@ fn fact_op_symbol(op: FactOp) -> Str {
     }
 }
 
-// The spelling of each ground atom, in `GroundAtom` order (bit `k` of `GroundSpec::atoms`).
-const GROUND_NAMES: [Str; 7] = ["heap", "block", "io", "halt", "thread", "diverge", "foreign"];
-
-// ` ground [except ]{heap, block}`, with no space first (`impl Display for Ground`).
-fn ground_spec(g: &GroundSpec) with Fmt {
+// ` ground [except ]{heap, block}`, with no space first.
+pub fn ground_spec(g: &GroundSpec) with Fmt {
     put_str(if g.except { "ground except {" } else { "ground {" });
     let first = true;
-    for k in 0.., &name in &GROUND_NAMES {
+    for k in 0.., &name in &GROUND {
         if usize::from(g.atoms) >> k & 1 == 1 {
             if !first { put_str(", ") };
             put_str(name);
@@ -201,7 +195,7 @@ fn ground_spec(g: &GroundSpec) with Fmt {
     put_str("}")
 }
 
-fn edges(e: Edges) -> Str {
+pub fn edges(e: Edges) -> Str {
     match (e.a, e.s) {
         (true, true) => "{A, S}",
         (true, false) => "{A}",
@@ -210,14 +204,14 @@ fn edges(e: Edges) -> Str {
     }
 }
 
-fn len(n: &Len) with Fmt {
+pub fn len(n: &Len) with Fmt {
     match n {
         Len::Lit(k) => k.fmt(),
         Len::Const(c) => Name(c).fmt(),
     }
 }
 
-// `<T, U>`, or nothing when there is none (`type_args`).
+// `<T, U>`, or nothing when there is none.
 pub fn type_args(ts: &Buf<Ty>) with Fmt {
     listed("<", ts, ">")
 }
@@ -234,7 +228,6 @@ fn lanes_ty(head: Str, n: &Len, l: Lane) with Fmt {
     f"] {lane_name(l)}".fmt()
 }
 
-// A type (`impl Display for Ty`).
 impl Written for Ty {
     fn write(&self) with Fmt {
         match self {
@@ -314,32 +307,13 @@ fn owner(c: RegionClass, r: &Option<String>, ts: &Buf<Ty>) with Fmt {
     put_str("]")
 }
 
-// Whether the `fn` type `t`'s text ends in (`ends_in_fn`) would take what a `fn` type writes after
-// its result: a `within` (`limit`) while it writes neither a limit nor `portable`, else
-// `portable` (`port`) while it writes no `portable` (`Ty::trailing_fn`, `impl Display for FnTy`).
-fn takes_after(t: &Ty, limit: Bool, port: Bool) -> Bool {
-    match t {
-        Ty::Boxed(_, u) => takes_after(u, limit, port),
-        Ty::Borrow(_, u, _) => takes_after(u, limit, port),
-        Ty::RRef(_, u) => takes_after(u, limit, port),
-        Ty::Ptr(_, u) => takes_after(u, limit, port),
-        Ty::Slice(u) => takes_after(u, limit, port),
-        Ty::Gen(_, u) => takes_after(u, limit, port),
-        Ty::Rc(_, _, u) => takes_after(u, limit, port),
-        Ty::Array(_, u) => takes_after(u, limit, port),
-        Ty::Dyn(_, _, _, f) => takes_after(&f.ret, limit, port),
-        Ty::Fn(g) => if limit { g.limit.is_none() && !g.portable } else { port && !g.portable },
-        _ => false,
-    }
-}
-
 // `r: region, …`.
 pub fn region_params(rs: &Buf<String>) with Fmt {
     for i in 0.., r in rs { f"{if 0 < i { ", " } else { "" }}{Name(r)}: region".fmt() }
 }
 
-// A function type (`impl Display for FnTy`); its result in parentheses where the `fn` type it
-// ends in would take this one's limit or `portable` (`takes_after`).
+// A function type; its result in parentheses where the `fn` type that ends in would take this one's
+// limit, which it does while it writes neither a limit nor `portable`, or else this one's `portable`.
 pub fn fn_ty(f: &FnTy) with Fmt {
     if 0 < f.rparams.len() {
         put_str("for<");
@@ -351,8 +325,10 @@ pub fn fn_ty(f: &FnTy) with Fmt {
     put_str("(");
     list(&f.params);
     put_str(") -> ");
-    let parens = takes_after(&f.ret, f.limit.is_some(), f.portable);
-    in_parens(&f.ret, parens);
+    let taken = last_fn(&f.ret).is_some_and(|g| {
+        !g.portable && if f.limit.is_some() { g.limit.is_none() } else { f.portable }
+    });
+    in_parens(&f.ret, taken);
     if let Some(e) = &f.limit {
         put_str(" within ");
         bound_expr(e)
@@ -365,7 +341,7 @@ pub fn in_parens(t: &Ty, parens: Bool) with Fmt {
     if parens { f"({In(t)})".fmt() } else { t.write() }
 }
 
-// `realtime + names except {Log} edges {A}` (`impl Display for BoundExpr`).
+// `realtime + names except {Log} edges {A}`.
 pub fn bound_expr(b: &BoundExpr) with Fmt {
     for i in 0.., t in &b.terms {
         if 0 < i { put_str(" + ") };
@@ -378,6 +354,12 @@ fn named(head: Str, ns: &Buf<String>) with Fmt {
     put_str(head);
     list(ns);
     put_str("}")
+}
+
+impl Written for BoundExpr {
+    fn write(&self) with Fmt {
+        bound_expr(self)
+    }
 }
 
 impl Written for BoundTerm {
@@ -404,7 +386,6 @@ impl Written for BoundTerm {
     }
 }
 
-// An atom of a bound's `row { … }` (`impl Display for BoundRowAtom`).
 impl Written for BoundRowAtom {
     fn write(&self) with Fmt {
         match self {
@@ -426,9 +407,9 @@ impl Written for BoundRowAtom {
 impl Written for CapArg {
     fn write(&self) with Fmt {
         match self {
-            CapArg::Name(n) => Name(n).fmt(),
-            CapArg::Region(r, RegionCap::Alloc) => f"{Name(r)}.alloc".fmt(),
-            CapArg::Region(r, RegionCap::Free) => f"{Name(r)}.free".fmt(),
+            CapArg::Name(n, _) => Name(n).fmt(),
+            CapArg::Region(r, RegionCap::Alloc, _) => f"{Name(r)}.alloc".fmt(),
+            CapArg::Region(r, RegionCap::Free, _) => f"{Name(r)}.free".fmt(),
         }
     }
 }
@@ -438,7 +419,7 @@ pub fn cap_args(cs: &Buf<CapArg>) with Fmt {
     listed("[", cs, "]")
 }
 
-// `c: E<…>[r] {op: k} attrs row {…}`, a capability parameter as written (`cap_param_into`).
+// `c: E<…>[r] {op: k} attrs row {…}`, a capability parameter as written.
 impl Written for CapParam {
     fn write(&self) with Fmt {
         if self.reserve { put_str("reserve ") };
@@ -454,7 +435,7 @@ pub fn cap_params(cs: &Buf<CapParam>) with Fmt {
     listed("[", cs, "]")
 }
 
-// Whether nothing of `b` is written (`BoundDecl::is_empty`).
+// Whether nothing of `b` is written.
 fn bound_is_empty(b: &BoundDecl) -> Bool {
     let unlisted = b.kinds.len() == 0 && b.attrs.len() == 0 && b.opt_in.len() == 0;
     unlisted && b.row.is_none() && b.inside.len() == 0
@@ -490,6 +471,12 @@ fn bound(b: &BoundDecl) with Fmt {
         f"{sep}inside(".fmt();
         list(&b.inside);
         put_str(")")
+    }
+}
+
+impl Written for BoundDecl {
+    fn write(&self) with Fmt {
+        bound(self)
     }
 }
 
@@ -566,7 +553,7 @@ impl Written for TypeParam {
     }
 }
 
-// `x: held keep T`, its type as written: `&out T` included (`param_ty`).
+// `x: held keep T`, its type as written: `&out T` included.
 impl Written for Param {
     fn write(&self) with Fmt {
         Name(&self.name).fmt();
@@ -646,8 +633,7 @@ fn dotted(ns: &Buf<String>) with Fmt {
     for i in 0.., n in ns { f"{if 0 < i { "." } else { "" }}{Name(n)}".fmt() }
 }
 
-// The path, each `const`, then the integer unless it is a zero after another part (`impl Display
-// for FactTerm`).
+// The path, each `const`, then the integer unless it is a zero after another part.
 fn fact_term(t: &FactTerm) with Fmt {
     dotted(&t.path);
     let first = t.path.is_empty();
@@ -658,7 +644,7 @@ fn fact_term(t: &FactTerm) with Fmt {
     if first || t.offset != 0 { f"{part_sign(first, t.negative)}{t.offset}".fmt() }
 }
 
-// `v.f`, `v[i]` or `v[lo..hi]` (`impl Display for OriginPath`).
+// `v.f`, `v[i]` or `v[lo..hi]`.
 impl Written for OriginPath {
     fn write(&self) with Fmt {
         dotted(&self.path);
@@ -680,7 +666,7 @@ impl Written for OriginPath {
     }
 }
 
-// `lhs op rhs`, an entry fact or an invariant (`require`).
+// `lhs op rhs`, an entry fact or an invariant.
 impl Written for Require {
     fn write(&self) with Fmt {
         fact_term(&self.lhs);

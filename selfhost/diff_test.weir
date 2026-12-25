@@ -1,0 +1,123 @@
+// `diff::unified` read back: its hunks turn the one text into the other, and no diff of whole lines
+// has fewer of them.
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose, coin};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use diff::{unified};
+
+// Few distinct lines, so that most are in both texts somewhere.
+fn drawn() -> Buf<u8> with Random, Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for _ in 0..below(24) {
+        out.extend_from_str(*choose(&["a\n", "b\n", "c\n", "\n", "-x\n"]).expect("a line"))
+    };
+    if coin() { out.extend_from_str("end") };
+    out
+}
+
+// The lines of a text, each with its newline.
+fn lines(b: &[u8]) -> Buf<&[u8]> with Alloc, Panic {
+    let out: Buf<&[u8]> = Buf::new();
+    let at = 0;
+    while at < b.len() {
+        let end = match b[at..].find_byte(b'\n') {
+            Some(k) => at + k + 1,
+            None => b.len(),
+        };
+        out.push(&b[at..end]);
+        at = end
+    }
+    out
+}
+
+// How many lines the longest list in both has.
+fn common(a: &[&[u8]], b: &[&[u8]]) -> usize with Alloc, Panic {
+    let row: Buf<usize> = Buf::new();
+    row.resize(b.len() + 1, 0);
+    for x in a {
+        let before = 0;
+        for y in b, k in 0.. {
+            let was = row[k + 1];
+            row[k + 1] = if *x == *y { before + 1 } else { max(was, row[k]) };
+            before = was
+        }
+    }
+    row[b.len()]
+}
+
+// The two numbers of a side of a hunk's head, `l,n`.
+fn side(b: &[u8]) -> (usize, usize) with Panic {
+    let (l, n) = b.split_once(b',').expect("a line and a count");
+    let n_ = |b: &[u8]| usize::try_from(b.parse_u64().ok().expect("a number")).expect("a number");
+    (n_(l), n_(n))
+}
+
+// `a` changed as `d` says, and how many lines `d` takes and adds.
+fn changed(a: &[&[u8]], d: &[u8]) -> (Buf<u8>, usize) with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let (at, edits, made) = (0usize, 0usize, 0usize);
+    // What the hunk being read still owes of either side.
+    let (was, is_) = (0usize, 0usize);
+    for &l in &lines(d)[2..] {
+        if l.starts_with(b"\\") {
+            // The line before has no newline.
+            continue
+        };
+        if was == 0 && is_ == 0 {
+            let [b'@', b'@', b' ', b'-', rest @ ..] = l else { Panic.panic("a hunk") };
+            let (x, rest) = rest.split_once(b' ').expect("two sides");
+            let (y, _) = rest[1..].split_once(b' ').expect("two sides");
+            let ((from, n), (to, m)) = (side(x), side(y));
+            let from = if n == 0 { from } else { from - 1 };
+            assert(at <= from, "the hunks are in order");
+            for k in at..from {
+                out.extend_from_slice(a[k]);
+                made += 1
+            };
+            assert_eq(made, if m == 0 { to } else { to - 1 });
+            at = from;
+            was = n;
+            is_ = m;
+            continue
+        };
+        let text = &l[1..];
+        if l[0] != b'+' {
+            // One without a newline has one in the diff.
+            assert(
+                text == a[at] || text.strip_suffix(b"\n") == Some(a[at]),
+                "a line of the old text",
+            );
+            was -= 1
+        };
+        if l[0] != b'-' {
+            is_ -= 1;
+            made += 1;
+            out.extend_from_slice(if l[0] == b'+' { text } else { a[at] })
+        };
+        if l[0] != b'+' { at += 1 };
+        if l[0] != b' ' { edits += 1 }
+    }
+    for k in at..a.len() { out.extend_from_slice(a[k]) };
+    (out, edits)
+}
+
+#[test]
+fn a_diff_makes_the_one_text_the_other_in_the_fewest_lines() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..300 {
+        let (a, b) = (drawn(), drawn());
+        let d: String = unified(b"a", b"b", &a, &b);
+        if a == b {
+            assert(d.is_empty(), "no diff of one text");
+            continue
+        };
+        let (x, y) = (lines(&a), lines(&b));
+        let (made, edits) = changed(&x, d.as_bytes());
+        // The last line of what it makes may lack its newline, which the line after says.
+        let whole = made == b || made.strip_suffix(b"\n") == Some(b.as_bytes());
+        assert(whole, "the hunks make the other text");
+        assert_eq(edits, x.len() + y.len() - 2 * common(&x, &y))
+    }
+}
