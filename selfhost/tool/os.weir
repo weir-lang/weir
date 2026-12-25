@@ -1,0 +1,340 @@
+// What a command of `weir` needs of its host and std does not have: files by any path (a `Dir`
+// reaches only what the command line named, and a package's dependencies and the caches are named
+// in files and variables), and other programs, clang and git.
+//
+// `Os` is that much of the C library, called by `Libc`, which the root installs around `main`. Every
+// path and string an operation takes ends in a NUL (`terminated`). tool/files.weir is what the
+// commands use.
+use cores::{processors};
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::raw::{ptr_null, ptr_offset, ptr_read, slice_ptr};
+
+// Of `open_file`: how the file is opened.
+pub enum Open: copy {
+    Read,
+    // The file emptied, or made.
+    Write,
+}
+
+// The bytes `stat` fills: Linux's `struct statx`, one layout on every machine.
+pub const STAT: usize = 256;
+
+pub effect Os {
+    fn open_file(path: &[u8], how: Open) -> Result<i32, ErrorKind>;
+    // Answers how many of `b` it filled, 0 at the end.
+    fn read_fd(fd: i32, b: &mut [u8]) -> Result<usize, ErrorKind>;
+    fn write_fd(fd: i32, b: &[u8]) -> Result<usize, ErrorKind>;
+    // Has the next `read_fd` start `n` bytes before the end.
+    fn seek_back(fd: i32, n: usize) -> Result<Unit, ErrorKind>;
+    fn close_fd(fd: i32);
+    // Of a symbolic link itself unless `follow`.
+    fn stat(path: &[u8], follow: Bool, to: &mut [u8; STAT]) -> Result<Unit, ErrorKind>;
+    // Appends each entry of the directory: its `d_type`, its name and a NUL.
+    fn entries(path: &[u8], to: &mut Buf<u8>) -> Result<Unit, ErrorKind>;
+    // Appends the absolute path with no link on it that `path` is.
+    fn resolve(path: &[u8], to: &mut Buf<u8>) -> Result<Unit, ErrorKind>;
+    // Opens a new file, `path` ending in six `X` that become its name.
+    fn open_new(path: &mut [u8]) -> Result<i32, ErrorKind>;
+    // Makes a new directory, for this user alone, named as `open_new` names a file.
+    fn make_new_dir(path: &mut [u8]) -> Result<Unit, ErrorKind>;
+    fn change_mode(path: &[u8], mode: u32) -> Result<Unit, ErrorKind>;
+    fn move_path(from: &[u8], to: &[u8]) -> Result<Unit, ErrorKind>;
+    // Removes a file, or an empty directory.
+    fn remove_path(path: &[u8]) -> Result<Unit, ErrorKind>;
+    fn make_dir(path: &[u8], mode: u32) -> Result<Unit, ErrorKind>;
+    // Makes `path` the directory the process works in.
+    fn change_dir(path: &[u8]) -> Result<Unit, ErrorKind>;
+    // Starts the program `args[0]` with the environment `env`, both strings end to end, its input
+    // empty, its output and its errors written to the files `out` and `err`, and answers its number.
+    fn spawn(args: &[u8], env: &[u8], out: &[u8], err: &[u8]) -> Result<i32, ErrorKind>;
+    // Answers the wait status of a program `spawn` started, once it ends.
+    fn wait_for(process: i32) -> Result<i32, ErrorKind>;
+    // How many processors this process may run on.
+    fn processor_count() -> usize;
+    fn process_id() -> i32;
+    // Appends the kernel's name of the machine.
+    fn machine(to: &mut Buf<u8>);
+}
+
+extern "C" fn c_errno() -> Ptr<i32> in foreign with {block} link "__errno_location";
+
+extern "C" fn c_open(path: &u8, flags: i32) -> i32 with {block} link "open";
+
+extern "C" fn c_creat(path: &u8, mode: u32) -> i32 with {block} link "creat";
+
+extern "C" fn c_read(fd: i32, b: &mut [u8]) -> isize with {block} link "read";
+
+extern "C" fn c_write(fd: i32, b: &[u8]) -> isize with {block} link "write";
+
+extern "C" fn c_lseek(fd: i32, by: i64, from: i32) -> i64 with {block} link "lseek";
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+extern "C" fn c_statx(
+    dir: i32,
+    path: &u8,
+    flags: i32,
+    mask: u32,
+    to: &mut [u8; 256],
+) -> i32 with {block} link "statx";
+
+extern "C" fn c_opendir(path: &u8) -> Option<Ptr<u8> in foreign> with {block} link "opendir";
+
+extern "C" fn c_readdir(
+    d: Ptr<u8> in foreign,
+) -> Option<Ptr<u8> in foreign> with {block} link "readdir";
+
+extern "C" fn c_closedir(d: Ptr<u8> in foreign) -> i32 with {block} link "closedir";
+
+extern "C" fn c_realpath(
+    path: &u8,
+    to: &mut [u8; 4096],
+) -> Option<Ptr<u8> in foreign> with {block} link "realpath";
+
+extern "C" fn c_mkstemp(path: &mut u8) -> i32 with {block} link "mkstemp";
+
+extern "C" fn c_mkdtemp(path: &mut u8) -> Option<Ptr<u8> in foreign> with {block} link "mkdtemp";
+
+extern "C" fn c_chmod(path: &u8, mode: u32) -> i32 with {block} link "chmod";
+
+extern "C" fn c_rename(from: &u8, to: &u8) -> i32 with {block} link "rename";
+
+extern "C" fn c_remove(path: &u8) -> i32 with {block} link "remove";
+
+extern "C" fn c_mkdir(path: &u8, mode: u32) -> i32 with {block} link "mkdir";
+
+extern "C" fn c_chdir(path: &u8) -> i32 with {block} link "chdir";
+
+extern "C" fn c_getpid() -> i32 with {block} link "getpid";
+
+extern "C" fn c_uname(to: &mut [u8; 512]) -> i32 with {block} link "uname";
+
+extern "C" fn c_actions_init(
+    a: &mut [u64; 16],
+) -> i32 with {block} link "posix_spawn_file_actions_init";
+
+extern "C" fn c_actions_open(
+    a: &mut [u64; 16],
+    fd: i32,
+    path: &u8,
+    flags: i32,
+    mode: u32,
+) -> i32 with {block} link "posix_spawn_file_actions_addopen";
+
+extern "C" fn c_actions_end(
+    a: &mut [u64; 16],
+) -> i32 with {block} link "posix_spawn_file_actions_destroy";
+
+extern "C" fn c_spawn(
+    pid: &mut i32,
+    file: &u8,
+    actions: &[u64; 16],
+    attributes: Option<&u64>,
+    args: &Ptr<u8> in foreign,
+    env: &Ptr<u8> in foreign,
+) -> i32 with {block} link "posix_spawnp";
+
+extern "C" fn c_waitpid(
+    pid: i32,
+    status: &mut i32,
+    options: i32,
+) -> i32 with {block} link "waitpid";
+
+// Linux's.
+const O_WRONLY: i32 = 1;
+const O_CREAT: i32 = 64;
+const O_TRUNC: i32 = 512;
+const O_CLOEXEC: i32 = 524288;
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: i32 = 256;
+const STATX_BASIC_STATS: u32 = 2047;
+// Where a `struct dirent` has the entry's type and its name.
+const D_TYPE: usize = 18;
+const D_NAME: usize = 19;
+// Where the machine's name is in a `struct utsname`, after four of 65 bytes.
+const MACHINE: usize = 260;
+const EINTR: i32 = 4;
+const SEEK_END: i32 = 2;
+
+// `s` as C reads it: with a NUL at its end.
+pub fn terminated(s: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::with_capacity(s.len() +| 1);
+    out.extend_from_slice(s);
+    out.push(0);
+    out
+}
+
+// The start of each string of `text`, then a null, as `argv` and `envp` are.
+fn starts(text: &[u8]) -> Buf<Ptr<u8> in foreign> with Alloc {
+    let out: Buf<Ptr<u8> in foreign> = Buf::new();
+    let rest = text;
+    while let Some((s, after)) = rest.split_once(0) {
+        out.push(unsafe { slice_ptr(s) });
+        rest = after
+    };
+    out.push(ptr_null());
+    out
+}
+
+// Appends the string C has at `p`.
+fn copy_string(p: Ptr<u8> in foreign, to: &mut Buf<u8>) with Alloc {
+    let i = 0usize;
+    loop {
+        let b = unsafe { ptr_read(ptr_offset(p, i)) };
+        if b == 0 { break };
+        to.push(b);
+        i +%= 1
+    }
+}
+
+handler Libc: link shared for Os with Alloc portable {
+    fn open_file(path, how) {
+        let [first, ..] = path else { return Err(NotFound) };
+        let fd = match how {
+            Open::Read => c_open(first, O_CLOEXEC),
+            Open::Write => c_creat(first, 0o666),
+        };
+        if fd < 0 { Err(failure(unsafe { ptr_read(c_errno()) })) } else { Ok(fd) }
+    }
+    fn read_fd(fd, b) {
+        loop {
+            let n = c_read(fd, &mut *b);
+            if let Some(n) = usize::try_from(n) { return Ok(n) };
+            let e = unsafe { ptr_read(c_errno()) };
+            if e != EINTR { return Err(failure(e)) }
+        }
+    }
+    fn write_fd(fd, b) {
+        loop {
+            let n = c_write(fd, b);
+            if let Some(n) = usize::try_from(n) { return Ok(n) };
+            let e = unsafe { ptr_read(c_errno()) };
+            if e != EINTR { return Err(failure(e)) }
+        }
+    }
+    fn seek_back(fd, n) {
+        let by = i64::try_from(n) ?? return Err(InvalidInput);
+        if c_lseek(fd, 0 -% by, SEEK_END) < 0 {
+            Err(failure(unsafe { ptr_read(c_errno()) }))
+        } else {
+            Ok(())
+        }
+    }
+    fn close_fd(fd) {
+        c_close(fd);
+    }
+    fn stat(path, follow, to) {
+        let [first, ..] = path else { return Err(NotFound) };
+        let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+        if c_statx(AT_FDCWD, first, flags, STATX_BASIC_STATS, to) == 0 {
+            Ok(())
+        } else {
+            Err(failure(unsafe { ptr_read(c_errno()) }))
+        }
+    }
+    fn entries(path, to) {
+        let [first, ..] = path else { return Err(NotFound) };
+        let Some(d) = c_opendir(first) else { return Err(failure(unsafe { ptr_read(c_errno()) })) };
+        while let Some(e) = c_readdir(d) {
+            to.push(unsafe { ptr_read(ptr_offset(e, D_TYPE)) });
+            copy_string(ptr_offset(e, D_NAME), &mut *to);
+            to.push(0)
+        };
+        c_closedir(d);
+        Ok(())
+    }
+    fn resolve(path, to) {
+        let [first, ..] = path else { return Err(NotFound) };
+        let b = [0u8; 4096];
+        let Some(p) = c_realpath(first, &mut b) else {
+            return Err(failure(unsafe { ptr_read(c_errno()) }))
+        };
+        copy_string(p, to);
+        Ok(())
+    }
+    fn open_new(path) {
+        let [first, ..] = path else { return Err(NotFound) };
+        let fd = c_mkstemp(first);
+        if fd < 0 { Err(failure(unsafe { ptr_read(c_errno()) })) } else { Ok(fd) }
+    }
+    fn make_new_dir(path) {
+        let [first, ..] = path else { return Err(NotFound) };
+        if c_mkdtemp(first) is Some(_) {
+            Ok(())
+        } else {
+            Err(failure(unsafe { ptr_read(c_errno()) }))
+        }
+    }
+    fn change_mode(path, mode) {
+        let [first, ..] = path else { return Err(NotFound) };
+        if c_chmod(first, mode) == 0 {
+            Ok(())
+        } else {
+            Err(failure(unsafe { ptr_read(c_errno()) }))
+        }
+    }
+    fn move_path(from, to) {
+        let ([a, ..], [b, ..]) = (from, to) else { return Err(NotFound) };
+        if c_rename(a, b) == 0 { Ok(()) } else { Err(failure(unsafe { ptr_read(c_errno()) })) }
+    }
+    fn remove_path(path) {
+        let [first, ..] = path else { return Err(NotFound) };
+        if c_remove(first) == 0 { Ok(()) } else { Err(failure(unsafe { ptr_read(c_errno()) })) }
+    }
+    fn make_dir(path, mode) {
+        let [first, ..] = path else { return Err(NotFound) };
+        if c_mkdir(first, mode) == 0 {
+            Ok(())
+        } else {
+            Err(failure(unsafe { ptr_read(c_errno()) }))
+        }
+    }
+    fn change_dir(path) {
+        let [first, ..] = path else { return Err(NotFound) };
+        if c_chdir(first) == 0 { Ok(()) } else { Err(failure(unsafe { ptr_read(c_errno()) })) }
+    }
+    fn spawn(args, env, out, err) {
+        let (argv, envp) = (starts(args), starts(env));
+        let ([file, ..], [a, ..], [e, ..]) = (args, &argv[..], &envp[..]) else {
+            return Err(NotFound)
+        };
+        let ([out, ..], [err, ..]) = (out, err) else { return Err(NotFound) };
+        let actions = [0u64; 16];
+        c_actions_init(&mut actions);
+        c_actions_open(&mut actions, 0, &b"/dev/null\0"[0], 0, 0);
+        c_actions_open(&mut actions, 1, out, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+        c_actions_open(&mut actions, 2, err, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+        let pid = 0i32;
+        // Its failure is its result, not `errno`.
+        let failed = c_spawn(&mut pid, file, &actions, None, a, e);
+        c_actions_end(&mut actions);
+        if failed != 0 { Err(failure(failed)) } else { Ok(pid) }
+    }
+    fn wait_for(process) {
+        let status = 0i32;
+        while c_waitpid(process, &mut status, 0) < 0 {
+            let e = unsafe { ptr_read(c_errno()) };
+            if e != EINTR { return Err(failure(e)) }
+        };
+        Ok(status)
+    }
+    fn processor_count() {
+        processors()
+    }
+    fn process_id() {
+        c_getpid()
+    }
+    fn machine(to) {
+        let names = [0u8; 512];
+        if c_uname(&mut names) != 0 { return };
+        for &c in &names[MACHINE..] {
+            if c == 0 { break };
+            to.push(c)
+        }
+    }
+}
+
+fn failure(errno: i32) -> ErrorKind {
+    ErrorKind::from_errno(Int::from(errno))
+}

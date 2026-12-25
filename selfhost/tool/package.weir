@@ -1,0 +1,450 @@
+// Packages (docs/syntax.md "Packages"): a manifest read from its text, the package a directory is
+// in, and the modules one holds. tool/graph.weir follows the dependencies.
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{Display, Fmt, String, put_utf8_lossy};
+use std::test::{assert, assert_eq, assert_ok};
+use std::utf8::{char_count};
+use tool::request::{misuse};
+use tool::files::{Entry, Failure, Files, InMemory, Kind, Tree};
+use tool::files::{exists, file_name, is_dir, is_file, join, read_text};
+use word::{is_path, is_segment};
+
+pub const MANIFEST: Str = "weir.pkg";
+
+// `package <name> [app with { … }] [lib with { … }]` and the lines after it.
+pub struct Package {
+    pub name: Buf<u8>,
+    // Where the `package` line is, and how many characters wide.
+    pub line: u32,
+    pub width: u32,
+    // The modules whose files may use `unsafe`, each a path from the root.
+    pub unsafe_modules: Buf<Buf<u8>>,
+    pub deps: Buf<Dep>,
+    // The effects its roots and its externs may name (R-Ceiling clause 4).
+    pub app: Option<Buf<Buf<u8>>>,
+    // Those its `pub fn`s may (clause 5).
+    pub lib: Option<Buf<Buf<u8>>>,
+    // Whether the runtime of its binaries leaves the environment's WEIR_ variables unread.
+    pub sealed: Bool,
+}
+
+// `dep <name> <source> [unsafe] [with { <effect>, … }]`.
+pub struct Dep {
+    // What the depender's `use` paths start with.
+    pub name: Buf<u8>,
+    pub source: Origin,
+    pub unsafe_ok: Bool,
+    pub ceiling: Option<Buf<Buf<u8>>>,
+    pub line: u32,
+    pub width: u32,
+}
+
+pub enum Origin {
+    // A directory, from the depender's root unless absolute.
+    Path(Buf<u8>),
+    // One commit, by its full id.
+    Git { url: Buf<u8>, rev: Buf<u8> },
+}
+
+// What is wrong with a manifest, and at which line.
+pub struct Invalid {
+    pub line: u32,
+    pub message: String,
+}
+
+// Whether `s` is a commit id written in full.
+pub fn is_rev(s: &[u8]) -> Bool {
+    s.len() is 40 | 64 && s.iter().all(|c| *c is b'0'..=b'9' | b'a'..=b'f')
+}
+
+const PACKAGE_FORM: Str = "a package line is `package <name>`, then `app with { <effect>, … }` and `lib with { <effect>, … }` if wanted";
+const DEP_FORM: Str = "`dep <name> path <dir>` or `dep <name> git <url> rev <full commit id>`, then `unsafe` and `with { <effect>, … }` if wanted";
+
+pub fn parse(text: &[u8]) -> Result<Package, Invalid> with Alloc {
+    let line = 1u32;
+    match catch(|| lines(text, &mut line)) {
+        Ok(p) => Ok(p),
+        Err(message) => Err(Invalid { line, message }),
+    }
+}
+
+// `parse`, `line` the one being read.
+fn lines(text: &[u8], line: &mut u32) -> Package with Alloc, Throw<String> {
+    // Of line 0 until its `package` line is read.
+    let p = Package {
+        name: Buf::new(),
+        line: 0,
+        width: 0,
+        unsafe_modules: Buf::new(),
+        deps: Buf::new(),
+        app: None,
+        lib: None,
+        sealed: false,
+    };
+    for raw in text.lines(), i in 0.. {
+        *line = (i +% 1).wrap::<u32>();
+        let (body, _) = raw.split_once(b'#') ?? (raw, b"");
+        let words: Buf<&[u8]> = Buf::new();
+        for w in body.split(b' ') {
+            for w in w.split(b'\t') {
+                let w = w.trim();
+                if !w.is_empty() { words.push(w) }
+            }
+        };
+        let width = char_count(raw.trim_end()).wrap::<u32>();
+        directive(&mut p, &words, *line, width)
+    };
+    if p.line == 0 {
+        *line = 1;
+        misuse("missing `package <name>` directive")
+    };
+    p
+}
+
+// Reads line `n`, whose words are `words`, into the package.
+fn directive(p: &mut Package, words: &[&[u8]], n: u32, width: u32) with Alloc, Throw<String> {
+    let [first, rest @ ..] = words else { return };
+    if p.line == 0 {
+        if *first != b"package" { misuse("the first directive must be `package <name>`") };
+        let [name, rest @ ..] = rest else { misuse("`package` takes one name") };
+        let name = *name;
+        if !is_segment(name) { misuse(f"package name `{name}` is not an identifier without `__`") };
+        let (app, lib) = own_ceilings(rest);
+        p.name = Buf::from_slice(name);
+        p.line = n;
+        p.width = width;
+        p.app = app;
+        p.lib = lib;
+        return
+    };
+    match *first {
+        b"package" => misuse("duplicate `package` directive"),
+        b"unsafe" => {
+            let [m] = rest else {
+                misuse(
+                    "`unsafe` names one module the package permits `unsafe` in: `unsafe <module path>`",
+                )
+            };
+            let m = *m;
+            for s in m.split_str(b"::") {
+                if !is_segment(s) {
+                    misuse(
+                        f"`unsafe {m}` is not a module path: identifiers without `__` joined by `::`",
+                    )
+                }
+            };
+            if p.unsafe_modules.iter().any(|u| u.as_bytes() == m) {
+                misuse(f"duplicate `unsafe {m}`")
+            };
+            p.unsafe_modules.push(Buf::from_slice(m))
+        },
+        b"dep" => {
+            let d = dependency(rest, n, width);
+            if p.dep(&d.name).is_some() { misuse(f"duplicate dependency `{d.name}`") };
+            p.deps.push(d)
+        },
+        b"runtime" => match rest {
+            [b"sealed"] => {
+                if p.sealed { misuse("duplicate `runtime sealed`") };
+                p.sealed = true
+            },
+            _ => misuse(
+                "`runtime` takes one word, `sealed`: the package's binaries read no `WEIR_` variable",
+            ),
+        },
+        other => misuse(f"unknown directive `{other}`"),
+    }
+}
+
+fn own_ceilings(words: &[&[u8]]) -> (Option<Buf<Buf<u8>>>, Option<Buf<Buf<u8>>>) with
+    Alloc,
+    Throw<String>,
+{
+    let (app, lib): (Option<Buf<Buf<u8>>>, Option<Buf<Buf<u8>>>) = (None, None);
+    let rest = words;
+    while let [kind, b"with", tail @ ..] = rest {
+        let end = tail.iter().position(|w| w.ends_with(b"}")) ?? misuse(PACKAGE_FORM);
+        let kind = *kind;
+        if tail.len() <= end { break };
+        let read = ceiling(&tail[..end + 1]);
+        let twice = match kind {
+            b"app" => replace(&mut app, Some(read)).is_some(),
+            b"lib" => replace(&mut lib, Some(read)).is_some(),
+            _ => misuse(f"unexpected `{kind}`: {PACKAGE_FORM}"),
+        };
+        if twice { misuse(f"`{kind} with {{ … }}` twice on the package line") };
+        rest = &tail[end + 1..]
+    };
+    if let [word, ..] = rest { misuse(f"unexpected `{*word}`: {PACKAGE_FORM}") };
+    (app, lib)
+}
+
+fn dependency(words: &[&[u8]], line: u32, width: u32) -> Dep with Alloc, Throw<String> {
+    let [name, kind, rest @ ..] = words else { misuse(f"a dependency is {DEP_FORM}") };
+    let name = *name;
+    if !is_segment(name) { misuse(f"dependency name `{name}` is not an identifier without `__`") };
+    if name == b"std" { misuse("`std` is built in, never a dependency") };
+    let (source, rest) = match (*kind, rest) {
+        (b"path", [dir, rest @ ..]) => (Origin::Path(Buf::from_slice(*dir)), rest),
+        (b"git", [url, b"rev", rev, rest @ ..]) => {
+            let rev = *rev;
+            if !is_rev(rev) {
+                misuse(f"`{rev}` is not a full commit id: 40 or 64 lowercase hex digits")
+            };
+            (Origin::Git { url: Buf::from_slice(*url), rev: Buf::from_slice(rev) }, rest)
+        },
+        _ => misuse(f"a dependency is {DEP_FORM}"),
+    };
+    let (unsafe_ok, rest) = match rest {
+        [b"unsafe", rest @ ..] => (true, rest),
+        _ => (false, rest),
+    };
+    let bound = match rest {
+        [] => None,
+        [b"with", rest @ ..] => Some(ceiling(rest)),
+        [word, ..] => misuse(f"unexpected `{*word}`: a dependency is {DEP_FORM}"),
+    };
+    Dep { name: Buf::from_slice(name), source, unsafe_ok, ceiling: bound, line, width }
+}
+
+// `{ <effect>, … }`: each effect once, a comma after the last allowed.
+fn ceiling(words: &[&[u8]]) -> Buf<Buf<u8>> with Alloc, Throw<String> {
+    let text: Buf<u8> = Buf::new();
+    for &w in words, i in 0.. {
+        if i != 0 { text.push(b' ') };
+        text.extend_from_slice(w)
+    };
+    let [b'{', inner @ .., b'}'] = text.as_bytes() else {
+        misuse("a ceiling is `with { <effect>, … }`")
+    };
+    let out: Buf<Buf<u8>> = Buf::new();
+    let inner = inner.trim();
+    let inner = inner.strip_suffix(b",") ?? inner;
+    if inner.is_empty() { return out };
+    for item in inner.split(b',') {
+        let item = item.trim();
+        if !is_path(item) { misuse(f"`{item}` in a ceiling is not an effect's path") };
+        if out.iter().any(|x| x.as_bytes() == item) { misuse(f"`{item}` is in the ceiling twice") };
+        out.push(Buf::from_slice(item))
+    };
+    out
+}
+
+impl Package {
+    // The dependency named `name`.
+    pub fn dep(&self, name: &[u8]) -> Option<&Dep> {
+        self.deps.iter().find(|d| d.name.as_bytes() == name)
+    }
+}
+
+// A ceiling as it is written: `with { Alloc, std::net::Net }`.
+pub struct Written(pub &[Buf<u8>]): forget copy;
+
+impl Display for Written {
+    fn fmt(&self) with Fmt {
+        if self.0.is_empty() { return "with {}".fmt() };
+        "with { ".fmt();
+        for e in self.0, i in 0.. {
+            if i != 0 { ", ".fmt() };
+            put_utf8_lossy(e)
+        };
+        " }".fmt()
+    }
+}
+
+// The manifest at `path`, or the line that says why there is none to read.
+pub fn manifest(path: &[u8]) -> Result<Package, String> with Files, Alloc {
+    match read_text(path) {
+        Ok(text) => match parse(&text) {
+            Ok(p) => Ok(p),
+            Err(e) => Err(String::from_fmt(f"{path}:{e.line}: {e.message}")),
+        },
+        Err(why) => Err(String::from_fmt(f"{path}: {why}")),
+    }
+}
+
+// Where the files of a directory are in their package.
+pub struct Site {
+    // The package's root with no link on its path, and as it is written from the directory.
+    pub canon: Buf<u8>,
+    pub shown: Buf<u8>,
+    // The directory's path from the root, empty for the root itself.
+    pub sub: Buf<u8>,
+    pub package: Package,
+}
+
+// The site of `dir`: `None` where no directory at or above it has a manifest; an `Err` names one that
+// cannot be read.
+pub fn site(dir: &[u8]) -> Result<Option<Site>, String> with Files, Alloc {
+    let canon = match real_path(dir) {
+        Ok(p) => p,
+        Err(e) => return Err(String::from_fmt(f"{dir}: {Failure(e)}")),
+    };
+    let root = canon.clone();
+    loop {
+        let at = join(&root, MANIFEST.as_bytes());
+        if is_file(&at) {
+            let package = manifest(&at)?;
+            let sub = canon.as_bytes().strip_prefix(&root) ?? b"";
+            let sub: Buf<u8> = Buf::from_slice(sub.strip_prefix(b"/") ?? sub);
+            let shown = as_written(dir, &root, &sub);
+            return Ok(Some(Site { canon: root, shown, sub, package }))
+        };
+        if root.len() <= 1 { return Ok(None) };
+        root.truncate((root.as_bytes().rfind(b"/") ?? 0).max(1))
+    }
+}
+
+// The root `canon` as it is written from `dir`, `sub` beneath it: the last components of `dir`
+// dropped, or `..` added, where that names it.
+fn as_written(dir: &[u8], canon: &[u8], sub: &[u8]) -> Buf<u8> with Files, Alloc {
+    let written = tidy(dir);
+    if !sub.is_empty() {
+        for _ in sub.split(b'/') {
+            if file_name(&written) is b"" | b".." {
+                written = join(&written, b"..")
+            } else {
+                written.truncate(written.as_bytes().rfind(b"/") ?? 0)
+            }
+        }
+    };
+    match real_path(&written) {
+        Ok(p) if p.as_bytes() == canon => written,
+        _ => Buf::from_slice(canon),
+    }
+}
+
+// `path` with each `.` and doubled `/` taken out.
+pub fn tidy(path: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    if path.starts_with(b"/") { out.push(b'/') };
+    for part in path.split(b'/') {
+        if part.is_empty() || part == b"." { continue };
+        if !out.is_empty() && !out.as_bytes().ends_with(b"/") { out.push(b'/') };
+        out.extend_from_slice(part)
+    };
+    out
+}
+
+// Every module of the package at `root`, by its path (`b::c` for `b/c.weir`), sorted: the
+// directories of nested packages are left out, and those whose name is no identifier. No link to a
+// directory outside the root is followed, and none is walked twice.
+pub fn modules(root: &[u8]) -> Buf<Buf<u8>> with Files, Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let Ok(top) = real_path(root) else { return out };
+    let seen: Buf<Buf<u8>> = Buf::new();
+    let links: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+    links.push((Buf::from_slice(if root.is_empty() { b"." } else { root }), Buf::new()));
+    // The directories reached by a link come after those that are there themselves.
+    let next = 0usize;
+    while next < links.len() {
+        let dirs: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+        dirs.push((links[next].0.clone(), links[next].1.clone()));
+        next += 1;
+        while let Some((dir, prefix)) = dirs.pop() {
+            if !prefix.is_empty() && exists(&join(&dir, MANIFEST.as_bytes())) { continue };
+            let Ok(canon) = real_path(&dir) else { continue };
+            let inside = canon.as_bytes() == top.as_bytes()
+                || canon.as_bytes().strip_prefix(&top).map_or(false, |r| r.starts_with(b"/"));
+            if !inside || seen.contains(&canon) { continue };
+            seen.push(canon);
+            let entries: Buf<Entry> = Buf::new();
+            if list_dir(&dir, &mut entries).is_err() { continue };
+            for e in &entries {
+                let name = e.name.as_bytes();
+                let path = join(&dir, name);
+                let named: Buf<u8> = prefix.clone();
+                if !prefix.is_empty() { named.extend_from_str("::") };
+                if is_dir(&path) {
+                    if !is_segment(name) { continue };
+                    named.extend_from_slice(name);
+                    if e.kind is Kind::Link {
+                        links.push((path, named))
+                    } else {
+                        dirs.push((path, named))
+                    }
+                } else if let Some(stem) = name.strip_suffix(b".weir") {
+                    if is_segment(stem) {
+                        named.extend_from_slice(stem);
+                        out.push(named)
+                    }
+                }
+            }
+        }
+    };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out
+}
+
+// A program that loads every module of the package at or above `dir`: the path of its entry, a file
+// at the root named `stem` apart from the modules, and its text, a `use` line each. An `Err` says
+// that there is no package, or nothing in it.
+pub fn whole(dir: &[u8], stem: Str) -> Result<(Buf<u8>, Buf<u8>), String> with Files, Alloc {
+    let Ok(Some(at)) = site(dir) else {
+        return Err(String::from_fmt(f"no `{MANIFEST}` at or above {dir}"))
+    };
+    let all = modules(&at.shown);
+    if all.is_empty() {
+        return Err(String::from_fmt(f"package `{at.package.name}` has no `.weir` module"))
+    };
+    let name: Buf<u8> = Buf::from_slice(stem.as_bytes());
+    while all.contains(&name) { name.push(b'_') };
+    name.extend_from_str(".weir");
+    let text: Buf<u8> = Buf::new();
+    for m in &all {
+        text.extend_from_str("use ");
+        text.extend_from_slice(m);
+        text.extend_from_str("::{};\n")
+    };
+    Ok((join(&at.shown, &name), text))
+}
+
+fn wrong(text: &[u8]) -> Buf<u8> with Alloc, Panic {
+    match parse(text) {
+        Ok(_) => Panic.panic("an invalid manifest was read"),
+        Err(e) => Buf::from_slice(String::from_fmt(f"{e.line}: {e.message}").as_bytes()),
+    }
+}
+
+#[test]
+fn a_manifest_is_read_line_by_line() with Alloc, Panic {
+    let text = b"# a package\npackage geo app with { Alloc, std::net::Net, } lib with {}\nunsafe sys::ring\ndep x path ../x unsafe with { Alloc }\n";
+    let Ok(p) = parse(text) else { Panic.panic("not read") };
+    assert_eq(p.name.as_bytes(), b"geo");
+    assert_eq(p.line, 2);
+    let x = p.dep(b"x").expect("the dependency");
+    assert(x.unsafe_ok && x.ceiling.is_some() && x.line == 4, "its line");
+    let Package { app: Some(app), lib: Some(lib), .. } = p else { Panic.panic("no ceilings") };
+    assert_eq((app.len(), lib.len()), (2, 0));
+    assert_eq(wrong(b"unsafe a\n").as_bytes(), b"1: the first directive must be `package <name>`");
+    assert_eq(
+        wrong(b"\npackage a__b\n").as_bytes(),
+        b"2: package name `a__b` is not an identifier without `__`",
+    );
+    assert_eq(
+        wrong(b"package a\ndep std path x\n").as_bytes(),
+        b"2: `std` is built in, never a dependency",
+    );
+    assert_eq(
+        wrong(b"package a\nruntime sealed\nruntime sealed").as_bytes(),
+        b"3: duplicate `runtime sealed`",
+    );
+    assert_eq(wrong(b"").as_bytes(), b"1: missing `package <name>` directive")
+}
+
+#[test]
+fn a_directory_is_in_the_nearest_package_above() with Alloc, Panic {
+    let tree = Tree::new();
+    tree.put(b"p/weir.pkg", b"package p\n");
+    tree.put(b"p/a/b.weir", b"");
+    tree.put(b"p/c.weir", b"");
+    tree.put(b"p/n/weir.pkg", b"package n\n");
+    tree.put(b"p/n/d.weir", b"");
+    with InMemory(&mut tree);
+    let at = assert_ok(site(b"p/a")).expect("a package");
+    assert_eq((at.shown.as_bytes(), at.sub.as_bytes()), (b"p", b"a"));
+    let (entry, text) = assert_ok(whole(b"p/a", "test"));
+    assert_eq(entry.as_bytes(), b"p/test.weir");
+    assert_eq(text.as_bytes(), b"use a::b::{};\nuse c::{};\n")
+}

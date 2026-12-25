@@ -1,0 +1,285 @@
+// `weir doc`: one item of std or section of a guide looked up, or the reference of a file, a package
+// or std (docs/surface.md §15).
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::string::{Fmt, String, ToBuf, eprintln, print, println};
+use diag::{Layout, refuses};
+use tool::request::{Documented, misuse};
+use tool::doc_guide::{GUIDES, Guide, guide, put_section};
+use tool::doc_html;
+use tool::doc_index::{index};
+use tool::doc_link::{Index, STD_DIR};
+use tool::doc_lookup::{put_named, std_modules};
+use tool::doc_markdown;
+use tool::doc_markdown::{File};
+use tool::doc_reference::{Page, Reference, Roots, iface_of, page, std_names, std_reference, under};
+use tool::doc_search::{put_found};
+use tool::exit::{Exit};
+use tool::files::{Failure, Files, exists, file_name, join, parent, read_text};
+use tool::graph::{Graph};
+use tool::home::{own_text, root};
+use tool::package::{modules, site, whole};
+use tool::toolchain::{Loaded, Reads, Toolchain, lacks, tell, unaccepted};
+use word::{is_path};
+
+// Prints what `of` names, or writes the pages of its reference into the directory `out`.
+pub fn doc(of: Documented, out: Option<Buf<u8>>, layout: Layout) -> Exit with
+    Files,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String> migrates,
+{
+    if let Documented::Named(name) = &of {
+        if (is_path(name) || guide(name).is_some()) && !exists(name) {
+            if out.is_some() { misuse(f"`--out` takes no name to look up, `{name}`") };
+            return printed(|| named(name))
+        }
+    };
+    let std = match std_reference(&join(&root(), b"std")) {
+        Ok(r) => r,
+        Err(why) => return refused(&why),
+    };
+    let own = match of {
+        Documented::Std => return written(&std, None, out),
+        Documented::File(path) => of_file(&path, layout),
+        Documented::Named(dir) => of_package(&dir, layout),
+        Documented::Here => of_package(b".", layout),
+    };
+    match own {
+        Ok(r) => written(&r, Some(&std), out),
+        Err(e) => e,
+    }
+}
+
+// Prints the names of what of std and the guides `words` are about.
+pub fn search(words: &[Buf<u8>]) -> Exit with
+    Files,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    printed(|| {
+        let modules = std_modules(&join(&root(), b"std"), None)?;
+        let guides: Buf<(Guide, Buf<u8>)> = Buf::new();
+        for g in &GUIDES { guides.push((*g, own_text(g.file)?)) };
+        put_found(&modules, &guides, words)
+    })
+}
+
+fn named(name: &[u8]) -> Result<Unit, String> with Fmt any, Files, Env, Alloc, Panic {
+    if let Some((g, id)) = guide(name) {
+        let text = own_text(g.file)?;
+        return put_section(g, &text, id)
+    };
+    // A module's path asks for that module alone.
+    let std = join(&root(), b"std");
+    if let Some(of) = name.strip_prefix(b"std::") {
+        let one = std_modules(&std, Some(of))?;
+        if !one.is_empty() { return put_named(&one, name) }
+    };
+    let all = std_modules(&std, None)?;
+    put_named(&all, name)
+}
+
+// Prints what `put` writes, or why it writes nothing.
+fn printed(put: fn() -> Result<Unit, String> with Fmt any) -> Exit with Alloc, Stdout, Stderr {
+    let text: Buf<u8> = Buf::new();
+    match with ToBuf(&mut text) { put() } {
+        Ok(_) => {
+            Stdout.write_bytes(&text);
+            Exit::Done
+        },
+        Err(why) => refused(&why),
+    }
+}
+
+fn refused(why: &String) -> Exit with Stderr {
+    eprintln(f"weir: {*why}");
+    Exit::Refused
+}
+
+// Reads the program at `path`, of text `text`, to know that its modules are ones; its warnings are
+// not told.
+fn elaborated(path: &[u8], text: Buf<u8>, layout: Layout) -> Result<Loaded, Exit> with
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let l = match load(path, text, Reads::Program) {
+        Ok(l) => l,
+        Err(why) => return Err(refused(&why)),
+    };
+    if refuses(&l.found) {
+        unaccepted(&mut l);
+        tell(&l.found, layout, &l.sources);
+        return Err(Exit::Diagnostics)
+    };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Err(Exit::Refused)
+    };
+    Ok(l)
+}
+
+// What `use` lines call the packages that the one at `canon` depends on.
+fn roots(graph: &Graph, canon: &[u8]) -> Roots with Alloc, Panic {
+    let deps: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+    let Some(n) = graph.node(canon) else { return Roots { own: Buf::new(), deps } };
+    for e in &graph.edges {
+        if e.from == n {
+            deps.push((graph.dep(*e).name.clone(), graph.nodes[e.to].package.name.clone()))
+        }
+    };
+    Roots { own: graph.nodes[n].package.name.clone(), deps }
+}
+
+// The module of one file. An entry's items have no path, so no line of its `.iface` is shown.
+fn of_file(path: &[u8], layout: Layout) -> Result<Reference, Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let text = match read_text(path) {
+        Ok(t) => t,
+        Err(why) => return Err(refused(&String::from_fmt(f"{path}: {why}"))),
+    };
+    let l = elaborated(path, text.clone(), layout)?;
+    let name = file_name(path);
+    let module: Buf<u8> = Buf::from_slice(name.strip_suffix(b".weir") ?? name);
+    let of = Roots { own: Buf::new(), deps: Buf::new() };
+    if let Ok(Some(at)) = site(parent(path)) {
+        let dir: Buf<u8> = at.sub.as_bytes().replace(b"/", b"::");
+        module = under(&at.package.name, &under(&dir, &module));
+        of = roots(&l.graph, &at.canon)
+    };
+    let pages: Buf<Page> = Buf::new();
+    pages.push(page(&module, Buf::from_slice(path), &text, iface_of(path), &of, None));
+    Ok(Reference { title: module, pages })
+}
+
+// Every module of the package at or above `dir`.
+fn of_package(dir: &[u8], layout: Layout) -> Result<Reference, Exit> with
+    Files,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let (entry, text) = match whole(dir, "doc") {
+        Ok(p) => p,
+        Err(why) => return Err(refused(&why)),
+    };
+    let l = elaborated(&entry, text, layout)?;
+    let Ok(Some(at)) = site(dir) else { return Err(Exit::Refused) };
+    // The modules an `.iface` may name: std's, and those of every package.
+    let known: HashSet<Buf<u8>> = HashSet::new();
+    match std_names(&join(&root(), b"std")) {
+        Ok(names) => for n in &names {
+            known.insert(under(b"std", n));
+        },
+        Err(why) => return Err(refused(&why)),
+    };
+    for n in &l.graph.nodes {
+        for m in &modules(&n.shown) {
+            known.insert(under(&n.package.name, m));
+        }
+    };
+    let of = roots(&l.graph, &at.canon);
+    let pages: Buf<Page> = Buf::new();
+    for m in &modules(&at.shown) {
+        let file = join(&at.shown, m.as_bytes().replace(b"::", b"/").as_bytes());
+        file.extend_from_str(".weir");
+        let text = match read_text(&file) {
+            Ok(t) => t,
+            Err(why) => return Err(refused(&String::from_fmt(f"{file}: {why}"))),
+        };
+        let iface = iface_of(&file);
+        pages.push(page(&under(&at.package.name, m), file, &text, iface, &of, Some(&known)))
+    };
+    Ok(Reference { title: at.package.name.clone(), pages })
+}
+
+// Prints the Markdown of `r`, or writes its pages into the directory `out`, those of `std`, which its
+// links reach, under them.
+fn written(r: &Reference, std: Option<&Reference>, out: Option<Buf<u8>>) -> Exit with
+    Files,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let Some(dir) = out else {
+        let ix = Index::new(r, std);
+        let text: Buf<u8> = Buf::new();
+        for f in &doc_markdown::pages(r, &ix), i in 0.. {
+            if 0 < i { text.push(b'\n') };
+            text.extend_from_slice(&f.text)
+        };
+        Stdout.write_bytes(&text);
+        return Exit::Done
+    };
+    let files = match site_of(r, std) {
+        Ok(f) => f,
+        Err(why) => return refused(&why),
+    };
+    let wrote = write_all(&dir, &files);
+    let beside = join(&dir, STD_DIR.as_bytes());
+    if let (Ok(_), Some(std)) = (wrote, std) {
+        wrote = match site_of(std, None) {
+            Ok(f) => write_all(&beside, &f),
+            Err(why) => return refused(&why),
+        }
+    };
+    if let Err(e) = wrote {
+        eprintln(f"weir: {dir}: {e}");
+        return Exit::Toolchain
+    };
+    print(f"wrote {files.len()} files to {dir}");
+    if std.is_some() { print(f", and std's reference to {beside}") };
+    println("");
+    Exit::Done
+}
+
+// The files of a reference: its pages in Markdown and in HTML, and what those load.
+fn site_of(r: &Reference, std: Option<&Reference>) -> Result<Buf<File>, String> with
+    Files,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+{
+    let ix = Index::new(r, std);
+    let out = doc_markdown::pages(r, &ix);
+    out.append(&mut doc_html::pages(r, &ix));
+    let (style, rules) = (own_text("playground/web/theme.css")?, own_text("src/doc/style.css")?);
+    style.append(&mut rules);
+    let add = |name: Str, text: Buf<u8>| out.push(File {
+        name: Buf::from_slice(name.as_bytes()),
+        text,
+    });
+    add("style.css", style);
+    add("logo.svg", own_text("playground/web/logo.svg")?);
+    add("highlight.js", own_text("playground/web/highlight.js")?);
+    add("search.js", own_text("src/doc/search.js")?);
+    add("search-index.js", index(r, std));
+    Ok(out)
+}
+
+// Writes `files` into `dir`, which is made if it is missing.
+fn write_all(dir: &[u8], files: &[File]) -> Result<Unit, Failure> with Files, Alloc {
+    if let Err(e) = make_dirs(dir) { return Err(Failure(e)) };
+    for f in files {
+        if let Err(e) = write_file(&join(dir, &f.name), &f.text) { return Err(Failure(e)) }
+    };
+    Ok(())
+}

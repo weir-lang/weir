@@ -1,0 +1,188 @@
+// The doc comments of a surface file (docs/surface.md §15): the text of a member's, and where each
+// of its lines is, which `weir test` reads its programs from.
+use std::buf::{Buf};
+use std::str::{trim_text, trim_text_end};
+use std::string::{String};
+use std::test::{assert_eq};
+use surface::parse::{parse};
+use surface::token::{DocKind, Syntax, Tok};
+use surface::tree::{Id, Kind as Node, Tree};
+
+// A line's text, without its marker, the one space after it and trailing white space.
+pub struct DocLine: forget copy {
+    // From 1.
+    pub line: u32,
+    // Where the text starts in the line, in bytes.
+    pub col: u32,
+    // Its bytes in the file.
+    pub lo: u32,
+    pub hi: u32,
+}
+
+pub struct Member {
+    // The member's path under its module's, the module's own for a `//!` comment.
+    pub path: Buf<u8>,
+    pub lines: Buf<DocLine>,
+}
+
+// Reports nothing: a file that does not parse is refused where its program is read.
+pub handler Unjudged for Syntax {
+    tail fn error(_lo, _hi, _msg, _mend) {}
+}
+
+// Every doc comment of the surface file `text`, whose module is `module`: the module's, then those
+// of its members in source order.
+pub fn documented(text: &[u8], module: &[u8]) -> Buf<Member> with Alloc, Panic {
+    let tree = with Unjudged { parse(text) };
+    let starts: Buf<u32> = Buf::new();
+    starts.push(0);
+    for &c in text, i in 1.. { if c == b'\n' { starts.push(u32::try_from(i) ?? break) } };
+    let out: Buf<Member> = Buf::new();
+    let own: Buf<DocLine> = Buf::new();
+    for c in tree.children(tree.root()) {
+        match tree.tok(c) {
+            Some(Tok::Doc(DocKind::Inner)) => own.push(placed(&tree, text, &starts, c)),
+            Some(_) => (),
+            None => break,
+        }
+    };
+    let path: Buf<u8> = Buf::from_slice(module);
+    if !own.is_empty() { out.push(Member { path: path.clone(), lines: own }) };
+    beneath(&tree, text, &starts, tree.root(), &mut path, &mut out);
+    out
+}
+
+// Appends the doc comments of the members under `n`, whose path is `path`.
+fn beneath(
+    tree: &Tree,
+    text: &[u8],
+    starts: &[u32],
+    n: Id,
+    path: &mut Buf<u8>,
+    out: &mut Buf<Member>,
+) with Alloc, Panic {
+    for m in tree.nodes(n) {
+        let len = path.len();
+        if tree.kind(m).map_or(false, |k| is_documented(k)) {
+            if let Some(name) = name_of(tree, m) {
+                if 0 < len { path.extend_from_str("::") };
+                path.extend_from_slice(tree.text(text, name))
+            }
+        };
+        let lines: Buf<DocLine> = Buf::new();
+        for t in tree.docs(m) { lines.push(placed(tree, text, starts, t)) };
+        if !lines.is_empty() { out.push(Member { path: path.clone(), lines }) };
+        beneath(tree, text, starts, m, &mut *path, &mut *out);
+        path.truncate(len)
+    }
+}
+
+// The token a member is named by: an `impl` by the first name of its type, any other by its own.
+fn name_of(tree: &Tree, n: Id) -> Option<Id> with Panic {
+    if !tree.is(n, Node::Impl) {
+        return tree.tokens(n).find(|t| tree.tok(*t) is Some(Tok::Ident(_)))
+    };
+    let of: Option<Id> = None;
+    for c in tree.nodes(n) { if tree.is(c, Node::Ty) { of = Some(c) } };
+    tree.leaves(of?).find(|t| tree.tok(*t) is Some(Tok::Ident(_)))
+}
+
+// The line of doc token `t`.
+fn placed(tree: &Tree, text: &[u8], starts: &[u32], t: Id) -> DocLine with Panic {
+    let start = tree.lo(t);
+    let line = starts.partition_point(|s| *s <= start);
+    let (lo, hi) = body(text, start, tree.hi(t));
+    DocLine {
+        line: u32::try_from(line).expect("a line's number"),
+        col: lo - starts[line - 1],
+        lo,
+        hi,
+    }
+}
+
+// The text of the doc line `lo..hi`.
+fn body(text: &[u8], lo: u32, hi: u32) -> (u32, u32) with Panic {
+    let from = lo + 3;
+    let b = &text[usize::from(from)..usize::from(hi)];
+    if b.starts_with(b" ") { from += 1 };
+    let b = b.strip_prefix(b" ") ?? b;
+    (from, from + (trim_text_end(b).len()).wrap::<u32>())
+}
+
+// The kinds of node a `///` comment documents.
+pub fn is_documented(k: Node) -> Bool {
+    k is Node::Effect
+        | Node::LimitItem
+        | Node::RowItem
+        | Node::Struct
+        | Node::Enum
+        | Node::Fn
+        | Node::BuiltinType
+        | Node::Extern
+        | Node::Static
+        | Node::Handler
+        | Node::Trait
+        | Node::Impl
+        | Node::Const
+        | Node::Op
+        | Node::Clause
+        | Node::TraitMethod
+        | Node::ImplMethod
+        | Node::AssocType
+        | Node::AssocRow
+        | Node::Variant
+        | Node::Param
+        | Node::TupleField
+}
+
+// The text of the doc comment of member `n`, empty where it has none.
+pub fn comment(tree: &Tree, text: &[u8], n: Id) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for t in tree.docs(n) { add_line(&mut out, tree, text, t) };
+    unpadded(out)
+}
+
+// The text of the file's own.
+pub fn module_comment(tree: &Tree, text: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for c in tree.children(tree.root()) {
+        match tree.tok(c) {
+            Some(Tok::Doc(DocKind::Inner)) => add_line(&mut out, tree, text, c),
+            Some(_) => (),
+            None => break,
+        }
+    };
+    unpadded(out)
+}
+
+fn add_line(out: &mut Buf<u8>, tree: &Tree, text: &[u8], t: Id) with Alloc, Panic {
+    let (lo, hi) = body(text, tree.lo(t), tree.hi(t));
+    out.extend_from_slice(&text[usize::from(lo)..usize::from(hi)]);
+    out.push(b'\n')
+}
+
+// `s` without the empty lines around it; empty where nothing but white space is left.
+fn unpadded(s: Buf<u8>) -> Buf<u8> with Alloc {
+    if trim_text(&s).is_empty() { return Buf::new() };
+    let end = s.as_bytes().trim_end_with(|c| c == b'\n').len();
+    s.truncate(end);
+    let kept = s.as_bytes().trim_start_with(|c| c == b'\n');
+    if kept.len() < s.len() { Buf::from_slice(kept) } else { s }
+}
+
+#[test]
+fn each_comment_is_its_members() with Alloc, Panic {
+    let src: &[u8] = b"//! M.\n/// S \n#[test]\n///  x\nstruct S {\n    /// f\n    f: Int,\n}\nimpl Eq for Buf<S> {\n    /// e\n    fn eq(&self) {}\n}\n";
+    let shown = String::new();
+    for m in &documented(src, b"a::m") {
+        shown.push_fmt(f"{m.path}");
+        for l in &m.lines {
+            shown.push_fmt(f" {l.line}:{l.col} [{&src[usize::from(l.lo)..usize::from(l.hi)]}]")
+        };
+        shown.push('\n')
+    };
+    assert_eq(
+        shown.as_bytes(),
+        b"a::m 1:4 [M.]\na::m::S 2:4 [S] 4:4 [ x]\na::m::S::f 6:8 [f]\na::m::Buf::eq 10:8 [e]\n",
+    )
+}

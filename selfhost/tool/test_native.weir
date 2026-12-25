@@ -1,0 +1,228 @@
+// `weir test --native`: the tests in one program, built at `-O0`, whose first argument says which one
+// to run: each runs in a process of its own, so one that ends it ends no other.
+//
+// How each ended is told in the tests' order. A test works on the host's files, so one runs at a time
+// unless `--jobs` lets more. Where the backend has not what some test needs, the tests are parted and
+// each half made its own program, until that test is alone in one: those before it run, and it is
+// told.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::string::{String, eprintln};
+use ast;
+use native::options::{Options};
+use place::{Sources};
+use tool::request::{BuildOptions, CoinPath, TestOptions};
+use tool::exec::{Child, Exec, Program, Ran, temp_path};
+use tool::exit::{Exit};
+use tool::files::{Failure, Files, join, remove_all};
+use tool::kept::{Kept};
+use tool::test_end::{Results, TestEnd, accounted};
+use tool::test_list::{Test};
+use tool::runtime::{Runtime};
+use tool::toolchain::{Compiled, Toolchain};
+
+// The process of a test, started.
+struct Going: linear {
+    test: usize,
+    child: Child,
+}
+
+// Appends `x`, which `push` would lose where it finds no room.
+fn append<T: linear + owned>(to: &mut Buf<T>, x: T) with Alloc {alloc: tail} {
+    loop {
+        match to.try_push(x) {
+            Ok(_) => return,
+            Err(back) => {
+                x = back;
+                to.reserve(1)
+            },
+        }
+    }
+}
+
+// Why no later test is run.
+struct Stop {
+    why: String,
+    exit: Exit,
+}
+
+fn failed(why: &String) -> Stop with Alloc {
+    Stop { why: String::from_fmt(f"weir: {why}"), exit: Exit::Toolchain }
+}
+
+// What is run, and how.
+struct Wanted: copy {
+    texts: &Sources,
+    tests: &[Test],
+    of: &TestOptions,
+    // Where the programs are made.
+    dir: &[u8],
+}
+
+// Runs `tests` but those blocked, telling each end in their order; the status instead where one
+// cannot be run at all, which ends the command. `texts`: those the places of `core` are of; `kept`: where
+// their program is kept, or is to be.
+pub fn run_native(
+    core: &mut ast::Program,
+    texts: &Sources,
+    tests: &[Test],
+    of: &TestOptions,
+    kept: Option<&Kept>,
+) -> Option<Exit> with Files, Exec, Env, Toolchain, Results, Alloc {alloc: tail}, Panic, Stderr {
+    let run: Buf<usize> = Buf::new();
+    for t in tests, i in 0.. { if t.blocked.is_none() { run.push(i) } };
+    if run.is_empty() { return None };
+    let dir = match make_fresh_dir(&temp_path(b"weir-test-")) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln(f"weir: cannot create a scratch directory: {Failure(e)}");
+            return Some(Exit::Toolchain)
+        },
+    };
+    let w = Wanted { texts, tests, of, dir: &dir };
+    let stop = match kept.and_then(|k| k.program()) {
+        Some(path) => w.started(&run, &path),
+        None => w.run(core, &mut Runtime::new(), &run, kept),
+    };
+    remove_all(&dir);
+    let Stop { why, exit } = stop?;
+    eprintln(&why);
+    Some(exit)
+}
+
+impl Wanted {
+    // Runs the tests numbered `run`, whose program is `kept`; why it did not go on to the last.
+    fn run(
+        self,
+        core: &mut ast::Program,
+        runtime: &mut Runtime,
+        run: &[usize],
+        kept: Option<&Kept>,
+    ) -> Option<Stop> with Files, Exec, Env, Toolchain, Results, Alloc {alloc: tail}, Panic {
+        let path = join(self.dir, String::from_fmt(f"test{run[0]}").as_bytes());
+        match self.built(core, runtime, run, &path) {
+            None => {
+                if let Some(k) = kept { k.keep(&path) };
+                let stop = self.started(run, &path);
+                let _ = remove_file(&path);
+                stop
+            },
+            Some(Stop { exit: Exit::Refused, .. }) if 1 < run.len() => {
+                let half = run.len() / 2;
+                let stop = self.run(core, runtime, &run[..half], None);
+                if stop.is_some() { return stop };
+                self.run(core, runtime, &run[half..], None)
+            },
+            stop => stop,
+        }
+    }
+
+    // Makes the program of the tests `run` at `path`; why there is none.
+    fn built(
+        self,
+        core: &mut ast::Program,
+        runtime: &mut Runtime,
+        run: &[usize],
+        path: &[u8],
+    ) -> Option<Stop> with Files, Exec, Env, Toolchain, Alloc, Panic {
+        let tests = self.tests;
+        let entries: Buf<&[u8]> = Buf::new();
+        for &i in run { entries.push(tests[i].name.as_bytes()) };
+        let options = Options { entries: &entries, hints: false, ..Options::plain(false) };
+        let plain = BuildOptions::plain();
+        match runtime.program(core, self.texts, &options, &plain, path) {
+            Ok(_) => None,
+            Err(Compiled::Outside(what)) => {
+                let shown = &tests[run[0]].shown;
+                Some(Stop {
+                    why: String::from_fmt(f"test {shown}: outside the native slice: {what}"),
+                    exit: Exit::Refused,
+                })
+            },
+            Err(Compiled::Unlinked(why)) => Some(failed(&why)),
+            Err(_) => Some(failed(&String::from_str("the backend made no program"))),
+        }
+    }
+
+    // Runs the program at `path` for each of the tests `run` it is of, and tells how each ended.
+    fn started(self, run: &[usize], path: &[u8]) -> Option<Stop> with
+        Exec,
+        Results,
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let most = self.of.jobs.map(|n| usize::try_from(n) ?? usize::MAX) ?? 1;
+        let going: Buf<Going> = Buf::new();
+        let stop: Option<Stop> = None;
+        for &test in run, n in 0.. {
+            stop = told_down_to(path, &mut going, most.saturating_sub(1));
+            if stop.is_some() { break };
+            let p = Program::new(path);
+            // A program of one test takes no number.
+            if 1 < run.len() { p.arg(String::from_fmt(f"{n}").as_bytes()) };
+            let flags = String::from_str("--report");
+            if let Some(c) = coins_of(&self.tests[test], self.of) {
+                if !c.is_none() { flags.push_fmt(f" --coins {c}") }
+            };
+            p.var("WEIR_RT", flags.as_bytes());
+            match start(&p) {
+                Ok(child) => append(&mut going, Going { test, child }),
+                Err(e) => {
+                    stop = Some(not_run(path, e));
+                    break
+                },
+            }
+        };
+        // Those before the test that ends the command are told; one of them may end it first.
+        let first = told_down_to(path, &mut going, 0);
+        // It is empty, which the checker does not know.
+        going.drain(|g| {
+            let Going { child, .. } = g;
+            let _ = finish(child);
+        });
+        if first.is_some() { first } else { stop }
+    }
+}
+
+fn coins_of(t: &Test, of: &TestOptions) -> Option<&CoinPath> {
+    for c in &of.coins { if c.0.as_bytes() == t.shown.as_bytes() { return Some(&c.1) } };
+    None
+}
+
+fn not_run(path: &[u8], e: ErrorKind) -> Stop with Alloc {
+    failed(&String::from_fmt(f"cannot run {path}: {Failure(e)}"))
+}
+
+// Waits for the first of `going` and tells how each ended until `most` are left. Of one that was not
+// run it answers why, those after it ended and not told.
+fn told_down_to(path: &[u8], going: &mut Buf<Going>, most: usize) -> Option<Stop> with
+    Exec,
+    Results,
+    Alloc {alloc: tail},
+    Panic,
+{
+    let stop: Option<Stop> = None;
+    while (if stop.is_some() { 0 } else { most }) < going.len() {
+        let Going { test, child } = going.remove(0);
+        match finish(child) {
+            _ if stop.is_some() => (),
+            Ok(r) => tell(test, r),
+            Err(e) => stop = Some(not_run(path, e)),
+        }
+    };
+    stop
+}
+
+fn tell(test: usize, r: Ran) with Results, Alloc {
+    let Ran { end, out, err } = r;
+    let report = String::from_utf8_lossy(&out);
+    while report.as_bytes().ends_with(b"\n") {
+        report.pop();
+    };
+    let how = TestEnd::of_program(report.as_bytes(), end);
+    if !accounted(report.as_bytes(), end) {
+        report.push_fmt(f"\n{end}\n");
+        report.push_utf8_lossy(err.as_bytes().trim_end())
+    };
+    ended(test, how, report.as_bytes(), None)
+}

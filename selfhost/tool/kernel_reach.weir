@@ -1,0 +1,215 @@
+// What the code of a program's units leads to, read off the calls written: which `with`s and calls hand
+// their capabilities on forever, and which functions may be entered again before they are done.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{CapArg, Expr, Item};
+use check::cycles::{Edge, components};
+use tool::kernel_names::{Names, cap_params, heading};
+use tool::kernel_parts::{Part, parts, placed};
+
+// Hands `f` each body of `i`, with where it starts.
+pub fn bodies(i: &Item, f: fn(Part, u32)) {
+    match i {
+        Item::Fn(d) => f(Part::Block(&d.body), d.line),
+        Item::Handler(d) => {
+            for c in &d.clauses { f(Part::Block(&c.body), c.line) };
+            if let Some(b) = &d.finally { f(Part::Block(b), d.finally_line) }
+        },
+        Item::Struct(d) => if let Some(g) = &d.drop { f(Part::Block(&g.body), g.line) },
+        _ => (),
+    }
+}
+
+// Whether the function `n` may be entered while it runs, as far as the code says: it calls itself
+// through others, performs an op or calls what is no function, whose code is not known here.
+pub fn may_reenter(ix: &Names, n: &String) -> Bool with Alloc, Panic {
+    let (todo, met): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+    for &i in ix.declared(n) { todo.push(i) };
+    let found = false;
+    while let Some(i) = todo.pop() {
+        if met.contains(&i) { continue };
+        met.push(i);
+        let leads = Buf::new();
+        bodies(&ix.items[i], |p, _| { found |= led(p, &mut leads) });
+        for m in &leads {
+            if *m == *n { return true };
+            for &k in ix.declared(m) { todo.push(k) }
+        };
+        if found { return true }
+    };
+    false
+}
+
+// Whether running the initialiser of the `const` `n` enters a function of std, as far as the code
+// says; none where it runs code that is not known here.
+pub fn enters_std(ix: &Names, n: &String) -> Option<Bool> with Alloc, Panic {
+    let (todo, met): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+    for &i in ix.declared(n) { todo.push(i) };
+    let other = false;
+    while let Some(i) = todo.pop() {
+        if met.contains(&i) { continue };
+        met.push(i);
+        if ix.is_std(i) && ix.items[i] is Item::Fn(_) { return Some(true) };
+        let leads = Buf::new();
+        if let Item::Const(d) = &ix.items[i] { other |= led(Part::Block(&d.body), &mut leads) };
+        bodies(&ix.items[i], |p, _| { other |= led(p, &mut leads) });
+        for m in &leads { for &k in ix.declared(m) { todo.push(k) } }
+    };
+    if other { None } else { Some(false) }
+}
+
+// Adds what `p` calls, installs and reads of `const`s to `to`; whether it runs other code too.
+fn led(p: Part, to: &mut Buf<String>) -> Bool with Alloc {
+    let other = false;
+    if let Part::Expr(e) = p {
+        match placed(e, 0).0 {
+            Expr::Call(c) => to.push(c.callee.clone()),
+            Expr::With(w) => to.push(w.handler.clone()),
+            Expr::Const(n) => to.push(n.clone()),
+            Expr::Perform(_) | Expr::WithCanon(_) | Expr::Closure(_) => other = true,
+            _ => (),
+        }
+    };
+    parts(p, |q| { other |= led(q, to) });
+    other
+}
+
+// The `at`th capability parameter of the function or handler `of`.
+struct Slot {
+    of: String,
+    at: usize,
+}
+
+impl Eq for Slot = DeriveEq;
+impl Hash for Slot = DeriveHash;
+
+// The parameter at `from` is supplied for the one at `to` at a place, `grows`: in an instance made
+// there.
+struct Flow {
+    from: Slot,
+    to: Slot,
+    grows: Bool,
+    at: u32,
+}
+
+// A capability in scope: which of the unit's parameters the instance it names holds.
+struct Holds {
+    name: String,
+    params: Buf<usize>,
+}
+
+struct Supplies {
+    of: String,
+    params: Buf<String>,
+    scope: Buf<Holds>,
+    flows: Buf<Flow>,
+}
+
+// The places of the calls and `with`s that supply an instance which holds their own unit's
+// capability, on a cycle of such supplies (W-Type clause 13): the first of each callee's.
+pub fn growing(ix: &Names) -> Buf<u32> with Alloc, Panic {
+    let s = Supplies {
+        of: String::new(),
+        params: Buf::new(),
+        scope: Buf::new(),
+        flows: Buf::new(),
+    };
+    for handlers in [false, true] {
+        for i in &ix.items {
+            if handlers != (i is Item::Handler(_)) || i is Item::Struct(_) { continue };
+            s.params.clear();
+            for c in cap_params(i) { s.params.push(c.name.clone()) };
+            if s.params.is_empty() { continue };
+            s.of = heading(i).2.clone();
+            bodies(i, |p, at| s.walk(p, at))
+        }
+    };
+    let out: Buf<u32> = Buf::new();
+    if s.flows.iter().all(|f| !f.grows) { return out };
+    let ids: HashMap<Slot, u32> = HashMap::new();
+    let edges: Buf<Edge> = Buf::new();
+    for f in &s.flows {
+        let from = numbered(&mut ids, &f.from);
+        edges.push(Edge { from, to: numbered(&mut ids, &f.to) })
+    };
+    let of = components(ids.len(), &edges);
+    let told: Buf<String> = Buf::new();
+    for f in &s.flows, e in &edges {
+        if !f.grows || of[usize::from(e.from)] != of[usize::from(e.to)] || told.contains(&f.to.of) {
+            continue
+        };
+        told.push(f.to.of.clone());
+        out.push(f.at)
+    };
+    out
+}
+
+fn numbered(ids: &mut HashMap<Slot, u32>, s: &Slot) -> u32 with Alloc, Panic {
+    let next = u32::try_from(ids.len()).expect("few capabilities");
+    *ids.get_or_insert(Slot { of: s.of.clone(), at: s.at }, next)
+}
+
+impl Supplies {
+    // Which of the unit's parameters `c` is or holds, in `to`; whether it is an instance made here.
+    fn reads(&self, c: &CapArg, to: &mut Buf<usize>) -> Bool with Alloc {
+        let CapArg::Name(n, _) = c else { return false };
+        if let Some(h) = self.scope.iter().rfind(|h| h.name == *n) {
+            to.extend_from_slice(&h.params);
+            return true
+        };
+        if let Some(i) = self.params.iter().position(|p| *p == *n) { to.push(i) };
+        false
+    }
+
+    // `to` is handed `caps` at place `at`.
+    fn supply(&mut self, to: &String, caps: &Buf<CapArg>, at: u32) with Alloc {
+        for c in caps, k in 0usize.. {
+            let params: Buf<usize> = Buf::new();
+            let grows = self.reads(c, &mut params);
+            for &p in &params {
+                let from = Slot { of: self.of.clone(), at: p };
+                self.flows.push(Flow { from, to: Slot { of: to.clone(), at: k }, grows, at })
+            }
+        }
+    }
+
+    // `p`, a body or arguments, where `name` is an instance made of `caps`.
+    fn under(&mut self, name: &String, caps: &Buf<CapArg>, p: Part, at: u32) with Alloc {
+        let params: Buf<usize> = Buf::new();
+        for c in caps {
+            self.reads(c, &mut params);
+        };
+        self.scope.push(Holds { name: name.clone(), params });
+        self.walk(p, at);
+        self.scope.pop();
+    }
+
+    fn walk(&mut self, p: Part, around: u32) with Alloc {
+        let Part::Expr(e) = p else { return parts(p, |q| self.walk(q, around)) };
+        let (e, at) = placed(e, around);
+        match e {
+            Expr::With(w) => {
+                self.supply(&w.handler, &w.caps, at);
+                for x in &w.args { self.walk(Part::Expr(x), at) };
+                self.under(&w.cap, &w.caps, Part::Block(&w.body), at)
+            },
+            Expr::WithCanon(w) => self.under(&w.cap, &w.caps, Part::Block(&w.body), at),
+            Expr::Call(c) => {
+                self.supply(&c.callee, &c.caps, at);
+                for x in &c.args { self.walk(Part::Expr(x), at) }
+            },
+            Expr::Closure(c) => {
+                // Its capabilities hide the unit's.
+                let outer = self.scope.len();
+                for q in &c.caps {
+                    self.scope.push(Holds { name: q.name.clone(), params: Buf::new() })
+                };
+                parts(p, |q| self.walk(q, at));
+                self.scope.truncate(outer)
+            },
+            _ => parts(p, |q| self.walk(q, at)),
+        }
+    }
+}

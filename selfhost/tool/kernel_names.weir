@@ -1,0 +1,324 @@
+// The declarations `weir kernel` reads, by name: the prelude's, then the program's in their order.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{BoundDecl, CapParam, ConstDecl, EnumDecl, FnDecl, HandlerDecl, Item, Kind, StructDecl};
+use ast::{Ty};
+use builtin;
+use tool::kernel_shape::{names_region};
+
+pub struct Names {
+    // The prelude's, the first `given`, then the program's own and std's.
+    pub items: Buf<Item>,
+    given: usize,
+    // Where in `items` each name is declared.
+    places: HashMap<Buf<u8>, Buf<usize>>,
+    // The first enum with a variant of each name.
+    variants: HashMap<Buf<u8>, usize>,
+    builtins: HashMap<Buf<u8>, Unit>,
+    // Where each place starts, line 0 of none, as the prelude's are (selfhost/place.weir), and then
+    // where each ends.
+    lines: Buf<Line>,
+}
+
+// A line of a program's file, and whether the file is one of std's.
+pub struct Line: forget copy {
+    pub n: u32,
+    pub library: Bool,
+    // The first number of the same place.
+    pub same: u32,
+}
+
+// The effects of the prelude in Kernel W; the others (`Io`, `Env`, …) are outside it.
+const KEPT: [Str; 9] = [
+    "Panic",
+    "Fatal",
+    "Process",
+    "Throw",
+    "Signal",
+    "Stderr",
+    "Stdout",
+    "Alloc",
+    "Free",
+];
+
+fn is_kept(name: &String) -> Bool {
+    KEPT.iter().any(|k| name.eq_str(*k))
+}
+
+// Whether `name` is the prelude's `Alloc` or `Free`.
+pub fn is_allocator(name: &String) -> Bool {
+    name.eq_str("Alloc") || name.eq_str("Free")
+}
+
+// The kinds of items, in the order the kernel reads them.
+pub enum Sort: forget copy {
+    Effect,
+    Limit,
+    Struct,
+    Enum,
+    Fn,
+    Extern,
+    Handler,
+    Const,
+    Canon,
+}
+
+impl Eq for Sort = DeriveEq;
+
+impl Sort {
+    pub fn name(self) -> Str {
+        match self {
+            Sort::Effect => "effect",
+            Sort::Limit => "limit",
+            Sort::Struct => "struct",
+            Sort::Enum => "enum",
+            Sort::Fn => "fn",
+            Sort::Extern => "extern",
+            Sort::Handler => "handler",
+            Sort::Const => "const",
+            Sort::Canon => "canon",
+        }
+    }
+}
+
+// The sort of `i`, the number of its place, and its name, a `canon`'s its effect's.
+pub fn heading(i: &Item) -> (Sort, u32, &String) {
+    match i {
+        Item::Effect(d) => (Sort::Effect, d.line, &d.name),
+        Item::Limit(d) => (Sort::Limit, d.line, &d.name),
+        Item::Struct(d) => (Sort::Struct, d.line, &d.name),
+        Item::Enum(d) => (Sort::Enum, d.line, &d.name),
+        Item::Fn(d) => (Sort::Fn, d.line, &d.name),
+        Item::Extern(d) => (Sort::Extern, d.line, &d.name),
+        Item::Handler(d) => (Sort::Handler, d.line, &d.name),
+        Item::Const(d) => (Sort::Const, d.line, &d.name),
+        Item::Canon(d) => (Sort::Canon, d.line, &d.effect),
+    }
+}
+
+impl Names {
+    // Those of `items`, the prelude's, and of `own`, whose places start at `lines`.
+    pub fn new(items: Buf<Item>, own: Buf<Item>, lines: Buf<Line>) -> Names with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let out = Names {
+            items: Buf::new(),
+            given: items.len(),
+            places: HashMap::new(),
+            variants: HashMap::new(),
+            builtins: HashMap::new(),
+            lines,
+        };
+        items.append(&mut own);
+        for i in &items, at in 0usize.. {
+            let (sort, _, name) = heading(i);
+            if !(sort is Sort::Canon) {
+                let key: Buf<u8> = Buf::from_slice(name.as_bytes());
+                out.places.get_or_insert_with(key, || Buf::new()).push(at)
+            };
+            if let Item::Enum(e) = i {
+                for v in &e.variants {
+                    out.variants.get_or_insert(Buf::from_slice(v.name.as_bytes()), at);
+                }
+            }
+        };
+        out.items = items;
+        builtin::each(|o| {
+            out.builtins.insert(Buf::from_slice(o.name().as_bytes()), ());
+        });
+        out
+    }
+
+    // Those of them that `keep` says to.
+    pub fn cut(self, keep: &[Bool]) -> Names with Alloc {alloc: tail}, Panic {
+        let Names { items, given, lines, .. } = self;
+        let (first, own): (Buf<Item>, Buf<Item>) = (Buf::new(), Buf::new());
+        for item in items.into_iter(), i in 0usize.. {
+            if !keep[i] { continue };
+            if i < given { first.push(item) } else { own.push(item) }
+        };
+        Names::new(first, own, lines)
+    }
+
+    // The number that every item where item `i` is shares; none for the prelude's, and for a copy made
+    // for a row, which is apart from what it copies.
+    pub fn place_of(&self, i: usize) -> Option<u32> with Panic {
+        let (sort, at, name) = heading(&self.items[i]);
+        let copied = sort is Sort::Fn | Sort::Effect && contains(name.as_bytes(), b"__row_");
+        if at == 0 || copied { return None };
+        Some(self.lines[usize::from(at)].same)
+    }
+
+    // Whether item `i` is std's.
+    pub fn is_std(&self, i: usize) -> Bool with Panic {
+        let at = heading(&self.items[i]).1;
+        at != 0 && self.lines[usize::from(at)].library
+    }
+
+    // Whether item `i` is the program's own or std's.
+    pub fn is_user(&self, i: usize) -> Bool {
+        self.given <= i
+    }
+
+    // Whether the model has item `i`: every one of the program, and of the prelude the effects in
+    // Kernel W and the handlers of those that are no allocator.
+    pub fn is_kept(&self, i: usize) -> Bool with Panic {
+        self.is_user(i)
+            || match &self.items[i] {
+                Item::Effect(e) => is_kept(&e.name),
+                Item::Handler(h) => is_kept(&h.effect) && !is_allocator(&h.effect),
+                _ => false,
+            }
+    }
+
+    pub fn line(&self, at: u32) -> u32 with Panic {
+        self.lines[usize::from(at)].n
+    }
+
+    // The number of where the place `at` ends.
+    pub fn end(&self, at: u32) -> u32 with Panic {
+        if at == 0 { 0 } else { at + self.lines.len().wrap::<u32>() / 2 }
+    }
+
+    pub fn is_builtin(&self, n: &String) -> Bool {
+        self.builtins.contains_view(n.as_bytes())
+    }
+
+    // The items named `n`.
+    pub fn declared(&self, n: &String) -> &[usize] {
+        match self.places.get_view(n.as_bytes()) {
+            Some(at) => at.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn struct_named(&self, n: &String) -> Option<&StructDecl> with Panic {
+        for &i in self.declared(n) { if let Item::Struct(d) = &self.items[i] { return Some(d) } };
+        None
+    }
+
+    pub fn enum_named(&self, n: &String) -> Option<&EnumDecl> with Panic {
+        for &i in self.declared(n) { if let Item::Enum(d) = &self.items[i] { return Some(d) } };
+        None
+    }
+
+    pub fn fn_named(&self, n: &String) -> Option<&FnDecl> with Panic {
+        for &i in self.declared(n) { if let Item::Fn(d) = &self.items[i] { return Some(d) } };
+        None
+    }
+
+    pub fn handler_named(&self, n: &String) -> Option<&HandlerDecl> with Panic {
+        for &i in self.declared(n) { if let Item::Handler(d) = &self.items[i] { return Some(d) } };
+        None
+    }
+
+    pub fn const_named(&self, n: &String) -> Option<&ConstDecl> with Panic {
+        for &i in self.declared(n) { if let Item::Const(d) = &self.items[i] { return Some(d) } };
+        None
+    }
+
+    // Whether the model has not some `sort` of the prelude named `n`.
+    pub fn left_out(&self, n: &String, sort: Sort) -> Bool with Panic {
+        for &i in self.declared(n) {
+            if heading(&self.items[i]).0 == sort && !self.is_kept(i) { return true }
+        };
+        false
+    }
+
+    // The item that is the enum with a variant `v`.
+    pub fn variant_of(&self, v: &String) -> Option<usize> {
+        self.variants.get_view(v.as_bytes()).copied()
+    }
+
+    // What a value of the struct or enum `n` is made of.
+    pub fn members(&self, n: &String) -> Buf<&Ty> with Alloc, Panic {
+        let out: Buf<&Ty> = Buf::new();
+        if let Some(d) = self.struct_named(n) {
+            for f in &d.fields { out.push(&f.ty) }
+        } else if let Some(d) = self.enum_named(n) {
+            for v in &d.variants { for t in &v.fields { out.push(t) } }
+        };
+        out
+    }
+
+    // Whether the program handles an allocator's ops itself. Only then are they written with their
+    // signatures and may be performed.
+    pub fn allocates(&self) -> Bool {
+        for i in &self.items, at in 0usize.. {
+            if let Item::Handler(h) = i {
+                if self.is_user(at) && is_allocator(&h.effect) { return true }
+            }
+        };
+        false
+    }
+
+    // Whether the program has a capability whose `alloc` may not be `tail`: its own handler's, or a
+    // parameter bounded to such an `alloc`. The root's and an owner's are `tail`, so these are the
+    // only ones (R-FrameAlloc clause 13).
+    pub fn refuses_alloc(&self) -> Bool {
+        for i in &self.items, at in 0usize.. {
+            if !self.is_user(at) { continue };
+            if let Item::Handler(h) = i { if refusing(h) { return true } };
+            for c in cap_params(i) { if bound_refuses(&c.bound) { return true } }
+        };
+        false
+    }
+
+    // Whether the bound of a capability parameter of the program has a `row`.
+    pub fn bounds_row(&self) -> Bool {
+        for i in &self.items, at in 0usize.. {
+            if self.is_user(at) && cap_params(i).iter().any(|c| c.bound.row.is_some()) {
+                return true
+            }
+        };
+        false
+    }
+
+    // Whether a struct has a field whose type names `home`.
+    pub fn has_home(&self) -> Bool with Alloc {
+        for i in &self.items {
+            if let Item::Struct(s) = i {
+                for f in &s.fields { if names_region(&f.ty, Some("home")) { return true } }
+            }
+        };
+        false
+    }
+
+    // Whether the drop glue of some struct of the program takes a `Free` as its `k`th capability.
+    pub fn glue_frees(&self, k: usize) -> Bool {
+        for i in &self.items, at in 0usize.. {
+            if self.is_user(at) && i is Item::Struct(_) && is_free(cap_params(i), k) { return true }
+        };
+        false
+    }
+}
+
+// The capability parameters of a function, a handler or a struct's glue.
+pub fn cap_params(i: &Item) -> &[CapParam] {
+    match i {
+        Item::Fn(f) => f.caps.as_slice(),
+        Item::Handler(h) => h.caps.as_slice(),
+        Item::Struct(s) => if let Some(g) = &s.drop { g.caps.as_slice() } else { &[] },
+        _ => &[],
+    }
+}
+
+// Whether the `k`th of `cs` is a `Free`.
+pub fn is_free(cs: &[CapParam], k: usize) -> Bool {
+    if let Some(c) = cs.get(k) { c.effect.eq_str("Free") } else { false }
+}
+
+// Whether `b` gives its `alloc` another kind than `tail`.
+pub fn bound_refuses(b: &BoundDecl) -> Bool {
+    b.kinds.iter().any(|k| k.op.eq_str("alloc") && !(k.kind is Kind::Tail))
+}
+
+// Whether `h` is an `Alloc` handler whose `alloc` is not `tail`.
+pub fn refusing(h: &HandlerDecl) -> Bool {
+    h.effect.eq_str("Alloc")
+        && h.clauses.iter().any(|c| c.op.eq_str("alloc") && !(c.kind is Kind::Tail))
+}

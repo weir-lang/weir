@@ -1,0 +1,486 @@
+// The text of interfaces (docs/core.md R-Interface): an item's entry, the `.iface` file that commits
+// those of a module, and how a committed text differs from what the items' entries are now.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display, Fmt, String, append_fmt, put_str};
+use std::test::{assert, assert_eq};
+use place::{Place};
+use tool::iface_order;
+use tool::iface_order::{Order, Signature, Unread};
+
+pub enum Sort: forget copy {
+    Fn,
+    Const,
+    Handler,
+    // A struct's drop glue, by the struct's name.
+    Drop,
+}
+
+impl Eq for Sort = DeriveEq;
+
+impl Sort {
+    pub fn word(self) -> Str {
+        match self {
+            Sort::Fn => "fn",
+            Sort::Const => "const",
+            Sort::Handler => "handler",
+            Sort::Drop => "drop",
+        }
+    }
+}
+
+// What callers of an item are checked against.
+pub struct Entry {
+    pub sort: Sort,
+    pub public: Bool,
+    // Its Core W name.
+    pub name: Buf<u8>,
+    pub header: Buf<u8>,
+    // Each ends in a newline; the file writes two spaces before it.
+    pub lines: Buf<u8>,
+    // Where the item is declared.
+    pub at: Place,
+    // What of it is not found out: the entry says less than it should.
+    pub lacks: Option<Buf<u8>>,
+}
+
+// How `weir interface` prints one.
+impl Display for Entry {
+    fn fmt(&self) with Fmt {
+        f"{self.header}\n".fmt();
+        for l in self.lines.lines() { f"  {l}\n".fmt() }
+    }
+}
+
+const HEADER: Str = "# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+";
+const NOTHING: Str = "# This module has no `pub fn` or `pub const`: it commits nothing.\n";
+
+// The file that commits `es`, a module's `pub` items in the order of their headers.
+pub fn file_text(es: &[&Entry]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    out.extend_from_str(HEADER);
+    if es.is_empty() { out.extend_from_str(NOTHING) };
+    for e in es { append_fmt(&mut out, f"\n{**e}") };
+    out
+}
+
+// What a committed text holds, which decides what else it may.
+pub enum Holds: forget copy {
+    // A package's file: the `pub` items' entries as `file_text` writes them, and nothing else.
+    Pub,
+    // What `weir interface` prints, of which the `pub` entries are compared.
+    All,
+}
+
+impl Eq for Holds = DeriveEq;
+
+pub enum Defect: forget copy {
+    NotInterface,
+    NotPub,
+    // A second entry of an item, and the line of the first.
+    Repeats(usize),
+    // Every entry agrees, but the text is another from this line on.
+    Layout,
+}
+
+// A line of a committed text that `weir interface` would not print.
+pub struct Malformed {
+    // From 1.
+    pub line: usize,
+    pub text: Buf<u8>,
+    pub defect: Defect,
+}
+
+impl Display for Malformed {
+    fn fmt(&self) with Fmt {
+        let (n, t) = (self.line, &self.text);
+        match self.defect {
+            Defect::NotInterface => f"line {n} is not an interface line: `{t}`".fmt(),
+            Defect::NotPub => f"line {n} is the entry of an item that is not `pub`: `{t}`".fmt(),
+            Defect::Repeats(first) => {
+                f"line {n} repeats the entry at line {first}: `{t}`".fmt()
+            },
+            Defect::Layout => {
+                f"line {n} is not as `weir interface --bless` writes it (its `#` header, ".fmt();
+                put_str("entry order, blank lines, line endings or the final newline)")
+            },
+        }
+    }
+}
+
+pub enum Change {
+    // Only the program has it, or only the committed text.
+    Added,
+    Removed,
+    // Its lines are others; of a function, how what it is now compares with what is committed.
+    Changed(Option<Order>),
+    // A committed line is not read, and why.
+    Unread(Buf<u8>, String),
+    // Its header is another; the committed one.
+    Signature(Buf<u8>),
+}
+
+// An item whose interface is not the committed one.
+pub struct Hunk {
+    // Its place among the current entries, none of a removed one.
+    pub of: Option<usize>,
+    pub name: Buf<u8>,
+    pub header: Buf<u8>,
+    pub change: Change,
+    // The lines only the committed entry has, and those only the current one has.
+    pub lost: Buf<Buf<u8>>,
+    pub gained: Buf<Buf<u8>>,
+}
+
+impl Display for Hunk {
+    fn fmt(&self) with Fmt {
+        f"@@ {self.header}".fmt();
+        match &self.change {
+            Change::Added => f"\n+ {self.header}".fmt(),
+            Change::Removed => f"\n- {self.header}".fmt(),
+            Change::Signature(was) => f"\n- {was}\n+ {self.header}".fmt(),
+            Change::Changed(_) | Change::Unread(_, _) => (),
+        };
+        for l in &self.lost { f"\n-   {l}".fmt() };
+        for l in &self.gained { f"\n+   {l}".fmt() }
+    }
+}
+
+impl Hunk {
+    // What it says is another in the interface that `iface` commits for the module at `path`.
+    pub fn told(&self, iface: &[u8], path: &[u8]) -> String with Alloc {
+        let name = &self.name;
+        let lines = String::new();
+        let sep = "";
+        for (sign, ls) in [("-", &self.lost), ("+", &self.gained)] {
+            for l in ls {
+                lines.push_fmt(f"{sep}`{sign}   {l}`");
+                sep = ", "
+            }
+        };
+        match &self.change {
+            Change::Added => String::from_fmt(f"`{name}` has no entry in `{iface}`"),
+            Change::Removed => {
+                String::from_fmt(
+                    f"`{iface}` has an entry for `{name}`, which is not a `pub` item of `{path}`",
+                )
+            },
+            Change::Changed(Some(Order::Wider)) => {
+                String::from_fmt(
+                    f"`{name}`'s body exceeds its declaration in `{iface}`, which its callers read: {lines}; widening it may break callers",
+                )
+            },
+            Change::Changed(_) => {
+                String::from_fmt(
+                    f"`{name}`'s interface differs from its entry in `{iface}`: {lines}",
+                )
+            },
+            Change::Unread(line, why) => {
+                String::from_fmt(
+                    f"`{name}`'s entry in `{iface}` does not read back: `{line}`: {why}",
+                )
+            },
+            Change::Signature(was) => {
+                let rest = if lines.is_empty() { "" } else { ", " };
+                String::from_fmt(
+                    f"`{name}`'s signature differs from its entry in `{iface}`: `- {was}`, `+ {self.header}`{rest}{lines}",
+                )
+            },
+        }
+    }
+}
+
+pub struct Diff {
+    pub malformed: Buf<Malformed>,
+    pub hunks: Buf<Hunk>,
+    // Entries whose bodies need less than is committed, which callers keep reading.
+    pub narrowable: Buf<Hunk>,
+}
+
+impl Diff {
+    pub fn is_empty(&self) -> Bool {
+        self.malformed.is_empty() && self.hunks.is_empty()
+    }
+}
+
+// One entry of a committed text.
+struct Old {
+    sort: Sort,
+    name: &[u8],
+    header: &[u8],
+    public: Bool,
+    lines: Buf<&[u8]>,
+    // The line of its header.
+    line: usize,
+    met: Bool = false,
+}
+
+// What a header line declares, `None` for a line that is none.
+fn declares(header: &[u8]) -> Option<(Sort, Bool, &{header} [u8])> {
+    let public = header.starts_with(b"pub ");
+    let rest = header.strip_prefix(b"pub ") ?? header;
+    if let Some(r) = rest.strip_prefix(b"const ") { if r.starts_with(b"fn ") { rest = r } };
+    let (word, rest) = rest.split_once(b' ')?;
+    let sort = match word {
+        b"fn" => Sort::Fn,
+        b"const" => Sort::Const,
+        b"handler" => Sort::Handler,
+        b"drop" => Sort::Drop,
+        _ => return None,
+    };
+    if public && !(sort is Sort::Fn | Sort::Const) { return None };
+    let n: usize = 0;
+    while n < rest.len() && is_word(rest[n]) { n += 1 };
+    if 0 < n <= rest.len() { Some((sort, public, &rest[..n])) } else { None }
+}
+
+fn is_word(c: u8) -> Bool {
+    c in b'a'..=b'z' || c in b'A'..=b'Z' || c in b'0'..=b'9' || c == b'_' || 128 <= c
+}
+
+// The entries of `text`; what of it is none goes to `bad`. Of two entries of an item the first
+// counts, and the lines of what is left out go with it.
+fn committed(text: &[u8], holds: Holds, bad: &mut Buf<Malformed>) -> Buf<Old> with Alloc, Panic {
+    let out: Buf<Old> = Buf::new();
+    let head = true;
+    // Whether an entry's lines may follow, and whether they are kept.
+    let (within, kept) = (false, false);
+    for l in text.lines(), line in 1usize.. {
+        head = head && (l.is_empty() || l.starts_with(b"#"));
+        if head { continue };
+        if l.is_empty() {
+            within = false;
+            continue
+        };
+        if let Some(body) = l.strip_prefix(b"  ") {
+            if !body.is_empty() {
+                if !within {
+                    bad.push(malformed(line, l, Defect::NotInterface))
+                } else if kept {
+                    if let Some(e) = out.last_mut() { e.lines.push(body) }
+                };
+                continue
+            }
+        };
+        within = true;
+        kept = false;
+        let (sort, public, name) = declares(l) ?? {
+            bad.push(malformed(line, l, Defect::NotInterface));
+            continue
+        };
+        let first = out.iter().find(|e| e.sort == sort && e.name == name).map(|e| e.line);
+        if let Some(n) = first {
+            bad.push(malformed(line, l, Defect::Repeats(n)))
+        } else if !public && holds == Holds::Pub {
+            bad.push(malformed(line, l, Defect::NotPub))
+        } else {
+            kept = true;
+            out.push(Old { sort, name, header: l, public, lines: Buf::new(), line })
+        }
+    };
+    out
+}
+
+fn malformed(line: usize, text: &[u8], defect: Defect) -> Malformed with Alloc {
+    Malformed { line, text: Buf::from_slice(text), defect }
+}
+
+// Whether two headers declare one signature: a capability one of them reserves and the other uses
+// is the same parameter, whose facts the entry has already.
+pub fn is_same_header(a: &[u8], b: &[u8]) -> Bool with Alloc {
+    a == b || unreserved(a) == unreserved(b)
+}
+
+fn unreserved(h: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for part in h.split_str(b"[reserve "), i in 0.. {
+        if i != 0 { out.push(b'[') };
+        for p in part.split_str(b", reserve "), k in 0.. {
+            if k != 0 { out.extend_from_str(", ") };
+            out.extend_from_slice(p)
+        }
+    };
+    out
+}
+
+// The lines only `old` has and those only `now` has, by a longest common subsequence: a line that
+// comes twice or elsewhere is a difference too.
+fn differ(old: &[&[u8]], now: &[&[u8]]) -> (Buf<Buf<u8>>, Buf<Buf<u8>>) with Alloc, Panic {
+    let wide = now.len() + 1;
+    // The length of the longest one of `old[i..]` and `now[k..]`, a row for each `i`.
+    let common: Buf<u32> = Buf::new();
+    common.resize((old.len() + 1) * wide, 0);
+    for i in (0..old.len()).iter().rev() {
+        for k in (0..now.len()).iter().rev() {
+            common[i * wide + k] = if old[i] == now[k] {
+                common[(i + 1) * wide + k + 1] + 1
+            } else {
+                common[(i + 1) * wide + k].max(common[i * wide + k + 1])
+            }
+        }
+    };
+    let (lost, gained): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    let (i, k): (usize, usize) = (0, 0);
+    while i < old.len() || k < now.len() {
+        if i < old.len() && k < now.len() && old[i] == now[k] {
+            i += 1;
+            k += 1
+        } else if k == now.len()
+            || i < old.len() && common[i * wide + k + 1] <= common[(i + 1) * wide + k]
+        {
+            lost.push(Buf::from_slice(old[i]));
+            i += 1
+        } else {
+            gained.push(Buf::from_slice(now[k]));
+            k += 1
+        }
+    };
+    (lost, gained)
+}
+
+fn lines_of(text: &[u8]) -> Buf<&[u8]> with Alloc {
+    let out: Buf<&[u8]> = Buf::new();
+    for l in text.lines() { out.push(l) };
+    out
+}
+
+// Where `pubs`, the program's `pub` entries, differ from the committed `text`: item by item, and for a
+// package's file its whole text.
+pub fn diff(text: &[u8], holds: Holds, pubs: &[&Entry]) -> Diff with Alloc, Panic {
+    let (malformed, hunks, narrowable): (
+        Buf<Malformed>,
+        Buf<Hunk>,
+        Buf<Hunk>,
+    ) = (Buf::new(), Buf::new(), Buf::new());
+    let old = committed(text, holds, &mut malformed);
+    // What the file would be, each narrowable entry as it is committed.
+    let whole = Buf::from_slice(HEADER.as_bytes());
+    if pubs.is_empty() { whole.extend_from_str(NOTHING) };
+    for &e in pubs, of in 0usize.. {
+        let now = lines_of(&e.lines);
+        let at = old.iter().position(|o| o.sort == e.sort && o.name == e.name.as_bytes());
+        let none: Buf<&[u8]> = Buf::new();
+        let change = Change::Added;
+        if let Some(i) = at {
+            old[i].met = true;
+            let o = &old[i];
+            change = if !is_same_header(o.header, &e.header) {
+                Change::Signature(Buf::from_slice(o.header))
+            } else if o.lines == now {
+                append_fmt(&mut whole, f"\n{*e}");
+                continue
+            } else if e.sort != Sort::Fn {
+                Change::Changed(None)
+            } else {
+                compared(e, &now, &o.lines)
+            }
+        };
+        let was = match at {
+            Some(i) => &old[i].lines,
+            None => &none,
+        };
+        let (lost, gained) = differ(was, &now);
+        let fits = change is Change::Changed(Some(Order::Same | Order::Narrower));
+        let (name, header) = (e.name.clone(), e.header.clone());
+        let h = Hunk { of: Some(of), name, header, change, lost, gained };
+        if fits {
+            append_fmt(&mut whole, f"\n{e.header}\n");
+            for l in was { append_fmt(&mut whole, f"  {*l}\n") };
+            narrowable.push(h)
+        } else {
+            hunks.push(h)
+        }
+    };
+    for o in &old {
+        if o.met || !o.public { continue };
+        let (lost, gained) = differ(&o.lines, &[]);
+        hunks.push(Hunk {
+            of: None,
+            name: Buf::from_slice(o.name),
+            header: Buf::from_slice(o.header),
+            change: Change::Removed,
+            lost,
+            gained,
+        })
+    };
+    // They borrow what is moved out next.
+    destroy old;
+    hunks.sort_by(|a, b| a.header.as_bytes() < b.header.as_bytes());
+    let agree = malformed.is_empty() && hunks.is_empty();
+    if holds == Holds::Pub && agree && text != whole.as_bytes() {
+        malformed.push(first_other(text, &whole))
+    };
+    Diff { malformed, hunks, narrowable }
+}
+
+fn compared(e: &Entry, now: &[&[u8]], old: &[&[u8]]) -> Change with Alloc {
+    match iface_order::order(&Signature::of(&e.header), now, old) {
+        Ok(o) => Change::Changed(Some(o)),
+        Err(Unread { line, why }) => {
+            let l: &[u8] = if line < old.len() { old[line] } else { b"" };
+            Change::Unread(Buf::from_slice(l), why)
+        },
+    }
+}
+
+// The first line, with its end, at which `text` is not `whole`.
+fn first_other(text: &[u8], whole: &[u8]) -> Malformed with Alloc, Panic {
+    let (at, from, line): (usize, usize, usize) = (0, 0, 1);
+    while at < text.len() && at < whole.len() && text[at] == whole[at] {
+        at += 1;
+        if text[at - 1] == b'\n' {
+            from = at;
+            line += 1
+        }
+    };
+    let l = &text[from..];
+    let l = l.lines().next() ?? b"";
+    malformed(line, l, Defect::Layout)
+}
+
+// The committed `text` with `e` in the place of its item's entry, or among them, by its header.
+pub fn with_entry(text: &[u8], e: &Entry) -> Buf<u8> with Alloc, Panic {
+    let bad: Buf<Malformed> = Buf::new();
+    let old = committed(text, Holds::Pub, &mut bad);
+    old.retain(|o| o.sort != e.sort || o.name != e.name.as_bytes());
+    let lines = lines_of(&e.lines);
+    old.push(Old { sort: e.sort, name: &e.name, header: &e.header, public: true, lines, line: 0 });
+    old.sort_by(|a, b| a.header < b.header);
+    let out = Buf::from_slice(HEADER.as_bytes());
+    for o in &old {
+        append_fmt(&mut out, f"\n{o.header}\n");
+        for l in &o.lines { append_fmt(&mut out, f"  {*l}\n") }
+    };
+    out
+}
+
+#[test]
+fn a_text_differs_item_by_item() with Alloc, Panic {
+    let entry = |name: Str, header: Str, lines: Str| Entry {
+        sort: Sort::Fn,
+        public: true,
+        name: Buf::from_slice(name.as_bytes()),
+        header: Buf::from_slice(header.as_bytes()),
+        lines: Buf::from_slice(lines.as_bytes()),
+        at: Place { file: 0, lo: 0, hi: 0 },
+        lacks: None,
+    };
+    let a = entry("a", "pub fn a[Panic: Panic]() -> Int", "aborts: Panic.panic\n");
+    let b = entry("b", "pub fn b() -> Int", "may diverge\n");
+    let text = file_text(&[&a, &b]);
+    assert(diff(&text, Holds::Pub, &[&a, &b]).is_empty(), "the text is another");
+    assert_eq(diff(&text, Holds::Pub, &[&a]).hunks.len(), 1);
+    // A body that does less than is committed is no difference.
+    let less = entry("b", "pub fn b() -> Int", "");
+    let d = diff(&text, Holds::Pub, &[&a, &less]);
+    assert(d.is_empty(), "a narrower body differs");
+    assert_eq(d.narrowable.len(), 1);
+    assert_eq(with_entry(&file_text(&[&b]), &a), text.clone());
+    text.extend_from_str("junk\n");
+    let d = diff(&text, Holds::Pub, &[&a, &b]);
+    assert_eq(d.malformed.len(), 1);
+    assert_eq(d.malformed[0].line, 10)
+}

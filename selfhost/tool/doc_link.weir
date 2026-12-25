@@ -1,0 +1,212 @@
+// Where a reference documents each module and item, and the links to them that doc comments write as
+// `[path]` and declarations by naming a type.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::str::{trim_text};
+use std::string::{append_fmt};
+use tool::doc_item::{EntryId, Kind, Module};
+use tool::doc_reference::{Page, Reference, under};
+use tool::doc_text::{code_end, fence_closes, fence_open};
+use word::{is_path};
+
+// The directory under a package's reference that std's pages go to.
+pub const STD_DIR: Str = "std";
+
+// Each documented path (`std::buf`, `std::buf::Buf`, `std::buf::Buf::push`) with its place. A
+// package's or a file's index holds std's too.
+pub struct Index {
+    std: Option<&Reference>,
+    own: &Reference,
+    // The name of each page from the directory of `own`'s, std's first.
+    pages: Buf<Buf<u8>>,
+    places: HashMap<Buf<u8>, Spot>,
+}
+
+struct Spot: forget copy {
+    // Its page's place in `Index::pages`.
+    page: usize,
+    // `None` for the module itself.
+    entry: Option<EntryId>,
+}
+
+// A module's page name: its path with `.` for `::`.
+pub fn page_name(path: &[u8]) -> Buf<u8> with Alloc {
+    path.replace(b"::", b".")
+}
+
+impl Index {
+    pub fn new(own: &Reference, std: Option<&Reference>) -> Index with Alloc, Panic {
+        let ix = Index { std, own, pages: Buf::new(), places: HashMap::new() };
+        if let Some(std) = std { ix.add(std, b"std/") };
+        ix.add(own, b"");
+        ix
+    }
+
+    // The module of page `n`.
+    fn module(&self, n: usize) -> &Module with Panic {
+        let first = self.pages.len() - self.own.pages.len();
+        if first <= n { return &self.own.pages[n - first].module };
+        let std = self.std.expect("a page before the reference's own is std's");
+        &std.pages[n].module
+    }
+
+    // Adds what `r` documents, on pages under `dir`. A method is under its type, whatever block
+    // holds it; a block has no path.
+    fn add(&mut self, r: &Reference, dir: &[u8]) with Alloc, Panic {
+        for p in &r.pages {
+            let m = &p.module;
+            let page = self.pages.len();
+            let name: Buf<u8> = Buf::from_slice(dir);
+            name.extend_from_slice(&page_name(&m.path));
+            self.pages.push(name);
+            self.places.insert(m.path.clone(), Spot { page, entry: None });
+            for e in m.items() {
+                let at = under(&m.path, m.name(e));
+                if m.kind(e) != Kind::Block {
+                    self.places.insert(at.clone(), Spot { page, entry: Some(e) });
+                };
+                self.add_members(m, page, e, &at)
+            }
+        }
+    }
+
+    // Adds the members of `e`, and theirs, under the item `at`.
+    fn add_members(&mut self, m: &Module, page: usize, e: EntryId, at: &[u8]) with Alloc, Panic {
+        for x in m.members(e) {
+            match m.kind(x) {
+                Kind::Block => (),
+                Kind::Method => {
+                    let of = under(&m.path, m.owner(x));
+                    self.places.insert(under(&of, m.name(x)), Spot { page, entry: Some(x) });
+                },
+                _ => {
+                    self.places.insert(under(at, m.name(x)), Spot { page, entry: Some(x) });
+                },
+            };
+            self.add_members(m, page, x, at)
+        }
+    }
+}
+
+// Where the links of a page's text are written: in the module of `of`, on the page `here` of a
+// reference whose pages end in `ext`.
+pub struct Scope: forget copy {
+    pub ix: &Index,
+    pub of: &Page,
+    pub here: &[u8],
+    pub ext: Str,
+}
+
+impl Scope {
+    // What the module calls `name`: its own, what it imports under the first segment, a path from
+    // its package's root, then one from the root.
+    fn find(self, name: &[u8]) -> Option<Spot> with Alloc, Panic {
+        let (places, path) = (&self.ix.places, &self.of.module.path);
+        if let Some(&s) = places.get_view(under(path, name).as_bytes()) { return Some(s) };
+        let (first, rest) = name.split_once_str(b"::") ?? (name, b"");
+        for (from, bound) in &self.of.imports {
+            if bound.as_bytes() != first { continue };
+            let found = if rest.is_empty() {
+                places.get_view(from.as_bytes()).copied()
+            } else {
+                places.get_view(under(from, rest).as_bytes()).copied()
+            };
+            if found.is_some() { return found }
+        };
+        let (package, _) = path.as_bytes().split_once_str(b"::") ?? (path.as_bytes(), b"");
+        if let Some(&s) = places.get_view(under(package, name).as_bytes()) { return Some(s) };
+        places.get_view(name).copied()
+    }
+
+    fn to(self, s: Spot) -> Buf<u8> with Alloc, Panic {
+        let page = &self.ix.pages[s.page];
+        let out: Buf<u8> = Buf::new();
+        if s.entry.is_none() || page.as_bytes() != self.here {
+            append_fmt(&mut out, f"{page}.{self.ext}")
+        };
+        if let Some(e) = s.entry {
+            out.push(b'#');
+            out.extend_from_slice(&self.ix.module(s.page).anchor(e))
+        };
+        out
+    }
+
+    // The link to what the module calls `name`.
+    pub fn href(self, name: &[u8]) -> Option<Buf<u8>> with Alloc, Panic {
+        let s = self.find(name)?;
+        Some(self.to(s))
+    }
+
+    // The same where `name` is a type, an effect, a trait, a handler or a limit.
+    pub fn type_href(self, name: &[u8]) -> Option<Buf<u8>> with Alloc, Panic {
+        let s = self.find(name)?;
+        let kind = self.ix.module(s.page).kind(s.entry?);
+        if kind.names_a_type() { Some(self.to(s)) } else { None }
+    }
+
+    // `doc` with each `[path]` or ``[`path`]`` outside code, where it is no link yet, made one to
+    // what the module calls so; one that names nothing stays as it is.
+    pub fn link(self, doc: &[u8]) -> Buf<u8> with Alloc, Panic {
+        let out: Buf<u8> = Buf::with_capacity(doc.len());
+        let fence: Option<usize> = None;
+        // The prose not yet linked is a paragraph's lines at most: a code span may cross lines, but
+        // neither an empty one nor a fence.
+        let (prose, at) = (0usize, 0usize);
+        while at < doc.len() {
+            let rest = &doc[at..];
+            let len = rest.find_byte(b'\n').map_or(rest.len(), |i| i +| 1);
+            let line = &rest[..len];
+            let code = if let Some(ticks) = fence {
+                if fence_closes(line, ticks) { fence = None };
+                true
+            } else {
+                fence = fence_open(line).map(|(ticks, _)| ticks);
+                fence.is_some()
+            };
+            if code || trim_text(line).is_empty() {
+                self.put_prose(&mut out, &doc[prose..at]);
+                out.extend_from_slice(line);
+                prose = at + len
+            };
+            at += len
+        };
+        self.put_prose(&mut out, &doc[prose..]);
+        out
+    }
+
+    fn put_prose(self, out: &mut Buf<u8>, text: &[u8]) with Alloc, Panic {
+        let rest = text;
+        while let Some(at) = rest.find_any(b"[`") {
+            out.extend_from_slice(&rest[..at]);
+            rest = &rest[at..];
+            let len = if rest.starts_with(b"`") {
+                code_end(rest)
+            } else if let Some((inner, path)) = linked(rest) {
+                if let Some(href) = self.href(path) {
+                    append_fmt(&mut *out, f"[{inner}]({href})");
+                    rest = &rest[inner.len() + 2..];
+                    continue
+                };
+                inner.len() + 2
+            } else {
+                1
+            };
+            out.extend_from_slice(&rest[..len]);
+            rest = &rest[len..]
+        };
+        out.extend_from_slice(rest)
+    }
+}
+
+// `[path]` or ``[`path`]``, which `s` starts with where it is no link: what is in the brackets, and
+// the path.
+fn linked(s: &[u8]) -> Option<(&[u8], &[u8])> with Panic {
+    let close = s.find(b"]")?;
+    let inner = &s[1..close];
+    let path = match inner {
+        [b'`', path @ .., b'`'] if !path.is_empty() => path,
+        _ => inner,
+    };
+    if !is_path(path) || &s[close + 1..] is [b'(' | b'[', ..] { return None };
+    Some((inner, path))
+}

@@ -1,0 +1,338 @@
+// Whether a doc test is what its block says: its program loaded beside the file that documents it,
+// checked, and run once as `weir run` runs one.
+//
+// A footer is compared with what `weir run` prints of the block saved as `main.weir`. Any other
+// failure shows the program where the file has it, so that its positions are the file's, unless that
+// copy fails otherwise (a string literal over several lines takes their indentation).
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{String, ToBuf};
+use std::test::{assert_eq};
+use diag::{Diagnostic, Error, Layout, refuses, render};
+use place::{Sources};
+use tool::request::{CoinPath};
+use tool::core::{judged};
+use tool::exit::{Exit};
+use tool::files::{Files};
+use tool::test_doc::{DocTest, Mode, footer, same_output};
+use tool::test_end::{TestEnd};
+use tool::toolchain::{Entered, Given, Interpreted, Loaded, Reads, Toolchain};
+
+// What each run of a test is given, whichever it enters.
+pub struct Limits {
+    pub fuel: u64,
+    pub weak: u32,
+    pub given: Given,
+}
+
+impl Limits {
+    // A run of the function `entry`, `compiled` the command that runs it without a limit.
+    pub fn entered(&self, entry: &[u8], coins: CoinPath, compiled: Str) -> Entered with Alloc {
+        let g = &self.given;
+        let given = Given {
+            cpu: g.cpu,
+            program: g.program.clone(),
+            args: Buf::new(),
+            dirs: Buf::new(),
+            overlay: true,
+        };
+        for a in &g.args { given.args.push(a.clone()) };
+        for (name, at) in &g.dirs { given.dirs.push((name.clone(), at.clone())) };
+        Entered {
+            entry: Buf::from_slice(entry),
+            fuel: self.fuel,
+            coins,
+            io_faults: 0,
+            weak: self.weak,
+            given,
+            compiled: Some(compiled),
+        }
+    }
+}
+
+// Where a doc test's program is read as from, and the file that documents it, as shown.
+pub struct Placement {
+    pub entry: Buf<u8>,
+    pub file: Buf<u8>,
+}
+
+pub struct Judged {
+    pub end: TestEnd,
+    // Of a test that failed, what to show.
+    pub report: String,
+}
+
+// A part of the toolchain that is not there: a test without a verdict.
+struct Lacking(Buf<u8>);
+
+const OWN_POSITIONS: Str = "(in the block's own lines, as `main.weir`: placed at the file's lines it runs otherwise)\n";
+
+// Judges `t`, its program read from `at`, a failure's diagnostics in `layout`; an `Err` names what
+// this toolchain lacks to judge it.
+pub fn judge(
+    t: &DocTest,
+    at: &Placement,
+    limits: &Limits,
+    layout: Layout,
+) -> Result<Judged, Buf<u8>> with Files, Toolchain, Alloc {alloc: tail}, Panic {
+    let r: Result<Judged, Lacking> = catch(|| verdict(t, at, limits, layout));
+    match r {
+        Ok(j) => Ok(j),
+        Err(Lacking(what)) => Err(what),
+    }
+}
+
+fn verdict(t: &DocTest, at: &Placement, limits: &Limits, layout: Layout) -> Judged with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Throw<Lacking>,
+{
+    let expected = footer(&t.program);
+    match &t.mode {
+        Mode::Invalid(why) => failed(why.clone()),
+        Mode::NoRun => {
+            if expected.is_some() {
+                return failed(
+                    String::from_str(
+                        "a `no_run` block has no output to compare: delete its `//> ` lines",
+                    ),
+                )
+            };
+            let l = read(&t.program, b"main.weir", at);
+            if refuses(&l.found) { unchecked(t, at, l, layout) } else { passed() }
+        },
+        Mode::Refused(rules) => {
+            let l = read(&t.program, b"main.weir", at);
+            if l.found.iter().any(|d| d.severity is Error && !of_block(d)) {
+                return unchecked(t, at, l, layout)
+            };
+            let got: Buf<Buf<u8>> = Buf::new();
+            for d in &l.found { if d.severity is Error { add(&mut got, d.code.as_bytes()) } };
+            let want: Buf<Buf<u8>> = Buf::new();
+            for r in rules { add(&mut want, r) };
+            if got.is_empty() {
+                return failed(
+                    String::from_fmt(f"expected an error of {listed(&want)}; the block checks"),
+                )
+            };
+            if !same(&got, &want) {
+                let m = String::from_fmt(
+                    f"expected errors of {listed(&want)}, got {listed(&got)}:\n",
+                );
+                m.push_string(&unchecked(t, at, l, layout).report);
+                return failed(m)
+            };
+            let expected = expected ?? return passed();
+            compared(shown(&l.found, Layout::Human, &l.sources).as_bytes(), &expected)
+        },
+        Mode::Run => {
+            let l = read(&t.program, b"main.weir", at);
+            if refuses(&l.found) { return unchecked(t, at, l, layout) };
+            let (own, exit) = printed(l, limits, Layout::Human);
+            if let Some(e) = &expected { return compared(own.as_bytes(), e) };
+            if exit == Exit::Done { return passed() };
+            let there = read(&t.placed, &at.file, at);
+            let again = if refuses(&there.found) {
+                None
+            } else {
+                Some(printed(there, limits, layout))
+            };
+            let report = match again {
+                Some((text, e)) if e == exit
+                    && outcome(text.as_bytes()).as_bytes() == outcome(
+                        own.as_bytes(),
+                    ).as_bytes() => text,
+                _ => {
+                    let m = String::from_str(OWN_POSITIONS);
+                    m.push_string(&own);
+                    m
+                },
+            };
+            let end = TestEnd::of_run(b"", exit);
+            if report.as_bytes().trim().is_empty() {
+                report = String::from_fmt(
+                    f"`weir run` of the block saved as `main.weir` ends with exit {exit.code().code} and prints nothing",
+                )
+            };
+            Judged { end, report }
+        },
+    }
+}
+
+fn passed() -> Judged with Alloc {
+    Judged { end: TestEnd::Passed, report: String::new() }
+}
+
+fn failed(report: String) -> Judged {
+    Judged { end: TestEnd::Failed, report }
+}
+
+// The program `text` read from `at` and checked, its entry shown as `shown`. As `main.weir` its files
+// are named as `weir run` in the entry's directory names them.
+fn read(text: &[u8], shown: &[u8], at: &Placement) -> Loaded with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Throw<Lacking>,
+{
+    let l = match load(&at.entry, Buf::from_slice(text), Reads::Program) {
+        Ok(l) => l,
+        Err(why) => throw(Lacking(Buf::from_slice(why.as_bytes()))),
+    };
+    let (dir, _) = at.entry.as_bytes().rsplit_once(b'/') ?? (b"", b"");
+    if shown == b"main.weir" && !dir.is_empty() { show_from(&mut l.sources, dir) };
+    l.sources.rename(0, String::from_utf8_lossy(shown));
+    if l.outside.is_empty() && l.core.is_some() { judged(&mut l, false) };
+    if !refuses(&l.found) {
+        if let Some(what) = l.outside.first() { throw(Lacking(what.clone())) }
+    };
+    l
+}
+
+// Shows the files beneath the directory `dir` as a command run there would.
+fn show_from(of: &mut Sources, dir: &[u8]) with Alloc, Panic {
+    for i in 0..of.count() {
+        let file = u32::try_from(i).expect("few files");
+        let rest = of.at(file).name.as_bytes().strip_prefix(dir) ?? continue;
+        let rest = String::from_utf8_lossy(rest.strip_prefix(b"/") ?? continue);
+        of.rename(file, rest)
+    }
+}
+
+fn shown(ds: &[Diagnostic], layout: Layout, of: &Sources) -> String with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    { with ToBuf(&mut out) { render(ds, layout, of) } };
+    String::from_utf8_lossy(&out)
+}
+
+// What `weir run` prints of a program that checks, and its status.
+fn printed(l: Loaded, limits: &Limits, layout: Layout) -> (String, Exit) with
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Throw<Lacking>,
+{
+    let text = shown(&l.found, layout, &l.sources);
+    match interpret(&mut l, &limits.entered(b"main", CoinPath::none(), "weir build -O")) {
+        Interpreted::Ran { report, exit } => {
+            text.push_utf8_lossy(&report);
+            (text, exit)
+        },
+        Interpreted::Outside(what) => throw(Lacking(what)),
+    }
+}
+
+// A failure that is the check's: what it finds in the block `l` where the file has it, or in its own
+// lines where that copy does not say the same.
+fn unchecked(t: &DocTest, at: &Placement, l: Loaded, layout: Layout) -> Judged with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Throw<Lacking>,
+{
+    let there = read(&t.placed, &at.file, at);
+    let same = l.found.len() == there.found.len()
+        && l.found.iter().zip(there.found.iter()).all(
+            |(a, b)| a.code == b.code && a.text == b.text,
+        );
+    let report = String::new();
+    if same {
+        report = parted(there, layout)
+    } else {
+        report.push_str(OWN_POSITIONS);
+        report.push_string(&parted(l, layout))
+    };
+    Judged { end: TestEnd::Unchecked, report }
+}
+
+// Whether a diagnostic is the block's own: it is there, or a note of it.
+fn of_block(d: &Diagnostic) -> Bool {
+    d.at.file == 0 || d.notes.iter().any(|n| n.at.file == 0)
+}
+
+// The block's own diagnostics, then those of the files it imports.
+fn parted(l: Loaded, layout: Layout) -> String with Alloc, Panic {
+    let (own, others): (Buf<Diagnostic>, Buf<Diagnostic>) = (Buf::new(), Buf::new());
+    let Loaded { found, sources, .. } = l;
+    for d in found.into_iter() { if of_block(&d) { own.push(d) } else { others.push(d) } };
+    let out = shown(&own, layout, &sources);
+    if refuses(&others) { out.push_str("a file it imports has errors:\n") };
+    out.push_string(&shown(&others, layout, &sources));
+    out
+}
+
+fn compared(got: &[u8], expected: &[u8]) -> Judged with Alloc {
+    if same_output(got, expected) { return passed() };
+    failed(
+        String::from_fmt(
+            f"its `//> ` lines differ from what `weir run` prints:\nexpected:\n{expected.trim_end()}\ngot:\n{got.trim_end()}",
+        ),
+    )
+}
+
+// Adds `rule` to a list in order, once.
+fn add(to: &mut Buf<Buf<u8>>, rule: &[u8]) with Alloc {
+    let at = to.len();
+    for r in &*to, i in 0.. {
+        if r.as_bytes() == rule { return };
+        if rule < r.as_bytes() {
+            at = i;
+            break
+        }
+    };
+    let rule = Buf::from_slice(rule);
+    if at <= to.len() { to.insert(at, rule) }
+}
+
+fn same(a: &[Buf<u8>], b: &[Buf<u8>]) -> Bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_bytes() == y.as_bytes())
+}
+
+fn listed(rules: &[Buf<u8>]) -> String with Alloc {
+    let out = String::new();
+    for r in rules, i in 0.. {
+        if i != 0 { out.push_str(", ") };
+        out.push_fmt(r)
+    };
+    out
+}
+
+// The `outcome:` line of a run without the ` at <line>:<column>`s in it: what it ended with, wherever
+// its program is.
+fn outcome(text: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for line in text.lines() {
+        if !line.starts_with(b"outcome:") { continue };
+        let rest = line;
+        while let Some((before, after)) = rest.split_once_str(b" at ") {
+            out.extend_from_slice(before);
+            rest = after.trim_start_with(|c| c is b'0'..=b'9' | b':');
+            if rest.len() == after.len() { out.extend_from_str(" at ") }
+        };
+        out.extend_from_slice(rest);
+        break
+    };
+    out
+}
+
+#[test]
+fn an_outcome_is_read_without_its_positions() with Alloc, Panic {
+    assert_eq(
+        outcome(
+            b"warning\noutcome: halt \"meet at noon\" at 3:14\ntrace: fatal:meet at noon\n",
+        ).as_bytes(),
+        b"outcome: halt \"meet at noon\"",
+    );
+    assert_eq(outcome(b"trace: \n").as_bytes(), b"")
+}
+
+#[test]
+fn rules_are_listed_once_and_in_order() with Alloc, Panic {
+    let rules: Buf<Buf<u8>> = Buf::new();
+    for r in ["R-Loan", "R-Escape", "R-Loan"] { add(&mut rules, r.as_bytes()) };
+    assert_eq(listed(&rules).as_bytes(), b"R-Escape, R-Loan")
+}

@@ -1,0 +1,45 @@
+// How far a file's first item goes. The elaborated tree has where an item's head is, not where its
+// body ends, and one message is about a whole item: a program without a `main` is told so at its first.
+use std::bytes::{trim_end};
+use std::test::{assert_eq};
+
+// The first item of `text`, from its attributes to its end: its head is on the line of `head`, the
+// next item's on that of `next`, or the file ends there. What stands before the next item's head is
+// that item's, its attributes and the comments above them.
+pub fn item(text: &[u8], head: usize, next: usize) -> (usize, usize) {
+    let lo = line_start(text, head);
+    while lo > 0 && lo <= text.len() {
+        let above = line_start(text, lo -% 1);
+        if above >= lo || !text[above..lo].starts_with(b"#[") { break };
+        lo = above
+    };
+    let hi = if next < text.len() { line_start(text, next) } else { text.len() };
+    while hi <= text.len() {
+        hi = trim_end(&text[..hi]).len();
+        if hi == 0 || hi > text.len() { break };
+        let last = line_start(text, hi);
+        if last <= lo || last > hi { break };
+        let line = &text[last..hi];
+        if !line.starts_with(b"//") && !line.starts_with(b"#[") { break };
+        hi = last
+    };
+    (lo, if hi < lo { lo } else { hi })
+}
+
+// The start of the line the byte `at` is in, the one it ends for a newline.
+fn line_start(text: &[u8], at: usize) -> usize {
+    let i = at;
+    while i > 0 && i <= text.len() {
+        if text[i - 1] == b'\n' { break };
+        i -= 1
+    };
+    i
+}
+
+#[test]
+fn an_item_ends_before_what_belongs_to_the_next() with Alloc, Panic {
+    let t = b"use a;\n#[test]\npub fn f() {\n    1\n}\n\n// Of g.\n#[inline]\nfn g() {}\n";
+    let (lo, hi) = item(t, 19, 59);
+    assert_eq(&t[lo..hi], b"#[test]\npub fn f() {\n    1\n}");
+    assert_eq(item(b"struct A;\n", 0, 10), (0, 9))
+}

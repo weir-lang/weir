@@ -1,0 +1,204 @@
+// The Markdown of doc comments, read as text: its fences, code spans and links, its first sentence,
+// and a declaration on one line. Every reader of a doc comment takes a fence and a span for one here,
+// so that what `weir doc` shows as code is what `weir test` runs.
+use std::buf::{Buf};
+use std::str::{trim_text, trim_text_end, trim_text_start};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use std::utf8::{char_at};
+use word::{is_path};
+
+// A fence that opens at `line`: the length of its run of backticks, three or more at any
+// indentation, and its info string. A run followed by a backtick is inline code.
+pub fn fence_open(line: &[u8]) -> Option<(usize, &[u8])> {
+    let t = trim_text_start(line);
+    let info = t.trim_start_with(|c| c == b'`');
+    let ticks = t.len() -| info.len();
+    if ticks < 3 || info.contains(&b'`') { return None };
+    Some((ticks, trim_text(info)))
+}
+
+// Whether `line` closes a fence opened by a run of `ticks`: a run as long, alone on its line.
+pub fn fence_closes(line: &[u8], ticks: usize) -> Bool {
+    let t = trim_text(line);
+    ticks <= t.len() && t.iter().all(|c| *c == b'`')
+}
+
+// The number of backticks `s` starts with.
+pub fn ticks(s: &[u8]) -> usize {
+    s.len() -| s.trim_start_with(|c| c == b'`').len()
+}
+
+// The length of the code span `s` starts with, which the first run of as many backticks as open it
+// closes; `None` where no run does, and the backticks are text.
+pub fn code_span(s: &[u8]) -> Option<usize> with Panic {
+    let open = ticks(s);
+    let at = open;
+    while at < s.len() {
+        let run = ticks(&s[at..]);
+        at += if run == 0 { 1 } else { run };
+        if run == open { return Some(at) }
+    };
+    None
+}
+
+// The length of what `s`, which starts with a backtick, has before other text is read again.
+pub fn code_end(s: &[u8]) -> usize with Panic {
+    code_span(s) ?? ticks(s)
+}
+
+// Where the first white space of `s` is, else its end.
+fn word_end(s: &[u8]) -> usize {
+    let i = 0;
+    while i < s.len() {
+        match s[i] {
+            9..=13 | b' ' => return i,
+            0..=0x7f => i += 1,
+            _ => {
+                let (c, w) = char_at(s, i) ?? return s.len();
+                if c.is_whitespace() { return i };
+                i +|= w
+            },
+        }
+    };
+    s.len()
+}
+
+// Appends the words of `text`, a space before each but the first of `out`.
+fn put_words(out: &mut Buf<u8>, text: &[u8]) with Alloc, Panic {
+    let rest = trim_text_start(text);
+    while !rest.is_empty() {
+        let end = word_end(rest);
+        if !out.is_empty() { out.push(b' ') };
+        out.extend_from_slice(&rest[..end]);
+        rest = trim_text_start(&rest[end..])
+    }
+}
+
+// The first paragraph of a doc comment, on one line.
+pub fn summary(doc: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let (first, _) = doc.split_once_str(b"\n\n") ?? (doc, b"");
+    let out: Buf<u8> = Buf::with_capacity(first.len());
+    put_words(&mut out, first);
+    out
+}
+
+// The first sentence of a doc comment, on one line, its links as text.
+pub fn sentence(doc: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    put_plain(&mut out, &summary(doc));
+    if let Some(end) = out.as_bytes().find(b". ") { out.truncate(end + 1) };
+    out
+}
+
+// Appends doc text without its links' brackets and its `**`: `[text](href)` is `text`, ``[`p`]`` is
+// `` `p` `` and `[p]` is `p`. Code spans are kept whole.
+pub fn put_plain(out: &mut Buf<u8>, s: &[u8]) with Alloc, Panic {
+    let rest = s;
+    while let Some(at) = rest.find_any(b"[`*") {
+        out.extend_from_slice(&rest[..at]);
+        rest = &rest[at..];
+        let len = match rest {
+            [b'`', ..] => {
+                let end = code_end(rest);
+                out.extend_from_slice(&rest[..end]);
+                end
+            },
+            [b'*', b'*', ..] => 2,
+            [b'[', ..] => match bracketed(rest) {
+                Some((inner, true, len)) => {
+                    put_plain(&mut *out, inner);
+                    len
+                },
+                Some((inner, false, len)) if is_path(inner.trim_with(|c| c == b'`')) => {
+                    out.extend_from_slice(inner);
+                    len
+                },
+                _ => {
+                    out.push(b'[');
+                    1
+                },
+            },
+            _ => {
+                out.push(rest[0]);
+                1
+            },
+        };
+        rest = &rest[len..]
+    };
+    out.extend_from_slice(rest)
+}
+
+// `[inner]` or `[inner](href)`, which `s` starts with: its text, whether it has an href, its length.
+fn bracketed(s: &[u8]) -> Option<(&[u8], Bool, usize)> with Panic {
+    let close = s.find(b"]")?;
+    let (inner, tail) = (&s[1..close], &s[close + 1..]);
+    if let [b'(', href @ ..] = tail {
+        if let Some(end) = href.find(b")") { return Some((inner, true, close + end + 3)) }
+    };
+    Some((inner, false, close + 1))
+}
+
+// A declaration on one line, cut before a body of members and without its `;`, a parameter list
+// broken over lines joined back.
+pub fn head(decl: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let words: Buf<u8> = Buf::with_capacity(decl.len());
+    for line in decl.lines() {
+        let line = trim_text(line);
+        if let Some(open) = line.strip_suffix(b"{") {
+            put_words(&mut words, open);
+            break
+        };
+        put_words(&mut words, line)
+    };
+    let out: Buf<u8> = words.as_bytes().replace(b"( ", b"(");
+    out = out.as_bytes().replace(b", )", b")");
+    let len = out.as_bytes().trim_end_with(|c| c == b';').len();
+    out.truncate(len);
+    out
+}
+
+// `s` in lower case.
+pub fn lowered(s: &[u8]) -> Buf<u8> with Alloc {
+    if s.iter().all(|c| *c < 0x80) { return s.to_ascii_lowercase() };
+    Buf::from_slice(String::from_utf8_lossy(s).to_lowercase().as_bytes())
+}
+
+// What `s` has before its trailing white space.
+pub fn cut_end(s: &mut Buf<u8>) with Alloc {
+    let len = trim_text_end(s).len();
+    s.truncate(len)
+}
+
+#[test]
+fn a_declaration_is_one_line() with Alloc, Panic {
+    assert_eq(
+        head(b"pub struct Buf<T> {\n    /* private fields */\n}").as_bytes(),
+        b"pub struct Buf<T>",
+    );
+    assert_eq(
+        head(b"pub fn f(\n    a: Int,\n    b: &{self} Str,\n) -> Int with Alloc").as_bytes(),
+        b"pub fn f(a: Int, b: &{self} Str) -> Int with Alloc",
+    );
+    assert_eq(head(b"once fn park(w: Waker);").as_bytes(), b"once fn park(w: Waker)")
+}
+
+#[test]
+fn links_are_their_text() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    put_plain(
+        &mut out,
+        b"See [`HashMap::remove`], [the **map**](std.map.html#x) and [std::buf]: `a[0]`, b[i + 1].",
+    );
+    assert_eq(out.as_bytes(), b"See `HashMap::remove`, the map and std::buf: `a[0]`, b[i + 1].");
+    assert_eq(sentence(b"One\n two. Three.\n\nFour.").as_bytes(), b"One two.")
+}
+
+#[test]
+fn a_fence_is_three_backticks_or_more() with Panic {
+    assert(fence_open(b"  ````weir no_run ") == Some((4, b"weir no_run")), "an info string");
+    assert(fence_open(b"``` a`b").is_none(), "inline code");
+    assert(fence_open(b"``x").is_none(), "two");
+    assert(fence_closes(b"  ```` ", 3) && !fence_closes(b"```", 4), "as long");
+    assert(code_span(b"``a`b`` c") == Some(7), "a run of two")
+}

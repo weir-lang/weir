@@ -1,0 +1,233 @@
+// `weir elaborate` and `weir check`: a program's Core W, and what is wrong with it.
+use std::buf::{Buf};
+use std::string::{String, ToBuf, eprintln, print, println};
+use ast::{Item};
+use diag::{Diagnostic, Json, Severity, refuses, render};
+use print;
+use tool::request::{CheckMode, Target};
+use tool::exit::{Exit};
+use tool::files::{Files, read_text, unread};
+use tool::iface_ceiling::{ceilings};
+use tool::iface_check::{Member, imports, interfaces, members};
+use tool::iface_text::{Entry};
+use tool::reach::{reached};
+use tool::toolchain::{Belief, Loaded, Reads, Toolchain, lacks, read_program, read_unchecked, tell, unaccepted};
+
+// Prints the Core W of the program, or with `only` what of it `main` reaches; with `json` what is
+// wrong with it, and none.
+pub fn elaborate(file: &Target, only: Bool, json: Bool) -> Exit with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    if json { return listed(file, None) };
+    let l = match read_unchecked(file) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let Some(core) = &l.core else { return Exit::Refused };
+    let out: Buf<u8> = Buf::new();
+    print::program(&mut out, core);
+    if only {
+        out = reached(&out) ?? {
+            eprintln("`--reached` prints what `main` reaches, and this program has no `main`");
+            return Exit::Refused
+        }
+    };
+    Stdout.write_bytes(&out);
+    Exit::Done
+}
+
+// Judges the program: prints `ok`, or what is wrong with it.
+pub fn check(file: &Target, lib: Bool, how: CheckMode) -> Exit with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    match how {
+        CheckMode::Json => return listed(file, Some(lib)),
+        CheckMode::Explain(line) => return explained(file, lib, line),
+        CheckMode::Verdict => (),
+    };
+    let l = match read_program(file, if lib { Reads::Module } else { Reads::Program }) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    judged(&mut l, lib);
+    tell(&l.found, file.layout, &l.sources);
+    if refuses(&l.found) { return Exit::Diagnostics };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    println("ok");
+    Exit::Done
+}
+
+// Prints what the checker held true at each statement and expression that starts on line `line` of the
+// program, with the errors there.
+fn explained(file: &Target, lib: Bool, line: u32) -> Exit with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let l = match read_program(file, if lib { Reads::Module } else { Reads::Program }) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if refuses(&l.found) {
+        tell(&l.found, file.layout, &l.sources);
+        return Exit::Diagnostics
+    };
+    let held = believe(&mut l, lib, line);
+    with_packages(&mut l);
+    let (warnings, errors): (Buf<Diagnostic>, Buf<Diagnostic>) = (Buf::new(), Buf::new());
+    for d in replace(&mut l.found, Buf::new()).into_iter() {
+        if d.severity == Severity::Error { errors.push(d) } else { warnings.push(d) }
+    };
+    tell(&warnings, file.layout, &l.sources);
+    let out = String::from_fmt(
+        f"explain line {line}: each instance's final pass; ghost checks (muted drop-glue `get` atoms and clause prechecks, loop iterations before the fixpoint) omitted\n",
+    );
+    if errors.is_empty() {
+        out.push_str("verdict: accepted\n")
+    } else {
+        out.push_fmt(f"verdict: rejected, {errors.len()} diagnostics\n")
+    };
+    if held.is_empty() {
+        out.push_fmt(
+            f"nothing on line {line} was checked: it holds no statement or expression of any code unit\n",
+        )
+    };
+    let unit: &[u8] = b"";
+    for b in &held {
+        if unit != b.unit.as_bytes() {
+            unit = &b.unit;
+            out.push_fmt(f"in `{l.names.shown(b.at.file, &b.unit)}`\n")
+        };
+        out.push_fmt(&believed(&l, b))
+    };
+    for e in &errors {
+        let at = l.sources.loc(e.at);
+        if e.at.file == 0 && at.line == line { out.push_fmt(f"  {at} error[{e.code}]: {e.text}\n") }
+    };
+    print(&out);
+    if !errors.is_empty() { return Exit::Diagnostics };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    Exit::Done
+}
+
+// `b`, a line for the code it is of, cut at the end of its first, and one for each thing known there.
+fn believed(l: &Loaded, b: &Belief) -> String with Alloc, Panic {
+    let code = &l.sources.at(b.at.file).text[usize::from(b.at.lo)..usize::from(b.at.hi)];
+    let first = &code[..code.find(b"\n") ?? code.len()];
+    let out = String::from_fmt(
+        f"  {l.sources.loc(b.at)} {b.what} {String::from_utf8_lossy(first)}",
+    );
+    let text = l.names.shown(b.at.file, b.text.as_bytes());
+    if b.what == "expr" {
+        out.push_fmt(f": {text}\n");
+        return out
+    };
+    out.push('\n');
+    for t in text.lines() { out.push_fmt(f"      {t}\n") };
+    out
+}
+
+// Adds to `l` what the check and the packages find wrong with it.
+pub fn judged(l: &mut Loaded, lib: Bool) with Files, Toolchain, Alloc, Panic {
+    let ms = members(l);
+    // Only a package commits interfaces to hold the program's to.
+    let es: Buf<Entry> = Buf::new();
+    if ms.is_empty() { judge(&mut *l, lib) } else { es = publish(&mut *l, lib) };
+    with_packages(&mut *l);
+    committed(l, &ms, &es)
+}
+
+// Adds what the graph of its packages breaks.
+pub fn with_packages(l: &mut Loaded) with Files, Alloc, Panic {
+    for p in &l.graph.problems { l.found.push(p.diagnostic(&mut l.sources)) }
+}
+
+// Adds what the entries `es` of the program's items break of the interfaces and the ceilings that the
+// packages of its files `ms` commit, the last there is to find.
+pub fn committed(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) with Files, Alloc, Panic {
+    imports(&mut *l);
+    exports(&mut *l, ms);
+    interfaces(&mut *l, ms, es);
+    ceilings(&mut *l, ms, es);
+    if refuses(&l.found) { unaccepted(l) }
+}
+
+// Adds each export of a dependency: the entry's package alone exports (W-Export clause 4).
+fn exports(l: &mut Loaded, ms: &[Member]) with Alloc, Panic {
+    let Some(core) = &l.core else { return };
+    let own = ms.iter().find(|m| m.file == 0).map(|m| m.node);
+    for i in &core.items {
+        let Item::Fn(d) = i else { continue };
+        if d.export.is_none() { continue };
+        let Some(at) = core.places.get(d.line) else { continue };
+        let Some(m) = ms.iter().find(|m| m.file == at.file) else { continue };
+        if Some(m.node) == own { continue };
+        let who = l.names.shown(at.file, d.name.as_bytes());
+        let of = &l.graph.nodes[m.node].package.name;
+        let why = String::from_fmt(
+            f"`{who}` is an export of `{of}`, a dependency: a program would define for C a symbol it never wrote, so export a function of its own that calls it",
+        );
+        l.found.push(Diagnostic::error("W-Export", at, &why))
+    }
+}
+
+// Prints what is wrong with the program as one JSON document: with `check`, whether it is a library,
+// what the check finds too.
+fn listed(file: &Target, check: Option<Bool>) -> Exit with
+    Files,
+    Toolchain,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let text = match read_text(&file.path) {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln(&unread(&file.path, why));
+            return Exit::Refused
+        },
+    };
+    let l = match load(
+        &file.path,
+        text,
+        if check == Some(true) { Reads::Module } else { Reads::Program },
+    ) {
+        Ok(l) => l,
+        Err(why) => {
+            eprintln(&why);
+            return Exit::Refused
+        },
+    };
+    match check {
+        Some(lib) if l.core.is_some() => judged(&mut l, lib),
+        _ => unaccepted(&mut l),
+    };
+    if !refuses(&l.found) && !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    let out: Buf<u8> = Buf::new();
+    { with ToBuf(&mut out) { render(&l.found, Json, &l.sources) } };
+    Stdout.write_bytes(&out);
+    if refuses(&l.found) { Exit::Diagnostics } else { Exit::Done }
+}

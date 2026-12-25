@@ -1,0 +1,86 @@
+// The program of a package's tests kept in the user's cache, so that they run again without being checked
+// and compiled again: it is found by a key of all that it, and that its check found nothing wrong, came
+// of. One is kept only of a program that nothing was told of.
+use std::buf::{Buf};
+use std::env::{var};
+use std::string::{String};
+use tool::cache::{cached, hash, store};
+use tool::files::{Entry, Files, join, remove_all};
+use tool::iface_check::{iface_of};
+use tool::runtime::{made_from, user_cache};
+use tool::test_list::{Test};
+use tool::toolchain::{Loaded};
+
+// What its files in the cache start with, which no other's there do, and how many of those stay: two a
+// program.
+const UNIT: Str = "suite";
+const MOST: usize = 8;
+
+pub struct Kept {
+    dir: Buf<u8>,
+    key: Buf<u8>,
+}
+
+impl Kept {
+    // Where the program of `tests`, all of them `l`'s, is kept; nowhere where the user turned that off or
+    // has no cache.
+    pub fn of(l: &Loaded, tests: &[Test]) -> Option<Kept> with Files, Env, Alloc, Panic {
+        if var(b"WEIR_CHECK_CACHE").is_some_and(|v| v.as_bytes() == b"0") { return None };
+        let Ok(all) = made_from() else { return None };
+        let Ok(dir) = user_cache() else { return None };
+        for i in 0..l.sources.count() {
+            let s = l.sources.at(i.wrap::<u32>());
+            all.push_fmt(f"{s.name} {hash(&[&s.text[..]])}\n");
+            // What the check holds the module to.
+            if !s.library { read(&iface_of(s.name.as_bytes()), &mut all) }
+        };
+        for n in &l.graph.nodes {
+            for f in ["weir.pkg", "weir.lock"] { read(&join(&n.canon, f.as_bytes()), &mut all) }
+        };
+        for t in tests { all.push_fmt(f"{t.name}\n") };
+        Some(Kept { dir, key: hash(&[all.as_bytes()]) })
+    }
+
+    // The program's path, where there is one.
+    pub fn program(&self) -> Option<Buf<u8>> with Files, Alloc {
+        cached(&self.dir, UNIT, &self.key)
+    }
+
+    // Keeps the program at `path`, in place of the oldest there. One that cannot be is made again.
+    pub fn keep(&self, path: &[u8]) with Files, Alloc, Panic {
+        let b: Buf<u8> = Buf::new();
+        if read_file(path, &mut b).is_err() { return };
+        // Within the cache, so that it is renamed into place on one file system.
+        let Ok(dir) = make_fresh_dir(&join(&self.dir, b"weir-test-")) else { return };
+        let at = join(&dir, b"program");
+        if write_file(&at, &b).and_then(|_| set_mode(&at, 0o755)).is_ok() {
+            let _ = store(&self.dir, UNIT, &self.key, &at);
+            self.tidies()
+        };
+        remove_all(&dir)
+    }
+
+    fn tidies(&self) with Files, Alloc, Panic {
+        let all: Buf<Entry> = Buf::new();
+        if list_dir(&self.dir, &mut all).is_err() { return };
+        let own: Buf<(u64, Buf<u8>)> = Buf::new();
+        for e in &all {
+            if !e.name.as_bytes().starts_with(b"suite-") { continue };
+            let path = join(&self.dir, &e.name);
+            if let Ok(s) = status(&path, true) { own.push((s.changed, path)) }
+        };
+        own.sort_by(|a, b| a.0 > b.0);
+        for (_, path) in own.iter().skip(MOST) {
+            let _ = remove_file(path);
+        }
+    }
+}
+
+// Adds what the file at `path` holds to what a key is of, or that it is not there.
+fn read(path: &[u8], to: &mut String) with Files, Alloc {
+    let b: Buf<u8> = Buf::new();
+    match read_file(path, &mut b) {
+        Ok(_) => to.push_fmt(f"{path} {hash(&[&b[..]])}\n"),
+        Err(_) => to.push_fmt(f"{path} -\n"),
+    }
+}

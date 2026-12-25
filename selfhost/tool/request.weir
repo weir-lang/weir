@@ -1,0 +1,282 @@
+// What `weir` was asked to do (docs/commands.md), as its commands take it: tool/cli.weir reads it from
+// the arguments.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display, Fmt, String};
+use diag::{Layout};
+use machine::target;
+use tool::help::{Help};
+
+pub enum Request {
+    Version,
+    // Of the command, or of them all.
+    Help(Option<Help>),
+    Lsp,
+    Fetch { dir: Buf<u8>, locked: Bool, layout: Layout },
+    // The rule of that name, or without one the list of them.
+    Explain(Option<Buf<u8>>),
+    Doc { of: Documented, out: Option<Buf<u8>>, layout: Layout },
+    // `weir doc --search`.
+    Search(Buf<Buf<u8>>),
+    Fmt { mode: FmtMode, paths: Buf<Buf<u8>>, layout: Layout },
+    Bind(BindOptions),
+    // The commands over the program of one file.
+    Check { file: Target, lib: Bool, how: CheckMode },
+    Elaborate { file: Target, reached: Bool, json: Bool },
+    Run { file: Target, of: RunOptions },
+    Explore { file: Target, of: ExploreOptions },
+    Test { file: Target, of: TestOptions },
+    Build { file: Target, of: BuildOptions },
+    Query { file: Target, kind: Buf<u8>, about: Buf<u8> },
+    Interface { file: Target, mode: IfaceMode },
+    Kernel { file: Target, coverage: Bool },
+}
+
+// The file a command is over, and how its diagnostics are printed.
+pub struct Target {
+    pub path: Buf<u8>,
+    pub layout: Layout,
+}
+
+pub enum Documented {
+    Std,
+    File(Buf<u8>),
+    // A name to look up, or a package's directory: which one the files tell.
+    Named(Buf<u8>),
+    Here,
+}
+
+pub enum FmtMode: forget copy {
+    Print,
+    Check,
+    Write,
+}
+
+impl Eq for FmtMode = DeriveEq;
+
+pub enum CheckMode: forget copy {
+    Verdict,
+    Json,
+    Explain(u32),
+}
+
+pub enum IfaceMode {
+    Print,
+    Check(Buf<u8>),
+    Diff(Buf<u8>),
+    Since(Buf<u8>),
+    Blame(Buf<u8>),
+    // Each `.iface` of the file's package.
+    Bless,
+    // The file's own alone, its imports read by theirs.
+    BlessOne,
+}
+
+// The indices of the `true` answers of a path, in each of its three spaces.
+pub struct CoinPath {
+    pub coins: Buf<u32>,
+    pub pauses: Buf<u32>,
+    pub weak: Buf<u32>,
+}
+
+pub struct RunOptions {
+    pub unchecked: Bool,
+    pub coins: CoinPath,
+    pub explain: Bool,
+    pub trace: Bool,
+    pub fuel: u64,
+    pub io_faults: u32,
+    pub weak: u32,
+    // Each `<path>[:<name>]`.
+    pub dirs: Buf<Buf<u8>>,
+}
+
+pub enum Draws: forget copy {
+    Every,
+    Sample(u64),
+    Grow(u64),
+}
+
+pub struct ExploreOptions {
+    pub unchecked: Bool,
+    pub conform: Bool,
+    pub stop_on_failure: Bool,
+    pub paths: u64,
+    pub fuel: u64,
+    pub total_fuel: u64,
+    pub jobs: Option<u64>,
+    pub io_faults: u32,
+    pub preemptions: u32,
+    pub weak: u32,
+    pub checkpoint_mib: u64,
+    pub progress: Option<u64>,
+    pub sleep_sets: Bool,
+    pub draws: Draws,
+    pub deviations: u64,
+    pub dirs: Buf<Buf<u8>>,
+}
+
+pub enum Runner: forget copy {
+    Once,
+    Explore,
+    Native,
+}
+
+pub struct TestOptions {
+    pub runner: Runner,
+    pub paths: u64,
+    pub fuel: u64,
+    pub total_fuel: u64,
+    pub jobs: Option<u64>,
+    pub weak: u32,
+    pub coins: Buf<(Buf<u8>, CoinPath)>,
+    pub filter: Buf<Buf<u8>>,
+    pub dirs: Buf<Buf<u8>>,
+}
+
+pub enum Claims: forget copy {
+    Stated,
+    Assumed,
+    Checked,
+}
+
+pub enum CostFormat: forget copy {
+    Text,
+    Json,
+}
+
+pub enum Remarks: forget copy {
+    Off,
+    Own,
+    All,
+}
+
+pub struct BuildOptions {
+    // clang's flag of the level, `-O0` with none.
+    pub level: Str,
+    pub debug: Bool,
+    pub remarks: Remarks,
+    pub cpu: Option<Buf<u8>>,
+    // Each `+name` or `-name`.
+    pub features: Buf<Buf<u8>>,
+    pub tsan: Bool,
+    pub confine: Bool,
+    pub claims: Claims,
+    pub libs: Buf<Buf<u8>>,
+    pub emit_llvm: Bool,
+    pub instances: Bool,
+    pub cost: Option<CostFormat>,
+    pub manifest: Option<Buf<u8>>,
+    pub out: Option<Buf<u8>>,
+    // Whether the program is built as it reads, unjudged.
+    pub unchecked: Bool,
+    // The machine the program is for, else this one.
+    pub machine: Option<target::Target>,
+}
+
+pub enum BindMode {
+    // The declarations to write: symbols, the row they take, constants.
+    Write { syms: Buf<Buf<u8>>, row: Buf<Buf<u8>>, consts: Buf<Buf<u8>> },
+    Check(Buf<u8>),
+}
+
+pub struct BindOptions {
+    pub includes: Buf<Buf<u8>>,
+    pub defines: Buf<Buf<u8>>,
+    pub mode: BindMode,
+    pub headers: Buf<Buf<u8>>,
+    pub layout: Layout,
+}
+
+impl ExploreOptions {
+    // Of an exploration nothing is asked of.
+    pub fn plain() -> ExploreOptions with Alloc {
+        ExploreOptions {
+            unchecked: false,
+            conform: false,
+            stop_on_failure: false,
+            paths: 100_000,
+            fuel: 1_000_000,
+            total_fuel: 1_000_000_000,
+            jobs: None,
+            io_faults: 0,
+            preemptions: 2,
+            weak: 0,
+            checkpoint_mib: 1024,
+            progress: None,
+            sleep_sets: false,
+            draws: Draws::Every,
+            deviations: 3,
+            dirs: Buf::new(),
+        }
+    }
+}
+
+impl BuildOptions {
+    // Of a build nothing is asked of.
+    pub fn plain() -> BuildOptions with Alloc {
+        BuildOptions {
+            level: "-O0",
+            debug: false,
+            remarks: Remarks::Off,
+            cpu: None,
+            features: Buf::new(),
+            tsan: false,
+            confine: false,
+            claims: Claims::Stated,
+            libs: Buf::new(),
+            emit_llvm: false,
+            instances: false,
+            cost: None,
+            manifest: None,
+            out: None,
+            unchecked: false,
+            machine: None,
+        }
+    }
+
+    // Whether the program can be made without LLVM: up to `-O2`, which this toolchain's own optimiser
+    // does, for a machine's plain instructions and with none of LLVM's words asked for.
+    pub fn is_alone(&self) -> Bool {
+        self.level is "-O0" | "-O1" | "-O2"
+            && self.remarks is Remarks::Off
+            && !self.tsan
+            && self.cpu.is_none()
+            && self.features.is_empty()
+            && self.libs.is_empty()
+    }
+}
+
+impl CoinPath {
+    pub fn none() -> CoinPath with Alloc {
+        CoinPath { coins: Buf::new(), pauses: Buf::new(), weak: Buf::new() }
+    }
+
+    pub fn clone(&self) -> CoinPath with Alloc {
+        CoinPath { coins: self.coins.clone(), pauses: self.pauses.clone(), weak: self.weak.clone() }
+    }
+
+    pub fn is_none(&self) -> Bool {
+        self.coins.is_empty() && self.pauses.is_empty() && self.weak.is_empty()
+    }
+}
+
+// As `weir explore` prints it after `coin:`.
+impl Display for CoinPath {
+    fn fmt(&self) with Fmt {
+        if self.is_none() { return "(none)".fmt() };
+        let first = true;
+        for (of, letter) in [(&self.coins, ""), (&self.pauses, "p"), (&self.weak, "w")] {
+            for i in of {
+                if !first { ",".fmt() };
+                first = false;
+                f"{letter}{i}".fmt()
+            }
+        }
+    }
+}
+
+// What stands for a misuse: throws it.
+pub fn misuse<T: Display>(what: &T) -> ! with Alloc, Throw<String> migrates {
+    throw(String::from_fmt(what))
+}

@@ -1,0 +1,443 @@
+// What C headers declare, read from clang's JSON AST of them, in the types a linked extern may have
+// (docs/research/ffi.md §4.4): each function's signature, or why it has none, and the value of each
+// constant asked for.
+use std::buf::{Buf};
+use std::bytes::{contains, replace};
+use std::cmp::{DeriveEq, Eq};
+use std::json::{Json};
+use std::map::{HashMap};
+use std::string::{Display, Fmt, String};
+use std::test::{assert, assert_eq};
+use token::{FloatTy, IntTy};
+
+// What a call's lowering depends on of a value it hands over.
+pub enum Class: forget copy {
+    Int { signed: Bool, bits: u32 },
+    Float(u32),
+    Ptr,
+    // A function's missing result.
+    Void,
+}
+
+impl Eq for Class = DeriveEq;
+
+impl Display for Class {
+    fn fmt(&self) with Fmt {
+        match self {
+            Class::Int { signed: true, bits } => f"i{bits}".fmt(),
+            Class::Int { bits, .. } => f"u{bits}".fmt(),
+            Class::Float(bits) => f"f{bits}".fmt(),
+            Class::Ptr => "ptr".fmt(),
+            Class::Void => "void".fmt(),
+        }
+    }
+}
+
+pub fn class_of_int(t: IntTy) -> Class {
+    let (signed, bits) = width(t);
+    Class::Int { signed, bits }
+}
+
+// Whether `t` has a sign, and its bits, a pointer's being 64.
+pub fn width(t: IntTy) -> (Bool, u32) {
+    match t {
+        I8 => (true, 8),
+        I16 => (true, 16),
+        I32 => (true, 32),
+        I64 | Isize => (true, 64),
+        U8 => (false, 8),
+        U16 => (false, 16),
+        U32 => (false, 32),
+        U64 | Usize => (false, 64),
+    }
+}
+
+pub fn class_of_float(t: FloatTy) -> Class {
+    Class::Float(match t {
+        F32 => 32,
+        F64 => 64,
+    })
+}
+
+// A C type as a linked extern writes it.
+pub enum CType: forget copy {
+    // `usize` or `isize` where the name goes through `size_t`, `ssize_t` or `ptrdiff_t`.
+    Int(IntTy),
+    Bool,
+    Float(FloatTy),
+    Void,
+    // A pointer, to an integer or a float of that name, or to bytes.
+    Ptr(Str),
+}
+
+impl Eq for CType = DeriveEq;
+
+impl CType {
+    pub fn class(self) -> Class {
+        match self {
+            CType::Int(t) => class_of_int(t),
+            CType::Bool => Class::Int { signed: false, bits: 8 },
+            CType::Float(t) => class_of_float(t),
+            CType::Void => Class::Void,
+            CType::Ptr(_) => Class::Ptr,
+        }
+    }
+}
+
+impl Display for CType {
+    fn fmt(&self) with Fmt {
+        match self {
+            CType::Int(t) => t.name().fmt(),
+            CType::Bool => "Bool".fmt(),
+            CType::Float(t) => t.name().fmt(),
+            CType::Void => "Unit".fmt(),
+            CType::Ptr(p) => f"Ptr[foreign] {p}".fmt(),
+        }
+    }
+}
+
+// A function as the headers write it.
+struct CFn {
+    // The name, empty where there is none, and the type of each parameter.
+    params: Buf<(Buf<u8>, Buf<u8>)>,
+    ret: Buf<u8>,
+    variadic: Bool,
+    // `static`: inline, with no symbol.
+    local: Bool,
+}
+
+enum Decl {
+    Var,
+    Fn(CFn),
+}
+
+pub struct Signature {
+    pub params: Buf<(Buf<u8>, CType)>,
+    pub ret: CType,
+}
+
+// Why a symbol has no signature.
+pub enum NoMap {
+    Absent,
+    // What it is that has no counterpart: `is variadic: …`.
+    Why(String),
+}
+
+// The headers' typedefs and functions, the first of each name, and the enumerators asked for.
+pub struct Header {
+    typedefs: HashMap<Buf<u8>, Buf<u8>>,
+    decls: HashMap<Buf<u8>, Decl>,
+    // The type and the value of each enumerator whose name starts with the prefix, by the rest of it.
+    values: HashMap<Buf<u8>, (Buf<u8>, Buf<u8>)>,
+}
+
+// The member `k` of `n` where it is a string.
+fn text(n: &Json, k: &[u8]) -> Option<Buf<u8>> with Alloc {
+    let s = n.get(k)?.as_str()?;
+    Some(Buf::from_slice(s.as_bytes()))
+}
+
+fn is_kind(n: &Json, kind: Str) -> Bool {
+    let k = n.get(b"kind") ?? return false;
+    let s = k.as_str() ?? return false;
+    s.eq_str(kind)
+}
+
+fn is_true(n: &Json, k: &[u8]) -> Bool {
+    let v = n.get(k) ?? return false;
+    v.as_bool() ?? false
+}
+
+fn type_of(n: &Json) -> Buf<u8> with Alloc {
+    let t = n.get(b"type") ?? return Buf::new();
+    text(t, b"qualType") ?? Buf::new()
+}
+
+fn within(n: &Json) -> &[Json] {
+    let i = n.get(b"inner") ?? return &[];
+    let xs = i.as_array() ?? return &[];
+    xs.as_slice()
+}
+
+// The expression that holds an enumerator's value: its initialiser, or what a conversion to the
+// enumerator's type wraps.
+fn value_in(n: &Json, depth: u32) -> Option<&Json> {
+    let x = within(n).get(0)?;
+    if is_kind(x, "ConstantExpr") { return Some(x) };
+    if depth == 0 { None } else { value_in(x, depth - 1) }
+}
+
+// The result of the function type `t`: what is before its parameters. One that is itself a pointer to
+// a function, `R (*(P…))(Q…)`, is left whole, as a pointer is read.
+fn result_of(t: &[u8]) -> &[u8] {
+    let i = t.find_byte(b'(') ?? return t;
+    if t[i..].starts_with(b"(") {
+        let rest = t[i..].strip_prefix(b"(") ?? b"";
+        if rest.trim() is [b'*' | b'^', ..] { return t }
+    };
+    t[..i].trim()
+}
+
+impl Header {
+    // Of the AST `root`; `probe` starts the name of each enumerator asked for.
+    pub fn of(root: &Json, probe: &[u8]) -> Header with Alloc {
+        let h = Header { typedefs: HashMap::new(), decls: HashMap::new(), values: HashMap::new() };
+        for n in within(root) {
+            if is_kind(n, "EnumDecl") {
+                for c in within(n) {
+                    let name = text(c, b"name") ?? continue;
+                    let rest = name.as_bytes().strip_prefix(probe) ?? continue;
+                    let e = value_in(c, 3) ?? continue;
+                    let v = text(e, b"value") ?? continue;
+                    h.values.insert(Buf::from_slice(rest), (type_of(e), v));
+                };
+                continue
+            };
+            let name = text(n, b"name") ?? continue;
+            if is_kind(n, "TypedefDecl") {
+                h.typedefs.get_or_insert_with(name, || type_of(n));
+            } else if is_kind(n, "VarDecl") {
+                h.decls.get_or_insert(name, Decl::Var);
+                // One clang knows by itself names no parameter: the header's own is the one to read.
+            } else if is_kind(n, "FunctionDecl") && !is_true(n, b"isImplicit") {
+                let params: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+                for p in within(n) {
+                    if is_kind(p, "ParmVarDecl") {
+                        params.push((text(p, b"name") ?? Buf::new(), type_of(p)))
+                    }
+                };
+                let of = type_of(n);
+                let local = if let Some(s) = text(n, b"storageClass") {
+                    s.as_bytes() == b"static"
+                } else {
+                    false
+                };
+                let ret = Buf::from_slice(result_of(&of));
+                let variadic = is_true(n, b"variadic");
+                h.decls.get_or_insert(name, Decl::Fn(CFn { params, ret, variadic, local }));
+            }
+        };
+        h
+    }
+
+    // The type and value of the enumerator asked for as `probe` and then `name`.
+    pub fn value(&self, name: &[u8]) -> Option<&(Buf<u8>, Buf<u8>)> {
+        self.values.get_view(name)
+    }
+
+    // The type `q` is through its typedefs, and the integer a name such as `size_t` on the way says.
+    fn resolved(&self, q: &[u8]) -> (Buf<u8>, Option<IntTy>) with Alloc {
+        let q = stripped(q);
+        let named: Option<IntTy> = None;
+        // C has no cycle of them; the bound is for an AST that is not C's.
+        for _ in 0..16 {
+            if named.is_none() {
+                named = match q.as_bytes() {
+                    b"size_t" | b"__size_t" => Some(Usize),
+                    b"ssize_t" | b"__ssize_t" | b"ptrdiff_t" | b"__ptrdiff_t" => Some(Isize),
+                    _ => None,
+                }
+            };
+            let t = self.typedefs.get_view(q.as_bytes()) ?? break;
+            q = stripped(t)
+        };
+        (q, named)
+    }
+
+    // What the C type `q` is; an `Err` says what it is that has no counterpart.
+    pub fn ctype(&self, q: &[u8]) -> Result<CType, String> with Alloc {
+        let (q, named) = self.resolved(q);
+        let q = q.as_bytes();
+        // A pointer to a function is passed as one to data is; a program hands on what C returned or
+        // documents.
+        if contains(q, b"(*") { return Ok(CType::Ptr("u8")) };
+        if contains(q, b"(^") {
+            return Err(String::from_str("a block pointer, which has no C ABI class here"))
+        };
+        if let Some(p) = q.strip_suffix(b"*") { return Ok(CType::Ptr(self.pointee(p.trim()))) };
+        if q.ends_with(b"]") {
+            if let Some((p, _)) = q.rsplit_once(b'[') {
+                return Ok(CType::Ptr(self.pointee(p.trim())))
+            }
+        };
+        let int = int_of(q);
+        if let Some(t) = named {
+            if int.is_some() || q == b"__size_t" || q == b"__ptrdiff_t" { return Ok(CType::Int(t)) }
+        };
+        if let Some(t) = int { return Ok(CType::Int(t)) };
+        match q {
+            b"void" => Ok(CType::Void),
+            b"_Bool" => Ok(CType::Bool),
+            b"float" => Ok(CType::Float(F32)),
+            b"double" => Ok(CType::Float(F64)),
+            b"char" => Err(
+                String::from_str(
+                    "a plain `char`, whose signedness is the target's: a refinement picks `i8` or `u8` (research/ffi.md §4.5)",
+                ),
+            ),
+            b"long double" => Err(String::from_str("a `long double`, which has no ABI class here")),
+            _ if q.starts_with(b"struct ") || q.starts_with(b"union ") => {
+                Err(
+                    String::from_fmt(
+                        f"a `{q}` by value: a refinement declares it a `c struct` (research/ffi.md §4.5)",
+                    ),
+                )
+            },
+            _ => Err(String::from_fmt(f"a `{q}`, which has no ABI class")),
+        }
+    }
+
+    // What the type a pointer is to is written as.
+    fn pointee(&self, p: &[u8]) -> Str with Alloc {
+        match self.ctype(p) {
+            Ok(CType::Int(t)) => t.name(),
+            Ok(CType::Float(t)) => t.name(),
+            _ => "u8",
+        }
+    }
+
+    pub fn signature(&self, symbol: &[u8]) -> Result<Signature, NoMap> with Alloc {
+        let why = |m: Str| Err(NoMap::Why(String::from_str(m)));
+        let f = match self.decls.get_view(symbol) {
+            None => return Err(NoMap::Absent),
+            Some(Decl::Var) => return why("is a variable, not a function"),
+            Some(Decl::Fn(f)) => f,
+        };
+        if f.local {
+            return why(
+                "is `static`, with no symbol to link: a generated C shim calls it (research/ffi.md §4.4)",
+            )
+        };
+        if f.variadic {
+            return why("is variadic: a refinement fixes its arity (research/ffi.md §4.4)")
+        };
+        let ret = match self.ctype(&f.ret) {
+            Ok(t) => t,
+            Err(w) => return Err(NoMap::Why(String::from_fmt(f"returns {w}"))),
+        };
+        let params: Buf<(Buf<u8>, CType)> = Buf::new();
+        for (name, q) in &f.params, i in 1usize.. {
+            match self.ctype(q) {
+                Ok(t) => params.push((name.clone(), t)),
+                Err(w) => {
+                    return Err(
+                        NoMap::Why(
+                            if name.is_empty() {
+                                String::from_fmt(f"takes parameter {i} as {w}")
+                            } else {
+                                String::from_fmt(f"takes parameter `{name}` as {w}")
+                            },
+                        ),
+                    )
+                },
+            }
+        };
+        Ok(Signature { params, ret })
+    }
+}
+
+const QUALIFIERS: [Str; 7] = [
+    "const",
+    "volatile",
+    "restrict",
+    "__restrict",
+    "_Nonnull",
+    "_Nullable",
+    "_Null_unspecified",
+];
+
+// `q` without C's qualifiers, one space between its words.
+pub fn stripped(q: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for w in q.split(b' ') {
+        let w = w.trim();
+        // One may follow a `*` with no space: `char *restrict`.
+        let name = w;
+        let stars = 0usize;
+        while let [b'*', rest @ ..] = name {
+            name = rest;
+            stars +%= 1
+        };
+        let kept = if QUALIFIERS.iter().any(|k| k.as_bytes() == name) && stars <= w.len() {
+            &w[..stars]
+        } else {
+            w
+        };
+        if kept.is_empty() { continue };
+        if !out.is_empty() { out.push(b' ') };
+        out.extend_from_slice(kept)
+    };
+    while contains(&out, b"* *") { out = replace(&out, b"* *", b"**") };
+    out
+}
+
+// The integer that a spelling of C's integer types names, where `long` has 64 bits; none for `char`,
+// whose sign is the target's.
+fn int_of(q: &[u8]) -> Option<IntTy> {
+    let (unsigned, signed, bits) = (false, false, 32u32);
+    for w in q.split(b' ') {
+        match w {
+            b"unsigned" => unsigned = true,
+            b"signed" => signed = true,
+            b"char" => bits = 8,
+            b"short" => bits = 16,
+            b"long" => bits = 64,
+            b"int" => (),
+            _ => return None,
+        }
+    };
+    if bits == 8 && !unsigned && !signed { return None };
+    Some(match (unsigned, bits) {
+        (false, 8) => I8,
+        (false, 16) => I16,
+        (false, 32) => I32,
+        (false, _) => I64,
+        (true, 8) => U8,
+        (true, 16) => U16,
+        (true, 32) => U32,
+        (true, _) => U64,
+    })
+}
+
+#[test]
+fn qualifiers_are_dropped() with Alloc, Panic {
+    let shown = |q: &[u8], to: &[u8]| assert_eq(stripped(q).as_bytes(), to);
+    shown(b"const char *restrict _Nonnull _Nonnull", b"char *");
+    shown(b"char **__restrict", b"char **");
+    shown(b"volatile  unsigned   int", b"unsigned int");
+    shown(b"char *const *", b"char **")
+}
+
+#[test]
+fn types_have_classes() with Alloc, Panic {
+    let h = Header { typedefs: HashMap::new(), decls: HashMap::new(), values: HashMap::new() };
+    for (n, q) in [
+        ("size_t", "unsigned long"),
+        ("__ssize_t", "long"),
+        ("ssize_t", "__ssize_t"),
+        ("FILE", "struct _IO_FILE"),
+        ("cmp_t", "int (*)(const void *, const void *)"),
+    ] {
+        h.typedefs.insert(Buf::from_slice(n.as_bytes()), Buf::from_slice(q.as_bytes()));
+    };
+    let is = |q: &[u8], t: CType| assert(
+        if let Ok(c) = h.ctype(q) { c == t } else { false },
+        "a type of C",
+    );
+    is(b"ssize_t", CType::Int(Isize));
+    is(b"const int", CType::Int(I32));
+    is(b"size_t *", CType::Ptr("usize"));
+    is(b"char *[]", CType::Ptr("u8"));
+    is(b"double [4]", CType::Ptr("f64"));
+    is(b"cmp_t", CType::Ptr("u8"));
+    for q in [&b"char"[..], &b"FILE"[..], &b"void (^)(int)"[..], &b"__int128"[..]] {
+        assert(h.ctype(q).is_err(), "no class")
+    }
+}
+
+#[test]
+fn a_result_is_before_the_parameters() with Alloc, Panic {
+    assert_eq(result_of(b"void *(const void *, int, __size_t)"), b"void *");
+    let whole = &b"void (*(int, void (*)(int)))(int)"[..];
+    assert_eq(result_of(whole), whole)
+}

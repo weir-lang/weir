@@ -1,0 +1,114 @@
+// The guides `weir doc` reads beside std, and their numbered sections: `reference:3.8`.
+use std::buf::{Buf};
+use std::str::{trim_text_end};
+use std::string::{Fmt, String, put_utf8_lossy};
+use std::test::{assert, assert_eq};
+
+pub struct Guide: forget copy {
+    // What a section's address starts with.
+    pub name: Str,
+    // Where it is in weir's tree.
+    pub file: Str,
+}
+
+pub const GUIDES: [Guide; 2] = [
+    Guide { name: "reference", file: "docs/reference.md" },
+    Guide { name: "idioms", file: "docs/idioms.md" },
+];
+
+// The guide `address` starts with and the section after its `:`, where it is not a path's `::`.
+pub fn guide(address: &[u8]) -> Option<(Guide, Option<&[u8]>)> {
+    let (name, id) = match address.split_once(b':') {
+        Some((_, [b':', ..])) => return None,
+        Some((name, id)) => (name, Some(id)),
+        None => (address, None),
+    };
+    for g in &GUIDES { if g.name.as_bytes() == name { return Some((*g, id)) } };
+    None
+}
+
+// A heading and the text under it, up to the next heading of any level.
+pub struct Section: forget copy {
+    // Its number (`3.8`), `0` for what stands before the first.
+    pub id: &[u8],
+    pub title: &[u8],
+    pub text: &[u8],
+}
+
+// The `##` and `###` sections of a guide, in order.
+pub fn sections(guide: &[u8]) -> Buf<Section> with Alloc, Panic {
+    let out: Buf<Section> = Buf::new();
+    let now = Section { id: b"0", title: b"", text: b"" };
+    let (start, at, fenced) = (0usize, 0usize, false);
+    while at < guide.len() {
+        let rest = &guide[at..];
+        let len = rest.find_byte(b'\n').map_or(rest.len(), |i| i +| 1);
+        let line = &rest[..len];
+        if line.starts_with(b"```") {
+            fenced = !fenced
+        } else if !fenced {
+            if let Some(heading) = line.strip_prefix(b"## ").or(line.strip_prefix(b"### ")) {
+                out.push(Section { text: &guide[start..at], ..now });
+                start = at;
+                let (id, title) = trim_text_end(heading).split_once(b' ') ?? (heading, b"");
+                now = Section { id: id.trim_end_with(|c| c == b'.'), title, text: b"" }
+            } else if let Some(title) = line.strip_prefix(b"# ") {
+                now.title = trim_text_end(title)
+            }
+        };
+        at += len
+    };
+    out.push(Section { text: &guide[start..], ..now });
+    out
+}
+
+// Puts section `id` of guide `g`, of text `text`, and a line for each section below it; or, without
+// one, a line for each section there is.
+pub fn put_section(g: Guide, text: &[u8], id: Option<&[u8]>) -> Result<Unit, String> with
+    Fmt,
+    Alloc,
+    Panic,
+{
+    let all = sections(text);
+    let line = |s: &Section| f"{g.name}:{s.id}  {s.title}\n".fmt();
+    let Some(id) = id else {
+        for s in &all { line(s) };
+        return Ok(())
+    };
+    let Some(s) = all.iter().find(|s| s.id == id) else {
+        return Err(
+            String::from_fmt(f"`{g.name}` has no section `{id}`: `weir doc {g.name}` lists them"),
+        )
+    };
+    put_utf8_lossy(trim_text_end(s.text));
+    let first = true;
+    for s in &all {
+        let Some([b'.', ..]) = s.id.strip_prefix(id) else { continue };
+        if first { "\n\n".fmt() };
+        first = false;
+        line(s)
+    };
+    "\n".fmt();
+    Ok(())
+}
+
+#[test]
+fn a_heading_in_code_is_none() with Alloc, Panic {
+    let doc = b"# T\nx\n## 1. A\n```\n## 2. no\n```\n### 1.1 B\ny\n";
+    let shown = String::new();
+    let len: usize = 0;
+    for s in &sections(doc) {
+        shown.push_fmt(f"{s.id}={s.title};");
+        len += s.text.len()
+    };
+    assert_eq(shown.as_bytes(), b"0=T;1=A;1.1=B;");
+    assert_eq(len, doc.len())
+}
+
+#[test]
+fn an_address_is_a_guides() with Panic {
+    assert(guide(b"reference:3.8") is Some((_, Some([b'3', ..]))), "a section");
+    assert(guide(b"idioms") is Some((_, None)), "a guide");
+    assert(guide(b"reference::x") is None, "a path");
+    assert(guide(b"std") is None, "a module")
+}

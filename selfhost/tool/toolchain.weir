@@ -1,0 +1,277 @@
+// What the commands ask of the parts of the toolchain: to read a program, to check it and to compile
+// it. An effect, so that a command is checked and tested without them; `Whole` (tool/whole.weir)
+// answers with the elaborator, the checker and the backend.
+use std::buf::{Buf};
+use std::string::{String, ToBuf, eprintln};
+use ast;
+use native::facts::{Facts};
+use native::options::{Options};
+use diag::{Diagnostic, Layout, refuses, render};
+use elab::cx::{Cx};
+use elab::heads::{Heads};
+use machine::target;
+use place::{Place, Sources};
+use tool::request::{CoinPath, ExploreOptions, Target};
+use tool::exit::{Exit};
+use tool::files::{Files, read_text, unread};
+use tool::graph::{Graph};
+use tool::iface_text::{Entry};
+use tool::names::{Names};
+
+// A program as far as it was read.
+pub struct Loaded {
+    // The Core W, unless something found wrong left none.
+    pub core: Option<ast::Program>,
+    // What `core` was elaborated from, which reads what is found in it back into the author's words;
+    // none of a Core W file.
+    pub elaborated: Option<Cx>,
+    // Of a module read by itself, what it reaches of the others: by their declarations, and by what
+    // their `.iface` files publish.
+    pub imports: Option<Heads>,
+    // The files, the entry first.
+    pub sources: Sources,
+    // Errors and warnings, in the order they are shown.
+    pub found: Buf<Diagnostic>,
+    // The functions of `core` whose bodies are left out, a rule being broken there: their callers are
+    // checked against their signatures alone.
+    pub headers: Buf<Buf<u8>>,
+    // The declarations a broken rule leaves nothing of in `core`.
+    pub gone: Buf<Gone>,
+    // The packages of the files, and what their graph breaks.
+    pub graph: Graph,
+    // What this toolchain does not do yet that the program needs, each item's.
+    pub outside: Buf<Buf<u8>>,
+    // What the author calls the items, whose names above are Core W's.
+    pub names: Names,
+}
+
+// How much of a program is read.
+pub enum Reads: forget copy {
+    Program,
+    // The entry's bodies alone: the other modules of its package are read by their declarations and
+    // their `.iface`. A module that has other packages' too, or that is in none, is read as a program.
+    Module,
+    // The same as a program, a part of the runtime for the machine whose files are in these
+    // directories.
+    Part(Str),
+}
+
+pub struct Gone {
+    // Its Core W name, empty where it has none.
+    pub name: Buf<u8>,
+    pub at: Place,
+    pub test: Bool,
+}
+
+pub enum Compiled {
+    // The LLVM IR, and what the build knows of the program.
+    Ir(Buf<u8>, Facts),
+    // What `link` makes the program of with the runtime's objects.
+    Object(Buf<u8>, Facts),
+    // Why it does not link.
+    Unlinked(String),
+    // What the backend does not have.
+    Outside(Buf<u8>),
+}
+
+// What a run is given: the function it enters, its limits and the answers of its first choices.
+pub struct Entered {
+    pub entry: Buf<u8>,
+    pub fuel: u64,
+    pub coins: CoinPath,
+    pub io_faults: u32,
+    pub weak: u32,
+    pub given: Given,
+    // Of a run that spends its fuel, the command that runs the program without any.
+    pub compiled: Option<Str>,
+    // Whether the report begins with the path's rarer ways, each with what it did.
+    pub explain: Bool = false,
+    // Whether each step of the machine is told on the standard error.
+    pub trace: Bool = false,
+}
+
+// The host's side of a run.
+pub struct Given {
+    // The features the root's `Cpu` answers.
+    pub cpu: Cpu,
+    // The program's own name, as `env::program` answers it, and its arguments.
+    pub program: Buf<u8>,
+    pub args: Buf<Buf<u8>>,
+    // The directories it is handed, by name.
+    pub dirs: Buf<(Buf<u8>, Buf<u8>)>,
+    // Whether what it writes is kept from the host.
+    pub overlay: Bool,
+}
+
+// x86's, one bit each, with those each brings.
+pub struct Cpu: forget copy {
+    pub sse42: Bool,
+    pub avx2: Bool,
+    pub bmi2: Bool,
+    pub avx512: Bool,
+}
+
+pub enum Interpreted {
+    // Its report as `weir run` prints it, and the status it earns.
+    Ran { report: Buf<u8>, exit: Exit },
+    // What the interpreter does not have.
+    Outside(Buf<u8>),
+}
+
+// What the checker held true at the statement or expression at `at`, in the code of `unit`.
+pub struct Belief {
+    // `stmt`, `tail` or `expr`.
+    pub what: Str,
+    pub at: Place,
+    pub unit: Buf<u8>,
+    // The type of an expression, or a line for each thing known where a statement starts.
+    pub text: String,
+}
+
+pub effect Toolchain {
+    // Reads and elaborates the program whose entry is the file `path`, of text `text`; one that breaks
+    // a rule keeps what of it can still be checked. An `Err` is a manifest that is not one.
+    fn load(path: &[u8], text: Buf<u8>, reads: Reads) -> Result<Loaded, String>;
+    // Checks the Core W, adding what it breaks to `found` and what is not judged to `outside`. A
+    // `lib` needs no `main`.
+    fn judge(l: &mut Loaded, lib: Bool);
+    // Checks it as `judge` does, and answers the interface of each item, in no order.
+    fn publish(l: &mut Loaded, lib: Bool) -> Buf<Entry>;
+    // Checks it as `judge` does, and answers what the checker held true at each statement and
+    // expression that starts on line `line` of the entry file, in the order it judged them.
+    fn believe(l: &mut Loaded, lib: Bool, line: u32) -> Buf<Belief>;
+    // Has the program of one file of Core W hold what its `use` lines reach of std, bodies and all, before
+    // its own items: std's files are after its own.
+    fn complete(l: &mut Loaded);
+    // Checks it, telling of nothing, and answers what each abort that the check followed runs: the place
+    // it leaves by, and that of the `on_abort` or the `with`.
+    fn follow(l: &mut Loaded) -> Buf<(u32, u32)>;
+    // Checks it, and answers the type of the innermost expression of the entry file that holds byte
+    // `at`, among those starting on its line, as Core W writes it, if there is one. An `Err` is what of
+    // the program the toolchain does not judge.
+    fn type_at(l: &mut Loaded, at: u32) -> Result<Option<String>, String>;
+    // For each item of `from`, by its number, the first of `to` that a run from it may enter.
+    fn enters(core: &ast::Program, from: &[usize], to: &[usize]) -> Buf<Option<usize>>;
+    // The program that starts at `of.entry`, whose places are of `texts`. The tree may be compiled
+    // again, from another.
+    fn compile(core: &mut ast::Program, texts: &Sources, of: &Options) -> Compiled;
+    // The same made here, without LLVM: its object for `t`.
+    fn assemble(
+        core: &mut ast::Program,
+        texts: &Sources,
+        of: &Options,
+        t: target::Target,
+    ) -> Compiled;
+    // The machine that this toolchain runs on, where it makes programs for that.
+    fn host() -> Option<target::Target>;
+    // The program that `files` make, as the kernel runs it: objects, then the shared libraries that
+    // have what those lack; why they make none.
+    fn link(files: Buf<Buf<u8>>, t: target::Target) -> Result<Buf<u8>, String>;
+    // The object of the library in the file `path`, whose functions C calls (native/library.weir); why
+    // there is none.
+    fn library(path: &[u8], t: target::Target) -> Result<Buf<u8>, String>;
+    // Runs the program on one path under the monitors.
+    fn interpret(l: &mut Loaded, of: &Entered) -> Interpreted;
+    // Runs each of `runs`, `#[test]`s, up to one the interpreter lacks something for.
+    // On every path that `paths` leaves in, where it is given.
+    fn run_tests(
+        l: &mut Loaded,
+        runs: &[Entered],
+        paths: Option<&ExploreOptions>,
+    ) -> Buf<Interpreted>;
+    // Runs it on every path `of` leaves in.
+    // `followed`: what the check says that aborts run (`follow`), where every step is held to it.
+    fn explore(
+        l: &mut Loaded,
+        of: &ExploreOptions,
+        given: &Given,
+        followed: Option<&Buf<(u32, u32)>>,
+    ) -> Interpreted;
+}
+
+// Prints `ds`, which point into `of`.
+pub fn tell(ds: &[Diagnostic], layout: Layout, of: &Sources) with
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let out: Buf<u8> = Buf::new();
+    { with ToBuf(&mut out) { render(ds, layout, of) } };
+    Stderr.write_bytes(&out)
+}
+
+// Takes back what only an accepted program is told: an item nothing reaches may be what mending an
+// error calls (docs/surface.md §12).
+pub fn unaccepted(l: &mut Loaded) with Free {
+    l.found.retain(|d| d.code != "S-UnusedItem" && d.code != "S-ManualMap")
+}
+
+// Reads the program of `file`; where nothing of it can be checked, says why and answers the status
+// instead. What is found of any other is the caller's to tell.
+pub fn read_program(file: &Target, reads: Reads) -> Result<Loaded, Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let text = match read_text(&file.path) {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln(&unread(&file.path, why));
+            return Err(Exit::Refused)
+        },
+    };
+    load_program(&file.path, text, file.layout, reads)
+}
+
+// `read_program`, of a command that does not check it: what is found is told, and one that breaks a
+// rule, or that is not elaborated whole, is not answered.
+pub fn read_unchecked(file: &Target) -> Result<Loaded, Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let l = read_program(file, Reads::Program)?;
+    unaccepted(&mut l);
+    tell(&l.found, file.layout, &l.sources);
+    if refuses(&l.found) { return Err(Exit::Diagnostics) };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Err(Exit::Refused)
+    };
+    Ok(l)
+}
+
+// `read_program`, of the program whose entry is `path`, of text `text`.
+pub fn load_program(
+    path: &[u8],
+    text: Buf<u8>,
+    layout: Layout,
+    reads: Reads,
+) -> Result<Loaded, Exit> with Toolchain, Alloc {alloc: tail}, Panic, Stderr {
+    let l = match load(path, text, reads) {
+        Ok(l) => l,
+        Err(why) => {
+            eprintln(&why);
+            return Err(Exit::Refused)
+        },
+    };
+    if refuses(&l.found) && l.core.is_none() {
+        unaccepted(&mut l);
+        tell(&l.found, layout, &l.sources);
+        return Err(Exit::Diagnostics)
+    };
+    if l.core.is_none() {
+        lacks(&l.outside);
+        return Err(Exit::Refused)
+    };
+    Ok(l)
+}
+
+// Says what the program needs that this toolchain does not have.
+pub fn lacks(outside: &[Buf<u8>]) with Stderr {
+    for o in outside { eprintln(f"weir: not in this toolchain yet: {o}") }
+}

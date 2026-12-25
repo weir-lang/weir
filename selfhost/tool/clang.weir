@@ -1,0 +1,290 @@
+// LLVM's clang as `weir build` runs it: which one, the flags of a build, and a program and the
+// runtime linked.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::env::{var_or};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use tool::cache::{cache_dir, cached, hash, store};
+use tool::request::{BuildOptions, Remarks};
+use tool::exec::{Exec, Program, Ran, temp_path};
+use tool::files::{Failure, Files, join, remove_all};
+use tool::home::{root};
+
+// The oldest release: LLVM 23 has `llvm.clmul`, and 23.1 on keeps a call of an `alwaysinline`
+// function whose CPU features its caller lacks.
+const OLDEST: (u32, u32) = (23, 1);
+
+// The runtime's units and the header they share, beneath the toolchain's root.
+const UNITS: [Str; 2] = ["rt", "rt_dev"];
+const SOURCES: [Str; 3] = ["rt.c", "rt_dev.c", "rt_dev.h"];
+
+// A compiler that is new enough.
+pub struct Clang {
+    name: Buf<u8>,
+    // All `--version` prints, by which the runtime it compiled is kept.
+    version: Buf<u8>,
+}
+
+impl Clang {
+    // `$WEIR_CLANG`, else `clang`; why it is not one to build with.
+    pub fn usable() -> Result<Clang, String> with Exec, Env, Alloc {
+        let name = var_or(b"WEIR_CLANG", b"clang");
+        let p = Program::new(&name);
+        p.args(&["--version"]);
+        let Ran { out: version, .. } = ran(&p)?;
+        if let Some(why) = refusal(&version, &name) { return Err(why) };
+        Ok(Clang { name, version })
+    }
+
+    // Compiles `ir` and links it with the runtime into the program `out`: what clang said, or why
+    // there is none.
+    pub fn linked(&self, ir: &[u8], out: &[u8], of: &BuildOptions) -> Result<String, String> with
+        Files,
+        Exec,
+        Env,
+        Alloc,
+    {
+        let dir = match make_fresh_dir(&temp_path(b"weir-build-")) {
+            Ok(d) => d,
+            Err(e) => return Err(
+                String::from_fmt(f"cannot create a scratch directory: {Failure(e)}"),
+            ),
+        };
+        let r = self.within(&dir, ir, out, of);
+        remove_all(&dir);
+        r
+    }
+
+    fn within(
+        &self,
+        dir: &[u8],
+        ir: &[u8],
+        out: &[u8],
+        of: &BuildOptions,
+    ) -> Result<String, String> with Files, Exec, Env, Alloc {
+        let rt = self.runtime(dir, of)?;
+        let at = join(dir, b"prog.ll");
+        if let Err(e) = write_file(&at, ir) {
+            return Err(String::from_fmt(f"cannot write {at}: {Failure(e)}"))
+        };
+        let p = self.with_flags(of);
+        // A program's loops span fetch windows by their own size, not by how much code the linker
+        // put before them. A level that asks for size pads none.
+        if of.level is "-O1" | "-O2" | "-O3" { p.args(&["-falign-loops=64"]) };
+        if !(of.remarks is Remarks::Off) {
+            // clang keeps the last of each flag, so two passes are one pattern, searched in each
+            // pass's name: an unanchored `inline` takes `inline-cost`'s too.
+            p.args(
+                &[
+                    "-Rpass=loop-vectorize",
+                    "-Rpass-missed=^(loop-vectorize|inline)$",
+                    "-Rpass-analysis=loop-vectorize",
+                ],
+            )
+        };
+        p.arg(&at);
+        for o in &rt { p.arg(o) };
+        p.args(&["-Wl,--gc-sections"]);
+        for l in &of.libs { p.arg(String::from_fmt(f"-l{l}").as_bytes()) };
+        // libm only where something before it calls it, a library included.
+        p.args(&["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed", "-o"]);
+        p.arg(out);
+        Ok(String::from_utf8_lossy(&ran(&p)?.err))
+    }
+
+    // The paths of the runtime's objects by the flags of `of`, from the cache or compiled into it.
+    // `dir` is a directory just made, whose owner is the cache's.
+    fn runtime(&self, dir: &[u8], of: &BuildOptions) -> Result<Buf<Buf<u8>>, String> with
+        Files,
+        Exec,
+        Env,
+        Alloc,
+    {
+        let src = join(&root(), b"src/native");
+        let key = {
+            // A NUL ends each part.
+            let whole: Buf<u8> = self.version.clone();
+            for w in self.with_flags(of).words() {
+                whole.push(0);
+                whole.extend_from_slice(w)
+            };
+            for s in &SOURCES {
+                whole.push(0);
+                let at = join(&src, s.as_bytes());
+                if let Err(e) = read_file(&at, &mut whole) {
+                    return Err(String::from_fmt(f"cannot read the runtime's {at}: {Failure(e)}"))
+                }
+            };
+            hash(&[&whole[..]])
+        };
+        let owner = match status(dir, true) {
+            Ok(s) => s.owner,
+            Err(e) => return Err(String::from_fmt(f"cannot inspect {dir}: {Failure(e)}")),
+        };
+        let cache = cache_dir(owner)?;
+        let out: Buf<Buf<u8>> = Buf::new();
+        for &unit in &UNITS {
+            if let Some(o) = cached(&cache, unit, &key) {
+                out.push(o);
+                continue
+            };
+            // Within the cache, so that the object is renamed into place on one file system.
+            let made = match make_fresh_dir(&join(&cache, b"weir-rt-")) {
+                Ok(d) => d,
+                Err(e) => return Err(
+                    String::from_fmt(f"cannot create a scratch directory in {cache}: {Failure(e)}"),
+                ),
+            };
+            let o = self.object(&src, unit, &made, of).and_then(
+                |at| store(&cache, unit, &key, &at),
+            );
+            remove_all(&made);
+            out.push(o?)
+        };
+        Ok(out)
+    }
+
+    // The same objects' bytes.
+    pub fn objects(&self, of: &BuildOptions) -> Result<Buf<Buf<u8>>, String> with
+        Files,
+        Exec,
+        Env,
+        Alloc,
+    {
+        let dir = match make_fresh_dir(&temp_path(b"weir-build-")) {
+            Ok(d) => d,
+            Err(e) => return Err(
+                String::from_fmt(f"cannot create a scratch directory: {Failure(e)}"),
+            ),
+        };
+        let paths = self.runtime(&dir, of);
+        remove_all(&dir);
+        let out: Buf<Buf<u8>> = Buf::new();
+        for p in &paths? {
+            let b: Buf<u8> = Buf::new();
+            if let Err(e) = read_file(p, &mut b) {
+                return Err(String::from_fmt(f"cannot read {p}: {Failure(e)}"))
+            };
+            out.push(b)
+        };
+        Ok(out)
+    }
+
+    // Compiles the runtime's `unit` into the directory `to`.
+    fn object(
+        &self,
+        src: &[u8],
+        unit: Str,
+        to: &[u8],
+        of: &BuildOptions,
+    ) -> Result<Buf<u8>, String> with Exec, Alloc {
+        let at = join(to, String::from_fmt(f"{unit}.o").as_bytes());
+        let p = self.with_flags(of);
+        p.args(&["-c"]);
+        p.arg(&join(src, String::from_fmt(f"{unit}.c").as_bytes()));
+        p.args(&["-o"]);
+        p.arg(&at);
+        ran(&p)?;
+        Ok(at)
+    }
+
+    // It with the flags the program and the runtime are both compiled by.
+    fn with_flags(&self, of: &BuildOptions) -> Program with Alloc {
+        let p = Program::new(&self.name);
+        p.args(
+            &[
+                of.level,
+                "-pthread",
+                "-Wno-override-module",
+                "-ffunction-sections",
+                "-fdata-sections",
+            ],
+        );
+        if let Some(cpu) = &of.cpu { p.arg(String::from_fmt(f"-march={cpu}").as_bytes()) };
+        for f in &of.features {
+            p.args(&["-Xclang", "-target-feature", "-Xclang"]);
+            p.arg(f)
+        };
+        if of.debug { p.args(&["-gline-tables-only"]) };
+        if of.tsan { p.args(&["-fsanitize=thread", "-g"]) };
+        p
+    }
+}
+
+// Runs `p`, clang; an `Err` is that it did not start, or what it said failing.
+fn ran(p: &Program) -> Result<Ran, String> with Exec, Alloc {
+    let name = p.name();
+    match execute(p) {
+        Ok(r) if r.end.ok() => Ok(r),
+        Ok(r) => {
+            let said = String::from_utf8_lossy(&r.err);
+            Err(String::from_fmt(f"`{name}` failed ({r.end}):\n{said}"))
+        },
+        Err(NotFound) => Err(String::from_fmt(f"`{name}` not found in PATH: {Failure(NotFound)}")),
+        Err(e) => Err(String::from_fmt(f"failed to invoke `{name}`: {Failure(e)}")),
+    }
+}
+
+// Why the compiler `name`, whose `--version` prints `text`, is not one to build with.
+fn refusal(text: &[u8], name: &[u8]) -> Option<String> with Alloc {
+    let Some((vendor, version)) = release(text) else {
+        return Some(
+            String::from_fmt(
+                f"weir build needs clang {OLDEST.0}.{OLDEST.1} or newer; `{name} --version` names no clang version; set WEIR_CLANG to a clang",
+            ),
+        )
+    };
+    if vendor == b"Apple" {
+        return Some(
+            String::from_fmt(
+                f"weir build needs LLVM's clang {OLDEST.0}.{OLDEST.1} or newer; found Apple clang {version} (`{name}`), which Apple numbers by its own releases; set WEIR_CLANG to an LLVM clang",
+            ),
+        )
+    };
+    let (major, rest) = number(version);
+    let minor = if let Some(m) = rest.strip_prefix(b".") { number(m).0 } else { 0 };
+    if OLDEST.0 < major || major == OLDEST.0 && OLDEST.1 <= minor { return None };
+    Some(
+        String::from_fmt(
+            f"weir build needs clang {OLDEST.0}.{OLDEST.1} or newer; found clang {version} (`{name}`); set WEIR_CLANG to a newer one",
+        ),
+    )
+}
+
+// Who made it and its version, of the line `[<vendor> ]clang version <version>[ …]`.
+fn release(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    for line in text.split(b'\n') {
+        let Some((vendor, rest)) = line.split_once_str(b"clang version ") else { continue };
+        let version = rest.split(b' ').next()?;
+        if !version.first().is_some_and(|c| *c is b'0'..=b'9') { return None };
+        return Some((vendor.trim(), version))
+    };
+    None
+}
+
+// The number `text` starts with, and what follows it.
+fn number(text: &[u8]) -> (u32, &[u8]) {
+    let n = 0u32;
+    let rest = text;
+    while let [c, more @ ..] = rest {
+        if !(*c in b'0'..=b'9') { break };
+        n = n *| 10 +| u32::from(*c -% b'0');
+        rest = more
+    };
+    (n, rest)
+}
+
+#[test]
+fn an_old_or_foreign_clang_is_refused() with Alloc, Panic {
+    let why = |text: &[u8]| refusal(text, b"cc");
+    assert(why(b"clang version 23.1.4\nTarget: x\n").is_none(), "new enough");
+    assert(why(b"Ubuntu clang version 24.0.0 (1ubuntu1)\n").is_none(), "newer");
+    let old = why(b"clang version 23.0.0git\n").expect("too old");
+    assert(contains(old.as_bytes(), b"found clang 23.0.0git (`cc`)"), "it names what it found");
+    let apple = why(b"Apple clang version 40.0.0\n").expect("not LLVM's");
+    assert(contains(apple.as_bytes(), b"Apple clang 40.0.0"), "it names Apple's");
+    let gcc = why(b"gcc (GCC) 15.1\n").expect("no clang");
+    assert(contains(gcc.as_bytes(), b"names no clang version"), "it says so");
+    assert_eq(number(b"12x"), (12, b"x"))
+}

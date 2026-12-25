@@ -1,0 +1,144 @@
+// The value of a `const` as Kernel W needs it, which has a `const` only as the literal it is: read off
+// an initialiser that says it, and left unknown where only running the program would.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert};
+use ast::{BinOp, Block, Expr, Item, Ty, bare};
+use tool::kernel_names::{Names};
+
+pub enum Value {
+    Unit,
+    Bool(Bool),
+    Int(Int),
+    Str(Buf<u8>),
+    // One of another type, which Kernel W has no literal of.
+    Other,
+    // It has none: it is defined by itself.
+    Missing,
+    Unknown,
+}
+
+pub fn value_of(ix: &Names, n: &String) -> Value with Alloc, Panic {
+    let r = Reader { reading: Buf::new() };
+    r.constant(ix, n)
+}
+
+struct Reader {
+    // The `const`s whose initialisers are being read.
+    reading: Buf<String>,
+}
+
+impl Reader {
+    fn constant(&mut self, ix: &Names, n: &String) -> Value with Alloc, Panic {
+        if self.reading.contains(n) { return Value::Missing };
+        let c = ix.const_named(n) ?? return Value::Unknown;
+        self.reading.push(n.clone());
+        let v = self.block(ix, &c.body);
+        self.reading.pop();
+        match (&c.ty, &v) {
+            (_, Value::Missing) => v,
+            (Ty::Unit, Value::Unit) => v,
+            (Ty::Bool, Value::Bool(_)) => v,
+            (Ty::Int, Value::Int(_)) => v,
+            (Ty::Str, Value::Str(_)) => v,
+            (Ty::Unit | Ty::Bool | Ty::Int | Ty::Str, _) => Value::Unknown,
+            // An unsuffixed literal takes the type written.
+            (Ty::Fixed(_), Value::Int(n)) if 0 <= *n < 128 => Value::Other,
+            (_, Value::Other) => v,
+            _ => Value::Unknown,
+        }
+    }
+
+    fn block(&mut self, ix: &Names, b: &Block) -> Value with Alloc, Panic {
+        if !b.stmts.is_empty() { return Value::Unknown };
+        match &b.tail {
+            Some(e) => self.expr(ix, e),
+            None => Value::Unit,
+        }
+    }
+
+    fn expr(&mut self, ix: &Names, e: &Expr) -> Value with Alloc, Panic {
+        match bare(e) {
+            Expr::Unit => Value::Unit,
+            Expr::Bool(b) => Value::Bool(*b),
+            Expr::Int(n) => Value::Int(*n),
+            Expr::Str(s) => Value::Str(s.clone()),
+            Expr::IntLit(_, Some(_)) | Expr::FloatLit(_, _) | Expr::Char(_) | Expr::ByteStr(_) => {
+                Value::Other
+            },
+            Expr::Const(n) => self.constant(ix, n),
+            Expr::Block(b) => self.block(ix, b),
+            Expr::If(i) => match self.expr(ix, &i.cond) {
+                Value::Bool(c) => self.block(ix, if c { &i.then } else { &i.otherwise }),
+                Value::Missing => Value::Missing,
+                _ => Value::Unknown,
+            },
+            Expr::Binary(op, a, b) => {
+                let (a, b) = (self.expr(ix, a), self.expr(ix, b));
+                match (a, b) {
+                    (Value::Int(a), Value::Int(b)) => of_ints(*op, a, b),
+                    (Value::Missing, _) | (_, Value::Missing) => Value::Missing,
+                    (Value::Other, Value::Other) if op is BinOp::WrapAdd
+                        | BinOp::WrapSub
+                        | BinOp::WrapMul => { Value::Other },
+                    _ => Value::Unknown,
+                }
+            },
+            Expr::ArrayLit(xs) => {
+                for x in xs { if !self.is_written(ix, x) { return Value::Unknown } };
+                Value::Other
+            },
+            Expr::StructLit(l) => {
+                for i in &l.fields { if !self.is_written(ix, &i.value) { return Value::Unknown } };
+                Value::Other
+            },
+            Expr::Var(n) if ix.variant_of(n).is_some() => Value::Other,
+            Expr::Call(c) if ix.variant_of(&c.callee).is_some() && c.caps.is_empty() => {
+                for x in &c.args { if !self.is_written(ix, x) { return Value::Unknown } };
+                Value::Other
+            },
+            _ => Value::Unknown,
+        }
+    }
+
+    // Whether `e` says its value.
+    fn is_written(&mut self, ix: &Names, e: &Expr) -> Bool with Alloc, Panic {
+        !(self.expr(ix, e) is Value::Unknown | Value::Missing)
+    }
+}
+
+fn of_ints(op: BinOp, a: Int, b: Int) -> Value {
+    match op {
+        BinOp::WrapAdd => Value::Int(a +% b),
+        BinOp::WrapSub => Value::Int(a -% b),
+        BinOp::WrapMul => Value::Int(a *% b),
+        BinOp::Lt => Value::Bool(a < b),
+        BinOp::Gt => Value::Bool(b < a),
+        BinOp::Le => Value::Bool(a <= b),
+        BinOp::Ge => Value::Bool(b <= a),
+        BinOp::Eq => Value::Bool(a == b),
+    }
+}
+
+#[test]
+fn values_are_read_off_initialisers() with Alloc {alloc: tail}, Panic {
+    let const_ = |name: Str, ty: Ty, e: Expr| {
+        let body = Block { stmts: Buf::new(), tail: Some(Box::new(e)) };
+        Item::Const(ast::ConstDecl { public: false, name: String::from_str(name), ty, body })
+    };
+    let own: Buf<Item> = Buf::new();
+    let next = Expr::Binary(
+        BinOp::WrapAdd,
+        Box::new(Expr::Const(String::from_str("A"))),
+        Box::new(Expr::Int(1)),
+    );
+    own.push(const_("A", Ty::Int, Expr::Int(4)));
+    own.push(const_("B", Ty::Int, next));
+    own.push(const_("C", Ty::Int, Expr::Const(String::from_str("C"))));
+    own.push(const_("D", Ty::Bool, Expr::Int(1)));
+    let ix = Names::new(Buf::new(), own, Buf::new());
+    let read = |n: Str| value_of(&ix, &String::from_str(n));
+    assert(read("B") is Value::Int(5), "one of another's");
+    assert(read("C") is Value::Missing, "one of its own");
+    assert(read("D") is Value::Unknown, "one of the wrong type")
+}

@@ -1,0 +1,210 @@
+// `weir build`: a program made with its runtime into a binary (tool/runtime.weir), or its LLVM IR.
+//
+// The program is checked first, and one the checker here cannot judge whole is built with a note:
+// it is `weir check`'s to refuse (design decision 20).
+//
+// Each of `Claims` is served as it is: the backend tells LLVM none of the checker's facts, so there is
+// none to assume further or to test.
+use std::buf::{Buf};
+use std::string::{eprint, eprintln};
+use ast;
+use diag::{refuses};
+use native::facts::{Facts, NOTED};
+use native::options::{Lines, Options, Purpose, Size};
+use place::{Sources};
+use tool::request::{BuildOptions, Remarks, Target};
+use tool::core::{judged};
+use tool::cost::{report};
+use tool::exec::{Exec};
+use tool::exit::{Exit};
+use tool::files::{Failure, Files, join};
+use tool::home::{root};
+use tool::manifest;
+use tool::remarks::{told};
+use tool::runtime::{Runtime};
+use tool::toolchain::{Compiled, Reads, Toolchain, lacks, read_program, tell};
+
+pub fn build(file: &Target, of: &BuildOptions) -> Exit with
+    Files,
+    Exec,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let l = match read_program(file, Reads::Program) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    if !of.unchecked { judged(&mut l, false) };
+    tell(&l.found, file.layout, &l.sources);
+    if refuses(&l.found) { return Exit::Diagnostics };
+    let core = l.core.take() ?? return Exit::Refused;
+    let own = l.graph.package_of(l.sources.at(0).name.as_bytes());
+    // Where files are named from, which only lines ask for.
+    let (here, std) = if traced(of) {
+        (real(b"."), real(&join(&root(), b"std")))
+    } else {
+        (Buf::new(), Buf::new())
+    };
+    let given = Options {
+        sealed: own.is_some_and(|n| l.graph.nodes[n].package.sealed),
+        costs: of.cost.is_some(),
+        lines: if traced(of) {
+            Some(Lines {
+                purpose: if of.debug { Purpose::Table } else { Purpose::Remarks },
+                optimised: of.level != "-O0",
+                dir: &here,
+                std: &std,
+                texts: &l.sources,
+            })
+        } else {
+            None
+        },
+        ..options(of)
+    };
+    let made = made(&mut core, &l.sources, of, &given);
+    let facts = match made {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    note(of, &facts);
+    if let Some(how) = of.cost { Stdout.write_bytes(&report(&l, &core, &facts, how)) };
+    let Some(to) = &of.manifest else { return Exit::Done };
+    if let Err(e) = write_file(to, manifest::text(&l, &core, of, &facts).as_bytes()) {
+        eprintln(f"{to}: {Failure(e)}");
+        return Exit::Toolchain
+    };
+    Exit::Done
+}
+
+// Writes the binary or the IR of `core`, whose places are of `texts`, and answers what the build
+// knows of it.
+fn made(
+    core: &mut ast::Program,
+    texts: &Sources,
+    of: &BuildOptions,
+    given: &Options,
+) -> Result<Facts, Exit> with
+    Files,
+    Exec,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    if of.emit_llvm {
+        return match compile(core, texts, given) {
+            Compiled::Ir(ir, facts) => {
+                match &of.out {
+                    Some(to) => written(to, &ir)?,
+                    None => Stdout.write_bytes(&ir),
+                };
+                Ok(facts)
+            },
+            other => Err(failed(other)),
+        }
+    };
+    let out = match &of.out {
+        Some(o) => &o[..],
+        None => b"a.out",
+    };
+    match Runtime::new().program(core, texts, given, of, out) {
+        Ok((facts, said)) => {
+            if of.remarks is Remarks::Off {
+                eprint(&said)
+            } else {
+                let std = match &given.lines {
+                    Some(l) if of.remarks is Remarks::Own => l.std,
+                    _ => b"",
+                };
+                Stderr.write_bytes(&told(said.as_bytes(), std, &facts.insistent))
+            };
+            Ok(facts)
+        },
+        Err(why) => Err(failed(why)),
+    }
+}
+
+// Says why there is no program.
+fn failed(c: Compiled) -> Exit with Stderr, Free {
+    match c {
+        Compiled::Outside(what) => {
+            eprintln(f"outside the native slice: {what}");
+            Exit::Refused
+        },
+        Compiled::Unlinked(why) => {
+            eprintln(f"weir: {why}");
+            Exit::Toolchain
+        },
+        // What was not asked for.
+        _ => Exit::Toolchain,
+    }
+}
+
+fn written(to: &[u8], b: &[u8]) -> Result<Unit, Exit> with Files, Stderr {
+    match write_file(to, b) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            eprintln(f"{to}: {Failure(e)}");
+            Err(Exit::Toolchain)
+        },
+    }
+}
+
+// Says what the build made of the program: each item's instances where they are asked for, else
+// those of which there are many.
+fn note(of: &BuildOptions, facts: &Facts) with Stderr {
+    for c in &facts.counts {
+        if of.instances {
+            eprintln(f"instances: `{c.item}` {c.total}");
+            continue
+        };
+        if c.most <= NOTED { continue };
+        eprint(f"note: `{c.item}` has {c.most} native instances");
+        if c.most != c.total {
+            eprint(f" under one choice of its type arguments ({c.total} over all)")
+        };
+        eprintln(
+            ", one per closure literal and handler tuple it is specialised to: a `Box<dyn Fn …>` parameter (`Box[r] dyn fn …`) makes it one",
+        )
+    };
+    if of.confine { eprintln(f"note: --confine: the program {facts.holds}") }
+}
+
+// What the backend is asked for by the flags `of`.
+fn options(of: &BuildOptions) -> Options {
+    Options {
+        confine: of.confine,
+        tsan: of.tsan,
+        hints: of.level != "-O0",
+        short: of.level != "-O0",
+        size: match of.level {
+            "-Os" => Size::Small,
+            "-Oz" => Size::Smallest,
+            _ => Size::Any,
+        },
+        ..Options::plain(false)
+    }
+}
+
+// Whether the IR has lines.
+fn traced(of: &BuildOptions) -> Bool {
+    of.debug || !(of.remarks is Remarks::Off)
+}
+
+// `path` without a link in it, itself where there is none such.
+fn real(path: &[u8]) -> Buf<u8> with Files, Alloc {
+    match real_path(path) {
+        Ok(p) => p,
+        Err(_) => Buf::from_slice(path),
+    }
+}

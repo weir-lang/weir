@@ -1,0 +1,162 @@
+// A reference in Markdown: an index of the modules, then a page a module with each item, its
+// declaration, doc comment and committed interface, and its members.
+use std::buf::{Buf};
+use std::string::{Fmt, ToBuf, joined, put_str};
+use tool::doc_item::{EntryId, Kind, Module};
+use tool::doc_link::{Index, Scope, page_name};
+use tool::doc_prose::{LEGEND, builtin_note, control_gloss, handled};
+use tool::doc_reference::{Facts, Page, Reference};
+use tool::doc_text::{cut_end, summary};
+
+// A file of a reference.
+pub struct File {
+    pub name: Buf<u8>,
+    pub text: Buf<u8>,
+}
+
+// The pages of `r`, the index first.
+pub fn pages(r: &Reference, ix: &Index) -> Buf<File> with Alloc {alloc: tail}, Panic {
+    let out: Buf<File> = Buf::new();
+    let text: Buf<u8> = Buf::new();
+    with ToBuf(&mut text) { put_index(r, ix) };
+    out.push(File { name: Buf::from_slice(b"index.md"), text });
+    for p in &r.pages {
+        let here = page_name(&p.module.path);
+        let text: Buf<u8> = Buf::new();
+        with ToBuf(&mut text) { put_module(Scope { ix, of: p, here: &here, ext: "md" }) };
+        cut_end(&mut text);
+        text.push(b'\n');
+        here.extend_from_str(".md");
+        out.push(File { name: here, text })
+    };
+    out
+}
+
+fn put_index(r: &Reference, ix: &Index) with Fmt, Alloc, Panic {
+    f"# API reference: `{r.title}`\n\n".fmt();
+    for p in &r.pages {
+        let path = &p.module.path;
+        f"- [`{path}`]({page_name(path)}.md)".fmt();
+        put_summary(Scope { ix, of: p, here: b"index", ext: "md" }, &p.module.own_doc());
+        "\n".fmt()
+    };
+    LEGEND.fmt()
+}
+
+// Puts the first paragraph of `doc` after a colon, where there is one.
+fn put_summary(at: Scope, doc: &[u8]) with Fmt, Alloc, Panic {
+    let first = summary(doc);
+    if !first.is_empty() { f": {at.link(&first)}".fmt() }
+}
+
+fn put_module(at: Scope) with Fmt, Alloc, Panic {
+    let m = &at.of.module;
+    f"# Module `{m.path}`\n\n".fmt();
+    let doc = m.own_doc();
+    if !doc.is_empty() { f"{at.link(&doc)}\n\n".fmt() };
+    f"Source: `{at.of.source}`".fmt();
+    if let Some(i) = &at.of.iface { f"; committed interface: `{*i}`".fmt() };
+    ". [Index](index.md)\n\n".fmt();
+    for e in m.items() {
+        if m.kind(e) == Kind::Block {
+            f"- [`{m.decl(e)}`](#{m.anchor(e)})".fmt()
+        } else {
+            f"- {m.kind(e).word()} [`{m.name(e)}`](#{m.anchor(e)})".fmt();
+            put_summary(at, &m.doc(e))
+        };
+        "\n".fmt()
+    };
+    "\n".fmt();
+    for e in m.items() { put_entry(at, e, 2) }
+}
+
+// Puts entry `e` under a heading of `level`, then its members.
+fn put_entry(at: Scope, e: EntryId, level: u32) with Fmt, Alloc, Panic {
+    let m = &at.of.module;
+    let kind = m.kind(e);
+    f"<a id=\"{m.anchor(e)}\"></a>\n\n".fmt();
+    for _ in 0..level.min(6) { "#".fmt() };
+    let decl = m.decl(e);
+    if kind == Kind::Block {
+        f" `{decl}`\n\n".fmt()
+    } else {
+        f" {kind.word()} `{m.name(e)}`\n\n```weir\n{decl}\n```\n\n".fmt()
+    };
+    if kind == Kind::Op {
+        let control = m.control(e);
+        f"Control kind `{control}`: {control_gloss(control)}.\n\n".fmt()
+    };
+    let doc = m.doc(e);
+    if !doc.is_empty() { f"{at.link(&doc)}\n\n".fmt() };
+    put_facts(at.of, e);
+    put_listed(at, e, &decl);
+    let first = true;
+    for x in m.members(e) {
+        if !is_bare(m, x) { continue };
+        if first { "Implementations:\n\n".fmt() };
+        first = false;
+        f"- `{m.decl(x)}`\n".fmt()
+    };
+    if !first { "\n".fmt() };
+    for x in m.members(e) {
+        if !m.kind(x).is_listed() && !is_bare(m, x) { put_entry(at, x, level + 1) }
+    }
+}
+
+// Whether `e` is an `impl` that shows no member, which its header says all of.
+pub fn is_bare(m: &Module, e: EntryId) -> Bool with Panic {
+    m.kind(e) == Kind::Block && m.members(e).next().is_none()
+}
+
+fn put_facts(p: &Page, e: EntryId) with Fmt, Alloc, Panic {
+    let iface = if let Some(i) = &p.iface { &i[..] } else { b"the module's `.iface`" };
+    match p.facts(e) {
+        Facts::Unsaid => (),
+        Facts::Committed([]) => f"Committed interface (`{iface}`): the signature alone.\n\n".fmt(),
+        Facts::Committed(lines) => {
+            f"Committed interface (`{iface}`):\n\n```text\n{joined(lines, "\n")}\n```\n\n".fmt()
+        },
+        Facts::Unpublished => {
+            f"Not in the committed interface (`{iface}`): `weir interface --bless` publishes it.\n\n".fmt()
+        },
+        Facts::Builtin => f"{builtin_note(p.module.kind(e))}\n\n".fmt(),
+    }
+}
+
+// Puts a list of the fields, the variants or the clauses of `e`, declared by `decl`.
+fn put_listed(at: Scope, e: EntryId, decl: &[u8]) with Fmt, Alloc, Panic {
+    let m = &at.of.module;
+    let first = true;
+    for x in m.members(e) {
+        let kind = m.kind(x);
+        if !kind.is_listed() { continue };
+        if first {
+            match kind {
+                Kind::Field => put_str("Fields"),
+                Kind::Variant => put_str("Variants"),
+                _ => match handled(decl) {
+                    Some(effect) => match at.href(effect) {
+                        Some(href) => f"Handles [`{effect}`]({href}), with clauses".fmt(),
+                        None => f"Handles `{effect}`, with clauses".fmt(),
+                    },
+                    None => put_str("Clauses"),
+                },
+            };
+            ":\n\n".fmt()
+        };
+        first = false;
+        f"- <a id=\"{m.anchor(x)}\"></a>`{m.decl(x)}`".fmt();
+        let doc = one_line(m.doc(x));
+        if !doc.is_empty() { f": {at.link(&doc)}".fmt() };
+        "\n".fmt();
+        for f in m.members(x) {
+            f"  - <a id=\"{m.anchor(f)}\"></a>`{m.decl(f)}`: {at.link(&one_line(m.doc(f)))}\n".fmt()
+        }
+    };
+    if !first { "\n".fmt() }
+}
+
+fn one_line(doc: Buf<u8>) -> Buf<u8> {
+    for c in &mut doc { if *c == b'\n' { *c = b' ' } };
+    doc
+}

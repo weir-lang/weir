@@ -1,0 +1,346 @@
+// A program read from disk and elaborated: its entry, the modules it names, std's and those of the
+// packages it depends on, with what was found wrong on the way.
+//
+// The elaborator (elab/load.weir) sees one tree of files, which `Disk` lays out for it: a program's
+// file is at its absolute path without the first `/`, std is under `std/`, and a manifest names each
+// package it depends on by a relative path, a fetched one in the cache too. So links, `..` and git
+// are settled here once, and `World` alone knows how the user wrote a path.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use elab::alone::{Judged, alone};
+use elab::cx;
+use elab::emit::{emit_items};
+use elab::heads::{Heads, bodies};
+use elab::load::{Source, in_home};
+use elab::lose::{Every};
+use elab::program::{judged};
+use elab::reach::{Bodies};
+use elab::surface_names::{Paths, paths};
+use front::{placed, placed_after};
+use parse::{Diag};
+use diag::{Diagnostic, refuses};
+use place::{Place, Places, Sources};
+use many::{Many};
+use refuse::{Refuse};
+use rounds;
+use tool::files::{Failure, Files, beneath, file_name, is_dir, join, parent};
+use tool::graph::{Graph, Trees};
+use tool::lock::{Cached, lock_problems};
+use tool::missing;
+use tool::names::{Names};
+use tool::package::{MANIFEST, site};
+use tool::toolchain::{Gone, Loaded, Reads};
+
+// Where the files the elaborator asks for are.
+struct World {
+    // Std's directory, and how a file of it is shown.
+    std: Buf<u8>,
+    std_shown: Buf<u8>,
+    // The entry's place in the tree laid out, and its text, which need not be on disk.
+    entry: Buf<u8>,
+    text: Buf<u8>,
+    // The directory the entry is in, and how it is written.
+    dir: (Buf<u8>, Buf<u8>),
+    graph: Graph,
+    // A manifest that is not read, which ends the command.
+    invalid: Option<String>,
+    // The directories that have a machine's files of the modules beside them, or empty.
+    home: Str,
+}
+
+impl World {
+    // The file at `path` of the tree laid out, as the user would write it.
+    fn shown(&self, path: &[u8]) -> Buf<u8> with Alloc {
+        if path.starts_with(b"<std>/") { return Buf::from_slice(path) };
+        if let Some(rest) = path.strip_prefix(b"std/") { return join(&self.std_shown, rest) };
+        let path = join(b"/", path);
+        // The innermost root on the way.
+        let (len, best) = (0usize, path.clone());
+        let try_ = |canon: &[u8], shown: &[u8]| {
+            if let Some(rest) = beneath(&path, canon) {
+                if len <= canon.len() {
+                    len = canon.len();
+                    best = join(shown, rest)
+                }
+            }
+        };
+        try_(&self.dir.0, &self.dir.1);
+        for n in &self.graph.nodes { try_(&n.canon, &n.shown) };
+        best
+    }
+}
+
+handler Disk(mut w: &mut World) for Source with Files, Trees, Alloc, Panic {
+    fallible fn read(path, to) {
+        if let Some(dir) = path.strip_suffix(MANIFEST.as_bytes()) {
+            if dir != b"std/" { return laid_out(&mut *self.w, dir, to) }
+        };
+        if path == self.w.entry.as_bytes() {
+            to.extend_from_slice(&self.w.text);
+            return true
+        };
+        let at = if let Some(rest) = path.strip_prefix(b"std/") {
+            join(&self.w.std, rest)
+        } else {
+            join(b"/", path)
+        };
+        let home = self.w.home;
+        if !home.is_empty() && read_file(&in_home(&at, home), to).is_ok() { return true };
+        read_file(&at, to).is_ok()
+    }
+}
+
+// Appends the manifest of the package at `dir` of the tree laid out, `false` where none is there.
+fn laid_out(w: &mut World, dir: &[u8], to: &mut Buf<u8>) -> Bool with Files, Trees, Alloc, Panic {
+    if w.invalid.is_some() { return false };
+    let canon = join(b"/", dir.strip_suffix(b"/") ?? dir);
+    if w.graph.node(&canon).is_none() {
+        if !is_dir(&canon) { return false };
+        let shown = w.shown(dir);
+        let at = match site(if shown.is_empty() { b"." } else { &shown[..] }) {
+            Ok(Some(at)) => at,
+            Ok(None) => return false,
+            Err(why) => {
+                w.invalid = Some(why);
+                return false
+            },
+        };
+        if at.canon.as_bytes() != canon.as_bytes() { return false };
+        w.graph.start(at);
+        if let Err(why) = w.graph.walk() {
+            w.invalid = Some(why);
+            return false
+        }
+    };
+    let n = w.graph.node(&canon) ?? return false;
+    to.extend_from_str("package ");
+    to.extend_from_slice(&w.graph.nodes[n].package.name);
+    for e in &w.graph.edges {
+        if e.from != n { continue };
+        to.extend_from_str("\ndep ");
+        to.extend_from_slice(&w.graph.dep(*e).name);
+        to.extend_from_str(" path ");
+        way(&canon, &w.graph.nodes[e.to].canon, to)
+    };
+    to.push(b'\n');
+    true
+}
+
+// Appends the relative path from the directory `from` to `dest`, both absolute.
+fn way(from: &[u8], dest: &[u8], to: &mut Buf<u8>) with Alloc {
+    let up = from;
+    loop {
+        if up == b"/" || up.is_empty() {
+            to.extend_from_slice(dest.strip_prefix(b"/") ?? dest);
+            return
+        };
+        if dest == up {
+            to.push(b'.');
+            return
+        };
+        if let Some(rest) = beneath(dest, up) {
+            to.extend_from_slice(rest);
+            return
+        };
+        to.extend_from_str("../");
+        up = parent(up)
+    }
+}
+
+handler Outside(to: &mut Buf<Buf<u8>>) for Refuse -> Option<ast::Program> with Alloc {
+    fn outside(what, unit) {
+        let m = String::from_fmt(f"{what}");
+        if !unit.is_empty() { m.push_fmt(f" in `{unit}`") };
+        self.to.push(Buf::from_slice(m.as_bytes()))
+    }
+    fn stop() {
+        None
+    }
+}
+
+handler Told(to: &mut Names) for Paths with Alloc {
+    fn name(core, path) {
+        self.to.name(core, path)
+    }
+    fn import(file, path, bound) {
+        self.to.import(file, path, bound)
+    }
+    fn exposed(core) {
+        self.to.expose(core)
+    }
+    fn hidden(core, name) {
+        self.to.hide(core, name)
+    }
+}
+
+// What a pass takes for granted holds of a program that is right. Where no rule told what is wrong
+// with one that is not, what the pass missed stands for it.
+handler Halted(to: &mut Buf<Buf<u8>>) for Panic -> Option<ast::Program> with Alloc {
+    fn panic(m) {
+        self.to.push(Buf::from_slice(m.as_bytes()));
+        None
+    }
+}
+
+// A Core W file's errors.
+handler Unparsed(found: &mut Buf<Diagnostic>) for Diag -> Option<ast::Program> with Alloc {
+    tail fn error(lo, hi, msg) {
+        let (lo, hi) = (u32::try_from(lo) ?? 0, u32::try_from(hi) ?? 0);
+        self.found.push(Diagnostic::error("W-Parse", Place { file: 0, lo, hi }, f"{msg}"))
+    }
+    fn stop() {
+        None
+    }
+}
+
+// `Toolchain.complete`.
+pub fn completed(l: &mut Loaded) with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+{
+    let Some(p) = &l.core else { return };
+    if p.uses.is_empty() { return };
+    let cx = cx::Cx::new();
+    let Heads { prog, .. } = {
+        with Every;
+        with rounds::Unread;
+        Heads::of(bodies(&mut cx, &p.uses))
+    };
+    let ast::Program { items, places, .. } = prog;
+    places.after_files(l.sources.count().wrap::<u32>());
+    for i in 0..cx.hir.sources.count() {
+        let s = cx.hir.sources.at(i.wrap::<u32>());
+        l.sources.add(s.name.clone(), Buf::from_slice(&s.text), s.library);
+    };
+    let text: Buf<u8> = Buf::from_slice(&l.sources.at(0).text);
+    let own = with Unparsed(&mut l.found) { Some(placed_after(&text, 0, places)) };
+    // It parsed when it was loaded.
+    let Some(ast::Program { items: more, places, .. }) = own else { return };
+    items.append(&mut more);
+    l.core = Some(ast::Program { uses: Buf::new(), items, places })
+}
+
+// Reads the program whose entry is the file `path`, of text `text`, with std from the directory
+// `std`; one that breaks a rule keeps what of it can still be checked. An `Err` says which manifest
+// is not one.
+pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Loaded, String> with
+    Many,
+    Files,
+    Env,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    with Cached;
+    let dir = parent(path);
+    let canon = match real_path(dir) {
+        Ok(p) => p,
+        Err(e) => return Err(String::from_fmt(f"{dir}: {Failure(e)}")),
+    };
+    let entry = join(&canon, file_name(path));
+    let w = World {
+        std: Buf::from_slice(std),
+        std_shown: Buf::from_slice(b"<std>"),
+        entry: Buf::from_slice(entry.as_bytes().strip_prefix(b"/") ?? b""),
+        text,
+        dir: (canon, Buf::from_slice(dir)),
+        graph: Graph::new(),
+        invalid: None,
+        home: if let Reads::Part(home) = reads { home } else { "" },
+    };
+    let module = false;
+    // A program of std itself reads its modules where it is.
+    if let Some(at) = site(dir)? {
+        module = reads is Reads::Module && path.ends_with(b".weir");
+        if at.package.name.as_bytes() == b"std" {
+            w.std = at.canon.clone();
+            w.std_shown = at.shown.clone()
+        };
+        w.graph.start(at);
+        w.graph.walk()?
+    };
+    let (found, outside): (Buf<Diagnostic>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    let names = Names::new(path.ends_with(b".w"));
+    let sources = Sources::new();
+    let elaborated: Option<cx::Cx> = None;
+    let imports: Option<Heads> = None;
+    let (headers, lost): (Buf<Buf<u8>>, Buf<Gone>) = (Buf::new(), Buf::new());
+    let core = if path.ends_with(b".w") {
+        let core = with Unparsed(&mut found) { Some(placed(&w.text, 0)) };
+        sources.add(String::from_utf8_lossy(path), replace(&mut w.text, Buf::new()), false);
+        core
+    } else {
+        let at = w.entry.clone();
+        let cx = cx::Cx::new();
+        let missed: Buf<Buf<u8>> = Buf::new();
+        let core = {
+            with Disk(&mut w);
+            with Every;
+            with Outside(&mut outside);
+            with Halted(&mut missed);
+            if module {
+                alone(&mut cx, &at).map(|l| {
+                    let Judged { heads, prog, .. } = l;
+                    imports = Some(heads);
+                    prog
+                })
+            } else {
+                judged(&mut cx, &at, Bodies::Every).map(|l| {
+                    for n in &l.headers { headers.push(Buf::from_slice(cx.names.text(*n))) };
+                    for g in &l.gone {
+                        let name: Buf<u8> = Buf::from_slice(cx.names.text(g.name));
+                        lost.push(Gone { name, at: g.at, test: g.test })
+                    };
+                    let places = Places::new();
+                    let items = emit_items(&mut cx, &l.reached, &mut places, true);
+                    ast::Program { uses: Buf::new(), items, places }
+                })
+            }
+        };
+        {
+            with Told(&mut names);
+            paths(&cx)
+        };
+        outside.append(&mut missed);
+        sources = replace(&mut cx.hir.sources, Sources::new());
+        for i in 0..u32::try_from(sources.count()).expect("a program has few files") {
+            let name = w.shown(sources.at(i).name.as_bytes());
+            sources.rename(i, String::from_utf8_lossy(&name))
+        };
+        // What another package publishes is held to its code here, where it is run.
+        let own = w.graph.package_of(sources.at(0).name.as_bytes());
+        let mixed = false;
+        for i in 0..sources.count().wrap::<u32>() {
+            let s = sources.at(i);
+            mixed |= !s.library && w.graph.package_of(s.name.as_bytes()) != own
+        };
+        if module && mixed { return loaded(path, sources.at(0).text.clone(), std, Reads::Program) };
+        found.append(&mut cx.faults);
+        for d in &mut found { if d.code == missing::RULE { missing::tell(d, &w.graph, &sources) } };
+        found.sort_by_key(|d| (d.at.file, d.at.lo, d.at.hi));
+        elaborated = Some(cx);
+        core
+    };
+    let World { graph, invalid, .. } = w;
+    if let Some(why) = invalid { return Err(why) };
+    // What was missed for something wrong is no lack of the toolchain's.
+    if refuses(&found) { outside.clear() };
+    graph.judge();
+    lock_problems(&mut graph);
+    Ok(Loaded {
+        core,
+        elaborated,
+        imports,
+        sources,
+        found,
+        headers,
+        gone: lost,
+        graph,
+        outside,
+        names,
+    })
+}

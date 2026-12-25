@@ -1,0 +1,470 @@
+// `weir interface`: what the check states of a program's items, printed, compared with a committed
+// `.iface` or another version, and written there.
+use std::buf::{Buf};
+use std::string::{String, eprintln, print, println};
+use ast;
+use diag::{Layout, refuses};
+use tool::request::{IfaceMode, Target};
+use tool::core::{committed, with_packages};
+use tool::exec::{Exec};
+use tool::exit::{Exit};
+use tool::files::{Files, join, parent, read_text, unread};
+use tool::iface_change::{changed, manifest, of_item, the};
+use tool::iface_ceiling::{ceilings};
+use tool::iface_check::{Member, bless, circle, imports, members, printed};
+use tool::iface_moved::{Class, Compat, Moved, Subject, verdict};
+use tool::iface_text::{Entry, Holds, Hunk, Sort, diff};
+use tool::package::{MANIFEST, Site, site, whole};
+use tool::repo::{Commit, NoRepo, Repo};
+use tool::toolchain::{Loaded, Reads, Toolchain, lacks, read_program, tell, unaccepted};
+
+pub fn interface(file: &Target, mode: &IfaceMode) -> Exit with
+    Files,
+    Exec,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    // A module is blessed over what the others publish, or its circle at once.
+    let one = mode is IfaceMode::BlessOne;
+    let l = match read_program(file, if one { Reads::Module } else { Reads::Program }) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let ms = members(&l);
+    let blesses = one || mode is IfaceMode::Bless;
+    if blesses && ms.is_empty() {
+        eprintln(
+            f"weir: `--bless` writes a package's `.iface` files, and no `weir.pkg` is above {file.path}",
+        );
+        return Exit::Refused
+    };
+    let es = publish(&mut l, true);
+    let circle = circle(&mut l);
+    if !circle.is_empty() {
+        imports(&mut l);
+        if !refuses(&l.found) {
+            l = match read_program(file, Reads::Program) {
+                Ok(l) => l,
+                Err(e) => return e,
+            };
+            ms = members(&l);
+            es = publish(&mut l, true)
+        }
+    };
+    with_packages(&mut l);
+    if blesses {
+        // What is not current is about to be.
+        imports(&mut l);
+        ceilings(&mut l, &ms, &es);
+        if refuses(&l.found) { unaccepted(&mut l) }
+    } else {
+        committed(&mut l, &ms, &es)
+    };
+    tell(&l.found, file.layout, &l.sources);
+    if refuses(&l.found) { return Exit::Diagnostics };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    match mode {
+        IfaceMode::Check(path) => checked(path, &es),
+        IfaceMode::Bless => blessed(file, &l, &ms, &es),
+        IfaceMode::BlessOne => {
+            ms.retain(|m| m.file == 0 || circle.contains(&m.path));
+            blessed(file, &l, &ms, &es)
+        },
+        IfaceMode::Print => shown(&l, &es),
+        IfaceMode::Diff(_) | IfaceMode::Since(_) | IfaceMode::Blame(_) => {
+            if is_lacking(&l, &es) { return Exit::Refused };
+            let own = Read { l, es };
+            let done = match mode {
+                IfaceMode::Diff(base) => compared(own, file, base, base),
+                IfaceMode::Since(rev) => since(own, file, rev),
+                IfaceMode::Blame(item) => blamed(own, file, item),
+                _ => Ok(Exit::Done),
+            };
+            match done {
+                Ok(e) | Err(e) => e,
+            }
+        },
+    }
+}
+
+// A checked program and its entries.
+struct Read {
+    l: Loaded,
+    es: Buf<Entry>,
+}
+
+impl Read {
+    fn parts(&self) -> (&Loaded, &ast::Program, &Buf<Entry>) with Panic {
+        (&self.l, self.l.core.as_ref().expect("a checked program"), &self.es)
+    }
+}
+
+// The program of text `text`, read as the file at `path`, loaded and checked; `what` says which one a
+// message that it is rejected is of.
+fn read(path: &[u8], text: Buf<u8>, layout: Layout, what: &String) -> Result<Read, Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let l = match load(path, text, Reads::Program) {
+        Ok(l) => l,
+        Err(why) => {
+            eprintln(&why);
+            return Err(Exit::Refused)
+        },
+    };
+    let es: Buf<Entry> = Buf::new();
+    if l.core.is_some() {
+        es = publish(&mut l, true);
+        with_packages(&mut l);
+        let ms = members(&l);
+        committed(&mut l, &ms, &es)
+    };
+    if refuses(&l.found) {
+        tell(&l.found, layout, &l.sources);
+        eprintln(f"weir: {what} is rejected");
+        return Err(Exit::Diagnostics)
+    };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Err(Exit::Refused)
+    };
+    if is_lacking(&l, &es) { return Err(Exit::Refused) };
+    Ok(Read { l, es })
+}
+
+fn read_at(path: &[u8], layout: Layout, what: &String) -> Result<Read, Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    match read_text(path) {
+        Ok(t) => read(path, t, layout, what),
+        Err(why) => {
+            eprintln(&unread(path, why));
+            Err(Exit::Refused)
+        },
+    }
+}
+
+// Every module of the package `s` as one program, and its manifest's text.
+fn whole_of(s: &Site, layout: Layout, what: &String) -> Result<(Read, Buf<u8>), Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let (path, text) = match whole(&s.shown, "interface") {
+        Ok(w) => w,
+        Err(why) => {
+            eprintln(&why);
+            return Err(Exit::Refused)
+        },
+    };
+    let at = join(&s.shown, MANIFEST.as_bytes());
+    let manifest = match read_text(&at) {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln(&unread(&at, why));
+            return Err(Exit::Refused)
+        },
+    };
+    Ok((read(&path, text, layout, what)?, manifest))
+}
+
+// Prints how each item of the program `own` moved from that of the file at `base`, which messages
+// call `of`: of the whole package each is in where both are in one.
+fn compared(own: Read, file: &Target, base: &[u8], of: &[u8]) -> Result<Exit, Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let what = String::from_fmt(f"the base program {of}");
+    let surface = !file.path.ends_with(b".w");
+    let (now, then) = (site(parent(&file.path)), site(parent(base)));
+    let (c, subject) = if let (true, Ok(Some(now)), Ok(Some(then))) = (surface, now, then) {
+        let name = &now.package.name;
+        let (cur, ours) = whole_of(&now, file.layout, &String::from_fmt(f"package `{name}`"))?;
+        let (was, theirs) = whole_of(&then, file.layout, &what)?;
+        let c = changed(was.parts(), cur.parts());
+        if let Some(m) = manifest(&theirs, &ours) {
+            c.moved.push(m);
+            c.sort()
+        };
+        (c, Some(Subject::Package(name.clone())))
+    } else {
+        let was = read_at(base, file.layout, &what)?;
+        let subject = if surface { Some(Subject::File(file.path.clone())) } else { None };
+        (changed(was.parts(), own.parts()), subject)
+    };
+    for m in &c.moved { println(m) };
+    match c.moved.len() {
+        0 => println(f"no item differs from {of}"),
+        1 => println(f"1 item differs from {of}"),
+        n => println(f"{n} items differ from {of}"),
+    };
+    if let Some(s) = &subject { println(&verdict(&c, s)) };
+    Ok(if c.compat() is Compat::Breaking { Exit::Differs } else { Exit::Done })
+}
+
+fn no_repo(e: NoRepo) -> Exit with Free, Stderr {
+    eprintln(f"weir: {e.why}");
+    e.exit
+}
+
+// `compared` with the entry as commit `rev` of its repository has it.
+fn since(own: Read, file: &Target, rev: &[u8]) -> Result<Exit, Exit> with
+    Files,
+    Exec,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let base = match at_commit(&file.path, rev) {
+        Ok(p) => p,
+        Err(e) => return Err(no_repo(e)),
+    };
+    compared(own, file, &base, rev)
+}
+
+fn at_commit(path: &[u8], rev: &[u8]) -> Result<Buf<u8>, NoRepo> with Files, Exec, Env, Alloc {
+    let repo = Repo::of(path)?;
+    let rev = repo.resolve(rev)?;
+    repo.file_at(&rev)
+}
+
+// The commits that changed a file of the program `l`, whose entry is at `path`, and its repository.
+fn history(l: &Loaded, path: &[u8]) -> Result<(Repo, Buf<Commit>), NoRepo> with
+    Files,
+    Exec,
+    Alloc,
+    Panic,
+{
+    let repo = Repo::of(path)?;
+    let files: Buf<&[u8]> = Buf::new();
+    for i in 0..l.sources.count().wrap::<u32>() {
+        let s = l.sources.at(i);
+        if !s.library && s.shown { files.push(s.name.as_bytes()) }
+    };
+    let all = repo.history(&files)?;
+    Ok((repo, all))
+}
+
+const UNCOMMITTED: Str = "the working tree, not committed";
+
+// Prints the newest commit that moved the interface of `item`, and how: each older version is checked
+// in turn, as the working tree was, until one has it otherwise or not at all.
+fn blamed(own: Read, file: &Target, item: &[u8]) -> Result<Exit, Exit> with
+    Files,
+    Exec,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let which: Option<(Sort, Buf<u8>)> = None;
+    for e in &printed(&own.l, &own.es) {
+        if own.l.names.is_called(e.at.file, &e.name, item) {
+            which = Some((e.sort, e.name.clone()));
+            break
+        }
+    };
+    let Some(which) = which else {
+        eprintln(f"weir: no item `{item}` with an interface");
+        return Err(Exit::Refused)
+    };
+    let (repo, commits) = match history(&own.l, &file.path) {
+        Ok(h) => h,
+        Err(e) => return Err(no_repo(e)),
+    };
+    if commits.is_empty() {
+        eprintln(f"weir: no commit has changed a file of {file.path}");
+        return Err(Exit::Refused)
+    };
+    // The newer of the two versions compared, and what it is called.
+    let (cur, at) = (own, Buf::from_slice(UNCOMMITTED.as_bytes()));
+    for c in &commits {
+        let path = match repo.file_at(&c.rev) {
+            Ok(p) => p,
+            // The program begins after it.
+            Err(NoRepo { exit: Exit::Refused, .. }) => break,
+            Err(e) => return Err(no_repo(e)),
+        };
+        let was = match older(&path) {
+            Ok(r) => r,
+            Err(n) => {
+                if let Some(n) = n {
+                    eprintln(
+                        f"weir: `{item}` has had this interface since {at}; the program at {c.line} has {n} diagnostics under this weir, so its history is not read further",
+                    );
+                    return Err(Exit::Diagnostics)
+                };
+                return Err(Exit::Refused)
+            },
+        };
+        if let Some(m) = of_item(was.parts(), cur.parts(), (which.0, &which.1[..])) {
+            if !(m.class is Class::Body) {
+                println(f"{m}\nin {at}");
+                return Ok(Exit::Done)
+            }
+        };
+        cur = was;
+        at = c.line.clone()
+    };
+    let es = printed(&cur.l, &cur.es);
+    let e = the(&es, (which.0, &which.1[..])).expect("it is in each version read");
+    let (name, header) = (cur.l.names.shown(e.at.file, &e.name), cur.l.names.shown(
+        e.at.file,
+        &e.header,
+    ));
+    println(f"{Moved::bare(Class::Added, e.public, name, header)}\nin {at}");
+    Ok(Exit::Done)
+}
+
+// The program at `path`, checked; how many diagnostics one with an error has, or none where it is
+// told why it is not read.
+fn older(path: &[u8]) -> Result<Read, Option<usize>> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let text = match read_text(path) {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln(&unread(path, why));
+            return Err(None)
+        },
+    };
+    let l = match load(path, text, Reads::Program) {
+        Ok(l) => l,
+        Err(why) => {
+            eprintln(&why);
+            return Err(None)
+        },
+    };
+    let es: Buf<Entry> = Buf::new();
+    if l.core.is_some() {
+        es = publish(&mut l, true);
+        with_packages(&mut l);
+        let ms = members(&l);
+        committed(&mut l, &ms, &es)
+    };
+    if refuses(&l.found) { return Err(Some(l.found.len())) };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Err(None)
+    };
+    if is_lacking(&l, &es) { return Err(None) };
+    Ok(Read { l, es })
+}
+
+// `incomplete`, of every entry `weir interface` prints.
+fn is_lacking(l: &Loaded, es: &Buf<Entry>) -> Bool with Alloc, Panic, Stderr {
+    incomplete(&printed(l, es))
+}
+
+// Tells what the entries of `es` that `of` picks lack; whether one does.
+fn incomplete(es: &[&Entry]) -> Bool with Stderr {
+    let any = false;
+    for e in es {
+        if let Some(what) = &e.lacks {
+            eprintln(f"weir: not in this toolchain yet: {what} in `{e.name}`");
+            any = true
+        }
+    };
+    any
+}
+
+// Prints every entry but std's, by the names of the file each is in.
+fn shown(l: &Loaded, es: &Buf<Entry>) -> Exit with Alloc, Panic, Stdout, Stderr {
+    let own = printed(l, es);
+    if incomplete(&own) { return Exit::Refused };
+    let out = String::new();
+    for e in &own, i in 0.. {
+        if i != 0 { out.push('\n') };
+        let text = String::from_fmt(*e);
+        out.push_string(&l.names.shown(e.at.file, text.as_bytes()))
+    };
+    print(&out);
+    Exit::Done
+}
+
+// Compares the `pub` entries with the text at `path`.
+fn checked(path: &[u8], es: &Buf<Entry>) -> Exit with Files, Alloc, Panic, Stdout, Stderr {
+    let text = match read_text(path) {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln(&unread(path, why));
+            return Exit::Refused
+        },
+    };
+    let pubs: Buf<&Entry> = Buf::new();
+    for e in es { if e.public { pubs.push(e) } };
+    pubs.sort_by(|a, b| a.header.as_bytes() < b.header.as_bytes());
+    let d = diff(&text, Holds::All, &pubs);
+    let differing: Buf<&Entry> = Buf::new();
+    for hs in [&d.hunks, &d.narrowable] {
+        for h in hs { if let Some(i) = h.of { differing.push(*&pubs[i]) } }
+    };
+    if incomplete(&differing) { return Exit::Refused };
+    if d.is_empty() {
+        println("ok");
+        narrowable(path, &d.narrowable);
+        return Exit::Done
+    };
+    println(f"the `pub` interface differs from {path}:");
+    for m in &d.malformed { println(f"{path}: {m}") };
+    for h in &d.hunks { println(h) };
+    narrowable(path, &d.narrowable);
+    Exit::Differs
+}
+
+fn narrowable(path: &[u8], hs: &[Hunk]) with Stdout {
+    if hs.is_empty() { return };
+    println(f"narrowable: these bodies need less than {path} declares:");
+    for h in hs { println(h) }
+}
+
+fn blessed(file: &Target, l: &Loaded, ms: &[Member], es: &Buf<Entry>) -> Exit with
+    Files,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    match bless(l, ms, es) {
+        Ok(files) => {
+            if files.is_empty() { println(f"no `.iface` to write for {file.path}") };
+            for f in &files {
+                if f.written { println(f"wrote {f.path}") } else { println(f"{f.path} is current") }
+            };
+            Exit::Done
+        },
+        Err(why) => {
+            for w in &why { eprintln(w) };
+            Exit::Refused
+        },
+    }
+}

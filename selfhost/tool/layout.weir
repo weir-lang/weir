@@ -1,0 +1,149 @@
+// `weir fmt`: prints the canonical layout of a file, or checks or gives each file named, or beneath a
+// directory named, that layout. Every file is laid out whatever an earlier one did.
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{String, eprintln, print, println};
+use diff::{unified};
+use surface::layout::{format};
+use surface::parse::{parse};
+use surface::token::{Syntax};
+use diag::{Diagnostic, Layout};
+use place::{Place, Sources};
+use tool::request::{FmtMode, misuse};
+use tool::exit::{Exit};
+use tool::files::{Entry, Failure, Files, Kind, is_dir, join, read_text};
+use tool::toolchain::{tell};
+
+const WIDTH: u32 = 100;
+
+handler Keep(faults: &mut Buf<(Place, String)>) for Syntax with Alloc {
+    fn error(lo, hi, msg, _) {
+        self.faults.push((Place { file: 0, lo, hi }, String::from_fmt(f"{msg}")))
+    }
+}
+
+pub fn fmt(mode: FmtMode, paths: &[Buf<u8>], layout: Layout) -> Exit with
+    Files,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String> migrates,
+{
+    if mode is FmtMode::Print && (1 < paths.len() || paths.iter().any(|p| is_dir(p))) {
+        misuse("a directory or several paths need `--check` or `--write`")
+    };
+    let worst = Exit::Done;
+    for named in paths {
+        let files: Buf<Buf<u8>> = Buf::new();
+        if is_dir(named) {
+            if !beneath(named, &mut files) { worst = Exit::Refused };
+            files.sort_by(|a, b| before(a, b))
+        } else {
+            files.push(named.clone())
+        };
+        for path in &files {
+            let end = match read_text(path) {
+                Ok(src) => one(path, src, mode, layout),
+                Err(why) => {
+                    eprintln(f"{path}: {why}");
+                    Exit::Refused
+                },
+            };
+            if rank(worst) < rank(end) { worst = end }
+        }
+    };
+    worst
+}
+
+// How a status of one file wins over another's.
+fn rank(e: Exit) -> u32 {
+    match e {
+        Exit::Refused => 3,
+        Exit::Diagnostics => 2,
+        Exit::Differs => 1,
+        _ => 0,
+    }
+}
+
+// Paths in the order of their components, in which `a/b` comes before `a.b`.
+fn before(a: &[u8], b: &[u8]) -> Bool {
+    for (x, y) in a.iter().zip(b.iter()) {
+        if x == y { continue };
+        return *x == b'/' || (*y != b'/' && *x < *y)
+    };
+    a.len() < b.len()
+}
+
+// Appends every `.weir` file beneath `dir`, but in hidden directories and `target`: links are not
+// followed, so nothing outside is reached. `false` where a directory is not listed, which is told.
+fn beneath(dir: &[u8], files: &mut Buf<Buf<u8>>) -> Bool with Files, Alloc, Stderr {
+    let entries: Buf<Entry> = Buf::new();
+    if let Err(e) = list_dir(dir, &mut entries) {
+        eprintln(f"{dir}: {Failure(e)}");
+        return false
+    };
+    let listed = true;
+    for e in &entries {
+        let name = e.name.as_bytes();
+        match e.kind {
+            Kind::Dir => if !name.starts_with(b".") && name != b"target" {
+                listed &= beneath(&join(dir, name), &mut *files)
+            },
+            Kind::File => if name.ends_with(b".weir") { files.push(join(dir, name)) },
+            _ => (),
+        }
+    };
+    listed
+}
+
+// Lays out the file at `path`, of text `src`.
+fn one(path: &[u8], src: Buf<u8>, mode: FmtMode, layout: Layout) -> Exit with
+    Files,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    if !path.ends_with(b".weir") {
+        eprintln(f"weir fmt: {path}: only surface `.weir` files have a formatter (`.w` has none)");
+        return Exit::Refused
+    };
+    let faults: Buf<(Place, String)> = Buf::new();
+    let tree = with Keep(&mut faults) { parse(&src) };
+    if !faults.is_empty() {
+        let (of, ds): (Sources, Buf<Diagnostic>) = (Sources::new(), Buf::new());
+        of.add(String::from_utf8_lossy(path), src, false);
+        for (at, msg) in &faults { ds.push(Diagnostic::error("S-Parse", *at, msg)) };
+        tell(&ds, layout, &of);
+        return Exit::Diagnostics
+    };
+    let laid = format(&tree, &src, WIDTH);
+    match mode {
+        FmtMode::Print => {
+            Stdout.write_bytes(&laid);
+            Exit::Done
+        },
+        _ if laid.as_bytes() == src.as_bytes() => Exit::Done,
+        FmtMode::Check => {
+            let name = String::from_fmt(f"{path} (formatted)");
+            print(&unified(path, name.as_bytes(), &src, &laid));
+            eprintln(f"{path}: not formatted");
+            Exit::Differs
+        },
+        FmtMode::Write => {
+            // Through a link to the file it names, as an editor saves.
+            let to = real_path(path).unwrap_or_else(|_| Buf::from_slice(path));
+            match replace_file(&to, &laid) {
+                Ok(_) => {
+                    println(f"wrote {path}");
+                    Exit::Done
+                },
+                Err(e) => {
+                    eprintln(f"{to}: {Failure(e)}");
+                    Exit::Refused
+                },
+            }
+        },
+    }
+}

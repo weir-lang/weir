@@ -1,0 +1,151 @@
+// How a test ends, read off what its run reports, and what becomes of the ends of them all.
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::test::{assert_eq};
+use tool::exec::{End};
+use tool::exit::{Exit};
+
+pub enum TestEnd: forget copy {
+    // Every run ended in a value.
+    Passed,
+    // A limit ran out first, and no run failed.
+    Inconclusive,
+    // A run ended in a halt or an unwind.
+    Failed,
+    // A monitor fired, or the program was ill-formed.
+    Violated(Exit),
+    // A doc test's program does not check as its block says.
+    Unchecked,
+}
+
+impl Eq for TestEnd = DeriveEq;
+
+impl Debug for TestEnd = DeriveDebug;
+
+// What a runner says of the tests it was handed, in their order.
+pub effect Results {
+    // Test `i` ended so, `report` what its run printed, `paths` how many an exploration ran.
+    fn ended(i: usize, end: TestEnd, report: &[u8], paths: Option<u64>);
+}
+
+impl TestEnd {
+    // Of a run whose status is `exit`, whatever status the program itself asked for.
+    pub fn of_run(report: &[u8], exit: Exit) -> TestEnd {
+        match exit {
+            Exit::Violation | Exit::IllFormed => TestEnd::Violated(exit),
+            Exit::Inconclusive => TestEnd::Inconclusive,
+            _ => if (outcome(report) ?? b"").starts_with(b"value ") {
+                TestEnd::Passed
+            } else {
+                TestEnd::Failed
+            },
+        }
+    }
+
+    // Of an exploration: one that met an outcome other than a value failed.
+    pub fn of_paths(report: &[u8], exit: Exit) -> TestEnd {
+        if exit is Exit::Violation | Exit::IllFormed { return TestEnd::Violated(exit) };
+        // Each outcome is a line further in than those around them.
+        for line in report.lines() {
+            let what = line.strip_prefix(b"  ") ?? continue;
+            if !what.starts_with(b"value ") { return TestEnd::Failed }
+        };
+        if exit is Exit::Done { TestEnd::Passed } else { TestEnd::Inconclusive }
+    }
+
+    // How many paths an exploration that reported so ran.
+    pub fn paths(report: &[u8]) -> Option<u64> {
+        let (n, _) = report.strip_prefix(b"paths: ")?.split_once(b' ')?;
+        n.parse_u64().ok()
+    }
+
+    // Of a program run with `--report`: one that did not end as its outcome line says failed.
+    pub fn of_program(report: &[u8], end: End) -> TestEnd {
+        if !accounted(report, end) { return TestEnd::Failed };
+        let what = outcome(report) ?? b"";
+        if what.starts_with(b"value ") {
+            TestEnd::Passed
+        } else if what.starts_with(b"inconclusive ") {
+            TestEnd::Inconclusive
+        } else {
+            TestEnd::Failed
+        }
+    }
+
+    // The status of a command whose worst test ended so.
+    pub fn exit(self) -> Exit {
+        match self {
+            TestEnd::Passed => Exit::Done,
+            TestEnd::Inconclusive => Exit::Inconclusive,
+            TestEnd::Failed => Exit::Failed,
+            TestEnd::Violated(e) => e,
+            TestEnd::Unchecked => Exit::Diagnostics,
+        }
+    }
+
+    pub fn worst(self, other: TestEnd) -> TestEnd {
+        if self.rank() < other.rank() { other } else { self }
+    }
+
+    fn rank(self) -> u32 {
+        match self {
+            TestEnd::Passed => 0,
+            TestEnd::Inconclusive => 1,
+            TestEnd::Failed => 2,
+            TestEnd::Violated(Exit::Violation) => 3,
+            TestEnd::Violated(_) => 4,
+            TestEnd::Unchecked => 5,
+        }
+    }
+}
+
+// What follows `outcome: ` in a report.
+fn outcome(report: &[u8]) -> Option<&[u8]> {
+    for line in report.lines() {
+        if let Some(what) = line.strip_prefix(b"outcome: ") { return Some(what) }
+    };
+    None
+}
+
+// Whether a program that reported so ended with the status its outcome has.
+pub fn accounted(report: &[u8], end: End) -> Bool {
+    let what = outcome(report) ?? return false;
+    let (head, rest) = what.split_once(b' ') ?? (what, b"");
+    let status = match head {
+        b"value" => Some(0),
+        b"inconclusive" => Some(4),
+        b"exit" => rest.parse_u8().ok(),
+        _ => Some(9),
+    };
+    match (status, end) {
+        (Some(n), End::Exit(m)) => n == m,
+        _ => false,
+    }
+}
+
+#[test]
+fn an_exploration_fails_by_one_path() with Panic, Free {
+    let flips = b"paths: 2 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  value (): 1 paths\n  halt \"heads\": 1 paths\n";
+    assert_eq(TestEnd::of_paths(flips, Exit::Done), TestEnd::Failed);
+    assert_eq(
+        TestEnd::of_paths(b"paths: 1 (all), inconclusive: 0\n  value (): 1 paths\n", Exit::Done),
+        TestEnd::Passed,
+    )
+}
+
+#[test]
+fn a_program_that_ends_otherwise_than_it_says_failed() with Panic, Free {
+    let passed = b"outcome: value ()\ntrace: \n";
+    assert_eq(TestEnd::of_program(passed, End::Exit(0)), TestEnd::Passed);
+    assert_eq(
+        TestEnd::of_program(passed, End::Signal { number: 11, dumped: false }),
+        TestEnd::Failed,
+    );
+    assert_eq(TestEnd::of_program(b"outcome: exit 3\n", End::Exit(3)), TestEnd::Failed);
+    assert_eq(accounted(b"outcome: exit 3\n", End::Exit(3)), true);
+    assert_eq(
+        TestEnd::of_program(b"outcome: inconclusive (deadlock)\n", End::Exit(4)),
+        TestEnd::Inconclusive,
+    );
+    assert_eq(TestEnd::Failed.worst(TestEnd::Inconclusive), TestEnd::Failed)
+}

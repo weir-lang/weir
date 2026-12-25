@@ -1,0 +1,164 @@
+// What `main` reaches of a program, for `weir elaborate --reached`: the least set of its items that
+// holds `main` and, of each item in it, every item whose name its text writes, an enum by a variant's
+// too; an `impl` once its trait and its type are in it, and a foreign effect's handlers once the
+// effect is. A word counts wherever it stands, so the set may hold an item no run enters and lacks
+// none that one does.
+//
+// It is read off the program as printed, whose items a blank line parts.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::map::{HashMap};
+use std::test::{assert_eq};
+use word::{is_word, word_end};
+
+struct Item {
+    text: &[u8],
+    // What its text is known by: its name, and an enum's variants.
+    names: Buf<&[u8]>,
+    // Of an `impl` its trait and its type, of a foreign effect's handler the effect: what brings it
+    // unnamed. Empty for another item.
+    after: Buf<&[u8]>,
+}
+
+// `printed` with only what `main` reaches; `None` where there is no `main`.
+pub fn reached(printed: &[u8]) -> Option<Buf<u8>> with Alloc, Panic {
+    let items: Buf<Item> = Buf::new();
+    for text in printed.split_str(b"\n\n") {
+        if !text.trim().is_empty() { items.push(item(text)) }
+    };
+    let named: HashMap<&[u8], Buf<usize>> = HashMap::new();
+    for it in &items, i in 0.. {
+        for &n in &it.names { named.get_or_insert_with(n, || Buf::new()).push(i) }
+    };
+    let kept: Buf<Bool> = Buf::new();
+    kept.resize(items.len(), false);
+    let work: Buf<usize> = Buf::new();
+    let main: &[u8] = b"main";
+    for &i in named.get(&main)? { work.push(i) };
+    while !work.is_empty() {
+        while let Some(i) = work.pop() {
+            if kept[i] { continue };
+            kept[i] = true;
+            for w in Words(items[i].text) {
+                if let Some(at) = named.get(&w) { for &k in at { if !kept[k] { work.push(k) } } }
+            }
+        };
+        for it in &items, i in 0.. {
+            if kept[i] || it.after.is_empty() { continue };
+            let held = true;
+            for n in &it.after {
+                // A name no item has is a built-in's or the prelude's.
+                if let Some(at) = named.get(n) { held &= at.iter().any(|k| kept[*k]) }
+            };
+            if held { work.push(i) }
+        }
+    };
+    let out: Buf<u8> = Buf::new();
+    for it in &items, i in 0.. {
+        if !kept[i] { continue };
+        if !out.is_empty() { out.push(b'\n') };
+        out.extend_from_slice(it.text.trim_end());
+        out.push(b'\n')
+    };
+    Some(out)
+}
+
+// The runs of letters, digits and `_` of a text.
+pub struct Words(pub &[u8]);
+
+impl Iterator for Words {
+    type Item = &[u8];
+
+    fn next(&mut self) -> Option<&[u8]> {
+        let text = self.0;
+        let from = text.iter().position(|c| is_word(*c))?;
+        let end = word_end(text, from);
+        if !(from <= end && end <= text.len()) { return None };
+        self.0 = &text[end..];
+        Some(&text[from..end])
+    }
+}
+
+fn item(text: &[u8]) -> Item with Alloc, Panic {
+    let (names, after): (Buf<&[u8]>, Buf<&[u8]>) = (Buf::new(), Buf::new());
+    // Its attributes are lines of their own.
+    let head = text;
+    while head.starts_with(b"#") {
+        let (_, rest) = head.split_once(b'\n') ?? break;
+        head = rest
+    };
+    let words = Words(head);
+    let kind = words.next() ?? b"";
+    while kind is b"pub" | b"extern" | b"export" | b"C" | b"unwind" | b"unsafe"
+        || (kind == b"const" && next_is_fn(&words))
+    {
+        kind = words.next() ?? b""
+    };
+    if kind == b"canon" {
+        // `canon<…> Trait<Type, …> = …`: neither its parameters nor its handler brings it.
+        let rest = past_params(&head[b"canon".len()..]);
+        let w = Words(rest);
+        if let Some(t) = w.next() { after.push(t) };
+        let (_, args) = rest.split_once(b'<') ?? (b"", b"");
+        let w = Words(args);
+        if let Some(t) = w.next() { after.push(t) }
+    } else {
+        let name = words.next() ?? b"";
+        // `static thread N`.
+        if kind == b"static" && name == b"thread" && !words.0.trim_start().starts_with(b":") {
+            name = words.next() ?? b""
+        };
+        if name == b"r" { name = words.next() ?? b"" };
+        names.push(name);
+        if kind == b"enum" { variants(text, &mut names) };
+        if kind == b"handler" { if let Some(e) = foreign(head) { after.push(e) } }
+    };
+    Item { text, names, after }
+}
+
+fn next_is_fn(words: &Words) -> Bool {
+    Words(words.0).next() is Some(b"fn" | b"unsafe")
+}
+
+// `text` after a `<…>` it starts with.
+fn past_params(text: &[u8]) -> &[u8] with Panic {
+    if !text.starts_with(b"<") { return text };
+    let depth = 0usize;
+    for c in text, i in 0.. {
+        // `->` closes nothing.
+        if *c == b'<' { depth += 1 };
+        if *c == b'>' && text[i.saturating_sub(1)] != b'-' {
+            depth -= 1;
+            if depth == 0 { return &text[i + 1..] }
+        }
+    };
+    b""
+}
+
+// Adds the name of each variant, which starts a line of its own at the first indent.
+fn variants(text: &[u8], names: &mut Buf<&[u8]>) with Alloc {
+    for line in text.lines() {
+        let rest = line.strip_prefix(b"    ") ?? continue;
+        if rest.starts_with(b" ") { continue };
+        if let Some(n) = Words(rest).next() { names.push(n) }
+    }
+}
+
+// The effect of a handler declared `link` or `model`: `handler H: link for E …`.
+fn foreign(head: &[u8]) -> Option<&[u8]> {
+    let (first, _) = head.split_once(b'{') ?? (head, b"");
+    if !(first.find(b" link ") is Some(_) || first.find(b" model ") is Some(_)) { return None };
+    let (_, rest) = first.split_once_str(b" for ")?;
+    Words(rest).next()
+}
+
+#[test]
+fn an_impl_comes_with_its_trait_and_its_type() with Alloc, Panic {
+    let text = b"effect E<S> {\n    op x() -> Unit;\n}\n\nstruct A {}\n\nstruct B {}\n\ncanon E<A> = H;\n\ncanon E<B> = H;\n\nhandler H for E<A> {}\n\nfn f() -> Unit { () }\n\nfn main[E: E<A>]() -> Unit { E.x() }\n";
+    let kept = reached(text).expect("a main");
+    assert_eq(
+        kept.as_bytes(),
+        b"effect E<S> {\n    op x() -> Unit;\n}\n\nstruct A {}\n\ncanon E<A> = H;\n\nhandler H for E<A> {}\n\nfn main[E: E<A>]() -> Unit { E.x() }\n",
+    );
+    assert_eq(reached(b"fn f() -> Unit { () }\n") is None, true)
+}

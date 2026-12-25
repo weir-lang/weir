@@ -1,0 +1,38 @@
+// The files the toolchain is made of beside its program: std, the runtime's C and the documents
+// `weir explain` and `weir doc` read. They are read from a tree laid out as the repository is, which
+// a `weir` of one file carries.
+use std::buf::{Buf};
+use std::env::{var};
+use std::string::{String};
+use tool::carried::{unpacked};
+use tool::files::{Files, Unread, is_file, join, parent, read_text};
+
+// As `weir --version` prints it.
+pub const VERSION: Str = "weir 0.1.0";
+
+// The root of that tree: `$WEIR_ROOT`, else the one this program carries, else the first directory at
+// or above its own that has one, else the working directory.
+pub fn root() -> Buf<u8> with Files, Env, Alloc {
+    if let Some(d) = var(b"WEIR_ROOT") { if !d.is_empty() { return d } };
+    let Ok(exe) = real_path(b"/proc/self/exe") else { return Buf::new() };
+    if let Some(d) = unpacked(&exe) { return d };
+    let dir: Buf<u8> = Buf::from_slice(parent(&exe));
+    loop {
+        if is_file(&join(&dir, b"std/weir.pkg")) { return dir };
+        if dir.len() <= 1 { return Buf::new() };
+        dir = Buf::from_slice(parent(&dir))
+    }
+}
+
+// The text of the toolchain's file `path`, or why it is not there.
+pub fn own_text(path: Str) -> Result<Buf<u8>, String> with Files, Env, Alloc {
+    let at = join(&root(), path.as_bytes());
+    match read_text(&at) {
+        Ok(t) => Ok(t),
+        Err(why) => Err(missing(&at, why)),
+    }
+}
+
+fn missing(at: &[u8], why: Unread) -> String with Alloc {
+    String::from_fmt(f"{at}: {why}: set WEIR_ROOT to a tree that holds weir's own files")
+}

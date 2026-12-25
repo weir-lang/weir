@@ -1,0 +1,202 @@
+// Types as the model's `KW.Ty`; one outside the fragment is told where it is written.
+use std::buf::{Buf};
+use std::string::{Display, String};
+use ast::{Count, Kind, Mutability, RegionClass, Ty, TypeParam};
+use print_ty::{In, destr_name, kind_name};
+use tool::kernel_names::{Names};
+use tool::kernel_shape::{inner, names_storage};
+use tool::kernel_write::{Fragment, Writer, reject};
+
+// `t`, written at place `at`.
+pub fn ty(ix: &Names, w: &mut Writer, t: &Ty, at: u32) with Fragment, Alloc, Panic {
+    match t {
+        Ty::Boxed(r, _) | Ty::RRef(r, _) | Ty::Named(_, Some(r), _) => w.regions.push(r.clone()),
+        _ => (),
+    };
+    match t {
+        Ty::Unit => w.out.word("unit"),
+        Ty::Int => w.out.word("int"),
+        Ty::Bool => w.out.word("bool"),
+        Ty::Str => w.out.word("str"),
+        Ty::Never => w.out.word("never"),
+        Ty::Param(n) if w.tparam(n).is_some() => {
+            w.out.ctor("param");
+            w.out.key("tp");
+            let p = w.tparam(n).cloned();
+            if let Some(p) = p { tparam(ix, w, &p) };
+            w.out.end()
+        },
+        Ty::Named(n, home, us) => {
+            names(n);
+            if !us.is_empty() {
+                let what = if home.is_none() {
+                    "type parameter or generic type"
+                } else {
+                    "type argument"
+                };
+                return skipped(ix, w, what, t, at)
+            };
+            named(ix, w, n, home, at)
+        },
+        Ty::Param(_) => reject("type parameter or generic type", at),
+        // `resize`'s `&mut Mem[_]` is the one borrow of a block or a request.
+        Ty::Borrow(m, u, None) if names_storage(u)
+            && !(m is Mutability::Mut && w.resizing && **u is Ty::Mem(_)) => {
+            reject("borrow of `Mem` or `Layout` outside `resize`", at)
+        },
+        Ty::Borrow(m, u, None) => {
+            of(ix, w, if m is Mutability::Mut { "refMut" } else { "ref" }, None, u, at)
+        },
+        Ty::Borrow(_, _, Some(_)) => skipped(ix, w, "declared origin `&{…}`", t, at),
+        Ty::Cont(u, k) => cont(ix, w, "cont", u, *k, at),
+        Ty::Queue(u, k) => cont(ix, w, "queue", u, *k, at),
+        // The heap's: of the ambient region, and of `heap` itself in `main`, where the ambient region
+        // is the heap. Any other the model resolves where the type is written.
+        Ty::Boxed(r, u) if r.eq_str("_") || r.eq_str("heap") && w.in_main => {
+            of(ix, w, "box", None, u, at)
+        },
+        Ty::Boxed(r, _) | Ty::RRef(r, _) | Ty::Gen(r, _) if w.owner_params.contains(r) => {
+            skipped(ix, w, "region named by a parameter borrowing a tracked or pool owner", t, at)
+        },
+        Ty::Boxed(r, u) => of(ix, w, "rbox", Some(r), u, at),
+        Ty::RRef(r, u) => of(ix, w, "rref", Some(r), u, at),
+        Ty::Gen(r, _) if r.eq_str("home") || r.eq_str("heap") => {
+            skipped(ix, w, f"`Gen[{r}]`", t, at)
+        },
+        Ty::Gen(r, u) => of(ix, w, "gen", Some(r), u, at),
+        Ty::Owner(RegionClass::Arena, brand, _) => {
+            w.out.ctor("owner");
+            w.out.key("brand");
+            w.out.maybe(brand);
+            w.out.end()
+        },
+        Ty::Owner(class, brand, us) => {
+            w.out.ctor(if class is RegionClass::Tracked { "tracked" } else { "pool" });
+            w.out.key("brand");
+            w.out.maybe(brand);
+            w.out.key("stores");
+            for u in us {
+                w.out.ctor("cons");
+                w.out.key("hd");
+                ty(ix, w, u, at);
+                w.out.key("tl")
+            };
+            w.out.word("nil");
+            for _ in us { w.out.end() };
+            w.out.end()
+        },
+        // A block of the ambient region; any other is an owner's or a region parameter's.
+        Ty::Mem(r) if r.eq_str("_") && w.allocates => {
+            w.out.ctor("mem");
+            w.out.field("r", r);
+            w.out.end()
+        },
+        Ty::Mem(_) => reject("`Mem` type", at),
+        Ty::Ptr(_, _) => skipped(ix, w, "`Ptr` type", t, at),
+        Ty::Slice(_) => skipped(ix, w, "`Slice` type", t, at),
+        Ty::Rc(Count::Plain, _, _) => skipped(ix, w, "`Rc` type", t, at),
+        Ty::Rc(Count::Atomic, _, _) => skipped(ix, w, "`Arc` type", t, at),
+        Ty::Fn(_) => skipped(ix, w, "`fn` type", t, at),
+        Ty::Dyn(_, _, _, _) => skipped(ix, w, "`dyn` type", t, at),
+        Ty::Waker => reject("`Waker` type", at),
+        Ty::Fd => reject("`Fd` type", at),
+        Ty::Group => reject("`Group` type", at),
+        Ty::Atomic(_) => skipped(ix, w, "`Atomic` type", t, at),
+        Ty::Mutex(_) => skipped(ix, w, "`Mutex` type", t, at),
+        Ty::Slots(_, _) => skipped(ix, w, "`Slots` type", t, at),
+        Ty::Fixed(_) | Ty::Float(_) => reject(f"`{In(t)}` type", at),
+        Ty::Char => reject("`char` type", at),
+        Ty::Simd(_, _) => reject("`Simd` type", at),
+        Ty::Mask(_, _) => reject("`Mask` type", at),
+        Ty::Array(_, _) => skipped(ix, w, "inline array type", t, at),
+        Ty::NewQueue | Ty::NewSlots => reject("checker-internal type", at),
+    }
+}
+
+// Tells `what`, then goes on into the types inside `t`.
+fn skipped<T: Display>(ix: &Names, w: &mut Writer, what: &T, t: &Ty, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    reject(what, at);
+    inner(t, |u| ty(ix, w, u, at))
+}
+
+// The struct or enum `n`, homed at `home`.
+fn named(ix: &Names, w: &mut Writer, n: &String, home: &Option<String>, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    let is_enum = ix.enum_named(n).is_some();
+    if is_enum {
+        if ix.left_out(n, Sort::Enum) { return reject(f"prelude enum `{n}`", at) }
+    } else if home.is_none() && n.eq_str("Layout") && w.allocates {
+        // The prelude's: a request, which is only itself.
+        return w.out.word("layout")
+    } else if ix.left_out(n, Sort::Struct) {
+        return reject(f"prelude struct `{n}`", at)
+    };
+    w.out.ctor(match (is_enum, home) {
+        (true, None) => "enum",
+        (false, None) => "struct",
+        (true, Some(_)) => "henum",
+        (false, Some(_)) => "hstruct",
+    });
+    w.out.field("name", n);
+    if let Some(r) = home { w.out.field("r", r) };
+    w.out.end()
+}
+
+// A constructor of one type, in the region `r` where it has one.
+fn of(ix: &Names, w: &mut Writer, ctor: Str, r: Option<&String>, t: &Ty, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    w.out.ctor(ctor);
+    if let Some(r) = r { w.out.field("r", r) };
+    w.out.key("t");
+    ty(ix, w, t, at);
+    w.out.end()
+}
+
+fn cont(ix: &Names, w: &mut Writer, ctor: Str, t: &Ty, k: Kind, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    w.out.ctor(ctor);
+    w.out.key("t");
+    ty(ix, w, t, at);
+    w.out.key("k");
+    w.out.word(kind_name(k));
+    w.out.end()
+}
+
+// One `KW.TParam`, written again at each use of it.
+pub fn tparam(ix: &Names, w: &mut Writer, p: &TypeParam) with Alloc, Panic {
+    w.out.open(b'{');
+    w.out.field("name", &p.name);
+    w.out.key("destr");
+    match p.bound.destr {
+        Some(d) => w.out.word(destr_name(d)),
+        None => w.out.null(),
+    };
+    w.out.key("copy");
+    w.out.bool(p.bound.copy);
+    w.out.key("portable");
+    w.out.bool(p.bound.portable);
+    w.out.key("drops");
+    match &p.bound.drops {
+        Some(cs) => {
+            w.out.open(b'[');
+            for c in cs { w.out.str(c.as_bytes()) };
+            w.out.close(b']')
+        },
+        None => w.out.null(),
+    };
+    w.line(ix, "line", p.line);
+    w.out.close(b'}')
+}

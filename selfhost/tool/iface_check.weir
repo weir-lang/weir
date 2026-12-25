@@ -1,0 +1,411 @@
+// The committed interfaces of a program's packages (docs/core.md R-Interface): each module's file
+// against what its `pub` items' entries are, and the files written anew.
+//
+// An entry the checker did not find whole is held to nothing it does not say: where it is not the
+// committed one, that is told as what this toolchain lacks.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use diag::{Diagnostic, Edit, Fix, FixClass, refuses};
+use elab::alone::{loaded_at, users};
+use elab::heads::{Stands};
+use elab::hir::{FileId};
+use place::{Place};
+use tool::files::{Failure, Files, exists, is_file, parent, read_text};
+use tool::iface_order::{Order};
+use tool::iface_text::{Change, Entry, Sort, Holds, Hunk, diff, file_text, with_entry};
+use tool::names::{Names};
+use tool::package::{site};
+use tool::toolchain::{Loaded};
+
+// A file of the program in a package.
+pub struct Member {
+    // Its number among the program's texts, its path as the user would write it, and its package in
+    // the graph.
+    pub file: u32,
+    pub path: Buf<u8>,
+    pub node: usize,
+}
+
+const RULE: Str = "R-Interface";
+
+// The files whose code was read that are in a package, std's own aside unless the program is of std.
+pub fn members(l: &Loaded) -> Buf<Member> with Files, Alloc, Panic {
+    let out: Buf<Member> = Buf::new();
+    let known: Buf<(Buf<u8>, Option<usize>)> = Buf::new();
+    let count = if l.imports.is_some() { 1 } else { l.sources.count() };
+    for file in 0..count.wrap::<u32>() {
+        let path = l.sources.at(file).name.as_bytes();
+        if path.starts_with(b"<std>") { continue };
+        let dir = parent(path);
+        let met = known.iter().position(|k| k.0.as_bytes() == dir);
+        let node = match met {
+            Some(i) => known[i].1,
+            None => {
+                // A manifest that is not read ended the load.
+                let node = match site(dir) {
+                    Ok(Some(at)) => l.graph.node(&at.canon),
+                    Ok(None) | Err(_) => None,
+                };
+                known.push((Buf::from_slice(dir), node));
+                node
+            },
+        };
+        if let Some(node) = node { out.push(Member { file, path: Buf::from_slice(path), node }) }
+    };
+    out
+}
+
+// The file that commits the interface of the module at `path`.
+pub fn iface_of(path: &[u8]) -> Buf<u8> with Alloc {
+    let stem = path.strip_suffix(b".weir").or(path.strip_suffix(b".w")) ?? path;
+    let out: Buf<u8> = Buf::from_slice(stem);
+    out.extend_from_str(".iface");
+    out
+}
+
+// The `pub` entries of `es` that file `file` declares.
+fn of_file(es: &Buf<Entry>, file: u32) -> Buf<&Entry> with Alloc {
+    let out: Buf<&Entry> = Buf::new();
+    for e in es { if e.public && e.at.file == file { out.push(e) } };
+    out.sort_by(|a, b| a.header.as_bytes() < b.header.as_bytes());
+    out
+}
+
+// The entries that `weir interface` prints, by their headers: none of std's, unless the program is
+// of std, and none of a `const` the elaborator made of an expression.
+pub fn printed(l: &Loaded, es: &Buf<Entry>) -> Buf<&{es} Entry> with Alloc, Panic {
+    let out: Buf<&Entry> = Buf::new();
+    for e in es {
+        let lifted = e.sort is Sort::Const && !e.public && is_lifted(&e.name);
+        if !l.sources.at(e.at.file).library && !lifted { out.push(e) }
+    };
+    out.sort_by(|a, b| a.header.as_bytes() < b.header.as_bytes());
+    out
+}
+
+// Whether the elaborator named the `const` `n`: one lifted out of an expression.
+fn is_lifted(n: &[u8]) -> Bool {
+    n.split_str(b"__").any(|p| p.starts_with(b"0") || p.starts_with(b"1"))
+}
+
+// How the file of `m` is written anew: a command on the program's entry blesses its package alone.
+fn blessing(l: &Loaded, ms: &[Member], m: &Member) -> String with Files, Alloc, Panic {
+    let entry = l.sources.at(0).name.as_bytes();
+    let of = ms.iter().find(|x| x.file == 0).map(|x| x.node);
+    if of == Some(m.node) {
+        let shown = if is_file(entry) { entry } else { m.path.as_bytes() };
+        // A module that has others to be judged against is blessed by itself.
+        let others = false;
+        for i in 1..l.sources.count().wrap::<u32>() { others |= !l.sources.at(i).library };
+        if others && l.imports.is_some() {
+            return String::from_fmt(f"`weir interface --bless --lib {shown}` rewrites it")
+        };
+        return String::from_fmt(f"`weir interface --bless {shown}` rewrites it")
+    };
+    let name = &l.graph.nodes[m.node].package.name;
+    String::from_fmt(f"package `{name}` rewrites it: `weir interface --bless {m.path}`")
+}
+
+// What the `.iface` of a module does not say of those of its functions that a module read by itself
+// calls: those it has no entry of, and those it has another signature of.
+struct Lacks {
+    file: u32,
+    missing: Buf<Buf<u8>>,
+    stale: Buf<Buf<u8>>,
+}
+
+// Those of the modules `l` reaches, by the numbers of their files.
+fn lacking_of(l: &Loaded) -> Buf<Lacks> with Alloc, Panic {
+    let out: Buf<Lacks> = Buf::new();
+    let (Some(h), Some(prog)) = (&l.imports, &l.core) else { return out };
+    for e in &h.entries {
+        if e.stands is Stands::Published { continue };
+        let line = h.prog.items.iter().find_map(
+            |i| match i {
+                ast::Item::Fn(d) if d.name.as_bytes() == e.name.as_bytes() => Some(d.line),
+                _ => None,
+            },
+        ) ?? continue;
+        let file = prog.places.get(line).map(|p| p.file) ?? continue;
+        let k = out.iter().position(|x| x.file == file) ?? {
+            out.push(Lacks { file, missing: Buf::new(), stale: Buf::new() });
+            out.len() - 1
+        };
+        let to = if e.stands is Stands::Stale { &mut out[k].stale } else { &mut out[k].missing };
+        to.push(e.name.clone())
+    };
+    out.sort_by_key(|x| x.file);
+    out
+}
+
+// Adds of each module that `l`, read by itself, is judged against what its `.iface` lacks: one report,
+// at the line that loads it. What it calls there is judged by its signature meanwhile.
+pub fn imports(l: &mut Loaded) with Files, Alloc, Panic {
+    let named = |fs: &Buf<Buf<u8>>| {
+        let out = String::new();
+        for f in fs, i in 0.. { out.push_fmt(f"{if i == 0 { "" } else { ", " }}`{f}`") };
+        out
+    };
+    for x in &lacking_of(l) {
+        let path: Buf<u8> = Buf::from_slice(l.sources.at(x.file).name.as_bytes());
+        let iface = iface_of(&path);
+        let why = if !is_file(&iface) {
+            String::from_str("is missing")
+        } else if x.stale.is_empty() {
+            String::from_fmt(f"has no entry for {named(&x.missing)}")
+        } else if x.missing.is_empty() {
+            String::from_fmt(f"has another signature of {named(&x.stale)}")
+        } else {
+            String::from_fmt(
+                f"has no entry for {named(&x.missing)}, and another signature of {named(&x.stale)}",
+            )
+        };
+        let at = match &mut l.elaborated {
+            Some(cx) => loaded_at(cx, FileId(x.file)),
+            None => Place { file: 0, lo: 0, hi: 0 },
+        };
+        let m = String::from_fmt(
+            f"`{iface}`, which this check reads the module by, {why}; `weir interface --bless --lib {path}` rewrites it",
+        );
+        l.found.push(Diagnostic::error(RULE, at, &l.names.shown(at.file, m.as_bytes())))
+    }
+}
+
+// The modules that `l`, read by itself, is judged against and that use it, themselves or through
+// others, whose `.iface` lacks something: neither side of such a circle can be blessed first. They are
+// not `imports`' to tell of after.
+pub fn circle(l: &mut Loaded) -> Buf<Buf<u8>> with Alloc, Panic {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let lacks = lacking_of(l);
+    if lacks.is_empty() { return out };
+    let Some(cx) = &mut l.elaborated else { return out };
+    let users = users(cx, FileId(0));
+    for x in &lacks {
+        if !users.contains(x.file) { continue };
+        out.push(Buf::from_slice(l.sources.at(x.file).name.as_bytes()));
+        let Some(h) = &mut l.imports else { continue };
+        for names in [&x.missing, &x.stale] {
+            for n in names {
+                for e in &mut h.entries { if e.name == *n { e.stands = Stands::Published } }
+            }
+        }
+    };
+    out
+}
+
+// Adds to what is found of `l`, whose entries are `es`, how each committed interface differs from its
+// module's.
+pub fn interfaces(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) with Files, Alloc, Panic {
+    let found: Buf<Diagnostic> = Buf::new();
+    for m in ms {
+        let bless = blessing(l, ms, m);
+        judged(l, m, &of_file(es, m.file), &bless, &mut found)
+    };
+    // Beside another error the program is being edited, and is blessed again after.
+    if 1 < found.len() && refuses(&l.found) {
+        let files: Buf<u32> = Buf::new();
+        for d in &found { if !files.contains(&d.at.file) { files.push(d.at.file) } };
+        let of = String::new();
+        if files.len() != 1 { of.push_fmt(f" in {files.len()} modules") };
+        let m = String::from_fmt(
+            f"{found.len()} differences from committed `.iface` files{of}, the first here: each is reported once no other error is",
+        );
+        l.found.push(Diagnostic::error(RULE, found[0].at, &m));
+        return
+    };
+    l.found.append(&mut found)
+}
+
+fn judged(
+    l: &mut Loaded,
+    m: &Member,
+    pubs: &[&Entry],
+    bless: &String,
+    to: &mut Buf<Diagnostic>,
+) with Files, Alloc, Panic {
+    let iface = iface_of(&m.path);
+    let hi = if l.sources.at(m.file).text.is_empty() { 0 } else { 1 };
+    let top = Place { file: m.file, lo: 0, hi };
+    if !exists(&iface) {
+        if pubs.is_empty() { return };
+        let items = if pubs.len() == 1 {
+            String::from_str("the file's `pub` item")
+        } else {
+            String::from_fmt(f"the file's {pubs.len()} `pub` items")
+        };
+        let m = String::from_fmt(
+            f"`{iface}` is missing: it commits the interfaces of {items}; {bless}",
+        );
+        let d = Diagnostic::error(RULE, top, &m);
+        if lacking(&mut l.outside, pubs) {
+            d.fixes.push(
+                whole_file(
+                    l,
+                    &iface,
+                    b"",
+                    String::from_fmt(f"write `{iface}`"),
+                    Applicable,
+                    file_text(pubs),
+                ),
+            )
+        };
+        return to.push(d)
+    };
+    let text = match read_text(&iface) {
+        Ok(t) => t,
+        Err(why) => {
+            return to.push(Diagnostic::error(RULE, top, f"`{iface}` cannot be read: {why}"))
+        },
+    };
+    let d = diff(&text, Holds::Pub, pubs);
+    for b in &d.malformed {
+        let m = String::from_fmt(f"`{iface}` {b}; {bless}");
+        to.push(Diagnostic::error(RULE, top, &l.names.shown(top.file, m.as_bytes())))
+    };
+    for h in &d.hunks {
+        let e: Option<&Entry> = match h.of {
+            Some(i) => Some(*&pubs[i]),
+            None => None,
+        };
+        if let Some(e) = e {
+            // A `const` without its value has no whole signature to compare.
+            let told = match h.change {
+                Change::Added => true,
+                Change::Signature(_) => !e.header.as_bytes().ends_with(b"= "),
+                _ => false,
+            };
+            if let Some(what) = &e.lacks {
+                if !told {
+                    let o = String::from_fmt(f"{what} in `{e.name}`");
+                    l.outside.push(Buf::from_slice(o.as_bytes()));
+                    continue
+                }
+            }
+        };
+        let at = if let Some(e) = e { e.at } else { top };
+        let m = String::from_fmt(f"{h.told(&iface, &m.path)}; {bless}");
+        let out = Diagnostic::error(RULE, at, &l.names.shown(at.file, m.as_bytes()));
+        if let (Some(e), Some((title, class))) = (e, fixed(h, &iface)) {
+            let title = l.names.shown(at.file, title.as_bytes());
+            out.fixes.push(whole_file(l, &iface, &text, title, class, with_entry(&text, e)))
+        };
+        to.push(out)
+    }
+}
+
+// Whether every entry of `pubs` is whole; what one lacks goes to `outside`.
+fn lacking(outside: &mut Buf<Buf<u8>>, pubs: &[&Entry]) -> Bool with Alloc {
+    let whole = true;
+    for e in pubs {
+        let Some(what) = &e.lacks else { continue };
+        let o = String::from_fmt(f"{what} in `{e.name}`");
+        outside.push(Buf::from_slice(o.as_bytes()));
+        whole = false
+    };
+    whole
+}
+
+// A fix that writes `next` for the `text` of the file at `path`.
+fn whole_file(
+    l: &mut Loaded,
+    path: &[u8],
+    text: &[u8],
+    title: String,
+    class: FixClass,
+    next: Buf<u8>,
+) -> Fix with Alloc, Panic {
+    let file = l.sources.named(String::from_utf8_lossy(path), Buf::from_slice(text));
+    let at = Place { file, lo: 0, hi: u32::try_from(text.len()).expect("a file under 4 GiB") };
+    let edits: Buf<Edit> = Buf::new();
+    edits.push(Edit { at, text: String::from_utf8_lossy(&next) });
+    Fix { class, title, edits }
+}
+
+// The title of the fix for `h`, and whether it keeps what callers read.
+fn fixed(h: &Hunk, iface: &[u8]) -> Option<(String, FixClass)> with Alloc {
+    match &h.change {
+        Change::Added => {
+            Some((String::from_fmt(f"publish `{h.name}`'s interface in `{iface}`"), Applicable))
+        },
+        Change::Changed(Some(Order::Wider)) => {
+            Some((String::from_fmt(f"widen `{h.name}`'s declaration in `{iface}`"), Suggestion))
+        },
+        _ => None,
+    }
+}
+
+// What a blessing did to a file.
+pub struct Blessed {
+    pub path: Buf<u8>,
+    pub written: Bool,
+}
+
+// Writes the `.iface` of each file of the entry's package that is not what the entries `es` say; a
+// module with no `pub` item gets none unless it has one. An `Err` says why nothing is written: a file
+// of another package is not current, or what an entry lacks is not known.
+pub fn bless(l: &Loaded, ms: &[Member], es: &Buf<Entry>) -> Result<Buf<Blessed>, Buf<String>> with
+    Files,
+    Alloc,
+    Panic,
+{
+    let entry = l.sources.at(0).name.as_bytes();
+    let own = ms.iter().find(|m| m.file == 0).map(|m| m.node);
+    let refused: Buf<String> = Buf::new();
+    if let Some(n) = own {
+        if l.graph.nodes[n].git {
+            refused.push(
+                String::from_fmt(
+                    f"weir: {entry} is in a fetched git package, whose interfaces are its publisher's",
+                ),
+            );
+            return Err(refused)
+        }
+    };
+    let (files, texts): (Buf<Blessed>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    let lacks: Buf<String> = Buf::new();
+    for m in ms {
+        let path = iface_of(&m.path);
+        let pubs = of_file(es, m.file);
+        let there = exists(&path);
+        if pubs.is_empty() && !there { continue };
+        let text = file_text(&pubs);
+        let was: Buf<u8> = Buf::new();
+        let stale = !there || read_file(&path, &mut was).is_err() || was != text;
+        if stale {
+            for e in &pubs {
+                if let Some(what) = &e.lacks {
+                    lacks.push(
+                        String::from_fmt(f"weir: not in this toolchain yet: {what} in `{e.name}`"),
+                    )
+                }
+            }
+        };
+        if own == Some(m.node) {
+            files.push(Blessed { path, written: stale });
+            texts.push(text)
+        } else if stale {
+            let p = &l.graph.nodes[m.node];
+            let of = if let Some(n) = own {
+                String::from_fmt(f"not to `{l.graph.nodes[n].package.name}`, the entry's")
+            } else {
+                String::from_fmt(f"and {entry} is in no package")
+            };
+            refused.push(
+                String::from_fmt(
+                    f"weir: `{path}` is not current, and it belongs to package `{p.package.name}` ({p.shown}), {of}: bless it there with `weir interface --bless {m.path}`",
+                ),
+            )
+        }
+    };
+    if !lacks.is_empty() { return Err(lacks) };
+    if !refused.is_empty() { return Err(refused) };
+    for f in &files, t in &texts {
+        if !f.written { continue };
+        if let Err(e) = replace_file(&f.path, t) {
+            refused.push(String::from_fmt(f"weir: {f.path}: {Failure(e)}"));
+            return Err(refused)
+        }
+    };
+    Ok(files)
+}

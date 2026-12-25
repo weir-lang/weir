@@ -1,0 +1,246 @@
+// Core W text as the author of the program reads it: each item's name by its path, `std::buf::Buf`, or
+// by the name the file around gives it. A Core W file's names are its author's own.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert_eq};
+
+pub struct Names {
+    // Whether the program is a Core W file.
+    core: Bool,
+    // Of its `use` lines, by Core W name, what it calls an item.
+    called: HashMap<Buf<u8>, Buf<u8>>,
+    // By Core W name, the item's path.
+    paths: HashMap<Buf<u8>, Buf<u8>>,
+    // Of each file, the paths it imports and what it calls each.
+    imports: Buf<(u32, Buf<u8>, Buf<u8>)>,
+    // The items written `pub`, functions and `const`s aside, whose Core W says it.
+    exposed: HashSet<Buf<u8>>,
+    // Of each struct, its fields that are not.
+    hidden: HashMap<Buf<u8>, Buf<Buf<u8>>>,
+}
+
+impl Names {
+    pub fn new(core: Bool) -> Names with Alloc {
+        Names {
+            core,
+            called: HashMap::new(),
+            paths: HashMap::new(),
+            imports: Buf::new(),
+            exposed: HashSet::new(),
+            hidden: HashMap::new(),
+        }
+    }
+
+    pub fn expose(&mut self, core: &[u8]) with Alloc {
+        self.exposed.insert(Buf::from_slice(core));
+    }
+
+    pub fn hide(&mut self, core: &[u8], field: &[u8]) with Alloc {
+        self.hidden.get_or_insert_with(Buf::from_slice(core), || Buf::new()).push(
+            Buf::from_slice(field),
+        )
+    }
+
+    // Whether item `core`, no function or `const`, is written `pub`.
+    pub fn is_exposed(&self, core: &[u8]) -> Bool {
+        self.exposed.contains_view(core)
+    }
+
+    // The fields of struct `core` that its module keeps to itself, in their order.
+    pub fn hidden_of(&self, core: &[u8]) -> &[Buf<u8>] {
+        if let Some(fs) = self.hidden.get_view(core) { &fs[..] } else { &[] }
+    }
+
+    // Every item with a path of its own that is written `pub`, functions and `const`s aside.
+    pub fn exposed(&self) -> &HashSet<Buf<u8>> {
+        &self.exposed
+    }
+
+    pub fn name(&mut self, core: &[u8], path: &[u8]) with Alloc {
+        self.paths.insert(Buf::from_slice(core), Buf::from_slice(path));
+    }
+
+    // The Core W file calls item `core` `bound`.
+    pub fn call(&mut self, core: &[u8], bound: &[u8]) with Alloc {
+        self.called.insert(Buf::from_slice(core), Buf::from_slice(bound));
+    }
+
+    // File `file` calls what is at `path` `bound`.
+    pub fn import(&mut self, file: u32, path: &[u8], bound: &[u8]) with Alloc {
+        self.imports.push((file, Buf::from_slice(path), Buf::from_slice(bound)))
+    }
+
+    // The path of item `core`; of one the program has not, the path its name spells by those it has.
+    pub fn path(&self, core: &[u8]) -> Option<Buf<u8>> with Alloc {
+        if let Some(p) = self.paths.get_view(core) { return Some(p.clone()) };
+        let at = core.rfind(b"__")?;
+        if let Some(of) = self.paths.get_view(&core[..at]) {
+            let out = of.clone();
+            out.extend_from_str("::");
+            out.extend_from_slice(core[at..].strip_prefix(b"__") ?? b"");
+            return Some(out)
+        };
+        let (name, module) = core.split_once_str(b"__")?;
+        for (c, path) in &self.paths {
+            let item = c.as_bytes().strip_suffix(module) ?? continue;
+            let item = item.strip_suffix(b"__") ?? continue;
+            let of = path.as_bytes().strip_suffix(item) ?? continue;
+            let out: Buf<u8> = Buf::from_slice(of);
+            out.extend_from_slice(name);
+            return Some(out)
+        };
+        None
+    }
+
+    // The path of item `core`, from within the entry's module for what is in that.
+    pub fn within(&self, core: &[u8]) -> Option<Buf<u8>> with Alloc {
+        let p = self.path(core)?;
+        for (f, of, bound) in &self.imports {
+            if *f != 0 || !bound.is_empty() { continue };
+            let rest = p.as_bytes().strip_prefix(of) ?? continue;
+            if let Some(own) = rest.strip_prefix(b"::") { return Some(Buf::from_slice(own)) }
+        };
+        Some(p)
+    }
+    // Whether item `core` of file `file` is what a command calls `about`: its path, or for one of the
+    // entry its path in there.
+    pub fn is_called(&self, file: u32, core: &[u8], about: &[u8]) -> Bool with Alloc {
+        let Some(p) = self.path(core) else { return core == about };
+        if p.as_bytes() == about { return true };
+        let Some(module) = p.as_bytes().strip_suffix(about) else { return false };
+        file == 0 && module.ends_with(b"::")
+    }
+
+    // `path` as file `file` writes it: from the longest path on its way that it imports.
+    pub fn imported(&self, file: u32, path: &[u8]) -> Buf<u8> with Alloc {
+        let (len, out): (usize, Buf<u8>) = (0, Buf::from_slice(path));
+        for (f, p, bound) in &self.imports {
+            if *f != file || p.len() < len { continue };
+            let rest = path.strip_prefix(p) ?? continue;
+            if !rest.is_empty() && !rest.starts_with(b"::") { continue };
+            len = p.len();
+            out = bound.clone();
+            // What the file's own module has is called by its own name.
+            out.extend_from_slice(
+                if bound.is_empty() { rest.strip_prefix(b"::") ?? rest } else { rest },
+            )
+        };
+        out
+    }
+
+    // `text`, said of something in file `file`.
+    pub fn shown(&self, file: u32, text: &[u8]) -> String with Alloc {
+        let out: Buf<u8> = Buf::new();
+        self.write(file, text, &mut out);
+        String::from_utf8_lossy(&out)
+    }
+
+    fn write(&self, file: u32, text: &[u8], out: &mut Buf<u8>) with Alloc {
+        if self.core && self.called.is_empty() { return out.extend_from_slice(text) };
+        let rest = text;
+        while let [c, others @ ..] = rest {
+            let word = word_of(rest);
+            if word.is_empty() {
+                out.push(*c);
+                rest = others;
+                continue
+            };
+            let after = rest.strip_prefix(word) ?? b"";
+            rest = after;
+            if self.core {
+                out.extend_from_slice(
+                    if let Some(n) = self.called.get_view(word) { &n[..] } else { word },
+                );
+                continue
+            };
+            if word == b"__self" {
+                out.extend_from_str("self");
+                continue
+            };
+            if let Some(n) = word.strip_prefix(b"_") {
+                // A tuple's field.
+                if is_number(n) && out.as_bytes().ends_with(b".") {
+                    out.extend_from_slice(n);
+                    continue
+                }
+            };
+            if word.starts_with(b"Tuple") && word.ends_with(b"__std__tuple") {
+                let end = angled(after);
+                if 0 < end < after.len() {
+                    out.push(b'(');
+                    self.write(file, &after[1..end], out);
+                    out.push(b')');
+                    rest = &after[end + 1..];
+                    continue
+                }
+            };
+            let word = written(word);
+            match self.path(word) {
+                Some(p) => out.extend_from_slice(&self.imported(file, &p)),
+                None => out.extend_from_slice(word),
+            }
+        }
+    }
+}
+
+// What the program writes for `word`: a local called as a built-in is `rc__` in Core W, a copy of `f`
+// for a row `f__row_0`, and the capability of a row that names an effect alone `__row_F__Log`.
+fn written(word: &[u8]) -> &[u8] {
+    if let Some(e) = word.strip_prefix(b"__row_") {
+        return if let Some((_, of)) = e.split_once_str(b"__") { of } else { e }
+    };
+    if let Some((of, _)) = word.split_once_str(b"__row_") { return of };
+    word.strip_suffix(b"__").filter(|w| !w.is_empty()) ?? word
+}
+
+fn is_number(s: &[u8]) -> Bool {
+    !s.is_empty() && s.iter().all(|c| *c in b'0'..=b'9')
+}
+
+// The word `s` starts with, or what comes before one.
+fn word_of(s: &[u8]) -> &[u8] {
+    let n: usize = 0;
+    while n < s.len() {
+        let c = s[n];
+        let letter = c in b'a'..=b'z' || c in b'A'..=b'Z' || c == b'_';
+        if !(letter || 0 < n && c in b'0'..=b'9') { break };
+        n += 1
+    };
+    if n <= s.len() { &s[..n] } else { s }
+}
+
+// Where the `>` of the `<` that `s` starts with is, 0 where it has none; an arrow's closes nothing.
+fn angled(s: &[u8]) -> usize {
+    let (deep, last): (usize, u8) = (0, 0);
+    for i in 0..s.len() {
+        let c = s[i];
+        if c == b'<' { deep +%= 1 };
+        if c == b'>' && last != b'-' { deep -|= 1 };
+        if deep == 0 { return i };
+        last = c
+    };
+    0
+}
+
+#[test]
+fn names_are_the_author_s() with Alloc, Panic {
+    let n = Names::new(false);
+    n.name(b"Buf__std__buf", b"std::buf::Buf");
+    n.name(b"area__geo__shape", b"geo::shape::area");
+    n.import(1, b"std::buf::Buf", b"Buf");
+    n.import(2, b"std::buf", b"buf");
+    let text: &[u8] = b"fn area__geo__shape(b: &Buf__std__buf<Tuple2__std__tuple<u8, Int>>[_])";
+    assert_eq(n.shown(1, text).as_bytes(), b"fn geo::shape::area(b: &Buf<(u8, Int)>[_])");
+    assert_eq(
+        n.shown(2, b"Buf__std__buf__push(__self: u8)").as_bytes(),
+        b"buf::Buf::push(self: u8)",
+    );
+    assert_eq(
+        n.shown(1, b"area__geo__shape__row_0(rc__: u8)").as_bytes(),
+        b"geo::shape::area(rc: u8)",
+    );
+    // One the program no longer has.
+    assert_eq(n.shown(0, b"gone__geo__shape").as_bytes(), b"geo::shape::gone")
+}

@@ -1,0 +1,330 @@
+// The dependency graph (docs/core.md §3.9): the packages of a program's files and, through their
+// `dep` lines, those they depend on, each read from its own manifest. A package is its root with no
+// link on the path; a `dep` line's name is the depender's own for it. The rules of the graph are
+// judged on the manifests alone, so they hold whichever files the program loads.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq, assert_ok};
+use diag::{Diagnostic};
+use place::{Loc, Place, Sources};
+use tool::files::{Files, InMemory, Tree, is_file, join};
+use tool::package::{Dep, MANIFEST, Origin, Package, Site, manifest, site};
+
+pub struct Node {
+    pub canon: Buf<u8>,
+    // The root as messages show it.
+    pub shown: Buf<u8>,
+    pub package: Package,
+    // Fetched by git, so that it lives in the cache.
+    pub git: Bool,
+}
+
+// `dep` line `dep` of package `from`, which names the package `to`.
+pub struct Edge: forget copy {
+    pub from: usize,
+    pub dep: usize,
+    pub to: usize,
+}
+
+// A rule broken at a line of a manifest or a lockfile.
+pub struct Problem {
+    pub rule: Str,
+    pub file: Buf<u8>,
+    pub line: u32,
+    pub width: u32,
+    pub message: String,
+}
+
+impl Problem {
+    pub fn diagnostic(&self, of: &mut Sources) -> Diagnostic with Files, Alloc, Panic {
+        Diagnostic::error(self.rule, line_at(of, &self.file, self.line, self.width), &self.message)
+    }
+}
+
+// The first `width` characters of line `line` of the manifest or lockfile `file`, 0 for its first.
+pub fn line_at(of: &mut Sources, file: &[u8], line: u32, width: u32) -> Place with
+    Files,
+    Alloc,
+    Panic,
+{
+    let row = row(of, file);
+    let line = line.max(1);
+    let at = |col: u32| of.at(row).offset(Loc { line, col }) ?? 0;
+    Place { file: row, lo: at(1), hi: at(width +| 1) }
+}
+
+// The row in `of` of a file no message shows, added where it has none; one that is not there has no
+// line.
+fn row(of: &mut Sources, file: &[u8]) -> u32 with Files, Alloc, Panic {
+    for i in 0..of.count().wrap::<u32>() {
+        let s = of.at(i);
+        if !s.shown && s.name.as_bytes() == file { return i }
+    };
+    let text: Buf<u8> = Buf::new();
+    let _ = read_file(file, &mut text);
+    of.named(String::from_utf8_lossy(file), text)
+}
+
+pub effect Trees {
+    // The directory of commit `rev` of the repository `url`, which `dep` depends on; `None` where it
+    // is not fetched.
+    fallible fn tree(dep: &[u8], url: &[u8], rev: &[u8]) -> Option<Buf<u8>>;
+}
+
+pub struct Graph {
+    pub nodes: Buf<Node>,
+    pub edges: Buf<Edge>,
+    pub problems: Buf<Problem>,
+    // How many of the packages have had their lines followed.
+    followed: usize,
+}
+
+impl Graph {
+    pub fn new() -> Graph with Alloc {
+        Graph { nodes: Buf::new(), edges: Buf::new(), problems: Buf::new(), followed: 0 }
+    }
+
+    // The package at `canon`.
+    pub fn node(&self, canon: &[u8]) -> Option<usize> {
+        self.nodes.iter().position(|n| n.canon.as_bytes() == canon)
+    }
+
+    // Starts from the package of `s` too.
+    pub fn start(&mut self, s: Site) with Alloc {
+        let Site { canon, shown, package, .. } = s;
+        if self.node(&canon).is_none() {
+            self.nodes.push(Node { canon, shown, package, git: false })
+        }
+    }
+
+    // The innermost package that the file shown as `file` is in.
+    pub fn package_of(&self, file: &[u8]) -> Option<usize> {
+        let best: Option<usize> = None;
+        let len = 0usize;
+        for n in &self.nodes, i in 0usize.. {
+            let root = n.shown.as_bytes();
+            let within = root.is_empty()
+                || root == b"."
+                || file.strip_prefix(root).is_some_and(|r| r.starts_with(b"/"));
+            if within && (best.is_none() || len <= root.len()) {
+                best = Some(i);
+                len = root.len()
+            }
+        };
+        best
+    }
+
+    pub fn manifest(&self, n: usize) -> Buf<u8> with Alloc, Panic {
+        join(&self.nodes[n].shown, MANIFEST.as_bytes())
+    }
+
+    pub fn dep(&self, e: Edge) -> &Dep with Panic {
+        &self.nodes[e.from].package.deps[e.dep]
+    }
+
+    // Follows each `dep` line from the packages started from, those followed before aside. An `Err`
+    // is a manifest that cannot be read, as the program's own would be.
+    pub fn walk(&mut self) -> Result<Unit, String> with Files, Trees, Alloc, Panic {
+        while self.followed < self.nodes.len() {
+            let i = self.followed;
+            self.followed += 1;
+            for d in 0..self.nodes[i].package.deps.len() { self.follow(i, d)? }
+        };
+        Ok(())
+    }
+
+    // The rules of a whole graph, once every package is in it.
+    pub fn judge(&mut self) with Alloc, Panic {
+        self.duplicate_names();
+        self.cycles()
+    }
+
+    fn follow(&mut self, from: usize, dep: usize) -> Result<Unit, String> with
+        Files,
+        Trees,
+        Alloc,
+        Panic,
+    {
+        let of = &self.nodes[from];
+        let d = &of.package.deps[dep];
+        let name = d.name.clone();
+        let (dir, git) = match &d.source {
+            Origin::Path(_) if of.git => {
+                let m = String::from_fmt(
+                    f"package `{of.package.name}` is fetched by git, so its dependency `{name}` must be a git revision, not a path",
+                );
+                self.broken("R-DepSource", from, dep, m);
+                return Ok(())
+            },
+            Origin::Path(p) => (join(&of.shown, p), false),
+            Origin::Git { url, rev } => match tree(&name, url, rev) {
+                Some(dir) => (dir, true),
+                None => {
+                    let m = String::from_fmt(
+                        f"dependency `{name}` (rev {rev}) is not fetched: run `weir fetch`",
+                    );
+                    self.broken("R-Lock", from, dep, m);
+                    return Ok(())
+                },
+            },
+        };
+        let Ok(canon) = real_path(&dir) else {
+            let m = String::from_fmt(f"dependency `{name}`: `{dir}` is not a directory");
+            self.broken("R-DepSource", from, dep, m);
+            return Ok(())
+        };
+        let to = match self.node(&canon) {
+            Some(to) => to,
+            None => {
+                let at = join(&canon, MANIFEST.as_bytes());
+                if !is_file(&at) {
+                    let m = String::from_fmt(
+                        f"dependency `{name}`: `{dir}` holds no {MANIFEST}, so it is no package's root",
+                    );
+                    self.broken("R-DepSource", from, dep, m);
+                    return Ok(())
+                };
+                self.nodes.push(Node { canon, shown: dir, package: manifest(&at)?, git });
+                self.nodes.len() - 1
+            },
+        };
+        let p = &self.nodes[to].package;
+        if !p.unsafe_modules.is_empty() && !self.nodes[from].package.deps[dep].unsafe_ok {
+            let m = String::from_fmt(
+                f"dependency `{name}` (package `{p.name}`) permits `unsafe` in its modules ",
+            );
+            for u in &p.unsafe_modules, i in 0.. {
+                if i != 0 { m.push_str(", ") };
+                m.push_fmt(f"`{u}`")
+            };
+            m.push_str(
+                ": accept them by writing `unsafe` after its `dep` line's source, before any `with`",
+            );
+            self.broken("R-UnsafeDep", from, dep, m)
+        };
+        self.edges.push(Edge { from, dep, to });
+        Ok(())
+    }
+
+    // `dep` line `dep` of package `from` breaks `rule`.
+    pub fn broken(&mut self, rule: Str, from: usize, dep: usize, message: String) with
+        Alloc,
+        Panic,
+    {
+        let file = self.manifest(from);
+        let d = &self.nodes[from].package.deps[dep];
+        let (line, width) = (d.line, d.width);
+        self.problems.push(Problem { rule, file, line, width, message })
+    }
+
+    // R-DepName: one graph holds one package of a name, which its items' names start with.
+    fn duplicate_names(&mut self) with Alloc, Panic {
+        for n in 0..self.nodes.len() {
+            let name = self.nodes[n].package.name.as_bytes();
+            let first = self.nodes.iter().position(|m| m.package.name.as_bytes() == name) ?? n;
+            if first == n { continue };
+            let (a, b) = (&self.nodes[n], &self.nodes[first]);
+            let message = String::from_fmt(
+                f"package `{name}` at `{a.shown}` and package `{name}` at `{b.shown}` are both in one dependency graph, which holds one package per name",
+            );
+            let width = String::from_fmt(f"package {name}").char_count().wrap::<u32>();
+            let (file, line) = (self.manifest(n), a.package.line);
+            self.problems.push(Problem { rule: "R-DepName", file, line, width, message })
+        }
+    }
+
+    // R-DepCycle, at the `dep` line that closes each cycle.
+    fn cycles(&mut self) with Alloc, Panic {
+        let w = Walk { marks: Buf::new(), path: Buf::new(), found: Buf::new() };
+        w.marks.resize(self.nodes.len(), Mark::New);
+        for n in 0..self.nodes.len() { if w.marks[n] is Mark::New { w.visit(self, n) } };
+        for (e, from) in &w.found {
+            let name = &self.nodes[e.to].package.name;
+            let m = String::from_fmt(f"package `{name}` depends on itself: ");
+            for &n in from { m.push_fmt(f"{self.nodes[n].package.name} → ") };
+            m.push_fmt(name);
+            self.broken("R-DepCycle", e.from, e.dep, m)
+        }
+    }
+
+    // The packages that `root` reaches, itself first.
+    pub fn reached(&self, root: usize) -> Buf<usize> with Alloc, Panic {
+        let out: Buf<usize> = Buf::new();
+        out.push(root);
+        let k = 0usize;
+        while k < out.len() {
+            for e in &self.edges { if e.from == out[k] && !out.contains(&e.to) { out.push(e.to) } };
+            k += 1
+        };
+        out
+    }
+
+    // Whether no `dep` line names the package `n`.
+    pub fn is_root(&self, n: usize) -> Bool {
+        !self.edges.iter().any(|e| e.to == n)
+    }
+}
+
+enum Mark: forget copy {
+    New,
+    Open,
+    Done,
+}
+
+// A search of the graph, depth first: the packages on the way to the one visited, and each edge back
+// to one of them with those from it on.
+struct Walk {
+    marks: Buf<Mark>,
+    path: Buf<usize>,
+    found: Buf<(Edge, Buf<usize>)>,
+}
+
+impl Walk {
+    fn visit(&mut self, g: &Graph, n: usize) with Alloc, Panic {
+        self.marks[n] = Mark::Open;
+        self.path.push(n);
+        for &e in &g.edges {
+            if e.from != n { continue };
+            match self.marks[e.to] {
+                Mark::New => self.visit(g, e.to),
+                Mark::Open => {
+                    let at = self.path.iter().position(|p| *p == e.to) ?? 0;
+                    self.found.push((e, Buf::from_slice(&self.path[at..])))
+                },
+                Mark::Done => (),
+            }
+        };
+        self.path.pop();
+        self.marks[n] = Mark::Done
+    }
+}
+
+handler NoTrees for Trees {
+    fn tree(_dep, _url, _rev) {
+        None
+    }
+}
+
+#[test]
+fn a_cycle_is_told_where_it_closes() with Alloc, Panic {
+    let files = Tree::new();
+    files.put(b"a/weir.pkg", b"package a\ndep b path ../b\ndep gone path ../gone\n");
+    files.put(b"b/weir.pkg", b"package b\nunsafe m\ndep a path ../a\n");
+    let g = Graph::new();
+    {
+        with InMemory(&mut files);
+        with NoTrees;
+        g.start(assert_ok(site(b"a")).expect("a package"));
+        assert_ok(g.walk())
+    };
+    g.judge();
+    let shown = String::new();
+    for p in &g.problems { shown.push_fmt(f"{p.rule} {p.file}:{p.line}: {p.message}\n") };
+    assert_eq(
+        shown.as_bytes(),
+        "R-UnsafeDep a/weir.pkg:2: dependency `b` (package `b`) permits `unsafe` in its modules `m`: accept them by writing `unsafe` after its `dep` line's source, before any `with`
+R-DepSource a/weir.pkg:3: dependency `gone`: `a/../gone` is not a directory
+R-DepCycle a/../b/weir.pkg:3: package `a` depends on itself: a → b → a
+".as_bytes(),
+    )
+}

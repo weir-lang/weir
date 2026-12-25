@@ -1,0 +1,213 @@
+// `weir query`: one fact of the check about an item, read from its interface, or the calls of a
+// function.
+use std::buf::{Buf};
+use std::string::{String, eprintln, print, println};
+use ast::{Expr, Item, Program};
+use check::parts::{Part, Visit, bodies};
+use diag::{Severity, refuses};
+use place::{Loc, Place};
+use tool::request::{Target};
+use tool::cli::{position};
+use tool::core::{committed, with_packages};
+use tool::exit::{Exit};
+use tool::files::{Files};
+use tool::iface_check::{members, printed};
+use tool::iface_text::{Sort};
+use tool::toolchain::{Loaded, Reads, Toolchain, lacks, read_program, tell};
+
+// Prints the fact `kind` of the item or the position `about`, which tool/cli.weir judged.
+pub fn query(file: &Target, kind: &[u8], about: &[u8]) -> Exit with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    // The check judges what a limit admits of a residual, but not which effects at which arguments it
+    // is, nor that a capability's op may not end.
+    if kind == b"residual" {
+        eprintln("weir: `weir query residual` is not in this toolchain yet");
+        return Exit::Refused
+    };
+    let l = match read_program(file, Reads::Program) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if kind == b"callers" {
+        let of = match function(&l, file, about) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        judge(&mut l, true);
+        warned(&mut l, file);
+        callers(&l, &of);
+        return Exit::Done
+    };
+    if kind == b"type" { return type_of(&mut l, file, about) };
+    let ms = members(&l);
+    let es = publish(&mut l, true);
+    with_packages(&mut l);
+    committed(&mut l, &ms, &es);
+    if refuses(&l.found) {
+        tell(&l.found, file.layout, &l.sources);
+        return Exit::Diagnostics
+    };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    let own = printed(&l, &es);
+    let core = l.core.as_ref().expect("the program was read");
+    let Some(i) = own.iter().position(
+        |&e| l.names.is_called(e.at.file, &e.name, about)
+            && !(e.sort is Sort::Fn && is_provided(core, &e.name)),
+    ) else {
+        eprintln(f"{file.path}: no item `{about}`");
+        return Exit::Refused
+    };
+    let e = *&own[i];
+    if let Some(what) = &e.lacks {
+        eprintln(f"weir: not in this toolchain yet: {what} in `{e.name}`");
+        return Exit::Refused
+    };
+    let text = String::new();
+    if kind == b"interface" {
+        text.push_fmt(e)
+    } else if e.sort is Sort::Handler {
+        eprintln("weir: `weir query` of a handler is not in this toolchain yet");
+        return Exit::Refused
+    } else if !(e.sort is Sort::Fn) {
+        eprintln(f"{file.path}: `{about}` is not a function");
+        return Exit::Refused
+    } else {
+        for l in e.lines.as_bytes().lines() {
+            let (bound, callback) = (l.starts_with(b"bound "), l.starts_with(b"callback "));
+            let is = match kind {
+                b"row" => bound,
+                b"envelope" => callback,
+                _ => !bound,
+            };
+            if is { text.push_fmt(f"{l}\n") }
+        }
+    };
+    tell(&l.found, file.layout, &l.sources);
+    print(&l.names.shown(e.at.file, text.as_bytes()));
+    Exit::Done
+}
+
+// Prints the type of the expression at the position `about`, `line:col`.
+fn type_of(l: &mut Loaded, file: &Target, about: &[u8]) -> Exit with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let (line, col) = position(about).expect("the command line was judged");
+    let t = match l.sources.at(0).offset(Loc { line, col }) {
+        Some(at) => match type_at(l, at) {
+            Ok(t) => t,
+            Err(what) => {
+                eprintln(f"weir: not in this toolchain yet: {what}");
+                return Exit::Refused
+            },
+        },
+        None => None,
+    };
+    let Some(t) = t else {
+        eprintln(f"{file.path}: no expression at {about}");
+        return Exit::Refused
+    };
+    warned(l, file);
+    println(&l.names.shown(0, t.as_bytes()));
+    Exit::Done
+}
+
+// Keeps where each call of `of` starts.
+handler Calls(of: &[u8], out: &mut Buf<u32>) for Visit with Alloc {
+    fallible fn part(p, line, _depth) {
+        let Part::Expr(Expr::Call(c)) = p else { return };
+        if c.callee.as_bytes() == self.of { self.out.push(line) }
+    }
+}
+
+// Whether the function `name` is a method that a trait provides, which no command finds by a path.
+fn is_provided(core: &Program, name: &[u8]) -> Bool {
+    core.items.iter().any(
+        |i| match i {
+            Item::Effect(e) => if let Some(rest) = name.strip_prefix(e.name.as_bytes()) {
+                rest.starts_with(b"__")
+            } else {
+                false
+            },
+            _ => false,
+        },
+    )
+}
+
+// The Core W name of the function at the path `about`.
+fn function(l: &Loaded, file: &Target, about: &[u8]) -> Result<Buf<u8>, Exit> with
+    Alloc,
+    Panic,
+    Stderr,
+{
+    let core = l.core.as_ref().expect("the program was read");
+    let (name, is_fn): (Option<Buf<u8>>, Bool) = (None, false);
+    for i in &core.items {
+        let (n, line, f) = match i {
+            Item::Fn(d) => (d.name.as_bytes(), d.line, true),
+            Item::Extern(d) => (d.name.as_bytes(), d.line, true),
+            Item::Handler(d) => (d.name.as_bytes(), d.line, false),
+            Item::Const(d) => (d.name.as_bytes(), d.line, false),
+            Item::Struct(d) => (d.name.as_bytes(), d.line, false),
+            Item::Enum(d) => (d.name.as_bytes(), d.line, false),
+            Item::Effect(d) => (d.name.as_bytes(), d.line, false),
+            Item::Limit(d) => (d.name.as_bytes(), d.line, false),
+            Item::Canon(_) => continue,
+        };
+        let p = core.places.get(line) ?? continue;
+        if l.names.is_called(p.file, n, about) && !(f && is_provided(core, n)) {
+            name = Some(Buf::from_slice(n));
+            is_fn = f;
+            break
+        }
+    };
+    let Some(name) = name else {
+        eprintln(f"{file.path}: no item `{about}`");
+        return Err(Exit::Refused)
+    };
+    if !is_fn {
+        eprintln(f"{file.path}: `{about}` is not a function");
+        return Err(Exit::Refused)
+    };
+    Ok(name)
+}
+
+// Tells what the check, which was run, warns of; what it refuses hides no answer read off the program
+// alone.
+fn warned(l: &mut Loaded, file: &Target) with Files, Alloc {alloc: tail}, Panic, Stderr {
+    with_packages(l);
+    l.found.retain(|d| d.severity == Severity::Warning);
+    tell(&l.found, file.layout, &l.sources)
+}
+
+// Prints every call of the function whose Core W name is `name`, each at the start of its callee.
+fn callers(l: &Loaded, name: &[u8]) with Alloc, Panic, Stdout {
+    let core = l.core.as_ref().expect("the program was read");
+    let lines: Buf<u32> = Buf::new();
+    {
+        with Calls(name, &mut lines);
+        for i in &core.items { bodies(i) }
+    };
+    let at: Buf<Place> = Buf::new();
+    for &n in &lines {
+        let p = core.places.get(n) ?? continue;
+        if !at.contains(&p) { at.push(p) }
+    };
+    at.sort_by_key(|p| (p.file, p.lo));
+    let out = String::new();
+    for &p in &at { out.push_fmt(f"{l.sources.at(p.file).name}:{l.sources.loc(p)}\n") };
+    print(&out)
+}

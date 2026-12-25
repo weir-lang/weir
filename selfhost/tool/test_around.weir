@@ -1,0 +1,301 @@
+// Which tests run around a program's errors (docs/commands.md "weir test"): a test runs only where no
+// error is the program's, in a declaration or in no item, and none lies in the body of an item its
+// run may enter. The line of one that does not names the first error that keeps it.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{String};
+use std::test::{assert_eq};
+use ast;
+use ast::{Item};
+use diag::{Diagnostic, Error};
+use place::{NOWHERE, Place, Sources};
+use surface::lex::{lex};
+use surface::token::{Sym};
+use tool::doc_comment::{Unjudged};
+use tool::test_list::{Home, Test, is_own, path_of};
+use tool::toolchain::{Loaded, Toolchain};
+
+// The bytes of a body, from its `{` to its `}`, and its item.
+struct Body: forget copy {
+    file: u32,
+    lo: u32,
+    hi: u32,
+    item: usize,
+}
+
+// What an error does to an item: it lies in the item's body, or left the item without one.
+enum Cause {
+    Error(String),
+    Bodyless,
+}
+
+// Writes into each of `tests` that an error of `l`, a program that has some, keeps from running why
+// it does not.
+pub fn block(tests: &mut Buf<Test>, l: &Loaded, homes: &[Home]) with Toolchain, Alloc, Panic {
+    let core = l.core.as_ref() ?? return;
+    let of = &l.sources;
+    let bodies = bodies(core, of, &l.headers);
+    // The items the errors before the first of the program's lie in, and the error of each.
+    let (items, causes): (Buf<usize>, Buf<Cause>) = (Buf::new(), Buf::new());
+    let whole: Option<String> = None;
+    for d in &l.found {
+        if !(d.severity is Error) { continue };
+        let cause = placed(d, of);
+        let first = items.len();
+        for b in &bodies {
+            if starts_in(d.at, *b) {
+                items.push(b.item);
+                causes.push(Cause::Error(cause.clone()))
+            }
+        };
+        if items.len() == first {
+            whole = Some(
+                String::from_fmt(f"the program has an error no test runs around: {cause}"),
+            );
+            break
+        }
+    };
+    if whole.is_none() {
+        for i in &core.items, item in 0.. {
+            let Item::Fn(d) = i else { continue };
+            if !holds(&l.headers, d.name.as_bytes()) || items.contains(&item) { continue };
+            items.push(item);
+            causes.push(Cause::Bodyless)
+        };
+        if !l.gone.is_empty() {
+            whole = Some(
+                String::from_str(
+                    "the errors above removed declarations, so a name may resolve to another item",
+                ),
+            )
+        }
+    };
+    let from: Buf<usize> = Buf::new();
+    for t in &*tests { from.push(t.item) };
+    let met = enters(core, &from, &items);
+    for t in &mut *tests, m in &met {
+        let Some(k) = *m else {
+            t.blocked = whole.clone();
+            continue
+        };
+        let itself = items[k] == t.item;
+        let name = if itself { Buf::new() } else { item_name(core, homes, items[k]) };
+        t.blocked = Some(match &causes[k] {
+            Error(e) if itself => String::from_fmt(f"it has an error: {e}"),
+            Error(e) => String::from_fmt(f"it reaches `{name}`, which has an error: {e}"),
+            Bodyless if itself => String::from_str("the errors above left it without its body"),
+            Bodyless => String::from_fmt(
+                f"it reaches `{name}`, which the errors above left without its body",
+            ),
+        })
+    }
+}
+
+// The tests of the program's own files that its errors removed, none of which runs.
+pub fn removed(l: &Loaded, homes: &[Home]) -> Buf<Test> with Alloc, Panic {
+    let out: Buf<Test> = Buf::new();
+    for g in &l.gone {
+        if !g.test || !is_own(&g.name, homes) { continue };
+        let (lo, hi) = extent(&l.sources.at(g.at.file).text, g.at.lo);
+        let own = l.found.iter().find(|d| {
+            d.severity is Error && d.at.file == g.at.file && lo <= d.at.lo < hi
+        });
+        let why = match own {
+            Some(d) => String::from_fmt(f"it has an error: {placed(d, &l.sources)}"),
+            None => String::from_str("the errors above removed it"),
+        };
+        let shown = path_of(&g.name, homes);
+        out.push(Test { name: g.name.clone(), shown, item: 0, blocked: Some(why) })
+    };
+    out
+}
+
+// An error as a test's line names it.
+fn placed(d: &Diagnostic, of: &Sources) -> String with Alloc, Panic {
+    String::from_fmt(f"{d.code} at {of.at(d.at.file).name}:{of.loc(d.at)}")
+}
+
+fn holds(names: &[Buf<u8>], name: &[u8]) -> Bool {
+    names.iter().any(|n| n.as_bytes() == name)
+}
+
+fn starts_in(at: Place, b: Body) -> Bool {
+    at.file == b.file && b.lo <= at.lo < b.hi
+}
+
+// How a message names item `i`: by its path, or an `impl` as it is written.
+fn item_name(core: &ast::Program, homes: &[Home], i: usize) -> Buf<u8> with Alloc, Panic {
+    let name = match &core.items[i] {
+        Item::Handler(h) => {
+            for c in &core.items {
+                let Item::Canon(c) = c else { continue };
+                if c.handler.as_bytes() != h.name.as_bytes() { continue };
+                let shown = String::from_str("impl ");
+                shown.push_utf8_lossy(&path_of(c.effect.as_bytes(), homes));
+                if let Some(ast::Ty::Named(n, _, _)) = c.effect_args.first() {
+                    shown.push_fmt(f" for {path_of(n.as_bytes(), homes)}")
+                };
+                return Buf::from_slice(shown.as_bytes())
+            };
+            h.name.as_bytes()
+        },
+        Item::Fn(d) => d.name.as_bytes(),
+        Item::Extern(d) => d.name.as_bytes(),
+        Item::Struct(d) => d.name.as_bytes(),
+        Item::Const(d) => d.name.as_bytes(),
+        _ => b"",
+    };
+    path_of(name, homes)
+}
+
+// A pair of braces: where its `{` is, where its `}` is, and whether a declaration may end there.
+struct Pair: forget copy {
+    lo: u32,
+    hi: u32,
+    last: Bool,
+}
+
+impl Eq for Pair = DeriveEq;
+
+impl Debug for Pair = DeriveDebug;
+
+// Every body of the program, as its files have them: `core` holds none of those of `headers`.
+fn bodies(core: &ast::Program, of: &Sources, headers: &[Buf<u8>]) -> Buf<Body> with Alloc, Panic {
+    let out: Buf<Body> = Buf::new();
+    // Per file met, its pairs of braces, those within one before it.
+    let pairs: Buf<Option<Buf<Pair>>> = Buf::new();
+    pairs.resize_with(of.count(), || None);
+    let within = |file: u32| {
+        let i = usize::from(file);
+        if pairs[i].is_none() { pairs[i] = Some(braces(&of.at(file).text)) };
+        i
+    };
+    // The body whose `}` is at `end`, or where that is not told the one of what is named at `line`.
+    let add = |end: u32, line: u32, item: usize| {
+        let closed = core.places.get(end);
+        if let Some(at) = closed.or(core.places.get(line)) {
+            let file = within(at.file);
+            // The first after a name that ends its declaration: one of its signature goes on.
+            let body: Option<Pair> = None;
+            if let Some(ps) = &pairs[file] {
+                for &p in ps {
+                    let fits = if closed.is_some() {
+                        p.hi == at.lo
+                    } else {
+                        p.last && at.lo <= p.lo
+                    };
+                    if fits && body.map_or(true, |b| p.lo < b.lo) { body = Some(p) }
+                }
+            };
+            if let Some(p) = body { out.push(Body { file: at.file, lo: p.lo, hi: p.hi + 1, item }) }
+        }
+    };
+    for i in &core.items, item in 0.. {
+        match i {
+            Item::Fn(d) if holds(headers, d.name.as_bytes()) => add(NOWHERE, d.line, item),
+            Item::Fn(d) => add(d.body.end, d.line, item),
+            Item::Extern(d) => if let Some(b) = &d.body { add(b.end, d.line, item) },
+            Item::Handler(d) => {
+                for c in &d.clauses { add(c.body.end, c.line, item) };
+                if let Some(b) = &d.finally { add(b.end, d.finally_line, item) }
+            },
+            Item::Struct(d) => if let Some(g) = &d.drop { add(g.body.end, d.line, item) },
+            // Its value has no braces of its own.
+            Item::Const(d) => if let Some(at) = core.places.get(d.line) {
+                let (_, hi) = extent(&of.at(at.file).text, at.lo);
+                out.push(Body { file: at.file, lo: at.lo, hi, item })
+            },
+            _ => (),
+        }
+    };
+    out
+}
+
+// Where the body of the function `name` opens.
+pub fn opening(core: &ast::Program, of: &Sources, name: &[u8]) -> Option<Place> with Alloc, Panic {
+    for i in &core.items {
+        let Item::Fn(d) = i else { continue };
+        if d.name.as_bytes() != name { continue };
+        let end = core.places.get(d.body.end)?;
+        let p = braces(&of.at(end.file).text).iter().find(|p| p.hi == end.lo).copied()?;
+        return Some(Place { file: end.file, lo: p.lo, hi: p.lo + 1 })
+    };
+    None
+}
+
+// The pairs of braces of `text`, by where they close.
+fn braces(text: &[u8]) -> Buf<Pair> with Alloc, Panic {
+    let read = with Unjudged { lex(text) };
+    let (out, open): (Buf<Pair>, Buf<u32>) = (Buf::new(), Buf::new());
+    for &k in &read.solid, n in 1.. {
+        let t = read.toks[usize::from(k)];
+        if t.tok.is_sym(Sym::LBrace) {
+            open.push(t.lo)
+        } else if t.tok.is_sym(Sym::RBrace) {
+            let Some(lo) = open.pop() else { continue };
+            // What follows braces in a signature: a comma, its body, its result or its next clause.
+            let last = match read.solid.as_slice().get(n) {
+                Some(&next) => {
+                    let next = read.toks[usize::from(next)];
+                    let word = &text[usize::from(next.lo)..usize::from(next.hi)];
+                    // And before a `drop`, the fields of its struct.
+                    !(word is b","
+                        | b"{"
+                        | b"->"
+                        | b")"
+                        | b"]"
+                        | b"requires"
+                        | b"ensures"
+                        | b"where"
+                        | b"within"
+                        | b"drop")
+                },
+                None => true,
+            };
+            out.push(Pair { lo, hi: t.lo, last })
+        }
+    };
+    out
+}
+
+// The bytes of the declaration of `text` that names itself at `name`, its attributes among them.
+fn extent(text: &[u8], name: u32) -> (u32, u32) with Alloc, Panic {
+    let read = with Unjudged { lex(text) };
+    let (lo, hi) = (0u32, 0u32);
+    let depth = 0usize;
+    let ends: Buf<Pair> = braces(text);
+    for t in &read.toks {
+        // White space and comments before it are no part of it.
+        if t.tok.is_trivia() { continue };
+        if hi <= lo { lo = t.lo };
+        hi = t.hi;
+        if t.tok.is_sym(Sym::LBrace) { depth += 1 };
+        if t.tok.is_sym(Sym::RBrace) { depth = depth.saturating_sub(1) };
+        let over = depth == 0
+            && (t.tok.is_sym(Sym::Semi) || ends.iter().any(|p| p.last && p.hi == t.lo));
+        if !over { continue };
+        if name < hi { break };
+        lo = hi
+    };
+    (lo, hi)
+}
+
+#[test]
+fn braces_are_paired_from_within() with Alloc, Panic {
+    let text = b"f with A {a: b} { \"{\" { } } fn";
+    let want = [
+        Pair { lo: 9, hi: 14, last: false },
+        Pair { lo: 22, hi: 24, last: true },
+        Pair { lo: 16, hi: 26, last: true },
+    ];
+    assert_eq(braces(text), Buf::from_slice(&want))
+}
+
+#[test]
+fn a_declaration_starts_at_its_attributes() with Alloc, Panic {
+    let text = b"const A: Int = 1; fn f() {}\n// c\n#[test]\npub fn g() with P { x } fn h() {}";
+    assert_eq(extent(text, 6), (0, 17));
+    assert_eq(extent(text, 21), (18, 27));
+    assert_eq(extent(text, 48), (33, 64))
+}

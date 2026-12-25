@@ -1,0 +1,256 @@
+// `weir kernel`: a program as the JSON of a Kernel W program (`KW.Program`, model/KW/Syntax.lean),
+// which the Lean model reads, or the first construct the model does not have.
+//
+// What is written is the tree as it is: the names are the user's, an expression has the line of its
+// first token, and what the prelude declares has line 0.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::map::{HashMap};
+use std::result::{catch};
+use std::set::{HashSet};
+use std::string::{String, eprintln, print};
+use ast::{Item, Program};
+use fill::{fill_homes};
+use front::{given};
+use diag::{Diagnostic, Severity, refuses};
+use place::{Place, Sources};
+use tool::request::{Target};
+use tool::exit::{Exit};
+use tool::files::{Files};
+use tool::kernel_census::{Outside, Placed, UNUSED, census};
+use tool::kernel_decl::{has_repeats, program};
+use tool::kernel_names::{Line, Names, Sort, cap_params, heading};
+use tool::kernel_reach::{growing};
+use tool::kernel_write::{Fragment, Writer, reject};
+use tool::toolchain::{Loaded, Toolchain, read_unchecked};
+
+// Prints the program of `file` for the model, or with `coverage` which of its functions are inside
+// Kernel W.
+pub fn kernel(file: &Target, coverage: Bool) -> Exit with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let l = match read_unchecked(file) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let elaborated = file.path.as_bytes().ends_with(b".weir");
+    let done: Result<Exit, String> = catch(|| written(&mut l, coverage, elaborated));
+    match done {
+        Ok(e) => e,
+        Err(what) => {
+            eprintln(f"weir: not in this toolchain yet: {what}");
+            Exit::Refused
+        },
+    }
+}
+
+fn written(l: &mut Loaded, coverage: Bool, elaborated: Bool) -> Exit with
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String>,
+{
+    judge(&mut *l, true);
+    // The model reads what the program reaches of std as code of its own.
+    complete(&mut *l);
+    // What is not judged of an initialiser may leave its `const` without a value; nothing not judged
+    // uses a capability.
+    let clean = !refuses(&l.found)
+        && !l.outside.iter().any(|o| contains(o, b"evaluating a `const`"));
+    let Some(Program { items, places, .. }) = l.core.take() else { return Exit::Refused };
+    let sources = replace(&mut l.sources, Sources::new());
+    let none = Place { file: 0, lo: 0, hi: 0 };
+    let (at, lines): (Buf<Place>, Buf<Line>) = (Buf::new(), Buf::new());
+    at.push(none);
+    lines.push(Line { n: 0, library: false, same: 0 });
+    let met: HashMap<Place, u32> = HashMap::new();
+    // One more says how many there are.
+    for n in 1..places.add(none) {
+        let p = places.get(n) ?? none;
+        at.push(p);
+        let same = *met.get_or_insert_with(p, || n);
+        lines.push(Line { n: sources.loc(p).line, library: sources.at(p.file).library, same })
+    };
+    // Then where each ends (`Names::end`).
+    for k in 0..at.len() {
+        let p = at[k];
+        at.push(Place { lo: p.hi, ..p });
+        lines.push(Line { n: if k == 0 { 0 } else { sources.end(p).line }, ..lines[k] })
+    };
+    if elaborated || 1 < sources.count() { items = as_loaded(items, &at, &lines, &sources) };
+    let ix = Names::new(prelude(), items, lines);
+    let of = Placed { at, sources };
+    let unused = unused(&ix, &of, &l.found);
+    let missing = valueless(&ix, &of, &l.found);
+    clean = clean && missing.is_empty();
+    let w = Writer::new(&ix, growing(&ix), clean, missing.clone());
+    if coverage || elaborated {
+        let c = census(&ix, &mut w, &unused);
+        if let Some(what) = c.lost(&ix) { throw(what) };
+        if coverage {
+            print(&c.report(&ix, &of));
+            return Exit::Done
+        };
+        let wanted = c.wanted(&ix);
+        ix = ix.cut(&wanted);
+        w = Writer::new(&ix, growing(&ix), clean, missing)
+    };
+    let first = with First {
+        if let Some(&at) = unused.first() { reject(UNUSED, at) };
+        program(&ix, &mut w);
+        None
+    };
+    match first {
+        None => {
+            if elaborated && w.endless {
+                throw(String::from_str("where each block of an elaborated program ends"))
+            };
+            w.out.text.push(b'\n');
+            Stdout.write_bytes(&w.out.text);
+            Exit::Done
+        },
+        Some(Outside { what, at: 0 }) => {
+            eprintln(f"outside the fragment: {what} in the prelude");
+            Exit::Refused
+        },
+        Some(o) => {
+            eprintln(f"outside the fragment: {o.what} at {of.place(o.at)}");
+            Exit::Refused
+        },
+    }
+}
+
+// `items`, a program's own and then those of std, as weir has them: std's come first, but after every
+// function the methods, those that traits provide, and what is made of effect-generic handlers; what
+// is copied for a row is last.
+fn as_loaded(items: Buf<Item>, at: &[Place], lines: &[Line], sources: &Sources) -> Buf<Item> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let effects: HashSet<Buf<u8>> = HashSet::new();
+    for i in &items {
+        if let Item::Effect(e) = i {
+            effects.insert(Buf::from_slice(e.name.as_bytes()));
+        }
+    };
+    // The handlers made of an effect-generic one, `H__each` its function, weir's model leaves out.
+    let generic: Buf<Buf<u8>> = Buf::new();
+    for i in &items {
+        if let Item::Fn(f) = i {
+            let p = at[usize::from(f.line)];
+            if sources.at(p.file).text[usize::from(p.lo)] == b'{' { continue };
+            if let Some((h, rest)) = f.name.split_once(b"__each") {
+                let of = Buf::from_slice(h);
+                of.extend_from_slice(rest);
+                of.extend_from_slice(b"__");
+                generic.push(of)
+            }
+        }
+    };
+    let ranks: Buf<Buf<Item>> = Buf::new();
+    for _ in 0..10 { ranks.push(Buf::new()) };
+    for i in items.into_iter() {
+        let (_, n, name) = heading(&i);
+        let n = usize::from(n);
+        if i is Item::Handler(_) && generic.iter().any(|g| name.as_bytes().starts_with(g)) {
+            continue
+        };
+        let rank = if contains(name.as_bytes(), b"__row_") {
+            4usize
+        } else if i is Item::Fn(_) {
+            // A method's place is its body, any other's starts before its `fn`.
+            let p = at[n];
+            match sources.at(p.file).text[usize::from(p.lo)] {
+                b'{' => if is_provided(name.as_bytes(), &effects) { 2 } else { 1 },
+                _ => if contains(name.as_bytes(), b"__each") { 3 } else { 0 },
+            }
+        } else {
+            0
+        };
+        ranks[rank * 2 + if lines[n].library { 0 } else { 1 }].push(i)
+    };
+    let out: Buf<Item> = Buf::new();
+    for r in &mut ranks { out.append(r) };
+    out
+}
+
+// Whether the method `name` is one that a trait, one of `effects`, provides: `Tr__m`.
+fn is_provided(name: &[u8], effects: &HashSet<Buf<u8>>) -> Bool with Alloc, Panic {
+    for i in 1..name.len() {
+        if name[i..].starts_with(b"__") && effects.contains(&Buf::from_slice(&name[..i])) {
+            return true
+        }
+    };
+    false
+}
+
+// The places of the capability parameters the check found unused, in the order it told them.
+fn unused(ix: &Names, of: &Placed, found: &[Diagnostic]) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    for d in found {
+        if d.code != "R-UnusedCap" { continue };
+        for i in &ix.items {
+            for c in cap_params(i) {
+                let l = of.at[usize::from(c.line)];
+                if c.line != 0 && l == d.at { out.push(c.line) }
+            }
+        }
+    };
+    out
+}
+
+// The `const`s that have no value though one is written: those the check refuses, the program's first
+// item where it has no `main`, which is told of there, and all of them where a name has two
+// declarations, since a name does not tell which one is read.
+fn valueless(ix: &Names, of: &Placed, found: &[Diagnostic]) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    let runs = ix.items.iter().any(
+        |i| if let Item::Fn(f) = i { f.name.eq_str("main") } else { false },
+    );
+    let twice = has_repeats(ix);
+    let start = |i: usize| {
+        let p = of.at[usize::from(heading(&ix.items[i]).1)];
+        (p.file, p.lo)
+    };
+    let blamed: Option<usize> = None;
+    if !runs {
+        for i in 0..ix.items.len() {
+            if ix.is_user(i) && blamed.is_none_or(|b| start(i) < start(b)) { blamed = Some(i) }
+        }
+    };
+    for i in 0..ix.items.len() {
+        let (sort, _, name) = heading(&ix.items[i]);
+        if sort != Sort::Const { continue };
+        let first = start(i);
+        let next = if i + 1 < ix.items.len() { start(i + 1) } else { (u32::MAX, 0) };
+        let refused = found.iter().any(|d| {
+            let at = (d.at.file, d.at.lo);
+            d.severity == Severity::Error && first <= at && at < next
+        });
+        if twice || refused || blamed == Some(i) { out.push(name.clone()) }
+    };
+    out
+}
+
+// The export ends at the first construct outside.
+handler First for Fragment -> Option<Outside> with Alloc {
+    fallible fn outside(what, at) {
+        abort(Some(Outside { what: what.clone(), at }))
+    }
+    fallible fn enter(_i) {}
+    fallible fn names(_n) {}
+}
+
+fn prelude() -> Buf<Item> with Alloc {alloc: tail}, Panic {
+    let p = given();
+    fill_homes(&mut p);
+    let Program { items, .. } = p;
+    items
+}

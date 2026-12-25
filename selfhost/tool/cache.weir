@@ -1,0 +1,116 @@
+// The user's cache of what a build compiles alike each time: the runtime's objects, whose C is two
+// thirds of the work of a small program. An object is found by the key of what it was made from and
+// used only where its bytes still hash to its name, so a torn or altered one is made again; and the
+// directory only where nobody else can write in it, since what it holds is linked into every
+// program.
+//
+// `<unit>-<key>.ref` holds `<key>:<hash>`, and `<unit>-<hash>.o` the object, each renamed into
+// place whole: a build beside this one finds an entry whole or none.
+use std::buf::{Buf};
+use std::hash::{Sha256};
+use std::string::{String};
+use std::test::{assert};
+use tool::exec::{temp_path};
+use tool::files::{Failure, Files, InMemory, Kind, Tree, join};
+use tool::lock::{absolute_var};
+
+// The bits that let another than the owner write.
+const SHARED: u32 = 0o022;
+
+// The hexadecimal digits of the hash of `parts`, one after another.
+pub fn hash(parts: &[&[u8]]) -> Buf<u8> with Alloc {
+    let h = Sha256::new();
+    for &p in parts { h.update(p) };
+    let s = String::new();
+    for b in h.finish() { s.push_fmt(f"{b:02x}") };
+    Buf::from_slice(s.as_bytes())
+}
+
+// The cache's directory, made where it is not there, for the user `owner`; why there is none.
+pub fn cache_dir(owner: u32) -> Result<Buf<u8>, String> with Files, Env, Alloc {
+    let dir = if let Some(c) = absolute_var(b"XDG_CACHE_HOME") {
+        join(&c, b"weir")
+    } else if let Some(h) = absolute_var(b"HOME") {
+        join(&h, b".cache/weir")
+    } else {
+        temp_path(String::from_fmt(f"weir-{owner}").as_bytes())
+    };
+    if let Err(e) = make_dirs(&dir) {
+        return Err(String::from_fmt(f"cannot create the per-user cache {dir}: {Failure(e)}"))
+    };
+    let s = match status(&dir, true) {
+        Ok(s) => s,
+        Err(e) => return Err(String::from_fmt(f"cannot inspect {dir}: {Failure(e)}")),
+    };
+    let why = if !(s.kind is Kind::Dir) {
+        String::from_str("it is not a directory")
+    } else if s.owner != owner {
+        String::from_fmt(f"it is owned by uid {s.owner}, not by this user")
+    } else if s.mode & SHARED != 0 {
+        String::from_str("its group or other users may write in it")
+    } else {
+        return Ok(dir)
+    };
+    Err(
+        String::from_fmt(
+            f"refusing the per-user cache {dir}: {why}; remove it, or point XDG_CACHE_HOME at a directory only you can write in",
+        ),
+    )
+}
+
+// The path of `unit`'s object for `key`, where the cache holds one whole.
+pub fn cached(dir: &[u8], unit: Str, key: &[u8]) -> Option<Buf<u8>> with Files, Alloc {
+    let sum: Buf<u8> = Buf::new();
+    read_file(&index(dir, unit, key), &mut sum).ok()?;
+    let sum = sum.as_bytes().strip_prefix(key)?.strip_prefix(b":")?;
+    let at = object(dir, unit, sum);
+    let bytes: Buf<u8> = Buf::new();
+    read_file(&at, &mut bytes).ok()?;
+    if hash(&[key, &bytes[..]]).as_bytes() == sum { Some(at) } else { None }
+}
+
+// Moves the object at `built`, in a directory within the cache's, into it as `unit`'s for `key`:
+// its path there.
+pub fn store(dir: &[u8], unit: Str, key: &[u8], built: &[u8]) -> Result<Buf<u8>, String> with
+    Files,
+    Alloc,
+{
+    let bytes: Buf<u8> = Buf::new();
+    if let Err(e) = read_file(built, &mut bytes) {
+        return Err(String::from_fmt(f"cannot read {built}: {Failure(e)}"))
+    };
+    let sum = hash(&[key, &bytes[..]]);
+    let at = object(dir, unit, &sum);
+    if let Err(e) = rename_file(built, &at) {
+        return Err(String::from_fmt(f"cannot move the object to {at}: {Failure(e)}"))
+    };
+    let index = index(dir, unit, key);
+    let r = replace_file(&index, String::from_fmt(f"{key}:{sum}").as_bytes());
+    if let Err(e) = r { return Err(String::from_fmt(f"cannot write {index}: {Failure(e)}")) };
+    Ok(at)
+}
+
+fn index(dir: &[u8], unit: Str, key: &[u8]) -> Buf<u8> with Alloc {
+    join(dir, String::from_fmt(f"{unit}-{key}.ref").as_bytes())
+}
+
+fn object(dir: &[u8], unit: Str, sum: &[u8]) -> Buf<u8> with Alloc {
+    join(dir, String::from_fmt(f"{unit}-{sum}.o").as_bytes())
+}
+
+#[test]
+fn an_altered_object_is_no_hit() with Alloc, Panic {
+    let t = Tree::new();
+    t.put(b"c/new.o", b"code");
+    let at = {
+        with InMemory(&mut t);
+        assert(cached(b"c", "rt", b"k").is_none(), "nothing is there yet");
+        let Ok(at) = store(b"c", "rt", b"k", b"c/new.o") else { Panic.panic("it is stored") };
+        assert(cached(b"c", "rt", b"k") == Some(at.clone()), "it is found by its key");
+        assert(cached(b"c", "rt", b"other").is_none(), "another key's");
+        at
+    };
+    t.put(&at, b"c0de");
+    with InMemory(&mut t);
+    assert(cached(b"c", "rt", b"k").is_none(), "its bytes are not its name's");
+}

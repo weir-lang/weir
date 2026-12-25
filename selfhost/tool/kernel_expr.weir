@@ -1,0 +1,938 @@
+// Code as the model's `KW.Expr`: a block is a chain of `let_` and `seq` that ends in its tail. A form
+// outside the fragment is told where it is written.
+//
+// The place of an expression is handed down beside it: one that starts where the expression around it
+// does has none of its own (`Expr::At`).
+use std::buf::{Buf};
+use std::string::{Display, String};
+use ast::{BinOp, Block, Call, CapArg, DestroyExpr, Expr, FieldInit, Guard, HandlerDecl, MatchArm};
+use ast::{MatchMode, Mutability, NewExpr, NewInit, ParamSort, RegionCap, Stmt, VariantPat, WithExpr};
+use ast::{bare};
+use print_ty::{In};
+use tool::kernel_const::{Value};
+use tool::kernel_names::{Names, Sort, heading, is_allocator, is_free, refusing};
+use tool::kernel_parts::{Part, drives_apart, is_place, is_static, parts, placed};
+use tool::kernel_reach::{may_reenter};
+use tool::kernel_shape::{lends_unbranded};
+use tool::kernel_ty::{ty};
+use tool::kernel_write::{Fragment, InScope, Writer, binder, reject};
+
+// Whether `e` is a bare `unit` as the model has it: as a statement it does nothing.
+fn is_unit(ix: &Names, w: &Writer, e: &Expr) -> Bool with Alloc, Panic, Throw<String> {
+    match bare(e) {
+        Expr::Unit => true,
+        Expr::Const(n) => {
+            if let Some(c) = ix.const_named(n) { if !(c.ty is ast::Ty::Unit) { return false } };
+            w.constant(ix, n) is Value::Unit
+        },
+        Expr::Block(b) => {
+            if b.tail.is_some() { return false };
+            for s in &b.stmts {
+                match s {
+                    Stmt::Expr(x) => if !is_unit(ix, w, x) { return false },
+                    Stmt::Let(_) => return false,
+                }
+            };
+            true
+        },
+        _ => false,
+    }
+}
+
+// A `let`'s scope is the rest of its block. A tail `e` is `(); e`, which the model reads as the end of
+// a scope: the `()` has the line of the block's `}`. So a statement `()` is not written.
+pub fn block(ix: &Names, w: &mut Writer, b: &Block, around: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String> migrates,
+{
+    let open = 0usize;
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(l) => {
+                let at = nearest(l.line, around);
+                binder(ix, &l.name, at);
+                w.ctor(ix, "let_", at);
+                w.out.field("x", &l.name);
+                w.out.key("ty");
+                match &l.ty {
+                    Some(t) => ty(ix, w, t, at),
+                    None => w.out.null(),
+                };
+                w.out.key("e");
+                expr(ix, w, &l.init, at);
+                w.out.key("body")
+            },
+            Stmt::Expr(e) => {
+                if is_unit(ix, w, e) { continue };
+                let (_, at) = placed(e, around);
+                w.ctor(ix, "seq", at);
+                w.out.key("a");
+                expr(ix, w, e, at);
+                w.out.key("b")
+            },
+        };
+        open += 1
+    };
+    if let Some(e) = &b.tail {
+        let (_, at) = placed(e, around);
+        w.ctor(ix, "seq", at);
+        w.out.key("a");
+        close(ix, w, end_of(b));
+        w.out.key("b");
+        expr(ix, w, e, at);
+        w.out.end()
+    } else {
+        close(ix, w, b.end)
+    };
+    for _ in 0..open { w.out.end() }
+}
+
+// The place `at` of a part, or that of the form around it where weir made the part of no text.
+fn nearest(at: u32, around: u32) -> u32 {
+    if at == 0 { around } else { at }
+}
+
+// The `()` at `end`, where a block ends, noted when it has no place.
+fn close(ix: &Names, w: &mut Writer, end: u32) with Alloc, Panic {
+    if end == 0 { w.endless = true };
+    unit(ix, w, end)
+}
+
+// The place of `b`'s `}`: of the block an `else if` stands for, that of its last `else`.
+fn end_of(b: &Block) -> u32 {
+    if b.end != 0 { return b.end };
+    let Some(e) = &b.tail else { return 0 };
+    if let Expr::If(i) = bare(e) { end_of(&i.otherwise) } else { 0 }
+}
+
+fn unit(ix: &Names, w: &mut Writer, at: u32) with Alloc, Panic {
+    w.ctor(ix, "unit", at);
+    w.out.end()
+}
+
+fn exprs(ix: &Names, w: &mut Writer, es: &Buf<Expr>, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    w.out.open(b'[');
+    for e in es { expr(ix, w, e, at) };
+    w.out.close(b']')
+}
+
+// Tells `what`, then goes on into the parts of `e`.
+fn skipped<T: Display>(ix: &Names, w: &mut Writer, what: &T, e: &Expr, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    reject(what, at);
+    parts(
+        Part::Expr(e),
+        |p| match p {
+            Part::Expr(x) => expr(ix, w, x, at),
+            Part::Block(b) => block(ix, w, b, at),
+        },
+    )
+}
+
+fn targs(ix: &Names, w: &mut Writer, what: Str, ts: &Buf<ast::Ty>, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    reject(what, at);
+    for t in ts { ty(ix, w, t, at) }
+}
+
+// A place: `x`, `self.f`, `p.f`, `*p` or `*[c] g`.
+fn place(ix: &Names, w: &mut Writer, e: &Expr, around: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    let (e, at) = placed(e, around);
+    match e {
+        Expr::Var(x) => {
+            w.uses(x);
+            w.out.ctor("var");
+            w.out.field("x", x)
+        },
+        // A handler's state in a clause or in `finally`, the struct's field in drop glue.
+        Expr::Field(b, f) if is_self(b) => {
+            w.out.ctor("selfField");
+            w.out.field("f", f)
+        },
+        Expr::Field(b, f) if is_place(b) => {
+            w.out.ctor("field");
+            w.out.key("p");
+            place(ix, w, b, at);
+            w.out.field("f", f)
+        },
+        Expr::Field(_, _) => {
+            reject("a field of a temporary where a place is expected", at);
+            return expr(ix, w, e, at)
+        },
+        Expr::Deref(p, cs) if cs.is_empty() => {
+            w.out.ctor("deref");
+            w.out.key("p");
+            place(ix, w, p, at)
+        },
+        // A pool's node, checked through one `Panic` capability (R-GenCheck clause 6).
+        Expr::Deref(p, cs) => {
+            let [CapArg::Name(c, _)] = cs.as_slice() else {
+                return skipped(ix, w, "`*[…]` with other than one capability name", e, at)
+            };
+            w.uses(c);
+            w.out.ctor("gen");
+            w.out.field("pa", c);
+            w.out.key("g");
+            place(ix, w, p, at)
+        },
+        _ => {
+            reject("a temporary where a place is expected", at);
+            return expr(ix, w, e, at)
+        },
+    };
+    w.out.end()
+}
+
+fn is_self(e: &Expr) -> Bool {
+    if let Expr::Var(x) = bare(e) { x.eq_str("self") } else { false }
+}
+
+// The arguments `cs`. `frees` says which parameters are a `Free`: weir takes an `Alloc` for one
+// (`effect Alloc : Free`, W-Cap clause 7), the model does not.
+fn cap_args(w: &mut Writer, cs: &Buf<CapArg>, at: u32, frees: fn(usize) -> Bool) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    w.out.open(b'[');
+    for c in cs, i in 0usize.. {
+        match c {
+            CapArg::Name(n, _) => {
+                let allocs = if let Some(s) = w.cap(n) { s.effect.eq_str("Alloc") } else { false };
+                if allocs && frees(i) { reject("`Alloc` capability for a `Free` parameter", at) };
+                w.uses(n);
+                w.out.str(n.as_bytes())
+            },
+            CapArg::Region(o, which, _) => {
+                let allocs = which is RegionCap::Alloc;
+                if allocs && frees(i) { reject("`Alloc` capability for a `Free` parameter", at) };
+                // The row of its clause holds its backings' atoms, which a written `row` bound reads
+                // wherever the capability is handed on to; the model has it empty.
+                if allocs && w.bounds_row {
+                    reject(
+                        "an owner's `alloc` supplied, and a written `row` bound (R-BoundSupply clause 3)",
+                        at,
+                    )
+                };
+                w.uses(o);
+                w.out.str(String::from_fmt(f"{In(c)}").as_bytes())
+            },
+        }
+    };
+    w.out.close(b']')
+}
+
+// Tells of `c`, supplied for a frame, where its `alloc` may not be `tail` (R-FrameAlloc clause 13).
+fn frame(w: &Writer, c: Option<&CapArg>, what: Str, at: u32) with Fragment, Alloc {
+    if refuses(w, c) {
+        reject(f"{what} capability, whose `alloc` may not be `tail` (R-FrameAlloc clause 13)", at)
+    }
+}
+
+fn refuses(w: &Writer, c: Option<&CapArg>) -> Bool {
+    let Some(CapArg::Name(n, _)) = c else { return false };
+    if let Some(s) = w.cap(n) { s.refuses } else { false }
+}
+
+// Opens the variant `v` at `args`; `as_name`: written without parentheses.
+fn variant(ix: &Names, w: &mut Writer, v: &String, as_name: Bool, args: &Buf<Expr>, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    if let Some(i) = ix.variant_of(v) {
+        let (_, _, of) = heading(&ix.items[i]);
+        names(of);
+        if !ix.is_user(i) { reject(f"prelude enum `{of}`", at) }
+    };
+    w.ctor(ix, "variant", at);
+    w.out.field("v", v);
+    w.out.key("bare");
+    w.out.bool(as_name);
+    w.out.key("args");
+    exprs(ix, w, args, at)
+}
+
+// Opens the literal of the struct `n`. One without fields has a constructor of its own.
+fn struct_lit(ix: &Names, w: &mut Writer, n: &String, fs: &Buf<FieldInit>, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    names(n);
+    if ix.left_out(n, Sort::Struct) { reject(f"prelude struct `{n}`", at) };
+    let has_fields = if let Some(d) = ix.struct_named(n) { !d.fields.is_empty() } else { false };
+    if fs.is_empty() && !has_fields {
+        w.ctor(ix, "structLit", at);
+        w.out.field("name", n);
+        return
+    };
+    w.ctor(ix, "fieldLit", at);
+    w.out.field("name", n);
+    w.out.key("fields");
+    w.out.open(b'[');
+    for f in fs { lined(ix, w, &f.name, f.line) };
+    w.out.close(b']');
+    w.out.key("args");
+    w.out.open(b'[');
+    for f in fs { expr(ix, w, &f.value, nearest(f.line, at)) };
+    w.out.close(b']')
+}
+
+// `["n",line]`.
+pub fn lined(ix: &Names, w: &mut Writer, n: &String, at: u32) with Alloc, Panic {
+    w.out.open(b'[');
+    w.out.str(n.as_bytes());
+    w.out.line(ix.line(at));
+    w.out.close(b']')
+}
+
+// A constructor whose one field is the expression or the block `k`.
+fn one(ix: &Names, w: &mut Writer, ctor: Str, k: Str, e: &Expr, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    w.ctor(ix, ctor, at);
+    w.out.key(k);
+    expr(ix, w, e, at);
+    w.out.end()
+}
+
+fn one_place(ix: &Names, w: &mut Writer, ctor: Str, k: Str, p: &Expr, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    w.ctor(ix, ctor, at);
+    w.out.key(k);
+    place(ix, w, p, at);
+    w.out.end()
+}
+
+fn one_name(ix: &Names, w: &mut Writer, ctor: Str, k: Str, n: &String, at: u32) with Alloc, Panic {
+    w.ctor(ix, ctor, at);
+    w.out.field(k, n);
+    w.out.end()
+}
+
+fn expr(ix: &Names, w: &mut Writer, e: &Expr, around: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    let (e, at) = placed(e, around);
+    match e {
+        Expr::Call(c) => call(ix, w, e, c, at),
+        Expr::With(h) => with_(ix, w, h, at),
+        Expr::At(_, _) => (),
+        Expr::Unit => unit(ix, w, at),
+        Expr::Int(n) => {
+            w.ctor(ix, "int", at);
+            w.out.key("n");
+            w.out.int(*n);
+            w.out.end()
+        },
+        Expr::IntLit(_, Some(t)) => reject(f"`{t.name()}` literal", at),
+        Expr::IntLit(_, None) => reject("fixed-width integer literal", at),
+        Expr::FloatLit(_, _) => reject("float literal", at),
+        Expr::Char(_) => reject("character literal", at),
+        Expr::ByteStr(_) => reject("byte string literal", at),
+        Expr::Uninit => reject("uninitialised `let`", at),
+        Expr::Const(n) => constant(ix, w, n, at),
+        Expr::Bool(b) => boolean(ix, w, *b, at),
+        Expr::Str(s) => text(ix, w, s, at),
+        Expr::Var(x) if ix.variant_of(x).is_some() => {
+            variant(ix, w, x, true, &Buf::new(), at);
+            w.out.end()
+        },
+        // The field moves out and the rest is dropped.
+        Expr::Field(b, f) if !is_place(b) => {
+            w.ctor(ix, "project", at);
+            w.out.key("e");
+            expr(ix, w, b, at);
+            w.out.field("f", f);
+            w.out.end()
+        },
+        Expr::Var(_) | Expr::Field(_, _) | Expr::Deref(_, _) => {
+            w.ctor(ix, "read", at);
+            w.out.key("p");
+            place(ix, w, e, at);
+            w.out.end()
+        },
+        Expr::StructLit(l) => {
+            if !l.targs.is_empty() { targs(ix, w, "type argument", &l.targs, at) };
+            struct_lit(ix, w, &l.name, &l.fields, at);
+            w.out.end()
+        },
+        Expr::Borrow(_, x) if is_static(x, |n| ix.variant_of(n).is_some()) => {
+            reject("borrow of a constant", at)
+        },
+        Expr::Borrow(m, p) => {
+            one_place(ix, w, if m is Mutability::Mut { "borrowMut" } else { "borrow" }, "p", p, at)
+        },
+        Expr::Assign(p, v) => {
+            w.ctor(ix, "assign", at);
+            w.out.key("p");
+            place(ix, w, p, at);
+            w.out.key("e");
+            expr(ix, w, v, at);
+            w.out.end()
+        },
+        Expr::Perform(p) => {
+            let allocator = if let Some(s) = w.cap(&p.cap) {
+                is_allocator(&s.effect)
+            } else {
+                false
+            };
+            if allocator && !w.allocates { reject("allocator op", at) };
+            w.uses(&p.cap);
+            w.ctor(ix, "perform", at);
+            w.out.field("c", &p.cap);
+            w.out.field("op", &p.op);
+            w.out.key("args");
+            exprs(ix, w, &p.args, at);
+            w.out.end()
+        },
+        Expr::If(i) => {
+            w.ctor(ix, "if_", at);
+            w.out.key("c");
+            expr(ix, w, &i.cond, at);
+            w.out.key("t");
+            block(ix, w, &i.then, at);
+            w.out.key("e");
+            block(ix, w, &i.otherwise, at);
+            w.out.end()
+        },
+        Expr::New(n) => new_(ix, w, n, at),
+        Expr::Activate(a) => {
+            w.uses(&a.region);
+            w.ctor(ix, "activate", at);
+            w.out.field("o", &a.region);
+            w.out.key("body");
+            block(ix, w, &a.body, at);
+            w.out.end()
+        },
+        Expr::Destroy(d) => destroy_(ix, w, d, at),
+        Expr::Discard(x) => {
+            w.uses(x);
+            one_name(ix, w, "discard", "x", x, at)
+        },
+        Expr::Forget(x) => {
+            w.uses(x);
+            one_name(ix, w, "forget", "x", x, at)
+        },
+        Expr::Event(v) => one(ix, w, "event", "e", v, at),
+        Expr::Abort(v) => one(ix, w, "abort", "e", v, at),
+        Expr::Block(b) => block(ix, w, b, at),
+        Expr::OnAbort(o) => {
+            let Guard::Block(g) = &o.guard else {
+                // The guard's name is the last word of it.
+                reject("canonical `on_abort` guard", ix.end(at));
+                return expr(ix, w, &o.body, at)
+            };
+            w.ctor(ix, "onAbort", at);
+            w.out.key("e");
+            expr(ix, w, &o.body, at);
+            w.out.key("guard");
+            block(ix, w, g, at);
+            w.out.end()
+        },
+        Expr::Binary(op, a, b) => {
+            w.ctor(ix, "bin", at);
+            match binop(*op) {
+                Some(op) => {
+                    w.out.key("op");
+                    w.out.word(op)
+                },
+                None => reject("`*%`", at),
+            };
+            w.out.key("a");
+            expr(ix, w, a, at);
+            w.out.key("b");
+            expr(ix, w, b, at);
+            w.out.end()
+        },
+        Expr::Resume(k, v) => {
+            w.ctor(ix, "resume", at);
+            w.out.field("k", k);
+            w.out.key("e");
+            expr(ix, w, v, at);
+            w.out.end()
+        },
+        Expr::Cancel(k) => one_name(ix, w, "cancel", "k", k, at),
+        Expr::Match(mode, x, arms) => match_(ix, w, *mode, x, arms, at),
+        Expr::Hole(_, _) => skipped(ix, w, "typed hole", e, at),
+        Expr::Within(_) => skipped(ix, w, "`within` block", e, at),
+        Expr::Loop(_) => skipped(ix, w, "`loop`", e, at),
+        Expr::For(_) => skipped(ix, w, "`for`", e, at),
+        Expr::Return(_) => skipped(ix, w, "`return`", e, at),
+        Expr::Break(_, _) => skipped(ix, w, "`break`", e, at),
+        Expr::Continue(_) => skipped(ix, w, "`continue`", e, at),
+        Expr::Shield(_) => skipped(ix, w, "`shield`", e, at),
+        Expr::ArrayLit(_) => skipped(ix, w, "array literal", e, at),
+        Expr::Unsafe(_) => skipped(ix, w, "`unsafe`", e, at),
+        Expr::Par(_) => skipped(ix, w, "`par`", e, at),
+        Expr::Dyn(_) => skipped(ix, w, "`dyn` closure", e, at),
+        Expr::Closure(_) => skipped(ix, w, "closure", e, at),
+        Expr::WithCanon(_) => skipped(ix, w, "`canon` installation", e, at),
+        Expr::FieldLoop(_) => skipped(ix, w, "`comptime for`", e, at),
+        Expr::ReflectField(_, _) => skipped(ix, w, "reflected field `x.[f]`", e, at),
+        Expr::Reflect(_) => skipped(ix, w, "reflected name or index", e, at),
+        Expr::VariantMatch(_) => skipped(ix, w, "reflected `match`", e, at),
+        Expr::ReflectLit(_) | Expr::VariantLit(_) => skipped(ix, w, "reflected literal", e, at),
+        Expr::ReflectMatch(_) => skipped(ix, w, "`comptime match`", e, at),
+    }
+}
+
+fn boolean(ix: &Names, w: &mut Writer, b: Bool, at: u32) with Alloc, Panic {
+    w.ctor(ix, "bool", at);
+    w.out.key("b");
+    w.out.bool(b);
+    w.out.end()
+}
+
+fn text(ix: &Names, w: &mut Writer, s: &[u8], at: u32) with Alloc, Panic {
+    w.ctor(ix, "str", at);
+    w.out.key("s");
+    w.out.str(s);
+    w.out.end()
+}
+
+// A `const` is the literal of its value.
+fn constant(ix: &Names, w: &mut Writer, n: &String, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    names(n);
+    match w.constant(ix, n) {
+        Value::Unit => unit(ix, w, at),
+        Value::Bool(b) => boolean(ix, w, b, at),
+        Value::Int(i) => {
+            w.ctor(ix, "int", at);
+            w.out.key("n");
+            w.out.int(i);
+            w.out.end()
+        },
+        Value::Str(s) => text(ix, w, &s, at),
+        Value::Other | Value::Unknown => {
+            if let Some(c) = ix.const_named(n) {
+                reject(f"`const` `{n}` of type `{In(&c.ty)}`", at)
+            }
+        },
+        Value::Missing => reject(f"`const` `{n}` without a value", at),
+    }
+}
+
+fn binop(op: BinOp) -> Option<Str> {
+    match op {
+        BinOp::WrapAdd => Some("add"),
+        BinOp::WrapSub => Some("sub"),
+        BinOp::Lt => Some("lt"),
+        BinOp::Gt => Some("gt"),
+        BinOp::Le => Some("le"),
+        BinOp::Ge => Some("ge"),
+        BinOp::Eq => Some("eq"),
+        BinOp::WrapMul => None,
+    }
+}
+
+// Tells a call or a `with` that hands on its capabilities forever in new instances.
+fn grows(w: &Writer, at: u32) with Fragment, Alloc {
+    if w.growing.contains(&at) { reject("instance-growing recursion (W-Type clause 13)", at) }
+}
+
+fn call(ix: &Names, w: &mut Writer, e: &Expr, c: &Call, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    grows(w, at);
+    names(&c.callee);
+    if c.targs.iter().any(|t| lends_unbranded(t)) {
+        reject("type argument borrowing an unbranded tracked or pool owner", at)
+    };
+    // Type arguments are only a function's of the program, one a parameter.
+    let takes = 0usize;
+    if let Some(f) = ix.fn_named(&c.callee) {
+        for p in &f.tparams { if p.bound.sort is ParamSort::Type { takes += 1 } }
+    };
+    if c.targs.len() != takes {
+        if c.targs.is_empty() {
+            reject("type argument count", at)
+        } else {
+            targs(ix, w, "type argument", &c.targs, at)
+        }
+    };
+    if ix.is_builtin(&c.callee) { return builtin(ix, w, e, c, at) };
+    if ix.variant_of(&c.callee).is_some() {
+        if !c.caps.is_empty() { reject("variant with capabilities", at) };
+        variant(ix, w, &c.callee, false, &c.args, at);
+        return w.out.end()
+    };
+    callee_frame(ix, w, c);
+    w.ctor(ix, "call", at);
+    w.out.field("f", &c.callee);
+    w.out.key("targs");
+    w.out.open(b'[');
+    for t in &c.targs {
+        w.out.open(b'[');
+        ty(ix, w, t, at);
+        w.out.line(ix.line(at));
+        w.out.close(b']')
+    };
+    w.out.close(b']');
+    w.out.key("caps");
+    let f = ix.fn_named(&c.callee);
+    cap_args(w, &c.caps, at, |i| if let Some(f) = f { is_free(&f.caps, i) } else { false });
+    w.out.key("args");
+    exprs(ix, w, &c.args, at);
+    w.out.end()
+}
+
+// The `Alloc` a call supplies for its callee's frame (R-FrameAlloc clauses 5 and 14) may not refuse.
+// Only the check knows which calls supply one: those that may suspend, on a cycle of calls. So one
+// that refuses on what may be such a cycle, or for a closure, ends the work.
+fn callee_frame(ix: &Names, w: &Writer, c: &Call) with Alloc, Panic, Throw<String> {
+    let may = if let Some(f) = ix.fn_named(&c.callee) {
+        let i = f.caps.iter().position(|p| p.effect.eq_str("Alloc")) ?? return;
+        refuses(w, c.caps.as_slice().get(i)) && may_reenter(ix, &c.callee)
+    } else {
+        c.caps.iter().any(|a| refuses(w, Some(a)))
+    };
+    if may { throw(String::from_fmt(f"whether the frame of `{c.callee}` is allocated")) }
+}
+
+fn builtin(ix: &Names, w: &mut Writer, e: &Expr, c: &Call, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    let n = &c.callee;
+    let caps = c.caps.as_slice();
+    let args = c.args.as_slice();
+    let owner = n.eq_str("arena") || n.eq_str("tracked_arena") || n.eq_str("pool");
+    if owner {
+        let ([cap], []) = (caps, args) else { return skipped(ix, w, f"`{n}` arity", e, at) };
+        // The machine runs no clause of a backing in the middle of a refill or a release.
+        if w.allocates { return skipped(ix, w, "owner beside a user allocator handler", e, at) };
+        if n.eq_str("arena") {
+            let (CapArg::Name(o, _) | CapArg::Region(o, _, _)) = cap;
+            w.uses(o);
+            return one_name(ix, w, "arena", "c", &String::from_fmt(f"{In(cap)}"), at)
+        };
+        let CapArg::Name(o, _) = cap else { return reject(f"`{n}` over a region capability", at) };
+        w.uses(o);
+        // A release reads the glue of the values stored, which may reach a peer through a field of
+        // their home: R-RegionRef, which the model does not state.
+        if w.has_home {
+            return reject("tracked or pool owner beside a struct with a `home` field", at)
+        };
+        return one_name(ix, w, if n.eq_str("pool") { "pool" } else { "tracked" }, "c", o, at)
+    };
+    if n.eq_str("alloc_ref") || n.eq_str("leak_ref") {
+        if let ([], [o, v]) = (caps, args) {
+            owner_operand(w, o, at);
+            w.ctor(ix, "allocRef", at);
+            w.out.key("leak");
+            w.out.bool(n.eq_str("leak_ref"));
+            w.out.key("o");
+            place(ix, w, o, at);
+            w.out.key("e");
+            expr(ix, w, v, at);
+            return w.out.end()
+        }
+    };
+    if let Some(op) = pool_op(n) { return generational(ix, w, op, c, at) };
+    if !caps.is_empty() { reject(f"`{n}` with capabilities", at) };
+    if ix.variant_of(n).is_some() {
+        variant(ix, w, n, false, &c.args, at);
+        return w.out.end()
+    };
+    match (n.as_bytes(), args) {
+        (b"coin", []) => {
+            w.ctor(ix, "coin", at);
+            w.out.end()
+        },
+        (b"queue", []) => {
+            w.ctor(ix, "queue", at);
+            w.out.end()
+        },
+        (b"push", [q, k]) => {
+            let (x, k_at) = placed(k, at);
+            let Expr::Var(k) = x else { return skipped(ix, w, "`push` of a temporary", e, k_at) };
+            w.ctor(ix, "push", at);
+            w.out.key("q");
+            place(ix, w, q, at);
+            w.out.field("k", k);
+            w.out.end()
+        },
+        (b"pop", [q]) => one_place(ix, w, "pop", "q", q, at),
+        (b"drop_empty", [q]) => one_place(ix, w, "dropEmpty", "q", q, at),
+        (b"coin" | b"queue" | b"push" | b"pop" | b"drop_empty", _) => {
+            skipped(ix, w, f"`{n}` arity", e, at)
+        },
+        _ => skipped(ix, w, f"`{n}()`", e, at),
+    }
+}
+
+enum PoolOp: forget copy {
+    New,
+    Get,
+    Set,
+    Free,
+    Live,
+}
+
+fn pool_op(n: &String) -> Option<PoolOp> {
+    match n.as_bytes() {
+        b"gen_new" => Some(PoolOp::New),
+        b"gen_get" => Some(PoolOp::Get),
+        b"gen_set" => Some(PoolOp::Set),
+        b"gen_free" => Some(PoolOp::Free),
+        b"gen_live" => Some(PoolOp::Live),
+        _ => None,
+    }
+}
+
+// An operation of a pool (R-GenCheck): its owner is a place, and its `Panic` one name or none, which
+// is `""`.
+fn generational(ix: &Names, w: &mut Writer, op: PoolOp, c: &Call, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    let n = &c.callee;
+    let pa = match c.caps.as_slice() {
+        [] => String::new(),
+        [CapArg::Name(p, _)] if op is PoolOp::Get | PoolOp::Set | PoolOp::Free => p.clone(),
+        _ => {
+            reject(f"`{n}` capabilities", at);
+            String::new()
+        },
+    };
+    w.uses(&pa);
+    let (ctor, first, rest): (Str, Str, Str) = match (op, c.args.len()) {
+        (PoolOp::New, 2) => ("genNew", "o", "e"),
+        (PoolOp::Get, 1) => ("genGet", "g", ""),
+        (PoolOp::Set, 2) => ("genSet", "g", "v"),
+        (PoolOp::Free, 2) => ("genFree", "o", "g"),
+        (PoolOp::Live, 2) => ("genLive", "o", "g"),
+        _ => {
+            reject(f"`{n}` arity", at);
+            return exprs(ix, w, &c.args, at)
+        },
+    };
+    w.ctor(ix, ctor, at);
+    if op is PoolOp::Get | PoolOp::Set | PoolOp::Free { w.out.field("pa", &pa) };
+    for x in &c.args, i in 0.. {
+        if i == 0 && first == "o" {
+            let (_, x_at) = placed(x, at);
+            if !is_place(x) {
+                reject("owner operand other than a place", x_at);
+                expr(ix, w, x, at);
+                continue
+            };
+            owner_operand(w, x, at);
+            w.out.key("o");
+            place(ix, w, x, at)
+        } else {
+            w.out.key(if i == 0 { first } else { rest });
+            expr(ix, w, x, at)
+        }
+    };
+    w.out.end()
+}
+
+// Tells an owner reached through a parameter that borrows one without a brand.
+fn owner_operand(w: &Writer, o: &Expr, around: u32) with Fragment, Alloc {
+    let (e, at) = placed(o, around);
+    while let Expr::Field(b, _) | Expr::Deref(b, _) = e { e = bare(b) };
+    if let Expr::Var(x) = e {
+        if w.owner_params.contains(x) {
+            reject("owner operand through a parameter borrowing a tracked or pool owner", at)
+        }
+    }
+}
+
+fn with_(ix: &Names, w: &mut Writer, h: &WithExpr, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    grows(w, at);
+    if !h.targs.is_empty() { targs(ix, w, "type argument", &h.targs, at) };
+    names(&h.handler);
+    if ix.left_out(&h.handler, Sort::Handler) { reject(f"prelude handler `{h.handler}`", at) };
+    let d = ix.handler_named(&h.handler);
+    if let Some(d) = d {
+        if nests(d) {
+            // The clauses' frames come from the first `Alloc` (R-FrameAlloc clauses 6, 8 and 14).
+            if let Some(i) = d.caps.iter().position(|c| c.effect.eq_str("Alloc")) {
+                frame(w, h.caps.as_slice().get(i), "a nested clause frame's", at)
+            }
+        }
+    };
+    binder(ix, &h.cap, at);
+    w.installs = true;
+    w.ctor(ix, "with_", at);
+    w.out.field("c", &h.cap);
+    w.out.field("h", &h.handler);
+    w.out.key("caps");
+    cap_args(w, &h.caps, at, |i| if let Some(d) = d { is_free(&d.caps, i) } else { false });
+    w.out.key("args");
+    exprs(ix, w, &h.args, at);
+    let (effect, refuses) = match d {
+        Some(d) => (d.effect.clone(), refusing(d)),
+        None => (String::new(), false),
+    };
+    w.scope.push(InScope { name: h.cap.clone(), effect, refuses });
+    w.out.key("body");
+    block(ix, w, &h.body, at);
+    w.scope.pop();
+    w.out.end()
+}
+
+fn nests(d: &HandlerDecl) -> Bool {
+    d.clauses.iter().any(|c| drives_apart(&c.body))
+}
+
+fn new_(ix: &Names, w: &mut Writer, n: &NewExpr, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    if !n.targs.is_empty() { targs(ix, w, "type argument", &n.targs, at) };
+    let (CapArg::Name(c, _) | CapArg::Region(c, _, _)) = &n.cap;
+    w.uses(c);
+    w.ctor(ix, "new", at);
+    w.out.key("c");
+    w.out.str(String::from_fmt(f"{In(&n.cap)}").as_bytes());
+    w.out.key("e");
+    match &n.init {
+        NewInit::Struct(fs) => {
+            struct_lit(ix, w, &n.name, fs, at);
+            w.out.end()
+        },
+        NewInit::Variant(None) => {
+            variant(ix, w, &n.name, true, &Buf::new(), at);
+            w.out.end()
+        },
+        NewInit::Variant(Some(xs)) => {
+            variant(ix, w, &n.name, false, xs, at);
+            w.out.end()
+        },
+        NewInit::Value(v) => {
+            reject("`new[c] (e)`", at);
+            expr(ix, w, v, at)
+        },
+    };
+    w.out.end()
+}
+
+fn destroy_(ix: &Names, w: &mut Writer, d: &DestroyExpr, at: u32) with Fragment, Alloc, Panic {
+    w.uses(&d.var);
+    match &d.caps {
+        None => w.ctor(ix, "destroy", at),
+        Some(cs) => {
+            w.ctor(ix, "destroyCaps", at);
+            w.out.key("caps");
+            // What it destroys is not known here: the glue of any struct of the program's.
+            cap_args(w, cs, at, |i| ix.glue_frees(i))
+        },
+    };
+    w.out.field("x", &d.var);
+    w.out.end()
+}
+
+// The model has one variant an arm: an arm of several, which bind nothing, is written once for each.
+fn match_(ix: &Names, w: &mut Writer, mode: MatchMode, x: &Expr, arms: &Buf<MatchArm>, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    'found: for a in arms {
+        for p in &a.pats {
+            if ix.struct_named(&p.variant).is_some() {
+                reject("`match` taking a struct apart", nearest(a.line, at));
+                break 'found
+            }
+        }
+    };
+    w.ctor(ix, "match_", at);
+    w.out.key("borrow");
+    let (_, x_at) = placed(x, at);
+    match mode {
+        MatchMode::Value => {
+            w.out.null();
+            w.out.key("e");
+            expr(ix, w, x, at)
+        },
+        MatchMode::Borrow(_) if !is_place(x) => {
+            reject("`match` borrowing a temporary", x_at);
+            w.out.key("e");
+            expr(ix, w, x, at)
+        },
+        MatchMode::Borrow(m) => {
+            w.out.bool(m is Mutability::Mut);
+            w.out.key("e");
+            one_place(ix, w, "read", "p", x, x_at)
+        },
+    };
+    w.out.key("pats");
+    w.out.open(b'[');
+    for a in arms { for p in &a.pats { pattern(ix, w, p, nearest(a.line, at)) } };
+    w.out.close(b']');
+    w.out.key("bodies");
+    w.out.open(b'[');
+    for a in arms { for _ in &a.pats { expr(ix, w, &a.body, nearest(a.line, at)) } };
+    w.out.close(b']');
+    w.out.end()
+}
+
+fn pattern(ix: &Names, w: &mut Writer, p: &VariantPat, at: u32) with Fragment, Alloc, Panic {
+    if let Some(i) = ix.variant_of(&p.variant) { names(heading(&ix.items[i]).2) };
+    w.out.open(b'{');
+    w.out.field("variant", &p.variant);
+    w.out.key("binders");
+    w.out.open(b'[');
+    for b in &p.binders {
+        if !b.eq_str("_") { binder(ix, b, at) };
+        lined(ix, w, b, at)
+    };
+    w.out.close(b']');
+    w.line(ix, "line", at);
+    w.out.close(b'}')
+}

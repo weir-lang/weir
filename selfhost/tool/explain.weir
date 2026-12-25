@@ -1,0 +1,208 @@
+// `weir explain`: the statement of the rule a diagnostic names, cut from the documents that state it,
+// and a program it refuses. An `R-` or `W-` rule is a paragraph of docs/core.md that opens with its
+// name, or a clause of one; an `S-` rule is a row of a table of docs/surface.md; the programs are
+// docs/rule-examples.md's.
+use std::buf::{Buf};
+use std::string::{Display, Fmt, String, eprintln, print, println, put_utf8_lossy};
+use std::test::{assert_eq};
+use tool::exit::{Exit};
+use tool::files::{Files};
+use tool::home::{own_text};
+
+enum Place: forget copy {
+    Core,
+    // Of the rule it is a clause of.
+    Clause(&[u8]),
+    Surface,
+}
+
+struct Statement: forget copy {
+    name: &[u8],
+    // The sentence that states the rule, or what one of the surface is reported for.
+    summary: &[u8],
+    clauses: &[u8],
+    place: Place,
+}
+
+impl Display for Statement {
+    fn fmt(&self) with Fmt {
+        let s = *self;
+        put_utf8_lossy(s.name);
+        if s.place is Place::Surface { ". Reported for: ".fmt() } else { ". ".fmt() };
+        put_utf8_lossy(s.summary);
+        "\n".fmt();
+        if !s.clauses.is_empty() {
+            put_utf8_lossy(s.clauses);
+            "\n".fmt()
+        };
+        "\nStated in ".fmt();
+        match s.place {
+            Place::Core => "docs/core.md §3.\n".fmt(),
+            Place::Clause(of) => f"docs/core.md §3, as a clause of {of}: weir explain {of}\n".fmt(),
+            Place::Surface => "docs/surface.md §12.\n".fmt(),
+        }
+    }
+}
+
+// Prints the rule `name`, or without one the first sentence of each.
+pub fn explain(name: Option<Buf<u8>>) -> Exit with Files, Env, Alloc {alloc: tail}, Stdout, Stderr {
+    let (core, surface) = match (own_text("docs/core.md"), own_text("docs/surface.md")) {
+        (Ok(c), Ok(s)) => (c, s),
+        (Err(why), _) | (_, Err(why)) => {
+            eprintln(f"weir: {why}");
+            return Exit::Refused
+        },
+    };
+    let all = statements(&core, &surface);
+    let Some(name) = name else {
+        for s in &all {
+            let (first, _) = s.summary.split_once_str(b". ") ?? (s.summary, b"");
+            let whole = first.len() == s.summary.len();
+            print(f"{s.name:<18} {first}");
+            println(if whole { "" } else { "." })
+        };
+        return Exit::Done
+    };
+    let known = false;
+    for s in &all {
+        if s.name != name.as_bytes() { continue };
+        print(s);
+        known = true;
+        break
+    };
+    if !known {
+        eprintln(
+            f"weir: no rule `{name}`: a diagnostic names its rule in `error[…]`, and `weir explain --list` prints every rule",
+        );
+        return Exit::Refused
+    };
+    if let Ok(text) = own_text("docs/rule-examples.md") {
+        if let Some((program, said)) = example(&text, &name) {
+            print(
+                f"\nExample, saved as `example.weir`:\n\n```weir\n{program}\n```\n\n`weir check example.weir` prints:\n\n```text\n{said}\n```\n",
+            )
+        }
+    };
+    Exit::Done
+}
+
+// The name of every rule, as `weir explain --list` prints them.
+pub fn rule_names() -> Result<Buf<Buf<u8>>, String> with Files, Env, Alloc {
+    let (core, surface) = (own_text("docs/core.md")?, own_text("docs/surface.md")?);
+    let out: Buf<Buf<u8>> = Buf::new();
+    for s in &statements(&core, &surface) { out.push(Buf::from_slice(s.name)) };
+    Ok(out)
+}
+
+// The paragraphs of `core` in order, then the clauses that name a rule, then the rows of `surface`.
+fn statements(core: &[u8], surface: &[u8]) -> Buf<Statement> with Alloc {
+    // What follows is on the corpus, the monitors and the kernel model, which name rules too.
+    let (stated, _) = core.split_once_str(b"\n## 5. ") ?? (core, b"");
+    let out: Buf<Statement> = Buf::new();
+    let rest = stated;
+    while let Some((line, after)) = next_line(rest) {
+        rest = after;
+        let Some((name, summary)) = opens(line) else { continue };
+        let text = body(name, &mut rest);
+        out.push(Statement { name, summary, clauses: text, place: Place::Core })
+    };
+    let within: Option<&[u8]> = None;
+    for line in stated.lines() {
+        if let Some((rule, _)) = opens(line) { within = Some(rule) };
+        if let (Some((name, summary)), Some(of)) = (clause(line), within) {
+            out.push(Statement { name, summary, clauses: b"", place: Place::Clause(of) })
+        }
+    };
+    for line in surface.lines() {
+        if let Some((name, summary)) = row(line) {
+            out.push(Statement { name, summary, clauses: b"", place: Place::Surface })
+        }
+    };
+    out
+}
+
+// The first line of `text`, its newline aside, and what follows.
+fn next_line(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    if text.is_empty() { return None };
+    text.split_once(b'\n').or(Some((text, b"")))
+}
+
+// The clauses of the paragraph of `name`, which `rest` starts after the first line of: through its
+// `Sources:` line, where it has one before the next paragraph. `rest` is then what follows them.
+fn body(name: &[u8], rest: &mut &[u8]) -> &[u8] {
+    let from = *rest;
+    let (at, own, still) = (0usize, 0usize, true);
+    let sourced = false;
+    while let Some((line, after)) = next_line(*rest) {
+        if opens(line).is_some() || line.starts_with(b"#") { break };
+        *rest = after;
+        at = from.len() -| after.len();
+        // One with no such line is the lines that open with its name.
+        still = still && (line.trim().is_empty() || line.starts_with(name));
+        if still { own = at };
+        if line.starts_with(b"Sources:") {
+            sourced = true;
+            break
+        }
+    };
+    let end = if sourced { at } else { own };
+    (if end <= from.len() { &from[..end] } else { from }).trim_end()
+}
+
+// `text` parted after the name of a rule it starts with, one of a kind of `kinds`.
+fn named(text: &[u8], kinds: &[u8]) -> Option<(&[u8], &[u8])> {
+    let [kind, b'-', ..] = text else { return None };
+    if !kinds.contains(kind) { return None };
+    let end = text.iter().position(|c| !(*c is b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-'))?;
+    if text.len() < end { return None };
+    Some((&text[..end], &text[end..]))
+}
+
+// `**R-Name.** …` or `**R-Name (decision N).** …`: the rule, and its first sentence.
+fn opens(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (name, rest) = named(line.strip_prefix(b"**")?, b"RW")?;
+    if !rest.starts_with(b".") && !rest.starts_with(b" (") { return None };
+    let (_, summary) = rest.split_once_str(b"**")?;
+    Some((name, summary.trim()))
+}
+
+// `2. **R-Name:** …`.
+fn clause(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (number, rest) = line.split_once_str(b". **")?;
+    if number.is_empty() || !number.iter().all(|c| *c is b'0'..=b'9') { return None };
+    let (name, rest) = named(rest, b"RW")?;
+    Some((name, rest.strip_prefix(b":**")?.trim()))
+}
+
+// ``| `S-Name` | … |``.
+fn row(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (name, rest) = named(line.strip_prefix(b"| `")?, b"S")?;
+    let rest = rest.strip_prefix(b"` | ")?;
+    Some((name, rest.strip_suffix(b" |") ?? rest))
+}
+
+// The program of the section `## <rule>`, and what `weir check` prints for it.
+fn example(text: &[u8], rule: &[u8]) -> Option<(&[u8], &[u8])> {
+    for section in text.split_str(b"\n## ") {
+        let (name, rest) = section.split_once(b'\n') ?? continue;
+        if name != rule { continue };
+        let (_, rest) = rest.split_once_str(b"\n```weir\n")?;
+        let (program, rest) = rest.split_once_str(b"\n```\n")?;
+        let (_, rest) = rest.split_once_str(b"\n```text\n")?;
+        let (said, _) = rest.split_once_str(b"\n```\n")?;
+        return Some((program, said))
+    };
+    None
+}
+
+#[test]
+fn a_rule_ends_at_its_sources() with Alloc, Panic {
+    let core = b"# x\n**R-A.** First. More.\n1. One.\n2. **R-A-B:** a clause.\n\nSources: 1.\nnot it\n**W-C (decision 4).** Third.\nW-C says so.\nother\n\n## 5. no\n**R-D.** gone\n";
+    let all = statements(core, b"| `S-E` | a thing |\n");
+    let shown = String::new();
+    for s in &all { shown.push_fmt(f"{s.name}|{s.summary}|{s.clauses.len()};") };
+    assert_eq(
+        shown.as_bytes(),
+        b"R-A|First. More.|44;W-C|Third.|12;R-A-B|a clause.|0;S-E|a thing|0;",
+    )
+}

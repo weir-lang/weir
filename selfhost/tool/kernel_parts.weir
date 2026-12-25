@@ -1,0 +1,255 @@
+// What an expression is, read off how it is written: its parts, whether it is a place or a constant,
+// and where a clause drives a continuation.
+use std::string::{String};
+use builtin::{Arith, Array, Float, Op};
+use ast::{Block, Expr, Guard, NewInit, Stmt, bare};
+
+pub enum Part: copy {
+    Expr(&Expr),
+    Block(&Block),
+}
+
+// `e` without its place, and that place, or `around` where it starts as the expression around it does.
+pub fn placed(e: &Expr, around: u32) -> (&Expr, u32) {
+    match e {
+        Expr::At(at, x) => placed(x, *at),
+        _ => (e, around),
+    }
+}
+
+// The parts directly inside `p`, in the order they are evaluated: a closure's `move(…)` guards come
+// before its body.
+pub fn parts(p: Part, f: fn(Part)) {
+    let e = match p {
+        Part::Block(b) => {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let(l) => f(Part::Expr(&l.init)),
+                    Stmt::Expr(x) => f(Part::Expr(x)),
+                }
+            };
+            if let Some(t) = &b.tail { f(Part::Expr(t)) };
+            return
+        },
+        Part::Expr(e) => bare(e),
+    };
+    match e {
+        Expr::StructLit(l) => for i in &l.fields { f(Part::Expr(&i.value)) },
+        Expr::New(n) => match &n.init {
+            NewInit::Struct(fs) => for i in fs { f(Part::Expr(&i.value)) },
+            NewInit::Variant(Some(xs)) => for x in xs { f(Part::Expr(x)) },
+            NewInit::Variant(None) => (),
+            NewInit::Value(x) => f(Part::Expr(x)),
+        },
+        Expr::Field(x, _)
+        | Expr::ReflectField(x, _)
+        | Expr::Borrow(_, x)
+        | Expr::Deref(x, _)
+        | Expr::Event(x)
+        | Expr::Resume(_, x)
+        | Expr::Abort(x)
+        | Expr::Return(Some(x))
+        | Expr::Break(_, Some(x)) => f(Part::Expr(x)),
+        Expr::Dyn(d) => f(Part::Expr(&d.closure)),
+        Expr::Assign(a, b) | Expr::Binary(_, a, b) => {
+            f(Part::Expr(a));
+            f(Part::Expr(b))
+        },
+        Expr::Call(c) => for x in &c.args { f(Part::Expr(x)) },
+        Expr::Perform(c) => for x in &c.args { f(Part::Expr(x)) },
+        Expr::ArrayLit(xs) => for x in xs { f(Part::Expr(x)) },
+        Expr::If(i) => {
+            f(Part::Expr(&i.cond));
+            f(Part::Block(&i.then));
+            f(Part::Block(&i.otherwise))
+        },
+        Expr::With(w) => {
+            for x in &w.args { f(Part::Expr(x)) };
+            f(Part::Block(&w.body))
+        },
+        Expr::Par(p) => {
+            f(Part::Expr(&p.n));
+            f(Part::Block(&p.body))
+        },
+        Expr::For(l) => {
+            f(Part::Expr(&l.lo));
+            f(Part::Expr(&l.hi));
+            f(Part::Block(&l.body))
+        },
+        Expr::Activate(a) => f(Part::Block(&a.body)),
+        Expr::Loop(l) => f(Part::Block(&l.body)),
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => f(Part::Block(b)),
+        Expr::Within(w) => f(Part::Block(&w.body)),
+        Expr::WithCanon(w) => f(Part::Block(&w.body)),
+        Expr::FieldLoop(l) => f(Part::Block(&l.body)),
+        Expr::ReflectLit(l) => f(Part::Block(&l.value)),
+        Expr::Closure(c) => {
+            for m in &c.moves { if let Some(Guard::Block(b)) = &m.guard { f(Part::Block(b)) } };
+            f(Part::Block(&c.body))
+        },
+        Expr::OnAbort(o) => {
+            f(Part::Expr(&o.body));
+            if let Guard::Block(b) = &o.guard { f(Part::Block(b)) }
+        },
+        Expr::Match(_, x, arms) => {
+            f(Part::Expr(x));
+            for a in arms { f(Part::Expr(&a.body)) }
+        },
+        Expr::VariantMatch(m) | Expr::ReflectMatch(m) => {
+            f(Part::Expr(&m.scrutinee));
+            f(Part::Expr(&m.then));
+            if let Some(x) = &m.otherwise { f(Part::Expr(x)) }
+        },
+        Expr::At(_, _)
+        | Expr::Unit
+        | Expr::Int(_)
+        | Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::Bool(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::ByteStr(_)
+        | Expr::Const(_)
+        | Expr::Var(_)
+        | Expr::Discard(_)
+        | Expr::Forget(_)
+        | Expr::Destroy(_)
+        | Expr::Cancel(_)
+        | Expr::Return(None)
+        | Expr::Break(_, None)
+        | Expr::Continue(_)
+        | Expr::Hole(_, _)
+        | Expr::Reflect(_)
+        | Expr::VariantLit(_)
+        | Expr::Uninit => (),
+    }
+}
+
+// Whether `e` names storage; any other expression is evaluated into a temporary.
+pub fn is_place(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Var(_) => true,
+        Expr::Field(b, _) | Expr::ReflectField(b, _) | Expr::Deref(b, _) => is_place(b),
+        _ => false,
+    }
+}
+
+// Whether a borrow of `e` is of the one copy the program keeps (W-Const clause 7): a constant whose
+// `array_repeat`s make no table of more than `REPEATED` elements, of `const`s, or of a named length.
+// `variant` says which names are variants.
+pub fn is_static(e: &Expr, variant: fn(&String) -> Bool) -> Bool {
+    is_constant(e, variant) && fits(e, 1)
+}
+
+const REPEATED: u64 = 1 << 16;
+
+fn is_constant(e: &Expr, variant: fn(&String) -> Bool) -> Bool {
+    match bare(e) {
+        Expr::Unit
+        | Expr::Int(_)
+        | Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::Bool(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::ByteStr(_)
+        | Expr::Const(_) => true,
+        Expr::Field(b, _) => is_const_path(b),
+        Expr::Var(n) => variant(n),
+        Expr::ArrayLit(xs) => {
+            for x in xs { if !is_constant(x, variant) { return false } };
+            true
+        },
+        Expr::StructLit(l) => {
+            for i in &l.fields { if !is_constant(&i.value, variant) { return false } };
+            true
+        },
+        Expr::Call(c) => {
+            let n = &c.callee;
+            let made = n.eq_str(Op::Array(Array::Empty).name())
+                || n.eq_str(Op::Array(Array::Repeat).name())
+                || n.eq_str(Op::Arith(Arith::SubProved).name())
+                || n.eq_str(Op::Float(Float::Neg).name())
+                || variant(n);
+            if !made || !c.caps.is_empty() { return false };
+            for x in &c.args { if !is_constant(x, variant) { return false } };
+            true
+        },
+        _ => false,
+    }
+}
+
+fn is_const_path(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Const(_) => true,
+        Expr::Field(b, _) => is_const_path(b),
+        _ => false,
+    }
+}
+
+// Whether the constant `e`, written `times` times, stays within `REPEATED`.
+fn fits(e: &Expr, times: u64) -> Bool {
+    match bare(e) {
+        Expr::Const(_) | Expr::Field(_, _) => times == 1,
+        Expr::ArrayLit(xs) => xs.iter().all(|x| fits(x, times)),
+        Expr::StructLit(l) => l.fields.iter().all(|i| fits(&i.value, times)),
+        Expr::Call(c) if c.callee.eq_str(Op::Array(Array::Repeat).name()) => {
+            let [x, n] = c.args.as_slice() else { return false };
+            let n = match bare(n) {
+                Expr::IntLit(n, _) => *n,
+                Expr::Int(n) => u64::try_from(*n) ?? return false,
+                _ => return false,
+            };
+            n *| times <= REPEATED && fits(x, n.max(2))
+        },
+        Expr::Call(c) => c.args.iter().all(|x| fits(x, times)),
+        _ => true,
+    }
+}
+
+// Whether the clause body `b` resumes or cancels outside its tail position and outside closures, so
+// that the clause's frame is there while its handler's clauses may run again (R-FrameAlloc clauses 6
+// and 8).
+pub fn drives_apart(b: &Block) -> Bool {
+    drives(Part::Block(b), true)
+}
+
+fn drives(p: Part, tail: Bool) -> Bool {
+    let found = false;
+    match p {
+        Part::Block(b) => {
+            for s in &b.stmts {
+                found |= match s {
+                    Stmt::Let(l) => drives(Part::Expr(&l.init), false),
+                    Stmt::Expr(x) => drives(Part::Expr(x), false),
+                }
+            };
+            if let Some(t) = &b.tail { found |= drives(Part::Expr(t), tail) }
+        },
+        Part::Expr(e) => match bare(e) {
+            Expr::Closure(_) => (),
+            Expr::Resume(_, x) => found = !tail || drives(Part::Expr(x), false),
+            Expr::Cancel(_) => found = !tail,
+            Expr::Return(Some(x)) => found = drives(Part::Expr(x), true),
+            Expr::Block(_) | Expr::Shield(_) | Expr::Unsafe(_) | Expr::Within(_) => {
+                parts(p, |q| { found |= drives(q, tail) })
+            },
+            Expr::If(i) => {
+                found = drives(Part::Expr(&i.cond), false)
+                    || drives(Part::Block(&i.then), tail)
+                    || drives(Part::Block(&i.otherwise), tail)
+            },
+            Expr::Match(_, x, arms) => {
+                found = drives(Part::Expr(x), false)
+                    || arms.iter().any(|a| drives(Part::Expr(&a.body), tail))
+            },
+            Expr::VariantMatch(m) => {
+                found = drives(Part::Expr(&m.scrutinee), false)
+                    || drives(Part::Expr(&m.then), tail);
+                if let Some(x) = &m.otherwise { found |= drives(Part::Expr(x), tail) }
+            },
+            _ => parts(p, |q| { found |= drives(q, false) }),
+        },
+    };
+    found
+}

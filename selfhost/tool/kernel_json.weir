@@ -1,0 +1,140 @@
+// The JSON `weir kernel` prints: the encoding of the model's syntax (model/KW/Syntax.lean) that Lean's
+// derived `FromJson` reads. A constructor with fields is an object of one key, `{"name":{…}}`.
+use std::buf::{Buf};
+use std::bytes::{put_int, put_uint};
+use std::string::{String};
+use std::test::{assert_eq};
+
+pub struct Json {
+    pub text: Buf<u8>,
+}
+
+impl Json {
+    pub fn new() -> Json with Alloc {
+        Json { text: Buf::new() }
+    }
+
+    // A comma before each value but the first of a list or an object and a key's own.
+    fn sep(&mut self) with Alloc {
+        if !(self.text.last().copied() is None | Some(b'{' | b'[' | b':')) { self.text.push(b',') }
+    }
+
+    pub fn key(&mut self, k: Str) with Alloc {
+        self.sep();
+        self.text.push(b'"');
+        self.text.extend_from_str(k);
+        self.text.extend_from_str("\":")
+    }
+
+    // A string of UTF-8.
+    pub fn str(&mut self, s: &[u8]) with Alloc {
+        self.sep();
+        self.text.push(b'"');
+        for &b in s {
+            let short = match b {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                0x08 => "\\b",
+                0x0C => "\\f",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                0..=0x1F => {
+                    self.text.extend_from_str("\\u00");
+                    self.text.push(b'0' +% (b >> 4));
+                    let low = b & 15;
+                    self.text.push(if low < 10 { b'0' +% low } else { b'a' +% (low -% 10) });
+                    continue
+                },
+                _ => {
+                    self.text.push(b);
+                    continue
+                },
+            };
+            self.text.extend_from_str(short)
+        };
+        self.text.push(b'"')
+    }
+
+    // A constructor without fields, or a word.
+    pub fn word(&mut self, w: Str) with Alloc {
+        self.str(w.as_bytes())
+    }
+
+    pub fn int(&mut self, n: Int) with Alloc {
+        self.sep();
+        put_int(&mut self.text, n)
+    }
+
+    pub fn uint(&mut self, n: u64) with Alloc {
+        self.sep();
+        put_uint(&mut self.text, n)
+    }
+    pub fn line(&mut self, n: u32) with Alloc {
+        self.sep();
+        put_uint(&mut self.text, u64::from(n))
+    }
+
+    pub fn bool(&mut self, b: Bool) with Alloc {
+        self.sep();
+        self.text.extend_from_str(if b { "true" } else { "false" })
+    }
+
+    pub fn null(&mut self) with Alloc {
+        self.sep();
+        self.text.extend_from_str("null")
+    }
+
+    // The string `s`, or null where there is none.
+    pub fn maybe(&mut self, s: &Option<String>) with Alloc {
+        match s {
+            Some(s) => self.str(s.as_bytes()),
+            None => self.null(),
+        }
+    }
+
+    // `"k":"s"`.
+    pub fn field(&mut self, k: Str, s: &String) with Alloc {
+        self.key(k);
+        self.str(s.as_bytes())
+    }
+
+    pub fn open(&mut self, c: u8) with Alloc {
+        self.sep();
+        self.text.push(c)
+    }
+
+    pub fn close(&mut self, c: u8) with Alloc {
+        self.text.push(c)
+    }
+
+    // Opens the constructor `name`, for its fields and then `end`.
+    pub fn ctor(&mut self, name: Str) with Alloc {
+        self.open(b'{');
+        self.key(name);
+        self.open(b'{')
+    }
+
+    pub fn end(&mut self) with Alloc {
+        self.text.extend_from_str("}}")
+    }
+}
+
+#[test]
+fn commas_and_escapes() with Alloc, Panic {
+    let j = Json::new();
+    j.ctor("seq");
+    j.key("line");
+    j.line(3);
+    j.key("xs");
+    j.open(b'[');
+    j.str(b"a\"\n\x1f");
+    j.int(-4);
+    j.null();
+    j.close(b']');
+    j.end();
+    assert_eq(
+        j.text.as_bytes(),
+        "{\"seq\":{\"line\":3,\"xs\":[\"a\\\"\\n\\u001f\",-4,null]}}".as_bytes(),
+    )
+}

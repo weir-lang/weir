@@ -1,0 +1,275 @@
+// The index a reference's search ranks in the browser (src/doc/search.js), `search-index.js`: each
+// entry with its module, owner, anchor, summary, declaration and types. It is a script that sets
+// `self.weirSearchIndex`, not JSON to fetch, so a reference opened from `file://` searches too.
+use std::buf::{Buf};
+use std::string::{Fmt, ToBuf};
+use std::test::{assert_eq};
+use diag::{json_text};
+use surface::token::{Sym, Tok};
+use surface::tree::{Id as At, Kind as Node, Tree};
+use tool::doc_item::{EntryId, Kind, Module, module};
+use tool::doc_link::{page_name};
+use tool::doc_reference::{Reference};
+use tool::doc_text::{head, put_plain, summary};
+
+// The words of the kinds, by the number the index gives each.
+const KINDS: [Str; 17] = [
+    "effect",
+    "op",
+    "limit",
+    "struct",
+    "field",
+    "enum",
+    "variant",
+    "fn",
+    "extern",
+    "handler",
+    "clause",
+    "trait",
+    "method",
+    "impl",
+    "const",
+    "type",
+    "row",
+];
+
+// The text of the index of `r`: its own modules, then std's, on pages under `std/`.
+pub fn index(r: &Reference, std: Option<&Reference>) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let out: Buf<u8> = Buf::new();
+    with ToBuf(&mut out) {
+        "self.weirSearchIndex = {\"kinds\":[".fmt();
+        for k in &KINDS, i in 0.. {
+            if 0 < i { ",".fmt() };
+            json_text(k.as_bytes())
+        };
+        "],\"modules\":[".fmt();
+        put_modules(r, "");
+        if let Some(s) = std {
+            if !r.pages.is_empty() { ",".fmt() };
+            put_modules(s, "std/")
+        };
+        "],\"items\":[".fmt();
+        let at = Placing { module: 0, items: 0 };
+        put_items(r, &mut at);
+        if let Some(s) = std { put_items(s, &mut at) };
+        "]};\n".fmt()
+    };
+    out
+}
+
+fn put_modules(r: &Reference, dir: Str) with Fmt, Alloc, Panic {
+    for p in &r.pages, i in 0.. {
+        if 0 < i { ",".fmt() };
+        let page: Buf<u8> = Buf::from_slice(dir.as_bytes());
+        page.extend_from_slice(&page_name(&p.module.path));
+        page.extend_from_str(".html");
+        "[".fmt();
+        json_text(&p.module.path);
+        ",".fmt();
+        json_text(&page);
+        "]".fmt()
+    }
+}
+
+// How many modules and items have been put.
+struct Placing {
+    module: usize,
+    items: usize,
+}
+
+fn put_items(r: &Reference, at: &mut Placing) with Fmt, Alloc, Panic {
+    for p in &r.pages {
+        for e in p.module.items() { put_item(&p.module, e, None, &mut *at) };
+        at.module += 1
+    }
+}
+
+// Puts `e` under the item `up`, then its members under it. A block is no item: its members go under
+// the type or the trait it is shown under, or under an `impl` item named for its type.
+fn put_item(m: &Module, e: EntryId, up: Option<usize>, at: &mut Placing) with Fmt, Alloc, Panic {
+    let of = up;
+    let folded = m.kind(e) == Kind::Block && (up.is_some() || m.members(e).next().is_none());
+    if !folded {
+        of = Some(at.items);
+        put_row(m, e, up, at.module, 0 < at.items);
+        at.items += 1
+    };
+    for x in m.members(e) { put_item(m, x, of, &mut *at) }
+}
+
+// `[kind, name, module, owner, anchor, summary, declaration, types]`.
+fn put_row(m: &Module, e: EntryId, up: Option<usize>, module: usize, more: Bool) with
+    Fmt,
+    Alloc,
+    Panic,
+{
+    let kind = m.kind(e);
+    let number = KINDS.iter().position(|w| *w == kind.word()).expect("a kind's word is listed");
+    if more { ",".fmt() };
+    f"[{number},".fmt();
+    json_text(m.name(e));
+    f",{module},".fmt();
+    match up {
+        Some(i) => i.fmt(),
+        None => "-1".fmt(),
+    };
+    let said: Buf<u8> = Buf::new();
+    put_plain(&mut said, &summary(&m.doc(e)));
+    for text in &[m.anchor(e), said, head(&m.decl(e))] {
+        ",".fmt();
+        json_text(text)
+    };
+    ",".fmt();
+    if kind.is_callable() { put_types(m, e) } else { "0".fmt() };
+    "]".fmt()
+}
+
+// A list of names being put.
+struct List {
+    any: Bool,
+}
+
+// Puts the types of callable `e` as `[inputs, output, row, handles]`, a type being the names it
+// writes in order: a type parameter is `_`, `Self` its owner, a receiver its type; references,
+// origins, regions, `Unit` and lengths are left out. An op's row holds its effect.
+fn put_types(m: &Module, e: EntryId) with Fmt, Alloc, Panic {
+    let (tree, n) = (&m.tree, m.at(e).node);
+    let kind = m.kind(e);
+    // The `impl` a method stands in, whose type its receiver is, or the item around another member.
+    let up: Option<At> = m.at(e).up.map(|u| m.at(u).node);
+    let generics: Buf<&[u8]> = Buf::new();
+    if let Some(u) = up { add_generics(tree, &m.text, u, &mut generics) };
+    add_generics(tree, &m.text, n, &mut generics);
+    let of = Types { m, owner: m.owner(e), generics: &generics };
+    "[[".fmt();
+    let first = true;
+    for c in tree.nodes(n) {
+        let is_self = tree.is(c, Node::Recv);
+        let ty = tree.child(c, Node::Ty);
+        if !is_self && !((tree.is(c, Node::Param) || tree.is(c, Node::OpParam)) && ty.is_some()) {
+            continue
+        };
+        if !first { ",".fmt() };
+        first = false;
+        let list = List { any: false };
+        "[".fmt();
+        if !is_self {
+            if let Some(t) = ty { of.put(t, &mut list) }
+        } else if kind != Kind::Method {
+            put_name(&mut list, of.owner)
+        } else if let Some(t) = tree.child(up ?? n, Node::Ty) {
+            of.put(t, &mut list)
+        };
+        "]".fmt()
+    };
+    "],[".fmt();
+    let list = List { any: false };
+    if let Some(t) = tree.child(n, Node::Ty) { of.put(t, &mut list) };
+    "],[".fmt();
+    let list = List { any: false };
+    if let Some(row) = tree.child(n, Node::Row) {
+        for a in tree.nodes(row) {
+            if !tree.is(a, Node::RowAtom) { continue };
+            if let Some(name) = last_name(m, tree.child(a, Node::QualName) ?? continue) {
+                put_name(&mut list, name)
+            }
+        }
+    };
+    if kind == Kind::Op { put_name(&mut list, of.owner) };
+    "],".fmt();
+    let handles = if kind != Kind::Handler {
+        None
+    } else if let Some(q) = tree.child(n, Node::QualName) {
+        last_name(m, q)
+    } else {
+        None
+    };
+    json_text(handles ?? b"");
+    "]".fmt()
+}
+
+fn put_name(list: &mut List, name: &[u8]) with Fmt, Panic {
+    if list.any { ",".fmt() };
+    list.any = true;
+    json_text(name)
+}
+
+// Adds the type parameters `n` declares.
+fn add_generics(tree: &Tree, text: &[u8], n: At, to: &mut Buf<&[u8]>) with Alloc, Panic {
+    let ps = tree.child(n, Node::TParams) ?? return;
+    for p in tree.nodes(ps) {
+        if !tree.is(p, Node::TParam) { continue };
+        for t in tree.tokens(p) {
+            if tree.tok(t) is Some(Tok::Ident(_)) {
+                to.push(tree.text(text, t));
+                break
+            }
+        }
+    }
+}
+
+fn last_name(m: &Module, n: At) -> Option<&[u8]> with Panic {
+    let last: Option<&[u8]> = None;
+    for t in m.tree.tokens(n) {
+        if m.tree.tok(t) is Some(Tok::Ident(_)) { last = Some(m.tree.text(&m.text, t)) }
+    };
+    last
+}
+
+// Whose types are put.
+struct Types: forget copy {
+    m: &Module,
+    owner: &[u8],
+    generics: &[&[u8]],
+}
+
+impl Types {
+    fn put(self, t: At, list: &mut List) with Fmt, Panic {
+        let (tree, text) = (&self.m.tree, self.m.text.as_bytes());
+        let after_semi = false;
+        // `m::T` names `T`: a name waits for what follows it.
+        let held: Option<&[u8]> = None;
+        for c in tree.parts(t) {
+            let Some(tok) = tree.tok(c) else {
+                if let Some(w) = held { put_name(&mut *list, w) };
+                held = None;
+                if !(tree.kind(
+                    c,
+                ) is Some(Node::OriginList | Node::Region | Node::FnRParams | Node::Row)) {
+                    self.put(c, &mut *list)
+                };
+                continue
+            };
+            match tok {
+                Tok::Sym(Sym::ColonColon) => held = None,
+                Tok::Ident(_) if !after_semi => {
+                    if let Some(w) = held { put_name(&mut *list, w) };
+                    let w = tree.text(text, c);
+                    held = None;
+                    if w == b"Self" {
+                        if !self.owner.is_empty() { put_name(&mut *list, self.owner) }
+                    } else if w != b"Unit" {
+                        held = Some(if self.generics.iter().any(|g| *g == w) { b"_" } else { w })
+                    }
+                },
+                _ => after_semi |= tok.is_sym(Sym::Semi),
+            }
+        };
+        if let Some(w) = held { put_name(&mut *list, w) }
+    }
+}
+
+#[test]
+fn a_type_is_the_names_it_writes() with Alloc, Panic {
+    let src = b"pub struct S<K> {\n    k: K,\n}\n\nimpl<K> S<K> {\n    pub fn f<T>(&self, a: &[T], b: std::buf::Buf<K>) -> Option<Self::X> with m::Alloc, Panic {}\n}\n\npub effect E {\n    fn o(a: Unit) -> [u8; N];\n}\n\npub handler H(n: Int) for E {}\n";
+    let m = module(b"m", Buf::from_slice(src));
+    let out: Buf<u8> = Buf::new();
+    with ToBuf(&mut out) {
+        let at = Placing { module: 0, items: 0 };
+        for e in m.items() { put_item(&m, e, None, &mut at) }
+    };
+    assert_eq(
+        out.as_bytes(),
+        b"[3,\"S\",0,-1,\"struct.S\",\"\",\"pub struct S<K>\",0],[12,\"f\",0,0,\"method.S.f\",\"\",\"pub fn f<T>(&self, a: &[T], b: std::buf::Buf<K>) -> Option<Self::X> with m::Alloc, Panic\",[[[\"S\",\"_\"],[\"_\"],[\"Buf\",\"_\"]],[\"Option\",\"S\",\"X\"],[\"Alloc\",\"Panic\"],\"\"]],[0,\"E\",0,-1,\"effect.E\",\"\",\"pub effect E\",0],[1,\"o\",0,2,\"op.E.o\",\"\",\"fn o(a: Unit) -> [u8; N]\",[[[]],[\"u8\"],[\"E\"],\"\"]],[9,\"H\",0,-1,\"handler.H\",\"\",\"pub handler H(n: Int) for E\",[[[\"Int\"]],[],[],\"E\"]]",
+    )
+}

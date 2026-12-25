@@ -1,0 +1,280 @@
+// How each item moved between two versions of a program, by what those that use it can see of it, and
+// what the whole change means for a release (docs/commands.md, `weir interface --diff`).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display, Fmt, String, put_str};
+use std::test::{assert_eq};
+
+// How an item moved, the worst for a caller first, which is the order they are listed in.
+pub enum Class: forget copy {
+    // Only the base has it, or shows it outside its module.
+    Removed,
+    // Its header is another.
+    Signature,
+    // Its lines are others, in no order R-Interface has.
+    Changed,
+    // It may do more than callers were checked against.
+    Widened,
+    // A new `pub fn` that names what no `pub fn` of the base does (R-Ceiling clause 2).
+    Ceiling,
+    // A new `impl` at none of the program's own types.
+    Blanket,
+    // The manifest grants its first `unsafe`.
+    Grant,
+    // It does less than callers were checked against.
+    Narrowed,
+    // Only the current version has it, or shows it outside its module.
+    Added,
+    // A declaration with no interface of its own whose text is another.
+    Declaration,
+    // Another line of the manifest.
+    Manifest,
+    // The same interface over another body.
+    Body,
+}
+
+impl Eq for Class = DeriveEq;
+
+impl Class {
+    fn label(self) -> Str {
+        match self {
+            Removed => "removed",
+            Signature => "signature",
+            Changed => "changed",
+            Widened => "widened",
+            Ceiling => "ceiling",
+            Blanket => "blanket",
+            Grant => "grant",
+            Narrowed => "narrowed",
+            Added => "added",
+            Declaration => "decl",
+            Manifest => "manifest",
+            Body => "body",
+        }
+    }
+
+    fn rank(self) -> u32 {
+        match self {
+            Removed => 0,
+            Signature => 1,
+            Changed => 2,
+            Widened => 3,
+            Ceiling => 4,
+            Blanket => 5,
+            Grant => 6,
+            Narrowed => 7,
+            Added => 8,
+            Declaration => 9,
+            Manifest => 10,
+            Body => 11,
+        }
+    }
+
+    // What it means for those outside its module that were checked against the item.
+    fn compat(self) -> Compat {
+        match self {
+            Narrowed | Added => Compat::Additive,
+            Manifest | Body => Compat::Internal,
+            _ => Compat::Breaking,
+        }
+    }
+}
+
+// What a change is to the callers of a package.
+pub enum Compat: forget copy {
+    // None can tell.
+    Internal,
+    // Each still checks, and is offered something new.
+    Additive,
+    // One may no longer check.
+    Breaking,
+}
+
+impl Eq for Compat = DeriveEq;
+
+impl Compat {
+    fn word(self) -> Str {
+        match self {
+            Internal => "internal",
+            Additive => "additive",
+            Breaking => "breaking",
+        }
+    }
+
+    // The part of a version it moves, before 1.0 and from it.
+    fn bump(self) -> (Str, Str) {
+        match self {
+            Internal => ("patch", "patch"),
+            Additive => ("patch", "minor"),
+            Breaking => ("minor", "major"),
+        }
+    }
+}
+
+// An item that differs, in the names its author reads.
+pub struct Moved {
+    pub class: Class,
+    // Whether code outside its module was checked against it.
+    pub public: Bool,
+    pub name: String,
+    // The current header; the base's of one removed.
+    pub header: String,
+    // The base's, where the header is what differs.
+    pub was: Option<String>,
+    // The lines only the base has, and only the current version.
+    pub lost: Buf<String>,
+    pub gained: Buf<String>,
+    // What a dependent's ceiling must newly admit.
+    pub admits: Buf<String>,
+}
+
+impl Moved {
+    // With a header and nothing beneath it.
+    pub fn bare(class: Class, public: Bool, name: String, header: String) -> Moved with Alloc {
+        Moved {
+            class,
+            public,
+            name,
+            header,
+            was: None,
+            lost: Buf::new(),
+            gained: Buf::new(),
+            admits: Buf::new(),
+        }
+    }
+
+    fn compat(&self) -> Compat {
+        if self.public { self.class.compat() } else { Compat::Internal }
+    }
+}
+
+// `class header`, then `was` the base's header, `- ` each line lost and `+ ` each gained.
+impl Display for Moved {
+    fn fmt(&self) with Fmt {
+        let label = self.class.label();
+        label.fmt();
+        for _ in label.len()..9 { put_str(" ") };
+        f" {self.header}".fmt();
+        if let Some(w) = &self.was { f"\n  was {w}".fmt() };
+        for l in &self.lost { f"\n  - {l}".fmt() };
+        for l in &self.gained { f"\n  + {l}".fmt() }
+    }
+}
+
+// What a verdict is of: a package's every module, or a file outside every package.
+pub enum Subject {
+    Package(Buf<u8>),
+    File(Buf<u8>),
+}
+
+pub struct Change {
+    // The worst first.
+    pub moved: Buf<Moved>,
+    // What a dependent's `const` may run whose run may be another, though its interface is not.
+    pub evaluated: Buf<String>,
+}
+
+impl Change {
+    pub fn new() -> Change with Alloc {
+        Change { moved: Buf::new(), evaluated: Buf::new() }
+    }
+
+    pub fn sort(&mut self) {
+        self.moved.sort_by(|a, b| {
+            let (x, y) = (a.class.rank(), b.class.rank());
+            x < y || x == y && a.header.as_bytes() < b.header.as_bytes()
+        })
+    }
+
+    // The worst of its items'.
+    pub fn compat(&self) -> Compat {
+        let out = Compat::Internal;
+        for m in &self.moved {
+            match m.compat() {
+                Compat::Breaking => return Compat::Breaking,
+                Compat::Additive => out = Compat::Additive,
+                Compat::Internal => (),
+            }
+        };
+        out
+    }
+}
+
+// How many names a line says before it counts the rest.
+const NAMED: usize = 3;
+
+// The line that says what the change `c` of `of` means for its release.
+pub fn verdict(c: &Change, of: &Subject) -> String with Alloc {
+    let compat = c.compat();
+    let out = match of {
+        Subject::Package(p) => String::from_fmt(f"compatibility of package `{p}`: "),
+        Subject::File(p) => String::from_fmt(f"compatibility of file `{p}`: "),
+    };
+    out.push_fmt(f"{compat.word()} (");
+    let its: Buf<&Moved> = Buf::new();
+    for m in &c.moved { if m.compat() == compat { its.push(m) } };
+    if its.is_empty() {
+        out.push_str("no item differs")
+    } else {
+        out.push_fmt(f"{its.len()} {if its.len() == 1 { "item" } else { "items" }}:");
+        for m in its.iter().take(NAMED), i in 0.. {
+            out.push_fmt(f"{if i == 0 { " " } else { ", " }}{m.class.label()} `{m.name}`")
+        };
+        if NAMED < its.len() { out.push_fmt(f" and {its.len() - NAMED} more") }
+    };
+    let (before, after) = compat.bump();
+    if before == after {
+        out.push_fmt(f"): a {before} release")
+    } else {
+        out.push_fmt(f"): a {before} release before 1.0, a {after} one from 1.0")
+    };
+    let admits: Buf<&String> = Buf::new();
+    for m in &c.moved {
+        if m.compat() is Compat::Breaking { for a in &m.admits { admits.push(a) } }
+    };
+    admits.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    admits.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+    if !admits.is_empty() {
+        out.push_str("; a dependent's ceiling must admit ");
+        some(&admits, &mut out)
+    };
+    if !c.evaluated.is_empty() {
+        let names: Buf<&String> = Buf::new();
+        for e in &c.evaluated { names.push(e) };
+        out.push_str("; a dependent's `const` evaluating ");
+        some(&names, &mut out);
+        out.push_str(" runs its new body")
+    };
+    out
+}
+
+// The first of `names`, and how many more there are.
+fn some(names: &[&String], out: &mut String) with Alloc {
+    for n in names.iter().take(NAMED), i in 0.. {
+        out.push_fmt(f"{if i == 0 { "" } else { ", " }}`{*n}`")
+    };
+    if NAMED < names.len() { out.push_fmt(f" and {names.len() - NAMED} more") }
+}
+
+#[test]
+fn a_verdict_names_three_items_and_the_release() with Alloc, Panic {
+    let c = Change::new();
+    let file = Subject::File(Buf::from_slice(b"x.weir"));
+    let head = "compatibility of file `x.weir`: ";
+    assert_eq(
+        verdict(&c, &file),
+        String::from_fmt(f"{head}internal (no item differs): a patch release"),
+    );
+    for (class, public, n) in [
+        (Class::Added, true, "e"),
+        (Class::Removed, true, "a"),
+        (Class::Widened, false, "p"),
+        (Class::Signature, true, "b"),
+        (Class::Widened, true, "c"),
+        (Class::Declaration, true, "d"),
+    ] { c.moved.push(Moved::bare(class, public, String::from_str(n), String::from_str(n))) };
+    c.sort();
+    c.evaluated.push(String::from_str("f"));
+    let want = "breaking (4 items: removed `a`, signature `b`, widened `c` and 1 more): a minor release before 1.0, a major one from 1.0; a dependent's `const` evaluating `f` runs its new body";
+    assert_eq(verdict(&c, &file), String::from_fmt(f"{head}{want}"))
+}

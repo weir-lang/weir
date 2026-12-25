@@ -1,0 +1,60 @@
+// The environment as the process was given it. A Weir binary's runtime hides it under
+// `WEIR_DEVICE=sim`, which for `weir` is about the program it runs, not about itself.
+use std::buf::{Buf};
+use std::test::{assert_eq};
+use tool::files::{Files};
+
+// The variables of `environment`: `name=value`, a NUL after each.
+pub handler Given(environment: &[u8]) for Env with Env {
+    fn arg(i, b) {
+        Env.arg(i, b)
+    }
+    fn var(name, b) {
+        for v in self.environment.split(0) {
+            let (n, value) = v.split_once(b'=') ?? continue;
+            if n == name { return Ok(copied(value, b)) }
+        };
+        Err(NONE)
+    }
+    fn var_at(i, b) {
+        let k = 0usize;
+        for v in self.environment.split(0) {
+            // What follows the last NUL is none.
+            if v.is_empty() { continue };
+            if k == i { return Ok(copied(v, b)) };
+            k +%= 1
+        };
+        Err(NONE)
+    }
+    fn program(b) {
+        Env.program(b)
+    }
+}
+
+// The errno of what is not there.
+const NONE: Int = 2;
+
+// The environment this process was started with.
+pub fn environment() -> Buf<u8> with Files, Alloc {
+    let out: Buf<u8> = Buf::new();
+    let _ = read_file(b"/proc/self/environ", &mut out);
+    out
+}
+
+// Copies what of `value` fits into `b`, and answers how long it is.
+fn copied(value: &[u8], b: &mut [u8]) -> usize {
+    let i = 0usize;
+    while i < value.len() && i < b.len() {
+        b[i] = value[i];
+        i += 1
+    };
+    value.len()
+}
+
+#[test]
+fn a_variable_is_found_by_its_whole_name() with Env, Alloc, Panic {
+    with Given(b"AB=1\0A=x=y\0");
+    assert_eq(std::env::var(b"A").expect("it is set").as_bytes(), b"x=y");
+    std::test::assert(std::env::var(b"B").is_none(), "no variable is `B`");
+    assert_eq(std::env::vars().len(), 2)
+}

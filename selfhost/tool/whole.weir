@@ -1,0 +1,525 @@
+// The toolchain itself behind `Toolchain`: the elaborator, the checker of Core W and the native
+// backend. Every other module of a command is checked without it.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::string::{String};
+use ast;
+use check::entries;
+use check::entries::{Entries};
+use check::program::{check_knowing, follow, publish};
+use check::report::{Found, diagnostics};
+use diag::{Diagnostic, Severity, refuses};
+use place::{Place, Places, Sources};
+use elab::cx;
+use elab::heads::{Heads, bodies, heads};
+use elab::load::{Source};
+use elab::lose::{Every};
+use elab::remedy::{reported};
+use elab::unused::{accepted_only, in_place};
+use native::authority::{NOTHING};
+use many::{Many};
+use native::check::{Fault};
+use native::facts::{Facts};
+use native::options::{Options};
+use native::program::{compiled, index, lowered, lowered_library};
+use opt::program::{shortened};
+use refuse::{Refuse};
+use rounds;
+use rounds::{Beliefs, Held};
+use tool::entered::{entered};
+use tool::extent;
+use tool::files::{Files, join, read_text, unread};
+use tool::home::{root};
+use tool::iface_text;
+use tool::iface_text::{Sort};
+use tool::interpreter::{each, every, once};
+use tool::os::{Os};
+use tool::program::{completed, loaded};
+use tool::toolchain::{Belief, Compiled, Loaded, Reads, Toolchain};
+use machine::build::{assembled, linked};
+use machine::elf::{relocatable};
+use machine::lines::{describe};
+use machine::target::{Target, kernels};
+
+pub handler Whole for Toolchain with
+    Many,
+    Files,
+    Os,
+    Sys,
+    Env,
+    Stdin,
+    Stderr,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    fn load(path, text, reads) {
+        loaded(path, text, &join(&root(), b"std"), reads)
+    }
+    fn judge(l, lib) {
+        judged(l, lib, &join(&root(), b"std"), Asked::Verdict);
+    }
+    fn publish(l, lib) {
+        let Learnt { entries, .. } = judged(l, lib, &join(&root(), b"std"), Asked::Entries);
+        entries
+    }
+    fn believe(l, lib, line) {
+        let Learnt { beliefs, .. } = judged(l, lib, &join(&root(), b"std"), Asked::Beliefs(line));
+        beliefs
+    }
+    fn complete(l) {
+        with Std(&join(&root(), b"std"));
+        completed(l)
+    }
+    fn follow(l) {
+        let (found, outside) = (l.found.len(), l.outside.len());
+        let Learnt { steps, .. } = judged(l, true, &join(&root(), b"std"), Asked::Steps);
+        l.found.truncate(found);
+        l.outside.truncate(outside);
+        steps
+    }
+    fn type_at(l, at) {
+        let Learnt { types, .. } = judged(l, true, &join(&root(), b"std"), Asked::Types(at));
+        let places = &l.core.as_ref().expect("the program was read").places;
+        match innermost(types, places)? {
+            Some(t) => Ok(Some(t)),
+            // What is judged without its body may hold one.
+            None => match l.outside.first() {
+                Some(what) => Err(String::from_utf8_lossy(what)),
+                None => Ok(None),
+            },
+        }
+    }
+    fn compile(core, texts, of) {
+        made(core, texts, Making::Ir(of))
+    }
+    fn library(path, t) {
+        let text = match read_text(path) {
+            Ok(t) => t,
+            Err(e) => return Err(unread(path, e)),
+        };
+        let l = loaded(path, text, &join(&root(), b"std"), Reads::Part(t.home()))?;
+        l.found.retain(|d| d.severity == Severity::Error);
+        let core = match l.core.take() {
+            Some(core) if l.found.is_empty() && l.outside.is_empty() => core,
+            _ => {
+                let why = match (l.found.first(), l.outside.first()) {
+                    (Some(d), _) => d.text.as_bytes(),
+                    (None, Some(what)) => what.as_bytes(),
+                    _ => b"it is not read",
+                };
+                return Err(String::from_fmt(f"{path}: {why}"))
+            },
+        };
+        match made(&mut core, &l.sources, Making::Library(t)) {
+            Compiled::Object(o, _) => Ok(o),
+            Compiled::Outside(what) => Err(
+                String::from_fmt(f"{path}: outside the native slice: {what}"),
+            ),
+            _ => Err(String::from_fmt(f"{path}: no object of it is made")),
+        }
+    }
+    fn assemble(core, texts, of, t) {
+        made(core, texts, Making::Object(of, t))
+    }
+    fn host() {
+        let name: Buf<u8> = Buf::new();
+        Os.machine(&mut name);
+        kernels(&name)
+    }
+    fn link(files, t) {
+        linked(t, files)
+    }
+    fn enters(core, from, to) {
+        entered(core, from, to)
+    }
+    fn interpret(l, of) {
+        with Std(&join(&root(), b"std"));
+        once(l, of)
+    }
+    fn run_tests(l, runs, paths) {
+        with Std(&join(&root(), b"std"));
+        each(l, runs, paths)
+    }
+    fn explore(l, of, given, followed) {
+        with Std(&join(&root(), b"std"));
+        every(l, of, given, followed)
+    }
+}
+
+enum Making {
+    Ir(&Options),
+    Object(&Options, Target),
+    Library(Target),
+}
+
+// What is asked for of `core`; else the first fault of its mid-level code, or the first form the
+// backend lacks.
+fn made(core: &mut ast::Program, texts: &Sources, how: Making) -> Compiled with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let faults: Buf<Buf<u8>> = Buf::new();
+    let out = {
+        with Faults(&mut faults);
+        with Lacking(Buf::new());
+        let (idx, types) = index(core, texts);
+        match how {
+            Making::Ir(of) => {
+                let (ir, facts) = compiled(&idx, types, of);
+                Compiled::Ir(ir, facts)
+            },
+            Making::Object(of, t) => {
+                let (mir, first, facts) = lowered(&idx, types, of);
+                if of.short { shortened(&mut mir, Some(first)) };
+                let o = assembled(t, &mir, Some((first, of.init())), of.lines is Some(_));
+                if let Some(l) = of.lines {
+                    describe(&mut o, &mir, &idx.places, l.texts, l.dir, l.std)
+                };
+                Compiled::Object(relocatable(&o), facts)
+            },
+            Making::Library(t) => {
+                let mir = lowered_library(&idx, types, false);
+                // It is made once and runs under every program.
+                shortened(&mut mir, None);
+                let facts = Facts {
+                    holds: NOTHING,
+                    counts: Buf::new(),
+                    insistent: Buf::new(),
+                    costs: Buf::new(),
+                };
+                Compiled::Object(relocatable(&assembled(t, &mir, None, false)), facts)
+            },
+        }
+    };
+    if let Some(f) = faults.first() { Compiled::Outside(f.clone()) } else { out }
+}
+
+// The first thing the backend lacks ends the build.
+handler Lacking(mut what: Buf<u8>) for Refuse -> Compiled with Alloc {
+    fn outside(what, unit) {
+        let m = String::from_fmt(f"{what}");
+        if !unit.is_empty() { m.push_fmt(f" in `{unit}`") };
+        self.what = Buf::from_slice(m.as_bytes())
+    }
+    fn stop() {
+        Compiled::Outside(self.what.clone())
+    }
+}
+
+handler Faults(to: &mut Buf<Buf<u8>>) for Fault with Alloc {
+    fn wrong(f, name, at, what) {
+        let m = String::from_fmt(f"function {f} `{name}`, instruction {at}: {what}");
+        self.to.push(Buf::from_slice(m.as_bytes()))
+    }
+}
+
+// What is not judged, which hides nothing else.
+handler Unjudged(to: &mut Buf<Buf<u8>>) for Refuse -> Bool with Alloc {
+    fn outside(what, unit) {
+        self.to.push(Buf::from_slice(String::from_fmt(f"{what} in `{unit}`").as_bytes()))
+    }
+    fn stop() {
+        true
+    }
+}
+
+// Std's files, for what the `use` lines of a Core W file name.
+handler Std(dir: &[u8]) for Source with Files, Alloc {
+    fallible fn read(path, to) {
+        let rest = path.strip_prefix(b"std/") ?? return false;
+        read_file(&join(self.dir, rest), to).is_ok()
+    }
+}
+
+// An entry as the checker tells it, `at` the number of its item's place.
+struct Told {
+    entry: iface_text::Entry,
+    at: u32,
+}
+
+// Keeps the entries of the items, what one lacks told before it, and the types of the expressions at
+// the places `near`, ascending.
+handler Keep(
+    to: &mut Buf<Told>,
+    mut lacks: Option<Buf<u8>>,
+    near: &[u32],
+    types: &mut Buf<(u32, String, Bool)>,
+) for Entries with Alloc {
+    fallible fn asks_types(to) {
+        self.types.clear();
+        to.extend_from_slice(self.near)
+    }
+    fallible fn typed(at, ty, calls) {
+        self.types.push((at, ty.clone(), calls))
+    }
+    fn entry(sort, name, public, header, lines, at) {
+        let sort = match sort {
+            entries::Sort::Fn => Sort::Fn,
+            entries::Sort::Const => Sort::Const,
+            entries::Sort::Handler => Sort::Handler,
+            entries::Sort::Drop => Sort::Drop,
+        };
+        let entry = iface_text::Entry {
+            sort,
+            public,
+            name: Buf::from_slice(name),
+            header: Buf::from_slice(header),
+            lines: Buf::from_slice(lines),
+            at: Place { file: 0, lo: 0, hi: 0 },
+            lacks: self.lacks.take(),
+        };
+        self.to.push(Told { entry, at })
+    }
+    fallible fn lacking(what, _name) {
+        if self.lacks.is_none() { self.lacks = Some(Buf::from_slice(what.as_bytes())) }
+    }
+}
+
+fn has_main(p: &ast::Program) -> Bool {
+    p.items.iter().any(
+        |i| match i {
+            ast::Item::Fn(f) => f.name.eq_str("main"),
+            _ => false,
+        },
+    )
+}
+
+// What a program with no `main` is told, with the command it is for.
+fn no_main(p: &ast::Program) -> Str {
+    let (tests, shared) = (false, false);
+    for i in &p.items {
+        match i {
+            ast::Item::Fn(f) => {
+                tests |= f.test;
+                shared |= f.public
+            },
+            ast::Item::Const(c) => shared |= c.public,
+            _ => (),
+        }
+    };
+    if tests {
+        "no `main` function (this file has `#[test]` functions: weir test)"
+    } else if shared {
+        "no `main` function (a library module: weir check --lib)"
+    } else {
+        "no `main` function"
+    }
+}
+
+// What a check is run for.
+enum Asked: forget copy {
+    Verdict,
+    // The entries of the program's items.
+    Entries,
+    // The types of the expressions of the entry file that hold this byte of it.
+    Types(u32),
+    // What it held true at this line of the entry file.
+    Beliefs(u32),
+    // What aborts run.
+    Steps,
+}
+
+struct Learnt {
+    entries: Buf<iface_text::Entry>,
+    // By the place each is of, and whether it is a call's.
+    types: Buf<(u32, String, Bool)>,
+    beliefs: Buf<Belief>,
+    steps: Buf<(u32, u32)>,
+}
+
+// The numbers of the places that start on line `line` of the entry file, but those of copies.
+fn on_line(p: &ast::Program, of: &Sources, line: u32) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    let (from, to) = of.at(0).line(line) ?? return out;
+    for row in 0..p.places.count() {
+        let n = p.places.number(row);
+        let at = p.places.get(n) ?? continue;
+        if at.file == 0 && from <= at.lo && at.lo <= to && p.places.copy_of(n).is_none() {
+            out.push(n)
+        }
+    };
+    out
+}
+
+// The numbers of the places in the entry file that hold byte `at` of it and start on its line, but
+// those of copies.
+fn near(l: &Loaded, at: u32) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    let core = l.core.as_ref() ?? return out;
+    let text = &l.sources.at(0).text[..usize::from(at)];
+    let line = text.rfind(b"\n").map_or(0, |i| i + 1).wrap::<u32>();
+    for row in 0..core.places.count() {
+        let n = core.places.number(row);
+        let p = core.places.get(n) ?? return out;
+        let holds = p.file == 0 && line <= p.lo && p.lo <= at && at < p.hi;
+        if holds && core.places.copy_of(n).is_none() { out.push(n) }
+    };
+    out
+}
+
+// Of `types`, by the places they are of, that of the innermost expression. Lowering makes several at one
+// place: what it borrows after making it is the value written there, and of any others which is the
+// value is not known here.
+fn innermost(
+    types: Buf<(u32, String, Bool)>,
+    places: &Places,
+) -> Result<Option<String>, String> with Alloc, Panic {
+    let at: Option<Place> = None;
+    // The types there but `!`, each once in a row.
+    let met: Buf<(String, Bool)> = Buf::new();
+    let ends = false;
+    for (n, t, calls) in types.into_iter() {
+        let p = places.get(n) ?? continue;
+        if at != Some(p) {
+            let is = at.is_none_or(|q| q.lo < p.lo || q.lo == p.lo && p.hi < q.hi);
+            if !is { continue };
+            at = Some(p);
+            met.clear();
+            ends = false
+        };
+        if t.eq_str("!") {
+            ends = true
+        } else if !met.last().is_some_and(|m| m.0 == t) {
+            met.push((t, calls))
+        }
+    };
+    let Some((t, calls)) = met.pop() else {
+        return Ok(if ends { Some(String::from_str("!")) } else { None })
+    };
+    let lent = t.as_bytes().strip_prefix(b"&mut ") ?? t.as_bytes().strip_prefix(b"&") ?? b"";
+    if met.len() == 1 && met[0].0.as_bytes() == lent {
+        if let Some((made, by_call)) = met.pop() {
+            t = made;
+            calls = by_call
+        }
+    };
+    if calls && contains(t.as_bytes(), b"&") {
+        return Err(String::from_str("what the borrows that a call answers are of"))
+    };
+    // A region that lowering named, and a closure's struct, are not the program's words.
+    let is_ours = contains(t.as_bytes(), b"[__") || contains(t.as_bytes(), b"Clo__");
+    if met.is_empty() && !ends && !is_ours { return Ok(Some(t)) };
+    Err(String::from_str("which of the values made at one place is the one written"))
+}
+
+// Judges the program, and answers what is `asked`.
+fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
+    Many,
+    Files,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+{
+    let near = if let Asked::Types(at) = asked { near(l, at) } else { Buf::new() };
+    let (types, beliefs): (Buf<(u32, String, Bool)>, Buf<Belief>) = (Buf::new(), Buf::new());
+    let steps: Buf<(u32, u32)> = Buf::new();
+    let prog = l.core.take() ?? return Learnt { entries: Buf::new(), types, beliefs, steps };
+    let held = Beliefs::new();
+    if let Asked::Beliefs(line) = asked { held.near = on_line(&prog, &l.sources, line) };
+    let (module, library) = (l.imports.is_some(), rounds::library(&l.sources));
+    let found: Buf<Found> = Buf::new();
+    let told: Buf<Told> = Buf::new();
+    let gaps: Buf<Buf<u8>> = Buf::new();
+    for u in &prog.uses {
+        for i in &u.items { l.names.call(i.core.as_bytes(), i.name.as_bytes()) }
+    };
+    {
+        with Unjudged(&mut gaps);
+        with Std(std);
+        with Every;
+        let named = match l.imports.take() {
+            Some(h) => h,
+            None if prog.uses.is_empty() => Heads::none(),
+            None => heads(&mut cx::Cx::new(), &prog.uses),
+        };
+        let apart: Buf<usize> = Buf::new();
+        for h in &l.headers { if let Some(i) = named.takes(&mut prog, h) { apart.push(i) } };
+        found = rounds::believed(
+            &mut prog,
+            &mut named,
+            &library,
+            &mut held,
+            |p, lines| match &mut l.elaborated {
+                Some(cx) if module => {
+                    swap(&mut cx.hir.sources, &mut l.sources);
+                    let out = rounds::evaluated(cx, p, lines);
+                    swap(&mut cx.hir.sources, &mut l.sources);
+                    out
+                },
+                _ => rounds::ran(p, lines, |p| {
+                    with rounds::Unread;
+                    Heads::of(bodies(&mut cx::Cx::new(), &p.uses))
+                }),
+            },
+            |p, std, e| {
+                // Those of a round that is gone over again are not the last.
+                match asked {
+                    Asked::Verdict | Asked::Beliefs(_) => check_knowing(p, std, e),
+                    Asked::Steps => steps = follow(p, std, e),
+                    Asked::Entries | Asked::Types(_) => {
+                        told.clear();
+                        with Keep(&mut told, None, &near, &mut types);
+                        publish(p, std, e)
+                    },
+                }
+            },
+        );
+        while let Some(i) = apart.pop() {
+            let f = named.prog.items.pop() ?? break;
+            prog.items.insert_checked(i, f)
+        };
+        if module { l.imports = Some(named) };
+        true
+    };
+    l.outside.append(&mut gaps);
+    let entries: Buf<iface_text::Entry> = Buf::new();
+    while let Some(Told { entry, at }) = told.pop() {
+        if let Some(p) = prog.places.get(at) { entry.at = p };
+        entries.push(entry)
+    };
+    for Held { what, at, unit, text } in replace(&mut held.of, Buf::new()).into_iter() {
+        if let Some(at) = prog.places.get(at) { beliefs.push(Belief { what, at, unit, text }) }
+    };
+    // A program at fault may have lost its `main` to the fault.
+    if !lib && !refuses(&l.found) && !has_main(&prog) {
+        let at = first_item(&prog, &l.sources);
+        l.found.push(Diagnostic::error("W-Name", at, no_main(&prog)))
+    };
+    // What is wrong in another module is found where that one is checked.
+    if module { found.retain(|f| prog.places.get(f.at).is_some_and(|p| p.file == 0)) };
+    let ds = if let Some(cx) = &mut l.elaborated {
+        swap(&mut cx.hir.sources, &mut l.sources);
+        let ds = reported(cx, &prog, found);
+        swap(&mut cx.hir.sources, &mut l.sources);
+        ds
+    } else {
+        diagnostics(found, &prog, &l.sources, false)
+    };
+    l.found.append(&mut ds);
+    accepted_only(&mut l.found);
+    in_place(&mut l.found);
+    l.core = Some(prog);
+    Learnt { entries, types, beliefs, steps }
+}
+
+// The program's first item, where one that lacks a `main` is told so.
+fn first_item(p: &ast::Program, of: &Sources) -> Place with Panic {
+    let text = &of.at(0).text;
+    let (first, next) = (u32::MAX, u32::MAX);
+    for i in &p.items {
+        let at = p.places.get(i.line()) ?? continue;
+        if at.file != 0 || at.lo == first { continue };
+        if at.lo < first {
+            next = first;
+            first = at.lo
+        } else if at.lo < next {
+            next = at.lo
+        }
+    };
+    if first == u32::MAX { return Place { file: 0, lo: 0, hi: 0 } };
+    let (lo, hi) = extent::item(text, usize::from(first), usize::from(next));
+    Place { file: 0, lo: lo.wrap::<u32>(), hi: hi.wrap::<u32>() }
+}

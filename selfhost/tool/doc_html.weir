@@ -1,0 +1,336 @@
+// A reference in HTML, rendered from the entries the Markdown is: a header with the search box, a menu
+// of the modules and the page's entries, and the page. Each item and member carries its anchor as
+// its id. The pages read without scripts; one colours code, one adds the search.
+use std::buf::{Buf};
+use std::string::{Fmt, ToBuf, put_str};
+use tool::doc_item::{EntryId, Kind, Module};
+use tool::doc_link::{Index, Scope, page_name};
+use tool::doc_markdown::{File, is_bare};
+use tool::doc_prose::{LEGEND, builtin_note, control_gloss, handled};
+use tool::doc_reference::{Facts, Page, Reference};
+use tool::doc_rich::{Escaped, put_html, put_inline, put_linked};
+use tool::doc_text::{summary};
+
+// The pages of `r`, the index first.
+pub fn pages(r: &Reference, ix: &Index) -> Buf<File> with Alloc {alloc: tail}, Panic {
+    let names: Buf<Buf<u8>> = Buf::new();
+    for p in &r.pages { names.push(page_name(&p.module.path)) };
+    let out: Buf<File> = Buf::new();
+    let text: Buf<u8> = Buf::new();
+    with ToBuf(&mut text) {
+        put_head(b"", &r.title);
+        put_menu(r, &names, None);
+        "<main class=\"index\">\n".fmt();
+        put_index(r, ix, &names);
+        FOOT.fmt()
+    };
+    out.push(File { name: Buf::from_slice(b"index.html"), text });
+    for p in &r.pages, here in &names, i in 0.. {
+        let text: Buf<u8> = Buf::new();
+        with ToBuf(&mut text) {
+            put_head(&p.module.path, &r.title);
+            put_menu(r, &names, Some(i));
+            "<main class=\"module\">\n".fmt();
+            put_module(Scope { ix, of: p, here, ext: "html" });
+            FOOT.fmt()
+        };
+        let name: Buf<u8> = here.clone();
+        name.extend_from_str(".html");
+        out.push(File { name, text })
+    };
+    out
+}
+
+// Puts all before a page's menu: the page is of `module`, or the index of `reference`.
+fn put_head(module: &[u8], reference: &[u8]) with Fmt {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n".fmt();
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>".fmt();
+    if !module.is_empty() { f"{Escaped(module)} — ".fmt() };
+    let r = Escaped(reference);
+    f"{r} API reference</title>\n".fmt();
+    "<link rel=\"icon\" href=\"logo.svg\" type=\"image/svg+xml\">\n".fmt();
+    "<link rel=\"stylesheet\" href=\"style.css\">\n".fmt();
+    "<script src=\"search.js\" defer></script>\n</head>\n<body>\n".fmt();
+    "<header class=\"top\"><a class=\"brand\" href=\"https://weir-lang.org/\"><img src=\"logo.svg\" alt=\"\" width=\"26\" height=\"20\">Weir</a>".fmt();
+    f"<a class=\"ref\" href=\"index.html\"><code>{r}</code> reference</a>".fmt();
+    f"<form class=\"search\" role=\"search\" hidden><input id=\"search\" type=\"search\" placeholder=\"Search {r} · try HashMap::get, Str -&gt; String, with Alloc\" ".fmt();
+    "autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Search the reference: a name, a path, a signature (Str -&gt; String), an effect (with Alloc) or its handlers (for Alloc)\"><kbd>/</kbd></form>".fmt();
+    "<label for=\"menu\">Menu</label></header>\n".fmt();
+    // The checkbox before the menu is the narrow screen's toggle, so it opens without a script.
+    "<input type=\"checkbox\" id=\"menu\" hidden>\n".fmt()
+}
+
+// What ends a page. The script colours each `weir` block, then puts the links its type names had back
+// around them, and brings the page's module into the menu's view.
+const FOOT: Str = "</main>
+<script type=\"module\">
+import { highlight } from \"./highlight.js\";
+for (const code of document.querySelectorAll(\"code.language-weir\")) {
+  const links = new Map([...code.querySelectorAll(\"a\")].map((a) => [a.textContent, a.getAttribute(\"href\")]));
+  code.innerHTML = highlight(code.textContent);
+  for (const s of code.querySelectorAll(\"span.ty\")) {
+    const href = links.get(s.textContent);
+    if (href) {
+      const a = document.createElement(\"a\");
+      a.href = href;
+      s.replaceWith(a);
+      a.append(s);
+    }
+  }
+}
+// Only the menu scrolls: `scrollIntoView` would move the page under a tall module too.
+const here = document.querySelector(\"aside li.here > a\");
+if (here) here.closest(\"aside\").scrollTop = here.offsetTop - 16;
+</script>
+</body>
+</html>
+";
+
+// Puts a module's path with its last segment set off: `<span>std::</span>buf`.
+fn put_path(path: &[u8]) with Fmt {
+    if let Some((head, last)) = path.rsplit_once_str(b"::") {
+        f"<span>{Escaped(head)}::</span>{Escaped(last)}".fmt()
+    } else {
+        Escaped(path).fmt()
+    }
+}
+
+// Puts the modules, and under the one the page is of, its entries, each with its members that have a
+// heading of their own.
+fn put_menu(r: &Reference, names: &[Buf<u8>], here: Option<usize>) with Fmt, Alloc, Panic {
+    "<aside>\n<nav aria-label=\"Modules\">\n<ul>\n".fmt();
+    for p in &r.pages, name in names, i in 0.. {
+        let m = &p.module;
+        let own = here == Some(i);
+        "<li".fmt();
+        if own { " class=\"here\"".fmt() };
+        f"><a href=\"{Escaped(name)}.html\">".fmt();
+        put_path(&m.path);
+        "</a>".fmt();
+        if own && m.items().next().is_some() {
+            "\n<ul>\n".fmt();
+            for e in m.items() { put_menu_entry(m, e) };
+            "</ul>\n".fmt()
+        };
+        "</li>\n".fmt()
+    };
+    "</ul>\n</nav>\n</aside>\n".fmt()
+}
+
+fn put_menu_entry(m: &Module, e: EntryId) with Fmt, Alloc, Panic {
+    f"<li><a href=\"#{Escaped(&m.anchor(e))}\">".fmt();
+    if m.kind(e) == Kind::Block {
+        Escaped(&m.decl(e)).fmt()
+    } else {
+        let k = m.kind(e).word();
+        f"<i class=\"k-{k}\">{k}</i> {Escaped(m.name(e))}".fmt()
+    };
+    "</a>".fmt();
+    let headed: Buf<EntryId> = Buf::new();
+    add_headed(m, e, &mut headed);
+    if !headed.is_empty() {
+        "\n<ul>\n".fmt();
+        for &x in &headed {
+            f"<li><a href=\"#{Escaped(&m.anchor(x))}\">{Escaped(m.name(x))}</a></li>\n".fmt()
+        };
+        "</ul>\n".fmt()
+    };
+    "</li>\n".fmt()
+}
+
+fn add_headed(m: &Module, e: EntryId, to: &mut Buf<EntryId>) with Alloc, Panic {
+    for x in m.members(e) {
+        let kind = m.kind(x);
+        if kind.is_listed() { continue };
+        if kind == Kind::Block { add_headed(m, x, &mut *to) } else { to.push(x) }
+    }
+}
+
+fn put_index(r: &Reference, ix: &Index, names: &[Buf<u8>]) with Fmt, Alloc, Panic {
+    f"<p class=\"eyebrow\">API reference</p>\n<h1>{Escaped(&r.title)}</h1>\n<dl class=\"summary\">\n".fmt();
+    for p in &r.pages, name in names {
+        let m = &p.module;
+        f"<dt><a href=\"{Escaped(name)}.html\"><code>{Escaped(&m.path)}</code></a></dt><dd>".fmt();
+        let at = Scope { ix, of: p, here: b"index", ext: "html" };
+        put_inline(&at.link(&summary(&m.own_doc())));
+        "</dd>\n".fmt()
+    };
+    "</dl>\n<section class=\"legend\">\n".fmt();
+    put_html(LEGEND.as_bytes(), None);
+    "</section>\n".fmt()
+}
+
+// The groups of a module's summary: each one's heading and the kinds it holds.
+const GROUPS: [(Str, Kind); 12] = [
+    ("Types", Kind::Type),
+    ("Effects", Kind::Effect),
+    ("Handlers", Kind::Handler),
+    ("Traits", Kind::Trait),
+    ("Structs", Kind::Struct),
+    ("Enums", Kind::Enum),
+    ("Functions", Kind::Fn),
+    ("Externs", Kind::Extern),
+    ("Limits", Kind::Limit),
+    ("Named rows", Kind::Row),
+    ("Constants", Kind::Const),
+    ("Implementations", Kind::Impl),
+];
+
+fn put_module(at: Scope) with Fmt, Alloc, Panic {
+    let m = &at.of.module;
+    "<p class=\"eyebrow\">Module</p>\n<h1>".fmt();
+    put_path(&m.path);
+    f"</h1>\n<p class=\"meta\">Source <code>{Escaped(&at.of.source)}</code>".fmt();
+    if let Some(i) = &at.of.iface { f" · committed interface <code>{Escaped(i)}</code>".fmt() };
+    "</p>\n".fmt();
+    put_doc(at, &m.own_doc());
+    for &(heading, kind) in &GROUPS {
+        let first = true;
+        for e in m.items() {
+            let k = m.kind(e);
+            if k != kind && !(k == Kind::Block && kind == Kind::Impl) { continue };
+            if first { f"<h2 class=\"group\">{heading}</h2>\n<dl class=\"summary\">\n".fmt() };
+            first = false;
+            f"<dt><a class=\"k-{k.word()}\" href=\"#{Escaped(&m.anchor(e))}\">".fmt();
+            if k == Kind::Block {
+                f"<code>{Escaped(&m.decl(e))}</code>".fmt()
+            } else {
+                Escaped(m.name(e)).fmt()
+            };
+            "</a></dt><dd>".fmt();
+            put_inline(&at.link(&summary(&m.doc(e))));
+            "</dd>\n".fmt()
+        };
+        if !first { "</dl>\n".fmt() }
+    };
+    for e in m.items() { put_entry(at, e, 2) }
+}
+
+fn put_doc(at: Scope, doc: &[u8]) with Fmt, Alloc, Panic {
+    if doc.is_empty() { return };
+    "<div class=\"doc\">".fmt();
+    put_html(&at.link(doc), Some(at));
+    "</div>\n".fmt()
+}
+
+fn put_code(at: Scope, code: &[u8]) with Fmt, Alloc, Panic {
+    "<code class=\"language-weir\">".fmt();
+    put_linked(code, Some(at));
+    "</code>".fmt()
+}
+
+// Puts entry `e` as a section under a heading of `level`, its members in it.
+fn put_entry(at: Scope, e: EntryId, level: u32) with Fmt, Alloc, Panic {
+    let m = &at.of.module;
+    let kind = m.kind(e);
+    let (h, anchor, decl) = (level.min(6), m.anchor(e), m.decl(e));
+    let (id, word) = (Escaped(&anchor), kind.word());
+    if kind == Kind::Block {
+        f"<section class=\"item impl\" id=\"{id}\">\n<h{h}><a class=\"self\" href=\"#{id}\"><code>{Escaped(&decl)}</code></a></h{h}>\n".fmt()
+    } else {
+        f"<section class=\"item\" id=\"{id}\">\n<h{h}><span class=\"badge k-{word}\">{word}</span> <a class=\"self\" href=\"#{id}\">{Escaped(m.name(e))}</a></h{h}>\n<pre class=\"decl\">".fmt();
+        put_code(at, &decl);
+        "</pre>\n".fmt()
+    };
+    if kind == Kind::Op {
+        let control = m.control(e);
+        f"<p class=\"control\"><span>{control}</span> ".fmt();
+        put_inline(control_gloss(control).as_bytes());
+        "</p>\n".fmt()
+    };
+    put_doc(at, &m.doc(e));
+    put_facts(at.of, e);
+    put_listed(at, e, &decl);
+    let first = true;
+    for x in m.members(e) {
+        if !is_bare(m, x) { continue };
+        if first { "<p class=\"sub\">Implementations</p>\n<ul class=\"impls\">\n".fmt() };
+        first = false;
+        "<li>".fmt();
+        put_code(at, &m.decl(x));
+        "</li>\n".fmt()
+    };
+    if !first { "</ul>\n".fmt() };
+    for x in m.members(e) {
+        if !m.kind(x).is_listed() && !is_bare(m, x) { put_entry(at, x, level + 1) }
+    };
+    "</section>\n".fmt()
+}
+
+fn put_facts(p: &Page, e: EntryId) with Fmt, Alloc, Panic {
+    let iface = Escaped(if let Some(i) = &p.iface { &i[..] } else { b"the module's .iface" });
+    match p.facts(e) {
+        Facts::Unsaid => (),
+        Facts::Committed([]) => {
+            f"<p class=\"iface\">Committed interface (<code>{iface}</code>): the signature alone.</p>\n".fmt()
+        },
+        Facts::Committed(lines) => {
+            let s = if lines.len() == 1 { "" } else { "s" };
+            f"<details class=\"iface\"><summary>Committed interface (<code>{iface}</code>): {lines.len()} line{s}</summary><pre><code>".fmt();
+            for l in lines, i in 0.. {
+                if 0 < i { "\n".fmt() };
+                Escaped(l).fmt()
+            };
+            "</code></pre></details>\n".fmt()
+        },
+        Facts::Unpublished => {
+            f"<p class=\"iface\">Not in the committed interface (<code>{iface}</code>): <code>weir interface --bless</code> publishes it.</p>\n".fmt()
+        },
+        Facts::Builtin => {
+            let note = builtin_note(p.module.kind(e));
+            f"<p class=\"iface\">{Escaped(note.as_bytes())}</p>\n".fmt()
+        },
+    }
+}
+
+// Puts the fields, the variants or the clauses of `e`, declared by `decl`.
+fn put_listed(at: Scope, e: EntryId, decl: &[u8]) with Fmt, Alloc, Panic {
+    let m = &at.of.module;
+    let first = true;
+    for x in m.members(e) {
+        let kind = m.kind(x);
+        if !kind.is_listed() { continue };
+        if first {
+            "<p class=\"sub\">".fmt();
+            match kind {
+                Kind::Field => put_str("Fields"),
+                Kind::Variant => put_str("Variants"),
+                _ => put_handled(at, decl),
+            };
+            "</p>\n<dl class=\"members\">\n".fmt()
+        };
+        first = false;
+        put_member(at, x);
+        let doc = m.doc(x);
+        if !doc.is_empty() { put_html(&at.link(&doc), Some(at)) };
+        if m.members(x).next().is_some() {
+            "\n<dl class=\"members\">\n".fmt();
+            for f in m.members(x) {
+                put_member(at, f);
+                put_html(&at.link(&m.doc(f)), Some(at));
+                "</dd>\n".fmt()
+            };
+            "</dl>\n".fmt()
+        };
+        "</dd>\n".fmt()
+    };
+    if !first { "</dl>\n".fmt() }
+}
+
+// Puts a listed member's declaration, its description begun.
+fn put_member(at: Scope, x: EntryId) with Fmt, Alloc, Panic {
+    let m = &at.of.module;
+    f"<dt id=\"{Escaped(&m.anchor(x))}\">".fmt();
+    put_code(at, &m.decl(x));
+    "</dt><dd>".fmt()
+}
+
+fn put_handled(at: Scope, decl: &[u8]) with Fmt, Alloc, Panic {
+    let Some(effect) = handled(decl) else { return put_str("Clauses") };
+    "Handles ".fmt();
+    let href = at.href(effect);
+    if let Some(h) = &href { f"<a href=\"{Escaped(h)}\">".fmt() };
+    f"<code>{Escaped(effect)}</code>".fmt();
+    if href.is_some() { "</a>".fmt() };
+    ", with clauses".fmt()
+}

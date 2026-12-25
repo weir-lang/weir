@@ -1,0 +1,154 @@
+// `weir doc --search <word>..`: the entries of std and the sections of the guides that words are
+// about, the best first.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{Fmt, String, joined};
+use std::test::{assert, assert_eq};
+use tool::doc_guide::{Guide, Section, sections};
+use tool::doc_item::{Module};
+use tool::doc_lookup::{Row, rows, short};
+use tool::doc_text::{lowered, sentence, summary};
+
+// How many of std's entries and of the guides' sections a search prints.
+const HITS: usize = 20;
+const SECTIONS: usize = 8;
+
+// What a word in a text is worth, by which text it is: the name before the path, the path before
+// the first paragraph, that before the rest.
+const NAME: usize = 8;
+const PATH: usize = 5;
+const TITLE: usize = 5;
+const FIRST: usize = 3;
+const REST: usize = 1;
+
+// How well a thing answers a search.
+struct Rank: forget copy {
+    // How many of the words it has.
+    answered: usize,
+    score: usize,
+    // How late its first paragraph says those it is what answers: what a thing does comes first.
+    late: usize,
+}
+
+impl Eq for Rank = DeriveEq;
+
+impl Debug for Rank = DeriveDebug;
+
+// The rank for `words` of what has the texts `of`, in lower case, each with its worth.
+fn rank(words: &[Buf<u8>], of: &[(&[u8], usize)]) -> Rank with Panic {
+    let r = Rank { answered: 0, score: 0, late: 0 };
+    for w in words {
+        let (best, late) = (0, 0);
+        for &(text, worth) in of {
+            let at = text.find(w) ?? continue;
+            // A whole text that is the word is worth twice.
+            let worth = if text.len() == w.len() { worth * 2 } else { worth };
+            if best < worth {
+                best = worth;
+                late = if worth == FIRST { at } else { 0 }
+            }
+        };
+        if 0 < best { r.answered += 1 };
+        r.score += best;
+        r.late += late
+    };
+    r
+}
+
+fn rank_entry(words: &[Buf<u8>], path: &[u8], name: &[u8], doc: &[u8], decl: &[u8]) -> Rank with
+    Alloc,
+    Panic,
+{
+    let rest: Buf<u8> = Buf::from_slice(doc);
+    rest.push(b'\n');
+    rest.extend_from_slice(decl);
+    let (name, path, first, rest) = (lowered(name), lowered(path), lowered(&summary(doc)), lowered(
+        &rest,
+    ));
+    rank(words, &[(&name[..], NAME), (&path[..], PATH), (&first[..], FIRST), (&rest[..], REST)])
+}
+
+// What a search found: its rank, and how it is listed.
+struct Hit {
+    rank: Rank,
+    line: Buf<u8>,
+}
+
+// Keeps the best of `hits`, `most` of them, of those that answer as many words as the best does.
+fn keep_best(hits: &mut Buf<Hit>, most: usize) with Alloc {
+    let answered = 1;
+    for h in &*hits { if answered < h.rank.answered { answered = h.rank.answered } };
+    hits.retain(|h| h.rank.answered == answered);
+    hits.sort_by(|a, b| {
+        let (r, s) = (a.rank, b.rank);
+        if r.score != s.score { return s.score < r.score };
+        if r.late != s.late { return r.late < s.late };
+        a.line.as_bytes() < b.line.as_bytes()
+    });
+    hits.truncate(most)
+}
+
+fn listed(path: &[u8], doc: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::from_slice(path);
+    out.extend_from_str("  ");
+    out.extend_from_slice(&short(sentence(doc)));
+    out
+}
+
+// Puts a line for each of the best entries of `modules` and the best sections of `guides`, a guide
+// and its text each, for the words `asked`; an `Err` where nothing is about them.
+pub fn put_found(
+    modules: &[Module],
+    guides: &[(Guide, Buf<u8>)],
+    asked: &[Buf<u8>],
+) -> Result<Unit, String> with Fmt, Alloc, Panic {
+    let words: Buf<Buf<u8>> = Buf::new();
+    for w in asked { words.push(lowered(w)) };
+    let (items, found): (Buf<Hit>, Buf<Hit>) = (Buf::new(), Buf::new());
+    for r in &rows(modules) {
+        let Row { path, module, entry, .. } = r;
+        let m = &modules[*module];
+        let doc = m.doc(*entry);
+        let rank = rank_entry(&words, path, m.name(*entry), &doc, &m.decl(*entry));
+        if 0 < rank.answered { items.push(Hit { rank, line: listed(path, &doc) }) }
+    };
+    for m in modules {
+        let doc = m.own_doc();
+        let name = m.path.as_bytes().strip_prefix(b"std::") ?? m.path.as_bytes();
+        let rank = rank_entry(&words, &m.path, name, &doc, b"");
+        if 0 < rank.answered { items.push(Hit { rank, line: listed(&m.path, &doc) }) }
+    };
+    for (g, text) in guides {
+        for &Section { id, title, text } in &sections(text) {
+            let (heading, under) = (lowered(title), lowered(text));
+            let rank = rank(&words, &[(&heading[..], TITLE), (&under[..], REST)]);
+            if rank.answered == 0 { continue };
+            let line = String::from_fmt(f"{g.name}:{id}  {title}");
+            found.push(Hit { rank, line: Buf::from_slice(line.as_bytes()) })
+        }
+    };
+    keep_best(&mut items, HITS);
+    keep_best(&mut found, SECTIONS);
+    if items.is_empty() && found.is_empty() {
+        return Err(
+            String::from_fmt(f"nothing in std or the guides is about `{joined(&words, " ")}`"),
+        )
+    };
+    for h in &items { f"{h.line}\n".fmt() };
+    for h in &found { f"{h.line}\n".fmt() };
+    "\n`weir doc <name>` shows one.\n".fmt();
+    Ok(())
+}
+
+#[test]
+fn a_word_ranks_by_where_it_is() with Alloc, Panic {
+    let words: Buf<Buf<u8>> = Buf::new();
+    words.push(Buf::from_slice(b"map"));
+    words.push(Buf::from_slice(b"key"));
+    let r = rank_entry(&words, b"std::map::Map", b"Map", b"Holds a key.", b"struct Map");
+    assert_eq(r, Rank { answered: 2, score: 19, late: 8 });
+    let r = rank_entry(&words, b"std::map::len", b"len", b"How many.\n\nNo key.", b"");
+    assert_eq(r, Rank { answered: 2, score: 6, late: 0 });
+    assert(rank_entry(&words, b"a", b"a", b"", b"").answered == 0, "nothing")
+}

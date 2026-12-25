@@ -1,0 +1,259 @@
+// `weir.lock`, which pins each git package of a root's dependency graph by the hash of its tree, and
+// the cache the trees are fetched into, `<home>/git/<commit>`. `weir fetch` alone writes either
+// (tool/fetch.weir).
+use std::buf::{Buf};
+use std::env::{var};
+use std::error::{ErrorKind};
+use std::hash::{Sha256};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use std::utf8::{valid_up_to};
+use tool::files::{Entry, Failure, Files, Kind, Unread, is_dir, join, read_text};
+use tool::graph::{Graph, Problem, Trees};
+use tool::package::{Origin, is_rev};
+
+pub const LOCKFILE: Str = "weir.lock";
+
+const HEADER: Str = "# weir.lock: the git packages of this package's dependency graph, written by `weir fetch`";
+
+// One git package: what identifies it, the hash of its tree, and the name it gives itself.
+pub struct Pin {
+    pub name: Buf<u8>,
+    pub url: Buf<u8>,
+    pub rev: Buf<u8>,
+    // `sha256:<hex>`.
+    pub hash: Buf<u8>,
+}
+
+pub struct Lock {
+    pub pins: Buf<Pin>,
+}
+
+// Why a lockfile is not read, and at which line, 0 for the file.
+pub struct Unlocked {
+    pub line: u32,
+    pub message: String,
+}
+
+impl Lock {
+    pub fn new() -> Lock with Alloc {
+        Lock { pins: Buf::new() }
+    }
+
+    pub fn parse(text: &[u8]) -> Result<Lock, Unlocked> with Alloc {
+        let lock = Lock::new();
+        for raw in text.lines(), i in 0.. {
+            let line = (i +% 1).wrap::<u32>();
+            let (body, _) = raw.split_once(b'#') ?? (raw, b"");
+            let words: Buf<&[u8]> = Buf::new();
+            for w in body.split(b' ') { if !w.trim().is_empty() { words.push(w.trim()) } };
+            let (name, url, rev, hash) = match &words[..] {
+                [] => continue,
+                [name, b"git", url, b"rev", rev, b"hash", hash] => (*name, *url, *rev, *hash),
+                _ => return Err(Unlocked {
+                    line,
+                    message: String::from_str(
+                        "a lock line is `<package> git <url> rev <rev> hash sha256:<hex>`",
+                    ),
+                }),
+            };
+            if !is_rev(rev) || !is_hash(hash) {
+                return Err(Unlocked {
+                    line,
+                    message: String::from_str("a revision or a hash is malformed"),
+                })
+            };
+            if lock.pin(url, rev).is_some() {
+                return Err(Unlocked {
+                    line,
+                    message: String::from_fmt(f"`{url} rev {rev}` is pinned twice"),
+                })
+            };
+            lock.pins.push(Pin {
+                name: Buf::from_slice(name),
+                url: Buf::from_slice(url),
+                rev: Buf::from_slice(rev),
+                hash: Buf::from_slice(hash),
+            })
+        };
+        Ok(lock)
+    }
+
+    // Its text, the pins sorted.
+    pub fn text(&mut self) -> Buf<u8> with Alloc {
+        self.pins.sort_by(|a, b| before(a, b));
+        let out = String::from_str(HEADER);
+        out.push('\n');
+        for p in &self.pins { out.push_fmt(f"{p.name} git {p.url} rev {p.rev} hash {p.hash}\n") };
+        Buf::from_slice(out.as_bytes())
+    }
+
+    // The pin of commit `rev` of the repository `url`.
+    pub fn pin(&self, url: &[u8], rev: &[u8]) -> Option<&Pin> {
+        self.pins.iter().find(|p| p.url.as_bytes() == url && p.rev.as_bytes() == rev)
+    }
+}
+
+fn before(a: &Pin, b: &Pin) -> Bool {
+    if a.name.as_bytes() != b.name.as_bytes() { return a.name.as_bytes() < b.name.as_bytes() };
+    if a.url.as_bytes() != b.url.as_bytes() { return a.url.as_bytes() < b.url.as_bytes() };
+    a.rev.as_bytes() < b.rev.as_bytes()
+}
+
+fn is_hash(s: &[u8]) -> Bool {
+    match s.strip_prefix(b"sha256:") {
+        Some(h) => h.len() == 64 && is_hex(h),
+        None => false,
+    }
+}
+
+fn is_hex(s: &[u8]) -> Bool {
+    s.iter().all(|c| *c is b'0'..=b'9' | b'a'..=b'f')
+}
+
+// The lockfile of the package at `root`; `None` where it has none.
+pub fn read_lock(root: &[u8]) -> Result<Option<Lock>, Unlocked> with Files, Alloc {
+    match read_text(&join(root, LOCKFILE.as_bytes())) {
+        Ok(text) => match Lock::parse(&text) {
+            Ok(l) => Ok(Some(l)),
+            Err(e) => Err(e),
+        },
+        Err(Unread::Host(NotFound)) => Ok(None),
+        Err(e) => Err(Unlocked { line: 0, message: String::from_fmt(f"cannot be read: {e}") }),
+    }
+}
+
+// Where fetched trees live: `$WEIR_HOME`, else beneath the user's cache. A relative path in a
+// variable is no place.
+pub fn home() -> Option<Buf<u8>> with Env, Alloc {
+    if let Some(h) = absolute_var(b"WEIR_HOME") { return Some(h) };
+    if let Some(c) = absolute_var(b"XDG_CACHE_HOME") { return Some(join(&c, b"weir/deps")) };
+    let h = absolute_var(b"HOME")?;
+    Some(join(&h, b".cache/weir/deps"))
+}
+
+// The variable `name`, where it is an absolute path.
+pub fn absolute_var(name: &[u8]) -> Option<Buf<u8>> with Env, Alloc {
+    let v = var(name)?;
+    if v.as_bytes().starts_with(b"/") { Some(v) } else { None }
+}
+
+// The directory commit `rev` is fetched to.
+pub fn tree_dir(rev: &[u8]) -> Option<Buf<u8>> with Env, Alloc {
+    let h = home()?;
+    Some(join(&join(&h, b"git"), rev))
+}
+
+// The trees already fetched.
+pub handler Cached for Trees with Files, Env, Alloc {
+    fn tree(_dep, _url, rev) {
+        let d = tree_dir(rev)?;
+        if is_dir(&d) { Some(d) } else { None }
+    }
+}
+
+// The hash of the tree at `dir`: SHA-256 of each file, by its path from `dir`, as that path, a NUL,
+// its length, a NUL and its bytes. A link or another special file is refused: what it names is
+// outside what the hash pins.
+pub fn tree_hash(dir: &[u8]) -> Result<Buf<u8>, String> with Files, Alloc {
+    let files: Buf<Buf<u8>> = Buf::new();
+    walk(dir, b"", &mut files)?;
+    files.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    let h = Sha256::new();
+    let text: Buf<u8> = Buf::new();
+    for f in &files {
+        let path = join(dir, f);
+        text.clear();
+        if let Err(e) = read_file(&path, &mut text) {
+            return Err(String::from_fmt(f"{path}: {Failure(e)}"))
+        };
+        h.update(f);
+        h.update(String::from_fmt(f"\0{text.len()}\0").as_bytes());
+        h.update(&text)
+    };
+    let out = String::from_str("sha256:");
+    for b in h.finish() { out.push_fmt(f"{b:02x}") };
+    Ok(Buf::from_slice(out.as_bytes()))
+}
+
+fn walk(dir: &[u8], prefix: &[u8], out: &mut Buf<Buf<u8>>) -> Result<Unit, String> with
+    Files,
+    Alloc,
+{
+    let entries: Buf<Entry> = Buf::new();
+    if let Err(e) = list_dir(dir, &mut entries) {
+        return Err(String::from_fmt(f"{dir}: {Failure(e)}"))
+    };
+    for e in &entries {
+        let path = join(dir, &e.name);
+        if valid_up_to(&e.name) < e.name.len() {
+            return Err(String::from_fmt(f"{path}: a file name that is not UTF-8"))
+        };
+        let from_top = join(prefix, &e.name);
+        match e.kind {
+            Kind::Dir => walk(&path, &from_top, &mut *out)?,
+            Kind::File => out.push(from_top),
+            _ => return Err(
+                String::from_fmt(
+                    f"`{from_top}` is a symbolic link or special file, which a package tree may not hold",
+                ),
+            ),
+        }
+    };
+    Ok(())
+}
+
+// R-Lock: each git package a root reaches is pinned at its commit in the root's lockfile.
+pub fn lock_problems(g: &mut Graph) with Files, Alloc, Panic {
+    for root in 0..g.nodes.len() {
+        if !g.is_root(root) { continue };
+        let reached = g.reached(root);
+        let pinned = g.edges.iter().any(|e| reached.contains(&e.from) && is_git(g, e.from, e.dep));
+        if !pinned { continue };
+        let file = join(&g.nodes[root].shown, LOCKFILE.as_bytes());
+        let lock = match read_lock(&g.nodes[root].canon) {
+            Ok(l) => l ?? Lock::new(),
+            Err(e) => {
+                let message = String::from_fmt(f"`{file}` {e.message}; `weir fetch` rewrites it");
+                g.problems.push(Problem { rule: "R-Lock", file, line: e.line, width: 0, message });
+                continue
+            },
+        };
+        for &from in &reached {
+            for i in 0..g.edges.len() {
+                let e = g.edges[i];
+                if e.from != from { continue };
+                let d = g.dep(e);
+                let Origin::Git { url, rev } = &d.source else { continue };
+                if lock.pin(url, rev).is_some() { continue };
+                let m = String::from_fmt(
+                    f"dependency `{d.name}` at rev {rev} is not pinned in `{file}`: run `weir fetch` in `{g.nodes[root].shown}`",
+                );
+                g.broken("R-Lock", e.from, e.dep, m)
+            }
+        }
+    }
+}
+
+fn is_git(g: &Graph, from: usize, dep: usize) -> Bool with Panic {
+    g.nodes[from].package.deps[dep].source is Origin::Git { .. }
+}
+
+#[test]
+fn a_lock_is_written_sorted_and_read_back() with Alloc, Panic {
+    let pin = |name: Str, c: u8| {
+        let (rev, hash): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::from_slice(b"sha256:"));
+        rev.resize(40, c);
+        hash.resize(71, b'0');
+        let name: Buf<u8> = Buf::from_slice(name.as_bytes());
+        Pin { url: name.clone(), name, rev, hash }
+    };
+    let lock = Lock::new();
+    lock.pins.push(pin("zeta", b'b'));
+    lock.pins.push(pin("alpha", b'a'));
+    let text = lock.text();
+    let Ok(back) = Lock::parse(&text) else { Panic.panic("not read back") };
+    assert_eq(back.pins[0].name.as_bytes(), b"alpha");
+    assert_eq(back.text().as_bytes(), text.as_bytes());
+    assert(Lock::parse(b"x git u rev abc hash sha256:00\n").is_err(), "a short hash")
+}

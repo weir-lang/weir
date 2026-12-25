@@ -1,0 +1,92 @@
+// What LLVM says it did to a program (`weir build --remarks`), in Weir's words where it is about one
+// of Weir's rules.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::set::{HashSet};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+use native::facts::{Insistent};
+
+// The tag clang ends a remark with that is about a call the inliner left.
+const LEFT: &[u8] = b" [-Rpass-missed=inline]";
+
+// What clang wrote, each line once: a loop inlined into several callers is several loops, told
+// alike. A remark at a place reads `remark: path:line:col: message`; it is told place first, as
+// weir's own are, and left out when `path` is beneath `std`, which is empty where std's are wanted.
+// Of the calls the inliner left, only those of a function in `insistent` are told, each once.
+pub fn told(said: &[u8], std: &[u8], insistent: &[Insistent]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let seen: HashSet<&[u8]> = HashSet::new();
+    // LLVM has two inliners, and both name a call.
+    let calls: HashSet<Buf<u8>> = HashSet::new();
+    for line in said.lines() {
+        if !seen.insert(line) { continue };
+        let Some((at, message)) = placed(line) else {
+            if !line.ends_with(LEFT) {
+                out.extend_from_slice(line);
+                out.push(b'\n')
+            };
+            continue
+        };
+        if !std.is_empty() && at.starts_with(std) { continue };
+        let Some(message) = message.strip_suffix(LEFT) else {
+            append_fmt(&mut out, f"{at}: remark: {message}\n");
+            continue
+        };
+        let (callee, why) = left(message) ?? continue;
+        let Some(i) = insistent.iter().find(|i| is_it(callee, i.fun)) else { continue };
+        let words: Buf<u8> = Buf::new();
+        append_fmt(
+            &mut words,
+            f"{at}: remark: `{i.item}` is #[inline(always)] and is not inlined ({why})\n",
+        );
+        if calls.contains(&words) { continue };
+        out.extend_from_slice(&words);
+        calls.insert(words)
+    };
+    out
+}
+
+// The place and the message of a remark that has a place.
+fn placed(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (at, message) = line.strip_prefix(b"remark: ")?.split_once_str(b": ")?;
+    let (rest, col) = at.rsplit_once(b':')?;
+    let (_, line) = rest.rsplit_once(b':')?;
+    if digits(col) && digits(line) { Some((at, message)) } else { None }
+}
+
+fn digits(s: &[u8]) -> Bool {
+    !s.is_empty() && s.iter().all(|c| *c in b'0'..=b'9')
+}
+
+// The function called and the reason, of a call the inliner left, in either form LLVM 23 has:
+// `'f, is not inlined intog': reason`, and `'f' not inlined into 'g' because … (cost=never): reason`.
+fn left(message: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = message.strip_prefix(b"'")?;
+    if let Some((callee, tail)) = rest.split_once_str(b", is not inlined into") {
+        return Some((callee, tail.split_once_str(b"': ")?.1))
+    };
+    let (callee, tail) = rest.split_once_str(b"' not inlined into '")?;
+    Some((callee, tail.rsplit_once_str(b": ")?.1))
+}
+
+// Whether `callee` is the IR's name of function `n`.
+fn is_it(callee: &[u8], n: u32) -> Bool {
+    let rest = callee.strip_prefix(b"f") ?? return false;
+    let k = 0u32;
+    for &c in rest {
+        if !(c in b'0'..=b'9') { return false };
+        k = k *| 10 +| u32::from(c -% b'0')
+    };
+    !rest.is_empty() && k == n
+}
+
+#[test]
+fn a_call_left_is_told_once_and_only_of_who_insists() with Alloc, Panic {
+    let said = b"warning: w\nremark: p.w:9:5: 'f6, is not inlined intof3': conflicting features [-Rpass-missed=inline]\nremark: p.w:9:5: 'f6' not inlined into 'f3' because it should never be inlined (cost=never): conflicting features [-Rpass-missed=inline]\nremark: p.w:7:3: 'f4' not inlined into 'f1' because too costly to inline (cost=310, threshold=225) [-Rpass-missed=inline]\nremark: /s/buf.weir:2:5: vectorized loop [-Rpass=loop-vectorize]\nremark: p.w:2:5: vectorized loop [-Rpass=loop-vectorize]\nremark: p.w:x:5: m\n";
+    let insistent = [Insistent { fun: 6, item: Buf::from_slice(b"wide") }];
+    assert_eq(
+        told(said, b"/s/", &insistent).as_bytes(),
+        b"warning: w\np.w:9:5: remark: `wide` is #[inline(always)] and is not inlined (conflicting features)\np.w:2:5: remark: vectorized loop [-Rpass=loop-vectorize]\nremark: p.w:x:5: m\n",
+    )
+}

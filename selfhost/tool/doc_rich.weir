@@ -1,0 +1,433 @@
+// The HTML of the Markdown doc comments use: headings, paragraphs, flat lists, tables without
+// alignment, fenced code, code spans, emphasis, links and empty `<a id>` anchors. All else a comment
+// writes is escaped text, so nothing in one runs.
+use std::buf::{Buf};
+use std::str::{lines_text, trim_text, trim_text_start};
+use std::string::{Display, Fmt, ToBuf, put_utf8_lossy};
+use std::test::{assert, assert_eq};
+use std::utf8::{char_at};
+use tool::doc_link::{Scope};
+use tool::doc_text::{code_span, fence_closes, fence_open, ticks};
+use word::{first_word, is_word};
+
+// Text as a page displays it.
+pub struct Escaped(pub &[u8]): forget copy;
+
+impl Display for Escaped {
+    fn fmt(&self) with Fmt {
+        let rest = self.0;
+        while let Some(at) = rest.find_any(b"&<>\"") {
+            if rest.len() <= at { break };
+            put_utf8_lossy(&rest[..at]);
+            match rest[at] {
+                b'&' => "&amp;".fmt(),
+                b'<' => "&lt;".fmt(),
+                b'>' => "&gt;".fmt(),
+                _ => "&quot;".fmt(),
+            };
+            rest = &rest[at + 1..]
+        };
+        put_utf8_lossy(rest)
+    }
+}
+
+// The text of a list's item after its marker, `- `, `* ` or `1. `, and whether that is a number.
+fn item(line: &[u8]) -> Option<(Bool, &[u8])> {
+    if let Some(r) = line.strip_prefix(b"- ").or(line.strip_prefix(b"* ")) {
+        return Some((false, r))
+    };
+    let after = line.trim_start_with(|c| c is b'0'..=b'9');
+    if after.len() == line.len() { return None };
+    Some((true, after.strip_prefix(b". ")?))
+}
+
+// The cells of a table's row `| a | b |`, parted at each `|` outside a code span.
+fn cells(row: &[u8]) -> Buf<&[u8]> with Alloc, Panic {
+    let row = trim_text(row);
+    let row = row.strip_prefix(b"|") ?? row;
+    let row = row.strip_suffix(b"|") ?? row;
+    let out: Buf<&[u8]> = Buf::new();
+    let (start, at) = (0usize, 0usize);
+    while let Some(i) = (&row[at..]).find_any(b"|`") {
+        at += i;
+        if row[at] == b'`' {
+            at += code_span(&row[at..]) ?? ticks(&row[at..]);
+            continue
+        };
+        out.push(trim_text(&row[start..at]));
+        at += 1;
+        start = at
+    };
+    out.push(trim_text(&row[start..]));
+    out
+}
+
+// Whether `row` is the row under a table's heads: `|---|---|`.
+fn is_delimiter(row: &[u8]) -> Bool with Alloc, Panic {
+    if !trim_text_start(row).starts_with(b"|") { return false };
+    for &c in &cells(row) {
+        let c = c.strip_prefix(b":") ?? c;
+        let c = c.strip_suffix(b":") ?? c;
+        if c.is_empty() || !c.iter().all(|b| *b == b'-') { return false }
+    };
+    true
+}
+
+// Puts the paragraph gathered in `lines`, and empties it.
+fn put_paragraph(lines: &mut Buf<u8>) with Fmt, Alloc, Panic {
+    if lines.is_empty() { return };
+    "<p>".fmt();
+    put_inline(lines);
+    "</p>\n".fmt();
+    lines.clear()
+}
+
+// Puts the HTML of `md`. The names of its Weir code link to what `at` finds for them.
+pub fn put_html(md: &[u8], at: Option<Scope>) with Fmt, Alloc, Panic {
+    let lines: Buf<&[u8]> = lines_text(md).collect();
+    let para: Buf<u8> = Buf::new();
+    let i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = trim_text_start(line);
+        if let Some((ticks, info)) = fence_open(line) {
+            put_paragraph(&mut para);
+            let from = i + 1;
+            i = from;
+            while i < lines.len() && !fence_closes(lines[i], ticks) { i += 1 };
+            put_code(&lines[from..i], info, at);
+            i += 1;
+            continue
+        };
+        if t.is_empty() {
+            put_paragraph(&mut para);
+            i += 1;
+            continue
+        };
+        let flush = t.len() == line.len();
+        let whole = anchor(t).map_or(false, |a| a.1 == t.len());
+        if flush && whole {
+            put_paragraph(&mut para);
+            f"{t}\n".fmt();
+            i += 1;
+            continue
+        };
+        let title = t.trim_start_with(|c| c == b'#');
+        let level = t.len() - title.len();
+        if flush && level in 1..=6 && title.starts_with(b" ") {
+            put_paragraph(&mut para);
+            f"<h{level}>".fmt();
+            put_inline(trim_text(title));
+            f"</h{level}>\n".fmt();
+            i += 1;
+            continue
+        };
+        if t.starts_with(b"|") && i + 1 < lines.len() && is_delimiter(lines[i + 1]) {
+            put_paragraph(&mut para);
+            let from = i;
+            i += 2;
+            while i < lines.len() && trim_text_start(lines[i]).starts_with(b"|") { i += 1 };
+            put_table(line, &lines[from + 2..i]);
+            continue
+        };
+        if flush && item(t).is_some() {
+            put_paragraph(&mut para);
+            i += put_list(&lines[i..]);
+            continue
+        };
+        if !para.is_empty() { para.push(b'\n') };
+        para.extend_from_slice(line);
+        i += 1
+    };
+    put_paragraph(&mut para)
+}
+
+// Puts a block of code. Its language is the first word of the fence's info string, Weir where there
+// is none; `weir no_run` and `weir error R-Loan` are Weir.
+fn put_code(lines: &[&[u8]], info: &[u8], at: Option<Scope>) with Fmt, Alloc, Panic {
+    let code: Buf<u8> = Buf::new();
+    for &l in lines, i in 0.. {
+        if 0 < i { code.push(b'\n') };
+        code.extend_from_slice(l)
+    };
+    let (lang, _) = info.split_once(b' ') ?? (info, b"");
+    let lang = if lang.is_empty() { b"weir" } else { lang };
+    f"<pre><code class=\"language-{Escaped(lang)}\">".fmt();
+    if lang == b"weir" { put_linked(&code, at) } else { Escaped(&code).fmt() };
+    "</code></pre>\n".fmt()
+}
+
+fn put_table(heads: &[u8], rows: &[&[u8]]) with Fmt, Alloc, Panic {
+    let row = |cs: &[&[u8]], tag: Str| {
+        for &c in cs {
+            f"<{tag}>".fmt();
+            put_inline(c);
+            f"</{tag}>".fmt()
+        }
+    };
+    "<table>\n<thead><tr>".fmt();
+    row(&cells(heads), "th");
+    "</tr></thead>\n<tbody>\n".fmt();
+    for &r in rows {
+        "<tr>".fmt();
+        row(&cells(r), "td");
+        "</tr>\n".fmt()
+    };
+    "</tbody>\n</table>\n".fmt()
+}
+
+// Puts the list that starts `lines`, an item with the indented lines after it: how many lines it is.
+fn put_list(lines: &[&[u8]]) -> usize with Fmt, Alloc, Panic {
+    let tag = if item(lines[0]) is Some((true, _)) { "ol" } else { "ul" };
+    f"<{tag}>\n".fmt();
+    let i = 0usize;
+    while i < lines.len() {
+        let (_, first) = item(lines[i]) ?? break;
+        let text: Buf<u8> = Buf::from_slice(first);
+        i += 1;
+        while i < lines.len() && lines[i].starts_with(b"  ") && !trim_text(lines[i]).is_empty() {
+            text.push(b'\n');
+            text.extend_from_slice(trim_text(lines[i]));
+            i += 1
+        };
+        "<li>".fmt();
+        put_inline(&text);
+        "</li>\n".fmt()
+    };
+    f"</{tag}>\n".fmt();
+    i
+}
+
+// Puts the HTML of text within a line: code spans, links, `**strong**`, `*emphasis*` and anchors.
+pub fn put_inline(s: &[u8]) with Fmt, Panic {
+    let (strong, em) = (false, false);
+    let rest = s;
+    while let Some(at) = rest.find_any(b"`<[*") {
+        Escaped(&rest[..at]).fmt();
+        rest = &rest[at..];
+        let len = match rest {
+            [b'`', ..] => {
+                let open = ticks(rest);
+                match code_span(rest) {
+                    Some(len) => {
+                        let code = (&rest[open..len - open]).trim_with(|c| c == b' ');
+                        f"<code>{Escaped(code)}</code>".fmt();
+                        len
+                    },
+                    None => {
+                        put_utf8_lossy(&rest[..open]);
+                        open
+                    },
+                }
+            },
+            [b'<', ..] => match anchor(rest) {
+                Some((id, len)) => {
+                    f"<a id=\"{id}\"></a>".fmt();
+                    len
+                },
+                None => {
+                    "&lt;".fmt();
+                    1
+                },
+            },
+            [b'[', ..] => match link(rest) {
+                Some((text, href, len)) => {
+                    if is_safe(href) {
+                        f"<a href=\"{Escaped(href)}\">".fmt();
+                        put_inline(text);
+                        "</a>".fmt()
+                    } else {
+                        Escaped(&rest[..len]).fmt()
+                    };
+                    len
+                },
+                None => {
+                    "[".fmt();
+                    1
+                },
+            },
+            [_, b'*', after @ ..] => {
+                if strong || after.find(b"**").is_some() {
+                    (if strong { "</strong>" } else { "<strong>" }).fmt();
+                    strong = !strong
+                } else {
+                    "**".fmt()
+                };
+                2
+            },
+            _ => {
+                if em || (&rest[1..]).contains(&b'*') {
+                    (if em { "</em>" } else { "<em>" }).fmt();
+                    em = !em
+                } else {
+                    "*".fmt()
+                };
+                1
+            },
+        };
+        rest = &rest[len..]
+    };
+    Escaped(rest).fmt();
+    if em { "</em>".fmt() };
+    if strong { "</strong>".fmt() }
+}
+
+const ANCHOR: &[u8] = b"<a id=\"";
+const ANCHOR_END: &[u8] = b"\"></a>";
+
+// An empty anchor `<a id="…"></a>` with a plain id, which `s` starts with: its id and its length.
+fn anchor(s: &[u8]) -> Option<(&[u8], usize)> {
+    let rest = s.strip_prefix(ANCHOR)?;
+    let (id, after) = rest.split_once(b'"')?;
+    if id.is_empty() || !id.iter().all(|c| is_word(*c) || *c is b'.' | b'-') { return None };
+    if !after.starts_with(b"></a>") { return None };
+    Some((id, ANCHOR.len() +| id.len() +| ANCHOR_END.len()))
+}
+
+// Whether a link may go to `href`: `http:`, `https:`, a fragment or a relative path, so that a
+// comment holds no other scheme. A browser drops white space and controls within a URL.
+fn is_safe(href: &[u8]) -> Bool {
+    for scheme in [b"http:", b"https:"] {
+        if scheme.len() <= href.len() && (&href[..scheme.len()]).eq_ignore_ascii_case(scheme) {
+            return true
+        }
+    };
+    for &c in href {
+        if c is b'/' | b'?' | b'#' { break };
+        if c == b':' { return false }
+    };
+    !href.iter().any(|c| *c <= b' ' || *c == 0x7f)
+}
+
+// `[text](href)`, which `s` starts with: its text, its href and its length.
+fn link(s: &[u8]) -> Option<(&[u8], &[u8], usize)> with Panic {
+    let (depth, close, in_code) = (0i64, None, false);
+    for &c in s, i in 0usize.. {
+        match c {
+            b'`' => in_code = !in_code,
+            b'[' if !in_code => depth += 1,
+            b']' if !in_code => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break
+                }
+            },
+            _ => (),
+        }
+    };
+    let close = close?;
+    let after = (&s[close + 1..]).strip_prefix(b"(")?;
+    let end = after.find(b")")?;
+    Some((&s[1..close], &after[..end], close + end + 3))
+}
+
+// The length of the string or character literal `s` starts with, a string that does not close going
+// to its line's end; 0 where it is neither.
+fn literal(s: &[u8]) -> usize {
+    match s {
+        [b'"', ..] => {
+            let escaped = false;
+            for i in 1..s.len() {
+                match s[i] {
+                    b'\n' => return i,
+                    b'"' if !escaped => return i + 1,
+                    c => escaped = c == b'\\' && !escaped,
+                }
+            };
+            s.len()
+        },
+        [b'\'', b'\\', rest @ ..] => quoted(rest, 3),
+        [b'\'', rest @ ..] => quoted(rest, 2),
+        _ => 0,
+    }
+}
+
+// The length of a character literal whose character starts `s`, `more` bytes longer than it.
+fn quoted(s: &[u8], more: usize) -> usize {
+    let (_, w) = char_at(s, 0) ?? return 0;
+    if w < s.len() && s[w] == b'\'' { w +| more } else { 0 }
+}
+
+// Puts Weir code, each capitalised name that names a type for `at` a link to it; literals and
+// comments are left as they are.
+pub fn put_linked(code: &[u8], at: Option<Scope>) with Fmt, Alloc, Panic {
+    let rest = code;
+    while let Some(from) = rest.iter().position(|c| is_start(*c)) {
+        Escaped(&rest[..from]).fmt();
+        rest = &rest[from..];
+        let end = if is_word(rest[0]) {
+            let word = first_word(rest);
+            let href = if let (b'A'..=b'Z', Some(at)) = (word[0], at) {
+                at.type_href(word)
+            } else {
+                None
+            };
+            match href {
+                Some(href) => f"<a href=\"{Escaped(&href)}\">{word}</a>".fmt(),
+                None => put_utf8_lossy(word),
+            };
+            word.len()
+        } else {
+            let end = if rest.starts_with(b"//") {
+                rest.find(b"\n") ?? rest.len()
+            } else {
+                literal(rest).max(1)
+            };
+            Escaped(&rest[..end]).fmt();
+            end
+        };
+        rest = &rest[end..]
+    };
+    Escaped(rest).fmt()
+}
+
+fn is_start(c: u8) -> Bool {
+    c is b'/' | b'"' | b'\'' | b'_' | b'a'..=b'z' | b'A'..=b'Z'
+}
+
+fn shown(put: fn() with Fmt any) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    with ToBuf(&mut out) { put() };
+    out
+}
+
+#[test]
+fn renders_the_subset() with Alloc, Panic {
+    let md = b"# Title `x`\n\nA *b* **c** [d](e.html#f) <a id=\"g\"></a>\n\n- one\n  two\n- three\n\n```weir\nfn f(x: Buf) -> \"<\"\n```\n";
+    assert_eq(
+        shown(|| put_html(md, None)).as_bytes(),
+        b"<h1>Title <code>x</code></h1>\n<p>A <em>b</em> <strong>c</strong> <a href=\"e.html#f\">d</a> <a id=\"g\"></a></p>\n<ul>\n<li>one\ntwo</li>\n<li>three</li>\n</ul>\n<pre><code class=\"language-weir\">fn f(x: Buf) -&gt; &quot;&lt;&quot;</code></pre>\n",
+    );
+    assert_eq(
+        shown(|| put_html(b"| a | `b|c` |\n|---|:-:|\n| 1 | **2** |\n\nAfter.\n", None)).as_bytes(),
+        b"<table>\n<thead><tr><th>a</th><th><code>b|c</code></th></tr></thead>\n<tbody>\n<tr><td>1</td><td><strong>2</strong></td></tr>\n</tbody>\n</table>\n<p>After.</p>\n",
+    );
+    assert_eq(
+        shown(|| put_html(b"| not a table |\n", None)).as_bytes(),
+        b"<p>| not a table |</p>\n",
+    )
+}
+
+#[test]
+fn nothing_a_comment_writes_runs() with Alloc, Panic {
+    assert_eq(
+        shown(|| put_html(b"<a id=\"x\"><script>alert(1)</script></a>\n", None)).as_bytes(),
+        b"<p>&lt;a id=&quot;x&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;/a&gt;</p>\n",
+    );
+    let same = b"[t](javascript:alert(1)) [u](JavaScript:x) [v](data:text/html,x) [w](java\tscript:x)";
+    assert_eq(shown(|| put_inline(same)).as_bytes(), same);
+    assert(is_safe(b"HTTP://y") && is_safe(b"../d/p.html?q=a:b") && is_safe(b"#g"), "a page")
+}
+
+#[test]
+fn a_literal_ends_at_its_quote() with Alloc, Panic {
+    assert_eq(literal(b"\"a\\\" Buf\", x"), 9);
+    assert_eq(literal(b"'\"', x"), 3);
+    assert_eq(literal(b"'\\n'"), 4);
+    assert_eq(literal(b"'a: loop"), 0);
+    assert_eq(
+        shown(|| put_inline(b"a `b\nc` and ``x `y` z`` then `d")).as_bytes(),
+        b"a <code>b\nc</code> and <code>x `y` z</code> then `d",
+    )
+}

@@ -1,0 +1,362 @@
+// `weir test`: each `#[test]` of a file or a package run as a program of its own, then each program of
+// its doc comments. The lines come in the order of the program, whatever ran beside what, and the
+// status is the worst test's.
+use std::buf::{Buf};
+use std::string::{String, eprintln, print, println};
+use std::test::{assert_eq};
+use diag::{refuses};
+use tool::request::{CoinPath, ExploreOptions, Runner, Target, TestOptions};
+use tool::core::{judged};
+use tool::exec::{Exec};
+use tool::exit::{Exit};
+use tool::explain::{rule_names};
+use tool::files::{Files, exists, is_dir, join, parent};
+use tool::kept::{Kept};
+use tool::package::{site, whole};
+use tool::run::{given};
+use tool::test_around::{block, removed};
+use tool::test_doc::{DocTest, doc_tests};
+use tool::test_end::{Results, TestEnd};
+use tool::test_judge::{Judged, Limits, Placement, judge};
+use tool::test_list::{Home, Test, chosen, homes, tests};
+use tool::test_native::{run_native};
+use tool::toolchain::{Entered, Interpreted, Loaded, Reads, Toolchain, lacks, load_program};
+use tool::toolchain::{read_program, tell};
+
+// Runs the tests of the file, or of the package at or above the directory, that `file` names; `args`
+// is what the programs read as their arguments.
+pub fn test(file: &Target, of: &TestOptions, args: &[Buf<u8>]) -> Exit with
+    Files,
+    Exec,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String> migrates,
+{
+    let limits = Limits { fuel: of.fuel, weak: of.weak, given: given(file, &of.dirs, args) };
+    let read = if is_dir(&file.path) {
+        match whole(&file.path, "test") {
+            Ok((entry, text)) => load_program(&entry, text, file.layout, Reads::Program),
+            Err(why) => {
+                eprintln(&why);
+                return Exit::Refused
+            },
+        }
+    } else {
+        read_program(file, Reads::Program)
+    };
+    let l = match read {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if !l.outside.is_empty() && !refuses(&l.found) {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    let kept = if of.runner is Runner::Native { kept(&l, of) } else { None };
+    let found = kept.as_ref().is_some_and(|k| k.program().is_some());
+    if !found { judged(&mut l, true) };
+    // Nothing is told again of a program that was kept: nothing was told of it. What the check does not
+    // judge yet is told of a program that is interpreted alone.
+    if !l.found.is_empty() { kept = None };
+    tell(&l.found, file.layout, &l.sources);
+    let homes = homes(&l.sources, &l.graph);
+    let Some(core) = &l.core else { return Exit::Refused };
+    let all = tests(core, &homes);
+    let docs = documented(&l, &homes);
+    let lost = removed(&l, &homes);
+    let count = all.len() + lost.len() + docs.len();
+    lost.retain(|t| chosen(&t.shown, &of.filter));
+    all.retain(|t| chosen(&t.shown, &of.filter));
+    if let Some(name) = unknown_coins(&all, &lost, of, &l, &homes) {
+        eprintln(&name);
+        return Exit::Refused
+    };
+    docs.retain(|d| chosen(&d.shown, &of.filter));
+    if !of.filter.is_empty() && all.is_empty() && lost.is_empty() && docs.is_empty() {
+        eprintln("weir: `--filter` matches no test of the program");
+        return Exit::Refused
+    };
+    let rejected = refuses(&l.found);
+    // A native build is `weir check`'s to refuse where this checker does not judge the program whole.
+    if !(of.runner is Runner::Native) && !l.outside.is_empty() && !rejected {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    if rejected {
+        block(&mut all, &l, &homes);
+        for t in lost.into_iter() { all.push(t) }
+    };
+    let tally = Tally::new(&all);
+    let stop = {
+        with Told(&mut tally);
+        if of.runner is Runner::Native {
+            match l.core.as_mut() {
+                Some(core) => run_native(core, &l.sources, &all, of, kept.as_ref()),
+                None => None,
+            }
+        } else {
+            interpreted(&mut l, &all, of, &limits)
+        }
+    };
+    if let Some(e) = stop { return e };
+    tally.pass_blocked(all.len());
+    let skipped = match of.runner {
+        Runner::Native => Some("--native"),
+        Runner::Explore => Some("--explore"),
+        Runner::Once if !of.coins.is_empty() => Some("--coins"),
+        Runner::Once => None,
+    };
+    let listed = all.len();
+    if skipped.is_none() {
+        listed += docs.len();
+        for d in &docs {
+            if rejected {
+                println(f"doc {d.shown}: not run: the program has errors");
+                tally.not_run += 1;
+                continue
+            };
+            match judge(&d.test, &d.at, &limits, file.layout) {
+                Ok(Judged { end, report }) => {
+                    line("doc", &d.shown, end, report.as_bytes().trim_end(), None);
+                    tally.count(end)
+                },
+                Err(what) => {
+                    lacks(&[what]);
+                    return Exit::Refused
+                },
+            }
+        }
+    };
+    print(f"{listed} tests");
+    if skipped.is_none() && !docs.is_empty() { print(f" ({docs.len()} doc)") };
+    print(f": {tally.passed} passed, {listed - tally.passed - tally.not_run} failed");
+    if tally.not_run != 0 { print(f", {tally.not_run} not run") };
+    if let Some(flag) = skipped {
+        if !docs.is_empty() { print(f", {docs.len()} doc tests not run under {flag}") }
+    };
+    if !of.filter.is_empty() { print(f", {count - all.len() - docs.len()} filtered out") };
+    println("");
+    if rejected { Exit::Diagnostics } else { tally.worst.exit() }
+}
+
+// Where the program of `l`'s tests is kept, if nothing is wrong with it so far.
+fn kept(l: &Loaded, of: &TestOptions) -> Option<Kept> with Files, Env, Alloc, Panic {
+    if !(l.found.is_empty() && l.outside.is_empty() && l.graph.problems.is_empty()) { return None };
+    let all = tests(l.core.as_ref()?, &homes(&l.sources, &l.graph));
+    all.retain(|t| chosen(&t.shown, &of.filter));
+    Kept::of(l, &all)
+}
+
+struct Tally {
+    tests: &[Test],
+    // The first of them no line is printed for.
+    next: usize,
+    passed: usize,
+    not_run: usize,
+    worst: TestEnd,
+}
+
+impl Tally {
+    fn new(tests: &[Test]) -> Tally {
+        Tally { tests, next: 0, passed: 0, not_run: 0, worst: TestEnd::Passed }
+    }
+
+    // Prints the lines of the tests before `to` that have none, all of them blocked.
+    fn pass_blocked(&mut self, to: usize) with Panic, Stdout {
+        while self.next < to {
+            let t = &self.tests[self.next];
+            if let Some(why) = &t.blocked {
+                println(f"test {t.shown}: not run: {why}");
+                self.not_run += 1
+            };
+            self.next += 1
+        }
+    }
+
+    fn count(&mut self, end: TestEnd) with Panic {
+        if end == TestEnd::Passed { self.passed += 1 };
+        self.worst = self.worst.worst(end)
+    }
+}
+
+// Prints a line a test, those blocked among them.
+handler Told(mut tally: &mut Tally) for Results with Panic, Stdout {
+    fn ended(i, end, report, paths) {
+        self.tally.pass_blocked(i);
+        line("test", &self.tally.tests[i].shown, end, report, paths);
+        self.tally.next = i + 1;
+        self.tally.count(end)
+    }
+}
+
+fn line(what: Str, name: &[u8], end: TestEnd, report: &[u8], paths: Option<u64>) with Stdout {
+    if end == TestEnd::Passed {
+        match paths {
+            Some(n) => println(f"{what} {name}: ok, {n} paths"),
+            None => println(f"{what} {name}: ok"),
+        };
+        return
+    };
+    println(f"{what} {name}: FAILED");
+    for l in report.split(b'\n') { println(f"  {l}") }
+}
+
+// Runs each test under the monitors, on one path or on them all; the status where the interpreter
+// lacks something for one.
+fn interpreted(
+    l: &mut Loaded,
+    tests: &[Test],
+    of: &TestOptions,
+    limits: &Limits,
+) -> Option<Exit> with Toolchain, Results, Alloc {alloc: tail}, Panic, Stderr {
+    let (runs, of_test): (Buf<Entered>, Buf<usize>) = (Buf::new(), Buf::new());
+    for t in tests, i in 0.. {
+        if t.blocked.is_some() { continue };
+        let coins = match of.coins.iter().find(|c| c.0.as_bytes() == t.shown.as_bytes()) {
+            Some(c) => c.1.clone(),
+            None => CoinPath::none(),
+        };
+        runs.push(limits.entered(&t.name, coins, "weir test --native"));
+        of_test.push(i)
+    };
+    if runs.is_empty() { return None };
+    let paths = if of.runner is Runner::Explore {
+        let TestOptions { paths, fuel, total_fuel, weak, .. } = of;
+        let all = ExploreOptions::plain();
+        Some(ExploreOptions {
+            paths: *paths,
+            fuel: *fuel,
+            total_fuel: *total_fuel,
+            weak: *weak,
+            ..all
+        })
+    } else {
+        None
+    };
+    for r in &run_tests(&mut *l, &runs, paths.as_ref()), k in 0.. {
+        match r {
+            Interpreted::Ran { report, exit } => {
+                let text = report.as_bytes().trim_end_with(|c| c == b'\n');
+                if paths.is_some() {
+                    let how = TestEnd::of_paths(report, *exit);
+                    ended(of_test[k], how, text, TestEnd::paths(report))
+                } else {
+                    ended(of_test[k], TestEnd::of_run(report, *exit), text, None)
+                }
+            },
+            Interpreted::Outside(what) => {
+                lacks(&[what.clone()]);
+                return Some(Exit::Refused)
+            },
+        }
+    };
+    None
+}
+
+// What is wrong with a `--coins` that names no test of `chosen`.
+fn unknown_coins(
+    chosen: &[Test],
+    lost: &[Test],
+    of: &TestOptions,
+    l: &Loaded,
+    homes: &[Home],
+) -> Option<String> with Alloc, Panic {
+    let is_of = |ts: &[Test], name: &[u8]| ts.iter().any(|t| t.shown.as_bytes() == name);
+    for (name, _) in &of.coins {
+        if is_of(chosen, name) || is_of(lost, name) { continue };
+        let core = l.core.as_ref()?;
+        return Some(
+            if is_of(&tests(core, homes), name) || is_of(&removed(l, homes), name) {
+                String::from_fmt(
+                    f"weir: `--coins` names test `{name}`, which `--filter` leaves out",
+                )
+            } else {
+                String::from_fmt(f"weir: `--coins` names `{name}`, which is no test of the program")
+            },
+        )
+    };
+    None
+}
+
+struct DocCase {
+    // `geo::area (geo.weir:3)`.
+    shown: Buf<u8>,
+    at: Placement,
+    test: DocTest,
+}
+
+// The doc tests of the program's own files, file by file.
+fn documented(l: &Loaded, homes: &[Home]) -> Buf<DocCase> with Files, Env, Alloc, Panic {
+    let out: Buf<DocCase> = Buf::new();
+    let rules: Buf<Buf<u8>> = Buf::new();
+    for h in homes, i in 0u32.. {
+        if !h.own { continue };
+        let s = l.sources.at(i);
+        let name = s.name.as_bytes();
+        if !name.ends_with(b".weir") { continue };
+        if rules.is_empty() && s.text.find(b"weir error").is_some() {
+            rules = rule_names().unwrap_or_else(|_| Buf::new())
+        };
+        let found = doc_tests(&s.text, &h.module, |r| rules.iter().any(|n| n.as_bytes() == r));
+        if found.is_empty() { continue };
+        let entry = beside(parent(name));
+        for test in found.into_iter() {
+            let shown = String::from_fmt(f"{test.item} ({name}:{test.line})");
+            let at = Placement { entry: entry.clone(), file: Buf::from_slice(name) };
+            out.push(DocCase { shown: Buf::from_slice(shown.as_bytes()), at, test })
+        }
+    };
+    out
+}
+
+// The path a doc test of a file in the directory `dir` is read as: at its package's root, where its
+// `use` lines find what the file's do, or beside the file; no file's, for it is an entry.
+fn beside(dir: &[u8]) -> Buf<u8> with Files, Alloc {
+    let root = match site(dir) {
+        // What documents std reads std as any program does, from outside it.
+        Ok(Some(at)) => {
+            let up: &[u8] = if at.package.name.as_bytes() == b"std" { b".." } else { b"" };
+            if up.is_empty() { at.shown.clone() } else { join(&at.shown, up) }
+        },
+        _ => Buf::from_slice(dir),
+    };
+    let root = match root.as_bytes() {
+        b"." => Buf::new(),
+        [b'.', b'/', rest @ ..] => Buf::from_slice(rest),
+        _ => root,
+    };
+    let name: Buf<u8> = Buf::from_slice(b"main");
+    loop {
+        let path = join(&root, &name);
+        path.extend_from_str(".weir");
+        if !exists(&path) { return path };
+        name.push(b'_')
+    }
+}
+
+#[test]
+fn a_blocked_test_keeps_its_place() with Alloc, Panic, Stdout {
+    let named = |s: Str, blocked: Option<String>| Test {
+        name: Buf::from_slice(s.as_bytes()),
+        shown: Buf::from_slice(s.as_bytes()),
+        item: 0,
+        blocked,
+    };
+    let all: Buf<Test> = Buf::new();
+    all.push(named("a", Some(String::from_str("it has an error"))));
+    all.push(named("b", None));
+    all.push(named("c", None));
+    let tally = Tally::new(&all);
+    {
+        with Told(&mut tally);
+        ended(1, TestEnd::Passed, b"outcome: value ()", None);
+        ended(2, TestEnd::Failed, b"outcome: halt \"x\"\ntrace: ", None)
+    };
+    tally.pass_blocked(all.len());
+    assert_eq((tally.passed, tally.not_run, tally.next), (1, 1, 3));
+    assert_eq(tally.worst, TestEnd::Failed)
+}

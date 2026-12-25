@@ -1,0 +1,266 @@
+// `weir build --manifest` (docs/systems.md §26.7): what the safety of one binary rests on beyond the
+// checker, as its build computed it. The authority `main` takes and the device classes the program
+// holds, the trusted code it reaches, and how it was built; what a build does not compute is named,
+// not guessed.
+//
+// One fact a line in a fixed order, so that two builds' manifests differ line by line: a section at
+// column 0, then `  <key> <value>` for each entry of a key, `none` where it has none.
+use std::buf::{Buf};
+use std::bytes::{count};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display, String};
+use ast::{FnDecl, Foreign, Item, Program};
+use native::facts::{Facts};
+use print;
+use tool::cache::{hash};
+use tool::request::{BuildOptions, Claims};
+use tool::files::{Files};
+use tool::home::{VERSION};
+use tool::reach::{Words};
+use tool::test_list::{Home, homes};
+use tool::toolchain::{Loaded};
+
+// Whose a file is.
+enum Origin: forget copy {
+    Program,
+    Dependency,
+    Std,
+}
+
+impl Eq for Origin = DeriveEq;
+
+// An item the binary has.
+struct Reached {
+    // Its row in the program's items.
+    at: usize,
+    // Its Core W, where its words and `unsafe` blocks are read.
+    text: &[u8],
+}
+
+const CHECKED: Str = "  verdict `weir check` accepted the program: its elaborated Core W satisfies every rule of docs/core.md §3
+  backend the native code's only evidence is the differential of the interpreter against native binaries (tests/native.rs); no proof covers lowering, LLVM or clang
+  guarantees what each guarantee rests on, proved, model-diffed, monitored or rules only: docs/guarantees.md
+";
+
+const NOT_COMPUTED: Str = "  certified whether the program is inside the Lean model's certified fragment: `just certify <file>`
+  paths the directories a held `files` class reaches are the working directory, the `--dir` preopens and the directories of the paths its arguments name, known only then
+";
+
+// The manifest of `l`'s program, whose Core W is `core`, built by the options `of`.
+pub fn text(l: &Loaded, core: &Program, of: &BuildOptions, facts: &Facts) -> String with
+    Files,
+    Alloc {alloc: tail},
+    Panic,
+{
+    let out = String::from_str("weir build manifest\nprogram\n");
+    let homes = homes(&l.sources, &l.graph);
+    built(&mut out, l, &homes, of);
+    out.push_str("root authority\n");
+    let main = main_of(core);
+    let takes: Buf<String> = Buf::new();
+    if let Some(main) = main {
+        for c in &main.caps {
+            takes.push(match &c.region {
+                Some(r) => String::from_fmt(f"{c.effect}[{r}]"),
+                None => c.effect.clone(),
+            })
+        }
+    };
+    line(&mut out, "main-takes", &listed(&takes, ", "));
+    line(&mut out, "device-classes", match (facts.holds.net, facts.holds.files) {
+        (true, true) => "network, files",
+        (true, false) => "network",
+        (false, true) => "files",
+        (false, false) => "none",
+    });
+    line(
+        &mut out,
+        "enforced",
+        if of.confine {
+            "yes (--confine: seccomp, Landlock)"
+        } else {
+            "no: listed only (--confine has the kernel enforce it)"
+        },
+    );
+    out.push_str("trusted code reached from main\n");
+    let printed: Buf<u8> = Buf::new();
+    print::program(&mut printed, core);
+    let reached = reached(&printed, core, facts);
+    for (origin, key) in [
+        (Origin::Program, "unsafe-program"),
+        (Origin::Dependency, "unsafe-dependency"),
+        (Origin::Std, "unsafe-std"),
+    ] { entries(&mut out, key, &unsafes(l, core, &homes, &reached, origin)) };
+    let (linked, rows): (Buf<String>, Buf<String>) = (Buf::new(), Buf::new());
+    for i in &core.items {
+        let Item::Extern(e) = i else { continue };
+        if !reached.iter().any(|r| writes(r.text, e.name.as_bytes())) { continue };
+        let at = site(l, core, e.line);
+        let row = match &e.row {
+            Some(atoms) => String::from_fmt(f"with {{{listed_or(atoms, ", ", "")}}}"),
+            None => String::from_str("with *"),
+        };
+        match e.symbol() {
+            Some(symbol) => linked.push(
+                String::from_fmt(f"{e.name} link \"{symbol}\" {row} at {at}"),
+            ),
+            None => if e.row.is_some() && e.as_static().is_none() {
+                rows.push(String::from_fmt(f"{e.name} {row} at {at}"))
+            },
+        }
+    };
+    entries(&mut out, "linked-extern", &linked);
+    let foreign: Buf<String> = Buf::new();
+    if let Some(main) = main {
+        for c in &main.caps {
+            for i in &core.items {
+                let Item::Handler(h) = i else { continue };
+                if !(h.foreign is Some(Foreign::Link)) || h.effect != c.effect { continue };
+                let at = site(l, core, h.line);
+                foreign.push(String::from_fmt(f"{c.effect} link handler {h.name} at {at}"))
+            }
+        }
+    };
+    foreign.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    foreign.dedup();
+    entries(&mut out, "foreign-effect", &foreign);
+    entries(&mut out, "extern-row", &rows);
+    out.push_str("checked\n");
+    out.push_str(CHECKED);
+    out.push_str("not computed here\n");
+    out.push_str(NOT_COMPUTED);
+    out
+}
+
+fn main_of(core: &Program) -> Option<&FnDecl> {
+    for i in &core.items { if let Item::Fn(f) = i { if f.name.eq_str("main") { return Some(f) } } };
+    None
+}
+
+// The program's files and the options.
+fn built(out: &mut String, l: &Loaded, homes: &[Home], of: &BuildOptions) with Alloc, Panic {
+    line(&mut *out, "entry", &l.sources.at(0).name);
+    let own = l.graph.package_of(l.sources.at(0).name.as_bytes());
+    match own {
+        Some(n) => line(&mut *out, "package", &l.graph.nodes[n].package.name),
+        None => line(&mut *out, "package", "none"),
+    };
+    line(&mut *out, "compiler", &VERSION);
+    for i in 0..homes.len() {
+        let s = l.sources.at(u32::try_from(i).expect("few files"));
+        if s.library || !s.shown { continue };
+        line(&mut *out, "source", f"{s.name} sha256 {hash(&[&s.text[..]])}")
+    };
+    line(&mut *out, "profile", of.level);
+    line(&mut *out, "debug-info", if of.debug { "line tables (-g)" } else { "none" });
+    line(&mut *out, "sanitizer", if of.tsan { "thread (--tsan)" } else { "none" });
+    line(&mut *out, "claims", match of.claims {
+        Claims::Stated => "stated",
+        Claims::Assumed => "assumed (--assume-claims)",
+        Claims::Checked => "checked (--check-claims)",
+    });
+    match &of.cpu {
+        Some(c) => line(&mut *out, "cpu", c),
+        None => line(&mut *out, "cpu", "clang's default"),
+    };
+    line(&mut *out, "target-features", &listed(&of.features, ","));
+    // The backend tests for each at run time, whatever the target has.
+    line(&mut *out, "cpu-features-assumed", "none");
+    line(&mut *out, "link-libs", &listed(&of.libs, ", "))
+}
+
+fn writes(text: &[u8], name: &[u8]) -> Bool {
+    let words = Words(text);
+    while let Some(w) = words.next() { if w == name { return true } };
+    false
+}
+
+// The items the binary has instances of, those that lowering counts.
+fn reached(printed: &[u8], core: &Program, facts: &Facts) -> Buf<Reached> with Alloc, Panic {
+    let texts: Buf<&[u8]> = Buf::new();
+    for t in printed.split_str(b"\n\n") { if !t.trim().is_empty() { texts.push(t) } };
+    // The `use` lines are printed first, together.
+    let first = texts.len() -| core.items.len();
+    let out: Buf<Reached> = Buf::new();
+    for i in &core.items, at in 0usize.. {
+        if texts.len() <= first + at { break };
+        let has = match i {
+            Item::Fn(f) => facts.counts.iter().any(|c| c.item.as_bytes() == f.name.as_bytes()),
+            Item::Handler(h) => facts.counts.iter().any(|c| {
+                let rest = c.item.as_bytes().strip_prefix(h.name.as_bytes()) ?? b"";
+                rest.starts_with(b".") || rest == b" finally"
+            }),
+            Item::Struct(s) => facts.counts.iter().any(|c| {
+                c.item.as_bytes().strip_prefix(b"drop ") == Some(s.name.as_bytes())
+            }),
+            _ => false,
+        };
+        if has { out.push(Reached { at, text: texts[first + at] }) }
+    };
+    out
+}
+
+// Each file of `origin` with `unsafe` blocks among `reached`, and how many.
+fn unsafes(
+    l: &Loaded,
+    core: &Program,
+    homes: &[Home],
+    reached: &[Reached],
+    origin: Origin,
+) -> Buf<String> with Alloc, Panic {
+    let by_file: Buf<(u32, usize)> = Buf::new();
+    for r in reached {
+        let n = count(r.text, b"unsafe {");
+        if n == 0 { continue };
+        let p = core.places.get(core.items[r.at].line()) ?? continue;
+        let whose = if l.sources.at(p.file).library {
+            Origin::Std
+        } else if homes[usize::from(p.file)].own {
+            Origin::Program
+        } else {
+            Origin::Dependency
+        };
+        if whose != origin { continue };
+        match by_file.iter().position(|f| f.0 == p.file) {
+            Some(k) => by_file[k].1 += n,
+            None => by_file.push((p.file, n)),
+        }
+    };
+    let out: Buf<String> = Buf::new();
+    for (file, n) in &by_file { out.push(String::from_fmt(f"{l.sources.at(*file).name} {n}")) };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out
+}
+
+// `file:line` of the place `at`.
+fn site(l: &Loaded, core: &Program, at: u32) -> String with Alloc, Panic {
+    match core.places.get(at) {
+        Some(p) => String::from_fmt(f"{l.sources.at(p.file).name}:{l.sources.loc(p).line}"),
+        None => String::from_str("no line"),
+    }
+}
+
+fn line<T: Display>(out: &mut String, key: Str, value: &T) with Alloc {
+    out.push_fmt(f"  {key} {value}\n")
+}
+
+// A line for each of `values`, or `none`.
+fn entries(out: &mut String, key: Str, values: &[String]) with Alloc {
+    if values.is_empty() { line(&mut *out, key, "none") };
+    for v in values { line(&mut *out, key, v) }
+}
+
+fn listed<T: Display>(items: &[T], sep: Str) -> String with Alloc {
+    listed_or(items, sep, "none")
+}
+
+// `items` with `sep` between them, or `none`.
+fn listed_or<T: Display>(items: &[T], sep: Str, none: Str) -> String with Alloc {
+    let out = String::new();
+    if items.is_empty() { out.push_str(none) };
+    for x in items, i in 0usize.. {
+        if i != 0 { out.push_str(sep) };
+        out.push_fmt(x)
+    };
+    out
+}

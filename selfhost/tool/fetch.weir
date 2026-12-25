@@ -1,0 +1,298 @@
+// `weir fetch`: clones each git package of a package's dependency graph into the cache and writes
+// its `weir.lock`. It alone runs git for a dependency; every other command reads the cache and the
+// lockfile, and says R-Lock of what is missing.
+use std::buf::{Buf};
+use std::string::{String, eprintln, print, println};
+use diag::{Diagnostic, Layout};
+use place::{Sources};
+use tool::exec::{Exec, Program};
+use tool::exit::{Exit};
+use tool::files::{Entry, Failure, Files, Kind, Status, is_dir, join, remove_all};
+use tool::graph::{Graph, Trees};
+use tool::lock::{LOCKFILE, Lock, Pin, home, read_lock, tree_hash};
+use tool::package::{MANIFEST, manifest, site};
+use tool::toolchain::{tell};
+
+// What ends a fetch: its status, and the line that says why.
+struct Stopped {
+    exit: Exit,
+    why: String,
+}
+
+// Finds each commit in the cache, or clones it there, and pins it.
+handler Fetching(
+    old: &Lock,
+    // The lockfile as messages show it.
+    lockfile: &[u8],
+    // Whether only what `old` pins may be fetched.
+    locked: Bool,
+    pins: &mut Buf<Pin>,
+    told: &mut Buf<Buf<u8>>,
+) for Trees -> Result<Unit, Stopped> with Files, Exec, Env, Alloc {
+    fallible fn tree(dep, url, rev) {
+        let Some(home) = home() else {
+            abort(
+                Err(Stopped {
+                    exit: Exit::Toolchain,
+                    why: String::from_str(
+                        "no cache directory: set WEIR_HOME, XDG_CACHE_HOME or HOME",
+                    ),
+                }),
+            )
+        };
+        let dest = join(&join(&home, b"git"), rev);
+        if self.pins.iter().any(|p| p.url.as_bytes() == url && p.rev.as_bytes() == rev) {
+            return Some(dest)
+        };
+        let held = self.old.pin(url, rev);
+        if self.locked && held.is_none() {
+            abort(
+                Err(Stopped {
+                    exit: Exit::Differs,
+                    why: String::from_fmt(
+                        f"`{self.lockfile}` does not pin dependency `{dep}` ({url} rev {rev}): the manifest changed; run `weir fetch` without `--locked`",
+                    ),
+                }),
+            )
+        };
+        let pinned: Option<&[u8]> = match held {
+            Some(p) => Some(p.hash.as_bytes()),
+            None => None,
+        };
+        let there = is_dir(&dest);
+        let hash = if there { tree_hash(&dest) } else { clone_tree(&home, url, rev, &dest) };
+        let hash = match hash {
+            Ok(h) => h,
+            Err(why) => abort(Err(Stopped { exit: Exit::Toolchain, why })),
+        };
+        if let Some(p) = pinned {
+            if p != hash.as_bytes() {
+                abort(
+                    Err(Stopped {
+                        exit: Exit::Toolchain,
+                        why: String::from_fmt(
+                            f"{url} rev {rev} for `{dest}` hashes to {hash}, but `{self.lockfile}` pins {p}: the cache or the repository cannot be trusted",
+                        ),
+                    }),
+                )
+            }
+        };
+        // A tree with no manifest is R-DepSource, which the walk says.
+        let name = match manifest(&join(&dest, MANIFEST.as_bytes())) {
+            Ok(p) => p.name.clone(),
+            Err(_) => Buf::from_slice(dep),
+        };
+        let verb = if there { "cached" } else { "fetched" };
+        self.told.push(
+            Buf::from_slice(String::from_fmt(f"{verb} {name} {url} rev {rev}\n").as_bytes()),
+        );
+        self.pins.push(Pin { name, url: Buf::from_slice(url), rev: Buf::from_slice(rev), hash });
+        Some(dest)
+    }
+}
+
+pub fn fetch(dir: &[u8], locked: Bool, layout: Layout) -> Exit with
+    Files,
+    Exec,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    match fetched(dir, locked, layout) {
+        Ok(exit) => exit,
+        Err(s) => {
+            eprintln(f"weir: {s.why}");
+            s.exit
+        },
+    }
+}
+
+fn fetched(dir: &[u8], locked: Bool, layout: Layout) -> Result<Exit, Stopped> with
+    Files,
+    Exec,
+    Env,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let refused = |why: String| Stopped { exit: Exit::Refused, why };
+    let at = match site(dir) {
+        Ok(Some(at)) => at,
+        Ok(None) => return Err(refused(String::from_fmt(f"no `{MANIFEST}` in {dir} or above it"))),
+        Err(why) => return Err(refused(why)),
+    };
+    let (root, lockfile) = (at.canon.clone(), join(&at.shown, LOCKFILE.as_bytes()));
+    let old = match read_lock(&root) {
+        Ok(l) => l,
+        Err(e) => {
+            if locked {
+                let why = String::from_fmt(f"{lockfile}:{e.line}: {e.message}");
+                return Err(Stopped { exit: Exit::Differs, why })
+            };
+            // One that is not read back is written again.
+            None
+        },
+    };
+    let had: Option<Buf<u8>> = None;
+    if let Some(l) = &mut old { had = Some(l.text()) };
+    let old = old ?? Lock::new();
+    let g = Graph::new();
+    g.start(at);
+    let (pins, told): (Buf<Pin>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    let walked = with Fetching(&old, &lockfile, locked, &mut pins, &mut told) {
+        match g.walk() {
+            Ok(_) => Ok(()),
+            Err(why) => Err(Stopped { exit: Exit::Refused, why }),
+        }
+    };
+    walked?;
+    g.judge();
+    if !g.problems.is_empty() {
+        let (of, ds): (Sources, Buf<Diagnostic>) = (Sources::new(), Buf::new());
+        for p in &g.problems { ds.push(p.diagnostic(&mut of)) };
+        tell(&ds, layout, &of);
+        return Ok(Exit::Diagnostics)
+    };
+    let now = Lock { pins };
+    let text = now.text();
+    let same = if let Some(h) = &had { h.as_bytes() == text.as_bytes() } else { false };
+    if !same && locked {
+        let why = String::from_fmt(
+            f"`{lockfile}` does not match the dependency graph: run `weir fetch` without `--locked`",
+        );
+        return Err(Stopped { exit: Exit::Differs, why })
+    };
+    if !same {
+        let to = join(&root, LOCKFILE.as_bytes());
+        if let Err(e) = replace_file(&to, &text) {
+            return Err(Stopped {
+                exit: Exit::Toolchain,
+                why: String::from_fmt(f"{to}: {Failure(e)}"),
+            })
+        }
+    };
+    for l in &told { print(l) };
+    if !same { println(f"wrote {lockfile}") };
+    Ok(Exit::Done)
+}
+
+// Clones commit `rev` of the repository `url` to `dest` under the cache `home`, and answers its
+// tree's hash. It is made beside its place and renamed there once it is whole, read-only and known
+// to be that commit's, so that a reader sees no tree or all of one.
+pub fn clone_tree(home: &[u8], url: &[u8], rev: &[u8], dest: &[u8]) -> Result<Buf<u8>, String> with
+    Files,
+    Exec,
+    Alloc,
+{
+    let dir = join(home, b"git");
+    if let Err(e) = make_dirs(&dir) { return Err(String::from_fmt(f"cache {dir}: {Failure(e)}")) };
+    match make_fresh_dir(&join(&dir, b".tmp-")) {
+        Ok(beside) => {
+            let r = checked_out(home, &beside, url, rev, dest);
+            remove_all(&beside);
+            r
+        },
+        Err(e) => Err(String::from_fmt(f"cache {dir}: {Failure(e)}")),
+    }
+}
+
+fn checked_out(
+    home: &[u8],
+    beside: &[u8],
+    url: &[u8],
+    rev: &[u8],
+    dest: &[u8],
+) -> Result<Buf<u8>, String> with Files, Exec, Alloc {
+    trusted(home, beside)?;
+    let at = join(beside, b"tree");
+    let tree = at.as_bytes();
+    git(&[b"clone", b"--quiet", b"--no-checkout", b"--", url, tree])?;
+    git(
+        &[
+            b"-C",
+            tree,
+            b"-c",
+            b"core.autocrlf=false",
+            b"-c",
+            b"advice.detachedHead=false",
+            b"checkout",
+            b"--quiet",
+            b"--detach",
+            rev,
+        ],
+    )?;
+    let head = git(&[b"-C", tree, b"rev-parse", b"HEAD"])?;
+    let head = head.as_bytes().trim();
+    if head != rev { return Err(String::from_fmt(f"{url}: checking out {rev} gave {head}")) };
+    remove_all(&join(tree, b".git"));
+    read_only(tree)?;
+    let hash = tree_hash(tree)?;
+    if let Err(e) = rename_file(tree, dest) {
+        // Another fetch of it was first.
+        if !is_dir(dest) {
+            return Err(String::from_fmt(f"cache {join(home, b"git")}: {Failure(e)}"))
+        };
+        return tree_hash(dest)
+    };
+    Ok(hash)
+}
+
+// Makes every file beneath `dir` read-only, so that no edit changes a fetched tree unseen.
+fn read_only(dir: &[u8]) -> Result<Unit, String> with Files, Alloc {
+    let entries: Buf<Entry> = Buf::new();
+    if let Err(e) = list_dir(dir, &mut entries) {
+        return Err(String::from_fmt(f"{dir}: {Failure(e)}"))
+    };
+    for e in &entries {
+        let path = join(dir, &e.name);
+        match e.kind {
+            Kind::Dir => read_only(&path)?,
+            Kind::File => {
+                let mode = status(&path, true).map_or(0o644, |s| s.mode);
+                if let Err(e) = set_mode(&path, mode & 0o7555) {
+                    return Err(String::from_fmt(f"{path}: {Failure(e)}"))
+                }
+            },
+            _ => (),
+        }
+    };
+    Ok(())
+}
+
+// Refuses a cache that another user owns, `mine` being this one's, or may write in: its trees are
+// read as the programs that depend on them.
+fn trusted(home: &[u8], mine: &[u8]) -> Result<Unit, String> with Files, Alloc {
+    let (Ok(h), Ok(m)) = (status(home, false), status(mine, false)) else {
+        return Err(String::from_fmt(f"{home}: cannot be read"))
+    };
+    let Status { mode, owner, .. } = h;
+    if owner != m.owner || mode & 0o022 != 0 {
+        return Err(
+            String::from_fmt(
+                f"refusing the dependency cache {home}: it is not owned by this user, or others may write in it; point WEIR_HOME at a directory only you can write in",
+            ),
+        )
+    };
+    Ok(())
+}
+
+// Runs git, which never asks for anything; what it printed, or why it failed.
+pub fn git(args: &[&[u8]]) -> Result<Buf<u8>, String> with Exec, Alloc {
+    let p = Program::new(b"git");
+    for &a in args { p.arg(a) };
+    p.var("GIT_TERMINAL_PROMPT", b"0");
+    p.var("LC_ALL", b"C");
+    match execute(&p) {
+        Err(e) => Err(String::from_fmt(f"cannot run git: {Failure(e)}")),
+        Ok(ran) => {
+            if ran.end.ok() { return Ok(Buf::from_slice(&ran.out)) };
+            let m = String::from_str("git");
+            for &a in args { m.push_fmt(f" {a}") };
+            m.push_fmt(f" failed: {ran.err.as_bytes().trim()}");
+            Err(m)
+        },
+    }
+}

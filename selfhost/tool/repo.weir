@@ -1,0 +1,119 @@
+// The git repository a program is in: the commits that changed its files, and its entry as one of
+// them has it, read from that commit's tree in the cache.
+use std::buf::{Buf};
+use std::string::{String};
+use tool::exec::{Exec};
+use tool::exit::{Exit};
+use tool::fetch::{clone_tree, git};
+use tool::files::{Failure, Files, is_dir, is_file, join, parent};
+use tool::lock::{home};
+use tool::package::{is_rev};
+
+// Why a repository does not answer: `Refused` where what is asked for is not there, `Toolchain`
+// where git or the cache failed.
+pub struct NoRepo {
+    pub exit: Exit,
+    pub why: String,
+}
+
+pub struct Repo {
+    top: Buf<u8>,
+    // The program's entry, from `top`.
+    file: Buf<u8>,
+}
+
+// A commit, and how it is named to a person: its short id, date, author and subject.
+pub struct Commit {
+    pub rev: Buf<u8>,
+    pub line: Buf<u8>,
+}
+
+fn absent(why: String) -> NoRepo {
+    NoRepo { exit: Exit::Refused, why }
+}
+
+fn failed(why: String) -> NoRepo {
+    NoRepo { exit: Exit::Toolchain, why }
+}
+
+impl Repo {
+    // The repository that holds `file`.
+    pub fn of(file: &[u8]) -> Result<Repo, NoRepo> with Files, Exec, Alloc {
+        let canon = match real_path(file) {
+            Ok(p) => p,
+            Err(e) => return Err(absent(String::from_fmt(f"{file}: {Failure(e)}"))),
+        };
+        let Ok(top) = git(&[b"-C", parent(&canon), b"rev-parse", b"--show-toplevel"]) else {
+            return Err(absent(String::from_fmt(f"{file} is in no git repository")))
+        };
+        let top = Buf::from_slice(top.as_bytes().trim());
+        if let Ok(p) = real_path(&top) { top = p };
+        let Some(at) = beneath(&canon, &top).map(|p| Buf::from_slice(p)) else {
+            return Err(absent(String::from_fmt(f"{file} is outside its repository's tree")))
+        };
+        Ok(Repo { top, file: at })
+    }
+
+    // The commit that `rev`, a branch, a tag, `HEAD~2` or an id, names.
+    pub fn resolve(&self, rev: &[u8]) -> Result<Buf<u8>, NoRepo> with Exec, Alloc {
+        let none = || absent(String::from_fmt(f"`{rev}` names no commit of {self.top}"));
+        // Git would read it as an option.
+        if rev.starts_with(b"-") { return Err(none()) };
+        let commit = Buf::from_slice(rev);
+        commit.extend_from_slice(b"^{commit}");
+        let Ok(id) = git(
+            &[b"-C", &self.top[..], b"rev-parse", b"--verify", b"--quiet", &commit[..]],
+        ) else { return Err(none()) };
+        let id = id.as_bytes().trim();
+        if is_rev(id) { Ok(Buf::from_slice(id)) } else { Err(none()) }
+    }
+
+    // The entry as commit `rev` has it: its path in the commit's tree in the cache.
+    pub fn file_at(&self, rev: &[u8]) -> Result<Buf<u8>, NoRepo> with Files, Exec, Env, Alloc {
+        let home = match home() {
+            Some(h) => h,
+            None => {
+                let why = "no cache directory: set WEIR_HOME, XDG_CACHE_HOME or HOME";
+                return Err(failed(String::from_str(why)))
+            },
+        };
+        let dest = join(&join(&home, b"git"), rev);
+        if !is_dir(&dest) {
+            if let Err(why) = clone_tree(&home, &self.top, rev, &dest) { return Err(failed(why)) }
+        };
+        let at = join(&dest, &self.file);
+        if is_file(&at) { return Ok(at) };
+        Err(absent(String::from_fmt(f"{self.file} is not in revision {rev}")))
+    }
+
+    // The commits that changed one of `files`, the newest first; those outside the repository are
+    // passed over.
+    pub fn history(&self, files: &[&[u8]]) -> Result<Buf<Commit>, NoRepo> with Files, Exec, Alloc {
+        let own: Buf<Buf<u8>> = Buf::new();
+        for &f in files {
+            let Ok(canon) = real_path(f) else { continue };
+            if let Some(rest) = beneath(&canon, &self.top) { own.push(Buf::from_slice(rest)) }
+        };
+        let args: Buf<&[u8]> = Buf::new();
+        args.push(b"-C");
+        args.push(&self.top[..]);
+        args.extend_from_slice(&[b"log", b"--date=short", b"--format=%H %h %ad %an: %s", b"--"]);
+        for f in &own { args.push(&f[..]) };
+        let log = match git(&args) {
+            Ok(l) => l,
+            Err(why) => return Err(failed(why)),
+        };
+        let out: Buf<Commit> = Buf::new();
+        for l in log.as_bytes().lines() {
+            let (id, line) = l.split_once(b' ') ?? (l, b"");
+            if !is_rev(id) { return Err(failed(String::from_fmt(f"git log printed `{l}`"))) };
+            out.push(Commit { rev: Buf::from_slice(id), line: Buf::from_slice(line) })
+        };
+        Ok(out)
+    }
+}
+
+// `path` from the directory `top`, where it is beneath it.
+fn beneath(path: &[u8], top: &[u8]) -> Option<&[u8]> {
+    path.strip_prefix(top)?.strip_prefix(b"/")
+}

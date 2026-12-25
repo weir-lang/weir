@@ -1,0 +1,656 @@
+// Whether callers checked against one interface of a function still check against another
+// (docs/core.md R-Interface, "below").
+//
+// An entry's lines are read as claims, each of what the body may do or of what a callback may not:
+// one interface is below another where each of its claims is covered by one of the other's. Reading a
+// line holds it to the names of the function's header, so a committed one that says nothing is found.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{String};
+use std::test::{assert_eq};
+
+pub enum Order: forget copy {
+    // Each covers the other.
+    Same,
+    // Callers are held to more than it needs.
+    Narrower,
+    // It does what callers were not told of, or is in no order with the other.
+    Wider,
+}
+
+impl Eq for Order = DeriveEq;
+impl Debug for Order = DeriveDebug;
+
+// A line that is not read: its place among the entry's, or past the last, and why.
+pub struct Unread {
+    pub line: usize,
+    pub why: String,
+}
+
+// The names a function's header declares.
+pub struct Signature {
+    caps: Buf<Buf<u8>>,
+    params: Buf<Param>,
+}
+
+struct Param {
+    name: Buf<u8>,
+    // The capabilities its type takes, of a callback.
+    caps: Option<Buf<Buf<u8>>>,
+}
+
+// How a claim is covered by another on the same subject that is not equal to it.
+enum Covered: forget copy {
+    ByEqual,
+    // A fact by one that always holds.
+    ByAlways,
+    // A path of fields by one it is under.
+    ByPrefix,
+    // A shared loan by an exclusive one.
+    ByExclusive,
+}
+
+struct Claim {
+    // The line it is of, and what in it, but for `what`.
+    on: String,
+    what: Buf<u8>,
+    by: Covered,
+    // The capability it is of, where it holds only for a `Panic` that unwinds.
+    unwinds: Option<Buf<u8>>,
+}
+
+struct Claims {
+    all: Buf<Claim>,
+    // The `bound` lines, which the signature decides but for whether a `Panic` must halt.
+    bounds: Buf<Buf<u8>>,
+    halts: Buf<Buf<u8>>,
+}
+
+const HALTS: &[u8] = b" { panic: terminal }";
+const ALWAYS: &[u8] = b"always";
+const ATTRS: [&[u8]; 9] = [
+    b"any",
+    b"unpinned",
+    b"shared",
+    b"portable",
+    b"local",
+    b"quiet",
+    b"terminates",
+    b"movable",
+    b"forget",
+];
+const KINDS: [&[u8]; 6] = [b"tail", b"fallible", b"raise", b"terminal", b"linear", b"once"];
+
+impl Signature {
+    // Reads the header `weir interface` prints of a function.
+    pub fn of(header: &[u8]) -> Signature with Alloc {
+        let out = Signature { caps: Buf::new(), params: Buf::new() };
+        let (_, rest) = header.split_once_str(b"fn ") ?? return out;
+        let rest = skip_word(rest);
+        if rest.starts_with(b"<") { rest = past(rest) };
+        if rest.starts_with(b"[") {
+            out.caps = cap_names(rest);
+            rest = past(rest)
+        };
+        if !rest.starts_with(b"(") { return out };
+        for p in &items(rest) {
+            let (name, ty) = p.split_once_str(b": ") ?? continue;
+            out.params.push(Param { name: Buf::from_slice(name), caps: callback(ty) })
+        };
+        out
+    }
+
+    fn cap(&self, n: &[u8]) -> Result<Unit, String> with Alloc {
+        among(&self.caps, n)
+    }
+
+    fn param(&self, n: &[u8]) -> Result<&Param, String> with Alloc {
+        for p in &self.params { if is_called(&p.name, n) { return Ok(p) } };
+        Err(String::from_fmt(f"`{n}` is no parameter"))
+    }
+
+    fn caps_in(&self, l: &[u8]) -> Result<Unit, String> with Alloc {
+        for c in l.split_str(b", ") { self.cap(c)? };
+        Ok(())
+    }
+
+    fn params_in(&self, l: &[u8]) -> Result<Unit, String> with Alloc {
+        for p in l.split_str(b", ") {
+            self.param(p)?;
+        };
+        Ok(())
+    }
+
+    // The capability of `c.op`.
+    fn op(&self, s: &[u8]) -> Result<&{s} [u8], String> with Alloc {
+        let Some((c, _)) = s.split_once(b'.') else {
+            return Err(String::from_fmt(f"`{s}` names no op"))
+        };
+        self.cap(c)?;
+        Ok(c)
+    }
+}
+
+fn among(caps: &Buf<Buf<u8>>, n: &[u8]) -> Result<Unit, String> with Alloc {
+    if caps.iter().any(|c| c.as_bytes() == n) { return Ok(()) };
+    Err(String::from_fmt(f"`{n}` is no capability parameter"))
+}
+
+// Whether an interface calls the parameter `name` by `n`: a receiver is `self` there.
+fn is_called(name: &[u8], n: &[u8]) -> Bool {
+    if name == b"__self" { n == b"self" } else { name == n }
+}
+
+fn is_word(c: u8) -> Bool {
+    c in b'a'..=b'z' || c in b'A'..=b'Z' || c in b'0'..=b'9' || c == b'_' || 128 <= c
+}
+
+fn skip_word(s: &[u8]) -> &[u8] {
+    let n: usize = 0;
+    while n < s.len() && is_word(s[n]) { n += 1 };
+    if n <= s.len() { &s[n..] } else { s }
+}
+
+// How deep in brackets what follows `c` is, after `last` and `deep` before it: `->` and `=>` close
+// nothing.
+fn depth(deep: usize, last: u8, c: u8) -> usize {
+    match c {
+        b'(' | b'[' | b'{' | b'<' => deep +| 1,
+        b'>' if last == b'-' || last == b'=' => deep,
+        b')' | b']' | b'}' | b'>' => deep -| 1,
+        _ => deep,
+    }
+}
+
+// What follows the list that `s` opens with a bracket.
+fn past(s: &[u8]) -> &[u8] {
+    let (deep, last): (usize, u8) = (0, 0);
+    for i in 0..s.len() {
+        deep = depth(deep, last, s[i]);
+        last = s[i];
+        if deep == 0 { return &s[i + 1..] }
+    };
+    b""
+}
+
+// The items of that list.
+fn items(s: &[u8]) -> Buf<&[u8]> with Alloc {
+    let out: Buf<&[u8]> = Buf::new();
+    let (deep, last, from): (usize, u8, usize) = (0, 0, 1);
+    for i in 0..s.len() {
+        deep = depth(deep, last, s[i]);
+        last = s[i];
+        let ends = deep == 0 || deep == 1 && last == b',';
+        if !ends { continue };
+        if from < i { out.push(s[from..i].trim()) };
+        if deep == 0 { break };
+        from = i + 1
+    };
+    out
+}
+
+// The names of the capability list that `s` opens.
+fn cap_names(s: &[u8]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for i in &items(s) {
+        let i = i.strip_prefix(b"reserve ") ?? *i;
+        if let Some((n, _)) = i.split_once_str(b": ") { out.push(Buf::from_slice(n)) }
+    };
+    out
+}
+
+// The capabilities of a `fn` type; `None` for any other.
+fn callback(ty: &[u8]) -> Option<Buf<Buf<u8>>> with Alloc {
+    let ty = ty.strip_prefix(b"held ") ?? ty;
+    if let Some(l) = ty.strip_prefix(b"held") { if l.starts_with(b"(") { ty = past(l).trim() } };
+    ty = ty.strip_prefix(b"keep ") ?? ty;
+    if let Some(l) = ty.strip_prefix(b"for") { if l.starts_with(b"<") { ty = past(l).trim() } };
+    let rest = ty.strip_prefix(b"fn")?;
+    if rest.starts_with(b"[") { return Some(cap_names(rest)) };
+    if rest.starts_with(b"(") { Some(Buf::new()) } else { None }
+}
+
+impl Claims {
+    fn new() -> Claims with Alloc {
+        Claims { all: Buf::new(), bounds: Buf::new(), halts: Buf::new() }
+    }
+
+    fn add(&mut self, on: String, what: &[u8], by: Covered) with Alloc {
+        self.all.push(Claim { on, what: Buf::from_slice(what), by, unwinds: None })
+    }
+
+    // Each cause of the fact `f`, which `on` holds by.
+    fn fact(&mut self, of: &Signature, on: &[u8], f: &[u8]) -> Result<Unit, String> with Alloc {
+        if f == b"no" { return Ok(()) };
+        for c in f.split_str(b" | ") {
+            let unwinds = if c == ALWAYS { None } else { cause(of, c)? };
+            let on = String::from_utf8_lossy(on);
+            let what = Buf::from_slice(c);
+            self.all.push(Claim { on, what, by: Covered::ByAlways, unwinds })
+        };
+        Ok(())
+    }
+
+    fn line(&mut self, of: &Signature, l: &[u8]) -> Result<Unit, String> with Alloc {
+        if let Some(b) = l.strip_prefix(b"bound ") {
+            let (cap, rest) = b.split_once_str(b": ") ?? return Err(no_line(l));
+            // The effect it is of has no brace.
+            if let Some((e, more)) = rest.split_once_str(HALTS) {
+                self.halts.push(Buf::from_slice(cap));
+                let bare = String::from_fmt(f"{cap}: {e}{more}");
+                self.bounds.push(Buf::from_slice(bare.as_bytes()))
+            } else {
+                self.bounds.push(Buf::from_slice(b))
+            };
+            return Ok(())
+        };
+        if l == b"may diverge" || l == b"runs foreign code" {
+            self.add(String::from_str("ambient"), l, Covered::ByEqual);
+            return Ok(())
+        };
+        for (head, names) in [
+            (b"migrates: ", b"migrates"),
+            (b"scheduling point: ", b"scheduling point"),
+        ] { if let Some(f) = l.strip_prefix(head) { return self.fact(of, names, f) } };
+        if let Some(r) = l.strip_prefix(b"aborts: ") { return self.aborts(of, r) };
+        for (head, tail) in [
+            (b"holds the loan of ", b" at a scheduling point: "),
+            (b"holds the token of ", b" across its migration: "),
+            (b"holds the free of a frame chunk of ", b" across its move: "),
+            (b"carries an abort through ", b" across a move: "),
+        ] {
+            let r = l.strip_prefix(head) ?? continue;
+            let (c, f) = r.split_once_str(tail) ?? return Err(no_line(l));
+            of.cap(c)?;
+            return self.fact(of, l.strip_suffix(f) ?? l, f)
+        };
+        if let Some(r) = l.strip_prefix(b"callback ") { return self.callback(of, r) };
+        if let Some(r) = l.strip_prefix(b"writes through ") {
+            let (p, foot) = r.split_once_str(b": ") ?? return Err(no_line(l));
+            of.param(p)?;
+            return self.footprint(p, foot)
+        };
+        if let Some(r) = l.strip_prefix(b"holds ") {
+            let (p, f) = r.split_once_str(b" across a migration: ") ?? return Err(no_line(l));
+            of.param(p)?;
+            return self.fact(of, l.strip_suffix(f) ?? l, f)
+        };
+        if let Some(r) = l.strip_prefix(b"stores ") {
+            let (t, rs) = r.split_once_str(b" in regions ") ?? return Err(no_line(l));
+            for r in rs.split_str(b", ") {
+                self.add(String::from_fmt(f"stores {t}"), r, Covered::ByEqual)
+            };
+            return Ok(())
+        };
+        if let Some(r) = l.strip_prefix(b"loan of ") { return self.loan(of, l, r) };
+        if let Some(r) = l.strip_prefix(b"hands a closure entering ") {
+            let (x, u) = r.split_once_str(b" to ") ?? return Err(no_line(l));
+            of.cap(x)?;
+            of.cap(u)?;
+            self.add(String::from_str("hands"), r, Covered::ByEqual);
+            return Ok(())
+        };
+        if let Some(r) = l.strip_prefix(b"hands to ") {
+            if let Some((to, x)) = r.split_once_str(b" code taking the edges of ") {
+                of.op(to)?;
+                of.op(x)?;
+            } else if let Some((to, g)) = r.split_once_str(b" callback ") {
+                of.op(to)?;
+                of.param(g)?;
+            } else {
+                return Err(no_line(l))
+            };
+            self.add(String::from_str("hands to"), r, Covered::ByEqual);
+            return Ok(())
+        };
+        self.set(of, l)
+    }
+
+    // A line that lists names, each a claim.
+    fn set(&mut self, of: &Signature, l: &[u8]) -> Result<Unit, String> with Alloc {
+        for head in [
+            b"result borrows the state of ",
+            b"result holds the instance of ",
+            b"cleanup on an abort suspends on ",
+        ] {
+            let r = l.strip_prefix(head) ?? continue;
+            of.caps_in(r)?;
+            self.each(head, r);
+            return Ok(())
+        };
+        if let Some(r) = l.strip_prefix(b"enters the backing of ") {
+            of.params_in(r)?;
+            self.each(b"enters the backing of ", r);
+            return Ok(())
+        };
+        for head in [
+            b"performs with no capability: ",
+            b"destroys values of ",
+            b"reads regions ",
+            b"writes regions ",
+        ] {
+            let r = l.strip_prefix(head) ?? continue;
+            self.each(head, r);
+            return Ok(())
+        };
+        Err(no_line(l))
+    }
+
+    fn each(&mut self, on: &[u8], names: &[u8]) with Alloc {
+        for n in names.split_str(b", ") {
+            self.add(String::from_utf8_lossy(on), n, Covered::ByEqual)
+        }
+    }
+
+    fn aborts(&mut self, of: &Signature, r: &[u8]) -> Result<Unit, String> with Alloc {
+        for a in r.split_str(b", ") {
+            let (x, wider) = match a.split_once_str(b" wider than ") {
+                Some((x, k)) => (x, Some(kind(k)?)),
+                None => (a, None),
+            };
+            let c = of.op(x)?;
+            let any = x.ends_with(b".*") && wider.is_none();
+            // Of a `Panic` that halts, no abort is left.
+            let halted = x.ends_with(b".panic") && (wider is None | Some(b"terminal"));
+            self.all.push(Claim {
+                on: String::from_fmt(f"aborts through {c}"),
+                what: Buf::from_slice(if any { ALWAYS } else { a }),
+                by: Covered::ByAlways,
+                unwinds: if halted { Some(Buf::from_slice(c)) } else { None },
+            })
+        };
+        Ok(())
+    }
+
+    fn footprint(&mut self, p: &[u8], foot: &[u8]) -> Result<Unit, String> with Alloc {
+        let on = |what: Str| String::from_fmt(f"{what} {p}");
+        if let Some(f) = foot.strip_suffix(b" and its shape") {
+            foot = f;
+            self.add(on("changes a shape behind"), b"", Covered::ByEqual)
+        };
+        if foot == b"everything" {
+            self.add(on("writes through"), b"", Covered::ByPrefix);
+            return Ok(())
+        };
+        for path in braced(foot)?.split_str(b", ") {
+            if !path.is_empty() { self.add(on("writes through"), path, Covered::ByPrefix) }
+        };
+        Ok(())
+    }
+
+    fn loan(&mut self, of: &Signature, l: &[u8], r: &[u8]) -> Result<Unit, String> with Alloc {
+        let (a, site) = if let Some((a, b)) = r.split_once_str(b" where ") {
+            let Some(b) = b.strip_suffix(b" is entered") else {
+                return Err(String::from_str("no entered capability"))
+            };
+            of.cap(b)?;
+            (a, b)
+        } else if let Some((a, site)) = r.split_once_str(b" across ") {
+            let p = site.strip_prefix(b"the backing of ").or(site.strip_prefix(b"calls of "));
+            let Some(p) = p else { return Err(String::from_str("no loan site")) };
+            of.param(p)?;
+            (a, site)
+        } else {
+            return Err(no_line(l))
+        };
+        let (cap, what) = match a.strip_suffix(b" (exclusive)") {
+            Some(c) => (c, "exclusive"),
+            None => (a, "shared"),
+        };
+        of.cap(cap)?;
+        let on = String::from_fmt(f"loan of {cap} at {site}");
+        self.add(on, what.as_bytes(), Covered::ByExclusive);
+        Ok(())
+    }
+
+    // The line of a callback: what a closure supplied for it may not do, and what is done with it.
+    fn callback(&mut self, of: &Signature, r: &[u8]) -> Result<Unit, String> with Alloc {
+        let (p, rest) = match r.split_once_str(b": envelope ") {
+            Some(x) => x,
+            None => return Err(String::from_str("no envelope")),
+        };
+        let q = of.param(p)?;
+        let on = |what: &[u8]| String::from_fmt(f"callback {p}, {what}");
+        let head = on(b"");
+        if self.all.iter().any(|c| c.on.as_bytes() == head.as_bytes()) {
+            return Err(String::from_fmt(f"a second `callback` line for `{p}`"))
+        };
+        let none: Buf<Buf<u8>> = Buf::new();
+        let own = match &q.caps {
+            Some(c) => c,
+            None => &none,
+        };
+        self.add(head, b"", Covered::ByEqual);
+        for part in rest.split_str(b"; "), i in 0.. {
+            if i == 0 {
+                let Some(es) = part.strip_prefix(b"edges ") else {
+                    return Err(String::from_str("no envelope `edges {…}`"))
+                };
+                let es = braced(es)?;
+                for e in es.split_str(b", ") {
+                    if !(e is b"A" | b"S" | b"") {
+                        return Err(String::from_fmt(f"`{e}` is no edge"))
+                    }
+                };
+                for e in [b'A', b'S'] {
+                    if !es.contains(&e) { self.add(on(b"without"), &[e], Covered::ByEqual) }
+                }
+            } else if let Some(cs) = part.strip_prefix(b"handed to ") {
+                of.caps_in(cs)?;
+                self.each(on(b"handed to").as_bytes(), cs)
+            } else if let Some(f) = part.strip_prefix(b"pinned: ") {
+                self.fact(of, on(b"pinned").as_bytes(), f)?
+            } else if let Some(ps) = part.strip_prefix(b"holds ") {
+                of.params_in(ps)?;
+                self.each(on(b"holds").as_bytes(), ps)
+            } else if let Some(f) = part.strip_prefix(b"its aborts carried across a move: ") {
+                self.fact(of, on(b"aborts held").as_bytes(), f)?
+            } else if let Some(cs) = part.strip_prefix(b"called in tasks of ") {
+                of.caps_in(cs)?;
+                self.each(on(b"tasks").as_bytes(), cs)
+            } else if let Some(l) = part.strip_prefix(b"its cleanup may suspend on ") {
+                for x in l.split_str(b", ") {
+                    let Some((c, mine)) = x.split_once_str(b" as ") else {
+                        return Err(String::from_str("no capability of its own"))
+                    };
+                    of.cap(c)?;
+                    among(own, mine)?
+                };
+                self.each(on(b"cleanup").as_bytes(), l)
+            } else if let Some(cs) = part.strip_prefix(b"its cleanup may not suspend on ") {
+                for c in cs.split_str(b", ") { among(own, c)? };
+                self.each(on(b"quiet").as_bytes(), cs)
+            } else if part is b"runs under a lock"
+                | b"called in a task of its own executor"
+                | b"called as cleanup" {
+                self.add(on(part), b"", Covered::ByEqual)
+            } else {
+                return Err(String::from_fmt(f"`{part}` is no callback fact"))
+            }
+        };
+        Ok(())
+    }
+
+    fn halts(&self, c: &[u8]) -> Bool {
+        self.halts.iter().any(|h| h.as_bytes() == c)
+    }
+
+    fn below(&self, o: &Claims) -> Bool {
+        for c in &self.halts { if !o.halts(c) { return false } };
+        self.all.iter().all(|c| {
+            let halted = if let Some(cap) = &c.unwinds { o.halts(cap) } else { false };
+            halted || o.all.iter().any(|d| c.is_covered(d))
+        })
+    }
+}
+
+impl Claim {
+    fn is_covered(&self, by: &Claim) -> Bool {
+        if self.on.as_bytes() != by.on.as_bytes() { return false };
+        let (mine, other) = (self.what.as_bytes(), by.what.as_bytes());
+        mine == other
+            || match self.by {
+                Covered::ByEqual => false,
+                Covered::ByAlways => other == ALWAYS,
+                Covered::ByExclusive => other == b"exclusive",
+                Covered::ByPrefix => is_under(mine, other),
+            }
+    }
+}
+
+// Whether the path of fields `p` starts with `q`; one element of storage is under all of them.
+fn is_under(p: &[u8], q: &[u8]) -> Bool {
+    if q.is_empty() { return true };
+    if let Some(rest) = p.strip_prefix(q) { if rest.starts_with(b".") { return true } };
+    let (Some(of), Some(at)) = (q.strip_suffix(b"[..]"), p.rfind(b"[")) else { return false };
+    at <= p.len() && &p[..at] == of
+}
+
+// The fact cause `c`: the capability it is of, where it is that its `Panic` unwinds.
+fn cause(of: &Signature, c: &[u8]) -> Result<Option<Buf<u8>>, String> with Alloc {
+    if let Some(cap) = c.strip_suffix(b" resumes elsewhere") {
+        of.cap(cap)?;
+        return Ok(None)
+    };
+    for tail in [
+        b" holds its arguments across a migration",
+        b" pins its callback argument",
+        b" moves its callback argument's abort",
+    ] {
+        if let Some(op) = c.strip_suffix(tail) {
+            of.op(op)?;
+            return Ok(None)
+        }
+    };
+    if let Some((cap, row)) = c.split_once_str(b" row wider than ") {
+        braced(row)?;
+        of.cap(cap)?;
+        return Ok(None)
+    };
+    if let Some((op, k)) = c.split_once_str(b" wider than ") {
+        let cap = of.op(op)?;
+        let k = kind(k)?;
+        let halts = op.ends_with(b".panic") && k == b"terminal";
+        return Ok(if halts { Some(Buf::from_slice(cap)) } else { None })
+    };
+    if let Some((cap, a)) = c.split_once_str(b" not ") {
+        of.cap(cap)?;
+        if a.starts_with(b"inside(") && a.ends_with(b")") || ATTRS.iter().any(|x| *x == a) {
+            return Ok(None)
+        };
+        return Err(String::from_fmt(f"`{a}` is no bound attribute"))
+    };
+    Err(String::from_fmt(f"`{c}` is no fact"))
+}
+
+fn kind(k: &[u8]) -> Result<&[u8], String> with Alloc {
+    if KINDS.iter().any(|x| *x == k) { return Ok(k) };
+    Err(String::from_fmt(f"`{k}` is no clause kind"))
+}
+
+fn braced(s: &[u8]) -> Result<&[u8], String> with Alloc {
+    if let Some(r) = s.strip_prefix(b"{") {
+        if let Some(r) = r.strip_suffix(b"}") { return Ok(r) }
+    };
+    Err(String::from_fmt(f"`{s}` is no `{{…}}` list"))
+}
+
+fn no_line(l: &[u8]) -> String with Alloc {
+    String::from_fmt(f"`{l}` is no interface line")
+}
+
+fn read(of: &Signature, lines: &[&[u8]]) -> Result<Claims, Unread> with Alloc {
+    let out = Claims::new();
+    for l in lines, line in 0usize.. {
+        if let Err(why) = out.line(of, *l) { return Err(Unread { line, why }) }
+    };
+    for p in &of.params {
+        let head = String::from_fmt(f"callback {shown(&p.name)}, ");
+        let has = out.all.iter().any(|c| c.on.as_bytes() == head.as_bytes());
+        if p.caps.is_some() == has { continue };
+        let why = if has {
+            String::from_fmt(f"`{p.name}` is no callback parameter")
+        } else {
+            String::from_fmt(f"callback parameter `{p.name}` has no `callback` line")
+        };
+        return Err(Unread { line: lines.len(), why })
+    };
+    Ok(out)
+}
+
+fn shown(name: &[u8]) -> &[u8] {
+    if name == b"__self" { b"self" } else { name }
+}
+
+// Whether `lines` read back over `of`.
+pub fn reads(of: &Signature, lines: &[&[u8]]) -> Result<Unit, Unread> with Alloc {
+    read(of, lines)?;
+    Ok(())
+}
+
+// How the interface `lines` of the function `of` compares with its `committed` one; an `Err` is a
+// line of either that is not read.
+pub fn order(of: &Signature, lines: &[&[u8]], committed: &[&[u8]]) -> Result<Order, Unread> with
+    Alloc,
+{
+    let b = read(of, committed)?;
+    let a = read(of, lines)?;
+    if a.bounds != b.bounds { return Ok(Order::Wider) };
+    Ok(
+        if !a.below(&b) {
+            Order::Wider
+        } else if b.below(&a) {
+            Order::Same
+        } else {
+            Order::Narrower
+        },
+    )
+}
+
+#[test]
+fn orders() with Alloc, Panic {
+    let of = Signature::of(
+        b"pub fn f<T: canon(E<T>), r: region>[Alloc: Alloc[r], Panic: Panic](__self: &mut B<T>[r], g: fn[c: Clock](&T) -> T) -> T",
+    );
+    let g: &[u8] = b"callback g: envelope edges {A, S}";
+    let check = |a: &[u8], b: &[u8]| match order(&of, &[a, g], &[b, g]) {
+        Ok(o) => o,
+        Err(_) => panic("a line is not read"),
+    };
+    assert_eq(check(b"aborts: Alloc.alloc", b"aborts: Alloc.alloc, Panic.panic"), Order::Narrower);
+    assert_eq(
+        check(b"scheduling point: always", b"scheduling point: Panic not quiet"),
+        Order::Wider,
+    );
+    assert_eq(
+        check(b"writes through self: {a.b, c.[0]}", b"writes through self: {a, c.[..]}"),
+        Order::Narrower,
+    );
+    assert_eq(check(b"writes through self: {ab}", b"writes through self: {a}"), Order::Wider);
+    assert_eq(
+        check(
+            b"loan of Alloc across the backing of self",
+            b"loan of Alloc (exclusive) across the backing of self",
+        ),
+        Order::Narrower,
+    );
+    let halts: &[u8] = b"bound Panic: Panic { panic: terminal } any";
+    let any: &[u8] = b"bound Panic: Panic any";
+    let Ok(o) = order(&of, &[any, b"aborts: Panic.panic", g], &[halts, g]) else { panic("unread") };
+    assert_eq(o, Order::Narrower)
+}
+
+#[test]
+fn a_line_that_says_nothing_is_found() with Alloc, Panic {
+    let of = Signature::of(b"pub fn f[Alloc: Alloc](n: Int) -> Int");
+    for (l, why) in [
+        (b"junk", "`junk` is no interface line"),
+        (b"aborts: Log.log", "`Log` is no capability parameter"),
+        (b"holds m across a migration: always", "`m` is no parameter"),
+        (b"scheduling point: Alloc not calm", "`calm` is no bound attribute"),
+    ] {
+        let Err(e) = reads(&of, &[l]) else { panic("read") };
+        assert_eq(e.why.as_bytes(), why.as_bytes())
+    }
+}

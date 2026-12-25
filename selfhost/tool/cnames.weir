@@ -1,0 +1,58 @@
+// The names a program defines for C, its exports' and its `static`s', against those C's library has: the
+// linker would take the program's for them, in the runtime and in the library itself, with no word.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{Item};
+use machine::input::{File};
+use x86::wire::{FORMAT};
+
+// What the items of `core` define for C, but for the runtime's own, whose names they are: its tests
+// are programs that hold them.
+pub fn defined(core: &ast::Program) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for i in &core.items {
+        let symbol = match i {
+            Item::Fn(d) if !d.name.contains(b"__selfhost__rt__") => d.export.as_ref(),
+            Item::Extern(d) => match d.as_static() {
+                Some((s, _)) if !s.external => s.sym.as_ref(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(s) = symbol { out.push(s.clone()) }
+    };
+    out
+}
+
+// Why one of `names` is not the program's to define, where that is so: C reserves those that start
+// with `_`, and `libraries` have the others.
+pub fn taken(names: &[Buf<u8>], libraries: Option<Buf<Buf<u8>>>) -> Option<String> with
+    Alloc,
+    Panic,
+{
+    if let Some(n) = names.iter().find(|n| n.starts_with(b"_")) { return Some(theirs(n)) };
+    // Those C's library links into each program, which its shared file does not list.
+    for n in names {
+        if n.as_bytes() is b"atexit" | b"at_quick_exit" | b"pthread_atfork" {
+            return Some(theirs(n))
+        }
+    };
+    for b in (libraries ?? return None).into_iter() {
+        let lib = File::read(b, FORMAT.machine) ?? continue;
+        let (count, _) = lib.count();
+        for k in 1..count {
+            let e = lib.entry(k);
+            if e.section == 0 { continue };
+            let has = lib.name(e);
+            if let Some(n) = names.iter().find(|n| n.as_bytes() == has) { return Some(theirs(n)) }
+        }
+    };
+    None
+}
+
+fn theirs(n: &[u8]) -> String with Alloc {
+    String::from_fmt(
+        f"defining `{n}` for C: the C library has that name, and its own calls and the runtime's would reach the program's; give it another by `link \"…\"`",
+    )
+}

@@ -1,0 +1,325 @@
+// The interpreter as `weir run`, `weir test` and `weir explore` use it: a program's trees compiled
+// once, then run on a path or on them all, with what the command line gives it for its world.
+use std::buf::{Buf};
+use std::string::{String, append_fmt};
+use ast;
+use elab::heads::{Heads};
+use elab::load::{Source};
+use interp::code::{Code};
+use interp::compile;
+use interp::explore;
+use interp::explore::{Search, Steer};
+use interp::explore::coins::{Coin, Coins, Space};
+use interp::explore::explain::{tell};
+use interp::explore::path::{Path, Rarely, followed};
+use interp::explore::trace::{traced};
+use interp::explore::walk::{Step};
+use interp::machine::{Machine};
+use interp::program;
+use interp::program::{End};
+use interp::stop::{Stopped};
+use interp::host::{Features, Handed, Process, Reached};
+use interp::trees::{Trees, reached};
+use many::{AtMost, Many};
+use place::{Place, Places, Sources};
+use refuse::{Refuse};
+use tool::request::{CoinPath, Draws, ExploreOptions};
+use tool::exit::{Exit};
+use tool::os::{Os, terminated};
+use tool::test_around::{opening};
+use tool::toolchain::{Cpu, Entered, Given, Interpreted, Loaded};
+
+// The features of `c`, as the interpreter's root answers them.
+fn features(c: Cpu) -> Features {
+    Features { sse42: c.sse42, avx2: c.avx2, bmi2: c.bmi2, avx512: c.avx512 }
+}
+
+// The directories that `of` hands its program, open; `None` where it runs in the simulated world, or
+// the one it works in cannot be opened. std opens a directory only as this process's own arguments
+// name it, so each is opened as the one the process works in.
+fn handed(of: &Given) -> Option<Handed> with Os, Env, Sys, Alloc, Panic {
+    let all = Handed::here(of.overlay)?;
+    let here: Buf<u8> = Buf::new();
+    Os.resolve(&terminated(b"."), &mut here).ok()?;
+    here.push(0);
+    for (name, path) in &of.dirs {
+        if Os.change_dir(&terminated(path)).is_ok() { all.hand(name.clone()) }
+    };
+    Os.change_dir(&here).ok()?;
+    Some(all)
+}
+
+// The trees of `l`'s program, with std's part that the `use` lines of a Core W file reach.
+fn trees(l: &mut Loaded) -> Option<Trees> with Many, Source, Lock portable, Alloc portable, Panic {
+    let prog = l.core.take()?;
+    let std = with Unread(&mut l.outside) { reached(&prog) };
+    Some(Trees::new(std, prog))
+}
+
+handler Unread(to: &mut Buf<Buf<u8>>) for Refuse -> Heads with Alloc {
+    fn outside(what, unit) {
+        self.to.push(Buf::from_slice(String::from_fmt(f"{what} in std's `{unit}`").as_bytes()))
+    }
+    fn stop() {
+        Heads::none()
+    }
+}
+
+// Runs `l`'s program on the path `of.coins`.
+pub fn once(l: &mut Loaded, of: &Entered) -> Interpreted with
+    Many,
+    Source,
+    Os,
+    Sys,
+    Env,
+    Stdin,
+    Stderr,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let Some(t) = trees(&mut *l) else { return lacking(b"a program with no Core W") };
+    let code = compile::compile(&mut t);
+    let first = if of.trace { opening(&t.prog, &l.sources, b"main") } else { None };
+    let r = on_path(&code, 0, &t.prog.places, &l.sources, of, first);
+    let Trees { prog, .. } = t;
+    l.core = Some(prog);
+    r
+}
+
+// Runs each of `runs`, which enter `#[test]`s, on its path, or with `paths` on every path that leaves
+// in; up to one that needs what the interpreter lacks.
+pub fn each(
+    l: &mut Loaded,
+    runs: &[Entered],
+    paths: Option<&ExploreOptions>,
+) -> Buf<Interpreted> with
+    Many,
+    Source,
+    Os,
+    Sys,
+    Env,
+    Stdin,
+    Stderr,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let out: Buf<Interpreted> = Buf::new();
+    let Some(t) = trees(&mut *l) else {
+        out.push(lacking(b"a program with no Core W"));
+        return out
+    };
+    let code = compile::compile_tests(&mut t);
+    for of in runs {
+        // The code's entries are the tests in the program's order.
+        let start = 0usize;
+        for i in &t.prog.items {
+            let ast::Item::Fn(d) = i else { continue };
+            if !d.test { continue };
+            if d.name.as_bytes() == of.entry.as_bytes() { break };
+            start += 1
+        };
+        let r = match paths {
+            Some(p) => on_all(&code, start, &t.prog.places, &l.sources, p, &of.given, None),
+            None => on_path(&code, start, &t.prog.places, &l.sources, of, None),
+        };
+        let last = r is Interpreted::Outside(_);
+        out.push(r);
+        if last { break }
+    };
+    let Trees { prog, .. } = t;
+    l.core = Some(prog);
+    out
+}
+
+// One run of `code` from its entry `start`, whose body opens at `first` where the run is traced.
+fn on_path(
+    code: &Code,
+    start: usize,
+    places: &Places,
+    at: &Sources,
+    of: &Entered,
+    first: Option<Place>,
+) -> Interpreted with Os, Sys, Env, Stdin, Stderr, Lock, Alloc {alloc: tail}, Panic quiet {
+    let rarely = Rarely { faults: of.io_faults, weak: of.weak };
+    let g = &of.given;
+    let files = handed(g);
+    let out: Buf<u8> = Buf::new();
+    let ran = with Process(&g.args, &g.program, features(g.cpu), files, Reached::nothing()) {
+        if of.explain {
+            let (ran, ways) = explore::explained(code, start, &coins(&of.coins), rarely, of.fuel);
+            tell(&ways, places, at, &mut out);
+            Some(ran)
+        } else {
+            let path = mutex(Path::new(coins(&of.coins), rarely));
+            let m = Machine::new(code, of.fuel);
+            m.start = start;
+            if of.trace {
+                Some(traced(&path, &mut m, places, at, first))
+            } else {
+                followed(&path, &mut m, false)
+            }
+        }
+    };
+    let Some(ran) = ran else { return lacking(b"a run that left a schedule out") };
+    if let End::Stopped(Stopped::Later(what)) = &ran.end { return lacking(what.as_bytes()) };
+    let status = program::told(&ran, places, at, of.fuel, of.compiled, &mut out);
+    let exit = earned(&ran.end, status);
+    Interpreted::Ran { report: out, exit }
+}
+
+// Runs every path of `l`'s program that `of` leaves in.
+// `followed`: what the check says that aborts run, where each step is held to it.
+pub fn every(
+    l: &mut Loaded,
+    of: &ExploreOptions,
+    given: &Given,
+    followed: Option<&Buf<(u32, u32)>>,
+) -> Interpreted with
+    Many,
+    Source,
+    Os,
+    Sys,
+    Env,
+    Stdin,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let Some(t) = trees(&mut *l) else { return lacking(b"a program with no Core W") };
+    let code = compile::compile(&mut t);
+    let r = on_all(&code, 0, &t.prog.places, &l.sources, of, given, followed);
+    let Trees { prog, .. } = t;
+    l.core = Some(prog);
+    r
+}
+
+// Every run of `code` from its entry `start` that `of` leaves in.
+fn on_all(
+    code: &Code,
+    start: usize,
+    places: &Places,
+    at: &Sources,
+    of: &ExploreOptions,
+    given: &Given,
+    followed: Option<&Buf<(u32, u32)>>,
+) -> Interpreted with
+    Many,
+    Os,
+    Sys,
+    Env,
+    Stdin,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let most = usize::try_from(of.deviations) ?? usize::MAX;
+    let search = Search {
+        steer: match of.draws {
+            Draws::Every => Steer::All,
+            Draws::Sample(seed) => Steer::Drawn { seed, most, grow: false },
+            Draws::Grow(seed) => Steer::Drawn { seed, most, grow: true },
+        },
+        start,
+        paths: of.paths,
+        fuel: of.total_fuel,
+        path_fuel: of.fuel,
+        walk: followed.is_some(),
+        rarely: Rarely { preemptions: of.preemptions, faults: of.io_faults, weak: of.weak },
+        reduce: of.sleep_sets,
+        to_failure: of.stop_on_failure,
+    };
+    let files = handed(given);
+    let ex = with Process(
+        &given.args,
+        &given.program,
+        features(given.cpu),
+        files,
+        Reached::nothing(),
+    ) {
+        with AtMost(of.jobs.map(|n| usize::try_from(n) ?? usize::MAX) ?? usize::MAX);
+        explore::explore(code, search)
+    };
+    if let Some((_, ran)) = &ex.last {
+        if let End::Stopped(Stopped::Later(what)) = &ran.end { return lacking(what.as_bytes()) }
+    };
+    let out: Buf<u8> = Buf::new();
+    let status = explore::report(&ex, places, at, &mut out);
+    let exit = match &ex.last {
+        Some((_, ran)) => earned(&ran.end, status),
+        None => if status == 0 { Exit::Done } else { Exit::Inconclusive },
+    };
+    if let Some(steps) = followed {
+        if !unconformed(&ex.walk, steps, places, at, &mut out) && exit is Exit::Done {
+            exit = Exit::Unconformed
+        }
+    };
+    Interpreted::Ran { report: out, exit }
+}
+
+// Prints each step of `walk` in the program's own files that is none of `steps`; whether there was none.
+fn unconformed(
+    walk: &[Step],
+    steps: &Buf<(u32, u32)>,
+    places: &Places,
+    at: &Sources,
+    out: &mut Buf<u8>,
+) -> Bool with Alloc, Panic {
+    let all: Buf<&Step> = Buf::new();
+    for s in walk { if !steps.contains(&(s.by, s.of)) { all.push(s) } };
+    all.sort_by_key(|s| (s.exits, s.by, s.of));
+    let clean = true;
+    for s in &all {
+        let by = places.get(s.by) ?? continue;
+        let of = places.get(s.of) ?? continue;
+        // The check judges no code of std's here.
+        if at.at(by.file).library || at.at(of.file).library { continue };
+        clean = false;
+        let (by, of) = (shown(at, by), shown(at, of));
+        append_fmt(&mut *out, f"unconformed: {by}: ");
+        if s.exits {
+            append_fmt(
+                &mut *out,
+                f"the `with` at {of} ran its exit for an abort here, which the check never ran it at",
+            )
+        } else {
+            append_fmt(
+                &mut *out,
+                f"the guard of the expression at {of} ran for an abort here, which the check never ran it at",
+            )
+        };
+        append_fmt(&mut *out, f" (--coins {s.coins})\n")
+    };
+    clean
+}
+
+fn shown(at: &Sources, p: Place) -> String with Alloc, Panic {
+    String::from_fmt(f"{at.at(p.file).name}:{at.loc(p)}")
+}
+
+fn lacking(what: &[u8]) -> Interpreted with Alloc {
+    Interpreted::Outside(Buf::from_slice(String::from_fmt(f"the interpreter: {what}").as_bytes()))
+}
+
+// What a run that ended in `e` exits with, `status` being the one the interpreter gives it.
+fn earned(e: &End, status: u8) -> Exit {
+    match e {
+        End::Exit(n) => Exit::Program(*n),
+        _ => match status {
+            0 => Exit::Done,
+            3 => Exit::Violation,
+            4 => Exit::Inconclusive,
+            5 => Exit::IllFormed,
+            _ => Exit::Failed,
+        },
+    }
+}
+
+fn coins(of: &CoinPath) -> Coins with Alloc {
+    let yes: Buf<Coin> = Buf::new();
+    for &at in &of.coins { yes.push(Coin { space: Space::Coins, at }) };
+    for &at in &of.pauses { yes.push(Coin { space: Space::Pauses, at }) };
+    for &at in &of.weak { yes.push(Coin { space: Space::Weak, at }) };
+    Coins { yes }
+}

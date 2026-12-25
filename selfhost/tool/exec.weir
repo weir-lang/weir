@@ -1,0 +1,217 @@
+// Other programs as an effect: clang, git and the tests a build made. `OnHost` runs them; a test
+// answers what one would have said.
+use std::buf::{Buf};
+use std::env::{var_or, vars};
+use std::error::{ErrorKind};
+use std::string::{Display, Fmt};
+use tool::files::{join};
+use tool::os::{Open, Os};
+
+// A program to run: its arguments, its own name first, and the variables it sees beside this
+// process's.
+pub struct Program {
+    args: Buf<Buf<u8>>,
+    vars: Buf<(Buf<u8>, Buf<u8>)>,
+}
+
+impl Program {
+    // `name` is found on `PATH` where it has no `/`.
+    pub fn new(name: &[u8]) -> Program with Alloc {
+        let p = Program { args: Buf::new(), vars: Buf::new() };
+        p.arg(name);
+        p
+    }
+
+    pub fn arg(&mut self, a: &[u8]) with Alloc {
+        self.args.push(Buf::from_slice(a))
+    }
+
+    pub fn args(&mut self, of: &[Str]) with Alloc {
+        for a in of { self.arg(a.as_bytes()) }
+    }
+
+    pub fn var(&mut self, name: Str, value: &[u8]) with Alloc {
+        self.vars.push((Buf::from_slice(name.as_bytes()), Buf::from_slice(value)))
+    }
+
+    pub fn name(&self) -> &[u8] {
+        if let Some(n) = self.args.first() { &n[..] } else { b"" }
+    }
+
+    // Each argument, its name first.
+    pub fn words(&self) -> &[Buf<u8>] {
+        &self.args
+    }
+}
+
+// What a program did: how it ended, and all it wrote.
+pub struct Ran {
+    pub end: End,
+    pub out: Buf<u8>,
+    pub err: Buf<u8>,
+}
+
+pub enum End: forget copy {
+    Exit(u8),
+    Signal { number: u8, dumped: Bool },
+}
+
+impl End {
+    pub fn ok(self) -> Bool {
+        self is End::Exit(0)
+    }
+
+    fn of(status: i32) -> End {
+        let signal = (status & 127).wrap::<u8>();
+        if signal == 0 {
+            End::Exit((status >> 8 & 255).wrap::<u8>())
+        } else {
+            End::Signal { number: signal, dumped: status & 128 != 0 }
+        }
+    }
+}
+
+impl Display for End {
+    fn fmt(&self) with Fmt {
+        match self {
+            End::Exit(n) => f"exit status: {n}".fmt(),
+            End::Signal { number, dumped } => {
+                f"signal: {number}".fmt();
+                if let Some(name) = signal_name(*number) { f" ({name})".fmt() };
+                if *dumped { " (core dumped)".fmt() }
+            },
+        }
+    }
+}
+
+// Linux's, of the signals that end a program.
+fn signal_name(n: u8) -> Option<Str> {
+    Some(match n {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        31 => "SIGSYS",
+        _ => return None,
+    })
+}
+
+// A program started and not waited for.
+pub struct Child: linear {
+    process: i32,
+    out: Buf<u8>,
+    err: Buf<u8>,
+}
+
+pub effect Exec {
+    // Runs `p` with nothing to read, and answers once it ends; an `Err` says why it did not start.
+    fn execute(p: &Program) -> Result<Ran, ErrorKind>;
+    // The two halves of `execute`: other programs run between them.
+    fn start(p: &Program) -> Result<Child, ErrorKind>;
+    fn finish(c: Child) -> Result<Ran, ErrorKind>;
+    // How many programs the host runs at once.
+    fn processors() -> usize;
+}
+
+// Its output and errors pass through two files in `$TMPDIR`: read as they come, one stream filling
+// its pipe would stop the program while the other was read.
+pub handler OnHost for Exec with Os, Env, Alloc {
+    fn execute(p) {
+        ended(started(p)?)
+    }
+    fn start(p) {
+        started(p)
+    }
+    fn finish(c) {
+        ended(c)
+    }
+    fn processors() {
+        processor_count()
+    }
+}
+
+fn started(p: &Program) -> Result<Child, ErrorKind> with Os, Env, Alloc {
+    let args: Buf<u8> = Buf::new();
+    for a in &p.args {
+        args.extend_from_slice(a);
+        args.push(0)
+    };
+    let env: Buf<u8> = Buf::new();
+    for (name, value) in &vars() {
+        if !p.vars.iter().any(|v| v.0.as_bytes() == name.as_bytes()) { set(&mut env, name, value) }
+    };
+    for (name, value) in &p.vars { set(&mut env, name, value) };
+    let out = scratch()?;
+    let err = match scratch() {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = remove_path(&out);
+            return Err(e)
+        },
+    };
+    match spawn(&args, &env, &out, &err) {
+        Ok(process) => Ok(Child { process, out, err }),
+        Err(e) => {
+            let _ = (remove_path(&out), remove_path(&err));
+            Err(e)
+        },
+    }
+}
+
+fn ended(c: Child) -> Result<Ran, ErrorKind> with Os, Alloc {
+    let Child { process, out, err } = c;
+    let status = wait_for(process);
+    let (wrote, told) = (whole(&out), whole(&err));
+    let _ = (remove_path(&out), remove_path(&err));
+    Ok(Ran { end: End::of(status?), out: wrote, err: told })
+}
+
+fn set(env: &mut Buf<u8>, name: &[u8], value: &[u8]) with Alloc {
+    env.extend_from_slice(name);
+    env.push(b'=');
+    env.extend_from_slice(value);
+    env.push(0)
+}
+
+// The path, a NUL after it, of a new empty file.
+fn scratch() -> Result<Buf<u8>, ErrorKind> with Os, Env, Alloc {
+    let path = temp_path(b"weir-exec-XXXXXX\0");
+    close_fd(open_new(&mut path)?);
+    Ok(path)
+}
+
+// `name` in the directory for scratch files.
+pub fn temp_path(name: &[u8]) -> Buf<u8> with Env, Alloc {
+    let dir = var_or(b"TMPDIR", b"");
+    if dir.is_empty() { join(b"/tmp", name) } else { join(&dir, name) }
+}
+
+// All the file at `path`, which ends in a NUL, holds.
+fn whole(path: &[u8]) -> Buf<u8> with Os, Alloc {
+    let out: Buf<u8> = Buf::new();
+    let Ok(fd) = open_file(path, Open::Read) else { return out };
+    loop {
+        let at = out.len();
+        let n = read_fd(fd, out.extend_zeroed(65536)).unwrap_or(0);
+        out.truncate(at +| n);
+        if n == 0 { break }
+    };
+    close_fd(fd);
+    out
+}
+
+// This process's number, which names what it makes.
+pub fn process() -> i32 with Os {
+    process_id()
+}

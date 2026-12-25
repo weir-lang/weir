@@ -1,0 +1,607 @@
+// What differs between two versions of a program, item by item: the interfaces in R-Interface's
+// order, every declaration that has none as text, and the bodies beneath the same interface.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphanumeric, is_ascii_whitespace};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use ast;
+use ast::{CanonDecl, Evaluable, FnDecl, Item};
+use place::{Place};
+use print;
+use tool::iface_check::{printed};
+use tool::iface_moved::{Change, Class, Moved};
+use tool::iface_order;
+use tool::iface_order::{Order, Signature};
+use tool::iface_text::{Entry, Sort, is_same_header};
+use tool::package::{MANIFEST, parse};
+use tool::toolchain::{Loaded, Toolchain};
+
+// A checked version of the program as a comparison reads it.
+struct Version {
+    l: &Loaded,
+    core: &ast::Program,
+    // Its own items by key, a word for the kind and the Core W name, in the keys' order; a `canon`
+    // has no name and its text stands for one.
+    keys: Buf<Buf<u8>>,
+    items: HashMap<Buf<u8>, usize>,
+    // The names of its items.
+    names: HashSet<Buf<u8>>,
+    entries: Buf<&Entry>,
+    entry_of: HashMap<Buf<u8>, usize>,
+    // The items with no `pub` in Core W that code outside the package reaches.
+    reached: HashSet<Buf<u8>>,
+    // What its `pub fn`s name that a dependent's ceiling bounds.
+    authority: HashSet<Buf<u8>>,
+}
+
+fn kind(i: &Item) -> Str {
+    match i {
+        Item::Effect(_) => "effect",
+        Item::Limit(_) => "limit",
+        Item::Struct(_) => "struct",
+        Item::Enum(_) => "enum",
+        Item::Fn(_) => "fn",
+        Item::Extern(_) => "extern",
+        Item::Handler(_) => "handler",
+        Item::Const(_) => "const",
+        Item::Canon(_) => "canon",
+    }
+}
+
+fn text_of(i: &Item) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let out: Buf<u8> = Buf::new();
+    print::one(&mut out, i);
+    out
+}
+
+// The text without its inline hints, each of which is a line of its own.
+fn unhinted(text: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for l in text.lines() {
+        if l.trim() is b"#[inline]" | b"#[inline(always)]" | b"#[inline(never)]" { continue };
+        out.extend_from_slice(l);
+        out.push(b'\n')
+    };
+    out
+}
+
+fn key(kind: Str, name: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::from_slice(kind.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(name);
+    out
+}
+
+// The key of the item `e` is the interface of: a drop glue's is its struct's.
+fn key_of(e: &Entry) -> Buf<u8> with Alloc {
+    let kind = match e.sort {
+        Sort::Fn => "fn",
+        Sort::Const => "const",
+        Sort::Handler => "handler",
+        Sort::Drop => "struct",
+    };
+    key(kind, &e.name)
+}
+
+// The name in `k`.
+fn named(k: &[u8]) -> &[u8] {
+    if let Some((_, n)) = k.split_once(b' ') { n } else { k }
+}
+
+// Adds the names in `text`.
+fn idents(text: &[u8], to: &mut HashSet<Buf<u8>>) with Alloc, Panic {
+    let from = 0usize;
+    for i in 0..text.len() + 1 {
+        if i < text.len() && is_name(text[i]) { continue };
+        let w = &text[from..i];
+        if !w.is_empty() && !to.contains_view(w) {
+            to.insert(Buf::from_slice(w));
+        };
+        from = i + 1
+    }
+}
+
+fn is_name(b: u8) -> Bool {
+    is_ascii_alphanumeric(b) || b == b'_' || 127 < b
+}
+
+impl Version {
+    fn of(l: &Loaded, core: &ast::Program, es: &Buf<Entry>) -> Version with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let v = Version {
+            l,
+            core,
+            keys: Buf::new(),
+            items: HashMap::new(),
+            names: HashSet::new(),
+            entries: printed(l, es),
+            entry_of: HashMap::new(),
+            reached: HashSet::new(),
+            authority: HashSet::new(),
+        };
+        for i in &core.items, k in 0.. {
+            let p = core.places.get(i.line()) ?? continue;
+            if l.sources.at(p.file).library { continue };
+            let its = if let Some(n) = i.name() {
+                v.names.insert(Buf::from_slice(n.as_bytes()));
+                key(kind(i), n.as_bytes())
+            } else {
+                key(kind(i), &text_of(i))
+            };
+            v.keys.push(its.clone());
+            v.items.insert(its, k);
+        };
+        v.keys.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+        for e in &v.entries, k in 0.. {
+            v.entry_of.insert(key_of(*e), k);
+        };
+        v.reach();
+        let all: HashSet<Buf<u8>> = HashSet::new();
+        for k in &v.keys {
+            if let Some(Item::Fn(f)) = v.item(k) { if f.public { v.asked(f, &mut all) } }
+        };
+        v.authority = all;
+        v
+    }
+
+    fn item(&self, key: &[u8]) -> Option<&Item> with Panic {
+        let i = *self.items.get_view(key)?;
+        Some(&self.core.items[i])
+    }
+
+    fn entry(&self, key: &[u8]) -> Option<&Entry> with Panic {
+        let i = *self.entry_of.get_view(key)?;
+        Some(*&self.entries[i])
+    }
+
+    // `text`, written at `at`, in the names its file uses.
+    fn shown(&self, at: Place, text: &[u8]) -> String with Alloc {
+        self.l.names.shown(at.file, text)
+    }
+
+    fn place(&self, i: &Item) -> Place with Panic {
+        self.core.places.get(i.line()) ?? Place { file: 0, lo: 0, hi: 0 }
+    }
+
+    // Whether the item at `key` is written `pub`.
+    fn written_pub(&self, key: &[u8]) -> Bool with Panic {
+        match self.item(key) {
+            Some(Item::Fn(f)) => f.public,
+            Some(Item::Const(c)) => c.public,
+            Some(_) => self.l.names.is_exposed(named(key)),
+            None => false,
+        }
+    }
+
+    // Whether code outside the package was checked against it.
+    fn counts(&self, key: &[u8]) -> Bool with Panic {
+        self.written_pub(key) || self.reached.contains_view(key)
+    }
+
+    // The program's own items that `c`, of text `text`, is at.
+    fn canon_at(&self, c: &CanonDecl, text: &[u8]) -> Buf<Buf<u8>> with Alloc, Panic {
+        let (all, out): (HashSet<Buf<u8>>, Buf<Buf<u8>>) = (HashSet::new(), Buf::new());
+        idents(text, &mut all);
+        for w in all.iter() {
+            let n = w.as_bytes();
+            if n == c.effect.as_bytes() || n == c.handler.as_bytes() { continue };
+            if self.names.contains(w) { out.push(w.clone()) }
+        };
+        out
+    }
+
+    // Finds the items with no `pub` in Core W that a `pub` item's interface names, or the text of
+    // one found: a `canon` by what it is at, or by its effect where that is nothing of the
+    // program's.
+    fn reach(&mut self) with Alloc {alloc: tail}, Panic {
+        let left: Buf<(&[u8], Buf<u8>)> = Buf::new();
+        for k in &self.keys {
+            let i = self.item(k) ?? continue;
+            if !(i is Item::Fn(_) | Item::Const(_)) { left.push((&k[..], unhinted(&text_of(i)))) }
+        };
+        let seen: HashSet<Buf<u8>> = self.l.names.exposed().clone();
+        for e in &self.entries {
+            if !e.public { continue };
+            idents(&e.header, &mut seen);
+            idents(&e.lines, &mut seen)
+        };
+        let found: HashSet<Buf<u8>> = HashSet::new();
+        let more = true;
+        while more {
+            more = false;
+            for (k, text) in &left {
+                if found.contains_view(*k) { continue };
+                let hit = match self.item(*k) {
+                    Some(Item::Canon(c)) => {
+                        let at = self.canon_at(c, text);
+                        if at.is_empty() {
+                            seen.contains_view(c.effect.as_bytes())
+                        } else {
+                            at.iter().any(|w| seen.contains(w))
+                        }
+                    },
+                    _ => seen.contains_view(named(*k)),
+                };
+                if !hit { continue };
+                more = true;
+                found.insert(Buf::from_slice(*k));
+                idents(text, &mut seen)
+            }
+        };
+        self.reached = found
+    }
+
+    // Adds what `f` names that a dependent's ceiling bounds: not the package's own effects, whose
+    // handlers its callers choose, unless a `link` handler makes one foreign.
+    fn asked(&self, f: &FnDecl, to: &mut HashSet<Buf<u8>>) with Alloc, Panic {
+        let all: HashSet<Buf<u8>> = HashSet::new();
+        for c in &f.caps {
+            all.insert(Buf::from_slice(c.effect.as_bytes()));
+        };
+        if let Some(e) = self.entry(&key("fn", f.name.as_bytes())) {
+            for l in e.lines.as_bytes().lines() {
+                if l == b"runs foreign code" {
+                    all.insert(Buf::from_slice(b"foreign"));
+                };
+                let rest = l.strip_prefix(b"performs with no capability: ") ?? continue;
+                for a in rest.split_str(b", ") {
+                    all.insert(Buf::from_slice(a));
+                }
+            }
+        };
+        for a in all.iter() {
+            let own = self.items.contains_key(&key("effect", a));
+            let foreign = self.core.items.iter().any(
+                |i| match i {
+                    Item::Handler(h) => h.foreign is Some(ast::Foreign::Link)
+                        && h.effect.as_bytes() == a.as_bytes(),
+                    _ => false,
+                },
+            );
+            if !own || foreign {
+                to.insert(a.clone());
+            }
+        }
+    }
+}
+
+// The versions compared.
+struct Pair {
+    base: Version,
+    cur: Version,
+}
+
+// What differs between the two programs, each of them checked and its entries whole.
+pub fn changed(
+    base: (&Loaded, &ast::Program, &Buf<Entry>),
+    cur: (&Loaded, &ast::Program, &Buf<Entry>),
+) -> Change with Toolchain, Alloc {alloc: tail}, Panic {
+    let p = Pair {
+        base: Version::of(base.0, base.1, base.2),
+        cur: Version::of(cur.0, cur.1, cur.2),
+    };
+    let out = Change::new();
+    let classes: HashMap<Buf<u8>, Class> = HashMap::new();
+    for &e in &p.cur.entries {
+        let k = key_of(e);
+        if let Some(m) = p.interface(p.base.entry(&k), e) {
+            classes.insert(k, m.class);
+            out.moved.push(m)
+        }
+    };
+    for &e in &p.base.entries {
+        let k = key_of(e);
+        if e.sort is Sort::Drop || p.cur.entry(&k).is_some() { continue };
+        out.moved.push(
+            Moved::bare(
+                Class::Removed,
+                p.base.counts(&k),
+                p.base.shown(e.at, &e.name),
+                p.base.shown(e.at, &e.header),
+            ),
+        )
+    };
+    p.declarations(&mut out.moved);
+    out.sort();
+    out.evaluated = p.evaluated(&classes);
+    out
+}
+
+// How the item whose entry in `cur` `which` picks moved from `base`; `None` where it did not.
+pub fn of_item(
+    base: (&Loaded, &ast::Program, &Buf<Entry>),
+    cur: (&Loaded, &ast::Program, &Buf<Entry>),
+    which: (Sort, &[u8]),
+) -> Option<Moved> with Alloc {alloc: tail}, Panic {
+    let p = Pair {
+        base: Version::of(base.0, base.1, base.2),
+        cur: Version::of(cur.0, cur.1, cur.2),
+    };
+    let e = the(&p.cur.entries, which)?;
+    p.interface(the(&p.base.entries, which), e)
+}
+
+// The entry of the item `which` names, by its sort and its Core W name.
+pub fn the(es: &Buf<&Entry>, which: (Sort, &[u8])) -> Option<&{es} Entry> with Panic {
+    let i = es.iter().position(|e| e.sort == which.0 && e.name.as_bytes() == which.1)?;
+    Some(*&es[i])
+}
+
+// The lines of `a` that are none of `b`'s, as `v` shows them at `at`.
+fn beyond(v: &Version, at: Place, a: &Entry, b: &Entry) -> Buf<String> with Alloc {
+    let out: Buf<String> = Buf::new();
+    for l in a.lines.as_bytes().lines() {
+        if !b.lines.as_bytes().lines().any(|m| m == l) { out.push(v.shown(at, l)) }
+    };
+    out
+}
+
+fn lines(e: &Entry) -> Buf<&[u8]> with Alloc {
+    let out: Buf<&[u8]> = Buf::new();
+    for l in e.lines.as_bytes().lines() { out.push(l) };
+    out
+}
+
+// A header without its `const` mark, and whether it has one.
+fn marked(header: &[u8]) -> (Bool, Buf<u8>) with Alloc {
+    let (public, rest) = if let Some(r) = header.strip_prefix(b"pub ") {
+        ("pub ", r)
+    } else {
+        ("", header)
+    };
+    let Some(r) = rest.strip_prefix(b"const fn ") else { return (false, Buf::from_slice(header)) };
+    let out: Buf<u8> = Buf::from_slice(public.as_bytes());
+    out.extend_from_str("fn ");
+    out.extend_from_slice(r);
+    (true, out)
+}
+
+impl Pair {
+    // `e` as new to callers outside its module.
+    fn added(&self, k: &[u8], e: &Entry) -> Moved with Alloc, Panic {
+        let v = &self.cur;
+        let m = Moved::bare(
+            Class::Added,
+            v.counts(k),
+            v.shown(e.at, &e.name),
+            v.shown(e.at, &e.header),
+        );
+        let Some(Item::Fn(f)) = v.item(k) else { return m };
+        if !f.public { return m };
+        let all: HashSet<Buf<u8>> = HashSet::new();
+        v.asked(f, &mut all);
+        let more: Buf<Buf<u8>> = Buf::new();
+        for a in all.iter() { if !self.base.authority.contains(a) { more.push(a.clone()) } };
+        if more.is_empty() { return m };
+        more.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+        for a in &more { m.admits.push(v.shown(e.at, a)) };
+        let line = String::from_str("names ");
+        for a in &m.admits, i in 0.. { line.push_fmt(f"{if i == 0 { "" } else { ", " }}{a}") };
+        line.push_str(", which no `pub fn` of the base names");
+        m.gained.push(line);
+        m.class = Class::Ceiling;
+        m
+    }
+
+    // How the entry `e` moved from the base's of the same item; `None` when a caller and a reader of
+    // its body see the same.
+    fn interface(&self, was: Option<&Entry>, e: &Entry) -> Option<Moved> with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let k = key_of(e);
+        // A struct's text is compared as a declaration, its glue's interface here.
+        let glue = e.sort is Sort::Drop;
+        let (then, now) = (self.base.written_pub(&k), self.cur.written_pub(&k));
+        let Some(was) = was else { return Some(self.added(&k, e)) };
+        let (name, header) = (self.cur.shown(e.at, &e.name), self.cur.shown(e.at, &e.header));
+        if !glue && then != now {
+            if then { return Some(Moved::bare(Class::Removed, true, name, header)) };
+            return Some(self.added(&k, e))
+        };
+        let same = e.lines == was.lines;
+        // Gaining the `const` mark is additive; losing it breaks a dependent's `const` that calls
+        // the function.
+        let ((was_const, then), (is_const, now)) = (marked(&was.header), marked(&e.header));
+        let remarked = was_const != is_const;
+        let class = if !is_same_header(&then, &now) || was_const && !is_const {
+            Some(Class::Signature)
+        } else if same {
+            if remarked { Some(Class::Narrowed) } else { None }
+        } else if e.sort is Sort::Fn {
+            match self.ordered(was, e) {
+                Some(Order::Same) => if remarked { Some(Class::Narrowed) } else { None },
+                Some(Order::Narrower) => Some(Class::Narrowed),
+                Some(Order::Wider) => Some(Class::Widened),
+                None => Some(Class::Changed),
+            }
+        } else {
+            Some(Class::Changed)
+        };
+        let public = self.base.counts(&k);
+        let Some(class) = class else {
+            if glue || self.is_same_text(&k) { return None };
+            return Some(Moved::bare(Class::Body, public, name, header))
+        };
+        let m = Moved::bare(class, public, name, header);
+        if class is Class::Signature { m.was = Some(self.base.shown(was.at, &was.header)) };
+        m.lost = beyond(&self.base, was.at, was, e);
+        m.gained = beyond(&self.cur, e.at, e, was);
+        Some(m)
+    }
+
+    // How the lines of `e` compare with those of `was`, both read over the current header; `None`
+    // where they are in no order or one does not read back.
+    fn ordered(&self, was: &Entry, e: &Entry) -> Option<Order> with Alloc {
+        let of = Signature::of(&e.header);
+        let (then, now) = (lines(was), lines(e));
+        match iface_order::order(&of, &now, &then) {
+            Ok(Order::Wider) => match iface_order::order(&of, &then, &now) {
+                Ok(Order::Narrower) => Some(Order::Wider),
+                _ => None,
+            },
+            Ok(o) => Some(o),
+            Err(_) => None,
+        }
+    }
+
+    fn is_same_text(&self, k: &[u8]) -> Bool with Alloc {alloc: tail}, Panic {
+        let (Some(a), Some(b)) = (self.base.item(k), self.cur.item(k)) else { return false };
+        text_of(a) == text_of(b)
+    }
+
+    // Adds how the declarations with no interface of their own moved.
+    fn declarations(&self, to: &mut Buf<Moved>) with Alloc {alloc: tail}, Panic {
+        for k in &self.cur.keys {
+            let i = self.cur.item(k) ?? continue;
+            if i is Item::Fn(_) | Item::Handler(_) | Item::Const(_) { continue };
+            let (class, public) = if self.base.item(k).is_none() {
+                match i {
+                    // A dependent's `impl` of a trait that is not the package's, or that it was
+                    // shown, may overlap the new one.
+                    Item::Canon(c) if self.cur.canon_at(c, named(k)).is_empty() => {
+                        let of = key("effect", c.effect.as_bytes());
+                        (Class::Blanket, self.base.item(&of).is_none() || self.base.counts(&of))
+                    },
+                    _ => (Class::Added, self.cur.counts(k)),
+                }
+            } else {
+                match (self.base.written_pub(k), self.cur.written_pub(k)) {
+                    (true, false) => (Class::Removed, true),
+                    (false, true) => (Class::Added, true),
+                    _ => {
+                        let (a, b) = (self.base.l.names.hidden_of(
+                            named(k),
+                        ), self.cur.l.names.hidden_of(named(k)));
+                        if self.is_same_text(k) && a == b { continue };
+                        (Class::Declaration, self.base.counts(k))
+                    },
+                }
+            };
+            to.push(declared(&self.cur, k, i, class, public))
+        };
+        for k in &self.base.keys {
+            let i = self.base.item(k) ?? continue;
+            if i is Item::Fn(_) | Item::Handler(_) | Item::Const(_) { continue };
+            if self.cur.item(k).is_some() { continue };
+            to.push(declared(&self.base, k, i, Class::Removed, self.base.counts(k)))
+        }
+    }
+
+    // What a dependent's `const` may run whose interface is the same and whose run may enter an item
+    // of another text: each `pub const fn` of both versions, and each `canon`, handler but a
+    // `canon`'s and struct with drop glue that code outside the package uses.
+    fn evaluated(&self, moved: &HashMap<Buf<u8>, Class>) -> Buf<String> with
+        Toolchain,
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let of_canons: HashSet<Buf<u8>> = HashSet::new();
+        let differs: Buf<usize> = Buf::new();
+        for k in &self.cur.keys {
+            let i = self.cur.item(k) ?? continue;
+            if let Item::Canon(c) = i {
+                of_canons.insert(Buf::from_slice(c.handler.as_bytes()));
+            };
+            let same = if let Some(b) = self.base.item(k) {
+                run_text(b) == run_text(i)
+            } else {
+                false
+            };
+            if !same { differs.push(*self.cur.items.get(k).expect("its own key")) }
+        };
+        let (from, names): (Buf<usize>, Buf<String>) = (Buf::new(), Buf::new());
+        for k in &self.cur.keys {
+            let i = self.cur.item(k) ?? continue;
+            let still = match moved.get(k) {
+                Some(c) => *c is Class::Body,
+                None => true,
+            };
+            if self.base.item(k).is_none() || !still { continue };
+            let shown = self.cur.shown(self.cur.place(i), named(k));
+            let name = match i {
+                Item::Fn(f) if f.public
+                    && self.base.written_pub(k)
+                    && f.evaluable is Evaluable::Declared => shown,
+                Item::Canon(_) if self.cur.counts(k) => String::from_utf8_lossy(
+                    head(shown.as_bytes()),
+                ),
+                Item::Handler(h) if self.cur.counts(k)
+                    && !of_canons.contains_view(h.name.as_bytes()) => shown,
+                Item::Struct(s) if s.drop.is_some() && self.cur.counts(k) => String::from_fmt(
+                    f"drop {shown}",
+                ),
+                _ => continue,
+            };
+            from.push(*self.cur.items.get(k).expect("its own key"));
+            names.push(name)
+        };
+        let out: Buf<String> = Buf::new();
+        if differs.is_empty() || from.is_empty() { return out };
+        let met = enters(self.cur.core, &from, &differs);
+        for m in &met, n in &names { if m.is_some() { out.push(n.clone()) } };
+        out
+    }
+}
+
+// What a run of `i` reads of its text: neither its hints nor whether it is `pub`.
+fn run_text(i: &Item) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let out = unhinted(&text_of(i));
+    if let Some(r) = out.as_bytes().strip_prefix(b"pub ") { return Buf::from_slice(r) };
+    out
+}
+
+// What a `canon` makes canonical, without its handler.
+fn head(text: &[u8]) -> &[u8] {
+    if let Some((h, _)) = text.split_once_str(b" = ") { h } else { text }
+}
+
+fn declared(v: &Version, k: &[u8], i: &Item, class: Class, public: Bool) -> Moved with
+    Alloc,
+    Panic,
+{
+    let first = if i is Item::Canon(_) { named(k).lines().next() ?? named(k) } else { k };
+    let header = v.shown(v.place(i), first);
+    Moved::bare(class, public, String::from_utf8_lossy(head(header.as_bytes())), header)
+}
+
+// How a package's manifest moved; `None` when its two texts state the same lines, whatever their
+// order, comments and spacing.
+pub fn manifest(base: &[u8], cur: &[u8]) -> Option<Moved> with Alloc, Panic {
+    let (then, now) = (stated(base), stated(cur));
+    if then == now { return None };
+    let grants = |t: &[u8]| match parse(t) {
+        Ok(p) => !p.unsafe_modules.is_empty(),
+        Err(_) => false,
+    };
+    let class = if !grants(base) && grants(cur) { Class::Grant } else { Class::Manifest };
+    let name = String::from_str(MANIFEST);
+    let m = Moved::bare(class, true, name.clone(), name);
+    for l in &then { if !now.contains(l) { m.lost.push(l.clone()) } };
+    for l in &now { if !then.contains(l) { m.gained.push(l.clone()) } };
+    Some(m)
+}
+
+// The lines a manifest states, once each, in the order of their text.
+fn stated(text: &[u8]) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    for l in text.lines() {
+        let l = if let Some((code, _)) = l.split_once(b'#') { code } else { l };
+        let line = String::new();
+        let from = 0usize;
+        for i in 0..l.len() + 1 {
+            if i < l.len() && !is_ascii_whitespace(l[i]) { continue };
+            let w = &l[from..i];
+            from = i + 1;
+            if w.is_empty() { continue };
+            if !line.is_empty() { line.push(' ') };
+            line.push_utf8_lossy(w)
+        };
+        if !line.is_empty() && !out.contains(&line) { out.push(line) }
+    };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out
+}

@@ -1,0 +1,198 @@
+// `weir kernel --coverage`: every construct outside Kernel W against the item it is written in, and for
+// each function whether what it reaches is all inside.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use place::{Place, Sources};
+use tool::kernel_decl::{program};
+use tool::kernel_names::{Names, Sort, cap_params, heading};
+use tool::kernel_write::{Fragment, Writer, reject};
+
+// A construct outside the fragment, and the number of its place.
+pub struct Outside {
+    pub what: String,
+    pub at: u32,
+}
+
+// Of one item: what is outside in it, each thing once and at its first place, and the names it
+// mentions.
+pub struct Noted {
+    pub outside: Buf<Outside>,
+    names: Buf<String>,
+}
+
+pub struct Census {
+    // One for each of `Names::items`.
+    pub items: Buf<Noted>,
+    // What is outside in no item.
+    pub program: Buf<Outside>,
+    at: Option<usize>,
+    // Which item each tells of: the first of those at one place, as weir finds an item by its place.
+    tells: Buf<usize>,
+}
+
+handler Every(mut c: &mut Census) for Fragment with Alloc, Panic {
+    fallible fn outside(what, at) {
+        let to = match self.c.at {
+            Some(i) => &mut self.c.items[i].outside,
+            None => &mut self.c.program,
+        };
+        if !to.iter().any(|o| o.what == *what) { to.push(Outside { what: what.clone(), at }) }
+    }
+    fallible fn enter(i) {
+        self.c.at = i.map(|i| self.c.tells[i])
+    }
+    fallible fn names(n) {
+        if let Some(i) = self.c.at { self.c.items[i].names.push(n.clone()) }
+    }
+}
+
+// The census of the program `ix`; `unused` are the places of the capability parameters nothing uses,
+// which the model does not tell.
+pub fn census(ix: &Names, w: &mut Writer, unused: &[u32]) -> Census with
+    Alloc,
+    Panic,
+    Throw<String> migrates,
+{
+    let c = Census { items: Buf::new(), program: Buf::new(), at: None, tells: tells(ix) };
+    for _ in &ix.items { c.items.push(Noted { outside: Buf::new(), names: Buf::new() }) };
+    {
+        with Every(&mut c);
+        for &at in unused {
+            enter(ix.items.iter().position(|i| cap_params(i).iter().any(|p| p.line == at)));
+            reject(UNUSED, at)
+        };
+        program(ix, w)
+    };
+    c
+}
+
+fn tells(ix: &Names) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::with_capacity(ix.items.len());
+    for i in 0..ix.items.len() { out.push(i) };
+    let first: HashMap<u32, usize> = HashMap::new();
+    for sort in ORDER {
+        for i in 0..ix.items.len() {
+            if heading(&ix.items[i]).0 != sort { continue };
+            if let Some(p) = ix.place_of(i) { out[i] = *first.get_or_insert_with(p, || i) }
+        }
+    };
+    out
+}
+
+// The order a function's reach is told in.
+const ORDER: [Sort; 8] = [
+    Sort::Effect,
+    Sort::Limit,
+    Sort::Extern,
+    Sort::Const,
+    Sort::Struct,
+    Sort::Enum,
+    Sort::Handler,
+    Sort::Fn,
+];
+
+pub const UNUSED: Str = "unused capability parameter (R-UnusedCap)";
+
+impl Census {
+    // The first construct of the program's that no text is of, with its item.
+    pub fn lost(&self, ix: &Names) -> Option<String> with Alloc, Panic {
+        for c in &self.items, i in 0usize.. {
+            if !ix.is_user(i) { continue };
+            if let Some(o) = c.outside.iter().find(|o| o.at == 0) {
+                return Some(String::from_fmt(f"where {o.what} of `{heading(&ix.items[i]).2}` is"))
+            }
+        };
+        None
+    }
+
+    // Which items to write: all but those of std that no other reaches, which weir does not check.
+    pub fn wanted(&self, ix: &Names) -> Buf<Bool> with Alloc, Panic {
+        let from: Buf<usize> = Buf::new();
+        for i in 0..self.items.len() { if !ix.is_std(i) { from.push(i) } };
+        self.closure(ix, from, true)
+    }
+
+    // The items that `from` names, through others too, itself left out, in their order.
+    fn reach(&self, ix: &Names, from: usize) -> Buf<usize> with Alloc, Panic {
+        let met = self.closure(ix, Buf::from_slice(&[from]), false);
+        let out: Buf<usize> = Buf::new();
+        for sort in ORDER {
+            for &m in &met, i in 0usize.. {
+                if m && i != from && heading(&ix.items[i]).0 == sort { out.push(i) }
+            }
+        };
+        out
+    }
+
+    // Which items those of `todo` name, through others too, themselves among them; `told`: by what
+    // another item tells for them too.
+    fn closure(&self, ix: &Names, todo: Buf<usize>, told: Bool) -> Buf<Bool> with Alloc, Panic {
+        let met: Buf<Bool> = Buf::new();
+        met.resize(self.items.len(), false);
+        for &i in &todo { met[i] = true };
+        while let Some(i) = todo.pop() {
+            let by = self.tells[i];
+            if told && !met[by] {
+                met[by] = true;
+                todo.push(by)
+            };
+            for n in &self.items[i].names {
+                // The first of a name the model has.
+                let to = ix.declared(n).iter().find(|k| ix.is_kept(**k)) ?? continue;
+                if !met[*to] {
+                    met[*to] = true;
+                    todo.push(*to)
+                }
+            }
+        };
+        met
+    }
+
+    // For each function of the program's own files `inside`, or `outside` and a line for each construct
+    // that keeps it there: its own, one `via` an item it reaches, or one of no item. Then how many are
+    // inside.
+    pub fn report(&self, ix: &Names, of: &Placed) -> String with Alloc, Panic {
+        let out = String::new();
+        let (count, inside) = (0u32, 0u32);
+        for c in &self.items, i in 0usize.. {
+            let (sort, at, name) = heading(&ix.items[i]);
+            if sort != Sort::Fn || !ix.is_user(i) || ix.is_std(i) { continue };
+            count += 1;
+            let lines: Buf<String> = Buf::new();
+            for o in &c.outside { lines.push(String::from_fmt(f"{o.what} ({of.place(o.at)})")) };
+            for &k in &self.reach(ix, i) {
+                let (sort, at, name) = heading(&ix.items[k]);
+                for o in &self.items[k].outside {
+                    lines.push(
+                        String::from_fmt(
+                            f"via {sort.name()} `{name}` ({of.place(at)}): {o.what} ({of.place(o.at)})",
+                        ),
+                    )
+                }
+            };
+            for o in &self.program { lines.push(String::from_fmt(f"program: {o.what}")) };
+            if lines.is_empty() { inside += 1 };
+            let verdict = if lines.is_empty() { "inside" } else { "outside" };
+            out.push_fmt(f"fn {name} ({of.place(at)}): {verdict}\n");
+            for l in &lines { out.push_fmt(f"  {l}\n") }
+        };
+        out.push_fmt(f"inside: {inside} of {count} functions\n");
+        out
+    }
+}
+
+// Where the places of a program are.
+pub struct Placed {
+    pub at: Buf<Place>,
+    pub sources: Sources,
+}
+
+impl Placed {
+    // `file:line`, or `prelude` of what has no place.
+    pub fn place(&self, at: u32) -> String with Alloc, Panic {
+        if at == 0 { return String::from_str("prelude") };
+        let p = self.at[usize::from(at)];
+        String::from_fmt(f"{self.sources.at(p.file).name}:{self.sources.loc(p).line}")
+    }
+}

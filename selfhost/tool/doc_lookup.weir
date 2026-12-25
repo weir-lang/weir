@@ -1,0 +1,365 @@
+// `weir doc <name>`: one item of std, short enough to read whole. Std's modules are parsed and never
+// elaborated, so an entry shows its declaration and doc comment and no line of its `.iface`.
+use std::buf::{Buf};
+use std::string::{Display, Fmt, String, joined, put_utf8_lossy};
+use std::test::{assert_eq};
+use tool::doc_item::{EntryId, Kind, Module, module};
+use tool::doc_text::{cut_end, head, lowered, put_plain, sentence};
+use tool::files::{Entry, Failure, Files, join, read_text};
+
+// How many paths an ambiguous name prints.
+const LISTED: usize = 40;
+
+// An entry with a path of its own: an item, an op, a variant, a `pub` field or a method. A handler's
+// clauses are its effect's ops.
+pub struct Row {
+    pub path: Buf<u8>,
+    // Its module's place among those the rows are of.
+    pub module: usize,
+    pub entry: EntryId,
+    // Whether it is an item of its module, not a member of one.
+    item: Bool,
+}
+
+// The modules of the std in the directory `dir`, or the one named `only`, in the order of their
+// names.
+pub fn std_modules(dir: &[u8], only: Option<&[u8]>) -> Result<Buf<Module>, String> with
+    Files,
+    Alloc,
+    Panic,
+{
+    let files: Buf<Entry> = Buf::new();
+    if let Err(e) = list_dir(dir, &mut files) { return Err(missing(dir, Failure(e))) };
+    let out: Buf<Module> = Buf::new();
+    for f in &files {
+        let Some(name) = f.name.as_bytes().strip_suffix(b".weir") else { continue };
+        if only.map_or(false, |o| o != name) { continue };
+        let text = match read_text(&join(dir, &f.name)) {
+            Ok(t) => t,
+            Err(why) => return Err(missing(&join(dir, &f.name), why)),
+        };
+        let path: Buf<u8> = Buf::from_slice(b"std::");
+        path.extend_from_slice(name);
+        out.push(module(&path, text))
+    };
+    Ok(out)
+}
+
+fn missing<W: Display>(at: &[u8], why: W) -> String with Alloc {
+    String::from_fmt(f"{at}: {why}: set WEIR_ROOT to a tree that holds weir's own files")
+}
+
+// Every entry of `modules` with a path, in the order of the paths.
+pub fn rows(modules: &[Module]) -> Buf<Row> with Alloc, Panic {
+    let out: Buf<Row> = Buf::new();
+    for m in modules, i in 0.. {
+        for e in m.items() {
+            if m.kind(e) == Kind::Block {
+                methods(&mut out, m, i, e);
+                continue
+            };
+            for x in m.members(e) {
+                match m.kind(x) {
+                    Kind::Block => methods(&mut out, m, i, x),
+                    Kind::Clause => (),
+                    _ => out.push(Row {
+                        path: path(m, m.name(e), m.name(x)),
+                        module: i,
+                        entry: x,
+                        item: false,
+                    }),
+                }
+            };
+            out.push(Row { path: path(m, m.name(e), b""), module: i, entry: e, item: true })
+        }
+    };
+    out.sort_by(|a, b| a.path.as_bytes() < b.path.as_bytes());
+    out
+}
+
+fn methods(out: &mut Buf<Row>, m: &Module, i: usize, block: EntryId) with Alloc, Panic {
+    for x in m.members(block) {
+        out.push(Row { path: path(m, m.name(block), m.name(x)), module: i, entry: x, item: false })
+    }
+}
+
+fn path(m: &Module, item: &[u8], member: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = m.path.clone();
+    out.extend_from_str("::");
+    out.extend_from_slice(item);
+    if !member.is_empty() {
+        out.extend_from_str("::");
+        out.extend_from_slice(member)
+    };
+    out
+}
+
+// Whether `name` is `path` or its last segments.
+fn ends(path: &[u8], name: &[u8]) -> Bool {
+    match path.strip_suffix(name) {
+        Some(rest) => rest.is_empty() || rest.ends_with(b"::"),
+        None => false,
+    }
+}
+
+// Puts what `modules` have under `name`: the one module or entry it can mean, else a line for each.
+pub fn put_named(modules: &[Module], name: &[u8]) -> Result<Unit, String> with Fmt, Alloc, Panic {
+    if name == b"std" {
+        for m in modules { f"{m.path}  {short(sentence(&m.own_doc()))}\n".fmt() };
+        return Ok(())
+    };
+    if let Some(m) = modules.iter().find(|m| m.path.as_bytes() == name) {
+        put_module(m);
+        return Ok(())
+    };
+    let rows = rows(modules);
+    let found: Buf<usize> = Buf::new();
+    for r in &rows, i in 0.. { if r.path.as_bytes() == name { found.push(i) } };
+    if found.is_empty() { for r in &rows, i in 0.. { if ends(&r.path, name) { found.push(i) } } };
+    // A type's name is also some enum's variant (`String`): the item is what is asked for.
+    let also: Buf<usize> = Buf::new();
+    if found.iter().filter(|i| rows[**i].item).count() == 1 && 1 < found.len() {
+        for &i in &found { if !rows[i].item { also.push(i) } };
+        found.retain(|i| rows[*i].item)
+    };
+    match (&found[..], modules.iter().find(|m| ends(&m.path, name))) {
+        ([], Some(m)) => put_module(m),
+        ([], None) => return Err(unknown(&rows, modules, name)),
+        ([one], None) => {
+            put_entry(modules, &rows, &rows[*one]);
+            if !also.is_empty() {
+                let paths: Buf<Buf<u8>> = Buf::new();
+                for &i in &also { paths.push(rows[i].path.clone()) };
+                "\nAlso: ".fmt();
+                put_listed(&paths, ", ")
+            }
+        },
+        (_, m) => {
+            let lines: Buf<Buf<u8>> = Buf::new();
+            if let Some(m) = m { lines.push(text(f"{m.path}  (module)")) };
+            for &i in &found { lines.push(line(modules, &rows[i])) };
+            for &i in &also { lines.push(line(modules, &rows[i])) };
+            put_listed(&lines, "\n")
+        },
+    };
+    Ok(())
+}
+
+fn text<T: Display>(x: &T) -> Buf<u8> with Alloc {
+    Buf::from_slice(String::from_fmt(x).as_bytes())
+}
+
+// Puts `all` on a line, `sep` between each two, or as many as are listed and how many more there are.
+fn put_listed(all: &[Buf<u8>], sep: Str) with Fmt, Panic {
+    let shown = all.len().min(LISTED);
+    joined(&all[..shown], sep).fmt();
+    if shown < all.len() { f"{sep}… {all.len() - shown} more".fmt() };
+    "\n".fmt()
+}
+
+// An entry on one line: its path, and its signature where it has parameters.
+fn line(modules: &[Module], r: &Row) -> Buf<u8> with Alloc, Panic {
+    let m = &modules[r.module];
+    let kind = m.kind(r.entry);
+    if kind.is_callable() { return text(f"{r.path}  {signature(m, r.entry)}") };
+    text(f"{r.path}  ({kind.word()})")
+}
+
+// A declaration on one line, without its `pub`.
+fn signature(m: &Module, e: EntryId) -> Buf<u8> with Alloc, Panic {
+    let s = head(&m.decl(e));
+    let kept = s.as_bytes().strip_prefix(b"pub ") ?? s.as_bytes();
+    Buf::from_slice(kept.trim_end_with(|c| c == b',' || c == b';'))
+}
+
+// `s` cut to what a line of a list holds.
+pub fn short(s: Buf<u8>) -> Buf<u8> with Alloc {
+    let chars = 0usize;
+    for i in 0..s.len() {
+        // A byte that goes on with a character starts none.
+        if s[i] & 0xc0 == 0x80 { continue };
+        if chars == 110 {
+            s.truncate(i);
+            cut_end(&mut s);
+            s.extend_from_str("…");
+            return s
+        };
+        chars +%= 1
+    };
+    s
+}
+
+// Puts a module: its doc comment, then a line an item, one with parameters by its signature and a
+// type or an effect with the names of its methods or ops.
+fn put_module(m: &Module) with Fmt, Alloc, Panic {
+    f"{m.path}\n".fmt();
+    put_doc(&m.own_doc());
+    "\n".fmt();
+    let elsewhere: Buf<Buf<u8>> = Buf::new();
+    for e in m.items() {
+        let kind = m.kind(e);
+        if kind == Kind::Block {
+            for x in m.members(e) { elsewhere.push(Buf::from_slice(m.name(x))) };
+            continue
+        };
+        if kind.is_callable() {
+            f"- `{signature(m, e)}`: ".fmt()
+        } else {
+            f"- `{kind.word()} {m.name(e)}`: ".fmt()
+        };
+        put_utf8_lossy(&sentence(&m.doc(e)));
+        let own: Buf<Buf<u8>> = Buf::new();
+        for b in m.members(e) {
+            if m.kind(b) != Kind::Block { continue };
+            for x in m.members(b) { own.push(Buf::from_slice(m.name(x))) }
+        };
+        for x in m.members(e) { if m.kind(x) == Kind::Op { own.push(Buf::from_slice(m.name(x))) } };
+        if !own.is_empty() { f" Has {joined(&own, ", ")}.".fmt() };
+        "\n".fmt()
+    };
+    if !elsewhere.is_empty() { f"- methods and constants: {joined(&elsewhere, ", ")}\n".fmt() }
+}
+
+// Puts an entry: its path, declaration and doc comment, what documents its members, and for a type
+// each method's signature and each impl's header.
+fn put_entry(modules: &[Module], rows: &[Row], r: &Row) with Fmt, Alloc, Panic {
+    let (m, e) = (&modules[r.module], r.entry);
+    f"{r.path}\n\n```weir\n".fmt();
+    if let Some(b) = block(m, e) { f"{m.decl(b)}\n".fmt() };
+    f"{m.decl(e)}\n```\n".fmt();
+    if m.is_builtin(e) { "\nBuilt into the compiler.\n".fmt() };
+    put_doc(&m.doc(e));
+    let first = true;
+    for x in m.members(e) {
+        if m.kind(x) is Kind::Block | Kind::Clause { continue };
+        let doc = m.doc(x);
+        if doc.is_empty() { continue };
+        if first { "\n".fmt() };
+        first = false;
+        f"- `{m.name(x)}`: {sentence(&doc)}\n".fmt()
+    };
+    if !(m.kind(e) is Kind::Struct | Kind::Enum | Kind::Type) { return };
+    put_methods(modules, rows, r);
+    let first = true;
+    for x in m.members(e) {
+        if m.kind(x) != Kind::Block || m.members(x).next().is_some() { continue };
+        if first { "\nImplements:\n\n".fmt() };
+        first = false;
+        f"- `{m.decl(x)}`\n".fmt()
+    }
+}
+
+// The `impl` block a method or a constant stands in.
+fn block(m: &Module, e: EntryId) -> Option<EntryId> with Panic {
+    let up = m.at(e).up?;
+    if m.kind(up) == Kind::Block { Some(up) } else { None }
+}
+
+// Puts the constants and the methods of the type of `r`. A built-in type's stand in modules of their
+// own (`std::option` for `Option`); a module that declares a type of the name has that type's.
+fn put_methods(modules: &[Module], rows: &[Row], r: &Row) with Fmt, Alloc, Panic {
+    let name = modules[r.module].name(r.entry);
+    let own: Buf<usize> = Buf::new();
+    for x in rows, i in 0.. {
+        let m = &modules[x.module];
+        if block(m, x.entry).is_none() || m.owner(x.entry) != name { continue };
+        let declares = |m: &Module| m.items().any(
+            |e| m.kind(e) != Kind::Block && m.name(e) == name,
+        );
+        if x.module == r.module || !declares(m) { own.push(i) }
+    };
+    for (heading, constants) in [("Constants", true), ("Methods", false)] {
+        let first = true;
+        for &i in &own {
+            let (m, e) = (&modules[rows[i].module], rows[i].entry);
+            if (m.kind(e) == Kind::Const) != constants { continue };
+            if first { f"\n{heading}:\n\n".fmt() };
+            first = false;
+            f"- `{signature(m, e)}`\n".fmt()
+        }
+    }
+}
+
+// Puts `doc` after an empty line, its links as text and its code blocks as they are.
+fn put_doc(doc: &[u8]) with Fmt, Alloc, Panic {
+    if doc.is_empty() { return };
+    let out: Buf<u8> = Buf::with_capacity(doc.len());
+    for part in doc.split_str(b"```"), i in 0usize.. {
+        if i % 2 == 0 {
+            put_plain(&mut out, part)
+        } else {
+            out.extend_from_str("```");
+            out.extend_from_slice(part);
+            out.extend_from_str("```")
+        }
+    };
+    cut_end(&mut out);
+    f"\n{out}\n".fmt()
+}
+
+// Why `name` shows nothing: the names nearest to it, else the search.
+fn unknown(rows: &[Row], modules: &[Module], name: &[u8]) -> String with Alloc, Panic {
+    let segments = name.split_str(b"::").count();
+    let want = lowered(name);
+    let near: Buf<(usize, &[u8])> = Buf::new();
+    let consider = |path: &[u8]| {
+        let d = distance(&lowered(last(path, segments)), &want);
+        if d <= want.len() / 3 { near.push((d, path)) }
+    };
+    for r in rows { consider(&r.path) };
+    for m in modules { consider(&m.path) };
+    let nearest = near.iter().map(|n| n.0).min() ?? 0;
+    near.retain(|n| n.0 == nearest);
+    near.sort_by(|a, b| a.1 < b.1);
+    near.dedup_by(|a, b| a.1 == b.1);
+    if near.is_empty() {
+        let last = last(name, 1);
+        return String::from_fmt(
+            f"std has no `{name}`: `weir doc --search {last}` looks for what is about it",
+        )
+    };
+    let out = String::from_fmt(f"std has no `{name}`; the nearest: ");
+    for (_, path) in &near, i in 0.. {
+        if i == 5 { break };
+        if 0 < i { out.push_str(", ") };
+        out.push_fmt(f"`{*path}`")
+    };
+    out
+}
+
+// The last `n` segments of `path`.
+fn last(path: &[u8], n: usize) -> &[u8] with Panic {
+    let at = path.len();
+    for _ in 0..n { at = path[..at].rfind(b"::") ?? return path };
+    &path[at + 2..]
+}
+
+// The edits (a byte put in, taken out or changed) between `a` and `b`.
+fn distance(a: &[u8], b: &[u8]) -> usize with Alloc, Panic {
+    let row: Buf<usize> = (0..b.len() + 1).iter().collect();
+    for &x in a {
+        let diagonal = row[0];
+        row[0] += 1;
+        for &y in b, j in 0.. {
+            let least = diagonal + (if x == y { 0 } else { 1 });
+            diagonal = row[j + 1];
+            for near in [diagonal + 1, row[j] + 1] { if near < least { least = near } };
+            row[j + 1] = least
+        }
+    };
+    row[b.len()]
+}
+
+#[test]
+fn distances_are_the_fewest_edits() with Alloc, Panic {
+    assert_eq(distance(b"insert", b"insert"), 0);
+    assert_eq(distance(b"insert", b"insrt"), 1);
+    assert_eq(distance(b"kitten", b"sitting"), 3);
+    assert_eq(distance(b"", b"abc"), 3)
+}
+
+#[test]
+fn a_path_has_last_segments() with Alloc, Panic {
+    assert_eq(last(b"std::map::HashMap", 2), b"map::HashMap");
+    assert_eq(last(b"map", 1), b"map")
+}

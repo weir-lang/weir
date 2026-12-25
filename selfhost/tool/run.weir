@@ -1,0 +1,215 @@
+// `weir run` and `weir explore`: a program checked, then interpreted on one path or on them all.
+use std::buf::{Buf};
+use std::env::{var};
+use std::string::{String};
+use diag::{refuses};
+use tool::request::{ExploreOptions, RunOptions, Target, misuse};
+use tool::core::{judged, with_packages};
+use tool::exit::{Exit};
+use tool::files::{Failure, Files, is_dir};
+use tool::toolchain::{Cpu, Entered, Given, Interpreted, Loaded, Reads, Toolchain, lacks, read_program};
+use tool::toolchain::{tell, unaccepted};
+
+pub fn run(file: &Target, of: &RunOptions, args: &[Buf<u8>]) -> Exit with
+    Files,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String> migrates,
+{
+    let RunOptions { unchecked, coins, explain, trace, fuel, io_faults, weak, dirs } = of;
+    let entered = Entered {
+        entry: Buf::from_slice(b"main"),
+        fuel: *fuel,
+        coins: coins.clone(),
+        io_faults: *io_faults,
+        weak: *weak,
+        given: given(file, dirs, args),
+        compiled: if *unchecked { None } else { Some("weir build -O") },
+        explain: *explain,
+        trace: *trace,
+    };
+    let l = match read_program(file, Reads::Program) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if let Some(e) = refused(&mut l, file, *unchecked) { return e };
+    printed(interpret(&mut l, &entered))
+}
+
+fn printed(r: Interpreted) -> Exit with Stdout, Stderr, Free {
+    match r {
+        Interpreted::Ran { report, exit } => {
+            Stdout.write_bytes(&report);
+            exit
+        },
+        Interpreted::Outside(what) => {
+            lacks(&[what]);
+            Exit::Refused
+        },
+    }
+}
+
+// What the program of `file` is run with, by the directories `dirs` names and its arguments.
+pub fn given(file: &Target, dirs: &[Buf<u8>], args: &[Buf<u8>]) -> Given with
+    Files,
+    Env,
+    Alloc,
+    Throw<String> migrates,
+{
+    let g = Given {
+        cpu: cpu(),
+        program: file.path.clone(),
+        args: Buf::new(),
+        dirs: directories(dirs, args),
+        overlay: false,
+    };
+    for a in args { g.args.push(a.clone()) };
+    g
+}
+
+pub fn explore(file: &Target, of: &ExploreOptions, args: &[Buf<u8>]) -> Exit with
+    Files,
+    Toolchain,
+    Env,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+    Throw<String> migrates,
+{
+    // Each path starts from the host's files as they are, and none of them changes those.
+    let given = Given { overlay: true, ..given(file, &of.dirs, args) };
+    let l = match read_program(file, Reads::Program) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if let Some(e) = refused(&mut l, file, of.unchecked) { return e };
+    let followed = if of.conform { Some(Toolchain.follow(&mut l)) } else { None };
+    printed(Toolchain.explore(&mut l, of, &given, followed.as_ref()))
+}
+
+// Checks the program before it runs, unless `unchecked`, and prints what it finds: the status of one
+// that does not run.
+fn refused(l: &mut Loaded, file: &Target, unchecked: Bool) -> Option<Exit> with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    if unchecked {
+        with_packages(&mut *l);
+        unaccepted(&mut *l)
+    } else {
+        judged(&mut *l, false)
+    };
+    tell(&l.found, file.layout, &l.sources);
+    if refuses(&l.found) { return Some(Exit::Diagnostics) };
+    if l.outside.is_empty() { return None };
+    lacks(&l.outside);
+    Some(Exit::Refused)
+}
+
+const EVERY: Cpu = Cpu { sse42: true, avx2: true, bmi2: true, avx512: true };
+
+// The features `WEIR_CPU` leaves a program, all of them where it is unset.
+pub fn cpu() -> Cpu with Env, Alloc, Throw<String> migrates {
+    let names = var(b"WEIR_CPU") ?? return EVERY;
+    let none = Cpu { sse42: false, avx2: false, bmi2: false, avx512: false };
+    match names.as_bytes().trim() {
+        b"all" => return EVERY,
+        b"none" | b"" => return none,
+        _ => (),
+    };
+    let c = none;
+    for name in names.as_bytes().split(b',') {
+        match name.trim() {
+            b"sse42" => c.sse42 = true,
+            b"avx2" => {
+                c.avx2 = true;
+                c.sse42 = true
+            },
+            b"bmi2" => c.bmi2 = true,
+            b"avx512" => {
+                c.avx512 = true;
+                c.avx2 = true;
+                c.sse42 = true
+            },
+            n => misuse(
+                f"`WEIR_CPU` names `{n}`, which is no feature: `all`, `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas",
+            ),
+        }
+    };
+    c
+}
+
+// The directories a program is handed, by the names it opens them by: each `--dir`'s, and the
+// directory of each path an argument names, whole or after its first `=`.
+pub fn directories(specs: &[Buf<u8>], args: &[Buf<u8>]) -> Buf<(Buf<u8>, Buf<u8>)> with
+    Files,
+    Alloc,
+    Throw<String> migrates,
+{
+    let out: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+    for spec in specs {
+        let whole = spec.as_bytes();
+        let (path, name) = whole.rsplit_once(b':') ?? (whole, whole);
+        if path.is_empty() || name.is_empty() {
+            misuse(f"`--dir` takes <path>[:<name>], not `{spec}`")
+        };
+        let at = match real_path(path) {
+            Ok(p) => p,
+            Err(e) => misuse(f"`--dir {spec}`: {path}: {Failure(e)}"),
+        };
+        if !is_dir(&at) { misuse(f"`--dir {spec}`: {path} is not a directory") };
+        if named(&out, name) { misuse(f"`--dir` names `{name}` twice") };
+        out.push((Buf::from_slice(name), at))
+    };
+    for a in args {
+        let whole = a.as_bytes();
+        let (_, value) = whole.split_once(b'=') ?? (b"", b"");
+        for path in [whole, value] {
+            let dir = directory_part(path);
+            if dir.is_empty() || named(&out, dir) { continue };
+            if let Ok(at) = real_path(dir) {
+                if is_dir(&at) { out.push((Buf::from_slice(dir), at)) }
+            }
+        }
+    };
+    out
+}
+
+fn named(dirs: &[(Buf<u8>, Buf<u8>)], name: &[u8]) -> Bool {
+    dirs.iter().any(|d| d.0.as_bytes() == name)
+}
+
+// What of the path `p` names its directory, as `std::fs::named` parts it: empty for a bare name, and
+// all of a path that ends in `.` or `..`.
+fn directory_part(p: &[u8]) -> &[u8] {
+    let whole = without_slashes(p);
+    let (dir, last) = match whole.rsplit_once(b'/') {
+        Some((_, last)) => (whole.strip_suffix(last) ?? whole, last),
+        None => (b"", whole),
+    };
+    if last is b"" | b"." | b".." { whole } else { without_slashes(dir) }
+}
+
+// `p` without the slashes it ends in, a path of slashes alone being one.
+fn without_slashes(p: &[u8]) -> &[u8] {
+    let rest = p;
+    while let [_, .., b'/'] = rest { rest = rest.strip_suffix(b"/") ?? return rest };
+    rest
+}
+
+#[test]
+fn a_path_s_directory_is_what_precedes_its_last_name() with Alloc, Panic {
+    std::test::assert_eq(directory_part(b"/a/b//"), b"/a");
+    std::test::assert_eq(directory_part(b"/a"), b"/");
+    std::test::assert_eq(directory_part(b"a"), b"");
+    std::test::assert_eq(directory_part(b"../.."), b"../..");
+    std::test::assert_eq(directory_part(b"//"), b"/")
+}

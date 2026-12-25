@@ -1,0 +1,574 @@
+// `weir bind`: C's functions and integer constants as Core W's linked externs and `const`s, in types
+// the C ABI has (docs/research/ffi.md §4.4), or each linked extern of a program compared with the
+// headers by ABI class.
+use std::buf::{Buf};
+use std::env::{var_or};
+use std::json::{from_slice};
+use std::string::{Display, Fmt, String, eprintln, joined, print, println};
+use std::test::{assert_eq};
+use ast::{ExternDecl, Item, Ty};
+use fill::{fill_homes};
+use parse::{is_type_keyword};
+use print_ty::{In};
+use token::{IntTy};
+use tool::bind_c::{CType, Class, Header, NoMap, Signature, class_of_float, class_of_int, stripped};
+use tool::bind_c::{width};
+use tool::request::{BindMode, BindOptions, Target};
+use tool::exec::{Exec, Program, Ran, temp_path};
+use tool::exit::{Exit};
+use tool::files::{Failure, Files, join, remove_all};
+use tool::toolchain::{Loaded, Reads, Toolchain, lacks, read_program, tell, unaccepted};
+use diag::{refuses};
+
+pub fn bind(of: &BindOptions) -> Exit with
+    Files,
+    Exec,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    // The program is read first: one that is not needs no clang.
+    let given: Option<Loaded> = match &of.mode {
+        BindMode::Write { .. } => None,
+        BindMode::Check(path) => match read_program(
+            &Target { path: path.clone(), layout: of.layout },
+            Reads::Program,
+        ) {
+            Ok(l) => Some(l),
+            Err(_) => return Exit::Refused,
+        },
+    };
+    if let Some(l) = &mut given {
+        if refuses(&l.found) {
+            unaccepted(&mut *l);
+            tell(&l.found, of.layout, &l.sources);
+            return Exit::Refused
+        }
+    };
+    let none: Buf<Buf<u8>> = Buf::new();
+    let consts = if let BindMode::Write { consts, .. } = &of.mode { consts } else { &none };
+    let (header, refused) = match headers(of, consts) {
+        Ok(h) => h,
+        Err(why) => {
+            eprintln(f"weir: bind: {why}");
+            return Exit::Toolchain
+        },
+    };
+    let all = match (&of.mode, given) {
+        (BindMode::Write { .. }, _) => written(&header, of, &refused),
+        (_, Some(l)) => {
+            if !l.outside.is_empty() {
+                lacks(&l.outside);
+                return Exit::Refused
+            };
+            compared(&header, l) ?? return Exit::Refused
+        },
+        (_, None) => return Exit::Refused,
+    };
+    if all { Exit::Done } else { Exit::Diagnostics }
+}
+
+// Starts the name of the enumerator that asks for the value of each constant, its number after it.
+const PROBE: Str = "__weir_bind_const_";
+
+// What the headers declare, and for each of `consts` clang's message where it is no integer constant.
+// Clang runs once more without those refused, where every error is about one of them.
+fn headers(of: &BindOptions, consts: &[Buf<u8>]) -> Result<(
+    Header,
+    Buf<Option<Buf<u8>>>,
+), String> with Files, Exec, Env, Alloc {
+    let refused: Buf<Option<Buf<u8>>> = Buf::new();
+    refused.resize_with(consts.len(), || None);
+    let clang = var_or(b"WEIR_CLANG", b"clang");
+    let again = false;
+    loop {
+        // The text has clang's name for its standard input, which the messages show.
+        let src = String::from_str("#line 1 \"<stdin>\"\n");
+        for h in &of.headers { src.push_fmt(f"#include <{h}>\n") };
+        // An enumerator's initialiser is an integer constant expression, which C evaluates: its value
+        // and its type are in the AST. One a line, so that the line of an error names it.
+        for c in consts, i in 0usize.. {
+            if i < refused.len() && refused.get_ref(i).is_none() {
+                src.push_fmt(f"enum {{ {PROBE}{i} = ({c}) }};\n")
+            }
+        };
+        let ran = match ast_of(of, &clang, src.as_bytes()) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        if ran.end.ok() {
+            return match from_slice(&ran.out) {
+                Ok(root) => Ok((Header::of(&root, PROBE.as_bytes()), refused)),
+                Err(e) => Err(String::from_fmt(f"`{clang}`'s AST: {e}")),
+            }
+        };
+        if again || !blamed(&ran.err, of.headers.len(), &mut refused) {
+            let m = String::from_fmt(f"`{clang}` failed on the headers:\n");
+            for l in ran.err.as_bytes().lines(), i in 0usize.. {
+                if i == 5 { break };
+                if i != 0 { m.push('\n') };
+                m.push_utf8_lossy(l)
+            };
+            return Err(m)
+        };
+        again = true
+    }
+}
+
+// Runs clang over `src` for its AST.
+fn ast_of(of: &BindOptions, clang: &[u8], src: &[u8]) -> Result<Ran, String> with
+    Files,
+    Exec,
+    Env,
+    Alloc,
+{
+    let dir = match make_fresh_dir(&temp_path(b"weir-bind-")) {
+        Ok(d) => d,
+        Err(e) => return Err(String::from_fmt(f"cannot make a scratch directory: {Failure(e)}")),
+    };
+    let at = join(&dir, b"headers.c");
+    let p = Program::new(clang);
+    // Without a limit, or an error of a constant past it would not be told.
+    p.args(&["-x", "c", "-fsyntax-only", "-ferror-limit=0", "-Xclang", "-ast-dump=json"]);
+    for i in &of.includes {
+        p.args(&["-I"]);
+        p.arg(i)
+    };
+    for d in &of.defines {
+        p.args(&["-D"]);
+        p.arg(d)
+    };
+    p.arg(&at);
+    let r: Result<Ran, String> = match write_file(&at, src) {
+        Ok(_) => match execute(&p) {
+            Ok(r) => Ok(r),
+            Err(e) => Err(String::from_fmt(f"cannot run `{clang}`: {Failure(e)}")),
+        },
+        Err(e) => Err(String::from_fmt(f"cannot write {at}: {Failure(e)}")),
+    };
+    remove_all(&dir);
+    r
+}
+
+// Puts the first message of clang's about each constant in `refused`; `false` where there is none, or
+// an error is about something else: the constants follow the `headers` lines that include one.
+fn blamed(said: &[u8], headers: usize, refused: &mut Buf<Option<Buf<u8>>>) -> Bool with Alloc {
+    let some = false;
+    for l in said.lines() {
+        let Some((at, m)) = l.split_once_str(b": error: ").or(
+            l.split_once_str(b": fatal error: "),
+        ) else { continue };
+        let i = probe_at(at, headers) ?? return false;
+        if refused.len() <= i { return false };
+        if refused.get_ref(i).is_none() { refused[i] = Some(Buf::from_slice(m)) };
+        some = true
+    };
+    some
+}
+
+fn probe_at(at: &[u8], headers: usize) -> Option<usize> {
+    let rest = at.strip_prefix(b"<stdin>:")?;
+    let (line, _) = rest.split_once(b':') ?? (rest, b"");
+    line.parse_usize().ok()?.checked_sub(headers +| 1)
+}
+
+// Names a parameter or a `const` may not have.
+const WORDS: [Str; 51] = [
+    "as",
+    "break",
+    "const",
+    "cont",
+    "continue",
+    "destroy",
+    "drop",
+    "dyn",
+    "effect",
+    "else",
+    "ensures",
+    "enum",
+    "extern",
+    "false",
+    "fields",
+    "finally",
+    "fn",
+    "for",
+    "handler",
+    "held",
+    "if",
+    "in",
+    "keep",
+    "let",
+    "link",
+    "loop",
+    "match",
+    "mut",
+    "on_abort",
+    "op",
+    "par",
+    "portable",
+    "pub",
+    "region",
+    "requires",
+    "resume",
+    "return",
+    "row",
+    "self",
+    "struct",
+    "terminates",
+    "test",
+    "true",
+    "type",
+    "uninit",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+    "with",
+    "within",
+];
+
+fn is_word(n: &[u8]) -> Bool {
+    WORDS.iter().any(|w| w.as_bytes() == n) || is_type_keyword(n)
+}
+
+// A linked extern of `symbol`. Of no `row` it is pure and its model is the stub `loop {}`; of one, its
+// effect's `model` handler is its model (W-Link clause 2).
+struct Extern {
+    symbol: &[u8],
+    params: Buf<(String, CType)>,
+    ret: CType,
+    row: &[Buf<u8>],
+}
+
+impl Display for Extern {
+    fn fmt(&self) with Fmt {
+        f"extern \"C\" fn {self.symbol}(".fmt();
+        for p in &self.params, i in 0usize.. {
+            if i != 0 { ", ".fmt() };
+            f"{p.0}: {p.1}".fmt()
+        };
+        f") -> {self.ret} with ".fmt();
+        if self.row.is_empty() { return f"{{}} link \"{self.symbol}\" {{ loop {{}} }}".fmt() };
+        f"{{ {joined(self.row, ", ")} }} link \"{self.symbol}\";".fmt()
+    }
+}
+
+// Each parameter has the header's name without its leading `_`s, and `_`s after it until it is no word
+// and no other's.
+fn declared(symbol: &[u8], sig: &Signature, row: &[Buf<u8>]) -> Extern with Alloc {
+    let params: Buf<(String, CType)> = Buf::new();
+    for p in &sig.params, i in 0usize.. {
+        let name = String::from_utf8_lossy(bare_name(&p.0));
+        if name.is_empty() { name.push_fmt(f"a{i}") };
+        while is_word(name.as_bytes()) || params.iter().any(|q| q.0 == name) { name.push('_') };
+        params.push((name, p.1))
+    };
+    Extern { symbol, params, ret: sig.ret, row }
+}
+
+fn bare_name(n: &[u8]) -> &[u8] {
+    while let [b'_', rest @ ..] = n { n = rest };
+    n
+}
+
+// An integer: its sign and its magnitude.
+struct Number: forget copy {
+    negative: Bool,
+    by: u64,
+}
+
+// `const N: T = v;`, where Core W writes `-m` as `0 -% m`.
+struct Constant {
+    name: &[u8],
+    ty: IntTy,
+    value: Number,
+}
+
+impl Display for Constant {
+    fn fmt(&self) with Fmt {
+        let Number { negative, by } = self.value;
+        f"const {self.name}: {self.ty.name()} = ".fmt();
+        if !negative {
+            by.fmt()
+            // The magnitude of a type's least value is no value of it.
+        } else if by == least(self.ty) {
+            f"0 -% {by -% 1} -% 1".fmt()
+        } else {
+            f"0 -% {by}".fmt()
+        };
+        ";".fmt()
+    }
+}
+
+// The magnitude of the least value of `t`.
+fn least(t: IntTy) -> u64 {
+    match width(t) {
+        (false, _) => 0,
+        (true, 8) => 1 << 7,
+        (true, 16) => 1 << 15,
+        (true, 32) => 1 << 31,
+        (true, _) => 1 << 63,
+    }
+}
+
+// The number `v` writes, where it is a value of `t`.
+fn number(v: &[u8], t: IntTy) -> Option<Number> {
+    let (negative, digits) = match v.strip_prefix(b"-") {
+        Some(d) => (true, d),
+        None => (false, v),
+    };
+    let by = digits.parse_u64().ok()?;
+    let most = match width(t) {
+        (true, _) => least(t) -% 1,
+        (false, 8) => 0xFF,
+        (false, 16) => 0xFFFF,
+        (false, 32) => 0xFFFF_FFFF,
+        (false, _) => u64::MAX,
+    };
+    let fits = if negative { by <= least(t) } else { by <= most };
+    if fits { Some(Number { negative: negative && by != 0, by }) } else { None }
+}
+
+// The integer type and the value of the `i`th constant asked for; an `Err` says why it has none.
+fn constant(h: &Header, i: usize, refused: &Option<Buf<u8>>) -> Result<(IntTy, Number), String> with
+    Alloc,
+{
+    if let Some(m) = refused { return Err(String::from_fmt(f"is not an integer constant: {m}")) };
+    let key = String::from_fmt(f"{i}");
+    let Some(of) = h.value(key.as_bytes()) else {
+        return Err(String::from_str("is not an integer constant: clang printed no value"))
+    };
+    let (q, v) = (&of.0, &of.1);
+    let t = match h.ctype(q) {
+        Ok(CType::Int(t)) => t,
+        _ => return Err(String::from_fmt(f"is a `{stripped(q)}`, not an integer")),
+    };
+    match number(v, t) {
+        Some(n) => Ok((t, n)),
+        None => Err(String::from_fmt(f"has the value `{v}`, not a `{t.name()}`")),
+    }
+}
+
+// Prints the command and then each constant and each symbol it asks for; `false` where one has no
+// counterpart, which is told.
+fn written(h: &Header, of: &BindOptions, refused: &[Option<Buf<u8>>]) -> Bool with
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let BindMode::Write { syms, row, consts } = &of.mode else { return true };
+    let out = String::new();
+    let all = true;
+    let refuse = |name: &[u8], why: &String| {
+        eprintln(f"weir: bind: `{name}`: {why}");
+        all = false
+    };
+    for c in consts, r in refused, i in 0usize.. {
+        if is_word(c) {
+            refuse(c, &String::from_str("is a Core W word, which no `const` is named"));
+            continue
+        };
+        // A name asked for twice is the first's.
+        let first = consts.iter().position(|d| d.as_bytes() == c.as_bytes()) ?? i;
+        match constant(h, first, if first == i { r } else { &refused[first] }) {
+            Ok((ty, value)) => out.push_fmt(f"{Constant { name: c, ty, value }}\n"),
+            Err(why) => refuse(c, &why),
+        }
+    };
+    for s in syms {
+        match h.signature(s) {
+            Ok(sig) => out.push_fmt(f"{declared(s, &sig, row)}\n"),
+            Err(NoMap::Absent) => refuse(s, &String::from_str("is not declared by the headers")),
+            Err(NoMap::Why(why)) => refuse(s, &why),
+        }
+    };
+    if !out.is_empty() {
+        let (note, refs) = match (syms.is_empty(), row.is_empty()) {
+            (true, _) => ("", "research/ffi.md §4.4"),
+            (false, true) => ("; refine each type by its ABI class and replace the body `loop {}` with the model", "research/ffi.md §4.4"),
+            (false, false) => ("; refine each type by its ABI class; the effect's `model` handler is each extern's model", "research/ffi.md §4.4, research/foreign-effects.md"),
+        };
+        println(f"// {Asked(of)}: raw layer, ABI-plain types{note} ({refs})");
+        print(&out)
+    };
+    all
+}
+
+// The command that writes what `of` asks for.
+struct Asked(&BindOptions);
+
+impl Display for Asked {
+    fn fmt(&self) with Fmt {
+        "weir bind".fmt();
+        for i in &self.0.includes { f" -I {i}".fmt() };
+        for d in &self.0.defines { f" -D {d}".fmt() };
+        if let BindMode::Write { syms, row, consts } = &self.0.mode {
+            for (flag, names) in [("--row", row), ("--sym", syms), ("--const", consts)] {
+                if names.is_empty() { continue };
+                f" {flag} {joined(names, ",")}".fmt()
+            }
+        };
+        for h in &self.0.headers { f" {h}".fmt() }
+    }
+}
+
+// The classes of a signature: `(i32, ptr, u64) -> i64`.
+struct Classes {
+    params: Buf<Class>,
+    ret: Class,
+}
+
+impl Display for Classes {
+    fn fmt(&self) with Fmt {
+        f"({joined(&self.params, ", ")}) -> {self.ret}".fmt()
+    }
+}
+
+// Prints for each linked extern of the program whether its classes are the header's; `false` where one's
+// are not, and none where this toolchain does not say where it is.
+fn compared(h: &Header, l: Loaded) -> Option<Bool> with Alloc {alloc: tail}, Panic, Stdout, Stderr {
+    let Loaded { core, sources, .. } = l;
+    let core = core?;
+    fill_homes(&mut core);
+    let all = true;
+    for i in &core.items {
+        let Item::Extern(e) = i else { continue };
+        let symbol = e.symbol() ?? continue;
+        let Some(p) = core.places.get(e.line) else {
+            eprintln(
+                "weir: not in this toolchain yet: where the parts of an elaborated program are",
+            );
+            return None
+        };
+        let file = sources.at(p.file);
+        if file.library { continue };
+        let said = match verdict(h, e, symbol) {
+            Ok(m) => m,
+            Err(m) => {
+                all = false;
+                m
+            },
+        };
+        println(f"{file.name}:{sources.loc(p)}: `{e.name}` links `{symbol}`: {said}")
+    };
+    Some(all)
+}
+
+// The classes of `e` where they are those of `symbol` in the headers, or why they are not.
+fn verdict(h: &Header, e: &ExternDecl, symbol: &[u8]) -> Result<String, String> with Alloc {
+    let mine = Classes { params: Buf::new(), ret: Class::Void };
+    for p in &e.params {
+        if !passed(&p.ty, &mut mine.params) {
+            return Err(String::from_fmt(f"parameter `{p.name}`: `{In(&p.ty)}` has no C ABI class"))
+        }
+    };
+    let Some(ret) = returned(&e.ret) else {
+        return Err(String::from_fmt(f"the result `{In(&e.ret)}` has no C ABI class"))
+    };
+    mine.ret = ret;
+    let theirs = match h.signature(symbol) {
+        Ok(s) => {
+            let c = Classes { params: Buf::new(), ret: s.ret.class() };
+            for p in &s.params { c.params.push(p.1.class()) };
+            c
+        },
+        Err(NoMap::Absent) => {
+            return Err(String::from_fmt(f"the headers declare no `{symbol}`"))
+        },
+        Err(NoMap::Why(why)) => return Err(String::from_fmt(f"`{symbol}` {why}")),
+    };
+    if mine.params == theirs.params && mine.ret == theirs.ret {
+        Ok(String::from_fmt(f"{mine}: ok"))
+    } else {
+        Err(String::from_fmt(f"declared {mine}, the header {theirs}"))
+    }
+}
+
+// Adds the class of a parameter of type `t`, a view's being its pointer's and its length's (W-Link);
+// `false` where it has none.
+fn passed(t: &Ty, to: &mut Buf<Class>) -> Bool with Alloc {
+    if let Ty::Borrow(_, u, _) = t {
+        if **u is Ty::Slice(_) {
+            to.push(Class::Ptr);
+            to.push(class_of_int(U64));
+            return true
+        }
+    };
+    let pointer = t is Ty::Str | Ty::Borrow(_, _, _) | Ty::Ptr(_, _)
+        || if let Some(u) = optional(t) { u is Ty::Borrow(_, _, _) | Ty::Ptr(_, _) } else { false };
+    let c = if pointer { Some(Class::Ptr) } else { scalar(t) };
+    if let Some(c) = c { to.push(c) };
+    c.is_some()
+}
+
+// The class of a result of type `t`.
+fn returned(t: &Ty) -> Option<Class> {
+    if t is Ty::Unit { return Some(Class::Void) };
+    if let Ty::Ptr(r, _) = optional(t) ?? t { if r.eq_str("foreign") { return Some(Class::Ptr) } };
+    scalar(t)
+}
+
+// `T` of an `Option<T>`.
+fn optional(t: &Ty) -> Option<&Ty> {
+    let Ty::Named(n, _, us) = t else { return None };
+    let [u] = us.as_slice() else { return None };
+    if n.eq_str("Option") { Some(u) } else { None }
+}
+
+fn scalar(t: &Ty) -> Option<Class> {
+    match t {
+        Ty::Int => Some(class_of_int(I64)),
+        Ty::Fixed(t) => Some(class_of_int(*t)),
+        Ty::Bool => Some(Class::Int { signed: false, bits: 8 }),
+        Ty::Float(t) => Some(class_of_float(*t)),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_extern_names_its_parameters() with Alloc, Panic {
+    let params: Buf<(Buf<u8>, CType)> = Buf::new();
+    for (n, t) in [
+        ("__s", CType::Ptr("u8")),
+        ("", CType::Int(I32)),
+        ("loop", CType::Int(Usize)),
+        ("s", CType::Float(F64)),
+        ("_", CType::Bool),
+    ] { params.push((Buf::from_slice(n.as_bytes()), t)) };
+    let sig = Signature { params, ret: CType::Void };
+    let shown = String::from_fmt(&declared(b"f", &sig, &[]));
+    assert_eq(
+        shown.as_bytes(),
+        "extern \"C\" fn f(s: Ptr[foreign] u8, a1: i32, loop_: usize, s_: f64, a4: Bool) -> Unit with {} link \"f\" { loop {} }".as_bytes(),
+    )
+}
+
+#[test]
+fn a_least_value_takes_two_steps() with Alloc, Panic {
+    let shown = |ty: IntTy, v: &[u8]| {
+        let value = number(v, ty).expect("a value of the type");
+        String::from_fmt(&Constant { name: b"N", ty, value })
+    };
+    assert_eq(shown(I32, b"-5").as_bytes(), b"const N: i32 = 0 -% 5;");
+    assert_eq(
+        shown(I64, b"-9223372036854775808").as_bytes(),
+        b"const N: i64 = 0 -% 9223372036854775807 -% 1;",
+    );
+    assert_eq(number(b"256", U8).is_none(), true)
+}
+
+#[test]
+fn errors_are_told_from_the_constants() with Alloc, Panic {
+    let refused: Buf<Option<Buf<u8>>> = Buf::new();
+    refused.resize_with(3, || None);
+    let said = "<stdin>:3:18: error: not an integer\n    3 | enum\n<stdin>:4:9: error: unknown\n<stdin>:4:20: error: again\n";
+    assert_eq(blamed(said.as_bytes(), 2, &mut refused), true);
+    assert_eq(refused[1].is_some(), true);
+    assert_eq(refused[2].is_none(), true);
+    assert_eq(blamed(b"<stdin>:1:10: fatal error: 'x.h' file not found\n", 1, &mut refused), false);
+    assert_eq(blamed(b"/usr/include/a.h:9:1: error: x\n", 1, &mut refused), false)
+}

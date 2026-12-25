@@ -1,0 +1,143 @@
+// What a type names, as `weir kernel` asks to tell a program that is in Kernel W from one that is not.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{FnTy, RegionClass, Ty};
+
+// The types written directly inside `t`: its arguments, a function type's capabilities' first, then
+// a release list.
+pub fn inner(t: &Ty, f: fn(&Ty)) {
+    match t {
+        Ty::Boxed(_, u)
+        | Ty::RRef(_, u)
+        | Ty::Ptr(_, u)
+        | Ty::Slice(u)
+        | Ty::Array(_, u)
+        | Ty::Borrow(_, u, _)
+        | Ty::Rc(_, _, u)
+        | Ty::Gen(_, u)
+        | Ty::Atomic(u)
+        | Ty::Mutex(u)
+        | Ty::Cont(u, _)
+        | Ty::Queue(u, _)
+        | Ty::Slots(u, _) => f(u),
+        Ty::Named(_, _, us) | Ty::Owner(_, _, us) => for u in us { f(u) },
+        Ty::Fn(g) | Ty::Dyn(_, _, _, g) => {
+            for c in &g.caps { for u in &c.effect_args { f(u) } };
+            for u in &g.params { f(u) };
+            f(&g.ret)
+        },
+        _ => (),
+    }
+}
+
+// Whether `t` names the region `which`, or with none any region, at any depth. A function type's own
+// binders are none, nor is the `home` of what a release list holds.
+pub fn names_region(t: &Ty, which: Option<Str>) -> Bool with Alloc {
+    let a = Asked { which, bound: Buf::new() };
+    a.ty(t)
+}
+
+struct Asked {
+    which: Option<Str>,
+    bound: Buf<String>,
+}
+
+impl Asked {
+    fn is(&self, r: &String) -> Bool {
+        if let Some(w) = self.which { if !r.eq_str(w) { return false } };
+        !self.bound.contains(r)
+    }
+
+    fn any(&mut self, ts: &Buf<Ty>) -> Bool with Alloc {
+        for t in ts { if self.ty(t) { return true } };
+        false
+    }
+
+    fn ty(&mut self, t: &Ty) -> Bool with Alloc {
+        match t {
+            Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                self.is(r) || self.ty(u)
+            },
+            Ty::Named(_, home, us) => {
+                if let Some(r) = home { if self.is(r) { return true } };
+                self.any(us)
+            },
+            Ty::Borrow(_, u, _)
+            | Ty::Atomic(u)
+            | Ty::Mutex(u)
+            | Ty::Cont(u, _)
+            | Ty::Queue(u, _)
+            | Ty::Slots(u, _)
+            | Ty::Slice(u)
+            | Ty::Array(_, u) => self.ty(u),
+            Ty::Mem(r) => self.is(r),
+            Ty::Fn(f) => self.function(f),
+            Ty::Dyn(r, _, _, f) => self.is(r) || self.function(f),
+            Ty::Owner(_, brand, us) => {
+                if let Some(r) = brand { if self.is(r) { return true } };
+                let outer = self.bound.len();
+                self.bound.push(String::from_str("home"));
+                let found = self.any(us);
+                self.bound.truncate(outer);
+                found
+            },
+            _ => false,
+        }
+    }
+
+    fn function(&mut self, f: &FnTy) -> Bool with Alloc {
+        let outer = self.bound.len();
+        for r in &f.rparams { self.bound.push(r.clone()) };
+        let found = false;
+        for c in &f.caps {
+            if let Some(r) = &c.region { found |= self.is(r) };
+            found |= self.any(&c.effect_args)
+        };
+        let found = found || self.any(&f.params) || self.ty(&f.ret);
+        self.bound.truncate(outer);
+        found
+    }
+}
+
+// Whether `t` names a storage block or the prelude's `Layout`, which the fragment keeps to
+// parameters, results and locals.
+pub fn names_storage(t: &Ty) -> Bool {
+    match t {
+        Ty::Mem(_) => true,
+        Ty::Named(n, None, us) => n.eq_str("Layout") && us.is_empty(),
+        Ty::Borrow(_, u, _) | Ty::Cont(u, _) | Ty::Queue(u, _) => names_storage(u),
+        _ => false,
+    }
+}
+
+// Whether `t` names a slice, which the model has none of.
+pub fn names_slice(t: &Ty) -> Bool {
+    match t {
+        Ty::Slice(_) => true,
+        Ty::Borrow(_, u, _) => names_slice(u),
+        _ => false,
+    }
+}
+
+// Whether `t` borrows a tracked or pool owner without a brand. Where a parameter or a type argument
+// does, weir fills the brand in (R-Home, W-Type clause 17) and the model does not.
+pub fn lends_unbranded(t: &Ty) -> Bool {
+    if let Ty::Borrow(_, u, _) = t {
+        **u is Ty::Owner(RegionClass::Tracked | RegionClass::Pool, None, _)
+    } else {
+        false
+    }
+}
+
+// Whether a home is written in `t`, one of `at` where that is given. A release list has none of its
+// own.
+pub fn writes_home(t: &Ty, at: Option<&Buf<String>>) -> Bool {
+    let found = false;
+    match t {
+        Ty::Owner(_, _, _) => return false,
+        Ty::Named(_, Some(r), _) => found = if let Some(rs) = at { rs.contains(r) } else { true },
+        _ => (),
+    };
+    inner(t, |u| { found = found || writes_home(u, at) });
+    found
+}

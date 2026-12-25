@@ -1,0 +1,601 @@
+// `weir build --cost-report`: what each function of the program costs, from what its build knows
+// (native/cost.weir), by the names and lines its author wrote. The text is a fact a line, each after its
+// function's name; the JSON has the same facts.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{Display, Fmt, String};
+use ast;
+use ast::{Item};
+use native::cost::{Allocates, COPIES, Cost, Made};
+use native::facts::{Facts};
+use place::{Place};
+use print_ty::{kind_name};
+use tool::kernel_json::{Json};
+use tool::request::{CostFormat};
+use tool::toolchain::{Loaded};
+
+// A line of a file.
+struct Line {
+    file: String,
+    line: u32,
+}
+
+impl Display for Line {
+    fn fmt(&self) with Fmt {
+        f"{self.file}:{self.line}".fmt()
+    }
+}
+
+// Whether `a` is told before `b`, no line first; `None` where they are the same.
+fn order(a: &Option<Line>, b: &Option<Line>) -> Option<Bool> {
+    match (a, b) {
+        (Some(a), Some(b)) => if a.file.as_bytes() != b.file.as_bytes() {
+            Some(a.file.as_bytes() < b.file.as_bytes())
+        } else if a.line != b.line {
+            Some(a.line < b.line)
+        } else {
+            None
+        },
+        (None, None) => None,
+        (None, Some(_)) => Some(true),
+        (Some(_), None) => Some(false),
+    }
+}
+
+// The storage a function asks for at one line.
+struct Site {
+    at: Option<Line>,
+    what: String,
+    by: String,
+    count: u32,
+}
+
+// A function as the report names it.
+struct Named {
+    // Its row in `Facts::costs`.
+    row: usize,
+    item: String,
+    unit: String,
+    spec: String,
+    at: Option<Line>,
+    // `item`, or for what is no item's what it is and where; then with its number among those so named.
+    base: String,
+    name: String,
+}
+
+// The report of `l`'s program, whose Core W is `core`.
+pub fn report(l: &Loaded, core: &ast::Program, facts: &Facts, how: CostFormat) -> Buf<u8> with
+    Alloc,
+    Panic,
+{
+    let (names, by_row) = named(l, core, facts);
+    let r = Report { l, core, facts, names: &names, by_row: &by_row };
+    match how {
+        Text => {
+            let out = String::new();
+            r.text(&mut out);
+            Buf::from_slice(out.as_bytes())
+        },
+        Json => {
+            let j = Json::new();
+            r.json(&mut j);
+            let Json { text } = j;
+            text.push(b'\n');
+            text
+        },
+    }
+}
+
+struct Report: copy {
+    l: &Loaded,
+    core: &ast::Program,
+    facts: &Facts,
+    // In the order they are told.
+    names: &[Named],
+    by_row: &[usize],
+}
+
+// Where the item `core` names is declared.
+fn declared(core: &ast::Program) -> HashMap<Buf<u8>, u32> with Alloc, Panic {
+    let out: HashMap<Buf<u8>, u32> = HashMap::new();
+    for i in &core.items {
+        match i {
+            Item::Fn(d) => {
+                out.insert(Buf::from_slice(d.name.as_bytes()), d.line);
+            },
+            Item::Extern(d) => {
+                out.insert(Buf::from_slice(d.name.as_bytes()), d.line);
+            },
+            Item::Handler(d) => {
+                for c in &d.clauses {
+                    let key = String::from_fmt(f"{d.name}.{c.op}");
+                    out.insert(Buf::from_slice(key.as_bytes()), c.line);
+                };
+            },
+            _ => (),
+        }
+    };
+    out
+}
+
+fn line(l: &Loaded, core: &ast::Program, at: u32) -> Option<Line> with Alloc, Panic {
+    let p: Place = core.places.get(at)?;
+    Some(Line { file: l.sources.at(p.file).name.clone(), line: l.sources.loc(p).line })
+}
+
+// The program's own files, then std's, then what has no line.
+fn rank(at: &Option<Line>) -> u32 {
+    match at {
+        Some(a) => if a.file.as_bytes().starts_with(b"<") { 1 } else { 0 },
+        None => 2,
+    }
+}
+
+fn before(a: &Named, b: &Named) -> Bool {
+    let (x, y) = (rank(&a.at), rank(&b.at));
+    if x != y { return x < y };
+    if let (Some(p), Some(q)) = (&a.at, &b.at) {
+        if p.file.as_bytes() != q.file.as_bytes() { return p.file.as_bytes() < q.file.as_bytes() };
+        if p.line != q.line { return p.line < q.line }
+    };
+    if a.base.as_bytes() != b.base.as_bytes() { return a.base.as_bytes() < b.base.as_bytes() };
+    if a.spec.as_bytes() != b.spec.as_bytes() { return a.spec.as_bytes() < b.spec.as_bytes() };
+    a.row < b.row
+}
+
+// Each function's names, in the order they are told, and by its row in `Facts::costs` its place there.
+fn named(l: &Loaded, core: &ast::Program, facts: &Facts) -> (Buf<Named>, Buf<usize>) with
+    Alloc,
+    Panic,
+{
+    let lines = declared(core);
+    let out: Buf<Named> = Buf::new();
+    for c in &facts.costs, row in 0.. {
+        // A `finally` is where its code is.
+        let own = match c.made {
+            Made::Finally => c.at,
+            _ => lines.get_view(&c.item[..]).copied().filter(|&at| at != 0) ?? c.at,
+        };
+        let at = line(l, core, own);
+        let unit = unit(c.made);
+        let item = item_name(l, &c.item);
+        let base = if !item.is_empty() {
+            item.clone()
+        } else {
+            let kind = String::new();
+            for part in unit.as_bytes().split(b' '), k in 0.. {
+                if k != 0 { kind.push_str("-") };
+                kind.push_utf8_lossy(part)
+            };
+            match &at {
+                Some(a) => String::from_fmt(f"{kind}@{a}"),
+                None => kind,
+            }
+        };
+        out.push(Named {
+            row,
+            item,
+            unit,
+            spec: l.names.shown(u32::MAX, c.spec.as_bytes()),
+            at,
+            base,
+            name: String::new(),
+        })
+    };
+    out.sort_by(|a, b| before(a, b));
+    let of_base: HashMap<String, (u32, u32)> = HashMap::new();
+    for n in &out { of_base.get_or_insert(n.base.clone(), (0, 0)).0 += 1 };
+    let by_row: Buf<usize> = Buf::new();
+    by_row.resize(out.len(), 0);
+    for n in &mut out, k in 0.. {
+        by_row[n.row] = k;
+        let c = of_base.get_or_insert(n.base.clone(), (0, 0));
+        c.1 += 1;
+        n.name = if c.0 == 1 { n.base.clone() } else { String::from_fmt(f"{n.base}#{c.1}") }
+    };
+    (out, by_row)
+}
+
+// An item's Core W name as its author reads it: `std::buf::Buf::push`, `Quota.alloc`, `drop Tx`.
+fn item_name(l: &Loaded, item: &[u8]) -> String with Alloc {
+    let (what, rest) = match item.strip_prefix(b"drop ") {
+        Some(rest) => ("drop ", rest),
+        None => ("", item),
+    };
+    let end = rest.find_any(b". ") ?? rest.len();
+    let (name, part) = (&rest[..end.min(rest.len())], rest.strip_prefix(
+        &rest[..end.min(rest.len())],
+    ) ?? b"");
+    let out = String::from_str(what);
+    match l.names.within(name) {
+        Some(p) => out.push_utf8_lossy(&p),
+        None => out.push_utf8_lossy(name),
+    };
+    out.push_utf8_lossy(part);
+    out
+}
+
+fn unit(m: Made) -> String with Alloc {
+    String::from_str(match m {
+        Made::Fn => "fn",
+        Made::Clause { kind, driven } => {
+            let how = if driven { "run by its drive" } else { "run in place" };
+            return String::from_fmt(f"clause `{kind_name(kind)}`, {how}")
+        },
+        Made::Finally => "finally",
+        Made::Glue => "glue",
+        Made::Closure => "closure",
+        Made::Body => "with body",
+        Made::Task => "task",
+        Made::Branch => "par branch",
+        Made::Helper(what) => what,
+    })
+}
+
+fn kind(c: &Cost) -> Str {
+    match c.made {
+        _ if c.frame.is_some() || c.made is Made::Body => "suspending",
+        Made::Clause { driven: true, .. } => "drive clause",
+        Made::Clause { .. } => "in-place clause",
+        _ => "plain",
+    }
+}
+
+// A number of things.
+struct Many(u32, Str): copy;
+
+impl Display for Many {
+    fn fmt(&self) with Fmt {
+        f"{self.0} {self.1}{if self.0 == 1 { "" } else { "s" }}".fmt()
+    }
+}
+
+impl Report {
+    fn at(self, at: u32) -> Option<Line> with Alloc, Panic {
+        line(self.l, self.core, at)
+    }
+
+    fn placed(self, at: u32) -> String with Alloc, Panic {
+        match self.at(at) {
+            Some(a) => String::from_fmt(&a),
+            None => String::from_str("an unknown line"),
+        }
+    }
+
+    // The name of the function that is row `row`.
+    fn name(self, row: u32) -> &String with Panic {
+        &self.names[self.by_row[usize::from(row)]].name
+    }
+
+    // How many functions the item of `c` became, and under one choice of its type arguments.
+    fn instances(self, c: &Cost) -> Option<(u32, u32)> {
+        if c.item.is_empty() { return None };
+        let n = self.facts.counts.iter().find(|n| n.item.as_bytes() == c.item.as_bytes())?;
+        Some((n.total, n.most))
+    }
+
+    fn why(self, what: &String, row: u32) -> String with Alloc, Panic {
+        String::from_fmt(f"{what} in `{self.names[self.by_row[usize::from(row)]].base}`")
+    }
+
+    // The words of `text`, which names handlers as Core W does.
+    fn shown(self, text: &String) -> String with Alloc {
+        self.l.names.shown(u32::MAX, text.as_bytes())
+    }
+
+    fn text(self, out: &mut String) with Alloc, Panic {
+        out.push_fmt(
+            f"cost report: {self.l.sources.at(0).name}, block moves over {COPIES} bytes\n",
+        );
+        for n in self.names { self.told(n, &mut *out) };
+        let t = self.totals();
+        out.push_fmt(
+            f"totals: {Many(t.instances, "instance")}, {t.suspending} suspending, {Many(t.sites, "allocation site")}, {t.tested} retained bounds checks, {t.proved} proved, {Many(t.copies, "block move")}\n",
+        )
+    }
+
+    fn told(self, n: &Named, out: &mut String) with Alloc, Panic {
+        let c = &self.facts.costs[n.row];
+        let name = &n.name;
+        out.push_fmt(f"{name}: {n.unit}");
+        if let Some(at) = &n.at { out.push_fmt(f" at {at}") };
+        if !n.spec.is_empty() { out.push_fmt(f", {n.spec}") };
+        out.push_fmt(f"\n{name} kind: {kind(c)}\n{name} allocates: ");
+        match &c.allocates {
+            No => out.push_str("no\n"),
+            Yes => out.push_str("yes\n"),
+            Unknown(what, row) => out.push_fmt(f"unknown ({self.why(what, *row)})\n"),
+        };
+        if let Some(s) = &c.suspends {
+            out.push_fmt(f"{name} suspends: {s.what}");
+            if let Some(at) = self.at(s.at) { out.push_fmt(f" at {at}") };
+            for &v in &s.via, k in 0.. {
+                out.push_fmt(f"{if k == 0 { ", via " } else { ", " }}`{self.name(v)}`")
+            };
+            out.push_str("\n")
+        };
+        if let Some(f) = &c.frame {
+            out.push_fmt(f"{name} frame: {f.bytes} bytes, align {f.align}\n");
+            for s in &f.starts {
+                out.push_fmt(f"{name} frame-start: by `{self.name(s.by)}` at {self.placed(s.at)}");
+                if s.count != 1 { out.push_fmt(f" ({s.count} starts)") };
+                out.push_fmt(f": {self.shown(&s.backing)}\n")
+            }
+        };
+        let sites = self.sites_of(c);
+        out.push_fmt(f"{name} allocs: {sites.len()}\n");
+        for s in &sites {
+            out.push_fmt(f"{name} alloc: {s.what} at ");
+            match &s.at {
+                Some(at) => out.push_fmt(at),
+                None => out.push_str("an unknown line"),
+            };
+            out.push_fmt(f" by {s.by}");
+            if s.count != 1 { out.push_fmt(f" ({s.count} times)") };
+            out.push_str("\n")
+        };
+        out.push_fmt(f"{name} allocs-reached: {Many(c.sites, "site")}");
+        if c.sites != 0 { out.push_fmt(f" in {Many(c.through, "instance")}") };
+        out.push_fmt(f"\n{name} bounds: {c.checks.len()} retained, {c.proved} proved\n");
+        for (at, sites) in &self.lines_of(&c.checks) {
+            let sites = Many(*sites, "site");
+            match at {
+                Some(at) => out.push_fmt(f"{name} bounds-check: {at} ({sites})\n"),
+                None => out.push_fmt(f"{name} bounds-check: an unknown line ({sites})\n"),
+            }
+        };
+        out.push_fmt(f"{name} copies: {c.copies.len()}\n");
+        for m in &c.copies {
+            out.push_fmt(f"{name} copy: {m.how} at {self.placed(m.at)}, ");
+            match m.bytes {
+                Some(b) => out.push_fmt(f"{b} bytes\n"),
+                None => out.push_str("a run-time length\n"),
+            }
+        };
+        if let Some((total, most)) = self.instances(c) {
+            if 1 < total {
+                out.push_fmt(
+                    f"{name} instances: {total} of `{n.item}`, at most {most} under one choice of type arguments\n",
+                )
+            }
+        }
+    }
+
+    // The allocation sites of `c`, those of one line, allocator and op as one, by their lines.
+    fn sites_of(self, c: &Cost) -> Buf<Site> with Alloc, Panic {
+        let out: Buf<Site> = Buf::new();
+        for a in &c.allocs {
+            let s = Site {
+                at: self.at(a.at),
+                what: a.what.clone(),
+                by: self.shown(&a.by),
+                count: a.count,
+            };
+            let same = out.iter().position(|o| {
+                order(&o.at, &s.at) is None
+                    && o.what.as_bytes() == s.what.as_bytes()
+                    && o.by.as_bytes() == s.by.as_bytes()
+            });
+            match same {
+                Some(k) => out[k].count += s.count,
+                None => out.push(s),
+            }
+        };
+        out.sort_by(
+            |a, b| match order(&a.at, &b.at) {
+                Some(before) => before,
+                None => a.what.as_bytes() < b.what.as_bytes()
+                    || a.what.as_bytes() == b.what.as_bytes() && a.by.as_bytes() < b.by.as_bytes(),
+            },
+        );
+        out
+    }
+
+    // The lines of the places `of`, each with how many of them it has.
+    fn lines_of(self, of: &[u32]) -> Buf<(Option<Line>, u32)> with Alloc, Panic {
+        let out: Buf<(Option<Line>, u32)> = Buf::new();
+        for &at in of {
+            let at = self.at(at);
+            let same = out.iter().position(|(o, _)| order(o, &at) is None);
+            match same {
+                Some(k) => out[k].1 += 1,
+                None => out.push((at, 1)),
+            }
+        };
+        out.sort_by(|a, b| order(&a.0, &b.0) ?? false);
+        out
+    }
+
+    fn totals(self) -> Totals {
+        let t = Totals { instances: 0, suspending: 0, sites: 0, tested: 0, proved: 0, copies: 0 };
+        for c in &self.facts.costs {
+            t.instances +%= 1;
+            if c.frame.is_some() { t.suspending +%= 1 };
+            t.sites +%= c.allocs.len().wrap::<u32>();
+            t.tested +%= c.checks.len().wrap::<u32>();
+            t.proved +%= c.proved;
+            t.copies +%= c.copies.len().wrap::<u32>()
+        };
+        t
+    }
+
+    fn json(self, j: &mut Json) with Alloc, Panic {
+        j.open(b'{');
+        j.field("file", &self.l.sources.at(0).name);
+        j.key("copy_threshold");
+        j.uint(COPIES);
+        j.key("functions");
+        j.open(b'[');
+        for n in self.names { self.function(n, &mut *j) };
+        j.close(b']');
+        let t = self.totals();
+        j.key("totals");
+        j.open(b'{');
+        for (k, n) in [
+            ("instances", t.instances),
+            ("suspending", t.suspending),
+            ("alloc_sites", t.sites),
+            ("retained_checks", t.tested),
+            ("proved_checks", t.proved),
+            ("copies", t.copies),
+        ] {
+            j.key(k);
+            j.line(n)
+        };
+        j.close(b'}');
+        j.close(b'}')
+    }
+
+    fn put_at(self, j: &mut Json, at: &Option<Line>) with Alloc {
+        j.key("at");
+        match at {
+            Some(a) => {
+                j.open(b'{');
+                j.field("file", &a.file);
+                j.key("line");
+                j.line(a.line);
+                j.close(b'}')
+            },
+            None => j.null(),
+        }
+    }
+
+    fn function(self, n: &Named, j: &mut Json) with Alloc, Panic {
+        let c = &self.facts.costs[n.row];
+        j.open(b'{');
+        j.field("name", &n.name);
+        j.key("symbol");
+        j.str(&c.label);
+        j.field("item", &n.item);
+        j.field("unit", &n.unit);
+        j.field("spec", &n.spec);
+        self.put_at(&mut *j, &n.at);
+        j.key("instances");
+        match self.instances(c) {
+            Some((total, most)) => {
+                j.open(b'{');
+                j.key("total");
+                j.line(total);
+                j.key("per_type_arguments");
+                j.line(most);
+                j.close(b'}')
+            },
+            None => j.null(),
+        };
+        j.key("allocates");
+        j.open(b'{');
+        j.key("verdict");
+        j.word(match &c.allocates {
+            No => "no",
+            Yes => "yes",
+            Unknown(_, _) => "unknown",
+        });
+        j.key("why");
+        match &c.allocates {
+            Unknown(what, row) => j.str(self.why(what, *row).as_bytes()),
+            _ => j.null(),
+        };
+        j.close(b'}');
+        j.key("allocs_reached");
+        j.open(b'{');
+        j.key("sites");
+        j.line(c.sites);
+        j.key("instances");
+        j.line(c.through);
+        j.close(b'}');
+        j.key("kind");
+        j.word(kind(c));
+        j.key("suspends");
+        match &c.suspends {
+            Some(s) => {
+                j.open(b'{');
+                j.field("what", &s.what);
+                self.put_at(&mut *j, &self.at(s.at));
+                j.key("via");
+                j.open(b'[');
+                for &v in &s.via { j.str(self.name(v).as_bytes()) };
+                j.close(b']');
+                j.close(b'}')
+            },
+            None => j.null(),
+        };
+        j.key("frame");
+        match &c.frame {
+            Some(f) => {
+                j.open(b'{');
+                j.key("bytes");
+                j.uint(f.bytes);
+                j.key("align");
+                j.uint(f.align);
+                j.key("starts");
+                j.open(b'[');
+                for s in &f.starts {
+                    j.open(b'{');
+                    j.field("by", self.name(s.by));
+                    self.put_at(&mut *j, &self.at(s.at));
+                    j.field("backing", &self.shown(&s.backing));
+                    j.key("per_call");
+                    j.bool(s.per_call);
+                    j.key("count");
+                    j.line(s.count);
+                    j.close(b'}')
+                };
+                j.close(b']');
+                j.close(b'}')
+            },
+            None => j.null(),
+        };
+        j.key("allocs");
+        j.open(b'[');
+        for s in &self.sites_of(c) {
+            j.open(b'{');
+            j.field("op", &s.what);
+            self.put_at(&mut *j, &s.at);
+            j.field("by", &s.by);
+            j.key("count");
+            j.line(s.count);
+            j.close(b'}')
+        };
+        j.close(b']');
+        j.key("bounds");
+        j.open(b'{');
+        j.key("retained");
+        j.open(b'[');
+        for (at, sites) in &self.lines_of(&c.checks) {
+            j.open(b'{');
+            self.put_at(&mut *j, at);
+            j.key("sites");
+            j.line(*sites);
+            j.close(b'}')
+        };
+        j.close(b']');
+        j.key("proved");
+        j.line(c.proved);
+        j.close(b'}');
+        j.key("copies");
+        j.open(b'[');
+        for m in &c.copies {
+            j.open(b'{');
+            j.key("how");
+            j.word(m.how);
+            self.put_at(&mut *j, &self.at(m.at));
+            j.key("bytes");
+            match m.bytes {
+                Some(b) => j.uint(b),
+                None => j.null(),
+            };
+            j.close(b'}')
+        };
+        j.close(b']');
+        j.close(b'}')
+    }
+}
+
+struct Totals: forget copy {
+    instances: u32,
+    suspending: u32,
+    sites: u32,
+    tested: u32,
+    proved: u32,
+    copies: u32,
+}

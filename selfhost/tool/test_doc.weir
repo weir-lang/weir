@@ -1,0 +1,196 @@
+// Doc tests (docs/surface.md §15): each fenced block of a doc comment whose info string is `weir`, or
+// empty, is a whole program, nothing added to it. The `//> ` lines that close one are what `weir run`
+// prints for it saved as `main.weir`. tool/test_judge.weir runs them.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use tool::doc_comment::{DocLine, documented};
+use tool::doc_text::{fence_closes, fence_open};
+
+pub enum Mode {
+    // It checks and runs.
+    Run,
+    // It checks.
+    NoRun,
+    // It is refused, by exactly these rules.
+    Refused(Buf<Buf<u8>>),
+    // The block is none of these, for this reason.
+    Invalid(String),
+}
+
+pub struct DocTest {
+    // The path of the member it documents.
+    pub item: Buf<u8>,
+    // Its fence's line.
+    pub line: u32,
+    pub mode: Mode,
+    // The block's lines.
+    pub program: Buf<u8>,
+    // The same at the lines and the columns they have in the file, so that every position in it is
+    // the file's.
+    pub placed: Buf<u8>,
+}
+
+// The doc tests of the surface file `text`, whose module is `module`, in its order. `is_rule` tells
+// whether a rule has a name.
+pub fn doc_tests(text: &[u8], module: &[u8], is_rule: fn(&[u8]) -> Bool) -> Buf<DocTest> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<DocTest> = Buf::new();
+    if text.find(b"```") is None { return out };
+    for m in &documented(text, module) {
+        let i = 0usize;
+        while i < m.lines.len() {
+            let open = m.lines[i];
+            i += 1;
+            let (ticks, info) = fence_open(of(text, open)) ?? continue;
+            let first = i;
+            let closed = false;
+            while i < m.lines.len() && !closed {
+                closed = fence_closes(of(text, m.lines[i]), ticks);
+                i += 1
+            };
+            let mode = mode_of(info, is_rule) ?? continue;
+            if !closed { mode = Mode::Invalid(String::from_str("the block has no closing fence")) };
+            let body = &m.lines[first..if closed { i - 1 } else { i }];
+            let line = of(text, open);
+            let indent = line.len() - line.trim_start().len();
+            let (program, placed) = written(text, body, indent);
+            out.push(DocTest { item: m.path.clone(), line: open.line, mode, program, placed })
+        }
+    };
+    out.sort_by_key(|t| t.line);
+    out
+}
+
+fn of(text: &[u8], l: DocLine) -> &[u8] with Panic {
+    &text[usize::from(l.lo)..usize::from(l.hi)]
+}
+
+// The lines `body` of a block whose fence is `indent` in, by themselves and where the file has them.
+fn written(text: &[u8], body: &[DocLine], indent: usize) -> (Buf<u8>, Buf<u8>) with Alloc, Panic {
+    let (program, placed): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    let at = 1u32;
+    for &l in body {
+        let line = of(text, l);
+        let cut = (line.len() - line.trim_start().len()).min(indent);
+        while at < l.line {
+            placed.push(b'\n');
+            at += 1
+        };
+        placed.resize(placed.len() + usize::from(l.col) + cut, b' ');
+        program.extend_from_slice(&line[cut..]);
+        program.push(b'\n');
+        placed.extend_from_slice(&line[cut..]);
+        placed.push(b'\n');
+        at += 1
+    };
+    (program, placed)
+}
+
+// What the info string `info` asks for; `None` where the block is no Weir.
+fn mode_of(info: &[u8], is_rule: fn(&[u8]) -> Bool) -> Option<Mode> with Alloc {
+    let words: Buf<&[u8]> = Buf::new();
+    for part in info.split(b' ') {
+        for w in part.split(b'\t') { if !w.is_empty() { words.push(w) } }
+    };
+    let [first, rest @ ..] = &words[..] else { return Some(Mode::Run) };
+    if *first != b"weir" {
+        // What another tool reads as Weir, so that it is a doc test or fails saying why.
+        let named = *first is [b'W' | b'w', b'E' | b'e', b'I' | b'i', b'R' | b'r', ..];
+        if !named && !first.iter().any(|c| *c is b',' | b'{') { return None };
+        return Some(
+            Mode::Invalid(
+                String::from_fmt(
+                    f"`{info}` is no doc test: write `weir`, `weir no_run` or `weir error <rule>…`",
+                ),
+            ),
+        )
+    };
+    Some(match rest {
+        [] => Mode::Run,
+        [w] if *w == b"no_run" => Mode::NoRun,
+        [w, rules @ ..] if *w == b"error" && !rules.is_empty() => {
+            let named: Buf<Buf<u8>> = Buf::new();
+            for &r in rules {
+                if !is_rule(r) {
+                    return Some(
+                        Mode::Invalid(
+                            String::from_fmt(
+                                f"`{r}` names no rule (`weir explain --list` lists them)",
+                            ),
+                        ),
+                    )
+                };
+                named.push(Buf::from_slice(r))
+            };
+            Mode::Refused(named)
+        },
+        _ => {
+            let said = String::new();
+            for w in rest { said.push_fmt(f" {w}") };
+            Mode::Invalid(
+                String::from_fmt(
+                    f"`weir{said}` is no doc test: write `weir`, `weir no_run` or `weir error <rule>…`",
+                ),
+            )
+        },
+    })
+}
+
+// The `//> ` lines of a program: what it prints; `None` where it has none.
+pub fn footer(program: &[u8]) -> Option<Buf<u8>> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let any = false;
+    for line in program.lines() {
+        let said = line.strip_prefix(b"//>") ?? continue;
+        if any { out.push(b'\n') };
+        any = true;
+        out.extend_from_slice(said.strip_prefix(b" ") ?? said)
+    };
+    if any { Some(out) } else { None }
+}
+
+// Whether a command that printed `got` printed what a footer says: white space that ends a line
+// aside, which a comment cannot show, and empty lines at the end.
+pub fn same_output(got: &[u8], expected: &[u8]) -> Bool {
+    let (a, b) = (got.trim_end().lines(), expected.trim_end().lines());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => if x.trim_end() != y.trim_end() { return false },
+            _ => return false,
+        }
+    }
+}
+
+#[test]
+fn a_block_keeps_its_place_in_the_file() with Alloc, Panic {
+    let src: &[u8] = b"/// A.\n///   ```weir\n///   fn main() { }\n///     x\n///   ```\n/// ```text\n/// ```\n/// ```weir error R-X\n/// ```\nfn f() {}\n";
+    let all = doc_tests(src, b"m", |r| r == b"R-X");
+    assert_eq(all.len(), 2);
+    assert_eq(all[0].item.as_bytes(), b"m::f");
+    assert_eq(all[0].line, 2);
+    assert_eq(all[0].program.as_bytes(), b"fn main() { }\n  x\n");
+    assert_eq(all[0].placed.as_bytes(), b"\n\n      fn main() { }\n        x\n");
+    assert(all[1].mode is Mode::Refused(_), "refused")
+}
+
+#[test]
+fn an_info_string_that_names_no_doc_test_fails() with Alloc, Panic {
+    let no = |_: &[u8]| false;
+    assert(mode_of(b"text", no) is None, "another language's");
+    assert(mode_of(b"", no) is Some(Mode::Run), "untagged");
+    assert(mode_of(b"weir no_run", no) is Some(Mode::NoRun), "no_run");
+    for info in ["Weir", "weir,no_run", "{.weir}", "weir error", "weir error R-Y", "weir x"] {
+        assert(mode_of(info.as_bytes(), no) is Some(Mode::Invalid(_)), info)
+    }
+}
+
+#[test]
+fn a_footer_is_compared_line_by_line() with Alloc, Panic {
+    let said = footer(b"fn main() {}\n//> outcome: value ()\n//> trace:\n").expect("a footer");
+    assert(same_output(b"outcome: value ()\ntrace: \n", &said), "the same");
+    assert(!same_output(b"outcome: value ()\ntrace: a\n", &said), "another trace")
+}

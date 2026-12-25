@@ -1,0 +1,440 @@
+// The reference `weir doc` writes: the modules it documents, each laid out as `weir fmt` does, with
+// what each imports and the committed `.iface` its functions are held to. It reads no other fact of
+// the checker, so it says what callers may rely on.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use surface::layout::{format};
+use surface::parse::{parse};
+use surface::token::{Tok};
+use surface::tree::{Id as At, Kind as Node, Tree};
+use tool::doc_comment::{Unjudged};
+use tool::doc_item::{EntryId, Kind, Module};
+use tool::files::{Entry, Failure, Files, is_file, join, read_text};
+use word::{first_word, is_word};
+
+const WIDTH: u32 = 100;
+
+// One module's page.
+pub struct Page {
+    pub module: Module,
+    // The file, as messages show it.
+    pub source: Buf<u8>,
+    // Its committed `.iface`, where it is in a package and has one.
+    pub iface: Option<Buf<u8>>,
+    // Each path it imports, with the name it binds.
+    pub imports: Buf<(Buf<u8>, Buf<u8>)>,
+    // The lines of each entry of that `.iface`, by Core W name, those of `lines` from the first
+    // number to the second; `None` where the reference shows none.
+    committed: Option<HashMap<Buf<u8>, (usize, usize)>>,
+    lines: Buf<Buf<u8>>,
+}
+
+pub struct Reference {
+    // What it is of: a package's name, a file's module, or `std`.
+    pub title: Buf<u8>,
+    // In the order of their paths.
+    pub pages: Buf<Page>,
+}
+
+// What the checker is held to of a function.
+pub enum Facts: forget {
+    // No function, or one of a file no `.iface` is read for.
+    Unsaid,
+    // The lines of its entry, as its module would name what they name.
+    Committed(&[Buf<u8>]),
+    // A `pub fn` with no entry.
+    Unpublished,
+    // The compiler's own, whose rule types each use.
+    Builtin,
+}
+
+impl Page {
+    pub fn facts(&self, e: EntryId) -> Facts with Alloc, Panic {
+        let (m, kind) = (&self.module, self.module.kind(e));
+        let built_in = kind is Kind::Fn
+            | Kind::Extern
+            | Kind::Method
+            | Kind::Type
+            | Kind::Effect
+            | Kind::Handler;
+        if built_in && m.is_builtin(e) { return Facts::Builtin };
+        // A method of a type the language has is in no module, and so has no path of its own.
+        if !(kind == Kind::Fn || kind == Kind::Method && declares(m, m.owner(e))) {
+            return Facts::Unsaid
+        };
+        let Some(committed) = &self.committed else { return Facts::Unsaid };
+        let core = core_name(m, e);
+        let Some(&at) = committed.get_view(core.as_bytes()) else { return Facts::Unpublished };
+        Facts::Committed(&self.lines[at.0..at.1])
+    }
+}
+
+// The Core W name of function or method `e`: `new__geo__shapes`, `Point__geo__shapes__new`.
+fn core_name(m: &Module, e: EntryId) -> Buf<u8> with Alloc, Panic {
+    let method = m.kind(e) == Kind::Method;
+    let out: Buf<u8> = Buf::from_slice(if method { m.owner(e) } else { m.name(e) });
+    out.extend_from_str("__");
+    out.extend_from_slice(m.path.as_bytes().replace(b"::", b"__").as_bytes());
+    if method {
+        out.extend_from_str("__");
+        out.extend_from_slice(m.name(e))
+    };
+    out
+}
+
+// Whether `m` declares a type `name` of its own.
+fn declares(m: &Module, name: &[u8]) -> Bool with Panic {
+    for t in m.tree.nodes(m.tree.root()) {
+        if !m.tree.is(t, Node::Struct) && !m.tree.is(t, Node::Enum) { continue };
+        for w in m.tree.tokens(t) {
+            if !(m.tree.tok(w) is Some(Tok::Ident(_))) { continue };
+            if m.tree.text(&m.text, w) == name { return true };
+            break
+        }
+    };
+    false
+}
+
+// How the `use` lines of a package's files name others: its own name, empty for a file in none, and
+// each dependency's alias with that package's name.
+pub struct Roots {
+    pub own: Buf<u8>,
+    pub deps: Buf<(Buf<u8>, Buf<u8>)>,
+}
+
+// The page of module `path`, the file `source` of text `text`. `iface` is that file's `.iface`, as
+// shown, with its text, where it has one; `known` the paths of the modules its lines may name,
+// `None` where they are not shown.
+pub fn page(
+    path: &[u8],
+    source: Buf<u8>,
+    text: &[u8],
+    iface: Option<(Buf<u8>, Buf<u8>)>,
+    roots: &Roots,
+    known: Option<&HashSet<Buf<u8>>>,
+) -> Page with Alloc, Panic {
+    let laid = with Unjudged { format(&parse(text), text, WIDTH) };
+    let tree = with Unjudged { parse(&laid) };
+    let imports = imports(&tree, &laid, roots);
+    let module = Module::of(Buf::from_slice(path), laid, tree);
+    let (committed, lines): (
+        HashMap<Buf<u8>, (usize, usize)>,
+        Buf<Buf<u8>>,
+    ) = (HashMap::new(), Buf::new());
+    let shown: Option<Buf<u8>> = None;
+    if let Some((at, text)) = iface {
+        shown = Some(at);
+        if let Some(known) = known {
+            read_iface(&text, &imports, known, &mut committed, &mut lines)
+        }
+    };
+    Page {
+        module,
+        source,
+        iface: shown,
+        imports,
+        committed: if known.is_some() { Some(committed) } else { None },
+        lines,
+    }
+}
+
+// Reads the entries of an `.iface`: a line that starts `pub fn`, and the indented ones under it.
+fn read_iface(
+    text: &[u8],
+    imports: &[(Buf<u8>, Buf<u8>)],
+    known: &HashSet<Buf<u8>>,
+    to: &mut HashMap<Buf<u8>, (usize, usize)>,
+    lines: &mut Buf<Buf<u8>>,
+) with Alloc, Panic {
+    let now: Option<Buf<u8>> = None;
+    for line in text.lines() {
+        if let Some(fact) = line.strip_prefix(b"  ") {
+            let Some(name) = &now else { continue };
+            let out: Buf<u8> = Buf::new();
+            put_renamed(&mut out, fact, imports, known);
+            lines.push(out);
+            if let Some(at) = to.get_mut_view(name.as_bytes()) { at.1 = lines.len() };
+            continue
+        };
+        now = None;
+        let Some(rest) = line.strip_prefix(b"pub ") else { continue };
+        let rest = rest.strip_prefix(b"const ") ?? rest;
+        let rest = rest.strip_prefix(b"unsafe ") ?? rest;
+        let Some(rest) = rest.strip_prefix(b"fn ") else { continue };
+        let name: Buf<u8> = Buf::from_slice(first_word(rest));
+        to.insert(name.clone(), (lines.len(), lines.len()));
+        now = Some(name)
+    }
+}
+
+// Appends `line` with each Core W name as a module that imports `imports` writes what it names: a
+// tuple as one, `t._0` as `t.0`, an item of a module of `known` by its path.
+fn put_renamed(
+    out: &mut Buf<u8>,
+    line: &[u8],
+    imports: &[(Buf<u8>, Buf<u8>)],
+    known: &HashSet<Buf<u8>>,
+) with Alloc, Panic {
+    let rest = line;
+    while let [c, after @ ..] = rest {
+        let c = *c;
+        if !is_word(c) || c is b'0'..=b'9' {
+            out.push(c);
+            rest = after;
+            continue
+        };
+        let word = first_word(rest);
+        rest = &rest[word.len()..];
+        if let [b'_', digits @ ..] = word {
+            if !digits.is_empty()
+                && digits.iter().all(|c| *c is b'0'..=b'9')
+                && out.as_bytes().ends_with(b".")
+            {
+                out.extend_from_slice(digits);
+                continue
+            }
+        };
+        if word.starts_with(b"Tuple") && word.ends_with(b"__std__tuple") {
+            if let Some(args) = angled(rest) {
+                out.push(b'(');
+                put_renamed(&mut *out, args, imports, known);
+                out.push(b')');
+                rest = &rest[args.len() + 2..];
+                continue
+            }
+        };
+        match surface_path(word, known) {
+            Some(path) => put_imported(&mut *out, &path, imports),
+            // A name that Core W keeps for itself, `from`, is `from__` there.
+            None => out.extend_from_slice(word.strip_suffix(b"__") ?? word),
+        }
+    }
+}
+
+// What stands between the `<` that `s` starts with and its `>`, an arrow's aside.
+fn angled(s: &[u8]) -> Option<&[u8]> with Panic {
+    let body = s.strip_prefix(b"<")?;
+    let (depth, before) = (0u32, b' ');
+    for &c in body, i in 0.. {
+        match c {
+            b'<' => depth += 1,
+            b'>' if before != b'-' => {
+                if depth == 0 { return Some(&body[..i]) };
+                depth -= 1
+            },
+            _ => (),
+        };
+        before = c
+    };
+    None
+}
+
+// The path that Core W name `core` stands for: `Buf__std__buf__push` is `std::buf::Buf::push`. The
+// row `F::E` a callback `F` brings is named after the function that takes it.
+fn surface_path(core: &[u8], known: &HashSet<Buf<u8>>) -> Option<Buf<u8>> with Alloc, Panic {
+    let (name, rest) = core.split_once_str(b"__")?;
+    let parts: Buf<&[u8]> = rest.split_str(b"__").collect();
+    let module: Buf<u8> = Buf::new();
+    let found: Option<(Buf<u8>, usize)> = None;
+    for &p in &parts, n in 1.. {
+        if 1 < n { module.extend_from_str("::") };
+        module.extend_from_slice(p);
+        if known.contains(&module) { found = Some((module.clone(), n)) }
+    };
+    let (out, n) = found?;
+    if let [_, .., row, b"E"] = &parts[n - 1..] {
+        let out: Buf<u8> = Buf::from_slice(*row);
+        out.extend_from_str("::E");
+        return Some(out)
+    };
+    out.extend_from_str("::");
+    out.extend_from_slice(name);
+    for &p in &parts[n..] {
+        out.extend_from_str("::");
+        out.extend_from_slice(p)
+    };
+    Some(out)
+}
+
+// Appends `path` from the longest import it starts with, else whole.
+fn put_imported(out: &mut Buf<u8>, path: &[u8], imports: &[(Buf<u8>, Buf<u8>)]) with Alloc {
+    let (rest, bound): (&[u8], &[u8]) = (path, b"");
+    for (from, name) in imports {
+        let Some(under) = path.strip_prefix(from) else { continue };
+        if (under.is_empty() || under.starts_with(b"::")) && under.len() < rest.len() {
+            rest = under;
+            bound = name
+        }
+    };
+    out.extend_from_slice(bound);
+    out.extend_from_slice(rest)
+}
+
+// What the `use` lines of a file import: the items, then the modules.
+fn imports(tree: &Tree, text: &[u8], roots: &Roots) -> Buf<(Buf<u8>, Buf<u8>)> with Alloc, Panic {
+    let (items, modules): (
+        Buf<(Buf<u8>, Buf<u8>)>,
+        Buf<(Buf<u8>, Buf<u8>)>,
+    ) = (Buf::new(), Buf::new());
+    for u in tree.nodes(tree.root()) {
+        if !tree.is(u, Node::Use) { continue };
+        let path: Buf<u8> = Buf::new();
+        let last: Buf<u8> = Buf::new();
+        for t in tree.tokens(u) {
+            if !(tree.tok(t) is Some(Tok::Ident(_))) { continue };
+            let word = tree.text(text, t);
+            if path.is_empty() {
+                put_root(&mut path, word, roots)
+            } else {
+                path.extend_from_str("::");
+                path.extend_from_slice(word)
+            };
+            last = Buf::from_slice(word)
+        };
+        let Some(list) = tree.child(u, Node::UseList) else {
+            let bound = match tree.child(u, Node::UseAlias) {
+                Some(a) => alias(tree, text, a),
+                None => last,
+            };
+            if path.as_bytes() != bound.as_bytes() { modules.push((path, bound)) };
+            continue
+        };
+        for c in tree.parts(list) {
+            if tree.is(c, Node::UseAlias) {
+                if let Some(last) = items.last_mut() { last.1 = alias(tree, text, c) };
+                continue
+            };
+            if !(tree.tok(c) is Some(Tok::Ident(_))) { continue };
+            let item: Buf<u8> = path.clone();
+            item.extend_from_str("::");
+            item.extend_from_slice(tree.text(text, c));
+            items.push((item, Buf::from_slice(tree.text(text, c))))
+        }
+    };
+    items.append(&mut modules);
+    items
+}
+
+// The name after `as`.
+fn alias(tree: &Tree, text: &[u8], n: At) -> Buf<u8> with Alloc, Panic {
+    for t in tree.tokens(n) {
+        if tree.tok(t) is Some(Tok::Ident(_)) { return Buf::from_slice(tree.text(text, t)) }
+    };
+    Buf::new()
+}
+
+// Appends the first segment of a `use` path, from the root of the package it is in.
+fn put_root(path: &mut Buf<u8>, first: &[u8], roots: &Roots) with Alloc {
+    if first == b"std" { return path.extend_from_str("std") };
+    for (alias, name) in &roots.deps {
+        if alias.as_bytes() == first { return path.extend_from_slice(name) }
+    };
+    if !roots.own.is_empty() {
+        path.extend_from_slice(&roots.own);
+        path.extend_from_str("::")
+    };
+    path.extend_from_slice(first)
+}
+
+// The `.iface` of the module file `source` where there is one, as shown and its text.
+pub fn iface_of(source: &[u8]) -> Option<(Buf<u8>, Buf<u8>)> with Files, Alloc {
+    let at: Buf<u8> = Buf::from_slice(source.strip_suffix(b".weir") ?? source);
+    at.extend_from_str(".iface");
+    if !is_file(&at) { return None };
+    let text = read_text(&at).unwrap_or_else(|_| Buf::new());
+    Some((at, text))
+}
+
+// The names of the modules of the std in the directory `dir`, sorted.
+pub fn std_names(dir: &[u8]) -> Result<Buf<Buf<u8>>, String> with Files, Alloc {
+    let files: Buf<Entry> = Buf::new();
+    if let Err(e) = list_dir(dir, &mut files) {
+        return Err(
+            String::from_fmt(
+                f"{dir}: {Failure(e)}: set WEIR_ROOT to a tree that holds weir's own files",
+            ),
+        )
+    };
+    let out: Buf<Buf<u8>> = Buf::new();
+    for f in &files {
+        if let Some(name) = f.name.as_bytes().strip_suffix(b".weir") {
+            out.push(Buf::from_slice(name))
+        }
+    };
+    Ok(out)
+}
+
+// The reference of the std in the directory `dir`, whose files are shown under `std/`.
+pub fn std_reference(dir: &[u8]) -> Result<Reference, String> with Files, Alloc, Panic {
+    let names = std_names(dir)?;
+    let known: HashSet<Buf<u8>> = HashSet::new();
+    for n in &names {
+        known.insert(under(b"std", n));
+    };
+    let roots = Roots { own: Buf::from_slice(b"std"), deps: Buf::new() };
+    let pages: Buf<Page> = Buf::new();
+    for n in &names {
+        let file = join(dir, n);
+        file.extend_from_str(".weir");
+        let text = match read_text(&file) {
+            Ok(t) => t,
+            Err(why) => return Err(String::from_fmt(f"{file}: {why}")),
+        };
+        let shown = join(b"std", n);
+        let iface: Option<(Buf<u8>, Buf<u8>)> = iface_of(&file).map(|(_, text)| {
+            let at: Buf<u8> = shown.clone();
+            at.extend_from_str(".iface");
+            (at, text)
+        });
+        let source: Buf<u8> = shown.clone();
+        source.extend_from_str(".weir");
+        pages.push(page(&under(b"std", n), source, &text, iface, &roots, Some(&known)))
+    };
+    Ok(Reference { title: Buf::from_slice(b"std"), pages })
+}
+
+// The path of `module` in `package`.
+pub fn under(package: &[u8], module: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::from_slice(package);
+    if !out.is_empty() { out.extend_from_str("::") };
+    out.extend_from_slice(module);
+    out
+}
+
+#[test]
+fn a_page_names_what_its_module_does() with Alloc, Panic {
+    let known: HashSet<Buf<u8>> = HashSet::new();
+    for m in ["std::buf", "geo::a::b", "std::cmp", "geo::c"] {
+        known.insert(Buf::from_slice(m.as_bytes()));
+    };
+    let roots = Roots { own: Buf::from_slice(b"geo"), deps: Buf::new() };
+    let src = b"use a::b;\nuse std::buf::{Buf as B};\n\npub struct P {}\n\nimpl P {\n    pub fn m() {}\n}\n\npub fn f() {}\n\npub fn g() {}\n";
+    let iface = b"# x\n\npub fn P__geo__c__m[]\n  bound Ord: Ord__std__cmp<K__View>\n  writes P__geo__a__b, self._0, from__\n  takes Tuple2__std__tuple<Buf__std__buf<u8>, fn() -> Int>[_]\n\npub fn f__geo__c() -> Int\n  bound __row_I: f__geo__c__I__E any\n";
+    let p = page(
+        b"geo::c",
+        Buf::new(),
+        src,
+        Some((Buf::new(), Buf::from_slice(iface))),
+        &roots,
+        Some(&known),
+    );
+    let shown = String::new();
+    for (path, bound) in &p.imports { shown.push_fmt(f"{path}={bound};") };
+    let say = |e: EntryId| match p.facts(e) {
+        Committed(lines) => for l in lines { shown.push_fmt(f"\n{l}") },
+        Unpublished => shown.push_str("\nunpublished"),
+        _ => (),
+    };
+    for e in p.module.items() {
+        say(e);
+        for b in p.module.members(e) { for x in p.module.members(b) { say(x) } }
+    };
+    assert_eq(
+        shown.as_bytes(),
+        b"std::buf::Buf=B;geo::a::b=b;\nbound Ord: std::cmp::Ord<K__View>\nwrites b::P, self.0, from\ntakes (B<u8>, fn() -> Int)[_]\nbound __row_I: I::E any\nunpublished",
+    );
+    assert(p.iface.is_some(), "its file")
+}

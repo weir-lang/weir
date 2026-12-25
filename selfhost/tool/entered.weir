@@ -1,0 +1,272 @@
+// Which items a run of a function may enter: those its declaration and body name, transitively, a name
+// a local binds naming none, with each `impl` a trait it uses canonically resolves to. `weir test`
+// runs a test around an error only where the error is outside them.
+//
+// It reads names alone, for the check of a program with errors settles no type, so an `impl` is one
+// of a type's where the type's words hold its own: too many items at worst.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{Display, Fmt, String};
+use ast::{Expr, Item, ParamSort, Program, Ty, TypeParam};
+use check::parts::{Naming, Part, Visit, bodies, names_of};
+use print_ty::{in_parens};
+use word::{is_word};
+
+// A trait used at a type, whose words these are.
+struct Need {
+    effect: Buf<u8>,
+    words: Buf<Buf<u8>>,
+}
+
+struct Named {
+    items: Buf<Buf<u8>>,
+    needs: Buf<Need>,
+    // Items at type arguments, each argument's words.
+    instances: Buf<(Buf<u8>, Buf<Buf<Buf<u8>>>)>,
+}
+
+struct Graph {
+    // The items each name is: its own, and an enum's variants.
+    named: HashMap<Buf<u8>, Buf<usize>>,
+    // Per item met, those it leads to.
+    edges: Buf<Option<Buf<usize>>>,
+}
+
+// For each item of `from`, the first of `to`, places in that list, that a run from it may enter.
+pub fn entered(p: &Program, from: &[usize], to: &[usize]) -> Buf<Option<usize>> with Alloc, Panic {
+    let g = Graph { named: HashMap::new(), edges: Buf::new() };
+    for i in &p.items, k in 0.. {
+        g.edges.push(None);
+        if let Some(n) = i.name() { g.name(n.as_bytes(), k) };
+        if let Item::Enum(d) = i { for v in &d.variants { g.name(v.name.as_bytes(), k) } }
+    };
+    let out: Buf<Option<usize>> = Buf::new();
+    for &f in from {
+        let seen: Buf<Bool> = Buf::new();
+        seen.resize(p.items.len(), false);
+        let work: Buf<usize> = Buf::new();
+        work.push(f);
+        while let Some(i) = work.pop() {
+            if seen[i] { continue };
+            seen[i] = true;
+            if g.edges[i].is_none() { g.edges[i] = Some(edges(p, &g.named, i)) };
+            if let Some(es) = &g.edges[i] { for &e in es { work.push(e) } }
+        };
+        out.push(to.iter().position(|t| seen[*t]))
+    };
+    out
+}
+
+impl Graph {
+    fn name(&mut self, n: &[u8], item: usize) with Alloc {
+        self.named.get_or_insert_with(Buf::from_slice(n), || Buf::new()).push(item)
+    }
+}
+
+fn edges(p: &Program, named: &HashMap<Buf<u8>, Buf<usize>>, i: usize) -> Buf<usize> with
+    Alloc,
+    Panic,
+{
+    let n = Named { items: Buf::new(), needs: Buf::new(), instances: Buf::new() };
+    {
+        with Mentions(&mut n);
+        names_of(&p.items[i])
+    };
+    let Named { items, needs, instances } = n;
+    free(&p.items[i], &mut items);
+    let out: Buf<usize> = Buf::new();
+    for name in &items { if let Some(ks) = named.get(name) { for &k in ks { out.push(k) } } };
+    // The bounds of what is instantiated ask for its arguments' `impl`s.
+    for (name, args) in &instances {
+        let ks = named.get(name) ?? continue;
+        for &k in ks {
+            let of = tparams_of(&p.items[k]) ?? continue;
+            // A region has no argument.
+            for (t, a) in of.iter().filter(|t| t.bound.sort is ParamSort::Type).zip(args.iter()) {
+                bounds(t, a, &mut needs)
+            }
+        }
+    };
+    let at = 0usize;
+    let taken: Buf<Bool> = Buf::new();
+    taken.resize(p.items.len(), false);
+    while at < needs.len() {
+        for c in &p.items, k in 0.. {
+            let Item::Canon(c) = c else { continue };
+            let need = &needs[at];
+            if taken[k] || c.effect.as_bytes() != need.effect.as_bytes() { continue };
+            if !serves(&c.effect_args, &c.tparams, &need.words) { continue };
+            taken[k] = true;
+            out.push(k);
+            let words = need.words.clone();
+            for t in &c.tparams { bounds(t, &words, &mut needs) }
+        };
+        at += 1
+    };
+    out
+}
+
+// Whether an `impl` for the types `args`, `tparams` its own, may be the one of a type of `words`.
+fn serves(args: &Buf<Ty>, tparams: &Buf<TypeParam>, words: &[Buf<u8>]) -> Bool with Alloc, Panic {
+    let [first, ..] = &args[..] else { return true };
+    let own = words_of(first);
+    let [head, ..] = &own[..] else { return true };
+    tparams.iter().any(|t| t.name.as_bytes() == head.as_bytes()) || words.contains(head)
+}
+
+// Adds what the bounds of `t` ask of an argument whose words are `words`.
+fn bounds(t: &TypeParam, words: &Buf<Buf<u8>>, to: &mut Buf<Need>) with Alloc {
+    for b in &t.bound.canon {
+        to.push(Need { effect: Buf::from_slice(b.effect.as_bytes()), words: words.clone() })
+    }
+}
+
+fn tparams_of(i: &Item) -> Option<&Buf<TypeParam>> {
+    Some(match i {
+        Item::Fn(d) => &d.tparams,
+        Item::Handler(d) => &d.tparams,
+        Item::Struct(d) => &d.tparams,
+        Item::Enum(d) => &d.tparams,
+        Item::Effect(d) => &d.tparams,
+        _ => return None,
+    })
+}
+
+struct Written(&Ty);
+
+impl Display for Written {
+    fn fmt(&self) with Fmt {
+        in_parens(self.0, false)
+    }
+}
+
+// The words of `t` as it is written, a sign one of its own.
+fn words_of(t: &Ty) -> Buf<Buf<u8>> with Alloc {
+    let text = String::from_fmt(&Written(t));
+    let out: Buf<Buf<u8>> = Buf::new();
+    let word: Buf<u8> = Buf::new();
+    for &c in text.as_bytes() {
+        if is_word(c) {
+            word.push(c);
+            continue
+        };
+        if !word.is_empty() { out.push(replace(&mut word, Buf::new())) };
+        if c != b' ' { out.push(Buf::from_slice(&[c])) }
+    };
+    if !word.is_empty() { out.push(word) };
+    out
+}
+
+handler Mentions(mut to: &mut Named) for Naming with Alloc {
+    fallible fn at(_line) {}
+    fallible fn item(n, _args) {
+        self.to.items.push(Buf::from_slice(n.as_bytes()))
+    }
+    fallible fn installed(n, args) {
+        let words: Buf<Buf<u8>> = Buf::new();
+        for a in args { for w in words_of(a).into_iter() { words.push(w) } };
+        self.to.needs.push(Need { effect: Buf::from_slice(n.as_bytes()), words })
+    }
+    fallible fn instance(n, args) {
+        let of: Buf<Buf<Buf<u8>>> = Buf::new();
+        for a in args { of.push(words_of(a)) };
+        self.to.instances.push((Buf::from_slice(n.as_bytes()), of))
+    }
+    fallible fn bare(n) {
+        self.to.items.push(Buf::from_slice(n.as_bytes()))
+    }
+    fallible fn cap(c) {
+        self.to.items.push(Buf::from_slice(c.effect.as_bytes()))
+    }
+    fallible fn param(_n) {}
+    // `free` lists those no local binds.
+    fallible fn value(_n) {}
+    fallible fn constant(n) {
+        self.to.items.push(Buf::from_slice(n.as_bytes()))
+    }
+    fallible fn length(n) {
+        self.to.items.push(Buf::from_slice(n.as_bytes()))
+    }
+    fallible fn term(n) {
+        self.to.items.push(Buf::from_slice(n.as_bytes()))
+    }
+    fallible fn limit(n) {
+        self.to.items.push(Buf::from_slice(n.as_bytes()))
+    }
+    fallible fn listed(n) {
+        self.to.items.push(Buf::from_slice(n.as_bytes()))
+    }
+}
+
+// A local, in the parts at least `depth` deep until one less deep is met; a `let`'s from the
+// statement after it.
+struct Local {
+    name: Buf<u8>,
+    depth: u32,
+    bound: Bool,
+}
+
+// Adds the variables of `i` that no local or parameter binds.
+fn free(i: &Item, to: &mut Buf<Buf<u8>>) with Alloc {
+    let locals: Buf<Local> = Buf::new();
+    match i {
+        Item::Fn(d) => for p in &d.params { bind(&mut locals, &p.name, 0) },
+        Item::Extern(d) => for p in &d.params { bind(&mut locals, &p.name, 0) },
+        Item::Handler(d) => for c in &d.clauses {
+            for p in &c.params { bind(&mut locals, &p.name, 0) };
+            if let Some(k) = &c.cont { bind(&mut locals, k, 0) }
+        },
+        _ => (),
+    };
+    with Unbound(locals, to);
+    bodies(i)
+}
+
+fn bind(to: &mut Buf<Local>, name: &String, depth: u32) with Alloc {
+    to.push(Local { name: Buf::from_slice(name.as_bytes()), depth, bound: true })
+}
+
+handler Unbound(mut locals: Buf<Local>, to: &mut Buf<Buf<u8>>) for Visit with Alloc {
+    fallible fn part(p, _line, depth) {
+        self.locals.retain(|l| l.depth <= depth);
+        for l in &mut self.locals { if l.depth == depth { l.bound = true } };
+        let inner = depth +| 1;
+        match p {
+            Part::Block(_) => (),
+            Part::Let(l) => {
+                let name = Buf::from_slice(l.name.as_bytes());
+                self.locals.push(Local { name, depth, bound: false })
+            },
+            Part::Expr(e) => match e {
+                Expr::Var(n) => if !is_bound(&self.locals, n) {
+                    self.to.push(Buf::from_slice(n.as_bytes()))
+                },
+                Expr::Closure(c) => {
+                    for m in &c.moves {
+                        if !is_bound(&self.locals, &m.name) {
+                            self.to.push(Buf::from_slice(m.name.as_bytes()))
+                        }
+                    };
+                    for q in &c.params { bind(&mut self.locals, &q.name, inner) }
+                },
+                Expr::Par(l) => bind(&mut self.locals, &l.var, inner),
+                Expr::For(l) => bind(&mut self.locals, &l.var, inner),
+                Expr::Match(_, _, arms) => {
+                    for a in arms {
+                        for q in &a.pats {
+                            for b in &q.binders { bind(&mut self.locals, b, inner) }
+                        }
+                    }
+                },
+                Expr::VariantMatch(m) | Expr::ReflectMatch(m) => {
+                    if let Some(b) = &m.binder { bind(&mut self.locals, b, inner) }
+                },
+                _ => (),
+            },
+        }
+    }
+}
+
+fn is_bound(locals: &[Local], n: &String) -> Bool {
+    locals.iter().any(|l| l.bound && l.name.as_bytes() == n.as_bytes())
+}

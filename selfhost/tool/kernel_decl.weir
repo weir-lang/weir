@@ -1,0 +1,881 @@
+// A program as `KW.Program`: its effects, structs, enums, handlers and functions, the prelude's that
+// Kernel W has first in each list. A declaration outside the fragment is told where it is written.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::string::{String};
+use ast::{BoundAttr, BoundDecl, BoundOptIn, BoundRowAtom, CapParam, Destr, Dispatch};
+use ast::{EffectDecl, EnumDecl, Evaluable, FnDecl, Foreign, HandlerDecl, Item, OpDecl, Param};
+use ast::{GROUND, ParamSort, Policy, Recv, RegionClass, StructDecl, Ty, TypeParam, VariantDecl};
+use print_ty::{In, destr_name, kind_name};
+use tool::kernel_const::{Value};
+use tool::kernel_expr::{block, lined};
+use tool::kernel_names::{Names, Sort, heading, is_allocator};
+use tool::kernel_reach::{enters_std};
+use tool::kernel_shape::{lends_unbranded, names_region, names_slice, names_storage, writes_home};
+use tool::kernel_ty::{tparam, ty};
+use tool::kernel_write::{Fragment, InScope, Writer, binder, reject};
+
+// Hands `f` each item of `sort`, in their order.
+fn each(ix: &Names, sort: Sort, f: fn(usize)) with Panic {
+    for i in 0..ix.items.len() { if heading(&ix.items[i]).0 == sort { f(i) } }
+}
+
+pub fn program(ix: &Names, w: &mut Writer) with Fragment, Alloc, Panic, Throw<String> migrates {
+    outside_lists(ix, w);
+    repeated(ix);
+    each(ix, Sort::Enum, |i| {
+        if let Item::Enum(e) = &ix.items[i] {
+            if ix.is_user(i) && holds_itself(ix, &e.name) {
+                enter(Some(i));
+                reject("recursive `enum`", e.line)
+            }
+        }
+    });
+    w.out.open(b'{');
+    for (k, sort) in [
+        ("effects", Sort::Effect),
+        ("structs", Sort::Struct),
+        ("enums", Sort::Enum),
+        ("handlers", Sort::Handler),
+        ("fns", Sort::Fn),
+    ] {
+        w.out.key(k);
+        w.out.open(b'[');
+        for i in 0..ix.items.len() {
+            let item = &ix.items[i];
+            if heading(item).0 != sort || !ix.is_kept(i) { continue };
+            enter(Some(i));
+            match item {
+                Item::Effect(e) => effect_(ix, w, e, ix.is_user(i)),
+                Item::Struct(s) => struct_(ix, w, s),
+                Item::Enum(e) => enum_(ix, w, e),
+                Item::Handler(h) => handler_(ix, w, h),
+                Item::Fn(f) => function(ix, w, f, ix.is_std(i)),
+                _ => (),
+            };
+            // The prelude is of no text.
+            if !ix.is_user(i) { w.endless = false };
+            w.tparams.clear()
+        };
+        w.out.close(b']')
+    };
+    w.out.close(b'}')
+}
+
+// Tells the items and their marks that no list of the model has.
+fn outside_lists(ix: &Names, w: &Writer) with Fragment, Alloc, Panic, Throw<String> {
+    each(
+        ix,
+        Sort::Limit,
+        |i| if ix.is_user(i) {
+            enter(Some(i));
+            reject("`limit`", heading(&ix.items[i]).1)
+        },
+    );
+    each(ix, Sort::Extern, |i| {
+        enter(Some(i));
+        reject("`extern`", heading(&ix.items[i]).1)
+    });
+    // The model has a `const` only as the literal of its value, so of one weir rejects it has nothing.
+    each(ix, Sort::Const, |i| {
+        let (_, at, n) = heading(&ix.items[i]);
+        if !has_value(ix, w, n) {
+            enter(Some(i));
+            reject(f"`const` `{n}` without a value", at)
+        }
+    });
+    crossing(ix);
+    each(
+        ix,
+        Sort::Enum,
+        |i| if let Item::Enum(e) = &ix.items[i] {
+            if !ix.is_user(i) { return };
+            enter(Some(i));
+            if !e.tparams.is_empty() { reject("generic `enum`", e.line) };
+            if e.fix { reject("`fix` enum", e.line) };
+            if e.affine { reject("`affine` enum", e.line) };
+            if e.align.is_some() { reject("`align` enum", e.line) }
+        },
+    );
+    each(
+        ix,
+        Sort::Effect,
+        |i| if let Item::Effect(e) = &ix.items[i] {
+            if ix.is_user(i) && !e.tparams.is_empty() {
+                enter(Some(i));
+                reject("generic `effect`", e.line)
+            }
+        },
+    );
+    // The model's one inclusion is the prelude's `effect Alloc : Free`.
+    each(
+        ix,
+        Sort::Effect,
+        |i| if let Item::Effect(e) = &ix.items[i] {
+            if ix.is_user(i) && !e.parents.is_empty() {
+                enter(Some(i));
+                reject("effect inclusion `effect E : P`", e.line)
+            }
+        },
+    );
+    each(ix, Sort::Canon, |i| {
+        enter(Some(i));
+        reject("`canon` declaration", heading(&ix.items[i]).1)
+    });
+    each(
+        ix,
+        Sort::Effect,
+        |i| if let Item::Effect(e) = &ix.items[i] {
+            enter(Some(i));
+            for o in &ops(ix, e) {
+                if o.row.is_some() { reject("an op's `row`", o.line) };
+                if o.terminates { reject("an op's `terminates`", o.line) };
+                if let Some(e) = o.ensures.first() { reject("an op's `ensures`", e.fact.line) }
+            }
+        },
+    )
+}
+
+// Tells the first `const` of the program's own whose initialiser runs a function of std: whether it may
+// (R-Comptime clause 8) the model does not judge.
+fn crossing(ix: &Names) with Fragment, Alloc, Panic, Throw<String> {
+    if !(0..ix.items.len()).iter().any(|i| ix.is_std(i)) { return };
+    for i in 0..ix.items.len() {
+        let (sort, at, n) = heading(&ix.items[i]);
+        if sort != Sort::Const || ix.is_std(i) { continue };
+        let crosses = enters_std(ix, n) ?? throw(
+            String::from_fmt(f"what evaluating `const` `{n}` runs"),
+        );
+        if crosses {
+            enter(Some(i));
+            return reject(f"`const` `{n}` reaching std", at)
+        }
+    }
+}
+
+// Whether the `const` `n` has a value.
+fn has_value(ix: &Names, w: &Writer, n: &String) -> Bool with Alloc, Panic, Throw<String> {
+    w.clean || !(w.constant(ix, n) is Value::Missing)
+}
+
+// Tells each item or variant whose name is another's or a built-in's: the model resolves a name to the
+// first of it, weir to the last.
+fn repeated(ix: &Names) with Fragment, Alloc, Panic {
+    let met: HashSet<String> = HashSet::new();
+    each_name(ix, |i, n, at| {
+        if !met.insert(n.clone()) || ix.is_builtin(n) {
+            enter(Some(i));
+            reject(f"a repeated or built-in item name `{n}`", at)
+        }
+    })
+}
+
+// Whether two items or variants have one name.
+pub fn has_repeats(ix: &Names) -> Bool with Alloc, Panic {
+    let met: HashSet<String> = HashSet::new();
+    let found = false;
+    each_name(ix, |_i, n, _at| { found |= !met.insert(n.clone()) });
+    found
+}
+
+// Hands `f` each name of the items' one namespace, with its item and its place: an enum's variants
+// follow it.
+fn each_name(ix: &Names, f: fn(usize, &String, u32)) with Panic {
+    for sort in [
+        Sort::Effect,
+        Sort::Struct,
+        Sort::Enum,
+        Sort::Fn,
+        Sort::Extern,
+        Sort::Handler,
+        Sort::Const,
+    ] {
+        for i in 0..ix.items.len() {
+            let (s, at, n) = heading(&ix.items[i]);
+            if s != sort { continue };
+            f(i, n, at);
+            if let Item::Enum(e) = &ix.items[i] { for v in &e.variants { f(i, &v.name, v.line) } }
+        }
+    }
+}
+
+// Whether the enum `n` holds itself by value, through payloads and struct fields: the model tells this
+// of structs alone.
+fn holds_itself(ix: &Names, n: &String) -> Bool with Alloc, Panic {
+    let (todo, met): (Buf<String>, HashSet<String>) = (Buf::new(), HashSet::new());
+    todo.push(n.clone());
+    while let Some(m) = todo.pop() {
+        // An enum's payloads come before a struct's fields of its name.
+        for t in &(if ix.enum_named(&m).is_some() { payloads(ix, &m) } else { ix.members(&m) }) {
+            let Ty::Named(x, _, _) = *t else { continue };
+            if x == n { return true };
+            if met.insert(x.clone()) { todo.push(x.clone()) }
+        }
+    };
+    false
+}
+
+fn payloads(ix: &Names, n: &String) -> Buf<&Ty> with Alloc, Panic {
+    let out: Buf<&Ty> = Buf::new();
+    if let Some(e) = ix.enum_named(n) {
+        for v in &e.variants { for t in &v.fields { out.push(t) } }
+    };
+    out
+}
+
+// What a walk of a type asks of the types it reaches.
+enum Asks: forget copy {
+    // A `Ref` or `Gen` handle, or a type parameter's value.
+    Handle,
+    // A borrow, or a type parameter's value.
+    Borrow,
+}
+
+// Whether a value of `t` may hold or reach what `asks` says, through what the fragment has. `met` are
+// the structs and enums being read.
+fn holds(ix: &Names, t: &Ty, asks: Asks, met: &mut Buf<String>) -> Bool with Alloc, Panic {
+    match t {
+        Ty::Param(_) => true,
+        Ty::RRef(_, u) | Ty::Gen(_, u) => asks is Asks::Handle || holds(ix, u, asks, met),
+        Ty::Borrow(_, u, _) => asks is Asks::Borrow || holds(ix, u, asks, met),
+        Ty::Boxed(_, u) => holds(ix, u, asks, met),
+        Ty::Cont(u, _) | Ty::Queue(u, _) => asks is Asks::Borrow && holds(ix, u, asks, met),
+        Ty::Owner(_, _, us) => {
+            if asks is Asks::Handle { return false };
+            for u in us { if holds(ix, u, asks, met) { return true } };
+            false
+        },
+        Ty::Named(n, _, us) => {
+            for u in us { if holds(ix, u, asks, met) { return true } };
+            if met.contains(n) { return false };
+            met.push(n.clone());
+            for u in &ix.members(n) { if holds(ix, *u, asks, met) { return true } };
+            false
+        },
+        _ => false,
+    }
+}
+
+// Whether a parameter names a region beside one that borrows, or that holds a borrow where the unit may
+// write the region: R-Spawn clause 15 keeps the borrow off that storage, which native code's `noalias`
+// counts on and the model does not state. A function may write any region its parameters name, an `op`
+// only what their types hand its clause: through a handle or a type parameter.
+fn region_beside_borrow(ix: &Names, ps: &Buf<Param>, op: Bool) -> Bool with Alloc, Panic {
+    for p in ps, i in 0usize.. {
+        let names = names_region(&p.ty, None);
+        let writes = if op { holds(ix, &p.ty, Asks::Handle, &mut Buf::new()) } else { names };
+        if writes && borrows_within(ix, &p.ty) { return true };
+        if !names && !writes { continue };
+        for q in ps, k in 0usize.. {
+            if k == i { continue };
+            if names && q.ty is Ty::Borrow(_, _, _) { return true };
+            if writes && holds(ix, &q.ty, Asks::Borrow, &mut Buf::new()) { return true }
+        }
+    };
+    false
+}
+
+// Whether what is under the borrows of `t` may hold one. A bare type parameter's value is the storage
+// that is written, with no part apart from it.
+fn borrows_within(ix: &Names, t: &Ty) -> Bool with Alloc, Panic {
+    match t {
+        Ty::Borrow(_, u, _) => borrows_within(ix, u),
+        Ty::Param(_) => false,
+        _ => holds(ix, t, Asks::Borrow, &mut Buf::new()),
+    }
+}
+
+// An effect named by an item of the program: none of the prelude's that the model has not.
+fn effect_name(ix: &Names, w: &mut Writer, n: &String, at: u32) with Fragment, Alloc, Panic {
+    names(n);
+    if ix.left_out(n, Sort::Effect) { reject(f"prelude effect `{n}`", at) };
+    w.out.str(n.as_bytes())
+}
+
+// The ops of a capability of `e`: those of the effects it includes come first.
+fn ops(ix: &Names, e: &EffectDecl) -> Buf<&OpDecl> with Alloc, Panic {
+    let out: Buf<&OpDecl> = Buf::new();
+    for n in &e.parents {
+        for &i in ix.declared(n) {
+            if let Item::Effect(p) = &ix.items[i] {
+                for o in &ops(ix, p) { out.push(*o) };
+                break
+            }
+        }
+    };
+    for o in &e.ops { out.push(o) };
+    out
+}
+
+fn effect_(ix: &Names, w: &mut Writer, e: &EffectDecl, user: Bool) with Fragment, Alloc, Panic {
+    if user { w.tparams = e.tparams.clone() };
+    w.out.open(b'{');
+    w.out.field("name", &e.name);
+    w.out.key("ops");
+    w.out.open(b'[');
+    for &o in &ops(ix, e) {
+        // `Slice` is outside the fragment, and the model's `Stderr` is `write` alone.
+        if !user && o.params.iter().any(|p| names_slice(&p.ty)) { continue };
+        // Of the prelude's allocators the ops have their kinds and names alone, which no program that
+        // handles none reads.
+        if !user && is_allocator(&e.name) && !w.allocates {
+            w.out.open(b'{');
+            op_heading(w, o);
+            w.out.key("params");
+            w.out.open(b'[');
+            w.out.close(b']');
+            w.out.key("ret");
+            w.out.word("unit");
+            op_end(ix, w, o, false)
+        } else {
+            op_(ix, w, e, o)
+        }
+    };
+    w.out.close(b']');
+    w.line(ix, "line", e.line);
+    w.out.close(b'}')
+}
+
+fn op_heading(w: &mut Writer, o: &OpDecl) with Alloc {
+    w.out.key("kind");
+    w.out.word(kind_name(o.kind));
+    w.out.field("name", &o.name)
+}
+
+// Its line, and the parameters whose borrows what a clause stores may keep (R-HandOut clause 4).
+fn op_end(ix: &Names, w: &mut Writer, o: &OpDecl, keeps: Bool) with Alloc, Panic {
+    w.line(ix, "line", o.line);
+    w.out.key("keeps");
+    w.out.open(b'[');
+    for p in &o.params { if keeps && p.keep { w.out.str(p.name.as_bytes()) } };
+    w.out.close(b']');
+    w.out.close(b'}')
+}
+
+fn op_(ix: &Names, w: &mut Writer, e: &EffectDecl, o: &OpDecl) with Fragment, Alloc, Panic {
+    // The model reads a perform's operands at the op's own regions, where `main`'s boxes are in its
+    // ambient one and never in `heap`.
+    if o.params.iter().any(|p| names_region(&p.ty, Some("heap"))) {
+        reject("`heap` in an op parameter", o.line)
+    };
+    if region_beside_borrow(ix, &o.params, true) {
+        reject("an op parameter naming a region beside a borrow (R-Spawn clause 15)", o.line)
+    };
+    w.out.open(b'{');
+    op_heading(w, o);
+    w.out.key("params");
+    w.out.open(b'[');
+    w.resizing = is_allocator(&e.name) && o.name.eq_str("resize");
+    for p in &o.params {
+        w.out.open(b'{');
+        w.out.field("name", &p.name);
+        w.out.key("ty");
+        defaulted(ix, w, e, &p.ty, p.line);
+        w.out.close(b'}')
+    };
+    w.resizing = false;
+    w.out.close(b']');
+    w.out.key("ret");
+    defaulted(ix, w, e, &o.ret, o.line);
+    op_end(ix, w, o, true)
+}
+
+// `t` of an op of `e`, a type parameter of `e` with a default standing for it: the prelude's
+// `Throw<E = Str>` is the model's `Throw`.
+fn defaulted(ix: &Names, w: &mut Writer, e: &EffectDecl, t: &Ty, at: u32) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    if let Ty::Param(n) = t {
+        for p in &e.tparams {
+            if p.name == *n { if let Some(d) = &p.default { return ty(ix, w, d, at) } }
+        }
+    };
+    ty(ix, w, t, at)
+}
+
+fn struct_(ix: &Names, w: &mut Writer, s: &StructDecl) with Fragment, Alloc, Panic, Throw<String> {
+    let at = s.line;
+    if !s.tparams.is_empty() { reject("generic `struct`", at) };
+    w.tparams = s.tparams.clone();
+    if s.fix { reject("`fix` struct", at) };
+    if s.affine { reject("`affine` struct", at) };
+    if s.on_abort.is_some() { reject("`on_abort =` struct", at) };
+    if !s.invariant.is_empty() { reject("struct `invariant`", at) };
+    if s.unsafe_portable.is_some() { reject("`unsafe portable` struct", at) };
+    if s.align.is_some() { reject("`align` struct", at) };
+    // One whose owner owns its home (R-Home clause 15): a literal of the model has no home from an
+    // owner moved into it.
+    let homed = false;
+    for f in &s.fields { homed |= names_region(&f.ty, Some("home")) };
+    if homed {
+        if let Some(f) = s.fields.iter().find(|f| f.ty is Ty::Owner(_, _, _)) {
+            reject("owned struct (an owner field in a homed struct)", f.line)
+        }
+    };
+    w.out.open(b'{');
+    w.out.field("name", &s.name);
+    w.out.key("destr");
+    w.out.word(destr_name(s.destr));
+    w.out.key("copy");
+    w.out.bool(s.copy);
+    w.out.key("fields");
+    w.out.open(b'[');
+    for f in &s.fields {
+        w.out.open(b'{');
+        w.out.field("name", &f.name);
+        if names_storage(&f.ty) {
+            reject("`Mem` or `Layout` in a field", f.line);
+            continue
+        };
+        w.out.key("ty");
+        ty(ix, w, &f.ty, f.line);
+        w.line(ix, "line", f.line);
+        w.out.close(b'}')
+    };
+    w.out.close(b']');
+    w.out.key("drop");
+    let none: Buf<CapParam> = Buf::new();
+    let caps = if let Some(d) = &s.drop { &d.caps } else { &none };
+    match &s.drop {
+        None => w.out.null(),
+        Some(d) => {
+            let outer = w.scope.len();
+            w.brings(&d.caps);
+            block(ix, w, &d.body, d.line);
+            w.scope.truncate(outer)
+        },
+    };
+    // Glue takes a region only off an `Alloc` or a `Free`, which the model does not state (R-DropRow
+    // clause 15).
+    if let Some(c) = caps.iter().find(|c| c.region.is_some() && !is_allocator(&c.effect)) {
+        reject("region-indexed glue capability of a non-allocator effect", c.line)
+    };
+    w.out.key("dropCaps");
+    cap_params(ix, w, caps);
+    // Where a linear field the glue leaves is told.
+    match &s.drop {
+        Some(d) => w.line(ix, "dropLine", d.line),
+        None => none_line(w, "dropLine"),
+    };
+    w.line(ix, "line", at);
+    w.out.close(b'}')
+}
+
+fn none_line(w: &mut Writer, k: Str) with Alloc {
+    w.out.key(k);
+    w.out.line(0)
+}
+
+fn enum_(ix: &Names, w: &mut Writer, e: &EnumDecl) with Fragment, Alloc, Panic {
+    w.tparams = e.tparams.clone();
+    w.out.open(b'{');
+    w.out.field("name", &e.name);
+    w.out.key("destr");
+    w.out.word(destr_name(e.destr));
+    w.out.key("copy");
+    w.out.bool(e.copy);
+    w.out.key("variants");
+    w.out.open(b'[');
+    for v in &e.variants { variant(ix, w, v) };
+    w.out.close(b']');
+    w.line(ix, "line", e.line);
+    w.out.close(b'}')
+}
+
+fn variant(ix: &Names, w: &mut Writer, v: &VariantDecl) with Fragment, Alloc, Panic {
+    // The model's payloads have no names.
+    let met: HashSet<String> = HashSet::new();
+    if !v.names.iter().all(|n| met.insert(n.clone())) {
+        reject("two payload fields of one name", v.line)
+    };
+    w.out.open(b'{');
+    w.out.field("name", &v.name);
+    w.out.key("payload");
+    w.out.open(b'[');
+    for t in &v.fields {
+        if names_storage(t) {
+            reject("`Mem` or `Layout` in a payload", v.line);
+            continue
+        };
+        if let Some(why) = payload_outside(ix, t) { reject(why, v.line) };
+        ty(ix, w, t, v.line)
+    };
+    w.out.close(b']');
+    w.line(ix, "line", v.line);
+    w.out.close(b'}')
+}
+
+// What a walk of the values a type holds finds first.
+enum Found: forget copy {
+    Cont,
+    Released,
+    Boxed,
+    Glue,
+}
+
+// Goes through the types `t` holds by value, struct fields among them, and with `behind` those behind
+// borrows and pointers, until `test` is met.
+fn find(ix: &Names, t: &Ty, behind: Bool) -> Option<Found> with Alloc, Panic {
+    let (todo, met): (Buf<&Ty>, HashSet<String>) = (Buf::new(), HashSet::new());
+    todo.push(t);
+    while let Some(t) = todo.pop() {
+        match t {
+            Ty::Owner(RegionClass::Tracked | RegionClass::Pool, _, _) => return Some(
+                Found::Released,
+            ),
+            Ty::Borrow(_, u, _) | Ty::RRef(_, u) | Ty::Gen(_, u) if behind => todo.push(&**u),
+            Ty::Boxed(_, u) => {
+                if !behind { return Some(Found::Boxed) };
+                todo.push(&**u)
+            },
+            Ty::Cont(_, _) | Ty::Queue(_, _) if !behind => return Some(Found::Cont),
+            Ty::Named(n, _, _) => {
+                if !met.insert(n.clone()) { continue };
+                let s = ix.struct_named(n) ?? continue;
+                if s.drop.is_some() && !behind { return Some(Found::Glue) };
+                for f in &s.fields { todo.push(&f.ty) }
+            },
+            _ => (),
+        }
+    };
+    None
+}
+
+// Why a payload of type `t` is outside: the model does not destroy what it holds, or its enum would be
+// homed.
+fn payload_outside(ix: &Names, t: &Ty) -> Option<Str> with Alloc, Panic {
+    if names_region(t, Some("home")) { return Some("homed `enum`") };
+    match find(ix, t, false)? {
+        Found::Cont => Some("continuation or queue payload"),
+        Found::Released => Some("tracked or pool owner payload"),
+        Found::Boxed => Some("`Box` in a payload"),
+        Found::Glue => Some("payload with drop glue"),
+    }
+}
+
+fn handler_(ix: &Names, w: &mut Writer, h: &HandlerDecl) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    let at = h.line;
+    if !h.tparams.is_empty() || !h.effect_args.is_empty() { reject("generic `handler`", at) };
+    w.tparams = h.tparams.clone();
+    // The root supplies its effect (W-Root clause 6), which the model's root does not have.
+    if let Some(f) = h.foreign {
+        reject(if f is Foreign::Link { "`link` handler" } else { "`model` handler" }, at)
+    };
+    // It owns a region of its own, released with it, which the model does not make.
+    let attrs = &h.attrs;
+    if h.effect.eq_str("Alloc") && attrs.region_from.is_none() {
+        reject("`Alloc` handler without `region`", at)
+    };
+    if attrs.policy is Policy::Strict { reject("`strict` handler", at) };
+    if attrs.dispatch is Dispatch::Cross { reject("`cross` handler", at) };
+    if attrs.fix { reject("`fix` handler", at) };
+    if !(attrs.destr is Destr::Forget) { reject("handler destruction kind", at) };
+    // The owner owns the instance's region `_` (R-Home), which the model does not resolve.
+    for f in &h.fields {
+        if find(ix, &f.ty, true).is_some() {
+            reject("handler field holding a tracked or pool owner", f.line);
+            break
+        }
+    };
+    w.out.open(b'{');
+    w.out.field("name", &h.name);
+    w.out.key("caps");
+    cap_params(ix, w, &h.caps);
+    if let Some(f) = h.fields.iter().find(|f| names_storage(&f.ty)) {
+        reject("`Mem` or `Layout` in a handler field", f.line)
+    };
+    w.out.key("fields");
+    params(ix, w, &h.fields);
+    w.out.key("mutFields");
+    w.out.open(b'[');
+    for f in &h.fields { if f.mutable { w.out.str(f.name.as_bytes()) } };
+    w.out.close(b']');
+    w.out.key("effect");
+    effect_name(ix, w, &h.effect, at);
+    w.out.key("shared");
+    w.out.bool(attrs.recv is Recv::Shared);
+    w.out.key("regionFrom");
+    w.out.maybe(&attrs.region_from);
+    let outer = w.scope.len();
+    w.brings(&h.caps);
+    w.out.key("clauses");
+    w.out.open(b'[');
+    for c in &h.clauses {
+        w.out.open(b'{');
+        w.out.key("kind");
+        w.out.word(kind_name(c.kind));
+        w.out.field("op", &c.op);
+        w.out.key("params");
+        w.resizing = is_allocator(&h.effect) && c.op.eq_str("resize");
+        params(ix, w, &c.params);
+        w.resizing = false;
+        w.out.key("cont");
+        if let Some(k) = &c.cont { binder(ix, k, c.line) };
+        w.out.maybe(&c.cont);
+        w.out.key("body");
+        block(ix, w, &c.body, c.line);
+        w.line(ix, "line", c.line);
+        w.out.close(b'}')
+    };
+    w.out.close(b']');
+    w.out.key("finallyCap");
+    if let Some(c) = &h.finally_cap { binder(ix, c, at) };
+    w.out.maybe(&h.finally_cap);
+    w.out.key("finBody");
+    // The handler's own capability, never an allocator's.
+    if let Some(c) = &h.finally_cap {
+        w.scope.push(InScope { name: c.clone(), effect: h.effect.clone(), refuses: false })
+    };
+    match &h.finally {
+        Some(b) => {
+            block(ix, w, b, h.finally_line);
+            w.line(ix, "finLine", h.finally_line)
+        },
+        None => {
+            w.out.null();
+            none_line(w, "finLine")
+        },
+    };
+    w.scope.truncate(outer);
+    w.line(ix, "line", at);
+    w.out.close(b'}')
+}
+
+fn function(ix: &Names, w: &mut Writer, f: &FnDecl, of_std: Bool) with
+    Fragment,
+    Alloc,
+    Panic,
+    Throw<String>,
+{
+    let at = f.line;
+    w.in_main = f.name.eq_str("main");
+    if w.in_main && !f.tparams.is_empty() { reject("generic `main`", at) };
+    if f.limit.is_some() { reject("`within` limit", f.ret_line) };
+    // Only `main` has the root's signatures in the model.
+    if f.test { reject("`#[test]` function", at) };
+    // Its body may run code of std at compile time, which the model does not judge; std's own does not
+    // leave std, and no `const` of the program's reaches it.
+    if f.evaluable is Evaluable::Declared && !of_std { reject("`const fn`", at) };
+    if f.export.is_some() { reject("`export`", at) };
+    if f.promised { reject("`unsafe fn`", at) };
+    if let Some(r) = f.requires.first() { reject("`requires` clause", r.line) };
+    if let Some(e) = f.ensures.first() { reject("`ensures` clause", e.fact.line) };
+    w.owner_params.clear();
+    for p in &f.params { if lends_unbranded(&p.ty) { w.owner_params.push(p.name.clone()) } };
+    w.regions.clear();
+    w.out.open(b'{');
+    w.out.field("name", &f.name);
+    w.out.key("isPub");
+    w.out.bool(f.public);
+    w.out.key("tparams");
+    tparams(ix, w, &f.tparams, &f.caps);
+    w.tparams = f.tparams.clone();
+    w.out.key("caps");
+    cap_params(ix, w, &f.caps);
+    w.out.key("regions");
+    w.out.open(b'[');
+    for p in &f.tparams { if p.bound.sort is ParamSort::Region { lined(ix, w, &p.name, p.line) } };
+    w.out.close(b']');
+    regions_outside(ix, f);
+    w.out.key("params");
+    params(ix, w, &f.params);
+    w.out.key("ret");
+    ty(ix, w, &f.ret, f.ret_line);
+    w.line(ix, "retLine", f.ret_line);
+    w.caps.clear();
+    for c in &f.caps { w.caps.push(c.name.clone()) };
+    w.cap_uses = 0;
+    w.installs = false;
+    w.out.key("body");
+    let outer = w.scope.len();
+    w.brings(&f.caps);
+    block(ix, w, &f.body, at);
+    w.scope.truncate(outer);
+    // One that a type or a capability names is instantiated at each call (R-Home clauses 4 and 6),
+    // which the model does not state.
+    for p in &f.tparams {
+        if !(p.bound.sort is ParamSort::Region) { continue };
+        let named = w.regions.contains(&p.name)
+            || f.caps.iter().any(|c| c.region == Some(p.name.clone()));
+        if named {
+            reject("region parameter named in its function", p.line);
+            break
+        }
+    };
+    // Each use of a capability that may move the task is judged by what is live after it (R-Migrate),
+    // which the model does not state: a second use, or a handler installed.
+    if f.public && (1 < w.cap_uses || w.installs) {
+        if let Some(c) = f.caps.iter().find(
+            |c| c.bound.opt_in.iter().any(|o| o is BoundOptIn::Migrates),
+        ) {
+            reject("`pub` fn whose bound needs R-Migrate", c.line)
+        }
+    };
+    w.line(ix, "line", at);
+    w.out.close(b'}');
+    w.in_main = false;
+    w.owner_params.clear()
+}
+
+// Tells of `f`'s signature the regions the model does not follow.
+fn regions_outside(ix: &Names, f: &FnDecl) with Fragment, Alloc, Panic {
+    // The model has no line of a parameter, and tells what is wrong with its home at the function's.
+    let line = ix.line(f.line);
+    if let Some(p) = f.params.iter().find(|p| ix.line(p.line) != line && writes_home(&p.ty, None)) {
+        reject("a home on a parameter written on its own line", p.line)
+    };
+    let owners: Buf<String> = Buf::new();
+    for p in &f.params {
+        let owner = match &p.ty {
+            Ty::Owner(_, _, _) => true,
+            Ty::Borrow(_, u, _) => **u is Ty::Owner(_, _, _),
+            _ => false,
+        };
+        if owner { owners.push(p.name.clone()) }
+    };
+    let homed = f.params.iter().any(|p| writes_home(&p.ty, Some(&owners)));
+    if homed || writes_home(&f.ret, Some(&owners)) {
+        reject("a home at an owner parameter's region", f.line)
+    };
+    if region_beside_borrow(ix, &f.params, false) {
+        reject("a parameter naming a region beside a borrow (R-Spawn clause 15)", f.line)
+    }
+}
+
+// A function's type parameters, but those that are regions.
+fn tparams(ix: &Names, w: &mut Writer, ps: &Buf<TypeParam>, caps: &Buf<CapParam>) with
+    Fragment,
+    Alloc,
+    Panic,
+{
+    for p in ps {
+        if p.bound.sort is ParamSort::Region { continue };
+        if p.bound.fix { reject("`fix` type parameter", p.line) };
+        if p.bound.owned { reject("`owned` bound", p.line) };
+        if p.bound.reflect.is_some() { reject("`reflect` bound", p.line) };
+        if !p.bound.canon.is_empty() { reject("`canon` bound", p.line) };
+        if p.default.is_some() { reject("type parameter default", p.line) };
+        let Some(ds) = &p.bound.drops else { continue };
+        for d in ds {
+            match caps.iter().find(|c| c.name == *d) {
+                None => reject("`drops` naming no capability parameter", p.line),
+                // It frees a region (R-DropRow clause 14), which the model does not state.
+                Some(c) if is_allocator(&c.effect) => {
+                    reject("`drops` naming an allocator capability", p.line)
+                },
+                Some(_) => (),
+            }
+        }
+    };
+    w.out.open(b'[');
+    for p in ps { if p.bound.sort is ParamSort::Type { tparam(ix, w, p) } };
+    w.out.close(b']')
+}
+
+fn cap_params(ix: &Names, w: &mut Writer, cs: &Buf<CapParam>) with Fragment, Alloc, Panic {
+    w.out.open(b'[');
+    for c in cs {
+        if c.reserve { reject("reserved capability parameter", c.line) };
+        if !c.effect_args.is_empty() { reject("generic capability parameter", c.line) };
+        binder(ix, &c.name, c.line);
+        w.out.open(b'{');
+        w.out.field("name", &c.name);
+        w.out.key("effect");
+        effect_name(ix, w, &c.effect, c.line);
+        w.out.key("bound");
+        bound(ix, w, &c.bound, c.line);
+        w.line(ix, "line", c.line);
+        w.out.key("region");
+        w.out.maybe(&c.region);
+        w.out.close(b'}')
+    };
+    w.out.close(b']')
+}
+
+// The bound of the capability parameter at `at`.
+fn bound(ix: &Names, w: &mut Writer, b: &BoundDecl, at: u32) with Fragment, Alloc, Panic {
+    if !b.inside.is_empty() { reject("bound component `inside`", at) };
+    let row: Buf<String> = Buf::new();
+    if let Some(atoms) = &b.row {
+        for a in atoms {
+            match a {
+                // A row of the model has no ground atom.
+                BoundRowAtom::Name(n) if GROUND.iter().any(|g| n.eq_str(*g)) => {
+                    reject(f"ground atom `{n}` in a bound row", at)
+                },
+                BoundRowAtom::Name(n) => row.push(n.clone()),
+                BoundRowAtom::Rest(_, _) => reject(f"wildcard `{In(a)}` in a bound row", at),
+            }
+        }
+    };
+    w.out.open(b'{');
+    w.out.key("kinds");
+    w.out.open(b'[');
+    for k in &b.kinds {
+        w.out.open(b'[');
+        w.out.str(k.op.as_bytes());
+        w.out.word(kind_name(k.kind));
+        w.out.close(b']')
+    };
+    w.out.close(b']');
+    w.out.key("attrs");
+    w.out.open(b'[');
+    for a in &b.attrs {
+        match a {
+            BoundAttr::Portable => reject("bound attribute `portable`", at),
+            BoundAttr::Unpinned => reject("bound attribute `unpinned`", at),
+            BoundAttr::Any => w.out.word("any"),
+            BoundAttr::Shared => w.out.word("shared"),
+            BoundAttr::Local => w.out.word("local_"),
+            BoundAttr::Quiet => w.out.word("quiet"),
+            BoundAttr::Terminates => w.out.word("terminates"),
+            BoundAttr::Movable => w.out.word("movable"),
+            BoundAttr::Forget => w.out.word("forget"),
+        }
+    };
+    w.out.close(b']');
+    w.out.key("optIn");
+    if b.opt_in.is_empty() {
+        w.out.null()
+    } else {
+        w.out.open(b'[');
+        for o in &b.opt_in {
+            w.out.word(if o is BoundOptIn::Migrates { "migrates" } else { "cross" })
+        };
+        w.out.close(b']')
+    };
+    w.out.key("row");
+    if b.row.is_some() {
+        w.out.open(b'[');
+        for n in &row { w.out.str(n.as_bytes()) };
+        w.out.close(b']')
+    } else {
+        w.out.null()
+    };
+    w.out.key("line");
+    if b.written { w.out.line(ix.line(at)) } else { w.out.null() };
+    w.out.close(b'}')
+}
+
+// The parameters of a function or a clause, or a handler's fields.
+fn params(ix: &Names, w: &mut Writer, ps: &Buf<Param>) with Fragment, Alloc, Panic {
+    w.out.open(b'[');
+    for p in ps {
+        binder(ix, &p.name, p.line);
+        if p.out { reject("`&out` parameter", p.line) };
+        if p.keep { reject("`keep` parameter", p.line) };
+        w.out.open(b'{');
+        w.out.field("name", &p.name);
+        w.out.key("ty");
+        ty(ix, w, &p.ty, p.line);
+        w.out.close(b'}')
+    };
+    w.out.close(b']')
+}

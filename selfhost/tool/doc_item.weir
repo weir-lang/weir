@@ -1,0 +1,676 @@
+// What a surface module documents: its `pub` items, their members and its `impl` blocks, one table in
+// the order its page shows them. An entry is where its declaration stands in the tree; what is said
+// of it (its declaration, its doc comment, its anchor) is read from there when it is asked for, so
+// that a lookup among all of std reads the text of what it prints alone.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{DeriveId, Id, Table};
+use std::iter::{Iterator};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::str::{trim_text_end, trim_text_start};
+use std::string::{String, append_fmt};
+use std::test::{assert_eq};
+use surface::parse::{parse};
+use surface::token::{Sym, Tok};
+use surface::tree::{Id as At, Kind as Node, Tree};
+use surface::word::{Word};
+use tool::doc_comment::{Unjudged, comment, is_documented, module_comment};
+use word::{is_word};
+
+pub struct EntryId(u32): forget copy;
+
+impl Id for EntryId = DeriveId;
+
+impl Eq for EntryId = DeriveEq;
+
+pub enum Kind: forget copy {
+    Effect,
+    Op,
+    Limit,
+    Row,
+    Struct,
+    Field,
+    Enum,
+    Variant,
+    Fn,
+    Extern,
+    Handler,
+    Clause,
+    Trait,
+    TraitMethod,
+    // A named impl, an item.
+    Impl,
+    // An `impl` block: a member of its trait or type, else an item of its own.
+    Block,
+    Method,
+    Const,
+    // A built-in type's `#[builtin] type`.
+    Type,
+}
+
+impl Eq for Kind = DeriveEq;
+
+impl Kind {
+    // What an entry's heading and anchor start with.
+    pub fn word(self) -> Str {
+        match self {
+            Kind::Effect => "effect",
+            Kind::Op => "op",
+            Kind::Limit => "limit",
+            Kind::Row => "row",
+            Kind::Struct => "struct",
+            Kind::Field => "field",
+            Kind::Enum => "enum",
+            Kind::Variant => "variant",
+            Kind::Fn => "fn",
+            Kind::Extern => "extern",
+            Kind::Handler => "handler",
+            Kind::Clause => "clause",
+            Kind::Trait => "trait",
+            Kind::TraitMethod | Kind::Method => "method",
+            Kind::Impl | Kind::Block => "impl",
+            Kind::Const => "const",
+            Kind::Type => "type",
+        }
+    }
+
+    // Whether what it names is what a declaration's names link to.
+    pub fn names_a_type(self) -> Bool {
+        self is Kind::Effect
+            | Kind::Limit
+            | Kind::Row
+            | Kind::Struct
+            | Kind::Enum
+            | Kind::Handler
+            | Kind::Trait
+            | Kind::Type
+    }
+
+    // Whether it has parameters, and so is listed by its signature.
+    pub fn is_callable(self) -> Bool {
+        self is Kind::Fn
+            | Kind::Extern
+            | Kind::Handler
+            | Kind::Op
+            | Kind::TraitMethod
+            | Kind::Method
+    }
+
+    // Whether its declaration stands in its owner's, which lists it.
+    pub fn is_listed(self) -> Bool {
+        self is Kind::Field | Kind::Variant | Kind::Clause
+    }
+}
+
+// How an entry is named.
+enum Name: forget copy {
+    // By bytes `lo..hi` of the source; a block by the first name of its type.
+    Source(u32, u32),
+    // `[T]`, whose methods are `Slice`'s.
+    Slice,
+    // `..c`, a handler's other clauses.
+    Rest,
+}
+
+pub struct Entry: forget copy {
+    pub kind: Kind,
+    // Its declaration.
+    pub node: At,
+    pub up: Option<EntryId>,
+    name: Name,
+    // Which of the page's blocks of the same words it is, from 1.
+    nth: u32,
+    // The entry past its members and theirs, which follow it.
+    end: usize,
+}
+
+pub struct Module {
+    // `std::buf`.
+    pub path: Buf<u8>,
+    pub text: Buf<u8>,
+    pub tree: Tree,
+    entries: Table<EntryId, Entry>,
+}
+
+pub struct Entries: forget {
+    rows: &[Entry],
+    at: usize,
+    end: usize,
+}
+
+impl Iterator for Entries {
+    type Item = EntryId;
+
+    fn next(&mut self) -> Option<EntryId> {
+        let (rows, i) = (self.rows, self.at);
+        if self.end <= i { return None };
+        self.at = rows.get(i)?.end;
+        EntryId::of(i)
+    }
+}
+
+impl Module {
+    // The module `path` of text `text`, `tree` being its tree.
+    pub fn of(path: Buf<u8>, text: Buf<u8>, tree: Tree) -> Module with Alloc, Panic {
+        let entries = read(&tree, &text);
+        Module { path, text, tree, entries }
+    }
+
+    // The entries of the module itself, or of what `e` holds.
+    pub fn items(&self) -> Entries {
+        Entries { rows: self.entries.as_slice(), at: 0, end: self.entries.len() }
+    }
+
+    pub fn members(&self, e: EntryId) -> Entries with Panic {
+        Entries { rows: self.entries.as_slice(), at: e.index() + 1, end: self.at(e).end }
+    }
+
+    pub fn at(&self, e: EntryId) -> Entry with Panic {
+        *self.entries.at(e)
+    }
+
+    pub fn kind(&self, e: EntryId) -> Kind with Panic {
+        self.at(e).kind
+    }
+
+    // Its own name: `push`, `Buf`; a block's is its type's.
+    pub fn name(&self, e: EntryId) -> &[u8] with Panic {
+        match self.at(e).name {
+            Source(lo, hi) => &self.text[usize::from(lo)..usize::from(hi)],
+            Slice => b"Slice",
+            Rest => b"..",
+        }
+    }
+
+    // The name of what holds it, empty for an item.
+    pub fn owner(&self, e: EntryId) -> &[u8] with Panic {
+        match self.at(e).up {
+            Some(up) => self.name(up),
+            None => b"",
+        }
+    }
+
+    // Its doc comment, empty where it has none.
+    pub fn doc(&self, e: EntryId) -> Buf<u8> with Alloc, Panic {
+        let Entry { node, name, .. } = self.at(e);
+        let doc = comment(&self.tree, &self.text, node);
+        if doc.is_empty() && name is Name::Rest {
+            doc.extend_from_str("every other operation, passed on to it.")
+        };
+        doc
+    }
+
+    // The `//!` comment.
+    pub fn own_doc(&self) -> Buf<u8> with Alloc, Panic {
+        module_comment(&self.tree, &self.text)
+    }
+
+    pub fn is_builtin(&self, e: EntryId) -> Bool with Panic {
+        self.tree.nodes(self.at(e).node).any(|a| {
+            self.tree.is(a, Node::ItemAttr) && self.tree.attr(a) == Some(Word::Builtin)
+        })
+    }
+
+    // An op's control kind.
+    pub fn control(&self, e: EntryId) -> Str with Panic {
+        for t in self.tree.tokens(self.at(e).node) {
+            if let Some(Tok::Kw(w)) = self.tree.tok(t) {
+                if w.is_control_kind() { return w.text() }
+            };
+            break
+        };
+        "tail"
+    }
+
+    // Its id on the page: `method.Buf.push`; a block's is its header's words.
+    pub fn anchor(&self, e: EntryId) -> Buf<u8> with Alloc, Panic {
+        let Entry { kind, nth, name, .. } = self.at(e);
+        if kind == Kind::Block { return numbered(words(&self.decl(e)), nth) };
+        let out: Buf<u8> = Buf::new();
+        out.extend_from_str(kind.word());
+        out.push(b'.');
+        self.put_owners(e, &mut out);
+        if name is Name::Rest {
+            out.extend_from_str("rest")
+        } else {
+            out.extend_from_slice(self.name(e))
+        };
+        out
+    }
+
+    // Appends the names of what holds `e`, a `.` after each. What holds a block is not named.
+    fn put_owners(&self, e: EntryId, out: &mut Buf<u8>) with Alloc, Panic {
+        let up = self.at(e).up ?? return;
+        if self.kind(up) != Kind::Block { self.put_owners(up, &mut *out) };
+        out.extend_from_slice(self.name(up));
+        out.push(b'.')
+    }
+
+    // Its declaration as it is written, without comments and inline hints, cut before a body: of a
+    // block, its header.
+    pub fn decl(&self, e: EntryId) -> Buf<u8> with Alloc, Panic {
+        let Entry { kind, node, .. } = self.at(e);
+        let (tree, text) = (&self.tree, self.text.as_bytes());
+        match kind {
+            Kind::Struct => {
+                let out = struct_decl(tree, text, node);
+                if let Some(glue) = tree.child(node, Node::DropGlue) {
+                    let end = match tree.child(glue, Node::Block) {
+                        Some(b) => tree.lo(b),
+                        None => tree.hi(glue),
+                    };
+                    out.push(b' ');
+                    out.extend_from_slice(&written(tree, text, glue, end))
+                };
+                out
+            },
+            Kind::Variant => match (brace(tree, node), tree.child(node, Node::Param)) {
+                (Some(open), Some(_)) => {
+                    let out = written(tree, text, node, tree.lo(open));
+                    out.extend_from_str(" { ");
+                    let first = true;
+                    for f in tree.nodes(node) {
+                        if !tree.is(f, Node::Param) { continue };
+                        if !first { out.extend_from_str(", ") };
+                        first = false;
+                        out.extend_from_slice(&written(tree, text, f, tree.hi(f)))
+                    };
+                    out.extend_from_str(" }");
+                    out
+                },
+                _ => written(tree, text, node, tree.hi(node)),
+            },
+            _ => written(tree, text, node, cut(tree, node)),
+        }
+    }
+}
+
+// Whether `n` is written `pub`.
+fn is_public(tree: &Tree, n: At) -> Bool with Panic {
+    for t in tree.tokens(n) { return tree.tok(t) is Some(Tok::Kw(Word::Pub)) };
+    false
+}
+
+// The first identifier `n` holds itself: what a member is named by.
+fn named(tree: &Tree, n: At) -> Name with Panic {
+    for t in tree.tokens(n) {
+        if tree.tok(t) is Some(Tok::Ident(_)) { return Name::Source(tree.lo(t), tree.hi(t)) }
+    };
+    Name::Source(0, 0)
+}
+
+// The first name beneath the child of `n` of kind `k`.
+fn first_name(tree: &Tree, n: At, k: Node) -> Option<(u32, u32)> with Panic {
+    for t in tree.leaves(tree.child(n, k)?) {
+        if tree.tok(t) is Some(Tok::Ident(_) | Tok::Kw(_)) { return Some((tree.lo(t), tree.hi(t))) }
+    };
+    None
+}
+
+// The type an `impl` is of, by its first name.
+fn type_name(tree: &Tree, n: At) -> Name with Panic {
+    let ty = tree.child(n, Node::Ty) ?? return Name::Source(0, 0);
+    let (first, semi) = (None, false);
+    for t in tree.tokens(ty) {
+        let s = tree.tok(t);
+        if first.is_none() { first = s };
+        semi |= s is Some(Tok::Sym(Sym::Semi))
+    };
+    if first is Some(Tok::Sym(Sym::LBracket)) && !semi { return Name::Slice };
+    let (lo, hi) = first_name(tree, n, Node::Ty) ?? (0, 0);
+    Name::Source(lo, hi)
+}
+
+fn bytes(text: &[u8], name: Name) -> &[u8] with Panic {
+    match name {
+        Source(lo, hi) => &text[usize::from(lo)..usize::from(hi)],
+        Slice => b"Slice",
+        Rest => b"..",
+    }
+}
+
+struct Block: forget copy {
+    node: At,
+    ty: Name,
+    nth: u32,
+    // The item it is shown under, or past them all.
+    owner: usize,
+}
+
+fn read(tree: &Tree, text: &[u8]) -> Table<EntryId, Entry> with Alloc, Panic {
+    let root = tree.root();
+    // An `impl` whose trait or type is private to the module is no part of its interface.
+    let private: HashSet<&[u8]> = HashSet::new();
+    for n in tree.nodes(root) {
+        let k = tree.kind(n) ?? continue;
+        if k != Node::Impl && is_documented(k) && !is_public(tree, n) {
+            private.insert(bytes(text, named(tree, n)));
+        }
+    };
+    let (items, blocks): (Buf<(Kind, At)>, Buf<Block>) = (Buf::new(), Buf::new());
+    for n in tree.nodes(root) {
+        let k = tree.kind(n) ?? continue;
+        if k != Node::Impl {
+            if is_documented(k) && is_public(tree, n) { items.push((item_kind(k), n)) }
+        } else if names_one(tree, text, n, &private) {
+            continue
+        } else if tree.child(n, Node::ImplName).is_some() {
+            items.push((Kind::Impl, n))
+        } else if tree.child(n, Node::ImplTrait).is_some()
+            || tree.nodes(n).any(|m| is_published(tree, m))
+        {
+            blocks.push(Block { node: n, ty: type_name(tree, n), nth: 1, owner: 0 })
+        }
+    };
+    place(tree, text, &items, &mut blocks);
+    let out: Table<EntryId, Entry> = Table::new();
+    let next = 0;
+    for &(kind, n) in &items, i in 0.. {
+        let e = open(&mut out, kind, n, item_name(tree, n, kind), None);
+        members(tree, &mut out, e, kind, n);
+        while next < blocks.len() && blocks[next].owner == i {
+            block(tree, &mut out, blocks[next], Some(e));
+            next += 1
+        };
+        close(&mut out, e)
+    };
+    while next < blocks.len() {
+        block(tree, &mut out, blocks[next], None);
+        next += 1
+    };
+    out
+}
+
+fn item_kind(k: Node) -> Kind {
+    match k {
+        Node::Effect => Kind::Effect,
+        Node::LimitItem => Kind::Limit,
+        Node::RowItem => Kind::Row,
+        Node::Struct => Kind::Struct,
+        Node::Enum => Kind::Enum,
+        Node::Fn => Kind::Fn,
+        Node::BuiltinType => Kind::Type,
+        Node::Extern => Kind::Extern,
+        Node::Handler => Kind::Handler,
+        Node::Trait => Kind::Trait,
+        _ => Kind::Const,
+    }
+}
+
+fn item_name(tree: &Tree, n: At, kind: Kind) -> Name with Panic {
+    if kind != Kind::Impl { return named(tree, n) };
+    let (lo, hi) = first_name(tree, n, Node::ImplName) ?? (0, 0);
+    Name::Source(lo, hi)
+}
+
+// Whether the trait or the type of the `impl` `n` names one of `private`.
+fn names_one(tree: &Tree, text: &[u8], n: At, private: &HashSet<&[u8]>) -> Bool with Panic {
+    for k in [Node::ImplTrait, Node::Ty] {
+        for t in tree.leaves(tree.child(n, k) ?? continue) {
+            if tree.tok(t) is Some(Tok::Ident(_)) && private.contains(&tree.text(text, t)) {
+                return true
+            }
+        }
+    };
+    false
+}
+
+// Whether `m` is a constant or a method an `impl` block publishes.
+fn is_published(tree: &Tree, m: At) -> Bool with Panic {
+    tree.kind(m) is Some(Node::Const | Node::ImplMethod) && is_public(tree, m)
+}
+
+// Numbers the blocks whose headers have the same words, and puts them in the order of the items they
+// are shown under: the trait, else the type, where the module declares it.
+fn place(tree: &Tree, text: &[u8], items: &[(Kind, At)], blocks: &mut Buf<Block>) with
+    Alloc,
+    Panic,
+{
+    let (traits, types): (
+        HashMap<&[u8], usize>,
+        HashMap<&[u8], usize>,
+    ) = (HashMap::new(), HashMap::new());
+    let taken: HashSet<Buf<u8>> = HashSet::new();
+    for &(kind, n) in items, i in 0.. {
+        let name = bytes(text, item_name(tree, n, kind));
+        match kind {
+            Kind::Trait => {
+                traits.insert(name, i);
+            },
+            Kind::Struct | Kind::Enum | Kind::Type => {
+                types.insert(name, i);
+            },
+            Kind::Impl => {
+                let anchor: Buf<u8> = Buf::from_slice(b"impl.");
+                anchor.extend_from_slice(name);
+                taken.insert(anchor);
+            },
+            _ => (),
+        }
+    };
+    for b in &mut *blocks {
+        let of = words(&written(tree, text, b.node, cut(tree, b.node)));
+        while !taken.insert(numbered(of.clone(), b.nth)) { b.nth += 1 };
+        let under = match first_name(tree, b.node, Node::ImplTrait) {
+            Some((lo, hi)) => traits.get(&bytes(text, Name::Source(lo, hi))).copied(),
+            None => None,
+        };
+        b.owner = under.or(types.get(&bytes(text, b.ty)).copied()) ?? items.len()
+    };
+    blocks.sort_by_key(|b| b.owner)
+}
+
+// The words of a header, joined by `.`.
+fn words(header: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let within = false;
+    for &c in header {
+        if is_word(c) {
+            if !within && !out.is_empty() { out.push(b'.') };
+            out.push(c)
+        };
+        within = is_word(c)
+    };
+    out
+}
+
+fn numbered(anchor: Buf<u8>, nth: u32) -> Buf<u8> with Alloc {
+    if 1 < nth { append_fmt(&mut anchor, f"-{nth}") };
+    anchor
+}
+
+// Adds an entry, which holds those added before it is closed.
+fn open(
+    out: &mut Table<EntryId, Entry>,
+    kind: Kind,
+    node: At,
+    name: Name,
+    up: Option<EntryId>,
+) -> EntryId with Alloc, Panic {
+    out.push(Entry { kind, node, up, name, nth: 1, end: out.len() + 1 })
+}
+
+fn close(out: &mut Table<EntryId, Entry>, e: EntryId) with Panic {
+    let end = out.len();
+    out.at_mut(e).end = end
+}
+
+fn block(tree: &Tree, out: &mut Table<EntryId, Entry>, b: Block, up: Option<EntryId>) with
+    Alloc,
+    Panic,
+{
+    let e = open(&mut *out, Kind::Block, b.node, b.ty, up);
+    out.at_mut(e).nth = b.nth;
+    if tree.child(b.node, Node::ImplTrait).is_none() {
+        for m in tree.nodes(b.node) {
+            if !is_published(tree, m) { continue };
+            let kind = if tree.is(m, Node::Const) { Kind::Const } else { Kind::Method };
+            open(&mut *out, kind, m, named(tree, m), Some(e));
+        }
+    };
+    close(&mut *out, e)
+}
+
+// Adds what item `e`, `n` in the tree, declares.
+fn members(tree: &Tree, out: &mut Table<EntryId, Entry>, e: EntryId, of: Kind, n: At) with
+    Alloc,
+    Panic,
+{
+    let kinds: &[(Node, Kind)] = match of {
+        Kind::Effect => &[(Node::Op, Kind::Op)],
+        // The methods an `impl` writes, then those the trait gives it.
+        Kind::Trait => &[
+            (Node::TraitMethod, Kind::TraitMethod),
+            (Node::ImplMethod, Kind::TraitMethod),
+        ],
+        Kind::Struct => &[(Node::Param, Kind::Field)],
+        Kind::Enum => &[(Node::Variant, Kind::Variant)],
+        Kind::Handler => &[(Node::Clause, Kind::Clause), (Node::Forward, Kind::Clause)],
+        _ => return,
+    };
+    for &(node, kind) in kinds {
+        for m in tree.nodes(n) {
+            if !tree.is(m, node) || (kind == Kind::Field && !is_public(tree, m)) { continue };
+            let name = if node == Node::Forward { Name::Rest } else { named(tree, m) };
+            let x = open(&mut *out, kind, m, name, Some(e));
+            // Of a variant's fields, those a doc comment says more of.
+            if kind == Kind::Variant {
+                for f in tree.nodes(m) {
+                    if tree.is(f, Node::Param) && tree.docs(f).next().is_some() {
+                        open(&mut *out, Kind::Field, f, named(tree, f), Some(x));
+                    }
+                };
+                close(&mut *out, x)
+            }
+        }
+    }
+}
+
+// The `{` that `n` holds itself.
+fn brace(tree: &Tree, n: At) -> Option<At> with Panic {
+    symbol(tree, n, Sym::LBrace)
+}
+
+fn symbol(tree: &Tree, n: At, s: Sym) -> Option<At> with Panic {
+    for t in tree.tokens(n) { if tree.tok(t).map_or(false, |t| t.is_sym(s)) { return Some(t) } };
+    None
+}
+
+// Where a declaration ends: before a function's or a clause's body, a struct's drop glue, a handler's
+// or an `impl`'s members.
+fn cut(tree: &Tree, n: At) -> u32 with Panic {
+    let end = match tree.kind(n) {
+        Some(Node::Fn | Node::ImplMethod | Node::Extern | Node::Clause) => {
+            let body: Option<At> = None;
+            for c in tree.nodes(n) { if tree.is(c, Node::Block) { body = Some(c) } };
+            body
+        },
+        Some(Node::Struct) => tree.child(n, Node::DropGlue),
+        Some(Node::Handler | Node::Impl) => brace(tree, n),
+        _ => None,
+    };
+    match end {
+        Some(at) => tree.lo(at),
+        None => tree.hi(n),
+    }
+}
+
+// A struct's declaration with its `pub` fields alone, saying where it has others.
+fn struct_decl(tree: &Tree, text: &[u8], n: At) -> Buf<u8> with Alloc, Panic {
+    let field = |c: At| tree.is(c, Node::Param) || tree.is(c, Node::TupleField);
+    let hidden = false;
+    for c in tree.nodes(n) { hidden |= field(c) && !is_public(tree, c) };
+    let end = cut(tree, n);
+    if !hidden { return written(tree, text, n, end) };
+    // `struct N(pub A, _);`
+    if let (Some(from), Some(to)) = (symbol(tree, n, Sym::LParen), symbol(tree, n, Sym::RParen)) {
+        let out = written(tree, text, n, tree.lo(from));
+        out.push(b'(');
+        let first = true;
+        for c in tree.nodes(n) {
+            if !field(c) { continue };
+            if !first { out.extend_from_str(", ") };
+            first = false;
+            if is_public(tree, c) {
+                out.extend_from_slice(&written(tree, text, c, tree.hi(c)))
+            } else {
+                out.push(b'_')
+            }
+        };
+        out.push(b')');
+        out.extend_from_slice(trim_text_end(&text[usize::from(tree.hi(to))..usize::from(end)]));
+        return out
+    };
+    let from = brace(tree, n) ?? return written(tree, text, n, end);
+    let out = written(tree, text, n, tree.lo(from));
+    out.extend_from_str(" {");
+    for c in tree.nodes(n) {
+        if !field(c) || !is_public(tree, c) { continue };
+        out.extend_from_str("\n    ");
+        out.extend_from_slice(&written(tree, text, c, tree.hi(c)));
+        out.push(b',')
+    };
+    out.extend_from_str("\n    /* private fields */\n}");
+    out
+}
+
+// The text of `n` up to byte `end` without comments, inline hints, its own and its members', and the
+// lines they leave blank, indented as if its first line were not.
+fn written(tree: &Tree, text: &[u8], n: At, end: u32) -> Buf<u8> with Alloc, Panic {
+    let lo = tree.lo(n);
+    let hints: Buf<(u32, u32)> = Buf::new();
+    let keep_hint = |a: At| {
+        if tree.is(a, Node::ItemAttr) && tree.attr(a) is Some(Word::Inline | Word::Cold) {
+            hints.push((tree.lo(a), tree.hi(a)))
+        }
+    };
+    for c in tree.nodes(n) {
+        keep_hint(c);
+        for a in tree.nodes(c) { keep_hint(a) }
+    };
+    let kept: Buf<u8> = Buf::new();
+    for t in tree.leaves(n) {
+        let from = tree.lo(t);
+        if from < lo { continue };
+        if end <= from { break };
+        if tree.tok(t) is Some(Tok::LineComment | Tok::BlockComment | Tok::Doc(_)) { continue };
+        if hints.iter().any(|h| h.0 <= from && from < h.1) { continue };
+        kept.extend_from_slice(tree.text(text, t))
+    };
+    let start = usize::from(lo);
+    let indent = start - text[..start].rfind_byte(b'\n').map_or(0, |i| i +| 1);
+    let out: Buf<u8> = Buf::with_capacity(kept.len());
+    for line in kept.as_bytes().lines(), i in 0.. {
+        let line = trim_text_end(line);
+        if line.is_empty() { continue };
+        if !out.is_empty() { out.push(b'\n') };
+        let lead = if i == 0 { 0 } else { line.len() - trim_text_start(line).len() };
+        out.extend_from_slice(&line[lead.min(indent)..])
+    };
+    out
+}
+
+// The module `path` of text `text`, whatever errors it has.
+pub fn module(path: &[u8], text: Buf<u8>) -> Module with Alloc, Panic {
+    let tree = with Unjudged { parse(&text) };
+    Module::of(Buf::from_slice(path), text, tree)
+}
+
+#[test]
+fn entries_are_items_with_their_blocks() with Alloc, Panic {
+    let src = b"pub struct S {\n    pub a: Int,\n    b: Int,\n}\n\nstruct P {}\n\nimpl P {\n    pub fn no() {}\n}\n\npub trait T {\n    fn t(&self);\n}\n\nimpl T for S {\n    fn t(&self) {}\n}\n\nimpl S {\n    // why\n    #[inline]\n    pub fn new() -> S { S { a: 1, b: 2 } }\n    fn own() {}\n}\n\nimpl Str {\n    pub fn x(self) {}\n}\n";
+    let m = module(b"m", Buf::from_slice(src));
+    let shown = String::new();
+    for e in m.items() {
+        shown.push_fmt(f"{m.anchor(e)} [{m.decl(e)}]\n");
+        for x in m.members(e) {
+            shown.push_fmt(f"  {m.anchor(x)} [{m.decl(x)}]\n");
+            for y in m.members(x) { shown.push_fmt(f"    {m.anchor(y)} [{m.decl(y)}]\n") }
+        }
+    };
+    assert_eq(
+        shown.as_bytes(),
+        b"struct.S [pub struct S {\n    pub a: Int,\n    /* private fields */\n}]\n  field.S.a [pub a: Int]\n  impl.S [impl S]\n    method.S.new [pub fn new() -> S]\ntrait.T [pub trait T {\n    fn t(&self);\n}]\n  method.T.t [fn t(&self);]\n  impl.T.for.S [impl T for S]\nimpl.Str [impl Str]\n  method.Str.x [pub fn x(self)]\n",
+    )
+}

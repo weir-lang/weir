@@ -1,0 +1,528 @@
+// The files a command reads and writes, by any path, as an effect: `OnDisk` is the host's, and a
+// test installs `InMemory` over a `Tree` of its own. A path is what the user wrote or one made from
+// it, relative to the working directory unless it starts with `/`.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::error::{ErrorKind};
+use std::string::{Display, Fmt, String};
+use std::test::{assert, assert_eq, assert_ok};
+use std::utf8::{valid_up_to};
+use tool::os::{Open, Os, STAT, terminated};
+
+pub enum Kind: forget copy {
+    File,
+    Dir,
+    Link,
+    Other,
+}
+
+impl Eq for Kind = DeriveEq;
+
+impl Debug for Kind = DeriveDebug;
+
+pub struct Status: forget copy {
+    pub kind: Kind,
+    // The permission bits.
+    pub mode: u32,
+    pub owner: u32,
+    pub size: u64,
+    // When its bytes last changed, in nanoseconds.
+    pub changed: u64,
+}
+
+// A name of a directory, and what it is itself: a link is `Link`.
+pub struct Entry {
+    pub name: Buf<u8>,
+    pub kind: Kind,
+}
+
+pub effect Files {
+    // Appends the bytes of the file at `path`.
+    fn read_file(path: &[u8], to: &mut Buf<u8>) -> Result<Unit, ErrorKind>;
+    // Appends its last `n` bytes, or an `Err` where it has fewer.
+    fn read_tail(path: &[u8], n: usize, to: &mut Buf<u8>) -> Result<Unit, ErrorKind>;
+    // Makes the file, or empties it first.
+    fn write_file(path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind>;
+    // Puts `data` in the file's place whole or not at all, with the permissions it had. A link at
+    // `path` is replaced, not written through.
+    fn replace_file(path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind>;
+    // Of what a link names, or with `link` of the link itself.
+    fn status(path: &[u8], link: Bool) -> Result<Status, ErrorKind>;
+    // Appends the names in the directory, sorted.
+    fn list_dir(path: &[u8], to: &mut Buf<Entry>) -> Result<Unit, ErrorKind>;
+    // The absolute path with no link on it that `path` is.
+    fn real_path(path: &[u8]) -> Result<Buf<u8>, ErrorKind>;
+    // Makes the directory and each one missing above it, for this user alone.
+    fn make_dirs(path: &[u8]) -> Result<Unit, ErrorKind>;
+    // Makes a directory no other process has, for this user alone, and answers its path, which
+    // starts with `prefix`.
+    fn make_fresh_dir(prefix: &[u8]) -> Result<Buf<u8>, ErrorKind>;
+    fn set_mode(path: &[u8], mode: u32) -> Result<Unit, ErrorKind>;
+    fn rename_file(from: &[u8], to: &[u8]) -> Result<Unit, ErrorKind>;
+    // Removes a file, a link or an empty directory.
+    fn remove_file(path: &[u8]) -> Result<Unit, ErrorKind>;
+}
+
+// `e` as a message names a failure of the host: `No such file or directory (os error 2)`.
+pub struct Failure(pub ErrorKind): forget copy;
+
+impl Display for Failure {
+    fn fmt(&self) with Fmt {
+        match self.0.errno() {
+            Some(n) => f"{self.0} (os error {n})".fmt(),
+            None => self.0.fmt(),
+        }
+    }
+}
+
+// Why a file is not read as text.
+pub enum Unread: forget copy {
+    from Host(ErrorKind),
+    NoText,
+}
+
+impl Display for Unread {
+    fn fmt(&self) with Fmt {
+        match self {
+            Host(e) => Failure(*e).fmt(),
+            NoText => "stream did not contain valid UTF-8".fmt(),
+        }
+    }
+}
+
+// What is told of a file that is not read: `<path>: <why>`.
+pub fn unread(path: &[u8], why: Unread) -> String with Alloc {
+    String::from_fmt(f"{path}: {why}")
+}
+
+// The text of the file at `path`.
+pub fn read_text(path: &[u8]) -> Result<Buf<u8>, Unread> with Files, Alloc {
+    let b: Buf<u8> = Buf::new();
+    read_file(path, &mut b)?;
+    if valid_up_to(&b) < b.len() { Err(NoText) } else { Ok(b) }
+}
+
+pub fn is_dir(path: &[u8]) -> Bool with Files {
+    status(path, false) is Ok(Status { kind: Kind::Dir, .. })
+}
+
+pub fn is_file(path: &[u8]) -> Bool with Files {
+    status(path, false) is Ok(Status { kind: Kind::File, .. })
+}
+
+pub fn exists(path: &[u8]) -> Bool with Files {
+    status(path, false).is_ok()
+}
+
+// Removes `path` and, of a directory, all beneath it; what cannot be removed is left.
+pub fn remove_all(path: &[u8]) with Files, Alloc {
+    if status(path, true) is Ok(Status { kind: Kind::Dir, .. }) {
+        let entries: Buf<Entry> = Buf::new();
+        if list_dir(path, &mut entries).is_ok() {
+            for e in &entries { remove_all(&join(path, &e.name)) }
+        }
+    };
+    let _ = remove_file(path);
+}
+
+// `path` under the directory `dir`, or `path` itself where it is absolute or `dir` is empty.
+pub fn join(dir: &[u8], path: &[u8]) -> Buf<u8> with Alloc {
+    if dir.is_empty() || path.starts_with(b"/") { return Buf::from_slice(path) };
+    let out: Buf<u8> = Buf::from_slice(dir);
+    if !out.as_bytes().ends_with(b"/") { out.push(b'/') };
+    out.extend_from_slice(path);
+    out
+}
+
+// The directory the file at `path` is in, as written: empty for a bare name.
+pub fn parent(path: &[u8]) -> &[u8] {
+    match path.rsplit_once(b'/') {
+        Some((b"", _)) => b"/",
+        Some((dir, _)) => dir,
+        None => b"",
+    }
+}
+
+// The last component of `path`.
+pub fn file_name(path: &[u8]) -> &[u8] {
+    match path.rsplit_once(b'/') {
+        Some((_, name)) => name,
+        None => path,
+    }
+}
+
+// Where C's `struct statx` has each field, and its `st_mode`'s kinds.
+const UID: usize = 20;
+const MODE: usize = 28;
+const SIZE: usize = 40;
+const MTIME: usize = 112;
+const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+
+fn status_of(b: &[u8; STAT]) -> Status {
+    let mode = u32::from(b[MODE]) | u32::from(b[MODE + 1]) << 8;
+    let kind = match mode & S_IFMT {
+        S_IFREG => Kind::File,
+        S_IFDIR => Kind::Dir,
+        S_IFLNK => Kind::Link,
+        _ => Kind::Other,
+    };
+    Status {
+        kind,
+        mode: mode & 0o7777,
+        owner: number(b, UID, 4).wrap(),
+        size: number(b, SIZE, 8),
+        changed: number(b, MTIME, 8) *% 1_000_000_000 +% number(b, MTIME + 8, 4),
+    }
+}
+
+// The `n` bytes from `at` on, the lowest first.
+fn number(b: &[u8; STAT], at: usize, n: usize) -> u64 {
+    let w = 0u64;
+    for i in 0..n { w |= u64::from(b.get(at +% i).copied() ?? 0) << (8 *% i.wrap::<u32>() & 63) };
+    w
+}
+
+// `d_type`'s, which are `st_mode`'s kinds shifted.
+fn kind_of(d_type: u8) -> Kind {
+    match d_type {
+        8 => Kind::File,
+        4 => Kind::Dir,
+        10 => Kind::Link,
+        _ => Kind::Other,
+    }
+}
+
+// The host's files.
+pub handler OnDisk for Files with Os, Alloc {
+    fn read_file(path, to) {
+        let path = terminated(path);
+        let size = match status_at(&path, true) {
+            Ok(s) => usize::try_from(s.size) ?? 0,
+            Err(_) => 0,
+        };
+        let fd = open_file(&path, Open::Read)?;
+        let end = read_rest(fd, size, to);
+        close_fd(fd);
+        end
+    }
+    fn read_tail(path, n, to) {
+        let fd = open_file(&terminated(path), Open::Read)?;
+        let end = match seek_back(fd, n) {
+            Ok(_) => read_rest(fd, n, to),
+            Err(e) => Err(e),
+        };
+        close_fd(fd);
+        end
+    }
+    fn write_file(path, data) {
+        let fd = open_file(&terminated(path), Open::Write)?;
+        let r = write_whole(fd, data);
+        close_fd(fd);
+        r
+    }
+    fn replace_file(path, data) {
+        let to = terminated(path);
+        let beside = join(parent(path), b".");
+        beside.extend_from_slice(file_name(path));
+        beside.extend_from_str(".XXXXXX\0");
+        let mode = match status_at(&to, false) {
+            Ok(Status { kind: Kind::File, mode, .. }) => mode,
+            _ => 0o644,
+        };
+        let fd = open_new(&mut beside)?;
+        let wrote = write_whole(fd, data);
+        close_fd(fd);
+        if wrote.is_ok() { wrote = change_mode(&beside, mode) };
+        if wrote.is_ok() { wrote = move_path(&beside, &to) };
+        if wrote.is_err() {
+            let _ = remove_path(&beside);
+        };
+        wrote
+    }
+    fn status(path, link) {
+        status_at(&terminated(path), !link)
+    }
+    fn list_dir(path, to) {
+        let names: Buf<u8> = Buf::new();
+        entries(&terminated(path), &mut names)?;
+        let first = to.len();
+        let rest = names.as_bytes();
+        while let [kind, after @ ..] = rest {
+            let (name, next) = after.split_once(0) ?? break;
+            rest = next;
+            if name == b"." || name == b".." { continue };
+            to.push(Entry { name: Buf::from_slice(name), kind: kind_of(*kind) })
+        };
+        sort_entries(to, first);
+        Ok(())
+    }
+    fn real_path(path) {
+        let out: Buf<u8> = Buf::new();
+        resolve(&terminated(if path.is_empty() { b"." } else { path }), &mut out)?;
+        Ok(out)
+    }
+    fn make_dirs(path) {
+        for i in 1..path.len() {
+            if path[i] == b'/' {
+                // One that is there already fails, as the last one's failure tells.
+                let _ = make_dir(&terminated(&path[..i]), 0o700);
+            }
+        };
+        match make_dir(&terminated(path), 0o700) {
+            Err(AlreadyExists) => match status_at(&terminated(path), true)?.kind {
+                Kind::Dir => Ok(()),
+                _ => Err(AlreadyExists),
+            },
+            r => r,
+        }
+    }
+    fn make_fresh_dir(prefix) {
+        let path: Buf<u8> = Buf::from_slice(prefix);
+        path.extend_from_str("XXXXXX\0");
+        make_new_dir(&mut path)?;
+        path.pop();
+        Ok(path)
+    }
+    fn set_mode(path, mode) {
+        change_mode(&terminated(path), mode)
+    }
+    fn rename_file(from, to) {
+        move_path(&terminated(from), &terminated(to))
+    }
+    fn remove_file(path) {
+        remove_path(&terminated(path))
+    }
+}
+
+// How much is read at once.
+const CHUNK: usize = 65536;
+const SMALL: usize = 1024;
+
+fn status_at(path: &[u8], follow: Bool) -> Result<Status, ErrorKind> with Os {
+    let b = [0u8; STAT];
+    stat(path, follow, &mut b)?;
+    Ok(status_of(&b))
+}
+
+// Appends what is left of `fd`, of which `n` bytes are expected.
+fn read_rest(fd: i32, n: usize, to: &mut Buf<u8>) -> Result<Unit, ErrorKind> with Os, Alloc {
+    // The room of a read is written first, so it is little more than what is there. A file that
+    // tells no size, as those of `/proc`, is read by small steps.
+    let room = n.max(SMALL) +| 1;
+    loop {
+        let at = to.len();
+        match read_fd(fd, to.extend_zeroed(room)) {
+            Ok(n) => {
+                to.truncate(at +| n);
+                if n == 0 { return Ok(()) };
+                room = if n < room { SMALL } else { CHUNK }
+            },
+            Err(e) => {
+                to.truncate(at);
+                return Err(e)
+            },
+        }
+    }
+}
+
+fn write_whole(fd: i32, data: &[u8]) -> Result<Unit, ErrorKind> with Os {
+    let rest = data;
+    while !rest.is_empty() {
+        let n = write_fd(fd, rest)?;
+        if n == 0 { return Err(WriteZero) };
+        rest = if n < rest.len() { &rest[n..] } else { b"" }
+    };
+    Ok(())
+}
+
+fn sort_entries(to: &mut Buf<Entry>, from: usize) {
+    if from <= to.len() { (&mut to[from..]).sort_by(|a, b| a.name.as_bytes() < b.name.as_bytes()) }
+}
+
+// The files of a test: each by its absolute path, `/` the working directory. A directory is there
+// once made or once something is in it.
+pub struct Tree {
+    files: Buf<(Buf<u8>, Buf<u8>)>,
+    dirs: Buf<Buf<u8>>,
+}
+
+impl Tree {
+    pub fn new() -> Tree with Alloc {
+        Tree { files: Buf::new(), dirs: Buf::new() }
+    }
+
+    // Puts `text` at `path`.
+    pub fn put(&mut self, path: &[u8], text: &[u8]) with Alloc {
+        let path = absolute(path);
+        match self.place(&path) {
+            Some(i) if i < self.files.len() => self.files[i].1 = Buf::from_slice(text),
+            _ => self.files.push((path, Buf::from_slice(text))),
+        }
+    }
+
+    // The text at `path`, which must be there.
+    pub fn text(&self, path: &[u8]) -> &[u8] with Alloc, Panic {
+        let i = self.place(&absolute(path)).expect("no such file in the tree");
+        self.files[i].1.as_bytes()
+    }
+
+    fn place(&self, path: &[u8]) -> Option<usize> {
+        self.files.iter().position(|f| f.0.as_bytes() == path)
+    }
+
+    fn holds_dir(&self, path: &[u8]) -> Bool {
+        path == b"/"
+            || self.dirs.iter().any(|d| d.as_bytes() == path)
+            || self.files.iter().any(|f| beneath(&f.0, path).is_some())
+            || self.dirs.iter().any(|d| beneath(d, path).is_some())
+    }
+}
+
+// What of `path` is beneath the directory `dir`.
+pub fn beneath(path: &[u8], dir: &[u8]) -> Option<&[u8]> {
+    if dir == b"/" { return path.strip_prefix(b"/") };
+    path.strip_prefix(dir)?.strip_prefix(b"/")
+}
+
+// `path` from `/`, each `.` and `..` taken out.
+pub fn absolute(path: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for part in path.split(b'/') {
+        if part.is_empty() || part == b"." { continue };
+        if part == b".." {
+            out.truncate(out.as_bytes().rfind(b"/") ?? 0)
+        } else {
+            out.push(b'/');
+            out.extend_from_slice(part)
+        }
+    };
+    if out.is_empty() { out.push(b'/') };
+    out
+}
+
+pub handler InMemory(mut tree: &mut Tree) for Files with Alloc {
+    fn read_file(path, to) {
+        let path = absolute(path);
+        for f in &self.tree.files {
+            if f.0.as_bytes() == path.as_bytes() {
+                to.extend_from_slice(&f.1);
+                return Ok(())
+            }
+        };
+        Err(if self.tree.holds_dir(&path) { IsADirectory } else { NotFound })
+    }
+    fn read_tail(path, n, to) {
+        let path = absolute(path);
+        for f in &self.tree.files {
+            if f.0.as_bytes() != path.as_bytes() { continue };
+            let text = f.1.as_bytes();
+            if text.len() < n { return Err(InvalidInput) };
+            to.extend_from_slice(&text[text.len() - n..]);
+            return Ok(())
+        };
+        Err(NotFound)
+    }
+    fn write_file(path, data) {
+        self.tree.put(path, data);
+        Ok(())
+    }
+    fn replace_file(path, data) {
+        self.tree.put(path, data);
+        Ok(())
+    }
+    fn status(path, _link) {
+        let path = absolute(path);
+        if self.tree.place(&path).is_some() {
+            Ok(Status { kind: Kind::File, mode: 0o644, owner: 0, size: 0, changed: 0 })
+        } else if self.tree.holds_dir(&path) {
+            Ok(Status { kind: Kind::Dir, mode: 0o755, owner: 0, size: 0, changed: 0 })
+        } else {
+            Err(NotFound)
+        }
+    }
+    fn list_dir(path, to) {
+        let path = absolute(path);
+        if !self.tree.holds_dir(&path) { return Err(NotFound) };
+        let first = to.len();
+        for f in &self.tree.files {
+            if let Some(rest) = beneath(&f.0, &path) { note(to, first, rest, Kind::File) }
+        };
+        for d in &self.tree.dirs {
+            if let Some(rest) = beneath(d, &path) { note(to, first, rest, Kind::Dir) }
+        };
+        sort_entries(to, first);
+        Ok(())
+    }
+    fn real_path(path) {
+        let path = absolute(path);
+        if self.tree.place(&path).is_some() || self.tree.holds_dir(&path) {
+            Ok(path)
+        } else {
+            Err(NotFound)
+        }
+    }
+    fn make_dirs(path) {
+        self.tree.dirs.push(absolute(path));
+        Ok(())
+    }
+    fn make_fresh_dir(prefix) {
+        let path = absolute(prefix);
+        path.extend_from_str("fresh");
+        self.tree.dirs.push(path.clone());
+        Ok(path)
+    }
+    fn set_mode(_path, _mode) {
+        Ok(())
+    }
+    fn rename_file(from, to) {
+        let (from, to) = (absolute(from), absolute(to));
+        let moved = false;
+        for f in &mut self.tree.files {
+            if f.0.as_bytes() == from.as_bytes() {
+                f.0 = Buf::from_slice(&to);
+                moved = true
+            } else if let Some(rest) = beneath(&f.0, &from) {
+                f.0 = join(&to, rest);
+                moved = true
+            }
+        };
+        if moved { Ok(()) } else { Err(NotFound) }
+    }
+    fn remove_file(path) {
+        let path = absolute(path);
+        let n = self.tree.files.len() +| self.tree.dirs.len();
+        self.tree.files.retain(|f| f.0.as_bytes() != path.as_bytes());
+        self.tree.dirs.retain(|d| d.as_bytes() != path.as_bytes());
+        if self.tree.files.len() +| self.tree.dirs.len() < n { Ok(()) } else { Err(NotFound) }
+    }
+}
+
+// Adds the first component of `rest`, a path in the directory listed, unless it is there.
+fn note(to: &mut Buf<Entry>, from: usize, rest: &[u8], kind: Kind) with Alloc {
+    let (name, kind) = match rest.split_once(b'/') {
+        Some((name, _)) => (name, Kind::Dir),
+        None => (rest, kind),
+    };
+    if from <= to.len() && to[from..].iter().any(|e| e.name.as_bytes() == name) { return };
+    to.push(Entry { name: Buf::from_slice(name), kind })
+}
+
+#[test]
+fn a_tree_lists_its_directories() with Alloc, Panic {
+    let tree = Tree::new();
+    tree.put(b"a/b.weir", b"x");
+    tree.put(b"a/c/d.weir", b"y");
+    with InMemory(&mut tree);
+    let names: Buf<Entry> = Buf::new();
+    assert_ok(list_dir(b"./a", &mut names));
+    let shown = String::new();
+    for e in &names { shown.push_fmt(f"{e.name} {e.kind:?};") };
+    assert_eq(shown.as_bytes(), b"b.weir File;c Dir;");
+    assert(is_dir(b"a/c") && !is_dir(b"a/b.weir") && !exists(b"b"), "kinds");
+    assert_eq(assert_ok(real_path(b"a/../a/c")).as_bytes(), b"/a/c");
+    assert_eq(assert_ok(read_text(b"a/c/d.weir").ok().ok_or(())).as_bytes(), b"y");
+}

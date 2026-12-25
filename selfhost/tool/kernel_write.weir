@@ -1,0 +1,153 @@
+// What writing a program as Kernel W shares: where a construct outside it is told, and what the
+// writing keeps on the way. The layers above are kernel_ty.weir, kernel_expr.weir and
+// kernel_decl.weir.
+use std::buf::{Buf};
+use std::string::{Display, String};
+use ast::{CapParam, Ty, TypeParam};
+use tool::kernel_const::{Value, value_of};
+use tool::kernel_json::{Json};
+use tool::kernel_names::{Names, bound_refuses};
+
+// Who hears of what the model does not have: an export ends at the first construct outside the
+// fragment, a census notes it against the item it is in and goes on.
+pub effect Fragment {
+    // `what`, written at place `at`, is outside.
+    fallible fn outside(what: &String, at: u32);
+    // Item `i` is written from here, or with none what is in no item.
+    fallible fn enter(i: Option<usize>);
+    // The item being written names `n`.
+    fallible fn names(n: &String);
+}
+
+pub fn reject<T: Display>(what: &T, at: u32) with Fragment, Alloc {
+    outside(&String::from_fmt(what), at)
+}
+
+// A capability in scope: its effect, and whether its `alloc` may not be `tail`.
+pub struct InScope {
+    pub name: String,
+    pub effect: String,
+    pub refuses: Bool,
+}
+
+pub struct Writer {
+    pub out: Json,
+    // Of the program: whether it handles an allocator, has a capability with an `alloc` that may not
+    // be `tail`, bounds a capability's `row`, or has a struct with a `home` field.
+    pub allocates: Bool,
+    pub refuses_alloc: Bool,
+    pub bounds_row: Bool,
+    pub has_home: Bool,
+    // The places of the calls and `with`s that grow their capability's instances forever.
+    pub growing: Buf<u32>,
+    // Whether weir made a block that no place says the end of.
+    pub endless: Bool,
+    // Whether the check found nothing wrong, so that every `const` has a value.
+    pub clean: Bool,
+    // The `const`s that have none whatever their initialisers say.
+    pub valueless: Buf<String>,
+    // Of the item being written: its type parameters, its capability parameters, how many times its
+    // body names one and whether it installs a handler.
+    pub tparams: Buf<TypeParam>,
+    pub caps: Buf<String>,
+    pub cap_uses: u32,
+    pub installs: Bool,
+    pub in_main: Bool,
+    // Its parameters that borrow a tracked or pool owner without a brand, whose region weir names by
+    // the parameter and the model does not know.
+    pub owner_params: Buf<String>,
+    // The regions its types name.
+    pub regions: Buf<String>,
+    // Whether the parameters of an allocator's `resize` are being written, the one place for a
+    // `&mut Mem[_]`.
+    pub resizing: Bool,
+    pub scope: Buf<InScope>,
+}
+
+impl Writer {
+    pub fn new(ix: &Names, growing: Buf<u32>, clean: Bool, valueless: Buf<String>) -> Writer with
+        Alloc,
+    {
+        Writer {
+            valueless,
+            endless: false,
+            out: Json::new(),
+            allocates: ix.allocates(),
+            refuses_alloc: ix.refuses_alloc(),
+            bounds_row: ix.bounds_row(),
+            has_home: ix.has_home(),
+            growing,
+            clean,
+            tparams: Buf::new(),
+            caps: Buf::new(),
+            cap_uses: 0,
+            installs: false,
+            in_main: false,
+            owner_params: Buf::new(),
+            regions: Buf::new(),
+            resizing: false,
+            scope: Buf::new(),
+        }
+    }
+
+    // `"k":n`, the line of the place `at`.
+    pub fn line(&mut self, ix: &Names, k: Str, at: u32) with Alloc, Panic {
+        self.out.key(k);
+        self.out.line(ix.line(at))
+    }
+
+    // Opens the constructor `name` of an expression at `at`.
+    pub fn ctor(&mut self, ix: &Names, name: Str, at: u32) with Alloc, Panic {
+        self.out.ctor(name);
+        self.line(ix, "line", at)
+    }
+
+    // Counts a use of `n` where it is a capability parameter of the item.
+    pub fn uses(&mut self, n: &String) {
+        if self.caps.contains(n) { self.cap_uses +|= 1 }
+    }
+
+    // The innermost capability named `n`.
+    pub fn cap(&self, n: &String) -> Option<&InScope> {
+        self.scope.iter().rfind(|c| c.name == *n)
+    }
+
+    // Brings `cs` into scope. What is supplied for one may refuse an `alloc` where the bound says so
+    // or, but for `main`'s, which are the root's, where the program has a capability that does.
+    pub fn brings(&mut self, cs: &[CapParam]) with Alloc {
+        let open = !self.in_main && self.refuses_alloc;
+        for c in cs {
+            let refuses = open || bound_refuses(&c.bound);
+            self.scope.push(InScope { name: c.name.clone(), effect: c.effect.clone(), refuses })
+        }
+    }
+
+    // The type parameter `n` of the item.
+    pub fn tparam(&self, n: &String) -> Option<&TypeParam> {
+        self.tparams.iter().find(|p| p.name == *n)
+    }
+
+    // The value of the `const` `n`. One that only running its initialiser tells ends the work.
+    pub fn constant(&self, ix: &Names, n: &String) -> Value with
+        Alloc,
+        Panic,
+        Throw<String> migrates,
+    {
+        if self.valueless.contains(n) { return Value::Missing };
+        let v = value_of(ix, n);
+        if !(v is Value::Unknown) { return v };
+        if self.clean {
+            if let Some(c) = ix.const_named(n) {
+                if !(c.ty is Ty::Unit | Ty::Bool | Ty::Int | Ty::Str) { return Value::Other }
+            }
+        };
+        throw(String::from_fmt(f"the value of `const` `{n}`"))
+    }
+}
+
+// Tells the binder `n` where it is spelled like a variant or a `const`: W-Name clauses 4 and 6, which
+// the model does not state.
+pub fn binder(ix: &Names, n: &String, at: u32) with Fragment, Alloc, Panic {
+    if ix.variant_of(n).is_some() { reject(f"binder `{n}` spelled like a variant", at) };
+    if ix.const_named(n).is_some() { reject(f"binder `{n}` spelled like a `const`", at) }
+}

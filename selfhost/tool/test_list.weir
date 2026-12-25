@@ -1,0 +1,176 @@
+// The tests of a program: its `#[test]`s by the names their lines have, and whose they are. A
+// dependency's tests are its own to run.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use ast;
+use ast::{Item};
+use place::{Sources};
+use tool::files::{Files, file_name, parent};
+use tool::graph::{Graph};
+
+pub struct Test {
+    // Its Core W name.
+    pub name: Buf<u8>,
+    // As its line names it: its path, or in the entry its name alone.
+    pub shown: Buf<u8>,
+    // Its item among the program's.
+    pub item: usize,
+    // Why it does not run.
+    pub blocked: Option<String>,
+}
+
+// What a file of the program is.
+pub struct Home {
+    // Of the entry's package, or in none as the entry is.
+    pub own: Bool,
+    // The module's path.
+    pub module: Buf<u8>,
+}
+
+// What each file is, by its number.
+pub fn homes(of: &Sources, graph: &Graph) -> Buf<Home> with Files, Alloc, Panic {
+    let out: Buf<Home> = Buf::new();
+    // The entry's directory, and its package.
+    let (top, first): (Buf<u8>, Option<usize>) = (Buf::new(), None);
+    for i in 0..of.count() {
+        let s = of.at(u32::try_from(i).expect("few files"));
+        let path = s.name.as_bytes();
+        let stem = file_name(path);
+        stem = stem.strip_suffix(b".weir") ?? stem;
+        if s.library {
+            let module: Buf<u8> = Buf::from_slice(b"std");
+            for part in (path.strip_prefix(b"<std>/") ?? path).split(b'/') {
+                segment(&mut module, part.strip_suffix(b".weir") ?? part)
+            };
+            out.push(Home { own: false, module });
+            continue
+        };
+        let dir = real_path(parent(path)).unwrap_or_else(|_| Buf::new());
+        let node = innermost(graph, &dir);
+        if i == 0 {
+            top = dir.clone();
+            first = node
+        };
+        let module: Buf<u8> = Buf::new();
+        let beneath = match node {
+            Some(n) => {
+                module.extend_from_slice(&graph.nodes[n].package.name);
+                within(&dir, &graph.nodes[n].canon)
+            },
+            None => within(&dir, &top),
+        };
+        for part in (beneath ?? b"").split(b'/') {
+            if !part.is_empty() { segment(&mut module, part) }
+        };
+        segment(&mut module, stem);
+        out.push(Home { own: node == first, module })
+    };
+    out
+}
+
+// The package that the directory `dir` is in.
+fn innermost(graph: &Graph, dir: &[u8]) -> Option<usize> {
+    let best: Option<usize> = None;
+    let len = 0usize;
+    for n in &graph.nodes, i in 0.. {
+        if within(dir, &n.canon).is_some() && len <= n.canon.len() {
+            len = n.canon.len();
+            best = Some(i)
+        }
+    };
+    best
+}
+
+// What of `path` is in the directory `dir`: nothing of `dir` itself.
+fn within(path: &[u8], dir: &[u8]) -> Option<&[u8]> {
+    let rest = path.strip_prefix(dir)?;
+    if rest.is_empty() || dir.ends_with(b"/") { Some(rest) } else { rest.strip_prefix(b"/") }
+}
+
+fn segment(path: &mut Buf<u8>, name: &[u8]) with Alloc {
+    if !path.is_empty() { path.extend_from_str("::") };
+    path.extend_from_slice(name)
+}
+
+// The `#[test]`s of the program's own files, in its order.
+pub fn tests(core: &ast::Program, homes: &[Home]) -> Buf<Test> with Alloc, Panic {
+    let out: Buf<Test> = Buf::new();
+    for i in &core.items, item in 0.. {
+        let Item::Fn(f) = i else { continue };
+        if !f.test { continue };
+        let name: Buf<u8> = Buf::from_slice(f.name.as_bytes());
+        if !is_own(&name, homes) { continue };
+        out.push(Test { shown: path_of(&name, homes), name, item, blocked: None })
+    };
+    out
+}
+
+fn path(word: &[u8], home: usize, homes: &[Home]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = if home == 0 { Buf::new() } else { homes[home].module.clone() };
+    segment(&mut out, word);
+    out
+}
+
+// Whether the item whose Core W name is `name` is in one of the program's own files.
+pub fn is_own(name: &[u8], homes: &[Home]) -> Bool with Panic {
+    let (_, home) = parted(name, homes);
+    homes.len() <= home || homes[home].own
+}
+
+// How messages name the item whose Core W name is `name`.
+pub fn path_of(name: &[u8], homes: &[Home]) -> Buf<u8> with Alloc, Panic {
+    let (word, home) = parted(name, homes);
+    path(word, home, homes)
+}
+
+// A Core W name parted into the item's own and the file of its module, whose path it ends in, each
+// segment after `__`: the entry's where it ends in none.
+fn parted(name: &[u8], homes: &[Home]) -> (&[u8], usize) {
+    for h in homes, i in 0.. { if let Some(own) = before(name, &h.module) { return (own, i) } };
+    // That of a built-in function, in a module without a path.
+    (name.strip_suffix(b"__0") ?? name, 0)
+}
+
+// What of `name` is before the module path `module`.
+fn before(name: &[u8], module: &[u8]) -> Option<&[u8]> {
+    let (rest, path) = (name, module);
+    while !path.is_empty() {
+        let (up, last) = path.rsplit_once_str(b"::") ?? (b"", path);
+        rest = rest.strip_suffix(last)?.strip_suffix(b"__")?;
+        path = up
+    };
+    if rest.is_empty() || module.is_empty() { None } else { Some(rest) }
+}
+
+// Whether a test shown as `name` is among those `--filter` chose, all of them where it is not given.
+pub fn chosen(name: &[u8], filter: &[Buf<u8>]) -> Bool {
+    filter.is_empty() || filter.iter().any(|f| f.is_empty() || name.find(f.as_bytes()).is_some())
+}
+
+#[test]
+fn a_directory_holds_itself_and_what_is_beneath() with Panic, Free {
+    assert_eq(within(b"/a/b", b"/a"), Some(b"b"));
+    assert_eq(within(b"/a", b"/a"), Some(b""));
+    assert_eq(within(b"/a", b"/"), Some(b"a"));
+    assert_eq(within(b"/ab", b"/a"), None)
+}
+
+#[test]
+fn a_name_ends_in_its_module() with Alloc, Panic {
+    let home = |m: Str| Home { own: true, module: Buf::from_slice(m.as_bytes()) };
+    let homes = [home("geo::main"), home("geo::b"), home("geo::a::b")];
+    assert_eq(parted(b"t__geo__a__b", &homes), (b"t", 2));
+    assert_eq(parted(b"t__geo__b", &homes), (b"t", 1));
+    assert_eq(parted(b"len__0", &homes), (b"len", 0));
+    assert_eq(parted(b"t", &homes), (b"t", 0))
+}
+
+#[test]
+fn a_filter_is_part_of_a_name() with Alloc, Panic {
+    let two = [Buf::from_slice(b"area"), Buf::from_slice(b"len")];
+    assert(
+        chosen(b"geo::area::a", &two) && !chosen(b"geo::main", &two) && chosen(b"x", &[]),
+        "chosen",
+    )
+}
