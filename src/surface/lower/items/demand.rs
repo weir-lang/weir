@@ -252,6 +252,17 @@ pub(super) struct Demand<'n> {
     /// The file declaring each item an earlier set of the program lowered (std's, under a
     /// program's own files): what a name of this set's code reaching one crosses into.
     prior: &'n FxMap<String, FileId>,
+    /// With imports read by their entries, what a `const`'s run may enter: the items reached
+    /// from an initialiser, those of them reached before they were known to be, and whether the
+    /// item scanned is one.
+    runs: Option<Runs>,
+}
+
+#[derive(Default)]
+struct Runs {
+    items: FxSet<Item>,
+    late: Vec<Item>,
+    scanning: bool,
 }
 
 impl<'n> Demand<'n> {
@@ -368,6 +379,7 @@ impl<'n> Demand<'n> {
                 crossed: FxSet::default(),
             },
             prior,
+            runs: None,
         };
         for r in roots {
             demand.mark(r);
@@ -387,13 +399,56 @@ impl<'n> Demand<'n> {
         i
     }
 
+    /// Notes, when `on`, what a `const`'s run may enter (`next_run`).
+    pub(super) fn follow_runs(&mut self, on: bool) {
+        self.runs = on.then(Runs::default);
+    }
+
+    /// A function a `const`'s run may enter, or another item it may that was reached before it
+    /// was known to: what it names is to be scanned again, once no body waits.
+    pub(super) fn next_run(&mut self) -> Option<Item> {
+        self.runs.as_mut()?.late.pop()
+    }
+
+    /// Lowers or scans `item`, reached already, once more.
+    pub(super) fn again(&mut self, item: Item) {
+        match item {
+            Item::Body(pass, i) => _ = self.pending.get_mut(pass).insert(i),
+            Item::Bound(_) | Item::Enum(_) | Item::Effect(_) | Item::Canon(_) => {
+                self.early.push(item)
+            }
+        }
+    }
+
     /// What is scanned next is `item`'s declaration, or, with `None`, code no item owns.
     pub(super) fn enter(&mut self, item: Option<Item>) {
+        if let Some(r) = &mut self.runs {
+            r.scanning = item
+                .is_some_and(|i| matches!(i, Item::Body(Pass::Const, _)) || r.items.contains(&i));
+        }
         self.from = item.map(|i| self.edges.dense(i));
     }
 
     fn mark(&mut self, item: Item) {
-        if !self.reached.insert(item) {
+        let new = self.reached.insert(item);
+        // An effect's `canon`s and handlers run where it does.
+        let mut run_now = false;
+        if let Some(r) = &mut self.runs
+            && r.scanning
+            && r.items.insert(item)
+        {
+            run_now = true;
+            // A function's body may be left out: `lower_set` decides once it is known to run.
+            if !new || matches!(item, Item::Body(Pass::Fn, _)) {
+                r.late.push(item);
+            }
+        }
+        if !new {
+            if run_now && let Item::Effect(e) = item {
+                for k in 0..self.with_effect[e].len() {
+                    self.mark(self.with_effect[e][k]);
+                }
+            }
             return;
         }
         if self.clone

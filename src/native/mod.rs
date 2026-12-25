@@ -400,6 +400,9 @@ pub struct BuildOpts<'a> {
     /// `--confine`: the binary has the kernel enforce its root authority before `main` runs
     /// (systems.md §26).
     pub confine: bool,
+    /// The entry's manifest says `runtime sealed`: the binary's runtime reads no `WEIR_`
+    /// variable. Never a test's, whose outcome is read through `WEIR_RT=--report`.
+    pub sealed: bool,
     /// `--check-claims`: each claim tested where it would be stated (`ClaimMode`).
     pub claims: ClaimMode,
     /// `--cost-report`: lowering notes what each instance costs (`cost::Report`); the IR is the
@@ -417,6 +420,7 @@ impl<'a> BuildOpts<'a> {
         remarks: Remarks::Off,
         libs: &[],
         confine: false,
+        sealed: false,
         claims: ClaimMode::Stated,
         cost: false,
     };
@@ -488,6 +492,8 @@ pub struct EmitOpts<'a> {
     /// C `main` calls `weir_rt_confine` with the program's [`confine::Authority`] after
     /// `weir_rt_init` (systems.md §26).
     pub confine: bool,
+    /// C `main` starts the runtime with `weir_rt_init_sealed` (`BuildOpts::sealed`).
+    pub sealed: bool,
     /// The optimisation level the IR is compiled at: functions lowering marks `alwaysinline`
     /// (closures, drop glue, tail clauses, `with` bodies) are only so when optimising, since at
     /// `-O0` the inliner's copies cost clang more than the calls (decision 10619).
@@ -562,6 +568,7 @@ impl<'a> EmitOpts<'a> {
             isa: Isa::default(),
             target_features: &[],
             confine: false,
+            sealed: false,
             opt: OptLevel::O2,
             claims: ClaimMode::Stated,
             hint_all: None,
@@ -585,6 +592,7 @@ impl<'a> EmitOpts<'a> {
             isa,
             target_features: opts.target.features,
             confine: opts.confine,
+            sealed: opts.sealed,
             opt: opts.opt,
             claims: opts.claims,
             hint_all: None,

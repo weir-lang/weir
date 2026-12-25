@@ -191,15 +191,21 @@ fn footprint(n: &Names, s: &str) -> Result<Footprint, String> {
 
 impl<'p> Checker<'p> {
     /// Function `n`'s declared summary (R-Interface): its committed `pub fn` entry read back,
-    /// once per check. An entry that does not read back is reported by its package
-    /// (R-Interface), and its callers read the body's summary meanwhile.
+    /// once per check. An entry that does not read back, or an import's of another signature, is
+    /// reported (R-Interface), and its callers read the body's summary meanwhile, or assume the
+    /// bounds alone where no body was loaded.
     pub(in crate::check) fn declared_summary(&self, n: &'p str) -> Option<Arc<InstSummary>> {
         if let Some(s) = self.declared.borrow().get(n) {
             return s.clone();
         }
-        let entry = self.idx.program().interfaces.entries.get(n);
-        let read = entry.and_then(|e| {
+        let interfaces = &self.idx.program().interfaces;
+        let read = interfaces.entries.get(n).and_then(|e| {
             let f = self.idx.fn_decl(n)?;
+            if interfaces.imports.contains(&f.span.file)
+                && self.fn_header_of(n).as_ref() != Some(&e.header)
+            {
+                return None;
+            }
             let lines: Vec<&str> = e.lines.iter().map(String::as_str).collect();
             Some(Arc::new(self.read_interface(f, &lines).ok()?.summary))
         });
@@ -685,6 +691,7 @@ mod tests {
         let lib = crate::surface::LoadOptions {
             headers: false,
             library: true,
+            imports: false,
             std: crate::surface::StdLoad::Reached,
             partial: crate::surface::Partial::Dropped,
             blessing: false,

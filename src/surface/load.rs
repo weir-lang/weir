@@ -205,7 +205,8 @@ impl Loading<'_> {
                 in_std =
                     Some(entry_module.first().map(String::as_str) == Some(crate::stdlib::NAME));
                 ld.by_module.insert(entry_module, 0);
-                ld.add(entry_path.to_string(), entry, entry_src, sources);
+                let at = super::file_start(FileId::ENTRY);
+                ld.add(entry_path.to_string(), entry, at, entry_src, sources);
             }
             Root::Uses(uses) => {
                 for u in uses {
@@ -410,9 +411,17 @@ impl Loading<'_> {
         }
     }
 
-    /// Adds the file `name`, of text `text`, where `at` says it sits, to every table and to
-    /// `sources`, numbering it unless it is an embedded std module.
-    fn add(&mut self, name: String, at: Place, text: &str, sources: &mut SourceMap) {
+    /// Adds the file `name`, of text `text`, where `at` says it sits, first loaded by what
+    /// stands at `imported`, to every table and to `sources`, numbering it unless it is an
+    /// embedded std module.
+    fn add(
+        &mut self,
+        name: String,
+        at: Place,
+        imported: Span,
+        text: &str,
+        sources: &mut SourceMap,
+    ) {
         let std = Embedded::of(Path::new(&name), text);
         let id = match std.filter(|_| self.core || !self.files.is_empty()) {
             Some(e) => e.file_id(),
@@ -458,6 +467,7 @@ impl Loading<'_> {
             deps,
             package,
             header: false,
+            imported,
             unsafe_denied: at.unsafe_denied,
         });
     }
@@ -619,7 +629,7 @@ impl Loading<'_> {
                     let k = self.files.len();
                     self.by_module.insert(module, k);
                     let name = full.to_string_lossy().into_owned();
-                    self.add(name, at, &src, sources);
+                    self.add(name, at, span, &src, sources);
                     k
                 }
                 None => {

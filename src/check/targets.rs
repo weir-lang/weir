@@ -621,8 +621,17 @@ impl<'p> Checker<'p> {
     /// `landed` and where a callee handed it may store past it, one dereference at a time by
     /// the types of the places there (`written_past`): the holder positions below (R-Store
     /// clause 14). Never past a shared borrow, whose referent is frozen (W-Type clause 15), but
-    /// one to storage written through it. Past storage no type says, all it reaches.
+    /// one to storage written through it. Past storage no type says, all it reaches. A place is
+    /// entered once per type; once per declaration in a program with an expansive cycle, whose
+    /// types grow at each step (W-Type clause 13, `position_key`).
     pub(super) fn store_reach(&self, ctx: &Ctx, flow: &Flow, landed: &Landed) -> Landed {
+        let key = |at: &Option<Ty>| at.as_ref().map(|t| self.position_key(t));
+        let entered = |seen: &Landed, (y, at): &(usize, Option<Ty>)| {
+            !self.idx.finite() && {
+                let at = key(at);
+                seen.iter().any(|(x, t)| x == y && key(t) == at)
+            }
+        };
         let mut seen = landed.clone();
         let mut work: Vec<(usize, Option<Ty>)> = landed.iter().cloned().collect();
         while let Some((x, at)) = work.pop() {
@@ -641,7 +650,7 @@ impl<'p> Checker<'p> {
                 None => (flow.reach(&held).into_iter()).map(|y| (y, None)).collect(),
             };
             for y in past {
-                if seen.insert(y.clone()) {
+                if !entered(&seen, &y) && seen.insert(y.clone()) {
                     work.push(y);
                 }
             }

@@ -31,6 +31,8 @@ pub(super) struct Liveness {
     /// `x.f = …`, `&mut x…`, or a `match` on `&mut x…` (W-ClosureBorrow clause 6). Keyed by
     /// item, so a unit's verdict reads its own code only (decision 338).
     stored: HashMap<ItemId, HashSet<String>>,
+    /// Those among them it stores into whole: `x = …`, `&mut x`, or a `match` on `&mut x`.
+    stored_whole: HashMap<ItemId, HashSet<String>>,
     /// The places each item borrows `&mut` or matches so, by the name of the local each is rooted
     /// at.
     lent_mut: HashMap<ItemId, HashMap<String, Vec<Lent>>>,
@@ -99,6 +101,7 @@ impl Liveness {
                 locals: FxMap::default(),
                 self_fields: Vec::new(),
                 stored: HashMap::new(),
+                stored_whole: HashMap::new(),
                 lent_mut: HashMap::new(),
                 bare: HashMap::new(),
                 through: HashSet::new(),
@@ -141,6 +144,14 @@ impl Liveness {
     /// Whether item `item` stores into a place rooted at a local named `name`, not through a `*`.
     pub(super) fn stored(&self, item: ItemId, name: &str) -> bool {
         self.stored
+            .get(&item)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// Whether item `item` stores into a local named `name` itself, not into a part of it or of
+    /// what it borrows.
+    pub(super) fn stored_whole(&self, item: ItemId, name: &str) -> bool {
+        self.stored_whole
             .get(&item)
             .is_some_and(|names| names.contains(name))
     }
@@ -328,6 +339,9 @@ impl Walk<'_> {
     /// Records a write into `place`: its root local is stored into, unless the path goes through a
     /// reference, which is written through instead.
     fn write_to(&mut self, item: ItemId, mut place: &Expr) {
+        if let ExprKind::Var(x) = &place.kind {
+            (self.live.stored_whole.entry(item).or_default()).insert(x.clone());
+        }
         loop {
             match &place.kind {
                 ExprKind::Var(x) => {

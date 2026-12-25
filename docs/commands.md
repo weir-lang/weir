@@ -95,9 +95,15 @@ usage: weir check [--lib] [--explain <line>] [--format human|short] <file.w|file
 Checks the program and prints `ok`, or its diagnostics on stderr in the layout `--format` names ("Output" above; the guards an R-Edge offers are listed only by `--format json` and the language server).
 A dependency's modules are loaded whole, as `weir run` loads them, so the check reports what a run would refuse; only the embedded std is read from its committed `.iface` files.
 
+**One module: `--lib`.** `weir check --lib m.weir` judges the module `m` and nothing else. Of the other modules of its package it reads the declarations and the committed `.iface` entries, never a `pub fn`'s body, so it takes about a second whatever the package's size.
+An error inside an import is that import's: check it on its own, or check the program (its file with `main`, without `--lib`), which judges every module it loads.
+An import whose `.iface` is missing, or has no entry or another signature for a function `m` calls, is one R-Interface at the `use` line that loads it, naming the `weir interface --bless --lib` to run; `m` is judged meanwhile as if the function did what its signature allows.
+Whether an import's body still stays within its entry is not asked: its own check says so.
+A dependency's modules, and a file in no package, have no such entries to trust: both are read whole.
+
 | Option | Effect |
 |---|---|
-| `--lib` | check a library: the file needs no `main`. Without it, a file that has `pub` items and no `main` is told so: ``no `main` function (a library module: weir check --lib)`` A file with `#[test]` functions and no `main` is pointed at `weir test` instead, by `run` and `explore` too. |
+| `--lib` | check one module (above): the file needs no `main`, and its imports are read by their `.iface`. Without it, a file that has `pub` items and no `main` is told so: ``no `main` function (a library module: weir check --lib)`` A file with `#[test]` functions and no `main` is pointed at `weir test` instead, by `run` and `explore` too. |
 | `--explain <line>` | print what the checker believed at `<line>`; does not combine with `--format json` |
 | `--format human\|short\|json` | `human` (the default) and `short` are the text layouts of "Output"; `json` prints one document, `{"diagnostics": […]}`, with chains and fixes; each diagnostic's `"severity"` is `"error"` or `"warning"`, and the exit is 1 only when one is an error |
 
@@ -471,6 +477,8 @@ Without `--report` a native binary prints only what the program writes, no outco
 
 A flag's operand runs to the next word starting with `--`, so `--coins true, false` is one operand; an unknown flag in `WEIR_RT` exits 2.
 
+Two binaries read none of `WEIR_RT`, `WEIR_DEVICE` and `WEIR_CPU`: one whose package's `weir.pkg` says `runtime sealed` (syntax.md "Packages"), and one started with more rights than its starter's (set-user-ID, set-group-ID or file capabilities: `AT_SECURE` on Linux, `issetugid` on macOS).
+
 **`--confine`** (systems.md §26, research/confine.md). The build computes the program's root authority from the device ops its lowering reaches and prints it, `note: --confine: the program holds files; refused: network, process creation, io_uring, metadata writes`. Before `main`'s body the binary sets `PR_SET_NO_NEW_PRIVS`, a Landlock domain and a seccomp filter, on every thread; refused calls fail as errors (`EPERM` from seccomp, `EACCES` from Landlock), to Weir code, `unsafe` code and linked C alike.
 Network held: sockets as unconfined; not held: `socket`, `bind`, `listen`, `connect`, `accept` refused, and TCP bind and connect by Landlock where its ABI has them (4).
 Files held: only beneath the working directory, the `--dir` preopens and the directories its arguments' paths lie in (a binary started at `/`, or given `/x`, reaches everything), which needs Landlock ABI 2 (Linux 5.19); not held: every call that opens or creates by path refused.
@@ -593,10 +601,10 @@ weir query summary main examples/tour.weir
 
 ```text
 usage: weir interface [--check <file.iface> | --diff <base> | --since <rev>
-                      | --blame <item> | --bless] [--format human|short] <file.w|file.weir>
+                      | --blame <item> | --bless [--lib]] [--format human|short] <file.w|file.weir>
 ```
 
-Prints every user item's interface: bounds, summary facts, envelopes, a handler's answer and resume, and `with` facts. Any file reads as a library (no `main` needed, no `--lib`).
+Prints every user item's interface: bounds, summary facts, envelopes, a handler's answer and resume, and `with` facts. Any file reads as a library (no `main` needed; `--lib` goes with `--bless` alone).
 
 | Option | Effect |
 |---|---|
@@ -605,6 +613,7 @@ Prints every user item's interface: bounds, summary facts, envelopes, a handler'
 | `--since <rev>` | `--diff` against the file as revision `<rev>` of its git repository has it (a branch, a tag, `HEAD~3`, a commit id) |
 | `--blame <item>` | the newest commit that moved the interface of `<item>` (a path as `weir query` takes it), and how it moved (below) |
 | `--bless` | rewrite the `.iface` of each program file in the file's own package (the nearest `weir.pkg`), printing `wrote <path>` or `<path> is current` per file. One run writes what the package's bodies say, whatever the files it replaces hold, so a second is always `is current` |
+| `--bless --lib` | rewrite the file's own `.iface` alone, from its bodies and the committed entries of what it imports ("One module" above), in about a second whatever the package's size: the bytes `--bless` writes for it once its imports are current. An import whose entries are stale refuses it, exit 1, naming the `--bless --lib` to run first; one that imports the file in turn could not be first either, so it is blessed with it |
 
 Exit: 0, 1 diagnostics (of the file, or of the version it is compared with), 2 an unreadable `.iface` or base, a file in no git repository, a revision or item that names nothing, no package above the file (`--bless`) or a dependency's interface that is not current (`--bless`), 6 the interface differs (`--check`) or the change is breaking (`--diff`, `--since`), 7 git or the cache fails.
 
@@ -617,7 +626,6 @@ A blessed `.iface` holds a `#` header saying what the file is, how to regenerate
 std's `.iface` files and std's own source are embedded in the `weir` binary, so after a std edit a `weir` built before it blesses from the old source and checks against the old interface: rebuild, bless, rebuild, then test.
 `--bless` of one std module writes the `.iface` of that module and of every std module its load reaches (those it `use`s, directly or through others), each printed `wrote <path>` or `<path> is current`, and refuses, writing nothing, only on a diagnostic other than R-Interface: after a change spanning std modules that do not load one another, bless each changed module in turn; the first R-EnsureFact in any module loaded blocks it.
 A program loads std modules by the names it writes, so `weir check --lib` of a std module sees methods that a program naming other modules does not.
-`weir check --lib std/<m>.weir` reports the errors of every std module the load reads from disk, not `<m>`'s alone.
 `weir interface --check <file.iface> <module>` of a std module lists every `pub` item of each other std module its load reads, the prelude's among them, as added (exit 6): those are files of the program when std is read from disk, and the file holds one module's. To see whether a std interface moved, run `--bless` and read `git status`.
 A function's entry and result facts are those it declares (`requires`, `ensures`), private or `pub`: `weir interface` prints them in the signature, and `--check` compares `pub` items only.
 
@@ -894,7 +902,7 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 The key includes the running binary's identity (GNU build id on Linux, Mach-O UUID on macOS), every text and package the load read by name, the load's options and `WEIR_HOME`, `XDG_CACHE_HOME`, `HOME` and `WEIR_SCHEMA_MUTANT`; a torn or stale entry is a miss.
 Nothing is kept under `WEIR_CHECK_CACHE=0`, under `WEIR_SCHEMA_REACH` (a mutation pass's recording, whose tests share one cache directory) unless the switch is named (`WEIR_CHECK_CACHE=1`, `WEIR_TEST_CACHE=1`: a test with a directory of its own), by a binary with no build id or UUID, or on Linux by a static `weir` or one started through the dynamic loader (`ld.so ./weir`); a build with debug assertions runs the check on a hit too and stops if the two differ.
 
-After a body edit a check can reuse individual clean function checks, including prelude functions, if the declarations, body and recorded dependencies still agree. A declaration edit can force a full check. The `units-` files hold candidates for the 128 most recently used declaration environments, not verdicts. Removing them loses only reuse.
+After a body edit a check can reuse individual clean function checks, including prelude functions, if the declarations, body and recorded dependencies still agree. A declaration edit can force a full check. The `units-` files hold candidates for the 512 most recently used declaration environments, not verdicts. Removing them loses only reuse.
 
 `weir build --emit-llvm` keeps the eight most recently used IR dumps (`llvm-`). A parallel `-O` build keeps up to 128 ordered lists of its program objects (`link-`), not executables. An unchanged build can skip lowering and emission. It still checks the target, verifies each object and runs the linker, so changing a library or `-o` takes effect. An absent or damaged object means emitting again and compiling only missing units.
 

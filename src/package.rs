@@ -17,7 +17,7 @@ mod fetch;
 mod graph;
 pub mod lock;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -29,7 +29,8 @@ use crate::check::{
 use crate::diagnostics::{Code, Diagnostic, Fix, FixClass, PackageRule, bare, file_edit};
 use crate::stdlib;
 use crate::surface::{
-    DepRoot, ItemPath, Loader, MANIFEST, PackageRoot, SRule, is_module_segment, unsafe_denied,
+    DepRoot, ItemPath, LoadOptions, Loader, MANIFEST, PackageRoot, SRule, is_module_segment,
+    unsafe_denied,
 };
 use crate::syntax::{FileId, ItemId, SourceMap, Span, rename};
 use crate::syntax::{Ground, GroundAtom};
@@ -51,6 +52,8 @@ pub struct Package {
     /// `package <name> lib with { … }`: the effects its `pub fn` entries may name, and the
     /// ceiling of a `dep` line naming it that writes none (R-Ceiling clause 5).
     pub lib: Option<Vec<EffectPath>>,
+    /// `runtime sealed`: the package's binaries read no `WEIR_` variable (`BuildOpts::sealed`).
+    pub sealed: bool,
     /// The `package` line's width in characters, for diagnostics.
     pub width: usize,
 }
@@ -341,6 +344,10 @@ impl Loader for Std<'_> {
     fn doc_test(&self, path: &Path) -> bool {
         self.0.doc_test(path)
     }
+
+    fn beside_entry(&self, path: &Path) -> bool {
+        self.0.beside_entry(path)
+    }
 }
 
 /// The place of directory `dir` (under `stdlib::ROOT`) in the std package, whose `unsafe` lines
@@ -466,13 +473,14 @@ pub(crate) fn modules(root: &Path) -> Vec<Vec<String>> {
 
 /// Parses a manifest: one directive per line, `#` starts a comment, `package <name>` comes
 /// first, then any number of `unsafe <module>` lines, each naming one module path under the
-/// package's root (`unsafe sys::ring` for `sys/ring.weir`), and `dep` lines (`parse_dep`). An
-/// error carries its 1-based line.
+/// package's root (`unsafe sys::ring` for `sys/ring.weir`), `dep` lines (`parse_dep`), and at
+/// most one `runtime sealed`. An error carries its 1-based line.
 pub fn parse(text: &str) -> Result<Package, (usize, String)> {
     let mut name: Option<(String, usize)> = None;
     let mut unsafe_modules: Vec<Vec<String>> = Vec::new();
     let mut deps: Vec<Dep> = Vec::new();
     let (mut app, mut lib, mut width) = (None, None, 0);
+    let mut sealed = false;
     for (i, raw) in text.lines().enumerate() {
         let line = i + 1;
         let body = raw.split_once('#').map_or(raw, |(code, _)| code);
@@ -520,6 +528,14 @@ pub fn parse(text: &str) -> Result<Package, (usize, String)> {
                 }
                 deps.push(dep);
             }
+            ["runtime", "sealed"] if sealed => {
+                return Err((line, "duplicate `runtime sealed`".into()));
+            }
+            ["runtime", "sealed"] => sealed = true,
+            ["runtime", ..] => {
+                let msg = "`runtime` takes one word, `sealed`: the package's binaries read no `WEIR_` variable";
+                return Err((line, msg.into()));
+            }
             [directive, ..] => {
                 return Err((line, format!("unknown directive `{directive}`")));
             }
@@ -533,6 +549,7 @@ pub fn parse(text: &str) -> Result<Package, (usize, String)> {
         deps,
         app,
         lib,
+        sealed,
         width,
     })
 }
@@ -790,6 +807,146 @@ fn interface_diags(
     out
 }
 
+/// What a stale import lacks (`stale_imports`): the called functions its `.iface` has no entry
+/// for, and those whose entry is of another signature or does not read back.
+#[derive(Default)]
+struct Stale<'p> {
+    missing: Vec<&'p str>,
+    other: Vec<&'p str>,
+}
+
+/// The modules `prog`'s entry reads by their committed entries alone (`Interfaces::imports`)
+/// whose entries do not serve it.
+fn stale_imports<'p>(
+    prog: &'p crate::syntax::Program,
+    reader: &InterfaceReader,
+) -> BTreeMap<FileId, Stale<'p>> {
+    let interfaces = &prog.interfaces;
+    // What a `const`'s run enters is loaded with its body, which serves where no entry does.
+    let read = |f: &&crate::syntax::FnDecl| {
+        f.public && interfaces.imports.contains(&f.span.file) && !interfaces.run.contains(&f.name)
+    };
+    let mut stale: BTreeMap<FileId, Stale<'p>> = BTreeMap::new();
+    for f in prog.fns.iter().filter(read) {
+        match interfaces.entries.get(&f.name) {
+            None => stale.entry(f.span.file).or_default().missing.push(&f.name),
+            Some(e) => {
+                let lines: Vec<&str> = e.lines.iter().map(String::as_str).collect();
+                let same = reader.header(&f.name).as_deref() == Some(e.header.as_str());
+                if !same || reader.read(&f.name, &lines).is_err() {
+                    stale.entry(f.span.file).or_default().other.push(&f.name);
+                }
+            }
+        }
+    }
+    stale
+}
+
+/// R-Interface for each stale import of `an`'s entry (`stale_imports`), in one report at the
+/// line that loads the module. Whether a body stays within its entry is its own module's
+/// check's.
+fn import_diags(
+    an: &Analysis,
+    prog: &crate::syntax::Program,
+    reader: &InterfaceReader,
+) -> Vec<Diagnostic> {
+    let sm = an.sources();
+    let files = an.elaboration().map_or(&[][..], |e| &e.files);
+    let named = |fs: &[&str]| {
+        let named: Vec<String> = fs.iter().map(|f| format!("`{f}`")).collect();
+        named.join(", ")
+    };
+    (stale_imports(prog, reader).into_iter())
+        .filter_map(|(file, Stale { missing, other })| {
+            let f = files.iter().find(|f| f.id == file)?;
+            let iface = Path::new(&f.name).with_extension("iface");
+            let why = match (missing.is_empty(), other.is_empty()) {
+                _ if !iface.is_file() => "is missing".to_string(),
+                (false, true) => format!("has no entry for {}", named(&missing)),
+                (true, _) => format!("has another signature of {}", named(&other)),
+                (false, false) => format!(
+                    "has no entry for {}, and another signature of {}",
+                    named(&missing),
+                    named(&other)
+                ),
+            };
+            let msg = format!(
+                "`{}`, which this check reads the module by, {why}; `weir interface --bless --lib {}` rewrites it",
+                iface.display(),
+                f.name
+            );
+            Some(bare(sm, Code::Import, f.imported, &rename(sm, f.imported, &msg)))
+        })
+        .collect()
+}
+
+/// The program `weir interface --bless --lib` blesses, at `path` with text `src`: its module,
+/// the rest of its package read by their entries (`LoadOptions::imports`), but for the modules
+/// it lies on a circle of imports with whose entries are stale. Neither side of such a circle
+/// could be blessed first, so those are read whole and blessed with it.
+pub fn load_to_bless(path: &str, src: &str, loader: &dyn Loader, opts: LoadOptions) -> Analysis {
+    let mut beside = Vec::new();
+    loop {
+        let read = Beside {
+            inner: loader,
+            files: &beside,
+        };
+        let an = Analysis::load(path, src, &read, opts);
+        let more = stale_circle(&an);
+        if more.is_empty() {
+            return an;
+        }
+        beside.extend(more);
+    }
+}
+
+/// The stale imports of `an`'s entry (`stale_imports`) that import it, directly or through
+/// others.
+fn stale_circle(an: &Analysis) -> Vec<PathBuf> {
+    let (Ok(prog), Some(e)) = (an.program(), an.elaboration()) else {
+        return Vec::new();
+    };
+    // The files that reach the entry, by their `use` lines backwards.
+    let mut circle = HashSet::from([an.entry_file()]);
+    let mut work = vec![an.entry_file()];
+    while let Some(to) = work.pop() {
+        for f in e.files.iter().filter(|f| f.uses.values().any(|&u| u == to)) {
+            if circle.insert(f.id) {
+                work.push(f.id);
+            }
+        }
+    }
+    let stale = stale_imports(prog, &InterfaceReader::new(prog));
+    (e.files.iter())
+        .filter(|f| stale.contains_key(&f.id) && circle.contains(&f.id))
+        .map(|f| PathBuf::from(&f.name))
+        .collect()
+}
+
+/// A loader reading `files` whole beside the entry (`load_to_bless`).
+struct Beside<'a> {
+    inner: &'a dyn Loader,
+    files: &'a [PathBuf],
+}
+
+impl Loader for Beside<'_> {
+    fn load(&self, path: &Path) -> Option<String> {
+        self.inner.load(path)
+    }
+
+    fn package(&self, dir: &Path) -> Option<PackageRoot> {
+        self.inner.package(dir)
+    }
+
+    fn doc_test(&self, path: &Path) -> bool {
+        self.inner.doc_test(path)
+    }
+
+    fn beside_entry(&self, path: &Path) -> bool {
+        self.files.iter().any(|f| f == path)
+    }
+}
+
 /// Replaces the file at `path` with one holding `text`: a fresh file beside it, with the
 /// replaced file's permissions, renamed over it. A symlink at `path` is replaced, never written
 /// through, and no reader sees a partly written file, nor does a failed write leave one.
@@ -935,6 +1092,14 @@ impl Packages {
         Some(&m.package.name)
     }
 
+    /// Whether a binary whose `main` is in user file `file` reads no `WEIR_` variable, as its own
+    /// package's manifest says.
+    pub fn sealed(&self, file: FileId) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.file == file && m.package.sealed)
+    }
+
     /// Whether user file `file` is one of the program's own: in the entry's package, or, for an
     /// entry in no package, in none either; std's files never are. `weir test` runs the
     /// `#[test]`s of these alone, so a dependency's tests stay its own (systems.md §13.1).
@@ -978,7 +1143,11 @@ impl Packages {
         if interfaces {
             let checked = an.interfaces().expect("parsed");
             let reader = InterfaceReader::new(prog);
-            for m in (self.members.iter()).filter(|m| Some(m.file) != self.doc_entry) {
+            let read = &prog.interfaces.imports;
+            out.extend(import_diags(an, prog, &reader));
+            for m in (self.members.iter())
+                .filter(|m| Some(m.file) != self.doc_entry && !read.contains(&m.file))
+            {
                 let pubs = pub_items(sm, checked, m.file);
                 let bless = self.bless_clause(an, m);
                 out.extend(interface_diags(sm, m.file, &m.path, &pubs, &reader, &bless));
@@ -1307,7 +1476,9 @@ impl Packages {
             true => name,
             false => m.path.as_str(),
         };
+        let alone = an.program().is_ok_and(|p| !p.interfaces.imports.is_empty());
         match self.file_node.get(&entry) == Some(&m.node) {
+            true if alone => format!("`weir interface --bless --lib {shown}` rewrites it"),
             true => format!("`weir interface --bless {shown}` rewrites it"),
             false => format!(
                 "package `{}` rewrites it: `weir interface --bless {}`",
@@ -1325,7 +1496,8 @@ impl Packages {
     /// the whole blessing, naming the package and the command to run there, and nothing is
     /// written. The caller checks that the program has no diagnostics but R-Interface ones, of a
     /// load that did not read the package's own `.iface`s (`LoadOptions::blessing`): one run
-    /// then writes what every later run would.
+    /// then writes what every later run would. A module read by its committed entries
+    /// (`LoadOptions::imports`, `load_to_bless`) keeps its `.iface`.
     pub fn bless(&self, an: &Analysis) -> Result<Vec<(PathBuf, bool)>, String> {
         let Ok(interfaces) = an.interfaces() else {
             return Err("the program does not check".to_string());
@@ -1344,7 +1516,11 @@ impl Packages {
             Some(n) => format!("not to `{}`, the entry's", self.graph.nodes[n].package.name),
             None => format!("and {entry} is in no package"),
         };
-        for m in &self.members {
+        let read = an
+            .program()
+            .map(|p| &p.interfaces.imports)
+            .expect("checked");
+        for m in self.members.iter().filter(|m| !read.contains(&m.file)) {
             let iface = Path::new(&m.path).with_extension("iface");
             let pubs = pub_items(sm, interfaces, m.file);
             let current = std::fs::read_to_string(&iface).ok();
@@ -1424,6 +1600,23 @@ fn ambient_atoms(lines: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_manifest_says_runtime_sealed_once() {
+        let sealed = |text: &str| parse(text).map(|p| p.sealed);
+        assert_eq!(sealed("package a\n"), Ok(false));
+        assert_eq!(sealed("package a\nruntime sealed # ours\n"), Ok(true));
+        let twice = sealed("package a\nruntime sealed\nruntime sealed\n");
+        assert_eq!(twice, Err((3, "duplicate `runtime sealed`".into())));
+        for text in ["package a\nruntime\n", "package a\nruntime sealed now\n"] {
+            let (line, msg) = sealed(text).expect_err("a malformed line");
+            assert_eq!(line, 2);
+            assert!(
+                msg.starts_with("`runtime` takes one word, `sealed`"),
+                "{msg}"
+            );
+        }
+    }
+
     /// R-Interface for the header files a program reads (surface.md §11): each committed entry
     /// of a std module whose body was not loaded must read back over the function's signature,
     /// which must be its header; else its consumers cannot be checked against it. Only std is read
@@ -1486,6 +1679,7 @@ mod tests {
         let mode = crate::surface::LoadOptions {
             headers: true,
             library: true,
+            imports: false,
             // Every item of every module, not what this program reaches of them (surface.md §11).
             std: crate::surface::StdLoad::Whole,
             partial: crate::surface::Partial::Dropped,

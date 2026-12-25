@@ -3904,6 +3904,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-closure-fact-lent-op** ❌ R-EntryFact: as R-closure-fact-lent-before, the closure an operation's argument
 
+**A-closure-lock-writes-twice** ✅ value 1: a closure handed on writes twice through the `&mut` a captured mutex holds, which the code around it may have replaced: the write goes through the mutex's own loan as well (W-ClosureBorrow clause 8; decision 16401)
+
 **R-closure-repoint-below-box** ❌ R-Loan: the capture is re-pointed to a field of what a `Box` in another capture holds, and the closure writes below it while `s` borrows there
 
 **A-closure-repoint-borrow-dead** ✅ W-ClosureBorrow clause 7: a shared borrow of `b` used before a write through a capture re-pointed to `b`, and not after
@@ -9103,6 +9105,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 #### R.6 Completion I/O (core.md R-Device, R-Sys; systems.md §11; decisions 385, 387)
 
+**A-closure-callback-borrowed-local** ✅ A closure calls its function's callback with an `&mut` of a local, and with an `&`: a `fn` value is never re-pointed (W-ClosureBorrow clause 6), so the callback reaches neither (decision 16352)
+
 **A-io-accept-field-operand** ✅ A `Pool` clause submits `op_accept(self.l)` with a shared `&Fd` field: the accept reads the listener the device reads on its strand (R-Device clause 3), and the successor task that accepts again is `held`, so the clause's pin on `serve`'s callback does not apply
 
 **A-io-accept-owned** ✅ The `Fd` an `accept` completion returns is owned by the task and closed on every path, the cancel race included: a completed accept is served and closed, and a cancelled one closes the listener through its `on_abort` guard
@@ -10335,6 +10339,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-excl-two-phase-push-len** ✅ `buf_push(&mut v, v.len)`: an `&mut` call operand is reserved while later operands read its place
 
+**R-loan-expansive-replace-self** ❌ W-Type, R-Store: `replace(&mut x, y)` over `N<Int>`, which borrows `N<N<Int>>`: the places a callee may store past the ones it is handed grow a type at each step; the walk enters each once per declaration, so it ends
+
 **A-loan-field-reborrow-through-mut-other-field-write** ✅ value 1: a shared borrow `w = &(*m).a` of one field through an `&mut`, reborrowed `z = &*w`, stays live across a write to the other field through `m` (found by mutation: `target_of`'s `mutable && …` → `||`, decision 7351)
 
 **R-loan-field-reborrow-through-mut-same-field-write** ❌ R-Loan: A-loan-field-reborrow-through-mut-other-field-write's neighbour, the write through `m` to the field `w` borrows (decision 7351)
@@ -10541,7 +10547,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-local-closure-handed-load-copy** ✅ value 0: R-loan-local-closure-handed-store-copy with `load_le` reading through a reborrow `q = &*(*hh).r` of the payload's `&mut` in the closure (hole 7379)
 
-**R-loan-local-closure-handed-store-copy** ❌ W-Type: a closure handed to `run0` copies the `&mut` in the payload of a handle made in `main`, `x = &b`, and `store_le` writes through the copy; `main` reads through `x` after (hole 7379)
+**R-loan-local-closure-handed-store-copy** ❌ W-Type, R-Loan: a closure handed to `run0` copies the `&mut` in the payload of a handle made in `main`, `x = &b`, and `store_le` writes through the copy; `main` reads through `x` after (hole 7379)
 
 **R-loan-local-rr-copy-mut-handed** ❌ W-Type: a local `x = &rb`, `rb = &b` holding an `Rc` whose payload's `&mut` is copied out through `x` and handed by `&mut q` to `wmm`; read through `x` after (hole 7680)
 

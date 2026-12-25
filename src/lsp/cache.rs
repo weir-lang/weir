@@ -65,6 +65,7 @@ pub(super) fn analyse(
     let opts = LoadOptions {
         headers: true,
         library: !Role::of(Path::new(&doc.path), &doc.text).needs_main(),
+        imports: false,
         std: StdLoad::Whole,
         partial: crate::surface::Partial::Kept,
         blessing: false,

@@ -1,8 +1,7 @@
 // Counted cells: `rc`, `arc`, their clones, and dropping a handle.
 //
 // A handle is the address of the payload, which follows rt.c's `WeirRcHdr`: the count of live
-// handles, then a word only an arena's or a tracked owner's release reads. An `Arc`'s count needs
-// no atomic instruction, since the slice has no second thread.
+// handles, then a word only an arena's or a tracked owner's release reads.
 use ast::{Count};
 use table::{rows};
 use native::types::{TyId, Ty, Region, NEVER};
@@ -13,7 +12,7 @@ use native::drop::{allocate_for, destroy_at, dropped, free_block};
 use native::expr::{Out, To, expr, deliver, through};
 use native::tracked::{track};
 use native::value::{arg, arg_id, given, store};
-use native::mir::{Code, Val, Rep, Rt, Bin, Test, Inst as Do, load, past, offset, bin, test};
+use native::mir::{Code, Val, Rep, Rt, Rmw, Bin, Test, Inst as Do, load, past, offset, bin, test};
 use refuse::{Refuse};
 
 const HEADER: u64 = 16;
@@ -79,8 +78,17 @@ pub fn cloned(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
     let t = cx.types.pointee(r.ty).expect("a clone takes a borrow of a handle");
     let p = load(Rep::Ptr, r.val, 8);
     let n = back(p, HEADER);
-    put(Do::Store(Rep::I64, bin(Bin::Add, Rep::I64, load(Rep::I64, n, 8), Val::Bits(1)), n, 8));
+    if is_shared(cx, t) {
+        put(Do::Exchange(reg(), Rmw::Add, Rep::I64, n, Val::Bits(1), Relaxed))
+    } else {
+        put(Do::Store(Rep::I64, bin(Bin::Add, Rep::I64, load(Rep::I64, n, 8), Val::Bits(1)), n, 8))
+    };
     Some(deliver(cx, idx, t, p, to))
+}
+
+// Whether handles of type `t` may be on several threads at once, an `Arc`'s.
+fn is_shared(cx: &Cx, t: TyId) -> Bool with Panic {
+    cx.types.get(t) is Ty::Counted(Count::Atomic, _, _)
 }
 
 // Drops the handle `p` of type `t`, on a `u` in region `r`: the last one destroys the payload,
@@ -95,20 +103,27 @@ pub fn drop_handle(
     given: &[Bound],
 ) with Alloc, Panic, Code, Refuse {
     let n = back(p, HEADER);
-    let left = bin(Bin::Sub, Rep::I64, load(Rep::I64, n, 8), Val::Bits(1));
-    put(Do::Store(Rep::I64, left, n, 8));
-    let (last, done) = (label(), label());
-    let due = test(Test::Eq, Rep::I64, left, Val::Bits(0));
-    // An arena's release may have run the payload's glue already.
-    let due = if r == Region::Arena {
-        let run = test(Test::Eq, Rep::I64, load(Rep::I64, back(p, 8), 8), Val::Bits(0));
-        bin(Bin::And, Rep::I1, due, run)
+    let left = if is_shared(cx, t) {
+        // The last handle's thread sees what every other did with the payload before it let go.
+        let was = reg();
+        put(Do::Exchange(was, Rmw::Sub, Rep::I64, n, Val::Bits(1), AcqRel));
+        bin(Bin::Sub, Rep::I64, Val::Reg(was), Val::Bits(1))
     } else {
-        due
+        let left = bin(Bin::Sub, Rep::I64, load(Rep::I64, n, 8), Val::Bits(1));
+        put(Do::Store(Rep::I64, left, n, 8));
+        left
     };
-    put(Do::Branch(due, last, done));
+    let (last, done) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::I64, left, Val::Bits(0)), last, done));
     put(Do::Label(last));
-    if r == Region::Arena { put(Do::Store(Rep::I64, Val::Bits(1), back(p, 8), 8)) };
+    // An arena's release may have run the payload's glue already.
+    if r == Region::Arena {
+        let due = label();
+        let run = back(p, 8);
+        put(Do::Branch(test(Test::Eq, Rep::I64, load(Rep::I64, run, 8), Val::Bits(0)), due, done));
+        put(Do::Label(due));
+        put(Do::Store(Rep::I64, Val::Bits(1), run, 8))
+    };
     destroy_at(cx, idx, u, p, given);
     let l = cx.layout(idx, u);
     let at = before(l.align);

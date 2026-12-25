@@ -536,6 +536,13 @@ pub trait Loader {
     fn doc_test(&self, _path: &Path) -> bool {
         false
     }
+
+    /// Whether the module at `path` is read whole beside the entry where the entry's imports
+    /// are read by their entries (`LoadOptions::imports`): one blessed with it
+    /// (`package::load_to_bless`). `false`, the default, in every other load.
+    fn beside_entry(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// How a program is analysed, whatever its files are read from.
@@ -549,13 +556,17 @@ pub struct LoadOptions {
     pub headers: bool,
     /// The program is checked as a library, which needs no `main` (`weir check --lib`).
     pub library: bool,
+    /// The entry's package's other modules are read by their committed entries alone (§11
+    /// "One module"): `weir check --lib` judges the entry's items, not its imports' bodies.
+    pub imports: bool,
     /// What of std is loaded and elaborated.
     pub std: StdLoad,
     /// What a program whose lowering fails keeps beside its errors.
     pub partial: Partial,
     /// The committed `.iface`s of the entry's package are not read, so a call of one of its
     /// `pub fn`s sees the callee's body, as a private one's does: what `weir interface --bless`
-    /// writes is a function of the package's bodies alone, never of the files it replaces.
+    /// writes is a function of the package's bodies alone, never of the files it replaces;
+    /// with `imports`, the entry's own alone is not.
     pub blessing: bool,
 }
 
@@ -682,13 +693,23 @@ pub struct SourceFile {
     /// Whether it is in a package: `module` then starts with the package's name, and its `use`
     /// paths after it.
     pub package: bool,
-    /// A header (§11): a module of the embedded std, in a program of another package, read for
-    /// its declarations and its committed `pub fn` entries; the bodies its consumers' check
+    /// A header (§11): a module of the embedded std, in a program of another package, or a
+    /// module of the entry's package that `LoadOptions::imports` reads so (`is_import`), read
+    /// for its declarations and its committed `pub fn` entries; the bodies its consumers' check
     /// needs none of are not loaded.
     pub header: bool,
+    /// Where the first `use` line or rooted path that loads it stands; the entry's own start.
+    pub imported: Span,
     /// `Some` when the file is in a package whose manifest does not permit `unsafe` in its
     /// module: each `unsafe` form in it is S-Unsafe.
     pub unsafe_denied: Option<UnsafeDenied>,
+}
+
+impl SourceFile {
+    /// Whether it is a header of the entry's package (`LoadOptions::imports`), not std's.
+    pub fn is_import(&self) -> bool {
+        self.header && !crate::stdlib::is_std(Path::new(&self.name))
+    }
 }
 
 /// An item as a surface program names it from its root module (§10–§11): `f`, `m::f`, `T::m`,
@@ -1522,6 +1543,7 @@ fn std_files(
                 deps: at.deps.into_keys().collect(),
                 package: at.root.is_some(),
                 header: false,
+                imported: file_start(e.file_id()),
                 unsafe_denied: at.unsafe_denied,
             }
         })
@@ -1845,7 +1867,7 @@ fn entries_of(path: &Path, text: &str) -> Arc<Entries> {
 /// one's package root), none for the entry's package when `opts` is `blessing`; with
 /// `headers`, a std module that has one, in a program whose entry is of another package (its
 /// root is `entry_root`, `None` outside every package), becomes a header
-/// (`SourceFile::header`). The entry is `FileId::ENTRY` when it is a surface file; a Core W
+/// (`SourceFile::header`), and with `imports` every other module of the entry's package. The entry is `FileId::ENTRY` when it is a surface file; a Core W
 /// file's `use` lines load only modules (decision 2441). A file in a package without one has
 /// an empty one: its `pub fn`s are unpublished.
 pub fn committed_interfaces(
@@ -1862,7 +1884,11 @@ pub fn committed_interfaces(
             continue;
         };
         let other = entry_root.is_none_or(|entry| !same(entry, &root));
-        if opts.blessing && !other {
+        let import = opts.imports
+            && !other
+            && f.id != FileId::ENTRY
+            && !loader.beside_entry(Path::new(&f.name));
+        if opts.blessing && !other && !import {
             continue;
         }
         let iface = Path::new(&f.name).with_extension("iface");
@@ -1872,11 +1898,16 @@ pub fn committed_interfaces(
         // What answers about every item of std reads a module declaring a `const fn` whole; a
         // program's check, only those functions (`declared_whole`).
         let evaluable = |t: &str| t.lines().any(|l| l.starts_with("pub const fn "));
-        f.header = opts.headers
-            && std
-            && f.id != FileId::ENTRY
-            && other
-            && (text.as_deref()).is_some_and(|t| opts.std != StdLoad::Whole || !evaluable(t));
+        f.header = match std {
+            true => {
+                opts.headers
+                    && f.id != FileId::ENTRY
+                    && other
+                    && (text.as_deref())
+                        .is_some_and(|t| opts.std != StdLoad::Whole || !evaluable(t))
+            }
+            false => import,
+        };
         out.push(Committed {
             file: f.id,
             iface: iface.to_string_lossy().into_owned(),
@@ -1886,6 +1917,16 @@ pub fn committed_interfaces(
         });
     }
     out
+}
+
+/// The start of `file`, a span of no item.
+fn file_start(file: FileId) -> Span {
+    Span {
+        file,
+        item: ItemId::FILE,
+        lo: 0,
+        hi: 0,
+    }
 }
 
 /// Whether a header's entry with this `header` line stands for its function, whose body is then
@@ -1903,7 +1944,16 @@ pub fn declare(
     sm: &SourceMap,
     committed: &[Committed],
 ) -> crate::syntax::Interfaces {
-    let mut out = crate::syntax::Interfaces::default();
+    // What the lowering left of a header's functions is its to say.
+    let mut out = crate::syntax::Interfaces {
+        imports: (committed.iter())
+            .filter(|c| c.header && !crate::stdlib::is_std(Path::new(&c.iface)))
+            .map(|c| c.file)
+            .collect(),
+        unentered: prog.interfaces.unentered.clone(),
+        run: prog.interfaces.run.clone(),
+        ..Default::default()
+    };
     for f in prog.fns.iter().filter(|f| f.public) {
         let file = sm.range(f.span).0;
         let Some(c) = committed.iter().find(|c| c.file == file) else {
@@ -1916,10 +1966,11 @@ pub fn declare(
                     header: header.clone(),
                     lines: lines.clone(),
                     evaluable: crate::check::interface_fn_mark(header).0,
-                    opaque: c.header && declared_whole(header),
+                    opaque: c.header && declared_whole(header) && !out.run.contains(&f.name),
                 };
                 out.entries.insert(f.name.clone(), entry);
             }
+            None if out.unentered.contains(&f.name) => {}
             None => {
                 out.unpublished.insert(f.name.clone(), c.iface.clone());
             }

@@ -795,6 +795,13 @@ fn lower_set(
         env.decls.declare_trait(t.cname.clone(), Arc::new(sig));
     }
 
+    // The entry's package's modules read by their entries (surface.md §11 "One module"): of
+    // each, only what the entry reaches, as of std.
+    let imports: FxSet<FileId> = (source_files.iter())
+        .filter(|f| f.is_import())
+        .map(|f| f.id)
+        .collect();
+
     // Pass 4: Lower function, extern, handler, and impl signatures. A second `fn` of one name
     // is S-Name (pass 1a); its body is not lowered, as the signature its calls see is the first's.
     let mut lowered_fns: FxSet<&str> = FxSet::default();
@@ -817,8 +824,10 @@ fn lower_set(
         );
         env.rows.leave();
         // A header's declared function is called as its committed header says (surface.md §11);
-        // one generic in rows is lowered whole, its copies' bodies being its own.
-        let sig = match opaque.get(f.file, &f.cname).filter(|_| !generic) {
+        // one generic in rows is lowered whole, its copies' bodies being its own. An import's
+        // entry may be stale: its text says what the function is, as in a whole load.
+        let declared = !generic && !imports.contains(&f.file);
+        let sig = match opaque.get(f.file, &f.cname).filter(|_| declared) {
             Some((header, lines)) => header_sig(&env, &sig, header, lines).unwrap_or(sig),
             None => sig,
         };
@@ -854,7 +863,8 @@ fn lower_set(
             &self_param_ty,
         );
         env.rows.leave();
-        let sig = match opaque.get(p.file, &core_fn).filter(|_| !generic) {
+        let declared = !generic && !imports.contains(&p.file);
+        let sig = match opaque.get(p.file, &core_fn).filter(|_| declared) {
             Some((header, lines)) => header_sig(&env, &sig, header, lines).unwrap_or(sig),
             None => sig,
         };
@@ -945,8 +955,8 @@ fn lower_set(
         .map(|f| f.id)
         .collect();
     let root_file = |file: FileId| match std {
-        Std::Whole => true,
-        Std::Reached(_) => !in_std.contains(&file),
+        Std::Whole => !imports.contains(&file),
+        Std::Reached(_) => !in_std.contains(&file) && !imports.contains(&file),
     };
     // A header's (surface.md §11) declared `pub fn`s get no body; its other functions are
     // lowered only where reached, in the whole program too: its consumers' check reads nothing
@@ -1007,15 +1017,22 @@ fn lower_set(
         .collect();
     // A function lowered without its body: one a rejected program's elaboration leaves out,
     // and a header's declared one.
-    let opaque_fns: Vec<bool> = (tasks.iter())
+    // An import's with no entry is too: its `.iface` is stale, never its body checked.
+    let unentered = |t: &FnTask| {
+        imports.contains(&t.file)
+            && t.ast.evaluable != crate::syntax::Evaluable::Declared
+            && env.decls.fn_sig(t.name).is_some_and(|f| f.public)
+    };
+    let mut opaque_fns: Vec<bool> = (tasks.iter())
         .map(|t| {
             left_out.absent.contains(&t.ast.body.span)
                 || (header.contains(&t.file)
                     && env.rows.slots(t.name).is_none()
-                    && opaque.get(t.file, t.name).is_some())
+                    && (opaque.get(t.file, t.name).is_some() || unentered(t)))
         })
         .collect();
     let fn_root = |(t, opaque): (&FnTask, &bool)| match std {
+        _ if imports.contains(&t.file) => false,
         // A header's `const fn` too: a Core W file that imports one names it past this lowering.
         Std::Whole => {
             !header.contains(&t.file)
@@ -1033,13 +1050,10 @@ fn lower_set(
             && (h.clause_kinds.values())
                 .any(|k| matches!(k, Kind::Fallible | Kind::Raise | Kind::Linear | Kind::Once))
     };
-    let eager: Vec<usize> = match std {
-        Std::Whole => Vec::new(),
-        Std::Reached(_) => (d.handlers.iter().enumerate())
-            .filter(|(_, h)| in_std.contains(&h.file) && infers(&h.cname))
-            .map(|(i, _)| i)
-            .collect(),
-    };
+    let eager: Vec<usize> = (d.handlers.iter().enumerate())
+        .filter(|(_, h)| !root_file(h.file) && infers(&h.cname))
+        .map(|(i, _)| i)
+        .collect();
     let bodies = PerPass {
         handlers: (d.handlers.iter().enumerate())
             .map(|(i, h)| {
@@ -1090,6 +1104,7 @@ fn lower_set(
         failed_bodies,
     };
     let mut demand = Demand::new(&early, bodies, |s| root_file(s.file), unwritten, prior);
+    demand.follow_runs(!imports.is_empty());
     // The private items of the judged files, each judged by whether a root reaches it
     // (`unused::unreached`), with what its warning says.
     let judged_items = judge_items(&env, &d, &tasks, &mut demand);
@@ -1165,6 +1180,8 @@ fn lower_set(
                     if left_out.absent.contains(&t.ast.body.span) {
                         f_decl.test = t.test;
                         out.prog.absent.fns.insert(f_decl.name.clone());
+                    } else if opaque.get(t.file, t.name).is_none() {
+                        out.prog.interfaces.unentered.insert(f_decl.name.clone());
                     }
                     f_decl
                 }
@@ -1201,6 +1218,48 @@ fn lower_set(
         }
         demand.scan_early(&early);
         if demand.waiting() {
+            continue;
+        }
+        // What a `const`'s run may enter has its body, an import's declared function too.
+        if let Some(item) = demand.next_run() {
+            demand.enter(Some(item));
+            match item {
+                Item::Body(Pass::Fn, i)
+                    if opaque_fns[i] && !left_out.absent.contains(&tasks[i].ast.body.span) =>
+                {
+                    if imports.contains(&tasks[i].file) {
+                        opaque_fns[i] = false;
+                        let name = tasks[i].name;
+                        out.prog.interfaces.unentered.remove(name);
+                        out.prog.interfaces.run.insert(name.to_string());
+                        demand.again(item);
+                    }
+                }
+                Item::Body(Pass::Fn, i) => {
+                    lowered.fns[i].iter().for_each(|f| demand.fn_decl(f));
+                }
+                Item::Body(Pass::Template, i) => {
+                    (lowered.templates[i].iter()).for_each(|f| demand.fn_decl(f));
+                }
+                Item::Body(Pass::Handler, i) => {
+                    (lowered.handlers[i].iter()).for_each(|h| demand.handler_decl(h));
+                }
+                Item::Body(Pass::Impl, i) => {
+                    (lowered.impls[i].iter()).for_each(|h| demand.handler_decl(h));
+                }
+                Item::Body(Pass::Struct, i) => {
+                    (lowered.structs[i].iter()).for_each(|s| demand.struct_decl(s));
+                }
+                Item::Body(Pass::Extern, i) => {
+                    (lowered.externs[i].iter()).for_each(|x| demand.extern_decl(x));
+                }
+                Item::Body(Pass::Const, i) => {
+                    (lowered.consts[i].iter()).for_each(|c| demand.const_decl(c));
+                }
+                Item::Bound(_) | Item::Enum(_) | Item::Effect(_) | Item::Canon(_) => {
+                    demand.again(item);
+                }
+            }
             continue;
         }
         if out.instances.is_empty() {
@@ -1265,7 +1324,8 @@ fn lower_set(
     let mut unreached = Unreached::default();
     // A header's function no body calls is left out of the whole program too (§11 "Headers"):
     // no item, as it was before the cut, so only the cut records what it leaves out.
-    if matches!(std, Std::Reached(_)) {
+    let cut = matches!(std, Std::Reached(_)) || !imports.is_empty();
+    if cut {
         for (pass, names) in left_out.iter() {
             for &name in names {
                 unreached.names.insert(name.to_string());
@@ -1360,7 +1420,7 @@ fn lower_set(
         super::rows::instantiate(&mut env, &mut out.prog, &mut d.origins, &mut copied, start);
     }
     // What the declaration passes did not take is left out too, named as what `demand` cut.
-    if matches!(std, Std::Reached(_)) {
+    if cut {
         let unreached = std::sync::Arc::get_mut(&mut out.prog.unreached).expect("not shared");
         unreached.names.extend(env.decls.take_left_out());
     }

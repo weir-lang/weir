@@ -594,6 +594,7 @@ fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
     let headers = LoadOptions {
         headers: true,
         library: false,
+        imports: false,
         std: StdLoad::Reached,
         partial: weir::surface::Partial::Dropped,
         blessing: false,

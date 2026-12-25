@@ -32,9 +32,12 @@ pub(in crate::check) struct Inst<'p> {
     glue: Vec<&'p str>,
     /// The check whose summary the previous round published (`View::publish`).
     published: Option<Arc<Entry>>,
-    /// Instances whose checks used its summary.
+    /// Instances whose checks used its summary, or whose bodies name it (`Driver::order_calls`).
     callers: BTreeSet<usize>,
     queued: bool,
+    /// No unit of the program's own, nor one a body names: a check found it by reading it
+    /// (`settle`). `hold_back` has such units checked first.
+    found: bool,
     /// Its check this round was offered to the workers (`Driver::offer`) and not yet taken
     /// back.
     offered: bool,
@@ -78,6 +81,8 @@ pub(in crate::check) struct Driver<'p> {
     /// Instances that read the drop-glue memo: checked again when a ghost call's `get` atoms
     /// grow.
     glue_users: BTreeSet<usize>,
+    /// The functions some drop body calls: the only ones a ghost check of glue reads.
+    glue_calls: FxSet<&'p str>,
     /// What this run may reuse of an earlier one (`Memo::reusable`).
     reuse: Reuse<'p>,
     /// The certificates of an earlier process's run this run may replay (`disk::Disk`).
@@ -300,13 +305,19 @@ impl<'p> Driver<'p> {
         };
         #[cfg(debug_assertions)]
         if let Some(s) = &skeleton {
+            let idx = Index::new(prog);
             assert!(
-                *s.live == Liveness::new(prog) && s.expansive == Index::new(prog).expansive(),
+                *s.live == Liveness::new(prog)
+                    && s.expansive == idx.expansive()
+                    && (s.divergence.as_ref()).is_none_or(|d| d == idx.shared_divergence()),
                 "a filled program's syntax differs from the one it was filled from"
             );
         }
         let (idx, live) = match skeleton {
-            Some(s) => (Index::with_parts(prog, Some(s.expansive), None), s.live),
+            Some(s) => (
+                Index::with_parts(prog, Some(s.expansive), s.divergence),
+                s.live,
+            ),
             None => (Index::new(prog), Arc::new(Liveness::new(prog))),
         };
         let reuse = prev.map_or_else(Reuse::default, |(old, m)| m.reusable(old, &idx));
@@ -315,6 +326,7 @@ impl<'p> Driver<'p> {
         let skeleton = Skeleton {
             live: Arc::clone(&live),
             expansive: idx.expansive(),
+            divergence: None,
         };
         let mut d = Driver {
             c: Checker::with_live(idx, live, probe, watch.map(|w| w.cancel)),
@@ -323,6 +335,7 @@ impl<'p> Driver<'p> {
             work: VecDeque::new(),
             unoffered: Vec::new(),
             glue_users: BTreeSet::new(),
+            glue_calls: FxSet::default(),
             reuse,
             disk,
             memo: Memo {
@@ -372,7 +385,7 @@ impl<'p> Driver<'p> {
     /// missing fixpoint.
     fn check_units(
         &mut self,
-        prog: &Program,
+        prog: &'p Program,
         lists: [Vec<(Span, Unit<'p>)>; 5],
         only: Option<&ItemSet>,
         progress: Option<&dyn Fn(Progress)>,
@@ -380,19 +393,69 @@ impl<'p> Driver<'p> {
         for mut units in lists {
             units.retain(|(site, _)| match only {
                 Some(o) => o.contains(&site.item),
-                None => !prog.library(site.file),
+                None => !prog.library(site.file) && !prog.interfaces.imports.contains(&site.file),
             });
             units.sort_by_key(|u| u.0);
             for (site, unit) in units {
                 self.instance(unit, site);
             }
         }
+        self.order_calls(prog);
         let stuck = self.run(progress);
         // No check emits these, so the probe records them here, as `err_blamed` does a check's.
         for d in &stuck {
             self.c.probe_unchecked(d);
         }
         stuck
+    }
+
+    /// Notes, before any check, the calls and installations written in the bodies of the
+    /// instances and of what they reach: `hold_back` then has the first round check a unit
+    /// after those it reads, not against the top of their summaries and again. A declared
+    /// function's callers read its entry, so nothing waits for its body. A read no call shows
+    /// (glue, a canonical handler) only costs the reader a second check.
+    fn order_calls(&mut self, prog: &'p Program) {
+        let bodies: FxMap<Unit<'p>, Vec<&'p Block>> = unit_bodies(prog)
+            .map(|(u, _, bs)| (u, bs.into_iter().map(|(_, b)| b).collect()))
+            .collect();
+        for b in (bodies.iter())
+            .filter(|(u, _)| matches!(u, Unit::Drop(_)))
+            .flat_map(|(_, b)| b)
+        {
+            walk_block(b, &mut |e| {
+                if let ExprKind::Call { callee, .. } = &e.kind {
+                    self.glue_calls.insert(callee);
+                }
+            });
+        }
+        let mut id = 0;
+        while let Some(inst) = self.insts.get(id) {
+            let idx = &self.c.idx;
+            let mut reads: Vec<(Unit<'p>, Span)> = Vec::new();
+            for b in bodies.get(&inst.unit).into_iter().flatten() {
+                walk_block(b, &mut |e| match &e.kind {
+                    ExprKind::Call { callee, .. } => {
+                        if !prog.interfaces.entries.contains_key(callee)
+                            && let Some(f) = idx.fn_decl(callee)
+                            && !idx.opaque(callee)
+                        {
+                            reads.push((Unit::Fn(&f.name), f.span));
+                        }
+                    }
+                    ExprKind::With { handler, .. } => {
+                        reads.extend(
+                            (idx.handler(handler)).map(|h| (Unit::Handler(&h.name), h.span)),
+                        );
+                    }
+                    _ => {}
+                });
+            }
+            for (unit, span) in reads {
+                let callee = self.instance(unit, span);
+                self.insts[callee].callers.insert(id);
+            }
+            id += 1;
+        }
     }
 
     /// Every diagnostic once: the declarations' (`decls`, the rounds' own appended), then each
@@ -466,11 +529,19 @@ impl<'p> Driver<'p> {
             published: None,
             callers: BTreeSet::new(),
             queued: false,
+            found: false,
             offered: false,
         });
         self.versions.push(Vec::new());
         self.version.push(u32::MAX);
         self.enqueue(id);
+        id
+    }
+
+    /// The body instance of `unit`, which a check found by reading it.
+    fn found(&mut self, unit: Unit<'p>) -> usize {
+        let id = self.instance(unit, self.c.decl_span(unit));
+        self.insts[id].found = true;
         id
     }
 
@@ -521,7 +592,7 @@ impl<'p> Driver<'p> {
         loop {
             let round = states.len() as u32 + 1;
             let mut done = Vec::new();
-            let held = self.hold_back();
+            let held = self.hold_back(states.is_empty());
             // The round's view, which the workers fork, made at its first offer.
             let mut base = None;
             loop {
@@ -572,10 +643,18 @@ impl<'p> Driver<'p> {
     }
 
     /// Takes out of the queue the instances that another queued one may still change, by the
-    /// summary reads found so far, unless the two are on one cycle: checked now, each would be
-    /// checked again once for every call between them. The first round, which has found no read,
-    /// holds none.
-    fn hold_back(&mut self) -> Vec<usize> {
+    /// calls written and the summary reads found so far, unless the two are on one cycle:
+    /// checked now, each would be checked again once for every call between them.
+    ///
+    /// The glue and canonical handlers most units read are named by no call: a check finds them
+    /// (`Inst::found`). So the `first` round checks a sample of a large program's units, and a
+    /// round with such a unit due checks those alone, that the rest read them once settled.
+    ///
+    /// Handlers that install one another are checked in the first round whatever they call,
+    /// from the top of every summary, as the kernel model checks them (`KW.check`): what their
+    /// rounds reach, or that they reach nothing, may depend on where they start (decision 3602).
+    fn hold_back(&mut self, first: bool) -> Vec<usize> {
+        const SAMPLE: usize = 64;
         if self.work.len() < 2 {
             return Vec::new();
         }
@@ -583,6 +662,7 @@ impl<'p> Driver<'p> {
             .map(|i| i.callers.iter().copied().collect())
             .collect();
         let mut waits = vec![false; self.insts.len()];
+        let mut early: Vec<usize> = Vec::new();
         // Components come callers first, so from the last each is decided before its callers.
         for comp in tarjan(&callers).iter().rev() {
             let wait = comp.iter().any(|&m| waits[m]);
@@ -598,11 +678,33 @@ impl<'p> Driver<'p> {
             for &m in comp {
                 waits[m] = wait;
             }
+            if first
+                && comp.len() > 1
+                && (comp.iter()).any(|&m| matches!(self.insts[m].unit, Unit::Handler(_)))
+            {
+                early.extend(comp);
+            }
         }
-        let held = self.work.iter().copied().filter(|&id| waits[id]).collect();
-        self.work.retain(|&id| !waits[id]);
-        self.unoffered.retain(|&id| !waits[id]);
-        held
+        for &m in &early {
+            waits[m] = false;
+        }
+        let mut ready: Vec<usize> = self.work.iter().copied().filter(|&id| !waits[id]).collect();
+        if first && ready.len() > 2 * SAMPLE {
+            ready = (0..SAMPLE)
+                .map(|i| ready[i * ready.len() / SAMPLE])
+                .collect();
+            ready.extend(early);
+        } else if ready.iter().any(|&id| self.insts[id].found) {
+            ready.retain(|&id| self.insts[id].found);
+        }
+        let mut held = vec![true; self.insts.len()];
+        for &id in &ready {
+            held[id] = false;
+        }
+        let back = self.work.iter().copied().filter(|&id| held[id]).collect();
+        self.work.retain(|&id| !held[id]);
+        self.unoffered.retain(|&id| !held[id]);
+        back
     }
 
     /// Publishes a round's summaries; queues the instances that used one that changed.
@@ -616,7 +718,7 @@ impl<'p> Driver<'p> {
             // A ghost call (drop glue's `get` atoms) reads a function's summary without being
             // its caller: when its `get` atoms change, the memoised drop rows and the instances
             // that read them are stale (decision 64).
-            if matches!(self.insts[id].unit, Unit::Fn(_))
+            if matches!(self.insts[id].unit, Unit::Fn(n) if self.glue_calls.contains(n))
                 && old.map(|s| &s.gets) != Some(&entry.summary.gets)
             {
                 self.view.forget_glue();
@@ -977,7 +1079,7 @@ impl<'p> Driver<'p> {
         for &(unit, used) in units {
             let k = match self.view.instance_of(unit) {
                 Some(k) => k,
-                None => self.instance(unit, self.c.decl_span(unit)),
+                None => self.found(unit),
             };
             if used {
                 self.insts[k].callers.insert(id);
@@ -991,7 +1093,7 @@ impl<'p> Driver<'p> {
                 continue;
             }
             if self.view.instance_of(unit).is_none() {
-                self.instance(unit, self.c.decl_span(unit));
+                self.found(unit);
             }
         }
         if glue {
@@ -1019,7 +1121,7 @@ impl<'p> Driver<'p> {
 
     /// What the run found (`Report`), the index it checked with and the probe it recorded into.
     pub(in crate::check) fn report(
-        self,
+        mut self,
         diags: Vec<Diag>,
     ) -> (Report, Index<'p>, Option<Box<probe::Probe<'p>>>) {
         let literals = self.literals();
@@ -1029,10 +1131,14 @@ impl<'p> Driver<'p> {
         let summaries = (self.insts.into_iter())
             .filter_map(|i| Some(((*i.name).clone(), Summary(i.published?))))
             .collect();
+        let divergence = self.c.idx.computed_divergence();
+        if let Some(s) = &mut self.memo.skeleton {
+            s.divergence = divergence.clone();
+        }
         let report = Report {
             diags,
             interfaces: std::sync::OnceLock::new(),
-            divergence: self.c.idx.computed_divergence(),
+            divergence,
             summaries,
             rechecked,
             reused: self.reused + self.replayed,
@@ -1090,9 +1196,8 @@ mod tests {
     }
 
     /// A round checks no instance that another queued one may still change (`hold_back`): along a
-    /// chain of calls whose last function needs a `Panic` that halts, each caller is checked in
-    /// the first round and once after its callee's bound settles, not once a call below it. A
-    /// cycle's instances do not wait for each other.
+    /// chain of calls whose last function needs a `Panic` that halts, each caller is checked
+    /// once, after its callee's bound settles. A cycle's instances do not wait for each other.
     #[test]
     fn a_need_climbs_a_chain_of_calls_in_one_check_each() {
         let checks = |last: &str| {
@@ -1117,7 +1222,7 @@ mod tests {
             ))
         };
         let chain = f0("i");
-        assert!(chain <= 2 * 41, "{chain} checks of 41 functions");
+        assert_eq!(chain, 41, "checks of 41 functions");
         // `f0` closes the cycle: every function on it is due with its callee.
         assert!(f0("f39[p](i)") > chain);
     }
@@ -1158,30 +1263,33 @@ mod tests {
         }
     }
 
-    /// An instance queued again with every read it made reading the same (most are drop glue's
-    /// users, queued whenever a function's `get` atoms change, `publish`) replays its last check
-    /// instead of running it (`replay_last`; under debug assertions each replay is compared with a
-    /// check), and a program's checks replay some.
+    /// An instance queued again with every read it made reading the same replays its last check
+    /// instead of running it (`replay_last`; under debug assertions each replay is compared with
+    /// a check): drop glue's users are queued whenever the `get` atoms of a function a drop body
+    /// calls change (`publish`). `f`, `g` and `h` are published a round apart, so `t` and `u`, which
+    /// destroy a value whose glue calls neither, are queued again once that glue has settled:
+    /// then `t` walks it again, and `u` reads it as it did.
     #[test]
     fn an_instance_whose_reads_are_unchanged_replays_its_last_check() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/core");
-        let mut replayed = Vec::new();
-        for f in std::fs::read_dir(dir).expect("examples/core") {
-            let path = f.expect("an entry").path();
-            if path.extension().is_none_or(|e| e != "w") {
-                continue;
-            }
-            let src = std::fs::read_to_string(&path).expect("readable");
-            let an = crate::Analysis::new("t.w", &src);
-            let Ok(prog) = an.program() else { continue };
-            let (d, _) = Driver::check_program(prog, None);
-            replayed.push((
-                path.file_name().map(|n| n.to_owned()),
-                d.replayed,
-                d.ran.len(),
-            ));
-        }
-        assert!(replayed.iter().any(|r| r.1 > 0), "{replayed:?}");
+        let src = "fn f() -> Unit { () }\n\
+                   fn g() -> Unit { f() }\n\
+                   fn h() -> Unit { g() }\n\
+                   struct F: destruct { n: Int } drop { f() }\n\
+                   struct G: destruct { n: Int } drop { g() }\n\
+                   struct H: destruct { n: Int } drop { h() }\n\
+                   struct B: destruct { n: Int } drop { () }\n\
+                   fn t() -> Unit { let b = B { n: 1 }; destroy b }\n\
+                   fn u() -> Unit { let b = B { n: 1 }; destroy b }\n\
+                   fn main() -> Unit { t(); u() }\n";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let (d, diags) = Driver::check_program(&prog, None);
+        assert!(diags.is_empty(), "{diags:?}");
+        let ran: Vec<String> = (d.ran.iter())
+            .map(|&i| d.insts[i].name.to_string())
+            .collect();
+        assert!(d.replayed > 0, "{ran:?}");
     }
 
     /// A check whose rounds' checks run ahead on worker threads (`workers`) is the check on one
@@ -1368,6 +1476,7 @@ mod tests {
             let mode = crate::surface::LoadOptions {
                 headers,
                 library: false,
+                imports: false,
                 std: crate::surface::StdLoad::Reached,
                 partial: crate::surface::Partial::Dropped,
                 blessing: false,
@@ -1386,6 +1495,7 @@ mod tests {
         let lib = crate::surface::LoadOptions {
             headers: true,
             library: true,
+            imports: false,
             std: crate::surface::StdLoad::Reached,
             partial: crate::surface::Partial::Dropped,
             blessing: false,

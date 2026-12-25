@@ -955,6 +955,22 @@ pub struct Interfaces {
     pub unpublished: BTreeMap<String, String>,
     /// Checked as a library (`weir check --lib`): no `main` is required.
     pub lib: bool,
+    /// The files read by their committed entries alone, a module's imports (surface.md §11 "One
+    /// module"): their units are checked only where a check reads them.
+    pub imports: BTreeSet<FileId>,
+    /// The `pub fn`s of `imports` the program calls that their `.iface` has no entry for: no
+    /// body was loaded, and callers assume their declared bounds alone, as `Absent::fns`'.
+    pub unentered: BTreeSet<String>,
+    /// The functions of `imports` a `const`'s run may enter (R-Comptime), whose bodies are
+    /// loaded beside their entries.
+    pub run: BTreeSet<String>,
+}
+
+impl Interfaces {
+    /// Whether function `f` is a header's with no body loaded.
+    pub fn bodiless(&self, f: &str) -> bool {
+        self.entries.get(f).is_some_and(|e| e.opaque) || self.unentered.contains(f)
+    }
 }
 
 /// A `pub fn`'s entry in its file's committed `.iface`: the header and the indented lines as

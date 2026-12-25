@@ -2178,6 +2178,27 @@ impl BodyLowerer<'_> {
                 self.err_fix(SRule::Cap, method.span, msg, fix);
                 return self.error_node(span);
             }
+            // The larger of two values is `std::cmp`'s function: `Iterator::max`, the largest of
+            // its items, takes no argument.
+            if matches!(mname, "max" | "min")
+                && args.len() == 1
+                && p.trait_ == ITERATOR
+                && !resolves
+                && !required_resolves
+                && pointee.is_none()
+            {
+                let of = match mname {
+                    "max" => "larger",
+                    _ => "smaller",
+                };
+                let msg = format!(
+                    "`{mname}` here is trait `Iterator`'s method, which `{}` does not implement; the {of} of two values of a type with `Ord` is `std::cmp::{mname}(a, b)`",
+                    fmt_ity(&self.infer.resolve(&self_ty)),
+                );
+                self.err(SRule::Cap, method.span, msg);
+                let _ = self.lower_expr(&args[0], None);
+                return self.error_node(span);
+            }
             let unresolved_ok = required.is_none() && pointee.is_none();
             if (resolves || unresolved_ok) && !required_resolves {
                 let recv_expr = self.adapt_method_receiver(recv, lowered, p.recv, recv.span);

@@ -978,6 +978,7 @@ fn server_load() -> weir::surface::LoadOptions {
     weir::surface::LoadOptions {
         headers: true,
         library: false,
+        imports: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
         blessing: false,
@@ -4969,6 +4970,7 @@ impl Tr for Item {
     let opts = weir::surface::LoadOptions {
         headers: true,
         library: false,
+        imports: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
         blessing: false,
@@ -5269,6 +5271,7 @@ impl dbg::Debug for Item = DeriveDebug;
     let opts = weir::surface::LoadOptions {
         headers: true,
         library: false,
+        imports: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
         blessing: false,
@@ -6347,6 +6350,7 @@ fn completion_imports_from_the_documents_package() {
     let opts = weir::surface::LoadOptions {
         headers: true,
         library: false,
+        imports: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
         blessing: false,

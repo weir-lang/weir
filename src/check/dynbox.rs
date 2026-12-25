@@ -169,6 +169,8 @@ impl<'p> Checker<'p> {
             // Clause 4: called later, anywhere, by code that cannot see what its exit left in
             // what it received (`leave_unit`): reported here.
             ended,
+            // And may be called again: what its body ended in what it captured.
+            captures_ended,
             // A move list is written only on a `held` argument (R-Held clause 4), never a box's.
             moved: _,
             // Only a literal's body leaves held tasks for the code it is written in, never a
@@ -306,7 +308,7 @@ impl<'p> Checker<'p> {
             let msg = "the boxed closure stores a borrow where it outlives the call; a `dyn` closure stores none, its parameters' referents included: copy out what it keeps";
             self.err(Rule::Dyn, span, msg);
         }
-        if let Some(e) = ended {
+        for e in ended.iter().chain(captures_ended) {
             self.report_ended(e);
         }
         // Clause 4: the call cannot check what it holds of its arguments across a migration.

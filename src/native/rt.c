@@ -8022,6 +8022,20 @@ static uint64_t cpu_detect(void) {
 #endif
 }
 
+// Whether the program's package says `runtime sealed`: the runtime reads no variable then.
+static int env_sealed;
+
+// The runtime's own variable `name`: unset to a sealed program, and to a process running with
+// more rights than who started it, whose environment is not the program's to trust.
+static const char *runtime_env(const char *name) {
+    if (env_sealed) return NULL;
+#if defined(__APPLE__)
+    return issetugid() ? NULL : getenv(name);
+#else
+    return secure_getenv(name);
+#endif
+}
+
 // The set `WEIR_CPU` names, as the interpreter reads it (`prelude::CpuSet::parse`): `all` (and
 // unset), `none` (and empty), or features separated by commas, each bringing those it includes.
 // It masks what the CPU has, never adds to it. A name that is no feature ends the process with
@@ -8031,7 +8045,7 @@ static uint64_t cpu_env_mask(void) {
         const char *name;
         uint64_t bits;
     } names[] = {{"sse42", 1}, {"avx2", 2 | 1}, {"bmi2", 4}, {"avx512", 8 | 2 | 1}};
-    const char *s = getenv("WEIR_CPU");
+    const char *s = runtime_env("WEIR_CPU");
     if (!s) return ~(uint64_t)0;
 #define CPU_BLANK(ch) ((ch) == ' ' || ((ch) >= '\t' && (ch) <= '\r'))
     const char *b = s, *e = s + strlen(s);
@@ -8081,9 +8095,9 @@ void weir_rt_init(int argc, char **argv) {
     // `WEIR_DEVICE=sim` selects the simulator, the test oracle. Any other setting, or none, runs the
     // real backend (decision 390): on Linux io_uring, falling back to epoll, `uring` or `epoll`
     // forcing one; on Darwin kqueue, which `kqueue` names, and the others are refused.
-    const char *dev = getenv("WEIR_DEVICE");
+    const char *dev = runtime_env("WEIR_DEVICE");
     if (!dev || strcmp(dev, "sim") != 0) {
-        if (weir_dev_init(WEIR_DEV_MAX_WORKERS) < 0) {
+        if (weir_dev_init(WEIR_DEV_MAX_WORKERS, dev) < 0) {
 #if defined(__APPLE__)
             rt_halt("the device backend did not start (WEIR_DEVICE: sim or kqueue)");
 #else
@@ -8092,7 +8106,7 @@ void weir_rt_init(int argc, char **argv) {
         }
         dev_real = 1;
     }
-    const char *spec = getenv("WEIR_RT");
+    const char *spec = runtime_env("WEIR_RT");
     if (spec) {
         // Words split at blanks; a flag's operand, its following words up to the next flag,
         // joined by single spaces.
@@ -8135,6 +8149,12 @@ void weir_rt_init(int argc, char **argv) {
         env_prog = argv[0];
         weir_dev_args(env_args);
     }
+}
+
+// `weir_rt_init` of a program whose package says `runtime sealed` (docs/syntax.md "Packages").
+void weir_rt_init_sealed(int argc, char **argv) {
+    env_sealed = 1;
+    weir_rt_init(argc, argv);
 }
 
 // `weir build --confine` (systems.md §26.4): C `main` calls it after `weir_rt_init`, before

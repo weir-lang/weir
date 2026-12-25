@@ -2014,8 +2014,8 @@ pub(super) struct LockRun {
     pub(super) before: Vec<(usize, BTreeSet<usize>)>,
     /// The nodes of the backings the payload's owners brought.
     pub(super) brought: BTreeSet<usize>,
-    /// The loans a capture may have been given that the holder's `&mut`s may hold, which the
-    /// lent parts hold in the body and the body stored none of.
+    /// The loans a capture may have been given that the holder's `&mut`s may hold, and where
+    /// there are any those it does: the lent parts hold them in the body, which stored none.
     pub(super) given: BTreeSet<usize>,
     /// The storage lent, and where it may lie past a handle.
     pub(super) holder: BTreeSet<usize>,
@@ -3489,6 +3489,10 @@ pub(super) struct ClosureSig {
     /// A loan its own write ended, left in what it received (`leave_unit`): reported where it is
     /// handed on, where the code it is handed to cannot see it (R-Loan clause 11).
     pub(super) ended: Option<Rc<EndedAtExit>>,
+    /// A loan its body ended, left in a capture it names (`j` of `*j = 2; k.b = Box::new(5)`):
+    /// handed on, it may run again on that capture, and the code it is written in may use what
+    /// the capture holds. A call by name runs the body there, which says both.
+    pub(super) captures_ended: Option<Rc<EndedAtExit>>,
     /// Each value a `move(…)` list moves into it, at the literal: what it borrows and its type.
     /// A held task depends on that storage as on a borrow, even of a copy local, and writes
     /// through a moved `&mut` as through a copy it captures (R-Held clause 5).
@@ -3602,6 +3606,7 @@ impl ClosureSig {
             cap_param_uids,
             borrows_out,
             ended,
+            captures_ended,
             moved,
             held,
             destroys,
@@ -3627,6 +3632,7 @@ impl ClosureSig {
             cap_param_uids: cap_param_uids.clone(),
             borrows_out: *borrows_out,
             ended: ended.clone(),
+            captures_ended: captures_ended.clone(),
             moved: (moved.iter())
                 .map(|(o, t)| (o.iter().filter_map(|&x| g(x)).collect(), t.clone()))
                 .collect(),

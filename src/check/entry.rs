@@ -257,7 +257,7 @@ impl Checker<'_> {
     /// instance; in a program with an expansive cycle (W-Type clause 13), whose instances are
     /// unbounded, that type with its declarations' arguments dropped, as `Index::seen_key`
     /// cuts its walks there.
-    fn position_key(&self, c: &Ty) -> Ty {
+    pub(super) fn position_key(&self, c: &Ty) -> Ty {
         match self.idx.finite() {
             true => c.clone(),
             false => c.erase_args(),

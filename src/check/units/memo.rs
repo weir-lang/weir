@@ -217,12 +217,14 @@ pub(in crate::check) struct Memo {
 }
 
 /// What a check derives from its program's syntax alone, which `syntax::fill_values` never
-/// changes: liveness (`Liveness`) and W-Type's expansive uses. A run over the program filled
+/// changes: liveness (`Liveness`), W-Type's expansive uses and the divergence call graph. A run over the program filled
 /// with other values (`Prior::Filled`) takes it from the run before.
 #[derive(Clone, Debug)]
 pub(in crate::check) struct Skeleton {
     pub(in crate::check) live: Arc<Liveness>,
     pub(in crate::check) expansive: Arc<[ExpansiveUse]>,
+    /// The divergence call graph's decisions, once a check read them.
+    pub(in crate::check) divergence: Option<Arc<Divergence>>,
 }
 
 /// A run's declarations' check (`Checker::check_declarations`), which a run over the same

@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::compare::read_through;
+use super::control::{BUF_GET, buf_get};
 use super::{BodyLowerer, PlaceUse};
 use crate::surface::SRule;
 use crate::surface::drops::WILD_SLOT;
@@ -1564,8 +1565,14 @@ impl BodyLowerer<'_> {
         let Some((home, targs)) = self.enum_instance(&occ_ty, en, span) else {
             // An error type was reported where it arose.
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
+                let got = match &em.root {
+                    Some(root) if occ.is_empty() && en == "Option" && buf_get(root) => {
+                        format!(": {BUF_GET}")
+                    }
+                    _ => String::new(),
+                };
                 let msg = format!(
-                    "a variant of `{en}` where `{}` is matched",
+                    "a variant of `{en}` where `{}` is matched{got}",
                     self.infer.resolve(&occ_ty).user_shown()
                 );
                 self.err(SRule::Type, span, msg);

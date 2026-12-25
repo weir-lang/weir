@@ -47,6 +47,7 @@ pub fn emit(prog: &MirProgram, opts: EmitOpts<'_>) -> String {
         .map(|f| format!("{}{}", if f.on { '+' } else { '-' }, f.name))
         .collect();
     e.confine = opts.confine;
+    e.sealed = opts.sealed;
     e.claim_mode = opts.claims;
     e.vec_mem = (prog.fns.iter()).any(|f| e.extra_features(f) != 0);
     e.emit_program()
@@ -99,6 +100,7 @@ fn emitter(prog: &MirProgram, sanitizer: Option<Sanitizer>, opt: OptLevel) -> Em
         isa: Isa::default(),
         fn_isa: Isa::default(),
         confine: false,
+        sealed: false,
         cpu_word: false,
         vec_mem: false,
         target_features: Vec::new(),
@@ -1022,6 +1024,8 @@ struct Emitter<'a> {
     fn_isa: Isa,
     /// C `main` calls `weir_rt_confine` after `weir_rt_init` (`weir build --confine`).
     confine: bool,
+    /// C `main` starts the runtime with `weir_rt_init_sealed` (`BuildOpts::sealed`).
+    sealed: bool,
     /// Some `Rvalue::CpuHas` reads `@weir_rt_cpu`, the word of features the runtime filled.
     cpu_word: bool,
     /// Some function is compiled with a feature the target lacks, so every vector argument and

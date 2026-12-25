@@ -182,6 +182,7 @@ enum Undone {
 fn whole(opts: LoadOptions) -> LoadOptions {
     LoadOptions {
         headers: false,
+        imports: false,
         ..opts
     }
 }
@@ -324,6 +325,12 @@ impl Analysis {
                 deps: Vec::new(),
                 package: false,
                 header: false,
+                imported: Span {
+                    file: FileId::USER,
+                    item: syntax::ItemId::FILE,
+                    lo: 0,
+                    hi: 0,
+                },
                 // A Core W file's gate is the package pass's (`package::Packages`).
                 unsafe_denied: None,
             }];
@@ -331,10 +338,7 @@ impl Analysis {
                 .parent()
                 .unwrap_or(std::path::Path::new(""));
             let root = loader.package(dir).map(|p| p.root);
-            let opts = LoadOptions {
-                headers: false,
-                ..opts
-            };
+            let opts = whole(opts);
             committed.extend(surface::committed_interfaces(
                 &mut files,
                 std::slice::from_ref(&root),

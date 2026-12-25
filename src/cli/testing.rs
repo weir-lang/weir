@@ -910,6 +910,7 @@ mod tests {
     const OPTS: LoadOptions = LoadOptions {
         headers: false,
         library: false,
+        imports: false,
         std: StdLoad::Reached,
         partial: Partial::Dropped,
         blessing: false,

@@ -9,6 +9,7 @@ use crate::surface::{LoadOptions, NoFiles, Partial, StdLoad};
 const OPTS: LoadOptions = LoadOptions {
     headers: false,
     library: false,
+    imports: false,
     std: StdLoad::Reached,
     partial: Partial::Dropped,
     blessing: false,

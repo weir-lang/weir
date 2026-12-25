@@ -3323,10 +3323,9 @@ int weir_dev_table_shared(void) {
 }
 
 /* Starts the table: no slot is touched until its first use (`ensure`). */
-int weir_dev_init(int nworkers) {
+int weir_dev_init(int nworkers, const char *force) {
   if (g_workers) return -EALREADY;
   if (nworkers <= 0 || nworkers > WEIR_DEV_MAX_WORKERS) return -EINVAL;
-  const char *force = getenv("WEIR_DEVICE");
 #if defined(__linux__)
   int want = BACKEND_NONE;
   if (force && *force) {

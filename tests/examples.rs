@@ -283,6 +283,7 @@ fn shows_its_outputs(p: &Program) -> Result<(), String> {
         LoadOptions {
             headers: false,
             library: true,
+            imports: false,
             std: StdLoad::Reached,
             partial: weir::surface::Partial::Dropped,
             blessing: false,
@@ -379,6 +380,7 @@ fn doc_examples_print_their_footers(doc: &str, least: usize) {
             let options = LoadOptions {
                 headers: false,
                 library: true,
+                imports: false,
                 std: StdLoad::Reached,
                 partial: weir::surface::Partial::Dropped,
                 blessing: false,
@@ -462,6 +464,7 @@ fn example_tests_pass() {
         let options = LoadOptions {
             headers: false,
             library: true,
+            imports: false,
             std: StdLoad::Reached,
             partial: weir::surface::Partial::Dropped,
             blessing: false,
@@ -954,6 +957,7 @@ fn library() -> LoadOptions {
     LoadOptions {
         headers: false,
         library: true,
+        imports: false,
         std: StdLoad::Reached,
         partial: weir::surface::Partial::Dropped,
         blessing: false,

@@ -294,6 +294,7 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         }
         RtFn::SlotNew | RtFn::SlotGroup | RtFn::SlotDrop => Owner(SLOTS),
         RtFn::Init
+        | RtFn::InitSealed
         | RtFn::RootBacking
         | RtFn::FrameFree
         | RtFn::DiskUnsynced

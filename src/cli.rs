@@ -126,8 +126,9 @@ pub enum IfaceMode {
     Since(String),
     /// Finds the commit that last moved the interface of the item at that path.
     Blame(String),
-    /// Rewrites the package's `.iface` files from the program.
-    Bless,
+    /// Rewrites `.iface` files from the program: the package's, or with `module` the file's
+    /// own, its imports read by theirs (`LoadOptions::imports`).
+    Bless { module: bool },
 }
 
 /// `weir build`'s compiler options, owning what `BuildOpts` borrows.
@@ -173,6 +174,7 @@ impl BuildArgs {
             remarks: self.remarks,
             libs: &self.libs,
             confine: self.confine,
+            sealed: false,
             claims: self.claims,
             cost: false,
         }
@@ -204,7 +206,8 @@ impl Command {
     /// is loaded whole by every command. A run, an exploration, a build and the Core W a
     /// program elaborates to need std's bodies too, and `--bless` writes every loaded package
     /// file's interface, so it reads every body, its own package's in place of their committed
-    /// interfaces (`LoadOptions::blessing`). A query and `--blame` load the whole of std
+    /// interfaces (`LoadOptions::blessing`). A check of a library, and `--bless --lib`, judge
+    /// the entry's module alone (`LoadOptions::imports`). A query and `--blame` load the whole of std
     /// (`StdLoad::Whole`): their answer about a std item, a caller in std included, is
     /// the one std's every item gives; every other command loads of std what the program names
     /// (decision 8700) and elaborates what it reaches.
@@ -219,6 +222,7 @@ impl Command {
                         | IfaceMode::Diff(_)
                         | IfaceMode::Since(_)
                         | IfaceMode::Blame(_)
+                        | IfaceMode::Bless { module: true }
                 )
                 | Command::Query(_)
         );
@@ -229,9 +233,16 @@ impl Command {
         LoadOptions {
             headers,
             library,
+            imports: library
+                && matches!(
+                    self,
+                    Command::Check { .. }
+                        | Command::Diagnostics(Scope::Check)
+                        | Command::Interface(IfaceMode::Bless { module: true })
+                ),
             std,
             partial: crate::surface::Partial::Dropped,
-            blessing: matches!(self, Command::Interface(IfaceMode::Bless)),
+            blessing: matches!(self, Command::Interface(IfaceMode::Bless { .. })),
         }
     }
 
@@ -700,7 +711,7 @@ fn command(
                 }
             }
         }
-        Command::Interface(IfaceMode::Bless) => {
+        Command::Interface(IfaceMode::Bless { .. }) => {
             if packages.is_empty() {
                 let _ = writeln!(
                     err,
@@ -769,6 +780,7 @@ fn command(
             let idx = index(Gate::Checked, err)?;
             let opts = BuildOpts {
                 cost: cost.is_some(),
+                sealed: packages.sealed(an.entry_file()),
                 ..args.opts()
             };
             let reports = Reports {

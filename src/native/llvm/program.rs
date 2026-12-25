@@ -258,7 +258,12 @@ impl<'a> Emitter<'a> {
                 args.push_str("ptr null");
             }
         }
-        self.call_rt(s, None, RtFn::Init, &[&"%argc", &"%argv"]);
+        let init = if self.sealed {
+            RtFn::InitSealed
+        } else {
+            RtFn::Init
+        };
+        self.call_rt(s, None, init, &[&"%argc", &"%argv"]);
         if self.confine {
             // After the runtime's own start, before `main`'s body (systems.md §26.4); an
             // unconfined binary has no call, so its link keeps none of the confinement code.

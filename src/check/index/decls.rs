@@ -345,8 +345,7 @@ impl<'p> Decls<'p> {
     /// committed entry with no body loaded, or one a rejected surface program's elaboration left
     /// absent (`Absent::fns`).
     pub(in crate::check) fn opaque(&self, f: &str) -> bool {
-        self.prog.absent.fns.contains(f)
-            || (self.prog.interfaces.entries.get(f)).is_some_and(|e| e.opaque)
+        self.prog.absent.fns.contains(f) || self.prog.interfaces.bodiless(f)
     }
     /// `found`, the lookup of item `n`; one of an item elaboration left out as unreached is an
     /// internal error (`Unreached::assert_reached`), never an unknown name.

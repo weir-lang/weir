@@ -58,7 +58,7 @@ pub(crate) fn report(
         let mut bytes = certs.encode();
         bytes.extend_from_slice(n.as_bytes());
         if write_entry(&key.dir, PREFIX, &n, &seal(bytes)) {
-            tidy(&key.dir, key.owner, PREFIX, 128);
+            tidy(&key.dir, key.owner, PREFIX, 512);
         }
     }
     Some(r)

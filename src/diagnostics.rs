@@ -27,6 +27,10 @@ pub enum Code {
     /// A package rule (package.rs): an out-of-date committed interface, or `unsafe` where the
     /// package's manifest does not allow it.
     Package(PackageRule),
+    /// R-Interface at the line loading a module read by its committed entries, which are stale
+    /// (`surface::LoadOptions::imports`): unlike `PackageRule::Interface`'s, no edit of the
+    /// module checked mends it.
+    Import,
     /// A Core W parse error (`weir check file.w` prints it as `parse error`).
     Parse,
 }
@@ -37,6 +41,7 @@ impl Code {
             Code::Check(r) => r.name(),
             Code::Surface(r) => r.name(),
             Code::Package(r) => r.name(),
+            Code::Import => PackageRule::Interface.name(),
             Code::Parse => "W-Parse",
         }
     }

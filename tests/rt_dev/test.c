@@ -869,7 +869,7 @@ static uint16_t bound_port(int fd) {
 
 int main(void) {
   /* Workers 0 and 1 serve the ops below (`wait_key` reaps both); worker 2 starts only to attach. */
-  if (weir_dev_init(3) != 0) {
+  if (weir_dev_init(3, getenv("WEIR_DEVICE")) != 0) {
     fprintf(stderr, "weir_dev_init failed\n");
     return 1;
   }

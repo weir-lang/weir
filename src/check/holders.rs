@@ -56,7 +56,12 @@ impl<'p> Checker<'p> {
     /// there is read as an `&`, and only a `Mutex` payload or a plain handle's payload is still
     /// written. A closure's or `dyn` box's captures are written by its body, judged where it is
     /// written; an owner, a `Slots` table, a continuation and an atomic cell hold no position.
-    pub(super) fn holder_positions(&self, t: &Ty) -> Positions {
+    pub(super) fn holder_positions(&self, t: &Ty) -> Arc<Positions> {
+        self.idx.holders(t, |t| self.holder_walk(t))
+    }
+
+    /// `holder_positions`' walk.
+    fn holder_walk(&self, t: &Ty) -> Positions {
         let mut out = Positions::default();
         // Keyed by declaration where a use is expansive (W-Type clause 13, which rejects the
         // program): its instances never repeat (decision 15309).
@@ -223,9 +228,9 @@ impl<'p> Checker<'p> {
             if !lends || d.ret.declared_origins().is_some() {
                 continue;
             }
-            for p in self.holder_positions(&d.ret).list {
+            for p in &self.holder_positions(&d.ret).list {
                 if p.kind == PosKind::Lock && !out.contains(&p.ty) {
-                    out.push(p.ty);
+                    out.push(p.ty.clone());
                 }
             }
         }

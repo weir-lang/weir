@@ -173,6 +173,8 @@ pub(super) struct Answers {
     pointees: crate::fxhash::FxMap<(u32, bool), Option<Arc<[Ty]>>>,
     /// `Checker::borrow_positions`' lists, by the number of the type.
     positions: crate::fxhash::FxMap<u32, Arc<[Ty]>>,
+    /// `Checker::holder_positions`, by the number of the type.
+    holders: crate::fxhash::FxMap<u32, Arc<holders::Positions>>,
     /// The walks `asked` made to keep an answer, for the tests that pin what is kept.
     #[cfg(test)]
     walked: usize,
@@ -197,6 +199,7 @@ impl Answers {
         self.parts.clear();
         self.pointees.clear();
         self.positions.clear();
+        self.holders.clear();
     }
     /// The drop glue kept for `ty` (`Index::glue_of`).
     fn glue(&self, ty: &Ty) -> Option<&Arc<GlueOf>> {
@@ -1242,9 +1245,11 @@ impl<'p> Index<'p> {
             | Ty::NewQueue
             | Ty::Slots(..)
             | Ty::NewSlots
-            | Ty::Owner(..)
-            | Ty::Fn(_) => true,
+            | Ty::Owner(..) => true,
             Ty::Dyn(_, _, h, _) => *h == DynHolds::Borrows,
+            // A `fn` value is never re-pointed (W-FnValue clause 3): what it borrows is its
+            // captures', each re-pointed on its own.
+            Ty::Fn(_) => false,
             plain_ty!() | Ty::Fd | Ty::Group | Ty::Mem(_) | Ty::Atomic(_) => false,
         }
     }
@@ -1678,6 +1683,28 @@ impl<'p> Index<'p> {
             }
         };
         out.extend(list.iter().cloned());
+    }
+    /// The holder positions of `ty` (`Checker::holder_positions`), which `walk` finds, kept as
+    /// `positions` keeps the borrow positions.
+    pub(in crate::check) fn holders(
+        &self,
+        ty: &Ty,
+        walk: impl FnOnce(&Ty) -> holders::Positions,
+    ) -> Arc<holders::Positions> {
+        if !names_decl(ty) {
+            return Arc::new(walk(ty));
+        }
+        {
+            let a = self.answers.read().expect("walk memo");
+            if let Some(p) = (a.tys.get(ty)).and_then(|t| a.holders.get(t)) {
+                return Arc::clone(p);
+            }
+        }
+        let p = Arc::new(walk(ty));
+        let mut a = self.answers.write().expect("walk memo");
+        let t = a.ty_id(ty);
+        a.holders.insert(t, Arc::clone(&p));
+        p
     }
     /// `may_borrow_into_shape`, walked.
     fn borrows_into_shape(&self, result: &Ty, storage: &Ty, closed: &[&str]) -> bool {

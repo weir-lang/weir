@@ -1,6 +1,7 @@
 // corpus.md §5.W.13 R-closure-handed-write-under-captured-mut ❌ R-Loan: R-closure-write-under-captured-mut with the closure handed to a callback parameter
 // Handing it on kept every loan the call's operands hold, the closure's own among them; only the other operands' are the handing check's (decision 719). Borrow-liveness monitor.
-//~ ERROR R-Loan @13
+//~ ERROR R-Loan @10
+//~ ERROR R-Loan @14
 //~ UNCHECKED violation borrow-liveness
 fn run(g: fn() -> Unit) -> Unit { g() }
 fn main[p: Panic]() -> Int {

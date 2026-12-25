@@ -237,6 +237,7 @@ mod tests {
         opts: LoadOptions {
             headers: false,
             library: false,
+            imports: false,
             std: crate::surface::StdLoad::Reached,
             partial: crate::surface::Partial::Dropped,
             blessing: false,

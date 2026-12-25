@@ -1345,11 +1345,11 @@ impl<'p> Checker<'p> {
             }
             // Handed on, it is called where the code it is handed to cannot see what its exit
             // left in what it received (`leave_unit`): a loan its own write ended.
-            if let (Some(Ty::Fn(..)), Some(e)) = (
-                params.get(i),
-                info.closure.as_ref().and_then(|c| c.ended.clone()),
-            ) {
-                self.report_ended(&e);
+            // And so may what its body ended in what it captured, which it may run on again.
+            if let (Some(Ty::Fn(..)), Some(c)) = (params.get(i), info.closure.clone()) {
+                for e in c.ended.iter().chain(&c.captures_ended) {
+                    self.report_ended(e);
+                }
             }
             // Handed on, a closure is called with capabilities its holder supplies unseen here:
             // what it borrows of one capability parameter's state where another may be
@@ -2027,8 +2027,8 @@ impl<'p> Checker<'p> {
                 if held.is_empty() {
                     continue;
                 }
-                for p in this.holder_positions(st).list {
-                    let (PosKind::Lock, false, Some(h)) = (p.kind, p.lent, p.handle) else {
+                for p in &this.holder_positions(st).list {
+                    let (PosKind::Lock, false, Some(h)) = (p.kind, p.lent, &p.handle) else {
                         continue;
                     };
                     if !this.carries_borrow(&p.ty) {
@@ -2036,7 +2036,7 @@ impl<'p> Checker<'p> {
                     }
                     let kept = takes(this, &p.ty, &held, sources);
                     if !kept.is_empty() {
-                        out.push((h, p.ty, kept));
+                        out.push((h.clone(), p.ty.clone(), kept));
                     }
                 }
             }
@@ -2124,9 +2124,9 @@ impl<'p> Checker<'p> {
                     LocalKind::State | LocalKind::SelfState | LocalKind::Frame
                 );
                 let positions: Vec<Ty> = match untyped {
-                    true => (self.holder_positions(t).list.into_iter())
+                    true => (self.holder_positions(t).list.iter())
                         .filter(|p| p.kind == PosKind::Lock)
-                        .map(|p| p.ty)
+                        .map(|p| p.ty.clone())
                         .collect(),
                     false => own.locks_in_place().cloned().collect(),
                 };
@@ -2266,18 +2266,18 @@ impl<'p> Checker<'p> {
                 let deps = ctx.op_deps(flow, c, r);
                 let mut through = vec![ty.clone()];
                 through.extend(
-                    (self.holder_positions(&ty).list.into_iter())
+                    (self.holder_positions(&ty).list.iter())
                         .filter(|p| p.kind == PosKind::Mut && self.carries_borrow(&p.ty))
-                        .map(|p| Ty::Borrow(Mutability::Mut, Box::new(p.ty), None)),
+                        .map(|p| Ty::Borrow(Mutability::Mut, Box::new(p.ty.clone()), None)),
                 );
                 let nodes: BTreeSet<usize> = (through.iter())
                     .flat_map(|t| self.frontier(ctx, flow, (Some(t), Taken::Stored), &deps))
                     .filter(|&x| !ctx.loan_marker(x))
                     .collect();
                 if !nodes.is_empty() {
-                    let held = (self.holder_positions(&ty).list.into_iter())
+                    let held = (self.holder_positions(&ty).list.iter())
                         .filter(|p| p.kind == PosKind::Mut || p.kind == PosKind::Lock && p.lent)
-                        .map(|p| p.ty)
+                        .map(|p| p.ty.clone())
                         .collect();
                     lent_storage.push((k, nodes, held));
                 }
@@ -2587,8 +2587,16 @@ impl<'p> Checker<'p> {
         let owned: Vec<usize> = (0..cap.len()).filter(|&n| iflow.get(n)).collect();
         for nid in 0..cap.len() {
             let l = &inner.locals[nid];
-            let repointed = (self.live.stored(item, &l.name) && self.carries_borrow(l.ty()))
-                || (self.live.through(item) && self.idx.repointed_unnamed(l.ty()));
+            // A borrow of what holds none is re-pointed by a store into the capture itself: one
+            // into a field (`k.a = 5`) lands past it.
+            let stored = match l.ty() {
+                Ty::Borrow(_, to, _) if !self.carries_borrow(to) => {
+                    self.live.stored_whole(item, &l.name)
+                }
+                ty => self.live.stored(item, &l.name) && self.carries_borrow(ty),
+            };
+            let repointed =
+                stored || (self.live.through(item) && self.idx.repointed_unnamed(l.ty()));
             if !(l.captured && matches!(l.kind, LocalKind::Var(_)) && repointed) {
                 continue;
             }
@@ -2883,6 +2891,30 @@ impl<'p> Checker<'p> {
         let left: Vec<(usize, &entry::Received, Span)> =
             received.iter().map(|(id, r, at)| (*id, r, *at)).collect();
         let ended = (self.leave_unit(&inner, &exits, entry::Leave::Closure, &left)).handed;
+        // What it leaves ended in a capture its body names (`ClosureSig::captures_ended`): a
+        // loan ended before the literal has its dead generation among the captured nodes.
+        let mut named_captures = (inner.scopes[0].iter())
+            .filter(|(n, _)| used.contains(n.as_str()))
+            .filter_map(|(n, b)| match b {
+                Binding::Local(id) => Some((n, *id)),
+                _ => None,
+            });
+        let captures_ended = named_captures.find_map(|(n, id)| {
+            let own = BTreeSet::from([id]);
+            let l = (exits.iter()).find_map(|(st, _)| {
+                let here = st.reach(&own).into_iter().filter(|&o| o >= cap.len());
+                here.filter_map(|o| inner.ended_loan(o)).next()
+            })?;
+            let who = format!("`{n}`, which this closure captures,");
+            let (msg, notes) = inner.ended_loan_report((&who, None), l);
+            let key = inner.loan_key(l);
+            Some(Rc::new(EndedAtExit {
+                span,
+                msg,
+                notes,
+                key,
+            }))
+        });
         eff.join(self.end_scope(&mut inner, &mut iflow, (Point::End(body.id), body.end)));
         // Its capability parameters are supplied where it runs, which takes what it does through
         // them: a call by name runs the body there, and code it is handed to takes the edges and
@@ -3074,6 +3106,7 @@ impl<'p> Checker<'p> {
             cap_param_uids,
             borrows_out,
             ended,
+            captures_ended,
             // A moved closure value still points to the environment its literal built where
             // its local is, so the task depends on that local, as on a copied one (R-Held
             // clause 4).
@@ -3882,11 +3915,11 @@ impl<'p> Checker<'p> {
                     let (id, _) = self.declare_param(ctx, flow, (&p.name, region), ty, p.span);
                     flow.add_origins(&ctx.locals, id, brought.iter().copied());
                     // The body writes through its parameter what the holder's `&mut`s point to:
-                    // the parts it is lent hold what a capture may have been given among them.
-                    given = (flow.reach(holder).into_iter())
-                        .filter(|l| ctx.may_hold_only(l))
-                        .collect();
-                    if !given.is_empty() {
+                    // the parts it is lent hold what a capture may have been given among them,
+                    // and with it the holder's own, which a write there goes through as well.
+                    let held = flow.reach(holder);
+                    if held.iter().any(|l| ctx.may_hold_only(l)) {
+                        given = ctx.gone_through(&held);
                         for r in first..ctx.locals.len() {
                             if ctx.locals[r].kind == LocalKind::Referent {
                                 flow.add_origins(&ctx.locals, r, given.iter().copied());
@@ -6864,9 +6897,16 @@ impl<'p> Checker<'p> {
                     Storage::Region(r) => format!("the storage of its region `{r}`"),
                     Storage::Allocator(r) => format!("the allocator of its region `{r}`"),
                 };
-                let msg = format!(
-                    "`{callee}` writes {what}, and an argument hands it region `{r}` at a position whose type does not name that storage: the callee sees them as distinct, and may share one with a cross-thread child while writing the other"
-                );
+                let msg = match g {
+                    // An `f"…"` in generic code: its text and its holes are parts of one value,
+                    // and no thread is in sight.
+                    Storage::Param(_) if callee == "fmt" => format!(
+                        "`fmt` writes {what}, and another part of the value it is called on may reach that storage: its code is checked taking the parts for apart; format them one after the other (`x.fmt(); put_str(\", \")`), not as one `f\"…\"`"
+                    ),
+                    _ => format!(
+                        "`{callee}` writes {what}, and an argument hands it region `{r}` at a position whose type does not name that storage: the callee sees them as distinct, and may share one with a cross-thread child while writing the other"
+                    ),
+                };
                 self.err(Rule::Spawn, span, msg);
             }
             for r in here {
@@ -8550,7 +8590,8 @@ impl<'p> Checker<'p> {
                                 found.push(Landing::Rc)
                             }
                             t => {
-                                let cells = (self.holder_positions(t).list.into_iter())
+                                let positions = self.holder_positions(t);
+                                let cells = (positions.list.iter())
                                     .filter(|p| {
                                         p.kind == PosKind::Lock
                                             && !p.lent
@@ -8560,7 +8601,7 @@ impl<'p> Checker<'p> {
                                                 &Ty::Mutex(Box::new(p.ty.clone())),
                                             )
                                     })
-                                    .filter_map(|p| p.handle);
+                                    .filter_map(|p| p.handle.clone());
                                 found.extend(cells.map(|c| match c {
                                     Ty::RRef(r, i) | Ty::Gen(r, i) => {
                                         Landing::Region(binder(&r), Some(*i))

@@ -600,6 +600,49 @@ fn a_trait_type_parameter_in_a_fact_is_no_constant() {
     );
 }
 
+/// `runtime sealed` in the entry's manifest: its binary reads no `WEIR_` variable; the line in a
+/// dependency's does nothing.
+#[test]
+fn package_sealed_binary_reads_no_weir_variable() {
+    let dir = Scratch::new("cli-sealed");
+    let write = |file: &str, text: &str| {
+        let at = dir.join(file);
+        std::fs::create_dir_all(at.parent().expect("a package")).expect("mkdir");
+        std::fs::write(at, text).expect("write");
+    };
+    write("geo/weir.pkg", "package geo\nruntime sealed\n");
+    write("geo/shapes.weir", "pub fn area() -> Int {\n    6\n}\n");
+    let (code, _, err) = weir_in(&dir.join("geo"), &["interface", "--bless", "shapes.weir"]);
+    assert_eq!(code, 0, "{err}");
+    write(
+        "app/main.weir",
+        "use geo::shapes::{area};\nfn main() -> Int {\n    area()\n}\n",
+    );
+    for (line, sealed) in [("", false), ("runtime sealed\n", true)] {
+        let manifest = format!("package app\ndep geo path ../geo\n{line}");
+        write("app/weir.pkg", &manifest);
+        let app = dir.join("app");
+        let (code, _, err) = weir_in(&app, &["build", "main.weir", "-o", "main"]);
+        assert_eq!(code, 0, "{err}");
+        let run = |name: &str, value: &str| {
+            let out = Command::new(app.join("main"))
+                .env(name, value)
+                .output_within(common::RUN_LIMIT)
+                .expect("run the binary");
+            (out.status.code(), out.stdout.len() + out.stderr.len())
+        };
+        for (name, value) in [
+            ("WEIR_CPU", "nosuch"),
+            ("WEIR_DEVICE", "nosuch"),
+            ("WEIR_RT", "--nosuch"),
+            ("WEIR_RT", "--report"),
+        ] {
+            let quiet = run(name, value) == (Some(0), 0);
+            assert_eq!(quiet, sealed, "{name}={value} under {manifest:?}");
+        }
+    }
+}
+
 /// `weir check` judges its entry's package's own code (design decision 91): a dependency's
 /// unused private function is that package's to report, never its dependent's.
 #[test]
@@ -2435,6 +2478,9 @@ mod skill;
 
 #[path = "cli/report_text.rs"]
 mod report_text;
+
+#[path = "cli/one_module.rs"]
+mod one_module;
 
 #[path = "cli/ways_out.rs"]
 mod ways_out;
@@ -16997,7 +17043,7 @@ fn doc_writes_a_packages_reference() {
 
 /// Decision 4214: a `use` of a package beside the user's own that no `dep` line names is
 /// S-Module naming the `dep` line to add, as a nested package's is; decision 4213: `weir
-/// interface --check` takes no option as its file, and `--lib` is no `weir interface` option.
+/// interface --check` takes no option as its file.
 #[test]
 fn sibling_package_names_its_dep_line() {
     let dir = Scratch::new("pkg-sibling");

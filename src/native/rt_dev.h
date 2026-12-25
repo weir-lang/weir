@@ -282,10 +282,11 @@ typedef struct {
 
 /* Keys with the top bit set are reserved. A key may be reused once its completion is reaped. */
 
-/* Reads WEIR_DEVICE: kqueue on macOS; on Linux uring or epoll forces that backend, otherwise
- * the first worker to start chooses io_uring, or epoll when io_uring is refused. No kernel
- * queue exists before a thread needs one. Returns 0, or -errno. Worker indices are 0..nworkers-1. */
-int weir_dev_init(int nworkers);
+/* `force` is WEIR_DEVICE's value, NULL when it is unset: kqueue on macOS; on Linux uring or epoll
+ * forces that backend, otherwise the first worker to start chooses io_uring, or epoll when
+ * io_uring is refused. No kernel queue exists before a thread needs one. Returns 0, or -errno.
+ * Worker indices are 0..nworkers-1. */
+int weir_dev_init(int nworkers, const char *force);
 
 /* Attaches worker `worker` to the calling thread, which then alone submits to and reaps from it.
  * Creates the worker's wake source and kernel queue on first use. Returns 0, or

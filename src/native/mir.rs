@@ -1454,6 +1454,8 @@ macro_rules! rt_fns {
 rt_fns! {
     /// Starts the runtime from `main`'s `argc`/`argv`.
     Init = "weir_rt_init" (I32, Ptr) -> Void;
+    /// `Init` for a program whose package says `runtime sealed`: it reads no `WEIR_` variable.
+    InitSealed = "weir_rt_init_sealed" (I32, Ptr) -> Void;
     /// `weir build --confine`, after `Init`: the kernel enforces the root authority, the
     /// `confine::Authority` bits held (systems.md §26).
     Confine = "weir_rt_confine" (I64) -> Void;

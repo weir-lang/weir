@@ -115,6 +115,7 @@ fn run(load: &Load) -> Result<(), String> {
     let opts = LoadOptions {
         headers: !matches!(load.read, Read::Bodies),
         library: matches!(load.read, Read::Library),
+        imports: false,
         std: StdLoad::Whole,
         partial: Partial::Kept,
         blessing: false,

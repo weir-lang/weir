@@ -85,6 +85,7 @@ impl<'p> Index<'p> {
 
 /// What the divergence call graph (`call_graph`) decides, by the item declaring each unit (a
 /// struct declares its drop glue).
+#[derive(Debug, PartialEq)]
 pub(in crate::check) struct Divergence {
     /// What callers read: the ambient atoms of units that reach one (`Reach::ambient`), a
     /// declared function's by its committed entry.

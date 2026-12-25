@@ -219,7 +219,10 @@ const COMMANDS: &[Help] = &[
             "usage: weir check [--lib] [--explain <line>] [--format human|short] <file.w|file.weir>
        weir check [--lib] --format json <file.w|file.weir>",
         options: &[
-            ("--lib", "check a library: the file needs no `main`"),
+            (
+                "--lib",
+                "check one module by its imports' `.iface`: it needs no `main`",
+            ),
             (
                 "--explain <line>",
                 "print what the checker believed at <line>",
@@ -481,8 +484,9 @@ const COMMANDS: &[Help] = &[
     Help {
         name: "interface",
         about: "print, compare or commit the interfaces of a file's items",
-        usage: "usage: weir interface [--check <file.iface> | --diff <base> | --since <rev>
-                      | --blame <item> | --bless] [--format human|short] <file.w|file.weir>",
+        usage:
+            "usage: weir interface [--check <file.iface> | --diff <base> | --since <rev>
+                      | --blame <item> | --bless [--lib]] [--format human|short] <file.w|file.weir>",
         options: &[
             (
                 "--check <file.iface>",
@@ -503,6 +507,10 @@ const COMMANDS: &[Help] = &[
             (
                 "--bless",
                 "rewrite the `.iface` files of the file's package",
+            ),
+            (
+                "--lib",
+                "with `--bless`: the file's own `.iface` alone, its imports read by theirs",
             ),
             LAYOUT,
         ],
@@ -938,12 +946,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             }
             (_, Some(Command::Kernel { coverage }), "--coverage") => *coverage = true,
             (_, Some(Command::Elaborate { reached }), "--reached") => *reached = true,
-            ("check", _, "--lib") => lib = true,
-            ("interface", _, "--lib") => {
-                return Err(
-                    "`weir interface` needs no `--lib`: it reads any file as a library".into(),
-                );
-            }
+            ("check" | "interface", _, "--lib") => lib = true,
             (_, Some(Command::Run { gate, .. } | Command::Explore { gate, .. }), "--unchecked") => {
                 *gate = Gate::Unchecked
             }
@@ -1072,7 +1075,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     "--diff" => IfaceMode::Diff(value(a)?.clone()),
                     "--since" => IfaceMode::Since(value(a)?.clone()),
                     "--blame" => IfaceMode::Blame(value(a)?.clone()),
-                    _ => IfaceMode::Bless,
+                    _ => IfaceMode::Bless { module: false },
                 };
                 if !matches!(mode, IfaceMode::Print)
                     && std::mem::discriminant(&*mode) != std::mem::discriminant(&next)
@@ -1188,6 +1191,15 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     };
     if let Some(e) = excluded {
         return Err(e.into());
+    }
+    match &mut cmd {
+        Some(Command::Interface(IfaceMode::Bless { module })) => *module = lib,
+        Some(Command::Interface(_)) if lib => {
+            return Err(
+                "`weir interface` reads any file as a library: `--lib` goes with `--bless`, for the file's own `.iface` alone".into(),
+            );
+        }
+        _ => {}
     }
     if let Some(Command::Explore {
         budget,
@@ -1619,9 +1631,12 @@ fn main() -> ExitCode {
             // panic hook writes to it from whichever thread panicked (an `explore` worker's).
             let err = &mut std::io::BufWriter::new(std::io::stderr());
             let opts = cmd.load_options(lib);
-            let an = match cmd.keeps_check() {
-                true => Analysis::load_kept(&path, &src, &FsLoader, opts),
-                false => Analysis::load(&path, &src, &FsLoader, opts),
+            let an = match &cmd {
+                Command::Interface(IfaceMode::Bless { module: true }) => {
+                    package::load_to_bless(&path, &src, &FsLoader, opts)
+                }
+                _ if cmd.keeps_check() => Analysis::load_kept(&path, &src, &FsLoader, opts),
+                _ => Analysis::load(&path, &src, &FsLoader, opts),
             };
             // Each loaded file's package, from its own directory up (decision 571).
             let status = match Packages::of(&an) {

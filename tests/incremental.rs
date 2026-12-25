@@ -83,11 +83,10 @@ fn a_store_into_a_same_named_local_elsewhere_leaves_a_closure_check_unchanged() 
 }
 
 /// A cold check's rounds run an instance again only when a summary it used changed (core.md
-/// §3.7, *Rounds*). `g`'s summary is the optimistic one `main` read in the first round, so
-/// `main` runs once. In the
-/// second program `mid` learns in the second round that `leaf`
-/// suspends, which reruns `main`, a reader of `mid`'s summary. Rounds compare summaries by
-/// value (`Summary`'s equality). Decision 347.
+/// §3.7, *Rounds*). A caller waits for the functions its body calls, so along a chain of calls
+/// each runs once, whatever its callees' summaries say. On a cycle none can: `pong` learns
+/// from `ping`'s first check that it may panic, and runs again, while `main`, outside the cycle,
+/// waits. Rounds compare summaries by value (`Summary`'s equality). Decisions 347, 16422.
 #[test]
 fn a_cold_check_reruns_only_the_readers_of_a_changed_summary() {
     let runs = |an: &Analysis, n: &str| {
@@ -99,7 +98,14 @@ fn a_cold_check_reruns_only_the_readers_of_a_changed_summary() {
     let src = "effect Cell { tail op get() -> Int; }\nhandler C(n: Int) for Cell { tail get() { self.n } }\nstruct W: destruct { n: Int } drop[c: Cell] { let k = c.get(); () }\nfn leaf[io: Io]() -> Int { io.readable(); 1 }\nfn mid[io: Io]() -> Int { leaf[io]() }\nfn user[c: Cell]() -> Unit { let w = W { n: 1 }; destroy[c] w }\nfn main() -> Int { with c = C(1) { user[c]() }; with io = LocalExecutor { mid[io]() } }\n";
     let an = Analysis::new("glue.w", src);
     assert!(an.report().expect("parses").diags.is_empty());
-    assert!(runs(&an, "main") > 1);
+    for f in ["leaf", "mid", "main"] {
+        assert_eq!(runs(&an, f), 1, "{f}");
+    }
+    let src = "fn ping[p: Panic](n: Int) -> Int { if n > 9 { p.panic(\"x\") } else { pong[p](n +% 1) } }\nfn pong[p: Panic](n: Int) -> Int { ping[p](n) }\nfn main[p: Panic]() -> Int { pong[p](3) }\n";
+    let an = Analysis::new("cycle.w", src);
+    assert!(an.report().expect("parses").diags.is_empty());
+    assert!(runs(&an, "pong") > 1);
+    assert_eq!(runs(&an, "main"), 1);
 }
 
 /// A `with` learns of its handler's clauses only through the handler's summary (`WithFacts`)
@@ -429,6 +435,7 @@ fn lsp_edit(name: &str, src: &str, edited: &str, headers: bool) -> (BTreeSet<Uni
     let opts = weir::surface::LoadOptions {
         headers,
         library: false,
+        imports: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
         blessing: false,
@@ -485,6 +492,7 @@ fn an_edit_adds_and_clears_unused_warnings_as_a_cold_analysis_does() {
     let opts = weir::surface::LoadOptions {
         headers: true,
         library: false,
+        imports: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
         blessing: false,

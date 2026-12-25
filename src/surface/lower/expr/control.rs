@@ -509,6 +509,7 @@ impl BodyLowerer<'_> {
                     ITy::Named(n, _, _) if n == "Result" => {
                         "on a `Result`, write `r.ok() ?? d`, or `r.unwrap_or(d)`"
                     }
+                    _ if buf_get(&scrut) => BUF_GET,
                     _ => "`match` on the value instead",
                 };
                 let msg = format!("`??` takes an `Option` on its left, and this is {shown}: {fix}");
@@ -2263,4 +2264,14 @@ fn label_name(span: Span) -> Span {
         lo: span.lo + 1,
         ..span
     }
+}
+
+/// What answers an `Option` where `b.get(i)` of a `Buf` answers the element.
+pub(super) const BUF_GET: &str = "`Buf::get` answers the element itself, at an index the facts \
+                                  prove in range; `b[..].get(i)` answers an `Option<&T>`";
+
+/// Whether `e` is a `Buf`'s `get`, in either form.
+pub(super) fn buf_get(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Call { callee, .. }
+        if matches!(callee.as_str(), "Buf__std__buf__get" | "Buf__std__buf__get_checked"))
 }

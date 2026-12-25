@@ -336,7 +336,7 @@ pub enum Unevaluated {
 
 /// Whether one of `reach` holds a function of `prog` whose body was not loaded.
 fn enters_header(prog: &Program, reach: &[ItemSet]) -> bool {
-    let opaque = |f: &&FnDecl| (prog.interfaces.entries.get(&f.name)).is_some_and(|e| e.opaque);
+    let opaque = |f: &&FnDecl| prog.interfaces.bodiless(&f.name);
     (prog.fns.iter().filter(opaque)).any(|f| reach.iter().any(|r| r.contains(&f.span.item)))
 }
 

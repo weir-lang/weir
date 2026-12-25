@@ -91,7 +91,7 @@ const RULES: [&str; 69] = [
 ];
 
 /// How many of the reject cases' pairs of `RULES` it reports. It only rises.
-const PAIRS: usize = 3423;
+const PAIRS: usize = 3428;
 
 /// Pairs it reports that `weir check` does not, each with why. `weir check` reports some faults
 /// once, or stops at another rule.

@@ -68,6 +68,7 @@ fn cut(load: &Load) -> Result<(usize, usize), String> {
         let opts = LoadOptions {
             headers: load.headers,
             library: false,
+            imports: false,
             std,
             partial: Partial::Dropped,
             blessing: false,

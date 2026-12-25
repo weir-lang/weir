@@ -197,6 +197,7 @@ pub fn load(
     let opts = LoadOptions {
         headers: false,
         library: true,
+        imports: false,
         std: StdLoad::Whole,
         partial: crate::surface::Partial::Dropped,
         blessing: false,
