@@ -28,6 +28,67 @@
 
 #include "rt_dev.h"
 
+// A part of this file whose macro is defined is left out: a library written in Weir gives its
+// symbols (selfhost/rt/, built by `weirc --library`). What that library reads of the rest has a C
+// symbol then. The scheduler waits by the library's locks.
+#if defined(WEIR_RT_SCHED) && !defined(WEIR_RT_LOCK)
+#define WEIR_RT_LOCK
+#endif
+#if defined(WEIR_RT_HEAP) || defined(WEIR_RT_ARENA) || defined(WEIR_RT_LOCK) || defined(WEIR_RT_TRACE) || \
+    defined(WEIR_RT_SIM) || defined(WEIR_RT_REPORT)
+#define RT_SHARED
+#define alloc_count rt_allocated
+#define heap_live rt_live
+#define alloc_count_path rt_tells_live
+#define cur_thread rt_cur_thread
+#define par_mode rt_par_mode
+#define my_waiter rt_my_waiter
+#define report rt_report
+#define par_threads rt_par_threads
+#define dev_real rt_dev_real
+#define stress_drain_us rt_stress_drain_us
+#include <sys/syscall.h>
+int64_t rt_futex_call(void) { return SYS_futex; }
+#else
+#define RT_SHARED static
+#endif
+
+#if defined(WEIR_RT_LOCK)
+// The lock and the condition of selfhost/rt/lock.weir, a futex each, by pthread's names.
+typedef struct {
+    uint32_t held;
+} RtLock;
+typedef struct {
+    uint32_t signals, waiting;
+} RtCond;
+void weir_rt_mutex_lock(RtLock *l);
+uint8_t weir_rt_mutex_try(RtLock *l);
+void weir_rt_mutex_unlock(RtLock *l);
+void weir_rt_cond_wait(RtCond *c, RtLock *l);
+uint8_t weir_rt_cond_until(RtCond *c, RtLock *l, int64_t until);
+void weir_rt_cond_signal(RtCond *c, uint8_t all);
+#undef PTHREAD_MUTEX_INITIALIZER
+#undef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#undef PTHREAD_COND_INITIALIZER
+#define PTHREAD_MUTEX_INITIALIZER {0}
+#define PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP {0}
+#define PTHREAD_COND_INITIALIZER {0, 0}
+#define pthread_mutex_t RtLock
+#define pthread_cond_t RtCond
+#define pthread_mutex_init(l, attr) ((void)(attr), (l)->held = 0)
+#define pthread_mutex_destroy(l) ((void)(l))
+#define pthread_mutex_lock(l) weir_rt_mutex_lock(l)
+#define pthread_mutex_trylock(l) (weir_rt_mutex_try(l) ? 0 : EBUSY)
+#define pthread_mutex_unlock(l) weir_rt_mutex_unlock(l)
+#define pthread_cond_init(c, attr) (*(c) = (RtCond){0, 0})
+#define pthread_cond_destroy(c) ((void)(c))
+#define pthread_cond_wait(c, l) weir_rt_cond_wait(c, l)
+#define pthread_cond_clockwait(c, l, clock, at) \
+    (weir_rt_cond_until(c, l, (int64_t)(at)->tv_sec * 1000000000 + (at)->tv_nsec) ? 0 : ETIMEDOUT)
+#define pthread_cond_signal(c) weir_rt_cond_signal(c, 0)
+#define pthread_cond_broadcast(c) weir_rt_cond_signal(c, 1)
+#endif
+
 // An arena chunk's header, before its first allocation. `align_log` is log2 of the alignment the
 // chunk was taken at: an arena's chunk alignment is its newest chunk's (16 with none), raised to
 // a request's alignment past it (`weir_rt_arena_refill`; systems.md §7).
@@ -124,21 +185,48 @@ static Text *trace_buf = NULL;
 static size_t trace_len = 0;
 static size_t trace_cap = 0;
 
+#if !defined(WEIR_RT_REPORT)
 // The `--coins` path: the increasing indices of its `true` answers. Answer `coins_pos` is `true`
 // when it is `coins_true[coins_next]`; every other answer is `false`.
 static uint32_t *coins_true = NULL;
 static size_t coins_n = 0, coins_cap = 0, coins_next = 0;
 static uint64_t coins_pos = 0;
+#endif
 
-// Successful program allocations; trace and coin buffers are harness state and not counted.
-static _Atomic uint64_t alloc_count = 0;
+// Successful program allocations, kept under `--alloc-count-file` only: a word that every thread
+// wrote at each took a fifth of the CPU of a compiler on 16. Trace and coin buffers are harness
+// state and not counted.
+RT_SHARED _Atomic uint64_t alloc_count = 0;
 // Root-heap blocks allocated and not yet freed (`weir_rt_heap_alloc` less `weir_rt_heap_free`),
 // kept under `--alloc-count-file` only: the differential checks frees with it.
-static _Atomic int64_t heap_live = 0;
-static const char *alloc_count_path = NULL;
+RT_SHARED _Atomic int64_t heap_live = 0;
+RT_SHARED const char *alloc_count_path = NULL;
+
+__attribute__((always_inline)) static inline void note_alloc(void) {
+    if (__builtin_expect(alloc_count_path != NULL, 0)) alloc_count++;
+}
+#if !defined(WEIR_RT_REPORT)
 // `--alloc-count-file`'s file when a confined binary opened it before main (`weir_rt_confine`).
 static FILE *alloc_count_file = NULL;
+#endif
 
+#if defined(WEIR_RT_SCHED)
+// The lock, the waits and the threads of selfhost/rt/sched.weir.
+void weir_rt_enter(void);
+void weir_rt_leave(void);
+uint8_t weir_rt_enter_now(void);
+void weir_rt_end(void);
+void rt_enter(void) { weir_rt_enter(); }
+void rt_leave(void) { weir_rt_leave(); }
+#define rt_exit_begin weir_rt_end
+#define par_threads rt_par_threads
+#define dev_real rt_dev_real
+int par_threads = 1;
+_Thread_local int par_mode = 0;
+int dev_real = 0;
+_Thread_local void *my_waiter = NULL;
+#define RT_SPIN_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#else
 // One lock over the runtime state threads share (`par` branches run on OS threads): the waiter
 // registry, the trace, the simulated device and in-flight lists, table and shard bookkeeping.
 // Re-entrant per thread through `rt_depth`, since drop callbacks re-enter the runtime. What
@@ -163,16 +251,37 @@ static _Thread_local int rt_depth = 0;
 // Set by the thread that prints the outcome and exits: no other thread enters after it.
 static int exiting = 0;
 
-static void rt_enter(void) {
+RT_SHARED void rt_enter(void) {
     if (rt_depth++ > 0) return;
     pthread_mutex_lock(&rt_lock);
     while (exiting) pthread_cond_wait(&rt_cond, &rt_lock);
 }
 
-static void rt_leave(void) {
+RT_SHARED void rt_leave(void) {
     if (--rt_depth == 0) pthread_mutex_unlock(&rt_lock);
 }
+#endif
 
+#if defined(WEIR_RT_REPORT)
+#if !defined(WEIR_RT_TRACE)
+#error "selfhost/rt/report.weir is linked with selfhost/rt/trace.weir"
+#endif
+// selfhost/rt/report.weir's: the streams, how a run ends, the coins, the stack guard.
+void weir_rt_out_flush(void);
+void weir_rt_out_flush_waiting(void);
+void weir_rt_stream_out(const char *p, size_t n);
+void weir_rt_stream_err(const char *p, size_t n);
+__attribute__((noreturn)) void weir_rt_halt_by(const char *s, size_t n);
+__attribute__((noreturn)) void weir_rt_inconclusive(const char *s, size_t n);
+uint8_t weir_rt_coin_next(void);
+void weir_rt_guard_thread(void *alt);
+#define out_flush_locked weir_rt_out_flush
+#define out_flush weir_rt_out_flush_waiting
+#define coin_answer weir_rt_coin_next
+#define stack_guard_arm weir_rt_guard_thread
+#define exit_inconclusive(s) weir_rt_inconclusive(s, strlen(s))
+__attribute__((noreturn)) void rt_halt(const char *s) { weir_rt_halt_by(s, strlen(s)); }
+#else
 // Whether stdout holds bytes of the root `Stdout` that no flush has written yet; written under
 // the lock.
 static int out_dirty = 0;
@@ -254,7 +363,9 @@ static void out_flush(void) {
     out_flush_locked();
     rt_leave();
 }
+#endif
 
+#if !defined(WEIR_RT_SCHED)
 // Waits on `c` with the lock held once or more; the depth is restored after.
 static void rt_wait_on(pthread_cond_t *c) {
     out_flush_locked();
@@ -319,6 +430,10 @@ typedef struct WeirWaiter {
 static WeirWaiter *waiters = NULL;
 
 // Threads parked on `Mutex` words, hashed by the word's address. Under the runtime lock.
+#if defined(WEIR_RT_LOCK)
+WeirWaiter **weir_rt_lock_bucket(const void *word);
+#define lock_bucket weir_rt_lock_bucket
+#else
 enum { LOCK_BUCKETS = 64 };
 static WeirWaiter *lock_parked[LOCK_BUCKETS];
 
@@ -326,6 +441,7 @@ static inline WeirWaiter **lock_bucket(const void *word) {
     uintptr_t a = (uintptr_t)word;
     return &lock_parked[((a >> 3) ^ (a >> 9)) % LOCK_BUCKETS];
 }
+#endif
 
 // Under the runtime lock: puts `w` at the head of the side list `head`.
 static void side_link(WeirWaiter **head, WeirWaiter *w) {
@@ -344,7 +460,7 @@ static void side_unlink(WeirWaiter *w) {
 }
 
 // This thread's waiter while it is in `block_on`.
-static _Thread_local WeirWaiter *my_waiter = NULL;
+RT_SHARED _Thread_local WeirWaiter *my_waiter = NULL;
 // Threads in `par_sequential`'s unregistered wait on `rt_cond`, which every wake broadcasts to.
 // Atomic, changed under the runtime lock: a nap's batch reads it to decide whether to wake.
 static int64_t seq_waiting = 0;
@@ -369,12 +485,22 @@ static void rt_exit_begin(void) {
     exiting = 1;
 }
 
+#if defined(WEIR_RT_REPORT)
+void weir_rt_end(void) { rt_exit_begin(); }
+// Takes the lock unless another thread has it.
+uint8_t weir_rt_enter_now(void) {
+    if (rt_depth == 0 && pthread_mutex_trylock(&rt_lock) != 0) return 0;
+    rt_depth++;
+    return 1;
+}
+#endif
+
 // 0 under `--sequential-par`: a threadable `par` runs its branches on serialised threads (the run
 // token below), any other on the calling thread.
-static int par_threads = 1;
+RT_SHARED int par_threads = 1;
 // This thread runs a branch of a threaded or serialised `par`: `slot_next` blocks instead of
 // answering `NEXT_WAIT`.
-static _Thread_local int par_mode = 0;
+RT_SHARED _Thread_local int par_mode = 0;
 // This thread was started for a branch: it reaches shared-driven frames through `weir_rt_comm`.
 static _Thread_local int par_spawned = 0;
 // Threads inside threaded `par`s (branch 0 included) and the ones blocked in `block_on`.
@@ -419,7 +545,7 @@ static void serial_unlink(WeirSerial *s) {
 
 __attribute__((noreturn)) void weir_rt_deadlock(void);
 // The real backend runs (`weir_rt_init`); defined with the device state below.
-static int dev_real;
+RT_SHARED int dev_real;
 
 // The last runnable serialised thread other than this one, or null.
 static WeirSerial *serial_runnable(void) {
@@ -492,7 +618,16 @@ static void rt_wake(void) {
     }
     if (__atomic_load_n(&seq_waiting, __ATOMIC_SEQ_CST)) pthread_cond_broadcast(&rt_cond);
 }
+#endif
 
+#if defined(WEIR_RT_TRACE)
+void weir_rt_trace_note(const char *kind, size_t k, const char *p, size_t n);
+size_t weir_rt_trace_text(char *to, const unsigned char *p, size_t n);
+void weir_rt_trace_print(void);
+#define push_fmt(kind, msg) weir_rt_trace_note(kind, strlen(kind), (msg).p, (msg).n)
+#define trace_text weir_rt_trace_text
+#define print_trace weir_rt_trace_print
+#else
 static void push_trace(Text s) {
     if (trace_len == trace_cap) {
         size_t ncap = trace_cap ? trace_cap * 2 : 16;
@@ -512,19 +647,32 @@ static void push_fmt(const char *prefix, Text msg) {
     memcpy(s + plen, msg.p, msg.n);
     push_trace((Text){ s, plen + msg.n });
 }
+#endif
 
 // Whether the binary prints the outcome report (`--report`, decision 4210): the program's
 // `Stdout`, then its `outcome:` and `trace:` lines, as `weir run` prints them, with the root
 // `Stderr` recorded in the trace. Without it the binary is a plain program: stdout carries only
 // what the program writes to `Stdout`, the root `Stderr` writes to fd 2, events go nowhere, and
 // the outcome is the exit status (a halt or an unwind also names itself on stderr).
-static int report = 0;
+RT_SHARED int report = 0;
 
 // The exit status of each outcome (decision 4211), with or without `--report`: `exit <code>` its
 // code, a value 0, a halt or an unwind 9 (as `weir run`, `weir explore` and `weir test` exit), a
 // run the machine ended (a deadlock, a memory or threads limit) 4.
 #define STATUS_FAILED 9
 #define STATUS_INCONCLUSIVE 4
+
+#if defined(WEIR_RT_REPORT)
+void rt_stream_out(const char *p, size_t n) { weir_rt_stream_out(p, n); }
+void rt_stream_err(const char *p, size_t n) { weir_rt_stream_err(p, n); }
+#elif defined(WEIR_RT_TRACE)
+void rt_stream_out(const char *p, size_t n) { fwrite(p, 1, n, stdout); }
+void rt_stream_err(const char *p, size_t n) {
+    out_flush_locked();
+    stream_put(stderr, &err_failed, p, n);
+}
+void weir_rt_stderr_bytes(const char *b, int64_t n);
+#else
 
 void weir_rt_event(const char *s) {
     if (!report) return;
@@ -630,7 +778,9 @@ void weir_rt_event_bytes(const char *b, int64_t n) {
     push_trace(t);
     rt_leave();
 }
+#endif
 
+#if !defined(WEIR_RT_REPORT)
 // The last byte the root `Stdout` wrote, -1 before the first.
 static int out_last = -1;
 
@@ -652,6 +802,7 @@ static void out_sep(void) {
     if (out_last >= 0 && out_last != '\n') fputc('\n', stdout);
 }
 
+#if !defined(WEIR_RT_TRACE)
 static void print_trace(void) {
     fputs("trace: ", stdout);
     for (size_t i = 0; i < trace_len; i++) {
@@ -660,6 +811,7 @@ static void print_trace(void) {
     }
     fputc('\n', stdout);
 }
+#endif
 
 // The escape of byte `c` in a quoted message, written to `e` (6 bytes): `"` and `\` escaped,
 // `\0`, `\n`, `\r`, `\t`, any other control as `\u{<hex>}`, the rest as it is; its length.
@@ -790,7 +942,12 @@ __attribute__((noreturn)) static void exit_with(const char *what, const Text *s,
 // write in the instant before the `_exit`.
 __attribute__((noreturn)) static void halt_text(Text s) {
     if (report || alloc_count_path) exit_with("halt", &s, NULL, STATUS_FAILED);
-    if ((rt_depth > 0 || pthread_mutex_trylock(&rt_lock) == 0) && ftrylockfile(stdout) == 0) {
+#if defined(WEIR_RT_SCHED)
+    int in = weir_rt_enter_now();
+#else
+    int in = rt_depth > 0 || pthread_mutex_trylock(&rt_lock) == 0;
+#endif
+    if (in && ftrylockfile(stdout) == 0) {
         out_flush_locked();
     }
     halt_now(s);
@@ -802,7 +959,7 @@ void weir_rt_halt(const char *s) {
 }
 
 // The runtime's own halt, `s` a C string.
-__attribute__((noreturn)) static void rt_halt(const char *s) {
+__attribute__((noreturn)) RT_SHARED void rt_halt(const char *s) {
     halt_text(c_text(s));
 }
 
@@ -813,6 +970,15 @@ __attribute__((noreturn)) static void exit_inconclusive(const char *what) {
     snprintf(line, sizeof line, "inconclusive (%s)", what);
     exit_with(line, NULL, NULL, STATUS_INCONCLUSIVE);
 }
+#if defined(WEIR_RT_SIM) && !defined(WEIR_RT_REPORT)
+__attribute__((noreturn)) void weir_rt_inconclusive(const char *s, size_t n) {
+    char what[64];
+    snprintf(what, sizeof what, "%.*s", (int)n, s);
+    exit_inconclusive(what);
+}
+#endif
+
+#endif
 
 // The most bytes a simulated file may grow to: the interpreter's `MAX_FILE_BYTES`.
 #define SIM_MAX_FILE_BYTES ((uint64_t)1 << 24)
@@ -822,7 +988,7 @@ __attribute__((noreturn)) static void exit_inconclusive(const char *what) {
 static void *rt_malloc(size_t n) {
     void *p = n <= PTRDIFF_MAX ? malloc(n) : NULL;
     if (!p) rt_halt("out of memory");
-    alloc_count++;
+    note_alloc();
     return p;
 }
 
@@ -872,10 +1038,11 @@ static void *rt_alloc_aligned(size_t n, size_t align) {
     if (align <= MALLOC_ALIGN) return rt_malloc(n);
     void *p = harness_alloc_aligned(n, align);
     if (!p) rt_halt("out of memory");
-    alloc_count++;
+    note_alloc();
     return p;
 }
 
+#if !defined(WEIR_RT_REPORT)
 static void write_alloc_count(void) {
     FILE *f = alloc_count_file ? alloc_count_file : fopen(alloc_count_path, "wb");
     if (!f) return;
@@ -1211,14 +1378,18 @@ int64_t weir_rt_choice(int64_t n) {
     return i;
 }
 
+#endif
+
 // The simulated thread this OS thread runs as (a `par` branch's fresh id, `fresh_id`), which the
 // locks name as their owner.
-static _Thread_local int64_t cur_thread = 0;
+RT_SHARED _Thread_local int64_t cur_thread = 0;
+#if !defined(WEIR_RT_SCHED)
 static int64_t thread_count = 0; // atomic
 
 static int64_t fresh_id(void) {
     return __atomic_add_fetch(&thread_count, 1, __ATOMIC_RELAXED);
 }
+#endif
 
 // An abort left a `par` branch (R-Par clause 9): the checker rejects every such program, and the
 // run halts as the interpreter's does, after the join.
@@ -1231,6 +1402,7 @@ void weir_rt_par_escape(void) {
 // A frame chunk's size (`src/layout.rs` `FRAME_CHUNK`: 2048 bytes aligned to 16), the smallest
 // class of the root's per-thread chunk cache (`chunk_cache`, below).
 #define FRAME_CHUNK_LOG 11
+#if !defined(WEIR_RT_HEAP)
 static inline void *chunk_take(int cls, uint64_t size, uint64_t align);
 static inline int chunk_keep(void *p, int cls, uint64_t size);
 
@@ -1253,7 +1425,7 @@ void *weir_rt_heap_alloc(uint64_t size, uint64_t align) {
     }
     if (size == 0) {
         p = ZERO_BLOCK(align);
-        alloc_count++;
+        note_alloc();
         goto counted;
     }
     p = rt_alloc_aligned((size_t)size, (size_t)align);
@@ -1308,7 +1480,7 @@ __attribute__((noinline)) static void *heap_realloc_big(void *p, uint64_t old, u
         free(q);
         return r;
     }
-    alloc_count++;
+    note_alloc();
     return q;
 }
 
@@ -1328,7 +1500,7 @@ void *weir_rt_heap_realloc(void *p, uint64_t old, uint64_t size, uint64_t align)
         q = rt_malloc((size_t)size);
     } else if (size == 0) {
         q = ZERO_BLOCK(align);
-        alloc_count++;
+        note_alloc();
     } else {
         q = rt_alloc_aligned((size_t)size, (size_t)align);
     }
@@ -1468,7 +1640,7 @@ void *weir_rt_frame_alloc(uint64_t size, uint64_t align) {
     }
     m->head = b->next;
     m->len--;
-    alloc_count++;
+    note_alloc();
     return b;
 }
 
@@ -1559,6 +1731,7 @@ void weir_rt_frame_chunk_free(WeirBacking backing, void *env, void *p, uint64_t 
     backing(env, p, size, align);
     frame_freeing = NULL;
 }
+#endif
 
 // Arena chunks are powers of two from 4 KiB to 1 MiB, doubling per refill; a request larger than
 // that takes a chunk of its own size. `src/interp/storage.rs` states the same policy.
@@ -1579,6 +1752,8 @@ _Static_assert(FRAME_CHUNK_LOG + 1 == CHUNK_MIN_LOG, "the cache's classes are co
 static unsigned log2_floor(size_t n) {
     return 63u - (unsigned)__builtin_clzll((unsigned long long)n);
 }
+
+#if !defined(WEIR_RT_HEAP)
 
 // The root's freed chunks by size class, most recently freed first (warmest), per thread: a
 // chunk goes back to the cache of the thread that frees it, and no lock is taken. A cache hit is
@@ -1628,7 +1803,7 @@ __attribute__((always_inline)) static inline void *chunk_take(int cls, uint64_t 
     if (!c || ((uintptr_t)c & (uintptr_t)(align - 1)) != 0) return NULL;
     chunk_cache[cls] = c->next;
     chunk_cached -= (size_t)size;
-    alloc_count++;
+    note_alloc();
     return c;
 }
 
@@ -1666,10 +1841,14 @@ void *weir_rt_root_backing(void *env, void *p, uint64_t size, uint64_t align) {
     if (!chunk_keep(p, cls, size)) free(p);
     return NULL;
 }
+#else
+void *weir_rt_root_backing(void *env, void *p, uint64_t size, uint64_t align);
+#endif
 
 void *weir_rt_arena_alloc(WeirArena *a, uint64_t size, uint64_t align);
 // `n` bytes 8-aligned, the runtime's own records (a drop node, a slot table's chunk).
 static void *arena_bump(WeirArena *a, size_t n);
+#if !defined(WEIR_RT_ARENA)
 
 // An arena as another owner's backing: it bumps, and frees nothing before its own release.
 void *weir_rt_arena_backing(void *env, void *p, uint64_t size, uint64_t align) {
@@ -2073,6 +2252,10 @@ uint8_t weir_rt_arc_dec(void *payload) {
     hdr->glue_done = 1;
     return 1;
 }
+#else
+void *weir_rt_arena_refill(WeirArena *a, uint64_t size);
+void *weir_rt_arena_backing(void *env, void *p, uint64_t size, uint64_t align);
+#endif
 
 // A step frame's header: every continuation is one, linked through `link` (design §10.2).
 typedef struct WeirFrame {
@@ -2117,14 +2300,15 @@ typedef struct WeirPending {
 // submission, a write that completes while a SYNC runs stays uncovered here, so the real
 // backends sync whenever the model does. An entry is reset when its descriptor's CLOSE is
 // submitted, before the number can name another file.
+static void *raw_grow(void *p, size_t n, size_t size);
+
+#if !defined(WEIR_RT_SCHED)
 typedef struct {
     uint64_t wrote, synced;
 } FdSync;
 static FdSync *fd_syncs = NULL;
 static int64_t nfd_syncs = 0;
 static pthread_mutex_t fd_sync_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void *raw_grow(void *p, size_t n, size_t size);
 
 // The entry of descriptor `fd`, grown to hold it. Under `fd_sync_lock`.
 static FdSync *fd_sync_at(int64_t fd) {
@@ -2181,6 +2365,7 @@ static int64_t fd_sync_take(int64_t fd) {
     pthread_mutex_unlock(&fd_sync_lock);
     return owes;
 }
+#endif
 
 // An op's completion: tag 0 `Ok` or 1 `Err`, then the payload (the `Result` layout). `cancelled`
 // is set when the op was cancelled: its continuation is cancelled, not resumed (the interpreter's
@@ -2242,6 +2427,7 @@ static inline int64_t weir_errno(int64_t e) { return e; }
 // The `Err` of host errno `e`, as a Weir `Result` holds it.
 static inline WeirResult result_err(int64_t e) { return (WeirResult){1, weir_errno(e)}; }
 
+#if !defined(WEIR_RT_SCHED)
 // A real op's result (`ok`, then `val` its value or its host errno) as a Weir `Result` holds it.
 static inline WeirResult result_of(int64_t ok, int64_t val) {
     return ok ? (WeirResult){0, val} : result_err(val);
@@ -2479,6 +2665,8 @@ static int64_t progress_total(void) {
     return n;
 }
 
+#endif
+
 static void *arena_bump(WeirArena *a, size_t n) {
     if (n > PTRDIFF_MAX) rt_halt("out of memory");
     n = (n + 7) & ~(size_t)7;
@@ -2490,6 +2678,7 @@ static void *arena_bump(WeirArena *a, size_t n) {
     return weir_rt_arena_refill(a, n);
 }
 
+#if !defined(WEIR_RT_SCHED)
 static inline WeirSlot *slot_at(WeirSlotsRt *rt, int64_t i) {
     int c = i < 8 ? 0 : 64 - __builtin_clzll((uint64_t)i >> 3);
     return &__atomic_load_n(&rt->chunk[c], __ATOMIC_ACQUIRE)[i - chunk_base(c)];
@@ -2923,7 +3112,7 @@ static int64_t slot_key(WeirSlotsRt *rt, const WeirWaker *w) {
 // it, a canceller re-reads the slot's state under it before it names the key, so a cancel never
 // reaches a key since reused. The key array grows and the cancel list changes under it too. It
 // nests inside the runtime lock, and nothing is taken while it is held.
-static int dev_real = 0;
+RT_SHARED int dev_real = 0;
 // Keys in flight on every worker (atomic): while any is live, a stalled round waits for a completion.
 static int64_t dev_live_total = 0;
 // Threads in `slot_reap`'s wait (atomic): a pump that applied completions without the runtime lock
@@ -2978,6 +3167,8 @@ static DevWorker dev_workers[WEIR_DEV_MAX_WORKERS] = {
     [0 ... WEIR_DEV_MAX_WORKERS - 1] = {.lock = PTHREAD_MUTEX_INITIALIZER},
 };
 
+#endif
+
 // Grows harness state (device registries, simulator descriptors, backlogs, inboxes) with plain
 // `realloc`, not the program's heap: the real backend keeps that state in the kernel, so the
 // program's allocation counts match the simulator's.
@@ -2987,6 +3178,8 @@ static void *raw_grow(void *p, size_t n, size_t size) {
     if (!q) rt_halt("out of memory");
     return q;
 }
+
+#if !defined(WEIR_RT_SCHED)
 
 // Under the lock: attaches this thread to a free worker, once. Its first submit or `sys_run` does
 // so. 0, or the errno of an attach that failed for exhaustion (`weir_dev_exhausted`): the thread
@@ -3248,7 +3441,7 @@ static void dev_apply_batch(const WeirDevCqe *cq, int n, int locked) {
 // Test-only (`WEIR_RT=--stress-drain-us <n>`): the microseconds a pump pauses between issuing the
 // queued cancels and applying the batch it reaped, so that another thread's cancel or wake lands in
 // between (decision 11700's regression test); 0 without the flag.
-static int64_t stress_drain_us = 0;
+RT_SHARED int64_t stress_drain_us = 0;
 
 // Issues the queued cancels, then applies the `n` completions `cq` reaped: a key freed by the
 // batch takes its queued cancel with it (`dev_key_free`).
@@ -3332,7 +3525,7 @@ static void dev_pump_idle(const WeirShard *me) {
 }
 
 // Forward: the device and the in-flight table answer the readiness of `WAIT_DEVICE`/`WAIT_REAP`.
-static int device_enabled(const WeirPending *p);
+uint8_t weir_rt_sim_enabled(const WeirPending *p);
 static int listed_ready(WeirSlotsRt *rt);
 
 static int waiter_ready(const WeirWaiter *w) {
@@ -3355,11 +3548,11 @@ static int waiter_ready(const WeirWaiter *w) {
         return moved || listed_ready(rt) || __atomic_load_n(&w->notified, __ATOMIC_SEQ_CST);
     }
     case WAIT_DEVICE:
-        return device_enabled((const WeirPending *)w->p);
+        return weir_rt_sim_enabled((const WeirPending *)w->p);
     case WAIT_RUN_IN: {
         const WeirRunIn *in = (const WeirRunIn *)w->p;
         return __atomic_load_n(&in->rt->cancel_all, __ATOMIC_SEQ_CST) ||
-               (in->res ? in->res->done : device_enabled(in->p));
+               (in->res ? in->res->done : weir_rt_sim_enabled(in->p));
     }
     case WAIT_JOIN:
         return *(const int64_t *)w->p >= w->need;
@@ -4252,7 +4445,39 @@ void weir_rt_slot_drop(WeirSlots *t) {
     }
     slots_backing(t, rt, WEIR_SLOTS_STATE);
 }
+#endif
 
+// What the scheduler and `sys_run` ask of the simulated device, under the runtime lock.
+// Whether op `p` completes now, and its completion, by process `by`'s label (what it leaves
+// unsynced is in that one's cache).
+uint8_t weir_rt_sim_enabled(const WeirPending *p);
+void weir_rt_sim_complete(const WeirPending *p, int64_t by, WeirCompletion *out);
+// The bytes byte op `p` would move now, or -1 (`device_full`).
+int64_t weir_rt_sim_full(const WeirPending *p);
+void weir_rt_sim_close(int64_t fd);
+// The label of the socket op `p` of a peer reaches, or -1, and that of a socket just made.
+int64_t weir_rt_sim_peer_label(const WeirPending *p);
+void weir_rt_sim_label(int64_t fd, int64_t label);
+// The device clock, the wall clock, the deadline of a timer of delay `d`, and a timer due at `due`.
+int64_t weir_rt_sim_now(void);
+int64_t weir_rt_sim_wall(void);
+int64_t weir_rt_sim_deadline(int64_t d);
+void weir_rt_sim_clock_to(int64_t due);
+void weir_rt_sim_entropy(uint8_t *b, uint64_t n);
+// The snapshot MAP descriptor `fd` holds, its length in `*len`; never null.
+const uint8_t *weir_rt_sim_map(int64_t fd, uint64_t *len);
+
+// A MAP descriptor of the simulated device carries this bit, so `weir_rt_map_bytes` on a real
+// backend tells a `Loopback` one from the kernel's descriptor of the same number (no Weir code
+// reads a descriptor's number).
+#define SIM_MAP_TAG (INT64_C(1) << 40)
+
+// The descriptor an op's first operand names: an `FdRef` is a pointer to the fd.
+static int64_t pending_fd(const WeirPending *p) {
+    return *(const int64_t *)p->a;
+}
+
+#if !defined(WEIR_RT_SIM)
 // The simulated device (decision 389), all state under the runtime lock: descriptors `fd` 3, 4, …
 // in creation order, as the interpreter's `Desc`s, in one table of listeners, connections, files
 // and directories. A connection is one half of a loopback pair. A listener queues its server
@@ -4304,20 +4529,22 @@ static int64_t sim_clock = 0;
 
 // The deadline of a timer of delay `d` started now (the interpreter's `deadline`): the clock plus
 // `d`, none for a non-positive one, saturating. Under the runtime lock.
-static int64_t sim_deadline(int64_t d) {
+int64_t weir_rt_sim_deadline(int64_t d) {
     int64_t t;
     return __builtin_add_overflow(sim_clock, d > 0 ? d : 0, &t) ? INT64_MAX : t;
 }
 
 // A timer that completes moves the clock to its deadline `due` unless it is past it already (the
 // interpreter's `clock_to`). Under the runtime lock.
-static void sim_clock_to(int64_t due) {
+void weir_rt_sim_clock_to(int64_t due) {
     if (due > sim_clock) sim_clock = due;
 }
 
+int64_t weir_rt_sim_now(void) { return sim_clock; }
+
 // The simulated wall clock (the interpreter's `wall_clock`, systems.md §27.5): the epoch plus the
 // device clock, saturating, so it moves only by completed timeouts. Under the runtime lock.
-static int64_t sim_wall(void) {
+int64_t weir_rt_sim_wall(void) {
     int64_t t;
     return __builtin_add_overflow(WEIR_DEV_SIM_WALL_EPOCH_NS, sim_clock, &t) ? INT64_MAX : t;
 }
@@ -4326,6 +4553,11 @@ static int64_t sim_wall(void) {
 // runtime lock: the bytes GETRANDOM drew so far, so a run draws `weir_dev_sim_entropy`'s stream
 // from its start, as each interpreted run and path does.
 static uint64_t sim_entropy_at = 0;
+
+void weir_rt_sim_entropy(uint8_t *b, uint64_t n) {
+    weir_dev_sim_entropy(sim_entropy_at, b, n);
+    sim_entropy_at += n;
+}
 
 static int64_t desc_new(int64_t kind) {
     if (ndescs == descs_cap) {
@@ -4336,10 +4568,7 @@ static int64_t desc_new(int64_t kind) {
     return 3 + ndescs++;
 }
 
-// A MAP descriptor of the simulated device carries this bit, so `weir_rt_map_bytes` on a real
-// backend tells a `Loopback` one from the kernel's descriptor of the same number (no Weir code
-// reads a descriptor's number).
-#define SIM_MAP_TAG (INT64_C(1) << 40)
+void weir_rt_sim_label(int64_t fd, int64_t label) { descs[fd - 3].label = label; }
 
 // The open descriptor `fd` names, or null for a closed or unknown one.
 static WeirDesc *desc_open(int64_t fd) {
@@ -4354,15 +4583,12 @@ static WeirDesc *desc_of(int64_t fd) {
     if (!d) rt_halt("a device op names no open descriptor");
     return d;
 }
-
-// The descriptor an op's first operand names: an `FdRef` is a pointer to the fd.
-static int64_t pending_fd(const WeirPending *p) {
-    return *(const int64_t *)p->a;
-}
+#endif
 
 // The real backend's op for `p` (decision 390): an `FdRef` operand names its descriptor through
 // a pointer, a consumed `Fd` (CLOSE) in `x`; paths and buffers pass as they are, the
 // backend copying a path it must keep (rt_dev.c's file pool).
+#if !defined(WEIR_RT_SCHED)
 static WeirDevOp dev_op_of(const WeirPending *p) {
     WeirDevOp op = {p->op, -1, p->b, (uint64_t)p->len, p->x, p->y, p->b2, (uint64_t)p->len2};
     switch (p->op) {
@@ -4448,7 +4674,9 @@ static void dev_submit_unattached(WeirSlotsRt *rt, int64_t i, const WeirPending 
     slot_ready(rt, i, slot_finish(rt, i, ok, val));
     rt_wake();
 }
+#endif
 
+#if !defined(WEIR_RT_SIM)
 // The simulated host has no address but loopback's, 127.0.0.0/8; 0.0.0.0 is every address of
 // it to a listener and the host itself to a connect, as on Linux (the interpreter's `Listener`).
 #define SIM_LOOPBACK UINT32_C(0x7f000001)
@@ -4621,7 +4849,7 @@ static int64_t fs_node_new(SimKind kind, int64_t parent) {
         fs_cap = fs_cap ? fs_cap * 2 : 8;
         fs_nodes = (SimNode *)raw_grow(fs_nodes, (size_t)fs_cap, sizeof(SimNode));
     }
-    int64_t now = sim_wall();
+    int64_t now = weir_rt_sim_wall();
     fs_nodes[fs_nnodes] = (SimNode){.kind = kind, .linked = 1, .parent = parent, .ino = fs_inodes++,
                                     .born = now, .changed = now, .modified = now};
     return fs_nnodes++;
@@ -4630,7 +4858,7 @@ static int64_t fs_node_new(SimKind kind, int64_t parent) {
 // Node `n`'s contents changed now: a file's bytes, a directory's names (the interpreter's
 // `stamp`).
 static void fs_stamp(int64_t n) {
-    fs_nodes[n].modified = fs_nodes[n].changed = sim_wall();
+    fs_nodes[n].modified = fs_nodes[n].changed = weir_rt_sim_wall();
 }
 
 // File `x`'s write records are dropped: a truncation, a reclaim, or a crash that settled them.
@@ -4916,7 +5144,7 @@ static void fs_unlink(int64_t d, const uint8_t *name, size_t n) {
     int64_t node = fs_remove_entry(d, name, n);
     if (node < 0) return;
     fs_nodes[node].linked = 0;
-    fs_nodes[node].changed = sim_wall();
+    fs_nodes[node].changed = weir_rt_sim_wall();
     fs_reclaim(node);
 }
 
@@ -5289,7 +5517,7 @@ static int sim_rename(const WeirPending *p) {
     fs_remove_entry(fp, fname, fk);
     fs_insert(tp, tname, tk, n);
     if (is_dir) fs_nodes[n].parent = tp;
-    fs_nodes[n].changed = sim_wall();
+    fs_nodes[n].changed = weir_rt_sim_wall();
     fs_stamp(fp);
     fs_stamp(tp);
     return 0;
@@ -5465,7 +5693,7 @@ static int conn_gone(const WeirDesc *c) {
 // Closes the open descriptor `fd` (the interpreter's `close_fd`): a connection's peer sees end of
 // file, a listener's queued server halves close with it, and a file nothing names any more gives
 // its bytes back.
-static void close_desc(int64_t fd) {
+void weir_rt_sim_close(int64_t fd) {
     WeirDesc *d = desc_of(fd);
     int64_t kind = d->kind;
     d->kind = DESC_CLOSED;
@@ -5474,7 +5702,7 @@ static void close_desc(int64_t fd) {
         WeirDesc *peer = desc_open(d->peer);
         if (peer && peer->kind == DESC_CONN) peer->peer_closed = 1;
     } else if (kind == DESC_LISTENER) {
-        while (d->npend > 0) close_desc(backlog_pop(d));
+        while (d->npend > 0) weir_rt_sim_close(backlog_pop(d));
     } else if (kind == DESC_FILE) {
         SimNode *x = &fs_nodes[d->node];
         // A close of a file written through since its last sync syncs it first (decision 4508).
@@ -5485,6 +5713,14 @@ static void close_desc(int64_t fd) {
     }
 }
 
+const uint8_t *weir_rt_sim_map(int64_t fd, uint64_t *len) {
+    static const uint8_t none[1];
+    const WeirDesc *d = desc_open(fd);
+    *len = d ? (uint64_t)d->snap.len : 0;
+    return *len ? d->snap.p : none;
+}
+#endif
+
 // `map_bytes(f)` (R-Path clause 6): the snapshot MAP descriptor `*f` holds, its length in
 // `*len`; the empty view for any other descriptor. A simulated one carries SIM_MAP_TAG; its
 // snapshot stays where it is until its close, which no view outlives (R-Loan), so only the
@@ -5494,9 +5730,7 @@ const uint8_t *weir_rt_map_bytes(const int64_t *f, uint64_t *len) {
     int64_t fd = *f;
     if (fd & SIM_MAP_TAG) {
         rt_enter();
-        const WeirDesc *d = desc_open(fd);
-        const uint8_t *p = d && d->snap.len ? d->snap.p : none;
-        *len = d ? (uint64_t)d->snap.len : 0;
+        const uint8_t *p = weir_rt_sim_map(fd, len);
         rt_leave();
         return p;
     }
@@ -5505,10 +5739,11 @@ const uint8_t *weir_rt_map_bytes(const int64_t *f, uint64_t *len) {
     return none;
 }
 
+#if !defined(WEIR_RT_SIM)
 // Whether `p` completes now (the interpreter's `enabled_on`): an accept needs a queued server
 // half, a recv needs inbox bytes or a closed peer, and any other op is enabled. An fd naming no
 // open descriptor counts as enabled, so its completion is the ill case.
-static int device_enabled(const WeirPending *p) {
+uint8_t weir_rt_sim_enabled(const WeirPending *p) {
     switch (p->op) {
     case WEIR_DEV_ACCEPT: {
         const WeirDesc *l = desc_open(pending_fd(p));
@@ -5537,7 +5772,7 @@ static WeirCompletion res_of(int err, int64_t v) {
     return err ? res_err(err) : res_ok(v);
 }
 
-// The completion of `p`, which `device_enabled` admits: the interpreter's `device_io` without
+// The completion of `p`, which `weir_rt_sim_enabled` admits: the interpreter's `device_io` without
 // faults. Counts are full: a recv or send moves all it can, a file access its whole range. An
 // operand outside the device's domain (`weir_dev_operand_err`) fails EINVAL, as on the real
 // backends.
@@ -5548,7 +5783,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
     switch (p->op) {
     case WEIR_DEV_CLOSE:
         // The simulated tree loses nothing on its way to the device: every close is `Ok`.
-        close_desc(p->x);
+        weir_rt_sim_close(p->x);
         return res_ok(0);
     case WEIR_DEV_TIMEOUT:
         // Its caller moves the clock to its deadline (`sim_clock_to`).
@@ -5688,7 +5923,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
                 // A read shutdown stops a listener: its queued connections close, a connect is
                 // refused and an accept EINVAL.
                 c->stopped = 1;
-                while (c->npend > 0) close_desc(backlog_pop(c));
+                while (c->npend > 0) weir_rt_sim_close(backlog_pop(c));
             }
             return res_ok(0);
         }
@@ -5764,11 +5999,33 @@ static WeirCompletion device_complete(const WeirPending *p) {
     }
 }
 
+void weir_rt_sim_complete(const WeirPending *p, int64_t by, WeirCompletion *out) {
+    fs_by = by;
+    *out = device_complete(p);
+    fs_by = 0;
+}
+
+int64_t weir_rt_sim_peer_label(const WeirPending *p) {
+    if (p->op == WEIR_DEV_RECV || p->op == WEIR_DEV_SEND || p->op == WEIR_DEV_POLL) {
+        const WeirDesc *c = desc_open(pending_fd(p));
+        const WeirDesc *q = c && c->kind == DESC_CONN && !c->peer_closed ? desc_open(c->peer) : NULL;
+        return q ? q->label : -1;
+    }
+    if (p->op == WEIR_DEV_CONNECT && !weir_dev_operand_err(p->op, p->x, p->y)) {
+        int64_t lfd = listener_serving(p->x);
+        if (lfd) return descs[lfd - 3].label;
+    }
+    return -1;
+}
+#endif
+
 // Whether `op` is a timer: a listed simulated one keeps its deadline on the device clock, its
 // submit's clock plus its delay, in `pend.y`, as one that reached no worker keeps its real one.
 static int dev_timer(int64_t op) {
     return op == WEIR_DEV_TIMEOUT || op == WEIR_DEV_PARK_TIMEOUT;
 }
+
+#if !defined(WEIR_RT_SCHED)
 
 // Moves a submitted slot of generation `gen` to INFLIGHT, publishing its fields; a wake meanwhile
 // moved EMPTY to NOTIFIED, whose notification is dropped as well, but for a timed park, which it
@@ -5833,7 +6090,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
     if (!dev_real || loopback || err) {
         rt_enter();
         // A timer's deadline orders it (`listed_take_first`).
-        if (!err && dev_timer(op)) s->pend.y = sim_deadline(x);
+        if (!err && dev_timer(op)) s->pend.y = weir_rt_sim_deadline(x);
         slot_publish(s, w->gen, from);
         __atomic_add_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
         if (err) {
@@ -5872,7 +6129,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
 // one order (decision 11797).
 static int slot_completes(const WeirSlot *s, int64_t wake) {
     if (s->once && s->cancel) return 1;
-    if (!device_enabled(&s->pend)) return 0;
+    if (!weir_rt_sim_enabled(&s->pend)) return 0;
     return !dev_timer(s->pend.op) || s->woken || wake < 0 || s->pend.y <= wake;
 }
 
@@ -5950,6 +6207,7 @@ static int64_t listed_take(WeirSlotsRt *rt, int64_t n, int lb) {
 // How `inflight_complete` completes an entry: as the device does, or as the program names it on
 // the loopback network (R-Device clause 12): `slot_fail_at`'s errno, `slot_short_at`'s draw.
 enum { FINISH_DEVICE, FINISH_FAIL, FINISH_SHORT };
+#endif
 
 // The ops a fault may fail: those whose kind has one (R-Device clause 9; `DeviceOp::fault`).
 static int dev_faultable(int64_t op) {
@@ -5967,9 +6225,10 @@ static int dev_faultable(int64_t op) {
     }
 }
 
+#if !defined(WEIR_RT_SIM)
 // The bytes byte op `p` would move if it completed now and succeeded, or -1 when it is no byte op
 // or would fail (its errors then take precedence, as in the interpreter's `device_io`).
-static int64_t device_full(const WeirPending *p) {
+int64_t weir_rt_sim_full(const WeirPending *p) {
     if (weir_dev_operand_err(p->op, p->x, p->y)) return -1;
     switch (p->op) {
     case WEIR_DEV_RECV: {
@@ -5998,7 +6257,9 @@ static int64_t device_full(const WeirPending *p) {
         return -1;
     }
 }
+#endif
 
+#if !defined(WEIR_RT_SCHED)
 // Completes the unlinked simulated entry `i` of `rt`, which `slot_completes` admitted: counts it
 // out of flight, does its device access now, readies its continuation with the completion held in
 // the entry until `slot_take`, counts it in `reaped`, and wakes the registry. A cancel requested on
@@ -6013,39 +6274,38 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     int64_t full;
     // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
     if (s->once && s->cancel && !s->woken &&
-        (s->pend.op == WEIR_DEV_TIMEOUT || !device_enabled(&s->pend) ||
+        (s->pend.op == WEIR_DEV_TIMEOUT || !weir_rt_sim_enabled(&s->pend) ||
          (!__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && coin_answer()))) {
         // A cancelled op, or any cancelled sleep, is not run; its continuation is cancelled. A close
         // still closes its descriptor (the interpreter's `device_io` on cancel).
-        if (s->pend.op == WEIR_DEV_CLOSE) close_desc(s->pend.x);
+        if (s->pend.op == WEIR_DEV_CLOSE) weir_rt_sim_close(s->pend.x);
         s->done = (WeirCompletion){0, 0, 1};
     } else if (finish == FINISH_FAIL && dev_faultable(s->pend.op)) {
         s->done = (WeirCompletion){.tag = 1, .val = x};
     } else if (s->pend.op == WEIR_DEV_PARK_TIMEOUT) {
         // A woken timed park answers `true` with the clock unmoved; its timer's own completion
         // `false`, the clock moved to its deadline as a TIMEOUT's.
-        if (!s->woken) sim_clock_to(s->pend.y);
-        s->done = res_ok(s->woken);
+        if (!s->woken) weir_rt_sim_clock_to(s->pend.y);
+        s->done = (WeirCompletion){0, s->woken, 0};
     } else {
-        if (s->pend.op == WEIR_DEV_TIMEOUT) sim_clock_to(s->pend.y);
+        if (s->pend.op == WEIR_DEV_TIMEOUT) weir_rt_sim_clock_to(s->pend.y);
         // What the op leaves unsynced is in its process's cache (R-Device clause 13).
-        fs_by = label_of(rt, s->cont, 0);
-        if (finish == FINISH_SHORT && (full = device_full(&s->pend)) > 1) {
+        int64_t by = label_of(rt, s->cont, 0);
+        if (finish == FINISH_SHORT && (full = weir_rt_sim_full(&s->pend)) > 1) {
             WeirPending q = s->pend;
             int64_t m = x % (full - 1);
             q.len = 1 + (m < 0 ? m + (full - 1) : m);
-            s->done = device_complete(&q);
+            weir_rt_sim_complete(&q, by, &s->done);
         } else {
-            s->done = device_complete(&s->pend);
+            weir_rt_sim_complete(&s->pend, by, &s->done);
         }
-        fs_by = 0;
     }
     WeirFrame *k = s->cont;
     // A descriptor a `Loopback` completion makes carries its label (R-Device clause 14).
     int64_t op = s->pend.op;
     if (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && !s->done.cancelled && s->done.tag == 0 &&
         (op == WEIR_DEV_LISTEN || op == WEIR_DEV_CONNECT || op == WEIR_DEV_ACCEPT)) {
-        descs[s->done.val - 3].label = label_of(rt, k, 0);
+        weir_rt_sim_label(s->done.val, label_of(rt, k, 0));
     }
     slot_set(s, tag_gen(slot_tag(s)), SLOT_DONE);
     ready_push(rt, k, (int32_t)(i + 1));
@@ -6332,7 +6592,7 @@ int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
         // A file op's faults are a disk's (systems.md §21.14): no network fault applies.
         int64_t op = s->pend.op;
         if (dev_faultable(op) && op != WEIR_DEV_READ_AT && op != WEIR_DEV_WRITE_AT) {
-            int64_t full = op == WEIR_DEV_RECV || op == WEIR_DEV_SEND ? device_full(&s->pend) : 0;
+            int64_t full = op == WEIR_DEV_RECV || op == WEIR_DEV_SEND ? weir_rt_sim_full(&s->pend) : 0;
             r = full < 0 ? 0 : full;
         }
         break;
@@ -6353,23 +6613,15 @@ int64_t weir_rt_slot_label_at(WeirSlots *t, int64_t n, uint8_t peer) {
         WeirSlot *s = slot_at(rt, j - 1);
         if (!listed_completes(s, 1, wake)) continue;
         if (n-- > 0) continue;
-        const WeirPending *p = &s->pend;
-        if (!peer) {
-            r = label_of(rt, s->cont, 0);
-        } else if (p->op == WEIR_DEV_RECV || p->op == WEIR_DEV_SEND || p->op == WEIR_DEV_POLL) {
-            const WeirDesc *c = desc_open(pending_fd(p));
-            const WeirDesc *q = c && c->kind == DESC_CONN && !c->peer_closed ? desc_open(c->peer) : NULL;
-            if (q) r = q->label;
-        } else if (p->op == WEIR_DEV_CONNECT && !weir_dev_operand_err(p->op, p->x, p->y)) {
-            int64_t lfd = listener_serving(p->x);
-            if (lfd) r = descs[lfd - 3].label;
-        }
+        r = peer ? weir_rt_sim_peer_label(&s->pend) : label_of(rt, s->cont, 0);
         break;
     }
     rt_leave();
     return r;
 }
+#endif
 
+#if !defined(WEIR_RT_SIM)
 // Whether node `x` is a linked file holding unsynced writes: what a crash settles.
 static int fs_dirty(const SimNode *x) {
     return x->kind == SIM_FILE && x->linked && x->nunsynced > 0;
@@ -6564,7 +6816,9 @@ int64_t weir_rt_disk_lose(const int64_t *f, int64_t how) {
     rt_leave();
     return any;
 }
+#endif
 
+#if !defined(WEIR_RT_SCHED)
 // Under the runtime lock: a cancel request on slot `s`, seen in flight at generation `gen`. A
 // simulated entry stays in flight while the lock is held, so its request is recorded here; any
 // other is the device's (`dev_cancel_slot`). The flag is read between two loads of the tag: an op
@@ -6781,7 +7035,7 @@ static int run_in_cancel_wins(WeirSlotsRt *rt) {
 // the clock to its deadline. 0 when a cancel request on `rt` ended it first, or won over it.
 static int sleep_until(const WeirPending *p, WeirSlotsRt *rt) {
     if (p->op != WEIR_DEV_TIMEOUT || p->x <= 0) return 1;
-    WeirSleep z = {sim_deadline(p->x), rt, !par_mode};
+    WeirSleep z = {weir_rt_sim_deadline(p->x), rt, !par_mode};
     if (par_mode) {
         block_on(WAIT_SLEEP, &z, 0);
         rt_wake(); // a timer its deadline held back may complete now (`slot_completes`)
@@ -6789,7 +7043,7 @@ static int sleep_until(const WeirPending *p, WeirSlotsRt *rt) {
         while (timer_fire(z.until)) {}
     }
     if (z.due && rt && run_in_cancel_wins(rt)) return 0;
-    if (z.due) sim_clock_to(z.until);
+    if (z.due) weir_rt_sim_clock_to(z.until);
     return z.due;
 }
 
@@ -6811,13 +7065,13 @@ void weir_rt_sys_run(int64_t op, void *a, void *b, int64_t len, void *b2, int64_
                      int64_t y, void *out) {
     // NOW and REALTIME are clock reads, never a wait: the `Int` alone goes to `out`. The real
     // backends read CLOCK_MONOTONIC or CLOCK_REALTIME on the calling thread, with no lock, worker
-    // or ring; the simulator its device clock, the wall clock from its epoch (`sim_wall`).
+    // or ring; the simulator its device clock, the wall clock from its epoch (`weir_rt_sim_wall`).
     if (op == WEIR_DEV_NOW || op == WEIR_DEV_REALTIME) {
         if (dev_real) {
             *(int64_t *)out = op == WEIR_DEV_NOW ? weir_dev_now() : weir_dev_realtime();
         } else {
             rt_enter();
-            *(int64_t *)out = op == WEIR_DEV_NOW ? sim_clock : sim_wall();
+            *(int64_t *)out = op == WEIR_DEV_NOW ? weir_rt_sim_now() : weir_rt_sim_wall();
             rt_leave();
         }
         return;
@@ -6833,8 +7087,7 @@ void weir_rt_sys_run(int64_t op, void *a, void *b, int64_t len, void *b2, int64_
             }
         } else {
             rt_enter();
-            weir_dev_sim_entropy(sim_entropy_at, (uint8_t *)b, (uint64_t)len);
-            sim_entropy_at += (uint64_t)len;
+            weir_rt_sim_entropy((uint8_t *)b, (uint64_t)len);
             rt_leave();
         }
         return;
@@ -6879,12 +7132,13 @@ void weir_rt_sys_run(int64_t op, void *a, void *b, int64_t len, void *b2, int64_
         return;
     }
     rt_enter();
-    if (!device_enabled(&p)) {
+    if (!weir_rt_sim_enabled(&p)) {
         if (!par_mode) weir_rt_deadlock();
         block_on(WAIT_DEVICE, &p, 0);
     }
     sleep_until(&p, NULL);
-    WeirCompletion c = device_complete(&p);
+    WeirCompletion c;
+    weir_rt_sim_complete(&p, 0, &c);
     rt_wake(); // the access may enable a waiting op
     rt_leave();
     if (out) *(WeirResult *)out = (WeirResult){(uint8_t)c.tag, c.val};
@@ -6892,7 +7146,7 @@ void weir_rt_sys_run(int64_t op, void *a, void *b, int64_t len, void *b2, int64_
 
 // `sys_try` (R-Sys clause 5): one attempt at a RECV, SEND or ACCEPT on the calling strand. 1 when
 // it completed, its result (tag, value) in `out`; 0 when it would block, `out` untouched. Sim: it
-// completes iff `device_enabled`. Real (decision 603): the non-blocking syscall on this thread,
+// completes iff `weir_rt_sim_enabled`. Real (decision 603): the non-blocking syscall on this thread,
 // with no runtime lock, worker or ring; EAGAIN answers 0.
 uint8_t weir_rt_sys_try(int64_t op, void *a, void *b, int64_t len, void *b2, int64_t len2,
                         int64_t x, int64_t y, WeirResult *out) {
@@ -6906,11 +7160,12 @@ uint8_t weir_rt_sys_try(int64_t op, void *a, void *b, int64_t len, void *b2, int
         return 1;
     }
     rt_enter();
-    if (!device_enabled(&p)) {
+    if (!weir_rt_sim_enabled(&p)) {
         rt_leave();
         return 0;
     }
-    WeirCompletion c = device_complete(&p);
+    WeirCompletion c;
+    weir_rt_sim_complete(&p, 0, &c);
     rt_wake(); // the access may enable a waiting op
     rt_leave();
     *out = (WeirResult){(uint8_t)c.tag, c.val};
@@ -7011,16 +7266,16 @@ uint8_t weir_rt_sys_run_in(WeirSlots *t, int64_t op, void *a, void *b, int64_t l
     }
     rt_enter();
     int run = !__atomic_load_n(&rt->cancel_all, __ATOMIC_SEQ_CST);
-    if (run && !device_enabled(&p)) {
+    if (run && !weir_rt_sim_enabled(&p)) {
         if (!par_mode) weir_rt_deadlock();
         WeirRunIn in = {&p, NULL, rt};
         block_on(WAIT_RUN_IN, &in, 0);
-        run = device_enabled(&p) && !run_in_cancel_wins(rt);
+        run = weir_rt_sim_enabled(&p) && !run_in_cancel_wins(rt);
     }
     if (run) run = sleep_until(&p, rt);
     WeirCompletion c = {0, 0, 0};
     if (run) {
-        c = device_complete(&p);
+        weir_rt_sim_complete(&p, 0, &c);
         rt_wake(); // the access may enable a waiting op
     }
     __atomic_sub_fetch(&rt->blocking, 1, __ATOMIC_SEQ_CST);
@@ -7044,6 +7299,7 @@ int64_t weir_rt_slot_inflight(WeirSlots *t) {
     }
     return __atomic_load_n(&rt->inflight, __ATOMIC_SEQ_CST);
 }
+#endif
 
 // `slot_next` would wait with no other thread to run: the interpreter's `inconclusive deadlock`.
 __attribute__((noreturn))
@@ -7059,6 +7315,20 @@ void weir_rt_deadlock(void) {
 // a thread that owns a device worker keeps pumping it; it sets `LOCK_PARKED` first, so the holder's
 // release takes the runtime lock and wakes one parked thread.
 
+#if defined(WEIR_RT_SCHED)
+void weir_rt_lock_park(int64_t *word);
+void weir_rt_wake_waiter(void *w);
+void rt_lock_park(int64_t *word) { weir_rt_lock_park(word); }
+void rt_waiter_wake(void *w) { weir_rt_wake_waiter(w); }
+void rt_deadlock(void) { weir_rt_deadlock(); }
+void rt_threads_limit(void) { exit_inconclusive("threads limit exhausted"); }
+void rt_out_flush(void) { out_flush(); }
+uint8_t rt_coin(void) { return coin_answer(); }
+#elif defined(WEIR_RT_LOCK)
+void rt_lock_park(int64_t *word) { block_on(WAIT_LOCK, word, 0); }
+void rt_waiter_wake(const WeirWaiter *w) { waiter_wake((WeirWaiter *)w); }
+void rt_deadlock(void) { weir_rt_deadlock(); }
+#else
 // Re-reads of a held word before parking: a critical section of a few hundred cycles ends within
 // them, so a short hand-off costs no system call.
 enum { LOCK_SPIN = 128 };
@@ -7127,7 +7397,9 @@ __attribute__((noinline)) static void lock_wake(const int64_t *word) {
 void weir_rt_lock_release(int64_t *word) {
     if (__builtin_expect(__atomic_exchange_n(word, 0, __ATOMIC_RELEASE) & LOCK_PARKED, 0)) lock_wake(word);
 }
+#endif
 
+#if !defined(WEIR_RT_SCHED)
 // A frame driven from several threads keeps its comm fields per thread (a suspension and the
 // drive handling it run on one thread): a started branch's copies, by frame pointer.
 typedef struct WeirComm {
@@ -7137,10 +7409,12 @@ typedef struct WeirComm {
 } WeirComm;
 
 static _Thread_local WeirComm *comms = NULL;
+#endif
 // The calling thread's last (frame, comm area) pair, which the lowering tests inline and stores on
 // a miss (`llvm.rs` `COMM_FAST`); cleared when a branch's copies are freed.
 _Thread_local void *weir_rt_comm_key = NULL;
 _Thread_local void *weir_rt_comm_val = NULL;
+#if !defined(WEIR_RT_SCHED)
 
 // The calling thread's copy of `frame`'s comm area (`size` bytes, at the frame's offsets, aligned
 // to `align`, the frame's layout's: at least 8, up to 4096 with `align(N)`): the frame itself on
@@ -7167,11 +7441,15 @@ void *weir_rt_comm(void *frame, int64_t size, int64_t align) {
     }
     return copy;
 }
+#endif
 
 // Stack overflow: emitted code probes each frame a page at a time, so it faults in a stack's guard.
 // Off under ThreadSanitizer, which reports faults itself: a fault inside its runtime hung with this on.
 #define STACK_GUARD (!__has_feature(thread_sanitizer))
 #define ALT_STACK_BYTES ((size_t)64 << 10)
+#if defined(WEIR_RT_REPORT)
+uint8_t rt_guards(void) { return STACK_GUARD; }
+#else
 static _Thread_local uintptr_t guard_lo = 0, guard_hi = 0;
 #if !defined(__APPLE__)
 // Linux's gap below the main thread's stack (`stack_guard_gap`, 256 pages of 4 KiB).
@@ -7323,6 +7601,40 @@ static void stack_guard_init(void) {
 #endif
 }
 
+#endif
+
+#if defined(WEIR_RT_SCHED)
+// The threads of a `par`, whose branches rt/threads.weir runs.
+void weir_rt_branch(void *b);
+
+static void *branch_thread(void *b) {
+    // The alternate stack sits at this stack's top, which an overflow at its other end leaves whole.
+    char alt[ALT_STACK_BYTES];
+    stack_guard_arm(alt);
+    weir_rt_branch(b);
+    return NULL;
+}
+
+uint64_t rt_thread_start(void *b) {
+    pthread_attr_t attr;
+    pthread_t t = 0;
+    pthread_attr_init(&attr);
+    // Deep step chains: a resumed task runs on the branch's own stack.
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    int r = pthread_create(&t, &attr, branch_thread, b);
+    pthread_attr_destroy(&attr);
+    return r == 0 ? (uint64_t)t : 0;
+}
+
+void rt_thread_join(uint64_t t) { pthread_join((pthread_t)t, NULL); }
+
+// As `dev_drain_apply` has it below.
+RT_SHARED int64_t stress_drain_us = 0;
+
+void rt_stress_pause(void) {
+    if (stress_drain_us > 0) usleep((useconds_t)stress_drain_us);
+}
+#else
 // A `par` site's branch wrapper (`par.N` in the lowering): branch `index` on `env`, started
 // (`first`) or stepped in `frame` (null: one call), its unwind to `*unw`; 1 while it waits. The
 // emitter defines it `signext i8` (`FnRoles::PAR_BRANCH`), as Apple's arm64 caller expects.
@@ -7616,7 +7928,9 @@ void *weir_rt_par(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
     free(frames);
     return u;
 }
+#endif
 
+#if !defined(WEIR_RT_REPORT)
 static int coins_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 // Appends a `--coins` path (`7,13`: the increasing indices of its `true` answers, or `(none)`)
@@ -7965,11 +8279,34 @@ static void rt_flag(const char *flag, const char *arg) {
     }
 }
 
+#endif
+
 // The CPU features the root's `Cpu` answers present (systems.md §18.4), one bit each as
 // `prelude::Feature::bit` numbers them: `Sse42` 1, `Avx2` 2, `Bmi2` 4, `Avx512` 8. Filled once
 // by `weir_rt_init`, before `main`'s body, and read by every `Cpu` query the build's target does
 // not answer by itself (llvm.rs `Rvalue::CpuHas`).
 uint64_t weir_rt_cpu = 0;
+
+#if defined(WEIR_RT_REPORT)
+// The two instructions selfhost/rt/start.weir reads the CPU by; zeros on another architecture.
+void rt_cpuid(uint32_t leaf, uint32_t sub, uint32_t *to) {
+#if defined(__x86_64__) || defined(__i386__)
+    __cpuid_count(leaf, sub, to[0], to[1], to[2], to[3]);
+#else
+    (void)leaf, (void)sub;
+    memset(to, 0, 4 * sizeof *to);
+#endif
+}
+uint64_t rt_xgetbv(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    uint32_t lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((uint64_t)hi << 32) | lo;
+#else
+    return 0;
+#endif
+}
+#else
 
 // The features this CPU has and its OS saves the registers of, each its x86-64 level's whole
 // set: `cpuid` leaf 1's ECX (SSE3 0, SSSE3 9, FMA 12, SSE4.1 19, SSE4.2 20, MOVBE 22, POPCNT 23,
@@ -8173,3 +8510,4 @@ void weir_rt_confine(int64_t held) {
     const char *why = weir_dev_confine(held);
     if (why) rt_halt(why);
 }
+#endif

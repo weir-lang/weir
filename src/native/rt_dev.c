@@ -220,6 +220,54 @@ static void fatal(const char *what, int err) {
   abort();
 }
 
+/* ---- the two parts of this file ----
+ *
+ * A library written in Weir may give either (selfhost/rt/, `weirc --library`): with
+ * WEIR_DEV_REACTOR defined the reactors and the file pool are left out, with WEIR_DEV_FILES the
+ * file ops and confinement. These are what each asks of the other. */
+
+/* A file op as its blocking call, its path operands copied NUL-terminated (at `buf[len]`,
+ * `buf2[len2]`): 1 done (*val the result), -1 failed (*val the errno). */
+int weir_dev_fs_run(const WeirDevOp *op, int64_t *val);
+/* CLOSE of any descriptor, its data brought to the device first under `sync`: 0 or an errno. */
+int weir_dev_fs_close(int fd, int sync);
+/* One READ_AT or WRITE_AT: the bytes moved, or -errno. */
+int64_t weir_dev_fs_at(const WeirDevOp *op);
+/* Closes `fd` and counts it closed; how often a descriptor of its number was. */
+int weir_dev_close(int fd);
+uint32_t weir_dev_closes(int fd);
+/* Has every worker run on epoll: 0 where one runs on io_uring already. */
+int weir_dev_pin_epoll(void);
+
+#if defined(WEIR_DEV_FILES)
+/* What that library asks of this build: the machine as ELF numbers it, 0 for one whose system calls
+ * it does not know, and whether ThreadSanitizer is in it, under which no file is mapped. */
+uint32_t rt_dev_machine(void) {
+#if defined(__x86_64__)
+  return 62;
+#elif defined(__aarch64__)
+  return 183;
+#else
+  return 0;
+#endif
+}
+
+uint8_t rt_dev_tsan(void) {
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+  return 1;
+#endif
+#endif
+  return 0;
+}
+#endif
+
+#if defined(WEIR_DEV_REACTOR)
+/* The words of an epoll_event, which is packed on x86-64 alone. */
+size_t rt_epoll_event_words(void) { return sizeof(struct epoll_event) / 4; }
+#endif
+
+#if !defined(WEIR_DEV_REACTOR)
 static struct timespec ns_to_ts(int64_t ns) {
   struct timespec ts = {.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
   return ts;
@@ -377,7 +425,9 @@ static uint32_t *fd_cell(uint32_t **table, int fd) {
 
 static uint32_t *fdgen_at(int fd) { return fd_cell(g_fdgen, fd); }
 
-static int dev_close(int fd) {
+uint32_t weir_dev_closes(int fd) { return __atomic_load_n(fdgen_at(fd), __ATOMIC_ACQUIRE); }
+
+int weir_dev_close(int fd) {
   __atomic_add_fetch(fdgen_at(fd), 1, __ATOMIC_ACQ_REL);
   return close(fd);
 }
@@ -675,8 +725,6 @@ static int listen_on(int64_t addr, int backlog) {
   return s;
 }
 
-static int fs_close(int fd, int sync);
-
 /* SOCKNAME: the address of `fd`'s own end (`peer` 0) or its peer's (1) as the address record
  * (systems.md §27.2, `WEIR_DEV_ADDR_FIELDS`) in `b`; ERANGE when its `cap` bytes are short, once
  * the call succeeded (the interpreter's order). */
@@ -703,7 +751,7 @@ static int sync_step(Entry *e, int64_t *val) {
   int r;
   switch (op->op) {
   case WEIR_DEV_CLOSE: {
-    int err = fs_close((int)op->fd, op->y != 0);
+    int err = weir_dev_fs_close((int)op->fd, op->y != 0);
     *val = err;
     return err ? -1 : 1;
   }
@@ -733,6 +781,9 @@ static int sync_step(Entry *e, int64_t *val) {
   return 1;
 }
 
+#endif
+
+#if !defined(WEIR_DEV_FILES)
 /* ---- the file system's ops (R-Path, systems.md §11.13) ----
  *
  * Each runs as its blocking call, on the file pool (below) or on a thread with no worker
@@ -1559,7 +1610,7 @@ static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
   if (flags & WEIR_DEV_O_MAP) {
     err = fs_map(fd);
     if (err) {
-      dev_close(fd);
+      weir_dev_close(fd);
       return err;
     }
   }
@@ -1852,7 +1903,7 @@ static int fs_snapshot(int fd, FsSnapshot *s) {
 static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val) {
   unsigned slot = (unsigned)fd % LIST_LOCKS;
   FsKept *kept = &g_list_kept[slot];
-  uint32_t gen = __atomic_load_n(fdgen_at(fd), __ATOMIC_ACQUIRE);
+  uint32_t gen = weir_dev_closes(fd);
   uint64_t changes = __atomic_load_n(&g_list_changes, __ATOMIC_ACQUIRE);
   pthread_mutex_lock(&g_list_locks[slot]);
   FsSnapshot s;
@@ -1905,10 +1956,10 @@ static int fs_datasync(int fd) {
  * sync covers, rt.c's `fd_sync_take`) its data is brought to the device first (`fs_datasync`),
  * then it is closed; the first error of the two. A close interrupted by a signal has still closed
  * on Linux and Darwin, so EINTR is no error. */
-static int fs_close(int fd, int sync) {
+int weir_dev_fs_close(int fd, int sync) {
   int err = map_close(fd);
   if (sync && fs_datasync(fd) < 0 && !err) err = errno;
-  if (dev_close(fd) < 0 && errno != EINTR && !err) err = errno;
+  if (weir_dev_close(fd) < 0 && errno != EINTR && !err) err = errno;
   return err;
 }
 
@@ -2244,10 +2295,13 @@ static ssize_t fs_at(const WeirDevOp *op) {
   return n;
 }
 
-/* A file op as its blocking call, its path operands copied NUL-terminated (at `buf[len]`,
- * `buf2[len2]`); also READ_AT and WRITE_AT, which the epoll and kqueue backends run on the pool.
- * 1 done (*val the result), -1 failed (*val the errno). */
-static int fs_run(const WeirDevOp *op, int64_t *val) {
+int64_t weir_dev_fs_at(const WeirDevOp *op) {
+  ssize_t n = fs_at(op);
+  return n < 0 ? -errno : n;
+}
+
+/* The epoll and kqueue backends run READ_AT and WRITE_AT on the pool too. */
+int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
   int fd = (int)op->fd;
   int err = 0;
   *val = 0;
@@ -2295,7 +2349,7 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
     err = fs_symlink(fd, (char *)op->buf, (size_t)op->len, (char *)op->buf2, (size_t)op->len2);
     break;
   case WEIR_DEV_CLOSE:
-    err = fs_close(fd, op->y != 0);
+    err = weir_dev_fs_close(fd, op->y != 0);
     break;
   case WEIR_DEV_READ_AT:
   case WEIR_DEV_WRITE_AT:
@@ -2325,6 +2379,9 @@ static int fs_run(const WeirDevOp *op, int64_t *val) {
   return 1;
 }
 
+#endif
+
+#if !defined(WEIR_DEV_REACTOR)
 /* Whether `op` runs on the file pool: every file op, a CLOSE that brings a file's data to the
  * device first, and on the readiness backends, whose wait on a regular file never blocks, READ_AT
  * and WRITE_AT (decision 4134). Called once the worker is ready, so the backend is chosen. */
@@ -2370,7 +2427,7 @@ static void *pool_main(void *arg) {
     if (!g_jobs) g_jobs_tail = NULL;
     pthread_mutex_unlock(&g_pool_lock);
     int64_t val = 0;
-    j->ok = fs_run(&j->op, &val) == 1;
+    j->ok = weir_dev_fs_run(&j->op, &val) == 1;
     j->val = val;
     j->next = NULL;
     Worker *w = &g_workers[j->worker];
@@ -2479,7 +2536,7 @@ static int fs_run_here(const WeirDevOp *op, int64_t *val) {
   int paths = weir_dev_paths(op->op);
   if (paths & 1) c.buf = tl_copy(0, op->buf, (size_t)op->len);
   if (paths & 2) c.buf2 = tl_copy(1, op->buf2, (size_t)op->len2);
-  return fs_run(&c, val);
+  return weir_dev_fs_run(&c, val);
 }
 
 /* CONNECT: a non-blocking connect, then (after RD_OUT) SO_ERROR and getpeername. */
@@ -2500,7 +2557,7 @@ static int connect_step(Entry *e, int64_t *val) {
       return 0;
     }
     *val = errno;
-    dev_close(e->fd);
+    weir_dev_close(e->fd);
     return -1;
   }
   int err = 0;
@@ -2508,7 +2565,7 @@ static int connect_step(Entry *e, int64_t *val) {
   if (getsockopt(e->fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
   if (err) {
     *val = err;
-    dev_close(e->fd);
+    weir_dev_close(e->fd);
     return -1;
   }
   struct sockaddr_in peer;
@@ -2519,7 +2576,7 @@ static int connect_step(Entry *e, int64_t *val) {
       return 0;
     }
     *val = errno;
-    dev_close(e->fd);
+    weir_dev_close(e->fd);
     return -1;
   }
   *val = e->fd;
@@ -2545,7 +2602,11 @@ static int step(Entry *e, int64_t *val) {
       break;
     case WEIR_DEV_READ_AT:
     case WEIR_DEV_WRITE_AT:
-      n = fs_at(op);
+      n = weir_dev_fs_at(op);
+      if (n < 0) {
+        errno = (int)-n;
+        n = -1;
+      }
       need = op->op == WEIR_DEV_READ_AT ? RD_IN : RD_OUT;
       break;
     case WEIR_DEV_ACCEPT:
@@ -2809,7 +2870,7 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
     int fd = e->fd;
     int owned = owns_fd(e);
     retire(w, e);
-    if (owned) dev_close(fd);
+    if (owned) weir_dev_close(fd);
     cq_push(w, key, 0, err);
   }
 }
@@ -2820,7 +2881,7 @@ static void ep_cancel(Worker *w, Entry *e) {
   int owned = owns_fd(e);
   uint64_t key = e->key;
   retire(w, e);
-  if (owned) dev_close(fd);
+  if (owned) weir_dev_close(fd);
   cq_push(w, key, 0, ECANCELED);
 }
 
@@ -2832,7 +2893,7 @@ static void fail_watch(Worker *w, int fd, int err) {
     uint64_t key = e->key;
     int owned = owns_fd(e);
     retire(w, e);
-    if (owned) dev_close(fd);
+    if (owned) weir_dev_close(fd);
     cq_push(w, key, 0, err);
   }
   wt->reg = 0;
@@ -2857,7 +2918,7 @@ static void ep_fd_event(Worker *w, ReadyEvent event) {
       if (event.error && owns_fd(e)) {
         /* CONNECT may never get another edge if the event consumed SO_ERROR. */
         val = event.error;
-        dev_close(e->fd);
+        weir_dev_close(e->fd);
         r = -1;
       } else {
         r = step(e, &val);
@@ -3027,7 +3088,7 @@ static void uring_complete(Worker *w, uint64_t key, int32_t res) {
   int64_t val;
   if (e->kind == K_UCONNECT) {
     if (res < 0) {
-      dev_close(e->fd);
+      weir_dev_close(e->fd);
       ok = 0;
       val = -res;
     } else {
@@ -3449,7 +3510,7 @@ void weir_dev_detach(int worker) {
 
 /* A CONNECT abandoned before it completes closes the socket it made, as `ep_cancel` does. */
 static void run_abandon(Entry *e) {
-  if (e->op.op == WEIR_DEV_CONNECT && e->started) dev_close(e->fd);
+  if (e->op.op == WEIR_DEV_CONNECT && e->started) weir_dev_close(e->fd);
 }
 
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
@@ -3603,6 +3664,17 @@ const char *weir_dev_backend(void) {
   }
 }
 
+/* A ring's ops bypass seccomp (research/confine.md §5): the filter denies io_uring, and the
+ * backend is pinned to epoll before any worker starts. */
+int weir_dev_pin_epoll(void) {
+  if (!g_workers) return 1;
+  if (g_backend == BACKEND_URING) return 0;
+  g_backend = BACKEND_EPOLL;
+  return 1;
+}
+#endif
+
+#if !defined(WEIR_DEV_FILES)
 /* ---- confinement: `weir build --confine` (docs/systems.md §26, docs/research/confine.md) ----
  * Reached only from `weir_rt_confine`, which C `main` calls only in a confined build, so an
  * unconfined binary's link drops all of it (decision 4900's section collection). */
@@ -3808,14 +3880,9 @@ const char *weir_dev_confine(int64_t held) {
   (void)held;
   return "--confine: the runtime's seccomp filter is built for x86_64 and aarch64 only";
 #else
-  if (g_workers) {
-    /* A ring's ops bypass seccomp (research/confine.md §5): the filter denies io_uring, and the
-     * backend is pinned to epoll before any worker starts. */
-    if (g_backend == BACKEND_URING) {
-      return "--confine: io_uring's operations bypass seccomp, so a confined binary runs on "
-             "epoll; unset WEIR_DEVICE=uring";
-    }
-    g_backend = BACKEND_EPOLL;
+  if (!weir_dev_pin_epoll()) {
+    return "--confine: io_uring's operations bypass seccomp, so a confined binary runs on "
+           "epoll; unset WEIR_DEVICE=uring";
   }
   int files = (held & CONFINE_FILES) != 0;
   long abi = syscall(LL_CREATE, NULL, 0, LL_VERSION);
@@ -3877,3 +3944,4 @@ const char *weir_dev_confine(int64_t held) {
   return NULL;
 #endif
 }
+#endif
