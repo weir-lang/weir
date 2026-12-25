@@ -3001,7 +3001,9 @@ loan, the storage it points to directly by the pointee's type (`frontierBy`). `t
 its loans and the exclusive ones those were taken through (`gonePast`). Of an `&mut` only the
 exclusive loans lend where it points (decision 7205): a holder `S { m: &mut p.x, a: &p.y }`'s `m`
 points at `p.x` alone; and one none of whose places its type admits is a sibling's, or one the
-borrow was read from, which names no place (decision 15303). A loan held below is its own as well
+borrow was read from, which names no place (decision 15303). Nor is a parameter's referent the loan
+was taken past, all it lends lying behind it, a place an `&mut` of a part's type points to beside
+it (`passed`, decision 16246). A loan held below is its own as well
 where its type may point there: a callee may have stored either in either. -/
 def targetOf (p : Program) (c : Ctx) (f : Flow) (os : List Nat) (ty : Option CTy)
     (src through : List Nat) : LoanPlace :=
@@ -3038,7 +3040,13 @@ def targetOf (p : Program) (c : Ctx) (f : Flow) (os : List Nat) (ty : Option CTy
   match directLoan c own with
   | some l =>
     let loan := (c.loans.lookup l).getD default
-    if storage.all loan.base.contains then
+    let passed (x : Nat) : Bool :=
+      (match ty, c.stoodTy x with
+        | some (.refMut u), some s => !u.maySame s
+        | _, _ => false) &&
+      (c.locals.getD x default).kind == .referent &&
+      (let behind := f.reach (f.orig x); loan.base.all behind.contains)
+    if storage.all (fun x => loan.base.contains x || passed x) then
       { base := loan.base, path := loan.path, through, behind := loan.behind }
     else
       { base := storage, path := [ANY_STEP], through }
@@ -9757,12 +9765,13 @@ def chkKind : Nat → Expr → M Info
         -- A store through `w` lands inside `*w` (R-ShapeStable clause 9).
         if holdsVariant p pt then retireVariantsBy (← placeStorage q) (← placeWriter r) pt q
         let (bt, _) ← placeTy r l
-        -- `*r = v` writes through `&mut` only, and not through an `&T` before it nor past a
-        -- crossing (`shared_write`, `check_assign`, W-Type clause 15, K1). The check writes a
-        -- box's or a `Ref`'s payload whole too (W-Type clause 18); this does not yet.
+        -- `*r = v` writes through an `&mut`, or a box's or a `Ref`'s payload whole (W-Type clause
+        -- 18), and not through an `&T` before it nor past a crossing (`shared_write`,
+        -- `check_assign`, W-Type clause 15, K1).
         match bt with
         | .err => pure ()
         | .refMut _ => if ← derefFrozen r then err "W-Type" l
+        | .box _ | .rbox .. | .rref .. => sharedWrite q l
         -- `*g = v` through a `Gen` handle is R-GenCheck's (`placeTy`), a node write.
         | .gen .. => pure ()
         | _ => err "W-Type" l

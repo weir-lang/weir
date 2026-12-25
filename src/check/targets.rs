@@ -296,8 +296,21 @@ impl<'p> Checker<'p> {
             storage.retain(loanless);
             storage.extend(own.iter().flat_map(|l| &ctx.nodes.loans[l].base));
         }
+        // A parameter's referent the loan was taken past, all it lends lying behind it, is no
+        // place an `&mut` of a part's type points to beside it (`&mut *it.s`, whose value holds
+        // `*it` too): what points into it without a loan was moved out of the parameter, which
+        // ends every other borrow of it. A cursor that may still be the parameter itself has its
+        // whole type (`cur = &mut *cur.next`).
+        let passed = |x: &usize, l: usize| {
+            let part = match (point, ctx.stood_ty(*x)) {
+                (Some(Ty::Borrow(_, to, _)), Some(s)) => !self.idx.may_be_whole(to, s),
+                _ => false,
+            };
+            part && ctx.locals[*x].kind == LocalKind::Referent
+                && (ctx.nodes.loans[&l].base).is_subset(&flow.reach(flow.origins(*x)))
+        };
         if let Some(l) = ctx.direct_loan(&own)
-            && storage.is_subset(&ctx.nodes.loans[&l].base)
+            && (storage.iter()).all(|x| ctx.nodes.loans[&l].base.contains(x) || passed(x, l))
         {
             let loan = &ctx.nodes.loans[&l];
             return LoanPlace {
@@ -672,11 +685,10 @@ impl<'p> Checker<'p> {
         // A write through a value lands on its frontier, judged by the value's type (but for an
         // instance given an `&mut`, which no type describes); past it, `mut_reach`.
         let instance = Ty::Borrow(Mutability::Mut, Box::new(Ty::Unit), None);
-        let reach = match grain {
+        let reach = |origins: &BTreeSet<usize>| match grain {
             Grain::Atoms => ctx.reach_atoms(flow, origins),
             Grain::Nodes => flow.reach(origins),
         };
-        let reach = reach.into_iter();
         let seen: BTreeSet<usize> = match c {
             Some(c) => {
                 let own = (c.writes.contains(&CapWrite::SelfState))
@@ -687,7 +699,13 @@ impl<'p> Checker<'p> {
                     c.writes.contains(&CapWrite::Local(x))
                         || (which == Writes::All && c.writes.contains(&CapWrite::Allocator(x)))
                 };
-                (reach.filter(|&x| written(x) || mutable(&x)))
+                // Through an `&mut` it only reads through, it writes nothing.
+                let through: BTreeSet<usize> = match c.read_only.is_disjoint(origins) {
+                    true => reach(origins),
+                    false => reach(&(origins - &c.read_only)),
+                };
+                (reach(origins).into_iter())
+                    .filter(|&x| written(x) || through.contains(&x) && mutable(&x))
                     .chain(own)
                     .collect()
             }
@@ -722,7 +740,7 @@ impl<'p> Checker<'p> {
             // `copy` bound): a `T: copy` item reaching its iterator's `&mut`-holding storage
             // writes none of it.
             None if matches!(ty, Ty::Param(_)) && self.is_copy(ty) => BTreeSet::new(),
-            None => reach.filter(mutable).collect(),
+            None => reach(origins).into_iter().filter(mutable).collect(),
         };
         self.mut_reach(ctx, flow, seen, grain)
     }
@@ -764,6 +782,14 @@ impl<'p> Checker<'p> {
             None if matches!(l.ty(), Ty::Fn(..)) => BTreeSet::new(),
             c => {
                 let (o, ws) = (flow.origins(id), (Grain::Atoms, Writes::All));
+                // It holds the `&mut`s it took, those it only reads through too (clause 19).
+                let took = c.as_ref().filter(|c| !c.read_only.is_empty()).map(|c| {
+                    Rc::new(ClosureSig {
+                        read_only: BTreeSet::new(),
+                        ..(**c).clone()
+                    })
+                });
+                let c = if took.is_some() { &took } else { c };
                 self.value_writes(ctx, flow, (c, l.ty(), o), ws)
             }
         }

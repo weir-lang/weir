@@ -601,10 +601,10 @@ impl BodyLowerer<'_> {
     }
 }
 
-/// The `&p` patterns of `p` around the binder at `at`, outermost first, and how many of the
-/// innermost stand at the binder's own position (`&x`, `&&x`) rather than around a pattern
-/// that takes it apart above it (`&Some(x)`) (surface.md §5); none for a binder under none.
-fn ref_spans(p: &ast::Pattern, at: Span) -> (Vec<Span>, usize) {
+/// The `&p` patterns of `p` around the binder, literal or range at `at`, outermost first, and
+/// how many of the innermost stand at its own position (`&x`, `&&x`) rather than around a
+/// pattern that takes it apart above it (`&Some(x)`) (surface.md §5); none for one under none.
+pub(super) fn ref_spans(p: &ast::Pattern, at: Span) -> (Vec<Span>, usize) {
     // Below a part's pattern, the `&`s above stand at another position.
     fn part<'a>(
         mut qs: impl Iterator<Item = &'a ast::Pattern>,
@@ -634,6 +634,10 @@ fn ref_spans(p: &ast::Pattern, at: Span) -> (Vec<Span>, usize) {
                 }
                 found
             }
+            // A constant's name is written as a variant of no arguments is.
+            ast::Pattern::Variant {
+                args: None, span, ..
+            } => *span == at,
             ast::Pattern::Variant { args, .. } => part(args.iter().flatten(), at, refs, own),
             ast::Pattern::Struct { fields, .. } => {
                 part(fields.iter().map(|(_, q)| q), at, refs, own)
@@ -642,7 +646,7 @@ fn ref_spans(p: &ast::Pattern, at: Span) -> (Vec<Span>, usize) {
                 part(qs.iter(), at, refs, own)
             }
             ast::Pattern::Or(qs, _) => qs.iter().any(|q| walk(q, at, refs, own)),
-            _ => false,
+            q => q.span() == at,
         }
     }
     let (mut refs, mut own) = (Vec::new(), 0);

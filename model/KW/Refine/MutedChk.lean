@@ -61,6 +61,7 @@ mut_register mut_derefFrozen
 
 theorem mut_sharedWrite {p : Program} {md : Md} (q l) : PS p md (sharedWrite q l) fun _ => True := by
   unfold sharedWrite; mut_tac
+mut_register mut_sharedWrite
 
 theorem mut_soleSlotHolder {p : Program} {md : Md} (p' q) :
     PS p md (soleSlotHolder p' q) fun _ => True := by

@@ -179,6 +179,9 @@ pub(super) struct LocalInfo {
     /// Where its value was last moved out, for the note of a later use (W-Move); cleared by
     /// any other consumption. A diagnostic site: no judgment reads it.
     pub(super) moved_at: std::cell::Cell<Option<Span>>,
+    /// In a closure's body, whether a write on some path changed the shape this captured local
+    /// borrows into, by another way than through it (`Flow::rename_but`).
+    pub(super) shape_lost: std::cell::Cell<bool>,
     /// The state of a capability this code was handed (a capability parameter's, in handler
     /// code a Δ_inst instance's): its ops' declared result types that may reach an owner that
     /// state holds and lend it to this code, out of its view (`Checker::op_results`); `None`:
@@ -291,6 +294,7 @@ impl LocalInfo {
             lent: None,
             whole: false,
             moved_at: std::cell::Cell::new(None),
+            shape_lost: std::cell::Cell::new(false),
             answers: std::cell::Cell::default(),
         }
     }
@@ -1150,6 +1154,13 @@ impl Flow {
         to: usize,
         keep: &[usize],
     ) {
+        if locals[from].kind == LocalKind::Variant {
+            for (h, l) in locals.iter().enumerate() {
+                if l.captured && !keep.contains(&h) && self.origins(h).contains(&from) {
+                    l.shape_lost.set(true);
+                }
+            }
+        }
         self.origins.rename(locals, from, &[to], keep);
     }
     /// Every holder of node `from` but those in `keep` holds the nodes `to` instead, and each
@@ -3471,6 +3482,9 @@ pub(super) struct ClosureSig {
     /// Storage of the enclosing code the body writes, transitively through captured closures
     /// (R-Spawn).
     pub(super) writes: BTreeSet<CapWrite>,
+    /// Captured `&mut` locals the body only reads through, whose referents hold no `&mut`: it
+    /// writes nothing by them (R-Loan clause 13).
+    pub(super) read_only: BTreeSet<usize>,
     /// Regions whose storage the body writes, transitively through captured closures, and
     /// through its parameters, in what a call hands it (R-Spawn).
     pub(super) puts: BTreeSet<Storage>,
@@ -3486,6 +3500,10 @@ pub(super) struct ClosureSig {
     /// or its result borrows the code it is written in. A call by name runs the body there;
     /// handed on, it would leave unseen (W-ClosureBorrow clause 6).
     pub(super) borrows_out: bool,
+    /// Whether its body writes each shape a capture borrows into through that borrow alone, on
+    /// every path (`LocalInfo::shape_lost`): run where it is handed on, it changes none of them
+    /// (R-ShapeStable clause 13).
+    pub(super) keeps_shapes: bool,
     /// A loan its own write ended, left in what it received (`leave_unit`): reported where it is
     /// handed on, where the code it is handed to cannot see it (R-Loan clause 11).
     pub(super) ended: Option<Rc<EndedAtExit>>,
@@ -3600,11 +3618,13 @@ impl ClosureSig {
             callbacks,
             pins,
             writes,
+            read_only,
             puts,
             captured_puts,
             holds_params,
             cap_param_uids,
             borrows_out,
+            keeps_shapes,
             ended,
             captures_ended,
             moved,
@@ -3626,11 +3646,13 @@ impl ClosureSig {
                 })
                 .collect(),
             writes: writes.iter().filter_map(|w| w.renamed(g)).collect(),
+            read_only: read_only.iter().filter_map(|&x| g(x)).collect(),
             puts: puts.clone(),
             captured_puts: captured_puts.clone(),
             holds_params: holds_params.clone(),
             cap_param_uids: cap_param_uids.clone(),
             borrows_out: *borrows_out,
+            keeps_shapes: *keeps_shapes,
             ended: ended.clone(),
             captures_ended: captures_ended.clone(),
             moved: (moved.iter())

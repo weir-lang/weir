@@ -158,6 +158,8 @@ impl<'p> Checker<'p> {
             // The enclosing capabilities it uses: `outer`, below, from `at_call`'s instances.
             cap_sigs: _,
             cap_tokens: _,
+            // A box's captures are its own copies.
+            read_only: _,
             writes,
             // A call writes what its parameter types name, and with `mut` the box; captures
             // hold no handle (clause 3), so what else the body writes it allocated itself.
@@ -166,6 +168,8 @@ impl<'p> Checker<'p> {
             holds_params,
             cap_param_uids,
             borrows_out,
+            // A box's captures are its own copies (clause 3), so it writes no shape outside it.
+            keeps_shapes: _,
             // Clause 4: called later, anywhere, by code that cannot see what its exit left in
             // what it received (`leave_unit`): reported here.
             ended,

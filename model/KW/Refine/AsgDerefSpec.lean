@@ -39,6 +39,7 @@ def asgDTail (p : Program) (l : Nat) (b : String) (rhs : Expr) (i : Check.Info) 
   match bt with
   | .err => pure ()
   | .refMut _ => if ← Check.derefFrozen (.var b) then Check.err "W-Type" l
+  | .box _ | .rbox .. | .rref .. => Check.sharedWrite (.deref (.var b)) l
   | .gen .. => pure ()
   | _ => Check.err "W-Type" l
   if Check.ownsCont p i.ty then
@@ -282,19 +283,20 @@ theorem RenewSt.staleK {p : Program} {s s' : St} (hw : WInv p s) (h : RenewSt s 
 /-! ## The whole write -/
 
 /-- What a quiet write through `b` (from `s`, value `i`) tells of `b`: it is bound to a local
-`id`, of type `&mut u` (or the error type, or a `Gen` handle, whose write is R-GenCheck's), `u` the
-type `expectTy` compared the value's with, and no dead node is among what its origins reach at a
+`id`, whose pointee, where its type is `&mut u`, is the type `expectTy` compared the value's with,
+and no dead node is among what its origins reach at a
 renewal of `s` (`placeTy`'s `checkDeps`). -/
 def AsgDFacts (s : St) (b : String) (i : Check.Info) : Prop :=
   b ≠ "self" → (∃ id, ((binds s.ctx).find? (·.1 == b)).map (·.2) = some (.loc id)) ∧
     ∀ id, ((binds s.ctx).find? (·.1 == b)).map (·.2) = some (.loc id) →
     (∀ u, (s.ctx.locals.getD id default).ty = .refMut u →
       i.ty = .never ∨ i.ty = .fresh ∨ u.hasErr = true ∨ i.ty.hasErr = true ∨ u.same i.ty = true) ∧
-    ((∃ u, (s.ctx.locals.getD id default).ty = .refMut u) ∨
-      (s.ctx.locals.getD id default).ty = .err ∨
-      ∃ r u, (s.ctx.locals.getD id default).ty = .gen r u) ∧
     ∃ s4, RenewSt s s4 ∧
       ∀ o ∈ s4.flow.reach (s4.flow.orig id), o ≠ id → DeadF s4.prog s4 s4.flow o = false
+
+/-- `sharedWrite` changes nothing when quiet (W-Type is its only effect). -/
+theorem noop_sharedWrite (q l) : NoOp (Check.sharedWrite q l) := by
+  unfold Check.sharedWrite; no_tac
 
 /-- The binding of a name is unique. -/
 theorem asgD_lookup_eq {bs : List (String × Binding)} {b : String} {id id' : Nat}
@@ -387,25 +389,11 @@ theorem qs_asgDTail_facts {p : Program} {s : St} {l : Nat} {b : String} {rhs : E
     have hm4 := (hr4.winv hw).mute
     have ho4 := asgD_noop_ownCheck i.owner rhs.line
     dsimp only at hbt
-    have hfacts : (b ≠ "self" → ∀ id, ((binds s.ctx).find? (·.1 == b)).map (·.2) = some (.loc id) →
-        (∃ u, (s.ctx.locals.getD id default).ty = .refMut u) ∨
-          (s.ctx.locals.getD id default).ty = .err ∨
-          ∃ r u, (s.ctx.locals.getD id default).ty = .gen r u) → AsgDFacts s b i :=
-      fun h2 hx => ⟨(hbt hx).1, fun id hb => ⟨fun u hu => by rw [← hpt hx id hb u hu]; exact hex,
-        h2 hx id hb, _, hr4, ((hbt hx).2 id hb).2⟩⟩
-    have hcase : bt = .err ∨ (∃ t, bt = .refMut t) ∨ (∃ r t, bt = .gen r t) → b ≠ "self" → ∀ id,
-        ((binds s.ctx).find? (·.1 == b)).map (·.2) = some (.loc id) →
-        (∃ u, (s.ctx.locals.getD id default).ty = .refMut u) ∨
-          (s.ctx.locals.getD id default).ty = .err ∨
-          ∃ r u, (s.ctx.locals.getD id default).ty = .gen r u := fun h hx id hb => by
-      rw [← ((hbt hx).2 id hb).1]
-      rcases h with h | ⟨t, h⟩ | ⟨r, t, h⟩
-      · exact .inr (.inl h)
-      · exact .inl ⟨t, h⟩
-      · exact .inr (.inr ⟨r, t, h⟩)
+    have hF : AsgDFacts s b i := fun hx =>
+      ⟨(hbt hx).1, fun id hb => ⟨fun u hu => by rw [← hpt hx id hb u hu]; exact hex,
+        _, hr4, ((hbt hx).2 id hb).2⟩⟩
     cases bt
     case err =>
-      have hF := hfacts (hcase (.inl rfl))
       refine qs_ite (fun _ => ?_) (fun _ => qs_pure ⟨rfl, hr4, hF⟩)
       refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_noopA noop_getCtx fun _ _ _ => ?_)
       refine qs_ite (fun _ => qs_bind' (by fr_tac) (fun _ => by fr_tac)
@@ -419,7 +407,6 @@ theorem qs_asgDTail_facts {p : Program} {s : St} {l : Nat} {b : String} {rhs : E
             (qs_modifyFlow fun _ _ => qs_pure ⟨rfl, hr4.setOwner _ _, hF⟩)
       · exact qs_pure ⟨rfl, hr4, hF⟩
     case refMut =>
-      have hF := hfacts (hcase (.inr (.inl ⟨_, rfl⟩)))
       refine qs_bind' (by fr_tac) (fun _ => by fr_tac)
         (qs_noopA (noop_derefFrozen _) fun _ _ _ => ?_)
       refine qs_ite (fun _ => qs_err_bind hm4 fun _ => by fr_tac) (fun _ => ?_)
@@ -436,7 +423,21 @@ theorem qs_asgDTail_facts {p : Program} {s : St} {l : Nat} {b : String} {rhs : E
             (qs_modifyFlow fun _ _ => qs_pure ⟨rfl, hr4.setOwner _ _, hF⟩)
       · exact qs_pure ⟨rfl, hr4, hF⟩
     case gen =>
-      have hF := hfacts (hcase (.inr (.inr ⟨_, _, rfl⟩)))
+      refine qs_ite (fun _ => ?_) (fun _ => qs_pure ⟨rfl, hr4, hF⟩)
+      refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_noopA noop_getCtx fun _ _ _ => ?_)
+      refine qs_ite (fun _ => qs_bind' (by fr_tac) (fun _ => by fr_tac)
+        (qs_noopA ho4 fun _ _ _ => qs_pure ⟨rfl, hr4, hF⟩)) (fun _ => ?_)
+      split
+      · refine qs_bind' (by fr_tac) (fun _ => by fr_tac)
+          (qs_noopA (noop_lookupLocal _) fun r _ _ => ?_)
+        cases r
+        · exact qs_pure ⟨rfl, hr4, hF⟩
+        · exact qs_bind' (by fr_tac) (fun _ => by fr_tac)
+            (qs_modifyFlow fun _ _ => qs_pure ⟨rfl, hr4.setOwner _ _, hF⟩)
+      · exact qs_pure ⟨rfl, hr4, hF⟩
+    case box | rbox | rref =>
+      refine qs_bind' (by fr_tac) (fun _ => by fr_tac)
+        (qs_noopA (noop_sharedWrite _ _) fun _ _ _ => ?_)
       refine qs_ite (fun _ => ?_) (fun _ => qs_pure ⟨rfl, hr4, hF⟩)
       refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_noopA noop_getCtx fun _ _ _ => ?_)
       refine qs_ite (fun _ => qs_bind' (by fr_tac) (fun _ => by fr_tac)

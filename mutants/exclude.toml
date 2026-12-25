@@ -602,11 +602,6 @@ what = "replace match guard !self.objs\\[o\\].boxed with false in M<'a, 'p, 't>:
 [[exclude]]
 what = "delete match arm ExprKind::Var\\(x\\) in M<'a, 'p, 't>::ref_placed\\b"
 
-# Advrev2 redesign (corpus.md §5.K.54), loans (decision 644). `loan_place` gives `None` for
-# every expression that is no place, so the `_ => None` arms after these guards answer the same.
-[[exclude]]
-what = "replace match guard a.is_place\\(\\) with true in Checker<'_>::(operand_target|lent_storage)\\b"
-
 # `place_storage` of a variable other than `self` is its local, or nothing where it names
 # none (a capability, a function): a loan with no storage meets no place and ends nothing.
 [[exclude]]
@@ -635,11 +630,6 @@ what = "replace == with != in Checker<'_>::run_ends_loans\\b"
 what = "^delete ! in Checker<'_>::run_ends_loans$"
 at = "|| (!loan.excl && !ctx.contents(flow, &loan.base).is_disjoint(direct))"
 nth = 1
-
-# An element range whose storage holds no borrow holds none to dereference: the borrow
-# read out of it was never stored, and the run fails its bounds check first.
-[[exclude]]
-what = "replace match guard !c.is_empty\\(\\) with true in Checker<'p>::borrow_target\\b"
 
 # A borrow with no direct storage (every origin behind another, a write-back cycle) has
 # the same origins at each borrow and write through it, so loans of its place meet on its
@@ -794,13 +784,6 @@ what = "replace \\+ with \\* in Checker<'p>::check_match\\b"
 # to a body local (also through a call's result): the same R-Escape.
 [[exclude]]
 what = "replace match guard !self\\.nodes\\.loans\\[&l\\]\\.base\\.is_empty\\(\\) with true in Ctx::direct_loan\\b"
-
-# Decision 1550. Two places' shared storage that is also behind one of them, or a clause's
-# frame node, never meets apart paths: instrumented over the 25,027 programs above, the
-# storage `places_apart` keeps never differs; tried two borrow parameters of a clause handed
-# by fields of `*p` and `*q`, accepted either way.
-[[exclude]]
-what = "replace && with \\|\\| in Ctx::places_apart\\b"
 
 # Decision 1660. No `with` or `retire` scope is at an exit target's depth: a target's scope
 # (a body's, or the one a loop is in) encloses a block the `with` or `retire` is in, so
@@ -2322,22 +2305,6 @@ what = "replace && with \\|\\| in Checker<'_>::behind_mut\\b"
 [[exclude]]
 what = "delete field path from struct LoanPlace expression in Checker<'_>::held_mut_target\\b"
 
-# Decision 7352, equivalent. `operand_target` answers `Written::Region` (no loan ends) for a
-# place with an empty base; `→ true` answers `Written::Place` of it. With an empty base no
-# loan's place meets it (`places_meet`), `freezes` needs an exclusive loan it goes through,
-# `write_behind` finds nothing behind it, and only the slot arm of `activate_operands` could
-# end a loan. The producers (owed/results.txt, 836 sites over the 72,501 programs): drop
-# glue's muted ghost check (`drop_body_regions`, no storage node for `self`), whose
-# diagnostics nothing reads and whose output (ghost atoms, region writes) no loan end
-# changes; and in checked code, never through an exclusive loan, an op result borrowing
-# handler state, an `&mut` whose loan already ended, `ptr_mut`. Probe: as above, schema
-# mutant 28: byte-identical on the 36,996 programs reaching it and on owed/operand-target/
-# (a glue `&mut *self.r` and `&mut *self.v` to a call and to `store_le`; op results of
-# handler state as a call's receiver with a slot footprint, `replace_at`, and as `store_le`'s
-# operand).
-[[exclude]]
-what = "replace match guard !lp\\.base\\.is_empty\\(\\) with true in Checker<'_>::operand_target\\b"
-
 # Decision 7348, infinite loop (the landing pass's timeout: `TIMEOUT (63 s, 11 tests)`).
 # `lost_dep` walks the dependency graph from a value's origins once per node: `!seen.insert(o)
 # || …` skips a node already walked. With `&&` it skips only a walked node that is an ended
@@ -2475,13 +2442,13 @@ what = "replace Ctx::holder -> bool with false\\b"
 # the loan nodes of the reads its outer types say copy an `&mut` (`copy_sites`, the
 # `loan_nodes` guard taking them, the counted loop's binder handed to it), a speed-up only:
 # a read it misses makes its node in the pass, and the loop makes it and runs again
-# (`copy_sites_made`, whose own survivors A-mut-copy-loop-body-copy-carried kills). Probe:
+# (`loan_sites_made`, once `copy_sites_made`, whose own survivors A-mut-copy-loop-body-copy-carried kills). Probe:
 # `WEIR_SCHEMA_MUTANT=<n>` on the pass's gate build at `b0ef428bb` against mutant 0, `weir
 # check` exit and output over 46,487 programs (tests, examples, bench, std, spikes/r7820-
 # mut-copy, /var/tmp/r7820/K6Hunt's gall and prec sets); numbering checked on caught mutant
 # 96 (`operand_target`'s `a.is_place()` guard, 3 programs differ). Every mutant of
 # `copy_sites`, the guard `copies.contains(&e.id)` `-> true` and `-> false`, the
-# `LoopShape::Counted` arm, and `copy_sites_made`'s `== -> !=` change no exit and no
+# `LoopShape::Counted` arm change no exit and no
 # (rule, line) set: 15 change nothing, 9 (`copy_sites -> HashSet::new()`/`from_iter`, the
 # guard `-> false`, the `Var` arm deleted, `!= "self"` `-> ==`, the place-or-closure
 # filter's `delete !` and `||` at 359:39, `!= -> ==` at 359:86, `outer(x)` `-> false`)
@@ -2493,9 +2460,6 @@ what = ".*Checker<'_>::copy_sites\\b"
 
 [[exclude]]
 what = "replace match guard copies\\.contains\\(&e\\.id\\) with (true|false) in Checker<'_>::loan_nodes\\b"
-
-[[exclude]]
-what = "replace == with != in Ctx::copy_sites_made\\b"
 
 [[exclude]]
 what = "delete match arm LoopShape::Counted\\(c\\) in Checker<'p>::check_loop\\b"
@@ -3397,15 +3361,6 @@ at = ".any(|t| caps().any(|c| c.node == Some(from) && c.reach.contains_key(&t.ui
 [[exclude]]
 what = "^replace Ctx::received_mut -> bool with false$"
 
-# Decision 10866, equivalent. Since decision 7943 a copied binder `&mut` is a reborrow with its own
-# loan, so no binder loan of an earlier iteration is live where the next iteration's scrutinee
-# takes its loan; the scrutinee keeping them (decision 1310) or not changes only which loan an
-# R-Loan names. Node 0 is the unit's first declared local, never a loan. Probe: as above;
-# R-loan-loop-binder-reborrow-kept names `&mut x` instead of `&mut *a`, its set unchanged; a loop
-# storing its binder in an outer `&mut` (R-Loan under each).
-[[exclude]]
-what = "^replace Ctx::binder_loans -> Vec<usize> with vec!\\[(0)?\\]$"
-
 # Decision 10866, output only. `||` to `&&` keeps of `own`'s reach only `own`, so the R-ShapeStable
 # tie of a call's or op's result names the argument's own variant node instead of one behind a
 # borrow it holds; a write reaching the deeper variant ends the result's loan through the holder.
@@ -3506,20 +3461,13 @@ what = "^replace match guard text == \"effect\" with true in trigger$"
 # Decision 11181, output only. `infers` picks the std handlers taken as roots so that
 # `demand` can lower in its place each whose clauses may infer its answer; `demand` decides that
 # again on the declared handler (`HandlerAnswer::Open`, its clause kinds), so a handler `infers`
-# takes beyond those is declared and left out. With `||` every handler with no answer or an
-# eager clause is taken; with an op's `!=`, a clause reads its effect's other ops' kinds: at
-# ad7a40ed8 no std handler with no declared answer has a clause whose own op is eager while
-# every other op of its effect is not, so neither leaves one out. Probe: `just mutants-diff
-# ce33677f1 8` at ad7a40ed8, every test reaching each passes under it.
-[[exclude]]
-what = "^replace && with \\|\\| in materialise$"
-at = "&& h.clauses.iter().any(|c| match c.kind {"
+# takes beyond those is declared and left out. With the op's `!=`, a clause reads its effect's
+# other ops' kinds: at ad7a40ed8 no std handler with no declared answer has a clause whose own op
+# is eager while every other op of its effect is not, so it leaves none out. Probe: `just
+# mutants-diff ce33677f1 8` at ad7a40ed8, every test reaching it passes under it.
 [[exclude]]
 what = "^replace == with != in materialise$"
 at = ".filter(|o| o.name.name == c.op.name)"
-[[exclude]]
-what = "^replace (== with !=|&& with \\|\\|) in materialise$"
-at = ".is_none_or(|e| e.ops.iter().any(|o| o.name == c.op.name && eager(o.kind))),"
 
 # Decision 11181, output only. The roots `materialise` takes beyond what names reach: with
 # `&&` for `||` every std handler without an effect parameter is taken, more declared and left
@@ -4789,21 +4737,6 @@ at = "if head.is_empty() || matches!(head, \"_\" | \"fn\" | \"dyn\" | \"for\") {
 [[exclude]]
 what = "^delete match arm Ty::Ref\\{to, \\.\\.\\} in Typer<'u, 'a>::bind$"
 
-# Decision 7776, equivalent. `device_write` stamps a raw view's unused tail at one stamp: slot
-# `first` through `stamp_write` (a block with no array behind it, so `raw.stamps[first] = t`),
-# then each later initialised slot; starting the loop at `first` (`first + 1 -> first * 1`)
-# inserts that same `t` for `first` again. Probe on the pass's build of 1b4c1189b
-# (`WEIR_SCHEMA_MUTANT=399`): `weir run` of every accept case and `weir run --unchecked` of every
-# reject case under tests/corpus (6,868) print what `=0` prints, but for three whose output differs
-# from run to run under `=0` too (`op_getrandom`, `op_realtime`) and three `*-fs-*-sim` cases that
-# timed out under load and match when rerun alone; R-frozen-device-tail-raw-slot (a device write
-# through a raw view) ends frozen-referent under both, as does the same program reading an empty
-# file through the view (nothing put, so the stamped run starts at `first = 0`).
-[[exclude]]
-what = "^replace \\+ with \\* in M<'a, 'p, 't>::device_write$"
-at = "for (&k, _) in raw.slots.range(first + 1..off + len) {"
-nth = 1
-
 # Equivalent: `synthesized`'s `inside` test can only differ where an adapter's operand lies
 # outside the adapter's span (another file or item, or starting before it). Of the adapters the
 # lowering builds (`Borrow`, `Unary`, `Field`, `Index`, `MethodCall` around an operand), every one
@@ -5115,16 +5048,6 @@ at = "if !names_decl(ty) {"
 # lockfree_epoch.weir and search_lost_update.weir: 676 runs, no output differs.
 [[exclude]]
 what = "^replace && with \\|\\| in M<'a, 'p, 't>::keep$"
-# Decision 15325, equivalent. `store_reach` walks a known instance's state into what its instance
-# node depends on only where the state's capability has a holder position (`state_holds`); `-> true` walks a
-# state no op lends too. A store carrying a borrow can reach such a state, but the mutant then only
-# adds loan nodes to the landing set, and the storage behind them is reached by the unmutated walk
-# already, so no rule or line moves (round r15312's exclusion review: one program of a 9,872-program
-# survey gains a landing, with the same output). Probe: the pass's build of cbd016eb1 under arm 154
-# against arm 0, `weir check`'s rules and lines on 3,479 programs (both round hunts, HolderT's, the
-# three reviews', this triage's) and the 6,450 matrix programs naming an `&mut` result: none differs.
-[[exclude]]
-what = "^replace match guard self\\.state_holds\\(ctx, o\\) with true in Checker<'p>::store_reach$"
 
 # Decision 15401, equivalent. `check_instance` takes a check back from the pool only where it
 # offered it (`offered`); with the guard `true` it asks for every check, and the pool finds one
@@ -5145,7 +5068,7 @@ what = "^replace match guard offered with true in Driver<'p>::check_instance$"
 # off, over 10,103 programs (the tree's corpus, surface, tests/std and examples, every
 # spikes/r15433-* program, both branch reviews' programs): switch 2, none differs.
 [[exclude]]
-what = "^replace == with != in Checker<'p>::holder_positions$"
+what = "^replace == with != in Checker<'p>::holder_walk$"
 at = "let frozen = *count == Count::Atomic;"
 
 # Decision 15463, equivalent. A type parameter's value is opaque only in place; `&&` -> `||` also
@@ -5157,7 +5080,7 @@ at = "let frozen = *count == Count::Atomic;"
 # 10,103 programs (the tree's corpus, surface, tests/std and examples, every spikes/r15433-*
 # program, both branch reviews' programs): switch 3, none differs.
 [[exclude]]
-what = "^replace && with \\|\\| in Checker<'p>::holder_positions$"
+what = "^replace && with \\|\\| in Checker<'p>::holder_walk$"
 at = "Ty::Param(_) | Ty::Answer(_) => out.opaque |= !lent && handle.is_none(),"
 
 # Decision 15463, equivalent. `lends_position`'s `&&` -> `||` counts every `Mut` and lent `Lock`

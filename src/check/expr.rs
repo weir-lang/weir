@@ -2446,7 +2446,8 @@ impl<'p> Checker<'p> {
                 {
                     self.expect_ty(&pt, &rt, rhs.span);
                 }
-                if may_hold && self.must_destroy(&pt) {
+                let refused = init.as_ref().is_some_and(init::InitTarget::refused);
+                if may_hold && !refused && self.must_destroy(&pt) {
                     let msg = format!(
                         "assigning over a place of type `{pt}` drops its old value implicitly"
                     );

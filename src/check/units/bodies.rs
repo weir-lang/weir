@@ -260,9 +260,6 @@ impl<'p> Checker<'p> {
             .collect();
         let mut body = self.check_block_typed(&mut ctx, &mut flow, f.body, Some(&f_ret));
         self.expect_ty(&f_ret, &body.ty, f.body.span);
-        if let Unit::Fn(_) = f.unit {
-            self.unused_caps(super::unused::Owner::Fn(Box::new(f)), &cap_uids);
-        }
         let tail_at = f.body.tail.as_ref().map_or(f.body.end, |t| t.span);
         let fname = format!("`{}`", f.name);
         // A result declaring no origins may borrow from every parameter: each caller ties it to
@@ -374,6 +371,9 @@ impl<'p> Checker<'p> {
         );
         let mut eff = body.eff;
         eff.join(self.end_scope(&mut ctx, &mut flow, (Point::End(f.body.id), f.body.end)));
+        if let Unit::Fn(_) = f.unit {
+            self.unused_caps(super::unused::Owner::Fn(Box::new(f)), &cap_uids);
+        }
         eff.join(self.reserved_eff(&ctx, f.caps));
         let residual = eff.names();
         if let Some(b) = f.bound {

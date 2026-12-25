@@ -70,6 +70,17 @@ impl<'p> Checker<'p> {
         {
             return;
         }
+        // Nor of a unit that leaves a value unconsumed, whose fix may use one: destroying it.
+        let within = |at: Span| {
+            let holds =
+                |b: &Block| b.span.file == at.file && b.span.lo <= at.lo && at.hi <= b.end.hi;
+            owner.bodies().into_iter().any(holds)
+        };
+        if (self.diags.iter())
+            .any(|d| matches!(d.rule, Rule::Linear | Rule::ExplicitDrop) && within(d.span))
+        {
+            return;
+        }
         let mut named = HashSet::new();
         for b in owner.bodies() {
             caps_named(b, &mut named);

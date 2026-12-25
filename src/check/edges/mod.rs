@@ -1116,7 +1116,8 @@ impl<'p> Checker<'p> {
         // parameter changes none of what it is handed beside this code's other operands: its
         // caller's handing check kept that apart from what they borrow.
         if closure.is_some() || l.kind.is_node() {
-            self.retire_variants(ctx, flow, &atoms);
+            let writers = self.capture_writers(ctx, flow, closure.as_deref(), flow.origins(id));
+            self.retire_variants_but(ctx, flow, &atoms, &writers);
         }
         if let Some(c) = closure {
             let own = BTreeSet::from([id]);

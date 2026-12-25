@@ -3984,7 +3984,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-fieldloop-return-every-iteration-out** ❌ R-Init: a field loop whose every iteration returns still carries the return to the function end, where `*o` is uninitialised
 
-**R-fieldloop-write-inside-field** ❌ W-ExplicitDrop, R-Init: `w.inner.[f] = …` writes inside a field of uninitialised `*w`, not one field of the loop's target
+**R-fieldloop-write-inside-field** ❌ R-Init: `w.inner.[f] = …` writes inside a field of uninitialised `*w`, not one field of the loop's target
 
 **A-footprint-box-plain-field** ✅ R-Footprint: a callee writing into a box of a struct with no enum keeps a payload borrow
 
@@ -9307,6 +9307,12 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-root-loopback-handler** ❌ W-Root: `Loopback` is the root's alone, the authority over the simulated network, so no handler may be declared for it
 
+**R-shape-closure-writes-beside-capture** ❌ R-Escape, R-Loan: a closure captures a payload borrow and the local `&mut` it was made from, and changes the shape through that one: the body's own check keeps the payload borrow, made beside its writer (decision 15300), so the closure may keep neither (R-ShapeStable clause 13)
+
+**R-shape-closure-writes-enclosing** ❌ R-Escape, R-Loan: a closure handed to a function writes through an `&mut` into a payload, then replaces the enum through the borrow that payload came from: its capture's shape may be gone at its next run, and after the call (R-ShapeStable clause 13)
+
+**A-shape-closure-writes-payload** ✅ A closure handed to a function, or called by name, writes through an `&mut` into an enum's payload, more than once: it changes no shape its capture stands on (R-ShapeStable clause 13), so the borrow and the closure are used again (decision 16351)
+
 **A-sharedstate-read-only** ✅ R-SharedState: a `shared` handler that declares no `mut` field and only reads its state has a portable token (Claims probe p5_read)
 
 **R-sharedstate-undeclared-write** ❌ R-SharedState: a clause writes a field its handler does not declare `mut`, reported in the handler (Claims probe p5_write)
@@ -12624,6 +12630,10 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-kinds-generic-field-joins** ✅ R-Kinds clauses 3 and 5: a generic declaration reads a non-bare field with each type parameter at `forget`, so `O<T: linear>` may hold an `Option<T>` and each instance joins its argument (decision 13090)
 
 **R-loan-generic-op-result** ❌ R-HandOut, R-Loan
+
+**R-loan-mut-reborrow-cursor** ❌ R-Loan: a cursor that moved on in one branch may still be the parameter itself, so a write through it ends a borrow of the parameter's field (decision 16246)
+
+**A-loan-mut-reborrow-past-param** ✅ : a reborrow of a borrow taken past a parameter's field lends what that one lends: the parameter's other field is written beside it (decision 16246)
 
 **A-local-like-builtin-call** ✅ A closure local spelled like the built-in `coin` and a parameter spelled like `add`: a call whose callee is a built-in's name is the built-in whatever binder is in scope, so `coin()` is the choice point (false on the default path), not the closure, in checker and interpreter alike (decision 3913)
 

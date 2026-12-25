@@ -29,11 +29,21 @@ use crate::syntax::{
 
 use pattern::IntCase;
 
-/// The position an integer test reads, what its values are, and the type's bounds if known.
+/// The position an integer test reads, through how many borrows (`&p`), what its values are,
+/// and the type's bounds if known.
 struct IntTest<'a> {
     occ: &'a Occ,
+    refs: usize,
     chars: bool,
     bounds: Option<(i128, i128)>,
+}
+
+/// How many `&`s stand around the literal or range pattern at `at`, in the arm that writes it.
+fn literal_refs(em: &MatchEmit<'_>, at: Span) -> usize {
+    (em.arms.iter())
+        .map(|a| arms::ref_spans(&a.pattern, at).1)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The literal of value `v`: a `char` when `chars`, a negative one the literal negated, which
@@ -778,20 +788,27 @@ impl BodyLowerer<'_> {
                 ..
             } => {
                 let at = cases.first().map_or(*span, |c| c.span);
-                self.int_fits(occ, *chars, at, em);
+                let refs = self.int_fits(occ, *chars, at, em);
+                // One written under another number of `&`s is of another type.
+                for c in cases {
+                    if literal_refs(em, c.span) != literal_refs(em, at) {
+                        self.int_fits(occ, *chars, c.span, em);
+                    }
+                }
                 let mut sorted: Vec<&IntCase> = cases.iter().collect();
                 if sorted.len() > pattern::INT_CHAIN {
                     sorted.sort_by_key(|c| c.lo);
                 }
                 let test = IntTest {
                     occ,
+                    refs,
                     chars: *chars,
                     bounds: bounds.map(|(lo, hi, _)| (lo, hi)),
                 };
                 self.emit_int_search(&test, &sorted, default.as_deref(), *span, em)
             }
             pattern::Tree::Bool { occ, span, t, f } => {
-                let cond = self.emit_test(occ, None, *span, em);
+                let cond = self.emit_test((occ, 0), None, *span, em);
                 self.emit_chain(vec![(cond, *span, &**t)], f, *span, em)
             }
             pattern::Tree::Str {
@@ -865,7 +882,8 @@ impl BodyLowerer<'_> {
         }
         let (lo, hi) = cases.split_at(cases.len() / 2);
         let pivot = int_lit(test.chars, hi[0].lo, hi[0].suf, hi[0].span);
-        let cond = self.emit_test(test.occ, Some((BinOp::Lt, &pivot)), hi[0].span, em);
+        let at = (test.occ, test.refs);
+        let cond = self.emit_test(at, Some((BinOp::Lt, &pivot)), hi[0].span, em);
         let (l, lty) = self.emit_int_search(test, lo, default, span, em);
         let (r, rty) = self.emit_int_search(test, hi, default, span, em);
         let mut joined = None;
@@ -886,14 +904,15 @@ impl BodyLowerer<'_> {
     /// `if lo <= occ { occ <= hi } else { false }`, a side dropped at the type's bound.
     fn emit_case_test(&mut self, test: &IntTest<'_>, c: &IntCase, em: &MatchEmit<'_>) -> Expr {
         let lit = |v: i128| int_lit(test.chars, v, c.suf, c.span);
+        let at = (test.occ, test.refs);
         if c.lo == c.hi {
-            return self.emit_test(test.occ, Some((BinOp::Eq, &lit(c.lo))), c.span, em);
+            return self.emit_test(at, Some((BinOp::Eq, &lit(c.lo))), c.span, em);
         }
         let (min, max) = test.bounds.unwrap_or((i128::MIN, i128::MAX));
-        let lo = (c.lo != min)
-            .then(|| self.emit_test(test.occ, Some((BinOp::Ge, &lit(c.lo))), c.span, em));
-        let hi = (c.hi != max)
-            .then(|| self.emit_test(test.occ, Some((BinOp::Le, &lit(c.hi))), c.span, em));
+        let lo =
+            (c.lo != min).then(|| self.emit_test(at, Some((BinOp::Ge, &lit(c.lo))), c.span, em));
+        let hi =
+            (c.hi != max).then(|| self.emit_test(at, Some((BinOp::Le, &lit(c.hi))), c.span, em));
         match (lo, hi) {
             (Some(lo), Some(hi)) => {
                 let no = self.mk(ExprKind::Bool(false), c.span, ITy::Bool);
@@ -935,9 +954,23 @@ impl BodyLowerer<'_> {
     }
 
     /// Reports an integer test of a value of another type, or a `char` test of a non-`char`
-    /// (`S-Type`), once per test.
-    fn int_fits(&mut self, occ: &Occ, chars: bool, span: Span, em: &MatchEmit<'_>) {
-        let ty = self.unboxed(&em.occs[occ].ty);
+    /// (`S-Type`), once per test. Answers how many borrows the test reads through: the `&`s
+    /// written around the literal at `span`.
+    fn int_fits(&mut self, occ: &Occ, chars: bool, span: Span, em: &MatchEmit<'_>) -> usize {
+        let whole = self.unboxed(&em.occs[occ].ty);
+        let refs = literal_refs(em, span);
+        let mut ty = whole.clone();
+        for _ in 0..refs {
+            ty = match self.infer.shallow_resolve(&ty) {
+                ITy::Borrow(_, t, _) => (**t).clone(),
+                ITy::Error => ITy::Error,
+                t => {
+                    let msg = pattern::not_a_borrow(&self.infer.resolve(&t.clone()));
+                    self.err(SRule::Type, span, msg);
+                    return 0;
+                }
+            };
+        }
         // An unsuffixed literal scrutinee (`match 0`) is an integer before it defaults (4893).
         if chars {
             self.infer.default_literal(&ty);
@@ -951,8 +984,10 @@ impl BodyLowerer<'_> {
         };
         if !fits {
             let what = if chars { "a `char`" } else { "an integer" };
-            self.misfit(what, &ty, occ, span, em);
+            self.misfit(what, &whole, occ, span, em);
+            return 0;
         }
+        refs
     }
 
     /// Whether a string test (a byte-string one when `bytes`) fits the value at `occ`: a `Str`
@@ -1496,12 +1531,20 @@ impl BodyLowerer<'_> {
     /// itself for `true`.
     fn emit_test(
         &mut self,
-        occ: &Occ,
+        (occ, refs): (&Occ, usize),
         test: Option<(BinOp, &ast::Expr)>,
         span: Span,
         em: &MatchEmit<'_>,
     ) -> Expr {
-        let (value, ty) = self.tested_value(occ, span, em);
+        let (mut value, mut ty) = self.tested_value(occ, span, em);
+        for _ in 0..refs {
+            ty = self.deref_ty(&ty);
+            value = self.mk(
+                ExprKind::Deref(Box::new(value), Vec::new()),
+                span,
+                ty.clone(),
+            );
+        }
         let Some((op, lit)) = test else {
             if !self.infer.unify(&ty, &ITy::Bool) {
                 self.misfit("a `Bool`", &ty, occ, span, em);

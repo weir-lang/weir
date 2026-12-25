@@ -861,8 +861,9 @@ fn segment_over_array((b, _, w, at): &(Ident, u32, u32, Span)) -> PatError {
 
 /// `&p` (`p` and the `&`'s span), the whole pattern when `top`: `p` at what the borrow points
 /// to, no test of its own; each name `p` binds is bound through the borrow (`matches/arms.rs`,
-/// `bound_value`). `p` is a name, `_` or a variant, which the compiler tests through a borrow,
-/// and at the top also a tuple or a struct, which it tests through the scrutinee's borrow;
+/// `bound_value`). `p` is a name, `_`, a number or a `char`, a range of them, or a variant, which
+/// the compiler tests through a borrow, and at the top also a tuple or a struct, which it tests
+/// through the scrutinee's borrow;
 /// another `p` is refused (surface.md §5).
 fn ref_pat(
     env: &mut Env,
@@ -888,8 +889,9 @@ fn ref_pat(
     };
     if let Some(kind) = refused {
         let msg = format!(
-            "`&` takes a name, `_` or a variant (`&x`, `&_`, `&Some(x)`), and at the top of a \
-             pattern a tuple or a struct (`let &(a, b) = r;`), not {kind} here: bind the borrow \
+            "`&` takes a name, `_`, a number, a `char`, a range or a variant (`&x`, `&_`, `&0`, \
+             `&Some(x)`), and at the top of a pattern a tuple or a struct (`let &(a, b) = r;`), \
+             not {kind} here: bind the borrow \
              (`b`) and test what it points to in the arm (`if *b == …`, `match *b {{ … }}`)"
         );
         errors.push((SRule::Match, span, msg));
@@ -910,17 +912,17 @@ pub(in crate::surface::lower) fn not_a_borrow(t: &ITy) -> String {
 }
 
 /// What `p` under `&` tests that the compiler does not test through a borrow, as a message
-/// names it: `None` for a name, `_` and a variant, the forms `&p` takes (surface.md §5).
+/// names it: `None` for a name, `_`, a number, a `char`, a range and a variant, the forms `&p`
+/// takes (surface.md §5).
 fn ref_refused(p: &Pat) -> Option<&'static str> {
     match p {
-        Pat::Any(_) | Pat::Ctor { .. } => None,
+        Pat::Any(_) | Pat::Ctor { .. } | Pat::Int { .. } | Pat::Char { .. } => None,
         Pat::At(_, q) => ref_refused(q),
         Pat::Or(alts) => alts.iter().find_map(|q| ref_refused(q)),
         Pat::Struct { written, .. } if written.starts_with('(') => Some("a tuple"),
         Pat::Struct { .. } => Some("a struct"),
         Pat::Array { .. } | Pat::Slice { .. } => Some("an array or slice"),
-        Pat::Int { .. } | Pat::Char { .. } => Some("a literal or range"),
-        Pat::Bool(..) => Some("a `bool`"),
+        Pat::Bool(..) => Some("a `Bool`"),
         Pat::Str { .. } => Some("a string"),
     }
 }

@@ -12,7 +12,7 @@ use check::origin;
 use check::prove;
 use check::reach::{faulty};
 use check::repoint::{scan};
-use check::report::{Report};
+use check::report::{Report, Rule};
 use check::row::{Unit_};
 use check::types::{DataId, EffectId, NO_TYS, ParamId, Region, Ty, TyId, UNIT};
 use check::written::{effect_at};
@@ -37,7 +37,9 @@ pub fn units(cx: &mut Cx, p: &Program) with Alloc, Panic, Report, Refuse {
         match i {
             ast::Item::Fn(d) => {
                 let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { continue };
-                function(cx, f, &d.body, d.ret_line)
+                let owes = false;
+                with Owing(&mut owes) { function(cx, f, &d.body, d.ret_line) };
+                if owes { cx.owing.push(cx.prog.fun(f).name) }
             },
             ast::Item::Extern(d) => {
                 let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { continue };
@@ -45,7 +47,9 @@ pub fn units(cx: &mut Cx, p: &Program) with Alloc, Panic, Report, Refuse {
             },
             ast::Item::Handler(d) => {
                 let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { continue };
-                install::handler(cx, h, d)
+                let owes = false;
+                with Owing(&mut owes) { install::handler(cx, h, d) };
+                if owes { cx.owing.push(cx.names.of(d.name.as_bytes())) }
             },
             ast::Item::Struct(d) => {
                 let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { continue };
@@ -62,6 +66,17 @@ pub fn units(cx: &mut Cx, p: &Program) with Alloc, Panic, Report, Refuse {
 handler Counted(mut faults: &mut usize) for Report with Report {
     fallible fn wrong(rule, line) {
         *self.faults +%= 1;
+        wrong(rule, line)
+    }
+    fallible fn unit(name) {
+        unit(name)
+    }
+}
+
+// Notes whether what it passes on has a value nothing consumes.
+handler Owing(mut owes: &mut Bool) for Report with Report {
+    fallible fn wrong(rule, line) {
+        if rule is Rule::Linear | Rule::ExplicitDrop { *self.owes = true };
         wrong(rule, line)
     }
     fallible fn unit(name) {

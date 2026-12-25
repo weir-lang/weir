@@ -76,7 +76,7 @@ impl BodyLowerer<'_> {
                 })
             }
             Pat::Bool(b, _) => {
-                let v = self.emit_test(occ, None, span, em);
+                let v = self.emit_test((occ, 0), None, span, em);
                 if *b {
                     return v;
                 }
@@ -86,9 +86,10 @@ impl BodyLowerer<'_> {
             Pat::Int {
                 lo, hi, suf, dom, ..
             } => {
-                self.int_fits(occ, false, span, em);
+                let refs = self.int_fits(occ, false, span, em);
                 let test = IntTest {
                     occ,
+                    refs,
                     chars: false,
                     bounds: dom.map(|(lo, hi, _)| (lo, hi)),
                 };
@@ -102,9 +103,10 @@ impl BodyLowerer<'_> {
                 self.emit_case_test(&test, &case, em)
             }
             Pat::Char { lo, hi, .. } => {
-                self.int_fits(occ, true, span, em);
+                let refs = self.int_fits(occ, true, span, em);
                 let test = IntTest {
                     occ,
+                    refs,
                     chars: true,
                     bounds: Some((0, 0x10FFFF)),
                 };

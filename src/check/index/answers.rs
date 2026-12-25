@@ -1473,6 +1473,10 @@ impl<'p> Index<'p> {
             && self.parts_in(storage, &mut parts, self.walk().top())
             && !parts[1..].iter().any(|p| may_same(to, p, &[]))
     }
+    /// Whether a value of type `t` may be the whole of storage of type `storage`, not a part.
+    pub(in crate::check) fn may_be_whole(&self, t: &Ty, storage: &Ty) -> bool {
+        !self.expansive.is_empty() || may_same(t, storage, &[])
+    }
     /// Whether a value of type `holder` may reach storage of type `storage`: through the
     /// borrows among its parts and theirs, a borrow whose pointee may be one of `storage`'s
     /// parts. A part is the type itself and what it stores through fields, payloads, boxes and

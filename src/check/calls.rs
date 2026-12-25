@@ -1410,6 +1410,12 @@ impl<'p> Checker<'p> {
                 let writers: Vec<usize> = writer
                     .into_iter()
                     .chain(held.filter(|_| writer.is_some()))
+                    .chain(self.capture_writers(
+                        ctx,
+                        flow,
+                        info.closure.as_deref(),
+                        flow.origins(r),
+                    ))
                     .collect();
                 self.run_writes(ctx, flow, r, (!kept).then_some(&writers[..]), a.span);
             }
@@ -1683,8 +1689,9 @@ impl<'p> Checker<'p> {
             let kept = keeps_shapes(t, keeps.get(i));
             let variant = self.idx.writes_variant(t);
             if c.is_some() || (variant && !kept) {
-                let writers = a.writers.get(i).and_then(Option::as_ref);
-                let writers = writers.map_or(&[][..], std::slice::from_ref);
+                let mut writers: Vec<usize> =
+                    (a.writers.get(i).copied().flatten().into_iter()).collect();
+                writers.extend(self.capture_writers(ctx, flow, c.as_deref(), &a.origins[i]));
                 // An operand writes below the place it lends, at its footprint's paths.
                 let borrows = matches!(t, Ty::Borrow(Mutability::Mut, ..));
                 let lent = (args.get(i).filter(|_| borrows))
@@ -1702,7 +1709,7 @@ impl<'p> Checker<'p> {
                     };
                     paths.iter().flat_map(below).collect()
                 });
-                self.retire_variants_by(ctx, flow, &g.writes, writers, (None, &at));
+                self.retire_variants_by(ctx, flow, &g.writes, &writers, (None, &at));
             }
         }
         // A capability's instance reaches region storage only through its state, which keeps
@@ -2974,6 +2981,7 @@ impl<'p> Checker<'p> {
         // hands it, and that call is charged with it, a generic callee's in the storage behind
         // the type parameter it sees there (R-Spawn clauses 12 and 13).
         let mut captured_puts = BTreeSet::new();
+        let mut read_only = BTreeSet::new();
         for (n, b) in inner.scopes[0]
             .iter()
             .filter(|(n, _)| used.contains(n.as_str()))
@@ -2981,6 +2989,12 @@ impl<'p> Checker<'p> {
             let Binding::Local(id) = b else { continue };
             let l = &inner.locals[*id];
             captured_locals.push((n.clone(), l.ty().clone()));
+            if let Ty::Borrow(Mutability::Mut, t, _) = l.ty()
+                && !self.has_mut_borrow(t)
+                && walk::reads_through(params.iter().map(|p| p.name.as_str()), body, n)
+            {
+                read_only.extend(cap.outer(*id));
+            }
             match &l.closure {
                 // A captured closure brings its own captures, already transitive.
                 Some(c) => {
@@ -3100,11 +3114,13 @@ impl<'p> Checker<'p> {
             callbacks: inner.callbacks,
             pins,
             writes,
+            read_only,
             puts,
             captured_puts,
             holds_params,
             cap_param_uids,
             borrows_out,
+            keeps_shapes: !inner.locals[..cap.len()].iter().any(|l| l.shape_lost.get()),
             ended,
             captures_ended,
             // A moved closure value still points to the environment its literal built where
@@ -6873,6 +6889,52 @@ impl<'p> Checker<'p> {
         let mut positions = Vec::new();
         self.borrow_positions(t, &mut positions);
         positions.iter().any(|p| !matches!(p, Ty::Owner(..)))
+    }
+
+    /// The `&mut` captures closure `c`, a value holding `origins`, writes through and that keep
+    /// their variant nodes where it runs (R-ShapeStable clause 13): each pointing at storage that
+    /// holds no borrow and that nothing else the body names reaches, where what the body
+    /// performs on and calls changes no captured shape either (`ClosureSig::keeps_shapes`).
+    /// The body's own check is no witness against another capture: it keeps a borrow made
+    /// beside its writer (decision 15300), which a second run finds changed.
+    pub(super) fn capture_writers(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        c: Option<&ClosureSig>,
+        origins: &BTreeSet<usize>,
+    ) -> Vec<usize> {
+        let Some(c) = c.filter(|c| c.keeps_shapes) else {
+            return Vec::new();
+        };
+        let named: Vec<usize> = (origins.iter().copied())
+            .filter(|&x| {
+                let l = &ctx.locals[x];
+                matches!(l.kind, LocalKind::Var(_) | LocalKind::SelfField { .. })
+                    && c.captured.iter().any(|(n, _)| *n == l.name)
+            })
+            .collect();
+        // The storage a capture is or reaches, whatever it reaches it by.
+        let storage = |x: usize| -> BTreeSet<usize> {
+            (flow.reach(flow.origins(x)).into_iter().chain([x]))
+                .filter(|&n| {
+                    !matches!(
+                        ctx.locals[n].kind,
+                        LocalKind::Loan
+                            | LocalKind::Variant
+                            | LocalKind::Replaced
+                            | LocalKind::Generation
+                    )
+                })
+                .collect()
+        };
+        (named.iter().copied())
+            .filter(|&w| {
+                matches!(ctx.locals[w].ty(),
+                    Ty::Borrow(Mutability::Mut, t, _) if !self.carries_borrow(t))
+                    && (named.iter()).all(|&x| x == w || storage(x).is_disjoint(&storage(w)))
+            })
+            .collect()
     }
 
     /// Code run here writes the storage `puts` names in its own terms, each with the storage it

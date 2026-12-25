@@ -10582,12 +10582,12 @@ fn tuple_struct_ref_pattern_and_array_loop_messages() {
         (
             case("reject", "R-ref-pattern-refused"),
             &[
-                "main.weir:16:17: error[S-Match]: `&` takes a name, `_` or a variant (`&x`, `&_`, \
-                 `&Some(x)`), and at the top of a pattern a tuple or a struct (`let &(a, b) = \
-                 r;`), not a tuple here:",
-                "main.weir:21:20: error[S-Match]: `&` takes a name, `_` or a variant (`&x`, `&_`, \
-                 `&Some(x)`), and at the top of a pattern a tuple or a struct (`let &(a, b) = \
-                 r;`), not a struct here:",
+                "main.weir:16:17: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a \
+                 range or a variant (`&x`, `&_`, `&0`, `&Some(x)`), and at the top of a pattern a \
+                 tuple or a struct (`let &(a, b) = r;`), not a tuple here:",
+                "main.weir:21:20: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a \
+                 range or a variant (`&x`, `&_`, `&0`, `&Some(x)`), and at the top of a pattern a \
+                 tuple or a struct (`let &(a, b) = r;`), not a struct here:",
             ],
         ),
         (

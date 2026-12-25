@@ -285,6 +285,11 @@ impl InitTarget {
     pub(super) fn target(&self) -> usize {
         self.target
     }
+    /// Whether R-Init refuses the write wherever it stands (`init_write`): it reaches past what
+    /// is initialised, so there is no old value to speak of.
+    pub(super) fn refused(&self) -> bool {
+        matches!(self.write, InitWrite::Inside | InitWrite::ThroughUninit)
+    }
     /// Whether the assignment initialises the storage, so it overwrites nothing: storage none of
     /// whose fields is set, or a field not yet set.
     pub(super) fn initialises(&self, flow: &Flow) -> bool {
