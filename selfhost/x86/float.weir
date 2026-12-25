@@ -1,0 +1,186 @@
+// The operations on scalar floats, on registers named by the caller: a vector's are these, lane by
+// lane. `Xmm7`, `Rax` and `Rcx` are lost.
+use native::mir::{Bin, Test, Un};
+use machine::object::{Mark};
+use x86::hold::{Truth, imm, ones};
+use x86::ins::{Alu, Asm, Cond, FloatOp, Gpr, Ins, Packed, Real, Rm, Width, Xm, Xmm};
+
+const SPARE: Xmm = Xmm(7);
+
+fn both(r: Real) -> Width {
+    if r == Single { D } else { Q }
+}
+
+fn sign(r: Real) -> u64 {
+    if r == Single { 1 << 31 } else { 1 << 63 }
+}
+
+// Puts the float whose bits are `n` in `to`.
+pub fn fixed(to: Xmm, r: Real, n: u64) with Asm {
+    imm(Rax, n);
+    ins(FromBits(both(r), to, Rax))
+}
+
+// A call of C's function `double` or its `float` one, of the floats from `Xmm0` on.
+fn called(r: Real, single: Str, double: Str) with Asm {
+    ins(Ins::Call(outside("", if r == Single { single } else { double })))
+}
+
+// The one instruction `o` is, if it is.
+pub fn plain(o: Bin) -> Option<FloatOp> {
+    match o {
+        FAdd => Some(AddF),
+        FSub => Some(SubF),
+        FMul => Some(MulF),
+        FDiv => Some(DivF),
+        _ => None,
+    }
+}
+
+// `a = a o b`. `FRem` calls, and is of `Xmm0` and `Xmm1`.
+pub fn binary(o: Bin, r: Real, a: Xmm, b: Xmm) with Asm {
+    match plain(o) {
+        Some(p) => ins(Float(p, r, a, X(b))),
+        None if o is FRem => called(r, "fmodf", "fmod"),
+        None => lesser(o is FMin, r, a, b),
+    }
+}
+
+// The lesser of `a` and `b`, or the greater. The CPU's answers its second operand for a NaN of
+// either and for zeros of either sign, so those are taken apart first.
+fn lesser(least: Bool, r: Real, a: Xmm, b: Xmm) with Asm {
+    let (second, differ, done) = (mark(), mark(), mark());
+    ins(FCmp(r, a, X(a)));
+    ins(JumpIf(Parity, second));
+    ins(FCmp(r, b, X(b)));
+    ins(JumpIf(Parity, done));
+    ins(FCmp(r, a, X(b)));
+    ins(JumpIf(NotEqual, differ));
+    // Equal, so the same but for a zero's sign.
+    ins(Ins::Packed(if least { POr } else { PAnd }, a, X(b)));
+    ins(Ins::Jump(done));
+    bind(differ);
+    ins(Float(if least { MinF } else { MaxF }, r, a, X(b)));
+    ins(Ins::Jump(done));
+    bind(second);
+    ins(FMov(r, a, X(b)));
+    bind(done)
+}
+
+// `a = o a`; one that rounds calls, and is of `Xmm0`.
+pub fn unary(o: Un, r: Real, a: Xmm) with Asm {
+    match o {
+        FNeg => {
+            fixed(SPARE, r, sign(r));
+            ins(Ins::Packed(PXor, a, X(SPARE)))
+        },
+        FAbs => {
+            fixed(SPARE, r, sign(r) -% 1);
+            ins(Ins::Packed(PAnd, a, X(SPARE)))
+        },
+        FSqrt => ins(Float(SqrtF, r, a, X(a))),
+        FFloor => called(r, "floorf", "floor"),
+        FCeil => called(r, "ceilf", "ceil"),
+        Un::FTrunc => called(r, "truncf", "trunc"),
+        FRound => called(r, "roundf", "round"),
+        _ => ins(Ins::Trap),
+    }
+}
+
+// `Xmm0 = Xmm0 * Xmm1 + Xmm2`, rounded once: the baseline has no instruction for it.
+pub fn mul_add(r: Real) with Asm {
+    called(r, "fmaf", "fma")
+}
+
+// Compares two; where they are as `o` says.
+pub fn compare(o: Test, r: Real, a: Xmm, b: Xmm) -> Truth with Asm {
+    match o {
+        FEq | FNe => {
+            ins(FCmp(r, a, X(b)));
+            // Neither says equal of a NaN by one flag.
+            if o is FEq { Truth::Both(Cond::Equal, NoParity) } else { Truth::Any(NotEqual, Parity) }
+        },
+        // The other way round, a NaN is not above.
+        _ => {
+            ins(FCmp(r, b, X(a)));
+            Is(if o is FLt { Above } else { AboveEq })
+        },
+    }
+}
+
+// The integer in `Rax`, of 8 bytes and `signed` or not, as a float in `to`.
+pub fn from_int(r: Real, signed: Bool, to: Xmm) with Asm {
+    // The instruction leaves the rest of the register, which it would wait for.
+    ins(Ins::Packed(PXor, to, X(to)));
+    if signed { return ins(FromInt(r, Q, to, R(Rax))) };
+    let (large, done) = (mark(), mark());
+    ins(Ins::Test(Q, Rax, Rax));
+    ins(JumpIf(Negative, large));
+    ins(FromInt(r, Q, to, R(Rax)));
+    ins(Ins::Jump(done));
+    bind(large);
+    // Half of it, the bit lost kept in the last so that it rounds as the whole does; then twice.
+    ins(Mov(Q, Rcx, R(Rax)));
+    ins(ShiftImm(Shr, Q, R(Rax), 1));
+    ins(AluImm(Alu::And, D, R(Rcx), 1));
+    ins(Ins::Alu(Alu::Or, Q, Rax, R(Rcx)));
+    ins(FromInt(r, Q, to, R(Rax)));
+    ins(Float(AddF, r, to, X(to)));
+    bind(done)
+}
+
+// The bits of 2 to the `n`th as an `f64`.
+fn power(n: u32) -> u64 {
+    (1023 +% u64::from(n)) << 52
+}
+
+// The integer of `width` bits nearest to the float in `a` toward zero, in `Rax`: the least and the
+// greatest past the ends, 0 for a NaN. `a` is lost.
+pub fn to_int(r: Real, width: u32, signed: Bool, a: Xmm) with Asm {
+    // Each `f32` is an `f64`.
+    if r == Single { ins(Resize(Single, a, X(a))) };
+    let (number, done) = (mark(), mark());
+    ins(FCmp(Double, a, X(a)));
+    ins(JumpIf(NoParity, number));
+    imm(Rax, 0);
+    ins(Ins::Jump(done));
+    bind(number);
+    let top = if signed { width -% 1 } else { width };
+    // Below the least, the instruction's own answer for 8 signed bytes is the least.
+    if !(signed && width == 64) {
+        let inside = mark();
+        let least = if signed { power(top) | 1 << 63 } else { 0 };
+        fixed(SPARE, Double, least);
+        ins(FCmp(Double, a, X(SPARE)));
+        ins(JumpIf(Above, inside));
+        imm(Rax, if signed { !ones(top) } else { 0 });
+        ins(Ins::Jump(done));
+        bind(inside)
+    };
+    let inside = mark();
+    fixed(SPARE, Double, power(top));
+    ins(FCmp(Double, a, X(SPARE)));
+    ins(JumpIf(Below, inside));
+    imm(Rax, ones(top));
+    ins(Ins::Jump(done));
+    bind(inside);
+    if top == 64 { return halves(a, done) };
+    ins(ToInt(Double, Q, Rax, X(a)));
+    bind(done)
+}
+
+// `to_int` of 8 unsigned bytes: from 2 to the 63rd on the instruction has no answer.
+fn halves(a: Xmm, done: Mark) with Asm {
+    let low = mark();
+    fixed(SPARE, Double, power(63));
+    ins(FCmp(Double, a, X(SPARE)));
+    ins(JumpIf(Below, low));
+    ins(Float(SubF, Double, a, X(SPARE)));
+    ins(ToInt(Double, Q, Rax, X(a)));
+    imm(Rcx, 1 << 63);
+    ins(Ins::Alu(Alu::Xor, Q, Rax, R(Rcx)));
+    ins(Ins::Jump(done));
+    bind(low);
+    ins(ToInt(Double, Q, Rax, X(a)));
+    bind(done)
+}

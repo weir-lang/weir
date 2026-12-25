@@ -1,0 +1,914 @@
+// The machine `x86::ins` is of, as far as `x86::select` uses it: what each instruction does to the
+// registers, the flags and a memory, said from the processor's manual. Tests hold the code of a
+// program to what `native::model` says of it (`x86::same_test`).
+//
+// It is stricter than a processor. What an instruction leaves undefined is junk, and so is each
+// register a call may lose once one was made; memory below the stack's end is nobody's; a function
+// is to give back the registers it has to keep, and to call with the stack aligned.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use native::mir::{Bin, Mir, Rep, Test, Un};
+use native::model::{Answer, World, binary, cast, fused, ones, real, signed, test, unary, word};
+use native::mir::{Cast as To};
+use machine::object::{Mark, Sym};
+use machine::walk::{Held, NOTHING};
+use x86::abi::{REGISTERS};
+use x86::ins::{Addr, Alu, Asm, Cond, FloatOp, Gpr, Ins, One, Packed, Real, Rm, Shift};
+use x86::ins::{Width, Xm, Xmm};
+
+// The code of a program, each mark the number of the instruction it is bound to.
+pub struct Listing {
+    code: Buf<Ins>,
+    // Where each function starts, by its symbol.
+    starts: Buf<usize>,
+    marks: Buf<Option<usize>>,
+    // How many marks the functions before this one have, and how many it has so far.
+    past: u32,
+    next: u32,
+    held: Held,
+    // Each table: its mark, and those it goes to.
+    tables: Buf<(u32, Buf<u32>)>,
+    // The functions of others, whose symbols come after the program's own.
+    own: u32,
+    names: Buf<Buf<u8>>,
+}
+
+impl Listing {
+    // Of a program with `own` symbols.
+    pub fn new(own: u32) -> Listing with Alloc {
+        Listing {
+            code: Buf::new(),
+            starts: Buf::new(),
+            marks: Buf::new(),
+            past: 0,
+            next: 0,
+            held: NOTHING,
+            tables: Buf::new(),
+            own,
+            names: Buf::new(),
+        }
+    }
+
+    // Starts the code of the next function, whose first `marks` marks its writer numbers.
+    pub fn begin(&mut self, marks: u32) with Alloc {
+        self.starts.push(self.code.len());
+        self.past = self.marks.len().wrap::<u32>();
+        self.next = marks;
+        self.held = NOTHING;
+        self.room()
+    }
+
+    fn room(&mut self) with Alloc {
+        self.marks.resize(usize::from(self.past +% self.next), None)
+    }
+}
+
+// Appends to the function begun last.
+pub handler Listed(mut l: &mut Listing) for Asm with Alloc, Panic {
+    fn ins(i) {
+        let past = self.l.past;
+        self.l.code.push(match i {
+            Ins::Jump(m) => Ins::Jump(Mark(m.0 + past)),
+            Ins::JumpIf(c, m) => Ins::JumpIf(c, Mark(m.0 + past)),
+            Ins::LeaMark(g, m) => Ins::LeaMark(g, Mark(m.0 + past)),
+            _ => i,
+        })
+    }
+    fn from(_place) {
+        ()
+    }
+    fn here() {
+        ()
+    }
+    fn held() {
+        self.l.held
+    }
+    fn hold(h) {
+        self.l.held = h
+    }
+    fn mark() {
+        let m = self.l.next;
+        self.l.next = m + 1;
+        self.l.room();
+        Mark(m)
+    }
+    fn bind(m) {
+        let k = usize::from(m.0 + self.l.past);
+        if self.l.marks[k].is_some() { Panic.panic("a mark bound twice") };
+        self.l.marks[k] = Some(self.l.code.len())
+    }
+    fn table(at, to) {
+        let row: Buf<u32> = Buf::new();
+        for m in to { row.push(m.0 + self.l.past) };
+        self.l.tables.push((at.0 + self.l.past, row))
+    }
+    fn outside(prefix, name) {
+        let whole = prefix.as_bytes().to_buf();
+        whole.extend_from_str(name);
+        let k = match self.l.names.position(|n| *n == whole) {
+            Some(k) => k,
+            None => {
+                self.l.names.push(whole);
+                self.l.names.len() - 1
+            },
+        };
+        Sym(self.l.own + k.wrap::<u32>())
+    }
+}
+
+// Where code is, one byte an instruction.
+const CODE: u64 = 1 << 20;
+
+const JUNK: u64 = 0xDEAD_BEEF_0BAD_F00D;
+
+// What a caller finds again.
+struct Caller: copy {
+    stack: u64,
+    kept: [u64; 6],
+}
+
+struct Cpu {
+    regs: [u64; 16],
+    reals: [[u64; 2]; 16],
+    zero: Bool,
+    sign: Bool,
+    carry: Bool,
+    over: Bool,
+    parity: Bool,
+    // Another junk each time.
+    junk: u64,
+    callers: Buf<Caller>,
+    // Below here no one's stack is.
+    floor: u64,
+}
+
+const KEPT: [Gpr; 6] = [Rbx, Rbp, R12, R13, R14, R15];
+
+fn at(g: Gpr) -> usize ensures result < 16 {
+    usize::from(g.number())
+}
+
+fn bits(w: Width) -> u32 {
+    w.bytes() *% 8
+}
+
+// Whether the lowest eight bits of `v` have an even count of ones.
+fn even(v: u64) -> Bool {
+    (v & 0xFF).count_ones() & 1 == 0
+}
+
+fn rep(r: Real) -> Rep {
+    if r == Single { Rep::F32 } else { Rep::F64 }
+}
+
+fn lane(v: [u64; 2], k: u32, w: u32) -> u64 with Panic {
+    let bit = k * w;
+    v[usize::from(bit / 64)] >> u64::from(bit % 64) & ones(w)
+}
+
+fn with_lane(v: [u64; 2], k: u32, w: u32, n: u64) -> [u64; 2] with Panic {
+    let bit = k * w;
+    let (i, by) = (usize::from(bit / 64), u64::from(bit % 64));
+    v[i] = v[i] & !(ones(w) << by) | (n & ones(w)) << by;
+    v
+}
+
+impl Cpu {
+    fn spoiled(&mut self) -> u64 {
+        self.junk = self.junk *% 0x5851_F42D_4C95_7F2D +% 0x1405_7B7E_F767_814F;
+        self.junk
+    }
+
+    fn get(&self, g: Gpr, w: Width) -> u64 {
+        self.regs[at(g)] & ones(bits(w))
+    }
+
+    fn set(&mut self, g: Gpr, w: Width, v: u64) {
+        let k = at(g);
+        self.regs[k] = match w {
+            Q | D => v & ones(bits(w)),
+            _ => self.regs[k] & !ones(bits(w)) | v & ones(bits(w)),
+        }
+    }
+
+    fn address(&self, w: &World, l: &Listing, m: &Mir, a: Addr) -> u64 with Panic, Throw<Str> {
+        match a {
+            At { base, disp } => self.regs[at(base)] +% i64::from(disp).wrap::<u64>(),
+            Addr::Index { base, index, scale, disp } => {
+                self.regs[at(base)] +% self.regs[at(index)] *% u64::from(scale) +% i64::from(
+                    disp,
+                ).wrap::<u64>()
+            },
+            Named(s, k) => named(w, l, m, s) +% i64::from(k).wrap::<u64>(),
+            Got(_) => throw("the word of a symbol's address"),
+        }
+    }
+
+    fn held(&self, w: &World, a: u64, n: u32) -> u64 with Panic, Throw<Str> {
+        self.allowed(a);
+        w.read(a, n)
+    }
+
+    fn put(&self, w: &mut World, a: u64, n: u32, v: u64) with Panic, Throw<Str> {
+        self.allowed(a);
+        w.write(a, n, v)
+    }
+
+    fn allowed(&self, a: u64) with Throw<Str> {
+        if self.floor <= a < self.regs[at(Rsp)] -% u64::from(REGISTERS.below) {
+            throw("an access below the stack's end")
+        }
+    }
+
+    fn result(&mut self, v: u64, w: Width) {
+        self.zero = v & ones(bits(w)) == 0;
+        self.sign = v >> u64::from(bits(w) -% 1 & 63) & 1 == 1;
+        self.parity = even(v)
+    }
+
+    // The flags an instruction leaves undefined.
+    fn unsaid(&mut self) {
+        let j = self.spoiled() >> 32;
+        self.zero = j & 1 == 1;
+        self.sign = j & 2 == 2;
+        self.parity = j & 4 == 4
+    }
+
+    // `a o b` and the flags it leaves.
+    fn alu(&mut self, o: Alu, w: Width, a: u64, b: u64) -> u64 {
+        let top = ones(bits(w));
+        let (a, b) = (a & top, b & top);
+        let last = bits(w) -% 1;
+        let c = if self.carry { 1u64 } else { 0 };
+        let v = match o {
+            Alu::Add | Adc => {
+                let c = if o is Adc { c } else { 0 };
+                let v = a +% b +% c & top;
+                self.carry = v < a || c == 1 && v == a;
+                self.over = ((a ^ v) & (b ^ v)) >> u64::from(last & 63) & 1 == 1;
+                v
+            },
+            Alu::Sub | Cmp | Sbb => {
+                let c = if o is Sbb { c } else { 0 };
+                let v = a -% b -% c & top;
+                self.carry = a < b || c == 1 && a == b;
+                self.over = ((a ^ b) & (a ^ v)) >> u64::from(last & 63) & 1 == 1;
+                v
+            },
+            _ => {
+                self.carry = false;
+                self.over = false;
+                match o {
+                    Alu::And => a & b,
+                    Alu::Or => a | b,
+                    _ => a ^ b,
+                }
+            },
+        };
+        self.result(v, w);
+        v
+    }
+
+    fn shift(&mut self, o: Shift, w: Width, v: u64, by: u64) -> u64 with Panic {
+        let n = u64::from(bits(w));
+        let k = by & if w == Q { 63 } else { 31 };
+        let v = v & ones(bits(w));
+        if k == 0 { return v };
+        let (out, carry) = match o {
+            Shift::Shl => (if k < 64 { v << k } else { 0 }, k <= n && v >> (n - k) & 1 == 1),
+            Shr => (v >> k, v >> (k - 1) & 1 == 1),
+            Sar => {
+                let s = signed(v, bits(w));
+                ((s >> k.wrap::<i64>()).wrap::<u64>(), s >> (k - 1).wrap::<i64>() & 1 == 1)
+            },
+            Rol | Ror => {
+                let k = k % n;
+                let k = if o is Rol || k == 0 { k } else { n - k };
+                let out = if k == 0 { v } else { v << k | v >> (n - k) };
+                (out, if o is Rol { out & 1 == 1 } else { out >> (n - 1) & 1 == 1 })
+            },
+        };
+        self.carry = carry;
+        self.over = self.spoiled() >> 40 & 1 == 1;
+        if !(o is Rol | Ror) { self.result(out, w) };
+        out
+    }
+
+    fn holds(&self, c: Cond) -> Bool {
+        match c {
+            Overflow => self.over,
+            NoOverflow => !self.over,
+            Below => self.carry,
+            AboveEq => !self.carry,
+            Cond::Equal => self.zero,
+            NotEqual => !self.zero,
+            BelowEq => self.carry || self.zero,
+            Above => !self.carry && !self.zero,
+            Negative => self.sign,
+            Positive => !self.sign,
+            Parity => self.parity,
+            NoParity => !self.parity,
+            Cond::Less => self.sign != self.over,
+            GreaterEq => self.sign == self.over,
+            LessEq => self.zero || self.sign != self.over,
+            Cond::Greater => !self.zero && self.sign == self.over,
+        }
+    }
+
+    // `Rax`, and past a byte `Rdx`, by `v`.
+    fn product(&mut self, w: Width, v: u64, is_signed: Bool) with Panic {
+        let n = bits(w);
+        let a = self.get(Rax, w);
+        let low = a *% v & ones(n);
+        let high = if is_signed {
+            let (x, y) = (signed(a, n), signed(v, n));
+            if n == 64 {
+                x.mul_high(y).wrap::<u64>()
+            } else {
+                (x *% y >> i64::from(n)).wrap::<u64>()
+            }
+        } else if n == 64 {
+            a.mul_high(v)
+        } else {
+            a *% v >> u64::from(n)
+        };
+        let high = high & ones(n);
+        if w == B {
+            self.set(Rax, W, high << 8 | low)
+        } else {
+            self.set(Rax, w, low);
+            self.set(Rdx, w, high)
+        };
+        let fits = if is_signed {
+            high == if low >> u64::from(n - 1) == 1 { ones(n) } else { 0 }
+        } else {
+            high == 0
+        };
+        self.unsaid();
+        self.carry = !fits;
+        self.over = !fits
+    }
+
+    fn quotient(&mut self, w: Width, v: u64, is_signed: Bool) with Panic, Throw<Str> {
+        let n = bits(w);
+        if w == B { throw("a division of bytes") };
+        let (low, high) = (self.get(Rax, w), self.get(Rdx, w));
+        let (q, r) = if is_signed {
+            let sign = if low >> u64::from(n - 1) == 1 { ones(n) } else { 0 };
+            if high != sign { throw("a dividend of two words") };
+            let (a, b) = (signed(low, n), signed(v, n));
+            let q = a.checked_div(b) ?? throw("a division the processor halts at");
+            if signed(q.wrap::<u64>(), n) != q { throw("a division the processor halts at") };
+            (q.wrap::<u64>(), (a - q * b).wrap::<u64>())
+        } else {
+            if high != 0 { throw("a dividend of two words") };
+            let q = low.checked_div(v) ?? throw("a division the processor halts at");
+            (q, low - q * v)
+        };
+        self.set(Rax, w, q);
+        self.set(Rdx, w, r);
+        self.unsaid();
+        self.carry = self.sign;
+        self.over = self.zero
+    }
+
+    // What no call keeps is lost.
+    fn lost(&mut self) with Panic {
+        for g in [Rax, Rcx, Rdx, Rsi, Rdi, R8, R9, R10, R11] {
+            let j = self.spoiled();
+            self.regs[at(g)] = j
+        }
+        for k in 0..16 {
+            let (a, b) = (self.spoiled(), self.spoiled());
+            self.reals[k] = [a, b]
+        }
+        self.unsaid();
+        self.carry = self.zero;
+        self.over = self.sign
+    }
+
+    // Runs a function of others.
+    fn outer(&mut self, w: &mut World, name: &[u8]) with Alloc, Panic, Throw<Str> {
+        let (a, b, c) = (self.regs[at(Rdi)], self.regs[at(Rsi)], self.regs[at(Rdx)]);
+        let (x, y, z) = (self.reals[0][0], self.reals[1][0], self.reals[2][0]);
+        let (d, s) = (Rep::F64, Rep::F32);
+        let (x4, y4, z4) = (x & ones(32), y & ones(32), z & ones(32));
+        let answer = match name {
+            b"memcpy" | b"memmove" => {
+                w.copy(a, b, c);
+                None
+            },
+            b"memset" => {
+                w.fill(a, b & 0xFF, c);
+                None
+            },
+            b"fmod" => Some(binary(Bin::FRem, d, x, y)),
+            b"fmodf" => Some(binary(Bin::FRem, s, x4, y4)),
+            b"floor" => Some(unary(Un::FFloor, d, x)),
+            b"floorf" => Some(unary(Un::FFloor, s, x4)),
+            b"ceil" => Some(unary(Un::FCeil, d, x)),
+            b"ceilf" => Some(unary(Un::FCeil, s, x4)),
+            b"trunc" => Some(unary(Un::FTrunc, d, x)),
+            b"truncf" => Some(unary(Un::FTrunc, s, x4)),
+            b"round" => Some(unary(Un::FRound, d, x)),
+            b"roundf" => Some(unary(Un::FRound, s, x4)),
+            b"fma" => Some(fused(d, x, y, z)),
+            b"fmaf" => Some(fused(s, x4, y4, z4)),
+            b"weir_rt_out_int" => {
+                w.told("out_int", &[a]);
+                None
+            },
+            b"weir_rt_out_uint" => {
+                w.told("out_uint", &[a]);
+                None
+            },
+            _ => throw("a function no test draws"),
+        };
+        self.lost();
+        if let Some(v) = answer { self.reals[0][0] = v }
+    }
+}
+
+// The address of `s`.
+fn named(w: &World, l: &Listing, m: &Mir, s: Sym) -> u64 with Panic, Throw<Str> {
+    let n = usize::from(s.0);
+    let (funs, texts) = (m.funs.len(), m.texts.len());
+    if n < funs { return CODE + u64::from(l.starts[n]) };
+    // A text's length is first.
+    if n < funs + texts { return w.texts[n - funs] - 8 };
+    if n < funs + texts + m.globals.len() { return w.globals[n - funs - texts] };
+    throw("the address of another's function")
+}
+
+fn bound(l: &Listing, m: Mark) -> usize with Panic, Throw<Str> {
+    l.marks[usize::from(m.0)] ?? throw("a jump to a place never bound")
+}
+
+// The memory a program's tables take, after what is `w`'s own: where each is.
+fn laid(w: &mut World, l: &Listing) -> Buf<u64> with Alloc, Panic, Throw<Str> {
+    let all: Buf<u64> = Buf::new();
+    let top = w.free + 64;
+    for (_, row) in &l.tables {
+        let start = native::model::aligned(top, 4);
+        for &m in row, k in 0u64.. {
+            let to = CODE + u64::from(bound(l, Mark(m)));
+            w.write(start + 4 * k, 4, to -% start)
+        }
+        all.push(start);
+        top = start + 4 * u64::from(row.len())
+    }
+    all
+}
+
+// Runs function `f` of `m`, whose code is `l`, on `w`: its word and the low 8 bytes of its value.
+pub fn run(m: &Mir, l: &Listing, w: &mut World, f: usize) -> Answer with Alloc, Panic, Throw<Str> {
+    let tables = laid(w, l);
+    let floor = if let (Some(t), Some(r)) = (tables.last(), l.tables.last()) {
+        *t + 4 * u64::from(r.1.len())
+    } else {
+        w.free + 64
+    };
+    let c = Cpu {
+        regs: [JUNK; 16],
+        reals: [[JUNK; 2]; 16],
+        zero: true,
+        sign: false,
+        carry: true,
+        over: false,
+        parity: true,
+        junk: 42,
+        callers: Buf::new(),
+        floor,
+    };
+    // As a caller leaves it: aligned, then the place to go back to.
+    c.regs[at(Rsp)] = 65528;
+    c.callers.push(called(&c));
+    let pc = l.starts[f];
+    loop {
+        if w.left == 0 { throw("a program that goes on") };
+        w.left -= 1;
+        let i = l.code[pc];
+        pc += 1;
+        match i {
+            Ins::Jump(t) => pc = bound(l, t),
+            Ins::JumpIf(k, t) => if c.holds(k) { pc = bound(l, t) },
+            Ins::JumpTo(g) => pc = place(c.regs[at(g)], l),
+            Ins::Call(s) => {
+                if c.regs[at(Rsp)] % 16 != 0 { throw("a call with the stack not aligned") };
+                if l.own <= s.0 {
+                    c.outer(w, l.names[usize::from(s.0 - l.own)].as_bytes());
+                    continue
+                };
+                c.regs[at(Rsp)] -= 8;
+                let sp = c.regs[at(Rsp)];
+                c.put(w, sp, 8, CODE + u64::from(pc));
+                c.callers.push(called(&c));
+                pc = l.starts[usize::from(s.0)]
+            },
+            Ins::Ret => {
+                let was = c.callers.pop().expect("a caller");
+                if c.regs[at(Rsp)] != was.stack { throw("the stack is not given back") };
+                for &g in &KEPT, k in 0.. {
+                    if c.regs[at(g)] != was.kept[k] {
+                        throw("a register that a call keeps is lost")
+                    }
+                }
+                if c.callers.is_empty() {
+                    let v = word(c.regs[at(Rdi)]);
+                    return Answer { unwind: c.regs[at(Rax)], value: v }
+                };
+                pc = place(c.held(w, was.stack, 8), l);
+                c.regs[at(Rsp)] += 8;
+                // What a callee need not keep, but for what it answers in.
+                for g in [Rcx, Rdx, R8, R9, R10, R11] {
+                    let j = c.spoiled();
+                    c.regs[at(g)] = j
+                }
+                for k in 1..16 {
+                    let (a, b) = (c.spoiled(), c.spoiled());
+                    c.reals[k] = [a, b]
+                }
+                c.unsaid()
+            },
+            Ins::LeaMark(g, t) => {
+                let k = l.tables.position(|r| r.0 == t.0) ?? throw("the address of code");
+                c.regs[at(g)] = tables[k]
+            },
+            _ => {
+                let a = Access { m, l };
+                one(&mut c, w, a, i)
+            },
+        }
+    }
+}
+
+fn called(c: &Cpu) -> Caller {
+    let kept = [0u64; 6];
+    for &g in &KEPT, to in &mut kept { *to = c.regs[at(g)] };
+    Caller { stack: c.regs[at(Rsp)], kept }
+}
+
+fn place(a: u64, l: &Listing) -> usize with Throw<Str> {
+    let n = usize::try_from(a -% CODE) ?? throw("a jump to no code");
+    if l.code.len() <= n { throw("a jump to no code") };
+    n
+}
+
+struct Access: copy {
+    m: &Mir,
+    l: &Listing,
+}
+
+impl Access {
+    fn of(self, c: &Cpu, w: &World, a: Addr) -> u64 with Panic, Throw<Str> {
+        c.address(w, self.l, self.m, a)
+    }
+
+    fn read(self, c: &Cpu, w: &World, r: Rm, n: Width) -> u64 with Panic, Throw<Str> {
+        match r {
+            R(g) => c.get(g, n),
+            M(a) => c.held(w, self.of(c, w, a), n.bytes()),
+        }
+    }
+
+    fn write(self, c: &mut Cpu, w: &mut World, r: Rm, n: Width, v: u64) with Panic, Throw<Str> {
+        match r {
+            R(g) => c.set(g, n, v),
+            M(a) => {
+                let to = self.of(c, w, a);
+                c.put(w, to, n.bytes(), v)
+            },
+        }
+    }
+
+    // The low lane of a float's operand.
+    fn low(self, c: &Cpu, w: &World, x: Xm, r: Real) -> u64 with Panic, Throw<Str> {
+        match x {
+            X(x) => c.reals[usize::from(x.0)][0] & ones(r.bytes() * 8),
+            F(a) => c.held(w, self.of(c, w, a), r.bytes()),
+        }
+    }
+
+    fn all(self, c: &Cpu, w: &World, x: Xm) -> [u64; 2] with Panic, Throw<Str> {
+        match x {
+            X(x) => c.reals[usize::from(x.0)],
+            F(a) => {
+                let at = self.of(c, w, a);
+                if at % 16 != 0 { throw("an operand of 16 bytes not aligned") };
+                [c.held(w, at, 8), c.held(w, at + 8, 8)]
+            },
+        }
+    }
+}
+
+// Runs an instruction that goes on to the next.
+fn one(c: &mut Cpu, w: &mut World, a: Access, i: Ins) with Panic, Throw<Str> {
+    match i {
+        Ins::Alu(o, n, to, from) => {
+            let y = a.read(c, w, from, n);
+            let x = c.get(to, n);
+            let v = c.alu(o, n, x, y);
+            if !(o is Cmp) { c.set(to, n, v) }
+        },
+        AluTo(o, n, to, from) => {
+            let x = a.read(c, w, M(to), n);
+            let y = c.get(from, n);
+            let v = c.alu(o, n, x, y);
+            if !(o is Cmp) { a.write(c, w, M(to), n, v) }
+        },
+        AluImm(o, n, to, k) => {
+            let x = a.read(c, w, to, n);
+            let v = c.alu(o, n, x, i64::from(k).wrap::<u64>());
+            if !(o is Cmp) { a.write(c, w, to, n, v) }
+        },
+        Ins::Test(n, x, y) => {
+            let (x, y) = (c.get(x, n), c.get(y, n));
+            c.alu(Alu::And, n, x, y);
+        },
+        Mov(n, to, from) => {
+            let v = a.read(c, w, from, n);
+            c.set(to, n, v)
+        },
+        MovTo(n, to, from) => a.write(c, w, M(to), n, c.get(from, n)),
+        MovImmTo(n, to, k) => a.write(c, w, M(to), n, i64::from(k).wrap::<u64>()),
+        MovImm(to, k) => c.regs[at(to)] = k,
+        MovZero(n, to, from) => {
+            let v = a.read(c, w, from, n);
+            c.regs[at(to)] = v
+        },
+        MovSign(n, k, to, from) => {
+            let v = signed(a.read(c, w, from, n), bits(n)).wrap::<u64>();
+            c.set(to, k, v)
+        },
+        Lea(to, x) => {
+            let v = a.of(c, w, x);
+            c.regs[at(to)] = v
+        },
+        Ins::One(o, n, x) => {
+            let v = a.read(c, w, x, n);
+            match o {
+                One::Not => a.write(c, w, x, n, !v),
+                Neg => {
+                    let r = c.alu(Alu::Sub, n, 0, v);
+                    a.write(c, w, x, n, r)
+                },
+                One::MulU | One::MulS => c.product(n, v, o is One::MulS),
+                One::DivU | One::DivS => c.quotient(n, v, o is One::DivS),
+            }
+        },
+        Ins::Mul(n, to, from) => {
+            let v = a.read(c, w, from, n);
+            let x = c.get(to, n);
+            times(c, n, to, x, v)
+        },
+        MulImm(n, to, from, k) => {
+            let v = a.read(c, w, from, n);
+            times(c, n, to, v, i64::from(k).wrap::<u64>())
+        },
+        Ins::Shift(o, n, x) => {
+            let v = a.read(c, w, x, n);
+            let by = c.get(Rcx, B);
+            let r = c.shift(o, n, v, by);
+            a.write(c, w, x, n, r)
+        },
+        ShiftImm(o, n, x, k) => {
+            let v = a.read(c, w, x, n);
+            let r = c.shift(o, n, v, u64::from(k));
+            a.write(c, w, x, n, r)
+        },
+        LowBit(n, to, from) | HighBit(n, to, from) => {
+            let v = a.read(c, w, from, n);
+            c.unsaid();
+            c.carry = c.sign;
+            c.over = c.parity;
+            c.zero = v == 0;
+            let r = if v == 0 {
+                c.spoiled()
+            } else if i is LowBit(_, _, _) {
+                v.trailing_zeros()
+            } else {
+                63 - v.leading_zeros()
+            };
+            c.set(to, n, r)
+        },
+        Ins::Swap(n, x) => {
+            let v = c.regs[at(x)].swap_bytes();
+            c.set(x, n, if n == Q { v } else { v >> 32 })
+        },
+        Set(k, to) => c.set(to, B, if c.holds(k) { 1 } else { 0 }),
+        MovIf(k, n, to, from) => {
+            let v = a.read(c, w, from, n);
+            let v = if c.holds(k) { v } else { c.get(to, n) };
+            c.set(to, n, v)
+        },
+        Sign(n) => {
+            let x = c.get(Rax, n);
+            c.set(Rdx, n, if x >> u64::from(bits(n) - 1) == 1 { u64::MAX } else { 0 })
+        },
+        Push(g) => {
+            let v = c.regs[at(g)];
+            c.regs[at(Rsp)] -= 8;
+            c.put(w, c.regs[at(Rsp)], 8, v)
+        },
+        Pop(g) => pop(c, w, g),
+        Leave => {
+            c.regs[at(Rsp)] = c.regs[at(Rbp)];
+            pop(c, w, Rbp)
+        },
+        TradeTo(n, to, g) => {
+            let x = a.of(c, w, to);
+            let was = c.held(w, x, n.bytes());
+            let old = c.get(Rax, n);
+            c.alu(Cmp, n, old, was);
+            if was == old { c.put(w, x, n.bytes(), c.get(g, n)) } else { c.set(Rax, n, was) }
+        },
+        AddTo(n, to, g) => {
+            let x = a.of(c, w, to);
+            let was = c.held(w, x, n.bytes());
+            let v = c.get(g, n);
+            let v = c.alu(Alu::Add, n, was, v);
+            c.set(g, n, was);
+            c.put(w, x, n.bytes(), v)
+        },
+        SwapTo(n, to, g) => {
+            let x = a.of(c, w, to);
+            let was = c.held(w, x, n.bytes());
+            c.put(w, x, n.bytes(), c.get(g, n));
+            c.set(g, n, was)
+        },
+        Ins::Fence | Ins::Prefetch(_) => (),
+        Ins::Trap => throw("a trap"),
+        _ => reals(c, w, a, i),
+    }
+}
+
+fn pop(c: &mut Cpu, w: &World, g: Gpr) with Panic, Throw<Str> {
+    let sp = c.regs[at(Rsp)];
+    let v = c.held(w, sp, 8);
+    c.regs[at(Rsp)] = sp + 8;
+    c.regs[at(g)] = v
+}
+
+// `to = x * y`, the flags whether that fits.
+fn times(c: &mut Cpu, w: Width, to: Gpr, x: u64, y: u64) with Panic {
+    if w == B { Panic.panic("a product of bytes by registers") };
+    let n = bits(w);
+    let (x, y) = (signed(x, n), signed(y, n));
+    let fits = match x.checked_mul(y) {
+        Some(v) => signed(v.wrap::<u64>(), n) == v,
+        None => false,
+    };
+    c.set(to, w, (x *% y).wrap::<u64>());
+    c.unsaid();
+    c.carry = !fits;
+    c.over = !fits
+}
+
+fn reals(c: &mut Cpu, w: &mut World, a: Access, i: Ins) with Panic, Throw<Str> {
+    let n = |x: Xmm| usize::from(x.0);
+    match i {
+        FMov(_, to, X(from)) => c.reals[n(to)] = c.reals[n(from)],
+        FMov(r, to, from) => {
+            let v = a.low(c, w, from, r);
+            c.reals[n(to)] = [v, 0]
+        },
+        FMovTo(r, to, from) => {
+            let x = a.of(c, w, to);
+            c.put(w, x, r.bytes(), c.reals[n(from)][0])
+        },
+        FromBits(k, to, from) => c.reals[n(to)] = [c.get(from, k), 0],
+        ToBits(k, to, from) => c.set(to, k, c.reals[n(from)][0]),
+        Float(o, r, to, from) => {
+            let y = a.low(c, w, from, r);
+            let x = c.reals[n(to)][0] & ones(r.bytes() * 8);
+            let q = rep(r);
+            let v = match o {
+                AddF => binary(Bin::FAdd, q, x, y),
+                SubF => binary(Bin::FSub, q, x, y),
+                MulF => binary(Bin::FMul, q, x, y),
+                DivF => binary(Bin::FDiv, q, x, y),
+                SqrtF => unary(Un::FSqrt, q, y),
+                // The second but where the first is truly past it.
+                MinF => if test(Test::FLt, q, x, y) { x } else { y },
+                MaxF => if test(Test::FLt, q, y, x) { x } else { y },
+            };
+            c.reals[n(to)] = with_lane(c.reals[n(to)], 0, r.bytes() * 8, v)
+        },
+        FCmp(r, x, y) => {
+            let y = a.low(c, w, y, r);
+            let x = c.reals[n(x)][0] & ones(r.bytes() * 8);
+            let (x, y) = (real(x, rep(r)), real(y, rep(r)));
+            let apart = x.is_nan() || y.is_nan();
+            c.zero = apart || x == y;
+            c.parity = apart;
+            c.carry = apart || x < y;
+            c.over = false;
+            c.sign = false
+        },
+        FromInt(r, k, to, from) => {
+            let v = a.read(c, w, from, k);
+            let v = cast(To::SToF, if k == Q { Rep::I64 } else { Rep::I32 }, rep(r), v);
+            c.reals[n(to)] = with_lane(c.reals[n(to)], 0, r.bytes() * 8, v)
+        },
+        ToInt(r, k, to, from) => {
+            let x = real(a.low(c, w, from, r), rep(r)).trunc();
+            let most = if k == Q { 9223372036854775808.0 } else { 2147483648.0 };
+            // Of what no register holds, the least there is.
+            let v = if -most <= x && x < most {
+                x.sat::<i64>().wrap::<u64>()
+            } else {
+                1 << u64::from(bits(k) - 1)
+            };
+            c.set(to, k, v)
+        },
+        Resize(r, to, from) => {
+            let v = a.low(c, w, from, r);
+            let (q, s, o, k) = if r == Single {
+                (Rep::F32, Rep::F64, To::FExt, 64)
+            } else {
+                (Rep::F64, Rep::F32, To::FTrunc, 32)
+            };
+            c.reals[n(to)] = with_lane(c.reals[n(to)], 0, k, cast(o, q, s, v))
+        },
+        Whole(to, m) => {
+            let x = a.of(c, w, m);
+            c.reals[n(to)] = [c.held(w, x, 8), c.held(w, x + 8, 8)]
+        },
+        WholeTo(m, from) => {
+            let x = a.of(c, w, m);
+            c.put(w, x, 8, c.reals[n(from)][0]);
+            c.put(w, x + 8, 8, c.reals[n(from)][1])
+        },
+        Half(to, m) => {
+            let x = a.of(c, w, m);
+            c.reals[n(to)] = [c.held(w, x, 8), 0]
+        },
+        HalfTo(m, from) => {
+            let x = a.of(c, w, m);
+            c.put(w, x, 8, c.reals[n(from)][0])
+        },
+        Ins::Packed(o, to, from) => {
+            let y = a.all(c, w, from);
+            c.reals[n(to)] = packed(o, c.reals[n(to)], y)
+        },
+        ByteSigns(to, from) => {
+            let v = 0u64;
+            for k in 0u32..16 { v |= (lane(c.reals[n(from)], k, 8) >> 7) << u64::from(k) };
+            c.regs[at(to)] = v
+        },
+        Pick(to, from, which) => {
+            let v = [0u64; 2];
+            for k in 0u32..4 {
+                let j = u32::from(which >> (2 * k).wrap::<u8>() & 3);
+                v = with_lane(v, k, 32, lane(c.reals[n(from)], j, 32))
+            };
+            c.reals[n(to)] = v
+        },
+        _ => throw("an instruction no function of a program has"),
+    }
+}
+
+fn packed(o: Packed, x: [u64; 2], y: [u64; 2]) -> [u64; 2] with Panic {
+    let v = [0u64; 2];
+    let w = match o {
+        PAdd(w) | PSub(w) | PEq(w) | PGt(w) | UnpackLow(w) => bits(w),
+        PMinUB | PMaxUB => 8,
+        PMulLowW | PMaddW => 16,
+        PAnd | PAndNot | POr | PXor => 64,
+    };
+    if o is PMaddW {
+        for k in 0u32..4 {
+            let sum = 0i64;
+            for j in 2 * k..2 * k + 2 {
+                sum += signed(lane(x, j, w), w) * signed(lane(y, j, w), w)
+            };
+            v = with_lane(v, k, 32, sum.wrap::<u64>())
+        }
+        return v
+    };
+    if o is UnpackLow(_) {
+        for k in 0..64 / w {
+            v = with_lane(v, 2 * k, w, lane(x, k, w));
+            v = with_lane(v, 2 * k + 1, w, lane(y, k, w))
+        }
+        return v
+    };
+    for k in 0..128 / w {
+        let (a, b) = (lane(x, k, w), lane(y, k, w));
+        let r = match o {
+            PAdd(_) => a +% b,
+            PSub(_) => a -% b,
+            PEq(_) => if a == b { u64::MAX } else { 0 },
+            PGt(_) => if signed(a, w) > signed(b, w) { u64::MAX } else { 0 },
+            PAnd => a & b,
+            PAndNot => !a & b,
+            POr => a | b,
+            PXor => a ^ b,
+            PMinUB => if a < b { a } else { b },
+            PMaxUB => if a < b { b } else { a },
+            _ => a *% b,
+        };
+        v = with_lane(v, k, w, r)
+    }
+    v
+}

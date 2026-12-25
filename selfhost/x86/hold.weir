@@ -1,0 +1,729 @@
+// Between the values of the mid-level code and the registers and memory they are in: the function
+// being written, its frame, and how a value is read and written.
+//
+// `Rax`, `Rcx`, `Rdx`, `R11` and the first eight floats hold no value from one instruction to the
+// next: each instruction uses them as it likes. What is above a value's own bits in its register
+// or its 8 bytes of frame says nothing.
+use native::mir::{Fun, Mir, Reg, Rep, Rt, Val};
+use machine::object::{Mark, Sym};
+use machine::place::{Plan};
+use machine::program::{Names, Outer};
+use machine::regs::{Home};
+use machine::walk;
+use machine::walk::{Held};
+use x86::abi::{home};
+use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, Real, Rm, Shift, Width, Xm, Xmm};
+
+// The function being written.
+pub struct Cx: copy {
+    pub m: &Mir,
+    pub f: Fun,
+    pub plan: &Plan,
+    // The instruction being written, counted from 1; 0 as the function starts.
+    pub at: u32 = 0,
+    pub names: Names,
+    // By their rows in `Mir::imports`.
+    pub imports: &[Outer],
+}
+
+// What a comparison left in the flags.
+pub enum Truth: forget copy {
+    Is(Cond),
+    // Both hold, and either does.
+    Both(Cond, Cond),
+    Any(Cond, Cond),
+}
+
+pub fn width(r: Rep) -> Width {
+    match r {
+        Rep::I1 | Rep::I8 => B,
+        Rep::I16 => W,
+        Rep::I32 | Rep::F32 => D,
+        _ => Q,
+    }
+}
+
+// The width an operation whose low bits alone matter is done at: 4 bytes cost no prefix, and
+// leave nothing of the register behind.
+pub fn wide(w: Width) -> Width {
+    if w == Q { Q } else { D }
+}
+
+pub fn bits(w: Width) -> u32 {
+    w.bytes() *% 8
+}
+
+pub fn real(r: Rep) -> Real {
+    if r is Rep::F32 { Single } else { Double }
+}
+
+// The number whose low `n` bits are ones and no other.
+pub fn ones(n: u32) -> u64 {
+    if n < 64 { (1 << n) -% 1 } else { u64::MAX }
+}
+
+// The bits of `n` a value of `w` has.
+pub fn masked(n: u64, w: Width) -> u64 {
+    match w {
+        B => n & 0xFF,
+        W => n & 0xFFFF,
+        D => n & 0xFFFF_FFFF,
+        Q => n,
+    }
+}
+
+// The same, as an instruction's constant of 4 bytes, sign-extended, where that is its value.
+fn constant(n: u64, w: Width) -> Option<i32> {
+    match w {
+        B => Some(i32::from(n.wrap::<i8>())),
+        W => Some(i32::from(n.wrap::<i16>())),
+        D => Some(n.wrap::<i32>()),
+        Q => i32::try_from(n.wrap::<i64>()),
+    }
+}
+
+// `v` as the constant of an instruction, if it is one.
+pub fn small(v: Val, w: Width) -> Option<i32> {
+    match v {
+        Val::Bits(n) => constant(n, w),
+        Val::Null => Some(0),
+        _ => None,
+    }
+}
+
+// The bits of the float whose `f64` has the bits `n`, held as `r`.
+pub fn real_bits(n: u64, r: Real) -> u64 {
+    match r {
+        Double => n,
+        Single => u64::from(f64::from_bits(n).nearest::<f32>().to_bits()),
+    }
+}
+
+pub fn imm(to: Gpr, n: u64) with Asm {
+    ins(MovImm(to, n))
+}
+
+pub fn copy(to: Gpr, from: Gpr) with Asm {
+    if to != from { ins(Mov(Q, to, R(from))) }
+}
+
+// One half of a view: in a register or on the frame, or what `Cx::load` makes of a constant or an
+// address.
+pub enum Half: forget copy {
+    There(Rm),
+    Made(Val),
+}
+
+// Puts `a` in `x` and `b` in `y`, either of which may be the other, by way of `Rcx`.
+fn both(x: Gpr, y: Gpr, a: Gpr, b: Gpr) with Asm {
+    if b == x && a == y {
+        copy(Rcx, a);
+        copy(y, b);
+        copy(x, Rcx)
+    } else if b == x {
+        copy(y, b);
+        copy(x, a)
+    } else {
+        copy(x, a);
+        copy(y, b)
+    }
+}
+
+// Puts a condition's truth, 0 or 1, in the low byte of `to`, by way of `Rcx`.
+pub fn set(to: Gpr, t: Truth) with Asm {
+    match t {
+        Is(c) => ins(Set(c, to)),
+        Truth::Both(a, b) | Truth::Any(a, b) => {
+            ins(Set(a, to));
+            ins(Set(b, Rcx));
+            let o = if t is Truth::Both(_, _) { Alu::And } else { Alu::Or };
+            ins(Ins::Alu(o, D, to, R(Rcx)))
+        },
+    }
+}
+
+// Jumps to `to` where `t` holds.
+pub fn jump_if(t: Truth, to: Mark) with Asm {
+    match t {
+        Is(c) => ins(JumpIf(c, to)),
+        Truth::Any(a, b) => {
+            ins(JumpIf(a, to));
+            ins(JumpIf(b, to))
+        },
+        Truth::Both(a, b) => {
+            let past = mark();
+            ins(JumpIf(a.not(), past));
+            ins(JumpIf(b, to));
+            bind(past)
+        },
+    }
+}
+
+// Where a register is in `Held`.
+pub fn bit(g: Gpr) -> u64 {
+    walk::bit(g.number())
+}
+
+pub fn float_bit(x: Xmm) -> u64 {
+    walk::float_bit(x.0)
+}
+
+// The registers of `home` that the frame has too, as in `Held`.
+pub fn registers(home: Home<Gpr, Xmm>) -> u64 {
+    walk::registers(home.named(|g| g.number(), |x| x.0))
+}
+
+// Where on the frame what is at `home` is, if it is there.
+fn framed(home: Home<Gpr, Xmm>) -> Option<u32> {
+    match home {
+        OnFrame(at) | AlsoGpr(_, at) | AlsoTwo(_, _, at) | AlsoReal(_, at, _) => Some(at),
+        _ => None,
+    }
+}
+
+// The registers `regs` hold from here on what the frame has.
+pub fn now(regs: u64) with Asm {
+    let h = held();
+    hold(Held { regs: h.regs | regs, ..h })
+}
+
+impl Cx {
+    // The home of `v` for the instruction being written.
+    pub fn placed(self, v: Val) -> Home<Gpr, Xmm> with Panic {
+        home(self.plan.home_at(v, self.at))
+    }
+
+    // Where `v` is here: what is on the frame and in a register is there or on the frame alone.
+    pub fn home(self, v: Val) -> Home<Gpr, Xmm> with Asm, Panic {
+        match self.placed(v) {
+            AlsoGpr(g, at) => if held().regs & bit(g) != 0 { InGpr(g) } else { OnFrame(at) },
+            AlsoTwo(a, b, at) => {
+                let all = bit(a) | bit(b);
+                if held().regs & all == all { InTwo(a, b) } else { OnFrame(at) }
+            },
+            AlsoReal(x, at, _) => if held().regs & float_bit(x) != 0 {
+                InReal(x)
+            } else {
+                OnFrame(at)
+            },
+            home => home,
+        }
+    }
+
+    // The same of what is to be read in a register, which one that it has is read back for.
+    pub fn fresh(self, v: Val) -> Home<Gpr, Xmm> with Asm, Panic {
+        let home = self.home(v);
+        let OnFrame(_) = home else { return home };
+        if held().still { return home };
+        match self.placed(v) {
+            AlsoGpr(g, at) => {
+                ins(Mov(Q, g, M(self.frame(at))));
+                now(bit(g));
+                InGpr(g)
+            },
+            AlsoReal(x, at, vector) => {
+                let m = self.frame(at);
+                ins(if vector { Ins::Whole(x, m) } else { FMov(Double, x, F(m)) });
+                now(float_bit(x));
+                InReal(x)
+            },
+            _ => home,
+        }
+    }
+
+    // `at` bytes into the frame.
+    pub fn frame(self, at: u32) -> Addr {
+        let at = at.wrap::<i32>();
+        if !self.plan.anchored || 16 < self.plan.align {
+            return At { base: Rsp, disp: at -% (self.plan.size -% self.plan.low).wrap::<i32>() }
+        };
+        let pushed = self.plan.kept.count_ones() *% 8;
+        At { base: Rbp, disp: at -% (self.plan.size +% pushed).wrap::<i32>() }
+    }
+
+    // The symbol of the runtime's `g`.
+    pub fn runtime(self, g: Rt) -> Sym with Asm {
+        outside(g.prefix(self.m.library), g.sig().name)
+    }
+
+    // The frame's place of `v`, a value that has one: a vector, or one held nowhere else.
+    pub fn spot(self, v: Val) -> Addr with Panic {
+        match v {
+            // Of code nothing reaches: anything that can be read.
+            Val::Undef => At { base: Rsp, disp: 0 },
+            _ => match self.placed(v) {
+                OnFrame(at) | AlsoGpr(_, at) | AlsoTwo(_, _, at) | AlsoReal(_, at, _) => self.frame(
+                    at,
+                ),
+                _ => Panic.panic("a value on the frame"),
+            },
+        }
+    }
+
+    // Copies the scalar or view `v`, held as `r`, to where the value or the variable `to` is.
+    pub fn assign(self, to: Val, r: Rep, v: Val) with Asm, Panic {
+        let home = self.placed(to);
+        if self.homed(v) {
+            let was = self.placed(v);
+            if let (Some(a), Some(b)) = (framed(home), framed(was)) {
+                if a == b {
+                    // It is there already, if in no register but the one that both have.
+                    let h = held();
+                    hold(Held { regs: h.regs & !(registers(home) & !registers(was)), ..h });
+                    return
+                }
+            }
+        };
+        match home {
+            _ if v is Val::Undef => (),
+            AlsoGpr(g, _) => {
+                self.load(v, width(r), g);
+                return self.put(to, g)
+            },
+            AlsoTwo(x, y, _) => {
+                self.load_two(v, x, y);
+                return self.put_two(to, x, y)
+            },
+            AlsoReal(x, _, _) => {
+                self.load_real(v, real(r), x);
+                return self.put_real(to, real(r), x)
+            },
+            _ => (),
+        };
+        match (r, home) {
+            (_, Nowhere) => (),
+            _ if v is Val::Undef => (),
+            (Rep::View, _) => {
+                if let InTwo(x, y) = home { return self.load_two(v, x, y) };
+                // Both are read before either is written: they may be on their way to each other.
+                let (a, b) = (self.read_half(v, false, Rax), self.read_half(v, true, Rcx));
+                ins(MovTo(Q, self.spot(to), a));
+                ins(MovTo(Q, self.spot(to).plus(8), b))
+            },
+            (Rep::F32 | Rep::F64, InReal(x)) => self.load_real(v, real(r), x),
+            (Rep::F32 | Rep::F64, _) => {
+                self.load_real(v, real(r), Xmm(0));
+                ins(FMovTo(real(r), self.spot(to), Xmm(0)))
+            },
+            (_, InGpr(g)) => self.load(v, width(r), g),
+            _ => {
+                let w = width(r);
+                match small(v, w) {
+                    Some(k) => ins(MovImmTo(Q, self.spot(to), k)),
+                    None => ins(MovTo(Q, self.spot(to), self.read(v, w, Rax))),
+                }
+            },
+        }
+    }
+
+    // The memory at address `v`, which `by` holds where nothing else does.
+    pub fn at(self, v: Val, by: Gpr) -> Addr with Asm, Panic {
+        match v {
+            Val::Slot(s) if !self.plan.is_variable(s) => return self.frame(self.plan.slot(s)),
+            // Past the length the text's bytes start.
+            Val::Text(t) => return Named(self.names.text(t), 8),
+            Val::Global(g) => return Named(self.names.global(g), 0),
+            Val::Reg(_) | Val::Param(_) | Val::Slot(_) => match self.fresh(v) {
+                InGpr(g) => return At { base: g, disp: 0 },
+                Past(u, k) => return self.at(u, by).plus(k),
+                Indexed(p, k, scale) => return self.indexed(p, k, scale, by),
+                _ => (),
+            },
+            _ => (),
+        };
+        self.load(v, Q, by);
+        At { base: by, disp: 0 }
+    }
+
+    // The memory `scale` times `k` past the address `p`, by way of `by` where one is in no register.
+    fn indexed(self, p: Val, k: Val, scale: u8, by: Gpr) -> Addr with Asm, Panic {
+        let index = self.read(k, Q, by);
+        match self.base(p) {
+            Some((base, disp)) => Addr::Index { base, index, scale, disp },
+            None if index != by => {
+                self.load(p, Q, by);
+                Addr::Index { base: by, index, scale, disp: 0 }
+            },
+            None => {
+                if scale != 1 {
+                    ins(ShiftImm(Shift::Shl, Q, R(by), scale.trailing_zeros().wrap::<u8>()))
+                };
+                // The index is in `by`, so the address is added from where it is: the frame, since
+                // no register has it.
+                let (p, disp) = self.beneath(p);
+                ins(Ins::Alu(Alu::Add, Q, by, M(self.spot(p))));
+                At { base: by, disp }
+            },
+        }
+    }
+
+    // The address `p` is some bytes past, and how many.
+    fn beneath(self, p: Val) -> (Val, i32) with Panic {
+        if !self.homed(p) { return (p, 0) };
+        let Past(u, k) = self.placed(p) else { return (p, 0) };
+        let (u, j) = self.beneath(u);
+        (u, j +% k)
+    }
+
+    // The register the address `p` is in or `disp` bytes past.
+    fn base(self, p: Val) -> Option<(Gpr, i32)> with Asm, Panic {
+        if !self.homed(p) {
+            let Val::Slot(s) = p else { return None };
+            let At { base, disp } = self.frame(self.plan.slot(s)) else { return None };
+            return Some((base, disp))
+        };
+        match self.fresh(p) {
+            InGpr(g) => Some((g, 0)),
+            Past(u, k) => {
+                let (g, j) = self.base(u)?;
+                Some((g, j +% k))
+            },
+            _ => None,
+        }
+    }
+
+    // Copies `v`, an integer or an address of `w`, to `to`.
+    pub fn load(self, v: Val, w: Width, to: Gpr) with Asm, Panic {
+        match v {
+            Val::Bits(n) => imm(to, masked(n, w)),
+            Val::Null => imm(to, 0),
+            Val::Real(n) => imm(to, real_bits(n, if w == D { Single } else { Double })),
+            Val::Fun(f) => ins(Lea(to, Named(self.names.fun(f), 0))),
+            Val::Runtime(g) => ins(Mov(Q, to, M(Got(self.runtime(g))))),
+            Val::Undef => (),
+            Val::Text(_) | Val::Global(_) => ins(Lea(to, self.at(v, to))),
+            Val::Slot(_) if !self.homed(v) => ins(Lea(to, self.at(v, to))),
+            Val::Reg(_) | Val::Param(_) | Val::Slot(_) => match self.home(v) {
+                InGpr(g) => copy(to, g),
+                OnFrame(at) => ins(Mov(wide(w), to, M(self.frame(at)))),
+                Past(_, _) | Indexed(_, _, _) => ins(Lea(to, self.at(v, to))),
+                InMemory(p) => {
+                    let m = M(self.at(p, to));
+                    ins(if w is B | W { MovZero(w, to, m) } else { Mov(w, to, m) })
+                },
+                InReal(x) => ins(ToBits(wide(w), to, x)),
+                _ => Panic.panic("a value with a home"),
+            },
+        }
+    }
+
+    // Whether `v` is a value or a variable, which has a home, and no constant or address.
+    fn homed(self, v: Val) -> Bool with Panic {
+        match v {
+            Val::Reg(_) | Val::Param(_) => true,
+            Val::Slot(s) => self.plan.is_variable(s),
+            _ => false,
+        }
+    }
+
+    // `v` in a register: its own, or `by`.
+    pub fn read(self, v: Val, w: Width, by: Gpr) -> Gpr with Asm, Panic {
+        if self.homed(v) { if let InGpr(g) = self.fresh(v) { return g } };
+        self.load(v, w, by);
+        by
+    }
+
+    // `v` as the operand that may be memory, by way of `by` where it is neither.
+    pub fn either(self, v: Val, w: Width, by: Gpr) -> Rm with Asm, Panic {
+        if self.homed(v) {
+            match self.home(v) {
+                InGpr(g) => return R(g),
+                OnFrame(at) => return M(self.frame(at)),
+                InMemory(p) => return M(self.at(p, by)),
+                _ => (),
+            }
+        };
+        self.load(v, w, by);
+        R(by)
+    }
+
+    // The memory that `v` is still in, by way of `by`.
+    pub fn in_memory(self, v: Val, by: Gpr) -> Option<Addr> with Asm, Panic {
+        if !self.homed(v) { return None };
+        if let InMemory(p) = self.placed(v) { Some(self.at(p, by)) } else { None }
+    }
+
+    // Copies `v`, of `w`, to `to`, with nothing but its sign or zeros above it.
+    pub fn extend(self, v: Val, w: Width, signed: Bool, to: Gpr) with Asm, Panic {
+        if let Val::Bits(n) = v {
+            let n = masked(n, w);
+            let up = 64 -% bits(w);
+            let n = if signed && w != Q { (n << up).wrap::<i64>() >> up } else { n.wrap::<i64>() };
+            return imm(to, n.wrap::<u64>())
+        };
+        let from = self.either(v, w, to);
+        extend(w, signed, to, from)
+    }
+
+    // Whether reading `v` reads register `g`.
+    pub fn reads(self, v: Val, g: Gpr) -> Bool with Panic {
+        self.homed(v)
+            && match self.placed(v) {
+                InGpr(h) | AlsoGpr(h, _) => h == g,
+                InTwo(a, b) | AlsoTwo(a, b, _) => a == g || b == g,
+                Past(u, _) | InMemory(u) => self.reads(u, g),
+                Indexed(p, k, _) | Apart(p, k) => self.reads(p, g) || self.reads(k, g),
+                _ => false,
+            }
+    }
+
+    // The register to make `d` in, by an instruction that writes it before it reads `b`: its own,
+    // or `Rax`.
+    pub fn target(self, d: Reg, b: Val) -> Gpr with Panic {
+        match self.placed(Val::Reg(d)) {
+            InGpr(g) | AlsoGpr(g, _) if !self.reads(b, g) => g,
+            _ => Rax,
+        }
+    }
+
+    // The operands of what `d` is and which may be either way round, so that the first may be made
+    // into it in `d`'s own register.
+    pub fn ordered(self, d: Reg, a: Val, b: Val) -> (Val, Val) with Panic {
+        // The second may be in memory.
+        if self.homed(a) && self.placed(a) is InMemory(_) { return (b, a) };
+        match self.placed(Val::Reg(d)) {
+            InGpr(g) | AlsoGpr(g, _) if self.reads(b, g) && !self.reads(a, g) => (b, a),
+            InReal(x) | AlsoReal(x, _, _) if self.in_xmm(b) == Some(x) => (b, a),
+            _ => (a, b),
+        }
+    }
+
+    // The place on the frame that `a` and `d` share.
+    pub fn in_place(self, d: Reg, a: Val) -> Option<Addr> with Asm, Panic {
+        if !self.homed(a) { return None };
+        match (self.home(Val::Reg(d)), self.home(a)) {
+            (OnFrame(x), OnFrame(y)) if x == y => Some(self.frame(x)),
+            _ => None,
+        }
+    }
+
+    // The register of the floats' that is `v`'s, whether it is there now or not.
+    pub fn in_xmm(self, v: Val) -> Option<Xmm> with Panic {
+        if !self.homed(v) { return None };
+        if let InReal(x) | AlsoReal(x, _, _) = self.placed(v) { Some(x) } else { None }
+    }
+
+    // `target` of a float or a vector: its own register, or `Xmm0`.
+    pub fn target_real(self, d: Reg, b: Val) -> Xmm with Panic {
+        match self.in_xmm(Val::Reg(d)) {
+            Some(x) if self.in_xmm(b) != Some(x) => x,
+            _ => Xmm(0),
+        }
+    }
+
+    // Whether `d` is made of `a` and `a`, both in its own register.
+    pub fn is_square(self, d: Reg, a: Val, b: Val) -> Bool with Panic {
+        a == b
+            && self.homed(a)
+            && match (self.placed(Val::Reg(d)), self.placed(a)) {
+                (InGpr(x), InGpr(y)) => x == y,
+                (InReal(x), InReal(y)) => x == y,
+                _ => false,
+            }
+    }
+
+    pub fn write(self, d: Reg, from: Gpr) with Asm, Panic {
+        self.put(Val::Reg(d), from)
+    }
+
+    // Copies `from` to where the value or the variable `to` is.
+    fn put(self, to: Val, from: Gpr) with Asm, Panic {
+        match self.placed(to) {
+            InGpr(g) => copy(g, from),
+            OnFrame(at) => ins(MovTo(Q, self.frame(at), from)),
+            AlsoGpr(g, at) => {
+                copy(g, from);
+                ins(MovTo(Q, self.frame(at), g));
+                now(bit(g))
+            },
+            Nowhere => (),
+            _ => Panic.panic("an integer in a register"),
+        }
+    }
+
+    pub fn write_truth(self, d: Reg, t: Truth) with Asm, Panic {
+        match self.placed(Val::Reg(d)) {
+            InGpr(g) => set(g, t),
+            Nowhere => (),
+            _ => {
+                set(Rax, t);
+                self.write(d, Rax)
+            },
+        }
+    }
+
+    // Half of the view `v`.
+    pub fn half(self, v: Val, second: Bool) -> Half with Asm, Panic {
+        match v {
+            Val::Undef => There(R(Rax)),
+            _ => match self.placed(v) {
+                InTwo(a, b) => There(R(if second { b } else { a })),
+                AlsoTwo(a, b, at) => {
+                    let g = if second { b } else { a };
+                    if held().regs & bit(g) != 0 { return There(R(g)) };
+                    There(M(self.frame(if second { at +% 8 } else { at })))
+                },
+                OnFrame(at) => There(M(self.frame(if second { at +% 8 } else { at }))),
+                Apart(p, n) => {
+                    let u = if second { n } else { p };
+                    if !self.homed(u) { return Made(u) };
+                    match self.home(u) {
+                        InGpr(g) => There(R(g)),
+                        OnFrame(at) => There(M(self.frame(at))),
+                        _ => Made(u),
+                    }
+                },
+                _ => Panic.panic("a view has two halves"),
+            },
+        }
+    }
+
+    // Copies one half of the view `v` to `to`, by way of no other register.
+    pub fn load_half(self, v: Val, second: Bool, to: Gpr) with Asm, Panic {
+        match self.half(v, second) {
+            There(R(g)) => copy(to, g),
+            There(m) => ins(Mov(Q, to, m)),
+            Made(u) => self.load(u, Q, to),
+        }
+    }
+
+    // One half of the view `v` in a register: its own, or `by`.
+    pub fn read_half(self, v: Val, second: Bool, by: Gpr) -> Gpr with Asm, Panic {
+        if let There(R(g)) = self.half(v, second) { return g };
+        self.load_half(v, second, by);
+        by
+    }
+
+    // Copies the view `v` to `x` and `y`, either of which may be where the other's half is, by way
+    // of `Rcx`.
+    pub fn load_two(self, v: Val, x: Gpr, y: Gpr) with Asm, Panic {
+        let from = |second: Bool, g: Gpr| match self.half(v, second) {
+            There(R(h)) => h == g,
+            There(_) => false,
+            Made(u) => self.reads(u, g),
+        };
+        let (from_x, from_y) = (from(true, x), from(false, y));
+        if from_x && from_y {
+            self.load_half(v, false, Rcx);
+            self.load_half(v, true, y);
+            copy(x, Rcx)
+        } else if from_x {
+            self.load_half(v, true, y);
+            self.load_half(v, false, x)
+        } else {
+            self.load_half(v, false, x);
+            self.load_half(v, true, y)
+        }
+    }
+
+    // The registers to make the view `d` in: its own, or two that are no value's.
+    pub fn target_two(self, d: Reg) -> (Gpr, Gpr) with Panic {
+        match self.placed(Val::Reg(d)) {
+            InTwo(x, y) | AlsoTwo(x, y, _) => (x, y),
+            _ => (Rax, Rcx),
+        }
+    }
+
+    // Writes the view `d` from two registers that are no other value's.
+    pub fn write_two(self, d: Reg, a: Gpr, b: Gpr) with Asm, Panic {
+        self.put_two(Val::Reg(d), a, b)
+    }
+
+    fn put_two(self, to: Val, a: Gpr, b: Gpr) with Asm, Panic {
+        match self.placed(to) {
+            InTwo(x, y) => both(x, y, a, b),
+            AlsoTwo(x, y, at) => {
+                both(x, y, a, b);
+                ins(MovTo(Q, self.frame(at), x));
+                ins(MovTo(Q, self.frame(at +% 8), y));
+                now(bit(x) | bit(y))
+            },
+            OnFrame(at) => {
+                ins(MovTo(Q, self.frame(at), a));
+                ins(MovTo(Q, self.frame(at +% 8), b))
+            },
+            Nowhere => (),
+            _ => Panic.panic("a view has two halves"),
+        }
+    }
+
+    // Copies the float `v` to `to`, by way of `Rax` where it is a constant.
+    pub fn load_real(self, v: Val, r: Real, to: Xmm) with Asm, Panic {
+        match v {
+            Val::Real(0) => ins(Ins::Packed(PXor, to, X(to))),
+            Val::Real(n) => {
+                imm(Rax, real_bits(n, r));
+                ins(FromBits(if r == Single { D } else { Q }, to, Rax))
+            },
+            Val::Undef => (),
+            _ => {
+                let from = self.either_real(v, r, to);
+                match from {
+                    X(x) if x == to => (),
+                    _ => ins(FMov(r, to, from)),
+                }
+            },
+        }
+    }
+
+    pub fn either_real(self, v: Val, r: Real, by: Xmm) -> Xm with Asm, Panic {
+        if self.homed(v) {
+            match self.home(v) {
+                InReal(x) => return X(x),
+                OnFrame(at) => return F(self.frame(at)),
+                InMemory(p) => return F(self.at(p, R11)),
+                _ => (),
+            }
+        };
+        self.load_real(v, r, by);
+        X(by)
+    }
+
+    // `v` in a register: its own, or `by`.
+    pub fn read_real(self, v: Val, r: Real, by: Xmm) -> Xmm with Asm, Panic {
+        if self.homed(v) { if let InReal(x) = self.fresh(v) { return x } };
+        match self.either_real(v, r, by) {
+            X(x) => x,
+            F(m) => {
+                ins(FMov(r, by, F(m)));
+                by
+            },
+        }
+    }
+
+    pub fn write_real(self, d: Reg, r: Real, from: Xmm) with Asm, Panic {
+        self.put_real(Val::Reg(d), r, from)
+    }
+
+    fn put_real(self, to: Val, r: Real, from: Xmm) with Asm, Panic {
+        match self.placed(to) {
+            InReal(x) => if x != from { ins(FMov(r, x, X(from))) },
+            OnFrame(at) => ins(FMovTo(r, self.frame(at), from)),
+            AlsoReal(x, at, _) => {
+                if x != from { ins(FMov(r, x, X(from))) };
+                ins(FMovTo(r, self.frame(at), x));
+                now(float_bit(x))
+            },
+            Nowhere => (),
+            _ => Panic.panic("a float in a register"),
+        }
+    }
+
+    // Whether nothing reads `d`.
+    pub fn unread(self, d: Reg) -> Bool with Panic {
+        self.placed(Val::Reg(d)) is Nowhere
+    }
+}
+
+// Copies `from`, of `w`, to all of `to`, with its sign or zeros above it.
+pub fn extend(w: Width, signed: Bool, to: Gpr, from: Rm) with Asm {
+    match w {
+        Q => match from {
+            R(g) => copy(to, g),
+            _ => ins(Mov(Q, to, from)),
+        },
+        D if !signed => ins(Mov(D, to, from)),
+        _ if signed => ins(MovSign(w, Q, to, from)),
+        _ => ins(MovZero(w, to, from)),
+    }
+}

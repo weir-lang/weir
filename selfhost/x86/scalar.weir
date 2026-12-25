@@ -1,0 +1,308 @@
+// The operations on integers, each on fixed registers: `Rax` is the first operand and the result,
+// `Rcx` the second, `Rdx` and `R11` are lost. `x86::select` writes the common ones shorter and
+// `x86::lanes` applies all of them to a vector lane by lane, so each is said once.
+//
+// An operand says nothing above its own bits, nor does a result.
+use native::mir::{Bin, Test, Trap, Un};
+use x86::hold::{Truth, bits, extend, imm, ones, wide};
+use x86::ins::{Alu, Asm, Cond, Gpr, Ins, One, Rm, Shift, Width};
+
+// `Rax` and `Rcx` with nothing but their signs or zeros above `w`, for what reads all of 4 bytes.
+fn widen(w: Width, signed: Bool) with Asm {
+    if w is B | W {
+        extend(w, signed, Rax, R(Rax));
+        extend(w, signed, Rcx, R(Rcx))
+    }
+}
+
+fn alu(o: Alu, w: Width) with Asm {
+    ins(Ins::Alu(o, w, Rax, R(Rcx)))
+}
+
+// The instruction of an operation whose result's low bits depend on its operands' low bits alone.
+pub fn plain(o: Bin) -> Option<Alu> {
+    match o {
+        Bin::Add | FitAddS | FitAddU => Some(Alu::Add),
+        Bin::Sub | FitSubS | FitSubU => Some(Alu::Sub),
+        Bin::And => Some(Alu::And),
+        Bin::Or => Some(Alu::Or),
+        Bin::Xor => Some(Alu::Xor),
+        _ => None,
+    }
+}
+
+// Shifts `Rax` by `cl`.
+fn shift(o: Shift, w: Width) with Asm {
+    ins(Ins::Shift(o, w, R(Rax)))
+}
+
+pub fn binary(o: Bin, w: Width) with Asm {
+    if let Some(a) = plain(o) { return alu(a, wide(w)) };
+    match o {
+        Bin::Mul | FitMulS | FitMulU => ins(Ins::Mul(wide(w), Rax, R(Rcx))),
+        Bin::DivS | RemS => {
+            widen(w, true);
+            ins(Sign(wide(w)));
+            ins(Ins::One(One::DivS, wide(w), R(Rcx)));
+            if o is RemS { ins(Mov(Q, Rax, R(Rdx))) }
+        },
+        Bin::DivU | RemU => {
+            widen(w, false);
+            imm(Rdx, 0);
+            ins(Ins::One(One::DivU, wide(w), R(Rcx)));
+            if o is RemU { ins(Mov(Q, Rax, R(Rdx))) }
+        },
+        Bin::Shl => shift(Shift::Shl, wide(w)),
+        ShrS => shift(Sar, w),
+        ShrU => shift(Shr, w),
+        RotateLeft => shift(Rol, w),
+        RotateRight => shift(Ror, w),
+        MulHighS | MulHighU => {
+            let signed = o is MulHighS;
+            widen(w, signed);
+            if w is B | W {
+                ins(Ins::Mul(D, Rax, R(Rcx)));
+                return ins(ShiftImm(Shr, D, R(Rax), bits(w).wrap::<u8>()))
+            };
+            ins(Ins::One(if signed { One::MulS } else { One::MulU }, w, R(Rcx)));
+            ins(Mov(Q, Rax, R(Rdx)))
+        },
+        SatAddU | SatSubU => {
+            let add = o is SatAddU;
+            alu(if add { Alu::Add } else { Alu::Sub }, w);
+            imm(Rcx, if add { u64::MAX } else { 0 });
+            ins(MovIf(Below, wide(w), Rax, R(Rcx)))
+        },
+        SatAddS | SatSubS => {
+            // Past the end the first operand is nearest to: all ones but the sign, flipped where
+            // it is negative.
+            extend(w, true, Rdx, R(Rax));
+            ins(ShiftImm(Sar, Q, R(Rdx), 63));
+            imm(R11, ones(bits(w) -% 1));
+            ins(Ins::Alu(Alu::Xor, Q, Rdx, R(R11)));
+            alu(if o is SatAddS { Alu::Add } else { Alu::Sub }, w);
+            ins(MovIf(Overflow, wide(w), Rax, R(Rdx)))
+        },
+        CarrylessMul => {
+            // The first operand moved up a bit a turn, added without carries where the second
+            // has that bit.
+            let turn = mark();
+            ins(Mov(Q, R11, R(Rax)));
+            imm(Rax, 0);
+            bind(turn);
+            imm(Rdx, 0);
+            ins(ShiftImm(Shr, Q, R(Rcx), 1));
+            ins(MovIf(Below, Q, Rdx, R(R11)));
+            ins(Ins::Alu(Alu::Xor, Q, Rax, R(Rdx)));
+            ins(Ins::Alu(Alu::Add, Q, R11, R(R11)));
+            ins(Ins::Test(Q, Rcx, Rcx));
+            ins(JumpIf(NotEqual, turn))
+        },
+        _ => ins(Ins::Trap),
+    }
+}
+
+// `Rax` divided by the constant `n`, neither 0 nor 1, with no division: the register its quotient is
+// in then, or, where `rest`, its remainder. None where it takes one after all.
+pub fn divided(w: Width, signed: Bool, rest: Bool, n: u64) -> Option<Gpr> with Asm, Panic {
+    let sort = bits(w);
+    let n = n & ones(sort);
+    // One below zero is rare.
+    if n < 2 || signed && n >> (sort - 1) == 1 { return None };
+    let power = n.trailing_zeros();
+    if n.count_ones() == 1 {
+        if !signed {
+            if rest {
+                imm(Rcx, n -% 1);
+                ins(Ins::Alu(Alu::And, Q, Rax, R(Rcx)))
+            } else {
+                ins(ShiftImm(Shr, w, R(Rax), power.wrap::<u8>()))
+            };
+            return Some(Rax)
+        };
+        // Toward zero: one less than the divisor is added below zero.
+        extend(w, true, Rax, R(Rax));
+        ins(Mov(Q, Rdx, R(Rax)));
+        ins(ShiftImm(Sar, Q, R(Rdx), 63));
+        ins(ShiftImm(Shr, Q, R(Rdx), (64 -% power).wrap::<u8>()));
+        ins(Ins::Alu(Alu::Add, Q, Rax, R(Rdx)));
+        if rest {
+            imm(Rcx, n -% 1);
+            ins(Ins::Alu(Alu::And, Q, Rax, R(Rcx)));
+            ins(Ins::Alu(Alu::Sub, Q, Rax, R(Rdx)))
+        } else {
+            ins(ShiftImm(Sar, Q, R(Rax), power.wrap::<u8>()))
+        };
+        return Some(Rax)
+    };
+    // The number times 1 over `n`, a factor of 64 bits past the point and `up` more: 2 to the
+    // `up` is the greatest power below `n`. For one of 4 bytes 64 are enough.
+    extend(w, signed, Rax, R(Rax));
+    let up = if w == Q { 63 - n.leading_zeros().wrap::<u32>() } else { 0 };
+    let (by, more) = inverse(n, up);
+    let plain = w != Q || power != 0 || more <= 1 << up;
+    // The number itself is asked for again but where its quotient is all there is to the product.
+    if signed || rest || !plain { ins(Mov(Q, R11, R(Rax))) };
+    if signed {
+        // Half the factor does where it is near enough for 63 bits, and has no top bit.
+        if up != 0 {
+            let (half, more) = inverse(n, up - 1);
+            if more < 1 << up {
+                by = half;
+                up -= 1
+            }
+        };
+        imm(Rcx, by);
+        ins(Ins::One(One::MulS, Q, R(Rcx)));
+        // A factor whose top bit is set was taken as itself less 2 to the 64.
+        if by >> 63 == 1 { ins(Ins::Alu(Alu::Add, Q, Rdx, R(R11))) };
+        if up != 0 { ins(ShiftImm(Sar, Q, R(Rdx), up.wrap::<u8>())) };
+        // What is rounded down is one too little below zero.
+        ins(Mov(Q, Rax, R(R11)));
+        ins(ShiftImm(Shr, Q, R(Rax), 63));
+        ins(Ins::Alu(Alu::Add, Q, Rax, R(Rdx)))
+    } else if w == Q && power != 0 {
+        // What is left of the number without the divisor's zeros has bits to spare.
+        let up = up - power.wrap::<u32>();
+        let (by, _) = inverse(n >> power, up);
+        ins(ShiftImm(Shr, Q, R(Rax), power.wrap::<u8>()));
+        imm(Rcx, by);
+        ins(Ins::One(One::MulU, Q, R(Rcx)));
+        if up != 0 { ins(ShiftImm(Shr, Q, R(Rdx), up.wrap::<u8>())) };
+        if !rest { return Some(Rdx) };
+        ins(Mov(Q, Rax, R(Rdx)))
+    } else if plain {
+        imm(Rcx, by);
+        ins(Ins::One(One::MulU, Q, R(Rcx)));
+        if up != 0 { ins(ShiftImm(Shr, Q, R(Rdx), up.wrap::<u8>())) };
+        if !rest { return Some(Rdx) };
+        ins(Mov(Q, Rax, R(Rdx)))
+    } else {
+        // The factor has 65 bits, the top one the number itself: half of what is left is added,
+        // so nothing is lost.
+        let (by, _) = inverse(n, up + 1);
+        imm(Rcx, by);
+        ins(Ins::One(One::MulU, Q, R(Rcx)));
+        ins(Mov(Q, Rax, R(R11)));
+        ins(Ins::Alu(Alu::Sub, Q, Rax, R(Rdx)));
+        ins(ShiftImm(Shr, Q, R(Rax), 1));
+        ins(Ins::Alu(Alu::Add, Q, Rax, R(Rdx)));
+        ins(ShiftImm(Shr, Q, R(Rax), up.wrap::<u8>()))
+    };
+    if rest {
+        // The number less the quotient times `n`.
+        match i32::try_from(n) {
+            Some(k) => ins(MulImm(Q, Rax, R(Rax), k)),
+            None => {
+                imm(Rcx, n);
+                ins(Ins::Mul(Q, Rax, R(Rcx)))
+            },
+        };
+        ins(Ins::Alu(Alu::Sub, Q, R11, R(Rax)));
+        return Some(R11)
+    };
+    Some(Rax)
+}
+
+// 2 to the `64 + up` over `n`, no power of 2, rounded up, its low 64 bits; and by how much that times
+// `n` is more. Where that is past 2 to the `up`, some number of 64 bits times it is a whole too
+// large.
+fn inverse(n: u64, up: u32) -> (u64, u64) with Panic {
+    let (quotient, rest) = (0u64, 1u64);
+    for _ in 0..64 + up {
+        let more = rest >> 63 == 1;
+        rest = rest *% 2;
+        quotient = quotient *% 2;
+        if more || n <= rest {
+            rest = rest -% n;
+            quotient |= 1
+        }
+    };
+    (quotient +% 1, n -% rest)
+}
+
+pub fn unary(o: Un, w: Width) with Asm {
+    match o {
+        Un::Not => ins(Ins::One(One::Not, wide(w), R(Rax))),
+        SwapBytes => match w {
+            B => (),
+            W => ins(ShiftImm(Rol, W, R(Rax), 8)),
+            _ => ins(Ins::Swap(w, Rax)),
+        },
+        LeadingZeros => {
+            extend(w, false, Rax, R(Rax));
+            let last = bits(w) -% 1;
+            ins(HighBit(Q, Rax, R(Rax)));
+            // Of zero, what the last line makes the width of.
+            imm(Rcx, u64::from(2 *% bits(w) -% 1));
+            ins(MovIf(Cond::Equal, D, Rax, R(Rcx)));
+            ins(AluImm(Alu::Xor, D, R(Rax), last.wrap::<i32>()))
+        },
+        TrailingZeros => {
+            extend(w, false, Rax, R(Rax));
+            ins(LowBit(Q, Rax, R(Rax)));
+            imm(Rcx, u64::from(bits(w)));
+            ins(MovIf(Cond::Equal, D, Rax, R(Rcx)))
+        },
+        CountOnes => {
+            // Each two bits as their count, then each four, then each eight; the product's top
+            // byte is the sum of them. `popcnt` is not every x86-64's.
+            extend(w, false, Rax, R(Rax));
+            ins(Mov(Q, Rcx, R(Rax)));
+            ins(ShiftImm(Shr, Q, R(Rcx), 1));
+            imm(Rdx, 0x5555_5555_5555_5555);
+            ins(Ins::Alu(Alu::And, Q, Rcx, R(Rdx)));
+            ins(Ins::Alu(Alu::Sub, Q, Rax, R(Rcx)));
+            imm(Rdx, 0x3333_3333_3333_3333);
+            ins(Mov(Q, Rcx, R(Rax)));
+            ins(Ins::Alu(Alu::And, Q, Rcx, R(Rdx)));
+            ins(ShiftImm(Shr, Q, R(Rax), 2));
+            ins(Ins::Alu(Alu::And, Q, Rax, R(Rdx)));
+            ins(Ins::Alu(Alu::Add, Q, Rax, R(Rcx)));
+            ins(Mov(Q, Rcx, R(Rax)));
+            ins(ShiftImm(Shr, Q, R(Rcx), 4));
+            ins(Ins::Alu(Alu::Add, Q, Rax, R(Rcx)));
+            imm(Rdx, 0x0F0F_0F0F_0F0F_0F0F);
+            ins(Ins::Alu(Alu::And, Q, Rax, R(Rdx)));
+            imm(Rdx, 0x0101_0101_0101_0101);
+            ins(Ins::Mul(Q, Rax, R(Rdx)));
+            ins(ShiftImm(Shr, Q, R(Rax), 56))
+        },
+        _ => ins(Ins::Trap),
+    }
+}
+
+// Where `Rax` compared with `Rcx`, or what `Cmp` compared, is as `o` says, `o` one of integers.
+pub fn truth(o: Test) -> Truth {
+    Is(match o {
+        Test::Ne => NotEqual,
+        LtS => Cond::Less,
+        LeS => LessEq,
+        LtU => Below,
+        LeU => BelowEq,
+        _ => Cond::Equal,
+    })
+}
+
+// The result that wraps, in `Rax`; where the flags say it did not fit.
+pub fn trap(o: Trap, w: Width) -> Cond with Asm {
+    match o {
+        AddS | AddU => alu(Alu::Add, w),
+        SubS | SubU => alu(Alu::Sub, w),
+        MulS if w != B => ins(Ins::Mul(w, Rax, R(Rcx))),
+        MulS => ins(Ins::One(One::MulS, w, R(Rcx))),
+        MulU => ins(Ins::One(One::MulU, w, R(Rcx))),
+    };
+    flag(o)
+}
+
+pub fn flag(o: Trap) -> Cond {
+    if o is AddU | SubU { Below } else { Overflow }
+}
+
+// The lesser or the greater of `Rax` and `Rcx`, as `past` says of the first against the second
+// where the second is the one.
+pub fn pick(past: Cond, w: Width) with Asm {
+    ins(Ins::Alu(Cmp, w, Rax, R(Rcx)));
+    ins(MovIf(past, wide(w), Rax, R(Rcx)))
+}

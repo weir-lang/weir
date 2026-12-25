@@ -1,0 +1,291 @@
+// The backend against `native::model`: the machine's code of a program does what the program says,
+// on a machine that loses what each call may lose.
+//
+//   weir test --native selfhost/x86/same_test.weir
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose};
+use std::result::{catch};
+use std::test::{assert, assert_eq_ref};
+use many::{Alone};
+use native::drawn::{Kinds, divided, knot, program};
+use native::mir::{Bin, Build, FunId, Inst, Mir, Rep, Rt, Test, Val, bin, load, past, select, test};
+use native::mir::{within};
+use native::model::{World, run};
+use opt::program::{shortened};
+use machine::place::{Plan};
+use machine::program::{Names};
+use x86::abi::{REGISTERS};
+use x86::hold::{Cx};
+use x86::machine;
+use x86::machine::{Listed, Listing};
+use x86::scan::{Scan};
+use x86::select::{function};
+
+// The machine's code of `m`, whose symbols are its functions, its texts and its globals.
+fn listed(m: &Mir) -> Listing with Alloc {alloc: tail}, Panic {
+    let texts = m.funs.len().wrap::<u32>();
+    let globals = texts + m.texts.len().wrap::<u32>();
+    let l = Listing::new(globals + m.globals.len().wrap::<u32>());
+    // Some with their frames as a debugger wants them.
+    let plan = Plan::new(REGISTERS, m.code.len() % 4 == 0);
+    for f in m.funs.iter() {
+        {
+            with Scan;
+            plan.make(m, *f)
+        };
+        l.begin(plan.labels);
+        with Listed(&mut l);
+        function(Cx { m, f: *f, plan: &plan, names: Names { texts, globals }, imports: &[] })
+    }
+    l
+}
+
+// Holds the code of `m` to what `w` says that it does.
+fn same(m: &Mir, f: FunId, w: &World) with Alloc {alloc: tail}, Panic {
+    let l = listed(m);
+    let ran = catch(|| {
+        let v = World::new(m, false);
+        v.left = 1_000_000;
+        machine::run(m, &l, &mut v, usize::from(f.0));
+        v
+    });
+    let v = match ran {
+        Ok(v) => v,
+        Err(why) => Panic.panic(why),
+    };
+    assert_eq_ref(&v.heard, &w.heard);
+    assert(w.agrees(&v), "the globals differ")
+}
+
+// Holds the code of `m` to what `m` does, as it is and made shorter; whether that is anything.
+fn held(m: Mir, f: FunId) -> Bool with Lock portable, Alloc {alloc: tail} portable, Panic portable {
+    let w = catch(|| {
+        let w = World::new(&m, true);
+        let floor = w.free;
+        run(&m, &mut w, f, &[], floor);
+        w
+    });
+    let Ok(w) = w else { return false };
+    same(&m, f, &w);
+    {
+        with Alone;
+        shortened(&mut m, Some(f))
+    };
+    same(&m, f, &w);
+    true
+}
+
+// How many of `count` programs drawn from `seed` say something.
+fn all(seed: u64, count: usize, kinds: Kinds) -> usize with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    with XoshiroRandom(Xoshiro::seed(seed));
+    let said = 0;
+    for _ in 0..count {
+        let (m, f) = program(kinds);
+        if held(m, f) { said += 1 }
+    }
+    said
+}
+
+#[test]
+fn a_programs_code_does_what_it_says() with Lock, Alloc {alloc: tail}, Panic {
+    assert(900 < all(1, 1000, Kinds {}), "most programs say something")
+}
+
+#[test]
+fn a_long_ones_too() with Lock, Alloc {alloc: tail}, Panic {
+    assert(180 < all(2, 200, Kinds { steps: 80 }), "most programs say something")
+}
+
+#[test]
+fn and_that_of_vectors() with Lock, Alloc {alloc: tail}, Panic {
+    assert(450 < all(3, 500, Kinds { lanes: true }), "most programs say something")
+}
+
+#[test]
+fn a_choice_nothing_reads_leaves_no_answer_to_the_next() with Lock, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let s = slot(8, 8);
+        put(Inst::Store(I64, Val::Bits(1), Val::Slot(s), 8));
+        let no = test(Test::Eq, I64, load(I64, Val::Slot(s), 8), Val::Bits(2));
+        select(I64, no, Val::Bits(3), Val::Bits(4));
+        let five = select(I64, Val::Bits(1), Val::Bits(5), Val::Bits(6));
+        runtime(Rt::OutUint, &[five], None);
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    assert(held(m, FunId(0)), "it ends")
+}
+
+#[test]
+fn a_value_changed_on_the_frame_is_no_more_in_its_register() with Lock, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let s = Val::Slot(slot(128, 8));
+        put(Fill(s, Val::Bits(1), Val::Bits(128)));
+        // As many as there are registers a call keeps, to the end, and two more.
+        let all: Buf<Val> = Buf::new();
+        for k in 0u64..8 { all.push(load(I64, past(s, 8 * k + 1), 1)) };
+        runtime(Rt::OutUint, &[Val::Bits(7)], None);
+        for &v in &all[6..] {
+            let none = bin(Bin::Xor, I64, v, v);
+            let asked = select(
+                I64,
+                test(Test::Eq, I64, none, Val::Bits(0)),
+                Val::Bits(3),
+                Val::Bits(4),
+            );
+            runtime(Rt::OutUint, &[asked], None);
+            runtime(Rt::OutUint, &[none], None)
+        };
+        for _ in 0..8 { for &v in &all[..6] { runtime(Rt::OutUint, &[v], None) } };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    assert(held(m, FunId(0)), "it ends")
+}
+
+#[test]
+fn what_a_constant_divides_is_asked_right() with Lock, Alloc {alloc: tail}, Panic {
+    for whole in [false, true] {
+        let (m, f) = divided(whole);
+        assert(held(m, f), "it ends")
+    }
+}
+
+#[test]
+fn a_product_and_what_is_above_it_are_both_right() with Lock, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let s = Val::Slot(slot(16, 8));
+        put(Inst::Store(I64, Val::Bits(0xFEDC_BA98_7654_3210), s, 8));
+        put(Inst::Store(I64, Val::Bits(0x8000_0000_0000_0003), past(s, 8), 8));
+        let (x, y) = (load(I64, s, 8), load(I64, past(s, 8), 8));
+        for high in [Bin::MulHighU, Bin::MulHighS] {
+            for (a, b, c, d) in [
+                (x, y, x, y),
+                (x, y, y, x),
+                (y, y, y, y),
+                (x, Val::Bits(10), x, Val::Bits(10)),
+            ] {
+                let low = bin(Bin::Mul, I64, a, b);
+                let above = bin(high, I64, c, d);
+                runtime(Rt::OutUint, &[low], None);
+                runtime(Rt::OutUint, &[above], None);
+                // One that nothing reads is made by none.
+                runtime(Rt::OutUint, &[bin(Bin::Mul, I64, a, b)], None);
+                bin(high, I64, c, d);
+            }
+        };
+        runtime(Rt::OutUint, &[bin(Bin::Xor, I64, x, y)], None);
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    assert(held(m, FunId(0)), "it ends")
+}
+
+#[test]
+fn an_address_handed_over_is_made_of_what_its_registers_held() with
+    Lock,
+    Alloc {alloc: tail},
+    Panic,
+{
+    let m = Mir::new();
+    m.start(b"said", &[Rep::Ptr, Rep::Ptr, Rep::Ptr], None);
+    {
+        with Build(&mut m);
+        for n in 0u32..3 { runtime(Rt::OutUint, &[load(I64, Val::Param(n), 8)], None) };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    // The registers its own parameters come in are those it hands the addresses over in.
+    m.start(b"handed", &[Rep::Ptr, I64, I64], None);
+    {
+        with Build(&mut m);
+        let field = |i: u32, n: u64| past(within(Val::Param(0), Val::Param(i), 8), n);
+        call(FunId(0), &[field(2, 8), field(1, 16), field(2, 24)], reg(), None);
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let s = Val::Slot(slot(128, 8));
+        for k in 0u64..16 { put(Inst::Store(I64, Val::Bits(100 + k), past(s, 8 * k), 8)) };
+        call(FunId(1), &[s, Val::Bits(2), Val::Bits(7)], reg(), None);
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    assert(held(m, FunId(2)), "it ends")
+}
+
+// A loop that asks at its top whether to go on, with `count` values that live past it, more than one
+// of which it reads.
+fn crowded(count: u64) -> Mir with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let s = Val::Slot(slot(256, 8));
+        put(Fill(s, Val::Bits(1), Val::Bits(256)));
+        let all: Buf<Val> = Buf::new();
+        for k in 0..count {
+            all.push(bin(Bin::And, I64, load(I64, past(s, 8 * k), 8), Val::Bits(k + 5)))
+        };
+        let any = || *choose(&all).expect("a value");
+        let (at, sum) = (Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)));
+        put(Inst::Store(I64, Val::Bits(0), at, 8));
+        put(Inst::Store(I64, any(), sum, 8));
+        let (top, body, out) = (label(), label(), label());
+        put(Inst::Jump(top));
+        put(Inst::Label(top));
+        let i = load(I64, at, 8);
+        let end = bin(Bin::Or, I64, any(), Val::Bits(1));
+        put(Inst::Branch(test(Test::LtU, I64, i, end), body, out));
+        put(Inst::Label(body));
+        let made: Buf<Val> = Buf::new();
+        for _ in 0..below(5) + 1 {
+            let last = made.last().copied() ?? load(I64, sum, 8);
+            made.push(bin(Bin::Mul, I64, bin(Bin::Add, I64, last, any()), Val::Bits(below(9) + 3)))
+        };
+        let all_made = load(I64, sum, 8);
+        for &v in &made { all_made = bin(Bin::Xor, I64, all_made, v) };
+        put(Inst::Store(I64, all_made, sum, 8));
+        put(Inst::Store(I64, bin(Bin::Add, I64, load(I64, at, 8), Val::Bits(1)), at, 8));
+        put(Inst::Jump(top));
+        put(Inst::Label(out));
+        runtime(Rt::OutUint, &[load(I64, sum, 8)], None);
+        runtime(Rt::OutUint, &[load(I64, at, 8)], None);
+        for &v in &all { runtime(Rt::OutUint, &[v], None) };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m
+}
+
+#[test]
+fn and_that_of_loops_with_more_values_than_registers() with Lock, Alloc {alloc: tail}, Panic {
+    with XoshiroRandom(Xoshiro::seed(5));
+    for _ in 0..40 { for k in 4u64..24 { assert(held(crowded(k), FunId(0)), "it ends") } }
+}
+
+#[test]
+fn and_that_of_loops_entered_anywhere() with Lock, Alloc {alloc: tail}, Panic {
+    with XoshiroRandom(Xoshiro::seed(4));
+    for _ in 0..500 {
+        for crowd in [0u64, 12, 20, 30] {
+            let (m, f) = knot(below(12).wrap::<usize>() + 2, crowd);
+            assert(held(m, f), "it ends")
+        }
+    }
+}

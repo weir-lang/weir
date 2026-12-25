@@ -1,0 +1,76 @@
+// Atomic accesses. A plain load is an acquire on x86-64 and a plain store a release: only a store
+// that is to be seen in one order with every other access needs more.
+use native::mir::{Reg, Rep, Rmw, Val};
+use x86::hold::{Cx, copy, wide, width};
+use x86::ins::{Alu, Asm, Cond, Gpr, Ins, One, Rm};
+
+pub fn store(cx: Cx, r: Rep, v: Val, p: Val, order: Ordering) with Asm, Panic {
+    let w = width(r);
+    let to = cx.at(p, R11);
+    if order is SeqCst {
+        cx.load(v, w, Rax);
+        ins(SwapTo(w, to, Rax))
+    } else {
+        ins(MovTo(w, to, cx.read(v, w, Rax)))
+    }
+}
+
+// What `how` does to the cell at `p` with `v`; `d` is what it held.
+pub fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Asm, Panic {
+    let w = width(r);
+    let to = cx.at(p, R11);
+    match how {
+        Rmw::Swap => {
+            cx.load(v, w, Rax);
+            ins(SwapTo(w, to, Rax))
+        },
+        Rmw::Add | Rmw::Sub => {
+            cx.load(v, w, Rax);
+            if how is Rmw::Sub { ins(Ins::One(Neg, wide(w), R(Rax))) };
+            ins(AddTo(w, to, Rax))
+        },
+        // No one instruction answers what the cell held: a turn again where it changed meanwhile.
+        _ => {
+            let turn = mark();
+            // `Rax` is what the cell holds, `Rdx` what it is to hold.
+            cx.load(v, w, Rcx);
+            ins(Mov(w, Rax, M(to)));
+            bind(turn);
+            copy(Rdx, Rax);
+            let o = match how {
+                Rmw::And => Some(Alu::And),
+                Rmw::Or => Some(Alu::Or),
+                Rmw::Xor => Some(Alu::Xor),
+                _ => None,
+            };
+            match o {
+                Some(o) => ins(Ins::Alu(o, wide(w), Rdx, R(Rcx))),
+                None => {
+                    ins(Ins::Alu(Cmp, w, Rdx, R(Rcx)));
+                    let past = match how {
+                        MinS => Cond::Greater,
+                        MinU => Above,
+                        MaxS => Cond::Less,
+                        _ => Below,
+                    };
+                    ins(MovIf(past, wide(w), Rdx, R(Rcx)))
+                },
+            };
+            ins(TradeTo(w, to, Rdx));
+            ins(JumpIf(NotEqual, turn))
+        },
+    };
+    cx.write(d, Rax)
+}
+
+// Puts `next` in the cell at `p` where it holds `old`: `was` is what it held, `ok` whether it did.
+pub fn trade(cx: Cx, was: Reg, ok: Reg, r: Rep, p: Val, old: Val, next: Val) with Asm, Panic {
+    let w = width(r);
+    let to = cx.at(p, R11);
+    cx.load(old, w, Rax);
+    let next = cx.read(next, w, Rdx);
+    ins(TradeTo(w, to, next));
+    ins(Set(Cond::Equal, Rcx));
+    cx.write(was, Rax);
+    cx.write(ok, Rcx)
+}

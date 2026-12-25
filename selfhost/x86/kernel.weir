@@ -1,0 +1,216 @@
+// The functions no Weir says: where a program starts, what stands between C and a function of a
+// library, and the calls of the kernel a runtime written in Weir makes by name.
+use native::mir::{Fun, Mir, Rep};
+use machine::object::{Sym};
+use machine::regs::{Spot};
+use x86::abi::{REGISTERS, answer, spot};
+use x86::hold::{extend, imm, width};
+use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, Rm, Shift, Width};
+use x86::pass::{moves, run};
+
+// Where the system starts a program, the stack holding its arguments: C's library is handed
+// `main`, or the runtime the stack, where it starts by itself.
+pub fn started(own: Bool, main: Sym) with Asm {
+    imm(Rbp, 0);
+    if own {
+        ins(Mov(Q, Rdi, R(Rsp)));
+        ins(AluImm(Alu::And, Q, R(Rsp), -16));
+        ins(Ins::Call(outside("weir_rt_", "start")));
+        return ins(Ins::Trap)
+    };
+    // What the loader wants run at the end, the count and the arguments; then where the stack
+    // ends, past which nothing is C's.
+    ins(Mov(Q, R9, R(Rdx)));
+    ins(Pop(Rsi));
+    ins(Mov(Q, Rdx, R(Rsp)));
+    ins(AluImm(Alu::And, Q, R(Rsp), -16));
+    ins(Push(Rax));
+    ins(Push(Rsp));
+    imm(R8, 0);
+    imm(Rcx, 0);
+    ins(Lea(Rdi, Named(main, 0)));
+    ins(Ins::Call(outside("", "__libc_start_main")));
+    ins(Ins::Trap)
+}
+
+// C's `atexit`, by the function its library has for it: of no argument, and of no library.
+pub fn at_exit() with Asm {
+    ins(Push(Rbp));
+    imm(Rsi, 0);
+    imm(Rdx, 0);
+    ins(Ins::Call(outside("", "__cxa_atexit")));
+    ins(Pop(Rbp));
+    ins(Ret)
+}
+
+// The C `main`: it starts the runtime by its function `init` and runs `start`. Where that `picks`
+// what the program starts at, it is handed the first argument, which the program's name is put over:
+// it is not the program's to see.
+pub fn entry(start: Sym, init: Str, picks: Bool) with Asm {
+    ins(Push(Rbp));
+    ins(Mov(Q, Rbp, R(Rsp)));
+    if picks {
+        ins(Mov(Q, Rax, M(At { base: Rsi, disp: 8 })));
+        ins(Mov(Q, Rcx, M(At { base: Rsi, disp: 0 })));
+        ins(MovTo(Q, At { base: Rsi, disp: 8 }, Rcx));
+        ins(AluImm(Alu::Add, Q, R(Rsi), 8));
+        ins(AluImm(Alu::Sub, D, R(Rdi), 1));
+        // Twice, for the stack's alignment.
+        ins(Push(Rax));
+        ins(Push(Rax))
+    };
+    ins(Ins::Call(outside("weir_rt_", init)));
+    if picks {
+        ins(Pop(Rdi));
+        ins(Pop(Rdi))
+    };
+    ins(Ins::Call(start));
+    imm(Rax, 0);
+    ins(Pop(Rbp));
+    ins(Ret)
+}
+
+// The C function that is `f`, whose symbol is `to`: C hands it what a function of the program is
+// handed, and wants its value where that has the unwind word.
+pub fn exported(m: &Mir, f: Fun, to: Sym, signed: Bool) with Asm, Panic {
+    let params = f.params.of(&m.reps);
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    for &r in params {
+        // C splits a view that the sixth register ends in, and a function of the program does not.
+        if r is Rep::View && from.one_left() {
+            Panic.panic("a view C hands over half in its sixth register")
+        };
+        from.next(r);
+        own.next(r);
+    };
+    ins(Push(Rbp));
+    ins(Mov(Q, Rbp, R(Rsp)));
+    if own.words != 0 {
+        ins(AluImm(Alu::Sub, Q, R(Rsp), ((own.words + 1) / 2 * 16).wrap::<i32>()))
+    };
+    // First what stays on the stack, then what is in registers, and last what comes to be there.
+    let incoming = |n: u32| At { base: Rbp, disp: (n * 8 + 16).wrap::<i32>() };
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    for &r in params {
+        let (Stack(a), Stack(b)) = (from.next(r), own.next(r)) else { continue };
+        for k in 0u32..if r is Rep::View { 2 } else { 1 } {
+            ins(Mov(Q, Rax, M(incoming(a + k))));
+            ins(MovTo(Q, At { base: Rsp, disp: ((b + k) * 8).wrap::<i32>() }, Rax))
+        }
+    };
+    let moves = moves();
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    for &r in params {
+        match (spot(from.next(r)), spot(own.next(r))) {
+            (Spot::Int(a), Spot::Int(b)) => moves.add(b, a, 0),
+            (Spot::Both(a, b), Spot::Both(c, d)) => {
+                moves.add(c, a, 0);
+                moves.add(d, b, 0)
+            },
+            _ => (),
+        }
+    };
+    run(moves);
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    for &r in params {
+        match (spot(from.next(r)), spot(own.next(r))) {
+            (Stack(n), Spot::Int(g)) => ins(Mov(Q, g, M(incoming(n)))),
+            (Stack(n), Spot::Both(a, b)) => {
+                ins(Mov(Q, a, M(incoming(n))));
+                ins(Mov(Q, b, M(incoming(n + 1))))
+            },
+            _ => (),
+        }
+    };
+    ins(Ins::Call(to));
+    if let Some(r) = f.ret {
+        if let Spot::Int(g) = answer(f, r) {
+            extend(width(r), signed && !(r is Rep::I1), Rax, R(g))
+        }
+    };
+    ins(Leave);
+    ins(Ret)
+}
+
+// `rt_syscall(n, a, b, c, d, e, f)`: the kernel's call `n`, and what it answers.
+pub fn syscall() with Asm {
+    ins(Mov(Q, Rax, R(Rdi)));
+    ins(Mov(Q, Rdi, R(Rsi)));
+    ins(Mov(Q, Rsi, R(Rdx)));
+    ins(Mov(Q, Rdx, R(Rcx)));
+    ins(Mov(Q, R10, R(R8)));
+    ins(Mov(Q, R8, R(R9)));
+    ins(Mov(Q, R9, M(At { base: Rsp, disp: 8 })));
+    ins(Syscall);
+    ins(Ret)
+}
+
+const CLONE: u64 = 56;
+const EXIT: u64 = 60;
+const SIGRETURN: u64 = 15;
+
+// `rt_clone(flags, stack, tls, tid, run, with)`: starts a thread that calls `run(with)` on `stack`,
+// its end, and is over when that comes back. `tid` is where the kernel writes the thread's number
+// for both, and clears it when it is over, as `flags` say.
+pub fn cloned() with Asm {
+    let here = mark();
+    // The thread finds what to run on its own stack.
+    ins(AluImm(Alu::And, Q, R(Rsi), -16));
+    ins(AluImm(Alu::Sub, Q, R(Rsi), 16));
+    ins(MovTo(Q, At { base: Rsi, disp: 0 }, R8));
+    ins(MovTo(Q, At { base: Rsi, disp: 8 }, R9));
+    ins(Mov(Q, R8, R(Rdx)));
+    ins(Mov(Q, Rdx, R(Rcx)));
+    ins(Mov(Q, R10, R(Rcx)));
+    imm(Rax, CLONE);
+    ins(Syscall);
+    ins(Ins::Test(Q, Rax, Rax));
+    ins(JumpIf(NotEqual, here));
+    imm(Rbp, 0);
+    ins(Pop(Rax));
+    ins(Pop(Rdi));
+    ins(CallTo(R(Rax)));
+    imm(Rdi, 0);
+    imm(Rax, EXIT);
+    ins(Syscall);
+    ins(Ins::Trap);
+    bind(here);
+    ins(Ret)
+}
+
+// `rt_restorer`, where a signal's handler goes back to: nothing is pushed over what the kernel left.
+pub fn restore() with Asm {
+    imm(Rax, SIGRETURN);
+    ins(Syscall);
+    ins(Ins::Trap)
+}
+
+// `rt_cpuid(leaf, part, to)`: the four registers it answers in, at `to` in their order.
+pub fn cpuid() with Asm {
+    ins(Mov(Q, R8, R(Rdx)));
+    ins(Mov(Q, R9, R(Rbx)));
+    ins(Mov(D, Rax, R(Rdi)));
+    ins(Mov(D, Rcx, R(Rsi)));
+    ins(Cpuid);
+    ins(MovTo(D, At { base: R8, disp: 0 }, Rax));
+    ins(MovTo(D, At { base: R8, disp: 4 }, Rbx));
+    ins(MovTo(D, At { base: R8, disp: 8 }, Rcx));
+    ins(MovTo(D, At { base: R8, disp: 12 }, Rdx));
+    ins(Mov(Q, Rbx, R(R9)));
+    ins(Ret)
+}
+
+// `rt_xgetbv()`: which registers the system saves.
+pub fn saved() with Asm {
+    imm(Rcx, 0);
+    ins(Xgetbv);
+    ins(ShiftImm(Shift::Shl, Q, R(Rdx), 32));
+    ins(Ins::Alu(Alu::Or, Q, Rax, R(Rdx)));
+    ins(Ret)
+}
+
+// `rt_pause()`.
+pub fn wait() with Asm {
+    ins(Pause);
+    ins(Ret)
+}

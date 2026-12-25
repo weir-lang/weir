@@ -1,0 +1,640 @@
+// The operations on vectors. A vector is on the frame, its lanes in order, and a mask is there a
+// byte for each lane, all ones or zero, whatever the lanes' width was: in memory a mask's lane is
+// as wide as they are.
+//
+// Each operation is the scalar one lane by lane, through registers that hold no value, and what
+// SSE2 has for the lanes that hash tables and text scans are made of, whole registers at a time.
+// A vector of 16 bytes that nothing else is done to is in a register (`x86::scan`).
+use native::mir::{Bin, Cast, Inst, Rep, Reg, Test, Trap, Un, Val, bytes};
+use x86::float;
+use x86::hold::{Cx, Truth, bits, extend, float_bit, imm, now, ones, set, wide};
+use machine::regs::{Home};
+use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, One, Packed, Real, Rm, Shift, Width, Xm, Xmm};
+use x86::scan::{is_in_registers, packed};
+use x86::scalar;
+
+// How a vector's lanes are held one at a time, and how many there are.
+enum Shape: forget copy {
+    Ints(Width),
+    Floats(Real),
+    Mask,
+}
+
+fn shape(r: Rep) -> (u32, Shape) with Panic {
+    match r {
+        Rep::Lanes(n, w) => (n, Ints(lane(w))),
+        Rep::Reals(n, w) => (n, Floats(if w == 32 { Single } else { Double })),
+        Rep::Truths(n, _) => (n, Shape::Mask),
+        _ => Panic.panic("only a vector has lanes"),
+    }
+}
+
+fn lane(bits: u32) -> Width {
+    match bits {
+        8 => B,
+        16 => W,
+        32 => D,
+        _ => Q,
+    }
+}
+
+// How many bytes of the frame a vector takes.
+pub fn size(r: Rep) -> u32 {
+    if let Rep::Truths(n, _) = r { n } else { bytes(r).wrap::<u32>() }
+}
+
+fn nth(a: Addr, k: u32, w: Width) -> Addr {
+    a.plus((k *% w.bytes()).wrap::<i32>())
+}
+
+// Copies an integer lane between memory and a register.
+fn get(w: Width, to: Gpr, from: Addr) with Asm {
+    match w {
+        B | W => ins(MovZero(w, to, M(from))),
+        _ => ins(Mov(w, to, M(from))),
+    }
+}
+
+fn put(w: Width, to: Addr, from: Gpr) with Asm {
+    ins(MovTo(w, to, from))
+}
+
+// The next bytes of `left` a register of floats or one of integers copies at once.
+fn piece(left: u32) -> u32 {
+    if 16 <= left {
+        16
+    } else if 8 <= left {
+        8
+    } else if 4 <= left {
+        4
+    } else if 2 <= left {
+        2
+    } else {
+        1
+    }
+}
+
+// Copies `n` bytes by `Xmm0` and `Rcx`; the two may be the same bytes, and overlap no other way.
+pub fn move_bytes(to: Addr, from: Addr, n: u32) with Asm {
+    let at: u32 = 0;
+    while at < n {
+        let k = piece(n - at);
+        let (a, b) = (to.plus(at.wrap::<i32>()), from.plus(at.wrap::<i32>()));
+        if k == 16 {
+            ins(Whole(Xmm(0), b));
+            ins(WholeTo(a, Xmm(0)))
+        } else {
+            let w = lane(k *% 8);
+            get(w, Rcx, b);
+            put(w, a, Rcx)
+        };
+        at +%= k
+    }
+}
+
+// Fills `n` bytes with copies of the 8 in `Rax`, by way of `Xmm0`.
+pub fn fill_bytes(to: Addr, n: u32) with Asm {
+    if 16 <= n {
+        ins(FromBits(Q, Xmm(0), Rax));
+        ins(Ins::Packed(UnpackLow(Q), Xmm(0), X(Xmm(0))))
+    };
+    let at: u32 = 0;
+    while at < n {
+        let k = piece(n - at);
+        let a = to.plus(at.wrap::<i32>());
+        if k == 16 { ins(WholeTo(a, Xmm(0))) } else { put(lane(k *% 8), a, Rax) };
+        at +%= k
+    }
+}
+
+// Makes the 8 bytes of `Rax` copies of its low `w`, by way of `Rcx`.
+pub fn repeat(w: Width) with Asm {
+    extend(w, false, Rax, R(Rax));
+    let each: u64 = match w {
+        B => 0x0101_0101_0101_0101,
+        W => 0x0001_0001_0001_0001,
+        D => 0x0000_0001_0000_0001,
+        Q => return,
+    };
+    imm(Rcx, each);
+    ins(Ins::Mul(Q, Rax, R(Rcx)))
+}
+
+// A piece of `k` bytes of memory in a register of 16, zeros above, by way of `Rcx`, and back.
+fn lift(x: Xmm, k: u32, from: Addr) with Asm {
+    match k {
+        16 => ins(Whole(x, from)),
+        8 => ins(Half(x, from)),
+        4 => ins(FMov(Single, x, F(from))),
+        _ => {
+            get(lane(k *% 8), Rcx, from);
+            ins(FromBits(D, x, Rcx))
+        },
+    }
+}
+
+fn drop_to(to: Addr, k: u32, x: Xmm) with Asm {
+    match k {
+        16 => ins(WholeTo(to, x)),
+        8 => ins(HalfTo(to, x)),
+        4 => ins(FMovTo(Single, to, x)),
+        _ => {
+            ins(ToBits(D, Rcx, x));
+            put(lane(k *% 8), to, Rcx)
+        },
+    }
+}
+
+// Runs `f` for the pieces of `n` bytes: where one starts and how long it is.
+fn pieces<F: Fn(i32, u32)>(n: u32, f: F) with F::E {
+    let at: u32 = 0;
+    while at < n {
+        let k = piece(n - at);
+        f(at.wrap::<i32>(), k);
+        at +%= k
+    }
+}
+
+// Every bit of `x` set.
+fn all_ones(x: Xmm) with Asm {
+    ins(Ins::Packed(PEq(D), x, X(x)))
+}
+
+// The register the 16 bytes of `v` are in: its own, or `by`.
+fn read(cx: Cx, v: Val, by: Xmm) -> Xmm with Asm, Panic {
+    if v is Val::Undef { return by };
+    if let InReal(x) = cx.fresh(v) { return x };
+    ins(Whole(by, cx.spot(v)));
+    by
+}
+
+// Copies the 16 bytes of `v` to `to`.
+fn copy(cx: Cx, v: Val, to: Xmm) with Asm, Panic {
+    let x = read(cx, v, to);
+    if x != to { ins(FMov(Single, to, X(x))) }
+}
+
+fn write(cx: Cx, d: Reg, from: Xmm) with Asm, Panic {
+    if cx.unread(d) { return };
+    if let Some(x) = cx.in_xmm(Val::Reg(d)) { if x != from { ins(FMov(Single, x, X(from))) } };
+    match cx.placed(Val::Reg(d)) {
+        InReal(_) => (),
+        AlsoReal(x, at, _) => {
+            ins(WholeTo(cx.frame(at), from));
+            now(float_bit(x))
+        },
+        _ => ins(WholeTo(cx.spot(Val::Reg(d)), from)),
+    }
+}
+
+// Reads the vector `d` from memory, and writes one there.
+pub fn load(cx: Cx, d: Reg, r: Rep, from: Addr) with Asm, Panic {
+    if is_in_registers(Inst::Load(d, r, Val::Null, 1)) {
+        let x = cx.target_real(d, Val::Undef);
+        ins(Whole(x, from));
+        return write(cx, d, x)
+    };
+    let to = cx.spot(Val::Reg(d));
+    match r {
+        Rep::Truths(n, bits) if bits != 8 => for k in 0..n {
+            get(B, Rcx, nth(from, k, lane(bits)));
+            put(B, nth(to, k, B), Rcx)
+        },
+        _ => move_bytes(to, from, size(r)),
+    }
+}
+
+pub fn store(cx: Cx, r: Rep, v: Val, to: Addr) with Asm, Panic {
+    if is_in_registers(Inst::Store(r, v, Val::Null, 1)) {
+        return ins(WholeTo(to, read(cx, v, Xmm(0))))
+    };
+    let from = cx.spot(v);
+    match r {
+        Rep::Truths(n, bits) if bits != 8 => for k in 0..n {
+            let w = lane(bits);
+            ins(MovSign(B, wide(w), Rcx, M(nth(from, k, B))));
+            put(w, nth(to, k, w), Rcx)
+        },
+        _ => move_bytes(to, from, size(r)),
+    }
+}
+
+pub fn binary(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
+    if is_in_registers(Inst::Bin(d, o, r, a, b)) {
+        return together(cx, d, packed(o, r).expect("one instruction"), a, b)
+    };
+    let (to, x, y) = (cx.spot(Val::Reg(d)), cx.spot(a), cx.spot(b));
+    let (n, s) = shape(r);
+    match o {
+        Lookup16 | LookupWide => return for k in 0..n {
+            get(B, Rax, nth(x, k, B));
+            ins(AluImm(Alu::And, D, R(Rax), 15));
+            let row = if o is LookupWide { nth(y, k / 16 *% 16, B) } else { y };
+            let At { base, disp } = row else { Panic.panic("the frame's memory") };
+            get(B, Rax, Addr::Index { base, index: Rax, scale: 1, disp });
+            put(B, nth(to, k, B), Rax)
+        },
+        Madd => return for k in 0..n / 2 {
+            for j in 0u32..2 {
+                let (one, two) = (if j == 0 { Rax } else { Rdx }, Rcx);
+                ins(MovSign(W, D, one, M(nth(x, 2 *% k +% j, W))));
+                ins(MovSign(W, D, two, M(nth(y, 2 *% k +% j, W))));
+                ins(Ins::Mul(D, one, R(two)))
+            };
+            ins(Ins::Alu(Alu::Add, D, Rax, R(Rdx)));
+            put(D, nth(to, k, D), Rax)
+        },
+        MaddSat => return for k in 0..n / 2 {
+            for j in 0u32..2 {
+                let (one, two) = (if j == 0 { Rax } else { Rdx }, Rcx);
+                ins(MovZero(B, one, M(nth(x, 2 *% k +% j, B))));
+                ins(MovSign(B, D, two, M(nth(y, 2 *% k +% j, B))));
+                ins(Ins::Mul(D, one, R(two)))
+            };
+            ins(Ins::Alu(Alu::Add, D, Rax, R(Rdx)));
+            imm(Rcx, 0x7FFF);
+            scalar::pick(Cond::Greater, D);
+            imm(Rcx, !0x7FFF);
+            scalar::pick(Cond::Less, D);
+            put(W, nth(to, k, W), Rax)
+        },
+        _ => (),
+    };
+    let w = match s {
+        Ints(w) => w,
+        Shape::Mask => B,
+        Floats(f) => return for k in 0..n {
+            let (one, two) = (lane_at(x, k, f), lane_at(y, k, f));
+            ins(FMov(f, Xmm(0), F(one)));
+            ins(FMov(f, Xmm(1), F(two)));
+            float::binary(o, f, Xmm(0), Xmm(1));
+            ins(FMovTo(f, lane_at(to, k, f), Xmm(0)))
+        },
+    };
+    if let Some(p) = packed(o, r) {
+        return pieces(n *% w.bytes(), |at, k| {
+            lift(Xmm(0), k, x.plus(at));
+            lift(Xmm(1), k, y.plus(at));
+            ins(Ins::Packed(p, Xmm(0), X(Xmm(1))));
+            drop_to(to.plus(at), k, Xmm(0))
+        })
+    };
+    for k in 0..n {
+        get(w, Rax, nth(x, k, w));
+        get(w, Rcx, nth(y, k, w));
+        scalar::binary(o, w);
+        put(w, nth(to, k, w), Rax)
+    }
+}
+
+// `d` is `p` of the 16 bytes of `a` and those of `b`.
+fn together(cx: Cx, d: Reg, p: Packed, a: Val, b: Val) with Asm, Panic {
+    let (a, b) = if p is PSub(_) { (a, b) } else { cx.ordered(d, a, b) };
+    let to = cx.target_real(d, b);
+    copy(cx, a, to);
+    ins(Ins::Packed(p, to, X(read(cx, b, Xmm(1)))));
+    write(cx, d, to)
+}
+
+fn lane_at(a: Addr, k: u32, f: Real) -> Addr {
+    a.plus((k *% f.bytes()).wrap::<i32>())
+}
+
+// The result that wraps in `d`, and in `past` whether it did not fit.
+pub fn trap(cx: Cx, d: Reg, past: Reg, o: Trap, r: Rep, a: Val, b: Val) with Asm, Panic {
+    let (x, y) = (cx.spot(a), cx.spot(b));
+    let (to, over) = (cx.spot(Val::Reg(d)), cx.spot(Val::Reg(past)));
+    let (n, s) = shape(r);
+    let Ints(w) = s else { Panic.panic("only an integer overflows") };
+    for k in 0..n {
+        get(w, Rax, nth(x, k, w));
+        get(w, Rcx, nth(y, k, w));
+        let c = scalar::trap(o, w);
+        ins(Set(c, Rcx));
+        ins(Ins::One(Neg, B, R(Rcx)));
+        put(w, nth(to, k, w), Rax);
+        put(B, nth(over, k, B), Rcx)
+    }
+}
+
+pub fn compare(cx: Cx, d: Reg, o: Test, r: Rep, a: Val, b: Val) with Asm, Panic {
+    if is_in_registers(Inst::Test(d, o, r, a, b)) {
+        if o is Test::Eq { return together(cx, d, PEq(B), a, b) };
+        copy(cx, a, Xmm(0));
+        copy(cx, b, Xmm(1));
+        bytes_compared(o);
+        return write(cx, d, Xmm(0))
+    };
+    let (to, x, y) = (cx.spot(Val::Reg(d)), cx.spot(a), cx.spot(b));
+    let (n, s) = shape(r);
+    let w = match s {
+        Ints(w) => w,
+        Shape::Mask => B,
+        Floats(f) => return for k in 0..n {
+            ins(FMov(f, Xmm(0), F(lane_at(x, k, f))));
+            ins(FMov(f, Xmm(1), F(lane_at(y, k, f))));
+            set(Rax, float::compare(o, f, Xmm(0), Xmm(1)));
+            ins(Ins::One(Neg, B, R(Rax)));
+            put(B, nth(to, k, B), Rax)
+        },
+    };
+    if w == B {
+        return pieces(n, |at, k| {
+            lift(Xmm(0), k, x.plus(at));
+            lift(Xmm(1), k, y.plus(at));
+            bytes_compared(o);
+            drop_to(to.plus(at), k, Xmm(0))
+        })
+    };
+    for k in 0..n {
+        get(w, Rax, nth(x, k, w));
+        ins(Ins::Alu(Cmp, w, Rax, M(nth(y, k, w))));
+        set(Rax, scalar::truth(o));
+        ins(Ins::One(Neg, B, R(Rax)));
+        put(B, nth(to, k, B), Rax)
+    }
+}
+
+// Each byte of `Xmm0` against that of `Xmm1`: all ones where `o` holds. `Xmm2` is lost.
+fn bytes_compared(o: Test) with Asm {
+    let (a, b, c) = (Xmm(0), Xmm(1), Xmm(2));
+    let op = |p: Packed, to: Xmm, from: Xmm| ins(Ins::Packed(p, to, X(from)));
+    let flipped = match o {
+        Test::Ne => {
+            op(PEq(B), a, b);
+            true
+        },
+        LtS => {
+            op(PGt(B), b, a);
+            ins(FMov(Single, a, X(b)));
+            false
+        },
+        LeS => {
+            op(PGt(B), a, b);
+            true
+        },
+        // The lesser of two is the first where it is no greater.
+        LeU => {
+            op(PMinUB, b, a);
+            op(PEq(B), a, b);
+            false
+        },
+        LtU => {
+            op(PMinUB, a, b);
+            op(PEq(B), a, b);
+            true
+        },
+        _ => {
+            op(PEq(B), a, b);
+            false
+        },
+    };
+    if flipped {
+        all_ones(c);
+        op(PXor, a, c)
+    }
+}
+
+// Each lane of `d` that of `a` where the mask `c` holds, of `b` elsewhere.
+pub fn select(cx: Cx, d: Reg, r: Rep, c: Val, a: Val, b: Val) with Asm, Panic {
+    if is_in_registers(Inst::Select(d, r, c, a, b)) {
+        copy(cx, c, Xmm(0));
+        copy(cx, a, Xmm(1));
+        ins(Ins::Packed(PAnd, Xmm(1), X(Xmm(0))));
+        ins(Ins::Packed(PAndNot, Xmm(0), X(read(cx, b, Xmm(2)))));
+        ins(Ins::Packed(POr, Xmm(0), X(Xmm(1))));
+        return write(cx, d, Xmm(0))
+    };
+    let (to, m) = (cx.spot(Val::Reg(d)), cx.spot(c));
+    let (x, y) = (cx.spot(a), cx.spot(b));
+    let (n, s) = shape(r);
+    let w = match s {
+        Ints(w) => w,
+        Shape::Mask => B,
+        Floats(f) => if f == Single { D } else { Q },
+    };
+    if w == B {
+        return pieces(n, |at, k| {
+            lift(Xmm(0), k, m.plus(at));
+            lift(Xmm(1), k, x.plus(at));
+            lift(Xmm(2), k, y.plus(at));
+            ins(Ins::Packed(PAnd, Xmm(1), X(Xmm(0))));
+            ins(Ins::Packed(PAndNot, Xmm(0), X(Xmm(2))));
+            ins(Ins::Packed(POr, Xmm(0), X(Xmm(1))));
+            drop_to(to.plus(at), k, Xmm(0))
+        })
+    };
+    for k in 0..n {
+        get(w, Rcx, nth(x, k, w));
+        get(w, Rax, nth(y, k, w));
+        ins(MovZero(B, Rdx, M(nth(m, k, B))));
+        ins(Ins::Test(D, Rdx, Rdx));
+        ins(MovIf(NotEqual, wide(w), Rax, R(Rcx)));
+        put(w, nth(to, k, w), Rax)
+    }
+}
+
+// The lanes of the mask at `m` in `Rax`, lane `k` at bit `k`.
+fn lane_bits(m: Addr, n: u32) with Asm {
+    imm(Rax, 0);
+    pieces(n, |at, k| {
+        lift(Xmm(0), k, m.plus(at));
+        ins(ByteSigns(Rcx, Xmm(0)));
+        if 0 < at { ins(ShiftImm(Shift::Shl, Q, R(Rcx), at.wrap::<u8>())) };
+        ins(Ins::Alu(Alu::Or, Q, Rax, R(Rcx)))
+    })
+}
+
+pub fn mul_add(cx: Cx, d: Reg, r: Rep, a: Val, b: Val, c: Val) with Asm, Panic {
+    let (to, x, y, z) = (cx.spot(Val::Reg(d)), cx.spot(a), cx.spot(b), cx.spot(c));
+    let (n, _) = shape(r);
+    let f = lane_real(r);
+    for k in 0..n {
+        ins(FMov(f, Xmm(0), F(lane_at(x, k, f))));
+        ins(FMov(f, Xmm(1), F(lane_at(y, k, f))));
+        ins(FMov(f, Xmm(2), F(lane_at(z, k, f))));
+        float::mul_add(f);
+        ins(FMovTo(f, lane_at(to, k, f), Xmm(0)))
+    }
+}
+
+fn lane_real(r: Rep) -> Real {
+    if r is Rep::Reals(_, 32) { Single } else { Double }
+}
+
+// `n` lanes of integers combined into `Rax` by `f`, which takes the next in `Rcx`.
+fn fold<F: Fn()>(x: Addr, n: u32, w: Width, f: F) with F::E, Asm {
+    get(w, Rax, x);
+    for k in 1..n {
+        get(w, Rcx, nth(x, k, w));
+        f()
+    }
+}
+
+// Lane `k` of `n`, among `of` of them, of each half combined with the other so many times that `n`
+// lanes are left: in register `x`, those past it lost.
+fn halved(o: Bin, f: Real, from: Addr, k: u32, n: u32, of: u32, x: u8) with Asm {
+    if of <= n { return ins(FMov(f, Xmm(x), F(lane_at(from, k, f)))) };
+    halved(o, f, from, k, n *% 2, of, x);
+    halved(o, f, from, k +% n, n *% 2, of, x +% 1);
+    float::binary(o, f, Xmm(x), Xmm(x +% 1))
+}
+
+// Whether any lane of the mask `a` is true, or, where `all`, each.
+pub fn asked(cx: Cx, all: Bool, r: Rep, a: Val) -> Truth with Asm, Panic {
+    let (n, _) = shape(r);
+    mask_bits(cx, r, a);
+    if !all {
+        ins(Ins::Test(Q, Rax, Rax));
+        return Is(NotEqual)
+    };
+    if n < 32 {
+        ins(AluImm(Cmp, D, R(Rax), ones(n).wrap::<i32>()))
+    } else {
+        imm(Rcx, ones(n));
+        ins(Ins::Alu(Cmp, Q, Rax, R(Rcx)))
+    };
+    Is(Cond::Equal)
+}
+
+// The lanes of the mask `a` in `Rax`, lane `k` at bit `k`.
+fn mask_bits(cx: Cx, r: Rep, a: Val) with Asm, Panic {
+    let (n, _) = shape(r);
+    if n == 16 { ins(ByteSigns(Rax, read(cx, a, Xmm(0)))) } else { lane_bits(cx.spot(a), n) }
+}
+
+pub fn unary(cx: Cx, d: Reg, o: Un, r: Rep, a: Val) with Asm, Panic {
+    let (n, s) = shape(r);
+    if o is Splat { return splat(cx, d, r, a) };
+    if o is Un::Not && is_in_registers(Inst::Un(d, o, r, a)) {
+        let to = cx.target_real(d, Val::Undef);
+        copy(cx, a, to);
+        all_ones(Xmm(1));
+        ins(Ins::Packed(PXor, to, X(Xmm(1))));
+        return write(cx, d, to)
+    };
+    if o is LaneBits {
+        mask_bits(cx, r, a);
+        return cx.write(d, Rax)
+    };
+    let x = cx.spot(a);
+    match (o, s) {
+        (ReduceFAdd | ReduceFMin | ReduceFMax, Floats(f)) => {
+            let by = match o {
+                ReduceFAdd => FAdd,
+                ReduceFMin => FMin,
+                _ => FMax,
+            };
+            halved(by, f, x, 0, 1, n, 0);
+            return cx.write_real(d, f, Xmm(0))
+        },
+        _ => (),
+    };
+    let w = match s {
+        Ints(w) => w,
+        Shape::Mask => B,
+        Floats(_) => D,
+    };
+    let folded = match o {
+        ReduceAdd => fold(x, n, w, || scalar::binary(Bin::Add, w)),
+        ReduceAnd => fold(x, n, w, || scalar::binary(Bin::And, w)),
+        ReduceOr => fold(x, n, w, || scalar::binary(Bin::Or, w)),
+        ReduceXor => fold(x, n, w, || scalar::binary(Bin::Xor, w)),
+        ReduceMinS => fold(x, n, w, || scalar::pick(Cond::Greater, w)),
+        ReduceMinU => fold(x, n, w, || scalar::pick(Above, w)),
+        ReduceMaxS => fold(x, n, w, || scalar::pick(Cond::Less, w)),
+        ReduceMaxU => fold(x, n, w, || scalar::pick(Below, w)),
+        _ => return each(cx, d, o, n, s, x),
+    };
+    cx.write(d, Rax);
+    folded
+}
+
+// `o` of each lane.
+fn each(cx: Cx, d: Reg, o: Un, n: u32, s: Shape, x: Addr) with Asm, Panic {
+    let to = cx.spot(Val::Reg(d));
+    match s {
+        Floats(f) => for k in 0..n {
+            let from = if o is Reverse { n -% 1 -% k } else { k };
+            ins(FMov(f, Xmm(0), F(lane_at(x, from, f))));
+            if !(o is Reverse) { float::unary(o, f, Xmm(0)) };
+            ins(FMovTo(f, lane_at(to, k, f), Xmm(0)))
+        },
+        _ => {
+            let w = if let Ints(w) = s { w } else { B };
+            for k in 0..n {
+                get(w, Rax, nth(x, if o is Reverse { n -% 1 -% k } else { k }, w));
+                if !(o is Reverse) { scalar::unary(o, w) };
+                put(w, nth(to, k, w), Rax)
+            }
+        },
+    }
+}
+
+fn splat(cx: Cx, d: Reg, r: Rep, a: Val) with Asm, Panic {
+    let (_, s) = shape(r);
+    let w = match s {
+        Ints(w) => w,
+        Shape::Mask => B,
+        Floats(f) => if f == Single { D } else { Q },
+    };
+    let whole = is_in_registers(Inst::Un(d, Splat, r, a));
+    if let (true, Val::Bits(0)) = (whole, a) {
+        let to = cx.target_real(d, Val::Undef);
+        ins(Ins::Packed(PXor, to, X(to)));
+        return write(cx, d, to)
+    };
+    cx.load(a, w, Rax);
+    if s is Shape::Mask { ins(Ins::One(Neg, B, R(Rax))) };
+    repeat(w);
+    if !whole { return fill_bytes(cx.spot(Val::Reg(d)), size(r)) };
+    let to = cx.target_real(d, Val::Undef);
+    ins(FromBits(Q, to, Rax));
+    ins(Ins::Packed(UnpackLow(Q), to, X(to)));
+    write(cx, d, to)
+}
+
+pub fn convert(cx: Cx, d: Reg, o: Cast, from: Rep, to: Rep, a: Val) with Asm, Panic {
+    if is_in_registers(Inst::Cast(d, o, from, to, a)) { return write(cx, d, read(cx, a, Xmm(0))) };
+    let (x, y) = (cx.spot(a), cx.spot(Val::Reg(d)));
+    if o is Same { return move_bytes(y, x, size(to)) };
+    let (n, s) = shape(from);
+    let (_, t) = shape(to);
+    for k in 0..n {
+        match (s, t) {
+            (Ints(v), Ints(w)) => {
+                get(v, Rax, nth(x, k, v));
+                extend(v, o is ExtS, Rax, R(Rax));
+                put(w, nth(y, k, w), Rax)
+            },
+            // A lane's truth is its lowest bit.
+            (Ints(v), Shape::Mask) => {
+                get(v, Rax, nth(x, k, v));
+                ins(AluImm(Alu::And, D, R(Rax), 1));
+                ins(Ins::One(Neg, B, R(Rax)));
+                put(B, nth(y, k, B), Rax)
+            },
+            (Shape::Mask, Ints(w)) => {
+                ins(MovSign(B, Q, Rax, M(nth(x, k, B))));
+                if o is ExtU { ins(AluImm(Alu::And, Q, R(Rax), 1)) };
+                put(w, nth(y, k, w), Rax)
+            },
+            (Ints(v), Floats(f)) => {
+                extend(v, o is SToF, Rax, M(nth(x, k, v)));
+                float::from_int(f, o is SToF || v != Q, Xmm(0));
+                ins(FMovTo(f, lane_at(y, k, f), Xmm(0)))
+            },
+            (Floats(f), Ints(w)) => {
+                ins(FMov(f, Xmm(0), F(lane_at(x, k, f))));
+                float::to_int(f, bits(w), o is FToS, Xmm(0));
+                put(w, nth(y, k, w), Rax)
+            },
+            (Floats(f), Floats(g)) => {
+                ins(FMov(f, Xmm(0), F(lane_at(x, k, f))));
+                if f != g { ins(Resize(f, Xmm(0), X(Xmm(0)))) };
+                ins(FMovTo(g, lane_at(y, k, g), Xmm(0)))
+            },
+            _ => Panic.panic("a cast between masks and floats"),
+        }
+    }
+}

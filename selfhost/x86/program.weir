@@ -1,0 +1,88 @@
+// x86-64 as `machine::program` asks of a machine: the code of a run of functions, and that of the
+// functions no Weir says.
+use native::mir::{FunId};
+use machine::object::{Code, Sym};
+use machine::place::{Plan};
+use machine::program::{Given, Machine, locals};
+use x86::abi::{REGISTERS};
+use x86::assemble::{Assemble, Writer};
+use x86::hold::{Cx};
+use x86::ins::{Addr, Asm, Gpr};
+use x86::kernel::{at_exit, cloned, cpuid, entry, exported, restore, saved, started, syscall, wait};
+use x86::scan::{Scan};
+use x86::select::{function};
+use x86::wire::{FORMAT};
+
+const CALLED: [Str; 6] = [
+    "rt_syscall",
+    "rt_clone",
+    "rt_restorer",
+    "rt_pause",
+    "rt_cpuid",
+    "rt_xgetbv",
+];
+
+pub handler X86 for Machine with Alloc {alloc: tail} portable, Panic portable {
+    fn format() {
+        FORMAT
+    }
+    fn code(w, of, own) {
+        let c = Writer::new(Code::new(FORMAT, own));
+        let plan = Plan::new(REGISTERS, w.traced);
+        for n in of {
+            let n = FunId(n.wrap::<u32>());
+            let f = *w.m.funs.at(n);
+            {
+                with Scan;
+                plan.make(w.m, f)
+            };
+            c.begin(w.names.fun(n), plan.labels);
+            let cx = Cx { m: w.m, f, plan: &plan, names: w.names, imports: w.imports };
+            {
+                with Assemble(&mut c);
+                function(cx)
+            };
+            c.end();
+            locals(&mut c.code, w.m, f, &plan, |at| {
+                let At { base, disp } = cx.frame(at) else { Panic.panic("the frame's memory") };
+                // The standard numbers `Rsp` 7 and `Rbp` 6.
+                (if base is Rsp { 7 } else { 6 }, disp)
+            })
+        }
+        let Writer { code, .. } = c;
+        code
+    }
+    fn given(m, s, g, own) {
+        one(
+            own,
+            s,
+            || match g {
+                Started(main, alone) => started(alone, main),
+                AtExit => at_exit(),
+                Entry { start, init, picks } => entry(start, init, picks),
+                Exported { f, to, signed } => exported(m, f, to, signed),
+                Given::Called(n) => match n {
+                    0 => syscall(),
+                    1 => cloned(),
+                    2 => restore(),
+                    3 => wait(),
+                    4 => cpuid(),
+                    _ => saved(),
+                },
+            },
+        )
+    }
+    fn called(n) {
+        CALLED.get(n).copied()
+    }
+}
+
+// The function `s` that `code` writes, which has no marks but those it makes.
+fn one(own: Sym, s: Sym, code: fn() with Asm any, Panic) -> Code with Alloc, Panic {
+    let c = Writer::new(Code::new(FORMAT, own));
+    c.begin(s, 0);
+    { with Assemble(&mut c) { code() } };
+    c.end();
+    let Writer { code, .. } = c;
+    code
+}

@@ -1,0 +1,523 @@
+// An instruction's bytes.
+//
+// One shape carries them all: prefixes, an opcode, the byte that names a register and the register
+// or memory beside it, a constant. Of two encodings of one instruction the shorter is written, as
+// LLVM's assembler does, which `tests` holds this to. The distance to a mark or a symbol is left
+// as a `Hole` for whoever places them.
+use std::buf::{Buf};
+use std::cmp::{Ordinal};
+use std::wire::{put_u16_le, put_u32_le, put_u64_le};
+use machine::object::{Mark, Sym};
+use x86::ins::{Ins, Addr, Alu, FloatOp, Gpr, One, Packed, Real, Rm, Shift, Width, Xm};
+
+pub enum Target: forget copy {
+    Place(Mark),
+    // A symbol and the bytes past it.
+    Symbol(Sym, i32),
+    Called(Sym),
+    // The word that holds its address.
+    Slot(Sym),
+    // No distance: how far past the end of each thread's storage it is.
+    Thread(Sym),
+}
+
+// The four bytes at `at` are to be the distance to `to` from `past` bytes after them.
+pub struct Hole: forget copy {
+    pub at: usize,
+    pub past: u8,
+    pub to: Target,
+}
+
+// What stands beside the register an instruction names: another, by its number, or memory.
+enum Beside: forget copy {
+    Reg(u8),
+    Mem(Addr),
+}
+
+// The bytes before the operands.
+struct Op: forget copy {
+    // 0 for none.
+    prefix: u8 = 0,
+    lock: Bool = false,
+    // Whether on 8 bytes.
+    wide: Bool = false,
+    // Whether of the opcodes after 0x0F.
+    far: Bool = false,
+    code: u8,
+    // Whether what stands beside its register is a byte, and whether the register is: 4 to 7 are
+    // then `spl` to `dil` under a REX prefix alone.
+    byte: Bool = false,
+    of_byte: Bool = false,
+}
+
+const OPERAND: u8 = 0x66;
+
+// `code` on operands of `w`: the opcode for bytes is the one before.
+fn sized(w: Width, code: u8, far: Bool) -> Op {
+    match w {
+        B => Op { far, code: code & 0xFE, byte: true, of_byte: true },
+        W => Op { prefix: OPERAND, far, code },
+        D => Op { far, code },
+        Q => Op { wide: true, far, code },
+    }
+}
+
+fn scalar(r: Real) -> u8 {
+    match r {
+        Single => 0xF3,
+        Double => 0xF2,
+    }
+}
+
+fn beside(a: Rm) -> Beside {
+    match a {
+        R(g) => Reg(g.number()),
+        M(m) => Beside::Mem(m),
+    }
+}
+
+fn beside_x(a: Xm) -> Beside {
+    match a {
+        X(x) => Reg(x.0),
+        F(m) => Beside::Mem(m),
+    }
+}
+
+// Whether `k` is one signed byte's.
+fn short(k: i32) -> Bool {
+    -128 <= k <= 127
+}
+
+// `form` where three bits of the opcode stand for the register.
+fn digit(out: &mut Buf<u8>, o: Op, d: u8, rm: Beside, past: u8) -> Option<Hole> with Alloc {
+    form(out, Op { of_byte: false, ..o }, d, rm, past)
+}
+
+// Writes `o`, the register `reg` and `rm`; `past` more bytes will follow.
+fn form(out: &mut Buf<u8>, o: Op, reg: u8, rm: Beside, past: u8) -> Option<Hole> with Alloc {
+    let (index, base) = match rm {
+        Reg(n) => (0, n),
+        Beside::Mem(At { base, .. }) => (0, base.number()),
+        Beside::Mem(Addr::Index { base, index, .. }) => (index.number(), base.number()),
+        Beside::Mem(Named(_, _)) | Beside::Mem(Got(_)) => (0, 0),
+    };
+    if o.prefix != 0 { out.push(o.prefix) };
+    if o.lock { out.push(0xF0) };
+    let rex = (if o.wide { 8u8 } else { 0 }) | reg >> 3 << 2 | index >> 3 << 1 | base >> 3;
+    let odd = o.of_byte && reg in 4..8 || o.byte && rm is Reg(4..=7);
+    if rex != 0 || odd { out.push(0x40 | rex) };
+    if o.far { out.push(0x0F) };
+    out.push(o.code);
+    let mid = (reg & 7) << 3;
+    match rm {
+        Reg(n) => {
+            out.push(0xC0 | mid | n & 7);
+            None
+        },
+        Beside::Mem(At { base, disp }) => {
+            let low = base.number() & 7;
+            out.push(reach(low, disp) | mid | low);
+            if low == 4 { out.push(0x24) };
+            distance(out, low, disp);
+            None
+        },
+        Beside::Mem(Addr::Index { base, index, scale, disp }) => {
+            let low = base.number() & 7;
+            out.push(reach(low, disp) | mid | 4);
+            let by: u8 = match scale {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                _ => 3,
+            };
+            out.push(by << 6 | (index.number() & 7) << 3 | low);
+            distance(out, low, disp);
+            None
+        },
+        Beside::Mem(Named(s, d)) => {
+            out.push(mid | 5);
+            Some(hole(out, past, Symbol(s, d)))
+        },
+        Beside::Mem(Got(s)) => {
+            out.push(mid | 5);
+            Some(hole(out, past, Target::Slot(s)))
+        },
+    }
+}
+
+fn hole(out: &mut Buf<u8>, past: u8, to: Target) -> Hole with Alloc {
+    let at = out.len();
+    put_u32_le(out, 0);
+    Hole { at, past, to }
+}
+
+// How many bytes of `disp` follow a base numbered `low` among its eight, as the top two bits say
+// it: the fifth has no form without any.
+fn reach(low: u8, disp: i32) -> u8 {
+    if disp == 0 && low != 5 { 0 } else if short(disp) { 0x40 } else { 0x80 }
+}
+
+fn distance(out: &mut Buf<u8>, low: u8, disp: i32) with Alloc {
+    match reach(low, disp) {
+        0 => (),
+        0x40 => out.push(disp.wrap::<u8>()),
+        _ => put_u32_le(out, disp.wrap::<u32>()),
+    }
+}
+
+// The constant `k` at the width of an instruction's: 4 bytes for one of 8.
+fn constant(out: &mut Buf<u8>, w: Width, k: i32) with Alloc {
+    match w {
+        B => out.push(k.wrap::<u8>()),
+        W => put_u16_le(out, k.wrap::<u16>()),
+        D | Q => put_u32_le(out, k.wrap::<u32>()),
+    }
+}
+
+fn constant_bytes(w: Width) -> u8 {
+    match w {
+        B => 1,
+        W => 2,
+        D | Q => 4,
+    }
+}
+
+// An opcode with its register in its low three bits.
+fn within(out: &mut Buf<u8>, wide: Bool, far: Bool, code: u8, g: Gpr) with Alloc {
+    let n = g.number();
+    let rex = (if wide { 8u8 } else { 0 }) | n >> 3;
+    if rex != 0 { out.push(0x40 | rex) };
+    if far { out.push(0x0F) };
+    out.push(code | n & 7)
+}
+
+fn alu_imm(out: &mut Buf<u8>, o: Alu, w: Width, to: Rm, k: i32) -> Option<Hole> with Alloc {
+    let d = o.ordinal().wrap::<u8>();
+    if w != B && short(k) {
+        let h = digit(out, sized(w, 0x83, false), d, beside(to), 1);
+        out.push(k.wrap::<u8>());
+        return h
+    };
+    if to is R(Rax) {
+        // `Rax` alone needs no byte of its own.
+        let p = sized(w, d << 3 | 5, false);
+        if p.prefix != 0 { out.push(p.prefix) };
+        if p.wide { out.push(0x48) };
+        out.push(p.code);
+        constant(out, w, k);
+        return None
+    };
+    let h = digit(out, sized(w, 0x81, false), d, beside(to), constant_bytes(w));
+    constant(out, w, k);
+    h
+}
+
+fn shift_digit(o: Shift) -> u8 {
+    match o {
+        Rol => 0,
+        Ror => 1,
+        Shift::Shl => 4,
+        Shr => 5,
+        Sar => 7,
+    }
+}
+
+fn one_digit(o: One) -> u8 {
+    match o {
+        One::Not => 2,
+        Neg => 3,
+        MulU => 4,
+        MulS => 5,
+        DivU => 6,
+        DivS => 7,
+    }
+}
+
+fn float_code(o: FloatOp) -> u8 {
+    match o {
+        SqrtF => 0x51,
+        AddF => 0x58,
+        MulF => 0x59,
+        SubF => 0x5C,
+        MinF => 0x5D,
+        DivF => 0x5E,
+        MaxF => 0x5F,
+    }
+}
+
+fn packed_code(o: Packed) -> u8 {
+    match o {
+        PAdd(B) => 0xFC,
+        PAdd(W) => 0xFD,
+        PAdd(D) => 0xFE,
+        PAdd(Q) => 0xD4,
+        PSub(B) => 0xF8,
+        PSub(W) => 0xF9,
+        PSub(D) => 0xFA,
+        PSub(Q) => 0xFB,
+        PEq(B) => 0x74,
+        PEq(W) => 0x75,
+        PEq(_) => 0x76,
+        PGt(B) => 0x64,
+        PGt(W) => 0x65,
+        PGt(_) => 0x66,
+        PAnd => 0xDB,
+        PAndNot => 0xDF,
+        POr => 0xEB,
+        PXor => 0xEF,
+        PMinUB => 0xDA,
+        PMaxUB => 0xDE,
+        PMulLowW => 0xD5,
+        PMaddW => 0xF5,
+        UnpackLow(B) => 0x60,
+        UnpackLow(W) => 0x61,
+        UnpackLow(D) => 0x62,
+        UnpackLow(Q) => 0x6C,
+    }
+}
+
+fn far(prefix: u8, code: u8) -> Op {
+    Op { prefix, far: true, code }
+}
+
+// Appends the bytes of `i`; where in them a distance is missing.
+pub fn encode(out: &mut Buf<u8>, i: Ins) -> Option<Hole> with Alloc {
+    match i {
+        // Between registers the first is the operand that could be memory.
+        Ins::Alu(o, w, to, R(from)) => {
+            let code = o.ordinal().wrap::<u8>() << 3 | 1;
+            form(out, sized(w, code, false), from.number(), Reg(to.number()), 0)
+        },
+        Ins::Alu(o, w, to, from) => {
+            let code = o.ordinal().wrap::<u8>() << 3 | 3;
+            form(out, sized(w, code, false), to.number(), beside(from), 0)
+        },
+        AluTo(o, w, to, from) => {
+            let code = o.ordinal().wrap::<u8>() << 3 | 1;
+            form(out, sized(w, code, false), from.number(), Beside::Mem(to), 0)
+        },
+        AluImm(o, w, to, k) => alu_imm(out, o, w, to, k),
+        Ins::Test(w, a, b) => { form(out, sized(w, 0x85, false), b.number(), Reg(a.number()), 0) },
+        Mov(w, to, R(from)) => {
+            form(out, sized(w, 0x89, false), from.number(), Reg(to.number()), 0)
+        },
+        Mov(w, to, from) => form(out, sized(w, 0x8B, false), to.number(), beside(from), 0),
+        MovTo(w, to, from) => {
+            form(out, sized(w, 0x89, false), from.number(), Beside::Mem(to), 0)
+        },
+        MovImmTo(w, to, k) => {
+            let h = digit(out, sized(w, 0xC7, false), 0, Beside::Mem(to), constant_bytes(w));
+            constant(out, w, k);
+            h
+        },
+        MovImm(to, k) => {
+            let signed = k.wrap::<i64>();
+            if k <= 0xFFFF_FFFF {
+                within(out, false, false, 0xB8, to);
+                put_u32_le(out, k.wrap::<u32>())
+            } else if -0x8000_0000 <= signed < 0 {
+                digit(out, sized(Q, 0xC7, false), 0, Reg(to.number()), 4);
+                put_u32_le(out, k.wrap::<u32>())
+            } else {
+                within(out, true, false, 0xB8, to);
+                put_u64_le(out, k)
+            };
+            None
+        },
+        MovZero(w, to, from) => {
+            let o = Op { byte: w == B, ..far(0, if w == B { 0xB6 } else { 0xB7 }) };
+            form(out, o, to.number(), beside(from), 0)
+        },
+        MovSign(v, w, to, from) => {
+            let o = match v {
+                B => sized_far(w, 0xBE),
+                W => sized_far(w, 0xBF),
+                _ => Op { wide: w == Q, code: 0x63 },
+            };
+            form(out, Op { byte: v == B, ..o }, to.number(), beside(from), 0)
+        },
+        Lea(to, m) => form(out, sized(Q, 0x8D, false), to.number(), Beside::Mem(m), 0),
+        LeaMark(to, m) => {
+            // As from a symbol's address, whose number does not matter.
+            let Some(h) = form(
+                out,
+                sized(Q, 0x8D, false),
+                to.number(),
+                Beside::Mem(Named(Sym(0), 0)),
+                0,
+            ) else { return None };
+            Some(Hole { to: Place(m), ..h })
+        },
+        ThreadEnd(to) => {
+            // By the `fs` segment, at a constant address, which a base of none says.
+            let n = to.number();
+            out.push(0x64);
+            out.push(0x48 | n >> 3 << 2);
+            out.push(0x8B);
+            out.push((n & 7) << 3 | 4);
+            out.push(0x25);
+            put_u32_le(out, 0);
+            None
+        },
+        LeaThread(to, s) => {
+            // As from any distance of 4 bytes.
+            let far = Beside::Mem(At { base: to, disp: 0x7FFF_FFFF });
+            form(out, sized(Q, 0x8D, false), to.number(), far, 0);
+            let at = out.len() -% 4;
+            Some(Hole { at, past: 0, to: Target::Thread(s) })
+        },
+        Ins::One(o, w, a) => digit(out, sized(w, 0xF7, false), one_digit(o), beside(a), 0),
+        Ins::Mul(w, to, from) => form(out, sized(w, 0xAF, true), to.number(), beside(from), 0),
+        MulImm(w, to, from, k) => {
+            let small = short(k);
+            let past = if small { 1 } else { constant_bytes(w) };
+            let code: u8 = if small { 0x6B } else { 0x69 };
+            let h = form(out, sized(w, code, false), to.number(), beside(from), past);
+            constant(out, if small { B } else { w }, k);
+            h
+        },
+        Ins::Shift(o, w, a) => digit(out, sized(w, 0xD3, false), shift_digit(o), beside(a), 0),
+        ShiftImm(o, w, a, 1) => digit(out, sized(w, 0xD1, false), shift_digit(o), beside(a), 0),
+        ShiftImm(o, w, a, k) => {
+            let h = digit(out, sized(w, 0xC1, false), shift_digit(o), beside(a), 1);
+            out.push(k);
+            h
+        },
+        LowBit(w, to, from) => form(out, sized_far(w, 0xBC), to.number(), beside(from), 0),
+        HighBit(w, to, from) => form(out, sized_far(w, 0xBD), to.number(), beside(from), 0),
+        Ins::Swap(w, a) => {
+            within(out, w == Q, true, 0xC8, a);
+            None
+        },
+        Set(c, to) => {
+            let o = Op { byte: true, ..far(0, 0x90 | c.ordinal().wrap::<u8>()) };
+            digit(out, o, 0, Reg(to.number()), 0)
+        },
+        MovIf(c, w, to, from) => {
+            let o = sized_far(w, 0x40 | c.ordinal().wrap::<u8>());
+            form(out, o, to.number(), beside(from), 0)
+        },
+        Sign(w) => {
+            if w == W { out.push(OPERAND) };
+            if w == Q { out.push(0x48) };
+            out.push(0x99);
+            None
+        },
+        Push(g) => {
+            within(out, false, false, 0x50, g);
+            None
+        },
+        Pop(g) => {
+            within(out, false, false, 0x58, g);
+            None
+        },
+        Leave => {
+            out.push(0xC9);
+            None
+        },
+        Ret => {
+            out.push(0xC3);
+            None
+        },
+        Ins::Trap => {
+            out.push(0x0F);
+            out.push(0x0B);
+            None
+        },
+        Syscall => {
+            out.push(0x0F);
+            out.push(0x05);
+            None
+        },
+        Cpuid => {
+            out.push(0x0F);
+            out.push(0xA2);
+            None
+        },
+        Xgetbv => {
+            for b in [0x0F, 0x01, 0xD0] { out.push(b) };
+            None
+        },
+        Pause => {
+            out.push(0xF3);
+            out.push(0x90);
+            None
+        },
+        Ins::Jump(m) => {
+            out.push(0xE9);
+            Some(hole(out, 0, Place(m)))
+        },
+        JumpIf(c, m) => {
+            out.push(0x0F);
+            out.push(0x80 | c.ordinal().wrap::<u8>());
+            Some(hole(out, 0, Place(m)))
+        },
+        JumpTo(g) => digit(out, Op { code: 0xFF }, 4, Reg(g.number()), 0),
+        Ins::Call(s) => {
+            out.push(0xE8);
+            Some(hole(out, 0, Called(s)))
+        },
+        CallTo(a) => digit(out, Op { code: 0xFF }, 2, beside(a), 0),
+        TradeTo(w, m, g) => {
+            let o = Op { lock: true, ..sized(w, 0xB1, true) };
+            form(out, o, g.number(), Beside::Mem(m), 0)
+        },
+        AddTo(w, m, g) => {
+            let o = Op { lock: true, ..sized(w, 0xC1, true) };
+            form(out, o, g.number(), Beside::Mem(m), 0)
+        },
+        SwapTo(w, m, g) => form(out, sized(w, 0x87, false), g.number(), Beside::Mem(m), 0),
+        Ins::Fence => {
+            out.extend_from_slice(b"\x0F\xAE\xF0");
+            None
+        },
+        Ins::Prefetch(m) => digit(out, far(0, 0x18), 1, Beside::Mem(m), 0),
+        FMov(_, to, X(from)) => form(out, far(0, 0x28), to.0, Reg(from.0), 0),
+        FMov(r, to, from) => form(out, far(scalar(r), 0x10), to.0, beside_x(from), 0),
+        FMovTo(r, to, from) => form(out, far(scalar(r), 0x11), from.0, Beside::Mem(to), 0),
+        FromBits(w, to, from) => {
+            let o = Op { wide: w == Q, ..far(OPERAND, 0x6E) };
+            form(out, o, to.0, Reg(from.number()), 0)
+        },
+        ToBits(w, to, from) => {
+            let o = Op { wide: w == Q, ..far(OPERAND, 0x7E) };
+            form(out, o, from.0, Reg(to.number()), 0)
+        },
+        Float(o, r, to, from) => {
+            form(out, far(scalar(r), float_code(o)), to.0, beside_x(from), 0)
+        },
+        FCmp(r, a, b) => {
+            form(out, far(if r == Double { OPERAND } else { 0 }, 0x2E), a.0, beside_x(b), 0)
+        },
+        FromInt(r, w, to, from) => {
+            let o = Op { wide: w == Q, ..far(scalar(r), 0x2A) };
+            form(out, o, to.0, beside(from), 0)
+        },
+        ToInt(r, w, to, from) => {
+            let o = Op { wide: w == Q, ..far(scalar(r), 0x2C) };
+            form(out, o, to.number(), beside_x(from), 0)
+        },
+        Resize(r, to, from) => form(out, far(scalar(r), 0x5A), to.0, beside_x(from), 0),
+        Whole(to, m) => form(out, far(0, 0x10), to.0, Beside::Mem(m), 0),
+        WholeTo(m, from) => form(out, far(0, 0x11), from.0, Beside::Mem(m), 0),
+        Half(to, m) => form(out, far(0xF3, 0x7E), to.0, Beside::Mem(m), 0),
+        HalfTo(m, from) => form(out, far(OPERAND, 0xD6), from.0, Beside::Mem(m), 0),
+        Ins::Packed(o, to, from) => {
+            form(out, far(OPERAND, packed_code(o)), to.0, beside_x(from), 0)
+        },
+        ByteSigns(to, from) => form(out, far(OPERAND, 0xD7), to.number(), Reg(from.0), 0),
+        Pick(to, from, k) => {
+            let h = form(out, far(OPERAND, 0x70), to.0, Reg(from.0), 1);
+            out.push(k);
+            h
+        },
+    }
+}
+
+fn sized_far(w: Width, code: u8) -> Op {
+    match w {
+        W => far(OPERAND, code),
+        Q => Op { wide: true, ..far(0, code) },
+        _ => far(0, code),
+    }
+}

@@ -1,0 +1,108 @@
+// What the scan (`machine::place`) asks of selection for x86-64: which instructions call, which of
+// their operands may stay in memory, and what is done to vectors in registers.
+use native::mir::{Bin as Op, Cast, Inst, Rep, Un, Val};
+use machine::regs::{Selects, is_vector};
+use x86::ins::{Packed, Width};
+
+// Whether `r` is a vector that fills a register.
+fn is_whole(r: Rep) -> Bool {
+    r is Rep::Lanes(16, 8)
+        | Rep::Lanes(8, 16)
+        | Rep::Lanes(4, 32)
+        | Rep::Lanes(2, 64)
+        | Rep::Truths(16, _)
+}
+
+// Whether `i` reads and makes its vectors in registers: SSE2 does it to 16 bytes at once. All else
+// is done to them in memory.
+pub fn is_in_registers(i: Inst) -> Bool {
+    match i {
+        // In memory a mask's lane is as wide as those it was made of.
+        Load(_, r, _, _) | Store(r, _, _, _) => is_whole(r) && !(r is Rep::Truths(_, 16 | 32 | 64)),
+        Inst::Bin(_, o, r, _, _) => is_whole(r) && packed(o, r) is Some(_),
+        Inst::Test(_, _, r, _, _) | Inst::Select(_, r, _, _, _) => {
+            r is Rep::Lanes(16, 8) | Rep::Truths(16, _)
+        },
+        Inst::Un(_, AnyLane | AllLanes | LaneBits, r, _) => r is Rep::Truths(16, _),
+        Inst::Un(_, Splat | Un::Not, r, _) => is_whole(r),
+        Inst::Cast(_, Same, r, s, _) => is_whole(r) && is_whole(s),
+        _ => false,
+    }
+}
+
+// What a register of 16 bytes does for the lanes of an `r`, in place of each lane's own.
+pub fn packed(o: Op, r: Rep) -> Option<Packed> {
+    let w = match r {
+        Rep::Lanes(_, 8) | Rep::Truths(_, _) => B,
+        Rep::Lanes(_, 16) => W,
+        Rep::Lanes(_, 32) => D,
+        Rep::Lanes(_, _) => Q,
+        _ => return None,
+    };
+    match o {
+        Op::Add | FitAddS | FitAddU => Some(PAdd(w)),
+        Op::Sub | FitSubS | FitSubU => Some(PSub(w)),
+        Op::Mul | FitMulS | FitMulU if w is W => Some(PMulLowW),
+        Op::And => Some(PAnd),
+        Op::Or => Some(POr),
+        Op::Xor => Some(PXor),
+        _ => None,
+    }
+}
+
+// The operands of `i` that it can read from memory, the one it does so at least cost first, and
+// what they must have been loaded as.
+fn in_memory(i: Inst) -> ([Option<Val>; 2], Rep) {
+    let fixed = |v: Val| v is Val::Bits(_) | Val::Null;
+    match i {
+        Inst::Test(_, Test::Eq | Test::Ne | LtS | LeS | LtU | LeU, r, a, b) if !is_vector(r) => {
+            (if fixed(b) { [Some(a), None] } else { [Some(b), Some(a)] }, r)
+        },
+        // One of fewer bytes is done in 4, which are not all its own in memory.
+        Inst::Bin(_, Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor | FitAddS | FitAddU | FitMulS | FitMulU, r, a, b)
+        | Inst::Trap(_, _, AddS | AddU, r, a, b) if r is I32 | I64 && !fixed(b) => ([
+            Some(b),
+            Some(a),
+        ], r),
+        Inst::Bin(_, Op::Sub | FitSubS | FitSubU, r, _, b)
+        | Inst::Trap(_, _, SubS | SubU, r, _, b) if r is I32 | I64 => ([Some(b), None], r),
+        Inst::Bin(_, FAdd | FMul, r, a, b) if r is F32 | F64 => ([Some(b), Some(a)], r),
+        Inst::Bin(_, FSub | FDiv, r, _, b) if r is F32 | F64 => ([Some(b), None], r),
+        Branch(v, _, _) => ([Some(v), None], I1),
+        Unwinds(u, _, _) => ([Some(u), None], Rep::Ptr),
+        _ => ([None, None], I1),
+    }
+}
+
+// How many bytes a copy or a fill written in place moves; past them it is a call of C's.
+pub const IN_PLACE: u64 = 128;
+
+// Whether the code of `i` calls a function, which keeps only some registers. Selection calls none
+// for any other.
+fn is_call(i: Inst) -> Bool {
+    match i {
+        Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Inst::Foreign(_, _, _) => true,
+        CallAt(_, _, _, _) | MulAdd(_, _, _, _, _) => true,
+        Inst::Bin(_, o, _, _, _) => o is Op::FRem,
+        Inst::Un(_, o, _, _) => o is Un::FFloor | Un::FCeil | Un::FTrunc | Un::FRound,
+        // Two that may overlap are not copied piece by piece.
+        Copy(_, _, Val::Bits(n)) | Fill(_, _, Val::Bits(n)) => IN_PLACE < n,
+        Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => true,
+        _ => false,
+    }
+}
+
+pub handler Scan for Selects {
+    fn calls(i) {
+        is_call(i)
+    }
+    fn in_registers(i) {
+        is_in_registers(i)
+    }
+    fn fills(r) {
+        is_whole(r)
+    }
+    fn folds(i) {
+        in_memory(i)
+    }
+}

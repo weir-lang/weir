@@ -1,0 +1,74 @@
+// How x86-64 holds the addresses left open in its code, by the numbers its ABI gives them.
+use machine::object::{Format, Meaning, Wire, aligned};
+
+pub const FORMAT: Format = Format {
+    name: "x86-64",
+    machine: 62,
+    address: 1,
+    low: 10,
+    import: 6,
+    loader: "/lib64/ld-linux-x86-64.so.2",
+    page: 4096,
+    // `int3`.
+    fill: 0xCC,
+    step: 8,
+    // `Rbp`.
+    frame: 6,
+};
+
+// Four bytes, the distance from their place to the symbol, plus the addend; to where a call of it
+// goes; to the word that holds its address, by an access the linker may turn into the address itself
+// (`GOTPCRELX` under a REX prefix); and how far it is past the end of each thread's storage.
+pub const NEAR: u32 = 2;
+pub const CALL: u32 = 4;
+pub const WORD: u32 = 42;
+pub const OWN: u32 = 23;
+
+const R_GOTPCREL: u32 = 9;
+const R_32: u32 = 10;
+const R_32S: u32 = 11;
+const R_GOTTPOFF: u32 = 22;
+const R_GOTPCRELX: u32 = 41;
+
+// Whether the four bytes at `at` are of a `mov` from a word that may be made a `lea`.
+fn is_relaxed(kind: u32, b: &[u8], at: usize) -> Bool {
+    kind is R_GOTPCRELX | WORD && 2 <= at && b.get(at - 2).copied() is Some(0x8B)
+}
+
+pub handler Wired for Wire with Panic portable {
+    fn meaning(kind) {
+        Some(match kind {
+            0 => Nothing,
+            NEAR | CALL => Near,
+            R_32 | R_32S => Whole,
+            R_GOTPCREL | R_GOTPCRELX | WORD => Word,
+            R_GOTTPOFF => OwnWord,
+            OWN => Own,
+            _ => return None,
+        })
+    }
+    fn put(kind, out, at, to, place) {
+        let v = if kind is R_32 | R_32S | OWN { to } else { to -% place };
+        let v = i32::try_from(v) ?? return false;
+        store_le(out, at, v);
+        true
+    }
+    fn relaxes(kind, b, at) {
+        is_relaxed(kind, b, at)
+    }
+    fn relax(kind, out, at) {
+        if !is_relaxed(kind, out, at) { return kind };
+        if let Some(b) = out.get_mut(at -% 2) { *b = 0x8D };
+        NEAR
+    }
+    fn step(out, at, place, word) {
+        // `jmp [rip + word]`
+        out[at] = 0xFF;
+        out[at + 1] = 0x25;
+        store_le(out, at + 2, (word - (place + 6)).wrap::<u32>())
+    }
+    // Its end is where the thread's register points.
+    fn storage(size, align) {
+        0 -% aligned(size, align).wrap::<i64>()
+    }
+}

@@ -1,0 +1,706 @@
+// The x86-64 instructions this backend uses, as values, and the effect selection writes them by.
+//
+// An instruction is one the CPU has, its operands in the forms the CPU takes: what no encoding
+// holds (two addresses, a 64-bit constant in an `add`) is no value of `Ins`. Its text, in the
+// Intel syntax `llvm-mc` reads, is what the encoder's table is generated from, and a listing.
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use std::string::{Display, Fmt, put_str};
+use machine::object::{Mark, Sym};
+use machine::walk::{Held};
+
+// In the order of their numbers.
+pub enum Gpr: forget copy {
+    Rax,
+    Rcx,
+    Rdx,
+    Rbx,
+    Rsp,
+    Rbp,
+    Rsi,
+    Rdi,
+    R8,
+    R9,
+    R10,
+    R11,
+    R12,
+    R13,
+    R14,
+    R15,
+}
+
+const GPRS: [Gpr; 16] = [
+    Rax,
+    Rcx,
+    Rdx,
+    Rbx,
+    Rsp,
+    Rbp,
+    Rsi,
+    Rdi,
+    R8,
+    R9,
+    R10,
+    R11,
+    R12,
+    R13,
+    R14,
+    R15,
+];
+
+impl Eq for Gpr = DeriveEq;
+impl Ordinal for Gpr = DeriveOrdinal;
+
+// One of the sixteen of 128 bits, by its number.
+pub struct Xmm(pub u8): forget copy;
+
+impl Eq for Xmm = DeriveEq;
+
+// How much of a register an instruction works on: 1, 2, 4 or 8 bytes. A write of 4 clears the rest
+// of the register, one of 1 or 2 keeps it.
+pub enum Width: forget copy {
+    B,
+    W,
+    D,
+    Q,
+}
+
+impl Eq for Width = DeriveEq;
+
+// A scalar float: `f32` or `f64`.
+pub enum Real: forget copy {
+    Single,
+    Double,
+}
+
+impl Eq for Real = DeriveEq;
+
+pub enum Addr: forget copy {
+    At { base: Gpr, disp: i32 },
+    // `scale` is 1, 2, 4 or 8, and `index` is not `Rsp`.
+    Index { base: Gpr, index: Gpr, scale: u8, disp: i32 },
+    Named(Sym, i32),
+    // The word that holds the address of a symbol another file may define.
+    Got(Sym),
+}
+
+impl Addr {
+    // Whether it is found by what `g` holds.
+    pub fn reads(self, g: Gpr) -> Bool {
+        match self {
+            At { base, .. } => base == g,
+            Addr::Index { base, index, .. } => base == g || index == g,
+            Named(_, _) | Got(_) => false,
+        }
+    }
+
+    // The memory `k` bytes further on.
+    pub fn plus(self, k: i32) -> Addr {
+        match self {
+            At { base, disp } => At { base, disp: disp +% k },
+            Addr::Index { base, index, scale, disp } => Addr::Index {
+                base,
+                index,
+                scale,
+                disp: disp +% k,
+            },
+            Named(s, d) => Named(s, d +% k),
+            Got(s) => Got(s),
+        }
+    }
+}
+
+// A register or memory: the operand that may be either.
+pub enum Rm: forget copy {
+    R(Gpr),
+    M(Addr),
+}
+
+pub enum Xm: forget copy {
+    X(Xmm),
+    F(Addr),
+}
+
+// In the order of their numbers.
+pub enum Alu: forget copy {
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+}
+
+impl Ordinal for Alu = DeriveOrdinal;
+
+pub enum Shift: forget copy {
+    Rol,
+    Ror,
+    Shl,
+    Shr,
+    Sar,
+}
+
+// On one operand; the last four read `Rax` and, past a byte, `Rdx`, and write both.
+pub enum One: forget copy {
+    Not,
+    Neg,
+    MulU,
+    MulS,
+    DivU,
+    DivS,
+}
+
+// In the order of their numbers.
+pub enum Cond: forget copy {
+    Overflow,
+    NoOverflow,
+    Below,
+    AboveEq,
+    Equal,
+    NotEqual,
+    BelowEq,
+    Above,
+    Negative,
+    Positive,
+    Parity,
+    NoParity,
+    Less,
+    GreaterEq,
+    LessEq,
+    Greater,
+}
+
+impl Eq for Cond = DeriveEq;
+impl Ordinal for Cond = DeriveOrdinal;
+
+impl Cond {
+    pub fn not(self) -> Cond {
+        match self {
+            Overflow => NoOverflow,
+            NoOverflow => Overflow,
+            Below => AboveEq,
+            AboveEq => Below,
+            Cond::Equal => NotEqual,
+            NotEqual => Cond::Equal,
+            BelowEq => Above,
+            Above => BelowEq,
+            Negative => Positive,
+            Positive => Negative,
+            Parity => NoParity,
+            NoParity => Parity,
+            Cond::Less => GreaterEq,
+            GreaterEq => Cond::Less,
+            LessEq => Cond::Greater,
+            Cond::Greater => LessEq,
+        }
+    }
+}
+
+pub enum FloatOp: forget copy {
+    AddF,
+    MulF,
+    SubF,
+    DivF,
+    MinF,
+    MaxF,
+    SqrtF,
+}
+
+// Of integers in the lanes of a whole register, or of its bits.
+pub enum Packed: forget copy {
+    PAdd(Width),
+    PSub(Width),
+    // Not of 8 bytes.
+    PEq(Width),
+    PGt(Width),
+    PAnd,
+    // The second's bits where the first has none.
+    PAndNot,
+    POr,
+    PXor,
+    PMinUB,
+    PMaxUB,
+    PMulLowW,
+    PMaddW,
+    // The low halves' lanes in turn.
+    UnpackLow(Width),
+}
+
+pub enum Ins: forget copy {
+    // `to op= from`, `to op= register`, `to op= constant`, a constant of 8 bytes sign-extended.
+    Alu(Alu, Width, Gpr, Rm),
+    AluTo(Alu, Width, Addr, Gpr),
+    AluImm(Alu, Width, Rm, i32),
+    Test(Width, Gpr, Gpr),
+    // A register from a register or memory, memory from a register or a constant.
+    Mov(Width, Gpr, Rm),
+    MovTo(Width, Addr, Gpr),
+    MovImmTo(Width, Addr, i32),
+    // The whole register; no flag changes.
+    MovImm(Gpr, u64),
+    // From 1 or 2 bytes to all of the register.
+    MovZero(Width, Gpr, Rm),
+    // From 1, 2 or 4 bytes to the second width.
+    MovSign(Width, Width, Gpr, Rm),
+    Lea(Gpr, Addr),
+    LeaMark(Gpr, Mark),
+    // The thread's register, which ends its own storage, and a symbol there past that in `to`.
+    ThreadEnd(Gpr),
+    LeaThread(Gpr, Sym),
+    One(One, Width, Rm),
+    Mul(Width, Gpr, Rm),
+    MulImm(Width, Gpr, Rm, i32),
+    // By `cl`, and by a constant.
+    Shift(Shift, Width, Rm),
+    ShiftImm(Shift, Width, Rm, u8),
+    // The lowest and the highest bit set; of zero, nothing but the flag `Equal`.
+    LowBit(Width, Gpr, Rm),
+    HighBit(Width, Gpr, Rm),
+    Swap(Width, Gpr),
+    // The low byte.
+    Set(Cond, Gpr),
+    MovIf(Cond, Width, Gpr, Rm),
+    // `Rax`'s sign in all of `Rdx`.
+    Sign(Width),
+    Push(Gpr),
+    Pop(Gpr),
+    Leave,
+    Ret,
+    Trap,
+    // The kernel's call `Rax`; `Rcx` and `R11` are lost.
+    Syscall,
+    // A turn of a loop that waits for another thread.
+    Pause,
+    // What the processor is: leaf `Rax`, part `Rcx`, answered in `Rax`, `Rbx`, `Rcx` and `Rdx`; and
+    // which registers the system saves, `Rcx` being 0, in `Rdx` and `Rax`.
+    Cpuid,
+    Xgetbv,
+    Jump(Mark),
+    JumpIf(Cond, Mark),
+    JumpTo(Gpr),
+    Call(Sym),
+    CallTo(Rm),
+    // Each locked. `Rax` holds what the memory is to hold, then what it held.
+    TradeTo(Width, Addr, Gpr),
+    AddTo(Width, Addr, Gpr),
+    SwapTo(Width, Addr, Gpr),
+    Fence,
+    Prefetch(Addr),
+    // A float from memory clears the rest of the register.
+    FMov(Real, Xmm, Xm),
+    FMovTo(Real, Addr, Xmm),
+    // The same bits, 4 or 8 bytes.
+    FromBits(Width, Xmm, Gpr),
+    ToBits(Width, Gpr, Xmm),
+    Float(FloatOp, Real, Xmm, Xm),
+    // `Parity` where either is a NaN.
+    FCmp(Real, Xmm, Xm),
+    // From an integer of 4 or 8 bytes, to one (toward zero), and from the other float.
+    FromInt(Real, Width, Xmm, Rm),
+    ToInt(Real, Width, Gpr, Xm),
+    Resize(Real, Xmm, Xm),
+    // 16 bytes, 8, or 4, anywhere; fewer than 16 clear the rest of the register.
+    Whole(Xmm, Addr),
+    WholeTo(Addr, Xmm),
+    Half(Xmm, Addr),
+    HalfTo(Addr, Xmm),
+    Packed(Packed, Xmm, Xm),
+    // The sign of each byte.
+    ByteSigns(Gpr, Xmm),
+    // Each 4 bytes picked by 2 bits.
+    Pick(Xmm, Xmm, u8),
+}
+
+// Writes the function being compiled.
+pub effect Asm {
+    fn ins(i: Ins);
+    // What the code written so far leaves in the registers a call does not keep.
+    fn held() -> Held;
+    fn hold(h: Held);
+    // A place yet to be bound, and its binding to the next instruction.
+    fn mark() -> Mark;
+    fn bind(m: Mark);
+    // What is written next is from the source's place of this number.
+    fn from(place: u32);
+    // What is written next is the code of the function's next instruction, for one told of where its
+    // locals are.
+    fn here();
+    // The distance of each mark from the table's start, 4 bytes each, which `at` is bound to.
+    fn table(at: Mark, to: &[Mark]);
+    // The symbol of a function another file may define: what its name begins with, the runtime's
+    // alike and nothing C's, and the rest.
+    fn outside(prefix: Str, name: Str) -> Sym;
+}
+
+const NAMES: [Str; 64] = [
+    "al",
+    "cl",
+    "dl",
+    "bl",
+    "spl",
+    "bpl",
+    "sil",
+    "dil",
+    "r8b",
+    "r9b",
+    "r10b",
+    "r11b",
+    "r12b",
+    "r13b",
+    "r14b",
+    "r15b",
+    "ax",
+    "cx",
+    "dx",
+    "bx",
+    "sp",
+    "bp",
+    "si",
+    "di",
+    "r8w",
+    "r9w",
+    "r10w",
+    "r11w",
+    "r12w",
+    "r13w",
+    "r14w",
+    "r15w",
+    "eax",
+    "ecx",
+    "edx",
+    "ebx",
+    "esp",
+    "ebp",
+    "esi",
+    "edi",
+    "r8d",
+    "r9d",
+    "r10d",
+    "r11d",
+    "r12d",
+    "r13d",
+    "r14d",
+    "r15d",
+    "rax",
+    "rcx",
+    "rdx",
+    "rbx",
+    "rsp",
+    "rbp",
+    "rsi",
+    "rdi",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15",
+];
+
+impl Width {
+    pub fn bytes(self) -> u32 {
+        match self {
+            B => 1,
+            W => 2,
+            D => 4,
+            Q => 8,
+        }
+    }
+
+    // Its place among the four.
+    pub fn rank(self) -> usize ensures result < 4 {
+        match self {
+            B => 0,
+            W => 1,
+            D => 2,
+            Q => 3,
+        }
+    }
+}
+
+impl Gpr {
+    // Its number.
+    pub fn number(self) -> u8 ensures result < 16 {
+        let n = self.ordinal();
+        if n < 16 { n.wrap::<u8>() & 15 } else { 0 }
+    }
+
+    pub fn numbered(n: u8) -> Gpr {
+        GPRS[usize::from(n & 15)]
+    }
+}
+
+// A register by its name at a width.
+struct Part(Width, Gpr): copy;
+
+impl Display for Part {
+    fn fmt(&self) with Fmt {
+        let k = self.0.rank() *% 16 +% usize::from(self.1.number());
+        if k < 64 { put_str(NAMES[k]) }
+    }
+}
+
+impl Display for Gpr {
+    fn fmt(&self) with Fmt {
+        Part(Q, *self).fmt()
+    }
+}
+
+impl Display for Xmm {
+    fn fmt(&self) with Fmt {
+        f"xmm{self.0}".fmt()
+    }
+}
+
+impl Display for Addr {
+    fn fmt(&self) with Fmt {
+        match *self {
+            At { base, disp } => f"[{base}{disp:+}]".fmt(),
+            Addr::Index { base, index, scale, disp } => f"[{base}+{scale}*{index}{disp:+}]".fmt(),
+            Named(s, d) => f"[rip+{s}{d:+}]".fmt(),
+            Got(s) => f"[rip+{s}@GOTPCREL]".fmt(),
+        }
+    }
+}
+
+// Memory by how many bytes of it are meant.
+struct Sized(u32, Addr): copy;
+
+impl Display for Sized {
+    fn fmt(&self) with Fmt {
+        let name = match self.0 {
+            1 => "byte",
+            2 => "word",
+            4 => "dword",
+            8 => "qword",
+            _ => "xmmword",
+        };
+        f"{name} ptr {self.1}".fmt()
+    }
+}
+
+struct Either(Width, Rm): copy;
+
+impl Display for Either {
+    fn fmt(&self) with Fmt {
+        match self.1 {
+            R(g) => Part(self.0, g).fmt(),
+            M(m) => Sized(self.0.bytes(), m).fmt(),
+        }
+    }
+}
+
+struct EitherX(u32, Xm): copy;
+
+impl Display for EitherX {
+    fn fmt(&self) with Fmt {
+        match self.1 {
+            X(x) => x.fmt(),
+            F(m) => Sized(self.0, m).fmt(),
+        }
+    }
+}
+
+impl Display for Alu {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            Alu::Add => "add",
+            Alu::Or => "or",
+            Adc => "adc",
+            Sbb => "sbb",
+            Alu::And => "and",
+            Alu::Sub => "sub",
+            Alu::Xor => "xor",
+            Cmp => "cmp",
+        })
+    }
+}
+
+impl Display for Shift {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            Rol => "rol",
+            Ror => "ror",
+            Shift::Shl => "shl",
+            Shr => "shr",
+            Sar => "sar",
+        })
+    }
+}
+
+impl Display for One {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            One::Not => "not",
+            Neg => "neg",
+            MulU => "mul",
+            MulS => "imul",
+            DivU => "div",
+            DivS => "idiv",
+        })
+    }
+}
+
+impl Display for Cond {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            Overflow => "o",
+            NoOverflow => "no",
+            Below => "b",
+            AboveEq => "ae",
+            Cond::Equal => "e",
+            NotEqual => "ne",
+            BelowEq => "be",
+            Above => "a",
+            Negative => "s",
+            Positive => "ns",
+            Parity => "p",
+            NoParity => "np",
+            Cond::Less => "l",
+            GreaterEq => "ge",
+            LessEq => "le",
+            Cond::Greater => "g",
+        })
+    }
+}
+
+impl Real {
+    pub fn bytes(self) -> u32 {
+        match self {
+            Single => 4,
+            Double => 8,
+        }
+    }
+
+    fn suffix(self) -> Str {
+        match self {
+            Single => "ss",
+            Double => "sd",
+        }
+    }
+}
+
+fn letter(w: Width) -> Str {
+    match w {
+        B => "b",
+        W => "w",
+        D => "d",
+        Q => "q",
+    }
+}
+
+impl Display for Packed {
+    fn fmt(&self) with Fmt {
+        match *self {
+            PAdd(w) => f"padd{letter(w)}".fmt(),
+            PSub(w) => f"psub{letter(w)}".fmt(),
+            PEq(w) => f"pcmpeq{letter(w)}".fmt(),
+            PGt(w) => f"pcmpgt{letter(w)}".fmt(),
+            PAnd => put_str("pand"),
+            PAndNot => put_str("pandn"),
+            POr => put_str("por"),
+            PXor => put_str("pxor"),
+            PMinUB => put_str("pminub"),
+            PMaxUB => put_str("pmaxub"),
+            PMulLowW => put_str("pmullw"),
+            PMaddW => put_str("pmaddwd"),
+            UnpackLow(B) => put_str("punpcklbw"),
+            UnpackLow(W) => put_str("punpcklwd"),
+            UnpackLow(D) => put_str("punpckldq"),
+            UnpackLow(Q) => put_str("punpcklqdq"),
+        }
+    }
+}
+
+impl Display for Ins {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Ins::Alu(o, w, to, from) => f"{o} {Part(w, to)}, {Either(w, from)}".fmt(),
+            AluTo(o, w, to, from) => f"{o} {Sized(w.bytes(), to)}, {Part(w, from)}".fmt(),
+            AluImm(o, w, to, k) => f"{o} {Either(w, to)}, {k}".fmt(),
+            Ins::Test(w, a, b) => f"test {Part(w, a)}, {Part(w, b)}".fmt(),
+            Mov(w, to, from) => f"mov {Part(w, to)}, {Either(w, from)}".fmt(),
+            MovTo(w, to, from) => f"mov {Sized(w.bytes(), to)}, {Part(w, from)}".fmt(),
+            MovImmTo(w, to, k) => f"mov {Sized(w.bytes(), to)}, {k}".fmt(),
+            MovImm(to, k) => if k <= 0xFFFF_FFFF {
+                f"mov {Part(D, to)}, {k}".fmt()
+            } else if !0x7FFF_FFFF <= k {
+                f"mov {to}, {k.wrap::<i64>()}".fmt()
+            } else {
+                f"movabs {to}, {k}".fmt()
+            },
+            MovZero(w, to, from) => f"movzx {Part(D, to)}, {Either(w, from)}".fmt(),
+            MovSign(D, w, to, from) => f"movsxd {Part(w, to)}, {Either(D, from)}".fmt(),
+            MovSign(v, w, to, from) => f"movsx {Part(w, to)}, {Either(v, from)}".fmt(),
+            Lea(to, m) => f"lea {to}, {m}".fmt(),
+            LeaMark(to, m) => f"lea {to}, [rip+{m}]".fmt(),
+            ThreadEnd(to) => f"mov {to}, qword ptr fs:[0]".fmt(),
+            LeaThread(to, s) => f"lea {to}, [{to}+{s}@TPOFF]".fmt(),
+            Ins::One(o, w, a) => f"{o} {Either(w, a)}".fmt(),
+            Ins::Mul(w, to, from) => f"imul {Part(w, to)}, {Either(w, from)}".fmt(),
+            MulImm(w, to, from, k) => f"imul {Part(w, to)}, {Either(w, from)}, {k}".fmt(),
+            Ins::Shift(o, w, a) => f"{o} {Either(w, a)}, cl".fmt(),
+            ShiftImm(o, w, a, k) => f"{o} {Either(w, a)}, {k}".fmt(),
+            LowBit(w, to, from) => f"bsf {Part(w, to)}, {Either(w, from)}".fmt(),
+            HighBit(w, to, from) => f"bsr {Part(w, to)}, {Either(w, from)}".fmt(),
+            Ins::Swap(w, a) => f"bswap {Part(w, a)}".fmt(),
+            Set(c, to) => f"set{c} {Part(B, to)}".fmt(),
+            MovIf(c, w, to, from) => f"cmov{c} {Part(w, to)}, {Either(w, from)}".fmt(),
+            Sign(W) => put_str("cwd"),
+            Sign(Q) => put_str("cqo"),
+            Sign(_) => put_str("cdq"),
+            Push(g) => f"push {g}".fmt(),
+            Pop(g) => f"pop {g}".fmt(),
+            Leave => put_str("leave"),
+            Ret => put_str("ret"),
+            Ins::Trap => put_str("ud2"),
+            Syscall => put_str("syscall"),
+            Pause => put_str("pause"),
+            Cpuid => put_str("cpuid"),
+            Xgetbv => put_str("xgetbv"),
+            Ins::Jump(m) => f"jmp {m}".fmt(),
+            JumpIf(c, m) => f"j{c} {m}".fmt(),
+            JumpTo(g) => f"jmp {g}".fmt(),
+            Ins::Call(s) => f"call {s}".fmt(),
+            CallTo(a) => f"call {Either(Q, a)}".fmt(),
+            TradeTo(w, m, g) => f"lock cmpxchg {Sized(w.bytes(), m)}, {Part(w, g)}".fmt(),
+            AddTo(w, m, g) => f"lock xadd {Sized(w.bytes(), m)}, {Part(w, g)}".fmt(),
+            SwapTo(w, m, g) => f"xchg {Sized(w.bytes(), m)}, {Part(w, g)}".fmt(),
+            Ins::Fence => put_str("mfence"),
+            Ins::Prefetch(m) => f"prefetcht0 {Sized(1, m)}".fmt(),
+            FMov(_, to, X(from)) => f"movaps {to}, {from}".fmt(),
+            FMov(r, to, from) => f"mov{r.suffix()} {to}, {EitherX(r.bytes(), from)}".fmt(),
+            FMovTo(r, to, from) => f"mov{r.suffix()} {Sized(r.bytes(), to)}, {from}".fmt(),
+            FromBits(w, to, from) => f"mov{letter(w)} {to}, {Part(w, from)}".fmt(),
+            ToBits(w, to, from) => f"mov{letter(w)} {Part(w, to)}, {from}".fmt(),
+            Float(o, r, to, from) => {
+                let name = match o {
+                    AddF => "add",
+                    MulF => "mul",
+                    SubF => "sub",
+                    DivF => "div",
+                    MinF => "min",
+                    MaxF => "max",
+                    SqrtF => "sqrt",
+                };
+                f"{name}{r.suffix()} {to}, {EitherX(r.bytes(), from)}".fmt()
+            },
+            FCmp(r, a, b) => f"ucomi{r.suffix()} {a}, {EitherX(r.bytes(), b)}".fmt(),
+            FromInt(r, w, to, from) => f"cvtsi2{r.suffix()} {to}, {Either(w, from)}".fmt(),
+            ToInt(r, w, to, from) => f"cvtt{r.suffix()}2si {Part(w, to)}, {EitherX(r.bytes(), from)}".fmt(),
+            Resize(Single, to, from) => f"cvtss2sd {to}, {EitherX(4, from)}".fmt(),
+            Resize(Double, to, from) => f"cvtsd2ss {to}, {EitherX(8, from)}".fmt(),
+            Whole(to, m) => f"movups {to}, {Sized(16, m)}".fmt(),
+            WholeTo(m, from) => f"movups {Sized(16, m)}, {from}".fmt(),
+            Half(to, m) => f"movq {to}, {Sized(8, m)}".fmt(),
+            HalfTo(m, from) => f"movq {Sized(8, m)}, {from}".fmt(),
+            Ins::Packed(o, to, from) => f"{o} {to}, {EitherX(16, from)}".fmt(),
+            ByteSigns(to, from) => f"pmovmskb {Part(D, to)}, {from}".fmt(),
+            Pick(to, from, k) => f"pshufd {to}, {from}, {k}".fmt(),
+        }
+    }
+}

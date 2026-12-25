@@ -1,0 +1,477 @@
+// Calls, a function's first instructions and its last: what `x86::abi` says, done.
+use std::buf::{Buf};
+use native::mir::{FunId, Import, Reg, Rep, Rt, Run, Val, param};
+use machine::moves::{Moves};
+use machine::program::{Outer};
+use machine::regs::{Home, Spot, answers_apart, is_vector};
+use machine::walk::{Held};
+use x86::abi::{KEPT, REGISTERS, answer, spot};
+use x86::hold::{Cx, Half, bit, extend, real, width};
+use x86::ins::{Addr, Alu, Asm, Gpr, Ins, Rm, Width, Xm, Xmm};
+use x86::lanes;
+
+// None yet.
+pub fn moves() -> Moves<Gpr> {
+    Moves::new(Rax)
+}
+
+// Makes them, by way of `R11`.
+pub fn run(all: Moves<Gpr>) with Asm, Panic {
+    all.run(
+        R11,
+        |to, from, more| if more != 0 {
+            ins(Lea(to, At { base: from, disp: more }))
+        } else {
+            ins(Mov(Q, to, R(from)))
+        },
+    )
+}
+
+// Where argument `n` on the stack is for the caller, and for the function it calls.
+fn outgoing(n: u32) -> Addr {
+    At { base: Rsp, disp: (n *% 8).wrap::<i32>() }
+}
+
+fn incoming(cx: Cx, n: u32) -> Addr {
+    if cx.plan.anchored {
+        // Past the caller's `Rbp` and the address to go back to.
+        return At { base: Rbp, disp: (n *% 8 +% 16).wrap::<i32>() }
+    };
+    let own = cx.plan.low +% cx.plan.kept.count_ones() *% 8;
+    At { base: Rsp, disp: (own +% n *% 8 +% 8).wrap::<i32>() }
+}
+
+// How an argument narrower than 4 bytes is extended for C.
+enum Ext: forget copy {
+    Not,
+    Signed,
+    Unsigned,
+}
+
+// An argument: itself, how it is held, how it is extended and where it goes.
+struct Arg: forget copy {
+    v: Val,
+    r: Rep,
+    ext: Ext,
+    to: Spot<Gpr, Xmm>,
+}
+
+// The arguments of a call.
+fn arguments(cx: Cx, called: Called, args: Run) -> Buf<Arg> with Alloc, Panic {
+    let out: Buf<Arg> = Buf::new();
+    let taken = if let Ours(g) = called {
+        REGISTERS.taken_by(*cx.m.funs.at(g))
+    } else {
+        REGISTERS.taken()
+    };
+    let given = args.of(&cx.m.args);
+    match called {
+        Ours(g) => {
+            let callee = *cx.m.funs.at(g);
+            if answers_apart(callee.ret) {
+                taken.next(Rep::Ptr);
+            };
+            for &v in given, &r in callee.params.of(&cx.m.reps) {
+                out.push(Arg { v, r, ext: Not, to: spot(taken.next(r)) })
+            }
+        },
+        Theirs(letters) => for &v in given, &c in letters {
+            let (r, _) = param(c);
+            let ext = match c {
+                b'u' | b'w' => Unsigned,
+                b's' | b'h' => Ext::Signed,
+                _ => Not,
+            };
+            out.push(Arg { v, r, ext, to: spot(taken.next(r)) })
+        },
+    };
+    out
+}
+
+enum Called: copy {
+    Ours(FunId),
+    // By its parameters' letters.
+    Theirs(&[u8]),
+}
+
+// Puts each argument where the callee reads it, and `at`, the callee's address, in `Rax`.
+fn pass(cx: Cx, called: Called, args: Run, at: Option<Val>) with Alloc, Asm, Panic {
+    let all = arguments(cx, called, args);
+    // First what goes by way of `Rax`: to the stack, while every register still holds its own, and
+    // the floats, whose registers hold no argument yet.
+    for &a in &all {
+        match a.to {
+            Stack(n) => stacked(cx, a, outgoing(n)),
+            Spot::Float(x) => cx.load_real(a.v, real(a.r), x),
+            _ => (),
+        }
+    }
+    let moves = moves();
+    if let Some(p) = at {
+        match root(cx, p) {
+            Some((from, more)) => moves.add(Rax, from, more),
+            None => cx.load(p, Q, Rax),
+        }
+    };
+    for &a in &all { moving(cx, &mut moves, a) };
+    run(moves);
+    for &Arg { v, r, ext, to } in &all {
+        match to {
+            Spot::Int(g) => {
+                if is_vector(r) {
+                    ins(Lea(g, cx.spot(v)))
+                } else if !in_register(cx, v) {
+                    cx.load(v, width(r), g)
+                };
+                if !(ext is Not) { extend(width(r), ext is Ext::Signed, g, R(g)) }
+            },
+            Spot::Both(a, b) => {
+                if v is Val::Undef { continue };
+                for (second, g) in [(false, a), (true, b)] {
+                    if moving_half(cx, v, second) is None { cx.load_half(v, second, g) }
+                }
+            },
+            Spot::Float(_) | Stack(_) => (),
+        }
+    }
+}
+
+// The register `v` is in, and how far past it, for one whose value moves with the others.
+fn root(cx: Cx, v: Val) -> Option<(Gpr, i32)> with Asm, Panic {
+    let (Val::Reg(_) | Val::Param(_)) = v else { return None };
+    match cx.home(v) {
+        InGpr(g) => Some((g, 0)),
+        Past(u, k) => {
+            let (Val::Reg(_) | Val::Param(_)) = u else { return None };
+            if let InGpr(g) = cx.home(u) { Some((g, k)) } else { None }
+        },
+        _ => None,
+    }
+}
+
+fn in_register(cx: Cx, v: Val) -> Bool with Asm, Panic {
+    root(cx, v).is_some()
+}
+
+fn moving(cx: Cx, moves: &mut Moves<Gpr>, a: Arg) with Asm, Panic {
+    let Arg { v, r, to, .. } = a;
+    match to {
+        Spot::Int(g) if !is_vector(r) => {
+            if let Some((from, more)) = root(cx, v) { moves.add(g, from, more) }
+        },
+        Spot::Both(a, b) => {
+            if v is Val::Undef { return };
+            for (second, to) in [(false, a), (true, b)] {
+                if let Some((from, more)) = moving_half(cx, v, second) { moves.add(to, from, more) }
+            }
+        },
+        _ => (),
+    }
+}
+
+// As `root`, of one half of the view `v`.
+fn moving_half(cx: Cx, v: Val, second: Bool) -> Option<(Gpr, i32)> with Asm, Panic {
+    match cx.half(v, second) {
+        There(R(g)) => Some((g, 0)),
+        There(_) => None,
+        Made(u) => root(cx, u),
+    }
+}
+
+fn stacked(cx: Cx, a: Arg, to: Addr) with Asm, Panic {
+    let Arg { v, r, ext, .. } = a;
+    if r is Rep::View {
+        for second in [false, true] {
+            ins(MovTo(Q, to.plus(if second { 8 } else { 0 }), cx.read_half(v, second, Rax)))
+        }
+        return
+    };
+    if is_vector(r) {
+        ins(Lea(Rax, cx.spot(v)))
+    } else {
+        cx.load(v, width(r), Rax);
+        if !(ext is Not) { extend(width(r), ext is Ext::Signed, Rax, R(Rax)) }
+    };
+    ins(MovTo(Q, to, Rax))
+}
+
+// A call of a function of the program: its value goes to `value`, its unwind word to `u`.
+pub fn ours(cx: Cx, value: Option<Reg>, u: Reg, g: FunId, args: Run) with Alloc, Asm, Panic {
+    let callee = *cx.m.funs.at(g);
+    let ret = callee.ret;
+    pass(cx, Ours(g), args, None);
+    let apart = answers_apart(ret);
+    if apart {
+        let v = value.expect("a vector answered has a register");
+        ins(Lea(Rdi, cx.spot(Val::Reg(v))))
+    };
+    ins(Ins::Call(cx.names.fun(g)));
+    // The word's home may be where the value came.
+    if let (Some(v), Some(r), false) = (value, ret, apart) {
+        match answer(callee, r) {
+            Spot::Both(a, b) => cx.write_two(v, a, b),
+            Spot::Float(x) => cx.write_real(v, real(r), x),
+            Spot::Int(g) => cx.write(v, g),
+            Stack(_) => (),
+        }
+    };
+    cx.write(u, Rax)
+}
+
+// What C answers is where C says, with no word beside it.
+fn answered(cx: Cx, value: Option<Reg>, ret: Option<Rep>) with Asm, Panic {
+    if let (Some(v), Some(r)) = (value, ret) {
+        match r {
+            Rep::F32 | Rep::F64 => cx.write_real(v, real(r), Xmm(0)),
+            _ => cx.write(v, Rax),
+        }
+    }
+}
+
+pub fn runtime(cx: Cx, value: Option<Reg>, g: Rt, args: Run) with Alloc, Asm, Panic {
+    let s = g.sig();
+    pass(cx, Theirs(s.params), args, None);
+    ins(Ins::Call(cx.runtime(g)));
+    answered(cx, value, s.ret)
+}
+
+pub fn foreign(cx: Cx, value: Option<Reg>, g: Import, args: Run) with Alloc, Asm, Panic {
+    let c = *cx.m.imports.at(g);
+    let letters = cx.m.texts.at(c.params).as_bytes();
+    match cx.imports[usize::from(g.0)] {
+        Outer::Calls(to) => {
+            pass(cx, Theirs(letters), args, None);
+            ins(Ins::Call(to));
+            answered(cx, value, c.ret)
+        },
+        Pointer => {
+            let rest = Run { at: args.at + 1, len: args.len - 1 };
+            pass(cx, Theirs(&letters[1..]), rest, Some(cx.m.args[args.at]));
+            ins(CallTo(R(Rax)));
+            answered(cx, value, c.ret)
+        },
+        Outer::Whole(s) => {
+            ins(Mov(Q, Rax, M(Got(s))));
+            if let Some(v) = value { cx.write(v, Rax) }
+        },
+        Own(s) => {
+            ins(ThreadEnd(Rax));
+            ins(LeaThread(Rax, s));
+            if let Some(v) = value { cx.write(v, Rax) }
+        },
+    }
+}
+
+// Calls C's function `name` of up to three integers or addresses.
+pub fn c(cx: Cx, name: Str, given: &[(Val, Rep)]) with Asm, Panic {
+    let moves = moves();
+    let regs = [Rdi, Rsi, Rdx];
+    for i in 0..given.len() {
+        let (v, _) = given[i];
+        if let Some((from, more)) = root(cx, v) { moves.add(regs[i], from, more) }
+    }
+    run(moves);
+    for i in 0..given.len() {
+        let (v, r) = given[i];
+        if !in_register(cx, v) { cx.load(v, width(r), regs[i]) };
+        // `memset` reads its byte as an `int`.
+        if r is Rep::I8 { extend(B, false, regs[i], R(regs[i])) }
+    }
+    ins(Ins::Call(outside("", name)))
+}
+
+// A step of the continuation `k` by the function at address `g`.
+pub fn step(cx: Cx, u: Reg, g: Val, k: Val, how: Val) with Asm, Panic {
+    cx.load(g, Q, Rax);
+    let moves = moves();
+    for (to, v) in [(Rdi, k), (Rsi, how)] {
+        if let Some((from, more)) = root(cx, v) { moves.add(to, from, more) }
+    }
+    run(moves);
+    if !in_register(cx, k) { cx.load(k, Q, Rdi) };
+    if !in_register(cx, how) { cx.load(how, B, Rsi) };
+    ins(CallTo(R(Rax)));
+    cx.write(u, Rax)
+}
+
+// The stack below is touched a page at a time, so that the guard below it is met.
+const PAGE: u32 = 4096;
+
+// Makes the frame and puts each parameter in its home.
+pub fn enter(cx: Cx) with Alloc, Asm, Panic {
+    let plan = cx.plan;
+    if plan.anchored && !plan.bare {
+        ins(Push(Rbp));
+        ins(Mov(Q, Rbp, R(Rsp)))
+    };
+    for &g in &KEPT { if keeps(cx, g) { ins(Push(g)) } };
+    lower(plan.low);
+    if 16 < plan.align { ins(AluImm(Alu::And, Q, R(Rsp), 0 -% plan.align.wrap::<i32>())) };
+    let all = parameters(cx);
+    if answers_apart(cx.f.ret) { ins(MovTo(Q, cx.frame(plan.result), Rdi)) };
+    let moves = moves();
+    // The registers that hold a value the frame has too.
+    let came = 0u64;
+    for &Arg { v, r, to: from, .. } in &all {
+        match (from, cx.placed(v)) {
+            (Spot::Float(x), _) => received_real(cx, v, r, X(x)),
+            // A vector's address too: its first bytes are where it waits to be read.
+            (Spot::Int(g), OnFrame(at)) => ins(MovTo(Q, cx.frame(at), g)),
+            (Spot::Int(g), InGpr(to)) => moves.add(to, g, 0),
+            (Spot::Int(g), AlsoGpr(to, at)) => {
+                ins(MovTo(Q, cx.frame(at), g));
+                moves.add(to, g, 0);
+                came |= bit(to)
+            },
+            (Spot::Both(a, b), AlsoTwo(x, y, at)) => {
+                ins(MovTo(Q, cx.frame(at), a));
+                ins(MovTo(Q, cx.frame(at + 8), b));
+                moves.add(x, a, 0);
+                moves.add(y, b, 0);
+                came |= bit(x) | bit(y)
+            },
+            (Spot::Both(a, b), OnFrame(at)) => {
+                ins(MovTo(Q, cx.frame(at), a));
+                ins(MovTo(Q, cx.frame(at + 8), b))
+            },
+            (Spot::Both(a, b), InTwo(x, y)) => {
+                moves.add(x, a, 0);
+                moves.add(y, b, 0)
+            },
+            _ => (),
+        }
+    }
+    run(moves);
+    hold(Held { regs: came, still: false });
+    for &Arg { v, r, to: from, .. } in &all {
+        if cx.placed(v) is Nowhere { continue };
+        let m = match from {
+            Stack(n) => incoming(cx, n),
+            _ if is_vector(r) => cx.spot(v),
+            _ => continue,
+        };
+        match r {
+            Rep::F32 | Rep::F64 => received_real(cx, v, r, F(m)),
+            Rep::View => match cx.placed(v) {
+                InTwo(x, y) => {
+                    ins(Mov(Q, x, M(m)));
+                    ins(Mov(Q, y, M(m.plus(8))))
+                },
+                _ => {
+                    ins(Mov(Q, Rax, M(m)));
+                    ins(Mov(Q, Rcx, M(m.plus(8))));
+                    ins(MovTo(Q, cx.spot(v), Rax));
+                    ins(MovTo(Q, cx.spot(v).plus(8), Rcx))
+                },
+            },
+            _ if is_vector(r) => {
+                ins(Mov(Q, Rax, M(m)));
+                lanes::move_bytes(cx.spot(v), At { base: Rax, disp: 0 }, lanes::size(r))
+            },
+            _ => match cx.placed(v) {
+                InGpr(g) => ins(Mov(Q, g, M(m))),
+                _ => {
+                    ins(Mov(Q, Rax, M(m)));
+                    ins(MovTo(Q, cx.spot(v), Rax))
+                },
+            },
+        }
+    }
+}
+
+fn received_real(cx: Cx, v: Val, r: Rep, from: Xm) with Asm, Panic {
+    match cx.placed(v) {
+        InReal(to) => ins(FMov(real(r), to, from)),
+        OnFrame(at) | AlsoReal(_, at, _) => match from {
+            X(x) => ins(FMovTo(real(r), cx.frame(at), x)),
+            F(_) => {
+                ins(FMov(real(r), Xmm(0), from));
+                ins(FMovTo(real(r), cx.frame(at), Xmm(0)))
+            },
+        },
+        _ => (),
+    }
+}
+
+// The function's own parameters, `to` where each arrives.
+fn parameters(cx: Cx) -> Buf<Arg> with Alloc, Panic {
+    let out: Buf<Arg> = Buf::new();
+    let taken = REGISTERS.taken_by(cx.f);
+    if answers_apart(cx.f.ret) {
+        taken.next(Rep::Ptr);
+    };
+    for &r in cx.f.params.of(&cx.m.reps), i in 0u32.. {
+        out.push(Arg { v: Val::Param(i), r, ext: Not, to: spot(taken.next(r)) })
+    }
+    out
+}
+
+fn keeps(cx: Cx, g: Gpr) -> Bool {
+    cx.plan.kept >> u32::from(g.number()) & 1 == 1
+}
+
+fn lower(size: u32) with Asm {
+    if size == 0 { return };
+    let n = size.wrap::<i32>();
+    if PAGE <= size {
+        let turn = mark();
+        ins(Lea(R11, At { base: Rsp, disp: 0 -% (size & !(PAGE - 1)).wrap::<i32>() }));
+        bind(turn);
+        ins(AluImm(Alu::Sub, Q, R(Rsp), PAGE.wrap::<i32>()));
+        ins(MovImmTo(Q, At { base: Rsp, disp: 0 }, 0));
+        ins(Ins::Alu(Cmp, Q, Rsp, R(R11)));
+        ins(JumpIf(NotEqual, turn));
+        n &= (PAGE - 1).wrap::<i32>();
+        if n == 0 { return }
+    };
+    ins(AluImm(Alu::Sub, Q, R(Rsp), n))
+}
+
+// Copies `v` to `to`, where no flag is wanted after: 0 has a shorter way there.
+fn last(cx: Cx, v: Val, w: Width, to: Gpr) with Asm, Panic {
+    if v is Val::Null | Val::Bits(0) {
+        ins(Ins::Alu(Alu::Xor, D, to, R(to)))
+    } else {
+        cx.load(v, w, to)
+    }
+}
+
+// Goes back with the unwind word `u` and the value `v`.
+pub fn leave(cx: Cx, u: Val, v: Option<Val>) with Asm, Panic {
+    let held = !(v is None | Some(Val::Undef));
+    if let (Some(v), Some(r), true) = (v, cx.f.ret, held) {
+        if is_vector(r) {
+            ins(Mov(Q, Rdx, M(cx.frame(cx.plan.result))));
+            lanes::move_bytes(At { base: Rdx, disp: 0 }, cx.spot(v), lanes::size(r))
+        };
+        if r is Rep::F32 | Rep::F64 { cx.load_real(v, real(r), Xmm(0)) }
+    };
+    // The word may be where the value goes, and by no way of `Rax` does that go there.
+    last(cx, u, Q, Rax);
+    if let (Some(v), Some(r), true) = (v, cx.f.ret, held) {
+        match answer(cx.f, r) {
+            Spot::Both(a, b) => cx.load_two(v, a, b),
+            Spot::Int(g) if !is_vector(r) => last(cx, v, width(r), g),
+            _ => (),
+        }
+    };
+    let plan = cx.plan;
+    if plan.bare {
+        ()
+    } else if !plan.anchored {
+        if plan.low != 0 { ins(AluImm(Alu::Add, Q, R(Rsp), plan.low.wrap::<i32>())) };
+        for &g in KEPT.iter().rev() { if keeps(cx, g) { ins(Pop(g)) } }
+    } else if plan.kept == 0 {
+        if plan.size != 0 { ins(Leave) } else { ins(Pop(Rbp)) }
+    } else {
+        if 16 < plan.align {
+            let pushed = (plan.kept.count_ones() * 8).wrap::<i32>();
+            ins(Lea(Rsp, At { base: Rbp, disp: 0 -% pushed }))
+        } else if plan.size != 0 {
+            ins(AluImm(Alu::Add, Q, R(Rsp), plan.size.wrap::<i32>()))
+        };
+        for &g in KEPT.iter().rev() { if keeps(cx, g) { ins(Pop(g)) } };
+        ins(Pop(Rbp))
+    };
+    ins(Ret)
+}
