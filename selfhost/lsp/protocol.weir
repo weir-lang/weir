@@ -1,0 +1,393 @@
+// What a client sends (the Language Server Protocol 3.17 over JSON-RPC 2.0): a message's envelope,
+// read whatever its parameters are so that a refusal can name its request, then the call it makes.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::codec::{Decode, Decoder, DeriveDecode, Encode, Encoder, Ignored};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use lsp::names::{heard};
+use lsp::text::{Position, Range};
+
+// A request's name, which its answer repeats.
+pub enum Id {
+    Number(i64),
+    Text(String),
+}
+
+impl Eq for Id = DeriveEq;
+impl Clone for Id = DeriveClone;
+impl Debug for Id = DeriveDebug;
+
+impl Encode for Id {
+    fn encode(&self) with Encoder {
+        match self {
+            Number(n) => n.encode(),
+            Text(t) => t.encode(),
+        }
+    }
+}
+
+impl Decode for Id {
+    fn decode() -> Id with Decoder, Alloc {
+        if Decoder.peek_kind() is Str { Text(String::decode()) } else { Number(i64::decode()) }
+    }
+}
+
+// A message but for its parameters.
+pub struct Envelope {
+    pub id: Option<Id>,
+    pub method: Option<String>,
+    // Whether it answers a request of the server's.
+    pub answers: Bool,
+}
+
+impl Decode for Envelope {
+    fn decode() -> Envelope with Decoder, Alloc {
+        let outer = Decoder.read_struct("Envelope");
+        let _ = Decoder.read_field("id");
+        let id: Option<Id> = Option::decode();
+        let _ = Decoder.read_field("method");
+        let method: Option<String> = Option::decode();
+        let answers = given("result") || given("error");
+        Decoder.read_struct_end(outer);
+        Envelope { id, method, answers }
+    }
+}
+
+// Whether the message has member `name`, `null` being a value.
+fn given(name: Str) -> Bool with Decoder, Alloc {
+    let there = Decoder.read_field(name);
+    let _: Option<Ignored> = Option::decode();
+    there
+}
+
+// ---- the parameters
+
+pub struct Document {
+    pub uri: String,
+}
+
+pub struct Opened {
+    pub uri: String,
+    pub version: Option<i64>,
+    pub text: String,
+}
+
+pub struct Versioned {
+    pub uri: String,
+    pub version: Option<i64>,
+}
+
+// `text` in the place of `range`, or of the whole document.
+pub struct ContentChange {
+    pub range: Option<Range>,
+    pub text: String,
+}
+
+pub struct Open {
+    pub text_document: Opened,
+}
+
+pub struct Change {
+    pub text_document: Versioned,
+    pub content_changes: Buf<ContentChange>,
+}
+
+pub struct Save {
+    pub text_document: Document,
+    pub text: Option<String>,
+}
+
+struct Of {
+    text_document: Document,
+}
+
+struct At {
+    text_document: Document,
+    position: Position,
+}
+
+struct Within {
+    text_document: Document,
+    range: Range,
+}
+
+struct Context {
+    include_declaration: Option<Bool>,
+}
+
+struct AtWithContext {
+    text_document: Document,
+    position: Position,
+    context: Option<Context>,
+}
+
+struct Renaming {
+    text_document: Document,
+    position: Position,
+    new_name: String,
+}
+
+struct Cancel {
+    id: Id,
+}
+
+struct Window: copy {
+    work_done_progress: Option<Bool>,
+}
+
+struct Refresh: copy {
+    refresh_support: Option<Bool>,
+}
+
+struct Workspace: copy {
+    inlay_hint: Option<Refresh>,
+}
+
+struct Publish: copy {
+    related_information: Option<Bool>,
+}
+
+struct Documents: copy {
+    publish_diagnostics: Option<Publish>,
+}
+
+struct Able: copy {
+    window: Option<Window>,
+    workspace: Option<Workspace>,
+    text_document: Option<Documents>,
+}
+
+struct Initialize: copy {
+    capabilities: Option<Able>,
+}
+
+struct With<P> {
+    params: P,
+}
+
+impl Decode for Document = DeriveDecode;
+impl Decode for Opened = DeriveDecode;
+impl Decode for Versioned = DeriveDecode;
+impl Decode for ContentChange = DeriveDecode;
+impl Decode for Open = DeriveDecode;
+impl Decode for Change = DeriveDecode;
+impl Decode for Save = DeriveDecode;
+impl Decode for Of = DeriveDecode;
+impl Decode for At = DeriveDecode;
+impl Decode for Within = DeriveDecode;
+impl Decode for Context = DeriveDecode;
+impl Decode for AtWithContext = DeriveDecode;
+impl Decode for Renaming = DeriveDecode;
+impl Decode for Cancel = DeriveDecode;
+impl Decode for Window = DeriveDecode;
+impl Decode for Refresh = DeriveDecode;
+impl Decode for Workspace = DeriveDecode;
+impl Decode for Publish = DeriveDecode;
+impl Decode for Documents = DeriveDecode;
+impl Decode for Able = DeriveDecode;
+impl Decode for Initialize = DeriveDecode;
+impl<P: Decode> Decode for With<P> = DeriveDecode;
+
+// ---- the calls
+
+// What the client takes of what the server would send unasked.
+pub struct Client: copy {
+    // `window/workDoneProgress/create` and `$/progress`.
+    pub progress: Bool = false,
+    // `workspace/inlayHint/refresh`.
+    pub hint_refresh: Bool = false,
+    // A diagnostic's `relatedInformation`.
+    pub related: Bool = false,
+}
+
+// What a request asks of one document.
+pub enum Ask {
+    Hover(Position),
+    Definition(Position),
+    // Whether the declaration is one of the answers.
+    References(Position, Bool),
+    Highlight(Position),
+    Completion(Position),
+    SignatureHelp(Position),
+    PrepareRename(Position),
+    Rename(Position, String),
+    InlayHint(Range),
+    CodeAction(Range),
+    Symbols,
+    Folds,
+    Format,
+}
+
+impl Eq for Ask = DeriveEq;
+impl Clone for Ask = DeriveClone;
+impl Debug for Ask = DeriveDebug;
+
+impl Ask {
+    // Whether this request, made later on the same document, makes `earlier` moot: one of its kind,
+    // and for inlay hints of its range, since a client asks for each range it shows at once.
+    pub fn supersedes(&self, earlier: &Ask) -> Bool {
+        match (self, earlier) {
+            (InlayHint(a), InlayHint(b)) => *a == *b,
+            _ => self.kind() == earlier.kind(),
+        }
+    }
+
+    // The method that asks it, without its `textDocument/`.
+    pub fn kind(&self) -> Str {
+        match self {
+            Hover(_) => "hover",
+            Definition(_) => "definition",
+            References(_, _) => "references",
+            Highlight(_) => "documentHighlight",
+            Completion(_) => "completion",
+            SignatureHelp(_) => "signatureHelp",
+            PrepareRename(_) => "prepareRename",
+            Rename(_, _) => "rename",
+            InlayHint(_) => "inlayHint",
+            CodeAction(_) => "codeAction",
+            Symbols => "documentSymbol",
+            Folds => "foldingRange",
+            Format => "formatting",
+        }
+    }
+}
+
+pub enum Call {
+    Initialize(Client),
+    Initialized,
+    Shutdown,
+    Exit,
+    Cancel(Id),
+    Open(Opened),
+    Change(Change),
+    Save(Save),
+    Close(String),
+    // `Ask` of the document the name is of.
+    Ask(String, Ask),
+}
+
+// Why a message makes no call.
+pub enum Misfit: copy {
+    UnknownMethod,
+    BadParams,
+}
+
+// The parameters of the message `body`.
+fn params<P: Decode + drops {Alloc}>(body: &[u8]) -> Result<P, Misfit> with Alloc {
+    match heard::<With<P>>(body) {
+        Ok(w) => {
+            let With { params } = w;
+            Ok(params)
+        },
+        Err(_) => Err(BadParams),
+    }
+}
+
+fn at(body: &[u8], ask: fn(Position) -> Ask) -> Result<Call, Misfit> with Alloc {
+    let At { text_document: Document { uri }, position } = params(body)?;
+    Ok(Call::Ask(uri, ask(position)))
+}
+
+fn within(body: &[u8], ask: fn(Range) -> Ask) -> Result<Call, Misfit> with Alloc {
+    let Within { text_document: Document { uri }, range } = params(body)?;
+    Ok(Call::Ask(uri, ask(range)))
+}
+
+fn of(body: &[u8], ask: Ask) -> Result<Call, Misfit> with Alloc {
+    let Of { text_document: Document { uri } } = params(body)?;
+    Ok(Call::Ask(uri, ask))
+}
+
+// What the client says at `initialize` it takes; what it does not say, or says in no form known
+// here, it does not take.
+fn client(body: &[u8]) -> Client with Alloc {
+    let Ok(Initialize { capabilities: Some(can) }) = params::<Initialize>(body) else {
+        return Client {}
+    };
+    let progress = can.window.and_then(|w| w.work_done_progress) ?? false;
+    let hint = can.workspace.and_then(|w| w.inlay_hint).and_then(|h| h.refresh_support) ?? false;
+    let documents = can.text_document.and_then(|t| t.publish_diagnostics);
+    let related = documents.and_then(|p| p.related_information) ?? false;
+    Client { progress, hint_refresh: hint, related }
+}
+
+// The call the message `body` makes by `method`.
+pub fn call(method: &[u8], body: &[u8]) -> Result<Call, Misfit> with Alloc {
+    match method {
+        b"initialize" => Ok(Call::Initialize(client(body))),
+        b"initialized" => Ok(Initialized),
+        b"shutdown" => Ok(Shutdown),
+        b"exit" => Ok(Call::Exit),
+        b"$/cancelRequest" => params(body).map(|Cancel { id }| Call::Cancel(id)),
+        b"textDocument/didOpen" => params(body).map(
+            |Open { text_document }| Call::Open(text_document),
+        ),
+        b"textDocument/didChange" => params::<Change>(body).map(|c| Call::Change(c)),
+        b"textDocument/didSave" => params::<Save>(body).map(|s| Call::Save(s)),
+        b"textDocument/didClose" => params(body).map(
+            |Of { text_document: Document { uri } }| Close(uri),
+        ),
+        b"textDocument/hover" => at(body, |p| Hover(p)),
+        b"textDocument/definition" => at(body, |p| Definition(p)),
+        b"textDocument/documentHighlight" => at(body, |p| Highlight(p)),
+        b"textDocument/completion" => at(body, |p| Completion(p)),
+        b"textDocument/signatureHelp" => at(body, |p| SignatureHelp(p)),
+        b"textDocument/prepareRename" => at(body, |p| PrepareRename(p)),
+        b"textDocument/references" => {
+            let AtWithContext { text_document: Document { uri }, position, context } = params(
+                body,
+            )?;
+            let declared = context.and_then(|c| c.include_declaration) ?? false;
+            Ok(Call::Ask(uri, References(position, declared)))
+        },
+        b"textDocument/rename" => {
+            let Renaming { text_document: Document { uri }, position, new_name } = params(body)?;
+            Ok(Call::Ask(uri, Rename(position, new_name)))
+        },
+        b"textDocument/inlayHint" => within(body, |r| InlayHint(r)),
+        b"textDocument/codeAction" => within(body, |r| CodeAction(r)),
+        b"textDocument/documentSymbol" => of(body, Symbols),
+        b"textDocument/foldingRange" => of(body, Folds),
+        b"textDocument/formatting" => of(body, Format),
+        _ => Err(UnknownMethod),
+    }
+}
+
+#[test]
+fn an_envelope_is_read_whatever_its_parameters() with Alloc, Panic {
+    let Envelope { id, method, answers } = heard(
+        b"{\"params\":[1],\"method\":\"m\",\"id\":\"a\"}",
+    ).expect("an envelope");
+    assert_eq(id, Some(Text(String::from_str("a"))));
+    assert_eq(method, Some(String::from_str("m")));
+    assert(!answers, "a request");
+    let Envelope { id, method, answers } = heard(b"{\"id\":1,\"result\":null}").expect(
+        "an envelope",
+    );
+    assert_eq(id, Some(Number(1)));
+    assert(answers && method.is_none(), "an answer")
+}
+
+#[test]
+fn a_call_is_its_method_and_parameters() with Alloc, Panic {
+    let at = b"{\"params\":{\"textDocument\":{\"uri\":\"u\"},\"position\":{\"line\":1,\"character\":2}}}";
+    let Ok(Call::Ask(uri, ask)) = call(b"textDocument/references", at) else {
+        Panic.panic("no references")
+    };
+    assert_eq(uri.as_bytes(), b"u");
+    assert_eq(ask, References(Position { line: 1, character: 2 }, false));
+    assert(call(b"textDocument/rename", at) is Err(BadParams), "a rename says the new name");
+    assert(call(b"textDocument/none", at) is Err(UnknownMethod), "no such method")
+}
+
+#[test]
+fn what_a_client_does_not_say_it_does_not_take() with Alloc, Panic {
+    let all = b"{\"params\":{\"capabilities\":{\"window\":{\"workDoneProgress\":true},\"workspace\":{\"inlayHint\":{\"refreshSupport\":true}},\"textDocument\":{\"publishDiagnostics\":{\"relatedInformation\":true}}}}}";
+    assert(client(all) is Client { progress: true, hint_refresh: true, related: true }, "all");
+    for b in [b"{\"params\":{}}", b"{}", b"{\"params\":{\"capabilities\":3}}"] {
+        assert(client(b) is Client { progress: false, hint_refresh: false, related: false }, "none")
+    }
+}

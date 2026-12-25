@@ -1,0 +1,123 @@
+// A surface file read: its tree, which a file with errors has too, and the errors.
+use std::buf::{Buf};
+use std::string::{String};
+use surface::parse::{parse};
+use surface::token::{Ident, Kw, Syntax};
+use surface::tree::{Children, Id, Kind, Tree};
+
+// Bytes `lo..hi` are wrong, and `why` says how.
+pub struct Fault {
+    pub lo: u32,
+    pub hi: u32,
+    pub why: String,
+}
+
+pub struct Source {
+    pub tree: Tree,
+    pub faults: Buf<Fault>,
+}
+
+handler Keep(faults: &mut Buf<Fault>) for Syntax with Alloc {
+    fn error(lo, hi, msg, _) {
+        self.faults.push(Fault { lo, hi, why: String::from_utf8_lossy(msg) })
+    }
+}
+
+impl Source {
+    pub fn read(src: &[u8]) -> Source with Alloc, Panic {
+        let faults: Buf<Fault> = Buf::new();
+        let tree = with Keep(&mut faults) { parse(src) };
+        Source { tree, faults }
+    }
+
+    // The file's `use` lines and items, those that did not parse among them.
+    pub fn members(&self) -> Children with Panic {
+        self.tree.nodes(self.tree.root())
+    }
+}
+
+// The identifier member `n` declares: the first it holds itself, a keyword being none.
+pub fn name_of(tree: &Tree, n: Id) -> Option<Id> with Panic {
+    for t in tree.tokens(n) { if tree.tok(t) is Some(Ident(_)) { return Some(t) } };
+    None
+}
+
+// The nodes under the root that hold byte `at`, outermost first, and the token there: the one it
+// is in, or where it is between two, the identifier that ends there.
+pub fn path_to(tree: &Tree, at: u32) -> (Buf<Id>, Option<Id>) with Alloc, Panic {
+    let path: Buf<Id> = Buf::new();
+    let n = tree.root();
+    loop {
+        path.push(n);
+        let (inside, before): (Option<Id>, Option<Id>) = (None, None);
+        for c in tree.children(n) {
+            if at < tree.lo(c) { break };
+            if at < tree.hi(c) { inside = Some(c) } else if at == tree.hi(c) { before = Some(c) }
+        };
+        let next = match (inside, before) {
+            (Some(i), Some(b)) => if ends_in_name(tree, b) && !starts_a_name(tree, i) {
+                b
+            } else {
+                i
+            },
+            (Some(i), None) => i,
+            (None, Some(b)) => b,
+            (None, None) => return (path, None),
+        };
+        match tree.kind(next) {
+            Some(_) => n = next,
+            None => return (path, Some(next)),
+        }
+    }
+}
+
+fn is_name(tree: &Tree, t: Id) -> Bool with Panic {
+    tree.tok(t) is Some(Ident(_) | Kw(_))
+}
+
+fn ends_in_name(tree: &Tree, c: Id) -> Bool with Panic {
+    match tree.kind(c) {
+        None => is_name(tree, c),
+        Some(_) => match tree.last(c) {
+            Some(h) => tree.hi(h.tok) == tree.hi(c) && is_name(tree, h.tok),
+            None => false,
+        },
+    }
+}
+
+fn starts_a_name(tree: &Tree, c: Id) -> Bool with Panic {
+    match tree.kind(c) {
+        None => is_name(tree, c),
+        Some(_) => match tree.first(c) {
+            Some(h) => tree.lo(h.tok) == tree.lo(c) && is_name(tree, h.tok),
+            None => false,
+        },
+    }
+}
+
+// Whether `k` is an item's, or a member's of an item.
+pub fn is_member(k: Kind) -> Bool {
+    k is Fn
+        | Extern
+        | Kind::Static
+        | Struct
+        | Enum
+        | Effect
+        | Handler
+        | LimitItem
+        | RowItem
+        | Const
+        | BuiltinType
+        | Trait
+        | Impl
+        | TraitMethod
+        | ImplMethod
+        | AssocType
+        | AssocRow
+        | Op
+        | Variant
+        | Param
+        | TupleField
+        | Clause
+        | Use
+}

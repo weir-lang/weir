@@ -1,0 +1,141 @@
+// The `use` lines of a file in one order: std's modules, then the others, each once, by their paths,
+// the names of each sorted. Which names are not needed is the check's to say (`S-UnusedImport`), so
+// none is dropped here but one written twice.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::string::{append_fmt, joined};
+use std::test::{assert_eq};
+use lsp::source::{Source};
+use surface::layout::{format};
+use surface::token::{BlockComment, Doc, Ident, Kw, LineComment, Sym, text};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+
+// One `use`: `path::{items}`, or `path` alone where `items` is empty.
+struct Import {
+    path: Buf<u8>,
+    // Each with its `as`.
+    items: Buf<Buf<u8>>,
+}
+
+// The bytes the `use` lines of `src` take, and what to put there.
+pub struct Organized {
+    pub lo: u32,
+    pub hi: u32,
+    pub text: Buf<u8>,
+}
+
+// `None` where they are in order, or where a comment, an attribute or an error among them would be
+// lost.
+pub fn organized(src: &[u8], s: &Source) -> Option<Organized> with Alloc, Panic {
+    let t = &s.tree;
+    let all: Buf<Import> = Buf::new();
+    let span: Option<(u32, u32)> = None;
+    for n in s.members() {
+        if !t.is(n, Kind::Use) { break };
+        let (lo, hi) = (t.lo(n), t.hi(n));
+        if t.child(n, Kind::ItemAttr).is_some() || holds_comment(t, n) { return None };
+        if let Some((_, end)) = span { if !text(src, end, lo).trim().is_empty() { return None } };
+        span = Some((span.map_or(lo, |(first, _)| first), hi));
+        add(&mut all, read(t, src, n))
+    };
+    let (lo, hi) = span?;
+    if s.faults.iter().any(|f| f.lo < hi) { return None };
+    all.sort_by(|a, b| place(a) < place(b));
+    let lines: Buf<u8> = Buf::new();
+    for i in &mut all { put(&mut lines, i) };
+    // Laid out as the formatter would: a list may now be longer than a line.
+    let anew = Source::read(&lines);
+    if !anew.faults.is_empty() { return None };
+    let laid = format(&anew.tree, &lines, 100);
+    let put = laid.as_bytes().trim_end();
+    if put == text(src, lo, hi) { return None };
+    Some(Organized { lo, hi, text: Buf::from_slice(put) })
+}
+
+// What sorts a `use`: std's first.
+fn place(i: &Import) -> (Bool, &[u8]) {
+    (!i.path.starts_with(b"std::"), i.path.as_bytes())
+}
+
+fn holds_comment(t: &Tree, n: Id) -> Bool with Panic {
+    for c in t.leaves(n) {
+        if t.tok(c) is Some(LineComment | BlockComment | Doc(_)) { return true }
+    };
+    false
+}
+
+fn read(t: &Tree, src: &[u8], n: Id) -> Import with Alloc, Panic {
+    let path: Buf<u8> = Buf::new();
+    let items: Buf<Buf<u8>> = Buf::new();
+    for c in t.parts(n) {
+        match t.tok(c) {
+            Some(Kw(Word::Use) | Sym(Semi)) => (),
+            Some(_) => path.extend_from_slice(t.text(src, c)),
+            None if t.is(c, Kind::UseList) => read_list(t, src, c, &mut items),
+            None => append_fmt(&mut path, f" {t.text(src, c)}"),
+        }
+    };
+    if path.ends_with(b"::") { path.truncate(path.len() -| 2) };
+    Import { path, items }
+}
+
+fn read_list(t: &Tree, src: &[u8], list: Id, items: &mut Buf<Buf<u8>>) with Alloc, Panic {
+    for p in t.parts(list) {
+        match t.tok(p) {
+            Some(Ident(_)) => items.push(Buf::from_slice(t.text(src, p))),
+            Some(_) => (),
+            None => if let Some(last) = items.last_mut() { append_fmt(last, f" {t.text(src, p)}") },
+        }
+    }
+}
+
+// Adds `i` to `all`, its names to those of the list of the same module if there is one.
+fn add(all: &mut Buf<Import>, i: Import) with Alloc, Panic {
+    for a in all {
+        if a.path != i.path || a.items.is_empty() != i.items.is_empty() { continue };
+        a.items.append(&mut i.items);
+        return
+    };
+    all.push(i)
+}
+
+fn put(out: &mut Buf<u8>, i: &mut Import) with Alloc {
+    if i.items.is_empty() { return append_fmt(out, f"use {i.path};\n") };
+    i.items.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    i.items.dedup();
+    append_fmt(out, f"use {i.path}::{{{joined(&i.items, ", ")}}};\n")
+}
+
+fn after(src: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    match organized(src, &Source::read(src)) {
+        Some(o) => {
+            out.extend_from_slice(text(src, 0, o.lo));
+            out.extend_from_slice(&o.text);
+            out.extend_from_slice(&src[usize::from(o.hi)..])
+        },
+        None => out.extend_from_slice(b"as it is"),
+    };
+    out
+}
+
+#[test]
+fn uses_are_merged_and_sorted() with Alloc, Panic {
+    let src = b"// Top.\nuse b::{f};\nuse std::map as m;\nuse std::buf::{Buf};\nuse a::x;\nuse b::{g as h, e, f};\n\nfn main() {}\n";
+    assert_eq(
+        &after(src)[..],
+        b"// Top.\nuse std::buf::{Buf};\nuse std::map as m;\nuse a::x;\nuse b::{e, f, g as h};\n\nfn main() {}\n",
+    )
+}
+
+#[test]
+fn nothing_written_is_lost() with Alloc, Panic {
+    for src in [
+        b"use a::{b};\nuse c::{d};\n",
+        b"use c::{d};\n// Why.\nuse a::{b};\n",
+        b"use c::{d,\n    // Why.\n    b};\n",
+        b"use c::{d;\nuse a::{b};\n",
+        b"fn main() {}\n",
+    ] { assert_eq(&after(src)[..], b"as it is") }
+}

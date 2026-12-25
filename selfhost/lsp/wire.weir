@@ -1,0 +1,139 @@
+// Messages on the two streams: each is a header, whose `Content-Length` counts the bytes of the body
+// after the empty line (docs/state-machines.md L-Frame).
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{BufWrite, Write, write_all};
+use std::sim::{SimStdin};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use std::utf8::{valid_up_to};
+
+// The longest body read: a longer one is skipped and refused.
+const MAX_FRAME: usize = 64 << 20;
+
+// The longest header line: past it the stream is no longer framed.
+const MAX_HEADER_LINE: usize = 4096;
+
+pub enum Frame {
+    // A message's text, UTF-8.
+    Body(Buf<u8>),
+    // Why a body was passed over; the next message starts after it.
+    Rejected(String),
+    // Why the stream can no longer be read as messages.
+    Broken(String),
+    // The input ended between two messages, or inside a header.
+    End,
+}
+
+// The next message of standard input.
+pub fn next_frame() -> Frame with Stdin, Alloc, Panic {
+    let line = [0u8; MAX_HEADER_LINE];
+    let length: Option<usize> = None;
+    loop {
+        let n = match Stdin.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => return Broken(String::from_fmt(&ErrorKind::from_errno(e))),
+        };
+        if n == 0 { return End };
+        let text = &line[..n];
+        if n == MAX_HEADER_LINE && !text.ends_with(b"\n") {
+            return Broken(String::from_fmt(f"a header line is longer than {MAX_HEADER_LINE} bytes"))
+        };
+        let text = text.trim();
+        if text.is_empty() { break };
+        if let Some((name, value)) = text.split_once(b':') {
+            if name.trim().eq_ignore_ascii_case(b"content-length") {
+                length = value.trim().parse_u64().ok().and_then(|n| usize::try_from(n))
+            }
+        }
+    };
+    let Some(length) = length else { return Broken(String::from_str("missing Content-Length")) };
+    if MAX_FRAME < length { return passed_over(length) };
+    let body: Buf<u8> = Buf::with_capacity(length);
+    body.resize(length, 0);
+    let at: usize = 0;
+    while at < length {
+        match Stdin.read(&mut body[at..]) {
+            Ok(0) => return Broken(String::from_str("failed to fill whole buffer")),
+            Ok(n) => at += n,
+            Err(e) => return Broken(String::from_fmt(&ErrorKind::from_errno(e))),
+        }
+    };
+    let valid = valid_up_to(&body);
+    if valid < length {
+        return Rejected(
+            String::from_fmt(
+                f"the message is not UTF-8: invalid utf-8 sequence from index {valid}",
+            ),
+        )
+    };
+    Body(body)
+}
+
+// Reads past a body too long to keep.
+fn passed_over(length: usize) -> Frame with Stdin, Alloc, Panic {
+    let why = String::from_fmt(
+        f"a {length}-byte message is longer than the {MAX_FRAME}-byte limit",
+    );
+    let part = [0u8; 65536];
+    let left = length;
+    while 0 < left {
+        let most = left.min(part.len());
+        match Stdin.read(&mut part[..most]) {
+            Ok(n) if n != 0 => left -= n,
+            _ => {
+                why.push_str(", and the stream ends inside it");
+                return Broken(why)
+            },
+        }
+    };
+    Rejected(why)
+}
+
+// Writes `body` as one message, in one write.
+pub fn put_frame(body: &[u8]) -> Result<Unit, ErrorKind> with Write, Alloc {
+    let whole = String::from_fmt(f"Content-Length: {body.len()}\r\n\r\n");
+    let bytes = Buf::from_slice(whole.as_bytes());
+    bytes.extend_from_slice(body);
+    write_all(&bytes)
+}
+
+fn first(input: &[u8]) -> Frame with Alloc, Panic {
+    with SimStdin(input, 0) { next_frame() }
+}
+
+fn why(f: Frame) -> String with Alloc, Panic {
+    match f {
+        Rejected(w) | Broken(w) => w,
+        _ => Panic.panic("the message is not refused"),
+    }
+}
+
+#[test]
+fn a_message_is_what_was_written() with Alloc, Panic {
+    let sent: Buf<u8> = Buf::new();
+    with BufWrite(&mut sent) {
+        put_frame("{\"é\":1}".as_bytes()).expect("written");
+        put_frame(b"{}").expect("written")
+    };
+    with SimStdin(&sent, 0);
+    assert(next_frame() is Body(_), "one");
+    let Body(b) = next_frame() else { Panic.panic("two") };
+    assert_eq(&b[..], b"{}");
+    assert(next_frame() is End, "no third")
+}
+
+#[test]
+fn a_bad_frame_says_why() with Alloc, Panic {
+    assert(first(b"content-length : 2\r\nX: y\r\n\r\n{}") is Body(_), "any case, more headers");
+    assert_eq(why(first(b"X: y\r\n\r\n{}")).as_bytes(), b"missing Content-Length");
+    assert_eq(
+        why(first(b"Content-Length: 9\r\n\r\n{}")).as_bytes(),
+        b"failed to fill whole buffer",
+    );
+    assert(first(b"Content-Length: 1\r\n\r\n\xff") is Rejected(_), "not UTF-8, still framed");
+    assert(first(b"Content-Length: 1\r\n") is End, "ended in a header");
+    let long: Buf<u8> = Buf::new();
+    long.resize(MAX_HEADER_LINE + 1, b'x');
+    assert_eq(why(first(&long)).as_bytes(), b"a header line is longer than 4096 bytes")
+}

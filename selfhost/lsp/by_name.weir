@@ -1,0 +1,535 @@
+// What the declarations of a program say without checking it: `Semantics` answered from trees alone,
+// in milliseconds and with errors in the file. It finds the errors of the text and no other, shows
+// the types that are written, that the last check left (lsp::settled) or that follow from what is
+// written (lsp::typer), and refuses what a wrong guess would harm.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::answer::{Diagnostic, Highlight, Hover, Location, Markup, Severity};
+use lsp::complete::{complete, one_line};
+use lsp::declared::{doc, head, shown};
+use lsp::document::{Document, Documents, uri_of};
+use lsp::library::{Files, InMemory, Module};
+use lsp::locals::{Locals};
+use lsp::meaning::{meaning};
+use lsp::scope::{binding};
+use lsp::semantics::{Failed, Outcome, Read, Report, Semantics, Stop, View};
+use lsp::settled::{Settled, Unsettled};
+use lsp::signature::{signature};
+use lsp::source::{name_of, path_to};
+use lsp::text::{Position, Range, Text};
+use lsp::typer::{TyId, Typer, UNKNOWN, parent, path_before};
+use lsp::world::{Node, OWN, World};
+use surface::token::{Hole, Ident, Kw, Label, Sym, Tok};
+use surface::tree::{Id, Kind, Tree};
+
+pub handler ByName: shared cross for Semantics with
+    Alloc {alloc: tail} portable,
+    Files,
+    Lock portable,
+    Settled,
+{
+    fn check(v, _related) {
+        with Failed;
+        Is(faults(v))
+    }
+    fn hover(v, at) {
+        with Failed;
+        Is(match Asked::of(v, at) {
+            Some(a) => a.hover(v.doc),
+            None => None,
+        })
+    }
+    fn definition(v, at) {
+        with Failed;
+        Is(Asked::of(v, at).and_then(|a| a.definition(v)))
+    }
+    fn references(v, at, declared) {
+        with Failed;
+        Is(match Asked::of(v, at) {
+            Some(a) => a.references(v, declared),
+            None => Buf::new(),
+        })
+    }
+    fn highlights(v, at) {
+        with Failed;
+        let out: Buf<Highlight> = Buf::new();
+        if let Some(a) = Asked::of(v, at) {
+            for &t in &a.occurrences() {
+                out.push(Highlight { range: range(&v.doc.text, &a.w, t) })
+            }
+        };
+        Is(out)
+    }
+    fn completion(v, at) {
+        with Failed;
+        Is(complete(v, at))
+    }
+    fn signature(v, at) {
+        with Failed;
+        Is(signature(v, at))
+    }
+    fn hints(_v, _within) {
+        Is(Buf::new())
+    }
+    fn renamable(_v, _at) {
+        Refused(String::from_str(UNCHECKED))
+    }
+    fn rename(_v, _at, _to) {
+        Refused(String::from_str(UNCHECKED))
+    }
+    fn fixes(_v, _within) {
+        Is(Buf::new())
+    }
+}
+
+const UNCHECKED: Str = "a rename needs the program checked, which this server does not do yet";
+
+fn faults(v: View) -> Report with Alloc, Panic {
+    let found: Buf<Diagnostic> = Buf::new();
+    if v.doc.is_surface() {
+        for f in &Module::of(v.doc).source.faults {
+            found.push(Diagnostic {
+                range: v.doc.text.range(f.lo, f.hi),
+                severity: Severity::Error,
+                code: String::from_str("S-Parse"),
+                message: f.why.clone(),
+                related_information: None,
+                tags: None,
+            })
+        }
+    };
+    let read: Buf<Read> = Buf::new();
+    let all = Buf::new();
+    all.push((v.doc.uri.clone(), found));
+    Report { found: all, read, unjudged: Buf::new() }
+}
+
+// A place a request is made at, in the program of its file.
+struct Asked {
+    w: World,
+    locals: Locals,
+    at: Id,
+    // Whether the place is in the token, and not at its end.
+    inside: Bool,
+}
+
+impl Asked {
+    fn of(v: View, at: Position) -> Option<Asked> with Alloc {alloc: tail}, Files, Lock, Panic {
+        if !v.doc.is_surface() { return None };
+        let byte = v.doc.text.offset(at)?;
+        let w = World::of(v.docs, v.doc);
+        let (_, t) = path_to(w.tree(OWN), byte);
+        let at = t?;
+        let locals = Locals::read(w.tree(OWN), w.src(OWN));
+        let inside = byte < w.tree(OWN).hi(at);
+        Some(Asked { w, locals, at, inside })
+    }
+
+    fn token(&self) -> Option<Tok> with Alloc {alloc: tail}, Files, Lock, Panic {
+        self.w.tree(OWN).tok(self.at)
+    }
+
+    fn hover(&self, now: &Document) -> Option<Hover> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+        Settled,
+    {
+        let w = &self.w;
+        let is_name = self.token() is Some(Ident(_) | Kw(SelfValue));
+        let out = String::new();
+        let local = if is_name { binder(w, &self.locals, self.at) } else { None };
+        if let Some(b) = local {
+            out.push_fmt(f"```weir\n{local_shown(w, now, b)?}\n```")
+        } else if let Some((p, over)) = for_pattern(w.tree(OWN), self.at) {
+            let y = Typer::new(w, w.tree(OWN).lo(p));
+            let t = y.element(over);
+            if t == UNKNOWN { return None };
+            let ty = String::new();
+            y.show(t, &mut ty);
+            out.push_fmt(f"```weir\n{one_line(w.tree(OWN).text(w.src(OWN), p))}: {ty}\n```")
+        } else if self.token() is Some(Hole) {
+            let hole = w.tree(OWN).text(w.src(OWN), self.at);
+            out.push_fmt(f"```text\n`{hole}` is an unfilled hole\n```")
+        } else {
+            let decl = if is_name { meaning(w, self.at) } else { None };
+            match decl {
+                Some(n) => {
+                    // A named `impl` is all of it, with the doc comment before it.
+                    let named = if w.kind(n) is ImplName {
+                        parent(w.tree(n.unit), n.id)
+                    } else {
+                        None
+                    };
+                    let n = Node { unit: n.unit, id: named ?? n.id };
+                    out.push_fmt(f"```weir\n{shown(w, n)}\n```");
+                    let d = doc(w.tree(n.unit), w.src(n.unit), n.id);
+                    if let Some(d) = d { out.push_fmt(f"\n\n{d}") }
+                },
+                None => {
+                    if !self.inside || self.token()?.is_trivia() { return None };
+                    out.push_fmt(f"```weir\n{value_shown(w, now, self.at)?}\n```")
+                },
+            }
+        };
+        Some(Hover { contents: Markup { value: out } })
+    }
+
+    fn definition(&self, v: View) -> Option<Location> with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = &self.w;
+        if !(self.token() is Some(Ident(_) | Label | Kw(SelfValue))) { return None };
+        if let Some(b) = binder(w, &self.locals, self.at) {
+            return Some(Location { uri: v.doc.uri.clone(), range: range(&v.doc.text, w, b) })
+        };
+        located(v, w, meaning(w, self.at)?)
+    }
+
+    // The tokens of the document that name what the one asked at does, the one that declares it
+    // first.
+    fn occurrences(&self) -> Buf<Id> with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = &self.w;
+        if let Some(b) = binder(w, &self.locals, self.at) { return self.locals.uses(b) };
+        let found: Buf<Id> = Buf::new();
+        if !(self.token() is Some(Ident(_))) { return found };
+        if let Some(all) = alias_uses(w, &self.locals, self.at) { return all };
+        let n = meaning(w, self.at) ?? return found;
+        let name = Buf::from_slice(w.name(n) ?? return found);
+        let place = place_of(w, n);
+        let own = if n.unit == OWN { name_of(w.tree(OWN), n.id) } else { None };
+        if let Some(t) = own { found.push(t) };
+        for t in &naming(w, &self.locals, &name, &place) { if Some(*t) != own { found.push(*t) } };
+        found
+    }
+
+    // Those, and those in the other files of the program and in the open files that reach the
+    // declaration; the declaration itself only where `declared`.
+    fn references(&self, v: View, declared: Bool) -> Buf<Location> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = &self.w;
+        let out: Buf<Location> = Buf::new();
+        let here = |t: Id| Location { uri: v.doc.uri.clone(), range: range(&v.doc.text, w, t) };
+        if let Some(b) = binder(w, &self.locals, self.at) {
+            for &t in &self.locals.uses(b) { if declared || t != b { out.push(here(t)) } };
+            return out
+        };
+        if !(self.token() is Some(Ident(_))) { return out };
+        if let Some(all) = alias_uses(w, &self.locals, self.at) {
+            for t in &all { if declared || t.0 != all[0].0 { out.push(here(*t)) } };
+            return out
+        };
+        let n = meaning(w, self.at) ?? return out;
+        let name = Buf::from_slice(w.name(n) ?? return out);
+        let place = place_of(w, n);
+        if declared { if let Some(l) = located(v, w, n) { out.push(l) } };
+        let own = if n.unit == OWN { name_of(w.tree(OWN), n.id) } else { None };
+        for t in &naming(w, &self.locals, &name, &place) {
+            if Some(*t) != own { out.push(here(*t)) }
+        };
+        for file in &w.program(v.docs) {
+            if v.stop.asked().is_some() { return out };
+            let doc = match v.docs.with_lock(|d| d.at_path(file).map(|d| d.copied())) {
+                Some(d) => d,
+                None => Document {
+                    uri: uri_of(file),
+                    path: file.clone(),
+                    text: Text::new(Files.text(file) ?? continue),
+                    version: None,
+                    seq: 0,
+                },
+            };
+            if doc.text.as_bytes().find(&name).is_none() { continue };
+            let other = World::of(v.docs, &doc);
+            let locals = Locals::read(other.tree(OWN), other.src(OWN));
+            for t in &naming(&other, &locals, &name, &place) {
+                // What declares it is there already.
+                if other.tree(OWN).lo(*t) == place.1 && doc.path == place.0 { continue };
+                out.push(Location { uri: doc.uri.clone(), range: range(&doc.text, &other, *t) })
+            }
+        };
+        out
+    }
+}
+
+// The binder of the local token `t` names; not of a field written `{ x }`, which names both: the
+// field is asked for.
+fn binder(w: &World, locals: &Locals, t: Id) -> Option<Id> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let tree = w.tree(OWN);
+    let n = parent(tree, t)?;
+    if tree.kind(n) is Some(FieldInit | PatField) { return None };
+    let b = locals.binder(t)?;
+    // A field of a type is written as a parameter is, and is no local.
+    if parent(tree, b).is_some_and(|p| tree.is(p, Kind::Param)) && binding(tree, b).is_none() {
+        return None
+    };
+    Some(b)
+}
+
+// The tokens that write the name at token `t`, where that is one a `use` of the file gives an item
+// with `as`, which is the file's own: where it is given first.
+fn alias_uses(w: &World, locals: &Locals, t: Id) -> Option<Buf<Id>> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let (tree, src) = (w.tree(OWN), w.src(OWN));
+    let name = tree.text(src, t);
+    let (_, item) = w.imported(OWN, name)?;
+    if item == name { return None };
+    let out: Buf<Id> = Buf::new();
+    for c in tree.leaves(tree.root()) {
+        if !(tree.tok(c) is Some(Ident(_))) || tree.text(src, c) != name { continue };
+        let (_, before) = path_before(tree, src, c);
+        if !(before is Some(Sym(Dot))) && binder(w, locals, c).is_none() { out.push(c) }
+    };
+    Some(out)
+}
+
+// The place of token `t` of the file, a loop label's without its quote.
+fn range(text: &Text, w: &World, t: Id) -> Range with Alloc {alloc: tail}, Files, Lock, Panic {
+    let tree = w.tree(OWN);
+    let quote = if tree.tok(t) is Some(Label) { 1 } else { 0 };
+    text.range(tree.lo(t) + quote, tree.hi(t))
+}
+
+// What tells one declaration from every other: its file, and where its name is.
+fn place_of(w: &World, n: Node) -> (Buf<u8>, u32) with Alloc {alloc: tail}, Files, Lock, Panic {
+    let tree = w.tree(n.unit);
+    (Buf::from_slice(w.file(n.unit)), tree.lo(name_of(tree, n.id) ?? n.id))
+}
+
+fn located(v: View, w: &World, n: Node) -> Option<Location> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let tree = w.tree(n.unit);
+    let name = name_of(tree, n.id)?;
+    let uri = if n.unit == OWN { v.doc.uri.clone() } else { uri_of(w.file(n.unit)) };
+    let text = Text::new(Buf::from_slice(w.src(n.unit)));
+    Some(Location { uri, range: text.range(tree.lo(name), tree.hi(name)) })
+}
+
+// The tokens of the file that name the declaration at `place`, called `name`: by that name, or by one
+// a `use` gives it.
+fn naming(w: &World, locals: &Locals, name: &[u8], place: &(Buf<u8>, u32)) -> Buf<Id> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let (tree, src) = (w.tree(OWN), w.src(OWN));
+    let words: Buf<Buf<u8>> = Buf::new();
+    words.push(Buf::from_slice(name));
+    for u in w.uses(OWN) {
+        for (item, bound) in &u.names {
+            if item.as_bytes() == name && item != bound { words.push(bound.clone()) }
+        }
+    };
+    let out: Buf<Id> = Buf::new();
+    for t in tree.leaves(tree.root()) {
+        if !(tree.tok(t) is Some(Ident(_))) { continue };
+        let word = tree.text(src, t);
+        if !words.iter().any(|x| x.as_bytes() == word) || binder(w, locals, t).is_some() {
+            continue
+        };
+        let n = meaning(w, t) ?? continue;
+        let (file, lo) = place_of(w, n);
+        if file == place.0 && lo == place.1 { out.push(t) }
+    };
+    out
+}
+
+// The local that token `b` binds, `name: Type`, or the handler installed under the name.
+fn local_shown(w: &World, now: &Document, b: Id) -> Option<String> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+    Settled,
+{
+    let (tree, src) = (w.tree(OWN), w.src(OWN));
+    let name = plain(tree.text(src, b));
+    let n = parent(tree, b)?;
+    if tree.kind(n) is Some(StmtWith | ExprWith) { return Some(head(tree, src, n)) };
+    if tree.kind(n) is Some(RowAtom) { return Some(one_line(tree.text(src, n))) };
+    let l = binding(tree, b)?;
+    match l.from {
+        Type(ty) if l.pattern.is_none() => {
+            return Some(String::from_fmt(f"{name}: {one_line(tree.text(src, ty))}"))
+        },
+        Recv(r) => {
+            let of = impl_type(tree, src, r) ?? String::from_str("Self");
+            let borrow = tree.text(src, r).strip_suffix(b"self") ?? b"";
+            return Some(String::from_fmt(f"self: {borrow}{of}"))
+        },
+        _ => (),
+    };
+    let y = Typer::new(w, tree.lo(b));
+    let t = y.binder_type(b);
+    let ty = known_or_settled(y, t, now, tree.lo(b), tree.hi(b))?;
+    Some(String::from_fmt(f"{name}: {ty}"))
+}
+
+// A name that is a keyword without the `r#` it is written with.
+fn plain(name: &[u8]) -> &[u8] {
+    name.strip_prefix(b"r#") ?? name
+}
+
+// The type that the `impl` around `n` is of.
+fn impl_type(tree: &Tree, src: &[u8], n: Id) -> Option<String> with Alloc {alloc: tail}, Panic {
+    loop {
+        n = parent(tree, n)?;
+        if tree.is(n, Kind::Impl) {
+            return Some(one_line(tree.text(src, tree.child(n, Kind::Ty)?)))
+        }
+    }
+}
+
+// The type of the innermost expression that token `t` is of.
+fn value_shown(w: &World, now: &Document, t: Id) -> Option<String> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+    Settled,
+{
+    let tree = w.tree(OWN);
+    let n = parent(tree, t)?;
+    if tree.is(n, Kind::Args) { n = parent(tree, n)? };
+    // A piece of its text is no value, and what the literal is made into nobody wrote.
+    if tree.is(n, Kind::ExprInterp) { return None };
+    // In a clause it is no value either: a field is read through it.
+    if tree.text(w.src(OWN), t) == b"self" {
+        let around = parent(tree, n)?;
+        if tree.is(around, Kind::ExprField) { n = around }
+    };
+    let y = Typer::new(w, tree.lo(t));
+    let ty = y.typed(n);
+    known_or_settled(y, ty, now, tree.lo(n), tree.hi(n))
+}
+
+// Where `t` is a token that the pattern of a `for` itself writes: the pattern, and what is gone over.
+fn for_pattern(tree: &Tree, t: Id) -> Option<(Id, Id)> with Panic {
+    let p = parent(tree, parent(tree, t)?)?;
+    let around = parent(tree, p)?;
+    if !tree.is(p, Kind::Pattern) || !tree.is(around, Kind::ExprFor) { return None };
+    Some((p, tree.nodes(around).find(|c| p.0 < c.0)?))
+}
+
+// Type `t`, or where the declarations leave some of it open what the last check gave bytes `lo..hi`,
+// or what is known of it.
+fn known_or_settled(y: Typer, t: TyId, now: &Document, lo: u32, hi: u32) -> Option<String> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+    Settled,
+{
+    let out = String::new();
+    y.show(t, &mut out);
+    if y.is_whole(t) { return Some(out) };
+    let checked = Settled.type_of(now, lo, hi);
+    if checked.is_some() { return checked };
+    if t == UNKNOWN { None } else { Some(out) }
+}
+
+const SRC: &[u8] = b"use util::{area};
+
+/// Twice `x`.
+fn twice(x: Int) -> Int { x *% 2 }
+
+fn main() -> Int {
+    let y: Int = twice(1);
+    'l: loop { break 'l };
+    twice(y) +% area()
+}
+";
+
+fn asked(line: u32, character: u32) -> String with Alloc, Lock, Panic {
+    asked_in(SRC, line, character)
+}
+
+fn asked_in(src: &[u8], line: u32, character: u32) -> String with Alloc, Lock, Panic {
+    let files: [(&[u8], &[u8]); 1] = [(b"/p/util.weir", b"pub fn area() -> Int { 1 }\n")];
+    let doc = Document {
+        uri: String::from_str("file:///p/main.weir"),
+        path: Buf::from_slice(b"/p/main.weir"),
+        text: Text::new(Buf::from_slice(src)),
+        version: None,
+        seq: 1,
+    };
+    let docs = mutex(Documents::new());
+    let stop = Stop::new();
+    let v = View { docs: &docs, doc: &doc, stop: &stop };
+    let at = Position { line, character };
+    let out = String::new();
+    with InMemory(&files);
+    with Unsettled;
+    with ByName;
+    if let Is(Some(h)) = Semantics.hover(v, at) { out.push_fmt(f"{h.contents.value}") };
+    if let Is(Some(p)) = Semantics.definition(v, at) {
+        out.push_fmt(f" | {p.uri} {p.range.start.line}:{p.range.start.character}")
+    };
+    if let Is(all) = Semantics.highlights(v, at) {
+        for h in &all { out.push_fmt(f" {h.range.start.line}:{h.range.start.character}") }
+    };
+    out
+}
+
+#[test]
+fn an_item_is_followed_without_a_check() with Alloc, Lock, Panic {
+    assert_eq(
+        asked(8, 5).as_bytes(),
+        b"```weir\nfn twice(x: Int) -> Int\n```\n\nTwice `x`. | file:///p/main.weir 3:3 3:3 6:17 8:4",
+    )
+}
+
+#[test]
+fn a_field_is_read_through_self_in_a_clause() with Alloc, Lock, Panic {
+    let src = b"effect E { fn a() -> Int; }\nhandler H(n: Int) for E { fn a() { self.n } }\n";
+    assert_eq(asked_in(src, 1, 36).as_bytes(), b"```weir\nInt\n```")
+}
+
+#[test]
+fn a_pattern_of_a_for_has_the_type_of_an_element() with Alloc, Lock, Panic {
+    let src = b"struct P { x: Int }\nfn f(ps: &[P]) { for P { x: a } in ps { } }\n";
+    assert_eq(asked_in(src, 1, 23).as_bytes(), b"```weir\nP { x: a }: &P\n```")
+}
+
+#[test]
+fn a_named_impl_is_shown_whole() with Alloc, Lock, Panic {
+    let src = b"trait T { }\n/// Any.\nimpl D<A> T for A { }\nimpl T for Int = D;\n";
+    let out = asked_in(src, 3, 17);
+    assert_eq(out.as_bytes().starts_with(b"```weir\nimpl D<A> T for A\n```\n\nAny."), true)
+}
+
+#[test]
+fn a_local_is_followed_without_a_check() with Alloc, Lock, Panic {
+    assert_eq(asked(8, 10).as_bytes(), b"```weir\ny: Int\n``` | file:///p/main.weir 6:8 6:8 8:10")
+}
+
+#[test]
+fn an_import_is_followed_without_a_check() with Alloc, Lock, Panic {
+    assert_eq(
+        asked(8, 18).as_bytes(),
+        b"```weir\npub fn area() -> Int\n``` | file:///p/util.weir 0:7 0:11 8:16",
+    );
+}
+
+#[test]
+fn a_label_is_followed_without_a_check() with Alloc, Lock, Panic {
+    assert_eq(asked(7, 22).as_bytes(), b" | file:///p/main.weir 7:5 7:5 7:22")
+}

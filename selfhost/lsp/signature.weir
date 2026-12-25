@@ -1,0 +1,276 @@
+// `textDocument/signatureHelp` off the trees alone (docs/commands.md "weir lsp"): the declaration of
+// the call a place is in, and which of its parameters the place is at. The call is found by its
+// brackets, which a call that is being written has the first of.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::answer::{Markup, Parameter, Signature, SignatureHelp};
+use lsp::complete::{line_of, one_line};
+use lsp::declared::{doc};
+use lsp::document::{Document, Documents};
+use lsp::library::{Files, InMemory};
+use lsp::semantics::{Stop, View};
+use lsp::source::{Source};
+use lsp::text::{Position, Text};
+use lsp::typer::{Typer, has_recv};
+use lsp::world::{Node, OWN, World};
+use surface::token::{Ident, Kw, Sym, Tok};
+use surface::tree;
+use surface::tree::{Kind, Tree};
+use surface::word::{Word};
+
+// `None` outside the arguments of a call, and where its callee is not found.
+pub fn signature(v: View, at: Position) -> Option<SignatureHelp> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    if !v.doc.is_surface() { return None };
+    let at = v.doc.text.offset(at)?;
+    let w = World::of(v.docs, v.doc);
+    let call = call_at(w.tree(OWN), at)?;
+    let (n, method) = Typer::new(&w, w.tree(OWN).lo(call.callee)).callee(call.callee)?;
+    let label = line_of(&w, n);
+    let parameters = parameters(&w, n, label.as_bytes());
+    // The receiver of a method is a parameter that is not among the arguments.
+    let k = call.arg + if method && has_recv(&w, n) { 1 } else { 0 };
+    let last = u32::try_from(parameters.len() -| 1) ?? 0;
+    let active_parameter = if k < last { k } else { last };
+    let signatures: Buf<Signature> = Buf::new();
+    signatures.push(Signature {
+        label,
+        parameters,
+        active_parameter,
+        documentation: doc(w.tree(n.unit), w.src(n.unit), n.id).map(|value| Markup { value }),
+    });
+    Some(SignatureHelp { signatures, active_parameter })
+}
+
+// ---- the call
+
+struct Call: copy {
+    // The name before its `(`.
+    callee: tree::Id,
+    // How many commas of its own are before the place.
+    arg: u32,
+}
+
+// A bracket that is open: how many tokens are before it, and the commas of its own since.
+struct Open: copy {
+    sym: Sym,
+    before: usize,
+    commas: u32,
+}
+
+struct Scan {
+    tree: &Tree,
+    at: u32,
+    // The tokens before the place.
+    toks: Buf<tree::Id>,
+    open: Buf<Open>,
+}
+
+// The innermost call whose arguments hold byte `at`, directly or in a tuple or an index: a block in
+// one ends it.
+fn call_at(tree: &Tree, at: u32) -> Option<Call> with Alloc, Panic {
+    let s = Scan { tree, at, toks: Buf::new(), open: Buf::new() };
+    s.inside(tree.root());
+    for &o in s.open.iter().rev() {
+        match o.sym {
+            LBrace => return None,
+            LParen => if let Some(callee) = s.callee(o.before) {
+                return Some(Call { callee, arg: o.commas })
+            },
+            _ => (),
+        }
+    };
+    None
+}
+
+impl Scan {
+    fn inside(&mut self, n: tree::Id) with Alloc, Panic {
+        let holder = self.tree.kind(n) ?? return;
+        for c in self.tree.parts(n) {
+            if self.at <= self.tree.lo(c) { return };
+            match self.tree.form(c) {
+                Node(_) => self.inside(c),
+                Leaf(tok) => {
+                    self.token(holder, tok);
+                    self.toks.push(c)
+                },
+            }
+        }
+    }
+
+    fn token(&mut self, holder: Kind, tok: Tok) with Alloc {
+        let Sym(sym) = tok else { return };
+        match sym {
+            LParen | LBracket | LBrace => {
+                self.open.push(Open { sym, before: self.toks.len(), commas: 0 })
+            },
+            RParen => self.close(LParen),
+            RBracket => self.close(LBracket),
+            RBrace => self.close(LBrace),
+            // Those of a closure's parameters and of a type's arguments are no call's.
+            Comma if !(holder is ExprClosure | TArgs | TParams) => {
+                if let Some(o) = self.open.last_mut() { o.commas +%= 1 }
+            },
+            _ => (),
+        }
+    }
+
+    fn close(&mut self, sym: Sym) with Free {
+        let k = self.open.len();
+        while 0 < k {
+            k -= 1;
+            if k < self.open.len() && self.open[k].sym == sym { return self.open.truncate(k) }
+        }
+    }
+
+    // The name that a `(` after `n` tokens calls, before its `::<…>` if it has one; `None` where it
+    // groups, or holds the parameters of a declaration.
+    fn callee(&self, n: usize) -> Option<tree::Id> with Panic {
+        let k = n;
+        if self.back(k, 1) is Some(Sym(Gt)) {
+            let depth = 0;
+            loop {
+                match self.back(k, 1)? {
+                    Sym(Gt) => depth += 1,
+                    Sym(Lt) => depth -= 1,
+                    _ => (),
+                };
+                k -= 1;
+                if depth == 0 { break }
+            };
+            if !(self.back(k, 1) is Some(Sym(ColonColon))) { return None };
+            k -= 1
+        };
+        if !(self.back(k, 1) is Some(Ident(_))) || self.back(k, 2) is Some(Kw(Word::Fn)) {
+            return None
+        };
+        Some(self.toks[k - 1])
+    }
+
+    // The `i`th token before the `n`th.
+    fn back(&self, n: usize, i: usize) -> Option<Tok> with Panic {
+        if n < i { None } else { self.tree.tok(self.toks[n - i]) }
+    }
+}
+
+// ---- its declaration
+
+// Where each parameter of `n` is in `label`, the declaration on one line, in the units of the
+// protocol.
+fn parameters(w: &World, n: Node, label: &[u8]) -> Buf<Parameter> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let (t, src) = (w.tree(n.unit), w.src(n.unit));
+    let out: Buf<Parameter> = Buf::new();
+    let from = label.find_byte(b'(') ?? label.len();
+    let is_variant = t.is(n.id, Kind::Variant);
+    for c in t.nodes(n.id) {
+        let is = match t.kind(c) {
+            Some(Param | Recv | OpParam) => true,
+            Some(Ty) => is_variant,
+            _ => false,
+        };
+        if !is { continue };
+        let text = one_line(t.text(src, c));
+        let Some(k) = label[from..].find(text.as_bytes()) else { break };
+        let lo = from + k;
+        from = lo + text.byte_len();
+        out.push(Parameter { label: (units(&label[..lo]), units(&label[..from])) })
+    };
+    out
+}
+
+// How many UTF-16 units `text` is: one for each character, two past the first plane.
+fn units(text: &[u8]) -> u32 {
+    let n: u32 = 0;
+    for &c in text {
+        if c < 0x80 || 0xC0 <= c { n +%= 1 };
+        if 0xF0 <= c { n +%= 1 }
+    };
+    n
+}
+
+fn call(src: &[u8]) -> String with Alloc, Panic {
+    let at = src.find_byte(b'$').expect("a place");
+    let text: Buf<u8> = Buf::from_slice(&src[..at]);
+    text.extend_from_slice(&src[at + 1..]);
+    let s = Source::read(&text);
+    match call_at(&s.tree, u32::try_from(at) ?? 0) {
+        Some(c) => String::from_fmt(f"{s.tree.text(&text, c.callee)} {c.arg}"),
+        None => String::from_str("none"),
+    }
+}
+
+#[test]
+fn a_call_is_found_by_its_brackets() with Alloc, Panic {
+    assert_eq(call(b"fn m() { f(1, g(2, 3), $) }").as_bytes(), b"f 2");
+    assert_eq(call(b"fn m() { f(1, g(2, $3)) }").as_bytes(), b"g 1");
+    assert_eq(call(b"fn m() { f(\"a, b\", $) }").as_bytes(), b"f 1");
+    assert_eq(call(b"fn m() { v.push(|a, b| a, $) }").as_bytes(), b"push 1");
+    assert_eq(call(b"fn m() { f::<Map<A, B>>(x, $) }").as_bytes(), b"f 1");
+    assert_eq(call(b"fn m() { f([1, 2], ($, 3)) }").as_bytes(), b"f 1");
+    assert_eq(call(b"fn m() { f(1, v[$]) }").as_bytes(), b"f 1");
+    assert_eq(call(b"fn m() { f(1, $").as_bytes(), b"f 1");
+    assert_eq(call(b"fn m() { f(|x| { g$ }) }").as_bytes(), b"none");
+    assert_eq(call(b"fn m() { f(1) $}").as_bytes(), b"none");
+    assert_eq(call(b"fn m(a: Int, $) {}").as_bytes(), b"none");
+    assert_eq(call(b"fn m() { if (a$) {} }").as_bytes(), b"none")
+}
+
+const MAIN: &[u8] = b"struct P { x: Int }
+impl P {
+    /// Moves.
+    fn go(&mut self, by: Int,
+          to: Str) -> Int with Panic { 1 }
+}
+enum E { Pair(Int, Str) }
+effect Log { fn line(m: Str, n: Int); }
+";
+
+// The help for `body`, asked at its `$`: the label, the active parameter in it, the doc comment.
+fn helped(body: &[u8]) -> String with Alloc, Lock, Panic {
+    let text: Buf<u8> = Buf::from_slice(MAIN);
+    let at = body.find_byte(b'$').expect("a place");
+    text.extend_from_slice(&body[..at]);
+    let place = u32::try_from(text.len()) ?? 0;
+    text.extend_from_slice(&body[at + 1..]);
+    let doc = Document {
+        uri: String::from_str("file:///p/main.weir"),
+        path: Buf::from_slice(b"/p/main.weir"),
+        text: Text::new(text),
+        version: None,
+        seq: 1,
+    };
+    let (docs, stop) = (mutex(Documents::new()), Stop::new());
+    with InMemory(&[]);
+    let v = View { docs: &docs, doc: &doc, stop: &stop };
+    let help = signature(v, doc.text.position(place)) ?? return String::from_str("none");
+    let s = &help.signatures[0];
+    let (lo, hi) = s.parameters[usize::try_from(s.active_parameter) ?? 0].label;
+    let active = &s.label.as_bytes()[usize::from(lo)..usize::from(hi)];
+    let out = String::from_fmt(f"{s.label} | {active}");
+    if let Some(d) = &s.documentation { out.push_fmt(f" | {d.value}") };
+    out
+}
+
+#[test]
+fn the_declaration_is_shown_and_the_parameter_named() with Alloc, Lock, Panic {
+    let go = b"fn go(&mut self, by: Int, to: Str) -> Int with Panic | by: Int | Moves.";
+    assert_eq(helped(b"fn f() { let p = P { x: 1 }; p.go($ }").as_bytes(), go);
+    assert_eq(helped(b"fn f() { let p = P { x: 1 }; P::go(p, $").as_bytes(), go)
+}
+
+#[test]
+fn a_variant_and_an_op_are_called_too() with Alloc, Lock, Panic {
+    assert_eq(helped(b"fn f() { Pair(1, $) }").as_bytes(), b"Pair(Int, Str) | Str");
+    assert_eq(helped(b"fn f() { line(1, 2, $) }").as_bytes(), b"fn line(m: Str, n: Int) | n: Int");
+    assert_eq(helped(b"fn f(go: Int) { go($) }").as_bytes(), b"none")
+}

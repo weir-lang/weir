@@ -1,0 +1,131 @@
+// Each request to what answers it: the features that read one document's tree, which is quick, and
+// `Semantics` for the rest.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::answer::{Answer, Changes, CodeAction, OneFileEdit, TextEdit};
+use lsp::document::{Document};
+use lsp::imports::{organized};
+use lsp::outline::{folds, symbols};
+use lsp::protocol::{Ask};
+use lsp::semantics::{Outcome, Semantics, View};
+use lsp::source::{Source};
+use lsp::text::{Change, Range, Text};
+use surface::layout::{format};
+
+// The columns `weir fmt` lays a file out on.
+const WIDTH: u32 = 100;
+
+// The answer to what needs no more than the document; `None` for what `answer` is for.
+pub fn at_once(doc: &Document, ask: &Ask) -> Option<Answer> with Alloc, Panic {
+    if !(ask is Symbols | Folds | Format) { return None };
+    // A Core W document has no tree here.
+    let src = if doc.is_surface() { doc.text.as_bytes() } else { b"" };
+    let s = Source::read(src);
+    match ask {
+        Symbols => Some(Answer::Symbols(symbols(&doc.text, &s))),
+        Folds => Some(Answer::Folds(folds(&doc.text, &s))),
+        Format => Some(Answer::Edits(formatted(&doc.text, src, &s))),
+        _ => None,
+    }
+}
+
+// What makes `text` what `weir fmt` writes: the one part that changes, so that an editor keeps its
+// place in the rest. A document that does not parse is left as it is.
+fn formatted(text: &Text, src: &[u8], s: &Source) -> Buf<TextEdit> with Alloc, Panic {
+    let edits: Buf<TextEdit> = Buf::new();
+    if !s.faults.is_empty() { return edits };
+    let laid = format(&s.tree, src, WIDTH);
+    if laid.as_bytes() == src { return edits };
+    let c = Change::between(src, &laid);
+    let (from, to) = c.new_middle();
+    let (lo, hi) = c.old_middle();
+    edits.push(TextEdit {
+        range: text.range(lo, hi),
+        new_text: String::from_utf8_lossy(&laid[usize::from(from)..usize::from(to)]),
+    });
+    edits
+}
+
+pub fn answer(v: View, ask: &Ask) -> Outcome<Answer> with
+    Alloc portable,
+    Panic portable,
+    Semantics,
+{
+    match ask {
+        Hover(at) => made_or(Semantics.hover(v, *at), |h| Answer::Hover(h)),
+        Definition(at) => made_or(Semantics.definition(v, *at), |p| Place(p)),
+        References(at, declared) => made(Semantics.references(v, *at, *declared), |p| Places(p)),
+        Highlight(at) => made(Semantics.highlights(v, *at), |h| Highlights(h)),
+        Completion(at) => made(Semantics.completion(v, *at), |c| Completions(c)),
+        SignatureHelp(at) => made_or(Semantics.signature(v, *at), |s| Signatures(s)),
+        PrepareRename(at) => made(Semantics.renamable(v, *at), |r| Renamable(r)),
+        Rename(at, to) => made(Semantics.rename(v, *at, to.as_bytes()), |e| Answer::Rename(e)),
+        InlayHint(within) => made(Semantics.hints(v, *within), |h| Hints(h)),
+        CodeAction(within) => match Semantics.fixes(v, *within) {
+            Is(all) => {
+                if let Some(a) = organize(v.doc, *within) { all.push(a) };
+                Is(Actions(all))
+            },
+            Refused(why) => Refused(why),
+            Moot => Moot,
+        },
+        Symbols | Folds | Format => Is(at_once(v.doc, ask) ?? Null),
+    }
+}
+
+// Puts the `use` lines in order, offered on one of them.
+fn organize(doc: &Document, within: Range) -> Option<CodeAction> with Alloc, Panic {
+    if !doc.is_surface() { return None };
+    let src = doc.text.as_bytes();
+    let o = organized(src, &Source::read(src))?;
+    let range = doc.text.range(o.lo, o.hi);
+    if range.end.line < within.start.line || within.end.line < range.start.line { return None };
+    let edits: Buf<TextEdit> = Buf::new();
+    edits.push(TextEdit { range, new_text: String::from_utf8_lossy(&o.text) });
+    Some(CodeAction {
+        title: String::from_str("organize imports"),
+        kind: "source.organizeImports",
+        diagnostics: None,
+        is_preferred: None,
+        edit: OneFileEdit { changes: Changes { uri: doc.uri.clone(), edits } },
+    })
+}
+
+// `o` with what it holds as an answer.
+fn made<T: owned>(o: Outcome<T>, f: fn(T) -> Answer) -> Outcome<Answer> {
+    match o {
+        Is(x) => Is(f(x)),
+        Refused(why) => Refused(why),
+        Moot => Moot,
+    }
+}
+
+// As `made`, nothing being an answer too.
+fn made_or<T: owned>(o: Outcome<Option<T>>, f: fn(T) -> Answer) -> Outcome<Answer> {
+    match o {
+        Is(Some(x)) => Is(f(x)),
+        Is(None) => Is(Null),
+        Refused(why) => Refused(why),
+        Moot => Moot,
+    }
+}
+
+#[test]
+fn formatting_edits_the_part_that_changes() with Alloc, Panic {
+    let src = b"fn a() {}\n\nfn  b( x:Int ) {}\n\nfn c() {}\n";
+    let text = Text::new(Buf::from_slice(src));
+    let edits = formatted(&text, src, &Source::read(src));
+    for e in &edits {
+        assert_eq((e.range.start.line, e.range.end.line), (2, 2));
+        text.replace(
+            text.offset_or_end(e.range.start),
+            text.offset_or_end(e.range.end),
+            e.new_text.as_bytes(),
+        )
+    };
+    assert_eq(text.as_bytes(), b"fn a() {}\n\nfn b(x: Int) {}\n\nfn c() {}\n");
+    let broken = b"fn a( {}\n";
+    let text = Text::new(Buf::from_slice(broken));
+    assert_eq(formatted(&text, broken, &Source::read(broken)).len(), 0)
+}

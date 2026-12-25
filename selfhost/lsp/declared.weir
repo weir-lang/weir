@@ -1,0 +1,188 @@
+// What is shown of a declaration: its head, without its body, and its doc comment.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::library::{Files};
+use lsp::source::{Source, name_of};
+use lsp::typer::{parent};
+use lsp::world::{Node, OWN, World};
+use surface::layout::{format};
+use surface::token::{BlockComment, Doc, Ident, Kw, LineComment, Space, Sym, text};
+use surface::tree;
+use surface::tree::{Kind, Tree};
+use surface::word::{Word};
+
+// The columns `weir fmt` breaks a list at.
+const WIDTH: u32 = 100;
+
+// What hover shows of `n`: a function or a field as `weir fmt` lays it out, an effect with its ops,
+// and of any other its head as it is written.
+pub fn shown(w: &World, n: Node) -> String with Alloc {alloc: tail}, Files, Lock, Panic {
+    let (t, src) = (w.tree(n.unit), w.src(n.unit));
+    match w.kind(n) {
+        Effect => effect_with_ops(w, n),
+        // std is laid out already.
+        Fn | ImplMethod | TraitMethod | Extern | Op | Param if !w.is_std(n.unit) => {
+            laid_out(w, n) ?? head(t, src, n.id)
+        },
+        _ => head(t, src, n.id),
+    }
+}
+
+// The head of `n` in the text of its file as the formatter writes it, which keeps every name in its
+// place among the others; `None` of a file that does not parse.
+fn laid_out(w: &World, n: Node) -> Option<String> with Alloc {alloc: tail}, Files, Lock, Panic {
+    if !w.is_parsed(n.unit) { return None };
+    let (t, src) = (w.tree(n.unit), w.src(n.unit));
+    let name = name_of(t, n.id)?;
+    let before = 0;
+    for c in t.leaves(t.root()) {
+        if c.0 == name.0 { break };
+        if t.tok(c) is Some(Ident(_)) { before += 1 }
+    };
+    let out = format(t, src, WIDTH);
+    let s = Source::read(&out);
+    for c in s.tree.leaves(s.tree.root()) {
+        if !(s.tree.tok(c) is Some(Ident(_))) { continue };
+        if before == 0 { return Some(head(&s.tree, &out, parent(&s.tree, c)?)) };
+        before -= 1
+    };
+    None
+}
+
+// `effect E : P { … }`, each op with its kind and its result, those of the effects it extends first.
+fn effect_with_ops(w: &World, n: Node) -> String with Alloc {alloc: tail}, Files, Lock, Panic {
+    let whole = head(w.tree(n.unit), w.src(n.unit), n.id);
+    let name = w.name(n) ?? b"";
+    let (_, after) = whole.as_bytes().split_once_str(name) ?? (b"", b"");
+    let out = String::from_str("effect ");
+    if n.unit != OWN { out.push_fmt(f"{w.path(n.unit)}::") };
+    out.push_fmt(f"{name}{after} {{\n");
+    ops(w, n, n, 0, &mut out);
+    out.push('}');
+    out
+}
+
+// The ops of `e`, for the effect `of`.
+fn ops(w: &World, e: Node, of: Node, depth: usize, out: &mut String) with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let (t, src) = (w.tree(e.unit), w.src(e.unit));
+    for id in t.nodes(e.id) {
+        if !t.is(id, Kind::QualName) || depth == 8 { continue };
+        let above = w.named_by(Node { unit: e.unit, id }, |k| k is Effect);
+        if let Some(p) = above { ops(w, p, of, depth + 1, out) }
+    };
+    for id in t.nodes(e.id) {
+        if !t.is(id, Kind::Op) { continue };
+        let kind: &[u8] = b"tail";
+        for k in t.tokens(id) {
+            if t.tok(k) is Some(Kw(Tail | Fallible | Raise | Terminal | Linear | Once)) {
+                kind = t.text(src, k)
+            }
+        };
+        let head = head(t, src, id);
+        let line = head.as_bytes();
+        let from = line.find(b"fn ").map_or(0, |at| at + 3);
+        out.push_fmt(f"    {kind} op {&line[from..]}");
+        if t.child(id, Kind::Ty).is_none() { out.push_str(" -> Unit") };
+        out.push(';');
+        if e != of { out.push_fmt(f" // from {w.name(e) ?? b"_"}") };
+        out.push('\n')
+    }
+}
+
+// Declaration `n` without its body and its comments, its lines moved left by its indentation.
+pub fn head(tree: &Tree, src: &[u8], n: tree::Id) -> String with Alloc, Panic {
+    let end = cut(tree, n);
+    let out: Buf<u8> = Buf::new();
+    let lo: Option<u32> = None;
+    for t in tree.leaves(n) {
+        if end <= tree.lo(t) { break };
+        let Some(tok) = tree.tok(t) else { continue };
+        match tok {
+            Doc(_) | LineComment | BlockComment => continue,
+            Space if lo is None => continue,
+            _ => (),
+        };
+        lo = Some(lo ?? tree.lo(t));
+        out.extend_from_slice(tree.text(src, t))
+    };
+    let from = lo ?? 0;
+    let before = text(src, 0, from);
+    let indent = before.len() - before.rfind(b"\n").map_or(0, |i| i + 1);
+    let shown = String::new();
+    for line in out.lines() {
+        if line.trim().is_empty() { continue };
+        if !shown.is_empty() { shown.push('\n') };
+        let lead = line.len() - line.trim_start().len();
+        shown.push_utf8_lossy(line[min_of(lead, indent)..].trim_end())
+    };
+    let kept = shown.as_bytes().trim_end();
+    while let [rest @ .., b';' | b','] = kept { kept = rest.trim_end() };
+    String::from_utf8_lossy(kept)
+}
+
+fn min_of(a: usize, b: usize) -> usize ensures result <= a {
+    if a < b { a } else if b <= a { b } else { a }
+}
+
+// Where what is shown of a declaration ends: before a function's body or a type's members.
+fn cut(tree: &Tree, n: tree::Id) -> u32 with Panic {
+    match tree.kind(n) {
+        Some(Fn | ImplMethod | TraitMethod | Extern | Clause | ExprWith) => {
+            let at = tree.hi(n);
+            for b in tree.nodes(n) { if tree.is(b, Kind::Block) { at = tree.lo(b) } };
+            at
+        },
+        Some(Struct | Enum | Effect | Trait | Handler | Impl) => {
+            for t in tree.tokens(n) { if tree.tok(t) is Some(Sym(LBrace)) { return tree.lo(t) } };
+            tree.child(n, Kind::DropGlue).map_or(tree.hi(n), |g| tree.lo(g))
+        },
+        _ => tree.hi(n),
+    }
+}
+
+// The doc comment of declaration `n`, its `///` taken off; `None` where it has none.
+pub fn doc(tree: &Tree, src: &[u8], n: tree::Id) -> Option<String> with Alloc, Panic {
+    let out = String::new();
+    let any = false;
+    for t in tree.docs(n) {
+        if any { out.push('\n') };
+        any = true;
+        let line = tree.text(src, t);
+        let line = line.strip_prefix(b"///") ?? line;
+        out.push_utf8_lossy((line.strip_prefix(b" ") ?? line).trim_end())
+    };
+    if any { Some(out) } else { None }
+}
+
+const SRC: &[u8] = b"impl P {
+    /// Moves.
+    ///
+    /// Far.
+    fn go(&mut self, by: Int, // how far
+          to: Str) -> Int with Panic { 1 }
+}
+pub struct Q: copy {
+    a: Int,
+}
+";
+
+#[test]
+fn a_head_is_what_is_before_the_body() with Alloc, Panic {
+    let s = Source::read(SRC);
+    let out = String::new();
+    for n in s.members() {
+        let go = s.tree.child(n, Kind::ImplMethod) ?? n;
+        out.push_fmt(f"{head(&s.tree, SRC, go)}|");
+        if let Some(d) = doc(&s.tree, SRC, go) { out.push_fmt(f"{d}|") }
+    };
+    assert_eq(
+        out.as_bytes(),
+        b"fn go(&mut self, by: Int,\n      to: Str) -> Int with Panic|Moves.\n\nFar.|pub struct Q: copy|",
+    )
+}

@@ -1,0 +1,349 @@
+// The one task that checks programs unasked and the only one that publishes diagnostics
+// (docs/state-machines.md L-Worker). It checks the document edited last once no edit has come for a
+// moment, and a check whose document, or a file it read, has changed meanwhile publishes nothing.
+//
+// A document's check reports in every file it reads, so what is shown at a file is what each open
+// document's last check found there, once each: closing a document withdraws what its check showed.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::codec::{Encode};
+use std::set::{HashSet};
+use std::string::{String};
+use std::task::{Tasks};
+use std::time::{Duration};
+use lsp::answer::{Diagnostic, Stage, begin_progress, log, progress, publish, refresh_hints};
+use lsp::document::{Document, Documents};
+use lsp::mailbox::{Mailbox};
+use lsp::names::{told};
+use lsp::protocol::{Client};
+use lsp::semantics::{Read, Report, Semantics, Stop, View};
+
+// How long a document is left alone before its check begins: longer than between two keys struck in
+// a run of them, shorter than a pause to look at what was written.
+pub const QUIET: Duration = Duration::from_millis(120);
+
+// What the request loop tells the worker, in the order it happened.
+pub enum Note {
+    // The client is initialized, and takes these.
+    Client(Client),
+    // `uri` was opened, edited or saved.
+    Edited(String),
+    Closed(String),
+}
+
+// What a document's last check left.
+struct Checked {
+    uri: String,
+    read: Buf<Read>,
+    // Shown: the diagnostics by the document they are in.
+    found: Buf<(String, Buf<Diagnostic>)>,
+    // Logged.
+    unjudged: Buf<String>,
+}
+
+struct Worker {
+    client: Client,
+    // The documents to check, the one edited last at the end, which is checked first.
+    dirty: Buf<String>,
+    // Those of them whose own text is as it was checked: a file it read was edited.
+    for_others: HashSet<String>,
+    checked: Buf<Checked>,
+    // How many pieces of work, and how many refreshes, the client was told of.
+    works: usize,
+    refreshes: usize,
+}
+
+// Between the request loop and the task answering one request. The loop takes one that is not busy;
+// the task gives it back.
+pub struct Line {
+    pub busy: Atomic<Bool>,
+    pub stop: Stop,
+}
+
+// How many requests are answered at once: more than any client has open.
+const LINES: usize = 64;
+
+// What the request loop and its tasks share.
+pub struct Post {
+    pub docs: Mutex<Documents>,
+    pub out: Mailbox<Buf<u8>>,
+    pub notes: Mailbox<Note>,
+    // Asks the check now running to end: after the note that makes it moot is left.
+    pub stop: Stop,
+    pub lines: Buf<Line>,
+}
+
+impl Post {
+    pub fn new() -> Post with Alloc {
+        let lines = Buf::new();
+        for _ in 0..LINES { lines.push(Line { busy: atomic(false), stop: Stop::new() }) };
+        Post {
+            docs: mutex(Documents::new()),
+            out: Mailbox::new(),
+            notes: Mailbox::new(),
+            stop: Stop::new(),
+            lines,
+        }
+    }
+}
+
+// Checks what the notes say was edited, until their mailbox is closed.
+pub fn work(post: &Post) with Alloc {alloc: tail} portable, Lock portable, Semantics, Tasks {
+    let notes = &post.notes;
+    let w = Worker {
+        client: Client {},
+        dirty: Buf::new(),
+        for_others: HashSet::new(),
+        checked: Buf::new(),
+        works: 0,
+        refreshes: 0,
+    };
+    loop {
+        let mail = if w.dirty.is_empty() { notes.wait() } else { notes.wait_for(QUIET) };
+        match mail {
+            Some(some) => w.heed(&some, post),
+            Closed => return,
+            Quiet => {
+                // Cleared before the look: a note this look misses is followed by its `ask`.
+                post.stop.clear();
+                match notes.look() {
+                    Some(some) => w.heed(&some, post),
+                    Closed => return,
+                    Quiet => {
+                        let Some(uri) = w.dirty.last().map(|u| u.clone()) else { continue };
+                        let Some((seq, report)) = w.check(&uri, post) else { continue };
+                        match notes.look() {
+                            Some(some) => w.heed(&some, post),
+                            Closed => return,
+                            Quiet => (),
+                        };
+                        w.settle(uri, seq, report, post)
+                    },
+                }
+            },
+        }
+    }
+}
+
+impl Worker {
+    fn heed(&mut self, notes: &Buf<Note>, post: &Post) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Tasks,
+    {
+        for n in notes {
+            match n {
+                Client(c) => self.client = *c,
+                Edited(uri) => {
+                    self.clean(uri);
+                    self.dirty.push(uri.clone())
+                },
+                Note::Closed(uri) => {
+                    self.clean(uri);
+                    self.withdraw(uri, post)
+                },
+            }
+        };
+        self.dirty_readers(post)
+    }
+
+    // `uri` is no longer to check.
+    fn clean(&mut self, uri: &String) with Free {
+        self.dirty.retain(|u| *u != *uri);
+        let _ = self.for_others.remove(uri);
+    }
+
+    // Each open document whose last check read a file that has changed is to check, after those
+    // edited themselves.
+    fn dirty_readers(&mut self, post: &Post) with Alloc, Lock {
+        let stale = post.docs.with_lock(|docs| {
+            let stale: Buf<String> = Buf::new();
+            for c in &self.checked {
+                if self.dirty.contains(&c.uri) || docs.get(c.uri.as_bytes()).is_none() { continue };
+                if !is_fresh(docs, &c.read) { stale.push(c.uri.clone()) }
+            };
+            stale
+        });
+        for uri in &stale {
+            self.for_others.insert(uri.clone());
+        };
+        stale.append(&mut self.dirty);
+        self.dirty = stale
+    }
+
+    // Checks `uri`; the number of the text it checked, and what it found. `None` where it is to
+    // check still, or is no longer open.
+    fn check(&mut self, uri: &String, post: &Post) -> Option<(u64, Report)> with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Semantics,
+        Tasks,
+    {
+        let doc = post.docs.with_lock(|docs| docs.get(uri.as_bytes()).map(|d| d.copied()));
+        let Some(doc) = doc else {
+            self.clean(uri);
+            return None
+        };
+        let work = self.works +% 1;
+        if self.client.progress {
+            self.works = work;
+            post.out.send(begin_progress(work));
+            post.out.send(progress(work, Begin(String::from_fmt(f"checking {file_name(&doc)}"))))
+        };
+        let v = View { docs: &post.docs, doc: &doc, stop: &post.stop };
+        let got = Semantics.check(v, self.client.related);
+        if self.client.progress { post.out.send(progress(work, End)) };
+        match got {
+            Is(report) => Some((doc.seq, report)),
+            // Refused or ended: it is checked again when it is next edited, or at once.
+            Refused(why) => {
+                post.out.send(log(String::from_fmt(f"{uri}: not checked: {why}")));
+                self.clean(uri);
+                None
+            },
+            Moot => None,
+        }
+    }
+
+    // Shows what the check of text `seq` of `uri` found, unless it is of a text gone by.
+    fn settle(&mut self, uri: String, seq: u64, report: Report, post: &Post) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Tasks,
+    {
+        let Report { found, read, unjudged } = report;
+        let targets: HashSet<String> = HashSet::new();
+        for (t, _) in &found {
+            targets.insert(t.clone());
+        };
+        let at = self.checked.position(|c| c.uri == uri);
+        if let Some(i) = at { targets_of(&self.checked[i], &mut targets) };
+        // One look at the documents: the versions told are of the texts checked.
+        let (state, versions) = post.docs.with_lock(|docs| {
+            let versions: Buf<(String, Option<i64>)> = Buf::new();
+            for t in &targets { versions.push((t.clone(), version_of(docs, t))) };
+            let state = if docs.get(uri.as_bytes()).map(|d| d.seq) != Some(seq) {
+                Checking::GoneBy
+            } else if is_fresh(docs, &read) {
+                Checking::Fresh
+            } else {
+                Checking::Stale
+            };
+            (state, versions)
+        });
+        let known = at.is_some_and(
+            |i| i < self.checked.len() && self.checked[i].unjudged == unjudged,
+        );
+        if !unjudged.is_empty() && !known && state is Checking::Fresh {
+            post.out.send(log(not_judged(&uri, &unjudged)))
+        };
+        let next = Checked { uri: uri.clone(), read, found, unjudged };
+        match state {
+            GoneBy => return,
+            Stale => {
+                // What it read is known now, so that the next edit of it is too.
+                match at {
+                    Some(i) if i < self.checked.len() => {
+                        let Checked { read, .. } = next;
+                        self.checked[i].read = read
+                    },
+                    _ => {
+                        next.found.clear();
+                        self.checked.push(next)
+                    },
+                };
+                return
+            },
+            Fresh => match at {
+                Some(i) if i < self.checked.len() => self.checked[i] = next,
+                _ => self.checked.push(next),
+            },
+        };
+        let for_others = self.for_others.contains(&uri);
+        self.clean(&uri);
+        for (t, version) in &versions { self.publish(t, *version, post) };
+        if for_others && self.client.hint_refresh {
+            self.refreshes +%= 1;
+            post.out.send(refresh_hints(self.refreshes))
+        }
+    }
+
+    // Takes back what the check of `uri` showed, in its own document whether it did or not.
+    fn withdraw(&mut self, uri: &String, post: &Post) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Tasks,
+    {
+        let targets: HashSet<String> = HashSet::new();
+        if let Some(i) = self.checked.position(|c| c.uri == *uri) {
+            targets_of(&self.checked[i], &mut targets);
+            self.checked.remove(i);
+        };
+        targets.insert(uri.clone());
+        for t in &targets {
+            let version = post.docs.with_lock(|docs| version_of(docs, t));
+            self.publish(t, version, post)
+        }
+    }
+
+    // Publishes what `target` shows, at `version` of it.
+    fn publish(&self, target: &String, version: Option<i64>, post: &Post) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Tasks,
+    {
+        let shown: Buf<Diagnostic> = Buf::new();
+        // Two programs that read a file find the same of it: the text of a diagnostic tells.
+        let seen: HashSet<Buf<u8>> = HashSet::new();
+        for c in &self.checked {
+            for (t, ds) in &c.found {
+                if *t != *target { continue };
+                for d in ds { if seen.insert(told(|| d.encode())) { shown.push(d.clone()) } }
+            }
+        };
+        post.out.send(publish(target.clone(), version, shown))
+    }
+}
+
+// What a check is once it ends.
+enum Checking: copy {
+    // Of the text the document has, and of what each file it read has.
+    Fresh,
+    // A file it read has another text.
+    Stale,
+    // Its document has.
+    GoneBy,
+}
+
+fn targets_of(c: &Checked, to: &mut HashSet<String>) with Alloc {
+    for (t, _) in &c.found {
+        to.insert(t.clone());
+    }
+}
+
+fn version_of(docs: &Documents, uri: &String) -> Option<i64> {
+    docs.get(uri.as_bytes()).and_then(|d| d.version)
+}
+
+// Whether each file read has the text it had.
+fn is_fresh(docs: &Documents, read: &Buf<Read>) -> Bool {
+    for r in read { if docs.at_path(&r.path).map(|d| d.seq) != r.seq { return false } };
+    true
+}
+
+// What the log says of a check that left something out: the first few of `whats`, and how many more.
+fn not_judged(uri: &String, whats: &Buf<String>) -> String with Alloc {
+    let out = String::from_fmt(f"{uri}: errors may be missing, for this was not judged:");
+    for w in whats.iter().take(SAID) { out.push_fmt(f"\n  {w}") };
+    if SAID < whats.len() { out.push_fmt(f"\n  and {whats.len() -| SAID} more") };
+    out
+}
+
+const SAID: usize = 5;
+
+fn file_name(d: &Document) -> &[u8] {
+    match d.path.rsplit_once(b'/') {
+        Some((_, name)) => name,
+        None => d.path.as_bytes(),
+    }
+}

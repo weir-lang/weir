@@ -1,0 +1,130 @@
+// The files a program's names reach: the document's own, the modules of its package and std's, read
+// as they are asked for, an open one as its editor has it.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::document::{Document, Documents};
+use lsp::source::{Source};
+use lsp::text::{Text};
+use word::{is_segment};
+
+pub effect Files default portable cross {
+    // The text of the file at `path`, absolute; `None` where there is none, or it cannot be read.
+    fn text(path: &[u8]) -> Option<Buf<u8>>;
+    // The directory std's modules are in.
+    fn std() -> Buf<u8>;
+    // The modules of the package at `dir`: each `.weir` file beneath it by its path from there,
+    // `b/c` for b/c.weir, in the order of the paths. A nested package's are not among them, nor
+    // those in a directory no `use` can name.
+    fn modules(dir: &[u8]) -> Buf<Buf<u8>>;
+}
+
+pub struct Module {
+    pub path: Buf<u8>,
+    pub text: Text,
+    pub source: Source,
+}
+
+impl Module {
+    pub fn of(d: &Document) -> Module with Alloc, Panic {
+        Module::read(Buf::from_slice(&d.path), d.text.copied())
+    }
+
+    fn read(path: Buf<u8>, text: Text) -> Module with Alloc, Panic {
+        let source = Source::read(text.as_bytes());
+        Module { path, text, source }
+    }
+
+    // The file at `path`, as its editor has it where it is open.
+    pub fn open(path: Buf<u8>, docs: &Mutex<Documents>) -> Option<Module> with
+        Alloc,
+        Files,
+        Lock,
+        Panic,
+    {
+        let held = docs.with_lock(|d| d.at_path(&path).map(|d| d.text.copied()));
+        let text = held ?? Text::new(Files.text(&path)?);
+        Some(Module::read(path, text))
+    }
+}
+
+// Where the module a file at `from` names by `segments` is: std's, or the package's, which starts at
+// the nearest directory above with a `weir.pkg`, else at the file's own.
+pub fn module_path(from: &[u8], segments: &[&[u8]]) -> Buf<u8> with Alloc, Files {
+    let out: Buf<u8> = Buf::new();
+    let rest = match segments {
+        [first, rest @ ..] if *first == b"std" => {
+            out.append(&mut Files.std());
+            rest
+        },
+        _ => {
+            out.append(&mut package_of(from));
+            segments
+        },
+    };
+    for &s in rest {
+        out.push(b'/');
+        out.extend_from_slice(s)
+    };
+    out.extend_from_slice(b".weir");
+    out
+}
+
+// The directory the modules of the file at `path` are found from.
+fn package_of(path: &[u8]) -> Buf<u8> with Alloc, Files {
+    if let Some(dir) = package(path) { return dir };
+    match path.rsplit_once(b'/') {
+        Some((own, _)) => Buf::from_slice(own),
+        None => Buf::from_slice(b"."),
+    }
+}
+
+// The directory of the package the file at `path` is in; `None` for a file in none.
+pub fn package(path: &[u8]) -> Option<Buf<u8>> with Alloc, Files {
+    let dir = path;
+    loop {
+        let (above, _) = dir.rsplit_once(b'/')?;
+        dir = above;
+        let manifest: Buf<u8> = Buf::from_slice(dir);
+        manifest.extend_from_slice(b"/weir.pkg");
+        if Files.text(&manifest).is_some() { return Some(Buf::from_slice(dir)) }
+    }
+}
+
+// The module a file named `name` is, where a `use` can name it.
+pub fn module_file(name: &[u8]) -> Option<&[u8]> {
+    let stem = name.strip_suffix(b".weir")?;
+    if is_segment(stem) { Some(stem) } else { None }
+}
+
+// The files of a test, `std` at /std.
+pub handler InMemory(files: &[(&[u8], &[u8])]): shared cross for Files with
+    Alloc {alloc: tail} portable,
+{
+    fn text(path) {
+        for &(name, text) in self.files { if name == path { return Some(Buf::from_slice(text)) } };
+        None
+    }
+    fn std() {
+        Buf::from_slice(b"/std")
+    }
+    fn modules(dir) {
+        let out: Buf<Buf<u8>> = Buf::new();
+        for &(name, _) in self.files {
+            let Some(rest) = name.strip_prefix(dir) else { continue };
+            let Some(rest) = rest.strip_prefix(b"/") else { continue };
+            if let Some(m) = rest.strip_suffix(b".weir") { out.push(Buf::from_slice(m)) }
+        };
+        out
+    }
+}
+
+#[test]
+fn a_module_is_found_from_its_package() with Alloc, Panic {
+    let files: [(&[u8], &[u8]); 1] = [(b"/p/weir.pkg", b"package p\n")];
+    with InMemory(&files);
+    let of = |from: &[u8], s: &[&[u8]]| String::from_utf8_lossy(&module_path(from, s));
+    assert_eq(of(b"/p/a/b.weir", &[b"x", b"y"]).as_bytes(), b"/p/x/y.weir");
+    assert_eq(of(b"/q/a/b.weir", &[b"x"]).as_bytes(), b"/q/a/x.weir");
+    assert_eq(of(b"/q/b.weir", &[b"std", b"buf"]).as_bytes(), b"/std/buf.weir")
+}

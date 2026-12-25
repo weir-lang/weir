@@ -1,0 +1,140 @@
+// `weir lsp` on the host (docs/commands.md "weir lsp"): where messages come from and go, how many
+// threads there are, where files are read, and who answers for the language. The server itself is
+// lsp/server.weir.
+use std::buf::{Buf};
+use std::io::{StdoutWrite};
+use std::map::{HashMap};
+use std::task::{Pool, Tasks};
+use cores::{threads};
+use lsp::by_name::{ByName};
+use lsp::checked::{Checked, Known, Last};
+use lsp::core_names::{CoreNamed};
+use lsp::library::{Files, module_file};
+use lsp::server::{Hear, Tell, serve};
+use lsp::wire::{next_frame, put_frame};
+use lsp::worker::{Post};
+use many::{Threaded};
+use tool::files;
+use tool::files::{Entry, Files as Host, Kind, exists, join};
+use tool::os::{Os};
+use word::{is_segment};
+
+// One thread waits for the next message, one writes, one checks and the rest answer requests.
+const THREADS: usize = 8;
+
+handler FromStdin for Hear with Alloc portable, Panic portable, Stdin portable {
+    once fn receive() {
+        next_frame()
+    }
+}
+
+// A client that stopped reading has gone away, which the end of the input says too.
+handler ToStdout: shared cross for Tell with Alloc portable, Stdout portable {
+    fn send(body) {
+        let _ = with StdoutWrite { put_frame(body) };
+    }
+}
+
+// A file as it was when it was read.
+struct Read {
+    size: u64,
+    changed: u64,
+    text: Buf<u8>,
+}
+
+// The host's, std in the directory `std`. What is read is kept in `read`, by path, for as long as the
+// file does not change: a completion looks through every module of the package.
+handler OnDisk(std: &[u8], read: &Mutex<HashMap<Buf<u8>, Read>>): shared cross for Files with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Os portable,
+{
+    fn text(path) {
+        with files::OnDisk;
+        let s = Host.status(path, false).ok()?;
+        let kept = self.read.with_lock(
+            |all| match all.get_view(path) {
+                Some(r) if r.size == s.size && r.changed == s.changed => {
+                    Some(Buf::from_slice(&r.text))
+                },
+                _ => None,
+            },
+        );
+        if kept.is_some() { return kept };
+        let out: Buf<u8> = Buf::new();
+        Host.read_file(path, &mut out).ok()?;
+        self.read.with_lock(|all| {
+            let r = Read { size: s.size, changed: s.changed, text: Buf::from_slice(&out) };
+            all.insert(Buf::from_slice(path), r);
+        });
+        Some(out)
+    }
+    fn std() {
+        Buf::from_slice(self.std)
+    }
+    fn modules(dir) {
+        with files::OnDisk;
+        let out: Buf<Buf<u8>> = Buf::new();
+        list(dir, b"", &mut out);
+        out
+    }
+}
+
+// Adds the modules in `dir`, each named after `prefix`. A link to a directory is not followed: what
+// it leads to is listed where it is, or is no module of the package.
+fn list(dir: &[u8], prefix: &[u8], out: &mut Buf<Buf<u8>>) with Alloc {alloc: tail}, Host {
+    if !prefix.is_empty() && exists(&join(dir, b"weir.pkg")) { return };
+    let entries: Buf<Entry> = Buf::new();
+    if Host.list_dir(dir, &mut entries).is_err() { return };
+    for e in &entries {
+        let named: Buf<u8> = Buf::from_slice(prefix);
+        if e.kind == Kind::Dir {
+            if !is_segment(&e.name) { continue };
+            named.extend_from_slice(&e.name);
+            named.push(b'/');
+            list(&join(dir, &e.name), &named, out)
+        } else if let Some(stem) = module_file(&e.name) {
+            named.extend_from_slice(stem);
+            out.push(named)
+        }
+    }
+}
+
+// Serves until the client leaves; whether it did as the protocol says. `std`: the directory std's
+// modules are in, absolute.
+pub fn run(std: &[u8]) -> Bool with
+    Alloc {alloc: tail} portable,
+    Fatal portable terminates quiet,
+    Lock portable,
+    Os portable,
+    Panic portable quiet,
+    Reactor portable,
+    Stdin portable,
+    Stdout portable,
+    Sys portable,
+    Threads portable,
+{
+    let post = Post::new();
+    let clean = atomic(false);
+    let known: Mutex<Buf<Known>> = mutex(Buf::new());
+    let read: Mutex<HashMap<Buf<u8>, Read>> = mutex(HashMap::new());
+    {
+        with OnDisk(std, &read);
+        with ToStdout;
+        with Last(&known);
+        with ByName;
+        with CoreNamed;
+        // A check has half the cores, so that requests are answered beside it.
+        with Threaded((threads() / 2).max(1));
+        with Checked(&known);
+        // The pool's threads start once its body ends: a body that waited for a message would keep
+        // every task waiting with it.
+        with Pool(slots(), THREADS, atomic(false)) {
+            Tasks.spawn(|| {
+                with FromStdin;
+                clean.store(serve(&post), SeqCst)
+            })
+        }
+    };
+    clean.load(SeqCst)
+}

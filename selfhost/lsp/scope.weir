@@ -1,0 +1,292 @@
+// What is in scope at a place of a file besides its items: the locals, each with what says its type,
+// and the type parameters. Read off the tree alone, as far as the file parsed.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::locals::{Bound, in_scope};
+use lsp::source::{Source, path_to};
+use surface::token::{Ident, Kw, Sym};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+
+// What tells the type of what a form binds: a type, an expression, or nothing.
+pub enum From: copy {
+    Type(Id),
+    // A method's receiver.
+    Recv(Id),
+    Value(Id),
+    // The items of a value, and the numbers from one on.
+    Each(Id),
+    Count(Id),
+    // What parameter `1` of the closure `0` is called with.
+    Given(Id, usize),
+    // The handler installed as a capability.
+    Nothing,
+}
+
+pub struct Local: copy {
+    // The token that binds it.
+    pub at: Id,
+    pub from: From,
+    // Where it is a part of what `from` tells, the pattern that takes it.
+    pub pattern: Option<Id>,
+    // The statement or the expression that binds it.
+    pub form: Id,
+    // How many of the scope's locals are bound before that.
+    pub before: usize,
+}
+
+pub struct Scope {
+    // The innermost last.
+    pub locals: Buf<Local>,
+    // The parameters of types and regions around the place, the innermost last.
+    pub params: Buf<Id>,
+    // The `impl`, the trait or the handler around it.
+    pub around: Option<Id>,
+}
+
+impl Scope {
+    // At byte `at`.
+    pub fn at(tree: &Tree, src: &[u8], at: u32) -> Scope with Alloc, Panic {
+        let s = Scope { locals: Buf::new(), params: Buf::new(), around: None };
+        for &Bound { at: t, .. } in &in_scope(tree, src, at) {
+            let (path, _) = path_to(tree, tree.lo(t));
+            if path.last().is_some_and(|&n| tree.is(n, Kind::TParam)) {
+                s.params.push(t)
+            } else if let Some(l) = local(tree, &path, t) {
+                s.locals.push(l)
+            }
+        };
+        for &n in &around(tree, at) {
+            match tree.kind(n) {
+                Some(Impl | Trait | Handler) => s.around = Some(n),
+                Some(Error) => {
+                    if declared_kind(tree, n) is Some(Impl | Trait | Handler) {
+                        s.around = Some(n)
+                    };
+                    broken(tree, src, n, at, &mut s.locals)
+                },
+                Some(Block) => for c in tree.nodes(n) {
+                    if at < tree.hi(c) { break };
+                    if tree.is(c, Kind::Error) { broken(tree, src, c, at, &mut s.locals) }
+                },
+                _ => (),
+            }
+        };
+        s.locals.sort_by(|a, b| a.at.0 < b.at.0);
+        s.locals.dedup_by_key(|l| l.at.0);
+        for i in 1..s.locals.len() {
+            let (was, l) = (s.locals[i - 1], s.locals[i]);
+            s.locals[i].before = if was.form.0 == l.form.0 { was.before } else { i }
+        };
+        s
+    }
+
+    // The place among the locals of the innermost one named `name` of the first `n`.
+    pub fn local(&self, tree: &Tree, src: &[u8], name: &[u8], n: usize) -> Option<usize> with
+        Panic,
+    {
+        for i in (0..n).iter().rev() {
+            if tree.text(src, self.locals[i].at) == name { return Some(i) }
+        };
+        None
+    }
+}
+
+// The nodes whose scope byte `at` is in, the outermost first: those that hold it, and those that end
+// there without a `}`.
+fn around(tree: &Tree, at: u32) -> Buf<Id> with Alloc, Panic {
+    let out: Buf<Id> = Buf::new();
+    let n = tree.root();
+    loop {
+        out.push(n);
+        let next: Option<Id> = None;
+        for c in tree.nodes(n) {
+            if at <= tree.lo(c) { break };
+            let ends = at == tree.hi(c)
+                && !tree.last(c).is_some_and(|h| tree.tok(h.tok) is Some(Sym(RBrace)));
+            if at < tree.hi(c) || ends { next = Some(c) }
+        };
+        n = next ?? return out
+    }
+}
+
+// The local that token `t` binds.
+pub fn binding(tree: &Tree, t: Id) -> Option<Local> with Alloc, Panic {
+    let (path, _) = path_to(tree, tree.lo(t));
+    local(tree, &path, t)
+}
+
+// What token `t` binds, in the innermost node of `path`; `None` for a label or a capability, which
+// are no values.
+fn local(tree: &Tree, path: &Buf<Id>, t: Id) -> Option<Local> with Panic {
+    let pattern: Option<Id> = None;
+    let k = path.len();
+    while 0 < k {
+        k -= 1;
+        let n = path[k];
+        let above = if 0 < k { Some(path[k - 1]) } else { None };
+        let from = match tree.kind(n)? {
+            Pattern => {
+                pattern = Some(n);
+                continue
+            },
+            PatternAlt | PatField | PatRest => continue,
+            Param => {
+                let of = above?;
+                let binds = match tree.kind(of) {
+                    Some(Fn | ImplMethod | TraitMethod | Clause | ExprClosure) => true,
+                    // A function whose last `}` is not written yet.
+                    Some(Error) => declared_kind(tree, of) is Some(Fn),
+                    _ => false,
+                };
+                if !binds { return None };
+                match tree.child(n, Kind::Ty) {
+                    Some(ty) => Type(ty),
+                    None if tree.is(of, Kind::ExprClosure) => {
+                        Given(of, tree.nodes(of).position(|c| c.0 == n.0) ?? 0)
+                    },
+                    None => Nothing,
+                }
+            },
+            Recv => From::Recv(n),
+            StmtLet => match tree.child(n, Kind::Ty) {
+                Some(ty) => Type(ty),
+                None => value(tree, n),
+            },
+            LetCond => value(tree, n),
+            Arm => match above {
+                Some(m) => value(tree, m),
+                None => Nothing,
+            },
+            ExprFor => head(tree, n, t),
+            StmtWith | ExprWith | ExprFieldLoop => Nothing,
+            _ => return None,
+        };
+        return Some(Local { at: t, from, pattern, form: n, before: 0 })
+    };
+    None
+}
+
+// What `n` is, where it is a declaration whose end is not written yet by the word it starts with: so
+// is every item around the place in a text without its last `}`.
+pub fn declared_kind(tree: &Tree, n: Id) -> Option<Kind> with Panic {
+    let k = tree.kind(n)?;
+    if !(k is Error) { return Some(k) };
+    for t in tree.tokens(n) {
+        let (Kw(w) | Ident(w)) = tree.tok(t)? else { return None };
+        match w {
+            Pub => (),
+            Fn => return Some(Kind::Fn),
+            Impl => return Some(Kind::Impl),
+            Trait => return Some(Kind::Trait),
+            Struct => return Some(Kind::Struct),
+            Enum => return Some(Kind::Enum),
+            Effect => return Some(Kind::Effect),
+            Handler => return Some(Kind::Handler),
+            _ => return None,
+        }
+    };
+    None
+}
+
+// The first expression of form `n`: what it binds the parts of.
+fn value(tree: &Tree, n: Id) -> From with Panic {
+    for c in tree.nodes(n) { if !(tree.kind(c) is Some(Pattern | Ty)) { return Value(c) } };
+    Nothing
+}
+
+// What the head of loop `n` that binds token `t` takes it from.
+fn head(tree: &Tree, n: Id, t: Id) -> From with Panic {
+    let (mine, past) = (false, false);
+    let from = From::Nothing;
+    for c in tree.parts(n) {
+        match tree.form(c) {
+            Leaf(Kw(Word::In)) => past = true,
+            Leaf(Sym(Comma)) => {
+                if mine { return from };
+                past = false
+            },
+            Leaf(Sym(DotDot | DotDotEq)) => if let Each(lo) = from { from = Count(lo) },
+            Node(Block) => break,
+            Node(_) if past => if from is Nothing { from = Each(c) },
+            _ if !past => {
+                mine = c.0 <= t.0 && t.0 < tree.end(c).0;
+                from = Nothing
+            },
+            _ => (),
+        }
+    };
+    if mine { from } else { Nothing }
+}
+
+// Adds each `let` of `n`, a statement that did not parse, that ends before byte `at` and whose
+// expression did.
+fn broken(tree: &Tree, src: &[u8], n: Id, at: u32, out: &mut Buf<Local>) with Alloc, Panic {
+    let (open, eq) = (false, false);
+    let name: Option<Id> = None;
+    for c in tree.parts(n) {
+        if at < tree.hi(c) { break };
+        match tree.form(c) {
+            Leaf(_) if tree.text(src, c) == b"let" => {
+                open = true;
+                eq = false;
+                name = None
+            },
+            Leaf(Ident(_)) if open && name.is_none() => name = Some(c),
+            Leaf(Sym(Assign)) if open => eq = true,
+            Node(_) => {
+                if let Some(t) = name {
+                    if open && eq {
+                        out.push(Local { at: t, from: Value(c), pattern: None, form: c, before: 0 })
+                    }
+                };
+                open = false
+            },
+            _ => (),
+        }
+    }
+}
+
+const SRC: &[u8] = b"impl<T> W<T> {
+    fn f(&self, n: Int) with c: Alloc {
+        let Some(x) = g(n) else { return };
+        for (i, j) in e, k in 1.. {
+            let c = |y| y;
+            match x { A { z, w: [q, r @ ..] } => {
+                let h = f(1)
+                h.
+            }, _ => 1 }
+        }
+    }
+}
+";
+
+#[test]
+fn a_local_is_taken_from_what_binds_it() with Alloc, Panic {
+    let s = Source::read(SRC);
+    let t = &s.tree;
+    let at = u32::try_from(SRC.find(b"h.\n").expect("the place") + 2).expect("small");
+    let scope = Scope::at(t, SRC, at);
+    let out = String::new();
+    for l in &scope.locals {
+        let from = match l.from {
+            Type(n) => (": ", Some(n)),
+            Recv(n) => (" of ", Some(n)),
+            Value(n) => (" = ", Some(n)),
+            Each(n) => (" in ", Some(n)),
+            Count(n) => (" from ", Some(n)),
+            Given(n, _) => (" given ", Some(n)),
+            Nothing => ("?", None),
+        };
+        out.push_fmt(f"{t.text(SRC, l.at)}/{l.before}{from.0}");
+        if let Some(n) = from.1 { out.push_fmt(f"{t.text(SRC, n)}") };
+        out.push(';')
+    };
+    for &p in &scope.params { out.push_fmt(f" {t.text(SRC, p)}") };
+    assert_eq(
+        out.as_bytes(),
+        b"self/0 of &self;n/1: Int;x/2 = g(n);i/3 in e;j/3 in e;k/3 from 1;c/6 = |y| y;z/7 = x;q/7 = x;r/7 = x;h/10 = f(1); T",
+    );
+    assert_eq(scope.around.and_then(|n| t.kind(n)) is Some(Impl), true)
+}

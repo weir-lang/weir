@@ -1,0 +1,242 @@
+// What a file declares and where its parts lie: `textDocument/documentSymbol` and
+// `textDocument/foldingRange`. Both read the tree alone, so a file with errors has them for all that
+// parsed of it.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::answer::{Fold, FoldKind, Symbol, SymbolKind};
+use lsp::source::{Source, name_of};
+use lsp::text::{Range, Text};
+use surface::token::{BlockComment, Doc, LineComment, Space, Sym, Tok};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+
+struct Outline {
+    text: &Text,
+    tree: &Tree,
+}
+
+// The items of a file, a trait's and an `impl`'s members under it.
+pub fn symbols(text: &Text, s: &Source) -> Buf<Symbol> with Alloc, Panic {
+    let o = Outline { text, tree: &s.tree };
+    let out: Buf<Symbol> = Buf::new();
+    for n in s.members() { if let Some(x) = o.item(n) { out.push(x) } };
+    out
+}
+
+impl Outline {
+    fn item(&self, n: Id) -> Option<Symbol> with Alloc, Panic {
+        let t = self.tree;
+        let kind = match t.kind(n)? {
+            Fn | Extern => SymbolKind::Function,
+            Struct | BuiltinType => SymbolKind::Struct,
+            Enum => SymbolKind::Enum,
+            Effect | Trait | RowItem => Interface,
+            Handler => Class,
+            LimitItem => TypeParameter,
+            Const | Kind::Static => Constant,
+            Impl => return self.impl_item(n),
+            _ => return None,
+        };
+        let name = name_of(t, n)?;
+        let children: Buf<Symbol> = Buf::new();
+        if t.is(n, Kind::Trait) {
+            for m in t.nodes(n) { if let Some(x) = self.trait_member(m) { children.push(x) } }
+        };
+        // An entry of `weir test`.
+        let detail = if self.is_test(n) { Some(String::from_str("test")) } else { None };
+        Some(Symbol {
+            name: self.text_of(name),
+            kind,
+            range: self.at(t.lo(n), t.hi(n)),
+            selection_range: self.at(t.lo(name), t.hi(name)),
+            children,
+            detail,
+        })
+    }
+
+    fn is_test(&self, n: Id) -> Bool with Panic {
+        let t = self.tree;
+        for c in t.nodes(n) {
+            if t.is(c, Kind::ItemAttr) && t.attr(c) == Some(Word::Test) { return true }
+        };
+        false
+    }
+
+    // An `impl` is named as its head is written.
+    fn impl_item(&self, n: Id) -> Option<Symbol> with Alloc, Panic {
+        let t = self.tree;
+        let of = t.child(n, Kind::Ty)?;
+        let children: Buf<Symbol> = Buf::new();
+        for m in t.nodes(n) {
+            if t.is(m, Kind::ImplMethod) {
+                if let Some(x) = self.member(m, SymbolKind::Method) { children.push(x) }
+            }
+        };
+        let whole = self.at(t.lo(n), t.hi(n));
+        Some(Symbol {
+            name: String::from_utf8_lossy(self.text.slice(t.lo(n), t.hi(of))),
+            kind: Object,
+            range: whole,
+            selection_range: whole,
+            children,
+            detail: None,
+        })
+    }
+
+    fn trait_member(&self, m: Id) -> Option<Symbol> with Alloc, Panic {
+        let kind = match self.tree.kind(m)? {
+            TraitMethod | ImplMethod => SymbolKind::Method,
+            Const => Constant,
+            AssocType => TypeParameter,
+            _ => return None,
+        };
+        self.member(m, kind)
+    }
+
+    // A member from its name on: what is before it says how it is declared.
+    fn member(&self, m: Id, kind: SymbolKind) -> Option<Symbol> with Alloc, Panic {
+        let t = self.tree;
+        let name = name_of(t, m)?;
+        let whole = match t.kind(m)? {
+            AssocType => self.at(t.lo(name), t.hi(name)),
+            Const | TraitMethod => self.at(t.lo(m), t.hi(m)),
+            _ => self.at(t.lo(name), t.hi(m)),
+        };
+        Some(Symbol {
+            name: self.text_of(name),
+            kind,
+            range: whole,
+            selection_range: self.at(t.lo(name), t.hi(name)),
+            children: Buf::new(),
+            detail: None,
+        })
+    }
+
+    fn at(&self, lo: u32, hi: u32) -> Range {
+        self.text.range(lo, hi)
+    }
+
+    fn text_of(&self, i: Id) -> String with Alloc, Panic {
+        String::from_utf8_lossy(self.text.slice(self.tree.lo(i), self.tree.hi(i)))
+    }
+}
+
+// What an editor may fold: each pair of brackets whose inside takes lines of its own, the `use`
+// lines, and each run of comments. One fold starts on a line, the longest.
+pub fn folds(text: &Text, s: &Source) -> Buf<Fold> with Alloc, Panic {
+    let t = &s.tree;
+    let found: Buf<Fold> = Buf::new();
+    let line = |at: u32| text.line_at(at).wrap::<u32>();
+    let uses: Option<(u32, u32)> = None;
+    for n in s.members() {
+        if !t.is(n, Kind::Use) { continue };
+        let (lo, hi) = (line(t.lo(n)), line(t.hi(n)));
+        uses = Some((uses.map_or(lo, |(first, _)| first), hi))
+    };
+    if let Some((lo, hi)) = uses { add(&mut found, lo, hi, Some(Imports)) };
+    let open: Buf<u32> = Buf::new();
+    // The lines of the comments met since the last other token.
+    let run: Option<(u32, u32)> = None;
+    for i in t.leaves(t.root()) {
+        let Some(tok) = t.tok(i) else { continue };
+        let at = line(t.lo(i));
+        match tok {
+            LineComment | Doc(_) => {
+                run = match run {
+                    Some((lo, hi)) if at == hi +% 1 => Some((lo, at)),
+                    _ => {
+                        end_run(&mut found, run);
+                        Some((at, at))
+                    },
+                }
+            },
+            BlockComment => add(&mut found, at, line(t.hi(i)), Some(Comment)),
+            Space => (),
+            _ => {
+                end_run(&mut found, run);
+                run = None
+            },
+        };
+        match tok {
+            Sym(LBrace | LParen | LBracket) => open.push(at),
+            // The line that closes stays in sight.
+            Sym(RBrace | RParen | RBracket) => if let Some(from) = open.pop() {
+                add(&mut found, from, at -| 1, None)
+            },
+            _ => (),
+        }
+    };
+    end_run(&mut found, run);
+    found.sort_by(|a, b| (a.start_line, b.end_line) < (b.start_line, a.end_line));
+    found.dedup_by(|a, b| a.start_line == b.start_line);
+    found
+}
+
+fn end_run(found: &mut Buf<Fold>, run: Option<(u32, u32)>) with Alloc {
+    if let Some((lo, hi)) = run { add(found, lo, hi, Some(Comment)) }
+}
+
+fn add(found: &mut Buf<Fold>, lo: u32, hi: u32, kind: Option<FoldKind>) with Alloc {
+    if lo < hi { found.push(Fold { start_line: lo, end_line: hi, kind }) }
+}
+
+const SAMPLE: &[u8] = b"use a::{b};
+use c::{
+    d,
+};
+
+// One.
+// Two.
+trait Gauge {
+    fn level(&self) -> Int;
+    fn doubled(&self) -> Int {
+        self.level() *% 2
+    }
+}
+
+impl Gauge for Tank {
+    fn level(&self) -> Int { self.v }
+}
+
+#[test]
+fn passes() {}
+";
+
+fn lines_of(r: Range) -> (u32, u32) {
+    (r.start.line, r.end.line)
+}
+
+#[test]
+fn members_are_under_their_item() with Alloc, Panic {
+    let t = Text::new(Buf::from_slice(SAMPLE));
+    let all = symbols(&t, &Source::read(SAMPLE));
+    let names = String::new();
+    for s in &all {
+        names.push_fmt(f"{s.name}{lines_of(s.range):?}");
+        if let Some(d) = &s.detail { names.push_fmt(f":{d}") };
+        for c in &s.children { names.push_fmt(f" {c.name}{lines_of(c.range):?}") };
+        names.push('\n')
+    };
+    assert_eq(
+        names.as_bytes(),
+        b"Gauge(7, 12) level(8, 8) doubled(9, 11)\nimpl Gauge for Tank(14, 16) level(15, 15)\npasses(18, 19):test\n",
+    )
+}
+
+#[test]
+fn what_takes_lines_of_its_own_folds() with Alloc, Panic {
+    let t = Text::new(Buf::from_slice(SAMPLE));
+    let all: Buf<(u32, u32)> = Buf::new();
+    for f in &folds(&t, &Source::read(SAMPLE)) { all.push((f.start_line, f.end_line)) };
+    assert_eq(all, Buf::from_slice(&[(0, 3), (1, 2), (5, 6), (7, 11), (9, 10), (14, 15)]))
+}
+
+#[test]
+fn a_broken_file_has_what_parsed_of_it() with Alloc, Panic {
+    let src = b"fn a() {}\nstruct;\nfn b() {\n    1 +\n}\n";
+    let t = Text::new(Buf::from_slice(src));
+    let names = String::new();
+    for s in &symbols(&t, &Source::read(src)) { names.push_fmt(f"{s.name} ") };
+    assert_eq(names.as_bytes(), b"a b ")
+}

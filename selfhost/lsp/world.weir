@@ -1,0 +1,670 @@
+// Every module the names of a file may reach: its own, those of its package, of the packages that
+// one depends on, and std's. A module is read when something of it is first asked, and what is asked
+// of all of them is first looked for in their texts, which costs a hundredth of reading their trees.
+use std::buf::{Buf};
+use std::cell::{OnceCell};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{DeriveId, Id, Table};
+use std::iter::{Iterator};
+use std::map::{HashMap};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::document::{Document, Documents};
+use lsp::library::{Files, InMemory, package};
+use lsp::scope::{declared_kind};
+use lsp::source::{Source, name_of};
+use lsp::text::{Text};
+use surface::token::{Ident, Kw};
+use surface::tree;
+use surface::tree::{Kind, Tree};
+use surface::word::{Word};
+use word::{is_segment};
+
+pub struct UnitId(u32): copy;
+
+impl Id for UnitId = DeriveId;
+impl Eq for UnitId = DeriveEq;
+
+// The file asked from.
+pub const OWN: UnitId = UnitId(0);
+
+// A node of a module's tree.
+pub struct Node: copy {
+    pub unit: UnitId,
+    pub id: tree::Id,
+}
+
+impl Eq for Node = DeriveEq;
+
+struct Entry {
+    // As a `use` of the file asked from writes it, `std::buf`; empty for that file itself.
+    path: Buf<u8>,
+    // What the paths its own `use` lines write start from: `std`, a dependency's alias, or nothing.
+    base: Buf<u8>,
+    file: Buf<u8>,
+    // Its bytes, without the table of lines that few of the units are asked for.
+    text: OnceCell<Buf<u8>>,
+    source: OnceCell<Source>,
+    uses: OnceCell<Buf<Use>>,
+}
+
+// A `use` line.
+pub struct Use {
+    pub node: tree::Id,
+    // The module, `a::b`; of a line that lists nothing, what is before its last name.
+    pub module: Buf<u8>,
+    // The items it brings, each with the name it has here.
+    pub names: Buf<(Buf<u8>, Buf<u8>)>,
+    pub listed: Bool,
+}
+
+pub struct World {
+    units: Table<UnitId, Entry>,
+    // Each unit but the file asked from, by its path.
+    by_path: HashMap<Buf<u8>, UnitId>,
+    docs: &Mutex<Documents>,
+    // The aliases of the packages this one depends on.
+    pub deps: Buf<Buf<u8>>,
+    // Whether the file is in a package.
+    pub packaged: Bool,
+    // Whether the file is one of std's own.
+    pub in_std: Bool,
+}
+
+impl World {
+    // Of the file `doc` is, the open ones among the others as `docs` has them.
+    pub fn of(docs: &Mutex<Documents>, doc: &Document) -> World with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let std = Files.std();
+        let root = package(&doc.path);
+        let in_std = root.as_ref().is_some_and(|r| *r == std);
+        let w = World {
+            units: Table::new(),
+            by_path: HashMap::new(),
+            docs,
+            deps: Buf::new(),
+            packaged: root.is_some(),
+            in_std,
+        };
+        let own = w.units.push(Entry::new(b"", if in_std { b"std" } else { b"" }, &doc.path));
+        let _ = w.units.at(own).text.try_set(Buf::from_slice(doc.text.as_bytes()));
+        match &root {
+            Some(dir) if !in_std => w.add_package(dir),
+            Some(_) => (),
+            None => match doc.path.rsplit_once(b'/') {
+                Some((dir, _)) => w.add_used(dir),
+                None => w.add_used(b"."),
+            },
+        };
+        w.add_modules(b"std", &std);
+        w
+    }
+
+    // The modules of the package at `dir` and of those its manifest names.
+    fn add_package(&mut self, dir: &[u8]) with Alloc {alloc: tail}, Files, Lock, Panic {
+        self.add_modules(b"", dir);
+        self.add_unsaved(dir);
+        let manifest: Buf<u8> = Buf::from_slice(dir);
+        manifest.extend_from_slice(b"/weir.pkg");
+        let text = Files.text(&manifest) ?? return;
+        for line in text.lines() {
+            let words: Buf<&[u8]> = Buf::new();
+            for word in line.split(b' ') { if !word.is_empty() { words.push(word) } };
+            let [b"dep", alias, b"path", at, ..] = &words[..] else { continue };
+            self.deps.push(Buf::from_slice(*alias));
+            self.add_modules(*alias, &beside(dir, *at))
+        }
+    }
+
+    // Those of the package at `dir` that are open and in no file yet.
+    fn add_unsaved(&mut self, dir: &[u8]) with Alloc {alloc: tail}, Files, Lock, Panic {
+        for file in &self.docs.with_lock(|d| d.paths()) {
+            let rest = file.strip_prefix(dir) ?? continue;
+            let rest = rest.strip_prefix(b"/") ?? continue;
+            let rest = rest.strip_suffix(b".weir") ?? continue;
+            let path = module_name(b"", rest);
+            if self.by_path.contains_key(&path) || !rest.split(b'/').all(|s| is_segment(s)) {
+                continue
+            };
+            // One of a nested package is not this one's.
+            if package(file).is_some_and(|p| p.as_bytes() == dir) {
+                self.add(path, b"", file.clone())
+            }
+        }
+    }
+
+    fn add_modules(&mut self, base: &[u8], dir: &[u8]) with Alloc {alloc: tail}, Files, Panic {
+        for m in &Files.modules(dir) {
+            let file: Buf<u8> = Buf::from_slice(dir);
+            file.push(b'/');
+            file.extend_from_slice(m);
+            file.extend_from_slice(b".weir");
+            self.add(module_name(base, m), base, file)
+        }
+    }
+
+    // Those the file and the modules it uses name, of files in no package: found beside the file.
+    fn add_used(&mut self, dir: &[u8]) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let k: u32 = 0;
+        while usize::from(k) < self.units.len() {
+            let named: Buf<Buf<u8>> = Buf::new();
+            for u in self.uses(UnitId(k)) {
+                named.push(u.module.clone());
+                if !u.listed {
+                    for (item, _) in &u.names { named.push(joined_path(&u.module, item)) }
+                }
+            };
+            for path in &named {
+                if path.is_empty() || path.starts_with(b"std::") { continue };
+                if self.by_path.contains_key(path) { continue };
+                let file: Buf<u8> = Buf::from_slice(dir);
+                for s in segments(path) {
+                    file.push(b'/');
+                    file.extend_from_slice(s)
+                };
+                file.extend_from_slice(b".weir");
+                if self.held(&file).is_some() { self.add(path.clone(), b"", file) }
+            };
+            k += 1
+        }
+    }
+
+    fn add(&mut self, path: Buf<u8>, base: &[u8], file: Buf<u8>) with Alloc, Panic {
+        if file == self.units.at(OWN).file { return };
+        let u = self.units.push(Entry::new(&path, base, &file));
+        self.by_path.insert(path, u);
+    }
+
+    // ---- what a unit says
+
+    pub fn units(&self) -> Units {
+        Units { at: 0, end: self.units.len() }
+    }
+
+    pub fn path(&self, u: UnitId) -> &[u8] with Panic {
+        &self.units.at(u).path
+    }
+
+    // The path of unit `u` as a `use` of the file asked from writes it.
+    pub fn use_path(&self, u: UnitId) -> &[u8] with Panic {
+        let path = self.path(u);
+        if self.in_std { path.strip_prefix(b"std::") ?? path } else { path }
+    }
+
+    pub fn is_std(&self, u: UnitId) -> Bool with Panic {
+        self.units.at(u).base.as_bytes() == b"std"
+    }
+
+    // The text of the file at `path`, as its editor has it where it is open.
+    fn held(&self, path: &[u8]) -> Option<Buf<u8>> with Alloc {alloc: tail}, Files, Lock {
+        let open = self.docs.with_lock(
+            |d| d.at_path(path).map(|d| Buf::from_slice(d.text.as_bytes())),
+        );
+        match open {
+            Some(t) => Some(t),
+            None => Files.text(path),
+        }
+    }
+
+    pub fn src(&self, u: UnitId) -> &[u8] with Alloc {alloc: tail}, Files, Lock, Panic {
+        let unit = self.units.at(u);
+        if let Some(t) = unit.text.get() { return t.as_bytes() };
+        let text = self.held(&unit.file) ?? Buf::new();
+        let _ = unit.text.try_set(text);
+        unit.text.get().expect("set above").as_bytes()
+    }
+
+    pub fn tree(&self, u: UnitId) -> &Tree with Alloc {alloc: tail}, Files, Lock, Panic {
+        let unit = self.units.at(u);
+        if let Some(s) = unit.source.get() { return &s.tree };
+        let _ = unit.source.try_set(Source::read(self.src(u)));
+        &unit.source.get().expect("set above").tree
+    }
+
+    // Whether the text of unit `u` has no error.
+    pub fn is_parsed(&self, u: UnitId) -> Bool with Alloc {alloc: tail}, Files, Lock, Panic {
+        let _ = self.tree(u);
+        self.units.at(u).source.get().is_some_and(|s| s.faults.is_empty())
+    }
+
+    // The files of the program but the one asked from and std's: those that its `use` lines reach,
+    // and the open ones of its package, which may use it.
+    pub fn program(&self, docs: &Mutex<Documents>) -> Buf<Buf<u8>> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let reached: Buf<UnitId> = Buf::new();
+        reached.push(OWN);
+        let k = 0;
+        while k < reached.len() {
+            let from = reached[k];
+            for u in self.uses(from) {
+                // Of a line that lists nothing, what it names may be a module itself.
+                let whole = u.module.clone();
+                if !u.listed { for (item, _) in &u.names { whole = joined_path(&u.module, item) } };
+                let to = self.module(from, &whole) ?? self.module(from, &u.module) ?? continue;
+                if self.is_std(to) && !self.in_std || reached.contains(&to) { continue };
+                reached.push(to)
+            };
+            k += 1
+        };
+        let out: Buf<Buf<u8>> = Buf::new();
+        for u in &reached[1..] { out.push(Buf::from_slice(self.file(*u))) };
+        for p in &docs.with_lock(|d| d.paths()) {
+            if p.ends_with(b".weir") && *p != self.units.at(OWN).file && !out.contains(p) {
+                out.push(p.clone())
+            }
+        };
+        out
+    }
+
+    // The file that unit `u` is.
+    pub fn file(&self, u: UnitId) -> &[u8] with Panic {
+        &self.units.at(u).file
+    }
+
+    pub fn uses(&self, u: UnitId) -> &[Use] with Alloc {alloc: tail}, Files, Lock, Panic {
+        let unit = self.units.at(u);
+        if let Some(all) = unit.uses.get() { return all.as_slice() };
+        let _ = unit.uses.try_set(uses(self.tree(u), self.src(u)));
+        let set = unit.uses.get().expect("set above");
+        set.as_slice()
+    }
+
+    // ---- what a node says
+
+    pub fn text(&self, n: Node) -> &[u8] with Alloc {alloc: tail}, Files, Lock, Panic {
+        self.tree(n.unit).text(self.src(n.unit), n.id)
+    }
+
+    // The name a declaration declares.
+    pub fn name(&self, n: Node) -> Option<&[u8]> with Alloc {alloc: tail}, Files, Lock, Panic {
+        let t = self.tree(n.unit);
+        Some(t.text(self.src(n.unit), name_of(t, n.id)?))
+    }
+
+    pub fn kind(&self, n: Node) -> Kind with Alloc {alloc: tail}, Files, Lock, Panic {
+        declared_kind(self.tree(n.unit), n.id) ?? Kind::Error
+    }
+
+    // The first child of kind `k`.
+    pub fn child(&self, n: Node, k: Kind) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        self.tree(n.unit).child(n.id, k).map(|id| Node { unit: n.unit, id })
+    }
+
+    // Whether the file asked from may name the item or member `n`.
+    pub fn is_visible(&self, n: Node) -> Bool with Alloc {alloc: tail}, Files, Lock, Panic {
+        n.unit == OWN || is_pub(self.tree(n.unit), n.id)
+    }
+
+    // ---- names
+
+    // The item of unit `u` called `name` of a kind `keep` takes, one the file asked from may name.
+    pub fn item(&self, u: UnitId, name: &[u8], keep: fn(Kind) -> Bool) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        self.own_item(u, name, keep, false)
+    }
+
+    // Where `private`, one that is not `pub` too.
+    fn own_item(
+        &self,
+        u: UnitId,
+        name: &[u8],
+        keep: fn(Kind) -> Bool,
+        private: Bool,
+    ) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+        let (t, src) = (self.tree(u), self.src(u));
+        for id in t.nodes(t.root()) {
+            let k = declared_kind(t, id) ?? continue;
+            if k is Impl | Use | Error || !keep(k) { continue };
+            let named = name_of(t, id) ?? continue;
+            if t.text(src, named) != name { continue };
+            let n = Node { unit: u, id };
+            if private || self.is_visible(n) { return Some(n) }
+        };
+        None
+    }
+
+    // The item of a kind `keep` takes that `path`, written in unit `from`, names: one of its own, one
+    // it imports, one of the module the path starts with, or one every file has.
+    pub fn find(&self, from: UnitId, path: &[u8], keep: fn(Kind) -> Bool) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let (module, name) = split_path(path);
+        if !module.is_empty() { return self.item(self.module(from, module)?, name, keep) };
+        if let Some(n) = self.own_item(from, name, keep, true) { return Some(n) };
+        if let Some((module, item)) = self.imported(from, name) {
+            if let Some(u) = self.module(from, module) {
+                if let Some(n) = self.item(u, item, keep) { return Some(n) }
+            }
+        };
+        self.item(self.module(OWN, b"std::prelude")?, name, keep)
+    }
+
+    // `find` of the path that node `n` writes, a `QualName`.
+    pub fn named_by(&self, n: Node, keep: fn(Kind) -> Bool) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let path: Buf<u8> = Buf::new();
+        let (t, src) = (self.tree(n.unit), self.src(n.unit));
+        for c in t.tokens(n.id) {
+            if t.tok(c) is Some(Ident(_)) { path = joined_path(&path, t.text(src, c)) }
+        };
+        self.find(n.unit, &path, keep)
+    }
+
+    // The unit that `path`, written in unit `from`, names.
+    pub fn module(&self, from: UnitId, path: &[u8]) -> Option<UnitId> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        if path.is_empty() { return None };
+        let whole = self.unaliased(from, path);
+        let base = &self.units.at(from).base;
+        if !base.is_empty() {
+            let own = self.by_path.get(&joined_path(base, &whole));
+            if let Some(&u) = own { return Some(u) }
+        };
+        self.by_path.get(&whole).copied()
+    }
+
+    // `path` with its first name, where a `use` that lists nothing brings it, written out.
+    pub fn unaliased(&self, from: UnitId, path: &[u8]) -> Buf<u8> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let (first, rest) = match path.split_once_str(b"::") {
+            Some((first, rest)) => (first, Some(rest)),
+            None => (path, None),
+        };
+        for u in self.uses(from) {
+            if u.listed { continue };
+            for (item, bound) in &u.names {
+                if bound.as_bytes() != first { continue };
+                let whole = joined_path(&u.module, item);
+                return match rest {
+                    Some(r) => joined_path(&whole, r),
+                    None => whole,
+                }
+            }
+        };
+        Buf::from_slice(path)
+    }
+
+    // The module and the name of the item that unit `u` calls `name` by a `use`.
+    pub fn imported(&self, u: UnitId, name: &[u8]) -> Option<(&[u8], &[u8])> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        for x in self.uses(u) {
+            for (item, bound) in &x.names {
+                if bound.as_bytes() == name { return Some((x.module.as_bytes(), item.as_bytes())) }
+            }
+        };
+        None
+    }
+
+    // Whether some `impl` of unit `u` may be of what `name` names, or of a slice where it is `[`: by
+    // its text, without its tree.
+    pub fn may_implement(&self, u: UnitId, name: &[u8]) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let rest = self.src(u);
+        while let Some(at) = rest.find(b"impl") {
+            rest = &rest[at + 4..];
+            // Its head ends in the line that ends in `{`, `}` or `;`.
+            let head = 0;
+            loop {
+                let line = rest[head..].find_byte(b'\n').map_or(rest.len(), |n| head + n);
+                let done = line == rest.len()
+                    || rest[..line].trim_end().last().copied() is Some(b'{' | b'}' | b';');
+                head = line;
+                if done { break };
+                head += 1
+            };
+            if rest[..head].find(name).is_some() { return true };
+            rest = &rest[head..]
+        };
+        false
+    }
+
+    // Whether some `pub` item of unit `u` may be called something that starts with `begun`, in any
+    // case: by its text alone.
+    pub fn may_declare(&self, u: UnitId, begun: &[u8]) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let rest = self.src(u);
+        while let Some(at) = rest.find(b"pub ") {
+            rest = &rest[at + 4..];
+            let line = &rest[..rest.find_byte(b'\n') ?? rest.len()];
+            let words = 0;
+            for word in line.split(b' ') {
+                if word.len() >= begun.len() && word[..begun.len()].eq_ignore_ascii_case(begun) {
+                    return true
+                };
+                words += 1;
+                if words == 6 { break }
+            }
+        };
+        false
+    }
+}
+
+impl Entry {
+    fn new(path: &[u8], base: &[u8], file: &[u8]) -> Entry with Alloc {
+        Entry {
+            path: Buf::from_slice(path),
+            base: Buf::from_slice(base),
+            file: Buf::from_slice(file),
+            text: OnceCell::new(),
+            source: OnceCell::new(),
+            uses: OnceCell::new(),
+        }
+    }
+}
+
+// The units of a world, the file asked from first.
+pub struct Units: copy {
+    at: u32,
+    end: usize,
+}
+
+impl Iterator for Units {
+    type Item = UnitId;
+    fn next(&mut self) -> Option<UnitId> {
+        if self.end <= usize::from(self.at) { return None };
+        self.at +%= 1;
+        Some(UnitId(self.at -% 1))
+    }
+}
+
+// The names of a path.
+struct Segments {
+    rest: Option<&[u8]>,
+}
+
+fn segments(path: &[u8]) -> Segments {
+    Segments { rest: Some(path) }
+}
+
+impl Iterator for Segments {
+    type Item = &[u8];
+    fn next(&mut self) -> Option<&[u8]> {
+        let path = self.rest?;
+        match path.split_once_str(b"::") {
+            Some((first, rest)) => {
+                self.rest = Some(rest);
+                Some(first)
+            },
+            None => {
+                self.rest = None;
+                Some(path)
+            },
+        }
+    }
+}
+
+// `a::b`, or the one that is not empty.
+pub fn joined_path(a: &[u8], b: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::from_slice(a);
+    if !a.is_empty() && !b.is_empty() { out.extend_from_slice(b"::") };
+    out.extend_from_slice(b);
+    out
+}
+
+// The path of the module in the file `rest`, `a/b`, of the package that is `base`.
+fn module_name(base: &[u8], rest: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::from_slice(base);
+    for s in rest.split(b'/') { out = joined_path(&out, s) };
+    out
+}
+
+// The module and the last name of a path, no module where it is one name.
+pub fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
+    path.rsplit_once_str(b"::") ?? (b"", path)
+}
+
+// The directory `at` names from `dir`.
+fn beside(dir: &[u8], at: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    if !at.starts_with(b"/") { out.extend_from_slice(dir) };
+    for s in at.split(b'/') {
+        match s {
+            b"" | b"." => (),
+            b".." => out.truncate(out.rfind_byte(b'/') ?? 0),
+            _ => {
+                out.push(b'/');
+                out.extend_from_slice(s)
+            },
+        }
+    };
+    out
+}
+
+pub fn is_pub(t: &Tree, n: tree::Id) -> Bool with Panic {
+    match t.tokens(n).next() {
+        Some(k) => t.tok(k) is Some(Kw(Word::Pub)),
+        None => false,
+    }
+}
+
+fn uses(t: &Tree, src: &[u8]) -> Buf<Use> with Alloc, Panic {
+    let out: Buf<Use> = Buf::new();
+    for n in t.nodes(t.root()) {
+        if !t.is(n, Kind::Use) { continue };
+        let u = Use { node: n, module: Buf::new(), names: Buf::new(), listed: false };
+        let segments: Buf<tree::Id> = Buf::new();
+        for c in t.parts(n) {
+            match t.form(c) {
+                Leaf(Ident(_)) => segments.push(c),
+                Node(UseList) => {
+                    u.listed = true;
+                    listed(t, src, c, &mut u.names)
+                },
+                _ => (),
+            }
+        };
+        if !u.listed {
+            if let Some(last) = segments.pop() {
+                let alias = t.child(n, Kind::UseAlias).and_then(|a| name_of(t, a)) ?? last;
+                u.names.push(
+                    (Buf::from_slice(t.text(src, last)), Buf::from_slice(t.text(src, alias))),
+                )
+            }
+        };
+        for s in &segments { u.module = joined_path(&u.module, t.text(src, *s)) };
+        out.push(u)
+    };
+    out
+}
+
+fn listed(t: &Tree, src: &[u8], list: tree::Id, out: &mut Buf<(Buf<u8>, Buf<u8>)>) with
+    Alloc,
+    Panic,
+{
+    for c in t.parts(list) {
+        match t.form(c) {
+            Leaf(Ident(_)) => {
+                let name = t.text(src, c);
+                out.push((Buf::from_slice(name), Buf::from_slice(name)))
+            },
+            Node(UseAlias) => if let Some(last) = out.last_mut() {
+                if let Some(a) = name_of(t, c) { last.1 = Buf::from_slice(t.text(src, a)) }
+            },
+            _ => (),
+        }
+    }
+}
+
+#[test]
+fn modules_are_found_as_a_use_names_them() with Alloc, Lock, Panic {
+    let files: [(&[u8], &[u8]); 6] = [
+        (b"/p/weir.pkg", b"package p\ndep geo path ../geo with { Panic }\n"),
+        (b"/p/a/b.weir", b"pub fn f() {}\n"),
+        (b"/geo/area.weir", b"use shape::{Shape};\n"),
+        (b"/geo/shape.weir", b"pub enum Shape { Dot }\n"),
+        (b"/std/buf.weir", b"use cmp::{Eq};\npub struct Buf<T> {}\nimpl<T>\n    Eq for Buf<T> {\n}\n"),
+        (b"/std/cmp.weir", b"pub trait Eq {}\n"),
+    ];
+    with InMemory(&files);
+    let doc = Document {
+        uri: String::from_str("file:///p/main.weir"),
+        path: Buf::from_slice(b"/p/main.weir"),
+        text: Text::new(Buf::from_slice(b"use std::buf as v;\nuse a::b::{f as g};\n")),
+        version: None,
+        seq: 1,
+    };
+    let docs = mutex(Documents::new());
+    let w = World::of(&docs, &doc);
+    let path = |from: UnitId, p: &[u8]| match w.module(from, p) {
+        Some(u) => String::from_utf8_lossy(w.path(u)),
+        None => String::from_str("none"),
+    };
+    let geo = w.module(OWN, b"geo::area").expect("geo");
+    let buf = w.module(OWN, b"v").expect("buf");
+    assert_eq(path(OWN, b"a::b").as_bytes(), b"a::b");
+    assert_eq(path(OWN, b"v").as_bytes(), b"std::buf");
+    assert_eq(path(geo, b"shape").as_bytes(), b"geo::shape");
+    assert_eq(path(buf, b"cmp").as_bytes(), b"std::cmp");
+    assert_eq(path(OWN, b"cmp").as_bytes(), b"none");
+    let (module, item) = w.imported(OWN, b"g").expect("g");
+    assert_eq(module, b"a::b");
+    assert_eq(item, b"f");
+    assert_eq(w.may_implement(buf, b"Buf"), true);
+    assert_eq(w.may_implement(buf, b"Map"), false);
+    assert_eq(w.may_declare(buf, b"bu"), true);
+    assert_eq(w.may_declare(buf, b"cm"), false)
+}

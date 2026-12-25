@@ -1,0 +1,258 @@
+// The server driven by a script in a simulated world, one schedule a seed: a client that says each
+// message at its time, and a language that finds a fault where a document says `bad`, in it or in
+// a file it uses.
+//
+//   weir test selfhost/lsp/serve_test.weir       the scripts below
+//   weir explore selfhost/lsp/serve_test.weir    `main`: the orders of events of a short one
+use std::buf::{Buf};
+use std::sim::{Draws, world};
+use std::string::{String};
+use std::task::{Tasks};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, sleep};
+use lsp::answer::{Completions, Diagnostic, Hover, Markup};
+use lsp::document::{uri_of};
+use lsp::semantics::{Outcome, Read, Report, Semantics};
+use lsp::server::{Hear, Tell, serve};
+use lsp::text::{Text};
+use lsp::wire::{Frame};
+use lsp::worker::{Post};
+
+// Says each message its milliseconds after the one before, then ends.
+handler Script(says: &[(Int, &[u8])], at: Atomic<usize>): shared for Hear with
+    Alloc {alloc: tail} portable,
+    Tasks,
+{
+    once fn receive() {
+        let i = self.at.fetch_add(1, SeqCst);
+        let says = self.says;
+        if says.len() <= i { return Frame::End };
+        let (ms, m) = says[i];
+        sleep(Duration::from_millis(ms));
+        Body(Buf::from_slice(m))
+    }
+}
+
+// Keeps what the client is told, a message a line.
+handler Heard(out: &Mutex<Buf<u8>>): shared cross for Tell with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+{
+    fn send(body) {
+        self.out.with_lock(|o| {
+            o.extend_from_slice(body);
+            o.push(b'\n')
+        })
+    }
+}
+
+// A language whose programs are lines: `use p` reads the file `p`, `bad` is a fault.
+handler Lines: shared cross for Semantics with Alloc {alloc: tail} portable, Lock portable {
+    fn check(v, _related) {
+        let report = Report { found: Buf::new(), read: Buf::new(), unjudged: Buf::new() };
+        add_faults(&mut report, v.doc.uri.clone(), v.doc.text.as_bytes());
+        for l in v.doc.text.as_bytes().lines() {
+            let Some(path) = l.strip_prefix(b"use ") else { continue };
+            let there = v.docs.with_lock(|docs| docs.at_path(path).map(|d| d.copied()));
+            if let Some(d) = &there { add_faults(&mut report, uri_of(path), d.text.as_bytes()) };
+            let seq = there.as_ref().map(|d| d.seq);
+            report.read.push(Read { path: Buf::from_slice(path), seq })
+        };
+        if v.stop.asked().is_some() { Moot } else { Is(report) }
+    }
+    fn hover(v, at) {
+        let Some((_, line)) = v.doc.text.line(usize::from(at.line)) else { return Is(None) };
+        Is(Some(Hover { contents: Markup { value: String::from_utf8_lossy(line) } }))
+    }
+    fn definition(_v, _at) {
+        Is(None)
+    }
+    fn references(_v, _at, _declared) {
+        Is(Buf::new())
+    }
+    fn highlights(_v, _at) {
+        Is(Buf::new())
+    }
+    fn completion(_v, _at) {
+        Is(Completions { is_incomplete: false, items: Buf::new() })
+    }
+    fn signature(_v, _at) {
+        Is(None)
+    }
+    fn hints(_v, _within) {
+        Is(Buf::new())
+    }
+    fn renamable(_v, _at) {
+        Refused(String::from_str("nothing here has a name"))
+    }
+    fn rename(_v, _at, _to) {
+        Refused(String::from_str("nothing here has a name"))
+    }
+    fn fixes(_v, _within) {
+        Is(Buf::new())
+    }
+}
+
+fn add_faults(r: &mut Report, uri: String, text: &[u8]) with Alloc {
+    let t = Text::new(Buf::from_slice(text));
+    let found: Buf<Diagnostic> = Buf::new();
+    if let Some(i) = text.find(b"bad") {
+        let lo = u32::try_from(i) ?? 0;
+        found.push(Diagnostic {
+            range: t.range(lo, lo +| 3),
+            severity: Error,
+            code: String::from_str("BAD"),
+            message: String::from_str("bad"),
+            related_information: None,
+            tags: None,
+        })
+    };
+    r.found.push((uri, found))
+}
+
+// What the client is told by the server that hears `says`, the schedule drawn from `draws`.
+pub fn session(says: &[(Int, &[u8])], draws: Draws) -> Buf<u8> with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic,
+{
+    let out: Mutex<Buf<u8>> = mutex(Buf::new());
+    let post = Post::new();
+    {
+        with Heard(&out);
+        with Lines;
+        world(0, draws, || {
+            with Script(says, atomic(0));
+            serve(&post);
+        })
+    };
+    out.with_lock(|o| replace(o, Buf::new()))
+}
+
+pub const HELLO: &[u8] = b"{\"id\":0,\"method\":\"initialize\",\"params\":{}}";
+pub const BYE: &[u8] = b"{\"id\":99,\"method\":\"shutdown\"}";
+
+// How many lines of `text` hold `part`.
+pub fn count(text: &[u8], part: &[u8]) -> usize {
+    text.lines().filter(|&l| std::bytes::contains(l, part)).count()
+}
+
+#[test]
+fn a_document_is_checked_once_it_is_left_alone() with Alloc, Lock, Panic {
+    let says: [(Int, &[u8]); 5] = [
+        (0, HELLO),
+        (0, b"{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\",\"version\":1,\"text\":\"bad\"}}}"),
+        (50, b"{\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\",\"version\":2},\"contentChanges\":[{\"text\":\"\\nbad\"}]}}"),
+        (500, b"{\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\"},\"position\":{\"line\":1,\"character\":0}}}"),
+        (10, BYE),
+    ];
+    let told = session(&says, Draws::Seed(1));
+    let lines = told.as_bytes().lines();
+    lines.next();
+    assert_eq(
+        lines.next(),
+        Some(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":3}},\"severity\":1,\"code\":\"BAD\",\"source\":\"weir\",\"message\":\"bad\"}],\"version\":2}}",
+        ),
+    );
+    assert_eq(
+        lines.next(),
+        Some(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"bad\"}}}",
+        ),
+    );
+    assert_eq(lines.next(), Some(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":null}"));
+    assert_eq(lines.next(), None)
+}
+
+// What one file's fault shows in the documents that use it, once in each file, until the last of
+// them is closed.
+#[test]
+fn an_edit_of_a_file_checks_the_documents_that_use_it() with Alloc, Lock, Panic {
+    let says: [(Int, &[u8]); 7] = [
+        (0, HELLO),
+        (0, b"{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///m\",\"version\":1,\"text\":\"fine\"}}}"),
+        (0, b"{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\",\"version\":1,\"text\":\"use /m\"}}}"),
+        (500, b"{\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///m\",\"version\":2},\"contentChanges\":[{\"text\":\"bad\"}]}}"),
+        (500, b"{\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///m\"}}}"),
+        (500, b"{\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\"}}}"),
+        (500, BYE),
+    ];
+    let told = session(&says, Draws::Seed(1));
+    // Of `m`: by its own check then by `a`'s, twice, the second time as a fault, and once more
+    // when it is closed and `a` reads it no more.
+    let last = b"";
+    let faults = 0;
+    for l in told.as_bytes().lines() {
+        if !std::bytes::contains(l, b"file:///m") { continue };
+        assert(count(l, b"BAD") <= 1, "a fault is shown once");
+        if std::bytes::contains(l, b"BAD") { faults += 1 };
+        last = l
+    };
+    assert(0 < faults, "it is shown");
+    assert(!std::bytes::contains(last, b"BAD"), "and withdrawn")
+}
+
+#[test]
+fn each_state_serves_what_it_should() with Alloc, Lock, Panic {
+    let says: [(Int, &[u8]); 9] = [
+        (0, b"{\"id\":1,\"method\":\"textDocument/hover\",\"params\":{}}"),
+        (0, b"{\"method\":\"textDocument/didOpen\",\"params\":{}}"),
+        (0, HELLO),
+        (0, HELLO),
+        (0, b"{broken"),
+        (0, b"{\"id\":2,\"method\":\"textDocument/none\"}"),
+        (0, b"{\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":3}}"),
+        (0, BYE),
+        (0, b"{\"id\":4,\"method\":\"textDocument/hover\",\"params\":{}}"),
+    ];
+    let told = session(&says, Draws::Seed(1));
+    let codes: Buf<u8> = Buf::new();
+    for l in told.as_bytes().lines() {
+        for c in [b"-32700", b"-32600", b"-32002", b"-32601", b"-32602"] {
+            if std::bytes::contains(l, c) {
+                codes.extend_from_slice(c);
+                codes.push(b' ')
+            }
+        }
+    };
+    assert_eq(&codes[..], b"-32002 -32600 -32700 -32601 -32602 -32600 ")
+}
+
+// A request answered while its document is edited, taken back, or asked again: whatever comes first,
+// each has one answer, and what is shown last of the document is of its last text.
+fn short() -> [(Int, &[u8]); 6] {
+    [
+        (0, HELLO),
+        (0, b"{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\",\"version\":1,\"text\":\"bad\"}}}"),
+        (120, b"{\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\"},\"position\":{\"line\":0,\"character\":0}}}"),
+        (0, b"{\"method\":\"$/cancelRequest\",\"params\":{\"id\":1}}"),
+        (0, b"{\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\",\"version\":2},\"contentChanges\":[{\"text\":\"good\"}]}}"),
+        (400, BYE),
+    ]
+}
+
+fn holds(told: &[u8]) with Panic {
+    for id in [b"\"id\":0,", b"\"id\":1,", b"\"id\":99,"] {
+        assert(count(told, id) == 1, "a request has one answer")
+    };
+    let last = b"";
+    for l in told.lines() {
+        if !std::bytes::contains(l, b"publishDiagnostics") { continue };
+        assert(count(l, b"BAD") == count(l, b"\"version\":1"), "a report is of its version");
+        last = l
+    };
+    assert(std::bytes::contains(last, b"\"version\":2"), "the last text is reported last")
+}
+
+// One order of its events; `main` is every one.
+#[test]
+fn a_request_taken_back_has_one_answer() with Alloc, Lock, Panic {
+    holds(&session(&short(), Draws::Seed(1)))
+}
+
+fn main() -> usize with Alloc, Lock, Panic {
+    let told = session(&short(), Draws::Search(1));
+    holds(&told);
+    count(&told, b"publishDiagnostics")
+}

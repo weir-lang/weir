@@ -1,0 +1,194 @@
+// The attributes that may be written after a `#[` (docs/surface.md §3), by what stands around it
+// and after it: the text there is most often not finished.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use std::test::{assert_eq};
+use lsp::answer::{Completion, CompletionKind};
+use lsp::source::{Source};
+use surface::token::{Ident, Kw, Sym};
+use surface::tree;
+use surface::tree::{Tree};
+
+// What an attribute goes before, as far as the text says.
+enum Site: copy {
+    Item,
+    ImplMember,
+    TraitMember,
+    Clause,
+    // In a body, a type's fields or an effect: none goes there.
+    Nothing,
+}
+
+const HINTS: [(Str, Str); 3] = [
+    ("inline", "hint: inline its calls where the optimiser finds it worth it"),
+    ("inline(always)", "hint: inline every call"),
+    ("inline(never)", "hint: inline no call"),
+];
+
+// Those that may be written at byte `at`, in a file of std where `std`: of the kinds the item or the
+// member that follows takes, and none that it has already.
+pub fn attributes(tree: &Tree, src: &[u8], at: u32, std: Bool) -> Buf<Completion> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let code: Buf<tree::Id> = Buf::new();
+    let here = 0;
+    for t in tree.leaves(tree.root()) {
+        if tree.tok(t).is_none_or(|k| k.is_trivia() || k is Eof) { continue };
+        if tree.lo(t) < at { here += 1 };
+        code.push(t)
+    };
+    let word = |k: usize| if k < code.len() { tree.text(src, code[k]) } else { b"" };
+    let site = site(tree, src, &code[..here]);
+    let written: Buf<Buf<u8>> = Buf::new();
+    // The attributes before this one, each `#[name…]`.
+    let k = here -| 2;
+    while 0 < k && word(k - 1) == b"]" {
+        let open = k - 1;
+        while 0 < open && word(open) != b"#" { open -= 1 };
+        if word(open) != b"#" { break };
+        written.push(Buf::from_slice(word(open + 2)));
+        k = open
+    };
+    // Those after it, then the first word that says what they are for.
+    let next: Option<Buf<u8>> = None;
+    k = here;
+    if k < code.len() && tree.lo(code[k]) == at { k += 1 };
+    while k < code.len() {
+        let w = word(k);
+        k += 1;
+        match w {
+            b"#" => {
+                written.push(Buf::from_slice(word(k + 1)));
+                k += 2
+            },
+            b"(" | b")" | b"[" | b"]" | b"pub" | b"always" | b"never" => (),
+            b"tail" | b"fallible" | b"raise" | b"terminal" | b"linear" | b"once" => (),
+            b"const" if word(k) is b"fn" | b"unsafe" => (),
+            b"unsafe" if word(k) == b"fn" => (),
+            b"extern" if word(k) == b"static" => (),
+            _ => {
+                next = Some(Buf::from_slice(w));
+                break
+            },
+        }
+    };
+    let next = next ?? Buf::new();
+    // No hint goes before a method a trait only asks for.
+    let asked = site is TraitMember
+        && next == Buf::from_slice(b"fn")
+        && {
+            while k < code.len() && !(word(k) is b"{" | b";") { k += 1 };
+            word(k) == b";"
+        };
+    let any = !is_keyword(&next);
+    let is = |w: &[u8]| any || next.as_bytes() == w;
+    let out: Buf<Completion> = Buf::new();
+    let add = |name: Str, detail: Str| {
+        let (kind, _) = name.as_bytes().split_once(b'(') ?? (name.as_bytes(), b"");
+        let (kind, _) = kind.split_once(b' ') ?? (kind, b"");
+        if !written.iter().any(|w| w.as_bytes() == kind) {
+            out.push(Completion {
+                label: String::from_str(name),
+                kind: CompletionKind::Keyword,
+                detail: String::from_str(detail),
+                sort_text: String::new(),
+                additional_text_edits: None,
+            })
+        }
+    };
+    let built_in = "a compiler built-in's declaration (std)";
+    match site {
+        Item => {
+            if is(b"fn") {
+                add("test", "a test, which `weir test` runs");
+                for (name, detail) in &HINTS { add(*name, *detail) }
+            };
+            if is(b"struct") { add("on_abort = ", "a linear struct's abort consumer") };
+            if is(b"static") { add("thread_local", "storage each thread has its own of") };
+            if std && (is(b"fn") || is(b"type") || is(b"effect") || is(b"handler")) {
+                add("builtin", built_in)
+            }
+        },
+        ImplMember | TraitMember | Clause if is(b"fn") => {
+            if !asked { for (name, detail) in &HINTS { add(*name, *detail) } };
+            if std && site is ImplMember { add("builtin", built_in) }
+        },
+        _ => (),
+    };
+    out
+}
+
+// Whether `w` starts an item or a member, some of which take no attribute.
+fn is_keyword(w: &[u8]) -> Bool {
+    is_owner(w) || w is b"type" | b"use" | b"finally"
+}
+
+fn is_owner(w: &[u8]) -> Bool {
+    w is b"effect"
+        | b"limit"
+        | b"row"
+        | b"struct"
+        | b"enum"
+        | b"fn"
+        | b"extern"
+        | b"export"
+        | b"static"
+        | b"handler"
+        | b"trait"
+        | b"impl"
+        | b"const"
+}
+
+// What the tokens `code` leave open.
+fn site(tree: &Tree, src: &[u8], code: &[tree::Id]) -> Site with Alloc {alloc: tail}, Panic {
+    // The site in each `{` that is open, and the one that the next opens.
+    let open: Buf<Site> = Buf::new();
+    let next = Site::Nothing;
+    for &t in code {
+        match tree.tok(t) {
+            Some(Sym(LBrace)) => {
+                open.push(next);
+                next = Nothing
+            },
+            Some(Sym(RBrace)) => {
+                open.pop();
+                next = Nothing
+            },
+            Some(Sym(Semi)) => next = Nothing,
+            Some(Ident(_) | Kw(_)) => match tree.text(src, t) {
+                b"impl" => next = ImplMember,
+                b"trait" => next = TraitMember,
+                b"handler" => next = Clause,
+                w if is_owner(w) => next = Nothing,
+                _ => (),
+            },
+            _ => (),
+        }
+    };
+    open.last().copied() ?? Item
+}
+
+fn offered(src: &[u8], std: Bool) -> String with Alloc, Panic {
+    let at = src.find(b"|").expect("a place");
+    let text: Buf<u8> = Buf::from_slice(&src[..at]);
+    text.extend_from_slice(&src[at + 1..]);
+    let s = Source::read(&text);
+    let names: Buf<String> = Buf::new();
+    for c in &attributes(&s.tree, &text, u32::try_from(at) ?? 0, std) {
+        names.push(c.label.clone())
+    };
+    String::from_fmt(f"{joined(&names, ", ")}")
+}
+
+#[test]
+fn an_attribute_is_one_its_item_takes() with Alloc, Panic {
+    let hints = b"inline, inline(always), inline(never)";
+    assert_eq(offered(b"#[|]\nstruct S {}\n", false).as_bytes(), b"on_abort = ");
+    assert_eq(offered(b"#[inline]\n#[|]\nfn f() {}\n", false).as_bytes(), b"test");
+    assert_eq(offered(b"#[t|]\n#[test]\npub fn f() {}\n", false).as_bytes(), hints);
+    assert_eq(offered(b"impl S {\n    #[|\n    fn f() {}\n}\n", false).as_bytes(), hints);
+    assert_eq(offered(b"trait S {\n    #[|]\n    fn f();\n}\n", false).as_bytes(), b"");
+    assert_eq(offered(b"fn f() {\n    #[|\n}\n", false).as_bytes(), b"");
+    assert_eq(offered(b"#[|]\npub type T;\n", true).as_bytes(), b"builtin")
+}

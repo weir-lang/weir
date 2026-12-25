@@ -1,0 +1,321 @@
+// A document's text as the protocol addresses it: a position is a line and a column counted in
+// UTF-16 code units, both from 0 (docs/commands.md "weir lsp"), an edit a range of them and the text
+// that replaces it. Elsewhere a place is a byte offset.
+//
+// `Text` keeps where each line starts, so a conversion is a binary search and a scan of one line. An
+// edit moves the starts after it and finds only those of the text it brings.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord, min};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
+use std::debug::{Debug, DeriveDebug};
+use std::test::{assert_eq, assert_eq_ref};
+use std::utf8::{floor_char_boundary};
+
+pub struct Position: copy {
+    pub line: u32,
+    pub character: u32,
+}
+
+impl Eq for Position = DeriveEq;
+impl Ord for Position = DeriveOrd;
+impl Debug for Position = DeriveDebug;
+impl Encode for Position = DeriveEncode;
+impl Decode for Position = DeriveDecode;
+
+pub struct Range: copy {
+    pub start: Position,
+    pub end: Position,
+}
+
+impl Eq for Range = DeriveEq;
+impl Debug for Range = DeriveDebug;
+impl Encode for Range = DeriveEncode;
+impl Decode for Range = DeriveDecode;
+
+impl Range {
+    pub const ZERO: Range = Range {
+        start: Position { line: 0, character: 0 },
+        end: Position { line: 0, character: 0 },
+    };
+}
+
+// UTF-8, under 4 GiB.
+pub struct Text {
+    bytes: Buf<u8>,
+    // Where each line starts: line 0 past the byte-order mark, if the text opens with one, which is
+    // of no line; each other after a `\n`.
+    starts: Buf<u32>,
+}
+
+const MARK: &[u8] = b"\xef\xbb\xbf";
+
+impl Text {
+    pub fn new(bytes: Buf<u8>) -> Text with Alloc {
+        let starts: Buf<u32> = Buf::new();
+        starts.push(if bytes.starts_with(MARK) { 3 } else { 0 });
+        starts_in(&mut starts, &bytes, 0);
+        Text { bytes, starts }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_bytes()
+    }
+
+    pub fn copied(&self) -> Text with Alloc {
+        Text {
+            bytes: Buf::from_slice(self.bytes.as_slice()),
+            starts: Buf::from_slice(self.starts.as_slice()),
+        }
+    }
+
+    // How many lines there are: one more than the `\n`s.
+    pub fn lines(&self) -> usize {
+        self.starts.len()
+    }
+
+    // The line byte `at` is on, a byte-order mark counted with line 0.
+    pub fn line_at(&self, at: u32) -> usize {
+        self.after(at) -| 1
+    }
+
+    // The first line that starts past byte `at`.
+    fn after(&self, at: u32) -> usize {
+        match self.starts.binary_search_by(|s| if *s <= at { Less } else { Greater }) {
+            Ok(i) => i,
+            Err(i) => i,
+        }
+    }
+
+    // Where line `line` starts and its text, without what ends it; `None` past the last.
+    pub fn line(&self, line: usize) -> Option<(u32, &[u8])> {
+        let start = *self.starts.as_slice().get(line)?;
+        let end = self.starts.as_slice().get(line +% 1).map_or(self.bytes.len(), |s| {
+            usize::from(*s) -| 1
+        });
+        let all = self.bytes.as_bytes();
+        let from = usize::from(start);
+        if !(from <= end && end <= all.len()) { return Some((start, b"")) };
+        let text = &all[from..end];
+        Some((start, text.strip_suffix(b"\r") ?? text))
+    }
+
+    // The byte `at` names, held to its line where its column is past it; `None` past the last line.
+    pub fn offset(&self, at: Position) -> Option<u32> {
+        let (start, text) = self.line(usize::from(at.line))?;
+        let (units, bytes): (u32, u32) = (0, 0);
+        for &b in text {
+            if !is_inside(b) {
+                if at.character <= units { break };
+                units +|= units_of(b)
+            }
+            bytes +|= 1
+        };
+        Some(start +| bytes)
+    }
+
+    // As `offset`, a line past the last being the end of the text, as an edit's end may be.
+    pub fn offset_or_end(&self, at: Position) -> u32 {
+        self.offset(at) ?? self.len()
+    }
+
+    pub fn len(&self) -> u32 {
+        u32::try_from(self.bytes.len()) ?? u32::MAX
+    }
+
+    // Where byte `at` is, moved back to the start of the character holding it.
+    pub fn position(&self, at: u32) -> Position {
+        let line = self.line_at(at);
+        let units: u32 = 0;
+        let all = self.bytes.as_bytes();
+        let start = usize::from(self.starts.as_slice().get(line).copied() ?? 0);
+        let end = floor_char_boundary(all, usize::from(at));
+        if start <= end {
+            for &b in &all[start..end] { if !is_inside(b) { units +|= units_of(b) } }
+        }
+        Position { line: u32::try_from(line) ?? u32::MAX, character: units }
+    }
+
+    pub fn range(&self, lo: u32, hi: u32) -> Range {
+        Range { start: self.position(lo), end: self.position(hi) }
+    }
+
+    // The bytes `lo..hi`, as much of them as there is.
+    pub fn slice(&self, lo: u32, hi: u32) -> &[u8] {
+        let all = self.bytes.as_bytes();
+        let hi = min(usize::from(hi), all.len());
+        let lo = min(usize::from(lo), hi);
+        if lo <= hi && hi <= all.len() { &all[lo..hi] } else { b"" }
+    }
+
+    // Puts `by` in the place of bytes `lo..hi`, two character boundaries.
+    pub fn replace(&mut self, lo: u32, hi: u32, by: &[u8]) with Alloc {
+        let hi = min(usize::from(hi), self.bytes.len());
+        let lo = min(usize::from(lo), hi);
+        let keep = tail_of(&mut self.bytes, hi);
+        self.bytes.truncate(lo);
+        self.bytes.extend_from_slice(by);
+        self.bytes.extend_from_slice(&keep);
+        // The mark, or its place, was edited: every start may move.
+        if lo < MARK.len() {
+            let bytes = replace(&mut self.bytes, Buf::new());
+            *self = Text::new(bytes);
+            return
+        };
+        let (lo, hi) = (lo.wrap::<u32>(), hi.wrap::<u32>());
+        let (first, rest) = (self.after(lo), self.after(hi));
+        let later = tail_of(&mut self.starts, rest);
+        self.starts.truncate(first);
+        starts_in(&mut self.starts, by, lo);
+        let grown = lo +% by.len().wrap::<u32>();
+        for &s in &later { self.starts.push(s -% hi +% grown) }
+    }
+}
+
+// Takes the elements of `v` from `at` on.
+fn tail_of<T: copy>(v: &mut Buf<T>, at: usize) -> Buf<T> with Alloc {
+    if at <= v.len { v.split_off(at) } else { Buf::new() }
+}
+
+// Appends to `out` where the lines after each `\n` of `b` start, `b` standing at byte `base`.
+fn starts_in(out: &mut Buf<u32>, b: &[u8], base: u32) with Alloc {
+    for &c in b, i in 1.. { if c == b'\n' { out.push(base +% i.wrap::<u32>()) } }
+}
+
+// Whether `b` goes on a character another byte began.
+fn is_inside(b: u8) -> Bool {
+    b & 0xc0 == 0x80
+}
+
+// The UTF-16 units of the character `lead` begins: two where UTF-8 takes four bytes.
+fn units_of(lead: u8) -> u32 {
+    if 0xf0 <= lead { 2 } else { 1 }
+}
+
+// The one change between two texts of a document: what they share at their start and at their end.
+// A place in either is one of the other but in the changed middle.
+pub struct Change: copy {
+    old_len: u32,
+    new_len: u32,
+    prefix: u32,
+    suffix: u32,
+}
+
+impl Change {
+    pub fn between(was: &[u8], now: &[u8]) -> Change {
+        let most = min(was.len(), now.len());
+        let prefix: usize = 0;
+        for &x in was { if prefix < now.len() && now[prefix] == x { prefix += 1 } else { break } };
+        prefix = floor_char_boundary(was, prefix);
+        let room = most -| prefix;
+        let suffix: usize = 0;
+        while suffix < room {
+            let (i, j) = (was.len() -% suffix -% 1, now.len() -% suffix -% 1);
+            if !(i < was.len() && j < now.len()) { break };
+            if was[i] != now[j] { break };
+            suffix += 1
+        };
+        // The shared end starts at a character of both: the same bytes do in each.
+        while 0 < suffix {
+            let i = was.len() -% suffix;
+            if !(i < was.len()) || !is_inside(was[i]) { break };
+            suffix -= 1
+        };
+        Change {
+            old_len: was.len().wrap(),
+            new_len: now.len().wrap(),
+            prefix: prefix.wrap(),
+            suffix: suffix.wrap(),
+        }
+    }
+
+    // The bytes of the old text that are not in the new one.
+    pub fn old_middle(self) -> (u32, u32) {
+        (self.prefix, self.old_len -| self.suffix)
+    }
+
+    // The bytes of the new text in their place.
+    pub fn new_middle(self) -> (u32, u32) {
+        (self.prefix, self.new_len -| self.suffix)
+    }
+
+    // Where bytes `lo..hi` of the new text are in the old one; `None` where they reach into the
+    // changed middle.
+    pub fn back(self, lo: u32, hi: u32) -> Option<(u32, u32)> {
+        if hi <= self.prefix {
+            Some((lo, hi))
+        } else if self.new_len <= lo +| self.suffix {
+            Some((lo -% self.new_len +% self.old_len, hi -% self.new_len +% self.old_len))
+        } else {
+            None
+        }
+    }
+
+    // Where bytes `lo..hi` of the old text are in the new one.
+    pub fn forth(self, lo: u32, hi: u32) -> Option<(u32, u32)> {
+        Change { old_len: self.new_len, new_len: self.old_len, ..self }.back(lo, hi)
+    }
+}
+
+fn text(b: &[u8]) -> Text with Alloc {
+    Text::new(Buf::from_slice(b))
+}
+
+fn at(line: u32, character: u32) -> Position {
+    Position { line, character }
+}
+
+#[test]
+fn columns_are_utf16_units() with Alloc, Panic {
+    let t = text("a😀b\r\né\n".as_bytes());
+    assert_eq(t.lines(), 3);
+    assert_eq(t.position(5), at(0, 3));
+    assert_eq(t.position(3), at(0, 1));
+    assert_eq(t.offset(at(0, 3)), Some(5));
+    // Between the two units of a pair: past it.
+    assert_eq(t.offset(at(0, 2)), Some(5));
+    // Past the line's end: before what ends it.
+    assert_eq(t.offset(at(0, 90)), Some(6));
+    assert_eq(t.offset(at(1, 1)), Some(10));
+    assert_eq(t.offset(at(2, 7)), Some(11));
+    assert_eq(t.offset(at(3, 0)), None);
+    assert_eq(t.offset_or_end(at(3, 0)), 11)
+}
+
+#[test]
+fn a_byte_order_mark_is_of_no_column() with Alloc, Panic {
+    let t = text(b"\xef\xbb\xbfab\nc");
+    assert_eq(t.offset(at(0, 1)), Some(4));
+    assert_eq(t.position(4), at(0, 1));
+    assert_eq(t.position(0), at(0, 0));
+    t.replace(0, 3, b"");
+    assert_eq(t.offset(at(1, 0)), Some(3))
+}
+
+// Every edit of a small text leaves the starts that reading the result anew finds.
+#[test]
+fn an_edit_moves_the_lines_after_it() with Alloc, Panic {
+    let src: &[u8] = b"ab\n\ncd\ne";
+    for lo in 0..=8u32 {
+        for hi in lo..=8u32 {
+            for by in [b"", b"x", b"\n", b"x\ny\n"] {
+                let t = text(src);
+                t.replace(lo, hi, by);
+                let whole: Buf<u8> = Buf::from_slice(&src[..usize::from(lo)]);
+                whole.extend_from_slice(by);
+                whole.extend_from_slice(&src[usize::from(hi)..]);
+                assert_eq(t.as_bytes(), &whole[..]);
+                let anew = text(&whole);
+                assert_eq_ref(&t.starts, &anew.starts)
+            }
+        }
+    }
+}
+
+#[test]
+fn a_change_maps_what_it_left() with Panic, Free {
+    let c = Change::between(b"let a = 1; f(a)", b"let abc = 1; f(a)");
+    assert_eq(c.back(0, 3), Some((0, 3)));
+    assert_eq(c.back(13, 14), Some((11, 12)));
+    assert_eq(c.forth(11, 12), Some((13, 14)));
+    assert_eq(c.back(4, 7), None)
+}

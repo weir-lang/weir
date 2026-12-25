@@ -1,0 +1,48 @@
+// Two documents, one reading the other, edited and closed while one is checked and requests that
+// replace one another are answered: what the client is left with, in every order.
+//
+//   weir explore --jobs 2 selfhost/lsp/share_test.weir
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::sim::{Draws};
+use std::test::{assert};
+use lsp::serve_test::{BYE, HELLO, count, session};
+
+fn script() -> [(Int, &[u8]); 8] {
+    [
+        (0, HELLO),
+        (0, b"{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///m\",\"version\":1,\"text\":\"bad\"}}}"),
+        (0, b"{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\",\"version\":1,\"text\":\"use /m\"}}}"),
+        (120, b"{\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///m\",\"version\":2},\"contentChanges\":[{\"text\":\"good\"}]}}"),
+        (0, b"{\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\"},\"position\":{\"line\":0,\"character\":0}}}"),
+        (0, b"{\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\"},\"position\":{\"line\":0,\"character\":1}}}"),
+        (0, b"{\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\"}}}"),
+        (400, BYE),
+    ]
+}
+
+fn holds(told: &[u8]) with Panic {
+    for id in [b"\"id\":0,", b"\"id\":1,", b"\"id\":2,", b"\"id\":99,"] {
+        assert(count(told, id) == 1, "a request has one answer")
+    };
+    let (m, a) = (b"", b"");
+    for l in told.lines() {
+        if !contains(l, b"publishDiagnostics") { continue };
+        if contains(l, b"file:///m") { m = l };
+        if contains(l, b"file:///a") { a = l }
+    };
+    assert(!contains(m, b"BAD"), "a fault the last text has not is withdrawn");
+    assert(contains(m, b"\"version\":2"), "the last text is reported last");
+    assert(!contains(a, b"BAD"), "a closed document shows nothing")
+}
+
+#[test]
+fn a_document_closed_while_checked_shows_nothing() with Alloc, Lock, Panic {
+    holds(&session(&script(), Draws::Seed(1)))
+}
+
+fn main() -> usize with Alloc, Lock, Panic {
+    let told = session(&script(), Draws::Search(1));
+    holds(&told);
+    count(&told, b"publishDiagnostics")
+}

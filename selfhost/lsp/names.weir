@@ -1,0 +1,183 @@
+// The protocol's JSON over `std::codec`: its messages are structs with derived impls, and two
+// handlers around the format say what differs from what the derives write. A member is named as
+// the protocol names it, in camel case; and one whose value is `None` is left out, since a client
+// may take an absent member for one it is given as `null`.
+use std::buf::{Buf};
+use std::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Json, from_json};
+use std::codec::{DeriveDecode, DeriveEncode};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{String};
+use std::test::{assert_eq, assert_err, assert_ok};
+
+// Each member of the protocol that no field here can be named as: those of more than one word, in
+// this repository's case, and one that is a keyword.
+const CAMEL: [(Str, Str); 38] = [
+    ("additional_text_edits", "additionalTextEdits"),
+    ("active_parameter", "activeParameter"),
+    ("active_signature", "activeSignature"),
+    ("code_action_provider", "codeActionProvider"),
+    ("completion_provider", "completionProvider"),
+    ("content_changes", "contentChanges"),
+    ("definition_provider", "definitionProvider"),
+    ("document_changes", "documentChanges"),
+    ("document_formatting_provider", "documentFormattingProvider"),
+    ("document_highlight_provider", "documentHighlightProvider"),
+    ("document_symbol_provider", "documentSymbolProvider"),
+    ("end_line", "endLine"),
+    ("folding_range_provider", "foldingRangeProvider"),
+    ("hover_provider", "hoverProvider"),
+    ("include_declaration", "includeDeclaration"),
+    ("inlay_hint", "inlayHint"),
+    ("inlay_hint_provider", "inlayHintProvider"),
+    ("is_incomplete", "isIncomplete"),
+    ("is_preferred", "isPreferred"),
+    ("new_name", "newName"),
+    ("new_text", "newText"),
+    ("padding_left", "paddingLeft"),
+    ("prepare_provider", "prepareProvider"),
+    ("publish_diagnostics", "publishDiagnostics"),
+    ("references_provider", "referencesProvider"),
+    ("refresh_support", "refreshSupport"),
+    ("related_information", "relatedInformation"),
+    ("rename_provider", "renameProvider"),
+    ("selection_range", "selectionRange"),
+    ("server_info", "serverInfo"),
+    ("signature_help_provider", "signatureHelpProvider"),
+    ("sort_text", "sortText"),
+    ("start_line", "startLine"),
+    ("text_document", "textDocument"),
+    ("text_document_sync", "textDocumentSync"),
+    ("trigger_characters", "triggerCharacters"),
+    ("type_", "type"),
+    ("work_done_progress", "workDoneProgress"),
+];
+
+fn camel(name: Str) -> Str {
+    for (ours, theirs) in &CAMEL { if *ours == name { return *theirs } };
+    name
+}
+
+// Writes the name held, if there is one.
+fn name_due(due: &mut Option<Str>) with Encoder {
+    if let Some(name) = due.take() { Encoder.field(name) }
+}
+
+// Holds each member's name until its value is known to be there.
+handler Members(mut due: Option<Str>) for Encoder with outer: Encoder {
+    fn field(name) {
+        self.due = Some(camel(name))
+    }
+    fn write_none() {
+        if self.due.is_some() { self.due = None } else { outer.write_none() }
+    }
+    fn write_some() {}
+    fn write_unit() {
+        name_due(&mut self.due);
+        outer.write_unit()
+    }
+    fn write_bool(v) {
+        name_due(&mut self.due);
+        outer.write_bool(v)
+    }
+    fn write_i64(v) {
+        name_due(&mut self.due);
+        outer.write_i64(v)
+    }
+    fn write_u32(v) {
+        name_due(&mut self.due);
+        outer.write_u32(v)
+    }
+    fn write_u64(v) {
+        name_due(&mut self.due);
+        outer.write_u64(v)
+    }
+    fn write_str(v) {
+        name_due(&mut self.due);
+        outer.write_str(v)
+    }
+    fn begin_seq(len) {
+        name_due(&mut self.due);
+        outer.begin_seq(len)
+    }
+    fn begin_tuple(len) {
+        name_due(&mut self.due);
+        outer.begin_tuple(len)
+    }
+    fn begin_struct(name, len) {
+        name_due(&mut self.due);
+        outer.begin_struct(name, len)
+    }
+    fn begin_map(len) {
+        name_due(&mut self.due);
+        outer.begin_map(len)
+    }
+    ..outer
+}
+
+// Reads each member under the protocol's name for it.
+handler Named for Decoder with outer: Decoder {
+    fn read_field(name) {
+        outer.read_field(camel(name))
+    }
+    ..outer
+}
+
+// A value read as the protocol names it.
+struct Heard<T>(T);
+
+impl<T: Decode> Decode for Heard<T> {
+    fn decode() -> Heard<T> with Decoder, Alloc {
+        with Named { Heard(T::decode()) }
+    }
+}
+
+// The text of the message `say` encodes. It takes a callback and not a value: a function over any
+// `T: Encode` is taken to write what a `T` owns (R-Spawn clause 25), so no task that shares the
+// heap with another could call it.
+pub fn told(say: fn() with Encoder any) -> Buf<u8> with Alloc {alloc: tail} {
+    let out: Buf<u8> = Buf::with_capacity(256);
+    let grow = true;
+    // Twice at most, as `std::codec::to_json_in`: the second pass has the room the first measured.
+    loop {
+        let lost: usize = 0;
+        with Json(&mut out, &mut lost, grow, true, false) { with Members(None) { say() } };
+        if lost == 0 { return out };
+        let most = out.len() +% lost +% 24;
+        out.clear();
+        out.reserve(most);
+        grow = false
+    }
+}
+
+// The `T` that the text `b` of a message is.
+pub fn heard<T: Decode + drops {Alloc}>(b: &[u8]) -> Result<T, DecodeError> with Alloc {
+    let Heard(x) = from_json(b)?;
+    Ok(x)
+}
+
+struct Sample {
+    text_document: u32,
+    sort_text: Option<String>,
+    is_preferred: Option<Bool>,
+    label: Option<(u32, u32)>,
+}
+
+impl Debug for Sample = DeriveDebug;
+impl Encode for Sample = DeriveEncode;
+impl Decode for Sample = DeriveDecode;
+
+#[test]
+fn members_have_the_protocols_names() with Alloc, Panic {
+    let s = Sample {
+        text_document: 7,
+        sort_text: None,
+        is_preferred: Some(true),
+        label: Some((3, 4)),
+    };
+    let b = told(|| s.encode());
+    assert_eq(&b[..], b"{\"textDocument\":7,\"isPreferred\":true,\"label\":[3,4]}");
+    let back: Sample = assert_ok(heard(b"{\"isPreferred\": null, \"textDocument\": 9, \"x\": []}"));
+    assert_eq(back.text_document, 9);
+    assert_eq(back.is_preferred, None);
+    let _ = assert_err(heard::<Sample>(b"{}"));
+}

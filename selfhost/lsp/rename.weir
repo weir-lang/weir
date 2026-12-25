@@ -1,0 +1,490 @@
+// `textDocument/prepareRename` and `textDocument/rename` of a surface file: every name in the package
+// that the elaborator resolved to the declaration of the one asked at (elab::uses), rewritten.
+// Nothing is guessed about scopes: the rewritten program is elaborated, and the rename refused unless
+// it has no error and the names of the declaration there are the ones rewritten.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::string::{String};
+use diag::{Severity};
+use elab::cx::{Cx};
+use elab::lose::{Halted};
+use elab::program::{judged};
+use elab::reach::{Bodies};
+use elab::uses::{Target, declared};
+use lsp::answer::{DocumentEdit, Edited, Renamable, TextEdit, WorkspaceEdit};
+use lsp::document::{Document, Documents, uri_of};
+use lsp::library::{Files, Module, package};
+use lsp::loaded::{Ended, Every, Opened, Without};
+use lsp::locals::{Locals};
+use lsp::protocol;
+use lsp::semantics::{Outcome, Read, Stop};
+use lsp::source::{Source, path_to};
+use lsp::text::{Position, Text};
+use many::{Alone};
+use place::{Place};
+use surface::tree::{Kind};
+use word::{is_name};
+
+// Why there is no rename.
+enum Not {
+    Ended,
+    Because(String),
+    // The program has an error, so not every name in it is resolved: where and which.
+    Broken(String),
+}
+
+impl Not {
+    fn told<T>(self) -> Outcome<T> with Alloc {
+        match self {
+            Not::Ended => Moot,
+            Not::Because(why) => Refused(why),
+            Not::Broken(why) => Refused(
+                String::from_fmt(
+                    f"the program does not elaborate, so not every name in it is resolved: {why}",
+                ),
+            ),
+        }
+    }
+}
+
+// The program a rename reaches, elaborated, and the document's row in its sources.
+struct Program {
+    cx: Cx,
+    file: u32,
+}
+
+// What is renamed: the name asked at, the name it is declared by, and each place that writes it, the
+// declaration first.
+struct Subject {
+    at: Place,
+    old: Buf<u8>,
+    places: Buf<Place>,
+    // Whether the elaborator resolved them; else the document's own scopes did, for a type
+    // parameter, a region or a loop label.
+    of: Option<Target>,
+}
+
+// A place rewritten: its file's row and bytes, the text put there, and where in that the name is.
+struct Rewrite {
+    at: Place,
+    text: Buf<u8>,
+    name: u32,
+}
+
+pub fn prepared(
+    doc: &Document,
+    docs: &Mutex<Documents>,
+    stop: &Stop,
+    at: Position,
+) -> Outcome<Renamable> with Alloc {alloc: tail} portable, Files, Lock portable, Panic {
+    match prepare(doc, docs, stop, at) {
+        Ok(r) => Is(r),
+        Err(n) => n.told(),
+    }
+}
+
+fn prepare(
+    doc: &Document,
+    docs: &Mutex<Documents>,
+    stop: &Stop,
+    at: Position,
+) -> Result<Renamable, Not> with Alloc {alloc: tail} portable, Files, Lock portable, Panic {
+    let word = word_at(doc, at);
+    let p = program(&entry(doc, docs, &word, &word), doc, docs, stop)?;
+    let s = subject(&p, doc, at, &word)?;
+    Ok(Renamable {
+        range: doc.text.range(s.at.lo, s.at.hi),
+        placeholder: String::from_utf8_lossy(&s.old),
+    })
+}
+
+pub fn renamed(
+    doc: &Document,
+    docs: &Mutex<Documents>,
+    stop: &Stop,
+    at: Position,
+    to: &[u8],
+) -> Outcome<WorkspaceEdit> with Alloc {alloc: tail} portable, Files, Lock portable, Panic quiet {
+    match rename(doc, docs, stop, at, to) {
+        Ok(e) => Is(e),
+        Err(n) => n.told(),
+    }
+}
+
+fn rename(
+    doc: &Document,
+    docs: &Mutex<Documents>,
+    stop: &Stop,
+    at: Position,
+    to: &[u8],
+) -> Result<WorkspaceEdit, Not> with Alloc {alloc: tail} portable, Files, Lock portable, Panic {
+    if let Some(why) = unfit(to) { return Err(Not::Because(why)) };
+    let word = word_at(doc, at);
+    let root = entry(doc, docs, &word, to);
+    let p = program(&root, doc, docs, stop)?;
+    let s = subject(&p, doc, at, &word)?;
+    let all = rewrites(&p.cx, &s, to);
+    // The documents as the client would leave them.
+    let after: Mutex<Documents> = mutex(Documents::new());
+    let now: Option<Document> = None;
+    let changes: Buf<DocumentEdit> = Buf::new();
+    for file in 0..u32::try_from(p.cx.hir.sources.count()).expect("few files") {
+        if !all.iter().any(|r| r.at.file == file) { continue };
+        let source = p.cx.hir.sources.at(file);
+        let path = path_of(&source.name);
+        let (uri, version) = docs.with_lock(
+            |docs| match docs.at_path(&path) {
+                Some(d) => (d.uri.clone(), d.version),
+                None => (uri_of(&path), None),
+            },
+        );
+        let was = Text::new(source.text.clone());
+        let edits: Buf<TextEdit> = Buf::new();
+        for r in &all {
+            if r.at.file != file { continue };
+            let range = was.range(r.at.lo, r.at.hi);
+            edits.push(TextEdit { range, new_text: String::from_utf8_lossy(&r.text) })
+        };
+        let text = rewritten(&source.text, &all, file);
+        if path == doc.path {
+            let text = Text::new(text.clone());
+            now = Some(Document {
+                text,
+                uri: uri.clone(),
+                path: path.clone(),
+                version,
+                seq: doc.seq,
+            })
+        };
+        let text = String::from_utf8_lossy(&text);
+        after.with_lock(|a| {
+            a.open(&protocol::Opened { uri: uri.clone(), version, text: text.clone() })
+        });
+        changes.push(DocumentEdit { text_document: Edited { uri, version }, edits })
+    };
+    // The open documents it leaves as they are.
+    let rest = docs.with_lock(|docs| {
+        let rest: Buf<protocol::Opened> = Buf::new();
+        for path in &docs.paths() {
+            let Some(d) = docs.at_path(path) else { continue };
+            let text = String::from_utf8_lossy(d.text.as_bytes());
+            rest.push(protocol::Opened { uri: d.uri.clone(), version: d.version, text })
+        };
+        rest
+    });
+    for o in &rest { after.with_lock(|a| { if a.get(o.uri.as_bytes()).is_none() { a.open(o) } }) };
+    let now = now ?? doc.copied();
+    // Alone in its program, the document is its own entry.
+    let root = if root.path == doc.path { now.copied() } else { root };
+    let old = String::from_utf8_lossy(&s.old);
+    let q = match program(&root, &now, &after, stop) {
+        Ok(q) => q,
+        Err(Not::Broken(why)) => {
+            return Err(
+                Not::Because(
+                    String::from_fmt(
+                        f"renaming `{old}` to `{to}` would leave a program that does not elaborate: {why}",
+                    ),
+                ),
+            )
+        },
+        Err(n) => return Err(n),
+    };
+    if !same(&q, &now, &s, &moved(&all, to), to) {
+        return Err(
+            Not::Because(
+                String::from_fmt(f"renaming `{old}` to `{to}` would change what a name means"),
+            ),
+        )
+    };
+    Ok(WorkspaceEdit { document_changes: changes })
+}
+
+// Why `to` can name nothing in a surface file.
+fn unfit(to: &[u8]) -> Option<String> with Alloc {
+    if !is_name(to) {
+        return Some(
+            String::from_fmt(
+                f"`{to}` is not an identifier: a name is ASCII letters, digits and `_`, and starts with no digit",
+            ),
+        )
+    };
+    if to == b"_" { return Some(String::from_str("`_` is the wildcard, not a name")) };
+    if contains(to, b"__") {
+        return Some(
+            String::from_fmt(
+                f"`{to}` contains `__`, which is reserved for the names Weir generates",
+            ),
+        )
+    };
+    None
+}
+
+// The word at `at`, a loop label's without its quote; empty where there is none.
+fn word_at(doc: &Document, at: Position) -> Buf<u8> with Alloc {alloc: tail} portable, Panic {
+    let Some(byte) = doc.text.offset(at) else { return Buf::new() };
+    let m = Module::of(doc);
+    let (_, t) = path_to(&m.source.tree, byte);
+    let Some(t) = t else { return Buf::new() };
+    let w = m.source.tree.text(m.text.as_bytes(), t);
+    Buf::from_slice(w.strip_prefix(b"'") ?? w)
+}
+
+// The file a program is loaded from that has all a rename may touch: the document, or for one of a
+// package a file of `use` lines that name each module where `old` or `to` is written. A document that
+// no `use` can name, or that is not saved yet, is its own entry in a package too.
+fn entry(doc: &Document, docs: &Mutex<Documents>, old: &[u8], to: &[u8]) -> Document with
+    Alloc {alloc: tail} portable,
+    Files,
+    Lock portable,
+    Panic,
+{
+    let Some(dir) = package(&doc.path) else { return doc.copied() };
+    let text: Buf<u8> = Buf::new();
+    // Its own name, no module's.
+    let own: Buf<u8> = Buf::from_slice(b"every");
+    let named = false;
+    for m in &Files.modules(&dir) {
+        if *m == own { own.extend_from_str("_one") };
+        let path = dir.clone();
+        path.push(b'/');
+        path.extend_from_slice(m);
+        path.extend_from_str(".weir");
+        named |= path == doc.path;
+        let held = docs.with_lock(|docs| {
+            docs.at_path(&path).map(|d| Buf::from_slice(d.text.as_bytes()))
+        });
+        let Some(its) = held.or_else(|| Files.text(&path)) else { continue };
+        if path != doc.path && !contains(&its, old) && !contains(&its, to) { continue };
+        text.extend_from_str("use ");
+        for s in m.split(b'/'), i in 0.. {
+            if i != 0 { text.extend_from_str("::") };
+            text.extend_from_slice(s)
+        };
+        text.extend_from_str("::{};\n")
+    };
+    if !named { return doc.copied() };
+    dir.push(b'/');
+    dir.append(&mut own);
+    dir.extend_from_str(".weir");
+    Document { uri: uri_of(&dir), path: dir, text: Text::new(text), version: None, seq: 0 }
+}
+
+fn program(
+    root: &Document,
+    doc: &Document,
+    docs: &Mutex<Documents>,
+    stop: &Stop,
+) -> Result<Program, Not> with Alloc {alloc: tail} portable, Files, Lock portable, Panic {
+    let cx = Cx::new();
+    let read: Buf<Read> = Buf::new();
+    let unjudged: Mutex<Buf<String>> = mutex(Buf::new());
+    let path: Buf<u8> = Buf::from_slice(root.path.strip_prefix(b"/") ?? &root.path[..]);
+    {
+        with Alone;
+        with Ended(stop);
+        with Opened(root, docs, &mut read);
+        with Every;
+        with Without(&unjudged);
+        with Halted;
+        judged(&mut cx, &path, Bodies::Every).is_some()
+    };
+    if stop.asked().is_some() { return Err(Not::Ended) };
+    if let Some(d) = cx.faults.iter().find(|d| d.severity == Severity::Error) {
+        let (name, at) = (&cx.hir.sources.at(d.at.file).name, cx.hir.sources.loc(d.at));
+        let why = String::from_fmt(f"/{name}:{at.line}: {d.code}: {d.text}");
+        return Err(Not::Broken(why))
+    };
+    // A name in what was left out would be missed, before the rename and after it alike.
+    if let Some(what) = unjudged.with_lock(|all| all.first().map(|w| w.clone())) {
+        return Err(
+            Not::Because(
+                String::from_fmt(
+                    f"not every name of the program is resolved: {what} is not understood yet",
+                ),
+            ),
+        )
+    };
+    let own = doc.path.strip_prefix(b"/") ?? &doc.path[..];
+    for file in 0..u32::try_from(cx.hir.sources.count()).expect("few files") {
+        if cx.hir.sources.at(file).name.as_bytes() == own { return Ok(Program { cx, file }) }
+    };
+    Err(Not::Because(String::from_str("this file is not among the modules of its package")))
+}
+
+fn subject(p: &Program, doc: &Document, at: Position, word: &[u8]) -> Result<Subject, Not> with
+    Alloc {alloc: tail} portable,
+    Files,
+    Panic,
+{
+    let nothing = || {
+        if word.is_empty() {
+            Not::Because(String::from_str("there is no name to rename at this position"))
+        } else {
+            Not::Because(
+                String::from_fmt(
+                    f"`{word}` names no declaration here: a keyword, a literal or a built-in form is not renamed",
+                ),
+            )
+        }
+    };
+    let Some(byte) = doc.text.offset(at) else { return Err(nothing()) };
+    if word == b"self" { return Err(nothing()) };
+    let Some(u) = p.cx.uses.at(p.file, byte) else {
+        return local(p, doc, byte) ?? return Err(nothing())
+    };
+    let old: Buf<u8> = Buf::from_slice(p.cx.hir.sources.slice(u.at));
+    let Some(to) = declared(&p.cx, u.of) else {
+        return Err(
+            Not::Because(String::from_fmt(f"`{old}` is built in: it has no declaration to rename")),
+        )
+    };
+    // An import's other name for it, or a module.
+    if u.of is Target::Module(_) || p.cx.hir.sources.slice(to) != old.as_bytes() {
+        return local(p, doc, byte) ?? return Err(nothing())
+    };
+    if p.cx.hir.sources.at(to.file).library {
+        return Err(
+            Not::Because(String::from_fmt(f"`{old}` is declared in std, which is read-only")),
+        )
+    };
+    let path = path_of(&p.cx.hir.sources.at(to.file).name);
+    if package(&path) != package(&doc.path) {
+        return Err(
+            Not::Because(
+                String::from_fmt(
+                    f"`{old}` is declared in {path}, outside this document's package: a dependency is read-only",
+                ),
+            ),
+        )
+    };
+    let places: Buf<Place> = Buf::new();
+    places.push(to);
+    for &q in &p.cx.uses.of(u.of) {
+        if q != to && p.cx.hir.sources.slice(q) == old.as_bytes() { places.push(q) }
+    };
+    Ok(Subject { at: u.at, old, places, of: Some(u.of) })
+}
+
+// What the document's own scopes say of the name at `byte`.
+fn local(p: &Program, doc: &Document, byte: u32) -> Option<Result<Subject, Not>> with
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    let m = Module::of(doc);
+    let (tree, src) = (&m.source.tree, m.text.as_bytes());
+    let (_, t) = path_to(tree, byte);
+    let t = t?;
+    let names = Locals::read(tree, src);
+    let b = names.binder(t)?;
+    // The quote of a label is no part of its name.
+    let place = |t| {
+        let quote = if tree.text(src, t).starts_with(b"'") { 1 } else { 0 };
+        Place { file: p.file, lo: tree.lo(t) + quote, hi: tree.hi(t) }
+    };
+    let places: Buf<Place> = Buf::new();
+    places.push(place(b));
+    for &u in &names.uses(b) { if u != b { places.push(place(u)) } };
+    let old = Buf::from_slice(p.cx.hir.sources.slice(place(b)));
+    Some(Ok(Subject { at: place(t), old, places, of: None }))
+}
+
+// The places of `s` as they will be written, in the order of the text: a field written `{ x }` names
+// the local too, so the name that stays is spelled out beside it.
+fn rewrites(cx: &Cx, s: &Subject, to: &[u8]) -> Buf<Rewrite> with Alloc, Panic {
+    let out: Buf<Rewrite> = Buf::new();
+    for &at in &s.places {
+        let is_field = s.of is Some(Target::Field(_, _, _));
+        let short = is_short(cx, at);
+        let text: Buf<u8> = Buf::new();
+        let name = 0usize;
+        if short && !is_field {
+            text.extend_from_slice(&s.old);
+            text.extend_from_str(": ");
+            name = text.len()
+        };
+        text.extend_from_slice(to);
+        if short && is_field {
+            text.extend_from_str(": ");
+            text.extend_from_slice(&s.old)
+        };
+        out.push(Rewrite { at, text, name: u32::try_from(name).expect("a name is short") })
+    };
+    out.sort_by_key(|r| (r.at.file, r.at.lo));
+    out
+}
+
+// Whether the name at `at` is a field and a local at once, `x` of `P { x }`.
+fn is_short(cx: &Cx, at: Place) -> Bool with Alloc, Panic {
+    let read = Source::read(&cx.hir.sources.at(at.file).text);
+    let tree = &read.tree;
+    let (path, t) = path_to(tree, at.lo);
+    let (Some(&n), Some(t)) = (path.last(), t) else { return false };
+    tree.kind(n) is Some(FieldInit | PatField)
+        && tree.lo(n) == tree.lo(t)
+        && tree.hi(n) == tree.hi(t)
+}
+
+fn rewritten(text: &[u8], all: &Buf<Rewrite>, file: u32) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let from = 0usize;
+    for r in all {
+        if r.at.file != file { continue };
+        out.extend_from_slice(&text[from..usize::from(r.at.lo)]);
+        out.extend_from_slice(&r.text);
+        from = usize::from(r.at.hi)
+    };
+    out.extend_from_slice(&text[from..]);
+    out
+}
+
+// Where each name of `all` is in the texts they make.
+fn moved(all: &Buf<Rewrite>, to: &[u8]) -> Buf<Place> with Alloc, Panic {
+    let out: Buf<Place> = Buf::new();
+    let size = |n: usize| u32::try_from(n).expect("a text is under 4 GiB");
+    let (file, grown, cut) = (u32::MAX, 0u32, 0u32);
+    for r in all {
+        if r.at.file != file {
+            file = r.at.file;
+            grown = 0;
+            cut = 0
+        };
+        let lo = r.at.lo + grown - cut + r.name;
+        out.push(Place { file, lo, hi: lo + size(to.len()) });
+        grown += size(r.text.len());
+        cut += r.at.hi - r.at.lo
+    };
+    out
+}
+
+// Whether the names at `places`, and no others, name one declaration of `q`.
+fn same(q: &Program, doc: &Document, s: &Subject, places: &Buf<Place>, to: &[u8]) -> Bool with
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    let first = places[0];
+    let found: Buf<Place> = Buf::new();
+    if s.of.is_none() {
+        let Some(Ok(Subject { places, .. })) = local(q, doc, first.lo) else { return false };
+        found = places
+    } else {
+        let field = s.of is Some(Target::Field(_, _, _));
+        // Of a name that is a field and a local, the one that was renamed.
+        let u = q.cx.uses.rows.iter().find(|u| {
+            u.at == first && (u.of is Target::Field(_, _, _)) == field
+        });
+        let Some(&u) = u else { return false };
+        if let Some(d) = declared(&q.cx, u.of) { found.push(d) };
+        for &p in &q.cx.uses.of(u.of) {
+            if found[0] != p && q.cx.hir.sources.slice(p) == to { found.push(p) }
+        }
+    };
+    found.sort_by_key(|p| (p.file, p.lo));
+    found.len() == places.len() && found.iter().zip(places.iter()).all(|(a, b)| *a == *b)
+}
+
+fn path_of(name: &String) -> Buf<u8> with Alloc {
+    let path: Buf<u8> = Buf::from_slice(b"/");
+    path.extend_from_slice(name.as_bytes());
+    path
+}

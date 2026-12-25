@@ -1,0 +1,198 @@
+// `textDocument/inlayHint`: the type of a `let` written without one, after its name, and the row of a
+// closure given where an `Fn` bound is, before its body. A program checked gives them for its text;
+// of a later text that is not checked yet, or that a fault keeps from being, each is still shown
+// where its whole `let` or closure is as it was. So is the type of any expression.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use std::test::{assert_eq};
+use elab::cx::{Cx};
+use elab::show::{shown};
+use elab::typed::{Typed, closure_rows, types_of};
+use elab::types::{TyId};
+use lsp::answer::{Hint};
+use lsp::document::{Document};
+use lsp::source::{Source};
+use lsp::text::{Change, Range, Text};
+use surface::token::{Ident, Sym};
+use surface::tree::{Id, Kind, Tree};
+
+// The hints of a text that was checked.
+pub struct Hinted {
+    text: Text,
+    rows: Buf<Row>,
+    // The bytes of each expression that has a type, and of each name a `let` binds without one, in
+    // order, and the type's row in `types`.
+    typed: Buf<(u32, u32, u32)>,
+    types: Buf<String>,
+}
+
+struct Row {
+    // The bytes of what must be unchanged for it to hold.
+    lo: u32,
+    hi: u32,
+    at: u32,
+    label: String,
+    // Whether a space sets it off from what is before it.
+    apart: Bool,
+}
+
+impl Hinted {
+    // Of `doc`, the first file of the program that `cx` elaborated.
+    pub fn of(cx: &Cx, doc: &Document) -> Hinted with Alloc, Panic {
+        let source = Source::read(doc.text.as_bytes());
+        let tree = &source.tree;
+        let types = types_of(cx, 0);
+        let rows: Buf<Row> = Buf::new();
+        let names: Buf<Typed> = Buf::new();
+        for &(stmt, name, init) in &untyped_lets(tree) {
+            let (lo, hi) = (tree.lo(init), tree.hi(init));
+            let Some(t) = at(&types, lo, hi) else { continue };
+            names.push(Typed { lo: tree.lo(name), hi: tree.hi(name), ty: t.ty });
+            let label = String::from_fmt(f": {shown(cx, t.ty)}");
+            rows.push(Row { lo: tree.lo(stmt), hi, at: tree.hi(name), label, apart: false })
+        };
+        for (lo, hi, label) in closure_rows(cx, &types).into_iter() {
+            let Some(at) = before_body(tree, lo, hi) else { continue };
+            rows.push(Row { lo, hi, at, label, apart: true })
+        };
+        rows.sort_by_key(|r| r.at);
+        let texts: Buf<String> = Buf::new();
+        let row_of: HashMap<TyId, u32> = HashMap::new();
+        let typed: Buf<(u32, u32, u32)> = Buf::with_capacity(types.len() +| names.len());
+        for t in types.iter().chain(names.iter()) {
+            let row = row_of.get(&t.ty).copied() ?? {
+                let row: u32 = texts.len().wrap();
+                texts.push(String::from_fmt(f"{shown(cx, t.ty)}"));
+                row_of.insert(t.ty, row);
+                row
+            };
+            typed.push((t.lo, t.hi, row))
+        };
+        typed.sort();
+        Hinted { text: doc.text.copied(), rows, typed, types: texts }
+    }
+
+    // The type of bytes `lo..hi` of `now`, the document's text, where that text had one.
+    pub fn type_of(&self, now: &Text, lo: u32, hi: u32) -> Option<&String> {
+        let (lo, hi) = Change::between(self.text.as_bytes(), now.as_bytes()).back(lo, hi)?;
+        let i = self.typed.partition_point(|t| (t.0, t.1) < (lo, hi));
+        let &(a, b, row) = self.typed.as_slice().get(i)?;
+        if (a, b) == (lo, hi) { self.types.as_slice().get(usize::from(row)) } else { None }
+    }
+
+    // Those of `now`, the document's text, within `within`.
+    pub fn within(&self, now: &Text, within: Range) -> Buf<Hint> with Alloc, Panic {
+        let change = Change::between(self.text.as_bytes(), now.as_bytes());
+        let ((cut, _), (put, end)) = (change.old_middle(), change.new_middle());
+        let (from, to) = (now.offset_or_end(within.start), now.offset_or_end(within.end));
+        let out: Buf<Hint> = Buf::new();
+        for r in &self.rows {
+            let Some((lo, _)) = change.forth(r.lo, r.hi) else { continue };
+            if lo < from || to < lo { continue };
+            // What is written at the end of a closure is of its body.
+            if r.apart && r.hi == cut && put < end { continue };
+            out.push(Hint {
+                position: now.position(lo +% (r.at -% r.lo)),
+                label: r.label.clone(),
+                padding_left: r.apart,
+            })
+        };
+        out
+    }
+}
+
+// The type of the expression at `lo..hi`.
+fn at(types: &Buf<Typed>, lo: u32, hi: u32) -> Option<Typed> {
+    let i = types.partition_point(|t| (t.lo, t.hi) < (lo, hi));
+    let t = types.as_slice().get(i)?;
+    if t.lo == lo && t.hi == hi { Some(*t) } else { None }
+}
+
+// The `let`s that bind one name without a type: the statement, the name, and its value.
+fn untyped_lets(tree: &Tree) -> Buf<(Id, Id, Id)> with Alloc, Panic {
+    let out: Buf<(Id, Id, Id)> = Buf::new();
+    for k in 0..tree.end(tree.root()).0 {
+        let n = Id(k);
+        if !tree.is(n, Kind::StmtLet) { continue };
+        // `let`, the name, `=`.
+        let name: Option<Id> = None;
+        let words = 0usize;
+        for t in tree.leaves(n) {
+            let Some(tok) = tree.tok(t) else { continue };
+            if tok.is_trivia() { continue };
+            words += 1;
+            match (words, tok) {
+                (1, _) => (),
+                (2, Ident(_)) => name = Some(t),
+                (3, Sym(Assign)) => break,
+                _ => {
+                    name = None;
+                    break
+                },
+            }
+        };
+        let init: Option<Id> = None;
+        for c in tree.nodes(n) { init = Some(c) };
+        if let (Some(name), Some(init)) = (name, init) { out.push((n, name, init)) }
+    };
+    out
+}
+
+// The byte after what is written before the body of the closure at `lo..hi`.
+fn before_body(tree: &Tree, lo: u32, hi: u32) -> Option<u32> with Panic {
+    for k in 0..tree.end(tree.root()).0 {
+        let n = Id(k);
+        if !tree.is(n, Kind::ExprClosure) || tree.lo(n) != lo || tree.hi(n) != hi { continue };
+        let body: Option<Id> = None;
+        for c in tree.nodes(n) { body = Some(c) };
+        let end: Option<u32> = None;
+        for t in tree.leaves(n) {
+            if body?.0 <= t.0 { break };
+            if let Some(tok) = tree.tok(t) { if !tok.is_trivia() { end = Some(tree.hi(t)) } }
+        };
+        return end
+    };
+    None
+}
+
+#[test]
+fn a_hint_holds_while_its_let_is_unchanged() with Alloc, Panic {
+    let row = |lo, hi, at, label: Str| Row {
+        lo,
+        hi,
+        at,
+        label: String::from_str(label),
+        apart: false,
+    };
+    let of = |s: Str| Text::new(Buf::from_slice(s.as_bytes()));
+    let rows: Buf<Row> = Buf::new();
+    rows.push(row(0, 9, 5, ": Int"));
+    rows.push(row(11, 20, 16, ": Bool"));
+    let typed: Buf<(u32, u32, u32)> = Buf::new();
+    typed.push((8, 9, 1));
+    typed.push((19, 20, 0));
+    let types: Buf<String> = Buf::new();
+    types.push(String::from_str("Bool"));
+    types.push(String::from_str("Int"));
+    let h = Hinted { text: of("let a = 1; let b = c;"), rows, typed, types };
+    let shown = |now: Str| {
+        let out = String::new();
+        let now = of(now);
+        for x in &h.within(&now, now.range(0, 99)) {
+            out.push_fmt(f"{x.position.character}{x.label} ")
+        };
+        out
+    };
+    assert_eq(shown("let a = 1; let b = c;").as_bytes(), b"5: Int 16: Bool ");
+    assert_eq(shown("let a = 1; x; let b = c;").as_bytes(), b"5: Int 19: Bool ");
+    assert_eq(shown("let a = 2; let b = c;").as_bytes(), b"16: Bool ");
+    let now = of("let a = 23; let b = c;");
+    let typed = |lo, hi| match h.type_of(&now, lo, hi) {
+        Some(t) => t.as_bytes(),
+        None => b"-",
+    };
+    assert_eq(typed(8, 10), b"-");
+    assert_eq(typed(20, 21), b"Bool");
+    assert_eq(typed(19, 21), b"-")
+}

@@ -1,0 +1,375 @@
+// Which binder each name of a file means, read off its tree alone (docs/surface.md §11 "Scopes"):
+// locals, parameters, type and region parameters, named capabilities and loop labels. A name no
+// binder in scope has is an item's, a member's or no name of this file's, and is not here.
+//
+// The walk reads the tree in order, so a binder is in scope for what comes after it, and each form
+// that binds for a part only (a loop's body, a `match`'s arm) cuts the scope back at its end. A file
+// with errors is read as far as it parsed.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::source::{Source};
+use surface::token::{Ident, Kw, Label, Sym, Tok};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+
+// A name written, and the token that binds it: its own for a binder.
+struct Name: copy {
+    at: Id,
+    binder: Id,
+}
+
+// A binder in scope from byte `from` on.
+pub struct Bound: copy {
+    pub at: Id,
+    pub from: u32,
+}
+
+pub struct Locals {
+    // In the order of the file.
+    names: Buf<Name>,
+}
+
+struct Walk {
+    tree: &Tree,
+    src: &[u8],
+    scope: Buf<Bound>,
+    names: Buf<Name>,
+    // Where the walk stops to say what is in scope; `None` to read the whole file.
+    stop: Option<u32>,
+}
+
+impl Locals {
+    pub fn read(tree: &Tree, src: &[u8]) -> Locals with Alloc, Panic {
+        let w = Walk { tree, src, scope: Buf::new(), names: Buf::new(), stop: None };
+        w.inside(tree.root());
+        let Walk { names, .. } = w;
+        names.sort_by(|a, b| a.at.0 < b.at.0);
+        Locals { names }
+    }
+
+    // The token that binds the name at token `t`.
+    pub fn binder(&self, t: Id) -> Option<Id> with Panic {
+        let i = self.names.binary_search_by_key(&t.0, |n| n.at.0).ok()?;
+        Some(self.names[i].binder)
+    }
+
+    // Every token that names what token `binder` binds, that one among them, in order.
+    pub fn uses(&self, binder: Id) -> Buf<Id> with Alloc {
+        let out: Buf<Id> = Buf::new();
+        for n in &self.names { if n.binder == binder { out.push(n.at) } };
+        out
+    }
+}
+
+// The binders in scope at byte `at`, the innermost last.
+pub fn in_scope(tree: &Tree, src: &[u8], at: u32) -> Buf<Bound> with Alloc, Panic {
+    let w = Walk { tree, src, scope: Buf::new(), names: Buf::new(), stop: Some(at) };
+    w.inside(tree.root());
+    let Walk { scope, .. } = w;
+    scope
+}
+
+impl Walk {
+    // Reads the parts of `n` in order. A form that binds for itself alone keeps its scope at the
+    // place the walk stops in.
+    fn inside(&mut self, n: Id) with Alloc, Panic {
+        let depth = self.scope.len();
+        match self.tree.kind(n) {
+            Some(StmtLet | LetCond) => self.bind_after(n),
+            Some(StmtWith) => self.bind_after(n),
+            Some(ExprFor | ExprWith | ExprPar | ExprFieldLoop) => self.bind_for_body(n),
+            Some(ExprIf | ExprWhile) => self.bind_for_first(n, depth),
+            Some(_) => for c in self.tree.parts(n) { if self.part(n, c) { return } },
+            None => (),
+        };
+        if self.stops_in(n) { return };
+        if self.tree.kind(n).is_some_and(|k| cuts(k)) { self.scope.truncate(depth) }
+    }
+
+    // Whether the walk ends in `n`, whose last part an open `{` or an error may leave without an end.
+    fn stops_in(&self, n: Id) -> Bool with Panic {
+        let Some(at) = self.stop else { return false };
+        let (lo, hi) = (self.tree.lo(n), self.tree.hi(n));
+        lo < at && (at < hi || at == hi && !self.is_closed(n))
+    }
+
+    // Whether `n` ends with its `}`: a place at its end is outside it.
+    fn is_closed(&self, n: Id) -> Bool with Panic {
+        match self.tree.last(n) {
+            Some(h) => self.tree.tok(h.tok) is Some(Sym(RBrace)),
+            None => false,
+        }
+    }
+
+    // Reads part `c` of `n`; whether the walk ends there.
+    fn part(&mut self, n: Id, c: Id) -> Bool with Alloc, Panic {
+        if let Some(at) = self.stop { if at <= self.tree.lo(c) { return true } };
+        match self.tree.form(c) {
+            Leaf(t) => self.leaf(n, c, t),
+            Node(Pattern) => self.pattern(c),
+            Node(_) => {
+                self.inside(c);
+                if self.stops_in(c) { return true }
+            },
+        };
+        false
+    }
+
+    // A token of `n` itself: a name it binds, or one it uses.
+    fn leaf(&mut self, n: Id, t: Id, tok: Tok) with Alloc, Panic {
+        let Some(k) = self.tree.kind(n) else { return };
+        match tok {
+            Label => if k is ExprBreak | ExprContinue { self.used(t) } else { self.bind(t) },
+            Ident(_) | Kw(SelfValue) => {
+                let before = self.beside(t, false);
+                // A member's name, or a path's past its first.
+                if before is Some(Sym(ColonColon | Dot)) { return };
+                let named = self.beside(t, true) is Some(Sym(Colon));
+                match k {
+                    Param | TParam | Recv | Arm => self.bind(t),
+                    // Another parameter's type may name it: `f: held(g) fn()`.
+                    OpParam if named => self.bind(t),
+                    FieldInit | PatField | BoundOpKind if named => (),
+                    RowAtom if named => self.bind(t),
+                    FnRParams => self.bind(t),
+                    Clause if before is Some(Kw(Cont)) => self.bind(t),
+                    Finally if before is Some(Sym(LBracket)) => self.bind(t),
+                    // `x.[f]`: the field that `f` stands for.
+                    ExprReflectField => self.used(t),
+                    _ if declares(k) => (),
+                    _ => self.used(t),
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // The token before or after `t` that is no trivia.
+    fn beside(&self, t: Id, after: Bool) -> Option<Tok> with Panic {
+        let i = t.0;
+        loop {
+            if after { i += 1 } else if i == 0 { return None } else { i -= 1 };
+            if self.tree.len() <= usize::from(i) { return None };
+            if let Leaf(tok) = self.tree.form(Id(i)) { if !tok.is_trivia() { return Some(tok) } }
+        }
+    }
+
+    // A form whose names are bound once the rest of it is read: `let x = x + 1;`.
+    fn bind_after(&mut self, n: Id) with Alloc, Panic {
+        for c in self.tree.nodes(n) {
+            if !self.tree.is(c, Kind::Pattern) && self.part(n, c) { return }
+        };
+        if let Some(at) = self.stop { if at < self.tree.hi(n) { return } };
+        self.bind_heads(n)
+    }
+
+    // A form whose names are bound in its block: a loop's, and `with c = H { … }`.
+    fn bind_for_body(&mut self, n: Id) with Alloc, Panic {
+        let body = self.last_block(n);
+        for c in self.tree.nodes(n) {
+            if Some(c) == body { self.bind_heads(n) };
+            if !self.tree.is(c, Kind::Pattern) && self.part(n, c) { return }
+        }
+    }
+
+    fn last_block(&self, n: Id) -> Option<Id> with Panic {
+        let last: Option<Id> = None;
+        for c in self.tree.nodes(n) { if self.tree.is(c, Kind::Block) { last = Some(c) } };
+        last
+    }
+
+    // An `if let`'s and a `while let`'s names are of the block after the condition.
+    fn bind_for_first(&mut self, n: Id, depth: usize) with Alloc, Panic {
+        for c in self.tree.parts(n) {
+            if self.part(n, c) { return };
+            if self.tree.is(c, Kind::Block) { self.scope.truncate(depth) }
+        }
+    }
+
+    // Binds the names a form writes itself: those of its patterns, and a name before `=`, `in`, `:`
+    // or `;`. A `par`'s first name is the capability it uses.
+    fn bind_heads(&mut self, n: Id) with Alloc, Panic {
+        for c in self.tree.parts(n) {
+            match self.tree.form(c) {
+                Node(Pattern) => self.pattern(c),
+                Leaf(Label) => self.bind(c),
+                Leaf(Ident(_)) => {
+                    let binds = match self.beside(c, true) {
+                        Some(Sym(Assign | Colon | Semi)) | Some(Kw(In)) => true,
+                        _ => false,
+                    };
+                    if binds {
+                        self.bind(c)
+                    } else if self.beside(c, false) is Some(Sym(LBracket)) {
+                        self.used(c)
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // The names pattern `p` binds. One name alone is a binder where it starts as a local does, else
+    // a variant or a `const`.
+    fn pattern(&mut self, p: Id) with Alloc, Panic {
+        let t = self.tree;
+        for c in t.nodes(p) { self.pattern(c) };
+        if !(t.kind(p) is Some(PatternAlt | PatField)) { return };
+        let first = t.parts(p).next();
+        let Some(first) = first else { return };
+        if t.tok(first) is Some(Sym(LBracket)) { return self.any_variant(p) };
+        if !(t.tok(first) is Some(Ident(_))) { return };
+        let alone = t.parts(p).count() == 1;
+        let at = self.beside(first, true) is Some(Sym(At));
+        let lower = t.text(self.src, first).first().is_some_and(
+            |c| *c in b'a'..=b'z' || *c == b'_',
+        );
+        if (alone || at) && lower { self.bind(first) }
+    }
+
+    // `[v](a)`: the variant that `v` stands for, its payload bound. An array's parts are patterns of
+    // their own, and it writes no name itself.
+    fn any_variant(&mut self, p: Id) with Alloc, Panic {
+        for c in self.tree.tokens(p) {
+            if !(self.tree.tok(c) is Some(Ident(_))) { continue };
+            if self.beside(c, false) is Some(Sym(LBracket)) { self.used(c) } else { self.bind(c) }
+        }
+    }
+
+    fn bind(&mut self, t: Id) with Alloc, Panic {
+        if self.tree.text(self.src, t) == b"_" { return };
+        self.scope.push(Bound { at: t, from: self.tree.hi(t) });
+        self.names.push(Name { at: t, binder: t })
+    }
+
+    fn used(&mut self, t: Id) with Alloc, Panic {
+        let name = self.tree.text(self.src, t);
+        let (tree, src) = (self.tree, self.src);
+        let found = self.scope.iter().rfind(|b| tree.text(src, b.at) == name).map(|b| b.at);
+        if let Some(binder) = found { self.names.push(Name { at: t, binder }) }
+    }
+}
+
+// Whether what a form binds is in scope in it alone.
+fn cuts(k: Kind) -> Bool {
+    k.is_blocklike()
+        || k is Block
+            | ExprClosure
+            | Arm
+            | Fn
+            | ImplMethod
+            | TraitMethod
+            | Clause
+            | Finally
+            | Op
+            | Extern
+            | Kind::Static
+            | Struct
+            | Enum
+            | Effect
+            | Handler
+            | Trait
+            | Impl
+            | BuiltinType
+            | Ty
+}
+
+// Whether the names such a node writes itself are of the member it declares, or of one it reaches
+// by its type.
+fn declares(k: Kind) -> Bool {
+    k is Use
+        | UseList
+        | UseAlias
+        | Fn
+        | ImplMethod
+        | TraitMethod
+        | Clause
+        | Op
+        | Extern
+        | Kind::Static
+        | Struct
+        | Enum
+        | Variant
+        | Effect
+        | Handler
+        | Trait
+        | ImplName
+        | LimitItem
+        | RowItem
+        | Const
+        | AssocType
+        | AssocRow
+        | AssocArg
+        | BuiltinType
+        | Attr
+        | HandlerAttr
+        | ItemAttr
+        | ExprField
+        | ExprMethodCall
+}
+
+// What each name of `src` that some binder has means: `name@line` of the use and of the binder.
+fn shown(src: &[u8]) -> String with Alloc, Panic {
+    let s = Source::read(src);
+    let l = Locals::read(&s.tree, src);
+    let out = String::new();
+    let line = |t: Id| src[..usize::from(s.tree.lo(t))].count(b"\n") + 1;
+    for n in &l.names {
+        if n.at != n.binder {
+            out.push_fmt(f"{s.tree.text(src, n.at)}{line(n.at)}:{line(n.binder)} ")
+        }
+    };
+    out
+}
+
+#[test]
+fn a_name_means_the_innermost_binder_before_it() with Alloc, Panic {
+    let src = b"fn f<T>(x: T, n: Int) -> T with a: Alloc {
+    let x = g(x, n);
+    let (y, z) = {
+        let x = 1;
+        (x, a)
+    };
+    match o {
+        Some(x) if x == y => x,
+        None => h(x),
+    };
+    'l: for i in 0..n {
+        if let Some(n) = p(i) { break 'l } else { q(n) }
+    };
+    v.map(|x| x.x +% P { x, z: y }.n);
+    x
+}
+";
+    assert_eq(
+        shown(src).as_bytes(),
+        b"T1:1 T1:1 x2:1 n2:1 x5:4 a5:1 x8:8 y8:3 x8:8 x9:2 n11:1 i12:11 'l12:11 n12:1 x14:14 x14:14 y14:3 x15:2 ",
+    )
+}
+
+#[test]
+fn a_reflected_variant_and_field_are_names() with Alloc, Panic {
+    let src = b"fn f(s: &S) {
+    comptime for v in variants::<S>() {
+        match s {
+            [v](a) => {
+                comptime for f in v.fields() { let x: &f = &a.[f]; }
+            },
+            [p, .., q] => p,
+        }
+    }
+}
+";
+    assert_eq(shown(src).as_bytes(), b"s3:1 v4:2 v5:2 f5:5 a5:4 f5:5 p7:7 ")
+}
+
+#[test]
+fn an_unfinished_line_has_what_is_before_it() with Alloc, Panic {
+    let src = b"fn f(n: Int) {\n    let a = 1;\n    let b = a.\n    let c = 2;\n}\n";
+    let at = u32::try_from(src.find(b"a.").expect("there") + 2).expect("small");
+    let s = Source::read(src);
+    let names = String::new();
+    for b in &in_scope(&s.tree, src, at) { names.push_fmt(f"{s.tree.text(src, b.at)} ") };
+    assert_eq(names.as_bytes(), b"n a ")
+}

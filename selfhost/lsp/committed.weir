@@ -1,0 +1,167 @@
+// The interfaces the modules of a package commit (docs/core.md R-Interface): the `.iface` of each file
+// that was checked against what its `pub` items' entries are.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Program};
+use check::entries::{Entries};
+use check::entries;
+use diag::{Diagnostic};
+use lsp::document::{Document};
+use lsp::library::{Files, package};
+use place::{Place, Sources};
+use tool::iface_text::{Change, Entry, Holds, Sort, diff};
+
+const RULE: Str = "R-Interface";
+
+// An entry as the checker tells it, `at` the number of its item's place.
+pub struct Published {
+    entry: Entry,
+    at: u32,
+}
+
+pub struct Publication {
+    pub items: Buf<Published>,
+    // Whether the check that tells them came to its end.
+    pub whole: Bool,
+}
+
+impl Publication {
+    pub fn new() -> Publication with Alloc {
+        Publication { items: Buf::new(), whole: false }
+    }
+}
+
+// Keeps the entries of the `pub` items; what one lacks is told before it.
+pub handler Publishing(to: &mut Buf<Published>, mut lacks: Option<Buf<u8>>) for Entries with Alloc {
+    fn entry(sort, name, public, header, lines, at) {
+        let lacks = self.lacks.take();
+        if !public { return };
+        let sort = match sort {
+            entries::Sort::Fn => Sort::Fn,
+            entries::Sort::Const => Sort::Const,
+            entries::Sort::Handler => Sort::Handler,
+            entries::Sort::Drop => Sort::Drop,
+        };
+        let entry = Entry {
+            sort,
+            public,
+            name: Buf::from_slice(name),
+            header: Buf::from_slice(header),
+            lines: Buf::from_slice(lines),
+            at: Place { file: 0, lo: 0, hi: 0 },
+            lacks,
+        };
+        self.to.push(Published { entry, at })
+    }
+    fallible fn asks_types(_to) {}
+    fallible fn typed(_at, _ty, _calls) {}
+    fallible fn lacking(what, _name) {
+        if self.lacks.is_none() { self.lacks = Some(Buf::from_slice(what.as_bytes())) }
+    }
+}
+
+// The file that commits the interface of the module at `path`.
+fn iface_of(path: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::from_slice(path.strip_suffix(b".weir") ?? path);
+    out.extend_from_str(".iface");
+    out
+}
+
+// How what the first `files` of `sources`, of the program of `doc`, commit differs from `all`, what
+// `prog` publishes; what of that is not known is added to `lacking`. `broken`: another error was
+// found.
+pub fn committed(
+    doc: &Document,
+    sources: &Sources,
+    files: usize,
+    prog: &Program,
+    all: Publication,
+    broken: Bool,
+    lacking: &mut Buf<String>,
+) -> Buf<Diagnostic> with Alloc, Files, Panic {
+    let pubs: Buf<Entry> = Buf::new();
+    let Publication { items, .. } = all;
+    for p in items.into_iter() {
+        let Published { entry, at } = p;
+        entry.at = prog.places.get(at) ?? continue;
+        pubs.push(entry)
+    };
+    pubs.sort_by(|a, b| a.header.as_bytes() < b.header.as_bytes());
+    let found: Buf<Diagnostic> = Buf::new();
+    let own = package(&doc.path);
+    for file in 0..files.wrap::<u32>() {
+        let s = sources.at(file);
+        if s.library || !s.name.as_bytes().ends_with(b".weir") { continue };
+        let path: Buf<u8> = Buf::from_slice(b"/");
+        path.extend_from_slice(s.name.as_bytes().strip_prefix(b"/") ?? s.name.as_bytes());
+        let of = package(&path);
+        if of.is_none() { continue };
+        // A package is blessed from any of its files, a dependency from its own.
+        let from = if of == own { &doc.path } else { &path };
+        let bless = String::from_fmt(f"`weir interface --bless {from}` rewrites it");
+        let top = Place { file, lo: 0, hi: if s.text.is_empty() { 0 } else { 1 } };
+        differs(&path, top, &pubs, &bless, &mut found, lacking)
+    };
+    // Beside another error the program is being edited, and is blessed again after.
+    if broken && 1 < found.len() {
+        let m = f"{found.len()} differences from committed `.iface` files, the first here: each is reported once no other error is";
+        let one = Diagnostic::error(RULE, found[0].at, m);
+        found.clear();
+        found.push(one)
+    };
+    found
+}
+
+// Adds to `found` how what the module at `path` commits differs from those of `all` that are its,
+// `top` being its start.
+fn differs(
+    path: &Buf<u8>,
+    top: Place,
+    all: &Buf<Entry>,
+    bless: &String,
+    found: &mut Buf<Diagnostic>,
+    lacking: &mut Buf<String>,
+) with Alloc, Files, Panic {
+    let pubs: Buf<&Entry> = Buf::new();
+    for e in all { if e.at.file == top.file { pubs.push(e) } };
+    let iface = iface_of(path);
+    let Some(text) = Files.text(&iface) else {
+        if !pubs.is_empty() { found.push(missing(top, &iface, pubs.len(), bless)) };
+        return
+    };
+    let d = diff(&text, Holds::Pub, &pubs);
+    for b in &d.malformed { found.push(Diagnostic::error(RULE, top, f"`{iface}` {b}; {bless}")) };
+    for h in &d.hunks {
+        // The lines the checker finds of an entry are not all right yet, its header is.
+        if h.change is Change::Changed(_) | Change::Unread(_, _) {
+            lacking.push(String::from_fmt(f"the lines of the interface in `{h.name}`"));
+            continue
+        };
+        let e: Option<&Entry> = if let Some(i) = h.of { Some(*&pubs[i]) } else { None };
+        let at = top;
+        if let Some(e) = e {
+            at = e.at;
+            // A `const`'s header ends in its value, which is not always found.
+            if let Some(what) = &e.lacks {
+                if h.change is Change::Signature(_) {
+                    lacking.push(String::from_fmt(f"{what} in `{h.name}`"));
+                    continue
+                }
+            }
+        };
+        found.push(Diagnostic::error(RULE, at, f"{h.told(&iface, path)}; {bless}"))
+    }
+}
+
+fn missing(top: Place, iface: &[u8], pubs: usize, bless: &String) -> Diagnostic with Alloc {
+    let items = if pubs == 1 {
+        String::from_str("the file's `pub` item")
+    } else {
+        String::from_fmt(f"the file's {pubs} `pub` items")
+    };
+    Diagnostic::error(
+        RULE,
+        top,
+        f"`{iface}` is missing: it commits the interfaces of {items}; {bless}",
+    )
+}

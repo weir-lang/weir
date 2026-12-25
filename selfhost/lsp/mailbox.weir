@@ -1,0 +1,124 @@
+// What one task leaves for another, in order: a queue without a bound, so that who sends never
+// waits. The request loop must answer whatever a slow reader or a long check is doing, which
+// `std::sync::Channel`, whose sender waits for room, would not let it.
+use std::buf::{Buf};
+use std::sim::{Draws, world};
+use std::sync::{Notify};
+use std::task::{Tasks};
+use std::test::{assert_eq};
+use std::time::{Clock, Duration, sleep};
+
+struct Kept<T> {
+    items: Buf<T>,
+    closed: Bool,
+}
+
+pub struct Mailbox<T> {
+    kept: Mutex<Kept<T>>,
+    // One reader waits on it, and one notification is kept while it does not: a reader takes
+    // all there is, so it needs no more than to know that there is some.
+    bell: Notify,
+}
+
+// What a reader finds.
+pub enum Mail<T> {
+    // All that was sent since it last looked, at least one, in order.
+    Some(Buf<T>),
+    // Nothing came in the time given.
+    Quiet,
+    // The mailbox is closed and empty.
+    Closed,
+}
+
+impl<T: owned + portable + drops {Alloc}> Mailbox<T> {
+    pub fn new() -> Mailbox<T> with Alloc {
+        Mailbox { kept: mutex(Kept { items: Buf::new(), closed: false }), bell: Notify::new() }
+    }
+
+    // Leaves `x`; dropped where the mailbox is closed.
+    pub fn send(&self, x: T) with Tasks, Lock portable, Alloc {alloc: tail} portable {
+        let given = Some(x);
+        self.kept.with_lock(|k| {
+            if !k.closed { if let Some(x) = given.take() { k.items.push(x) } }
+        });
+        self.bell.notify_one()
+    }
+
+    // Nothing sent from now on is kept.
+    pub fn close(&self) with Tasks, Lock portable {
+        self.kept.with_lock(|k| { k.closed = true });
+        self.bell.notify_one()
+    }
+
+    // What there is now, without waiting.
+    pub fn look(&self) -> Mail<T> with Lock, Alloc {
+        self.kept.with_lock(|k| {
+            if !k.items.is_empty() {
+                Mail::Some(replace(&mut k.items, Buf::new()))
+            } else if k.closed {
+                Mail::Closed
+            } else {
+                Mail::Quiet
+            }
+        })
+    }
+
+    // Waits until there is something, or the mailbox is closed: never `Quiet`.
+    pub fn wait(&self) -> Mail<T> with Tasks, Lock portable, Alloc portable {
+        loop {
+            match self.look() {
+                Quiet => self.bell.notified(),
+                found => return found,
+            }
+        }
+    }
+
+    // As `wait`, for at most `d`.
+    pub fn wait_for(&self, d: Duration) -> Mail<T> with Tasks, Lock portable, Alloc portable {
+        let end = Clock.now() +| d.as_nanos();
+        loop {
+            match self.look() {
+                Quiet => (),
+                found => return found,
+            };
+            let left = end -| Clock.now();
+            if left <= 0 { return Mail::Quiet };
+            self.bell.notified_timeout(Duration::from_nanos(left));
+        }
+    }
+}
+
+#[test]
+fn a_reader_takes_all_there_is_in_order() with Alloc, Lock, Panic {
+    let sum = atomic(0);
+    let m: Mailbox<Int> = Mailbox::new();
+    world(0, Draws::Seed(1), || {
+        spawn(|| {
+            for i in 1..=3 {
+                m.send(i);
+                sleep(Duration::from_millis(5))
+            };
+            m.close()
+        });
+        loop {
+            match m.wait() {
+                Some(got) => for &x in &got { sum.store(sum.load(SeqCst) *% 10 +% x, SeqCst) },
+                Quiet => (),
+                Closed => break,
+            }
+        }
+    });
+    assert_eq(sum.load(SeqCst), 123)
+}
+
+#[test]
+fn a_wait_ends_when_its_time_is_over() with Alloc, Lock, Panic {
+    let m: Mailbox<Int> = Mailbox::new();
+    world(0, Draws::Seed(1), || {
+        assert_eq(m.wait_for(Duration::from_millis(4)) is Quiet, true);
+        assert_eq(Clock.now(), 4_000_000);
+        m.send(1);
+        assert_eq(m.wait_for(Duration::from_millis(4)) is Quiet, false);
+        assert_eq(Clock.now(), 4_000_000)
+    })
+}

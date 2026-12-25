@@ -1,0 +1,2556 @@
+// What the declarations a file reaches say its expressions are, without a check: a local by the type
+// it is written with or by its first value, a call by the result it is declared to have with what
+// its receiver and its arguments say of the callee's type parameters, a part of a pattern by what is
+// matched. What only inference would tell is `UNKNOWN`. So `e.` completes in a text that does not
+// parse, and before any check has ended.
+//
+// A type is a row of a table, its arguments a run of a second one. A type parameter of the file
+// itself is a type; one of a callee stands for what its `Env` holds.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{DeriveId, Id, Table};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::document::{Document, Documents};
+use lsp::library::{Files, InMemory};
+use lsp::scope::{From, Local, Scope, binding, declared_kind};
+use lsp::source::{name_of};
+use lsp::text::{Text};
+use lsp::world::{Node, OWN, UnitId, World, joined_path, split_path};
+use surface::token::{Ident, Kw, Sym};
+use surface::tree;
+use surface::tree::{Kind, Tree};
+use surface::word::{Word};
+
+// ---- types
+
+pub struct TyId(u32): copy;
+
+impl Id for TyId = DeriveId;
+impl Eq for TyId = DeriveEq;
+
+// What the declarations do not tell: it may be any type.
+pub const UNKNOWN: TyId = TyId(0);
+
+// Types in a row.
+pub struct Args: copy {
+    from: usize,
+    len: usize,
+}
+
+pub enum Decl: copy {
+    Item(Node),
+    // A type the compiler knows, by the name it has in every file.
+    Builtin(Str),
+}
+
+pub enum Ty: copy {
+    Unknown,
+    Named { decl: Decl, args: Args },
+    Ref { mutable: Bool, to: TyId },
+    Array(TyId),
+    Tuple(Args),
+    // `Self` in a trait: whatever implements it.
+    Implementor(Node),
+    // A type parameter of the file.
+    Param(Node),
+}
+
+// The types every file has without a `use`, each with the module of std that declares it, and so
+// its methods.
+pub const BUILTIN: [(Str, Str); 41] = [
+    ("Unit", "prelude"),
+    ("Int", "num"),
+    ("Bool", "prelude"),
+    ("Str", "str"),
+    ("Cont", "sched"),
+    ("Queue", "sched"),
+    ("Box", "prelude"),
+    ("Ref", "prelude"),
+    ("Ptr", "raw"),
+    ("Mem", "raw"),
+    ("Slice", "prelude"),
+    ("Rc", "prelude"),
+    ("Arc", "prelude"),
+    ("Arena", "prelude"),
+    ("Tracked", "prelude"),
+    ("Pool", "prelude"),
+    ("Gen", "prelude"),
+    ("Waker", "sched"),
+    ("Fd", "device"),
+    ("Mutex", "prelude"),
+    ("Slots", "sched"),
+    ("Simd", "simd"),
+    ("Mask", "simd"),
+    ("char", "char"),
+    ("i8", "num"),
+    ("i16", "num"),
+    ("i32", "num"),
+    ("i64", "num"),
+    ("isize", "num"),
+    ("u8", "num"),
+    ("u16", "num"),
+    ("u32", "num"),
+    ("u64", "num"),
+    ("usize", "num"),
+    ("f32", "math"),
+    ("f64", "math"),
+    ("Layout", "raw"),
+    ("ExitCode", "process"),
+    ("Option", "option"),
+    ("Result", "result"),
+    ("Atomic", "prelude"),
+];
+
+// The variants of the enums the compiler knows, which no file declares, each with its enum.
+pub const VARIANTS: [(Str, Str); 13] = [
+    ("IsaLevel", "Baseline"),
+    ("IsaLevel", "X86V2"),
+    ("IsaLevel", "X86V3"),
+    ("IsaLevel", "X86V4"),
+    ("Option", "Some"),
+    ("Option", "None"),
+    ("Result", "Ok"),
+    ("Result", "Err"),
+    ("Ordering", "Relaxed"),
+    ("Ordering", "Acquire"),
+    ("Ordering", "Release"),
+    ("Ordering", "AcqRel"),
+    ("Ordering", "SeqCst"),
+];
+
+fn builtin(name: &[u8]) -> Option<Str> {
+    for (n, _) in &BUILTIN { if n.as_bytes() == name { return Some(*n) } };
+    for (e, _) in &VARIANTS { if e.as_bytes() == name { return Some(*e) } };
+    None
+}
+
+// The enum the compiler knows that has a variant `name`.
+fn enum_of(name: &[u8]) -> Option<Str> {
+    for (e, v) in &VARIANTS { if v.as_bytes() == name { return Some(*e) } };
+    None
+}
+
+// What the names of a callee's types stand for.
+struct Env {
+    // Its type parameters, each by its declaration, `UNKNOWN` until something fixes it.
+    params: Buf<(Node, TyId)>,
+    self_ty: TyId,
+    // Each `type Name = …` of the `impl` it is read through.
+    assoc: Buf<(Node, TyId)>,
+}
+
+struct EnvId(u32): copy;
+
+impl Id for EnvId = DeriveId;
+
+// Of the file's own types.
+const HERE: EnvId = EnvId(0);
+
+// ---- members
+
+// A method of a slice, an array or a `Buf` that no file declares as one.
+pub struct ViewMethod: copy {
+    pub name: Str,
+    pub head: Str,
+    buf: Bool,
+    slice: Bool,
+    array: Bool,
+}
+
+const VIEWS: [ViewMethod; 6] = [
+    ViewMethod { name: "len", head: "fn len(&self) -> usize", buf: true, slice: true, array: true },
+    ViewMethod {
+        name: "iter",
+        head: "fn iter(&self) -> SliceIter<T>",
+        buf: false,
+        slice: true,
+        array: true,
+    },
+    ViewMethod {
+        name: "iter_mut",
+        head: "fn iter_mut(&mut self) -> IterMut<T>",
+        buf: true,
+        slice: true,
+        array: true,
+    },
+    ViewMethod {
+        name: "as_slice",
+        head: "fn as_slice(&self) -> &[T]",
+        buf: false,
+        slice: false,
+        array: true,
+    },
+    ViewMethod {
+        name: "as_mut_slice",
+        head: "fn as_mut_slice(&mut self) -> &mut [T]",
+        buf: false,
+        slice: false,
+        array: true,
+    },
+    ViewMethod {
+        name: "copy_from_slice",
+        head: "fn copy_from_slice(&mut self, src: &[T])",
+        buf: false,
+        slice: true,
+        array: true,
+    },
+];
+
+// The receivers whose methods are also the functions of a module of std (docs/surface.md §10
+// "Routed methods"): of bytes `std::bytes`', of any slice `std::slice`'s, of an iterator
+// `std::iter`'s.
+pub enum Route: copy {
+    Bytes,
+    Slices,
+    Iters,
+}
+
+impl Eq for Route = DeriveEq;
+
+// Each with its module.
+const ROUTES: [(Route, &[u8]); 3] = [
+    (Bytes, b"std::bytes"),
+    (Slices, b"std::slice"),
+    (Iters, b"std::iter"),
+];
+
+// The functions of those that are no methods.
+const NO_METHODS: [(Route, &[u8]); 8] = [
+    (Bytes, b"contains"),
+    (Bytes, b"range"),
+    (Slices, b"index"),
+    (Slices, b"index_ref"),
+    (Slices, b"index_mut"),
+    (Slices, b"replace_at"),
+    (Slices, b"range"),
+    (Slices, b"range_mut"),
+];
+
+// Where members of a type are declared.
+pub enum Members: copy {
+    // The fields of a struct.
+    Fields(Node),
+    // An `impl`.
+    Impl(Node),
+    // A trait, and the `impl` of it for the type.
+    Trait(Node, Option<Node>),
+    // A function of std that is a method.
+    Routed(Node, Route),
+    View(ViewMethod),
+}
+
+pub struct Typer {
+    w: &World,
+    pub scope: Scope,
+    tys: Table<TyId, Ty>,
+    // The arguments of the types, one after the other.
+    args: Buf<TyId>,
+    envs: Table<EnvId, Env>,
+    // The type of each local of the scope, once it was asked.
+    locals: Buf<Option<TyId>>,
+    // How many expressions and types the one being read is in.
+    depth: u32,
+}
+
+const DEPTH: u32 = 64;
+
+impl Typer {
+    // At byte `at` of the file.
+    pub fn new(w: &World, at: u32) -> Typer with Alloc {alloc: tail}, Files, Lock, Panic {
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let scope = Scope::at(tree, src, at);
+        let locals: Buf<Option<TyId>> = Buf::new();
+        locals.resize(scope.locals.len(), None);
+        let around = scope.around.map(|id| Node { unit: OWN, id });
+        let y = Typer {
+            w,
+            scope,
+            tys: Table::new(),
+            args: Buf::new(),
+            envs: Table::new(),
+            locals,
+            depth: 0,
+        };
+        y.tys.push(Unknown);
+        let here = Env { params: Buf::new(), self_ty: UNKNOWN, assoc: Buf::new() };
+        for &p in &y.scope.params {
+            let n = Node { unit: OWN, id: p };
+            here.params.push((n, y.tys.push(Param(n))))
+        };
+        y.envs.push(here);
+        if let Some(n) = around {
+            let own = match w.kind(n) {
+                Trait => y.tys.push(Implementor(n)),
+                // Its clauses read its fields by `self`.
+                Handler => y.tys.push(Named { decl: Item(n), args: Args { from: 0, len: 0 } }),
+                _ => match w.child(n, Kind::Ty) {
+                    Some(ty) => y.ty(ty, HERE),
+                    None => UNKNOWN,
+                },
+            };
+            y.envs.at_mut(HERE).self_ty = own;
+            if w.kind(n) is Impl {
+                let assoc = y.assoc_types(n, HERE);
+                y.envs.at_mut(HERE).assoc = assoc
+            }
+        };
+        y
+    }
+
+    pub fn at(&self, t: TyId) -> Ty with Panic {
+        *self.tys.at(t)
+    }
+
+    fn list(&mut self, all: &[TyId]) -> Args with Alloc {
+        let from = self.args.len();
+        self.args.extend_from_slice(all);
+        Args { from, len: all.len() }
+    }
+
+    // The `k`th of `a`.
+    fn arg(&self, a: Args, k: usize) -> TyId with Panic {
+        if k < a.len { self.args[a.from + k] } else { UNKNOWN }
+    }
+
+    fn known(&mut self, name: Str, args: &[TyId]) -> TyId with Alloc, Panic {
+        let args = self.list(args);
+        self.tys.push(Named { decl: Builtin(name), args })
+    }
+
+    fn borrowed(&mut self, mutable: Bool, to: TyId) -> TyId with Alloc, Panic {
+        self.tys.push(Ty::Ref { mutable, to })
+    }
+
+    // Whether `t` is the type the compiler knows as `name`; its arguments.
+    fn is_known(&self, t: TyId, name: Str) -> Option<Args> with Panic {
+        match self.at(t) {
+            Named { decl: Builtin(n), args } if n == name => Some(args),
+            _ => None,
+        }
+    }
+
+    // What a borrow or a smart pointer points to; `None` of another type.
+    fn pointee(&self, t: TyId) -> Option<TyId> with Panic {
+        match self.at(t) {
+            Ref { to, .. } => Some(to),
+            Named { decl: Builtin("Box" | "Rc" | "Arc"), args } if 0 < args.len => {
+                Some(self.arg(args, 0))
+            },
+            _ => None,
+        }
+    }
+
+    // The type of the value behind all of them.
+    pub fn behind(&self, t: TyId) -> TyId with Panic {
+        while let Some(to) = self.pointee(t) { t = to };
+        t
+    }
+
+    // Whether the innermost borrow around a slice is a shared one, as the `impl`s of `&[T]` ask.
+    fn is_shared_view(&self, t: TyId) -> Bool with Panic {
+        while let Some(to) = self.pointee(t) {
+            if let Ref { mutable, .. } = self.at(t) {
+                if self.is_known(to, "Slice").is_some() { return !mutable }
+            };
+            t = to
+        };
+        false
+    }
+
+    // The type of the items of a slice, an array or a `Buf`.
+    fn item(&self, t: TyId) -> Option<TyId> with Alloc {alloc: tail}, Files, Lock, Panic {
+        match self.at(t) {
+            Array(x) => Some(x),
+            Named { decl: Builtin("Slice"), args } => Some(self.arg(args, 0)),
+            Named { decl: Item(n), args } if self.is_std(n, b"std::buf", b"Buf") => {
+                Some(self.arg(args, 0))
+            },
+            _ => None,
+        }
+    }
+
+    // Whether `n` is the item `name` of the module `path`.
+    fn is_std(&self, n: Node, path: &[u8], name: &[u8]) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        self.w.path(n.unit) == path && self.w.name(n).is_some_and(|x| x == name)
+    }
+
+    // Whether nothing in the type is unknown.
+    pub fn is_whole(&self, t: TyId) -> Bool with Panic {
+        match self.at(t) {
+            Unknown => false,
+            Ref { to, .. } => self.is_whole(to),
+            // Its length is not read.
+            Array(_) => false,
+            Tuple(args) | Named { args, .. } => {
+                for i in 0..args.len { if !self.is_whole(self.arg(args, i)) { return false } };
+                true
+            },
+            Implementor(_) | Param(_) => true,
+        }
+    }
+
+    // The type of what a `for` over expression `n` takes at each turn.
+    pub fn element(&mut self, n: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let of = self.typed(n);
+        self.each(of)
+    }
+
+    // `t` as Weir writes it, `_` for what is not known.
+    pub fn show(&self, t: TyId, out: &mut String) with Alloc {alloc: tail}, Files, Lock, Panic {
+        match self.at(t) {
+            Unknown => out.push('_'),
+            Ref { mutable, to } => {
+                out.push_str(if mutable { "&mut " } else { "&" });
+                self.show(to, out)
+            },
+            Array(x) => {
+                out.push('[');
+                self.show(x, out);
+                out.push_str("; _]")
+            },
+            Tuple(args) => {
+                out.push('(');
+                self.show_all(args, out);
+                out.push(')')
+            },
+            Named { decl: Builtin("Slice"), args } if args.len == 1 => {
+                out.push('[');
+                self.show(self.arg(args, 0), out);
+                out.push(']')
+            },
+            Named { decl, args } => {
+                match decl {
+                    Builtin(name) => out.push_str(name),
+                    Item(n) => {
+                        let name = self.w.name(n) ?? b"_";
+                        // By its path where the file has no shorter name for it.
+                        if n.unit != OWN && self.w.find(OWN, name, |k| is_type(k)) != Some(n) {
+                            out.push_utf8_lossy(self.w.use_path(n.unit));
+                            out.push_str("::")
+                        };
+                        out.push_utf8_lossy(name)
+                    },
+                };
+                if 0 < args.len {
+                    out.push('<');
+                    self.show_all(args, out);
+                    out.push('>')
+                }
+            },
+            Implementor(_) => out.push_str("Self"),
+            Param(n) => out.push_utf8_lossy(self.w.text(n)),
+        }
+    }
+
+    fn show_all(&self, args: Args, out: &mut String) with Alloc {alloc: tail}, Files, Lock, Panic {
+        for k in 0..args.len {
+            if 0 < k { out.push_str(", ") };
+            self.show(self.arg(args, k), out)
+        }
+    }
+
+    // ---- the types that are written
+
+    // An environment in which the type parameters of `of` are not known yet.
+    fn open(&mut self, of: &[Node]) -> EnvId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let env = Env { params: Buf::new(), self_ty: UNKNOWN, assoc: Buf::new() };
+        for &n in of { for p in &type_params(self.w, n) { env.params.push((*p, UNKNOWN)) } };
+        self.envs.push(env)
+    }
+
+    // The environment of what declaration `n` holds where the type it declares has `args`.
+    fn applied(&mut self, n: Node, args: Args, self_ty: TyId) -> EnvId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let e = self.open(&[n]);
+        for k in 0..self.envs.at(e).params.len() {
+            let a = self.arg(args, k);
+            self.envs.at_mut(e).params[k].1 = a
+        };
+        self.envs.at_mut(e).self_ty = self_ty;
+        e
+    }
+
+    // Where `name` is among the parameters of `e`.
+    fn param(&self, e: EnvId, name: &[u8]) -> Option<usize> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        for (p, _) in &self.envs.at(e).params, i in 0.. {
+            if w.text(*p) == name { return Some(i) }
+        };
+        None
+    }
+
+    fn is_open(&self, e: EnvId) -> Bool with Panic {
+        self.envs.at(e).params.iter().any(|(_, t)| *t == UNKNOWN)
+    }
+
+    // What type `path` names in unit `from`: the unit's own, one it imports, one of the module the
+    // path starts with, or one the compiler knows.
+    fn resolve(&self, from: UnitId, path: &[u8]) -> Option<Decl> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        match self.w.find(from, path, |k| is_type(k)) {
+            Some(n) => Some(Item(n)),
+            None => builtin(path).map(|b| Builtin(b)),
+        }
+    }
+
+    // `decl` with `args`, those it takes beyond them not known.
+    fn filled(&mut self, decl: Decl, args: &[TyId]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let run = self.list(args);
+        if let Item(n) = decl {
+            let takes = type_params(self.w, n).len();
+            while run.len < takes {
+                self.args.push(UNKNOWN);
+                run.len += 1
+            }
+        };
+        self.tys.push(Named { decl, args: run })
+    }
+
+    // The type that node `n` writes, its names read in its unit and in `e`.
+    fn ty(&mut self, n: Node, e: EnvId) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (t, src) = (w.tree(n.unit), w.src(n.unit));
+        let first = t.tokens(n.id).next() ?? return UNKNOWN;
+        let inner: Buf<TyId> = Buf::new();
+        if t.tok(first) is Some(Sym(Amp | LBracket | LParen)) {
+            for c in t.nodes(n.id) {
+                if t.is(c, Kind::Ty) { inner.push(self.ty(Node { unit: n.unit, id: c }, e)) }
+            }
+        };
+        match t.tok(first) {
+            Some(Sym(Amp)) => {
+                let to = inner.first().copied() ?? return UNKNOWN;
+                return self.borrowed(holds(t, src, n.id, b"mut"), to)
+            },
+            Some(Sym(LBracket)) => {
+                let x = inner.first().copied() ?? UNKNOWN;
+                return if holds(t, src, n.id, b";") {
+                    self.tys.push(Array(x))
+                } else {
+                    self.known("Slice", &[x])
+                }
+            },
+            Some(Sym(LParen)) => return match &inner[..] {
+                [] => self.known("Unit", &[]),
+                [x] => *x,
+                all => {
+                    let args = self.list(all);
+                    self.tys.push(Tuple(args))
+                },
+            },
+            _ => (),
+        };
+        let path = path_of(t, src, n.id);
+        if path.is_empty() { return UNKNOWN };
+        let (start, name) = split_path(&path);
+        if path.as_bytes() == b"Self" { return self.envs.at(e).self_ty };
+        if start.is_empty() {
+            if let Some(k) = self.param(e, name) { return self.envs.at(e).params[k].1 }
+        } else if start == b"Self" {
+            for (a, ty) in &self.envs.at(e).assoc {
+                if w.name(*a).is_some_and(|x| x == name) { return *ty }
+            };
+            return UNKNOWN
+        } else if let Some(k) = self.param(e, start) {
+            let of = self.envs.at(e).params[k].1;
+            return self.assoc_of(of, name)
+        };
+        let decl = self.resolve(n.unit, &path) ?? return UNKNOWN;
+        let args: Buf<TyId> = Buf::new();
+        if let Some(list) = t.child(n.id, Kind::TArgs) {
+            for c in t.nodes(list) {
+                if t.is(c, Kind::Ty) { args.push(self.ty(Node { unit: n.unit, id: c }, e)) }
+            }
+        };
+        self.filled(decl, &args)
+    }
+
+    // The types an `impl` names, `type Name = …;`, read in `e`.
+    fn assoc_types(&mut self, imp: Node, e: EnvId) -> Buf<(Node, TyId)> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let out: Buf<(Node, TyId)> = Buf::new();
+        let t = self.w.tree(imp.unit);
+        for c in t.nodes(imp.id) {
+            if !t.is(c, Kind::AssocType) { continue };
+            let n = Node { unit: imp.unit, id: c };
+            if let Some(ty) = self.w.child(n, Kind::Ty) { out.push((n, self.ty(ty, e))) }
+        };
+        out
+    }
+
+    // `t::name`: what the `impl`s of `t` say it is.
+    fn assoc_of(&mut self, t: TyId, name: &[u8]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        if t == UNKNOWN || self.depth == DEPTH { return UNKNOWN };
+        self.depth += 1;
+        let found = UNKNOWN;
+        let w = self.w;
+        for u in &self.implementing(t, b"type ") {
+            for imp in &self.impls(*u, t) {
+                if w.child(*imp, Kind::AssocType).is_none() { continue };
+                let e = self.env_of(*imp, t);
+                for (n, ty) in &self.assoc_types(*imp, e) {
+                    if w.name(*n).is_some_and(|x| x == name) { found = *ty }
+                };
+                if found != UNKNOWN { break }
+            };
+            if found != UNKNOWN { break }
+        };
+        self.depth -= 1;
+        found
+    }
+
+    // The environment of `imp`, an `impl` of the type `t`.
+    fn env_of(&mut self, imp: Node, t: TyId) -> EnvId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let e = self.open(&[imp]);
+        self.envs.at_mut(e).self_ty = t;
+        if let Some(of) = self.w.child(imp, Kind::Ty) { self.bind(of, t, e) };
+        e
+    }
+
+    // Fixes the parameters of `e` that the written type `n` names where `t` has a type.
+    fn bind(&mut self, n: Node, t: TyId, e: EnvId) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(n.unit), w.src(n.unit));
+        let first = tree.tokens(n.id).next() ?? return;
+        let inner = w.child(n, Kind::Ty);
+        match tree.tok(first) {
+            Some(Sym(Amp)) => {
+                let to = match self.at(t) {
+                    Ref { to, .. } => to,
+                    _ => t,
+                };
+                if let Some(i) = inner { self.bind(i, to, e) };
+                return
+            },
+            Some(Sym(LBracket)) => {
+                let i = inner ?? return;
+                let array = holds(tree, src, n.id, b";");
+                match self.at(self.behind(t)) {
+                    Array(x) => self.bind(i, x, e),
+                    Named { decl: Builtin("Slice"), args } if !array => {
+                        self.bind(i, self.arg(args, 0), e)
+                    },
+                    _ => (),
+                };
+                return
+            },
+            Some(Sym(LParen)) => {
+                if let Tuple(args) = self.at(t) {
+                    let k = 0;
+                    for c in tree.nodes(n.id) {
+                        self.bind(Node { unit: n.unit, id: c }, self.arg(args, k), e);
+                        k += 1
+                    }
+                };
+                return
+            },
+            _ => (),
+        };
+        let path = path_of(tree, src, n.id);
+        if let Some(k) = self.param(e, &path) {
+            let slot = &mut self.envs.at_mut(e).params[k].1;
+            if *slot == UNKNOWN { *slot = t };
+            return
+        };
+        let list = tree.child(n.id, Kind::TArgs) ?? return;
+        let decl = self.resolve(n.unit, &path) ?? return;
+        // As it is given first, so that `Rc<T>` takes the `Rc` it is given; then what it points to.
+        loop {
+            if let Named { decl: of, args } = self.at(t) {
+                if self.is_same(decl, of) {
+                    let k = 0;
+                    for c in tree.nodes(list) {
+                        if !tree.is(c, Kind::Ty) { continue };
+                        self.bind(Node { unit: n.unit, id: c }, self.arg(args, k), e);
+                        k += 1
+                    };
+                    return
+                }
+            };
+            t = self.pointee(t) ?? return
+        }
+    }
+
+    fn is_same(&self, a: Decl, b: Decl) -> Bool {
+        match (a, b) {
+            (Item(a), Item(b)) => a == b,
+            (Builtin(a), Builtin(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    // ---- which `impl`s are of a type
+
+    // Whether the type `n` writes, in the type parameters of `of`, may be `t`.
+    fn takes(&self, n: Node, t: TyId, of: Node) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        if t == UNKNOWN { return true };
+        let (tree, src) = (w.tree(n.unit), w.src(n.unit));
+        let first = tree.tokens(n.id).next() ?? return true;
+        let inner = w.child(n, Kind::Ty);
+        match tree.tok(first) {
+            Some(Sym(Amp)) => return match self.at(t) {
+                Ref { mutable, to } => mutable == holds(tree, src, n.id, b"mut")
+                    && inner.is_none_or(|i| self.takes(i, to, of)),
+                _ => false,
+            },
+            Some(Sym(LBracket)) => {
+                let array = holds(tree, src, n.id, b";");
+                let x = match self.at(t) {
+                    Array(x) if array => x,
+                    Named { decl: Builtin("Slice"), args } if !array => self.arg(args, 0),
+                    _ => return false,
+                };
+                return inner.is_none_or(|i| self.takes(i, x, of))
+            },
+            Some(Ident(_) | Kw(_)) => (),
+            _ => return true,
+        };
+        let path = path_of(tree, src, n.id);
+        if declares(w, of, &path) { return true };
+        let Named { decl, args } = self.at(t) else { return false };
+        let Some(named) = self.resolve(n.unit, &path) else { return false };
+        self.is_same(named, decl) && self.take_args(n, args, of)
+    }
+
+    // Whether the arguments `n` writes may be `args`.
+    fn take_args(&self, n: Node, args: Args, of: Node) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let tree = self.w.tree(n.unit);
+        let list = tree.child(n.id, Kind::TArgs) ?? return true;
+        let k = 0;
+        for c in tree.nodes(list) {
+            if !tree.is(c, Kind::Ty) { continue };
+            if !self.takes(Node { unit: n.unit, id: c }, self.arg(args, k), of) { return false };
+            k += 1
+        };
+        true
+    }
+
+    // Whether `imp` is an `impl` of the named type `t`; of a borrowed slice, `&[T]`, where `shared`.
+    fn is_impl_of(&self, imp: Node, t: TyId, shared: Bool) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (tree, src) = (w.tree(imp.unit), w.src(imp.unit));
+        let of = w.child(imp, Kind::Ty) ?? return false;
+        let first = tree.tokens(of.id).next() ?? return false;
+        let Named { decl, args } = self.at(t) else { return false };
+        match tree.tok(first) {
+            Some(Sym(LBracket)) => return self.takes(of, t, imp),
+            Some(Sym(Amp)) => {
+                if !shared || holds(tree, src, of.id, b"mut") { return false };
+                if !(decl is Builtin("Slice")) { return false };
+                return w.child(of, Kind::Ty).is_some_and(|i| self.takes(i, t, imp))
+            },
+            _ => (),
+        };
+        let path = path_of(tree, src, of.id);
+        // The name first, which costs nothing: few `impl`s of a module are of the type asked.
+        let (_, last) = split_path(&path);
+        if !self.is_named(decl, last) { return false };
+        if declares(w, imp, &path) { return false };
+        let Some(named) = self.resolve(imp.unit, &path) else { return false };
+        self.is_same(named, decl) && self.take_args(of, args, imp)
+    }
+
+    fn is_named(&self, d: Decl, name: &[u8]) -> Bool with Alloc {alloc: tail}, Files, Lock, Panic {
+        match d {
+            Builtin(n) => n.as_bytes() == name,
+            Item(n) => self.w.name(n).is_some_and(|x| x == name),
+        }
+    }
+
+    // The `impl`s in unit `u` of the type `t`, behind its borrows.
+    fn impls(&self, u: UnitId, t: TyId) -> Buf<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+        let shared = self.is_shared_view(t);
+        let of = self.behind(t);
+        let tree = self.w.tree(u);
+        let out: Buf<Node> = Buf::new();
+        for c in tree.nodes(tree.root()) {
+            // A named generic `impl` is no canonical one by itself.
+            if !(declared_kind(tree, c) is Some(Impl)) { continue };
+            if tree.child(c, Kind::ImplName).is_some() { continue };
+            let n = Node { unit: u, id: c };
+            if self.is_impl_of(n, of, shared) { out.push(n) }
+        };
+        out
+    }
+
+    // The units whose texts may hold an `impl` of `t` and hold `word`, the one that declares `t`
+    // first.
+    fn implementing(&self, t: TyId, word: &[u8]) -> Buf<UnitId> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let out: Buf<UnitId> = Buf::new();
+        let Named { decl, .. } = self.at(self.behind(t)) else { return out };
+        let (home, name) = match decl {
+            Item(n) => (Some(n.unit), w.name(n) ?? b""),
+            Builtin("Slice") => (None, b"["),
+            Builtin(b) => (home_of(w, b), b.as_bytes()),
+        };
+        if let Some(h) = home { if w.src(h).find(word).is_some() { out.push(h) } };
+        for u in w.units() {
+            if Some(u) == home || w.src(u).find(word).is_none() { continue };
+            if w.may_implement(u, name) { out.push(u) }
+        };
+        out
+    }
+
+    // The trait that `imp` implements, if the file may name it; whether it implements one.
+    fn trait_of(&self, imp: Node) -> (Option<Node>, Bool) with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let of = w.child(imp, Kind::ImplTrait) ?? return (None, false);
+        let name = w.child(of, Kind::QualName) ?? return (None, true);
+        let path = path_of(w.tree(imp.unit), w.src(imp.unit), name.id);
+        match self.resolve(imp.unit, &path) {
+            Some(Item(n)) if w.kind(n) is Trait && w.is_visible(n) => (Some(n), true),
+            _ => (None, true),
+        }
+    }
+
+    // Where the members of a value of type `t` are declared, or where `path`, the items that follow
+    // `t::`: every `impl` before every trait, so that a method that is written wins over a default
+    // of its name.
+    pub fn members(&self, t: TyId, path: Bool) -> Buf<Members> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let out: Buf<Members> = Buf::new();
+        let of = self.behind(t);
+        match self.at(of) {
+            Implementor(n) => out.push(Trait(n, None)),
+            Named { decl, .. } => {
+                if let Item(n) = decl { if w.kind(n) is Struct | Handler { out.push(Fields(n)) } };
+                self.add_impls(t, &mut out)
+            },
+            Array(x) if !path && self.is_known(x, "u8").is_some() => self.add_impls(of, &mut out),
+            _ => (),
+        };
+        if !path { self.add_routed(of, &mut out) };
+        out
+    }
+
+    fn add_impls(&self, t: TyId, out: &mut Buf<Members>) with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let traits: Buf<Members> = Buf::new();
+        for u in &self.implementing(t, b"impl") {
+            for imp in &self.impls(*u, t) {
+                let (of, any) = self.trait_of(*imp);
+                if any && of.is_none() { continue };
+                out.push(Impl(*imp));
+                let n = of ?? continue;
+                let is_met = traits.iter().any(
+                    |m| match m {
+                        Trait(x, _) => *x == n,
+                        _ => false,
+                    },
+                );
+                if !is_met { traits.push(Trait(n, Some(*imp))) }
+            }
+        };
+        out.append(&mut traits)
+    }
+
+    // Adds the methods of `t` that are functions of std or no file's.
+    fn add_routed(&self, t: TyId, out: &mut Buf<Members>) with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let ty = self.at(t);
+        let of = self.item(t);
+        if of.is_some() {
+            for v in &VIEWS {
+                let has = match ty {
+                    Array(_) => v.array,
+                    Named { decl: Builtin(_), .. } => v.slice,
+                    _ => v.buf,
+                };
+                if has { out.push(View(*v)) }
+            }
+        };
+        for (route, module) in &ROUTES {
+            let of = match *route {
+                Bytes => match of {
+                    Some(x) if self.is_known(x, "u8").is_some() => x,
+                    _ => continue,
+                },
+                Slices => of ?? continue,
+                Iters => {
+                    let iterator = false;
+                    for m in out.as_slice() {
+                        if let Trait(n, _) = m {
+                            iterator |= self.is_std(*n, b"std::iter", b"Iterator")
+                        }
+                    };
+                    if !iterator { continue };
+                    t
+                },
+            };
+            let u = w.module(OWN, *module) ?? continue;
+            let tree = w.tree(u);
+            for c in tree.nodes(tree.root()) {
+                let n = Node { unit: u, id: c };
+                if !tree.is(c, Kind::Fn) || !w.is_visible(n) { continue };
+                let name = w.name(n) ?? continue;
+                if name.ends_with(b"_checked")
+                    || NO_METHODS.iter().any(|(r, x)| r == route && *x == name)
+                {
+                    continue
+                };
+                if !(*route is Iters) && VIEWS.iter().any(|v| v.name.as_bytes() == name) {
+                    continue
+                };
+                if self.is_routed(n, *route, of) { out.push(Routed(n, *route)) }
+            }
+        }
+    }
+
+    // Whether the first parameter of the function `f` takes `route`'s receiver, whose items are
+    // `of`.
+    fn is_routed(&self, f: Node, route: Route, of: TyId) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (tree, src) = (w.tree(f.unit), w.src(f.unit));
+        let p = w.child(f, Kind::Param) ?? return false;
+        let ty = w.child(p, Kind::Ty) ?? return false;
+        if !holds(tree, src, ty.id, b"&") { return false };
+        let inner = w.child(ty, Kind::Ty) ?? return false;
+        let is_slice = holds(tree, src, inner.id, b"[") && !holds(tree, src, inner.id, b";");
+        match route {
+            Iters => holds(tree, src, ty.id, b"mut") && declares(w, f, w.text(inner)),
+            Bytes => is_slice && w.child(inner, Kind::Ty).is_some_and(|x| w.text(x) == b"u8"),
+            Slices => is_slice && w.child(inner, Kind::Ty).is_none_or(|x| self.takes(x, of, f)),
+        }
+    }
+
+    // ---- calls
+
+    // The method or, where not `recv`, the function `name` that `owner` declares.
+    fn method_in(&self, owner: Node, name: &[u8], recv: Bool) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let tree = w.tree(owner.unit);
+        for c in tree.nodes(owner.id) {
+            if !(declared_kind(tree, c) is Some(ImplMethod | TraitMethod | Fn)) { continue };
+            let n = Node { unit: owner.unit, id: c };
+            if has_recv(w, n) == recv && w.name(n).is_some_and(|x| x == name) { return Some(n) }
+        };
+        None
+    }
+
+    // The method `name` of a value of type `t`, or where not `recv` the function `t::name`.
+    fn method(&self, t: TyId, name: &[u8], recv: Bool) -> Option<(Node, Members)> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        // Most are written in an `impl`, for which fewer units are read.
+        for u in &self.implementing(t, name) {
+            for imp in &self.impls(*u, t) {
+                if let Some(m) = self.method_in(*imp, name, recv) { return Some((m, Impl(*imp))) }
+            }
+        };
+        for from in &self.members(t, !recv) {
+            match *from {
+                Trait(n, _) => {
+                    if let Some(m) = self.method_in(n, name, recv) { return Some((m, *from)) }
+                },
+                Routed(f, _) => {
+                    if w.name(f).is_some_and(|x| x == name) { return Some((f, *from)) }
+                },
+                _ => (),
+            }
+        };
+        None
+    }
+
+    // What a call of the function `f`, declared in `owner` if it is no item, gives.
+    fn call(&mut self, f: Node, owner: Option<Members>, recv: TyId, args: &[tree::Id]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let result = self.w.child(f, Kind::Ty) ?? return UNKNOWN;
+        let e = self.entered(f, owner, recv, args);
+        self.ty(result, e)
+    }
+
+    // The environment of a call of `f`: its receiver of type `recv` and its arguments, expressions of
+    // the file, fix its type parameters.
+    fn entered(
+        &mut self,
+        f: Node,
+        owner: Option<Members>,
+        recv: TyId,
+        args: &[tree::Id],
+    ) -> EnvId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let e = match owner {
+            Some(Impl(n) | Trait(n, _)) => self.open(&[n, f]),
+            _ => self.open(&[f]),
+        };
+        self.envs.at_mut(e).self_ty = recv;
+        match owner {
+            Some(Impl(imp)) => if let Some(of) = w.child(imp, Kind::Ty) {
+                if recv != UNKNOWN { self.bind(of, recv, e) }
+            },
+            Some(Trait(n, via)) => {
+                if let Some(imp) = via { self.through(n, imp, recv, e) };
+                if recv == UNKNOWN { self.envs.at_mut(e).self_ty = self.tys.push(Implementor(n)) }
+            },
+            _ => (),
+        };
+        self.bind_args(f, e, args, 0);
+        if let Some(Impl(imp)) = owner {
+            if let Some(of) = w.child(imp, Kind::Ty) {
+                let own = self.ty(of, e);
+                self.envs.at_mut(e).self_ty = own
+            };
+            let assoc = self.assoc_types(imp, e);
+            self.envs.at_mut(e).assoc = assoc
+        };
+        e
+    }
+
+    // Fixes the type parameters of `f` by its arguments, the first `skip` parameters aside.
+    fn bind_args(&mut self, f: Node, e: EnvId, args: &[tree::Id], skip: usize) with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let tree = self.w.tree(f.unit);
+        let k = 0;
+        for c in tree.nodes(f.id) {
+            if !(tree.kind(c) is Some(Param | OpParam)) { continue };
+            k += 1;
+            if k <= skip { continue };
+            if k - skip > args.len() || !self.is_open(e) { return };
+            if let Some(ty) = tree.child(c, Kind::Ty) {
+                let is = self.typed(args[k - skip - 1]);
+                if is != UNKNOWN { self.bind(Node { unit: f.unit, id: ty }, is, e) }
+            }
+        }
+    }
+
+    // Reads the trait `n` into `e` as `imp` implements it for the type `recv`: the trait's own
+    // parameters, and the types it names.
+    fn through(&mut self, n: Node, imp: Node, recv: TyId, e: EnvId) with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let own = self.env_of(imp, recv);
+        if let Some(list) = w.child(imp, Kind::ImplTrait).and_then(|t| w.child(t, Kind::TArgs)) {
+            let k = 0;
+            let tree = w.tree(imp.unit);
+            for c in tree.nodes(list.id) {
+                if !tree.is(c, Kind::Ty) { continue };
+                let ty = self.ty(Node { unit: imp.unit, id: c }, own);
+                if k < type_params(w, n).len() { self.envs.at_mut(e).params[k].1 = ty };
+                k += 1
+            }
+        };
+        let assoc = self.assoc_types(imp, own);
+        self.envs.at_mut(e).assoc = assoc
+    }
+
+    // What `recv.name(args)` gives.
+    fn method_call(&mut self, recv: TyId, name: &[u8], args: &[tree::Id]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        if recv == UNKNOWN { return UNKNOWN };
+        let of = self.behind(recv);
+        if let Some(x) = self.item(of) {
+            // Those no file declares.
+            let buf = self.at(of) is Named { decl: Item(_), .. };
+            match name {
+                b"len" => return self.known("usize", &[]),
+                b"as_slice" | b"as_mut_slice" if self.at(of) is Array(_) => {
+                    let s = self.known("Slice", &[x]);
+                    return self.borrowed(name == b"as_mut_slice", s)
+                },
+                b"iter_mut" => return self.slice_fn(name, x, args),
+                b"iter" if !buf => return self.slice_fn(name, x, args),
+                _ => (),
+            }
+        };
+        let (f, from) = self.method(recv, name, true) ?? return UNKNOWN;
+        let result = self.w.child(f, Kind::Ty) ?? return UNKNOWN;
+        let e = self.entered_method(f, from, of, args);
+        self.ty(result, e)
+    }
+
+    // The environment of a call of the method `f` that `method` found of a value of type `of`.
+    fn entered_method(&mut self, f: Node, from: Members, of: TyId, args: &[tree::Id]) -> EnvId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let Routed(_, route) = from else { return self.entered(f, Some(from), of, args) };
+        let own = if route is Iters {
+            self.borrowed(true, of)
+        } else {
+            let s = self.known("Slice", &[self.item(of) ?? UNKNOWN]);
+            self.borrowed(false, s)
+        };
+        self.entered_routed(f, own, args)
+    }
+
+    // The type of parameter `k` of the closure `c`, by what the function it is given to says it calls
+    // it with.
+    fn given(&mut self, c: tree::Id, k: usize) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let list = parent(tree, c) ?? return UNKNOWN;
+        let call = parent(tree, list) ?? return UNKNOWN;
+        if !tree.is(list, Kind::Args) { return UNKNOWN };
+        let args = args_of(tree, call);
+        let i = args.iter().position(|a| a.0 == c.0) ?? return UNKNOWN;
+        let first = tree.nodes(call).next() ?? return UNKNOWN;
+        let (f, owner, e) = if tree.is(call, Kind::ExprMethodCall) {
+            let recv = self.typed(first);
+            if recv == UNKNOWN { return UNKNOWN };
+            let name = Buf::from_slice(tree.text(src, name_of(tree, call) ?? return UNKNOWN));
+            let (f, from) = self.method(recv, &name, true) ?? return UNKNOWN;
+            if from is Routed(_, _) { i += 1 };
+            (f, Some(from), self.entered_method(f, from, self.behind(recv), &args))
+        } else {
+            let path = w.unaliased(OWN, &path_of(tree, src, first));
+            if let Some(f) = self.named(&path, |k| k is Fn | Extern | Op) {
+                (f, None, self.entered(f, None, UNKNOWN, &args))
+            } else {
+                let (owner, name) = split_path(&path);
+                let t = self.path_type(owner);
+                let (f, from) = self.method(t, name, false) ?? return UNKNOWN;
+                (f, Some(from), self.entered(f, Some(from), t, &args))
+            }
+        };
+        let ty = nth_of(w, f, i, |k| k is Param | OpParam).and_then(|p| w.child(p, Kind::Ty));
+        let ty = ty ?? return UNKNOWN;
+        // `f: fn(&T) -> U`, or `f: F` with `F: Fn(&T) -> U`.
+        let calls = if holds(w.tree(ty.unit), w.src(ty.unit), ty.id, b"fn") {
+            ty
+        } else {
+            let name = w.text(ty);
+            let bound = fn_bound(w, f, name);
+            if let (None, Some(Impl(n) | Trait(n, _))) = (bound, owner) {
+                bound = fn_bound(w, n, name)
+            };
+            bound ?? return UNKNOWN
+        };
+        match nth_of(w, calls, k, |k| k is Ty) {
+            Some(p) => self.ty(p, e),
+            None => UNKNOWN,
+        }
+    }
+
+    // `std::slice::name` of a slice of `x`.
+    fn slice_fn(&mut self, name: &[u8], x: TyId, args: &[tree::Id]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let u = self.w.module(OWN, b"std::slice") ?? return UNKNOWN;
+        let f = self.w.item(u, name, |k| k is Fn) ?? return UNKNOWN;
+        let s = self.known("Slice", &[x]);
+        let own = self.borrowed(false, s);
+        self.routed(f, own, args)
+    }
+
+    // What the function `f` gives, its first argument of type `own`.
+    fn routed(&mut self, f: Node, own: TyId, args: &[tree::Id]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let result = self.w.child(f, Kind::Ty) ?? return UNKNOWN;
+        let e = self.entered_routed(f, own, args);
+        self.ty(result, e)
+    }
+
+    fn entered_routed(&mut self, f: Node, own: TyId, args: &[tree::Id]) -> EnvId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let e = self.open(&[f]);
+        if let Some(ty) = w.child(f, Kind::Param).and_then(|p| w.child(p, Kind::Ty)) {
+            self.bind(ty, own, e)
+        };
+        self.bind_args(f, e, args, 1);
+        e
+    }
+
+    // What `path` names in the file, of the kinds `keep` takes: an item, or a variant or an op whose
+    // name is in scope with its type's.
+    pub fn named(&self, path: &[u8], keep: fn(Kind) -> Bool) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (module, name) = split_path(path);
+        if !module.is_empty() { return self.in_unit(w.module(OWN, module)?, name, keep) };
+        if let Some(n) = self.in_unit(OWN, name, keep) { return Some(n) };
+        for x in w.uses(OWN) {
+            for (item, bound) in &x.names {
+                let u = w.module(OWN, &x.module) ?? continue;
+                if bound.as_bytes() == name {
+                    if let Some(n) = w.item(u, item, keep) { return Some(n) }
+                };
+                // An op or a variant of an item it brings.
+                let of = w.item(u, item, |k| k is Enum | Effect | RowItem) ?? continue;
+                if let Some(n) = member_of(w, of, name, keep) { return Some(n) }
+            }
+        };
+        self.in_unit(w.module(OWN, b"std::prelude")?, name, keep)
+    }
+
+    // An item of unit `u`, or a variant or an op of one.
+    fn in_unit(&self, u: UnitId, name: &[u8], keep: fn(Kind) -> Bool) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        if let Some(n) = w.item(u, name, keep) { return Some(n) };
+        let t = w.tree(u);
+        for c in t.nodes(t.root()) {
+            if !(declared_kind(t, c) is Some(Enum | Effect | RowItem)) { continue };
+            let n = Node { unit: u, id: c };
+            if !w.is_visible(n) { continue };
+            if let Some(m) = member_of(w, n, name, keep) { return Some(m) }
+        };
+        None
+    }
+
+    // The type `path` names in the file.
+    pub fn path_type(&mut self, path: &[u8]) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        if path == b"Self" { return self.envs.at(HERE).self_ty };
+        match self.resolve(OWN, path) {
+            Some(d) => self.filled(d, &[]),
+            None => UNKNOWN,
+        }
+    }
+
+    // The enum of the variant that `path` names, and its declaration where a file has it.
+    fn variant(&mut self, path: &[u8]) -> (TyId, Option<Node>) with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (owner, name) = split_path(path);
+        if !owner.is_empty() {
+            let t = self.path_type(owner);
+            return match self.at(t) {
+                Named { decl: Item(n), .. } => {
+                    match member_of(w, n, name, |k| k is Variant) {
+                        Some(v) => (t, Some(v)),
+                        None => (UNKNOWN, None),
+                    }
+                },
+                Named { decl: Builtin(b), .. } if enum_of(name) == Some(b) => (t, None),
+                _ => (UNKNOWN, None),
+            }
+        };
+        if let Some(v) = self.named(name, |k| k is Variant) {
+            let tree = w.tree(v.unit);
+            for c in tree.nodes(tree.root()) {
+                if c.0 < v.id.0 && v.id.0 < tree.end(c).0 {
+                    return (self.filled(Item(Node { unit: v.unit, id: c }), &[]), Some(v))
+                }
+            }
+        };
+        match enum_of(name) {
+            Some(b) => (self.known(b, &[]), None),
+            None => (UNKNOWN, None),
+        }
+    }
+
+    // What a variant with `args`, or alone, is.
+    fn variant_call(&mut self, path: &[u8], args: &[tree::Id]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let (t, v) = self.variant(path);
+        let (_, name) = split_path(path);
+        let first = args.first().copied();
+        let known = self.is_known(t, "Option").is_some() || self.is_known(t, "Result").is_some();
+        let x = match first {
+            Some(a) if known => self.typed(a),
+            _ => UNKNOWN,
+        };
+        match name {
+            b"Some" if known => return self.known("Option", &[x]),
+            b"Ok" if known => return self.known("Result", &[x, UNKNOWN]),
+            b"Err" if known => return self.known("Result", &[UNKNOWN, x]),
+            _ => (),
+        };
+        let v = v ?? return t;
+        let Named { decl: Item(n), args: of } = self.at(t) else { return t };
+        if of.len == 0 { return t };
+        let e = self.open(&[n]);
+        let tree = self.w.tree(v.unit);
+        let k = 0;
+        for c in tree.nodes(v.id) {
+            if !tree.is(c, Kind::Ty) || args.len() <= k { continue };
+            let x = self.typed(args[k]);
+            self.bind(Node { unit: v.unit, id: c }, x, e);
+            k += 1
+        };
+        self.fixed(n, e)
+    }
+
+    // The type `n` declares with the parameters `e` holds.
+    fn fixed(&mut self, n: Node, e: EnvId) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let args: Buf<TyId> = Buf::new();
+        for (_, t) in &self.envs.at(e).params { args.push(*t) };
+        self.filled(Item(n), &args)
+    }
+
+    // The declaration whose fields the braces after `path` name: a struct, or a variant.
+    pub fn braced(&mut self, path: &[u8]) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let t = self.path_type(path);
+        if let Named { decl: Item(n), .. } = self.at(t) {
+            if self.w.kind(n) is Struct { return Some(n) }
+        };
+        self.variant(path).1
+    }
+
+    // The field or the method that token `t`, after a `.`, names.
+    pub fn member(&mut self, t: tree::Id) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let of = self.receiver(t);
+        let name = w.tree(OWN).text(w.src(OWN), t);
+        if let Named { decl: Item(n), .. } = self.at(self.behind(of)) {
+            if let Some(f) = field_of(w, n, name, None) { return Some(f) }
+        };
+        Some(self.method(of, name, true)?.0)
+    }
+
+    // What `path` names in the file, whatever it is: an item, a variant or an op, a type the compiler
+    // knows, or what a type declares of that name.
+    pub fn declaration(&mut self, path: &[u8]) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let whole = w.unaliased(OWN, path);
+        if let Some(n) = self.named(&whole, |k| !(k is Impl | Use | Error)) { return Some(n) };
+        let (owner, name) = split_path(&whole);
+        if owner.is_empty() {
+            if let Some(b) = builtin(name) {
+                return w.item(home_of(w, b)?, name, |k| k is BuiltinType)
+            };
+            return impl_named(w, name)
+        };
+        if let Some(e) = w.find(OWN, owner, |k| k is Effect) {
+            return member_of(w, e, name, |_| true)
+        };
+        let of = self.path_type(owner);
+        match self.at(of) {
+            Named { decl: Item(n), .. } => {
+                if let Some(v) = member_of(w, n, name, |_| true) { return Some(v) }
+            },
+            _ => (),
+        };
+        let of_trait: Option<Node> = None;
+        for from in &self.members(of, true) {
+            let (Impl(n) | Trait(n, _)) = *from else { continue };
+            let tree = w.tree(n.unit);
+            for id in tree.nodes(n.id) {
+                let c = Node { unit: n.unit, id };
+                if !(w.kind(c) is Const | AssocType | ImplMethod | TraitMethod) { continue };
+                if !w.name(c).is_some_and(|x| x == name) { continue };
+                // What the type declares itself wins over what a trait gives it.
+                if w.kind(n) is Impl && w.child(n, Kind::ImplTrait).is_none() { return Some(c) };
+                of_trait = of_trait.or(Some(c))
+            }
+        };
+        of_trait
+    }
+
+    // The type of the local that token `b` binds, asked at its place.
+    pub fn binder_type(&mut self, b: tree::Id) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        match binding(self.w.tree(OWN), b) {
+            Some(l) => self.taken(l),
+            None => UNKNOWN,
+        }
+    }
+
+    // The declaration that a call at `callee`, the name before its `(`, is of, and whether it is
+    // called as a method, its receiver before a `.`.
+    pub fn callee(&mut self, callee: tree::Id) -> Option<(Node, Bool)> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (t, src) = (w.tree(OWN), w.src(OWN));
+        let name = t.text(src, callee);
+        let (path, sep) = path_before(t, src, callee);
+        if sep is Some(Sym(Dot)) {
+            let recv = self.receiver(callee);
+            return Some((self.method(recv, name, true)?.0, true))
+        };
+        let whole = w.unaliased(OWN, &joined_path(&path, name));
+        let (owner, _) = split_path(&whole);
+        if owner.is_empty() && self.scope.local(t, src, name, self.locals.len()).is_some() {
+            return None
+        };
+        let called = self.named(&whole, |k| k is Fn | Extern | Op | Variant);
+        if called.is_some() || owner.is_empty() { return called.map(|n| (n, false)) };
+        let of = self.path_type(owner);
+        if let Named { decl: Item(n), .. } = self.at(of) {
+            let op = member_of(w, n, name, |k| k is Variant | Op);
+            if let Some(m) = op { return Some((m, false)) }
+        };
+        let m = self.method(of, name, false) ?? self.method(of, name, true)?;
+        Some((m.0, false))
+    }
+
+    // The type of what is before the `.` that is or, in `p.0.`, ends token `t`.
+    pub fn before_dot(&mut self, t: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        if tree.tok(t) is Some(Sym(Dot)) { return self.ending_at(t) };
+        let of = self.receiver(t);
+        for f in Buf::from_slice(tree.text(src, t)).split(b'.') {
+            if !f.is_empty() { of = self.field(of, f) }
+        };
+        of
+    }
+
+    // The type of what is before the `.` before token `t`.
+    pub fn receiver(&mut self, t: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let tree = self.w.tree(OWN);
+        let k = t.0;
+        // The `.`, then the nodes that end where it starts: the outermost is the receiver.
+        while 0 < k {
+            k -= 1;
+            if let Some(Sym(Dot)) = tree.tok(tree::Id(k)) { break }
+        };
+        self.ending_at(tree::Id(k))
+    }
+
+    // The type of the expression that ends at token `dot`.
+    fn ending_at(&mut self, dot: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let tree = self.w.tree(OWN);
+        let k = dot.0;
+        let found: Option<tree::Id> = None;
+        let last = dot.0;
+        while 0 < k {
+            k -= 1;
+            let id = tree::Id(k);
+            match tree.form(id) {
+                Leaf(tok) => {
+                    if tok.is_trivia() { continue };
+                    if last == dot.0 { last = k }
+                },
+                Node(kind) => {
+                    if last == dot.0 { continue };
+                    // Around the last token before the dot, and not the dot itself.
+                    let end = tree.end(id).0;
+                    if last < end && end <= dot.0 {
+                        // Of brackets that are open the dot is inside: only closed ones are before it.
+                        let end = tree.tok(tree::Id(last));
+                        if kind is Args | IndexArg | Block {
+                            if end is Some(Sym(RParen | RBracket | RBrace)) { continue };
+                            break
+                        };
+                        if kind is ExprIf | ExprMatch | ExprBlock && !(end is Some(Sym(RBrace))) {
+                            break
+                        };
+                        if !is_operand(kind) { break };
+                        found = Some(id)
+                    } else if last < end {
+                        break
+                    }
+                },
+            }
+        };
+        match found {
+            Some(n) => self.typed(n),
+            None => if last == dot.0 { UNKNOWN } else { self.name_type(tree::Id(last)) },
+        }
+    }
+
+    // ---- values
+
+    // The type of the field `name`, or the one at a place `name`, of a value of type `t`.
+    fn field(&mut self, t: TyId, name: &[u8]) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let of = self.behind(t);
+        let place = name.parse_u64().ok().and_then(|n| usize::try_from(n));
+        match self.at(of) {
+            Tuple(args) => match place {
+                Some(k) => self.arg(args, k),
+                None => UNKNOWN,
+            },
+            Named { decl: Item(n), args } => {
+                let f = field_of(w, n, name, place) ?? return UNKNOWN;
+                let ty = w.child(f, Kind::Ty) ?? return UNKNOWN;
+                let e = self.applied(n, args, of);
+                self.ty(ty, e)
+            },
+            _ => UNKNOWN,
+        }
+    }
+
+    // The type of the name at token `t`.
+    fn name_type(&mut self, t: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let name = Buf::from_slice(tree.text(src, t));
+        // An initializer's names are of the locals before it.
+        let n = 0;
+        while n < self.scope.locals.len() && self.scope.locals[n].at.0 < t.0 { n += 1 };
+        while 0 < n && t.0 < tree.end(self.scope.locals[n - 1].form).0 {
+            let l = self.scope.locals[n - 1];
+            if !(tree.kind(l.form) is Some(StmtLet) | None) && !self.is_from(l.from, t) { break };
+            n = l.before
+        };
+        if let Some(i) = self.scope.local(tree, src, &name, n) { return self.local(i) };
+        // A clause has it without a receiver of its own.
+        if name.as_bytes() == b"self" { return self.envs.at(HERE).self_ty };
+        let made = self.named(&name, |k| k is Const);
+        if let Some(c) = made {
+            return match self.w.child(c, Kind::Ty) {
+                Some(ty) => {
+                    let e = self.open(&[]);
+                    self.ty(ty, e)
+                },
+                None => UNKNOWN,
+            }
+        };
+        self.variant_call(&name, &[])
+    }
+
+    // Whether token `t` is in what `from` takes its type from.
+    fn is_from(&self, from: From, t: tree::Id) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        match from {
+            Value(n) | Each(n) | Count(n) | Type(n) => {
+                n.0 <= t.0 && t.0 < self.w.tree(OWN).end(n).0
+            },
+            _ => false,
+        }
+    }
+
+    // The type of local `i` of the scope. Those its own value names are typed first, in their order,
+    // so that a chain of them however long is no recursion.
+    pub fn local(&mut self, i: usize) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        if let Some(t) = self.locals[i] { return t };
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let wanted: Buf<Bool> = Buf::new();
+        wanted.resize(i + 1, false);
+        wanted[i] = true;
+        for k in (0..i + 1).iter().rev() {
+            if !wanted[k] || self.locals[k].is_some() { continue };
+            let l = self.scope.locals[k];
+            let n = match l.from {
+                Value(n) | Each(n) | Count(n) => n,
+                // The receiver and the arguments of the call that is given the closure.
+                Given(c, _) => parent(tree, c).and_then(|a| parent(tree, a)) ?? continue,
+                _ => continue,
+            };
+            for t in tree.leaves(n) {
+                if !(tree.tok(t) is Some(Ident(_) | Kw(SelfValue))) { continue };
+                if let Some(j) = self.scope.local(tree, src, tree.text(src, t), l.before) {
+                    wanted[j] = true
+                }
+            }
+        };
+        for k in 0..i + 1 {
+            if !wanted[k] || self.locals[k].is_some() { continue };
+            // Not to be asked again by its own value, were it to name itself.
+            self.locals[k] = Some(UNKNOWN);
+            let t = self.taken(self.scope.locals[k]);
+            self.locals[k] = Some(t)
+        };
+        self.locals[i] ?? UNKNOWN
+    }
+
+    fn taken(&mut self, l: Local) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let t = match l.from {
+            Type(n) => self.ty(Node { unit: OWN, id: n }, HERE),
+            Recv(_) => self.envs.at(HERE).self_ty,
+            Value(n) => {
+                let of = self.typed(n);
+                match borrow_before(self.w.tree(OWN), n) {
+                    Some(mutable) if of != UNKNOWN => self.borrowed(mutable, of),
+                    _ => of,
+                }
+            },
+            Each(n) => {
+                let of = self.typed(n);
+                self.each(of)
+            },
+            Count(n) => self.typed(n),
+            Given(c, k) => self.given(c, k),
+            Nothing => UNKNOWN,
+        };
+        match l.pattern {
+            Some(p) => self.part(p, t, l.at),
+            None => t,
+        }
+    }
+
+    // What a loop over a value of type `t` takes from it.
+    fn each(&mut self, t: TyId) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let of = self.behind(t);
+        if let Some(x) = self.item(of) {
+            return match self.at(t) {
+                Ref { mutable, .. } => self.borrowed(mutable, x),
+                _ => x,
+            }
+        };
+        if let Named { decl: Item(n), args } = self.at(of) {
+            let range = self.is_std(n, b"std::iter", b"Range")
+                || self.is_std(n, b"std::iter", b"RangeInclusive");
+            if range { return self.arg(args, 0) }
+        };
+        let x = self.assoc_of(of, b"Item");
+        if x != UNKNOWN { return x };
+        let name = match self.at(t) {
+            Ty::Ref { mutable: true, .. } => &b"iter_mut"[..],
+            _ => &b"iter"[..],
+        };
+        let it = self.method_call(of, name, &[]);
+        self.assoc_of(self.behind(it), b"Item")
+    }
+
+    // The type of the binder `t` in pattern `p`, which is matched with a value of type `of`.
+    fn part(&mut self, p: tree::Id, of: TyId, t: tree::Id) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let (k, inner): (usize, Option<tree::Id>) = (0, None);
+        for c in tree.nodes(p) {
+            if c.0 < t.0 && t.0 < tree.end(c).0 {
+                inner = Some(c);
+                break
+            };
+            k += 1
+        };
+        let c = inner ?? return of;
+        if tree.is(p, Kind::Pattern) || tree.is(p, Kind::PatField) { return self.part(c, of, t) };
+        let first = tree.tokens(p).next() ?? return self.part(c, of, t);
+        let (taken, behind) = (self.behind(of), of);
+        let is = match tree.tok(first) {
+            Some(Sym(Amp)) => return self.part(c, self.pointee(of) ?? of, t),
+            Some(Sym(LParen)) => match self.at(taken) {
+                Tuple(args) => self.arg(args, k),
+                _ => UNKNOWN,
+            },
+            Some(Sym(LBracket)) => {
+                let x = self.item(taken) ?? UNKNOWN;
+                let alt = tree.child(c, Kind::PatternAlt);
+                if alt.is_some_and(|a| tree.child(a, Kind::PatRest).is_some()) {
+                    self.known("Slice", &[x])
+                } else {
+                    x
+                }
+            },
+            // `n @ p`.
+            Some(Ident(_)) if holds(tree, src, p, b"@") => return self.part(c, of, t),
+            Some(Ident(_) | Kw(_)) => {
+                let path = path_of(tree, src, p);
+                let field = if tree.is(c, Kind::PatField) { name_of(tree, c) } else { None };
+                let name = field.map(|f| Buf::from_slice(tree.text(src, f)));
+                self.payload(taken, &path, k, name)
+            },
+            _ => return self.part(c, of, t),
+        };
+        // A part of what is behind a borrow is borrowed.
+        let is = match self.at(behind) {
+            Ref { mutable, .. } if is != UNKNOWN => self.borrowed(mutable, is),
+            _ => is,
+        };
+        self.part(c, is, t)
+    }
+
+    // The type of the field `name`, or else of the `k`th, of the variant or the struct `path` of a
+    // value of type `t`.
+    fn payload(&mut self, t: TyId, path: &[u8], k: usize, name: Option<Buf<u8>>) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let (_, last) = split_path(path);
+        if let Some(args) = self.is_known(t, "Option") { return self.arg(args, 0) };
+        if let Some(args) = self.is_known(t, "Result") {
+            return self.arg(args, if last == b"Err" { 1 } else { 0 })
+        };
+        // What is matched is not known: the pattern says its type, but for its arguments.
+        if t == UNKNOWN { t = self.path_type(path) };
+        if t == UNKNOWN { t = self.variant(path).0 };
+        let Named { decl: Item(n), args } = self.at(t) else { return UNKNOWN };
+        let of = if w.kind(n) is Enum {
+            member_of(w, n, last, |k| k is Variant) ?? return UNKNOWN
+        } else {
+            n
+        };
+        let f = match name {
+            Some(f) => field_of(w, of, &f, None),
+            None => nth_type(w, of, k),
+        };
+        let f = f ?? return UNKNOWN;
+        let ty = if w.kind(f) is Ty { f } else { w.child(f, Kind::Ty) ?? return UNKNOWN };
+        let e = self.applied(n, args, t);
+        self.ty(ty, e)
+    }
+
+    // The type of the expression `n` of the file.
+    pub fn typed(&mut self, n: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        if self.depth == DEPTH { return UNKNOWN };
+        self.depth += 1;
+        let t = self.expression(n);
+        self.depth -= 1;
+        t
+    }
+
+    fn expression(&mut self, n: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let k = tree.kind(n) ?? return UNKNOWN;
+        let first = tree.nodes(n).next();
+        match k {
+            ExprLit => return self.literal(n),
+            ExprStructLit | ExprNew => return self.literal_struct(n),
+            ExprName => return self.name_type(tree.tokens(n).next() ?? return UNKNOWN),
+            ExprPath => {
+                let path = path_of(tree, src, n);
+                let t = self.variant_call(&path, &[]);
+                return if t == UNKNOWN { self.constant(&path) } else { t }
+            },
+            ExprUnit => return self.known("Unit", &[]),
+            ExprIn | ExprIs => return self.known("Bool", &[]),
+            _ => (),
+        };
+        let x = first ?? return UNKNOWN;
+        match k {
+            ExprParen
+            | ExprBlock
+            | ExprUnsafe
+            | ExprWrapping
+            | ExprShield
+            | ExprOnAbort => self.typed(x),
+            ExprWithin | ExprWith => match tree.child(n, Kind::Block) {
+                Some(b) => self.typed(b),
+                None => UNKNOWN,
+            },
+            Block => {
+                let last: Option<tree::Id> = None;
+                for c in tree.nodes(n) { last = Some(c) };
+                match last {
+                    Some(c) if !(tree.kind(c) is Some(StmtLet | StmtWith | StmtExpr)) => {
+                        self.typed(c)
+                    },
+                    _ => UNKNOWN,
+                }
+            },
+            ExprIf => {
+                for c in tree.nodes(n) {
+                    if !(tree.kind(c) is Some(Block | ExprBlock | ExprIf)) || c.0 == x.0 {
+                        continue
+                    };
+                    let t = self.typed(c);
+                    if t != UNKNOWN { return t }
+                };
+                UNKNOWN
+            },
+            ExprMatch => {
+                for a in tree.nodes(n) {
+                    if !tree.is(a, Kind::Arm) { continue };
+                    let value: Option<tree::Id> = None;
+                    for c in tree.nodes(a) { value = Some(c) };
+                    let t = self.typed(value ?? continue);
+                    if t != UNKNOWN { return t }
+                };
+                UNKNOWN
+            },
+            ExprCall => {
+                if !(tree.kind(x) is Some(ExprName | ExprPath)) { return UNKNOWN };
+                let path = self.w.unaliased(OWN, &path_of(tree, src, x));
+                self.call_path(&path, &args_of(tree, n))
+            },
+            ExprMethodCall => {
+                let name = name_of(tree, n) ?? return UNKNOWN;
+                let recv = self.typed(x);
+                self.method_call(recv, &Buf::from_slice(tree.text(src, name)), &args_of(tree, n))
+            },
+            ExprField => {
+                let t = self.typed(x);
+                // `t.0.1` has one token for its two numbers.
+                let last: Option<tree::Id> = None;
+                for c in tree.tokens(n) { if !(tree.tok(c) is Some(Sym(_))) { last = Some(c) } };
+                let name = Buf::from_slice(tree.text(src, last ?? return UNKNOWN));
+                for f in name.split(b'.') { t = self.field(t, f) };
+                t
+            },
+            ExprTry => {
+                let t = self.typed(x);
+                match self.at(t) {
+                    Named { decl: Builtin("Option" | "Result"), args } => self.arg(args, 0),
+                    _ => UNKNOWN,
+                }
+            },
+            ExprCoalesce => {
+                let t = self.typed(x);
+                let inside = self.is_known(t, "Option").map_or(UNKNOWN, |a| self.arg(a, 0));
+                if inside != UNKNOWN { return inside };
+                match tree.nodes(n).nth(1) {
+                    Some(c) => self.typed(c),
+                    None => UNKNOWN,
+                }
+            },
+            ExprBorrow => {
+                let to = self.typed(x);
+                let mutable = holds(tree, src, n, b"mut") || holds(tree, src, n, b"out");
+                if to == UNKNOWN { UNKNOWN } else { self.borrowed(mutable, to) }
+            },
+            ExprUnary => {
+                let t = self.typed(x);
+                if holds(tree, src, n, b"*") { self.pointee(t) ?? UNKNOWN } else { t }
+            },
+            ExprBinary => {
+                for c in tree.tokens(n) {
+                    if tree.tok(c) is Some(Sym(EqEq | Ne | Le | Ge | AndAnd | OrOr | Lt | Gt)) {
+                        // Two `<` or `>` are a shift.
+                        if tree.tokens(n).count() == 1 { return self.known("Bool", &[]) }
+                    }
+                };
+                self.typed(x)
+            },
+            ExprArray | ExprArrayList => {
+                let t = self.typed(x);
+                self.tys.push(Array(t))
+            },
+            ExprTuple => {
+                let all: Buf<TyId> = Buf::new();
+                for c in tree.nodes(n) { all.push(self.typed(c)) };
+                let args = self.list(&all);
+                self.tys.push(Tuple(args))
+            },
+            ExprIndex => {
+                let t = self.typed(x);
+                let item = self.item(self.behind(t)) ?? return UNKNOWN;
+                let arg = tree.child(n, Kind::IndexArg) ?? return UNKNOWN;
+                if holds(tree, src, arg, b"..") || holds(tree, src, arg, b"..=") {
+                    self.known("Slice", &[item])
+                } else {
+                    item
+                }
+            },
+            ExprRange => {
+                let t = UNKNOWN;
+                for c in tree.nodes(n) { if t == UNKNOWN { t = self.typed(c) } };
+                let all = holds(tree, src, n, b"..=");
+                let name = if all { b"RangeInclusive" } else { b"Range" };
+                let u = self.w.module(OWN, b"std::iter") ?? return UNKNOWN;
+                let d = self.w.item(u, name, |k| k is Struct) ?? return UNKNOWN;
+                self.filled(Item(d), &[t])
+            },
+            _ => UNKNOWN,
+        }
+    }
+
+    fn literal(&mut self, n: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let t = tree.tokens(n).next() ?? return UNKNOWN;
+        let text = tree.text(src, t);
+        match tree.tok(t) {
+            Some(ByteStr) => {
+                let b = self.known("u8", &[]);
+                let s = self.known("Slice", &[b]);
+                self.borrowed(false, s)
+            },
+            // `7u8`: a suffix is the name of its type, and `b'x'` a `u8`.
+            Some(Int(_) | Float(_)) => {
+                if text.starts_with(b"b'") { return self.known("u8", &[]) };
+                for (name, _) in &BUILTIN {
+                    if name.as_bytes()[0] is b'i' | b'u' | b'f' && text.ends_with(name.as_bytes()) {
+                        return self.known(*name, &[])
+                    }
+                };
+                self.known(if tree.tok(t) is Some(Int(_)) { "Int" } else { "f64" }, &[])
+            },
+            Some(Char) => self.known("char", &[]),
+            Some(Str) => self.known("Str", &[]),
+            Some(Kw(_)) => self.known("Bool", &[]),
+            _ => UNKNOWN,
+        }
+    }
+
+    // `P { a: e }`: its fields fix the type's parameters.
+    fn literal_struct(&mut self, n: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let path = path_of(tree, src, n);
+        let t = self.path_type(&path);
+        let of: Option<Node> = None;
+        if t == UNKNOWN {
+            let (e, v) = self.variant(&path);
+            t = e;
+            of = v
+        };
+        let Named { decl: Item(d), args } = self.at(t) else { return t };
+        if args.len == 0 { return t };
+        let e = self.open(&[d]);
+        for c in tree.nodes(n) {
+            if !tree.is(c, Kind::FieldInit) { continue };
+            let name = name_of(tree, c) ?? continue;
+            let f = field_of(w, of ?? d, tree.text(src, name), None) ?? continue;
+            let ty = w.child(f, Kind::Ty) ?? continue;
+            let x = match tree.nodes(c).next() {
+                Some(value) => self.typed(value),
+                None => self.name_type(name),
+            };
+            self.bind(ty, x, e)
+        };
+        self.fixed(d, e)
+    }
+
+    // `P(a, b)`, `P` the tuple struct `n`.
+    fn tuple_struct(&mut self, n: Node, args: &[tree::Id]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let e = self.open(&[n]);
+        if self.is_open(e) {
+            for k in 0..args.len() {
+                let f = nth_type(self.w, n, k) ?? break;
+                let ty = self.w.child(f, Kind::Ty) ?? break;
+                let x = self.typed(args[k]);
+                self.bind(ty, x, e)
+            }
+        };
+        self.fixed(n, e)
+    }
+
+    // The type of the associated `const` that `path` names.
+    fn constant(&mut self, path: &[u8]) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (owner, name) = split_path(path);
+        let t = self.path_type(owner);
+        for from in &self.members(t, true) {
+            let of = match *from {
+                Impl(n) => n,
+                _ => continue,
+            };
+            let tree = w.tree(of.unit);
+            for c in tree.nodes(of.id) {
+                let n = Node { unit: of.unit, id: c };
+                if !tree.is(c, Kind::Const) || !w.name(n).is_some_and(|x| x == name) { continue };
+                let e = self.env_of(of, t);
+                return self.ty(w.child(n, Kind::Ty) ?? return UNKNOWN, e)
+            }
+        };
+        UNKNOWN
+    }
+
+    // What a call of `path` gives: a function's result, an op's, or a variant.
+    fn call_path(&mut self, path: &[u8], args: &[tree::Id]) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        if let Some(f) = self.named(path, |k| k is Fn | Extern | Op) {
+            return self.call(f, None, UNKNOWN, args)
+        };
+        let made = self.path_type(path);
+        if let Named { decl: Item(n), .. } = self.at(made) {
+            if w.kind(n) is Struct { return self.tuple_struct(n, args) }
+        };
+        let (owner, name) = split_path(path);
+        if !owner.is_empty() {
+            let t = self.path_type(owner);
+            if let Some((f, from)) = self.method(t, name, false) {
+                return match from {
+                    Impl(_) | Trait(_, _) => self.call(f, Some(from), t, args),
+                    _ => UNKNOWN,
+                }
+            };
+            // An effect's op by its name, `Fs.op` being a method's form.
+            if let Named { decl: Item(n), .. } = self.at(t) {
+                if let Some(op) = member_of(w, n, name, |k| k is Op) {
+                    return self.call(op, None, UNKNOWN, args)
+                }
+            }
+        };
+        self.variant_call(path, args)
+    }
+}
+
+// ---- of trees
+
+fn is_type(k: Kind) -> Bool {
+    k is Struct | Enum | Trait
+}
+
+// Whether a `.` after the last token of a `k` is after all of it: not of `a + b`, nor of `&a`.
+fn is_operand(k: Kind) -> Bool {
+    k is ExprUnit
+        | ExprLit
+        | ExprInterp
+        | ExprName
+        | ExprPath
+        | ExprCall
+        | ExprMethodCall
+        | ExprField
+        | ExprStructLit
+        | ExprTry
+        | ExprIndex
+        | ExprArray
+        | ExprArrayList
+        | ExprParen
+        | ExprTuple
+        | ExprBlock
+        | ExprMatch
+        | ExprIf
+}
+
+// The names of the type parameters that `n` declares: those of regions are in lower case.
+fn type_params(w: &World, n: Node) -> Buf<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+    let out: Buf<Node> = Buf::new();
+    let (t, src) = (w.tree(n.unit), w.src(n.unit));
+    if let Some(list) = t.child(n.id, Kind::TParams) {
+        for p in t.nodes(list) {
+            let name = name_of(t, p) ?? continue;
+            if t.text(src, name).first().copied() is Some(b'A'..=b'Z') {
+                out.push(Node { unit: n.unit, id: name })
+            }
+        }
+    };
+    out
+}
+
+// Whether `n` declares a type parameter `name`.
+fn declares(w: &World, n: Node, name: &[u8]) -> Bool with Alloc {alloc: tail}, Files, Lock, Panic {
+    for p in &type_params(w, n) { if w.text(*p) == name { return true } };
+    false
+}
+
+pub fn has_recv(w: &World, n: Node) -> Bool with Alloc {alloc: tail}, Files, Lock, Panic {
+    w.child(n, Kind::Recv).is_some()
+}
+
+// Whether a token of node `n` itself is `text`.
+fn holds(t: &Tree, src: &[u8], n: tree::Id, text: &[u8]) -> Bool with Panic {
+    for c in t.tokens(n) { if t.text(src, c) == text { return true } };
+    false
+}
+
+// The path that the tokens of `n` itself write, up to its first bracket: `a::b`.
+pub fn path_of(t: &Tree, src: &[u8], n: tree::Id) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for c in t.tokens(n) {
+        match t.tok(c) {
+            Some(Ident(_) | Kw(SelfType | SelfValue)) => out = joined_path(&out, t.text(src, c)),
+            Some(Sym(ColonColon)) => (),
+            _ => break,
+        }
+    };
+    out
+}
+
+// Whether the `&` that a `match` or an `if let` has before the expression `n` is a `&mut`; `None`
+// where there is none.
+fn borrow_before(t: &Tree, n: tree::Id) -> Option<Bool> with Panic {
+    let mutable = false;
+    let k = n.0;
+    while 0 < k {
+        k -= 1;
+        match t.tok(tree::Id(k))? {
+            Sym(Amp) => return Some(mutable),
+            Kw(Mut) if !mutable => mutable = true,
+            tok if tok.is_trivia() => (),
+            _ => return None,
+        }
+    };
+    None
+}
+
+// The names before token `n`, each with its `::`, and the token before those.
+pub fn path_before(t: &Tree, src: &[u8], n: tree::Id) -> (Buf<u8>, Option<surface::token::Tok>) with
+    Alloc,
+    Panic,
+{
+    let out: Buf<u8> = Buf::new();
+    let k = n.0;
+    let after_name = true;
+    while 0 < k {
+        k -= 1;
+        let tok = t.tok(tree::Id(k)) ?? continue;
+        if tok.is_trivia() { continue };
+        if after_name {
+            if !(tok is Sym(ColonColon)) { return (out, Some(tok)) }
+        } else {
+            if !(tok is Ident(_) | Kw(SelfType)) { return (out, Some(tok)) };
+            out = joined_path(t.text(src, tree::Id(k)), &out)
+        };
+        after_name = !after_name
+    };
+    (out, None)
+}
+
+fn args_of(t: &Tree, call: tree::Id) -> Buf<tree::Id> with Alloc, Panic {
+    let out: Buf<tree::Id> = Buf::new();
+    if let Some(list) = t.child(call, Kind::Args) { for c in t.nodes(list) { out.push(c) } };
+    out
+}
+
+// The variant or the op `name` of `n`, of a kind `keep` takes; of a named row, of an effect it names.
+fn member_of(w: &World, n: Node, name: &[u8], keep: fn(Kind) -> Bool) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    if w.kind(n) is RowItem { return brought(w, n, name, 0) };
+    let t = w.tree(n.unit);
+    for c in t.nodes(n.id) {
+        let k = t.kind(c) ?? continue;
+        if !(k is Variant | Op) || !keep(k) { continue };
+        let m = Node { unit: n.unit, id: c };
+        if w.name(m).is_some_and(|x| x == name) { return Some(m) }
+    };
+    None
+}
+
+// The op `name` of an effect that the named row `n` stands for, `depth` rows into one another.
+fn brought(w: &World, n: Node, name: &[u8], depth: usize) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    // One declared through itself has no end.
+    if depth == 8 { return None };
+    let row = w.child(n, Kind::Row)?;
+    let t = w.tree(n.unit);
+    for c in t.nodes(row.id) {
+        let atom = w.child(Node { unit: n.unit, id: c }, Kind::QualName) ?? continue;
+        let of = w.named_by(atom, |k| k is Effect | RowItem) ?? continue;
+        let op = if w.kind(of) is RowItem {
+            brought(w, of, name, depth + 1)
+        } else {
+            member_of(w, of, name, |k| k is Op)
+        };
+        if op.is_some() { return op }
+    };
+    None
+}
+
+// The field `name` of the struct or the variant `n`, or the one at `place`.
+fn field_of(w: &World, n: Node, name: &[u8], place: Option<usize>) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let t = w.tree(n.unit);
+    let k = 0;
+    for c in t.nodes(n.id) {
+        let f = Node { unit: n.unit, id: c };
+        match t.kind(c) {
+            Some(TupleField) => {
+                if Some(k) == place { return if w.is_visible(f) { Some(f) } else { None } };
+                k += 1
+            },
+            Some(Param) => if w.name(f).is_some_and(|x| x == name) { return Some(f) },
+            _ => (),
+        }
+    };
+    None
+}
+
+// The `k`th unnamed field of the variant or the struct `n`.
+fn nth_type(w: &World, n: Node, k: usize) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    nth_of(w, n, k, |k| k is Ty | TupleField)
+}
+
+// The `k`th child of `n` of a kind `keep` takes.
+fn nth_of(w: &World, n: Node, k: usize, keep: fn(Kind) -> Bool) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let t = w.tree(n.unit);
+    let at = 0;
+    for c in t.nodes(n.id) {
+        if !keep(t.kind(c) ?? continue) { continue };
+        if at == k { return Some(Node { unit: n.unit, id: c }) };
+        at += 1
+    };
+    None
+}
+
+// The `Fn(…)` bound that `n` gives its type parameter `name`.
+fn fn_bound(w: &World, n: Node, name: &[u8]) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let t = w.tree(n.unit);
+    for p in t.nodes(t.child(n.id, Kind::TParams)?) {
+        let of = name_of(t, p) ?? continue;
+        if t.text(w.src(n.unit), of) != name { continue };
+        return Some(Node { unit: n.unit, id: t.child(p, Kind::FnBound)? })
+    };
+    None
+}
+
+// The node that `n` is a child of.
+pub fn parent(t: &Tree, n: tree::Id) -> Option<tree::Id> with Panic {
+    let k = n.0;
+    while 0 < k {
+        k -= 1;
+        if t.kind(tree::Id(k)).is_some() && n.0 < t.end(tree::Id(k)).0 { return Some(tree::Id(k)) }
+    };
+    None
+}
+
+// The named `impl`, `impl H<T> Tr for T`, that the file means by `name`: its own, or one it imports.
+fn impl_named(w: &World, name: &[u8]) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+    let (u, item) = match w.imported(OWN, name) {
+        Some((module, item)) => (w.module(OWN, module)?, item),
+        None => (OWN, name),
+    };
+    let t = w.tree(u);
+    for c in t.nodes(t.root()) {
+        let id = t.child(c, Kind::ImplName) ?? continue;
+        let n = Node { unit: u, id };
+        if w.name(n).is_some_and(|x| x == item) { return Some(n) }
+    };
+    None
+}
+
+// The unit of std that declares what the compiler knows as `name`.
+fn home_of(w: &World, name: Str) -> Option<UnitId> with Alloc {alloc: tail}, Files, Lock, Panic {
+    for (n, module) in &BUILTIN {
+        if *n == name { return w.module(OWN, &joined_path(b"std", module.as_bytes())) }
+    };
+    w.module(OWN, b"std::prelude")
+}
+
+const STD: [(&[u8], &[u8]); 4] = [
+    (b"/std/prelude.weir", b"pub effect Stdin { fn read_line(b: &mut [u8]) -> Result<usize, Int>; }\n"),
+    (b"/std/buf.weir", b"use iter::{Iterator};
+pub struct Buf<T> { len: usize }
+pub struct BufIter<T> { at: usize }
+impl<T> Buf<T> {
+    pub fn new() -> Buf<T> { x }
+    pub fn from_slice(s: &[T]) -> Buf<T> { x }
+    pub fn iter(&self) -> BufIter<T> { x }
+    pub fn pop(&mut self) -> Option<T> { x }
+    pub fn sort_by(&mut self, before: fn(&T, &T) -> Bool with E) {}
+}
+impl<T> Iterator for BufIter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> { x }
+}
+"),
+    (b"/std/iter.weir", b"pub trait Iterator {
+    type Item;
+    fn next(&mut self) -> Option<Self::Item>;
+    fn skip(self, n: usize) -> Skip<Self> { x }
+    fn find<P: Fn(&Self::Item) -> Bool>(&mut self, p: P) -> Option<Self::Item> { x }
+}
+pub struct Skip<I> { inner: I }
+impl<I: Iterator> Iterator for Skip<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> { x }
+}
+pub struct Range<T> { pub lo: T }
+pub struct RangeInclusive<T> { pub lo: T }
+"),
+    (b"/std/slice.weir", b"pub fn first<T>(s: &[T]) -> Option<&T> { x }\n"),
+];
+
+const MAIN: &[u8] = b"use std::buf::{Buf, BufIter};
+struct Pair<A, B> { a: A, b: B }
+struct Two(Int, Str);
+struct W<T> { v: T }
+enum Shape<T> { Dot, At(T, Int), Named { of: T } }
+const LIMIT: u32 = 3;
+fn keep<T, F: Fn(Str, (u8, T)) -> Bool>(x: T, f: F) {}
+fn same<T>(x: T, y: T) -> T { x }
+fn get<T: copy>(w: &W<T>) -> T { w.v }
+trait Area { fn area(&self) -> Self; fn unit() -> Self; }
+impl<T> W<T> {
+    const ZERO: u8 = 0;
+    fn new(v: T) -> Self { x }
+    fn inner(&self) -> &T { x }
+}
+impl Area for W<Int> {}
+impl<A> W<A> { fn m(&self, v: &mut Buf<A>, s: &[u8], r: Result<Int, Str>) {
+    ";
+
+// The type of what is before the `$` at the end of each of `bodies`, written in a method of `W<A>`.
+fn typed_all(bodies: &[&[u8]]) -> String with Alloc, Lock, Panic {
+    let out = String::new();
+    let docs = mutex(Documents::new());
+    with InMemory(&STD);
+    for body in bodies {
+        let text: Buf<u8> = Buf::from_slice(MAIN);
+        text.extend_from_slice(*body);
+        text.extend_from_slice(b". } }\n");
+        let doc = Document {
+            uri: String::from_str("file:///p/main.weir"),
+            path: Buf::from_slice(b"/p/main.weir"),
+            text: Text::new(text),
+            version: None,
+            seq: 1,
+        };
+        let w = World::of(&docs, &doc);
+        let (tree, dot) = (w.tree(OWN), MAIN.len() + body.len());
+        let y = Typer::new(&w, u32::try_from(dot) ?? 0);
+        for t in tree.leaves(tree.root()) {
+            if usize::from(tree.hi(t)) == dot + 1 {
+                let ty = y.before_dot(t);
+                y.show(ty, &mut out);
+                break
+            }
+        };
+        out.push('\n')
+    };
+    out
+}
+
+#[test]
+fn a_value_is_what_it_is_made_as() with Alloc, Lock, Panic {
+    assert_eq(
+        typed_all(
+            &[
+                b"let p = Pair { a: 1, b: \"x\" }; p",
+                b"let p = Pair { a: 1, b: \"x\" }; p.b",
+                b"let t = Two(1, \"x\"); t",
+                b"let e = At(b'x', 2); e",
+                b"Some(LIMIT)",
+                b"Ok(1.5f32)",
+                b"(1 + 2u16, 'c')",
+                b"self",
+                b"W::ZERO",
+            ],
+        ).as_bytes(),
+        b"Pair<Int, Str>
+Str
+Two
+Shape<u8>
+Option<u32>
+Result<f32, _>
+(Int, char)
+W<A>
+u8
+",
+    )
+}
+
+#[test]
+fn a_call_gives_what_is_declared() with Alloc, Lock, Panic {
+    assert_eq(
+        typed_all(
+            &[
+                b"same(1u8, x)",
+                b"let b = Box::new(1); get(&W::new(true))",
+                b"W::new(1).inner()",
+                b"W::new(1).area()",
+                b"let b = v.pop()?; b",
+                b"v.iter().skip(1).next()",
+                b"s.first()",
+                b"s.len()",
+                b"read_line(&mut b)",
+                b"1 + v[0]",
+            ],
+        ).as_bytes(),
+        b"u8
+Bool
+&Int
+W<Int>
+A
+Option<&A>
+Option<&u8>
+usize
+Result<usize, Int>
+A
+",
+    )
+}
+
+#[test]
+fn a_part_is_of_what_is_matched() with Alloc, Lock, Panic {
+    assert_eq(
+        typed_all(
+            &[
+                b"let (a, W { v: q }) = (1, W { v: 'c' }); q",
+                b"if let Some(x) = v.pop() { x",
+                b"match &At(1u8, 2) { Dot => 1, At(k, _) => { k",
+                b"match r { Ok(n) => n, Err(e) => { e",
+                b"let [h, t @ ..] = s; t",
+                b"for x in v { x",
+                b"for x in &mut Buf::from_slice(s) { x",
+                b"for (i, c) in v.iter(), k in 0u8.. { k",
+                b"for c in v.iter().skip(1) { c",
+                b"v.iter().find(|x| x",
+                b"v.sort_by(|a, b| b",
+                b"let k = 1; keep(k, |n, (_, m)| m",
+                b"if s",
+            ],
+        ).as_bytes(),
+        b"char
+A
+&u8
+Str
+&[u8]
+&mut A
+&mut u8
+u8
+&A
+&&A
+&A
+Int
+&[u8]
+",
+    )
+}

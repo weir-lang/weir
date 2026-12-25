@@ -1,0 +1,304 @@
+// The request loop (docs/state-machines.md L-Phase, L-Ticket): it reads each message, keeps the
+// open documents, answers what needs one document's text alone, and hands every other request to a
+// task of its own. So nothing that takes long keeps it from the next message, which may be the one
+// that takes a request back.
+//
+// Each request is answered once: by the loop, or by its task, with a result, or with the reason it
+// was ended for.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::string::{String};
+use std::task::{Tasks};
+use lsp::answer::{Abilities, Answer, Capabilities, ErrorCode, Triggers, failure, reply};
+use lsp::document::{Document};
+use lsp::features;
+use lsp::names::{heard};
+use lsp::protocol::{Ask, Call, Envelope, Id, Misfit, call};
+use lsp::semantics;
+use lsp::semantics::{Outcome, Semantics, View, Why};
+use lsp::wire::{Frame};
+use lsp::worker::{Note, Post, work};
+
+// The other end of the two streams: what it says, and what it is told. They are two effects since
+// they are used by two tasks, one of which may wait for long.
+pub effect Hear default portable migrates {
+    // Its next message; waits for it.
+    once fn receive() -> Frame;
+}
+
+pub effect Tell default portable cross {
+    // Sends it the message `body`.
+    fn send(body: &[u8]);
+}
+
+// Nothing, where the work panicked: one answer that fails leaves the server serving.
+handler Caught for Panic -> Option<Answer> {
+    fn panic(_m) {
+        None
+    }
+}
+
+// Where the protocol's lifecycle is.
+enum Phase: copy {
+    // Before `initialize`, the only request served.
+    Fresh,
+    Running,
+    // After `shutdown`: only `exit` is.
+    Shut,
+}
+
+// A request that a task answers.
+struct Ticket {
+    id: Id,
+    uri: String,
+    ask: Ask,
+    // Its place in `Post::lines`, busy until it is answered.
+    line: usize,
+}
+
+// Requests that something makes moot.
+enum Which: copy {
+    All,
+    Named(&Id),
+    Of(&String),
+    // Those of a document that a later one asks for again.
+    Again(&String, &Ask),
+}
+
+impl Which {
+    fn has(self, t: &Ticket) -> Bool {
+        match self {
+            All => true,
+            Named(id) => t.id == *id,
+            Of(uri) => t.uri == *uri,
+            Again(uri, ask) => t.uri == *uri && ask.supersedes(&t.ask),
+        }
+    }
+}
+
+struct Server {
+    phase: Phase,
+    tickets: Buf<Ticket>,
+}
+
+// Serves the peer until it says `exit` or its messages end; whether it had said `shutdown`. The
+// tasks it starts end soon after: each request is asked to end, and what is left to send is sent.
+pub fn serve(post: &Post) -> Bool with
+    Alloc {alloc: tail} portable,
+    Hear,
+    Lock portable,
+    Semantics,
+    Tasks portable migrates cross inside(post, Alloc, Lock, Semantics, Tell),
+    Tell,
+{
+    spawn(|| deliver(post));
+    spawn(|| work(post));
+    let s = Server { phase: Fresh, tickets: Buf::new() };
+    loop {
+        match receive() {
+            Body(body) => if s.heed(&body, post) { break },
+            Rejected(why) => post.out.send(failure(None, Parse, why.as_bytes())),
+            Broken(why) => {
+                let m = String::from_fmt(f"invalid frame: {why}");
+                post.out.send(failure(None, Parse, m.as_bytes()));
+                break
+            },
+            End => break,
+        }
+    };
+    s.end(post);
+    post.out.close();
+    s.phase is Shut
+}
+
+// Sends what is left to send, until no more is.
+fn deliver(post: &Post) with Alloc portable, Lock portable, Tasks, Tell {
+    while let Some(some) = post.out.wait() { for m in &some { send(m) } }
+}
+
+impl Server {
+    // Does what the message `body` asks; whether it is the last.
+    fn heed(&mut self, body: &Buf<u8>, post: &Post) -> Bool with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Semantics,
+        Tasks portable migrates cross inside(post, Alloc, Lock, Semantics),
+    {
+        let Envelope { id, method, answers } = match heard(body) {
+            Ok(e) => e,
+            Err(e) => {
+                post.out.send(failure(None, Parse, String::from_fmt(&e).as_bytes()));
+                return false
+            },
+        };
+        let Some(method) = method else {
+            // An answer to the server's own request changes nothing.
+            if !answers { self.refuse(&id, InvalidRequest, b"missing method", post) };
+            return false
+        };
+        let method = method.as_bytes();
+        match (self.phase, method) {
+            (_, b"exit") => return true,
+            (Fresh, b"initialize") | (Running, _) => (),
+            (Fresh, _) => {
+                self.refuse(&id, NotInitialized, b"the server is not initialized", post);
+                return false
+            },
+            (Shut, _) => {
+                self.refuse(&id, InvalidRequest, b"the server is shut down", post);
+                return false
+            },
+        };
+        match (call(method, body), id) {
+            (Ok(Initialize(client)), id) => {
+                if self.phase is Running {
+                    self.refuse(&id, InvalidRequest, b"the server is already initialized", post);
+                    return false
+                };
+                self.phase = Running;
+                post.notes.send(Client(client));
+                if let Some(id) = id { post.out.send(reply(&id, &abilities())) }
+            },
+            (Ok(Shutdown), id) => {
+                self.phase = Shut;
+                self.end(post);
+                if let Some(id) = id { post.out.send(reply(&id, &Answer::Null)) }
+            },
+            (Ok(Cancel(id)), _) => self.moot(Named(&id), Why::Cancelled, post),
+            (Ok(Open(o)), _) => {
+                post.docs.with_lock(|docs| docs.open(&o));
+                self.edited(&o.uri, post)
+            },
+            (Ok(Change(c)), _) => if post.docs.with_lock(|docs| docs.change(&c)) {
+                self.edited(&c.text_document.uri, post)
+            },
+            (Ok(Save(s)), _) => {
+                if post.docs.with_lock(|docs| docs.save(&s)) {
+                    self.edited(&s.text_document.uri, post)
+                }
+            },
+            (Ok(Close(uri)), _) => {
+                post.docs.with_lock(|docs| docs.close(uri.as_bytes()));
+                self.moot(Of(&uri), Why::Modified, post);
+                post.notes.send(Note::Closed(uri));
+                post.stop.ask(Why::Modified)
+            },
+            (Ok(Call::Ask(uri, ask)), Some(id)) => self.ask(id, uri, ask, post),
+            (Ok(_), _) => (),
+            (Err(UnknownMethod), id) => {
+                let m = String::from_fmt(f"unknown method `{method}`");
+                self.refuse(&id, MethodNotFound, m.as_bytes(), post)
+            },
+            (Err(BadParams), id) => {
+                let what = method.strip_prefix(b"textDocument/") ?? method;
+                let m = String::from_fmt(f"invalid {what} params");
+                self.refuse(&id, InvalidParams, m.as_bytes(), post)
+            },
+        };
+        false
+    }
+
+    // Fails request `id`; a notification, which has none, is dropped.
+    fn refuse(&self, id: &Option<Id>, code: ErrorCode, why: &[u8], post: &Post) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Tasks,
+    {
+        if let Some(id) = id { post.out.send(failure(Some(id), code, why)) }
+    }
+
+    // `uri` has a new text: what reads the one before is moot. The note goes before the worker is
+    // asked to stop, so a check that begins after it has read the note.
+    fn edited(&mut self, uri: &String, post: &Post) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Tasks,
+    {
+        self.moot(Of(uri), Why::Modified, post);
+        post.notes.send(Edited(uri.clone()));
+        post.stop.ask(Why::Modified)
+    }
+
+    // Asks the task of each request of `which` to end, and forgets those answered.
+    fn moot(&mut self, which: Which, why: Why, post: &Post) with Free {
+        let lines = post.lines.as_slice();
+        self.tickets.retain(|t| lines.get(t.line).is_some_and(|l| l.busy.load(Acquire)));
+        for t in &self.tickets {
+            if which.has(t) { if let Some(l) = lines.get(t.line) { l.stop.ask(why) } }
+        }
+    }
+
+    // Ends every request and check, and the worker with them.
+    fn end(&mut self, post: &Post) with Free, Lock portable, Tasks {
+        self.moot(All, Why::Cancelled, post);
+        post.notes.close();
+        post.stop.ask(Why::Cancelled)
+    }
+
+    fn ask(&mut self, id: Id, uri: String, ask: Ask, post: &Post) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Semantics,
+        Tasks portable migrates cross inside(post, Alloc, Lock, Semantics),
+    {
+        self.moot(Again(&uri, &ask), Why::Cancelled, post);
+        let doc = post.docs.with_lock(|docs| docs.get(uri.as_bytes()).map(|d| d.copied()));
+        let Some(doc) = doc else { return post.out.send(reply(&id, &Answer::Null)) };
+        if ask is Symbols | Folds | Format {
+            let answer = with Caught { features::at_once(&doc, &ask) };
+            return post.out.send(match answer {
+                Some(a) => reply(&id, &a),
+                None => faulty(&id, &ask),
+            })
+        };
+        // Of those not busy, no ticket is left: `moot` has forgotten them.
+        let Some(k) = post.lines.position(|l| !l.busy.load(Acquire)) else {
+            return post.out.send(failure(Some(&id), Failed, b"too many requests at once"))
+        };
+        let line = &post.lines[k];
+        line.stop.clear();
+        line.busy.store(true, Relaxed);
+        self.tickets.push(Ticket { id: id.clone(), uri, ask: ask.clone(), line: k });
+        spawn(move(id, doc, ask) || {
+            let Some(line) = post.lines.as_slice().get(k) else { return };
+            let v = View { docs: &post.docs, doc: &doc, stop: &line.stop };
+            post.out.send(answered(&id, v, &ask));
+            line.busy.store(false, Release)
+        })
+    }
+}
+
+// What tells the client that the server failed at `ask`.
+fn faulty(id: &Id, ask: &Ask) -> Buf<u8> with Alloc {alloc: tail} {
+    let m = String::from_fmt(f"weir: internal error answering {ask.kind()}");
+    failure(Some(id), Internal, m.as_bytes())
+}
+
+// The message that answers request `id`, which asks `ask`.
+fn answered(id: &Id, v: View, ask: &Ask) -> Buf<u8> with Alloc {alloc: tail} portable, Semantics {
+    let got = if v.stop.asked().is_some() { Moot } else { answer_or_none(v, ask) };
+    match got {
+        Is(a) => reply(id, &a),
+        Refused(why) => failure(Some(id), Failed, why.as_bytes()),
+        Moot => match v.stop.asked() {
+            Some(Modified) => failure(Some(id), ErrorCode::Modified, b"the document changed"),
+            _ => failure(Some(id), ErrorCode::Cancelled, b"cancelled or superseded"),
+        },
+    }
+}
+
+fn answer_or_none(v: View, ask: &Ask) -> Outcome<Answer> with
+    Alloc {alloc: tail} portable,
+    Semantics,
+{
+    with semantics::Failed { features::answer(v, ask) }
+}
+
+fn abilities() -> Answer with Alloc {
+    Answer::Abilities(Abilities {
+        capabilities: Capabilities {
+            completion_provider: Triggers { trigger_characters: Buf::from_slice(&[".", ":"]) },
+            signature_help_provider: Triggers { trigger_characters: Buf::from_slice(&["(", ","]) },
+        },
+    })
+}

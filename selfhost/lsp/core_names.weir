@@ -1,0 +1,578 @@
+// What the names of a Core W file name, read off its tokens: the items it declares, their members, and
+// the locals of each body, every one of which Core W introduces by a form of its own. A file that
+// does not lex has none, and a member whose holder's type the text does not write is found only
+// where one item alone declares that name.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use front::{parsed};
+use lex::{hi, lex};
+use lsp::answer::{DocumentEdit, Edited, Highlight, Hover, Location, Markup, Renamable, TextEdit, WorkspaceEdit};
+use lsp::semantics::{Failed, Outcome, Semantics, View};
+use lsp::text::{Position, Range};
+use parse::{Diag};
+use token::{Ident, Label, Punct, RawIdent, Sym, Token};
+use word;
+
+// Answers for the names of a `.w` document, and hands everything else on.
+pub handler CoreNamed: shared cross for Semantics with
+    Alloc {alloc: tail} portable,
+    rest: Semantics,
+{
+    fn hover(v, at) {
+        if v.doc.is_surface() { return rest.hover(v, at) };
+        with Failed;
+        let n = Names::of(v);
+        let Some(d) = n.at(v, at).and_then(|t| n.named(t)) else { return Is(None) };
+        let shown = String::from_fmt(f"```weir\n{n.head(d)}\n```");
+        Is(Some(Hover { contents: Markup { value: shown } }))
+    }
+    fn definition(v, at) {
+        if v.doc.is_surface() { return rest.definition(v, at) };
+        with Failed;
+        let n = Names::of(v);
+        let Some(d) = n.at(v, at).and_then(|t| n.named(t)) else { return Is(None) };
+        Is(Some(Location { uri: v.doc.uri.clone(), range: n.range(v, d) }))
+    }
+    fn references(v, at, declared) {
+        if v.doc.is_surface() { return rest.references(v, at, declared) };
+        with Failed;
+        let n = Names::of(v);
+        let out: Buf<Location> = Buf::new();
+        for &t in &n.occurrences(v, at) {
+            if !declared && n.names[t] == Some(t) { continue };
+            out.push(Location { uri: v.doc.uri.clone(), range: n.range(v, t) })
+        };
+        Is(out)
+    }
+    fn highlights(v, at) {
+        if v.doc.is_surface() { return rest.highlights(v, at) };
+        with Failed;
+        let n = Names::of(v);
+        let out: Buf<Highlight> = Buf::new();
+        for &t in &n.occurrences(v, at) { out.push(Highlight { range: n.range(v, t) }) };
+        Is(out)
+    }
+    fn renamable(v, at) {
+        if v.doc.is_surface() { return rest.renamable(v, at) };
+        with Failed;
+        let n = Names::of(v);
+        match n.at(v, at) {
+            Some(t) if n.named(t).is_some() => Is(Renamable {
+                range: n.range(v, t),
+                placeholder: String::from_utf8_lossy(n.word(t)),
+            }),
+            _ => Refused(String::from_str("there is no name to rename at this position")),
+        }
+    }
+    fn rename(v, at, to) {
+        if v.doc.is_surface() { return rest.rename(v, at, to) };
+        with Failed;
+        if !is_name(to) { return Refused(String::from_fmt(f"`{to}` is not an identifier")) };
+        let n = Names::of(v);
+        let all = n.occurrences(v, at);
+        if all.is_empty() {
+            return Refused(String::from_str("there is no name to rename at this position"))
+        };
+        if let Some(why) = n.changes(&all, to) { return Refused(why) };
+        let edits: Buf<TextEdit> = Buf::new();
+        for &t in &all {
+            edits.push(TextEdit { range: n.range(v, t), new_text: String::from_utf8_lossy(to) })
+        };
+        let changes: Buf<DocumentEdit> = Buf::new();
+        let text_document = Edited { uri: v.doc.uri.clone(), version: v.doc.version };
+        changes.push(DocumentEdit { text_document, edits });
+        Is(WorkspaceEdit { document_changes: changes })
+    }
+    ..rest
+}
+
+// Whether `to` may name something: a word, or a raw one.
+fn is_name(to: &[u8]) -> Bool {
+    let w = to.strip_prefix(b"r#") ?? to;
+    word::is_name(w) && w != b"_"
+}
+
+// A binder and the tokens it is in scope of.
+struct Local: copy {
+    at: usize,
+    from: usize,
+    to: usize,
+}
+
+// A member of an item: a field of a struct, an op of an effect.
+struct Member: copy {
+    // The token that names the item.
+    of: usize,
+    at: usize,
+}
+
+struct Names {
+    src: Buf<u8>,
+    // Without comments, the end of the file last.
+    toks: Buf<Token>,
+    // Where the bracket each token opens is closed, and which one each token is in.
+    close: Buf<usize>,
+    open: Buf<Option<usize>>,
+    items: Buf<usize>,
+    members: Buf<Member>,
+    locals: Buf<Local>,
+    // The declaring token that each names, itself where it declares.
+    names: Buf<Option<usize>>,
+}
+
+const OPENS: [Sym; 3] = [Sym::LBrace, Sym::LParen, Sym::LBracket];
+
+impl Names {
+    fn of(v: View) -> Names with Alloc {alloc: tail}, Panic {
+        Names::read(v.doc.text.as_bytes())
+    }
+
+    fn read(src: &[u8]) -> Names with Alloc {alloc: tail}, Panic {
+        let toks: Buf<Token> = Buf::new();
+        if lex(src, &mut toks).is_err() { toks.clear() };
+        let n = Names {
+            src: Buf::from_slice(src),
+            toks,
+            close: Buf::new(),
+            open: Buf::new(),
+            items: Buf::new(),
+            members: Buf::new(),
+            locals: Buf::new(),
+            names: Buf::new(),
+        };
+        n.brackets();
+        let i = 0usize;
+        while i < n.toks.len() { i = n.item(i) };
+        for i in 0..n.toks.len() { n.bind(i) };
+        for i in 0..n.toks.len() {
+            let d = n.resolve(i);
+            n.names.push(d)
+        };
+        n
+    }
+
+    fn brackets(&mut self) with Alloc, Panic {
+        let around: Buf<usize> = Buf::new();
+        for i in 0..self.toks.len() {
+            self.close.push(self.toks.len());
+            if self.is_close(i) { if let Some(o) = around.pop() { self.close[o] = i } };
+            self.open.push(around.last().copied());
+            if self.is_open(i) { around.push(i) }
+        }
+    }
+
+    fn is_open(&self, i: usize) -> Bool with Panic {
+        OPENS.iter().any(|s| self.sym(i, *s))
+    }
+
+    fn is_close(&self, i: usize) -> Bool with Panic {
+        self.sym(i, Sym::RBrace) || self.sym(i, Sym::RParen) || self.sym(i, Sym::RBracket)
+    }
+
+    fn sym(&self, i: usize, s: Sym) -> Bool with Panic {
+        if self.toks.len() <= i { return false };
+        match self.toks[i].tok {
+            Punct(p) => p == s,
+            _ => false,
+        }
+    }
+
+    fn is_word(&self, i: usize) -> Bool with Panic {
+        i < self.toks.len() && self.toks[i].tok is Ident | RawIdent | Label
+    }
+
+    // Token `i` as a name: a raw one without its `r#`; empty past the end.
+    fn word(&self, i: usize) -> &[u8] with Panic {
+        if self.toks.len() <= i { return b"" };
+        let t = self.toks[i];
+        let from = if t.tok is RawIdent { t.lo + 2 } else { t.lo };
+        &self.src[from..hi(&self.src, t)]
+    }
+
+    // Whether token `i` is the word of the grammar `w`.
+    fn kw(&self, i: usize, w: &[u8]) -> Bool with Panic {
+        i < self.toks.len() && self.toks[i].tok is Ident && self.word(i) == w
+    }
+
+    // The next token `s` from `i` on that no bracket opened since holds.
+    fn next(&self, i: usize, s: Sym) -> usize with Panic {
+        while i < self.toks.len() && !self.sym(i, s) {
+            if self.is_close(i) { return i };
+            i = if self.is_open(i) { self.close[i] + 1 } else { i + 1 }
+        };
+        i
+    }
+
+    // Reads the item that starts at token `i`, its members and what its header binds; the token
+    // after it.
+    fn item(&mut self, i: usize) -> usize with Alloc, Panic {
+        let k = i;
+        while !self.kw(k, b"fn") && !HEADS.iter().any(|w| self.kw(k, w.as_bytes())) {
+            if self.toks.len() <= k { return k };
+            k += 1
+        };
+        // `const unsafe fn f`.
+        while !self.kw(k, b"fn") && (self.kw(k + 1, b"fn") || self.kw(k + 1, b"unsafe")) { k += 1 };
+        // `static thread N`.
+        if self.kw(k, b"static") && self.kw(k + 1, b"thread") && !self.sym(k + 2, Sym::Colon) {
+            k += 1
+        };
+        let name = k + 1;
+        // A `;` ends an item without a body; one's body is its first `{` after its header.
+        let body = self.next(name, Sym::LBrace);
+        let semi = self.next(name, Sym::Semi);
+        let end = if semi < body { semi } else { self.close.as_slice().get(body).copied() ?? body };
+        if self.kw(k, b"canon") { return end + 1 };
+        if self.is_word(name) { self.items.push(name) };
+        // `struct S … { … } drop[c: E] { … }`.
+        if self.kw(k, b"struct") && self.kw(end + 1, b"drop") {
+            end = self.close.as_slice().get(self.next(end + 2, Sym::LBrace)).copied() ?? end
+        };
+        for t in name + 1..end {
+            if self.open[t] != Some(body) || !self.is_word(t) || end < semi && semi < body {
+                continue
+            };
+            let first = self.sym(t - 1, Sym::LBrace) || self.sym(t - 1, Sym::Comma);
+            if self.kw(k, b"struct") && first && self.sym(t + 1, Sym::Colon)
+                || self.kw(k, b"effect") && self.kw(t - 1, b"op")
+            {
+                self.members.push(Member { of: name, at: t })
+            } else if self.kw(k, b"enum") && first {
+                self.items.push(t)
+            }
+        };
+        end + 1
+    }
+
+    // Adds what token `i` binds in a body or a header.
+    fn bind(&mut self, i: usize) with Alloc, Panic {
+        if !self.is_word(i) || i == 0 { return };
+        let holder = self.open[i];
+        let outer = match holder {
+            Some(o) => self.close[o],
+            None => self.toks.len(),
+        };
+        if self.toks[i].tok is Label {
+            if self.sym(i + 1, Sym::Colon) {
+                let to = self.block_after(i);
+                self.locals.push(Local { at: i, from: i, to })
+            };
+            return
+        };
+        if self.kw(i - 1, b"let") {
+            let from = self.next(i, Sym::Semi);
+            return self.locals.push(Local { at: i, from, to: outer })
+        };
+        let after = self.sym(i + 1, Sym::Assign);
+        if self.kw(i - 1, b"with") && after || self.kw(i - 1, b"cont") {
+            let from = self.next(i, Sym::LBrace);
+            return self.locals.push(Local { at: i, from, to: self.block_after(i) })
+        };
+        if self.kw(i - 1, b"for") && self.kw(i + 1, b"in") {
+            return self.locals.push(Local { at: i, from: i, to: self.block_after(i) })
+        };
+        // `finally[c] {`, and a literal's `[f]: {`, whose binder stands for each field.
+        let alone = self.sym(i - 1, Sym::LBracket) && self.sym(i + 1, Sym::RBracket);
+        if alone && 2 <= i && (self.kw(i - 2, b"finally") || self.sym(i + 2, Sym::Colon)) {
+            return self.locals.push(Local { at: i, from: i, to: self.block_after(i + 1) })
+        };
+        if self.sym(i + 1, Sym::Colon) && self.opens_a_binder(i) {
+            return self.locals.push(Local { at: i, from: i, to: self.header_end(i) })
+        };
+        // `V(x, y) => e`, `x => e`; the arm's end, or the end of a fact guarded so.
+        let arrow = match holder {
+            Some(o) if self.sym(o, Sym::LParen) && self.sym(self.close[o] + 1, Sym::FatArrow) => {
+                self.close[o] + 1
+            },
+            _ => if self.sym(i + 1, Sym::FatArrow) { i + 1 } else { return },
+        };
+        if self.sym(i + 1, Sym::LParen) || self.item_named(self.word(i)).is_some() { return };
+        let end = self.next(arrow + 1, Sym::Comma);
+        if self.sym(arrow + 1, Sym::LBrace) { end = self.close[arrow + 1] };
+        self.locals.push(Local { at: i, from: arrow, to: end })
+    }
+
+    // The end of the first block after token `i`.
+    fn block_after(&self, i: usize) -> usize with Panic {
+        let b = self.next(i, Sym::LBrace);
+        self.close.as_slice().get(b).copied() ?? b
+    }
+
+    // Whether `x:` at token `i` is a parameter: of values, capabilities, types or a closure.
+    fn opens_a_binder(&self, i: usize) -> Bool with Panic {
+        let k = i - 1;
+        while 0 < k && (self.kw(k, b"mut") || self.kw(k, b"reserve")) { k -= 1 };
+        if self.sym(k, Sym::Lt) || self.sym(k, Sym::Pipe) { return true };
+        if self.sym(k, Sym::LParen) || self.sym(k, Sym::LBracket) { return true };
+        if !self.sym(k, Sym::Comma) { return false };
+        // After a comma in braces it is a field, but in the list a `<` or a `|` opened.
+        match self.open[i] {
+            Some(o) if self.sym(o, Sym::LBrace) => (),
+            None => (),
+            Some(_) => return true,
+        };
+        while 0 < k {
+            k -= 1;
+            if self.is_close(k) || self.sym(k, Sym::Semi) || self.is_open(k) { return false };
+            if self.sym(k, Sym::Gt) { return false };
+            if self.sym(k, Sym::Lt) || self.sym(k, Sym::Pipe) { return true }
+        };
+        false
+    }
+
+    // Where a parameter's scope ends: the end of the body its header is before, the `;` of an op,
+    // or the end of the type it is written in.
+    fn header_end(&self, i: usize) -> usize with Panic {
+        let k = match self.open[i] {
+            Some(o) if !self.sym(o, Sym::LBrace) => self.close[o] + 1,
+            _ => i,
+        };
+        let (body, semi) = (self.next(k, Sym::LBrace), self.next(k, Sym::Semi));
+        if semi < body { semi } else { self.close.as_slice().get(body).copied() ?? body }
+    }
+
+    fn item_named(&self, w: &[u8]) -> Option<usize> with Panic {
+        self.items.iter().find(|&&i| self.word(i) == w).copied()
+    }
+
+    // The innermost local named as token `i` is that is in scope there.
+    fn local(&self, i: usize) -> Option<usize> with Panic {
+        let best: Option<Local> = None;
+        for &l in &self.locals {
+            if l.at == i { return Some(i) };
+            if i < l.from || l.to < i || self.word(l.at) != self.word(i) { continue };
+            if (self.toks[l.at].tok is Label) != (self.toks[i].tok is Label) { continue };
+            if best.is_none_or(|b| b.at < l.at) { best = Some(l) }
+        };
+        best.map(|l| l.at)
+    }
+
+    fn resolve(&self, i: usize) -> Option<usize> with Panic {
+        if !self.is_word(i) { return None };
+        if self.items.contains(&i) || self.members.iter().any(|m| m.at == i) { return Some(i) };
+        if self.toks[i].tok is Label { return self.local(i) };
+        if 0 < i && self.sym(i - 1, Sym::Dot) {
+            let holder = if 2 <= i && self.is_word(i - 2) { self.type_of(i - 2) } else { None };
+            return self.member(holder, self.word(i))
+        };
+        if let Some(o) = self.open[i] {
+            if self.sym(o, Sym::LBrace) {
+                // `P { x: e }`.
+                let first = i == o + 1 || self.sym(i - 1, Sym::Comma);
+                if first && self.sym(i + 1, Sym::Colon) && 0 < o {
+                    if let Some(s) = self.item_named(self.word(o - 1)) {
+                        return self.member(Some(s), self.word(i))
+                    }
+                };
+                // `tail op(…) {` in a handler.
+                if KINDS.iter().any(|k| self.kw(i - 1, k.as_bytes())) {
+                    return self.member(self.handled(o), self.word(i))
+                }
+            }
+        };
+        if let Some(l) = self.local(i) { return Some(l) };
+        self.item_named(self.word(i))
+    }
+
+    // Member `w` of the item `of`; of any where that is not known and one alone has it.
+    fn member(&self, of: Option<usize>, w: &[u8]) -> Option<usize> with Panic {
+        let found: Option<usize> = None;
+        for m in &self.members {
+            if self.word(m.at) != w { continue };
+            if of == Some(m.of) { return Some(m.at) };
+            if found.is_some() { return None };
+            found = Some(m.at)
+        };
+        if of.is_some_and(|i| self.members.iter().any(|m| m.of == i)) { None } else { found }
+    }
+
+    // The item that the type written of the local at token `i` names, behind what refers to it.
+    fn type_of(&self, i: usize) -> Option<usize> with Panic {
+        let k = self.local(i)? + 1;
+        if !self.sym(k, Sym::Colon) { return None };
+        for t in k + 1..self.toks.len() {
+            if self.is_open(t) || self.is_close(t) || self.sym(t, Sym::Amp) { continue };
+            if !self.is_word(t) { return None };
+            if let Some(i) = self.item_named(self.word(t)) { return Some(i) }
+        };
+        None
+    }
+
+    // The effect that the handler whose clauses are in the braces at `o` is for.
+    fn handled(&self, o: usize) -> Option<usize> with Panic {
+        let k = o;
+        while 0 < k {
+            k -= 1;
+            if self.sym(k, Sym::RBrace) || self.sym(k, Sym::Semi) { return None };
+            if self.kw(k, b"for") { return self.item_named(self.word(k + 1)) }
+        };
+        None
+    }
+
+    fn at(&self, v: View, at: Position) -> Option<usize> with Panic {
+        let byte = usize::from(v.doc.text.offset(at)?);
+        let i = self.toks.partition_point(|t| t.lo <= byte);
+        // The name the place is in or at the end of.
+        for k in [i -| 1, i -| 2] {
+            if self.is_word(k) && self.toks[k].lo <= byte && byte <= hi(&self.src, self.toks[k]) {
+                return Some(k)
+            }
+        };
+        None
+    }
+
+    fn named(&self, i: usize) -> Option<usize> with Panic {
+        self.names[i]
+    }
+
+    fn occurrences(&self, v: View, at: Position) -> Buf<usize> with Alloc, Panic {
+        let out: Buf<usize> = Buf::new();
+        let Some(d) = self.at(v, at).and_then(|t| self.named(t)) else { return out };
+        out.push(d);
+        for n in &self.names, i in 0.. { if i != d && *n == Some(d) { out.push(i) } };
+        out
+    }
+
+    fn range(&self, v: View, i: usize) -> Range with Panic {
+        let t = self.toks[i];
+        let of = |n: usize| u32::try_from(n).expect("a text is under 4 GiB");
+        v.doc.text.range(of(t.lo), of(hi(&self.src, t)))
+    }
+
+    // Why the tokens `all`, written `to`, would not name what they do; `None` where they would and
+    // nothing else does.
+    fn changes(&self, all: &Buf<usize>, to: &[u8]) -> Option<String> with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let text: Buf<u8> = Buf::new();
+        let from = 0usize;
+        for &t in &self.toks, i in 0.. {
+            if !all.contains(&i) { continue };
+            text.extend_from_slice(&self.src[from..t.lo]);
+            text.extend_from_slice(to);
+            from = hi(&self.src, t)
+        };
+        text.extend_from_slice(&self.src[from..]);
+        let after = Names::read(&text);
+        let old = String::from_utf8_lossy(self.word(all[0]));
+        if parses(&self.src) && !parses(&text) {
+            return Some(String::from_fmt(f"`{to}` is a word of the grammar where `{old}` is"))
+        };
+        let plain = to.strip_prefix(b"r#") ?? to;
+        if self.items.contains(&all[0]) && self.item_named(plain).is_some_and(|i| i != all[0]) {
+            return Some(String::from_fmt(f"`{to}` is declared already"))
+        };
+        if after.names.len() != self.names.len() {
+            return Some(String::from_fmt(f"`{old}` cannot be written `{to}` there"))
+        };
+        for &n in &self.names, i in 0.. {
+            if after.names[i] != n {
+                return Some(
+                    String::from_fmt(f"renaming `{old}` to `{to}` would change what a name means"),
+                )
+            }
+        };
+        None
+    }
+
+    // What declares token `d`, as the file writes it: an item up to its body, a local or a field
+    // with its type.
+    fn head(&self, d: usize) -> &[u8] with Panic {
+        if !self.items.contains(&d) || !self.is_word(d - 1) {
+            let end = d + 1;
+            if self.sym(end, Sym::Colon) {
+                while end < self.toks.len() && !self.ends_a_type(end) {
+                    end = if self.is_open(end) { self.close[end] + 1 } else { end + 1 }
+                }
+            };
+            return self.between(d, end)
+        };
+        let k = d - 1;
+        while 0 < k && self.is_word(k - 1) { k -= 1 };
+        let (body, semi) = (self.next(d, Sym::LBrace), self.next(d, Sym::Semi));
+        self.between(k, if semi < body { semi } else { body })
+    }
+
+    fn ends_a_type(&self, i: usize) -> Bool with Panic {
+        self.is_close(i)
+            || self.sym(i, Sym::Comma)
+            || self.sym(i, Sym::Assign)
+            || self.sym(i, Sym::Semi)
+            || self.sym(i, Sym::Pipe)
+            || self.sym(i, Sym::Gt)
+    }
+
+    // The text of the tokens from `a` up to `b`.
+    fn between(&self, a: usize, b: usize) -> &[u8] with Panic {
+        if b <= a { return b"" };
+        &self.src[self.toks[a].lo..hi(&self.src, self.toks[b - 1])]
+    }
+}
+
+handler Reads for Diag -> Bool {
+    fallible fn error(_lo, _hi, _msg) {}
+    fn stop() {
+        false
+    }
+}
+
+fn parses(src: &[u8]) -> Bool with Alloc, Panic {
+    with Reads;
+    parsed(src);
+    true
+}
+
+const HEADS: [Str; 8] = [
+    "struct",
+    "enum",
+    "effect",
+    "handler",
+    "const",
+    "limit",
+    "canon",
+    "static",
+];
+
+const KINDS: [Str; 6] = ["tail", "fallible", "raise", "terminal", "linear", "once"];
+
+// Each name of `src` that starts at one of its `^`, with where it is declared: `name:byte`.
+fn told(src: Str, marks: Str) -> String with Alloc, Panic {
+    let n = Names::read(src.as_bytes());
+    let out = String::new();
+    for (i, m) in marks.as_bytes().iter().enumerate() {
+        if *m != b'^' { continue };
+        let Some(t) = n.toks.position(|t| t.lo == i) else { continue };
+        let at = n.named(t).map(|d| n.toks[d].lo) ?? 9999;
+        out.push_fmt(f"{n.word(t)}:{at} ")
+    };
+    out
+}
+
+#[test]
+fn a_name_is_its_nearest_binder() with Alloc, Panic {
+    let got = told(
+        "fn f<r: region>[a: E](x: Int) -> Int { let x = x; g(|y: Int| -> Int { y }, x) }",
+        "                                               ^  ^                   ^    ^   ",
+    );
+    assert_eq(got.as_bytes(), b"x:22 g:9999 y:53 x:43 ")
+}
+
+#[test]
+fn a_member_is_its_holders() with Alloc, Panic {
+    let got = told(
+        "struct P: copy { x: Int } effect E { tail op x() -> Int; } fn f[e: E](p: P) -> Int { e.x(); p.x }",
+        "                                                                                     ^ ^    ^ ^  ",
+    );
+    assert_eq(got.as_bytes(), b"e:64 x:45 p:70 x:17 ")
+}
+
+#[test]
+fn an_arm_binds_for_itself() with Alloc, Panic {
+    let got = told(
+        "fn f(o: Option<Int>, x: Int) -> Int { match o { Some(x) => x, None => x } }",
+        "                                            ^              ^          ^    ",
+    );
+    assert_eq(got.as_bytes(), b"o:5 x:53 x:21 ")
+}

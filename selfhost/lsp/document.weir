@@ -1,0 +1,206 @@
+// The open documents (docs/state-machines.md L-Doc). The request loop alone changes them; the tasks
+// that read them take the one they are asked of as a copy of their own, and the text of each other
+// file when they come to it.
+use std::buf::{Buf};
+use std::bytes::{hex_digit, is_ascii_alphanumeric};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use lsp::protocol::{Change, ContentChange, Opened, Save, Versioned};
+use lsp::text::{Position, Range, Text};
+
+pub struct Document {
+    pub uri: String,
+    pub path: Buf<u8>,
+    pub text: Text,
+    // As the client counts them.
+    pub version: Option<i64>,
+    // As the server does: each text it is given has a number of its own, greater than any before.
+    pub seq: u64,
+}
+
+impl Document {
+    // Whether it is a program in the surface language, which alone has a tree here.
+    pub fn is_surface(&self) -> Bool {
+        self.path.ends_with(b".weir")
+    }
+
+    pub fn copied(&self) -> Document with Alloc {
+        Document {
+            uri: self.uri.clone(),
+            path: Buf::from_slice(&self.path),
+            text: self.text.copied(),
+            version: self.version,
+            seq: self.seq,
+        }
+    }
+}
+
+pub struct Documents {
+    all: Buf<Document>,
+    seq: u64,
+}
+
+impl Documents {
+    pub fn new() -> Documents with Alloc {
+        Documents { all: Buf::new(), seq: 0 }
+    }
+
+    pub fn get(&self, uri: &[u8]) -> Option<&{self} Document> {
+        for d in &self.all { if d.uri.as_bytes() == uri { return Some(d) } };
+        None
+    }
+
+    fn get_mut(&mut self, uri: &[u8]) -> Option<&{self} mut Document> {
+        for d in &mut self.all { if d.uri.as_bytes() == uri { return Some(d) } };
+        None
+    }
+
+    // The document that is the file at `path`.
+    pub fn at_path(&self, path: &[u8]) -> Option<&{self} Document> {
+        for d in &self.all { if d.path.as_bytes() == path { return Some(d) } };
+        None
+    }
+
+    // The files that the open documents are.
+    pub fn paths(&self) -> Buf<Buf<u8>> with Alloc {
+        let out: Buf<Buf<u8>> = Buf::new();
+        for d in &self.all { out.push(d.path.clone()) };
+        out
+    }
+
+    fn next(&mut self) -> u64 {
+        self.seq +%= 1;
+        self.seq
+    }
+
+    pub fn open(&mut self, o: &Opened) with Alloc {
+        self.close(o.uri.as_bytes());
+        let seq = self.next();
+        self.all.push(Document {
+            uri: o.uri.clone(),
+            path: path_of(o.uri.as_bytes()),
+            text: Text::new(Buf::from_slice(o.text.as_bytes())),
+            version: o.version,
+            seq,
+        })
+    }
+
+    // Makes the changes in their order, each of the text the one before left; whether the document
+    // is open, without which they are changes of nothing.
+    pub fn change(&mut self, c: &Change) -> Bool with Alloc {
+        let seq = self.next();
+        let Some(d) = self.get_mut(c.text_document.uri.as_bytes()) else { return false };
+        for ContentChange { range, text: by } in &c.content_changes {
+            match *range {
+                Some(r) => {
+                    let (a, b) = (d.text.offset_or_end(r.start), d.text.offset_or_end(r.end));
+                    if a <= b { d.text.replace(a, b, by.as_bytes()) }
+                },
+                None => d.text = Text::new(Buf::from_slice(by.as_bytes())),
+            }
+        };
+        d.version = c.text_document.version;
+        d.seq = seq;
+        true
+    }
+
+    // Gives the document a number of its own again, and the text saved where the client says it;
+    // whether it is open.
+    pub fn save(&mut self, s: &Save) -> Bool with Alloc {
+        let seq = self.next();
+        let Some(d) = self.get_mut(s.text_document.uri.as_bytes()) else { return false };
+        if let Some(t) = &s.text { d.text = Text::new(Buf::from_slice(t.as_bytes())) };
+        d.seq = seq;
+        true
+    }
+
+    pub fn close(&mut self, uri: &[u8]) with Free {
+        self.all.retain(|d| d.uri.as_bytes() != uri)
+    }
+}
+
+const SCHEME: &[u8] = b"file://";
+
+// The path a `file://` URI names; another URI names itself.
+pub fn path_of(uri: &[u8]) -> Buf<u8> with Alloc {
+    let out = Buf::new();
+    let Some(rest) = uri.strip_prefix(SCHEME) else {
+        out.extend_from_slice(uri);
+        return out
+    };
+    let left = rest;
+    while let [b, after @ ..] = left {
+        left = after;
+        if *b == b'%' {
+            if let [hi, lo, past @ ..] = after {
+                if let (Some(h), Some(l)) = (hex_digit(*hi), hex_digit(*lo)) {
+                    out.push((h << 4 | l).wrap::<u8>());
+                    left = past;
+                    continue
+                }
+            }
+        };
+        out.push(*b)
+    };
+    out
+}
+
+// The `file://` URI of the absolute path `path`.
+pub fn uri_of(path: &[u8]) -> String with Alloc {
+    let out = String::from_str("file://");
+    for &b in path {
+        if is_ascii_alphanumeric(b) || b"-._~/:".contains(&b) {
+            out.push(char::from(b))
+        } else {
+            out.push_fmt(f"%{b:02X}")
+        }
+    };
+    out
+}
+
+fn changed(uri: Str, edits: &[(Option<(u32, u32, u32, u32)>, Str)]) -> Change with Alloc {
+    let content_changes = Buf::new();
+    for &(at, by) in edits {
+        let range = at.map(
+            |(l, c, m, d)| Range {
+                start: Position { line: l, character: c },
+                end: Position { line: m, character: d },
+            },
+        );
+        content_changes.push(ContentChange { range, text: String::from_str(by) })
+    };
+    Change {
+        text_document: Versioned { uri: String::from_str(uri), version: Some(2) },
+        content_changes,
+    }
+}
+
+#[test]
+fn a_uri_names_a_path_and_back() with Alloc, Panic {
+    assert_eq(&path_of(b"file:///a%20b/%C3%A9%zz")[..], "/a b/é%zz".as_bytes());
+    assert_eq(uri_of("/a b/é.weir".as_bytes()).as_bytes(), b"file:///a%20b/%C3%A9.weir");
+    assert_eq(&path_of(b"untitled:1")[..], b"untitled:1")
+}
+
+#[test]
+fn changes_are_made_in_order() with Alloc, Panic {
+    let docs = Documents::new();
+    docs.open(
+        &Opened {
+            uri: String::from_str("file:///a"),
+            version: Some(1),
+            text: String::from_str("one\ntwo\n"),
+        },
+    );
+    let first = docs.get(b"file:///a").expect("open").seq;
+    let edits = [(Some((0, 0, 0, 3)), "1"), (Some((0, 1, 1, 0)), "+"), (Some((0, 9, 9, 9)), "!")];
+    assert(docs.change(&changed("file:///a", &edits)), "it is open");
+    let now = docs.get(b"file:///a").expect("open");
+    assert_eq(now.text.as_bytes(), b"1+two!");
+    assert_eq(now.version, Some(2));
+    assert(first < now.seq, "each text has its number");
+    assert(docs.change(&changed("file:///a", &[(None, "all")])), "the whole text");
+    assert_eq(docs.at_path(b"/a").expect("open").text.as_bytes(), b"all");
+    docs.close(b"file:///a");
+    assert(!docs.change(&changed("file:///a", &[])), "a closed document has no changes")
+}

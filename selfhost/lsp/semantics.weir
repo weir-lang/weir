@@ -1,0 +1,110 @@
+// What the server asks of whoever knows the language: a program checked, and what its names and
+// types say at a place. The server (lsp::server) is written over this effect alone, so a test drives
+// it with a handler that plays a script, and the answers may come from the names of a file
+// (lsp::outline) as from the elaborator's tables.
+use std::buf::{Buf};
+use std::string::{String};
+use lsp::answer::{CodeAction, Completions, Diagnostic, Highlight, Hint, Hover, Location, Renamable, SignatureHelp, WorkspaceEdit};
+use lsp::document::{Document, Documents};
+use lsp::text::{Position, Range};
+
+// Why work nobody waits for any longer should end.
+pub enum Why: copy {
+    // The client took its request back, or made one that replaces it.
+    Cancelled,
+    // The document it reads was edited or closed.
+    Modified,
+}
+
+// Asks work in another task to end. The first reason given is kept.
+pub struct Stop {
+    why: Atomic<u8>,
+}
+
+impl Stop {
+    pub fn new() -> Stop {
+        Stop { why: atomic(0) }
+    }
+
+    pub fn ask(&self, why: Why) {
+        let n: u8 = match why {
+            Cancelled => 1,
+            Modified => 2,
+        };
+        let _ = self.why.compare_exchange(0, n, Release, Relaxed);
+    }
+
+    pub fn asked(&self) -> Option<Why> {
+        match self.why.load(Acquire) {
+            0 => None,
+            2 => Some(Modified),
+            _ => Some(Cancelled),
+        }
+    }
+
+    // Forgets what was asked.
+    pub fn clear(&self) {
+        self.why.store(0, Relaxed)
+    }
+}
+
+// What an answer is made from: `doc`, as it was when it was asked, and of the other files, those of
+// `docs` that are open as they are when they are read. Whoever makes it looks at `stop` every few
+// milliseconds and answers `Moot` once it is asked.
+pub struct View: copy {
+    pub docs: &Mutex<Documents>,
+    pub doc: &Document,
+    pub stop: &Stop,
+}
+
+pub enum Outcome<T> {
+    Is(T),
+    // The server will not, and the client shows its user why.
+    Refused(String),
+    // Ended, for `View::stop` asked it.
+    Moot,
+}
+
+// Has a panic end one answer, not the server: each clause that makes one from the program does its
+// work under it, since what a handler takes from outside it outlives the answer.
+pub handler Failed<T> for Panic -> Outcome<T> with Alloc {alloc: tail} portable {
+    fn panic(m) {
+        Refused(String::from_fmt(f"weir: internal error: {m}"))
+    }
+}
+
+// A file a check read: by its path, and the number of its text where it was open.
+pub struct Read {
+    pub path: Buf<u8>,
+    pub seq: Option<u64>,
+}
+
+// What a check found: the diagnostics of each document they are in, the one checked always among
+// them, and the files it read, by which a later edit of one is known to make it stale.
+pub struct Report {
+    pub found: Buf<(String, Buf<Diagnostic>)>,
+    pub read: Buf<Read>,
+    // What the check does not say anything of, though it should, and why: `found` may lack errors.
+    pub unjudged: Buf<String>,
+}
+
+// Each op answers for the text of `v.doc`, open. A place in it is a position, as the client has it.
+// An op keeps the thread it is asked on until it answers: a check is work, not a wait.
+pub effect Semantics default portable cross {
+    // Checks the program the document is of. `related`: whether each diagnostic's notes go with it.
+    fn check(v: View, related: Bool) -> Outcome<Report>;
+    fn hover(v: View, at: Position) -> Outcome<Option<Hover>>;
+    fn definition(v: View, at: Position) -> Outcome<Option<Location>>;
+    // Every place that names what the one at `at` does, its declaration first where `declared`.
+    fn references(v: View, at: Position, declared: Bool) -> Outcome<Buf<Location>>;
+    // Those in the document.
+    fn highlights(v: View, at: Position) -> Outcome<Buf<Highlight>>;
+    fn completion(v: View, at: Position) -> Outcome<Completions>;
+    fn signature(v: View, at: Position) -> Outcome<Option<SignatureHelp>>;
+    fn hints(v: View, within: Range) -> Outcome<Buf<Hint>>;
+    // The name at `at`, where it may be renamed.
+    fn renamable(v: View, at: Position) -> Outcome<Renamable>;
+    fn rename(v: View, at: Position, to: &[u8]) -> Outcome<WorkspaceEdit>;
+    // The fixes of what a check finds on the lines of `within`.
+    fn fixes(v: View, within: Range) -> Outcome<Buf<CodeAction>>;
+}

@@ -1,0 +1,918 @@
+// `textDocument/completion` off the trees alone (docs/commands.md "weir lsp"): what may stand at a
+// place of a file that is being written, so that nearly always does not parse there. After `e.` the
+// members of `e`'s type (lsp::typer); after `a::` what is in the module or the type `a`; in the
+// braces of a literal or a pattern the fields they do not name yet; elsewhere every name in reach,
+// and once a name is begun those of the modules the file does not import, each with its `use`.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::answer::{Completion, CompletionKind as As, Completions, TextEdit};
+use lsp::attribute::{attributes};
+use lsp::declared::{head};
+use lsp::document::{Document, Documents};
+use lsp::library::{Files, InMemory};
+use lsp::scope::{Local, declared_kind};
+use lsp::semantics::{Stop, View};
+use lsp::source::{name_of};
+use lsp::text::{Position, Text};
+use lsp::typer::{BUILTIN, Members, Typer, VARIANTS, has_recv, path_of};
+use lsp::world::{Node, OWN, UnitId, Use, World};
+use surface::token::{BlockComment, Char, Doc, FmtSpec, Interp, LineComment, Sym};
+use surface::tree;
+use surface::tree::{Kind, Tree};
+use word::{is_word};
+
+// The words of the grammar offered where a name may start.
+const KEYWORDS: [Str; 49] = [
+    "fn",
+    "let",
+    "mut",
+    "if",
+    "else",
+    "match",
+    "loop",
+    "while",
+    "for",
+    "in",
+    "is",
+    "return",
+    "break",
+    "continue",
+    "struct",
+    "enum",
+    "effect",
+    "handler",
+    "trait",
+    "impl",
+    "use",
+    "pub",
+    "const",
+    "extern",
+    "limit",
+    "row",
+    "within",
+    "type",
+    "with",
+    "where",
+    "requires",
+    "ensures",
+    "self",
+    "Self",
+    "true",
+    "false",
+    "move",
+    "dyn",
+    "unsafe",
+    "shield",
+    "wrapping",
+    "comptime",
+    "resume",
+    "cancel",
+    "destroy",
+    "discard",
+    "forget",
+    "finally",
+    "cont",
+];
+
+const MORE_KEYWORDS: [Str; 3] = ["on_abort", "par", "as"];
+
+// What the compiler knows and no file of std declares.
+const UNDECLARED: [(Str, As); 2] = [("Bytes", As::Struct), ("level", As::Function)];
+
+// How many items that need a `use` are offered at most: past it the client is told to ask again as
+// the name grows. clangd's default, and more than an editor shows at once.
+const IMPORTABLE: usize = 100;
+
+// Where a completion is asked.
+enum Place {
+    // In a comment, a string or a number.
+    Nowhere,
+    // After the `.` that is or ends this token.
+    Member(tree::Id),
+    // After `a::b::`, the path without its last `::`.
+    Path(Buf<u8>),
+    // In a `use` before its first `::`.
+    Package,
+    // After `#[`, a name begun at this byte.
+    Attribute(u32),
+    // After `#[inline(`.
+    Hint,
+    // Where a name may start, at this byte.
+    Name(u32),
+}
+
+// The completions at `at`, the best first; none in a Core W document, a comment or a string.
+pub fn complete(v: View, at: Position) -> Completions with Alloc {alloc: tail}, Files, Lock, Panic {
+    let none = Completions { is_incomplete: false, items: Buf::new() };
+    if !v.doc.is_surface() { return none };
+    let at = v.doc.text.offset(at) ?? return none;
+    let w = World::of(v.docs, v.doc);
+    let place = place(&w, at);
+    // Before the `.`: after it a closure whose body is written has ended.
+    let from = match &place {
+        Member(dot) => w.tree(OWN).lo(*dot),
+        _ => at,
+    };
+    let c = Completer { w: &w, y: Typer::new(&w, from), at, out: Buf::new(), cut: false };
+    match place {
+        Nowhere => (),
+        Attribute(from) => c.out = attributes(w.tree(OWN), w.src(OWN), from, w.in_std),
+        Hint => {
+            c.add("always", As::Keyword, "hint: inline every call");
+            c.add("never", As::Keyword, "hint: inline no call")
+        },
+        Member(dot) => c.members(dot),
+        Path(path) => c.path(&w.unaliased(OWN, &path)),
+        Package => {
+            c.submodules(b"");
+            c.add("std", As::Module, "the standard library")
+        },
+        Name(from) => c.names(from),
+    };
+    let Completer { out, cut, .. } = c;
+    let seen: HashSet<String> = HashSet::new();
+    out.retain(|i| seen.insert(i.label.clone()));
+    for i in &mut out, k in 0.. { i.sort_text = String::from_fmt(f"{k:05}") };
+    Completions { is_incomplete: cut, items: out }
+}
+
+struct Completer {
+    w: &World,
+    y: Typer,
+    at: u32,
+    out: Buf<Completion>,
+    // Whether there are more.
+    cut: Bool,
+}
+
+impl Completer {
+    fn add(&mut self, label: Str, kind: As, detail: Str) with Alloc {alloc: tail} {
+        self.out.push(made(label.as_bytes(), kind, String::from_str(detail)))
+    }
+
+    // ---- members
+
+    // What a value before the `.` at token `t` has.
+    fn members(&mut self, t: tree::Id) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        if let Some(name) = word_before(tree, t) {
+            let name = tree.text(src, name);
+            let n = self.y.scope.locals.len();
+            if self.y.scope.local(tree, src, name, n).is_none() {
+                if let Some(e) = self.effect(OWN, name) {
+                    self.ops(e, 0);
+                    if !self.out.is_empty() { return }
+                }
+            }
+        };
+        let of = self.y.before_dot(t);
+        for from in &self.y.members(of, false) {
+            match *from {
+                Fields(n) => self.fields(n),
+                Impl(n) => self.methods(n, true),
+                Trait(n, _) => self.methods(n, true),
+                Routed(f, _) => self.declared(f, Some(As::Method)),
+                View(v) => self.add(v.name, As::Method, v.head),
+            }
+        }
+    }
+
+    // Adds what `n` declares, as a `kind` where it says one.
+    fn declared(&mut self, n: Node, kind: Option<As>) with Alloc {alloc: tail}, Files, Lock, Panic {
+        if let Some(c) = completion(self.w, n) {
+            c.kind = kind ?? c.kind;
+            self.out.push(c)
+        }
+    }
+
+    // The methods of the `impl` or the trait `n` that the file may name, or what follows its type's
+    // `::`.
+    fn methods(&mut self, n: Node, recv: Bool) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let t = w.tree(n.unit);
+        let all = w.kind(n) is Trait || t.child(n.id, Kind::ImplTrait).is_some();
+        for c in t.nodes(n.id) {
+            let m = Node { unit: n.unit, id: c };
+            let is = match declared_kind(t, c) {
+                Some(ImplMethod | TraitMethod | Fn) => has_recv(w, m) == recv,
+                Some(Const) => !recv,
+                _ => false,
+            };
+            if is && (all || w.is_visible(m)) { self.declared(m, None) }
+        }
+    }
+
+    // The fields of the struct or the variant `n`, those of a tuple struct by their places.
+    fn fields(&mut self, n: Node) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let t = w.tree(n.unit);
+        let k = 0;
+        for c in t.nodes(n.id) {
+            let f = Node { unit: n.unit, id: c };
+            let seen = t.is(n.id, Kind::Variant) || w.is_visible(f);
+            match t.kind(c) {
+                Some(Param) => if seen { self.declared(f, None) },
+                Some(TupleField) => {
+                    if seen {
+                        let ty = match w.child(f, Kind::Ty) {
+                            Some(ty) => one_line(w.text(ty)),
+                            None => String::new(),
+                        };
+                        let label = String::from_fmt(f"{k}");
+                        self.out.push(made(label.as_bytes(), As::Field, ty))
+                    };
+                    k += 1
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // ---- effects
+
+    // The effect `name` as unit `from` names it, or else any that has the name.
+    fn effect(&self, from: UnitId, name: &[u8]) -> Option<Node> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        if let Some(n) = w.item(from, name, |k| k is Effect) { return Some(n) };
+        if let Some((module, item)) = w.imported(from, name) {
+            if let Some(u) = w.module(from, module) {
+                if let Some(n) = w.item(u, item, |k| k is Effect) { return Some(n) }
+            }
+        };
+        let line: Buf<u8> = Buf::from_slice(b"effect ");
+        line.extend_from_slice(name);
+        for u in w.units() {
+            if w.src(u).find(&line).is_none() { continue };
+            if let Some(n) = w.item(u, name, |k| k is Effect) { return Some(n) }
+        };
+        None
+    }
+
+    // The ops of effect `n`, those of its parents first.
+    fn ops(&mut self, n: Node, depth: usize) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let t = w.tree(n.unit);
+        for c in t.nodes(n.id) {
+            if !t.is(c, Kind::QualName) || depth == 8 { continue };
+            let path = path_of(t, w.src(n.unit), c);
+            let (module, name) = path.rsplit_once_str(b"::") ?? (b"", path.as_bytes());
+            let above = if module.is_empty() {
+                self.effect(n.unit, name)
+            } else {
+                match w.module(n.unit, module) {
+                    Some(u) => w.item(u, name, |k| k is Effect),
+                    None => None,
+                }
+            };
+            if let Some(p) = above { self.ops(p, depth + 1) }
+        };
+        for c in t.nodes(n.id) {
+            if t.is(c, Kind::Op) { self.declared(Node { unit: n.unit, id: c }, Some(As::Method)) }
+        }
+    }
+
+    // ---- paths
+
+    // What may follow `path::`.
+    fn path(&mut self, path: &[u8]) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        if path == b"std" {
+            for u in w.units() {
+                let name = w.path(u).strip_prefix(b"std::") ?? continue;
+                self.out.push(made(name, As::Module, String::from_utf8_lossy(w.path(u))))
+            };
+            return
+        };
+        self.submodules(path);
+        if let Some(u) = w.module(OWN, path) {
+            let t = w.tree(u);
+            for c in t.nodes(t.root()) {
+                let n = Node { unit: u, id: c };
+                if !t.is(c, Kind::Impl) && w.is_visible(n) { self.declared(n, None) }
+            };
+            return
+        };
+        let of = self.y.path_type(path);
+        match self.y.at(of) {
+            Named { decl: Item(n), .. } => {
+                let t = w.tree(n.unit);
+                for c in t.nodes(n.id) {
+                    let is = match t.kind(n.id) {
+                        Some(Enum) => t.is(c, Kind::Variant),
+                        Some(Trait) => t.kind(c) is Some(TraitMethod | ImplMethod),
+                        _ => false,
+                    };
+                    if is { self.declared(Node { unit: n.unit, id: c }, None) }
+                }
+            },
+            Named { decl: Builtin(e), .. } => for (of, name) in &VARIANTS {
+                if *of == e { self.variant(*of, *name) }
+            },
+            _ => (),
+        };
+        for from in &self.y.members(of, true) {
+            match *from {
+                Impl(n) => self.methods(n, false),
+                Trait(n, _) => self.methods(n, false),
+                _ => (),
+            }
+        }
+    }
+
+    // The next names of the modules under `path`: of the package's own, and those of the packages it
+    // depends on by their aliases.
+    fn submodules(&mut self, path: &[u8]) with Alloc {alloc: tail}, Panic {
+        let w = self.w;
+        if !w.packaged { return };
+        for u in w.units() {
+            if u == OWN || w.is_std(u) && !w.in_std { continue };
+            let whole = w.use_path(u);
+            let rest = if path.is_empty() {
+                whole
+            } else {
+                let after = whole.strip_prefix(path) ?? continue;
+                after.strip_prefix(b"::") ?? continue
+            };
+            let (name, _) = rest.split_once_str(b"::") ?? (rest, b"");
+            if path.is_empty() && w.deps.iter().any(|d| d.as_bytes() == name) { continue };
+            let to = whole.len() - rest.len() + name.len();
+            self.out.push(made(name, As::Module, String::from_utf8_lossy(&whole[..to])))
+        };
+        if path.is_empty() {
+            for d in &w.deps {
+                self.out.push(made(d.as_bytes(), As::Module, String::from_fmt(f"dep {*d}")))
+            }
+        }
+    }
+
+    // ---- names
+
+    // The names in reach where one starts at byte `from`.
+    fn names(&mut self, from: u32) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        if let Some(n) = self.braced(from) {
+            self.fields(n);
+            let named = named_fields(tree, src, from);
+            self.out.retain(|i| !named.iter().any(|f| f.as_bytes() == i.label.as_bytes()));
+            return
+        };
+        for l in self.y.scope.locals.iter().rev() {
+            let name = tree.text(src, l.at);
+            self.out.push(made(name, As::Variable, local_detail(w, &self.y, l)))
+        };
+        for &p in self.y.scope.params.iter().rev() {
+            let detail = String::from_str("type parameter");
+            self.out.push(made(tree.text(src, p), As::TypeParameter, detail))
+        };
+        for c in tree.nodes(tree.root()) {
+            // Not the name that is being written.
+            let begun = name_of(tree, c).is_some_and(|t| tree.hi(t) == self.at);
+            if tree.is(c, Kind::Error) && begun { continue };
+            self.with_ops(Node { unit: OWN, id: c })
+        };
+        for u in w.uses(OWN) { self.imports(u) };
+        self.prelude();
+        for k in &KEYWORDS { self.add(*k, As::Keyword, "keyword") };
+        for k in &MORE_KEYWORDS { self.add(*k, As::Keyword, "keyword") };
+        if from < self.at && !declares_at(tree, src, from) {
+            self.importable(&Buf::from_slice(&src[usize::from(from)..usize::from(self.at)]))
+        }
+    }
+
+    // An item, and the ops of an effect, which are called by their own names too.
+    fn with_ops(&mut self, n: Node) with Alloc {alloc: tail}, Files, Lock, Panic {
+        self.declared(n, None);
+        let t = self.w.tree(n.unit);
+        for c in t.nodes(n.id) {
+            if t.is(c, Kind::Op) { self.declared(Node { unit: n.unit, id: c }, None) }
+        }
+    }
+
+    // The items `u` brings, those that are not found by name alone.
+    fn imports(&mut self, u: &Use) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let from = w.module(OWN, &u.module);
+        for (item, bound) in &u.names {
+            let before = self.out.len();
+            if let Some(unit) = from {
+                let t = w.tree(unit);
+                for c in t.nodes(t.root()) {
+                    let n = Node { unit, id: c };
+                    if t.kind(c) is Some(Impl | Use | Error) || !w.is_visible(n) { continue };
+                    if w.name(n).is_some_and(|x| x == item.as_bytes()) { self.with_ops(n) }
+                }
+            };
+            for k in before..self.out.len() {
+                let c = &mut self.out[k];
+                if c.label.as_bytes() == item.as_bytes() {
+                    c.label = String::from_utf8_lossy(bound)
+                }
+            };
+            if self.out.len() == before {
+                let detail = if item == bound {
+                    String::from_fmt(f"use {u.module}::{{{*item}}}")
+                } else {
+                    String::from_fmt(f"use {u.module}::{{{*item} as {*bound}}}")
+                };
+                self.out.push(made(bound, As::Reference, detail))
+            }
+        }
+    }
+
+    // What every file names without a `use`.
+    fn prelude(&mut self) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        for (name, module) in &BUILTIN {
+            // `weir lsp`, whose answers these are compared with, leaves it out.
+            if *name == "Atomic" { continue };
+            let kind = if *name is "Option" | "Result" { As::Enum } else { As::Struct };
+            self.out.push(made(name.as_bytes(), kind, String::from_fmt(f"std::{*module}")))
+        };
+        for (name, kind) in &UNDECLARED { self.add(*name, *kind, "built in") };
+        for (e, name) in &VARIANTS {
+            self.add(*e, As::Enum, "built in");
+            self.variant(*e, *name)
+        };
+        let u = w.module(OWN, b"std::prelude") ?? return;
+        let t = w.tree(u);
+        for c in t.nodes(t.root()) {
+            if t.kind(c) is Some(Effect | Handler | Fn) { self.with_ops(Node { unit: u, id: c }) }
+        }
+    }
+
+    fn variant(&mut self, e: Str, name: Str) with Alloc {alloc: tail} {
+        self.out.push(made(name.as_bytes(), As::EnumMember, String::from_fmt(f"{e}::{name}")))
+    }
+
+    // The `pub` items named from `begun` on, in any case, of the modules the file does not import
+    // them from, each with the `use` it needs. A name that is there already is left out.
+    fn importable(&mut self, begun: &[u8]) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let taken: HashSet<String> = HashSet::new();
+        for i in &self.out {
+            taken.insert(i.label.clone());
+        };
+        let left = IMPORTABLE;
+        for u in w.units() {
+            if u == OWN || !w.may_declare(u, begun) { continue };
+            let t = w.tree(u);
+            let at: Option<Import> = None;
+            for c in t.nodes(t.root()) {
+                let n = Node { unit: u, id: c };
+                let name = w.name(n) ?? continue;
+                if name.len() < begun.len() { continue };
+                if !name[..begun.len()].eq_ignore_ascii_case(begun) || !w.is_visible(n) {
+                    continue
+                };
+                if self.brings(u, name) { continue };
+                let found = completion(w, n) ?? continue;
+                if taken.contains(&found.label) { continue };
+                if left == 0 {
+                    self.cut = true;
+                    return
+                };
+                left -= 1;
+                taken.insert(found.label.clone());
+                if at.is_none() { at = Some(import_at(w, u)) };
+                if let Some(i) = &at { found.additional_text_edits = Some(i.edits(w, name)) };
+                self.out.push(found)
+            }
+        }
+    }
+
+    // Whether a `use` of the file brings item `name` of unit `u`.
+    fn brings(&self, u: UnitId, name: &[u8]) -> Bool with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        for x in w.uses(OWN) {
+            if !x.names.iter().any(|(item, _)| item.as_bytes() == name) { continue };
+            if w.module(OWN, &x.module) == Some(u) { return true }
+        };
+        false
+    }
+
+    // The declaration whose fields are named where a name starts at byte `at`.
+    fn braced(&mut self, at: u32) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let (tree, src) = (w.tree(OWN), w.src(OWN));
+        let n = braces_at(tree, at)?;
+        let path = path_of(tree, src, n);
+        self.y.braced(&w.unaliased(OWN, &path))
+    }
+}
+
+// ---- one completion
+
+fn made(label: &[u8], kind: As, detail: String) -> Completion with Alloc {alloc: tail} {
+    Completion {
+        label: String::from_utf8_lossy(label),
+        kind,
+        detail,
+        sort_text: String::new(),
+        additional_text_edits: None,
+    }
+}
+
+// What the declaration `n` completes to; `None` where it names nothing one writes.
+fn completion(w: &World, n: Node) -> Option<Completion> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let kind = match w.kind(n) {
+        Extern | Op => As::Function,
+        Fn | ImplMethod | TraitMethod => if has_recv(w, n) { As::Method } else { As::Function },
+        Struct => As::Struct,
+        Enum => As::Enum,
+        Effect | Trait | RowItem => As::Interface,
+        Handler => As::Class,
+        Const | Kind::Static => As::Constant,
+        LimitItem => As::TypeParameter,
+        Variant => As::EnumMember,
+        Param => As::Field,
+        _ => return None,
+    };
+    Some(made(w.name(n)?, kind, line_of(w, n)))
+}
+
+// The declaration `n` without its body, on one line.
+pub fn line_of(w: &World, n: Node) -> String with Alloc {alloc: tail}, Files, Lock, Panic {
+    one_line(head(w.tree(n.unit), w.src(n.unit), n.id).as_bytes())
+}
+
+// `text` on one line: each run of white space one space, none just inside a parenthesis.
+pub fn one_line(text: &[u8]) -> String with Alloc {alloc: tail} {
+    let out: Buf<u8> = Buf::new();
+    let space = false;
+    for &c in text {
+        if c is b' ' | b'\n' | b'\t' | b'\r' {
+            space = true;
+            continue
+        };
+        if c == b')' && space && out.ends_with(b",") {
+            out.pop();
+        };
+        if space && c != b')' && !out.is_empty() && !out.ends_with(b"(") { out.push(b' ') };
+        space = false;
+        out.push(c)
+    };
+    String::from_utf8_lossy(&out)
+}
+
+// What declares a local: its name and its type where that is written, else its statement.
+fn local_detail(w: &World, y: &Typer, l: &Local) -> String with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
+    let (tree, src) = (w.tree(OWN), w.src(OWN));
+    let name = tree.text(src, l.at);
+    match l.from {
+        Type(ty) => {
+            let ty = one_line(tree.text(src, ty));
+            String::from_fmt(f"{name}: {ty}")
+        },
+        Recv(r) => {
+            let borrow = tree.text(src, r);
+            let borrow = borrow.strip_suffix(b"self") ?? b"";
+            let of = y.scope.around.and_then(|n| tree.child(n, Kind::Ty));
+            let of = match of {
+                Some(ty) => one_line(tree.text(src, ty)),
+                None => String::from_str("Self"),
+            };
+            String::from_fmt(f"self: {borrow}{of}")
+        },
+        _ => {
+            let text = one_line(tree.text(src, l.form));
+            let end = text.char_indices().nth(80).map_or(text.byte_len(), |(i, _)| i);
+            String::from_utf8_lossy(&text.as_bytes()[..end])
+        },
+    }
+}
+
+// ---- a `use` that is added
+
+// Where the `use` of an item goes: into the list of one there is, on a line of its own after the
+// last, or before the first item.
+enum Goes: copy {
+    IntoList { first: Bool },
+    AfterUses,
+    BeforeItems,
+}
+
+struct Import {
+    module: Buf<u8>,
+    at: u32,
+    goes: Goes,
+}
+
+impl Import {
+    fn edits(&self, w: &World, name: &[u8]) -> Buf<TextEdit> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let new_text = match self.goes {
+            IntoList { first: true } => String::from_utf8_lossy(name),
+            IntoList { .. } => String::from_fmt(f", {name}"),
+            AfterUses => String::from_fmt(f"\nuse {self.module}::{{{name}}};"),
+            BeforeItems => String::from_fmt(f"use {self.module}::{{{name}}};\n\n"),
+        };
+        let out: Buf<TextEdit> = Buf::new();
+        let text = Text::new(Buf::from_slice(w.src(OWN)));
+        out.push(TextEdit { range: text.range(self.at, self.at), new_text });
+        out
+    }
+}
+
+// Where the `use` of an item of unit `u` goes.
+fn import_at(w: &World, u: UnitId) -> Import with Alloc {alloc: tail}, Files, Lock, Panic {
+    let (tree, src) = (w.tree(OWN), w.src(OWN));
+    let module: Buf<u8> = Buf::from_slice(w.use_path(u));
+    let last: Option<tree::Id> = None;
+    for x in w.uses(OWN) {
+        last = Some(x.node);
+        if !x.listed || w.module(OWN, &x.module) != Some(u) { continue };
+        let list = tree.child(x.node, Kind::UseList) ?? continue;
+        // Its last name, before its `}` and a comma that ends it.
+        let end: Option<tree::Id> = None;
+        for c in tree.parts(list) {
+            if !(tree.tok(c) is Some(Sym(Comma | RBrace))) { end = Some(c) }
+        };
+        if let Some(c) = end {
+            let first = tree.tok(c) is Some(Sym(LBrace));
+            return Import { module, at: tree.hi(c), goes: IntoList { first } }
+        }
+    };
+    if let Some(n) = last {
+        // After the line it ends, a comment there too.
+        let end = usize::from(tree.hi(n));
+        let line = src[end..].find_byte(b'\n') ?? src.len() - end;
+        return Import { module, at: u32::try_from(end + line) ?? 0, goes: AfterUses }
+    };
+    let at = tree.hi(tree.root());
+    for c in tree.nodes(tree.root()) {
+        for t in tree.leaves(c) {
+            at = tree.lo(t);
+            break
+        };
+        break
+    };
+    Import { module, at, goes: BeforeItems }
+}
+
+// ---- where
+
+// What byte `at` of the file is after.
+fn place(w: &World, at: u32) -> Place with Alloc {alloc: tail}, Files, Lock, Panic {
+    let (tree, src) = (w.tree(OWN), w.src(OWN));
+    let end = usize::from(at);
+    let before: Option<tree::Id> = None;
+    let from = name_start(src, end);
+    for t in tree.leaves(tree.root()) {
+        if at <= tree.lo(t) { break };
+        let (hi, text) = (tree.hi(t), tree.text(src, t));
+        let quiet = match tree.tok(t) {
+            Some(Doc(_) | LineComment | FmtSpec) => at <= hi,
+            Some(BlockComment | Str | ByteStr | Char | Interp(_)) => at < hi,
+            _ => false,
+        };
+        if quiet { return Nowhere };
+        if usize::from(hi) == from && text.ends_with(b".") { before = Some(t) }
+    };
+    let start = &src[..from];
+    let lo = u32::try_from(from) ?? 0;
+    if start.ends_with(b"#[") { return Attribute(lo) };
+    if start.ends_with(b"#[inline(") { return Hint };
+    if start.ends_with(b"::") {
+        let first = from;
+        while 2 <= first && src[..first].ends_with(b"::") {
+            let k = name_start(src, first - 2);
+            if k == first - 2 { return Nowhere };
+            first = k
+        };
+        return Path(Buf::from_slice(&src[first..from - 2]))
+    };
+    if start.ends_with(b"..") { return Name(lo) };
+    if start.ends_with(b".") {
+        return match before {
+            Some(t) if ends_number(tree, src, t) => Nowhere,
+            Some(t) => Member(t),
+            None => Nowhere,
+        }
+    };
+    if from == end && start.ends_with(b":") { return Nowhere };
+    use_place(&src[..end]) ?? Name(lo)
+}
+
+// ---- of the text
+
+// Where the name that ends at `end` starts.
+fn name_start(src: &[u8], end: usize) -> usize with Panic {
+    while 0 < end && is_word(src[end - 1]) { end -= 1 };
+    end
+}
+
+// Where in a `use` the end of `before` is, if its last line is one.
+fn use_place(before: &[u8]) -> Option<Place> with Alloc {alloc: tail} {
+    let (_, line) = before.rsplit_once(b'\n') ?? (b"", before);
+    let line = line.trim_start();
+    let line = (line.strip_prefix(b"pub ") ?? line).trim_start();
+    let path = line.strip_prefix(b"use ")?;
+    let Some((module, _)) = path.split_once(b'{') else { return Some(Package) };
+    let out: Buf<u8> = Buf::new();
+    for &c in module { if c != b' ' { out.push(c) } };
+    while out.ends_with(b"::") { out.truncate(out.len() -| 2) };
+    Some(Path(out))
+}
+
+// ---- of the tree
+
+// Whether the `.` that is or ends token `t` is a number's, as in `1.` and not in `p.0.`.
+fn ends_number(tree: &Tree, src: &[u8], t: tree::Id) -> Bool with Panic {
+    let k = t.0;
+    if tree.tok(t) is Some(Sym(Dot)) && 0 < k { k -= 1 };
+    while 0 < k && tree.kind(tree::Id(k)).is_some() { k -= 1 };
+    let number = tree.text(src, tree::Id(k)).trim_end_with(|c| c == b'.');
+    if number.is_empty() || !number.iter().all(|c| *c in b'0'..=b'9') { return false };
+    while 0 < k {
+        k -= 1;
+        if let Some(tok) = tree.tok(tree::Id(k)) { return !(tok is Sym(Dot)) }
+    };
+    true
+}
+
+// The one word that is before the `.` at token `dot`, if nothing it could be a part of is.
+fn word_before(tree: &Tree, dot: tree::Id) -> Option<tree::Id> with Panic {
+    let found: Option<tree::Id> = None;
+    let k = dot.0;
+    while 0 < k {
+        k -= 1;
+        let tok = tree.tok(tree::Id(k)) ?? continue;
+        if tok.is_trivia() { continue };
+        if found.is_some() { return if tok is Sym(Dot | ColonColon) { None } else { found } };
+        if !(tok is Ident(_)) { return None };
+        found = Some(tree::Id(k))
+    };
+    found
+}
+
+// The nodes that hold byte `at`, the outermost first; one that ends there holds it no longer.
+fn holding(tree: &Tree, at: u32) -> Buf<tree::Id> with Alloc {alloc: tail}, Panic {
+    let out: Buf<tree::Id> = Buf::new();
+    let n = tree.root();
+    loop {
+        out.push(n);
+        let next: Option<tree::Id> = None;
+        for c in tree.nodes(n) {
+            if at < tree.lo(c) { break };
+            if at < tree.hi(c) { next = Some(c) }
+        };
+        n = next ?? return out
+    }
+}
+
+// The literal or the pattern in whose braces a field is named at byte `at`: after their `{` or a
+// comma of theirs.
+fn braces_at(tree: &Tree, at: u32) -> Option<tree::Id> with Alloc {alloc: tail}, Panic {
+    let path = holding(tree, at);
+    let n = path.pop()?;
+    if tree.kind(n) is Some(FieldInit | PatField) { n = path.pop()? };
+    if !(tree.kind(n) is Some(ExprStructLit | ExprNew | PatternAlt)) { return None };
+    let (open, starts) = (false, false);
+    for c in tree.parts(n) {
+        if at < tree.hi(c) { break };
+        let tok = tree.tok(c);
+        open |= tok is Some(Sym(LBrace));
+        starts = tok is Some(Sym(LBrace | Comma))
+    };
+    if open && starts { Some(n) } else { None }
+}
+
+// The fields those braces name already, the one at `at` aside.
+fn named_fields(tree: &Tree, src: &[u8], at: u32) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Panic {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let n = braces_at(tree, at) ?? return out;
+    for c in tree.nodes(n) {
+        if !(tree.kind(c) is Some(FieldInit | PatField)) || tree.lo(c) == at { continue };
+        if let Some(name) = name_of(tree, c) { out.push(Buf::from_slice(tree.text(src, name))) }
+    };
+    out
+}
+
+// Whether the name that starts at byte `at` is the one a declaration or a `let` declares.
+fn declares_at(tree: &Tree, src: &[u8], at: u32) -> Bool with Alloc {alloc: tail}, Panic {
+    if let Some(&n) = holding(tree, at).last() {
+        let declares = tree.kind(n).is_some_and(
+            |k| lsp::source::is_member(k) || k is StmtLet | TParam | OpParam,
+        );
+        if declares && name_of(tree, n).is_some_and(|t| tree.lo(t) == at) { return true }
+    };
+    // One that did not parse keeps its keyword before the name.
+    let before = src[..usize::from(at)].trim_end();
+    let word = &before[name_start(before, before.len())..];
+    word is b"fn" | b"let" | b"struct" | b"enum" | b"trait" | b"effect" | b"handler" | b"const"
+}
+
+const PACKAGE: [(&[u8], &[u8]); 6] = [
+    (b"/p/weir.pkg", b"package p\ndep geo path ../geo\n"),
+    (b"/p/a/b.weir", b"pub fn zoom(x: Int) -> Int { x }\npub struct Zone { pub n: Int, m: Int }\nfn zero() {}\n"),
+    (b"/geo/area.weir", b"pub fn square() {}\n"),
+    (b"/std/prelude.weir", b"#[builtin]\npub effect Stdin {\n    fn read_line(b: &mut [u8]);\n}\n"),
+    (b"/std/cmp.weir", b"pub trait Eq { fn eq(&self, o: &Self) -> Bool; }\n"),
+    (b"/std/num.weir", b"use cmp::{Eq};\nimpl Int {\n    pub const MAX: Int = 9;\n    pub fn pow(self, n: u32) -> Int { x }\n}\nimpl Eq for Int {}\n"),
+];
+
+// What completes at the `|` of `src`, but for the words and the names every file has: `label` or,
+// with a `use` to add, `label[its text]`.
+fn completed(src: &[u8]) -> String with Alloc, Lock, Panic {
+    let at = src.find_byte(b'|').expect("a place");
+    let text: Buf<u8> = Buf::from_slice(&src[..at]);
+    text.extend_from_slice(&src[at + 1..]);
+    let doc = Document {
+        uri: String::from_str("file:///p/main.weir"),
+        path: Buf::from_slice(b"/p/main.weir"),
+        text: Text::new(text),
+        version: None,
+        seq: 1,
+    };
+    let (docs, stop) = (mutex(Documents::new()), Stop::new());
+    let v = View { docs: &docs, doc: &doc, stop: &stop };
+    let place = doc.text.position(u32::try_from(at) ?? 0);
+    let all = with InMemory(&PACKAGE) { complete(v, place) };
+    let out = String::new();
+    for i in &all.items {
+        let detail = i.detail.as_bytes();
+        if detail is b"keyword" | b"built in" || detail.starts_with(b"std::") { continue };
+        if detail.find(b"::").is_some() && i.kind is EnumMember { continue };
+        if !out.is_empty() { out.push(' ') };
+        out.push_string(&i.label);
+        if let Some(edits) = &i.additional_text_edits { out.push_fmt(f"[{edits[0].new_text}]") }
+    };
+    out
+}
+
+#[test]
+fn a_member_completes_where_nothing_parses() with Alloc, Lock, Panic {
+    let zone = b"use a::b::{Zone};\nstruct S { a: Int, z: Zone }\nimpl S { fn f(&self) { self.|";
+    assert_eq(completed(zone).as_bytes(), b"a z f");
+    assert_eq(completed(b"trait T { fn f(&self) { if x { self.|").as_bytes(), b"f");
+    assert_eq(
+        completed(b"handler H(mut n: Int) for Stdin { fn read_line(b) { self.| } }").as_bytes(),
+        b"n",
+    );
+    assert_eq(completed(b"use a::b::{Zone};\nfn f(z: &Zone) { z.|\n g() }").as_bytes(), b"n");
+    assert_eq(completed(b"fn f(n: Int) { (n + 1).p| }").as_bytes(), b"pow eq");
+    assert_eq(completed(b"fn f(n: Int) { 0..| }").as_bytes(), b"n f Stdin read_line");
+    assert_eq(completed(b"fn f() { Stdin.| }").as_bytes(), b"read_line");
+    assert_eq(completed(b"fn f(n: Int) { \"n.|\" }").as_bytes(), b"");
+    assert_eq(completed(b"struct T(Int)\nfn f(t: T) { t.0.| }").as_bytes(), b"pow eq");
+    assert_eq(completed(b"struct Q { z: Int }\nfn f(q: Q) { g(1, q.| }").as_bytes(), b"z");
+    assert_eq(completed(b"fn f(n: Int) { n + 1.| }").as_bytes(), b"")
+}
+
+#[test]
+fn a_path_completes_with_what_it_holds() with Alloc, Lock, Panic {
+    assert_eq(completed(b"use |").as_bytes(), b"a geo std");
+    assert_eq(completed(b"use a::b::{|").as_bytes(), b"zoom Zone");
+    assert_eq(completed(b"fn f() { geo::| }").as_bytes(), b"area");
+    assert_eq(completed(b"use geo::area as r;\nfn f() { r::| }").as_bytes(), b"square");
+    assert_eq(completed(b"enum E { A, B(Int) }\nfn f() { E::| }").as_bytes(), b"A B");
+    assert_eq(completed(b"fn f() { Int::| }").as_bytes(), b"MAX")
+}
+
+#[test]
+fn a_begun_name_brings_its_use() with Alloc, Lock, Panic {
+    assert_eq(
+        completed(b"use a::b::{Zone};\nfn f() { zo| }").as_bytes(),
+        b"f Zone Stdin read_line zoom[, zoom]",
+    );
+    assert_eq(
+        completed(b"use std::cmp;\nfn f() { zoo| }").as_bytes(),
+        b"f cmp Stdin read_line zoom[\nuse a::b::{zoom};]",
+    );
+    assert_eq(completed(b"fn zoo|").as_bytes(), b"Stdin read_line")
+}
+
+#[test]
+fn braces_complete_with_the_fields_left() with Alloc, Lock, Panic {
+    let head = b"struct P { x: Int, y: Int }\n";
+    let after = |body: &[u8]| {
+        let src: Buf<u8> = Buf::from_slice(head);
+        src.extend_from_slice(body);
+        completed(&src)
+    };
+    assert_eq(after(b"fn f() { P { x: 1, | } }").as_bytes(), b"y");
+    assert_eq(after(b"fn f(p: P) { let P { y, | } = p; }").as_bytes(), b"x")
+}

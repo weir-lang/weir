@@ -1,0 +1,89 @@
+// What a run of the elaborator asks for, answered for the server: the files of a program as the editor
+// has them, an item it does not have left out, and the run ended once nobody waits for it.
+use std::buf::{Buf};
+use std::string::{String};
+use elab::load::{Source};
+use elab::lose::{Lose};
+use lsp::document::{Document, Documents};
+use lsp::library::{Files};
+use lsp::semantics::{Read, Stop};
+use refuse::{Refuse};
+
+// The files of the program of `doc`: at its absolute path without the first `/`, std's under `std/`.
+// `read`: those asked for.
+pub handler Opened(doc: &Document, docs: &Mutex<Documents>, read: &mut Buf<Read>) for Source with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+{
+    fallible fn read(path, to) {
+        let at: Buf<u8> = Buf::new();
+        if let Some(rest) = path.strip_prefix(b"std/") {
+            at.append(&mut Files.std());
+            at.push(b'/');
+            at.extend_from_slice(rest)
+        } else {
+            at.push(b'/');
+            at.extend_from_slice(path)
+        };
+        if at == self.doc.path {
+            to.extend_from_slice(self.doc.text.as_bytes());
+            self.read.push(Read { path: at, seq: Some(self.doc.seq) });
+            return true
+        };
+        let held = self.docs.with_lock(|docs| {
+            docs.at_path(&at).map(|d| (d.seq, Buf::from_slice(d.text.as_bytes())))
+        });
+        let (seq, text) = match held {
+            Some((seq, text)) => (Some(seq), Some(text)),
+            None => (None, Files.text(&at)),
+        };
+        self.read.push(Read { path: at, seq });
+        let Some(text) = text else { return false };
+        to.append(&mut text);
+        true
+    }
+}
+
+// What the elaborator does not have, or the checker does not judge, is left out, and what could be
+// said of it with it. `out`: what and where, each once; a panic of theirs too (elab::lose `Halted`).
+pub handler Without(out: &Mutex<Buf<String>>): shared for Refuse -> Bool with Alloc, Lock {
+    fn outside(what, unit) {
+        let said = if unit.is_empty() {
+            String::from_utf8_lossy(what)
+        } else {
+            String::from_fmt(f"{what} in `{unit}`")
+        };
+        let one = Some(said);
+        self.out.with_lock(|out| {
+            if one.as_ref().is_some_and(|s| out.contains(s)) { return };
+            if let Some(s) = one.take() { out.push(s) }
+        })
+    }
+    fn stop() {
+        false
+    }
+}
+
+// An item refused is left out.
+pub handler Every for Lose with Moot {
+    fallible fn lose(_unit) {}
+    fallible fn poll() {
+        if Moot.is_so() { Moot.end() }
+    }
+}
+
+// Whether anyone still waits for what is worked on, and the end of it.
+pub effect Moot {
+    fn is_so() -> Bool;
+    raise fn end() -> !;
+}
+
+pub handler Ended(stop: &Stop): shared for Moot -> Bool {
+    fn is_so() {
+        self.stop.asked().is_some()
+    }
+    fn end() {
+        false
+    }
+}

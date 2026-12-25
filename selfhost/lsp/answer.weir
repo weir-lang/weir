@@ -1,0 +1,701 @@
+// What the server sends: the results of requests, diagnostics, and the envelopes of each. An
+// answer is owned by who sends it, so that a task can hand it on; its text is made once.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::codec::{DeriveEncode, Encode, Encoder};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::names::{told};
+use lsp::protocol::{Id};
+use lsp::text::{Position, Range};
+
+// ---- places and edits
+
+pub struct Location {
+    pub uri: String,
+    pub range: Range,
+}
+
+pub struct TextEdit {
+    pub range: Range,
+    pub new_text: String,
+}
+
+// Markdown.
+pub struct Markup {
+    pub value: String,
+}
+
+pub struct Hover {
+    pub contents: Markup,
+}
+
+// An occurrence of a name in its document.
+pub struct Highlight: copy {
+    pub range: Range,
+}
+
+pub struct Renamable {
+    pub range: Range,
+    pub placeholder: String,
+}
+
+// A document as an edit finds it: a file on disk has no version, which is said as `null`.
+pub struct Edited {
+    pub uri: String,
+    pub version: Option<i64>,
+}
+
+pub struct DocumentEdit {
+    pub text_document: Edited,
+    pub edits: Buf<TextEdit>,
+}
+
+pub struct WorkspaceEdit {
+    pub document_changes: Buf<DocumentEdit>,
+}
+
+// ---- a document's outline
+
+pub enum SymbolKind: copy {
+    Class,
+    Method,
+    Enum,
+    Interface,
+    Function,
+    Constant,
+    Object,
+    Struct,
+    TypeParameter,
+}
+
+pub struct Symbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub range: Range,
+    pub selection_range: Range,
+    pub children: Buf<Symbol>,
+    pub detail: Option<String>,
+}
+
+pub enum FoldKind: copy {
+    Comment,
+    Imports,
+    Region,
+}
+
+pub struct Fold: copy {
+    pub start_line: u32,
+    pub end_line: u32,
+    // None for code.
+    pub kind: Option<FoldKind> = None,
+}
+
+// ---- diagnostics
+
+pub enum Severity: copy {
+    Error,
+    Warning,
+    Hint,
+}
+
+pub enum Tag: copy {
+    // Of code that does nothing, which an editor fades.
+    Unnecessary,
+}
+
+pub struct Related {
+    pub location: Location,
+    pub message: String,
+}
+
+pub struct Diagnostic {
+    pub range: Range,
+    pub severity: Severity,
+    pub code: String,
+    pub source: Str = "weir",
+    pub message: String,
+    pub related_information: Option<Buf<Related>>,
+    pub tags: Option<Buf<Tag>>,
+}
+
+impl Clone for Location = DeriveClone;
+impl Clone for Related = DeriveClone;
+impl Clone for Diagnostic = DeriveClone;
+
+// An edit of the one document a quick fix changes.
+pub struct Changes {
+    pub uri: String,
+    pub edits: Buf<TextEdit>,
+}
+
+pub struct OneFileEdit {
+    pub changes: Changes,
+}
+
+pub struct CodeAction {
+    pub title: String,
+    pub kind: Str,
+    pub diagnostics: Option<Buf<Diagnostic>>,
+    pub is_preferred: Option<Bool>,
+    pub edit: OneFileEdit,
+}
+
+impl Clone for TextEdit = DeriveClone;
+impl Clone for Changes = DeriveClone;
+impl Clone for OneFileEdit = DeriveClone;
+impl Clone for CodeAction = DeriveClone;
+
+// ---- what is typed
+
+pub enum CompletionKind: copy {
+    Method,
+    Function,
+    Field,
+    Variable,
+    Class,
+    Interface,
+    Module,
+    Enum,
+    Keyword,
+    Reference,
+    EnumMember,
+    Constant,
+    Struct,
+    TypeParameter,
+}
+
+pub struct Completion {
+    pub label: String,
+    pub kind: CompletionKind,
+    pub detail: String,
+    // Clients sort by it.
+    pub sort_text: String,
+    pub additional_text_edits: Option<Buf<TextEdit>>,
+}
+
+pub struct Completions {
+    // Whether there are more, so that the client asks again as the name grows.
+    pub is_incomplete: Bool,
+    pub items: Buf<Completion>,
+}
+
+pub struct Hint {
+    pub position: Position,
+    pub label: String,
+    pub padding_left: Bool,
+}
+
+// A parameter: where it is in its signature's label.
+pub struct Parameter: copy {
+    pub label: (u32, u32),
+}
+
+pub struct Signature {
+    pub label: String,
+    pub parameters: Buf<Parameter>,
+    pub active_parameter: u32,
+    pub documentation: Option<Markup>,
+}
+
+// The one signature of the call a position is in.
+pub struct SignatureHelp {
+    pub signatures: Buf<Signature>,
+    pub active_signature: u32 = 0,
+    pub active_parameter: u32,
+}
+
+// ---- what the server can do
+
+pub struct Triggers {
+    pub trigger_characters: Buf<Str>,
+}
+
+pub struct RenameProvider: copy {
+    pub prepare_provider: Bool = true,
+}
+
+pub struct Capabilities {
+    // Edits come as ranges.
+    pub text_document_sync: u32 = 2,
+    pub hover_provider: Bool = true,
+    pub definition_provider: Bool = true,
+    pub document_formatting_provider: Bool = true,
+    pub code_action_provider: Bool = true,
+    pub references_provider: Bool = true,
+    pub document_symbol_provider: Bool = true,
+    pub document_highlight_provider: Bool = true,
+    pub folding_range_provider: Bool = true,
+    pub completion_provider: Triggers,
+    pub rename_provider: RenameProvider = RenameProvider {},
+    pub inlay_hint_provider: Bool = true,
+    pub signature_help_provider: Triggers,
+}
+
+pub struct ServerInfo: copy {
+    pub name: Str = "weir",
+}
+
+pub struct Abilities {
+    pub capabilities: Capabilities,
+    pub server_info: ServerInfo = ServerInfo {},
+}
+
+// The result of a request, written as its one value.
+pub enum Answer {
+    Null,
+    Abilities(Abilities),
+    Hover(Hover),
+    Place(Location),
+    Places(Buf<Location>),
+    Highlights(Buf<Highlight>),
+    Symbols(Buf<Symbol>),
+    Folds(Buf<Fold>),
+    Edits(Buf<TextEdit>),
+    Actions(Buf<CodeAction>),
+    Completions(Completions),
+    Hints(Buf<Hint>),
+    Signatures(SignatureHelp),
+    Renamable(Renamable),
+    Rename(WorkspaceEdit),
+}
+
+// ---- the messages
+
+pub enum ErrorCode: copy {
+    Parse,
+    InvalidRequest,
+    NotInitialized,
+    MethodNotFound,
+    InvalidParams,
+    // A fault of the server's own.
+    Internal,
+    Cancelled,
+    // The document changed while its request was answered.
+    Modified,
+    // The server refuses, and the message, shown to the user, says why.
+    Failed,
+}
+
+impl ErrorCode {
+    pub fn number(self) -> i64 {
+        match self {
+            Parse => -32700,
+            InvalidRequest => -32600,
+            NotInitialized => -32002,
+            MethodNotFound => -32601,
+            InvalidParams => -32602,
+            Internal => -32603,
+            Cancelled => -32800,
+            Modified => -32801,
+            Failed => -32803,
+        }
+    }
+}
+
+// `id`'s request is answered by `result`.
+struct Reply(&Id, &Answer);
+
+// The request `id`, or a message with none that can be read, fails.
+struct Failure(Option<&Id>, ErrorCode, &[u8]);
+
+struct Notice<P> {
+    jsonrpc: Str = "2.0",
+    method: Str,
+    params: P,
+}
+
+struct Demand<P> {
+    jsonrpc: Str = "2.0",
+    id: String,
+    method: Str,
+    params: Option<P>,
+}
+
+struct Published {
+    uri: String,
+    diagnostics: Buf<Diagnostic>,
+    version: Option<i64>,
+}
+
+struct Shown {
+    type_: u32,
+    message: String,
+}
+
+struct Token {
+    token: String,
+}
+
+struct Progress {
+    token: String,
+    value: Stage,
+}
+
+// One step of a piece of work the client shows.
+pub enum Stage {
+    // Its title.
+    Begin(String),
+    // What it is at, and how much of a hundred is done where that is known.
+    Report(String, Option<u32>),
+    End,
+}
+
+pub fn reply(id: &Id, answer: &Answer) -> Buf<u8> with Alloc {alloc: tail} {
+    told(|| Reply(id, answer).encode())
+}
+
+pub fn failure(id: Option<&Id>, code: ErrorCode, message: &[u8]) -> Buf<u8> with
+    Alloc {alloc: tail},
+{
+    told(|| Failure(id, code, message).encode())
+}
+
+// The diagnostics `uri` now has, at `version` of it where it is open.
+pub fn publish(uri: String, version: Option<i64>, diagnostics: Buf<Diagnostic>) -> Buf<u8> with
+    Alloc {alloc: tail},
+{
+    let n = Notice {
+        method: "textDocument/publishDiagnostics",
+        params: Published { uri, diagnostics, version },
+    };
+    told(|| n.encode())
+}
+
+// An error the client shows its user.
+pub fn show_error(message: String) -> Buf<u8> with Alloc {alloc: tail} {
+    let n = Notice { method: "window/showMessage", params: Shown { type_: 1, message } };
+    told(|| n.encode())
+}
+
+// A line for the client's log of the server.
+pub fn log(message: String) -> Buf<u8> with Alloc {alloc: tail} {
+    let n = Notice { method: "window/logMessage", params: Shown { type_: 2, message } };
+    told(|| n.encode())
+}
+
+// The client asks anew for its inlay hints: the `n`th time.
+pub fn refresh_hints(n: usize) -> Buf<u8> with Alloc {alloc: tail} {
+    let d: Demand<Token> = Demand {
+        id: String::from_fmt(f"weir/inlayHint/{n}"),
+        method: "workspace/inlayHint/refresh",
+        params: None,
+    };
+    told(|| d.encode())
+}
+
+// The client makes the token of the server's `n`th piece of work.
+pub fn begin_progress(n: usize) -> Buf<u8> with Alloc {alloc: tail} {
+    let d = Demand {
+        id: String::from_fmt(f"weir/progress/{n}"),
+        method: "window/workDoneProgress/create",
+        params: Some(Token { token: token(n) }),
+    };
+    told(|| d.encode())
+}
+
+pub fn progress(n: usize, value: Stage) -> Buf<u8> with Alloc {alloc: tail} {
+    let n = Notice { method: "$/progress", params: Progress { token: token(n), value } };
+    told(|| n.encode())
+}
+
+fn token(n: usize) -> String with Alloc {
+    String::from_fmt(f"weir/check/{n}")
+}
+
+// ---- as JSON
+
+impl Encode for Reply {
+    fn encode(&self) with Encoder {
+        begin_struct("Reply", 3);
+        field("jsonrpc");
+        "2.0".encode();
+        field("id");
+        self.0.encode();
+        field("result");
+        self.1.encode();
+        end_struct()
+    }
+}
+
+impl Encode for Failure {
+    fn encode(&self) with Encoder {
+        begin_struct("Failure", 3);
+        field("jsonrpc");
+        "2.0".encode();
+        field("id");
+        match self.0 {
+            Some(id) => id.encode(),
+            None => write_unit(),
+        };
+        field("error");
+        begin_struct("Error", 2);
+        field("code");
+        self.1.number().encode();
+        field("message");
+        write_str(self.2);
+        end_struct();
+        end_struct()
+    }
+}
+
+impl Encode for Stage {
+    fn encode(&self) with Encoder {
+        begin_struct("Stage", 4);
+        field("kind");
+        match self {
+            Begin(title) => {
+                "begin".encode();
+                field("title");
+                title.encode();
+                field("cancellable");
+                false.encode();
+                field("percentage");
+                write_u32(0)
+            },
+            Report(message, percentage) => {
+                "report".encode();
+                field("message");
+                message.encode();
+                field("percentage");
+                percentage.encode()
+            },
+            End => "end".encode(),
+        };
+        end_struct()
+    }
+}
+
+// The value of the variant a result is, with no sign of which.
+impl Encode for Answer {
+    fn encode(&self) with Encoder {
+        match self {
+            Null => write_unit(),
+            Abilities(x) => x.encode(),
+            Hover(x) => x.encode(),
+            Place(x) => x.encode(),
+            Places(x) => x.encode(),
+            Highlights(x) => x.encode(),
+            Symbols(x) => x.encode(),
+            Folds(x) => x.encode(),
+            Edits(x) => x.encode(),
+            Actions(x) => x.encode(),
+            Completions(x) => if x.is_incomplete { x.encode() } else { x.items.encode() },
+            Hints(x) => x.encode(),
+            Signatures(x) => x.encode(),
+            Renamable(x) => x.encode(),
+            Rename(x) => x.encode(),
+        }
+    }
+}
+
+impl Encode for Markup {
+    fn encode(&self) with Encoder {
+        begin_struct("Markup", 2);
+        field("kind");
+        "markdown".encode();
+        field("value");
+        self.value.encode();
+        end_struct()
+    }
+}
+
+// The protocol numbers the kinds of highlight, `Text` the first.
+impl Encode for Highlight {
+    fn encode(&self) with Encoder {
+        begin_struct("Highlight", 2);
+        field("range");
+        self.range.encode();
+        field("kind");
+        write_u32(1);
+        end_struct()
+    }
+}
+
+// As of inlay hints, `Type` the first.
+impl Encode for Hint {
+    fn encode(&self) with Encoder {
+        begin_struct("Hint", 4);
+        field("position");
+        self.position.encode();
+        field("label");
+        self.label.encode();
+        field("kind");
+        write_u32(1);
+        field("padding_left");
+        self.padding_left.encode();
+        end_struct()
+    }
+}
+
+impl Encode for Edited {
+    fn encode(&self) with Encoder {
+        begin_struct("Edited", 2);
+        field("uri");
+        self.uri.encode();
+        field("version");
+        match self.version {
+            Some(n) => n.encode(),
+            None => write_unit(),
+        };
+        end_struct()
+    }
+}
+
+impl Encode for Changes {
+    fn encode(&self) with Encoder {
+        begin_map(1);
+        key();
+        self.uri.encode();
+        value();
+        self.edits.encode();
+        end_map()
+    }
+}
+
+impl Encode for SymbolKind {
+    fn encode(&self) with Encoder {
+        write_u32(match *self {
+            Class => 5,
+            Method => 6,
+            Enum => 10,
+            Interface => 11,
+            Function => 12,
+            Constant => 14,
+            Object => 19,
+            Struct => 23,
+            TypeParameter => 26,
+        })
+    }
+}
+
+impl Encode for CompletionKind {
+    fn encode(&self) with Encoder {
+        write_u32(match *self {
+            Method => 2,
+            Function => 3,
+            Field => 5,
+            Variable => 6,
+            Class => 7,
+            Interface => 8,
+            Module => 9,
+            Enum => 13,
+            Keyword => 14,
+            Reference => 18,
+            EnumMember => 20,
+            Constant => 21,
+            Struct => 22,
+            TypeParameter => 25,
+        })
+    }
+}
+
+impl Encode for FoldKind {
+    fn encode(&self) with Encoder {
+        match *self {
+            Comment => "comment",
+            Imports => "imports",
+            Region => "region",
+        }.encode()
+    }
+}
+
+impl Encode for Severity {
+    fn encode(&self) with Encoder {
+        write_u32(match *self {
+            Error => 1,
+            Warning => 2,
+            Hint => 4,
+        })
+    }
+}
+
+impl Encode for Tag {
+    fn encode(&self) with Encoder {
+        write_u32(1)
+    }
+}
+
+impl Encode for Location = DeriveEncode;
+impl Encode for TextEdit = DeriveEncode;
+impl Encode for Hover = DeriveEncode;
+impl Encode for Renamable = DeriveEncode;
+impl Encode for DocumentEdit = DeriveEncode;
+impl Encode for WorkspaceEdit = DeriveEncode;
+impl Encode for Symbol = DeriveEncode;
+impl Encode for Fold = DeriveEncode;
+impl Encode for Related = DeriveEncode;
+impl Encode for Diagnostic = DeriveEncode;
+impl Encode for OneFileEdit = DeriveEncode;
+impl Encode for CodeAction = DeriveEncode;
+impl Encode for Completion = DeriveEncode;
+impl Encode for Completions = DeriveEncode;
+impl Encode for Parameter = DeriveEncode;
+impl Encode for Signature = DeriveEncode;
+impl Encode for SignatureHelp = DeriveEncode;
+impl Encode for Triggers = DeriveEncode;
+impl Encode for RenameProvider = DeriveEncode;
+impl Encode for Capabilities = DeriveEncode;
+impl Encode for ServerInfo = DeriveEncode;
+impl Encode for Abilities = DeriveEncode;
+impl Encode for Published = DeriveEncode;
+impl Encode for Shown = DeriveEncode;
+impl Encode for Token = DeriveEncode;
+impl Encode for Progress = DeriveEncode;
+impl<P: Encode> Encode for Notice<P> = DeriveEncode;
+impl<P: Encode> Encode for Demand<P> = DeriveEncode;
+
+#[test]
+fn results_are_their_value() with Alloc, Panic {
+    let id = Id::Number(3);
+    assert_eq(&reply(&id, &Answer::Null)[..], b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}");
+    let edits = Buf::new();
+    edits.push(TextEdit { range: Range::ZERO, new_text: String::from_str("x") });
+    let doc = DocumentEdit {
+        text_document: Edited { uri: String::from_str("file:///a"), version: None },
+        edits,
+    };
+    let whole = WorkspaceEdit { document_changes: Buf::new() };
+    whole.document_changes.push(doc);
+    let whole = Answer::Rename(whole);
+    assert_eq(
+        &told(|| whole.encode())[..],
+        b"{\"documentChanges\":[{\"textDocument\":{\"uri\":\"file:///a\",\"version\":null},\"edits\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":\"x\"}]}]}",
+    );
+}
+
+#[test]
+fn a_parameter_is_a_pair_in_its_label() with Alloc, Panic {
+    let parameters: Buf<Parameter> = Buf::new();
+    parameters.push(Parameter { label: (5, 11) });
+    let s = Signature {
+        label: String::from_str("fn f(a: Int)"),
+        parameters,
+        active_parameter: 0,
+        documentation: None,
+    };
+    assert_eq(
+        &told(|| s.encode())[..],
+        b"{\"label\":\"fn f(a: Int)\",\"parameters\":[{\"label\":[5,11]}],\"activeParameter\":0}",
+    )
+}
+
+#[test]
+fn messages_have_their_envelope() with Alloc, Panic {
+    assert_eq(
+        &failure(None, Parse, b"bad")[..],
+        b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"bad\"}}",
+    );
+    assert_eq(
+        &refresh_hints(1)[..],
+        b"{\"jsonrpc\":\"2.0\",\"id\":\"weir/inlayHint/1\",\"method\":\"workspace/inlayHint/refresh\"}",
+    );
+    assert_eq(
+        &show_error(String::from_str("no"))[..],
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"window/showMessage\",\"params\":{\"type\":1,\"message\":\"no\"}}",
+    );
+    assert_eq(
+        &publish(String::from_str("u"), Some(2), Buf::new())[..],
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"u\",\"diagnostics\":[],\"version\":2}}",
+    );
+}
