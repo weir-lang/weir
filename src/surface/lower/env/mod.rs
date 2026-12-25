@@ -93,6 +93,8 @@ pub fn reserved_decl_name(name: &str, handler: bool) -> Option<&'static str> {
 pub struct FnSig {
     pub public: bool,
     pub name: String,
+    /// Its C symbol, of an `export "C" fn`.
+    pub export: Option<String>,
     pub tparams: Vec<TypeParam>,
     pub caps: Vec<crate::syntax::CapParam>,
     pub params: Vec<Param>,
@@ -656,6 +658,7 @@ impl Env {
                 Arc::new(FnSig {
                     public: f.public,
                     name: f.name.clone(),
+                    export: None,
                     tparams: f.tparams.clone(),
                     caps: f.caps.clone(),
                     params: f.params.clone(),

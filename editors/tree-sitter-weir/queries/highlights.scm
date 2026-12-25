@@ -91,6 +91,7 @@
 (function_signature_item name: (identifier) @function)
 (builtin_function_item name: (identifier) @function)
 (extern_item name: (identifier) @function)
+(static_item name: (identifier) @constant)
 (op_declaration name: (identifier) @function)
 (clause name: (identifier) @function)
 
@@ -133,7 +134,7 @@
     "simd_saturating_madd"
     "array_ref" "array_mut" "array_view" "array_view_mut" "variants" "fields" "type_name"
     "alloc_raw" "resize_raw" "realloc_raw" "ptr_offset" "ptr_align_offset" "ptr_tag"
-    "ptr_tag_of" "ptr_null" "ptr_is_null" "ptr_from_addr" "ptr_read" "ptr_write" "ptr_ref" "ptr_mut"
+    "ptr_tag_of" "ptr_null" "ptr_is_null" "ptr_from_addr" "ptr_addr" "ptr_cast" "fn_addr" "ptr_read" "ptr_write" "ptr_ref" "ptr_mut"
     "ptr_slice" "ptr_slice_mut" "slice_ptr" "ptr_copy"
     "ptr_move" "free_raw" "destroy_raw" "bytes_storage" "mem_ptr" "mem_into_ptr" "mem_from_ptr"
     "layout_of" "layout_array" "layout_new" "char_from_u32_unchecked" "size_of" "align_of"))
@@ -176,7 +177,7 @@
     "simd_saturating_madd"
     "array_ref" "array_mut" "array_view" "array_view_mut" "variants" "fields" "type_name"
     "alloc_raw" "resize_raw" "realloc_raw" "ptr_offset" "ptr_align_offset" "ptr_tag"
-    "ptr_tag_of" "ptr_null" "ptr_is_null" "ptr_from_addr" "ptr_read" "ptr_write" "ptr_ref" "ptr_mut"
+    "ptr_tag_of" "ptr_null" "ptr_is_null" "ptr_from_addr" "ptr_addr" "ptr_cast" "fn_addr" "ptr_read" "ptr_write" "ptr_ref" "ptr_mut"
     "ptr_slice" "ptr_slice_mut" "slice_ptr" "ptr_copy"
     "ptr_move" "free_raw" "destroy_raw" "bytes_storage" "mem_ptr" "mem_into_ptr" "mem_from_ptr"
     "layout_of" "layout_array" "layout_new" "char_from_u32_unchecked" "size_of" "align_of"))
@@ -241,6 +242,8 @@
 [
   "const"
   "extern"
+  "export"
+  "static"
   "link"
   "let"
   "drop"

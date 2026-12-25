@@ -56,6 +56,9 @@ fn item_symbol(item: &ast::Item, lines: &Lines<'_>) -> Json {
             }
             s
         }
+        ast::ItemKind::Extern(x) if x.storage.is_some() => {
+            sym(&x.name, SymbolKind::Constant, Vec::new())
+        }
         ast::ItemKind::Extern(x) => sym(&x.name, SymbolKind::Function, Vec::new()),
         ast::ItemKind::Struct(s) => sym(&s.name, SymbolKind::Struct, Vec::new()),
         ast::ItemKind::Enum(e) => sym(&e.name, SymbolKind::Enum, Vec::new()),

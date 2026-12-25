@@ -54,6 +54,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
+    /// A new cell holding `v`, an `elem`.
+    pub(super) fn new_atomic(&mut self, v: Value<'p>, elem: &Ty) -> R<Value<'p>> {
+        let elem = match elem {
+            Ty::Fixed(it) => Some(AtomicElem::Fixed(*it)),
+            _ => None,
+        };
+        let v = Self::to_atomic_val(v, elem)?;
+        let me = self.hb.epoch();
+        Ok(Value::Atomic(self.atomics.push(AtomicCell::new(v, me))))
+    }
+
     fn from_atomic_val(av: AtomicVal) -> Value<'p> {
         match av {
             AtomicVal::Int(n) => Value::Int(n),
@@ -273,15 +284,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     ) -> R<Mode<'p>> {
         let v = match op {
             AtomicOp::New => {
-                let elem = (targs.first()).and_then(|(t, _)| match *subst_ty_env(t, env) {
-                    Ty::Fixed(it) => Some(AtomicElem::Fixed(it)),
-                    _ => None,
-                });
-                let raw = vals.pop().expect("v");
-                let av = Self::to_atomic_val(raw, elem)?;
-                let me = self.hb.epoch();
-                let a = self.atomics.push(AtomicCell::new(av, me));
-                return Ok(Mode::Ret(Value::Atomic(a)));
+                let elem = targs.first().map(|(t, _)| subst_ty_env(t, env));
+                let v = vals.pop().expect("v");
+                let elem = elem.as_deref().unwrap_or(&Ty::Error);
+                return Ok(Mode::Ret(self.new_atomic(v, elem)?));
             }
             // The cell is owned, so no other thread reaches it: no ordering, no scheduling point,
             // and its owner knows every store.

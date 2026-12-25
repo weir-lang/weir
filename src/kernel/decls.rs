@@ -793,6 +793,8 @@ impl<'p> W<'p> {
         let FnDecl {
             public,
             evaluable,
+            is_unsafe,
+            export,
             test,
             inline: _,
             name,
@@ -811,6 +813,12 @@ impl<'p> W<'p> {
         self.enter(Some(*span));
         if name == "main" && !tparams.is_empty() {
             self.reject("generic `main`", *span)?;
+        }
+        if export.is_some() {
+            self.reject("`export`", *span)?;
+        }
+        if *is_unsafe {
+            self.reject("`unsafe fn`", *span)?;
         }
         if bound.is_some() {
             self.reject("`within` limit", *bound_span)?;

@@ -1,8 +1,7 @@
 // corpus.md §5.L.4 R-loan-loop-exchange-forms ❌ R-Loan: R-loan-loop-exchange over a field and one iteration, over three cursors in a `loop`, and with the first cursor written and the second read (decision 16263)
-//~ ERROR R-Loan @11
-//~ ERROR R-Loan @13
-//~ ERROR R-Loan @22
-//~ ERROR R-Loan @29
+//~ ERROR R-Loan @12
+//~ ERROR R-Loan @21
+//~ ERROR R-Loan @28
 //~ UNCHECKED violation frozen-referent
 struct M: forget { m: &mut Int, k: Int }
 fn field() -> Int {

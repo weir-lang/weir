@@ -282,6 +282,7 @@ impl<'p> Checker<'p> {
             .collect();
         own = ctx.outermost(own);
         through.extend(own.iter().copied());
+        through.extend(ctx.gone_past(&own).into_iter().filter(excl));
         // Storage no loan lends: an `&mut` parameter's referent, a clause's frame, and a
         // handler's state, which an op result borrows without a loan of its own (decision 3893).
         let loanless = |x: &usize| {
@@ -320,6 +321,7 @@ impl<'p> Checker<'p> {
                 path: loan.path.clone(),
                 through,
                 may,
+                below: None,
             };
         }
         let is_loan = |x: usize| ctx.loan_marker(x);
@@ -349,7 +351,43 @@ impl<'p> Checker<'p> {
             path,
             through,
             may,
+            below: None,
         }
+    }
+
+    /// Where `place` is written below one local cursor, an `&mut` a loop re-pointed (it holds a
+    /// loan an earlier iteration took, `LoanAt::Last`): the cursor, and the fields and boxes from
+    /// where it points. Its loans lend several places at no path, but while it is not written, two
+    /// places below it are apart where their paths are (R-Loan clause 28; `Flow::below`).
+    pub(super) fn below_cursor(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        place: &Expr,
+    ) -> Option<super::loanstate::Below> {
+        let mut steps = Vec::new();
+        let mut p = place;
+        loop {
+            let (ExprKind::Field(b, _) | ExprKind::Deref(b, _)) = &p.kind else {
+                return None;
+            };
+            if let ExprKind::Field(_, f) = &p.kind {
+                steps.push(Step::Field(f.as_str().into()));
+            }
+            p = b;
+            match &*self.pure_place(ctx, b)?.ty {
+                Ty::Borrow(Mutability::Mut, to, _) if !matches!(**to, Ty::Borrow(..)) => break,
+                Ty::Boxed(_, to) if !matches!(**to, Ty::Borrow(..)) => {}
+                Ty::Named(..) if matches!(p.kind, ExprKind::Field(..) | ExprKind::Deref(..)) => {}
+                _ => return None,
+            }
+        }
+        steps.reverse();
+        let x = ctx.var_local(p).filter(|&x| !ctx.locals[x].captured)?;
+        let held = flow.origins(x);
+        (ctx.nodes.loan_sites.iter())
+            .any(|(at, l)| matches!(at, super::loanstate::LoanAt::Last(_)) && held.contains(l))
+            .then_some((x, steps))
     }
 
     /// What a value holding `origins` may point at directly, its frontier, kept apart from what
@@ -896,7 +934,7 @@ impl Ctx {
 
     /// The storage place `lp` lies in, or may, what a pointer on its way may hold among it
     /// (`Loan::repoint`).
-    fn may_lie_in(&self, lp: &LoanPlace) -> BTreeSet<usize> {
+    pub(super) fn may_lie_in(&self, lp: &LoanPlace) -> BTreeSet<usize> {
         (lp.base.iter().copied())
             .chain(lp.may.values().flat_map(|s| s.base.iter().copied()))
             .collect()

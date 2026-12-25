@@ -8,10 +8,10 @@ use std::ops::{Deref, DerefMut};
 
 use crate::syntax::{
     Align, BinOp, Block, BoundDecl, CanonDecl, CapArg, CapParam, Clause, ConstDecl, ConstValue,
-    Destr, Dispatch, EffectDecl, Ensure, EnumDecl, Expr, ExprKind, ExternDecl, FieldClause,
-    FieldInit, FileId, FnDecl, Frozen, Guard, HandlerDecl, InlineHint, ItemRef, LimitItem,
-    LoopDomain, MatchMode, Mutability, Name, Names, NewInit, OpDecl, Param, ParamSort, Policy,
-    Program, RAW, Recv, ReflectQuery, Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl,
+    Destr, Dispatch, EffectDecl, Ensure, EnumDecl, Expr, ExprKind, ExternDecl, ExternLink,
+    FieldClause, FieldInit, FileId, FnDecl, Frozen, Guard, HandlerDecl, InlineHint, ItemRef,
+    LimitItem, LoopDomain, MatchMode, Mutability, Name, Names, NewInit, OpDecl, Param, ParamSort,
+    Policy, Program, RAW, Recv, ReflectQuery, Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl,
     TypeParam, UseItem, char_literal, emit, number_end, raw_name_start, separate_comparisons,
     sigil_name_end, string_end, word_end, word_start,
 };
@@ -575,13 +575,22 @@ fn fn_decl(out: &mut Out, f: &FnDecl) {
     }
     inline_hint(out, f.inline, "");
     let public = if f.public { "pub " } else { "" };
-    put!(out; public, f.evaluable.prefix(), "fn ", Name::plain(&f.name));
+    let promised = if f.is_unsafe { "unsafe " } else { "" };
+    let exported = if f.export.is_some() {
+        "export \"C\" "
+    } else {
+        ""
+    };
+    put!(out; public, f.evaluable.prefix(), promised, exported, "fn ", Name::plain(&f.name));
     type_params(out, &f.tparams);
     cap_params(out, &f.caps);
     list(out, "(", &f.params, ")", fn_param);
     put!(out; " -> ", ret_with_limit(&f.ret, f.limit.as_ref()));
     fact_clause(out, "requires", &f.requires, require);
     fact_clause(out, "ensures", &f.ensures, ensure);
+    if let Some(sym) = f.export.as_ref().filter(|sym| **sym != f.name) {
+        _ = write!(out, " link \"{}\"", crate::syntax::encode_str(sym));
+    }
     out.push(' ');
     block(out, &f.body, 0);
 }
@@ -724,14 +733,28 @@ fn shape_attrs(out: &mut String, fix: bool, affine: bool, copy: bool) {
 }
 
 fn extern_decl(out: &mut Out, x: &ExternDecl) {
+    if let Some((s, ty)) = x.as_static() {
+        let external = if s.external { "extern " } else { "" };
+        let thread = if s.thread { "thread " } else { "" };
+        put!(out; external, "static ", thread, Name::plain(&x.name), ": ", ty);
+        if let Some(sym) = &s.sym {
+            _ = write!(out, " link \"{}\"", crate::syntax::encode_str(sym));
+        }
+        out.push(';');
+        return;
+    }
     put!(out; "extern \"", x.abi.name(), "\" fn ", Name::plain(&x.name));
     params(out, &x.params);
     put!(out; " -> ", x.ret);
     if let Some(row) = &x.row {
         put!(out; " with {", Names(row), "}");
     }
-    if let Some(sym) = &x.link {
-        _ = write!(out, " link \"{}\"", crate::syntax::encode_str(sym));
+    match &x.link {
+        Some(ExternLink::Symbol(sym)) => {
+            _ = write!(out, " link \"{}\"", crate::syntax::encode_str(sym))
+        }
+        Some(ExternLink::Pointer(p)) => put!(out; " link *", Name::plain(p)),
+        Some(ExternLink::Static(_)) | None => {}
     }
     match &x.body {
         Some(b) => {

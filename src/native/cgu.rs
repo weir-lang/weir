@@ -35,6 +35,8 @@ struct Function<'a> {
 
 struct Module<'a> {
     common: String,
+    /// The program's storage with a C name, which one unit defines.
+    named: Vec<&'a str>,
     constants: Vec<(&'a str, Cow<'a, str>)>,
     functions: Vec<Function<'a>>,
 }
@@ -55,6 +57,7 @@ fn globals(text: &str) -> impl Iterator<Item = &str> {
 impl<'a> Module<'a> {
     fn partition(mut ir: &'a str, count: usize) -> Self {
         let mut common = String::new();
+        let mut named = Vec::new();
         let mut constants = Vec::new();
         let mut functions = Vec::new();
         while !ir.is_empty() {
@@ -75,9 +78,11 @@ impl<'a> Module<'a> {
                     name,
                     signature,
                     body,
-                    import: signature.ends_with(" alwaysinline")
-                        || signature.ends_with(" inlinehint")
-                        || (body.len() <= 16 * 1024 && !signature.ends_with(" noinline")),
+                    // An export is C's by its name, so one unit alone defines it.
+                    import: signature.starts_with("internal ")
+                        && (signature.ends_with(" alwaysinline")
+                            || signature.ends_with(" inlinehint")
+                            || (body.len() <= 16 * 1024 && !signature.ends_with(" noinline"))),
                     callees: Vec::new(),
                     home: 0,
                     exported: false,
@@ -92,9 +97,11 @@ impl<'a> Module<'a> {
                     false => Cow::Borrowed(line),
                 };
                 constants.push((name, line));
-            } else if line.contains(" = internal thread_local") {
-                // Unlike their accessors the two cells of inner_note must be shared by all
-                // units on a thread, even when a drive and its step land in different ones.
+            } else if line.contains(" zeroinitializer, align ") && !line.contains(" = internal ") {
+                named.push(line);
+            } else if line.contains(" = internal ") {
+                // A `static`, and unlike their accessors the two cells of inner_note, are one
+                // for all units, even when a drive and its step land in different ones.
                 let _ = writeln!(
                     common,
                     "{}",
@@ -153,6 +160,7 @@ impl<'a> Module<'a> {
         }
         Self {
             common,
+            named,
             constants,
             functions,
         }
@@ -199,18 +207,30 @@ impl<'a> Module<'a> {
         let mut units = Vec::with_capacity(plans.len());
         for (home, plan) in plans {
             let mut text = self.common.clone();
+            for line in &self.named {
+                let _ = match units.is_empty() {
+                    true => writeln!(text, "{line}"),
+                    false => {
+                        let decl = line.replacen(" = ", " = external ", 1);
+                        writeln!(text, "{}", decl.replacen(" zeroinitializer", "", 1))
+                    }
+                };
+            }
             for (f, u) in self.functions.iter().zip(plan) {
                 if u == Use::Absent {
                     continue;
                 }
+                let Some(sig) = f.signature.strip_prefix("internal ") else {
+                    let _ = match f.home == home {
+                        true => writeln!(text, "define {} {{\n{}", f.signature, f.body),
+                        false => writeln!(text, "declare {}", f.signature),
+                    };
+                    continue;
+                };
                 if !f.exported {
                     let _ = writeln!(text, "define {} {{\n{}", f.signature, f.body);
                     continue;
                 }
-                let sig = f
-                    .signature
-                    .strip_prefix("internal ")
-                    .expect("a Weir function");
                 if u == Use::Declare {
                     let _ = writeln!(text, "declare hidden {sig}");
                 } else {

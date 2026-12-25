@@ -229,7 +229,11 @@ impl<'p> Checker<'p> {
         // Every component starts at its bottom, the declared bounds at the signature's; each
         // callback parameter's is its `callback` line's, which it must have (below).
         let bounds = self.bounds_halting(Callee::of_fn(f), |p| states_halt(p, lines));
-        let top = optimistic(&self.idx, &f.params, bounds);
+        // A header states no `gains`: a parameter may come to hold anything.
+        let top = InstSummary {
+            gains: BTreeMap::new(),
+            ..optimistic(&self.idx, &f.params, bounds)
+        };
         let mut callbacks = vec![false; f.params.len()];
         let mut d = Declared {
             summary: top.clone(),
@@ -493,6 +497,8 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         handler: _,
         writes,
         moves,
+        // An interface states none: a parameter may come to hold anything.
+        gains: _,
         destroys,
         stores,
         // A function's is empty (`InstSummary::destroy_pools`).
@@ -803,6 +809,7 @@ mod tests {
             handler,
             writes,
             moves,
+            gains: _,
             destroys,
             stores,
             destroy_pools,
@@ -870,6 +877,7 @@ mod tests {
             handler,
             writes,
             moves,
+            gains: BTreeMap::new(),
             destroys,
             stores,
             destroy_pools,

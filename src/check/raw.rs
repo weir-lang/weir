@@ -27,6 +27,7 @@ impl<'p> Checker<'p> {
         expected: Option<&Ty>,
     ) -> ExprInfo {
         ctx.unsafe_depth += 1;
+        ctx.unsafe_code = true;
         let info = self.check_block_typed(ctx, flow, b, expected);
         ctx.unsafe_depth -= 1;
         info
@@ -306,6 +307,46 @@ impl<'p> Checker<'p> {
                 let mut eff = Eff::default();
                 self.usize_operand(ctx, flow, &args[0], &mut eff);
                 ExprInfo::new(Ty::Ptr(FOREIGN_REGION.into(), Box::new(t)), eff)
+            }
+            RawOp::FnAddr => {
+                let prog = self.idx.program();
+                let named = match &args[0].kind {
+                    ExprKind::Str(s) => {
+                        (prog.externs.iter()).any(|x| x.symbol() == Some(&**s))
+                            || prog.fns.iter().any(|f| f.export.as_deref() == Some(&**s))
+                    }
+                    _ => false,
+                };
+                if !named {
+                    let msg = "`fn_addr` takes the symbol of a C function, written as a string: one an extern of the program links, or an export's";
+                    self.err(Rule::Link, args[0].span, msg);
+                }
+                let u8s = Box::new(Ty::Fixed(IntTy::U8));
+                ExprInfo::of(Ty::Ptr(FOREIGN_REGION.into(), u8s))
+            }
+            RawOp::PtrAddr => {
+                let (_, info) = self.raw_ptr_arg(ctx, flow, &args[0], op);
+                ExprInfo::new(USIZE, info.eff)
+            }
+            // A Weir region's block is typed once, so only memory C lays out is read as another
+            // type (R-Provenance clause 5).
+            RawOp::PtrCast => {
+                let Some((u, s)) = targs.first() else {
+                    return ExprInfo::of(Ty::Error);
+                };
+                self.check_ty_wf_in(u, Some(ctx), *s);
+                let u = self.written_regions(ctx, u, *s);
+                let (p, info) = self.raw_ptr_arg(ctx, flow, &args[0], op);
+                if let Some((r, t)) = p {
+                    if r != FOREIGN_REGION {
+                        let msg = format!(
+                            "`ptr_cast` takes a `Ptr[foreign] T`, found `Ptr[{r}] {t}`: a block of a Weir region holds the type it was allocated for"
+                        );
+                        self.err(Rule::Type, args[0].span, msg);
+                    }
+                    self.literals.elems.insert(args[0].id, t);
+                }
+                ExprInfo::new(Ty::Ptr(FOREIGN_REGION.into(), Box::new(u)), info.eff)
             }
             RawOp::PtrAlignOffset => {
                 let (_, mut info) = self.raw_ptr_arg(ctx, flow, &args[0], op);
@@ -737,7 +778,7 @@ impl<'p> Checker<'p> {
 
     /// The first part of `t` raw storage must not expose, by what it is. A pointer or borrow
     /// in raw storage is an address: only what it points to by value is its own.
-    fn opaque_part(&self, t: &Ty, seen: Seen<'_>) -> Option<&'static str> {
+    pub(super) fn opaque_part(&self, t: &Ty, seen: Seen<'_>) -> Option<&'static str> {
         match t {
             Ty::Cont(..) | Ty::Queue(..) | Ty::NewQueue => Some("a continuation"),
             Ty::Slots(..) | Ty::NewSlots => Some("a continuation table"),

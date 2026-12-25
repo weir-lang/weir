@@ -93,9 +93,10 @@ pub(super) fn render_fact(
 pub fn fn_header(f: &FnDecl, idx: &Index<'_>) -> String {
     let ps = list((f.params.iter()).map(|p| format!("{}: {}", p.name, print::param_ty(p))));
     let mut header = format!(
-        "{}{}fn {}{}{}({ps}) -> ",
+        "{}{}{}fn {}{}{}({ps}) -> ",
         if f.public { "pub " } else { "" },
         f.evaluable.prefix(),
+        if f.is_unsafe { "unsafe " } else { "" },
         f.name,
         print::tparams(&f.tparams),
         cap_list(&f.caps),

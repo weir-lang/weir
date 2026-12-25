@@ -51,7 +51,7 @@ No word is reserved by the lexer: the parser recognises each word below where it
 |---|---|
 | start an expression or statement | `break` `cancel` `continue` `destroy` `discard` `false` `for` `forget` `if` `let` `loop` `match` `move` `new` `resume` `return` `shield` `true` `unsafe` `while` `with` `within` `wrapping`; also `comptime` before `for` or `match`, `par` before a capability list and `dyn` before a closure |
 | reserved names | `self` (a method's receiver, a handler's state), `Self` (the type of an `impl` or trait), `abort` and `event` (built-in forms written as calls), `_` |
-| declarations | `const` `effect` `enum` `extern` `fn` `handler` `impl` `limit` `pub` `struct` `trait` `type` `use` |
+| declarations | `const` `effect` `enum` `export` `extern` `fn` `handler` `impl` `limit` `pub` `static` `struct` `trait` `type` `use` |
 | inside declarations | `cont` `default` `drop` `else` `ensures` `finally` `from` `in` `invariant` `link` `mut` `on_abort` `out` `requires` `reserve` `where` |
 | attributes (§5.10) | `test` `builtin` `on_abort` `inline` `always` `never` |
 | control kinds (§6.2) | `tail` `fallible` `raise` `terminal` `linear` `once` |
@@ -1549,14 +1549,66 @@ fn main() -> Int with Alloc {
 
 ```ebnf
 file = use* item* ;
-item = attr* [ "pub" ] ( fn | struct | enum | impl | trait | const | effect | handler | limit | extern ) ;
-attr = "#[" ( "test" | "on_abort" "=" name ) "]" | hint ;   (* §5.10; each kind once *)
+item = attr* [ "pub" ] ( fn | export | struct | enum | impl | trait | const | effect | handler | limit | extern | static ) ;
+attr = "#[" ( "test" | "on_abort" "=" name | "thread_local" ) "]" | hint ;   (* §5.10; each kind once *)
 hint = "#[" "inline" [ "(" ( "always" | "never" ) ")" ] "]" ;   (* before a `fn`, a method or a clause (§5.10) *)
 ```
 
-Items may appear in any order and refer to each other freely. `pub` makes an item visible to other modules (§8). `effect`, `handler` and `bound` are §6; `use` is §8; `extern "C" fn` declares a C function and is taught in the tutorial's lesson 19. `extern "C" fn f(…) -> T link "sym" { model }` is a **linked extern**: `weir build` calls the C symbol `sym` (libc and libm are linked; another library by `weir build --link-lib <name>`), and `weir check`, `weir run`, `weir explore` and the playground judge and run the block as its model. It is pure: `link` declares its row `{}`, a trust assertion (so `unsafe` in a package module, S-Unsafe), and it takes integers, floats, `Bool`, `Str` (`const char *`), `&`/`&mut`/`Ptr<T>` of integers, floats, `[u8; N]`, arrays of those or such pointers, an `Option` of such a pointer (C's null for `None`), and views `&[u8]`/`&[T]` of numbers, which C receives as two arguments, the address then the length; it returns an integer, a float, `Bool`, `()`, a `Ptr<T> in foreign` or an `Option` of one (`None` for null) (W-Link). `weir bind` writes such externs from C headers and checks committed ones against them (docs/commands.md).
+Items may appear in any order and refer to each other freely. `pub` makes an item visible to other modules (§8). `effect`, `handler` and `bound` are §6; `use` is §8; `extern "C" fn` declares a C function and is taught in the tutorial's lesson 19. `extern "C" fn f(…) -> T link "sym" { model }` is a **linked extern**: `weir build` calls the C symbol `sym` (libc and libm are linked; another library by `weir build --link-lib <name>`), and `weir check`, `weir run`, `weir explore` and the playground judge and run the block as its model. It is pure: `link` declares its row `{}`, a trust assertion (so `unsafe` in a package module, S-Unsafe), and it takes integers, floats, `Bool`, `Str` (`const char *`), `&`/`&mut`/`Ptr<T>` of integers, floats, `[u8; N]`, an `Atomic` of a number, and arrays and structs of those or such pointers, an `Option` of such a pointer (C's null for `None`), and views `&[T]` of the same, which C receives as two arguments, the address then the length; it returns an integer, a float, `Bool`, `()`, `!`, a `Ptr<T> in foreign` or an `Option` of one (`None` for null) (W-Link). `weir bind` writes such externs from C headers and checks committed ones against them (docs/commands.md).
 
-A linked extern that declares a non-empty row before `link`, `extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";`, has **authority**: it ends in `;`, with no model of its own, and only the clauses of a `link` handler call it (W-Link). Such a C library is a **foreign effect**, an ordinary `effect` whose `handler …: link for E` calls the externs and whose `handler …: model for E` simulates them (§6.3). `main` names the effect in its row as it names `Alloc`, and the root supplies it: `weir build` installs the `link` handler, `weir run`, `weir explore` and the playground the `model` (a `main` whose effect has no model ends `inconclusive`). No `with` of yours installs a `link` handler, and the root supplies the effect to `main` alone, never to a test; any other handler of the effect, the model as a mock included, is installed as any handler is. The last section of the tutorial's lesson 19 builds one.
+A linked extern that declares a non-empty row before `link`, `extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";`, has **authority**: it ends in `;`, with no model of its own, and only the clauses of a `link` handler call it (W-Link). Such a C library is a **foreign effect**, an ordinary `effect` whose `handler …: link for E` calls the externs and whose `handler …: model for E` simulates them (§6.3). `main` names the effect in its row as it names `Alloc`, and the root supplies it: `weir build` installs the `link` handler, `weir run`, `weir explore` and the playground the `model` (a `main` whose effect has no model ends `inconclusive`). No `with` of yours installs a `link` handler, and the root supplies the effect to `main` and to an export, never to a test; any other handler of the effect, the model as a mock included, is installed as any handler is. The last section of the tutorial's lesson 19 builds one.
+
+An **export** goes the other way (W-Export): `export "C" fn total(v: &[Int]) -> Int with Alloc link "sum_of" { … }` is an ordinary function that C also calls, by the symbol its `link` names or by its own name. It takes no type parameters, the values C holds (numbers, `Bool`, pointers to the storage above and views of it; no `Str`, whose UTF-8 C cannot promise), and only the effects the root can supply on any thread with nothing to catch an abort: `Alloc`, `Free`, `Panic`, `Fatal`, `Process`, `Stdout`, `Stderr`, `Cpu`, and foreign effects whose `link` handler is `shared`. `std::raw`'s `fn_addr(total)` is the address of an export or a linked extern, for a C function that takes a callback, and `extern "C" fn call(run: Ptr<u8> in foreign, n: Int) -> Int with {block} link *run;` calls the C function at one: its first parameter, which is not passed.
+
+A **static** is storage that no call owns (W-Static): `static HITS: Atomic<u64>;` is the process's, `#[thread_local] static MINE: Mine;` each thread's. It has no initialiser and starts as zeros, so its type is one whose zeros are a value: numbers, `Bool`, `char`, a `Ptr` (null), an `Atomic`, arrays and structs of these, and an enum whose first variant is empty. An `Option` is refused, since its zeros are `Some`; `enum Held { Nothing, Device(Sim) }` says "not made yet". Its name is its address, a `Ptr<T> in foreign`, and only `unsafe` code reads or writes through that:
+
+```weir
+use std::raw::{ptr_ref};
+
+static HITS: Atomic<u64>;
+
+fn hit() -> u64 {
+    // SAFETY: `HITS` is an `Atomic`, only ever borrowed shared.
+    let hits = unsafe { ptr_ref(HITS) };
+    hits.fetch_add(1, SeqCst)
+}
+
+fn main() -> u64 {
+    hit();
+    hit()
+}
+
+//> outcome: value 1
+//> trace:
+```
+
+No row says that two calls of `hit` share something, which is why each access is an `unsafe` block's to answer for: state with an owner belongs in a handler (§6.3). `link "sym"` gives a static a C name, and `extern static NAME: T link "sym";` names one C defines.
+
+An **`unsafe fn`** asks something of its caller that no rule checks, and says what in its comment; a call of it is written inside `unsafe` (R-UnsafeScope). Its body is ordinary code: a raw operation in it takes a block of its own.
+
+```weir
+use std::raw::{alloc_raw, free_raw, ptr_offset, ptr_read, ptr_write};
+
+/// The `i`th of the slots from `p` on, which the caller promises there is and holds a value.
+unsafe fn nth(p: Ptr<Int>, i: usize) -> Int {
+    // SAFETY: the caller's promise.
+    unsafe { ptr_read(ptr_offset(p, i)) }
+}
+
+fn main() -> Int with Alloc {
+    // SAFETY: one slot, written before it is read and freed once.
+    unsafe {
+        let p = alloc_raw::<Int>(1);
+        ptr_write(p, 7);
+        let n = nth(p, 0);
+        free_raw(p, 1);
+        n
+    }
+}
+
+//> outcome: value 7
+//> trace:
+```
 
 ### 5.1 Functions
 
@@ -2312,7 +2364,7 @@ fn fails() with Panic {
 //> 2 tests: 1 passed, 1 failed
 ```
 
-An *inline hint* before a function, a method or a handler's clause asks `weir build` to inline its calls [from Rust]: `#[inline]` where the optimiser finds it worth it, a little more readily than unhinted, `#[inline(always)]` at every call and `#[inline(never)]` at none. It is a hint, never a requirement, and nothing but native code reads it: the program checks, runs, explores and tests alike with it or without it, and it is no part of an interface (`weir doc` does not show it). A generic function's hint holds for every instance, and a trait's provided method's for every type's call of it. A hint anywhere else is `error[S-Inline]`, whose message says why: on a struct, an enum, a `const`, an effect, a handler, a trait, an `impl` block or a `use`, which are no calls; on an `extern` function, whose body stands for C code a build may link in its place; on a trait method with no body; twice; or with another argument than `always` or `never`. Measure before keeping one: a hint that makes one caller faster can make another slower.
+An *inline hint* before a function, a method or a handler's clause asks `weir build` to inline its calls [from Rust]: `#[inline]` where the optimiser finds it worth it, a little more readily than unhinted, `#[inline(always)]` at every call and `#[inline(never)]` at none. `#[cold]` marks what is seldom called, a failed check's report: its calls are not inlined, and the code around them is laid out for the branch that avoids them. It is a hint, never a requirement, and nothing but native code reads it: the program checks, runs, explores and tests alike with it or without it, and it is no part of an interface (`weir doc` does not show it). A generic function's hint holds for every instance, and a trait's provided method's for every type's call of it. A hint anywhere else is `error[S-Inline]`, whose message says why: on a struct, an enum, a `const`, an effect, a handler, a trait, an `impl` block or a `use`, which are no calls; on an `extern` function, whose body stands for C code a build may link in its place; on a trait method with no body; twice; or with another argument than `always` or `never`. Measure before keeping one: a hint that makes one caller faster can make another slower.
 
 ```weir
 effect Ask {

@@ -306,6 +306,22 @@ pub struct Require {
 }
 
 impl Require {
+    /// Whether it holds of zeros, each path it names reading 0; not where a `const` it names has
+    /// no value.
+    pub fn holds_of_zeros(&self) -> bool {
+        let (Some(a), Some(b)) = (self.lhs.constant(), self.rhs.constant()) else {
+            return false;
+        };
+        match self.op {
+            FactOp::Lt => a < b,
+            FactOp::Le => a <= b,
+            FactOp::Gt => a > b,
+            FactOp::Ge => a >= b,
+            FactOp::Eq => a == b,
+            FactOp::Ne => a != b,
+        }
+    }
+
     /// The fact with each term's `const` replaced by its value (`FactTerm::folded`).
     pub fn folded(&self) -> Require {
         Require {
@@ -386,6 +402,9 @@ named_enum! {
         Always => "inline(always)",
         /// `#[inline(never)]`: `noinline`.
         Never => "inline(never)",
+        /// `#[cold]`: seldom called, so also `noinline`, and the branches that lead to a call of
+        /// it are laid out as not taken (LLVM's `cold`).
+        Cold => "cold",
     }
 }
 
@@ -393,6 +412,11 @@ named_enum! {
 pub struct FnDecl {
     pub public: bool,
     pub evaluable: Evaluable,
+    /// `unsafe fn`: called only inside `unsafe`, whose block answers for what the function asks
+    /// of its caller (R-UnsafeScope clause 12).
+    pub is_unsafe: bool,
+    /// `export "C" fn … link "sym"`: the C symbol C calls it by, a root as `main` is (W-Export).
+    pub export: Option<String>,
     /// `#[test]`: a root, checked under the root's signatures as `main` is (W-Root), and an
     /// entry of `weir test`.
     pub test: bool,
@@ -426,13 +450,90 @@ pub struct ExternDecl {
     pub ret_span: Span,
     /// Declared effect row; `None` is the top row `*` (R-NoAmbient).
     pub row: Option<Vec<String>>,
-    /// `link "sym"`: native code calls the C symbol `sym`; the body stays the model the checker
-    /// and the interpreter run (W-Link).
-    pub link: Option<String>,
+    /// What native code has in the body's place: the body stays the model the checker and the
+    /// interpreter run (W-Link).
+    pub link: Option<ExternLink>,
     /// Simulated foreign code: interpreted in a frame marked foreign. `None` (`;`) only on a
-    /// linked extern with authority, whose model is its effect's model handler (W-Link clause 2).
+    /// linked extern with authority, whose model is its effect's model handler (W-Link clause 2),
+    /// and on a `static`.
     pub body: Option<Block>,
     pub span: Span,
+}
+
+impl FnDecl {
+    /// Whether the root supplies its capabilities: `main`, a `#[test]` or an export (W-Root).
+    pub fn is_root(&self) -> bool {
+        self.test || self.export.is_some() || self.name == "main"
+    }
+}
+
+/// What an extern is to native code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternLink {
+    /// `link "sym"`: the C function `sym`.
+    Symbol(String),
+    /// `link *p`: the C function at the address the first parameter, `p`, is handed.
+    Pointer(String),
+    /// A `static` (W-Static): storage, whose address a call of no arguments answers. The
+    /// extern's result is `Ptr[foreign] T`, its row `{}`.
+    Static(StaticStore),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticStore {
+    /// Each thread has its own.
+    pub thread: bool,
+    /// `link "sym"`: its name in C.
+    pub sym: Option<String>,
+    /// `extern static`: defined by C, which `sym` names.
+    pub external: bool,
+}
+
+impl ExternDecl {
+    /// The C function it links.
+    pub fn symbol(&self) -> Option<&str> {
+        match &self.link {
+            Some(ExternLink::Symbol(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The storage it is and that storage's type, of a `static`.
+    pub fn as_static(&self) -> Option<(&StaticStore, &Ty)> {
+        match (&self.link, &self.ret) {
+            (Some(ExternLink::Static(s)), Ty::Ptr(_, t)) => Some((s, t)),
+            _ => None,
+        }
+    }
+
+    /// Of an `extern static`, the `static` of `externs` that defines its symbol, if one does.
+    pub fn defined_in<'a>(&self, externs: &'a [ExternDecl]) -> Option<&'a ExternDecl> {
+        let (s, _) = self.as_static().filter(|(s, _)| s.external)?;
+        externs.iter().find(|x| {
+            x.as_static()
+                .is_some_and(|(d, _)| !d.external && d.sym == s.sym)
+        })
+    }
+
+    /// An extern for the `static` `name: ty` of storage `s`, whose `_` is `heap`, as `main`'s is:
+    /// no code unit around it has another.
+    pub fn of_static(name: String, s: StaticStore, ty: Ty, ty_span: Span, span: Span) -> Self {
+        let ty = ty.map_regions(&|r| match r {
+            AMBIENT => crate::prelude::HEAP.to_string(),
+            r => r.to_string(),
+        });
+        ExternDecl {
+            abi: Abi::C,
+            name,
+            params: Vec::new(),
+            ret: Ty::Ptr(FOREIGN_REGION.into(), Box::new(ty)),
+            ret_span: ty_span,
+            row: Some(Vec::new()),
+            link: Some(ExternLink::Static(s)),
+            body: None,
+            span,
+        }
+    }
 }
 
 /// `[pub] const NAME: τ = e;` (systems.md §12.3): a compile-time value of a frozen type
@@ -1239,6 +1340,8 @@ impl SpansMut for FnDecl {
         let FnDecl {
             public: _,
             evaluable: _,
+            is_unsafe: _,
+            export: _,
             test: _,
             inline: _,
             name: _,

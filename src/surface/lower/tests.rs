@@ -320,6 +320,8 @@ fn reference_elaboration_1() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("work"),
             tparams: Vec::new(),
             recv: None,
@@ -343,6 +345,8 @@ fn reference_elaboration_1() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("main"),
             tparams: Vec::new(),
             recv: None,
@@ -507,6 +511,8 @@ fn reference_elaboration_2() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("step_digit"),
             tparams: Vec::new(),
             recv: None,
@@ -530,6 +536,8 @@ fn reference_elaboration_2() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("parse_num"),
             tparams: Vec::new(),
             recv: None,
@@ -641,6 +649,8 @@ fn capability_resolution_and_regions() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("main"),
             tparams: Vec::new(),
             recv: None,
@@ -731,6 +741,8 @@ fn capability_errors() {
             ast::ItemKind::Fn(ast::Fn {
                 inline: None,
                 evaluable: crate::syntax::Evaluable::Implied,
+                is_unsafe: false,
+                export: None,
                 name: id("main"),
                 tparams: Vec::new(),
                 recv: None,
@@ -802,6 +814,8 @@ fn capability_errors() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("f"),
             tparams: Vec::new(),
             recv: None,
@@ -852,6 +866,8 @@ fn type_inference_generics_and_variants() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("ident"),
             tparams: vec![ast::TParam {
                 name: id("T"),
@@ -877,6 +893,8 @@ fn type_inference_generics_and_variants() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("mk_res"),
             tparams: Vec::new(),
             recv: None,
@@ -909,6 +927,8 @@ fn type_inference_generics_and_variants() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("main"),
             tparams: Vec::new(),
             recv: None,
@@ -979,6 +999,8 @@ fn unsolved_type_variable_error() {
             ast::ItemKind::Fn(ast::Fn {
                 inline: None,
                 evaluable: crate::syntax::Evaluable::Implied,
+                is_unsafe: false,
+                export: None,
                 name: id("main"),
                 tparams: Vec::new(),
                 recv: None,
@@ -1024,6 +1046,8 @@ fn arithmetic_and_loop_desugaring() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("main"),
             tparams: Vec::new(),
             recv: None,
@@ -1142,6 +1166,8 @@ fn try_operator_and_innermost_cap() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("helper"),
             tparams: Vec::new(),
             recv: None,
@@ -1186,6 +1212,8 @@ fn try_operator_and_innermost_cap() {
         ast::ItemKind::Fn(ast::Fn {
             inline: None,
             evaluable: crate::syntax::Evaluable::Implied,
+            is_unsafe: false,
+            export: None,
             name: id("main"),
             tparams: Vec::new(),
             recv: None,

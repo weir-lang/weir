@@ -1,5 +1,5 @@
 // corpus.md §5.K.155 R-loan-callee-keeps-beside-lent-type ❌ R-Loan: `t0` may have been given `&mut h.n`, so `**t = 5` lands in `u` and in `h`, and ends the loan of `u` that `h` keeps: a borrow points wherever its type and what it holds let it (R-Store clause 9; decision 16260)
-//~ ERROR R-Loan @10
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
 struct S: forget { f: &Int, n: Int }
 fn touch(q: &mut S, x: &mut &mut Int) -> Unit { (*q).f = &**x; }

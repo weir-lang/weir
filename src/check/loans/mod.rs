@@ -404,11 +404,21 @@ impl Checker<'_> {
         ctx: &mut Ctx,
         flow: &mut Flow,
         (e, site): (&Expr, LoanSite<'_>),
-        lp: LoanPlace,
+        mut lp: LoanPlace,
         excl: bool,
         reserved: bool,
     ) -> usize {
         let l = ctx.loan_node(LoanAt::Borrow(e.id), || site.name());
+        if let LoanSite::Borrow(_, place) = &site {
+            lp.below = self.below_cursor(ctx, flow, place);
+        }
+        // One loan stands for every take of its site still held, so none says where it lies.
+        match &lp.below {
+            Some(b) if flow.origins.holders_of(l).next().is_none() => {
+                flow.below.insert(l, b.clone());
+            }
+            _ => _ = flow.below.remove(&l),
+        }
         // A method call's borrow of its receiver, which the text writes without an `&`, is
         // named by the call (`Receiver`).
         let recv = self.receivers.get(&e.id).copied();
@@ -716,7 +726,6 @@ impl Checker<'_> {
         }
         let mut keep = ctx.reached_through(lp, l);
         keep.extend(ctx.two_phase_loans());
-        let meets = |ln: &Loan| self.places_meet(ctx, flow, ln, lp);
         let given = instead(lp);
         let ended: Vec<(usize, Option<usize>)> = (flow.origins.held_loans())
             .filter(|x| !keep.contains(x))
@@ -726,7 +735,10 @@ impl Checker<'_> {
                     .loans
                     .get(&x)
                     .filter(|ln| ln.excl && ln.repoint.is_none())?;
-                if meets(ln) {
+                if flow.apart_below(x, lp) {
+                    return None;
+                }
+                if self.places_meet(ctx, flow, ln, lp) {
                     return Some((x, None));
                 }
                 let by = (given.iter()).find(|(_, at)| self.places_meet(ctx, flow, ln, at));
@@ -780,6 +792,7 @@ impl Checker<'_> {
                     depth: None,
                     through: d.via.clone(),
                     may: d.may.clone(),
+                    below: None,
                 }
             })
             .collect();
@@ -1150,6 +1163,7 @@ impl Checker<'_> {
             depth: None,
             may: ctx.given_whole(&via),
             through: via,
+            below: None,
         };
         if excl {
             let mut keep = ctx.gone_through(&lp.through);
@@ -1241,6 +1255,11 @@ impl Checker<'_> {
         (end, span): (impl FnOnce() -> LoanEnd, Span),
     ) {
         let ended = self.ended_by(ctx, flow, lp, keep);
+        // A cursor written may point elsewhere from here on.
+        if !flow.below.is_empty() {
+            let written = ctx.may_lie_in(lp);
+            flow.below.retain(|_, (x, _)| !written.contains(x));
+        }
         if ended.is_empty() {
             return;
         }
@@ -1353,11 +1372,17 @@ impl Checker<'_> {
         (held.into_iter())
             .filter_map(|l| {
                 let loan = &ctx.nodes.loans[&l];
-                if self.places_meet(ctx, flow, loan, lp)
+                // Below one cursor they are apart wherever it points, a place it may have been
+                // given included.
+                let apart = flow.apart_below(l, lp);
+                if (!apart && self.places_meet(ctx, flow, loan, lp))
                     || (!loan.excl && ctx.freezes(flow, loan, &excl_through))
                     || (!loan.excl && ctx.holds_source(flow, loan, &sources))
                 {
                     return Some((l, None));
+                }
+                if apart {
+                    return None;
                 }
                 let by = (given.iter())
                     .find(|(_, at, referents)| {
@@ -2519,6 +2544,7 @@ impl Ctx {
             depth: None,
             through,
             may: loan.may.clone(),
+            below: None,
         })
     }
 }

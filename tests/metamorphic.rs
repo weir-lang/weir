@@ -25,10 +25,10 @@ use weir::Analysis;
 use weir::check::{Diag, InterfaceItem, Report, Rule, TParams, report};
 use weir::syntax::{
     Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, ChildMut, Clause, ConvertOp,
-    DropDecl, EffectDecl, EnumDecl, Expr, ExprId, ExprKind, FieldInit, FileId, FnDecl, FnTy, Guard,
-    HandlerDecl, Inside, ItemId, ItemNodes, LoopDomain, MatchArm, Moved, Mutability, NewInit,
-    OpDecl, Param, ParamSort, Program, RawOp, ReflectQuery, SourceMap, Span, Stmt, StructDecl, Ty,
-    TypeParam, VariantDecl, VariantPat, fill_type_defaults, subst_for,
+    DropDecl, EffectDecl, EnumDecl, Expr, ExprId, ExprKind, ExternLink, FieldInit, FileId, FnDecl,
+    FnTy, Guard, HandlerDecl, Inside, ItemId, ItemNodes, LoopDomain, MatchArm, Moved, Mutability,
+    NewInit, OpDecl, Param, ParamSort, Program, RawOp, ReflectQuery, SourceMap, Span, Stmt,
+    StructDecl, Ty, TypeParam, VariantDecl, VariantPat, fill_type_defaults, subst_for,
 };
 
 /// Item permutations tried per case.
@@ -848,6 +848,9 @@ impl Renamer {
                 self.ty(&mut p.ty);
             }
             self.ty(&mut x.ret);
+            if let Some(ExternLink::Pointer(p)) = &mut x.link {
+                self.name(p);
+            }
             if let Some(body) = &mut x.body {
                 self.block(body);
             }
@@ -2644,6 +2647,8 @@ impl Collector<'_> {
                     out.fns.push(FnDecl {
                         public: decl.public,
                         evaluable: decl.evaluable,
+                        is_unsafe: decl.is_unsafe,
+                        export: decl.export.clone(),
                         test: decl.test,
                         inline: decl.inline,
                         name: inst,

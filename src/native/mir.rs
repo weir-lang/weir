@@ -742,6 +742,8 @@ pub enum Operand {
     /// The address of the read-only global holding a borrowed constant (`&C`), one per distinct
     /// contents.
     Static(ConstData),
+    /// The address of symbol `.0`, a `static` item's.
+    Symbol(String),
     /// The address of `place` for the length of one runtime call, which keeps no copy of it; an
     /// address that outlives the statement is `Rvalue::AddrOf`, so the frame pass sees it.
     Addr(Place),
@@ -767,6 +769,7 @@ impl Operand {
             | Operand::RtAddr(_)
             | Operand::Bytes(_)
             | Operand::Static(_)
+            | Operand::Symbol(_)
             | Operand::Addr(_) => MirTy::Ptr,
             Operand::Place(p) => p.ty,
         }
@@ -930,6 +933,8 @@ pub enum Rvalue {
     PtrIsNull(Operand, usize),
     /// `ptr_from_addr`: the pointer at the address `.0`, a `usize` (`inttoptr`).
     PtrFromAddr(Operand),
+    /// `ptr_addr`: the address `.0` is, a `usize` (`ptrtoint`).
+    PtrAddr(Operand),
     /// The root `Cpu`'s answer for a feature (systems.md §18.4): `true` where the build's target
     /// has it, else its bit of the word the runtime filled at start-up (`weir_rt_cpu`), as a
     /// `Bool`.
@@ -1295,6 +1300,8 @@ pub enum Inline {
     Always,
     /// LLVM `noinline`.
     Never,
+    /// LLVM `cold` and `noinline`.
+    Cold,
 }
 
 impl From<crate::syntax::InlineHint> for Inline {
@@ -1304,6 +1311,7 @@ impl From<crate::syntax::InlineHint> for Inline {
             InlineHint::Hint => Inline::Hint,
             InlineHint::Always => Inline::Always,
             InlineHint::Never => Inline::Never,
+            InlineHint::Cold => Inline::Cold,
         }
     }
 }
@@ -1321,7 +1329,7 @@ pub struct Origin {
 /// What the lowering made a function for, as the frame pass needs it (`frame::lay_out_frames`):
 /// a set of the flags below.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FnRoles(u8);
+pub struct FnRoles(u16);
 
 impl FnRoles {
     /// A step function whatever it calls: a body a suspending handler drives, a task.
@@ -1350,6 +1358,9 @@ impl FnRoles {
     /// may step, whose one call of it the frame pass drives in a frame of its own when the
     /// closure steps, so that call never makes it a step function.
     pub const FOREIGN: FnRoles = FnRoles(1 << 7);
+    /// What C calls an `export "C" fn` by: a global symbol of the C signature, whose narrow
+    /// result is extended as C's callers read it.
+    pub const EXPORT: FnRoles = FnRoles(1 << 8);
 
     pub fn has(self, r: FnRoles) -> bool {
         self.0 & r.0 == r.0
@@ -1905,6 +1916,7 @@ pub struct MirProgram {
     pub reached: super::manifest::Reached,
     /// The C symbols linked externs call (W-Link), declared in the module.
     pub foreign: Vec<ForeignDecl>,
+    pub statics: Vec<StaticItem>,
     /// The root authority the lowered device ops add up to (systems.md §26.2).
     pub authority: super::confine::Authority,
     /// Every unit lowered from a function or clause, in the order lowered.
@@ -1921,10 +1933,33 @@ pub struct InstanceCount {
     pub per_types: usize,
 }
 
+/// The storage of a `static` item (W-Static).
+#[derive(Clone, Debug)]
+pub struct StaticItem {
+    pub sym: String,
+    pub size: usize,
+    pub align: usize,
+    pub thread: bool,
+    pub linkage: StaticLinkage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticLinkage {
+    /// The program's alone.
+    Internal,
+    /// Defined here under its C name.
+    Defined,
+    /// Defined by C.
+    External,
+}
+
 /// A C function a linked extern calls: its symbol, result and parameters.
 #[derive(Clone, Debug)]
 pub struct ForeignDecl {
-    pub sym: String,
+    /// What its calls name it by, one for each extern.
+    pub name: String,
+    /// `None` where each call goes to the address its first argument is (`link *p`).
+    pub sym: Option<String>,
     pub ret: CPass,
     pub params: Vec<CPass>,
 }

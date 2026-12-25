@@ -81,6 +81,10 @@ named_enum! {
         FieldLoop => "W-FieldLoop",
         Align => "W-Align",
         Link => "W-Link",
+        Static => "W-Static",
+        Export => "W-Export",
+        ExportRoot => "R-ExportRoot",
+        ExportType => "R-ExportType",
     }
 }
 

@@ -3,63 +3,18 @@
 //! above the walk, whose type and well-formedness checks it calls.
 
 use super::*;
+use ctypes::CClass;
+use std::collections::hash_map::Entry;
 use unit::InsideSite;
 
-/// A value C and Weir pass alike in a register (W-Link).
-fn c_scalar(t: &Ty) -> bool {
-    matches!(t, Ty::Int | Ty::Fixed(_) | Ty::Float(_) | Ty::Bool)
-}
-
-/// A number, whose layout C and Weir share.
-fn c_number(t: &Ty) -> bool {
-    matches!(t, Ty::Int | Ty::Fixed(_) | Ty::Float(_))
-}
-
-/// Storage whose layout is C's, which a pointer handed to or taken from C may address.
-fn c_pointee(t: &Ty) -> bool {
-    match t {
-        Ty::Array(_, e) => c_number(e),
-        Ty::Ptr(_, u) => c_pointee(u),
-        t => c_number(t),
-    }
-}
-
-/// A pointer to C storage: a borrow or a `Ptr`, one word.
-fn c_pointer(t: &Ty) -> bool {
-    matches!(t, Ty::Borrow(_, inner, _) | Ty::Ptr(_, inner) if c_pointee(inner))
-}
-
-/// `T` of an `Option<T>`, which C sees as `T`'s pointer or null (research/ffi.md §4.5).
-pub(crate) fn c_nullable(t: &Ty) -> Option<&Ty> {
-    match t {
-        Ty::Named(n, None, args) if n == "Option" && args.len() == 1 => Some(&args[0]),
-        _ => None,
-    }
-}
-
-/// A view C takes as two arguments, its address then its length.
-fn c_view(t: &Ty) -> bool {
-    match t {
-        Ty::Borrow(_, inner, _) => matches!(&**inner, Ty::Slice(e) if c_number(e)),
-        _ => false,
-    }
-}
-
-/// What a linked extern may pass to C (W-Link clause 4).
-fn c_param(t: &Ty) -> bool {
-    c_scalar(t)
-        || *t == Ty::Str
-        || c_pointer(t)
-        || c_nullable(t).is_some_and(c_pointer)
-        || c_view(t)
-}
-
-/// What a linked extern may take from C (W-Link clause 5): a pointer it returns addresses
-/// memory no Weir region owns.
-fn c_result(t: &Ty) -> bool {
-    let foreign =
-        |t: &Ty| matches!(t, Ty::Ptr(r, inner) if r == FOREIGN_REGION && c_pointee(inner));
-    c_scalar(t) || *t == Ty::Unit || foreign(t) || c_nullable(t).is_some_and(foreign)
+/// What an item says a C symbol of the program is, on which all that name it agree (W-Link
+/// clause 3).
+#[derive(PartialEq)]
+enum Linked<'p> {
+    /// A function, by its C type.
+    Function(Vec<CClass>),
+    /// Storage of one type, a thread's own or not.
+    Storage(&'p Ty, bool),
 }
 
 /// `tps` with every type parameter at `forget`: R-Kinds clause 3 at the declaration judges a
@@ -560,6 +515,7 @@ impl<'p> Checker<'p> {
             }
         }
         self.check_links();
+        self.check_uncalled_unsafe();
         self.check_foreign();
         evals
     }
@@ -592,15 +548,61 @@ impl<'p> Checker<'p> {
 
     /// W-Link: a linked extern is a C function called natively, so its form and types are C's.
     fn check_links(&mut self) {
-        // Every extern sharing a symbol is reported, so the verdict is independent of item order.
-        let mut links: HashMap<&str, usize> = HashMap::new();
-        for x in &self.idx.program().externs {
-            if let Some(sym) = &x.link {
-                *links.entry(sym.as_str()).or_default() += 1;
+        let prog = self.idx.program();
+        // Every item of a symbol two disagree on is reported, so the verdict is independent of
+        // item order.
+        let externs = prog.externs.iter().filter_map(|x| {
+            Some(match (&x.link, x.as_static()) {
+                (Some(ExternLink::Symbol(sym)), _) => {
+                    let ty = ctypes::signature(&x.params, &x.ret);
+                    (sym, Linked::Function(ty), false)
+                }
+                (_, Some((s, t))) => (s.sym.as_ref()?, Linked::Storage(t, s.thread), !s.external),
+                _ => return None,
+            })
+        });
+        let exports = prog.fns.iter().filter_map(|f| {
+            let ty = ctypes::signature(&f.params, &f.ret);
+            Some((f.export.as_ref()?, Linked::Function(ty), true))
+        });
+        // Each symbol's first item, and whether one of those read defines it.
+        let mut links: HashMap<&'p str, (Linked<'p>, bool)> = HashMap::new();
+        let mut clash: HashSet<&str> = HashSet::new();
+        for (sym, what, defines) in externs.chain(exports) {
+            match links.entry(sym) {
+                Entry::Vacant(e) => _ = e.insert((what, defines)),
+                Entry::Occupied(mut e) => {
+                    let (first, defined) = e.get_mut();
+                    if *first != what || *defined && defines {
+                        clash.insert(sym);
+                    }
+                    *defined |= defines;
+                }
             }
         }
-        for x in &self.idx.program().externs {
-            let Some(sym) = &x.link else { continue };
+        for f in &prog.fns {
+            if let Some(sym) = &f.export {
+                self.check_symbol(Rule::Export, sym, &clash, f.span);
+                self.check_export(f);
+            }
+        }
+        for x in &prog.externs {
+            if let Some((s, t)) = x.as_static() {
+                self.check_static(x, s, t);
+                if let Some(sym) = &s.sym {
+                    self.check_symbol(Rule::Link, sym, &clash, x.span);
+                    if sym == "main" && !s.external && self.idx.fn_decl("main").is_none() {
+                        let msg = "`link \"main\"`: `main` is the start of the program this library goes into, a function";
+                        self.err(Rule::Link, x.span, msg);
+                    }
+                }
+                continue;
+            }
+            match &x.link {
+                Some(ExternLink::Symbol(sym)) => self.check_symbol(Rule::Link, sym, &clash, x.span),
+                Some(ExternLink::Pointer(p)) => self.check_pointer(x, p),
+                _ => continue,
+            }
             if x.abi != crate::syntax::Abi::C {
                 let msg = format!(
                     "`{}` links a symbol, which only `extern \"C\"` may: a `\"C-unwind\"` symbol's unwinding is not linked",
@@ -633,36 +635,188 @@ impl<'p> Checker<'p> {
                 }
                 _ => {}
             }
-            let ident = sym.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !ident {
-                let msg = format!("`link \"{sym}\"`: a linked symbol is a C identifier");
-                self.err(Rule::Link, x.span, msg);
-            } else if sym == "main" || sym.starts_with("weir_") {
-                let msg = format!(
-                    "`link \"{sym}\"`: `main` and `weir_…` are the program's and its runtime's own symbols"
-                );
-                self.err(Rule::Link, x.span, msg);
-            } else if links[sym.as_str()] > 1 {
-                let msg = format!("`link \"{sym}\"`: another extern links `{sym}`");
-                self.err(Rule::Link, x.span, msg);
-            }
             for p in &x.params {
-                if !c_param(&p.ty) {
+                if !self.idx.c_param(&p.ty) {
                     let msg = format!(
-                        "`{}` passes `{}: {}` to C: a linked extern's parameter is an integer, a float, `Bool`, `Str`, a view (`&Slice T` of numbers, passed as its address and length), a `&`, `&mut` or `Ptr` to a number, an array of numbers or such a `Ptr`, or an `Option` of such a pointer (null for `None`)",
+                        "`{}` passes `{}: {}` to C: a linked extern's parameter is an integer, a float, `Bool`, `Str`, a `&`, `&mut` or `Ptr` to C storage (a number, an `Atomic` of one, a `Ptr` to C storage, or an array or struct of these), an `Option` of such a pointer (null for `None`), or a view of C storage (`&Slice T`, passed as its address and length)",
                         x.name, p.name, p.ty
                     );
                     self.err(Rule::Link, p.ty_span, msg);
                 }
             }
-            if !c_result(&x.ret) {
+            if !self.idx.c_result(&x.ret) {
                 let msg = format!(
-                    "`{}` takes `{}` from C: a linked extern's result is an integer, a float, `Bool`, `Unit`, or a `Ptr[foreign] T` or `Option<Ptr[foreign] T>` (memory no Weir region owns, null for `None`)",
+                    "`{}` takes `{}` from C: a linked extern's result is an integer, a float, `Bool`, `Unit`, `!`, or a `Ptr[foreign] T` or `Option<Ptr[foreign] T>` to C storage (memory no Weir region owns, null for `None`)",
                     x.name, x.ret
                 );
                 self.err(Rule::Link, x.ret_span, msg);
             }
+        }
+    }
+
+    /// W-Link clause 7: `link *p` calls the C function at `p`, the first parameter, whatever
+    /// that does, so it has authority.
+    fn check_pointer(&mut self, x: &ExternDecl, p: &str) {
+        let first = x.params.first().filter(|q| q.name == p);
+        let addr = |t: &Ty| matches!(t, Ty::Ptr(r, u) if r == FOREIGN_REGION && **u == Ty::Fixed(IntTy::U8));
+        if !first.is_some_and(|q| addr(&q.ty)) {
+            let msg = format!(
+                "`link *{p}`: `{}` calls the C function at its first parameter, a `Ptr[foreign] u8` named `{p}`",
+                x.name
+            );
+            self.err(Rule::Link, x.span, msg);
+        }
+        if x.row.as_ref().is_some_and(Vec::is_empty) {
+            let msg = format!(
+                "`{}` calls whatever function `{p}` is the address of, so no model is that function's: declare the row it may perform, `with {{ block }}`",
+                x.name
+            );
+            self.err(Rule::Link, x.span, msg);
+        }
+    }
+
+    /// W-Export, R-ExportRoot and R-ExportType: `f` is called by C, which supplies no capability
+    /// and only C values, and to which no abort or suspension leaves.
+    fn check_export(&mut self, f: &FnDecl) {
+        let name = &f.name;
+        if let Some(r) = f.requires.first() {
+            let msg = format!(
+                "`{name}` is exported, and C proves no `requires`: test it in the body, and answer or panic where it fails"
+            );
+            self.err(Rule::Export, r.span, msg);
+        }
+        if f.test || name == "main" || !f.tparams.is_empty() {
+            let msg = format!(
+                "`{name}` is exported, so C calls it: it is not `main` nor a `#[test]`, and has no type or region parameter, which C could not choose"
+            );
+            self.err(Rule::Export, f.span, msg);
+        }
+        for cp in &f.caps {
+            use RootEffect as R;
+            let link = self.idx.foreign_handler(&cp.effect, Foreign::Link);
+            let why = match (R::from_name(&cp.effect), link) {
+                (
+                    Some(
+                        R::Alloc | R::Free | R::Panic | R::Fatal | R::Process | R::Stdout
+                        | R::Stderr | R::Cpu,
+                    ),
+                    _,
+                ) => continue,
+                (_, Some(h)) if h.attrs.recv == Recv::Shared => continue,
+                (_, Some(h)) => format!(
+                    "its `link` handler `{}` is exclusive, and C may call on several threads at once: declare it `shared`",
+                    h.name
+                ),
+                (Some(R::Throw | R::Exit), _) => {
+                    "it would unwind into C: handle it in the body and answer a value".to_string()
+                }
+                _ => "the root supplies an export `Alloc`, `Free`, `Panic`, `Fatal`, `Process`, `Stdout`, `Stderr`, `Cpu` and foreign effects, which need no start".to_string(),
+            };
+            let msg = format!("export `{name}` takes `{}: {}`: {why}", cp.name, cp.effect);
+            self.err(Rule::ExportRoot, cp.span, msg);
+        }
+        // A type parameter was refused; what it would be says nothing of the types naming it.
+        if !f.tparams.is_empty() {
+            return;
+        }
+        for p in &f.params {
+            if !self.idx.c_value(&p.ty) || p.out {
+                let msg = format!(
+                    "export `{name}` takes `{}: {}` from C: a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, or a view of it, which C passes as an address and a length",
+                    p.name, p.ty
+                );
+                self.err(Rule::ExportType, p.ty_span, msg);
+            }
+        }
+        if !self.idx.c_result(&f.ret) || ctypes::c_nullable(&f.ret).is_some() {
+            let msg = format!(
+                "export `{name}` answers C a `{}`: a result is an integer, a float, `Bool`, `Unit`, `!`, or a `Ptr[foreign] T` to C storage",
+                f.ret
+            );
+            self.err(Rule::ExportType, f.ret_span, msg);
+        }
+    }
+
+    /// R-UnsafeScope clause 12: an `unsafe fn` is run by no one who answers for nothing.
+    fn check_uncalled_unsafe(&mut self) {
+        let prog = self.idx.program();
+        let consumers = prog.structs.iter().filter_map(|s| s.on_abort.as_deref());
+        let consumers: HashSet<&str> = consumers.collect();
+        for f in prog.fns.iter().filter(|f| f.is_unsafe) {
+            let runs = match f.name.as_str() {
+                "main" => "the root starts `main`",
+                _ if f.test => "`weir test` starts a `#[test]`",
+                n if consumers.contains(n) => "an abort calls a `linear` struct's consumer",
+                _ => continue,
+            };
+            let msg = format!(
+                "{runs} in no `unsafe` block, so `{}` is no `unsafe fn`",
+                f.name
+            );
+            self.err(Rule::UnsafeScope, f.span, msg);
+        }
+    }
+
+    /// W-Link clause 3, W-Export clause 2: `sym` is a C identifier, and the items that name it
+    /// agree on what it is (`clash` holds the symbols they do not).
+    fn check_symbol(&mut self, rule: Rule, sym: &str, clash: &HashSet<&str>, span: Span) {
+        let ident = sym.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ident {
+            let msg = format!("`link \"{sym}\"`: a linked symbol is a C identifier");
+            self.err(rule, span, msg);
+        } else if sym == "main" && (rule == Rule::Export || self.idx.fn_decl("main").is_some()) {
+            let msg = format!("`link \"{sym}\"`: `main` is the program's own symbol, its start");
+            self.err(rule, span, msg);
+        } else if clash.contains(sym) {
+            let msg = format!(
+                "`link \"{sym}\"`: another item names `{sym}` too: the items of one symbol have one C type, parameter by parameter and in the result, and at most one of them, an export or a `static`, defines it"
+            );
+            self.err(rule, span, msg);
+        }
+    }
+
+    /// W-Static: a `static` starts as zeros, so they are a value of its type `t`; nothing it
+    /// could borrow or that ownership tracks outlives the calls that would put it there.
+    fn check_static(&mut self, x: &ExternDecl, s: &StaticStore, t: &Ty) {
+        let name = &x.name;
+        if s.external {
+            if s.sym.is_none() {
+                let msg = format!(
+                    "`{name}` is C's (`extern static`), so `link \"sym\"` names its symbol"
+                );
+                self.err(Rule::Static, x.span, msg);
+            }
+            if !self.idx.c_storage(t) {
+                let msg = format!(
+                    "`{name}` is storage C defines, so its type is one C lays out, a number, a `Ptr` to such a type, or an array or struct of them: `{t}` is none"
+                );
+                self.err(Rule::Static, x.ret_span, msg);
+            }
+            return;
+        }
+        let mut regions = Vec::new();
+        t.regions(&mut regions);
+        if let Some(what) = self.opaque_part(t, self.idx.walk().top()) {
+            let msg = format!(
+                "`{name}` holds {what}, which its owner's end releases: a `static` has no owner"
+            );
+            self.err(Rule::Static, x.ret_span, msg);
+        } else if self.carries_borrow(t) {
+            let msg = format!(
+                "`{name}` is a `{t}`, which may hold a borrow: a `static` outlives whatever it would borrow"
+            );
+            self.err(Rule::Static, x.ret_span, msg);
+        } else if let Some(r) =
+            (regions.iter()).find(|r| *r != prelude::HEAP && *r != FOREIGN_REGION)
+        {
+            let msg = format!(
+                "`{name}` names the region `{r}`: a `static` outlives every region but `heap`"
+            );
+            self.err(Rule::Static, x.ret_span, msg);
+        } else if let Some(why) = self.idx.no_zeros(t, &mut Vec::new()) {
+            let msg = format!("`{name}` starts as zeros, and {why}");
+            self.err(Rule::Static, x.ret_span, msg);
         }
     }
 

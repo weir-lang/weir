@@ -52,6 +52,8 @@ pub enum SyntaxKind {
     ExternRow,
     /// `link "sym"` in an extern's row's place (W-Link).
     ExternLink,
+    /// `[extern] static NAME: ty [link "sym"];`
+    Static,
     /// `const NAME: ty = e;`
     Const,
     Handler,
@@ -392,6 +394,7 @@ impl SyntaxKind {
                 | K::Fn
                 | K::BuiltinType
                 | K::Extern
+                | K::Static
                 | K::Handler
                 | K::Trait
                 | K::Impl

@@ -780,7 +780,7 @@ pub fn check(
     let linked = (prog.externs.iter())
         .filter(|e| e.span.file != FileId::Prelude && !prog.std_files.contains(&e.span.file));
     for e in linked {
-        let Some(sym) = &e.link else {
+        let Some(sym) = e.symbol() else {
             continue;
         };
         let verdict = verdict(header, e, sym);

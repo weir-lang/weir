@@ -576,8 +576,9 @@ impl<'p> Checker<'p> {
     /// read below a shared position of a field (an `&mut` out of `& &Rc` behind `self.h`)
     /// holds the stand-in it lies in, which T3 and a write through a copy of it find there
     /// (decision 7315). Read through the referent of an unlent clause's one parameter
-    /// (`ClauseCtx::contents_read`), which holds no borrow of itself: what it holds, not the
-    /// referent (R-HandOut clause 7), as a perform site reads an unlent result. Past a handle:
+    /// (`ClauseCtx::contents_read`), or of the parameter of a running `with_lock`'s callback,
+    /// which holds no borrow of itself: what it holds, not the referent (R-HandOut clause 7),
+    /// as a perform site reads an unlent result. Past a handle:
     /// also what stores through other copies gave the region of every `Gen` node and `Ref`
     /// target the place passes (`stored_in`).
     pub(super) fn read_origins(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> BTreeSet<usize> {
@@ -603,8 +604,14 @@ impl<'p> Checker<'p> {
             return BTreeSet::new();
         };
         let origins = flow.origins(id);
+        // Of a running `with_lock`'s parameter, the payload (W-ClosureBorrow clause 9).
+        let payload = || {
+            let run = ctx.locks.iter().find(|run| run.lent.first() == Some(&id))?;
+            (run.lent.get(1).copied()).filter(|&r| ctx.locals[r].kind == LocalKind::Referent)
+        };
         let held = (ctx.clause.as_ref())
             .and_then(|c| c.contents_read)
+            .or_else(payload)
             .filter(|r| origins.contains(r) && ctx.through_root_borrow(place, id))
             .filter(|&r| !flow.reach(flow.origins(r)).contains(&r));
         let Some(r) = held else {
@@ -643,6 +650,7 @@ impl<'p> Checker<'p> {
             mut exits,
             facts: a_facts,
             uninit: a_uninit,
+            below: a_below,
         } = a;
         let Flow {
             owned: b_owned,
@@ -659,6 +667,7 @@ impl<'p> Checker<'p> {
             exits: b_exits,
             facts: b_facts,
             uninit: b_uninit,
+            below: b_below,
         } = b;
         // A map both paths still share holds the same paths: joined with itself, as it is.
         if !Shared::same(&aborted, &b_aborted) {
@@ -694,6 +703,7 @@ impl<'p> Checker<'p> {
                 exits,
                 facts: b_facts,
                 uninit: b_uninit,
+                below: b_below,
             };
         }
         if b_dead {
@@ -712,6 +722,7 @@ impl<'p> Checker<'p> {
                 exits,
                 facts: a_facts,
                 uninit: a_uninit,
+                below: a_below,
             };
         }
         let uninit = self.join_uninit(ctx, (a_uninit, &a_owned), (b_uninit, &b_owned), span);
@@ -729,6 +740,8 @@ impl<'p> Checker<'p> {
         }
         let mut elided_gains = a_gains;
         elided_gains.extend(b_gains);
+        let mut below = a_below;
+        below.retain(|l, at| b_below.get(l) == Some(at));
         let mut abort_why = a_why;
         abort_why.union(b_why);
         let mut stale = a_stale;
@@ -749,6 +762,7 @@ impl<'p> Checker<'p> {
             owners,
             facts: factstate::Facts::join(&a_facts, &b_facts),
             uninit,
+            below,
             aborted,
             unwinding,
             exits,

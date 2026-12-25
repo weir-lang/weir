@@ -552,6 +552,8 @@ fn head(f: &FnDecl) -> FnDecl {
     let FnDecl {
         public,
         evaluable,
+        is_unsafe,
+        export,
         test,
         inline: _,
         name,
@@ -570,6 +572,8 @@ fn head(f: &FnDecl) -> FnDecl {
     FnDecl {
         public: *public,
         evaluable: *evaluable,
+        is_unsafe: *is_unsafe,
+        export: export.clone(),
         test: *test,
         inline: None,
         name: name.clone(),
@@ -1079,6 +1083,8 @@ fn same_fn(a: &FnDecl, b: &FnDecl) -> bool {
     let FnDecl {
         public,
         evaluable,
+        is_unsafe,
+        export,
         test,
         inline: _,
         name,
@@ -1105,6 +1111,7 @@ fn same_fn(a: &FnDecl, b: &FnDecl) -> bool {
             &b.ret,
         )
         && (bound, tparams, requires, ensures) == (&b.limit, &b.tparams, &b.requires, &b.ensures)
+        && (is_unsafe, export) == (&b.is_unsafe, &b.export)
 }
 
 /// Whether two functions are the same unit: alike as declarations and in what `same_fn` leaves

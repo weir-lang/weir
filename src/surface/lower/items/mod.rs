@@ -974,8 +974,12 @@ fn lower_set(
             self_ty: None,
             test: f.test,
             ast: f.ast,
-            // A module's own `main` is the root of the program it is when it is the entry.
-            judged_as: (!f.public && !f.test && f.ast.name.name != "main")
+            // A module's own `main` is the root of the program it is when it is the entry, and an
+            // export is C's to call.
+            judged_as: (!f.public
+                && !f.test
+                && f.ast.export.is_none()
+                && f.ast.name.name != "main")
                 .then_some(ItemKind::Function),
         })
         .chain(inherent_tasks.iter().map(|t| FnTask {
@@ -1535,7 +1539,7 @@ fn lower_fn_item(env: &mut Env, out: &mut Output, t: &FnTask) -> FnDecl {
     let fsig = FnSig::clone(env.decls.fn_sig(core_name).expect("declared"));
     let ret_ity = ITy::from_ty(&fsig.ret);
     let bound = (fsig.limit.as_ref()).map(|b| (b.to_string(), env.resolve_bound(b)));
-    let root = test || (core_name == "main" && self_ty.is_none());
+    let root = test || fsig.export.is_some() || (core_name == "main" && self_ty.is_none());
     let exposure = match (fsig.public, root) {
         (true, _) => super::super::Exposure::Pub,
         (false, true) => super::super::Exposure::Main,
@@ -1616,6 +1620,8 @@ fn lower_fn_item(env: &mut Env, out: &mut Output, t: &FnTask) -> FnDecl {
     FnDecl {
         public: fsig.public,
         evaluable: t.ast.evaluable,
+        is_unsafe: t.ast.is_unsafe,
+        export: fsig.export,
         test,
         inline: f.inline.map(|(h, _)| h),
         name: fsig.name,

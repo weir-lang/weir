@@ -84,7 +84,9 @@ fn emitter(prog: &MirProgram, sanitizer: Option<Sanitizer>, opt: OptLevel) -> Em
         fn_index: (prog.fns.iter().enumerate())
             .map(|(i, f)| (f.name.as_str(), i))
             .collect(),
-        foreign: (prog.foreign.iter()).map(|f| (f.sym.as_str(), f)).collect(),
+        foreign: (prog.foreign.iter())
+            .map(|f| (f.name.as_str(), f))
+            .collect(),
         strings: FxMap::default(),
         string_list: Vec::new(),
         bytes: FxMap::default(),
@@ -991,7 +993,7 @@ struct Emitter<'a> {
     prog: &'a MirProgram,
     fn_attrs: &'static str,
     fn_index: FxMap<&'a str, usize>,
-    /// The linked externs (`MirProgram::foreign`) by symbol.
+    /// The linked externs (`MirProgram::foreign`) by what calls name them.
     foreign: HashMap<&'a str, &'a ForeignDecl>,
     layouts: &'a Layouts,
     /// Each `@.str.N` global's `N`, by contents, and the contents by `N`.
@@ -1210,12 +1212,15 @@ impl<'a> Emitter<'a> {
             let _ = write!(b, "define internal {} @{}(", Stepped(ret), f.name);
         } else {
             let rr = self.result_range(f);
-            let ext = if f.roles.has(FnRoles::PAR_BRANCH) {
-                " signext"
-            } else {
-                ""
+            let export = f.roles.has(FnRoles::EXPORT);
+            let ext = match program::c_ext(f.ret) {
+                _ if f.roles.has(FnRoles::PAR_BRANCH) => " signext",
+                Some("signext") if export => " signext",
+                Some(_) if export => " zeroext",
+                _ => "",
             };
-            let _ = write!(b, "define internal{ext}{rr} {ret} @{}(", f.name);
+            let linkage = if export { "" } else { " internal" };
+            let _ = write!(b, "define{linkage}{ext}{rr} {ret} @{}(", f.name);
         }
         // The hidden out-pointer a result in memory is written through comes first: a caller
         // passes its destination's address and the callee moves the result there.
@@ -1260,6 +1265,7 @@ impl<'a> Emitter<'a> {
             Inline::Hint => " inlinehint",
             Inline::Always => " alwaysinline",
             Inline::Never => " noinline",
+            Inline::Cold => " cold noinline",
             Inline::Auto => "",
         };
         let entry_loc = self.meta.as_mut().map(|meta| {
@@ -1812,6 +1818,7 @@ impl<'a> Emitter<'a> {
             }
             Operand::Bytes(bytes) => Val::Bytes(self.intern_bytes(bytes)),
             Operand::Static(d) => self.const_global(d),
+            Operand::Symbol(s) => Val::Fn(s),
             Operand::Addr(p) => self.emit_place_addr(b, p).ptr,
             Operand::Place(p) => {
                 assert_ne!(self.pass(p.ty), Pass::Mem, "a value in memory loaded whole");
@@ -2524,6 +2531,12 @@ impl<'a> Emitter<'a> {
                 ir!(b, "  {r} = inttoptr i64 {av} to ptr");
                 Self::store(b, "ptr", r, &dst_addr);
             }
+            Rvalue::PtrAddr(p) => {
+                let pv = self.emit_operand(b, p);
+                let r = b.tmp();
+                ir!(b, "  {r} = ptrtoint ptr {pv} to i64");
+                Self::store(b, "i64", r, &dst_addr);
+            }
             Rvalue::CpuHas(f) if self.fn_isa.cpu_features() & f.bit() != 0 => {
                 // The build's target has it, so the binary requires it anyway (systems.md
                 // §18.4 "Builds for a target with the feature"), or the function is compiled
@@ -2918,7 +2931,12 @@ impl<'a> Emitter<'a> {
     ) {
         let dst_addr = self.emit_place_addr(b, dst);
         debug_assert!(self.args.is_empty());
-        for (a, &pass) in args.iter().zip(&f.params) {
+        // Through a pointer, the first argument is what is called and no argument of it.
+        let (through, args, params) = match (&f.sym, args) {
+            (None, [p, rest @ ..]) => (Some(self.emit_operand(b, p)), rest, &f.params[1..]),
+            _ => (None, args, &f.params[..]),
+        };
+        for (a, &pass) in args.iter().zip(params) {
             let CPass::Nullable(id) = pass else {
                 let pass = self.pass(a.ty());
                 self.emit_arg_as(b, a, pass, RangeAttr::NONE);
@@ -2945,7 +2963,7 @@ impl<'a> Emitter<'a> {
             let _ = write!(self.args, "ptr {c}");
         }
         let call_args = std::mem::take(&mut self.args);
-        let target = Val::Fn(&f.sym);
+        let target = through.unwrap_or_else(|| Val::Fn(f.sym.as_deref().unwrap_or_default()));
         match f.ret {
             CPass::Plain(MirTy::Unit) => {
                 ir!(b, "  call void {target}({call_args})");

@@ -806,7 +806,9 @@ fn sep<'a>(src: &str, (a, ak): At<'_>, (b, bk): At<'_>) -> Doc<'a> {
         ) => true,
         (S(Sym::Lt), _) if generic(ak) => true,
         (_, S(Sym::Lt | Sym::Gt)) if generic(bk) => true,
-        (S(Sym::Star | Sym::Bang | Sym::Minus), _) if matches!(ak, K::ExprUnary | K::FactSign) => {
+        (S(Sym::Star | Sym::Bang | Sym::Minus), _)
+            if matches!(ak, K::ExprUnary | K::FactSign | K::ExternLink) =>
+        {
             true
         }
         // A negative literal pattern's sign.
@@ -975,7 +977,7 @@ impl<'a> Fmt<'a> {
         let mut out = Vec::new();
         // An `impl … = H;` has no body: consecutive ones group as `use`s do.
         let line = |n: &Node| match n.kind {
-            K::Use | K::Const => Some(n.kind),
+            K::Use | K::Const | K::Static => Some(n.kind),
             K::Impl => (n.children.iter())
                 .any(|c| matches!(c, Child::Node(m) if m.kind == K::ImplAlias))
                 .then_some(K::ImplAlias),

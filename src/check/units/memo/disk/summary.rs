@@ -43,6 +43,7 @@ function!(
     why,
     writes,
     moves,
+    gains,
     destroys,
     stores,
     destroy_pools,

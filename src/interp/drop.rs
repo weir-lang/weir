@@ -68,9 +68,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// End of a run that did not halt: every box in region `r` (`what`) must have been
     /// destroyed, given up by `forget`/`discard`/`leak_ref` (explicit-drop), or be among
     /// `handed`, owned by the value `main` handed to the root, or by an `Rc` cell left in a
-    /// cycle (`cycle_leaked`).
+    /// cycle (`kept_to_the_end`).
     pub(super) fn sweep(&self, r: Id, what: &str, handed: &HashSet<Id>) -> R<()> {
-        let (cyc, raws) = self.cycle_leaked(r);
+        let (cyc, raws) = self.kept_to_the_end(r);
         let owned = self.regions[r].objs.iter().find(|&&o| {
             let obj = &self.objs[o];
             obj.boxed && obj.live() && !handed.contains(&o) && !cyc.contains(&o)
@@ -117,11 +117,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// What the `Rc` cells of region `r` still live at its end (or the run's) own, cells
     /// included, and the raw allocations they reach: the checker lets no handle outlive its
     /// region, so such a cell is in a cycle no handle outside reaches, which leaks its memory
-    /// and never runs its payload's glue (R-RegionRef clause 10).
-    pub(super) fn cycle_leaked(&self, r: Id) -> (HashSet<Id>, HashSet<Id>) {
+    /// and never runs its payload's glue (R-RegionRef clause 10). So is what a `static` holds,
+    /// which nothing destroys (W-Static clause 2).
+    pub(super) fn kept_to_the_end(&self, r: Id) -> (HashSet<Id>, HashSet<Id>) {
         let cells = (self.regions[r].objs.iter())
             .filter(|&&o| matches!(self.objs[o].kind, ObjKind::Rc(_)) && self.objs[o].live());
-        self.owned(cells.map(|&o| Value::Rc(o)).collect(), true)
+        let statics = (self.static_raws.values()).flat_map(|&a| self.raw[a].slots.values());
+        let kept = cells.map(|&o| Value::Rc(o)).chain(statics.cloned());
+        self.owned(kept.collect(), true)
     }
 
     /// The objects the values in `work` own, themselves included, through owned fields and a
@@ -988,7 +991,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.regions[r].mark_released();
         step!(self, StepKind::RegionRelease { region: r });
         // What `Rc` cells left in a cycle hold leaks with the region (R-RegionRef clause 10).
-        let (cyc, raws) = self.cycle_leaked(r);
+        let (cyc, raws) = self.kept_to_the_end(r);
         // An owned allocation the region holds: a box placed in it, or one a live cell of it
         // points to (`alloc_ref(a, b)` with `b` a box).
         let live = |o: Id| self.objs[o].boxed && self.objs[o].live() && !cyc.contains(&o);
@@ -1054,7 +1057,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Whether a live raw allocation of region `r`, other than the `leaked` ones a cycle of `Rc`
-    /// cells holds (`cycle_leaked`), holds an initialised value that must be destroyed.
+    /// cells holds (`kept_to_the_end`), holds an initialised value that must be destroyed.
     pub(super) fn raw_held(&self, r: Id, leaked: &HashSet<Id>) -> bool {
         self.regions[r].raws.iter().any(|&a| {
             let raw = &self.raw[a];

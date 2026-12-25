@@ -10,7 +10,7 @@ use crate::surface::lower::ity::{IRegion, ITy};
 use crate::surface::read::ast;
 use crate::surface::{SRule, SurfaceError};
 use crate::syntax::RootEffect;
-use crate::syntax::{CapArg, Expr, IntTy, Mutability, RawOp, Span};
+use crate::syntax::{CapArg, Expr, ExprKind, IntTy, Mutability, RawOp, Span};
 
 const USIZE: ITy = ITy::Fixed(IntTy::Usize);
 
@@ -30,6 +30,19 @@ pub(super) struct RawCall<'c> {
 }
 
 impl BodyLowerer<'_> {
+    /// The symbol of the C function `f` names, if it names one.
+    fn c_symbol(&mut self, f: &ast::Expr) -> Option<String> {
+        let core = match &f.kind {
+            ast::ExprKind::Name(id) => self.env.lookup_in_file(id.span.file, id)?,
+            ast::ExprKind::Path(path) => self.resolve_item_path(path)?.name,
+            _ => return None,
+        };
+        let decls = &self.env.decls;
+        if decls.has_fn(&core) {
+            return decls.fn_sig(&core)?.export.clone();
+        }
+        Some(decls.extern_decl(&core)?.symbol()?.to_string())
+    }
     /// The raw built-in `op` applied to `args`: its result type.
     pub(super) fn lower_raw_call(
         &mut self,
@@ -180,7 +193,34 @@ impl BodyLowerer<'_> {
                 operands(self, &[Some(USIZE)]);
                 USIZE
             }
-            RawOp::PtrTagOf => USIZE,
+            RawOp::PtrTagOf | RawOp::PtrAddr => USIZE,
+            RawOp::FnAddr => {
+                if let Some(f) = args.first() {
+                    let sym = self.c_symbol(f);
+                    if sym.is_none() {
+                        let msg = "`fn_addr` takes the name of a C function: an extern that links a symbol, or an `export \"C\" fn`";
+                        self.err(SRule::Type, f.span, msg);
+                    }
+                    let name = ExprKind::Str(sym.unwrap_or_default());
+                    core_args.push(self.mk(name, f.span, ITy::Str));
+                }
+                let r = IRegion::Named(crate::syntax::FOREIGN_REGION.into());
+                ITy::Ptr(r, Box::new(ITy::Fixed(IntTy::U8)))
+            }
+            RawOp::PtrCast => {
+                let exp_elem = match expected.map(|t| self.infer.shallow_resolve(t)) {
+                    Some(ITy::Ptr(_, t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let elem = written
+                    .or(exp_elem)
+                    .unwrap_or_else(|| self.infer.fresh_var(span, true));
+                if targs.is_none() {
+                    *core_targs = vec![(elem.clone(), span)];
+                }
+                let r = IRegion::Named(crate::syntax::FOREIGN_REGION.into());
+                ITy::Ptr(r, Box::new(elem))
+            }
             RawOp::PtrIsNull => ITy::Bool,
             RawOp::PtrNull => {
                 let (exp_reg, exp_elem) = match expected.map(|t| self.infer.shallow_resolve(t)) {

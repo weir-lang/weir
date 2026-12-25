@@ -305,6 +305,8 @@ pub(crate) fn certificate_key(prog: &Program) -> String {
         let FnDecl {
             public,
             evaluable,
+            is_unsafe,
+            export,
             test,
             inline: _,
             name,
@@ -321,7 +323,8 @@ pub(crate) fn certificate_key(prog: &Program) -> String {
             tparams,
         } = f;
         bodies.insert(span.item);
-        put(&(public, evaluable, test, name, caps, params, ret));
+        put(&(public, evaluable, is_unsafe, export, test));
+        put(&(name, caps, params, ret));
         put(&(limit, tparams, requires, ensures));
     }
     let nodes =

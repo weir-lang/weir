@@ -282,6 +282,13 @@ named_enum! {
         /// `ptr_from_addr<T>(a)`: the `Ptr[foreign] T` at address `a`, memory C owns; only
         /// `unsafe` reaches through it (systems.md §3.5).
         PtrFromAddr => "ptr_from_addr",
+        /// `ptr_addr(p)`: the address `p` is, mark bits included, with no provenance.
+        PtrAddr => "ptr_addr",
+        /// `ptr_cast<U>(p)`: the `Ptr[foreign] T` `p` as a `Ptr[foreign] U`.
+        PtrCast => "ptr_cast",
+        /// `fn_addr("sym")`: the address of the C function `sym`, one an extern of the program
+        /// links or an export of it is (W-Link clause 7).
+        FnAddr => "fn_addr",
         /// `mem_ptr(&m)`: the address of storage block `m: Mem[r]`, a `Ptr[r] u8` (decision
         /// 653).
         MemPtr => "mem_ptr",
@@ -336,13 +343,17 @@ impl RawOp {
             | RawOp::LayoutArray
             | RawOp::LayoutNew
             | RawOp::CharFromU32Unchecked => (true, false),
-            RawOp::PtrOffset | RawOp::PtrAlignOffset | RawOp::PtrTagOf | RawOp::PtrIsNull => {
-                (false, true)
-            }
+            RawOp::PtrOffset
+            | RawOp::PtrAlignOffset
+            | RawOp::PtrTagOf
+            | RawOp::PtrIsNull
+            | RawOp::PtrAddr
+            | RawOp::PtrCast => (false, true),
             RawOp::AllocRaw
             | RawOp::SlicePtr
             | RawOp::PtrNull
             | RawOp::PtrFromAddr
+            | RawOp::FnAddr
             | RawOp::SizeOf
             | RawOp::AlignOf => (false, false),
         }
@@ -1937,7 +1948,9 @@ impl Builtin {
                 RawOp::LayoutOf | RawOp::PtrNull | RawOp::SizeOf | RawOp::AlignOf => {
                     s(0, C::None).targs(Exact(1))
                 }
-                RawOp::LayoutArray | RawOp::PtrFromAddr => s(1, C::None).targs(Exact(1)),
+                RawOp::LayoutArray | RawOp::PtrFromAddr | RawOp::PtrCast => {
+                    s(1, C::None).targs(Exact(1))
+                }
                 RawOp::PtrRead
                 | RawOp::PtrRef
                 | RawOp::PtrMut
@@ -1945,6 +1958,8 @@ impl Builtin {
                 | RawOp::BytesStorage
                 | RawOp::PtrTagOf
                 | RawOp::PtrIsNull
+                | RawOp::PtrAddr
+                | RawOp::FnAddr
                 | RawOp::MemPtr
                 | RawOp::MemIntoPtr
                 | RawOp::CharFromU32Unchecked => s(1, C::None),

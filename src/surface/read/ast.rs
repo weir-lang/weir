@@ -21,11 +21,22 @@ named_enum! {
         /// `#[inline]`, `#[inline(always)]` or `#[inline(never)]`: a hint native code alone reads
         /// (S-Inline).
         Inline => "inline",
+        /// `#[cold]`: the hint `InlineHint::Cold`.
+        Cold => "cold",
+        /// `#[thread_local]`: a `static` each thread has its own of (W-Static).
+        ThreadLocal => "thread_local",
     }
 }
 
 /// An inline hint as written: its form and the attribute's span.
 pub type Hint = Option<(InlineHint, Span)>;
+
+impl ItemAttr {
+    /// Whether it writes an `InlineHint`.
+    pub fn is_hint(self) -> bool {
+        matches!(self, ItemAttr::Inline | ItemAttr::Cold)
+    }
+}
 
 /// A name as written, with its span.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -462,6 +473,10 @@ pub enum Payload {
 pub struct Fn {
     /// `const fn` (R-Comptime clause 8).
     pub evaluable: crate::syntax::Evaluable,
+    /// `unsafe fn` (R-UnsafeScope clause 12).
+    pub is_unsafe: bool,
+    /// `export "C" fn`: its C symbol, its name where `link` gives none (W-Export).
+    pub export: Option<String>,
     pub name: Ident,
     pub tparams: Vec<TParam>,
     pub recv: Option<Recv>,
@@ -539,9 +554,22 @@ pub struct Extern {
     /// `link "sym"`: the C symbol native code calls (W-Link); with no row written the row is
     /// `{}`.
     pub link: Option<String>,
+    /// `link *p`: the call is of the C function at `p`, its first parameter (W-Link clause 7).
+    pub through: Option<Ident>,
+    /// Of a `static`, which has no parameters, row or model: `ret` is what it holds.
+    pub storage: Option<Storage>,
     /// The model; `None` (`;`) only after `link`: an authority extern, whose model is its
     /// effect's `model` handler (W-Link clause 2).
     pub body: Option<Block>,
+}
+
+/// How a `static` is stored (W-Static).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Storage {
+    /// `#[thread_local]`.
+    pub thread: bool,
+    /// `extern static`: C defines it.
+    pub external: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

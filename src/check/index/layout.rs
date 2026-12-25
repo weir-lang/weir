@@ -147,7 +147,7 @@ impl Index<'_> {
         let Ty::Borrow(m, pointee, _) = ty else {
             return Alias::May;
         };
-        if !plain_reach(self, pointee, &mut Vec::new()) {
+        if !self.plain(pointee, |t| plain_reach(self, t, &mut FxSet::default())) {
             return Alias::May;
         }
         match m {
@@ -191,7 +191,7 @@ pub enum Alias {
 /// built-in writes behind a borrow: no `Ref`, `Rc` or `Gen` handle, no `Mutex` or `Atomic`,
 /// no closure, continuation, owner or table, and nothing opaque. `seen` holds the
 /// named types under visit; one met again adds nothing.
-fn plain_reach(idx: &Decls<'_>, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+fn plain_reach(idx: &Decls<'_>, ty: &Ty, seen: &mut FxSet<Ty>) -> bool {
     match ty {
         plain_ty!() | Ty::Fd | Ty::Group => !matches!(ty, Ty::Waker | Ty::Error),
         Ty::Borrow(_, t, _)
@@ -201,11 +201,9 @@ fn plain_reach(idx: &Decls<'_>, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         | Ty::Array(_, t)
         | Ty::Rc(Count::Atomic, _, t) => plain_reach(idx, t, seen),
         Ty::Named(n, _, args) => {
-            let key = ty.erase_regions();
-            if seen.contains(&key) {
+            if !seen.insert(ty.erase_regions()) {
                 return true;
             }
-            seen.push(key);
             (idx.fields_at(n, args)).is_some_and(|fs| fs.iter().all(|t| plain_reach(idx, t, seen)))
         }
         Ty::RRef(..)

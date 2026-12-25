@@ -42,6 +42,8 @@ pub(in crate::check) struct Callee<'p> {
     pub(in crate::check) ensures: &'p [Ensure],
     /// An extern's declaration: its ABI and row (R-NoAmbient, R-FFI-Unwind).
     pub(in crate::check) foreign: Option<&'p ExternDecl>,
+    /// `unsafe fn` (R-UnsafeScope clause 12).
+    pub(in crate::check) is_unsafe: bool,
 }
 
 /// What a linked extern with authority stands in for a body it has none of (W-Link clause 2):
@@ -60,7 +62,7 @@ impl<'p> Callee<'p> {
             unit: Unit::Fn(&f.name),
             name: &f.name,
             public: f.public,
-            root: f.test || f.name == "main",
+            root: f.is_root(),
             tparams: &f.tparams,
             caps: &f.caps,
             params: &f.params,
@@ -73,6 +75,7 @@ impl<'p> Callee<'p> {
             requires: &f.requires,
             ensures: &f.ensures,
             foreign: None,
+            is_unsafe: f.is_unsafe,
         }
     }
 
@@ -94,6 +97,7 @@ impl<'p> Callee<'p> {
             requires: &[],
             ensures: &[],
             foreign: Some(x),
+            is_unsafe: false,
         }
     }
 
@@ -117,6 +121,7 @@ impl<'p> Callee<'p> {
             requires: &[],
             ensures: &[],
             foreign: None,
+            is_unsafe: false,
         }
     }
 }
@@ -296,6 +301,41 @@ impl<'p> Decls<'p> {
         let e = self.enum_decl(n)?;
         let payloads = e.variants.iter().flat_map(|v| &v.fields).map(|(t, _)| t);
         Some(at(&e.tparams, args, payloads))
+    }
+    /// Why all-zero bytes are no value of `t` that says "nothing yet" (W-Static clause 1);
+    /// `None` where they are. `seen` holds the structs being read.
+    pub(in crate::check) fn no_zeros(&self, t: &Ty, seen: &mut Vec<String>) -> Option<String> {
+        match t {
+            Ty::Unit | Ty::Int | Ty::Fixed(_) | Ty::Float(_) | Ty::Bool | Ty::Char => None,
+            Ty::Ptr(..) => None,
+            Ty::Atomic(t) | Ty::Array(_, t) => self.no_zeros(t, seen),
+            Ty::Named(n, _, args) => {
+                if let Some(e) = self.enum_decl(n) {
+                    let first = e.variants.first()?;
+                    return (!first.fields.is_empty()).then(|| {
+                        format!(
+                            "zeros are the first variant of an enum, for `{t}` a `{}` of zeros: declare an enum whose first variant is empty",
+                            first.name
+                        )
+                    });
+                }
+                let s = self.struct_decl(n);
+                if let Some(r) = s.and_then(|s| s.invariant.iter().find(|r| !r.holds_of_zeros())) {
+                    let r = crate::print::require_text(r);
+                    return Some(format!("zeros break the `invariant {r}` of `{t}`"));
+                }
+                // One holding itself by value is W-Type's.
+                if seen.iter().any(|s| **s == **n) {
+                    return None;
+                }
+                seen.push(n.to_string());
+                let why = (self.fields_at(n, args)?.iter()).find_map(|f| self.no_zeros(f, seen));
+                seen.pop();
+                why
+            }
+            Ty::Error => None,
+            _ => Some(format!("`{t}` has no value of zeros")),
+        }
     }
     /// The `canon` declarations whose handler is `h`, in program order.
     pub(in crate::check) fn canons_naming(&self, h: &str) -> &[&'p CanonDecl] {

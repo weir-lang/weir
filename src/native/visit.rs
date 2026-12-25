@@ -99,9 +99,10 @@ pub fn visit_stmt(s: &Stmt, v: &mut impl Visit) {
                     ptr: a, index: b, ..
                 } => operands([a, b], v),
                 Rvalue::PtrTag { ptr, tag, .. } => operands([ptr, tag], v),
-                Rvalue::PtrTagOf(o, _) | Rvalue::PtrIsNull(o, _) | Rvalue::PtrFromAddr(o) => {
-                    operand(o, v)
-                }
+                Rvalue::PtrTagOf(o, _)
+                | Rvalue::PtrIsNull(o, _)
+                | Rvalue::PtrFromAddr(o)
+                | Rvalue::PtrAddr(o) => operand(o, v),
                 Rvalue::SizeOf { count, .. } => operand(count, v),
                 Rvalue::PtrLoad(_, o) => operand(o, v),
                 Rvalue::ArenaAlloc { arena: o, .. } | Rvalue::PoolAlloc { pool: o, .. } => {
@@ -295,6 +296,7 @@ pub fn stmt_locals_mut(s: &mut Stmt, f: &mut impl FnMut(&mut LocalId)) {
                 | Rvalue::PtrTagOf(o, _)
                 | Rvalue::PtrIsNull(o, _)
                 | Rvalue::PtrFromAddr(o)
+                | Rvalue::PtrAddr(o)
                 | Rvalue::SizeOf { count: o, .. }
                 | Rvalue::PtrLoad(_, o)
                 | Rvalue::ArenaAlloc { arena: o, .. }

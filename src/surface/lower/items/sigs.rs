@@ -5,7 +5,7 @@
 use super::super::pattern::{self, Pat};
 use super::super::unused::BinderId;
 use super::*;
-use crate::syntax::{FactConst, FactTerm};
+use crate::syntax::{ExternLink, FactConst, FactTerm, StaticStore};
 
 /// The effects `atoms` (an extern's row) name in `file`; an `S-Name` for each naming none.
 fn lower_extern_row(
@@ -71,6 +71,15 @@ pub(super) fn lower_extern_sig(env: &mut Env, d: &Decl<'_, ast::Extern>) -> Exte
         ),
         None => (Ty::Unit, d.span),
     };
+    // Naming storage asserts nothing: an access is the `unsafe` block's that makes it.
+    if let Some(ast::Storage { thread, external }) = x.storage {
+        let store = StaticStore {
+            thread,
+            external,
+            sym: x.link.clone(),
+        };
+        return ExternDecl::of_static(d.cname.clone(), store, ret, ret_span, d.span);
+    }
     // A declared row, `link`'s `{}` included, is a trust assertion (R-NoAmbient clause 1).
     if x.row.is_some() || x.link.is_some() {
         env.gate_unsafe(x.name.span, "an extern's declared row");
@@ -87,7 +96,10 @@ pub(super) fn lower_extern_sig(env: &mut Env, d: &Decl<'_, ast::Extern>) -> Exte
         ret,
         ret_span,
         row,
-        link: x.link.clone(),
+        link: match &x.through {
+            Some(p) => Some(ExternLink::Pointer(rename(&p.name))),
+            None => x.link.clone().map(ExternLink::Symbol),
+        },
         body: (x.body.as_ref()).map(|b| crate::syntax::Block {
             stmts: Vec::new(),
             tail: None,
@@ -599,6 +611,7 @@ pub(super) fn lower_fn_sig(
     FnSig {
         public,
         name: name.to_string(),
+        export: f.export.clone(),
         tparams,
         caps,
         params,
@@ -1024,7 +1037,9 @@ pub(super) fn header_sig(env: &Env, src: &FnSig, header: &str, lines: &[String])
     // The mark is the declaration's (`ast::Fn::evaluable`); the signature is the rest.
     let (_, header) = crate::check::interface_fn_mark(header);
     let head = header
-        .strip_prefix("pub fn ")?
+        .strip_prefix("pub ")?
+        .trim_start_matches("unsafe ")
+        .strip_prefix("fn ")?
         .strip_prefix(src.name.as_str())?;
     // The type parameters, then the capability list, each balanced.
     let skip = |s: &str, open: char, close: char| -> usize {
@@ -1110,6 +1125,7 @@ pub(super) fn header_sig(env: &Env, src: &FnSig, header: &str, lines: &[String])
     Some(FnSig {
         public: true,
         name: src.name.clone(),
+        export: src.export.clone(),
         tparams: f.tparams,
         caps,
         params,

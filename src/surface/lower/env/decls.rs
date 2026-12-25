@@ -684,6 +684,11 @@ impl Decls {
         self.taken(name, self.fns.get(name)).is_some()
     }
 
+    /// Whether `name` is a `static`'s, which is no function.
+    pub fn is_static(&self, name: &str) -> bool {
+        (self.extern_decl(name)).is_some_and(|x| x.as_static().is_some())
+    }
+
     #[inline]
     pub fn extern_decl(&self, name: &str) -> Option<&Arc<ExternDecl>> {
         self.taken(name, self.externs.get(name))

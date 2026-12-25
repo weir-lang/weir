@@ -287,8 +287,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let span = main.map_or_else(Span::default, |f| f.body.span);
         let mut m = M::new(idx, prep, limits, setup, span);
         m.new_region(None);
+        let made = m.make_statics();
         let mode = match main {
-            Some(main) => m.enter_main(main),
+            Some(main) => made.and_then(|()| m.enter_main(main)),
             None => ill("the program has no `main`"),
         };
         (m, mode)

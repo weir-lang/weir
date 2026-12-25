@@ -605,7 +605,7 @@ fn member<'a>(n: &Node, src: &'a str) -> Option<CompletionItem<'a>> {
         K::Enum => Kind::Enum,
         K::Effect | K::Trait => Kind::Interface,
         K::Handler => Kind::Class,
-        K::Const => Kind::Constant,
+        K::Const | K::Static => Kind::Constant,
         K::LimitItem => Kind::TypeParameter,
         K::Variant => Kind::EnumMember,
         K::Param => Kind::Field,

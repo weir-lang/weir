@@ -173,6 +173,8 @@ pub(super) struct Answers {
     pointees: crate::fxhash::FxMap<(u32, bool), Option<Arc<[Ty]>>>,
     /// `Checker::borrow_positions`' lists, by the number of the type.
     positions: crate::fxhash::FxMap<u32, Arc<[Ty]>>,
+    /// `Index::plain`, by the number of the type.
+    plain: crate::fxhash::FxMap<u32, bool>,
     /// `Checker::holder_positions`, by the number of the type.
     holders: crate::fxhash::FxMap<u32, Arc<holders::Positions>>,
     /// The walks `asked` made to keep an answer, for the tests that pin what is kept.
@@ -200,6 +202,7 @@ impl Answers {
         self.pointees.clear();
         self.positions.clear();
         self.holders.clear();
+        self.plain.clear();
     }
     /// The drop glue kept for `ty` (`Index::glue_of`).
     fn glue(&self, ty: &Ty) -> Option<&Arc<GlueOf>> {
@@ -1687,6 +1690,25 @@ impl<'p> Index<'p> {
             }
         };
         out.extend(list.iter().cloned());
+    }
+    /// Whether what a value of `ty` reaches is plain data (`layout::plain_reach`, which `walk`
+    /// asks), kept as `positions` keeps the borrow positions: native lowering asks it of every
+    /// borrowed parameter of every instance.
+    pub(in crate::check) fn plain(&self, ty: &Ty, walk: impl FnOnce(&Ty) -> bool) -> bool {
+        if !names_decl(ty) {
+            return walk(ty);
+        }
+        {
+            let a = self.answers.read().expect("walk memo");
+            if let Some(&b) = (a.tys.get(ty)).and_then(|t| a.plain.get(t)) {
+                return b;
+            }
+        }
+        let b = walk(ty);
+        let mut a = self.answers.write().expect("walk memo");
+        let t = a.ty_id(ty);
+        a.plain.insert(t, b);
+        b
     }
     /// The holder positions of `ty` (`Checker::holder_positions`), which `walk` finds, kept as
     /// `positions` keeps the borrow positions.

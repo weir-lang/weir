@@ -359,3 +359,187 @@ fn sqlite_example_runs_against_libsqlite3() {
         "{out}"
     );
 }
+
+/// C calls the program's exports (W-Export) by their symbols and through a table of their
+/// addresses (`fn_addr`), on the stack of the C function a linked handler called: narrow
+/// arguments and results in C's extension, a view as an address and a length, the heap the
+/// root's, and what the C caller keeps in callee-saved registers as it was; and C reads a
+/// `static` by the name `link` gives it, which no Weir code uses.
+#[test]
+fn c_calls_exports() {
+    let dir = Scratch::new("link-export");
+    std::fs::write(
+        dir.join("weirexp.c"),
+        "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\
+         int16_t twice(int16_t x);\n\
+         uint8_t low(uint32_t x);\n\
+         bool pos(int64_t x);\n\
+         int64_t sum_of(const int64_t *p, size_t n);\n\
+         extern int64_t weirexp_kept;\n\
+         int64_t weirexp_run(int64_t k) {\n\
+         \x20 int64_t v[4] = {k, k * 2, k * 3, k * 4}, a = k ^ 1, b = k ^ 2, c = k ^ 3;\n\
+         \x20 int64_t r = (int64_t)twice((int16_t)-k) * 1000000 + (int64_t)low(511) * 1000;\n\
+         \x20 r += pos(k) + sum_of(v, 4) + weirexp_kept;\n\
+         \x20 return a == (k ^ 1) && b == (k ^ 2) && c == (k ^ 3) ? r : 0;\n\
+         }\n\
+         int64_t weirexp_table(int64_t (*const *t)(const int64_t *, size_t), int64_t k) {\n\
+         \x20 return t[0](&k, 1);\n\
+         }\n",
+    )
+    .expect("write weirexp.c");
+    let tool = |cmd: &mut Command| {
+        let out = (cmd.current_dir(dir.path()))
+            .output_within(TOOL_LIMIT)
+            .expect("run a tool");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{cmd:?}: {err}");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    tool(Command::new(weir::native::clang()).args(["-c", "-O2", "weirexp.c"]));
+    tool(Command::new("ar").args(["rcs", "libweirexp.a", "weirexp.o"]));
+    std::fs::write(
+        dir.join("exports.w"),
+        "use std::slice::{index as slice_get};\n\
+         static kept: Int link \"weirexp_kept\";\n\
+         export \"C\" fn twice(x: i16) -> i16 { x +% x }\n\
+         export \"C\" fn low(x: u32) -> u8 { wrap<u32, u8>(x) }\n\
+         export \"C\" fn pos(x: Int) -> Bool { x > 0 }\n\
+         export \"C\" fn total[a: Alloc[heap]](v: &Slice Int) -> Int link \"sum_of\" {\n\
+         \x20   let b = new[a] (0);\n\
+         \x20   let i = 0usize;\n\
+         \x20   loop { if i < v.len { *b = *b +% slice_get<Int>(v, i); i = i +% 1usize } else { break () } };\n\
+         \x20   let n = *b;\n\
+         \x20   destroy[a] b;\n\
+         \x20   n\n\
+         }\n\
+         extern \"C\" fn c_run(k: Int) -> Int with { block } link \"weirexp_run\";\n\
+         extern \"C\" fn c_table(t: &Array[1] Ptr[foreign] u8, k: Int) -> Int with { block } link \"weirexp_table\";\n\
+         effect Lib { tail op run(k: Int) -> Int; tail op table(k: Int) -> Int; }\n\
+         handler Linked for Lib link shared {\n\
+         \x20   tail run(k: Int) { c_run(k) }\n\
+         \x20   tail table(k: Int) { let t: Array[1] Ptr[foreign] u8 = [fn_addr(\"sum_of\")]; c_table(&t, k) }\n\
+         }\n\
+         handler Model for Lib model shared {\n\
+         \x20   tail run(k: Int) { 0 -% k *% 2000000 +% 255000 +% 1 +% k *% 10 }\n\
+         \x20   tail table(k: Int) { k }\n\
+         }\n\
+         fn main[l: Lib]() -> Int { l.run(7) +% l.table(100) }\n",
+    )
+    .expect("write exports.w");
+    let weir = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_weir"));
+        cmd.env("LIBRARY_PATH", dir.join(""));
+        cmd
+    };
+    let model = tool(weir().args(["run", "exports.w"]));
+    assert!(model.contains("-13744829"), "{model}");
+    for opt in [&[][..], &["-O"]] {
+        tool(
+            weir()
+                .args([
+                    "build",
+                    "--link-lib",
+                    "weirexp",
+                    "-o",
+                    "exports",
+                    "exports.w",
+                ])
+                .args(opt),
+        );
+        let run = Command::new(dir.join("exports"))
+            .rt(&["--report"])
+            .output_within(RUN_LIMIT)
+            .expect("run the binary");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), model, "{opt:?}");
+    }
+}
+
+/// A symbol of the runtime, which `weir build` links into every program, is no program's to name
+/// there, and neither is a name libc or libm has or C reserves its to define, since the library's
+/// own calls would reach the program's (an exported `malloc` answered the program's `Box`es): no
+/// verdict of the checker's, which knows nothing of what a program is linked with.
+#[test]
+fn runtime_symbols_are_refused_by_the_build() {
+    let dir = Scratch::new("link-runtime");
+    for (name, item) in [
+        (
+            "extern",
+            "extern \"C\" fn f(n: Int) -> Int with {} link \"weir_rt_x\" { n }",
+        ),
+        (
+            "export",
+            "export \"C\" fn f(n: Int) -> Int link \"weir_rt_x\" { n }",
+        ),
+        (
+            "malloc",
+            "export \"C\" fn malloc(n: Int) -> Int { 64 }\nfn f(n: Int) -> Int { n }",
+        ),
+        (
+            "atexit",
+            "export \"C\" fn atexit(n: Int) -> Int { 0 }\nfn f(n: Int) -> Int { n }",
+        ),
+        (
+            "_start",
+            "export \"C\" fn f(n: Int) -> Int link \"_start\" { n }",
+        ),
+        (
+            "lgamma",
+            "static s: Int link \"lgamma\";\nfn f(n: Int) -> Int { n }",
+        ),
+    ] {
+        let src = dir.join(format!("{name}.w"));
+        std::fs::write(&src, format!("{item}\nfn main() -> Int {{ f(1) }}\n")).expect("write");
+        let weir = |cmd: &str, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_weir"))
+                .arg(cmd)
+                .args(args)
+                .arg(&src)
+                .output_within(TOOL_LIMIT)
+                .expect("weir")
+        };
+        let check = weir("check", &[]);
+        assert!(check.status.success(), "{name}: {check:?}");
+        let out = dir.join("out");
+        let build = weir("build", &["-o", out.to_str().expect("UTF-8")]);
+        let err = String::from_utf8_lossy(&build.stderr);
+        assert_eq!(build.status.code(), Some(2), "{name}: {err}");
+        let named = [name, "weir_rt_x"]
+            .iter()
+            .any(|s| err.contains(&format!("`{s}`")) || err.contains(&format!("\"{s}\"")));
+        assert!(named, "{name}: {err}");
+    }
+}
+
+/// C calls exports on eight threads of its own at once, each allocating from the root's heap and
+/// counting in a `static thread` the main thread's stays apart from, and once from a constructor,
+/// where `Cpu` answers that a feature is absent (R-ExportRoot clause 1): 576000 is the threads'
+/// sum, 1 what the early call answers without the feature, and 0 the main thread's count.
+#[test]
+fn c_threads_call_exports() {
+    let dir = Scratch::new("link-threads");
+    std::fs::write(dir.join("thr.c"), include_str!("link_threads.c")).expect("write thr.c");
+    std::fs::write(dir.join("thr.w"), include_str!("link_threads.w")).expect("write thr.w");
+    let tool = |cmd: &mut Command| {
+        let out = (cmd.current_dir(dir.path()))
+            .output_within(TOOL_LIMIT)
+            .expect("run a tool");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cmd:?}: {err}");
+    };
+    tool(Command::new(weir::native::clang()).args(["-c", "-O2", "thr.c"]));
+    tool(Command::new("ar").args(["rcs", "libthr.a", "thr.o"]));
+    for opt in [&[][..], &["-O"]] {
+        tool(
+            Command::new(env!("CARGO_BIN_EXE_weir"))
+                .env("LIBRARY_PATH", dir.join(""))
+                .args(["build", "--link-lib", "thr", "-o", "thr", "thr.w"])
+                .args(opt),
+        );
+        let run = Command::new(dir.join("thr"))
+            .rt(&["--report"])
+            .output_within(RUN_LIMIT)
+            .expect("run the binary");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(out.contains("outcome: value 576000001\n"), "{opt:?}: {out}");
+    }
+}

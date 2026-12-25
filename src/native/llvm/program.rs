@@ -4,6 +4,7 @@
 //! inline thread-local helpers, interned strings and data, and the metadata.
 
 use super::*;
+use crate::native::mir::StaticLinkage;
 
 impl<'a> Emitter<'a> {
     pub(super) fn emit_program(&mut self) -> String {
@@ -134,7 +135,17 @@ impl<'a> Emitter<'a> {
             let (name, attrs) = (rt.name(), rt.decl_attrs());
             ir!(out, "declare {ret} @{name}({}){attrs}", params.join(", "));
         }
+        // Externs of one symbol have one C type, so the first declares it for each; their calls
+        // may write an address as a number or a pointer, which travel alike. An export's
+        // definition is its declaration.
+        let mut declared: BTreeSet<&str> = (self.prog.fns.iter())
+            .filter(|f| f.roles.has(FnRoles::EXPORT))
+            .map(|f| f.name.as_str())
+            .collect();
         for f in &self.prog.foreign {
+            let Some(sym) = f.sym.as_deref().filter(|&s| declared.insert(s)) else {
+                continue;
+            };
             let params: Vec<String> = (f.params.iter())
                 .map(|&p| match p {
                     CPass::Plain(MirTy::Struct(LayoutId::VIEW)) => "ptr, i64".to_string(),
@@ -156,8 +167,26 @@ impl<'a> Emitter<'a> {
             ir!(
                 out,
                 "declare {ret} @{}({}) nounwind",
-                f.sym,
+                sym,
                 params.join(", ")
+            );
+        }
+        for s in &self.prog.statics {
+            let thread = match s.thread {
+                true => "thread_local(initialexec) ",
+                false => "",
+            };
+            let (head, init) = match s.linkage {
+                StaticLinkage::Internal => ("internal ", " zeroinitializer"),
+                StaticLinkage::Defined => ("", " zeroinitializer"),
+                StaticLinkage::External => ("external ", ""),
+            };
+            ir!(
+                out,
+                "@{} = {head}{thread}global [{} x i8]{init}, align {}",
+                s.sym,
+                s.size,
+                s.align
             );
         }
         if self.helpers.contains(&IrFn::Comm) {
@@ -529,7 +558,7 @@ const CALLEE_EXTENDS_RESULT: bool =
     !cfg!(all(target_arch = "aarch64", not(target_vendor = "apple")));
 
 /// The extension C's ABI asks of the caller for a narrow integer or a `_Bool` (W-Link).
-fn c_ext(t: MirTy) -> Option<&'static str> {
+pub(super) fn c_ext(t: MirTy) -> Option<&'static str> {
     match t {
         MirTy::Bool => Some("zeroext"),
         MirTy::Fixed(it) if it.bits() < 32 => Some(if it.signed() { "signext" } else { "zeroext" }),

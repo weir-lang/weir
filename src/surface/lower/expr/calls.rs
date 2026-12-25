@@ -814,6 +814,11 @@ impl BodyLowerer<'_> {
                 }
                 return self.error_node(span);
             }
+            if self.env.decls.is_static(&callee_name) {
+                let msg = "a `static` is no function: its name is its address";
+                self.err(SRule::Type, callee.span, msg);
+                return self.error_node(span);
+            }
             return self.lower_fn_call(&callee_name, targs, caps, args, span, expected);
         }
         if !unseen && self.env.decls.is_variant(&callee_name) {

@@ -46,9 +46,13 @@ impl Parser {
                     self.bump();
                     Attr::Inline(self.inline_arg()?)
                 }
+                "cold" => {
+                    self.bump();
+                    Attr::Inline(InlineHint::Cold)
+                }
                 _ => {
                     return self.expected(
-                        "an attribute: `test`, `inline`, `inline(always)`, `inline(never)` or `on_abort = f`",
+                        "an attribute: `test`, `inline`, `inline(always)`, `inline(never)`, `cold` or `on_abort = f`",
                     );
                 }
             };
@@ -57,7 +61,7 @@ impl Parser {
             if out.iter().any(|(b, _)| b.kind() == a.kind()) {
                 let msg = match a {
                     Attr::Inline(_) => "a second inline hint: an item or clause takes one of \
-                                        `#[inline]`, `#[inline(always)]` and `#[inline(never)]`; \
+                                        `#[inline]`, `#[inline(always)]`, `#[inline(never)]` and `#[cold]`; \
                                         keep the one you mean"
                         .to_string(),
                     _ => format!("`{}` is written twice: remove one", a.kind()),
@@ -78,7 +82,10 @@ impl Parser {
             Tok::Ident(w) => w.as_str(),
             _ => "",
         };
-        if word(at) == "const" && word(at + 1) == "fn" {
+        if word(at) == "const" && matches!(word(at + 1), "fn" | "unsafe") {
+            at += 1;
+        }
+        if word(at) == "unsafe" && word(at + 1) == "fn" {
             at += 1;
         }
         Some(match word(at) {
@@ -329,7 +336,7 @@ impl Parser {
             for (a, span) in self.attrs()? {
                 let Attr::Inline(h) = a else {
                     let msg = "a handler clause takes no attribute but an inline hint: \
-                               `#[inline]`, `#[inline(always)]` or `#[inline(never)]`";
+                               `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[cold]`";
                     return fail(span, msg);
                 };
                 if self.is_kw("finally") {
@@ -506,7 +513,7 @@ impl Parser {
             let mut inline = None;
             for (a, span) in self.attrs()? {
                 match a {
-                    Attr::Test if !self.is_kw("fn") => {
+                    Attr::Test if !self.is_kw("fn") && !self.is_kw("unsafe") => {
                         return self.err("`#[test]` applies only to non-`pub` functions");
                     }
                     Attr::Test => test = true,
@@ -531,12 +538,37 @@ impl Parser {
                 return self
                     .err("an attribute comes before `pub`, not after it: move it before `pub`");
             }
-            let marked =
-                self.is_kw("const") && matches!(self.peek_at(1), Tok::Ident(w) if w == "fn");
+            let marked = self.is_kw("const")
+                && match self.peek_at(1) {
+                    Tok::Ident(w) if w == "fn" => true,
+                    // `const unsafe: T` names a constant.
+                    Tok::Ident(w) if w == "unsafe" => {
+                        !matches!(self.peek_at(2), Tok::Sym(Sym::Colon))
+                    }
+                    _ => false,
+                };
             let evaluable = match self.eat(marked) {
                 true => Evaluable::Declared,
                 false => Evaluable::Implied,
             };
+            let promised = self.eat_kw("unsafe");
+            if promised && !self.is_kw("fn") {
+                return self.err("`unsafe` marks a function here: write `unsafe fn`");
+            }
+            let exported = self.is_kw("export");
+            if exported {
+                if marked || promised {
+                    return self.err("C calls an `export`, which says nothing of `const` or `unsafe`: write `export \"C\" fn` alone");
+                }
+                self.bump();
+                if !matches!(self.peek(), Tok::Str(s) if &**s == "C") {
+                    return self.expected("the ABI string `\"C\"` after `export`");
+                }
+                self.bump();
+                if !self.is_kw("fn") {
+                    return self.expected("`fn` after `export \"C\"`");
+                }
+            }
             if public && !self.is_kw("fn") && !self.is_kw("const") {
                 return self.err("`pub` applies only to functions and `const`s");
             }
@@ -559,10 +591,11 @@ impl Parser {
                 "handler" => ItemKw::Handler,
                 "const" => ItemKw::Const,
                 "canon" => ItemKw::Canon,
+                "static" => ItemKw::Static,
                 "use" => return self.err("a `use` comes before every item"),
                 _ => {
                     return self.expected(
-                        "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `handler`, `const` or `canon`)",
+                        "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `static`, `handler`, `const` or `canon`)",
                     );
                 }
             };
@@ -610,9 +643,22 @@ impl Parser {
                 ItemKw::Fn => {
                     let mut f = self.fn_decl((public, evaluable), test, start)?;
                     f.inline = inline.map(|(h, _)| h);
+                    f.is_unsafe = promised;
+                    if exported && f.export.is_none() {
+                        f.export = Some(f.name.clone());
+                    } else if !exported && f.export.is_some() {
+                        return fail(
+                            f.span,
+                            "`link` names an `export \"C\" fn`'s symbol, or an `extern`'s",
+                        );
+                    }
                     prog.fns.push(f)
                 }
+                ItemKw::Extern if self.eat_kw("static") => {
+                    prog.externs.push(self.static_decl(start, true)?)
+                }
                 ItemKw::Extern => prog.externs.push(self.extern_decl(start)?),
+                ItemKw::Static => prog.externs.push(self.static_decl(start, false)?),
                 ItemKw::Handler => prog.handlers.push(self.handler_decl(start)?),
                 ItemKw::Canon => prog.canons.push(self.canon_decl(start)?),
             }
@@ -810,10 +856,13 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let export = self.link_symbol()?;
         let body = self.block()?;
         Ok(FnDecl {
             public,
             evaluable,
+            is_unsafe: false,
+            export,
             test,
             inline: None,
             name,
@@ -829,6 +878,39 @@ impl Parser {
             span: self.close(start),
             tparams,
         })
+    }
+
+    /// `link "sym"`, when it comes next.
+    fn link_symbol(&mut self) -> PResult<Option<String>> {
+        if !self.eat_kw("link") {
+            return Ok(None);
+        }
+        let Tok::Str(s) = self.peek() else {
+            return self.expected("symbol string after `link`");
+        };
+        let s = s.to_string();
+        self.bump();
+        Ok(Some(s))
+    }
+
+    /// `[thread] NAME: T [link "sym"];` after `static` (W-Static).
+    fn static_decl(&mut self, start: Span, external: bool) -> PResult<ExternDecl> {
+        let thread = self.is_kw("thread") && !matches!(self.peek_at(1), Tok::Sym(Sym::Colon));
+        if thread {
+            self.bump();
+        }
+        let name = self.named(NameRole::Decl)?;
+        self.expect_sym(Sym::Colon)?;
+        let (ty, ty_span) = self.spanned_ty()?;
+        let sym = self.link_symbol()?;
+        self.expect_sym(Sym::Semi)?;
+        let store = StaticStore {
+            thread,
+            sym,
+            external,
+        };
+        let span = self.close(start);
+        Ok(ExternDecl::of_static(name, store, ty, ty_span, span))
     }
 
     fn extern_decl(&mut self, start: Span) -> PResult<ExternDecl> {
@@ -848,15 +930,13 @@ impl Parser {
         let row = (self.eat_kw("with"))
             .then(|| self.comma_list(Sym::LBrace, Sym::RBrace, |p| p.named(NameRole::Header)))
             .transpose()?;
-        let link = if self.eat_kw("link") {
-            let Tok::Str(s) = self.peek() else {
-                return self.expected("symbol string after `link`");
-            };
-            let s = s.to_string();
+        let through = self.is_kw("link") && matches!(self.peek_at(1), Tok::Sym(Sym::Star));
+        let link = if through {
             self.bump();
-            Some(s)
+            self.bump();
+            Some(ExternLink::Pointer(self.named(NameRole::Ref)?))
         } else {
-            None
+            self.link_symbol()?.map(ExternLink::Symbol)
         };
         // `;` for no model: a linked extern with authority, whose model is a handler (W-Link).
         let body = if link.is_some() && self.eat_sym(Sym::Semi) {

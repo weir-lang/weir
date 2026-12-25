@@ -336,8 +336,22 @@ impl<'p> Checker<'p> {
             .map(|((&id, r), p)| (id, r, p.span))
             .collect();
         let left = self.leave_unit(&ctx, &exits, entry::Leave::Fn(f.name), &left);
-        for (_, reached) in left.reached {
-            handed.extend(reached.into_iter().flatten());
+        // Unsafe code may have made a borrow no origin follows.
+        let mut gains: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let nodes = || (param_ids.iter().zip(&received)).enumerate();
+        for (id, reached) in left.reached {
+            let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
+            let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);
+            if let Some(i) =
+                at.filter(|&i| !ctx.unsafe_code && self.idx.plain_through_shared(&f.params[i].ty))
+            {
+                let of = |(x, r): (&usize, &entry::Received)| {
+                    reached.contains(x) || r.nodes.clone().any(|n| reached.contains(&n))
+                };
+                let from = nodes().filter(|&(j, p)| j != i && of(p)).map(|(j, _)| j);
+                gains.insert(i, from.collect());
+            }
+            handed.extend(reached);
         }
         let borrows_caps = (cap_nodes.iter().enumerate())
             .filter(|(_, (_, s))| handed.contains(s))
@@ -541,6 +555,7 @@ impl<'p> Checker<'p> {
                 .filter(|p| p.moves)
                 .map(|p| p.index)
                 .collect(),
+            gains,
             destroys: std::mem::take(&mut ctx.destroyed_tparams),
             // A region the body binds itself stays as its binder: no caller's region is it.
             stores: (std::mem::take(&mut ctx.stored_tparams).into_iter())
@@ -569,11 +584,18 @@ impl<'p> Checker<'p> {
             ..UnitScope::default()
         };
         if f.foreign.is_some_and(|x| x.body.is_none()) {
-            return optimistic(&self.idx, f.params, Vec::new());
+            return InstSummary {
+                gains: BTreeMap::new(),
+                ..optimistic(&self.idx, f.params, Vec::new())
+            };
         }
         if f.root {
             let bounds = self.root_bounds(f);
-            return self.check_fn_body(f, &bounds);
+            // An export of a capability the root lacks was refused for it (R-ExportRoot), and its
+            // body is checked as any function's.
+            if bounds.len() == f.caps.len() {
+                return self.check_fn_body(f, &bounds);
+            }
         }
         if f.caps.is_empty() {
             return self.check_fn_body(f, &[]);

@@ -463,6 +463,7 @@ fn a_hinted_main_is_built_and_run() {
         ("#[inline]", " inlinehint {"),
         ("#[inline(always)]", " alwaysinline {"),
         ("#[inline(never)]", " noinline {"),
+        ("#[cold]", " cold noinline {"),
     ] {
         let src = format!(
             "fn twice(x: Int) -> Int {{ x +% x }}\n{hint}\nfn main() -> Int {{ twice(21) }}\n"

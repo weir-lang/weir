@@ -3312,6 +3312,8 @@ fn store_to_helper(p: &mut Program, cx: &Cx, m: &mut Mut<'_>) -> Option<String> 
             helper = Some(FnDecl {
                 public: false,
                 evaluable: weir::syntax::Evaluable::Implied,
+                is_unsafe: false,
+                export: None,
                 test: false,
                 inline: None,
                 name: name.clone(),
@@ -3496,6 +3498,8 @@ fn owner_swap(p: &mut Program, cx: &Cx, m: &mut Mut<'_>) -> Option<String> {
                     helper = Some(FnDecl {
                         public: false,
                         evaluable: weir::syntax::Evaluable::Implied,
+                        is_unsafe: false,
+                        export: None,
                         test: false,
                         inline: None,
                         name: name.clone(),

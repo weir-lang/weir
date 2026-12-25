@@ -960,6 +960,7 @@ pub(crate) fn instantiate(
                 d.name = cp.fn_name(&f, &tuple);
                 d.public = false;
                 d.test = false;
+                d.export = None;
                 // A copy is its base's code, whose mark the base keeps (R-Comptime clause 8).
                 if d.name != f {
                     d.evaluable = crate::syntax::Evaluable::Implied;

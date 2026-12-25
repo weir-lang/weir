@@ -578,6 +578,8 @@ impl<'n> Demand<'n> {
         let FnDecl {
             public: _,
             evaluable: _,
+            is_unsafe: _,
+            export: _,
             test: _,
             inline: _,
             name: _,

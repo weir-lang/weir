@@ -581,6 +581,63 @@ fn a_library_reports_what_its_pub_items_do_not_reach() {
     );
 }
 
+/// An export is C's to call, and what it calls is used: neither is S-UnusedItem.
+#[test]
+fn an_export_is_a_use() {
+    let src = "export \"C\" fn on_row() -> Int {\n    helper()\n}\n\nfn helper() -> Int {\n    1\n}\n\nfn main() -> Int {\n    0\n}\n";
+    let (code, out, err) = run("ex.weir", src, &["check", "--format", "short"]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "ok\n", ""));
+}
+
+/// An export is the entry's package's to declare (W-Export clause 4): checked itself, a package
+/// may export; loaded as a dependency, its export is refused at the item, whatever calls it.
+#[test]
+fn a_dependency_exports_nothing() {
+    let dir = Scratch::new("deps-export");
+    let area = "pub export \"C\" fn square(x: Int) -> Int link \"geo_square\" {\n    x *% x\n}\n";
+    let geo = dir.join("geometry");
+    dep_package(&geo, "package geometry\n", ("area.weir", area));
+    let (code, _, err) = weir_in(&geo, &["check", "--lib", "--format", "short", "area.weir"]);
+    assert_eq!(code, 0, "{err}");
+    let main = "use geo::area::{square};\n\nfn main() -> Int {\n    square(3)\n}\n";
+    let shop = dir.join("shop");
+    write_tree(
+        &shop,
+        &[
+            ("weir.pkg", "package shop\ndep geo path ../geometry\n"),
+            ("main.weir", main),
+        ],
+    );
+    let (code, _, err) = weir_in(&shop, &["check", "--format", "short", "main.weir"]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(
+        err.contains("../geometry/area.weir:1:1: error[W-Export]: `geometry::area::square` is an export of `geometry`, a dependency"),
+        "{err}"
+    );
+}
+
+/// A library has no `main`, so it may link the start of the program it goes into, as a runtime
+/// does (W-Link clause 3); a program that has one may not, nor may either export the name.
+#[test]
+fn a_library_links_its_programs_main() {
+    let start = "extern \"C\" fn start(n: i32) -> i32 link \"main\" { n }\npub fn go() -> i32 { start(1i32) }\n";
+    let (code, _, err) = run("lib.weir", start, &["check", "--lib"]);
+    assert_eq!(code, 0, "{err}");
+    let own = format!("{start}fn main() -> i32 {{ go() }}\n");
+    let (code, _, err) = run("own.weir", &own, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("own.weir:1:1: error[W-Link]"), "{err}");
+    let export = "export \"C\" fn start(n: i32) -> i32 link \"main\" { n }\n";
+    let (code, _, err) = run("ex.weir", export, &["check", "--lib", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("ex.weir:1:1: error[W-Export]"), "{err}");
+    let kept = "static START: i32 link \"main\";\n";
+    let (code, _, err) = run("st.weir", kept, &["check", "--lib", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("st.weir:1:1: error[W-Link]"), "{err}");
+}
+
 /// A trait method's fact may not read `Self::K` or a type parameter's `T::K` as a constant: each
 /// is `S-Name` saying a fact's constant part is read at module scope, not an unknown type.
 #[test]
@@ -8324,9 +8381,8 @@ fn s_inline_says_why_at_each_place() {
 /// and before a method, an empty one, `#[test]` before a method, and a kind written twice.
 #[test]
 fn attribute_parse_errors_say_what_stands_there() {
-    let item = "an item takes `#[test]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[on_abort = f]`";
-    let member =
-        "a method or a clause takes `#[inline]`, `#[inline(always)]` or `#[inline(never)]`";
+    let item = "an item takes `#[test]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]`, `#[on_abort = f]` or `#[thread_local]`";
+    let member = "a method or a clause takes `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[cold]`";
     let main = "\nfn main() -> Int {\n    0\n}\n";
     let method = |attr: &str| {
         format!(
@@ -14393,17 +14449,17 @@ fn misplaced_inline_hints_say_why() {
         (
             include_str!("corpus/reject/R-inline-hint-twice.w"),
             "6:1",
-            "error[W-Parse]: a second inline hint: an item or clause takes one of `#[inline]`, `#[inline(always)]` and `#[inline(never)]`; keep the one you mean".to_string(),
+            "error[W-Parse]: a second inline hint: an item or clause takes one of `#[inline]`, `#[inline(always)]`, `#[inline(never)]` and `#[cold]`; keep the one you mean".to_string(),
         ),
         (
             include_str!("corpus/reject/R-inline-hint-twice-on-clause.w"),
             "8:5",
-            "error[W-Parse]: a second inline hint: an item or clause takes one of `#[inline]`, `#[inline(always)]` and `#[inline(never)]`; keep the one you mean".to_string(),
+            "error[W-Parse]: a second inline hint: an item or clause takes one of `#[inline]`, `#[inline(always)]`, `#[inline(never)]` and `#[cold]`; keep the one you mean".to_string(),
         ),
         (
             include_str!("corpus/reject/R-inline-hint-clause-test.w"),
             "7:5",
-            "error[W-Parse]: a handler clause takes no attribute but an inline hint: `#[inline]`, `#[inline(always)]` or `#[inline(never)]`".to_string(),
+            "error[W-Parse]: a handler clause takes no attribute but an inline hint: `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[cold]`".to_string(),
         ),
         (
             include_str!("corpus/reject/R-inline-hint-on-finally.w"),

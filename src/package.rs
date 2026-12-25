@@ -1156,7 +1156,7 @@ impl Packages {
         let code = Code::Surface(SRule::Unsafe);
         // A declared extern row is a trust assertion, as an `unsafe` block is (R-NoAmbient).
         let unsafes = prog.unsafes.iter().map(|s| (*s, "an `unsafe` block"));
-        let rows = (prog.externs.iter()).filter(|x| x.row.is_some());
+        let rows = (prog.externs.iter()).filter(|x| x.row.is_some() && x.as_static().is_none());
         let rows = rows.map(|x| (x.span, "an extern's declared row"));
         for (span, what) in unsafes.chain(rows) {
             let file = sm.range(span).0;
@@ -1169,6 +1169,24 @@ impl Packages {
             if !m.package.allows_unsafe(&m.module) {
                 let msg = unsafe_denied(&m.package.name, &m.module, what);
                 out.push(bare(sm, code, span, &msg));
+            }
+        }
+        // W-Export clause 4: the entry's package alone exports.
+        let own = self.file_node.get(&an.entry_file());
+        for f in prog.fns.iter().filter(|f| f.export.is_some()) {
+            let node = self.file_node.get(&sm.range(f.span).0);
+            if let Some(&n) = node.filter(|_| node != own) {
+                let msg = format!(
+                    "`{}` is an export of `{}`, a dependency: a program would define for C a symbol it never wrote, so export a function of its own that calls it",
+                    rename(sm, f.span, &f.name),
+                    self.graph.nodes[n].package.name
+                );
+                out.push(bare(
+                    sm,
+                    Code::Check(crate::check::Rule::Export),
+                    f.span,
+                    &msg,
+                ));
             }
         }
         out.extend(self.ceiling_diags(an, prog));
@@ -1392,8 +1410,7 @@ impl Packages {
         if let Some(app) = &pkg.app {
             let admitted = self.admitted(node, app, effects, &manifest, line, &mut out);
             let mut outside: Vec<(Span, String, String)> = Vec::new();
-            let roots = (prog.fns.iter())
-                .filter(|f| (f.test || f.name == "main") && node_of(f.span) == Some(node));
+            let roots = (prog.fns.iter()).filter(|f| f.is_root() && node_of(f.span) == Some(node));
             for f in roots {
                 for cap in f
                     .caps

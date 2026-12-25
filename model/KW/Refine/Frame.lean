@@ -486,7 +486,7 @@ theorem fr_noteMutRead (q a i) : Fr (noteMutRead q a i) := by unfold noteMutRead
 fr_register fr_noteMutRead
 theorem fr_lentAt (a t os) : Fr (lentAt a t os) := by unfold lentAt; fr_tac
 fr_register fr_lentAt
-theorem fr_writeBack (ts hs oss ls hd ex l) : Fr (writeBack ts hs oss ls hd ex l) := by
+theorem fr_writeBack (ts hs oss ls hd ex l g) : Fr (writeBack ts hs oss ls hd ex l g) := by
   unfold writeBack; fr_tac
 fr_register fr_writeBack
 theorem fr_handedBy (oss) : Fr (handedBy oss) := by unfold handedBy; fr_tac
@@ -519,8 +519,8 @@ fr_register fr_ownWriter
 theorem fr_handingCheck (as ts oss h fs ks l) : Fr (handingCheck as ts oss h fs ks l) := by
   unfold handingCheck; fr_tac
 fr_register fr_handingCheck
-theorem fr_mutOperands (as ts pts es oss h fs ks c l) :
-    Fr (mutOperands as ts pts es oss h fs ks c l) := by
+theorem fr_mutOperands (as ts pts es oss h fs ks c l g) :
+    Fr (mutOperands as ts pts es oss h fs ks c l g) := by
   unfold mutOperands; fr_tac
 fr_register fr_mutOperands
 theorem fr_storedThrough (i o ex l) : Fr (storedThrough i o ex l) := by

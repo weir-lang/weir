@@ -127,6 +127,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 arg_ops.push(op);
             }
             let sym = self.cx.instantiate_extern(ext)?;
+            if ext.as_static().is_some() {
+                return Ok(Lowered::of(Some(Operand::Symbol(sym)), ext.ret.clone()));
+            }
             let ret_mty = self.cx.mir_ty(&ext.ret, span)?;
             let dst = self.new_local(ret_mty);
             if ext.abi == crate::syntax::Abi::CUnwind {

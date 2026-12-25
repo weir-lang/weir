@@ -1,5 +1,5 @@
 // corpus.md §5.S.4 R-loan-param-stored-behind-mut ❌ R-Loan: as R-loan-param-stored-behind-write, the borrow stored one of what an `&mut` in `*t` points to and the write made through that `&mut`
-//~ ERROR R-Loan @8
+//~ ERROR R-Loan @9
 //~ UNCHECKED violation frozen-referent
 struct M: forget { m: &mut Int }
 struct P: forget { f: &Int }

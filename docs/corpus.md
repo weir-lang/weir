@@ -5802,7 +5802,7 @@ Recorded precision gaps closed without a clause: a call's write-back stores noth
 
 **R-store-referent-type-behind** ❌ R-Store clause 4: the boundary of A-store-referent-type-apart, a borrow read out of a borrowed holder
 
-**R-store-referent-type-callback** ❌ R-Store, W-ClosureBorrow: the boundary of A-store-referent-type-apart, the store made by a closure handed on as a callback, which stores no borrow outside its locals
+**R-store-referent-type-callback** ❌ W-ClosureBorrow: the boundary of A-store-referent-type-apart, the store made by a closure handed on as a callback, which stores no borrow outside its locals
 
 **R-store-referent-type-direct** ❌ R-Store clause 4: the boundary of A-store-referent-type-apart, a callee that stores a borrow of a `Bool` part of what it is handed
 
@@ -6402,6 +6402,66 @@ The decision-changing ones of the survivors earlier rounds left untriaged (the c
 **R-loan-match-scrutinee-ends-first-loan** ❌ R-Loan: a by-borrow `match &mut x` ends the exclusive loan `r` holds of `x`, the unit's first loan, though its arm writes nothing
 
 **A-loan-shared-param-referent-kept** ✅ R-Loan: a reborrow of what a `&` parameter points to, held beside a received `&mut` in one struct, survives a write through that `&mut`: storage reached through `&` alone is frozen, so the write lands elsewhere (W-Type clause 15)
+
+#### K.207 Programs the self-hosted toolchain judged or ran wrong (round r15753)
+
+Found by running generated, mutated and crossed programs through the toolchain in `selfhost/` and `weir` side by side, each shrunk to one cause. The `A-` cases were refused or run wrong there, or are a refused program's neighbour; the `R-` cases were taken.
+
+**A-abort-forgets-ended-locals-at-cap** ✅ R-OverflowFact: as A-abort-forgets-ended-locals with 64 locals equal to `x`, as many as a term may be related to: `x <= z` after the `with` still holds, the 64 ended locals being forgotten before it is assumed
+
+**A-abort-guard-closure-with-parameter** ✅ R-OnAbort: an `on_abort` block calls a function with a closure that has a parameter and a captured local of the block
+
+**R-bound-answer-glue-body-never-suspends** ❌ R-Bound: a clause destroys what `resume` answers, so the body's type may have no glue that performs, also where the body performs nothing on the handler
+
+**A-bound-finally-suspends-installer** ✅ R-Bound: `Sc`'s `finally` pauses the task, and no op of `Sc` does: a `pub fn` may perform `fork` on it with no word of migration
+
+**A-closure-assigns-from-inner-closures-borrow** ✅ W-ClosureBorrow: a closure that assigns `n` reads through the borrow another closure answers, a borrow of what `q` points to
+
+**R-conform-finally-hands-its-own-op-on** ❌ R-Conform: `finally[c]` calls a function that performs on `c` while it matches on its state and `cancel`s after: an edge to `c` once its delimiter is gone
+
+**A-destroy-in-closure-by-inner-free** ✅ R-DropRow: `destroy` in a closure frees through the innermost `Free` in scope where the closure is written, a handler installed around it, though the closure's text names the outer allocator first
+
+**R-device-buffer-of-the-clause** ❌ R-Device: a `once` clause submits a write of an array of its own frame, which is gone when the device reads it
+
+**R-device-buffer-of-the-clause-bound-first** ❌ R-Device: as R-device-buffer-of-the-clause, the view of the clause's array bound by a `let` before it is the operand
+
+**A-entry-fact-const-bytes-index** ✅ R-EntryFact: `byte_at` at the last byte of a `const` of bytes, whose length is the text's: R-entry-fact-const-bytes-index's neighbour
+
+**R-entry-fact-const-bytes-index** ❌ R-EntryFact: `byte_at` past the end of a `const` of bytes whose length is known: `B` is `str_bytes` of a `const` of three
+
+**A-escape-borrow-of-its-own-scope-at-abort** ✅ R-Escape: at an op that may abort, `s` borrows `v` and both end with the scopes the abort unwinds: nothing past them sees the borrow
+
+**R-escape-param-borrows-local** ❌ R-Escape: a borrow of a local is assigned to a parameter that is a borrow: the parameter outlives the body's block
+
+**R-escape-param-field-borrows-local** ❌ R-Escape: a borrow of a local is assigned to a field of a parameter, which the body then forgets
+
+**R-explicit-drop-alloc-aborts-past-inner** ❌ W-ExplicitDrop: `new[b]` runs a clause that allocates through `a`, whose `alloc` is `fallible`: the abort goes past the `with` of `b` and leaves `x`
+
+**R-held-task-throws-in-uncalled-closure** ❌ R-Held: a task handed over inside a closure that nothing calls throws through a `Throw` of the function around it
+
+**A-loan-loop-reborrow-beside-callback** ✅ R-Loan: in a loop, a reborrow of an `&mut` parameter goes to a callee beside a callback parameter, turn after turn: what the callee may keep of the callback, no later turn finds in `*s`
+
+**R-loan-op-argument-borrows-its-state** ❌ R-Loan: `c.a(c.b())`: the argument borrows the state of `c`, which the clause of `a` may write while it holds the borrow
+
+**A-migrate-arena-token-after-the-with** ✅ R-Migrate: an arena made before the `with` of a `strict` migrating executor serves an allocation after it: its token is not held across a suspension inside
+
+**A-migrate-guard-destroys-rc-around-executor** ✅ R-Migrate: a guard around the `with` of an executor destroys an `Rc`: the cell is the installer's, and no suspension of a task or of the body holds it
+
+**A-migrate-guarded-let-made-later** ✅ R-Migrate: a value that a guarded `let` makes after the `with` of an executor is no part of what a suspension inside held
+
+**A-migrate-loop-token-of-the-next-turn** ✅ R-Migrate: a loop under a `strict` migrating executor makes an arena each turn after it suspends: the token of a turn's arena is not held at the next turn's suspension
+
+**A-migrate-own-token-across-suspension** ✅ R-Bound: a `pub fn` whose token `c` says `migrates` performs on `c` again after `c` suspended it, and owes no `portable` for `c` itself
+
+**R-overflow-fact-abort-leaves-test** ❌ R-OverflowFact: an abort to a `with` brings the facts where it is taken: the test that leads to `throw` holds there, not its opposite, so past the `with` nothing bounds `z - x`
+
+**A-pool-glue-boxes-outside-as-it-ends** ✅ R-Region: the glue that destroying a pool runs boxes a value on the heap and gives it to a handler: the box outlives the pool
+
+**R-store-finally-borrow-of-own-field** ❌ R-Store: `finally` stores a borrow of one field of its handler's state in another
+
+**A-store-through-mut-a-call-answers** ✅ R-Store: a borrow is stored through the `&mut` that a call answers, which points into what the caller lent it: `*slot(&mut *b) = m` lands in `*b`, as `*b.d = m` does
+
+**A-task-captures-in-inner-block** ✅ R-Held: a task handed over in the `with` of a block captures a borrow and a number of the block, and the block then boxes its value
 
 ### L. Fourth-review hardening cases
 
@@ -10139,7 +10199,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-frozen-rc-reborrowed-mut-handle-written** ❌ W-Type: R-frozen-rc-reborrowed-mut-in-rc's former neighbour, another field of the holder's payload written under `w = &b`, which nothing observes: rejected all the same
 
-**R-handle-mut-frozen-rc-reborrowed-mut-written-before** ❌ W-Type, R-Loan: R-frozen-rc-reborrowed-mut-holder's former neighbour, `n` written through the stored reborrow before the shared borrow of its holder, which nothing observes: rejected all the same
+**R-handle-mut-frozen-rc-reborrowed-mut-written-before** ❌ W-Type: R-frozen-rc-reborrowed-mut-holder's former neighbour, `n` written through the stored reborrow before the shared borrow of its holder, which nothing observes: rejected all the same
 
 **R-handle-mut-frozen-shared-state-field-borrow-other-clause** ❌ W-Type, R-SharedState, R-HandOut: a `shared` handler's op lends `&self.m`, a borrow of its state holding the `&mut x`; another clause writes `*self.m`, then `**p` reads through the lent borrow, which nothing observes: rejected all the same
 
@@ -12735,6 +12795,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-prelude-panic-redeclared** ❌ W-Name
 
+**A-ptr-addr-cast** ✅ R-Provenance: `ptr_addr` is a pointer's address as a number, 0 for null, and `ptr_cast` a foreign pointer at another pointee; both are safe, and a pointer cast back to its slot's type reaches it again (clause 5)
+
 **A-ptr-foreign** ✅ R-Provenance: `Ptr[foreign] T` names memory no Weir region owns; safe code makes one from an address (`ptr_from_addr`), offsets and passes it, tests it for null, reads its alignment and keeps it in an atomic cell, since none of these reaches through it
 
 **R-ptr-foreign-region** ❌ W-Name, R-UnsafeScope: `foreign` is a raw pointer's or a view's region only, and reaching through a `Ptr[foreign]` is `unsafe`; unchecked, the read fires the `raw` monitor, since the interpreter holds no memory C owns (R-Provenance clause 4)
@@ -12773,6 +12835,20 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-spawn-portable-callback-mut-capture** ❌ R-Spawn: a `portable` callback that writes through a captured `&mut` races with itself: `serve` calls it in a task it forks and on its own thread
 
+**A-static-counter** ✅ W-Static: a `static`'s name called is its address, a `Ptr[foreign] T`, taken by safe code and reached in `unsafe`; its storage starts as zeros and is one for every call and thread
+
+**A-static-empty** ✅ W-Static clause 3: each `static` has an address of its own, one whose type has no size too
+
+**A-static-enum-first-empty** ✅ W-Static: an enum whose first variant is empty starts as that variant, so "not made yet" is a value of the type, and what it owns once made rests there undestroyed (clauses 1, 2)
+
+**R-static-holds** ❌ W-Static: a `static` outlives every borrow, region and capability, so a type holding one at any depth is refused, whatever its zeros are (clause 2)
+
+**R-static-link** ❌ W-Static, W-Link: an `extern static` is storage C defines, so it names C's symbol and its type is one C lays out; an `extern static` of a `static`'s own symbol has its type
+
+**R-static-unsafe** ❌ R-UnsafeScope, W-Type: the address of a `static` is safe to take and what is there is reached only in `unsafe`, an `Atomic` too; `ptr_cast` takes a `Ptr[foreign] T` alone
+
+**R-static-zeros** ❌ W-Static: a `static` starts as zeros, so a type whose zeros are no value, or a value that says something, is refused at the type
+
 **R-task-arena-alloc-beside-handle-read** ❌ R-Spawn: a task reads a box in an arena while its parent task allocates through the arena (a precision loss of the `Spawn` stack's deletion)
 
 **R-task-region-field-body-write** ❌ R-Spawn: `finally` forks into a scope a task reading the node its field's handle borrow reaches, resumes the body inside the scope, and the body writes the node through a copy of the handle
@@ -12798,6 +12874,12 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-typebound-callee-destroys-borrow** ✅ R-TypeBound: a callee destroying an `&T`, or a `forget` struct over `T` that only borrows one, destroys no `T`, so `refs` takes `T` unbounded and `count`, under `T: drops {al}`, calls it at `Box[_] P` (decision 10107)
 
 **R-typebound-callee-destroys-held** ❌ R-TypeBound: A-typebound-callee-destroys-borrow's neighbour: `own` hands `gone` a `Hold<T>` holding its `T` by value, which destroys that `T` with an empty pool, so `count`'s call at `Box[_] P` is refused (decision 10107)
+
+**A-unsafe-fn** ✅ R-UnsafeScope: an `unsafe fn` is called inside `unsafe`, whose author answers for what it asks; its own body is ordinary code, whose raw operations take a block of their own (clause 12)
+
+**R-unsafe-fn-call** ❌ R-UnsafeScope: an `unsafe fn` called outside `unsafe` asks its promise of nobody, in a closure inside the block too, whose body runs where it is called; its own body admits no raw operation (clause 12)
+
+**R-unsafe-fn-root** ❌ R-UnsafeScope: `main`, a `#[test]` and a `linear` struct's abort consumer are called by no `unsafe` block, so none is an `unsafe fn` (clause 12)
 
 **A-weak-2-2w-relaxed** ✅ core.md §4 *Weak memory*: 2+2W with `Relaxed` stores; `weir explore --weak` meets each cell ending with its first branch's store (value 1), a `store-order` choice putting a store before one its strand does not know
 
@@ -15071,15 +15153,35 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 `extern "C" fn … with {} link "sym" { model }`: native code calls the C symbol, the checker and the interpreter judge and run the model; what W-Link admits (the C ABI, a declared empty row, a C identifier linked once, C-passable types).
 
+**A-export-called** ✅ W-Export, W-Link: `export "C" fn` is a function C calls by its symbol, its capabilities the root's; Weir code calls it as any function, `fn_addr` is its address and `link *p` a C call of what an address is
+
+**A-export-cpu** ✅ R-ExportRoot clause 1: an export may ask the root's `Cpu` which features there are, as a `memcpy` does before its wide loop
+
+**R-export-form** ❌ W-Export, W-Link: an export is no `main`, test or generic function, and its symbol is a C identifier no other item defines and every extern of it types alike
+
+**R-export-root** ❌ R-ExportRoot: the root supplies an export's capabilities, and only those no abort leaves by, that need no start, and that several of C's threads may use at once
+
+**R-export-types** ❌ R-ExportType: what crosses an export is what C holds: numbers, `Bool`, pointers to C storage and views of it; C promises no UTF-8, calls no closure, and lays out no struct of Weir's by value
+
 **R-link-c-unwind** ❌ W-Link: only `extern "C"` links a symbol: a `"C-unwind"` symbol's unwinding would need landing pads native code does not have
+
+**R-link-invariant** ❌ W-Link, W-Static, R-ExportType: a struct with an `invariant` is no C storage, and a `static` holds one only where zeros keep it, since every read of the struct assumes it
 
 **A-link-libc** ✅ W-Link: externs linked to libc's `strlen`, `abs`, `memcmp` and `bzero`: `weir run` runs each model body, a native build calls libc, and the two agree
 
-**R-link-pointers** ❌ W-Link: a pointer crosses to C only to C storage, a view only of numbers, and a pointer C returns is `Ptr[foreign]`, never a Weir region's
+**A-link-own-symbol** ✅ W-Link clause 3: an extern may link a symbol the program itself defines, an export's or a `static`'s, at the same C type, as a C unit may declare what it also defines
+
+**R-link-pointer-forms** ❌ W-Link: `link *p` names the extern's first parameter, a `Ptr[foreign] u8`, and has authority whatever it calls; `fn_addr` takes the symbol of a function C could call (clause 7)
+
+**R-link-pointers** ❌ W-Link: a pointer crosses to C only to C storage, a view only of it, and a pointer C returns is `Ptr[foreign]`, never a Weir region's
 
 **R-link-row-undeclared** ❌ W-Link: a linked extern declares its row, `with {}` when it is pure: an undeclared one is the top row, foreign code no row declares
 
-**R-link-symbol** ❌ W-Link: a linked symbol is a C identifier, not `main` nor the runtime's `weir_…`, and linked by one extern only
+**A-link-shared-symbol** ✅ W-Link: several externs link one symbol where their parameters and result travel alike in C: a view is an address and a length, as a borrow and a `usize` are; a result `!` is a call that does not return
+
+**A-link-struct-atomic** ✅ W-Link: a borrow of a struct whose every field is C storage crosses as its address, laid out as C lays it out, and a borrow of an `Atomic` of a number as that number's
+
+**R-link-symbol** ❌ W-Link: a linked symbol is a C identifier other than `main`, and externs of one symbol have one C type
 
 **R-link-types** ❌ W-Link: a linked extern passes integers, floats, `Bool`, `Str`, views and pointers (or `Option`s of pointers) to C-laid-out storage, and returns integers, floats, `Bool`, `Unit` or a `Ptr[foreign]`
 

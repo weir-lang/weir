@@ -615,6 +615,8 @@ pub(super) fn opaque_fn(env: &Env, prog: &mut Program, t: &FnTask) -> FnDecl {
     FnDecl {
         public: fsig.public,
         evaluable: t.ast.evaluable,
+        is_unsafe: t.ast.is_unsafe,
+        export: fsig.export,
         test: false,
         // Its body is empty and nothing runs it.
         inline: None,

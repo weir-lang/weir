@@ -457,8 +457,11 @@ pub fn fn_mark(header: &str) -> (Evaluable, Cow<'_, str>) {
     let (public, rest) = header
         .strip_prefix("pub ")
         .map_or(("", header), |r| ("pub ", r));
-    match rest.strip_prefix("const fn ") {
-        Some(r) => (Evaluable::Declared, Cow::Owned(format!("{public}fn {r}"))),
+    match rest.strip_prefix("const ") {
+        Some(r) if r.starts_with("fn ") || r.starts_with("unsafe fn ") => {
+            (Evaluable::Declared, Cow::Owned(format!("{public}{r}")))
+        }
+        Some(_) => (Evaluable::Implied, Cow::Borrowed(header)),
         None => (Evaluable::Implied, Cow::Borrowed(header)),
     }
 }

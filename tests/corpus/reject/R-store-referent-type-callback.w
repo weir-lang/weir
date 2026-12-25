@@ -1,7 +1,6 @@
-// corpus.md §5.K.184 R-store-referent-type-callback ❌ R-Store, W-ClosureBorrow: the boundary of A-store-referent-type-apart, the store made by a closure handed on as a callback, which stores no borrow outside its locals
+// corpus.md §5.K.184 R-store-referent-type-callback ❌ W-ClosureBorrow: the boundary of A-store-referent-type-apart, the store made by a closure handed on as a callback, which stores no borrow outside its locals
 // The call itself writes nothing back (clause 8), so the literal is what is refused.
-//~ ERROR R-Store @11
-//~ ERROR W-ClosureBorrow @11
+//~ ERROR W-ClosureBorrow @10
 //~ UNCHECKED violation borrow-liveness
 struct Tok: forget { b: Bool, x: Int }
 struct P: forget { src: &Bool, n: Int }

@@ -2048,6 +2048,7 @@ impl<'p> Checker<'p> {
             owners: _,
             facts,
             uninit,
+            below,
         } = back;
         let mut next = head.clone();
         // A pass that leaves on every path adds nothing to the head.
@@ -2061,6 +2062,8 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let mut grew = (0..n0).any(|id| joined[id] != *head.origins(id));
+        next.below.retain(|l, at| below.get(l) == Some(at));
+        grew |= next.below.len() != head.below.len();
         next.origins.reset(&ctx.locals, joined);
         for id in (0..n0).filter(|&id| back.may_own(id) && !head.may_own(id)) {
             if self.local_releases(&ctx.locals[id]) {

@@ -1,5 +1,5 @@
 // corpus.md §5.K.155 R-loan-callee-keeps-behind-mut ❌ R-Loan: as R-loan-callee-keeps-beside-lent-type, the callee keeping the borrow behind `h.f: &mut &Int`: a loan the callee took is gone through only the loans held where it was taken (decision 16261)
-//~ ERROR R-Loan @10
+//~ ERROR R-Loan @11
 //~ UNCHECKED violation frozen-referent
 struct S: forget { f: &mut &Int, n: Int }
 fn touch(q: &mut S, x: &mut &mut Int) -> Unit { *(*q).f = &**x; }

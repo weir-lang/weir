@@ -93,6 +93,9 @@ pub(super) struct Args {
     /// an effect whose clauses this call does not see, a closure called by name, an op's
     /// clause; never a built-in or a callback, which stores no borrow (W-ClosureBorrow).
     pub(super) locks: bool,
+    /// Per argument, the arguments what it points to may come to borrow, where the callee's
+    /// summary says (`InstSummary::gains`); a missing one may come to hold anything handed.
+    pub(super) gains: BTreeMap<usize, BTreeSet<usize>>,
 }
 
 /// Per argument, what a call's write-back reads: types, holders, origins and lent storage.
@@ -429,6 +432,7 @@ impl Captures {
             cap_writes: BTreeSet::new(),
             region_writes: BTreeSet::new(),
             raw_writes: false,
+            unsafe_code: false,
             region_locals: RefCell::default(),
             escaped: BTreeSet::new(),
         }
@@ -1195,7 +1199,7 @@ impl<'p> Checker<'p> {
             &out.lent[..],
         );
         let handed = (&reached[..], &BTreeSet::new());
-        let landing = (caps, out.locks);
+        let landing = (caps, out.locks, &out.gains);
         self.write_back_owned(ctx, flow, parts, handed, &owners, landing, span);
     }
 
@@ -1925,7 +1929,8 @@ impl<'p> Checker<'p> {
         handed: (&[BTreeSet<usize>], &BTreeSet<usize>),
         span: Span,
     ) {
-        self.write_back_owned(ctx, flow, parts, handed, &[], (&[], false), span);
+        let landing = (&[][..], false, &BTreeMap::new());
+        self.write_back_owned(ctx, flow, parts, handed, &[], landing, span);
     }
 
     /// R-Store across a call (clauses 4, 14, 15), the one landing: the callee may store what
@@ -1964,7 +1969,7 @@ impl<'p> Checker<'p> {
         (tys, holders, origins, lent): WriteBack<'_>,
         (handed, extra): (&[BTreeSet<usize>], &BTreeSet<usize>),
         owners: &[BTreeSet<usize>],
-        (caps, locks): (&[CapInfo], bool),
+        (caps, locks, gains): (&[CapInfo], bool, &BTreeMap<usize, BTreeSet<usize>>),
         span: Span,
     ) {
         type Sources<'s> = (&'s [Ty], &'s [BTreeSet<usize>], &'s BTreeSet<usize>);
@@ -2065,6 +2070,9 @@ impl<'p> Checker<'p> {
             };
             let handed: Vec<BTreeSet<usize>> = (handed.iter().enumerate())
                 .map(|(j, s)| {
+                    if j != i && gains.get(&i).is_some_and(|from| !from.contains(&j)) {
+                        return BTreeSet::new();
+                    }
                     let mut kept = owners.get(j).cloned().unwrap_or_default();
                     self.keep_origins(ctx, into, &mut kept);
                     kept.extend(s.iter().copied());
@@ -2971,6 +2979,7 @@ impl<'p> Checker<'p> {
         if inner.raw_writes {
             self.note_raw_write(ctx);
         }
+        ctx.unsafe_code |= inner.unsafe_code;
         // So is what it does to values of this code's type parameters: destroy them
         // (R-TypeBound clause 9), or hand them to code with its own pool.
         let destroys = inner.destroyed_tparams.clone();
@@ -4772,6 +4781,12 @@ impl<'p> Checker<'p> {
             self.err(Rule::Name, span, format!("unknown function `{callee}`"));
             return ExprInfo::of(Ty::Error);
         };
+        if f.is_unsafe && ctx.unsafe_depth == 0 {
+            let msg = format!(
+                "`{callee}` is an `unsafe fn`, which asks something of its caller that no rule checks: call it inside `unsafe {{ … }}`, whose author answers for it"
+            );
+            self.err(Rule::UnsafeScope, span, msg);
+        }
         let Some(got) = self.resolve_caps(ctx, flow, caps) else {
             return ExprInfo::of(Ty::Error);
         };
@@ -4974,6 +4989,7 @@ impl<'p> Checker<'p> {
         a.locks = got
             .iter()
             .any(|c| RootEffect::from_name(&c.sig.effect).is_none_or(|r| r == RootEffect::Lock));
+        a.gains.clone_from(&summary.gains);
         self.cross_args(ctx, flow, &a, &got, span);
         let Args {
             mut eff,

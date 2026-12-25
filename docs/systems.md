@@ -2,7 +2,7 @@
 
 > **What this document is.** The design drafts of the systems layer, kept because other documents and code comments cite them as `systems.md §N`. They are not the specification: [`core.md`](core.md) is normative, and where a section and core.md differ, core.md is right. Each section says whether it is implemented, in its heading or its first lines (§3, §8, §11–§22, §24); for the rest: §1, §2, §4 and §5 are implemented as core.md's rules (integer types and R-PanicSite, R-EntryFact and R-OverflowFact, R-AtomicOrd, R-SharedState and R-LockEnvelope), §6 holds sketches in pseudo-syntax, §7 predicted costs, §9–§10 the planning notes of the time, and §25 is implemented as core.md's R-Residual, R-BoundSupply, R-Envelope, R-GroundCharge and R-UnusedCap (its kernel-model theorem open).
 
-Status: every numbered section except §6, §7's predictions, §9, §10, §12's step C3, the parts of §15–§16 their headings mark as draft, §27–§28 (the deferred device round, drafted in round r10620) and §29 (embedding, drafted in round r11349) is implemented; a `(draft)` rule name below is the draft's, and the rule that shipped is the one core.md states.
+Status: every numbered section except §6, §7's predictions, §9, §10, §12's step C3, the parts of §15–§16 their headings mark as draft, §27–§28 (the deferred device round, drafted in round r10620), and §29 (embedding, drafted in round r11349; its exports from C's side alone are built, §30) is implemented; a `(draft)` rule name below is the draft's, and the rule that shipped is the one core.md states.
 
 This document drafts what Weir's standard library stands on: fixed-width integers and overflow, which operations panic, `unsafe` and raw pointers, atomics and the memory model, and synchronisation for `shared` receivers. Section numbers here are cited as `systems.md §N`. Rules are named `R-…`/`W-…` as in core.md and marked **(draft)** until a milestone moves them to core.md §3. Corpus cases are sketched in corpus.md's format with a `[draft, Mx]` tag; a reject case names the monitor its `UNCHECKED` line would carry, or says "static only". Snippets are provisional surface syntax unless marked Core W. Prior-art surveys cited as `research/…` are the maintainers' records (CONTRIBUTING.md invariant 3); **[new]** and **[from X]** mark origins as in design.md; `[INFERENCE]` marks claims nobody has checked.
 
@@ -2916,3 +2916,75 @@ Each step is a branch that lands alone: after step 1 a library checks and its mo
 | a handle check that compares the generation, then claims the slot by a second operation (this draft's first version) | a borrow racing a consume ran on a freed box (review finding 1; `toctou.c`, AddressSanitizer `heap-use-after-free`): the check and the claim are one compare-and-swap (R-ExportHandle clause 3) |
 | `N_free(p, size, align)` | the runtime's free has neither (W-Align clause 6); recording each block's alignment would cost every root allocation a header, for an allocator that can keep it itself |
 | a panic hook the host may `longjmp` out of and go on (Roc's compiler hosts) | other calls in flight and the handles' claims would be left as they were; a host that must survive runs the library in a process of its own |
+
+---
+
+## 30. What a runtime needs: storage, exports, promises (built, round r15753; decisions 16460–16469)
+
+> Built as core.md states it (W-Static, R-UnsafeScope clause 12, R-Provenance clause 5, W-Link clauses 3–5, 7 and 8, W-Export, R-ExportRoot, R-ExportType), which is right where the text below differs. It differs in this: one symbol's externs agree by how each value travels, an address and a `usize` alike, not by type; an export takes and answers no `Option`; `fn_addr` takes the symbol as a string in Core W; and a generic struct whose instance's fields are C storage is C storage.
+
+The runtime written in Weir (`selfhost/rt/`, 46 modules) names what the language lacks by an extern's symbol: `rt_static_depot`, `rt_addr_weir_rt_thread_end`, `rt_call_backing`. Only `weirc --library` reads those names; the checker, the interpreter and `weir build` take each for a C function that does not exist. This section gives each a form. Every one is a declaration beside the externs or a word before a function: no new type, no new monitor, no change to a rule an ordinary program meets.
+
+### 30.1 The additions, in the order they are built
+
+| # | Surface | Core W | Stands in the runtime for |
+|---|---|---|---|
+| 1 | `static DEPOT: Depot;`, `#[thread_local] static MINE: Mine;`, either with `link "sym"`; `extern static TOLD: usize link "sym";`. `DEPOT` as an expression is its address, a `Ptr<Depot> in foreign` | `static depot: Depot;`, `static thread mine: Mine;`, `extern static …`; `depot()` | `rt_static_` (31), `rt_tls_` (24), `rt_own_`, `rt_shared_`, `rt_addr_` and `rt_mine_` of an object |
+| 2 | `unsafe fn get(self) -> &mut T`, called only in `unsafe` | the same | five `SAFETY: the promise above` whose promise is a comment nobody has to read |
+| 3 | `ptr_addr(p) -> usize`, `ptr_cast::<U>(p)` | the same | `At<T>` over a `usize`; an address found by `ptr_align_offset(p, 1 << 62)` |
+| 4 | `&Atomic<u32>`, `&Action` (a struct of C storage) to C; `-> !` from it; one symbol, several externs that agree | the same | addresses as numbers in every module; `loop {}` after a call; one owner a symbol, `rt_of_` |
+| 5 | `export "C" fn weir_rt_heap_free(p: usize) with Heap { … }`, `link "sym"` where its C name is another | `export "C" fn f[h: Heap](p: usize) -> Unit link "sym" { … }` | the `weir_rt_` prefix |
+| 6 | `fn_addr(f)`, `f` an export or a linked extern; `extern "C" fn call_back(run: Ptr<u8> in foreign, env: usize) -> usize with {block} link *run;` | the same | `rt_addr_` of a function (17), `rt_call_` (20) |
+| 7 | `#[cold]` on a function | the same | `#[inline(never)]`, which moves the body and not the branch |
+
+### 30.2 Rules
+
+**W-Static (draft).** A `static` is storage of the process, or of each thread, that no call owns.
+1. *Zeros.* It has no initialiser and starts as zeros, so its type is one whose zeros are a value: a number, `Bool`, `char`, a `Ptr` (null), an `Atomic` of those, an array or struct of such types, or an enum whose first variant has no payload (that variant). `Option` declares `Some` first, so `static N: Option<i32>;` is refused and says why: its zeros would be `Some(0)`, which two of the runtime's streams met at run time.
+2. *What it holds.* Its type has no parameter left free, holds no borrow, closure, continuation, region owner or capability at any depth (R-UnsafeOpaque's list and R-Escape's reason: nothing it could borrow outlives it), and names no region but `heap` and `foreign`. It is never dropped, so a `linear` or owning type may rest there.
+3. *Access.* Its name is the address, a `Ptr[foreign] T`, which anyone may take; reading and writing through it is `unsafe` code's (R-UnsafeScope). There is no safe access, `Atomic` or not: a function whose row is empty shares nothing with the next call unless `unsafe` code says so (R-NoAmbient).
+4. *Symbol.* `link "sym"` gives its storage a C name; `extern static` is storage C defines, with no zeros of ours to judge, whose type is C storage (W-Link clause 4).
+5. *Compile time.* No `const` reads one (R-Comptime clause 1, as an extern).
+
+*Monitor:* none new. The interpreter makes a `static` a one-slot raw allocation at its first use, one a thread for `thread`, so `raw` checks each access through it and `data-race` orders them. An `extern static` is C's memory: an opaque address there.
+
+**R-UnsafeScope, new clause 12 (draft), *Unsafe functions*.** A call of an `unsafe fn` is written inside `unsafe`. It is named nowhere else: not as a function value, a `canon`'s argument, `main`, a `#[test]`, an export or a trait's method, since each is a call nobody wrote the promise at. Its body is ordinary code, whose `unsafe` operations take their own blocks. *Monitor:* none: what the caller promises is prose, and a broken promise is found where the body acts on it, by `raw`.
+
+**R-Provenance clauses 1 and 4, amended (draft).** `ptr_addr(p)` is `p`'s address, mark bits included, and carries no allocation: `ptr_from_addr` of it is a foreign pointer. `ptr_cast<U>(p)` is `p` at another pointee, for a `Ptr[foreign] T` only, a Weir region's block being typed once. Both are safe, since they access nothing. *Monitor:* a pointer cast to the type its allocation has keeps it; one at another type is foreign, so an access through it is a `raw` violation under the interpreter, which holds typed slots and no bytes.
+
+**W-Link, amended (draft).** Clause 4: C storage is also an `Atomic` of a number and a non-generic struct whose every field is C storage, laid out in declaration order with C's padding, which Weir's layout is. Clause 5: a result may be `!`. Clause 3: several externs may link one symbol when each parameter and the result are the same type in C; the `weir_…` names are refused by `weir build`, which links the runtime that defines them, and not by the checker, as W-Export clause 2 (§29.4) treats every name another library has. New clause 7, *Through a pointer*: `link *p`, `p` its first parameter, a `Ptr[foreign] u8`, calls the C function at `p` with the rest; it has authority, whatever its row. New built-in `fn_addr(f)`: the address of an export or of a linked extern, safe.
+
+**W-Export, R-ExportRoot, R-ExportType, R-ExportEdge** are §29.4's, without handles, `link host` or views of anything but numbers: what crosses is what W-Link clause 4 passes the other way. An export's root `Panic` ends the process, as `main`'s does, so its panic is an abort; `Throw` and an op that suspends are not the root's to supply. `weir build` defines each export's symbol in the program it links, so C given by `--link-lib` can call back; `weir build --lib` stays §29.12 step 4, and `weirc --library` builds the runtime.
+
+### 30.3 What Rust does, and what it regretted
+
+| Rust | Regret | Here |
+|---|---|---|
+| `static mut X`, used as a place | `&mut X` makes a reference no line asks for: `static_mut_refs` warns since 1.77 and is denied in edition 2024; `&raw mut X` is the replacement, and whether to deprecate `static mut` is an open issue (rust-lang/rust#53639) | the name is an address from the start; a borrow is written `ptr_mut(X)`, in `unsafe` |
+| `static X: AtomicU32`, safe | any function reads and writes process state unseen by its type | clause 3 |
+| an initialiser, `const`-evaluated | `MaybeUninit::zeroed` and `lazy_static`, then `OnceLock`, for what it cannot build | zeros, judged by type; what needs code is made at first use, by the code that owns it |
+| `#[no_mangle] pub extern "C" fn`, safe | a safe crate defines `malloc`: RFC 3325 made it `#[unsafe(no_mangle)]` in 2024 | a collision is an error of the build that sees both names |
+| `unsafe fn` whose body is one `unsafe` block | RFC 2585 split them: `unsafe_op_in_unsafe_fn` warns in 2024 | split from the start |
+| `extern { fn f(); }`, a call unsafe and the declaration not | RFC 3484: `unsafe extern` | already the declaration's (S-Unsafe) |
+| `p as usize`, `p as *mut U` | strict provenance: `ptr.addr()`, `ptr.cast()` | those two |
+| `extern "C" fn(usize)` types, `transmute` from an address | an `Option` for null, a `transmute` per `dlsym` | a declared call through a pointer **[new]**: the signature is written once, where its row is, and no type is added |
+
+### 30.4 What it does to `selfhost/rt`
+
+`heap.weir`'s depot is `extern "C" fn depot_at(size: usize) -> usize link "rt_static_depot" { size -% size }`, `let at = depot_at(size_of::<Depot>()); let d: At<Depot> = At(at);` for one `static DEPOT: Depot;`, 60 times over. Two bugs its streams met, `Some(0)` read from zeros, are clause 1's refusals. `futex(&w.cell, …)` replaces `Word`'s pair of a cell and its address. The runtime's parts, thirteen objects because two may not name `mmap`, are one program. An extern-free `weir check --lib` judges the exports' types, which today `weirc` does in its backend.
+
+### 30.5 Declined
+
+| Asked | Why not |
+|---|---|
+| a safe `static` of an `Atomic` or `Mutex` | clause 3: a row would stop saying what a function shares; a handler's state is where shared state with an owner lives |
+| an initialiser | every static of the runtime starts as zeros, and an enum with an empty first variant says "not made yet" in its type |
+| a function `within` no allocator, a `no_std` | a row without `Alloc` is that already, checked and transitive, and a part that names no `Stdout` cannot reach one |
+| `within signal` | wanted by two handlers; the set of async-signal-safe calls is an atom on externs, a limit of its own to draft with §28's signals |
+| a type for C function pointers | clause 7 gives the call and `fn_addr` the value; a table of typed callbacks has asked for nothing more |
+| inline assembly, `cpuid`, a system call as an instruction | five sequences a backend gives by name (research/selfhost-rt.md §6) |
+| values and items by target | wanted by a second system, not by this one |
+
+### 30.6 Cases
+
+Accept: **A-static-counter** (an `Atomic<u64>` counted from two `par` branches), **A-static-enum-first-empty**, **A-unsafe-fn**, **A-ptr-addr-cast**, **A-link-struct-atomic**, **A-link-shared-symbol**, **A-export-called**. Reject: **R-static-zeros** and **R-static-holds** (W-Static), **R-unsafe-fn-call** and **R-unsafe-fn-value** (R-UnsafeScope), **R-link-symbol** and **R-link-pointer-forms** (W-Link), **R-export-form**, **R-export-root**, **R-export-types**.

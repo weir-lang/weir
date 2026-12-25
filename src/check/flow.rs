@@ -433,6 +433,9 @@ pub(super) struct Flow {
     /// Storage not yet initialised on this path (a `let … = uninit` local, an `&out`
     /// parameter's referent), with the fields set so far (R-Init).
     pub(super) uninit: BTreeMap<usize, BTreeSet<String>>,
+    /// The loans taken below a cursor a loop re-pointed and not written since, by where below
+    /// (`Checker::below_cursor`): kept by a join only where both paths say the same.
+    pub(super) below: BTreeMap<usize, super::loanstate::Below>,
 }
 
 /// Which abort an unwinding path is: its target, the point it leaves through, and whether it
@@ -683,6 +686,8 @@ impl HeadState {
             unwinding: _,
             exits: _,
             abort_why: _,
+            // Only ever dropped on the way to the fixpoint (`head_join`), from the entry's.
+            below: _,
         } = flow;
         HeadState {
             origins: (0..n0).map(|id| origins.get(id).clone()).collect(),
@@ -1131,6 +1136,7 @@ impl Flow {
             exits: _,
             facts,
             uninit,
+            below,
         } = self;
         Flow {
             owned: owned.clone(),
@@ -1142,8 +1148,17 @@ impl Flow {
             owners: owners.clone(),
             uninit: uninit.clone(),
             facts: facts.unstable_only(),
+            below: below.clone(),
             ..Flow::default()
         }
+    }
+    /// Whether loan `l` was taken below the cursor `lp` is written below, and not written since,
+    /// on a path apart from its.
+    pub(super) fn apart_below(&self, l: usize, lp: &super::loanstate::LoanPlace) -> bool {
+        let (Some((x, steps)), Some((y, at))) = (self.below.get(&l), &lp.below) else {
+            return false;
+        };
+        x == y && !super::loanstate::paths_meet(steps, at)
     }
     /// Every holder of node `from` holds `to` instead (a new generation of `from`'s storage),
     /// except the holders in `keep`.
@@ -1174,6 +1189,7 @@ impl Flow {
         keep: &[usize],
     ) {
         self.origins.rename(locals, from, to, keep);
+        self.below.remove(&from);
         let moved: Vec<((usize, usize), Span)> = (self.stores.iter())
             .filter(|((h, o), _)| *o == from && !keep.contains(h))
             .map(|(&k, &s)| (k, s))
@@ -1692,6 +1708,9 @@ pub(super) struct Ctx {
     /// This code writes raw storage no node stands for (R-Footprint clause 7): a closure's
     /// raw writes are the enclosing code's (`note_raw_write`).
     pub(super) raw_writes: bool,
+    /// This code, or a closure it builds, holds an `unsafe` block, which may make a borrow no
+    /// origin follows (`ptr_ref`): what a caller may assume it stores is its signature's.
+    pub(super) unsafe_code: bool,
     /// The locals naming each region identity, for `region_binder` (`RegionLocals`).
     pub(super) region_locals: RefCell<RegionLocals>,
     /// In a `fn` body: its block and the `&mut` parameters whose stores the exit check reports
@@ -2169,6 +2188,7 @@ impl Ctx {
             held_out: _,
             region_writes: _,
             raw_writes: _,
+            unsafe_code: _,
             region_locals: _,
             escaped: _,
         } = self;
@@ -2709,6 +2729,7 @@ impl Ctx {
             held_out: _,
             region_writes: _,
             raw_writes: _,
+            unsafe_code: _,
             region_locals: _,
         } = self;
         PassMark {

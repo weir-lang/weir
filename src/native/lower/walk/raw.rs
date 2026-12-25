@@ -147,6 +147,35 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let rv = Rvalue::PtrFromAddr(a);
                 Ok(Lowered::of(Some(self.temp(MirTy::Ptr, rv)), pty))
             }
+            RawOp::FnAddr => {
+                let ExprKind::Str(sym) = &args[0].kind else {
+                    return Err(Outside::at("`fn_addr` of no symbol", span));
+                };
+                // One no call reaches is declared all the same.
+                let externs = &self.cx.idx.program().externs;
+                if let Some(x) = externs.iter().find(|x| x.symbol() == Some(&**sym)) {
+                    self.cx.instantiate_extern(x)?;
+                }
+                let u8s = Box::new(Ty::Fixed(IntTy::U8));
+                let pty = Ty::Ptr(crate::syntax::FOREIGN_REGION.into(), u8s);
+                Ok(Lowered::of(Some(Operand::Symbol(sym.to_string())), pty))
+            }
+            RawOp::PtrAddr => {
+                let Some((p, ..)) = self.raw_ptr_arg(&args[0])? else {
+                    return Ok(Lowered::of(None, Ty::Never));
+                };
+                let usize_ty = MirTy::Fixed(IntTy::Usize);
+                let a = self.temp(usize_ty, Rvalue::PtrAddr(p));
+                Ok(Lowered::of(Some(a), Ty::Fixed(IntTy::Usize)))
+            }
+            RawOp::PtrCast => {
+                let Some((p, ..)) = self.raw_ptr_arg(&args[0])? else {
+                    return Ok(Lowered::of(None, Ty::Never));
+                };
+                let u = self.subst_ty(&targs[0].0);
+                let pty = Ty::Ptr(crate::syntax::FOREIGN_REGION.into(), Box::new(u));
+                Ok(Lowered::of(Some(p), pty))
+            }
             RawOp::PtrTag | RawOp::PtrTagOf | RawOp::PtrIsNull => {
                 let Some((p, pointee, pty)) = self.raw_ptr_arg(&args[0])? else {
                     return Ok(Lowered::of(None, Ty::Never));

@@ -171,6 +171,8 @@ pub fn impl_assoc_args(
 fn const_clause(name: &ast::Ident, ty: &ast::Ty, value: &ast::Expr) -> ast::Fn {
     ast::Fn {
         evaluable: crate::syntax::Evaluable::Implied,
+        is_unsafe: false,
+        export: None,
         name: name.clone(),
         tparams: Vec::new(),
         recv: None,

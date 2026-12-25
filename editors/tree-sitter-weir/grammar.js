@@ -332,6 +332,8 @@ module.exports = grammar({
       $.enum_item,
       $.function_item,
       $.extern_item,
+      $.export_item,
+      $.static_item,
       $.handler_item,
       $.trait_item,
       $.impl_item,
@@ -341,7 +343,7 @@ module.exports = grammar({
     ),
 
     // `#[test]`, `#[builtin]`, `#[on_abort = f]`, `#[inline]`, `#[inline(always)]`,
-    // `#[inline(never)]`, several an item or member (surface.md §3); weir's S-Inline judges a
+    // `#[inline(never)]`, `#[thread_local]`, several an item or member (surface.md §3); weir's S-Inline judges a
     // hint's place and argument, so any word parses here.
     attribute_item: $ => seq(
       '#',
@@ -349,6 +351,8 @@ module.exports = grammar({
       choice(
         alias('test', $.identifier),
         alias('builtin', $.identifier),
+        alias('thread_local', $.identifier),
+        alias('cold', $.identifier),
         seq(alias('on_abort', $.identifier), '=', field('value', $.identifier)),
         seq(
           alias('inline', $.identifier),
@@ -545,6 +549,8 @@ module.exports = grammar({
       optional($.visibility_modifier),
       // `const fn`: another package's `const` may call it (core.md R-Comptime clause 8).
       optional('const'),
+      // Its calls are written inside `unsafe` (core.md R-UnsafeScope clause 12).
+      optional('unsafe'),
       $._function_head,
       field('body', $.block),
     ),
@@ -677,8 +683,36 @@ module.exports = grammar({
       ),
     ),
 
+    // `static NAME: T;`, storage of the process or each thread; `extern static`, C's (W-Static).
+    static_item: $ => seq(
+      repeat($.attribute_item),
+      optional($.visibility_modifier),
+      optional('extern'),
+      'static',
+      field('name', $.identifier),
+      ':',
+      field('type', $._type),
+      optional($.extern_link),
+      ';',
+    ),
+
     // `link "sym"`: the C symbol the extern binds; with no row before it, its row is `{}` (W-Link).
-    extern_link: $ => seq('link', field('symbol', $.string_literal)),
+    extern_link: $ => seq('link', choice(
+      field('symbol', $.string_literal),
+      // `link *p`: the C function at the address `p`, the first parameter, is.
+      seq('*', field('pointer', $.identifier)),
+    )),
+
+    // `export "C" fn f(…) { … }`: a function C calls by name (W-Export).
+    export_item: $ => seq(
+      repeat($.attribute_item),
+      optional($.visibility_modifier),
+      'export',
+      field('abi', $.string_literal),
+      $._function_head,
+      optional($.extern_link),
+      field('body', $.block),
+    ),
 
     handler_item: $ => seq(
       repeat($.attribute_item),

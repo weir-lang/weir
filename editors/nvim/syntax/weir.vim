@@ -101,7 +101,7 @@ exe 'syn match weirBuiltin "\%(\.\)\@<!\<\%(' . join(s:builtins, '\|') . '\)\ze\
 unlet s:builtins
 
 " Keywords
-syn keyword weirItem        effect limit struct enum fn extern link handler trait impl type use as op drop finally cont for pub const canon comptime dyn test builtin inline
+syn keyword weirItem        effect limit struct enum fn extern export static thread thread_local cold link handler trait impl type use as op drop finally cont for pub const canon comptime dyn test builtin inline
 syn keyword weirConditional if else match
 syn keyword weirRepeat      loop while
 syn keyword weirStatement   let with requires ensures where uninit return break continue resume cancel destroy discard forget new shield within unsafe par in is on_abort wrapping move
@@ -113,7 +113,7 @@ syn keyword weirSelf        self Self
 syn keyword weirBuiltinType Unit Int Bool Str Bytes Cont Queue Box Ref Ptr Mem Slice Gen Rc Arc Arena Tracked Pool Waker Fd Group Atomic Mutex Slots Simd Mask Array Fn FnMut
 syn keyword weirBuiltinType char i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64
 syn keyword weirConstant    Some None Ok Err Relaxed Acquire Release AcqRel SeqCst
-syn keyword weirBuiltin     alloc_raw resize_raw realloc_raw ptr_offset ptr_align_offset ptr_tag ptr_tag_of ptr_null ptr_is_null ptr_from_addr ptr_read ptr_write ptr_ref ptr_mut ptr_slice ptr_slice_mut slice_ptr ptr_copy ptr_move free_raw destroy_raw bytes_storage mem_ptr mem_into_ptr mem_from_ptr layout_of layout_array layout_new char_from_u32_unchecked size_of align_of
+syn keyword weirBuiltin     alloc_raw resize_raw realloc_raw ptr_offset ptr_align_offset ptr_tag ptr_tag_of ptr_null ptr_is_null ptr_from_addr ptr_addr ptr_cast fn_addr ptr_read ptr_write ptr_ref ptr_mut ptr_slice ptr_slice_mut slice_ptr ptr_copy ptr_move free_raw destroy_raw bytes_storage mem_ptr mem_into_ptr mem_from_ptr layout_of layout_array layout_new char_from_u32_unchecked size_of align_of
 
 syn match   weirOperator    "[-+*]%\|->\|=>\|[=<>]=\|[<>!&*|^+=-]"
 

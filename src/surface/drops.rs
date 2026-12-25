@@ -62,7 +62,7 @@ pub fn elaborate(
     let fns = prog.fns.iter().enumerate().skip(done.fns);
     for (i, f) in fns.filter(|(_, f)| user(f.span)) {
         let body = pass.body(&f.tparams, &f.caps, &f.body, |elab| {
-            if f.name == "main" || f.test {
+            if f.is_root() {
                 elab.push_root_caps(&f.caps);
             } else {
                 elab.push_cap_params(&f.caps, Target::Boundary);

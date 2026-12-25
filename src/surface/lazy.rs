@@ -170,10 +170,10 @@ pub(crate) fn lazy_use(module: &[String], key: &[String]) -> Option<&'static str
 pub(crate) fn prelude_names(iface: &str) -> impl Iterator<Item = (&str, &str, bool)> {
     (iface.lines())
         .filter_map(|l| {
-            (l.strip_prefix("pub fn ")
-                .or_else(|| l.strip_prefix("pub const fn ")))
-            .map(|r| (r, false))
-            .or_else(|| l.strip_prefix("pub const ").map(|r| (r, true)))
+            let l = l.strip_prefix("pub ")?;
+            let (konst, l) = l.strip_prefix("const ").map_or((false, l), |r| (true, r));
+            let l = l.strip_prefix("unsafe ").unwrap_or(l);
+            (l.strip_prefix("fn ").map(|r| (r, false))).or(konst.then_some((l, true)))
         })
         .filter_map(|(rest, konst)| {
             let (ty, rest) = rest.split_once("__")?;

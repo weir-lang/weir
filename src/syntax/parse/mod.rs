@@ -139,6 +139,7 @@ pub(super) enum ItemKw {
     Enum,
     Fn,
     Extern,
+    Static,
     Handler,
     Const,
     Canon,

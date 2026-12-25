@@ -92,6 +92,7 @@ mod sched;
 mod shared;
 mod simd;
 mod slots;
+mod statics;
 mod storage;
 mod sync;
 mod trace;
@@ -1522,6 +1523,12 @@ struct M<'a, 'p, 't> {
     statics: std::collections::HashMap<Vec<u8>, Id>,
     /// The cell of each static a borrow named (`array::static_place`), under the same rule.
     static_cells: std::collections::HashMap<object::Static<'p>, Id>,
+    /// The storage of each `static` item, by name and, where each thread has its own, thread
+    /// (`statics.rs`), and the region that holds them, which no owner releases.
+    static_raws: std::collections::HashMap<(&'p str, Option<Thread>), Id>,
+    static_region: Option<Id>,
+    /// By the address `ptr_cast` left of it, each pointer cast to another type, and its own.
+    casts: std::collections::HashMap<usize, (Id, usize, Ty)>,
     /// A run under the compile-time root (`eval_const`), where an `extern` call stops the run
     /// (R-Comptime clause 5).
     comptime: bool,
@@ -2036,6 +2043,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             array_views: std::collections::HashMap::new(),
             statics: std::collections::HashMap::new(),
             static_cells: std::collections::HashMap::new(),
+            static_raws: std::collections::HashMap::new(),
+            static_region: None,
+            casts: std::collections::HashMap::new(),
             comptime: setup.comptime,
             cancel: setup.cancel,
             reserve,
@@ -3678,6 +3688,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Then::Extern(x) => {
                 if self.comptime {
                     return Err(Stop::Foreign(x.name.clone()));
+                }
+                if x.as_static().is_some() {
+                    return Ok(Mode::Ret(self.static_addr(x)?));
                 }
                 let (env, cells) = self.bind_params(None, &x.params, vals)?;
                 self.row_extern(x)?;

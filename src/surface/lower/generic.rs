@@ -47,6 +47,8 @@ pub fn each_fn(h: &ast::Handler) -> Option<ast::Fn> {
     let cl = generic_clause(h)?;
     Some(ast::Fn {
         evaluable: crate::syntax::Evaluable::Implied,
+        is_unsafe: false,
+        export: None,
         name: h.name.clone(),
         tparams: cl.tparams.clone(),
         recv: None,

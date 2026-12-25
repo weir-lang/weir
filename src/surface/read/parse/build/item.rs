@@ -30,6 +30,7 @@ impl<'s> Builder<'s> {
                 | SyntaxKind::Fn
                 | SyntaxKind::BuiltinType
                 | SyntaxKind::Extern
+                | SyntaxKind::Static
                 | SyntaxKind::Handler
                 | SyntaxKind::Trait
                 | SyntaxKind::Impl
@@ -117,6 +118,9 @@ impl<'s> Builder<'s> {
             SyntaxKind::Impl => Some(
                 "an `impl` block, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own; write it before the method it is for",
             ),
+            SyntaxKind::Static => Some(
+                "a `static`, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own",
+            ),
             _ => Some(CONST),
         };
         if let Some(why) = refusal {
@@ -130,6 +134,7 @@ impl<'s> Builder<'s> {
             SyntaxKind::Enum => ItemKind::Enum(self.enum_decl(n)),
             SyntaxKind::Fn => ItemKind::Fn(self.fn_decl(n)),
             SyntaxKind::Extern => ItemKind::Extern(self.extern_decl(n)),
+            SyntaxKind::Static => ItemKind::Extern(self.static_decl(n)),
             SyntaxKind::Handler => ItemKind::Handler(self.handler_decl(n)),
             SyntaxKind::Trait => ItemKind::Trait(self.trait_decl(n)),
             SyntaxKind::Impl => ItemKind::Impl(self.impl_decl(n)),
@@ -147,8 +152,8 @@ impl<'s> Builder<'s> {
             Child::Token(t) if t.is_trivia() => None,
             Child::Token(t) => Some(t.lo),
             Child::Node(a) if a.kind == SyntaxKind::ItemAttr => {
-                let inline = a.tokens().nth(2).map(|t| self.text(t)) == Some("inline");
-                (!inline).then_some(a.lo)
+                let hint = a.tokens().nth(2).map(|t| self.text(t));
+                (!matches!(hint, Some("inline" | "cold"))).then_some(a.lo)
             }
             Child::Node(m) => Some(m.lo),
         });
@@ -502,6 +507,9 @@ impl<'s> Builder<'s> {
                 true => crate::syntax::Evaluable::Declared,
                 false => crate::syntax::Evaluable::Implied,
             },
+            is_unsafe: self.has_kw(n, "unsafe"),
+            export: (self.has_kw(n, "export"))
+                .then(|| self.extern_link(n).unwrap_or_else(|| name.name.clone())),
             name,
             tparams,
             recv,
@@ -534,9 +542,6 @@ impl<'s> Builder<'s> {
         let row = n
             .child_node(SyntaxKind::ExternRow)
             .map(|r| self.qual_names_in(r));
-        let link = (n.child_node(SyntaxKind::ExternLink))
-            .and_then(|l| l.tokens().find(|t| t.kind == TokenKind::Str))
-            .map(|t| crate::syntax::decode_str(unquote(self.text(t))).unwrap_or_default());
         let body = (n.child_nodes())
             .find(|c| matches!(c.kind, SyntaxKind::Block | SyntaxKind::Skipped))
             .map(|b| self.block(b));
@@ -546,8 +551,35 @@ impl<'s> Builder<'s> {
             params,
             ret,
             row,
-            link,
+            link: self.extern_link(n),
+            through: (n.child_node(SyntaxKind::ExternLink))
+                .and_then(|l| l.tokens().find(|t| t.kind == TokenKind::Ident))
+                .map(|t| self.ident_tok(t)),
+            storage: None,
             body,
+        }
+    }
+
+    fn extern_link(&self, n: &Node) -> Option<String> {
+        (n.child_node(SyntaxKind::ExternLink))
+            .and_then(|l| l.tokens().find(|t| t.kind == TokenKind::Str))
+            .map(|t| crate::syntax::decode_str(unquote(self.text(t))).unwrap_or_default())
+    }
+
+    fn static_decl(&self, n: &Node) -> Extern {
+        Extern {
+            abi: Abi::C,
+            name: self.first_ident(n),
+            params: Vec::new(),
+            ret: n.child_node(SyntaxKind::Ty).map(|t| self.ty(t)),
+            row: None,
+            link: self.extern_link(n),
+            through: None,
+            storage: Some(Storage {
+                thread: n.has_attr(self.src, ItemAttr::ThreadLocal),
+                external: self.has_kw(n, "extern"),
+            }),
+            body: None,
         }
     }
 

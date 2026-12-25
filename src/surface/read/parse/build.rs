@@ -161,7 +161,7 @@ impl<'s> Builder<'s> {
     /// known form is an `S-Inline` error at its attribute.
     fn hint(&self, n: &Node, refusal: Option<&str>) -> Hint {
         let mut taken: Hint = None;
-        for (_, a) in n.attrs(self.src).filter(|(k, _)| *k == ItemAttr::Inline) {
+        for (_, a) in n.attrs(self.src).filter(|(k, _)| k.is_hint()) {
             let at = a.span(self.file);
             let written = a.text(self.src);
             let written = written.trim();
@@ -172,7 +172,7 @@ impl<'s> Builder<'s> {
             let err = |msg: String| SurfaceError::new(SRule::Inline, at, msg);
             let e = match (InlineHint::from_name(&form), taken, refusal) {
                 (None, ..) => err(format!(
-                    "`{written}` is no inline hint: write `#[inline]` (a hint to inline its calls), `#[inline(always)]` (inline every call) or `#[inline(never)]` (inline none)"
+                    "`{written}` is no inline hint: write `#[inline]` (a hint to inline its calls), `#[inline(always)]` (inline every call), `#[inline(never)]` (inline none) or `#[cold]` (seldom called)"
                 )),
                 (Some(_), Some((first, _)), _) => err(format!(
                     "`{written}` after `#[{}]`: a function, method or clause takes one inline hint",

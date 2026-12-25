@@ -3,7 +3,7 @@
 //~ ERROR W-Name @12
 //~ ERROR R-Escape @13
 //~ UNCHECKED ill-formed
-fn f(p: &mut &&Int, q: &&Int) -> Unit { () }
+fn f(p: &mut &&Int, q: &&Int) -> Unit { *p = q; }
 fn main() -> Int {
     let x = 1;
     let r = &x;

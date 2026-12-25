@@ -62,6 +62,12 @@ impl<'a> BodyLowerer<'a> {
         {
             return self.lower_const_use(core, span, expected);
         }
+        // A `static`'s name is its address.
+        if let Some(core) = resolved_item.as_deref()
+            && self.env.decls.is_static(core)
+        {
+            return self.lower_fn_call(core, None, None, &[], span, expected);
+        }
         self.use_cap(&id.name, id.span);
         if let Some(b) = self.reflect_binder(&id.name) {
             let (target, field) = (b.target(), b.field);
@@ -237,6 +243,9 @@ impl<'a> BodyLowerer<'a> {
         if let Some(last) = self.resolve_item_path(path) {
             if self.env.decls.has_const(&last.name) {
                 return self.lower_const_use(&last.name, span, expected);
+            }
+            if self.env.decls.is_static(&last.name) {
+                return self.lower_fn_call(&last.name, None, None, &[], span, expected);
             }
             let name = last.name.clone();
             let span_last = last.span;

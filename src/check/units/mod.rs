@@ -7,6 +7,7 @@ use super::*;
 
 pub(super) mod bodies;
 pub(super) mod consts;
+pub(crate) mod ctypes;
 pub(super) mod declarations;
 pub(super) mod declared;
 pub(super) mod driver;

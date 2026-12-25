@@ -120,6 +120,22 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
+    /// The number `ptr_addr` answers for slot `k` of `a`: `ptr_addr`'s model, which says what
+    /// alignment does, past a part of the address space each block has to itself.
+    fn numbered(&self, a: Id, k: usize) -> usize {
+        match a {
+            NO_ALLOC => 0,
+            FOREIGN_ALLOC => k,
+            _ => {
+                let mut b = self.raw[a].storage.map_or(a, |l| l.block);
+                while let Some(Over::Lease(l)) = self.raw[b].block.as_ref().map(|k| k.over) {
+                    b = l.block
+                }
+                ((b + 1) << 32).wrapping_add(self.ptr_addr(a, k))
+            }
+        }
+    }
+
     fn raw_writable(&self, a: Id, op: &str) -> R<()> {
         if self.raw[a].read_only {
             return viol(
@@ -473,6 +489,72 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     alloc,
                     index,
                     tag: 0,
+                    past: false,
+                    via: super::alias::UNKNOWN,
+                }))
+            }
+            // An address no other object has: `statics.rs` gives C's storage those above it.
+            RawOp::FnAddr => {
+                let Some(Value::Str(s)) = vals.pop() else {
+                    return ill("`fn_addr` takes a symbol");
+                };
+                let prog = self.idx.program();
+                let links = prog.externs.iter().map(|x| x.symbol());
+                let exports = prog.fns.iter().map(|f| f.export.as_deref());
+                let at = links.chain(exports).position(|x| x == Some(&*s));
+                let Some(at) = at else {
+                    return ill(format!("`fn_addr` of `{s}`, which no extern links"));
+                };
+                Ok(Mode::Ret(Value::Ptr {
+                    alloc: FOREIGN_ALLOC,
+                    index: 1 << 61 | (at << 4),
+                    tag: 0,
+                    past: false,
+                    via: super::alias::UNKNOWN,
+                }))
+            }
+            RawOp::PtrAddr => {
+                let (a, k, tag) = ptr_parts(vals.pop(), name)?;
+                let at = self.numbered(a, k) + tag;
+                Ok(Mode::Ret(Value::Fixed(IntTy::Usize, at as i128)))
+            }
+            // A slot holds a value of one type, so a pointer to another has no allocation here,
+            // only its address; cast back to the slot's type it is the pointer it was.
+            RawOp::PtrCast => {
+                let Some((u, _)) = targs.first() else {
+                    return ill("`ptr_cast` takes its pointee type");
+                };
+                let u = subst_ty_env(u, &env).into_owned();
+                let from = self.point.and_then(|e| match &e.kind {
+                    ExprKind::Call { args, .. } => self.idx.array_elem(args.first()?),
+                    _ => None,
+                });
+                let from = from.map(|t| subst_ty_env(t, &env).into_owned());
+                let p = vals.pop();
+                let (a, k, tag) = ptr_parts(p.clone(), name)?;
+                // Where no check recorded it, only a `static`'s type is known.
+                let from = from.or_else(|| self.static_ty(a).cloned());
+                let from = from.unwrap_or(Ty::Error);
+                let Some(p) = p else {
+                    return ill("`ptr_cast` takes a raw pointer");
+                };
+                let (alloc, index) = match a {
+                    NO_ALLOC => (NO_ALLOC, self.ty_layout(&u).1.max(1)),
+                    _ if from == u => return Ok(Mode::Ret(p)),
+                    FOREIGN_ALLOC => match self.casts.get(&k) {
+                        Some((a, k, t)) if *t == u => (*a, *k),
+                        _ => (FOREIGN_ALLOC, k),
+                    },
+                    _ => {
+                        let at = self.numbered(a, k);
+                        self.casts.insert(at, (a, k, from));
+                        (FOREIGN_ALLOC, at)
+                    }
+                };
+                Ok(Mode::Ret(Value::Ptr {
+                    alloc,
+                    index,
+                    tag,
                     past: false,
                     via: super::alias::UNKNOWN,
                 }))

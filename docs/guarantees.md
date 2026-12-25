@@ -22,28 +22,28 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.1 | `region-liveness` | 139 | 44 | yes | none |
 | 8.2 | `object-liveness` | 281 | 85 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.3 | `linear` | 135 | 55 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.4 | `explicit-drop` | 91 | 32 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.4 | `explicit-drop` | 92 | 33 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.5 | `resume` | 23 | 14 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.6 | `cleanup-escape` | 46 | 20 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.8 | `foreign-unwind` | 16 | 0 | no | none |
-| 8.9 | `receiver-loan` | 176 | 76 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
-| 8.10 | `borrow-liveness` | 300 | 125 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.9 | `receiver-loan` | 177 | 77 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
+| 8.10 | `borrow-liveness` | 301 | 125 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.11 | `cont-capture` | 38 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.12 | `migration` | 203 | 0 | no | none |
 | 8.14 | `ambient` | 163 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.16 | `data-race` | 245 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 86 | 49 | yes | `w4_sound` |
-| 8.19 | `fact` | 184 | 0 | no | none |
-| 8.20 | `raw` | 101 | 0 | no | none |
+| 8.19 | `fact` | 186 | 0 | no | none |
+| 8.20 | `raw` | 104 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 205 | 0 | no | none |
 | 8.23 | `frozen-referent` | 505 | 208 | yes | `w4_sound` |
 | 8.24 | `noalias` | 67 | 9 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 70 | 9 | no | none |
 
-Corpus: 7275 cases, 4547 of them reject cases; 3096 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1593 cases, 1046 of them reject cases, 779 with an `UNCHECKED violation` line; 345 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7324 cases, 4570 of them reject cases; 3104 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1601 cases, 1053 of them reject cases, 781 with an `UNCHECKED violation` line; 348 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 

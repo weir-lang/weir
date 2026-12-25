@@ -506,7 +506,7 @@ with Scope(open()) {
 
 ## Inline hints
 
-**`#[inline]`, `#[inline(always)]` and `#[inline(never)]` are spelled as in Rust, and each is a hint.** They go before a function, a method (inherent, a trait's provided one, an impl's) or a handler's clause, and native code alone reads them: the program checks, runs and tests alike with or without them, and a hint is no part of an interface (design decision 95; idioms §30 says when to write one).
+**`#[inline]`, `#[inline(always)]`, `#[inline(never)]` and `#[cold]` are spelled as in Rust, and each is a hint.** They go before a function, a method (inherent, a trait's provided one, an impl's) or a handler's clause, and native code alone reads them: the program checks, runs and tests alike with or without them, and a hint is no part of an interface (design decision 95; idioms §30 says when to write one).
 
 **Bare `#[inline]` means only "inline this more readily".** In Rust it also makes the body available to other crates; Weir compiles a program, std and its packages as one LLVM module, so every body is available everywhere and the attribute is LLVM's `inlinehint` alone. There is no `#[inline]` to add on a small `pub fn` for a dependent's sake.
 
@@ -552,5 +552,11 @@ handler StdioSim: model for Stdio with Alloc in heap { … }   // the root's, in
 
 fn main() -> Int with Stdio { … }
 ```
+
+**A callback is an `export`, not a function type.** Rust writes `extern "C" fn(usize) -> usize` as a type and hands a function to C as a value of it, and reaches one C hands back with a `transmute` from an address. Weir has no such type: `export "C" fn on_row(…)` is a function with a C symbol, `fn_addr(on_row)` is its address, a `Ptr<u8> in foreign`, and a C function at an address is called through an extern declared once with `link *p`, its signature and row where every other C function's are. An export cannot unwind into C, which Rust turns into an abort at run time: `Throw` in its row is refused (R-ExportRoot), so its body handles it and answers a value.
+
+**An `unsafe fn`'s body is safe code.** Rust let the whole body of an `unsafe fn` do what an `unsafe` block may, so the caller's promise and the body's own claims ran together; RFC 2585 split them, and edition 2024 warns (`unsafe_op_in_unsafe_fn`). In Weir they were never one: a call of an `unsafe fn` takes an `unsafe` block, and so does each raw operation in its body. A trait has no `unsafe` method, and an `unsafe fn` is no value a safe closure parameter can take.
+
+**A `static` is an address, starts as zeros, and has no safe access.** Rust's `static mut X` is used as a place, so `&mut X` makes a reference no line asked for; `static_mut_refs` denies that in edition 2024 and `&raw mut X` is the way round. In Weir `static X: T;` declares the storage and `X` is a `Ptr<T> in foreign` from the start: `unsafe { ptr_mut(X) }` is the only way in. An `Atomic` is no exception, where Rust's `static N: AtomicU32` is shared by any function without its signature saying so: a row that names nothing shares nothing unless an `unsafe` block answers for it. There is no initialiser, `const` evaluation or `LazyLock`: a type whose zeros mislead (`Option`, whose zeros are `Some`) is refused, and an enum whose first variant is empty says "not made yet".
 
 **A handle C must release is linear, not a `Drop`.** rusqlite finalizes a `Statement` and closes a `Connection` in `Drop`, and a `Transaction` dropped without `commit` rolls back, so a forgotten `commit` is a silent rollback and a failed `sqlite3_close` is swallowed. In `examples/ffi/sqlite/` the effect's `Conn` and `Stmt` and the program's `Tx` are `linear`: leaving out a `finalize`, the `close` or a `commit` is ``error[R-Linear]: linear value `s: sqlite3::Stmt` is not consumed before its scope ends``, each answering its result code where the program can read it. The rollback an error needs is still automatic: `#[on_abort = rollback]` on `Tx` runs `rollback` when an insert aborts, and only then; a path that ends normally must still `commit` or roll back.

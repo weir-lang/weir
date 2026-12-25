@@ -65,6 +65,9 @@ impl Receiver {
     }
 }
 
+/// A local holding an `&mut` a loop re-pointed, and a path below where it points.
+pub(super) type Below = (usize, Vec<Step>);
+
 /// A place as loans see it: the storage it lies in, its field path there, and the loans it is
 /// reached through.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -80,6 +83,9 @@ pub(super) struct LoanPlace {
     /// Where the borrow it was reached through may lend instead (`Loan::may`), each without the
     /// steps past `depth` (`spots`).
     pub(super) may: BTreeMap<Way, Spot>,
+    /// The local cursor the place is written below, and the steps from where that points
+    /// (`Checker::below_cursor`).
+    pub(super) below: Option<Below>,
 }
 
 /// How a borrow may come to lend another place than its own (`Loan::may`): the node of the

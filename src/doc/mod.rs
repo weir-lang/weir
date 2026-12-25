@@ -865,7 +865,7 @@ fn decl_text(n: &Node, src: &str, cut: Option<u32>) -> String {
         .attrs(src)
         .chain(n.child_nodes().flat_map(|m| m.attrs(src)));
     let mut cuts: Vec<(usize, usize)> = attrs
-        .filter(|(k, _)| *k == ItemAttr::Inline)
+        .filter(|(k, _)| k.is_hint())
         .map(|(_, a)| (a.lo as usize, a.hi as usize))
         .collect();
     n.each_token(&mut |t| {

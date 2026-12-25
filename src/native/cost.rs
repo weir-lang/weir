@@ -145,6 +145,8 @@ enum Unfollowed {
     Closure,
     /// A linked extern's C function, by its symbol.
     Extern(String),
+    /// The C function at an address (`link *p`).
+    Pointer,
     /// A direct call of a symbol that names no instance and no extern.
     Unnamed(String),
     /// A suspending perform of `E.op` whose clause lowering made no instance of.
@@ -156,6 +158,7 @@ impl Unfollowed {
         match self {
             Unfollowed::Closure => format!("a call through a closure value in `{unit}`"),
             Unfollowed::Extern(sym) => format!("extern `{sym}`, called in `{unit}`"),
+            Unfollowed::Pointer => format!("a call of the C function at an address in `{unit}`"),
             Unfollowed::Unnamed(sym) => {
                 format!("a call of `{sym}`, which names no instance, in `{unit}`")
             }
@@ -591,7 +594,9 @@ pub fn report(
     let own: Vec<Vec<AllocSite>> = (0..prog.fns.len())
         .map(|i| alloc_sites(prog, &prog.fns[i], notes_of(i), (&units, &index), sources))
         .collect();
-    let foreign: HashSet<&str> = prog.foreign.iter().map(|f| f.sym.as_str()).collect();
+    let foreign: HashMap<&str, Option<&str>> = (prog.foreign.iter())
+        .map(|f| (f.name.as_str(), f.sym.as_deref()))
+        .collect();
     let edges: Vec<Edges> = (0..prog.fns.len())
         .map(|i| callees(&prog.fns[i], notes_of(i), &index, &foreign))
         .collect();
@@ -829,7 +834,7 @@ fn callees(
     f: &MirFn,
     notes: &[Note],
     index: &HashMap<&str, usize>,
-    foreign: &HashSet<&str>,
+    foreign: &HashMap<&str, Option<&str>>,
 ) -> Edges {
     let mut out = Edges::default();
     let mut unfollowed = Vec::new();
@@ -843,10 +848,11 @@ fn callees(
             Stmt::Call { callee, args, .. } => {
                 match callee {
                     Callee::Fn(n) if index.contains_key(n.as_str()) => name(n),
-                    Callee::Fn(n) if foreign.contains(n.as_str()) => {
-                        unfollowed.push(Unfollowed::Extern(n.clone()));
-                    }
-                    Callee::Fn(n) => unfollowed.push(Unfollowed::Unnamed(n.clone())),
+                    Callee::Fn(n) => unfollowed.push(match foreign.get(n.as_str()) {
+                        Some(Some(sym)) => Unfollowed::Extern(sym.to_string()),
+                        Some(None) => Unfollowed::Pointer,
+                        None => Unfollowed::Unnamed(n.clone()),
+                    }),
                     Callee::Closure(_) => unfollowed.push(Unfollowed::Closure),
                 }
                 args.iter().for_each(|a| fn_addr(a, &mut name));

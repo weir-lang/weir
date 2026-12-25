@@ -18,7 +18,7 @@ use crate::native::mir::{
     ConvertKind, FnRoles, FnShape, ForeignDecl, Inline, InstanceCount, IrFn, LayoutId, LayoutKey,
     LayoutKind, Layouts, LocalId, MainOut, MirFn, MirParam, MirProgram, MirTy, NumTy, Operand,
     OverflowOp, ParVerdict, Place, PlaceElem, RetShape, RtFn, Rvalue, SaturatingOp, Shape, SimdRv,
-    Stmt as MirStmt, TagRead, Terminator, VariantField, VariantLayout,
+    StaticItem, StaticLinkage, Stmt as MirStmt, TagRead, Terminator, VariantField, VariantLayout,
 };
 use crate::prelude::{CpuSet, Feature, Level};
 use crate::syntax::RootEffect;
@@ -100,6 +100,57 @@ const PANIC_OP: &str = "panic";
 const WITH_LOCK_OP: &str = "with_lock";
 
 type Res<T> = Result<T, Outside>;
+
+/// `sym`, a C symbol the program is to define, is no name the C implementation has: the linker
+/// would take the program's for it, in the runtime and in libc itself, with no word (`malloc`).
+/// `extern` declarations of such a name are what links C.
+fn new_symbol(sym: &str, span: Span) -> Res<()> {
+    own_symbol(sym, span)?;
+    if !sym.starts_with('_') && !libc_defines(sym) {
+        return Ok(());
+    }
+    let msg = format!(
+        "defining `{sym}` for C: the C library has that name, and its own calls and the runtime's would reach the program's; give it another by `link \"…\"`"
+    );
+    Err(Outside::at(msg, span))
+}
+
+/// Whether libc or libm, which the build links, define `sym`: asked of the two this process has.
+#[cfg(unix)]
+fn libc_defines(sym: &str) -> bool {
+    use std::ffi::{CString, c_char, c_void};
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    // Those glibc links into each program, which its shared library does not list.
+    if matches!(sym, "atexit" | "at_quick_exit" | "pthread_atfork") {
+        return true;
+    }
+    let default = if cfg!(target_os = "macos") {
+        std::ptr::without_provenance_mut(-2isize as usize)
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: `RTLD_DEFAULT` searches the loaded libraries for a NUL-terminated name.
+    CString::new(sym).is_ok_and(|s| !unsafe { dlsym(default, s.as_ptr()) }.is_null())
+}
+
+#[cfg(not(unix))]
+fn libc_defines(_: &str) -> bool {
+    false
+}
+
+/// `sym`, a C symbol the program names, is none of the runtime's, which the build links beside
+/// it: no verdict, since what a program is linked with is its build's (W-Link clause 3).
+fn own_symbol(sym: &str, span: Span) -> Res<()> {
+    if !sym.starts_with("weir_") {
+        return Ok(());
+    }
+    let msg = format!(
+        "`link \"{sym}\"`: `weir_…` are the symbols of the runtime `weir build` links into every program"
+    );
+    Err(Outside::at(msg, span))
+}
 
 fn outside(what: impl std::fmt::Display, span: Span) -> Outside {
     Outside::at(what.to_string(), span)
@@ -591,6 +642,7 @@ pub fn lower<'a>(
         hframes: HashMap::new(),
         pars: Vec::new(),
         foreign: Vec::new(),
+        statics: Vec::new(),
         drop_memo: RefCell::default(),
         by_name: RefCell::default(),
         variant_at: RefCell::default(),
@@ -689,10 +741,21 @@ pub fn lower<'a>(
     };
     let main_sym = cx.instantiate_fn(main_decl, &[], &main_caps, spec)?;
     let entry = if foreign {
-        cx.root_entry(main_decl, &main_sym, &main_caps, main_ret)?
+        cx.root_entry(main_decl, &main_sym, &main_caps, main_ret, None)?
     } else {
         main_sym.clone()
     };
+    for f in &idx.program().fns {
+        if let Some(sym) = &f.export {
+            cx.export(f, sym)?;
+        }
+    }
+    // Storage with a C name is C's to reach whether or not the program does.
+    for x in &idx.program().externs {
+        if (x.as_static()).is_some_and(|(s, _)| !s.external && s.sym.is_some()) {
+            cx.instantiate_extern(x)?;
+        }
+    }
     cx.build_dyn()?;
     let mut fns = std::mem::take(&mut cx.fns);
     bytes_args_in_locals(&mut fns);
@@ -749,6 +812,7 @@ pub fn lower<'a>(
         main_exit_idx,
         pars: cx.pars,
         foreign: cx.foreign,
+        statics: cx.statics,
         instances,
         reached,
         authority: cx.authority,
@@ -1263,6 +1327,7 @@ struct LowerCtx<'a, 'p> {
     pars: Vec<ParVerdict>,
     /// The C symbols linked externs call, in lowering order.
     foreign: Vec<ForeignDecl>,
+    statics: Vec<StaticItem>,
     /// `needs_destroy_call`/`has_arena_owner` by region-stripped type: asked at every read; and
     /// `uninhabited`, asked at every binding.
     drop_memo: RefCell<HashMap<(Ty, DropQuery), bool>>,
@@ -2184,19 +2249,61 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         if let Some(sym) = self.instances.get(&key) {
             return Ok(sym.clone());
         }
-        if let Some(sym) = &ext.link {
+        let externs = &self.idx.program().externs;
+        if let Some(def) = ext.defined_in(externs) {
+            return self.instantiate_extern(def);
+        }
+        if let Some((s, t)) = ext.as_static() {
+            let sym = match &s.sym {
+                Some(sym) => {
+                    match s.external {
+                        true => own_symbol(sym, ext.span)?,
+                        false => new_symbol(sym, ext.span)?,
+                    }
+                    // C's storage may have several names here, and one definition there.
+                    if self.statics.iter().any(|s| s.sym == *sym) {
+                        return Ok(sym.clone());
+                    }
+                    sym.clone()
+                }
+                None => self.fresh_sym(&format!("static.{}", ext.name)),
+            };
+            let mty = self.mir_ty(t, ext.ret_span)?;
+            let (size, align) = self.layouts.type_layout(mty);
+            self.statics.push(StaticItem {
+                sym: sym.clone(),
+                // An empty one has an address of its own too.
+                size: size.max(1),
+                align,
+                thread: s.thread,
+                linkage: match (s.external, &s.sym) {
+                    (true, _) => StaticLinkage::External,
+                    (false, Some(_)) => StaticLinkage::Defined,
+                    (false, None) => StaticLinkage::Internal,
+                },
+            });
+            self.instances.insert(key, sym.clone());
+            return Ok(sym);
+        }
+        if ext.link.is_some() {
+            let sym = ext.symbol().map(str::to_string);
+            if let Some(sym) = &sym {
+                own_symbol(sym, ext.span)?;
+            }
+            let name = self.fresh_sym("c");
             let mut params = Vec::with_capacity(ext.params.len());
             for p in &ext.params {
                 params.push(self.c_pass(&p.ty, p.ty_span)?);
             }
             let ret = self.c_pass(&ext.ret, ext.ret_span)?;
             self.foreign.push(ForeignDecl {
-                sym: sym.clone(),
+                name: name.clone(),
+                sym,
                 ret,
                 params,
             });
-            self.instances.insert(key, sym.clone());
-            return Ok(sym.clone());
+            self.instances.insert(key, name.clone());
+            return Ok(name);
         }
         let sym = self.fresh_sym(&format!("ext.{}", ext.name));
         self.instances.insert(key, sym.clone());
@@ -2399,6 +2506,26 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         Ok(sym)
     }
 
+    /// Lowers export `f`, which C calls by `sym`: its capabilities are the root's, as `main`'s.
+    fn export(&mut self, f: &'p FnDecl, sym: &str) -> Res<()> {
+        new_symbol(sym, f.span)?;
+        let caps = (f.caps.iter())
+            .map(|cp| match RootEffect::from_name(&cp.effect) {
+                Some(e) => Ok(CapId::Root(e)),
+                None => self.root_linked(cp),
+            })
+            .collect::<Res<Vec<_>>>()?;
+        let spec = CallSpec {
+            reg_args: vec![(AMBIENT.to_string(), HEAP_REG.to_string())],
+            ..CallSpec::default()
+        };
+        let inner = self.instantiate_fn(f, &[], &caps, spec)?;
+        let ret = self.mir_ty(&f.ret, f.ret_span)?;
+        self.mark_fn(sym, FnRoles::EXPORT);
+        self.root_entry(f, &inner, &caps, ret, Some(sym))?;
+        Ok(())
+    }
+
     /// What the native root supplies `main`'s capability `cp` of a foreign effect (W-Root clause
     /// 6): its effect's `link` handler, fieldless and not generic, over the root's own
     /// capabilities, as `root_entry` installs it. The model is never the root's natively.
@@ -2440,23 +2567,44 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     /// passes them), around one call of `main`, then runs the handler's `finally` if any. A
     /// clause is called directly from where `main` performs, so a perform is a call of its
     /// linked symbol after inlining (research/ffi.md §6 E1).
+    ///
+    /// With `c`, the entry is what C calls an export by instead: `c` is its symbol, its
+    /// parameters are the export's own, and nothing unwinds out of it, the root's `Panic` and
+    /// `Fatal` ending the process.
     pub(super) fn root_entry(
         &mut self,
         main: &FnDecl,
         main_sym: &str,
         caps: &[CapId],
         ret: MirTy,
+        c: Option<&str>,
     ) -> Res<String> {
-        let sym = self.fresh_sym("root");
+        let sym = match c {
+            Some(c) => c.to_string(),
+            None => self.fresh_sym("root"),
+        };
         let env = UnitEnv {
             at: main.span,
             ..UnitEnv::default()
         };
-        let mut fb = FnBuilder::for_unit(self, sym.clone(), ret, FnShape::Fallible, env);
-        let mut args = Vec::with_capacity(caps.len());
+        let params = match c {
+            Some(_) => (main.params.iter())
+                .map(|p| self.mir_ty(&p.ty, p.ty_span))
+                .collect::<Res<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        let shape = FnShape::fallible_if(c.is_none());
+        let mut fb = FnBuilder::for_unit(self, sym.clone(), ret, shape, env);
+        let params: Vec<Operand> = (params.into_iter())
+            .map(|t| Operand::local(fb.add_param(t), t))
+            .collect();
+        let mut args = Vec::with_capacity(caps.len() + params.len());
         let mut installed = Vec::new();
         for cid in caps {
-            let param = Operand::local(fb.add_param(MirTy::Ptr), MirTy::Ptr);
+            let param = match c {
+                Some(_) => Operand::NullPtr,
+                None => Operand::local(fb.add_param(MirTy::Ptr), MirTy::Ptr),
+            };
             let CapId::User(inst) = cid else {
                 args.push(param);
                 continue;
@@ -2477,6 +2625,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             args.push(Operand::local(frame_ptr, MirTy::Ptr));
             installed.push((hdecl, inst, frame_ptr));
         }
+        args.extend(params);
         let (dst, unw) = fb.call_fallible(ret, Callee::Fn(main_sym.to_string()), args);
         // Innermost first, as nested `with`s end; `main`'s unwind runs them too.
         for (hdecl, inst, frame_ptr) in installed.into_iter().rev() {

@@ -180,7 +180,7 @@ pub fn text(prog: &Index<'_>, about: &About<'_>, opts: BuildOpts<'_>, built: &Bu
     };
     let linked: Vec<String> = (externs.clone())
         .filter_map(|x| {
-            let sym = x.link.as_ref()?;
+            let sym = x.symbol()?;
             let (name, at) = (shown(sm, &x.name), site(sm, x.span));
             Some(format!("{name} link \"{sym}\" {} at {at}", row(&x.row)))
         })

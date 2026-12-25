@@ -3027,7 +3027,7 @@ def targetOf (p : Program) (c : Ctx) (f : Flow) (os : List Nat) (ty : Option CTy
       else !src.isEmpty && wt.isSome && !ln.base.isEmpty && liesIn l wt
   let gone := gonePast c own
   let own := own.filter (!gone.contains ·)
-  let through := uniq (through ++ own)
+  let through := uniq (through ++ own ++ (gonePast c own).filter isExcl)
   let loanless (x : Nat) : Bool := match (c.locals.getD x default).kind with
     | .referent | .frame | .state => true
     | _ => false
@@ -3291,6 +3291,10 @@ structure Summary where
   writes : List (Nat × Footprint) := []
   /-- The `&mut` parameters behind which it may change a shape (R-Footprint clause 4). -/
   moves : List Nat := []
+  /-- Parameters of a plain type (`plainThroughShared`) it may write through, each with the
+  parameters whose storage what it points to may borrow where the body leaves
+  (`InstSummary::gains`, R-Store clause 4); one absent may come to hold anything. -/
+  gains : List (Nat × List Nat) := []
   /-- Of a generic function's body instance: the type parameters it destroys (`destroys`,
   R-TypeBound clause 9), sorted. -/
   destroys : List String := []
@@ -5769,17 +5773,20 @@ def pointsAt (c : Ctx) (own shapes : List Nat) (x : Nat) : Bool :=
 handed (`handed`, what each argument reaches; `extra`, what it hands besides) through any `&mut`
 argument, so where each one's store lands (`holders`) and past there (`storeReach`) gains it; not
 what the argument itself points at when only it hands that, nor what its storage already points at
-(`again`). -/
+(`again`). Where the callee's summary says which arguments one may come to hold (`gains`,
+`Summary.gains`), no other is stored through it. -/
 def writeBack (tys : List CTy) (holders : List Landed) (oss : List (List Nat))
     (lents : List (Option (List Nat))) (handed : List (List Nat)) (extra : List Nat)
-    (line : Nat) : M Unit := do
+    (line : Nat) (gains : List (Nat × List Nat) := []) : M Unit := do
   let p ← prog
   if extra.isEmpty && handed.all (·.isEmpty) then return
-  let all := uniq (handed.flatten ++ extra)
   for (t, i) in tys.zipIdx do
     if !hasMutBorrow p t then continue
     let c ← getCtx
     let f ← getFlow
+    let handed := handed.zipIdx.map fun (s, j) =>
+      if j != i && (gains.lookup i).any (!·.contains j) then [] else s
+    let all := uniq (handed.flatten ++ extra)
     let (own, shapes) := pointed p c f t (oss.getD i []) (lents.getD i none)
     let onlyHere (o : Nat) : Bool :=
       !extra.contains o && handed.zipIdx.all fun (s, j) => j == i || !s.contains o
@@ -6121,7 +6128,7 @@ may be written into (`holders`: the place an `&mut` lends, or what the argument 
 reborrow `&*a` (R-Loan clause 14), which writes nothing. -/
 def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (exps : List CTy)
     (oss : List (List Nat)) (held : List Nat) (foots : List Footprint) (keeps : List Bool)
-    (cross : Bool) (line : Nat) :
+    (cross : Bool) (line : Nat) (gains : List (Nat × List Nat) := []) :
     M (List Landed × List (Option (List Nat)) × List (List Nat)) := do
   let p ← prog
   -- A program without `&mut` has no operand or instance that may write (`usesMut`).
@@ -6180,7 +6187,7 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
     let l ← newLocal ⟨"loan", .loan, .unit, (← getCtx).level, line⟩ false []
     modifyCtx fun c => { c with loans := c.loans ++ [(l, ln)] }
     handed := handed ++ [o ++ [l]]
-  if cross then writeBack tys holders oss lents handed [] line
+  if cross then writeBack tys holders oss lents handed [] line gains
   return (holders, lents, handed)
 
 /-- R-Store and R-Loan where a function or clause leaves through `exits` (`stored_through`), each
@@ -6551,10 +6558,17 @@ def handsBack (p : Program) (fd : FnDecl) (i : Nat) : Bool :=
       (names fd.ret || holdsCode p (CTy.of fd.ret) ||
         fd.params.zipIdx.any fun (r, j) => j != i && names r.ty && stores r.ty)
 
+/-- `Summary.gains` of a function not checked yet, the top of its summary's order (`optimistic`):
+no plain parameter comes to hold another's storage. -/
+def noGains (p : Program) (fd : FnDecl) : List (Nat × List Nat) :=
+  fd.params.zipIdx.filterMap fun (r, i) =>
+    if plainThroughShared p (CTy.of r.ty) then some (i, []) else none
+
 /-- A call's `&mut` operands (`mutOperands`) with what the callee `fname` writes through each
-argument and whether it keeps the shapes behind it (R-Footprint, its last published summary: a
+argument, whether it keeps the shapes behind it (R-Footprint, its last published summary: a
 parameter it leaves out writes nothing, unless the callee may hand it back, `handsBack`, which
-writes everything), and, under a footprint, what each argument hands over
+writes everything) and what it stores there (`gains`), and, under a footprint, what each argument
+hands over
 (`note_handed`). The call has then taken its operands: the loans its footed `&mut` operands
 reserved are two-phase no longer (`call_args`'s entries go, `two_phase_loans`, decision 7344),
 an outer call's in progress staying (decision 7386). A program without `&mut` has none
@@ -6563,7 +6577,11 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
     (oss : List (List Nat)) (got : List CapInfo) (l : Nat) : M Unit := do
   if !usesMut p then return
   endArgs args
-  let known := ((← get).known.lookup (.body fname)).getD {}
+  let published := (← get).known.lookup (.body fname)
+  let known := published.getD {}
+  let gains := match published, fnDecl p fname with
+    | none, some fd => noGains p fd
+    | _, _ => known.gains
   let back := fun i => match fnDecl p fname with
     | some fd => handsBack p fd i
     | none => false
@@ -6571,7 +6589,7 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
     (known.writes.lookup i).getD (if back i then .all else .none)
   let keeps := (List.range pts.length).map fun i => !known.moves.contains i
   let (_, _, handed) ←
-    mutOperands args tys (some pts) exps oss (got.filterMap (·.node)) foots keeps true l
+    mutOperands args tys (some pts) exps oss (got.filterMap (·.node)) foots keeps true l gains
   storeIntoLent got tys handed l
   if !(← getCtx).foots.isEmpty then
     for ((a, t), (o, i)) in (args.zip tys).zip oss.zipIdx do
@@ -10817,8 +10835,16 @@ def chkFnInst (fuel : Nat) (f : FnDecl) (sigs : List CapSig) : M Summary := do
   let exits := ((← getFlow), [Cause.fixed]) ::
     ((← get).aborted.lookup OUTER).toList.map (·, held (← getCtx).exitWhy)
   let mut handed := res
+  let mut gains := []
   for (id, own) in muts do
-    handed := handed ++ (← storedThrough id own exits f.line)
+    let reached ← storedThrough id own exits f.line
+    handed := handed ++ reached
+    if let some i := params.idxOf? id then
+      if (f.params[i]?).any fun prm => plainThroughShared p (CTy.of prm.ty) then
+        let from_ := (List.range params.length).filter fun j =>
+          let x := params.getD j 0
+          j != i && (x :: fl.reach (fl.orig x)).any reached.contains
+        gains := gains ++ [(i, from_)]
   capsThrough p
   let borrows := (List.range capNodes.length).filter fun i =>
     (capNodes[i]?.map (·.2)).any handed.contains
@@ -10844,7 +10870,7 @@ def chkFnInst (fuel : Nat) (f : FnDecl) (sigs : List CapSig) : M Summary := do
   let moves := (pf.filter (·.moves)).map (·.index)
   -- The type parameters it destroys bound its callers' type arguments (R-TypeBound clause 9).
   let destroys ← unitDestroys p
-  return { borrowsCaps := borrows, loans := exportLoans body.eff capNodes, writes, moves,
+  return { borrowsCaps := borrows, loans := exportLoans body.eff capNodes, writes, moves, gains,
            bounds := sigs.map Bound.exact, aborts := abortFacts body.eff (capNodes.map (·.1)),
            cleanupOn := body.eff.cleanupOn.filterMap (capNodes.map (·.1)).idxOf?, destroys,
            sched := paramFact body.eff.schedWhy (capNodes.map (·.1)) }

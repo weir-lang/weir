@@ -1,0 +1,53 @@
+// surface-only A-static-surface ✅ W-Static: a `static`'s name is its address, an expression of type `Ptr<T> in foreign`, in the module that declares it and as a path; `#[thread_local]` gives each thread its own and `link` a C name
+// `HELD` starts as its first variant; `ptr_cast::<U>` takes its pointee from the call or the type expected.
+//~ OUTCOME value 1312
+use std::buf::{Buf};
+use std::raw::{ptr_addr, ptr_cast, ptr_mut, ptr_ref, ptr_write};
+
+static HITS: Atomic<u64>;
+static SHARED: [u32; 4] link "shared_words";
+#[thread_local]
+static MINE: Mine;
+
+static HELD: Held;
+
+struct Mine {
+    n: Int,
+    on: Bool,
+}
+
+enum Held {
+    Nothing,
+    Device(Buf<u8>),
+}
+
+fn hit() -> u64 {
+    let hits = unsafe { ptr_ref(HITS) };
+    hits.fetch_add(1, SeqCst)
+}
+
+fn mine() -> &mut Mine {
+    unsafe { ptr_mut(MINE) }
+}
+
+fn device() -> &mut Buf<u8> in heap with Alloc in heap {
+    let held = unsafe { ptr_mut(HELD) };
+    if held is Nothing { *held = Device(Buf::from_slice(b"weir")) };
+    match held {
+        Device(b) => b,
+        Nothing => loop {},
+    }
+}
+
+fn main() -> Int with Alloc in heap, Panic {
+    hit();
+    mine().n += 100;
+    mine().on = true;
+    device().push(b'!');
+    let words: Ptr<u32> in foreign = ptr_cast(SHARED);
+    let same = ptr_addr(words) == ptr_addr(SHARED);
+    unsafe { ptr_write(ptr_cast::<[u32; 4]>(words), [0, 7, 0, 0]) };
+    let w = unsafe { ptr_ref(SHARED) };
+    let n = if mine().on && same { mine().n } else { 0 };
+    n * 10 + hit().wrap::<Int>() * 300 + Int::from(w[1]) + device().len().wrap::<Int>()
+}

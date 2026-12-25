@@ -10,6 +10,9 @@ fn type_keyword(name: &str) -> bool {
     name == "Self" || type_word(name)
 }
 
+/// Why no method of a trait is `unsafe`.
+const TRAIT_UNSAFE: &str = "a trait's method takes no `unsafe`: it is called through the trait, by code that sees no promise to answer for; write an `unsafe fn` of the type's own `impl`";
+
 /// The attributes written after a handler's `:`.
 const HANDLER_ATTRS: &[&str] = &[
     "shared", "strict", "cross", "fix", "destruct", "link", "model",
@@ -22,7 +25,7 @@ impl<'s> Parser<'s> {
             self.member(Self::recover_top, |p| {
                 // A hint is the typed view's to refuse (S-Inline), so the rest is judged.
                 let at = p.span();
-                if p.attrs(false)?.iter().any(|&a| a != ItemAttr::Inline) {
+                if p.attrs(false)?.iter().any(|&a| !a.is_hint()) {
                     return p.err(at, "a `use` takes no attribute");
                 }
                 p.use_decl()?;
@@ -95,16 +98,16 @@ impl<'s> Parser<'s> {
         while self.is_sym(Sym::Hash) && self.is_sym_at(1, Sym::LBracket) {
             let name = self.word_at(2);
             let taken = ItemAttr::from_name(name)
-                .filter(|a| !member || matches!(a, ItemAttr::Inline | ItemAttr::Builtin));
+                .filter(|a| !member || a.is_hint() || *a == ItemAttr::Builtin);
             let Some(a) = taken else {
                 self.bump();
                 self.bump();
                 let takes = match member {
                     false => {
-                        "an item takes `#[test]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[on_abort = f]`"
+                        "an item takes `#[test]`, `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]`, `#[on_abort = f]` or `#[thread_local]`"
                     }
                     true => {
-                        "a method or a clause takes `#[inline]`, `#[inline(always)]` or `#[inline(never)]`"
+                        "a method or a clause takes `#[inline]`, `#[inline(always)]`, `#[inline(never)]` or `#[cold]`"
                     }
                 };
                 return match ItemAttr::from_name(name) {
@@ -113,7 +116,7 @@ impl<'s> Parser<'s> {
                     None => self.err_here(format!("unknown attribute `{name}`: {takes}")),
                 };
             };
-            if a != ItemAttr::Inline && seen.contains(&a) {
+            if !a.is_hint() && seen.contains(&a) {
                 let at = self.span();
                 self.bump();
                 self.bump();
@@ -164,16 +167,29 @@ impl<'s> Parser<'s> {
         self.word_at(n) == "use"
     }
 
+    /// `[const] [unsafe]` before a `fn`, which its node keeps.
+    fn fn_marks(&mut self) {
+        let promised = |p: &Self, n| p.word_at(n) == "unsafe" && p.word_at(n + 1) == "fn";
+        if self.is_kw("const") && (self.word_at(1) == "fn" || promised(self, 1)) {
+            self.bump_kw();
+        }
+        if promised(self, 0) {
+            self.bump_kw();
+        }
+    }
+
     pub(super) fn item(&mut self) -> PResult<SyntaxKind> {
         let attrs = self.attrs(false)?;
         let builtin = attrs.contains(&ItemAttr::Builtin);
         let public = self.eat_kw("pub");
         // `const fn` (R-Comptime clause 8): the `const` stays in the item's node.
-        if self.is_kw("const") && self.word_at(1) == "fn" {
-            self.bump_kw();
-        }
+        self.fn_marks();
         if attrs.contains(&ItemAttr::OnAbort) && !self.is_kw("struct") {
             return self.err_here("`#[on_abort = …]` applies only to struct declarations");
+        }
+        let storage = self.is_kw("static") || self.is_kw("extern") && self.word_at(1) == "static";
+        if attrs.contains(&ItemAttr::ThreadLocal) && !storage {
+            return self.err_here("`#[thread_local]` applies only to a `static`");
         }
         if builtin {
             // `#[builtin]` (surface.md §3 "Built-in declarations"): a bodiless `fn`, a `type`, a
@@ -231,6 +247,27 @@ impl<'s> Parser<'s> {
                 }
                 (SyntaxKind::Fn, |p| p.fn_decl(false, false))
             }
+            "export" => {
+                self.bump_kw();
+                if self.peek().text(self.src) != "\"C\"" {
+                    return self.expected("the ABI string `\"C\"` after `export`");
+                }
+                self.bump();
+                if !self.is_kw("fn") {
+                    return self.expected("`fn` after `export \"C\"`");
+                }
+                (SyntaxKind::Fn, |p| {
+                    p.fn_head(false, false)?;
+                    p.extern_link(false)?;
+                    p.body()
+                })
+            }
+            "static" | "extern" if storage => {
+                if self.is_kw("extern") {
+                    self.bump_kw();
+                }
+                (SyntaxKind::Static, Self::static_decl)
+            }
             "extern" => {
                 // `extern "C" fn name`.
                 if !public {
@@ -250,7 +287,7 @@ impl<'s> Parser<'s> {
             }
             _ => {
                 return self.expected(
-                    "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `handler`, `trait`, `impl` or `const`)",
+                    "an item (`effect`, `limit`, `struct`, `enum`, `fn`, `extern`, `export`, `static`, `handler`, `trait`, `impl` or `const`)",
                 );
             }
         };
@@ -578,6 +615,12 @@ impl<'s> Parser<'s> {
     /// lowers to a clause of the trait's effect and takes no `requires` or `ensures`
     /// (R-EntryFact, R-EnsureFact, version 1).
     fn fn_decl(&mut self, allow_recv: bool, trait_impl: bool) -> PResult<()> {
+        self.fn_head(allow_recv, trait_impl)?;
+        self.body()
+    }
+
+    /// A function's declaration up to its body.
+    fn fn_head(&mut self, allow_recv: bool, trait_impl: bool) -> PResult<()> {
         self.ident()?;
         self.opt_tparams(TpSite::Plain)?;
         self.params_with_recv(allow_recv)?;
@@ -615,8 +658,7 @@ impl<'s> Parser<'s> {
             let msg = "a trait impl's method takes no `ensures`: it is a clause of the trait's effect, which owes the result facts the trait's method declares; declare them on the trait's method, or on a function or an inherent method the clause calls";
             return self.err(at, msg);
         }
-        self.opt_where()?;
-        self.body()
+        self.opt_where()
     }
 
     /// `requires A, B, …` after a `fn`'s row (R-EntryFact), when there is one.
@@ -683,6 +725,41 @@ impl<'s> Parser<'s> {
         })
     }
 
+    /// `link "sym"`, or `link *p` where `pointer`, when it comes next; whether it did.
+    fn extern_link(&mut self, pointer: bool) -> PResult<bool> {
+        if !self.is_kw("link") {
+            return Ok(false);
+        }
+        self.sub(SyntaxKind::ExternLink, |p| {
+            p.bump_kw();
+            // `link *p`: through the pointer an extern's first parameter is.
+            if pointer && p.eat_sym(Sym::Star) {
+                p.ident()?;
+                return Ok(());
+            }
+            if p.peek().kind != TokenKind::Str {
+                return p.expected("a symbol string after `link`");
+            }
+            p.bump();
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// `NAME: ty [link "sym"];` after `static`.
+    fn static_decl(&mut self) -> PResult<()> {
+        self.decl_name("static")?;
+        self.expect_sym(Sym::Colon)?;
+        self.ty()?;
+        if self.is_sym(Sym::Assign) {
+            return self.err_here(
+                "a `static` starts as zeros and takes no initialiser: what needs code is made at its first use",
+            );
+        }
+        self.extern_link(false)?;
+        self.expect_sym(Sym::Semi)
+    }
+
     fn extern_decl(&mut self) -> PResult<()> {
         if self.peek().kind != TokenKind::Str {
             return self.expected("ABI string `\"C\"` or `\"C-unwind\"`");
@@ -715,19 +792,9 @@ impl<'s> Parser<'s> {
                 p.qual_name_list()
             })?;
         }
-        if self.is_kw("link") {
-            self.sub(SyntaxKind::ExternLink, |p| {
-                p.bump_kw();
-                if p.peek().kind != TokenKind::Str {
-                    return p.expected("a symbol string after `link`");
-                }
-                p.bump();
-                Ok(())
-            })?;
-            // `;` for no model: an authority extern, whose model is a handler (W-Link clause 2).
-            if self.eat_sym(Sym::Semi) {
-                return Ok(());
-            }
+        // `;` for no model: an authority extern, whose model is a handler (W-Link clause 2).
+        if self.extern_link(true)? && self.eat_sym(Sym::Semi) {
+            return Ok(());
         }
         self.body()
     }
@@ -885,6 +952,9 @@ impl<'s> Parser<'s> {
                     p.expect_sym(Sym::Semi)?;
                     return Ok(SyntaxKind::Const);
                 }
+                if p.is_kw("unsafe") {
+                    return p.err_here(TRAIT_UNSAFE);
+                }
                 p.expect_kw("fn")?;
                 p.ident()?;
                 p.opt_tparams(TpSite::Plain)?;
@@ -968,12 +1038,14 @@ impl<'s> Parser<'s> {
                     return Ok(SyntaxKind::AssocType);
                 }
                 p.eat_kw("pub");
-                if p.is_kw("const") && p.word_at(1) == "fn" {
-                    if trait_impl {
-                        return p.err_here("a trait impl's method takes no `const`: another package's `const` calls a `pub const fn`, which a clause of the trait's effect is not");
-                    }
-                    p.bump_kw();
-                } else if p.eat_kw("const") {
+                if p.is_kw("const") && p.word_at(1) == "fn" && trait_impl {
+                    return p.err_here("a trait impl's method takes no `const`: another package's `const` calls a `pub const fn`, which a clause of the trait's effect is not");
+                }
+                if p.is_kw("unsafe") && trait_impl {
+                    return p.err_here(TRAIT_UNSAFE);
+                }
+                p.fn_marks();
+                if p.eat_kw("const") {
                     p.const_decl()?;
                     return Ok(SyntaxKind::Const);
                 }
