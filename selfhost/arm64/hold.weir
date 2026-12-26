@@ -17,7 +17,7 @@ use arm64::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, Real, Shift, Vec, Width, bitmas
 // The function being written.
 pub struct Cx: copy {
     pub m: &Mir,
-    pub f: Fun,
+    pub f: &Fun,
     pub plan: &Plan,
     // The instruction being written, counted from 1; 0 as the function starts.
     pub at: u32 = 0,
@@ -218,23 +218,19 @@ pub fn lea(to: Gpr, at: Place) with Asm {
 }
 
 pub fn load_from(w: Width, to: Gpr, at: Place) with Asm {
-    let a = access(at, w.bytes(), X16);
-    ins(Ins::Load(w, to, a))
+    ins(Ins::Load(w, to, access(at, w.bytes(), X16)))
 }
 
 pub fn store_to(w: Width, at: Place, from: Gpr) with Asm {
-    let a = access(at, w.bytes(), X16);
-    ins(Ins::Store(w, a, from))
+    ins(Ins::Store(w, access(at, w.bytes(), X16), from))
 }
 
 pub fn load_vec(bytes: u32, to: Vec, at: Place) with Asm {
-    let a = access(at, bytes, X16);
-    ins(LoadVec(bytes, to, a))
+    ins(LoadVec(bytes, to, access(at, bytes, X16)))
 }
 
 pub fn store_vec(bytes: u32, at: Place, from: Vec) with Asm {
-    let a = access(at, bytes, X16);
-    ins(StoreVec(bytes, a, from))
+    ins(StoreVec(bytes, access(at, bytes, X16), from))
 }
 
 // Two words at once where they can be.
@@ -395,13 +391,11 @@ impl Cx {
         let home = self.placed(to);
         if self.homed(v) {
             let was = self.placed(v);
-            if let (Some(a), Some(b)) = (framed(home), framed(was)) {
-                if a == b {
-                    // It is there already, if in no register but the one that both have.
-                    let h = held();
-                    hold(Held { regs: h.regs & !(registers(home) & !registers(was)), ..h });
-                    return
-                }
+            if let (Some(a), Some(b)) = (framed(home), framed(was)) && a == b {
+                // It is there already, if in no register but the one that both have.
+                let h = held();
+                hold(Held { regs: h.regs & !(registers(home) & !registers(was)), ..h });
+                return
             }
         };
         if v is Val::Undef || home is Nowhere { return };
@@ -513,6 +507,18 @@ impl Cx {
                 ins(SlotPage(to, s));
                 ins(SlotLoad(to, to, s))
             },
+            Val::Cell(g) => match self.imports[usize::from(g.0)] {
+                Own(s) => {
+                    ins(ThreadBase(to));
+                    ins(OwnHigh(to, to, s));
+                    ins(OwnLow(to, to, s))
+                },
+                Whole(s) => {
+                    ins(SlotPage(to, s));
+                    ins(SlotLoad(to, to, s))
+                },
+                _ => Panic.panic("a call is no storage"),
+            },
             Val::Undef => (),
             Val::Text(_) | Val::Global(_) => lea(to, self.at(v, to)),
             Val::Slot(_) if !self.homed(v) => lea(to, self.at(v, to)),
@@ -537,7 +543,7 @@ impl Cx {
 
     // `v` in a register: its own, or `by`.
     pub fn read(self, v: Val, w: Width, by: Gpr) -> Gpr with Asm, Panic {
-        if self.homed(v) { if let InGpr(g) = self.fresh(v) { return g } };
+        if self.homed(v) && let InGpr(g) = self.fresh(v) { return g };
         self.load(v, w, by);
         by
     }
@@ -671,8 +677,8 @@ impl Cx {
     // Copies the view `v` to `x` and `y`, either of which may be where the other's half is, by way
     // of `X11`.
     pub fn load_two(self, v: Val, x: Gpr, y: Gpr) with Asm, Panic {
-        if self.homed(v) {
-            if let OnFrame(at) = self.home(v) { return load_both(x, y, self.frame(at)) }
+        if self.homed(v) && let OnFrame(at) = self.home(v) {
+            return load_both(x, y, self.frame(at))
         };
         let from = |second: Bool, g: Gpr| match self.half(v, second) {
             There(h) => h == g,
@@ -736,7 +742,7 @@ impl Cx {
 
     // `v` in a register: its own, or `by`.
     pub fn read_real(self, v: Val, r: Real, by: Vec) -> Vec with Asm, Panic {
-        if self.homed(v) { if let InReal(x) = self.fresh(v) { return x } };
+        if self.homed(v) && let InReal(x) = self.fresh(v) { return x };
         self.load_real(v, r, by);
         by
     }

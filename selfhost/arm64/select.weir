@@ -6,6 +6,7 @@ use native::mir::{Bin, Case, Cast, Inst, Label, Reg, Rep, Test, Val, traded};
 use machine::object::{Mark};
 use machine::place::{Save};
 use machine::regs::{Home, is_vector};
+use machine::switch::{Question, Questions, asked};
 use machine::walk::{Writes, walk};
 use arm64::abi::{home};
 use arm64::cell;
@@ -20,9 +21,9 @@ use arm64::scan::{IN_PLACE, Scan};
 
 // Writes the function `cx` is of; its marks up to the count of its labels are those.
 pub fn function(cx: Cx) with Alloc {alloc: tail}, Asm, Panic {
-    with Scan;
+    with Scan(cx.imports);
     with Select(cx, None);
-    walk(cx.m, cx.f, cx.plan)
+    walk(cx.m, *cx.f, cx.plan)
 }
 
 // `flags` is what a comparison left for the instruction after it, a branch or a choice, and for no
@@ -39,6 +40,12 @@ handler Select(cx: Cx, mut flags: Option<Cond>) for Writes with Alloc, Asm, Pani
     }
     fn here() {
         Asm.here()
+    }
+    fn parts() {
+        false
+    }
+    fn aside(_is) {
+        ()
     }
     fn enter() {
         pass::enter(self.cx)
@@ -124,10 +131,7 @@ fn written_out(cx: Cx, i: Inst, next: Inst, left: Option<Cond>) -> Option<Cond> 
                     ins(AddImm(by, w, to, cx.read(a, w, X9), k.wrap::<u32>()));
                     scalar::flag(o)
                 },
-                _ => {
-                    let x = cx.read(a, w, X9);
-                    scalar::trap(o, w, to, x, cx.read(b, w, X10))
-                },
+                _ => { scalar::trap(o, w, to, cx.read(a, w, X9), cx.read(b, w, X10)) },
             };
             if cx.placed(Val::Reg(past)) is Flags {
                 cx.write(d, to);
@@ -136,6 +140,11 @@ fn written_out(cx: Cx, i: Inst, next: Inst, left: Option<Cond>) -> Option<Cond> 
             // To write a register or memory changes no flag.
             cx.write(d, to);
             cx.write_truth(past, c)
+        },
+        Inst::Trade { was, ok, rep, of, .. } => {
+            let [p, old, new_] = traded(of.of(&cx.m.args));
+            cell::trade(cx, was, rep, p, old, new_);
+            return told(cx, ok, Equal, next)
         },
         Inst::Select(d, r, c, a, b) if !is_vector(r) => select(cx, d, r, c, a, b, left),
         _ => one(cx, i),
@@ -148,7 +157,7 @@ fn told(cx: Cx, d: Reg, c: Cond, next: Inst) -> Option<Cond> with Asm, Panic {
     if cx.placed(Val::Reg(d)) is Flags { return Some(c) };
     cx.write_truth(d, c);
     // To write it down changes no flag.
-    if let Branch(Val::Reg(e), _, _) = next { if e.0 == d.0 { return Some(c) } };
+    if let Branch(Val::Reg(e), _, _) = next && e.0 == d.0 { return Some(c) };
     None
 }
 
@@ -216,6 +225,11 @@ fn switch(cx: Cx, r: Rep, v: Val, cases: &[Case], other: Label) with Alloc, Asm,
     }
     let count = u64::from(cases.len());
     let x = cx.whole(v, w, false, X9);
+    let first = cx.f.code.of(&cx.m.code)[usize::from(cx.plan.at(other))];
+    let mask = masked(u64::MAX, w);
+    if let Some(q) = asked(cases, mask, other, !(first is Inst::Unreachable), false) {
+        return asks(x, w, &q)
+    };
     if TABLED <= cases.len() && (most - least) / 4 < count {
         let to: Buf<Mark> = Buf::new();
         to.resize(usize::try_from(most - least + 1).expect("a table's size"), Mark(other.0));
@@ -247,6 +261,35 @@ fn switch(cx: Cx, r: Rep, v: Val, cases: &[Case], other: Label) with Alloc, Asm,
     ins(Ins::Jump(Mark(other.0)))
 }
 
+// Goes where `q` says of `x`, of `w`.
+fn asks(x: Gpr, w: Width, q: &Questions) with Asm, Panic {
+    for &Question { asks, to } in q.row() {
+        let is = match asks {
+            Is(n) => {
+                scalar::compare_with(w, x, n);
+                Cond::Equal
+            },
+            In(a, b) => {
+                let y = x;
+                if a != 0 {
+                    y = X10;
+                    if a < 4096 {
+                        ins(AddImm(Alu::Sub, wide(w), X10, x, a.wrap::<u32>()))
+                    } else {
+                        imm(X10, a);
+                        ins(Ins::Alu(Alu::Sub, wide(w), X10, x, X10))
+                    }
+                };
+                scalar::compare_with(wide(w), y, b - a);
+                BelowEq
+            },
+            Among(_) => Panic.panic("a machine that picks no bit"),
+        };
+        ins(JumpIf(is, Mark(to.0)))
+    };
+    ins(Ins::Jump(Mark(q.rest.0)))
+}
+
 // An instruction that has nothing to do with the one after it.
 fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
     match i {
@@ -271,8 +314,7 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
         },
         Fill(to, b, n) => match n {
             Val::Bits(k) if k <= IN_PLACE => {
-                let a = cx.at(to, X12);
-                lanes::fill_bytes(cx, a, b, k.wrap::<u32>())
+                lanes::fill_bytes(cx, cx.at(to, X12), b, k.wrap::<u32>())
             },
             _ => pass::c(cx, "memset", &[(to, Rep::Ptr), (b, Rep::I8), (n, Rep::I64)]),
         },
@@ -325,10 +367,6 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
         LoadAtomic(d, r, p, o) => cell::load(cx, d, r, p, o),
         StoreAtomic(r, v, p, o) => cell::store(cx, r, v, p, o),
         Exchange(d, how, r, p, v, _) => cell::exchange(cx, d, how, r, p, v),
-        Inst::Trade { was, ok, rep, of, .. } => {
-            let [p, old, next] = traded(of.of(&cx.m.args));
-            cell::trade(cx, was, ok, rep, p, old, next)
-        },
         Inst::Fence(o, alone) => if !alone { ins(Barrier(o is Acquire)) },
         Inst::Prefetch(p, written) => {
             let at = cx.at(p, X12);
@@ -440,14 +478,12 @@ fn binary(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
     let v = wide(w);
     let to = cx.target(d);
     if let Some(k) = constant(b, w) {
-        let x = cx.read(a, w, X9);
-        if with_constant(o, w, to, x, k) { return cx.write(d, to) }
+        if with_constant(o, w, to, cx.read(a, w, X9), k) { return cx.write(d, to) }
     } else if let (Some(k), Bin::Add | FitAddS | FitAddU | Bin::Mul | FitMulS | FitMulU | Bin::And | Bin::Or | Bin::Xor) = (constant(
         a,
         w,
     ), o) {
-        let x = cx.read(b, w, X9);
-        if with_constant(o, w, to, x, k) { return cx.write(d, to) }
+        if with_constant(o, w, to, cx.read(b, w, X9), k) { return cx.write(d, to) }
     };
     // The first is made whole before the second is read, so neither is where the other's way goes.
     if scalar::plain(o) is Some(_) {
@@ -511,8 +547,7 @@ fn reals(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
     };
     let to = cx.target_vec(d);
     let x = cx.read_real(a, f, Vec(0));
-    let y = cx.read_real(b, f, Vec(1));
-    float::binary(o, f, to, x, y);
+    float::binary(o, f, to, x, cx.read_real(b, f, Vec(1)));
     cx.write_real(d, to)
 }
 

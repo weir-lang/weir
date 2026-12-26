@@ -2,15 +2,19 @@
 // vector of 16 bytes is worked on in registers by all others. No operand is read from memory but by a load.
 use arm64::abi::{REGISTERS};
 use native::mir::{Bin, Inst, Lane, Rep, Val, bytes};
+use machine::program::{Outer};
 use machine::regs::{Selects, Works};
 
 // How many bytes a copy or a fill written in place moves; past them it is a call of C's.
 pub const IN_PLACE: u64 = 128;
 
-pub handler Scan for Selects {
+// In a program with these `imports`.
+pub handler Scan(imports: &[Outer]) for Selects with Panic {
     fn calls(i) {
         match i {
-            Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Inst::Foreign(_, _, _) => true,
+            Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) => true,
+            // The address of what has a name is read, not asked for.
+            Inst::Foreign(_, g, _) => self.imports[usize::from(g.0)].calls(),
             CallAt(_, _, _, _) => true,
             Inst::Bin(_, o, _, _, _) => o is Bin::FRem,
             // Two that may overlap are not copied piece by piece.
@@ -18,6 +22,9 @@ pub handler Scan for Selects {
             Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => true,
             _ => false,
         }
+    }
+    fn spends(_i) {
+        false
     }
     // A callee reads its vectors by their addresses, and answers one so.
     fn works(i, _by) {
@@ -37,7 +44,7 @@ pub handler Scan for Selects {
             _ => false,
         }
     }
-    fn takes(_i) {
+    fn takes(_i, _steady) {
         REGISTERS.floats.0
     }
     fn repeats(_i) {
@@ -48,6 +55,9 @@ pub handler Scan for Selects {
     }
     fn folds(_i) {
         ([None, None], I1)
+    }
+    fn reaches(_v) {
+        false
     }
     fn joins(_i, _by) {
         false

@@ -84,7 +84,7 @@ fn arguments(cx: Cx, called: Called, args: Run) -> Buf<Arg> with Alloc, Panic {
     let given = args.of(&cx.m.args);
     match called {
         Ours(g) => {
-            let callee = *cx.m.funs.at(g);
+            let callee = cx.m.funs.at(g);
             let taken = REGISTERS.taken_by(callee);
             if answers_apart(callee.ret) {
                 taken.next(Rep::Ptr);
@@ -209,7 +209,7 @@ fn stacked(cx: Cx, a: Arg, to: Place) with Asm, Panic {
 
 // A call of a function of the program: its value goes to `value`, its unwind word to `u`.
 pub fn ours(cx: Cx, value: Option<Reg>, u: Reg, g: FunId, args: Run) with Alloc, Asm, Panic {
-    let callee = *cx.m.funs.at(g);
+    let callee = cx.m.funs.at(g);
     let ret = callee.ret;
     pass(cx, Ours(g), args, None);
     let apart = answers_apart(ret);
@@ -251,7 +251,7 @@ pub fn runtime(cx: Cx, value: Option<Reg>, g: Rt, args: Run) with Alloc, Asm, Pa
 pub fn foreign(cx: Cx, value: Option<Reg>, g: Import, args: Run) with Alloc, Asm, Panic {
     let c = *cx.m.imports.at(g);
     let letters = cx.m.texts.at(c.params).as_bytes();
-    match cx.imports[usize::from(g.0)] {
+    match cx.imports[g.0] {
         Outer::Calls(to) => {
             pass(cx, Theirs(letters), args, None);
             ins(Ins::Call(to));
@@ -435,6 +435,17 @@ pub fn leave(cx: Cx, u: Val, v: Option<Val>) with Alloc, Asm, Panic {
         };
         if r is Rep::F32 | Rep::F64 { cx.load_real(v, real(r), Vec(0)) }
     };
+    if let Some(signed) = cx.f.outward {
+        // Nothing the root gives what C calls unwinds.
+        if let (Some(v), Some(r)) = (v, cx.f.ret) {
+            if !(r is Rep::F32 | Rep::F64) {
+                let w = width(r);
+                cx.load(v, w, X0);
+                if w is B | H { ins(Extend(signed && !(r is Rep::I1), w, W, X0, X0)) }
+            }
+        };
+        return back(cx)
+    };
     // The word may be where the value goes, and by no way of `X9` does that go there.
     cx.load(u, X, X9);
     if let (Some(v), Some(r)) = (v, cx.f.ret) {
@@ -445,6 +456,11 @@ pub fn leave(cx: Cx, u: Val, v: Option<Val>) with Alloc, Asm, Panic {
         }
     };
     copy(word(cx.f), X9);
+    back(cx)
+}
+
+// Takes the frame down and goes back.
+fn back(cx: Cx) with Alloc, Asm, Panic {
     let own = pushed(cx);
     if 16 < cx.plan.align {
         add(Sp, X29, -8 * i64::from(own.len().wrap::<u32>() + 1 & !1))
