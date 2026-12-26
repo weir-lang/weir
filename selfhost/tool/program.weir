@@ -6,9 +6,10 @@
 // package it depends on by a relative path, a fetched one in the cache too. So links, `..` and git
 // are settled here once, and `World` alone knows how the user wrote a path.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::string::{String};
 use ast;
-use elab::alone::{Judged, alone};
+use elab::alone::{Judged, alone, among};
 use elab::cx;
 use elab::emit::{emit_items};
 use elab::heads::{Heads, bodies_kept};
@@ -58,11 +59,9 @@ impl World {
         // The innermost root on the way.
         let (len, best) = (0usize, path.clone());
         let try_ = |canon: &[u8], shown: &[u8]| {
-            if let Some(rest) = beneath(&path, canon) {
-                if len <= canon.len() {
-                    len = canon.len();
-                    best = join(shown, rest)
-                }
+            if let Some(rest) = beneath(&path, canon) && len <= canon.len() {
+                len = canon.len();
+                best = join(shown, rest)
             }
         };
         try_(&self.dir.0, &self.dir.1);
@@ -71,10 +70,30 @@ impl World {
     }
 }
 
+// Whether `text` begins with a file it names.
+fn names_files(text: &[u8]) -> Bool {
+    let Some(rest) = text.strip_prefix(b"`") else { return false };
+    rest.split_once(b'`').is_some_and(|x| x.0.ends_with(b".weir"))
+}
+
+// `text`, each file it names as the user would write it.
+fn shown_in(w: &World, text: &[u8]) -> String with Alloc {
+    let out = String::new();
+    for part in text.split(b'`'), i in 0.. {
+        if i != 0 { out.push('`') };
+        if part.ends_with(b".weir") {
+            out.push_utf8_lossy(&w.shown(part))
+        } else {
+            out.push_utf8_lossy(part)
+        }
+    };
+    out
+}
+
 handler Disk(mut w: &mut World) for Source with Files, Trees, Alloc, Panic {
     fallible fn read(path, to) {
-        if let Some(dir) = path.strip_suffix(MANIFEST.as_bytes()) {
-            if dir != b"std/" { return laid_out(&mut *self.w, dir, to) }
+        if let Some(dir) = path.strip_suffix(MANIFEST.as_bytes()) && dir != b"std/" {
+            return laid_out(&mut *self.w, dir, to)
         };
         if path == self.w.entry.as_bytes() {
             to.extend_from_slice(&self.w.text);
@@ -217,9 +236,16 @@ pub fn completed(l: &mut Loaded) with
 }
 
 // Reads the program whose entry is the file `path`, of text `text`, with std from the directory
-// `std`; one that breaks a rule keeps what of it can still be checked. An `Err` says which manifest
-// is not one.
-pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Loaded, String> with
+// `std`; one that breaks a rule keeps what of it can still be checked. `edited`, where it is given: the
+// modules besides the entry that are read whole, of a program the rest of which was accepted. An `Err`
+// says which manifest is not one.
+pub fn loaded(
+    path: &[u8],
+    text: Buf<u8>,
+    std: &[u8],
+    reads: Reads,
+    edited: Option<&Buf<Buf<u8>>>,
+) -> Result<Loaded, String> with
     Many,
     Files,
     Env,
@@ -260,6 +286,8 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
     let sources = Sources::new();
     let elaborated: Option<cx::Cx> = None;
     let imports: Option<Heads> = None;
+    let from: Buf<Buf<u8>> = Buf::new();
+    let whole: BitSet<u32> = BitSet::new();
     let (headers, lost): (Buf<Buf<u8>>, Buf<Gone>) = (Buf::new(), Buf::new());
     let core = if path.ends_with(b".w") {
         let core = with Unparsed(&mut found) { Some(placed(&w.text, 0)) };
@@ -268,43 +296,65 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
     } else {
         let at = w.entry.clone();
         let cx = cx::Cx::new();
+        cx.brief = reads is Reads::Used;
         let missed: Buf<Buf<u8>> = Buf::new();
         let refused: Buf<Refusal> = Buf::new();
         let core: Option<ast::Program> = None;
-        {
-            with Disk(&mut w);
-            with Every;
-            with Refusals(&mut refused);
-            with Halted(&mut missed);
-            core = if module {
-                alone(&mut cx, &at).map(|l| {
-                    let Judged { heads, prog, .. } = l;
-                    imports = Some(heads);
-                    prog
-                })
-            } else {
-                judged(&mut cx, &at, Bodies::Every).map(|l| {
-                    for n in &l.headers { headers.push(Buf::from_slice(cx.names.text(*n))) };
-                    for g in &l.gone {
-                        let name: Buf<u8> = Buf::from_slice(cx.names.text(g.name));
-                        lost.push(Gone { name, at: g.at, test: g.test })
-                    };
-                    let places = Places::new();
-                    let items = emit_items(&mut cx, &l.reached, &mut places, true);
-                    ast::Program { uses: Buf::new(), items, places }
-                })
+        loop {
+            {
+                with Disk(&mut w);
+                with Every;
+                with Refusals(&mut refused);
+                with Halted(&mut missed);
+                core = if module {
+                    match edited {
+                        Some(e) => among(&mut cx, &at, e.clone()),
+                        None => alone(&mut cx, &at),
+                    }.map(|l| {
+                        let Judged { heads, prog, .. } = l;
+                        imports = Some(heads);
+                        prog
+                    })
+                } else {
+                    judged(&mut cx, &at, &Bodies::Every).map(|l| {
+                        for n in &l.headers { headers.push(Buf::from_slice(cx.names.text(*n))) };
+                        for g in &l.gone {
+                            let name: Buf<u8> = Buf::from_slice(cx.names.text(g.name));
+                            lost.push(Gone { name, at: g.at, test: g.test })
+                        };
+                        let places = Places::new();
+                        let items = emit_items(&mut cx, &l.reached, &mut places, true);
+                        ast::Program { uses: Buf::new(), items, places }
+                    })
+                };
+                true
             };
-            true
+            // What is said of a program that breaks a rule may be of what was left out.
+            let found = cx.broken()
+                || !cx.faults.is_empty()
+                || !refused.is_empty()
+                || !missed.is_empty();
+            if !cx.left || !found && core.is_some() { break };
+            cx = cx::Cx::new();
+            refused.clear();
+            missed.clear();
+            headers.clear();
+            lost.clear()
         };
         for r in &refused { outside.push(Buf::from_slice(String::from_fmt(r).as_bytes())) };
         {
             with Told(&mut names);
-            paths(&cx)
+            paths(&mut cx)
         };
         outside.append(&mut missed);
         sources = replace(&mut cx.hir.sources, Sources::new());
         for i in 0..u32::try_from(sources.count()).expect("a program has few files") {
-            let name = w.shown(sources.at(i).name.as_bytes());
+            let at = sources.at(i).name.as_bytes().to_buf();
+            if i == 0 || edited.is_some_and(|e| e.contains(&at)) {
+                whole.insert(i);
+            };
+            let name = w.shown(&at);
+            from.push(at);
             sources.rename(i, String::from_utf8_lossy(&name))
         };
         // What another package publishes is held to its code here, where it is run.
@@ -314,7 +364,9 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
             let s = sources.at(i);
             mixed |= !s.library && w.graph.package_of(s.name.as_bytes()) != own
         };
-        if module && mixed { return loaded(path, sources.at(0).text.clone(), std, Reads::Program) };
+        if module && mixed {
+            return loaded(path, sources.at(0).text.clone(), std, Reads::Program, None)
+        };
         // Where the interface of another package's module is, as messages say it.
         if let Some(p) = &mut core {
             for i in 0..sources.count().wrap::<u32>() {
@@ -328,8 +380,20 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
             d.severity == Severity::Error
                 || w.graph.package_of(sources.at(d.at.file).name.as_bytes()) == own
         });
-        for d in &mut found { if d.code == missing::RULE { missing::tell(d, &w.graph, &sources) } };
+        for d in &mut found {
+            if d.code != missing::RULE { continue };
+            // What the elaborator says of files that are there names them from the root of all.
+            if names_files(d.text.as_bytes()) {
+                d.text = shown_in(&w, d.text.as_bytes())
+            } else {
+                missing::tell(d, &w.graph, &sources)
+            }
+        };
         found.sort_by_key(|d| (d.at.file, d.at.lo, d.at.hi));
+        if cx.astray {
+            core = None;
+            found.retain(|d| !d.code.starts_with("W-"))
+        };
         elaborated = Some(cx);
         core
     };
@@ -343,12 +407,18 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
         core,
         elaborated,
         imports,
+        own: whole,
+        part: edited.is_some(),
         sources,
+        paths: from,
         found,
         headers,
         gone: lost,
+        canons: Buf::new(),
+        unending: Buf::new(),
         graph,
         outside,
         names,
+        residuals: false,
     })
 }

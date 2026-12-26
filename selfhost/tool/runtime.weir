@@ -32,9 +32,9 @@ pub const PARTS: [Str; 14] = [
     "files",
     "heap",
     "lock",
+    "malloc",
     "math",
     "mem",
-    "pages",
     "reactor",
     "report",
     "sched",
@@ -45,7 +45,7 @@ pub const PARTS: [Str; 14] = [
 // Whether the part is one of a program that is linked with C's library, or of one that is not.
 fn is_of(part: Str, with_c: Bool) -> Bool {
     match part {
-        "alone" | "pages" => !with_c,
+        "alone" | "malloc" => !with_c,
         "beside" => with_c,
         _ => true,
     }
@@ -233,7 +233,7 @@ impl Runtime {
 
 // Where the objects of the runtime for a machine are.
 enum Objects {
-    // In this directory, which the toolchain carries: none of them made for size.
+    // In this directory, which the toolchain carries: none of them is made for size.
     Carried(Buf<u8>),
     // In the user's cache, by this key, or compiled into it.
     Kept { cache: Buf<u8>, key: Buf<u8> },
@@ -242,7 +242,8 @@ enum Objects {
 impl Objects {
     fn of(t: Target, small: Bool) -> Result<Objects, String> with Files, Env, Alloc {
         let made = join(&root(), objects(t).as_bytes());
-        if is_dir(&made) { return Ok(Objects::Carried(made)) };
+        // Those made for size it makes, where it carries the sources.
+        if is_dir(&made) && !(small && has_sources()) { return Ok(Objects::Carried(made)) };
         Ok(Objects::Kept { cache: user_cache()?, key: key(t, small)? })
     }
 
@@ -267,6 +268,10 @@ impl Objects {
     }
 }
 
+fn has_sources() -> Bool with Files, Env, Alloc {
+    is_file(&join(&join(&root(), HOME.as_bytes()), b"alone.weir"))
+}
+
 // Where the objects for `t` are beneath the root of a toolchain that carries them.
 pub fn objects(t: Target) -> Str {
     match t {
@@ -280,9 +285,7 @@ pub fn objects(t: Target) -> Str {
 pub fn parts(t: Target) -> Result<Buf<Buf<u8>>, String> with Files, Env, Toolchain, Alloc {
     let out: Buf<Buf<u8>> = Buf::new();
     let from = Objects::of(t, false)?;
-    if (from is Kept { .. }) && !is_file(&join(&join(&root(), HOME.as_bytes()), b"alone.weir")) {
-        return Ok(out)
-    };
+    if (from is Kept { .. }) && !has_sources() { return Ok(out) };
     for part in PARTS { out.push(from.read(part, t, false)?) };
     Ok(out)
 }

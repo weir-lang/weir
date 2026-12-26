@@ -29,6 +29,11 @@ pub struct Status: forget copy {
     pub size: u64,
     // When its bytes last changed, in nanoseconds.
     pub changed: u64,
+    // Which file of the host it is, and when anything of it last changed, which no program says but the
+    // kernel; zero where the files are no host's.
+    pub device: u64 = 0,
+    pub inode: u64 = 0,
+    pub touched: u64 = 0,
 }
 
 // A name of a directory, and what it is itself: a link is `Link`.
@@ -160,8 +165,11 @@ pub fn file_name(path: &[u8]) -> &[u8] {
 // Where C's `struct statx` has each field, and its `st_mode`'s kinds.
 const UID: usize = 20;
 const MODE: usize = 28;
+const INODE: usize = 32;
 const SIZE: usize = 40;
+const CTIME: usize = 96;
 const MTIME: usize = 112;
+const DEVICE: usize = 136;
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
@@ -180,8 +188,16 @@ fn status_of(b: &[u8; STAT]) -> Status {
         mode: mode & 0o7777,
         owner: number(b, UID, 4).wrap(),
         size: number(b, SIZE, 8),
-        changed: number(b, MTIME, 8) *% 1_000_000_000 +% number(b, MTIME + 8, 4),
+        changed: time(b, MTIME),
+        device: number(b, DEVICE, 8),
+        inode: number(b, INODE, 8),
+        touched: time(b, CTIME),
     }
+}
+
+// The `struct statx_timestamp` at `at`, in nanoseconds.
+fn time(b: &[u8; STAT], at: usize) -> u64 {
+    number(b, at, 8) *% 1_000_000_000 +% number(b, at +% 8, 4)
 }
 
 // The `n` bytes from `at` on, the lowest first.

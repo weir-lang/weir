@@ -4,7 +4,13 @@
 use std::buf::{Buf};
 use std::env::{var};
 use std::string::{String, eprintln};
+use elab::build_ty::{At};
+use elab::needed;
 use machine::target::{Target};
+use surface::kept;
+use surface::parse::{outline};
+use surface::token::{Syntax};
+use surface::tree::{Tree};
 use tool::carried::{Packing};
 use tool::exit::{Exit};
 use tool::files::{Entry, Failure, Files, Kind, Unread, join, unread};
@@ -12,7 +18,8 @@ use tool::home::{root};
 use tool::runtime::{PARTS, objects, parts};
 use tool::toolchain::{Toolchain};
 
-// What of the tree the commands read: directories, of which the files themselves, and files.
+// What of the tree the commands read: directories, of which the files themselves, and files. Std's have
+// their trees beside them (surface/kept.weir).
 const READ: [Str; 14] = [
     "std",
     "src/native/rt.c",
@@ -32,7 +39,7 @@ const READ: [Str; 14] = [
 
 // Writes the program at `exe` with its files to `out`. The commit is `$WEIR_COMMIT`, as for the build
 // of any `weir`.
-pub fn pack(exe: &[u8], out: &[u8]) -> Exit with Files, Env, Toolchain, Alloc, Stderr {
+pub fn pack(exe: &[u8], out: &[u8]) -> Exit with Files, Env, Toolchain, Alloc, Panic, Stderr {
     match packed(exe, out) {
         Ok(_) => Exit::Done,
         Err(why) => {
@@ -42,10 +49,25 @@ pub fn pack(exe: &[u8], out: &[u8]) -> Exit with Files, Env, Toolchain, Alloc, S
     }
 }
 
-fn packed(exe: &[u8], out: &[u8]) -> Result<Unit, String> with Files, Env, Toolchain, Alloc {
+fn packed(exe: &[u8], out: &[u8]) -> Result<Unit, String> with Files, Env, Toolchain, Alloc, Panic {
     let program = whole(exe)?;
     let (root, p) = (root(), Packing::new());
     for part in READ { put(&mut p, &root, part.as_bytes())? };
+    let std: Buf<(Buf<u8>, Buf<u8>, Tree)> = Buf::new();
+    let files: Buf<Entry> = Buf::new();
+    let _ = list_dir(&join(&root, b"std"), &mut files);
+    for f in &files {
+        let Some(name) = f.name.strip_suffix(b".weir") else { continue };
+        let text = whole(&join(&join(&root, b"std"), &f.name))?;
+        let tree = {
+            with Refused;
+            outline(&text)
+        };
+        std.push((Buf::from_slice(name), text, tree))
+    };
+    let of: Buf<(Buf<u8>, At)> = Buf::new();
+    for (name, text, tree) in &std { of.push((name.clone(), At { tree, src: text, file: 0 })) };
+    p.put(needed::FILE.as_bytes(), &needed::written(&of));
     for t in [Target::X86_64, Target::Aarch64] {
         let made = parts(t)?;
         if made.is_empty() {
@@ -63,7 +85,11 @@ fn packed(exe: &[u8], out: &[u8]) -> Result<Unit, String> with Files, Env, Toolc
 }
 
 // Adds the file `path` of `root`, or the files of that directory.
-fn put(to: &mut Packing, root: &[u8], path: &[u8]) -> Result<Unit, String> with Files, Alloc {
+fn put(to: &mut Packing, root: &[u8], path: &[u8]) -> Result<Unit, String> with
+    Files,
+    Alloc,
+    Panic,
+{
     let at = join(root, path);
     let files: Buf<Entry> = Buf::new();
     if list_dir(&at, &mut files).is_err() {
@@ -71,9 +97,27 @@ fn put(to: &mut Packing, root: &[u8], path: &[u8]) -> Result<Unit, String> with 
         return Ok(())
     };
     for f in &files {
-        if f.kind is Kind::File { to.put(&join(path, &f.name), &whole(&join(&at, &f.name))?) }
+        if !(f.kind is Kind::File) { continue };
+        let (inside, text) = (join(path, &f.name), whole(&join(&at, &f.name))?);
+        to.put(&inside, &text);
+        if path == b"std" && f.name.ends_with(b".weir") {
+            inside.extend_from_str(".tree");
+            to.put(&inside, &outlined(&text))
+        }
     };
     Ok(())
+}
+
+// The bytes of the tree of `text`, none where it is one that they cannot tell.
+fn outlined(text: &[u8]) -> Buf<u8> with Alloc, Panic {
+    with Refused;
+    kept::bytes(&outline(text)) ?? Buf::new()
+}
+
+handler Refused for Syntax with Panic {
+    fn error(_lo, _hi, _msg, _mend) {
+        Panic.panic("a file of std does not parse")
+    }
 }
 
 fn whole(path: &[u8]) -> Result<Buf<u8>, String> with Files, Alloc {

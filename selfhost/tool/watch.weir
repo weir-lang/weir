@@ -1,0 +1,66 @@
+// What `weir explore` does between the paths it runs: prints a line of how far it got, and stops at
+// SIGINT and SIGTERM (docs/commands.md "weir explore").
+use std::string::{String};
+use interp::explore::{Between};
+use tool::os::{Os};
+
+pub struct Watch {
+    // Milliseconds between two lines, where there are any.
+    every: Option<i64>,
+    began: i64,
+    next: i64,
+    // The signal that stopped it.
+    pub stopped: Option<i32>,
+}
+
+// The seconds between two lines on a terminal, where the command says none.
+const ON_TERMINAL: u64 = 10;
+
+const SIGINT: i32 = 2;
+
+impl Watch {
+    // From now on: a line every `seconds`, none for 0.
+    pub fn begins(seconds: Option<u64>) -> Watch with Os {
+        Os.hold_signals(true);
+        let seconds = seconds ?? if Os.is_terminal(2) { ON_TERMINAL } else { 0 };
+        let every = if seconds == 0 {
+            None
+        } else {
+            Some((i64::try_from(seconds) ?? i64::MAX) *| 1_000)
+        };
+        let began = Os.milliseconds();
+        Watch { every, began, next: began +| (every ?? 0), stopped: None }
+    }
+
+    pub fn ends(&self) with Os {
+        Os.hold_signals(false)
+    }
+
+    // The name of what stopped it.
+    pub fn by(&self) -> Str {
+        if self.stopped == Some(SIGINT) { "SIGINT" } else { "SIGTERM" }
+    }
+}
+
+pub handler Watching(mut w: &mut Watch) for Between with Os, Alloc, Panic {
+    fn goes_on(ex) {
+        let w = &mut *self.w;
+        w.stopped = Os.signalled();
+        if w.stopped.is_some() {
+            // The next one ends the process.
+            Os.hold_signals(false);
+            return false
+        };
+        let Some(every) = w.every else { return true };
+        let now = Os.milliseconds();
+        if now < w.next { return true };
+        w.next = now +| every;
+        let r = ex.reached;
+        let line = String::from_fmt(
+            f"explore: {ex.paths} paths in {(now - w.began) / 1_000} s, at most {r.deviations} deviations on a path, {ex.inconclusive} inconclusive, {r.copies} checkpoints held ({r.bytes >> 20u32} MiB)\n",
+        );
+        // A line that cannot be written is told to nobody.
+        let _ = Os.write_fd(2, line.as_bytes());
+        true
+    }
+}

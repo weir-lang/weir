@@ -95,7 +95,9 @@ fn idents(text: &[u8], to: &mut HashSet<Buf<u8>>) with Alloc, Panic {
     for i in 0..text.len() + 1 {
         if i < text.len() && is_name(text[i]) { continue };
         let w = &text[from..i];
-        if !w.is_empty() && !to.contains_view(w) {
+        // The mark of a name that is a word of Core W, not a name.
+        let raw = w == b"r" && i < text.len() && text[i] == b'#';
+        if !raw && !w.is_empty() && !to.contains_view(w) {
             to.insert(Buf::from_slice(w));
         };
         from = i + 1
@@ -141,7 +143,7 @@ impl Version {
         v.reach();
         let all: HashSet<Buf<u8>> = HashSet::new();
         for k in &v.keys {
-            if let Some(Item::Fn(f)) = v.item(k) { if f.public { v.asked(f, &mut all) } }
+            if let Some(Item::Fn(f)) = v.item(k) && f.public { v.asked(f, &mut all) }
         };
         v.authority = all;
         v
@@ -449,7 +451,14 @@ impl Pair {
     }
 
     fn is_same_text(&self, k: &[u8]) -> Bool with Alloc {alloc: tail}, Panic {
-        let (Some(a), Some(b)) = (self.base.item(k), self.cur.item(k)) else { return false };
+        let (Some(a), Some(b)) = (self.base.item(k), self.cur.item(k)) else {
+            // A trait's canonical handler of a type not known is as the trait says.
+            let of = key("effect", named(k));
+            return match (self.base.item(&of), self.cur.item(&of)) {
+                (Some(a), Some(b)) => text_of(a) == text_of(b),
+                _ => false,
+            }
+        };
         text_of(a) == text_of(b)
     }
 

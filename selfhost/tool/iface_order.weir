@@ -203,9 +203,9 @@ fn cap_names(s: &[u8]) -> Buf<Buf<u8>> with Alloc {
 // The capabilities of a `fn` type; `None` for any other.
 fn callback(ty: &[u8]) -> Option<Buf<Buf<u8>>> with Alloc {
     let ty = ty.strip_prefix(b"held ") ?? ty;
-    if let Some(l) = ty.strip_prefix(b"held") { if l.starts_with(b"(") { ty = past(l).trim() } };
+    if let Some(l) = ty.strip_prefix(b"held") && l.starts_with(b"(") { ty = past(l).trim() };
     ty = ty.strip_prefix(b"keep ") ?? ty;
-    if let Some(l) = ty.strip_prefix(b"for") { if l.starts_with(b"<") { ty = past(l).trim() } };
+    if let Some(l) = ty.strip_prefix(b"for") && l.starts_with(b"<") { ty = past(l).trim() };
     let rest = ty.strip_prefix(b"fn")?;
     if rest.starts_with(b"[") { return Some(cap_names(rest)) };
     if rest.starts_with(b"(") { Some(Buf::new()) } else { None }
@@ -326,6 +326,10 @@ impl Claims {
             b"writes regions ",
         ] {
             let r = l.strip_prefix(head) ?? continue;
+            // A name ends in none of what parts it from another.
+            for n in r.split_str(b", ") {
+                if n.is_empty() || n.ends_with(b",") { return Err(no_line(l)) }
+            };
             self.each(head, r);
             return Ok(())
         };
@@ -375,10 +379,12 @@ impl Claims {
     }
 
     // Line `l`: `is.1` of it follows its head.
-    fn loan(&mut self, of: &Signature, l: &[u8], is: (&[u8], &[u8])) -> Result<Unit, String> with
-        Alloc,
-    {
-        let (head, r) = is;
+    fn loan(
+        &mut self,
+        of: &Signature,
+        l: &[u8],
+        (head, r): (&[u8], &[u8]),
+    ) -> Result<Unit, String> with Alloc {
         let (a, site) = if let Some((a, b)) = r.split_once_str(b" where ") {
             let Some(b) = b.strip_suffix(b" is entered") else {
                 return Err(String::from_str("no entered capability"))
@@ -511,7 +517,7 @@ impl Claim {
 // Whether the path of fields `p` starts with `q`; one element of storage is under all of them.
 fn is_under(p: &[u8], q: &[u8]) -> Bool {
     if q.is_empty() { return true };
-    if let Some(rest) = p.strip_prefix(q) { if rest.starts_with(b".") { return true } };
+    if let Some(rest) = p.strip_prefix(q) && rest.starts_with(b".") { return true };
     let (Some(of), Some(at)) = (q.strip_suffix(b"[..]"), p.rfind(b"[")) else { return false };
     at <= p.len() && &p[..at] == of
 }
@@ -559,9 +565,7 @@ fn kind(k: &[u8]) -> Result<&[u8], String> with Alloc {
 }
 
 fn braced(s: &[u8]) -> Result<&[u8], String> with Alloc {
-    if let Some(r) = s.strip_prefix(b"{") {
-        if let Some(r) = r.strip_suffix(b"}") { return Ok(r) }
-    };
+    if let Some(r) = s.strip_prefix(b"{") && let Some(r) = r.strip_suffix(b"}") { return Ok(r) };
     Err(String::from_fmt(f"`{s}` is no `{{…}}` list"))
 }
 

@@ -24,6 +24,7 @@ use place::{Place, Places, Sources};
 use refuse::{Refusal};
 use tool::request::{CoinPath, Draws, ExploreOptions};
 use tool::exit::{Exit};
+use tool::watch::{Watch, Watching};
 use tool::os::{Os, terminated};
 use tool::test_around::{opening};
 use tool::toolchain::{Cpu, Entered, Given, Interpreted, Loaded};
@@ -116,7 +117,7 @@ pub fn each(
             start += 1
         };
         let r = match paths {
-            Some(p) => on_all(&code, start, &t.prog.places, &l.sources, p, &of.given, None),
+            Some(p) => on_all(&code, start, &t.prog.places, &l.sources, p, &of.given, None, None),
             None => on_path(&code, start, &t.prog.places, &l.sources, of, None),
         };
         let last = r is Interpreted::Outside(_);
@@ -184,7 +185,9 @@ pub fn every(
 {
     let Some(t) = trees(&mut *l) else { return lacking(b"a program with no Core W") };
     let code = compile::compile(&mut t);
-    let r = on_all(&code, 0, &t.prog.places, &l.sources, of, given, followed);
+    let w = Watch::begins(of.progress);
+    let r = on_all(&code, 0, &t.prog.places, &l.sources, of, given, followed, Some(&mut w));
+    w.ends();
     let Trees { prog, .. } = t;
     l.core = Some(prog);
     r
@@ -199,6 +202,7 @@ fn on_all(
     of: &ExploreOptions,
     given: &Given,
     followed: Option<&Buf<(u32, u32)>>,
+    watch: Option<&mut Watch>,
 ) -> Interpreted with
     Many,
     Os,
@@ -226,7 +230,7 @@ fn on_all(
         to_failure: of.stop_on_failure,
     };
     let files = handed(given);
-    let ex = with Process(
+    let (ex, stopped) = with Process(
         &given.args,
         &given.program,
         features(given.cpu),
@@ -234,16 +238,29 @@ fn on_all(
         Reached::nothing(),
     ) {
         with AtMost(of.jobs.map(|n| usize::try_from(n) ?? usize::MAX) ?? usize::MAX);
-        explore::explore(code, search)
+        match watch {
+            Some(w) => {
+                let ex = {
+                    with Watching(&mut *w);
+                    explore::watched(code, search)
+                };
+                (ex, w.stopped.map(|n| (n, w.by())))
+            },
+            None => (explore::explore(code, search), None),
+        }
     };
-    if let Some((_, ran)) = &ex.last {
-        if let End::Stopped(Stopped::Later(what)) = &ran.end { return lacking(what.as_bytes()) }
+    if let Some((_, ran)) = &ex.last && let End::Stopped(Stopped::Later(what)) = &ran.end {
+        return lacking(what.as_bytes())
     };
     let out: Buf<u8> = Buf::new();
-    let status = explore::report(&ex, places, at, &mut out);
+    let by = stopped.map(|s| s.1) ?? "";
+    let status = explore::reported(&ex, by, places, at, &mut out);
     let exit = match &ex.last {
         Some((_, ran)) => earned(&ran.end, status),
-        None => if status == 0 { Exit::Done } else { Exit::Inconclusive },
+        None => match stopped {
+            Some((n, _)) => Exit::Program(u8::try_from(128 +% n) ?? 128),
+            None => if status == 0 { Exit::Done } else { Exit::Inconclusive },
+        },
     };
     if let Some(steps) = followed {
         if !unconformed(&ex.walk, steps, places, at, &mut out) && exit is Exit::Done {

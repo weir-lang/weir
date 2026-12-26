@@ -4,15 +4,18 @@ use std::env::{var};
 use std::string::{String};
 use diag::{refuses};
 use tool::request::{ExploreOptions, RunOptions, Target, misuse};
-use tool::core::{judged, unsafes, with_packages};
+use tool::asked::{Asking};
+use tool::core::{unsafes, with_packages};
 use tool::iface_check::{members};
 use tool::exit::{Exit};
 use tool::files::{Failure, Files, is_dir};
-use tool::toolchain::{Cpu, Entered, Given, Interpreted, Loaded, Reads, Toolchain, lacks, read_program};
+use tool::toolchain::{Cpu, Entered, Given, Interpreted, Loaded, Reads, Toolchain, lacks};
 use tool::toolchain::{tell, unaccepted};
+use tool::verdict::{Reading, Subject, read, vouches};
 
 pub fn run(file: &Target, of: &RunOptions, args: &[Buf<u8>]) -> Exit with
     Files,
+    Asking,
     Toolchain,
     Env,
     Alloc {alloc: tail},
@@ -33,12 +36,18 @@ pub fn run(file: &Target, of: &RunOptions, args: &[Buf<u8>]) -> Exit with
         explain: *explain,
         trace: *trace,
     };
-    let l = match read_program(file, Reads::Program) {
-        Ok(l) => l,
+    let program = subject(file);
+    let (l, reading) = match read(&program) {
+        Ok(r) => r,
         Err(e) => return e,
     };
-    if let Some(e) = refused(&mut l, file, *unchecked) { return e };
+    if let Some(e) = refused(&mut l, reading, &program, *unchecked) { return e };
     printed(interpret(&mut l, &entered))
+}
+
+fn subject(file: &Target) -> Subject with Alloc {
+    let file = Target { path: file.path.clone(), layout: file.layout };
+    Subject { file, text: None, reads: Reads::Program, lib: false }
 }
 
 fn printed(r: Interpreted) -> Exit with Stdout, Stderr, Free {
@@ -74,6 +83,7 @@ pub fn given(file: &Target, dirs: &[Buf<u8>], args: &[Buf<u8>]) -> Given with
 
 pub fn explore(file: &Target, of: &ExploreOptions, args: &[Buf<u8>]) -> Exit with
     Files,
+    Asking,
     Toolchain,
     Env,
     Alloc {alloc: tail},
@@ -84,19 +94,22 @@ pub fn explore(file: &Target, of: &ExploreOptions, args: &[Buf<u8>]) -> Exit wit
 {
     // Each path starts from the host's files as they are, and none of them changes those.
     let given = Given { overlay: true, ..given(file, &of.dirs, args) };
-    let l = match read_program(file, Reads::Program) {
-        Ok(l) => l,
+    let program = subject(file);
+    let (l, reading) = match read(&program) {
+        Ok(r) => r,
         Err(e) => return e,
     };
-    if let Some(e) = refused(&mut l, file, of.unchecked) { return e };
+    if let Some(e) = refused(&mut l, reading, &program, of.unchecked) { return e };
     let followed = if of.conform { Some(Toolchain.follow(&mut l)) } else { None };
     printed(Toolchain.explore(&mut l, of, &given, followed.as_ref()))
 }
 
 // Checks the program before it runs, unless `unchecked`, and prints what it finds: the status of one
 // that does not run.
-fn refused(l: &mut Loaded, file: &Target, unchecked: Bool) -> Option<Exit> with
+fn refused(l: &mut Loaded, reading: Reading, of: &Subject, unchecked: Bool) -> Option<Exit> with
     Files,
+    Asking,
+    Env,
     Toolchain,
     Alloc {alloc: tail},
     Panic,
@@ -108,9 +121,9 @@ fn refused(l: &mut Loaded, file: &Target, unchecked: Bool) -> Option<Exit> with
         unsafes(&mut *l, &ms);
         unaccepted(&mut *l)
     } else {
-        judged(&mut *l, false)
+        vouches(&mut *l, reading, of)
     };
-    tell(&l.found, file.layout, &l.sources);
+    tell(&l.found, of.file.layout, &l.sources);
     if refuses(&l.found) { return Some(Exit::Diagnostics) };
     if l.outside.is_empty() { return None };
     lacks(&l.outside);
@@ -178,9 +191,7 @@ pub fn directories(specs: &[Buf<u8>], args: &[Buf<u8>]) -> Buf<(Buf<u8>, Buf<u8>
         for path in [whole, value] {
             let dir = directory_part(path);
             if dir.is_empty() || named(&out, dir) { continue };
-            if let Ok(at) = real_path(dir) {
-                if is_dir(&at) { out.push((Buf::from_slice(dir), at)) }
-            }
+            if let Ok(at) = real_path(dir) && is_dir(&at) { out.push((Buf::from_slice(dir), at)) }
         }
     };
     out

@@ -18,7 +18,8 @@ use tool::request::{Target};
 use tool::exit::{Exit};
 use tool::files::{Files};
 use tool::kernel_census::{Outside, Placed, UNUSED, census};
-use tool::kernel_decl::{has_repeats, program};
+use tool::iface_check::{members};
+use tool::kernel_decl::{COMMITTED, has_repeats, program};
 use tool::kernel_names::{Line, Names, Sort, cap_params, heading};
 use tool::kernel_reach::{growing};
 use tool::kernel_write::{Fragment, Writer, reject};
@@ -50,6 +51,7 @@ pub fn kernel(file: &Target, coverage: Bool) -> Exit with
 }
 
 fn written(l: &mut Loaded, coverage: Bool, elaborated: Bool) -> Exit with
+    Files,
     Toolchain,
     Alloc {alloc: tail},
     Panic,
@@ -57,6 +59,7 @@ fn written(l: &mut Loaded, coverage: Bool, elaborated: Bool) -> Exit with
     Stderr,
     Throw<String>,
 {
+    let packaged = !members(l).is_empty();
     judge(&mut *l, true);
     // The model reads what the program reaches of std as code of its own.
     complete(&mut *l);
@@ -91,6 +94,7 @@ fn written(l: &mut Loaded, coverage: Bool, elaborated: Bool) -> Exit with
     let missing = valueless(&ix, &of, &l.found);
     clean = clean && missing.is_empty();
     let w = Writer::new(&ix, growing(&ix), clean, missing.clone());
+    w.packaged = packaged;
     if coverage || elaborated {
         let c = census(&ix, &mut w, &unused);
         if let Some(what) = c.lost(&ix) { throw(what) };
@@ -100,7 +104,8 @@ fn written(l: &mut Loaded, coverage: Bool, elaborated: Bool) -> Exit with
         };
         let wanted = c.wanted(&ix);
         ix = ix.cut(&wanted);
-        w = Writer::new(&ix, growing(&ix), clean, missing)
+        w = Writer::new(&ix, growing(&ix), clean, missing);
+        w.packaged = packaged
     };
     let first = with First {
         if let Some(&at) = unused.first() { reject(UNUSED, at) };
@@ -117,7 +122,8 @@ fn written(l: &mut Loaded, coverage: Bool, elaborated: Bool) -> Exit with
             Exit::Done
         },
         Some(Outside { what, at: 0 }) => {
-            eprintln(f"outside the fragment: {what} in the prelude");
+            let of = if what.as_bytes() == COMMITTED.as_bytes() { "" } else { " in the prelude" };
+            eprintln(f"outside the fragment: {what}{of}");
             Exit::Refused
         },
         Some(o) => {
@@ -144,8 +150,8 @@ fn as_loaded(items: Buf<Item>, at: &[Place], lines: &[Line], sources: &Sources) 
     let generic: Buf<Buf<u8>> = Buf::new();
     for i in &items {
         if let Item::Fn(f) = i {
-            let p = at[usize::from(f.line)];
-            if sources.at(p.file).text[usize::from(p.lo)] == b'{' { continue };
+            let p = at[f.line];
+            if sources.at(p.file).text[p.lo] == b'{' { continue };
             if let Some((h, rest)) = f.name.split_once(b"__each") {
                 let of = Buf::from_slice(h);
                 of.extend_from_slice(rest);
@@ -167,7 +173,7 @@ fn as_loaded(items: Buf<Item>, at: &[Place], lines: &[Line], sources: &Sources) 
         } else if i is Item::Fn(_) {
             // A method's place is its body, any other's starts before its `fn`.
             let p = at[n];
-            match sources.at(p.file).text[usize::from(p.lo)] {
+            match sources.at(p.file).text[p.lo] {
                 b'{' => if is_provided(name.as_bytes(), &effects) { 2 } else { 1 },
                 _ => if contains(name.as_bytes(), b"__each") { 3 } else { 0 },
             }
@@ -198,7 +204,7 @@ fn unused(ix: &Names, of: &Placed, found: &[Diagnostic]) -> Buf<u32> with Alloc,
         if d.code != "R-UnusedCap" { continue };
         for i in &ix.items {
             for c in cap_params(i) {
-                let l = of.at[usize::from(c.line)];
+                let l = of.at[c.line];
                 if c.line != 0 && l == d.at { out.push(c.line) }
             }
         }

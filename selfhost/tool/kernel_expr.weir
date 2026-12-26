@@ -22,7 +22,7 @@ fn is_unit(ix: &Names, w: &Writer, e: &Expr) -> Bool with Alloc, Panic, Throw<St
     match bare(e) {
         Expr::Unit => true,
         Expr::Const(n) => {
-            if let Some(c) = ix.const_named(n) { if !(c.ty is ast::Ty::Unit) { return false } };
+            if let Some(c) = ix.const_named(n) && !(c.ty is ast::Ty::Unit) { return false };
             w.constant(ix, n) is Value::Unit
         },
         Expr::Block(b) => {
@@ -658,18 +658,16 @@ fn builtin(ix: &Names, w: &mut Writer, e: &Expr, c: &Call, at: u32) with
         };
         return one_name(ix, w, if n.eq_str("pool") { "pool" } else { "tracked" }, "c", o, at)
     };
-    if n.eq_str("alloc_ref") || n.eq_str("leak_ref") {
-        if let ([], [o, v]) = (caps, args) {
-            owner_operand(w, o, at);
-            w.ctor(ix, "allocRef", at);
-            w.out.key("leak");
-            w.out.bool(n.eq_str("leak_ref"));
-            w.out.key("o");
-            place(ix, w, o, at);
-            w.out.key("e");
-            expr(ix, w, v, at);
-            return w.out.end()
-        }
+    if (n.eq_str("alloc_ref") || n.eq_str("leak_ref")) && let ([], [o, v]) = (caps, args) {
+        owner_operand(w, o, at);
+        w.ctor(ix, "allocRef", at);
+        w.out.key("leak");
+        w.out.bool(n.eq_str("leak_ref"));
+        w.out.key("o");
+        place(ix, w, o, at);
+        w.out.key("e");
+        expr(ix, w, v, at);
+        return w.out.end()
     };
     if let Some(op) = pool_op(n) { return generational(ix, w, op, c, at) };
     if !caps.is_empty() { reject(f"`{n}` with capabilities", at) };
@@ -777,10 +775,8 @@ fn generational(ix: &Names, w: &mut Writer, op: PoolOp, c: &Call, at: u32) with
 fn owner_operand(w: &Writer, o: &Expr, around: u32) with Fragment, Alloc {
     let (e, at) = placed(o, around);
     while let Expr::Field(b, _) | Expr::Deref(b, _) = e { e = bare(b) };
-    if let Expr::Var(x) = e {
-        if w.owner_params.contains(x) {
-            reject("owner operand through a parameter borrowing a tracked or pool owner", at)
-        }
+    if let Expr::Var(x) = e && w.owner_params.contains(x) {
+        reject("owner operand through a parameter borrowing a tracked or pool owner", at)
     }
 }
 
@@ -795,12 +791,10 @@ fn with_(ix: &Names, w: &mut Writer, h: &WithExpr, at: u32) with
     names(&h.handler);
     if ix.left_out(&h.handler, Sort::Handler) { reject(f"prelude handler `{h.handler}`", at) };
     let d = ix.handler_named(&h.handler);
-    if let Some(d) = d {
-        if nests(d) {
-            // The clauses' frames come from the first `Alloc` (R-FrameAlloc clauses 6, 8 and 14).
-            if let Some(i) = d.caps.iter().position(|c| c.effect.eq_str("Alloc")) {
-                frame(w, h.caps.as_slice().get(i), "a nested clause frame's", at)
-            }
+    if let Some(d) = d && nests(d) {
+        // The clauses' frames come from the first `Alloc` (R-FrameAlloc clauses 6, 8 and 14).
+        if let Some(i) = d.caps.iter().position(|c| c.effect.eq_str("Alloc")) {
+            frame(w, h.caps.as_slice().get(i), "a nested clause frame's", at)
         }
     };
     binder(ix, &h.cap, at);

@@ -7,7 +7,7 @@ use std::test::{assert, assert_eq};
 use machine::archive::{is_archive};
 use machine::link::{Input};
 use machine::target::{Target};
-use tool::files::{Files, InMemory, Tree, join};
+use tool::files::{Entry, Files, InMemory, Tree, join};
 
 // A library as the linker takes it.
 pub struct Library {
@@ -102,6 +102,32 @@ pub fn of_c(t: Target) -> Option<Buf<Library>> with Files, Env, Alloc {
     Some(out)
 }
 
+// What a C compiler's code calls of its own compiler, beside what C's library has: the newest there is
+// of `/usr/lib/gcc/<machine>/<version>/libgcc.a`.
+fn compilers(t: Target) -> Option<Buf<u8>> with Files, Alloc {
+    let home: &[u8] = b"/usr/lib/gcc";
+    let machine = match t {
+        X86_64 => b"x86_64-",
+        Aarch64 => b"aarch64-",
+    };
+    let newest: Option<(usize, Buf<u8>)> = None;
+    let machines: Buf<Entry> = Buf::new();
+    let _ = list_dir(home, &mut machines);
+    for m in &machines {
+        if !m.name.as_bytes().starts_with(machine) { continue };
+        let dir = join(home, &m.name);
+        let versions: Buf<Entry> = Buf::new();
+        let _ = list_dir(&dir, &mut versions);
+        for v in &versions {
+            let (first, _) = v.name.as_bytes().split_once(b'.') ?? (v.name.as_bytes(), b"");
+            let Ok(n) = first.parse_usize() else { continue };
+            if newest.as_ref().is_some_and(|b| n < b.0) { continue };
+            if let Some(b) = beneath(&join(&dir, &v.name), b"libgcc.a", t) { newest = Some((n, b)) }
+        }
+    };
+    newest.map(|(_, b)| b)
+}
+
 // The libraries that `names` are, `lib<name>.so` or else `lib<name>.a`; why one is not.
 pub fn named(names: &[Buf<u8>], t: Target) -> Result<Buf<Library>, String> with
     Files,
@@ -113,6 +139,9 @@ pub fn named(names: &[Buf<u8>], t: Target) -> Result<Buf<Library>, String> with
     let out: Buf<Library> = Buf::new();
     // C's own are linked with every program that needs them.
     for n in names { if !(n.as_bytes() is b"c" | b"m") { add(n, true, &dirs, t, &mut out)? } };
+    if let Some(bytes) = compilers(t) {
+        out.push(Library { name: b"libgcc.a".to_buf(), bytes, kept: false })
+    };
     Ok(out)
 }
 

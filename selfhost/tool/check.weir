@@ -1,0 +1,143 @@
+// `weir check`: what is wrong with a program, as text, as JSON, or with what the checker held true at a
+// line.
+use std::buf::{Buf};
+use std::string::{String, ToBuf, print, println};
+use diag::{Diagnostic, Json, Layout, Severity, refuses, render};
+use tool::asked::{Asking};
+use tool::core::{judged, with_packages};
+use tool::exit::{Exit};
+use tool::files::{Files};
+use tool::iface_check::{members};
+use tool::request::{CheckMode, Target};
+use tool::toolchain::{Belief, Loaded, Reads, Toolchain, lacks, read_program, tell};
+use tool::verdict::{Subject, Verdict, verdict};
+
+// Judges the program: prints `ok`, or what is wrong with it.
+pub fn check(file: &Target, lib: Bool, how: CheckMode) -> Exit with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let json = match how {
+        CheckMode::Json => true,
+        CheckMode::Verdict => false,
+        CheckMode::Explain(line) => return explained(file, lib, line),
+    };
+    let reads = if lib { Reads::Module } else { Reads::Program };
+    let layout = if json { Layout::Json } else { file.layout };
+    let of = Subject { file: Target { path: file.path.clone(), layout }, text: None, reads, lib };
+    let Verdict { found, sources, outside } = match verdict(&of) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let is_whole = refuses(&found) || outside.is_empty();
+    if !json {
+        tell(&found, layout, &sources)
+    } else if is_whole {
+        let out: Buf<u8> = Buf::new();
+        { with ToBuf(&mut out) { render(&found, Json, &sources) } };
+        Stdout.write_bytes(&out)
+    };
+    if refuses(&found) { return Exit::Diagnostics };
+    if !is_whole {
+        lacks(&outside);
+        return Exit::Refused
+    };
+    if !json { println("ok") };
+    Exit::Done
+}
+
+// Prints what the checker held true at each statement and expression that starts on line `line` of the
+// program, with the errors there.
+fn explained(file: &Target, lib: Bool, line: u32) -> Exit with
+    Files,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let l = match read_program(file, if lib { Reads::Module } else { Reads::Program }) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if refuses(&l.found) {
+        tell(&l.found, file.layout, &l.sources);
+        return Exit::Diagnostics
+    };
+    let held = believe(&mut l, lib, line);
+    with_packages(&mut l);
+    let (warnings, errors): (Buf<Diagnostic>, Buf<Diagnostic>) = (Buf::new(), Buf::new());
+    for d in replace(&mut l.found, Buf::new()).into_iter() {
+        if d.severity == Severity::Error { errors.push(d) } else { warnings.push(d) }
+    };
+    tell(&warnings, file.layout, &l.sources);
+    let out = String::from_fmt(
+        f"explain line {line}: each instance's final pass; ghost checks (muted drop-glue `get` atoms and clause prechecks, loop iterations before the fixpoint) omitted\n",
+    );
+    if errors.is_empty() {
+        out.push_str("verdict: accepted\n")
+    } else {
+        out.push_fmt(f"verdict: rejected, {errors.len()} diagnostics\n")
+    };
+    if held.is_empty() {
+        out.push_fmt(
+            f"nothing on line {line} was checked: it holds no statement or expression of any code unit\n",
+        )
+    };
+    let unit: &[u8] = b"";
+    for b in &held {
+        if unit != b.unit.as_bytes() {
+            unit = &b.unit;
+            out.push_fmt(f"in `{l.names.shown(b.at.file, &b.unit)}`\n")
+        };
+        out.push_fmt(&believed(&l, b))
+    };
+    for e in &errors {
+        let at = l.sources.loc(e.at);
+        if e.at.file == 0 && at.line == line { out.push_fmt(f"  {at} error[{e.code}]: {e.text}\n") }
+    };
+    print(&out);
+    // What the packages commit is held to entries, which that check did not tell.
+    let ms = members(&l);
+    let of: Buf<Diagnostic> = Buf::new();
+    if !ms.is_empty() {
+        if let Ok(again) = read_program(file, if lib { Reads::Module } else { Reads::Program }) {
+            judged(&mut again, lib);
+            again.found.retain(
+                |d| d.severity == Severity::Error
+                    && !errors.iter().any(|e| e.code == d.code && e.at == d.at),
+            );
+            tell(&again.found, file.layout, &again.sources);
+            of.append(&mut again.found)
+        }
+    };
+    if !errors.is_empty() || !of.is_empty() { return Exit::Diagnostics };
+    if !l.outside.is_empty() {
+        lacks(&l.outside);
+        return Exit::Refused
+    };
+    Exit::Done
+}
+
+// `b`, a line for the code it is of, cut at the end of its first, and one for each thing known there.
+fn believed(l: &Loaded, b: &Belief) -> String with Alloc, Panic {
+    let code = &l.sources.at(b.at.file).text[b.at.lo..b.at.hi];
+    let first = &code[..code.find(b"\n") ?? code.len()];
+    let out = String::from_fmt(
+        f"  {l.sources.loc(b.at)} {b.what} {String::from_utf8_lossy(first)}",
+    );
+    let text = l.names.shown(b.at.file, b.text.as_bytes());
+    if b.what == "expr" {
+        out.push_fmt(f": {text}\n");
+        return out
+    };
+    out.push('\n');
+    for t in text.lines() { out.push_fmt(f"      {t}\n") };
+    out
+}

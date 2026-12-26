@@ -6,7 +6,7 @@ use std::string::{String, eprintln, print, println};
 use std::test::{assert_eq};
 use diag::{refuses};
 use tool::request::{CoinPath, ExploreOptions, Runner, Target, TestOptions};
-use tool::core::{judged};
+use tool::asked::{Asking};
 use tool::exec::{Exec};
 use tool::exit::{Exit};
 use tool::explain::{rule_names};
@@ -20,13 +20,14 @@ use tool::test_end::{Results, TestEnd};
 use tool::test_judge::{Judged, Limits, Placement, judge};
 use tool::test_list::{Home, Test, chosen, homes, tests};
 use tool::test_native::{run_native};
-use tool::toolchain::{Entered, Interpreted, Loaded, Reads, Toolchain, lacks, load_program};
-use tool::toolchain::{read_program, tell};
+use tool::toolchain::{Entered, Interpreted, Loaded, Reads, Toolchain, lacks, tell};
+use tool::verdict::{Subject, read, vouches};
 
 // Runs the tests of the file, or of the package at or above the directory, that `file` names; `args`
 // is what the programs read as their arguments.
 pub fn test(file: &Target, of: &TestOptions, args: &[Buf<u8>]) -> Exit with
     Files,
+    Asking,
     Exec,
     Toolchain,
     Env,
@@ -37,19 +38,25 @@ pub fn test(file: &Target, of: &TestOptions, args: &[Buf<u8>]) -> Exit with
     Throw<String> migrates,
 {
     let limits = Limits { fuel: of.fuel, weak: of.weak, given: given(file, &of.dirs, args) };
-    let read = if is_dir(&file.path) {
+    let (path, text) = if is_dir(&file.path) {
         match whole(&file.path, "test") {
-            Ok((entry, text)) => load_program(&entry, text, file.layout, Reads::Program),
+            Ok((entry, text)) => (entry, Some(text)),
             Err(why) => {
                 eprintln(&why);
                 return Exit::Refused
             },
         }
     } else {
-        read_program(file, Reads::Program)
+        (file.path.clone(), None)
     };
-    let l = match read {
-        Ok(l) => l,
+    let program = Subject {
+        file: Target { path, layout: file.layout },
+        text,
+        reads: Reads::Program,
+        lib: true,
+    };
+    let (l, reading) = match read(&program) {
+        Ok(r) => r,
         Err(e) => return e,
     };
     if !l.outside.is_empty() && !refuses(&l.found) {
@@ -58,7 +65,7 @@ pub fn test(file: &Target, of: &TestOptions, args: &[Buf<u8>]) -> Exit with
     };
     let kept = if of.runner is Runner::Native { kept(&l, of) } else { None };
     let found = kept.as_ref().is_some_and(|k| k.program().is_some());
-    if !found { judged(&mut l, true) };
+    if !found { vouches(&mut l, reading, &program) };
     // Nothing is told again of a program that was kept: nothing was told of it. What the check does not
     // judge yet is told of a program that is interpreted alone.
     if !l.found.is_empty() { kept = None };
@@ -135,8 +142,8 @@ pub fn test(file: &Target, of: &TestOptions, args: &[Buf<u8>]) -> Exit with
     if skipped.is_none() && !docs.is_empty() { print(f" ({docs.len()} doc)") };
     print(f": {tally.passed} passed, {listed - tally.passed - tally.not_run} failed");
     if tally.not_run != 0 { print(f", {tally.not_run} not run") };
-    if let Some(flag) = skipped {
-        if !docs.is_empty() { print(f", {docs.len()} doc tests not run under {flag}") }
+    if let Some(flag) = skipped && !docs.is_empty() {
+        print(f", {docs.len()} doc tests not run under {flag}")
     };
     if !of.filter.is_empty() { print(f", {count - all.len() - docs.len()} filtered out") };
     println("");

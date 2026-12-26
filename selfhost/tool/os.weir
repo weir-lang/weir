@@ -53,6 +53,13 @@ pub effect Os {
     // How many processors this process may run on.
     fn processor_count() -> usize;
     fn process_id() -> i32;
+    // Has SIGINT and SIGTERM wait for `signalled` (`true`), or end the process as they do.
+    fn hold_signals(yes: Bool);
+    // The signal that waits, if one does.
+    fn signalled() -> Option<i32>;
+    // Milliseconds of a clock that only goes on.
+    fn milliseconds() -> i64;
+    fn is_terminal(fd: i32) -> Bool;
     // Appends the kernel's name of the machine.
     fn machine(to: &mut Buf<u8>);
 }
@@ -185,6 +192,34 @@ fn copy_string(p: Ptr<u8> in foreign, to: &mut Buf<u8>) with Alloc {
         i +%= 1
     }
 }
+
+// The bits of SIGINT (2) and SIGTERM (15) in glibc's `sigset_t`.
+const STOPS: [u64; 16] = [1 << 1 | 1 << 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+const SIG_BLOCK: i32 = 0;
+
+const SIG_UNBLOCK: i32 = 1;
+
+const CLOCK_MONOTONIC: i32 = 1;
+
+extern "C" fn c_sigmask(
+    how: i32,
+    of: &[u64; 16],
+    had: Option<&mut [u64; 16]>,
+) -> i32 with {block} link "pthread_sigmask";
+
+extern "C" fn c_sigtimedwait(
+    of: &[u64; 16],
+    about: Option<&mut [u64; 16]>,
+    most: &[i64; 2],
+) -> i32 with {block} link "sigtimedwait";
+
+extern "C" fn c_clock_gettime(
+    which: i32,
+    to: &mut [i64; 2],
+) -> i32 with {block} link "clock_gettime";
+
+extern "C" fn c_isatty(fd: i32) -> i32 with {block} link "isatty";
 
 handler Libc: link shared for Os with Alloc portable {
     fn open_file(path, how) {
@@ -323,6 +358,21 @@ handler Libc: link shared for Os with Alloc portable {
     }
     fn process_id() {
         c_getpid()
+    }
+    fn hold_signals(yes) {
+        c_sigmask(if yes { SIG_BLOCK } else { SIG_UNBLOCK }, &STOPS, None);
+    }
+    fn signalled() {
+        let n = c_sigtimedwait(&STOPS, None, &[0, 0]);
+        if n < 0 { None } else { Some(n) }
+    }
+    fn milliseconds() {
+        let at = [0i64; 2];
+        c_clock_gettime(CLOCK_MONOTONIC, &mut at);
+        at[0] *| 1_000 +| at[1] / 1_000_000
+    }
+    fn is_terminal(fd) {
+        c_isatty(fd) == 1
     }
     fn machine(to) {
         let names = [0u8; 512];

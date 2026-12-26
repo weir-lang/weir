@@ -1,0 +1,241 @@
+// What a check said, as bytes that a later one reads back: its diagnostics and the files they point
+// into, whose texts are read again where one is shown.
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use check::report;
+use diag::{Cause, Diagnostic, Edit, Fix, FixClass, Note, Severity};
+use elab::fault;
+use place::{Place, Sources};
+
+struct At: forget copy {
+    file: u32,
+    lo: u32,
+    hi: u32,
+}
+
+struct Text {
+    at: At,
+    text: String,
+}
+
+struct Reason {
+    code: String,
+    of: Text,
+}
+
+struct Mend {
+    // Whether it may be applied unasked.
+    applicable: Bool,
+    title: String,
+    edits: Buf<Text>,
+}
+
+struct Told {
+    error: Bool,
+    of: Reason,
+    notes: Buf<Text>,
+    causes: Buf<Reason>,
+    fixes: Buf<Mend>,
+}
+
+pub struct File {
+    // As messages name it, its path from the working directory but for std's.
+    pub name: String,
+    pub library: Bool,
+    pub shown: Bool,
+}
+
+pub struct Said {
+    // The files of the program, where anything was told.
+    files: Buf<File>,
+    told: Buf<Told>,
+    // What the toolchain does not judge.
+    pub outside: Buf<Buf<u8>>,
+}
+
+impl Encode for At = DeriveEncode;
+impl Decode for At = DeriveDecode;
+impl Encode for Text = DeriveEncode;
+impl Decode for Text = DeriveDecode;
+impl Encode for Reason = DeriveEncode;
+impl Decode for Reason = DeriveDecode;
+impl Encode for Mend = DeriveEncode;
+impl Decode for Mend = DeriveDecode;
+impl Encode for Told = DeriveEncode;
+impl Decode for Told = DeriveDecode;
+impl Encode for File = DeriveEncode;
+impl Decode for File = DeriveDecode;
+impl Encode for Said = DeriveEncode;
+impl Decode for Said = DeriveDecode;
+
+// The rules that neither phase of a check tells of itself: its command does.
+const OTHERS: [Str; 10] = [
+    "W-Parse",
+    "W-Export",
+    "R-Ceiling",
+    "R-Lock",
+    "R-DepSource",
+    "R-DepName",
+    "R-DepCycle",
+    "R-UnsafeDep",
+    "R-Canonical",
+    "R-EntryFact",
+];
+
+// The rule called `n`.
+fn rule(n: &[u8]) -> Option<Str> {
+    for c in OTHERS { if c.as_bytes() == n { return Some(c) } };
+    comptime for v in variants::<report::Rule>() {
+        let c = ([v] {}).name();
+        if c.as_bytes() == n { return Some(c) }
+    };
+    comptime for v in variants::<fault::Rule>() {
+        let c = ([v] {}).name();
+        if c.as_bytes() == n { return Some(c) }
+    };
+    None
+}
+
+fn at(p: Place) -> At {
+    At { file: p.file, lo: p.lo, hi: p.hi }
+}
+
+fn place(a: At) -> Place {
+    Place { file: a.file, lo: a.lo, hi: a.hi }
+}
+
+fn text(p: Place, t: &String) -> Text with Alloc {
+    Text { at: at(p), text: t.clone() }
+}
+
+impl Said {
+    // `None` where a rule is one that would not be read back.
+    pub fn of(found: &[Diagnostic], outside: &Buf<Buf<u8>>, sources: &Sources) -> Option<Said> with
+        Alloc,
+        Panic,
+    {
+        let out = Said { files: Buf::new(), told: Buf::new(), outside: outside.clone() };
+        if found.is_empty() { return Some(out) };
+        for i in 0..sources.count().wrap::<u32>() {
+            let s = sources.at(i);
+            out.files.push(File { name: s.name.clone(), library: s.library, shown: s.shown })
+        };
+        for d in found { out.told.push(told(d)?) };
+        Some(out)
+    }
+
+    pub fn is_empty(&self) -> Bool {
+        self.told.is_empty()
+    }
+
+    // The diagnostics and their files, the texts of those that one is in as `read` answers them; `None`
+    // where a rule is not known.
+    pub fn back(&self, read: fn(&File) -> Buf<u8>) -> Option<(Buf<Diagnostic>, Sources)> with
+        Alloc,
+        Panic,
+    {
+        let sources = Sources::new();
+        for f in &self.files, i in 0u32.. {
+            let text = if self.told.iter().any(|t| t.is_in(i)) { read(f) } else { Buf::new() };
+            if f.shown {
+                sources.add(f.name.clone(), text, f.library)
+            } else {
+                sources.named(f.name.clone(), text)
+            };
+        };
+        let found: Buf<Diagnostic> = Buf::new();
+        for t in &self.told { found.push(diagnostic(t)?) };
+        Some((found, sources))
+    }
+
+    pub fn files(&self) -> &[File] {
+        &self.files
+    }
+}
+
+impl Told {
+    fn is_in(&self, file: u32) -> Bool {
+        self.of.of.at.file == file
+            || self.notes.iter().any(|n| n.at.file == file)
+            || self.causes.iter().any(|c| c.of.at.file == file)
+            || self.fixes.iter().any(|f| f.edits.iter().any(|e| e.at.file == file))
+    }
+}
+
+fn reason(code: Str, p: Place, t: &String) -> Option<Reason> with Alloc {
+    rule(code.as_bytes())?;
+    Some(Reason { code: String::from_str(code), of: text(p, t) })
+}
+
+fn told(d: &Diagnostic) -> Option<Told> with Alloc {
+    let out = Told {
+        error: d.severity == Severity::Error,
+        of: reason(d.code, d.at, &d.text)?,
+        notes: Buf::new(),
+        causes: Buf::new(),
+        fixes: Buf::new(),
+    };
+    for n in &d.notes { out.notes.push(text(n.at, &n.text)) };
+    for c in &d.causes { out.causes.push(reason(c.code, c.at, &c.text)?) };
+    for f in &d.fixes {
+        let edits: Buf<Text> = Buf::new();
+        for e in &f.edits { edits.push(text(e.at, &e.text)) };
+        out.fixes.push(Mend {
+            applicable: f.class is FixClass::Applicable,
+            title: f.title.clone(),
+            edits,
+        })
+    };
+    Some(out)
+}
+
+fn diagnostic(t: &Told) -> Option<Diagnostic> with Alloc {
+    let d = Diagnostic {
+        code: rule(t.of.code.as_bytes())?,
+        severity: if t.error { Severity::Error } else { Severity::Warning },
+        at: place(t.of.of.at),
+        text: t.of.of.text.clone(),
+        notes: Buf::new(),
+        causes: Buf::new(),
+        fixes: Buf::new(),
+    };
+    for n in &t.notes { d.notes.push(Note { at: place(n.at), text: n.text.clone() }) };
+    for c in &t.causes {
+        let code = rule(c.code.as_bytes())?;
+        d.causes.push(Cause { at: place(c.of.at), code, text: c.of.text.clone() })
+    };
+    for f in &t.fixes {
+        let edits: Buf<Edit> = Buf::new();
+        for e in &f.edits { edits.push(Edit { at: place(e.at), text: e.text.clone() }) };
+        let class = if f.applicable { FixClass::Applicable } else { FixClass::Suggestion };
+        d.fixes.push(Fix { class, title: f.title.clone(), edits })
+    };
+    Some(d)
+}
+
+#[test]
+fn what_was_said_is_said_again() with Alloc, Panic {
+    let sources = Sources::new();
+    sources.add(String::from_str("a.weir"), b"fn f() {}\n".to_buf(), false);
+    let here = Place { file: 0, lo: 3, hi: 4 };
+    let found: Buf<Diagnostic> = Buf::new();
+    found.push(
+        Diagnostic::warning("S-UnusedItem", here, "unused").note(here, "here").fix(
+            "drop it",
+            Suggestion,
+            here,
+            "",
+        ),
+    );
+    let said = Said::of(&found, &Buf::new(), &sources).expect("the rule is known");
+    let (back, of) = said.back(|_| b"fn f() {}\n".to_buf()).expect("it is known still");
+    assert_eq(back.len(), 1);
+    assert_eq(back[0].code, "S-UnusedItem");
+    assert_eq(back[0].notes[0].text.as_bytes(), b"here");
+    assert(back[0].fixes[0].class is FixClass::Suggestion, "the class of a fix");
+    assert_eq(of.slice(back[0].at), b"f");
+    found[0].code = "X-None";
+    assert(Said::of(&found, &Buf::new(), &sources).is_none(), "a rule nobody knows")
+}

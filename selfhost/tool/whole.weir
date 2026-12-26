@@ -6,12 +6,14 @@ use std::string::{String};
 use ast;
 use check::entries;
 use check::entries::{Entries};
+use check::evaluated::{Evaluated};
 use check::program::{check_knowing, follow, publish};
 use check::report::{Found, diagnostics};
-use diag::{Diagnostic, Severity, refuses};
+use diag::{Diagnostic, Severity};
 use place::{Place, Places, Sources};
 use elab::cx;
 use elab::heads::{Heads, bodies_kept, heads};
+use elab::poison::{absent};
 use elab::load::{Source};
 use elab::lose::{Every};
 use elab::remedy::{reported};
@@ -26,7 +28,7 @@ use native::options::{Options};
 use native::program::{compiled, index, lowered, lowered_library};
 use native::types::{Types};
 use opt::program::{made_for};
-use refuse::{Refusal, Refusals, Refuse};
+use refuse::{Refusal, Refusals, Refuse, refuse};
 use rounds;
 use rounds::{Beliefs, Held};
 use tool::entered::{entered};
@@ -38,7 +40,7 @@ use tool::iface_text::{Sort};
 use tool::interpreter::{each, every, once};
 use tool::os::{Os};
 use tool::program::{completed, loaded};
-use tool::toolchain::{Belief, Compiled, Loaded, Reads, Toolchain};
+use tool::toolchain::{Belief, Canonical, Compiled, Loaded, Reads, Toolchain};
 use machine::build::{assembled, linked};
 use machine::elf::{relocatable};
 use machine::lines::{describe};
@@ -58,13 +60,17 @@ pub handler Whole for Toolchain with
     Panic quiet portable,
 {
     fn load(path, text, reads) {
-        loaded(path, text, &join(&root(), b"std"), reads)
+        loaded(path, text, &join(&root(), b"std"), reads, None)
+    }
+    fn load_among(path, text, edited) {
+        loaded(path, text, &join(&root(), b"std"), Reads::Module, Some(edited))
     }
     fn judge(l, lib) {
         judged(l, lib, &join(&root(), b"std"), Asked::Verdict);
     }
     fn publish(l, lib) {
-        let Learnt { entries, .. } = judged(l, lib, &join(&root(), b"std"), Asked::Entries);
+        let Learnt { entries, canons, .. } = judged(l, lib, &join(&root(), b"std"), Asked::Entries);
+        l.canons = canons;
         entries
     }
     fn believe(l, lib, line) {
@@ -85,7 +91,7 @@ pub handler Whole for Toolchain with
     fn type_at(l, at) {
         let Learnt { types, .. } = judged(l, true, &join(&root(), b"std"), Asked::Types(at));
         let places = &l.core.as_ref().expect("the program was read").places;
-        match innermost(types, places)? {
+        match innermost(types, places, &l.sources.at(0).text, at)? {
             Some(t) => Ok(Some(t)),
             // What is judged without its body may hold one.
             None => match l.outside.first() {
@@ -105,7 +111,7 @@ pub handler Whole for Toolchain with
             Ok(t) => t,
             Err(e) => return Err(unread(path, e)),
         };
-        let l = loaded(path, text, &join(&root(), b"std"), Reads::Part(t.home()))?;
+        let l = loaded(path, text, &join(&root(), b"std"), Reads::Part(t.home()), None)?;
         l.found.retain(|d| d.severity == Severity::Error);
         let core = match l.core.take() {
             Some(core) if l.found.is_empty() && l.outside.is_empty() => core,
@@ -196,6 +202,9 @@ fn made(
     let out = {
         with Faults(&mut faults);
         with Lacking(Buf::new());
+        if !core.uses.is_empty() {
+            refuse("a `use` (`weir elaborate` prints a program whole),", b"")
+        };
         let (idx, types) = index(core, texts);
         by(&idx, types)
     };
@@ -236,13 +245,27 @@ struct Told {
 }
 
 // Keeps the entries of the items, what one lacks told before it, and the types of the expressions at
-// the places `near`, ascending.
+// the places `near`, ascending. `residuals`: with each function's residual row.
 handler Keep(
     to: &mut Buf<Told>,
     mut lacks: Option<Buf<u8>>,
     near: &[u32],
     types: &mut Buf<(u32, String, Bool)>,
+    canons: &mut Buf<(Canonical, u32)>,
+    residuals: Bool,
 ) for Entries with Alloc {
+    fallible fn asks_residuals() {
+        self.residuals
+    }
+    fn canonical(of, by, unending, at) {
+        let c = Canonical {
+            of: Buf::from_slice(of),
+            by: Buf::from_slice(by),
+            unending,
+            at: Place { file: 0, lo: 0, hi: 0 },
+        };
+        self.canons.push((c, at))
+    }
     fallible fn asks_types(to) {
         self.types.clear();
         to.extend_from_slice(self.near)
@@ -319,6 +342,7 @@ enum Asked: forget copy {
 
 struct Learnt {
     entries: Buf<iface_text::Entry>,
+    canons: Buf<Canonical>,
     // By the place each is of, and whether it is a call's.
     types: Buf<(u32, String, Bool)>,
     beliefs: Buf<Belief>,
@@ -344,7 +368,7 @@ fn on_line(p: &ast::Program, of: &Sources, line: u32) -> Buf<u32> with Alloc, Pa
 fn near(l: &Loaded, at: u32) -> Buf<u32> with Alloc, Panic {
     let out: Buf<u32> = Buf::new();
     let core = l.core.as_ref() ?? return out;
-    let text = &l.sources.at(0).text[..usize::from(at)];
+    let text = &l.sources.at(0).text[..at];
     let line = text.rfind(b"\n").map_or(0, |i| i + 1).wrap::<u32>();
     for row in 0..core.places.count() {
         let n = core.places.number(row);
@@ -356,11 +380,14 @@ fn near(l: &Loaded, at: u32) -> Buf<u32> with Alloc, Panic {
 }
 
 // Of `types`, by the places they are of, that of the innermost expression. Lowering makes several at one
-// place: what it borrows after making it is the value written there, and of any others which is the
-// value is not known here.
+// place: what it borrows after making it is the value written there; of an `if let`, a `while let` or a
+// `let … else`, what it matches comes before what it is; and of any others which is the value is not
+// known here. `asked` is the byte of `text` that is asked about.
 fn innermost(
     types: Buf<(u32, String, Bool)>,
     places: &Places,
+    text: &[u8],
+    asked: u32,
 ) -> Result<Option<String>, String> with Alloc, Panic {
     let at: Option<Place> = None;
     // The types there but `!`, each once in a row.
@@ -385,10 +412,19 @@ fn innermost(
         return Ok(if ends { Some(String::from_str("!")) } else { None })
     };
     let lent = t.as_bytes().strip_prefix(b"&mut ") ?? t.as_bytes().strip_prefix(b"&") ?? b"";
-    if met.len() == 1 && met[0].0.as_bytes() == lent {
-        if let Some((made, by_call)) = met.pop() {
-            t = made;
-            calls = by_call
+    if met.len() == 1 && met[0].0.as_bytes() == lent && let Some((made, by_call)) = met.pop() {
+        t = made;
+        calls = by_call
+    };
+    if met.len() == 1 && let Some(p) = at {
+        let (own, after) = (&text[usize::from(p.lo)..], &text[usize::from(p.hi)..]);
+        let form = own.starts_with(b"if let ") || own.starts_with(b"while let ");
+        if form || after.starts_with(b" else ") {
+            let (scrutinee, by_call) = met.pop().expect("there is one");
+            if !(form && asked == p.lo) {
+                t = scrutinee;
+                calls = by_call
+            }
         }
     };
     if calls && contains(t.as_bytes(), b"&") {
@@ -409,9 +445,18 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
     Panic quiet,
 {
     let near = if let Asked::Types(at) = asked { near(l, at) } else { Buf::new() };
+    let residuals = l.residuals;
     let (types, beliefs): (Buf<(u32, String, Bool)>, Buf<Belief>) = (Buf::new(), Buf::new());
     let steps: Buf<(u32, u32)> = Buf::new();
-    let prog = l.core.take() ?? return Learnt { entries: Buf::new(), types, beliefs, steps };
+    let canons: Buf<Canonical> = Buf::new();
+    let prog = l.core.take() ?? return Learnt {
+        entries: Buf::new(),
+        canons,
+        types,
+        beliefs,
+        steps,
+    };
+    let served: Buf<(Canonical, u32)> = Buf::new();
     let held = Beliefs::new();
     if let Asked::Beliefs(line) = asked { held.near = on_line(&prog, &l.sources, line) };
     let (module, library) = (l.imports.is_some(), rounds::library(&l.sources));
@@ -431,13 +476,16 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
             None if prog.uses.is_empty() => Heads::none(),
             None => heads(&mut cx::Cx::new(), &prog.uses),
         };
+        if let (Some(cx), false) = (&l.elaborated, module) { named.absent = absent(cx) };
         let apart: Buf<usize> = Buf::new();
         for h in &l.headers { if let Some(i) = named.takes(&mut prog, h) { apart.push(i) } };
+        let e = Evaluated::new();
         found = rounds::believed(
             &mut prog,
             &mut named,
             &library,
             &mut held,
+            &mut e,
             |p, lines| match &mut l.elaborated {
                 Some(cx) if module => {
                     swap(&mut cx.hir.sources, &mut l.sources);
@@ -456,12 +504,14 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
                     Asked::Steps => steps = follow(p, std, e),
                     Asked::Entries | Asked::Types(_) => {
                         told.clear();
-                        with Keep(&mut told, None, &near, &mut types);
+                        served.clear();
+                        with Keep(&mut told, None, &near, &mut types, &mut served, residuals);
                         publish(p, std, e)
                     },
                 }
             },
         );
+        for t in &mut told { if let Some(v) = e.texts.get(&t.at) { t.entry.values(v) } };
         while let Some(i) = apart.pop() {
             let f = named.prog.items.pop() ?? break;
             prog.items.insert_checked(i, f)
@@ -475,16 +525,29 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
         if let Some(p) = prog.places.get(at) { entry.at = p };
         entries.push(entry)
     };
+    for (c, at) in served.into_iter() {
+        if let Some(p) = prog.places.get(at) { c.at = p };
+        canons.push(c)
+    };
     for Held { what, at, unit, text } in replace(&mut held.of, Buf::new()).into_iter() {
         if let Some(at) = prog.places.get(at) { beliefs.push(Belief { what, at, unit, text }) }
     };
-    // A program at fault may have lost its `main` to the fault.
-    if !lib && !refuses(&l.found) && !has_main(&prog) {
+    let whole = !l.found.iter().any(
+        |d| d.severity == Severity::Error && d.code.as_bytes().starts_with(b"S-"),
+    );
+    // One that a fault took, or that this toolchain has not, is no lack of the program's; of modules that
+    // others stand beside, which one a fault took is not said.
+    let taken = !l.outside.is_empty()
+        || l.gone.iter().any(|g| &g.name[..] == b"main")
+        || module && !whole;
+    if !lib && !taken && !has_main(&prog) {
         let at = first_item(&prog, &l.sources);
-        l.found.push(Diagnostic::error("W-Name", at, no_main(&prog)))
+        // What it is run with instead is said of a whole program.
+        let text = if whole { no_main(&prog) } else { "no `main` function" };
+        l.found.push(Diagnostic::error("W-Name", at, text))
     };
     // What is wrong in another module is found where that one is checked.
-    if module { found.retain(|f| prog.places.get(f.at).is_some_and(|p| p.file == 0)) };
+    if module { found.retain(|f| prog.places.get(f.at).is_some_and(|p| l.own.contains(p.file))) };
     let ds = if let Some(cx) = &mut l.elaborated {
         swap(&mut cx.hir.sources, &mut l.sources);
         let ds = reported(cx, &prog, found);
@@ -497,7 +560,7 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
     accepted_only(&mut l.found);
     in_place(&mut l.found);
     l.core = Some(prog);
-    Learnt { entries, types, beliefs, steps }
+    Learnt { entries, canons, types, beliefs, steps }
 }
 
 // The program's first item, where one that lacks a `main` is told so.

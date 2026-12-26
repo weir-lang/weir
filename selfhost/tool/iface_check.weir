@@ -33,8 +33,8 @@ const RULE: Str = "R-Interface";
 pub fn members(l: &Loaded) -> Buf<Member> with Files, Alloc, Panic {
     let out: Buf<Member> = Buf::new();
     let known: Buf<(Buf<u8>, Option<usize>)> = Buf::new();
-    let count = if l.imports.is_some() { 1 } else { l.sources.count() };
-    for file in 0..count.wrap::<u32>() {
+    for file in 0..l.sources.count().wrap::<u32>() {
+        if l.imports.is_some() && !l.own.contains(file) { continue };
         let path = l.sources.at(file).name.as_bytes();
         if path.starts_with(b"<std>") || is_left_out(l, file) { continue };
         let dir = parent(path);
@@ -110,7 +110,7 @@ fn blessing(l: &Loaded, ms: &[Member], m: &Member) -> String with Files, Alloc, 
             // A manifest is among them where something is wrong there.
             others |= !s.library && !s.name.as_bytes().ends_with(MANIFEST.as_bytes())
         };
-        if others && l.imports.is_some() {
+        if others && l.imports.is_some() && !l.part {
             return String::from_fmt(f"`weir interface --bless --lib {shown}` rewrites it")
         };
         return String::from_fmt(f"`weir interface --bless {shown}` rewrites it")
@@ -206,6 +206,25 @@ pub fn circle(l: &mut Loaded) -> Buf<Buf<u8>> with Alloc, Panic {
     out
 }
 
+// Of the modules `ms` of the whole program `l`, those that use its entry, themselves or through
+// others, and whose committed interface is not its entries of `es`.
+pub fn behind(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) -> Buf<Buf<u8>> with
+    Files,
+    Alloc,
+    Panic,
+{
+    let out: Buf<Buf<u8>> = Buf::new();
+    let Some(cx) = &mut l.elaborated else { return out };
+    let users = users(cx, FileId(0));
+    for m in ms {
+        if m.file == 0 || !users.contains(m.file) { continue };
+        let found: Buf<Diagnostic> = Buf::new();
+        judged(l, m, &of_file(es, m.file), &String::new(), &mut found);
+        if !found.is_empty() { out.push(m.path.clone()) }
+    };
+    out
+}
+
 // Adds to what is found of `l`, whose entries are `es`, how each committed interface differs from its
 // module's.
 pub fn interfaces(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) with Files, Alloc, Panic {
@@ -287,12 +306,10 @@ fn judged(
                 Change::Signature(_) => !e.header.as_bytes().ends_with(b"= "),
                 _ => false,
             };
-            if let Some(what) = &e.lacks {
-                if !told {
-                    let o = String::from_fmt(f"{what} in `{e.name}`");
-                    l.outside.push(Buf::from_slice(o.as_bytes()));
-                    continue
-                }
+            if let Some(what) = &e.lacks && !told {
+                let o = String::from_fmt(f"{what} in `{e.name}`");
+                l.outside.push(Buf::from_slice(o.as_bytes()));
+                continue
             }
         };
         let at = if let Some(e) = e { e.at } else { top };
@@ -364,15 +381,13 @@ pub fn bless(l: &Loaded, ms: &[Member], es: &Buf<Entry>) -> Result<Buf<Blessed>,
     let entry = l.sources.at(0).name.as_bytes();
     let own = ms.iter().find(|m| m.file == 0).map(|m| m.node);
     let refused: Buf<String> = Buf::new();
-    if let Some(n) = own {
-        if l.graph.nodes[n].git {
-            refused.push(
-                String::from_fmt(
-                    f"weir: {entry} is in a fetched git package, whose interfaces are its publisher's",
-                ),
-            );
-            return Err(refused)
-        }
+    if let Some(n) = own && l.graph.nodes[n].git {
+        refused.push(
+            String::from_fmt(
+                f"weir: {entry} is in a fetched git package, whose interfaces are its publisher's",
+            ),
+        );
+        return Err(refused)
     };
     let (files, texts): (Buf<Blessed>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
     let lacks: Buf<String> = Buf::new();

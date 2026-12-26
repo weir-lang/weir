@@ -24,12 +24,6 @@ pub fn query(file: &Target, kind: &[u8], about: &[u8]) -> Exit with
     Stdout,
     Stderr,
 {
-    // The check judges what a limit admits of a residual, but not which effects at which arguments it
-    // is, nor that a capability's op may not end.
-    if kind == b"residual" {
-        eprintln("weir: `weir query residual` is not in this toolchain yet");
-        return Exit::Refused
-    };
     let l = match read_program(file, Reads::Program) {
         Ok(l) => l,
         Err(e) => return e,
@@ -45,6 +39,7 @@ pub fn query(file: &Target, kind: &[u8], about: &[u8]) -> Exit with
         return Exit::Done
     };
     if kind == b"type" { return type_of(&mut l, file, about) };
+    l.residuals = kind == b"residual";
     let ms = members(&l);
     let es = publish(&mut l, true);
     with_packages(&mut l);
@@ -72,23 +67,29 @@ pub fn query(file: &Target, kind: &[u8], about: &[u8]) -> Exit with
         return Exit::Refused
     };
     let text = String::new();
+    let is_handler = e.sort is Sort::Handler && kind == b"summary";
+    // What a handler's clauses do is said from its answer on.
+    let begun = !is_handler;
     if kind == b"interface" {
         text.push_fmt(e)
-    } else if e.sort is Sort::Handler {
-        eprintln("weir: `weir query` of a handler is not in this toolchain yet");
-        return Exit::Refused
-    } else if !(e.sort is Sort::Fn) {
+    } else if !(e.sort is Sort::Fn) && !is_handler {
         eprintln(f"{file.path}: `{about}` is not a function");
         return Exit::Refused
     } else {
         for l in e.lines.as_bytes().lines() {
+            if kind == b"residual" {
+                if let Some(l) = l.strip_prefix(b"residual ") { text.push_fmt(f"{l}\n") };
+                continue
+            };
+            begun |= l.starts_with(b"answer: ");
+            if !begun { continue };
             let (bound, callback) = (l.starts_with(b"bound "), l.starts_with(b"callback "));
             let is = match kind {
                 b"row" => bound,
                 b"envelope" => callback,
                 _ => !bound,
             };
-            if is { text.push_fmt(f"{l}\n") }
+            if is || is_handler { text.push_fmt(f"{l}\n") }
         }
     };
     tell(&l.found, file.layout, &l.sources);

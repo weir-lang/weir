@@ -24,11 +24,9 @@ pub fn program(ix: &Names, w: &mut Writer) with Fragment, Alloc, Panic, Throw<St
     outside_lists(ix, w);
     repeated(ix);
     each(ix, Sort::Enum, |i| {
-        if let Item::Enum(e) = &ix.items[i] {
-            if ix.is_user(i) && holds_itself(ix, &e.name) {
-                enter(Some(i));
-                reject("recursive `enum`", e.line)
-            }
+        if let Item::Enum(e) = &ix.items[i] && ix.is_user(i) && holds_itself(ix, &e.name) {
+            enter(Some(i));
+            reject("recursive `enum`", e.line)
         }
     });
     w.out.open(b'{');
@@ -59,8 +57,15 @@ pub fn program(ix: &Names, w: &mut Writer) with Fragment, Alloc, Panic, Throw<St
         };
         w.out.close(b']')
     };
+    // The model reads no committed interface.
+    if w.packaged {
+        enter(None);
+        reject(COMMITTED, 0)
+    };
     w.out.close(b'}')
 }
+
+pub const COMMITTED: Str = "package interfaces";
 
 // Tells the items and their marks that no list of the model has.
 fn outside_lists(ix: &Names, w: &Writer) with Fragment, Alloc, Panic, Throw<String> {
@@ -389,7 +394,7 @@ fn defaulted(ix: &Names, w: &mut Writer, e: &EffectDecl, t: &Ty, at: u32) with
 {
     if let Ty::Param(n) = t {
         for p in &e.tparams {
-            if p.name == *n { if let Some(d) = &p.default { return ty(ix, w, d, at) } }
+            if p.name == *n && let Some(d) = &p.default { return ty(ix, w, d, at) }
         }
     };
     ty(ix, w, t, at)
@@ -409,10 +414,8 @@ fn struct_(ix: &Names, w: &mut Writer, s: &StructDecl) with Fragment, Alloc, Pan
     // owner moved into it.
     let homed = false;
     for f in &s.fields { homed |= names_region(&f.ty, Some("home")) };
-    if homed {
-        if let Some(f) = s.fields.iter().find(|f| f.ty is Ty::Owner(_, _, _)) {
-            reject("owned struct (an owner field in a homed struct)", f.line)
-        }
+    if homed && let Some(f) = s.fields.iter().find(|f| f.ty is Ty::Owner(_, _, _)) {
+        reject("owned struct (an owner field in a homed struct)", f.line)
     };
     w.out.open(b'{');
     w.out.field("name", &s.name);
@@ -555,6 +558,24 @@ fn payload_outside(ix: &Names, t: &Ty) -> Option<Str> with Alloc, Panic {
     }
 }
 
+// Whether `h`, given a capability, writes or may write a region beside a borrow its fields hold: a `with`
+// judges its fields and what its ops are handed as a call does what it hands its callee.
+fn beside_borrow(ix: &Names, h: &HandlerDecl) -> Bool with Alloc, Panic {
+    if h.caps.is_empty() { return false };
+    if region_beside_borrow(ix, &h.fields, false) { return true };
+    let handed = false;
+    for c in &h.clauses {
+        for p in &c.params { handed |= holds(ix, &p.ty, Asks::Handle, &mut Buf::new()) }
+    };
+    if !handed { return false };
+    for f in &h.fields {
+        if f.ty is Ty::Borrow(_, _, _) || holds(ix, &f.ty, Asks::Borrow, &mut Buf::new()) {
+            return true
+        }
+    };
+    false
+}
+
 fn handler_(ix: &Names, w: &mut Writer, h: &HandlerDecl) with
     Fragment,
     Alloc,
@@ -586,6 +607,9 @@ fn handler_(ix: &Names, w: &mut Writer, h: &HandlerDecl) with
     };
     w.out.open(b'{');
     w.out.field("name", &h.name);
+    if beside_borrow(ix, h) {
+        reject("a handler naming a region beside a borrow field (R-Spawn clause 15)", at)
+    };
     w.out.key("caps");
     cap_params(ix, w, &h.caps);
     if let Some(f) = h.fields.iter().find(|f| names_storage(&f.ty)) {

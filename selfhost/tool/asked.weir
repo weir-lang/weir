@@ -1,0 +1,264 @@
+// What a check asks of the files, and what it is answered: written down by a handler of `Files` around
+// the host's, so that nothing the check read is left out. A check is a function of those answers, so
+// where each question has the answer it had, the check says what it said (tool/verdict.weir).
+//
+// Of an answer the hash is kept. A question of a file's status is answered what kind of file it is
+// and no more: nothing recorded can hang on a time or a size.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
+use std::map::{HashMap};
+use std::rand::{Random, Xoshiro, XoshiroRandom, next_u64};
+use std::test::{assert, assert_eq};
+use tool::files::{Entry, Files, InMemory, Kind, Status, Tree};
+use tool::sum::{Key, Sum};
+
+pub enum Sort: forget copy {
+    Text,
+    What,
+    // The same of a link itself.
+    Link,
+    Names,
+    Real,
+}
+
+impl Eq for Sort = DeriveEq;
+impl Hash for Sort = DeriveHash;
+impl Encode for Sort = DeriveEncode;
+impl Decode for Sort = DeriveDecode;
+
+pub struct Question {
+    pub sort: Sort,
+    pub path: Buf<u8>,
+}
+
+impl Eq for Question = DeriveEq;
+impl Hash for Question = DeriveHash;
+impl Encode for Question = DeriveEncode;
+impl Decode for Question = DeriveDecode;
+
+// The questions, in the order asked, each with the hash of its answer.
+pub struct Log {
+    on: Bool,
+    // What the answers are hashed under.
+    by: Key,
+    pub all: Buf<(Question, Sum)>,
+    at: HashMap<Question, usize>,
+    // Whether one question had two answers, or a file was written: the check is no function of these.
+    pub torn: Bool,
+}
+
+impl Log {
+    pub fn new(by: Key) -> Log with Alloc {
+        Log { on: false, by, all: Buf::new(), at: HashMap::new(), torn: false }
+    }
+
+    // The hash of the answer to `q`, where it was asked.
+    pub fn answer(&self, q: &Question) -> Option<Sum> with Panic {
+        Some(self.all[*self.at.get(q)?].1)
+    }
+
+    fn adds(&mut self, sort: Sort, path: &[u8], is: Sum) with Alloc, Panic {
+        if !self.on { return };
+        let q = Question { sort, path: path.to_buf() };
+        if let Some(&i) = self.at.get(&q) {
+            self.torn |= self.all[i].1 != is;
+            return
+        };
+        self.at.insert(Question { sort, path: path.to_buf() }, self.all.len());
+        self.all.push((q, is))
+    }
+}
+
+pub effect Asking {
+    // Whether what is asked can be written down at all.
+    fn hears() -> Bool;
+    // Has what is asked from here on written down after what `log` has.
+    fn listens(log: Log);
+    // Ends that, and answers it.
+    fn heard() -> Log;
+    // A key that nobody has.
+    fn draws() -> Key;
+}
+
+pub handler Listening(log: &Mutex<Log>) for Asking with Random, Lock, Alloc {
+    fn hears() {
+        true
+    }
+    fn listens(log) {
+        let log = Some(log);
+        self.log.with_lock(|l| {
+            if let Some(log) = log.take() { *l = log };
+            l.on = true
+        })
+    }
+    fn heard() {
+        self.log.with_lock(|l| {
+            let log = replace(l, Log::new(Key(0, 0)));
+            log.on = false;
+            log
+        })
+    }
+    fn draws() {
+        Key(next_u64(), next_u64())
+    }
+}
+
+// Of a host on which nothing is kept.
+pub handler Deaf for Asking with Alloc {
+    fn hears() {
+        false
+    }
+    fn listens(_log) {}
+    fn heard() {
+        Log::new(Key(0, 0))
+    }
+    fn draws() {
+        Key(0, 0)
+    }
+}
+
+pub handler Asked(log: &Mutex<Log>) for Files with outer: Files, Lock, Alloc, Panic {
+    fn read_file(path, to) {
+        let from = to.len();
+        let r = outer.read_file(path, to);
+        self.log.with_lock(|l| {
+            if !l.on { return };
+            let is = if r.is_ok() { l.by.sum(to.slice_checked(from, to.len())) } else { Sum::NONE };
+            l.adds(Text, path, is)
+        });
+        r
+    }
+    fn status(path, link) {
+        let on = self.log.with_lock(|l| l.on);
+        let r = outer.status(path, link);
+        if !on { return r };
+        let r = r.map(|s| Status { kind: s.kind, mode: 0, owner: 0, size: 0, changed: 0 });
+        self.log.with_lock(|l| {
+            let is = match &r {
+                Ok(s) => l.by.sum(kind(s.kind)),
+                Err(_) => Sum::NONE,
+            };
+            l.adds(if link { Link } else { What }, path, is)
+        });
+        r
+    }
+    fn list_dir(path, to) {
+        let from = to.len();
+        let r = outer.list_dir(path, to);
+        self.log.with_lock(|l| {
+            if !l.on { return };
+            let names: Buf<u8> = Buf::new();
+            for e in to.slice_checked(from, to.len()) {
+                names.extend_from_slice(&e.name);
+                names.push(0);
+                names.extend_from_slice(kind(e.kind))
+            };
+            l.adds(Names, path, if r.is_ok() { l.by.sum(&names) } else { Sum::NONE })
+        });
+        r
+    }
+    fn real_path(path) {
+        let r = outer.real_path(path);
+        self.log.with_lock(|l| {
+            if !l.on { return };
+            let is = match &r {
+                Ok(p) => l.by.sum(p),
+                Err(_) => Sum::NONE,
+            };
+            l.adds(Real, path, is)
+        });
+        r
+    }
+    fn read_tail(path, back, n, to) {
+        spoils(self.log);
+        outer.read_tail(path, back, n, to)
+    }
+    fn write_file(path, data) {
+        spoils(self.log);
+        outer.write_file(path, data)
+    }
+    fn replace_file(path, data) {
+        spoils(self.log);
+        outer.replace_file(path, data)
+    }
+    fn make_dirs(path) {
+        spoils(self.log);
+        outer.make_dirs(path)
+    }
+    fn make_fresh_dir(prefix) {
+        spoils(self.log);
+        outer.make_fresh_dir(prefix)
+    }
+    fn set_mode(path, mode) {
+        spoils(self.log);
+        outer.set_mode(path, mode)
+    }
+    fn rename_file(from, to) {
+        spoils(self.log);
+        outer.rename_file(from, to)
+    }
+    fn remove_file(path) {
+        spoils(self.log);
+        outer.remove_file(path)
+    }
+}
+
+fn spoils(log: &Mutex<Log>) with Lock {
+    log.with_lock(|l| { l.torn |= l.on })
+}
+
+fn kind(k: Kind) -> &[u8] {
+    match k {
+        File => b"f",
+        Dir => b"d",
+        Link => b"l",
+        Other => b"o",
+    }
+}
+
+// Asks `q`; what is asked is written down as any other is.
+pub fn asks(q: &Question) with Files, Alloc, Free {
+    match q.sort {
+        Text => {
+            let b: Buf<u8> = Buf::new();
+            let _ = read_file(&q.path, &mut b);
+        },
+        What | Link => {
+            let _ = status(&q.path, q.sort is Link);
+        },
+        Names => {
+            let b: Buf<Entry> = Buf::new();
+            let _ = list_dir(&q.path, &mut b);
+        },
+        Real => {
+            let _ = real_path(&q.path);
+        },
+    }
+}
+
+#[test]
+fn an_answer_that_differs_is_seen() with Lock, Alloc, Panic {
+    let t = Tree::new();
+    t.put(b"a", b"one");
+    let log = mutex(Log::new(Key(0, 0)));
+    let q = Question { sort: Text, path: b"a".to_buf() };
+    let ask = |t: &mut Tree| {
+        with InMemory(t);
+        with Asked(&log);
+        with XoshiroRandom(Xoshiro::seed(1));
+        with Listening(&log);
+        listens(Log::new(Key(0, 0)));
+        asks(&q);
+        asks(&Question { sort: What, path: b"b".to_buf() });
+        heard()
+    };
+    let first = ask(&mut t);
+    assert_eq(first.all.len(), 2);
+    assert(first.answer(&q) == ask(&mut t).answer(&q), "the same text is another");
+    t.put(b"a", b"two");
+    t.put(b"b", b"");
+    let then = ask(&mut t);
+    assert(first.answer(&q) != then.answer(&q), "another text is the same");
+    assert(first.all[1].1 != then.all[1].1, "a file that is there now is not seen")
+}

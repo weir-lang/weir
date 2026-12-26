@@ -1,0 +1,766 @@
+// A program judged by what the last check of it left on disk, where that still holds, else judged and
+// kept for the next (docs/state-machines.md F-Verdicts).
+//
+// A check is a function of what it was answered of the files (tool::asked). So where every question of
+// a kept one has the answer it had, what that said is said again; and where only modules of a program
+// that was accepted differ, those that it may matter to (tool::edited) are judged again and no other.
+// Where that finds what is wrong in the modules that were edited and nowhere else, it is told; where it
+// finds anything else, the whole program is judged, for only that says what follows from it elsewhere.
+//
+// `WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` judges the whole program beside
+// each use of a kept one, and halts where the two differ.
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, from_bytes, to_bytes};
+use std::env::{var, var_or};
+use std::id::{BitSet};
+use std::set::{HashSet};
+use std::string::{Display, String, ToBuf, eprintln};
+use diag::{Diagnostic, Json, Severity, refuses, render};
+use diag;
+use elab::reads::{Reads, Seen, reads};
+use elab::unused::{in_place};
+use place::{Sources};
+use tool::asked::{Asking, Log, Question, Sort, asks};
+use tool::cache::{hash};
+use tool::core::{judged};
+use tool::edited::{Item, Maker, Module, Program, Unending, affected, joined};
+use tool::exit::{Exit};
+use tool::exposed::{exposed};
+use tool::files::{Entry, Files, absolute, join, read_text, unread};
+use tool::home::{root};
+use tool::iface_check::{iface_of};
+use tool::request::{Target};
+use tool::runtime::{user_cache};
+use tool::said::{Said};
+use tool::sum::{Key, Sum};
+use tool::toolchain::{Loaded, Reads as How, Toolchain, lacks, tell, unaccepted};
+use word::{first_word};
+
+// Another once what is kept, or how it is read, is.
+const FORMAT: Str = "verdict 1";
+
+// How many of each sort of file stay in the cache.
+const MOST: usize = 64;
+
+// What a check found.
+pub struct Verdict {
+    pub found: Buf<diag::Diagnostic>,
+    pub sources: Sources,
+    // What this toolchain does not judge.
+    pub outside: Buf<Buf<u8>>,
+}
+
+// A program to judge, and how.
+pub struct Subject {
+    pub file: Target,
+    // Its text, where the file is none on disk.
+    pub text: Option<Buf<u8>>,
+    pub reads: How,
+    // Whether it needs no `main`.
+    pub lib: Bool,
+}
+
+struct Kept {
+    // Its own key, for a file that has another's name.
+    key: Buf<u8>,
+    asked: Buf<(Question, Sum)>,
+    said: Said,
+    // Of an accepted program, the hash of its modules, which are kept beside it.
+    modules: Sum,
+}
+
+impl Encode for Kept = DeriveEncode;
+impl Decode for Kept = DeriveDecode;
+
+// What a kept check comes to.
+enum Last {
+    // What a whole one says.
+    Whole(Verdict),
+    // What is told of the modules that an edit may matter to, one at least of which is refused, and
+    // whether that is all a whole one tells.
+    Part(Verdict, Bool),
+}
+
+// Of one program, judged in one way, by this toolchain.
+struct Store {
+    dir: Buf<u8>,
+    key: Buf<u8>,
+    // The working directory, which paths are written from.
+    here: Buf<u8>,
+    // What this user's files are hashed under.
+    by: Key,
+}
+
+// What a check of `of` tells. Where none of it can be judged that is said, and the status answered.
+pub fn verdict(of: &Subject) -> Result<Verdict, Exit> with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let store = Store::of(of);
+    let v = store.as_ref().and_then(|s| {
+        listens(Log::new(s.by));
+        let v = s.last(of);
+        heard();
+        v
+    });
+    let v = match v {
+        Some(Last::Whole(v)) => v,
+        Some(Last::Part(v, sure)) if is_verified() => {
+            let is = whole(of, store)?;
+            // The part need not meet them in the order of the whole.
+            let alike = each(&v, |_| true) == each(&is, |_| true);
+            let how = if alike {
+                "as the whole is"
+            } else if refuses(&is.found) {
+                "the whole otherwise"
+            } else {
+                "and the whole is not"
+            };
+            eprintln(f"the part is refused, {how}");
+            if !alike { eprintln(f"part:\n{listed(&v)}whole:\n{listed(&is)}") };
+            if sure && !follows(&v, &is) { Panic.panic("a kept check differs from a whole one") };
+            return Ok(is)
+        },
+        Some(Last::Part(v, true)) => return Ok(v),
+        Some(Last::Part(_, false)) | None => return whole(of, store),
+    };
+    if !is_verified() { return Ok(v) };
+    let is = whole(of, None)?;
+    let (kept, is_now) = (listed(&v), listed(&is));
+    if kept != is_now {
+        eprintln(f"kept:\n{kept}whole:\n{is_now}");
+        Panic.panic("a kept check differs from a whole one")
+    };
+    Ok(is)
+}
+
+fn whole(of: &Subject, store: Option<Store>) -> Result<Verdict, Exit> with
+    Files,
+    Asking,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let (l, log) = opened(of, by(&store))?;
+    if l.core.is_none() {
+        unaccepted(&mut l);
+        return Ok(told(l))
+    };
+    if store.is_some() { listens(log) };
+    judged(&mut l, of.lib);
+    if let Some(s) = store { s.keeps(&mut l, of) };
+    Ok(told(l))
+}
+
+fn told(l: Loaded) -> Verdict with Free {
+    let Loaded { found, sources, outside, .. } = l;
+    Verdict { found, sources, outside }
+}
+
+fn is_verified() -> Bool with Env, Alloc {
+    var(b"WEIR_CHECK_CACHE").is_some_and(|v| v.as_bytes() == b"verify")
+}
+
+fn listed(v: &Verdict) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let out: Buf<u8> = Buf::new();
+    { with ToBuf(&mut out) { render(&v.found, Json, &v.sources) } };
+    for o in &v.outside {
+        out.extend_from_slice(o);
+        out.push(b'\n')
+    };
+    out
+}
+
+// What `v` tells `of`, each by itself, in the order of their texts.
+fn each(v: &Verdict, of: fn(&Diagnostic) -> Bool) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Panic {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for k in 0..v.found.len() {
+        if !of(&v.found[k]) { continue };
+        let one: Buf<u8> = Buf::new();
+        { with ToBuf(&mut one) { render(&v.found[k..k + 1], Json, &v.sources) } };
+        out.push(one)
+    };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out
+}
+
+// What a program was read from, and where a check of it is kept.
+pub struct Reading {
+    store: Option<Store>,
+    log: Log,
+}
+
+fn by(s: &Option<Store>) -> Key {
+    if let Some(s) = s { s.by } else { Key(0, 0) }
+}
+
+// Whether `whole` refuses what `part` does and tells what `part` tells. It may tell more, what follows in
+// modules that nobody edited, and tells no entry that differs where anything else is wrong.
+fn follows(part: &Verdict, whole: &Verdict) -> Bool with Alloc {alloc: tail}, Panic {
+    let all = each(whole, |_| true);
+    refuses(&whole.found) && each(part, |d| d.code != "R-Interface").iter().all(|x| all.contains(x))
+}
+
+// The program of `of`, and what it was read from; where nothing of it can be judged, says why and answers
+// the status.
+pub fn read(of: &Subject) -> Result<(Loaded, Reading), Exit> with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let store = Store::of(of);
+    let (l, log) = opened(of, by(&store))?;
+    if l.core.is_some() { return Ok((l, Reading { store, log })) };
+    if !refuses(&l.found) {
+        lacks(&l.outside);
+        return Err(Exit::Refused)
+    };
+    unaccepted(&mut l);
+    tell(&l.found, of.file.layout, &l.sources);
+    Err(Exit::Diagnostics)
+}
+
+// `read`, of which what was found of a program that has nothing to judge is the caller's to tell.
+fn opened(of: &Subject, by: Key) -> Result<(Loaded, Log), Exit> with
+    Files,
+    Asking,
+    Toolchain,
+    Alloc {alloc: tail},
+    Stderr,
+{
+    let path = &of.file.path;
+    listens(Log::new(by));
+    let l = match &of.text {
+        Some(t) => Ok(t.clone()),
+        None => read_text(path).map_err(|e| unread(path, e)),
+    }.and_then(|t| load(path, t, if of.reads is How::Program { How::Used } else { of.reads }));
+    let log = heard();
+    match l {
+        Ok(l) => Ok((l, log)),
+        Err(why) => {
+            eprintln(&why);
+            Err(Exit::Refused)
+        },
+    }
+}
+
+// Judges `l`, the program that `read` answered with `r`; one that a check accepted, of the very texts it
+// was read from, is not judged again.
+pub fn vouches(l: &mut Loaded, r: Reading, of: &Subject) with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let Reading { store, log } = r;
+    let Some(store) = store else { return judged(l, of.lib) };
+    listens(log);
+    if l.found.is_empty() && l.outside.is_empty() && l.graph.problems.is_empty() {
+        let v = store.last(of);
+        let log = heard();
+        // A file that was written since it was read is not what was accepted.
+        let clean = if let Some(Last::Whole(v)) = &v {
+            v.found.is_empty() && v.outside.is_empty()
+        } else {
+            false
+        };
+        if !log.torn && clean {
+            if !is_verified() { return };
+            judged(&mut *l, of.lib);
+            if !l.found.is_empty() || !l.outside.is_empty() {
+                Panic.panic("a program that was accepted is not")
+            };
+            return
+        };
+        listens(log)
+    };
+    judged(&mut *l, of.lib);
+    store.keeps(l, of)
+}
+
+impl Store {
+    // `None` where the user turned it off, has no cache, or nothing writes down what is asked.
+    fn of(of: &Subject) -> Option<Store> with Files, Asking, Env, Alloc, Panic {
+        if !hears() || var(b"WEIR_CHECK_CACHE").is_some_and(|v| v.as_bytes() == b"0") {
+            return None
+        };
+        let Ok(dir) = user_cache() else { return None };
+        let here = real_path(b".").ok()?;
+        let own = own(&dir)?;
+        let how = match of.reads {
+            How::Program => "program",
+            How::Module => "module",
+            How::Used | How::Part(_) => return None,
+        };
+        let path = &of.file.path;
+        let key = String::from_fmt(f"{FORMAT}\n{own}\n{here}\n{path}\n{how} {of.lib}\n{root()}\n");
+        for v in ["WEIR_HOME", "XDG_CACHE_HOME", "HOME"] {
+            key.push_fmt(f"{var_or(v.as_bytes(), b"")}\n")
+        };
+        if let Some(t) = &of.text { key.push_fmt(f"{hash(&[&t[..]])}\n") };
+        let by = secret(&dir);
+        Some(Store { dir, key: hash(&[key.as_bytes()]), here, by })
+    }
+
+    // What a check would say now, as far as what is kept tells. What it asks is written down.
+    fn last(&self, of: &Subject) -> Option<Last> with
+        Files,
+        Asking,
+        Env,
+        Toolchain,
+        Alloc {alloc: tail},
+        Panic,
+        Stderr,
+    {
+        let kept: Kept = from_bytes(&self.read("check")?).ok()?;
+        if kept.key != self.key { return None };
+        if self.differs(&kept).is_empty() { return Some(Whole(back(&kept.said)?)) };
+        if of.reads is How::Program { self.after_edit(of) } else { None }
+    }
+
+    // The questions of `k` that are answered otherwise now.
+    fn differs(&self, k: &Kept) -> Buf<usize> with Files, Asking, Alloc, Panic {
+        let log = heard();
+        // What was read of a file is compared, not what it holds by now.
+        let left: Buf<usize> = Buf::new();
+        for (q, _) in &k.asked, i in 0.. { if log.answer(q).is_none() { left.push(i) } };
+        listens(log);
+        for &i in &left { asks(&k.asked[i].0) };
+        let log = heard();
+        let out: Buf<usize> = Buf::new();
+        for (q, is) in &k.asked, i in 0.. { if log.answer(q) != Some(*is) { out.push(i) } };
+        listens(log);
+        out
+    }
+
+    // Judges again what an edit of an accepted program may matter to; `None` where that is not known, or
+    // anything is wrong.
+    fn after_edit(&self, of: &Subject) -> Option<Last> with
+        Files,
+        Asking,
+        Env,
+        Toolchain,
+        Alloc {alloc: tail},
+        Panic,
+        Stderr,
+    {
+        let kept: Kept = from_bytes(&self.read("accepted")?).ok()?;
+        if kept.key != self.key { return None };
+        let differs = self.differs(&kept);
+        // The edits since are undone.
+        if differs.is_empty() { return Some(Whole(back(&kept.said)?)) };
+        let modules = self.read("modules")?;
+        // Those of another check, which ended at once with this one.
+        if self.by.sum(&modules) != kept.modules { return None };
+        let was: Program = from_bytes(&modules).ok()?;
+        let places: BitSet<usize> = BitSet::new();
+        for &i in &differs {
+            let (q, _) = &kept.asked[i];
+            if !(q.sort is Sort::Text) { return other(f"{q.path} is another") };
+            let path = absolute(&join(&self.here, &q.path));
+            if let Some(stem) = path.as_bytes().strip_suffix(b".iface") {
+                path = stem.to_buf();
+                path.extend_from_str(".weir")
+            };
+            let Some(k) = was.place(&path) else { return other(f"{path} is no module") };
+            places.insert(k);
+        };
+        let now: Buf<(usize, Module)> = Buf::new();
+        let words = Maker::new(self.by);
+        for k in &places {
+            let m = &was.modules[k];
+            let text: Buf<u8> = Buf::new();
+            let path = was.word(m.path);
+            read_file(path, &mut text).ok()?;
+            let Some(is) = module(&mut words, path, &text) else {
+                return other(f"{path} does not parse")
+            };
+            now.push((k, is))
+        };
+        let set: HashSet<Buf<u8>> = HashSet::new();
+        for m in &affected(&was, &now)? {
+            set.insert(was.word(was.modules[m].path).to_buf());
+        };
+        loop {
+            let (l, is, more) = among(of, &was, &set, self.by)?;
+            if more.is_empty() {
+                let own = l.own.clone();
+                l.found.retain(|d| d.severity == Severity::Error || own.contains(d.at.file));
+                l.found.append(&mut warnings(&kept.said, &l)?);
+                if refuses(&l.found) { unaccepted(&mut l) };
+                in_place(&mut l.found);
+                let Some(is) = is else {
+                    let sure = is_sure(
+                        &l,
+                        |p| places.iter().any(|k| was.word(was.modules[k].path) == p),
+                    );
+                    if is_verified() {
+                        let how = if sure { "refused" } else { "judged whole" };
+                        eprintln(f"{how}, for of {l.own.len()} modules")
+                    };
+                    return Some(Part(told(l), sure))
+                };
+                self.writes(&l, Some(is));
+                if is_verified() { eprintln(f"judged again: {l.own.len()} modules") };
+                return Some(Whole(told(l)))
+            };
+            for p in more.into_iter() {
+                set.insert(p);
+            }
+        }
+    }
+
+    // Keeps what is said of `l`, judged whole, and its modules where it is accepted.
+    fn keeps(&self, l: &mut Loaded, of: &Subject) with Files, Asking, Alloc, Panic {
+        let is = if of.reads is How::Program { program(&mut *l, self.by) } else { None };
+        self.writes(l, is);
+        heard();
+    }
+
+    // Keeps what is said of `l`, whose modules are those of `of` where it is accepted.
+    fn writes(&self, l: &Loaded, of: Option<Program>) with Files, Asking, Alloc, Panic {
+        let log = heard();
+        if log.torn { return };
+        let Log { all: asked, .. } = log;
+        let Some(said) = Said::of(&l.found, &l.outside, &l.sources) else { return };
+        let kept = Kept { key: self.key.clone(), asked, said, modules: Sum::NONE };
+        if let Some(of) = of {
+            let modules = to_bytes(&of);
+            kept.modules = self.by.sum(&modules);
+            self.write("modules", &modules);
+            self.write("accepted", &to_bytes(&kept))
+        };
+        let b = to_bytes(&kept);
+        self.write("check", &b);
+        self.tidies()
+    }
+
+    fn path(&self, sort: Str) -> Buf<u8> with Alloc {
+        join(&self.dir, String::from_fmt(f"{sort}-{self.key}.kept").as_bytes())
+    }
+
+    // The bytes that were written, whole and unaltered: they follow their hash.
+    fn read(&self, sort: Str) -> Option<Buf<u8>> with Files, Asking, Alloc {
+        let b: Buf<u8> = Buf::new();
+        // What is asked here is no question of the check's.
+        let log = heard();
+        let r = read_file(&self.path(sort), &mut b);
+        listens(log);
+        r.ok()?;
+        let [sum @ ..[16], rest @ ..] = b.as_bytes() else { return None };
+        if to_bytes(&self.by.sum(rest)).as_bytes() == sum { Some(rest.to_buf()) } else { None }
+    }
+
+    fn write(&self, sort: Str, b: &[u8]) with Files, Alloc {
+        let out = to_bytes(&self.by.sum(b));
+        out.extend_from_slice(b);
+        let _ = replace_file(&self.path(sort), &out);
+    }
+
+    // Leaves the newest files of each sort.
+    fn tidies(&self) with Files, Alloc, Panic {
+        let all: Buf<Entry> = Buf::new();
+        if list_dir(&self.dir, &mut all).is_err() { return };
+        for sort in ["check-", "accepted-", "modules-", "self-"] {
+            let own: Buf<(u64, Buf<u8>)> = Buf::new();
+            for e in &all {
+                let n = e.name.as_bytes();
+                if !n.starts_with(sort.as_bytes()) || !n.ends_with(b".kept") { continue };
+                let path = join(&self.dir, n);
+                if let Ok(s) = status(&path, true) { own.push((s.changed, path)) }
+            };
+            if own.len() <= MOST { continue };
+            own.sort_by(|a, b| a.0 > b.0);
+            for (_, path) in own.iter().skip(MOST) {
+                let _ = remove_file(path);
+            }
+        }
+    }
+}
+
+// The key that this user's files are hashed under, made where there is none; who reads a file kept under
+// another finds it damaged.
+fn secret(dir: &[u8]) -> Key with Files, Asking, Alloc {
+    let at = join(dir, b"secret.kept");
+    let b: Buf<u8> = Buf::new();
+    if read_file(&at, &mut b).is_ok() {
+        if let [key @ ..[16], check @ ..] = b.as_bytes() {
+            if hash(&[key]).as_bytes() == check { if let Ok(k) = from_bytes(key) { return k } }
+        }
+    };
+    let k = draws();
+    let out = to_bytes(&k);
+    out.extend_from_slice(&hash(&[&out[..]]));
+    let _ = replace_file(&at, &out);
+    k
+}
+
+// The hash of the program this is: of its bytes, kept under what the kernel says of its file, which is
+// another once anybody wrote in it.
+fn own(dir: &[u8]) -> Option<Buf<u8>> with Files, Alloc {
+    let exe = b"/proc/self/exe";
+    let s = status(exe, false).ok()?;
+    let of = hash(
+        &[String::from_fmt(f"{s.device} {s.inode} {s.size} {s.changed} {s.touched}").as_bytes()],
+    );
+    let at = join(dir, String::from_fmt(f"self-{of}.kept").as_bytes());
+    let known: Buf<u8> = Buf::new();
+    if read_file(&at, &mut known).is_ok() {
+        if let [is @ ..[64], check @ ..] = known.as_bytes() {
+            if hash(&[&of[..], is]).as_bytes() == check { return Some(is.to_buf()) }
+        }
+    };
+    let b: Buf<u8> = Buf::new();
+    read_file(exe, &mut b).ok()?;
+    let is = hash(&[&b[..]]);
+    let out = is.clone();
+    out.extend_from_slice(&hash(&[&of[..], &is[..]]));
+    let _ = replace_file(&at, &out);
+    Some(is)
+}
+
+fn back(s: &Said) -> Option<Verdict> with Files, Env, Alloc, Panic {
+    let std = join(&root(), b"std");
+    let (found, sources) = s.back(|f| {
+        let name = f.name.as_bytes();
+        let path = if let Some(rest) = name.strip_prefix(b"<std>/") {
+            join(&std, rest)
+        } else {
+            name.to_buf()
+        };
+        read_text(&path).unwrap_or_else(|_| Buf::new())
+    })?;
+    Some(Verdict { found, sources, outside: s.outside.clone() })
+}
+
+// Whether all that is wrong with `l`, the modules that an edit may matter to, is wrong in those that were
+// `edited`: then no other lacks anything of theirs that it had. An entry that differs is told so too: what
+// its callers make of it is asked once it is committed.
+fn is_sure(l: &Loaded, edited: fn(&[u8]) -> Bool) -> Bool with Alloc, Panic {
+    for d in &l.found {
+        if d.severity == Severity::Error && !edited(&join(b"/", &l.paths[d.at.file])) {
+            return false
+        }
+    };
+    true
+}
+
+// Says under `verify` why a whole check is made.
+fn other<T, W: Display>(why: &W) -> Option<T> with Env, Alloc, Stderr {
+    if is_verified() { eprintln(f"judged whole: {*why}") };
+    None
+}
+
+// The program of `of` with the modules at `set` alone judged, and its modules with these as they are
+// now, which there are none of where anything is wrong; with those that are to be judged with them.
+fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option<(
+    Loaded,
+    Option<Program>,
+    Buf<Buf<u8>>,
+)> with Files, Asking, Env, Toolchain, Alloc {alloc: tail}, Panic, Stderr {
+    let path = &of.file.path;
+    let text = if let Some(t) = &of.text { t.clone() } else { read_text(path).ok()? };
+    let others: Buf<Buf<u8>> = Buf::new();
+    for p in set { others.push((p.as_bytes().strip_prefix(b"/") ?? p.as_bytes()).to_buf()) };
+    let Ok(l) = load_among(path, text, &others) else { return None };
+    // It is judged too.
+    let entry = join(b"/", &l.paths[0]);
+    if let Some(h) = &mut l.imports {
+        h.unending = Some(was.unending(|p| set.contains_view(p) || p == entry.as_bytes()))
+    };
+    if l.core.is_none() || l.imports.is_none() { return other("nothing is left of it") };
+    judged(&mut l, of.lib);
+    if !l.outside.is_empty() { return other("some of it is not judged here") };
+    if refuses(&l.found) { return Some((l, None, Buf::new())) };
+    let more: Buf<Buf<u8>> = Buf::new();
+    let to = Maker::new(by);
+    let judged: HashSet<Buf<u8>> = HashSet::new();
+    for i in 0..l.sources.count().wrap::<u32>() {
+        if l.sources.at(i).library { continue };
+        let path = join(b"/", &l.paths[i]);
+        if l.own.contains(i) {
+            judged.insert(path);
+        } else if let Some(k) = was.place(&path) {
+            to.takes(was, &was.modules[k])
+        } else {
+            more.push(path)
+        }
+    };
+    if !more.is_empty() { return Some((l, None, more)) };
+    let (library, _) = adds(&mut l, &mut to)?;
+    let std = to.unending(was, &was.std);
+    to.over(library, std);
+    let is = to.done();
+    if is.whole() != was.whole() { return other("the program has another part of std") };
+    let own: BitSet<u32> = BitSet::new();
+    for m in &is.modules, k in 0u32.. {
+        if judged.contains_view(is.word(m.path)) {
+            own.insert(k);
+        }
+    };
+    for m in &joined(&is, was, &own) {
+        if !own.contains(m) { more.push(is.word(is.modules[m].path).to_buf()) }
+    };
+    Some((l, Some(is), more))
+}
+
+// The modules of an accepted program of one package; `None` where another check could not go on from
+// them.
+fn program(l: &mut Loaded, by: Key) -> Option<Program> with Files, Asking, Alloc, Panic {
+    if refuses(&l.found) || !l.outside.is_empty() { return None };
+    let [n] = &l.graph.nodes[..] else { return None };
+    if n.package.name.as_bytes() == b"std" { return None };
+    let to = Maker::new(by);
+    let (library, std) = adds(l, &mut to)?;
+    to.over(library, std);
+    Some(to.done())
+}
+
+// Adds the modules of `l` whose bodies were read; answers what is loaded of std, and of its clauses what
+// this run saw.
+fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
+    Files,
+    Asking,
+    Alloc,
+    Panic,
+{
+    let cx = l.elaborated.as_mut()?;
+    let Reads { modules, items } = reads(cx);
+    let whole = l.imports.is_none();
+    let made: Buf<Option<Module>> = Buf::new();
+    made.resize_with(l.sources.count(), || None);
+    for i in 0..l.sources.count().wrap::<u32>() {
+        let s = l.sources.at(i);
+        if s.library || !s.shown || !whole && !l.own.contains(i) { continue };
+        made[i] = Some(module(to, &join(b"/", &l.paths[i]), &s.text)?)
+    };
+    for m in &modules {
+        let of = made[m.file].as_mut()?;
+        for &u in &m.uses { of.uses.push(to.word(&join(b"/", &l.paths[u]))) };
+        for n in &m.outer { of.outer.push(to.word(n)) }
+    };
+    for i in &items {
+        // One of a module that was not judged is named here, and is there from before.
+        let Some(of) = made[i.file].as_mut() else { continue };
+        let names = Buf::with_capacity(i.names.len());
+        for &n in &i.names { names.push(to.word(&items[n].name)) };
+        of.items.push(Item {
+            name: to.word(&i.name),
+            function: i.function,
+            read: i.seen is Seen::Read,
+            run: i.seen is Seen::Run | Seen::Tested,
+            within: i.seen is Seen::Within | Seen::Tested,
+            names,
+        })
+    };
+    let library = String::new();
+    let std = Unending::new();
+    for i in 0..l.sources.count().wrap::<u32>() {
+        let s = l.sources.at(i);
+        if s.library { library.push_fmt(f"{s.name}\n") }
+    };
+    for c in &l.canons {
+        if !c.unending { continue };
+        let u = if let Some(m) = made[c.at.file].as_mut() { &mut m.unending } else { &mut std };
+        u.effects.push(to.word(&c.of))
+    };
+    for (n, at) in &l.unending {
+        let u = if let Some(m) = made[at.file].as_mut() { &mut m.unending } else { &mut std };
+        u.handlers.push(to.word(n))
+    };
+    for m in made.into_iter() { if let Some(m) = m { to.adds(m) } };
+    Some((to.by.sum(library.as_bytes()), std))
+}
+
+// The module at `path`, of text `text`, with nothing yet of what it uses and names. `None` where it does
+// not parse.
+fn module(to: &mut Maker, path: &[u8], text: &[u8]) -> Option<Module> with
+    Files,
+    Asking,
+    Alloc,
+    Panic,
+{
+    let (open, code) = exposed(text, to.by)?;
+    let iface: Buf<u8> = Buf::new();
+    let committed = iface_of(path);
+    let _ = read_file(&committed, &mut iface);
+    let entries: Buf<(Buf<u8>, Sum)> = Buf::new();
+    let from: Option<(Buf<u8>, usize)> = None;
+    let at = 0usize;
+    for line in iface.lines() {
+        let lo = at;
+        at += line.len() + 1;
+        let Some(l) = line.strip_prefix(b"pub ") else { continue };
+        if let Some((n, from)) = from.take() {
+            entries.push((n, to.by.sum(iface.slice_checked(from, lo))))
+        };
+        let l = l.strip_prefix(b"const fn ") ?? l.strip_prefix(b"const ") ?? l;
+        let l = l.strip_prefix(b"unsafe ") ?? l;
+        from = Some((first_word(l.strip_prefix(b"fn ") ?? l).to_buf(), lo))
+    };
+    if let Some((n, from)) = from {
+        entries.push((n, to.by.sum(iface.slice_checked(from, iface.len()))))
+    };
+    Some(Module {
+        path: to.word(path),
+        text: summed(path, text, to.by),
+        exposed: open,
+        code,
+        iface: summed(&committed, &iface, to.by),
+        entries,
+        uses: Buf::new(),
+        outer: Buf::new(),
+        unending: Unending::new(),
+        items: Buf::new(),
+    })
+}
+
+// The hash of `text`, which the file at `path` was read as or the entry is given as.
+fn summed(path: &[u8], text: &[u8], by: Key) -> Sum with Asking, Alloc, Panic {
+    let log = heard();
+    let is = log.answer(&Question { sort: Sort::Text, path: path.to_buf() });
+    listens(log);
+    is ?? by.sum(text)
+}
+
+// The warnings of `s` in the modules that `l` did not judge, where they are there now.
+fn warnings(s: &Said, l: &Loaded) -> Option<Buf<diag::Diagnostic>> with Alloc, Panic {
+    let out: Buf<diag::Diagnostic> = Buf::new();
+    if s.is_empty() { return Some(out) };
+    let at: Buf<Option<u32>> = Buf::new();
+    for f in s.files() {
+        at.push(
+            (0..l.sources.count().wrap::<u32>()).iter().find(
+                |&i| l.sources.at(i).name == f.name && l.sources.at(i).library == f.library,
+            ),
+        )
+    };
+    let (found, _) = s.back(|_| Buf::new())?;
+    for d in found.into_iter() {
+        let Some(file) = at[d.at.file] else { continue };
+        if l.own.contains(file) { continue };
+        d.at.file = file;
+        // One that says something of a second file is a whole check's to tell.
+        let only = d.at.file;
+        for n in &mut d.notes { n.at.file = at[n.at.file].filter(|f| *f == only)? };
+        for c in &mut d.causes { c.at.file = at[c.at.file].filter(|f| *f == only)? };
+        for f in &mut d.fixes {
+            for e in &mut f.edits { e.at.file = at[e.at.file].filter(|f| *f == only)? }
+        };
+        out.push(d)
+    };
+    Some(out)
+}

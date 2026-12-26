@@ -6,7 +6,7 @@ use std::bytes::{rfind};
 use std::string::{String};
 use diag::{Diagnostic};
 use place::{Sources};
-use tool::files::{Files, is_dir, join, parent};
+use tool::files::{Files, beneath, file_name, is_dir, is_file, join, parent};
 use tool::graph::{Graph};
 use tool::package::{MANIFEST, site};
 
@@ -15,7 +15,7 @@ pub const RULE: Str = "S-Module";
 // Says it in `d`, a fault of `RULE` at the `use`.
 pub fn tell(d: &mut Diagnostic, g: &Graph, of: &Sources) with Files, Alloc, Panic {
     let module = named(of.slice(d.at)) ?? return;
-    let text = why(module, of.at(d.at.file).name.as_bytes(), g);
+    let text = why(module, of.at(d.at.file).name.as_bytes(), g, of);
     d.text = text
 }
 
@@ -35,7 +35,7 @@ fn above(module: &[u8]) -> &[u8] {
 }
 
 // Why the file `from` has no module `module`.
-fn why(module: &[u8], from: &[u8], g: &Graph) -> String with Files, Alloc, Panic {
+fn why(module: &[u8], from: &[u8], g: &Graph, loaded: &Sources) -> String with Files, Alloc, Panic {
     let (first, rest) = module.split_once_str(b"::") ?? (module, b"");
     let no_file = |dir: &[u8], within: &[u8]| {
         String::from_fmt(f"cannot load module `{module}` ({file(dir, within)})")
@@ -43,7 +43,9 @@ fn why(module: &[u8], from: &[u8], g: &Graph) -> String with Files, Alloc, Panic
     if first == b"std" {
         return if rest.is_empty() { no_file(b"", b"<std>") } else { no_file(b"<std>", rest) }
     };
-    let Some(n) = g.package_of(from) else { return no_file(parent(from), module) };
+    let Some(n) = g.package_of(from) else {
+        return twice(&file(parent(from), module), loaded) ?? no_file(parent(from), module)
+    };
     let of = &g.nodes[n];
     if let Some(k) = of.package.deps.iter().position(|d| d.name.as_bytes() == first) {
         if rest.is_empty() {
@@ -60,6 +62,16 @@ fn why(module: &[u8], from: &[u8], g: &Graph) -> String with Files, Alloc, Panic
     };
     let own = if of.shown.as_bytes() == b"." { b"" } else { &of.shown[..] };
     let at = file(own, module);
+    if is_file(&at) {
+        // Another package's root is between it and this one's.
+        if let Ok(Some(s)) = site(parent(&at)) && s.canon.as_bytes() != of.canon.as_bytes() {
+            let (package, name) = (&of.package.name, &s.package.name);
+            let way = beneath(&s.shown, own) ?? &s.shown;
+            return String::from_fmt(
+                f"`{at}` is in package `{name}`, which package `{package}` reaches only as a dependency: add `dep {name} path {way}` to its {MANIFEST}",
+            )
+        }
+    };
     // A module of the package's own top directory, or of one it has.
     if rest.is_empty() || is_dir(&join(own, first)) {
         return String::from_fmt(f"cannot load module `{module}` ({at})")
@@ -79,6 +91,32 @@ fn why(module: &[u8], from: &[u8], g: &Graph) -> String with Files, Alloc, Panic
     String::from_fmt(
         f"cannot load module `{module}`: `{at}` is no file of package `{package}`, and `{first}` is no dependency of it (a `dep {first} path <dir>` line in its {MANIFEST} names one)",
     )
+}
+
+// Says that the file `at` is the module a file loaded already is, where one is.
+fn twice(at: &[u8], loaded: &Sources) -> Option<String> with Files, Alloc, Panic {
+    if !is_file(at) { return None };
+    let (of, path) = module_at(at)?;
+    for i in 0..loaded.count().wrap::<u32>() {
+        let name = loaded.at(i).name.as_bytes();
+        if name == at || file_name(name) != file_name(at) || name.starts_with(b"<std>") {
+            continue
+        };
+        let Some((other, there)) = module_at(name) else { continue };
+        if other == of && there == path {
+            return Some(String::from_fmt(f"`{name}` and `{at}` are both module `{of}::{path}`"))
+        }
+    };
+    None
+}
+
+// The package of the module in the file `at`, and its path in there.
+fn module_at(at: &[u8]) -> Option<(Buf<u8>, Buf<u8>)> with Files, Alloc {
+    let Ok(Some(s)) = site(parent(at)) else { return None };
+    let path = s.sub.as_bytes().replace(b"/", b"::");
+    if !path.is_empty() { path.extend_from_str("::") };
+    path.extend_from_slice(file_name(at).strip_suffix(b".weir")?);
+    Some((s.package.name.clone(), path))
 }
 
 // The file of module `within`, `a::b`, of the directory `dir`.

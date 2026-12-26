@@ -1,0 +1,246 @@
+// What of a module's text the checks of other modules read. They read every declaration, a handler's
+// clauses, a `const`'s value and a trait's provided methods, and of a `pub` function its head: what its
+// body does they are told by the `.iface`. A private function is its module's own, but that one which
+// any of that names is read whole (elab::reach).
+//
+// So a module whose exposed text is as it was looks to every other as it did. Comments and blank
+// space are in neither.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
+use std::set::{HashSet};
+use std::test::{assert};
+use surface::lex::{lex_at};
+use surface::parse::{outline};
+use surface::token::{Syntax, Tok, text};
+use surface::tree::{Id, Kind, Tree};
+use tool::sum::{Key, Sum};
+
+pub struct Exposed: forget copy {
+    pub sum: Sum,
+    // Whether it says what C links: two modules may name one symbol, which neither sees of the other.
+    pub links: Bool,
+}
+
+// A function as the source has it.
+pub struct Code {
+    pub name: Buf<u8>,
+    pub sum: Sum,
+    // Whether it is an `impl`'s for a trait, or a trait's own.
+    pub clause: Bool,
+}
+
+impl Encode for Exposed = DeriveEncode;
+impl Decode for Exposed = DeriveDecode;
+impl Encode for Code = DeriveEncode;
+impl Decode for Code = DeriveDecode;
+impl Clone for Code = DeriveClone;
+
+// Whether anything was told.
+handler Wrong(mut any: &mut Bool) for Syntax {
+    fallible fn error(_lo, _hi, _msg, _mend) {
+        *self.any = true
+    }
+}
+
+// Bytes of the text that are read.
+struct Part: forget copy {
+    lo: u32,
+    hi: u32,
+}
+
+// A private function: its name, and all of it.
+struct Private: forget copy {
+    name: (u32, u32),
+    whole: Part,
+}
+
+struct Parts {
+    read: Buf<Part>,
+    private: Buf<Private>,
+    // Every function, and whether it is a clause.
+    code: Buf<(Private, Bool)>,
+    // Whether code is among what is read, which says less of what it names than a declaration does.
+    runs: Bool,
+    links: Bool,
+}
+
+// The exposed text of the module that `src` is, and its functions, hashed under `by`; `None` where it does not parse.
+pub fn exposed(src: &[u8], by: Key) -> Option<(Exposed, Buf<Code>)> with Alloc, Panic {
+    let wrong = false;
+    let t = with Wrong(&mut wrong) { outline(src) };
+    if wrong { return None };
+    let ps = Parts {
+        read: Buf::new(),
+        private: Buf::new(),
+        code: Buf::new(),
+        runs: false,
+        links: false,
+    };
+    let uses: Buf<Part> = Buf::new();
+    for i in t.nodes(t.root()) {
+        match t.kind(i) ?? continue {
+            Kind::Use => uses.push(all(&t, i)),
+            Kind::Fn => function(&t, src, i, &mut ps),
+            Kind::Impl => members(&t, src, i, &mut ps),
+            Kind::Struct | Kind::Enum | Kind::Effect | Kind::LimitItem | Kind::RowItem => {
+                ps.read.push(all(&t, i))
+            },
+            k => {
+                ps.links |= k is Kind::Extern | Kind::Static;
+                if k is Kind::Trait {
+                    for m in t.nodes(i) {
+                        if let Some(p) = named(&t, src, m) { ps.code.push((p, true)) }
+                    }
+                };
+                ps.runs = true;
+                ps.read.push(all(&t, i))
+            },
+        }
+    };
+    let named: HashSet<&[u8]> = HashSet::new();
+    for &p in &ps.read { names(src, p, &mut named) };
+    // Those a private function names are named too, once it is read.
+    loop {
+        let more: Buf<Part> = Buf::new();
+        ps.private.retain(|f| {
+            let is = named.contains(&text(src, f.name.0, f.name.1));
+            if is { more.push(f.whole) };
+            !is
+        });
+        if more.is_empty() { break };
+        ps.runs = true;
+        for &p in &more { names(src, p, &mut named) };
+        ps.read.append(&mut more)
+    };
+    // Which import a method called in code is of may hang on one that nothing names.
+    for &u in &uses { if ps.runs || is_named(src, u, &named) { ps.read.push(u) } };
+    ps.read.sort_by_key(|p| p.lo);
+    let all: Buf<u8> = Buf::new();
+    for &p in &ps.read { tokens(src, p, &mut all) };
+    let sum = by.sum(&all);
+    let code: Buf<Code> = Buf::with_capacity(ps.code.len());
+    for (f, clause) in &ps.code {
+        all.clear();
+        tokens(src, f.whole, &mut all);
+        let name = text(src, f.name.0, f.name.1).to_buf();
+        code.push(Code { name, sum: by.sum(&all), clause: *clause })
+    };
+    Some((Exposed { sum, links: ps.links }, code))
+}
+
+// Adds the tokens of `p`, a line each.
+fn tokens(src: &[u8], p: Part, to: &mut Buf<u8>) with Alloc, Panic {
+    let wrong = false;
+    let part = text(src, p.lo, p.hi);
+    let toks = with Wrong(&mut wrong) { lex_at(part, 0) };
+    for &k in &toks.solid {
+        let t = toks.toks[k];
+        to.extend_from_slice(text(part, t.lo, t.hi));
+        to.push(b'\n')
+    }
+}
+
+fn all(t: &Tree, i: Id) -> Part with Panic {
+    Part { lo: t.lo(i), hi: t.hi(i) }
+}
+
+// Function `i`: its head where it is `pub`, else among those that may be named.
+fn function(t: &Tree, src: &[u8], i: Id, to: &mut Parts) with Alloc, Panic {
+    let marked = false;
+    for k in t.tokens(i) {
+        let w = t.text(src, k);
+        marked |= w is b"pub" | b"export";
+        to.links |= w == b"export"
+    };
+    let f = named(t, src, i);
+    if let Some(f) = f { to.code.push((f, false)) };
+    match f {
+        Some(f) if !marked => to.private.push(f),
+        _ => to.read.push(head(t, i)),
+    }
+}
+
+// Function `i` with its name, which comes after `fn`.
+fn named(t: &Tree, src: &[u8], i: Id) -> Option<Private> with Panic {
+    let next = false;
+    for k in t.tokens(i) {
+        if next { return Some(Private { name: (t.lo(k), t.hi(k)), whole: all(t, i) }) };
+        next = t.text(src, k) == b"fn"
+    };
+    None
+}
+
+// What is before the body of `i`.
+fn head(t: &Tree, i: Id) -> Part with Panic {
+    for c in t.nodes(i) {
+        if t.kind(c) is Some(Kind::Unread | Kind::ExprBlock) {
+            return Part { lo: t.lo(i), hi: t.lo(c) }
+        }
+    };
+    all(t, i)
+}
+
+// The members of `impl` `i`.
+fn members(t: &Tree, src: &[u8], i: Id, to: &mut Parts) with Alloc, Panic {
+    let answers = t.child(i, Kind::ImplTrait).is_some();
+    let lo = t.lo(i);
+    for m in t.nodes(i) {
+        if !t.is(m, Kind::ImplMethod) { continue };
+        to.read.push(Part { lo, hi: t.lo(m) });
+        lo = t.hi(m);
+        if !answers {
+            function(t, src, m, to);
+            continue
+        };
+        if let Some(f) = named(t, src, m) { to.code.push((f, true)) };
+        to.read.push(head(t, m))
+    };
+    to.read.push(Part { lo, hi: t.hi(i) })
+}
+
+// Adds the identifiers of `p`.
+fn names(src: &[u8], p: Part, to: &mut HashSet<&{src} [u8]>) with Alloc, Panic {
+    let wrong = false;
+    let part = text(src, p.lo, p.hi);
+    let toks = with Wrong(&mut wrong) { lex_at(part, 0) };
+    for k in &toks.solid {
+        let t = toks.toks[usize::from(*k)];
+        if t.tok is Tok::Ident(_) {
+            to.insert(text(src, p.lo + t.lo, p.lo + t.hi));
+        }
+    }
+}
+
+// Whether something that the `use` at `p` binds is `named`: its last names are.
+fn is_named(src: &[u8], p: Part, named: &HashSet<&[u8]>) -> Bool with Alloc, Panic {
+    let all: HashSet<&[u8]> = HashSet::new();
+    names(src, p, &mut all);
+    for n in &all { if named.contains(n) { return true } };
+    false
+}
+
+#[test]
+fn a_body_is_not_exposed() with Alloc, Panic {
+    let is_same = |a: &[u8], b: &[u8]| {
+        let (Some(a), Some(b)) = (exposed(a, Key(1, 2)), exposed(b, Key(1, 2))) else {
+            return false
+        };
+        a.0.sum == b.0.sum
+    };
+    let was = b"use m::{T};\npub fn f(x: T) -> T { x }\n";
+    assert(is_same(was, b"use m::{T};\n// Says so.\npub fn f(x: T) -> T { g(x) }\n"), "a body");
+    assert(!is_same(was, b"use m::{T};\npub fn f(y: T) -> T { x }\n"), "a head");
+    assert(
+        is_same(was, b"use m::{T, U};\nfn g() {}\npub fn f(x: T) -> T { x }\n") == false,
+        "a use",
+    );
+    assert(
+        is_same(was, b"use n::{U};\nuse m::{T};\nfn g() {}\npub fn f(x: T) -> T { x }\n"),
+        "own",
+    );
+    let clause = b"handler H for E { fn op() { g() } }\nfn g() { h() }\nfn h() { 1 }\n";
+    let other = b"handler H for E { fn op() { g() } }\nfn g() { h() }\nfn h() { 2 }\n";
+    assert(!is_same(clause, other), "what a clause runs");
+    assert(exposed(b"fn f( {", Key(1, 2)).is_none(), "no text of a module that does not parse")
+}

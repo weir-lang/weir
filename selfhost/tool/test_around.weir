@@ -39,6 +39,7 @@ pub fn block(tests: &mut Buf<Test>, l: &Loaded, homes: &[Home]) with Toolchain, 
     // The items the errors before the first of the program's lie in, and the error of each.
     let (items, causes): (Buf<usize>, Buf<Cause>) = (Buf::new(), Buf::new());
     let whole: Option<String> = None;
+    let lost = !l.gone.is_empty() || unmade(core, &l.headers);
     for d in &l.found {
         if !(d.severity is Error) { continue };
         let cause = placed(d, of);
@@ -63,13 +64,7 @@ pub fn block(tests: &mut Buf<Test>, l: &Loaded, homes: &[Home]) with Toolchain, 
             items.push(item);
             causes.push(Cause::Bodyless)
         };
-        if !l.gone.is_empty() {
-            whole = Some(
-                String::from_str(
-                    "the errors above removed declarations, so a name may resolve to another item",
-                ),
-            )
-        }
+        if lost { whole = Some(String::from_str(REMOVED)) }
     };
     let from: Buf<usize> = Buf::new();
     for t in &*tests { from.push(t.item) };
@@ -90,6 +85,22 @@ pub fn block(tests: &mut Buf<Test>, l: &Loaded, homes: &[Home]) with Toolchain, 
             ),
         })
     }
+}
+
+const REMOVED: Str = "the errors above removed declarations, so a name may resolve to another item";
+
+// Whether a `const` has no value, what makes it reaching one of `headers`, which have no body.
+fn unmade(core: &ast::Program, headers: &[Buf<u8>]) -> Bool with Toolchain, Alloc, Panic {
+    if headers.is_empty() { return false };
+    let (consts, empty): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+    for i in &core.items, item in 0.. {
+        match i {
+            Item::Const(_) => consts.push(item),
+            Item::Fn(d) if holds(headers, d.name.as_bytes()) => empty.push(item),
+            _ => (),
+        }
+    };
+    enters(core, &consts, &empty).iter().any(|m| m.is_some())
 }
 
 // The tests of the program's own files that its errors removed, none of which runs.
@@ -229,7 +240,7 @@ fn braces(text: &[u8]) -> Buf<Pair> with Alloc, Panic {
     let read = with Unjudged { lex(text) };
     let (out, open): (Buf<Pair>, Buf<u32>) = (Buf::new(), Buf::new());
     for &k in &read.solid, n in 1.. {
-        let t = read.toks[usize::from(k)];
+        let t = read.toks[k];
         if t.tok.is_sym(Sym::LBrace) {
             open.push(t.lo)
         } else if t.tok.is_sym(Sym::RBrace) {
@@ -237,8 +248,8 @@ fn braces(text: &[u8]) -> Buf<Pair> with Alloc, Panic {
             // What follows braces in a signature: a comma, its body, its result or its next clause.
             let last = match read.solid.as_slice().get(n) {
                 Some(&next) => {
-                    let next = read.toks[usize::from(next)];
-                    let word = &text[usize::from(next.lo)..usize::from(next.hi)];
+                    let next = read.toks[next];
+                    let word = &text[next.lo..next.hi];
                     // And before a `drop`, the fields of its struct.
                     !(word is b","
                         | b"{"
