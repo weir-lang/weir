@@ -1844,7 +1844,13 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-const-cycle-through-canon** ❌ W-Const: each `const`'s initialiser resolves `canon Eq` to a handler that reads it: at a type it names, through a bound, a nested capability, a derived handler's field
 
+**A-ensure-fact-value-of-canon-with** ✅ R-EnsureFact clause 4: the value of a call that ensures it, answered past the `with` of a canonical handler or of a handler around that, in a payload, an integer or a field
+
 **R-escape-trait-canon-result-beside-param-known** ❌ R-Escape: R-store-trait-canon-result-beside-param with the canonical installation in view, the store in `main`'s block, where `h`'s lent storage gains the borrow and outlives it
+
+**R-footprint-write-by-held-argument** ❌ R-EntryFact × R-Footprint clause 2: `w` hands `s` on in a struct, whose field `set` writes: the call of `w` writes everything of `*s`
+
+**R-footprint-write-through-guarded-value** ❌ R-OverflowFact × R-Footprint clause 2: `grow` writes `s.m` through a borrow of `*s` that an expression under a guard answers, so the call ends the fact on it
 
 **A-forget-finally-capability** ✅ R-Forget clause 2: a handler with a `finally` and no `destruct` is `forget`; its `finally` runs at the `with`'s end all the same
 
@@ -14277,6 +14283,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-entry-core-wrapping-paren-rhs** ❌ R-EntryFact: as R-entry-core-wrapping-paren with only the right operand parenthesised, `need(p.n -% (1usize), p.n)`: the operation's text holds its parentheses whole, so the machine-applicable edit writes `sub_proved(p.n, 1usize)` over it
 
+**R-entry-fact-abort-of-handed-closure** ❌ R-EntryFact: a closure handed on aborts to the `with`, past which `x` is what it was at the abort
+
 **A-entry-fact-after-writer** ✅ R-EntryFact: an argument evaluated after the last argument whose evaluation may write stands for its term where it begins, as after `let` statements binding the earlier ones; a literal, a negative one included, or a `const` stands anywhere (decision 12440)
 
 **R-entry-fact-after-writer-own** ❌ R-EntryFact: an argument evaluated after an argument that writes its own place stands for no term the facts before the writer gave: `set(&mut j)` sets `j` to 9 before `j` is read (decision 12440)
@@ -14299,6 +14307,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-entry-fact-clause-writes-behind-lent** ❌ R-EntryFact: a call given a capability that lends a handle writes the node behind it
 
+**R-entry-fact-closure-body-outer** ❌ R-EntryFact: no fact of the code around a closure holds where its body starts: `i` is 0 where `g` is made and first called, and 9 at its second call
+
 **R-entry-fact-closure-given-cap** ❌ R-EntryFact: a closure given a capability writes what its clause writes
 
 **R-entry-fact-closure-made-before-test** ❌ R-EntryFact, R-OverflowFact: a closure made before the test writes the field through its pointer when a callee calls it
@@ -14306,6 +14316,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **R-entry-fact-conditional-arg-upper** ❌ R-EntryFact: `if a < 10 { a } else { 10 }` passed for `n` in `requires i < n` stands for its lower bounds, and it has none
 
 **A-entry-fact-cycle-requires** ✅ R-EntryFact: a recursive walk with `requires i < a.len` declared: the recursive call entails it under its `if`, and `main`'s call by its constants
+
+**R-entry-fact-field-set-from-match** ❌ R-EntryFact: a view stored from a `match` has the length of the arm's, of which no fact here speaks
 
 **A-entry-fact-instance-writes-after** ✅ R-EntryFact
 
@@ -14336,6 +14348,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **A-entry-fact-variant-arg** ✅ R-EntryFact: a variant or struct literal argument whose values are inert is inert
 
 **R-entry-fact-variant-arg-writes** ❌ R-EntryFact: a variant literal argument holding a call that writes the field the entry fact names is not inert
+
+**R-entry-fact-write-through-loops-value** ❌ R-EntryFact: a borrow that a loop's `break` answers writes what it was taken of
 
 **R-entry-fact-writer-names-nothing** ❌ R-EntryFact: the last argument whose evaluation writes stands for no term, not even the result its callee's `ensures` bounds, so `below(set(&mut j))` is refused where `let t = set(&mut j); below(t)` is not, and a proved built-in's operand alike (decision 12440)
 

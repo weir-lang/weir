@@ -7,7 +7,8 @@
 // (gate/header.weir), and answers recorded in files. Run it where `std/`, `tests/` and `docs/` are.
 //
 // It prints a line for each case that fails, by its file, with the first difference, and a tally for
-// each part. Exit: 0 when every case passes, 1 when one fails, 2 for a command line it does not take.
+// each part. A case of tests/cases/self.known (gate/known.weir) may fail and must: one that passes is a
+// failure. Exit: 0 when no case fails, 1 when one does, 2 for a command line it does not take.
 use std::buf::{Buf};
 use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, opt};
 use std::env::{var_or};
@@ -17,6 +18,7 @@ use gate::child::{Command, End, Processes, run};
 use gate::corpus::{corpus};
 use gate::examples::{examples};
 use gate::fixes::{fixes};
+use gate::known::{Known, LIST};
 use gate::layout::{layout};
 use gate::library::{library};
 use gate::native::{native};
@@ -28,7 +30,7 @@ use gate::shelf::{Shelf};
 use gate::spec::{spec};
 use gate::surface::{surface};
 use many::{Threaded};
-use tool::files::{OnDisk};
+use tool::files::{OnDisk, read_text};
 use tool::os::{Os};
 use tool::whole::{Whole};
 
@@ -74,6 +76,7 @@ struct Asked {
     sample: usize,
     turn: usize,
     bless: Bool,
+    all: Bool,
     weir: Option<Buf<u8>>,
     since: Option<Buf<u8>>,
     pattern: Buf<Buf<u8>>,
@@ -83,7 +86,7 @@ impl Args for Asked = DeriveArgs;
 
 impl Options for Asked {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 8] = [
+        const OPTS: [Opt; 9] = [
             opt("only", "PART", "judge this part alone; may be repeated"),
             opt("jobs", "N", "judge N cases at once, else one a processor").short('j'),
             opt("sample", "N", "one case in N").or("1"),
@@ -93,6 +96,7 @@ impl Options for Asked {
                 "which one of each N: with the count of commits, each judges others",
             ).or("0"),
             flag("bless", "write what is generated or recorded where it differs"),
+            flag("all", "tell of the cases known to fail too, as of any other"),
             opt("weir", "PROGRAM", "the `weir` that answers the command lines of tests/cases"),
             opt("since", "COMMIT", "the cases whose own file is not as it was in COMMIT"),
             arg("pattern", "PATTERN", "the cases whose file's path holds one of these"),
@@ -101,16 +105,24 @@ impl Options for Asked {
     }
 }
 
-// Prints each failure as it is told, and counts.
+// Prints each failure as it is told, but of a case that is known to fail, and counts.
 handler Tally(
+    of: Part,
+    known: &mut Known,
     mut passed: &mut usize,
     mut failed: &mut usize,
+    mut expected: &mut usize,
     mut skipped: &mut usize,
-) for Judge with Stdout {
+) for Judge with Stdout, Alloc {
     fn passed(n) {
         *self.passed +%= n
     }
     fn failed(file, line, why) {
+        let hole = is_hole(self.of, why.as_bytes());
+        if self.known.takes(self.of.name().as_bytes(), file, line) && !hole {
+            *self.expected +%= 1;
+            return
+        };
         *self.failed +%= 1;
         if line == 0 { println(f"{file}: {why}") } else { println(f"{file}:{line}: {why}") }
     }
@@ -138,6 +150,16 @@ fn changed(commit: &[u8]) -> Result<Buf<Buf<u8>>, String> with Processes, Env, A
     Ok(out)
 }
 
+// Whether `why`, told by part `p`, is of a program that is accepted and whose run breaks a rule: a hole,
+// which no list excuses.
+fn is_hole(p: Part, why: &[u8]) -> Bool {
+    match p {
+        Corpus | Surface => why.find(b"violation[").is_some(),
+        Oracle => why.ends_with(b"\tHOLE"),
+        _ => false,
+    }
+}
+
 fn main() -> ExitCode with
     Os,
     Processes,
@@ -154,7 +176,7 @@ fn main() -> ExitCode with
     Stdout,
     Stderr,
 {
-    let Asked { only, jobs, sample, turn, bless, weir, since, pattern } = from_env(
+    let Asked { only, jobs, sample, turn, bless, all, weir, since, pattern } = from_env(
         "gate",
         "hold the repository's cases to what their files say",
     );
@@ -172,6 +194,7 @@ fn main() -> ExitCode with
     };
     let chosen = Chosen { patterns: pattern, since, sample, turn, bless };
     let std = Shelf::of_std();
+    let known = Known::read(&if all { Buf::new() } else { read_text(LIST).ok() ?? Buf::new() });
     let parts: [Part; 12] = [
         Part::Corpus,
         Part::Surface,
@@ -189,10 +212,12 @@ fn main() -> ExitCode with
     let bad = false;
     for p in parts {
         if !only.is_empty() && !only.iter().any(|o| o.name() == p.name()) { continue };
-        let (passed, failed, skipped) = (0usize, 0usize, 0usize);
+        let (passed, failed, expected, skipped) = (0usize, 0usize, 0usize, 0usize);
         let from = clock();
+        // What it may rewrite, a case known to fail is not: its words are the right ones.
+        let kept: Buf<Buf<u8>> = known.cases(p.name().as_bytes());
         {
-            with Tally(&mut passed, &mut failed, &mut skipped);
+            with Tally(p, &mut known, &mut passed, &mut failed, &mut expected, &mut skipped);
             match p {
                 Corpus => corpus(&chosen, &std),
                 Surface => surface(&chosen, &std),
@@ -203,7 +228,7 @@ fn main() -> ExitCode with
                 Fmt => layout(&chosen),
                 Printed => printed(&chosen, &std),
                 Spec => spec(&chosen),
-                Cases => commands(&chosen, weir.as_ref()),
+                Cases => commands(&chosen, weir.as_ref(), &kept),
                 Lsp => sessions(&chosen),
                 Native => {
                     with Whole;
@@ -211,11 +236,23 @@ fn main() -> ExitCode with
                 },
             }
         };
+        // Command lines that no program answers say nothing of the list, nor does a sample.
+        if sample < 2 && !(p is Cases && weir.is_none()) {
+            for case in &known.passing(p.name().as_bytes(), &chosen) {
+                if bless { continue };
+                failed += 1;
+                println(f"{case}: it passes: take it out of {LIST}")
+            }
+        };
         let ms = clock() -| from;
         println(
-            f"{p.name()}: {passed} passed, {failed} failed, {skipped} skipped, {ms / 1000}.{ms % 1000 / 100} s",
+            f"{p.name()}: {passed} passed, {failed} failed, {expected} known to fail, {skipped} skipped, {ms / 1000}.{ms % 1000 / 100} s",
         );
         bad = bad || 0 < failed
+    };
+    if bless && let Some(text) = known.less() && let Err(e) = replace_file(LIST, &text) {
+        println(f"{LIST}: cannot write it: {e}");
+        bad = true
     };
     if bad { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
