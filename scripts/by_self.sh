@@ -70,10 +70,14 @@ quick)
     # The cases the repository states, by the gate (selfhost/gate.weir): all, or those a word is in the name of.
     if [ -e selfhost/gate.weir ]; then
         gate=$dir/gate
-        if [ ! -x $gate ] || [ -n "$(find selfhost std -name '*.weir' -newer $gate -print -quit)" ]; then
-            step gate-built "$weir" build --unchecked -O selfhost/gate.weir -o $gate
-        fi
-        step gate $gate "$@"
+        # The `weir` of this tree, whose command lines the gate runs (tests/cases).
+        for of in gate weir; do
+            if [ ! -x $dir/$of ] || [ -n "$(find selfhost std -name '*.weir' -newer $dir/$of -print -quit)" ]; then
+                rm -f $dir/$of
+                step $of-built "$weir" build --unchecked -O selfhost/$of.weir -o $dir/$of
+            fi
+        done
+        step gate $gate --weir "$PWD/$dir/weir" "$@"
     else
         left "the corpus's cases (tests/corpus.rs, tests/surface.rs)"
     fi

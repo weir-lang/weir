@@ -35,7 +35,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.16 | `data-race` | 264 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 86 | 49 | yes | `w4_sound` |
-| 8.19 | `fact` | 232 | 0 | no | none |
+| 8.19 | `fact` | 238 | 0 | no | none |
 | 8.20 | `raw` | 104 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 214 | 0 | no | none |
@@ -43,7 +43,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.24 | `noalias` | 77 | 14 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 71 | 9 | no | none |
 
-Corpus: 7724 cases, 4895 of them reject cases; 3297 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1668 cases, 1109 of them reject cases, 804 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7731 cases, 4901 of them reject cases; 3303 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1668 cases, 1109 of them reject cases, 804 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 
