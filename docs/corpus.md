@@ -1147,7 +1147,11 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 
 **R-loop-comes-round** ❌ R-Residual: a `loop` may come round, and performs `diverge`, where a branch of its body's last expression goes on to the end, and where a `continue` is of it, by its label from a loop inside too (R-NoAmbient clause 4)
 
+**R-loop-comes-round-by-label** ❌ R-Residual: a labelled `loop` comes round by a `continue` with no label, and by one with its label from inside a loop of another label (R-NoAmbient clause 4)
+
 **A-loop-one-round** ✅ a `loop` whose body ends in a way out in each branch, with no `continue` of it, runs once and performs no `diverge`: code within `realtime` holds one, with a `continue` of a counted `for` around it (R-NoAmbient clause 4)
+
+**A-loop-one-round-inner-continue** ✅ R-NoAmbient clause 4: a `continue` of a loop inside is none of the `loop` around it, which runs once and performs no `diverge`: of a counted `for`, by its own label where that hides the outer one, and of a field loop
 
 **R-root-test-effect** ❌ W-Root: a `#[test]` asks for a capability the root does not supply, as `main` may not (decision 1050)
 
@@ -4660,6 +4664,8 @@ Cases the control-conformance oracle found (`weir::conform`): every path of an a
 
 **A-new-abort-release-backing** ✅ R-Owner: an aborting allocation destroys the value it allocates for where it aborts, and the release of the tracked arena that value holds runs the arena's backing's `free` there
 
+**A-owner-param-released-at-return** ✅ R-Owner clause 10: a `return` releases the owners the parameters still hold at the `return`: a function's, a clause's and a closure's
+
 **R-spawn-resume-task-suspends-outside** ❌ R-Held: a task of a handler with only `tail` clauses suspends on `io`, an outer handler that is not its executor (R-Held clause 8; decision 12940)
 
 #### K.61 Backing entries: an owner's backing is entered where its clauses run (run-order S3; decision 722)
@@ -6623,6 +6629,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-entry-fact-payload-written-through-reborrow** ❌ R-EntryFact: a callee writes the payload through a local reborrow of its `&mut` parameter
 
+**A-entry-fact-view-of-another** ✅ R-EntryFact: a view assigned from another local's slice has that one's length less the cut, which the assignment does not change
+
 **A-entry-fact-view-of-itself** ✅ R-EntryFact: a view cut from itself has the length it had less the cut: `v.len` is 15, then 11, and in a loop a cut under a test of the length left
 
 **R-entry-fact-view-of-itself** ❌ R-EntryFact: `v = slice(v, 1, bytes_len(v))` leaves `v.len` one less than it was, not one less than itself: a length read after the store is `v.len == v.len − 1`, from which every fact follows
@@ -7207,6 +7215,10 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-drop-glue-callee-linear** ❌ R-Linear
 
+**A-fact-nested-loop-head** ✅ R-OverflowFact clause 6: a loop's head keeps of its entry's facts those each back edge entails, so nested loops whose branches write locals reach their fixpoint, and `x < 10` holds after them
+
+**R-fact-nested-loop-head** ❌ R-OverflowFact clause 6: A-fact-nested-loop-head's neighbour: `y < 10` holds where the loops are entered and not on the back edge, so it does not hold after them
+
 **R-finally-field-live-migrate** ❌ R-Bound (decision 120: the R-Migrate need is the bound `io: Io any` of the function that installs the handler)
 
 **R-finally-value-linear** ❌ R-Linear
@@ -7441,6 +7453,8 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loan-element-of-result** ❌ R-Loan clauses 21, 28: an element, or a range, of a slice a call lent out of the storage behind its receiver: the call chose which field it lies in, so a write of any ends it, an array field's elements among them, inline or bound before
 
+**R-loan-element-past-a-view-field** ❌ R-Loan: an element declared of a field that is a struct holding a view lies where the view points, so the storage it was cut from may not be written while the element is held
+
 **A-loan-field-elements-written** ✅ R-loan-field-elements-written's neighbour: a borrow of one field, plain or a buffer, stands while an element of another is written
 
 **R-loan-field-elements-written** ❌ R-Loan clause 28: a borrow of a field, or a slice of what it holds kept in a loop, ends where an element of the field is written: the elements lie at the field's path
@@ -7462,6 +7476,8 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 **A-loan-retaken-in-loop** ✅ R-loan-retaken-in-loop's neighbour: a loop's next pass takes the place again where nothing it uses holds the last pass's borrow (`r` written whole, a holder it makes anew), or goes through it, as a cursor does
 
 **R-loan-retaken-in-loop** ❌ R-Loan clause 28: a loop's next pass takes `z` `&mut` again, which ends the last pass's borrow: a holder it was moved to is read or written after, as where the pass is written twice
+
+**R-loan-retaken-store-moved-on** ❌ R-Loan clause 28: a loop's next pass stores `&mut z` in a field again, which ends the last pass's borrow where another holder has it by now, not only the field stored to: read through that holder, or borrowed through it and written beside
 
 **A-loan-shared-behind-param** ✅ R-Loan clauses 15, 17: a callee stores `src` behind its other parameter, and the two are handed on together again: writing through `&mut One`, `&mut &Int` or `&mut Option<&Int>` never lands behind the shared borrow stored there
 
@@ -13076,6 +13092,8 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 **A-for-binder-let-borrow-break** ✅ R-Escape: a body `let` borrowing a counted `for`'s binder ends with the body block, before the `break` ends the binder's scope, so it holds nothing there
 
 **R-for-binder-return-borrow** ❌ R-Escape: `return &i` leaves a counted `for` whose binder `i` ends with the binder's scope, which the exit crosses
+
+**A-for-bound-returns** ✅ W-For: a counted `for` whose lower or upper bound leaves the function takes its variable's type from the other bound
 
 **R-for-bound-type** ❌ W-Type: a counted `for` over a `Bool` bound
 
