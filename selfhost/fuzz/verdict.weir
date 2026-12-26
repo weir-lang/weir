@@ -1,0 +1,280 @@
+// What this toolchain says of one Core W program, with no process started and no file read: whether its
+// checker accepts it, and then what its interpreter meets on the paths through the program's choices.
+//
+// An accepted program on which a monitor fires is a hole (docs/core.md §4), so is one that runs into
+// a construct that is no Core W, and a panic of the checker or the interpreter is a fault of theirs.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::string::{Display, Fmt, String};
+use ast::{Program};
+use check::evaluated::{Evaluated};
+use check::program::{check_knowing};
+use check::report::{Report, Rule};
+use elab::heads::{Heads};
+use elab::lose::{Every};
+use front::{placed};
+use fuzz::shelf::{Shelf, elaborated};
+use interp::compile::{compile};
+use interp::explore::{Explored, Search, explore};
+use interp::explore::path::{Rarely};
+use interp::program::{End};
+use interp::stop::{Monitor, Stopped};
+use interp::trees::{Trees};
+use interp::world::{Nowhere};
+use many::{Alone};
+use parse::{Diag};
+use place::{Place};
+use refuse::{Refuse};
+use rounds;
+
+pub enum Verdict {
+    // The text is no Core W.
+    Unread,
+    // The first rule it was found to break, and the byte of the text it is told at.
+    Refused(Rule, u32),
+    // It has a form that the checker or the interpreter has not.
+    Unjudged(String),
+    // Accepted, and nothing is wrong with the paths that ran. `whole`: they are all there are.
+    Clean { paths: u64, whole: Bool },
+    // Accepted, and it should not have been, or a tool fell over it.
+    Unsound(Wrong),
+}
+
+pub enum Wrong {
+    // A monitor fires on an accepted program, at this byte of its text.
+    Fires(Monitor, String, u32),
+    // An accepted program runs into no Core W.
+    IllFormed(String, u32),
+    // The checker panics.
+    Checker(Str),
+    // Native code says something else than the interpreter: what, and where they part.
+    Native(String),
+}
+
+impl Clone for Wrong = DeriveClone;
+
+impl Wrong {
+    // One text for the findings that are likely the same.
+    pub fn class(&self) -> Str {
+        match self {
+            Fires(m, _, _) => m.name(),
+            IllFormed(_, _) => "ill-formed",
+            Checker(why) => *why,
+            Native(_) => "native",
+        }
+    }
+
+    // Whether `o` is the same kind of thing: what a program is made shorter under.
+    pub fn is_like(&self, o: &Wrong) -> Bool {
+        match (self, o) {
+            (Fires(a, _, _), Fires(b, _, _)) => a == b,
+            (IllFormed(_, _), IllFormed(_, _)) => true,
+            (Checker(a), Checker(b)) => a == b,
+            (Native(a), Native(b)) => {
+                let head = |s: &String| s.as_bytes().split(b':').next().map(|x| x.len());
+                head(a) == head(b)
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Display for Wrong {
+    fn fmt(&self) with Fmt {
+        match self {
+            Fires(m, what, _) => f"violation[{m.name()}]: {what}".fmt(),
+            IllFormed(what, _) => f"ill-formed: {what}".fmt(),
+            Checker(why) => f"the checker panics: {why}".fmt(),
+            Native(what) => what.fmt(),
+        }
+    }
+}
+
+// How much of a program's paths is run: a drawn program does in few steps what it does at all, and one
+// that goes on for ever costs as much as many that end.
+pub const SEARCH: Search = Search { paths: 48, path_fuel: 10_000, fuel: 60_000, rarely: Rarely {} };
+
+// The first fault ends the check, but for one of `blind`: a checker without that rule, which is how
+// a fault is planted.
+handler First(blind: Option<Rule>) for Report -> Option<(Rule, u32)> {
+    fallible fn tells(rule, at, _say) {
+        if self.blind != Some(rule) { abort(Some((rule, at))) }
+    }
+    fallible fn wrong(rule, at) {
+        if self.blind != Some(rule) { abort(Some((rule, at))) }
+    }
+    fallible fn unit(_name) {}
+    fallible fn pass() {}
+    fallible fn believes(_what, _at, _say) {}
+    fallible fn naming(_on) {}
+    tail fn hears() {
+        false
+    }
+    tail fn reported() {
+        0
+    }
+    tail fn nth_report(_i) {
+        None
+    }
+}
+
+// Keeps the first form that is not judged.
+handler Gap(mut to: &mut Option<String>) for Refuse -> Option<(Rule, u32)> with Alloc {
+    fn outside(what, _unit) {
+        if self.to.is_none() { *self.to = Some(String::from_utf8_lossy(what)) }
+    }
+    fn stop() {
+        None
+    }
+}
+
+pub handler Silent for Diag -> Option<Program> {
+    fallible fn error(_lo, _hi, _msg) {}
+    fn stop() {
+        None
+    }
+}
+
+// Answers what a panic says.
+pub handler Fell<T> for Panic -> Result<T, Str> {
+    fn panic(m) {
+        Err(m)
+    }
+}
+
+// The Core W of the program written in `text`, which is of the surface where `std` is there.
+pub fn read(text: &[u8], std: Option<&Shelf>) -> Option<Program> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    if let Some(s) = std {
+        return match elaborated(text, s) {
+            Ok(p) => Some(p),
+            Err(_) => None,
+        }
+    };
+    with Silent;
+    Some(placed(text, 0))
+}
+
+// Where place `at` of `p` starts in its text.
+pub fn byte_of(p: &Program, at: u32) -> u32 with Panic {
+    p.places.get(at).map(|x| x.lo) ?? 0
+}
+
+// What the checker says of `p`, without `blind`: the first fault, or the form it does not judge.
+pub fn checked(p: &mut Program, blind: Option<Rule>) -> Result<Option<(Rule, u32)>, String> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic,
+{
+    let gap: Option<String> = None;
+    let found = with Gap(&mut gap) {
+        with First(blind);
+        with Alone;
+        let e = Evaluated::new();
+        check_knowing(p, &mut Heads::none(), &mut e);
+        if !e.wanted.is_empty() {
+            with PanicIsFatal;
+            again(p)
+        };
+        None
+    };
+    if let Some(what) = gap { if found.is_none() { return Err(what) } };
+    Ok(found)
+}
+
+// `p`'s `const`s that take a run to know, and the check with their values.
+fn again(p: &mut Program) with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Report,
+    Refuse,
+{
+    with Every;
+    for f in rounds::judged(
+        p,
+        &mut Heads::none(),
+        &[false],
+        |p, lines| rounds::ran(p, lines, |_| Heads::none()),
+        |p, std, e| {
+            with Alone;
+            check_knowing(p, std, e)
+        },
+    ).into_iter() { wrong(f.rule, f.at) }
+}
+
+// What the paths of `p`, which is accepted, come to.
+fn walked(p: Program) -> (Explored, Program) with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let trees = Trees::new(Heads::none(), p);
+    let code = compile(&mut trees);
+    let ex = {
+        with Alone;
+        with Nowhere;
+        explore(&code, SEARCH)
+    };
+    let Trees { prog, .. } = trees;
+    (ex, prog)
+}
+
+// What becomes of the program written in `text`; `blind`: the rule that the checker has not.
+pub fn judged(text: &[u8], std: Option<&Shelf>, blind: Option<Rule>) -> Verdict with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic quiet portable,
+{
+    let p = read(text, std) ?? return Verdict::Unread;
+    of(p, blind)
+}
+
+pub fn of(p: Program, blind: Option<Rule>) -> Verdict with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic quiet portable,
+{
+    let said = with Fell { Ok(checked(&mut p, blind)) };
+    match said {
+        Err(why) => return Verdict::Unsound(Wrong::Checker(why)),
+        Ok(Err(gap)) => return Verdict::Unjudged(gap),
+        Ok(Ok(Some((rule, at)))) => return Verdict::Refused(rule, byte_of(&p, at)),
+        Ok(Ok(None)) => (),
+    };
+    runs(p)
+}
+
+// What the paths of `p` come to, checked or not.
+pub fn runs(p: Program) -> Verdict with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let (ex, p) = walked(p);
+    came_to(&ex, &p)
+}
+
+// What an exploration of `p` says of it.
+pub fn came_to(ex: &Explored, p: &Program) -> Verdict with Alloc, Panic {
+    if let Some((_, ran)) = &ex.last {
+        let at = byte_of(p, ran.line);
+        match &ran.end {
+            End::Stopped(Stopped::Violation(m, what)) => {
+                return Verdict::Unsound(Wrong::Fires(*m, what.clone(), at))
+            },
+            End::Stopped(Stopped::IllFormed(what)) => {
+                return Verdict::Unsound(Wrong::IllFormed(what.clone(), at))
+            },
+            End::Stopped(Stopped::Later(what)) => return Verdict::Unjudged(what.clone()),
+            _ => (),
+        }
+    };
+    Verdict::Clean { paths: ex.paths, whole: ex.spent.is_none() && ex.inconclusive == 0 }
+}

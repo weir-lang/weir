@@ -1,0 +1,59 @@
+// The interpreter as mutants::worker asks it: what `weir explore --unchecked` prints of a `.w` file, whose
+// paths are cut to few, on the simulated device's files.
+//
+//   mutants build selfhost/mutants/of_interp.weir … (selfhost/mutants.weir)
+use std::buf::{Buf};
+use std::string::{String};
+use entry::{Here};
+use front::{placed};
+use interp::compile::{compile};
+use interp::explore::{Search, explore, report};
+use interp::explore::path::{Rarely};
+use interp::host::{Features, Process, Reached};
+use interp::trees::{Trees, reached};
+use many::{Alone, Many};
+use mutants::worker::{serve};
+use parse::{Diag};
+use place::{Sources};
+use refuse::{Refuse};
+
+const PATHS: u64 = 48;
+const FUEL: u64 = 400_000;
+
+handler Unparsed for Diag -> Bool {
+    fallible fn error(_lo, _hi, _msg) {}
+    fn stop() {
+        false
+    }
+}
+
+fn main() -> ExitCode with Sys, Env, Stdin, Lock, Alloc, Panic, Stdout, Stderr {
+    with Alone;
+    serve(|path, text, out| explored(path, text, out))
+}
+
+fn explored(path: &[u8], text: Buf<u8>, out: &mut Buf<u8>) with
+    Many,
+    Sys,
+    Env,
+    Stdin,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let whole: Option<Trees> = None;
+    with Unparsed {
+        let prog = placed(&text, 0);
+        let std = with Here("") { reached(&prog, &mut Buf::new()) };
+        whole = Some(Trees::new(std, prog));
+        true
+    };
+    let Some(trees) = whole else { return out.extend_from_slice(b"unread") };
+    let code = compile(&mut trees);
+    let at = Sources::new();
+    at.add(String::from_utf8_lossy(path), text, false);
+    with Process(&[], path, Features {}, None, Reached::nothing());
+    let few = Search { rarely: Rarely {} };
+    let search = Search { paths: PATHS, fuel: FUEL * 4, path_fuel: FUEL, ..few };
+    report(&explore(&code, search), &trees.prog.places, &at, out);
+}

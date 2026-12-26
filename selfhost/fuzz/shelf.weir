@@ -1,0 +1,77 @@
+// The surface's programs as Core W, with std's files read once and held: no file is read for a program.
+use std::buf::{Buf};
+use std::fs::{Fs, named};
+use std::map::{HashMap};
+use ast::{Program};
+use elab::cx::{Cx};
+use elab::emit::{emit};
+use elab::load::{Source};
+use elab::lose::{Every};
+use elab::program::{elaborate};
+use many::{Alone};
+use refuse::{Refuse};
+
+// The files of std, each by its path from the directory that has `std/`.
+pub struct Shelf {
+    files: HashMap<Buf<u8>, Buf<u8>>,
+}
+
+impl Shelf {
+    // Those in directory `at`.
+    pub fn load(at: &[u8]) -> Shelf with Fs local portable, Sys, Alloc portable, Panic {
+        let files: HashMap<Buf<u8>, Buf<u8>> = HashMap::new();
+        let (d, rest) = named(at).expect("std's path");
+        let d = d.open_dir(rest).expect("std's directory");
+        for n in d.names().expect("std's files").into_iter() {
+            if !n.ends_with(b".weir") && !n.ends_with(b".iface") && !n.ends_with(b".pkg") {
+                continue
+            };
+            let text = d.read_all(&n).expect("a file of std");
+            let path: Buf<u8> = Buf::from_slice(b"std/");
+            path.extend_from_slice(&n);
+            files.insert(path, text);
+        };
+        Shelf { files }
+    }
+}
+
+const ENTRY: &[u8] = b"drawn.weir";
+
+handler Held(shelf: &Shelf, text: &[u8]) for Source with Alloc {
+    fallible fn read(path, to) {
+        if path == ENTRY {
+            to.extend_from_slice(self.text);
+            return true
+        };
+        let Some(t) = self.shelf.files.get_view(path) else { return false };
+        to.extend_from_slice(t);
+        true
+    }
+}
+
+handler Lacks for Refuse -> Result<Program, Buf<(u32, u32)>> with Alloc {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        Err(Buf::new())
+    }
+}
+
+// The Core W of the program written in `text`; or where its faults are, a file and a byte each: the
+// text's own is 0. None of them where the elaborator has not a form it has.
+pub fn elaborated(text: &[u8], shelf: &Shelf) -> Result<Program, Buf<(u32, u32)>> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    with Lacks;
+    with Held(shelf, text);
+    with Every;
+    with Alone;
+    let cx = Cx::new();
+    let Some(r) = elaborate(&mut cx, ENTRY) else {
+        let at: Buf<(u32, u32)> = Buf::new();
+        for d in &cx.faults { at.push((d.at.file, d.at.lo)) };
+        return Err(at)
+    };
+    Ok(emit(&mut cx, &r))
+}

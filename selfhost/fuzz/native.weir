@@ -1,0 +1,215 @@
+// A program's native code held to what the interpreter does, with no process started: its mid-level
+// code run by `native::model`, as it is and made shorter, and the x86-64 instructions of both run by
+// `x86::machine`, a processor written down. All four say what the interpreter's default path says.
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{String};
+use ast::{Program};
+use elab::heads::{Heads};
+use fuzz::shelf::{Shelf};
+use fuzz::verdict::{read};
+use interp::compile::{compile};
+use interp::explore::coins::{Coin, Coins, Space};
+use interp::explore::path::{Path, Rarely, followed};
+use interp::machine::{Machine};
+use interp::program::{End};
+use interp::stop::{Stopped};
+use interp::trees::{Trees};
+use interp::world::{Nowhere};
+use many::{Alone};
+use native::check::{Fault};
+use native::mir::{FunId, Mir};
+use native::model::{HALTS, UNSAID, World, run};
+use native::options::{Options};
+use native::program::{index, lowered};
+use opt::program::{shortened};
+use machine::place::{Plan};
+use machine::program::{Names};
+use place::{Sources};
+use refuse::{Refuse};
+use x86::abi::{REGISTERS};
+use x86::hold::{Cx};
+use x86::machine;
+use x86::machine::{Listed, Listing};
+use x86::scan::{Scan};
+use x86::select::{function};
+
+pub enum Held {
+    // Every one of them says the same.
+    Same,
+    // It asks what one of them has not, or goes on for too long: why.
+    Left(String),
+    // They part: who from whom, and at what.
+    Parts(String),
+}
+
+handler Lacks for Refuse -> Option<(Mir, FunId)> {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        None
+    }
+}
+
+handler Wrong(mut why: &mut Option<Str>) for Fault {
+    fn wrong(_f, _name, _at, what) {
+        if self.why.is_none() { *self.why = Some(what) }
+    }
+}
+
+// The hash of a text that `World::heard` has.
+fn hashed(b: &[u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325;
+    for &c in b { h = (h ^ u64::from(c)) *% 0x100000001b3 };
+    h
+}
+
+// What the path of `p` whose coins are the bits of `coins` tells, each event's hash, and its value where
+// that is a number; `None` where a limit ends it.
+fn told(p: Program, coins: u64) -> Option<Buf<u64>> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let trees = Trees::new(Heads::none(), p);
+    let code = compile(&mut trees);
+    with Nowhere;
+    let yes: Buf<Coin> = Buf::new();
+    for at in 0u32..64 { if coins >> at & 1 == 1 { yes.push(Coin { space: Space::Coins, at }) } };
+    let path = mutex(Path::new(Coins { yes }, Rarely {}));
+    let m = Machine::new(&code, 5_000);
+    let ran = followed(&path, &mut m, false)?;
+    let out: Buf<u64> = Buf::new();
+    for t in &ran.trace { out.push(hashed(t)) };
+    match &ran.end {
+        End::Value(v) => match v.as_bytes().parse_int() {
+            Ok(n) => out.push(n.wrap::<u64>()),
+            Err(_) => return None,
+        },
+        End::Stopped(Stopped::Halt(_) | Stopped::Fatal(_, _)) => (),
+        End::Unwind(why) => out.push(hashed(why.as_bytes())),
+        _ => return None,
+    };
+    Some(out)
+}
+
+// The instructions of `m`, whose symbols are its functions, its texts and its globals.
+fn listed(m: &Mir) -> Listing with Alloc {alloc: tail}, Panic {
+    let texts = m.funs.len().wrap::<u32>();
+    let globals = texts + m.texts.len().wrap::<u32>();
+    let l = Listing::new(globals + m.globals.len().wrap::<u32>());
+    let plan = Plan::new(REGISTERS, false);
+    for f in m.funs.iter() {
+        {
+            with Scan(f.features);
+            plan.make(m, *f)
+        };
+        l.begin(plan.labels);
+        with Listed(&mut l);
+        function(Cx { m, f: *f, plan: &plan, names: Names { texts, globals }, imports: &[] })
+    };
+    l
+}
+
+// Runs `go` on a world of `m`'s and answers what it hears, up to a halt; or why it cannot tell.
+fn heard(
+    m: &Mir,
+    strict: Bool,
+    coins: u64,
+    left: usize,
+    go: fn(&mut World) with Throw<Str>,
+) -> Result<Buf<u64>, Str> with Alloc, Panic {
+    let w: Option<World> = None;
+    let made = catch(|| { w = Some(World::new(m, strict)) });
+    if let Err(why) = made { return Err(why) };
+    let Some(w) = w else { return Err("no world") };
+    w.left = left;
+    w.coins = coins;
+    match catch(|| go(&mut w)) {
+        Ok(_) => (),
+        Err(why) if why == HALTS => (),
+        Err(why) => return Err(why),
+    };
+    let World { heard, .. } = w;
+    Ok(heard)
+}
+
+fn as_model(m: &Mir, f: FunId, coins: u64) -> Result<Buf<u64>, Str> with Alloc, Panic {
+    let go = |strict: Bool| heard(m, strict, coins, 60_000, |w| {
+        let floor = w.free;
+        run(m, w, f, &[], floor);
+    });
+    match go(true) {
+        // A copy may take along what no field has.
+        Err(why) if why == UNSAID => go(false),
+        r => r,
+    }
+}
+
+fn as_machine(m: &Mir, f: FunId, coins: u64) -> Result<Buf<u64>, Str> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let l = listed(m);
+    heard(m, false, coins, 400_000, |w| {
+        machine::run(m, &l, w, usize::from(f.0));
+    })
+}
+
+// Holds the native code of the program in `text`, which is accepted, to the interpreter, on its
+// default path and on that of `coins`.
+pub fn held(text: &[u8], std: Option<&Shelf>, coins: u64) -> Held with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let left = |why: Str| Held::Left(String::from_str(why));
+    let p = read(text, std) ?? return left("no program");
+    with Alone;
+    let why: Option<Str> = None;
+    let (idx, types) = index(&mut p, &Sources::new());
+    let made = with Lacks {
+        with Wrong(&mut why);
+        let (m, f, _) = lowered(&idx, types, &Options::plain(true));
+        Some((m, f))
+    };
+    if let Some(w) = why {
+        return Held::Parts(String::from_fmt(f"the mid-level code is wrong: {w}"))
+    };
+    let Some((m, f)) = made else { return left("a form with no native code") };
+    let paths: Buf<(u64, Buf<u64>)> = Buf::new();
+    for c in [0, coins] {
+        let p = read(text, std) ?? return left("no program");
+        if let Some(want) = told(p, c) { paths.push((c, want)) }
+    };
+    if paths.is_empty() { return left("no outcome that native code prints alike") };
+    for short in [false, true] {
+        if short {
+            m.signed = true;
+            shortened(&mut m, Some(f))
+        };
+        let how = if short { "shorter " } else { "" };
+        for (c, want) in &paths {
+            match as_model(&m, f, *c) {
+                Err(w) => return Held::Left(String::from_fmt(f"the {how}mid-level code: {w}")),
+                Ok(h) => if h != *want {
+                    return Held::Parts(
+                        String::from_fmt(
+                            f"the {how}mid-level code from the interpreter: with coins {*c:x}, {h:?} for {want:?}",
+                        ),
+                    )
+                },
+            };
+            match as_machine(&m, f, *c) {
+                Err(w) => return Held::Parts(String::from_fmt(f"the {how}instructions: {w}")),
+                Ok(h) => if h != *want {
+                    return Held::Parts(
+                        String::from_fmt(
+                            f"the {how}instructions from the mid-level code: with coins {*c:x}, {h:?} for {want:?}",
+                        ),
+                    )
+                },
+            }
+        }
+    };
+    Held::Same
+}

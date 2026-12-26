@@ -1,0 +1,206 @@
+// Runs the program built with its mutants (mutants::worker), a process for a few cases or mutants on each
+// thread: one that a mutant ends is started again at the mutant after it.
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, Opt, Options, arg, opt};
+use std::string::{String, eprintln, println};
+use many::{Many};
+use mutants::worker::{lines, width};
+use tool::exec::{Exec, Program, Ran};
+use tool::files::{Files, join, read_text};
+
+pub struct Sweep {
+    pub jobs: usize,
+    // How many steps' worth of cases a mutant is given before it counts as survived.
+    pub steps: Buf<u8>,
+    // A file with the numbers of the mutants to run, a line each; else all that have no result.
+    pub numbers: Option<Buf<u8>>,
+    // How many of those that have no result to pass by after each that is run.
+    pub every: usize,
+    pub dir: Buf<u8>,
+    // A file of paths, a line each.
+    pub cases: Buf<u8>,
+}
+
+impl Args for Sweep = DeriveArgs;
+
+impl Options for Sweep {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 6] = [
+            opt("jobs", "N", "run N processes at once").short('j').or("2"),
+            opt("steps", "N", "stop a mutant after cases of N steps").or("20000000"),
+            opt("numbers", "FILE", "run only the mutants whose numbers FILE holds"),
+            opt("every", "N", "run one of N mutants").or("1"),
+            arg("dir", "DIR", "what `mutants build` made"),
+            arg("cases", "FILE", "the paths of the cases, a line each"),
+        ];
+        &OPTS
+    }
+}
+
+// How many cases, or mutants, a process is started for.
+const CASES: usize = 32;
+const RUN: usize = 48;
+
+// What several threads write.
+struct Results {
+    text: Buf<u8>,
+    done: usize,
+}
+
+fn told(why: String) -> Bool with Free, Stderr {
+    eprintln(f"mutants: {why}");
+    false
+}
+
+pub fn sweep(s: &Sweep) -> Bool with
+    Many,
+    Exec portable,
+    Files portable quiet,
+    Lock portable,
+    Alloc portable,
+    Panic portable quiet,
+    Stderr portable,
+    Stdout portable,
+{
+    let table = join(&s.dir, b"mutants");
+    let (mutants, cases) = match (read_text(&table), read_text(&s.cases)) {
+        (Ok(t), Ok(c)) => (t, c),
+        _ => return told(String::from_fmt(f"cannot read `{s.dir}/mutants` and `{s.cases}`")),
+    };
+    let n = lines(&mutants).len();
+    let count = lines(&cases).len();
+    let reach = join(&s.dir, b"reach");
+    let known: Buf<u8> = Buf::new();
+    let _ = read_file(&reach, &mut known);
+    if known.len() != count * width(n) {
+        let all = recorded(s, n, count) ?? return false;
+        if write_file(&reach, &all).is_err() {
+            return told(String::from_str("cannot write `reach`"))
+        };
+        known = all
+    };
+    let at = join(&s.dir, b"results");
+    let was: Buf<u8> = Buf::new();
+    let _ = read_file(&at, &mut was);
+    let ids: Buf<Buf<u8>> = Buf::new();
+    if let Some(path) = &s.numbers {
+        let Ok(t) = read_text(path) else { return told(String::from_fmt(f"cannot read `{path}`")) };
+        ids = lines(&t)
+    } else {
+        let has: Buf<Bool> = Buf::new();
+        has.resize(n + 1, false);
+        for l in was.as_slice().lines() {
+            if let Some(id) = number_of(l) && id <= n { has[id] = true }
+        };
+        let k = 0usize;
+        for id in 1..=n {
+            if has[id] { continue };
+            if k % s.every == 0 { ids.push(Buf::from_slice(String::from_fmt(f"{id}").as_bytes())) };
+            k += 1
+        }
+    };
+    let text: Buf<u8> = Buf::new();
+    for i in &ids {
+        text.extend_from_slice(i);
+        text.push(b'\n')
+    };
+    let numbers = join(&s.dir, b"numbers");
+    if write_file(&numbers, &text).is_err() {
+        return told(String::from_str("cannot write `numbers`"))
+    };
+    let to = mutex(Results { text: was, done: 0 });
+    let total = ids.len();
+    run(total.div_ceil(RUN), |k| {
+        let (from, end) = (k * RUN, (k * RUN + RUN).min(total));
+        while from < end {
+            let p = asked(s, b"run", n);
+            p.arg(&reach);
+            p.arg(&numbers);
+            for w in [from, end] { p.arg(String::from_fmt(f"{w}").as_bytes()) };
+            p.arg(&s.steps);
+            p.arg(&table);
+            p.arg(&at);
+            let r = execute(&p).expect("the program starts");
+            let last = kept(&r, &to);
+            // It ended at the last that it began.
+            from = if r.end.ok() { end } else { from + last };
+            if last == 0 && !r.end.ok() { from = end }
+        };
+        to.with_lock(|t| {
+            t.done += 1;
+            let _ = write_file(&at, &t.text);
+        })
+    });
+    println(f"{total} mutants run");
+    true
+}
+
+// Adds what a process wrote to the results, and answers how many mutants it began.
+fn kept(r: &Ran, to: &Mutex<Results>) -> usize with Alloc, Lock, Panic {
+    let begun = 0usize;
+    let open: Option<Buf<u8>> = None;
+    to.with_lock(|t| {
+        for l in r.out.as_slice().lines() {
+            if let Some(id) = l.strip_prefix(b"m ") {
+                begun += 1;
+                open = Some(Buf::from_slice(id))
+            } else {
+                open = None;
+                t.text.extend_from_slice(l);
+                t.text.push(b'\n')
+            }
+        };
+        if let Some(id) = &open {
+            t.text.extend_from_slice(b"h ");
+            t.text.extend_from_slice(id);
+            t.text.extend_from_slice(String::from_fmt(f" {r.end}\n").as_bytes())
+        }
+    });
+    begun
+}
+
+pub fn number_of(l: &[u8]) -> Option<usize> {
+    let [_, b' ', rest @ ..] = l else { return None };
+    rest.split(b' ').next()?.parse_usize().ok()
+}
+
+fn asked(s: &Sweep, what: &[u8], mutants: usize) -> Program with Alloc {
+    let p = Program::new(&join(&s.dir, b"program"));
+    p.arg(what);
+    p.arg(String::from_fmt(f"{mutants}").as_bytes());
+    p.arg(&s.cases);
+    p
+}
+
+// What each case reaches, in their order. A case that ends its process, or never ends, reaches nothing.
+fn recorded(s: &Sweep, n: usize, count: usize) -> Option<Buf<u8>> with
+    Many,
+    Exec portable,
+    Lock portable,
+    Alloc portable,
+    Panic portable,
+    Stderr portable,
+{
+    let w = width(n);
+    let parts = many::each(count.div_ceil(CASES), |k| {
+        let (from, end) = (k * CASES, (k * CASES + CASES).min(count));
+        let out: Buf<u8> = Buf::new();
+        while from < end {
+            let p = asked(s, b"record", n);
+            for w in [from, end] { p.arg(String::from_fmt(f"{w}").as_bytes()) };
+            let r = execute(&p).expect("the program starts");
+            let whole = r.out.len() / w;
+            out.extend_from_slice(&r.out[..whole * w]);
+            from += whole;
+            if from < end {
+                eprintln(f"mutants: case {from} is left out: {r.end}");
+                out.resize(out.len() + w, 0);
+                from += 1
+            }
+        };
+        out
+    });
+    let all: Buf<u8> = Buf::with_capacity(count * w);
+    for p in &parts { all.extend_from_slice(p) };
+    Some(all)
+}

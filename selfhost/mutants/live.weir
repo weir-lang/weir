@@ -1,0 +1,147 @@
+// What a program built with its mutants reads as it runs (mutants::schema writes the calls): which
+// mutant is on, how much further the program may go, and, while it records, which mutants it reaches.
+//
+// One thread runs mutants. The words are the process's, so that code which knows nothing of them, on
+// whatever row, may ask.
+use std::raw::{ptr_addr, ptr_from_addr, ptr_offset, ptr_read, ptr_write};
+
+// The most mutants a program holds; each has a number from 1.
+pub const MOST: usize = 1 << 17;
+
+// Instead of a mutant: none is on, and each that is reached is noted.
+const RECORDS: u32 = u32::MAX;
+
+static ON: u32;
+
+// The steps that are left.
+static FUEL: u64;
+
+static MET: [u8; MOST];
+
+extern "C" fn leave(code: i32) link "_exit" {}
+
+// Linux's.
+const RLIMIT_AS: i32 = 9;
+const ITIMER_VIRTUAL: i32 = 1;
+const PR_SET_PDEATHSIG: i32 = 1;
+const SIGKILL: u64 = 9;
+
+extern "C" fn setrlimit(what: i32, to: &[u64; 2]) -> i32 link "setrlimit" {
+    0
+}
+
+extern "C" fn setitimer(which: i32, to: &[i64; 4], was: Option<&mut i64>) -> i32 link "setitimer" {
+    0
+}
+
+extern "C" fn prctl(what: i32, to: u64) -> i32 link "prctl" {
+    0
+}
+
+// Has the process end once it takes more than `bytes` of addresses, since a mutant may fill a list for
+// ever without a step that `burn` counts, and with the process that started it.
+pub fn confine(bytes: u64) {
+    setrlimit(RLIMIT_AS, &[bytes, bytes]);
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+}
+
+// Has the process end after `seconds` of work from now on, never for 0, for the same reason.
+pub fn alarm(seconds: i64) {
+    setitimer(ITIMER_VIRTUAL, &[0, 0, seconds, 0], None);
+}
+
+// How a process ends whose program went further than it may.
+const SPENT: i32 = 97;
+
+// Puts mutant `id` on, none for 0, for a run of `fuel` steps.
+pub fn begin(id: u32, fuel: u64) {
+    // SAFETY: the words are only ever read and written whole, by one thread.
+    unsafe {
+        ptr_write(ON, id);
+        ptr_write(FUEL, fuel)
+    }
+}
+
+// Has what follows note each mutant it reaches.
+pub fn record(fuel: u64) {
+    for i in 0..MOST { put(i, 0) };
+    begin(RECORDS, fuel)
+}
+
+// The steps that are left.
+pub fn left() -> u64 {
+    // SAFETY: as in `begin`.
+    unsafe { ptr_read(FUEL) }
+}
+
+// Whether what was recorded reaches mutant `id`.
+pub fn is_met(id: usize) -> Bool {
+    // SAFETY: as in `begin`; `id` is of the array.
+    id < MOST && unsafe { ptr_read(ptr_offset(ptr_from(), id)) } != 0
+}
+
+fn ptr_from() -> Ptr<u8> in foreign {
+    ptr_from_addr::<u8>(ptr_addr(MET))
+}
+
+fn put(i: usize, v: u8) {
+    // SAFETY: as in `begin`; `i` is of the array.
+    if i < MOST { unsafe { ptr_write(ptr_offset(ptr_from(), i), v) } }
+}
+
+// ── What the mutated program calls ──
+
+// Whether a mutant is on, or all are recorded. What a program with none on asks is this alone.
+fn is_on() -> Bool {
+    // SAFETY: as in `begin`.
+    unsafe { ptr_read(ON) != 0 }
+}
+
+// One step: a loop's turn, the start of a function that has a mutant on.
+pub fn burn() {
+    if is_on() { step() }
+}
+
+#[cold]
+fn step() {
+    // SAFETY: as in `begin`.
+    let n = unsafe { ptr_read(FUEL) } -% 1;
+    if n == 0 { leave(SPENT) };
+    unsafe { ptr_write(FUEL, n) }
+}
+
+// Whether a mutant among the `n` from `lo` on is on, or all are recorded: which of its two bodies a
+// function runs.
+pub fn within(lo: u32, n: u32) -> Bool {
+    if is_on() { is_among(lo, n) } else { false }
+}
+
+#[cold]
+fn is_among(lo: u32, n: u32) -> Bool {
+    // SAFETY: as in `begin`.
+    let on = unsafe { ptr_read(ON) };
+    on -% lo < n || on == RECORDS
+}
+
+// Whether mutant `id` is on.
+pub fn chosen(id: u32) -> Bool {
+    // SAFETY: as in `begin`.
+    let on = unsafe { ptr_read(ON) };
+    if on == RECORDS { put(id.wrap::<usize>(), 1) };
+    on == id
+}
+
+// `v`, or what `other` says of it with mutant `id` on, which is reached where they differ.
+pub fn other(id: u32, v: Bool, other: Bool) -> Bool {
+    if v == other { v } else if chosen(id) { other } else { v }
+}
+
+// `v`, or `true` with mutant `id` on and `false` with the next.
+pub fn either(id: u32, v: Bool) -> Bool {
+    if v { !chosen(id +% 1) } else { chosen(id) }
+}
+
+// `n`, or one less with mutant `id` on.
+pub fn fewer(id: u32, n: usize) -> usize {
+    if n != 0 && chosen(id) { n -% 1 } else { n }
+}

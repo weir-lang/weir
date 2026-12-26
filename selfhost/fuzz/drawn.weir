@@ -1,0 +1,1611 @@
+// Core W programs by productions: structs that hold borrows and boxes, functions that hand them on,
+// handlers whose state borrows, closures, branches, loops, owners, and code that may leave by a throw
+// while values wait. Every expression has the type its place asks, so what is left for the checker is
+// who owns, who borrows and what may be done when.
+//
+// The drawing keeps a rough account of that too, so that most programs are accepted: which values left,
+// and which borrows a write or a move ended. It looks away now and then (`slips`), which gives the
+// programs that are wrong by one thing. A row is written once its code is, from what that used.
+//
+// A type is a row of `FORMS`, named by its number.
+use std::buf::{Buf};
+use std::bytes::{put_uint};
+use std::rand::{Random, chance, coin, index};
+
+// ── Types ──
+
+struct Form: copy {
+    // As Core W writes it, and as the surface does where that is otherwise.
+    name: Str,
+    on: Str = "",
+    // Whether a use leaves the value where it was; whether a `destroy` ends it.
+    copies: Bool = false,
+    owns: Bool = false,
+    // What a borrow or a box leads to, and whether it may be written through it.
+    to: Option<(usize, Bool)> = None,
+    // Whether a value may hold a borrow.
+    holds: Bool = false,
+    fields: [(Str, usize); 2] = [("", 0), ("", 0)],
+}
+
+const INT: usize = 0;
+const BOOL: usize = 1;
+const P: usize = 2;
+const N: usize = 3;
+const REF: usize = 4;
+const MUT: usize = 5;
+const REF_P: usize = 6;
+const MUT_P: usize = 7;
+const R: usize = 8;
+const M: usize = 9;
+const REF_REF: usize = 10;
+const MUT_REF: usize = 11;
+const BOX: usize = 12;
+const H: usize = 13;
+const REF_R: usize = 14;
+const MUT_R: usize = 15;
+const MUT_M: usize = 16;
+const REF_N: usize = 17;
+const MUT_N: usize = 18;
+const OPT: usize = 19;
+const OPT_REF: usize = 20;
+const REF_H: usize = 21;
+const MUT_H: usize = 22;
+const W: usize = 23;
+const MUT_OPT_REF: usize = 24;
+const REF_BOX: usize = 25;
+
+const CALL: usize = 26;
+const MUTEX: usize = 27;
+
+const FORMS: [Form; 28] = [
+    Form { name: "Int", copies: true },
+    Form { name: "Bool", copies: true },
+    Form { name: "P", copies: true, fields: [("a", INT), ("b", INT)] },
+    Form { name: "N", fields: [("i", INT), ("p", P)] },
+    Form { name: "&Int", copies: true, to: Some((INT, false)), holds: true },
+    Form { name: "&mut Int", to: Some((INT, true)), holds: true },
+    Form { name: "&P", copies: true, to: Some((P, false)), holds: true },
+    Form { name: "&mut P", to: Some((P, true)), holds: true },
+    Form { name: "R", copies: true, holds: true, fields: [("r", REF), ("n", INT)] },
+    Form { name: "M", holds: true, fields: [("m", MUT), ("k", INT)] },
+    Form { name: "& &Int", copies: true, to: Some((REF, false)), holds: true },
+    Form { name: "&mut &Int", to: Some((REF, true)), holds: true },
+    Form { name: "Box[_] P", on: "Box<P>", owns: true, to: Some((P, true)) },
+    Form { name: "H[_]", on: "H", owns: true, fields: [("x", BOX), ("c", INT)] },
+    Form { name: "&R", copies: true, to: Some((R, false)), holds: true },
+    Form { name: "&mut R", to: Some((R, true)), holds: true },
+    Form { name: "&mut M", to: Some((M, true)), holds: true },
+    Form { name: "&N", copies: true, to: Some((N, false)), holds: true },
+    Form { name: "&mut N", to: Some((N, true)), holds: true },
+    Form { name: "Option<Int>", copies: true },
+    Form { name: "Option<&Int>", copies: true, holds: true },
+    Form { name: "&H[_]", on: "&H", copies: true, to: Some((H, false)), holds: true },
+    Form { name: "&mut H[_]", on: "&mut H", to: Some((H, true)), holds: true },
+    Form { name: "W", holds: true, fields: [("q", MUT_REF), ("j", INT)] },
+    Form { name: "&mut Option<&Int>", to: Some((OPT_REF, true)), holds: true },
+    Form { name: "&Box[_] P", on: "&Box<P>", copies: true, to: Some((BOX, false)), holds: true },
+    Form { name: "fn(Int) -> Int" },
+    Form { name: "Mutex[Int]", on: "Mutex<Int>" },
+];
+
+const DECLS: Str = "struct P: forget copy { a: Int, b: Int }
+struct N: forget { i: Int, p: P }
+struct R: forget copy { r: &Int, n: Int }
+struct M: forget { m: &mut Int, k: Int }
+struct H: destruct { x: Box[home] P, c: Int }
+struct W: forget { q: &mut &Int, j: Int }
+handler Catch for Throw { raise throw(m: Str) { 0 } }
+effect Nothing {}
+handler Quiet for Nothing {}
+";
+
+const SURFACE: Str = "struct P: forget copy { a: Int, b: Int }
+struct N: forget { i: Int, p: P }
+struct R: forget copy { r: &Int, n: Int }
+struct M: forget { m: &mut Int, k: Int }
+struct H { x: Box<P>, c: Int }
+struct W: forget { q: &mut &Int, j: Int }
+handler Catch for Throw<Str> -> Int { fn throw(_m) { 0 } }
+effect Nothing {}
+handler Quiet for Nothing {}
+";
+
+// What a `let` makes, a parameter takes and a function answers, each as often as it is named.
+const LOCALS: [usize; 32] = [
+    INT,
+    INT,
+    P,
+    N,
+    REF,
+    REF,
+    MUT,
+    MUT,
+    REF_P,
+    MUT_P,
+    R,
+    R,
+    M,
+    M,
+    REF_REF,
+    MUT_REF,
+    BOX,
+    BOX,
+    H,
+    REF_R,
+    MUT_R,
+    MUT_M,
+    MUT_N,
+    OPT_REF,
+    REF_H,
+    MUT_H,
+    W,
+    MUT_OPT_REF,
+    REF_N,
+    REF_BOX,
+    MUTEX,
+    MUTEX,
+];
+const PARAMS: [usize; 20] = [
+    INT,
+    P,
+    REF,
+    REF,
+    MUT,
+    MUT,
+    MUT_P,
+    R,
+    M,
+    MUT_REF,
+    MUT_REF,
+    BOX,
+    MUT_R,
+    MUT_M,
+    MUT_N,
+    MUT_H,
+    W,
+    CALL,
+    CALL,
+    CALL,
+];
+const ANSWERS: [usize; 11] = [INT, INT, REF, REF, MUT, R, M, BOX, OPT_REF, REF_P, P];
+const FIELDS: [usize; 7] = [INT, INT, REF, REF, MUT, P, R];
+
+// ── What is drawn so far ──
+
+// A borrow that a value holds: of local `of`, or of what is outside the function, from `OUTSIDE` on.
+struct Loan: copy {
+    of: usize,
+    write: Bool,
+}
+
+const OUTSIDE: usize = 1 << 20;
+
+enum What: copy {
+    Value,
+    // A closure of these, by its row in `Gen::closures`.
+    Closure(usize),
+    // A field of the state of the handler that the clause is of; whether the clause may write it.
+    Field(usize, Bool),
+}
+
+struct Var {
+    n: usize,
+    ty: usize,
+    what: What,
+    live: Bool,
+    loans: Buf<Loan>,
+    // How many `with`s around have a borrow of it that lasts, and whether one may be written.
+    pins: u32,
+    held: Bool,
+}
+
+// A function, an op or a closure to call.
+struct Callee {
+    name: usize,
+    params: Buf<usize>,
+    ret: usize,
+    // Its rows' capabilities, a bit each.
+    caps: u32,
+}
+
+// An effect: its ops, and the fields of its one handler.
+struct Effect {
+    ops: Buf<Callee>,
+    fields: Buf<(usize, Bool)>,
+    // What the handler's clauses take.
+    caps: u32,
+}
+
+// The capabilities that a function may take: its row has those its code used.
+const ALLOC: u32 = 0;
+const THROW: u32 = 1;
+const LOCK: u32 = 2;
+const IO: u32 = 3;
+// Those of the effects drawn, from here on.
+const DRAWN: u32 = 4;
+
+// Those by which a call may leave.
+const LEAVES: u32 = 1 << THROW | 1 << IO;
+
+const CAPS: [(Str, Str); 4] = [("al", "Alloc"), ("t", "Throw"), ("lk", "Lock"), ("io", "Io")];
+
+struct Gen {
+    // Whether it writes the surface, where capabilities have no names and owners end by themselves.
+    surface: Bool,
+    out: Buf<u8>,
+    vars: Buf<Var>,
+    // The names given out.
+    names: usize,
+    funs: Buf<Callee>,
+    effects: Buf<Effect>,
+    closures: Buf<Callee>,
+    // The capabilities that the code used of the function's own, and those that `with`s around bind,
+    // each by its bit and the number of its name.
+    used: u32,
+    // Those it may ask for.
+    may: u32,
+    bound: Buf<(u32, usize)>,
+    // What the expression being drawn holds, and whether it may leave by a throw.
+    holds: Buf<Loan>,
+    throws: Bool,
+    // Whether it found nothing of the type that a part of it needs.
+    bad: Bool,
+    // Locals from here on may not be borrowed, or left by what holds a borrow of them.
+    floor: usize,
+    // Locals before this one may not be moved: the code runs more than once, or in a closure.
+    fixed: usize,
+    // Locals from here on are ended where a throw leaves.
+    caught: usize,
+    // What a closure's body took of the code around it, and where that ends.
+    taken: Option<(usize, Buf<Loan>)>,
+    left: usize,
+    deep: u32,
+}
+
+// A place: local `.var`, what is written for it, and its type.
+struct Place {
+    var: usize,
+    text: Buf<u8>,
+    ty: usize,
+    // Whether it may be written, and whether it is reached through a borrow.
+    write: Bool,
+    through: Bool,
+}
+
+fn under(n: usize) -> usize with Random {
+    index(n) ?? 0
+}
+
+fn of(xs: &[usize]) -> usize with Random, Panic {
+    xs[under(xs.len())]
+}
+
+// Whether the account is let go this once.
+fn slips() -> Bool with Random {
+    chance(0.012)
+}
+
+impl Gen {
+    fn say(&mut self, s: Str) with Alloc {
+        self.out.extend_from_slice(s.as_bytes())
+    }
+
+    fn ty(&mut self, t: usize) with Alloc, Panic {
+        let f = FORMS[t];
+        self.say(if self.surface && !f.on.as_bytes().is_empty() { f.on } else { f.name })
+    }
+
+    fn number(&mut self, n: usize) with Alloc {
+        put_uint(&mut self.out, n.wrap::<u64>())
+    }
+
+    fn name(&mut self, letter: Str, n: usize) with Alloc {
+        self.say(letter);
+        self.number(n)
+    }
+
+    fn fresh(&mut self) -> usize {
+        self.names +%= 1;
+        self.names
+    }
+
+    fn declares(&mut self, n: usize, ty: usize, what: What, loans: Buf<Loan>) with Alloc, Panic {
+        // The surface ends an owner where its scope does.
+        if self.surface && FORMS[ty].owns { self.frees() };
+        self.vars.push(Var { n, ty, what, live: true, loans, pins: 0, held: false })
+    }
+
+    // ── Who holds what ──
+
+    // Local `v` is read (or written, `write`): the borrows of it that this ends are used no more.
+    fn touches(&mut self, v: usize, write: Bool) with Alloc, Random, Panic {
+        if let Some((from, taken)) = &mut self.taken {
+            if v < *from { taken.push(Loan { of: v, write }) }
+        };
+        for i in 0..self.vars.len() {
+            let u = &self.vars[i];
+            if i == v || !u.live || FORMS[u.ty].owns { continue };
+            if !u.loans.iter().any(|l| l.of == v && (write || l.write)) { continue };
+            if slips() { continue };
+            self.vars[i].live = false
+        }
+    }
+
+    fn may_read(&self, v: usize) -> Bool with Panic {
+        let x = &self.vars[v];
+        x.live && !x.held
+    }
+
+    fn may_write(&self, v: usize) -> Bool with Panic {
+        let x = &self.vars[v];
+        x.live && x.pins == 0
+    }
+
+    // Whether what `v` holds may go where locals from `floor` on may not.
+    fn goes(&self, v: usize) -> Bool with Panic {
+        self.vars[v].loans.iter().all(|l| l.of < self.floor || OUTSIDE <= l.of)
+    }
+
+    fn takes_on(&mut self, v: usize) with Alloc, Panic {
+        for i in 0..self.vars[v].loans.len() {
+            let l = self.vars[v].loans[i];
+            self.adds(l)
+        }
+    }
+
+    fn adds(&mut self, l: Loan) with Alloc, Panic {
+        for h in &mut self.holds {
+            if h.of == l.of {
+                h.write = h.write || l.write;
+                return
+            }
+        };
+        self.holds.push(l)
+    }
+
+    // ── Places ──
+
+    // Every place that `want` takes, by its type, whether it may be written and whether a borrow leads
+    // there.
+    fn places(&self, want: fn(usize, Bool, Bool) -> Bool) -> Buf<Place> with Alloc, Panic {
+        let out: Buf<Place> = Buf::new();
+        for v in 0..self.vars.len() {
+            let x = &self.vars[v];
+            if !x.live || x.what is What::Closure(_) { continue };
+            let text: Buf<u8> = Buf::new();
+            let write = match x.what {
+                Field(f, w) => {
+                    text.extend_from_slice(b"self.g");
+                    put_uint(&mut text, f.wrap::<u64>());
+                    w
+                },
+                _ => {
+                    text.push(b'x');
+                    put_uint(&mut text, x.n.wrap::<u64>());
+                    true
+                },
+            };
+            spread(&mut out, Place { var: v, text, ty: x.ty, write, through: false }, 3, want)
+        };
+        out
+    }
+
+    fn a_place(&self, want: fn(usize, Bool, Bool) -> Bool) -> Option<Place> with
+        Random,
+        Alloc,
+        Panic,
+    {
+        let all = self.places(want);
+        let k = index(all.len())?;
+        Some(all.swap_remove(k))
+    }
+
+    // ── Expressions ──
+
+    // Whether an expression of type `ty` can be written: one that is borrowed has to be somewhere.
+    fn can(&self, ty: usize) -> Bool with Alloc, Panic {
+        match ty {
+            INT | BOOL | P | N | OPT | OPT_REF | BOX | H | MUTEX => true,
+            // A closure where one is handed on; a local of such a type is none.
+            CALL => 0 < self.left,
+            R => self.can(REF),
+            M => self.can(MUT),
+            W => self.can(MUT_REF),
+            _ => {
+                let Some((u, w)) = FORMS[ty].to else { return true };
+                let some = self.places(|t, write, _| t == u && (write || !w) || t == ty);
+                some.iter().any(|p| self.fits(p, ty, w))
+            },
+        }
+    }
+
+    // Whether place `p` may be borrowed or used for a value of type `ty`, `write` if to write there.
+    fn fits(&self, p: &Place, ty: usize, write: Bool) -> Bool with Panic {
+        let ok = if write { self.may_write(p.var) } else { self.may_read(p.var) };
+        if !ok { return false };
+        if p.ty == ty && p.text.len() < 5 && !p.through {
+            return self.goes(p.var) && self.movable(p, ty)
+        };
+        // A borrow of the local itself, or one that goes on from what it holds.
+        if p.through { self.goes(p.var) } else { p.var < self.floor && self.goes(p.var) }
+    }
+
+    fn movable(&self, p: &Place, ty: usize) -> Bool with Panic {
+        FORMS[ty].copies || self.fixed <= p.var
+    }
+
+    // Draws an expression of type `ty`, which `can` be written.
+    fn value(&mut self, ty: usize) with Random, Alloc, Panic {
+        self.deep += 1;
+        if !(self.deep < 5 && chance(0.35) && self.called(ty))
+            && !(chance(0.75) && self.used_place(ty))
+        {
+            self.made(ty)
+        };
+        self.deep -= 1
+    }
+
+    // A place of type `ty` that is there: copied, or moved out of.
+    fn used_place(&mut self, ty: usize) -> Bool with Random, Alloc, Panic {
+        let f = FORMS[ty];
+        if let Some((u, w)) = f.to { if !f.owns && chance(0.7) { return self.borrowed(u, w) } };
+        let all = if f.copies {
+            self.places(|t, _, _| t == ty)
+        } else {
+            self.places(|t, _, through| t == ty && !through)
+        };
+        // What is no copy leaves whole.
+        all.retain(|p| {
+            self.may_read(p.var)
+                && self.goes(p.var)
+                && (f.copies
+                    || self.vars[p.var].ty == ty
+                        && self.vars[p.var].what is What::Value
+                        && self.movable(p, ty)
+                        && self.may_write(p.var))
+        });
+        let k = index(all.len()) ?? return false;
+        let p = all.swap_remove(k);
+        self.touches(p.var, !f.copies);
+        self.out.extend_from_slice(&p.text);
+        if f.holds { self.takes_on(p.var) };
+        if !f.copies && !slips() { self.vars[p.var].live = false };
+        true
+    }
+
+    // `&place` or `&mut place`, a borrow of a `u`.
+    fn borrowed(&mut self, u: usize, w: Bool) -> Bool with Random, Alloc, Panic {
+        let all = self.places(|t, write, _| t == u && (write || !w));
+        all.retain(|p| {
+            let ok = if w { self.may_write(p.var) } else { self.may_read(p.var) };
+            ok && self.goes(p.var) && (p.through || p.var < self.floor)
+        });
+        let k = index(all.len()) ?? return false;
+        let p = all.swap_remove(k);
+        self.touches(p.var, w);
+        self.say(if w { "&mut " } else { "&" });
+        self.out.extend_from_slice(&p.text);
+        self.adds(Loan { of: p.var, write: w });
+        if FORMS[self.vars[p.var].ty].holds { self.takes_on(p.var) };
+        true
+    }
+
+    // A new value of type `ty`.
+    fn made(&mut self, ty: usize) with Random, Alloc, Panic {
+        match ty {
+            INT => self.int(),
+            BOOL => self.truth(),
+            BOX => {
+                if self.surface {
+                    self.frees();
+                    self.say("new ")
+                } else {
+                    self.say("new[");
+                    self.cap(ALLOC);
+                    self.say("] ")
+                };
+                self.made(P)
+            },
+            CALL => {
+                self.left -|= 1;
+                let params: Buf<usize> = Buf::new();
+                params.push(INT);
+                let (_, caps, loans) = self.literal(&params, INT);
+                if caps & LEAVES != 0 { self.throws = true };
+                for l in loans.into_iter() { self.adds(l) }
+            },
+            MUTEX => {
+                self.say("mutex(");
+                self.value(INT);
+                self.say(")")
+            },
+            OPT => if coin() { self.none(INT) } else { self.wrapped(INT) },
+            OPT_REF => if coin() || !self.can(REF) { self.none(REF) } else { self.wrapped(REF) },
+            P | N | R | M | H | W => {
+                let f = FORMS[ty];
+                self.say(match ty {
+                    H => "H",
+                    _ => f.name,
+                });
+                self.say(" {");
+                for i in 0..2 {
+                    if i == 1 { self.say(",") };
+                    let (n, t) = f.fields[i];
+                    self.say(n);
+                    self.say(": ");
+                    self.value(t)
+                };
+                self.say("}")
+            },
+            _ => {
+                let (u, w) = FORMS[ty].to ?? return self.say("0");
+                if !self.borrowed(u, w) && !self.used_place(ty) {
+                    self.bad = true;
+                    self.say("()")
+                }
+            },
+        }
+    }
+
+    fn none(&mut self, ty: usize) with Alloc, Panic {
+        self.say("None");
+        if !self.surface {
+            self.say("<");
+            self.ty(ty);
+            self.say(">()")
+        }
+    }
+
+    fn wrapped(&mut self, ty: usize) with Random, Alloc, Panic {
+        self.say("Some");
+        if !self.surface {
+            self.say("<");
+            self.ty(ty);
+            self.say(">")
+        };
+        self.say("(");
+        self.value(ty);
+        self.say(")")
+    }
+
+    fn int(&mut self) with Random, Alloc, Panic {
+        match under(11) {
+            0 | 1 if self.deep < 4 => {
+                self.say("(");
+                self.value(INT);
+                self.say(if coin() { " +% " } else { " *% " });
+                self.value(INT);
+                self.say(")")
+            },
+            2 if self.deep < 4 => {
+                // One of two, each from the same state: neither moves anything.
+                let fixed = replace(&mut self.fixed, self.vars.len());
+                self.say("(if ");
+                self.value(BOOL);
+                self.say(" {");
+                self.value(INT);
+                self.say("} else {");
+                self.value(INT);
+                self.say("})");
+                self.fixed = fixed
+            },
+            3 if self.deep < 3 && self.has(LOCK) && 0 < self.left => self.locked(),
+            4 if self.deep < 4 => {
+                // What the function was handed.
+                match self.a_place(|t, _, _| t == CALL) {
+                    Some(p) => {
+                        self.out.extend_from_slice(&p.text);
+                        self.say("(");
+                        self.value(INT);
+                        self.say(")");
+                        self.throws = true
+                    },
+                    None => self.say("7"),
+                }
+            },
+            5 if self.deep < 4 => {
+                let p = self.a_place(|t, _, _| t == OPT_REF);
+                match p {
+                    Some(p) if self.may_read(p.var) => {
+                        self.touches(p.var, false);
+                        self.say("(match ");
+                        self.out.extend_from_slice(&p.text);
+                        self.say(" { Some(o) => *o, None => 4 })")
+                    },
+                    _ => self.say("6"),
+                }
+            },
+            _ => {
+                let n = under(9);
+                self.number(n)
+            },
+        }
+    }
+
+    // What is in a mutex, read or changed under its lock.
+    fn locked(&mut self) with Random, Alloc, Panic {
+        let p = match self.a_place(|t, _, _| t == MUTEX) {
+            Some(p) if self.may_read(p.var) => p,
+            _ => return self.say("8"),
+        };
+        self.touches(p.var, false);
+        if self.surface {
+            self.caps(1 << LOCK);
+            self.out.extend_from_slice(&p.text);
+            self.say(".with_lock(")
+        } else {
+            self.cap(LOCK);
+            self.say(".with_lock(&");
+            self.out.extend_from_slice(&p.text);
+            self.say(", ")
+        };
+        self.left -|= 1;
+        let params: Buf<usize> = Buf::new();
+        params.push(MUT);
+        let (_, caps, loans) = self.literal(&params, INT);
+        if caps & LEAVES != 0 { self.throws = true };
+        let _ = loans;
+        self.say(")")
+    }
+
+    fn truth(&mut self) with Random, Alloc, Panic {
+        match under(4) {
+            0 if self.deep < 4 => {
+                self.value(INT);
+                self.say(" < ");
+                self.value(INT)
+            },
+            1 => self.say("true"),
+            _ => self.say("coin()"),
+        }
+    }
+
+    // The name of capability `c` here, which the function's row then has.
+    fn cap(&mut self, c: u32) with Alloc, Panic {
+        if let Some((_, n)) = self.bound.iter().rfind(|b| b.0 == c).copied() {
+            self.name("c", n);
+            return
+        };
+        self.used |= 1 << c;
+        if c < DRAWN { self.say(CAPS[c].0) } else { self.name("e", usize::from(c - DRAWN)) }
+    }
+
+    fn caps(&mut self, all: u32) with Alloc, Panic {
+        if all == 0 { return };
+        if self.surface {
+            for c in 0u32..32 {
+                if all >> c & 1 == 1 && !self.bound.iter().any(|b| b.0 == c) { self.used |= 1 << c }
+            };
+            return
+        };
+        self.say("[");
+        let first = true;
+        for c in 0u32..32 {
+            if all >> c & 1 == 0 { continue };
+            if !first { self.say(", ") };
+            first = false;
+            self.cap(c)
+        };
+        self.say("]")
+    }
+
+    // A call of something that answers a `ty`: a function, a closure or an op.
+    fn called(&mut self, ty: usize) -> Bool with Random, Alloc, Panic {
+        // What it is, and its row.
+        let all: Buf<(usize, usize, usize)> = Buf::new();
+        for i in 0..self.funs.len() { if self.funs[i].ret == ty { all.push((0, i, 0)) } };
+        for i in 0..self.vars.len() {
+            let Closure(k) = self.vars[i].what else { continue };
+            if self.closures[k].ret == ty && self.may_read(i) && self.goes(i) {
+                all.push((1, k, i))
+            }
+        };
+        for i in 0..self.effects.len() {
+            for j in 0..self.effects[i].ops.len() {
+                if self.effects[i].ops[j].ret == ty { all.push((2, i, j)) }
+            }
+        };
+        let k = index(all.len()) ?? return false;
+        let (kind, i, j) = all[k];
+        let c = match kind {
+            0 => &self.funs[i],
+            1 => &self.closures[i],
+            _ => &self.effects[i].ops[j],
+        };
+        let (name, caps) = (c.name, c.caps);
+        let params = c.params.clone();
+        let caps = if kind == 2 { 1 << DRAWN + i.wrap::<u32>() } else { caps };
+        if kind != 1 && !(0u32..32).iter().all(|b| caps >> b & 1 == 0 || self.has(b)) {
+            return false
+        };
+        // The arguments are written first, so that a call that cannot be made leaves nothing.
+        for &p in &params { if !self.can(p) { return false } };
+        if kind == 0 {
+            self.name("f", name);
+            self.caps(caps);
+            if caps & LEAVES != 0 { self.throws = true }
+        } else if kind == 1 {
+            if caps & LEAVES != 0 { self.throws = true };
+            self.touches(j, false);
+            self.takes_on(j);
+            let n = self.vars[j].n;
+            self.name("x", n)
+        } else {
+            let c = DRAWN + i.wrap::<u32>();
+            if self.surface {
+                self.caps(1 << c);
+                self.name("E", i)
+            } else {
+                self.cap(c)
+            };
+            self.name(".o", name)
+        };
+        self.say("(");
+        let from = self.holds.len();
+        let first = true;
+        // Where a borrow may be stored: behind these.
+        let into: Buf<usize> = Buf::new();
+        for &p in &params {
+            if !first { self.say(", ") };
+            first = false;
+            // The arguments before it are waiting: it ends none of what they hold.
+            let held = self.holding(from);
+            self.value(p);
+            self.lets_go(held);
+            if stores(p) {
+                for l in &self.holds[from.min(self.holds.len())..] {
+                    if l.write && l.of < OUTSIDE { into.push(l.of) }
+                }
+            }
+        };
+        self.say(")");
+        // What one argument holds may be behind another now.
+        for &v in &into {
+            for h in 0..self.holds.len() {
+                let l = self.holds[h];
+                if l.of != v && v < self.vars.len() && FORMS[self.vars[v].ty].holds {
+                    self.vars[v].loans.push(l)
+                }
+            }
+        };
+        true
+    }
+
+    // The locals that `holds` has borrows of from row `from` on are held till `lets_go`.
+    fn holding(&mut self, from: usize) -> Buf<(usize, Bool)> with Alloc, Panic {
+        let out: Buf<(usize, Bool)> = Buf::new();
+        for i in from.min(self.holds.len())..self.holds.len() {
+            let l = self.holds[i];
+            if self.vars.len() <= l.of { continue };
+            let x = &mut self.vars[l.of];
+            out.push((l.of, x.held));
+            x.pins += 1;
+            x.held = x.held || l.write
+        };
+        out
+    }
+
+    fn lets_go(&mut self, of: Buf<(usize, Bool)>) with Alloc, Panic {
+        while let Some((v, was)) = of.pop() {
+            self.vars[v].pins -= 1;
+            self.vars[v].held = was
+        }
+    }
+
+    // Whether there is a handler of `c` around, or the function may ask for one.
+    fn has(&self, c: u32) -> Bool with Panic {
+        self.may >> c & 1 == 1 || self.bound.iter().any(|b| b.0 == c)
+    }
+}
+
+// Whether a call may store a borrow behind a value of type `ty`.
+fn stores(ty: usize) -> Bool {
+    ty is MUT_REF | MUT_R | MUT_M | W | MUT_OPT_REF
+}
+
+// Adds `p` and the places it leads to, `deep` steps more.
+fn spread(out: &mut Buf<Place>, p: Place, deep: u32, want: fn(usize, Bool, Bool) -> Bool) with
+    Alloc,
+    Panic,
+{
+    let f = FORMS[p.ty];
+    if 0 < deep {
+        for (n, t) in f.fields {
+            if n.as_bytes().is_empty() { continue };
+            let text = p.text.clone();
+            text.push(b'.');
+            text.extend_from_slice(n.as_bytes());
+            spread(
+                out,
+                Place { var: p.var, text, ty: t, write: p.write, through: p.through },
+                deep - 1,
+                want,
+            )
+        };
+        if let Some((u, w)) = f.to {
+            let text: Buf<u8> = Buf::new();
+            text.extend_from_slice(b"(*");
+            text.extend_from_slice(&p.text);
+            text.push(b')');
+            spread(
+                out,
+                Place {
+                    var: p.var,
+                    text,
+                    ty: u,
+                    write: w && p.write,
+                    through: p.through || !f.owns,
+                },
+                deep - 1,
+                want,
+            )
+        }
+    };
+    if want(p.ty, p.write, p.through) { out.push(p) }
+}
+
+// ── Statements ──
+
+// What is known of the locals at one place of the code.
+struct Now {
+    of: Buf<(Bool, Buf<Loan>)>,
+}
+
+impl Gen {
+    fn now(&self) -> Now with Alloc {
+        let of: Buf<(Bool, Buf<Loan>)> = Buf::with_capacity(self.vars.len());
+        for v in &self.vars { of.push((v.live, v.loans.clone())) };
+        Now { of }
+    }
+
+    fn back(&mut self, n: Now) with Free, Panic {
+        let Now { of } = n;
+        for (live, loans) in of.into_iter(), i in 0usize.. {
+            if i < self.vars.len() {
+                self.vars[i].live = live;
+                self.vars[i].loans = loans
+            }
+        }
+    }
+
+    // The code is at a place that two ways lead to: this one and the one that `n` is of.
+    fn joins(&mut self, n: Now) with Alloc, Panic {
+        let Now { of } = n;
+        for (live, loans) in of.into_iter(), i in 0usize.. {
+            if i < self.vars.len() {
+                let was = self.vars[i].live;
+                self.vars[i].live = was && live;
+                self.vars[i].loans.append(&mut loans)
+            }
+        }
+    }
+
+    // Ends the owners among the locals from `from` on.
+    fn ends(&mut self, from: usize) with Random, Alloc, Panic {
+        // The surface ends them by itself.
+        if self.surface { return };
+        for i in from..self.vars.len() {
+            if !self.vars[i].live
+                || !FORMS[self.vars[i].ty].owns
+                || !(self.vars[i].what is What::Value)
+            {
+                continue
+            };
+            if slips() { continue };
+            let n = self.vars[i].n;
+            self.frees();
+            self.name("destroy x", n);
+            self.say("; ")
+        }
+    }
+
+    // What ends an owner frees its storage by the `Alloc` that is there, by whatever name.
+    fn frees(&mut self) {
+        if !self.bound.iter().any(|b| b.0 == ALLOC) { self.used |= 1 << ALLOC }
+    }
+
+    // Forgets the locals from `from` on, and what holds a borrow of one.
+    fn leaves(&mut self, from: usize) with Alloc, Panic {
+        self.vars.truncate(from);
+        for v in &mut self.vars {
+            if v.loans.iter().any(|l| from <= l.of && l.of < OUTSIDE) { v.live = false }
+        };
+        self.holds.retain(|l| l.of < from || OUTSIDE <= l.of)
+    }
+
+    // What a throw out of the expression just drawn has to end first.
+    fn guard(&mut self) with Random, Alloc, Panic {
+        if !replace(&mut self.throws, false) || self.surface { return };
+        let some = false;
+        for i in self.caught..self.vars.len() {
+            let v = &self.vars[i];
+            some = some || v.live && FORMS[v.ty].owns && v.what is What::Value
+        };
+        if !some { return };
+        self.say(" on_abort { ");
+        self.ends(self.caught);
+        self.say("}")
+    }
+
+    // `{ … }`, of about `n` statements; its value, of type `ty`, may leave it.
+    fn block(&mut self, n: usize, ty: Option<usize>) with Random, Alloc, Panic {
+        let from = self.vars.len();
+        self.say("{ ");
+        for _ in 0..n { if 0 < self.left { self.stmt() } };
+        self.holds.clear();
+        self.throws = false;
+        if let Some(t) = ty {
+            let floor = replace(&mut self.floor, self.floor.min(from));
+            let k = self.fresh();
+            self.name("let x", k);
+            self.say(" = ");
+            self.answer(t);
+            self.guard();
+            self.say("; ");
+            self.floor = floor;
+            self.ends(from);
+            self.name("x", k)
+        } else {
+            self.ends(from);
+            self.say("()")
+        };
+        self.leaves(from);
+        self.say(" }")
+    }
+
+    fn stmt(&mut self) with Random, Alloc, Panic {
+        self.left -|= 1;
+        let (from, n, used) = (self.out.len(), self.vars.len(), self.used);
+        let before = self.now();
+        self.drawn();
+        if replace(&mut self.bad, false) {
+            // One that could not be finished was not begun.
+            self.out.truncate(from);
+            self.vars.truncate(n);
+            self.back(before);
+            self.used = used
+        }
+    }
+
+    fn drawn(&mut self) with Random, Alloc, Panic {
+        self.holds.clear();
+        self.throws = false;
+        match under(26) {
+            0..=8 => self.binds(of(&LOCALS)),
+            9..=12 => self.assigns(),
+            13 | 14 => self.replaces(),
+            15 | 16 => self.branches(),
+            17 => self.loops(),
+            18 | 19 => {
+                let k = self.fresh();
+                self.name("let x", k);
+                self.say(" = ");
+                self.value(INT);
+                self.guard();
+                self.say("; ");
+                self.tells("x", k);
+                self.declares(k, INT, What::Value, Buf::new())
+            },
+            20 | 21 => self.closes(),
+            22 | 23 => self.installs(),
+            24 => self.gives_up(),
+            _ => self.destroys(),
+        }
+    }
+
+    // Says on the trace where among a few numbers this one is.
+    fn tells(&mut self, letter: Str, k: usize) with Alloc {
+        for (at, what) in [(1usize, "none"), (4, "few"), (12, "some")] {
+            self.say("if ");
+            self.name(letter, k);
+            self.say(" < ");
+            self.number(at);
+            self.say(" { event(\"");
+            self.say(what);
+            self.say("\") } else { ")
+        };
+        self.say("event(\"many\") } } }; ")
+    }
+
+    fn binds(&mut self, ty: usize) with Random, Alloc, Panic {
+        let ty = if self.can(ty) { ty } else { INT };
+        let k = self.fresh();
+        self.name("let x", k);
+        if self.surface && ty is OPT | OPT_REF {
+            self.say(": ");
+            self.ty(ty)
+        };
+        self.say(" = ");
+        self.value(ty);
+        self.guard();
+        self.say("; ");
+        let loans = replace(&mut self.holds, Buf::new());
+        self.declares(k, ty, What::Value, loans)
+    }
+
+    // A place that may be written now, of a type whose values nothing has to end.
+    fn target(&self) -> Option<Place> with Random, Alloc, Panic {
+        let all = self.places(|t, w, _| w && !FORMS[t].owns && t != CALL);
+        // Few borrows are stored where the function does not own the place.
+        let bold = chance(0.1);
+        all.retain(
+            |p| self.may_write(p.var) && (bold || !FORMS[p.ty].holds || self.floor_of(p) != 0),
+        );
+        let k = index(all.len())?;
+        Some(all.swap_remove(k))
+    }
+
+    // How far what is stored in `p` has to live: past the function where that is outside it.
+    fn floor_of(&self, p: &Place) -> usize with Panic {
+        let v = &self.vars[p.var];
+        if v.what is What::Field(_, _) || p.through && v.loans.iter().any(|l| OUTSIDE <= l.of) {
+            0
+        } else {
+            self.floor
+        }
+    }
+
+    // What the expression just drawn holds is in `p` now.
+    fn stored(&mut self, p: &Place, whole: Bool) with Alloc, Panic {
+        let into: Buf<usize> = Buf::new();
+        if p.through {
+            for l in &self.vars[p.var].loans {
+                if l.write && l.of < self.vars.len() { into.push(l.of) }
+            }
+        };
+        into.push(p.var);
+        if whole { self.vars[p.var].loans.clear() };
+        for &v in &into {
+            if !FORMS[self.vars[v].ty].holds { continue };
+            for &l in &self.holds { if l.of != v { self.vars[v].loans.push(l) } }
+        }
+    }
+
+    fn assigns(&mut self) with Random, Alloc, Panic {
+        let Some(p) = self.target() else { return self.binds(INT) };
+        let floor = replace(&mut self.floor, self.floor_of(&p));
+        if !self.can(p.ty) {
+            self.floor = floor;
+            return self.binds(INT)
+        };
+        self.out.extend_from_slice(&p.text);
+        self.say(" = ");
+        self.value(p.ty);
+        self.floor = floor;
+        self.guard();
+        self.say("; ");
+        self.touches(p.var, true);
+        self.stored(&p, !p.through && self.vars[p.var].ty == p.ty)
+    }
+
+    fn replaces(&mut self) with Random, Alloc, Panic {
+        let Some(p) = self.target() else { return self.binds(BOX) };
+        let floor = replace(&mut self.floor, self.floor_of(&p));
+        let can = self.can(p.ty);
+        let k = self.fresh();
+        if !can {
+            self.floor = floor;
+            return self.binds(BOX)
+        };
+        self.name("let x", k);
+        self.say(" = replace(&mut ");
+        self.out.extend_from_slice(&p.text);
+        self.say(", ");
+        self.touches(p.var, true);
+        self.adds(Loan { of: p.var, write: true });
+        let held = self.holding(0);
+        self.holds.clear();
+        self.value(p.ty);
+        self.lets_go(held);
+        self.floor = floor;
+        self.say(")");
+        self.guard();
+        self.say("; ");
+        let was = self.vars[p.var].loans.clone();
+        self.stored(&p, false);
+        self.declares(k, p.ty, What::Value, was)
+    }
+
+    // Two ways, on each of which the same owners are ended.
+    fn branches(&mut self) with Random, Alloc, Panic {
+        self.say("if ");
+        self.value(BOOL);
+        self.say(" ");
+        let (n, m) = (1 + under(3), under(3));
+        let before = self.now();
+        self.block(n, None);
+        let end = self.out.len() - 4;
+        let one = self.now();
+        self.back(before);
+        self.say(" else ");
+        self.block(m, None);
+        let (late, early): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+        for i in 0..self.vars.len() {
+            let v = &self.vars[i];
+            if !FORMS[v.ty].owns || v.live == one.of[i].0 { continue };
+            self.used |= 1 << ALLOC;
+            let to = if v.live { &mut late } else { &mut early };
+            to.extend_from_slice(b"destroy x");
+            put_uint(to, v.n.wrap::<u64>());
+            to.extend_from_slice(b"; ")
+        };
+        let last = self.out.len() - 4;
+        let tail = Buf::from_slice(&self.out[last..]);
+        self.out.truncate(last);
+        self.out.append(&mut late);
+        self.out.append(&mut tail);
+        let rest = Buf::from_slice(&self.out[end..]);
+        self.out.truncate(end);
+        self.out.append(&mut early);
+        self.out.append(&mut rest);
+        self.joins(one);
+        self.say("; ")
+    }
+
+    fn loops(&mut self) with Random, Alloc, Panic {
+        let k = self.fresh();
+        let fixed = replace(&mut self.fixed, self.vars.len());
+        let before = self.now();
+        let how = under(3);
+        if how == 0 {
+            self.say("loop ")
+        } else {
+            self.name("for x", k);
+            self.say(" in 0..2 ");
+            self.declares(k, INT, What::Value, Buf::new())
+        };
+        self.block(1 + under(3), None);
+        if how == 0 {
+            let n = self.out.len() - 4;
+            self.out.truncate(n);
+            self.say(if coin() { "break }" } else { "if coin() { break } else { () } }" })
+        } else {
+            self.leaves(self.vars.len() - 1);
+            self.joins(before)
+        };
+        self.fixed = fixed;
+        self.say("; ")
+    }
+
+    fn closes(&mut self) with Random, Alloc, Panic {
+        let k = self.fresh();
+        let ret = of(&[INT, INT, P, REF, BOOL]);
+        let params: Buf<usize> = Buf::new();
+        for _ in 0..under(3) { params.push(of(&[INT, REF, MUT, P, MUT_REF])) };
+        self.name("let x", k);
+        self.say(" = ");
+        let (ret, caps, loans) = self.literal(&params, ret);
+        self.say("; ");
+        self.closures.push(Callee { name: k, params, ret, caps });
+        self.declares(k, INT, What::Closure(self.closures.len() - 1), loans)
+    }
+
+    // A closure of parameters `params`: what it answers, which is `ret` or a number, the capabilities
+    // its code uses, and the locals around that it borrows.
+    fn literal(&mut self, params: &Buf<usize>, ret: usize) -> (usize, u32, Buf<Loan>) with
+        Random,
+        Alloc,
+        Panic,
+    {
+        let from = self.vars.len();
+        let holds = replace(&mut self.holds, Buf::new());
+        let throws = self.throws;
+        self.say("|");
+        let args: Buf<usize> = Buf::new();
+        for &p in params, i in 0usize.. {
+            if i != 0 { self.say(", ") };
+            let n = self.fresh();
+            args.push(n);
+            self.name("x", n);
+            self.say(": ");
+            self.ty(p)
+        };
+        self.say("| -> ");
+        let at = self.out.len();
+        for &p in params, i in 0usize.. { self.outside(args[i], p, What::Value) };
+        let fixed = replace(&mut self.fixed, from);
+        let caught = replace(&mut self.caught, from);
+        let outer = replace(&mut self.taken, Some((from, Buf::new())));
+        let used = replace(&mut self.used, 0);
+        let deep = replace(&mut self.deep, 2);
+        let before = self.now();
+        let ret = self.returns(1 + under(2), ret);
+        let body = Buf::from_slice(&self.out[at..]);
+        self.out.truncate(at);
+        self.ty(ret);
+        self.say(" ");
+        self.out.append(&mut body);
+        self.joins(before);
+        let caps = replace(&mut self.used, used);
+        self.used |= caps;
+        let taken = replace(&mut self.taken, outer);
+        self.deep = deep;
+        self.fixed = fixed;
+        self.caught = caught;
+        self.leaves(from);
+        self.holds = holds;
+        self.throws = throws;
+        let loans: Buf<Loan> = Buf::new();
+        if let Some((_, all)) = taken {
+            for l in all.into_iter() {
+                self.touches(l.of, l.write);
+                match loans.position(|m| m.of == l.of) {
+                    Some(i) => loans[i].write |= l.write,
+                    None => loans.push(l),
+                }
+            }
+        };
+        (ret, caps, loans)
+    }
+
+    // A local of what is outside the function: a borrow it holds leads there.
+    fn outside(&mut self, n: usize, ty: usize, what: What) with Alloc, Panic {
+        let loans: Buf<Loan> = Buf::new();
+        if FORMS[ty].holds { loans.push(Loan { of: OUTSIDE + n, write: true }) };
+        self.declares(n, ty, what, loans)
+    }
+
+    // The block of code that answers a `ty`, which holds no borrow of its own locals; or a number,
+    // where it finds none: which it is.
+    fn returns(&mut self, n: usize, ty: usize) -> usize with Random, Alloc, Panic {
+        let floor = replace(&mut self.floor, usize::MAX);
+        let from = self.vars.len();
+        self.say("{ ");
+        for _ in 0..n { if 0 < self.left { self.stmt() } };
+        self.holds.clear();
+        self.throws = false;
+        self.floor = 0;
+        let k = self.fresh();
+        self.name("let x", k);
+        self.say(" = ");
+        let t = self.answer(ty);
+        self.guard();
+        self.say("; ");
+        // What it was handed is its own to end too.
+        self.ends(self.caught);
+        self.name("x", k);
+        self.say(" }");
+        self.floor = floor;
+        self.leaves(from);
+        t
+    }
+
+    // An expression of type `ty`, or a number where there is none: which it is.
+    fn answer(&mut self, ty: usize) -> usize with Random, Alloc, Panic {
+        let from = self.out.len();
+        let before = self.now();
+        if self.can(ty) {
+            self.value(ty);
+            if !replace(&mut self.bad, false) { return ty }
+        };
+        self.out.truncate(from);
+        self.back(before);
+        self.holds.clear();
+        self.throws = false;
+        self.say("0");
+        INT
+    }
+
+    // `with` a handler around a block, of a drawn effect, of `Throw`, or of `Io`.
+    fn installs(&mut self) with Random, Alloc, Panic {
+        let k = self.fresh();
+        let caught = self.caught;
+        let which = under(self.effects.len() + if self.surface { 1 } else { 2 });
+        let int = coin() || which == self.effects.len();
+        if int {
+            self.name("let x", k);
+            self.say(" = ")
+        };
+        let c = self.fresh();
+        self.say("with ");
+        if !self.surface {
+            self.name("c", c);
+            self.say(" = ")
+        };
+        let held: Buf<(usize, Bool)> = Buf::new();
+        let bit = if which < self.effects.len() {
+            let e = &self.effects[which];
+            let caps = e.caps;
+            let fields = e.fields.clone();
+            let can = (0u32..32).iter().all(|b| caps >> b & 1 == 0 || self.has(b))
+                && fields.iter().all(|f| self.can(f.0));
+            if !can {
+                self.say("Quiet { 0 }; ");
+                if int { self.declares(k, INT, What::Value, Buf::new()) };
+                return
+            };
+            self.name("H", which);
+            self.caps(caps);
+            if !fields.is_empty() {
+                self.say("(");
+                for (t, _) in &fields, i in 0usize.. {
+                    if i != 0 { self.say(", ") };
+                    let mine = self.holding(0);
+                    self.value(*t);
+                    self.lets_go(mine)
+                };
+                self.say(")")
+            };
+            held = self.holding(0);
+            DRAWN + which.wrap::<u32>()
+        } else if which == self.effects.len() {
+            self.say("Catch");
+            self.caught = self.vars.len();
+            THROW
+        } else {
+            self.say("LocalExecutor");
+            IO
+        };
+        self.guard();
+        self.bound.push((bit, c));
+        self.say(" ");
+        self.block(1 + under(4), if int { Some(INT) } else { None });
+        self.bound.pop();
+        self.caught = caught;
+        self.lets_go(held);
+        self.say("; ");
+        if int { self.declares(k, INT, What::Value, Buf::new()) }
+    }
+
+    // The path may leave here, by a throw or by the cancellation of what waits.
+    fn gives_up(&mut self) with Random, Alloc, Panic {
+        if !self.surface && self.has(IO) && coin() {
+            self.cap(IO);
+            self.say(".readable()");
+            self.throws = true;
+            self.guard();
+            self.say("; ")
+        } else if self.has(THROW) {
+            self.say("if coin() { ");
+            if self.surface {
+                self.caps(1 << THROW);
+                self.say("throw(\"m\")")
+            } else {
+                self.cap(THROW);
+                self.say(".throw(\"m\")")
+            };
+            self.throws = true;
+            self.guard();
+            self.say(" } else { () }; ")
+        } else {
+            self.binds(INT)
+        }
+    }
+
+    fn destroys(&mut self) with Random, Alloc, Panic {
+        for i in self.fixed..self.vars.len() {
+            let v = &self.vars[i];
+            if !FORMS[v.ty].owns || !(v.what is What::Value) || !self.may_write(i) || chance(0.4) {
+                continue
+            };
+            let n = v.n;
+            self.frees();
+            self.name("destroy x", n);
+            self.say("; ");
+            self.touches(i, true);
+            self.vars[i].live = false;
+            return
+        };
+        self.binds(of(&LOCALS))
+    }
+
+    // ── Items ──
+
+    // Starts the code of another unit, which may ask for the capabilities `may`.
+    fn unit(&mut self, may: u32) with Free {
+        self.vars.clear();
+        self.closures.clear();
+        self.bound.clear();
+        self.holds.clear();
+        self.used = 0;
+        self.may = may;
+        self.floor = usize::MAX;
+        self.fixed = 0;
+        self.caught = 0;
+        self.deep = 0;
+        self.taken = None
+    }
+
+    // The row of a unit that used `used`: before its parameters in Core W, after them on the surface.
+    fn row(&mut self, used: u32, last: Bool) with Alloc, Panic {
+        if used == 0 || last != self.surface { return };
+        self.say(if last { " with " } else { "[" });
+        let first = true;
+        for c in 0u32..32 {
+            if used >> c & 1 == 0 { continue };
+            if !first { self.say(", ") };
+            first = false;
+            if DRAWN <= c {
+                let n = usize::from(c - DRAWN);
+                if !last {
+                    self.name("e", n);
+                    self.say(": ")
+                };
+                self.name("E", n)
+            } else if last {
+                self.say(if c == THROW { "Throw<Str>" } else { CAPS[c].1 })
+            } else {
+                self.say(CAPS[c].0);
+                self.say(": ");
+                self.say(CAPS[c].1)
+            }
+        };
+        if !last { self.say("]") }
+    }
+
+    fn function(&mut self) with Random, Alloc, Panic {
+        let name = self.funs.len();
+        let ret = of(&ANSWERS);
+        let params: Buf<usize> = Buf::new();
+        for _ in 0..1 + under(3) { params.push(of(&PARAMS)) };
+        // Any effect that is there, and what the root gives.
+        let all = (1u32 << self.effects.len().wrap::<u32>()) - 1;
+        self.unit(1 << ALLOC | 1 << THROW | 1 << LOCK | 1 << IO | all << DRAWN);
+        self.left = 3 + under(8);
+        let outer = replace(&mut self.out, Buf::new());
+        let names: Buf<usize> = Buf::new();
+        for &p in &params {
+            let n = self.fresh();
+            names.push(n);
+            self.outside(n, p, What::Value)
+        };
+        ret = self.returns(2 + under(4), ret);
+        let body = replace(&mut self.out, outer);
+        let used = self.used;
+        self.name("fn f", name);
+        self.row(used, false);
+        self.say("(");
+        for &p in &params, i in 0usize.. {
+            if i != 0 { self.say(", ") };
+            self.name("x", names[i]);
+            self.say(": ");
+            self.ty(p)
+        };
+        self.say(") -> ");
+        self.ty(ret);
+        self.row(used, true);
+        self.say(" ");
+        self.out.append(&mut body);
+        self.say("\n");
+        self.funs.push(Callee { name, params, ret, caps: used })
+    }
+
+    // An effect and its handler, whose clauses may use the effects before it.
+    fn effect(&mut self) with Random, Alloc, Panic {
+        let e = self.effects.len();
+        let fields: Buf<(usize, Bool)> = Buf::new();
+        for _ in 0..under(4) { fields.push((of(&FIELDS), chance(0.6))) };
+        let ops: Buf<Callee> = Buf::new();
+        for i in 0..1 + under(3) {
+            let params: Buf<usize> = Buf::new();
+            for _ in 0..under(3) { params.push(of(&[INT, INT, REF, MUT, P, MUT_REF, R, MUT_P])) };
+            ops.push(Callee {
+                name: i,
+                params,
+                ret: if chance(0.12) { REF } else { of(&[INT, INT, P]) },
+                caps: 0,
+            })
+        };
+        let all = (1u32 << e.wrap::<u32>()) - 1;
+        let outer = replace(&mut self.out, Buf::new());
+        let (used, heads): (u32, Buf<Buf<usize>>) = (0, Buf::new());
+        let clauses: Buf<u8> = Buf::new();
+        for i in 0..ops.len() + 1 {
+            // The last is the `finally`, where there is one.
+            let last = i == ops.len();
+            if last && chance(0.7) { break };
+            self.unit(1 << ALLOC | 1 << LOCK | all << DRAWN);
+            self.left = 1 + under(4);
+            for &(t, w) in &fields, f in 0usize.. { self.outside(f, t, What::Field(f, w)) };
+            let names: Buf<usize> = Buf::new();
+            let ret = if last { INT } else { ops[i].ret };
+            if !last {
+                for &p in &ops[i].params {
+                    let n = self.fresh();
+                    names.push(n);
+                    self.outside(n, p, What::Value)
+                }
+            };
+            self.caught = fields.len();
+            if last {
+                self.say(" finally { let y = ");
+                let _ = self.returns(1 + under(2), INT);
+                self.say("; if y < 5 { event(\"few\") } else { event(\"many\") } }")
+            } else {
+                self.name(if self.surface { " fn o" } else { " tail o" }, i);
+                self.say("(");
+                for &p in &ops[i].params, j in 0usize.. {
+                    if j != 0 { self.say(", ") };
+                    self.name("x", names[j]);
+                    if self.surface { continue };
+                    self.say(": ");
+                    self.ty(p)
+                };
+                self.say(") ");
+                ops[i].ret = self.returns(1 + under(3), ret)
+            };
+            heads.push(names);
+            used |= self.used;
+            let mine = replace(&mut self.out, Buf::new());
+            clauses.append(&mut mine)
+        };
+        self.out = outer;
+        self.name("effect E", e);
+        self.say(" {");
+        for i in 0..ops.len() {
+            self.name(if self.surface { " fn o" } else { " tail op o" }, i);
+            self.say("(");
+            for &p in &ops[i].params, j in 0usize.. {
+                if j != 0 { self.say(", ") };
+                self.name("x", heads[i][j]);
+                self.say(": ");
+                self.ty(p)
+            };
+            self.say(") -> ");
+            self.ty(ops[i].ret);
+            self.say(";")
+        };
+        self.say(" }\n");
+        self.name("handler H", e);
+        self.row(used, false);
+        if !fields.is_empty() {
+            self.say("(");
+            for &(t, w) in &fields, f in 0usize.. {
+                if f != 0 { self.say(", ") };
+                if w { self.say("mut ") };
+                self.name("g", f);
+                self.say(": ");
+                self.ty(t)
+            };
+            self.say(")")
+        };
+        self.name(" for E", e);
+        self.row(used, true);
+        self.say(" {");
+        self.out.append(&mut clauses);
+        self.say(" }\n");
+        self.effects.push(Effect { ops, fields, caps: used })
+    }
+}
+
+// Appends a program to `out`, of Core W or of the surface.
+pub fn program(surface: Bool, out: &mut Buf<u8>) with Random, Alloc {alloc: tail}, Panic {
+    let g = Gen {
+        surface,
+        out: Buf::new(),
+        vars: Buf::new(),
+        names: 0,
+        funs: Buf::new(),
+        effects: Buf::new(),
+        closures: Buf::new(),
+        used: 0,
+        may: 0,
+        bound: Buf::new(),
+        holds: Buf::new(),
+        throws: false,
+        bad: false,
+        floor: usize::MAX,
+        fixed: 0,
+        caught: 0,
+        taken: None,
+        left: 0,
+        deep: 0,
+    };
+    g.say(if surface { SURFACE } else { DECLS });
+    for _ in 0..under(5) { if coin() { g.function() } else { g.effect() } };
+    g.unit(1 << ALLOC | 1 << THROW | 1 << LOCK);
+    g.left = 5 + under(12);
+    let head = replace(&mut g.out, Buf::new());
+    let _ = g.returns(3 + under(8), INT);
+    let body = replace(&mut g.out, head);
+    let used = g.used;
+    g.say("fn main");
+    g.row(used, false);
+    g.say("() -> Int");
+    g.row(used, true);
+    g.say(" ");
+    g.out.append(&mut body);
+    g.say("\n");
+    out.append(&mut g.out)
+}

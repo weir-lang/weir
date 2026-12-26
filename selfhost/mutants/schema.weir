@@ -1,0 +1,861 @@
+// Every mutant of the modules chosen, in one program (mutant schemata: Untch, Offutt and Harrold, ISSTA
+// 1993). A function that has mutants gets a second beside it, in which each place a mutant changes asks
+// whether that one is on (mutants::live). It asks once, at its start, which of the two runs, so a program
+// with no mutant on does little more than it did.
+//
+// This works on Core W, whose expressions have the places of the surface text: a condition is an `if`
+// there whether `&&`, `is` or a guard wrote it, and what a scope's end drops stands written out, so a
+// mutant that leaves a statement out drops nothing twice. The program is not checked again: a mutant
+// may leak, or index past an end that the rule it broke had proved.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{BinOp, Block, Call, CapArg, Closure, Expr, FnDecl, HandlerDecl, IfExpr, Item, LetStmt};
+use ast::{MatchArm, NewInit, ParamSort, Program, Stmt, Ty, bare};
+use check::parts::{Part, Visit, walk};
+use token::{IntTy};
+use place::{NOWHERE, Place, Places, Sources, either};
+
+// What a mutant does.
+pub enum What: forget copy {
+    // Two mutants, `Holds` and the `Fails` after it.
+    Both,
+    // Takes a condition to hold, or not to.
+    Holds,
+    Fails,
+    // Has a comparison take in its bound, or leave it out.
+    Bound,
+    // Adds for subtracts, or the other way.
+    Sign,
+    // Has a number be one off.
+    Number,
+    // Has `true` be `false`, or the other way.
+    Truth,
+    // Ends a loop one turn early.
+    Shorter,
+    // Leaves a statement out.
+    Skipped,
+    // Has a `match` do for one case what it does for those it does not tell apart.
+    Arm,
+    // Answers this at a function's start.
+    Yes,
+    No,
+    Nothing,
+}
+
+impl Ordinal for What = DeriveOrdinal;
+impl Eq for What = DeriveEq;
+
+impl What {
+    pub fn name(self) -> Str {
+        match self {
+            Both => "either",
+            Holds => "always holds",
+            Fails => "never holds",
+            Bound => "bound moved",
+            Sign => "sign changed",
+            Number => "number off by one",
+            Truth => "truth value flipped",
+            Shorter => "one turn fewer",
+            Skipped => "left out",
+            Arm => "case as the others",
+            Yes => "answers true",
+            No => "answers false",
+            Nothing => "answers nothing",
+        }
+    }
+}
+
+pub struct Mutant: forget copy {
+    pub what: What,
+    // Where the text it changes is.
+    pub at: Place,
+    // The row of its function's name.
+    pub unit: usize,
+}
+
+// Which code is mutated, by the paths its files have.
+pub struct Chosen {
+    // What the path starts with, and of those what it does not.
+    pub of: Buf<Buf<u8>>,
+    pub but: Buf<Buf<u8>>,
+    // The types, by the name the program gives them, whose values are only words: what makes one is not
+    // mutated.
+    pub words: Buf<Buf<u8>>,
+}
+
+pub struct Mutants {
+    // The first has number 1.
+    pub all: Buf<Mutant>,
+    // The names of the functions that have them.
+    pub units: Buf<String>,
+}
+
+// The name in Core W of the function `name` of mutants::live.
+const LIVE: Str = "__selfhost__mutants__live";
+
+// The most parts a case's code may have to be written a second time.
+const SMALL: u32 = 60;
+const TINY: u32 = 12;
+
+// Gives `prog`, whose places are in `texts`, the mutants of what `of` chooses.
+pub fn mutate(prog: &mut Program, texts: &Sources, of: &Chosen) -> Mutants with Alloc, Panic {
+    let none = Program { uses: Buf::new(), items: Buf::new(), places: Places::new() };
+    let Program { uses, items, places } = replace(prog, none);
+    let p = Pass {
+        places,
+        words: of.words.clone(),
+        made: Mutants { all: Buf::new(), units: Buf::new() },
+        known: HashMap::new(),
+        nth: HashMap::new(),
+        at: NOWHERE,
+        item: NOWHERE,
+        range: None,
+        plain: false,
+        bool: false,
+    };
+    let more: Buf<Item> = Buf::new();
+    for i in &mut items {
+        let at = i.line();
+        // A copy has every place where what it was made for is: its original's have their own.
+        if at == NOWHERE || p.places.is_library(at) || p.places.copy_of(at).is_some() { continue };
+        let file = &texts.at(p.places.get(at).expect("a place").file).name;
+        let path = file.as_bytes();
+        let starts = |x: &Buf<u8>| path.starts_with(x);
+        if !of.of.iter().any(starts) || of.but.iter().any(starts) { continue };
+        if let Some(f) = p.item(i, path) { more.push(Item::Fn(f)) }
+    };
+    items.append(&mut more);
+    let Pass { places, made, .. } = p;
+    *prog = Program { uses, items, places };
+    made
+}
+
+struct Pass {
+    places: Places,
+    words: Buf<Buf<u8>>,
+    made: Mutants,
+    // The number of each mutant by its place, what it does and how many such there were before it in
+    // its function.
+    known: HashMap<(u32, usize, u32), u32>,
+    nth: HashMap<(u32, usize), u32>,
+    // Where the code at hand is, and the item it is in.
+    at: u32,
+    item: u32,
+    // The least and the greatest number in the function at hand.
+    range: Option<(u32, u32)>,
+    // Whether the body at hand is the one without mutants, which only counts its steps.
+    plain: Bool,
+    // Whether the function at hand answers a `Bool`.
+    bool: Bool,
+}
+
+fn only(e: Expr) -> Block with Alloc {
+    Block { stmts: Buf::new(), tail: Some(Box::new(e)) }
+}
+
+// A call of `name` of mutants::live.
+fn live(name: Str, args: Buf<Expr>) -> Expr with Alloc {
+    let callee = String::from_fmt(f"{name}{LIVE}");
+    Expr::Call(Box::new(Call { callee, targs: Buf::new(), caps: Buf::new(), args }))
+}
+
+fn number(n: u32) -> Expr {
+    Expr::IntLit(u64::from(n), Some(IntTy::U32))
+}
+
+fn args(a: Expr, b: Expr) -> Buf<Expr> with Alloc {
+    let out: Buf<Expr> = Buf::with_capacity(3);
+    out.push(a);
+    out.push(b);
+    out
+}
+
+// What names `e` from here on: itself where it is a literal, else a local that `b` binds to it.
+fn local(b: &mut Block, name: String, e: Expr) -> Expr with Alloc {
+    if is_literal(&e) { return e };
+    let var = Expr::Var(name.clone());
+    b.stmts.push(Stmt::Let(Box::new(LetStmt { name, ty: None, init: e })));
+    var
+}
+
+fn asks(id: u32) -> Expr with Alloc {
+    let one: Buf<Expr> = Buf::new();
+    one.push(number(id));
+    live("chosen", one)
+}
+
+// `then` with mutant `id` on, else `otherwise`.
+fn choice(id: u32, then: Block, otherwise: Block) -> Expr with Alloc {
+    Expr::If(Box::new(IfExpr { cond: asks(id), then, otherwise }))
+}
+
+// Has `b` ask which it does, `other` where a mutant of `range` is on.
+fn parted(b: &mut Block, range: (u32, u32), other: Block) with Alloc, Panic {
+    let (lo, hi) = range;
+    let own = replace(b, only(Expr::Unit));
+    let (end, line) = (own.end, own.line);
+    let cond = live("within", args(number(lo), number(hi - lo + 1)));
+    let both = IfExpr { cond, then: other, otherwise: own };
+    *b = Block { end, line, ..only(Expr::If(Box::new(both))) }
+}
+
+fn take(e: &mut Expr) -> Expr {
+    replace(e, Expr::Unit)
+}
+
+handler Counts(mut n: &mut u32) for Visit {
+    fallible fn part(_p, _line, _depth) {
+        *self.n +|= 1
+    }
+}
+
+// How many parts `e` has.
+fn size(e: &Expr) -> u32 {
+    let n = 0u32;
+    with Counts(&mut n) { walk(Part::Expr(e), NOWHERE, 0) };
+    n
+}
+
+// What `e` is once the places and the braces around it are taken off.
+fn inner(e: &Expr) -> &Expr {
+    match e {
+        Expr::At(_, x) => inner(x),
+        Expr::Block(b) if b.stmts.is_empty() => if let Some(t) = &b.tail { inner(t) } else { e },
+        _ => e,
+    }
+}
+
+fn is_bool(b: &Block, v: Bool) -> Bool {
+    if !b.stmts.is_empty() { return false };
+    if let Some(t) = &b.tail && let Expr::Bool(x) = inner(t) { *x == v } else { false }
+}
+
+// How an `if` joins truth values: `!a`, `a && b`, `a || b`.
+enum Joined: forget copy {
+    Not,
+    And,
+    Or,
+}
+
+fn joined(i: &IfExpr) -> Option<Joined> {
+    if is_bool(&i.otherwise, false) { return Some(And) };
+    if !is_bool(&i.then, true) && !is_bool(&i.then, false) { return None };
+    if is_bool(&i.then, true) {
+        Some(Or)
+    } else if is_bool(&i.otherwise, true) {
+        Some(Not)
+    } else {
+        None
+    }
+}
+
+// Whether `e` answers a `Bool` by its form.
+fn is_truth(e: &Expr) -> Bool {
+    match inner(e) {
+        Expr::Bool(_) => true,
+        Expr::Binary(op, _, _) => !(op is BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul),
+        Expr::If(i) => joined(i).is_some(),
+        _ => false,
+    }
+}
+
+fn is_literal(e: &Expr) -> Bool {
+    bare(e) is Expr::Int(_) | Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::Char(_)
+}
+
+// Whether `e` ends the program, or answers what its caller cannot go on with.
+fn is_halt(e: &Expr) -> Bool {
+    if let Expr::Perform(p) = inner(e) { p.cap.as_bytes().starts_with(b"Panic") } else { false }
+}
+
+// Whether two cases do the same, as far as that takes no look at what they compute.
+fn are_same(a: &Expr, b: &Expr) -> Bool {
+    match (inner(a), inner(b)) {
+        (Expr::Unit, Expr::Unit)
+        | (Expr::Continue(None), Expr::Continue(None))
+        | (Expr::Return(None), Expr::Return(None)) => true,
+        (Expr::Bool(x), Expr::Bool(y)) => *x == *y,
+        _ => false,
+    }
+}
+
+// Whether every pattern of `a` binds nothing.
+fn binds_nothing(a: &MatchArm) -> Bool {
+    a.pats.iter().all(|p| p.binders.iter().all(|b| b.eq_str("_")))
+}
+
+// The case that takes in the most variants of those that bind nothing: the one a `_` wrote.
+fn fallback(arms: &Buf<MatchArm>) -> Option<usize> {
+    let best: Option<usize> = None;
+    let most = 0usize;
+    for a in arms, i in 0.. {
+        if a.pats.len() < most || !binds_nothing(a) { continue };
+        most = a.pats.len();
+        best = Some(i)
+    };
+    best
+}
+
+// The local that statement `s` destroys.
+fn destroyed(s: &Stmt) -> Option<&String> {
+    let Stmt::Expr(e) = s else { return None };
+    let Expr::Destroy(d) = bare(e) else { return None };
+    Some(&d.var)
+}
+
+fn is_var(e: &Expr, name: &String) -> Bool {
+    if let Expr::Var(n) = bare(e) { *n == *name } else { false }
+}
+
+impl Pass {
+    // The number of the mutant that does `what` here; none in a body that has none. `Both` stands for
+    // two.
+    fn new(&mut self, what: What) -> Option<u32> with Alloc, Panic {
+        if self.plain { return None };
+        // What the compiler wrote has no place of its own; it is of the item.
+        let at = either(self.at, self.item);
+        let n = self.nth.get_or_insert((at, what.ordinal()), 0);
+        *n += 1;
+        let key = (at, what.ordinal(), *n);
+        let id = if let Some(id) = self.known.get(&key) {
+            *id
+        } else {
+            let unit = self.made.units.len() - 1;
+            let at = self.places.get(at).expect("a place");
+            self.made.all.push(Mutant { what: if what is Both { Holds } else { what }, at, unit });
+            let id = u32::try_from(self.made.all.len()).expect("few mutants");
+            if what is Both { self.made.all.push(Mutant { what: Fails, at, unit }) };
+            self.known.insert(key, id);
+            id
+        };
+        let last = if what is Both { id + 1 } else { id };
+        self.range = match self.range {
+            Some((lo, hi)) => Some((lo.min(id), hi.max(last))),
+            None => Some((id, last)),
+        };
+        Some(id)
+    }
+
+    // Gives `i` its mutants, and answers the function that has those of a function.
+    fn item(&mut self, i: &mut Item, path: &[u8]) -> Option<FnDecl> with Alloc, Panic {
+        self.item = i.line();
+        match i {
+            Item::Fn(f) if !self.is_words(&f.ret) => {
+                self.unit(&f.name, None, path);
+                self.function(f)
+            },
+            Item::Handler(h) => {
+                self.clauses(h, path);
+                None
+            },
+            _ => None,
+        }
+    }
+
+    fn clauses(&mut self, h: &mut HandlerDecl, path: &[u8]) with Alloc, Panic {
+        for c in &mut h.clauses {
+            self.item = either(c.line, h.line);
+            self.unit(&h.name, Some(&c.op), path);
+            self.clause(&mut c.body)
+        }
+    }
+
+    // Names what the next mutants are of: `name`, less the module of `path` that Core W puts in it.
+    fn unit(&mut self, name: &String, op: Option<&String>, path: &[u8]) with Alloc {
+        let module: Buf<u8> = Buf::new();
+        for part in path.strip_suffix(b".weir").unwrap_or(path).split(b'/') {
+            module.extend_from_slice(b"__");
+            module.extend_from_slice(part)
+        };
+        let shown = String::new();
+        let name = name.as_bytes();
+        if let Some(at) = name.find(&module) {
+            shown.push_fmt(f"{&name[..at]}");
+            module.extend_from_slice(b"__");
+            if let Some(m) = name[at..].strip_prefix(&module) { shown.push_fmt(f"::{m}") }
+        } else {
+            shown.push_fmt(f"{name}")
+        };
+        if let Some(op) = op { shown.push_fmt(f".{op}") };
+        self.made.units.push(shown)
+    }
+
+    // Whether `t` is of the types whose values are words.
+    fn is_words(&self, t: &Ty) -> Bool {
+        let Ty::Named(n, _, _) = t else { return false };
+        self.words.iter().any(|w| n.as_bytes().starts_with(w))
+    }
+
+    // Has `f` ask at its start whether a mutant of it is on, and then answer what the function that this
+    // answers does. It is one of its own, so that `f` is no larger where it is called and needs no more
+    // registers.
+    fn function(&mut self, f: &mut FnDecl) -> Option<FnDecl> with Alloc, Panic {
+        let other = f.clone();
+        self.bool = f.ret is Ty::Bool;
+        let range = self.bodies(&mut other.body, &mut f.body, Some(&f.ret));
+        let range = range?;
+        let name = String::from_fmt(f"{f.name}__mutants");
+        other.name = name.clone();
+        other.public = false;
+        other.copies_const = true;
+        other.inline = Some(Cold);
+        let (targs, caps): (Buf<Ty>, Buf<CapArg>) = (Buf::new(), Buf::new());
+        for t in &f.tparams {
+            if t.bound.sort is ParamSort::Type {
+                targs.push(Ty::Named(t.name.clone(), None, Buf::new()))
+            }
+        };
+        for c in &f.caps { caps.push(CapArg::Name(c.name.clone(), NOWHERE)) };
+        let args: Buf<Expr> = Buf::new();
+        for p in &f.params { args.push(Expr::Var(p.name.clone())) };
+        let call = Expr::Call(Box::new(Call { callee: name, targs, caps, args }));
+        parted(&mut f.body, range, only(call));
+        Some(other)
+    }
+
+    // The same of a clause, which holds both.
+    fn clause(&mut self, b: &mut Block) with Alloc, Panic {
+        let other = b.clone();
+        self.bool = false;
+        if let Some(range) = self.bodies(&mut other, b, None) { parted(b, range, other) }
+    }
+
+    // Puts the mutants of `own` into `other`, which it was copied to, and answers the least and the
+    // greatest of their numbers.
+    fn bodies(&mut self, other: &mut Block, own: &mut Block, ret: Option<&Ty>) -> Option<(
+        u32,
+        u32,
+    )> with Alloc, Panic {
+        self.at = self.item;
+        self.nth.clear();
+        self.range = None;
+        self.plain = false;
+        if self.bool {
+            self.truths(&mut *other, true, true)
+        } else {
+            self.block(&mut *other, ret is Some(Ty::Unit))
+        };
+        self.at = self.item;
+        self.answers(&mut *other, &*own, ret);
+        other.stmts.insert(0, Stmt::Expr(live("burn", Buf::new())));
+        self.plain = true;
+        self.block(own, false);
+        if self.range.is_none() {
+            self.made.units.pop();
+        };
+        self.range
+    }
+
+    // The answers `other` may give at its start instead of its own, which `b` works out in more than one
+    // step.
+    fn answers(&mut self, other: &mut Block, b: &Block, ret: Option<&Ty>) with Alloc, Panic {
+        let ret = ret ?? return;
+        let steps = !b.stmts.is_empty()
+            || b.tail.as_ref().is_some_and(|t| inner(t) is Expr::Match(_, _, _));
+        if !steps { return };
+        match ret {
+            Ty::Bool => {
+                self.answer(other, Yes, Some(Expr::Bool(true)));
+                self.answer(other, No, Some(Expr::Bool(false)))
+            },
+            Ty::Unit => self.answer(other, Nothing, None),
+            Ty::Named(n, _, ts) if n.eq_str("Option") => {
+                let callee = String::from_str("None");
+                let none = Call { callee, targs: ts.clone(), caps: Buf::new(), args: Buf::new() };
+                self.answer(other, Nothing, Some(Expr::Call(Box::new(none))))
+            },
+            _ => (),
+        }
+    }
+
+    fn answer(&mut self, b: &mut Block, what: What, value: Option<Expr>) with Alloc, Panic {
+        let id = self.new(what) ?? return;
+        let leaves = Expr::Return(value.map(|v| Box::new(v)));
+        b.stmts.insert(0, Stmt::Expr(choice(id, only(leaves), only(Expr::Unit))))
+    }
+
+    // `unit`: what `b` answers is `()`.
+    fn block(&mut self, b: &mut Block, unit: Bool) with Alloc, Panic {
+        self.stmts(b);
+        let alone = b.stmts.is_empty();
+        let t = b.tail.as_mut() ?? return;
+        // Alone it is all that a case or a branch does, which mutants of those leave out.
+        if unit && !alone { self.stmt(&mut **t, None) } else { self.expr(&mut **t, unit) }
+    }
+
+    fn stmts(&mut self, b: &mut Block) with Alloc, Panic {
+        let was = self.at;
+        let gone: Option<String> = None;
+        for s in &mut b.stmts {
+            let next = destroyed(&*s).map(|n| n.clone());
+            match s {
+                Stmt::Let(l) => {
+                    self.at = either(l.line, was);
+                    self.bound(&mut **l)
+                },
+                Stmt::Expr(e) => {
+                    self.at = was;
+                    self.stmt(e, gone.as_ref())
+                },
+            };
+            gone = next
+        };
+        self.at = was
+    }
+
+    fn bound(&mut self, l: &mut LetStmt) with Alloc, Panic {
+        if is_truth(&l.init) {
+            self.truth(&mut l.init, true, true)
+        } else {
+            self.expr(&mut l.init, false)
+        }
+    }
+
+    // A statement; `gone`: the local that the one before it destroyed, which is assigned anew.
+    fn stmt(&mut self, e: &mut Expr, gone: Option<&String>) with Alloc, Panic {
+        match e {
+            Expr::At(n, x) => {
+                let was = replace(&mut self.at, *n);
+                self.stmt(&mut **x, gone);
+                self.at = was;
+                return
+            },
+            Expr::OnAbort(a) => return self.stmt(&mut a.body, gone),
+            _ => (),
+        };
+        let leaves = match &*e {
+            Expr::Assign(to, _) => !gone.is_some_and(|g| is_var(to, g)),
+            Expr::Call(_) | Expr::For(_) => true,
+            Expr::Perform(p) => !p.cap.as_bytes().starts_with(b"Panic"),
+            Expr::WithCanon(w) => w.body.stmts.is_empty(),
+            _ => false,
+        };
+        let id = if leaves { self.new(Skipped) } else { None };
+        self.expr(e, true);
+        let id = id ?? return;
+        let does = only(Expr::Unit);
+        does.stmts.push(Stmt::Expr(take(e)));
+        *e = choice(id, only(Expr::Unit), does)
+    }
+
+    fn exprs(&mut self, es: &mut Buf<Expr>) with Alloc, Panic {
+        for e in es { self.value(e) }
+    }
+
+    // An operand, an argument or a field's value.
+    fn value(&mut self, e: &mut Expr) with Alloc, Panic {
+        if is_truth(&*e) { self.truth(e, true, true) } else { self.expr(e, false) }
+    }
+
+    // What is inside `e`, and `e` where it is a number.
+    fn expr(&mut self, e: &mut Expr, unit: Bool) with Alloc, Panic {
+        match e {
+            Expr::At(n, x) => {
+                let was = replace(&mut self.at, *n);
+                self.expr(&mut **x, unit);
+                self.at = was
+            },
+            Expr::If(i) => {
+                self.truth(&mut i.cond, true, true);
+                self.block(&mut i.then, unit);
+                self.block(&mut i.otherwise, unit)
+            },
+            Expr::Int(_) | Expr::IntLit(_, _) => self.off(e),
+            Expr::Bool(_) => self.truth(e, true, true),
+            Expr::Binary(_, _, _) => self.sum(e),
+            // How long the array is has to be a literal.
+            Expr::Call(c) if c.callee.eq_str("array_repeat") => {
+                if let Some(x) = c.args.first_mut() { self.value(x) }
+            },
+            Expr::Call(c) => {
+                self.exprs(&mut c.args);
+                self.sign(e)
+            },
+            Expr::Perform(p) => self.exprs(&mut p.args),
+            Expr::Match(_, x, _) => {
+                self.place(&mut **x);
+                self.cases(e, unit, false)
+            },
+            Expr::Closure(c) => self.closure(&mut **c),
+            Expr::Dyn(d) => self.expr(&mut d.closure, false),
+            Expr::Assign(_, x) => self.value(&mut **x),
+            Expr::Borrow(_, x) | Expr::Field(x, _) | Expr::Deref(x, _) => self.place(&mut **x),
+            Expr::Return(Some(x)) => {
+                if self.bool { self.truth(&mut **x, true, true) } else { self.value(&mut **x) }
+            },
+            Expr::Break(_, Some(x)) | Expr::Event(x) | Expr::Resume(_, x) | Expr::Abort(x) => {
+                self.value(&mut **x)
+            },
+            Expr::StructLit(s) => for f in &mut s.fields { self.value(&mut f.value) },
+            Expr::New(n) => match &mut n.init {
+                NewInit::Struct(fs) => for f in fs { self.value(&mut f.value) },
+                NewInit::Variant(Some(es)) => self.exprs(es),
+                NewInit::Variant(None) => (),
+                NewInit::Value(x) => self.value(&mut **x),
+            },
+            // One of more is a table.
+            Expr::ArrayLit(es) => if es.len() <= 8 { self.exprs(es) },
+            Expr::For(f) => {
+                let counts = !f.inclusive && bare(&f.lo) is Expr::IntLit(_, Some(IntTy::Usize));
+                self.value(&mut *f.lo);
+                self.value(&mut *f.hi);
+                if counts { self.shorter(&mut *f.hi) };
+                self.block(&mut f.body, true)
+            },
+            Expr::Loop(l) => {
+                self.block(&mut l.body, true);
+                l.body.stmts.insert(0, Stmt::Expr(live("burn", Buf::new())))
+            },
+            Expr::With(w) => {
+                self.exprs(&mut w.args);
+                self.block(&mut w.body, unit)
+            },
+            Expr::WithCanon(w) => self.block(&mut w.body, unit),
+            Expr::Activate(a) => self.block(&mut a.body, unit),
+            Expr::Within(w) => self.block(&mut w.body, unit),
+            Expr::Par(p) => self.block(&mut p.body, true),
+            Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => self.block(b, unit),
+            // What it undoes is an abort's.
+            Expr::OnAbort(a) => self.expr(&mut a.body, unit),
+            _ => (),
+        }
+    }
+
+    // `x` where a place is wanted: a mutant of it would be one of a copy.
+    fn place(&mut self, x: &mut Expr) with Alloc, Panic {
+        match x {
+            Expr::At(n, x) => {
+                let was = replace(&mut self.at, *n);
+                self.place(&mut **x);
+                self.at = was
+            },
+            Expr::Int(_) | Expr::IntLit(_, _) | Expr::Bool(_) | Expr::Binary(_, _, _) => (),
+            _ => self.expr(x, false),
+        }
+    }
+
+    fn closure(&mut self, c: &mut Closure) with Alloc, Panic {
+        if self.is_words(&c.ret) { return };
+        let was = replace(&mut self.bool, c.ret is Ty::Bool);
+        if self.bool {
+            self.truths(&mut c.body, true, true)
+        } else {
+            self.block(&mut c.body, c.ret is Ty::Unit)
+        };
+        self.bool = was
+    }
+
+    // A number, one off with its mutant on.
+    fn off(&mut self, e: &mut Expr) with Alloc, Panic {
+        let id = self.new(Number) ?? return;
+        let next = match &*e {
+            Expr::Int(n) => Expr::Int(if *n <= 0 { *n +% 1 } else { *n -% 1 }),
+            Expr::IntLit(n, t) => Expr::IntLit(if *n == 0 { 1 } else { *n -% 1 }, *t),
+            _ => return,
+        };
+        let own = take(e);
+        *e = choice(id, only(next), only(own))
+    }
+
+    // The `usize` that a loop from a number goes up to.
+    fn shorter(&mut self, e: &mut Expr) with Alloc, Panic {
+        let id = self.new(Shorter) ?? return;
+        let own = take(e);
+        *e = live("fewer", args(number(id), own))
+    }
+
+    fn sum(&mut self, e: &mut Expr) with Alloc, Panic {
+        let Expr::Binary(op, a, b) = take(e) else { return };
+        self.value(&mut *a);
+        self.value(&mut *b);
+        *e = Expr::Binary(op, a, b);
+        self.sign(e)
+    }
+
+    // A sum, a difference with its mutant on, or the other way.
+    fn sign(&mut self, e: &mut Expr) with Alloc, Panic {
+        let turned = match &*e {
+            Expr::Binary(BinOp::WrapAdd, a, b) => Expr::Binary(
+                BinOp::WrapSub,
+                a.clone(),
+                b.clone(),
+            ),
+            Expr::Binary(BinOp::WrapSub, a, b) => Expr::Binary(
+                BinOp::WrapAdd,
+                a.clone(),
+                b.clone(),
+            ),
+            Expr::Call(c) => {
+                let callee = match c.callee.as_bytes() {
+                    b"add" => "sub",
+                    b"sub" => "add",
+                    b"add_proved" => "sub_proved",
+                    b"sub_proved" => "add_proved",
+                    b"saturating_add" => "saturating_sub",
+                    b"saturating_sub" => "saturating_add",
+                    _ => return,
+                };
+                let c = (**c).clone();
+                c.callee = String::from_str(callee);
+                Expr::Call(Box::new(c))
+            },
+            _ => return,
+        };
+        let id = self.new(Sign) ?? return;
+        let own = take(e);
+        *e = choice(id, only(turned), only(own))
+    }
+
+    // The truth value `e`: mutants that take it to hold (`yes`), and not to (`no`). Of `a && b` one that
+    // has `a` fail does what one of the whole does, so each is made once, where it says the most.
+    fn truth(&mut self, e: &mut Expr, yes: Bool, no: Bool) with Alloc, Panic {
+        match e {
+            Expr::At(n, x) => {
+                let was = replace(&mut self.at, *n);
+                self.truth(&mut **x, yes, no);
+                self.at = was;
+                return
+            },
+            Expr::If(i) => match joined(i) {
+                Some(Not) => return self.truth(&mut i.cond, no, yes),
+                Some(And) => {
+                    self.truth(&mut i.cond, true, no);
+                    self.truths(&mut i.then, true, false);
+                    return self.forced(e, yes, false)
+                },
+                Some(Or) => {
+                    self.truth(&mut i.cond, yes, true);
+                    self.truths(&mut i.otherwise, false, true);
+                    return self.forced(e, false, no)
+                },
+                None => {
+                    self.truth(&mut i.cond, true, true);
+                    self.truths(&mut i.then, true, true);
+                    return self.truths(&mut i.otherwise, true, true)
+                },
+            },
+            Expr::Block(b) => return self.truths(b, yes, no),
+            Expr::Bool(v) => {
+                let what = if *v { no } else { yes };
+                if !what { return };
+                let id = self.new(Truth) ?? return;
+                *e = choice(id, only(Expr::Bool(!*v)), only(Expr::Bool(*v)));
+                return
+            },
+            Expr::Match(_, x, _) => {
+                self.place(&mut **x);
+                self.cases(e, false, true)
+            },
+            Expr::Binary(_, _, _) => self.compared(e),
+            // It leaves.
+            Expr::Return(_) | Expr::Break(_, _) | Expr::Continue(_) => return self.expr(e, false),
+            _ => {
+                if is_halt(&*e) { return };
+                self.expr(e, false)
+            },
+        };
+        self.forced(e, yes, no)
+    }
+
+    // The truth value that `b` answers.
+    fn truths(&mut self, b: &mut Block, yes: Bool, no: Bool) with Alloc, Panic {
+        self.stmts(b);
+        if let Some(t) = &mut b.tail { self.truth(&mut **t, yes, no) }
+    }
+
+    fn forced(&mut self, e: &mut Expr, yes: Bool, no: Bool) with Alloc, Panic {
+        if !yes && !no { return };
+        let what = if yes && no { Both } else if yes { Holds } else { Fails };
+        let id = self.new(what) ?? return;
+        let own = take(e);
+        if what is Both {
+            *e = live("either", args(number(id), own))
+        } else {
+            let all = args(number(id), own);
+            all.push(Expr::Bool(yes));
+            *e = live("other", all)
+        }
+    }
+
+    // A comparison, whose bound a mutant moves. It works both out where one is recorded, so its operands
+    // are locals.
+    fn compared(&mut self, e: &mut Expr) with Alloc, Panic {
+        let Expr::Binary(op, a, b) = take(e) else { return };
+        self.value(&mut *a);
+        self.value(&mut *b);
+        let moved = match op {
+            BinOp::Lt => Some(BinOp::Le),
+            BinOp::Le => Some(BinOp::Lt),
+            BinOp::Gt => Some(BinOp::Ge),
+            BinOp::Ge => Some(BinOp::Gt),
+            _ => None,
+        };
+        let id = if moved is Some(_) { self.new(Bound) } else { None };
+        let (Some(moved), Some(id)) = (moved, id) else {
+            *e = Expr::Binary(op, a, b);
+            return
+        };
+        let made = only(Expr::Unit);
+        let a = local(&mut made, String::from_fmt(f"__ma{id}"), Box::into_inner(a));
+        let b = local(&mut made, String::from_fmt(f"__mb{id}"), Box::into_inner(b));
+        let other = Expr::Binary(moved, Box::new(a.clone()), Box::new(b.clone()));
+        let all = args(number(id), Expr::Binary(op, Box::new(a), Box::new(b)));
+        all.push(other);
+        made.tail = Some(Box::new(live("other", all)));
+        *e = Expr::Block(made)
+    }
+
+    // The cases of the `match` at `e`; `truth`: each answers a truth value.
+    fn cases(&mut self, e: &mut Expr, unit: Bool, truth: Bool) with Alloc, Panic {
+        let Expr::Match(_, _, arms) = e else { return };
+        let was = self.at;
+        let least = if self.plain { None } else { fallback(&*arms) };
+        let least = least.filter(|k| !is_halt(&arms[*k].body) && size(&arms[*k].body) <= SMALL);
+        let other = least.map(|k| arms[k].body.clone());
+        let out: Buf<MatchArm> = Buf::with_capacity(arms.len());
+        for a in replace(arms, Buf::new()).into_iter(), k in 0.. {
+            self.at = either(a.line, was);
+            let same = match &other {
+                Some(o) => least == Some(k) || are_same(o, &a.body),
+                None => true,
+            };
+            let literal = truth && inner(&a.body) is Expr::Bool(_);
+            if truth && !literal {
+                self.truth(&mut a.body, true, true)
+            } else if !literal {
+                self.expr(&mut a.body, unit)
+            };
+            let o = if same { None } else { other.as_ref() };
+            let Some(o) = o else {
+                out.push(a);
+                continue
+            };
+            let MatchArm { pats, body, line } = a;
+            // Each variant by itself, where that is short.
+            if pats.len() < 2 || TINY < size(&body) || TINY < size(o) {
+                let one = MatchArm { pats, body, line };
+                self.like(&mut one, o);
+                out.push(one);
+                continue
+            };
+            for p in pats.into_iter() {
+                self.at = either(p.line, either(line, was));
+                let one = MatchArm { pats: Buf::new(), body: body.clone(), line };
+                one.pats.push(p);
+                self.like(&mut one, o);
+                out.push(one)
+            }
+        };
+        self.at = was;
+        *arms = out
+    }
+
+    // Has case `a` do with its mutant on what `other` is.
+    fn like(&mut self, a: &mut MatchArm, other: &Expr) with Alloc, Panic {
+        let id = self.new(Arm) ?? return;
+        let own = take(&mut a.body);
+        a.body = choice(id, only(other.clone()), only(own))
+    }
+}

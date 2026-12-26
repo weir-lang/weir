@@ -1,0 +1,839 @@
+// Small edits of a program, of Core W or of the surface: a hole is often one edit away from a program
+// that is judged right. An edit reads names and brackets and no types; the checker is what sorts the
+// results, and it is quick to.
+//
+// Each edit is a function of the tokens and where their statements are, and answers whether the program
+// had a place for it. What it draws comes from `Random`, so a mutant is its seed's.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_uppercase};
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use std::set::{HashSet};
+use std::rand::{Random, chance, coin, index};
+use fuzz::tokens::{Block, Item, ItemKind, Kind, Part, Shape, Stmt, Tok, Toks};
+
+pub enum Edit: forget copy {
+    // Statements: one goes, is there twice, goes elsewhere, or changes places with the next.
+    Drop,
+    Copy,
+    Move,
+    Swap,
+    // One runs under a choice, in a loop, in a closure called where it stood, or with a guard.
+    Branch,
+    Loop,
+    Closure,
+    Guard,
+    // The code around a block's statements goes.
+    Unwrap,
+    // The path may leave before one.
+    Leave,
+    // Names: a value, a capability or a type becomes another of the same item.
+    Value,
+    Cap,
+    Type,
+    // `&`, `&mut` and `*` come, go or change.
+    Borrow,
+    Number,
+    // A second name for a place, used from there on.
+    Alias,
+    // A place is written.
+    Write,
+    // `p = v` becomes `replace(&mut p, v)`.
+    Replace,
+    // An argument becomes another of the item.
+    Argument,
+    // What declarations say: kinds, attributes, bounds.
+    Attribute,
+    OpKind,
+    Bound,
+    // Two arms of a `match` change bodies.
+    Arms,
+    // A statement of another program.
+    Splice,
+}
+
+impl Eq for Edit = DeriveEq;
+impl Ordinal for Edit = DeriveOrdinal;
+
+pub const EDITS: [(Edit, Str, u32); 24] = [
+    (Edit::Drop, "drop", 6),
+    (Edit::Copy, "copy", 10),
+    (Edit::Move, "move", 12),
+    (Edit::Swap, "swap", 6),
+    (Edit::Branch, "branch", 5),
+    (Edit::Loop, "loop", 4),
+    (Edit::Closure, "closure", 5),
+    (Edit::Guard, "guard", 5),
+    (Edit::Unwrap, "unwrap", 3),
+    (Edit::Leave, "leave", 6),
+    (Edit::Value, "value", 9),
+    (Edit::Cap, "cap", 5),
+    (Edit::Type, "type", 4),
+    (Edit::Borrow, "borrow", 6),
+    (Edit::Number, "number", 3),
+    (Edit::Alias, "alias", 9),
+    (Edit::Write, "write", 10),
+    (Edit::Replace, "replace", 3),
+    (Edit::Argument, "argument", 4),
+    (Edit::Attribute, "attribute", 5),
+    (Edit::OpKind, "op-kind", 3),
+    (Edit::Bound, "bound", 4),
+    (Edit::Arms, "arms", 2),
+    (Edit::Splice, "splice", 5),
+];
+
+impl Edit {
+    pub fn name(self) -> Str {
+        for (e, n, _) in EDITS { if e == self { return n } };
+        ""
+    }
+}
+
+fn under(n: usize) -> usize with Random {
+    index(n) ?? 0
+}
+
+fn one<T: copy>(xs: &[T]) -> Option<T> with Random {
+    xs.get(index(xs.len())?).copied()
+}
+
+fn drawn() -> Edit with Random {
+    let total = 0usize;
+    for (_, _, w) in EDITS { total +%= usize::from(w) };
+    let at = under(total);
+    for (e, _, w) in EDITS {
+        let w = usize::from(w);
+        if at < w { return e };
+        at -%= w
+    };
+    Edit::Drop
+}
+
+// Makes `t` another program by one to four edits, `from` where a statement of another comes from, and
+// answers them.
+pub fn mutate(t: &mut Toks, from: &Toks) -> Buf<Edit> with Random, Alloc, Panic {
+    let done: Buf<Edit> = Buf::new();
+    let most = if coin() { 1 } else { 1 + under(4) };
+    let tries = 0;
+    while done.len() < most && tries < 24 {
+        tries += 1;
+        let Some(s) = Shape::of(t) else { return done };
+        let e = drawn();
+        if edit(t, &s, e, from) { done.push(e) }
+    };
+    done
+}
+
+// The names that stand for a value where they are asked for, and those that stand for a capability.
+struct Names {
+    values: Buf<usize>,
+    caps: Buf<usize>,
+}
+
+// Those in scope at token `at` of item `i`, each by the token that binds it.
+fn names(t: &Toks, s: &Shape, i: Item, at: usize) -> Names with Alloc, Panic {
+    let out = Names { values: Buf::new(), caps: Buf::new() };
+    // How many there were where each brace around opened, but for those its head binds.
+    let around: Buf<(usize, usize)> = Buf::new();
+    let (values, caps) = (0usize, 0usize);
+    let k = i.lo;
+    while k < i.hi.min(at) {
+        if t.is(k, "{") {
+            if s.mate[k] < at {
+                // What is in it is of no use past it, nor what its head binds.
+                k = s.mate[k] + 1;
+                out.values.truncate(values);
+                out.caps.truncate(caps);
+                continue
+            };
+            around.push((values, caps));
+            values = out.values.len();
+            caps = out.caps.len()
+        } else if t.is(k, ";") {
+            values = out.values.len();
+            caps = out.caps.len()
+        };
+        if t.is_word(k) && i.lo < k {
+            let before = t.at(k - 1);
+            if before is b"let" | b"for" | b"cont" {
+                out.values.push(k);
+                // One of a `let` outlives the blocks that its statement has.
+                if before == b"let" { values = out.values.len() }
+            } else if before == b"with" && t.is(k + 1, "=") {
+                out.caps.push(k)
+            } else if t.is(k + 1, ":") && !t.is_pair(k + 1, "::") {
+                if before is b"[" | b"," && in_square(t, s, k) {
+                    out.caps.push(k)
+                } else if before is b"(" | b"," | b"|" | b"mut"
+                    && !(i.kind is ItemKind::Handler && k < head(t, s, i))
+                {
+                    out.values.push(k)
+                }
+            } else if before is b"(" | b"," && in_pattern(t, s, k) {
+                out.values.push(k)
+            }
+        };
+        k += 1
+    };
+    out
+}
+
+// The words that item `i` binds anywhere, `false` for those of capabilities.
+struct Binders {
+    values: HashSet<Buf<u8>>,
+    caps: HashSet<Buf<u8>>,
+}
+
+fn binders(t: &Toks, s: &Shape, i: Item) -> Binders with Alloc, Panic {
+    let out = Binders { values: HashSet::new(), caps: HashSet::new() };
+    for k in i.lo + 1..i.hi {
+        if !t.is_word(k) { continue };
+        let before = t.at(k - 1);
+        let typed = t.is(k + 1, ":") && !t.is_pair(k + 1, "::");
+        if before == b"with" && t.is(k + 1, "=")
+            || typed && before is b"[" | b"," && in_square(t, s, k)
+        {
+            out.caps.insert(Buf::from_slice(t.at(k)));
+        } else if before is b"let" | b"for" | b"cont"
+            || typed && before is b"(" | b"," | b"|"
+            || before is b"(" | b"," && in_pattern(t, s, k)
+        {
+            out.values.insert(Buf::from_slice(t.at(k)));
+        }
+    };
+    out
+}
+
+fn item_at(s: &Shape, k: usize) -> Option<Item> {
+    s.items.iter().find(|i| i.lo <= k < i.hi).copied()
+}
+
+// What stands at `lo..hi` came from where `known` was bound: a name of it that nothing binds here
+// becomes one that something does.
+fn mend(t: &mut Toks, lo: usize, hi: usize, known: &Binders) with Random, Alloc, Panic {
+    let s = Shape::of(t) ?? return;
+    let i = item_at(&s, lo) ?? return;
+    for k in lo..hi.min(t.len()) {
+        if !t.is_word(k) || t.is(k - 1, ".") || t.is(k - 1, "let") { continue };
+        if t.is(k + 1, ":") && !t.is_pair(k + 1, "::") { continue };
+        let value = known.values.contains_view(t.at(k));
+        if !value && !known.caps.contains_view(t.at(k)) { continue };
+        let n = names(t, &s, i, k);
+        let all = if value { &n.values } else { &n.caps };
+        if all.iter().any(|&v| t.at(v) == t.at(k)) { continue };
+        let v = one(all) ?? continue;
+        t.all[k] = Tok { glued: t.all[k].glued, ..t.all[v] }
+    }
+}
+
+// Where the head of item `i` ends.
+fn head(t: &Toks, s: &Shape, i: Item) -> usize with Panic {
+    let o = i.name;
+    while o < i.hi && !t.is(o, "{") { o = s.mate[o] + 1 };
+    o
+}
+
+// The bracket around token `k`.
+fn around(t: &Toks, s: &Shape, k: usize) -> Option<usize> with Panic {
+    let j = k;
+    while 0 < j {
+        j -= 1;
+        match t.kind(j) {
+            Some(Open) => return Some(j),
+            Some(Close) => j = s.mate[j],
+            _ => (),
+        }
+    };
+    None
+}
+
+fn in_square(t: &Toks, s: &Shape, k: usize) -> Bool with Panic {
+    around(t, s, k).is_some_and(|o| t.is(o, "["))
+}
+
+// Whether token `k` is a binder of `V(k, …) =>`.
+fn in_pattern(t: &Toks, s: &Shape, k: usize) -> Bool with Panic {
+    around(t, s, k).is_some_and(|o| t.is(o, "(") && t.is_pair(s.mate[o] + 1, "=>"))
+}
+
+// Where in item `i` the word that token `w` is stands, but in declarations and as a field.
+fn uses(t: &Toks, i: Item, w: usize) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    for k in i.lo..i.hi {
+        if k == w || t.at(k) != t.at(w) { continue };
+        if 0 < k && (t.is(k - 1, ".") || t.is(k - 1, "let")) { continue };
+        if t.is(k + 1, ":") && !t.is_pair(k + 1, "::") { continue };
+        out.push(k)
+    };
+    out
+}
+
+// Where a name of item `i` is used: a value's, or a capability's.
+fn a_use(t: &Toks, s: &Shape, i: Item, value: Bool) -> Option<usize> with Random, Alloc, Panic {
+    let n = names(t, s, i, i.hi - 1 - under((i.hi - i.lo) / 2));
+    one(&uses(t, i, one(if value { &n.values } else { &n.caps })?))
+}
+
+fn a_block(s: &Shape) -> Option<Block> with Random {
+    one(&s.blocks)
+}
+
+fn a_stmt(s: &Shape) -> Option<Stmt> with Random {
+    one(&s.stmts)
+}
+
+fn item_of(s: &Shape, x: Stmt) -> Item with Panic {
+    s.items[usize::from(s.blocks[usize::from(x.block)].item)]
+}
+
+// Another statement of the item `x` is in, not inside `x`.
+fn beside(s: &Shape, x: Stmt) -> Option<Stmt> with Random, Panic {
+    let i = item_of(s, x);
+    let (n, found) = (0usize, None);
+    for y in &s.stmts {
+        if y.lo < i.lo || i.hi < y.hi || x.lo <= y.lo < x.hi { continue };
+        n += 1;
+        if under(n) == 0 { found = Some(*y) }
+    };
+    found
+}
+
+// The end of `x` without its `;`.
+fn end(t: &Toks, x: Stmt) -> usize with Panic {
+    if t.is(x.hi - 1, ";") { x.hi - 1 } else { x.hi }
+}
+
+fn is_let(t: &Toks, x: Stmt) -> Bool with Panic {
+    t.is(x.lo, "let")
+}
+
+// Whether item `i` may be edited so that its statements still say something: it has some.
+pub fn edit(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Bool with Random, Alloc, Panic {
+    edited(t, s, e, from).is_some()
+}
+
+fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Option<Unit> with Random, Alloc, Panic {
+    match e {
+        Drop => {
+            let x = a_stmt(s)?;
+            if s.is_tail(t, x) { return None };
+            t.splice(x.lo, x.hi, &[])
+        },
+        Copy | Move => {
+            let x = a_stmt(s)?;
+            if s.is_tail(t, x) && e is Edit::Move { return None };
+            let y = beside(s, x)?;
+            // Before `y`, or after it where something may follow.
+            let at = if coin() && !s.is_tail(t, y) && t.is(y.hi - 1, ";") { y.hi } else { y.lo };
+            let hi = end(t, x);
+            if x.lo <= at <= x.hi { return None };
+            let known = binders(t, s, item_of(s, x));
+            let n = hi - x.lo;
+            let to = if e is Edit::Copy {
+                t.splice(at, at, &[R(x.lo, hi), T(";")]);
+                at
+            } else if at < x.lo {
+                t.splice(at, x.hi, &[R(x.lo, hi), T(";"), R(at, x.lo)]);
+                at
+            } else {
+                t.splice(x.lo, at, &[R(x.hi, at), R(x.lo, hi), T(";")]);
+                at - (x.hi - x.lo)
+            };
+            mend(t, to, to + n, &known)
+        },
+        Swap => {
+            let k = index(s.stmts.len())?;
+            let (x, y) = (s.stmts[k], s.stmts.as_slice().get(k + 1).copied()?);
+            if x.block != y.block || s.is_tail(t, y) { return None };
+            t.splice(x.lo, y.hi, &[R(y.lo, y.hi), R(x.lo, x.hi)])
+        },
+        Branch => {
+            let x = a_stmt(s)?;
+            if is_let(t, x) { return None };
+            let hi = end(t, x);
+            if s.is_tail(t, x) {
+                t.splice(
+                    x.lo,
+                    x.hi,
+                    &[T("if coin() {"), R(x.lo, hi), T("} else {"), R(x.lo, hi), T("}")],
+                )
+            } else {
+                t.splice(x.lo, x.hi, &[T("if coin() {"), R(x.lo, hi), T("; } else { () };")])
+            }
+        },
+        Loop => {
+            let x = a_stmt(s)?;
+            if is_let(t, x) || s.is_tail(t, x) { return None };
+            let hi = end(t, x);
+            match under(3) {
+                0 => t.splice(
+                    x.lo,
+                    x.hi,
+                    &[T("loop {"), R(x.lo, hi), T("; if coin() { break } else { () }; };")],
+                ),
+                1 => t.splice(x.lo, x.hi, &[T("loop {"), R(x.lo, hi), T("; break };")]),
+                _ => t.splice(
+                    x.lo,
+                    x.hi,
+                    &[T("for i__ in 0usize..2usize {"), R(x.lo, hi), T("; };")],
+                ),
+            }
+        },
+        Closure => {
+            let x = a_stmt(s)?;
+            if is_let(t, x) || s.is_tail(t, x) { return None };
+            let hi = end(t, x);
+            t.splice(x.lo, x.hi, &[T("let g__ = || -> Unit {"), R(x.lo, hi), T("; }; g__();")])
+        },
+        Guard => guard(t, s)?,
+        Unwrap => {
+            let b = a_block(s)?;
+            if b.open == 0 { return None };
+            // The statement whose last part the block is, or the block alone.
+            let k = b.open;
+            let mine = s.stmts.iter().rfind(|x| x.lo < k && k < x.hi && x.lo > 0)?;
+            let last = end(t, *mine);
+            if last != b.close + 1 || is_let(t, *mine) { return None };
+            t.splice(mine.lo, last, &[R(b.open + 1, b.close)])
+        },
+        Leave => leave(t, s)?,
+        Value | Cap => {
+            let x = a_stmt(s)?;
+            let i = item_of(s, x);
+            let k = a_use(t, s, i, e is Edit::Value)?;
+            let n = names(t, s, i, k);
+            let v = one(if e is Edit::Value { &n.values } else { &n.caps })?;
+            if t.at(v) == t.at(k) { return None };
+            t.all[k] = Tok { glued: t.all[k].glued, ..t.all[v] }
+        },
+        Type => {
+            let k = a_type(t, s)?;
+            let new_one = a_type(t, s)?;
+            let to = if chance(0.2) { b"Int" } else { t.at(new_one) };
+            if to == t.at(k) { return None };
+            if to == b"Int" {
+                t.put(k, b"Int")
+            } else {
+                t.all[k] = Tok { glued: t.all[k].glued, ..t.all[new_one] }
+            }
+        },
+        Borrow => borrow(t, s)?,
+        Number => {
+            let all: Buf<usize> = Buf::new();
+            for x in &t.all, k in 0usize.. { if x.kind == Kind::Number { all.push(k) } };
+            let k = one(&all)?;
+            let to = one(&["0", "1", "2", "3", "7", "16", "4294967296"])?;
+            let was = t.at(k);
+            // Its suffix stays.
+            let at = was.iter().position(|&c| c is b'u' | b'i' | b'f') ?? was.len();
+            let text = Buf::from_slice(to.as_bytes());
+            text.extend_from_slice(&was[at..]);
+            t.put(k, &text)
+        },
+        Alias => alias(t, s)?,
+        Write => write(t, s)?,
+        Replace => {
+            let x = a_stmt(s)?;
+            let k = assigned(t, s, x)?;
+            let hi = end(t, x);
+            t.splice(
+                x.lo,
+                x.hi,
+                &[
+                    T(if coin() { "let o__ = replace(&mut" } else { "replace(&mut" }),
+                    R(x.lo, k),
+                    T(","),
+                    R(k + 1, hi),
+                    T(");"),
+                ],
+            )
+        },
+        Argument => {
+            let (a, b) = (argument(t, s)?, argument(t, s)?);
+            if a.0 <= b.0 < a.1 || b.0 <= a.0 < b.1 { return None };
+            let known = binders(t, s, item_at(s, b.0)?);
+            t.splice(a.0, a.1, &[R(b.0, b.1)]);
+            mend(t, a.0, a.0 + b.1 - b.0, &known)
+        },
+        Attribute => attribute(t, s)?,
+        OpKind => {
+            let all: Buf<usize> = Buf::new();
+            for k in 0..t.len() { if is_kind(t.at(k)) && !t.is(k + 1, "{") { all.push(k) } };
+            let k = one(&all)?;
+            let to = one(&KINDS)?;
+            if t.is(k, to) { return None };
+            t.put(k, to.as_bytes())
+        },
+        Bound => bound(t, s)?,
+        Arms => {
+            let all: Buf<usize> = Buf::new();
+            for k in 0..t.len() -| 1 { if t.is_pair(k, "=>") { all.push(k + 2) } };
+            let (a, b) = (arm(t, s, one(&all)?), arm(t, s, one(&all)?));
+            let (a, b) = if a.0 < b.0 { (a, b) } else { (b, a) };
+            if b.0 <= a.1 { return None };
+            t.splice(a.0, b.1, &[R(b.0, b.1), R(a.1, b.0), R(a.0, a.1)])
+        },
+        Splice => {
+            let other = Shape::of(from)?;
+            let x = a_stmt(&other)?;
+            let y = a_stmt(s)?;
+            let text: Buf<u8> = Buf::new();
+            for k in x.lo..end(from, x) {
+                if !from.all[k].glued { text.push(b' ') };
+                text.extend_from_slice(from.at(k))
+            };
+            text.extend_from_slice(b";");
+            let at: Buf<Tok> = Buf::new();
+            t.lexed(&text, &mut at);
+            let n = at.len();
+            let rest: Buf<Tok> = Buf::from_slice(&t.all[y.lo..]);
+            t.all.truncate(y.lo);
+            t.all.append(&mut at);
+            t.all.append(&mut rest);
+            mend(t, y.lo, y.lo + n, &binders(from, &other, item_of(&other, x)))
+        },
+    };
+    Some(())
+}
+
+const KINDS: [Str; 6] = ["tail", "fallible", "raise", "terminal", "linear", "once"];
+
+fn is_kind(w: &[u8]) -> Bool {
+    KINDS.iter().any(|k| k.as_bytes() == w)
+}
+
+// `x` gets a guard: that ends a value of the item, or another statement of it.
+fn guard(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
+    let x = a_stmt(s)?;
+    let hi = end(t, x);
+    // The code that is there already is moved about: a guard goes.
+    if chance(0.3) {
+        for k in x.lo..hi {
+            if t.is(k, "on_abort") && t.is(k + 1, "{") {
+                t.splice(k, s.mate[k + 1] + 1, &[]);
+                return Some(())
+            }
+        }
+    };
+    let y = beside(s, x)?;
+    if is_let(t, y) || s.is_tail(t, y) { return None };
+    let ends = end(t, y);
+    if is_let(t, x) {
+        t.splice(hi, hi, &[T("on_abort {"), R(y.lo, ends), T("}")])
+    } else {
+        t.splice(x.lo, hi, &[T("{"), R(x.lo, hi), T("} on_abort {"), R(y.lo, ends), T("}")])
+    };
+    Some(())
+}
+
+// Before a statement the path may leave: by a throw, a `return`, a `break`, or a halt.
+fn leave(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
+    let x = a_stmt(s)?;
+    let i = item_of(s, x);
+    // `t.throw("m")`, `p.panic("m")` as the item says it.
+    let all: Buf<(usize, usize)> = Buf::new();
+    for k in i.lo..i.hi {
+        if t.is(k, "return") || t.is(k, "break") || t.is(k, "continue") {
+            let j = k + 1;
+            while j < i.hi && !t.is(j, ";") && t.kind(j) != Some(Kind::Close) { j = s.mate[j] + 1 };
+            all.push((k, j))
+        };
+        let throws = t.is(k + 1, ".") && t.is(k + 3, "(");
+        if throws && t.at(k + 2) is b"throw" | b"panic" | b"abort" | b"exit" {
+            all.push((k, s.mate[k + 3] + 1))
+        }
+    };
+    // Or by a capability of the item's that does.
+    for k in i.lo..i.hi {
+        if t.is(k + 1, ":") && t.at(k + 2) is b"Throw" | b"Panic" && !t.is(k + 3, "<") {
+            all.push((k, k + 1))
+        }
+    };
+    let (lo, hi) = one(&all)?;
+    if hi == lo + 1 && t.is(hi, ":") {
+        let how = if t.is(k_of(lo), "Throw") { ".throw(\"left\")" } else { ".panic(\"left\")" };
+        t.splice(x.lo, x.lo, &[T("if coin() {"), R(lo, hi), T(how), T("} else { () };")])
+    } else {
+        t.splice(x.lo, x.lo, &[T("if coin() {"), R(lo, hi), T("} else { () };")])
+    };
+    Some(())
+}
+
+// The effect of the capability parameter at `lo`.
+fn k_of(lo: usize) -> usize {
+    lo +% 2
+}
+
+// A name that stands for a type.
+fn a_type(t: &Toks, s: &Shape) -> Option<usize> with Random, Panic {
+    let (n, found) = (0usize, None);
+    for k in 1..t.len() {
+        if !t.is_word(k) || !t.at(k).first().is_some_and(|&c| is_ascii_uppercase(c)) { continue };
+        let before = t.at(k - 1);
+        if !(before is b":" | b">" | b"<" | b"," | b"&" | b"mut" | b"]") { continue };
+        if t.is(k + 1, "{") && !t.is(k - 1, ">") || t.is(k + 1, "(") || t.is_pair(k + 1, "=>") {
+            continue
+        };
+        n += 1;
+        if under(n) == 0 { found = Some(k) }
+    };
+    let _ = s;
+    found
+}
+
+fn borrow(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
+    let x = a_stmt(s)?;
+    let i = item_of(s, x);
+    let all: Buf<usize> = Buf::new();
+    for k in i.lo..i.hi {
+        if t.is(k, "&") && !t.is(k + 1, "{") || t.is(k, "*") && !t.is(k + 1, "=") { all.push(k) }
+    };
+    if chance(0.7) {
+        let k = one(&all)?;
+        if t.is(k, "*") {
+            t.splice(k, k + 1, &[])
+        } else if t.is(k + 1, "mut") {
+            if coin() { t.splice(k, k + 2, &[T("&")]) } else { t.splice(k, k + 2, &[]) }
+        } else {
+            t.splice(k, k + 1, &[T(if chance(0.7) { "&mut" } else { "" })])
+        };
+        return Some(())
+    };
+    let k = a_use(t, s, i, true)?;
+    let to = one(&["&", "&mut", "*", "&*", "&mut *"])?;
+    t.splice(k, k + 1, &[T(to), R(k, k + 1)]);
+    Some(())
+}
+
+// `let z = &x;` before a statement, which uses `z` where it used `x`, or later ones do.
+fn alias(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
+    let x = a_stmt(s)?;
+    let i = item_of(s, x);
+    let n = names(t, s, i, x.lo);
+    let w = one(&n.values)?;
+    // From here to the end of its block.
+    let to = s.blocks[usize::from(x.block)].close;
+    let all: Buf<usize> = Buf::new();
+    for k in &uses(t, i, w) { if x.lo <= *k < to { all.push(*k) } };
+    let k = one(&all)?;
+    let place = path(t, k);
+    let how = one(&["&", "&mut", "", "&mut *", "&*"])?;
+    let through = match how {
+        "" => "z__",
+        _ => if coin() { "*z__" } else { "z__" },
+    };
+    t.splice(
+        x.lo,
+        place.1,
+        &[T("let z__ ="), T(how), R(k, place.1), T(";"), R(x.lo, k), T(through)],
+    );
+    Some(())
+}
+
+// The place that starts at word `k`: it and the fields after it.
+fn path(t: &Toks, k: usize) -> (usize, usize) with Random, Panic {
+    let j = k + 1;
+    while t.is(j, ".")
+        && t.is_word(j + 1)
+        && !t.is(j + 2, "(")
+        && !t.is(j + 2, "[")
+        && chance(0.8)
+    {
+        j += 2
+    };
+    (k, j)
+}
+
+// The `=` of an assignment.
+fn assigned(t: &Toks, s: &Shape, x: Stmt) -> Option<usize> with Panic {
+    if is_let(t, x) { return None };
+    let k = x.lo;
+    while k < x.hi {
+        if t.is(k, "=") && !t.is_pair(k, "==") && !t.is_pair(k, "=>") { return Some(k) };
+        if t.is(k, "{") || t.is(k, "if") || t.is(k, "with") || t.is(k, "for") { return None };
+        k = s.mate[k] + 1
+    };
+    None
+}
+
+// A place of the item is written: with what an assignment of it writes, a number, or another place.
+fn write(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
+    let x = a_stmt(s)?;
+    let i = item_of(s, x);
+    if chance(0.4) {
+        // One that is written somewhere already, there again.
+        let (n, found) = (0usize, None);
+        for y in &s.stmts {
+            if y.lo < i.lo || i.hi < y.hi || y.lo == x.lo { continue };
+            if assigned(t, s, *y).is_some() {
+                n += 1;
+                if under(n) == 0 { found = Some(*y) }
+            }
+        };
+        let y = found?;
+        let known = binders(t, s, i);
+        let n = end(t, y) - y.lo;
+        t.splice(x.lo, x.lo, &[R(y.lo, end(t, y)), T(";")]);
+        mend(t, x.lo, x.lo + n, &known);
+        return Some(())
+    };
+    let n = names(t, s, i, x.lo);
+    let k = one(&uses(t, i, one(&n.values)?))?;
+    let to = path(t, k);
+    let star = if chance(0.4) { "*" } else { "" };
+    if chance(0.6) {
+        t.splice(
+            x.lo,
+            x.lo,
+            &[T(star), R(to.0, to.1), T(one(&["= 9;", "= 9u8;", "= 0usize;", "= &9;"])?)],
+        )
+    } else {
+        let v = argument_of(t, s, i)?;
+        t.splice(x.lo, x.lo, &[T(star), R(to.0, to.1), T("="), R(v.0, v.1), T(";")])
+    };
+    Some(())
+}
+
+fn argument(t: &Toks, s: &Shape) -> Option<(usize, usize)> with Random, Panic {
+    let x = a_stmt(s)?;
+    argument_of(t, s, item_of(s, x))
+}
+
+// One of the arguments of a call in item `i`, or of what is in round brackets there.
+fn argument_of(t: &Toks, s: &Shape, i: Item) -> Option<(usize, usize)> with Random, Panic {
+    let (n, found) = (0usize, None);
+    for o in i.lo + 1..i.hi {
+        if !t.is(o, "(") || t.is(o - 1, "fn") { continue };
+        let (lo, k) = (o + 1, o + 1);
+        let c = s.mate[o];
+        while lo < c {
+            while k < c && !t.is(k, ",") { k = s.mate[k] + 1 };
+            // A parameter is no argument.
+            if lo < k && !(t.is(lo + 1, ":") && !t.is_pair(lo + 1, "::")) {
+                n += 1;
+                if under(n) == 0 { found = Some((lo, k)) }
+            };
+            k += 1;
+            lo = k
+        }
+    };
+    found
+}
+
+// Of a struct or an enum, of a handler, and of a type parameter.
+const OF_DATA: [Str; 6] = ["forget", "destruct", "linear", "copy", "fix", "affine"];
+const OF_HANDLER: [Str; 5] = ["shared", "strict", "cross", "fix", "destruct"];
+const OF_PARAM: [Str; 7] = ["forget", "destruct", "linear", "copy", "portable", "fix", "owned"];
+
+// What a declaration says of its values, its handlers or its type parameters is taken away, changed or
+// added to; or a handler's field is one its clauses write, or no more.
+fn attribute(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
+    let i = one(&s.items)?;
+    if t.is(i.name + 1, "<") && chance(0.5) {
+        // After a parameter's `:`.
+        let ends: Buf<usize> = Buf::new();
+        let k = i.name + 2;
+        while k < i.hi && !t.is(k, ">") {
+            if t.is(k, ":") && !t.is(k + 1, "region") { ends.push(k + 1) };
+            k = s.mate[k] + 1
+        };
+        let k = one(&ends)?;
+        return says(t, k, &OF_PARAM)
+    };
+    let all = match i.kind {
+        Struct | Enum => &OF_DATA[..],
+        Handler => &OF_HANDLER[..],
+        _ => return None,
+    };
+    if i.kind is ItemKind::Handler && chance(0.4) {
+        // `mut` before a field.
+        let k = i.name;
+        while k < i.hi && !t.is(k, "(") && !t.is(k, "for") { k = s.mate[k] + 1 };
+        if !t.is(k, "(") { return None };
+        let fields: Buf<usize> = Buf::new();
+        for j in k + 1..s.mate[k] {
+            if t.is(j, ":") && (t.at(j - 2) is b"mut" | b"(" | b",") { fields.push(j - 1) }
+        };
+        let j = one(&fields)?;
+        if t.is(j - 1, "mut") { t.splice(j - 1, j, &[]) } else { t.splice(j, j, &[T("mut")]) };
+        return Some(())
+    };
+    // To its brace, whose attributes are the last words before.
+    let o = i.name;
+    while o < i.hi && !t.is(o, "{") { o = s.mate[o] + 1 };
+    let k = o;
+    while i.lo < k && all.iter().any(|a| t.is(k - 1, *a)) { k -= 1 };
+    if k == o {
+        if !(i.kind is ItemKind::Handler) { return None };
+        t.splice(o, o, &[T(one(all)?)]);
+        return Some(())
+    };
+    says(t, k + under(o - k), all)
+}
+
+// The word of `all` at `k`, or what is there, becomes another, goes, or gets one beside it.
+fn says(t: &mut Toks, k: usize, all: &[Str]) -> Option<Unit> with Random, Alloc, Panic {
+    let to = one(all)?;
+    if t.is(k, to) { return None };
+    let is = all.iter().any(|a| t.is(k, *a));
+    match under(3) {
+        0 if is => t.put(k, to.as_bytes()),
+        1 if is && all.iter().any(|a| t.is(k + 1, *a) || t.is(k - 1, *a)) => t.splice(
+            k,
+            k + 1,
+            &[],
+        ),
+        _ => {
+            let at = if is { k + 1 } else { k };
+            if t.is(at, to) { return None };
+            t.splice(at, at, &[T(to)])
+        },
+    };
+    Some(())
+}
+
+const BOUNDS: [Str; 11] = [
+    "any",
+    "unpinned",
+    "quiet",
+    "local",
+    "terminates",
+    "movable",
+    "forget",
+    "shared",
+    "portable",
+    "migrates",
+    "cross",
+];
+
+// A capability parameter's bound is taken from, added to or changed, and an op's `keep`.
+fn bound(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
+    let ends: Buf<usize> = Buf::new();
+    let words: Buf<usize> = Buf::new();
+    for o in 0..t.len() {
+        if !t.is(o, "[") || !t.is(o + 2, ":") { continue };
+        let c = s.mate[o];
+        let k = o + 1;
+        while k < c {
+            if t.is(k, ",") { ends.push(k) };
+            if BOUNDS.iter().any(|b| t.is(k, *b)) { words.push(k) };
+            k = s.mate[k] + 1
+        };
+        ends.push(c)
+    };
+    if coin() {
+        if let Some(k) = one(&words) {
+            if coin() { t.splice(k, k + 1, &[]) } else { t.put(k, one(&BOUNDS)?.as_bytes()) };
+            return Some(())
+        }
+    };
+    let k = one(&ends)?;
+    t.splice(k, k, &[T(one(&BOUNDS)?)]);
+    Some(())
+}
+
+// The body of the arm whose `=>` ends before `lo`.
+fn arm(t: &Toks, s: &Shape, lo: usize) -> (usize, usize) with Panic {
+    let k = lo;
+    while k < t.len() && !t.is(k, ",") && t.kind(k) != Some(Kind::Close) { k = s.mate[k] + 1 };
+    (lo, k)
+}

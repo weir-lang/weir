@@ -1,0 +1,214 @@
+// Many programs judged at once, as one program that has the prelude and std once: each stands beside
+// the others with names of its own (`Toks::write`) and is entered at a `#[test]`.
+//
+// What the checker says of one does not hang on those beside it, or it is wrong; so whatever is found
+// here is found again of the program alone before it is told.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast::{Item, Program};
+use check::evaluated::{Evaluated};
+use check::program::{check_knowing};
+use check::report::{Report, Rule};
+use elab::heads::{Heads};
+use front::{parsed, placed_after};
+use fuzz::shelf::{Shelf, elaborated};
+use fuzz::verdict::{Fell, SEARCH, Silent, Verdict, came_to};
+use interp::compile::{compile_tests};
+use interp::explore::{Search, explore};
+use interp::trees::{Trees};
+use interp::world::{Nowhere};
+use many::{Alone};
+use place::{Places};
+use refuse::{Refuse};
+
+// Keeps the rule and the place of each fault.
+handler Faults(to: &mut Buf<(Rule, u32)>) for Report with Alloc {
+    fallible fn tells(rule, at, _say) {
+        self.to.push((rule, at))
+    }
+    fallible fn wrong(rule, at) {
+        self.to.push((rule, at))
+    }
+    fallible fn unit(_name) {}
+    fallible fn pass() {}
+    fallible fn believes(_what, _at, _say) {}
+    fallible fn naming(_on) {}
+    tail fn hears() {
+        false
+    }
+    tail fn reported() {
+        self.to.len()
+    }
+    tail fn nth_report(i) {
+        self.to.as_slice().get(i).copied()
+    }
+}
+
+// Which programs have a form that is not judged, by the end of the unit's name; `lost`: one of none.
+handler Gaps(of: &mut Buf<usize>, mut lost: &mut Bool) for Refuse -> Bool with Alloc {
+    fn outside(_what, unit) {
+        let nth = unit.rsplit_once(b'_').and_then(|(_, n)| n.parse_usize().ok());
+        match nth {
+            Some(k) => self.of.push(k),
+            None => *self.lost = true,
+        }
+    }
+    fn stop() {
+        false
+    }
+}
+
+fn none() -> Program with Alloc {
+    Program { uses: Buf::new(), items: Buf::new(), places: Places::new() }
+}
+
+fn reads(text: &[u8]) -> Bool with Alloc, Panic {
+    let read = with Silent { Some(parsed(text)) };
+    read.is_some()
+}
+
+// Programs as one, and which of them each place is of.
+struct Joined {
+    prog: Program,
+    // Of the surface: where each one's text starts in the one text. Empty for Core W, where each is a
+    // file of its own.
+    starts: Buf<u32>,
+}
+
+impl Joined {
+    // Whose place `at` is; `None` for one of std's.
+    fn whose(&self, at: u32) -> Option<usize> with Panic {
+        let p = self.prog.places.get(at)?;
+        owner(&self.starts, p.file, p.lo)
+    }
+}
+
+fn owner(starts: &Buf<u32>, file: u32, lo: u32) -> Option<usize> with Panic {
+    if starts.is_empty() { return Some(usize::from(file)) };
+    if file != 0 { return None };
+    Some(starts.partition_point(|&s| s <= lo) - 1)
+}
+
+// Those of `texts` that are programs, as one; the others are told to `said`.
+fn of_core(texts: &[Buf<u8>], said: &mut Buf<Option<Verdict>>) -> Joined with Alloc, Panic {
+    let p = none();
+    for t in texts, k in 0u32.. {
+        if !reads(t) {
+            said[k] = Some(Verdict::Unread);
+            continue
+        };
+        let places = replace(&mut p.places, Places::new());
+        let read = with Silent { Some(placed_after(t, k, places)) };
+        let Program { items, places, .. } = read ?? none();
+        p.items.append(&mut items);
+        p.places = places
+    };
+    Joined { prog: p, starts: Buf::new() }
+}
+
+// The same of texts of the surface. One that the elaborator finds a fault in goes, and the others are
+// elaborated again.
+fn of_surface(
+    texts: &[Buf<u8>],
+    std: &Shelf,
+    said: &mut Buf<Option<Verdict>>,
+) -> Option<Joined> with Lock portable, Alloc {alloc: tail} portable, Panic portable {
+    for _ in 0..3 {
+        let (all, starts): (Buf<u8>, Buf<u32>) = (Buf::new(), Buf::new());
+        for t in texts, v in &*said {
+            starts.push(all.len().wrap::<u32>());
+            if v.is_none() { all.extend_from_slice(t) };
+            all.push(b'\n')
+        };
+        match elaborated(&all, std) {
+            Ok(p) => {
+                // Each `main` is entered as a test is.
+                for i in &mut p.items {
+                    if let Item::Fn(d) = i {
+                        if d.name.as_bytes().starts_with(b"main_") { d.test = true }
+                    }
+                };
+                return Some(Joined { prog: p, starts })
+            },
+            Err(at) => {
+                if at.is_empty() { return None };
+                for &(file, lo) in &at {
+                    let k = owner(&starts, file, lo)?;
+                    said[k] = Some(Verdict::Unread)
+                }
+            },
+        }
+    };
+    None
+}
+
+// What becomes of each of `texts`, the `k`th written as the `k`th, of the surface where `std` is there;
+// `None` where that takes a run of it alone. `blind`: the rule that the checker has not.
+pub fn together(
+    texts: &[Buf<u8>],
+    std: Option<&Shelf>,
+    blind: Option<Rule>,
+) -> Buf<Option<Verdict>> with Lock portable, Alloc {alloc: tail} portable, Panic quiet portable {
+    let said: Buf<Option<Verdict>> = Buf::with_capacity(texts.len());
+    for _ in texts { said.push(None) };
+    let j = match std {
+        None => of_core(texts, &mut said),
+        Some(s) => of_surface(texts, s, &mut said) ?? return said,
+    };
+    let faults: Buf<(Rule, u32)> = Buf::new();
+    let (gaps, lost) = (Buf::new(), false);
+    // A `main` stands here as a test, which answers nothing: that this one does is no fault.
+    let answers: HashSet<u32> = HashSet::new();
+    for i in &j.prog.items {
+        if let Item::Fn(d) = i {
+            if d.test {
+                answers.insert(d.ret_line);
+            }
+        }
+    };
+    let e = Evaluated::new();
+    let went = with Fell {
+        with Gaps(&mut gaps, &mut lost) {
+            with Faults(&mut faults);
+            with Alone;
+            check_knowing(&mut j.prog, &mut Heads::none(), &mut e);
+            true
+        };
+        Ok(())
+    };
+    // Who made the checker fall is found by itself.
+    if went.is_err() || lost { return said };
+    let alone: Buf<Bool> = Buf::new();
+    alone.resize(texts.len(), false);
+    for &k in &gaps { if k < alone.len() { alone[k] = true } };
+    for w in &e.wanted { if let Some(k) = j.whose(w.line) { alone[k] = true } };
+    for &(rule, at) in &faults {
+        if Some(rule) == blind || rule == Rule::Root && answers.contains(&at) { continue };
+        let k = j.whose(at) ?? return said;
+        let lo = j.prog.places.get(at).map(|p| p.lo) ?? 0;
+        let from = j.starts.as_slice().get(k).copied() ?? 0;
+        if said[k].is_none() { said[k] = Some(Verdict::Refused(rule, lo -% from)) }
+    };
+    let items = replace(&mut j.prog.items, Buf::new());
+    items.retain(|i| j.whose(i.line()).is_none_or(|k| said[k].is_none() && !alone[k]));
+    let entries: Buf<usize> = Buf::new();
+    for i in &items {
+        if let Item::Fn(d) = i {
+            if d.test { if let Some(k) = j.whose(d.line) { entries.push(k) } }
+        }
+    };
+    if entries.is_empty() { return said };
+    j.prog.items = items;
+    let Joined { prog, .. } = j;
+    let trees = Trees::new(Heads::none(), prog);
+    let code = compile_tests(&mut trees);
+    {
+        with Alone;
+        with Nowhere;
+        for &k in &entries, start in 0usize.. {
+            let ex = explore(&code, Search { start, ..SEARCH });
+            said[k] = Some(came_to(&ex, &trees.prog))
+        }
+    };
+    said
+}

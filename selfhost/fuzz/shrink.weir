@@ -1,0 +1,129 @@
+// A program made shorter while what is asked of it stays so: whole items go, then statements, then what
+// is around them, then what expressions have in them, until none can. It reads tokens and brackets
+// alone, so it takes a program of either syntax, whoever wrote it.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use fuzz::tokens::{ItemKind, Kind, Part, Shape, Toks};
+
+// An edit that may leave less: tokens `lo..hi` become `to`.
+struct Cut: copy {
+    lo: usize,
+    hi: usize,
+    to: To,
+}
+
+enum To: copy {
+    Gone,
+    Text(Str),
+    Part(usize, usize),
+}
+
+// `t`, as short as it gets in at most `tries` questions, `holds` being asked of each step.
+pub fn shrink(t: &Toks, tries: usize, holds: fn(&Toks) -> Bool) -> Toks with Alloc, Panic {
+    let best = t.clone();
+    let left = tries;
+    loop {
+        let before = best.len();
+        for pass in 0..5 {
+            // Several at once first, then one by one, the last first: what uses a thing comes after it.
+            let some = 8usize;
+            while 0 < some {
+                let k = 0usize;
+                loop {
+                    let Some(s) = Shape::of(&best) else { break };
+                    let all = cuts(&best, &s, pass);
+                    if all.len() <= k { break };
+                    if left == 0 { return best };
+                    left -= 1;
+                    let next = best.clone();
+                    let (n, bound) = (0usize, next.len() + 1);
+                    // From the end on, each before the last one made.
+                    while n < some && k + n < all.len() {
+                        let c = all[all.len() - 1 - k - n];
+                        n += 1;
+                        if bound < c.hi || c.hi <= c.lo { continue };
+                        match c.to {
+                            Gone => next.splice(c.lo, c.hi, &[]),
+                            Text(s) => next.splice(c.lo, c.hi, &[Part::T(s)]),
+                            Part(a, b) => next.splice(c.lo, c.hi, &[Part::R(a, b)]),
+                        };
+                        bound = c.lo
+                    };
+                    if next.len() < best.len() && holds(&next) { best = next } else { k += some }
+                };
+                some = some / 4
+            }
+        };
+        if before <= best.len() { return best }
+    }
+}
+
+// What pass `pass` may try of `t`, in the order of the text.
+fn cuts(t: &Toks, s: &Shape, pass: Int) -> Buf<Cut> with Alloc, Panic {
+    let out: Buf<Cut> = Buf::new();
+    match pass {
+        0 => for i in &s.items {
+            if !t.is(i.name, "main") { out.push(Cut { lo: i.lo, hi: i.hi, to: To::Gone }) }
+        },
+        1 => for x in &s.stmts {
+            if !s.is_tail(t, *x) { out.push(Cut { lo: x.lo, hi: x.hi, to: To::Gone }) }
+        },
+        // What is around a block goes, or one of two branches does.
+        2 => for b in &s.blocks {
+            for x in &s.stmts {
+                if !(x.lo < b.open && b.open < x.hi) { continue };
+                let tail = !t.is(x.hi - 1, ";");
+                let last = if tail { x.hi } else { x.hi - 1 };
+                let outer = !s.stmts.iter().any(|y| x.lo < y.lo && y.lo < b.open && b.open < y.hi);
+                if !outer || t.is(x.lo, "let") { continue };
+                out.push(Cut { lo: x.lo, hi: last, to: To::Part(b.open + 1, b.close) })
+            }
+        },
+        // A clause of a handler, an op of an effect, a field, an argument of all there are.
+        3 => for i in &s.items {
+            if !(i.kind is ItemKind::Handler
+                | ItemKind::Effect
+                | ItemKind::Struct
+                | ItemKind::Enum) {
+                continue
+            };
+            let k = i.lo;
+            while k < i.hi && !t.is(k, "{") { k = s.mate[k] + 1 };
+            if i.hi <= k { continue };
+            let (lo, j) = (k + 1, k + 1);
+            while j < s.mate[k] {
+                let brace = t.is(j, "{") && i.kind is ItemKind::Handler;
+                j = s.mate[j] + 1;
+                if brace || t.is(j - 1, ";") || t.is(j - 1, ",") || j == s.mate[k] {
+                    out.push(Cut { lo, hi: j, to: To::Gone });
+                    lo = j
+                }
+            }
+        },
+        // Smaller expressions.
+        _ => for k in 0..t.len() {
+            if t.is(k, "coin") && t.is(k + 1, "(") {
+                out.push(Cut { lo: k, hi: k + 3, to: To::Text("true") });
+                out.push(Cut { lo: k, hi: k + 3, to: To::Text("false") })
+            } else if t.is_pair(k, "+%") || t.is_pair(k, "-%") || t.is_pair(k, "*%") {
+                // The operand after it goes with it.
+                let j = k + 2;
+                while j < t.len() && (t.is(j, "*") || t.is(j, "&")) { j += 1 };
+                j += 1;
+                while j < t.len()
+                    && (t.is(j, ".")
+                        || t.kind(j - 1) != Some(Kind::Open) && t.is(j, "(")
+                        || t.is(j, "["))
+                {
+                    j = if t.is(j, ".") { j + 2 } else { s.mate[j] + 1 }
+                };
+                if j <= t.len() { out.push(Cut { lo: k, hi: j, to: To::Gone }) }
+            } else if t.is(k, "on_abort") && t.is(k + 1, "{") {
+                out.push(Cut { lo: k, hi: s.mate[k + 1] + 1, to: To::Gone })
+            } else if t.is(k, "(") && k + 2 < s.mate[k] && 0 < k && !t.is_word(k - 1) {
+                out.push(Cut { lo: k, hi: s.mate[k] + 1, to: To::Text("0") })
+            }
+        },
+    };
+    out
+}

@@ -1,0 +1,87 @@
+// The checker as mutants::worker asks it: what it says of a `.w` file is the rules broken and their lines,
+// as a case's header writes them (docs/corpus.md), and how much of it is not judged.
+//
+//   mutants build selfhost/mutants/of_check.weir … (selfhost/mutants.weir)
+use std::buf::{Buf};
+use std::string::{String, append_fmt};
+use ast::{Program};
+use check::items::{rooted};
+use check::program::{check_knowing};
+use check::report::{Found, Kept, Rule};
+use elab::cx;
+use elab::heads::{Heads, bodies_kept, heads};
+use elab::lose::{Every};
+use entry::{Here};
+use front::{placed};
+use many::{Alone};
+use mutants::worker::{serve};
+use parse::{Diag};
+use place::{Sources};
+use refuse::{Refuse};
+use rounds;
+
+handler Unparsed for Diag -> Bool {
+    fallible fn error(_lo, _hi, _msg) {}
+    fn stop() {
+        false
+    }
+}
+
+handler Unjudged(mut count: &mut usize) for Refuse -> Bool {
+    fn outside(_what, _unit) {
+        *self.count +%= 1
+    }
+    fn stop() {
+        true
+    }
+}
+
+fn main() -> ExitCode with Sys, Env, Lock, Alloc, Panic, Stdout, Stderr {
+    with Alone;
+    serve(|path, text, out| judged(path, text, out))
+}
+
+fn judged(path: &[u8], text: Buf<u8>, out: &mut Buf<u8>) with
+    many::Many,
+    Sys portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    let texts = Sources::new();
+    texts.add(String::from_utf8_lossy(path), text, false);
+    let whole: Option<Program> = None;
+    with Unparsed {
+        whole = Some(placed(&texts.at(0).text, 0));
+        true
+    };
+    let Some(prog) = whole else { return out.extend_from_slice(b"unread") };
+    let left: usize = 0;
+    let told: Buf<Found> = Buf::new();
+    with Unjudged(&mut left) {
+        with Here("");
+        with Every;
+        let std = if prog.uses.is_empty() {
+            Heads::none()
+        } else {
+            heads(&mut cx::Cx::new(), &prog.uses)
+        };
+        told = rounds::judged(
+            &mut prog,
+            &mut std,
+            &rounds::library(&texts),
+            |p, lines| rounds::ran(p, lines, |p| {
+                bodies_kept(&mut cx::Cx::new(), &p.uses, &mut Buf::new())
+            }),
+            |p, std, e| check_knowing(p, std, e),
+        );
+        with Kept(&mut told, 0, false) { rooted(&prog) };
+        true
+    };
+    let wrongs: Buf<(u32, Rule)> = Buf::new();
+    for f in &told { wrongs.push((prog.places.get(f.at).map(|p| texts.loc(p).line) ?? 1, f.rule)) };
+    wrongs.sort_by_key(|w| (w.0, w.1.ordinal()));
+    wrongs.dedup_by_key(|w| (w.0, w.1));
+    for (line, rule) in &wrongs { append_fmt(&mut *out, f"{rule.name()} @{line}\n") };
+    if left != 0 { append_fmt(&mut *out, f"{left} not judged\n") }
+}

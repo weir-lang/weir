@@ -1,0 +1,318 @@
+// The end of a run that is in the program built with its mutants: it judges cases with no mutant on, to
+// say which mutants each reaches, and with one on, to say whether what it answers changes. It is asked by
+// mutants::sweep, a process for a few mutants, since one may end the process it runs in: a panic, a
+// fault, or more steps than its case has (mutants::live).
+//
+//   <program> record <mutants> <cases> <from> <to>
+//   <program> run <mutants> <cases> <reach> <numbers> <from> <to> <steps> <table> <results>
+//   <program> show <mutant> <case>
+//   <program> shrink <mutant> <case>
+//
+// `cases` is a file of paths, a line each, `numbers` one of mutants; `from` and `to` are lines of either.
+// `table` says of each mutant what it is and `results` what others came to (mutants::sweep).
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::env::{args};
+use std::fs::{Blocking, named};
+use std::map::{HashMap};
+use std::string::{eprintln, println};
+use std::wire::{Cursor, put_u64_le};
+use mutants::shrink::{shrunk};
+use mutants::live::{MOST, alarm, begin, confine, is_met, left, record};
+
+// What a case without an end is stopped after, and what every run may go past its case's own steps by.
+const MOST_STEPS: u64 = 400_000_000;
+const SPARE: u64 = 100_000;
+
+// What a run of a case that is being shrunk may take.
+const SHRINKS: u64 = 3_000_000;
+
+// How many seconds of its own a run may take, and how much memory a process.
+const SECONDS: i64 = 6;
+const ROOM: u64 = 2 << 30;
+
+// How many of the cases that last caught a mutant are tried first.
+const KILLERS: usize = 96;
+
+// What a case is known by before a mutant is on: what it answers, in how many steps, and a bit for each
+// mutant it reaches. A case that does not end has no steps.
+pub struct Row {
+    pub steps: u64,
+    pub answer: u64,
+}
+
+// The bytes of a case in the file of what the cases reach, for `n` mutants.
+pub fn width(n: usize) -> usize {
+    16 +| (n / 8 +| 1)
+}
+
+pub fn read(path: &[u8]) -> Option<Buf<u8>> with Sys portable, Alloc portable {
+    with Blocking;
+    let (d, rest) = named(path).ok()?;
+    d.read_all(rest).ok()
+}
+
+pub fn lines(text: &[u8]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for l in text.lines() { if !l.is_empty() { out.push(Buf::from_slice(l)) } };
+    out
+}
+
+// FNV-1a.
+fn hash(b: &[u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &c in b { h = (h ^ u64::from(c)) *% 0x100_0000_01b3 };
+    h
+}
+
+struct Worker {
+    cases: Buf<Buf<u8>>,
+    // Of each case, `width` bytes a case.
+    reach: Buf<u8>,
+    width: usize,
+    // The cases that end, the shortest first.
+    order: Buf<usize>,
+    killers: Buf<usize>,
+    // Of each mutant its function and its module, by their names, and by either the cases that caught
+    // another of its mutants.
+    of: Buf<(usize, usize)>,
+    caught: Buf<Buf<usize>>,
+    out: Buf<u8>,
+}
+
+// A number for each function and each module of `table`, of each mutant, and how many there are.
+fn families(table: &[u8]) -> (Buf<(usize, usize)>, usize) with Alloc {
+    let ids: HashMap<Buf<u8>, usize> = HashMap::new();
+    let of: Buf<(usize, usize)> = Buf::new();
+    // Mutants are numbered from 1.
+    of.push((0, 0));
+    for l in table.lines() {
+        let words = l.split(b'\t');
+        let (_, _) = (words.next(), words.next());
+        let module = (words.next() ?? b"").split(b':').next() ?? b"";
+        let unit = Buf::from_slice(module);
+        unit.push(b':');
+        unit.extend_from_slice(words.next() ?? b"");
+        let unit = *ids.get_or_insert(unit, ids.len());
+        of.push((unit, *ids.get_or_insert(Buf::from_slice(module), ids.len())))
+    };
+    (of, ids.len())
+}
+
+fn steps_of(reach: &[u8], width: usize, k: usize) -> Row with Panic {
+    let c = Cursor::new(&reach[k * width..]);
+    Row {
+        steps: c.get_u64_le().expect("a whole row"),
+        answer: c.get_u64_le().expect("a whole row"),
+    }
+}
+
+fn number(words: &[Buf<u8>], i: usize) -> usize with Panic {
+    words[i].as_bytes().parse_usize().ok().expect("a number")
+}
+
+// What the program built with its mutants does; `judge` appends to a text all that is asked of the case at
+// a path, whose text it is given, the same each time.
+pub fn serve(judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) -> ExitCode with
+    Sys portable,
+    Env,
+    Alloc portable,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    confine(ROOM);
+    let words = args();
+    let what = if words.is_empty() { b"" } else { words[0].as_bytes() };
+    match what {
+        b"record" if words.len() == 5 => recorded(&words, judge),
+        b"run" if words.len() == 10 => ran(&words, judge),
+        b"show" if words.len() == 3 => {
+            begin(u32::try_from(number(&words, 1)).expect("a mutant"), MOST_STEPS);
+            let out: Buf<u8> = Buf::new();
+            judge(&words[2], read(&words[2]).expect("the case"), &mut out);
+            println(f"{&out[..]}")
+        },
+        b"shrink" if words.len() == 3 => shrink(&words, judge),
+        _ => {
+            eprintln("usage: <program> record <mutants> <cases> <from> <to>");
+            return ExitCode::from(2)
+        },
+    };
+    ExitCode::SUCCESS
+}
+
+fn recorded(words: &[Buf<u8>], judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) with
+    Sys portable,
+    Alloc portable,
+    Panic,
+    Stdout,
+{
+    let mutants = number(words, 1);
+    if MOST <= mutants { Panic.panic("more mutants than mutants::live has room for") };
+    let cases = lines(&read(&words[2]).expect("the cases")[..]);
+    let out: Buf<u8> = Buf::new();
+    let row: Buf<u8> = Buf::new();
+    for k in number(words, 3)..min(number(words, 4), cases.len()) {
+        record(MOST_STEPS);
+        out.clear();
+        judge(&cases[k], read(&cases[k]).expect("a case"), &mut out);
+        let steps = MOST_STEPS -% left();
+        begin(0, MOST_STEPS);
+        row.clear();
+        put_u64_le(&mut row, steps);
+        put_u64_le(&mut row, hash(&out));
+        for i in 0..mutants / 8 + 1 {
+            let b = 0u8;
+            for j in 0..8 { if is_met(i * 8 + j) { b |= 1u8 << j } };
+            row.push(b)
+        };
+        Stdout.write_bytes(&row)
+    }
+}
+
+fn ran(words: &[Buf<u8>], judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) with
+    Sys portable,
+    Alloc portable,
+    Panic,
+    Stdout,
+{
+    let width = width(number(words, 1));
+    let cases = lines(&read(&words[2]).expect("the cases")[..]);
+    let reach = read(&words[3]).expect("what the cases reach");
+    let numbers = lines(&read(&words[4]).expect("the mutants")[..]);
+    let order: Buf<usize> = Buf::new();
+    for k in 0..cases.len() { if steps_of(&reach, width, k).steps != 0 { order.push(k) } };
+    order.sort_by_key(|k| steps_of(&reach, width, *k).steps);
+    let (of, n) = families(&read(&words[8]).expect("the table")[..]);
+    let caught: Buf<Buf<usize>> = Buf::new();
+    caught.resize_with(n, || Buf::new());
+    let results = read(&words[9]) ?? Buf::new();
+    for l in results.as_slice().lines() {
+        let words = l.split(b' ');
+        if words.next() != Some(b"c") { continue };
+        let id = words.next().and_then(|w| w.parse_usize().ok()) ?? continue;
+        let k = words.next().and_then(|w| w.parse_usize().ok()) ?? continue;
+        if of.len() <= id || cases.len() <= k { continue };
+        let (unit, module) = of[id];
+        for f in [unit, module] { if !caught[f].contains(&k) { caught[f].push(k) } }
+    };
+    let w = Worker { cases, reach, width, order, killers: Buf::new(), of, caught, out: Buf::new() };
+    let most = u64::try_from(number(words, 7)).expect("steps");
+    for i in number(words, 5)..min(number(words, 6), numbers.len()) {
+        let id = number(&numbers, i);
+        println(f"m {id}");
+        w.mutant(id, most, judge);
+        alarm(0)
+    }
+}
+
+// The first word of each line of an answer.
+fn classes(answer: &[u8]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for l in answer.lines() { out.push(Buf::from_slice(l.split(b' ').next() ?? b"")) };
+    out
+}
+
+// Prints the least of a case that a mutant still answers otherwise, and that is told nothing of a kind
+// the case is not. Each that is less than the one before is printed, after a line `=`: the mutant may end
+// the process.
+fn shrink(words: &[Buf<u8>], judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) with
+    Sys portable,
+    Alloc portable,
+    Panic,
+    Stdout,
+{
+    let id = u32::try_from(number(words, 1)).expect("a mutant");
+    let path = words[2].as_bytes();
+    let text = read(path).expect("the case");
+    let (own, other): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    begin(0, MOST_STEPS);
+    judge(path, text.clone(), &mut own);
+    let had = classes(&own);
+    shrunk(text, |t| {
+        own.clear();
+        begin(0, MOST_STEPS);
+        judge(path, Buf::from_slice(t), &mut own);
+        if classes(&own).iter().any(|c| !had.contains(c)) { return false };
+        other.clear();
+        begin(id, SHRINKS);
+        alarm(SECONDS);
+        judge(path, Buf::from_slice(t), &mut other);
+        alarm(0);
+        begin(0, MOST_STEPS);
+        if own.as_slice() == other.as_slice() { return false };
+        println(f"=\n{t}");
+        true
+    });
+}
+
+impl Worker {
+    fn reaches(&self, k: usize, id: usize) -> Bool with Panic {
+        self.reach[k * self.width + 16 + id / 8] >> (id % 8).wrap::<u32>() & 1 != 0
+    }
+
+    // Tries the cases that reach mutant `id` until one answers otherwise, or they took `most` steps.
+    fn mutant(&mut self, id: usize, most: u64, judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) with
+        Sys portable,
+        Alloc portable,
+        Panic,
+        Stdout,
+    {
+        let all: Buf<usize> = Buf::new();
+        let is_taken: Buf<Bool> = Buf::new();
+        is_taken.resize(self.cases.len(), false);
+        let (unit, module) = self.of[id];
+        for of in [&self.caught[unit], &self.killers, &self.caught[module]] {
+            for &k in of {
+                if is_taken[k] || !self.reaches(k, id) { continue };
+                is_taken[k] = true;
+                all.push(k)
+            }
+        };
+        let rest: Buf<usize> = Buf::new();
+        for &k in &self.order { if !is_taken[k] && self.reaches(k, id) { rest.push(k) } };
+        // The shortest of them, and between two one from anywhere.
+        let n = rest.len();
+        let taken: Buf<Bool> = Buf::new();
+        taken.resize(n, false);
+        let hop = n * 5 / 8 + 1;
+        let far = n / 2;
+        for i in 0..n {
+            for at in [i, far] {
+                if n <= at || taken[at] { continue };
+                taken[at] = true;
+                all.push(rest[at])
+            };
+            far = (far + hop) % n
+        };
+        if all.is_empty() {
+            println(f"n {id}");
+            return
+        };
+        let spent = 0u64;
+        for &k in &all, tried in 1.. {
+            let row = steps_of(&self.reach, self.width, k);
+            begin(u32::try_from(id).expect("a mutant"), row.steps *| 8 +| SPARE);
+            alarm(SECONDS);
+            self.out.clear();
+            judge(&self.cases[k], read(&self.cases[k]).expect("a case"), &mut self.out);
+            begin(0, u64::MAX);
+            spent +|= row.steps;
+            if hash(&self.out) != row.answer {
+                println(f"c {id} {k} {tried} {all.len()}");
+                if let Some(at) = self.killers.iter().position(|x| *x == k) {
+                    self.killers.remove(at);
+                };
+                self.killers.insert(0, k);
+                self.killers.truncate(KILLERS);
+                return
+            };
+            if most <= spent {
+                println(f"s {id} {tried} {all.len()}");
+                return
+            }
+        };
+        println(f"s {id} {all.len()} {all.len()}")
+    }
+}

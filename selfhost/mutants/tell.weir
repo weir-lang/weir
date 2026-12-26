@@ -1,0 +1,120 @@
+// What a sweep found, by module and by rule, and the mutants that no case told from the program.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String, eprintln, println};
+use mutants::sweep::{number_of};
+use mutants::worker::{lines};
+use tool::files::{Files, join, read_text};
+
+// How many mutants came to each end.
+struct Ends: forget copy {
+    caught: usize = 0,
+    // Of those caught, the ones that ended the program: a panic, a fault, no end.
+    halted: usize = 0,
+    survived: usize = 0,
+    // Survivors that change nothing the cases could show, each recorded with why.
+    known: usize = 0,
+    never: usize = 0,
+    left: usize = 0,
+}
+
+impl Ends {
+    fn all(self) -> usize {
+        self.caught +| self.survived +| self.known +| self.never +| self.left
+    }
+
+    fn add(&mut self, how: u8) {
+        match how {
+            b'c' => self.caught +|= 1,
+            b'h' => {
+                self.caught +|= 1;
+                self.halted +|= 1
+            },
+            b's' => self.survived +|= 1,
+            b'k' => self.known +|= 1,
+            b'n' => self.never +|= 1,
+            _ => self.left +|= 1,
+        }
+    }
+}
+
+// Whether line `k` of a file of known survivors speaks of the mutant that `l` of the table is: both say
+// what it does, its function and its text, tabs between, and `*` in the first is anything. What follows
+// there is why no case can tell it from the program.
+fn speaks(k: &[u8], l: &[u8]) -> Bool {
+    let (mine, its) = (k.split(b'\t'), l.split(b'\t'));
+    its.next();
+    let what = its.next();
+    // Where it is, which any edit moves.
+    its.next();
+    let unit = its.next();
+    // Its rule.
+    its.next();
+    for of in [what, unit, its.next()] {
+        let is = mine.next();
+        if is != Some(b"*") && is != of { return false }
+    };
+    true
+}
+
+// `known`: the text of such a file.
+pub fn tell(dir: &[u8], only: Option<&[u8]>, known: &[u8]) -> Bool with
+    Files,
+    Alloc,
+    Panic,
+    Stdout,
+    Stderr,
+{
+    let (table, results) = match (read_text(&join(dir, b"mutants")), read_text(
+        &join(dir, b"results"),
+    )) {
+        (Ok(t), Ok(r)) => (lines(&t), r),
+        _ => {
+            eprintln(f"mutants: cannot read `{dir}/mutants` and `{dir}/results`");
+            return false
+        },
+    };
+    // The last word on each.
+    let how: Buf<u8> = Buf::new();
+    how.resize(table.len() + 1, b'-');
+    for l in results.as_slice().lines() {
+        if let Some(id) = number_of(l) && id < how.len() { how[id] = l[0] }
+    };
+    for l in &table, id in 1.. {
+        if how[id] == b's' && known.lines().any(|k| !k.starts_with(b"#") && speaks(k, l)) {
+            how[id] = b'k'
+        }
+    };
+    let total = Ends {};
+    let modules: HashMap<Buf<u8>, Ends> = HashMap::new();
+    let rules: HashMap<Buf<u8>, Ends> = HashMap::new();
+    for l in &table, id in 1.. {
+        let word = |i: usize| l.as_slice().split(b'\t').nth(i) ?? b"";
+        let module = word(2).split(b':').next() ?? b"";
+        if let Some(t) = only {
+            let is_of = word(4) == t || word(3).starts_with(t) || module.ends_with(t);
+            if is_of && how[id] == b's' { println(f"{String::from_utf8_lossy(l)}") };
+            continue
+        };
+        total.add(how[id]);
+        modules.get_or_insert(Buf::from_slice(module), Ends {}).add(how[id]);
+        rules.get_or_insert(Buf::from_slice(word(4)), Ends {}).add(how[id])
+    };
+    if only.is_some() { return true };
+    for (name, all) in [("module", &modules), ("rule", &rules)] {
+        println(f"{name:<40} mutants  caught (halted) survived  known  never   left");
+        let rows: Buf<(&Buf<u8>, Ends)> = Buf::new();
+        for (k, e) in all { rows.push((k, *e)) };
+        rows.sort_by(|a, b| b.1.survived < a.1.survived);
+        for (k, e) in &rows { row(*k, *e) };
+        row(b"all", total);
+        println("")
+    };
+    true
+}
+
+fn row(name: &[u8], e: Ends) with Alloc, Stdout {
+    println(
+        f"{String::from_utf8_lossy(name):<40} {e.all():>7} {e.caught:>7} {e.halted:>8} {e.survived:>8} {e.known:>6} {e.never:>6} {e.left:>6}",
+    )
+}

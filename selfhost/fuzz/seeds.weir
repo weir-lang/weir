@@ -1,0 +1,35 @@
+// The programs that mutants are made of: the corpus's, each its tokens.
+use std::buf::{Buf};
+use std::fs::{Fs, named};
+use fuzz::tokens::{Shape, Toks};
+
+pub struct Seed {
+    // The file's name, without what ends it.
+    pub name: Buf<u8>,
+    pub toks: Toks,
+    // Whether the checker is to refuse it as it stands.
+    pub refused: Bool,
+}
+
+// Those of the corpus in directory `at`: `accept/` and `reject/`. One that imports from std, that does
+// not lex, or whose names cannot stand beside another program's is left out.
+pub fn load(at: &[u8]) -> Buf<Seed> with Fs local portable, Sys, Alloc portable, Panic {
+    let out: Buf<Seed> = Buf::new();
+    let (d, rest) = named(at).expect("the corpus's path");
+    let d = d.open_dir(rest).expect("the corpus's directory");
+    for (dir, refused) in [("accept", false), ("reject", true)] {
+        let of = d.open_dir(dir.as_bytes()).expect("its cases");
+        let names = of.names().expect("their names");
+        names.sort();
+        for n in names.into_iter() {
+            let Some(name) = n.strip_suffix(b".w") else { continue };
+            let text = of.read_all(&n).expect("a case");
+            let toks = Toks::of(&text);
+            let Some(s) = Shape::of(&toks) else { continue };
+            // What has no `main` is no program.
+            if !s.items.iter().any(|i| toks.is(i.name, "main")) || !toks.owned(&s) { continue };
+            out.push(Seed { name: Buf::from_slice(name), toks, refused })
+        }
+    };
+    out
+}

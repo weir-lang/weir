@@ -1,0 +1,584 @@
+// A program as its tokens, which edits take apart and put together again, in Core W and on the surface
+// alike: what is of neither syntax is left to the parser, which refuses what an edit made that is no
+// program.
+//
+// A token is a run of the program's text; an edit adds text and never takes any away, so a token stays
+// good. `Shape` says where the items, the blocks and their statements are.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_digit, is_ascii_uppercase, is_ascii_whitespace, put_uint};
+use std::clone::{Clone, CopyClone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::set::{HashSet};
+use lex::{number_end};
+use word::{starts_word, word_end};
+
+pub enum Kind: forget copy {
+    Word,
+    Number,
+    // A string, a byte string or a character.
+    Text,
+    // `'a`.
+    Label,
+    // One byte of punctuation that is no bracket.
+    Mark,
+    Open,
+    Close,
+}
+
+impl Eq for Kind = DeriveEq;
+
+pub struct Tok: forget copy {
+    pub kind: Kind,
+    // Whether nothing stands between it and the token before it: `->` is two.
+    pub glued: Bool,
+    // Whether it names an item of the program, or a variant (`Toks::owned`).
+    pub own: Bool = false,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+pub struct Toks {
+    pub text: Buf<u8>,
+    pub all: Buf<Tok>,
+}
+
+impl Clone for Toks = DeriveClone;
+impl Clone for Tok = CopyClone;
+
+// What an edit puts where tokens were.
+pub enum Part: forget copy {
+    // This text.
+    T(Str),
+    // Tokens `.0..  .1` as they stand before the edit.
+    R(usize, usize),
+}
+
+fn text_end(b: &[u8], i: usize, quote: u8) -> usize {
+    let j = i;
+    while j < b.len() {
+        if b[j] == b'\\' { j +%= 1 } else if b[j] == quote { return j +% 1 };
+        j +%= 1
+    };
+    b.len()
+}
+
+// Appends the tokens of `b[from..]`.
+fn cut(b: &[u8], from: usize, out: &mut Buf<Tok>) with Alloc, Panic {
+    let i = from;
+    let glued = false;
+    while i < b.len() {
+        let c = b[i];
+        if is_ascii_whitespace(c) {
+            i += 1;
+            glued = false;
+            continue
+        };
+        if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' { i += 1 };
+            glued = false;
+            continue
+        };
+        let lo = i;
+        let kind = if starts_word(c) {
+            let e = word_end(b, i);
+            // `b"…"`, `b'…'` and `f"…"`.
+            let quoted = if e == i + 1 && c is b'b' | b'f' { b.get(e).copied() } else { None };
+            match quoted {
+                Some(q) if q is b'"' | b'\'' => {
+                    i = text_end(b, e + 1, q);
+                    Kind::Text
+                },
+                _ => {
+                    i = e;
+                    Kind::Word
+                },
+            }
+        } else if is_ascii_digit(c) {
+            i = number_end(b, i).0;
+            Kind::Number
+        } else if c == b'"' {
+            i = text_end(b, i + 1, c);
+            Kind::Text
+        } else if c == b'\'' {
+            let e = word_end(b, i + 1);
+            if i + 1 < e && b.get(e).copied() != Some(b'\'') {
+                i = e;
+                Kind::Label
+            } else {
+                i = text_end(b, i + 1, c);
+                Kind::Text
+            }
+        } else {
+            i += 1;
+            match c {
+                b'(' | b'[' | b'{' => Kind::Open,
+                b')' | b']' | b'}' => Kind::Close,
+                _ => Kind::Mark,
+            }
+        };
+        i = i.max(lo + 1);
+        out.push(Tok { kind, glued, lo: lo.wrap::<u32>(), hi: i.wrap::<u32>() });
+        glued = true
+    }
+}
+
+impl Toks {
+    pub fn new() -> Toks with Alloc {
+        Toks { text: Buf::new(), all: Buf::new() }
+    }
+
+    pub fn of(text: &[u8]) -> Toks with Alloc, Panic {
+        let t = Toks { text: Buf::from_slice(text), all: Buf::new() };
+        cut(text, 0, &mut t.all);
+        t
+    }
+
+    pub fn len(&self) -> usize {
+        self.all.len()
+    }
+
+    // What token `i` says; nothing past the end.
+    pub fn at(&self, i: usize) -> &[u8] with Panic {
+        match self.all.as_slice().get(i) {
+            Some(t) => self.text.slice_checked(usize::from(t.lo), usize::from(t.hi)),
+            None => b"",
+        }
+    }
+
+    pub fn is(&self, i: usize, s: Str) -> Bool with Panic {
+        self.at(i) == s.as_bytes()
+    }
+
+    pub fn kind(&self, i: usize) -> Option<Kind> {
+        self.all.as_slice().get(i).map(|t| t.kind)
+    }
+
+    pub fn is_word(&self, i: usize) -> Bool {
+        self.kind(i) == Some(Kind::Word)
+    }
+
+    // Whether tokens `i` and `i + 1` are the two bytes of `s`, together.
+    pub fn is_pair(&self, i: usize, s: Str) -> Bool with Panic {
+        let [a, b] = s.as_bytes() else { return false };
+        self.at(i).first().is_some_and(|x| *x == *a)
+            && self.at(i + 1).first().is_some_and(|x| *x == *b)
+            && self.all.as_slice().get(i + 1).is_some_and(|t| t.glued)
+    }
+
+    // Adds the tokens of `s` to `out`, the first apart from what is before it.
+    pub fn lexed(&mut self, s: &[u8], out: &mut Buf<Tok>) with Alloc, Panic {
+        let from = self.text.len();
+        self.text.extend_from_slice(s);
+        self.text.push(b' ');
+        cut(&self.text, from, out)
+    }
+
+    // Puts `parts` in the place of tokens `lo..hi`.
+    pub fn splice(&mut self, lo: usize, hi: usize, parts: &[Part]) with Alloc, Panic {
+        let made: Buf<Tok> = Buf::with_capacity(self.all.len() + 16);
+        made.extend_from_slice(&self.all[..lo]);
+        for &p in parts {
+            match p {
+                T(s) => self.lexed(s.as_bytes(), &mut made),
+                R(a, b) => {
+                    let n = made.len();
+                    made.extend_from_slice(&self.all[a..b]);
+                    if n < made.len() && a != lo { made[n].glued = false }
+                },
+            }
+        };
+        let n = made.len();
+        made.extend_from_slice(&self.all[hi..]);
+        if n < made.len() && !parts.is_empty() && self.kind(hi) is Some(Kind::Word | Kind::Number) {
+            made[n].glued = false
+        };
+        self.all = made
+    }
+
+    // Puts `s`, of these tokens too, in the place of token `i`, as near to what is around it.
+    pub fn put(&mut self, i: usize, s: &[u8]) with Alloc, Panic {
+        let made: Buf<Tok> = Buf::new();
+        self.lexed(s, &mut made);
+        let glued = self.all[i].glued;
+        if made.len() == 1 {
+            self.all[i] = Tok { glued, ..made[0] };
+            return
+        };
+        let rest: Buf<Tok> = Buf::from_slice(&self.all[i + 1..]);
+        self.all.truncate(i);
+        for t in &made, k in 0usize.. {
+            self.all.push(Tok { glued: if k == 0 { glued } else { t.glued }, ..*t })
+        };
+        self.all.extend_from_slice(&rest)
+    }
+
+    // Appends the program as text, a statement or a brace to a line.
+    pub fn print(&self, out: &mut Buf<u8>) with Alloc, Panic {
+        let fresh = true;
+        // Of each brace around, whether its content has lines of its own.
+        let around: Buf<Bool> = Buf::new();
+        let deep = 0usize;
+        for t in &self.all, i in 0usize.. {
+            let s = self.at(i);
+            let shuts = s == b"}" && around.pop() == Some(true);
+            if shuts {
+                deep -|= 1;
+                if !fresh { out.push(b'\n') };
+                fresh = true
+            };
+            if fresh {
+                for _ in 0..deep { out.extend_from_slice(b"    ") }
+            } else if !t.glued && !(s is b";" | b",") {
+                out.push(b' ')
+            };
+            out.extend_from_slice(s);
+            fresh = s == b";"
+                || shuts && !(self.at(i + 1) is b";" | b")" | b"," | b"." | b"else" | b"on_abort");
+            if s == b"{" {
+                fresh = self.breaks(i);
+                around.push(fresh);
+                if fresh { deep += 1 }
+            };
+            if s == b"}" && around.is_empty() && self.starts_item(i + 1) { fresh = true };
+            if fresh { out.push(b'\n') }
+        };
+        if !fresh { out.push(b'\n') }
+    }
+
+    fn starts_item(&self, i: usize) -> Bool with Panic {
+        self.is(i, "#") || STARTS.iter().any(|w| self.is(i, *w))
+    }
+
+    // Whether what brace `i` opens takes lines of its own: a statement ends inside it.
+    fn breaks(&self, i: usize) -> Bool with Panic {
+        let deep = 0usize;
+        for k in i + 1..self.all.len() {
+            match self.at(k) {
+                b"{" | b"(" | b"[" => deep += 1,
+                b"}" | b")" | b"]" => {
+                    if deep == 0 { return false };
+                    deep -= 1
+                },
+                b";" if deep == 0 => return true,
+                // Clauses, whose bodies do.
+                b"tail"
+                | b"fallible"
+                | b"raise"
+                | b"terminal"
+                | b"linear"
+                | b"once" if deep == 0 => { return true },
+                _ => (),
+            }
+        };
+        false
+    }
+
+    // The same with one space between two tokens that are not glued: what a judge reads. `nth`: it
+    // stands beside others in one program, so what is its own says which it is, and its `main` is a
+    // `#[test]`, but on the surface.
+    pub fn write(&self, nth: Option<usize>, surface: Bool, out: &mut Buf<u8>) with Alloc, Panic {
+        out.reserve(self.all.len() * 5);
+        for t in &self.all, i in 0usize.. {
+            if !t.glued { out.push(b' ') };
+            let s = self.text.slice_checked(usize::from(t.lo), usize::from(t.hi));
+            let Some(k) = nth else {
+                out.extend_from_slice(s);
+                continue
+            };
+            if t.own {
+                out.extend_from_slice(s);
+                out.push(b'_');
+                put_uint(out, k.wrap::<u64>())
+            } else {
+                if !surface && s == b"fn" && self.is(i + 1, "main") {
+                    out.extend_from_slice(b"#[test] ")
+                };
+                out.extend_from_slice(s)
+            }
+        }
+    }
+
+    // Marks the names of the program's own items and variants wherever they stand. `false`: one is
+    // also the name of something else in it, so that it cannot stand beside another program.
+    pub fn owned(&mut self, s: &Shape) -> Bool with Alloc, Panic {
+        let names: HashSet<Buf<u8>> = HashSet::new();
+        for i in &s.items {
+            if i.kind is ItemKind::Other { return false };
+            names.insert(Buf::from_slice(self.at(i.name)));
+            if i.kind is ItemKind::Enum {
+                let k = i.name;
+                while k < i.hi && !self.is(k, "{") { k += 1 };
+                let fresh = true;
+                while k + 1 < i.hi {
+                    k += 1;
+                    if self.is(k, ",") {
+                        fresh = true
+                    } else if self.kind(k) == Some(Kind::Open) {
+                        k = s.mate[k]
+                    } else if fresh && self.is_word(k) {
+                        names.insert(Buf::from_slice(self.at(k)));
+                        fresh = false
+                    }
+                }
+            }
+        };
+        for i in 0..self.all.len() {
+            if !self.is_word(i) || !names.contains_view(self.at(i)) { continue };
+            let field = 0 < i && self.is(i - 1, ".")
+                || self.is(i + 1, ":") && !self.is_pair(i + 1, "::");
+            // A struct's own `:` is its kind's.
+            if field && !s.items.iter().any(|x| x.name == i) || 0 < i && self.is(i - 1, "let") {
+                return false
+            };
+            self.all[i].own = true
+        };
+        true
+    }
+}
+
+pub enum ItemKind: forget copy {
+    Fn,
+    Struct,
+    Enum,
+    Effect,
+    Handler,
+    Const,
+    // `canon`, `limit`, `extern`, `use`, and what the surface alone has.
+    Other,
+}
+
+impl Eq for ItemKind = DeriveEq;
+
+// An item is tokens `lo..hi`; `name`: of its name.
+pub struct Item: forget copy {
+    pub kind: ItemKind,
+    pub lo: usize,
+    pub hi: usize,
+    pub name: usize,
+}
+
+// A block of statements from its `{` to its `}`; `item`: which it is in.
+pub struct Block: forget copy {
+    pub open: usize,
+    pub close: usize,
+    pub item: u32,
+}
+
+// Tokens `lo..hi`, its `;` the last where it has one.
+pub struct Stmt: forget copy {
+    pub lo: usize,
+    pub hi: usize,
+    pub block: u32,
+}
+
+// Where the parts of a program are; it is of the tokens as they were when it was made.
+pub struct Shape {
+    // Of a bracket, the other one's place; of any other token, its own.
+    pub mate: Buf<usize>,
+    pub items: Buf<Item>,
+    pub blocks: Buf<Block>,
+    pub stmts: Buf<Stmt>,
+}
+
+const STARTS: [Str; 16] = [
+    "fn",
+    "struct",
+    "enum",
+    "effect",
+    "handler",
+    "limit",
+    "const",
+    "canon",
+    "extern",
+    "static",
+    "use",
+    "pub",
+    "impl",
+    "trait",
+    "unsafe",
+    "export",
+];
+
+impl Shape {
+    // `None`: its brackets do not match.
+    pub fn of(t: &Toks) -> Option<Shape> with Alloc, Panic {
+        let s = Shape {
+            mate: Buf::new(),
+            items: Buf::new(),
+            blocks: Buf::new(),
+            stmts: Buf::new(),
+        };
+        let open: Buf<usize> = Buf::new();
+        for x in &t.all, i in 0usize.. {
+            s.mate.push(i);
+            match x.kind {
+                Open => open.push(i),
+                Close => {
+                    let o = open.pop()?;
+                    let same = match t.at(o) {
+                        b"(" => b")",
+                        b"[" => b"]",
+                        _ => b"}",
+                    };
+                    if t.at(i) != same { return None };
+                    s.mate[o] = i;
+                    s.mate[i] = o
+                },
+                _ => (),
+            }
+        };
+        if !open.is_empty() { return None };
+        s.itemised(t);
+        for k in 0..s.items.len() {
+            let i = s.items[k];
+            let at = i.lo;
+            while at < i.hi {
+                if t.is(at, "{") && s.is_code(t, i, at) {
+                    s.blocks.push(Block { open: at, close: s.mate[at], item: k.wrap::<u32>() });
+                    s.stated(t, s.blocks.len() - 1)
+                };
+                at += 1
+            }
+        };
+        Some(s)
+    }
+
+    fn itemised(&mut self, t: &Toks) with Alloc, Panic {
+        let (lo, i, n) = (0usize, 0usize, t.len());
+        while i < n {
+            let ends = if t.is(i, "{") || t.is(i, "(") || t.is(i, "[") {
+                let brace = t.is(i, "{");
+                i = self.mate[i];
+                brace && self.starts(t, i + 1)
+            } else {
+                t.is(i, ";")
+            };
+            i += 1;
+            if ends || i == n {
+                self.item(t, lo, i);
+                lo = i
+            }
+        }
+    }
+
+    fn starts(&self, t: &Toks, i: usize) -> Bool with Panic {
+        i == t.len() || t.starts_item(i)
+    }
+
+    fn item(&mut self, t: &Toks, lo: usize, hi: usize) with Alloc, Panic {
+        let i = lo;
+        while i < hi {
+            let kind = match t.at(i) {
+                b"#" => {
+                    i = self.mate[i + 1] + 1;
+                    continue
+                },
+                b"fn" => ItemKind::Fn,
+                b"struct" => ItemKind::Struct,
+                b"enum" => ItemKind::Enum,
+                b"effect" => ItemKind::Effect,
+                b"handler" => ItemKind::Handler,
+                b"const" if !t.is(i + 1, "fn") => ItemKind::Const,
+                b"pub" | b"unsafe" | b"const" => {
+                    i += 1;
+                    continue
+                },
+                _ => ItemKind::Other,
+            };
+            self.items.push(Item { kind, lo, hi, name: i + 1 });
+            return
+        }
+    }
+
+    // Whether brace `o`, in item `i`, opens statements.
+    fn is_code(&self, t: &Toks, i: Item, o: usize) -> Bool with Panic {
+        if i.kind is ItemKind::Enum | ItemKind::Effect { return false };
+        if o == 0 { return false };
+        // `&{a} T`, `drops {a}`, `edges {A}`.
+        let before = t.at(o - 1);
+        for w in ["&", "drops", "edges", "ground", "only", "except", "row", "|"] {
+            if before == w.as_bytes() { return before == b"|" }
+        };
+        if before == b"]" && t.is(self.mate[o - 1] - 1, "drop") { return true };
+        // The fields of a literal or a declaration, or a kind's list in a bound.
+        if t.is_word(o + 1) && t.is(o + 2, ":") && !t.is_pair(o + 2, "::") { return false };
+        if i.kind is ItemKind::Struct { return before == b"drop" };
+        // The clauses of a handler.
+        if i.kind is ItemKind::Handler {
+            let j = i.lo;
+            while j < o {
+                if t.is(j, "{") { break };
+                j = self.mate[j] + 1
+            };
+            if j == o { return false }
+        };
+        if i.kind is ItemKind::Other && !t.is(i.name - 1, "extern") { return false };
+        if self.mate[o] == o + 1 && before.first().is_some_and(|&c| is_ascii_uppercase(c)) {
+            return t.is(o -| 2, ">")
+        };
+        !self.is_arms(t, i.lo, o)
+    }
+
+    // Whether brace `o` holds the arms of a `match`.
+    pub fn is_arms(&self, t: &Toks, lo: usize, o: usize) -> Bool with Panic {
+        let j = o;
+        while lo < j {
+            j -= 1;
+            match t.at(j) {
+                b"match" => return true,
+                b"if" | b"else" | b"loop" | b"for" | b"with" | b"while" | b";" | b"{" | b"," => {
+                    return false
+                },
+                b"=" | b"(" | b"[" | b"|" => return false,
+                _ => (),
+            };
+            if t.kind(j) == Some(Kind::Close) {
+                if t.is(j, "}") && j + 1 == o { return false };
+                j = self.mate[j]
+            }
+        };
+        false
+    }
+
+    fn stated(&mut self, t: &Toks, k: usize) with Alloc, Panic {
+        let b = self.blocks[k];
+        let block = k.wrap::<u32>();
+        let (lo, i) = (b.open + 1, b.open + 1);
+        while i < b.close {
+            let ends = if t.kind(i) == Some(Kind::Open) {
+                let brace = t.is(i, "{");
+                i = self.mate[i];
+                brace && self.begins(t, i + 1)
+            } else {
+                t.is(i, ";")
+            };
+            i += 1;
+            if ends {
+                self.stmts.push(Stmt { lo, hi: i, block });
+                lo = i
+            }
+        };
+        if lo < b.close { self.stmts.push(Stmt { lo, hi: b.close, block }) }
+    }
+
+    // Whether a statement surely begins at `i`, though the one before has no `;`.
+    fn begins(&self, t: &Toks, i: usize) -> Bool with Panic {
+        [
+            "let",
+            "if",
+            "loop",
+            "for",
+            "match",
+            "destroy",
+            "discard",
+            "return",
+            "event",
+            "with",
+        ].iter().any(|w| t.is(i, *w))
+    }
+
+    // Whether statement `s` is a block's last expression, its value.
+    pub fn is_tail(&self, t: &Toks, s: Stmt) -> Bool with Panic {
+        !t.is(s.hi - 1, ";") && s.hi == self.blocks[usize::from(s.block)].close
+    }
+}

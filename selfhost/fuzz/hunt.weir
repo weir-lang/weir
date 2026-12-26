@@ -1,0 +1,468 @@
+// Programs drawn from their numbers and judged, on every core there is: what a run finds, and how much
+// it judged.
+use std::buf::{Buf};
+use std::cmp::{Ordinal};
+use std::rand::{Xoshiro, XoshiroRandom, chance, index};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String, append_fmt, eprintln, println};
+use std::time::{SystemClock, WallClock};
+use check::report::{Rule};
+use fuzz::batch::{together};
+use fuzz::drawn;
+use fuzz::native::{held};
+use fuzz::mutate::{EDITS, Edit, mutate};
+use fuzz::seeds::{Seed};
+use fuzz::shelf::{Shelf};
+use fuzz::shrink::{shrink};
+use fuzz::tokens::{Shape, Toks};
+use std::clone::{Clone};
+use fuzz::verdict::{Verdict, Wrong, judged};
+use interp::stop::{Monitor};
+use many::{Many};
+
+pub enum Mode: forget copy {
+    // Edits of the corpus.
+    Mutate,
+    // Programs of Core W by productions.
+    Core,
+    // The same, each accepted one's native code held to the interpreter too.
+    Native,
+}
+
+pub struct Hunt: forget copy {
+    pub mode: Mode,
+    // The number of the first program, and how many.
+    pub first: u64,
+    pub count: u64,
+    // The nanoseconds after which none is begun.
+    pub time: Int,
+    // The rule that the checker has not.
+    pub blind: Option<Rule>,
+    // Whether each step is told on stderr before it is judged: one that ends the process is the last.
+    pub loud: Bool,
+}
+
+// A program made, and what of.
+pub struct Made {
+    pub toks: Toks,
+    pub from: Option<usize>,
+    pub edits: Buf<Edit>,
+}
+
+pub struct Finding {
+    pub number: u64,
+    pub from: Buf<u8>,
+    pub edits: Buf<Edit>,
+    pub wrong: Wrong,
+    pub toks: Toks,
+}
+
+pub struct Tally {
+    pub made: u64,
+    pub unread: u64,
+    pub refused: u64,
+    pub unjudged: u64,
+    pub clean: u64,
+    pub open: u64,
+    pub paths: u64,
+    // Judged by itself, and judged otherwise there.
+    pub alone: u64,
+    pub apart: Buf<u64>,
+    // Of each edit, how many mutants had it, and how many of those were no programs and were accepted.
+    pub edits: Buf<(u64, u64, u64)>,
+    pub rules: Buf<u64>,
+    // Of those whose native code was held to the interpreter: how many it agrees on, and why others
+    // were left, with the number of one.
+    pub same: u64,
+    pub left: HashMap<String, (u64, u64)>,
+    pub found: Buf<Finding>,
+    seen: HashSet<Buf<u8>>,
+}
+
+// How many programs are judged as one, each of a walk of its own.
+const WALKS: u64 = 16;
+// How many a thread takes at a time.
+const TAKEN: u64 = WALKS * STEPS;
+
+impl Tally {
+    fn new() -> Tally with Alloc {
+        let t = Tally {
+            made: 0,
+            unread: 0,
+            refused: 0,
+            unjudged: 0,
+            clean: 0,
+            open: 0,
+            paths: 0,
+            alone: 0,
+            apart: Buf::new(),
+            edits: Buf::new(),
+            rules: Buf::new(),
+            same: 0,
+            left: HashMap::new(),
+            found: Buf::new(),
+            seen: HashSet::new(),
+        };
+        t.edits.resize(EDITS.len(), (0, 0, 0));
+        comptime for _v in variants::<Rule>() { t.rules.push(0) };
+        t
+    }
+}
+
+// How many programs a walk is of: each an edit of the last one before it that was accepted, so what is
+// judged goes far from where it began and most of it is still a program worth judging.
+const STEPS: u64 = 16;
+
+// The draws of step `n`.
+fn draws(n: u64) -> Xoshiro {
+    Xoshiro::seed(n *% 0x9E3779B97F4A7C15 +% 1)
+}
+
+struct Walk {
+    at: Toks,
+    // The case it began at; `None`: each step is a program of its own.
+    from: Option<usize>,
+    // Whether what it is at was accepted.
+    sound: Bool,
+    // The edits that led there.
+    edits: Buf<Edit>,
+    // The most tokens that it may have.
+    most: usize,
+}
+
+fn walk(h: &Hunt, seeds: &[Seed], n: u64) -> Walk with Alloc, Panic {
+    with XoshiroRandom(draws(!n));
+    match h.mode {
+        Mutate => {
+            let from = index(seeds.len()) ?? 0;
+            // Most start from what is accepted.
+            for _ in 0..3 {
+                if seeds[from].refused && chance(0.6) { from = index(seeds.len()) ?? 0 }
+            };
+            let at = seeds[from].toks.clone();
+            let most = at.len() + at.len() / 2 + 60;
+            Walk { at, from: Some(from), sound: !seeds[from].refused, edits: Buf::new(), most }
+        },
+        Core | Native => Walk {
+            at: Toks::new(),
+            from: None,
+            sound: true,
+            edits: Buf::new(),
+            most: 0,
+        },
+    }
+}
+
+impl Walk {
+    // Step `n` of all: another program, and the edits that make it.
+    fn step(&self, seeds: &[Seed], surface: Bool, n: u64) -> (Toks, Buf<Edit>) with Alloc, Panic {
+        with XoshiroRandom(draws(n));
+        if self.from.is_none() {
+            let text: Buf<u8> = Buf::new();
+            drawn::program(surface, &mut text);
+            let toks = Toks::of(&text);
+            if let Some(s) = Shape::of(&toks) {
+                toks.owned(&s);
+            };
+            return (toks, Buf::new())
+        };
+        let other = index(seeds.len()) ?? 0;
+        let toks = self.at.clone();
+        let edits = mutate(&mut toks, &seeds[other].toks);
+        (toks, edits)
+    }
+
+    fn took(&mut self, toks: Toks, edits: &Buf<Edit>) with Alloc {
+        if self.most < toks.len() { return };
+        self.at = toks;
+        self.sound = true;
+        self.edits.extend_from_slice(edits)
+    }
+}
+
+// Program `n` of `h`: the same whenever it is asked for.
+pub fn program(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>, n: u64) -> Made with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic quiet portable,
+{
+    let w = walk(h, seeds, n / STEPS);
+    let k = n - n % STEPS;
+    loop {
+        let (toks, edits) = w.step(seeds, std.is_some(), k);
+        if k == n {
+            let all = w.edits.clone();
+            all.extend_from_slice(&edits);
+            return Made { toks, from: w.from, edits: all }
+        };
+        if (judged(&text(&toks), std, h.blind) is Verdict::Clean { .. }) { w.took(toks, &edits) };
+        k += 1
+    }
+}
+
+// Whether `w` may be the fault of `unsafe` code or of a model of C's that the program has.
+fn owed(t: &Toks, w: &Wrong) -> Bool with Panic {
+    let Wrong::Fires(m, _, _) = w else { return false };
+    if !(m is Monitor::Raw | Monitor::Noalias | Monitor::DataRace) { return false };
+    for i in 0..t.len() { if t.is(i, "unsafe") || t.is(i, "extern") { return true } };
+    false
+}
+
+// What a finding is told to be from.
+pub fn name(from: Option<usize>, seeds: &[Seed], n: u64) -> Buf<u8> with Alloc, Panic {
+    if let Some(i) = from { return seeds[i].name.clone() };
+    let out: Buf<u8> = Buf::new();
+    append_fmt(&mut out, f"core-{n}");
+    out
+}
+
+fn text(t: &Toks) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    t.write(None, false, &mut out);
+    out
+}
+
+// Says at which programs the interpreter, which cannot be left alive, halts.
+handler Named(first: u64): shared for Panic with Panic, Stderr {
+    terminal fn panic(m) {
+        Stderr.write("the interpreter halts on a program from this number on: ");
+        let power: u64 = 10_000_000_000_000_000_000;
+        for _ in 0..20 {
+            Stderr.write(DIGITS[(self.first / power % 10).wrap::<u8>()]);
+            power = power / 10
+        };
+        Stderr.write("\n");
+        Panic.panic(m)
+    }
+}
+
+const DIGITS: [Str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+// Goes the walks `first..first + WALKS` of `h`, all a step at a time.
+fn batch(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>, first: u64) -> Tally with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic quiet portable,
+    Stderr,
+{
+    let t = Tally::new();
+    let walks: Buf<Walk> = Buf::new();
+    for k in first..first + WALKS { walks.push(walk(h, seeds, k)) };
+    for s in 0..STEPS {
+        let (made, texts): (Buf<(Toks, Buf<Edit>)>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+        for w in &walks, k in 0u64.. {
+            let (toks, edits) = w.step(seeds, std.is_some(), (first + k) * STEPS + s);
+            let b: Buf<u8> = Buf::new();
+            toks.write(Some(texts.len()), std.is_some(), &mut b);
+            texts.push(b);
+            made.push((toks, edits))
+        };
+        t.made += made.len().wrap::<u64>();
+        if h.loud { eprintln(f"step {s} of the walks from {first * STEPS} on") };
+        let said = together(&texts, std, h.blind);
+        for (((toks, edits), v), k) in made.into_iter().zip(said.into_iter()).zip(
+            (0usize..walks.len()).iter(),
+        ) {
+            t.judge(
+                h,
+                seeds,
+                std,
+                &mut walks[k],
+                (first + k.wrap::<u64>()) * STEPS + s,
+                toks,
+                edits,
+                v,
+            )
+        }
+    };
+    t
+}
+
+impl Tally {
+    // Counts program `k`, step of `w`, of which `v` is what was said beside others.
+    fn judge(
+        &mut self,
+        h: &Hunt,
+        seeds: &[Seed],
+        std: Option<&Shelf>,
+        w: &mut Walk,
+        k: u64,
+        toks: Toks,
+        edits: Buf<Edit>,
+        v: Option<Verdict>,
+    ) with
+        Lock portable,
+        Alloc {alloc: tail} portable,
+        Fatal terminates quiet,
+        Panic quiet portable,
+    {
+        let was = match &v {
+            Some(Verdict::Unsound(w)) => Some(w.class()),
+            _ => None,
+        };
+        let v = match v {
+            Some(Verdict::Unsound(_)) | None => {
+                self.alone += 1;
+                judged(&text(&toks), std, h.blind)
+            },
+            Some(v) => v,
+        };
+        let v = if h.mode is Mode::Native && (v is Verdict::Clean { .. }) {
+            match held(&text(&toks), std, draws(k).next_u64()) {
+                Same => {
+                    self.same += 1;
+                    v
+                },
+                Left(why) => {
+                    self.left.get_or_insert(why, (0, k)).0 += 1;
+                    v
+                },
+                Parts(what) => Verdict::Unsound(Wrong::Native(what)),
+            }
+        } else {
+            v
+        };
+        let how = match &v {
+            Clean { .. } | Unsound(_) => 2,
+            Unread => 1,
+            _ => 0,
+        };
+        for &e in &edits {
+            let r = &mut self.edits[e.ordinal()];
+            r.0 += 1;
+            if how == 1 { r.1 += 1 };
+            if how == 2 { r.2 += 1 }
+        };
+        // What was found beside others is there alone too, or the verdict hangs on them.
+        if was.is_some() && !(v is Verdict::Unsound(_)) { self.apart.push(k) };
+        match v {
+            Unread => self.unread += 1,
+            Refused(r, _) => {
+                self.refused += 1;
+                self.rules[r.ordinal()] += 1
+            },
+            Unjudged(_) => self.unjudged += 1,
+            Clean { paths, whole } => {
+                self.clean += 1;
+                self.paths += paths;
+                if !whole { self.open += 1 };
+                w.took(toks, &edits)
+            },
+            Unsound(why) => {
+                if owed(&toks, &why) {
+                    self.unjudged += 1;
+                    return
+                };
+                let from = name(w.from, seeds, k);
+                let all = w.edits.clone();
+                all.extend_from_slice(&edits);
+                self.found.push(Finding { number: k, from, edits: all, wrong: why, toks })
+            },
+        }
+    }
+}
+
+fn add(t: &mut Tally, o: Tally) -> Buf<Finding> with Alloc, Panic {
+    t.made += o.made;
+    t.unread += o.unread;
+    t.refused += o.refused;
+    t.unjudged += o.unjudged;
+    t.clean += o.clean;
+    t.open += o.open;
+    t.paths += o.paths;
+    t.alone += o.alone;
+    t.apart.append(&mut o.apart);
+    for i in 0..t.edits.len() {
+        t.edits[i].0 += o.edits[i].0;
+        t.edits[i].1 += o.edits[i].1;
+        t.edits[i].2 += o.edits[i].2
+    };
+    for i in 0..t.rules.len() { t.rules[i] += o.rules[i] };
+    t.same += o.same;
+    for (why, n) in &o.left { t.left.get_or_insert(why.clone(), (0, n.1)).0 += n.0 };
+    let fresh: Buf<Finding> = Buf::new();
+    let Tally { found, .. } = o;
+    for f in found.into_iter() {
+        let key = f.from.clone();
+        key.extend_from_slice(f.wrong.class().as_bytes());
+        if t.seen.insert(key) { fresh.push(f) }
+    };
+    fresh
+}
+
+// Runs `h`, of programs of the surface where `std` is there, and answers what it came to; each finding is printed as it is met, made shorter.
+pub fn hunt(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>) -> Tally with
+    Many,
+    Sys portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet portable,
+    Panic quiet portable terminates,
+    Stderr portable quiet terminates,
+    Stdout portable quiet,
+{
+    let all = mutex(Tally::new());
+    let next: Atomic<u64> = atomic(0);
+    let began = with SystemClock { WallClock.now() };
+    run(width(), |_| {
+        loop {
+            let k = next.fetch_add(TAKEN, Relaxed);
+            if h.count <= k { break };
+            let now = with SystemClock { WallClock.now() };
+            if h.time <= now - began { break };
+            let first = h.first / TAKEN * TAKEN + k;
+            let t = {
+                with Named(first);
+                batch(h, seeds, std, first / STEPS)
+            };
+            let t = Some(t);
+            let some = all.with_lock(
+                |a| if let Some(t) = t.take() { add(a, t) } else { Buf::new() },
+            );
+            for f in some.into_iter() {
+                if h.loud { eprintln(f"making {f.number} shorter") };
+                let small = shrink(&f.toks, 3000, |t| {
+                    match judged(&text(t), std, h.blind) {
+                        Verdict::Unsound(w) => w.is_like(&f.wrong) && !owed(t, &w),
+                        Clean { .. } if f.wrong is Wrong::Native(_) => match held(
+                            &text(t),
+                            std,
+                            draws(f.number).next_u64(),
+                        ) {
+                            Parts(what) => f.wrong.is_like(&Wrong::Native(what)),
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                });
+                let f = Finding { toks: small, ..f };
+                let said = shown(&f, h.blind);
+                let f = Some(f);
+                all.with_lock(|a| if let Some(f) = f.take() { a.found.push(f) });
+                println(&said)
+            }
+        }
+    });
+    let out = Tally::new();
+    all.with_lock(|a| { out = replace(a, Tally::new()) });
+    out
+}
+
+// `f` as a case of the corpus.
+fn shown(f: &Finding, blind: Option<Rule>) -> String with Alloc, Panic {
+    let out = String::new();
+    let shown: Buf<u8> = Buf::new();
+    f.toks.print(&mut shown);
+    out.push_fmt(f"// {f.number}: {f.wrong.class()}, from {f.from} by");
+    for e in &f.edits { out.push_fmt(f" {e.name()}") };
+    if let Some(r) = blind { out.push_fmt(f"; without {r.name()}") };
+    out.push_fmt(f"\n// {f.wrong}\n");
+    if let Wrong::Fires(m, _, _) = &f.wrong {
+        out.push_fmt(f"//~ UNCHECKED violation {m.name()}\n")
+    };
+    out.push_fmt(f"{shown}");
+    out
+}
