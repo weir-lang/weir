@@ -1,0 +1,73 @@
+// How C's functions are unwound, as `.eh_frame` says it: an exception of C++ finds by it who catches
+// it. A program has the entries of the functions that are in it, and a table of them by their
+// functions' addresses, which is where an unwinder starts.
+use std::buf::{Buf};
+use std::wire::{put_u32_le};
+use machine::input::{File, RELA};
+use machine::pieces::{Piece, part_piece};
+
+// The entry of a function, and the one it starts from, which others share: each a piece.
+pub struct Frame: forget copy {
+    pub entry: u32,
+    pub shared: u32,
+}
+
+// Appends the entries of the part `part` of `f`, the file numbered `file`, as pieces, and those of
+// functions to `frames`.
+pub fn cut(f: File, file: usize, part: usize, pieces: &mut Buf<Piece>, frames: &mut Buf<Frame>) with
+    Alloc,
+    Panic,
+{
+    let p = f.part(part);
+    let b = &f.bytes[p.at..p.at + p.size];
+    let whole = Piece { reached: false, ..part_piece(file, part, p, Frames) };
+    for n in 0..f.parts() {
+        let r = f.part(n);
+        if r.sort == RELA && r.info == part { whole.fixes = r }
+    };
+    // Where the shared ones start, and which piece each is.
+    let shared: Buf<(usize, u32)> = Buf::new();
+    let (at, next, rows) = (0usize, 0usize, whole.fixes.size / 24);
+    while at + 8 <= b.len() {
+        let size = usize::from(load_le::<u32>(b, at)) + 4;
+        // A length of 0 ends them.
+        if size == 4 { break };
+        let n = pieces.len().wrap::<u32>();
+        let first = next;
+        while next < rows && f.fix(whole.fixes, next).at < at + size { next += 1 };
+        pieces.push(Piece { from: at, size, first, last: next, same: n, align: 1, ..whole });
+        // How far back the shared one is, 0 where this is one.
+        let back = usize::from(load_le::<u32>(b, at + 4));
+        if back == 0 {
+            shared.push((at, n))
+        } else if let Some(&(_, s)) = shared.iter().find(|s| s.0 + back == at + 4) {
+            frames.push(Frame { entry: n, shared: s })
+        };
+        at += size
+    }
+}
+
+// The bytes of the table of `rows`, each a function's address and its entry's, which lies at `at`,
+// the entries at `entries`.
+pub fn table(rows: &mut Buf<(usize, usize)>, at: usize, entries: usize) -> Buf<u8> with
+    Alloc,
+    Panic,
+{
+    rows.sort();
+    let out: Buf<u8> = Buf::new();
+    // Its version; that distances of four bytes follow, from their own place, of the entries' start;
+    // how many rows in four; and distances from the table's start in the rows.
+    out.extend_from_slice(&[1, 0x1B, 0x03, 0x3B]);
+    put_u32_le(&mut out, (entries -% (at + 4)).wrap::<u32>());
+    put_u32_le(&mut out, rows.len().wrap::<u32>());
+    for &(function, entry) in &*rows {
+        put_u32_le(&mut out, (function -% at).wrap::<u32>());
+        put_u32_le(&mut out, (entry -% at).wrap::<u32>())
+    };
+    out
+}
+
+// How many bytes that is.
+pub fn table_size(rows: usize) -> usize {
+    12 +% 8 *% rows
+}

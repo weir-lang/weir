@@ -107,8 +107,13 @@ impl Vars {
         self.spans[usize::from(s.0)]
     }
 
-    // A variable of a vector's type is one where `fills` says that a register holds it whole.
-    pub fn make(&mut self, m: &Mir, f: Fun, fills: fn(Rep) -> Bool) with Alloc, Panic {
+    // Finds the variables of `f`; `fills` says which vectors one register holds, so that a slot of
+    // one may be a variable.
+    pub fn make<F: Fn(Rep) -> Bool + owned>(&mut self, m: &Mir, f: Fun, fills: F) with
+        F::E,
+        Alloc,
+        Panic,
+    {
         self.sort(m, f, fills);
         self.places.clear();
         self.slots.clear();
@@ -125,17 +130,22 @@ impl Vars {
     }
 
     // Tells the variables from memory.
-    fn sort(&mut self, m: &Mir, f: Fun, fills: fn(Rep) -> Bool) with Alloc, Panic {
+    fn sort<F: Fn(Rep) -> Bool + owned>(&mut self, m: &Mir, f: Fun, fills: F) with
+        F::E,
+        Alloc,
+        Panic,
+    {
+        let holds = |r: Rep| !is_vector(r) || fills(r);
         self.sorts.clear();
         self.sorts.resize(f.slots.len, Unseen);
         let slots = f.slots.of(&m.slots);
         for &i in f.code.of(&m.code) {
             match i {
                 Load(_, r, Val::Slot(s), _) => {
-                    self.whole(s, r, slots[usize::from(s.0)].size, fills)
+                    self.whole(s, r, slots[usize::from(s.0)].size, holds(r))
                 },
                 Store(r, v, Val::Slot(s), _) => {
-                    self.whole(s, r, slots[usize::from(s.0)].size, fills);
+                    self.whole(s, r, slots[usize::from(s.0)].size, holds(r));
                     if let Val::Slot(t) = v { self.sorts[usize::from(t.0)] = Memory }
                 },
                 _ if is_note(i) => (),
@@ -150,11 +160,11 @@ impl Vars {
         }
     }
 
-    // Slot `s`, of `size` bytes, is accessed as `r`.
-    fn whole(&mut self, s: Slot, r: Rep, size: u64, fills: fn(Rep) -> Bool) with Panic {
+    // Slot `s`, of `size` bytes, is accessed as `r`, which a register `holds` or not.
+    fn whole(&mut self, s: Slot, r: Rep, size: u64, holds: Bool) with Panic {
         let k = usize::from(s.0);
         self.sorts[k] = match self.sorts[k] {
-            Unseen if bytes(r) == size && (!is_vector(r) || fills(r)) => Whole(r),
+            Unseen if bytes(r) == size && holds => Whole(r),
             Whole(q) if q == r => Whole(r),
             _ => Memory,
         }

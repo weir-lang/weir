@@ -1,6 +1,7 @@
 // A program's mid-level code as an `Object`: every function by the machine's own selection, texts and
 // globals as they lie in memory, and the C `main`, or what C calls of a library (`native::library`).
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::iter::{Range};
 use std::wire::{put_u64_le};
 use many::{Many, cut, each};
@@ -78,9 +79,9 @@ pub effect Machine default portable migrates cross {
 }
 
 // The object of the program that starts at a function, once the runtime's own that `start` names has
-// run, or of a library, its frames for a debugger to find where `traced`.
-// The functions are written in runs, several at once.
-pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool) -> Object with
+// run, or of a library, its frames for a debugger to find where `traced`; as `Object::apart` says
+// where `apart`. The functions are written in runs, several at once.
+pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool, apart: Bool) -> Object with
     Machine,
     Wire,
     Many,
@@ -89,18 +90,18 @@ pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool) -> Object w
     Panic portable,
 {
     let o = Object::new(Machine.format());
-    o.apart = start.is_none();
+    o.apart = apart;
     // The rows of each table in their order, one table after another.
     for f in m.funs.iter() {
         o.declare(f"{m.texts.at(f.label).as_bytes()}", false);
     };
     let texts = o.syms.next_id().0;
     for _ in m.texts.iter() {
-        o.declare("text", false);
+        o.declare("", false);
     };
     let globals = o.syms.next_id().0;
     for _ in m.globals.iter() {
-        o.declare("global", false);
+        o.declare("", false);
     };
     let names = Names { texts, globals };
     let imports: Buf<Outer> = Buf::new();
@@ -120,15 +121,47 @@ pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool) -> Object w
         one(&mut o, m, s, g)
     };
 
-    for t in m.texts.ids() { text(&mut o, names.text(t), m.texts.at(t).as_bytes()) }
+    let used = used(&o, m, names);
+    for t in m.texts.ids() {
+        let s = names.text(t);
+        if used.contains(s) { text(&mut o, s, m.texts.at(t).as_bytes()) }
+    };
     for (g, s) in m.globals.enumerate() {
+        let to = names.global(g);
+        if !used.contains(to) { continue };
         match s.value {
-            None => o.reserve(names.global(g), false, whole(s.room.size), whole(s.room.align)),
-            Some(rows) => fixed(&mut o, names, names.global(g), *s, rows.of(&m.held)),
+            None => o.reserve(to, false, whole(s.room.size), whole(s.room.align)),
+            Some(rows) => fixed(&mut o, names, to, *s, rows.of(&m.held)),
         }
     }
     o.resolve();
     o
+}
+
+// The texts and globals of `m` that the code of `o` names, or that one so named does: the others are
+// names of functions, or of what became of nothing.
+fn used(o: &Object, m: &Mir, names: Names) -> BitSet<Sym> with Alloc, Panic {
+    let end = names.globals + m.globals.len().wrap::<u32>();
+    let used: BitSet<Sym> = BitSet::new();
+    let left: Buf<Sym> = Buf::new();
+    for r in &o.relocs {
+        if names.texts <= r.to.0 < end && used.insert(r.to) && names.globals <= r.to.0 {
+            left.push(r.to)
+        }
+    };
+    while let Some(s) = left.pop() {
+        let rows = m.globals.at(Global(s.0 - names.globals)).value ?? continue;
+        for h in rows.of(&m.held) {
+            match h.val {
+                Val::Text(t) => {
+                    used.insert(names.text(t));
+                },
+                Val::Global(g) => if used.insert(names.global(g)) { left.push(names.global(g)) },
+                _ => (),
+            }
+        }
+    };
+    used
 }
 
 // Notes in `c` where each local of the function `f`, written last, is, `at` saying of a place on the

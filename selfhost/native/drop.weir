@@ -21,9 +21,9 @@ use native::counted::{drop_handle};
 use native::boxed::{drop_boxed};
 use native::with::{answer, carries};
 use native::value::{store, effect_id, perform, count_to, next_turn};
-use native::mir::{Mir, Build, Code, Val, Rep, Rt, Bin, Test, Case, Label, Inst as Do};
+use native::mir::{Bin, Build, Case, Code, Inst as Do, Label, Lowering, Mir, Rep, Rt, Test, Val};
 use native::mir::{load, offset, past, within, bin, test, cast, select, Cast};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 
 const UNFIT: Str = "an allocator returned a block that does not fit its request";
 
@@ -58,7 +58,7 @@ pub fn new_box(
     e: ExprId,
     want: Option<TyId>,
     to: To,
-) -> Out with Alloc, Panic, Code, Refuse {
+) -> Out with Lowering {
     let c = capability(cx, idx, rows(&idx.cap_uses, caps)[0]);
     let inner = match want {
         Some(t) => cx.types.pointee(t),
@@ -84,7 +84,7 @@ pub fn allocate_for(
     align: u64,
     v: Out,
     caps: Span<CapUse>,
-) -> Val with Alloc, Panic, Code, Refuse {
+) -> Val with Lowering {
     let guarded = match c.cap {
         Cap::Handler(_) => dropped(cx, idx, v.ty).runs,
         Cap::Root(_) | Cap::Arena | Cap::Pool(_) => false,
@@ -99,21 +99,13 @@ pub fn allocate_for(
 }
 
 // `c.alloc` of `size` bytes, a run-time count, aligned to `align`: the block's address.
-pub fn allocate(cx: &mut Cx, idx: &Index, c: Bound, size: Val, align: u64) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn allocate(cx: &mut Cx, idx: &Index, c: Bound, size: Val, align: u64) -> Val with Lowering {
     allocate_aligned(cx, idx, c, size, Val::Bits(align))
 }
 
 // `allocate`, its alignment a run-time value too.
 pub fn allocate_aligned(cx: &mut Cx, idx: &Index, c: Bound, size: Val, align: Val) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let r = reg();
     match c.cap {
@@ -219,12 +211,7 @@ pub fn align_gap(p: Val, align: Val) -> Val with Code {
 }
 
 // `c.free` of the block of `size` bytes at `p`.
-pub fn release(cx: &mut Cx, idx: &Index, c: Bound, p: Val, size: Val) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn release(cx: &mut Cx, idx: &Index, c: Bound, p: Val, size: Val) with Lowering {
     match c.cap {
         Cap::Root(Root::Comptime) => runtime(Rt::MallocFree, &[p], None),
         Cap::Root(_) => runtime(Rt::HeapFree, &[p], None),
@@ -288,7 +275,7 @@ pub fn free_block(
     p: Val,
     size: u64,
     given: &[Bound],
-) with Alloc, Panic, Code, Refuse {
+) with Lowering {
     if owned(r) { return };
     let c = answering(cx, idx, free_in(idx, r), t, given);
     release(cx, idx, c, p, Val::Bits(size))
@@ -311,7 +298,7 @@ fn homed(cx: &mut Cx, p: CapParam, env: native::types::EnvId) -> CapParam with A
     }
 }
 
-fn gather(cx: &mut Cx, idx: &Index, t: TyId, g: &mut Gathered) with Alloc, Panic, Refuse {
+fn gather(cx: &mut Cx, idx: &Index, t: TyId, g: &mut Gathered) with Refusing {
     match cx.types.get(t) {
         Ty::Boxed(r, u) => {
             g.block(idx, r);
@@ -368,7 +355,7 @@ fn gather(cx: &mut Cx, idx: &Index, t: TyId, g: &mut Gathered) with Alloc, Panic
 
 // What destroying a value of type `t` runs and needs, computed once, but where it lists an owner
 // that may store more by the time it is.
-pub fn dropped(cx: &mut Cx, idx: &Index, t: TyId) -> Dropped with Alloc, Panic, Refuse {
+pub fn dropped(cx: &mut Cx, idx: &Index, t: TyId) -> Dropped with Refusing {
     // What an owner made here needs is known where its release is written.
     if cx.types.get(t) is Ty::Tracked(Stored::Here(_)) | Ty::Pool(_, Stored::Here(_)) {
         return Dropped { runs: true, needs: None }
@@ -386,7 +373,7 @@ pub fn dropped(cx: &mut Cx, idx: &Index, t: TyId) -> Dropped with Alloc, Panic, 
 
 // The capabilities destroying a value of type `t` performs on, each effect and region once, in
 // the order its glue takes them (R-DropRow): region `_` is any of the effect's.
-pub fn needs(cx: &mut Cx, idx: &Index, t: TyId) -> Buf<CapParam> with Alloc, Panic, Refuse {
+pub fn needs(cx: &mut Cx, idx: &Index, t: TyId) -> Buf<CapParam> with Refusing {
     if let Some(n) = dropped(cx, idx, t).needs { return Buf::from_slice(rows(&cx.drops.needs, n)) };
     let g = Gathered::new(true);
     gather(cx, idx, t, &mut g);
@@ -417,11 +404,7 @@ fn may_answer(cx: &mut Cx, idx: &Index, b: Bound, n: CapParam) -> Bool with Allo
 // The capability for a need that names an arena or an allocator's own region: a second one of the
 // effect may be another arena's, which only this body's own tell apart, unless the `destroy` wrote
 // the first, which stands again among those in scope. Of two over one storage, the first.
-fn one_of(cx: &mut Cx, idx: &Index, n: CapParam, given: &[Bound]) -> Option<Bound> with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn one_of(cx: &mut Cx, idx: &Index, n: CapParam, given: &[Bound]) -> Option<Bound> with Refusing {
     let found: Option<Bound> = None;
     let (again, other) = (false, false);
     // An arena's own `free` does nothing, whichever arena's it is.
@@ -458,9 +441,7 @@ fn own(r: Region) -> Bool {
 // The capability that answers `n` where a value of type `t` is destroyed: the first of `given`,
 // which `flatten` ends with those in scope, innermost first; else one the glue around was given.
 fn answering(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) -> Bound with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     if names_arena(cx, n) || own(n.region) {
         if let Some(b) = one_of(cx, idx, n, given) { return b }
@@ -483,12 +464,7 @@ fn answering(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) ->
 
 // Destroys the value of type `t` at address `p`; each capability it needs is the first of `given`
 // that serves.
-pub fn destroy_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn destroy_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with Lowering {
     if !dropped(cx, idx, t).runs || !live() { return };
     match cx.types.get(t) {
         Ty::Boxed(r, u) => {
@@ -532,12 +508,7 @@ pub fn destroy_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) wi
 }
 
 // `destroy[c̄] x`.
-pub fn destroy_local(cx: &mut Cx, idx: &Index, x: VarId, caps: Span<CapUse>) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn destroy_local(cx: &mut Cx, idx: &Index, x: VarId, caps: Span<CapUse>) with Lowering {
     let given: Buf<Bound> = Buf::new();
     for c in rows(&idx.cap_uses, caps) { given.push(capability(cx, idx, *c)) };
     let l = cx.local(x);
@@ -647,11 +618,7 @@ fn glue_caps(cx: &mut Cx, idx: &Index, needs: &Buf<CapParam>, caps: List<Cap>) -
 }
 
 // The capability parameter `n` of a `drop` block is: one of the glue's own needs.
-fn own_cap(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) -> Bound with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn own_cap(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) -> Bound with Refusing {
     for b in given {
         let any = n.region == Region::Ambient;
         if b.effect == n.effect && (any || b.region == n.region) { return *b }
@@ -660,12 +627,7 @@ fn own_cap(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) -> B
 }
 
 // Destroys the fields of the data value at `p`, those its `drop` block moved out apart.
-fn parts(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn parts(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with Lowering {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return };
     let n = idx.data(d).variants.len;
     let done = label();
@@ -700,7 +662,7 @@ fn parts(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with
 }
 
 // Whether destroying a value of `t` that is its variant `v` runs anything.
-fn owns(cx: &mut Cx, idx: &Index, t: TyId, v: u32) -> Bool with Alloc, Panic, Refuse {
+fn owns(cx: &mut Cx, idx: &Index, t: TyId, v: u32) -> Bool with Refusing {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return false };
     for i in 0..idx.variant(d, v).fields.len {
         let f = cx.layouts.part(idx, &mut cx.types, t, v, i).ty;
@@ -709,12 +671,7 @@ fn owns(cx: &mut Cx, idx: &Index, t: TyId, v: u32) -> Bool with Alloc, Panic, Re
     false
 }
 
-fn fields(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val, given: &[Bound]) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn fields(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val, given: &[Bound]) with Lowering {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return };
     for i in 0..idx.variant(d, v).fields.len {
         let f = cx.layouts.part(idx, &mut cx.types, t, v, i);
@@ -735,7 +692,7 @@ fn fields(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val, given: &[Bound]) wi
 
 // Releases the arenas in the value of type `t` at `p`, which nothing receives, in the order it
 // declares them (R-Owner clause 13).
-pub fn release_held(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
+pub fn release_held(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Lowering {
     if !cx.layout(idx, t).owns || !live() { return };
     match cx.types.get(t) {
         Ty::Arena | Ty::Tracked(_) => runtime(Rt::ArenaDestroy, &[p], None),
@@ -770,12 +727,12 @@ pub fn release_held(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic
 }
 
 // The value `o` ends where it was made: a statement's.
-pub fn discarded(cx: &mut Cx, idx: &Index, o: Out) with Alloc, Panic, Code, Refuse {
+pub fn discarded(cx: &mut Cx, idx: &Index, o: Out) with Lowering {
     if o.ty != NEVER { release_held(cx, idx, o.ty, o.val) }
 }
 
 // The value of type `t` at `p` is moved out, or given up: releasing the place does nothing now.
-pub fn emptied(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
+pub fn emptied(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Lowering {
     let l = cx.layout(idx, t);
     if l.owns { put(Do::Fill(p, Val::Bits(0), Val::Bits(l.size))) }
 }

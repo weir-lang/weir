@@ -9,12 +9,14 @@ use native::mir::{FunId, Mir};
 use native::options::{Options};
 use native::program::{lowered, lowered_library};
 use native::types::{Types};
-use opt::program::{shortened};
+use opt::program::{made_for};
 use place::{Sources};
 use refuse::{Refuse};
+use machine::archive::{is_archive};
 use machine::elf::{relocatable};
 use machine::lines::{describe};
 use machine::link;
+use machine::link::{Input};
 use machine::object::{Object};
 use machine::program;
 use machine::target::{Target};
@@ -24,28 +26,29 @@ use x86::program::{X86};
 use x86::wire::{Wired};
 
 // The object of `m` for it (`machine::program`).
-pub fn assembled(t: Target, m: &Mir, start: Option<(FunId, Str)>, traced: Bool) -> Object with
-    Many,
-    Lock portable,
-    Alloc {alloc: tail} portable,
-    Panic portable,
-{
+pub fn assembled(
+    t: Target,
+    m: &Mir,
+    start: Option<(FunId, Str)>,
+    traced: Bool,
+    apart: Bool,
+) -> Object with Many, Lock portable, Alloc {alloc: tail} portable, Panic portable {
     match t {
         X86_64 => {
             with X86;
             with Wired;
-            program::assembled(m, start, traced)
+            program::assembled(m, start, traced, apart)
         },
         Aarch64 => {
             with Arm64;
             with wire::Wired;
-            program::assembled(m, start, traced)
+            program::assembled(m, start, traced, apart)
         },
     }
 }
 
 // The program for it that the objects and libraries `files` make, or what keeps them from it.
-pub fn linked(t: Target, files: Buf<Buf<u8>>) -> Result<Buf<u8>, String> with
+pub fn linked(t: Target, files: &[Input]) -> Result<Buf<u8>, String> with
     Alloc {alloc: tail} portable,
     Panic portable,
 {
@@ -95,10 +98,10 @@ pub fn object(idx: &Index, types: Types, texts: &Sources, of: &Wanted) -> Buf<u8
     };
     if of.short {
         mir.signed = of.target is X86_64;
-        shortened(&mut mir, start.map(|s| s.0));
+        made_for(of.options.size, &mut mir, start.map(|s| s.0));
         if checked { check(&mir) }
     };
-    let o = assembled(of.target, &mir, start, of.lines);
+    let o = assembled(of.target, &mir, start, of.lines, of.library || of.short);
     if of.lines { describe(&mut o, &mir, &idx.places, texts, b".", b"std") };
     relocatable(&o)
 }
@@ -120,13 +123,18 @@ pub fn program(t: Target, o: Buf<u8>, others: &[Buf<u8>], to: &[u8]) -> Result<(
     Alloc {alloc: tail} portable,
     Panic portable,
 {
-    let files: Buf<Buf<u8>> = Buf::new();
-    files.push(o);
+    let read: Buf<Buf<u8>> = Buf::with_capacity(others.len());
     for path in others {
         let Some(b) = whole(path) else { return Err(String::from_fmt(f"cannot read {path}")) };
-        files.push(b)
+        read.push(b)
     }
-    let made = linked(t, files)?;
+    let files: Buf<Input> = Buf::new();
+    files.push(Input { name: b"the program", bytes: &o });
+    // An object beside the program's is of a runtime.
+    for path in others, b in &read {
+        files.push(Input { name: path, bytes: b, ours: !is_archive(b) })
+    };
+    let made = linked(t, &files)?;
     let done = {
         with Blocking;
         match named(to) {

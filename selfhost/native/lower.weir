@@ -28,11 +28,11 @@ use native::index::{Block, CapUse};
 use native::frozen::{alone, frozen};
 use native::insts::{Insts, Inst, What, Cap, ClosureAt, HandlerAt, NO_FNS};
 use native::layout::{Layouts, Layout};
-use native::mir::{Mir, Build, Code, Rep, Val, Slot, Label, Global, Inst as Do, Rt, FunId, Test, Text};
+use native::mir::{Build, Code, FunId, Global, Inst as Do, Label, Lowering, Mir, Rep, Rt, Slot, Test, Text, Val};
 use native::mir::{Until, bytes, load, test};
 use place::{NOWHERE};
 use many::{Many};
-use refuse::{Refuse, refuse_at};
+use refuse::{Refuse, Refusing, refuse_at};
 use native::expr::{block, To};
 use native::drop::{Drops, glue, release_held, discarded};
 use native::tracked::{Owners, backing, reserve_release, write_releases};
@@ -347,7 +347,7 @@ impl Cx {
         self.aborted.clear()
     }
 
-    pub fn layout(&mut self, idx: &Index, t: TyId) -> Layout with Alloc, Panic, Refuse {
+    pub fn layout(&mut self, idx: &Index, t: TyId) -> Layout with Refusing {
         self.layouts.of(idx, &mut self.types, t, idx.text(self.here.unit))
     }
 
@@ -408,7 +408,7 @@ impl Cx {
     }
 
     // A slot for a value of type `t`.
-    pub fn room(&mut self, idx: &Index, t: TyId) -> Val with Alloc, Panic, Code, Refuse {
+    pub fn room(&mut self, idx: &Index, t: TyId) -> Val with Lowering {
         let l = self.layout(idx, t);
         Val::Slot(slot(l.size, l.align))
     }
@@ -499,19 +499,14 @@ impl Cx {
     }
 
     // Has the value of type `t` at `p` released where it is left, if it holds an arena.
-    pub fn hold(&mut self, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
+    pub fn hold(&mut self, idx: &Index, t: TyId, p: Val) with Lowering {
         if t != NEVER && self.layout(idx, t).owns { self.push(Part::Owner(t, p)) }
     }
 
     // Has the operand of type `t` at `p` released with those of its list, which opened no scope
     // past the first `outside`, in the order they were made (R-Owner clause 10), if it holds an
     // arena, until `handed`.
-    pub fn wait(&mut self, idx: &Index, outside: usize, t: TyId, p: Val) with
-        Alloc,
-        Panic,
-        Code,
-        Refuse,
-    {
+    pub fn wait(&mut self, idx: &Index, outside: usize, t: TyId, p: Val) with Lowering {
         if t == NEVER || !self.layout(idx, t).owns { return };
         let from = self.here.waiting.len();
         if outside < self.here.scopes.len() {
@@ -526,12 +521,12 @@ impl Cx {
     }
 
     // The operands held past the first `outside` scopes are another's to release from here on.
-    pub fn handed(&mut self, idx: &Index, outside: usize) with Alloc, Panic, Code, Refuse {
+    pub fn handed(&mut self, idx: &Index, outside: usize) with Lowering {
         while outside < self.here.scopes.len() { self.pop(idx) }
     }
 
     // Leaves the scopes past the first `outside` where the code runs on, the last opened first.
-    pub fn end_scopes(&mut self, idx: &Index, outside: usize) with Alloc, Panic, Code, Refuse {
+    pub fn end_scopes(&mut self, idx: &Index, outside: usize) with Lowering {
         while outside < self.here.scopes.len() {
             let s = self.here.scopes[self.here.scopes.len() - 1];
             if live() { self.run(idx, s.part, false) };
@@ -565,7 +560,7 @@ impl Cx {
 
     // Ends the innermost scope: writes its pad when an unwind enters it. The normal way past it
     // runs its part itself (`run`), and jumps over the pad.
-    pub fn pop(&mut self, idx: &Index) with Alloc, Panic, Code, Refuse {
+    pub fn pop(&mut self, idx: &Index) with Lowering {
         let s = self.here.scopes.pop().expect("a scope is open");
         if !s.entered { return };
         let after = label();
@@ -585,7 +580,7 @@ impl Cx {
     }
 
     // Runs what leaving scope `p` runs, by an unwind or not.
-    pub fn run(&mut self, idx: &Index, p: Part, unwinding: Bool) with Alloc, Panic, Code, Refuse {
+    pub fn run(&mut self, idx: &Index, p: Part, unwinding: Bool) with Lowering {
         match p {
             Guard(b) => {
                 if unwinding {
@@ -623,7 +618,7 @@ impl Cx {
 
     // Runs what a `return`, `break` or `continue` to `goal` runs, innermost scope first, leaving
     // them open for the code after it, and goes there.
-    pub fn leave(&mut self, idx: &Index, goal: Goal) with Alloc, Panic, Code, Refuse {
+    pub fn leave(&mut self, idx: &Index, goal: Goal) with Lowering {
         let depth = match goal {
             Goal::Jump(depth, _, _) => depth,
             Goal::Return(_) | Kept(_) => 0,
@@ -650,7 +645,7 @@ impl Cx {
     }
 
     // `goal`, the value a `return` gives back put where code run later finds it.
-    fn keep(&mut self, idx: &Index, goal: Goal) -> Goal with Alloc, Panic, Code, Refuse {
+    fn keep(&mut self, idx: &Index, goal: Goal) -> Goal with Lowering {
         let Goal::Return(v) = goal else { return goal };
         let Some(r) = result_rep(self, idx, self.here.ret) else { return goal };
         let l = self.layout(idx, self.here.ret);
@@ -659,7 +654,7 @@ impl Cx {
         Kept(s)
     }
 
-    fn arrive(&mut self, idx: &Index, goal: Goal) with Alloc, Panic, Code, Refuse {
+    fn arrive(&mut self, idx: &Index, goal: Goal) with Lowering {
         match goal {
             Goal::Jump(_, l, first) => {
                 over(first, Until::Block, Val::Null);
@@ -674,7 +669,7 @@ impl Cx {
     }
 
     // Returns `v`, its result stored already when it is `Memory`; the scopes are left.
-    pub fn give_back(&mut self, idx: &Index, v: Val) with Alloc, Panic, Code, Refuse {
+    pub fn give_back(&mut self, idx: &Index, v: Val) with Lowering {
         if let Some(l) = self.here.after { return put(Do::Jump(l)) };
         let r = result_rep(self, idx, self.here.ret);
         put(Do::Return(Val::Null, if r.is_some() { Some(v) } else { None }))
@@ -691,7 +686,7 @@ impl Cx {
 }
 
 // Notes where a function's `Memory` result goes: the number of the parameter after it.
-pub fn place_result(cx: &mut Cx, idx: &Index, ret: TyId) -> u32 with Alloc, Panic, Refuse {
+pub fn place_result(cx: &mut Cx, idx: &Index, ret: TyId) -> u32 with Refusing {
     let big = in_memory(cx, idx, ret);
     cx.here.out = if big { Val::Param(0) } else { Val::Undef };
     if big { 1 } else { 0 }
@@ -699,7 +694,7 @@ pub fn place_result(cx: &mut Cx, idx: &Index, ret: TyId) -> u32 with Alloc, Pani
 
 // How a function answers a value of type `t`: in a register, or `None` where there is nothing to
 // answer or it goes through memory.
-pub fn result_rep(cx: &mut Cx, idx: &Index, t: TyId) -> Option<Rep> with Alloc, Panic, Refuse {
+pub fn result_rep(cx: &mut Cx, idx: &Index, t: TyId) -> Option<Rep> with Refusing {
     if t == UNIT || t == NEVER { return None };
     match cx.layout(idx, t).rep {
         Rep::Memory => None,
@@ -707,7 +702,7 @@ pub fn result_rep(cx: &mut Cx, idx: &Index, t: TyId) -> Option<Rep> with Alloc, 
     }
 }
 
-pub fn in_memory(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Alloc, Panic, Refuse {
+pub fn in_memory(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Refusing {
     cx.layout(idx, t).rep is Rep::Memory
 }
 
@@ -720,7 +715,7 @@ pub fn signature(
     own: Bool,
     caps: List<Cap>,
     params: &[TyId],
-) -> Buf<Rep> with Alloc, Panic, Refuse {
+) -> Buf<Rep> with Refusing {
     let out: Buf<Rep> = Buf::new();
     if in_memory(cx, idx, ret) { out.push(Rep::Ptr) };
     if own { out.push(Rep::Ptr) };
@@ -772,7 +767,7 @@ pub fn bind_params(
     fns: List<ClosureAt>,
     first: VarId,
     at: u32,
-) with Alloc, Panic, Code, Refuse {
+) with Lowering {
     let callbacks = 0usize;
     for t in tys, i in 0u32.. {
         let l = cx.layout(idx, *t);
@@ -813,7 +808,7 @@ pub fn is_callback(cx: &Cx, t: TyId) -> Bool with Panic {
 }
 
 // Asks for what the program may start at, `main` or each of `from`, the first functions of `m`.
-pub fn program(cx: &mut Cx, idx: &Index, from: &[FnId], m: &mut Mir) with Alloc, Panic, Refuse {
+pub fn program(cx: &mut Cx, idx: &Index, from: &[FnId], m: &mut Mir) with Refusing {
     m.tracks = !idx.pars.is_empty() || idx.handlers.iter().any(|h| h.drives);
     for &of in from {
         let caps: Buf<Cap> = Buf::new();
@@ -905,7 +900,7 @@ fn inlined(cx: &Cx, idx: &Index, w: What) -> Option<InlineHint> with Panic {
 
 // Refuses a program where an `abort`'s value was written at another size than its `with` reads: an
 // unsuffixed literal, the one thing an accepted program leaves to say.
-fn agree(cx: &mut Cx, idx: &Index) with Alloc, Panic, Refuse {
+fn agree(cx: &mut Cx, idx: &Index) with Refusing {
     for i in 0..cx.aborted.len() {
         let (h, t) = cx.aborted[i];
         for k in 0..cx.ended.len() {
@@ -947,7 +942,7 @@ fn function(cx: &mut Cx, idx: &Index, i: Inst, f: FnId, m: &mut Mir) with
 }
 
 // Lowers a unit's body and its return.
-pub fn body(cx: &mut Cx, idx: &Index, b: Block) with Alloc, Panic, Code, Refuse {
+pub fn body(cx: &mut Cx, idx: &Index, b: Block) with Lowering {
     let ret = cx.here.ret;
     let to = if in_memory(cx, idx, ret) { To::At(cx.here.out) } else { To::Value };
     let v = block(cx, idx, b, Some(ret), to);

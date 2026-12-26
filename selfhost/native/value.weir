@@ -10,8 +10,8 @@ use native::insts::{Cap};
 use native::expr::{Out, To, expr, written_at};
 use native::call::{capability, perform_on};
 use native::pool::{moved};
-use native::mir::{Code, Val, Rep, Rt, Test, Label, Inst as Do, load, past, test, first, second};
-use refuse::{Refuse};
+use native::mir::{Code, Inst as Do, Label, Lowering, Rep, Rt, Test, Val, first, load, past, second, test};
+use refuse::{Refusing};
 
 pub const OOB: Str = "index out of bounds";
 
@@ -20,7 +20,7 @@ pub const SOME: u32 = 0;
 pub const NONE: u32 = 1;
 
 // Stores the value `v` of type `t`, its address when it is `Memory`, at `p`.
-pub fn store(cx: &mut Cx, idx: &Index, t: TyId, v: Val, p: Val) with Alloc, Panic, Code, Refuse {
+pub fn store(cx: &mut Cx, idx: &Index, t: TyId, v: Val, p: Val) with Lowering {
     let l = cx.layout(idx, t);
     match l.rep {
         Rep::Memory => put(Do::Copy(p, v, Val::Bits(l.size))),
@@ -30,12 +30,7 @@ pub fn store(cx: &mut Cx, idx: &Index, t: TyId, v: Val, p: Val) with Alloc, Pani
 }
 
 // The address of `v` of type `t`: a slot of its own for one held in a register.
-pub fn address_of(cx: &mut Cx, idx: &Index, t: TyId, v: Val) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn address_of(cx: &mut Cx, idx: &Index, t: TyId, v: Val) -> Val with Lowering {
     let l = cx.layout(idx, t);
     if l.rep is Rep::Memory { return v };
     let at = Val::Slot(slot(l.size, l.align));
@@ -44,7 +39,7 @@ pub fn address_of(cx: &mut Cx, idx: &Index, t: TyId, v: Val) -> Val with
 }
 
 // Where a `Memory` value of type `t` for `to` is written.
-pub fn room_for(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Val with Alloc, Panic, Code, Refuse {
+pub fn room_for(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Val with Lowering {
     match to {
         At(p) => p,
         Value => cx.room(idx, t),
@@ -71,12 +66,7 @@ fn op_name(idx: &Index, e: EffectId, op: &[u8]) -> Name with Panic {
 }
 
 // Performs `op` on `c` with operands lowered already.
-pub fn perform(cx: &mut Cx, idx: &Index, c: Bound, op: &[u8], args: &[Val]) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn perform(cx: &mut Cx, idx: &Index, c: Bound, op: &[u8], args: &[Val]) -> Out with Lowering {
     perform_on(cx, idx, c, op_name(idx, c.effect.effect, op), args, To::Value)
 }
 
@@ -119,12 +109,7 @@ fn unanswered(c: Choice) {
 }
 
 // Starts the code reached where `ok` holds, whose value `some` answers.
-pub fn if_some(cx: &mut Cx, idx: &Index, elem: TyId, ok: Val, to: To) -> Choice with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn if_some(cx: &mut Cx, idx: &Index, elem: TyId, ok: Val, to: To) -> Choice with Lowering {
     let ty = prelude_ty(cx, idx, b"Option", &[elem]);
     let at = room_for(cx, idx, ty, to);
     let (then, none, done) = (label(), label(), label());
@@ -134,7 +119,7 @@ pub fn if_some(cx: &mut Cx, idx: &Index, elem: TyId, ok: Val, to: To) -> Choice 
 }
 
 // `Some(v)` where the code `if_some` started ends, else `None`.
-pub fn some(cx: &mut Cx, idx: &Index, c: Choice, v: Val) -> Out with Alloc, Panic, Code, Refuse {
+pub fn some(cx: &mut Cx, idx: &Index, c: Choice, v: Val) -> Out with Lowering {
     let Choice { ty, at, to, none, done } = c;
     cx.layout(idx, ty);
     let f = cx.layouts.part(idx, &mut cx.types, ty, SOME, 0);
@@ -188,10 +173,7 @@ pub fn next_turn(t: Turn) with Code {
 
 // The operand `i` of a built-in, `None` where evaluating it does not come back.
 pub fn arg(cx: &mut Cx, idx: &Index, c: Call, i: usize, want: Option<TyId>) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let o = expr(cx, idx, arg_id(idx, c, i), want, To::Value);
     if o.ty == NEVER || !live() { None } else { Some(o) }
@@ -202,18 +184,13 @@ pub fn arg_id(idx: &Index, c: Call, i: usize) -> ExprId with Panic {
 }
 
 // The address and length of the view operand `i` is.
-pub fn view_arg(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(Val, Val)> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn view_arg(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(Val, Val)> with Lowering {
     let v = arg(cx, idx, c, i, None)?.val;
     Some((first(v), second(v)))
 }
 
 // The type a built-in's type argument `i` is here.
-pub fn type_arg(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> TyId with Alloc, Panic, Refuse {
+pub fn type_arg(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> TyId with Refusing {
     let Some(ts) = c.types else {
         cx.refuse(idx, "a built-in without its type arguments, in", cx.here.unit)
     };
@@ -241,18 +218,13 @@ fn is_root(c: Bound) -> Bool {
 }
 
 // `c.panic(m)`; no code after it is reached.
-pub fn panic_with(cx: &mut Cx, idx: &Index, c: Bound, m: Val) with Alloc, Panic, Code, Refuse {
+pub fn panic_with(cx: &mut Cx, idx: &Index, c: Bound, m: Val) with Lowering {
     perform(cx, idx, c, b"panic", &[m]);
     put(Do::Unreachable)
 }
 
 // The panic of index `i` past `n` elements, which the root's halt names.
-pub fn panic_bounds(cx: &mut Cx, idx: &Index, c: Bound, i: Val, n: Val) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn panic_bounds(cx: &mut Cx, idx: &Index, c: Bound, i: Val, n: Val) with Lowering {
     cx.bounded(true);
     if is_root(c) {
         runtime(Rt::FatalBounds, &[i, n, c.word], None);
@@ -263,12 +235,7 @@ pub fn panic_bounds(cx: &mut Cx, idx: &Index, c: Bound, i: Val, n: Val) with
 }
 
 // The panic of `m`, which the root's halt follows with the `n` bytes at `p`.
-pub fn panic_detail(cx: &mut Cx, idx: &Index, c: Bound, m: Val, p: Val, n: Val) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn panic_detail(cx: &mut Cx, idx: &Index, c: Bound, m: Val, p: Val, n: Val) with Lowering {
     if is_root(c) {
         runtime(Rt::FatalDetail, &[m, p, n, c.word], None);
         put(Do::Unreachable)
@@ -279,12 +246,7 @@ pub fn panic_detail(cx: &mut Cx, idx: &Index, c: Bound, m: Val, p: Val, n: Val) 
 
 // Panics with `m` where `bad` holds; the code after it is reached where it does not. Without a
 // capability the checker proved it never does.
-pub fn trap_if(cx: &mut Cx, idx: &Index, c: Option<Bound>, bad: Val, m: Str) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn trap_if(cx: &mut Cx, idx: &Index, c: Option<Bound>, bad: Val, m: Str) with Lowering {
     let c = c ?? return;
     let (trap, on) = (label(), label());
     put(Do::Branch(bad, trap, on));
@@ -294,12 +256,7 @@ pub fn trap_if(cx: &mut Cx, idx: &Index, c: Option<Bound>, bad: Val, m: Str) wit
 }
 
 // `trap_if` for index `i` of `n` elements.
-pub fn trap_bounds(cx: &mut Cx, idx: &Index, c: Option<Bound>, i: Val, n: Val) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn trap_bounds(cx: &mut Cx, idx: &Index, c: Option<Bound>, i: Val, n: Val) with Lowering {
     let Some(c) = c else { return cx.bounded(false) };
     let (trap, on) = (label(), label());
     put(Do::Branch(test(Test::LeU, Rep::I64, n, i), trap, on));
@@ -309,6 +266,6 @@ pub fn trap_bounds(cx: &mut Cx, idx: &Index, c: Option<Bound>, i: Val, n: Val) w
 }
 
 // The answer of a built-in that answers `()`.
-pub fn unit(cx: &mut Cx, idx: &Index, to: To) -> Out with Alloc, Panic, Code, Refuse {
+pub fn unit(cx: &mut Cx, idx: &Index, to: To) -> Out with Lowering {
     native::expr::deliver(cx, idx, UNIT, Val::Bits(0), to)
 }

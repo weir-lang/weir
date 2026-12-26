@@ -18,7 +18,7 @@ use native::types::{TyId, EnvId};
 use native::index::{ConstId, ExprId, FnId, HandlerId, Index, Name, Root};
 use native::mir::{FunId};
 use native::cpu::{Features, NONE};
-use refuse::{Refuse, refuse};
+use refuse::{Refusing, refuse};
 
 // The deepest nesting of handlers and closures an instance names: R-Canon clause 13's limit, past
 // what a program writes out.
@@ -153,6 +153,8 @@ struct Made: forget copy {
 }
 
 pub struct Insts {
+    // The CPU features the whole program is compiled with, which it runs nowhere without.
+    pub base: Features,
     handlers: Interner<HandlerAt, HandlerInst>,
     made: Table<HandlerAt, Made>,
     closures: Interner<ClosureAt, ClosureInst>,
@@ -177,6 +179,7 @@ pub struct Insts {
 impl Insts {
     pub fn new() -> Insts with Alloc {
         Insts {
+            base: NONE,
             handlers: Interner::new(),
             made: Table::new(),
             closures: Interner::new(),
@@ -232,11 +235,7 @@ impl Insts {
     }
 
     // The handler instance `h`, met while lowering `unit`.
-    pub fn handler(&mut self, idx: &Index, h: HandlerInst, unit: &[u8]) -> HandlerAt with
-        Alloc,
-        Panic,
-        Refuse,
-    {
+    pub fn handler(&mut self, idx: &Index, h: HandlerInst, unit: &[u8]) -> HandlerAt with Refusing {
         let at = self.handlers.id(h);
         if at.index() < self.made.len() { return at };
         let depth = self.cap_depth(h.caps) + 1;
@@ -251,7 +250,7 @@ impl Insts {
             }
         }
         let own = if let Some(f) = decl.proves { f.set() } else { h.level };
-        let features = own.with(self.proved(h.caps));
+        let features = own.with(self.proved(h.caps)).with(self.base);
         self.made.push(Made { depth, held, features })
     }
 
@@ -268,7 +267,8 @@ impl Insts {
         self.made.at(h).features
     }
 
-    // The CPU features instance `i` is compiled with: those of every capability it is given.
+    // The CPU features instance `i` is compiled with: the program's, and those of every capability it
+    // is given.
     pub fn features(&self, i: Inst) -> Features with Panic {
         let own = match i.what {
             What::Clause(h, _) | Raise(h, _, _) | Finally(h) | Drive(h, _) => self.proved_by(h),
@@ -279,7 +279,7 @@ impl Insts {
             },
             _ => NONE,
         };
-        own.with(self.proved(i.caps))
+        own.with(self.proved(i.caps)).with(self.base)
     }
 
     pub fn handler_of(&self, h: HandlerAt) -> HandlerInst with Panic {
@@ -287,7 +287,7 @@ impl Insts {
     }
 
     // The closure instance `c`, met while lowering `unit`.
-    pub fn closure(&mut self, c: ClosureInst, unit: &[u8]) -> ClosureAt with Alloc, Panic, Refuse {
+    pub fn closure(&mut self, c: ClosureInst, unit: &[u8]) -> ClosureAt with Refusing {
         let at = self.closures.id(c);
         if at.index() < self.closure_depth.len() { return at };
         let depth = self.cap_depth(c.given);

@@ -1,0 +1,401 @@
+// Where the parts of a linked program lie, in its file and in memory: classes of them one after another,
+// and what the system is told of each run of classes that it treats alike.
+//
+// A byte's place in the file and its address agree in their page, so a class starts in the file where
+// the one before it ends, and the page the two share is in memory twice where they are treated apart.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, DeriveOrdinal, Eq, Hash, Ordinal, max};
+use std::wire::{put_u16_le, put_u32_le, put_u64_le};
+use machine::object::{aligned};
+
+// In the order they lie in memory.
+pub enum Class: forget copy {
+    // The file's header and the rows of `segments`; the loader's path, and what it reads: names by
+    // their hashes, symbols, the version of each, the versions, texts, addresses to write.
+    Head,
+    Loader,
+    Hash,
+    Symbols,
+    Versions,
+    Needs,
+    Texts,
+    Moves,
+    Packed,
+    Constant,
+    // How to unwind C's frames, and those by their functions.
+    FrameIndex,
+    Frames,
+    Run,
+    Steps,
+    // Each thread's own: its first bytes, and how many zeros follow, which take no room of the
+    // program's.
+    Thread,
+    ThreadZero,
+    // What C's library runs before `main`, first and then, and after it.
+    First,
+    Init,
+    Fini,
+    // Written before the program starts and never again: its constants with addresses in them, what
+    // the loader reads and writes, and the words that hold addresses.
+    Fixed,
+    Dynamic,
+    Words,
+    Data,
+    Zero,
+}
+
+impl Eq for Class = DeriveEq;
+impl Hash for Class = DeriveHash;
+impl Ordinal for Class = DeriveOrdinal;
+
+pub const CLASSES: usize = 24;
+
+const ALL: [Class; CLASSES] = [
+    Head,
+    Loader,
+    Hash,
+    Symbols,
+    Versions,
+    Needs,
+    Texts,
+    Moves,
+    Packed,
+    Constant,
+    FrameIndex,
+    Frames,
+    Run,
+    Steps,
+    Class::Thread,
+    ThreadZero,
+    First,
+    Init,
+    Fini,
+    Fixed,
+    Dynamic,
+    Words,
+    Data,
+    Zero,
+];
+
+// How the system treats a class: 0 it is read, 1 run, 2 written until the program starts, 3 written.
+fn share(c: Class) -> usize {
+    match c {
+        Run | Steps => 1,
+        Class::Thread | ThreadZero | First | Init | Fini | Fixed | Dynamic | Words => 2,
+        Data | Zero => 3,
+        _ => 0,
+    }
+}
+
+const FLAGS: [u32; 4] = [4, 5, 6, 6];
+
+struct Room: forget copy {
+    size: usize = 0,
+    align: usize = 1,
+    // Its address, where the program is linked for, and its place in the file.
+    address: usize = 0,
+    place: usize = 0,
+}
+
+pub struct Rooms {
+    pub base: usize,
+    page: usize,
+    // Whether the loader keeps the program from writing what it has written.
+    pub guarded: Bool,
+    rooms: [Room; CLASSES],
+}
+
+// Bytes of the file the system puts in memory, or tells the loader of.
+struct Segment: forget copy {
+    // 1 is given memory.
+    sort: u32 = 1,
+    // 1 runs, 2 is written to, 4 is read.
+    flags: u32 = 4,
+    address: usize = 0,
+    place: usize = 0,
+    size: usize = 0,
+    // The bytes in memory, where they are more.
+    room: usize = 0,
+    align: usize = 8,
+}
+
+// The rows of the system's headers that say what each is, in the order of the numbers.
+const HEADERS: u32 = 6;
+const LOADER: u32 = 3;
+const DYNAMIC: u32 = 2;
+const THREAD: u32 = 7;
+const GUARDED: u32 = 0x6474_E552;
+const STACK: u32 = 0x6474_E551;
+const FRAMES: u32 = 0x6474_E550;
+
+impl Rooms {
+    pub fn new(base: usize, page: usize, guarded: Bool) -> Rooms {
+        Rooms { base, page, guarded, rooms: [Room {}; CLASSES] }
+    }
+
+    fn room(&mut self, c: Class) -> &mut Room with Panic {
+        &mut self.rooms[c.ordinal()]
+    }
+
+    fn at(&self, c: Class) -> Room with Panic {
+        self.rooms[c.ordinal()]
+    }
+
+    // Takes room for `size` bytes in `c`: how far into it they are.
+    pub fn take(&mut self, c: Class, size: usize, align: usize) -> usize with Panic {
+        let r = self.room(c);
+        let at = aligned(r.size, align);
+        r.size = at + size;
+        r.align = max(r.align, align);
+        at
+    }
+
+    pub fn size(&self, c: Class) -> usize with Panic {
+        self.at(c).size
+    }
+
+    pub fn address(&self, c: Class) -> usize with Panic {
+        self.at(c).address
+    }
+
+    pub fn place(&self, c: Class) -> usize with Panic {
+        self.at(c).place
+    }
+
+    // Where in the file what is at `address`, in `c`, is.
+    pub fn in_file(&self, c: Class, address: usize) -> usize with Panic {
+        self.place(c) + (address - self.address(c))
+    }
+
+    // How many bytes the file has of the program's memory.
+    pub fn end(&self) -> usize with Panic {
+        self.place(Zero)
+    }
+
+    // The bytes of each thread's own, what they are aligned to, and where among them the zeros start.
+    pub fn thread(&self) -> (usize, usize, usize) with Panic {
+        let (own, zero) = (self.at(Class::Thread), self.at(ThreadZero));
+        let from = aligned(own.size, zero.align);
+        (from + zero.size, max(own.align, zero.align), from)
+    }
+
+    // Gives each class its place.
+    pub fn lay(&mut self) with Alloc, Panic {
+        // It is there before it is measured, and has a segment.
+        self.room(Head).size = 64;
+        self.room(Head).size = 64 + 56 * self.segments().len();
+        self.room(Class::Thread).align = self.thread().1;
+        let (place, address, last) = (0usize, self.base, 0usize);
+        for c in ALL {
+            let r = self.at(c);
+            let s = self.kept(c);
+            if s != last {
+                last = s;
+                address = aligned(address, self.page) + place % self.page
+            };
+            // What each thread has is told of though none of it is in the file.
+            if r.size != 0 || c is Class::Thread {
+                let to = aligned(address, r.align);
+                place += to - address;
+                address = to
+            };
+            let to = self.room(c);
+            to.address = address;
+            to.place = place;
+            if c is ThreadZero { continue };
+            address += r.size;
+            if !(c is Zero) { place += r.size }
+        }
+    }
+
+    // As `share`; what nothing guards is written like the rest.
+    fn kept(&self, c: Class) -> usize {
+        match share(c) {
+            2 if !self.guarded => 3,
+            n => n,
+        }
+    }
+
+    fn whole(&self, c: Class, sort: u32) -> Segment with Panic {
+        let r = self.at(c);
+        Segment { sort, address: r.address, place: r.place, size: r.size, room: r.size }
+    }
+
+    // What the system is told: of what the loader reads, what is given memory, and the rest.
+    fn segments(&self) -> Buf<Segment> with Alloc, Panic {
+        let out: Buf<Segment> = Buf::new();
+        if self.size(Loader) != 0 {
+            out.push(self.whole(Head, HEADERS));
+            let h = &mut out[0];
+            h.place = 64;
+            h.address += 64;
+            // It is measured before it is known.
+            h.size = h.size -| 64;
+            h.room = h.size;
+            out.push(Segment { align: 1, ..self.whole(Loader, LOADER) })
+        };
+        for n in 0..4 {
+            let of: Option<Segment> = None;
+            for c in ALL {
+                let r = self.at(c);
+                if self.kept(c) != n || r.size == 0 || c is ThreadZero { continue };
+                let s = of.get_or_insert(Segment {
+                    flags: FLAGS[n],
+                    address: r.address,
+                    place: r.place,
+                    align: self.page,
+                });
+                s.room = r.address + r.size - s.address;
+                if !(c is Zero) { s.size = s.room }
+            };
+            let Some(s) = of else { continue };
+            // The loader guards whole pages.
+            if n == 2 { s.room = aligned(s.address + s.room, self.page) - s.address };
+            out.push(s);
+            if n == 2 { out.push(Segment { sort: GUARDED, flags: 4, align: 1, ..s }) }
+        };
+        if self.size(Dynamic) != 0 {
+            out.push(Segment { flags: 6, ..self.whole(Dynamic, DYNAMIC) })
+        };
+        let (room, align, _) = self.thread();
+        if room != 0 { out.push(Segment { room, align, ..self.whole(Class::Thread, THREAD) }) };
+        if self.size(FrameIndex) != 0 { out.push(self.whole(FrameIndex, FRAMES)) };
+        // Its flags say no code on the stack runs.
+        out.push(Segment { sort: STACK, flags: 6 });
+        out
+    }
+
+    // Writes the header of the program's file, which starts at `entry`, its sections' `count` rows at
+    // `rows`, and the rows of the segments.
+    pub fn head(&self, out: &mut [u8], machine: u16, entry: usize, rows: usize, count: usize) with
+        Alloc,
+        Panic,
+    {
+        let segments = self.segments();
+        let head: Buf<u8> = Buf::new();
+        head.extend_from_slice(b"\x7FELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        put_u16_le(&mut head, if self.base == 0 { 3 } else { 2 });
+        put_u16_le(&mut head, machine);
+        put_u32_le(&mut head, 1);
+        put_u64_le(&mut head, u64::from(entry));
+        put_u64_le(&mut head, 64);
+        put_u64_le(&mut head, u64::from(rows));
+        put_u32_le(&mut head, 0);
+        for n in [64, 56, segments.len(), 64, count, count - 1] {
+            put_u16_le(&mut head, n.wrap::<u16>())
+        };
+        for s in &segments {
+            put_u32_le(&mut head, s.sort);
+            put_u32_le(&mut head, s.flags);
+            for n in [s.place, s.address, s.address, s.size, s.room, s.align] {
+                put_u64_le(&mut head, u64::from(n))
+            }
+        };
+        (&mut out[..head.len()]).copy_from_slice(&head)
+    }
+
+    // The rows of the program's sections, a class each, their names appended to `names`; and which row
+    // each class has, 0 for none.
+    pub fn sections(&self, names: &mut Buf<u8>) -> (Buf<Row>, [u16; CLASSES]) with Alloc, Panic {
+        let out: Buf<Row> = Buf::new();
+        out.push(Row { sort: 0 });
+        let which = [0u16; CLASSES];
+        for c in ALL {
+            let r = self.at(c);
+            if r.size == 0 || c is Head { continue };
+            which[c.ordinal()] = out.len().wrap::<u16>();
+            let (name, sort, flags, entry) = kind(c);
+            out.push(Row {
+                name: added(names, name.as_bytes()),
+                sort,
+                flags,
+                address: r.address,
+                place: r.place,
+                size: r.size,
+                // How many of the loader's symbols are the program's alone: the first, of nothing.
+                info: if c is Symbols { 1 } else { 0 },
+                align: r.align,
+                entry,
+            })
+        };
+        for (c, to) in [
+            (Class::Hash, Symbols),
+            (Symbols, Texts),
+            (Versions, Symbols),
+            (Needs, Texts),
+            (Moves, Symbols),
+            (Dynamic, Texts),
+        ] {
+            let k = usize::from(which[c.ordinal()]);
+            if k != 0 { out[k].link = u32::from(which[to.ordinal()]) }
+        };
+        (out, which)
+    }
+}
+
+// What a section of the class is: its name, its sort, its flags, and how long an entry of it is.
+fn kind(c: Class) -> (Str, u32, u64, u64) {
+    match c {
+        Head => ("", 1, 2, 0),
+        Loader => (".interp", 1, 2, 0),
+        Hash => (".gnu.hash", 0x6FFF_FFF6, 2, 0),
+        Symbols => (".dynsym", 11, 2, 24),
+        Versions => (".gnu.version", 0x6FFF_FFFF, 2, 2),
+        Needs => (".gnu.version_r", 0x6FFF_FFFE, 2, 0),
+        Texts => (".dynstr", 3, 2, 0),
+        Moves => (".rela.dyn", 4, 2, 24),
+        Packed => (".relr.dyn", 19, 2, 8),
+        Constant => (".rodata", 1, 2, 0),
+        FrameIndex => (".eh_frame_hdr", 1, 2, 0),
+        Frames => (".eh_frame", 1, 2, 0),
+        Run => (".text", 1, 6, 0),
+        Steps => (".plt", 1, 6, 16),
+        Class::Thread => (".tdata", 1, 0x403, 0),
+        ThreadZero => (".tbss", 8, 0x403, 0),
+        First => (".preinit_array", 16, 3, 8),
+        Init => (".init_array", 14, 3, 8),
+        Fini => (".fini_array", 15, 3, 8),
+        Fixed => (".data.rel.ro", 1, 3, 0),
+        Dynamic => (".dynamic", 6, 3, 16),
+        Words => (".got", 1, 3, 8),
+        Data => (".data", 1, 3, 0),
+        Zero => (".bss", 8, 3, 0),
+    }
+}
+
+// A row of the table of a program's sections, which is for tools alone.
+pub struct Row: forget copy {
+    pub name: u32 = 0,
+    pub sort: u32,
+    pub flags: u64 = 0,
+    pub address: usize = 0,
+    pub place: usize = 0,
+    pub size: usize = 0,
+    pub link: u32 = 0,
+    pub info: usize = 0,
+    pub align: usize = 1,
+    pub entry: u64 = 0,
+}
+
+impl Row {
+    pub fn put(self, out: &mut Buf<u8>) with Alloc {
+        put_u32_le(out, self.name);
+        put_u32_le(out, self.sort);
+        put_u64_le(out, self.flags);
+        put_u64_le(out, u64::from(self.address));
+        put_u64_le(out, u64::from(self.place));
+        put_u64_le(out, u64::from(self.size));
+        put_u32_le(out, self.link);
+        put_u32_le(out, self.info.wrap::<u32>());
+        put_u64_le(out, u64::from(self.align));
+        put_u64_le(out, self.entry)
+    }
+}
+
+// Appends `name` and a NUL; where it starts.
+pub fn added(names: &mut Buf<u8>, name: &[u8]) -> u32 with Alloc {
+    let at = names.len().wrap::<u32>();
+    names.extend_from_slice(name);
+    names.push(0);
+    at
+}

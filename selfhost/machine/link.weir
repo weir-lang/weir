@@ -1,741 +1,1147 @@
-// A linker: objects and shared libraries in, a Linux program out, of the machine `Wire` is of.
+// A linker: objects, libraries of objects and shared libraries in, a Linux program out, of the machine
+// `Wire` is of.
 //
-// The program is at a fixed address and each byte of the file lies at `BASE` past its place there,
-// so an address is a sum and nothing is left for a loader to move. What no object defines is a
-// shared library's: the program then names its loader, the libraries and, for each such symbol, a
-// word the loader puts its address in. With nothing missing it has no loader, and starts on the
-// kernel's interface alone.
+// What no object defines is a library's. An object of a library of objects is taken where it defines
+// what is still missing; a shared library is named for the loader, and each of its symbols that the
+// program uses has a word in it that the loader puts the address in, and a function that is called a
+// step that goes where the word says. With no shared library there is no loader: the program starts on
+// the kernel's interface alone, at a fixed address. One with a loader lies wherever that puts it,
+// unless code in it takes an address for four bytes long.
 //
-// The files' parts go in `Class`es, those of one class after another in the order given. Unwinding
-// tables, notes and all that is not given memory are left out.
+// Of the files' parts those that something asks for, from where the program starts on, go into the
+// program (`machine::pieces`), and of those the ones of one class after another (`machine::rooms`).
+// Notes and all that is not given memory are left out.
 use std::buf::{Buf};
-use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal, max};
+use std::cmp::{max, min};
 use std::map::{HashMap};
 use std::result::{catch};
+use std::set::{HashSet};
 use std::string::{String};
 use std::wire::{put_u16_le, put_u32_le, put_u64_le};
+use machine::archive;
+use machine::dynamic::{Export, Import, Of, READS_PACKED, Tables, Told, packed, tables};
 use machine::elf::{relocatable};
-use machine::input::{Entry, File, Fix, INIT_ARRAY, NOBITS, NOTE, PROGBITS, Part, RELA};
-use machine::object::{Format, Meaning, Wire, aligned};
+use machine::frames;
+use machine::frames::{Frame};
+use machine::input::{COMMON, Entry, File, Fix, NUMBER, PROGBITS, Part, RELA};
+use machine::object::{Format, Turn, Wire, aligned};
+use machine::pieces;
+use machine::pieces::{Meant, Piece, cut, fold, found};
 use machine::program::{Machine, starter};
+use machine::rooms::{Class, Rooms, Row, added};
 
 const BASE: usize = 0x40_0000;
 
-// In the order they lie in memory.
-enum Class: forget copy {
-    Constant,
-    Run,
-    // Each thread's own: its first bytes, and how many zeros follow.
-    Thread,
-    Init,
-    Data,
-    Zero,
-    ThreadZero,
+// A file to link.
+pub struct Input: copy {
+    // By which a program asks for a shared library that says no name of its own.
+    pub name: &[u8],
+    pub bytes: &[u8],
+    // Whether the program takes a shared library even where it uses nothing of it.
+    pub kept: Bool = false,
+    // Whether its names are the toolchain's: no library's calls of the same reach them.
+    pub ours: Bool = false,
 }
 
-impl Eq for Class = DeriveEq;
-impl Ordinal for Class = DeriveOrdinal;
-
-const CLASSES: usize = 7;
-
-// A place in the program: a class and the bytes into it.
-struct Spot: forget copy {
-    class: Class,
-    at: usize,
+// What a word holds, where that is one of the program's own: the address of a symbol, or how far it
+// is from the thread's register.
+struct Word: forget copy {
+    of: Meant,
+    own: Bool,
 }
 
-// What a symbol of a file stands for.
-enum Meant: forget copy {
-    // Of a part left out, or a weak one nobody defines: the address 0.
-    Nothing,
-    Here(Spot),
-    Fixed(u64),
-    // A symbol of a library, by its row.
-    Import(usize),
-}
-
-struct Import {
-    name: Buf<u8>,
-    // The word that holds its address.
-    slot: usize,
-    // Which library has it, and its version there.
-    library: usize = 0,
-    version: Option<usize> = None,
-    found: Bool = false,
+// Who has a name that no object defines: the library of objects of this input, in the member at this
+// place, or a shared library, in this row.
+enum Offer: forget copy {
+    Member(usize, usize),
+    Row(usize, usize),
 }
 
 struct Link {
     format: Format,
+    // By name, the first that has it.
+    offers: HashMap<&[u8], Offer>,
     files: Buf<File>,
-    // The shared libraries, each asked only for what those before it do not have.
+    ours: Buf<Bool>,
+    // The parts of each that another file has given already.
+    without: Buf<Buf<usize>>,
+    groups: HashSet<&[u8]>,
     libraries: Buf<File>,
-    // Of each file: whether each part is reached, and each symbol named by one that is.
-    reached: Buf<Buf<Bool>>,
-    asked: Buf<Buf<Bool>>,
-    // Where each part of each file is.
-    homes: Buf<Buf<Option<Spot>>>,
-    // What each symbol of each file stands for.
-    meant: Buf<Buf<Meant>>,
-    sizes: [usize; CLASSES],
-    aligns: [usize; CLASSES],
-    // Where each class starts, once laid out.
-    starts: [usize; CLASSES],
+    // Their names, for the loader, and which of them the program takes.
+    names: Buf<&[u8]>,
+    taken: Buf<Bool>,
     // The symbols files share, by name: the file, the symbol.
-    shared: HashMap<Buf<u8>, (usize, usize)>,
+    shared: HashMap<&[u8], (usize, usize)>,
+    // The names that some file needs another to define.
+    wanted: Buf<&[u8]>,
+    pieces: Buf<Piece>,
+    // The entries by which the functions of C's among them are unwound.
+    frames: Buf<Frame>,
+    // Of each file: the first piece of each part, whether each symbol is asked for by a piece that is
+    // in the program, and what it stands for.
+    rows: Buf<Buf<u32>>,
+    asked: Buf<Buf<Bool>>,
+    meant: Buf<Buf<Meant>>,
+    // The pieces of the rooms that files share, by the file and the symbol.
+    commons: HashMap<(usize, usize), u32>,
+    // The parts that a symbol of this linker's making starts or ends, all of one name: the first piece
+    // of one such, and where in their class those parts start and end.
+    around: Buf<(u32, usize, usize)>,
     imports: Buf<Import>,
-    import_of: HashMap<Buf<u8>, usize>,
-    // The words that hold the addresses of the files' own symbols: `(file, symbol, whether it is an
-    // offset from the thread's own)`.
-    words: Buf<(usize, usize, Bool)>,
-    word_of: HashMap<u64, usize>,
+    // By the library and the row there.
+    import_of: HashMap<(usize, usize), u32>,
+    exports: Buf<Export>,
+    words: Buf<Word>,
+    word_of: HashMap<(Meant, Bool), usize>,
+    steps: usize,
+    // How many addresses the loader is to write for a symbol, and where the program's own are that it
+    // moves with the program: a piece, and how far into it.
+    named: usize,
+    moved: Buf<(u32, usize)>,
+    // Whether the program may lie anywhere, and whether the loader reads those places packed.
+    movable: Bool,
+    packs: Bool,
+    rooms: Rooms,
 }
 
-fn class(f: &File, p: Part) -> Option<Class> with Panic {
-    if p.flags & 2 == 0 || p.sort == NOTE || f.part_name(p) == b".eh_frame" { return None };
-    let zero = p.sort == NOBITS;
-    if p.flags & 0x400 != 0 { return Some(if zero { ThreadZero } else { Class::Thread }) };
-    if p.sort == INIT_ARRAY { return Some(Init) };
-    if p.flags & 4 != 0 { return Some(Run) };
-    if zero { return Some(Zero) };
-    Some(if p.flags & 1 != 0 { Data } else { Constant })
-}
-
-// The program the objects and libraries `files` make, or what keeps them from it.
-pub fn linked(files: Buf<Buf<u8>>) -> Result<Buf<u8>, String> with
+// The program the files `inputs` make, or what keeps them from it.
+pub fn linked(inputs: &[Input]) -> Result<Buf<u8>, String> with
     Machine,
     Wire,
     Alloc {alloc: tail},
     Panic,
 {
+    // C's library starts a program its own way.
+    let machine = Machine.format().machine;
+    let start = relocatable(&starter(inputs.iter().any(|i| starts(i.bytes, machine))));
+    let all: Buf<Input> = Buf::with_capacity(inputs.len() + 1);
+    all.extend_from_slice(inputs);
+    all.push(Input { name: b"the start", bytes: &start, ours: true });
+    catch(|| program(&all))
+}
+
+fn program(inputs: &[Input]) -> Buf<u8> with
+    Machine,
+    Wire,
+    Alloc {alloc: tail},
+    Panic,
+    Throw<String>,
+{
     let format = Machine.format();
     let l = Link {
         format,
+        offers: HashMap::new(),
         files: Buf::new(),
+        ours: Buf::new(),
+        without: Buf::new(),
+        groups: HashSet::new(),
         libraries: Buf::new(),
-        reached: Buf::new(),
-        asked: Buf::new(),
-        homes: Buf::new(),
-        meant: Buf::new(),
-        sizes: [0; CLASSES],
-        aligns: [16; CLASSES],
-        starts: [0; CLASSES],
+        names: Buf::new(),
+        taken: Buf::new(),
         shared: HashMap::new(),
+        wanted: Buf::new(),
+        pieces: Buf::new(),
+        frames: Buf::new(),
+        rows: Buf::new(),
+        asked: Buf::new(),
+        meant: Buf::new(),
+        commons: HashMap::new(),
+        around: Buf::new(),
         imports: Buf::new(),
         import_of: HashMap::new(),
+        exports: Buf::new(),
         words: Buf::new(),
         word_of: HashMap::new(),
+        steps: 0,
+        named: 0,
+        moved: Buf::new(),
+        movable: false,
+        packs: false,
+        rooms: Rooms::new(BASE, format.page, false),
     };
-    for b in files.into_iter() {
-        let Some(f) = File::read(b, format.machine) else {
-            return Err(String::from_fmt(f"file {l.files.len()} is no {format.name} object"))
-        };
-        if f.library { l.libraries.push(f) } else { l.files.push(f) }
-    }
-    catch(|| {
-        for k in 0..l.files.len() { l.gather(k) };
-        // C's library starts a program its own way.
-        let own = l.shared.contains_view(b"weir_rt_start");
-        l.files.push(File::read(relocatable(&starter(own)), format.machine).expect("an object"));
-        l.gather(l.files.len() - 1);
-        l.reach();
-        for k in 0..l.files.len() { l.settle(k) };
-        l.resolve();
-        l.demand();
-        l.written()
-    })
-}
-
-impl Link {
-    // Finds the parts the program is made of. A function in a part of its own, as its name says, is
-    // one of them where something asks for it; all else is.
-    fn reach(&mut self) with Alloc, Panic {
-        let left: Buf<(usize, usize)> = Buf::new();
-        for f in &self.files, k in 0.. {
-            let reached: Buf<Bool> = Buf::new();
-            for &p in &f.parts, n in 0.. {
-                let root = class(f, p).is_some() && !f.part_name(p).starts_with(b".text.");
-                reached.push(root);
-                if root { left.push((k, n)) }
+    for i in inputs, k in 0.. {
+        if archive::is_archive(i.bytes) {
+            let index = archive::index(i.bytes) ?? names_of(i.bytes, format.machine);
+            for &(name, at) in &index {
+                l.offers.get_or_insert(name, Member(k, at));
             };
-            self.reached.push(reached);
-            let asked: Buf<Bool> = Buf::new();
-            asked.resize(f.count().0, false);
-            self.asked.push(asked)
+            continue
         };
-        // The relocations of each part, by the part's row.
-        let fixes: HashMap<(usize, usize), usize> = HashMap::new();
-        for f in &self.files, k in 0.. {
-            for &p in &f.parts, n in 0.. {
-                if p.sort == RELA {
-                    fixes.insert((k, p.info), n);
-                }
+        let Some(f) = File::read(i.bytes, format.machine) else {
+            throw(String::from_fmt(f"{i.name} is no {format.name} object"))
+        };
+        if !f.library {
+            l.gather(f, i.ours);
+            continue
+        };
+        let (count, _) = f.count();
+        for n in 1..count {
+            let e = f.entry(n);
+            if e.section != 0 && f.version(n) is Some(_) {
+                l.offers.get_or_insert(f.name(e), Offer::Row(l.libraries.len(), n));
             }
         };
-        if let Some((k, n)) = self.shared.get_view(b"_start").copied() {
-            self.ask(k, n, &mut left)
+        l.names.push(f.soname() ?? i.name);
+        l.taken.push(i.kept);
+        l.libraries.push(f)
+    };
+    let objects: HashSet<(usize, usize)> = HashSet::new();
+    let k = 0usize;
+    while k < l.wanted.len() {
+        let name = l.wanted[k];
+        k += 1;
+        if l.shared.contains_key(&name) { continue };
+        let Some(&Member(n, at)) = l.offers.get(&name) else { continue };
+        if !objects.insert((n, at)) { continue };
+        let i = inputs[n];
+        let f = File::read(archive::member(i.bytes, at) ?? b"", format.machine);
+        let Some(f) = f else {
+            throw(String::from_fmt(f"{i.name} has an object that is no {format.name} one"))
         };
-        while let Some((k, n)) = left.pop() {
-            let at = fixes.get(&(k, n)).copied() ?? continue;
-            let p = self.files[k].parts[at];
-            for i in 0..p.size / 24 { self.ask(k, self.files[k].fix(p, i).symbol, &mut left) }
-        }
-    }
+        l.gather(f, i.ours)
+    };
+    l.cut();
+    l.export();
+    l.reach();
+    l.resolve();
+    fold(&l.files, &mut l.pieces, &l.meant);
+    l.demand();
+    l.settle();
+    l.written()
+}
 
-    // Symbol `n` of file `k` is named by a part that is reached.
-    fn ask(&mut self, k: usize, n: usize, left: &mut Buf<(usize, usize)>) with Alloc, Panic {
-        if self.asked[k][n] { return };
-        self.asked[k][n] = true;
-        let e = self.files[k].entry(n);
-        let (f, section) = if e.shared {
-            let d = self.shared.get_view(self.files[k].name(e)).copied() ?? return;
-            (d.0, self.files[d.0].entry(d.1).section)
-        } else {
-            (k, e.section)
-        };
-        if section == 0 || section >= self.reached[f].len() || self.reached[f][section] { return };
-        if class(&self.files[f], self.files[f].parts[section]).is_none() { return };
-        self.reached[f][section] = true;
-        left.push((f, section))
-    }
-
-    // Places the parts of file `k`.
-    fn settle(&mut self, k: usize) with Alloc, Panic {
-        let f = &self.files[k];
-        let homes: Buf<Option<Spot>> = Buf::new();
-        for &p in &f.parts, n in 0.. {
-            homes.push(match class(f, p) {
-                None => None,
-                Some(_) if !self.reached[k][n] => None,
-                Some(class) => {
-                    let c = class.ordinal();
-                    let at = aligned(self.sizes[c], max(p.align, 1));
-                    self.sizes[c] = at + p.size;
-                    self.aligns[c] = max(self.aligns[c], p.align);
-                    Some(Spot { class, at })
-                },
-            })
-        }
-        self.homes.push(homes);
-        // A thread's own are one block.
-        self.aligns[2] = max(self.aligns[2], self.aligns[6])
-    }
-
-    // Learns the names file `k` shares.
-    fn gather(&mut self, k: usize) with Alloc, Panic, Throw<String> {
-        let f = &self.files[k];
+// As `archive::index`, for a library of objects `b` that has none.
+fn names_of(b: &[u8], machine: u16) -> Buf<(&[u8], usize)> with Alloc, Panic {
+    let out: Buf<(&[u8], usize)> = Buf::new();
+    for &at in &archive::members(b) {
+        let f = File::read(archive::member(b, at) ?? b"", machine) ?? continue;
         let (count, own) = f.count();
         for n in own..count {
             let e = f.entry(n);
-            if e.section == 0 { continue };
-            let name = f.name(e).to_buf();
-            if let Some(d) = self.shared.get(&name) {
-                if e.weak { continue };
-                if !self.files[d.0].entry(d.1).weak {
+            if e.section != 0 { out.push((f.name(e), at)) }
+        }
+    };
+    out
+}
+
+// Whether `b` is an object that starts a program by itself.
+fn starts(b: &[u8], machine: u16) -> Bool with Panic {
+    let f = File::read(b, machine) ?? return false;
+    let (count, own) = f.count();
+    !f.library
+        && (own..count).iter().any(|n| {
+            let e = f.entry(n);
+            e.section != 0 && f.name(e) == b"weir_rt_start"
+        })
+}
+
+impl Link {
+    // Takes the file `f` in, and learns the names it shares and those it needs.
+    fn gather(&mut self, f: File, ours: Bool) with Alloc, Panic, Throw<String> {
+        let k = self.files.len();
+        let without: Buf<usize> = Buf::new();
+        for (name, parts) in &f.groups() {
+            if !self.groups.insert(f.text(*name)) { without.extend_from_slice(parts) }
+        };
+        let (count, own) = f.count();
+        for n in own..count {
+            let e = f.entry(n);
+            let name = f.name(e);
+            if e.section == 0 {
+                if !e.weak { self.wanted.push(name) };
+                continue
+            };
+            if without.contains(&e.section) { continue };
+            if let Some(d) = self.shared.get(&name).copied() {
+                let was = self.files[d.0].entry(d.1);
+                let goes = if e.section == COMMON {
+                    // One of two that ask for room asks for more.
+                    was.section == COMMON && was.size < e.size
+                } else {
+                    was.section == COMMON || was.weak && !e.weak
+                };
+                if !goes {
+                    if e.weak || e.section == COMMON || was.weak { continue };
                     throw(String::from_fmt(f"`{name}` is defined twice"))
                 }
             };
             self.shared.insert(name, (k, n));
+        };
+        self.files.push(f);
+        self.ours.push(ours);
+        self.without.push(without)
+    }
+
+    // Cuts the files in pieces, and has one for each room that files share.
+    fn cut(&mut self) with Alloc, Panic {
+        for &f in &self.files, without in &self.without, k in 0.. {
+            self.rows.push(cut(f, k, without, &mut self.pieces));
+            if !self.ours[k] {
+                for n in 0..f.parts() {
+                    if f.part_name(f.part(n)) == b".eh_frame" {
+                        frames::cut(f, k, n, &mut self.pieces, &mut self.frames)
+                    }
+                }
+            };
+            let asked: Buf<Bool> = Buf::new();
+            asked.resize(f.count().0, false);
+            self.asked.push(asked)
         }
     }
 
-    // Says what each symbol stands for; one no file defines is a library's.
-    fn resolve(&mut self) with Alloc, Panic {
+    // Finds what the program has that a library names: that library uses the program's then.
+    fn export(&mut self) with Alloc, Panic {
+        let seen: HashSet<(usize, usize)> = HashSet::new();
+        for &lib in &self.libraries {
+            for n in 1..lib.count().0 {
+                let name = lib.name(lib.entry(n));
+                let (file, symbol) = self.shared.get(&name).copied() ?? continue;
+                if self.ours[file] || !seen.insert((file, symbol)) { continue };
+                self.exports.push(Export { file, symbol })
+            }
+        }
+    }
+
+    // Finds the pieces the program is made of: those that are asked for from where it starts on, and
+    // those that say themselves that they are.
+    fn reach(&mut self) with Wire, Alloc, Panic {
+        let left: Buf<u32> = Buf::new();
+        for x in &self.pieces, n in 0u32.. { if x.reached { left.push(n) } };
+        if let Some((k, n)) = self.shared.get(&b"_start").copied() { self.ask(k, n, &mut left) };
+        for i in 0..self.exports.len() {
+            self.ask(self.exports[i].file, self.exports[i].symbol, &mut left)
+        };
+        self.movable = !self.libraries.is_empty();
+        loop {
+            while let Some(n) = left.pop() {
+                let x = self.pieces[n];
+                for i in x.first..x.last {
+                    let f = self.files[x.file].fix(x.fixes, i);
+                    if f.kind != self.format.address && meaning(f.kind) is Some(Meaning::Low) {
+                        self.movable = false
+                    };
+                    if !self.asked[x.file][f.symbol] { self.ask(x.file, f.symbol, &mut left) }
+                }
+            };
+            // What catches in a function that is in the program is asked for by its entry.
+            for k in 0..self.frames.len() {
+                let Frame { entry, shared } = self.frames[k];
+                if self.pieces[entry].reached || !self.unwinds(entry) { continue };
+                for n in [entry, shared] {
+                    if self.pieces[n].reached { continue };
+                    self.pieces[n].reached = true;
+                    left.push(n)
+                }
+            };
+            if left.is_empty() { return }
+        }
+    }
+
+    // Whether the function that the entry `n` is of is in the program.
+    fn unwinds(&self, n: u32) -> Bool with Panic {
+        let x = self.pieces[n];
+        if x.first == x.last { return false };
+        let f = self.files[x.file];
+        let r = f.fix(x.fixes, x.first);
+        let e = f.entry(r.symbol);
+        let at = e.value.wrap::<usize>() +% r.addend.wrap::<usize>();
+        match found(&self.pieces, &self.rows[x.file], e.section, at) {
+            Some((p, _)) => self.pieces[p].reached,
+            None => false,
+        }
+    }
+
+    // Symbol `n` of file `k` is named by what is in the program.
+    fn ask(&mut self, k: usize, n: usize, left: &mut Buf<u32>) with Alloc, Panic {
+        self.asked[k][n] = true;
+        let e = self.files[k].entry(n);
+        let (f, d) = if e.shared {
+            let name = self.files[k].name(e);
+            let (f, d) = self.shared.get(&name).copied() ?? return self.ask_around(name, left);
+            (f, self.files[f].entry(d))
+        } else {
+            (k, e)
+        };
+        let (p, _) = found(&self.pieces, &self.rows[f], d.section, d.value.wrap()) ?? return;
+        if !self.pieces[p].reached {
+            self.pieces[p].reached = true;
+            left.push(p)
+        }
+    }
+
+    // One that names all the parts of a name asks for them.
+    fn ask_around(&mut self, name: &[u8], left: &mut Buf<u32>) with Alloc, Panic {
+        let (name, _) = edge(name) ?? return;
+        for n in 0u32..self.pieces.len().wrap::<u32>() {
+            let x = self.pieces[n];
+            let f = self.files[x.file];
+            if !x.reached && x.part < f.parts() && f.part_name(f.part(x.part)) == name {
+                self.pieces[n].reached = true;
+                left.push(n)
+            }
+        }
+    }
+
+    // Says what each symbol stands for; one that no file defines is a library's.
+    fn resolve(&mut self) with Alloc, Panic, Throw<String> {
+        let lacks: HashSet<&[u8]> = HashSet::new();
         for k in 0..self.files.len() {
             let meant: Buf<Meant> = Buf::new();
             let (count, _) = self.files[k].count();
             for n in 0..count {
                 let e = self.files[k].entry(n);
-                let m = if e.shared {
-                    let name = self.files[k].name(e).to_buf();
-                    if let Some(d) = self.shared.get(&name) {
-                        self.defined(d.0, self.files[d.0].entry(d.1))
-                    } else if &name[..] == b"__ehdr_start" {
-                        Fixed(u64::from(BASE))
-                    } else if e.weak || !self.asked[k][n] {
-                        Nothing
-                    } else {
-                        Meant::Import(self.import(name))
-                    }
+                if !e.shared {
+                    meant.push(self.defined(k, n, e));
+                    continue
+                };
+                let name = self.files[k].name(e);
+                let m = if let Some((f, d)) = self.shared.get(&name).copied() {
+                    self.defined(f, d, self.files[f].entry(d))
+                } else if !self.asked[k][n] || name == b"__tls_get_addr" {
+                    // What calls that function is answered here.
+                    Nothing
+                } else if let Some(m) = self.made(name) {
+                    m
                 } else {
-                    self.defined(k, e)
+                    match self.offers.get(&name).copied() {
+                        Some(Offer::Row(library, row)) => {
+                            Meant::Import(self.import(library, row, e.weak))
+                        },
+                        // One that a library of objects has would be here.
+                        _ => {
+                            if !e.weak {
+                                lacks.insert(name);
+                            };
+                            Nothing
+                        },
+                    }
                 };
                 meant.push(m)
-            }
+            };
             self.meant.push(meant)
+        };
+        if !lacks.is_empty() { throw(missing(&lacks)) };
+        // One that the program takes may lack what it names no library for.
+        for k in 0..self.libraries.len() {
+            let lib = self.libraries[k];
+            if !self.taken[k] { continue };
+            for n in 1..lib.count().0 {
+                let e = lib.entry(n);
+                if e.section != 0 || e.weak { continue };
+                let Some(&Offer::Row(other, _)) = self.offers.get(&lib.name(e)) else { continue };
+                if !self.taken[other] && !lib.needs(self.names[other]) { self.taken[other] = true }
+            }
         }
     }
 
-    // What the symbol `e` of file `k` stands for, which defines it.
-    fn defined(&self, k: usize, e: Entry) -> Meant with Panic {
+    // What symbol `n` of file `k`, whose row is `e`, stands for, which defines it.
+    fn defined(&mut self, k: usize, n: usize, e: Entry) -> Meant with Alloc, Panic {
         match e.section {
             0 => Nothing,
-            0xFFF1 => Fixed(e.value),
-            s if s < self.homes[k].len() => match self.homes[k][s] {
-                Some(at) => Here(Spot { at: at.at + e.value.wrap::<usize>(), ..at }),
-                None => Nothing,
+            NUMBER => Meant::Fixed(e.value),
+            COMMON => {
+                if let Some(&p) = self.commons.get(&(k, n)) { return Here(p, 0) };
+                let p = self.pieces.len().wrap::<u32>();
+                self.pieces.push(pieces::common(k, e.size.wrap(), max(e.value.wrap(), 1), p));
+                self.commons.insert((k, n), p);
+                Here(p, 0)
             },
-            _ => Nothing,
+            s => match found(&self.pieces, &self.rows[k], s, e.value.wrap()) {
+                Some((p, at)) if self.pieces[p].reached => Here(p, at),
+                _ => Nothing,
+            },
         }
     }
 
-    fn import(&mut self, name: Buf<u8>) -> usize with Alloc {
-        if let Some(&n) = self.import_of.get(&name) { return n };
-        let n = self.imports.len();
-        self.import_of.insert(name.clone(), n);
-        self.imports.push(Import { name, slot: 0 });
+    // What the symbol `name` stands for that a linker defines.
+    fn made(&mut self, name: &[u8]) -> Option<Meant> with Alloc, Panic {
+        let (class, ends) = match name {
+            b"__ehdr_start" | b"__executable_start" | b"__dso_handle" => (Head, false),
+            b"etext" | b"_etext" | b"__etext" => (Steps, true),
+            b"edata" | b"_edata" => (Data, true),
+            b"__bss_start" => (Zero, false),
+            b"end" | b"_end" => (Zero, true),
+            b"_GLOBAL_OFFSET_TABLE_" => (Words, false),
+            b"_DYNAMIC" if self.movable => (Dynamic, false),
+            b"__preinit_array_start" => (First, false),
+            b"__preinit_array_end" => (First, true),
+            b"__init_array_start" => (Init, false),
+            b"__init_array_end" => (Init, true),
+            b"__fini_array_start" => (Fini, false),
+            b"__fini_array_end" => (Fini, true),
+            _ => {
+                let (part, ends) = edge(name)?;
+                let row = self.around_row(part) ?? {
+                    let n = (0..self.pieces.len()).iter().find(|n| {
+                        self.pieces[*n].reached && self.part_name(self.pieces[*n]) == part
+                    })?;
+                    self.around.push((n.wrap::<u32>(), 0, 0));
+                    self.around.len() - 1
+                };
+                return Some(Around(row.wrap::<u32>(), ends))
+            },
+        };
+        Some(Edge(class, ends))
+    }
+
+    // The row of `around` for the parts of that name.
+    fn around_row(&self, name: &[u8]) -> Option<usize> with Panic {
+        (0..self.around.len()).iter().find(
+            |k| self.part_name(self.pieces[self.around[*k].0]) == name,
+        )
+    }
+
+    fn part_name(&self, x: Piece) -> &[u8] with Panic {
+        let f = self.files[x.file];
+        if x.part < f.parts() { f.part_name(f.part(x.part)) } else { b"" }
+    }
+
+    fn import(&mut self, library: usize, row: usize, weak: Bool) -> u32 with Alloc, Panic {
+        if let Some(&n) = self.import_of.get(&(library, row)) {
+            self.imports[n].weak &= weak;
+            return n
+        };
+        let n = self.imports.len().wrap::<u32>();
+        self.import_of.insert((library, row), n);
+        self.taken[library] = true;
+        // 1 is a symbol of no version.
+        let version = self.libraries[library].version(row).filter(|v| *v != 1);
+        self.imports.push(Import { weak, library, row, version });
         n
     }
 
-    // Counts the words and the steps the relocations need, before anything is placed.
-    fn demand(&mut self) with Wire, Alloc, Panic {
-        for k in 0..self.files.len() {
-            for p in 0..self.files[k].parts.len() {
-                let p = self.files[k].parts[p];
-                if p.sort != RELA || self.homes[k][p.info] is None { continue };
-                let from = self.files[k].parts[p.info];
-                for n in 0..p.size / 24 {
-                    let f = self.files[k].fix(p, n);
-                    let own = match meaning(f.kind) {
-                        Some(Word) => false,
-                        Some(OwnWord) => true,
-                        _ => continue,
+    // Counts the words, the steps and what the loader is to write, before anything is placed.
+    fn demand(&mut self) with Wire, Alloc, Panic, Throw<String> {
+        for n in 0u32..self.pieces.len().wrap::<u32>() {
+            let x = self.pieces[n];
+            if !x.reached || x.same != n { continue };
+            for k in x.first..x.last {
+                let f = self.files[x.file].fix(x.fixes, k);
+                let m = self.meant[x.file][f.symbol];
+                if f.kind == self.format.address {
+                    let writes = match m {
+                        Meant::Import(_) => {
+                            self.named += 1;
+                            true
+                        },
+                        Nothing | Meant::Fixed(_) => false,
+                        _ => {
+                            if self.movable { self.moved.push((n, f.at - x.from)) };
+                            self.movable
+                        },
                     };
-                    if self.meant[k][f.symbol] is Meant::Import(_) { continue };
-                    if !own && relaxes(f.kind, &self.files[k].bytes, from.at + f.at) { continue };
-                    let key = u64::from(k) << 32 | u64::from(f.symbol);
-                    if self.word_of.contains_key(&key) { continue };
-                    self.word_of.insert(key, self.words.len());
-                    self.words.push((k, f.symbol, own))
+                    // A constant that the loader writes in is none of those it may not.
+                    if writes && x.class is Constant { self.pieces[n].class = Class::Fixed };
+                    if writes && x.class is Run { unmet(self.files[x.file], f) };
+                    continue
+                };
+                match (meaning(f.kind) ?? unmet(self.files[x.file], f), m) {
+                    (Near, Meant::Import(i)) => self.step(i),
+                    (Whole | Meaning::Low, Meant::Import(i)) => self.stand(i),
+                    (Word, _) => {
+                        let at = self.files[x.file].part(x.part).at + f.at;
+                        if self.is_near(m) && relaxes(f.kind, self.files[x.file].bytes, at) {
+                            continue
+                        };
+                        self.word(m, false)
+                    },
+                    (OwnWord, _) | (Asks, Meant::Import(_)) => self.word(m, true),
+                    _ => (),
                 }
             }
         }
     }
 
-    fn address(&self, s: Spot) -> usize with Panic {
-        self.starts[s.class.ordinal()] + s.at
-    }
-
-    // The offset of `s`, of each thread's own, from the thread's register.
-    fn offset(&self, s: Spot) -> i64 with Wire {
-        let at = if s.class == ThreadZero {
-            aligned(self.sizes[2], self.aligns[6]) +% s.at
+    // The word that holds what `m` stands for, or how far that is from the thread's register, is one
+    // of the program's.
+    fn word(&mut self, m: Meant, own: Bool) with Alloc, Panic {
+        let next = self.words.len();
+        if let Meant::Import(i) = m {
+            let i = &mut self.imports[i];
+            let to = if own { &mut i.own } else { &mut i.word };
+            if to is Some(_) { return };
+            *to = Some(next)
         } else {
-            s.at
+            if self.word_of.contains_key(&(m, own)) { return };
+            self.word_of.insert((m, own), next);
         };
-        let size = aligned(self.sizes[2], self.aligns[6]) +% self.sizes[6];
-        storage(size, self.aligns[2]) +% at.wrap::<i64>()
+        self.words.push(Word { of: m, own })
     }
 
-    // The program's file.
-    fn written(&mut self) -> Buf<u8> with Wire, Alloc, Panic, Throw<String> {
-        let Format { page, fill, step, .. } = self.format;
-        self.find();
-        let out: Buf<u8> = Buf::new();
-        // The header and at most 7 rows of segments.
-        out.resize(64 + 56 * 7, 0);
-        let segments: Buf<Segment> = Buf::new();
-        let dynamic = !self.imports.is_empty();
+    fn step(&mut self, i: u32) with Alloc, Panic {
+        self.word(Meant::Import(i), false);
+        if self.imports[i].step is Some(_) { return };
+        self.imports[i].step = Some(self.steps);
+        self.steps += 1
+    }
 
-        // What is read alone.
-        let d = Dynamic { at: 0, rows: Buf::new() };
-        if dynamic {
-            let at = out.len();
-            out.extend_from_str(self.format.loader);
-            out.push(0);
-            segments.push(Segment { sort: 3, flags: 4, at, size: out.len() - at });
-            self.describe(&mut out, &mut d)
+    // The program's code has the import's address in it: that of its step, which then stands for the
+    // function everywhere, or that of a copy of the library's data.
+    fn stand(&mut self, i: u32) with Alloc, Panic {
+        let Import { library, row, copy, .. } = self.imports[i];
+        let lib = self.libraries[library];
+        let e = lib.entry(row);
+        if e.sort is 2 | 10 | 0 {
+            self.step(i);
+            self.imports[i].stands = true;
+            return
         };
-        let fixes = out.len();
-        // An address for each import, and for each word of data that holds one: counted here,
-        // written when the words are placed.
-        let named = self.addressed();
-        if dynamic {
-            pad(&mut out, 8);
-            fixes = out.len();
-            out.resize(fixes + 24 * (self.imports.len() + named), 0)
-        };
-        self.place(&mut out, Constant);
-        segments.push(Segment { flags: 4, size: out.len() });
-
-        // What runs.
-        out.resize(aligned(out.len(), page), 0);
-        let text = out.len();
-        self.place(&mut out, Run);
-        pad(&mut out, 16);
-        let steps = out.len();
-        out.resize(steps + step * self.imports.len(), fill);
-        segments.push(Segment { flags: 5, at: text, size: out.len() - text });
-
-        // What is written to.
-        out.resize(aligned(out.len(), max(page, self.aligns[2])), 0);
-        let data = out.len();
-        self.place(&mut out, Class::Thread);
-        let thread = Segment {
-            sort: 7,
-            flags: 4,
-            at: self.starts[2] - BASE,
-            size: self.sizes[2],
-            room: aligned(self.sizes[2], self.aligns[6]) + self.sizes[6],
-            align: self.aligns[2],
-        };
-        if 0 < thread.room { segments.push(thread) };
-        // The stack's: its flags say no code on it runs.
-        segments.push(Segment { sort: 0x6474_E551, flags: 6, size: 0 });
-        self.place(&mut out, Init);
-        pad(&mut out, 8);
-        let words = out.len();
-        out.resize(words + 8 * (self.imports.len() + self.words.len()), 0);
-        for k in 0..self.imports.len() { self.imports[k].slot = BASE + words + 8 * k };
-        if dynamic {
-            d.at = out.len();
-            d.row(7, BASE + fixes);
-            d.row(8, 24 * (self.imports.len() + named));
-            d.row(9, 24);
-            if 0 < self.sizes[3] {
-                d.row(25, self.starts[3]);
-                d.row(27, self.sizes[3])
-            };
-            // The loader's note for a debugger, and that every address is found at the start.
-            d.row(21, 0);
-            d.row(24, 0);
-            d.row(0, 0);
-            for &(tag, v) in &d.rows {
-                put_u64_le(&mut out, tag);
-                put_u64_le(&mut out, u64::from(v))
+        if copy is Some(_) { return };
+        // As aligned as it is where it was, and no more than its section.
+        let most = max(lib.part(e.section).align, 1);
+        let align = min(most, 1usize << min(e.value.trailing_zeros(), 12));
+        let copy = Some(self.rooms.take(Zero, e.size.wrap(), align));
+        self.imports[i].copy = copy;
+        // The library's other names of the same place are the copy's too.
+        for n in 1..lib.count().0 {
+            let o = lib.entry(n);
+            let same = o.section == e.section && o.value == e.value && o.sort == e.sort;
+            if same && lib.version(n) is Some(_) {
+                let n = self.import(library, n, true);
+                self.imports[n].copy = copy
             }
-            segments.push(Segment { sort: 2, flags: 6, at: d.at, size: out.len() - d.at })
-        };
-        self.place(&mut out, Data);
-        let size = out.len() - data;
-        self.starts[5] = BASE + aligned(out.len(), self.aligns[5]);
-        let room = self.starts[5] + self.sizes[5] - BASE - data;
-        segments.push(Segment { flags: 6, at: data, size, room });
+        }
+    }
 
-        for k in 0..self.imports.len() {
-            let at = steps + step * k;
-            let slot = self.imports[k].slot;
-            Wire.step(&mut out, at, (BASE + at).wrap::<i64>(), slot.wrap::<i64>())
-        }
-        for k in 0..self.words.len() {
-            let (f, n, own) = self.words[k];
-            let v = match self.meant[f][n] {
-                Here(s) if own => self.offset(s).wrap::<u64>(),
-                m => self.value(m),
+    // Gives each piece its place in its class.
+    fn settle(&mut self) with Alloc, Panic {
+        let order: Buf<(usize, u32)> = Buf::new();
+        for n in 0u32..self.pieces.len().wrap::<u32>() {
+            let x = self.pieces[n];
+            if !x.reached || x.same != n { continue };
+            // C runs what has a number in its name first, by that; and what a symbol goes around lies
+            // together.
+            let late = match x.class {
+                Init | Fini | First => {
+                    let (_, n) = self.part_name(x).rsplit_once(b'.') ?? (b"", b"");
+                    1 + (n.parse_usize().ok() ?? 65536)
+                },
+                _ if self.around.is_empty() => 0,
+                _ => self.around_row(self.part_name(x)).map_or(0, |row| 1 + row),
             };
-            store_le(&mut out[..], words + 8 * (self.imports.len() + k), v)
+            if late == 0 {
+                let at = self.rooms.take(x.class, x.size, x.align);
+                self.pieces[n].at = at
+            } else {
+                order.push((late, n))
+            }
+        };
+        if 0 < self.rooms.size(Frames) {
+            // A length of 0 ends the entries.
+            self.rooms.take(Frames, 4, 1);
+            let rows = 0usize;
+            for f in &self.frames { if self.pieces[f.entry].reached { rows += 1 } };
+            self.rooms.take(FrameIndex, frames::table_size(rows), 4);
+            self.rooms.take(Frames, 0, 8);
+        };
+        order.sort();
+        for &(_, n) in &order {
+            let x = self.pieces[n];
+            let at = self.rooms.take(x.class, x.size, x.align);
+            self.pieces[n].at = at;
+            if let Some(row) = self.around_row(self.part_name(x)) {
+                let a = &mut self.around[row];
+                if a.2 == 0 { a.1 = at };
+                a.2 = at + x.size
+            }
         }
-        let own = words + 8 * self.imports.len();
-        self.patch(&mut out, fixes, steps, own);
-        self.finish(&mut out, segments);
+    }
+
+    // ── The addresses ──
+
+    // The address of what `m` stands for in the program, 0 for what is the loader's to say.
+    fn value(&self, m: Meant) -> usize with Panic {
+        match m {
+            Here(p, at) => {
+                let x = self.pieces[self.pieces[p].same];
+                self.rooms.address(x.class) + x.at + at
+            },
+            Meant::Fixed(v) => v.wrap::<usize>(),
+            Edge(c, ends) => { self.rooms.address(c) + if ends { self.rooms.size(c) } else { 0 } },
+            Around(row, ends) => {
+                let (n, from, to) = self.around[row];
+                self.rooms.address(self.pieces[n].class) + if ends { to } else { from }
+            },
+            Meant::Import(i) => {
+                let i = &self.imports[i];
+                match (i.copy, i.step) {
+                    (Some(at), _) => self.rooms.address(Zero) + at,
+                    (None, Some(k)) => self.rooms.address(Steps) + k * self.format.step,
+                    _ => 0,
+                }
+            },
+            Nothing => 0,
+        }
+    }
+
+    // Whether what `m` stands for is as far from the program's code wherever the program lies.
+    fn is_near(&self, m: Meant) -> Bool {
+        match m {
+            Meant::Import(_) => false,
+            Nothing | Meant::Fixed(_) => !self.movable,
+            _ => true,
+        }
+    }
+
+    fn word_at(&self, n: usize) -> usize with Panic {
+        self.rooms.address(Words) + 8 * n
+    }
+
+    // How far what `m` stands for, of each thread's own, is from the thread's register.
+    fn far(&self, m: Meant) -> Option<i64> with Wire, Panic {
+        let Here(p, at) = m else { return None };
+        let x = self.pieces[p];
+        let (size, align, zeros) = self.rooms.thread();
+        let from = match x.class {
+            Class::Thread => 0,
+            ThreadZero => zeros,
+            _ => return None,
+        };
+        Some(storage(size, align) + (from + x.at + at).wrap::<i64>())
+    }
+
+    // The row of the version by which C's library says that its loader reads `Packed`: which library
+    // that is, and the version's number there.
+    fn packs(&self) -> Option<(usize, usize)> with Alloc, Panic {
+        for &lib in &self.libraries, &is in &self.taken, k in 0.. {
+            if !is { continue };
+            for (n, name) in &lib.versions() { if *name == READS_PACKED { return Some((k, *n)) } }
+        };
+        None
+    }
+
+    // ── The file ──
+
+    fn written(&mut self) -> Buf<u8> with Wire, Alloc, Panic, Throw<String> {
+        let loads = !self.libraries.is_empty();
+        self.rooms.base = if self.movable { 0 } else { BASE };
+        self.rooms.guarded = loads;
+        self.rooms.take(Steps, self.steps * self.format.step, 16);
+        self.rooms.take(Words, 8 * self.words.len(), 8);
+        let t = if loads { Some(self.tables()) } else { None };
+        self.rooms.lay();
+        // Where the program's own addresses are is told in as many words as they come to once each has
+        // its place, which moves what is after those words.
+        let own: Buf<u8> = Buf::new();
+        if self.packs {
+            loop {
+                let at = self.own_words();
+                packed(&at, &mut own);
+                let room = self.rooms.size(Packed);
+                if own.len() <= room { break };
+                self.rooms.take(Packed, own.len() - room, 1);
+                self.rooms.lay()
+            };
+            // One that marks nothing fills what is left.
+            while own.len() < self.rooms.size(Packed) { put_u64_le(&mut own, 1) }
+        };
+
+        let out: Buf<u8> = Buf::new();
+        out.resize(self.rooms.end(), 0);
+        self.fill(&mut out);
+        self.place(&mut out);
+        self.put(&mut out, Packed, &own);
+        if let Some(t) = &t { self.tell(&mut out, t) };
+        self.patch(&mut out);
+        if 0 < self.rooms.size(Frames) { self.unwind(&mut out) };
+        self.finish(&mut out);
         out
     }
+}
 
-    // The address of what `m` stands for in the program.
-    fn value(&self, m: Meant) -> u64 with Panic {
-        match m {
-            Here(s) => u64::from(self.address(s)),
-            Fixed(v) => v,
-            Nothing | Meant::Import(_) => 0,
+impl Link {
+    // Where the addresses of the program's own are that move with it, in their order.
+    fn own_words(&self) -> Buf<usize> with Alloc, Panic {
+        let at: Buf<usize> = Buf::with_capacity(self.moved.len() + self.words.len());
+        for &(p, into) in &self.moved { at.push(self.value(Here(p, into))) };
+        for w in &self.words, n in 0.. { if self.moves(*w) { at.push(self.word_at(n)) } };
+        at.sort();
+        at
+    }
+
+    // Whether the word holds an address that moves with the program.
+    fn moves(&self, w: Word) -> Bool {
+        self.movable && !w.own && !(w.of is Nothing | Meant::Fixed(_) | Meant::Import(_))
+    }
+
+    // Tells the loader of the program, and takes room for that.
+    fn tables(&mut self) -> Tables with Alloc, Panic {
+        let own = self.moved.len();
+        for &w in &self.words { if self.moves(w) { own += 1 } };
+        // An odd address is one no word of `Packed` says.
+        let even = self.moved.iter().all(|&(p, at)| (at | self.pieces[p].align) % 2 == 0);
+        let packs = if own != 0 && even { self.packs() } else { None };
+        self.packs = packs is Some(_);
+        let t = tables(
+            &self.libraries,
+            &self.names,
+            &self.taken,
+            &self.imports,
+            &self.files,
+            &self.exports,
+            packs,
+        );
+        let copies = self.imports.iter().filter(|i| i.copy is Some(_)).count();
+        let theirs = self.words.iter().filter(|w| w.of is Meant::Import(_)).count();
+        let count = theirs + self.named + copies + if self.packs { 0 } else { own };
+        for (tag, c) in [(5, Texts), (6, Symbols), (0x6FFF_FFF0, Versions), (7, Moves)] {
+            t.rows.push((tag, Told::Start(c)))
+        };
+        t.rows.push((10, Told::Size(Texts)));
+        t.rows.push((11, Number(24)));
+        t.rows.push((8, Told::Size(Moves)));
+        t.rows.push((9, Number(24)));
+        if !self.packs && own != 0 { t.rows.push((0x6FFF_FFF9, Number(own))) };
+        if self.packs {
+            t.rows.push((36, Told::Start(Packed)));
+            t.rows.push((35, Told::Size(Packed)));
+            t.rows.push((37, Number(8)))
+        };
+        if !t.hash.is_empty() { t.rows.push((0x6FFF_FEF5, Told::Start(Class::Hash))) };
+        for (at, size, c) in [(32, 33, First), (25, 27, Init), (26, 28, Fini)] {
+            if self.rooms.size(c) == 0 { continue };
+            t.rows.push((at, Told::Start(c)));
+            t.rows.push((size, Told::Size(c)))
+        };
+        // The loader's note for a debugger, and that every address is found at the start.
+        t.rows.push((21, Number(0)));
+        t.rows.push((30, Number(8)));
+        t.rows.push((0x6FFF_FFFB, Number(if self.movable { 0x0800_0001 } else { 1 })));
+        t.rows.push((0, Number(0)));
+
+        self.rooms.take(Loader, self.format.loader.as_bytes().len() + 1, 1);
+        for (c, size, align) in [
+            (Class::Hash, t.hash.len(), 8),
+            (Symbols, t.symbols.len(), 8),
+            (Versions, t.versions.len(), 2),
+            (Needs, t.needs.len(), 8),
+            (Texts, t.texts.len(), 1),
+            (Moves, 24 * count, 8),
+            (Packed, 0, 8),
+            (Dynamic, 16 * t.rows.len(), 8),
+        ] {
+            self.rooms.take(c, size, align);
+        };
+        t
+    }
+
+    fn put(&self, out: &mut Buf<u8>, c: Class, b: &[u8]) with Panic {
+        let at = self.rooms.place(c);
+        (&mut out[at..at + b.len()]).copy_from_slice(b)
+    }
+
+    // Fills what runs with bytes that stop what gets there.
+    fn fill(&self, out: &mut Buf<u8>) with Panic {
+        for c in [Run, Steps] {
+            let at = self.rooms.place(c);
+            for b in &mut out[at..at + self.rooms.size(c)] { *b = self.format.fill }
         }
     }
 
-    // Copies the parts of class `c` to the end of `out`.
-    fn place(&mut self, out: &mut Buf<u8>, c: Class) with Alloc, Panic {
-        let k = c.ordinal();
-        pad(out, self.aligns[k]);
-        let start = out.len();
-        self.starts[k] = BASE + start;
-        out.resize(start + self.sizes[k], if c is Run { self.format.fill } else { 0 });
-        for f in &self.files, homes in &self.homes {
-            for &p in &f.parts, &home in homes {
-                let Some(s) = home else { continue };
-                if s.class != c || p.size == 0 { continue };
-                let at = start + s.at;
-                (&mut out[at..at + p.size]).copy_from_slice(&f.bytes[p.at..p.at + p.size])
+    // Copies each piece to its place.
+    fn place(&self, out: &mut Buf<u8>) with Panic {
+        for &x in &self.pieces, n in 0u32.. {
+            if !x.reached || x.same != n || x.class is Zero | ThreadZero { continue };
+            let at = self.rooms.place(x.class) + x.at;
+            (&mut out[at..at + x.size]).copy_from_slice(pieces::bytes(self.files[x.file], x))
+        }
+    }
+
+    // Writes what the loader reads.
+    fn tell(&self, out: &mut Buf<u8>, t: &Tables) with Alloc, Panic {
+        self.put(out, Loader, self.format.loader.as_bytes());
+        self.put(out, Class::Hash, &t.hash);
+        self.put(out, Symbols, &t.symbols);
+        self.put(out, Versions, &t.versions);
+        self.put(out, Needs, &t.needs);
+        self.put(out, Texts, &t.texts);
+        let (_, which) = self.rooms.sections(&mut Buf::new());
+        for &of in &t.symbols_of, n in 1.. {
+            // Of a function that a step stands for, the row says that the library defines it.
+            let (section, value) = match of {
+                Of::Import(k) => {
+                    let i = &self.imports[k];
+                    if !i.stands && i.copy is None { continue };
+                    let section = if i.copy is Some(_) { which[Zero.ordinal()] } else { 0 };
+                    (section, self.value(Meant::Import(k.wrap::<u32>())))
+                },
+                Of::Export(k) => {
+                    let e = &self.exports[k];
+                    let m = self.meant[e.file][e.symbol];
+                    let Here(p, _) = m else { continue };
+                    (which[self.pieces[p].class.ordinal()], self.value(m))
+                },
+            };
+            let at = self.rooms.place(Symbols) + 24 * n;
+            store_le(&mut out[..], at + 6, section);
+            store_le(&mut out[..], at + 8, u64::from(value))
+        };
+        let at = self.rooms.place(Dynamic);
+        for &(tag, v) in &t.rows, n in 0.. {
+            let v = match v {
+                Number(v) => v,
+                Told::Start(c) => self.rooms.address(c),
+                Told::Size(c) => self.rooms.size(c),
+            };
+            store_le(&mut out[..], at + 16 * n, tag);
+            store_le(&mut out[..], at + 16 * n + 8, u64::from(v))
+        };
+        self.told_to_write(out, t)
+    }
+
+    // Writes the loader's rows of what it is to write: where, the row of a symbol and how, what is added.
+    fn told_to_write(&self, out: &mut Buf<u8>, t: &Tables) with Panic {
+        let next = self.rooms.place(Moves);
+        let Format { address, import, copied, moved, own, .. } = self.format;
+        let tell = |at: usize, symbol: u32, kind: u32, more: i64| {
+            store_le(&mut out[..], next, u64::from(at));
+            store_le(&mut out[..], next + 8, u64::from(symbol) << 32 | u64::from(kind));
+            store_le(&mut out[..], next + 16, more);
+            next += 24
+        };
+        if !self.packs {
+            for &(p, into) in &self.moved {
+                let x = self.pieces[p];
+                let r = self.fix_at(x, x.from + into);
+                let to = self.value(self.meant[x.file][r.symbol]).wrap::<i64>() + r.addend;
+                tell(self.value(Here(p, into)), 0, moved, to)
+            };
+            for &w in &self.words, n in 0.. {
+                if self.moves(w) { tell(self.word_at(n), 0, moved, self.value(w.of).wrap::<i64>()) }
+            }
+        };
+        for w in &self.words, n in 0.. {
+            let Meant::Import(i) = w.of else { continue };
+            tell(self.word_at(n), t.numbers[i], if w.own { own } else { import }, 0)
+        };
+        for i in &self.imports, n in 0.. {
+            if let Some(at) = i.copy {
+                tell(self.rooms.address(Zero) + at, t.numbers[n], copied, 0)
+            }
+        };
+        for &x in &self.pieces, n in 0u32.. {
+            if !x.reached
+                || x.same != n
+                || !(x.class is Class::Fixed | Data | Init | Fini | First)
+            {
+                continue
+            };
+            for k in x.first..x.last {
+                let r = self.files[x.file].fix(x.fixes, k);
+                if r.kind != address { continue };
+                let Meant::Import(i) = self.meant[x.file][r.symbol] else { continue };
+                tell(self.value(Here(n, r.at - x.from)), t.numbers[i], address, r.addend)
             }
         }
     }
 
-    // How many words of data hold an import's address.
-    fn addressed(&self) -> usize with Panic {
-        let count = 0;
-        for k in 0..self.files.len() {
-            for &p in &self.files[k].parts {
-                if p.sort != RELA || self.homes[k][p.info] is None { continue };
-                for n in 0..p.size / 24 {
-                    let f = self.files[k].fix(p, n);
-                    if f.kind == self.format.address
-                        && self.meant[k][f.symbol] is Meant::Import(_)
-                    {
-                        count += 1
-                    }
-                }
-            }
-        }
-        count
+    // The relocation of the piece `x` at byte `at` of its part.
+    fn fix_at(&self, x: Piece, at: usize) -> Fix with Panic {
+        for k in x.first..x.last {
+            let r = self.files[x.file].fix(x.fixes, k);
+            if r.at == at && r.kind == self.format.address { return r }
+        };
+        Panic.panic("an address counted")
     }
 
-    // Writes every address the files left open, and for the loader those it is to write.
-    fn patch(&self, out: &mut Buf<u8>, fixes: usize, steps: usize, words: usize) with
+    // Writes every address the files left open.
+    fn patch(&self, out: &mut Buf<u8>) with Wire, Alloc, Panic, Throw<String> {
+        for k in 0..self.steps { self.write_step(out, k) };
+        for w in &self.words, n in 0.. {
+            let v = if w.own {
+                (self.far(w.of) ?? 0).wrap::<u64>()
+            } else if w.of is Meant::Import(_) {
+                0
+            } else {
+                u64::from(self.value(w.of))
+            };
+            store_le(&mut out[..], self.rooms.place(Words) + 8 * n, v)
+        };
+        for &x in &self.pieces, n in 0u32.. {
+            if !x.reached || x.same != n { continue };
+            let base = self.rooms.address(x.class) + x.at;
+            let place = self.rooms.place(x.class) + x.at;
+            let k = x.first;
+            while k < x.last {
+                let r = self.files[x.file].fix(x.fixes, k);
+                k += 1;
+                let (here, at) = (base + (r.at - x.from), place + (r.at - x.from));
+                if self.patched(out, x, r, here, at) { k += 1 }
+            }
+        }
+    }
+
+    // Writes the address `r` of `x`, which is at `here` in memory and at `at` in the file; whether the
+    // relocation after it goes.
+    fn patched(&self, out: &mut Buf<u8>, x: Piece, r: Fix, here: usize, at: usize) -> Bool with
         Wire,
         Alloc,
         Panic,
         Throw<String>,
     {
-        let next = fixes;
-        let Format { address, import, step, .. } = self.format;
-        // The loader's: a word's address, which symbol, by which relocation, what is added.
-        let tell = |out: &mut Buf<u8>, at: usize, symbol: usize, kind: u32, more: i64| {
-            store_le(&mut out[..], next, u64::from(at));
-            store_le(&mut out[..], next + 8, u64::from(symbol + 1) << 32 | u64::from(kind));
-            store_le(&mut out[..], next + 16, more);
-            next += 24
+        let f = self.files[x.file];
+        let m = self.meant[x.file][r.symbol];
+        let to = self.value(m).wrap::<i64>() +% r.addend;
+        let kind = r.kind;
+        if kind == self.format.address {
+            // Of a library's, the loader writes the whole.
+            if !(m is Meant::Import(_)) { store_le(&mut out[..], at, to) };
+            return false
         };
-        for i in &self.imports, k in 0.. { tell(out, i.slot, k, import, 0) };
-        for k in 0..self.files.len() {
-            let f = &self.files[k];
-            for &p in &f.parts {
-                if p.sort != RELA { continue };
-                let Some(home) = self.homes[k][p.info] else { continue };
-                let base = self.address(home);
-                for n in 0..p.size / 24 {
-                    let r = f.fix(p, n);
-                    let place = base + r.at;
-                    let m = self.meant[k][r.symbol];
-                    let at = place - BASE;
-                    let to = self.value(m).wrap::<i64>() +% r.addend;
-                    let kind = r.kind;
-                    if kind == address {
-                        if let Meant::Import(i) = m {
-                            tell(out, place, i, address, r.addend)
-                        } else {
-                            store_le(&mut out[..], at, to)
-                        };
-                        continue
+        let to = match meaning(kind) ?? unmet(f, r) {
+            Nothing => return false,
+            Whole | Meaning::Low | Near => to,
+            Word if self.is_near(m) && relaxes(kind, out, at) => {
+                // The address itself.
+                kind = relax(kind, out, at);
+                to
+            },
+            Word => self.word_of(m, false).wrap::<i64>() + r.addend,
+            OwnWord => self.word_of(m, true).wrap::<i64>() + r.addend,
+            Own => (self.far(m) ?? unmet(f, r)) + r.addend,
+            Meaning::Size => {
+                let size = match m {
+                    Meant::Import(i) => {
+                        let Import { library, row, .. } = self.imports[i];
+                        self.libraries[library].entry(row).size
+                    },
+                    _ => f.entry(r.symbol).size,
+                };
+                size.wrap::<i64>() + r.addend
+            },
+            means => {
+                let theirs = means is Asks && m is Meant::Import(_);
+                let Turn { kind, at: to_at, more, skips } = answer(kind, out, at, theirs) ?? unmet(
+                    f,
+                    r,
+                );
+                if kind != 0 {
+                    let to = if theirs {
+                        self.word_of(m, true).wrap::<i64>()
+                    } else {
+                        self.far(m) ?? unmet(f, r)
                     };
-                    let means = meaning(kind) ?? unmet(f, r);
-                    let to = match (means, m) {
-                        (Nothing, _) => continue,
-                        (Near, Meant::Import(i)) => {
-                            (BASE + steps + step * i).wrap::<i64>() +% r.addend
-                        },
-                        (Whole, Meant::Import(_)) => unmet(f, r),
-                        (Whole | Near, _) => to,
-                        (Word, Meant::Import(i)) => self.imports[i].slot.wrap::<i64>() + r.addend,
-                        (Word, _) if relaxes(kind, out, at) => {
-                            // The address itself.
-                            kind = relax(kind, out, at);
-                            to
-                        },
-                        (Word | OwnWord, _) => {
-                            self.word(words, k, r.symbol).wrap::<i64>() + r.addend
-                        },
-                        (Own, Here(s)) => self.offset(s) + r.addend,
-                        (Own, _) => unmet(f, r),
-                    };
-                    if !put(kind, out, at, to, place.wrap::<i64>()) { unmet(f, r) }
-                }
-            }
-        }
-    }
-
-    // The address of the word for symbol `n` of file `k`.
-    fn word(&self, words: usize, k: usize, n: usize) -> usize with Panic {
-        let i = *self.word_of.get(&(u64::from(k) << 32 | u64::from(n))).expect("a word counted");
-        BASE + words + 8 * i
-    }
-
-    // Finds each import in a library.
-    fn find(&mut self) with Alloc, Panic, Throw<String> {
-        let left = self.imports.len();
-        for lib in &self.libraries, at in 0.. {
-            if left == 0 { break };
-            let (count, _) = lib.count();
-            for n in 1..count {
-                let e = lib.entry(n);
-                if e.section == 0 { continue };
-                let k = self.import_of.get_view(lib.name(e)).copied() ?? continue;
-                let version = lib.version(n) ?? continue;
-                let i = &mut self.imports[k];
-                if i.found { continue };
-                i.found = true;
-                i.library = at;
-                // 1 is a symbol of no version.
-                if version != 1 { i.version = Some(version) };
-                left -= 1
-            }
+                    let here = (here + (to_at - at)).wrap::<i64>();
+                    if !put(kind, out, to_at, to + r.addend + more, here) { unmet(f, r) }
+                };
+                return skips
+            },
         };
-        if 0 < left {
-            let what = String::from_str("nothing defines");
-            for i in &self.imports { if !i.found { what.push_fmt(f" `{i.name}`") } };
-            throw(what)
-        }
+        if !put(kind, out, at, to, here.wrap::<i64>()) { unmet(f, r) };
+        false
     }
 
-    // Writes the imports for the loader: their names, and the version of each.
-    fn describe(&self, out: &mut Buf<u8>, d: &mut Dynamic) with Alloc, Panic, Throw<String> {
-        let names: Buf<u8> = Buf::new();
-        names.push(0);
-        pad(out, 8);
-        let symbols = out.len();
-        out.resize(symbols + 24, 0);
-        for i in &self.imports {
-            put_u32_le(out, added(&mut names, &i.name));
-            // Shared, its sort the library's to say.
-            out.extend_from_slice(b"\x10\0\0\0");
-            put_u64_le(out, 0);
-            put_u64_le(out, 0)
-        }
-        // The versions used of each library are numbered from 2 on.
-        let numbers: HashMap<(usize, usize), u16> = HashMap::new();
-        let rows: Buf<u8> = Buf::new();
-        let needs = 0usize;
-        // Where the last row says how far the next is.
-        let next = 0usize;
-        for lib in &self.libraries, k in 0.. {
-            if !self.imports.iter().any(|i| i.library == k) { continue };
-            let used: Buf<u8> = Buf::new();
-            let count = 0u16;
-            for i in &self.imports {
-                let v = i.version ?? continue;
-                if i.library != k || numbers.contains_key(&(k, v)) { continue };
-                let number = 2 + numbers.len().wrap::<u16>();
-                numbers.insert((k, v), number);
-                let text = lib.version_name(v).expect("a version's name");
-                put_u32_le(&mut used, hashed(text));
-                put_u16_le(&mut used, 0);
-                put_u16_le(&mut used, number);
-                put_u32_le(&mut used, added(&mut names, text));
-                put_u32_le(&mut used, 16);
-                count += 1
-            }
-            let name = lib.soname() ?? throw(String::from_str("a library without a name"));
-            let file = added(&mut names, name);
-            d.row(1, usize::from(file));
-            if count == 0 { continue };
-            // The last says none follows.
-            let last = used.len() - 4;
-            store_le(&mut used[..], last, 0u32);
-            needs += 1;
-            put_u16_le(&mut rows, 1);
-            put_u16_le(&mut rows, count);
-            put_u32_le(&mut rows, file);
-            put_u32_le(&mut rows, 16);
-            next = rows.len();
-            put_u32_le(&mut rows, (16 + used.len()).wrap::<u32>());
-            rows.extend_from_slice(&used)
-        }
-        if 0 < needs { store_le(&mut rows[..], next, 0u32) };
-        let versions = out.len();
-        put_u16_le(out, 0);
-        for i in &self.imports {
-            let n: u16 = match i.version {
-                Some(v) => *numbers.get(&(i.library, v)).expect("a version numbered"),
-                None => 1,
-            };
-            put_u16_le(out, n)
-        }
-        pad(out, 8);
-        let needed = out.len();
-        out.extend_from_slice(&rows);
-        let strings = out.len();
-        out.extend_from_slice(&names);
-        d.row(5, BASE + strings);
-        d.row(10, names.len());
-        d.row(6, BASE + symbols);
-        d.row(11, 24);
-        d.row(0x6FFF_FFF0, BASE + versions);
-        if 0 < needs {
-            d.row(0x6FFF_FFFE, BASE + needed);
-            d.row(0x6FFF_FFFF, needs)
-        }
+    // Has each entry say how far back the one it shares is, and writes the table of them.
+    fn unwind(&self, out: &mut Buf<u8>) with Alloc, Panic {
+        let rows: Buf<(usize, usize)> = Buf::new();
+        for &Frame { entry, shared } in &self.frames {
+            let x = self.pieces[entry];
+            if !x.reached { continue };
+            let back = x.at + 4 - self.pieces[shared].at;
+            let at = self.rooms.place(Frames) + x.at + 4;
+            store_le(&mut out[..], at, back.wrap::<u32>());
+            let r = self.files[x.file].fix(x.fixes, x.first);
+            let function = self.value(self.meant[x.file][r.symbol]);
+            rows.push((function +% r.addend.wrap::<usize>(), self.rooms.address(Frames) + x.at))
+        };
+        let (at, entries) = (self.rooms.address(FrameIndex), self.rooms.address(Frames));
+        self.put(out, FrameIndex, &frames::table(&mut rows, at, entries))
+    }
+
+    fn write_step(&self, out: &mut Buf<u8>, k: usize) with Wire, Panic {
+        let i = self.imports.iter().find(|i| i.step == Some(k)).expect("a step's function");
+        let far = k * self.format.step;
+        step(
+            out,
+            self.rooms.place(Steps) + far,
+            (self.rooms.address(Steps) + far).wrap::<i64>(),
+            self.word_at(i.word.expect("a step's word")).wrap::<i64>(),
+        )
+    }
+
+    // The address of the word for `m`.
+    fn word_of(&self, m: Meant, own: Bool) -> usize with Panic {
+        let n = match m {
+            Meant::Import(i) if own => self.imports[i].own,
+            Meant::Import(i) => self.imports[i].word,
+            _ => self.word_of.get(&(m, own)).copied(),
+        };
+        self.word_at(n.expect("a word counted"))
     }
 
     // Writes the names of the program's functions and data for a debugger, and the headers.
-    fn finish(&self, out: &mut Buf<u8>, segments: Buf<Segment>) with Alloc, Panic, Throw<String> {
+    fn finish(&self, out: &mut Buf<u8>) with Alloc, Panic, Throw<String> {
+        let titles = b"\0".to_buf();
+        let (rows, which) = self.rooms.sections(&mut titles);
         let (symbols, names): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
         symbols.resize(24, 0);
         names.push(0);
-        let entry: Option<usize> = None;
+        let entry = self.shared.get(&b"_start").copied() ?? throw(
+            String::from_str("nothing defines `_start`"),
+        );
         for k in 0..self.files.len() {
-            let f = &self.files[k];
+            let f = self.files[k];
             let (count, _) = f.count();
             for n in 0..count {
+                let Here(p, _) = self.meant[k][n] else { continue };
                 let e = f.entry(n);
-                let Here(s) = self.meant[k][n] else { continue };
                 if 2 < e.sort || e.section == 0 { continue };
+                let x = self.pieces[p];
+                // What another serves for has its name.
+                if x.class is Class::Thread | ThreadZero || !e.shared && x.same != p { continue };
                 let name = f.name(e);
-                if e.shared && name == b"_start" { entry = Some(self.address(s)) };
-                let at = match s.class {
-                    Run => 1u16,
-                    Constant => 2,
-                    Data | Init => 3,
-                    Zero => 4,
-                    _ => continue,
-                };
+                if name.is_empty() { continue };
                 put_u32_le(&mut symbols, added(&mut names, name));
                 symbols.push(e.sort);
                 symbols.push(0);
-                put_u16_le(&mut symbols, at);
-                put_u64_le(&mut symbols, u64::from(self.address(s)));
+                put_u16_le(&mut symbols, which[x.class.ordinal()]);
+                put_u64_le(&mut symbols, u64::from(self.value(self.meant[k][n])));
                 put_u64_le(&mut symbols, e.size)
             }
-        }
-        let entry = entry ?? throw(String::from_str("nothing defines `_start`"));
-        pad(out, 8);
-        let table = out.len();
-        out.extend_from_slice(&symbols);
-        let strings = out.len();
-        out.extend_from_slice(&names);
-        let titles = b"\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0".to_buf();
-        let told = self.described(out, &mut titles);
-        let title = out.len();
-        out.extend_from_slice(&titles);
-        pad(out, 8);
-        let parts = out.len();
-        out.resize(parts + 64, 0);
+        };
+        out.resize(aligned(out.len(), 8), 0);
         let count = symbols.len() / 24;
-        for (name, sort, flags, c) in [
-            (1u32, 1u32, 6u64, Run),
-            (7, 1, 2, Constant),
-            (15, 1, 3, Data),
-            (21, 8, 3, Zero),
-        ] {
-            let c = c.ordinal();
-            let r = Row { name, sort, flags, address: self.starts[c], size: self.sizes[c] };
-            r.put(out, self.starts[c] - BASE, 0, 0, 0)
-        }
-        // The names are a part of their own, of both tables.
-        let r = Row { name: 26, sort: 2, flags: 0, address: 0, size: symbols.len() };
-        r.put(out, table, 6, count, 24);
-        let r = Row { name: 34, sort: 3, flags: 0, address: 0, size: names.len() };
-        r.put(out, strings, 0, 0, 0);
-        let r = Row { name: 0, sort: 3, flags: 0, address: 0, size: titles.len() };
-        r.put(out, title, 0, 0, 0);
-        for &(name, at, size) in &told {
-            Row { name, sort: 1, flags: 0, address: 0, size }.put(out, at, 0, 0, 0)
+        rows.push(Row {
+            name: added(&mut titles, b".symtab"),
+            sort: 2,
+            place: out.len(),
+            size: symbols.len(),
+            link: rows.len().wrap::<u32>() + 1,
+            info: count,
+            align: 8,
+            entry: 24,
+        });
+        out.extend_from_slice(&symbols);
+        rows.push(Row {
+            name: added(&mut titles, b".strtab"),
+            sort: 3,
+            place: out.len(),
+            size: names.len(),
+        });
+        out.extend_from_slice(&names);
+        for &(name, place, size) in &self.described(out, &mut titles) {
+            rows.push(Row { name, sort: 1, place, size })
         };
-
-        let head: Buf<u8> = Buf::new();
-        head.extend_from_slice(b"\x7FELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
-        put_u16_le(&mut head, 2);
-        put_u16_le(&mut head, self.format.machine);
-        put_u32_le(&mut head, 1);
-        put_u64_le(&mut head, u64::from(entry));
-        put_u64_le(&mut head, 64);
-        put_u64_le(&mut head, u64::from(parts));
-        put_u32_le(&mut head, 0);
-        for n in [64, 56, segments.len(), 64, 8 + told.len(), 7] {
-            put_u16_le(&mut head, n.wrap::<u16>())
-        };
-        // The loader wants its own row before those it reads by, and no stack that runs.
-        for s in &segments { s.put(&mut head, self.format.page) };
-        (&mut out[..head.len()]).copy_from_slice(&head)
+        rows.push(Row { name: added(&mut titles, b".shstrtab"), sort: 3, place: out.len() });
+        let last = rows.len() - 1;
+        rows[last].size = titles.len();
+        out.extend_from_slice(&titles);
+        out.resize(aligned(out.len(), 8), 0);
+        let at = out.len();
+        for r in &rows { r.put(out) };
+        let entry = self.value(self.meant[entry.0][entry.1]);
+        self.rooms.head(out, self.format.machine, entry, at, rows.len())
     }
 }
 
+// The name of the parts that one of a linker's own symbols is around, and whether it is their end.
+fn edge(name: &[u8]) -> Option<(&[u8], Bool)> {
+    if let Some(n) = name.strip_prefix(b"__start_") { return Some((n, false)) };
+    Some((name.strip_prefix(b"__stop_")?, true))
+}
+
 // Whether `p` is for a debugger, as it is.
-fn is_told(f: &File, p: Part) -> Bool with Panic {
+fn is_told(f: File, p: Part) -> Bool with Panic {
     p.sort == PROGBITS && p.flags & 0x802 == 0 && f.part_name(p).starts_with(b".debug_")
 }
 
@@ -749,8 +1155,9 @@ impl Link {
         let told: Buf<(u32, usize, usize)> = Buf::new();
         // How far into the parts of its name each part is.
         let within: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
-        for f in &self.files, k in 0.. {
-            for &p in &f.parts, n in 0.. {
+        for &f in &self.files, k in 0.. {
+            for n in 0..f.parts() {
+                let p = f.part(n);
                 if !is_told(f, p) { continue };
                 let name = f.part_name(p);
                 let row = told.iter().position(|t| {
@@ -769,13 +1176,15 @@ impl Link {
             t.1 = out.len();
             out.resize(t.1 + t.2, 0)
         };
-        for f in &self.files, k in 0.. {
-            for &p in &f.parts, n in 0.. {
+        for &f in &self.files, k in 0.. {
+            for n in 0..f.parts() {
+                let p = f.part(n);
                 let (row, at) = within.get(&(k, n)).copied() ?? continue;
                 let at = told[row].1 + at;
                 (&mut out[at..at + p.size]).copy_from_slice(&f.bytes[p.at..p.at + p.size])
             };
-            for &p in &f.parts {
+            for n in 0..f.parts() {
+                let p = f.part(n);
                 if p.sort != RELA { continue };
                 let (row, at) = within.get(&(k, p.info)).copied() ?? continue;
                 let base = told[row].1 + at;
@@ -784,7 +1193,7 @@ impl Link {
                     // One of a part like these counts from where its name's start.
                     let to = match within.get(&(k, f.entry(r.symbol).section)).copied() {
                         Some((_, at)) => u64::from(at) +% f.entry(r.symbol).value,
-                        None => self.value(self.meant[k][r.symbol]),
+                        None => u64::from(self.value(self.meant[k][r.symbol])),
                     };
                     let to = to +% r.addend.wrap::<u64>();
                     if r.kind == self.format.address {
@@ -799,93 +1208,14 @@ impl Link {
     }
 }
 
-// What the loader reads: rows of a tag and a value.
-struct Dynamic {
-    at: usize,
-    rows: Buf<(u64, usize)>,
-}
-
-impl Dynamic {
-    fn row(&mut self, tag: u64, v: usize) with Alloc {
-        self.rows.push((tag, v))
-    }
-}
-
-// Bytes of the file the system puts in memory, or tells the loader of.
-struct Segment: forget copy {
-    // 1 is given memory.
-    sort: u32 = 1,
-    // 1 runs, 2 is written to, 4 is read.
-    flags: u32,
-    at: usize = 0,
-    size: usize,
-    // The bytes in memory, where they are more.
-    room: usize = 0,
-    align: usize = 0,
-}
-
-impl Segment {
-    fn put(&self, out: &mut Buf<u8>, page: usize) with Alloc {
-        put_u32_le(out, self.sort);
-        put_u32_le(out, self.flags);
-        put_u64_le(out, u64::from(self.at));
-        put_u64_le(out, u64::from(BASE +% self.at));
-        put_u64_le(out, u64::from(BASE +% self.at));
-        put_u64_le(out, u64::from(self.size));
-        put_u64_le(out, u64::from(max(self.size, self.room)));
-        let align = if self.sort == 1 { page } else { max(self.align, 8) };
-        put_u64_le(out, u64::from(align))
-    }
-}
-
-struct Row: forget copy {
-    name: u32,
-    sort: u32,
-    flags: u64,
-    address: usize,
-    size: usize,
-}
-
-impl Row {
-    fn put(self, out: &mut Buf<u8>, at: usize, link: u32, info: usize, entry: u64) with Alloc {
-        put_u32_le(out, self.name);
-        put_u32_le(out, self.sort);
-        put_u64_le(out, self.flags);
-        put_u64_le(out, u64::from(self.address));
-        put_u64_le(out, u64::from(at));
-        put_u64_le(out, u64::from(self.size));
-        put_u32_le(out, link);
-        put_u32_le(out, info.wrap::<u32>());
-        put_u64_le(out, 8);
-        put_u64_le(out, entry)
-    }
-}
-
-fn pad(out: &mut Buf<u8>, align: usize) with Alloc {
-    out.resize(aligned(out.len(), align), 0)
-}
-
-// Appends `name` and a NUL; where it starts.
-fn added(names: &mut Buf<u8>, name: &[u8]) -> u32 with Alloc {
-    let at = names.len().wrap::<u32>();
-    names.extend_from_slice(name);
-    names.push(0);
-    at
-}
-
-// The hash of a version's name (System V ABI).
-fn hashed(name: &[u8]) -> u32 {
-    let h = 0u32;
-    for &c in name {
-        h = (h << 4) +% u32::from(c);
-        let top = h & 0xF000_0000;
-        h ^= top >> 24;
-        h &= !top
-    }
-    h
-}
-
-fn unmet(f: &File, r: Fix) -> ! with Alloc, Panic, Throw<String> {
+fn unmet(f: File, r: Fix) -> ! with Alloc, Panic, Throw<String> {
     let name = f.name(f.entry(r.symbol));
     throw(String::from_fmt(f"relocation {r.kind} of `{name}` cannot be written"))
+}
+
+// Why the program has not all it calls: nothing defines `names`.
+fn missing(names: &HashSet<&[u8]>) -> String with Alloc {
+    let what = String::from_str("nothing defines");
+    for n in names { what.push_fmt(f" `{*n}`") };
+    what
 }

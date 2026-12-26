@@ -13,15 +13,15 @@ use native::tracked::{lend};
 use native::call::{invoke};
 use native::expr::{Out, To, DEAD, expr, callback_at, deliver, signed, written_at};
 use native::value::{arg, arg_id, prelude_ty, room_for, store, unit};
-use native::mir::{Code, Val, Rep, Rt, Rmw, Cast, Inst as Do, cast, load, past, select};
-use refuse::{Refuse};
+use native::mir::{Cast, Code, Inst as Do, Lowering, Rep, Rmw, Rt, Val, cast, load, past, select};
+use refuse::{Refusing};
 
 // The ordering operand `i` is: the program was checked, so it is a constant.
-pub fn ordering(cx: &Cx, idx: &Index, c: Call, i: usize) -> Ordering with Alloc, Panic, Refuse {
+pub fn ordering(cx: &Cx, idx: &Index, c: Call, i: usize) -> Ordering with Refusing {
     order_of(cx, idx, arg_id(idx, c, i))
 }
 
-fn order_of(cx: &Cx, idx: &Index, e: ExprId) -> Ordering with Alloc, Panic, Refuse {
+fn order_of(cx: &Cx, idx: &Index, e: ExprId) -> Ordering with Refusing {
     match idx.expr(e) {
         // The variants of the prelude's `Ordering`, in order.
         Expr::Make(m) => match rows(&idx.makes, m)[0].variant {
@@ -69,7 +69,7 @@ pub fn cell(
     c: Call,
     want: Option<TyId>,
     to: To,
-) -> Option<Out> with Alloc, Panic, Code, Refuse {
+) -> Option<Out> with Lowering {
     let named = c.types.map(|ts| cx.read(cx.types.tys(ts)[0]));
     match o {
         Cell::New => {
@@ -137,22 +137,13 @@ fn traded(
     u: TyId,
     weak: Bool,
     to: To,
-) -> Option<Out> with Alloc, Panic, Code, Refuse {
+) -> Option<Out> with Lowering {
     let r = cx.layout(idx, u).rep;
     let old = widened(r, arg(cx, idx, c, 1, Some(u))?.val);
     let next = widened(r, arg(cx, idx, c, 2, Some(u))?.val);
     let (was, ok) = (reg(), reg());
-    put(Do::Trade {
-        was,
-        ok,
-        rep: wide(r),
-        cell: p,
-        old,
-        next,
-        order: ordering(cx, idx, c, 3),
-        failed: ordering(cx, idx, c, 4),
-        weak,
-    });
+    let order = (ordering(cx, idx, c, 3), ordering(cx, idx, c, 4));
+    trade((was, ok), wide(r), [p, old, next], order, weak);
     let ty = prelude_ty(cx, idx, b"Result", &[u, u]);
     let at = room_for(cx, idx, ty, to);
     cx.layout(idx, ty);
@@ -172,10 +163,7 @@ fn traded(
 
 // `mutex(v)`: its word, free, and the value.
 pub fn mutex(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let inner = match want {
         Some(w) => match cx.types.get(w) {
@@ -198,7 +186,7 @@ pub fn mutex(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> O
 }
 
 // The root's `with_lock(&m, f)`: `f` on what the mutex guards, held until it is left.
-pub fn locked(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with Alloc, Panic, Code, Refuse {
+pub fn locked(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with Lowering {
     let (a, f) = (rows(&idx.args, p.args)[0], rows(&idx.args, p.args)[1]);
     let m = expr(cx, idx, a, None, To::Value);
     if !live() { return DEAD };

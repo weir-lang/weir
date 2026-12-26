@@ -817,7 +817,8 @@ impl Index {
     pub fn site(&self, at: u32) -> Option<String> with Alloc, Panic {
         let p = self.places.get(at)?;
         let of = self.texts.at(p.file);
-        if of.library { return None };
+        // A copy of std's code is told of where the program first asked for it.
+        if of.library || self.places.is_library(at) { return None };
         Some(
             if p.file == 0 {
                 String::from_fmt(&of.loc(p.lo))
@@ -868,7 +869,13 @@ impl Index {
     pub fn canon(&self, ts: &mut Types, at: EffectAt) -> Option<Resolved> with Alloc, Panic {
         let args: Buf<TyId> = Buf::from_slice(ts.tys(at.args));
         let (c, b) = self.canon_of(ts, at.effect, args[0], BOUNDS)?;
-        for i in 1..args.len() { if !matched(ts, &mut b, c, i, args[i]) { return None } };
+        for i in 1..args.len() {
+            if !matched(ts, &mut b, c, i, args[i]) { return None };
+            // A bound may have fixed it, which knows no region; what is asked for does.
+            if let Ty::Param(k) = ts.get(ts.tys(c.effect.args)[i]) {
+                b.types[usize::from(k)] = Some(args[i])
+            }
+        };
         let env = bound(ts, &b, Region::Elsewhere);
         let types = ts.subst_list(c.args, env);
         // The regions the handler names are those the types it handles have at `at`.

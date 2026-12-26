@@ -6,6 +6,7 @@ use std::string::{String};
 use std::test::{assert, assert_eq};
 use std::wire::{put_u64_le};
 use machine::build::{linked};
+use machine::link::{Input};
 use machine::target::{Target};
 use machine::elf::{relocatable};
 use machine::object::{Kind, Object, Reloc, Section, Sym};
@@ -49,7 +50,11 @@ fn is_thread(s: Section) -> Bool {
 fn drawn() -> Program with Alloc, Panic, Random {
     let p = Program { objects: Buf::new(), symbols: Buf::new(), wanted: Buf::new() };
     let files = below(4).wrap::<usize>() + 1;
-    for _ in 0..files { p.objects.push(Object::new(FORMAT)) };
+    for _ in 0..files {
+        p.objects.push(Object::new(FORMAT));
+        // Some may be cut at their symbols.
+        p.objects.last_mut().expect("an object").apart = coin()
+    };
     for n in 0..below(40) + 2 {
         let file = if n < 2 { 0 } else { index(files).expect("an object") };
         let section = match below(6) {
@@ -66,7 +71,7 @@ fn drawn() -> Program with Alloc, Panic, Random {
         if n == 1 { name = String::from_str("weir_rt_start") };
         let o = &mut p.objects[file];
         let sym = o.declare(&name, shared);
-        // Code is aligned to 16 bytes and no more.
+        // Code is aligned to 16 bytes and no more, and one that is cut to what it asks for.
         let align = 1usize << if section is Text { below(5) } else { below(8) };
         let size = 32usize;
         if section is Zero | Section::Thread {
@@ -110,6 +115,13 @@ fn drawn() -> Program with Alloc, Panic, Random {
         }
     }
     p
+}
+
+// The program of the objects `all`, or why there is none.
+fn made(all: &[Buf<u8>]) -> Result<Buf<u8>, String> with Alloc {alloc: tail}, Panic {
+    let files: Buf<Input> = Buf::new();
+    for b in all { files.push(Input { name: b"an object", bytes: b }) };
+    linked(X86_64, &files)
 }
 
 fn files(p: &mut Program) -> Buf<Buf<u8>> with Alloc, Panic {
@@ -231,7 +243,7 @@ fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
     with XoshiroRandom(Xoshiro::seed(1));
     for _ in 0..200 {
         let p = drawn();
-        let i = match linked(X86_64, files(&mut p)) {
+        let i = match made(&files(&mut p)) {
             Ok(b) => Image::read(b),
             Err(_) => Panic.panic("it links"),
         };
@@ -239,7 +251,6 @@ fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
         // Where each symbol is: a marked one by its mark, another where the first that names it says.
         let at = i.marked(p.symbols.len());
         for s in &p.symbols, &a in &at {
-            assert_eq(a.is_none(), s.section is Zero | Section::Thread);
             if let Some(a) = a {
                 assert_eq(a & (s.align.wrap::<i64>() - 1), 0);
                 assert(
@@ -248,8 +259,13 @@ fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
                 )
             }
         };
+        assert(at[1].is_some(), "what starts it is there");
         for w in &p.wanted {
-            let place = at[w.of].expect("a marked symbol") + w.at.wrap::<i64>();
+            // What nothing asks for may not be there, but what one that is asks for.
+            let Some(from) = at[w.of] else { continue };
+            let section = p.symbols[w.to].section;
+            assert(at[w.to].is_some() || section is Zero | Section::Thread, "it is there");
+            let place = from + w.at.wrap::<i64>();
             let here = i.at(place.wrap::<usize>());
             let near = i64::from(load_le::<i32>(&i.file, here));
             let to = match w.kind {
@@ -282,7 +298,7 @@ fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
 
 #[test]
 fn a_name_defined_twice_or_never_is_said() with Alloc {alloc: tail}, Panic {
-    let made = |name: Str, needs: Str| {
+    let object = |name: Str, needs: Str| {
         let o = Object::new(FORMAT);
         let s = o.declare(&name, true);
         o.define(s, Section::Text, &[0; 16], 16);
@@ -296,18 +312,63 @@ fn a_name_defined_twice_or_never_is_said() with Alloc {alloc: tail}, Panic {
     };
     let link = |a: Buf<u8>, b: Buf<u8>| {
         let all: Buf<Buf<u8>> = Buf::new();
-        all.push(made("main", "weir_rt_start"));
+        all.push(object("main", "weir_rt_start"));
         all.push(a);
         all.push(b);
-        match linked(X86_64, all) {
+        match made(&all) {
             Ok(_) => String::from_str("it links"),
             Err(why) => why,
         }
     };
-    let start = || made("weir_rt_start", "main");
+    let start = |needs: Str| object("weir_rt_start", needs);
     for (name, needs, said) in [
         ("one", "main", "it links"),
         ("main", "main", "`main` is defined twice"),
         ("one", "two", "nothing defines `two`"),
-    ] { assert_eq(link(start(), made(name, needs)), String::from_str(said)) }
+    ] { assert_eq(link(start("one"), object(name, needs)), String::from_str(said)) };
+    // What nothing asks for may lack what it asks for.
+    assert_eq(link(start("main"), object("one", "two")), String::from_str("it links"))
+}
+
+// Functions that call each other in rings, and one text by two names: those that do the same are one.
+#[test]
+fn what_is_alike_is_there_once() with Alloc {alloc: tail}, Panic {
+    let o = Object::new(FORMAT);
+    o.apart = true;
+    let names: Buf<Sym> = Buf::new();
+    // Of the six after the two that start it, each calls the next of its three.
+    for k in 0usize..8 {
+        let name = match k {
+            0 => String::from_str("main"),
+            1 => String::from_str("weir_rt_start"),
+            _ => String::from_fmt(f"ring{k}"),
+        };
+        names.push(o.declare(&name, k < 2))
+    };
+    let texts = [o.declare("", false), o.declare("", false)];
+    let call = |o: &mut Object, from: usize, at: usize, to: Sym| {
+        let (_, start) = o.syms.at(names[from]).place.expect("a place");
+        let kind = Coded(CALL);
+        o.relocs.push(Reloc { section: Section::Text, at: start + at, kind, to, addend: -4 })
+    };
+    for k in 0usize..8 {
+        o.define(names[k], Section::Text, &[if k < 2 { k.wrap::<u8>() } else { 7 }; 16], 16);
+        if k < 2 {
+            call(&mut o, k, 0, names[1 - k]);
+            call(&mut o, k, 4, names[2 + 3 * k]);
+            continue
+        };
+        let ring = (k - 2) / 3 * 3 + 2;
+        call(&mut o, k, 0, names[ring + (k - ring + 1) % 3]);
+        call(&mut o, k, 8, texts[(k - 2) / 3])
+    };
+    for t in texts { o.define(t, Section::Constant, b"one text", 8) };
+    let Ok(b) = made(&[relocatable(&o)]) else { Panic.panic("it links") };
+    let (rings, constants) = (0usize, 0usize);
+    for k in 0..b.len() - 16 {
+        // Twice in a function of theirs four bytes hold no address.
+        if &b[k..k + 4] == b"\x07\x07\x07\x07" { rings += 1 };
+        if &b[k..k + 8] == b"one text" { constants += 1 }
+    };
+    assert_eq((rings, constants), (2, 1))
 }

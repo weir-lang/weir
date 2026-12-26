@@ -3,11 +3,14 @@
 // A *piece* is code stepped as one: what a function runs itself, or one of its continuations'
 // (`Open` to `Close`). `cut` takes each function apart into its pieces, and the rest says of them
 // what the calls make true: which delimiters a piece may ask, so which calls and steps part it
-// (the code goes on from there later), and which calls recurse.
+// (the code goes on from there later), and which calls recurse. Most functions have no part in any of
+// it: `cut` leaves those that neither suspend nor call one that may as they are, and copies none of
+// their code.
 use std::buf::{Buf};
 use std::id::{BitSet};
 use std::map::{HashMap};
 use native::mir::{Mir, Fun, FunId, Inst, Rep, Val, Slot, Label, Run, Case, Delim, each_use};
+use native::mir::{traded};
 use place::{NOWHERE};
 
 pub struct Piece: forget copy {
@@ -26,7 +29,7 @@ pub struct Work {
     pub funs: Buf<Fun>,
     pub reps: Buf<Rep>,
     pub pieces: Buf<Piece>,
-    // Each function's pieces, its own code first.
+    // Each function's pieces, its own code first; none of one that has no part in a suspension.
     pub of: Buf<Run>,
     pub code: Buf<Inst>,
     // The place of each instruction (`Mir::places`).
@@ -51,7 +54,7 @@ pub struct Work {
     kept: Buf<Option<usize>>,
 }
 
-// The functions of `m` in pieces.
+// The functions of `m` that a suspension may go through, in pieces.
 pub fn cut(m: &Mir) -> Work with Alloc, Panic {
     let w = Work {
         funs: Buf::from_slice(m.funs.as_slice()),
@@ -72,12 +75,74 @@ pub fn cut(m: &Mir) -> Work with Alloc, Panic {
         comp: Buf::new(),
         kept: Buf::new(),
     };
-    w.seated.resize(m.funs.len(), false);
-    for f in 0..m.funs.len() { taken_apart(m, &mut w, f) };
+    let near = near(m, &mut w);
+    for f in 0..m.funs.len() {
+        if near.contains(f) { taken_apart(m, &mut w, f) } else { w.of.push(Run { at: 0, len: 0 }) }
+    };
     reach(&mut w);
     w.comp = components(&w, true);
     w.kept = components(&w, false);
     w
+}
+
+// Whether `native::step` writes `i` away.
+fn is_special(i: &Inst) -> Bool {
+    *i is Inst::Open(_, _)
+        | Step(_, _, _, _, _)
+        | Suspend(_, _, _)
+        | Past(_, _, _)
+        | Cancelled(_)
+        | Inst::Moved(_)
+        | Inst::Left(_)
+        | Shield(_)
+        | Seat(_, _, _)
+        | StepFun(_, _, _, _)
+        | Inst::Frame(_, _, _)
+        | Chunk(_, _)
+}
+
+// The functions with forms to write away, those given a frame, and those that call one of these,
+// however far: no other can suspend.
+fn near(m: &Mir, w: &mut Work) -> BitSet<usize> with Alloc, Panic {
+    w.special.resize(m.funs.len(), false);
+    w.seated.resize(m.funs.len(), false);
+    // The callers of each function: the last call of it, and before each the one before.
+    let calls: Buf<(usize, Option<usize>)> = Buf::new();
+    let last: Buf<Option<usize>> = Buf::new();
+    last.resize(m.funs.len(), None);
+    for f in m.funs.iter(), k in 0usize.. {
+        for i in f.code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = *i {
+                let to = &mut last[usize::from(g.0)];
+                let next = *to;
+                // One of the same function is enough.
+                if let Some(c) = next { if calls[c].0 == k { continue } };
+                *to = Some(calls.len());
+                calls.push((k, next));
+                continue
+            };
+            if !is_special(i) { continue };
+            w.special[k] = true;
+            if let Seat(_, g, _) | StepFun(_, g, _, _) = *i { w.seated[usize::from(g.0)] = true }
+        }
+    };
+    let near: BitSet<usize> = BitSet::new();
+    let work: Buf<usize> = Buf::new();
+    for f in 0..m.funs.len() {
+        if w.special[f] || w.seated[f] {
+            near.insert(f);
+            work.push(f)
+        }
+    };
+    while let Some(f) = work.pop() {
+        let next = last[f];
+        while let Some(c) = next {
+            let (by, before) = calls[c];
+            if near.insert(by) { work.push(by) };
+            next = before
+        }
+    };
+    near
 }
 
 fn delim(w: &mut Work, d: Delim) -> usize with Alloc {
@@ -109,24 +174,11 @@ fn taken_apart(m: &Mir, w: &mut Work, f: usize) with Alloc, Panic {
     // The first row of `Mir::places` past the instruction.
     let row = m.places.partition_point(|&(first, _)| first < code.at);
     let place = NOWHERE;
-    let special = false;
     for &i in code.of(&m.code), k in code.at.. {
         while row < m.places.len() && m.places[row].0 <= k {
             place = m.places[row].1;
             row += 1
         };
-        special |= i is Inst::Open(_, _)
-            | Step(_, _, _, _, _)
-            | Suspend(_, _, _)
-            | Past(_, _, _)
-            | Cancelled(_)
-            | Inst::Moved(_)
-            | Inst::Left(_)
-            | Shield(_)
-            | Seat(_, _, _)
-            | StepFun(_, _, _, _)
-            | Inst::Frame(_, _, _)
-            | Chunk(_, _);
         match i {
             Inst::Open(s, d) => {
                 work.push(i);
@@ -151,20 +203,17 @@ fn taken_apart(m: &Mir, w: &mut Work, f: usize) with Alloc, Panic {
             Inst::Foreign(v, g, args) => {
                 work.push(Inst::Foreign(v, g, copied(&mut w.args, m, args)))
             },
-            Seat(p, g, args) => {
-                w.seated[usize::from(g.0)] = true;
-                work.push(Seat(p, g, copied(&mut w.args, m, args)))
+            Inst::Trade { was, ok, rep, of, order, failed, weak } => {
+                let of = copied(&mut w.args, m, of);
+                work.push(Inst::Trade { was, ok, rep, of, order, failed, weak })
             },
-            StepFun(_, g, _, _) => {
-                w.seated[usize::from(g.0)] = true;
-                work.push(i)
-            },
+            Seat(p, g, args) => work.push(Seat(p, g, copied(&mut w.args, m, args))),
             Switch(r, v, cases, l) => {
                 let at = w.cases.len();
                 w.cases.extend_from_slice(cases.of(&m.cases));
                 work.push(Switch(r, v, Run { at, len: cases.len }, l))
             },
-            Step(_, _, _, d, _) | Suspend(_, d, _) => {
+            Step(_, d, _, _, _) | Suspend(_, d, _) => {
                 delim(w, d);
                 work.push(i)
             },
@@ -174,8 +223,7 @@ fn taken_apart(m: &Mir, w: &mut Work, f: usize) with Alloc, Panic {
     };
     w.places.append_from_checked(&mut places, 0);
     w.pieces[first].code = moved(&mut w.code, &mut work, 0);
-    w.of.push(Run { at: first, len: w.pieces.len() - first });
-    w.special.push(special)
+    w.of.push(Run { at: first, len: w.pieces.len() - first })
 }
 
 fn moved(to: &mut Buf<Inst>, from: &mut Buf<Inst>, at: usize) -> Run with Alloc, Panic {
@@ -215,11 +263,12 @@ fn reach(w: &mut Work) with Alloc, Panic {
                     if work.last().copied() != Some(u) { work.push(u) }
                 },
                 Inst::Call(_, _, g, _) => {
-                    let to = w.of[usize::from(g.0)].at;
+                    let Run { at: to, len } = w.of[usize::from(g.0)];
+                    if len == 0 { continue };
                     edges.push(Edge { from: u, but: None, next: last[to] });
                     last[to] = Some(edges.len() - 1)
                 },
-                Step(_, _, _, d, _) => {
+                Step(_, d, _, _, _) => {
                     let n = *w.delims.get(&d.0).expect("a delimiter is numbered");
                     for &to in &w.ending[n] {
                         edges.push(Edge { from: u, but: Some(n), next: last[to] });
@@ -319,7 +368,8 @@ fn visit(w: &Work, t: &mut Tarjan, f: usize) with Alloc, Panic {
 impl Work {
     // Whether function `f` may suspend, so it is stepped.
     pub fn asks(&self, f: usize) -> Bool with Panic {
-        !self.asks[self.of[f].at].is_empty()
+        let of = self.of[f];
+        of.len != 0 && !self.asks[of.at].is_empty()
     }
 
     pub fn stepped(&self, f: usize) -> Bool with Panic {
@@ -351,7 +401,7 @@ impl Work {
     pub fn parts(&self, i: Inst) -> Bool with Panic {
         match i {
             Inst::Call(_, _, g, _) => self.asks(usize::from(g.0)),
-            Step(_, _, _, d, to) => to != Val::Null && self.passed(d),
+            Step(_, d, _, _, to) => to != Val::Null && self.passed(d),
             Past(_, d, _) => self.passed(d),
             Suspend(_, _, _) => true,
             _ => false,
@@ -450,7 +500,8 @@ pub fn each_operand<F: Fn(Val, Use)>(m: &Mir, w: &Work, i: Inst, f: F) with F::E
             f(p, Use::Read);
             f(p, Use::Written(Val::Undef))
         },
-        Inst::Trade { cell, old, next, .. } => {
+        Inst::Trade { of, .. } => {
+            let [cell, old, next] = traded(of.of(&w.args));
             f(old, Use::Seen);
             f(next, Use::Kept);
             f(cell, Use::Read);
@@ -463,7 +514,7 @@ pub fn each_operand<F: Fn(Val, Use)>(m: &Mir, w: &Work, i: Inst, f: F) with F::E
             f(p, Use::Handed);
             for &v in args.of(&w.args) { f(v, Use::Kept) }
         },
-        Step(_, k, how, _, to) => {
+        Step(_, _, k, how, to) => {
             f(how, Use::Seen);
             f(k, Use::Handed);
             f(to, Use::Handed)

@@ -9,8 +9,8 @@
 use std::cmp::{Ordinal};
 use std::string::{Display, Fmt, put_char, put_str};
 use ast::{InlineHint};
-use native::mir::{Mir, Fun, FunId, Inst, Rep, Run, Val, Bin, Un, Test, Cast, Trap, Rt, Reg, param};
-use native::mir::{Static, Rmw, bytes, each_use, lane};
+use native::mir::{Lane, Mir, Fun, FunId, Inst, Rep, Run, Val, Bin, Un, Test, Cast, Trap, Rt, Reg, param};
+use native::mir::{Static, Rmw, bytes, each_use, lane, lanes, traded, vector};
 use native::cpu::{Feature, Features, NONE};
 use native::library::{attributes, called, declared, exported, says};
 use native::options::{Options};
@@ -132,9 +132,9 @@ impl Display for Mangled {
         match self.0 {
             F32 => put_str("f32"),
             F64 => put_str("f64"),
-            Lanes(n, w) => f"v{n}i{w}".fmt(),
-            Truths(n, _) => f"v{n}i1".fmt(),
-            Reals(n, w) => f"v{n}f{w}".fmt(),
+            Rep::Vector(Lane::Int, n, w) => f"v{n}i{w}".fmt(),
+            Rep::Vector(Lane::Truth, n, _) => f"v{n}i1".fmt(),
+            Rep::Vector(Lane::Real, n, w) => f"v{n}f{w}".fmt(),
             I1 | I8 | I16 | I32 | I64 | Rep::Ptr | View | Memory => self.0.fmt(),
         }
     }
@@ -151,8 +151,15 @@ impl Display for Wide {
             I16 => f"i{16 *% times}".fmt(),
             I32 => f"i{32 *% times}".fmt(),
             I64 => f"i{64 *% times}".fmt(),
-            Lanes(n, w) => f"<{n} x i{w *% times}>".fmt(),
-            I1 | F32 | F64 | Rep::Ptr | View | Truths(_, _) | Memory | Reals(_, _) => self.0.fmt(),
+            Rep::Vector(Lane::Int, n, w) => f"<{n} x i{u32::from(w) *% times}>".fmt(),
+            I1
+            | F32
+            | F64
+            | Rep::Ptr
+            | View
+            | Rep::Vector(Lane::Truth, _, _)
+            | Memory
+            | Rep::Vector(Lane::Real, _, _) => self.0.fmt(),
         }
     }
 }
@@ -163,7 +170,7 @@ struct Each(Rep, u32): copy;
 impl Display for Each {
     fn fmt(&self) with Fmt {
         match self.0 {
-            Lanes(_, w) => f"splat (i{w} {self.1})".fmt(),
+            Rep::Vector(Lane::Int, _, w) => f"splat (i{w} {self.1})".fmt(),
             _ => self.1.fmt(),
         }
     }
@@ -172,11 +179,11 @@ impl Display for Each {
 // The bits of an integer or of a vector's lane.
 fn bits(r: Rep) -> u32 {
     match r {
-        I1 | Truths(_, _) => 1,
+        I1 | Rep::Vector(Lane::Truth, _, _) => 1,
         I8 => 8,
         I16 => 16,
         I32 | F32 => 32,
-        Lanes(_, w) | Reals(_, w) => w,
+        Rep::Vector(_, _, w) => u32::from(w),
         I64 | F64 | Rep::Ptr | View | Memory => 64,
     }
 }
@@ -184,7 +191,7 @@ fn bits(r: Rep) -> u32 {
 // Whether a value held as `r` crosses a call in memory: LLVM passes a vector in the registers the
 // function's own features have, on which a caller without them would not agree.
 fn apart(m: &Mir, r: Rep) -> Bool {
-    m.featured && r is Lanes(_, _) | Truths(_, _) | Reals(_, _)
+    m.featured && r is Rep::Vector(_, _, _)
 }
 
 fn answers_apart(m: &Mir, f: Fun) -> Bool {
@@ -223,7 +230,7 @@ impl Display for Name {
 // Reads `d`, a value held as `r`, at address `p`.
 fn fetch(d: Val, r: Rep, p: Name, align: u64) with Fmt {
     match r {
-        Truths(n, w) => {
+        Rep::Vector(Lane::Truth, n, w) => {
             f"  {d}a = load <{n} x i{w}>, ptr {p}, align {align}\n".fmt();
             f"  {d} = trunc <{n} x i{w}> {d}a to <{n} x i1>\n".fmt()
         },
@@ -234,7 +241,7 @@ fn fetch(d: Val, r: Rep, p: Name, align: u64) with Fmt {
 // Writes `v`, held as `r`, at address `p`, by way of `t` where it is truths.
 fn leave(t: Name, r: Rep, v: Val, p: Name, align: u64) with Fmt {
     match r {
-        Truths(n, w) => {
+        Rep::Vector(Lane::Truth, n, w) => {
             f"  {t} = sext <{n} x i1> {v} to <{n} x i{w}>\n".fmt();
             f"  store <{n} x i{w}> {t}, ptr {p}, align {align}\n".fmt()
         },
@@ -519,7 +526,7 @@ pub fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
         Inst::Select(d, r, c, a, b) => {
             f"  {d} = select ".fmt();
             match r {
-                Lanes(n, _) | Truths(n, _) | Reals(n, _) => f"<{n} x i1>".fmt(),
+                Rep::Vector(_, n, _) => f"<{n} x i1>".fmt(),
                 _ => put_str("i1"),
             };
             f" {c}, {r} {a}, {r} {b}\n".fmt()
@@ -527,7 +534,8 @@ pub fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
         LoadAtomic(d, r, p, o) => f"  {d} = load atomic {r}, ptr {p} {order(o)}, align {bits(r) / 8}\n".fmt(),
         StoreAtomic(r, v, p, o) => f"  store atomic {r} {v}, ptr {p} {order(o)}, align {bits(r) / 8}\n".fmt(),
         Exchange(d, how, r, p, v, o) => f"  {d} = atomicrmw {rmw(how)} ptr {p}, {r} {v} {order(o)}, align {bits(r) / 8}\n".fmt(),
-        Inst::Trade { was, ok, rep: r, cell, old, next, order: o, failed, weak } => {
+        Inst::Trade { was, ok, rep: r, of, order: o, failed, weak } => {
+            let [cell, old, next] = traded(of.of(&m.args));
             f"  {was}a = cmpxchg{if weak { " weak" } else { "" }} ptr {cell}, {r} {old}, {r} {next}".fmt();
             f" {order(o)} {order(failed)}, align {bits(r) / 8}\n".fmt();
             f"  {was} = extractvalue {{ {r}, i1 }} {was}a, 0\n".fmt();
@@ -539,7 +547,7 @@ pub fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
         MulAdd(d, r, a, b, c) => f"  {d} = call {r} @llvm.fma.{Mangled(r)}({r} {a}, {r} {b}, {r} {c})\n".fmt(),
         Inst::Trap(d, o, t, r, a, b) => {
             let truth = match r {
-                Lanes(n, w) => Truths(n, w),
+                Rep::Vector(Lane::Int, n, w) => Rep::Vector(Lane::Truth, n, w),
                 _ => I1,
             };
             f"  {d}a = call {{ {r}, {truth} }} @llvm.{trap(t)}.with.overflow.{Mangled(r)}({r} {a}, {r} {b})\n".fmt();
@@ -664,7 +672,7 @@ fn binary(f: Fun, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Fmt, Panic {
             f"  {d}c = mul {w} {d}a, {d}b\n".fmt();
             f"  {d}d = lshr {w} {d}c, ".fmt();
             match r {
-                Lanes(_, n) => f"splat (i{n *% 2} {n})\n".fmt(),
+                Rep::Vector(_, _, _) => f"splat (i{bits(r) *% 2} {bits(r)})\n".fmt(),
                 _ => f"{bits(r)}\n".fmt(),
             };
             f"  {d} = trunc {w} {d}d to {r}\n".fmt()
@@ -689,9 +697,9 @@ impl Display for Every {
 
 // The even lanes of `a` and `b` multiplied, and the odd ones, twice as wide, and the products added.
 fn pairs(d: Reg, ext: Str, r: Rep, a: Val, b: Val) with Fmt, Panic {
-    let Lanes(n, w) = r else { Panic.panic("neighbours are a vector's lanes") };
-    let half = Lanes(n / 2, w);
-    let wide = Lanes(n / 2, w * 2);
+    let (n, w) = lanes(r);
+    let half = vector(Lane::Int, n / 2, w);
+    let wide = vector(Lane::Int, n / 2, w * 2);
     for odd in 0u32..2 {
         let at = Every(odd, 2, n / 2);
         f"  {d}a{odd} = shufflevector {r} {a}, {r} poison, {at}\n".fmt();
@@ -712,7 +720,7 @@ fn pairs(d: Reg, ext: Str, r: Rep, a: Val, b: Val) with Fmt, Panic {
 // the table's bytes, each in every lane: by bit 0 of the indices the 16 become 8, by bit 1 they
 // become 4, then 2, then 1.
 fn lookup(d: Reg, o: Bin, r: Rep, v: Val, t: Val) with Fmt, Panic {
-    let Lanes(n, _) = r else { Panic.panic("a table is read by a vector") };
+    let Rep::Vector(Lane::Int, n, _) = r else { Panic.panic("a table is read by a vector") };
     for j in 0..16 {
         if o is LookupWide {
             f"  {d}t0.{j} = shufflevector {r} {t}, {r} poison, <{n} x i32> <".fmt();
@@ -738,15 +746,15 @@ fn lookup(d: Reg, o: Bin, r: Rep, v: Val, t: Val) with Fmt, Panic {
 // `lookup` lane by lane, which LLVM makes one byte shuffle of for each 16 lanes, or 32, where the
 // function's instructions have one.
 fn shuffled(d: Reg, o: Bin, r: Rep, v: Val, t: Val) with Fmt, Panic {
-    let Lanes(n, _) = r else { Panic.panic("a table is read by a vector") };
+    let (n, _) = lanes(r);
     f"  {d}m = and {r} {v}, splat (i8 15)\n".fmt();
     if o is LookupWide {
         for c in 0..n / 16 {
             f"  {d}s{c} = shufflevector {r} {t}, {r} poison, {Every(16 * c, 1, 16)}\n".fmt()
         }
     };
-    let part = Lanes(if n < 32 { n } else { 32 }, 8);
     let count = if n < 32 { n } else { 32 };
+    let part = vector(Lane::Int, count, 8);
     for k in 0..n {
         let at = k % count;
         f"  {d}i{k} = extractelement {r} {d}m, i64 {k}\n".fmt();
@@ -770,8 +778,8 @@ fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
     };
     match o {
         Not => match r {
-            Lanes(_, w) => f"  {d} = xor {r} {a}, splat (i{w} -1)\n".fmt(),
-            Truths(_, _) => f"  {d} = xor {r} {a}, splat (i1 true)\n".fmt(),
+            Rep::Vector(Lane::Int, _, w) => f"  {d} = xor {r} {a}, splat (i{w} -1)\n".fmt(),
+            Rep::Vector(Lane::Truth, _, _) => f"  {d} = xor {r} {a}, splat (i1 true)\n".fmt(),
             _ => f"  {d} = xor {r} {a}, -1\n".fmt(),
         },
         CountOnes => call("ctpop", ""),
@@ -791,7 +799,7 @@ fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
         Un::FTrunc => call("trunc", ""),
         FRound => call("round", ""),
         Splat => {
-            let (Lanes(n, _) | Reals(n, _)) = r else { Panic.panic("a splat is a vector") };
+            let (n, _) = lanes(r);
             f"  {d}a = insertelement {r} poison, {lane(r)} {a}, i64 0\n".fmt();
             f"  {d} = shufflevector {r} {d}a, {r} poison, <{n} x i32> zeroinitializer\n".fmt()
         },
@@ -804,14 +812,16 @@ fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
         ReduceMaxS => reduce(d, "smax", r, a),
         ReduceMaxU => reduce(d, "umax", r, a),
         Reverse => {
-            let (Lanes(n, _) | Reals(n, _)) = r else { Panic.panic("only a vector has lanes") };
+            let (n, _) = lanes(r);
             f"  {d} = shufflevector {r} {a}, {r} poison, {Every(n - 1, 0xFFFF_FFFF, n)}\n".fmt()
         },
         ReduceFAdd => halved(d, None, r, a),
         ReduceFMin => halved(d, Some("minimumnum"), r, a),
         ReduceFMax => halved(d, Some("maximumnum"), r, a),
         LaneBits => {
-            let Truths(n, _) = r else { Panic.panic("a mask's bits are of a mask") };
+            let Rep::Vector(Lane::Truth, n, _) = r else {
+                Panic.panic("a mask's bits are of a mask")
+            };
             if n == 64 { return f"  {d} = bitcast {r} {a} to i64\n".fmt() };
             f"  {d}a = bitcast {r} {a} to i{n}\n".fmt();
             f"  {d} = zext i{n} {d}a to i64\n".fmt()
@@ -822,12 +832,12 @@ fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
 // The lanes of floats of `a` combined by the intrinsic `by`, or added, each half with the other
 // until one is left: the order the interpreter adds them in.
 fn halved(d: Reg, by: Option<Str>, r: Rep, a: Val) with Fmt, Panic {
-    let Reals(n, w) = r else { Panic.panic("a vector of floats") };
+    let (n, w) = lanes(r);
     // Each round's vector is named after its lanes.
     f"  {d}v{n} = bitcast {r} {a} to {r}\n".fmt();
     while 1 < n {
-        let whole = Reals(n, w);
-        let half = Reals(n / 2, w);
+        let whole = vector(Lane::Real, n, w);
+        let half = vector(Lane::Real, n / 2, w);
         f"  {d}l{n} = shufflevector {whole} {d}v{n}, {whole} poison, {Every(0, 1, n / 2)}\n".fmt();
         f"  {d}h{n} = shufflevector {whole} {d}v{n}, {whole} poison, {Every(n / 2, 1, n / 2)}\n".fmt();
         match by {
@@ -836,7 +846,7 @@ fn halved(d: Reg, by: Option<Str>, r: Rep, a: Val) with Fmt, Panic {
         };
         n /= 2
     }
-    f"  {d} = extractelement {Reals(1, w)} {d}v1, i64 0\n".fmt()
+    f"  {d} = extractelement {vector(Lane::Real, 1, w)} {d}v1, i64 0\n".fmt()
 }
 
 // The lanes of `a` combined by `name`.

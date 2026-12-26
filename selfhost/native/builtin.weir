@@ -19,15 +19,11 @@ use native::pool::{gen, pool};
 use native::expr::{Out, To, DEAD, expr, deliver, read_at};
 use native::value::{arg, arg_id, type_arg, view_arg, given, store, unit, prelude_ty};
 use native::value::{address_of, is_variant, panic_with, panic_bounds, panic_detail, SOME};
-use native::mir::{Code, Val, Rep, Rt, Test, Inst as Do, past, first, second, select, test};
-use refuse::{Refuse};
+use native::mir::{Inst as Do, Lowering, Rep, Rt, Test, Val, first, past, second, select, test};
 
 // `op<τ̄>[c̄](ā)`.
 pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let r = match o {
         Op::Arith(a) => return arith(cx, idx, a, c, want, to),
@@ -97,12 +93,7 @@ pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to:
 }
 
 // `replace(p, v)`: what `*p` was.
-fn replaced(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn replaced(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let p = arg(cx, idx, c, 0, None)?;
     let t = cx.types.pointee(p.ty).expect("`replace` takes a borrow");
     let v = arg(cx, idx, c, 1, Some(t))?;
@@ -113,12 +104,7 @@ fn replaced(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 }
 
 // `swap(a, b)`.
-fn swapped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn swapped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let a = arg(cx, idx, c, 0, None)?;
     let b = arg(cx, idx, c, 1, Some(a.ty))?;
     let t = cx.types.pointee(a.ty).expect("`swap` takes borrows");
@@ -130,12 +116,7 @@ fn swapped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 }
 
 // `unbox[c̄](b)`: the value out of its block, which is given back.
-fn unboxed(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn unboxed(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let b = arg(cx, idx, c, 0, None)?;
     let Ty::Boxed(r, t) = cx.types.get(b.ty) else { Panic.panic("`unbox` takes a box") };
     let v = read_at(cx, idx, t, b.val, to);
@@ -146,12 +127,7 @@ fn unboxed(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 }
 
 // `unwrap<T>[p](o)` and `expect<T>[p](o, m)`.
-fn unwrapped(cx: &mut Cx, idx: &Index, o: Op, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn unwrapped(cx: &mut Cx, idx: &Index, o: Op, c: Call, to: To) -> Option<Out> with Lowering {
     let p = given(cx, idx, c)[0];
     let t = type_arg(cx, idx, c, 0);
     let want = prelude_ty(cx, idx, b"Option", &[t]);
@@ -171,7 +147,7 @@ fn unwrapped(cx: &mut Cx, idx: &Index, o: Op, c: Call, to: To) -> Option<Out> wi
 }
 
 // `panic_bounds[p](i, n)` and `panic_detail[p](m, b)`.
-fn panics(cx: &mut Cx, idx: &Index, o: Op, c: Call) -> Option<Out> with Alloc, Panic, Code, Refuse {
+fn panics(cx: &mut Cx, idx: &Index, o: Op, c: Call) -> Option<Out> with Lowering {
     let p = given(cx, idx, c)[0];
     match o {
         Op::PanicBounds => {
@@ -189,12 +165,7 @@ fn panics(cx: &mut Cx, idx: &Index, o: Op, c: Call) -> Option<Out> with Alloc, P
 }
 
 // `choice(n)`.
-fn chosen(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn chosen(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let n = arg(cx, idx, c, 0, Some(INT))?.val;
     let r = reg();
     runtime(Rt::Choice, &[n], Some(r));
@@ -204,10 +175,7 @@ fn chosen(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 // `select_unpredictable(c, a, b)`: both operands, then one `select`, of their addresses where
 // they are in memory.
 fn selected(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let k = arg(cx, idx, c, 0, Some(BOOL))?.val;
     let a = arg(cx, idx, c, 1, want)?;
@@ -222,7 +190,7 @@ fn selected(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Op
 }
 
 // `event(e)`: a `Str` or bytes, to the trace.
-pub fn trace(cx: &mut Cx, idx: &Index, e: ExprId, to: To) -> Out with Alloc, Panic, Code, Refuse {
+pub fn trace(cx: &mut Cx, idx: &Index, e: ExprId, to: To) -> Out with Lowering {
     let v = expr(cx, idx, e, None, To::Value);
     if v.ty == NEVER || !live() { return DEAD };
     if v.ty == STR {

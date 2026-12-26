@@ -17,8 +17,8 @@ use native::call::{capability};
 use native::expr::{Out, To, DEAD, block, expr, place, through, deliver, dispatch};
 use native::expr::{join, arm, joined_at, written_at};
 use native::value::{room_for, mark, is_variant, unit};
-use native::mir::{Code, Val, Rep, Label, Inst as Do, past};
-use refuse::{Refuse};
+use native::mir::{Code, Inst as Do, Label, Lowering, Rep, Val, past};
+use refuse::{Refuse, Refusing};
 
 // What a binder stands for: variant `.variant` of `.of`, or a field of it.
 pub struct Reflected: forget copy {
@@ -39,7 +39,7 @@ fn binder(cx: &Cx, b: u32) -> Reflected with Panic {
 }
 
 // The type of field `i` of variant `v` of `t`, and where it lies.
-fn part(cx: &mut Cx, idx: &Index, t: TyId, v: u32, i: u32) -> Placed with Alloc, Panic, Refuse {
+fn part(cx: &mut Cx, idx: &Index, t: TyId, v: u32, i: u32) -> Placed with Refusing {
     cx.layout(idx, t);
     cx.layouts.part(idx, &mut cx.types, t, v, i)
 }
@@ -76,7 +76,7 @@ fn range(cx: &mut Cx, idx: &Index, over: Domain) -> Buf<Reflected> with Alloc, P
 }
 
 // Begins a copy of the body of binder `b`, which stands for `r`: the environment outside it.
-fn begin(cx: &mut Cx, idx: &Index, b: Binder, r: Reflected) -> EnvId with Alloc, Panic, Refuse {
+fn begin(cx: &mut Cx, idx: &Index, b: Binder, r: Reflected) -> EnvId with Refusing {
     if usize::from(b.id) != cx.here.binders.len() { Panic.panic("a binder is out of turn") };
     cx.here.binders.push(r);
     let outside = cx.here.env;
@@ -95,12 +95,7 @@ fn end(cx: &mut Cx, outside: EnvId) {
     cx.here.env = outside
 }
 
-pub fn field_loop(cx: &mut Cx, idx: &Index, l: FieldLoop, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn field_loop(cx: &mut Cx, idx: &Index, l: FieldLoop, to: To) -> Out with Lowering {
     let depth = cx.here.scopes.len();
     let done = label();
     for r in &range(cx, idx, l.over) {
@@ -135,12 +130,7 @@ fn bind_view(cx: &mut Cx, v: View, on: Out) with Alloc, Panic, Code {
     cx.bind(p, Local { ty, at, closure: None })
 }
 
-pub fn view(cx: &mut Cx, idx: &Index, v: View, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn view(cx: &mut Cx, idx: &Index, v: View, want: Option<TyId>, to: To) -> Out with Lowering {
     let on = place(cx, idx, v.on);
     cx.layout(idx, on.ty);
     let j = join(to);
@@ -185,7 +175,7 @@ pub fn view(cx: &mut Cx, idx: &Index, v: View, want: Option<TyId>, to: To) -> Ou
 
 // `T { [f]: e }` or `[v] { [f]: e }`, written in place; the fields done are destroyed, the last
 // first, where one after them leaves (W-FieldLoop clause 5).
-pub fn build(cx: &mut Cx, idx: &Index, b: Build, to: To) -> Out with Alloc, Panic, Code, Refuse {
+pub fn build(cx: &mut Cx, idx: &Index, b: Build, to: To) -> Out with Lowering {
     let r = whole(cx, b.over);
     let p = room_for(cx, idx, r.of, to);
     let depth = cx.here.scopes.len();
@@ -213,24 +203,14 @@ pub fn build(cx: &mut Cx, idx: &Index, b: Build, to: To) -> Out with Alloc, Pani
 }
 
 // Destroys the field of type `t` at `at` of a literal left before it was whole.
-pub fn drop_field(cx: &mut Cx, idx: &Index, t: TyId, at: Val, caps: Span<CapUse>) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn drop_field(cx: &mut Cx, idx: &Index, t: TyId, at: Val, caps: Span<CapUse>) with Lowering {
     let given: Buf<Bound> = Buf::new();
     for c in rows(&idx.cap_uses, caps) { given.push(capability(cx, idx, *c)) };
     destroy_at(cx, idx, t, at, &given[..])
 }
 
 // `[v] {}`.
-pub fn binder_variant(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn binder_variant(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with Lowering {
     let r = binder(cx, b);
     let p = room_for(cx, idx, r.of, to);
     cx.layout(idx, r.of);
@@ -239,18 +219,13 @@ pub fn binder_variant(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
 }
 
 // The type of field `f`'s place in a value of type `t`.
-pub fn field_type(cx: &mut Cx, idx: &Index, t: TyId, f: u32) -> TyId with Alloc, Panic, Refuse {
+pub fn field_type(cx: &mut Cx, idx: &Index, t: TyId, f: u32) -> TyId with Refusing {
     let r = binder(cx, f);
     part(cx, idx, t, r.variant, r.field.expect("a field's binder")).ty
 }
 
 // The place `x.[f]`.
-pub fn binder_field(cx: &mut Cx, idx: &Index, x: ExprId, f: u32) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn binder_field(cx: &mut Cx, idx: &Index, x: ExprId, f: u32) -> Out with Lowering {
     let p = place(cx, idx, x);
     let p = through(cx, p);
     let r = binder(cx, f);
@@ -259,12 +234,7 @@ pub fn binder_field(cx: &mut Cx, idx: &Index, x: ExprId, f: u32) -> Out with
 }
 
 // `b.name`.
-pub fn binder_text(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn binder_text(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with Lowering {
     let r = binder(cx, b);
     let d = data_of(cx, r.of);
     let n = match r.field {
@@ -276,19 +246,14 @@ pub fn binder_text(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
 }
 
 // `b.index`.
-pub fn binder_index(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn binder_index(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with Lowering {
     let r = binder(cx, b);
     deliver(cx, idx, USIZE, Val::Bits(u64::from(r.field ?? r.variant)), to)
 }
 
 // `type_name<t>()`: a struct's or enum's own name, without its arguments; any other type as
 // Core W writes it.
-pub fn type_text(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Out with Alloc, Panic, Code, Refuse {
+pub fn type_text(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Out with Lowering {
     let t = cx.read(t);
     let out: Buf<u8> = Buf::new();
     match cx.types.get(t) {
@@ -300,7 +265,7 @@ pub fn type_text(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Out with Alloc, P
 }
 
 // Writes `t`, every region `_`.
-pub fn write_type(cx: &Cx, idx: &Index, t: TyId, out: &mut Buf<u8>) with Alloc, Panic, Refuse {
+pub fn write_type(cx: &Cx, idx: &Index, t: TyId, out: &mut Buf<u8>) with Refusing {
     match cx.types.get(t) {
         Ty::Unit => out.extend_from_str("Unit"),
         Ty::Int => out.extend_from_str("Int"),
@@ -380,9 +345,7 @@ fn unnamed(cx: &Cx, idx: &Index) -> ! with Panic, Refuse {
 }
 
 fn write_list(cx: &Cx, idx: &Index, open: Str, ts: List<TyId>, close: Str, out: &mut Buf<u8>) with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     out.extend_from_str(open);
     for t in cx.types.tys(ts), i in 0.. {
@@ -392,20 +355,12 @@ fn write_list(cx: &Cx, idx: &Index, open: Str, ts: List<TyId>, close: Str, out: 
     out.extend_from_str(close)
 }
 
-fn write_after(cx: &Cx, idx: &Index, head: Str, t: TyId, out: &mut Buf<u8>) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn write_after(cx: &Cx, idx: &Index, head: Str, t: TyId, out: &mut Buf<u8>) with Refusing {
     out.extend_from_str(head);
     write_type(cx, idx, t, out)
 }
 
-fn write_lanes(cx: &Cx, idx: &Index, head: Str, n: u64, t: TyId, out: &mut Buf<u8>) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn write_lanes(cx: &Cx, idx: &Index, head: Str, n: u64, t: TyId, out: &mut Buf<u8>) with Refusing {
     append_fmt(out, f"{head}{n}] ");
     write_type(cx, idx, t, out)
 }

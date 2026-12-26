@@ -1,0 +1,274 @@
+// What a program tells the loader: the libraries it takes, what it wants of each and by which version,
+// what it has itself that they ask for, and where the addresses are that only the loader knows.
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::map::{HashMap};
+use std::wire::{put_u16_le, put_u32_le, put_u64_le};
+use machine::input::{File};
+use machine::rooms::{Class, added};
+
+// A symbol that a library has.
+pub struct Import: forget copy {
+    // Whether the program does without it.
+    pub weak: Bool,
+    pub library: usize,
+    // Its row there, and its version, by the library's own number.
+    pub row: usize,
+    pub version: Option<usize>,
+    // Among the program's, by their rows: the word of its address, that of how far it is from the
+    // thread's register, and the step to it.
+    pub word: Option<usize> = None,
+    pub own: Option<usize> = None,
+    pub step: Option<usize> = None,
+    // Whether that step is its address, in the libraries too, since the program's code has it for one.
+    pub stands: Bool = false,
+    // Where in `Zero` the program has its own copy, which the libraries then use.
+    pub copy: Option<usize> = None,
+}
+
+// A symbol of the program's that a library asks for: its file, and its row there.
+pub struct Export: forget copy {
+    pub file: usize,
+    pub symbol: usize,
+}
+
+// What a row of the loader's table of symbols is of.
+pub enum Of: forget copy {
+    Import(usize),
+    Export(usize),
+}
+
+// A value of a row the loader reads, some known once each class has its place.
+pub enum Told: forget copy {
+    Number(usize),
+    Start(Class),
+    Size(Class),
+}
+
+pub struct Tables {
+    // The bytes of the classes of these names. The symbols lack the addresses of what the program
+    // has, which `symbols_of` tells.
+    pub symbols: Buf<u8>,
+    pub versions: Buf<u8>,
+    pub needs: Buf<u8>,
+    pub texts: Buf<u8>,
+    pub hash: Buf<u8>,
+    // What each row of the symbols is of, from the second on, and the row of each import.
+    pub symbols_of: Buf<Of>,
+    pub numbers: Buf<u32>,
+    pub rows: Buf<(u64, Told)>,
+}
+
+// The version by which C's library says that its loader reads `Packed`.
+pub const READS_PACKED: &[u8] = b"GLIBC_ABI_DT_RELR";
+
+// The hash of a version's name (System V ABI).
+fn hashed(name: &[u8]) -> u32 {
+    let h = 0u32;
+    for &c in name {
+        h = (h << 4) +% u32::from(c);
+        let top = h & 0xF000_0000;
+        h ^= top >> 24;
+        h &= !top
+    }
+    h
+}
+
+// That of a symbol's, as GNU's table has it.
+fn quick(name: &[u8]) -> u32 {
+    let h = 5381u32;
+    for &c in name { h = h *% 33 +% u32::from(c) };
+    h
+}
+
+// The tables of what is `imports` and `exports`. `taken`: which libraries are; `packed`: the one that
+// is to read `Packed`, and its version for that.
+pub fn tables(
+    libraries: &[File],
+    names: &[&[u8]],
+    taken: &[Bool],
+    imports: &[Import],
+    files: &[File],
+    exports: &[Export],
+    packed: Option<(usize, usize)>,
+) -> Tables with Alloc, Panic {
+    let t = Tables {
+        symbols: Buf::new(),
+        versions: Buf::new(),
+        needs: Buf::new(),
+        texts: Buf::new(),
+        hash: Buf::new(),
+        symbols_of: Buf::new(),
+        numbers: Buf::new(),
+        rows: Buf::new(),
+    };
+    t.texts.push(0);
+    let numbers = t.libraries(libraries, names, taken, imports, packed);
+
+    // Those a library may look for in the program come last, in the order of their buckets.
+    let found: Buf<(u32, Of)> = Buf::new();
+    let import = |i: &Import| {
+        let lib = libraries[i.library];
+        let e = lib.entry(i.row);
+        (lib.name(e), e)
+    };
+    let export = |x: &Export| {
+        let e = files[x.file].entry(x.symbol);
+        (files[x.file].name(e), e)
+    };
+    for i in imports, k in 0.. {
+        if i.stands || i.copy is Some(_) {
+            found.push((quick(import(i).0), Of::Import(k)))
+        } else {
+            t.symbols_of.push(Of::Import(k))
+        }
+    };
+    for e in exports, k in 0.. { found.push((quick(export(e).0), Of::Export(k))) };
+    let buckets = max(found.len() / 2, 1).wrap::<u32>();
+    found.sort_by(|a, b| a.0 % buckets < b.0 % buckets);
+    let first = 1 + t.symbols_of.len();
+    for &(_, of) in &found { t.symbols_of.push(of) };
+    if !found.is_empty() { t.hash = hash(&found, first, buckets) };
+
+    t.symbols.resize(24, 0);
+    t.versions.resize(2, 0);
+    t.numbers.resize(imports.len(), 0);
+    for of in t.symbols_of.iter(), n in 1u32.. {
+        let (name, info, size, version) = match *of {
+            Of::Import(k) => {
+                let i = &imports[k];
+                let (name, e) = import(i);
+                t.numbers[k] = n;
+                let sort = if i.stands || i.copy is Some(_) { e.sort } else { 0 };
+                let version = match i.version {
+                    Some(v) => *numbers.get(&(i.library, v)).expect("a version numbered"),
+                    None => 1,
+                };
+                (name, if i.weak { 0x20 } else { 0x10 } | sort, e.size, version)
+            },
+            Of::Export(k) => {
+                let (name, e) = export(&exports[k]);
+                (name, 0x10 | e.sort, e.size, 1)
+            },
+        };
+        put_u32_le(&mut t.symbols, added(&mut t.texts, name));
+        t.symbols.push(info);
+        t.symbols.push(0);
+        put_u16_le(&mut t.symbols, 0);
+        put_u64_le(&mut t.symbols, 0);
+        put_u64_le(&mut t.symbols, if info & 15 == 0 { 0 } else { size });
+        put_u16_le(&mut t.versions, version)
+    };
+    t
+}
+
+impl Tables {
+    // Tells of the libraries taken and of the versions used of each, which are numbered from 2 on.
+    fn libraries(
+        &mut self,
+        libraries: &[File],
+        names: &[&[u8]],
+        taken: &[Bool],
+        imports: &[Import],
+        packed: Option<(usize, usize)>,
+    ) -> HashMap<(usize, usize), u16> with Alloc, Panic {
+        let numbers: HashMap<(usize, usize), u16> = HashMap::new();
+        let needs = 0usize;
+        // Where the last row says how far the next is.
+        let next = 0usize;
+        for lib in libraries, &name in names, &is in taken, k in 0.. {
+            if !is { continue };
+            let file = added(&mut self.texts, name);
+            self.rows.push((1, Number(usize::from(file))));
+            let used: Buf<usize> = Buf::new();
+            for i in imports {
+                let v = i.version ?? continue;
+                if i.library != k || numbers.contains_key(&(k, v)) { continue };
+                numbers.insert((k, v), 2 + numbers.len().wrap::<u16>());
+                used.push(v)
+            };
+            if let Some((of, v)) = packed && of == k && !numbers.contains_key(&(k, v)) {
+                numbers.insert((k, v), 2 + numbers.len().wrap::<u16>());
+                used.push(v)
+            };
+            if used.is_empty() { continue };
+            needs += 1;
+            if next != 0 {
+                let far = self.needs.len() - (next - 12);
+                store_le(&mut self.needs[..], next, far.wrap::<u32>())
+            };
+            put_u16_le(&mut self.needs, 1);
+            put_u16_le(&mut self.needs, used.len().wrap::<u16>());
+            put_u32_le(&mut self.needs, file);
+            put_u32_le(&mut self.needs, 16);
+            next = self.needs.len();
+            put_u32_le(&mut self.needs, 0);
+            let versions = lib.versions();
+            for &v in &used, left in 1.. {
+                let text = versions.iter().find(|x| x.0 == v).expect("a version's name").1;
+                put_u32_le(&mut self.needs, hashed(text));
+                put_u16_le(&mut self.needs, 0);
+                put_u16_le(&mut self.needs, *numbers.get(&(k, v)).expect("a version numbered"));
+                put_u32_le(&mut self.needs, added(&mut self.texts, text));
+                // The last says none follows.
+                put_u32_le(&mut self.needs, if left == used.len() { 0 } else { 16 })
+            }
+        };
+        if 0 < needs {
+            self.rows.push((0x6FFF_FFFE, Told::Start(Needs)));
+            self.rows.push((0x6FFF_FFFF, Number(needs)))
+        };
+        numbers
+    }
+}
+
+// GNU's table of the symbols `found` by their hashes, which are in the order of their `buckets`, the
+// first of them that of row `first`.
+fn hash(found: &[(u32, Of)], first: usize, buckets: u32) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    // Two bits for each say which are surely not there, in this many words.
+    let words = (found.len() / 6).next_power_of_two();
+    for n in [buckets, first.wrap::<u32>(), words.wrap::<u32>(), 26] { put_u32_le(&mut out, n) };
+    let some: Buf<u64> = Buf::new();
+    some.resize(words, 0);
+    for &(h, _) in found {
+        some[usize::from(h / 64) % words] |= 1u64 << (h % 64) | 1u64 << ((h >> 26) % 64)
+    };
+    for &w in &some { put_u64_le(&mut out, w) };
+    let starts: Buf<u32> = Buf::new();
+    starts.resize(usize::from(buckets), 0);
+    for &(h, _) in found, n in first.. {
+        let s = &mut starts[h % buckets];
+        if *s == 0 { *s = n.wrap::<u32>() }
+    };
+    for &s in &starts { put_u32_le(&mut out, s) };
+    for k in 0..found.len() {
+        let h = found[k].0;
+        // The lowest bit ends the bucket.
+        let ends = k + 1 == found.len() || found[k + 1].0 % buckets != h % buckets;
+        put_u32_le(&mut out, if ends { h | 1 } else { h & !1 })
+    };
+    out
+}
+
+// The addresses `at`, even and ascending, as the loader reads them where each holds one of the
+// program's own (RELR): one, then for each 63 words after it a word whose bits say which are such too.
+pub fn packed(at: &[usize], out: &mut Buf<u8>) with Alloc, Panic {
+    out.clear();
+    let k = 0usize;
+    while k < at.len() {
+        put_u64_le(out, u64::from(at[k]));
+        let from = at[k] + 8;
+        k += 1;
+        loop {
+            let bits = 0u64;
+            while k < at.len() && at[k] < from + 63 * 8 && (at[k] - from) % 8 == 0 {
+                bits |= 2 << ((at[k] - from) / 8);
+                k += 1
+            };
+            if bits == 0 { break };
+            put_u64_le(out, bits | 1);
+            from += 63 * 8
+        }
+    }
+}

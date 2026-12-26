@@ -7,9 +7,8 @@ use native::insts::{Cap};
 use native::expr::{Out, To, DEAD, deliver, written_at};
 use native::drop::{allocate_aligned, release};
 use native::value::{room_for, unit};
-use native::mir::{Bin, Code, Val, Rep, Rt, Test, Inst as Do, bin, load, past, first, second, test};
+use native::mir::{Bin, Code, Inst as Do, Lowering, Rep, Rt, Test, Val, bin, first, load, past, second, test};
 use native::cpu::{Feature, asked};
-use refuse::{Refuse};
 
 // The length of the `Str` `s`, held in the eight bytes before its own.
 pub fn str_len(s: Val) -> Val with Code {
@@ -26,7 +25,7 @@ pub fn root_perform(
     args: &[Val],
     ret: TyId,
     to: To,
-) -> Out with Alloc, Panic, Code, Refuse {
+) -> Out with Lowering {
     let root = match c.cap {
         Cap::Root(r) => r,
         Cap::Arena | Cap::Pool(_) => Root::Alloc,
@@ -113,16 +112,16 @@ pub fn root_perform(
         Root::Sys | Root::Isa | Root::Threads | Root::Reactor => cx.refuse(idx, "the root's", op),
         Root::Cpu => {
             let f = asked(name).expect("an op of `Cpu`");
-            let v = detected(f);
+            let v = detected(cx, f);
             deliver(cx, idx, BOOL, v, to)
         },
         Root::Lock | Root::Loopback | Root::Other => cx.refuse(idx, "the root's", op),
     }
 }
 
-// Whether the runtime found `f` in the CPU.
-pub fn detected(f: Feature) -> Val with Code {
-    has_all(f.bit())
+// Whether the program has `f`: it takes it for granted, or the runtime found it in the CPU.
+pub fn detected(cx: &Cx, f: Feature) -> Val with Code {
+    if cx.insts.base.includes(f.set()) { Val::Bits(1) } else { has_all(f.bit()) }
 }
 
 // Whether the runtime found every feature of `bits`.
@@ -133,10 +132,7 @@ pub fn has_all(bits: u64) -> Val with Code {
 
 // `try_write(b)` of stdout (`stream` 0) or stderr: the runtime writes the `Result`.
 fn try_write(cx: &mut Cx, idx: &Index, stream: u64, args: &[Val], ret: TyId, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let at = room_for(cx, idx, ret, to);
     runtime(Rt::StreamTry, &[first(args[0]), second(args[0]), Val::Bits(stream), at], None);
@@ -145,10 +141,7 @@ fn try_write(cx: &mut Cx, idx: &Index, stream: u64, args: &[Val], ret: TyId, to:
 
 // The ops of `Env`, whose last operand is the buffer the runtime copies into.
 fn environment(cx: &mut Cx, idx: &Index, op: Name, args: &[Val], ret: TyId, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let at = room_for(cx, idx, ret, to);
     let b = args[args.len() - 1];
@@ -173,7 +166,7 @@ fn storage(
     args: &[Val],
     ret: TyId,
     to: To,
-) -> Out with Alloc, Panic, Code, Refuse {
+) -> Out with Lowering {
     match idx.text(op) {
         b"alloc" => {
             let size = load(Rep::I64, args[0], 8);

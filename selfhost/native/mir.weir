@@ -15,8 +15,17 @@ use ast::{InlineHint};
 use std::string::{Display, Fmt, put_str};
 use native::cpu::{Features, NONE};
 use place::{NOWHERE};
+use refuse::{Refuse};
 
-// How a value is held in a register; `Memory` is not: it is handled by address and copied.
+// What a vector's lanes are.
+pub enum Lane: forget copy {
+    Int,
+    // One truth for each lane; in memory each is all ones or zero.
+    Truth,
+    Real,
+}
+
+// How a value is held in a register, four bytes that are handed over in one; `Memory` is not: it is handled by address and copied.
 pub enum Rep: forget copy {
     I1,
     I8,
@@ -28,15 +37,12 @@ pub enum Rep: forget copy {
     Ptr,
     // A view: an address and a count of elements.
     View,
-    // `n` lanes of integers `bits` wide.
-    Lanes(u32, u32),
-    // One truth for each of `n` lanes `bits` wide; in memory each lane is all ones or zero.
-    Truths(u32, u32),
+    // `n` lanes, `bits` wide, of these: `(of, n, bits)`.
+    Vector(Lane, u8, u8),
     Memory,
-    // `n` lanes of floats `bits` wide.
-    Reals(u32, u32),
 }
 
+impl Eq for Lane = DeriveEq;
 impl Eq for Rep = DeriveEq;
 
 pub struct Reg(pub u32): forget copy;
@@ -616,6 +622,7 @@ impl Run {
     }
 }
 
+// No more than 64 bytes: what the passes read most.
 pub enum Inst: forget copy {
     Label(Label),
     // register, representation, address, alignment
@@ -647,15 +654,13 @@ pub enum Inst: forget copy {
     LoadAtomic(Reg, Rep, Val, Ordering),
     StoreAtomic(Rep, Val, Val, Ordering),
     Exchange(Reg, Rmw, Rep, Val, Val, Ordering),
-    // A compare and exchange: `ok` is whether the cell held `old` and now holds `next`, `was` what
-    // it held.
+    // A compare and exchange, of the address of a cell, `old` and `next`: `ok` is whether the cell
+    // held `old` and now holds `next`, `was` what it held.
     Trade {
         was: Reg,
         ok: Reg,
         rep: Rep,
-        cell: Val,
-        old: Val,
-        next: Val,
+        of: Run,
         order: Ordering,
         failed: Ordering,
         // Whether it may fail though the cell held `old`.
@@ -681,9 +686,9 @@ pub enum Inst: forget copy {
     Open(Slot, Delim),
     Close,
     // the word: null where the continuation came to its end, the address of a `with`'s frame it
-    // unwinds to, or that of an ask, plus one; the continuation; how it goes on; what it ends at,
-    // and that `with`'s frame: an ask of another suspends the function this is in.
-    Step(Reg, Val, Val, Delim, Val),
+    // unwinds to, or that of an ask, plus one; what it ends at; the continuation; how it goes on; and
+    // that `with`'s frame: an ask of another suspends the function this is in.
+    Step(Reg, Delim, Val, Val, Val),
     // Suspends to a `with` with the ask at this address, whose first word is that `with`'s frame.
     Suspend(Val, Delim, Label),
     // Whether the code goes on, or starts, to be cancelled: an `I1`.
@@ -942,6 +947,8 @@ pub struct Mir {
     pub tells: Bool,
     // Whether the machine it is for compares wide lanes with their signs alone.
     pub signed: Bool,
+    // Whether its size counts for more than its speed.
+    pub small: Bool,
     pub told: Told,
     pub texts: Interner<Text, Buf<u8>>,
     pub imports: Table<Import, Imported>,
@@ -1010,6 +1017,8 @@ pub effect Code {
     fn import(symbol: &[u8], params: &[u8], ret: Option<Rep>, means: Means) -> Import;
     fn imported(f: Import, args: &[Val], value: Option<Reg>);
     fn seat(frame: Val, f: FunId, args: &[Val]);
+    // A `Trade` that writes `made`, of the cell's address and the old and the next value `args`.
+    fn trade(made: (Reg, Reg), r: Rep, args: [Val; 3], order: (Ordering, Ordering), weak: Bool);
     // `Open`, its `Close`, and `Shield`, which stand where they are written whether that is
     // reached or not.
     fn open(k: Slot, to: Delim);
@@ -1023,6 +1032,9 @@ pub effect Code {
     fn trial() -> Trial;
     fn undo(t: Trial);
 }
+
+/// What making instructions takes.
+pub row Lowering = Alloc, Panic, Code, Refuse;
 
 // Whether an instruction ends its block.
 pub fn ends(i: &Inst) -> Bool {
@@ -1051,6 +1063,7 @@ impl Mir {
             held: Buf::new(),
             tells: false,
             signed: false,
+            small: false,
             told: Told::new(),
             texts: Interner::new(),
             imports: Table::new(),
@@ -1220,8 +1233,13 @@ impl Mir {
         for h in &self.held { if let Val::Fun(g) = h.val { all.push(g) } };
         for f in self.funs.iter() {
             for i in f.code.of(&self.code) {
-                if *i is Inst::Fresh(_) | Inst::Lent(_, _) | Inst::Over(_, _, _) { continue };
-                each_use(self, *f, *i, |v, _| if let Val::Fun(g) = v { all.push(g) })
+                match *i {
+                    // Most of what there is: none of it names one but as what is stored.
+                    Inst::Label(_) | Load(_, _, _, _) | Jump(_) | Branch(_, _, _) => (),
+                    Unwinds(_, _, _) | Fresh(_) | Lent(_, _) | Over(_, _, _) => (),
+                    Store(_, v, _, _) => if let Val::Fun(g) = v { all.push(g) },
+                    _ => each_use(self, *f, *i, |v, _| if let Val::Fun(g) = v { all.push(g) }),
+                }
             }
         };
         for &g in &all { self.funs.at_mut(g).cited = true }
@@ -1384,6 +1402,14 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
             self.m.write(Inst::Seat(frame, f, run))
         }
     }
+    fn trade(made, r, args, order, weak) {
+        if self.m.live {
+            let of = Run { at: self.m.args.len(), len: 3 };
+            self.m.args.extend_from_slice(&args[..]);
+            let ((was, ok), (order, failed)) = (made, order);
+            self.m.write(Inst::Trade { was, ok, rep: r, of, order, failed, weak })
+        }
+    }
     fn switch(r, on, cases, otherwise) {
         if self.m.live {
             let run = Run { at: self.m.cases.len(), len: cases.len() };
@@ -1520,7 +1546,7 @@ pub fn begin(l: Label) with Code {
 }
 
 // The integer `bits` wide.
-fn int(bits: u32) -> Rep with Panic {
+fn int(bits: u8) -> Rep with Panic {
     match bits {
         8 => I8,
         16 => I16,
@@ -1545,10 +1571,20 @@ fn reduces(o: Un) -> Bool {
         | ReduceFMax
 }
 
+// A vector of `n` lanes, each `bits` wide: neither is over 64 (`native::types::LANES`).
+pub fn vector(of: Lane, n: u32, bits: u32) -> Rep {
+    Vector(of, n.wrap::<u8>(), bits.wrap::<u8>())
+}
+
+// How many lanes the vector `r` has, and how wide each is; none of what is no vector.
+pub fn lanes(r: Rep) -> (u32, u32) {
+    if let Vector(_, n, w) = r { (u32::from(n), u32::from(w)) } else { (0, 0) }
+}
+
 // What a comparison at `r` answers.
 pub fn truth(r: Rep) -> Rep {
     match r {
-        Lanes(n, w) | Truths(n, w) | Reals(n, w) => Truths(n, w),
+        Vector(_, n, w) => Vector(Lane::Truth, n, w),
         _ => I1,
     }
 }
@@ -1556,8 +1592,8 @@ pub fn truth(r: Rep) -> Rep {
 // How one lane of the vector `r` is held; `r` itself where it is none.
 pub fn lane(r: Rep) -> Rep with Panic {
     match r {
-        Lanes(_, w) => int(w),
-        Reals(_, w) => if w == 32 { F32 } else { F64 },
+        Vector(Lane::Int, _, w) => int(w),
+        Vector(Lane::Real, _, w) => if w == 32 { F32 } else { F64 },
         _ => r,
     }
 }
@@ -1565,7 +1601,7 @@ pub fn lane(r: Rep) -> Rep with Panic {
 // What `o` of operands of `r` answers.
 fn made(o: Bin, r: Rep) -> Rep {
     match r {
-        Lanes(n, w) if o is Madd | MaddSat => Lanes(n / 2, w *% 2),
+        Vector(Lane::Int, n, w) if o is Madd | MaddSat => Vector(Lane::Int, n / 2, w *% 2),
         _ => r,
     }
 }
@@ -1595,7 +1631,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
         },
         Inst::Bin(_, Lookup16, r, a, b) => {
             f(a, r);
-            f(b, Lanes(16, 8))
+            f(b, Vector(Lane::Int, 16, 8))
         },
         Inst::Bin(_, _, r, a, b) | Inst::Test(_, _, r, a, b) | Inst::Trap(_, _, _, r, a, b) => {
             f(a, r);
@@ -1613,10 +1649,8 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
             f(v, r);
             f(p, Rep::Ptr)
         },
-        Inst::Trade { rep, cell, old, next, .. } => {
-            f(cell, Rep::Ptr);
-            f(old, rep);
-            f(next, rep)
+        Inst::Trade { rep, of, .. } => {
+            for &v in of.of(&m.args), k in 0.. { f(v, if k == 0 { Rep::Ptr } else { rep }) }
         },
         Inst::Fence(_, _) => (),
         MulAdd(_, r, a, b, c) => {
@@ -1659,7 +1693,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
             f(k, Rep::Ptr);
             f(how, I8)
         },
-        Step(_, k, how, _, w) => {
+        Step(_, _, k, how, w) => {
             f(k, Rep::Ptr);
             f(how, I8);
             f(w, Rep::Ptr)
@@ -1696,6 +1730,11 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
             }
         },
     }
+}
+
+// The address of a `Trade`'s cell, the old value and the next, from its rows.
+pub fn traded(row: &[Val]) -> [Val; 3] with Panic {
+    [row[0], row[1], row[2]]
 }
 
 // The registers `i` writes.
@@ -1746,17 +1785,6 @@ pub fn mapped<F: Fn(Val) -> Val>(i: Inst, f: F) -> Inst with F::E, Panic {
         LoadAtomic(d, r, p, o) => LoadAtomic(d, r, f(p), o),
         StoreAtomic(r, v, p, o) => StoreAtomic(r, f(v), f(p), o),
         Exchange(d, how, r, p, v, o) => Exchange(d, how, r, f(p), f(v), o),
-        Inst::Trade { was, ok, rep, cell, old, next, order, failed, weak } => Inst::Trade {
-            was,
-            ok,
-            rep,
-            cell: f(cell),
-            old: f(old),
-            next: f(next),
-            order,
-            failed,
-            weak,
-        },
         Prefetch(p, w) => Prefetch(f(p), w),
         Pair(d, p, n) => Pair(d, f(p), f(n)),
         First(d, v) => First(d, f(v)),
@@ -1775,7 +1803,9 @@ pub fn mapped<F: Fn(Val) -> Val>(i: Inst, f: F) -> Inst with F::E, Panic {
         Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Switch(_, _, _, _) | Seat(_, _, _) => {
             Panic.panic("an instruction with rows of its own")
         },
-        Inst::Foreign(_, _, _) => Panic.panic("an instruction with rows of its own"),
+        Inst::Foreign(_, _, _) | Inst::Trade { .. } => {
+            Panic.panic("an instruction with rows of its own")
+        },
         Inst::Moved(_)
         | Open(_, _)
         | Close
@@ -1800,7 +1830,7 @@ pub fn bytes(r: Rep) -> u64 {
         I32 | F32 => 4,
         I64 | F64 | Rep::Ptr => 8,
         View => 16,
-        Lanes(n, w) | Truths(n, w) | Reals(n, w) => u64::from(n *% w / 8),
+        Vector(_, n, w) => u64::from(n) *% u64::from(w) / 8,
         // Of no access.
         Memory => 0,
     }
@@ -1863,9 +1893,9 @@ impl Display for Rep {
             F64 => put_str("double"),
             Rep::Ptr | Memory => put_str("ptr"),
             View => put_str("{ ptr, i64 }"),
-            Lanes(n, w) => f"<{n} x i{w}>".fmt(),
-            Truths(n, _) => f"<{n} x i1>".fmt(),
-            Reals(n, w) => f"<{n} x {if w == 32 { "float" } else { "double" }}>".fmt(),
+            Vector(Lane::Int, n, w) => f"<{n} x i{w}>".fmt(),
+            Vector(Lane::Truth, n, _) => f"<{n} x i1>".fmt(),
+            Vector(Lane::Real, n, w) => f"<{n} x {if w == 32 { "float" } else { "double" }}>".fmt(),
         }
     }
 }

@@ -19,7 +19,7 @@ use native::frame::{Plan, Part, Place, VarId, align_of, param_at, plan, size_of}
 use native::mir::{Mir, Build, Code, FunId, Inst, Rep, Reg, Val, Slot, Label, Run, Case, Rt};
 use native::mir::{Bin, Test, Delim, STATE, SLOT, LINK, STEP, ASK, EXIT, SIZE, GROUP};
 use native::mir::{SHIELDED, RESUME, CANCEL, CHUNK, CHUNK_ALIGN, ask_of, bytes, is_ask, load, mapped};
-use native::mir::{offset, past, test, written};
+use native::mir::{offset, past, test, traded, written};
 use native::pieces::{Piece, Work, cut};
 use place::{NOWHERE};
 use refuse::{Refuse, refuse};
@@ -81,7 +81,7 @@ pub fn split(m: &mut Mir, first: FunId) -> Frames with Alloc {alloc: tail}, Pani
 
 // Refuses a function the runtime calls that would suspend past it.
 fn pinned(w: &Work, m: &Mir) with Panic, Refuse {
-    for v in &w.args {
+    for v in &m.args {
         if let Val::Fun(g) = *v {
             let f = usize::from(g.0);
             if w.asks(f) {
@@ -343,7 +343,13 @@ fn one(o: Of, at: &mut At, i: Inst) with Alloc, Panic, Code {
             imported(f, &values(o, *at, args), v);
             keep(o, i)
         },
-        Step(u, k, how, d, to) => repeated(o, at, i, u, k, how, d, to),
+        Inst::Trade { was, ok, rep, of, order, failed, weak } => {
+            let [p, old, next] = traded(of.of(&w.args));
+            let args = [value(o, *at, p), value(o, *at, old), value(o, *at, next)];
+            trade((was, ok), rep, args, (order, failed), weak);
+            keep(o, i)
+        },
+        Step(u, d, k, how, to) => repeated(o, at, i, u, k, how, d, to),
         Suspend(a, _, on) | Past(a, _, on) => {
             // No continuation asks past this `with`.
             if !w.parts(i) { return put(Inst::Unreachable) };

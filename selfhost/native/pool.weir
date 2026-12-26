@@ -27,9 +27,9 @@ use native::drop::{dropped};
 use native::expr::{Out, To, DEAD, deliver, dispatch, expr, holder, place, read_at, through};
 use native::tracked::{backing_of, joined, kind_of, may_hold, note, opened};
 use native::value::{arg, arg_id, given, room_for, store, trap_if};
-use native::mir::{FunId, Code, Val, Rep, Rt, Bin, Cast, Test, Label, Inst as Do};
+use native::mir::{Bin, Cast, Code, FunId, Inst as Do, Label, Lowering, Rep, Rt, Test, Val};
 use native::mir::{bin, cast, load, past, test, within};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 
 const STALE: Str = "stale pool handle";
 
@@ -205,7 +205,7 @@ fn handed(cx: &mut Cx, i: Inst) -> BitSet<u32> with Alloc, Panic {
 pub fn tabled(cx: &mut Cx, idx: &Index, params: List<TyId>, ret: TyId, given: &[TyId]) -> (
     Val,
     TyId,
-) with Alloc, Panic, Code, Refuse {
+) with Lowering {
     let (at, bound): (Buf<Region>, Buf<Region>) = (Buf::new(), Buf::new());
     let (said, here): (Buf<Region>, Buf<Region>) = (Buf::new(), Buf::new());
     for t in given, k in 0.. {
@@ -299,11 +299,7 @@ pub fn retake_cells(cx: &mut Cx, params: usize) -> u32 with Alloc, Panic {
 }
 
 // Ends the arguments `args` of a call of `f` with the cells it takes.
-pub fn hand_cells(cx: &mut Cx, idx: &Index, f: FunId, args: &mut Buf<Val>) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn hand_cells(cx: &mut Cx, idx: &Index, f: FunId, args: &mut Buf<Val>) with Refusing {
     if !cx.types.numbered { return };
     let names = handed(cx, cx.insts.inst(f));
     for n in names.iter() { args.push(cell(cx, idx, n)) }
@@ -311,12 +307,7 @@ pub fn hand_cells(cx: &mut Cx, idx: &Index, f: FunId, args: &mut Buf<Val>) with
 
 // The one word the runtime hands a call of `f`, whose environment is `env`: that, or where it is
 // with the cells `f` takes after it.
-pub fn bundled(cx: &mut Cx, idx: &Index, f: FunId, env: Val) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn bundled(cx: &mut Cx, idx: &Index, f: FunId, env: Val) -> Val with Lowering {
     let names = handed(cx, cx.insts.inst(f));
     bundle(cx, idx, &names, env)
 }
@@ -329,12 +320,7 @@ pub fn unbundled(cx: &mut Cx, f: FunId, p: Val) -> Val with Alloc, Panic, Code {
 
 // As `bundled`, of the environment of closure `c` and the cells of the pools it names, for code
 // that does not know it is that one.
-pub fn carried(cx: &mut Cx, idx: &Index, c: ClosureAt, env: Val) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn carried(cx: &mut Cx, idx: &Index, c: ClosureAt, env: Val) -> Val with Lowering {
     let names: BitSet<u32> = BitSet::new();
     of_closure(cx, c, &mut names);
     bundle(cx, idx, &names, env)
@@ -342,12 +328,7 @@ pub fn carried(cx: &mut Cx, idx: &Index, c: ClosureAt, env: Val) -> Val with
 
 // The environment in what `carried` made for `c`, which a call of the instance `at` is on. Its
 // cells are this unit's until `keep_cells` is told how many it had: `held`, before.
-pub fn uncarried(cx: &mut Cx, idx: &Index, c: ClosureAt, at: Inst, p: Val) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn uncarried(cx: &mut Cx, idx: &Index, c: ClosureAt, at: Inst, p: Val) -> Val with Lowering {
     let names: BitSet<u32> = BitSet::new();
     of_closure(cx, c, &mut names);
     // One number for two pools: the closure's, and one the call hands it.
@@ -397,7 +378,7 @@ fn unbundle(cx: &mut Cx, names: &BitSet<u32>, p: Val) -> Val with Alloc, Panic, 
 
 // The value of type `t` at `p` is this unit's own: each pool it names has a cell here, whatever
 // one it was handed, whose function may have returned.
-pub fn moved_here(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
+pub fn moved_here(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Lowering {
     if !cx.layout(idx, t).pools { return };
     let names: BitSet<u32> = BitSet::new();
     cx.types.names(t, &mut names);
@@ -445,7 +426,7 @@ fn unknown(cx: &Cx, idx: &Index) -> ! with Panic, Refuse {
 
 // Where in the struct `t` the pool that owns its home is, if one does (R-Home clause 15); in an
 // array, that of its element: two would be of two regions, and so of two types.
-fn owner_in(cx: &mut Cx, idx: &Index, t: TyId) -> Option<u64> with Alloc, Panic, Refuse {
+fn owner_in(cx: &mut Cx, idx: &Index, t: TyId) -> Option<u64> with Refusing {
     if let Ty::Array(n, u) = cx.types.get(t) {
         return if n == 0 { None } else { owner_in(cx, idx, u) }
     };
@@ -476,7 +457,7 @@ fn at_home(cx: &Cx, t: Ty) -> Bool with Panic {
 }
 
 // Whether a value of type `t` owns, or leads by borrows to, a pool with no name.
-fn unnamed(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Alloc, Panic, Refuse {
+fn unnamed(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Refusing {
     match cx.types.get(t) {
         Ty::Pool(r, _) => !(r is Region::Pool(_)),
         Ty::Named(_, r, _) => !(r is Region::Pool(_)) && owner_in(cx, idx, t).is_some(),
@@ -487,7 +468,7 @@ fn unnamed(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Alloc, Panic, Refuse 
 }
 
 // The type `t` of the value at address `p`, the pool it owns or leads to named (R-Owner clause 1).
-fn named_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val) -> TyId with Alloc, Panic, Code, Refuse {
+fn named_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val) -> TyId with Lowering {
     if !unnamed(cx, idx, t) { return t };
     match cx.types.get(t) {
         Ty::Borrow(a, u) => {
@@ -513,7 +494,7 @@ fn named_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val) -> TyId with Alloc, Panic
 
 // `o` with the pool it owns or borrows named, which a declaration's region is about to be bound
 // to.
-pub fn branded(cx: &mut Cx, idx: &Index, o: Out) -> Out with Alloc, Panic, Code, Refuse {
+pub fn branded(cx: &mut Cx, idx: &Index, o: Out) -> Out with Lowering {
     if !idx.pooled || o.ty == NEVER || !live() || !unnamed(cx, idx, o.ty) { return o };
     let ty = match cx.types.get(o.ty) {
         Ty::Borrow(a, u) => {
@@ -527,12 +508,7 @@ pub fn branded(cx: &mut Cx, idx: &Index, o: Out) -> Out with Alloc, Panic, Code,
 
 // The type `t` of the value at `p` that local `v` is bound to: the pool it owns or leads to is
 // named, and `v` is a name of its region.
-pub fn owned_by(cx: &mut Cx, idx: &Index, v: VarId, t: TyId, p: Val) -> TyId with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn owned_by(cx: &mut Cx, idx: &Index, v: VarId, t: TyId, p: Val) -> TyId with Lowering {
     if !idx.pooled || t == NEVER || !live() { return t };
     let t = named_at(cx, idx, t, p);
     let of = t;
@@ -549,7 +525,7 @@ pub fn owned_by(cx: &mut Cx, idx: &Index, v: VarId, t: TyId, p: Val) -> TyId wit
 }
 
 // The value of type `t`, which holds a pool, now lies at `p`: its named pools' cells say so.
-pub fn moved(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
+pub fn moved(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Lowering {
     if !live() || !cx.layout(idx, t).pools { return };
     let names: BitSet<u32> = BitSet::new();
     cx.types.names(t, &mut names);
@@ -579,7 +555,7 @@ pub fn moved(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code,
     }
 }
 
-fn fields_moved(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val) with Alloc, Panic, Code, Refuse {
+fn fields_moved(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val) with Lowering {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return };
     for i in 0..idx.variant(d, v).fields.len {
         let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
@@ -588,7 +564,7 @@ fn fields_moved(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val) with Alloc, P
 }
 
 // The type of a place left an `a` on one path and a `b` on another.
-pub fn met(cx: &mut Cx, idx: &Index, a: TyId, b: TyId) -> TyId with Alloc, Panic, Refuse {
+pub fn met(cx: &mut Cx, idx: &Index, a: TyId, b: TyId) -> TyId with Refusing {
     if a == b { return a };
     let t = cx.types.meet(a, b);
     match (cx.types.get(t), cx.types.get(b)) {
@@ -608,12 +584,7 @@ pub fn met(cx: &mut Cx, idx: &Index, a: TyId, b: TyId) -> TyId with Alloc, Panic
 }
 
 // `pool[c]()`.
-pub fn pool(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn pool(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let b = given(cx, idx, c)[0];
     let (backing, of) = backing_of(cx, b);
     let s = Stored::Here(opened(cx));
@@ -624,7 +595,7 @@ pub fn pool(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 }
 
 // The pool operand `i` of `c`: its type and its address, found without copying it.
-fn pool_at(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Out with Alloc, Panic, Code, Refuse {
+fn pool_at(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Out with Lowering {
     let p = place(cx, idx, arg_id(idx, c, i));
     let p = through(cx, p);
     Out { ty: named_at(cx, idx, p.ty, p.val), ..p }
@@ -664,7 +635,7 @@ fn node(p: Val, h: Val) -> Val with Code {
 }
 
 // Panics by `c` where node `p` is null.
-fn checked(cx: &mut Cx, idx: &Index, c: CapUse, p: Val) with Alloc, Panic, Code, Refuse {
+fn checked(cx: &mut Cx, idx: &Index, c: CapUse, p: Val) with Lowering {
     let c = capability(cx, idx, c);
     trap_if(cx, idx, Some(c), test(Test::Eq, Rep::Ptr, p, Val::Null), STALE)
 }
@@ -684,19 +655,14 @@ fn unreceived(p: Pending) {
     discard p
 }
 
-fn received(cx: &mut Cx, idx: &Index, p: Pending) with Alloc, Panic, Code, Refuse {
+fn received(cx: &mut Cx, idx: &Index, p: Pending) with Lowering {
     let held = p.held;
     discard p;
     if held { cx.pop(idx) }
 }
 
 // Keeps `o`, to be destroyed on `caps`, until it is `received`.
-fn pend(cx: &mut Cx, idx: &Index, o: Out, caps: Span<CapUse>) -> Pending with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn pend(cx: &mut Cx, idx: &Index, o: Out, caps: Span<CapUse>) -> Pending with Lowering {
     if !dropped(cx, idx, o.ty).runs { return Pending { held: false } };
     let held = cx.room(idx, o.ty);
     store(cx, idx, o.ty, o.val, held);
@@ -705,12 +671,7 @@ fn pend(cx: &mut Cx, idx: &Index, o: Out, caps: Span<CapUse>) -> Pending with
 }
 
 // The place `e`, which a stale handle leaves unfound and `v`, about to be stored there, destroyed.
-pub fn place_for(cx: &mut Cx, idx: &Index, e: ExprId, v: Out) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn place_for(cx: &mut Cx, idx: &Index, e: ExprId, v: Out) -> Out with Lowering {
     let pending = match node_in(idx, e) {
         Some(caps) => pend(cx, idx, v, caps),
         None => Pending { held: false },
@@ -730,12 +691,7 @@ fn node_in(idx: &Index, e: ExprId) -> Option<Span<CapUse>> with Panic {
 }
 
 // `*[pa] g`, the node in place.
-pub fn node_place(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, g: ExprId) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn node_place(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, g: ExprId) -> Out with Lowering {
     let g = expr(cx, idx, g, None, To::Value);
     if g.ty == NEVER || !live() { return DEAD };
     let (r, t) = handle(cx, g.ty);
@@ -752,7 +708,7 @@ pub fn gen(
     c: Call,
     want: Option<TyId>,
     to: To,
-) -> Option<Out> with Alloc, Panic, Code, Refuse {
+) -> Option<Out> with Lowering {
     match o {
         New => gen_new(cx, idx, c, want, to),
         Get => {
@@ -798,10 +754,7 @@ pub fn gen(
 
 // `gen_new(p, v)`: the value first, then its node.
 fn gen_new(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     // A literal it is given is placed in the pool (R-Home clause 9).
     let of = holder(cx, idx, arg_id(idx, c, 0));

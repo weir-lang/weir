@@ -23,11 +23,11 @@ use native::value::{arg, store, unit, room_for};
 use native::with::{caught, clause_of, ended_by, enter, laid_from, run_finally, suspends};
 use native::pool::{begin_unit, hand_cells, moved, take_cells};
 use native::slots::{completed, holds, holds_table, ran_in, running, task_of};
-use native::mir::{Mir, Build, Code, Val, Rep, Rt, Test, Case, Label, Slot, Delim};
+use native::mir::{Build, Case, Code, Delim, Label, Lowering, Mir, Rep, Rt, Slot, Test, Val};
 use native::mir::{FunId, Inst as Do};
 use native::mir::{LINK, ASK, EXIT, VALUE, HEADER, ASKED, SHIELDED, ANSWER};
 use native::mir::{RESUME, CANCEL, ask_of, is_ask, load, past, select, test};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 
 // What `EXIT` holds of a continuation being cancelled: no exit's number.
 const CANCELLED: u64 = 18446744073709551615;
@@ -41,16 +41,14 @@ pub fn answer_of(cx: &Cx, h: HandlerAt) -> TyId with Panic, Refuse {
 }
 
 // Where an ask holds the value of type `t` it is resumed with.
-fn answer_at(cx: &mut Cx, idx: &Index, t: TyId) -> u64 with Alloc, Panic, Refuse {
+fn answer_at(cx: &mut Cx, idx: &Index, t: TyId) -> u64 with Refusing {
     ANSWER.next_multiple_of(cx.layout(idx, t).align)
 }
 
 // Where an ask of op `n` of `h`, answered with a `ret`, holds its arguments, and its extent and
 // alignment. The answer goes where they were: the clause takes them out before it can answer.
 fn asked(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, ret: TyId) -> (Buf<Placed>, u64, u64) with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let l = cx.layout(idx, ret);
     let end = answer_at(cx, idx, ret) + l.size;
@@ -125,7 +123,7 @@ pub fn ask(
     args: &[Val],
     ret: TyId,
     to: To,
-) -> Out with Alloc, Panic, Code, Refuse {
+) -> Out with Lowering {
     cx.alone();
     let (parts, size, align) = asked(cx, idx, h, n, ret);
     let a = Val::Slot(slot(size, align));
@@ -192,7 +190,7 @@ pub fn driven(
     b: Bound,
     want: Option<TyId>,
     to: To,
-) -> Out with Alloc, Panic, Code, Refuse {
+) -> Out with Lowering {
     if !live() { return DEAD };
     let j = join(to);
     // The body leaves its value in a place of its own: `finally` may run it to its end once a
@@ -362,7 +360,7 @@ fn end(d: Driver, u: Val) with Code {
 }
 
 // Finds again where this thread says which task it runs, past what may have suspended.
-fn moved_on(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
+fn moved_on(cx: &mut Cx, idx: &Index, d: Driver) with Lowering {
     let Some(r) = d.ran else { return };
     let (asks, on, moved) = (label(), label(), reg());
     put(Do::Moved(moved));
@@ -374,7 +372,7 @@ fn moved_on(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse
     put(Do::Label(on))
 }
 
-fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
+fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Lowering {
     put(Do::Jump(d.again));
     put(Do::Label(d.again));
     let k = load(Rep::Ptr, d.k, 8);
@@ -394,7 +392,7 @@ fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
         },
     };
     let u = reg();
-    put(Do::Step(u, k, load(Rep::I8, d.how, 1), Delim(d.h.0), to));
+    put(Do::Step(u, Delim(d.h.0), k, load(Rep::I8, d.how, 1), to));
     let u = Val::Reg(u);
     let (left, done, asks, gone) = (label(), label(), label(), label());
     put(Do::Unwinds(u, left, done));
@@ -460,10 +458,7 @@ fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
 // Hands on ask `a` of continuation `k`, past the `with`, and steps `k` again at `step`, on whichever
 // thread goes on: this one runs again what it did before, kept at `was`, and that one `k`.
 fn handed_on(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val, r: Ran, step: Label) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     r.runs(load(Rep::Ptr, r.was, 8));
     let on = label();
@@ -490,12 +485,12 @@ fn stopped(d: Driver) with Code {
 }
 
 // Moves the value a continuation, or an `abort`, left at `from` to where the `with`'s goes.
-fn taken(cx: &mut Cx, idx: &Index, d: Driver, from: Val) with Alloc, Panic, Code, Refuse {
+fn taken(cx: &mut Cx, idx: &Index, d: Driver, from: Val) with Lowering {
     if d.ty != UNIT { put(Do::Move(d.out, from, Val::Bits(cx.layout(idx, d.ty).size))) }
 }
 
 // Continuation `k` waits on ask `a`: runs the clause it is for.
-fn asked_of(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val) with Alloc, Panic, Code, Refuse {
+fn asked_of(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val) with Lowering {
     put(Do::Store(Rep::Ptr, a, past(k, ASK), 8));
     let cases: Buf<Case> = Buf::new();
     let asks: Buf<Handed> = Buf::new();
@@ -595,7 +590,7 @@ fn go_on(
     how: Val,
     then: Then,
     to: To,
-) -> Out with Alloc, Panic, Code, Refuse {
+) -> Out with Lowering {
     if let (Some(next), Ends) = (cx.here.next, then) {
         put(Do::Store(Rep::Ptr, k, next, 8));
         put(Do::Store(Rep::I8, how, past(next, 8), 1));
@@ -625,10 +620,7 @@ fn go_on(
 
 // `resume k(v)`.
 pub fn resume_with(cx: &mut Cx, idx: &Index, k: VarId, v: ExprId, then: Then, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let what = "`resume` of a continuation a non-suspending handler holds";
     let Some((h, word)) = driver(cx, idx, what) else { return DEAD };
@@ -647,12 +639,7 @@ pub fn resume_with(cx: &mut Cx, idx: &Index, k: VarId, v: ExprId, then: Then, to
 }
 
 // `cancel k`.
-pub fn cancel_it(cx: &mut Cx, idx: &Index, k: VarId, then: Then, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn cancel_it(cx: &mut Cx, idx: &Index, k: VarId, then: Then, to: To) -> Out with Lowering {
     let what = "`cancel` of a continuation a non-suspending handler holds";
     let Some((h, word)) = driver(cx, idx, what) else { return DEAD };
     let k = load(Rep::Ptr, cx.local(k).at, 8);
@@ -683,12 +670,7 @@ pub fn cancel_it(cx: &mut Cx, idx: &Index, k: VarId, then: Then, to: To) -> Out 
 }
 
 // `queue()`: two addresses, its first continuation and its last, each linked to the next.
-pub fn queue(cx: &mut Cx, idx: &Index, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn queue(cx: &mut Cx, idx: &Index, want: Option<TyId>, to: To) -> Out with Lowering {
     let ty = want ?? cx.types.of(Ty::Queue(NEVER));
     let at = room_for(cx, idx, ty, to);
     put(Do::Fill(at, Val::Bits(0), Val::Bits(16)));
@@ -696,18 +678,13 @@ pub fn queue(cx: &mut Cx, idx: &Index, want: Option<TyId>, to: To) -> Out with
 }
 
 // The address of the queue operand `i` of `c` names.
-fn queue_at(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Out with Alloc, Panic, Code, Refuse {
+fn queue_at(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Out with Lowering {
     let p = native::expr::place(cx, idx, native::value::arg_id(idx, c, i));
     native::expr::through(cx, p)
 }
 
 // `push(q, k)`.
-pub fn pushed(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn pushed(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let k = arg(cx, idx, c, 1, None)?.val;
     let q = queue_at(cx, idx, c, 0).val;
     put(Do::Store(Rep::Ptr, Val::Null, past(k, LINK), 8));
@@ -736,12 +713,7 @@ fn halt_if(bad: Val, m: &[u8]) with Code {
 }
 
 // `pop(q)`: its first, which it holds no more.
-pub fn popped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn popped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let q = queue_at(cx, idx, c, 0);
     let Ty::Queue(t) = cx.types.get(q.ty) else { Panic.panic("a `pop` of no queue") };
     let k = load(Rep::Ptr, q.val, 8);
@@ -759,12 +731,7 @@ pub fn popped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 }
 
 // `drop_empty(q)`.
-pub fn emptied(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn emptied(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let q = queue_at(cx, idx, c, 0).val;
     let k = load(Rep::Ptr, q, 8);
     halt_if(test(Test::Ne, Rep::Ptr, k, Val::Null), b"drop_empty on a non-empty queue");

@@ -9,8 +9,8 @@ use token::{IntTy, FloatTy};
 use native::types::{Types, TyId, Ty, DataId, Region, Beyond, Env, UNIT, NEVER};
 use table::{List};
 use native::index::{Index};
-use native::mir::{Rep};
-use refuse::{Refuse, refuse, refuse_name};
+use native::mir::{Lane, vector, Rep};
+use refuse::{Refusing, refuse, refuse_name};
 
 pub struct Layout: forget copy {
     pub size: u64,
@@ -82,9 +82,7 @@ impl Layouts {
 
     // The layout of `t`, which names no parameter; met while lowering `unit`.
     pub fn of(&mut self, idx: &Index, ts: &mut Types, t: TyId, unit: &[u8]) -> Layout with
-        Alloc,
-        Panic,
-        Refuse,
+        Refusing,
     {
         if let Some(&l) = self.known.get(&t) { return l };
         let l = match ts.get(t) {
@@ -152,13 +150,17 @@ impl Layouts {
                 let e = self.of(idx, ts, u, unit);
                 let size = u64::from(n) * e.size;
                 let w = lane_bits(e);
-                let rep = if e.rep is Rep::F32 | Rep::F64 { Reals(n, w) } else { Lanes(n, w) };
+                let rep = if e.rep is Rep::F32 | Rep::F64 {
+                    vector(Lane::Real, n, w)
+                } else {
+                    vector(Lane::Int, n, w)
+                };
                 Layout { size, align: size, rep, owns: false }
             },
             Ty::Mask(n, u) => {
                 let e = self.of(idx, ts, u, unit);
                 let size = u64::from(n) * e.size;
-                Layout { size, align: size, rep: Rep::Truths(n, lane_bits(e)), owns: false }
+                Layout { size, align: size, rep: vector(Lane::Truth, n, lane_bits(e)), owns: false }
             },
             Ty::Named(d, home, args) => self.data(idx, ts, t, d, home, args, unit),
             Ty::Slice(_) => refuse("a `Slice` that is not behind a borrow", unit),
@@ -181,7 +183,7 @@ impl Layouts {
         home: Region,
         args: List<TyId>,
         unit: &[u8],
-    ) -> Layout with Alloc, Panic, Refuse {
+    ) -> Layout with Refusing {
         let decl = idx.data(d);
         let env = ts.env(Env { types: args, regions: List(0), caps: List(0), ambient: home, home });
         let n = decl.variants.len;

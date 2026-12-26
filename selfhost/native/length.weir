@@ -13,7 +13,7 @@ use native::index::{Stmt};
 use native::layout::{Layout, Layouts, int_bits};
 use native::lower::{Cx};
 use native::expr::{literal_ty, signed};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 
 // A value met on the way: a number as 64 bits, extended as its type says.
 enum Known: forget copy {
@@ -41,11 +41,11 @@ fn beyond(cx: &Cx, idx: &Index) -> ! with Panic, Refuse {
 }
 
 // Finds every length a type of the program names.
-pub fn measure(cx: &mut Cx, idx: &Index) with Alloc, Panic, Refuse {
+pub fn measure(cx: &mut Cx, idx: &Index) with Refusing {
     for c in &idx.lengths { length(cx, idx, *c) }
 }
 
-fn length(cx: &mut Cx, idx: &Index, c: ConstId) with Alloc, Panic, Refuse {
+fn length(cx: &mut Cx, idx: &Index, c: ConstId) with Refusing {
     if cx.types.length(c.0).is_some() { return };
     let unit = cx.here.unit;
     cx.here.unit = idx.constant(c).name;
@@ -57,7 +57,7 @@ fn length(cx: &mut Cx, idx: &Index, c: ConstId) with Alloc, Panic, Refuse {
 }
 
 // Finds the lengths a value of type `t` is laid out by.
-fn settle(cx: &mut Cx, idx: &Index, t: TyId, seen: &mut Buf<TyId>) with Alloc, Panic, Refuse {
+fn settle(cx: &mut Cx, idx: &Index, t: TyId, seen: &mut Buf<TyId>) with Refusing {
     match cx.types.get(t) {
         Ty::Sized(_, c, _) => {
             length(cx, idx, ConstId(c));
@@ -80,7 +80,7 @@ fn settle(cx: &mut Cx, idx: &Index, t: TyId, seen: &mut Buf<TyId>) with Alloc, P
 }
 
 // The number the length operand `e` is.
-pub fn length_of(cx: &mut Cx, idx: &Index, e: ExprId) -> u64 with Alloc, Panic, Refuse {
+pub fn length_of(cx: &mut Cx, idx: &Index, e: ExprId) -> u64 with Refusing {
     let r = Run { locals: Buf::new(), env: cx.here.env };
     let Ok(k) = value(cx, idx, &mut r, e, Some(USIZE)) else { beyond(cx, idx) };
     number(k) ?? beyond(cx, idx)
@@ -94,7 +94,7 @@ fn truth(k: Known) -> Option<Bool> {
     if let Truth(b) = k { Some(b) } else { None }
 }
 
-fn constant(cx: &mut Cx, idx: &Index, c: ConstId) -> Known with Alloc, Panic, Refuse {
+fn constant(cx: &mut Cx, idx: &Index, c: ConstId) -> Known with Refusing {
     let decl = idx.constant(c);
     let r = Run { locals: Buf::new(), env: ROOT };
     match block(cx, idx, &mut r, decl.value.block, Some(decl.ty)) {
@@ -127,7 +127,7 @@ fn block(
     r: &mut Run,
     b: Block,
     want: Option<TyId>,
-) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+) -> Result<Known, Leaving> with Refusing {
     for s in rows(&idx.stmts, b.stmts) {
         match *s {
             Stmt::Let(v, t, e) => {
@@ -181,7 +181,7 @@ fn value(
     r: &mut Run,
     e: ExprId,
     want: Option<TyId>,
-) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+) -> Result<Known, Leaving> with Refusing {
     Ok(match idx.expr(e) {
         Expr::Unit => Nothing,
         Expr::Bool(b) => Truth(b),
@@ -279,7 +279,7 @@ fn pair(
     a: ExprId,
     b: ExprId,
     want: Option<TyId>,
-) -> Result<Pair, Leaving> with Alloc, Panic, Refuse {
+) -> Result<Pair, Leaving> with Refusing {
     let Number(a, ty) = value(cx, idx, r, a, want)? else { beyond(cx, idx) };
     let b = number(value(cx, idx, r, b, Some(ty))?) ?? beyond(cx, idx);
     Ok(Pair { a, b, ty })
@@ -292,7 +292,7 @@ fn endless(
     l: LoopId,
     b: Block,
     want: Option<TyId>,
-) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+) -> Result<Known, Leaving> with Refusing {
     loop {
         match block(cx, idx, r, b, want) {
             Err(Leaving::Break(m, k)) if m.0 == l.0 => return Ok(k),
@@ -303,11 +303,7 @@ fn endless(
     }
 }
 
-fn counted(cx: &mut Cx, idx: &Index, r: &mut Run, f: For) -> Result<Known, Leaving> with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn counted(cx: &mut Cx, idx: &Index, r: &mut Run, f: For) -> Result<Known, Leaving> with Refusing {
     // A bare literal takes the type of the other bound.
     let Number(hi, t) = value(cx, idx, r, f.hi, None)? else { beyond(cx, idx) };
     let Number(at, u) = value(cx, idx, r, f.lo, Some(t))? else { beyond(cx, idx) };
@@ -330,9 +326,7 @@ fn counted(cx: &mut Cx, idx: &Index, r: &mut Run, f: For) -> Result<Known, Leavi
 
 // A call of function `f`, its types written where it has parameters.
 fn called(cx: &mut Cx, idx: &Index, r: &mut Run, f: FnId, c: Call) -> Result<Known, Leaving> with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let decl = idx.fun(f);
     let types = match c.types {
@@ -368,7 +362,7 @@ fn operation(
     o: Op,
     c: Call,
     want: Option<TyId>,
-) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+) -> Result<Known, Leaving> with Refusing {
     let args = rows(&idx.args, c.args);
     Ok(match o {
         Op::Arith(o) => {

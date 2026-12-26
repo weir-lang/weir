@@ -78,6 +78,7 @@ pub struct Symbol: forget copy {
     // Where it is; none is another file's.
     pub place: Option<(Section, usize)>,
     pub size: usize,
+    pub align: usize,
     // Whether other files may name it.
     pub shared: Bool,
 }
@@ -105,6 +106,11 @@ pub struct Format: forget copy {
     pub address: u32,
     pub low: u32,
     pub import: u32,
+    // Those by which the loader writes how far the program is from where it was linked for, copies a
+    // library's data into the program, and writes how far an import is from the thread's register.
+    pub moved: u32,
+    pub copied: u32,
+    pub own: u32,
     // The loader's path, for a program that needs one.
     pub loader: Str,
     // The largest page a kernel for it has.
@@ -121,9 +127,12 @@ pub struct Format: forget copy {
 pub enum Meaning: forget copy {
     // Nothing: it is a note alone.
     Nothing,
-    // The symbol, plus the addend.
+    // The symbol, plus the addend, by its distance or its place in a page: it is right wherever the
+    // program lies.
     Whole,
-    // The same, or the step to it of one that a library has; its distance alone says it.
+    // The same in four bytes, which only a program that stays where it was linked for may have.
+    Low,
+    // The same, or the step to it of one that a library has, since it is called.
     Near,
     // The word that holds its address; and the one that holds how far it is from the thread's
     // register.
@@ -131,6 +140,21 @@ pub enum Meaning: forget copy {
     OwnWord,
     // How far it is from the thread's register.
     Own,
+    // How big the symbol is.
+    Size,
+    // The first instructions of some that ask C's library where a thread's own is, or a file's
+    // thread's own: what is known here takes their place.
+    Asks,
+    AsksAll,
+}
+
+// What takes the place of `Asks`: the address that is then open, by its relocation, its place and
+// what is added more, and whether the relocation after it goes.
+pub struct Turn: forget copy {
+    pub kind: u32,
+    pub at: usize,
+    pub more: i64 = 0,
+    pub skips: Bool = false,
 }
 
 // How a machine's code holds the addresses that are left open in it.
@@ -143,6 +167,9 @@ pub effect Wire {
     // what kind it is then.
     fn relaxes(kind: u32, b: &[u8], at: usize) -> Bool;
     fn relax(kind: u32, out: &mut [u8], at: usize) -> u32;
+    // Writes over an `Asks` or `AsksAll` at `at` the instructions that find how far it is from the
+    // thread's register by themselves, from its word where it is a library's (`theirs`).
+    fn answer(kind: u32, out: &mut [u8], at: usize, theirs: Bool) -> Option<Turn>;
     // Writes the step at `at`, whose address is `place`, to where the word at `word` says.
     fn step(out: &mut [u8], at: usize, place: i64, word: i64);
     // Where the first byte of each thread's storage is from the thread's register, that storage being
@@ -167,8 +194,8 @@ pub struct Object {
     pub thread: usize,
     // The most any symbol is aligned to.
     pub align: usize,
-    // Whether a linker may leave out the functions nothing asks for, which no call then has for
-    // granted.
+    // Whether a linker may leave out what nothing asks for and have two that are alike be one: no call
+    // is resolved then.
     pub apart: Bool,
     pub syms: Table<Sym, Symbol>,
     pub names: Buf<u8>,
@@ -225,7 +252,7 @@ impl Object {
         let at = self.names.len();
         append_fmt(&mut self.names, name);
         let len = self.names.len() - at;
-        self.syms.push(Symbol { name: at, name_len: len, place: None, size: 0, shared })
+        self.syms.push(Symbol { name: at, name_len: len, place: None, size: 0, align: 1, shared })
     }
 
     // A symbol of the start of `s`.
@@ -253,6 +280,7 @@ impl Object {
         into.extend_from_slice(b);
         let s = self.syms.at_mut(s);
         s.place = Some((to, at));
+        s.align = align;
         s.size = b.len()
     }
 
@@ -264,6 +292,7 @@ impl Object {
         self.align = max(self.align, align);
         let s = self.syms.at_mut(s);
         s.place = Some((if own { Section::Thread } else { Zero }, at));
+        s.align = align;
         s.size = size
     }
 
@@ -279,9 +308,10 @@ impl Object {
         let from = aligned(self.text.len(), FUNCTION);
         self.text.resize(from, self.format.fill);
         self.text.extend_from_slice(&c.text);
-        for &(s, at, size) in &c.funs {
+        for &(s, at, size, align) in &c.funs {
             let s = self.syms.at_mut(s);
             s.place = Some((Text, from + at));
+            s.align = align;
             s.size = size
         };
         for &(at, place) in &c.places {
@@ -332,8 +362,9 @@ pub struct Code {
     pub text: Buf<u8>,
     pub relocs: Buf<Reloc>,
     fill: u8,
-    // Each function: its symbol, where it starts and its size.
-    funs: Buf<(Sym, usize, usize)>,
+    // Each function: its symbol, where it starts, its size, and what a linker is to align it to.
+    funs: Buf<(Sym, usize, usize, usize)>,
+    align: usize,
     // The functions of the runtime and of C named so far, by their prefixes and names, in the
     // order met, the first of them numbered `own`.
     own: u32,
@@ -365,6 +396,7 @@ impl Code {
             relocs: Buf::new(),
             fill: format.fill,
             funs: Buf::new(),
+            align: FUNCTION,
             own: own.0,
             named: Buf::new(),
             ours: HashMap::new(),
@@ -377,6 +409,16 @@ impl Code {
         }
     }
 
+    // Has a linker put a function wherever the last one ended.
+    pub fn tighten(&mut self) {
+        self.align = 1
+    }
+
+    // Has it align the one last begun after all, for what is aligned in it.
+    pub fn steady(&mut self) with Panic {
+        self.funs.last_mut().expect("a function begun").3 = FUNCTION
+    }
+
     // Starts the code of `s`, whose first `marks` marks its writer numbers.
     pub fn begin(&mut self, s: Sym, marks: u32) with Alloc {
         self.marks.clear();
@@ -384,7 +426,7 @@ impl Code {
         self.next = marks;
         // Nothing runs into what is between.
         self.text.resize(aligned(self.text.len(), FUNCTION), self.fill);
-        self.funs.push((s, self.text.len(), 0))
+        self.funs.push((s, self.text.len(), 0, self.align))
     }
 
     // Where the function last begun starts.
@@ -403,10 +445,14 @@ impl Code {
     pub fn moved(&mut self, moves: &[(usize, i64)]) with Panic {
         let start = self.start();
         for at in &mut self.starts { *at = moved(moves, *at) };
-        for k in (0..self.places.len()).iter().rev() {
-            let (at, place) = self.places[k];
+        // Both are in the order of the text: one walk from its end.
+        let k = moves.len();
+        for n in (0..self.places.len()).iter().rev() {
+            let (at, place) = self.places[n];
             if at < start { break };
-            self.places[k] = (moved(moves, at), place)
+            while 0 < k && at < moves[k - 1].0 { k -= 1 };
+            if k == 0 { break };
+            self.places[n] = ((to_i64(at) + moves[k - 1].1).wrap::<usize>(), place)
         }
     }
 
@@ -457,7 +503,7 @@ impl Code {
         at: (u8, i32),
         through: Option<u64>,
     ) with Alloc, Panic {
-        let (fun, start, size) = *self.funs.last().expect("a function");
+        let (fun, start, size, _) = *self.funs.last().expect("a function");
         let end = start + size;
         let place = |n: usize| if n < self.starts.len() { self.starts[n] } else { end };
         let (from, to) = (place(from), place(to));

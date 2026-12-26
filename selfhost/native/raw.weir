@@ -15,9 +15,9 @@ use native::foreign::{address};
 use native::length::{length_of};
 use native::tracked::{track};
 use native::value::{arg, arg_id, type_arg, given, store, room_for, unit, prelude_ty, perform};
-use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Trap, Label, Inst as Do};
+use native::mir::{Bin, Cast, Code, Inst as Do, Label, Lowering, Rep, Rt, Test, Trap, Val};
 use native::mir::{load, cast, past, offset, bin, test, pair, first, select};
-use refuse::{Refuse};
+use refuse::{Refusing};
 
 const REPLACED: Str = "an allocator's `resize` replaced the block it was lent";
 
@@ -28,23 +28,13 @@ struct Pointer: forget copy {
     to: TyId,
 }
 
-fn pointer(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<Pointer> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn pointer(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<Pointer> with Lowering {
     let p = arg(cx, idx, c, i, None)?;
     let to = cx.types.pointee(p.ty).expect("a raw-pointer built-in takes a pointer");
     Some(Pointer { at: p.val, ty: p.ty, to })
 }
 
-fn count(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<Val> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn count(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<Val> with Lowering {
     Some(arg(cx, idx, c, i, Some(USIZE))?.val)
 }
 
@@ -61,7 +51,7 @@ fn tagged(p: Val, align: u64) -> (Val, Val) with Panic, Code {
 }
 
 // The alignment of a block of `T` slots: `T`'s, or operand `i`, a literal, where that is larger.
-fn aligned(cx: &mut Cx, idx: &Index, c: Call, i: usize, own: u64) -> u64 with Alloc, Panic, Refuse {
+fn aligned(cx: &mut Cx, idx: &Index, c: Call, i: usize, own: u64) -> u64 with Refusing {
     let es: &[ExprId] = rows(&idx.args, c.args);
     if es.len() <= i { return own };
     let n = length_of(cx, idx, es[i]);
@@ -75,19 +65,13 @@ fn region_of(cx: &Cx, want: Option<TyId>) -> Region with Panic {
 }
 
 pub fn raw(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     raw_op(cx, idx, o, c, want, to) ?? DEAD
 }
 
 fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let caps = given(cx, idx, c);
     Some(match o {
@@ -338,10 +322,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
 
 // Whether `c.resize` made the `old` bytes at `p` `next` where they stand.
 fn resized(cx: &mut Cx, idx: &Index, c: Bound, p: Val, old: Val, next: Val, align: u64) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     match c.cap {
         Cap::Arena => {
@@ -372,10 +353,7 @@ fn resized(cx: &mut Cx, idx: &Index, c: Bound, p: Val, old: Val, next: Val, alig
 // Where the `old` bytes at `p` are once they are `next`: in place where `c` grows them, else in a
 // block of their own they are copied to.
 fn moved(cx: &mut Cx, idx: &Index, c: Bound, p: Val, old: Val, next: Val, align: u64) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     if c.cap is Cap::Root(Root::Alloc) {
         let r = reg();

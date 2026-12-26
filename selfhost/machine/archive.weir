@@ -1,0 +1,57 @@
+// A library of objects as `ar` makes one: the objects, and an index of the names each defines.
+use std::buf::{Buf};
+
+const START: &[u8] = b"!<arch>\n";
+
+pub fn is_archive(b: &[u8]) -> Bool {
+    b.starts_with(START)
+}
+
+// The bytes of the member whose header is at `at`.
+pub fn member(b: &[u8], at: usize) -> Option<&[u8]> with Panic {
+    if b.len() < at +| 60 { return None };
+    let size = (&b[at + 48..at + 58]).trim().parse_usize().ok()?;
+    if b.len() - (at + 60) < size { return None };
+    Some(&b[at + 60..at + 60 + size])
+}
+
+fn number(b: &[u8], at: usize, width: usize) -> usize with Panic {
+    let n = 0usize;
+    for &c in &b[at..at + width] { n = n << 8 | usize::from(c) };
+    n
+}
+
+// Where the headers of the members of `b` are, those of `ar`'s own but for the objects.
+pub fn members(b: &[u8]) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    let at = START.len();
+    while let Some(m) = member(b, at) {
+        if !((&b[at..at + 16]).trim() is b"/" | b"//" | b"/SYM64/") { out.push(at) };
+        at += 60 + m.len() + m.len() % 2
+    };
+    out
+}
+
+// The names that the members of `b` define, each with where its member is; `None` where it has no
+// index of them.
+pub fn index(b: &[u8]) -> Option<Buf<(&[u8], usize)>> with Alloc, Panic {
+    // The index is the first member, its numbers of 8 bytes where 4 are too few.
+    if b.len() < START.len() + 16 { return None };
+    let width = match (&b[START.len()..START.len() + 16]).trim() {
+        b"/" => 4,
+        b"/SYM64/" => 8,
+        _ => return None,
+    };
+    let m = member(b, START.len())?;
+    if m.len() < width { return None };
+    let count = number(m, 0, width);
+    if m.len() / width <= count { return None };
+    let out: Buf<(&[u8], usize)> = Buf::with_capacity(count);
+    let names = &m[width * (count + 1)..];
+    for k in 0..count {
+        let (name, rest) = names.split_once(0)?;
+        out.push((name, number(m, width * (k + 1), width)));
+        names = rest
+    };
+    Some(out)
+}

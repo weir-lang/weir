@@ -9,11 +9,11 @@
 use std::buf::{Buf};
 use std::cmp::{min};
 use std::rand::{Random, below, chance, choose, coin, index, next_u64};
-use native::cpu::{Feature, NONE};
-use native::mir::{Bin, Build, Case, Cast, Code, FunId, Global, Inst, Label, Mir, Rep, Rmw, Rt};
+use native::cpu::{Feature, LEVELS, NONE};
+use native::mir::{Bin, Build, Case, Cast, Code, FunId, Global, Inst, Label, Lane, Mir, Rep, Rmw, Rt};
 use native::mir::{ANSWER, ASKED, Delim, HEADER, RESUME, SHIELDED, Slot, Test, Trap, Un, Val};
-use native::mir::{ask_of, begin, bin, bytes, cast, first, lane, load, mul_add, offset, pair, past};
-use native::mir::{second, select, test, truth, un, within};
+use native::mir::{ask_of, begin, bin, bytes, cast, first, lane, lanes, load, mul_add, offset, pair, past};
+use native::mir::{second, select, test, truth, un, vector, within};
 
 // What a program does where it hands a number on and goes on with what comes back for it.
 pub enum Pauses: copy {
@@ -76,20 +76,20 @@ struct Draw {
 const WORDS: [Rep; 5] = [I1, I8, I16, I32, I64];
 const SCALARS: [Rep; 9] = [I1, I8, I16, I32, I64, I64, F32, F64, Rep::Ptr];
 const VECTORS: [Rep; 14] = [
-    Lanes(16, 8),
-    Lanes(8, 16),
-    Lanes(4, 32),
-    Lanes(2, 64),
-    Lanes(32, 8),
-    Lanes(8, 8),
-    Reals(4, 32),
-    Reals(2, 64),
-    Lanes(64, 8),
-    Lanes(8, 32),
-    Lanes(4, 16),
-    Lanes(2, 32),
-    Reals(8, 32),
-    Reals(2, 32),
+    Rep::Vector(Lane::Int, 16, 8),
+    Rep::Vector(Lane::Int, 8, 16),
+    Rep::Vector(Lane::Int, 4, 32),
+    Rep::Vector(Lane::Int, 2, 64),
+    Rep::Vector(Lane::Int, 32, 8),
+    Rep::Vector(Lane::Int, 8, 8),
+    Rep::Vector(Lane::Real, 4, 32),
+    Rep::Vector(Lane::Real, 2, 64),
+    Rep::Vector(Lane::Int, 64, 8),
+    Rep::Vector(Lane::Int, 8, 32),
+    Rep::Vector(Lane::Int, 4, 16),
+    Rep::Vector(Lane::Int, 2, 32),
+    Rep::Vector(Lane::Real, 8, 32),
+    Rep::Vector(Lane::Real, 2, 32),
 ];
 
 // The fields of a record: how many bytes it has, and each one's place and how it is held.
@@ -174,22 +174,22 @@ impl Draw {
                 let n = self.value(I64);
                 pair(p, n)
             },
-            Truths(_, w) if w is 32 | 64 && coin() => {
-                let Truths(n, _) = r else { Panic.panic("truths") };
-                let v = Reals(n, w);
+            Rep::Vector(Lane::Truth, _, w) if w is 32 | 64 && coin() => {
+                let Rep::Vector(Lane::Truth, n, _) = r else { Panic.panic("truths") };
+                let v = Rep::Vector(Lane::Real, n, w);
                 let (a, b) = (self.value(v), self.value(v));
                 test(of(&[Test::FEq, Test::FNe, Test::FLt, Test::FLe]), v, a, b)
             },
-            Truths(n, w) => {
-                let v = Lanes(n, w);
+            Rep::Vector(Lane::Truth, n, w) => {
+                let v = Rep::Vector(Lane::Int, n, w);
                 let (a, b) = (self.value(v), self.value(v));
                 test(self.asked(), v, a, b)
             },
-            Lanes(n, w) if coin() => {
-                let (p, _) = self.address(u64::from(n * w / 8), 1);
+            Rep::Vector(Lane::Int, _, _) if coin() => {
+                let (p, _) = self.address(bytes(r), 1);
                 self.keep(load(r, p, 1), r)
             },
-            Lanes(_, _) | Reals(_, _) => {
+            Rep::Vector(Lane::Int, _, _) | Rep::Vector(Lane::Real, _, _) => {
                 let x = self.value(lane(r));
                 self.keep(un(Un::Splat, r, x), r)
             },
@@ -586,17 +586,7 @@ impl Draw {
                 let old = if coin() { load(r, p, 1) } else { self.value(r) };
                 let next = self.value(r);
                 let (was, ok) = (reg(), reg());
-                put(Inst::Trade {
-                    was,
-                    ok,
-                    rep: r,
-                    cell: p,
-                    old,
-                    next,
-                    order: SeqCst,
-                    failed: SeqCst,
-                    weak: false,
-                });
+                trade((was, ok), r, [p, old, next], (SeqCst, SeqCst), false);
                 self.keep(Val::Reg(was), r);
                 self.keep(Val::Reg(ok), I1);
             },
@@ -621,7 +611,7 @@ impl Draw {
     fn vector(&mut self) with Code, Random, Alloc, Panic {
         let r = of(&VECTORS);
         match r {
-            Reals(_, _) => {
+            Rep::Vector(Lane::Real, _, _) => {
                 let (a, b) = (self.value(r), self.value(r));
                 let v = match below(4) {
                     0 | 1 => {
@@ -639,7 +629,8 @@ impl Draw {
                 };
                 self.keep(v, r);
             },
-            Lanes(n, w) => {
+            Rep::Vector(Lane::Int, _, _) => {
+                let (n, w) = lanes(r);
                 let a = self.value(r);
                 match below(14) {
                     0..=2 => {
@@ -733,7 +724,7 @@ impl Draw {
                     11 => {
                         let v = of(&[8u32, 16, 32, 64]);
                         if v == w || 512 < n * v { return };
-                        let to = Lanes(n, v);
+                        let to = vector(Lane::Int, n, v);
                         let o = if v < w { Cast::Trunc } else { of(&[Cast::ExtS, Cast::ExtU]) };
                         let x = cast(o, r, to, a);
                         self.keep(un(of(&[Un::ReduceAdd, Un::ReduceXor]), to, x), lane(to));
@@ -746,7 +737,11 @@ impl Draw {
                     },
                     13 => {
                         if 512 < n * 32 { return };
-                        let to = Reals(n, if n * 64 <= 512 && coin() { 64 } else { 32 });
+                        let to = vector(
+                            Lane::Real,
+                            n,
+                            if n * 64 <= 512 && coin() { 64 } else { 32 },
+                        );
                         let x = cast(of(&[Cast::SToF, Cast::UToF]), r, to, a);
                         let back = cast(of(&[Cast::FToS, Cast::FToU]), to, r, x);
                         self.keep(back, r);
@@ -754,7 +749,7 @@ impl Draw {
                     },
                     7 => match w {
                         8 if coin() => {
-                            let row = self.value(Lanes(16, 8));
+                            let row = self.value(Rep::Vector(Lane::Int, 16, 8));
                             self.keep(bin(Bin::Lookup16, r, a, row), r);
                             if 16 < n {
                                 let rows = self.value(r);
@@ -764,7 +759,7 @@ impl Draw {
                         8 | 16 => {
                             let b = self.value(r);
                             let o = if w == 8 { Bin::MaddSat } else { Bin::Madd };
-                            self.keep(bin(o, r, a, b), Lanes(n / 2, w * 2));
+                            self.keep(bin(o, r, a, b), vector(Lane::Int, n / 2, w * 2));
                         },
                         _ => (),
                     },
@@ -1073,7 +1068,7 @@ fn driven(k: Slot, d: Delim, frame: Val) with Code {
     let (again, asks, done) = (label(), label(), label());
     begin(again);
     let r = reg();
-    put(Inst::Step(r, Val::Slot(k), Val::Bits(RESUME), d, frame));
+    put(Inst::Step(r, d, Val::Slot(k), Val::Bits(RESUME), frame));
     put(Inst::Unwinds(Val::Reg(r), asks, done));
     put(Inst::Label(asks));
     let a = past(ask_of(Val::Reg(r)), ANSWER);
@@ -1404,7 +1399,13 @@ pub fn program(kinds: Kinds) -> (Mir, FunId) with Random, Alloc {alloc: tail}, P
         let ret = if ret is Some(View) { Some(I32) } else { ret };
         let unwinds = !last && chance(0.4);
         m.start(b"f", &params, ret);
-        if kinds.lanes { m.compiled_with(of(&[NONE, Feature::Sse42.set(), Feature::Avx2.set()])) };
+        m.compiled_with(
+            if kinds.lanes {
+                of(&[NONE, Feature::Sse42.set(), Feature::Avx2.set()])
+            } else {
+                LEVELS[n.wrap::<usize>() % LEVELS.len()]
+            },
+        );
         {
             with Build(&mut m);
             let spots: Buf<Spot> = Buf::new();

@@ -14,9 +14,9 @@ use native::layout::{Tag};
 use native::insts::{Cap, HandlerAt};
 use native::with::{linked_word};
 use native::expr::{signed};
-use native::mir::{Mir, Build, Code, FunId, Global, Rep, Val, Bin, Cast, Test, Rt, Case, Inst as Do};
+use native::mir::{Bin, Build, Case, Cast, Code, FunId, Global, Inst as Do, Lowering, Mir, Rep, Rt, Test, Val};
 use native::mir::{bin, cast, load, offset, past, select, test, each_use};
-use refuse::{Refuse, refuse};
+use refuse::{Refuse, Refusing, refuse};
 
 // How a value that is no enum or array is reported.
 enum Shown: forget copy {
@@ -97,7 +97,7 @@ fn picked() -> Val with Code {
 }
 
 // Calls `r`, reports how that ended, and returns.
-fn run(cx: &mut Cx, idx: &Index, r: &Root) with Alloc, Panic, Code, Refuse {
+fn run(cx: &mut Cx, idx: &Index, r: &Root) with Lowering {
     let ret = cx.types.subst(idx.fun(r.of).ret, ROOT);
     let big = in_memory(cx, idx, ret);
     let v = if big { cx.room(idx, ret) } else { Val::Bits(0) };
@@ -126,7 +126,7 @@ fn run(cx: &mut Cx, idx: &Index, r: &Root) with Alloc, Panic, Code, Refuse {
 pub fn supply(cx: &mut Cx, idx: &Index, caps: List<Cap>, args: &mut Buf<Val>) -> Buf<(
     HandlerAt,
     Val,
-)> with Alloc, Panic, Code, Refuse {
+)> with Lowering {
     let laid: Buf<(HandlerAt, Val)> = Buf::new();
     for i in 0..cx.insts.caps_of(caps).len() {
         let c = cx.insts.caps_of(caps)[i];
@@ -178,7 +178,7 @@ fn unwound(cx: &Cx, u: Val) with Code {
 
 // The initialisers `inits` in the order to run them: each after those of the globals it reads, in
 // the functions it calls too. The checker refused a `const` that reads itself.
-fn order(m: &Mir, inits: &Buf<Filled>) -> Buf<FunId> with Alloc, Panic, Refuse {
+fn order(m: &Mir, inits: &Buf<Filled>) -> Buf<FunId> with Refusing {
     let w = Walk { by: IdMap::new(), seen: BitSet::new(), out: Buf::new() };
     for i in inits {
         w.by.insert(i.global, i.by);
@@ -195,7 +195,7 @@ struct Walk {
     out: Buf<FunId>,
 }
 
-fn visit(m: &Mir, w: &mut Walk, f: FunId, fills: Bool) with Alloc, Panic, Refuse {
+fn visit(m: &Mir, w: &mut Walk, f: FunId, fills: Bool) with Refusing {
     if !w.seen.insert(f) { return };
     let fun = *m.funs.at(f);
     let read: Buf<Val> = Buf::new();
@@ -275,7 +275,7 @@ fn words(cx: &Cx, idx: &Index, s: Shown) -> Val with Alloc, Panic, Code {
 }
 
 // Reports `v`, `main`'s value of type `t` (its address, when in memory).
-fn report(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, Refuse {
+fn report(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Lowering {
     let v = v;
     match cx.types.get(t) {
         Ty::Named(d, _, _) => {
@@ -318,7 +318,7 @@ fn widened(c: Cast, r: Rep, v: Val) -> Val with Code {
 }
 
 // An enum by its variant's name.
-fn variant(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, Refuse {
+fn variant(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Lowering {
     let Ty::Named(d, _, _) = cx.types.get(t) else { Panic.panic("an enum") };
     cx.layout(idx, t);
     let done = label();
@@ -346,7 +346,7 @@ fn variant(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, R
 }
 
 // An array: the runtime walks it, given each level's length and stride and what an element is.
-fn array(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, Refuse {
+fn array(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Lowering {
     let dims: Buf<u64> = Buf::new();
     let e = t;
     while let Ty::Array(n, u) = cx.types.get(e) {

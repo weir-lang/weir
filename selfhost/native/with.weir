@@ -25,9 +25,9 @@ use native::suspend::{answer_of, driven};
 use native::pool::{branded, take_cells};
 use native::value::{store};
 use native::slots::{cover, watched};
-use native::mir::{Mir, Build, Code, Val, Rep, Test, Case, Inst as Do, Label, Until};
+use native::mir::{Build, Case, Code, Inst as Do, Label, Lowering, Mir, Rep, Test, Until, Val};
 use native::mir::{load, past, test};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 
 // The offsets of a handler instance's frame; each run starts where `Cx::offsets` says.
 pub struct Frame: forget copy {
@@ -47,7 +47,7 @@ pub struct Frame: forget copy {
 const NUMBER: u64 = 8;
 
 // The frame of handler instance `h`.
-pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Alloc, Panic, Refuse {
+pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Refusing {
     if let Some(&f) = cx.frames.get(&h) { return f };
     let i = cx.insts.handler_of(h);
     let decl = idx.handler(i.handler);
@@ -113,11 +113,7 @@ pub fn leaves(idx: &Index, decl: Handler) -> Bool with Panic {
 }
 
 // Where op `n`'s arguments lie from `Frame::raised` on, and their extent and alignment.
-fn raised(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32) -> (Buf<Placed>, u64, u64) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn raised(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32) -> (Buf<Placed>, u64, u64) with Refusing {
     laid_from(cx, idx, h, n, 0, 1)
 }
 
@@ -127,7 +123,7 @@ pub fn laid_from(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, at: u64, align:
     Buf<Placed>,
     u64,
     u64,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let i = cx.insts.handler_of(h);
     let c = clause_of(idx, h, cx, n);
     let out: Buf<Placed> = Buf::new();
@@ -201,12 +197,7 @@ pub fn of_root(idx: &Index, r: Root) -> EffectAt with Panic {
 }
 
 // A slot for the frame of `h`, its capabilities' words `words` stored; null when it has none.
-fn lay(cx: &mut Cx, idx: &Index, h: HandlerAt, words: &[Val]) -> Val with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn lay(cx: &mut Cx, idx: &Index, h: HandlerAt, words: &[Val]) -> Val with Lowering {
     if !cx.insts.held(Cap::Handler(h)) { return Val::Null };
     let f = frame(cx, idx, h);
     let at = Val::Slot(slot(f.size, f.align));
@@ -227,7 +218,7 @@ fn lay(cx: &mut Cx, idx: &Index, h: HandlerAt, words: &[Val]) -> Val with
 
 // The word of the linked handler `h` that the root gives `main`: over the root's own, whose words are
 // null before the program's code passes one on.
-pub fn linked_word(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Val with Alloc, Panic, Code, Refuse {
+pub fn linked_word(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Val with Lowering {
     let words: Buf<Val> = Buf::new();
     words.resize(cx.insts.caps_of(cx.insts.handler_of(h).caps).len(), Val::Null);
     lay(cx, idx, h, &words)
@@ -236,12 +227,7 @@ pub fn linked_word(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Val with Alloc, Pa
 // `at`'s canonical handler, installed with the capabilities `given` for its trait row (R-Canon
 // clauses 2, 4): a capability it takes at one of its type parameters is that type's canonical
 // one, any other the first given that serves.
-pub fn canonical(cx: &mut Cx, idx: &Index, at: EffectAt, given: &[Bound]) -> Bound with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn canonical(cx: &mut Cx, idx: &Index, at: EffectAt, given: &[Bound]) -> Bound with Lowering {
     let Some(r) = idx.canon(&mut cx.types, at) else {
         cx.refuse(idx, "a `canon` no declaration serves, of", idx.effect(at.effect).name)
     };
@@ -301,10 +287,7 @@ fn serving(cx: &Cx, idx: &Index, want: EffectAt, given: &[Bound]) -> Bound with 
 
 // `with c = H<τ̄>[c̄](ā) { b }` and `with c = canon E<τ̄>[c̄] { b }`.
 pub fn with_handler(cx: &mut Cx, idx: &Index, w: With, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let first = coming();
     let given: Buf<Bound> = Buf::new();
@@ -318,7 +301,12 @@ pub fn with_handler(cx: &mut Cx, idx: &Index, w: With, want: Option<TyId>, to: T
             b
         },
         Canon(at) => {
-            let args = cx.types.subst_list(at.args, cx.here.env);
+            // What its row is given serves the region its types leave open (R-Canon clause 8).
+            let env = cx.types.env_of(cx.here.env);
+            let row = given.iter().find(|b| carries(idx, b.effect.effect));
+            if let Some(b) = row { env.ambient = b.region };
+            let env = cx.types.env(env);
+            let args = cx.types.subst_list(at.args, env);
             canonical(cx, idx, EffectAt { args, ..at }, &given[..])
         },
     };
@@ -336,14 +324,13 @@ fn is_widest(idx: &Index, h: Handler) -> Bool with Panic {
 // once for the build's own. Each is under an instance of its own, so what it calls with `c` is
 // compiled for its level (docs/systems.md §18.4).
 fn widest(cx: &mut Cx, idx: &Index, w: With, h: HandlerId, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let (j, done) = (join(to), label());
     let env = cx.types.env(Env { ambient: cx.around(), ..cx.types.env_of(ROOT) });
     for level in LEVELS {
+        // What the program takes for granted is the build's own.
+        if level != NONE && cx.insts.base.includes(level) { continue };
         let next = label();
         if level != NONE {
             let has = label();
@@ -373,11 +360,11 @@ fn install(
     h: HandlerId,
     ts: Option<List<TyId>>,
     given: &[Bound],
-) -> Option<Bound> with Alloc, Panic, Code, Refuse {
+) -> Option<Bound> with Lowering {
     let decl = idx.handler(h);
-    if let Some(f) = decl.proves {
+    if let Some(f) = decl.proves && !cx.insts.base.includes(f.set()) {
         let (has, lacks) = (label(), label());
-        put(Do::Branch(detected(f), has, lacks));
+        put(Do::Branch(detected(cx, f), has, lacks));
         put(Do::Label(lacks));
         runtime(Rt::Halt, &[Val::Text(text(f.lacked().as_bytes()))], None);
         put(Do::Unreachable);
@@ -452,10 +439,7 @@ fn install(
 
 // The body of `w` under the capability `b`, and what ends the `with` early.
 fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let Cap::Handler(h) = b.cap else { Panic.panic("a `with` of no handler") };
     let decl = idx.handler(cx.insts.handler_of(h).handler);
@@ -521,7 +505,7 @@ pub fn caught(
     at: Val,
     aborted: Label,
     ended: Label,
-) with Alloc, Panic, Code, Refuse {
+) with Lowering {
     let cases = raises(idx, decl);
     if cases.is_empty() {
         put(Do::Jump(aborted));
@@ -569,12 +553,7 @@ fn raises(idx: &Index, decl: Handler) -> Buf<Case> with Alloc, Panic, Code {
 // the use of the `with` says it: a `fallible` one's `abort`, and, but where `aborts`, a `raise`
 // one's own and that of one that suspends (R-Clause clause 7). It is lowered to be read and taken
 // back. `NEVER` where none does.
-pub fn ended_by(cx: &mut Cx, idx: &Index, h: HandlerAt, aborts: Bool) -> TyId with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn ended_by(cx: &mut Cx, idx: &Index, h: HandlerAt, aborts: Bool) -> TyId with Lowering {
     let i = cx.insts.handler_of(h);
     let decl = idx.handler(i.handler);
     for c in rows(&idx.clauses, decl.clauses), op in rows(
@@ -635,7 +614,7 @@ fn typing(
     word: Val,
     j: Join,
     ended: Label,
-) -> Join with Alloc, Panic, Code, Refuse {
+) -> Join with Lowering {
     let cases = raises(idx, decl);
     let number = load(Rep::I64, past(word, NUMBER), 8);
     let none = label();
@@ -674,10 +653,7 @@ fn typing(
 // Performs `raise` op `n` of `h` on `args`: they wait in the frame for the clause, which runs
 // where the unwind ends.
 pub fn raise_to(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val, n: u32, args: &[Val]) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let f = frame(cx, idx, h);
     let (parts, _, _) = raised(cx, idx, h, n);
@@ -690,12 +666,7 @@ pub fn raise_to(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val, n: u32, args:
 }
 
 // `abort(v)` in a `fallible` clause, or in a closure written in one: `v` is the `with`'s value.
-pub fn abort_to(cx: &mut Cx, idx: &Index, v: native::index::ExprId) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn abort_to(cx: &mut Cx, idx: &Index, v: native::index::ExprId) -> Out with Lowering {
     let (h, word) = cx.here.frame.expect("an `abort` is in a clause");
     let at = load(Rep::Ptr, word, 8);
     let o = expr(cx, idx, v, None, To::At(at));
@@ -709,7 +680,7 @@ pub fn abort_to(cx: &mut Cx, idx: &Index, v: native::index::ExprId) -> Out with
 }
 
 // The place of `self`'s field `i`, in a clause or `finally`.
-pub fn state(cx: &mut Cx, idx: &Index, i: u32) -> Out with Alloc, Panic, Code, Refuse {
+pub fn state(cx: &mut Cx, idx: &Index, i: u32) -> Out with Lowering {
     let (h, word) = cx.here.frame.expect("`self` is in a clause");
     let f = frame(cx, idx, h);
     let inst = cx.insts.handler_of(h);
@@ -719,12 +690,7 @@ pub fn state(cx: &mut Cx, idx: &Index, i: u32) -> Out with Alloc, Panic, Code, R
 }
 
 // Runs the `finally` of handler `h`, whose frame is `at`, if it has one.
-pub fn run_finally(cx: &mut Cx, idx: &Index, h: HandlerAt, at: Val) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn run_finally(cx: &mut Cx, idx: &Index, h: HandlerAt, at: Val) with Lowering {
     let inst = cx.insts.handler_of(h);
     let decl = idx.handler(inst.handler);
     // The state goes with the `with`, an unwind out of `finally` included.
@@ -752,7 +718,7 @@ pub fn run_finally(cx: &mut Cx, idx: &Index, h: HandlerAt, at: Val) with
 }
 
 // Enters a clause or `finally` of `h`, whose frame is `word`: its capabilities are the first ones.
-pub fn enter(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) with Alloc, Panic, Code, Refuse {
+pub fn enter(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) with Lowering {
     let i = cx.insts.handler_of(h);
     let decl = idx.handler(i.handler);
     cx.here.frame = Some((h, word));

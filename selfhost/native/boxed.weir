@@ -25,8 +25,8 @@ use native::chunk::{mark, of_boxed};
 use native::drop::{allocate, destroy_at, release};
 use native::value::{effect_id};
 use native::expr::{Out, To, DEAD, expr, deliver, read_at};
-use native::mir::{Mir, Build, Code, FunId, Val, Rep, Case, Label, Inst as Do, load, past};
-use refuse::{Refuse};
+use native::mir::{Build, Case, FunId, Inst as Do, Label, Lowering, Mir, Rep, Val, load, past};
+use refuse::{Refuse, Refusing};
 
 // A literal where it is made: its row in `Index::closures`, its environment and its captures'
 // types.
@@ -89,11 +89,7 @@ impl Boxes {
 }
 
 // Where each of the captures `vars` lies in its block, and the block's extent and alignment.
-fn block_of(cx: &mut Cx, idx: &Index, vars: List<TyId>) -> (Buf<u64>, u64, u64) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn block_of(cx: &mut Cx, idx: &Index, vars: List<TyId>) -> (Buf<u64>, u64, u64) with Refusing {
     let at: Buf<u64> = Buf::new();
     let (size, align) = (8u64, 8u64);
     for i in 0..cx.types.tys(vars).len() {
@@ -133,10 +129,7 @@ fn is_box(cx: &Cx, t: TyId) -> Bool with Panic {
 // `dyn[c] l`, `l` row `at` of `Index::closures` and `c` the first of `caps`, the capabilities in
 // scope after it.
 pub fn boxed(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, at: u32, a: Access, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let l = idx.closures[usize::from(at)];
     let c = capability(cx, idx, rows(&idx.cap_uses, caps)[0]);
@@ -172,12 +165,7 @@ pub fn boxed(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, at: u32, a: Access, t
 }
 
 // `f[c̄](ā)` where `f`, of type `ty` at `at`, is a box or a borrow of one.
-pub fn call_boxed(cx: &mut Cx, idx: &Index, f: Local, c: Call, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn call_boxed(cx: &mut Cx, idx: &Index, f: Local, c: Call, to: To) -> Out with Lowering {
     let (ty, at) = (f.ty, f.at);
     while let Ty::Borrow(_, u) = cx.types.get(ty) {
         at = load(Rep::Ptr, at, 8);
@@ -217,12 +205,7 @@ pub fn call_boxed(cx: &mut Cx, idx: &Index, f: Local, c: Call, to: To) -> Out wi
 
 // Destroys the box of signature `sig` whose block is `p`, its storage and its captured boxes'
 // given back through `free`.
-pub fn drop_boxed(cx: &mut Cx, idx: &Index, sig: TyId, p: Val, free: Bound) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn drop_boxed(cx: &mut Cx, idx: &Index, sig: TyId, p: Val, free: Bound) with Lowering {
     let what = What::Release(cx.types.bare(sig));
     let caps = cx.insts.cap_list(&[free.cap]);
     let f = cx.insts.want(Inst { what, env: ROOT, caps, fns: NO_FNS });
@@ -275,7 +258,7 @@ pub fn boxed_body(cx: &mut Cx, idx: &Index, n: u32, caps: List<Cap>, m: &mut Mir
 }
 
 // Numbers the dispatcher or release `i` as the next function of `m`, to be written later.
-pub fn reserve(cx: &mut Cx, idx: &Index, i: Inst, m: &mut Mir) with Alloc, Panic, Refuse {
+pub fn reserve(cx: &mut Cx, idx: &Index, i: Inst, m: &mut Mir) with Refusing {
     let (ret, params) = match i.what {
         What::Dispatch(sig) => {
             let Ty::Sig(_, _, ps, ret) = cx.types.get(sig) else { Panic.panic("a signature") };
@@ -356,12 +339,7 @@ fn literal(cx: &mut Cx, n: u32, caps: List<Cap>) -> FunId with Alloc, Panic {
 
 // Starts writing `w`, whose block is the parameter answered, and goes to the label of the literal
 // the block holds.
-fn choose(cx: &mut Cx, idx: &Index, ret: TyId, lits: &Buf<u32>) -> (u32, Buf<Label>) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn choose(cx: &mut Cx, idx: &Index, ret: TyId, lits: &Buf<u32>) -> (u32, Buf<Label>) with Lowering {
     let nothing = Block { stmts: Span::none(), tail: None };
     let unit = cx.here.unit;
     cx.enter(unit, ROOT, Body { block: nothing, vars: 0, caps: 0, loops: 0 }, ret);

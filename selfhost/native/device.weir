@@ -13,9 +13,8 @@ use native::slots::{awaits, mark, note_shield, reached, table};
 use native::lower::{Cx};
 use native::expr::{Out, To, DEAD, expr, deliver, written_at};
 use native::value::{arg, arg_id, given, prelude_ty, room_for, unit, if_some, some};
-use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Inst as Do};
+use native::mir::{Bin, Cast, Inst as Do, Lowering, Rep, Rt, Test, Val};
 use native::mir::{first, second, load, bin, cast, select, test};
-use refuse::{Refuse};
 
 // `op_park_timeout`'s, as `code`'s.
 const PARK_TIMEOUT: u64 = 28;
@@ -87,10 +86,7 @@ fn width(cx: &mut Cx, o: Callee, i: usize) -> Option<TyId> with Alloc, Panic {
 // What the op that is operand `i` of `c` answers, and the operands the runtime takes: the op's
 // number, the descriptor lent, two buffers and two integers.
 fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val; 8])> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let Expr::Call(op) = idx.expr(arg_id(idx, c, i)) else {
         cx.refuse(idx, "`sys_run` of no device op, in", cx.here.unit)
@@ -140,7 +136,7 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val;
     Some((answers, all))
 }
 
-pub fn sys_run(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Panic, Code, Refuse {
+pub fn sys_run(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Lowering {
     let (t, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 0) ?? return DEAD;
     if t == UNIT {
         runtime(Rt::SysRun, &[op, fd, b, n, b2, n2, x, y, Val::Null], None);
@@ -153,7 +149,7 @@ pub fn sys_run(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Pan
     deliver(cx, idx, t, v, to)
 }
 
-pub fn sys_try(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Panic, Code, Refuse {
+pub fn sys_try(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Lowering {
     let (t, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 0) ?? return DEAD;
     let at = cx.room(idx, t);
     let done = reg();
@@ -164,12 +160,7 @@ pub fn sys_try(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Pan
 }
 
 // `sys_run_in[s](t, op_*(…))`: an entry of table `t` while it runs.
-pub fn sys_run_in(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn sys_run_in(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Lowering {
     let (t, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 1) ?? return DEAD;
     let (of, _) = table(cx, idx, c);
     let at = if t == UNIT { Val::Null } else { cx.room(idx, t) };
@@ -182,12 +173,7 @@ pub fn sys_run_in(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with
 
 // `slot_submit[rx](t, w, k, op_*(…))`: `k` waits under the key `w` of the table at `t` for the op,
 // on the simulated network where `rx` is the root's `Loopback`.
-pub fn submit(cx: &mut Cx, idx: &Index, c: Call, t: Val, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn submit(cx: &mut Cx, idx: &Index, c: Call, t: Val, to: To) -> Option<Out> with Lowering {
     let on = given(cx, idx, c)[0].cap;
     let w = arg(cx, idx, c, 1, None)?.val;
     let k = arg(cx, idx, c, 2, None)?.val;
@@ -209,12 +195,7 @@ pub fn submit(cx: &mut Cx, idx: &Index, c: Call, t: Val, to: To) -> Option<Out> 
 }
 
 // `map_bytes(f)`: the snapshot of a file that descriptor `f`, opened to be mapped, holds.
-pub fn map_bytes(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn map_bytes(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with Lowering {
     let f = arg(cx, idx, c, 0, None)?.val;
     let n = Val::Slot(slot(8, 8));
     let (p, v) = (reg(), reg());
@@ -224,12 +205,7 @@ pub fn map_bytes(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 }
 
 // `disk_unsynced[lb](who)`, `disk_settle[lb](who, how)` and `disk_lose[lb](f, how)`.
-pub fn disk(cx: &mut Cx, idx: &Index, d: Disk, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn disk(cx: &mut Cx, idx: &Index, d: Disk, c: Call, to: To) -> Option<Out> with Lowering {
     let of = arg(cx, idx, c, 0, None)?.val;
     let r = reg();
     match d {

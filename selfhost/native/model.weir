@@ -8,8 +8,9 @@
 use std::buf::{Buf};
 use std::cmp::{max, min};
 use std::id::{IdMap};
-use native::mir::{Bin, Cast, FunId, Inst, Label, Mir, Reg, Rep, Rmw, Test, Trap, Un};
-use native::mir::{Val, bytes, lane, truth};
+use std::map::{HashMap};
+use native::mir::{Bin, Cast, FunId, Inst, Label, Lane, Mir, Reg, Rep, Rmw, Test, Trap, Un};
+use native::mir::{Val, bytes, lane, traded, truth};
 
 pub struct Word(pub [u64; 8]): copy;
 
@@ -71,6 +72,15 @@ const FIRST: usize = 4096;
 // Where functions are, past all memory, 16 bytes each.
 pub const CODE: u64 = 1 << 32;
 
+// How many bytes the runtime has for the program's blocks.
+const HEAP: u64 = 16384;
+
+// Thrown where the program halts: it says no more.
+pub const HALTS: Str = "the program halts";
+
+// Thrown where the code reads what nothing wrote.
+pub const UNSAID: Str = "a read of what nothing wrote";
+
 // What nothing wrote reads as.
 const JUNK: u8 = 0xA5;
 
@@ -83,8 +93,13 @@ pub struct World {
     pub texts: Buf<u64>,
     // Where what the program itself has starts.
     pub free: u64,
-    // What it told the runtime.
+    // What it told the runtime: a number, or of text the hash of its bytes.
     pub heard: Buf<u64>,
+    // The answers of `coin()`, the first the lowest bit.
+    pub coins: u64,
+    // The storage the runtime has left to give, and what it gave, a size each until it is back.
+    heap: (u64, u64),
+    given: HashMap<u64, u64>,
     // How many more instructions it may run.
     pub left: usize,
     // Whether what it may not do ends it.
@@ -105,6 +120,9 @@ impl World {
             texts: Buf::new(),
             free: u64::from(FIRST),
             heard: Buf::new(),
+            coins: 0,
+            heap: (0, 0),
+            given: HashMap::new(),
             left: 20_000,
             strict,
         };
@@ -131,6 +149,8 @@ impl World {
                 w.write(to, bytes(h.rep).wrap::<u32>(), v.low())
             }
         }
+        let from = w.take(HEAP, 16);
+        w.heap = (from, from + HEAP);
         w
     }
 
@@ -159,7 +179,7 @@ impl World {
         let from = self.place(at, u64::from(n));
         let v = 0u64;
         for k in 0..usize::from(n) {
-            if self.strict && !self.said[from + k] { throw("a read of what nothing wrote") };
+            if self.strict && !self.said[from + k] { throw(UNSAID) };
             v |= u64::from(self.bytes[from + k]) << u64::from(8 * k)
         }
         v
@@ -214,16 +234,69 @@ impl World {
             Val::Text(t) => word(self.texts[t.index()]),
             Val::Global(g) => word(self.globals[g.index()]),
             Val::Fun(f) => word(CODE + 16 * u64::from(f.0)),
+            Val::Undef => if self.strict { throw(UNSAID) } else { word(u64::from(JUNK)) },
             _ => throw("no constant"),
         }
     }
 
-    // What the runtime does for the functions a drawn program calls.
-    pub fn told(&mut self, name: Str, args: &[u64]) with Alloc, Panic, Throw<Str> {
+    // What the runtime does for the functions a drawn program calls, and what each answers.
+    pub fn told(&mut self, name: &[u8], args: &[u64]) -> Option<u64> with Alloc, Panic, Throw<Str> {
         match name {
-            "out_int" | "out_uint" => self.heard.push(args[0]),
+            b"out_int" | b"out_uint" | b"out_bool" | b"out_char" => self.heard.push(args[0]),
+            b"out_unit" => self.heard.push(0),
+            // A text's length is before its bytes.
+            b"event" | b"out_str" | b"out_tag" | b"unwind" | b"stderr" | b"signal" => {
+                let n = self.read(args[0] - 8, 8);
+                self.text(args[0], n);
+                if name == b"unwind" { throw(HALTS) }
+            },
+            b"event_bytes" | b"stdout" | b"stderr_bytes" => self.text(args[0], args[1]),
+            b"coin" => {
+                let c = self.coins & 1;
+                self.coins >>= 1;
+                return Some(c)
+            },
+            b"heap_alloc" => return Some(self.gives(args[0], args[1])),
+            b"heap_realloc" => {
+                let was = self.given.get(&args[0]).copied() ?? throw(
+                    "storage that is not the heap's",
+                );
+                let to = self.gives(args[2], args[3]);
+                self.copy(to, args[0], was.min(args[2]));
+                self.freed(args[0]);
+                return Some(to)
+            },
+            b"heap_free" => self.freed(args[0]),
+            b"halt" | b"fatal" | b"fatal_bounds" | b"fatal_detail" => throw(HALTS),
+            b"confine" => (),
             _ => throw("a function of the runtime no test draws"),
-        }
+        };
+        None
+    }
+
+    fn text(&mut self, at: u64, n: u64) with Alloc, Panic, Throw<Str> {
+        let h: u64 = 0xcbf29ce484222325;
+        for k in 0..n { h = (h ^ self.read(at + k, 1)) *% 0x100000001b3 };
+        self.heard.push(h)
+    }
+
+    fn gives(&mut self, size: u64, align: u64) -> u64 with Alloc, Panic, Throw<Str> {
+        let at = aligned(self.heap.0, align.max(16));
+        if self.heap.1 < at + size { throw("more storage than there is") };
+        self.heap.0 = at + size;
+        self.given.insert(at, size);
+        at
+    }
+
+    // Storage that is back is junk, so what still reads it is found.
+    fn freed(&mut self, at: u64) with Alloc, Panic, Throw<Str> {
+        let n = self.given.remove(&at) ?? throw("storage that is not the heap's");
+        self.blank(at, n)
+    }
+
+    // How many blocks of the heap are not back.
+    pub fn kept(&self) -> usize {
+        self.given.len()
     }
 }
 
@@ -494,19 +567,19 @@ pub fn exchanged(how: Rmw, r: Rep, a: u64, b: u64) -> u64 with Panic, Throw<Str>
 // each.
 fn lanes(r: Rep) -> (u32, u32) {
     match r {
-        Lanes(n, w) | Reals(n, w) => (n, w),
-        Truths(n, _) => (n, 1),
+        Rep::Vector(Lane::Truth, n, _) => (u32::from(n), 1),
+        Rep::Vector(_, _, _) => native::mir::lanes(r),
         _ => (1, bits(r)),
     }
 }
 
 fn is_vector(r: Rep) -> Bool {
-    r is Lanes(_, _) | Reals(_, _) | Truths(_, _)
+    r is Rep::Vector(_, _, _)
 }
 
 // How a lane of `r` is held.
 fn one(r: Rep) -> Rep with Panic {
-    if r is Truths(_, _) { I1 } else { lane(r) }
+    if r is Rep::Vector(Lane::Truth, _, _) { I1 } else { lane(r) }
 }
 
 fn binary_all(o: Bin, r: Rep, a: Word, b: Word) -> Word with Panic, Throw<Str> {
@@ -628,7 +701,8 @@ fn loaded(w: &World, r: Rep, at: u64) -> Word with Panic, Throw<Str> {
             v.0[1] = w.read(at + 8, 8);
             v
         },
-        Truths(n, b) => {
+        Rep::Vector(Lane::Truth, _, _) => {
+            let (n, b) = native::mir::lanes(r);
             let v = NOTHING;
             for k in 0..n {
                 let x = w.read(at + u64::from(k * b / 8), b / 8);
@@ -637,7 +711,8 @@ fn loaded(w: &World, r: Rep, at: u64) -> Word with Panic, Throw<Str> {
             };
             v
         },
-        Lanes(n, b) | Reals(n, b) => {
+        Rep::Vector(_, _, _) => {
+            let (n, b) = lanes(r);
             let v = NOTHING;
             for k in 0..n { v.put(k, b, w.read(at + u64::from(k * b / 8), b / 8)) };
             v
@@ -656,11 +731,18 @@ fn stored(w: &mut World, r: Rep, at: u64, v: Word) with Panic, Throw<Str> {
             w.write(at, 8, v.0[0]);
             w.write(at + 8, 8, v.0[1])
         },
-        Truths(n, b) => for k in 0..n {
-            w.write(at + u64::from(k * b / 8), b / 8, if v.lane(k, 1) == 1 { u64::MAX } else { 0 })
-        },
-        Lanes(n, b) | Reals(n, b) => for k in 0..n {
-            w.write(at + u64::from(k * b / 8), b / 8, v.lane(k, b))
+        Rep::Vector(of, _, _) => {
+            let (n, b) = native::mir::lanes(r);
+            for k in 0..n {
+                let x = if !(of is Truth) {
+                    v.lane(k, b)
+                } else if v.lane(k, 1) == 1 {
+                    u64::MAX
+                } else {
+                    0
+                };
+                w.write(at + u64::from(k * b / 8), b / 8, x)
+            }
         },
         _ => w.write(at, bytes(r).wrap::<u32>(), v.low()),
     }
@@ -731,15 +813,27 @@ pub fn run(m: &Mir, w: &mut World, f: FunId, args: &[Word], floor: u64) -> Answe
                 };
                 continue
             },
-            Inst::Runtime(_, h, row) => {
+            // A function of its first word, as a continuation's header has it.
+            Inst::CallAt(u, g, k, how) => {
+                let at = e.low(w, g, Rep::Ptr);
+                if at < CODE { throw("a call of what is no function") };
+                let given = [word(e.low(w, k, Rep::Ptr)), word(e.low(w, how, I64))];
+                let a = run(m, w, FunId(((at - CODE) / 16).wrap::<u32>()), &given, top);
+                e.regs.insert(u, word(a.unwind));
+                continue
+            },
+            Inst::Runtime(v, h, row) => {
                 let given: Buf<u64> = Buf::new();
                 for &x in row.of(&m.args) { given.push(e.low(w, x, I64)) };
-                w.told(h.sig().name, &given);
+                let a = w.told(h.sig().name.as_bytes(), &given);
+                if let (Some(v), Some(a)) = (v, a) {
+                    e.regs.insert(v, word(a));
+                };
                 continue
             },
             _ => {
                 effect(w, &e, i);
-                let (d, o) = made(w, &e, i);
+                let (d, o) = made(m, w, &e, i);
                 let (x, y) = native::mir::written(&i);
                 if let Some(x) = x {
                     e.regs.insert(x, d);
@@ -775,7 +869,7 @@ fn effect(w: &mut World, e: &Frame, i: Inst) with Panic, Throw<Str> {
 }
 
 // What `i` writes in its registers.
-fn made(w: &mut World, e: &Frame, i: Inst) -> (Word, Word) with Panic, Throw<Str> {
+fn made(m: &Mir, w: &mut World, e: &Frame, i: Inst) -> (Word, Word) with Panic, Throw<Str> {
     let v = match i {
         Inst::Load(_, r, p, _) | Inst::LoadAtomic(_, r, p, _) => loaded(
             w,
@@ -786,7 +880,7 @@ fn made(w: &mut World, e: &Frame, i: Inst) -> (Word, Word) with Panic, Throw<Str
             word(e.low(w, p, Rep::Ptr) +% e.low(w, k, I64) *% s)
         },
         Inst::Bin(_, o, r, a, b) => {
-            let row = if o is Bin::Lookup16 { Rep::Lanes(16, 8) } else { r };
+            let row = if o is Bin::Lookup16 { Rep::Vector(Lane::Int, 16, 8) } else { r };
             let (a, b) = (e.value(w, a, r), e.value(w, b, row));
             if is_vector(r) { binary_all(o, r, a, b) } else { word(binary(o, r, a.low(), b.low())) }
         },
@@ -853,7 +947,8 @@ fn made(w: &mut World, e: &Frame, i: Inst) -> (Word, Word) with Panic, Throw<Str
             stored(w, r, at, word(next));
             was
         },
-        Inst::Trade { rep, cell, old, next, .. } => {
+        Inst::Trade { rep, of, .. } => {
+            let [cell, old, next] = traded(of.of(&m.args));
             let (at, old, next) = (e.low(w, cell, Rep::Ptr), e.low(w, old, rep), e.low(
                 w,
                 next,
@@ -877,7 +972,11 @@ fn made(w: &mut World, e: &Frame, i: Inst) -> (Word, Word) with Panic, Throw<Str
         | Inst::Move(_, _, _)
         | Inst::Fill(_, _, _)
         | Inst::Fence(_, _)
-        | Inst::Prefetch(_, _) => NOTHING,
+        | Inst::Prefetch(_, _)
+        // What `native::frame` alone reads.
+        | Inst::Fresh(_)
+        | Inst::Lent(_, _)
+        | Inst::Over(_, _, _) => NOTHING,
         _ => throw("a form no finished program has"),
     };
     (v, NOTHING)

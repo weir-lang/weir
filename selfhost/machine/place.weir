@@ -125,6 +125,8 @@ pub struct Plan {
     vars: Vars,
     // Where each slot starts on the frame.
     slots: Buf<u32>,
+    // Those there, by how large each is.
+    sized: Buf<(u32, u32)>,
     // The frame's bytes and alignment.
     pub size: u32,
     pub align: u32,
@@ -247,6 +249,7 @@ impl Plan {
             moves: Buf::new(),
             touched: Buf::new(),
             slots: Buf::new(),
+            sized: Buf::new(),
             size: 0,
             align: 16,
             bare: false,
@@ -500,14 +503,17 @@ impl Plan {
             if 0 < self.lives[n].uses { self.homes[n] = self.shared(n) }
         }
         self.open_windows(m, f);
+        self.lay(m, f);
         let calls = !self.bare;
         self.calling = calls;
         let pushed = self.kept.count_ones() * 8;
         self.bare &= self.size + pushed + taken.words == 0;
         // The stack is aligned to 16 bytes at a call: a multiple of it, less what is pushed, where
-        // to go back to among it.
+        // to go back to among it; and where an array lies there, whose address shows it.
         let pushed = pushed + (if self.anchored { 0 } else { self.regs.pushed });
-        if calls || self.anchored { self.size = up(self.size + pushed, 16) - pushed };
+        if calls || self.anchored || 16 <= self.size {
+            self.size = up(self.size + pushed, 16) - pushed
+        };
         self.low = if calls || self.anchored || self.regs.below < self.size { self.size } else { 0 }
     }
 
@@ -738,25 +744,34 @@ impl Plan {
         }
     }
 
-    // Lays out the slots past what is there.
+    // Finds which slots are memory, and how the frame is aligned for them.
     fn settle(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
         self.slots.clear();
+        self.sized.clear();
         if answers_apart(f.ret) {
             self.result = self.size;
             self.size += 8
         };
         for s in f.slots.of(&m.slots), k in 0u32.. {
-            if !self.vars.is_memory(Slot(k)) {
-                self.slots.push(0);
-                continue
-            };
+            self.slots.push(0);
+            if !self.vars.is_memory(Slot(k)) { continue };
             let align = u32::try_from(s.align).expect("a slot's alignment");
             self.align = max(self.align, align);
-            // As C aligns an array of 16 bytes or more, which `ptr_align_offset` of one shows.
-            let at = up(self.size, max(align, if 16 <= s.size { 16 } else { 1 }));
-            self.slots.push(at);
-            self.size = at + u32::try_from(s.size).expect("a slot below 4 GB")
+            self.sized.push((u32::try_from(s.size).expect("a slot below 4 GB"), k))
         }
+    }
+
+    // Lays out the slots past the values, the smallest first: what is read most is then where an
+    // instruction says it in a byte.
+    fn lay(&mut self, m: &Mir, f: Fun) with Panic {
+        self.sized.sort_unstable();
+        for &(size, k) in &self.sized {
+            let align = f.slots.of(&m.slots)[usize::from(k)].align.wrap::<u32>();
+            // As C aligns an array of 16 bytes or more, which `ptr_align_offset` of one shows.
+            let at = up(self.size, max(align, if 16 <= size { 16 } else { 1 }));
+            self.slots[usize::from(k)] = at;
+            self.size = at + size
+        };
         self.size = up(self.size, 8)
     }
 
@@ -1467,9 +1482,7 @@ impl Plan {
                 self.framed(life, 1)
             },
             // One that a register holds is written there whole.
-            Rep::Lanes(_, _) | Rep::Reals(_, _) | Rep::Truths(_, _) => {
-                self.framed(life, class(max(bytes(life.rep), 16)))
-            },
+            Rep::Vector(_, _, _) => { self.framed(life, class(max(bytes(life.rep), 16))) },
             _ => {
                 // The register it goes to is as good as the one it comes from, but where another
                 // value is to have it, and that is not known.

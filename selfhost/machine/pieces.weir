@@ -1,0 +1,288 @@
+// What a program is linked of: the parts of its files, one that may be cut at its symbols in as many
+// pieces, each taken where something asks for it, and of those that are alike one.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, Hasher, max};
+use std::map::{HashMap};
+use machine::elf::{EACH};
+use machine::input::{COMMON, FINI_ARRAY, File, INIT_ARRAY, NOBITS, NOTE, PREINIT_ARRAY, Part, RELA};
+use machine::rooms::{Class};
+
+pub struct Piece: forget copy {
+    // The file, its part, and which bytes of that.
+    pub file: usize,
+    pub part: usize,
+    pub from: usize,
+    pub size: usize,
+    pub align: usize,
+    pub class: Class,
+    // The part that holds its relocations and which rows of that are its.
+    pub fixes: Part,
+    pub first: usize,
+    pub last: usize,
+    // Whether nothing tells it from another that has the same in it.
+    pub alike: Bool,
+    pub reached: Bool,
+    // The piece that is there for it, itself but where two are one; and where in its class that is.
+    pub same: u32,
+    pub at: usize,
+}
+
+// What a symbol of a file stands for.
+pub enum Meant: forget copy {
+    // Of a part left out, or a weak one nobody defines: the address 0.
+    Nothing,
+    // So many bytes into a piece.
+    Here(u32, usize),
+    Fixed(u64),
+    // Where a class starts, or ends.
+    Edge(Class, Bool),
+    // The first or the last byte of the pieces whose parts have the name of this row.
+    Around(u32, Bool),
+    // A symbol of a library, by its row.
+    Import(u32),
+}
+
+// What is given memory that a part is of, and which class it goes in.
+fn class(f: File, p: Part) -> Option<Class> with Panic {
+    if p.flags & 2 == 0 || p.sort == NOTE { return None };
+    let name = f.part_name(p);
+    if name == b".eh_frame" { return None };
+    let zero = p.sort == NOBITS;
+    if p.flags & 0x400 != 0 { return Some(if zero { ThreadZero } else { Class::Thread }) };
+    match p.sort {
+        INIT_ARRAY => return Some(Init),
+        FINI_ARRAY => return Some(Fini),
+        PREINIT_ARRAY => return Some(First),
+        _ => (),
+    };
+    if p.flags & 4 != 0 { return Some(Run) };
+    if zero { return Some(Zero) };
+    if p.flags & 1 == 0 { return Some(Constant) };
+    Some(if name.starts_with(b".data.rel.ro") { Class::Fixed } else { Data })
+}
+
+const NO_PART: Part = Part::none();
+
+// Whether the part numbered `n` may be cut.
+fn is_parted(f: File, n: usize) -> Bool with Panic {
+    let p = f.part(n);
+    p.flags & 2 != 0 && f.part_name(p).ends_with(EACH)
+}
+
+// Appends the pieces of `f`, the file numbered `file`, but of the parts in `without`; the number of
+// the first piece of each part, and at the end that of the next file's.
+pub fn cut(f: File, file: usize, without: &[usize], pieces: &mut Buf<Piece>) -> Buf<u32> with
+    Alloc,
+    Panic,
+{
+    let rows: Buf<u32> = Buf::with_capacity(f.parts() + 1);
+    // Where the symbols of the parts to cut are, how long, and what each is aligned to.
+    let cuts: Buf<(usize, usize, usize, usize)> = Buf::new();
+    if (0..f.parts()).iter().any(|n| is_parted(f, n)) {
+        for n in 0..f.count().0 {
+            let e = f.entry(n);
+            if 0 < e.section < f.parts() && is_parted(f, e.section) {
+                let (from, size) = (e.value.wrap::<usize>(), e.size.wrap::<usize>());
+                cuts.push((e.section, from, size, 1 << e.align))
+            }
+        };
+        cuts.sort()
+    };
+    let next = 0usize;
+    for part in 0..f.parts() {
+        let p = f.part(part);
+        rows.push(count(pieces));
+        while next < cuts.len() && cuts[next].0 < part { next += 1 };
+        let class = class(f, p) ?? continue;
+        if without.contains(&part) { continue };
+        let whole = part_piece(file, part, p, class);
+        if next == cuts.len() || cuts[next].0 != part {
+            pieces.push(Piece { same: count(pieces), ..whole });
+            continue
+        };
+        let alike = class is Run | Constant | Class::Fixed;
+        while next < cuts.len() && cuts[next].0 == part {
+            let (_, from, size, align) = cuts[next];
+            next += 1;
+            // Two names of one place, the longer last.
+            while next < cuts.len() && cuts[next].0 == part && cuts[next].1 == from {
+                size = cuts[next].2;
+                align = max(align, cuts[next].3);
+                next += 1
+            };
+            pieces.push(Piece { from, size, align, alike, same: count(pieces), ..whole })
+        }
+    };
+    rows.push(count(pieces));
+    for n in 0..f.parts() {
+        let p = f.part(n);
+        if p.sort != RELA || f.parts() <= p.info { continue };
+        let (k, end) = (usize::from(rows[p.info]), usize::from(rows[p.info + 1]));
+        if k == end { continue };
+        let rows = p.size / 24;
+        if k + 1 == end {
+            pieces[k].fixes = p;
+            pieces[k].last = rows;
+            continue
+        };
+        // They are in the order of the bytes, as the pieces are.
+        let n = 0;
+        for k in k..end {
+            let x = &mut pieces[k];
+            x.fixes = p;
+            x.first = n;
+            while n < rows && f.fix(p, n).at < x.from + x.size { n += 1 };
+            x.last = n
+        }
+    };
+    rows
+}
+
+fn count(pieces: &Buf<Piece>) -> u32 {
+    pieces.len().wrap::<u32>()
+}
+
+// The whole of `p`, which is `part` of the file numbered `file`, with no relocations yet.
+pub fn part_piece(file: usize, part: usize, p: Part, class: Class) -> Piece {
+    Piece {
+        file,
+        part,
+        from: 0,
+        size: p.size,
+        align: max(p.align, 1),
+        class,
+        fixes: NO_PART,
+        first: 0,
+        last: 0,
+        alike: false,
+        // What runs before and after `main` nobody asks for by a name, and what says so of itself.
+        reached: class is First | Init | Fini || p.flags & 0x20_0000 != 0,
+        same: 0,
+        at: 0,
+    }
+}
+
+// A piece of the zeros that files share room for under one name.
+pub fn common(file: usize, size: usize, align: usize, same: u32) -> Piece {
+    Piece { size, align, same, reached: true, ..part_piece(file, COMMON, NO_PART, Zero) }
+}
+
+// The piece of a file, whose parts' are numbered as `rows` say, that has byte `at` of `part`, and how
+// far into it that is.
+pub fn found(pieces: &[Piece], rows: &[u32], part: usize, at: usize) -> Option<(u32, usize)> with
+    Panic,
+{
+    if rows.len() <= part + 1 { return None };
+    let (first, end) = (rows[part], rows[part + 1]);
+    if first == end { return None };
+    let n = first;
+    if first + 1 != end {
+        let of = &pieces[first..end];
+        n = first + of.partition_point(|x| x.from <= at).wrap::<u32>().saturating_sub(1)
+    };
+    Some((n, at - pieces[n].from))
+}
+
+// The bytes of `x`.
+pub fn bytes(f: File, x: Piece) -> &[u8] with Panic {
+    let at = f.part(x.part).at + x.from;
+    &f.bytes[at..at + x.size]
+}
+
+// Has one piece stand for all that have the same in them: the same bytes, and at the same places the
+// addresses of the same. `meant`: what the symbols of each file stand for.
+//
+// All that might be alike are taken to be until something tells them apart, so functions that call
+// each other, or themselves, are found alike too.
+pub fn fold(files: &[File], pieces: &mut Buf<Piece>, meant: &[Buf<Meant>]) with Alloc, Panic {
+    let among: Buf<u32> = Buf::new();
+    // What is known of each: those that differ in it are not the same.
+    let known: Buf<u64> = Buf::with_capacity(pieces.len());
+    for &x in &*pieces, n in 0u32.. {
+        if !x.reached || !x.alike {
+            known.push(u64::from(n));
+            continue
+        };
+        among.push(n);
+        let h = Hasher::new();
+        h.write_bytes(bytes(files[x.file], x));
+        x.class.hash(&mut h);
+        for k in x.first..x.last {
+            let f = files[x.file].fix(x.fixes, k);
+            h.write_usize(f.at - x.from);
+            h.write_u32(f.kind);
+            h.write_u64(f.addend.wrap::<u64>());
+            match meant[x.file][f.symbol] {
+                Here(_, at) => h.write_usize(at),
+                m => m.hash(&mut h),
+            }
+        };
+        known.push(h.finish())
+    };
+    let kinds = 0usize;
+    loop {
+        let seen: HashMap<u64, u32> = HashMap::with_capacity(among.len());
+        for &n in &among {
+            seen.insert(known[n], n);
+        };
+        if seen.len() == kinds { break };
+        kinds = seen.len();
+        let next: Buf<u64> = Buf::with_capacity(among.len());
+        for &n in &among {
+            let x = pieces[n];
+            let h = Hasher::with_seed(known[n]);
+            for k in x.first..x.last {
+                if let Here(to, _) = meant[x.file][files[x.file].fix(x.fixes, k).symbol] {
+                    h.write_u64(known[to])
+                }
+            };
+            next.push(h.finish())
+        };
+        for &n in &among, &h in &next { known[n] = h }
+    };
+    let first: HashMap<u64, u32> = HashMap::with_capacity(kinds);
+    let folds: Buf<(u32, u32)> = Buf::new();
+    for &n in &among {
+        let to = *first.get_or_insert(known[n], n);
+        if to == n { continue };
+        // Two that are not alike and have one number are as good as never met: then all stay.
+        if !is_alike(files, pieces, meant, &known, n, to) { return };
+        folds.push((n, to))
+    };
+    for &(n, to) in &folds {
+        pieces[n].same = to;
+        pieces[to].align = max(pieces[to].align, pieces[n].align)
+    }
+}
+
+// Whether the pieces `a` and `b` have the same in them, where those of one number in `known` do.
+fn is_alike(
+    files: &[File],
+    pieces: &Buf<Piece>,
+    meant: &[Buf<Meant>],
+    known: &[u64],
+    a: u32,
+    b: u32,
+) -> Bool with Panic {
+    let (x, y) = (pieces[a], pieces[b]);
+    if x.class != y.class || x.last - x.first != y.last - y.first { return false };
+    if bytes(files[x.file], x) != bytes(files[y.file], y) { return false };
+    for k in 0..x.last - x.first {
+        let (f, g) = (files[x.file].fix(x.fixes, x.first + k), files[y.file].fix(
+            y.fixes,
+            y.first + k,
+        ));
+        if f.at - x.from != g.at - y.from || f.kind != g.kind || f.addend != g.addend {
+            return false
+        };
+        let is = match (meant[x.file][f.symbol], meant[y.file][g.symbol]) {
+            (Here(p, i), Here(q, j)) => i == j && known[p] == known[q],
+            (m, n) => m == n,
+        };
+        if !is { return false }
+    };
+    true
+}
+
+impl Eq for Meant = DeriveEq;
+impl Hash for Meant = DeriveHash;

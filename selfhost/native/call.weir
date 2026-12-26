@@ -22,8 +22,7 @@ use native::with::{answer, serve, op_env, raise_to};
 use native::suspend::{ask};
 use native::expr::{Out, To, DEAD, expr, callback_at, literal_of, read_at, deliver, through};
 use native::expr::{written_at};
-use native::mir::{Code, Val, Rep, Inst as Do, FunId, Until, load};
-use refuse::{Refuse};
+use native::mir::{Code, FunId, Inst as Do, Lowering, Rep, Until, Val, load};
 
 // `b` as the code being lowered passes it on or performs on it. A `Panic` of the root's has where the
 // program's own code did so for its word; std's and the prelude's hand on the one they were given,
@@ -63,10 +62,7 @@ pub fn capability(cx: &mut Cx, idx: &Index, c: CapUse) -> Bound with Alloc, Pani
 // Calls function `f` with `args` in the convention's order, whose result of type `ret` goes to
 // `to`; an unwind it answers goes on from here.
 pub fn invoke(cx: &mut Cx, idx: &Index, f: FunId, args: &[Val], ret: TyId, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let all: Buf<Val> = Buf::new();
     let big = in_memory(cx, idx, ret);
@@ -95,10 +91,7 @@ pub fn invoke(cx: &mut Cx, idx: &Index, f: FunId, args: &[Val], ret: TyId, to: T
 // The operand `e` of a call or perform, and which literal it is when it is a callback, whose
 // value is its environment.
 fn argument(cx: &mut Cx, idx: &Index, e: ExprId, want: TyId) -> (Out, Option<ClosureAt>) with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     if let Some(l) = callback_at(cx, idx, e) {
         return (Out { ty: l.ty, val: load(Rep::Ptr, l.at, 8) }, l.closure)
@@ -114,10 +107,7 @@ fn argument(cx: &mut Cx, idx: &Index, e: ExprId, want: TyId) -> (Out, Option<Clo
 // `f<τ̄>[c̄](ā)`. What the arguments and capabilities are says what the call left out, and the
 // regions, which no call writes.
 pub fn call(cx: &mut Cx, idx: &Index, f: FnId, c: Call, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let decl = idx.fun(f);
     let b = Binds::new(usize::from(decl.generics.types), usize::from(decl.generics.regions));
@@ -170,12 +160,7 @@ pub fn call(cx: &mut Cx, idx: &Index, f: FnId, c: Call, want: Option<TyId>, to: 
 }
 
 // `f[c̄](ā)` of a callback parameter or a closure's local.
-pub fn callback(cx: &mut Cx, idx: &Index, f: VarId, c: Call, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn callback(cx: &mut Cx, idx: &Index, f: VarId, c: Call, to: To) -> Out with Lowering {
     let l = cx.local(f);
     let Some(at) = l.closure else { return call_boxed(cx, idx, l, c, to) };
     let i = cx.insts.closure_of(at);
@@ -211,12 +196,7 @@ pub fn callback(cx: &mut Cx, idx: &Index, f: VarId, c: Call, to: To) -> Out with
 }
 
 // `c.op(ā)`.
-pub fn perform(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn perform(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with Lowering {
     let c = own_effect(cx, idx, cx.cap(p.cap));
     if c.cap == Cap::Root(Root::Lock) { return locked(cx, idx, p, to) };
     let c = cited(cx, idx, c);
@@ -254,10 +234,7 @@ pub fn perform(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with
 
 // `c.op(ā)` on operands already lowered, none of them a callback.
 pub fn perform_on(cx: &mut Cx, idx: &Index, c: Bound, op: Name, args: &[Val], to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let c = own_effect(cx, idx, c);
     performed(cx, idx, c, op, args, List(0), to)
@@ -280,7 +257,7 @@ fn performed(
     args: &[Val],
     fns: List<ClosureAt>,
     to: To,
-) -> Out with Alloc, Panic, Code, Refuse {
+) -> Out with Lowering {
     let Some((n, decl)) = idx.op_at(c.effect.effect, op) else {
         cx.refuse(idx, "a perform of no op of its effect:", op)
     };
@@ -309,12 +286,7 @@ fn performed(
 }
 
 // The variant of `IsaLevel`, `ty`, that code given `f` runs at.
-fn level(cx: &mut Cx, idx: &Index, f: Features, ty: TyId, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn level(cx: &mut Cx, idx: &Index, f: Features, ty: TyId, to: To) -> Out with Lowering {
     let l = cx.layout(idx, ty);
     let at = match to {
         At(p) => p,
@@ -325,7 +297,7 @@ fn level(cx: &mut Cx, idx: &Index, f: Features, ty: TyId, to: To) -> Out with
 }
 
 // `c.panic(m)` of the `Panic` a built-in was given, `m` a literal.
-pub fn panic(cx: &mut Cx, idx: &Index, c: Bound, m: Str) with Alloc, Panic, Code, Refuse {
+pub fn panic(cx: &mut Cx, idx: &Index, c: Bound, m: Str) with Lowering {
     let Some(op) = idx.known(b"panic") else { Panic.panic("the prelude declares `Panic`") };
     let t = Val::Text(text(m.as_bytes()));
     perform_on(cx, idx, c, op, &[t], To::Value);
@@ -333,10 +305,7 @@ pub fn panic(cx: &mut Cx, idx: &Index, c: Bound, m: Str) with Alloc, Panic, Code
 
 // Runs the canonical abort consumer of the local `v`'s type on it.
 pub fn consume(cx: &mut Cx, idx: &Index, v: VarId, given: Span<CapUse>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let l = cx.local(v);
     let (ty, at) = match cx.types.get(l.ty) {

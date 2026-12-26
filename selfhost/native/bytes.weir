@@ -13,9 +13,8 @@ use native::expr::{Out, To, DEAD, deliver, read_at};
 use native::root::{str_len};
 use native::value::{arg, arg_id, view_arg, type_arg, panic_of, trap_if, trap_bounds, if_some, some};
 use native::value::{store, room_for, unit, count_to, next_turn};
-use native::mir::{Code, Val, Rep, Bin, Un, Test, Cast, Inst as Do, load, within, bin, un, test};
+use native::mir::{Bin, Cast, Code, Inst as Do, Lane, Lowering, Rep, Test, Un, Val, bin, load, test, un, within};
 use native::mir::{cast, pair};
-use refuse::{Refuse};
 
 fn above(a: Val, b: Val) -> Val with Code {
     test(Test::LtU, Rep::I64, b, a)
@@ -26,30 +25,15 @@ fn byte(p: Val, i: Val) -> Val with Code {
 }
 
 // Operand `i` of type `t`.
-fn typed(cx: &mut Cx, idx: &Index, c: Call, i: usize, t: TyId) -> Option<Val> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn typed(cx: &mut Cx, idx: &Index, c: Call, i: usize, t: TyId) -> Option<Val> with Lowering {
     Some(arg(cx, idx, c, i, Some(t))?.val)
 }
 
-pub fn view(cx: &mut Cx, idx: &Index, o: View, c: Call, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn view(cx: &mut Cx, idx: &Index, o: View, c: Call, to: To) -> Out with Lowering {
     view_op(cx, idx, o, c, to) ?? DEAD
 }
 
-fn view_op(cx: &mut Cx, idx: &Index, o: View, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn view_op(cx: &mut Cx, idx: &Index, o: View, c: Call, to: To) -> Option<Out> with Lowering {
     let p = panic_of(cx, idx, c);
     let (at, n) = match o {
         View::StrLen | View::StrByte | View::StrBytes => {
@@ -143,21 +127,11 @@ fn view_op(cx: &mut Cx, idx: &Index, o: View, c: Call, to: To) -> Option<Out> wi
     })
 }
 
-pub fn word(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+pub fn word(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Out with Lowering {
     word_op(cx, idx, o, c, to) ?? DEAD
 }
 
-fn word_op(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn word_op(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Option<Out> with Lowering {
     let (big, stores, on_str) = match o {
         Word::LoadLe => (false, false, false),
         Word::LoadBe => (true, false, false),
@@ -193,7 +167,7 @@ fn word_op(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Option<Out> wi
     let swap = big && 1 < one;
     // Only integers' bytes are swapped.
     let raw = match l.rep {
-        Rep::Reals(n, w) if swap => Rep::Lanes(n, w),
+        Rep::Vector(Lane::Real, n, w) if swap => Rep::Vector(Lane::Int, n, w),
         r => r,
     };
     match stored {
@@ -213,10 +187,7 @@ fn word_op(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Option<Out> wi
 }
 
 pub fn array(cx: &mut Cx, idx: &Index, o: Array, c: Call, want: Option<TyId>, to: To) -> Out with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let r = match o {
         Array::Empty => {
@@ -231,10 +202,7 @@ pub fn array(cx: &mut Cx, idx: &Index, o: Array, c: Call, want: Option<TyId>, to
 
 // `array_repeat(x, n)`.
 fn repeat(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let elem = match want {
         Some(t) => match cx.types.get(t) {
@@ -260,12 +228,7 @@ fn repeat(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Opti
     Some(Out { ty: t, val: at })
 }
 
-fn array_op(cx: &mut Cx, idx: &Index, o: Array, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
-{
+fn array_op(cx: &mut Cx, idx: &Index, o: Array, c: Call, to: To) -> Option<Out> with Lowering {
     let p = panic_of(cx, idx, c);
     let a = arg(cx, idx, c, 0, None)?;
     let of = cx.types.pointee(a.ty).expect("an array built-in takes a borrow");

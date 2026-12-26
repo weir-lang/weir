@@ -13,9 +13,9 @@ use native::insts::{Cap, HandlerAt, HandlerInst, Inst, What, NO_CAPS, NO_FNS};
 use native::lower::{Cx};
 use native::expr::{Out, To, deliver, signed};
 use native::value::{arg, if_some, is_variant, some, unit, SOME};
-use native::mir::{Code, FunId, Import, Means, Rep, Storage, Test, Val, Whose, Cast, Inst as Do};
+use native::mir::{Cast, Code, FunId, Import, Inst as Do, Lowering, Means, Rep, Storage, Test, Val, Whose};
 use native::mir::{cast, first, load, past, second, select, test};
-use refuse::{Refuse, refuse_name};
+use refuse::{Refusing, refuse_name};
 
 // How C takes a value held as `r`, by `mir::param`'s letters.
 fn letter(r: Rep, signed: Bool) -> &[u8] with Panic {
@@ -29,14 +29,12 @@ fn letter(r: Rep, signed: Bool) -> &[u8] with Panic {
         Rep::F64 => b"d",
         Rep::Ptr | Rep::Memory => b"p",
         Rep::View => b"pl",
-        Rep::Lanes(_, _) | Rep::Truths(_, _) | Rep::Reals(_, _) => {
-            Panic.panic("no vector crosses to C")
-        },
+        Rep::Vector(_, _, _) => { Panic.panic("no vector crosses to C") },
     }
 }
 
 // The `Option` of a pointer of type `t` at `p`, as C has it.
-fn nullable(cx: &mut Cx, idx: &Index, t: TyId, p: Val) -> Val with Alloc, Panic, Code, Refuse {
+fn nullable(cx: &mut Cx, idx: &Index, t: TyId, p: Val) -> Val with Lowering {
     cx.layout(idx, t);
     let f = cx.layouts.part(idx, &mut cx.types, t, SOME, 0);
     let there = is_variant(cx, t, SOME, p);
@@ -54,7 +52,7 @@ fn taken(s: &[u8]) -> Bool with Panic {
 
 // Refuses `s`, a C symbol the program names, where it is one of the backend's or of the runtime
 // that is linked beside the program.
-pub fn named(cx: &Cx, s: &[u8], unit: &[u8]) with Alloc, Panic, Refuse {
+pub fn named(cx: &Cx, s: &[u8], unit: &[u8]) with Refusing {
     if taken(s) { refuse_name("a C function by a name of the backend's own,", s, unit) };
     if !cx.library && s.starts_with(b"weir_") {
         refuse_name(
@@ -66,7 +64,7 @@ pub fn named(cx: &Cx, s: &[u8], unit: &[u8]) with Alloc, Panic, Refuse {
 }
 
 // The storage of `d`, a `static`; `None` for a function.
-pub fn kept(cx: &mut Cx, idx: &Index, d: Foreign) -> Option<Means> with Alloc, Panic, Refuse {
+pub fn kept(cx: &mut Cx, idx: &Index, d: Foreign) -> Option<Means> with Refusing {
     let Names::Static { thread, external, named } = d.names else { return None };
     let t = cx.types.pointee(d.ret).expect("a `static` is its address");
     let l = cx.layout(idx, t);
@@ -76,7 +74,7 @@ pub fn kept(cx: &mut Cx, idx: &Index, d: Foreign) -> Option<Means> with Alloc, P
 }
 
 // The address `fn_addr` answers: of the C function `symbol`.
-pub fn address(cx: &Cx, idx: &Index, symbol: &[u8]) -> Val with Alloc, Panic, Code, Refuse {
+pub fn address(cx: &Cx, idx: &Index, symbol: &[u8]) -> Val with Lowering {
     named(cx, symbol, idx.text(cx.here.unit));
     answered(import(symbol, b"", Some(Rep::Ptr), Means::Address))
 }
@@ -90,10 +88,7 @@ fn answered(i: Import) -> Val with Code {
 // The call `c` of the C function `f`, or the address of the `static` it is; `None` where an operand
 // or the call does not come back.
 pub fn foreign(cx: &mut Cx, idx: &Index, f: ForeignId, c: Call, to: To) -> Option<Out> with
-    Alloc,
-    Panic,
-    Code,
-    Refuse,
+    Lowering,
 {
     let d = *idx.foreigns.at(f);
     let symbol = idx.text(d.symbol);
@@ -165,11 +160,7 @@ fn linked(idx: &Index, e: EffectId) -> Option<(HandlerId, Handler)> {
 
 // What the root gives `main` or an export for its effect `e`: a capability of its own, or the effect's linked
 // handler over some, which has no state and, but over the root's `Panic`, no word.
-pub fn supplied(cx: &mut Cx, idx: &Index, e: EffectId, unit: &[u8]) -> Cap with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn supplied(cx: &mut Cx, idx: &Index, e: EffectId, unit: &[u8]) -> Cap with Refusing {
     if let Some(r) = idx.effect(e).root { return Cap::Root(r) };
     let Some((h, decl)) = linked(idx, e) else {
         refuse_name("an effect the root does not handle:", idx.text(idx.effect(e).name), unit)
