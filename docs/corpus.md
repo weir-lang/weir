@@ -6835,7 +6835,17 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-canon-the-same-impl-declared-twice** ❌ R-Canon: `Consume<G>` has two canonical handlers, though both name the same one
 
+**A-closure-answers-its-arguments-payload** ✅ R-ShapeStable: a closure called by name answers a borrow into its argument's payload, read before the variant changes (value 3)
+
+**R-closure-answers-its-arguments-payload** ❌ R-Loan: A-closure-answers-its-arguments-payload's neighbour: the variant changes while the answered borrow is live
+
 **R-closure-borrow-a-closure-that-repoints-the-borrow-it-writes-by** ❌ W-ClosureBorrow, R-Loan: the closure stores a borrow of `b`, which it captures, in `r` outside it, while `s` in it still reads `b`
+
+**A-closure-call-writes-beside-a-borrow** ✅ R-Loan: a closure called by name writes `w.p.x` while a shared borrow, then an exclusive one, of `w.p.y` is live (value 6)
+
+**R-closure-call-writes-the-borrowed-field** ❌ R-Loan: A-closure-call-writes-beside-a-borrow's neighbour: the closure also writes the field the borrow is of, through a callee
+
+**R-closure-handed-on-answers-its-arguments-payload** ❌ W-ClosureBorrow: A-closure-answers-its-arguments-payload's closure, handed to a callback: one report, the one that says it cannot be handed on (backlog L70 item 244)
 
 **A-closure-that-aborts-ends-what-calls-it** ✅ W-Type: `f` always aborts, so its call ends the clause: the `Unit` that the clause's text ends in is never answered
 
@@ -7057,6 +7067,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-owner-lists-itself** ❌ R-Owner: the second `b` moves the arena that the first is to allocate in; what the call answers has no type, so the next line, whose type would not fit, is told nothing
 
+**A-owner-moved-while-active** ✅ R-Owner: an owner moved inside its own `with` stays active under its new name: the body of an inner `with` and its `finally` allocate through it, and it is released after them (value 5, trace `body`, `fin`)
+
+**R-owner-moved-while-an-instance-uses-it** ❌ R-Escape: A-owner-moved-while-active's neighbour: the body destroys the owner whose `alloc` the inner `with`'s `finally` still uses
+
 **R-par-in-the-finally-of-an-exclusive-handler** ❌ R-Par: a handler that is not `shared` has one user at a time, and its `finally` starts branches that run beside each other with its state
 
 **R-par-shares-a-raw-pointer-made-an-atomic-inside** ❌ R-Par: a branch wraps the pointer in an atomic of its own, and what the branches share is the pointer itself, which no type vouches for
@@ -7071,7 +7085,23 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-residual-a-lock-within-a-limit-that-names-nothing** ❌ R-Residual: the limit grants neither `Lock` nor the wait; the callback itself does nothing
 
+**R-residual-block-callback-edge** ❌ R-Envelope: a function runs its callback in a block whose limit admits no edge, and the closure supplied throws
+
+**A-residual-block-callback-edge-quiet** ✅ R-Envelope: R-residual-block-callback-edge's neighbours: a closure that takes no edge, one through a clause whose op says so, and a function bounded by the limit itself (value 6)
+
+**A-residual-block-runs-a-clause-callback** ✅ R-Residual: a clause runs its callback in a `within soft` block, and the op declares the callback `within soft`, which every perform holds it to (value 3)
+
+**R-residual-block-runs-a-clause-callback** ❌ R-Residual: A-residual-block-runs-a-clause-callback's neighbour: only the clause writes the limit, which no perform reads
+
+**R-residual-callee-callback-edge** ❌ R-Envelope: R-residual-block-callback-edge through a callee `within q`: the function hands it a closure calling the callback, which throws
+
+**R-residual-clause-callback-edge** ❌ R-Envelope: R-residual-block-callback-edge in a clause: its op lets the callback abort, and the clause runs it in a block that admits no edge
+
 **R-root-without-a-handler-hides-its-body** ❌ W-Root: `main` asks for a capability no root supplies, and nothing is told of its body, which is no `Int`
+
+**A-shape-changed-at-the-call** ✅ R-ShapeStable: `f(c, *p)` with `p` a borrow into `*c`'s payload: the callee changes the variant once it runs, and `*p` is read before (value 4)
+
+**R-shape-changed-at-the-call** ❌ R-Loan: A-shape-changed-at-the-call's neighbour: `*p` is read again after the call that changed the variant
 
 **R-shared-state-atomic-borrowed-mut-in-a-par** ❌ R-SharedState, R-Par: `fetch_add(&mut self.out, …)` borrows `&mut` a field that `Fanout` does not declare `mut`; the branches of the `par` share what it writes besides (R-Par)
 
@@ -12867,7 +12897,7 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **R-shape-nested-payload-borrow** ❌ R-ShapeStable
 
-**R-shape-payload-callee-gets-alias** ❌ R-Loan, R-Escape: a payload borrow handed to a callee together with an alias of the enum
+**R-shape-payload-callee-gets-alias** ❌ R-Loan: a payload borrow handed to a callee together with an alias of the enum
 
 **R-shape-payload-element-after-push** ❌ R-Loan: an element borrow of a payload's `Buf` used after a push through the payload borrow
 

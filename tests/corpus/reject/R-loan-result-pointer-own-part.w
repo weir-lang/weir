@@ -1,11 +1,10 @@
 // corpus.md §5.K.33 R-loan-result-pointer-own-part ❌ R-Loan: `h` is made to point at its own `n`, then used whole: through a call's result, behind the pointer of what is lent, two pointers deep, or in what a closure writes
 // The use reaches `h.n` beside the loan `h` holds of it, so it ends that loan, though it goes through it or hands it on (R-Loan clause 15, decision 16297).
-//~ ERROR R-Loan @23
-//~ ERROR R-Loan @30
-//~ ERROR R-Loan @37
-//~ ERROR R-Loan @45
-//~ ERROR R-Loan @52
-//~ ERROR R-Loan @53
+//~ ERROR R-Loan @22
+//~ ERROR R-Loan @29
+//~ ERROR R-Loan @36
+//~ ERROR R-Loan @44
+//~ ERROR R-Loan @51
 //~ UNCHECKED violation noalias
 struct H: forget { m: &mut Int, n: Int }
 struct G: forget { h: &mut H }

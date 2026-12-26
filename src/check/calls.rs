@@ -1926,7 +1926,7 @@ impl<'p> Checker<'p> {
         let list = |xs: &[usize]| xs.iter().map(|&x| name(x)).collect::<Vec<_>>().join(", ");
         let common: Vec<usize> = (g.reach.intersection(&w.writes))
             .copied()
-            .filter(|&x| ctx.locals[x].kind != LocalKind::Frame)
+            .filter(|&x| ctx.locals[x].kind != LocalKind::Frame && !ctx.shape_node(x))
             .collect();
         let mut msg = match common.as_slice() {
             [] => format!(
