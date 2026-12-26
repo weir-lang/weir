@@ -3,6 +3,7 @@
 // every operand is brought to a register, its own or one of selection's (`arm64::abi`).
 //
 // What is above a value's own bits in its register or its 8 bytes of frame says nothing.
+use std::cmp::{min};
 use native::mir::{Fun, Mir, Reg, Rep, Rt, Val};
 use machine::object::{Sym};
 use machine::place::{Plan};
@@ -358,8 +359,8 @@ impl Cx {
                 now(bit(a) | bit(b));
                 InTwo(a, b)
             },
-            AlsoReal(x, at, vector) => {
-                load_vec(if vector { 16 } else { 8 }, x, self.frame(at));
+            AlsoReal(x, at, room) => {
+                load_vec(min(room, 16), x, self.frame(at));
                 now(vec_bit(x));
                 InReal(x)
             },
@@ -421,6 +422,25 @@ impl Cx {
                 let by = if let InReal(x) | AlsoReal(x, _, _) = home { x } else { Vec(0) };
                 self.load_real(v, real(r), by);
                 self.put_real(to, by)
+            },
+            Rep::Lanes(_, _) | Rep::Reals(_, _) | Rep::Truths(_, _) => {
+                // One that fills a register, whatever the lanes' width a mask was made of.
+                let by = if let InReal(x) | AlsoReal(x, _, _) = home { x } else { Vec(0) };
+                let from = if let InReal(x) = self.fresh(v) {
+                    x
+                } else {
+                    load_vec(16, by, self.spot(v));
+                    by
+                };
+                match home {
+                    InReal(x) => copy_vec(x, from),
+                    AlsoReal(x, at, _) => {
+                        copy_vec(x, from);
+                        store_vec(16, self.frame(at), x);
+                        now(vec_bit(x))
+                    },
+                    _ => store_vec(16, self.spot(to), from),
+                }
             },
             _ => match home {
                 InGpr(g) => self.load(v, width(r), g),
