@@ -1844,7 +1844,13 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-const-cycle-through-canon** ❌ W-Const: each `const`'s initialiser resolves `canon Eq` to a handler that reads it: at a type it names, through a bound, a nested capability, a derived handler's field
 
+**A-ensure-fact-value-of-canon-with** ✅ R-EnsureFact clause 4: the value of a call that ensures it, answered past the `with` of a canonical handler or of a handler around that, in a payload, an integer or a field
+
 **R-escape-trait-canon-result-beside-param-known** ❌ R-Escape: R-store-trait-canon-result-beside-param with the canonical installation in view, the store in `main`'s block, where `h`'s lent storage gains the borrow and outlives it
+
+**R-footprint-write-by-held-argument** ❌ R-EntryFact × R-Footprint clause 2: `w` hands `s` on in a struct, whose field `set` writes: the call of `w` writes everything of `*s`
+
+**R-footprint-write-through-guarded-value** ❌ R-OverflowFact × R-Footprint clause 2: `grow` writes `s.m` through a borrow of `*s` that an expression under a guard answers, so the call ends the fact on it
 
 **A-forget-finally-capability** ✅ R-Forget clause 2: a handler with a `finally` and no `destruct` is `forget`; its `finally` runs at the `with`'s end all the same
 
@@ -2868,6 +2874,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-arena-under-allocator** ✅ A user allocator in scope binds only its own region; an outer arena stays a region in scope under it
 
+**R-bound-supply-block-given-back** ❌ R-BoundSupply, R-Bound: a clause, and a block, that destroy a box, a count or a boxed closure run the `free` of the capability its block goes back to, which a limit holds as an op performed
+
 **A-box-stored-is-pointer** ✅ R-DropRow: a box stored in an `Rc` cell, a pool node or a tracked arena is a pointer: its holder's `alloc` gets a pointer's layout, and its release frees the box through the `Free` at the destroy site (trace `alloc, 16, alloc, 24, free, free, alloc, 16, alloc, 8, alloc, other, free, free, free, alloc, 16, alloc, other, free, free`)
 
 **R-call-not-callable** ❌ W-Type
@@ -3009,6 +3017,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-region-ref-op-arg-wrapper** ❌ R-RegionRef, W-Name
 
 **R-reinit-copy-forget** ❌ R-Loan Assigning a forgotten copy local does not start a new generation
+
+**R-residual-capability-of-functions-that-call-each-other** ❌ R-Residual: two functions that hand their `Alloc` to each other declare it and perform nothing on it, and a block is charged with it where it calls one
 
 **R-residual-site-not-diverge** ❌ R-Residual
 
@@ -3814,6 +3824,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-entry-fact-forwarded-mut** ✅ R-EntryFact: an `&mut` parameter passed on as a call argument has the callee's footprint
 
+**R-entry-fact-write-by-a-mut-given-back** ❌ R-EntryFact: a call that answers with the `&mut` of a buffer it was handed may give that back, so no fact read through the borrow it was made of holds from there on
+
 **A-enum-drops-bound-payload** ✅ R-DropRow: a generic enum's `T: drops {Lg}` names an effect, which admits `T` in a payload `WithLg<T>` whose struct bound is `drops {Lg}` (value `()`, trace `lg`)
 
 **A-exec-drop-parked-halts** ✅ A `finally` that drops its table while a task is still parked there halts
@@ -3821,6 +3833,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-fact-builtin-arity** ❌ W-Arity: a one-argument `add` is W-Arity, and the `let` binding it takes no fact from it
 
 **A-fact-element-write-keeps-field** ✅ R-EntryFact: a write into element storage keeps a fact on a field read through another borrow
+
+**A-fact-of-a-loop-over-a-states-field** ✅ a borrow of a field of `self`, or behind an `&mut` that one holds, points there: what else the clause writes ends no fact read through it
 
 **A-forget-mutex-box** ✅ `forget` of a `Mutex` leaks what its contents own, so the end-of-run heap sweep does not count the box inside it
 
@@ -11347,6 +11361,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-inst-shared-field** ✅ value 6: R-loan-inst-field-perform's neighbour, an instance whose field is `&Int`
 
+**R-loan-lent-through-a-trait-clause** ❌ R-Loan: a trait's clause answers with what a capability of its row lends, so the answer holds what that one's fields borrow after the canonical installation is over
+
 **A-loan-local-closure-handed-load-copy** ✅ value 0: R-loan-local-closure-handed-store-copy with `load_le` reading through a reborrow `q = &*(*hh).r` of the payload's `&mut` in the closure (hole 7379)
 
 **R-loan-local-closure-handed-store-copy** ❌ W-Type, R-Loan: a closure handed to `run0` copies the `&mut` in the payload of a handle made in `main`, `x = &b`, and `store_le` writes through the copy; `main` reads through `x` after (hole 7379)
@@ -14277,6 +14293,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-entry-core-wrapping-paren-rhs** ❌ R-EntryFact: as R-entry-core-wrapping-paren with only the right operand parenthesised, `need(p.n -% (1usize), p.n)`: the operation's text holds its parentheses whole, so the machine-applicable edit writes `sub_proved(p.n, 1usize)` over it
 
+**R-entry-fact-abort-of-handed-closure** ❌ R-EntryFact: a closure handed on aborts to the `with`, past which `x` is what it was at the abort
+
 **A-entry-fact-after-writer** ✅ R-EntryFact: an argument evaluated after the last argument whose evaluation may write stands for its term where it begins, as after `let` statements binding the earlier ones; a literal, a negative one included, or a `const` stands anywhere (decision 12440)
 
 **R-entry-fact-after-writer-own** ❌ R-EntryFact: an argument evaluated after an argument that writes its own place stands for no term the facts before the writer gave: `set(&mut j)` sets `j` to 9 before `j` is read (decision 12440)
@@ -14299,6 +14317,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-entry-fact-clause-writes-behind-lent** ❌ R-EntryFact: a call given a capability that lends a handle writes the node behind it
 
+**R-entry-fact-closure-body-outer** ❌ R-EntryFact: no fact of the code around a closure holds where its body starts: `i` is 0 where `g` is made and first called, and 9 at its second call
+
 **R-entry-fact-closure-given-cap** ❌ R-EntryFact: a closure given a capability writes what its clause writes
 
 **R-entry-fact-closure-made-before-test** ❌ R-EntryFact, R-OverflowFact: a closure made before the test writes the field through its pointer when a callee calls it
@@ -14306,6 +14326,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **R-entry-fact-conditional-arg-upper** ❌ R-EntryFact: `if a < 10 { a } else { 10 }` passed for `n` in `requires i < n` stands for its lower bounds, and it has none
 
 **A-entry-fact-cycle-requires** ✅ R-EntryFact: a recursive walk with `requires i < a.len` declared: the recursive call entails it under its `if`, and `main`'s call by its constants
+
+**R-entry-fact-field-set-from-match** ❌ R-EntryFact: a view stored from a `match` has the length of the arm's, of which no fact here speaks
 
 **A-entry-fact-instance-writes-after** ✅ R-EntryFact
 
@@ -14336,6 +14358,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **A-entry-fact-variant-arg** ✅ R-EntryFact: a variant or struct literal argument whose values are inert is inert
 
 **R-entry-fact-variant-arg-writes** ❌ R-EntryFact: a variant literal argument holding a call that writes the field the entry fact names is not inert
+
+**R-entry-fact-write-through-loops-value** ❌ R-EntryFact: a borrow that a loop's `break` answers writes what it was taken of
 
 **R-entry-fact-writer-names-nothing** ❌ R-EntryFact: the last argument whose evaluation writes stands for no term, not even the result its callee's `ensures` bounds, so `below(set(&mut j))` is refused where `let t = set(&mut j); below(t)` is not, and a proved built-in's operand alike (decision 12440)
 
@@ -16062,6 +16086,8 @@ End-to-end Core W v2 programs combining sums and `match` (WP2), fixed-width inte
 ### X. Frame allocation (core.md R-FrameAlloc; decisions 352-353)
 
 Every continuation frame whose number is not static comes from a named `Alloc` capability: a task's from its table's backing allocator (`slots[c]()`), a frame of a suspending call cycle from the callee's `Alloc` parameter, a clause frame kept across a non-tail `resume` from the handler's `Δ_inst`. The interpreter keeps frames as data, so only the table cases have a monitor.
+
+**R-bound-supply-frames-of-nested-clauses** ❌ R-BoundSupply: a clause that goes on after its `resume` takes its frame from the handler's first `Alloc`, which a limit that holds a perform on it excludes
 
 #### X.1 Task tables
 

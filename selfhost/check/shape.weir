@@ -7,7 +7,7 @@ use std::id::{BitSet};
 use std::string::{String};
 use ast::{Mutability, Recv};
 use check::canon::{mentions};
-use check::cx::{Cx, LocalId, Self_};
+use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl::{ALL, CapParam, FnId, Lends, Shape, TParam};
 use check::excl::{At, Spot, meet, only, param_at};
 use check::handing;
@@ -130,7 +130,24 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
     if let Fn(f) = c.what {
         // One that holds borrows only by the callee's type parameters is a value it was given.
         let ret = cx.prog.fun(f).ret;
-        if cx.borrows(ret) && !shows_borrow(cx, ret) { return };
+        if cx.borrows(ret) && !shows_borrow(cx, ret) {
+            // It points where that did: an operand it was handed, or what lies where one leads.
+            for &v in vs, i in 0usize.. {
+                if v == NONE { continue };
+                let p = rows(&cx.prog.params, cx.prog.fun(f).params).get(i).map(
+                    |p| p.ty,
+                ) ?? continue;
+                let from = r.live(v);
+                if cx.ty(p) is Ty::Borrow(_, _) { from = r.u.contents(&from) };
+                for h in &from {
+                    let Shape(d) = r.u.web.what(h) else { continue };
+                    if there.contains(Dep(d)) && !leads_on(cx, r, Dep(d), t) {
+                        of.insert(Dep(d));
+                    }
+                }
+            };
+            return marks(cx, r, to, &of)
+        };
         plain = lends_none(cx, f, vs)
     };
     for &v in vs, i in 0usize.. {
@@ -152,6 +169,17 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
             if there.contains(d) && !leads_on(cx, r, d, t) {
                 of.insert(d);
             }
+        }
+    };
+    // What a trait's op gives as a type parameter's value is of no shape seen in a state it may borrow.
+    if let Op(i, _) = c.what && cx.here.trace.insts[i.0].from is Source::Canonical {
+        if !shows_borrow(cx, t) {
+            let seen: BitSet<Dep> = BitSet::new();
+            for d in &of {
+                if r.u.web.what(d) is State(_) { continue };
+                seen.insert(d);
+            };
+            of = seen
         }
     };
     marks(cx, r, to, &of)
