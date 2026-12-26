@@ -4,7 +4,8 @@
 use std::buf::{Buf};
 use std::clone::{Clone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
-use std::id::{BitSet, DeriveId, Id, Interner, ListInterner};
+use std::id::{BitSet, DeriveId, Id, IdMap, Interner, ListInterner, Table};
+use std::map::{HashMap};
 use check::cx::{LocalId};
 use check::origin::{InstId, ValId};
 use table::{List};
@@ -60,6 +61,33 @@ pub enum What: forget copy {
 }
 
 impl What {
+    // Its kind, and which of that it is: what a unit has most of comes first.
+    fn numbered(self) -> (usize, u32) {
+        match self {
+            Made(i) => (0, i),
+            Slot(i) => (1, i),
+            Loan(i) => (2, i),
+            Own => (3, 0),
+            Fields => (3, 1),
+            Shared => (3, 2),
+            What::Region => (3, 3),
+            Captured => (3, 4),
+            Cursors => (3, 5),
+            Inst(i) => (4, i),
+            State(i) => (5, i),
+            Behind(i) => (6, i),
+            Shape(i) => (7, i),
+            Astray(i) => (8, i),
+            Backing(i) => (9, i),
+            Backed(i) => (10, i),
+            Past(i) => (11, i),
+            Tasks(i) => (12, i),
+            Copies(i) => (13, i),
+            Payload(i) => (14, i),
+            Met(i) => (15, i),
+        }
+    }
+
     // Whether it says something of what holds it, and is nothing to borrow.
     pub fn is_mark(self) -> Bool {
         self.is_owner()
@@ -159,9 +187,16 @@ impl Clone for Path {
     }
 }
 
+// Past the locals and values that a unit is judged with: those of its fields and capabilities are numbered
+// from the other end.
+const NUMBERED: u32 = 1 << 16;
+
 // The nodes of a unit and the sets of them.
 pub struct Web {
-    nodes: Interner<Dep, What>,
+    nodes: Table<Dep, What>,
+    // The node of each, by its kind and its number there; in `far` those numbered past `NUMBERED`.
+    known: Buf<IdMap<u32, Dep>>,
+    far: HashMap<What, Dep>,
     held: ListInterner<List<Held>, Held>,
     ends: Interner<EndId, End>,
     pub loans: BitSet<Dep>,
@@ -171,11 +206,31 @@ impl Web {
     pub fn new() -> Web with Alloc, Panic {
         let ends: Interner<EndId, End> = Interner::new();
         ends.id(End { how: How::Moved, row: 0, line: 0 });
-        Web { nodes: Interner::new(), held: ListInterner::new(), ends, loans: BitSet::new() }
+        Web {
+            nodes: Table::new(),
+            known: Buf::new(),
+            far: HashMap::new(),
+            held: ListInterner::new(),
+            ends,
+            loans: BitSet::new(),
+        }
     }
 
     pub fn dep(&mut self, w: What) -> Dep with Alloc, Panic {
-        let d = self.nodes.id(w);
+        let (kind, i) = w.numbered();
+        let found = if i < NUMBERED {
+            self.known[..].get(kind).and_then(|k| k.get(i).copied())
+        } else {
+            self.far.get(&w).copied()
+        };
+        if let Some(d) = found { return d };
+        let d = self.nodes.push(w);
+        if i < NUMBERED {
+            while self.known.len() <= kind { self.known.push(IdMap::new()) };
+            self.known[kind].insert(i, d);
+        } else {
+            self.far.insert(w, d);
+        };
         if w is What::Loan(_) {
             self.loans.insert(d);
         };

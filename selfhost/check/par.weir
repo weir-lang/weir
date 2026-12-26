@@ -1,10 +1,11 @@
 // What the branches of a `par` may do with what is around them, which all of them share on several
 // threads (docs/core.md R-Par). What a callee or a clause does there is not judged, nor what a branch
 // aborts or suspends through.
+use std::buf::{Buf};
 use std::string::{Display, String};
 use ast::{Dispatch, Expr, Policy, Recv};
 use check::cx::{Bound, CapId, Code, Cx, LocalId, Self_, Source};
-use check::decl::{EffectAt, HandlerId, Item};
+use check::decl::{EffectAt, HandlerId, Item, Param};
 use check::nature::{Nature};
 use check::expr::{bare};
 use check::portable;
@@ -88,63 +89,73 @@ fn runs_beside(cx: &mut Cx, h: HandlerId) with Checking {
             ),
         )
     };
-    if r.recv is Recv::Excl {
-        return shares(
-            cx,
-            h,
-            String::from_fmt(
-                f"which `{show::text(cx, r.name)}`, an exclusive receiver, holds and may write meanwhile",
-            ),
-        )
-    };
-    let plain = rows(&cx.prog.params, r.fields).iter().find(|f| f.mutable).copied();
-    for i in 0..r.fields.count() {
-        let f = rows(&cx.prog.params, r.fields)[i];
-        let known = !cx.types.has_params(f.ty) && !cx.types.has_error(f.ty);
-        if known && !cx.portable(f.ty) {
-            shares(
-                cx,
-                h,
-                String::from_fmt(
-                    f"whose field `self.{show::text(cx, f.name)}: {show::ty(cx, f.ty)}` is not portable",
-                ),
-            )
-        }
-    };
-    if let Some(f) = plain {
-        let n = show::text(cx, r.name);
+    for w in &unshared(cx, h) {
         tells(
             Rule::Par,
             cx.at,
-            || state(
+            || w.told(
                 cx,
-                h,
-                f"which `{n}` may write plainly (only through `Atomic`, `Mutex` or `Slots`)",
-            ).note(
-                f.line,
-                f"`{n}` declares `mut {show::text(cx, f.name)}`: its clauses may write its state plainly",
-            ),
-        )
-    } else if portable::writes(cx, r, None) {
-        shares(
-            cx,
-            h,
-            String::from_fmt(
-                f"which holds handles into region storage or a region owner, whose storage or allocator state `{show::text(cx, r.name)}` may write (R-Spawn clause 12, R-Owner clause 12)",
+                f"the branches of `par` run `{show::text(cx, r.name)}`'s clauses and `finally` on several threads, and they share its state, {w.why}",
             ),
         )
     }
 }
 
-// Reports why the branches of a `par` of `h` may not share its state.
-fn shares(cx: &Cx, h: HandlerId, why: String) with Checking {
-    tells(Rule::Par, cx.at, || state(cx, h, &why))
+// Why another thread may not read a handler's state while its code runs (R-SharedState).
+pub struct Unshared {
+    pub why: String,
+    // The field that is written plainly.
+    plain: Option<Param>,
+    of: String,
 }
 
-fn state<T: Display>(cx: &Cx, h: HandlerId, why: &T) -> Told with Alloc, Panic {
-    told(
-        f"the branches of `par` run `{show::text(cx, cx.prog.handler(h).name)}`'s clauses and `finally` on several threads, and they share its state, {why}",
-    )
+impl Unshared {
+    // `text`, with where the handler says so.
+    pub fn told<T: Display>(&self, cx: &Cx, text: &T) -> Told with Alloc, Panic {
+        let t = told(text);
+        let f = self.plain ?? return t;
+        t.note(
+            f.line,
+            f"`{self.of}` declares `mut {show::text(cx, f.name)}`: its clauses may write its state plainly",
+        )
+    }
+}
+
+// The reasons there are for the state of `h`.
+pub fn unshared(cx: &mut Cx, h: HandlerId) -> Buf<Unshared> with Alloc, Panic {
+    let r = cx.prog.handler(h);
+    let out: Buf<Unshared> = Buf::new();
+    let of = String::from_fmt(f"{show::text(cx, r.name)}");
+    if r.recv is Recv::Excl {
+        let why = String::from_fmt(
+            f"which `{of}`, an exclusive receiver, holds and may write meanwhile",
+        );
+        out.push(Unshared { why, plain: None, of });
+        return out
+    };
+    for i in 0..r.fields.count() {
+        let f = rows(&cx.prog.params, r.fields)[i];
+        let known = !cx.types.has_params(f.ty) && !cx.types.has_error(f.ty);
+        if known && !cx.portable(f.ty) {
+            let why = String::from_fmt(
+                f"whose field `self.{show::text(cx, f.name)}: {show::ty(cx, f.ty)}` is not portable",
+            );
+            out.push(Unshared { why, plain: None, of: of.clone() })
+        }
+    };
+    let plain = rows(&cx.prog.params, r.fields).iter().find(|f| f.mutable).copied();
+    if plain.is_some() {
+        let why = String::from_fmt(
+            f"which `{of}` may write plainly (only through `Atomic`, `Mutex` or `Slots`)",
+        );
+        out.push(Unshared { why, plain, of })
+    } else if portable::writes(cx, r, None) {
+        let why = String::from_fmt(
+            f"which holds handles into region storage or a region owner, whose storage or allocator state `{of}` may write (R-Spawn clause 12, R-Owner clause 12)",
+        );
+        out.push(Unshared { why, plain, of })
+    };
+    out
 }
 
 // Whether `th` is a `Threads` capability the handler was given.
@@ -196,12 +207,16 @@ pub fn names(cx: &mut Cx, l: LocalId) with Checking {
     let Some(b) = cx.here.beside else { return };
     if !is_shared(cx, l) { return };
     let r = cx.local_of(l);
-    let stays = match r.code {
-        Callback => if let Ty::Fn(f) = cx.ty(r.ty) { !cx.types.fn_of(f).portable } else { false },
-        None => !cx.types.has_error(r.ty) && !cx.portable(r.ty),
+    let stays = if let Ty::Fn(f) = cx.ty(r.ty) {
         // What a closure captures is not known here, and a task's captures were judged where it was
         // handed over.
-        _ => false,
+        match r.code {
+            Callback => !cx.types.fn_of(f).portable,
+            None => !cx.portable(r.ty),
+            _ => false,
+        }
+    } else {
+        !cx.types.has_error(r.ty) && !cx.portable(r.ty)
     };
     if stays {
         tells(
@@ -289,8 +304,8 @@ fn root(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
 // A branch calls local `l`: a callback from outside may write anything its captures reach.
 pub fn calls(cx: &Cx, l: LocalId) with Checking {
     if !is_shared(cx, l) || !(cx.local_of(l).code is Code::Callback) { return };
-    if let Ty::Fn(f) = cx.ty(cx.local_of(l).ty) {
-        if !cx.types.fn_of(f).portable { tells(Rule::Par, cx.at, || race()) }
+    if let Ty::Fn(f) = cx.ty(cx.local_of(l).ty) && !cx.types.fn_of(f).portable {
+        tells(Rule::Par, cx.at, || race())
     }
 }
 

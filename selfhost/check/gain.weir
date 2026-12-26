@@ -8,9 +8,10 @@ use check::canon::{is_trait, mentions};
 use check::cx::{Cx, Source};
 use check::decl;
 use check::decl::{ALL, EffectAt, Held, Item};
+use check::entering::{reached};
 use check::deferred;
 use check::feet;
-use check::holds::{borrowed, may_be, may_borrow, positions};
+use check::holds::{borrowed, may_be, may_borrow, pointees, positions};
 use check::into;
 use check::kind::{Owns};
 use check::nodes::{Node, Nodes, Origin, is_bound, is_installed, is_owner, keeps_any, lands};
@@ -21,6 +22,7 @@ use check::path::{Place, SELF, is_inline};
 use check::raw::{holds_raw};
 use check::types::{ERROR, EffectId, Region, Ty, TyId};
 use check::unowned;
+use elab::name;
 use elab::name::{Name};
 use table::{List, Span, rows};
 
@@ -62,7 +64,7 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
             kept_by(cx, s, &listed(cx, vs), (kept, by), false, line, &mut out)
         },
         Calls(k) => {
-            let c = cx.here.trace.calls[usize::from(k)];
+            let c = cx.here.trace.calls[k];
             let vs = listed(cx, c.args);
             match c.what {
                 Built(o) => released_into(cx, s, o, c.out, &vs, line, &mut out),
@@ -87,6 +89,7 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
                         &mut out,
                     );
                     let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
+                    put_by(cx, s, f, c, line, &mut out);
                     handed_out(cx, s, &vs, &caps, line, &mut out);
                     handed_on(cx, s, &caps, &of, line, &mut out)
                 },
@@ -212,11 +215,10 @@ fn performed(
     op: Name,
     args: Span<ValId>,
     // The call that it is, but for one that does not come back, and its line.
-    by: (Option<u32>, u32),
+    (call, line): (Option<u32>, u32),
     out: &mut Buf<Gain>,
 ) with Alloc, Panic {
-    let (call, line) = by;
-    let at = cx.here.trace.insts[usize::from(i.0)];
+    let at = cx.here.trace.insts[i.0];
     let of = at.of ?? return;
     let o = cx.prog.op(of.effect, op) ?? return;
     let fields = s.of(Node::Inst(i));
@@ -266,7 +268,7 @@ fn performed(
             out.push(Gain { to: Node::Tasks(i), ty: ERROR, of, line, handle: None });
             if let Some(k) = call { deferred::strayed(cx, s, i, k, v, out) }
         } else if at.from is Source::Installed(_) {
-            spread(cx, s, v, &fields, false, line, out)
+            spread(cx, s, v, &fields, may_lock(cx, i), line, out)
         } else if !is_trait(cx, of.effect) {
             // It may lend its state there.
             let state = Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) };
@@ -343,7 +345,7 @@ fn handed_on(
 
 // Adds the state of `i`: field by field, where its handler is known.
 fn states(cx: &Cx, i: InstId, line: u32, out: &mut Buf<Origin>) with Alloc, Panic {
-    let Source::Installed(h) = cx.here.trace.insts[usize::from(i.0)].from else {
+    let Source::Installed(h) = cx.here.trace.insts[i.0].from else {
         out.push(whole(Node::State(i), ERROR, line));
         return
     };
@@ -355,7 +357,7 @@ fn states(cx: &Cx, i: InstId, line: u32, out: &mut Buf<Origin>) with Alloc, Pani
 // Adds the state of `i` as what its ops say they lend, which one whose result names no state may be of too
 // (R-Store clause 15).
 fn referents(cx: &mut Cx, i: InstId, line: u32, out: &mut Buf<Origin>) with Alloc, Panic {
-    let of = cx.here.trace.insts[usize::from(i.0)].of ?? return;
+    let of = cx.here.trace.insts[i.0].of ?? return;
     for &t in &results(cx, of, true) {
         let to = borrowed(cx, t) ?? continue;
         for &ty in &Buf::from_slice(cx.types.tys(to)) {
@@ -377,7 +379,7 @@ pub fn lends_any(cx: &mut Cx, i: InstId) -> Bool with Alloc, Panic {
 
 // Both, asked once of each effect.
 fn lending(cx: &mut Cx, i: InstId) -> (List<TyId>, Bool) with Alloc, Panic {
-    let of = cx.here.trace.insts[usize::from(i.0)].of ?? return (cx.types.list(&[]), false);
+    let of = cx.here.trace.insts[i.0].of ?? return (cx.types.list(&[]), false);
     if let Some(&known) = cx.lending.get(&of) { return known };
     let places: Buf<TyId> = Buf::new();
     for &t in &results(cx, of, false) {
@@ -423,7 +425,7 @@ fn results(cx: &mut Cx, of: EffectAt, all: Bool) -> Buf<TyId> with Alloc, Panic 
         // What it may store its own in.
         for q in 0..o.params.count() {
             let t = cx.types.at(rows(&cx.prog.params, o.params)[q].ty, &at);
-            if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { if cx.has_mut(u) { out.push(u) } }
+            if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) && cx.has_mut(u) { out.push(u) }
         };
         // One that names no state lends none, nor does a trait's whose row names no lender.
         if !all && o.state == Some(false) || is_trait(cx, of.effect) && !names_lender(cx, o) {
@@ -450,27 +452,26 @@ fn kept_by(
     s: &Nodes,
     vs: &Buf<ValId>,
     // Those in `kept`, a bit each, and the function that it is, with its arguments.
-    of: (u64, Option<(decl::FnId, Span<ValId>)>),
+    (kept, by): (u64, Option<(decl::FnId, Span<ValId>)>),
     // Whether it may lock a mutex.
     locks: Bool,
     line: u32,
     out: &mut Buf<Gain>,
 ) with Alloc, Panic {
-    let (kept, by) = of;
     for &v in vs {
         let from: Buf<Origin> = Buf::new();
         for &w in vs, i in 0u32.. {
             if w == v || i < 64 && kept >> (i % 64) & 1 == 0 { continue };
             if let Some((f, args)) = by {
                 let at = |x: ValId| rows(&cx.here.trace.lists, args).iter().position(|y| *y == x);
-                if let (Some(to), Some(from)) = (at(v), at(w)) {
-                    if !feet::may_gain(cx, f, to, from) { continue }
+                if let (Some(to), Some(from)) = (at(v), at(w)) && !feet::may_gain(cx, f, to, from) {
+                    continue
                 }
             };
             let t = cx.here.trace.val(w).0;
             if cx.ty(t) is Ty::Fn(_) { continue };
-            if let Some(u) = into::referent(cx, cx.here.trace.val(v).0) {
-                if into::unlike(cx, t, u) { continue }
+            if let Some(u) = into::referent(cx, cx.here.trace.val(v).0) && into::unlike(cx, t, u) {
+                continue
             };
             from.extend_from_slice(&s.reach(cx, Node::Val(w)))
         };
@@ -520,7 +521,7 @@ fn handed_out(
 fn elided(cx: &mut Cx, caps: &Buf<InstId>, held: TyId) -> Buf<TyId> with Alloc, Panic {
     let out: Buf<TyId> = Buf::new();
     for &i in caps {
-        let of = cx.here.trace.insts[usize::from(i.0)].of ?? continue;
+        let of = cx.here.trace.insts[i.0].of ?? continue;
         if !is_trait(cx, of.effect) { continue };
         let e = cx.prog.effect(of.effect);
         let at = cx.prog.inst(&cx.types, e.tparams, of.args);
@@ -574,6 +575,38 @@ fn kept_in(
     }
 }
 
+// Whether a clause of `i` may lock a mutex: what makes the lock stores nothing itself.
+fn may_lock(cx: &Cx, i: InstId) -> Bool with Alloc, Panic {
+    reached(cx, i).iter().any(|&j| {
+        let of = cx.here.trace.insts[usize::from(j.0)].of ?? return false;
+        j != i && cx.prog.effect(of.effect).name == name::LOCK
+    })
+}
+
+// What function `f`, which call `c` runs, has clauses of what it is given put behind its operands: what
+// their handlers' fields borrow, or their states, which it does not see to be none.
+fn put_by(
+    cx: &mut Cx,
+    s: &Nodes,
+    f: decl::FnId,
+    c: origin::Called,
+    line: u32,
+    out: &mut Buf<Gain>,
+) with Alloc, Panic {
+    let puts = if let Some(d) = cx.feet.did(f) { d.puts.clone() } else { return };
+    if let Some(d) = cx.feet.did(f) { puts.extend_from_slice(&d.hidden) };
+    for &(j, k) in &puts {
+        let v = rows(&cx.here.trace.lists, c.args).get(usize::from(j)).copied() ?? continue;
+        let i = rows(&cx.here.trace.deps, c.caps).get(usize::from(k)).copied() ?? continue;
+        if v == NONE || !(cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_)) {
+            continue
+        };
+        let from = s.of(Node::Inst(i));
+        from.push(Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) });
+        spread(cx, s, v, &from, may_lock(cx, i), line, out)
+    }
+}
+
 // Whether function `f` may do so by its argument `i`, which is `v`.
 pub fn keeps_in(cx: &mut Cx, f: decl::FnId, i: usize, v: ValId) -> Bool with Alloc, Panic {
     let ps = rows(&cx.prog.params, cx.prog.fun(f).params);
@@ -604,6 +637,9 @@ fn spread(
     // The `unsafe` code of what holds raw storage stores as the mutex beside that tells (R-UnsafeScope
     // clause 4).
     let locks = locks || holds_raw(cx, cx.types.stripped(t));
+    // The holder of the handle that it was borrowed past has none of the payload.
+    let keeper = if found.is_empty() { None } else { origin::handle_of(cx, v) };
+    found.retain(|o| o.own || Some(o.ty) != keeper);
     for p in &positions(cx, t).list {
         if p.kind is Cell || p.kind is Lock && !locks || !cx.borrows(p.ty) { continue };
         for &o in &found {
@@ -616,6 +652,27 @@ fn spread(
                 continue
             };
             if o.ty != ERROR && !may_lie(cx, p.ty, o.ty) { continue };
+            // Through a shared borrow nothing is stored but in a mutex.
+            if !(p.kind is Lock) {
+                let shared = match o.node {
+                    Behind(l) if origin::is_local(l) => {
+                        let t = cx.local_of(l).ty;
+                        cx.ty(t) is Ty::Borrow(Mutability::Shared, _) && !cx.has_mut(t)
+                    },
+                    Fields => !o.exclusive,
+                    _ => false,
+                };
+                if shared { continue }
+            };
+            // What a parameter leads to is of what its type may point to.
+            if o.ty == ERROR && let Behind(l) = o.node && origin::is_local(l) {
+                let to = pointees(cx, cx.local_of(l).ty);
+                let any = to.is_none();
+                for i in 0..to.map(|l| cx.types.tys(l).len) ?? 0 {
+                    any = any || may_lie(cx, p.ty, cx.types.tys(to ?? break)[i])
+                };
+                if !any { continue }
+            };
             let of = Buf::from_slice(from);
             out.push(Gain { to: o.node, ty: p.ty, of, line, handle: None });
             if !(p.kind is Lock) { continue };
@@ -625,7 +682,7 @@ fn spread(
         if p.kind is Lock {
             past(cx, t, p.ty, from, line, true, out);
             // Or where it was borrowed past one.
-            let h = cx.here.trace.handle_of(v) ?? continue;
+            let h = origin::handle_of(cx, v) ?? continue;
             let r = match cx.ty(h) {
                 Rc(_, r, _) | Ref(r, _) | Gen(r, _) => r,
                 _ => continue,

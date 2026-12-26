@@ -7,17 +7,19 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use ast;
 use ast::{Evaluable, Program};
+use check::copies::{Copied, LEAST, by_copies, weigh_item};
 use check::cx::{Cx};
 use check::cycles::{Edge, components};
 use check::decl::{Item, count};
 use check::entered::{Need, entered, installed as installs, instantiated, opened, tparams_of};
 use check::parts::{Naming, names_of};
 use std::string::{String};
-use check::report::{Checking, Rule, Told, told};
+use check::report::{Checking, Heard, Hears, Report, Rule, Told, again, told};
 use check::show;
 use check::types::{ERROR, INT, Ty, TyId, USIZE};
 use elab::name;
 use elab::name::{Name};
+use many::{Many};
 use place::{NOWHERE};
 use table::{Span, put, rows};
 
@@ -34,51 +36,61 @@ enum As: forget copy {
     Value,
     // A `const`, read as a value or a length, or in a fact.
     Const,
+    // A limit, of a namespace of its own (W-Name clause 8).
+    Limit,
 }
 
-pub fn reach(cx: &mut Cx, p: &Program) with Checking {
+pub fn reach(cx: &mut Cx, p: &Program) with Many, Lock portable, Alloc portable, Panic, Report {
     let uses: Buf<Use> = Buf::new();
     let of: Buf<Span<Use>> = Buf::new();
     // What the instances that each item asks for lead to.
     let through: Buf<Buf<u32>> = Buf::new();
     // The items that name a `const` of a type it may not have there.
     let unfit: Buf<u32> = Buf::new();
-    // The first item of each name, a variant's its enum.
+    // The first item of each name, a variant's its enum, and the limit of each.
     let first: HashMap<Name, u32> = HashMap::new();
+    let limits: HashMap<Name, u32> = HashMap::new();
     let names: Buf<Name> = Buf::new();
     let edges: Buf<Edge> = Buf::new();
-    // The program's `canon` declarations are read in the order of its items.
-    let canon = 0usize;
-    while canon < cx.prog.canons.len() && cx.prog.canons[canon].site.given { canon += 1 };
-    for i in &p.items, k in 0u32.. {
-        let named: Buf<Use> = Buf::new();
-        let asked: Buf<Need> = Buf::new();
-        let fits = true;
+    // Of each item, the `canon` declaration it is.
+    let canons: Buf<Option<usize>> = Buf::new();
+    canons.resize(p.items.len(), None);
+    for c in &cx.prog.canons, i in 0.. {
+        if !c.site.given { canons[usize::from(c.item)] = Some(i) }
+    };
+    let known = cx.names.len();
+    let all: Buf<Listed_> = by_copies(
+        cx,
+        p.items.len(),
+        LEAST,
+        |k| weigh_item(&p.items[k]),
+        Copied::Declared,
+        |cx, k| {
+            let heard: Buf<Heard> = Buf::new();
+            let l = {
+                with Hears(&mut heard, 0);
+                listed(cx, &p.items[k], canons[k])
+            };
+            // A name no item has is one of a copy's own.
+            for u in &mut l.named { if known <= usize::from(u.name.0) { u.name = name::NONE } };
+            Listed_ { heard, ..l }
+        },
+    );
+    for (i, l) in p.items.iter().zip(all.into_iter()), k in 0u32.. {
+        let Listed_ { named, installed, fits, heard } = l;
         let n = named_by(cx, i);
         unit(cx.names.text(n));
-        cx.enter(n);
-        cx.tparams(tparams_of(cx, n));
-        if canon < cx.prog.canons.len() && cx.prog.canons[canon].item == k {
-            let c = cx.prog.canons[canon];
-            canon += 1;
-            cx.tparams(c.tparams);
-            opened(cx, c.handler, c.args, &mut asked)
-        };
-        {
-            with Listed(cx, &mut named, &mut asked, &mut fits, 0);
-            names_of(i)
-        };
+        again(heard);
         if !fits { unfit.push(k) };
-        let installed: Buf<u32> = Buf::new();
-        for &to in &entered(cx, asked) {
-            edges.push(Edge { from: k, to });
-            installed.push(to)
-        };
+        for &to in &installed { edges.push(Edge { from: k, to }) };
         through.push(installed);
         of.push(put(&mut uses, &named));
         names.push(n);
         if n != name::NONE {
             first.get_or_insert(n, k);
+        };
+        if let ast::Item::Limit(d) = i {
+            limits.get_or_insert(cx.names.of(d.name.as_bytes()), k);
         };
         if let ast::Item::Enum(d) = i {
             for v in &d.variants {
@@ -88,7 +100,8 @@ pub fn reach(cx: &mut Cx, p: &Program) with Checking {
     };
     for s in &of, from in 0u32.. {
         for u in rows(&uses, *s) {
-            if let Some(&to) = first.get(&u.name) { edges.push(Edge { from, to }) }
+            let of = if u.as_ is As::Limit { &limits } else { &first };
+            if let Some(&to) = of.get(&u.name) { edges.push(Edge { from, to }) }
         }
     };
     let left = run(cx, p, &uses, &of, &through, &first);
@@ -106,8 +119,35 @@ pub fn reach(cx: &mut Cx, p: &Program) with Checking {
     cx.reads = (names, edges)
 }
 
-// The name an item declares; a `canon` has none.
+// What one item names, the items it installs and whether each `const` a length names fits it.
+struct Listed_ {
+    named: Buf<Use>,
+    installed: Buf<u32>,
+    fits: Bool,
+    heard: Buf<Heard>,
+}
+
+fn listed(cx: &mut Cx, i: &ast::Item, canon: Option<usize>) -> Listed_ with Checking {
+    let (named, asked): (Buf<Use>, Buf<Need>) = (Buf::new(), Buf::new());
+    let fits = true;
+    let n = named_by(cx, i);
+    cx.enter(n);
+    cx.tparams(tparams_of(cx, n));
+    if let Some(c) = canon {
+        let c = cx.prog.canons[c];
+        cx.tparams(c.tparams);
+        opened(cx, c.handler, c.args, &mut asked)
+    };
+    {
+        with Listed(cx, &mut named, &mut asked, &mut fits, 0);
+        names_of(i)
+    };
+    Listed_ { named, installed: entered(cx, asked), fits, heard: Buf::new() }
+}
+
+// The name an item declares among the others; a `canon` has none, nor has a limit.
 pub fn named_by(cx: &mut Cx, i: &ast::Item) -> Name with Alloc, Panic {
+    if i is ast::Item::Limit(_) { return name::NONE };
     let n = i.name() ?? return name::NONE;
     cx.names.of(n.as_bytes())
 }
@@ -178,8 +218,8 @@ handler Listed(
     }
     fallible fn limit(n) {
         let name = self.cx.names.of(n.as_bytes());
-        self.out.push(Use { name, line: self.line, as_: As::Item });
-        if !(self.cx.item(name) is Some(Item::Limit(_))) {
+        self.out.push(Use { name, line: self.line, as_: As::Limit });
+        if self.cx.prog.limit(name).is_none() {
             tells(Rule::Name, self.line, || told(f"unknown limit `{n}`"))
         }
     }
@@ -216,12 +256,20 @@ fn no_integer(cx: &Cx, line: u32, n: &String, t: TyId) with Checking {
 fn valueless(cx: &mut Cx, p: &Program, names: &[Name], edges: &[Edge], left: Buf<u32>) with
     Checking,
 {
-    let of = components(p.items.len(), edges);
     let cyclic: Buf<Bool> = Buf::new();
     cyclic.resize(p.items.len(), false);
-    for e in edges {
-        let from = usize::from(e.from);
-        if of[from] == of[usize::from(e.to)] { cyclic[from] = true }
+    // A limit leads through limits alone: the effects it names do not define it.
+    let is_limit = |k: u32| &p.items[usize::from(k)] is ast::Item::Limit(_);
+    let (own, rest): (Buf<Edge>, Buf<Edge>) = (Buf::new(), Buf::new());
+    for &e in edges {
+        if !is_limit(e.from) { rest.push(e) } else if is_limit(e.to) { own.push(e) }
+    };
+    for es in [&own, &rest] {
+        let of = components(p.items.len(), es);
+        for e in es {
+            let from = usize::from(e.from);
+            if of[from] == of[usize::from(e.to)] { cyclic[from] = true }
+        }
     };
     let left = left;
     // The first item of each name.
@@ -259,8 +307,8 @@ fn silences(cx: &mut Cx, left: Buf<u32>, names: &[Name], edges: &[Edge]) with Al
     let silent: Buf<Bool> = Buf::new();
     silent.resize(names.len(), false);
     while let Some(to) = left.pop() {
-        if silent[usize::from(to)] { continue };
-        silent[usize::from(to)] = true;
+        if silent[to] { continue };
+        silent[to] = true;
         for e in edges { if e.to == to { left.push(e.from) } }
     };
     for s in &silent, n in names {
@@ -270,24 +318,23 @@ fn silences(cx: &mut Cx, left: Buf<u32>, names: &[Name], edges: &[Edge]) with Al
     }
 }
 
-// Leaves to be judged what the `const`s reach whose numbers are wanted, or whose texts are where those
-// are stated, and wants those alone; whether there are any (`Evaluated::ahead`).
+// Leaves to be judged what the `const`s reach whose numbers are wanted, and wants those alone; whether
+// there are any (`Evaluated::ahead`).
 pub fn ahead(cx: &mut Cx, p: &Program) -> Bool with Alloc, Panic {
-    let all = cx.evaluated.stated;
-    if !cx.evaluated.wanted.iter().any(|w| all || w.number) { return false };
-    cx.evaluated.wanted.retain(|w| all || w.number);
+    if !cx.evaluated.wanted.iter().any(|w| w.number) { return false };
+    cx.evaluated.wanted.retain(|w| w.number);
     let lines: HashSet<u32> = HashSet::new();
     for w in &cx.evaluated.wanted {
         lines.insert(w.line);
     };
     let left: Buf<usize> = Buf::new();
     for i in &p.items, k in 0.. {
-        if let ast::Item::Const(d) = i { if lines.contains(&d.line) { left.push(k) } }
+        if let ast::Item::Const(d) = i && lines.contains(&d.line) { left.push(k) }
     };
     let (names, edges) = &cx.reads;
     let to: Buf<Buf<usize>> = Buf::new();
     to.resize_with(names.len(), || Buf::new());
-    for e in edges { to[usize::from(e.from)].push(usize::from(e.to)) };
+    for e in edges { to[e.from].push(usize::from(e.to)) };
     let met: BitSet<usize> = BitSet::new();
     while let Some(k) = left.pop() { if met.insert(k) { left.extend_from_slice(&to[k][..]) } };
     for &n in names, k in 0.. {
@@ -405,7 +452,7 @@ fn crossings(
             if !p.places.is_outside(p.items[usize::from(to)].line()) { later.push((to, root)) }
         };
         for u in rows(uses, of[usize::from(k)]) {
-            if u.as_ is As::Value { continue };
+            if u.as_ is As::Value | As::Limit { continue };
             let to = first.get(&u.name).copied();
             let inside = to.is_some_and(|to| !p.places.is_outside(p.items[usize::from(to)].line()));
             if let (Some(to), true) = (to, inside) {
@@ -414,7 +461,7 @@ fn crossings(
                     left.push(to)
                 }
             };
-            let foreign = to.is_some_and(|to| &p.items[usize::from(to)] is ast::Item::Extern(_));
+            let foreign = to.is_some_and(|to| &p.items[to] is ast::Item::Extern(_));
             let bad = if foreign { marked && !by_canon } else { !inside && is_kept(cx, p, u.name) };
             if !bad { continue };
             any = true;
@@ -464,7 +511,7 @@ fn crosses(cx: &Cx, p: &Program, x: &Crossing) -> Told with Alloc, Panic {
 
 // Whether item `k` is written inside item `root`, as a closure's `impl` is.
 fn is_within(p: &Program, k: u32, root: u32) -> Bool with Panic {
-    let at = |k: u32| p.places.get(p.items[usize::from(k)].line());
+    let at = |k: u32| p.places.get(p.items[k].line());
     match (at(k), at(root)) {
         (Some(a), Some(b)) => a.file == b.file && b.lo <= a.lo && a.hi <= b.hi,
         _ => false,

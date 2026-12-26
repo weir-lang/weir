@@ -18,7 +18,7 @@ use check::foreign::{crosses};
 use check::answer::{answered};
 use check::envelope::{envelopes};
 use check::limit::{limited};
-use check::frames::{framed, nested};
+use check::frames::{framed, nested, recurring};
 use check::nature::{Nature, matters, schedules_in};
 use check::puts::{Put, written};
 use check::report::{Checking, Rule};
@@ -36,7 +36,8 @@ use check::say_conform::{Unwell};
 use check::say_dyn;
 use check::supply::{Need, What, supplies};
 use check::tasked::{tasked};
-use check::types::{EffectId, FnTyId, Ty, TyId};
+use check::pool::{is_spent};
+use check::types::{EffectId, FnTyId, ParamId, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{rows};
@@ -53,6 +54,7 @@ pub fn conform(cx: &mut Cx, p: &Program) -> (Follow, Buf<(usize, Need)>) with Ch
     };
     pass();
     nested(cx, p);
+    recurring(cx, &f);
     for u in 0..f.units.len() {
         pass();
         match f.units[u].is {
@@ -147,8 +149,34 @@ fn boxed(cx: &mut Cx, f: &Follow) with Checking {
                 if !says(cx, d.sig, m) { adds(m, a.line) }
             }
         };
-        if !bad.is_empty() { tells(Rule::Dyn, d.line, || say_dyn::runs(cx, &bad)) }
+        if !bad.is_empty() { tells(Rule::Dyn, d.line, || say_dyn::runs(cx, &bad)) };
+        // The glue of a value of a type parameter is of the code that says what type it is.
+        let told: Buf<ParamId> = Buf::new();
+        for &a in f.acts_of(d.unit, d.code) {
+            let t = match a.did {
+                Did::Ends(t, _) => t,
+                Did::Gives(p, t) if is_spent(cx, p) => t,
+                _ => continue,
+            };
+            for &p in &params_in(cx, t) {
+                if told.contains(&p) { continue };
+                told.push(p);
+                tells(Rule::Dyn, d.line, || say_dyn::ends(cx, p))
+            }
+        }
     }
+}
+
+// The type parameters whose values ending a `t` ends.
+fn params_in(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    let out: Buf<ParamId> = Buf::new();
+    let left: Buf<TyId> = Buf::from_slice(&[t]);
+    while let Some(t) = left.pop() {
+        if !cx.types.has_params(t) || !cx.must_destroy(t) { continue };
+        if let Ty::Param(p) = cx.ty(t) { out.push(p) };
+        cx.types.inside(t, &mut left)
+    };
+    out
 }
 
 // Whether type `f` of a closure says that calling one may do `m`.
@@ -178,7 +206,7 @@ fn suspends(k: Kind) -> Bool {
 }
 
 fn clause_of(cx: &Cx, h: HandlerId, k: u32) -> Clause with Panic {
-    rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)]
+    rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k]
 }
 
 // The edges that clause `u`, of kind `of`, does not admit and may let out through a capability `h` is
@@ -304,7 +332,7 @@ fn unwell(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Buf<Unwell> with Allo
     // Whether an op of a parameter's aborts, unless its bound is to rule that out.
     let may = false;
     for &a in f.acts_of(u, c) {
-        if let Did::Callback(g) = a.did { if calls.is_none() { calls = Some(Unwell::Calls(g.0)) } };
+        if let Did::Callback(g) = a.did && calls.is_none() { calls = Some(Unwell::Calls(g.0)) };
         if endless.is_none() && f.may_run_on(cx, a, None) { endless = Some(Unwell::Endless) };
         if let Did::Perform(By::Installed(h, _, true), op, _) = a.did {
             if let Some(k) = own_kind(cx, h, op) {
@@ -415,7 +443,7 @@ fn canonical(cx: &mut Cx, f: &Follow, d: Canon) with Checking {
     let Some(of) = h.effect else { return };
     let s = f.units_of(d.handler);
     let row = row_of(cx, of.effect);
-    let answers = cx.answers[usize::from(d.handler.0)] is Answer::Fixed(_, _);
+    let answers = cx.answers[d.handler.0] is Answer::Fixed(_, _);
     // An installation shares what it is given only where that is a trait's whose row names no effect.
     let exclusive = row.is_empty()
         && (0..h.caps.count()).iter().any(

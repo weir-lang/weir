@@ -38,7 +38,6 @@ pub enum Item: forget copy {
     Effect(EffectId),
     Handler(HandlerId),
     Const(ConstId),
-    Limit(LimitId),
 }
 
 // Where an item is written: `given` for the prelude and std, whose bodies are not judged again.
@@ -446,7 +445,17 @@ pub struct Prog {
     items: HashMap<Name, Item>,
     // The places in `canons` of those that may serve a type.
     serving: HashMap<Head, Buf<u32>>,
+    // What is known of the clauses that are judged elsewhere, where that is known.
+    pub unending: Option<Unending>,
 }
+
+// Of a program some modules of which are judged alone (`elab::heads::Unending`).
+pub struct Unending {
+    pub effects: HashSet<EffectId>,
+    pub handlers: HashSet<HandlerId>,
+}
+
+impl Clone for Unending = DeriveClone;
 
 // An effect and the struct or enum a type of it is; `None`: of any other type, or a type parameter.
 struct Head: forget copy {
@@ -508,6 +517,7 @@ impl Prog {
             traits: Buf::new(),
             is_trait: HashSet::new(),
             items: HashMap::new(),
+            unending: None,
         }
     }
 
@@ -516,6 +526,11 @@ impl Prog {
         if self.items.contains_key(&n) { return false };
         self.items.insert(n, i);
         true
+    }
+
+    // The limit called `n`, whose name may be another item's too (W-Name clause 8).
+    pub fn limit(&self, n: Name) -> Option<LimitId> with Panic {
+        Some(LimitId(count(self.limits.iter().position(|l| l.name == n)?)))
     }
 
     pub fn item(&self, n: Name) -> Option<Item> {
@@ -542,7 +557,7 @@ impl Prog {
     }
 
     pub fn fun(&self, f: FnId) -> Fn with Panic {
-        self.fns[usize::from(f.0)]
+        self.fns[f.0]
     }
 
     // What std publishes of `f`; none of a function whose body is judged.
@@ -559,23 +574,23 @@ impl Prog {
     }
 
     pub fn data(&self, d: DataId) -> Data with Panic {
-        self.datas[usize::from(d.0)]
+        self.datas[d.0]
     }
 
     pub fn effect(&self, e: EffectId) -> Effect with Panic {
-        self.effects[usize::from(e.0)]
+        self.effects[e.0]
     }
 
     pub fn handler(&self, h: HandlerId) -> Handler with Panic {
-        self.handlers[usize::from(h.0)]
+        self.handlers[h.0]
     }
 
     pub fn constant(&self, c: ConstId) -> Const with Panic {
-        self.consts[usize::from(c.0)]
+        self.consts[c.0]
     }
 
     pub fn tparam(&self, p: ParamId) -> TParam with Panic {
-        self.tparams[usize::from(p.0)]
+        self.tparams[p.0]
     }
 
     pub fn effect_named(&self, n: Name) -> Option<EffectId> {
@@ -600,7 +615,7 @@ impl Prog {
 
     // The fields of a struct; an enum has none of its own.
     pub fn fields(&self, d: DataId) -> &[Param] with Panic {
-        let Shape::Struct(fs) = self.datas[usize::from(d.0)].shape else { return &[] };
+        let Shape::Struct(fs) = self.datas[d.0].shape else { return &[] };
         rows(&self.params, fs)
     }
 
@@ -610,12 +625,12 @@ impl Prog {
     }
 
     pub fn variants_of(&self, d: DataId) -> &[Variant] with Panic {
-        let Shape::Enum(vs) = self.datas[usize::from(d.0)].shape else { return &[] };
+        let Shape::Enum(vs) = self.datas[d.0].shape else { return &[] };
         rows(&self.variants, vs)
     }
 
     pub fn variant(&self, d: DataId, v: u32) -> Variant with Panic {
-        self.variants_of(d)[usize::from(v)]
+        self.variants_of(d)[v]
     }
 
     // Every type a value of `d` holds, a struct's fields' or its variants' payloads', in `out`.
@@ -698,7 +713,7 @@ impl Prog {
         };
         while let Some(t) = left.pop() {
             if !ts.has_params(t) { continue };
-            if let Ty::Param(p) = ts.get(t) { self.tparams[usize::from(p.0)].kept = true };
+            if let Ty::Param(p) = ts.get(t) { self.tparams[p.0].kept = true };
             ts.inside(t, &mut left)
         }
     }
@@ -715,7 +730,7 @@ impl Prog {
             for f in self.fields(d) {
                 match ts.get(f.ty) {
                     Ty::Owner(_, Some(Region::Home), _) => left.push(d),
-                    Ty::Named(e, Some(Region::Home), _) => holders[usize::from(e.0)].push(d),
+                    Ty::Named(e, Some(Region::Home), _) => holders[e.0].push(d),
                     _ => (),
                 }
             }

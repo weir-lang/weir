@@ -14,7 +14,7 @@ use check::cx::{Bound, Cx, LocalId};
 use check::decl::{FnId};
 use check::expr::{bare};
 use check::into::{field, holds_elements, holds_shape, referent, unboxed};
-use check::kind::{MOST, parts};
+use check::kind::{MOST, parts_of};
 use check::moves::{place_of};
 use check::nodes::{Along, Followed, Node, Nodes, Origin, lands};
 use check::numbers::{Renumber, To};
@@ -492,7 +492,7 @@ fn walked(cx: &mut Cx, p: Place) -> Option<(TyId, Bool)> with Alloc, Panic {
 }
 
 fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
-    let c = cx.here.trace.calls[usize::from(k)];
+    let c = cx.here.trace.calls[k];
     let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
     let u = cx.here.row;
     // The parameters handed on that may hold a borrow.
@@ -564,11 +564,9 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
             Aim { to, behind: Buf::new(), raw, element: is_element(s, Node::Val(v)) }
         };
         // One through another borrow is of all the parameter points to, whatever the callee writes.
-        if let (true, Some(p)) = (is_fn, place) {
-            if param(cx, p.root).is_none() {
-                for q in &aim.to {
-                    b.writes(u, q.clone());
-                }
+        if let (true, Some(p)) = (is_fn, place) && param(cx, p.root).is_none() {
+            for q in &aim.to {
+                b.writes(u, q.clone());
             }
         };
         let to = referent(cx, ty) ?? continue;
@@ -576,11 +574,9 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
         match c.what {
             Callee::Fn(f) => {
                 // To lend it writes no more than the struct it is a field of has it.
-                if let Some(p) = place {
-                    if passes_raw(cx, p) {
-                        for q in &aim.to {
-                            b.shapes(u, q.param);
-                        }
+                if let Some(p) = place && passes_raw(cx, p) {
+                    for q in &aim.to {
+                        b.shapes(u, q.param);
                     }
                 };
                 let holds = cx.borrows(to);
@@ -632,7 +628,7 @@ fn is_open(cx: &mut Cx, g: FnId, t: TyId) -> Bool with Alloc, Panic {
         if MOST < met.len() || !met.insert(t) { continue };
         match cx.ty(t) {
             Ty::Boxed(_, u) | Ty::Array(_, u) => left.push(u),
-            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
             Ty::Param(p) => {
                 let q = cx.prog.tparam(p);
                 if q.copy || q.owned { continue };
@@ -649,7 +645,7 @@ fn is_open(cx: &mut Cx, g: FnId, t: TyId) -> Bool with Alloc, Panic {
 
 // Whether code given a value of type `t` may write what a field names through it.
 fn may_write(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    if let Some(&b) = cx.holds.written.get(&t) { return b };
+    if let Some(&b) = cx.holds.written.get(t) { return b };
     let b = leads_out(cx, t);
     cx.holds.written.insert(t, b);
     b
@@ -666,7 +662,7 @@ fn leads_out(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
             | Ty::Boxed(_, u)
             | Ty::Mutex(u)
             | Ty::Array(_, u) => left.push(u),
-            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
             Ty::Borrow(Mutability::Mut, _)
             | Ty::Ref(_, _)
             | Ty::Rc(_, _, _)
@@ -697,15 +693,38 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Prints) with Alloc, Panic {
         }
     };
     let own: Buf<Done> = b.units.clone();
+    // How often more was found of each unit, and of a callee's when it was last gone over: what a unit
+    // does of it is never less than before.
+    let news: Buf<u32> = Buf::new();
+    news.resize(b.units.len(), 0);
+    let last: Buf<u32> = Buf::new();
+    last.resize(ran.len(), u32::MAX);
     let more = true;
     while more {
         more = false;
-        for r in &ran {
-            let done = match f.unit_of(r.to) {
-                Some(v) => b.units[v].clone(),
-                None => (known.get(&r.to.0) ?? continue).clone(),
+        for r in &ran, was in &mut last {
+            let of = f.unit_of(r.to);
+            let now = if let Some(v) = of { news[v] } else { 0 };
+            if replace(was, now) == now { continue };
+            let found = match of {
+                // Its own list is written as it is read.
+                Some(v) if v == r.of => {
+                    let done = b.units[v].clone();
+                    b.does(r, &done)
+                },
+                Some(v) => {
+                    let done = Done { prints: Buf::new(), shapes: Buf::new() };
+                    swap(&mut b.units[v], &mut done);
+                    let found = b.does(r, &done);
+                    swap(&mut b.units[v], &mut done);
+                    found
+                },
+                None => b.does(r, known.get(&r.to.0) ?? continue),
             };
-            more |= b.does(r, &done)
+            if found {
+                news[r.of] = news[r.of] + 1;
+                more = true
+            }
         }
     };
     // What a callee was found to write part of, before it was all of it, its callers do not say: they

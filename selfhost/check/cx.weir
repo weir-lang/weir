@@ -14,6 +14,7 @@ use std::string::{String};
 use ast::{Destr, Kind};
 use check::capture::{Held, NOTHING, Whose};
 use check::crossing::{Crossed};
+use check::droprow::{Row};
 use check::edge;
 use check::deferred::{Deferred};
 use check::edge::{Edged, Followed, Frame, Join};
@@ -27,7 +28,7 @@ use check::served::{Bytes};
 use check::flow::{Flow, Fork, Round, holds};
 use check::holds::{Holds};
 use check::kind::{Kinds, Owns, at_forget};
-use check::origin::{Trace};
+use check::origin::{Makers, Trace};
 use check::par::{Beside};
 use check::cycles::{Edge};
 use check::evaluated::{Evaluated};
@@ -428,6 +429,8 @@ pub struct Here {
     // The locals whose types hold no borrow, once the unit's moves are noted (check::moves): what is
     // stored in one leads nowhere past it.
     pub shut: BitSet<LocalId>,
+    // The rows that make each value, once they were asked for.
+    pub made: Option<Makers>,
     // The storage the code set some of, field by field or by a call, and where.
     pub begun: Buf<(LocalId, u32)>,
     // What breaks a rule where an abort is taken (check::edge).
@@ -438,8 +441,8 @@ pub struct Here {
     pub held: Held,
     // The unit's `&out` parameters.
     pub outs: Buf<LocalId>,
-    // What the `on_abort` block around has used.
-    pub named: Option<Buf<LocalId>>,
+    // What the `on_abort` block around has used, each with whether it first gave it a value anew.
+    pub named: Option<Buf<(LocalId, Bool)>>,
     // How many forms of the unit were not judged.
     pub gaps: u32,
     // The capabilities the path performed a `raise` op of, where it ended by it, and the first act of
@@ -622,6 +625,9 @@ pub struct Cx {
     // The name of each item, and which names which (check::reach).
     pub reads: (Buf<Name>, Buf<Edge>),
     pub evaluated: Evaluated,
+    // What destroying a value of each type does, kept while installations are judged, once every type is
+    // declared (check::droprow).
+    pub rows: Option<HashMap<TyId, Row>>,
     // The items that the program's `use` lines bring in, by their Core W names, and what it calls each.
     pub imports: Buf<(Name, Name)>,
     // Whether the program is written in Core W: what is told of a surface program has Core W's names,
@@ -643,8 +649,6 @@ pub struct Cx {
     // Those whose values it destroys by whatever capability, once every body is judged.
     pub spent: HashSet<ParamId>,
     pub used: Buf<Used>,
-    // The types whose values raw code destroys, by the capabilities it names.
-    pub razed: Buf<TyId>,
     // Whether what the program publishes is asked for, and then the handlers whose code holds a value of
     // its `with`'s type as the task moves.
     pub publishes: Bool,
@@ -683,6 +687,8 @@ pub struct Cx {
     // Which cycle of calls each unit is on, and the handlers a clause of which drives a body before its
     // end (check::frames).
     pub cycles: Buf<u32>,
+    // By unit, its capability parameters that frames are chunks of.
+    pub chunks: Buf<Buf<u32>>,
     pub drives: HashSet<HandlerId>,
     // Where a clause drives a body before its end.
     pub early: HashSet<u32>,
@@ -699,7 +705,7 @@ pub struct Cx {
     pub endings: Buf<Ending>,
     // The capabilities that an `unbox` in each unit may take unnamed.
     pub opened: Buf<(Name, Name)>,
-    pub kept: Buf<Kept>,
+    pub kept: Buf<Box<Kept>>,
     pub holds: Holds,
     pub past: Buf<Past>,
     // Why units need of their parameters what their code alone does not say.
@@ -810,10 +816,12 @@ impl Cx {
             unplaced: Buf::new(),
             proofs: Buf::new(),
             hands: Buf::new(),
-            trials: Buf::new(),
+            // Those that typing found are not to be told again.
+            trials: self.trials.clone(),
             endless: false,
             reads: (Buf::new(), Buf::new()),
             evaluated: Evaluated::new(),
+            rows: None,
             imports: self.imports.clone(),
             is_core: self.is_core,
             absent: self.absent.clone(),
@@ -825,7 +833,6 @@ impl Cx {
             judged: HashMap::new(),
             ended: self.ended.clone(),
             spent: self.spent.clone(),
-            razed: self.razed.clone(),
             publishes: self.publishes,
             goes: HashSet::new(),
             used: Buf::new(),
@@ -843,6 +850,7 @@ impl Cx {
             shares: Buf::new(),
             stops: self.stops.clone(),
             cycles: self.cycles.clone(),
+            chunks: self.chunks.clone(),
             drives: self.drives.clone(),
             early: self.early.clone(),
             // What is asked of an expression's type is told as it is typed, before there are twins.
@@ -881,6 +889,27 @@ impl Cx {
         }
     }
 
+    // The checker as it stands once every unit is judged, for `check::copies`: `twin`, and what was
+    // learnt of the units.
+    pub fn learnt(&self) -> Cx with Alloc, Panic {
+        Cx {
+            evaluated: self.evaluated.clone(),
+            rows: None,
+            goes: self.goes.clone(),
+            used: self.used.clone(),
+            installs: self.installs.clone(),
+            slots: self.slots.clone(),
+            envelopes: self.envelopes.clone(),
+            edged: self.edged.clone(),
+            feet: self.feet.clone(),
+            meets: self.meets.clone(),
+            served: self.served.clone(),
+            lent: self.lent.clone(),
+            answered: self.answered.clone(),
+            ..self.twin()
+        }
+    }
+
     pub fn new() -> Cx with Alloc, Panic {
         Cx {
             names: Names::new(),
@@ -899,6 +928,7 @@ impl Cx {
             endless: false,
             reads: (Buf::new(), Buf::new()),
             evaluated: Evaluated::new(),
+            rows: None,
             imports: Buf::new(),
             is_core: false,
             absent: Buf::new(),
@@ -910,7 +940,6 @@ impl Cx {
             judged: HashMap::new(),
             ended: HashSet::new(),
             spent: HashSet::new(),
-            razed: Buf::new(),
             publishes: false,
             goes: HashSet::new(),
             near: Buf::new(),
@@ -931,6 +960,7 @@ impl Cx {
             shares: Buf::new(),
             stops: Buf::new(),
             cycles: Buf::new(),
+            chunks: Buf::new(),
             drives: HashSet::new(),
             early: HashSet::new(),
             thrown: HashSet::new(),
@@ -996,16 +1026,16 @@ impl Cx {
         self.here.regions = self.prog.regions.len();
         if here.settled {
             here.over();
-            self.kept.push(Kept { here, locals, caps })
+            self.kept.push(Box::new(Kept { here, locals, caps }))
         } else if here.known {
             self.past.push(Past { unit: here.row, locals, caps })
         }
     }
 
     // Puts the code back in unit `k`, with nothing in scope.
-    pub fn back(&mut self, k: Kept) with Alloc, Panic {
+    pub fn back(&mut self, k: Box<Kept>) with Alloc, Panic {
         self.enter(name::NONE);
-        let Kept { here, locals, caps } = k;
+        let Kept { here, locals, caps } = Box::into_inner(k);
         self.here = here;
         self.here.settled = false;
         self.locals = locals;
@@ -1111,7 +1141,7 @@ impl Cx {
             ty = self.types.branded(ty, Some(r))
         };
         let id = self.unnamed(ty, code);
-        self.locals[usize::from(id.0)].name = n;
+        self.locals[id.0].name = n;
         self.bind(n, Bound::Local(id));
         id
     }
@@ -1192,7 +1222,7 @@ impl Cx {
     // Brings the parameters `ps` into scope.
     pub fn tparams(&mut self, ps: Span<TParam>) with Alloc, Panic {
         for i in 0..ps.len {
-            let p = rows(&self.prog.tparams, ps)[usize::from(i)];
+            let p = rows(&self.prog.tparams, ps)[i];
             match p.sort {
                 Type => self.typed.push(Typed { name: p.name, is: ParamId(ps.at + i) }),
                 Region(r) => self.bind(p.name, Bound::Region(Region::Of(r))),
@@ -1224,11 +1254,11 @@ impl Cx {
             match s.is {
                 Bound::Region(r) => return Some(r),
                 Bound::Local(l) => {
-                    let l = self.locals[usize::from(l.0)];
+                    let l = self.locals[l.0];
                     if l.region.is_some() { return l.region }
                 },
                 Bound::Cap(c) => {
-                    let c = self.caps[usize::from(c.0)];
+                    let c = self.caps[c.0];
                     if self.opens(c) { return c.region }
                 },
             };
@@ -1294,11 +1324,11 @@ impl Cx {
     }
 
     pub fn local_of(&self, l: LocalId) -> Local with Panic {
-        self.locals[usize::from(l.0)]
+        self.locals[l.0]
     }
 
     pub fn cap_of(&self, c: CapId) -> Cap with Panic {
-        self.caps[usize::from(c.0)]
+        self.caps[c.0]
     }
 
     // Every capability in scope, the innermost first.
@@ -1368,11 +1398,8 @@ impl Cx {
     // Whether a value of `t` is consumed by name alone. In drop glue no type parameter is `linear`:
     // an instance at one runs none (R-Kinds clause 5).
     pub fn is_linear(&mut self, t: TyId) -> Bool with Alloc, Panic {
-        if let Self_::Dropped(s) = self.here.self_ {
-            if let Ty::Named(d, _, _) = self.ty(s) {
-                let t = at_forget(&self.prog, &mut self.types, d, t);
-                return self.destr(t) is Destr::Linear
-            }
+        if let Self_::Dropped(s) = self.here.self_ && let Ty::Named(d, _, _) = self.ty(s) {
+            return self.destr(at_forget(&self.prog, &mut self.types, d, t)) is Destr::Linear
         };
         self.destr(t) is Destr::Linear
     }
@@ -1421,6 +1448,7 @@ fn nowhere(unit: Name) -> Here with Alloc {
         raws: Buf::new(),
         handed: Buf::new(),
         shut: BitSet::new(),
+        made: None,
         begun: Buf::new(),
         raised: Buf::new(),
         thrown: Buf::new(),

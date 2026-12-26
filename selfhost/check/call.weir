@@ -2,9 +2,9 @@
 // W-FnValue, R-Home clauses 4 to 8, R-Owner): what each gives is held to a signature by check::fix.
 use std::buf::{Buf};
 use std::string::{String};
-use ast::{Call, CapArg, DestroyExpr, Destr, Expr, Foreign, Kind, Mutability, PerformExpr};
-use check::closure::{code_of};
-use check::cx::{Bound, CapId, Code, Cx, InClause, LocalId, Source, faulty};
+use ast::{BoundAttr, Call, CapArg, DestroyExpr, Destr, Expr, Foreign, Kind, Mutability, PerformExpr};
+use check::closure::{code_of, passed};
+use check::cx::{Bound, Cap, CapId, Code, Cx, InClause, LocalId, Self_, Source, faulty};
 use check::droprow::{destroyed, pooled};
 use check::decl::{Fn, FnId, Item};
 use check::edge;
@@ -17,7 +17,7 @@ use check::prints::{note_ints};
 use check::puts;
 use check::puts::{note_unseen};
 use check::held;
-use check::kind::{Owns, parts};
+use check::kind::{Owns, parts_of};
 use check::literal;
 use check::loan;
 use check::origin;
@@ -31,7 +31,10 @@ use check::raw::{holds_raw};
 use check::ranges;
 use check::recall;
 use check::row;
+use check::nature::{Nature};
+use check::say_bound::{asks};
 use check::say_escape;
+use check::supply::{Need, What};
 use check::report::{Checking, Rule, told};
 use check::same::{Variance, admits_at};
 use check::show;
@@ -74,15 +77,7 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with Ch
             ),
         )
     };
-    if f.promised && !cx.here.unsafe_ {
-        tells(
-            Rule::UnsafeScope,
-            cx.at,
-            || told(
-                f"`{c.callee}` is an `unsafe fn`, which asks something of its caller that no rule checks: call it inside `unsafe {{ … }}`, whose author answers for it",
-            ),
-        )
-    };
+    promised(cx, f);
     let Some(got) = given_all(cx, &c.caps) else { return ERROR };
     let targs = written_at(cx, &c.targs, c.targs_line);
     let caps = taken(cx, f.caps);
@@ -145,6 +140,19 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with Ch
         }
     };
     u.read(cx, f.ret)
+}
+
+// Judges that a call of `f`, where the code is, is in an `unsafe` block if `f` asks for one
+// (R-UnsafeScope clause 12).
+pub fn promised(cx: &Cx, f: Fn) with Checking {
+    if !f.promised || cx.here.unsafe_ { return };
+    tells(
+        Rule::UnsafeScope,
+        cx.at,
+        || told(
+            f"`{show::text(cx, f.name)}` is an `unsafe fn`, which asks something of its caller that no rule checks: call it inside `unsafe {{ … }}`, whose author answers for it",
+        ),
+    )
 }
 
 // Act `act` calls `f`, which does not come back, given `caps`: the path goes on past the `with` of each that
@@ -229,7 +237,18 @@ fn value(cx: &mut Cx, c: &Call, l: LocalId) -> TyId with Checking, Refuse {
     };
     let Some(f) = called(cx, t) else {
         if cx.types.has_error(t) { return ERROR };
-        return faulty(Rule::Type, cx.at, || told(f"`{c.callee}` is not callable"))
+        let on = if let Ty::Borrow(_, on) = cx.ty(t) { on } else { t };
+        return faulty(
+            Rule::Type,
+            cx.at,
+            || match cx.ty(on) {
+                // An `Fn` bound's: the surface writes the op (docs/surface.md §5).
+                Ty::Param(p) => told(
+                    f"`{c.callee}` is not callable: a value of type parameter `{show::text(cx, cx.prog.tparam(p).name)}` is called through its bound's `call` op",
+                ),
+                _ => told(f"`{c.callee}` is not callable"),
+            },
+        )
     };
     if cx.ty(t) is Ty::Fn(_) && cx.local_of(l).code is Code::None {
         tells(
@@ -352,9 +371,9 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with C
         held::recode(cx, l, Code::Held);
         flow::takes(cx, l)
     };
-    if let Some(c) = on { if o.kind is Kind::Raise && !cx.here.dead { throws(cx, c, act) } };
-    if o.kind is Kind::Raise | Kind::Terminal {
-        if let Some(c) = on { origin::raises(cx, c, o.name, ts.len()) }
+    if let Some(c) = on && o.kind is Kind::Raise && !cx.here.dead { throws(cx, c, act) };
+    if o.kind is Kind::Raise | Kind::Terminal && let Some(c) = on {
+        origin::raises(cx, c, o.name, ts.len())
     };
     if o.kind is Kind::Raise { origin::aborts(cx, on) };
     // No clause of one answers.
@@ -367,7 +386,7 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with C
         } else {
             false
         };
-        let lends = loan::result_lends(cx, o.ret, o.params, o.lends);
+        let lends = loan::op_lends(cx, g.of.effect, o);
         origin::performed(cx, c, o.params, lends, state)
     };
     t
@@ -389,7 +408,11 @@ fn locked(cx: &mut Cx, l: &String, es: &Buf<Expr>) -> TyId with Checking, Refuse
     let (_, own) = cx.row.next();
     let f = expr(cx, &es[1], None);
     if literal { origin::unlocks(cx) };
+    passed(cx, &es[1], f, None);
+    let act = cx.row.next_act();
     row::locks(cx, l, &es[1], own, brought);
+    // An abort of the callback leaves the lock, and the code around it.
+    edge::follows(cx, act, &[]);
     note_handed(cx, &[m]);
     let held = payload(cx, m);
     if held.is_none() && !cx.types.has_error(m) {
@@ -512,9 +535,9 @@ fn ended(cx: &mut Cx, x: &String) -> Option<TyId> with Checking {
 fn loses(cx: &mut Cx, t: TyId) -> Owns with Alloc, Panic {
     match cx.ty(t) {
         Ty::Mutex(u) | Ty::Array(_, u) => loses(cx, u),
-        Ty::Named(d, home, args) => {
+        Ty::Named(_, _, _) => {
             let held: Buf<TyId> = Buf::new();
-            parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
+            parts_of(&cx.prog, &mut cx.types, t, &mut held);
             let o = Owns::NOTHING;
             for &u in &held { o = o.and(cx.owns(u)) };
             o
@@ -526,7 +549,10 @@ fn loses(cx: &mut Cx, t: TyId) -> Owns with Alloc, Panic {
 // `forget x`, which a capability may be too: of a value that needs no destruction (R-Forget).
 pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Checking {
     let n = cx.names.of(x.as_bytes());
-    if cx.lookup(n) is Some(Bound::Cap(_)) { return UNIT };
+    if let Some(Bound::Cap(c)) = cx.lookup(n) {
+        abandoned(cx, x, c);
+        return UNIT
+    };
     let Some(t) = ended(cx, x) else { return UNIT };
     if !cx.types.has_error(t) && !(cx.destr(t) is Destr::Forget) {
         tells(
@@ -538,6 +564,31 @@ pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Checking {
         )
     };
     UNIT
+}
+
+// Judges `forget x` of the capability `c`, that no handler `destruct` serves it (R-Forget clause 2).
+fn abandoned(cx: &mut Cx, x: &String, c: CapId) with Checking {
+    let Cap { of, from, bound, .. } = cx.cap_of(c);
+    let e = if let Some(e) = of { show::cap(cx, e, None) } else { return };
+    let say = || told(f"`{x}` is a `{e}` handler instance; forgetting it would skip its join");
+    let keeps = match from {
+        Source::Installed(h) => !(cx.prog.handler(h).destr is Destr::Forget),
+        Source::Own => {
+            let Self_::State(h, _) = cx.here.self_ else { return };
+            !(cx.prog.handler(h).destr is Destr::Forget)
+        },
+        Source::Param(of) => {
+            let n = Need { of, is: What::Is(Nature::Forget) };
+            asks(cx, n, Rule::Forget, cx.at, &say());
+            false
+        },
+        Source::Closure => {
+            let attrs = cx.types.attrs.at(cx.types.bound_of(bound).attrs);
+            !attrs.iter().any(|a| *a is BoundAttr::Forget)
+        },
+        _ => false,
+    };
+    if keeps { tells(Rule::Forget, cx.at, say) }
 }
 
 // `destroy[c, …] x`.

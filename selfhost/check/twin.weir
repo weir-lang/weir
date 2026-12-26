@@ -1,19 +1,20 @@
 // The judgement of every unit (check::judge) on many cores. A twin is the checker as it stands once
 // every body is typed, copied: from then on nothing is declared, and a unit is judged from what it
-// holds and what was learnt of the units it runs. So the units go in turns, each after those that it
-// runs, and those of a turn at once, by the twins they were dealt to. After a turn each twin is told
-// what the others learnt in it.
+// holds and what was learnt of the units it runs. Each twin has units of its own, dealt by weight,
+// and goes over one once those that it reads of are over (check::schedule), told by then what the
+// others learnt.
 //
-// What a turn learns does not depend on how many twins there are, and what the units are at fault
+// So what is learnt does not depend on how many twins there are, and what the units are at fault
 // for is told in their order, so neither does what is said of a program.
 //
 // A twin numbers the types it meets by itself. Those it had when it was made have one number in all,
 // and only what a unit's points hold (check::moves) leaves its twin with others (check::numbers).
 use std::buf::{Buf};
+use std::cell::{OnceCell};
 use std::clone::{Clone};
 use check::backings;
 use check::backings::{Backs};
-use check::beside::{Besides, beside};
+use check::beside::{Beside, Besides, beside};
 use check::cx::{Cx, Kept, LocalId, OfCaps};
 use check::decl::{FnId, HandlerId};
 use check::deferred;
@@ -32,10 +33,12 @@ use check::prints::{Prints};
 use check::report;
 use check::report::{Checking, Found, Report, unsaid};
 use check::say_bound::{Asking, Because};
-use check::row::{Follow, Unit_};
+use check::schedule::{Order};
+use check::row::{By, Follow, Unit_};
 use check::served;
 use check::served::{Lent};
 use check::supply::{Need};
+use cores::{rest};
 use elab::name;
 use elab::name::{Name};
 use many::{Many, apart, each_or, taken};
@@ -49,9 +52,10 @@ pub enum Pass: forget copy {
 
 // A unit of a twin's.
 struct Mine {
+    u: usize,
     name: Name,
     // While it is to be gone over again.
-    kept: Option<Kept>,
+    kept: Option<Box<Kept>>,
     // Whether anything was learnt of it when it was last.
     news: Bool,
     // What it is at fault for, and the parameters it enters while it lends their state.
@@ -74,9 +78,10 @@ struct Twin {
     besides: Besides,
     backs: Backs,
     prints: Prints,
+    // The first to be asked for first.
     mine: Buf<Mine>,
-    // Past the last of those of each turn.
-    ends: Buf<usize>,
+    // How much of the last pass's `Log` it was told.
+    heard: usize,
 }
 
 // What the twins found, but for the faults.
@@ -89,67 +94,122 @@ pub struct Told {
 
 pub struct Twins {
     all: Buf<Twin>,
-    turns: Buf<Buf<usize>>,
-    // Whether a turn is worth its threads.
-    wide: Buf<Bool>,
+    order: Order,
+    // What the last pass learnt.
+    log: Log,
     // Of each unit, the twin that has it and its place there.
     of: Buf<Option<(usize, usize)>>,
+}
+
+// What a pass learnt, each unit's beside the others', and in the order it was told. Whoever is told of a
+// unit sees all that was told before it.
+struct Log {
+    // By unit.
+    news: Buf<OnceCell<News>>,
+    // How many there are, and one past the unit of each: 0 while that is not written yet.
+    len: Atomic<usize>,
+    units: Buf<Atomic<usize>>,
+}
+
+impl Log {
+    fn new(n: usize) -> Log with Alloc {
+        let (news, units): (Buf<OnceCell<News>>, Buf<Atomic<usize>>) = (Buf::new(), Buf::new());
+        news.resize_with(n, || OnceCell::new());
+        units.resize_with(n, || atomic(0));
+        Log { news, len: atomic(0), units }
+    }
+
+    // Tells `x`, of unit `u`.
+    fn adds(&self, u: usize, x: News) with Free, Panic {
+        let _ = self.news[u].try_set(x);
+        let k = self.len.fetch_add(1, AcqRel);
+        self.units[k].store(u + 1, Release)
+    }
+
+    // The `k`th, below `len`; `None` while the twin that told it is between its two writes.
+    fn at(&self, k: usize) -> Option<(usize, &News)> with Panic {
+        let u = self.units[k].load(Acquire).checked_sub(1)?;
+        Some((u, self.news[u].get()?))
+    }
+}
+
+// What a twin has for the others of a unit it went over.
+struct News {
+    by: usize,
+    is: Unit_,
+    what: What,
+}
+
+enum What {
+    Learnt(Learnt),
+    Judged(Judged),
+}
+
+struct Judged {
+    did: Beside,
+    frees: Buf<(HandlerId, By)>,
+    tasks: Buf<Deferred>,
+}
+
+// A twin that panics ends the pass for the others too.
+handler Fails(over: &Atomic<Bool>) for Panic with Panic {
+    fn panic(m) {
+        self.over.store(true, Release);
+        Panic.panic(m)
+    }
 }
 
 // The acts below which a program is judged by one: a twin takes its time to make.
 const WORTH: usize = 20_000;
 
-// The acts of a turn, likewise, for threads to go over it.
-const APART: usize = 1_000;
-
 impl Twins {
-    // Deals `kept` out, the units of `turns`. What is in `cx` is taken until `end`.
-    pub fn new(cx: &mut Cx, all: &Follow, turns: Buf<Buf<usize>>, kept: Buf<Kept>) -> Twins with
+    // Deals `kept` out, `all` the units in their order. What is in `cx` is taken until `end`.
+    pub fn new(cx: &mut Cx, f: &Follow, all: Buf<usize>, kept: Buf<Box<Kept>>) -> Twins with
         Many,
         Lock portable,
         Alloc portable,
         Panic,
     {
-        let of: Buf<Option<Kept>> = Buf::new();
-        for _ in 0..all.units.len() { of.push(None) };
+        let of: Buf<Option<Box<Kept>>> = Buf::new();
+        of.resize_with(f.units.len(), || None);
+        let weights: Buf<usize> = Buf::new();
+        weights.resize(f.units.len(), 0);
+        let moves = Moves::new(f, &kept);
         let acts = 0usize;
-        let moves = Moves::new(all, &kept);
         for k in kept.into_iter() {
-            acts += k.here.trace.rows.len();
-            let u = k.here.row;
+            let (u, n) = (k.here.row, k.here.trace.rows.len());
+            acts += n;
+            weights[u] = n + 1;
             if let Some(o) = of.as_mut_slice().get_mut(u) { *o = Some(k) }
         };
+        all.retain(|&u| weights[u] != 0);
         let n = if acts < WORTH { 1 } else { width() };
-        let twins: Buf<Twin> = Buf::with_capacity(n);
         let copies = if n < 2 {
             Buf::new()
         } else {
             let (cx, moves) = (&*cx, &moves);
-            each_or(n - 1, |_| Twin::new(cx.twin(), moves.before(), all))
+            each_or(n - 1, |_| Twin::new(cx.twin(), moves.before(), f))
         };
-        twins.push(Twin::new(replace(cx, Cx::new()), moves, all));
+        let order = Order::new(cx, f, all, &weights);
+        let twins: Buf<Twin> = Buf::with_capacity(n);
+        twins.push(Twin::new(replace(cx, Cx::new()), moves, f));
         for t in copies.into_iter() { twins.push(t) };
-        let wide: Buf<Bool> = Buf::new();
         let dealt: Buf<Option<(usize, usize)>> = Buf::new();
-        dealt.resize(all.units.len(), None);
-        for us in &turns {
-            // The largest first, each to the twin with the least of the turn.
-            let sized: Buf<(usize, usize)> = Buf::new();
-            for &u in us {
-                if let Some(k) = &of[u] { sized.push((k.here.trace.rows.len() + 1, u)) }
-            };
-            sized.sort_by_key(|x| (usize::MAX - x.0, x.1));
-            let loads: Buf<usize> = Buf::new();
-            loads.resize(n, 0);
-            for &(size, u) in &sized {
-                let to = 0usize;
-                for i in 1..n { if loads[i] < loads[to] { to = i } };
-                if let Some(l) = loads.as_mut_slice().get_mut(to) { *l += size };
-                let at = twins[to].mine.len();
-                if let Some(d) = dealt.as_mut_slice().get_mut(u) { *d = Some((to, at)) };
+        dealt.resize(f.units.len(), None);
+        let hands = if n == 1 {
+            let one: Buf<Buf<usize>> = Buf::new();
+            one.push(order.all.clone());
+            one
+        } else {
+            order.dealt(n, &weights)
+        };
+        for us in &hands, to in 0usize.. {
+            for &u in us, at in 0usize.. {
+                dealt[u] = Some((to, at));
                 let kept = of[u].take();
                 let name = kept.as_ref().map(|k| k.here.unit) ?? name::NONE;
                 twins[to].mine.push(Mine {
+                    u,
                     name,
                     kept,
                     news: false,
@@ -160,114 +220,113 @@ impl Twins {
                     trials: Buf::new(),
                     ran: ((0, 0), (0, 0)),
                 })
-            };
-            wide.push(APART < sized.iter().map(|x| x.0).sum());
-            for t in &mut twins { t.ends.push(t.mine.len()) }
+            }
         };
-        Twins { all: twins, turns, wide, of: dealt }
+        Twins { all: twins, order, log: Log::new(0), of: dealt }
     }
 
     // Goes over every unit once; whether anything was learnt. `pass` is told of as the work goes on, for
     // who may end it.
-    pub fn goes(&mut self, all: &Follow, how: Pass) -> Bool with
+    pub fn goes(&mut self, f: &Follow, how: Pass) -> Bool with
         Many,
         Lock portable,
         Alloc portable,
         Panic,
         Report,
     {
-        let news = false;
         let n = self.all.len();
-        for turn in 0..self.turns.len() {
-            if width() < 2 || n == 1 || !self.wide[turn] {
-                for t in &mut self.all { t.goes(all, turn, how) }
-            } else {
-                let cells = apart(&mut self.all);
-                pass();
-                self.all = each_or(n, |i| {
-                    with report::Quiet;
-                    let t = taken(&cells[i]);
-                    t.goes(all, turn, how);
-                    t
-                })
-            };
-            for i in 0..self.turns[turn].len() {
-                let u = self.turns[turn][i];
-                let (of, at) = self.of[u] ?? continue;
-                if !self.all[of].mine[at].news { continue };
-                news = true;
-                if 1 < n { self.tells(all, of, u, how) }
-            }
+        pass();
+        // The first is what the compiler knows of a program for one thread.
+        if width() < 2 || n == 1 {
+            let t = &mut self.all[0];
+            for i in 0..t.mine.len() { t.goes(f, i, how) }
+        } else {
+            self.log = Log::new(f.units.len());
+            let cells = apart(&mut self.all);
+            let left = self.order.start();
+            let (over, ended): (Atomic<usize>, Atomic<Bool>) = (atomic(0), atomic(false));
+            let (order, log) = (&self.order, &self.log);
+            self.all = each_or(n, |by| {
+                with report::Quiet;
+                with Fails(&ended);
+                let t = taken(&cells[by]);
+                t.heard = 0;
+                let todo: Buf<usize> = (0..t.mine.len()).iter().collect();
+                while !todo.is_empty() && !ended.load(Acquire) {
+                    let k = todo.position(|&i| left[t.mine[i].u].load(Acquire) == 0) ?? {
+                        rest();
+                        continue
+                    };
+                    let i = todo.remove(k);
+                    t.hears(log, by);
+                    t.goes(f, i, how);
+                    if let Some(x) = t.news(f, i, how, by) { log.adds(t.mine[i].u, x) };
+                    order.over(&left, t.mine[i].u);
+                    over.fetch_add(1, Release);
+                };
+                // What was learnt last is for the pass after, and of the last pass for the first alone.
+                if by == 0 || !(how is Pass::Judges) {
+                    while over.load(Acquire) < order.all.len() && !ended.load(Acquire) { rest() };
+                    t.hears(log, by)
+                };
+                t
+            })
         };
-        news
-    }
-
-    // Tells the others what twin `of` learnt of `u`.
-    fn tells(&mut self, all: &Follow, of: usize, u: usize, how: Pass) with Alloc, Panic {
-        let is = all.units[u].is;
-        if how is Pass::Judges {
-            let from = replace(&mut self.all[of].besides, Besides::none());
-            let frees = self.all[of].moves.frees_of(is);
-            let tasks: Buf<Deferred> = match is {
-                Unit_::Fn(f) => deferred::found(&self.all[of].cx, f),
-                _ => Buf::new(),
-            };
-            for t in &mut self.all, i in 0usize.. {
-                if i == of { continue };
-                t.besides.takes(&from, u, is);
-                t.moves.frees.extend_from_slice(&frees);
-                deferred::told(&mut t.cx, &tasks)
-            };
-            self.all[of].besides = from;
-            return
-        };
-        let l = Learnt::of(&self.all[of].cx, is);
-        for t in &mut self.all, i in 0usize.. { if i != of { l.told(&mut t.cx, is) } }
+        self.all.iter().any(|t| t.mine.iter().any(|m| m.news))
     }
 
     // Tells of every fault in the order of the units, adds what they need of their parameters, and gives
     // `cx` back.
-    pub fn end(self, cx: &mut Cx, needs: &mut Buf<(usize, Need)>) -> Told with Checking {
-        let Twins { all: twins, turns, of, .. } = self;
+    pub fn end(self, cx: &mut Cx, needs: &mut Buf<(usize, Need)>) -> Told with
+        Many,
+        Lock portable,
+        Alloc portable,
+        Panic,
+        Report,
+    {
+        let Twins { all: twins, order, of, .. } = self;
         let first = twins.remove(0);
         for t in &mut twins {
             for p in replace(&mut t.cx.past, Buf::new()).into_iter() { first.cx.past.push(p) };
             t.moves.carries(&mut t.way, &t.cx.types, &mut first.cx.types)
         };
-        for us in &turns {
-            for &u in us {
-                let (of, at) = of[u] ?? continue;
-                if of != 0 { first.takes(&twins[of - 1], at, u) };
-                let mine = if of == 0 { &mut first.mine } else { &mut twins[of - 1].mine };
-                let found = replace(&mut mine[at].found, Buf::new());
-                let m = if of == 0 { &first.mine[at] } else { &twins[of - 1].mine[at] };
-                unit(first.cx.names.text(m.name));
-                pass();
-                let at = 1u32;
-                for f in found.into_iter() {
-                    while at < f.pass {
-                        pass();
-                        at += 1
-                    };
-                    let Found { rule, at, told, .. } = f;
-                    let told = Some(told);
-                    tells(rule, at, || told.take() ?? unsaid(rule))
+        for &u in &order.all {
+            let (of, at) = of[u] ?? continue;
+            if of != 0 { first.takes(&twins[of - 1], at, u) };
+            let mine = if of == 0 { &mut first.mine } else { &mut twins[of - 1].mine };
+            let found = replace(&mut mine[at].found, Buf::new());
+            let m = if of == 0 { &first.mine[at] } else { &twins[of - 1].mine[at] };
+            unit(first.cx.names.text(m.name));
+            pass();
+            let at = 1u32;
+            for f in found.into_iter() {
+                while at < f.pass {
+                    pass();
+                    at += 1
                 };
-                first.cx.shares.extend_from_slice(&m.shares);
-                needs.extend_from_slice(&m.needs);
-                first.cx.trials.extend_from_slice(&m.trials);
-                for a in &m.asks {
-                    let a = *a;
-                    if let (Because::Told(rule, line, words, k), true) = (a.by, of != 0) {
-                        let words = first.cx.names.of(twins[of - 1].cx.names.text(words));
-                        a.by = Because::Told(rule, line, words, k)
-                    };
-                    first.cx.askings.push(a)
-                }
+                let Found { rule, at, told, .. } = f;
+                let told = Some(told);
+                tells(rule, at, || told.take() ?? unsaid(rule))
+            };
+            first.cx.shares.extend_from_slice(&m.shares);
+            needs.extend_from_slice(&m.needs);
+            first.cx.trials.extend_from_slice(&m.trials);
+            for a in &m.asks {
+                let a = *a;
+                if let (Because::Told(rule, line, words, k), true) = (a.by, of != 0) {
+                    let words = first.cx.names.of(twins[of - 1].cx.names.text(words));
+                    a.by = Because::Told(rule, line, words, k)
+                };
+                first.cx.askings.push(a)
             }
         };
         let Twin { cx: whole, moves, besides, backs, prints, .. } = first;
         *cx = whole;
+        // Many threads give back what many took.
+        let cells = apart(&mut twins);
+        each_or(cells.len(), |k| {
+            let _ = taken(&cells[k]);
+        });
         Told { moves, besides, backs, prints }
     }
 }
@@ -282,6 +341,41 @@ impl Twin {
         self.prints.takes(&from.prints, u, prints)
     }
 
+    // Is told what the others learnt since it last was, itself being `by`.
+    fn hears(&mut self, log: &Log, by: usize) with Alloc, Panic {
+        let to = log.len.load(Acquire);
+        while self.heard < to {
+            let (u, x) = log.at(self.heard) ?? continue;
+            self.heard += 1;
+            if x.by == by { continue };
+            match &x.what {
+                What::Learnt(l) => l.told(&mut self.cx, x.is),
+                What::Judged(j) => {
+                    self.besides.takes(&j.did, u, x.is);
+                    self.moves.frees.extend_from_slice(&j.frees);
+                    deferred::told(&mut self.cx, &j.tasks)
+                },
+            }
+        }
+    }
+
+    // What the others are to know of its `i`th unit, just gone over.
+    fn news(&self, all: &Follow, i: usize, how: Pass, by: usize) -> Option<News> with Alloc, Panic {
+        let m = &self.mine[i];
+        let is = all.units[m.u].is;
+        if !(how is Pass::Judges) {
+            if !m.news { return None };
+            return Some(News { by, is, what: What::Learnt(Learnt::of(&self.cx, is)) })
+        };
+        let tasks: Buf<Deferred> = match is {
+            Unit_::Fn(f) => deferred::found(&self.cx, f),
+            _ => Buf::new(),
+        };
+        let j = Judged { did: self.besides.of(m.u, is), frees: self.moves.frees_of(is), tasks };
+        if j.did.is_nothing() && j.frees.is_empty() && j.tasks.is_empty() { return None };
+        Some(News { by, is, what: What::Judged(j) })
+    }
+
     fn new(cx: Cx, moves: Moves, all: &Follow) -> Twin with Alloc {
         Twin {
             way: Way::new(&cx.names, &cx.types),
@@ -291,63 +385,64 @@ impl Twin {
             backs: Backs::new(all),
             prints: Prints::new(all),
             mine: Buf::new(),
-            ends: Buf::new(),
+            heard: 0,
         }
     }
 
-    fn goes(&mut self, all: &Follow, turn: usize, how: Pass) with Checking {
-        let from = if turn == 0 { 0 } else { self.ends[turn - 1] };
-        for i in from..self.ends[turn] {
-            let k = self.mine[i].kept.take() ?? continue;
-            pass();
-            let cx = &mut self.cx;
-            let found: Buf<Found> = Buf::new();
-            let needs: Buf<(usize, Need)> = Buf::new();
-            let (shares, asks) = (cx.shares.len(), cx.askings.len());
-            let trials = cx.trials.len();
-            cx.back(k);
-            let news = match how {
-                Answers => {
-                    with report::Quiet;
-                    let news = answers(cx, all);
-                    served::notes(cx) || news
-                },
-                Learns => lent::learns(cx, all),
-                Judges => {
-                    let from = (self.backs.met(), self.prints.met());
-                    {
-                        with report::Kept(&mut found, 0, false);
-                        origin::leads(cx, all);
+    // Goes over its `i`th unit.
+    fn goes(&mut self, all: &Follow, i: usize, how: Pass) with Checking {
+        let k = self.mine[i].kept.take() ?? return;
+        pass();
+        let cx = &mut self.cx;
+        let found: Buf<Found> = Buf::new();
+        let needs: Buf<(usize, Need)> = Buf::new();
+        let (shares, asks) = (cx.shares.len(), cx.askings.len());
+        let trials = cx.trials.len();
+        cx.back(k);
+        let news = match how {
+            Answers => {
+                with report::Quiet;
+                let news = answers(cx, all);
+                served::notes(cx) || news
+            },
+            Learns => lent::learns(cx, all),
+            Judges => {
+                let from = (self.backs.met(), self.prints.met());
+                {
+                    with report::Kept(&mut found, 0, false);
+                    origin::leads(cx, all);
+                    pass();
+                    lent::judge(cx, all);
+                    if let Some(f) = follow(cx) {
                         pass();
-                        lent::judge(cx, all);
-                        if let Some(f) = follow(cx) {
-                            pass();
-                            escape::judge(cx, all, &f, &mut needs);
-                            pass();
-                            notes(cx, all, &f, &mut self.moves);
-                            pass();
-                            beside(cx, all, &f, &mut self.besides);
-                            backings::notes(cx, all, &f, &mut self.backs);
-                            prints::notes(cx, &f, &mut self.prints)
-                        }
-                    };
-                    self.mine[i].ran = ((from.0, self.backs.met()), (from.1, self.prints.met()));
-                    true
-                },
-            };
-            self.mine[i].news = news;
-            if how is Pass::Judges {
-                self.mine[i].found = found;
-                self.mine[i].needs = needs;
-                self.mine[i].shares = cx.shares.split_off_checked(shares);
-                self.mine[i].trials = cx.trials.split_off_checked(trials);
-                self.mine[i].asks = cx.askings.split_off_checked(asks);
-                cx.enter(name::NONE)
-            } else {
-                cx.here.settled = true;
-                cx.enter(name::NONE);
-                self.mine[i].kept = cx.kept.pop()
-            }
+                        escape::judge(cx, all, &f, &mut needs);
+                        pass();
+                        notes(cx, all, &f, &mut self.moves);
+                        pass();
+                        beside(cx, all, &f, &mut self.besides);
+                        backings::notes(cx, all, &f, &mut self.backs);
+                        prints::notes(cx, &f, &mut self.prints)
+                    }
+                };
+                self.mine[i].ran = ((from.0, self.backs.met()), (from.1, self.prints.met()));
+                true
+            },
+        };
+        self.mine[i].news = news;
+        // What one pass learnt so the next does not find again.
+        for x in &cx.trials.split_off_checked(trials) {
+            if !self.mine[i].trials.contains(x) { self.mine[i].trials.push(*x) }
+        };
+        if how is Pass::Judges {
+            self.mine[i].found = found;
+            self.mine[i].needs = needs;
+            self.mine[i].shares = cx.shares.split_off_checked(shares);
+            self.mine[i].asks = cx.askings.split_off_checked(asks);
+            cx.enter(name::NONE)
+        } else {
+            cx.here.settled = true;
+            cx.enter(name::NONE);
+            self.mine[i].kept = cx.kept.pop()
         }
     }
 }

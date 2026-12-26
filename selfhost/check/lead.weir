@@ -67,7 +67,7 @@ impl Scanned {
 }
 
 handler Scan(key: &[u8], side: u32, mut to: &mut Scanned) for Visit with Alloc, Panic {
-    fallible fn part(p, _line, _depth) {
+    fallible fn part(p, line, _depth) {
         let to = &mut *self.to;
         let e = match p {
             Part::Let(l) => {
@@ -77,14 +77,13 @@ handler Scan(key: &[u8], side: u32, mut to: &mut Scanned) for Visit with Alloc, 
             Part::Block(_) => return (),
             Part::Expr(e) => e,
         };
+        if line != self.side && e is Expr::Binary(_, _, _) | Expr::Call(_) {
+            let k: Buf<u8> = Buf::new();
+            if keyed(e, &mut k) && &k[..] == self.key && !to.copies.contains(&line) {
+                to.copies.push(line)
+            }
+        };
         match e {
-            Expr::At(l, x) if *l != self.side
-                && bare(x) is Expr::Binary(_, _, _) | Expr::Call(_) => {
-                let k: Buf<u8> = Buf::new();
-                if keyed(x, &mut k) && &k[..] == self.key && !to.copies.contains(l) {
-                    to.copies.push(*l)
-                }
-            },
             Expr::Assign(p, _) | Expr::Borrow(Mutability::Mut, p) => {
                 if let Some(x) = root(p) { to.written.push(x.clone()) }
             },
@@ -310,11 +309,9 @@ pub fn binds(cx: &mut Cx, a: &Asked, i: usize) -> Option<Rewrite> with Alloc, Pa
         Within(b) => b,
         _ => Bounds::none(),
     };
-    if let Some(t) = typed(cx, e) {
-        if let Some(r) = range(cx, t) {
-            own.above.push(Value::Const(r.lo));
-            own.below.push(Value::Const(r.hi))
-        }
+    if let Some(t) = typed(cx, e) && let Some(r) = range(cx, t) {
+        own.above.push(Value::Const(r.lo));
+        own.below.push(Value::Const(r.hi))
     };
     let uses = |k: usize| -> Buf<u32> {
         if let Some(c) = &cx.here.leads[k].copies { return c.clone() };
@@ -499,7 +496,7 @@ fn at_entry(
         ts.push(t);
         for &u in &ts {
             let l = held_by(cx, u, n) ?? continue;
-            if let Some((b, _)) = best { if b.0 <= l.0 { continue } };
+            if let Some((b, _)) = best && b.0 <= l.0 { continue };
             if !is(u) { continue };
             best = Some((l, u))
         };
@@ -515,7 +512,7 @@ fn held_by(cx: &Cx, t: Term, n: u32) -> Option<LocalId> with Panic {
     let (l, deep) = match t {
         Local(l) => (LocalId(l), 0),
         Field(i) => {
-            let p = cx.here.terms.paths[usize::from(i)];
+            let p = cx.here.terms.paths[i];
             (p.root, count(cx.here.terms.steps.at(p.steps).len))
         },
         Ghost(_) => return None,

@@ -19,6 +19,7 @@ use check::decl;
 use check::expr::{bare};
 use check::fact::{Atom, Facts, Range, Term, Value};
 use check::footprint::{Write};
+use check::origin::{is_local};
 use check::prove;
 use check::prove::{Taken};
 use check::terms;
@@ -206,10 +207,25 @@ impl Truths {
         self.facts.retain(
             |t| match t {
                 Local(l) => kept.contains(l),
-                Field(i) => kept.contains(ts.paths[usize::from(i)].root.0),
+                Field(i) => kept.contains(ts.paths[i].root.0),
                 Ghost(_) => true,
             },
         )
+    }
+
+    // Forgets what names a local that a walk since taken back declared, there being `n` before it: others
+    // have their numbers from here on.
+    pub fn undoes(&mut self, ts: &Terms, n: usize) with Alloc, Panic {
+        let kept = |l: LocalId| !is_local(l) || usize::from(l.0) < n;
+        self.facts.retain(
+            |t| match t {
+                Local(l) => kept(LocalId(l)),
+                Field(i) => kept(ts.paths[i].root),
+                Ghost(_) => true,
+            },
+        );
+        self.aims.retain(|h| kept(h.by) && kept(h.aim.to.root));
+        self.paid.retain(|p| kept(p.of))
     }
 }
 
@@ -313,15 +329,15 @@ fn t_range(i: IntTy) -> Option<Range> {
 pub fn type_of(cx: &Cx, t: Term) -> TyId with Panic {
     match t {
         Local(l) => cx.local_of(LocalId(l)).ty,
-        Field(i) => cx.here.terms.paths[usize::from(i)].ty,
-        Ghost(g) => cx.here.terms.ghosts[usize::from(g)],
+        Field(i) => cx.here.terms.paths[i].ty,
+        Ghost(g) => cx.here.terms.ghosts[g],
     }
 }
 
 // The local field term `t` is read from, unless it is read through a borrow.
 pub fn owner(cx: &Cx, t: Term) -> Option<LocalId> with Panic {
     let Field(i) = t else { return None };
-    let p = cx.here.terms.paths[usize::from(i)];
+    let p = cx.here.terms.paths[i];
     if p.deref { None } else { Some(p.root) }
 }
 
@@ -340,7 +356,7 @@ pub fn assume(cx: &mut Cx, a: Atom) with Alloc, Panic {
 // read from say (R-Invariant clause 4).
 pub fn ranged(cx: &mut Cx, vs: &[Value]) with Alloc, Panic {
     let ts = cx.here.flow.truths.facts.named();
-    for &v in vs { if let Of(t, _) = v { if !ts.contains(&t) { ts.push(t) } } };
+    for &v in vs { if let Of(t, _) = v && !ts.contains(&t) { ts.push(t) } };
     let i = 0usize;
     while i < ts.len() {
         let t = ts[i];
@@ -353,7 +369,7 @@ pub fn ranged(cx: &mut Cx, vs: &[Value]) with Alloc, Panic {
 
 // Assumes the invariant of the struct whose field path `p` reads; the terms it names join `ts`.
 fn invariants(cx: &mut Cx, p: u32, ts: &mut Buf<Term>) with Alloc, Panic {
-    let p = cx.here.terms.paths[usize::from(p)];
+    let p = cx.here.terms.paths[p];
     let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(p.steps));
     if steps.pop() is None | Some(Step::Len) { return };
     let base = Place { steps, ty: ERROR, deref: p.deref, ..local(cx, p.root) };
@@ -370,7 +386,7 @@ fn invariants(cx: &mut Cx, p: u32, ts: &mut Buf<Term>) with Alloc, Panic {
         let (Exactly(a), Exactly(b)) = (part(cx, &base, f.lhs), part(cx, &base, f.rhs)) else {
             continue
         };
-        for v in [a, b] { if let Of(t, _) = v { if !ts.contains(&t) { ts.push(t) } } };
+        for v in [a, b] { if let Of(t, _) = v && !ts.contains(&t) { ts.push(t) } };
         assume(cx, atom(f.op, a, b))
     }
 }
@@ -408,7 +424,7 @@ pub fn wrote(p: &Place) -> Wrote {
 pub fn reaches(cx: &mut Cx, w: Wrote, but: Option<Term>) with Alloc, Panic {
     for &t in &cx.here.flow.truths.facts.named() {
         let Field(i) = t else { continue };
-        let q = cx.here.terms.paths[usize::from(i)];
+        let q = cx.here.terms.paths[i];
         if !q.deref || Some(t) == but { continue };
         let last = cx.here.terms.steps.at(q.steps).last().copied();
         let (f, met) = match w {
@@ -460,7 +476,7 @@ pub fn lent(cx: &mut Cx, a: &Expr, f: Option<Name>) -> Option<Place> with Alloc,
             p
         },
     };
-    if let Some(f) = f { if !p.step(cx, f) { return None } };
+    if let Some(f) = f && !p.step(cx, f) { return None };
     Some(p)
 }
 
@@ -636,7 +652,7 @@ pub fn written(cx: &mut Cx, p: &Place, but: Option<Term>) with Alloc, Panic {
     if p.steps.is_empty() && !p.deref { cx.here.flow.truths.facts.forget(Term::Local(p.root.0)) };
     for &t in &named {
         let Field(i) = t else { continue };
-        let q = cx.here.terms.paths[usize::from(i)];
+        let q = cx.here.terms.paths[i];
         if Some(t) == but || q.root != p.root { continue };
         let steps = cx.here.terms.steps.at(q.steps);
         let one = steps.starts_with(&p.steps) || p.steps.starts_with(steps);
@@ -973,7 +989,7 @@ pub fn declares(cx: &mut Cx, l: LocalId) with Alloc, Panic {
     for &t in &cx.here.flow.truths.facts.named() {
         let mine = match t {
             Local(i) => i == l.0,
-            Field(i) => cx.here.terms.paths[usize::from(i)].root == l,
+            Field(i) => cx.here.terms.paths[i].root == l,
             Ghost(_) => false,
         };
         if mine { cx.here.flow.truths.facts.forget(t) }
@@ -1008,7 +1024,7 @@ fn called(cx: &mut Cx, e: &Expr) -> Read with Alloc, Panic {
 // Whether one of `ws` is of a place that one of `facts`, over `ps`, names.
 fn stales(cx: &Cx, ps: Span<Param>, facts: Span<Fact>, ws: Span<Write>) -> Bool with Panic {
     for w in rows(&cx.prog.writes, ws) {
-        let p = rows(&cx.prog.params, ps)[usize::from(w.param)].name;
+        let p = rows(&cx.prog.params, ps)[w.param].name;
         for f in rows(&cx.prog.facts, facts) {
             for t in [f.lhs, f.rhs] {
                 let path = rows(&cx.prog.names, t.path);
@@ -1256,11 +1272,9 @@ fn computed(cx: &mut Cx, o: Op, c: &Call) -> Read with Alloc, Panic {
 }
 
 fn made(cx: &mut Cx, o: Op, c: &Call) -> Read with Alloc, Panic {
-    if !(o is Op::Arith(Add | Sub | AddProved | SubProved)) {
-        if let [l, r] = &c.args[..] {
-            let (v, _) = operation(cx, Folds::Op(o), [l, r]);
-            if v is Exactly(_) { return v }
-        }
+    if !(o is Op::Arith(Add | Sub | AddProved | SubProved)) && let [l, r] = &c.args[..] {
+        let (v, _) = operation(cx, Folds::Op(o), [l, r]);
+        if v is Exactly(_) { return v }
     };
     match o {
         Op::Convert(From) => {
@@ -1524,8 +1538,8 @@ fn quotient(cx: &mut Cx, x: Read, k: Read, shifts: Bool) -> Read with Alloc, Pan
     out.above.push(number(0));
     out.below.extend_from_slice(&xs.below);
     if let Some(hi) = highest(cx, &xs) { out.below.push(divided(hi, k0, shifts)) };
-    if let (Some(lo), Some(k1)) = (lowest(cx, &xs), highest(cx, &ks)) {
-        if k0 <= k1 { out.above.push(divided(lo, k1, shifts)) }
+    if let (Some(lo), Some(k1)) = (lowest(cx, &xs), highest(cx, &ks)) && k0 <= k1 {
+        out.above.push(divided(lo, k1, shifts))
     };
     Read::Within(out)
 }

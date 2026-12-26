@@ -50,6 +50,9 @@ impl Eq for Who = DeriveEq;
 pub fn who(cx: &Cx, w: Who) -> String with Alloc, Panic {
     match w {
         Local(l) => String::from_fmt(f"`{show::local(cx, l)}`"),
+        Left(l) if cx.local_of(l).depth != 0 => String::from_fmt(
+            f"what the closure stores through parameter `{show::local(cx, l)}`",
+        ),
         Left(l) => String::from_fmt(
             f"what {shape::unit(cx)} stores through parameter `{show::local(cx, l)}`",
         ),
@@ -60,7 +63,7 @@ pub fn who(cx: &Cx, w: Who) -> String with Alloc, Panic {
         Receiver(at) => {
             String::from_fmt(f"the receiver `{operand(Part::Bare, Operand { of: at, nth: 0 })}`")
         },
-        Glue(i) => match cx.here.trace.insts[usize::from(i.0)].of {
+        Glue(i) => match cx.here.trace.insts[i.0].of {
             Some(e) => String::from_fmt(f"capability `{show::effect(cx, e.effect)}`"),
             None => who(cx, Cap(i)),
         },
@@ -76,10 +79,7 @@ pub fn operand_of(cx: &Cx, at: usize, i: usize) -> Who with Panic {
     let rs = &cx.here.trace.rows;
     for k in at..rs.len() {
         let Calls(c) = rs[k].act else { continue };
-        if i == 0
-            && rs[k].line == rs[at].line
-            && receives(cx, cx.here.trace.calls[usize::from(c)].what)
-        {
+        if i == 0 && rs[k].line == rs[at].line && receives(cx, cx.here.trace.calls[c].what) {
             return Who::Receiver(rs[at].line)
         };
         break
@@ -89,7 +89,7 @@ pub fn operand_of(cx: &Cx, at: usize, i: usize) -> Who with Panic {
 
 // Instance `i` as the program names its capability.
 pub fn instance(cx: &Cx, i: InstId) -> String with Alloc, Panic {
-    let i = cx.here.trace.insts[usize::from(i.0)];
+    let i = cx.here.trace.insts[i.0];
     if let Some(c) = i.cap { return show::cap_at(cx, c) };
     let l = i.owner ?? return String::from_str("self");
     String::from_fmt(f"{show::local(cx, l)}.{if i.allocates { "alloc" } else { "free" }}")
@@ -169,8 +169,8 @@ fn by_closure(at: u32, call: String, closure: String) -> String with Alloc {
 // What the borrow that row `k` takes is of.
 fn lent_at(cx: &Cx, k: u32) -> Quoted with Panic {
     let rs = &cx.here.trace.rows;
-    let line = rs[usize::from(k)].line;
-    let before = rs[..usize::from(k)].iter().filter(
+    let line = rs[k].line;
+    let before = rs[..k].iter().filter(
         |r| r.line == line && if let Takes(_, t) = r.act { !t.copy } else { false },
     ).count();
     lent(line, u32::try_from(before) ?? 0)
@@ -186,7 +186,7 @@ fn borrowed(cx: &Cx, u: &Lending, d: Dep) -> Borrowed with Alloc, Panic {
     let excl = u.is_excl(d);
     loop {
         let site = u.site(d) ?? return Borrowed::of(0, Taken::Alone, String::new());
-        let row = cx.here.trace.rows[usize::from(site.row)];
+        let row = cx.here.trace.rows[site.row];
         let at = row.line;
         let mode = show::borrow(if excl { Mutability::Mut } else { Mutability::Shared });
         match row.act {
@@ -211,7 +211,7 @@ fn borrowed(cx: &Cx, u: &Lending, d: Dep) -> Borrowed with Alloc, Panic {
         };
         // What the callee keeps of an operand is lent by that.
         if let (Calls(i), true) = (row.act, site.nth >= KEPT) {
-            let vs = rows(&cx.here.trace.lists, cx.here.trace.calls[usize::from(i)].args);
+            let vs = rows(&cx.here.trace.lists, cx.here.trace.calls[i].args);
             let v = vs.get(usize::from(site.nth - KEPT)).copied() ?? NONE;
             let of = if v == NONE { None } else { lent_by(cx, u, v) };
             // One taken earlier: a loop's passes take theirs of each other.
@@ -235,7 +235,7 @@ fn borrowed(cx: &Cx, u: &Lending, d: Dep) -> Borrowed with Alloc, Panic {
             // A shared loan of a method's result is its receiver's; an op lends its handler's state.
             let method = !excl
                 && if let Act::Calls(i) = row.act {
-                    cx.here.trace.calls[usize::from(i)].what is Callee::Fn(_) | Callee::Built(_)
+                    cx.here.trace.calls[i].what is Callee::Fn(_) | Callee::Built(_)
                 } else {
                     false
                 };
@@ -253,7 +253,7 @@ fn is_found(cx: &Cx, v: ValId) -> Bool {
 pub fn picked(cx: &Cx, u: &Lending, d: Dep) -> Option<Dep> with Panic {
     let p = u.loan(d)?.at.part?;
     let l = u.loan(p)?;
-    if is_built(cx, cx.here.trace.rows[usize::from(l.row)].act) { None } else { Some(p) }
+    if is_built(cx, cx.here.trace.rows[l.row].act) { None } else { Some(p) }
 }
 
 fn is_taken_before(u: &Lending, d: Dep, at: excl::Site) -> Bool with Panic {
@@ -261,11 +261,7 @@ fn is_taken_before(u: &Lending, d: Dep, at: excl::Site) -> Bool with Panic {
 }
 
 fn is_built(cx: &Cx, a: Act) -> Bool with Panic {
-    if let Calls(i) = a {
-        cx.here.trace.calls[usize::from(i)].what is Callee::Built(_)
-    } else {
-        false
-    }
+    if let Calls(i) = a { cx.here.trace.calls[i].what is Callee::Built(_) } else { false }
 }
 
 // The one loan that `d` was taken through, of the storage it is of, and that no other of those was.
@@ -297,7 +293,7 @@ pub fn ended(cx: &Cx, u: &Lending, w: Who, d: Dep, e: End) -> Told with Alloc, P
     let (by, at) = by(cx, u, l, e.row);
     // Met where a pointer may lead besides, it is no loan taken through the value used.
     let instead = u.instead.iter().find(|x| x.0 == e.row && x.1 == d).map(|x| x.2);
-    if instead.is_some() { if let Use(v) = &by { by = By::Write(text(f"the use of `{*v}`")) } };
+    if instead.is_some() && let Use(v) = &by { by = By::Write(text(f"the use of `{*v}`")) };
     let t = ended_by(cx, w, &x, l.excl, &b, by, at, e.row);
     let g = borrowed(cx, u, instead ?? return t);
     t.note(
@@ -517,7 +513,7 @@ fn ran_by(cx: &Cx, k: u32, taken: Option<u32>) -> Option<u32> with Panic {
     if taken.is_some_and(|t| usize::from(t) > r) { return None };
     for i in usize::from(k)..rs.len() {
         let Act::Calls(c) = rs[i].act else { continue };
-        if usize::from(cx.here.trace.calls[usize::from(c)].from) <= r { return u32::try_from(i) }
+        if usize::from(cx.here.trace.calls[c].from) <= r { return u32::try_from(i) }
     };
     None
 }
@@ -542,7 +538,7 @@ pub fn served(cx: &Cx, u: &Lending, d: Dep, at: u32, e: End) -> Told with Alloc,
 // What of row `k` ended loan `l`, and where.
 fn by(cx: &Cx, u: &Lending, l: &Loan, k: u32) -> (By, u32) with Alloc, Panic {
     let from = ran_by(cx, k, u.site(l.dep).map(|s| s.row)) ?? k;
-    let row = cx.here.trace.rows[usize::from(from)];
+    let row = cx.here.trace.rows[from];
     let at = row.line;
     let by = match row.act {
         Stores(_, _, _) | Writes(_) => By::Write(text(f"the write to `{quote(Part::Target, at)}`")),
@@ -558,7 +554,7 @@ fn by(cx: &Cx, u: &Lending, l: &Loan, k: u32) -> (By, u32) with Alloc, Panic {
                 // A call's result refines its operands' loans, and was taken through none there.
                 through = l.at.through.iter().any(|x| !o.at.through.contains(x))
                     && u.site(l.dep).is_some_and(|s| {
-                        !(cx.here.trace.rows[usize::from(s.row)].act is Act::Calls(_))
+                        !(cx.here.trace.rows[s.row].act is Act::Calls(_))
                     })
             };
             match (shared, direct) {
@@ -582,7 +578,7 @@ fn by(cx: &Cx, u: &Lending, l: &Loan, k: u32) -> (By, u32) with Alloc, Panic {
         Installs(_, vs) => {
             let vs = rows(&cx.here.trace.lists, vs);
             let i = writer(cx, u, l, vs) ?? 0;
-            if let Some(b) = lends(cx, vs[usize::from(i)]) { return b };
+            if let Some(b) = lends(cx, vs[i]) { return b };
             By::Write(
                 text(
                     f"the call of handler `{quote(Part::Callee, at)}`, which writes through argument {i +| 1}",
@@ -590,12 +586,12 @@ fn by(cx: &Cx, u: &Lending, l: &Loan, k: u32) -> (By, u32) with Alloc, Panic {
             )
         },
         Calls(i) => {
-            let c = cx.here.trace.calls[usize::from(i)];
+            let c = cx.here.trace.calls[i];
             let vs = rows(&cx.here.trace.lists, c.args);
             let first = writer(cx, u, l, vs);
             let direct = if let Built(op) = c.what { is_direct(op) } else { false };
             if let (Some(i), Callee::Built(_), false) = (first, c.what, direct) {
-                if let Some(b) = lends(cx, vs[usize::from(i)]) { return b }
+                if let Some(b) = lends(cx, vs[i]) { return b }
             };
             // One that lends what it picks, and writes nothing, is told as the borrow it makes.
             let lent = c.out != NONE
@@ -620,7 +616,7 @@ fn lends(cx: &Cx, v: ValId) -> Option<(By, u32)> with Alloc, Panic {
     for r in &cx.here.trace.rows, k in 0u32.. {
         // A view of a place is of the borrow that it was made of.
         if let Calls(i) = r.act {
-            let c = cx.here.trace.calls[usize::from(i)];
+            let c = cx.here.trace.calls[i];
             if c.out == v && c.what is Callee::Built(_) {
                 return lends(cx, rows(&cx.here.trace.lists, c.args).first().copied()?)
             }
@@ -647,7 +643,7 @@ fn is_direct(op: Op) -> Bool {
 
 // The handler whose `with` made instance `i`.
 fn handler(cx: &Cx, i: InstId) -> String with Alloc, Panic {
-    if let Installed(h) = cx.here.trace.insts[usize::from(i.0)].from {
+    if let Installed(h) = cx.here.trace.insts[i.0].from {
         show::text(cx, cx.prog.handler(h).name)
     } else {
         instance(cx, i)
@@ -752,10 +748,10 @@ fn lent_by(cx: &Cx, u: &Lending, v: ValId) -> Option<Dep> with Panic {
     for r in &cx.here.trace.rows, k in 0u32.. {
         let made = match r.act {
             Takes(w, _) => w == v,
-            Calls(i) => cx.here.trace.calls[usize::from(i)].out == v,
+            Calls(i) => cx.here.trace.calls[i].out == v,
             _ => false,
         };
-        if made { if let Some(d) = u.taken_at(k) { return Some(d) } }
+        if made && let Some(d) = u.taken_at(k) { return Some(d) }
     };
     None
 }
@@ -830,12 +826,12 @@ pub fn entered(cx: &Cx, w: Option<Who>, i: Option<InstId>, row: u32) -> Told wit
         None => String::from_str("an argument"),
     };
     if let (None, None) = (i, own) {
-        let row = cx.here.trace.rows[usize::from(row)];
+        let row = cx.here.trace.rows[row];
         let across = match row.act {
             Resumes(_, _, _) => String::from_str("`resume`"),
             Cancels(_) => String::from_str("`cancel`"),
             Calls(k) => {
-                let c = cx.here.trace.calls[usize::from(k)];
+                let c = cx.here.trace.calls[k];
                 if c.what is Callee::Op(_, _) || c.caps.count() != 0 {
                     text(f"`{quote(Part::Edge, row.line)}`'s S edge")
                 } else {
@@ -981,12 +977,11 @@ pub fn kept(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
 pub fn together(
     cx: &Cx,
     at: u32,
-    on: (usize, &Buf<InstId>),
+    (n, caps): (usize, &Buf<InstId>),
     i: usize,
     j: usize,
     common: &Common,
 ) -> Told with Alloc, Panic {
-    let (n, caps) = on;
     let who = |k: usize| -> String {
         if k < n { return text(f"argument {k +| 1}") };
         text(f"the capability `{instance(cx, caps[k -| n])}`")
@@ -1035,7 +1030,7 @@ fn handed(at: u32, by: &String, to: &String, common: &Common) -> Told with Alloc
 // The nodes `of` that a message names, by their names.
 pub fn names(cx: &Cx, u: &Lending, of: &BitSet<Dep>) -> Buf<String> with Alloc, Panic {
     let out: Buf<String> = Buf::new();
-    for d in of { if let Some(n) = node(cx, u, d) { if !out.contains(&n) { out.push(n) } } };
+    for d in of { if let Some(n) = node(cx, u, d) && !out.contains(&n) { out.push(n) } };
     out
 }
 
@@ -1076,7 +1071,7 @@ fn node(cx: &Cx, u: &Lending, d: Dep) -> Option<String> with Alloc, Panic {
     let n = match u.web.what(d) {
         Slot(l) => local(cx, LocalId(l)),
         Behind(k) => {
-            let s = u.stands[usize::from(k)];
+            let s = u.stands[k];
             text(f"{if s.first { "*" } else { "**" }}{local(cx, s.of)}")
         },
         Own => String::from_str("self"),

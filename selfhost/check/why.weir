@@ -3,6 +3,7 @@
 // they are made once it is reported.
 use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
+use check::edge::{Landing};
 use check::cx::{Awaited, Cx, Local, LocalId, Self_, Waiting};
 use check::decl::{Item};
 use check::quote::{Part, quote};
@@ -120,6 +121,8 @@ pub struct Late: forget copy {
     pub rule: Rule,
     pub at: u32,
     pub why: Why,
+    // What the path it is on goes on by, where that is not known.
+    pub only: Option<Landing> = None,
 }
 
 impl Eq for Entry = DeriveEq;
@@ -131,7 +134,7 @@ impl Renumber for Late = DeriveRenumber;
 impl Renumber for Why {
     fn renumber(&mut self, to: To) with Panic {
         fields(self, to);
-        if let Why::Proof(n) = self { *n = to.at.proofs[usize::from(*n)] }
+        if let Why::Proof(n) = self { *n = to.at.proofs[*n] }
     }
 }
 
@@ -154,7 +157,7 @@ impl Late {
         let t = w.told();
         // What has no name, or is a field, no guard can consume.
         if let Why::Live(l) = self.why {
-            let of = ls[usize::from(l.0)];
+            let of = ls[l.0];
             if of.part.is_none() && of.name != name::NONE {
                 t.bare.push(Bare { rule: self.rule, at: self.at, name: w.name(l) })
             }
@@ -182,12 +185,12 @@ struct Words {
 
 impl Words {
     fn name(&self, l: LocalId) -> String with Alloc, Panic {
-        show::named(self.cx, self.ls[usize::from(l.0)])
+        show::named(self.cx, self.ls[l.0])
     }
 
     // `x: T`.
     fn typed(&self, l: LocalId) -> String with Alloc, Panic {
-        let t = self.ls[usize::from(l.0)].ty;
+        let t = self.ls[l.0].ty;
         String::from_fmt(f"{self.name(l)}: {show::ty(self.cx, t)}")
     }
 
@@ -206,7 +209,7 @@ impl Words {
 
     // `t`, noted where `l` is bound.
     fn bound(&self, t: Told, l: LocalId, more: Str) -> Told with Alloc, Panic {
-        let at = self.ls[usize::from(l.0)].line;
+        let at = self.ls[l.0].line;
         if at == NOWHERE { t } else { t.note(at, f"`{self.name(l)}` is bound here{more}") }
     }
 
@@ -216,7 +219,7 @@ impl Words {
         match self.late.why {
             Plain => told(f"it breaks {self.late.rule.name()}"),
             Says(n) => told(f"{show::text(cx, n)}"),
-            Proof(n) => say_fact::unproved(cx, &cx.proofs[usize::from(n)]),
+            Proof(n) => say_fact::unproved(cx, &cx.proofs[n]),
             Moved(l, from) => {
                 let x = self.name(l);
                 let t = told(f"use of moved value `{x}`");
@@ -395,7 +398,7 @@ impl Words {
     }
 
     fn kept(&self, l: LocalId) -> Told with Alloc, Panic {
-        let l = self.ls[usize::from(l.0)];
+        let l = self.ls[l.0];
         let f = String::from_fmt(
             f"{show::text(self.cx, l.part ?? name::NONE)}: {show::ty(self.cx, l.ty)}",
         );
@@ -411,7 +414,7 @@ impl Words {
 
     fn over(&self, t: TyId, l: Option<LocalId>, v: u32, linear: Bool) -> Told with Alloc, Panic {
         // A field of `self` is a place, though a local stands for it.
-        let what = match l.filter(|l| self.cx.local_of(*l).part.is_none()) {
+        let what = match l.filter(|l| self.ls[usize::from(l.0)].part.is_none()) {
             Some(l) => String::from_fmt(f"assigning over `{self.typed(l)}` drops it"),
             None => String::from_fmt(
                 f"assigning over a place of type `{show::ty(self.cx, t)}` drops its old value",

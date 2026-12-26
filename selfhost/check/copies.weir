@@ -1,0 +1,90 @@
+// A pass over many items of a program, each by whichever copy of the checker is free: what it makes of
+// one names no type and no name of the checker's, whose numbers a copy goes on from by itself, or only
+// those that there were.
+use std::buf::{Buf};
+use std::iter::{Range};
+use ast::{Item};
+use check::apart::{copy};
+use check::cx::{Cx};
+use check::unit::{Work, weight};
+use many::{Many, cut, each_or};
+
+// What a copy has: what is declared, or what was learnt of the units too.
+pub enum Copied: forget copy {
+    Declared,
+    Judged,
+}
+
+// What `f` makes of each number below `n`, in their order. `weigh` says what each weighs, `least` what
+// a run of them weighs at least: where there is one run `cx` goes over it itself.
+pub fn by_copies<T: owned + portable + drops {Alloc}, W: Fn(usize) -> usize>(
+    cx: &mut Cx,
+    n: usize,
+    least: usize,
+    weigh: W,
+    of_what: Copied,
+    f: fn(&mut Cx, usize) -> T within edges {A} portable with Panic {panic: raise},
+) -> Buf<T> with W::E, Many, Lock portable, Alloc portable, Panic {
+    let runs = if width() < 2 { Buf::new() } else { cut(n, least, weigh) };
+    if runs.len() < 2 { alone(cx, n, f) } else { by_runs(cx, n, &runs, of_what, f) }
+}
+
+fn alone<T: owned + drops {Alloc}>(
+    cx: &mut Cx,
+    n: usize,
+    f: fn(&mut Cx, usize) -> T with Panic {panic: raise},
+) -> Buf<T> with Alloc, Panic {
+    let out: Buf<T> = Buf::with_capacity(n);
+    for i in 0..n { out.push(f(cx, i)) };
+    out
+}
+
+// Those of `runs`, each run by whichever copy of `cx` is free.
+fn by_runs<T: owned + portable + drops {Alloc}>(
+    cx: &Cx,
+    n: usize,
+    runs: &Buf<Range<usize>>,
+    of_what: Copied,
+    f: fn(&mut Cx, usize) -> T within edges {A} portable with Panic {panic: raise},
+) -> Buf<T> with Many, Lock portable, Alloc portable, Panic {
+    let out: Buf<T> = Buf::with_capacity(n);
+    let next: Atomic<usize> = atomic(0);
+    let made: Buf<Option<Buf<T>>> = Buf::new();
+    made.resize_with(runs.len(), || None);
+    for done in each_or(width().min(runs.len()), |_| {
+        let done: Buf<(usize, Buf<T>)> = Buf::new();
+        let own: Option<Cx> = None;
+        loop {
+            let k = next.fetch_add(1, Relaxed);
+            if runs.len() <= k { break };
+            let to = own.take() ?? {
+                let to = match of_what {
+                    Copied::Declared => copy(cx),
+                    Copied::Judged => cx.learnt(),
+                };
+                // By how many there are a message tells two of one name apart.
+                to.here.regions = cx.here.regions;
+                to
+            };
+            let some: Buf<T> = Buf::new();
+            for i in runs[k] { some.push(f(&mut to, i)) };
+            done.push((k, some));
+            own = Some(to)
+        };
+        done
+    }).into_iter() {
+        for (k, some) in done.into_iter() {
+            if let Some(to) = made.as_mut_slice().get_mut(k) { *to = Some(some) }
+        }
+    };
+    for some in made.into_iter() { if let Some(some) = some { out.append(&mut some) } };
+    out
+}
+
+// What a run of items' code weighs at least, by `weigh_item`.
+pub const LEAST: usize = 40_000;
+
+// How much there is to read of `i`.
+pub fn weigh_item(i: &Item) -> usize {
+    20 +| weight(&Work::Item(i))
+}

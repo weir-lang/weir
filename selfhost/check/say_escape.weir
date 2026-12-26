@@ -33,10 +33,10 @@ pub fn op_name(cx: &Cx) -> String with Alloc, Panic {
     // Until its body is judged only the rows know what it is.
     let is = if cx.here.is is Other { cx.row.of(cx.row.unit()) } else { cx.here.is };
     if let (Clause(_, n), State(h, _)) = (is, cx.here.self_) {
-        let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(n)];
+        let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[n];
         return show::text(cx, c.op)
     };
-    if let Some(c) = cx.here.clause { if !c.ends { return show::text(cx, c.op) } };
+    if let Some(c) = cx.here.clause && !c.ends { return show::text(cx, c.op) };
     text("finally")
 }
 
@@ -108,7 +108,7 @@ pub fn captor(cx: &mut Cx, by: Node, line: u32) -> Option<LocalId> with Alloc, P
     for c in &t.calls {
         let Callee::Op(i, _) = c.what else { continue };
         // A closure's own name for one is no other.
-        if t.insts[usize::from(i.0)].from is Source::Closure { continue };
+        if t.insts[i.0].from is Source::Closure { continue };
         let task = rows(&t.lists, c.args).iter().any(
             |a| *a != NONE && t.val(*a).1 == line && t.is_literal(*a),
         );
@@ -183,10 +183,8 @@ fn over(x: &String) -> String with Alloc {
 fn lost(cx: &Cx, o: Origin, anew: Bool) -> String with Alloc, Panic {
     match o.node {
         Region(r) => {
-            if owner(cx, r) is None {
-                if let Some(i) = server(cx, r) {
-                    return lost(cx, Origin { node: Inst(i), ..o }, anew)
-                }
+            if owner(cx, r) is None && let Some(i) = server(cx, r) {
+                return lost(cx, Origin { node: Inst(i), ..o }, anew)
             };
             over(&last_owner(cx, r, o.ended))
         },
@@ -251,7 +249,7 @@ pub fn unlent(cx: &Cx, state: Bool) -> Told with Alloc, Panic {
 
 // A task handed to `i` takes along a value of type `t`, which has storage in `r` (check::escape).
 pub fn loose(cx: &Cx, i: InstId, t: TyId, r: Option<Region>) -> Told with Alloc, Panic {
-    let effect = if let Some(e) = cx.here.trace.insts[usize::from(i.0)].of {
+    let effect = if let Some(e) = cx.here.trace.insts[i.0].of {
         show::effect(cx, e.effect)
     } else {
         instance(cx, i)
@@ -335,7 +333,7 @@ pub fn gone(cx: &Cx, u: Use, o: Origin, anew: Bool) -> Told with Alloc, Panic {
             )
         },
         Exit(i, at) => {
-            let h = if let Installed(h) = cx.here.trace.insts[usize::from(i.0)].from {
+            let h = if let Installed(h) = cx.here.trace.insts[i.0].from {
                 show::text(cx, cx.prog.handler(h).name)
             } else {
                 instance(cx, i)
@@ -440,10 +438,10 @@ fn is_lent_on(cx: &Cx, of: InstId, line: u32) -> Bool with Panic {
     let t = &cx.here.trace;
     // What is stored there was answered before.
     let stored = NONE;
-    for r in &t.rows { if let Stores(_, v, _) = r.act { if r.line == line { stored = v } } };
+    for r in &t.rows { if let Stores(_, v, _) = r.act && r.line == line { stored = v } };
     t.rows.iter().any(|r| {
         let Calls(k) = r.act else { return false };
-        let c = t.calls[usize::from(k)];
+        let c = t.calls[k];
         if r.line != line && (stored == NONE || c.out != stored) { return false };
         match c.what {
             Callee::Op(i, _) => i != of,
@@ -472,16 +470,14 @@ pub fn left(cx: &Cx, x: Left, all: &[Left], at: Option<usize>, end: u32) -> Told
     let of = node(cx, x.of);
     let end = match x.of {
         // An instance is told where its `with` starts.
-        Inst(i) | State(i) => cx.here.trace.insts[usize::from(i.0)].at,
+        Inst(i) | State(i) => cx.here.trace.insts[i.0].at,
         // An exit leaves the scope of a local, which ends where it does on any path.
         Local(l) | Behind(l) if at.is_some() => either(cx.local_of(l).end, end),
         _ => end,
     };
     // An owner is backed by the capability itself, whose state an op of another lends as well.
-    if let State(i) = x.of {
-        if is_backed(cx, x.by) || is_lent_on(cx, i, x.line) {
-            return left(cx, Left { of: Inst(i), ..x }, &[Left { of: Inst(i), ..x }], at, end)
-        }
+    if let State(i) = x.of && (is_backed(cx, x.by) || is_lent_on(cx, i, x.line)) {
+        return left(cx, Left { of: Inst(i), ..x }, &[Left { of: Inst(i), ..x }], at, end)
     };
     let region = match x.of {
         Region(r) => Some(r),
@@ -645,13 +641,13 @@ pub fn itself(cx: &Cx, l: LocalId, by: &Buf<DataId>, at: u32) -> Told with Alloc
 
 // A task handed to the instance `i`, which ends after this code does, borrows `of`.
 pub fn task(cx: &Cx, i: InstId, of: Node) -> Told with Alloc, Panic {
-    let effect = if let Some(e) = cx.here.trace.insts[usize::from(i.0)].of {
+    let effect = if let Some(e) = cx.here.trace.insts[i.0].of {
         show::effect(cx, e.effect)
     } else {
         instance(cx, i)
     };
     let of = match of {
-        Own => text("*self"),
+        Own | Fields => text("*self"),
         Local(l) => if cx.here.fields.iter().any(|f| f.1 == l) {
             text("*self")
         } else if cx.ty(cx.local_of(l).ty) is Ty::Fn(_) && is_bound(cx, l) {
@@ -875,5 +871,11 @@ pub fn owns_result(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
     let r = if let Some(r) = cx.local_of(l).region { show::region(cx, r) } else { text("_") };
     told(
         f"the result of `{show::text(cx, cx.here.unit)}` names region `{r}`, which `{local(cx, l)}` owns and releases when its scope ends",
+    )
+}
+
+pub fn let_out() -> Told with Alloc {
+    told(
+        f"this closure returns or stores a borrow of the code it is written in, which is checked only where it is called by name: it cannot be handed on",
     )
 }

@@ -136,7 +136,7 @@ pub fn supplies(
             for &x in &w.all {
                 let (b, n) = (x.by, x.is);
                 let ok = if let What::Row(l) = n {
-                    let l = cx.prog.admitted[usize::from(l.0)];
+                    let l = cx.prog.admitted[l.0];
                     extent::supplies(cx, f, u, b, l, &needs[u])
                 } else {
                     gives(cx, f, u, b, n)
@@ -147,7 +147,7 @@ pub fn supplies(
                 cx.at = line;
                 let r = blames(cx, a, n);
                 if let (BoundSupply, Call(g, _), Row(l)) = (r, a.did, n) {
-                    let l = cx.prog.admitted[usize::from(l.0)];
+                    let l = cx.prog.admitted[l.0];
                     tells(r, a.line, || say_supply::narrower(cx, f, u, g, x.need.of, b, l));
                     continue
                 };
@@ -171,7 +171,7 @@ pub fn supplies(
                 tells(
                     Rule::Bound,
                     supplied_at(cx, a, by.of),
-                    || say_bound::called(cx, f, (u, a), given[usize::from(by.of)], by, &given),
+                    || say_bound::called(cx, f, (u, a), given[by.of], by, &given),
                 )
             }
         }
@@ -277,7 +277,7 @@ fn typed(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Buf<(By, What, Need)> wit
     let ps = cx.types.fn_of(t).caps;
     for i in 0..caps.len {
         let c = cx.types.caps.at(ps).get(usize::from(i)).copied() ?? break;
-        let b = supplies_of(cx, caps)[usize::from(i)];
+        let b = supplies_of(cx, caps)[i];
         for &n in &said_by(cx, c, i) {
             let is = match n.is {
                 Inside(j) => {
@@ -398,14 +398,15 @@ fn vouched(cx: &Cx, f: &Follow, places: &Places) -> Buf<Bool> with Alloc, Panic 
     out
 }
 
-// The file that unit `u` is written in, unless it is glue, or says itself what kind its `Panic` is and so
-// answers for the code it runs.
+// The file that unit `u` is written in, unless it is glue or std's, whose places are no program's, or
+// says itself what kind its `Panic` is and so answers for the code it runs.
 fn file_of(cx: &Cx, f: &Follow, u: usize, places: &Places) -> Option<u32> with Panic {
-    let line = match f.units[u].is {
-        Fn(g) => cx.prog.fun(g).site.line,
-        Clause(h, _) | Finally(h) => cx.prog.handler(h).site.line,
+    let site = match f.units[u].is {
+        Fn(g) => cx.prog.fun(g).site,
+        Clause(h, _) | Finally(h) => cx.prog.handler(h).site,
         Glue(_) | Other => return None,
     };
+    if site.given { return None };
     let (panics, says) = (false, true);
     for c in rows(&cx.prog.caps, f.caps_of(cx, u)) {
         let t = c.ty ?? continue;
@@ -417,7 +418,7 @@ fn file_of(cx: &Cx, f: &Follow, u: usize, places: &Places) -> Option<u32> with P
     if panics && says { return None };
     // Core W's own text is one file, which has no places.
     if places.is_empty() { return Some(0) };
-    places.get(places.origin(line)).map(|p| p.file)
+    places.get(places.origin(site.line)).map(|p| p.file)
 }
 
 // What is given to a unit that needs something of it.
@@ -498,7 +499,7 @@ fn asked(
         if let What::Row(l) = n {
             if b is By::Param(_) { continue };
             let to = Asked::new();
-            let l = cx.prog.admitted[usize::from(l.0)];
+            let l = cx.prog.admitted[l.0];
             extent::holds(cx, f, u, b, l, &mut to);
             for &n in &to.needs { behind(x, By::Param(n.of), n.is, &mut out) };
             continue
@@ -592,9 +593,9 @@ fn rooted(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Checking {
             for n in needs {
                 let What::Row(l) = n.is else { continue };
                 let Some(t) = cap_at(cx, h.caps, n.of) else { continue };
-                let l = cx.prog.admitted[usize::from(l.0)];
+                let l = cx.prog.admitted[l.0];
                 if extent::root_holds(cx, f, t.effect, l, false) { continue };
-                cx.at = rows(&cx.prog.caps, h.caps)[usize::from(n.of)].line;
+                cx.at = rows(&cx.prog.caps, h.caps)[n.of].line;
                 tells(Rule::Bound, cx.at, || say_bound::foreign(cx, f, u, id, *n));
                 return
             }
@@ -659,7 +660,7 @@ pub fn rows_of(cx: &mut Cx, caps: Span<CapParam>, out: &mut Buf<Need>) with Allo
 fn needed(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Panic {
     let (steady, ends) = match f.units[u].is {
         Clause(h, k) => {
-            let k = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].kind;
+            let k = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k].kind;
             (k is Kind::Tail | Kind::Terminal, k is Kind::Terminal)
         },
         Glue(_) => (true, false),
@@ -687,7 +688,7 @@ fn needed(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Pa
                 if out.contains(&n) || declares(cx, f, u, n) { continue };
                 out.push(n);
                 let Clause(h, k) = f.units[u].is else { continue };
-                let op = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+                let op = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
                 let t = say_conform::waits(cx, h, op.op, true);
                 because(cx, u, n, Rule::AllocNoSuspend, op.line, &t)
             }
@@ -718,7 +719,7 @@ fn pools(cx: &mut Cx, f: &Follow, u: usize, t: TyId, out: &mut Buf<Need>) with A
     for &p in &ended_in(cx, t) {
         let ns = cx.prog.tparam(p).drops ?? continue;
         for of in 0..f.caps_of(cx, u).len {
-            let c = rows(&cx.prog.caps, f.caps_of(cx, u))[usize::from(of)];
+            let c = rows(&cx.prog.caps, f.caps_of(cx, u))[of];
             if !rows(&cx.prog.names, ns).contains(&c.name) { continue };
             let e = ending(cx, (c.ty ?? continue).effect);
             for &i in &Buf::from_slice(rows(&cx.prog.effect_ids, cx.prog.effect(e).includes)) {
@@ -785,7 +786,7 @@ fn needs_of(cx: &mut Cx, f: &Follow, u: usize, a: Act, ends: Bool, out: &mut Buf
     let ops = f.entered(cx, u, a);
     // One that may not suspend is told of both edges there (R-Conform).
     let settled = if let Unit_::Clause(h, i) = f.units[u].is {
-        let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(i)];
+        let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[i];
         c.kind is Kind::Tail | Kind::Fallible | Kind::Terminal && !allocates(cx, h)
     } else {
         false
@@ -820,10 +821,10 @@ fn declares(cx: &mut Cx, f: &Follow, u: usize, n: Need) -> Bool with Alloc, Pani
     let caps = f.caps_of(cx, u);
     let Some(t) = cap_at(cx, caps, n.of) else { return true };
     if let What::Row(l) = n.is {
-        let l = cx.prog.admitted[usize::from(l.0)];
+        let l = cx.prog.admitted[l.0];
         // Its limit is one on what each stands for (R-BoundSupply clause 3).
-        if let Unit_::Fn(g) = f.units[u].is {
-            if let Some(own) = cx.prog.fun(g).limit { if is_within(cx, own, l) { return true } }
+        if let Unit_::Fn(g) = f.units[u].is && let Some(own) = cx.prog.fun(g).limit {
+            if is_within(cx, own, l) { return true }
         };
         let Some(row) = cx.types.bound_of(t.bound).row else { return false };
         let row = row_of(cx, row);
@@ -856,9 +857,7 @@ fn declares(cx: &mut Cx, f: &Follow, u: usize, n: Need) -> Bool with Alloc, Pani
         },
         Within(j) => {
             for &x in cx.types.insides.at(b.inside) {
-                if let Inside::Other(n) = x {
-                    if value_named(cx, f, u, n) == Some(j) { return true }
-                }
+                if let Inside::Other(n) = x && value_named(cx, f, u, n) == Some(j) { return true }
             };
             false
         },
@@ -882,7 +881,7 @@ fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Checkin
         if more.is_empty() { continue };
         // What its code does comes before what the capability's clauses do.
         more.sort_by(|a, b| !(a.is is What::Row(_)) && b.is is What::Row(_));
-        cx.at = rows(&cx.prog.caps, g.caps)[usize::from(i)].line;
+        cx.at = rows(&cx.prog.caps, g.caps)[i].line;
         tells(Rule::Bound, cx.at, || say_bound::undeclared(cx, f, u, &more))
     }
 }

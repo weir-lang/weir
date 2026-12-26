@@ -47,9 +47,8 @@ pub fn judge(cx: &mut Cx, all: Follow, needs: Buf<(usize, Need)>) -> Learnt with
     cx.enter(name::NONE);
     let tried = cx.trials.len();
     published::noted(cx);
-    let turns = turns(cx, &all);
     let kept = replace(&mut cx.kept, Buf::new());
-    let twins = Twins::new(cx, &all, turns, kept);
+    let twins = Twins::new(cx, &all, ordered(cx, &all), kept);
     for _ in 0..ROUNDS { if !twins.goes(&all, Pass::Answers) { break } };
     for _ in 0..ROUNDS { if !twins.goes(&all, Pass::Learns) { break } };
     twins.goes(&all, Pass::Judges);
@@ -71,10 +70,10 @@ pub fn judge(cx: &mut Cx, all: Follow, needs: Buf<(usize, Need)>) -> Learnt with
     Learnt { units, needs, moves, backs, prints }
 }
 
-// The units in turns, each after the turns of those it runs, where they do not run each other: what one
-// does to its callers is known there.
-fn turns(cx: &Cx, all: &Follow) -> Buf<Buf<usize>> with Alloc, Panic {
-    let out: Buf<Buf<usize>> = Buf::new();
+// The units, each after those it runs where they do not run each other: what one does to its callers
+// is known there. They go by how many calls deep they are, so that the least waits for each other.
+fn ordered(cx: &Cx, all: &Follow) -> Buf<usize> with Alloc, Panic {
+    let turns: Buf<Buf<usize>> = Buf::new();
     let turn: Buf<Option<usize>> = Buf::new();
     turn.resize(all.units.len(), None);
     let seen: BitSet<usize> = BitSet::new();
@@ -86,8 +85,8 @@ fn turns(cx: &Cx, all: &Follow) -> Buf<Buf<usize>> with Alloc, Panic {
         while let Some((v, left, at)) = open.pop() {
             let w = left.last().copied() ?? {
                 turn[v] = Some(at);
-                while out.len() <= at { out.push(Buf::new()) };
-                out[at].push(v);
+                while turns.len() <= at { turns.push(Buf::new()) };
+                turns[at].push(v);
                 continue
             };
             // Followed first, then met here again.
@@ -101,6 +100,8 @@ fn turns(cx: &Cx, all: &Follow) -> Buf<Buf<usize>> with Alloc, Panic {
             open.push((v, left, at))
         }
     };
+    let out: Buf<usize> = Buf::with_capacity(all.units.len());
+    for us in &turns { out.extend_from_slice(us) };
     out
 }
 
@@ -110,11 +111,8 @@ fn runs(cx: &Cx, all: &Follow, u: usize) -> Buf<usize> with Alloc, Panic {
     let (from, to) = all.places(u);
     for i in (from..to).iter().rev() {
         let a = all.act(i);
-        if !all.is_live(i)
-            || !(a.did is Did::Call(_, _) | Did::Install(_, _, _) | Did::Ends(_, _))
-        {
-            continue
-        };
+        // What the body of a task runs, too, which is no act of the unit's own path.
+        if !(a.did is Did::Call(_, _) | Did::Install(_, _, _) | Did::Ends(_, _)) { continue };
         for (v, _) in all.supplied(cx, a) { out.push(v) }
     };
     out

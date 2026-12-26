@@ -63,7 +63,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
         let Some(Item::Handler(h)) = cx.item(n) else { continue };
         let s = driven(d);
         any |= s.cancels || s.nests;
-        drives[usize::from(h.0)] = s
+        drives[h.0] = s
     };
     if !any { return };
     let seen = cleanups(cx, f, None);
@@ -74,7 +74,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
     for u in 0..f.units.len() {
         for (i, &a) in f.placed(u) {
             let Did::Install(h, c, _) = a.did else { continue };
-            let d = drives[usize::from(h.0)];
+            let d = drives[h.0];
             if !(d.cancels || d.nests) { continue };
             let row = cx.prog.handler(h);
             let t = cx.row.answer_of(i) ?? continue;
@@ -148,8 +148,8 @@ fn quiet(cx: &Cx, f: &Follow, strict: &Buf<(usize, u32)>) -> Buf<Quiet> with All
         for &a in f.acts(unit) {
             let Did::Supplies(Some(l), caps, _) = a.did else { continue };
             for &b in supplies_of(cx, caps), cap in 0u32.. {
-                if let By::Installed(_, d, _) = b {
-                    if d.0 == c { adds(&mut out, Quiet { unit, callback: l.0, cap }) }
+                if let By::Installed(_, d, _) = b && d.0 == c {
+                    adds(&mut out, Quiet { unit, callback: l.0, cap })
                 }
             }
         }
@@ -195,8 +195,8 @@ fn cleans_own(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>, u: usize, c: CodeId
     Panic,
 {
     for &a in f.acts_of(u, c) {
-        if let Did::Perform(By::Closure(_), op, _) = a.did {
-            if a.cleans && suspends(cx, op) { return true }
+        if let Did::Perform(By::Closure(_), op, _) = a.did && a.cleans && suspends(cx, op) {
+            return true
         };
         for (v, caps) in f.supplied(cx, a) {
             let does = if a.cleans { f.reach_of(v) } else { &cleans[v][..] };
@@ -280,10 +280,11 @@ fn lent_by(cx: &Cx, f: &Follow, lent: &Lent, a: Act) -> Buf<By> with Alloc, Pani
 fn lent(cx: &Cx, f: &Follow, callbacks: Bool) -> Lent with Alloc, Panic {
     let out = Lent { callbacks, by: Buf::new() };
     for _ in 0..f.units.len() { out.by.push(Buf::new()) };
-    let more = true;
-    while more {
-        more = false;
+    let due = f.due();
+    while due.round() {
         for u in 0..f.units.len() {
+            if !due.takes(u) { continue };
+            let more = false;
             for &a in f.acts(u) {
                 for &b in &lent_by(cx, f, &out, a) {
                     let By::Param(i) = b else { continue };
@@ -291,7 +292,8 @@ fn lent(cx: &Cx, f: &Follow, callbacks: Bool) -> Lent with Alloc, Panic {
                     out.by[u].push(i);
                     more = true
                 }
-            }
+            };
+            if more { f.again(&mut due, u) }
         }
     };
     out
@@ -340,10 +342,11 @@ pub fn cleanups(cx: &Cx, f: &Follow, wipes: Option<&Buf<Bool>>) -> Buf<Buf<Reach
 {
     let out: Buf<Buf<Reach>> = Buf::new();
     for _ in 0..f.units.len() { out.push(Buf::new()) };
-    let more = true;
-    while more {
-        more = false;
+    let due = f.due();
+    while due.round() {
         for u in 0..f.units.len() {
+            if !due.takes(u) { continue };
+            let more = false;
             for (k, &a) in f.placed(u) {
                 for &(b, op) in &cleaned(cx, f, &out, wipes, u, k, a) {
                     let By::Param(i) = b else { continue };
@@ -351,7 +354,8 @@ pub fn cleanups(cx: &Cx, f: &Follow, wipes: Option<&Buf<Bool>>) -> Buf<Buf<Reach
                     out[u].push(Reach { of: Some(i), op });
                     more = true
                 }
-            }
+            };
+            if more { f.again(&mut due, u) }
         }
     };
     out
@@ -364,10 +368,11 @@ pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> wi
     for _ in 0..f.units.len() { out.push(Buf::new()) };
     // The capabilities of their own that closures may wait in so.
     let own: BitSet<u32> = BitSet::new();
-    let more = true;
-    while more {
-        more = false;
+    let due = f.due();
+    while due.round() {
         for u in 0..f.units.len() {
+            if !due.takes(u) { continue };
+            let more = false;
             // A task is unwound where it is cancelled, whose code is of the unit's too.
             for (k, &a) in f.everywhere(u) {
                 let on: Buf<By> = Buf::new();
@@ -414,7 +419,8 @@ pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> wi
                         }
                     }
                 }
-            }
+            };
+            if more { f.again(&mut due, u) }
         }
     };
     out

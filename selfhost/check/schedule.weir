@@ -1,0 +1,99 @@
+// In which order the units are judged, and which may be at once. A unit reads what was learnt of
+// those it runs, and a clause what was learnt of the others of its handler. The units have one order
+// in all, each after those that it runs where these do not run it; of two of which one reads the
+// other, the first in that order is over before the second starts. So each reads what it would where
+// one thread went over them all in order, and any two that read nothing of each other may be judged at
+// once.
+use std::buf::{Buf};
+use check::cx::{Cx};
+use check::row::{Follow, Unit_};
+
+pub struct Order {
+    // By place in it, the unit.
+    pub all: Buf<usize>,
+    // By unit, those that wait for it, and how many it waits for.
+    after: Buf<Buf<u32>>,
+    waits: Buf<u32>,
+    // By unit, what is to be gone over from it to the last that waits for it, by weight.
+    ahead: Buf<usize>,
+}
+
+impl Order {
+    // `all`, whose units weigh what `weights` says.
+    pub fn new(cx: &Cx, f: &Follow, all: Buf<usize>, weights: &Buf<usize>) -> Order with
+        Alloc,
+        Panic,
+    {
+        let n = f.units.len();
+        let (place, after): (Buf<usize>, Buf<Buf<u32>>) = (Buf::new(), Buf::new());
+        // One that no body made waits for nobody, and nobody for it.
+        place.resize(n, usize::MAX);
+        for &u in &all, k in 0.. { place[u] = k };
+        after.resize_with(n, || Buf::new());
+        let waits: Buf<u32> = Buf::new();
+        waits.resize(n, 0);
+        for &u in &all {
+            for &v in &read_by(cx, f, u) {
+                if place[v] == usize::MAX { continue };
+                let (first, then) = if place[v] < place[u] { (v, u) } else { (u, v) };
+                after[first].push(then.wrap::<u32>());
+                waits[then] = waits[then] + 1
+            }
+        };
+        let ahead: Buf<usize> = Buf::new();
+        ahead.resize(n, 0);
+        for &u in all.iter().rev() {
+            let most = after[u].iter().map(|&v| ahead[usize::from(v)]).max() ?? 0;
+            ahead[u] = weights[u] + most
+        };
+        Order { all, after, waits, ahead }
+    }
+
+    // The units, dealt to `n` threads by weight; each thread's in the order they are to be asked for:
+    // first those that the most waits for.
+    pub fn dealt(&self, n: usize, weights: &Buf<usize>) -> Buf<Buf<usize>> with Alloc, Panic {
+        let out: Buf<Buf<usize>> = Buf::new();
+        out.resize_with(n, || Buf::new());
+        let loads: Buf<usize> = Buf::new();
+        loads.resize(n, 0);
+        let left = self.all.clone();
+        left.sort_by_key(|&u| (usize::MAX - weights[u], u));
+        for &u in &left {
+            let to = 0usize;
+            for i in 1..n { if loads[i] < loads[to] { to = i } };
+            loads[to] = loads[to] + weights[u];
+            out[to].push(u)
+        };
+        for us in &mut out { us.sort_by_key(|&u| (usize::MAX - self.ahead[u], u)) };
+        out
+    }
+
+    // How many each still waits for, before any is gone over.
+    pub fn start(&self) -> Buf<Atomic<u32>> with Alloc {
+        let out: Buf<Atomic<u32>> = Buf::with_capacity(self.waits.len());
+        for &w in &self.waits { out.push(atomic(w)) };
+        out
+    }
+
+    // Unit `u` is over, and what was learnt of it told.
+    pub fn over(&self, left: &Buf<Atomic<u32>>, u: usize) with Panic {
+        for &v in &self.after[u] {
+            left[usize::from(v)].fetch_sub(1, AcqRel);
+        }
+    }
+}
+
+// The units that `u` may read of, itself not among them, each once.
+fn read_by(cx: &Cx, f: &Follow, u: usize) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    let (from, to) = f.places(u);
+    for i in from..to { for (v, _) in f.supplied(cx, f.act(i)) { out.push(v) } };
+    if let Unit_::Clause(h, _) | Unit_::Finally(h) = f.units[u].is {
+        let s = f.units_of(h);
+        for v in usize::from(s.at)..usize::from(s.at + s.len) { out.push(v) }
+    };
+    out.sort();
+    out.dedup();
+    out.retain(|&v| v != u);
+    out
+}

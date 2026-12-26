@@ -3,12 +3,13 @@
 // it stores; one that is opaque may be, or hold, anything.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{IdMap};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use ast::{Mutability};
 use check::cx::{Cx};
 use check::decl::{Shape};
-use check::kind::{parts, parts_of};
+use check::kind::{parts_of};
 use check::same::{Arg, args_of, same_head};
 use check::types::{DataId, ParamId, Ty, TyId, U8};
 use elab::name::{Name};
@@ -53,7 +54,7 @@ impl Stock {
 // The answers kept over a program.
 pub struct Pointing {
     met: HashMap<Asked, Bool>,
-    owners: HashMap<TyId, Bool>,
+    owners: IdMap<TyId, Bool>,
     // What a value of a type stores, and what the borrows there point to: those that a write may go
     // through, none past another, where `.1`.
     stored: HashMap<TyId, Stock>,
@@ -64,7 +65,7 @@ impl Pointing {
     pub fn new() -> Pointing with Alloc {
         Pointing {
             met: HashMap::new(),
-            owners: HashMap::new(),
+            owners: IdMap::new(),
             stored: HashMap::new(),
             led: HashMap::new(),
         }
@@ -72,7 +73,7 @@ impl Pointing {
 
     // Whether a value of type `t` may bring an owner of a region along: hold one, or borrow it.
     pub fn carries(&mut self, cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-        if let Some(&b) = self.owners.get(&t) { return b };
+        if let Some(&b) = self.owners.get(t) { return b };
         let met: HashSet<TyId> = HashSet::new();
         let b = self.brings(cx, t, &mut met);
         // Nothing gone over brings one, where none was found.
@@ -90,7 +91,7 @@ impl Pointing {
         let held: Buf<TyId> = Buf::from_slice(&[t]);
         while let Some(t) = held.pop() {
             if met.len() > MOST { return false };
-            if let Some(&b) = self.owners.get(&t) { if b { return true } else { continue } };
+            if let Some(&b) = self.owners.get(t) { if b { return true } else { continue } };
             if !met.insert(t) { continue };
             match cx.ty(t) {
                 Owner(_, _, _)
@@ -102,8 +103,8 @@ impl Pointing {
                 Param(n) => if !cx.prog.tparam(n).copy { return true },
                 Borrow(_, u) | Boxed(_, u) | Rc(_, _, u) | Mutex(u) | Atomic(u) => held.push(u),
                 Array(_, u) | Slice(u) | Ptr(_, u) => held.push(u),
-                Named(d, home, args) => {
-                    parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
+                Named(_, _, _) => {
+                    parts_of(&cx.prog, &mut cx.types, t, &mut held);
                 },
                 _ => (),
             }
@@ -192,7 +193,7 @@ pub fn holds_handle(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
         match cx.ty(t) {
             Ref(_, _) | Gen(_, _) | Rc(_, _, _) | Param(_) | Answer | Error => return true,
             Boxed(_, u) | Slice(u) | Mutex(u) | Array(_, u) | Ptr(_, u) => left.push(u),
-            Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
             _ => (),
         }
     };
@@ -214,7 +215,7 @@ pub fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
             },
             Rc(_, _, u) | Mutex(u) | Array(_, u) => left.push(u),
             Owner(_, _, us) => left.extend_from_slice(cx.types.tys(us)),
-            Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
             _ => (),
         }
     };
@@ -312,9 +313,9 @@ fn adds(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>, met: &mut HashSet<TyId>) -> B
             out.push(cx.types.of(Ty::Slice(u)));
             adds(cx, u, out, met)
         },
-        Named(d, home, args) => {
+        Named(_, _, _) => {
             let fs: Buf<TyId> = Buf::new();
-            parts(&cx.prog, &mut cx.types, d, home, args, &mut fs);
+            parts_of(&cx.prog, &mut cx.types, t, &mut fs);
             let known = true;
             for &f in &fs { known &= adds(cx, f, out, met) };
             known
@@ -367,7 +368,7 @@ pub fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
             Unit | Int | Bool | Char | Str | Never | Waker | Fd | Group => (),
             Fixed(_) | Float(_) | Simd(_, _) | Mask(_, _) => (),
             Borrow(_, u) | Boxed(_, u) | Slice(u) | Array(_, u) | Atomic(u) => left.push(u),
-            Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
             _ => return false,
         }
     };
@@ -468,8 +469,8 @@ fn held_borrows(cx: &mut Cx, t: TyId) -> Buf<TyId> with Alloc, Panic {
             },
             Boxed(_, u) | Ref(_, u) | Ptr(_, u) | Slice(u) | Gen(_, u) => left.push(u),
             Rc(_, _, u) | Mutex(u) | Array(_, u) => left.push(u),
-            Named(d, home, args) => if met.len() < MOST && met.insert(t) {
-                parts(&cx.prog, &mut cx.types, d, home, args, &mut left)
+            Named(_, _, _) => if met.len() < MOST && met.insert(t) {
+                parts_of(&cx.prog, &mut cx.types, t, &mut left)
             },
             _ => (),
         }
@@ -499,7 +500,7 @@ pub fn holds_data(cx: &mut Cx, t: TyId, d: DataId) -> Bool with Alloc, Panic {
 // Whether a write of a value of type `t` may change a shape: an enum's variant, or which elements a
 // struct with raw storage holds (R-ShapeStable clause 3). Those of a mutex are its own to change.
 pub fn holds_shape(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    if let Some(&b) = cx.holds.shaped.get(&t) { return b };
+    if let Some(&b) = cx.holds.shaped.get(t) { return b };
     let b = in_place(
         cx,
         t,
@@ -592,7 +593,7 @@ fn laid(cx: &mut Cx, t: TyId, closed: &[ParamId], past: Past) -> Option<Buf<(TyI
         return laid_by(cx, t, closed, past)
     };
     if let Some(l) = cx.holds.laid.get(t) { return Some(Buf::from_slice(cx.holds.laid.rows(l))) };
-    if cx.holds.unlaid.contains(&t) { return None };
+    if cx.holds.unlaid.contains(t) { return None };
     let out = laid_by(cx, t, &[], past);
     match &out {
         Some(ps) => {
@@ -667,9 +668,9 @@ pub fn glue_sees(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
                 return true
             },
             Boxed(_, u) | Rc(_, _, u) | Mutex(u) | Array(_, u) => left.push(u),
-            Named(d, home, args) => if met.len() < MOST && met.insert(t) {
+            Named(d, _, _) => if met.len() < MOST && met.insert(t) {
                 if cx.prog.data(d).drop.is_some() { return true };
-                parts(&cx.prog, &mut cx.types, d, home, args, &mut left)
+                parts_of(&cx.prog, &mut cx.types, t, &mut left)
             },
             _ => (),
         }
@@ -690,8 +691,8 @@ fn in_place(cx: &mut Cx, t: TyId, locked: Bool, is: fn(&Cx, Ty) -> Bool with Pan
         match cx.ty(t) {
             Mutex(u) => if locked { left.push(u) },
             Boxed(_, u) | Array(_, u) => left.push(u),
-            Named(d, home, args) => if met.len() < MOST && met.insert(t) {
-                parts(&cx.prog, &mut cx.types, d, home, args, &mut left)
+            Named(_, _, _) => if met.len() < MOST && met.insert(t) {
+                parts_of(&cx.prog, &mut cx.types, t, &mut left)
             },
             _ => (),
         }

@@ -9,8 +9,7 @@
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, Hasher};
-use std::id::{DeriveId, Id, Interner, ListInterner, Table};
-use std::map::{HashMap};
+use std::id::{DeriveId, Id, IdMap, Interner, ListInterner, Table};
 use ast::{BoundAttr, BoundOptIn, Count, GroundSpec, Kind, Lane, Mutability, RegionClass};
 use elab::name;
 use elab::name::{Name};
@@ -304,7 +303,9 @@ pub struct Types {
     pub insides: ListInterner<List<Inside>, Inside>,
     // The fields of each data type at its arguments, asked for since every declaration was read;
     // `None` until then (check::kind `parts`).
-    fields: Option<HashMap<TyId, List<TyId>>>,
+    fields: Option<IdMap<TyId, List<TyId>>>,
+    // What `bare` answered of each type.
+    bares: IdMap<TyId, TyId>,
 }
 
 impl Types {
@@ -324,6 +325,7 @@ impl Types {
             atoms: relisted(&self.atoms),
             insides: relisted(&self.insides),
             fields: self.fields.clone(),
+            bares: self.bares.clone(),
         }
     }
 
@@ -346,11 +348,11 @@ impl Types {
 
     // Every declaration was read: what a type's fields are stays.
     pub fn settle(&mut self) with Alloc {
-        if self.fields.is_none() { self.fields = Some(HashMap::new()) }
+        if self.fields.is_none() { self.fields = Some(IdMap::new()) }
     }
 
     pub fn fields_of(&self, t: TyId) -> Option<&{self} [TyId]> with Panic {
-        Some(self.tys(*self.fields.as_ref()?.get(&t)?))
+        Some(self.tys(*self.fields.as_ref()?.get(t)?))
     }
 
     pub fn keeps_fields(&mut self, t: TyId, us: &[TyId]) with Alloc, Panic {
@@ -375,6 +377,7 @@ impl Types {
             atoms: ListInterner::new(),
             insides: ListInterner::new(),
             fields: None,
+            bares: IdMap::new(),
         };
         let slice = TyId(14);
         for (ty, id) in [
@@ -410,8 +413,7 @@ impl Types {
     pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
         let i = self.rows.id(t);
         if i.index() == self.marks.len() {
-            let m = self.mentions(t);
-            self.marks.push(m);
+            self.marks.push(self.mentions(t));
         };
         i
     }
@@ -460,8 +462,7 @@ impl Types {
 
     // `&Slice T`, `&mut Slice T`.
     pub fn view(&mut self, m: Mutability, elem: TyId) -> TyId with Alloc, Panic {
-        let s = self.of(Ty::Slice(elem));
-        self.borrow(m, s)
+        self.borrow(m, self.of(Ty::Slice(elem)))
     }
 
     // Whether a fault reported in it makes it every type at some depth.
@@ -778,8 +779,14 @@ impl Types {
 
     // `t` with its regions forgotten: two types are one up to regions when theirs are.
     pub fn bare(&mut self, t: TyId) -> TyId with Alloc, Panic {
-        with Forgotten;
-        self.rebuild(t, Mentions::REGIONS, 0)
+        if !self.has_regions(t) { return t };
+        if let Some(&u) = self.bares.get(t) { return u };
+        let u = {
+            with Forgotten;
+            self.rebuild(t, Mentions::REGIONS, 0)
+        };
+        self.bares.insert(t, u);
+        u
     }
 
     pub fn bare_all(&mut self, l: List<TyId>) -> List<TyId> with Alloc, Panic {
@@ -809,10 +816,7 @@ impl Types {
     pub fn branded(&mut self, t: TyId, r: Option<Region>) -> TyId with Alloc, Panic {
         match self.get(t) {
             Ty::Owner(c, _, ts) => self.of(Ty::Owner(c, r, ts)),
-            Ty::Borrow(m, u) => {
-                let u = self.branded(u, r);
-                self.borrow(m, u)
-            },
+            Ty::Borrow(m, u) => { self.borrow(m, self.branded(u, r)) },
             _ => t,
         }
     }
@@ -838,7 +842,7 @@ fn placed(r: Region, what: Mentions, under: u32) -> Region with Leaves {
 
 // Adds `r`, met `depth` binding types deep, but for one of their own binders.
 fn named(r: Region, depth: u32, out: &mut Buf<Region>) with Alloc {
-    if let Region::Bound(d, _) = r { if d < depth { return } };
+    if let Region::Bound(d, _) = r && d < depth { return };
     out.push(r)
 }
 

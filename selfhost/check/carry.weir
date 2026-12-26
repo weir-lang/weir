@@ -115,6 +115,8 @@ enum Holder: forget copy {
     Whole,
     // The state of an instance.
     State(CapId),
+    // What a `break` of the `.0`th loop around leaves it with.
+    Loop(u32),
 }
 
 impl Eq for Holder = DeriveEq;
@@ -238,7 +240,12 @@ impl Nodes {
 
     // The type of the value `n` is.
     pub fn type_of(&self, n: NodeId) -> TyId with Panic {
-        self.types[usize::from(n.0)]
+        self.types[n.0]
+    }
+
+    // The type of each value, which is not here any more.
+    pub fn takes_types(&mut self) -> Buf<TyId> with Alloc {
+        replace(&mut self.types, Buf::new())
     }
 
     // Closure `c` answers the value made last.
@@ -266,8 +273,8 @@ impl Nodes {
         for _ in &self.types { out.push(Buf::new()) };
         let to: Buf<Buf<NodeId>> = Buf::new();
         for _ in &self.types { to.push(Buf::new()) };
-        for &(a, b) in &self.flows { to[usize::from(a.0)].push(b) };
-        if passed { for &(a, b) in &self.passes { to[usize::from(a.0)].push(b) } };
+        for &(a, b) in &self.flows { to[a.0].push(b) };
+        if passed { for &(a, b) in &self.passes { to[a.0].push(b) } };
         let left: Buf<(NodeId, Carrier)> = self.brings.clone();
         while let Some((n, c)) = left.pop() {
             let at = usize::from(n.0);
@@ -440,8 +447,7 @@ pub fn at(cx: &mut Cx, e: &Expr) -> NodeId with Alloc, Panic {
             if let Expr::Var(x) = bare(b) {
                 let x = cx.names.of(x.as_bytes());
                 if x == name::SELF && cx.lookup(x).is_none() {
-                    let f = cx.names.of(f.as_bytes());
-                    return field(cx, f)
+                    return field(cx, cx.names.of(f.as_bytes()))
                 }
             };
             at(cx, b)
@@ -469,6 +475,12 @@ fn field(cx: &mut Cx, f: Name) -> NodeId with Alloc, Panic {
     held(cx, Holder::Field(f), t, Carrier::Handed(count(i)))
 }
 
+// A `break` of the `i`th loop around leaves it with the value made since `from`, if one is.
+pub fn breaks(cx: &mut Cx, i: usize, from: usize) with Alloc, Panic {
+    let n = top(cx, from);
+    if n != NOTHING { cx.row.carry.holders.push((Holder::Loop(count(i)), n)) }
+}
+
 // The capability `c` gives a new owner its storage.
 fn backs(cx: &mut Cx, n: NodeId, c: &CapArg) with Alloc, Panic {
     match row::source(cx, c) {
@@ -480,8 +492,7 @@ fn backs(cx: &mut Cx, n: NodeId, c: &CapArg) with Alloc, Panic {
 // Notes at `line` that the code runs what stands behind the owners `n` holds.
 fn enters(cx: &mut Cx, n: NodeId, r: Role, line: u32) with Alloc, Panic {
     if n == NOTHING { return };
-    let t = cx.row.carry.type_of(n);
-    let held = carries(cx, t).held;
+    let held = carries(cx, cx.row.carry.type_of(n)).held;
     cx.row.note_on(Did::Enters(r, held), line, &[n])
 }
 
@@ -516,10 +527,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: usize) with Alloc, Panic {
         },
         Expr::Assign(p, _) => {
             let v = cx.row.carry.top();
-            if v != NOTHING && cx.row.carry.stack.len() > from {
-                let to = at(cx, p);
-                cx.row.carry.flow(v, to)
-            };
+            if v != NOTHING && cx.row.carry.stack.len() > from { cx.row.carry.flow(v, at(cx, p)) };
             NOTHING
         },
         Expr::Destroy(d) => {
@@ -528,8 +536,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: usize) with Alloc, Panic {
                 let t = cx.local_of(l).ty;
                 let k = carries(cx, t);
                 if k.owned || k.generic {
-                    let n = held(cx, Holder::Local(l), t, Carrier::Unseen);
-                    enters(cx, n, Role::Free, line)
+                    enters(cx, held(cx, Holder::Local(l), t, Carrier::Unseen), Role::Free, line)
                 }
             };
             NOTHING
@@ -550,6 +557,17 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: usize) with Alloc, Panic {
         | Expr::OnAbort(_) => last(cx, t, from, 1),
         Expr::If(_) => last(cx, t, from, 2),
         Expr::Match(_, _, arms) => last(cx, t, from, arms.len()),
+        Expr::Loop(_) => {
+            let c = &mut cx.row.carry;
+            let of = Holder::Loop(count(cx.here.body.loops.len()));
+            let n = c.fresh(t);
+            for i in 0..c.holders.len() {
+                let (h, v) = c.holders[i];
+                if h == of { c.flow(v, n) }
+            };
+            c.holders.retain(|h| h.0 != of);
+            n
+        },
         // The body's value, which no code here made.
         Expr::Resume(_, _) => {
             let n = cx.row.carry.fresh(t);
@@ -626,8 +644,7 @@ fn stored(cx: &mut Cx, from: usize) with Alloc, Panic {
         for j in from..len {
             let v = cx.row.carry.stack[j];
             if i == j || v == NOTHING { continue };
-            let t = cx.row.carry.type_of(v);
-            if carries(cx, t).owned { cx.row.carry.flow(v, to) }
+            if carries(cx, cx.row.carry.type_of(v)).owned { cx.row.carry.flow(v, to) }
         }
     }
 }
@@ -667,21 +684,15 @@ fn built(cx: &mut Cx, o: Op, c: &Call, t: TyId, from: usize, line: u32) -> NodeI
             }
         },
         Op::Gen(Generational::Free) => if let Some(r) = c.args.first() {
-            let r = at(cx, r);
-            enters(cx, r, Role::Free, line)
+            enters(cx, at(cx, r), Role::Free, line)
         },
         Op::Slot(Slot::New | Slot::Group) => if let Some(r) = c.args.first() {
-            let r = at(cx, r);
-            enters(cx, r, Role::Alloc, line)
+            enters(cx, at(cx, r), Role::Alloc, line)
         },
         Op::Slot(Slot::Drop) => if let Some(r) = c.args.first() {
-            let r = at(cx, r);
-            enters(cx, r, Role::Free, line)
+            enters(cx, at(cx, r), Role::Free, line)
         },
-        Op::Tasks(Tasks::Task | Tasks::TaskIn) => {
-            let r = table(cx);
-            enters(cx, r, Role::Alloc, line)
-        },
+        Op::Tasks(Tasks::Task | Tasks::TaskIn) => { enters(cx, table(cx), Role::Alloc, line) },
         Op::Replace | Op::Raw(Raw::PtrWrite) | Op::Gen(Generational::Set) => {
             cx.row.carry.flow(v, first)
         },
@@ -694,11 +705,8 @@ fn built(cx: &mut Cx, o: Op, c: &Call, t: TyId, from: usize, line: u32) -> NodeI
     if !carries(cx, t).any() { return NOTHING };
     let n = joined(cx, t, from);
     // A node read out of a pool has what the pool was given.
-    if o is Op::Raw(Raw::AllocRef | Raw::LeakRef) | Op::Gen(_) {
-        if let Some(r) = c.args.first() {
-            let r = at(cx, r);
-            cx.row.carry.flow(r, n)
-        }
+    if o is Op::Raw(Raw::AllocRef | Raw::LeakRef) | Op::Gen(_) && let Some(r) = c.args.first() {
+        cx.row.carry.flow(at(cx, r), n)
     };
     n
 }

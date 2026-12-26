@@ -55,7 +55,7 @@ impl Again {
                 Runs(Some(row)) => out.asks(row),
                 // A task takes its copies where its literal is (R-Held clause 4).
                 Calls(k) => if origin::hands_task(cx, k) {
-                    for v in rows(&cx.here.trace.lists, cx.here.trace.calls[usize::from(k)].args) {
+                    for v in rows(&cx.here.trace.lists, cx.here.trace.calls[k].args) {
                         if *v == NONE { continue };
                         if let Some(b) = cx.here.trace.code(*v) { out.asks(made[b].lo) }
                     }
@@ -162,6 +162,28 @@ pub fn leaves(cx: &mut Cx, r: &mut Run, at: usize) with Alloc, Panic {
             r.again.spent.push(s)
         }
     }
+}
+
+// The loan that the body of the closure left at row `at` stored behind one of its parameters and ended there
+// itself, and that parameter: who called it finds it so.
+pub fn stored(cx: &mut Cx, r: &mut Run, at: usize) -> Option<(LocalId, Held)> with Alloc, Panic {
+    let ls = cx.here.trace.literals();
+    let b = ls.position(|l| l.lo <= at && at < l.hi)?;
+    let l = ls[b];
+    for &p in &Buf::from_slice(cx.here.trace.params_of(b)) {
+        let d = r.dep(slot(p));
+        let there = r.u.live(d);
+        for x in &there {
+            if !r.u.is_storage(x) { continue };
+            for h in &r.u.web.whole(&r.u.now, &r.u.of(x)) {
+                if h.end == LIVE || r.u.loan(h.of).is_none() { continue };
+                let e = r.u.web.end_of(h.end);
+                let row = usize::from(e.row);
+                if e.how is How::Written && l.lo <= row && row < l.hi { return Some((p, *h)) }
+            }
+        }
+    };
+    None
 }
 
 // What the closure `v`, handed on, left so.

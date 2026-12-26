@@ -45,7 +45,15 @@ pub fn units(cx: &mut Cx, std: &Program, p: &Program) with
     thrown(cx, p);
     let crew = Crew::new();
     let first: Buf<Work> = Buf::new();
-    for i in &std.items { if let ast::Item::Handler(d) = i { first.push(Work::Std(d)) } };
+    for i in &std.items {
+        match i {
+            ast::Item::Handler(d) => first.push(Work::Std(d)),
+            ast::Item::Struct(d) => if let Some(g) = &d.drop {
+                if is_written(&g.body) { first.push(Work::Drops(d, g)) }
+            },
+            _ => (),
+        }
+    };
     for i in &p.items, k in 0u32.. {
         if let ast::Item::Const(d) = i { first.push(Work::Const(d, k)) }
     };
@@ -66,6 +74,8 @@ pub enum Work {
     // The clauses of a handler of std's, of which nothing is published. They are std's to judge, so
     // nothing is reported.
     Std(&ast::HandlerDecl),
+    // The drop glue of a struct of another module's, of which nothing is published either.
+    Drops(&ast::StructDecl, &DropDecl),
     // A `const` of the program, and its place among the items.
     Const(&ast::ConstDecl, u32),
     // Any item but a `const`.
@@ -80,6 +90,12 @@ pub fn is_faulty(cx: &mut Cx, w: &Work) -> Bool with Checking, Refuse {
             with Quiet;
             let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { return false };
             if is_read(*d) { install::handler(cx, h, *d) };
+            forgets(cx)
+        },
+        Work::Drops(d, g) => {
+            with Quiet;
+            let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { return false };
+            glue(cx, s, *g);
             forgets(cx)
         },
         Work::Const(d, _) => constant(cx, *d),
@@ -121,6 +137,7 @@ pub fn weight(w: &Work) -> usize {
     };
     match w {
         Work::Std(d) => clauses(*d),
+        Work::Drops(_, g) => size(&g.body, g.line),
         Work::Const(d, _) => size(&d.body, d.line),
         Work::Item(i) => match *i {
             ast::Item::Fn(d) => size(&d.body, d.line),
@@ -131,9 +148,8 @@ pub fn weight(w: &Work) -> usize {
 }
 
 // Leaves out what was noted for the program of code that is not its own, or was gone over to see what
-// it answers.
+// it answers: but what an abort breaks in it, which the bodies its handlers resume are held to.
 fn forgets(cx: &mut Cx) with Free {
-    cx.edged.clear();
     cx.joins.clear();
     cx.dyns.clear();
     cx.used.clear();
@@ -143,7 +159,11 @@ fn forgets(cx: &mut Cx) with Free {
 
 // Whether `d`, a handler of std's, has its clauses: an impl's are left out.
 pub fn is_read(d: &ast::HandlerDecl) -> Bool {
-    d.clauses.iter().any(|c| !c.body.stmts.is_empty() || c.body.tail.is_some())
+    d.clauses.iter().any(|c| is_written(&c.body))
+}
+
+fn is_written(b: &Block) -> Bool {
+    !b.stmts.is_empty() || b.tail.is_some()
 }
 
 fn constant(cx: &mut Cx, d: &ast::ConstDecl) with Checking, Refuse {
@@ -169,8 +189,7 @@ fn unsupplied(cx: &mut Cx, d: &ast::ConstDecl) with Checking {
     for n in &used, k in 0.. {
         if n.as_bytes() is b"Alloc" | b"Free" | b"Panic" { continue };
         if bound.contains(n) || used[..k].contains(n) { continue };
-        let e = cx.names.of(n);
-        let id = cx.prog.effect_named(e) ?? continue;
+        let id = cx.prog.effect_named(cx.names.of(n)) ?? continue;
         if cx.prog.rooted <= id.0 { continue };
         tells(
             Rule::Bound,
@@ -302,7 +321,7 @@ fn itself(cx: &mut Cx, s: DataId) -> TyId with Alloc, Panic {
 // Brings the unit's capability parameters into scope.
 pub fn cap_params(cx: &mut Cx, cs: Span<CapParam>) with Alloc, Panic {
     for i in 0..cs.len {
-        let c = rows(&cx.prog.caps, cs)[usize::from(i)];
+        let c = rows(&cx.prog.caps, cs)[i];
         let (of, region) = match c.ty {
             Some(t) => (Some(EffectAt { effect: t.effect, args: t.args }), t.region),
             None => (None, None),

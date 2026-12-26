@@ -5,6 +5,7 @@ use std::buf::{Buf};
 use std::clone::{Clone};
 use std::id::{BitSet};
 use std::string::{String};
+use check::carry;
 use check::cx::{Cx, LocalId};
 use check::excl::{only};
 use check::lent::{Run};
@@ -13,6 +14,7 @@ use check::meets::{By};
 use check::path::{SELF};
 use check::report::{Checking, Rule, told};
 use check::say_dyn;
+use check::say_escape;
 use check::say_loan;
 use check::show;
 use check::types::{Ty};
@@ -124,7 +126,7 @@ pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc,
     if r.strays.literals.is_empty() || hs.is_empty() { return };
     let row = usize::from(r.row);
     // One by a field of `self` is at fault for that alone (R-Store clause 1).
-    if let Act::Stores(p, _, _) = cx.here.trace.rows[row].act { if p.root == SELF { return } };
+    if let Act::Stores(p, _, _) = cx.here.trace.rows[row].act && p.root == SELF { return };
     // What it led to before is no store of the closure's: a lock gives back what it lent.
     let had = r.u.reach(&only(d));
     for b in 0..r.strays.literals.len() {
@@ -163,13 +165,22 @@ fn leaves_with(cx: &Cx, w: What, b: usize, depth: u32) -> Bool with Panic {
 
 // The closure the code is in answers with `v`.
 pub fn answers(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
-    if v == NONE || !cx.borrows(cx.here.trace.val(v).0) { return };
+    if v == NONE { return };
+    let t = cx.here.trace.val(v).0;
+    // What a type parameter that is `owned` stands for was made elsewhere, whole.
+    let (borrows, owns) = (cx.borrows(t), carry::carries(cx, t).held);
+    if !borrows && !owns { return };
     // The innermost: the literals are kept as they end.
     let row = usize::from(r.row);
     let b = r.strays.literals.iter().position(|l| l.lo <= row && row < l.hi) ?? return;
     let depth = r.strays.literals[b].depth;
     let d = r.dep(made(v));
-    if r.u.of(d).iter().any(|h| leaves_with(cx, r.u.web.what(h.of), b, depth)) { r.strays.marks(b) }
+    let some = r.u.of(d).iter().any(|h| {
+        let w = r.u.web.what(h.of);
+        // An owner that holds no borrow has what frees it alone.
+        (borrows || w is What::Backing(_)) && leaves_with(cx, w, b, depth)
+    });
+    if some { r.strays.marks(b) }
 }
 
 // Code is handed the closures among `vs`, and runs them where nothing is known of what leaves them.
@@ -191,11 +202,7 @@ pub fn handed(cx: &mut Cx, r: &Run, c: &Called, vs: &Buf<ValId>) with Checking {
         let (t, line) = cx.here.trace.val(v);
         let b = cx.here.trace.code(v) ?? continue;
         if !(cx.ty(t) is Ty::Fn(_)) || !r.strays.lets_out(b) { continue };
-        tells(Rule::ClosureBorrow, line, || {
-            told(
-                f"this closure returns or stores a borrow of the code it is written in, which is checked only where it is called by name: it cannot be handed on",
-            )
-        })
+        tells(Rule::ClosureBorrow, line, || say_escape::let_out())
     }
 }
 

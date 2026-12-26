@@ -13,10 +13,10 @@ use check::excl::{At, Spot, meet, only, param_at};
 use check::handing;
 use check::handing::{Foot};
 use check::into;
-use check::kind::{parts};
+use check::kind::{parts_of};
 use check::lent::{Run};
 use check::loan;
-use check::origin::{Act, Callee, Called, NONE, ValId, is_local, lent_place};
+use check::origin::{Act, Callee, Called, NONE, ValId, is_local, is_written, lent_place};
 use check::path::{Place, SELF, Step, is_inline};
 use check::report::{Checking, Report, Rule, told};
 use check::row::{Unit_};
@@ -52,7 +52,7 @@ fn leads_to_shape(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let bs: Buf<TyId> = Buf::new();
     into::positions(cx, t, &mut bs);
     for &b in &bs {
-        if let Some(u) = into::referent(cx, b) { if into::holds_shape(cx, u) { return true } }
+        if let Some(u) = into::referent(cx, b) && into::holds_shape(cx, u) { return true }
     };
     false
 }
@@ -61,8 +61,7 @@ fn leads_to_shape(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 fn marks(cx: &mut Cx, r: &mut Run, to: Dep, of: &BitSet<Dep>) with Alloc, Panic {
     for d in of {
         if !is_shaped(cx, r, d) { continue };
-        let s = r.dep(What::Shape(d.0));
-        r.u.holds(to, s)
+        r.u.holds(to, r.dep(What::Shape(d.0)))
     }
 }
 
@@ -104,8 +103,7 @@ pub fn binds(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, of: &BitSet<Dep>, l
     inherits(r, to, v, r.row);
     let live = r.live(v);
     if !is_shared(r, &live) { return };
-    let s = r.dep(What::Shared);
-    r.u.holds(to, s);
+    r.u.holds(to, r.dep(What::Shared));
     tells(Rule::ShapeStable, line, || {
         const WHY: Str = "or `shared` handler state): another alias could change the variant";
         let what = "cannot borrow into an enum payload through a non-unique path";
@@ -122,6 +120,8 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
     // What the call itself changed is no loss of what it lends out of there.
     let at = if c.what is Callee::Built(_) { r.row + 1 } else { r.row };
     for &v in vs { if v != NONE { inherits(r, to, v, at) } };
+    // A built-in that answers no borrow puts what it was given in a mutex, a box or a handle.
+    if c.what is Callee::Built(_) && !(cx.ty(t) is Ty::Borrow(_, _)) { return };
     // What it borrows itself, and what lies there: not what that was reached through.
     let live = r.u.live(to);
     let there = around(r, &live);
@@ -135,6 +135,14 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
     };
     for &v in vs, i in 0usize.. {
         if v == NONE { continue };
+        // What points into a shape itself lends no more than lies there.
+        for h in &r.live(v) {
+            let Shape(d) = r.u.web.what(h) else { continue };
+            let d = Dep(d);
+            if there.contains(d) && !leads_on(cx, r, d, t) {
+                of.insert(d);
+            }
+        };
         let u = into::referent(cx, cx.here.trace.val(v).0) ?? continue;
         if !into::reaches_shape(cx, t, u, &[]) || !says(cx, c.what, i, &plain) { continue };
         // Where one place says what it points to, not what that place was reached through.
@@ -188,6 +196,8 @@ fn says(cx: &mut Cx, c: Callee, i: usize, plain: &Buf<ParamId>) -> Bool with All
 fn lends_none(cx: &mut Cx, f: FnId, vs: &Buf<ValId>) -> Buf<ParamId> with Alloc, Panic {
     let left: Buf<(TyId, TyId)> = Buf::new();
     let ps = cx.prog.fun(f).params;
+    // Of an operand refused already there is no value.
+    if ps.count() != vs.len() { return Buf::new() };
     for p in rows(&cx.prog.params, ps), &v in vs {
         if v != NONE { left.push((p.ty, cx.here.trace.val(v).0)) }
     };
@@ -200,7 +210,7 @@ fn lends_none(cx: &mut Cx, f: FnId, vs: &Buf<ValId>) -> Buf<ParamId> with Alloc,
         let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
         args_of(&cx.types, p, &mut xs);
         args_of(&cx.types, t, &mut ys);
-        // An operand of another type was refused (W-Type).
+        // An argument of another type is told of where it is given.
         if xs.len() != ys.len() { continue };
         for x in &xs, y in &ys { left.push((x.ty, y.ty)) }
     };
@@ -237,8 +247,11 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
     let of = r.live(v);
     let s = handing::lent(cx, r, v, &of);
     // It may change them all.
-    let by = if shows_borrow(cx, u) { None } else { Some(made(v)) };
-    let by = by.map(|m| r.dep(m));
+    let holds = shows_borrow(cx, u);
+    let m = r.dep(made(v));
+    let by = if holds { None } else { Some(m) };
+    // One that is written where it is handed on is there for this call alone.
+    let had = if is_written(&cx.here.trace, v) { Some(r.u.of(m)) } else { None };
     if there { retires(cx, r, &s, by) };
     if there {
         let at: Buf<Spot> = Buf::new();
@@ -251,10 +264,11 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
             }
         };
         if at.is_empty() { at.push(s.clone()) };
-        // It changes the shapes inside that storage alone (clause 14), but where it is a field beside a raw
-        // pointer, whose elements it may move.
-        let written = if lies_raw(cx, r, v) { None } else { Some(viewed(cx, u)) };
-        ends(cx, r, &s.base, by, written, &at, e)
+        // It changes the shapes inside that storage alone where that holds no borrow (clause 14), but where
+        // it is a field beside a raw pointer, whose elements it may move.
+        let written = if holds || lies_raw(cx, r, v) { None } else { Some(viewed(cx, u)) };
+        ends(cx, r, &s.base, by, written, &at, e);
+        if let Some(hs) = &had { r.u.put(m, hs.clone()) }
     };
     if !past { return };
     let hit: BitSet<Dep> = BitSet::new();
@@ -275,7 +289,8 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
             _ => None,
         };
         ends(cx, r, &hit, by, written, &Buf::new(), e)
-    }
+    };
+    if let Some(hs) = had { r.u.put(m, hs) }
 }
 
 // Whether `v` is a borrow of a field, or of what is in one, of a struct that holds a raw pointer.
@@ -347,11 +362,9 @@ pub fn reached(cx: &mut Cx, r: &mut Run, by: &BitSet<Dep>, past: &BitSet<Dep>, e
         let at = (r.u.loan(x) ?? continue).at.clone();
         for d in &at.base {
             lent.insert(d);
-            if let Some(t) = r.u.stood(cx, d) {
-                if changes(cx, t, &at.path[..]) {
-                    hit.insert(d);
-                    r.u.reshapes(cx, d)
-                }
+            if let Some(t) = r.u.stood(cx, d) && changes(cx, t, &at.path[..]) {
+                hit.insert(d);
+                r.u.reshapes(cx, d)
             }
         };
         places.push(at)
@@ -395,7 +408,7 @@ pub fn assigned(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, at: &Spot, e: End) 
     let hit = at.base.clone();
     for d in &at.base {
         let What::Behind(k) = r.u.web.what(d) else { continue };
-        let s = r.u.stands[usize::from(k)];
+        let s = r.u.stands[k];
         if !s.first { continue };
         for j in 0..r.u.stands.len() {
             if r.u.stands[j].of == s.of {
@@ -406,10 +419,8 @@ pub fn assigned(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, at: &Spot, e: End) 
     let places: Buf<Spot> = Buf::new();
     places.push(at.clone());
     // The struct whose own field it is.
-    if written.is_none() {
-        if let Some(p) = places.last_mut() {
-            p.path.pop();
-        }
+    if written.is_none() && let Some(p) = places.last_mut() {
+        p.path.pop();
     };
     ends(cx, r, &hit, by, written, &places, e)
 }
@@ -425,17 +436,17 @@ pub fn shows_borrow(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 // What the elements of a struct lie behind, where it holds them raw.
 fn raw(cx: &mut Cx, t: TyId) -> Option<TyId> with Alloc, Panic {
     let t = into::unboxed(cx, t);
-    if let Some(&u) = cx.holds.raw.get(&t) { return u };
+    if let Some(&u) = cx.holds.raw.get(t) { return u };
     let u = raw_in(cx, t);
     cx.holds.raw.insert(t, u);
     u
 }
 
 fn raw_in(cx: &mut Cx, t: TyId) -> Option<TyId> with Alloc, Panic {
-    let Ty::Named(d, home, args) = cx.ty(t) else { return None };
+    let Ty::Named(d, _, _) = cx.ty(t) else { return None };
     if !(cx.prog.data(d).shape is Shape::Struct(_)) { return None };
     let ps: Buf<TyId> = Buf::new();
-    parts(&cx.prog, &mut cx.types, d, home, args, &mut ps);
+    parts_of(&cx.prog, &mut cx.types, t, &mut ps);
     for &p in &ps { if let Ty::Ptr(_, u) = cx.ty(p) { return Some(u) } };
     None
 }
@@ -565,8 +576,7 @@ fn lies_apart(cx: &mut Cx, r: &mut Run, d: Dep, h: Dep, at: &Buf<Spot>) -> Bool 
 // The path `at` in storage `d`, as far as the first struct that holds elements raw: what a write of its
 // fields moves lies in none.
 fn above_raw(cx: &mut Cx, r: &Run, d: Dep, at: &[At]) -> Buf<At> with Alloc, Panic {
-    let t = r.u.stood(cx, d) ?? return Buf::new();
-    to_raw(cx, t, at)
+    to_raw(cx, r.u.stood(cx, d) ?? return Buf::new(), at)
 }
 
 // The same, of a value of type `t`.
@@ -687,7 +697,7 @@ pub fn lost(r: &mut Run, l: LocalId, s: Dep, e: End) with Alloc, Panic {
 pub fn changed(cx: &Cx, r: &Run, w: Who, d: Dep, line: u32) with Checking {
     // What a value is made of is judged where that is named.
     let given = w is Who::Arg(_) | Who::Receiver(_);
-    if given && !(cx.here.trace.rows[usize::from(r.row)].act is Act::Calls(_)) { return };
+    if given && !(cx.here.trace.rows[r.row].act is Act::Calls(_)) { return };
     let who = captor(cx, w) ?? say_loan::who(cx, w);
     let Shape(d) = r.u.web.what(d) else { return };
     let names = say_loan::names(cx, &r.u, &only(Dep(d)));
@@ -746,11 +756,7 @@ pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
     // A clause's is of what the performer lends, a function's of what lies furthest behind.
     let near = cx.here.is is Unit_::Clause(_, _);
     let of = found.iter().copied().find(
-        |d| if let Behind(k) = r.u.web.what(*d) {
-            r.u.stands[usize::from(k)].first == near
-        } else {
-            false
-        },
+        |d| if let Behind(k) = r.u.web.what(*d) { r.u.stands[k].first == near } else { false },
     );
     // Of a value that is a borrow, no type parameter is what alone holds one.
     let only = if cx.ty(t) is Ty::Borrow(_, _) { None } else { unowned::only(cx, t) };
@@ -773,8 +779,8 @@ fn tail(cx: &Cx) -> Option<u32> with Panic {
     if !(cx.here.is is Unit_::Fn(_)) { return None };
     let rows = &cx.here.trace.rows;
     for i in 0..rows.len() {
-        if let Act::Exits(v, false) = rows[rows.len() - 1 - i].act {
-            if v != NONE { return Some(cx.here.trace.val(v).1) }
+        if let Act::Exits(v, false) = rows[rows.len() - 1 - i].act && v != NONE {
+            return Some(cx.here.trace.val(v).1)
         }
     };
     None
@@ -789,10 +795,7 @@ fn declared(cx: &mut Cx) -> Option<Lends> with Alloc, Panic {
         },
         Clause(h, k) => {
             let of = cx.prog.handler(h).effect?.effect;
-            let o = cx.prog.op(
-                of,
-                rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].op,
-            )?;
+            let o = cx.prog.op(of, rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k].op)?;
             if o.lends.whole == ALL.whole { None } else { Some(o.lends) }
         },
         _ => None,
@@ -808,7 +811,7 @@ fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool wit
             || how is Leaving::Inner && cx.local_of(LocalId(l)).depth == 0,
         Behind(k) => {
             if how is Leaving::Inner { return true };
-            let s = r.u.stands[usize::from(k)];
+            let s = r.u.stands[k];
             if s.of == SELF || how is Leaving::Abort { return false };
             let i = param_at(cx, s.of);
             // One that says nothing has what lies behind a shared borrow, which the perform freezes.
@@ -853,7 +856,7 @@ pub fn stays(cx: &mut Cx, r: &mut Run) with Checking {
         // A clause is told of where it is, with the handler that its field is of.
         if let (Unit_::Clause(h, k), State(_, _)) = (cx.here.is, cx.here.self_) {
             let h = cx.prog.handler(h);
-            line = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].line;
+            line = rows(&cx.prog.clauses, h.clauses)[k].line;
             who = String::from_fmt(f"{who} of `{show::text(cx, h.name)}`")
         };
         let what = String::from_fmt(f"what {who} stores behind field `{show::text(cx, f.name)}`");
@@ -895,7 +898,7 @@ fn left(r: &Run, d: Dep) -> Option<What> with Alloc, Panic {
 // clause has the name of the op.
 fn holder(cx: &Cx, r: &Run, d: Dep) -> String with Alloc, Panic {
     if let (Behind(k), Unit_::Clause(_, _)) = (r.u.web.what(d), cx.here.is) {
-        let s = r.u.stands[usize::from(k)];
+        let s = r.u.stands[k];
         if s.of != SELF {
             return if s.first {
                 String::from_fmt(f"{say_escape::op_name(cx)}(..)")

@@ -6,17 +6,22 @@ use ast::{Call, Expr, Lane, Mutability};
 use builtin::{Raw};
 use check::builtin::{Length, Typed, backing, effect_of, length, plain, served, typed};
 use check::cx::{Cx, faulty};
+use check::droprow;
 use check::expr::{bare, line_of};
 use check::fix::{given, place_of};
 use check::kind::{parts};
+use check::origin;
 use check::owner;
 use check::place::{operand};
+use check::pool::{note_end};
 use check::prints::{note_raw};
+use check::prove;
 use check::report::{Checking, Rule, told};
 use check::show;
 use check::sig::{Sig};
 use check::slots::{note_store};
 use check::types::{BYTES_MUT, DataId, ERROR, Region, Ty, TyId, U8};
+use check::unused::{slot_ends};
 use check::written::{targ};
 use elab::name;
 use place::{either};
@@ -69,16 +74,23 @@ pub fn call(cx: &mut Cx, r: Raw, s: Sig, c: &Call, want: Option<TyId>) -> TyId w
             if let Ty::Ptr(r, _) = cx.ty(t.t) { note_raw(cx, c, r, false) };
             serving(cx, c, t.t, Allocates);
             if r is ReallocRaw { exposed(cx, c, t) };
-            if let Ty::Ptr(_, u) = cx.ty(t.t) {
-                if c.args.len() == 4 { aligned(cx, &c.callee, &c.args[3], u) }
+            if let Ty::Ptr(_, u) = cx.ty(t.t) && c.args.len() == 4 {
+                aligned(cx, &c.callee, &c.args[3], u)
             };
             t.ret
         },
         DestroyRaw => {
             let t = typed(cx, s, c, None);
             if let Ty::Ptr(r, u) = cx.ty(t.t) {
-                cx.razed.push(u);
-                note_raw(cx, c, r, true)
+                note_raw(cx, c, r, true);
+                let act = cx.row.next_act();
+                let callee = cx.names.of(c.callee.as_bytes());
+                slot_ends(cx, callee, u);
+                note_end(cx, u, &c.caps);
+                droprow::slot_destroyed(cx, &c.caps, u);
+                // Its glue may write by what the value holds.
+                prove::hidden(cx);
+                origin::does(cx, act)
             };
             exposed(cx, c, t);
             for a in &c.caps {
@@ -168,7 +180,7 @@ pub fn call(cx: &mut Cx, r: Raw, s: Sig, c: &Call, want: Option<TyId>) -> TyId w
 // The region of a pointer that nothing the built-in is given names: the one it is wanted in, else
 // the code's own (R-Home clause 8).
 fn pointer_region(cx: &Cx, want: Option<TyId>) -> Region with Panic {
-    if let Some(w) = want { if let Ty::Ptr(r, _) = cx.ty(w) { return r } };
+    if let Some(w) = want && let Ty::Ptr(r, _) = cx.ty(w) { return r };
     cx.here.ambient
 }
 

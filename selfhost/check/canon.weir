@@ -12,13 +12,13 @@ use std::string::{String, joined};
 use ast;
 use ast::{Destr, Dispatch, Kind, Policy, Recv};
 use check::bound::{instantiable_under, misses, say_kind};
-use check::cx::{Cx, Domain, Instance, Self_};
+use check::cx::{Cx, Domain, Instance, Self_, Used};
 use check::decl::{Canon, CanonBound, CapParam, EffectAt, Handler, HandlerId, Op, Reflect, Shape, Sort};
 use check::decl::{TParam};
 use check::droprow::{ended_in};
 use check::installs::{By, User, keep, note_hand};
 use check::kind;
-use check::kind::{parts};
+use check::kind::{parts_of};
 use check::pool::{note_use};
 use check::report::{Checking, Cure, Quiet, Rule, Told, told};
 use check::same::{Arg, alike, args_of, same_head};
@@ -197,10 +197,9 @@ pub fn resolve(cx: &mut Cx, at: EffectAt, ts: &Buf<ast::Ty>, served: Region) -> 
         Some(Unmet { why: String::new(), absent: false })
     };
     let Some(Unmet { why, absent }) = why else {
-        // A handler that ends a value does so with what the trait's row supplies.
-        if row_of(cx, at.effect).is_empty() { note_handler(cx, at) };
+        note_handler(cx, at);
         let s = Search::new(served);
-        keep_uses(cx, &mut s, at, Some(served), NESTED);
+        keep_uses(cx, &mut s, at, Some(served), NESTED, &mut Buf::new());
         return true
     };
     if absent { return false };
@@ -247,12 +246,18 @@ const NESTED: u32 = 16;
 
 // Keeps what the handler that serves `at`, which resolves, is given to destroy of the parameters of
 // its declaration, and those its trait capabilities install (clause 11).
-fn keep_uses(cx: &mut Cx, s: &mut Search, at: EffectAt, served: Option<Region>, left: u32) with
-    Alloc,
-    Panic,
-{
+fn keep_uses(
+    cx: &mut Cx,
+    s: &mut Search,
+    at: EffectAt,
+    served: Option<Region>,
+    left: u32,
+    seen: &mut Buf<EffectAt>,
+) with Alloc, Panic {
+    if seen.contains(&at) { return };
+    seen.push(at);
     let Some(&this) = cx.types.tys(at.args).first() else { return };
-    if let Ty::Param(p) = cx.ty(this) { if is_bounded(cx, p, at) || is_field(cx, p) { return } };
+    if let Ty::Param(p) = cx.ty(this) && (is_bounded(cx, p, at) || is_field(cx, p)) { return };
     let found = with Ended { matching(cx, s, at) };
     let Some((d, sub)) = found else { return };
     let h = cx.prog.handler(d.handler);
@@ -269,12 +274,35 @@ fn keep_uses(cx: &mut Cx, s: &mut Search, at: EffectAt, served: Option<Region>, 
             }
         };
         let t = cx.types.at(t, &sub);
-        note_hand(cx, t, By::Canonical(d.handler, q))
+        note_hand(cx, t, By::Canonical(d.handler, q));
+        // A parameter of the code that installs it ends as that of the handler does.
+        if served.is_some() && cx.types.has_params(t) {
+            cx.used.push(Used { of: q, arg: t, needs: None })
+        }
     };
-    keep_nested(cx, s, d, &sub, served, left)
+    keep_own(cx, d, &sub, served, left, seen);
+    keep_nested(cx, s, d, &sub, served, left, seen)
 }
 
-// `keep_uses` of the trait capabilities the handler of `d` takes, its parameters at `sub`. One that
+// `keep_uses` of what the handler of `d` installs by the `canon` bounds of its parameters, those of `d` at
+// `sub`: of a `canon` of one type alone, its declaration's.
+fn keep_own(
+    cx: &mut Cx,
+    d: Canon,
+    sub: &Inst,
+    served: Option<Region>,
+    left: u32,
+    seen: &mut Buf<EffectAt>,
+) with Alloc, Panic {
+    let open = false;
+    for &t in cx.types.tys(d.args) { open |= cx.types.has_params(t) };
+    if left == 0 || open != served.is_some() { return };
+    let args = cx.types.all_at(d.args, sub);
+    keep_bounded(cx, cx.prog.handler(d.handler).tparams, args, served, left - 1, seen)
+}
+
+// `keep_uses` of the trait capabilities the handler of `d` takes, its parameters at `sub`, and of what the
+// bounds of its type parameters ask, which its clauses install. One that
 // names no parameter of `d` is of its declaration alone.
 fn keep_nested(
     cx: &mut Cx,
@@ -283,6 +311,7 @@ fn keep_nested(
     sub: &Inst,
     served: Option<Region>,
     left: u32,
+    seen: &mut Buf<EffectAt>,
 ) with Alloc, Panic {
     if left == 0 { return };
     let h = cx.prog.handler(d.handler);
@@ -294,7 +323,7 @@ fn keep_nested(
         for &t in cx.types.tys(args) { open |= cx.types.has_params(t) };
         if open != served.is_some() { continue };
         let args = cx.types.all_at(args, sub);
-        keep_uses(cx, s, EffectAt { args, ..c }, served, left - 1)
+        keep_uses(cx, s, EffectAt { args, ..c }, served, left - 1, seen)
     }
 }
 
@@ -304,32 +333,45 @@ pub fn keep_bounds(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, served: Regi
     Alloc,
     Panic,
 {
+    keep_bounded(cx, ps, args, Some(served), NESTED, &mut Buf::new())
+}
+
+// The same, `left` installations deep.
+fn keep_bounded(
+    cx: &mut Cx,
+    ps: Span<TParam>,
+    args: List<TyId>,
+    served: Option<Region>,
+    left: u32,
+    seen: &mut Buf<EffectAt>,
+) with Alloc, Panic {
+    let home = served ?? Region::Ambient;
     let i = cx.prog.inst(&cx.types, ps, args);
-    i.ambient = served;
+    i.ambient = home;
     for k in 0..i.types.len() {
         let (p, t) = i.types[k];
         if cx.types.has_error(t) { continue };
         let bs = cx.prog.tparam(p).canon;
         for j in 0..bs.count() {
             let need = required(cx, bound_at(cx, bs, j), t, &i);
-            if unresolved(cx, need, served).is_some() { continue };
-            let s = Search::new(served);
-            keep_uses(cx, &mut s, need, Some(served), NESTED)
+            if unresolved(cx, need, home).is_some() { continue };
+            let s = Search::new(home);
+            keep_uses(cx, &mut s, need, served, left, seen)
         };
         let of = cx.prog.tparam(p).reflect ?? continue;
         // It installs its traits at each field.
         let fields: Buf<TyId> = Buf::new();
         match cx.ty(t) {
-            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut fields),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut fields),
             _ => fields.push(t),
         };
         for &f in &fields {
             let args = cx.types.list(&[f]);
             for j in 0..of.traits.count() {
                 let need = EffectAt { effect: rows(&cx.prog.effect_ids, of.traits)[j], args };
-                if unresolved(cx, need, served).is_some() { continue };
-                let s = Search::new(served);
-                keep_uses(cx, &mut s, need, Some(served), NESTED)
+                if unresolved(cx, need, home).is_some() { continue };
+                let s = Search::new(home);
+                keep_uses(cx, &mut s, need, served, left, seen)
             }
         }
     }
@@ -339,7 +381,7 @@ pub fn keep_bounds(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, served: Regi
 // parameter does.
 fn note_handler(cx: &mut Cx, at: EffectAt) with Alloc, Panic {
     let Some(&this) = cx.types.tys(at.args).first() else { return };
-    if let Ty::Param(p) = cx.ty(this) { if is_bounded(cx, p, at) || is_field(cx, p) { return } };
+    if let Ty::Param(p) = cx.ty(this) && (is_bounded(cx, p, at) || is_field(cx, p)) { return };
     let s = Search::new(cx.here.ambient);
     let found = with Ended { matching(cx, &mut s, at) };
     let Some((d, sub)) = found else { return };
@@ -506,8 +548,7 @@ pub fn unserved(cx: &mut Cx, p: ParamId, t: TyId, i: &Inst, of: Instance, what: 
 {
     let bs = cx.prog.tparam(p).canon;
     for k in 0..bs.count() {
-        let b = bound_at(cx, bs, k);
-        let need = required(cx, b, t, i);
+        let need = required(cx, bound_at(cx, bs, k), t, i);
         let Some(Unmet { why, absent }) = asked(cx, need, of) else { continue };
         if absent { continue };
         tells(Rule::Canon, cx.at, || {
@@ -677,12 +718,10 @@ fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Pani
             let miss = say_kind(cx, k, row, t, &say_canon::declaration(cx, d));
             return s.fails(say_canon::matches(cx, d, p, t, &miss))
         };
-        if let Some(r) = row.reflect {
-            if !is_reflected(cx, s, r, t, Link::Bound) {
-                let what = say_canon::declaration(cx, d);
-                let miss = say_canon::unreflected(cx, t, p, r, &what, &s.why);
-                return s.fails(say_canon::matches(cx, d, p, t, &miss))
-            }
+        if let Some(r) = row.reflect && !is_reflected(cx, s, r, t, Link::Bound) {
+            let what = say_canon::declaration(cx, d);
+            let miss = say_canon::unreflected(cx, t, p, r, &what, &s.why);
+            return s.fails(say_canon::matches(cx, d, p, t, &miss))
         };
         for k in 0..row.canon.count() {
             let b = bound_at(cx, row.canon, k);
@@ -720,8 +759,7 @@ fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Pani
         if is_met(cx, need, &needed, d, &sub) { continue };
         let n = rows(&cx.prog.caps, h.caps)[i].name;
         if !resolves(cx, s, need, Link::Cap, Asker::Cap(d.handler, n, c)) {
-            let why = say_canon::nested(cx, d, n, need, &s.why);
-            return s.fails(why)
+            return s.fails(say_canon::nested(cx, d, n, need, &s.why))
         }
     };
     true
@@ -777,7 +815,7 @@ pub fn matching_self(cx: &mut Cx, s: &mut Search, e: EffectId, this: TyId) -> Op
     s.pay(&cx.types, this);
     let head = cx.types.head(this);
     // One of its struct or enum, else one of a type parameter.
-    if head.is_some() { if let Some(m) = matching_head(cx, s, e, this, head) { return Some(m) } };
+    if head.is_some() && let Some(m) = matching_head(cx, s, e, this, head) { return Some(m) };
     matching_head(cx, s, e, this, None)
 }
 
@@ -807,12 +845,10 @@ pub fn fits(ts: &mut Types, p: TyId, t: TyId, ps: Span<TParam>, sub: &mut Inst) 
     Panic,
 {
     if !ts.has_params(p) { return alike(ts, p, t) };
-    if let Ty::Param(q) = ts.get(p) {
-        if is_own(ps, q) {
-            for &(r, u) in &sub.types { if r == q { return alike(ts, u, t) } };
-            sub.types.push((q, t));
-            return true
-        }
+    if let Ty::Param(q) = ts.get(p) && is_own(ps, q) {
+        for &(r, u) in &sub.types { if r == q { return alike(ts, u, t) } };
+        sub.types.push((q, t));
+        return true
     };
     let Some((xs, ys)) = paired(ts, p, t) else { return false };
     for x in &xs, y in &ys { if !fits(ts, x.ty, y.ty, ps, sub) { return false } };
@@ -821,8 +857,8 @@ pub fn fits(ts: &mut Types, p: TyId, t: TyId, ps: Span<TParam>, sub: &mut Inst) 
 
 // The type arguments of `a` and `b`, one constructor's, regions aside.
 fn paired(ts: &mut Types, a: TyId, b: TyId) -> Option<(Buf<Arg>, Buf<Arg>)> with Alloc, Panic {
-    if let (Ty::Named(d, _, _), Ty::Named(e, _, _)) = (ts.get(a), ts.get(b)) {
-        if d != e { return None }
+    if let (Ty::Named(d, _, _), Ty::Named(e, _, _)) = (ts.get(a), ts.get(b)) && d != e {
+        return None
     };
     let (p, q) = (ts.bare(a), ts.bare(b));
     if !same_head(ts, p, q) { return None };
@@ -937,14 +973,10 @@ fn splits(
     first: &mut Buf<(ParamId, TyId)>,
 ) -> Option<(ParamId, TyId, TyId)> with Alloc, Panic {
     if !ts.has_params(p) { return None };
-    if let Ty::Param(q) = ts.get(p) {
-        if is_own(ps, q) {
-            for &(r, u) in &*first {
-                if r == q { return if u == t { None } else { Some((q, u, t)) } }
-            };
-            first.push((q, t));
-            return None
-        }
+    if let Ty::Param(q) = ts.get(p) && is_own(ps, q) {
+        for &(r, u) in &*first { if r == q { return if u == t { None } else { Some((q, u, t)) } } };
+        first.push((q, t));
+        return None
     };
     let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
     args_of(ts, p, &mut xs);
@@ -1043,20 +1075,20 @@ fn names_all(cx: &Cx, have: Reflect, want: Reflect) -> Bool with Panic {
 // What keeps the variants of `t`, or its fields where `whole`, from being read by code that knows only
 // what a bound says of them (R-Reflect clauses 1 and 2).
 pub fn hidden(cx: &mut Cx, t: TyId, whole: Bool) -> Option<Hidden> with Alloc, Panic {
-    let (d, home, args) = match cx.ty(t) {
+    let d = match cx.ty(t) {
         Ty::Param(p) => return match cx.prog.tparam(p).reflect {
             None => Some(Hidden::Unbounded(p)),
             Some(r) if whole && !r.structs_only => Some(Hidden::MayBeEnum(p)),
             _ => None,
         },
-        Ty::Named(d, home, args) => (d, home, args),
+        Ty::Named(d, _, _) => d,
         _ => return Some(Hidden::Atom),
     };
     let row = cx.prog.data(d);
     if row.invariant.len != 0 { return Some(Hidden::Invariant(d)) };
     if whole && row.shape is Shape::Enum(_) { return Some(Hidden::Enum(d)) };
     let fields: Buf<TyId> = Buf::new();
-    kind::parts(&cx.prog, &mut cx.types, d, home, args, &mut fields);
+    kind::parts_of(&cx.prog, &mut cx.types, t, &mut fields);
     for &f in &fields, i in 0usize.. {
         match cx.ty(f) {
             Ty::Ptr(_, _) => return Some(Hidden::Raw(d, i, f)),
@@ -1075,16 +1107,16 @@ fn is_reflected(cx: &mut Cx, s: &mut Search, r: Reflect, t: TyId, link: Link) ->
     Spend,
 {
     if let Some(h) = hidden(cx, t, r.structs_only) { return s.fails(say_canon::hidden(cx, h)) };
-    let (d, home, args) = match cx.ty(t) {
+    let d = match cx.ty(t) {
         Ty::Param(p) => {
             let Some(q) = cx.prog.tparam(p).reflect else { return true };
             return names_all(cx, q, r) || s.fails(say_canon::hidden(cx, Hidden::Lacks(p, r)))
         },
-        Ty::Named(d, home, args) => (d, home, args),
+        Ty::Named(d, _, _) => d,
         _ => return true,
     };
     let fields: Buf<TyId> = Buf::new();
-    kind::parts(&cx.prog, &mut cx.types, d, home, args, &mut fields);
+    kind::parts_of(&cx.prog, &mut cx.types, t, &mut fields);
     // Every trait that a field's type lacks, each type's once.
     let lacking: Buf<String> = Buf::new();
     let met: Buf<EffectAt> = Buf::new();
@@ -1130,7 +1162,9 @@ pub fn declared(cx: &mut Cx) with Checking {
             keep(cx, q, cx.types.tys(d.args)[k], user, true)
         };
         let s = Search::new(cx.here.ambient);
-        keep_nested(cx, &mut s, d, &Inst::new(), None, NESTED)
+        let seen: Buf<EffectAt> = Buf::new();
+        keep_own(cx, d, &Inst::new(), None, NESTED, &mut seen);
+        keep_nested(cx, &mut s, d, &Inst::new(), None, NESTED, &mut seen)
     }
 }
 
@@ -1210,8 +1244,8 @@ fn unify(ts: &mut Types, p: TyId, q: TyId, ps: Span<TParam>, qs: Span<TParam>) -
     Alloc,
     Panic,
 {
-    if let Ty::Param(x) = ts.get(p) { if is_own(ps, x) { return true } };
-    if let Ty::Param(x) = ts.get(q) { if is_own(qs, x) { return true } };
+    if let Ty::Param(x) = ts.get(p) && is_own(ps, x) { return true };
+    if let Ty::Param(x) = ts.get(q) && is_own(qs, x) { return true };
     let Some((xs, ys)) = paired(ts, p, q) else { return false };
     for x in &xs, y in &ys { if !unify(ts, x.ty, y.ty, ps, qs) { return false } };
     true
@@ -1224,8 +1258,7 @@ fn undetermined(cx: &mut Cx, d: Canon) with Checking {
     cx.prog.types_of(d.tparams, &mut own);
     let known: Buf<ParamId> = Buf::new();
     if let Some(&s) = cx.types.tys(d.of.args).first() {
-        let s = cx.types.list(&[s]);
-        learn(cx, s, &own, &mut known)
+        learn(cx, cx.types.list(&[s]), &own, &mut known)
     };
     let i = 0usize;
     while i < known.len() {
@@ -1306,10 +1339,8 @@ fn declaration(cx: &mut Cx, d: Canon) with Checking {
     };
     let rs: Buf<Region> = Buf::new();
     for &t in cx.types.tys(of.args) { cx.types.regions(t, &mut rs) };
-    if rs.contains(&Region::Ambient) {
-        if let Some(o) = names_ambient(cx, d.of.effect) {
-            tells(Rule::Canon, cx.at, || say_canon::regional(cx, d, handled, o))
-        }
+    if rs.contains(&Region::Ambient) && let Some(o) = names_ambient(cx, d.of.effect) {
+        tells(Rule::Canon, cx.at, || say_canon::regional(cx, d, handled, o))
     };
     for i in 0..h.caps.count() {
         let Some(c) = trait_cap(cx, h, i) else {

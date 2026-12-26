@@ -130,7 +130,7 @@ pub fn root_holds(cx: &mut Cx, f: &Follow, e: EffectId, l: Admits, built: Bool) 
     for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
         let n = cx.prog.effect(i).name;
         if built && (n == name::ALLOC || n == name::FREE || n == name::PANIC) { continue };
-        if let Some(r) = root(cx, n) { if r.ground & !l.ground != 0 { return false } }
+        if let Some(r) = root(cx, n) && r.ground & !l.ground != 0 { return false }
     };
     // A foreign effect's is the handler the program links.
     for i in 0..cx.prog.handlers.len() {
@@ -161,10 +161,10 @@ pub fn supplies(cx: &mut Cx, f: &Follow, u: usize, b: By, l: Admits, needs: &Buf
 // Whether `needs` say what `n` does.
 pub fn is_said(cx: &Cx, n: Need, needs: &Buf<Need>) -> Bool with Panic {
     let What::Row(l) = n.is else { return needs.contains(&n) };
-    let l = cx.prog.admitted[usize::from(l.0)];
+    let l = cx.prog.admitted[l.0];
     for m in needs {
         let What::Row(k) = m.is else { continue };
-        if m.of == n.of && is_within(cx, cx.prog.admitted[usize::from(k.0)], l) { return true }
+        if m.of == n.of && is_within(cx, cx.prog.admitted[k.0], l) { return true }
     };
     false
 }
@@ -195,7 +195,7 @@ pub fn holds(cx: &mut Cx, f: &Follow, u: usize, b: By, l: Admits, out: &mut Aske
                 let row = row_of(cx, row);
                 if is_within(cx, row, l) { return true }
             };
-            if let Some(own) = limit_of(cx, f, u) { if is_within(cx, own, l) { return true } };
+            if let Some(own) = limit_of(cx, f, u) && is_within(cx, own, l) { return true };
             let n = Need { of: i, is: What::Row(numbered(cx, l)) };
             // No bound of its own is asked of one that only a handler made here is given.
             if out.behind {
@@ -227,7 +227,7 @@ fn charges(cx: &mut Cx, f: &Follow, u: usize, b: By, l: Admits, out: &mut Asked)
     Alloc,
     Panic,
 {
-    if let Some(e) = f.effect_by(cx, u, b) { if !admits_all(cx, l, e) { return false } };
+    if let Some(e) = f.effect_by(cx, u, b) && !admits_all(cx, l, e) { return false };
     holds(cx, f, u, b, l, out)
 }
 
@@ -246,16 +246,17 @@ fn installed_holds(
     let used: Buf<u32> = Buf::new();
     let s = f.units_of(h);
     for v in usize::from(s.at)..usize::from(s.at + s.len) {
-        if f.units[v].is is Unit_::Finally(_) { continue };
         for &d in f.acts(v) {
             if !does_within(cx, f, d, l) { return false };
             for &b in &f.named(cx, d) {
-                if let By::Param(i) = b { if !used.contains(&i) { used.push(i) } }
+                if let By::Param(i) = b && !used.contains(&i) { used.push(i) }
             };
+            // What the `finally` gives back it does where the `with` ends.
+            if f.units[v].is is Unit_::Finally(_) { continue };
             // An owner the clause is lent, or has in its state, is charged to it.
             for e in &f.entries(cx, d) {
                 if !e.held || !f.carries(cx, v, e.on, false).is_charged() { continue };
-                if let Some(e) = charge(cx, e.role) { if !admits_all(cx, l, e) { return false } }
+                if let Some(e) = charge(cx, e.role) && !admits_all(cx, l, e) { return false }
             }
         }
     };
@@ -336,11 +337,14 @@ fn finds(cx: &mut Cx, f: &Follow, u: usize, x: &Extent, out: &mut Asked) -> Buf<
     for &a in &x.acts {
         out.starts();
         let named = f.named(cx, a);
-        if let Did::Into(_, caps, _, _) = a.did { named.extend_from_slice(supplies_of(cx, caps)) };
+        // Code called by its value is handed these.
+        if let Did::Into(_, caps, _, _) | Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) = a.did {
+            named.extend_from_slice(supplies_of(cx, caps))
+        };
         for &b in &named {
             if x.makes(b) || b is By::Token(_, _) { continue };
             // One whose effect the limit excludes is in the residual by name (R-Residual).
-            if let Some(e) = f.effect_by(cx, u, b) { if !admits_all(cx, l, e) { continue } };
+            if let Some(e) = f.effect_by(cx, u, b) && !admits_all(cx, l, e) { continue };
             out.now = Miss::Uses(b);
             if !holds(cx, f, u, b, l, out) { misses(&mut bad, out.now) };
             // What stands behind the owners in its state is run as they are.
@@ -372,8 +376,8 @@ fn finds(cx: &mut Cx, f: &Follow, u: usize, x: &Extent, out: &mut Asked) -> Buf<
             Did::Gives(p, t) if is_spent(cx, p) => Some(t),
             _ => None,
         };
-        if let Some(t) = t {
-            if destroys(cx, t) && !is_held(cx, f, u, l) { misses(&mut bad, Miss::Ends(t)) }
+        if let Some(t) = t && destroys(cx, t) && !is_held(cx, f, u, l) {
+            misses(&mut bad, Miss::Ends(t))
         }
     };
     bad
@@ -395,13 +399,9 @@ fn misses(out: &mut Buf<Miss>, m: Miss) with Alloc {
 }
 
 // The function whose type parameter `p` is, and its limit.
-fn limit_at(cx: &Cx, p: ParamId) -> Option<(FnId, Admits)> with Panic {
-    for g in &cx.prog.fns, i in 0usize.. {
-        if g.tparams.at <= p.0 && p.0 < g.tparams.at + g.tparams.len {
-            return g.limit.map(|l| (FnId(count(i)), l))
-        }
-    };
-    None
+fn limit_at(cx: &Cx, f: &Follow, p: ParamId) -> Option<(FnId, Admits)> with Panic {
+    let g = f.giver(p)?;
+    cx.prog.fns[usize::from(g.0)].limit.map(|l| (g, l))
 }
 
 // Judges what unit `u` supplies to code that a limit holds; what it needs of its own parameters, and
@@ -441,7 +441,7 @@ pub fn extents(cx: &mut Cx, f: &Follow, u: usize) -> (Buf<Need>, Buf<Late>) with
                 let s = Site::Into(x, c.is_some());
                 settled(cx, f, u, &bad, Held::To(s, l), a.line, &mut out)
             },
-            Did::Gives(p, t) if is_spent(cx, p) => if let Some((g, l)) = limit_at(cx, p) {
+            Did::Gives(p, t) if is_spent(cx, p) => if let Some((g, l)) = limit_at(cx, f, p) {
                 let of = Held::To(Site::Called(g), l);
                 if !does_within(cx, f, a, l) { tell(cx, f, u, of, Miss::Glue(p, t, true), a.line) };
                 if destroys(cx, t) && !is_held(cx, f, u, l) {
@@ -451,8 +451,10 @@ pub fn extents(cx: &mut Cx, f: &Follow, u: usize) -> (Buf<Need>, Buf<Late>) with
             _ => (),
         }
     };
-    for &b in &f.blocks_of(cx, u) {
-        let x = Extent { acts: f.acts_in(u, b), limit: b.limit, alone: false };
+    for &b in f.blocks_of(u) {
+        let acts = f.acts_in(u, b);
+        f.add_tasks(u, &mut acts);
+        let x = Extent { acts, limit: b.limit, alone: false };
         judged(cx, f, u, &x, b.line, Held::To(Site::Block(b.line), b.limit), &mut out)
     };
     terminal(cx, f, u, &mut out);
@@ -475,10 +477,8 @@ fn settled(
         cx.askings.push(Asking { unit: u, need, by: Because::Held(of, m, line) })
     };
     out.by.clear();
-    if bad.is_empty() {
-        if let (Some(&need), Some(miss)) = (out.stuck.first(), out.first) {
-            out.late.push(Late { need, line, of, miss })
-        }
+    if bad.is_empty() && let (Some(&need), Some(miss)) = (out.stuck.first(), out.first) {
+        out.late.push(Late { need, line, of, miss })
     };
     out.first = None;
     out.stuck.clear()
@@ -549,7 +549,7 @@ fn at_root(cx: &mut Cx, f: &Follow, u: usize) with Checking {
     let Unit_::Fn(g) = f.units[u].is else { return };
     let caps = f.caps_of(cx, u);
     for i in 0u32..caps.len {
-        let c = rows(&cx.prog.caps, caps)[usize::from(i)];
+        let c = rows(&cx.prog.caps, caps)[i];
         let Some(t) = c.ty else { continue };
         if admits_all(cx, l, t.effect) && !root_holds(cx, f, t.effect, l, false) {
             tells(Rule::BoundSupply, c.line, || say_supply::rooted(cx, f, u, g, i, l))
@@ -628,8 +628,8 @@ fn into(
     let Did::Into(_, caps, _, _) = a.did else { return bad };
     out.starts();
     for i in 0u32..caps.len {
-        let b = supplies_of(cx, caps)[usize::from(i)];
-        if let Some(e) = f.effect_by(cx, u, b) { if !admits_all(cx, l, e) { continue } };
+        let b = supplies_of(cx, caps)[i];
+        if let Some(e) = f.effect_by(cx, u, b) && !admits_all(cx, l, e) { continue };
         out.now = Miss::Param(i, b);
         if !holds(cx, f, u, b, l, out) { misses(&mut bad, out.now) };
         if replace(&mut out.unseen, false) && !is_held(cx, f, u, l) {
@@ -644,7 +644,7 @@ fn into(
     };
     for &n in &f.values(cx, a), i in 0u32.. {
         if n == NOTHING { continue };
-        let t = cx.row.carry.type_of(n);
+        let t = f.type_of(n);
         let uses = if let Some(is) = &used { is.contains(&i) } else { carries(cx, t).held };
         if !uses { continue };
         let of: Buf<Miss> = Buf::new();
@@ -665,7 +665,7 @@ fn into(
 // it does not see (R-Conform clause 6).
 fn terminal(cx: &mut Cx, f: &Follow, u: usize, out: &mut Asked) with Checking {
     let Unit_::Clause(h, k) = f.units[u].is else { return };
-    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
     if !(c.kind is Kind::Terminal) { return };
     let (endless, unseen) = (false, false);
     for &a in f.acts(u) {

@@ -2,18 +2,25 @@
 // alone runs (docs/core.md R-Canonical clauses 1 to 3 and 6).
 use std::buf::{Buf};
 use ast::{Destr};
-use check::canon::{fits};
-use check::cx::{CapId, Cx, LocalId};
+use check::call::{promised};
+use check::cx::{Bound, CapId, Cx, LocalId};
 use check::decl::{Data, EffectAt, Fn, FnId, Item};
+use check::droprow::{pooled};
+use check::fix::{Given, serving, signature, taken};
+use check::gets::{note_call};
+use check::puts;
 use check::report::{Checking, Rule, told};
 use check::row;
 use check::show;
-use check::types::{Inst, Ty, TyId, UNIT};
+use check::show::{Whom};
+use check::slots::{note_passed};
+use check::types::{NO_TYS, Ty, TyId, UNIT};
 use elab::name::{Name};
 use table::{rows};
 
 // Judges `e on_abort x`, at `whole`, `x` being `l`: its type designates a consumer, and each capability
-// that takes is in scope, the innermost of its instance. Answers what runs, and what it is given.
+// that takes is in scope, the innermost of its instance. It is a call `g<…>[…](x)` written there, `g`'s
+// type arguments being those of the type of `x`, in their order. Answers what runs, and what it is given.
 pub fn guarded(cx: &mut Cx, l: LocalId, whole: u32) -> Option<(FnId, Buf<CapId>)> with Checking {
     let t = cx.local_of(l).ty;
     if cx.types.has_error(t) { return None };
@@ -36,12 +43,13 @@ pub fn guarded(cx: &mut Cx, l: LocalId, whole: u32) -> Option<(FnId, Buf<CapId>)
     let Some(Item::Fn(id)) = cx.item(n) else { return None };
     let f = cx.prog.fun(id);
     if f.params.count() != 1 { return None };
-    let p = rows(&cx.prog.params, f.params)[0].ty;
-    let at = Inst::new();
-    if !fits(&mut cx.types, p, t, f.tparams, &mut at) { return None };
+    promised(cx, f);
+    let targs = if let Ty::Named(_, _, us) = cx.ty(t) { us } else { NO_TYS };
+    let at = cx.prog.inst(&cx.types, f.tparams, targs);
     let here: Buf<CapId> = Buf::new();
     cx.caps_in(&mut here);
     let given: Buf<CapId> = Buf::new();
+    let got: Buf<Given> = Buf::new();
     for i in 0..f.caps.count() {
         let c = rows(&cx.prog.caps, f.caps)[i].ty ?? return None;
         let want = cx.types.all_at(c.args, &at);
@@ -52,6 +60,13 @@ pub fn guarded(cx: &mut Cx, l: LocalId, whole: u32) -> Option<(FnId, Buf<CapId>)
             if found.is_some() || !cx.prog.includes(of.effect, c.effect) { continue };
             if cx.types.bare_all(of.args) == want { found = Some(h) }
         };
+        // One that another of its name hides is not in scope.
+        let found = found.filter(
+            |h| match cx.lookup(cx.cap_of(*h).name) {
+                Some(Bound::Cap(c)) => c == *h,
+                _ => false,
+            },
+        );
         let Some(h) = found else {
             tells(Rule::Canonical, cx.at, || {
                 let e = show::cap(cx, EffectAt { effect: c.effect, args: want }, None);
@@ -61,8 +76,21 @@ pub fn guarded(cx: &mut Cx, l: LocalId, whole: u32) -> Option<(FnId, Buf<CapId>)
             });
             return None
         };
-        given.push(h)
+        given.push(h);
+        let c = cx.cap_of(h);
+        got.push(Given { of: c.of ?? return None, region: c.region, cap: Some(h) })
     };
+    let caps = taken(cx, f.caps);
+    let served = serving(cx, &caps, &got);
+    let u = signature(cx, f.tparams, targs, served, Whom::Item(f.name));
+    if !u.holds() { return None };
+    u.caps(cx, &caps, &got);
+    pooled(cx, f.tparams, targs, f.caps, &got);
+    let ps: [TyId; 1] = [rows(&cx.prog.params, f.params)[0].ty];
+    u.gives(cx, ps[0], t);
+    note_call(cx, f.name, &ps, u.at());
+    puts::note_call(cx, f.name, &ps, u.at());
+    note_passed(cx, f, &ps, u.at());
     row::guards(cx, id, &given, whole);
     Some((id, given))
 }

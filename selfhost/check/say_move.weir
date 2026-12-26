@@ -65,7 +65,7 @@ pub fn runs(cx: &Cx, f: &Follow, u: usize, p: Point) -> String with Alloc, Panic
         Fn(g, _) => String::from_fmt(f"`{show::text(cx, cx.prog.fun(g).name)}`"),
         Op(b, op, _) => String::from_fmt(f"`{cap(cx, f, u, b)}.{show::text(cx, op)}`"),
         Callback(g, _) => String::from_fmt(f"`{say_cap::param(cx, f, u, g)}`"),
-        Boxed(_) => String::from_str("this call"),
+        Boxed(_, _) => String::from_str("this call"),
         Glue(a) => match f.act(a).did {
             Did::Ends(t, _) => {
                 let (x, t) = (f.act(a).of, show::ty(cx, t));
@@ -140,7 +140,7 @@ pub fn narrows(cx: &Cx, f: &Follow, u: usize, of: &[(u32, Bool)]) -> Option<Narr
     if f.is_root(cx, u) { return None };
     let g = cx.prog.fun(g);
     for &(i, says) in of {
-        let c = rows(&cx.prog.caps, g.caps)[usize::from(i)];
+        let c = rows(&cx.prog.caps, g.caps)[i];
         if !says || g.public && !c.bare { continue };
         let effect = c.ty?.effect;
         let d = show::cap_decl(cx, c)?;
@@ -223,14 +223,17 @@ pub fn borrows(cx: &mut Cx, f: &Follow, u: usize, p: Point, i: u32, w: Whose) ->
 {
     let (c, what) = (given(cx, p, i), storage(cx, f, u, Hold::Stays, w));
     let e = if let Runs::Fn(g, _) = p.runs {
-        rows(&cx.prog.caps, cx.prog.fun(g).caps)[usize::from(i)].ty.map(
-            |t| show::effect(cx, t.effect),
-        )
+        rows(&cx.prog.caps, cx.prog.fun(g).caps)[i].ty.map(|t| show::effect(cx, t.effect))
     } else {
         None
     };
+    let behind = if let Cap(b) = w.by {
+        String::from_fmt(f"whose handler is given `{cap(cx, f, u, b)}`, ")
+    } else {
+        String::new()
+    };
     told(
-        f"the `{e ?? String::new()}` capability supplied for `{c}` does not satisfy {runs(cx, f, u, p)}'s bound: it is a token whose handler's fields borrow {what}; `{c}: portable`, as declared",
+        f"the `{e ?? String::new()}` capability supplied for `{c}` does not satisfy {runs(cx, f, u, p)}'s bound: it is a token {behind}whose handler's fields borrow {what}; `{c}: portable`, as declared",
     )
 }
 
@@ -377,7 +380,7 @@ fn holds(
                 },
             };
             let who = if let Some((h, i)) = given_to(f, u, p, by) {
-                let c = rows(&cx.prog.caps, cx.prog.handler(h).caps)[usize::from(i)].name;
+                let c = rows(&cx.prog.caps, cx.prog.handler(h).caps)[i].name;
                 past = String::from_fmt(f"an abort through `{show::text(cx, c)}`");
                 String::from_fmt(f"`{show::text(cx, cx.prog.handler(h).name)}`'s clauses")
             } else {
@@ -572,9 +575,8 @@ pub fn crosses(
     p: Point,
     by: &Under,
     b: By,
-    at: (Name, Option<Name>, TyId),
+    (op, param, t): (Name, Option<Name>, TyId),
 ) -> Told with Alloc, Panic {
-    let (op, param, t) = at;
     let what = match param {
         Some(n) => String::from_fmt(f"parameter `{show::text(cx, n)}: {show::ty(cx, t)}`"),
         None => String::from_fmt(f"result `{show::ty(cx, t)}`"),

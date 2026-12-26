@@ -14,6 +14,8 @@ use builtin::{Op, Slot, Tasks};
 use check::beside::{owner_of};
 use check::canon::{answers_held, is_trait};
 use check::cx::{CapId, Cx, LocalId, OfCaps, Self_, Source};
+use check::decl::{ALL, Lends};
+use check::excl::{param_at};
 use check::gain::{Gain, gaining, lends_any, names_lender};
 use check::holds::{borrowed, lies, pointees, positions};
 use check::origin;
@@ -60,11 +62,6 @@ const RETURNED: Node = Node::Val(NONE);
 // What the fields of the instance that ended last borrowed.
 const LEFT: Node = Node::Val(ValId(0xffff_ffff));
 
-// What a `break` left the `i`th of the loops around with.
-fn broken(i: u32) -> Node {
-    Node::Val(ValId(0xffff_ff00 -% i))
-}
-
 // One node that a holder may borrow.
 pub struct Origin: forget copy {
     pub node: Node,
@@ -87,7 +84,21 @@ pub struct Origin: forget copy {
     pub deep: Bool,
 }
 
-impl Eq for Origin = DeriveEq;
+// What tells two apart most often comes first: a node's origins are compared with all it has.
+impl Eq for Origin {
+    fn eq(&self, o: &Origin) -> Bool {
+        self.line == o.line
+            && self.ty.0 == o.ty.0
+            && self.own == o.own
+            && self.node == o.node
+            && self.first == o.first
+            && self.exclusive == o.exclusive
+            && self.stale == o.stale
+            && self.deep == o.deep
+            && self.ended == o.ended
+            && self.passed == o.passed
+    }
+}
 
 // The state of one path.
 pub struct Nodes {
@@ -340,7 +351,7 @@ impl Nodes {
         seen: &mut Buf<Node>,
         out: &mut Buf<Origin>,
     ) with Alloc, Panic {
-        if let Node::Local(l) = by { if shut.contains(l) { return } };
+        if let Node::Local(l) = by && shut.contains(l) { return };
         if seen.contains(&by) { return };
         seen.push(by);
         let from = out.len();
@@ -436,6 +447,11 @@ impl Nodes {
         for c in &mut self.carried { if c.0 == from && (!named || r == Some(c.1)) { c.0 = to } }
     }
 
+    // What has the owner of `r` by now.
+    pub fn carrier(&self, r: Region) -> Option<Node> {
+        self.carried.iter().find(|c| c.1 == r).map(|c| c.0)
+    }
+
     // The regions of the owners in `by`, which has them no more.
     fn regions(&mut self, by: Node) -> Buf<Region> with Alloc {
         let out: Buf<Region> = Buf::new();
@@ -466,9 +482,18 @@ impl Nodes {
     }
 
     // Adds what `o` knows; whether any was new.
-    fn learns(&mut self, o: &Nodes) -> Bool with Alloc {
+    fn learns(&mut self, o: &Nodes) -> Bool with Alloc, Panic {
         let news = false;
-        for &(n, h) in &o.held.rows { if self.holds(n, h) { news = true } };
+        // What came by one path came by the other mostly, and in the same order.
+        let at = 0usize;
+        for &(n, h) in &o.held.rows {
+            let rows = &self.held.rows;
+            if at < rows.len() && rows[at].0 == n && rows[at].1 == h {
+                at += 1
+            } else if self.holds(n, h) {
+                news = true
+            }
+        };
         for r in &o.over {
             if self.over(r.0).is_none() {
                 self.over.push(*r);
@@ -508,7 +533,7 @@ fn beside(cx: &Cx, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
             beside(cx, u, out)
         },
         Named(d, home, args) => {
-            if let Some(r) = home { if !cx.prog.data(d).owned { out.push(r) } };
+            if let Some(r) = home && !cx.prog.data(d).owned { out.push(r) };
             for i in 0..cx.types.tys(args).len() { beside(cx, cx.types.tys(args)[i], out) }
         },
         _ => cx.types.regions(t, out),
@@ -574,15 +599,18 @@ pub fn follow(cx: &mut Cx) -> Option<Followed> with Alloc, Panic {
     let before: Buf<Option<Nodes>> = Buf::new();
     // Whether a node of the graph knows something it was not gone over with.
     let news: Buf<Bool> = Buf::new();
+    // What each held before its acts when it was gone over last: that was with all that its paths know.
+    let found: Buf<Followed> = Buf::new();
     let exits: Buf<(InstId, Nodes)> = Buf::new();
     // The nodes where a `with` ends.
     let ending = endings(cx);
     for i in 0..n {
         next.push(Buf::new());
         before.push(None);
+        found.push(Followed { states: Buf::new(), acts: Buf::new() });
         news.push(i == 0)
     };
-    for &(a, b) in &cx.here.trace.edges { next[usize::from(a.0)].push(b) };
+    for &(a, b) in &cx.here.trace.edges { next[a.0].push(b) };
     // By a borrow: to replace an element asks a `terminal` `Panic`.
     let first = &mut before[0];
     *first = Some(entered(cx));
@@ -602,8 +630,13 @@ pub fn follow(cx: &mut Cx) -> Option<Followed> with Alloc, Panic {
             let Some(s) = &before[i] else { continue };
             let s = s.copied();
             let g = cx.here.trace.nodes[i];
+            let f = &mut found[i];
+            f.states.clear();
+            f.acts.clear();
             for at in g.lo..g.hi {
                 lands_exits(cx, &mut s, &exits, at);
+                if !f.states.last().is_some_and(|t| t.is_as(&s)) { f.states.push(s.copied()) };
+                f.acts.push((at, f.states.len() - 1));
                 step(cx, &mut s, at);
                 let to = exits_at(cx, &s, &mut exits, at) ?? continue;
                 for &(m, of) in &ending {
@@ -612,10 +645,10 @@ pub fn follow(cx: &mut Cx) -> Option<Followed> with Alloc, Panic {
                     if m <= i { settled = false }
                 }
             };
-            for &to in &next[i] {
+            for &to in &next[i], k in 1.. {
                 let to = usize::from(to.0);
+                let s = if k == next[i].len() { replace(&mut s, Nodes::new()) } else { s.copied() };
                 // A loop's next turn makes its values anew.
-                let s = s.copied();
                 if to <= i { s.forgets(cx.here.trace.nodes[to].vals) };
                 let there = &mut before[to];
                 let learnt = match there {
@@ -629,31 +662,20 @@ pub fn follow(cx: &mut Cx) -> Option<Followed> with Alloc, Panic {
                 }
             }
         };
-        if settled { return Some(replayed(cx, before, &exits)) }
+        if settled { return Some(joined(found)) }
     };
     None
 }
 
-// Goes over the unit once more, each node of its graph from all that its paths know, `before` it;
-// `exits`: what aborts left for the end of the `with` of each capability.
-fn replayed(cx: &mut Cx, before: Buf<Option<Nodes>>, exits: &Buf<(InstId, Nodes)>) -> Followed with
-    Alloc,
-    Panic,
-{
-    let f = Followed { states: Buf::new(), acts: Buf::new() };
-    for b in before.into_iter(), i in 0usize.. {
-        let Some(s) = b else { continue };
-        let g = cx.here.trace.nodes[i];
-        for k in g.lo..g.hi {
-            lands_exits(cx, &mut s, exits, k);
-            if k == g.lo || !f.states.last().is_some_and(|t| t.is_as(&s)) {
-                f.states.push(s.copied())
-            };
-            f.acts.push((k, f.states.len() - 1));
-            step(cx, &mut s, k)
-        }
+// The states of all the nodes of the graph.
+fn joined(found: Buf<Followed>) -> Followed with Alloc, Panic {
+    let all = Followed { states: Buf::new(), acts: Buf::new() };
+    for f in found.into_iter() {
+        let from = all.states.len();
+        for (k, s) in &f.acts { all.acts.push((*k, from + *s)) };
+        all.states.append(&mut f.states)
     };
-    f
+    all
 }
 
 impl Followed {
@@ -663,11 +685,11 @@ impl Followed {
         let t = &cx.here.trace;
         for &(k, s) in &self.acts {
             let Calls(c) = t.rows[k].act else { continue };
-            for &i in rows(&t.deps, t.calls[usize::from(c)].caps) {
-                let l = t.insts[usize::from(i.0)].owner ?? continue;
+            for &i in rows(&t.deps, t.calls[c].caps) {
+                let l = t.insts[i.0].owner ?? continue;
                 for o in &self.states[s].reach(cx, Node::Local(l)) {
                     let Inst(j) = o.node else { continue };
-                    if let Some(c) = t.insts[usize::from(j.0)].cap { out.push((k, c)) }
+                    if let Some(c) = t.insts[j.0].cap { out.push((k, c)) }
                 }
             }
         };
@@ -711,7 +733,7 @@ fn exits_at(
     at: usize,
 ) -> Option<InstId> with Alloc, Panic {
     let Unwinds(k) = cx.here.trace.rows[at].act else { return None };
-    let u = cx.here.trace.unwinds[usize::from(k)];
+    let u = cx.here.trace.unwinds[k];
     let to = u.to_?;
     if !u.takes { return None };
     let s = s.copied();
@@ -726,6 +748,17 @@ fn exits_at(
     Some(to)
 }
 
+// Whether the op whose clause the code is of declares its parameter `i` a type parameter.
+fn is_given_whole(cx: &Cx, i: usize) -> Bool with Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return false };
+    let Unit_::Clause(_, n) = cx.here.is else { return false };
+    let h = cx.prog.handler(h);
+    let e = h.effect ?? return false;
+    let c = rows(&cx.prog.clauses, h.clauses)[usize::from(n)];
+    let o = cx.prog.op(e.effect, c.op) ?? return false;
+    i < o.params.count() && cx.ty(rows(&cx.prog.params, o.params)[i].ty) is Ty::Param(_)
+}
+
 // What the unit's parameters and capabilities hold where it starts (R-HandOut clause 1, R-Store
 // clause 6).
 fn entered(cx: &mut Cx) -> Nodes with Alloc, Panic {
@@ -737,13 +770,15 @@ fn entered(cx: &mut Cx) -> Nodes with Alloc, Panic {
         let t = cx.local_of(l).ty;
         let owner = is_owner(cx, t) && !cx.types.has_params(t);
         if !owner && !cx.borrows(t) && !(cx.ty(t) is Ty::Fn(_)) { continue };
-        if let Ty::Fn(f) = cx.ty(t) {
-            if cx.types.fn_of(f).portable && clause.is_none() { continue }
-        };
+        if let Ty::Fn(f) = cx.ty(t) && cx.types.fn_of(f).portable && clause.is_none() { continue };
         let ty = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { ERROR };
         let exclusive = cx.has_mut(t);
         let to = whole(Node::Behind(l), ty, cx.local_of(l).line);
-        s.holds(Node::Local(l), Origin { own: true, exclusive, ..to });
+        // What a trait op takes as a value of any type, its clause was given whole.
+        let deep = clause.is_some()
+            && cx.local_of(l).depth == 0
+            && is_given_whole(cx, param_at(cx, l));
+        s.holds(Node::Local(l), Origin { own: true, exclusive, deep, ..to });
         // A closure's own parameter is its caller's, wherever that is.
         if clause.is_some() && cx.local_of(l).depth == 0 {
             let f = whole(Node::Frame, ERROR, cx.local_of(l).line);
@@ -761,15 +796,13 @@ fn entered(cx: &mut Cx) -> Nodes with Alloc, Panic {
         let to = Origin { own: true, exclusive: true, ..whole(Node::Fields, ERROR, 0) };
         s.holds(Node::Local(l), to);
         // What a type parameter stands for may lie in the region beside it.
-        if let Some(r) = home {
-            if cx.types.has_params(cx.local_of(l).ty) {
-                s.holds(Node::Local(l), whole(Node::Region(r), ERROR, 0));
-            }
+        if let Some(r) = home && cx.types.has_params(cx.local_of(l).ty) {
+            s.holds(Node::Local(l), whole(Node::Region(r), ERROR, 0));
         }
     };
     for i in 0..cx.here.trace.insts.len() {
         let i = InstId(origin::number(i));
-        let at = cx.here.trace.insts[usize::from(i.0)];
+        let at = cx.here.trace.insts[i.0];
         if at.from is Source::Installed(_) { continue };
         if let Some(l) = at.owner {
             let r = cx.local_of(l).region ?? continue;
@@ -786,7 +819,7 @@ fn entered(cx: &mut Cx) -> Nodes with Alloc, Panic {
 
 // A clause that runs in `finally` through the own capability, as a task may, reads the fields it names.
 pub fn reads_own(cx: &Cx, i: InstId, line: u32, out: &mut Buf<Origin>) with Alloc, Panic {
-    if !(cx.here.trace.insts[usize::from(i.0)].from is Source::Own) { return };
+    if !(cx.here.trace.insts[i.0].from is Source::Own) { return };
     let Self_::State(h, _) = cx.here.self_ else { return };
     let named = rows(&cx.prog.names, cx.prog.handler(h).reads);
     for &(f, l) in &cx.here.fields {
@@ -874,7 +907,7 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         },
         Calls(k) => {
             let gained = gaining(cx, s, act, line);
-            takes_in(cx, s, cx.here.trace.calls[usize::from(k)].args, &gained);
+            takes_in(cx, s, cx.here.trace.calls[k].args, &gained);
             gains(cx, s, &gained);
             calls(cx, s, k, line, at)
         },
@@ -906,7 +939,11 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         Turns(n, _) => {
             s.held.retain(
                 |h| match h.1.node {
-                    Local(l) => l.0 < n,
+                    // One around it that an abort left so holds what is no more all the same.
+                    Local(l) if n <= l.0 => match h.0 {
+                        Local(k) => k.0 < n && is_fled(cx, h.1),
+                        _ => false,
+                    },
                     Lends(_) => false,
                     _ => true,
                 },
@@ -918,16 +955,9 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         },
         Forsakes(n, v) => s.forsakes(n, v, at),
         Settles(i, v) => settles(cx, s, i, v, line),
-        Breaks(i, v) => {
-            let to = broken(i);
-            s.clears(to);
-            gives(s, Node::Val(v), to, line)
-        },
-        Broke(v, i) => {
-            gives(s, broken(i), Node::Val(v), line);
-            s.clears(broken(i))
-        },
-        Owns(_, _)
+        // Where the loop ends, its value is one of these (`Joins`).
+        Breaks(_, _)
+        | Owns(_, _)
         | Code(_)
         | Dies(_)
         | Rests(_)
@@ -986,7 +1016,7 @@ pub fn is_outer(n: Node) -> Bool {
 
 // Whether `n` stands for what lies behind it too: all that a lock's payload holds is known.
 fn is_deep(cx: &Cx, n: Node) -> Bool {
-    if let Node::Behind(l) = n { if cx.here.trace.lock_of(l).is_some() { return false } };
+    if let Node::Behind(l) = n && cx.here.trace.lock_of(l).is_some() { return false };
     is_outer(n)
 }
 
@@ -1073,7 +1103,7 @@ fn stepped(cx: &mut Cx, t: TyId, on: Step) -> TyId with Alloc, Panic {
     let t = t;
     while let Ty::Boxed(_, u) = cx.ty(t) { t = u };
     match on {
-        Field(_) => origin::covered(cx, t, &[on]).1,
+        Field(f) => origin::field_of(cx, t, f),
         Star | Frozen => if let Ty::Borrow(_, u) = cx.ty(t) { u } else { ERROR },
         Handle(_) => ERROR,
     }
@@ -1136,8 +1166,7 @@ pub fn lands(cx: &mut Cx, s: &Nodes, p: Place) -> (Buf<Spot>, TyId) with Alloc, 
 
 // Whether storage of type `storage` may be, or hold itself, a value of type `t`.
 pub fn may_lie(cx: &mut Cx, t: TyId, storage: TyId) -> Bool with Alloc, Panic {
-    let to = cx.types.list(&[t]);
-    lies(cx, to, storage)
+    lies(cx, cx.types.list(&[t]), storage)
 }
 
 fn takes(cx: &mut Cx, s: &mut Nodes, v: ValId, l: Loan, line: u32) with Alloc, Panic {
@@ -1202,6 +1231,13 @@ fn takes(cx: &mut Cx, s: &mut Nodes, v: ValId, l: Loan, line: u32) with Alloc, P
 // the handle's holder reaches (R-Store clause 3).
 fn behind(cx: &mut Cx, s: &mut Nodes, v: ValId, p: Place, line: u32) with Alloc, Panic {
     given(cx, s, v, &s.reach(cx, node_of(p.root)), line);
+    // An `Rc` keeps what it leads to, for as long as what holds that is there.
+    let first = rows(&cx.here.trace.steps, p.steps).iter().find(|s| *s is Step::Handle(_));
+    if let Some(&Step::Handle(h)) = first && cx.ty(h) is Ty::Rc(_, _, _) && p.root != SELF {
+        for a in &lands(cx, s, p).0 {
+            s.holds(Node::Val(v), Origin { first: a.first, own: false, ..whole(a.node, h, line) })
+        }
+    };
     // The state's own handles lend what they lead to as the state does (R-HandOut clause 2).
     if p.root != SELF { return };
     let exclusive = cx.has_mut(cx.here.trace.val(v).0);
@@ -1267,6 +1303,18 @@ fn answers(cx: &mut Cx, s: &mut Nodes, v: ValId, vs: &Buf<ValId>, _how: Answer, 
     let owner = is_owner(cx, cx.here.trace.val(v).0);
     let of = cx.here.trace.calls.iter().find(|c| c.out == v).map(|c| c.what);
     let ps = if let Some(Callee::Fn(f)) = of { cx.prog.fun(f).params } else { Span::none() };
+    // What names its origins is of those, whatever its type shows: an item of a cursor's (`&{self} mut T`).
+    // Of elements, which are a loan of their own, it is as they are.
+    let whole = |l: Lends| -> Bool { l.whole != ALL.whole && !l.ranged };
+    let named_ = match of {
+        Some(Callee::Fn(f)) => whole(cx.prog.fun(f).lends),
+        Some(Op(i, n)) => {
+            let e = cx.here.trace.insts[usize::from(i.0)].of;
+            let o = if let Some(e) = e { cx.prog.op(e.effect, n) } else { None };
+            o.is_some_and(|o| whole(o.lends))
+        },
+        _ => false,
+    };
     let by_raw = of is Some(Built(Op::Raw(PtrRead | PtrRef | PtrMut | PtrSlice | PtrSliceMut)));
     for &k in vs, i in 0usize.. {
         // One handed as a value of any type says nothing of the answer (W-Type clause 17).
@@ -1283,7 +1331,14 @@ fn answers(cx: &mut Cx, s: &mut Nodes, v: ValId, vs: &Buf<ValId>, _how: Answer, 
         } else {
             s.leads(cx, Node::Val(k))
         };
-        given(cx, s, v, &leads, line)
+        given(cx, s, v, &leads, line);
+        if named_ {
+            for &o in &s.of(Node::Val(k)) {
+                if o.own && o.node is Local(_) {
+                    s.holds(Node::Val(v), Origin { own: false, exclusive: false, line, ..o });
+                }
+            }
+        }
     }
 }
 
@@ -1302,16 +1357,16 @@ fn installs(cx: &Cx, s: &mut Nodes, i: InstId, vs: &Buf<ValId>, line: u32) with 
             s.holds(Node::Inst(i), Origin { line, ..o });
         }
     };
-    for &d in rows(&cx.here.trace.deps, cx.here.trace.insts[usize::from(i.0)].given) {
+    for &d in rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given) {
         s.holds(Node::Inst(i), whole(Node::Inst(d), ERROR, line));
         // An owner that a field took is no more where its `alloc` was named.
-        let l = cx.here.trace.insts[usize::from(d.0)].owner ?? continue;
+        let l = cx.here.trace.insts[d.0].owner ?? continue;
         if s.is_gone(l) {
             s.holds(Node::Inst(i), Origin { ended: Some(0), ..whole(Node::Local(l), ERROR, line) });
         }
     };
     // The region it serves is its own.
-    if let Some(r) = cx.here.trace.insts[usize::from(i.0)].serves {
+    if let Some(r) = cx.here.trace.insts[i.0].serves {
         s.over.retain(|d| d.0 != r);
         s.clears(Node::Region(r));
         s.holds(Node::Region(r), whole(Node::Inst(i), ERROR, line));
@@ -1346,7 +1401,7 @@ fn unlocks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with All
         if of.iter().any(|m| m.node == o.node) { continue };
         for m in &of {
             // What names a region's storage has it there.
-            if let Node::Region(r) = m.node { if names_payload(cx, s, l, r, o, line) { continue } };
+            if let Node::Region(r) = m.node && names_payload(cx, s, l, r, o, line) { continue };
             s.holds(m.node, Origin { line, ..o });
         }
     };
@@ -1362,7 +1417,7 @@ fn unlocks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with All
         s.holds(by, o);
     };
     // One past a cell's handle is what every copy of that reaches.
-    if let Some(h) = cx.here.trace.handle_of(v) {
+    if let Some(h) = origin::handle_of(cx, v) {
         copies_hold(cx, s, h, &s.of(Node::Behind(l)), line)
     };
     s.held.retain(|h| h.0 != Node::Behind(l) && h.1.node != Node::Behind(l))
@@ -1414,6 +1469,11 @@ fn copies_hold(cx: &mut Cx, s: &mut Nodes, h: TyId, of: &Buf<Origin>, line: u32)
     }
 }
 
+// Whether an abort that a `with` answered ended what `o` is of.
+pub fn is_fled(cx: &Cx, o: Origin) -> Bool with Panic {
+    o.ended.is_some_and(|at| cx.here.trace.rows[at].act is Act::Unwinds(_))
+}
+
 // The scope of `ls` ends, which `v` leaves.
 fn leaves(cx: &Cx, s: &mut Nodes, ls: Span<LocalId>, v: ValId, at: usize) with Alloc, Panic {
     // Its borrow of what ends there is reported, and nothing more of it (R-Escape clause 10).
@@ -1444,7 +1504,7 @@ fn leaves(cx: &Cx, s: &mut Nodes, ls: Span<LocalId>, v: ValId, at: usize) with A
             s.ends(Node::Inst(i), at);
             s.drops(Node::Inst(i), at);
             s.clears(Node::Tasks(i));
-            if let Some(r) = cx.here.trace.insts[usize::from(i.0)].serves { s.loses(r, at) };
+            if let Some(r) = cx.here.trace.insts[i.0].serves { s.loses(r, at) };
             continue
         };
         if n is Node::Own { continue };
@@ -1470,9 +1530,7 @@ pub fn ending(cx: &Cx, s: &Nodes, ls: &[LocalId]) -> Buf<Node> with Alloc, Panic
             State(i) => {
                 out.push(Node::Inst(i));
                 out.push(Node::Tasks(i));
-                if let Some(r) = cx.here.trace.insts[usize::from(i.0)].serves {
-                    out.push(Node::Region(r))
-                }
+                if let Some(r) = cx.here.trace.insts[i.0].serves { out.push(Node::Region(r)) }
             },
             Local(_) => {
                 if let Some(r) = released(cx, s, l) { out.push(Node::Region(r)) };
@@ -1603,7 +1661,7 @@ pub fn overwritten(cx: &mut Cx, s: &Nodes, p: Place) -> Buf<Region> with Alloc, 
 
 // Whether the handler of instance `i` is known.
 pub fn is_installed(cx: &Cx, i: InstId) -> Bool with Panic {
-    cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_) | Source::Canonical
+    cx.here.trace.insts[i.0].from is Source::Installed(_) | Source::Canonical
 }
 
 // Whether `n` is storage the unit knows the end of: that of a region whose owner is its, or no
@@ -1648,7 +1706,7 @@ fn lends_node(cx: &mut Cx, n: Node) -> Bool with Alloc, Panic {
 // What a call gives its result besides its operands': what an op of a capability whose handler is
 // not known may hand out (R-HandOut clause 3), and the backing of what a built-in makes.
 fn calls(cx: &mut Cx, s: &mut Nodes, k: u32, line: u32, at: usize) with Alloc, Panic {
-    let Called { what, caps, out, args, .. } = cx.here.trace.calls[usize::from(k)];
+    let Called { what, caps, out, args, .. } = cx.here.trace.calls[k];
     if let Callee::Built(Op::Slot(o)) = what {
         // Another worker, or the device, has the frame from there (R-HandOut clause 1).
         let parts = o is Slot::Submit || o is Slot::Park | Slot::PushReady | Slot::GroupJoin;
@@ -1669,7 +1727,7 @@ fn calls(cx: &mut Cx, s: &mut Nodes, k: u32, line: u32, at: usize) with Alloc, P
             }
         },
         Op(i, op) => {
-            let of = cx.here.trace.insts[usize::from(i.0)];
+            let of = cx.here.trace.insts[i.0];
             // An adapter's lends what the capabilities it is given do.
             if let (true, Some(e)) = (is_installed(cx, i), of.of) {
                 let o = cx.prog.op(e.effect, op) ?? return;
@@ -1796,7 +1854,7 @@ fn lent_of(cx: &mut Cx, s: &mut Nodes, v: ValId, caps: Span<InstId>, has: OfCaps
     Panic,
 {
     for j in 0..caps.len.min(64) {
-        let i = rows(&cx.here.trace.deps, caps)[usize::from(j)];
+        let i = rows(&cx.here.trace.deps, caps)[j];
         // An owner that one backs depends on it, and borrows nothing of its state.
         if has.insts >> (j % 64) & 1 != 0 && v != NONE {
             s.holds(Node::Val(v), whole(Node::Inst(i), ERROR, line));
@@ -1810,7 +1868,7 @@ fn lent_of(cx: &mut Cx, s: &mut Nodes, v: ValId, caps: Span<InstId>, has: OfCaps
 
 // `v` may be what a clause of instance `i`, which ended, answered its `with` with.
 fn settles(cx: &mut Cx, s: &mut Nodes, i: InstId, v: ValId, line: u32) with Alloc, Panic {
-    let at = cx.here.trace.insts[usize::from(i.0)];
+    let at = cx.here.trace.insts[i.0];
     let Source::Installed(h) = at.from else { return };
     let k = cx.answered.position(|a| a.0 == h) ?? return;
     let (_, fields, has) = cx.answered[k];

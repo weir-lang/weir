@@ -28,6 +28,7 @@ use check::same::{alike, filled};
 use check::show;
 use check::show::{Whom};
 use check::why::{Entry};
+use check::flow;
 use check::types::{CapTy, EffectId, ERROR, FnTy, FnTyId, Inst, NO_TYS, ParamId, Region, Ty, TyId};
 use check::types::{GROUP, Types};
 use elab::name;
@@ -68,11 +69,15 @@ fn found(cx: &mut Cx, c: &CapArg) -> Option<Given> with Checking {
             if cx.is_faulty(r) { return None };
             let owner = match cx.lookup(r) {
                 Some(Bound::Local(l)) => {
+                    // A boxed closure captures the owner, and one that allocates by it writes that.
+                    flow::captures(cx, l);
+                    if which is RegionCap::Alloc { flow::writes(cx, l) };
                     // What takes the owner's `Alloc` fills it (R-Par clause 5).
                     if which is RegionCap::Alloc && par::is_shared(cx, l) {
                         tells(Rule::Par, cx.at, || par::race());
                     };
                     if cx.here.flow.is_gone(l) { origin::misses(cx, l) };
+                    if which is RegionCap::Alloc { flow::writes(cx, l) };
                     origin::owner(cx, l, which is RegionCap::Alloc);
                     cx.ty(cx.local_of(l).ty)
                 },
@@ -119,8 +124,9 @@ pub fn has(cx: &mut Cx, c: &CapArg) -> Bool with Checking {
     has
 }
 
-// The same of the owner `l`.
-pub fn keeps(cx: &Cx, l: LocalId) -> Bool with Checking {
+// The same of the owner `l`, which a `dyn` literal around names by it.
+pub fn keeps(cx: &mut Cx, l: LocalId) -> Bool with Checking {
+    flow::captures(cx, l);
     if cx.here.dead || !cx.here.flow.is_gone(l) { return true };
     tells(Rule::Owner, cx.at, || say_escape::ownerless(cx, l));
     false
@@ -145,9 +151,7 @@ pub fn named(cx: &mut Cx, n: &String) -> Option<Given> with Checking {
             let at = cx.cap_of(c);
             origin::cap(cx, c);
             if at.from is Source::Own { reentry::enters(cx, Entry::Call) };
-            if let Some(b) = &mut cx.here.boxing {
-                if at.depth < b.depth { b.meets(Reached::Cap(c)) }
-            };
+            if let Some(b) = &mut cx.here.boxing && at.depth < b.depth { b.meets(Reached::Cap(c)) };
             Some(Given { of: at.of?, region: at.region, cap: Some(c) })
         },
         Some(_) => {
@@ -632,6 +636,18 @@ impl Use {
         got
     }
 
+    // Judges a value of type `t`, which the code has already, for the one parameter, of type `p`.
+    pub fn gives(&mut self, cx: &mut Cx, p: TyId, t: TyId) with Checking {
+        if !self.holds() { return };
+        if let Some(r) = cx.types.brand(p) { self.admit(cx, r) };
+        let t = self.in_region(cx, 0, p, t);
+        self.pair(cx, p, t, By::Arg(0));
+        self.settle(cx);
+        if !self.sound(cx, p) { return };
+        let want = cx.types.at(p, &self.inst);
+        expect_at(cx, cx.at, want, t)
+    }
+
     // Ends what the use fixes: a `_` nothing fixed is its ambient region, whatever its result is
     // wanted at, and each capability is then of its parameter's instance exactly (W-Cap clause 4).
     fn settle(&mut self, cx: &mut Cx) with Checking {
@@ -680,7 +696,7 @@ impl Use {
         } else {
             cx.prog.unbound_region(
                 show::param(cx, self.what, i) ?? match of {
-                    Region::Of(r) => cx.prog.regions[usize::from(r.0)],
+                    Region::Of(r) => cx.prog.regions[r.0],
                     _ => name::NONE,
                 },
             )

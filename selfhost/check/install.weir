@@ -21,7 +21,7 @@ use check::capture::{Whose};
 use check::droprow::{pooled};
 use check::fix::{Given, Use, given_all, installed, keeps, reused, serving, signature, taken};
 use check::edge;
-use check::edge::{Guarded, Met, is_proof};
+use check::edge::{Acts, Guarded, Met, Unguarded, is_proof};
 use check::flow;
 use check::flow::{Flow};
 use check::gets;
@@ -31,6 +31,7 @@ use check::kind::{Owns};
 use check::held::{code_for};
 use check::origin;
 use check::origin::{Mark};
+use check::owner::{unbranded};
 use check::descend;
 use check::par;
 use check::prove;
@@ -167,7 +168,7 @@ pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with Checkin
         None
     };
     let args = read_all(cx, &s, of.args);
-    let answer = match cx.answers[usize::from(id.0)] {
+    let answer = match cx.answers[id.0] {
         Fixed(t, at) => Answer::Fixed(s.read(cx, t), at),
         a => a,
     };
@@ -270,15 +271,8 @@ fn under(
     if fixed.is_some() && answers_once(cx, c) {
         for &(on, act) in &cx.here.raised[before..] { if on == c { sure.push(act) } }
     };
-    // One that goes further ends the path of that `with` too.
-    let i = before;
-    while i < cx.here.raised.len() {
-        if cx.here.raised[i].0 == c {
-            cx.here.raised.remove(i);
-        } else {
-            i += 1
-        }
-    };
+    // One that goes further is the `with`'s that it goes to.
+    cx.here.raised.retain(|r| r.0 != c);
     let end = replace(&mut cx.at, at);
     prove::carry(cx, b, got, answers_all(cx, c));
     // Its clauses ran, and its `finally` does, which write through what it holds.
@@ -299,13 +293,12 @@ fn under(
         if let Some(n) = landed { origin::instead(cx, n) };
         return ERROR
     };
-    // A clause may answer for the body. Whether one that no `raise` of its own enters does, or an exit
-    // left the `with`, is the body's effects' to say, so what comes next is then taken as not reached.
+    // A clause may answer for the body. What comes next is not reached where none may.
     if got == NEVER {
-        flow::unknown(cx);
+        if cx.here.dead { flow::unknown(cx) };
         return t
     };
-    if cx.ty(got) is Ty::NewQueue { if let Some(j) = join(&mut cx.types, got, t) { return j } };
+    if cx.ty(got) is Ty::NewQueue && let Some(j) = join(&mut cx.types, got, t) { return j };
     if !admits(&cx.types, t, got) {
         tells(Rule::Type, either(b.line, cx.at), || {
             let Source::Installed(h) = cx.cap_of(c).from else { return show::expected(cx, t, got) };
@@ -394,9 +387,14 @@ pub fn activate(cx: &mut Cx, a: &ActivateExpr, _want: Option<TyId>) -> TyId with
     // An owned struct binds its home and is no owner (W-Name clause 3).
     let owner: Option<TyId> = None;
     if let Some(Bound::Local(l)) = cx.lookup(n) {
-        let t = cx.types.stripped(cx.local_of(l).ty);
+        let t = cx.local_of(l).ty;
+        let owns = cx.ty(cx.types.stripped(t)) is Ty::Owner(_, _, _);
         if cx.types.has_error(t) || cx.ty(t) is Ty::Owner(_, _, _) {
             keeps(cx, l);
+            owner = Some(t)
+        } else if owns && cx.row.param_of(l).is_some() {
+            // A parameter that borrows one names its region, which its caller has.
+            tells(Rule::Owner, cx.at, || say_escape::ownerless(cx, l));
             owner = Some(t)
         }
     };
@@ -508,7 +506,7 @@ fn ends_here(cx: &mut Cx, t: TyId) -> Option<LocalId> with Alloc, Panic {
     cx.types.regions(t, &mut rs);
     for l in &cx.locals, i in 0u32.. {
         if !(cx.ty(l.ty) is Ty::Owner(_, _, _)) { continue };
-        if let Some(r) = l.region { if rs.contains(&r) { return Some(LocalId(i)) } }
+        if let Some(r) = l.region && rs.contains(&r) { return Some(LocalId(i)) }
     };
     None
 }
@@ -535,12 +533,13 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with Ch
     origin::guards(cx, lo, hi);
     let last = origin::met(cx);
     let to = cx.here.late.len();
-    if !g.lost.is_empty() && !cx.here.dead {
+    let wants = g.wants();
+    if !wants.is_empty() && !cx.here.dead {
         // Where the code gave it a value by then.
         let there = cx.here.flow.clone();
-        for &l in &g.lost { there.restores(l) };
+        for &l in &wants { there.restores(l) };
         let (t, _) = tried(cx, there, &o.guard);
-        if let Some(t) = t { for &l in &t.ends { if g.lost.contains(&l) { g.ends_lost.push(l) } } }
+        if let Some(t) = t { for &l in &t.ends { if wants.contains(&l) { g.ends_given.push(l) } } }
     };
     g.proves = before.is_some();
     edge::guards(cx, g);
@@ -551,7 +550,7 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with Ch
     if cx.here.tries == 0 { cx.here.trace.on_aborts.push((start, end, cx.here.trace.rows.len())) };
     let done = cx.row.next_act();
     origin::unguards(cx, first, last, act, done);
-    let (met, found) = edge::unguards(cx);
+    let Unguarded { met, found, bare, bares, others } = edge::unguards(cx);
     if !found.is_empty() {
         let i = to;
         while from < i {
@@ -565,8 +564,44 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with Ch
             }
         }
     };
-    // A guard that breaks a rule wherever it runs does where the callback aborts.
-    if from < to { for m in &met { if let Some(l) = m.by { edge::tries(cx, l) } } };
+    // It is judged on the storage that each abort finds, some of it set by then, and where none is taken on
+    // what there was before (R-OnAbort clause 7).
+    let breaks: Buf<Option<Acts>> = Buf::new();
+    if !bare.is_empty() && act < done {
+        let line = replace(&mut cx.at, either(o.guard_line, cx.at));
+        let i = to;
+        while from < i {
+            i -= 1;
+            if !turns_on(&cx.here.late[i], &bare) { continue };
+            let f = cx.here.late.remove(i);
+            to -= 1;
+            for &of in &bares {
+                edge::breaks(cx, of, f);
+                breaks.push(of)
+            };
+            edge::idles(cx, act, f)
+        };
+        let told = Buf::from_slice(&cx.here.late[from..to]);
+        for (of, at) in others.into_iter() {
+            let (_, late) = tried(cx, at, &o.guard);
+            for &f in &late {
+                let of_value = f.rule is Rule::Init
+                    | Rule::ExplicitDrop
+                    | Rule::Linear
+                    | Rule::Move;
+                if of_value && !told.contains(&f) {
+                    edge::breaks(cx, of, f);
+                    breaks.push(of)
+                }
+            }
+        };
+        cx.at = line
+    };
+    // A guard that breaks a rule wherever it runs, or at an abort of the callback, does where that aborts.
+    for m in &met {
+        let l = m.by ?? continue;
+        if from < to || breaks.iter().any(|of| m.is_of(*of)) { edge::tries(cx, l) }
+    };
     if let Some(before) = before {
         // Which of them are taken is known once every unit is judged, so where it runs is too.
         let there: Buf<Late> = Buf::new();
@@ -595,6 +630,14 @@ fn proves(g: &Guard) -> Bool with Panic {
         if !(bare(e) is Expr::Destroy(_) | Expr::Discard(_)) { return true }
     };
     if let Some(e) = &b.tail { !(bare(e) is Expr::Destroy(_) | Expr::Discard(_)) } else { false }
+}
+
+// Whether `f` turns on how much of one of the locals `ls` is set.
+fn turns_on(f: &Late, ls: &Buf<LocalId>) -> Bool {
+    match f.why {
+        Unset(l, _) | Moved(l, _) | Halved(l) | Parted(l, _) | Partly(l) => ls.contains(&l),
+        _ => false,
+    }
 }
 
 // Judges what guard `g`, reached with `before`, proves at each of the aborts `met`, and what is known past
@@ -640,6 +683,7 @@ fn unproved(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Truths>, Buf<Late>) wit
     let some: Buf<Late> = Buf::new();
     for &f in &out { if is_proof(f.rule) && !some.contains(&f) { some.push(f) } };
     let Some(Guarded { after, .. }) = does else { return (None, some) };
+    if let Some(t) = &mut after { t.undoes(&cx.here.terms, cx.locals.len()) };
     (after, some)
 }
 
@@ -670,7 +714,7 @@ fn tried(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Guarded>, Buf<Late>) with 
         if let Some(Guarded { after: Some(t), .. }) = &mut does { t.leaves(&cx.here.terms, &kept) }
     };
     let out = Buf::from_slice(&cx.here.late[late..]);
-    out.extend_from_slice(&edge::unproved_since(cx, edged));
+    out.extend_from_slice(&edge::broken_since(cx, edged));
     // The capabilities of the handlers it installed end with the walk, and so do they.
     origin::undoes(cx, made);
     cx.here.trace.insts.truncate(insts);
@@ -690,7 +734,7 @@ pub fn answers(cx: &mut Cx, ps: &[&Program]) with Refusing {
             let id = declared(cx, d) ?? continue;
             // An impl's clauses are left out of std's, and answer their ops alone.
             if cx.prog.handler(id).site.given && !is_read(d) { continue };
-            cx.answers[usize::from(id.0)] = Answer::Unknown;
+            cx.answers[id.0] = Answer::Unknown;
             left.push((id, d))
         }
     };
@@ -699,9 +743,9 @@ pub fn answers(cx: &mut Cx, ps: &[&Program]) with Refusing {
     while more {
         more = false;
         for &(id, d) in &left {
-            if !(cx.answers[usize::from(id.0)] is Unknown) { continue };
+            if !(cx.answers[id.0] is Unknown) { continue };
             let a = answer(cx, id, d);
-            cx.answers[usize::from(id.0)] = a;
+            cx.answers[id.0] = a;
             more = more || !(a is Unknown)
         }
     };
@@ -753,9 +797,9 @@ fn concrete(cx: &Cx, t: TyId) -> Bool with Panic {
 // Judges the clauses and the `finally` of handler `id`.
 pub fn handler(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) with Checking, Refuse {
     let with_ty = match cx.answers[usize::from(id.0)] {
-        Open => cx.types.of(Ty::Answer),
+        // Of one a fault hides too: that may be what a clause does with a value whose type it cannot know.
+        Open | Unknown => cx.types.of(Ty::Answer),
         Fixed(t, _) => t,
-        Unknown => ERROR,
     };
     let forwards = false;
     for c in &d.clauses, i in 0.. {
@@ -957,10 +1001,11 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
         tells(Rule::HandOut, at, || say_escape::named(cx, Leaving::Value, l));
         return ERROR
     };
-    // One naming another region of the clause's own is R-Escape's.
-    if names_from(cx, t, first) { return ERROR };
+    // One naming another region of the clause's own is R-Escape's. An owner takes its own along.
+    let bare = unbranded(cx, t);
+    if names_from(cx, bare, first) { return ERROR };
     if !(row.kind is Terminal) {
-        expect_at(cx, line, want, t)
+        expect_at(cx, line, want, if bare == want { want } else { t })
     } else if (t != NEVER || cx.here.body.returned)
         && !(cx.ty(t) is Ty::Error)
         && cx.here.gaps == 0
@@ -974,7 +1019,7 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
 fn names_from(cx: &Cx, t: TyId, first: usize) -> Bool with Alloc, Panic {
     let rs: Buf<Region> = Buf::new();
     cx.types.regions(t, &mut rs);
-    for r in &rs { if let Region::Of(r) = r { if first <= usize::from(r.0) { return true } } };
+    for r in &rs { if let Region::Of(r) = r && first <= usize::from(r.0) { return true } };
     false
 }
 

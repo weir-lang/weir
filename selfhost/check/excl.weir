@@ -261,8 +261,12 @@ pub struct Lending {
     pub gained: Buf<(u32, u32)>,
     // Those that it may come to borrow the state of a capability parameter of: `.0` of `.1`.
     pub put: Buf<(u32, u32)>,
+    // Those behind which a clause of one may put what its handler has, where the type is not seen.
+    pub hidden: Buf<(u32, u32)>,
     // The rows that ended a loan only where a pointer still holds `.2`.
     pub instead: Buf<(u32, Dep, Dep)>,
+    // What the callback of each lock was lent, and what holds the mutex.
+    pub payloads: Buf<(Dep, BitSet<Dep>)>,
 }
 
 pub fn meets(a: &BitSet<Dep>, b: &BitSet<Dep>) -> Bool {
@@ -295,7 +299,9 @@ impl Lending {
             reshaped: Buf::new(),
             gained: Buf::new(),
             put: Buf::new(),
+            hidden: Buf::new(),
             instead: Buf::new(),
+            payloads: Buf::new(),
         }
     }
 
@@ -305,7 +311,7 @@ impl Lending {
 
     // The loan that `d` is.
     pub fn loan(&self, d: Dep) -> Option<&{self} Loan> with Panic {
-        if let What::Loan(i) = self.web.what(d) { Some(&self.loans[usize::from(i)]) } else { None }
+        if let What::Loan(i) = self.web.what(d) { Some(&self.loans[i]) } else { None }
     }
 
     // What took loan `d`.
@@ -320,7 +326,7 @@ impl Lending {
     pub fn taken_at(&self, k: u32) -> Option<Dep> with Panic {
         for nth in [0, 1, 3] {
             if let Some(&i) = self.sites.get(&Site { row: k, nth }) {
-                return Some(self.loans[usize::from(i)].dep)
+                return Some(self.loans[i].dep)
             }
         };
         None
@@ -371,8 +377,7 @@ impl Lending {
             }
         };
         for &x in &self.still(&mine, &self.exclusive(&more)) {
-            let m = self.dep(What::Past(x.0));
-            self.holds(d, m)
+            self.holds(d, self.dep(What::Past(x.0)))
         }
     }
 
@@ -410,10 +415,8 @@ impl Lending {
         let out: BitSet<Dep> = BitSet::new();
         for h in &self.web.whole(&self.now, hs) {
             if h.end == LIVE || !(self.web.end_of(h.end).how is How::Written) { continue };
-            if let Some(l) = self.loan(h.of) {
-                if l.excl && l.at.part.is_some() {
-                    out.insert(h.of);
-                }
+            if let Some(l) = self.loan(h.of) && l.excl && l.at.part.is_some() {
+                out.insert(h.of);
             }
         };
         out
@@ -510,20 +513,24 @@ impl Lending {
         for d in &over { self.web.ends(&mut self.now, d, e, &BitSet::new()) }
     }
 
-    // The one storage a write of `s` lands in, if it is one, and whether no borrow lies beside that
-    // place there.
-    pub fn sole(&mut self, cx: &mut Cx, s: &Spot) -> Option<(Dep, Bool)> with Alloc, Panic {
+    // The one storage a write of a `want` at `s` lands in, if it is one, and the types of what may hold a
+    // borrow beside that place there.
+    pub fn sole(&mut self, cx: &mut Cx, s: &Spot, want: TyId) -> Option<(Dep, Buf<TyId>)> with
+        Alloc,
+        Panic,
+    {
         if s.base.len() != 1 || s.part.is_some() || known(&s.path) != s.path.len() { return None };
         let d = s.base.iter().next()?;
         match self.web.what(d) {
             Slot(_) => (),
             Behind(k) => {
-                let k = self.stands[usize::from(k)];
+                let k = self.stands[k];
                 if !k.first || !(cx.ty(k.by) is Ty::Borrow(_, _)) { return None }
             },
             _ => return None,
         };
         let t = self.stood(cx, d)?;
+        let beside: Buf<TyId> = Buf::new();
         for a in &s.path {
             let Field(f) = a else { return None };
             t = into::unboxed(cx, t);
@@ -532,11 +539,12 @@ impl Lending {
                 let g = cx.prog.fields(n)[i].name;
                 if g == *f { continue };
                 let u = into::field(cx, t, g)?;
-                if cx.borrows(u) { return Some((d, false)) }
+                if cx.borrows(u) { beside.push(u) }
             };
             t = into::field(cx, t, *f)?
         };
-        Some((d, true))
+        // The answer of a call may lie anywhere in what it was lent.
+        if into::may_be(cx, t, want) { Some((d, beside)) } else { None }
     }
 
     pub fn holds(&mut self, d: Dep, of: Dep) with Alloc, Panic {
@@ -568,16 +576,22 @@ impl Lending {
         match self.web.what(d) {
             Slot(l) => Some(cx.local_of(LocalId(l)).ty),
             Made(v) => Some(cx.here.trace.val(ValId(v)).0),
-            Behind(k) => into::referent(cx, self.stands[usize::from(k)].by),
+            Behind(k) => into::referent(cx, self.stands[k].by),
             Payload(l) => into::referent(cx, cx.local_of(LocalId(l)).ty),
             _ => None,
         }
     }
 
+    // The parameter that `d` is what lies behind.
+    pub fn param_of(&self, d: Dep) -> Option<LocalId> with Panic {
+        let What::Behind(k) = self.web.what(d) else { return None };
+        Some(self.stands[usize::from(k)].of)
+    }
+
     // Whether `d` is what a parameter whose type is a type parameter leads to.
     pub fn is_opaque(&self, cx: &Cx, d: Dep) -> Bool with Panic {
         let What::Behind(k) = self.web.what(d) else { return false };
-        cx.ty(self.stands[usize::from(k)].by) is Ty::Param(_)
+        cx.ty(self.stands[k].by) is Ty::Param(_)
     }
 
     // Whether loan `d` is of the state of the handler whose code it is, or of what that reaches.
@@ -588,7 +602,7 @@ impl Lending {
                 Own | Fields => true,
                 // What a shared borrow there leads to is no clause's to write.
                 Behind(k) => {
-                    let k = self.stands[usize::from(k)];
+                    let k = self.stands[k];
                     k.of == SELF && !(cx.ty(k.by) is Ty::Borrow(Mutability::Shared, _))
                 },
                 _ => false,
@@ -655,10 +669,8 @@ impl Lending {
         let below = self.below(origins, from);
         let out: BitSet<Dep> = BitSet::new();
         for d in origins {
-            if let Some(l) = self.loan(d) {
-                if !l.holder && !below.contains(d) {
-                    out.insert(d);
-                }
+            if let Some(l) = self.loan(d) && !l.holder && !below.contains(d) {
+                out.insert(d);
             }
         };
         out
@@ -683,6 +695,7 @@ impl Lending {
     // Those of `own` that no other was taken through.
     pub fn top(&self, own: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
         let out = own.clone();
+        if out.len() < 2 { return out };
         for d in own {
             let above = self.above(&only(d));
             // Two taken through each other, by a loop's passes, both stay.
@@ -814,7 +827,7 @@ impl Lending {
 
     // Whether `d` is what a parameter itself points to.
     pub fn is_first(&self, d: Dep) -> Bool with Panic {
-        if let Behind(k) = self.web.what(d) { self.stands[usize::from(k)].first } else { false }
+        if let Behind(k) = self.web.what(d) { self.stands[k].first } else { false }
     }
 
     // What a value holding `origins` may point at itself, apart from what it reaches past that. `t`:
@@ -829,10 +842,8 @@ impl Lending {
         let behind = self.reach(&self.held(origins));
         let lent: BitSet<Dep> = BitSet::new();
         for d in &behind {
-            if self.is_frozen(d) {
-                if let Some(l) = self.loan(d) {
-                    lent.union_with(&l.at.base);
-                }
+            if self.is_frozen(d) && let Some(l) = self.loan(d) {
+                lent.union_with(&l.at.base);
             }
         };
         let own: BitSet<Dep> = BitSet::new();
@@ -852,7 +863,7 @@ impl Lending {
             }
         };
         let by: Buf<TyId> = Buf::new();
-        if let Some(t) = t { if !(how is Taken::Fresh) { into::positions(cx, t, &mut by) } };
+        if let Some(t) = t && !(how is Taken::Fresh) { into::positions(cx, t, &mut by) };
         let out: BitSet<Dep> = BitSet::new();
         for d in origins {
             if !(how is Taken::Cell) && lent.contains(d) { continue };
@@ -872,7 +883,7 @@ impl Lending {
             // Storage that only values of a type parameter lead to is written through one alone.
             None => cx.has_mut(t)
                 && match self.web.what(d) {
-                    Behind(k) => cx.has_mut(self.stands[usize::from(k)].by),
+                    Behind(k) => cx.has_mut(self.stands[k].by),
                     _ => true,
                 },
         }
@@ -1133,12 +1144,17 @@ impl Lending {
                     // One that no code re-points borrows what is frozen while the instance lives.
                     let open = steps[i] is Step::Star || is_open(cx, field);
                     let state = open && from.contains(self.dep(What::Own));
+                    let fields = self.dep(What::Fields);
                     if to.base.is_empty() && state {
-                        to.base.insert(self.dep(What::Fields));
+                        to.base.insert(fields);
                         to.path.clear();
-                        to.path.push(At::Any);
-                        // Only where an `&mut` leads is apart from where the other fields do.
-                        to.of = field.filter(|_| cx.ty(t) is Ty::Borrow(Mutability::Mut, _))
+                        to.path.push(At::Any)
+                    };
+                    // Only where an `&mut` leads is apart from where the other fields do.
+                    // So is what an `&mut` there leads to in turn.
+                    let there = state && to.base.contains(fields) || s.of.is_some();
+                    if there && cx.ty(t) is Ty::Borrow(Mutability::Mut, _) {
+                        to.of = if s.of.is_some() { s.of } else { field }
                     };
                     heap = false;
                     s = to;
@@ -1205,12 +1221,12 @@ impl Lending {
             Fields => {
                 for x in &self.live(d) {
                     let What::Behind(k) = self.web.what(x) else { continue };
-                    if cx.has_mut(self.stands[usize::from(k)].by) { return true }
+                    if cx.has_mut(self.stands[k].by) { return true }
                 };
                 false
             },
             Behind(k) => {
-                let by = self.stands[usize::from(k)].by;
+                let by = self.stands[k].by;
                 cx.has_mut(into::referent(cx, by) ?? by)
             },
             Inst(_) => {
@@ -1240,8 +1256,7 @@ impl Lending {
             if self.web.what(d) is What::Own {
                 held.insert(self.dep(What::Fields));
             };
-            let t = self.stood(cx, d);
-            let to = self.frontier(cx, t, Taken::Stored, &held);
+            let to = self.frontier(cx, self.stood(cx, d), Taken::Stored, &held);
             // The elements it writes, where a write ended the loan of them.
             for x in &self.lost_parts(&self.of(d)) {
                 if let Some(l) = self.loan(x) {
@@ -1305,7 +1320,7 @@ impl Lending {
         let received: BitSet<Dep> = BitSet::new();
         for d in &out {
             if let What::Behind(k) = self.web.what(d) {
-                let by = cx.ty(self.stands[usize::from(k)].by);
+                let by = cx.ty(self.stands[k].by);
                 if !(by is Ty::Borrow(Mutability::Shared, _)) {
                     received.insert(d);
                 }
@@ -1353,7 +1368,7 @@ impl Lending {
     // Whether two places may share storage.
     pub fn overlaps(&self, cx: &Cx, a: &Spot, b: &Spot) -> Bool with Alloc, Panic {
         // Where two `&mut` fields of the state lead is apart.
-        if let (Some(f), Some(g)) = (a.of, b.of) { if f != g { return false } };
+        if let (Some(f), Some(g)) = (a.of, b.of) && f != g { return false };
         if !meets(&a.base, &b.base) || !meet(&a.path, &b.path) { return false };
         if self.apart(a, b) || self.apart_below(a, b) { return false };
         match (a.part.is_some(), b.part.is_some()) {
@@ -1395,7 +1410,7 @@ impl Lending {
             // One of a place that no path names is where those it was taken through are.
             let again = l.at.path.first() is Some(At::Any)
                 && !l.at.through.is_empty()
-                && cx.here.trace.rows[usize::from(l.row)].act is Act::Takes(_, _);
+                && cx.here.trace.rows[l.row].act is Act::Takes(_, _);
             if l.at.part.is_some() || again {
                 self.lent_through(cx, &l.at, &mut left);
                 continue
@@ -1449,11 +1464,7 @@ impl Lending {
         all.union_with(&bases);
         let out: BitSet<Dep> = BitSet::new();
         for x in &all {
-            let stand = if let Behind(k) = self.web.what(x) {
-                Some(self.stands[usize::from(k)])
-            } else {
-                None
-            };
+            let stand = if let Behind(k) = self.web.what(x) { Some(self.stands[k]) } else { None };
             let received = stand.and_then(
                 |s| if let Ty::Borrow(m, _) = cx.ty(s.by) { Some(m) } else { None },
             );
@@ -1489,10 +1500,8 @@ impl Lending {
         };
         if out.is_empty() { return out };
         for x in both {
-            if let What::Shape(k) = self.web.what(x) {
-                if out.contains(Dep(k)) {
-                    out.insert(x);
-                }
+            if let What::Shape(k) = self.web.what(x) && out.contains(Dep(k)) {
+                out.insert(x);
             }
         };
         if let Some(p) = p {
@@ -1514,11 +1523,9 @@ impl Lending {
         let field = None;
         if let Some(of) = s.part {
             let row = if of == NEW { Some(self.row) } else { self.loan(of).map(|l| l.row) };
-            if let Some(k) = row {
-                if let Act::Calls(i) = cx.here.trace.rows[usize::from(k)].act {
-                    if let Fn(f) = cx.here.trace.calls[usize::from(i)].what {
-                        field = cx.prog.fun(f).lends.of.map(|o| o.1)
-                    }
+            if let Some(k) = row && let Act::Calls(i) = cx.here.trace.rows[k].act {
+                if let Fn(f) = cx.here.trace.calls[i].what {
+                    field = cx.prog.fun(f).lends.of.map(|o| o.1)
                 }
             }
         };
@@ -1534,6 +1541,19 @@ impl Lending {
     fn freezes(&self, l: &Loan, through: &BitSet<Dep>) -> Bool with Alloc, Panic {
         if l.holder || through.is_empty() { return false };
         meets(&self.contents(&l.at.base), through)
+    }
+
+    // Whether `l`, shared, is of what holds a mutex, and all of `through` that it freezes is what a lock
+    // lent of the payload: a borrow of a mutex holds back no write in it.
+    fn is_locked(&self, l: &Loan, through: &BitSet<Dep>) -> Bool with Alloc, Panic {
+        let left = through.clone();
+        for (d, holds) in &self.payloads {
+            if !meets(&l.at.base, holds) { continue };
+            let lent = self.live(*d);
+            left.difference_with(&lent);
+            left.difference_with(&self.above(&lent))
+        };
+        !self.freezes(l, &left)
     }
 
     // Whether `l`, shared, is of the field of the state whose `&mut` leads to `s`.
@@ -1569,8 +1589,7 @@ impl Lending {
             let s = self.stands[i];
             let Ty::Borrow(Mutability::Mut, u) = cx.ty(s.by) else { continue };
             if !s.first || !into::holds_elements(cx, u) && !cx.types.has_params(u) { continue };
-            let d = self.web.dep(What::Behind(k));
-            self.notes(cx, d, &[At::Elements])
+            self.notes(cx, self.web.dep(What::Behind(k)), &[At::Elements])
         }
     }
 
@@ -1580,13 +1599,12 @@ impl Lending {
             self.notes(cx, d, &s.path);
             // Behind the first place that a parameter leads to, none of that place is kept apart.
             let What::Behind(k) = self.web.what(d) else { continue };
-            let by = self.stands[usize::from(k)];
+            let by = self.stands[k];
             if by.first { continue };
             for i in 0..k {
-                let s = self.stands[usize::from(i)];
+                let s = self.stands[i];
                 if s.of != by.of || !s.first { continue };
-                let d = self.dep(What::Behind(i));
-                self.notes(cx, d, &[])
+                self.notes(cx, self.dep(What::Behind(i)), &[])
             }
         };
         if !cx.has_mut(t) { return };
@@ -1596,7 +1614,7 @@ impl Lending {
     // The shapes in storage `d` may change, which is told of the parameter that leads there.
     pub fn reshapes(&mut self, cx: &Cx, d: Dep) with Alloc, Panic {
         let What::Behind(k) = self.web.what(d) else { return };
-        let of = self.stands[usize::from(k)].of;
+        let of = self.stands[k].of;
         if of == SELF || cx.local_of(of).depth != 0 { return };
         let param = u32::try_from(param_at(cx, of)).expect("a unit has few parameters");
         if !self.reshaped.contains(&param) { self.reshaped.push(param) }
@@ -1604,7 +1622,7 @@ impl Lending {
 
     fn notes(&mut self, cx: &Cx, d: Dep, path: &[At]) with Alloc, Panic {
         let What::Behind(k) = self.web.what(d) else { return };
-        let s = self.stands[usize::from(k)];
+        let s = self.stands[k];
         if s.of == SELF || cx.local_of(s.of).depth != 0 { return };
         let param = u32::try_from(param_at(cx, s.of)).expect("a unit has few parameters");
         let behind = !s.first || !(cx.ty(s.by) is Ty::Borrow(_, _));
@@ -1650,7 +1668,8 @@ impl Lending {
         at.base.difference_with(&self.frozen(cx, &s.through));
         let through = self.exclusive(&s.through);
         for d in &at.base {
-            if self.web.what(d) is What::Behind(_) {
+            // One from outside stands for the `&mut` that leads there.
+            if self.web.what(d) is What::Behind(_) | What::Fields {
                 through.insert(d);
             }
         };
@@ -1662,7 +1681,9 @@ impl Lending {
             };
             let apart = self.beside(d);
             let l = self.loan(d) ?? continue;
-            let frozen = !l.excl && (self.freezes(l, &through) || self.is_field(l, &at));
+            let frozen = !l.excl
+                && (self.freezes(l, &through) && !self.is_locked(l, &through)
+                    || self.is_field(l, &at));
             if frozen || !apart && self.overlaps(cx, &l.at, &at) {
                 over.push(d);
                 continue
@@ -1728,10 +1749,8 @@ impl Lending {
         for &d in &self.web.holders(&self.now) {
             if !(self.web.what(d) is What::Made(_)) { continue };
             for x in &self.live(d) {
-                if let Some(l) = self.loan(x) {
-                    if l.reserved {
-                        out.insert(x);
-                    }
+                if let Some(l) = self.loan(x) && l.reserved {
+                    out.insert(x);
                 }
             }
         };
@@ -1754,15 +1773,15 @@ impl Lending {
                 i
             },
         };
-        let d = self.loans[usize::from(i)].dep;
+        let d = self.loans[i].dep;
         if !self.web.is_held(&self.now, d) { return d };
-        let j = self.loans[usize::from(i)].past ?? {
+        let j = self.loans[i].past ?? {
             let j = self.makes(site.row);
-            self.loans[usize::from(i)].past = Some(j);
+            self.loans[i].past = Some(j);
             j
         };
-        let to = self.loans[usize::from(j)].dep;
-        let l = &self.loans[usize::from(i)];
+        let to = self.loans[j].dep;
+        let l = &self.loans[i];
         let (at, excl, holder) = (l.at.clone(), l.excl, l.holder);
         if at.through.remove(d) {
             at.through.insert(to);
@@ -1770,7 +1789,7 @@ impl Lending {
         at.through.remove(to);
         if at.part == Some(d) { at.part = Some(NEW) };
         self.grows(j, &at, excl);
-        self.loans[usize::from(j)].holder = holder;
+        self.loans[j].holder = holder;
         // What was taken through it was through that one.
         for k in 0..self.loans.len() {
             if k == usize::from(j) || k == usize::from(i) { continue };
@@ -1813,14 +1832,14 @@ impl Lending {
             let j = self.loans[i].past ?? {
                 let row = self.loans[i].row;
                 let j = self.makes(row);
-                self.loans[usize::from(j)].before = true;
+                self.loans[j].before = true;
                 self.loans[i].past = Some(j);
                 j
             };
             to.push((d, j))
         };
         let named = |d: Dep, loans: &Buf<Loan>| match to.iter().find(|t| t.0 == d) {
-            Some(t) => loans[usize::from(t.1)].dep,
+            Some(t) => loans[t.1].dep,
             None => d,
         };
         for &(d, j) in &to {
@@ -1838,15 +1857,14 @@ impl Lending {
             at.part = at.part.map(|x| if x == d { NEW } else { named(x, &self.loans) });
             at.within = at.within.map(|x| named(x, &self.loans));
             self.grows(j, &at, excl);
-            self.loans[usize::from(j)].holder = holder
+            self.loans[j].holder = holder
         };
         for &(d, j) in &to {
-            let p = self.loans[usize::from(j)].dep;
+            let p = self.loans[j].dep;
             self.web.renames(&mut self.now, d, p);
             for &(m, of) in &marks {
                 if of != d { continue };
-                let n = self.dep(What::Past(p.0));
-                self.web.renames(&mut self.now, m, n)
+                self.web.renames(&mut self.now, m, self.dep(What::Past(p.0)))
             }
         }
     }
@@ -1859,7 +1877,7 @@ impl Lending {
     pub fn rests(&mut self, s: &Spot) -> Dep with Alloc, Panic {
         let i = self.makes(u32::MAX);
         self.grows(i, s, false);
-        self.loans[usize::from(i)].dep
+        self.loans[i].dep
     }
 
     fn makes(&mut self, row: u32) -> u32 with Alloc, Panic {
@@ -1882,7 +1900,7 @@ impl Lending {
 
     // Loan `i` is of `s` too.
     fn grows(&mut self, i: u32, s: &Spot, excl: Bool) with Alloc, Panic {
-        let l = &mut self.loans[usize::from(i)];
+        let l = &mut self.loans[i];
         let first = l.at.base.is_empty() && l.at.through.is_empty();
         l.excl = excl;
         let part = if s.part == Some(NEW) { Some(l.dep) } else { s.part };
@@ -1911,7 +1929,8 @@ impl Lending {
             more = true
         };
         for x in &s.also { more |= l.at.may_be(x) };
-        self.news |= more
+        // Nothing held the loan before it was taken first, so what ended until then stands.
+        self.news |= more && !first
     }
 
     // Loan `d` lends `s`.
@@ -1921,7 +1940,7 @@ impl Lending {
 
     // Loan `d` is of the place that holds an `Rc`.
     pub fn held_by(&mut self, d: Dep) with Panic {
-        if let What::Loan(i) = self.web.what(d) { self.loans[usize::from(i)].holder = true }
+        if let What::Loan(i) = self.web.what(d) { self.loans[i].holder = true }
     }
 
     // A borrow of the place `s`, of type `t`, taken by `site`: ends what it ends (clause 14), and
@@ -1941,9 +1960,7 @@ impl Lending {
         let d = self.begins(site);
         self.lies_below(d);
         self.lends(d, s, excl);
-        if let What::Loan(i) = self.web.what(d) {
-            self.loans[usize::from(i)].reserved = reserved && excl
-        };
+        if let What::Loan(i) = self.web.what(d) { self.loans[i].reserved = reserved && excl };
         let behind = !reserved && cx.has_mut(t);
         if behind && !excl {
             let more = self.behind(cx, &s.base);
@@ -1976,7 +1993,7 @@ impl Lending {
     fn lies_below(&mut self, d: Dep) with Alloc, Panic {
         let What::Loan(i) = self.web.what(d) else { return };
         let astray = self.below.is_none() || self.web.is_held(&self.now, d);
-        let l = &mut self.loans[usize::from(i)];
+        let l = &mut self.loans[i];
         if self.below.is_some() { l.below = self.below.clone() };
         if l.below.is_some() { self.strays(d, astray) }
     }
@@ -2002,9 +2019,7 @@ impl Lending {
     // Whether loan `l` was taken below the cursor that the place in hand is written below, apart from it.
     fn beside(&mut self, d: Dep) -> Bool with Alloc, Panic {
         let What::Loan(i) = self.web.what(d) else { return false };
-        let (Some(a), Some(b)) = (&self.loans[usize::from(i)].below, &self.below) else {
-            return false
-        };
+        let (Some(a), Some(b)) = (&self.loans[i].below, &self.below) else { return false };
         if a.by != b.by || meet(&a.path, &b.path) { return false };
         let (all, mark) = (self.dep(What::Cursors), self.dep(What::Astray(i)));
         !self.live(all).contains(mark)

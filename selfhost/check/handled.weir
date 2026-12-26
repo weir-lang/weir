@@ -17,9 +17,9 @@ use check::backings::{Backs};
 use check::canon::{is_trait, row_of};
 use check::cancelled::{cancels_early};
 use check::carry::{carries};
-use check::cx::{Answer, Cx};
+use check::cx::{Answer, CapId, Cx};
 use check::decl::{CapParam, Clause, EffectAt, Handler, HandlerId, Op, Param, Sort, TParam};
-use check::edge::{Broken, broken};
+use check::edge::{Broken};
 use check::expr::{bare};
 use check::frames::{nested_from};
 use check::gets::{handles_of, part};
@@ -35,6 +35,7 @@ use check::row::{Act, Atom, By, Did, Follow, Unit_, aborts, charge, may_diverge,
 use check::show;
 use check::summary::{Component, Summaries};
 use check::supply::{Need, What};
+use check::tasked::{Tasks};
 use check::types::{CapTy, EffectId, Inst, NO_BOUND, NO_TYS, ParamId, Region, Ty, TyId, UNIT};
 use elab::name;
 use elab::name::{Name};
@@ -56,6 +57,9 @@ pub struct Told {
     pub ended: &HashSet<ParamId>,
     // The capability parameters that each unit's cleanup may wait on.
     pub cleans: &Buf<Buf<u32>>,
+    pub tasks: &Tasks,
+    // Where an abort breaks a rule.
+    pub broken: &Buf<Broken>,
 }
 
 const OUTER: u32 = 0;
@@ -217,7 +221,7 @@ impl Of {
     }
 
     fn is(&self, cx: &Cx, i: u32, n: Nature) -> Bool with Panic {
-        let t = self.caps[usize::from(i)].ty ?? return true;
+        let t = self.caps[i].ty ?? return true;
         !matters(cx, t.effect, n)
             || says(cx, t, false, n)
             || self.needs.contains(&(Need { of: i, is: What::Is(n) }))
@@ -225,20 +229,18 @@ impl Of {
 
     // Whether each clause of the `i`th ends.
     fn ends(&self, cx: &mut Cx, i: u32) -> Bool with Alloc, Panic {
-        let t = self.caps[usize::from(i)].ty ?? return true;
+        let t = self.caps[i].ty ?? return true;
         let b = cx.types.bound_of(t.bound);
         if cx.types.attrs.at(b.attrs).iter().any(|a| *a is ast::BoundAttr::Terminates) {
             return true
         };
         let endless = bit(GroundAtom::Diverge);
-        if let Some(r) = b.row { if admitted_by(cx, r).ground & endless == 0 { return true } };
+        if let Some(r) = b.row && admitted_by(cx, r).ground & endless == 0 { return true };
         for n in &self.needs {
             if n.of != i { continue };
             match n.is {
                 What::Terminates => return true,
-                What::Row(l) => if cx.prog.admitted[usize::from(l.0)].ground & endless == 0 {
-                    return true
-                },
+                What::Row(l) => if cx.prog.admitted[l.0].ground & endless == 0 { return true },
                 _ => (),
             }
         };
@@ -331,8 +333,7 @@ pub fn clauses(
 ) with Alloc {alloc: tail}, Panic {
     let h = cx.prog.handler(id);
     let f = by.f;
-    let all = broken(cx);
-    let a = assumed(cx, f, id, &all);
+    let a = assumed(cx, f, id, by.broken);
     let pins = |ends: Bool| f.sticks.contains(&(id, ends));
     let body = Body {
         aborts: !a.steady,
@@ -354,7 +355,7 @@ pub fn clauses(
     let units: Buf<usize> = Buf::new();
     units.resize(cs.len(), usize::MAX);
     for v in usize::from(s.at)..usize::from(s.at + s.len) {
-        if let Unit_::Clause(_, k) = f.units[v].is { units[usize::from(k)] = v }
+        if let Unit_::Clause(_, k) = f.units[v].is { units[k] = v }
     };
     let own: Buf<Does> = Buf::new();
     let says: Buf<Named> = Buf::new();
@@ -390,7 +391,7 @@ pub fn clauses(
         };
         if !runs_past(c.kind) && !n.resumes { at.aborts.clear() };
         there.join(&at);
-        frees &= !is_broken(f, *v, &all)
+        frees &= !is_broken(f, *v, by.broken)
     };
     let t = told(cx, &of, &there);
     if !t.is_empty() { append_fmt(out, f"clauses: {t}\n") };
@@ -444,7 +445,7 @@ fn edges(a: Bool, s: Bool) -> Str {
 
 // The line of what a `with` of `id` answers, of which its code assumes `a`.
 fn answers(cx: &mut Cx, id: HandlerId, a: Assumed, out: &mut Buf<u8>) with Alloc, Panic {
-    if let Answer::Fixed(t, _) = cx.answers[usize::from(id.0)] {
+    if let Answer::Fixed(t, _) = cx.answers[id.0] {
         return append_fmt(out, f"answer: {show::ty(cx, t)}\n")
     };
     let kept = a.copied || a.forgotten;
@@ -465,7 +466,7 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
     if v == usize::MAX { return out };
     let f = by.f;
     if f.diverges_at(v) { out.endless.always = true };
-    let none: Buf<HandlerId> = Buf::new();
+    let none: Buf<CapId> = Buf::new();
     let acts: Buf<Act> = f.acts(v).copied().collect();
     for &a in &acts, i in 0.. {
         match a.did {
@@ -587,7 +588,7 @@ fn noted(cx: &mut Cx, f: &Follow, v: usize) -> Name with Alloc, Panic {
     match f.units[v].is {
         Clause(h, k) => {
             let h = cx.prog.handler(h);
-            let op = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].op;
+            let op = rows(&cx.prog.clauses, h.clauses)[k].op;
             let op = Buf::from_slice(cx.names.text(op));
             part(cx, h.name, &op)
         },
@@ -614,7 +615,7 @@ fn touches(cx: &mut Cx, of: &Of, b: By, e: EffectId, enters: Bool, out: &mut Doe
     Panic,
 {
     let By::Param(i) = b else { return };
-    let t = of.caps[usize::from(i)].ty ?? return;
+    let t = of.caps[i].ty ?? return;
     let what = if t.effect == e {
         show::cap(cx, EffectAt { effect: e, args: t.args }, None)
     } else {
@@ -823,13 +824,12 @@ pub fn is_unlent(cx: &mut Cx, e: EffectId, o: Op) -> Bool with Alloc, Panic {
     let ps: Buf<ParamId> = Buf::new();
     cx.prog.types_of(cx.prog.effect(e).tparams, &mut ps);
     for &p in &ps { plain.types.push((p, UNIT)) };
-    let t = cx.types.at(o.ret, &plain);
-    !cx.borrows(t)
+    !cx.borrows(cx.types.at(o.ret, &plain))
 }
 
 // Whether a clause may store a borrow through a parameter of type `t`.
 fn writes_through(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    if let Ty::Borrow(ast::Mutability::Mut, u) = cx.ty(t) { if !cx.borrows(u) { return false } };
+    if let Ty::Borrow(ast::Mutability::Mut, u) = cx.ty(t) && !cx.borrows(u) { return false };
     cx.has_mut(t)
 }
 

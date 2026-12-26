@@ -8,6 +8,7 @@
 // op's caller may supply.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{BitSet};
 use std::map::{HashMap};
 use ast::{BoundAttr, Edges, Kind, Recv};
 use check::answer::{steadied};
@@ -19,6 +20,7 @@ use check::nature::{Nature, says};
 use check::origin;
 use check::origin::{InstId, number};
 use check::report::{Checking, Rule, Told, told};
+use check::rerun::{Rerun};
 use check::say_bound::{because};
 use check::show;
 use check::row::{Act, BODY, By, CodeId, Did, Follow, Given_, Unit_, aborts, cap_at, installs_as, root_aborts};
@@ -142,14 +144,16 @@ impl Envelopes {
     // What parameter `i` of `g` admits, as its callers see it.
     fn param(&self, cx: &Cx, f: &Follow, g: FnId, i: u32) -> Admitted with Panic {
         let g_ = cx.prog.fun(g);
+        // A call that gives more than it takes is W-Arity's.
+        if g_.params.count() <= usize::from(i) { return FREE };
         let a = if let Some(unit) = f.unit_of(g) {
             self.of(Callback { unit, at: i })
         } else {
             published(cx, g, i)
         };
         // What it declares is what its callers are held to; `helper` holds its calls to that.
-        if let Some(l) = rows(&cx.prog.params, g_.params)[usize::from(i)].within {
-            if edges(l) != BOTH { a.takes = edges(l) }
+        if let Some(l) = rows(&cx.prog.params, g_.params)[i].within && edges(l) != BOTH {
+            a.takes = edges(l)
         };
         // No suspension crosses a frame of C's, nor an abort but where its frames unwind.
         if let Some(x) = g_.foreign { a.takes = meet(a.takes, Edges { a: x.unwinds, s: false }) };
@@ -160,7 +164,7 @@ impl Envelopes {
 // What std publishes of parameter `i` of `g`.
 fn published(cx: &Cx, g: FnId, i: u32) -> Admitted with Panic {
     let out = FREE;
-    let p = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(i)].name;
+    let p = rows(&cx.prog.params, cx.prog.fun(g).params)[i].name;
     for l in cx.prog.lines(g).lines() {
         let Some(l) = l.strip_prefix(b"callback ") else { continue };
         let (n, l) = l.split_once_str(b": envelope edges {") ?? continue;
@@ -207,7 +211,7 @@ pub fn envelopes(cx: &mut Cx, f: &Follow) -> Buf<(usize, Need)> with Checking {
     for u in 0..f.units.len() {
         let Unit_::Fn(g) = f.units[u].is else { continue };
         for i in 0..cx.prog.fun(g).params.len {
-            let t = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(i)].ty;
+            let t = rows(&cx.prog.params, cx.prog.fun(g).params)[i].ty;
             if !(cx.ty(t) is Ty::Fn(_)) { continue };
             let a = all.param(cx, f, g, i);
             let Admitted { takes, locked, tasked, .. } = a;
@@ -264,7 +268,7 @@ pub fn holding(cx: &mut Cx, f: &Follow) with Alloc, Panic {
         let origin::Act::Finishes(i) = r.act else { continue };
         // The path of its value alone: one that aborts is not over there.
         if to == 0 || !(t.rows[to - 1].act is origin::Act::Lingers(_, false)) { continue };
-        let at = t.insts[usize::from(i.0)];
+        let at = t.insts[i.0];
         let Source::Installed(h) = at.from else { continue };
         let from = t.rows.iter().position(
             |r| if let origin::Act::Installs(j, _) = r.act { i == j } else { false },
@@ -291,7 +295,7 @@ pub fn holding(cx: &mut Cx, f: &Follow) with Alloc, Panic {
     };
     let tried: Buf<(LocalId, u32)> = Buf::new();
     for w in &waits {
-        let at = t.insts[usize::from(w.on.0)];
+        let at = t.insts[w.on.0];
         if !(at.from is Source::Param(_)) || at.shared || goes(cx, at.cap) { continue };
         let after = t.rows[w.to..].iter().any(
             |r| if let origin::Act::Cap(i) = r.act { i == w.on } else { false },
@@ -339,10 +343,12 @@ fn points_of(cx: &Cx, f: &Follow, u: usize, out: &mut Buf<Point>) with Alloc, Pa
                 (x, Limit::Edges(Edges { a: true, s: false }))
             },
             Did::Locked(x, _) => (x, Limit::Lock),
-            // The task of an executor the unit makes itself reaches nothing outside it (clause 4).
+            // An abort ends the task of an executor the unit makes itself, whose own suspensions go
+            // to that executor (clause 4).
             Did::Task(c, b, op, _) => {
                 let made = f.executors(cx, u, b, op).iter().any(|e| e is By::Installed(_, _, _));
-                (Given_::Literal(c), if made { Limit::Edges(NONE) } else { Limit::Task })
+                let own = Edges { a: false, s: true };
+                (Given_::Literal(c), if made { Limit::Edges(own) } else { Limit::Task })
             },
             // A `held` parameter is no code of the clause's (clause 11).
             Did::Callback(l) if is_held(cx, f, u, l.0) => {
@@ -377,7 +383,7 @@ fn is_held(cx: &Cx, f: &Follow, u: usize, i: u32) -> Bool with Panic {
 fn op_of(cx: &Cx, f: &Follow, u: usize) -> Option<Op> with Panic {
     let Unit_::Clause(h, k) = f.units[u].is else { return None };
     let h = cx.prog.handler(h);
-    cx.prog.op(h.effect?.effect, rows(&cx.prog.clauses, h.clauses)[usize::from(k)].op)
+    cx.prog.op(h.effect?.effect, rows(&cx.prog.clauses, h.clauses)[k].op)
 }
 
 // Those where an abort would break a rule, and in `unless` those where a `finally`'s would decide.
@@ -436,7 +442,7 @@ fn helper(cx: &Cx, u: usize, g: FnId, all: &Envelopes) with Checking {
 fn clause(cx: &Cx, f: &Follow, u: usize, all: &Envelopes) with Checking {
     let Unit_::Clause(h, k) = f.units[u].is else { return };
     let h = cx.prog.handler(h);
-    let line = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].line;
+    let line = rows(&cx.prog.clauses, h.clauses)[k].line;
     let op = op_of(cx, f, u) ?? return;
     for &p in rows(&cx.prog.params, op.params), at in 0u32.. {
         let had = all.of(Callback { unit: u, at });
@@ -467,7 +473,7 @@ fn taken(cx: &Cx, f: &Follow, u: usize, c: CodeId, out: &mut Buf<Need>) -> Edges
         };
         for &(b, op) in &f.unshielded(cx, u, a) {
             // One of a `with` inside it goes no further.
-            if let By::Installed(_, c, _) = b { if installs_as(&run, c) { continue } };
+            if let By::Installed(_, c, _) = b && installs_as(&run, c) { continue };
             if f.is_inside(cx, c, b) { continue };
             let k = f.kind_of(cx, caps, b, op) ?? continue;
             let suspends = k is Kind::Linear | Kind::Once;
@@ -486,7 +492,7 @@ fn taken(cx: &Cx, f: &Follow, u: usize, c: CodeId, out: &mut Buf<Need>) -> Edges
         // Code that is called may suspend on all it is given (R-Call).
         for &b in &f.lets_out(cx, u, a) {
             if is.s { break };
-            if let By::Installed(_, c, _) = b { if installs_as(&run, c) { continue } };
+            if let By::Installed(_, c, _) = b && installs_as(&run, c) { continue };
             is.s = !f.is_inside(cx, c, b) && !(b is By::Param(_) && f.is_root(cx, u))
         }
     };
@@ -504,12 +510,11 @@ enum For: forget copy {
 fn holds(
     cx: &mut Cx,
     f: &Follow,
-    code: (usize, CodeId, u32),
+    (u, c, line): (usize, CodeId, u32),
     by: Edges,
     to: For,
     asked: &mut Buf<(usize, Need)>,
 ) with Checking {
-    let (u, c, line) = code;
     let needs: Buf<Need> = Buf::new();
     let is = taken(cx, f, u, c, &mut needs);
     // Those aborts that a bound could rule out are taken all the same.
@@ -674,12 +679,10 @@ fn awake(
     cx: &mut Cx,
     f: &Follow,
     u: usize,
-    on: (By, Name),
-    code: (CodeId, u32),
+    (b, op): (By, Name),
+    (c, line): (CodeId, u32),
     asked: &mut Buf<(usize, Need)>,
 ) with Checking {
-    let (b, op) = on;
-    let (c, line) = code;
     if !is_exclusive(cx, f, u, b, op) || !taken(cx, f, u, c, &mut Buf::new()).s { return };
     let By::Param(of) = b else {
         return tells(Rule::Loan, line, || say_envelope::awake(cx, f, u, b))
@@ -694,43 +697,27 @@ fn awake(
 fn lent(cx: &Cx, f: &Follow) with Checking {
     let by: Buf<Buf<Lent>> = Buf::new();
     for _ in &f.units { by.push(Buf::new()) };
-    let more = true;
-    while more {
-        more = false;
+    // The units that are lent to, or run one that is.
+    let lending: BitSet<usize> = BitSet::new();
+    let rerun = Rerun::new(cx, f);
+    while rerun.round() {
         for u in 0..f.units.len() {
-            let found: Buf<Buf<Lent>> = Buf::new();
-            for (i, &a) in f.placed(u) { found.push(lends(cx, f, u, (i, a), &by)) };
-            found.push(pooled(cx, f, u, &by).iter().map(|x| x.0).collect());
-            for ls in &found {
-                for &l in ls {
-                    if !(l.on is By::Param(_)) && !(l.to is To::Callback(_)) { continue };
-                    if by[u].contains(&l) { continue };
-                    by[u].push(l);
-                    more = true
-                }
-            }
+            if !rerun.takes(u) { continue };
+            let found: Buf<Lent> = Buf::new();
+            for (i, &a) in f.placed(u) { found.extend_from_slice(&lends(cx, f, u, (i, a), &by)) };
+            for x in &pooled(cx, f, u, &by) { found.push(x.0) };
+            if found.is_empty() { continue };
+            lending.insert(u);
+            let had = by[u].len();
+            for &l in &found {
+                if !(l.on is By::Param(_)) && !(l.to is To::Callback(_)) { continue };
+                if !by[u].contains(&l) { by[u].push(l) }
+            };
+            if had < by[u].len() { rerun.learnt(u) }
         }
     };
     for u in 0..f.units.len() {
-        for (i, &a) in f.placed(u) {
-            for &(l, from) in &lends_by(cx, f, u, (i, a), &by) {
-                if !is_inner(cx, f, l) { continue };
-                let To::Cap(x, _) = l.to else { continue };
-                let k = f.kind_of(cx, f.caps_of(cx, u), l.on, l.op) ?? continue;
-                let line = if from is Lender::Op(_, _) { f.call_at(i) } else { a.line };
-                tells(Rule::Envelope, line, || say_envelope::inner(cx, f, u, from, x, l.op, k))
-            }
-        };
-        for &(l, v, line) in &pooled(cx, f, u, &by) {
-            if !is_inner(cx, f, l) { continue };
-            let To::Cap(x, _) = l.to else { continue };
-            let k = f.kind_of(cx, f.caps_of(cx, u), l.on, l.op) ?? continue;
-            tells(
-                Rule::Envelope,
-                line,
-                || say_envelope::inner(cx, f, u, Lender::Unit(v, None), x, l.op, k),
-            )
-        };
+        if lending.contains(u) { borrowed(cx, f, u, &by) };
         for &a in f.written(u) {
             if !is_blind(cx, f, u, a) { continue };
             // It is the closure that is handed on.
@@ -743,6 +730,29 @@ fn lent(cx: &Cx, f: &Follow) with Checking {
             }).copied();
             tells(Rule::Envelope, by.map(|h| h.line) ?? a.line, || say_envelope::blind())
         }
+    }
+}
+
+// Judges what unit `u` lends ops whose clauses hold their caller, itself or by what it runs.
+fn borrowed(cx: &Cx, f: &Follow, u: usize, by: &Buf<Buf<Lent>>) with Checking {
+    for (i, &a) in f.placed(u) {
+        for &(l, from) in &lends_by(cx, f, u, (i, a), by) {
+            if !is_inner(cx, f, l) { continue };
+            let To::Cap(x, _) = l.to else { continue };
+            let k = f.kind_of(cx, f.caps_of(cx, u), l.on, l.op) ?? continue;
+            let line = if from is Lender::Op(_, _) { f.call_at(i) } else { a.line };
+            tells(Rule::Envelope, line, || say_envelope::inner(cx, f, u, from, x, l.op, k))
+        }
+    };
+    for &(l, v, line) in &pooled(cx, f, u, by) {
+        if !is_inner(cx, f, l) { continue };
+        let To::Cap(x, _) = l.to else { continue };
+        let k = f.kind_of(cx, f.caps_of(cx, u), l.on, l.op) ?? continue;
+        tells(
+            Rule::Envelope,
+            line,
+            || say_envelope::inner(cx, f, u, Lender::Unit(v, None), x, l.op, k),
+        )
     }
 }
 
@@ -800,7 +810,7 @@ fn edges_to(cx: &Cx, f: &Follow, u: usize, g: Given_) -> Buf<To> with Alloc, Pan
             }
         };
         for &(b, op) in &f.waited(cx, u, a) {
-            if let By::Installed(_, c, _) = b { if installs_as(&run, c) { continue } };
+            if let By::Installed(_, c, _) = b && installs_as(&run, c) { continue };
             if !out.contains(&To::Cap(b, op)) { out.push(To::Cap(b, op)) }
         }
     };

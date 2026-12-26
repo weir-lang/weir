@@ -62,13 +62,13 @@ fn allocates(cx: &mut Cx, k: u32) with Alloc, Panic {
     let ranges = cx.here.trace.ranges();
     let to: Buf<InstId> = Buf::new();
     let t = &cx.here.trace;
-    for &v in rows(&t.lists, t.calls[usize::from(k)].args) {
+    for &v in rows(&t.lists, t.calls[k].args) {
         if v == NONE { continue };
         let (lo, hi) = ranges[t.code(v) ?? continue];
         for r in &t.rows[lo..hi] {
             let Calls(k) = r.act else { continue };
-            let Callee::Op(i, _) = t.calls[usize::from(k)].what else { continue };
-            let at = t.insts[usize::from(i.0)];
+            let Callee::Op(i, _) = t.calls[k].what else { continue };
+            let at = t.insts[i.0];
             let Source::Installed(h) = at.from else { continue };
             let from = frames::nested_from(cx, h) ?? continue;
             to.push(rows(&t.deps, at.given).get(from).copied() ?? continue)
@@ -81,7 +81,7 @@ fn allocates(cx: &mut Cx, k: u32) with Alloc, Panic {
 
 // Notes what the clauses of instance `i` hand a task on to: the executor, where that forwards it too.
 fn forwards(cx: &mut Cx, all: &Follow, i: InstId) with Alloc, Panic {
-    let at = cx.here.trace.insts[usize::from(i.0)];
+    let at = cx.here.trace.insts[i.0];
     let Source::Installed(h) = at.from else { return };
     if cx.here.trace.forwards.iter().any(|f| f.0 == i) { return };
     let s = all.units_of(h);
@@ -110,7 +110,7 @@ fn instance(t: &Trace, b: By, r: usize) -> Option<InstId> with Panic {
         Installed(_, c, _) => {
             for x in t.rows[..r].iter().rev() {
                 let Installs(i, _) = x.act else { continue };
-                if t.insts[usize::from(i.0)].cap == Some(c) { return Some(i) }
+                if t.insts[i.0].cap == Some(c) { return Some(i) }
             };
             return None
         },
@@ -147,7 +147,7 @@ pub fn strayed(cx: &Cx, s: &Nodes, i: InstId, k: u32, v: ValId, out: &mut Buf<Ga
 pub fn takes(cx: &Cx, s: &Nodes, v: ValId, line: u32, of: &mut Buf<Origin>) with Alloc, Panic {
     let b = cx.here.trace.code(v) ?? return;
     for &i in cx.here.trace.entered(b) {
-        if cx.here.trace.insts[usize::from(i.0)].from is Source::Param(_) | Source::Closure {
+        if cx.here.trace.insts[i.0].from is Source::Param(_) | Source::Closure {
             of.push(whole(Node::Inst(i), ERROR, line))
         }
     };
@@ -214,7 +214,7 @@ pub fn handed(cx: &mut Cx, s: &Nodes, f: FnId, c: Called, line: u32, out: &mut B
 // What a task that enters `x` holds: the storage of the region it serves, and the state that the own
 // capability's clauses read.
 fn given(cx: &Cx, x: InstId, line: u32, of: &mut Buf<Origin>) with Alloc, Panic {
-    let at = cx.here.trace.insts[usize::from(x.0)];
+    let at = cx.here.trace.insts[x.0];
     if let Some(l) = at.owner {
         if let Some(r) = cx.local_of(l).region { of.push(whole(Node::Region(r), ERROR, line)) };
         return
@@ -245,7 +245,7 @@ fn is_since(cx: &Cx, n: Node, i: InstId) -> Bool with Panic {
             };
             false
         },
-        Inst(j) | State(j) => if let Some(l) = cx.here.trace.insts[usize::from(j.0)].owner {
+        Inst(j) | State(j) => if let Some(l) = cx.here.trace.insts[j.0].owner {
             is_since(cx, Node::Local(l), i)
         } else {
             is_installed(cx, j) && i.0 < j.0
@@ -291,10 +291,10 @@ pub fn told(cx: &mut Cx, ds: &[Deferred]) with Alloc {
 // The function the code is of hands its capability parameter of instance `i` a task that holds `of`.
 pub fn learns(cx: &mut Cx, i: InstId, of: &Buf<Origin>) with Alloc, Panic {
     let Unit_::Fn(by) = cx.here.is else { return };
-    let Source::Param(to) = cx.here.trace.insts[usize::from(i.0)].from else { return };
+    let Source::Param(to) = cx.here.trace.insts[i.0].from else { return };
     for o in of {
         let on = match o.node {
-            State(j) | Inst(j) => match cx.here.trace.insts[usize::from(j.0)].from {
+            State(j) | Inst(j) => match cx.here.trace.insts[j.0].from {
                 Param(q) if q != to => On::Cap(q),
                 _ => continue,
             },
@@ -316,7 +316,7 @@ fn param(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
 // The capability parameter of the unit that serves region `r`.
 fn server(cx: &Cx, r: Region) -> Option<u32> with Panic {
     for c in &cx.caps {
-        if let (Some(q), Source::Param(k)) = (c.region, c.from) { if q == r { return Some(k) } }
+        if let (Some(q), Source::Param(k)) = (c.region, c.from) && q == r { return Some(k) }
     };
     None
 }

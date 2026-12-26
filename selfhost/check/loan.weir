@@ -8,8 +8,8 @@ use check::canon::{is_trait};
 use check::cx::{Cx, Source};
 use check::decl::{ALL, EffectAt, HandlerId, Lends, Op, Param};
 use check::into::{stores};
-use check::kind::{parts};
-use check::types::{Ty, TyId};
+use check::kind::{parts_of};
+use check::types::{EffectId, Ty, TyId};
 use table::{Span, rows};
 
 // Whether the result `t` of op `o` of effect `of` may borrow the state of the handler `from` gives:
@@ -58,10 +58,10 @@ fn targets(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>, met: &mut HashSet<TyId>) -
             targets(cx, u, out, met)
         },
         Atomic(u) | Array(_, u) | Cont(u, _) | Queue(u, _) => targets(cx, u, out, met),
-        Named(d, home, args) => {
+        Named(_, _, _) => {
             if !met.insert(t) { return true };
             let fs: Buf<TyId> = Buf::new();
-            parts(&cx.prog, &mut cx.types, d, home, args, &mut fs);
+            parts_of(&cx.prog, &mut cx.types, t, &mut fs);
             for &f in &fs { if !targets(cx, f, out, met) { return false } };
             true
         },
@@ -82,10 +82,10 @@ fn places(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>, met: &mut HashSet<TyId>) ->
             places(cx, u, out, met)
         },
         Gen(_, u) | Rc(_, _, u) | Mutex(u) | Atomic(u) | Array(_, u) => places(cx, u, out, met),
-        Named(d, home, args) => {
+        Named(_, _, _) => {
             if !met.insert(t) { return true };
             let fs: Buf<TyId> = Buf::new();
-            parts(&cx.prog, &mut cx.types, d, home, args, &mut fs);
+            parts_of(&cx.prog, &mut cx.types, t, &mut fs);
             for &f in &fs { if !places(cx, f, out, met) { return false } };
             true
         },
@@ -129,12 +129,18 @@ fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     true
 }
 
+// What the result of op `o` of `e` may borrow of its arguments. A handler of an effect that is no trait
+// knows what its type parameters are, and may answer a borrow it was given (R-HandOut clause 7).
+pub fn op_lends(cx: &mut Cx, e: EffectId, o: Op) -> Lends with Alloc, Panic {
+    if is_trait(cx, e) { result_lends(cx, o.ret, o.params, o.lends) } else { o.lends }
+}
+
 // What a result of type `ret` may borrow of the arguments for `ps`, where `l` is what it declares.
 // One that holds a borrow through its type parameters alone was in what an argument points to, and
-// never borrows that place (R-HandOut clause 7 has it of an op).
+// never borrows that place.
 pub fn result_lends(cx: &mut Cx, ret: TyId, ps: Span<Param>, l: Lends) -> Lends with Alloc, Panic {
     if l.whole != ALL.whole { return l };
-    let plain = cx.holds.plain.get(&ret).copied() ?? {
+    let plain = cx.holds.plain.get(ret).copied() ?? {
         let b = is_plain(cx, ret);
         cx.holds.plain.insert(ret, b);
         b

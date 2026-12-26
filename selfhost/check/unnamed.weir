@@ -11,10 +11,10 @@ use ast::{Mutability};
 use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl::{CapParam, Handler, Held, Op, Param};
 use check::holds::{may_be};
-use check::kind::{MOST, parts, parts_of};
+use check::kind::{MOST, parts_of};
 use check::nodes::{Node, Nodes, Origin};
 use check::origin;
-use check::origin::{Act, Callee, InstId, Loan, NONE, ValId};
+use check::origin::{Act, Callee, InstId, Loan, Makers, NONE, Trace, ValId};
 use check::path::{SELF};
 use check::types::{CapTy, ERROR, Inst, NO_BOUND, Region, Ty, TyId};
 use table::{List, rows};
@@ -53,7 +53,13 @@ struct Handed {
     ty: TyId,
     // Whether the code runs it on its own thread alone: a callback that is not `portable`.
     quiet: Bool,
-    behind: Buf<Storage>,
+    behind: Behind,
+}
+
+enum Behind {
+    // What the value reaches by borrows of what the types say, which few uses ask for.
+    Of(ValId, Option<List<TyId>>),
+    All(Buf<Storage>),
 }
 
 // What code given values of the types `ts` may write, by their handles.
@@ -95,10 +101,7 @@ fn at(cx: &mut Cx, w: Storage, i: &Inst, see: See) -> Buf<Storage> with Alloc, P
     let out: Buf<Storage> = Buf::new();
     match w {
         Storage::Of(r) => out.push(Storage::Of(i.region(r))),
-        Past(t) => {
-            let t = cx.types.at(t, i);
-            storage(cx, t, see, &mut out)
-        },
+        Past(t) => { storage(cx, cx.types.at(t, i), see, &mut out) },
     };
     out
 }
@@ -114,13 +117,17 @@ pub fn handed(
     caps: (&[CapParam], &[InstId]),
     i: &Inst,
 ) -> Option<(Storage, Storage)> with Alloc, Panic {
-    if writes.is_empty() { return None };
-    let all: Buf<Handed> = Buf::new();
-    for p in ps, &v in args { all.push(argument(cx, s, *p, v, i)) };
-    given(cx, s, caps, &mut all);
+    let there: Buf<(Storage, Buf<Storage>)> = Buf::new();
     for &w in writes {
         let is = here(cx, w, i);
-        if let Some(x) = meets(cx, w, &is, &all, i) { return Some((w, x)) }
+        if !is.is_empty() { there.push((w, is)) }
+    };
+    if there.is_empty() { return None };
+    let all: Buf<Handed> = Buf::new();
+    for p in ps, &v in args { all.push(argument(cx, *p, v, i)) };
+    given(cx, s, caps, &mut all);
+    for (w, is) in &there {
+        if let Some(x) = meets(cx, s, *w, is, &mut all, i) { return Some((*w, x)) }
     };
     None
 }
@@ -143,16 +150,18 @@ pub fn installed(
     let all: Buf<Handed> = Buf::new();
     let held: Buf<Storage> = Buf::new();
     for p in &ps, &v in args {
-        all.push(argument(cx, s, *p, v, i));
+        all.push(argument(cx, *p, v, i));
         storage(cx, p.ty, See::Reaches, &mut held)
     };
     let fields = all.len();
     given(cx, s, (&caps[..], given_), &mut all);
-    for &ty in &taken(cx, h) { all.push(Handed { ty, quiet: false, behind: Buf::new() }) };
+    for &ty in &taken(cx, h) {
+        all.push(Handed { ty, quiet: false, behind: Behind::All(Buf::new()) })
+    };
     for (w, is) in writes {
         // What a field names its code reaches by `self`, and one given no capability starts no task.
         let from = if caps.is_empty() && held.contains(w) { fields } else { 0 };
-        if let Some(x) = meets(cx, *w, is, &all[from..], i) { return Some((*w, x)) }
+        if let Some(x) = meets(cx, s, *w, is, &mut all[from..], i) { return Some((*w, x)) }
     };
     None
 }
@@ -215,15 +224,18 @@ pub fn hands(cx: &mut Cx, c: CapTy) -> Buf<Storage> with Alloc, Panic {
     Buf::from_slice(cx.holds.hands.rows(l))
 }
 
-fn argument(cx: &mut Cx, s: &Nodes, p: Param, v: ValId, i: &Inst) -> Handed with Alloc, Panic {
+fn argument(cx: &mut Cx, p: Param, v: ValId, i: &Inst) -> Handed with Alloc, Panic {
     let quiet = if let Ty::Fn(f) = cx.ty(p.ty) {
         p.held is Held::No && !cx.types.fn_of(f).portable
     } else {
         false
     };
-    let to = cx.types.at(p.ty, i);
-    let to = pointees(cx, to);
-    let behind = if v == NONE || quiet { Buf::new() } else { reached(cx, s, Node::Val(v), to) };
+    let behind = if v == NONE || quiet {
+        Behind::All(Buf::new())
+    } else {
+        let to = cx.types.at(p.ty, i);
+        Behind::Of(v, pointees(cx, to))
+    };
     Handed { ty: p.ty, quiet, behind }
 }
 
@@ -233,7 +245,7 @@ fn given(cx: &mut Cx, s: &Nodes, caps: (&[CapParam], &[InstId]), out: &mut Buf<H
     Panic,
 {
     for c in caps.0, &d in caps.1 {
-        if !(cx.here.trace.insts[usize::from(d.0)].from is Source::Installed(_)) { continue };
+        if !(cx.here.trace.insts[d.0].from is Source::Installed(_)) { continue };
         let behind = reached(cx, s, Node::Inst(d), None);
         for r in 0..cx.here.trace.rows.len() {
             let Act::Installs(i, vs) = cx.here.trace.rows[r].act else { continue };
@@ -251,7 +263,7 @@ fn given(cx: &mut Cx, s: &Nodes, caps: (&[CapParam], &[InstId]), out: &mut Buf<H
         };
         if behind.is_empty() { continue };
         for &ty in &offers(cx, c.ty ?? continue, true) {
-            out.push(Handed { ty, quiet: false, behind: behind.clone() })
+            out.push(Handed { ty, quiet: false, behind: Behind::All(behind.clone()) })
         }
     }
 }
@@ -304,9 +316,10 @@ fn passed(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
 // The storage `is`, which the code knows as `w`, that a position of `all` hands without naming it.
 fn meets(
     cx: &mut Cx,
+    s: &Nodes,
     w: Storage,
     is: &Buf<Storage>,
-    all: &[Handed],
+    all: &mut [Handed],
     i: &Inst,
 ) -> Option<Storage> with Alloc, Panic {
     if is.is_empty() { return None };
@@ -325,7 +338,11 @@ fn meets(
                 All => hidden = Hides::All,
             }
         };
-        for &x in &h.behind {
+        if hidden is Hides::Nothing { continue };
+        let of = if let Behind::Of(v, to) = &h.behind { Some((*v, *to)) } else { None };
+        if let Some((v, to)) = of { h.behind = Behind::All(reached(cx, s, Node::Val(v), to)) };
+        let Behind::All(behind) = &h.behind else { continue };
+        for &x in behind {
             let counts = match hidden {
                 Nothing => false,
                 Regions => x is Storage::Of(_),
@@ -364,9 +381,9 @@ fn positions(cx: &mut Cx, t: TyId, w: Storage, out: &mut Buf<Position>, seen: &m
         Ty::Slice(u) | Ty::Borrow(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => {
             positions(cx, u, w, out, seen)
         },
-        Ty::Named(d, home, args) => {
+        Ty::Named(_, _, _) => {
             let held: Buf<TyId> = Buf::new();
-            parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
+            parts_of(&cx.prog, &mut cx.types, t, &mut held);
             for &u in &held { positions(cx, u, w, out, seen) }
         },
         _ => (),
@@ -386,7 +403,7 @@ fn hides(cx: &mut Cx, t: TyId, i: &Inst) -> Hides with Alloc, Panic {
         let theirs: Buf<TyId> = Buf::new();
         parameters(cx, u, &mut theirs);
         for &q in &theirs {
-            if let Ty::Param(q) = cx.ty(q) { if !cx.prog.tparam(q).owned { out = Hides::Regions } }
+            if let Ty::Param(q) = cx.ty(q) && !cx.prog.tparam(q).owned { out = Hides::Regions }
         }
     };
     out
@@ -476,7 +493,7 @@ fn adds(out: &mut Buf<Storage>, s: Storage) with Alloc {
 // What the borrows in a value of type `t` point to, behind its handles too; `None` where one may point
 // to anything.
 fn pointees(cx: &mut Cx, t: TyId) -> Option<List<TyId>> with Alloc, Panic {
-    if let Some(&l) = cx.holds.pointed.get(&t) { return l };
+    if let Some(&l) = cx.holds.pointed.get(t) { return l };
     let l = pointees_in(cx, t).map(|us| cx.types.list(&us));
     cx.holds.pointed.insert(t, l);
     l
@@ -606,31 +623,34 @@ fn place(cx: &mut Cx, s: &Nodes, v: ValId) -> Option<Origin> with Alloc, Panic {
 }
 
 // `v` and the values that it is made of, through the locals that were given one value alone.
-fn sources(cx: &Cx, v: ValId) -> Buf<ValId> with Alloc, Panic {
+fn sources(cx: &mut Cx, v: ValId) -> Buf<ValId> with Alloc, Panic {
     let out: Buf<ValId> = Buf::new();
     if v == NONE { return out };
     out.push(v);
+    origin::made_by(cx);
     let t = &cx.here.trace;
+    let Some(made) = &cx.here.made else { return out };
     let i = 0usize;
     while i < out.len() && out.len() < MOST {
         let v = out[i];
         i += 1;
-        for r in &t.rows {
-            match r.act {
-                Joins(w, vs) | Answers(w, vs, _) | Inner(w, vs) => if w == v {
+        for &(_, r) in made.of(v) {
+            match t.rows[usize::from(r)].act {
+                Joins(_, vs) | Answers(_, vs, _) | Inner(_, vs) => {
                     for &k in rows(&t.lists, vs) {
                         if k != NONE && !out.contains(&k) { out.push(k) }
                     }
                 },
-                Takes(w, Loan { place, .. }) | Reads(w, place) => if w == v {
-                    let k = given_to(cx, place.root) ?? continue;
+                Takes(_, Loan { place, .. }) | Reads(_, place) => {
+                    let k = given_to(t, made, place.root) ?? continue;
                     if !out.contains(&k) { out.push(k) }
                 },
                 // What a type parameter stands for in an op's answer may be of what it was handed.
                 Calls(k) => {
-                    let c = t.calls[usize::from(k)];
-                    let of = c.out == v && c.what is Callee::Op(_, _);
-                    if !of || !cx.types.has_params(t.val(v).0) { continue };
+                    let c = t.calls[k];
+                    if !(c.what is Callee::Op(_, _)) || !cx.types.has_params(t.val(v).0) {
+                        continue
+                    };
                     for &k in rows(&t.lists, c.args) {
                         if k != NONE && !out.contains(&k) { out.push(k) }
                     }
@@ -643,7 +663,7 @@ fn sources(cx: &Cx, v: ValId) -> Buf<ValId> with Alloc, Panic {
 }
 
 // Whether `v` is made of what the handler's own state holds.
-pub fn is_stated(cx: &Cx, v: ValId) -> Bool with Alloc, Panic {
+pub fn is_stated(cx: &mut Cx, v: ValId) -> Bool with Alloc, Panic {
     let of = sources(cx, v);
     cx.here.trace.rows.iter().any(
         |r| match r.act {
@@ -654,19 +674,10 @@ pub fn is_stated(cx: &Cx, v: ValId) -> Bool with Alloc, Panic {
 }
 
 // The one value that local `l` is given.
-fn given_to(cx: &Cx, l: LocalId) -> Option<ValId> with Panic {
-    let out: Option<ValId> = None;
-    for r in &cx.here.trace.rows {
-        match r.act {
-            Binds(m, v) => if m == l {
-                if out.is_some() || v == NONE { return None };
-                out = Some(v)
-            },
-            Stores(p, _, _) => if p.root == l { return None },
-            _ => (),
-        }
-    };
-    out
+fn given_to(t: &Trace, made: &Makers, l: LocalId) -> Option<ValId> with Panic {
+    let [(_, r)] = made.of_local(l) else { return None };
+    let Binds(_, v) = t.rows[usize::from(*r)].act else { return None };
+    if v == NONE { None } else { Some(v) }
 }
 
 // Whether `n` is the parameter whose borrow `to` is behind.
@@ -676,9 +687,9 @@ fn leads(n: Node, to: Node) -> Bool {
 
 // Adds the same of what `v`, a borrow, was made through: a payload that it is of is in no node.
 fn lender(cx: &mut Cx, v: ValId, to: Option<List<TyId>>, out: &mut Buf<Storage>) with Alloc, Panic {
-    for r in 0..cx.here.trace.rows.len() {
-        let Act::Takes(w, l) = cx.here.trace.rows[r].act else { continue };
-        if w != v { continue };
+    let made = Buf::from_slice(origin::made_by(cx).of(v));
+    for &(_, r) in &made {
+        let Act::Takes(_, l) = cx.here.trace.rows[usize::from(r)].act else { continue };
         let p = l.place;
         if !p.past { return };
         if p.root == SELF {
@@ -773,7 +784,7 @@ fn opens(cx: &mut Cx, s: &Nodes, d: InstId) -> Bool with Alloc, Panic {
         while let Some(t) = left.pop() {
             if MOST < seen.len() || seen.contains(&t) { continue };
             seen.push(t);
-            if let Ty::Mutex(u) = cx.ty(t) { if cx.borrows(u) { return true } };
+            if let Ty::Mutex(u) = cx.ty(t) && cx.borrows(u) { return true };
             inner(cx, t, &mut left)
         }
     };

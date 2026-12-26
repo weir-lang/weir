@@ -19,7 +19,7 @@ use elab::name::{Name, Names};
 use place::{Place as Where};
 use table::{Span, rows};
 
-// A `destroy` of a local called `local` in the code of `unit`.
+// A `destroy` of a local called `local` in the code of `unit`, or a `destroy_raw`, by its own name.
 pub struct Ending: forget copy {
     unit: Name,
     local: Name,
@@ -37,6 +37,12 @@ pub fn ends(cx: &mut Cx, d: &DestroyExpr) with Alloc, Panic {
     };
     let unit = cx.here.unit;
     cx.endings.push(Ending { unit, local, owns })
+}
+
+// Notes the same of a `destroy_raw` of a slot of type `t`, called by `callee`.
+pub fn slot_ends(cx: &mut Cx, callee: Name, t: TyId) with Alloc, Panic {
+    let (unit, owns) = (cx.here.unit, owned(cx, t));
+    cx.endings.push(Ending { unit, local: callee, owns })
 }
 
 impl Renumber for Ending {
@@ -194,7 +200,7 @@ fn judge(
             if !w.effect_args.is_empty() { of.push_fmt(f"<{Listed(&w.effect_args)}>") };
             let rest = "and never uses it: nothing in its code performs on it, supplies it or captures it, and its signature does not need it";
             let t = told(f"{who} takes capability `{show::text(cx, c.name)}: {of}` {rest}");
-            if let Some(r) = &w.region { if r.as_bytes() != b"_" { of.push_fmt(f" in {r}") } };
+            if let Some(r) = &w.region && r.as_bytes() != b"_" { of.push_fmt(f" in {r}") };
             let unlists = Cure::Unlists(w.effect.clone());
             t.surface(f"{who} declares `{of}` {rest}").unlists(c.line).cure(unlists)
         })
@@ -237,7 +243,7 @@ fn needed(cx: &Cx, u: Owner, i: usize, of: EffectId, uses: &Uses) -> Bool with A
     let caps = rows(&cx.prog.caps, u.caps);
     let c = caps[i];
     for p in rows(&cx.prog.tparams, u.tparams) {
-        if let Some(ns) = p.drops { if rows(&cx.prog.names, ns).contains(&c.name) { return true } }
+        if let Some(ns) = p.drops && rows(&cx.prog.names, ns).contains(&c.name) { return true }
     };
     // The canonical handler of a type parameter, and what its provided methods may perform.
     for d in caps {
@@ -249,11 +255,11 @@ fn needed(cx: &Cx, u: Owner, i: usize, of: EffectId, uses: &Uses) -> Bool with A
     };
     // It selects the instructions its holder is compiled with.
     for n in [name::ISA, name::BMI2] {
-        if let Some(e) = cx.effect_named(n) { if cx.prog.includes(of, e) { return true } }
+        if let Some(e) = cx.effect_named(n) && cx.prog.includes(of, e) { return true }
     };
     let Some(h) = u.handler else { return false };
     if h.serves == Some(c.name) { return true };
-    if let Some(e) = h.effect { if is_trait(cx, e.effect) { return true } };
+    if let Some(e) = h.effect && is_trait(cx, e.effect) { return true };
     // The clauses' frames come from the first `Alloc` (R-FrameAlloc clauses 6, 8 and 11).
     let alloc = cx.effect_named(name::ALLOC);
     let first = caps.iter().position(
@@ -398,6 +404,9 @@ impl Uses {
             Expr::Call(c) => {
                 let f = ns.of(c.callee.as_bytes());
                 self.unboxes |= ns.op(f) is Some(builtin::Op::Unbox);
+                if ns.op(f) is Some(builtin::Op::Raw(builtin::Raw::DestroyRaw)) {
+                    self.ended.push(f)
+                };
                 self.args(ns, &c.caps);
                 self.exprs(ns, &c.args, in_)
             },

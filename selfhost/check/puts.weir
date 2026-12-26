@@ -6,10 +6,11 @@
 // name.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{BitSet};
 use std::set::{HashSet};
 use check::cx::{Cx};
 use check::decl::{Fn, FnId, Sort};
-use check::kind::{MOST, parts};
+use check::kind::{MOST, parts_of};
 use check::numbers::{DeriveRenumber, Renumber, Shifts, To, slides};
 use check::types::{Inst, ParamId, Region, Ty, TyId};
 use elab::name::{Name};
@@ -136,8 +137,8 @@ pub fn note_ended(cx: &mut Cx, t: TyId) with Alloc, Panic {
         if MOST < met.len() || !met.insert(t) { continue };
         match cx.ty(t) {
             Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Array(_, u) => left.push(u),
-            Ty::Named(d, home, args) => {
-                parts(&cx.prog, &mut cx.types, d, home, args, &mut left);
+            Ty::Named(d, home, _) => {
+                parts_of(&cx.prog, &mut cx.types, t, &mut left);
                 if cx.prog.data(d).drop.is_none() { continue };
                 let (to, at) = (cx.prog.data(d).name, [(Region::Home, home ?? Region::Ambient)]);
                 let (types, regions) = (Span::none(), put(&mut cx.puts.regions, &at));
@@ -227,7 +228,7 @@ fn found(cx: &mut Cx, t: TyId) -> Buf<Put> with Alloc, Panic {
                 for &u in cx.types.tys(f.params) { left.push(u) };
                 left.push(f.ret)
             },
-            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
             _ => (),
         }
     };
@@ -237,16 +238,21 @@ fn found(cx: &mut Cx, t: TyId) -> Buf<Put> with Alloc, Panic {
 // What each unit writes, itself or by what it calls, once every body is judged.
 pub fn written(cx: &mut Cx) -> HashSet<(Name, Put)> with Alloc, Panic {
     let out: HashSet<(Name, Put)> = HashSet::new();
+    // The names that `out` has something of.
+    let some: BitSet<Name> = BitSet::new();
     for &p in &cx.puts.own {
         out.insert(p);
+        some.insert(p.0);
     };
     let more = true;
     while more {
         more = false;
         for k in 0..cx.puts.ran.len() {
             let c = cx.puts.ran[k];
+            if !some.contains(c.to) { continue };
+            let had = out.len();
             for i in c.types.at..c.types.at + c.types.len {
-                let (p, t) = cx.puts.types[usize::from(i)];
+                let (p, t) = cx.puts.types[i];
                 if !out.contains(&(c.to, Put::Behind(p))) { continue };
                 for &q in &reached(cx, t) { more |= out.insert((c.from, q)) }
             };
@@ -255,6 +261,9 @@ pub fn written(cx: &mut Cx) -> HashSet<(Name, Put)> with Alloc, Panic {
                 if out.contains(&(c.to, Put::Keeper(r))) {
                     more |= out.insert((c.from, Put::Keeper(s)))
                 }
+            };
+            if had < out.len() {
+                some.insert(c.from);
             }
         }
     };

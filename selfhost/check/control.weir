@@ -126,7 +126,7 @@ fn condition(cx: &mut Cx, e: &Expr) -> (TyId, Truths) with Checking, Refuse {
 }
 
 fn chosen(cx: &mut Cx, b: &Block) -> (TyId, Truths) with Checking, Refuse {
-    if b.stmts.is_empty() { if let Some(e) = &b.tail { return condition(cx, e) } };
+    if b.stmts.is_empty() && let Some(e) = &b.tail { return condition(cx, e) };
     let t = block(cx, b, None);
     // A literal after other code is still one; what else a tail tests is of that code's names.
     if let Some(e) = &b.tail { if bare(e) is Expr::Bool(_) { return (t, prove::parts(cx, e)) } };
@@ -313,8 +313,7 @@ fn arm(
             let t = get(&held, i).copied() ?? ERROR;
             if b == name::WILD {
                 if m is Value {
-                    let f = field_name(cx, s, n, i);
-                    flow::dropped(cx, t, here, Why::Wild(t, n, f));
+                    flow::dropped(cx, t, here, Why::Wild(t, n, field_name(cx, s, n, i)));
                     if carry::carries(cx, t).dropped { origin::loses(cx, matched) }
                 };
                 continue
@@ -326,7 +325,7 @@ fn arm(
             let t = if let Borrow(m) = m { cx.types.borrow(m, t) } else { t };
             let v = prove::payload(cx, on, n, t);
             let l = cx.local(b, t, Code::None);
-            cx.locals[usize::from(l.0)].arm = true;
+            cx.locals[l.0].arm = true;
             origin::binds(cx, l, matched);
             if m is Borrow(_) {
                 cx.at = either(p.line, a.line);
@@ -454,6 +453,7 @@ fn settles(cx: &mut Cx, l: &Option<String>, want: Option<TyId>, each: Option<Eac
         let back = trial(cx, l, want, each, b);
         cx.rewind(m);
         let Some(back) = back else { break };
+        back.undoes(&cx.here.terms, cx.locals.len());
         if !prove::weakens(cx, &back) { break }
     };
     // The regions of a trial are none that a report counts.
@@ -709,8 +709,9 @@ pub fn break_(cx: &mut Cx, l: &Option<String>, v: &Option<Box<Expr>>) -> TyId wi
         carried(cx, v, None);
         return NEVER
     };
-    let made = origin::mark(cx);
+    let (made, brought) = (origin::mark(cx), carry::mark(cx));
     let (t, line) = carried(cx, v, cx.here.body.loops[i].want);
+    carry::breaks(cx, i, brought);
     if !held::exits(cx, Some(i)) || cx.here.dead {
         flow::swap(cx, None);
         return NEVER
@@ -729,11 +730,9 @@ pub fn break_(cx: &mut Cx, l: &Option<String>, v: &Option<Box<Expr>>) -> TyId wi
 
 // `continue 'l`.
 pub fn continue_(cx: &mut Cx, l: &Option<String>) -> TyId with Checking {
-    if let Some(i) = target(cx, "continue", l) {
-        if held::exits(cx, Some(i)) {
-            cx.row.note(Did::Exits(cx.here.body.loops[i].from), cx.at);
-            flow::repeats(cx, i, cx.at)
-        }
+    if let Some(i) = target(cx, "continue", l) && held::exits(cx, Some(i)) {
+        cx.row.note(Did::Exits(cx.here.body.loops[i].from), cx.at);
+        flow::repeats(cx, i, cx.at)
     };
     NEVER
 }

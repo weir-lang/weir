@@ -4,6 +4,7 @@
 // Each question is of types alone. What code that declares no `drops` destroys is check::pool's, and
 // an edge is no matter of this module (clauses 4 to 7).
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::set::{HashSet};
 use ast::{CapArg, DestroyExpr};
 use check::cx::{Awaited, Bound, CapId, Cx, LocalId, Source};
@@ -44,6 +45,8 @@ pub struct Row {
     params: Buf<ParamId>,
 }
 
+impl Clone for Row = DeriveClone;
+
 // Where a destruction takes its capabilities (clause 9).
 pub enum Supply: forget copy {
     // Those written, then those in scope, the innermost first.
@@ -70,6 +73,12 @@ pub fn destroyed(cx: &mut Cx, d: &DestroyExpr, l: LocalId) with Checking {
     let Some(caps) = caps else { return };
     let t = cx.local_of(l).ty;
     ended(cx, caps, t, Stock::Local(l))
+}
+
+// Judges what `destroy_raw[c, …](p)` ends, a value of type `t` in a slot.
+pub fn slot_destroyed(cx: &mut Cx, cs: &Buf<CapArg>, t: TyId) with Checking {
+    let caps = given_all(cx, cs) ?? return;
+    ended(cx, caps, t, Stock::Slot)
 }
 
 // Judges the end of a value of type `t`, which `by` says, here, given `caps` and what is in scope.
@@ -352,7 +361,7 @@ fn served(cx: &mut Cx, p: CapTy, i: &Inst, from: &From) -> Result<Given, Option<
     let serves = serving(p, i);
     let first: Option<Given> = None;
     for &g in &from.caps {
-        if let Some(r) = serves { if !frees(cx, g, r) { continue } };
+        if let Some(r) = serves && !frees(cx, g, r) { continue };
         if !serves_as(cx, g, p.effect) || !same(cx, want, g.of.args) { continue };
         let site = from.how is Supply::Site;
         if want != g.of.args { return Err(if site { None } else { Some(g.of) }) };
@@ -387,6 +396,36 @@ pub fn ended_in(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
     params
 }
 
+// The capabilities in scope that a value of type `t` which ends goes back to, where that names none: the
+// innermost of each region it lies in, and those that the `drops` of a type parameter in it names.
+pub fn takers(cx: &mut Cx, t: TyId) -> Buf<CapId> with Alloc, Panic {
+    let Row { glue, frees, params } = row(cx, owned_by(cx, t));
+    for g in &glue { if let Some(r) = g.home { if !frees.contains(&r) { frees.push(r) } } };
+    let out: Buf<CapId> = Buf::new();
+    if frees.is_empty() && params.is_empty() { return out };
+    let around: Buf<CapId> = Buf::new();
+    cx.caps_in(&mut around);
+    for &r in &frees {
+        for &c in &around {
+            let at = cx.cap_of(c);
+            let n = cx.prog.effect((at.of ?? continue).effect).name;
+            if n != name::ALLOC && n != name::FREE { continue };
+            // An allocator with no region of its own serves the unit's.
+            if at.region != Some(r) && !(r is Region::Ambient && at.region.is_none()) { continue };
+            if !out.contains(&c) { out.push(c) };
+            break
+        }
+    };
+    for &p in &params {
+        let ns = cx.prog.tparam(p).drops ?? continue;
+        for &n in rows(&cx.prog.names, ns) {
+            let c = around.iter().find(|c| cx.cap_of(**c).name == n).copied() ?? continue;
+            if !out.contains(&c) { out.push(c) }
+        }
+    };
+    out
+}
+
 // The structs whose drop glue `r` runs.
 pub fn glues(r: &Row) -> Buf<DataId> with Alloc {
     let out: Buf<DataId> = Buf::new();
@@ -396,9 +435,13 @@ pub fn glues(r: &Row) -> Buf<DataId> with Alloc {
 
 // What destroying a value of type `t` does.
 pub fn row(cx: &mut Cx, t: TyId) -> Row with Alloc, Panic {
+    if let Some(known) = &cx.rows && let Some(r) = known.get(&t) { return r.clone() };
     let out = Row { glue: Buf::new(), frees: Buf::new(), params: Buf::new() };
     let met: HashSet<TyId> = HashSet::new();
     walk(cx, t, &mut met, &mut out);
+    if let Some(known) = &mut cx.rows {
+        known.insert(t, out.clone());
+    };
     out
 }
 

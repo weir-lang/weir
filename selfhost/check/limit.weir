@@ -6,16 +6,19 @@
 // An abort that a limit's edges exclude narrows what a caller may supply (R-Residual clause 4) and is
 // not reported here.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{Edges, GroundAtom, Kind};
-use check::cx::{Cx, LocalId};
-use check::decl::{Admits, CapParam, HandlerId};
+use check::cx::{CapId, Cx};
+use check::decl::{Admits, CapParam, EffectAt, FnId};
 use check::frames::{gives_back};
 use check::limits;
-use check::limits::{admits_all, is_within, owners};
+use check::limits::{WHOLE, admits_all, bit, is_within, owners, row_of};
 use check::report::{Checking, Rule};
-use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, aborts, charge, own_effect, supplies_of};
+use check::row::{Act, Atom, By, CodeId, Did, Follow, GROUNDS, Given_, Passed, Taker, Unit_, aborts, charge, own_effect, supplies_of};
+use check::say_cap::{ground_name};
 use check::say_supply;
 use check::say_supply::{Site};
+use check::show;
 use check::types::{EffectId};
 use elab::name;
 use table::{Span, rows};
@@ -28,11 +31,13 @@ pub fn admits(cx: &Cx, l: Admits, a: Atom) -> Bool with Panic {
     l.ground & bit != 0
 }
 
-// What is judged against a limit: code, and the handlers it installs.
+// What is judged against a limit: code, and what it installs.
 struct Extent {
     unit: usize,
+    // Those of the tasks it hands over come last, from `own` on: their edges are their executors'.
     acts: Buf<Act>,
-    inside: Buf<HandlerId>,
+    own: usize,
+    inside: Buf<CapId>,
     // The parameters of the unit it is in.
     caps: Span<CapParam>,
     // Whether those are outside it, so that what it performs on one is in its residual by name; a
@@ -44,20 +49,23 @@ struct Extent {
 
 // Whether `b` is a capability made in `x`.
 fn is_inside(x: &Extent, b: By) -> Bool {
-    if let By::Installed(h, _, _) = b { x.inside.contains(&h) } else { false }
+    if let By::Installed(_, c, _) = b { x.inside.contains(&c) } else { false }
 }
 
 impl Extent {
     fn new(
+        f: &Follow,
         unit: usize,
         acts: Buf<Act>,
         caps: Span<CapParam>,
         open: Bool,
         alone: Bool,
-    ) -> Extent with Alloc {
-        let inside: Buf<HandlerId> = Buf::new();
-        for a in &acts { if let Did::Install(h, _, _) = a.did { inside.push(h) } };
-        Extent { unit, acts, inside, caps, open, alone }
+    ) -> Extent with Alloc, Panic {
+        let own = acts.len();
+        f.add_tasks(unit, &mut acts);
+        let inside: Buf<CapId> = Buf::new();
+        for a in &acts { if let Did::Install(_, c, _) = a.did { inside.push(c) } };
+        Extent { unit, acts, own, inside, caps, open, alone }
     }
 }
 
@@ -101,7 +109,7 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
     let out: Buf<Leaving> = Buf::new();
     let met: Buf<Atom> = Buf::new();
     let suspends = !l.suspends;
-    for &a in &x.acts {
+    for &a in &x.acts, at in 0usize.. {
         // Where the limit is written around it, one is R-GroundCharge's (check::limits `charges`).
         if a.did is Did::Grounds(_) && !x.alone { continue };
         let atoms = f.atoms_of(cx, a, Some(&x.inside));
@@ -135,13 +143,69 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
             out.push(Leaving { line: a.line, event: itself, what: Some(m) })
         };
         for &(b, op) in &f.ops_of(cx, a, true) {
-            if !suspends { break };
+            if !suspends || x.own <= at { break };
             if is_inside(x, b) { continue };
             if let Some(Kind::Linear | Kind::Once) = f.kind_of(cx, x.caps, b, op) {
                 suspends = false;
                 out.push(Leaving { line: a.line, event: true, what: None })
             }
         }
+    };
+    out
+}
+
+// The residual row of unit `u`, which takes `caps`: the ground atoms in their order, then the effects by
+// name, those it takes at their arguments (R-Residual clause 1).
+pub fn residual(cx: &mut Cx, f: &Follow, u: usize, caps: Span<CapParam>) -> String with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let x = Extent::new(f, u, f.acts(u).copied().collect(), caps, false, false);
+    let (ground, named): (u8, Buf<EffectId>) = (0, Buf::new());
+    for &w in &leaves(cx, f, &x, Admits { only: true, ground: 0, ..WHOLE }) {
+        match w.what {
+            Some(Ground(g)) => ground |= bit(g),
+            Some(Effect(e)) => named.push(e),
+            None => (),
+        }
+    };
+    for a in &x.acts {
+        if let Did::Grounds(bits) = a.did { ground |= bits };
+        // A handler it installs is charged with each op its clauses perform.
+        let Did::Install(h, _, _) = a.did else { continue };
+        let s = f.units_of(h);
+        for v in usize::from(s.at)..usize::from(s.at + s.len) {
+            for &d in f.acts(v) {
+                for &(b, op) in &f.ops_of(cx, d, false) {
+                    named.push(own_effect(cx, f.caps_of(cx, v), b, op) ?? continue)
+                }
+            }
+        }
+    };
+    let texts: Buf<String> = Buf::new();
+    for i in 0..caps.count() {
+        let c = rows(&cx.prog.caps, caps)[i];
+        let t = c.ty ?? continue;
+        if c.reserve { continue };
+        let row = cx.types.bound_of(t.bound).row;
+        // A clause that serves it may not end, unless its bound says so.
+        let ends = row.is_some_and(|r| row_of(cx, r).ground & bit(GroundAtom::Diverge) == 0);
+        if !ends { ground |= bit(GroundAtom::Diverge) };
+        named.retain(|&e| e != t.effect);
+        texts.push(show::cap(cx, EffectAt { effect: t.effect, args: t.args }, None))
+    };
+    for &e in &named { texts.push(show::effect(cx, e)) };
+    texts.sort();
+    texts.dedup();
+    let out = String::new();
+    for &g in &GROUNDS {
+        if ground & bit(g) == 0 { continue };
+        if !out.is_empty() { out.push_str(", ") };
+        out.push_str(ground_name(g))
+    };
+    for t in &texts {
+        if !out.is_empty() { out.push_str(", ") };
+        out.push_fmt(t)
     };
     out
 }
@@ -167,7 +231,7 @@ fn left(
 // The edges that `x` takes to what is outside it.
 fn edges(cx: &Cx, f: &Follow, x: &Extent) -> Edges with Alloc, Panic {
     let out = Edges { a: false, s: false };
-    for &a in &x.acts {
+    for &a in &x.acts[..x.own] {
         out.a |= a.did is Did::Aborts;
         for &(b, op) in &f.ops_of(cx, a, true) {
             if is_inside(x, b) { continue };
@@ -185,18 +249,26 @@ pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Checking {
     let caps = f.caps_of(cx, u);
     if let Unit_::Fn(g) = f.units[u].is {
         if let Some(l) = cx.prog.fun(g).limit {
-            let x = Extent::new(u, f.acts(u).copied().collect(), caps, false, false);
+            let x = Extent::new(f, u, f.acts(u).copied().collect(), caps, false, false);
             for &w in &leaves(cx, f, &x, l) {
                 let line = f.from_call(u, w.line);
                 left(cx, f, &x, l, w, Site::Body(g), Rule::Residual, line)
             }
         }
     };
-    for &b in &f.blocks_of(cx, u) {
-        let x = Extent::new(u, f.acts_in(u, b), caps, true, false);
+    for &b in f.blocks_of(u) {
+        let x = Extent::new(f, u, f.acts_in(u, b), caps, true, false);
         for &w in &leaves(cx, f, &x, b.limit) {
             let line = f.from_call(u, w.line);
             left(cx, f, &x, b.limit, w, Site::Block(b.line), Rule::Residual, line)
+        };
+        for &(v, k) in &callbacks(cx, f, u, &x.acts) {
+            if is_held(cx, f, v, k, b.limit) || is_bounded(cx, f, u, b.limit) { continue };
+            tells(
+                Rule::Residual,
+                b.line,
+                || say_supply::calls(cx, f, u, Site::Block(b.line), b.limit, (v, k)),
+            )
         }
     };
     for &a in f.written(u) {
@@ -218,21 +290,92 @@ pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Checking {
     }
 }
 
+// The callback parameters that `acts`, of unit `u`, may run, each with the unit it is of: those of `u` that
+// they call or hand to code that does, and those that the clauses of the handlers they install do.
+fn callbacks(cx: &Cx, f: &Follow, u: usize, acts: &[Act]) -> Buf<(usize, u32)> with Alloc, Panic {
+    let out: Buf<(usize, u32)> = Buf::new();
+    let all: Buf<Act> = Buf::from_slice(acts);
+    let codes: Buf<u32> = Buf::new();
+    let i = 0usize;
+    while i < all.len() {
+        match all[i].did {
+            Did::Passes(_, _, Passed::Literal(c)) if !codes.contains(&c.0) => {
+                codes.push(c.0);
+                for &a in f.acts_of(u, c) { all.push(a) }
+            },
+            Did::Install(h, _, _) => {
+                let s = f.units_of(h);
+                for v in usize::from(s.at)..usize::from(s.at + s.len) {
+                    for a in f.acts(v) {
+                        let k = runs(cx, f, *a) ?? continue;
+                        if !out.contains(&(v, k)) { out.push((v, k)) }
+                    }
+                }
+            },
+            _ => {
+                if let Some(k) = runs(cx, f, all[i]) {
+                    if !out.contains(&(u, k)) { out.push((u, k)) }
+                }
+            },
+        };
+        i += 1
+    };
+    out
+}
+
+// The callback parameter of its unit that `a` calls, or hands to code that may.
+fn runs(cx: &Cx, f: &Follow, a: Act) -> Option<u32> with Alloc, Panic {
+    match a.did {
+        Did::Callback(l) => Some(l.0),
+        Did::Passes(Taker::Fn(g, _), i, Passed::Param(k)) => {
+            if calls(cx, f, (g, i), &mut Buf::new()) { Some(k) } else { None }
+        },
+        Did::Passes(_, _, Passed::Param(k)) => Some(k),
+        _ => None,
+    }
+}
+
+// Whether function `of.0` may call its callback parameter `of.1`; `met`: those asked of already.
+fn calls(cx: &Cx, f: &Follow, of: (FnId, u32), met: &mut Buf<(FnId, u32)>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let u = f.unit_of(of.0) ?? return true;
+    if met.contains(&of) { return false };
+    met.push(of);
+    f.acts(u).any(
+        |a| match a.did {
+            Did::Callback(l) => l.0 == of.1,
+            Did::Passes(Taker::Fn(g, _), i, Passed::Param(k)) => {
+                k == of.1 && calls(cx, f, (g, i), met)
+            },
+            Did::Passes(_, _, Passed::Param(k)) => k == of.1,
+            _ => false,
+        },
+    )
+}
+
+// Whether the limit of unit `u` holds all that its callers hand it to `l`.
+fn is_bounded(cx: &Cx, f: &Follow, u: usize, l: Admits) -> Bool with Panic {
+    let Unit_::Fn(g) = f.units[u].is else { return false };
+    cx.prog.fun(g).limit.is_some_and(|own| is_within(cx, own, l))
+}
+
 // Whether what unit `u` was given as its callback `c` is held to the names and the ground of `l`: by
 // the type of the parameter, or by the unit's own limit (R-Residual clause 3).
-fn is_held(cx: &Cx, f: &Follow, u: usize, c: LocalId, l: Admits) -> Bool with Panic {
+fn is_held(cx: &Cx, f: &Follow, u: usize, c: u32, l: Admits) -> Bool with Panic {
     let (ps, own) = match f.units[u].is {
         Unit_::Fn(g) => (cx.prog.fun(g).params, cx.prog.fun(g).limit),
         Unit_::Clause(h, k) => {
             let h = cx.prog.handler(h);
-            let op = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].op;
+            let op = rows(&cx.prog.clauses, h.clauses)[k].op;
             let of = h.effect ?? return true;
             let op = cx.prog.op(of.effect, op) ?? return true;
             (op.params, None)
         },
         _ => return true,
     };
-    let of = rows(&cx.prog.params, ps).get(usize::from(c.0)).copied() ?? return true;
+    let of = rows(&cx.prog.params, ps).get(usize::from(c)).copied() ?? return true;
     for own in [of.within, own] {
         if let Some(own) = own { if is_within(cx, own, l) { return true } }
     };
@@ -254,22 +397,21 @@ fn given_leaves(
     let c: CodeId = match given {
         Literal(c) => c,
         Callback(c) => {
-            if !is_held(cx, f, u, c, l) {
-                tells(r, line, || say_supply::calls(cx, f, u, s, l, c.0))
+            if !is_held(cx, f, u, c.0, l) {
+                tells(r, line, || say_supply::calls(cx, f, u, s, l, (u, c.0)))
             };
             return
         },
         None => return,
     };
-    let x = Extent::new(u, f.acts_of(u, c).copied().collect(), f.caps_of(cx, u), true, true);
+    let x = Extent::new(f, u, f.acts_of(u, c).copied().collect(), f.caps_of(cx, u), true, true);
     for &w in &leaves(cx, f, &x, l) {
         // A type's edges are what check::envelope holds it to.
         if w.what.is_some() || r is Rule::Residual { left(cx, f, &x, l, w, s, r, w.line) }
     };
-    for a in &x.acts {
-        let Did::Callback(c) = a.did else { continue };
-        if !is_held(cx, f, u, c, l) {
-            return tells(r, line, || say_supply::calls(cx, f, u, s, l, c.0))
+    for &(v, k) in &callbacks(cx, f, u, &x.acts) {
+        if !is_held(cx, f, v, k, l) && !is_bounded(cx, f, u, l) {
+            return tells(r, line, || say_supply::calls(cx, f, u, s, l, (v, k)))
         }
     }
 }

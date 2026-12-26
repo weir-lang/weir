@@ -5,6 +5,8 @@
 // one is noted there (`note_hand`), and each use of the handler, its `canon` declaration and each
 // place that resolves one, is kept until every body has been (`keep`, `installs`).
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::map::{HashMap};
 use std::string::{String};
 use ast::{GroundAtom};
 use check::canon::{row_of};
@@ -60,9 +62,12 @@ pub enum User: forget copy {
 pub struct Installs {
     given: Buf<Given>,
     held: Buf<Held>,
+    // By parameter, once `installs` judges them.
     hands: Buf<Hand>,
     kept: Buf<Kept>,
 }
+
+impl Clone for Installs = DeriveClone;
 
 impl Installs {
     // How many uses are kept, to go back to by `leave`.
@@ -153,12 +158,16 @@ pub fn keep_glue(cx: &mut Cx, got: &[Given], of: ParamId, ty: TyId) with Alloc, 
 // no capability is in scope.
 pub fn keep(cx: &mut Cx, of: ParamId, ty: TyId, user: User, declared: Bool) with Alloc, Panic {
     if cx.types.has_error(ty) { return };
+    // Glue ends such a value with nothing, whatever it is given.
+    if user is User::Glue(_) && !cx.types.has_params(ty) && cx.is_copy(ty) { return };
     let arg = end(cx, ty, cx.at, declared);
     cx.installs.kept.push(Kept { user, of, arg })
 }
 
 // Judges the uses kept, once every body is judged.
 pub fn installs(cx: &mut Cx, f: &Follow) with Checking {
+    cx.installs.hands.sort_by_key(|h| h.of.0);
+    cx.rows = Some(HashMap::new());
     for i in 0..cx.installs.kept.len() {
         let k = cx.installs.kept[i];
         match k.user {
@@ -170,7 +179,8 @@ pub fn installs(cx: &mut Cx, f: &Follow) with Checking {
                 judge(cx, k.arg, caps, Rule::DropRow, Stock::Glue(k.of), f)
             },
         }
-    }
+    };
+    cx.rows = None
 }
 
 // Judges the use `k` of the canonical handler `h` against what it destroys values with.
@@ -258,8 +268,9 @@ struct Uses {
 fn uses(cx: &Cx, h: Handler, of: ParamId, asked: &mut Buf<ParamId>) -> Uses with Alloc, Panic {
     asked.push(of);
     let out = Uses { ends: false, held: None, raw: Buf::new() };
-    for a in &cx.installs.hands {
-        if a.of != of { continue };
+    let hands = &cx.installs.hands;
+    for a in &hands[hands.partition_point(|h| h.of.0 < of.0)..] {
+        if a.of != of { break };
         let more: Buf<Held> = match a.by {
             Clause => {
                 out.ends = true;

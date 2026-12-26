@@ -178,7 +178,7 @@ fn attribute(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> String with Alloc, P
         Inside(j) => String::from_fmt(f"inside({asked_of(cx, f, v, j)})"),
         Within(j) => String::from_fmt(f"inside({value(cx, f, v, j)})"),
         Row(l) => {
-            let l = cx.prog.admitted[usize::from(l.0)];
+            let l = cx.prog.admitted[l.0];
             // The code of a frame that halts asks for no more.
             if is_within(cx, l, TERMINATES) && is_within(cx, TERMINATES, l) {
                 return String::from_str("terminates")
@@ -234,11 +234,9 @@ pub fn unmet(
             if e.as_bytes() == b"Throw" || e.as_bytes().starts_with(b"Throw<") {
                 cures.push(Cure::Catches)
             };
-            if would_port(cx, f, u, b) {
-                if let By::Installed(h, _, _) = b {
-                    let h = show::text(cx, cx.prog.handler(h).name);
-                    cures.push(Cure::Shares(h, Some(e)))
-                }
+            if would_port(cx, f, u, b) && let By::Installed(h, _, _) = b {
+                let h = show::text(cx, cx.prog.handler(h).name);
+                cures.push(Cure::Shares(h, Some(e)))
             }
         };
         let tail = String::from_fmt(f"{req} required: {c.rule.name()}: {c.text}");
@@ -308,11 +306,10 @@ fn halting(cx: &Cx, f: &Follow, v: usize, n: Need, b: By, given: &[By]) -> Strin
 
 // Act `at.1` of unit `at.0`, which gives code whose type or declaration is all that is seen of it `given`,
 // gives `b`, among `given`, where its type asks `n`.
-pub fn called(cx: &Cx, f: &Follow, at: (usize, Act), b: By, n: Need, given: &[By]) -> Told with
+pub fn called(cx: &Cx, f: &Follow, (u, a): (usize, Act), b: By, n: Need, given: &[By]) -> Told with
     Alloc,
     Panic,
 {
-    let (u, a) = at;
     let (l, tie) = match a.did {
         Did::Supplies(l, _, _) => (l, Tie::None),
         Did::Fits(_, _, tie, _, l) => (Some(l), tie),
@@ -332,11 +329,7 @@ pub fn called(cx: &Cx, f: &Follow, at: (usize, Act), b: By, n: Need, given: &[By
         if let Some(x) = rows(&cx.prog.names, takes).get(usize::from(i)) {
             return show::text(cx, *x)
         };
-        if usize::from(i) < given.len() {
-            key(cx, f, u, given[usize::from(i)])
-        } else {
-            String::new()
-        }
+        if usize::from(i) < given.len() { key(cx, f, u, given[i]) } else { String::new() }
     };
     let c = named(n.of);
     let (why, is) = match n.is {
@@ -481,7 +474,7 @@ pub fn undeclared(cx: &mut Cx, f: &Follow, v: usize, ns: &Buf<Need>) -> Told wit
     let caps = f.caps_of(cx, v);
     let of = ns[0].of;
     let Unit_::Fn(g) = f.units[v].is else { return told("") };
-    let own = rows(&cx.prog.caps, caps)[usize::from(of)];
+    let own = rows(&cx.prog.caps, caps)[of];
     let whole = show::cap_decl(cx, own) ?? return told("");
     let needs: Buf<String> = Buf::new();
     // What of the bound follows its ops and its words.
@@ -539,12 +532,10 @@ pub fn undeclared(cx: &mut Cx, f: &Follow, v: usize, ns: &Buf<Need>) -> Told wit
             );
             if cures.is_empty() { cures.append(&mut c.cures) };
             bares(&c, &mut found);
-            if let Why::By(Because::Edge(i)) = w {
-                if let Some((x, _)) = edge::unguarded(cx, i) {
-                    owes = true;
-                    let x = String::from_fmt(f"`{x}`");
-                    if !vals.contains(&x) { vals.push(x) }
-                }
+            if let Why::By(Because::Edge(i)) = w && let Some((x, _)) = edge::unguarded(cx, i) {
+                owes = true;
+                let x = String::from_fmt(f"`{x}`");
+                if !vals.contains(&x) { vals.push(x) }
             }
         };
         bare &= owes;
@@ -751,7 +742,7 @@ fn lacks(
             };
             let p = value(cx, f, v, j);
             let code = if let Unit_::Fn(g) = f.units[v].is {
-                let t = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(j)].ty;
+                let t = rows(&cx.prog.params, cx.prog.fun(g).params)[j].ty;
                 cx.ty(t) is Ty::Fn(_)
             } else {
                 false
@@ -802,10 +793,8 @@ fn causes(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Why> with Alloc, Pa
         if late { last.push(Why::By(a.by)) } else { out.push(Why::By(a.by)) }
     };
     out.append(&mut last);
-    if !out.is_empty() {
-        if let Some(c) = beside(cx, f, v, n) {
-            out.push(Why::Own(cx.names.of(c.text.as_bytes()), c.rule, c.line))
-        }
+    if !out.is_empty() && let Some(c) = beside(cx, f, v, n) {
+        out.push(Why::Own(cx.names.of(c.text.as_bytes()), c.rule, c.line))
     };
     out
 }
@@ -815,7 +804,7 @@ fn beside(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Option<Cause> with Allo
     if !(n.is is What::Steady(_)) { return None };
     match f.units[v].is {
         Clause(h, k) => {
-            let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+            let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
             if !(c.kind is Kind::Linear) { return None };
             for &a in f.acts(v) {
                 if !needs(cx, f, v, a, n) { continue };
@@ -908,7 +897,7 @@ fn own(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Cause> with Alloc, Pan
         if needs(cx, f, v, a, n) {
             match (is, n.is) {
                 (Clause(h, k), What::Steady(_)) => {
-                    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+                    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
                     if c.kind is Kind::Tail | Kind::Terminal {
                         let es = Edges { a: true, s: false };
                         out.push(
@@ -921,7 +910,7 @@ fn own(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Cause> with Alloc, Pan
                     }
                 },
                 (Clause(h, k), What::Terminates) => {
-                    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+                    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
                     if c.kind is Kind::Terminal {
                         out.push(cause(Rule::Conform, a.line, say_conform::endless(cx, c.op)))
                     }
@@ -1000,7 +989,7 @@ fn tasks(cx: &mut Cx, f: &Follow, v: usize, n: Need, out: &mut Buf<Cause>) with 
                 let g = value(cx, f, v, j);
                 let ends = until(cx, f, v, By::Param(of));
                 let is = if let Unit_::Fn(g) = f.units[v].is {
-                    Some(cx.ty(rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(j)].ty))
+                    Some(cx.ty(rows(&cx.prog.params, cx.prog.fun(g).params)[j].ty))
                 } else {
                     None
                 };
@@ -1026,7 +1015,7 @@ fn tasks(cx: &mut Cx, f: &Follow, v: usize, n: Need, out: &mut Buf<Cause>) with 
                 for &x in f.acts_of(v, c) {
                     let all = f.held_by(cx, x);
                     for &(b, _) in &f.entered(cx, v, x) { all.push(b) };
-                    for &b in &all { if let By::Param(i) = b { if i == j { used = true } } }
+                    for &b in &all { if let By::Param(i) = b && i == j { used = true } }
                 };
                 if !used { continue };
                 let ends = until(cx, f, v, b);

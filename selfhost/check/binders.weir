@@ -8,15 +8,17 @@ use std::string::{String};
 use ast;
 use ast::{Block, CapParam, Expr, LoopDomain, MatchArm, Param, ParamSort, Program, TypeParam};
 use ast::{VariantPat};
+use check::copies::{Copied, LEAST, by_copies, weigh_item};
 use check::cx::{Cx};
 use check::decl::{Item};
 use check::parts::{Part, Visit, walk};
 use check::read::{is_reserved};
-use check::report::{Checking, Rule, Told, told};
+use check::report::{Checking, Heard, Hears, Report, Rule, Told, again, told};
 use check::show;
 use check::show::{Whom};
 use elab::name;
 use elab::name::{Name};
+use many::{Many};
 use place::{either, nth};
 
 // Region binders are values: a written region names either.
@@ -119,41 +121,61 @@ handler Unit_(
     }
 }
 
-pub fn binders(cx: &mut Cx, p: &Program) with Checking {
-    for i in &p.items {
-        let of = unit_of(cx, i);
-        with Unit_(cx, of, HashMap::new(), Buf::new());
-        match i {
-            ast::Item::Fn(d) => {
-                tparams(&d.tparams);
-                caps(&d.caps);
-                params(&d.params);
-                code(&d.body, d.line)
-            },
-            ast::Item::Extern(d) => {
-                params(&d.params);
-                if let Some(b) = &d.body { code(b, d.line) }
-            },
-            ast::Item::Handler(d) => {
-                tparams(&d.tparams);
-                caps(&d.caps);
-                clauses(&d.clauses);
-                if let Some(b) = &d.finally {
-                    if let Some(c) = &d.finally_cap { bound(c, Space::Cap, d.finally_line) };
-                    code(b, d.finally_line)
-                }
-            },
-            ast::Item::Struct(d) => {
-                tparams(&d.tparams);
-                if let Some(g) = &d.drop {
-                    caps(&g.caps);
-                    code(&g.body, d.line)
-                }
-            },
-            ast::Item::Const(d) => code(&d.body, d.line),
-            ast::Item::Enum(_) | ast::Item::Effect(_) => (),
-            ast::Item::Canon(_) | ast::Item::Limit(_) => (),
-        }
+pub fn binders(cx: &mut Cx, p: &Program) with Many, Lock portable, Alloc portable, Panic, Report {
+    if width() < 2 {
+        for i in &p.items { item(cx, i) };
+        return
+    };
+    for all in by_copies(
+        cx,
+        p.items.len(),
+        LEAST,
+        |k| weigh_item(&p.items[k]),
+        Copied::Declared,
+        |cx, k| {
+            let all: Buf<Heard> = Buf::new();
+            {
+                with Hears(&mut all, 0);
+                item(cx, &p.items[k])
+            };
+            all
+        },
+    ).into_iter() { again(all) }
+}
+
+// Judges those of `i`.
+fn item(cx: &mut Cx, i: &ast::Item) with Checking {
+    with Unit_(cx, unit_of(cx, i), HashMap::new(), Buf::new());
+    match i {
+        ast::Item::Fn(d) => {
+            tparams(&d.tparams);
+            caps(&d.caps);
+            params(&d.params);
+            code(&d.body, d.line)
+        },
+        ast::Item::Extern(d) => {
+            params(&d.params);
+            if let Some(b) = &d.body { code(b, d.line) }
+        },
+        ast::Item::Handler(d) => {
+            tparams(&d.tparams);
+            caps(&d.caps);
+            clauses(&d.clauses);
+            if let Some(b) = &d.finally {
+                if let Some(c) = &d.finally_cap { bound(c, Space::Cap, d.finally_line) };
+                code(b, d.finally_line)
+            }
+        },
+        ast::Item::Struct(d) => {
+            tparams(&d.tparams);
+            if let Some(g) = &d.drop {
+                caps(&g.caps);
+                code(&g.body, d.line)
+            }
+        },
+        ast::Item::Const(d) => code(&d.body, d.line),
+        ast::Item::Enum(_) | ast::Item::Effect(_) => (),
+        ast::Item::Canon(_) | ast::Item::Limit(_) => (),
     }
 }
 

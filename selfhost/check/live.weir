@@ -77,7 +77,7 @@ impl Live {
 
     fn enters(&mut self, t: &Trace, i: InstId) with Alloc, Panic {
         self.insts.insert(usize::from(i.0));
-        if let Some(l) = t.insts[usize::from(i.0)].owner { self.uses(l) }
+        if let Some(l) = t.insts[i.0].owner { self.uses(l) }
     }
 
     // Takes back what row `r` does: from what is live after it to what is before.
@@ -124,7 +124,7 @@ impl Live {
             Through(v, _, _) => self.takes(v),
             Hands(vs) | Raises(_, _, vs) => for &k in rows(lists, vs) { self.takes(k) },
             Calls(k) => {
-                let c = t.calls[usize::from(k)];
+                let c = t.calls[k];
                 // It is held while its arguments are made.
                 if let Callee::Unseen(l) = c.what { self.uses(l) };
                 for &v in rows(lists, c.args) { self.takes(v) };
@@ -151,12 +151,12 @@ impl Live {
                 self.insts.remove(usize::from(i.0));
                 self.ends.remove(usize::from(i.0));
                 self.released.remove(usize::from(i.0));
-                if let Some(c) = t.insts[usize::from(i.0)].cap {
+                if let Some(c) = t.insts[i.0].cap {
                     self.caps.remove(usize::from(c.0));
                     self.backs.remove(usize::from(c.0));
                 };
                 for &v in rows(lists, vs) { self.takes(v) };
-                for &d in rows(&t.deps, t.insts[usize::from(i.0)].given) { self.enters(t, d) }
+                for &d in rows(&t.deps, t.insts[i.0].given) { self.enters(t, d) }
             },
             Enters(i, vs) => {
                 self.enters(t, i);
@@ -182,7 +182,7 @@ impl Live {
                 self.takes(v);
                 for &l in rows(&t.ended, ls) {
                     if origin::is_local(l) {
-                        if more.owners[usize::from(l.0)] { self.uses(l) }
+                        if more.owners[l.0] { self.uses(l) }
                     } else if l != SELF {
                         self.released.insert(usize::from(origin::instance_of(l).0));
                     }
@@ -215,7 +215,6 @@ impl Live {
             },
             Rests(ls) => for &l in rows(&t.ended, ls) { self.uses(l) },
             Settles(_, v) | Forsakes(_, v) | Moves(v) | Breaks(_, v) | Found(v) => self.takes(v),
-            Broke(v, _) => self.makes(v),
             Keeps(_, _) | Drops(_) | Unlocks(_, _) | Runs(_) => (),
             Quits(_) | Turns(_, _) | Dies(_) | Unwinds(_) | Panics(_) => (),
             Flees(_) | Reaches(_) | Lingers(_, _) | Crosses(_) | Given(_, _) => (),
@@ -253,8 +252,8 @@ pub fn after(cx: &Cx, at: &[usize], uses: &Uses) -> Buf<Live> with Alloc, Panic 
         due.push(true)
     };
     for &(a, b) in &t.edges {
-        next[usize::from(a.0)].push(b);
-        last[usize::from(b.0)].push(a)
+        next[a.0].push(b);
+        last[b.0].push(a)
     };
     let more = true;
     while more {
@@ -268,7 +267,7 @@ pub fn after(cx: &Cx, at: &[usize], uses: &Uses) -> Buf<Live> with Alloc, Panic 
             let there = &mut ins[i];
             *there = s;
             for &p in &last[i] {
-                due[usize::from(p.0)] = true;
+                due[p.0] = true;
                 more = true
             }
         }
@@ -306,7 +305,7 @@ pub fn is_made(cx: &Cx, v: ValId, at: usize) -> Bool with Alloc, Panic {
             | Answers(w, _, _)
             | Inner(w, _) => w,
             Resumes(_, _, w) => w,
-            Calls(c) => t.calls[usize::from(c)].out,
+            Calls(c) => t.calls[c].out,
             _ => continue,
         };
         if made != v { continue };
@@ -361,7 +360,7 @@ pub fn holding(cx: &Cx, at: &[usize]) -> Buf<BitSet<usize>> with Alloc, Panic {
         ins.push(replace(&mut start, BitSet::new()));
         due.push(true)
     };
-    for &(a, b) in &t.edges { next[usize::from(a.0)].push(usize::from(b.0)) };
+    for &(a, b) in &t.edges { next[a.0].push(usize::from(b.0)) };
     let more = true;
     while more {
         more = false;
@@ -411,6 +410,6 @@ fn fills(cx: &Cx, s: &mut BitSet<usize>, r: usize) with Alloc, Panic {
 
 fn leaving(next: &Buf<NodeId>, ins: &Buf<Live>) -> Live with Alloc, Panic {
     let s = Live::new();
-    for b in next { s.joins(&ins[usize::from(b.0)]) };
+    for b in next { s.joins(&ins[b.0]) };
     s
 }

@@ -4,10 +4,13 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use check::cx::{Cx};
+use check::decl::{CapParam, FnId};
+use check::entry::{cap, param};
 use check::report::{Checking, Quiet, Rule};
 use check::row::{By, CodeId, Did, Follow, Passed, Taker, supplies_of};
 use check::say_held;
 use check::say_held::{Callback};
+use table::{Span, rows};
 
 // An executor, as the caller of the unit sees it.
 enum Runner: forget copy {
@@ -26,12 +29,64 @@ struct Run: forget copy {
 impl Eq for Runner = DeriveEq;
 impl Eq for Run = DeriveEq;
 
-struct Tasks {
+// Of each unit, its callback parameters that a task runs.
+pub struct Tasks {
     of: Buf<Buf<Run>>,
+}
+
+const OF: &[u8] = b"called in tasks of ";
+const INSIDE: &[u8] = b"called in a task of its own executor";
+
+impl Tasks {
+    // Adds to `out`, the line of callback parameter `p` of unit `u`, whose tasks run it: `caps` are the
+    // unit's.
+    pub fn tells(&self, cx: &Cx, u: usize, p: u32, caps: Span<CapParam>, out: &mut Buf<u8>) with
+        Alloc,
+        Panic,
+    {
+        let own = rows(&cx.prog.caps, caps);
+        let by: Buf<u32> = Buf::new();
+        for r in &self.of[u] { if let (true, Param(c)) = (r.of == p, r.by) { by.push(c) } };
+        by.sort();
+        for &c in &by, i in 0.. {
+            out.extend_from_slice(if i == 0 { b"; " } else { b", " });
+            if i == 0 { out.extend_from_slice(OF) };
+            out.extend_from_slice(cx.names.text(own[usize::from(c)].name))
+        };
+        if self.of[u].contains(&Run { of: p, by: Runner::Inside }) {
+            out.extend_from_slice(b"; ");
+            out.extend_from_slice(INSIDE)
+        }
+    }
+}
+
+// The same of `g`, as its entry says.
+fn said(cx: &Cx, g: FnId) -> Buf<Run> with Alloc, Panic {
+    let out: Buf<Run> = Buf::new();
+    let (caps, params) = (cx.prog.fun(g).caps, cx.prog.fun(g).params);
+    for l in cx.prog.lines(g).lines() {
+        let l = l.strip_prefix(b"callback ") ?? continue;
+        let (p, l) = l.split_once_str(b": ") ?? continue;
+        let of = param(cx, params, p) ?? continue;
+        for part in l.split_str(b"; ") {
+            if part == INSIDE { out.push(Run { of, by: Runner::Inside }) };
+            for c in (part.strip_prefix(OF) ?? continue).split_str(b", ") {
+                out.push(Run { of, by: Runner::Param(cap(cx, caps, c) ?? continue) })
+            }
+        }
+    };
+    out
 }
 
 // Judges every closure that a unit supplies to another whose tasks run it.
 pub fn tasked(cx: &Cx, f: &Follow) with Checking {
+    let t = tasks(cx, f);
+    for u in 0..f.units.len() {
+        judged(cx, f, &t, u);
+    }
+}
+
+pub fn tasks(cx: &Cx, f: &Follow) -> Tasks with Alloc, Panic {
     let t = Tasks { of: Buf::new() };
     for _ in 0..f.units.len() { t.of.push(Buf::new()) };
     let more = true;
@@ -49,9 +104,7 @@ pub fn tasked(cx: &Cx, f: &Follow) with Checking {
             }
         }
     };
-    for u in 0..f.units.len() {
-        judged(cx, f, &t, u);
-    }
+    t
 }
 
 fn judged(cx: &Cx, f: &Follow, t: &Tasks, u: usize) -> Buf<Run> with Checking {
@@ -65,8 +118,8 @@ fn judged(cx: &Cx, f: &Follow, t: &Tasks, u: usize) -> Buf<Run> with Checking {
                 }
             },
             Did::Passes(Taker::Fn(g, caps), i, is) => {
-                let v = f.unit_of(g) ?? continue;
-                for r in &t.of[v] {
+                let known = if let Some(v) = f.unit_of(g) { t.of[v].clone() } else { said(cx, g) };
+                for r in &known {
                     if r.of != i { continue };
                     let by = match r.by {
                         Inside => None,

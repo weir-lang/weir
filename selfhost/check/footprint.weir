@@ -6,7 +6,7 @@ use std::string::{String};
 use ast::{Block, Expr, MatchMode, Mutability};
 use builtin::{Array, Lanes, Op, View};
 use check::cx::{Cx};
-use check::decl::{Item, Param};
+use check::decl::{FnId, Item, Param};
 use check::entry::{ELEMENTS};
 use check::expr::{bare};
 use check::parts::{Part, Visit, walk};
@@ -98,8 +98,7 @@ handler Assigned(
                             self.out.push((x, None))
                         },
                         b => if let Some(Expr::Var(x)) = through(b) {
-                            let x = self.cx.names.of(x.as_bytes());
-                            self.past.push(x)
+                            self.past.push(self.cx.names.of(x.as_bytes()))
                         },
                     },
                     Expr::Field(b, f) => {
@@ -113,10 +112,7 @@ handler Assigned(
                             self.out.push((x, Some(f)))
                         }
                     },
-                    Expr::Var(x) => {
-                        let x = self.cx.names.of(x.as_bytes());
-                        self.bound.push(x)
-                    },
+                    Expr::Var(x) => { self.bound.push(self.cx.names.of(x.as_bytes())) },
                     _ => (),
                 }
             },
@@ -147,19 +143,10 @@ handler Assigned(
                 };
                 self.handed.push((x, f, to, i, lent))
             },
-            Part::Expr(Expr::For(f)) => {
-                let x = self.cx.names.of(f.var.as_bytes());
-                self.bound.push(x)
-            },
-            Part::Expr(Expr::Par(f)) => {
-                let x = self.cx.names.of(f.var.as_bytes());
-                self.bound.push(x)
-            },
+            Part::Expr(Expr::For(f)) => { self.bound.push(self.cx.names.of(f.var.as_bytes())) },
+            Part::Expr(Expr::Par(f)) => { self.bound.push(self.cx.names.of(f.var.as_bytes())) },
             Part::Expr(Expr::Closure(c)) => {
-                for q in &c.params {
-                    let x = self.cx.names.of(q.name.as_bytes());
-                    self.bound.push(x)
-                }
+                for q in &c.params { self.bound.push(self.cx.names.of(q.name.as_bytes())) }
             },
             Part::Expr(Expr::Match(m, on, arms)) => {
                 let held: Buf<(Name, Option<Name>)> = Buf::new();
@@ -247,9 +234,10 @@ fn through(p: &Expr) -> Option<&Expr> {
     }
 }
 
-// The names of a body: which are its `&mut` parameters, which it binds, and to what.
+// The names of a body: which are its `&mut` parameters, which it binds, and to what, by name.
 struct Names {
     borrowed: Buf<(Name, u32)>,
+    // Both by their names.
     bound: Buf<Name>,
     alias: Buf<Alias>,
 }
@@ -267,8 +255,9 @@ impl Names {
         left.push(x);
         while let Some(x) = left.pop() {
             if !met.insert(x) { continue };
-            for a in &self.alias {
-                if a.name != x { continue };
+            let from = self.alias.partition_point(|a| a.name.0 < x.0);
+            for a in &self.alias[from..] {
+                if a.name != x { break };
                 if let Some(i) = self.number(a.of) { out.push((i, true)) };
                 left.push(a.of)
             }
@@ -301,6 +290,8 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
         walk(Part::Block(b), 0, 0)
     };
     let out: Buf<Write> = Buf::new();
+    alias.sort_by_key(|a| a.name.0);
+    bound.sort_unstable_by_key(|n| n.0);
     let names = Names { borrowed, bound, alias };
     for &(x, field, to, at, lent) in &handed {
         // What a callback does with it is not known.
@@ -357,9 +348,7 @@ fn takes_mut(cx: &Cx, to: Name, at: u32) -> Bool {
 
 // `w`, a write through one of `ps`: one through a view is of the elements, for its length is its own.
 fn seen(cx: &mut Cx, ps: Span<Param>, w: Write) -> Write with Alloc, Panic {
-    let Ty::Borrow(_, t) = cx.ty(rows(&cx.prog.params, ps)[usize::from(w.param)].ty) else {
-        return w
-    };
+    let Ty::Borrow(_, t) = cx.ty(rows(&cx.prog.params, ps)[w.param].ty) else { return w };
     if !(cx.ty(t) is Ty::Slice(_)) { return w };
     Write { field: Some(cx.names.of(ELEMENTS)), ..w }
 }
@@ -374,17 +363,27 @@ fn is_in(w: Write, ms: &[Write]) -> Bool {
 // Adds to each function what those it hands its parameters on to write there, once all are read.
 pub fn spreads(cx: &mut Cx) with Alloc, Panic {
     let hands = replace(&mut cx.hands, Buf::new());
+    // By hand, the function it is to and where the writes of that one were when it was last gone over:
+    // those that learnt nothing since have nothing new for it.
+    let last: Buf<(Option<FnId>, Option<(u32, u32)>)> = Buf::with_capacity(hands.len());
+    for h in &hands {
+        let to = if let Some(Item::Fn(to)) = cx.item(h.to) { Some(to) } else { None };
+        last.push((to, None))
+    };
     let news = !hands.is_empty();
     while news {
         news = false;
-        for h in &hands {
+        for h in &hands, (to, was) in &mut last {
             let by = cx.prog.fns[h.by];
             // What std publishes is all of it.
             if by.entry.is_some() { continue };
             let more: Buf<Write> = Buf::new();
-            let writes = if let Some(Item::Fn(to)) = cx.item(h.to) {
-                rows(&cx.prog.writes, cx.prog.fun(to).writes)
+            let writes = if let Some(to) = *to {
+                let s = cx.prog.fun(to).writes;
+                if replace(was, Some((s.at, s.len))) == Some((s.at, s.len)) { continue };
+                rows(&cx.prog.writes, s)
             } else {
+                if replace(was, Some((0, 0))).is_some() { continue };
                 // A built-in, or a closure.
                 if h.lent { more.push(Write { param: h.param, field: h.field, whole: false }) };
                 &[]

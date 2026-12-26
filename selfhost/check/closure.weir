@@ -91,6 +91,11 @@ pub fn boxed(cx: &mut Cx, d: &DynExpr, _want: Option<TyId>) -> TyId with Checkin
         };
         if !d.holds && cx.borrows(t) { tells(Rule::Dyn, at, || say_dyn::holds(cx, l)) }
     };
+    // Its storage is asked for once what it takes is in it.
+    let act = cx.row.next_act();
+    row::uses(cx, &d.cap);
+    cx.row.note(Did::Room, at);
+    edge::follows(cx, act, &[]);
     let Some(r) = g.region else { return ERROR };
     cx.types.of(Ty::Dyn(r, d.mutability, d.holds, sig))
 }
@@ -221,8 +226,7 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with C
         } else {
             t
         };
-        let l = cx.local(n, t, Code::None);
-        carry::takes(cx, l, count(i));
+        carry::takes(cx, cx.local(n, t, Code::None), count(i));
     };
     cx.at = line;
     cx.here.body.ret = f.ret;
@@ -265,7 +269,7 @@ fn moved(
     let id = cx.local(n, l.ty, l.code);
     cx.at = line;
     carry::takes_over(cx, id, from);
-    cx.locals[usize::from(id.0)].region = l.region;
+    cx.locals[id.0].region = l.region;
     origin::moves(cx, v, id);
     if kept.contains(&n) && !cx.is_copy(l.ty) {
         cx.here.flow.ends(id)
@@ -299,7 +303,7 @@ pub fn guard(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Guarded with Checki
     let named = replace(&mut cx.here.named, outer) ?? Buf::new();
     if let Some(ls) = &mut cx.here.named { ls.extend_from_slice(&named) };
     // Its own locals are none of the code around it.
-    named.retain(|&l| !is_local(l) || usize::from(l.0) < inner);
+    named.retain(|&(l, _)| !is_local(l) || usize::from(l.0) < inner);
     Guarded::new(named, &before, left)
 }
 
@@ -310,7 +314,6 @@ fn runs(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Option<Flow> with Checki
             let (around, late) = (flow::fork(cx), cx.here.late.len());
             cx.here.dead = false;
             origin::follows(cx, origin::at(cx));
-            flow::cuts(cx);
             let outer = replace(&mut cx.here.body.guard, Some(cx.here.body.loops.len()));
             let t = block(cx, b, None);
             // Which acts take it there is known once what it guards is judged.
@@ -341,7 +344,6 @@ fn runs(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Option<Flow> with Checki
             // The type's consumer takes it, on the path that is cut alone.
             let (around, late) = (flow::fork(cx), cx.here.late.len());
             origin::follows(cx, origin::at(cx));
-            flow::cuts(cx);
             if let Some((f, caps)) = &by {
                 let outer = replace(&mut cx.here.body.guard, Some(cx.here.body.loops.len()));
                 origin::consumed(cx, *f, l, caps);
@@ -367,14 +369,16 @@ pub fn code_of(cx: &mut Cx, e: &Expr) -> Code with Alloc, Panic {
         },
         // What these compute names no one code (W-FnValue clause 3).
         Expr::Field(_, _) | Expr::ReflectField(_, _) | Expr::Deref(_, _) => Code::None,
-        Expr::Call(_) | Expr::Perform(_) | Expr::If(_) | Expr::Match(_, _, _) => Code::None,
+        Expr::Call(_) | Expr::Perform(_) | Expr::If(_) | Expr::Match(_, _, _) | Expr::Loop(_) => {
+            Code::None
+        },
         Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => tail(cx, b),
         // Where a clause's value may be the `with`'s, no one code is.
         Expr::With(w) => {
             let n = cx.names.of(w.handler.as_bytes());
             if let Some(Item::Handler(h)) = cx.item(n) {
-                if let Answer::Fixed(t, _) = cx.answers[usize::from(h.0)] {
-                    if cx.ty(t) is Ty::Fn(_) { return Code::None }
+                if let Answer::Fixed(t, _) = cx.answers[h.0] && cx.ty(t) is Ty::Fn(_) {
+                    return Code::None
                 }
             };
             tail(cx, &w.body)
@@ -391,8 +395,13 @@ pub fn code_of(cx: &mut Cx, e: &Expr) -> Code with Alloc, Panic {
 // What code the value of `b` is: a closure's of its own, a callback being passed on only by name.
 fn tail(cx: &mut Cx, b: &Block) -> Code with Alloc, Panic {
     let Some(e) = &b.tail else { return Code::Literal };
-    if let Expr::Var(n) = bare(e) {
-        for s in &b.stmts { if let Stmt::Let(l) = s { if l.name == *n { return Code::Literal } } }
+    let e: &Expr = e;
+    let i = b.stmts.len();
+    // A name that the block binds is what it is bound to there.
+    while 0 < i {
+        i -= 1;
+        let Expr::Var(n) = bare(e) else { break };
+        if let Stmt::Let(l) = &b.stmts[i] { if l.name == *n { e = &l.init } }
     };
     if code_of(cx, e) is Code::Literal { Code::Literal } else { Code::None }
 }

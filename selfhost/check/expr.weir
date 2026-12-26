@@ -132,6 +132,7 @@ pub fn expect_at(cx: &mut Cx, line: u32, want: TyId, got: TyId) with Checking {
         } else {
             false
         };
+        let marked = marked_apart(cx, want, got) ?? "";
         tells(Rule::Type, line, || {
             let (want, got) = (show::ty(cx, want), show::ty(cx, got));
             if shared {
@@ -143,9 +144,24 @@ pub fn expect_at(cx: &mut Cx, line: u32, want: TyId, got: TyId) with Checking {
                     &to,
                 )
             } else {
-                told(f"expected `{want}`, found `{got}`")
+                told(f"expected `{want}`, found `{got}`{marked}")
             }
         })
+    }
+}
+
+// What to write where a box marked `+ &` stands for an unmarked one or the other way (R-Dyn clause 9).
+fn marked_apart(cx: &Cx, want: TyId, got: TyId) -> Option<Str> with Panic {
+    match (cx.ty(want), cx.ty(got)) {
+        (Ty::Borrow(m, w), Ty::Borrow(n, g)) if m == n => marked_apart(cx, w, g),
+        (Ty::Dyn(r, m, w, f), Ty::Dyn(s, n, g, h)) if r == s && m == n && w != g && f == h => Some(
+            if g {
+                "; a box marked `+ &` may hold borrows, where the type expected holds none (R-Dyn clause 9): if the closure captures no borrow, drop `+ &` from the box's type; if it does, write `+ &` on the type expected too"
+            } else {
+                "; an unmarked box is not one marked `+ &`, and neither converts to the other (R-Dyn clause 9): write `+ &` where the box's type is first written (the function returning it, the `let` or the field), or drop it from the type expected"
+            },
+        ),
+        _ => None,
     }
 }
 
@@ -477,16 +493,14 @@ fn bound(cx: &mut Cx, l: &ast::LetStmt) with Checking, Refuse {
     if code is Code::Literal { prove::codes(cx, id, &l.init) };
     cx.here.throws.retain(|x| x.0 != id);
     if bare(&l.init) is Expr::Closure(_) {
-        cx.locals[usize::from(id.0)].endless = cx.endless;
+        cx.locals[id.0].endless = cx.endless;
         let threw = replace(&mut cx.here.threw, Buf::new());
         if cx.endless { for &c in &threw { cx.here.throws.push((id, c)) } }
     };
     row::binds(cx, id, &l.init, at);
-    if let Some(t) = &l.ty {
-        if let Some(a) = envelope(cx, t) { row::meets(cx, id, &l.init, at, a) }
-    };
+    if let Some(t) = &l.ty && let Some(a) = envelope(cx, t) { row::meets(cx, id, &l.init, at, a) };
     // A value that holds its home's owner owns that region (R-Home clause 15).
-    if let Ty::Named(d, Some(home), _) = cx.ty(t) {
-        if cx.prog.data(d).owned { cx.locals[usize::from(id.0)].region = Some(home) }
+    if let Ty::Named(d, Some(home), _) = cx.ty(t) && cx.prog.data(d).owned {
+        cx.locals[id.0].region = Some(home)
     }
 }

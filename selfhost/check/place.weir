@@ -195,26 +195,30 @@ pub fn read(cx: &mut Cx, e: &Expr) -> TyId with Checking, Refuse {
     } else if let Some(l) = s.root {
         flow::takes(cx, l)
     } else {
-        // A clause's state outlives the clause.
-        if cx.is_linear(s.ty) {
-            tells(
-                Rule::Linear,
-                cx.at,
-                || told(
-                    f"linear `{show::place(e)}: {show::ty(cx, s.ty)}` cannot move out of handler state in a clause; the state outlives the clause",
-                ),
-            )
-        } else {
-            tells(
-                Rule::Move,
-                cx.at,
-                || told(
-                    f"`{show::place(e)}: {show::ty(cx, s.ty)}` cannot move out of handler state in a clause; borrow it",
-                ),
-            )
-        }
+        outlives(cx, e, s.ty)
     };
     s.ty
+}
+
+// Reports that a clause takes `e`, a field of its state, of type `t`: the state outlives the clause.
+fn outlives(cx: &mut Cx, e: &Expr, t: TyId) with Checking {
+    if cx.is_linear(t) {
+        tells(
+            Rule::Linear,
+            cx.at,
+            || told(
+                f"linear `{show::place(e)}: {show::ty(cx, t)}` cannot move out of handler state in a clause; the state outlives the clause",
+            ),
+        )
+    } else {
+        tells(
+            Rule::Move,
+            cx.at,
+            || told(
+                f"`{show::place(e)}: {show::ty(cx, t)}` cannot move out of handler state in a clause; borrow it",
+            ),
+        )
+    }
 }
 
 // Reports a move out of the place `e`, at `s`, which keeps what it holds.
@@ -278,11 +282,12 @@ fn taken_apart(cx: &Cx, d: DataId, f: &String, from: &String) -> String with All
 
 const NODE_MOVE: Str = "a `Gen` node's non-`copy` contents stay in it: read a `copy` field in place, or take the node with `gen_free`";
 
-// The type of the place `e`, which must hold a value though none is read of it. An owner that moved
-// took its region along, which is R-Escape's.
+// The type of the place `e`, which must hold a value though none is read of it. A local's owner that
+// moved took its region along, which is R-Owner's.
 pub fn place(cx: &mut Cx, e: &Expr) -> TyId with Checking, Refuse {
     let s = walk(cx, e);
-    if !(cx.ty(cx.types.stripped(s.ty)) is Ty::Owner(_, _, _)) { reaches(cx, s) };
+    let owns = cx.ty(cx.types.stripped(s.ty)) is Ty::Owner(_, _, _);
+    if !owns || local(cx, e).is_none() { reaches(cx, s) };
     s.ty
 }
 
@@ -317,14 +322,12 @@ fn may_write(cx: &mut Cx, p: &Expr) with Checking {
 // Operand `e` of a built-in. One that writes an `&mut` operand and hands none back may be given
 // storage a handle reaches; where its result may hold one, `lent` judges the operand too.
 pub fn operand(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with Checking, Refuse {
-    if let Expr::Borrow(m, p) = bare(e) {
-        if !is_static(cx, p) {
-            let at = replace(&mut cx.at, line_of(cx, e));
-            if *m is Mutability::Mut { may_write(cx, p) };
-            let t = lent_to(cx, *m, p, To::Builtin);
-            cx.at = at;
-            return cx.types.borrow(*m, t)
-        }
+    if let Expr::Borrow(m, p) = bare(e) && !is_static(cx, p) {
+        let at = replace(&mut cx.at, line_of(cx, e));
+        if *m is Mutability::Mut { may_write(cx, p) };
+        let t = lent_to(cx, *m, p, To::Builtin);
+        cx.at = at;
+        return cx.types.borrow(*m, t)
     };
     expr(cx, e, want)
 }
@@ -347,15 +350,23 @@ pub fn local(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
     Some(l)
 }
 
-// Ends the value of the local or the field of `self` that `e`, already read, names: that it is gone
-// was reported there. A clause's state is not its to end.
-pub fn consumed(cx: &mut Cx, e: &Expr) with Alloc, Panic {
-    let l = if let Some(f) = of_self(cx, e) { flow::field_of(cx, f) } else { local(cx, e) };
+// Ends the value of the local or the field of `self` that `e`, already read, of type `t`, names: that it
+// is gone was reported there. A clause's state is not its to end.
+pub fn consumed(cx: &mut Cx, e: &Expr, t: TyId) with Checking {
+    let l = if let Some(f) = of_self(cx, e) {
+        let l = flow::field_of(cx, f);
+        if l.is_none() && !cx.types.has_error(t) { outlives(cx, e, t) };
+        l
+    } else {
+        local(cx, e)
+    };
     if let Some(l) = l {
         if !cx.here.flow.is_gone(l) {
+            let at = replace(&mut cx.at, line_of(cx, e));
             flow::consumes(cx, l);
+            cx.at = at
         };
-        cx.locals[usize::from(l.0)].moved = cx.at
+        cx.locals[l.0].moved = cx.at
     }
 }
 
@@ -450,17 +461,15 @@ pub fn assign(cx: &mut Cx, p: &Expr, v: &Expr) -> TyId with Checking, Refuse {
         )
     };
     // A value of a field binder's type outlives its iteration there (W-FieldLoop clause 2).
-    if let Some(f) = field_named(cx, got) {
-        if field_named(cx, to.ty).is_none() {
-            tells(
-                Rule::FieldLoop,
-                cx.at,
-                || told(
-                    f"a `{show::ty(cx, got)}` stored in a `{show::ty(cx, to.ty)}` outlives this iteration of the loop over `{show::text(cx, f)}`, whose field type it names",
-                ),
-            );
-            return UNIT
-        }
+    if let Some(f) = field_named(cx, got) && field_named(cx, to.ty).is_none() {
+        tells(
+            Rule::FieldLoop,
+            cx.at,
+            || told(
+                f"a `{show::ty(cx, got)}` stored in a `{show::ty(cx, to.ty)}` outlives this iteration of the loop over `{show::text(cx, f)}`, whose field type it names",
+            ),
+        );
+        return UNIT
     };
     let line = line_of(cx, v);
     if !fits_home(cx, to, got) {
@@ -745,7 +754,10 @@ fn walk(cx: &mut Cx, e: &Expr) -> Spot with Checking, Refuse {
         Expr::Field(b, f) => {
             if let Some(f) = of_self(cx, e) {
                 let root = flow::field_of(cx, f);
-                if !(cx.here.self_ is Self_::None) { origin::field(cx, f) };
+                if !(cx.here.self_ is Self_::None) {
+                    if let Some(b) = &mut cx.here.boxing { b.meets(Reached::Itself) };
+                    origin::field(cx, f)
+                };
                 match cx.here.self_ {
                     None => (),
                     State(h, shared) => {
@@ -770,10 +782,7 @@ fn walk(cx: &mut Cx, e: &Expr) -> Spot with Checking, Refuse {
             let s = walk(cx, b);
             reflected(cx, b, s, f)
         },
-        Expr::Deref(b, caps) => {
-            let s = walk(cx, b);
-            pointed(cx, s, caps)
-        },
+        Expr::Deref(b, caps) => { pointed(cx, walk(cx, b), caps) },
         _ => Spot { ty: expr(cx, e, None), way: Way::Temporary, ..LOST },
     }
 }
@@ -940,7 +949,7 @@ fn reflected(cx: &mut Cx, b: &Expr, s: Spot, f: Name) -> Spot with Checking {
         },
         Fields(of, p) => (of, p),
         Payload(v, p) => {
-            let Domain::Variants(of) = cx.binders[usize::from(v.0)].1 else { return LOST };
+            let Domain::Variants(of) = cx.binders[v.0].1 else { return LOST };
             if !is_view(cx, b, v) {
                 return lost(
                     Rule::FieldLoop,
@@ -1154,8 +1163,7 @@ fn lent_to(cx: &mut Cx, m: Mutability, p: &Expr, to: To) -> TyId with Checking, 
     };
     // The code it is lent to could break the invariant unseen.
     if let (Mutability::Mut, Some(d), Expr::Field(_, f)) = (m, s.bounded, bare(p)) {
-        let f = cx.names.of(f.as_bytes());
-        invariant::lent(cx, d, f)
+        invariant::lent(cx, d, cx.names.of(f.as_bytes()))
     };
     if !(s.way is Way::Temporary) {
         origin::lent(cx, m, p, s.ty);
@@ -1228,16 +1236,14 @@ fn static_(cx: &mut Cx, m: Mutability, e: &Expr, want: Option<TyId>) -> TyId wit
                 f"`&mut` of a constant, whose static every borrow reads: bind it to a local first (`let x = …; &mut x`)",
             ),
         )
-    } else if !is_empty_array(cx, e) {
-        if let Some(t) = cx.unfrozen(t) {
-            tells(
-                Rule::Type,
-                cx.at,
-                || told(
-                    f"only places can be borrowed, and constants of a frozen type (`{show::ty(cx, t)}` is not): bind it to a local first",
-                ),
-            )
-        }
+    } else if !is_empty_array(cx, e) && let Some(t) = cx.unfrozen(t) {
+        tells(
+            Rule::Type,
+            cx.at,
+            || told(
+                f"only places can be borrowed, and constants of a frozen type (`{show::ty(cx, t)}` is not): bind it to a local first",
+            ),
+        )
     };
     t
 }

@@ -54,9 +54,7 @@ pub fn is_tied(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
 
 // Reports `e`, an operand that is not judged, where it names the clause's `held(g)` parameter.
 pub fn strays(cx: &mut Cx, e: &Expr) with Checking {
-    if is_tied(cx, e) {
-        if let Some(l) = local(cx, e) { misused(line_of(cx, e), cx.local_of(l).code) }
-    }
+    if is_tied(cx, e) && let Some(l) = local(cx, e) { misused(line_of(cx, e), cx.local_of(l).code) }
 }
 
 // A use of local `l` but as what takes it: a parameter kept past its perform is only made a task, a
@@ -161,7 +159,7 @@ pub fn task(cx: &mut Cx, group: Option<&Expr>, f: &Expr) -> Taken with Checking 
     // Though each branch may not, none of it is left past them.
     if cx.here.body.forked.is_some() { cx.here.flow.ends(l) };
     cx.at = at;
-    cx.locals[usize::from(l.0)].moved = NOWHERE;
+    cx.locals[l.0].moved = NOWHERE;
     By(l)
 }
 
@@ -193,7 +191,7 @@ pub fn ended(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
 
 // Reads local `l` as code `c`; what it was.
 pub fn recode(cx: &mut Cx, l: LocalId, c: Code) -> Code with Panic {
-    replace(&mut cx.locals[usize::from(l.0)].code, c)
+    replace(&mut cx.locals[l.0].code, c)
 }
 
 // Judges what the perform of `o` on `c` hands over: a `held` argument is a closure literal, or a
@@ -207,23 +205,21 @@ pub fn handed(cx: &mut Cx, c: Cap, o: Op, es: &Buf<Expr>) -> (Buf<LocalId>, Buf<
     for e in es, i in 0.. {
         let q = rows(&cx.prog.params, o.params).get(i).copied();
         let l = local(cx, e);
-        if let Some(l) = l {
-            if cx.local_of(l).code is Code::Held {
-                if c.from is Source::Param(_) { cx.here.forwards = true };
-                let ok = if let Some(q) = q { forwards(cx, c, o, q, es) } else { false };
-                if !ok {
-                    tells(
-                        Rule::Held,
-                        line_of(cx, e),
-                        || told(
-                            "a `held` parameter is forwarded only as the `held(g)` argument of a perform on a capability of this handler's Δ_inst whose group argument is `&self.g`, `g` a `Group` field, directly in a clause of a `cross` handler: there the task is still its perform site's, held until this handler's `with` ends",
-                        ),
-                    )
-                };
-                passed.push(l);
-                to.push(Handed::Plain);
-                continue
-            }
+        if let Some(l) = l && cx.local_of(l).code is Code::Held {
+            if c.from is Source::Param(_) { cx.here.forwards = true };
+            let ok = if let Some(q) = q { forwards(cx, c, o, q, es) } else { false };
+            if !ok {
+                tells(
+                    Rule::Held,
+                    line_of(cx, e),
+                    || told(
+                        "a `held` parameter is forwarded only as the `held(g)` argument of a perform on a capability of this handler's Δ_inst whose group argument is `&self.g`, `g` a `Group` field, directly in a clause of a `cross` handler: there the task is still its perform site's, held until this handler's `with` ends",
+                    ),
+                )
+            };
+            passed.push(l);
+            to.push(Handed::Plain);
+            continue
         };
         let held = if let Some(q) = q { !(q.held is Held::No) } else { false };
         if held && !is_literal(e) {

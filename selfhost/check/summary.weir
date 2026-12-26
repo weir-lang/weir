@@ -9,6 +9,7 @@ use std::cmp::{DeriveEq, Eq};
 use ast::{BoundAttr, Kind, Recv};
 use check::cx::{CapId, Cx};
 use check::decl::{CapParam, FnId, HandlerId, Param, count};
+use check::droprow::{ended_in};
 use check::entry::{cap};
 use check::rerun::{Rerun};
 use check::nature::{Nature};
@@ -257,7 +258,7 @@ impl Summaries {
     fn reserved(&self, cx: &mut Cx, f: &Follow, u: usize, out: &mut Summary) with Alloc, Panic {
         let caps = f.caps_of(cx, u);
         for i in 0..caps.len {
-            if !rows(&cx.prog.caps, caps)[usize::from(i)].reserve { continue };
+            if !rows(&cx.prog.caps, caps)[i].reserve { continue };
             let Some(t) = cap_at(cx, caps, i) else { continue };
             let ops = ops_of(cx, t.effect);
             if !ops.is_empty() { self.enters(cx, f, u, By::Param(i), None, &mut out.sched) };
@@ -379,13 +380,25 @@ impl Summaries {
                 let caps = Buf::from_slice(supplies_of(cx, caps));
                 for &b in &caps { self.enters(cx, f, u, b, None, out) };
                 if let Some(at) = cx.prog.fun(g).entry {
-                    self.supplied(cx, f, u, &self.published[usize::from(at)].sched, &caps, out)
+                    self.supplied(cx, f, u, &self.published[at].sched, &caps, out)
                 }
             },
             // Code that is known by its type alone may perform on what it is given.
             Did::Into(_, caps, _, _) | Did::Canon(_, caps) | Did::Supplies(_, caps, _) => {
                 let caps = Buf::from_slice(supplies_of(cx, caps));
                 for &b in &caps { self.enters(cx, f, u, b, None, out) }
+            },
+            // The glue of a type not known runs on what its `drops` names.
+            Did::Ends(t, _) => {
+                let own = f.caps_of(cx, u);
+                for &p in &ended_in(cx, t) {
+                    let ns = cx.prog.tparam(p).drops ?? continue;
+                    for i in 0..own.count() {
+                        let n = rows(&cx.prog.caps, own)[i].name;
+                        if !rows(&cx.prog.names, ns).contains(&n) { continue };
+                        self.enters(cx, f, u, By::Param(count(i)), None, out)
+                    }
+                }
             },
             _ => (),
         };
@@ -401,11 +414,9 @@ impl Summaries {
         Alloc,
         Panic,
     {
-        if let Did::Call(g, caps) = a.did {
-            if let Some(at) = cx.prog.fun(g).entry {
-                let caps = Buf::from_slice(supplies_of(cx, caps));
-                self.passes(cx, f, u, &self.published[usize::from(at)], &caps, out)
-            }
+        if let Did::Call(g, caps) = a.did && let Some(at) = cx.prog.fun(g).entry {
+            let caps = Buf::from_slice(supplies_of(cx, caps));
+            self.passes(cx, f, u, &self.published[at], &caps, out)
         };
         if a.did is Did::Call(_, _) | Did::Ends(_, _) {
             for (v, caps) in f.supplied(cx, a) {
@@ -561,7 +572,7 @@ impl Summaries {
 // Whether unit `v`, a clause or another's, runs where a `with` of its handler ends or is left.
 fn runs_past(cx: &Cx, f: &Follow, v: usize) -> Bool with Panic {
     let Unit_::Clause(h, k) = f.units[v].is else { return true };
-    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
+    let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
     c.kind is Kind::Raise | Kind::Linear | Kind::Once
 }
 
@@ -603,14 +614,14 @@ fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) with Alloc,
                 // A unit's parameters are its first locals.
                 Did::Supplies(Some(l), caps, _) if l.0 == g => for &b in supplies_of(cx, caps) {
                     let By::Param(c) = b else { continue };
-                    if let Some(c) = given[k][usize::from(c)] { to.push(c) }
+                    if let Some(c) = given[k][c] { to.push(c) }
                 },
                 Did::Passes(Taker::Fn(h, caps), i, Passed::Param(j)) => {
                     let v = f.unit_of(h) ?? continue;
                     if j != g || left.contains(&(v, i)) { continue };
                     let of: Buf<Option<u32>> = Buf::new();
                     for &b in supplies_of(cx, caps) {
-                        of.push(if let By::Param(c) = b { given[k][usize::from(c)] } else { None })
+                        of.push(if let By::Param(c) = b { given[k][c] } else { None })
                     };
                     left.push((v, i));
                     given.push(of)

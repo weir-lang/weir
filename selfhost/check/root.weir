@@ -4,15 +4,17 @@ use std::buf::{Buf};
 use std::string::{String};
 use ast;
 use ast::{Expr, Foreign, Kind, Program};
+use check::copies::{Copied, LEAST, by_copies, weigh_item};
 use check::cx::{Cx};
 use check::decl::{Effect, EffectAt, Fn, Handler, HandlerId, Item};
 use check::known::{reserved, root};
 use check::parts::{Part, Visit, bodies};
-use check::report::{Checking, Rule, Told, told};
+use check::report::{Checking, Heard, Hears, Report, Rule, Told, again, told};
 use check::show;
 use check::types::{STR, UNIT};
 use elab::name;
 use elab::name::{Name};
+use many::{Many};
 use print_ty::{kind_name};
 use place::{either};
 use table::{rows};
@@ -196,23 +198,48 @@ fn alike(a: Handler, b: Handler) -> Bool {
 }
 
 // Judges that no code of `p` installs a linked handler, nor a `canon` names one (clause 6).
-pub fn uninstalled(cx: &mut Cx, p: &Program) with Checking {
+pub fn uninstalled(cx: &mut Cx, p: &Program) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Report,
+{
     if cx.prog.handlers.iter().all(|h| h.foreign != Some(Foreign::Link)) { return };
-    for i in &p.items {
-        if let ast::Item::Canon(d) = i {
-            if is_linked(cx, &d.handler) {
-                tells(
-                    Rule::Root,
-                    d.line,
-                    || told(
-                        f"`{d.handler}` is a `link` handler, which only the root installs, so no `canon` names it",
-                    ),
-                )
-            }
-        };
-        with Installs(cx);
-        bodies(i)
-    }
+    if width() < 2 {
+        for i in &p.items { unlinked(cx, i) };
+        return
+    };
+    for all in by_copies(
+        cx,
+        p.items.len(),
+        LEAST,
+        |k| weigh_item(&p.items[k]),
+        Copied::Declared,
+        |cx, k| {
+            let all: Buf<Heard> = Buf::new();
+            {
+                with Hears(&mut all, 0);
+                unlinked(cx, &p.items[k])
+            };
+            all
+        },
+    ).into_iter() { again(all) }
+}
+
+// Judges `i` alone.
+fn unlinked(cx: &mut Cx, i: &ast::Item) with Checking {
+    if let ast::Item::Canon(d) = i && is_linked(cx, &d.handler) {
+        tells(
+            Rule::Root,
+            d.line,
+            || told(
+                f"`{d.handler}` is a `link` handler, which only the root installs, so no `canon` names it",
+            ),
+        )
+    };
+    with Installs(cx);
+    bodies(i)
 }
 
 handler Installs(cx: &mut Cx) for Visit with Checking {

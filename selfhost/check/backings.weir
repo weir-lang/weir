@@ -195,7 +195,7 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Backs) with Alloc, P
     // One that no row runs is of code judged for what it would do, whose capabilities are gone.
     for r in &cx.here.trace.rows {
         let Act::Calls(k) = r.act else { continue };
-        let Callee::Op(i, _) = cx.here.trace.calls[usize::from(k)].what else { continue };
+        let Callee::Op(i, _) = cx.here.trace.calls[k].what else { continue };
         let Canonical(e) = by_of(cx, i) else { continue };
         if b.canons.iter().any(|x| x.0 == e) { continue };
         for &d in supplies_of(cx, f.given_canon(cx.here.row, e)) {
@@ -338,13 +338,12 @@ fn holds(cx: &mut Cx, s: &Nodes, out: ValId, vs: &[ValId], given: &mut Buf<(Node
 fn performed(
     cx: &mut Cx,
     s: &Nodes,
-    by: (InstId, Name),
+    (i, op): (InstId, Name),
     out: ValId,
     vs: &[ValId],
     given: &mut Buf<(Node, u32)>,
 ) with Alloc, Panic {
-    let (i, op) = by;
-    let of = cx.here.trace.insts[usize::from(i.0)].of ?? return;
+    let of = cx.here.trace.insts[i.0].of ?? return;
     let o = cx.prog.op(of.effect, op) ?? return;
     if !is_unlent(cx, of.effect, o) { return holds(cx, s, out, vs, given) };
     if out == NONE || !cx.borrows(cx.here.trace.val(out).0) { return };
@@ -373,7 +372,7 @@ fn answers(cx: &Cx, v: ValId, s: &Nodes, b: &mut Backs) with Alloc, Panic {
 }
 
 fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc, Panic {
-    let c = cx.here.trace.calls[usize::from(k)];
+    let c = cx.here.trace.calls[k];
     let under: Buf<u32> = Buf::new();
     for &((from, to), p) in &b.held { if from <= act && act < to { once(&mut under, p) } };
     let within: Buf<Through> = Buf::new();
@@ -392,7 +391,7 @@ fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc,
                 )
             };
             for &v in &vs, i in 0u32.. {
-                let ps = reached[usize::from(i)].clone();
+                let ps = reached[i].clone();
                 // What the callee stores by it is there as its own code runs (R-Store clause 5).
                 if !ps.is_empty() && keeps_in(cx, g, usize::from(i), v) {
                     for of in &reached, &w in &vs {
@@ -505,7 +504,7 @@ fn behind(cx: &Cx, s: &Nodes, n: Node, given: &Buf<(Node, u32)>) -> Buf<u32> wit
     let of: Buf<Node> = Buf::new();
     of.push(n);
     for &o in &s.reach(cx, n) {
-        if let Node::Behind(l) = o.node { if let Some(p) = place_of(cx, l) { once(&mut out, p) } };
+        if let Node::Behind(l) = o.node && let Some(p) = place_of(cx, l) { once(&mut out, p) };
         of.push(o.node)
     };
     for &(n, p) in given { if of.contains(&n) { once(&mut out, p) } };
@@ -717,7 +716,7 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Backs, destroyed: &HashSet<ParamI
         let ps: Buf<Param> = Buf::from_slice(rows(&cx.prog.params, cx.prog.fun(g).params));
         let enters = replace(&mut b.units[u].enters, Buf::new());
         for &p in &enters {
-            let t = ps[usize::from(p)].ty;
+            let t = ps[p].ty;
             let says = known.get(&t).copied() ?? {
                 let is = is_told(cx, t, destroyed);
                 known.insert(t, is);
@@ -726,7 +725,7 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Backs, destroyed: &HashSet<ParamI
             if says { b.units[u].enters.push(p) }
         };
         // Nothing is hidden by a parameter of no type parameter's type, whatever a callee has it for.
-        b.units[u].loans.retain(|l| cx.types.has_params(ps[usize::from(l.1)].ty))
+        b.units[u].loans.retain(|l| cx.types.has_params(ps[l.1].ty))
     }
 }
 
@@ -757,7 +756,7 @@ fn tells(
     if f.unit_of(g).is_none() { return true };
     // What a closure's parameter reaches is the unit's to say, by those that `stands` has for it.
     if p >= CLOSURE { return false };
-    let t = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(p)].ty;
+    let t = rows(&cx.prog.params, cx.prog.fun(g).params)[p].ty;
     known.get(&t).copied() ?? {
         let is = carries(cx, t).held || is_told(cx, t, destroyed);
         known.insert(t, is);
@@ -794,7 +793,7 @@ fn done(cx: &Cx, f: &Follow, b: &Backs, g: FnId) -> Back with Alloc, Panic {
         } else if let Some(l) = l.strip_prefix(b"loan of ") {
             let (c, p) = l.split_once_str(b" across the backing of ") ?? continue;
             let p = param(p) ?? continue;
-            let hides = cx.types.has_params(rows(&cx.prog.params, row.params)[usize::from(p)].ty);
+            let hides = cx.types.has_params(rows(&cx.prog.params, row.params)[p].ty);
             for k in rows(&cx.prog.caps, row.caps), i in 0u32.. {
                 if cx.names.text(k.name) != c { continue };
                 if hides { loans.push((i, p)) } else { under.push((i, p)) }
@@ -806,7 +805,7 @@ fn done(cx: &Cx, f: &Follow, b: &Backs, g: FnId) -> Back with Alloc, Panic {
             let (_, l) = l.split_once_str(b"; holds ") ?? continue;
             let (l, _) = l.split_once_str(b";") ?? (l, b"");
             for n in l.split_str(b", ") {
-                if let Some(p) = param(n) { if p != c { hands.push((c, p)) } }
+                if let Some(p) = param(n) && p != c { hands.push((c, p)) }
             }
         }
     };

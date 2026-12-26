@@ -174,6 +174,13 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
         j.answers(cx, u);
         j.moves(cx, u)
     };
+    let sent = j.sent();
+    for u in 0..count {
+        for i in 0..j.m.points[u].len() {
+            let p = j.m.points[u][i];
+            j.portables(cx, u, p, &sent)
+        }
+    };
     // An installation is told of no abort that a clause carries across a move (R-Canon clause 3).
     for i in 0..cx.prog.canons.len() {
         let d = cx.prog.canons[i];
@@ -254,6 +261,13 @@ fn kept(h: Hold) -> Option<u32> {
     }
 }
 
+// Whether the bound of capability parameter `i` of `g` lets its token go to another thread.
+fn takes_portable(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
+    let t = cap_at(cx, cx.prog.fun(g).caps, i) ?? return false;
+    let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
+    attrs.iter().any(|x| *x is BoundAttr::Portable)
+}
+
 impl Kept {
     fn plain(by: Mover, is: Hold) -> Kept {
         let of = Whose::blank(Keeper::None);
@@ -281,6 +295,16 @@ impl Judge {
                 }
             }
         };
+        // What a handler of its own borrows of its callers' goes where that handler's token does.
+        if let Runs::Fn(g, _) = p.runs {
+            for &(i, h, _) in rows(&self.m.lent, p.lent) {
+                let held = (Mover::Itself, h);
+                if !(h is Behind(_) | Hold::Callback(_) | Hold::Fields) { continue };
+                if self.sums[u].holds.contains(&held) || !takes_portable(cx, g, i) { continue };
+                self.sums[u].holds.push(held);
+                news = true
+            }
+        };
         for &(h, _, _, fixed) in &self.lent(cx, u, p) {
             if h is Behind(_) | Hold::Callback(_) | Hold::Fields
                 && !self.sums[u].lends.contains(&(h, fixed))
@@ -304,8 +328,10 @@ impl Judge {
                     Mover::Callback(_) => {
                         !(self.stays(cx, u, b) is Stays::Never) || self.captures(cx, u, b).is_some()
                     },
-                    // Its own, held across what it does itself, is its caller's to tell.
-                    Mover::Param(i) => b == By::Param(i),
+                    // Its own, held across what it does itself, is its caller's to tell. Of another, which
+                    // is to be `portable`, what its handler's fields borrow is.
+                    Mover::Param(i) => b == By::Param(i)
+                        || b is By::Param(_) && self.is_fixed(cx, u, m),
                     Itself => false,
                 },
                 Hold::Frame(b) => {
@@ -378,6 +404,9 @@ impl Judge {
                 }
             }
         };
+        for k in &self.across(cx, u, p) {
+            found.push((k.by, kept(k.is) ?? continue, Cause::Elsewhere))
+        };
         let news = false;
         for &x in &self.borrowed(cx, u, p) {
             if self.sums[u].loans.contains(&x) { continue };
@@ -443,7 +472,7 @@ impl Judge {
                 let (of, to): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
                 self.parameters(cx, u, a, &mut of);
                 self.parameters(cx, u, b, &mut to);
-                for &c in &of, d in &to { out.push((c, *d, excl)) }
+                for &c in &of { for &d in &to { out.push((c, d, excl)) } }
             }
         };
         out.retain(|x| x.0 != x.1 && (x.2 || !self.is_shared(cx, u, x.0)));
@@ -454,7 +483,7 @@ impl Judge {
     fn entered(&self, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
         let out: Buf<By> = Buf::new();
         let one = |p: Point| match p.runs {
-            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps) | Finally(_, caps, _) => {
+            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps, _) | Finally(_, caps, _) => {
                 out.extend_from_slice(rows(&self.m.by, caps))
             },
             Runs::Op(b, _, _) => out.push(b),
@@ -660,7 +689,7 @@ impl Judge {
     fn judged(&mut self, cx: &mut Cx, u: usize, p: Point) with Checking {
         if p.runs is Runs::Resume { self.resumed(cx, u, p) };
         // One given less than it asks is told of that where its `with` is (R-Bound).
-        if let Runs::Finally(h, caps, _) = p.runs { if self.lacks(cx, u, h, caps) { return } };
+        if let Runs::Finally(h, caps, _) = p.runs && self.lacks(cx, u, h, caps) { return };
         let movers = self.movers(cx, u, p);
         let from = self.roots(cx, u, p).iter().map(|c| c.0).max();
         // No bound rules out a move that something else makes too (R-Bound clause 9).
@@ -687,7 +716,7 @@ impl Judge {
                 continue
             };
             // Held across what it does itself, its caller's to tell, whose own may move no task.
-            if let (Mover::Param(of), Token(By::Param(b))) = (m, h) { if b == of { continue } };
+            if let (Mover::Param(of), Token(By::Param(b))) = (m, h) && b == of { continue };
             let wrong_ = match h {
                 Hold::Stays => true,
                 Token(b) => {
@@ -765,7 +794,7 @@ impl Judge {
             }
         };
         self.arguments(cx, u, p);
-        self.portables(cx, u, p);
+        self.crossed(cx, u, p);
         self.owns(cx, u, p);
         self.shares(cx, u, p);
         self.hands(cx, u, p);
@@ -812,7 +841,7 @@ impl Judge {
             _ => return p.line,
         };
         for (_, a) in self.f.placed(u) {
-            if let Did::Install(g, _, _) = a.did { if g == h { return a.line } }
+            if let Did::Install(g, _, _) = a.did && g == h { return a.line }
         };
         p.line
     }
@@ -850,14 +879,43 @@ impl Judge {
         }
     }
 
+    // The capability parameters whose tokens the unit, or one that it gives them to, has go to another
+    // thread, by unit.
+    fn sent(&self) -> HashSet<(usize, u32)> with Alloc, Panic {
+        let out: HashSet<(usize, u32)> = HashSet::new();
+        for &(u, n) in &self.needs {
+            if n.is == What::Is(Nature::Portable) {
+                out.insert((u, n.of));
+            }
+        };
+        let more = !out.is_empty();
+        while more {
+            more = false;
+            for u in 0..self.m.points.len() {
+                for p in &self.m.points[u] {
+                    let Runs::Fn(g, caps) = p.runs else { continue };
+                    let v = self.f.unit_of(g) ?? continue;
+                    for b in rows(&self.m.by, caps), i in 0u32.. {
+                        let By::Param(j) = b else { continue };
+                        if out.contains(&(v, i)) { more |= out.insert((u, *j)) }
+                    }
+                }
+            }
+        };
+        out
+    }
+
     // A capability whose token is to go to another thread takes there what its handler's fields borrow.
-    fn portables(&self, cx: &mut Cx, u: usize, p: Point) with Checking {
+    fn portables(&self, cx: &mut Cx, u: usize, p: Point, sent: &HashSet<(usize, u32)>) with
+        Checking,
+    {
         let Runs::Fn(g, _) = p.runs else { return };
+        let v = self.f.unit_of(g);
         let told: Buf<u32> = Buf::new();
-        for &(i, w) in rows(&self.m.lent, p.lent) {
-            let t = cap_at(cx, cx.prog.fun(g).caps, i) ?? continue;
-            let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
-            if !attrs.iter().any(|x| *x is BoundAttr::Portable) || told.contains(&i) { continue };
+        for &(i, is, w) in rows(&self.m.lent, p.lent) {
+            if is != Hold::Stays { continue };
+            let goes = takes_portable(cx, g, i) || v.is_some_and(|v| sent.contains(&(v, i)));
+            if !goes || told.contains(&i) { continue };
             told.push(i);
             tells(Rule::Bound, p.line, || say_move::borrows(cx, &self.f, u, p, i, w))
         }
@@ -974,6 +1032,32 @@ impl Judge {
         }
     }
 
+    // A function hands what an argument borrows to a task, which an executor that it is given here starts on
+    // another thread.
+    fn crossed(&mut self, cx: &mut Cx, u: usize, p: Point) with Checking {
+        if !(p.runs is Runs::Fn(_, _)) { return };
+        for (v, caps, _) in &self.callees(cx, u, p) {
+            for k in 0..self.sums[*v].whys.len() {
+                let (m, q, why) = self.sums[*v].whys[k];
+                if !(why is Cause::Crosses) || q == FIELDS { continue };
+                let a = rows(&self.m.args, p.args).get(usize::from(q)).copied() ?? continue;
+                let by = self.runners(cx, u, m, caps).iter().find(
+                    |m| **m is Mover::Itself,
+                ).copied();
+                let by = by ?? continue;
+                for j in 0..a.held.count() {
+                    let (is, w) = rows(&self.m.holds, a.held)[j];
+                    if !(is is Hold::Stays) || j == 0 && w.at.is_none() && cx.borrows(w.ty) {
+                        continue
+                    };
+                    let t = self.says(cx, u, p, Kept { by, is, of: w, how: Route::Arg(q) });
+                    self.tells(cx, u, p.line, t);
+                    break
+                }
+            }
+        }
+    }
+
     // The same of the tokens that closure `a`, argument `i` at `p`, captures, as `m` moves the task;
     // whether one stays on its thread.
     fn tokens(&mut self, cx: &mut Cx, u: usize, p: Point, m: Mover, i: u32, a: Arg) -> Bool with
@@ -985,7 +1069,7 @@ impl Judge {
             let b = rows(&self.m.by, a.enters)[k];
             if rows(&self.m.by, a.enters)[..k].iter().any(|x| is_one(*x, b)) { continue };
             // Its own is its caller's to tell.
-            if let (Mover::Param(of), By::Param(j)) = (m, b) { if of == j { continue } };
+            if let (Mover::Param(of), By::Param(j)) = (m, b) && of == j { continue };
             let stays = self.stays(cx, u, b);
             if stays is Stays::Never { continue };
             let t = self.says(cx, u, p, Kept {
@@ -1107,7 +1191,7 @@ impl Judge {
     fn used(&self, cx: &Cx, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
         let used: Buf<By> = Buf::new();
         match p.runs {
-            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps) | Finally(_, caps, _) => {
+            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps, _) | Finally(_, caps, _) => {
                 for &b in rows(&self.m.by, caps) { if self.f.waits(cx, u, b) { used.push(b) } }
             },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { used.push(b) },
@@ -1416,6 +1500,14 @@ impl Judge {
                 out.push(Kept { how: Route::Nested(n.of), ..Kept::plain(by, Hold::Frame(n.from)) })
             }
         };
+        if let Runs::Boxed(caps, true) = p.runs {
+            if let Some(b) = frames::boxed_from(cx, &self.f, u, rows(&self.m.by, caps)) {
+                for &by in movers {
+                    if b is By::Token(_, _) | By::Frees(_) { break };
+                    out.push(Kept { how: Route::Runs(0), ..Kept::plain(by, Hold::Frame(b)) })
+                }
+            }
+        };
         if let Runs::Fn(g, caps) = p.runs {
             let caps = rows(&self.m.by, caps);
             if let Some(k) = frames::taken_from(cx, &self.f, u, g, caps) {
@@ -1427,6 +1519,7 @@ impl Judge {
                 }
             }
         };
+        out.extend_from_slice(&self.across(cx, u, p));
         let args = rows(&self.m.args, p.args);
         // The closure may hold what it is handed across a move of its own.
         if let Runs::Callback(g, _) = p.runs {
@@ -1463,7 +1556,14 @@ impl Judge {
                             } else {
                                 Route::Given(i)
                             };
-                            out.push(Kept { how, ..Kept::plain(by, Hold::Token(b)) })
+                            let other = if let Mover::Param(k) = m { k != i } else { false };
+                            if !other { out.push(Kept { how, ..Kept::plain(by, Hold::Token(b)) }) };
+                            // The token goes with what its handler's fields borrow; what stays on its thread
+                            // is told of the capability (`portables`).
+                            for &(k, is, of) in rows(&self.m.lent, p.lent) {
+                                if k != i || is == Hold::Stays { continue };
+                                out.push(Kept { by, is, of, how })
+                            }
                         },
                         Hold::Frame(By::Param(i)) => if let Some(&b) = caps[..].get(
                             usize::from(i),
@@ -1509,6 +1609,33 @@ impl Judge {
         out
     }
 
+    // What the clauses that the function at `p` enters by the capabilities it is given hold of their
+    // handlers' fields, across what moves them. What stays on its thread there is told of the capability
+    // (`portables`).
+    fn across(&self, cx: &Cx, u: usize, p: Point) -> Buf<Kept> with Alloc, Panic {
+        let out: Buf<Kept> = Buf::new();
+        let Runs::Fn(_, caps) = p.runs else { return out };
+        for &(k, is, of) in rows(&self.m.lent, p.lent) {
+            // What a token given to it borrows is no field of its own.
+            if is == Hold::Stays || of.by is Keeper::Cap(_) { continue };
+            let Some(&Installed(h, c, _)) = rows(&self.m.by, caps).get(usize::from(k)) else {
+                continue
+            };
+            let given = Buf::from_slice(check::row::supplies_of(cx, self.f.given_to(u, c)));
+            let s = self.f.units_of(h);
+            for v in usize::from(s.at)..usize::from(s.at + s.len) {
+                if !(self.f.units[v].is is Clause(_, _)) { continue };
+                for &(m, held) in &self.sums[v].holds {
+                    if held != Hold::Fields { continue };
+                    for &by in &self.mover(cx, u, m, &given, &[]) {
+                        out.push(Kept { by, is, of, how: Route::Fields(h) })
+                    }
+                }
+            }
+        };
+        out
+    }
+
     // Whether an op of capability parameter `j` of unit `u` may abort with what its `with` answers, as
     // the unit's bound has its kinds.
     fn aborts(&self, cx: &Cx, u: usize, j: u32) -> Bool with Panic {
@@ -1537,7 +1664,7 @@ impl Judge {
             let s = self.f.units_of(h);
             for v in usize::from(s.at)..usize::from(s.at + s.len) {
                 let Unit_::Clause(_, n) = self.f.units[v].is else { continue };
-                let n = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(n)].kind;
+                let n = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[n].kind;
                 if !(n is Kind::Fallible | Kind::Raise) { continue };
                 for &r in self.f.reach_of(v) {
                     let of = r.of ?? continue;
@@ -1593,7 +1720,7 @@ impl Judge {
                 out.push(Mover::Callback(g));
                 for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) }
             },
-            Boxed(caps) => for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) },
+            Boxed(caps, _) => for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) },
             // Glue out of view may do what the capabilities that end the value there may.
             Glue(_) => for &b in rows(&self.m.by, p.views) {
@@ -1727,7 +1854,7 @@ impl Judge {
                 for &m in &self.sums[v].leads { add(&mut out, m) };
                 continue
             };
-            let k = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].kind;
+            let k = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k].kind;
             if !(k is Kind::Linear | Kind::Once) { continue };
             for &m in &self.sums[v].movers { add(&mut out, m) }
         };

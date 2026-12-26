@@ -26,12 +26,19 @@ use check::terms::{Promised};
 use check::types::{BYTES, ConstId, DataId, EffectId, ERROR, INT, Region, STR, Ty, TyId, USIZE};
 use elab::name;
 use elab::name::{Name};
+use many::{Many};
 use print_ty::{destr_name};
 use place::{NOWHERE, either, nth};
 use table::{Span, rows};
 
 // Judges every declaration of `prog`; the prelude's and `std`'s stand.
-pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with Checking {
+pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic,
+    Report,
+{
     let next = first(&cx.prog);
     limits(cx, &[given, std, prog]);
     for i in &prog.items {
@@ -54,8 +61,8 @@ pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with C
                 function(cx, FnId(next.fns), d);
                 if let Some(b) = &d.limit {
                     let l = admits_of(cx, b);
-                    cx.prog.fns[usize::from(next.fns)].limit = Some(l);
-                    cx.prog.fns[usize::from(next.fns)].limit_at = d.limit_line;
+                    cx.prog.fns[next.fns].limit = Some(l);
+                    cx.prog.fns[next.fns].limit_at = d.limit_line;
                     declares(cx, cx.prog.fun(FnId(next.fns)), l)
                 };
                 supplies(cx, cx.prog.fun(FnId(next.fns)).params);
@@ -276,7 +283,7 @@ fn caps(cx: &mut Cx, cs: Span<CapParam>, how: Declared, by: Whom, seen: &mut Buf
     Checking,
 {
     for i in 0..cs.len {
-        let c = rows(&cx.prog.caps, cs)[usize::from(i)];
+        let c = rows(&cx.prog.caps, cs)[i];
         cx.at = c.line;
         once(
             cx,
@@ -446,8 +453,7 @@ fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Checking {
             }
         };
         // What the glue consumes it may be linear for (R-Kinds clause 4).
-        let own = at_forget(&cx.prog, &mut cx.types, id, f.ty);
-        let k = cx.destr(own);
+        let k = cx.destr(at_forget(&cx.prog, &mut cx.types, id, f.ty));
         let consumed = k is Destr::Linear && s.destr is Destr::Destruct && s.drop.is_some();
         if s.destr < k && !consumed {
             tells(
@@ -548,8 +554,7 @@ fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Checking {
             cx.at = either(nth(v.fields_line, i), v.line);
             settle(cx, t);
             kept(cx, t, called, e.name, true);
-            let own = at_forget(&cx.prog, &mut cx.types, id, t);
-            let k = cx.destr(own);
+            let k = cx.destr(at_forget(&cx.prog, &mut cx.types, id, t));
             if e.destr < k {
                 tells(
                     Rule::Kinds,
@@ -659,7 +664,7 @@ fn handler(cx: &mut Cx, id: HandlerId, d: &ast::HandlerDecl) with Checking {
     let e = cx.prog.effect(at.effect).name;
     let (owners, first) = (0u32, name::NONE);
     for i in h.fields.at..h.fields.at + h.fields.len {
-        let f = cx.prog.params[usize::from(i)];
+        let f = cx.prog.params[i];
         if is_layout(cx, f.ty) {
             tells(
                 Rule::Type,
@@ -678,7 +683,7 @@ fn handler(cx: &mut Cx, id: HandlerId, d: &ast::HandlerDecl) with Checking {
                 )
             });
             // Said once: no `with` of it is judged for what it hands there.
-            cx.prog.params[usize::from(i)].ty = ERROR
+            cx.prog.params[i].ty = ERROR
         }
     }
 }
