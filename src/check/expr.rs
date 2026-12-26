@@ -686,6 +686,11 @@ impl<'p> Checker<'p> {
                 ctx.destroyed_tparams.extend(inner.iter().cloned());
                 if self.check_bound_names(bound, span) {
                     self.within_check((ctx, flow), bound, (&info.eff, &inner), span);
+                    self.callback_edges_within(
+                        ctx,
+                        &info.eff.calls,
+                        &self.idx.resolve_bound(bound),
+                    );
                 }
                 info
             }

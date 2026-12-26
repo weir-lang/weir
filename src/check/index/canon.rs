@@ -72,6 +72,9 @@ pub struct Fuel {
     /// The outermost and innermost bounds a spent resolution was following, as `note`d.
     first: RefCell<Option<String>>,
     last: RefCell<Option<String>>,
+    /// The region the installation's row capabilities serve, where the caller reads the regions
+    /// of what a match binds: a region-bound handler's declaration writes it (clause 8).
+    served: Option<String>,
 }
 
 /// A `canon` requirement: an effect at its arguments.
@@ -96,11 +99,20 @@ impl Default for Fuel {
             resolved: RefCell::new(HashMap::new()),
             first: RefCell::new(None),
             last: RefCell::new(None),
+            served: None,
         }
     }
 }
 
 impl Fuel {
+    /// A budget for an installation whose row capabilities serve region `served`.
+    pub(in crate::check) fn serving(served: &str) -> Fuel {
+        Fuel {
+            served: Some(served.to_string()),
+            ..Fuel::default()
+        }
+    }
+
     /// Spends the size of `t`; false, and spent for good, when less is left.
     fn spend(&self, t: &Ty) -> bool {
         let left = self.left.get();
@@ -384,6 +396,8 @@ impl<'p> Index<'p> {
         fuel: &Fuel,
     ) -> Option<Vec<Ty>> {
         let (decl, sub) = self.canon_by_self(effect, this, params, fuel)?;
+        let served = (fuel.served.as_deref())
+            .filter(|_| (self.handler(&decl.handler)).is_some_and(|h| self.region_bound(h)));
         let mut out = Vec::with_capacity(decl.effect_args.len());
         out.push(this.clone());
         for (a, _) in decl.effect_args.iter().skip(1) {
@@ -395,7 +409,10 @@ impl<'p> Index<'p> {
             if TypeParam::types(&decl.tparams).any(open) {
                 return None;
             }
-            out.push(a.subst_ty(&sub));
+            out.push(match served {
+                Some(r) => a.subst_region(AMBIENT, r).subst_ty(&sub),
+                None => a.subst_ty(&sub),
+            });
         }
         Some(out)
     }

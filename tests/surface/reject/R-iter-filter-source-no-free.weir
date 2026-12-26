@@ -1,35 +1,33 @@
-// surface-only R-iter-filter-source-no-free ❌ R-DropRow: destroying a `String` that `filter` rejects runs `Buf`'s glue, which needs `Free`, and the row of `Filter`'s canonical handler resolved here, serving region `heap`, does not supply it (decision 5352); the source's row having no `Free` is not the cause: a source whose row is `{Alloc, Free}` is refused the same way, and one whose row is `{Free}` alone (`Buf::into_iter`, tests/std/iter_filter_owned.weir) checks, so the pool misses the items' region (closure-rows-s5.md §2 item 5 (a), `g6_keep_alloc_free_source`)
-//~ ERROR R-DropRow @30
+// surface-only R-iter-filter-source-no-free ❌ R-DropRow: A-iter-filter-source-allocs's neighbour: the source hands out `String`s it holds and its row is empty, so the row of `Filter`'s canonical handler, which is its source's, has no `Free` for the ones `filter` rejects (R-Canon clause 11)
+//~ ERROR R-DropRow @29
+use std::buf::{Buf};
 use std::iter::Iterator;
 use std::string::String;
 
 struct Words {
-    n: Int,
+    held: Buf<String>,
 }
 
 impl Iterator for Words {
     type Item = String;
 
-    fn next(&mut self) -> Option<String> with Alloc {
-        if self.n >= 8 {
-            None
-        } else {
-            let s = String::new();
-            s.push('a');
-            if self.n % 2 == 0 {
-                s.push('b');
-            }
-            self.n +%= 1;
-            Some(s)
-        }
+    fn next(&mut self) -> Option<String> {
+        self.held.pop()
     }
+}
+
+fn words() -> Buf<String> with Alloc {
+    let v = Buf::new();
+    v.push(String::from_str("ab"));
+    v.push(String::from_str("c"));
+    v
 }
 
 fn main() -> Int with Alloc {
     let c = 0;
-    for w in (Words { n: 0 }).filter(|s| s.byte_len() == 2usize) {
+    let src = Words { held: words() };
+    for _w in src.filter(|s| s.byte_len() == 2usize) {
         c +%= 1;
     }
     c
 }
-//~ WARNING S-UnusedVar @30

@@ -475,6 +475,7 @@ impl Clauses<'_> {
             fields: self.fields.clone(),
             allocator: false,
             held: Vec::new(),
+            limits: Rc::default(),
             lent: None,
             cross: h.attrs.dispatch == Dispatch::Cross,
             finally: true,
@@ -3753,6 +3754,12 @@ impl<'p> Checker<'p> {
                         .and_then(|g| op.params.iter().position(|q| q.name == *g))
                         .and_then(|i| cl.params.get(i));
                     (p.name.clone(), g.map(|q| q.name.clone()))
+                })
+                .collect(),
+            limits: (cl.params.iter().zip(&op.params))
+                .filter_map(|(p, d)| match &d.ty {
+                    Ty::Fn(f) => Some((p.name.clone(), self.idx.resolve_bound(f.limit.as_ref()?))),
+                    _ => None,
                 })
                 .collect(),
             lent: (cl.params.first())

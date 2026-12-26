@@ -1633,7 +1633,7 @@ impl<'p> Checker<'p> {
                 self.canon_glue_reach(h, s.pools(), i, &targs[i], c.handler_span);
             }
             if TypeParam::types(&c.tparams).next().is_none() {
-                let uses = self.canon_uses(self.installs(h, &targs));
+                let uses = self.canon_uses(self.installs(h, &targs), AMBIENT);
                 self.canon_use_pools(None, (&uses, &[]), AMBIENT, c.handler_span);
             }
             self.scope = saved;
@@ -1783,8 +1783,14 @@ impl<'p> Checker<'p> {
     /// such a one, what its handler installs in turn (`installs`). A declaration without type
     /// parameters is known whole at its own (`canon_glue`); a type parameter of this code or a
     /// field binder as `Self` resolves through its bound, whose instantiations walk their
-    /// instances. A field binder inside an argument is held as its owner (`drop_row`).
-    pub(super) fn canon_uses(&self, mut work: Vec<(String, Vec<Ty>)>) -> Vec<CanonUse<'p>> {
+    /// instances. A field binder inside an argument is held as its owner (`drop_row`). The
+    /// installation's row capabilities serve `served`, which a region-bound handler's
+    /// declaration writes in the instances it determines (R-Canon clause 8).
+    pub(super) fn canon_uses(
+        &self,
+        mut work: Vec<(String, Vec<Ty>)>,
+        served: &str,
+    ) -> Vec<CanonUse<'p>> {
         let mut seen: HashSet<(String, Vec<Ty>)> = HashSet::new();
         // Where a W-Type expansive use makes instances unbounded, each declaration is walked at
         // its first instance only, as type queries key by declaration then (`Index::finite`).
@@ -1808,7 +1814,7 @@ impl<'p> Checker<'p> {
             }
             // Each resolves afresh, as part of a resolution that already ended.
             let Some((decl, sub)) =
-                (self.idx).canon_match(e, a, &|p, x| self.scope_args(p, x), &Fuel::default())
+                (self.idx).canon_match(e, a, &|p, x| self.scope_args(p, x), &Fuel::serving(served))
             else {
                 continue;
             };
@@ -2049,7 +2055,7 @@ impl<'p> Checker<'p> {
                 }
                 .to_string();
                 let args = args.iter().map(|t| self.resolve_regions(ctx, t)).collect();
-                let uses = self.canon_uses(vec![(effect.to_string(), args)]);
+                let uses = self.canon_uses(vec![(effect.to_string(), args)], &at);
                 // What the installation supplies, one capability per trait-row effect.
                 let inst: Vec<CapInfo> = (caps.iter())
                     .filter_map(|a| match &a.kind {
