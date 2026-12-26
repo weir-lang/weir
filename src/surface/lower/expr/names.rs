@@ -264,7 +264,7 @@ impl<'a> BodyLowerer<'a> {
         }
         let head = match ty_id.name.as_str() {
             "Self" => self.self_head()?,
-            t if builtin_type(t) => t.to_string(),
+            t if builtin_type(t) && !self.env.names_item(ty_id.span.file, ty_id) => t.to_string(),
             _ => self.env.lookup_in_file(ty_id.span.file, ty_id)?,
         };
         let consts = self.env.decls.inherent_consts(&head)?;

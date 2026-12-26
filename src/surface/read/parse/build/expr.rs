@@ -73,6 +73,23 @@ impl<'s> Builder<'s> {
         (var, bind)
     }
 
+    /// The parameters under `n`, `p: T` for a pattern `p` as `__argN: T`, and the
+    /// `let p = __argN;`s a body starts with (surface.md §5).
+    pub(super) fn params_apart(&self, n: &Node) -> (Vec<Param>, Vec<Stmt>) {
+        let mut binds = Vec::new();
+        let params = (n.child_nodes_of(SyntaxKind::Param).enumerate())
+            .map(|(i, p)| match p.child_node(SyntaxKind::Pattern) {
+                Some(pattern) => {
+                    let (name, bind) = self.bind_pattern(format!("__arg{i}"), pattern);
+                    binds.push(bind);
+                    self.param_named(name, p)
+                }
+                None => self.param(p),
+            })
+            .collect();
+        (params, binds)
+    }
+
     pub(super) fn block(&self, n: &Node) -> Block {
         let mut scopes = Vec::new();
         let mut stmts = Vec::new();
@@ -746,18 +763,8 @@ impl<'s> Builder<'s> {
             SyntaxKind::ExprWith => self.with_body(n, self.block_in(n)),
             SyntaxKind::ExprClosure => {
                 let rparams = self.rparams_in(n);
-                // `|p| b` is `|__arg0| { let p = __arg0; b }` (surface.md §5).
-                let mut binds = Vec::new();
-                let params = (n.child_nodes_of(SyntaxKind::Param).enumerate())
-                    .map(|(i, p)| match p.child_node(SyntaxKind::Pattern) {
-                        Some(pattern) => {
-                            let (name, bind) = self.bind_pattern(format!("__arg{i}"), pattern);
-                            binds.push(bind);
-                            self.param_named(name, p)
-                        }
-                        None => self.param(p),
-                    })
-                    .collect();
+                // `|p| b` is `|__arg0| { let p = __arg0; b }`.
+                let (params, binds) = self.params_apart(n);
                 let ret = n.child_node(SyntaxKind::Ty).map(|t| {
                     let mut ty = self.ty(t);
                     self.close_trailing_fn(t, &mut ty);

@@ -1,5 +1,5 @@
 // corpus.md §5.L.5 A-noreentry-glue-other-effect ✅ R-noreentry-glue-in-fn's neighbour with `main` supplying for `g` a handler of its own, which reaches no `EH`
-// The pair `g ↦ h` meets two instances, neither reaching the other (R-NoReentry clause 7; decision 9930), directly, through `k` and through the generic `kill`.
+// The pair `g ↦ h` meets two instances, neither reaching the other (R-Loan clause 13; decision 9930), directly, through `k` and through the generic `kill`.
 //~ OUTCOME value ()
 effect EH { tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; }
 handler HH(mut n: Int) for EH {

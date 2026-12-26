@@ -2502,6 +2502,72 @@ impl Ctx {
             .collect()
     }
 
+    /// Of `both`, what a value holding `origins` and no `&mut` reaches and other code writes
+    /// (an `&mut` of place `p`, if one), the storage it does not reach where that is written
+    /// (R-Loan *Handing*). A borrow of storage this code may write is a loan wherever it is
+    /// held, or no write would end it (R-Loan clause 14), and none but this code borrows what an
+    /// `&mut` it received points to (clause 11). So the value gets there by its loans alone:
+    /// each lends a part apart from `p`, or, of an `&mut`'s referent, there is none. What a
+    /// received `&` points to nothing writes where its type is `frozen` (W-Type clause 15).
+    pub(super) fn held_apart(
+        &self,
+        flow: &Flow,
+        p: Option<&LoanPlace>,
+        both: &BTreeSet<usize>,
+        origins: &BTreeSet<usize>,
+        frozen: impl Fn(&Ty) -> bool,
+    ) -> BTreeSet<usize> {
+        let held = self.handed_loans(flow, std::slice::from_ref(origins));
+        let lent: Vec<(&Loan, Vec<Spot>)> = (self.lent_from(&held).iter())
+            .map(|l| &self.nodes.loans[l])
+            .map(|l| (l, self.spots_of((&l.base, &l.path), l.may.values())))
+            .collect();
+        let written = p.map_or_else(Vec::new, |p| self.place_spots(p));
+        let bases: BTreeSet<usize> = (written.iter()).flat_map(|s| s.base.clone()).collect();
+        let behind = self.contents(flow, &bases);
+        // A borrow through a field of `self` lends in what its fields borrow, at no known place
+        // (`state_target`).
+        let below_self = |x: usize| self.self_deps.filter(|_| self.self_stands.contains(&x));
+        let received = |x: usize| match self.locals[x].kind {
+            LocalKind::Referent => match self.locals[x].ty() {
+                Ty::Borrow(m, ..) => Some(*m),
+                _ => None,
+            },
+            _ => None,
+        };
+        let apart = |x: usize| {
+            if received(x) == Some(Mutability::Shared) {
+                return frozen(self.locals[x].ty());
+            }
+            let (mut any, mut meets) = (false, false);
+            for (l, at) in &lent {
+                let whole = l.behind.contains(&x)
+                    || (below_self(x)).is_some_and(|d| at.iter().any(|s| s.base.contains(&d)));
+                if whole || at.iter().any(|s| s.base.contains(&x)) {
+                    any = true;
+                    meets |= whole || !spots_apart(&written, at, Some(x));
+                }
+            }
+            match any {
+                true => !meets && !behind.contains(&x),
+                false => received(x).is_some() && !flow.reach(flow.origins(x)).contains(&x),
+            }
+        };
+        // An element range the value reaches stands for the storage it lends from.
+        let storage: Vec<usize> = (both.union(&bases).copied())
+            .filter(|&x| apart(x))
+            .collect();
+        if storage.is_empty() {
+            return BTreeSet::new();
+        }
+        let variants = (storage.iter()).filter_map(|s| self.nodes.variants.get(s).copied());
+        let through = p.into_iter().flat_map(|p| p.through.intersection(&held));
+        (storage.iter().copied())
+            .chain(variants)
+            .chain(through.copied().filter(|l| !behind.contains(l)))
+            .collect()
+    }
+
     /// Argument `a` of the call at `call`, the `i`th (from 1), as a report names it: a method's
     /// receiver as the receiver, with the place it names (`user_place`), else as written (an
     /// indexed one, `v[i]`); any other as its call's author reads it (`syntax::call_arg`).

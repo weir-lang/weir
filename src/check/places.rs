@@ -1645,10 +1645,13 @@ impl Ctx {
     }
 
     /// Whether node `id` binds a region (`region_binder`): it names one and is no borrow of
-    /// an owner (an instance node's type only marks what it writes).
+    /// an owner (an instance node's type only marks what it writes),
+    /// nor a closure's copy of one that had handed it on.
     pub(super) fn is_region_binder(&self, id: usize) -> bool {
         let l = &self.locals[id];
-        l.region.is_some() && (l.kind == LocalKind::Instance || !matches!(l.ty(), Ty::Borrow(..)))
+        l.region.is_some()
+            && !l.handed_on
+            && (l.kind == LocalKind::Instance || !matches!(l.ty(), Ty::Borrow(..)))
     }
 
     /// The variant nodes of the storage `origins` reach through their borrows (R-ShapeStable

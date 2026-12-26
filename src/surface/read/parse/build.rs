@@ -41,7 +41,13 @@ pub fn build(file: FileId, src: &str, root: &Node) -> Result<File, Vec<SurfaceEr
     if !reserved.is_empty() {
         return Err(reserved);
     }
-    Ok(Builder::new(file, src).file(root, Bodies::Parse))
+    let builder = Builder::new(file, src);
+    let built = builder.file(root, Bodies::Parse);
+    let malformed = builder.malformed.into_inner();
+    match malformed.is_empty() {
+        true => Ok(built),
+        false => Err(malformed),
+    }
 }
 
 /// `build` of a tree of the embedded std, which holds no reserved identifier (tests/std.rs
@@ -77,6 +83,10 @@ struct Builder<'s> {
     block_const_count: std::cell::Cell<usize>,
     /// The `S-Inline` errors of the hints met (`hint`).
     refused: std::cell::RefCell<Vec<SurfaceError>>,
+    /// The `S-Parse` errors of built-in types written with arguments they do not take.
+    malformed: std::cell::RefCell<Vec<SurfaceError>>,
+    /// The built-in types' names an item or an import of the file takes (`hidable_type`).
+    hidden: std::cell::RefCell<Vec<String>>,
     /// The comparison chains' locals named so far (`__cmpN`, chain.rs).
     cmp_temps: std::cell::Cell<usize>,
 }
@@ -149,6 +159,8 @@ impl<'s> Builder<'s> {
             src,
             lifted: Default::default(),
             refused: Default::default(),
+            malformed: Default::default(),
+            hidden: Default::default(),
             block_consts: Default::default(),
             block_const_count: Default::default(),
             cmp_temps: Default::default(),
@@ -1123,7 +1135,59 @@ impl<'s> Builder<'s> {
         let region = n
             .child_node(SyntaxKind::Region)
             .map(|r| self.region_node(r));
-        let kind = match first.as_str() {
+        let kind = match self.hidable(n, first, idents.len()) {
+            Some(args) => args.map_or(TyKind::Unit, |args| TyKind::Named {
+                path: idents.clone(),
+                args,
+                region,
+            }),
+            None => self.built_in(n, idents, region),
+        };
+        Ty { kind, span }
+    }
+
+    /// The type of node `n` where its first name `first`, of `path` names, is one a file may
+    /// give a type of its own (`hidable_type`): the arguments of that type, where it has; what
+    /// stands in for a built-in one written with arguments it does not take, once reported;
+    /// `None` for a built-in type.
+    #[allow(clippy::option_option)]
+    fn hidable(&self, n: &Node, first: &str, path: usize) -> Option<Option<Vec<Ty>>> {
+        if !super::hidable_type(first) || path > 1 {
+            return None;
+        }
+        let targs = n.child_node(SyntaxKind::TArgs);
+        if self.hidden.borrow().iter().any(|h| h == first) {
+            return Some(Some(self.targs_in(n).unwrap_or_default()));
+        }
+        let given = targs.map_or(0, |ta| ta.child_nodes_of(SyntaxKind::Ty).count());
+        let kind = || targs.is_some_and(|ta| ta.tokens().any(|t| self.kind_token(t).is_some()));
+        let form = match first {
+            "Arena" | "Fd" | "Mem" | "Unit" | "Waker" if targs.is_some() => first.to_string(),
+            "Cont" | "Queue" | "Slots" if given != 1 || !kind() => format!("{first}<T, once>"),
+            "Arc" | "Atomic" | "Gen" | "Mutex" | "Ptr" | "Rc" | "Ref" if given != 1 => {
+                format!("{first}<T>")
+            }
+            "Arc" | "Gen" | "Mem" | "Ptr" | "Rc" | "Ref" => return None,
+            _ if n.child_node(SyntaxKind::Region).is_some() => format!("{first}` with no `in r"),
+            _ => return None,
+        };
+        let msg = format!(
+            "the built-in type `{first}` is written `{form}`; a `struct` or `enum` of the file named so hides it"
+        );
+        let e = SurfaceError::new(SRule::Parse, n.span(self.file), msg);
+        self.malformed.borrow_mut().push(e);
+        Some(None)
+    }
+
+    /// The kind token `t` names, if one.
+    fn kind_token(&self, t: &Token) -> Option<Kind> {
+        Kind::from_name(self.text(t))
+    }
+
+    /// The type of node `n`, a name or path `idents` that no item of the file hides.
+    fn built_in(&self, n: &Node, idents: Vec<Ident>, region: Option<Region>) -> TyKind {
+        let first = &idents[0].name;
+        match first.as_str() {
             "Unit" => TyKind::Unit,
             "Int" => TyKind::Int,
             "Bool" => TyKind::Bool,
@@ -1180,10 +1244,7 @@ impl<'s> Builder<'s> {
             "Cont" | "Queue" | "Slots" => {
                 let ta = n.child_node(SyntaxKind::TArgs).unwrap();
                 let inner = Box::new(self.ty(ta.child_node(SyntaxKind::Ty).unwrap()));
-                let k = ta
-                    .tokens()
-                    .find_map(|t| Kind::from_name(self.text(t)))
-                    .unwrap();
+                let k = ta.tokens().find_map(|t| self.kind_token(t)).unwrap();
                 match first.as_str() {
                     "Cont" => TyKind::Cont(inner, k),
                     "Queue" => TyKind::Queue(inner, k),
@@ -1193,12 +1254,11 @@ impl<'s> Builder<'s> {
             "Tracked" => TyKind::Tracked(self.targs_in(n).unwrap_or_default()),
             "Pool" => TyKind::Pool(self.targs_in(n).unwrap_or_default()),
             _ => TyKind::Named {
-                path: idents,
                 args: self.targs_in(n).unwrap_or_default(),
+                path: idents,
                 region,
             },
-        };
-        Ty { kind, span }
+        }
     }
 
     fn edges(&self, n: &Node) -> Edges {

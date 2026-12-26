@@ -1,5 +1,5 @@
 // corpus.md §5.J R-envelope-inner-glue-pool ❌ R-Envelope: a function passes its capabilities to a generic callee whose `drops` bound destroys a value whose glue hands an op of `c` a callback suspending on `d` (decision 16150)
-// The instantiation of `kill` meets the glue's record over `outer`'s own parameters and records it for `outer`'s caller (clause 14), as R-NoReentry clause 7 has its pairs.
+// The instantiation of `kill` meets the glue's record over `outer`'s own parameters and records it for `outer`'s caller (clause 14), as R-Loan clause 13 has its pairs.
 //~ ERROR R-Envelope @14
 //~ UNCHECKED violation ambient
 // --- shared setup ---

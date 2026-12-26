@@ -420,9 +420,9 @@ impl<'p> Checker<'p> {
                 ),
                 _ => {}
             }
-            let reenters = (cap_uids.iter().enumerate())
-                .filter(|(_, u)| eff.reenter.contains(&(p.name.clone(), **u)))
-                .map(|(i, _)| i)
+            let given = (eff.given.iter())
+                .filter(|(g, ..)| *g == p.name)
+                .map(|(_, i, u)| (*i, u.as_ref().and_then(index)))
                 .collect();
             // What the body holds across its calls of the callback: referents and callbacks.
             let pin = ctx.pins.remove(&p.name).unwrap_or_default();
@@ -432,7 +432,7 @@ impl<'p> Checker<'p> {
                 .collect();
             envs.push(Some(CallbackSummary {
                 env: declared.unwrap_or(inferred),
-                reenters,
+                given,
                 pinned: (pin.why.into_iter())
                     .map(|(at, msg, why)| (at, msg, param_fact(&why, &cap_uids)))
                     .collect(),
@@ -451,9 +451,6 @@ impl<'p> Checker<'p> {
                 quiet: pin.quiet,
             }));
         }
-        let cap_reenters = (eff.reenter_caps.iter())
-            .filter_map(|(x, u)| Some((index(x)?, index(u)?)))
-            .collect();
         let kept = export_kept(&eff.kept, index);
         let cleanup_on = eff.cleanup_on.iter().filter_map(index).collect();
         // A region the body binds itself is gone by the time the caller could read through it.
@@ -469,7 +466,7 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let states = cap_uids.iter().zip(&cap_nodes).map(|(&u, n)| (u, n.1));
-        eff.loans.over.union(ctx.lent_loans(states));
+        eff.loans.caps.union(ctx.lent_loans(states));
         let mut loans = export_loans(&eff.loans, &cap_uids, |g| {
             f.params.iter().any(|p| &p.name == g)
         });
@@ -480,7 +477,7 @@ impl<'p> Checker<'p> {
                 if let Some(a) = index(&u) {
                     loans
                         .calls
-                        .insert((a, LoanSite::Backing(p.name.clone()), x));
+                        .insert((a, LoanSite::Backing(p.name.clone()), x.at_backing()));
                 }
             }
         }
@@ -519,7 +516,6 @@ impl<'p> Checker<'p> {
             enters_backings,
             borrows_caps,
             holds_caps,
-            cap_reenters,
             kept,
             cleanup_on,
             gets,
@@ -992,30 +988,22 @@ impl<'p> Checker<'p> {
         // against what it supplies, as a call does (R-Loan). Its `get⟨r⟩` atoms reach destroy
         // sites through `drop_body_gets`, not this summary.
         let states = cap_uids.iter().zip(&cap_nodes).map(|(&u, n)| (u, n.1));
-        eff.loans.over.union(ctx.lent_loans(states));
+        eff.loans.caps.union(ctx.lent_loans(states));
         let mut loans = eff::export_loans(&eff.loans, &cap_uids, |_| false);
         // Loans held where the backing of an owner `self` holds runs, which only the
         // destruction, supplying `self`, sees (R-Loan clause 12, `Ctx::judges`).
         for &(u, x) in &ctx.marks_of(ctx.self_deps).backed_loans {
             if let Some(a) = cap_uids.iter().position(|c| *c == u) {
                 let site = LoanSite::Backing(crate::syntax::SELF_PARAM.to_string());
-                loans.calls.insert((a, site, x));
+                loans.calls.insert((a, site, x.at_backing()));
             }
         }
-        // The glue handing an op of one capability parameter a closure that may enter another
-        // (R-NoReentry clause 6): the destruction judges the pair against what it supplies
-        // (`glue_reenters`), as a call judges a function's.
-        let at = |u: &usize| cap_uids.iter().position(|c| c == u);
-        let cap_reenters = (eff.reenter_caps.iter())
-            .filter_map(|(x, u)| Some((at(x)?, at(u)?)))
-            .collect();
-        let kept = export_kept(&eff.kept, at);
+        let kept = export_kept(&eff.kept, |u| cap_uids.iter().position(|c| c == u));
         InstSummary {
             migrates: param_fact(&moves.strict_why(), &cap_uids),
             sched: param_fact(&eff.sched_why(), &cap_uids),
             holds_loans: param_holds(&eff, &cap_uids),
             loans,
-            cap_reenters,
             kept,
             // The type parameters the glue destroys, which each instance checks against the
             // capabilities it supplies (R-DropRow clause 16).

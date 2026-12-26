@@ -175,8 +175,9 @@ impl<'p> Checker<'p> {
     /// R-Bound inference for the current body instance (core.md §3.7, *Solution*): B₀ is
     /// `start`, and Bᵢ₊₁ = Bᵢ ⊓ ⋀C(Bᵢ), the constraints `check`'s failures under Bᵢ emit
     /// (`constraints`), every Bᵢ checked from scratch, until they narrow nothing; the last
-    /// check's bounds, summary and diagnostics stand. `iface`: the unit has an answer bound
-    /// and a resume envelope.
+    /// check's bounds, summary and diagnostics stand. A unit the rounds settled starts from
+    /// what it was settled at too (`View::floors`). `iface`: the unit has an answer bound and a
+    /// resume envelope.
     pub(super) fn infer(
         &mut self,
         start: UnitBounds,
@@ -186,6 +187,9 @@ impl<'p> Checker<'p> {
     ) -> (UnitBounds, InstSummary) {
         let mark = self.pass_mark();
         let mut b = start;
+        if let Some(floor) = self.checking.and_then(|u| self.view.floors.get(&u)) {
+            b.meet(floor.clone());
+        }
         loop {
             self.unit = Some(Vec::new());
             self.region_names.clear();

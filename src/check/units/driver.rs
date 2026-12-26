@@ -100,9 +100,9 @@ pub(in crate::check) struct Driver<'p> {
     /// one by hash instead of comparing it with every earlier round's.
     versions: Vec<Vec<Arc<InstSummary>>>,
     version: Vec<u32>,
-    /// Whether the run may skip the embedded std's `pub fn`s it reaches (`Persisted::embedded`):
-    /// `settle`'s to read, with the embedded std's checked metadata.
-    embedded: bool,
+    /// The embedded std's units the run need not check for its callers of `pub fn`s, their facts
+    /// being known (`Persisted::embedded`): `settle` and `check_units` read it.
+    embedded: Option<&'p Embedded<'p>>,
     /// The threads the rounds' checks run on (`run`).
     threads: usize,
     /// The checks workers ran that the run adopted (`fresh_check`), the checks it offered them
@@ -276,7 +276,7 @@ impl<'p> Driver<'p> {
         probe: Option<Box<probe::Probe<'p>>>,
         only: Option<&ItemSet>,
         prev: Option<(Prior<'_>, Memo)>,
-        persisted: Option<&Persisted>,
+        persisted: Option<&'p Persisted<'p>>,
         watch: Option<Watch<'p>>,
     ) -> Option<(Self, Vec<Diag>)> {
         let threads = *workers::THREADS;
@@ -295,7 +295,7 @@ impl<'p> Driver<'p> {
         probe: Option<Box<probe::Probe<'p>>>,
         only: Option<&ItemSet>,
         prev: Option<(Prior<'_>, Memo)>,
-        persisted: Option<&Persisted>,
+        persisted: Option<&'p Persisted<'p>>,
         watch: Option<Watch<'p>>,
         threads: usize,
     ) -> (Self, Vec<Diag>) {
@@ -350,7 +350,7 @@ impl<'p> Driver<'p> {
             replayed: 0,
             versions: Vec::new(),
             version: Vec::new(),
-            embedded: persisted.is_some_and(|p| p.embedded),
+            embedded: persisted.and_then(|p| p.embedded),
             threads,
             #[cfg(test)]
             adopted: 0,
@@ -365,8 +365,7 @@ impl<'p> Driver<'p> {
         };
         d.memo.decls = Some(Arc::clone(&decls.memo));
         if let Some(units) = decls.units.take() {
-            let stuck = d.check_units(prog, units, only, watch.map(|w| w.progress));
-            decls.diags.extend(stuck);
+            d.check_units(prog, units, only, watch.map(|w| w.progress));
         }
         // What this run could have reused of units it did not check stays reusable.
         d.memo.kept = std::mem::take(&mut d.reuse).unchecked(&d.view);
@@ -380,20 +379,21 @@ impl<'p> Driver<'p> {
     /// unit of a std module the program loads, is checked where a check reads it (`settle`):
     /// each is the same text in every program and names only its own library's items, the
     /// prelude is checked whole by `check::report_reach` over all its items (decision 834) and
-    /// a std module by its own check as the entry (`weir check --lib`; decision 2440). Tells
-    /// `progress` after each instance check. Returns what no check reports: the rounds'
-    /// missing fixpoint.
+    /// a std module by its own check as the entry (`weir check --lib`; decision 2440). Under
+    /// `embedded` no reader looks into a covered unit, so a library unit that is not covered is
+    /// checked at once (decision 16427). Tells `progress` after each instance check.
     fn check_units(
         &mut self,
         prog: &'p Program,
         lists: [Vec<(Span, Unit<'p>)>; 5],
         only: Option<&ItemSet>,
         progress: Option<&dyn Fn(Progress)>,
-    ) -> Vec<Diag> {
+    ) {
         for mut units in lists {
-            units.retain(|(site, _)| match only {
+            units.retain(|(site, unit)| match only {
                 Some(o) => o.contains(&site.item),
-                None => !prog.library(site.file) && !prog.interfaces.imports.contains(&site.file),
+                None if prog.library(site.file) => self.embedded.is_some_and(|e| !e.covers(*unit)),
+                None => !prog.interfaces.imports.contains(&site.file),
             });
             units.sort_by_key(|u| u.0);
             for (site, unit) in units {
@@ -401,12 +401,7 @@ impl<'p> Driver<'p> {
             }
         }
         self.order_calls(prog);
-        let stuck = self.run(progress);
-        // No check emits these, so the probe records them here, as `err_blamed` does a check's.
-        for d in &stuck {
-            self.c.probe_unchecked(d);
-        }
-        stuck
+        self.run(progress);
     }
 
     /// Notes, before any check, the calls and installations written in the bodies of the
@@ -458,7 +453,7 @@ impl<'p> Driver<'p> {
         }
     }
 
-    /// Every diagnostic once: the declarations' (`decls`, the rounds' own appended), then each
+    /// Every diagnostic once: the declarations' (`decls`), then each
     /// instance's in discovery order. An item whose reach names a `const` without a value
     /// reports nothing but W-Const and R-Comptime: its checks may read the missing value
     /// (R-Comptime clause 2). A name declared twice is always reported: it is why no `const`
@@ -557,12 +552,13 @@ impl<'p> Driver<'p> {
     /// Rounds (core.md §3.7, *Rounds*): every queued instance, and every one created on the
     /// way, is checked against the summaries the previous round published, then the round's
     /// summaries are published at once and the instances that used a changed one are queued
-    /// for the next round, so the result does not depend on the order of checks. A round that
-    /// repeats an earlier state never ends, and is reported (`no_fixpoint`). An instance that
+    /// for the next round, so the result does not depend on the order of checks. Rounds that
+    /// repeat an earlier state would never end: they start over from the bounds they went
+    /// round (`settle_bounds`). An instance that
     /// another queued one may still change waits for it (`hold_back`). Over more than
     /// one thread (`workers::THREADS`) and with no probe, workers run the checks ahead
     /// (`offer`), each taken back in this order (`check_instance`).
-    fn run(&mut self, progress: Option<&dyn Fn(Progress)>) -> Vec<Diag> {
+    fn run(&mut self, progress: Option<&dyn Fn(Progress)>) {
         let threads = self.threads;
         if threads < 2 || self.c.probe.is_some() {
             return self.rounds(progress, None);
@@ -570,13 +566,12 @@ impl<'p> Driver<'p> {
         // The driver mostly waits for the check it takes back next, so each thread is a worker.
         std::thread::scope(|s| {
             let mut pool = Pool::new(s, threads);
-            let diags = self.rounds(progress, Some(&mut pool));
+            self.rounds(progress, Some(&mut pool));
             #[cfg(test)]
             {
                 self.workers = pool.started();
             }
-            diags
-        })
+        });
     }
 
     /// `run`'s rounds, offering their checks to `pool`'s workers when given.
@@ -584,13 +579,13 @@ impl<'p> Driver<'p> {
         &mut self,
         progress: Option<&dyn Fn(Progress)>,
         mut pool: Option<&mut Pool<'_, '_, 'p>>,
-    ) -> Vec<Diag> {
+    ) {
         let mut states: Vec<RoundState> = Vec::new();
         // Each round's state by its summaries' versions and its queue, to its first round.
         let mut seen: HashMap<(Vec<u32>, BTreeSet<usize>), usize> = HashMap::new();
-        let mut checked = 0;
+        let (mut round, mut checked) = (0, 0);
         loop {
-            let round = states.len() as u32 + 1;
+            round += 1;
             let mut done = Vec::new();
             let held = self.hold_back(states.is_empty());
             // The round's view, which the workers fork, made at its first offer.
@@ -626,17 +621,18 @@ impl<'p> Driver<'p> {
             self.work.extend(held);
             self.publish(done);
             if self.work.is_empty() {
-                return Vec::new();
+                return;
             }
             let state: RoundState = self.view.state();
             let at = (self.version.clone(), self.work.iter().copied().collect());
             let k = *seen.entry(at).or_insert(states.len());
             if k < states.len() {
-                for id in &self.work {
-                    self.insts[*id].queued = false;
-                }
-                self.work.clear();
-                return self.no_fixpoint(&states[k..]);
+                self.settle_bounds(&states, k);
+                states.clear();
+                seen.clear();
+                // The workers' checkers hold what they learnt of the rounds left behind.
+                pool = None;
+                continue;
             }
             states.push(state);
         }
@@ -758,20 +754,51 @@ impl<'p> Driver<'p> {
         }
     }
 
-    /// R-Bound at each code unit whose summary differs between the states of a cycle of rounds
-    /// (`cycle`, from the repeated state on): inference has no fixpoint to report.
-    fn no_fixpoint(&self, cycle: &[RoundState]) -> Vec<Diag> {
-        (self.insts.iter().enumerate())
-            .filter(|(id, _)| cycle.iter().any(|s| s.get(*id) != cycle[0].get(*id)))
-            .map(|(_, i)| {
-                let msg = format!(
-                    "inference reaches no fixpoint: the summary of {} changes in every round of a cycle of {} rounds (an analysis is not monotone; R-Bound)",
-                    i.name,
-                    cycle.len()
-                );
-                Diag::new(Rule::Bound, i.site, msg)
-            })
-            .collect()
+    /// Starts the rounds over, every unit from the bounds it had in each round of the cycle that
+    /// `states[k]` begins, met, or, where the rounds already start from all of those, in every
+    /// round since they last started (R-Bound clause 20).
+    ///
+    /// A failure is blamed on its first fact that the unit's bounds can remove, and a cause a
+    /// later round adds to that fact moves the blame, so a need may come and go. Kept, needs only
+    /// add up: each start is strictly narrower than the last, in finitely many components. From a
+    /// start no round narrows, bounds stand still and the facts under them only grow from none,
+    /// so those rounds end.
+    fn settle_bounds(&mut self, states: &[RoundState], k: usize) {
+        let mut floors = Arc::unwrap_or_clone(std::mem::take(&mut self.view.floors));
+        let mut narrowed = false;
+        for from in [&states[k..], states] {
+            for (id, s) in from.iter().flat_map(|s| s.iter().enumerate()) {
+                for c in s.iter().flat_map(|s| &s.why) {
+                    let floor: &mut Vec<Constraint> =
+                        floors.entry(self.insts[id].unit).or_default();
+                    if !floor.iter().any(|f| f.need == c.need) {
+                        floor.push(c.clone());
+                        narrowed = true;
+                    }
+                }
+            }
+            if narrowed {
+                break;
+            }
+        }
+        assert!(
+            narrowed,
+            "internal checker error: rounds under settled bounds repeat a state (an analysis is not monotone)"
+        );
+        self.view.floors = Arc::new(floors);
+        self.view.unpublish();
+        self.version.fill(u32::MAX);
+        for id in 0..self.insts.len() {
+            let inst = &mut self.insts[id];
+            (inst.last, inst.published) = (None, None);
+            self.enqueue(id);
+        }
+    }
+
+    /// Whether `unit`'s check starts from bounds the rounds settled (`settle_bounds`): the memos
+    /// know a check by what it read, not by those.
+    fn settled(&self, unit: Unit<'p>) -> bool {
+        self.view.floors.contains_key(&unit)
     }
 
     /// Offers `pool`'s workers the checks queued since the last offer that no earlier check
@@ -849,10 +876,16 @@ impl<'p> Driver<'p> {
         if let Some(entry) = self.replay_last(id) {
             debug_assert!(!offered, "{}: offered, then replayed", self.insts[id].name);
             self.replayed += 1;
-            self.memo.entries.push(Arc::clone(&entry));
+            if !self.settled(unit) {
+                self.memo.entries.push(Arc::clone(&entry));
+            }
             return entry;
         }
-        let entry = match self.reuse.replay(unit, &mut self.view) {
+        let settled = self.settled(unit);
+        let reused = (!settled)
+            .then(|| self.reuse.replay(unit, &mut self.view))
+            .flatten();
+        let entry = match reused {
             Some(e) => {
                 debug_assert!(!offered, "{}: offered, then reused", self.insts[id].name);
                 self.reused += 1;
@@ -874,6 +907,7 @@ impl<'p> Driver<'p> {
                 let disk = self
                     .disk
                     .as_mut()
+                    .filter(|_| !settled)
                     .and_then(|d| d.replay(unit, &self.view, &self.c, self.memo.entries.len()));
                 let UnitCheck {
                     summary,
@@ -914,7 +948,9 @@ impl<'p> Driver<'p> {
                 ))
             }
         };
-        self.memo.entries.push(Arc::clone(&entry));
+        if !settled {
+            self.memo.entries.push(Arc::clone(&entry));
+        }
         self.insts[id].last = Some(Arc::clone(&entry));
         entry
     }
@@ -1089,7 +1125,7 @@ impl<'p> Driver<'p> {
         for &unit in reached {
             // These callers read the committed interface, not the implementation. Unpublished
             // helpers, handlers and glue reached via summary reads still go through `units`.
-            if self.embedded && self.c.decl_span(unit).file.embedded().is_some() {
+            if self.embedded.is_some_and(|e| e.covers(unit)) {
                 continue;
             }
             if self.view.instance_of(unit).is_none() {
@@ -1171,28 +1207,6 @@ mod tests {
         assert!(checked > before, "the check builds the call graph");
         assert!(!an.interfaces().expect("parses").is_empty());
         assert_eq!(built(), checked, "rendering built another call graph");
-    }
-
-    /// `no_fixpoint` on a cycle built by hand (core.md R-Bound clause 20, decision 136; the corpus
-    /// reaches one through the rounds in R-bound-no-fixpoint-sched-cycle-kernel): two states that
-    /// differ only in `f`'s body instance.
-    #[test]
-    fn a_repeated_round_state_is_r_bound_at_each_moving_unit() {
-        let src = "fn f() -> Int { 1 }\nfn main() -> Int { f() }";
-        let prog = crate::Analysis::new("t.w", src)
-            .into_program()
-            .expect("parses");
-        let (d, diags) = Driver::check_program(&prog, None);
-        assert!(diags.is_empty());
-        let f = d.c.idx.fn_decl("f").expect("f");
-        let id = d.view.instance_of(Unit::Fn("f")).expect("f's instance");
-        let a: Vec<Option<Arc<InstSummary>>> =
-            (0..d.insts.len()).map(|i| d.summary(i).cloned()).collect();
-        let mut b = a.clone();
-        Arc::make_mut(b[id].as_mut().expect("checked")).migrates = fixed();
-        let ds = d.no_fixpoint(&[a, b]);
-        let got: Vec<(Rule, Span)> = ds.iter().map(|d| (d.rule, d.span)).collect();
-        assert_eq!(got, vec![(Rule::Bound, f.span)]);
     }
 
     /// A round checks no instance that another queued one may still change (`hold_back`): along a
@@ -1375,28 +1389,42 @@ mod tests {
         assert_eq!((d.offers, d.workers), (0, 0));
     }
 
-    /// A round whose state repeats an earlier round's ends the rounds (`rounds`, `no_fixpoint`):
-    /// R-bound-no-fixpoint-sched-cycle-kernel's check reports its cycle of rounds in its fifth
-    /// round, the first to repeat a state, instead of running on (found by the mutation pass:
-    /// `rounds`' `<` as `>`, a check that never ended).
+    /// Rounds whose state repeats an earlier round's start over (`rounds`, `settle_bounds`):
+    /// A-bound-rounds-settle-kernel's check starts over in the first round to repeat a state
+    /// and ends, instead of running on (found by the mutation pass: `rounds`' `<` as `>`, a
+    /// check that never ended). A later run reuses no check made from the bounds it settled.
     #[test]
-    fn a_repeated_round_state_ends_the_rounds() {
+    fn rounds_that_repeat_a_state_start_over() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/corpus/reject/R-bound-no-fixpoint-sched-cycle-kernel.w");
+            .join("tests/corpus/accept/A-bound-rounds-settle-kernel.w");
         let src = std::fs::read_to_string(path).expect("readable");
         let prog = crate::Analysis::new("t.w", &src)
             .into_program()
             .expect("parses");
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let progress = |p: Progress| assert!(p.round <= 5, "round {}", p.round);
+        let progress = |p: Progress| assert!(p.round <= 12, "round {}", p.round);
         let watch = Watch {
             cancel: &cancel,
             progress: &progress,
         };
-        let (_, diags) =
+        let (d, diags) =
             Driver::check_program_watched(&prog, None, None, None, None, Some(watch), 1);
-        let bound = diags.iter().filter(|d| d.rule == Rule::Bound).count();
-        assert_eq!(bound, 2, "{diags:?}");
+        assert!(diags.is_empty(), "{diags:?}");
+        let id = d.view.instance_of(Unit::Handler("H0")).expect("`H0`");
+        let settled = d.summary(id).expect("checked").bounds.clone();
+        let prev = d.memo;
+        let (d, diags) = Driver::check_program_watched(
+            &prog,
+            None,
+            None,
+            Some((Prior::Program(&prog), prev)),
+            None,
+            None,
+            1,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(d.summary(id).expect("checked").bounds, settled);
+        assert!(!d.memo.entries.is_empty() && d.ran.contains(&id));
     }
 
     /// Under debug assertions an adopted check is compared with the driver's (`assert_adopted`):

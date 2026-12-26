@@ -16,21 +16,17 @@ pub(super) fn export_loans(
     is_cb: impl Fn(&String) -> bool,
 ) -> Loans {
     let index = |u: &usize| cap_uids.iter().position(|c| c == u);
-    let pairs = |of: &VecSet<(usize, usize, bool)>| {
-        (of.iter())
-            .filter_map(|(a, b, x)| Some((index(a)?, index(b)?, *x)))
-            .collect()
-    };
     Loans {
-        caps: pairs(&loans.caps),
-        over: pairs(&loans.over),
+        caps: (loans.caps.iter())
+            .filter_map(|(a, b, h)| Some((index(a)?, index(b)?, *h)))
+            .collect(),
         calls: (loans.calls.iter())
             .filter(|(_, g, _)| match g {
                 LoanSite::Callback(n) => is_cb(n),
                 // A function's are its parameters' marks (`Marks::backed_loans`).
                 LoanSite::Backing(_) => false,
             })
-            .filter_map(|(a, g, x)| Some((index(a)?, g.clone(), *x)))
+            .filter_map(|(a, g, h)| Some((index(a)?, g.clone(), *h)))
             .collect(),
     }
 }
@@ -116,9 +112,10 @@ pub(super) struct Eff {
     /// Callback parameters called: a boundary forbidding an edge narrows their envelopes
     /// instead (R-Envelope).
     pub(super) calls: VecSet<String>,
-    /// (callback, uid): the callback reaches an op argument of that capability; the caller
-    /// checks R-NoReentry.
-    pub(super) reenter: VecSet<(String, usize)>,
+    /// (callback, capability parameter of its type, uid): the callback is called with the
+    /// instance there; no uid, with one that code this one hands it to makes itself
+    /// (`CallbackSummary::given`).
+    pub(super) given: VecSet<(String, usize, Option<usize>)>,
     /// Instances, by uid, whose clauses this code may run, with their Δ_inst (R-NoReentry).
     pub(super) enters: VecSet<usize>,
     /// The `Alloc` instances, by uid, this code may run as an owner's backing (R-Owner clause
@@ -139,9 +136,6 @@ pub(super) struct Eff {
     /// Callback parameters called as cleanup on an abort: what the closure supplied for one may
     /// suspend on, a `cancel` re-enters (`CallbackSummary::in_cleanup`).
     pub(super) cleanup_calls: VecSet<String>,
-    /// (entered, receiving), by uid: a closure that may enter the first was handed to an op of
-    /// the second; for capability parameters only the caller knows Δ_inst (R-NoReentry).
-    pub(super) reenter_caps: VecSet<(usize, usize)>,
     /// The edges of `aborts` and `susp`, by the instance and op they are taken through, which the
     /// levels of two capability parameters do not tell apart (R-Envelope clause 13).
     pub(super) takes: VecSet<Take>,
@@ -236,27 +230,78 @@ pub(super) fn union<T: Ord>(into: &mut BTreeSet<T>, mut from: BTreeSet<T>) {
     into.extend(from);
 }
 
+/// Of which instances a loan taken through a capability is, where that capability is supplied
+/// (R-Loan clause 12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LoanOf {
+    /// A borrow of what one of its ops lent (`CapInfo::handed_lent`).
+    Lent,
+    /// The receiver a clause of it holds where code handed to its op runs (R-NoReentry): its
+    /// own alone, since the clause hands no op argument on.
+    Receiver,
+    /// What is held of it where the backing of an owner runs, which its clauses may hand on:
+    /// its own state or receiver, and those of all it was given (`CapInfo::lent`).
+    Reach,
+}
+
+/// A loan as `Loans` records it. `any_mode`: it conflicts under a `shared` receiver too, a
+/// `&mut` borrow, or a clause that runs a callback elsewhere than where it was performed or
+/// under a lock (R-Loan, Mode; R-NoReentry clause 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Hold {
+    pub(super) of: LoanOf,
+    pub(super) any_mode: bool,
+}
+
+impl Hold {
+    pub(super) fn new(of: LoanOf, any_mode: bool) -> Hold {
+        Hold { of, any_mode }
+    }
+    /// As it is recorded where the backing of an owner runs: the clause holding a receiver may
+    /// have been handed the owner beside the closure, so it is of all its clauses hold.
+    pub(super) fn at_backing(self) -> Hold {
+        Hold::new(LoanOf::Reach, self.any_mode)
+    }
+    /// The instances it is a loan of where `c` is supplied, each with its `excl` fact.
+    pub(super) fn lent(self, c: &CapInfo) -> BTreeMap<usize, Fact> {
+        match self.of {
+            LoanOf::Lent => c.handed_lent(),
+            LoanOf::Receiver => c.receiver(),
+            LoanOf::Reach => CapInfo::lent(c),
+        }
+    }
+    /// The rule that names a conflict with it.
+    pub(super) fn rule(self) -> Rule {
+        match self.of {
+            LoanOf::Receiver => Rule::NoReentry,
+            LoanOf::Lent | LoanOf::Reach => Rule::Loan,
+        }
+    }
+    /// What it holds of the capability a message names next.
+    pub(super) fn what(self) -> &'static str {
+        match self.of {
+            LoanOf::Lent => "a borrow of the state of",
+            LoanOf::Receiver => "the receiver of",
+            LoanOf::Reach => "a loan of the state of",
+        }
+    }
+}
+
 /// Receiver loans on capability parameters that meet another capability parameter or a
 /// callback: only the caller can check them (R-Loan). By uid in an `Eff`, by capability
 /// parameter index in an `InstSummary`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Loans {
-    /// (loaned, entered, exclusive): a borrow of the first's state is live where the second
-    /// may be entered; `exclusive`: some such borrow is `&mut` (R-Loan's Mode).
-    pub(super) caps: VecSet<(usize, usize, bool)>,
-    /// (loaned, running, exclusive): a loan of the first where the backing of an owner made
-    /// over the second runs, or one its op lent: a borrow of its state, or the receiver a
-    /// clause of it, or of one it was given, holds (`CapInfo::lent`).
-    pub(super) over: VecSet<(usize, usize, bool)>,
-    /// (loaned, site, exclusive): a borrow of the state is live across a call of a callback or
-    /// a backing's entry.
-    pub(super) calls: VecSet<(usize, LoanSite, bool)>,
+    /// (loaned, entered): a loan of the first is held where the second may be entered, or the
+    /// backing of an owner made over it, or one its op lent, runs.
+    pub(super) caps: VecSet<(usize, usize, Hold)>,
+    /// (loaned, site): a loan is held across a call of a callback or a backing's entry.
+    pub(super) calls: VecSet<(usize, LoanSite, Hold)>,
 }
 
 impl Loans {
     pub(super) fn join(&mut self, o: Loans) {
         self.caps.union(o.caps);
-        self.over.union(o.over);
         self.calls.union(o.calls);
     }
 }
@@ -340,14 +385,13 @@ impl Eff {
             caps,
             diverge,
             calls,
-            reenter,
+            given,
             enters,
             backs: _,
             susp_on,
             cleanup_on,
             cleanup_handed,
             cleanup_calls,
-            reenter_caps,
             takes,
             kept,
             sched,
@@ -454,12 +498,8 @@ impl Eff {
             }
         }
         e.calls = calls.clone();
-        e.reenter = (reenter.iter())
-            .filter_map(|(g, u)| Some((g.clone(), (r.uid)(*u)?)))
-            .collect();
-        // What entering the first runs, where a `with` supplies it, `site_exit` adds.
-        e.reenter_caps = (reenter_caps.iter())
-            .filter_map(|(a, b)| Some(((r.uid)(*a)?, (r.uid)(*b)?)))
+        e.given = (given.iter())
+            .map(|(g, i, u)| (g.clone(), *i, u.and_then(|u| (r.uid)(u))))
             .collect();
         e.takes = (takes.iter())
             .filter_map(|t| {
@@ -517,16 +557,12 @@ impl Eff {
         if !r.loans {
             return e;
         }
-        let pairs = |of: &VecSet<(usize, usize, bool)>| {
-            (of.iter())
-                .filter_map(|(a, b, x)| Some(((r.uid)(*a)?, (r.uid)(*b)?, *x)))
-                .collect()
-        };
         e.loans = Loans {
-            caps: pairs(&loans.caps),
-            over: pairs(&loans.over),
+            caps: (loans.caps.iter())
+                .filter_map(|(a, b, h)| Some(((r.uid)(*a)?, (r.uid)(*b)?, *h)))
+                .collect(),
             calls: (loans.calls.iter())
-                .filter_map(|(a, g, x)| Some(((r.uid)(*a)?, g.clone(), *x)))
+                .filter_map(|(a, g, h)| Some(((r.uid)(*a)?, g.clone(), *h)))
                 .collect(),
         };
         e
@@ -565,14 +601,13 @@ impl Eff {
             caps,
             diverge,
             calls,
-            reenter,
+            given,
             enters,
             backs,
             susp_on,
             cleanup_on,
             cleanup_handed,
             cleanup_calls,
-            reenter_caps,
             takes,
             kept,
             sched,
@@ -580,7 +615,6 @@ impl Eff {
             loans:
                 Loans {
                     caps: loan_caps,
-                    over: loan_over,
                     calls: loan_calls,
                 },
             sites:
@@ -601,19 +635,17 @@ impl Eff {
             && gets.is_empty()
             && caps.is_empty()
             && calls.is_empty()
-            && reenter.is_empty()
+            && given.is_empty()
             && enters.is_empty()
             && backs.is_empty()
             && susp_on.is_empty()
             && cleanup_on.is_empty()
             && cleanup_handed.is_empty()
             && cleanup_calls.is_empty()
-            && reenter_caps.is_empty()
             && takes.is_empty()
             && kept.is_empty()
             && held.is_empty()
             && loan_caps.is_empty()
-            && loan_over.is_empty()
             && loan_calls.is_empty()
             && site_atoms.is_empty()
             && site_aborts.is_empty()
@@ -647,14 +679,13 @@ impl Eff {
             caps,
             diverge,
             calls,
-            reenter,
+            given,
             enters,
             backs,
             susp_on,
             cleanup_on,
             cleanup_handed,
             cleanup_calls,
-            reenter_caps,
             takes,
             kept,
             sched,
@@ -686,14 +717,13 @@ impl Eff {
         self.caps.union(caps);
         self.diverge |= diverge;
         self.calls.union(calls);
-        self.reenter.union(reenter);
+        self.given.union(given);
         self.enters.union(enters);
         self.backs.union(backs);
         self.susp_on.union(susp_on);
         self.cleanup_on.union(cleanup_on);
         self.cleanup_handed.union(cleanup_handed);
         self.cleanup_calls.union(cleanup_calls);
-        self.reenter_caps.union(reenter_caps);
         self.takes.union(takes);
         self.kept.union(kept);
         self.sched |= sched;
@@ -1201,6 +1231,10 @@ impl CapInfo {
             Recv::Excl => self.cause(Narrowing::Attr(BoundAttr::Shared)),
             Recv::Shared => Fact::new(),
         }
+    }
+    /// The loan a clause of this instance holds of its own receiver while it runs.
+    pub(super) fn receiver(&self) -> BTreeMap<usize, Fact> {
+        BTreeMap::from([(self.uid, self.excl())])
     }
     /// What entering this capability enters (R-NoReentry, R-Loan): its instance, then the
     /// Δ_inst instances its clauses may run (`reach`). The one answer every entry reads: a

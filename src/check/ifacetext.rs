@@ -34,8 +34,17 @@ pub(super) const CLEANUP_ON: &str = "its cleanup may suspend on ";
 pub(super) const IN_CLEANUP: &str = "called as cleanup";
 pub(super) const QUIET: &str = "its cleanup may not suspend on ";
 
-/// How a line says a loan is held where a backing over another capability runs
-/// (`Loans::over`, R-Loan clause 12).
+/// How a callback line says which capabilities it is called with, as which of its own
+/// (`CallbackSummary::given`), and one it is called with that is no parameter of the function.
+pub(super) const GIVEN: &str = "given ";
+pub(super) const MADE: &str = "its own";
+
+/// How a line names a loan of a capability (`Loans`, R-Loan clause 12), a receiver apart, that it
+/// conflicts under a `shared` receiver too, and that it is held where a backing over another
+/// capability runs (`LoanOf::Reach`).
+pub(super) const LOAN: &str = "loan of ";
+pub(super) const RECEIVER: &str = "receiver of ";
+pub(super) const EXCLUSIVE: &str = " (exclusive)";
 pub(super) const OVER: &str = " across a backing over ";
 
 /// One item's interface: its header line, whether the item is `pub`, and its indented lines.

@@ -231,6 +231,7 @@ impl<'s> Parser<'s> {
             return Ok(());
         }
         self.bump();
+        self.in_cond = false;
         let r = self.nested(Self::coalesce_expr);
         self.end(m, SyntaxKind::ExprRange);
         r
@@ -245,6 +246,7 @@ impl<'s> Parser<'s> {
             return Ok(());
         }
         self.bump();
+        self.in_cond = false;
         if let TokenKind::Sym(Sym::RParen | Sym::RBrace | Sym::RBracket | Sym::Semi | Sym::Comma) =
             self.peek().kind
         {
@@ -1455,7 +1457,7 @@ impl<'s> Parser<'s> {
         })
     }
 
-    fn pattern_alt(&mut self) -> PResult<()> {
+    pub(super) fn pattern_alt(&mut self) -> PResult<()> {
         self.sub(SyntaxKind::PatternAlt, |p| {
             // `&p` (`&&p` two of them): a borrow, `p` matching what it points to.
             if p.is_sym(Sym::Amp) || p.is_sym(Sym::AndAnd) {

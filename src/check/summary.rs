@@ -16,10 +16,9 @@ pub(super) struct Marks {
     /// The backing of an owner it is, holds or borrows runs here: an allocation through it, a
     /// release (R-Owner clause 5).
     pub(super) backed: bool,
-    /// The capability instances, by uid, whose state a borrow live where that backing runs
-    /// borrows, each with whether some such borrow is exclusive: unseen code a caller supplies,
-    /// as a callback is (`LoanSite::Backing`, R-Loan clause 12).
-    pub(super) backed_loans: VecSet<(usize, bool)>,
+    /// The capability instances, by uid, a loan of which is held where that backing runs:
+    /// unseen code a caller supplies, as a callback is (`LoanSite::Backing`, R-Loan clause 12).
+    pub(super) backed_loans: VecSet<(usize, Hold)>,
     /// It is read on another strand while a `with` body may run, first here (R-Spawn clause 21).
     pub(super) beside: Option<Span>,
 }
@@ -216,9 +215,10 @@ pub(super) fn abort_facts(e: &Eff, uids: &[usize]) -> BTreeMap<usize, Fact> {
 pub(super) struct CallbackSummary {
     /// Edges R-Edge admits where the callback runs (R-Envelope).
     pub(super) env: Edges,
-    /// Capability parameters, by index, receiving the callback as an op argument: a callback
-    /// capturing the capability supplied there would re-enter its clause (R-NoReentry).
-    pub(super) reenters: BTreeSet<usize>,
+    /// (its capability parameter, the function's), by index: some call hands it that one there,
+    /// or, for none, one the function or code it hands the callback to makes itself. What a
+    /// closure holds of its own, it holds of what is supplied there (`Checker::handed_on`).
+    pub(super) given: BTreeSet<(usize, Option<usize>)>,
     /// Each call of the callback where the body holds something that may not move, in order,
     /// with why and its fact (`param_fact`): a closure supplied for it may not move the task
     /// there (R-Migrate).
@@ -255,7 +255,7 @@ impl PartialEq for CallbackSummary {
     fn eq(&self, o: &Self) -> bool {
         let CallbackSummary {
             env,
-            reenters,
+            given,
             pinned,
             holds,
             locked,
@@ -267,7 +267,7 @@ impl PartialEq for CallbackSummary {
             quiet,
         } = self;
         *env == o.env
-            && *reenters == o.reenters
+            && *given == o.given
             && pinned.len() == o.pinned.len()
             && (pinned.iter().zip(&o.pinned)).all(|((_, m, f), (_, n, g))| m == n && f == g)
             && *holds == o.holds
@@ -311,9 +311,6 @@ pub(super) struct InstSummary {
     /// Capability parameters, by index, whose instance the result holds without borrowing its
     /// state: a region owner built over them (R-Escape).
     pub(super) holds_caps: BTreeSet<usize>,
-    /// (entered, receiving) capability parameters, by index: the caller checks that the first
-    /// is not, and does not reach through Δ_inst, the second (R-NoReentry).
-    pub(super) cap_reenters: BTreeSet<(usize, usize)>,
     /// Code taking edges the body hands to a suspending op of a capability parameter (by index),
     /// whose `with` the handlers it takes them to must enclose (R-Envelope clause 13).
     pub(super) kept: BTreeSet<Kept>,
@@ -390,7 +387,6 @@ impl PartialEq for InstSummary {
             enters_backings,
             borrows_caps,
             holds_caps,
-            cap_reenters,
             kept,
             cleanup_on,
             gets,
@@ -418,7 +414,6 @@ impl PartialEq for InstSummary {
             && *enters_backings == o.enters_backings
             && *borrows_caps == o.borrows_caps
             && *holds_caps == o.holds_caps
-            && *cap_reenters == o.cap_reenters
             && *kept == o.kept
             && *cleanup_on == o.cleanup_on
             && *gets == o.gets
@@ -728,7 +723,7 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
                         .limit
                         .as_ref()
                         .map_or(Edges::ALL, |b| idx.resolve_bound(b).edges),
-                    reenters: BTreeSet::new(),
+                    given: BTreeSet::new(),
                     pinned: Vec::new(),
                     holds: BTreeSet::new(),
                     locked: false,
@@ -748,7 +743,6 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
         enters_backings: BTreeSet::new(),
         borrows_caps: BTreeSet::new(),
         holds_caps: BTreeSet::new(),
-        cap_reenters: BTreeSet::new(),
         kept: BTreeSet::new(),
         cleanup_on: BTreeSet::new(),
         gets: BTreeSet::new(),

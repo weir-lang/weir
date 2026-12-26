@@ -428,11 +428,12 @@ impl Scope {
     /// entry's `main`, the program's root (surface.md §11). A root-module item named as a
     /// built-in takes `__0`, which no module path spells: Core W reads a call of a built-in's
     /// name as the built-in whatever binds it, and the item shadows it in its module (§7). So
-    /// does one named by a type word of Core W's alone (`Slice`).
+    /// does one named by a type word of Core W's (`Slice`, `Mutex`).
     pub fn mangle(&self, file: FileId, surface_name: &str) -> String {
         let builtin = || {
             crate::syntax::Builtin::from_name(surface_name).is_some()
                 || super::core_type_word(surface_name)
+                || super::hidable_type(surface_name)
         };
         match self.modules.get(&file) {
             Some(_) if file == FileId::ENTRY && surface_name == "main" => "main".to_string(),

@@ -1,5 +1,5 @@
 // corpus.md §5.L.5 R-noreentry-glue-same-instance ❌ R-NoReentry: drop glue hands `h.run` a closure performing on `g`, and the `destroy` supplies one instance for both
-// Hole 9930 (found by spike: stream HuntAlias, round r9800). The glue records `g ↦ h` over its `drop[caps]` (R-NoReentry clause 6); its destruction is the caller that judges the record against the capabilities R-DropRow clause 15 gives it, as a call judges a function's (clause 7).
+// Hole 9930 (found by spike: stream HuntAlias, round r9800). The glue records `g ↦ h` over its `drop[caps]` (R-Loan clause 12); its destruction is the caller that judges the record against the capabilities R-DropRow clause 15 gives it, as a call judges a function's (clause 7).
 //~ ERROR R-NoReentry @12
 //~ UNCHECKED violation receiver-loan
 effect EH { tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; }

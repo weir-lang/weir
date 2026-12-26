@@ -1500,6 +1500,8 @@ impl<'p> Checker<'p> {
         // Each Δ_inst capability, as an argument the installation supplies, admits the bound's
         // capability of its effect.
         let row = self.idx.trait_row(&h.effect);
+        let (others, mut asked, mut shared) = (why.len(), Vec::new(), false);
+        let of_closure = matches!(&args[..], [Ty::Named(n, ..), ..] if n.starts_with(crate::syntax::CLOSURE_STRUCT));
         for (i, ((p, cc), got)) in h.caps.iter().zip(caps).zip(&s.bounds).enumerate() {
             let assumed = match &cc {
                 CanonCap::Row(x, _) => {
@@ -1516,6 +1518,7 @@ impl<'p> Checker<'p> {
                 continue;
             }
             let needs: Vec<String> = lacks.iter().map(|(n, _)| n.on(&p.name)).collect();
+            asked.extend(needs.iter().cloned());
             let mut msg = format!(
                 "it needs {} of what an installation supplies",
                 needs.join(", ")
@@ -1536,10 +1539,17 @@ impl<'p> Checker<'p> {
                     msg.push_str(&format!("; {rule}: {why}"));
                 }
                 notes.extend(hops.iter().cloned());
+                // Who asks, for a report that leaves the rest of `why` out (`surface` below).
+                let named = of_closure && rule == Rule::Bound;
+                let who = why.find(" does not satisfy ").filter(|_| named);
+                let asked = who.map(|_| {
+                    let end = why.find("; ").or(why.find(" (")).unwrap_or(why.len());
+                    format!("{req} required here: {}", &why[..end])
+                });
                 notes.push(Note {
                     span,
                     msg: format!("{req} required here"),
-                    surface: None,
+                    surface: asked,
                 });
             }
             // `shared` asks that a use borrow no state exclusively: say why the bound's is not.
@@ -1547,6 +1557,7 @@ impl<'p> Checker<'p> {
                 .iter()
                 .any(|(n, _)| *n == Narrowing::Attr(BoundAttr::Shared))
             {
+                shared = true;
                 let why_not = match &cc {
                     CanonCap::Row(x, _) => {
                         format!("the row's `{x}` is the installer's, which may be exclusive")
@@ -1566,6 +1577,14 @@ impl<'p> Checker<'p> {
         if why.is_empty() {
             return;
         }
+        // A closure passed for a bound asks no more of its row than the bound's callee grants
+        // (surface.md §5): said of the closure, and of what to write instead.
+        let surface = (of_closure && others == 0 && !shared).then(|| {
+            format!(
+                "this closure needs {}, and one passed for an `Fn` bound may count on nothing of the capabilities its caller hands it but their effects: write a `for` loop in its place, which calls with this function's own",
+                asked.join(", ")
+            )
+        });
         for c in decls {
             let msg = format!(
                 "canonical handler `{}` is not within the trait bound of `{}`: {}",
@@ -1573,7 +1592,10 @@ impl<'p> Checker<'p> {
                 h.effect,
                 why.join("; ")
             );
-            self.err_noted(Rule::Canon, c.span, msg, notes.clone());
+            let at = self.err_blamed(Rule::Canon, c.span, msg, notes.clone(), Blame::new());
+            if let Some(i) = at {
+                self.diags[i].surface.clone_from(&surface);
+            }
         }
     }
 

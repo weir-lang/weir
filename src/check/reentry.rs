@@ -1,13 +1,10 @@
-//! R-NoReentry's pairs `p ↦ c`: code that may enter `p` was handed to an op of `c`, whose clause
-//! may run it. A pair is of all that entering `p` runs (`CapInfo::runs`), never of the instance
-//! alone: where `p` is a handler this code installs, what its clauses run was supplied by this
-//! code's caller, who alone can tell it from `c`. Of `c` it is the instance alone: its clause
-//! hands no op argument on to a capability it was given (clause 8).
+//! R-NoReentry's loans (`LoanOf::Receiver`): a clause of `c` holds its receiver where code handed
+//! to its op runs, so that code may not enter `c` where the two conflict. Recorded and judged as
+//! every loan is (`Loans`, `edges/entering.rs`); here is what a perform records, and what a
+//! closure handed on holds, or runs under, that only its holder decides.
 
+use super::edges::Run;
 use super::*;
-
-/// Pairs (entered, receiving), by uid.
-pub(super) type Pairs = VecSet<(usize, usize)>;
 
 impl CapInfo {
     /// What entering this capability runs: what it enters and the backings of the owners its
@@ -23,6 +20,11 @@ impl CapInfo {
 pub(super) struct Holder<'a> {
     pub(super) who: &'a str,
     pub(super) given: Vec<&'a CapInfo>,
+    /// Which of them it calls the closure with as they are, by the closure's own capability
+    /// parameter (`CallbackSummary::given`).
+    pub(super) own: Vec<(usize, &'a CapInfo)>,
+    /// The closure's capability parameters it may supply a capability it makes itself for.
+    pub(super) own_made: BTreeSet<usize>,
     pub(super) values: Vec<&'a BTreeSet<usize>>,
     pub(super) makes: bool,
 }
@@ -78,94 +80,40 @@ impl Checker<'_> {
                 .is_none_or(|e| e.ops.iter().any(|o| self.lends_carrier(o)))
     }
 
-    /// Argument `a`, which reaches an op of `to`. A closure may not run what enters that
-    /// capability. A callback parameter, or a closure capturing one, has captures only the
-    /// caller knows, so the obligation moves to the caller (`Eff::reenter`).
+    /// Argument `a`, closure `c` if it is one, handed to an op of `to`: it runs where the
+    /// clause holds `to`'s receiver, which conflicts whatever its mode if `any_mode`.
     pub(super) fn reentry_arg(
         &mut self,
         ctx: &Ctx,
         eff: &mut Eff,
         (c, a): (Option<&ClosureSig>, &Expr),
-        to: &CapInfo,
+        (to, any_mode): (&CapInfo, bool),
         (what, span): (&str, Span),
     ) {
-        if let Some(c) = c {
-            if c.enters(to.uid) {
-                self.err(
-                    Rule::NoReentry,
-                    span,
-                    format!("{what} may enter the clauses of the capability it is handed to (directly, or through another capability's clauses); the clause would re-enter its own capability"),
-                );
-            }
-            // A capability parameter's Δ_inst is the caller's to check.
-            let others = (c.eff.enters.iter().chain(&c.eff.backs))
-                .filter(|&&x| x != to.uid && !ctx.is_stand_in(x));
-            (eff.reenter_caps).extend(others.map(|&x| (x, to.uid)));
-            eff.reenter
-                .extend(c.opaque.iter().map(|o| (o.clone(), to.uid)));
-            self.unseen_reentry(ctx, &c.eff.backs, to, (what, span));
-        }
-        let passed = ctx.callback_args(std::slice::from_ref(a));
-        eff.reenter.extend(passed.into_iter().map(|g| (g, to.uid)));
+        let hold = Hold::new(LoanOf::Receiver, any_mode);
+        let mut calls: BTreeSet<String> = ctx.callback_args(std::slice::from_ref(a));
+        calls.extend(c.into_iter().flat_map(|c| c.opaque.iter().cloned()));
+        let none = VecSet::default();
+        let run = Run {
+            enters: c.map_or(&none, |c| &c.eff.enters),
+            backs: c.map_or(&none, |c| &c.eff.backs),
+            calls,
+        };
+        let why = |does: &str| {
+            format!("{what} runs inside that op's clause, which holds its receiver, and {does}")
+        };
+        let lent = (&to.receiver(), hold);
+        self.held_over(ctx, lent, &run, &why, span, &mut eff.loans);
     }
 
-    /// The backings, among `backs`, of owners this code was handed, run where a clause of `to`
-    /// holds its receiver: they meet that loan (R-Loan clause 12). Handler code reports only a
-    /// field's owner: an op argument's was met by the perform that handed it, with this
-    /// clause's Δ_inst holds (decision 2963).
-    fn unseen_reentry<'b>(
-        &mut self,
-        ctx: &Ctx,
-        backs: impl IntoIterator<Item = &'b usize>,
-        to: &CapInfo,
-        (what, span): (&str, Span),
-    ) {
-        for reached in self.stand_ins(ctx, backs, false) {
-            let why = |how: &str| {
-                format!(
-                    "{what} runs the backing of an owner this code was handed, where a clause of the capability it is handed to holds its receiver, which {how}"
-                )
-            };
-            let ours = ctx.holds_field(&reached);
-            let hold = BTreeMap::from([(to.uid, to.excl())]);
-            self.unseen_loan(ctx, (&hold, false, ours), &reached, &why, span);
-        }
-    }
-
-    /// The pairs of a callee, a handler or drop glue, by index, where `got` is supplied for its
-    /// capabilities (clause 7): judged, with `msg` naming the two, and returned as this code's
-    /// own, which its caller judges in turn.
-    pub(super) fn meet_reentry<'c>(
-        &mut self,
-        ctx: Option<&Ctx>,
-        pairs: impl IntoIterator<Item = (usize, usize)>,
-        got: impl Fn(usize) -> Option<&'c CapInfo>,
-        msg: impl Fn(usize, usize) -> String,
-        span: Span,
-    ) -> Pairs {
-        let mut out = Pairs::new();
-        for (x, u) in pairs {
-            let (Some(gx), Some(gu)) = (got(x), got(u)) else {
-                continue;
-            };
-            if gx.runs().any(|e| e == gu.uid) {
-                self.err(Rule::NoReentry, span, msg(x, u));
-            }
-            let seen = |e: &usize| ctx.is_none_or(|ctx| !ctx.is_stand_in(*e));
-            out.extend(gx.runs().filter(seen).map(|e| (e, gu.uid)));
-            if let Some(ctx) = ctx {
-                let what = "code handed to an op of a capability supplied here";
-                self.unseen_reentry(ctx, &*gx.backs, gu, (what, span));
-            }
-        }
-        out
-    }
-
-    /// Closure `c`, handed to `to`: what `to` supplies for `c`'s own capability parameters, and
-    /// the owners it hands it, it makes of what it was given itself, by handlers and owners of
-    /// its own that no signature shows. So running one may run any of them, under the receiver
-    /// of a capability `c` captures (clause 10) or a borrow of its state (R-Loan clause 12).
-    pub(super) fn reentry_given(
+    /// Closure `c`, handed to `to`, which calls it with capabilities and owners the code around
+    /// it cannot name. A loan `c` holds of one of its own capability parameters is of what `to`
+    /// calls it with there: a capability `to` was given, which its summary names, or one it makes
+    /// itself of any it was given, by handlers and owners of its own that no signature shows. A
+    /// receiver of one it makes is of no instance this code names. And where `c` holds a loan of
+    /// a capability it captures and enters one of its own, or runs the backing of an owner it is
+    /// handed, any of what `to` was given may run (R-Loan clause 31).
+    pub(super) fn handed_on(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
@@ -175,80 +123,138 @@ impl Checker<'_> {
         eff: &mut Eff,
     ) {
         let who = to.who;
-        for u in c.param_receivers() {
-            let runs = to.given.iter().flat_map(|g| g.runs());
-            if runs.clone().any(|e| e == u) {
-                let msg = format!(
-                    "this closure hands an op of a capability it captures code that may enter one of its own parameters, and {who} is given the captured one, or one that enters it: what it supplies for the parameter may enter it, which would re-enter its clause"
-                );
-                self.err(Rule::NoReentry, span, msg);
+        for (i, &own) in c.cap_param_uids.iter().enumerate() {
+            let named = || to.own.iter().filter(|(j, _)| *j == i).map(|(_, g)| *g);
+            let makes = to.own_made.contains(&i);
+            for (n, k, _) in c.own_given.iter().filter(|(_, _, u)| *u == own) {
+                (eff.given).extend(named().map(|g| (n.clone(), *k, Some(g.uid))));
+                if makes {
+                    eff.given.insert((n.clone(), *k, None));
+                }
             }
-            let seen = runs.filter(|&e| e != u && !ctx.is_stand_in(e));
-            eff.reenter_caps.extend(seen.map(|e| (e, u)));
-            self.given_loan(ctx, flow, (u, false), &to, span, eff);
-        }
-        // One it neither makes nor was handed, an op of a capability lends it.
-        if !to.makes && !c.param_backs.is_empty() {
-            to.given.retain(|g| self.lends_owner(&g.sig));
-        }
-        for &(u, excl) in c.param_backs.iter().filter(|&&(u, _)| !c.own(u)) {
-            let runs = to.given.iter().flat_map(|g| g.runs());
-            if runs.clone().any(|e| e == u) {
-                let msg = format!(
-                    "this closure holds a loan of the state of a capability it captures where the backing of an owner it is handed runs, and {who} is given that capability, or one that enters it: the owner it hands the closure may be over it"
-                );
-                self.err_blamed(
-                    Rule::Loan,
-                    span,
-                    msg,
-                    Vec::new(),
-                    vec![loan_mode(ctx, (u, excl))],
-                );
+            let none = VecSet::default();
+            for hold in c.own_holds(own) {
+                let why = |does: &str| {
+                    format!(
+                        "this closure holds {} one of its capability parameters where it {does}, and {who} may call it with that instance, or one made over it, there",
+                        hold.what()
+                    )
+                };
+                let run = Run {
+                    enters: &none,
+                    backs: &(c.eff.loans.caps.iter())
+                        .filter(|&&(u, x, h)| u == own && h == hold && !c.own(x))
+                        .map(|&(_, x, _)| x)
+                        .collect(),
+                    calls: (c.eff.loans.calls.iter())
+                        .filter(|(u, _, h)| *u == own && *h == hold)
+                        .filter_map(|(_, s, _)| match s {
+                            LoanSite::Callback(n) => Some(n.clone()),
+                            LoanSite::Backing(_) => None,
+                        })
+                        .collect(),
+                };
+                let mut loans: Vec<_> = named().map(|g| (hold.lent(g), hold)).collect();
+                if makes && hold.of != LoanOf::Receiver {
+                    let all = to.given.iter().flat_map(|g| CapInfo::lent(g)).collect();
+                    loans.push((all, hold.at_backing()));
+                }
+                let unseen = c
+                    .own_backs
+                    .iter()
+                    .filter(|(u, h, _)| *u == own && *h == hold);
+                let unseen: Vec<BTreeSet<usize>> =
+                    unseen.map(|&(_, _, n)| BTreeSet::from([n])).collect();
+                for (lent, hold) in loans {
+                    self.held_over(ctx, (&lent, hold), &run, &why, span, &mut eff.loans);
+                    for reached in &unseen {
+                        let ours = ctx.meets_unseen(hold, reached);
+                        let why = |how: &str| {
+                            why(&format!(
+                                "runs the backing of an owner this code was handed, which {how}"
+                            ))
+                        };
+                        self.unseen_loan(ctx, (&lent, hold, ours), reached, &why, span);
+                    }
+                }
             }
-            let seen = runs.filter(|&e| e != u && !ctx.is_stand_in(e));
-            eff.loans.over.extend(seen.map(|e| (u, e, excl)));
-            self.given_loan(ctx, flow, (u, excl), &to, span, eff);
+        }
+        let held = (c.eff.loans.caps.iter())
+            .filter(|&&(u, x, _)| c.own(x) && !c.own(u))
+            .map(|&(u, _, h)| (u, h));
+        let backs = (c.param_backs.iter())
+            .filter(|&&(u, _)| !c.own(u))
+            .map(|&(u, h)| (u, h.at_backing()));
+        let loans: [(&str, BTreeSet<(usize, Hold)>); 2] = [
+            (
+                "enters one of its own capability parameters",
+                held.collect(),
+            ),
+            ("runs the backing of an owner it is handed", backs.collect()),
+        ];
+        for (under, loans) in loans {
+            for (u, hold) in loans {
+                let lent = BTreeMap::from([(u, loan_mode(ctx, u))]);
+                let why = |how: &str| {
+                    format!(
+                        "this closure holds {} a capability it captures where it {under}, and what {who} supplies there may be made over what it was given, which {how}",
+                        hold.what()
+                    )
+                };
+                self.given_loan(ctx, flow, (&lent, hold), &to, &why, span, eff);
+            }
+            // An owner it neither makes nor was handed, an op of a capability lends it.
+            if !to.makes {
+                to.given.retain(|g| self.lends_owner(&g.sig));
+            }
         }
     }
 
-    /// `reentry_given` for the backings of the owners `to` was handed, by value or in the state
-    /// of a capability it was given, against a loan of `u`. Handler code reports a field's
-    /// owner alone against an exclusive receiver, as `unseen_reentry` does: the perform that
-    /// handed it any other met this clause's Δ_inst holds.
+    /// `handed_on` for a loan `hold` of the instances `lent`: `to` may run any capability it was
+    /// given there, and the backing of any owner it was handed, by value or in the state of
+    /// one. Handler code reports a field's owner alone, unless the loan conflicts in any mode:
+    /// the perform that handed it any other met this clause's Δ_inst holds.
+    #[allow(clippy::too_many_arguments)]
     fn given_loan(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
-        (u, excl): (usize, bool),
+        (lent, hold): (&BTreeMap<usize, Fact>, Hold),
         to: &Holder<'_>,
+        why: &dyn Fn(&str) -> String,
         span: Span,
         eff: &mut Eff,
     ) {
-        let lent = BTreeMap::from([(u, loan_mode(ctx, (u, excl)))]);
-        let why = |how: &str| {
-            format!(
-                "this closure holds a loan of a capability it captures where the backing of an owner {} was handed may run, which {how}",
-                to.who
-            )
+        let none = VecSet::default();
+        for g in &to.given {
+            let run = Run {
+                enters: &g.runs().collect(),
+                backs: &none,
+                calls: BTreeSet::new(),
+            };
+            self.held_over(ctx, (lent, hold), &run, why, span, &mut eff.loans);
+        }
+        let ours = |reached: &BTreeSet<usize>| {
+            ctx.meets_unseen(hold, reached) && { hold.any_mode || ctx.holds_field(reached) }
         };
         for &o in &to.values {
-            let lent = (&lent, excl, excl || ctx.holds_field(&flow.reach(o)));
-            self.backing_loan(ctx, flow, lent, o, &why, span, &mut eff.loans);
+            let loan = (lent, hold, ours(&flow.reach(o)));
+            self.backing_loan(ctx, flow, loan, o, why, span, &mut eff.loans);
         }
         for g in &to.given {
             for reached in self.stand_ins(ctx, &*g.backs, false) {
-                let lent = (&lent, excl, excl || ctx.holds_field(&reached));
-                self.unseen_loan(ctx, lent, &reached, &why, span);
+                let loan = (lent, hold, ours(&reached));
+                self.unseen_loan(ctx, loan, &reached, why, span);
             }
         }
     }
 }
 
-/// Why a loan of capability `u`'s state, exclusive if `excl`, conflicts with entering it: its
-/// receiver's mode, where that decides it.
-fn loan_mode(ctx: &Ctx, (u, excl): (usize, bool)) -> Fact {
+/// The receiver mode of capability `u` as a loan of it conflicts (`CapInfo::excl`): always, for
+/// an instance no capability in scope is.
+fn loan_mode(ctx: &Ctx, u: usize) -> Fact {
     let c = ctx.scoped_caps().find(|(_, c)| c.uid == u);
-    c.filter(|_| !excl).map_or_else(fixed, |(_, c)| c.excl())
+    c.map_or_else(fixed, |(_, c)| c.excl())
 }
 
 impl Ctx {
@@ -262,56 +268,91 @@ impl Ctx {
                 .any(|n| reached.contains(n))
     }
 
+    /// Whether handler code reports that a backing it cannot see, of the owner a value reaching
+    /// `reached` holds, runs under `hold`: of an op argument's, the perform that handed it met
+    /// the receivers this clause's Δ_inst holds (decision 2963).
+    pub(super) fn meets_unseen(&self, hold: Hold, reached: &BTreeSet<usize>) -> bool {
+        hold.of != LoanOf::Receiver || self.holds_field(reached)
+    }
+
+    /// The instances of `lent` that come from outside this code (`outside`).
+    pub(super) fn outside_lent(&self, lent: &BTreeMap<usize, Fact>) -> BTreeMap<usize, Fact> {
+        let outside = self.outside_uids();
+        (lent.iter())
+            .filter(|(u, _)| outside.contains(u))
+            .map(|(u, f)| (*u, f.clone()))
+            .collect()
+    }
+
     /// The loans held where the backing of an owner that an op of one of `caps` (each with its
     /// state) lent this code runs: of that capability, whose instance knows the backing.
     pub(super) fn lent_loans(
         &self,
         caps: impl IntoIterator<Item = (usize, usize)>,
-    ) -> VecSet<(usize, usize, bool)> {
+    ) -> VecSet<(usize, usize, Hold)> {
         let marks = self.nodes.marks.borrow();
         (caps.into_iter())
             .filter_map(|(u, state)| Some((u, marks.get(&state)?)))
-            .flat_map(|(v, m)| m.backed_loans.iter().map(move |&(u, excl)| (u, v, excl)))
+            .flat_map(|(v, m)| {
+                m.backed_loans
+                    .iter()
+                    .map(move |&(u, h)| (u, v, h.at_backing()))
+            })
             .filter(|(u, v, _)| u != v)
             .collect()
     }
 }
 
 impl ClosureSig {
-    /// Whether its body may enter instance `u`.
-    pub(super) fn enters(&self, u: usize) -> bool {
-        self.eff.enters.contains(&u) || self.eff.backs.contains(&u)
-    }
-
     /// Whether what it does under a loan depends on what its holder makes of what it is given
-    /// (`Checker::reentry_given`).
+    /// (`Checker::handed_on`).
     pub(super) fn reads_holder(&self) -> bool {
-        !self.param_backs.is_empty() || !self.param_receivers().is_empty()
+        !self.param_backs.is_empty()
+            || !self.own_backs.is_empty()
+            || !self.own_given.is_empty()
+            || self.holds_own()
+            || (self.eff.loans.caps.iter()).any(|&(u, x, _)| self.own(x) && !self.own(u))
     }
 
     fn own(&self, u: usize) -> bool {
         self.cap_param_uids.contains(&u)
     }
 
-    /// Whether its body hands an op of one of its capability parameters code that may enter
-    /// another, which its holder may supply the same instance for (clause 9): it is called by
-    /// name.
-    pub(super) fn reenters_params(&self) -> bool {
-        (self.eff.reenter_caps.iter()).any(|&(x, u)| self.own(x) && self.own(u))
+    /// The kinds of loan it holds of its capability parameter `own` where it enters what it
+    /// captures, calls a callback it captures or runs a backing it cannot see.
+    fn own_holds(&self, own: usize) -> BTreeSet<Hold> {
+        let caps = self.eff.loans.caps.iter().map(|&(u, _, h)| (u, h));
+        let calls = self.eff.loans.calls.iter().map(|&(u, _, h)| (u, h));
+        let backs = self.own_backs.iter().map(|&(u, h, _)| (u, h));
+        (caps.chain(calls).chain(backs))
+            .filter(|(u, _)| *u == own)
+            .map(|(_, h)| h)
+            .collect()
+    }
+
+    /// Whether it holds any loan of one of its capability parameters that its holder decides
+    /// (`Checker::handed_on`).
+    pub(super) fn holds_own(&self) -> bool {
+        (self.cap_param_uids.iter()).any(|&u| !self.own_holds(u).is_empty())
+    }
+
+    /// Whether one of those is a borrow of its state.
+    pub(super) fn lends_own(&self) -> bool {
+        let borrow = |&u: &usize| self.own_holds(u).iter().any(|h| h.of != LoanOf::Receiver);
+        self.cap_param_uids.iter().any(borrow)
+    }
+
+    /// Whether it holds a loan, a `receiver` or another, of one of its capability parameters
+    /// where it enters another: its holder may supply one instance for both, so it is called by
+    /// name alone.
+    pub(super) fn pairs_own(&self, receiver: bool) -> bool {
+        (self.eff.loans.caps.iter())
+            .any(|&(u, x, h)| self.own(u) && self.own(x) && (h.of == LoanOf::Receiver) == receiver)
     }
 
     /// Whether it holds a loan of one of its capability parameters where the backing of an
     /// owner it is handed runs, which its holder may have made over that instance.
     pub(super) fn loans_params(&self) -> bool {
         self.param_backs.iter().any(|&(u, _)| self.own(u))
-    }
-
-    /// The capabilities it captures an op of which its body hands code that may enter one of
-    /// its own parameters.
-    fn param_receivers(&self) -> BTreeSet<usize> {
-        (self.eff.reenter_caps.iter())
-            .filter(|&&(x, u)| self.own(x) && !self.own(u))
-            .map(|&(_, u)| u)
-            .collect()
     }
 }

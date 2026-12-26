@@ -1,0 +1,154 @@
+// Subcommands (`std::cli`'s `DeriveCommands`): an enum whose variants hold a struct, another enum
+// of subcommands or nothing, what each command line is read as, and what a user is told, the help
+// and the usage being those of the command the line got to.
+use std::cli::{Args, DeriveArgs, DeriveCommands, Opt, Options, Stop, arg, cmd, opt, parse};
+use std::buf::{Buf};
+use std::debug::{debug_str};
+use std::string::{print};
+use std::test::{assert, assert_eq};
+
+struct Build {
+    optimize: u8,
+    file: Buf<u8>,
+}
+
+impl Args for Build = DeriveArgs;
+
+impl Options for Build {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [
+            opt("optimize", "LEVEL", "optimize").short('O').or("0").alone("2"),
+            arg("file", "FILE", "the program"),
+        ];
+        &OPTS
+    }
+}
+
+struct Add {
+    name: Buf<u8>,
+    url: Option<Buf<u8>>,
+}
+
+impl Args for Add = DeriveArgs;
+
+impl Options for Add {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [arg("name", "NAME", "its name"), arg("url", "URL", "where it is")];
+        &OPTS
+    }
+}
+
+enum Remote {
+    Add(Add),
+    ListAll,
+}
+
+impl Args for Remote = DeriveCommands;
+
+impl Options for Remote {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [cmd("add", "name a remote"), cmd("list-all", "print each remote")];
+        &OPTS
+    }
+}
+
+enum Tool {
+    Build(Build),
+    Remote(Remote),
+}
+
+impl Args for Tool = DeriveCommands;
+
+impl Options for Tool {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [
+            cmd("build", "compile a program"),
+            cmd("remote", "say where the others are"),
+        ];
+        &OPTS
+    }
+}
+
+fn tool(line: &[Str]) -> Result<Tool, Stop> with Alloc {
+    parse("tool", "build and share", line)
+}
+
+#[test]
+fn a_command_reads_the_rest() with Alloc, Panic {
+    let Ok(Tool::Build(b)) = tool(&["build", "-O3", "a"]) else { panic("no build") };
+    assert_eq(b.optimize, 3);
+    let Ok(Tool::Build(b)) = tool(&["build", "-O", "remote"]) else { panic("no build") };
+    assert_eq(b.optimize, 2);
+    assert_eq(debug_str(&b.file), debug_str(b"remote"))
+}
+
+#[test]
+fn commands_nest() with Alloc, Panic {
+    let Ok(Tool::Remote(Remote::Add(a))) = tool(&["remote", "add", "up", "there"]) else {
+        panic("no add")
+    };
+    let Add { name, url } = a;
+    assert_eq(debug_str(&name), debug_str(b"up"));
+    assert_eq(url, Some(Buf::from_slice(b"there")));
+    assert(tool(&["remote", "list-all"]) is Ok(Tool::Remote(Remote::ListAll)), "no list-all")
+}
+
+fn told(line: &[Str]) with Alloc, Stdout {
+    if let Err(stop) = tool(line) { print(&stop.text) }
+}
+
+fn main() with Alloc, Stdout {
+    told(&[]);
+    told(&["frob"]);
+    told(&["-x", "build"]);
+    told(&["build", "-O9x", "a"]);
+    told(&["remote", "add"]);
+    told(&["remote", "list-all", "x"]);
+    told(&["--help"]);
+    told(&["remote", "add", "-h"]);
+    told(&["remote", "list-all", "--help"])
+}
+
+//> tool: missing COMMAND
+//> usage: tool COMMAND ...
+//> `tool --help` says more
+//> tool: unknown command "frob"
+//> usage: tool COMMAND ...
+//> `tool --help` says more
+//> tool: unexpected option -x
+//> usage: tool COMMAND ...
+//> `tool --help` says more
+//> tool build: invalid value "9x" for -O: invalid digit found in string
+//> usage: tool build [options] FILE
+//> `tool build --help` says more
+//> tool remote add: missing NAME
+//> usage: tool remote add NAME [URL]
+//> `tool remote add --help` says more
+//> tool remote list-all: unexpected argument "x"
+//> usage: tool remote list-all
+//> `tool remote list-all --help` says more
+//> tool: build and share
+//>
+//> usage: tool COMMAND ...
+//>
+//> commands:
+//>   build   compile a program
+//>   remote  say where the others are
+//> tool remote add: name a remote
+//>
+//> usage: tool remote add NAME [URL]
+//>
+//> arguments:
+//>   NAME        its name
+//>   [URL]       where it is
+//>
+//> options:
+//>   -h, --help  print this
+//> tool remote list-all: print each remote
+//>
+//> usage: tool remote list-all
+//>
+//> options:
+//>   -h, --help  print this
+//> outcome: value ()
+//> trace:

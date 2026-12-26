@@ -23,7 +23,7 @@ use view::Part;
 variants!(Part { 0 => Whole, 1 => Pools, 2 => Lends });
 
 /// The certificates' layout and what their keys hash; bumped when either changes.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 const MAGIC: &[u8] = b"weir-certificates\n";
 
 /// The clean checks of an accepted run (`Disk::finish`), by unit.
@@ -41,9 +41,9 @@ pub(crate) struct Persisted<'c> {
     /// `certificate_key` of the program checked: a certificate of other declarations is none.
     pub(crate) key: &'c str,
     pub(crate) certs: Option<&'c Certificates>,
-    /// Whether the run may skip the embedded std's `pub fn`s it reaches (the driver's
+    /// What is known of the embedded std's units, whose checks the run may skip (the driver's
     /// `embedded`).
-    pub(crate) embedded: bool,
+    pub(crate) embedded: Option<&'c Embedded<'c>>,
 }
 
 /// One clean instance check of a function.
@@ -851,7 +851,7 @@ mod tests {
         let persisted = Persisted {
             key: &key,
             certs: Some(&certs),
-            embedded: false,
+            embedded: None,
         };
         let (forced, _) =
             crate::check::report_certified(&new, None, &persisted, None).expect("run");

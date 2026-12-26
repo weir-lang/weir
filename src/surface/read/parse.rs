@@ -37,6 +37,32 @@ pub(in crate::surface) fn core_type_word(name: &str) -> bool {
     matches!(name, "Slice" | "Bytes")
 }
 
+/// Whether `name` is a built-in type's that a file's own `struct` or `enum` of the name hides, or
+/// one it imports from a module outside std (surface.md §7): a type of the runtime or of storage,
+/// not one every program is written with (`Int`, `Str`, `Box`).
+pub(in crate::surface) fn hidable_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Arc"
+            | "Arena"
+            | "Atomic"
+            | "Cont"
+            | "Fd"
+            | "Gen"
+            | "Mem"
+            | "Mutex"
+            | "Pool"
+            | "Ptr"
+            | "Queue"
+            | "Rc"
+            | "Ref"
+            | "Slots"
+            | "Tracked"
+            | "Unit"
+            | "Waker"
+    )
+}
+
 /// Whether `name` is a type name built into the grammar, which no item may take.
 fn type_word(name: &str) -> bool {
     TYPE_KEYWORDS.contains(&name) && !core_type_word(name)
@@ -719,6 +745,7 @@ impl<'s> Parser<'s> {
         } else if let Some(reason) =
             (reserved_decl_name(name, what == "handler")).filter(|_| match what {
                 "variant" => false,
+                "struct" | "enum" if hidable_type(name) => false,
                 "type parameter" | "associated type" => true,
                 _ => !core_type_word(name),
             })

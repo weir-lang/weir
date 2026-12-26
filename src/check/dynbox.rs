@@ -170,6 +170,8 @@ impl<'p> Checker<'p> {
             cap_param_uids,
             // Its own parameters' (`loans_params`): it captures no capability.
             param_backs: _,
+            own_backs: _,
+            own_given: _,
             borrows_out,
             // A box's captures are its own copies (clause 3), so it writes no shape outside it.
             keeps_shapes: _,
@@ -194,16 +196,16 @@ impl<'p> Checker<'p> {
             aborts: _,
             raises: _,
             susp: _,
-            // Judged by `strict_why`, `names` and `param_loans` below.
+            // Judged by `strict_why`, `names` and `unjudged` below.
             strict: _,
             atoms: _,
             loans: _,
             // A call reads every region its arguments reach (`dyn_call`); captures hold no
             // handle, so the rest is storage the body allocated itself, fresh at each call.
             gets: _,
-            // Instances it enters, suspends on, runs as a backing or hands a closure that
-            // enters: its capability parameters', which a call supplies, its own `with`s', or an
-            // enclosing capability's, which it uses (`caps`).
+            // Instances it enters, suspends on or runs as a backing: its capability
+            // parameters', which a call supplies, its own `with`s', or an enclosing
+            // capability's, which it uses (`caps`).
             resumes: _,
             enters: _,
             backs: _,
@@ -211,9 +213,8 @@ impl<'p> Checker<'p> {
             cleanup_on: _,
             cleanup_handed: _,
             cleanup_calls: _,
-            reenter_caps: _,
             // Its capability parameters' edges are its call's (R-Call). A record's two
-            // capabilities are both parameters, which `reenters_params` refuses below: the box
+            // capabilities are both parameters, which `unjudged` refuses below: the box
             // captures no capability and no callback, and a `with` of its body is judged there.
             takes: _,
             kept: _,
@@ -227,7 +228,7 @@ impl<'p> Checker<'p> {
             sched: _,
             // A callback it calls is a captured `fn` value (clause 3).
             calls: _,
-            reenter: _,
+            given: _,
             // Diagnostics only.
             sites: _,
             why: _,
@@ -346,7 +347,7 @@ impl<'p> Checker<'p> {
         // Clause 4: a borrow of a capability parameter's state live where another, or a pending
         // child, may enter it is its call's to check against what it supplies, and a call reads
         // only the type.
-        if sig.param_loans().0 != Loans::default() {
+        if sig.lends_own() {
             let msg = "the boxed closure holds a borrow of a capability parameter's state where another capability parameter may enter that instance; its type does not show that, so no call can check what it supplies";
             self.err(Rule::Dyn, span, msg);
         }
@@ -356,7 +357,7 @@ impl<'p> Checker<'p> {
             self.err(Rule::Dyn, span, msg);
         }
         // Nor that it hands an op of one capability parameter code entering another.
-        if sig.reenters_params() {
+        if sig.pairs_own(true) {
             let msg = "the boxed closure hands an op of one of its capability parameters a closure that may enter another: its type does not show that, so no call can check that it supplies two instances (R-NoReentry)";
             self.err(Rule::Dyn, span, msg);
         }

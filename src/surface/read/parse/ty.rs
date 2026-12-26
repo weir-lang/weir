@@ -554,7 +554,7 @@ impl<'s> Parser<'s> {
         }
         let (n, _) = self.ident()?;
         match n {
-            "Unit" | "Int" | "Bool" | "char" | "Str" | "Waker" | "Fd" | "Arena" => Ok(()),
+            "Int" | "Bool" | "char" | "Str" => Ok(()),
             // `Self`, or `Self::X`: an associated type of the trait or impl.
             "Self" => {
                 if self.eat_sym(Sym::ColonColon) {
@@ -562,27 +562,34 @@ impl<'s> Parser<'s> {
                 }
                 Ok(())
             }
-            "Mem" => self.opt_in_region(),
             s if IntTy::from_name(s).is_some() || FloatTy::from_name(s).is_some() => Ok(()),
-            "Box" | "Ref" | "Gen" | "Ptr" | "Rc" | "Arc" => {
+            "Box" => {
                 self.one_targ()?;
                 self.opt_in_region()
             }
-            "Atomic" | "Mutex" => self.one_targ(),
             "Simd" | "Mask" => self.lane_targs(),
-            "Cont" | "Queue" | "Slots" => self.sub(SyntaxKind::TArgs, |p| {
-                p.expect_sym(Sym::Lt)?;
-                p.ty()?;
-                p.expect_sym(Sym::Comma)?;
-                let k = p.kind()?;
-                if !k.suspends() {
-                    return p.err_here(
-                        "a continuation's kind is `linear` or `once` (its clause's kind)",
-                    );
-                }
-                p.expect_sym(Sym::Gt)
-            }),
-            "Tracked" | "Pool" => self.opt_targs(),
+            // The file may declare a type of the name itself, with other arguments or none
+            // (`hidable_type`): the build asks for the built-in one's (`Builder::hidable`).
+            "Cont" | "Queue" | "Slots" if self.is_sym(Sym::Lt) => {
+                self.sub(SyntaxKind::TArgs, |p| {
+                    p.expect_sym(Sym::Lt)?;
+                    p.ty()?;
+                    if !(p.is_sym(Sym::Comma) && Kind::from_name(p.word_at(1)).is_some()) {
+                        while p.eat_sym(Sym::Comma) && !p.is_sym(Sym::Gt) {
+                            p.ty()?;
+                        }
+                        return p.expect_sym(Sym::Gt);
+                    }
+                    p.bump();
+                    let k = p.kind()?;
+                    if !k.suspends() {
+                        return p.err_here(
+                            "a continuation's kind is `linear` or `once` (its clause's kind)",
+                        );
+                    }
+                    p.expect_sym(Sym::Gt)
+                })
+            }
             _ => {
                 while self.eat_sym(Sym::ColonColon) {
                     self.ident()?;
@@ -907,7 +914,9 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    pub(super) fn params_with_recv(&mut self, allow_recv: bool) -> PResult<()> {
+    /// `(self, name: T, …)`: a function's parameters, each a pattern too where it has a body to
+    /// take it apart in (`body`).
+    pub(super) fn params_with_recv(&mut self, allow_recv: bool, body: bool) -> PResult<()> {
         self.expect_sym(Sym::LParen)?;
         if allow_recv && self.at_recv() {
             self.sub(SyntaxKind::Recv, |p| {
@@ -921,7 +930,7 @@ impl<'s> Parser<'s> {
             }
         }
         while !self.is_sym(Sym::RParen) && !self.is_eof() {
-            self.fn_param()?;
+            self.fn_param(body)?;
             if !self.eat_sym(Sym::Comma) {
                 break;
             }
@@ -978,14 +987,29 @@ impl<'s> Parser<'s> {
     }
 
     /// A fn-item parameter: `name: &out T` is a `&mut T` the callee must initialise (R-Init).
-    fn fn_param(&mut self) -> PResult<()> {
+    fn fn_param(&mut self, body: bool) -> PResult<()> {
         self.sub(SyntaxKind::Param, |p| {
-            if p.is_sym(Sym::LParen) {
+            let pattern = match p.peek().kind {
+                TokenKind::Sym(Sym::LParen | Sym::LBracket) => true,
+                // Not `&T`, the last atom's type of a row the comma ended (`fn() with E, &T`).
+                TokenKind::Sym(Sym::Amp) => {
+                    !matches!(p.peek_at(2).kind, TokenKind::Sym(Sym::RParen | Sym::Comma))
+                }
+                TokenKind::Ident => matches!(
+                    p.peek_at(1).kind,
+                    TokenKind::Sym(Sym::LParen | Sym::LBrace | Sym::ColonColon)
+                ),
+                _ => false,
+            };
+            if !pattern {
+                p.value_name("parameter")?;
+            } else if body {
+                p.nested(|p| p.sub(SyntaxKind::Pattern, Self::pattern_alt))?;
+            } else {
                 return p.expected(
-                    "a parameter's name: a pattern takes it apart in the body (`p: (A, B)`, then `let (a, b) = p;`)",
+                    "a parameter's name: a pattern stands where the function has a body",
                 );
             }
-            p.value_name("parameter")?;
             p.expect_sym(Sym::Colon)?;
             if p.is_sym(Sym::Amp) && p.word_at(1) == "out" && !matches!(p.word_at(2), "" | "mut") {
                 p.bump();

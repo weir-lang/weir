@@ -1616,6 +1616,7 @@ fn lower_fn_item(env: &mut Env, out: &mut Output, t: &FnTask) -> FnDecl {
     };
     let twice = super::expr::listed_twice(f.params.iter().map(|p| p.name.name.as_str()));
     let bind = |bl: &mut BodyLowerer<'_>| {
+        bl.report_shared_binders(&f.params, &f.body);
         for (i, p) in fsig.params.iter().enumerate() {
             let surface = (i.checked_sub(receivers)).map_or(&p.name, |i| &f.params[i].name.name);
             match twice.contains(&surface.as_str()) {

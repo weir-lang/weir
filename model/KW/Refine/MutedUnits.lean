@@ -482,8 +482,8 @@ theorem mut_runRound {p : Program} (hf : FragW4R p) (hw : DeclW3 p) (hc : ∀ n,
 theorem mut_rounds_go {p : Program} (hf : FragW4R p) (hw : DeclW3 p) (hc : ∀ n, MutChk p n) {roots : List Check.Inst}
     (hr : roots.Nodup) : ∀ n hist res, (∀ K ∈ hist, mut_known K) →
       ((∀ x ∈ res, mut_sum x.2.1) ∧ (res.map (·.1)).Nodup) →
-      (∀ x ∈ (rounds.go p roots n hist res).1, mut_sum x.2.1) ∧
-        ((rounds.go p roots n hist res).1.map (·.1)).Nodup := by
+      (∀ x ∈ (rounds.go p roots [] n hist res).1, mut_sum x.2.1) ∧
+        ((rounds.go p roots [] n hist res).1.map (·.1)).Nodup := by
   intro n
   induction n with
   | zero => intro hist res _ hres; simpa [rounds.go] using hres
@@ -562,6 +562,7 @@ theorem mut_converged_sum {p : Program} (hf : FragW4R p) (hw : DeclW3 p) (hn : N
     ⟨fun _ h => (by cases h), List.nodup_nil⟩
   unfold rounds at hR
   rw [hR] at hR1
+  dsimp only at hR1
   obtain ⟨hsum, hnd⟩ := hR1
   generalize runRound p (diverging p) K (rootsOf p) = R at hsum hnd hst
   have hst' := hst

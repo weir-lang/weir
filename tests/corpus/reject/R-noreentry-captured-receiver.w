@@ -1,4 +1,4 @@
-// corpus.md §5.J R-noreentry-captured-receiver ❌ R-NoReentry clause 10: a closure hands an op of the `a` it captures a closure entering its own capability parameter, and the function or op it is handed to, given `a`, supplies a handler of its own over it (decision 16511)
+// corpus.md §5.J R-noreentry-captured-receiver ❌ R-NoReentry: a closure hands an op of the `a` it captures a closure entering its own capability parameter, and the function or op it is handed to, given `a`, supplies a handler of its own over it (decision 16511)
 // No signature says what a holder makes of what it is given, so entering the parameter may enter any of it. `mid` records the pair over its own parameters, which `main` supplies one instance for.
 //~ ERROR R-NoReentry @18
 //~ ERROR R-NoReentry @19

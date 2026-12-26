@@ -26,8 +26,14 @@ pub(super) struct View<'p> {
     /// passing every declaration its type reaches. Forgotten wherever `glue` loses or replaces
     /// an entry (`forget_glue`, `restore_glue`, `replay`).
     drop_rows: FxMap<Ty, (DropRow<'p>, Vec<&'p StructDecl>)>,
+    /// What each unit's bounds require from the start, whatever its body still needs
+    /// (`Driver::settle_bounds`): empty until a round repeats an earlier one's state.
+    pub(super) floors: Arc<Floors<'p>>,
     reads: Reads<'p>,
 }
+
+/// The constraints some units' inference starts from, by unit.
+pub(super) type Floors<'p> = FxMap<Unit<'p>, Vec<Constraint>>;
 
 /// What an instance check read beside its own unit and the program's declarations: its memo
 /// key with them (`memo`).
@@ -357,6 +363,12 @@ impl<'p> View<'p> {
         self.published[id] = Some(summary);
     }
 
+    /// No instance has published a summary: the rounds start over.
+    pub(super) fn unpublish(&mut self) {
+        self.published.fill(None);
+        self.forget_glue();
+    }
+
     /// Forgets the drop-glue memo, and the drop rows walked over it: a ghost call's `get` atoms
     /// changed.
     pub(super) fn forget_glue(&mut self) {
@@ -394,6 +406,7 @@ impl<'p> View<'p> {
             published: self.published.clone(),
             glue: self.glue.clone(),
             drop_rows: FxMap::default(),
+            floors: Arc::clone(&self.floors),
             reads: Reads::default(),
         }
     }

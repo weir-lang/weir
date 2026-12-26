@@ -1,6 +1,8 @@
-//! Command-line parsing: [`Parser`], a pull parser over byte arguments [from the `lexopt`
-//! crate's design]. The program loops over what it finds and asks for an option's value when
-//! the option takes one:
+//! Command-line parsing by a loop: [`Parser`], a pull parser over byte arguments [from the
+//! `lexopt` crate's design]. Most programs want the layer above, [`std::cli`], where
+//! the command line is a struct; the loop is for one whose options undo each other by their
+//! order. The program loops over what it finds and asks for an option's value when the option
+//! takes one:
 //!
 //! ```text
 //! let p = Parser::from_env();
@@ -27,17 +29,14 @@
 //! text is the conventional message (`missing value for --jobs`, `invalid value "x" for --jobs:
 //! invalid digit found in string`).
 //!
-//! Why a pull parser and not a declarative one: it needs no reflection and no allocation beyond
-//! the arguments themselves (each value is the argument's own buffer, moved out), a subcommand
-//! is an ordinary `match` on a [`Arg::Value`] followed by more pulls, and the program's own
-//! code says what each option does. It lives in the standard library, as Go's `flag` package
-//! does, so that a binary needs no dependency for this loop. The arguments are bytes
-//! ([`std::env`]): a long name is compared as bytes, a value is a `Buf<u8>`, and text is the
-//! checked view [`Parser::value_string`].
+//! It allocates nothing beyond the arguments themselves (each value is the argument's own
+//! buffer, moved out), and a subcommand is an ordinary `match` on a [`Arg::Value`] followed by
+//! more pulls. The arguments are bytes ([`std::env`]): a long name is compared as bytes, a value
+//! is a `Buf<u8>`, and text is the checked view [`Parser::value_string`].
 //!
-//! [`help`] writes a usage text from a table of [`Opt`] rows the program supplies, and
-//! [`parse_arg`] and [`parse_arg_or`] read one positional argument through a parse function,
-//! with no allocation and, for the second, a default.
+//! [`std::cli::help`] writes a usage text from a table the program supplies, and [`parse_arg`]
+//! and [`parse_arg_or`] read one positional argument through a parse function, with no
+//! allocation and, for the second, a default.
 use buf::{Buf};
 use bytes::{ParseIntError, find_byte, parse_i64, parse_u64, parse_usize};
 use char::{};
@@ -45,7 +44,7 @@ use cmp::{DeriveEq, Eq};
 use debug::{Debug, DeriveDebug};
 use env::{args};
 use result::{};
-use string::{Display, Fmt, String, put_char, put_str, put_utf8_lossy};
+use string::{Display, Fmt, String, put_str, put_utf8_lossy};
 use utf8::{char_at};
 
 /// At most the first 64 bytes of an argument or a piece of one, kept by value: a long option's
@@ -266,6 +265,40 @@ impl<r> Arg<Buf<u8> in r> {
     }
 }
 
+/// What an argument is by its first bytes ([`word`]).
+pub enum Word: copy {
+    /// A value.
+    Plain,
+    /// `--`, after which every argument is a value.
+    Dashes,
+    /// Short options, the first at byte 1 ([`short_at`]).
+    Shorts,
+    /// `--name` or `--name=value`, the name ending before this byte.
+    Name(usize),
+}
+
+/// What the argument `b` is, `done` when a `--` came before it. O(n) in a long option's name.
+pub fn word(b: &[u8], done: Bool) -> Word ensures Name(e) => 2 <= e <= b.len {
+    let n = b.len();
+    if done || n < 2 || b[0] != b'-' { return Plain };
+    if b[1] != b'-' { return Shorts };
+    if n == 2 { return Dashes };
+    match find_byte(&b[2..], b'=') {
+        Some(e) => {
+            let end = e +% 2;
+            if 2 <= end && end < n { Name(end) } else { Name(n) }
+        },
+        None => Name(n),
+    }
+}
+
+/// The short option at byte `i` of a cluster of them, and the byte after it; a byte that is not
+/// UTF-8 is U+FFFD.
+pub fn short_at(b: &[u8], i: usize) -> (char, usize) {
+    let (c, w) = char_at(b, i) ?? ('\u{FFFD}', 1);
+    (c, i +% w)
+}
+
 // Where the parser is inside the argument it holds.
 enum Mode: copy {
     // Between arguments.
@@ -330,37 +363,31 @@ impl<r> Parser in r {
         loop {
             let Some(a) = self.rest.pop() else { return Ok(None) };
             let b = a.as_bytes();
-            let n = b.len();
-            if self.done || n < 2 || b[0] != b'-' {
-                self.last = NOTHING;
-                return Ok(Some(Value(a)))
-            };
-            if b[1] != b'-' {
-                self.cur = Some(a);
-                self.mode = Cluster;
-                self.at = 1;
-                if let Some(c) = self.short() { return c };
-                continue
-            };
-            if n == 2 {
-                self.done = true;
-                continue
-            };
-            let found = match find_byte(&b[2..], b'=') {
-                Some(e) => e +% 2,
-                None => n,
-            };
-            let end = if found < n { found } else { n };
-            self.last = excerpt(&b[..end]);
-            let name = if 2 <= end { excerpt(&b[2..end]) } else { NOTHING };
-            if end < n {
-                self.mode = Attached;
-                self.at = end +% 1;
-                self.cur = Some(a);
-            } else {
-                self.mode = Between
-            };
-            return Ok(Some(Long(name)))
+            match word(b, self.done) {
+                Plain => {
+                    self.last = NOTHING;
+                    return Ok(Some(Value(a)))
+                },
+                Dashes => self.done = true,
+                Shorts => {
+                    self.cur = Some(a);
+                    self.mode = Cluster;
+                    self.at = 1;
+                    if let Some(c) = self.short() { return c }
+                },
+                Name(end) => {
+                    self.last = excerpt(&b[..end]);
+                    let name = excerpt(&b[2..end]);
+                    if end < b.len() {
+                        self.mode = Attached;
+                        self.at = end +% 1;
+                        self.cur = Some(a);
+                    } else {
+                        self.mode = Between
+                    };
+                    return Ok(Some(Long(name)))
+                },
+            }
         }
     }
 
@@ -380,11 +407,8 @@ impl<r> Parser in r {
             let v = if j <= b.len() { excerpt(&b[j..]) } else { NOTHING };
             return Some(Err(UnexpectedValue(self.last, v)))
         };
-        let (ch, w) = match char_at(b, i) {
-            Some(cw) => cw,
-            None => ('\u{FFFD}', 1),
-        };
-        self.at = i +% w;
+        let (ch, next) = short_at(b, i);
+        self.at = next;
         if b.len() <= self.at { self.mode = Between };
         self.last = short_excerpt(ch);
         Some(Ok(Some(Short(ch))))
@@ -530,76 +554,5 @@ pub fn parse_arg_or<T: owned, E: copy + owned>(
     match got {
         Some(x) => x,
         None => default,
-    }
-}
-
-/// One row of a [`help`] table, which the program writes as a `const`:
-/// `Opt { short: 'j', long: "jobs", value: "N", help: "run N jobs at once" }`.
-pub struct Opt: copy forget {
-    /// The short name, `'j'` for `-j`; `' '` for none.
-    pub short: char,
-    /// The long name without its dashes, `"jobs"` for `--jobs`; `""` for none.
-    pub long: Str,
-    /// What the value is called in the text, `"N"`; `""` for an option that takes none.
-    pub value: Str,
-    /// What the option does, one line.
-    pub help: Str,
-}
-
-/// Every field, as the derive writes a struct: `Opt { short: 'j', long: "jobs", … }`.
-impl Debug for Opt = DeriveDebug;
-
-/// A usage text, [`help`]'s: a `Display` value, printed with `println(&help(…))`.
-pub struct Help {
-    usage: Str,
-    opts: &[Opt],
-}
-
-/// The text `usage: <usage>` and, when `opts` has rows, a blank line, `options:` and a line per
-/// row: the names (`-j, --jobs N`) in a column as wide as the widest, and the help after them.
-/// It says exactly what the table says: the parser does not read the table, and the program's
-/// `match` is what accepts each option. Widths count bytes, so names are ASCII.
-pub fn help(usage: Str, opts: &[Opt]) -> Help {
-    Help { usage, opts }
-}
-
-// The width of `o`'s names: `-j, --jobs N` is 12, `-j N` 4, `    --jobs` 10.
-fn names_width(o: &Opt) -> usize {
-    let w: usize = 2;
-    if o.long.len() != 0 { w +%= 4 +% o.long.len() };
-    if o.value.len() != 0 { w +%= 1 +% o.value.len() };
-    w
-}
-
-impl Display for Help {
-    fn fmt(&self) with Fmt {
-        put_str("usage: ");
-        put_str(self.usage);
-        if self.opts.len() == 0 { return };
-        put_str("\n\noptions:");
-        let width: usize = 0;
-        for o in self.opts {
-            let w = names_width(o);
-            if width < w { width = w }
-        };
-        for o in self.opts {
-            put_str("\n  ");
-            if o.short != ' ' {
-                put_char('-');
-                put_char(o.short)
-            } else {
-                put_str("  ")
-            };
-            if o.long.len() != 0 {
-                put_str(if o.short != ' ' { ", --" } else { "  --" });
-                put_str(o.long)
-            };
-            if o.value.len() != 0 {
-                put_char(' ');
-                put_str(o.value)
-            };
-            for _i in names_width(o)..width +% 2 { put_char(' ') };
-            put_str(o.help)
-        }
     }
 }

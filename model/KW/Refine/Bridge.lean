@@ -227,7 +227,8 @@ theorem sil_body {p : Program} {K : List (Inst × Summary)} {t : St} {fd : FnDec
       refine ⟨fun e => absurd e hm', fun _ => ⟨_, .base, ?_⟩, t, hs, ?_⟩
       · rw [hb]; simp [declaredBounds, startBounds, hc']
       · rw [hb]; exact ⟨hs.quiet hq, rfl⟩
-    · refine sil_bind (fun _ => by fr_tac) ?_
+    · rw [show UnitBounds.start (declaredBounds p fd) [] = { caps := declaredBounds p fd } from rfl]
+      refine sil_bind (fun _ => by fr_tac) ?_
       intro hq
       obtain ⟨hI, s1, k1, hd1, he, hk⟩ := infer_last (iface := false)
         (body := fun b => chkFnInst fuel fd (b.caps.map (·.sig))) (fun _ => fr_chkFnInst _ _ _)
@@ -380,10 +381,19 @@ def rootsOf (p : Program) : List Inst :=
 
 /-- Side condition: the rounds converge within `maxRounds`, to summaries `K` the last round was
 checked against and reproduced (`stable`); it is that round's results that `runInstances`
-reports. Weir's model reports `noFixpoint` or gives up otherwise. -/
+reports. Otherwise the model starts the rounds over from narrower bounds (`settle`), or gives up. -/
 def Converged (p : Program) (K : List (Inst × Summary)) : Prop :=
-  (rounds p (rootsOf p)).1 = runRound p (diverging p) K (rootsOf p) ∧
+  rounds p (rootsOf p) = (runRound p (diverging p) K (rootsOf p), none) ∧
   stable ((runRound p (diverging p) K (rootsOf p)).map fun r => (r.1, r.2.1)) K = true
+
+/-- Rounds that converge are not started over. -/
+theorem settle_converged {p : Program} {roots : List Inst} {res : List Res}
+    (h : rounds p roots [] = (res, none)) : ∀ n, settle p roots n [] = res
+  | 0 => congrArg Prod.fst h
+  | n + 1 => by
+    change settleFrom p roots (settle p roots n) [] = res
+    delta settleFrom
+    rw [h]
 
 /-- Item names are unique (`checkDecls`' W-Name): `find?` by name finds each item. -/
 def NamesUnique (p : Program) : Prop :=
@@ -474,15 +484,8 @@ theorem check_unitsQuiet {p : Program} {K : List (Inst × Summary)} (hn : NamesU
     UnitsQuiet p K := by
   obtain ⟨-, hmain, hrun⟩ := checkProgram_parts (checkProgram_nil h)
   obtain ⟨heq, hst⟩ := hc
-  have hfin : finish (runRound p (diverging p) K (rootsOf p)) = [] := by
-    have e : runInstances p (rootsOf p) =
-        finish (rounds p (rootsOf p)).1 ++ (rounds p (rootsOf p)).2 := by
-      unfold runInstances
-      generalize rounds p (rootsOf p) = x
-      obtain ⟨a, b⟩ := x
-      rfl
-    rw [e, heq] at hrun
-    exact (List.append_eq_nil_iff.mp hrun).1
+  have hfin : finish (runRound p (diverging p) K (rootsOf p)) = [] :=
+    (congrArg finish (settle_converged heq maxStarts)).symm.trans hrun
   have ran := runRound_ran (p := p) (K := K) hlen
   -- Root `j`, read in the round: quiet, started fresh, with `K`'s summary.
   have root : ∀ j (hj : j < (rootsOf p).length), ∃ t, K.lookup (rootsOf p)[j] =

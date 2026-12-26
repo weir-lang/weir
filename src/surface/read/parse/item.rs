@@ -302,7 +302,7 @@ impl<'s> Parser<'s> {
     fn builtin_fn_decl(&mut self, method: bool) -> PResult<()> {
         self.ident()?;
         self.opt_tparams(TpSite::Plain)?;
-        self.params_with_recv(method)?;
+        self.params_with_recv(method, false)?;
         if self.eat_sym(Sym::Arrow) {
             self.ty()?;
         }
@@ -634,7 +634,7 @@ impl<'s> Parser<'s> {
     fn fn_head(&mut self, allow_recv: bool, trait_impl: bool) -> PResult<()> {
         self.ident()?;
         self.opt_tparams(TpSite::Plain)?;
-        self.params_with_recv(allow_recv)?;
+        self.params_with_recv(allow_recv, true)?;
         let mut ends_fn = None;
         if self.eat_sym(Sym::Arrow) {
             self.ty()?;
@@ -969,7 +969,7 @@ impl<'s> Parser<'s> {
                 p.expect_kw("fn")?;
                 p.ident()?;
                 p.opt_tparams(TpSite::Plain)?;
-                p.params_with_recv(true)?;
+                p.params_with_recv(true, false)?;
                 if p.eat_sym(Sym::Arrow) {
                     p.ty()?;
                 }

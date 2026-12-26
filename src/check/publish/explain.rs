@@ -137,10 +137,7 @@ impl Driver<'_> {
         let decls = shown(std::mem::take(&mut probe.decls));
         if !decls.is_empty() {
             groups.push(Group {
-                header: vec![
-                    "outside any instance (declarations, `main`'s root, the rounds' fixpoint)"
-                        .into(),
-                ],
+                header: vec!["outside any instance (declarations, `main`'s root)".into()],
                 events: decls,
             });
         }

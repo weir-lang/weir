@@ -1,0 +1,80 @@
+// `std::cli::from_env` and `misuse`, the ends of a run whose command line cannot be used: under an
+// `Env` whose arguments are given here, `--help` on standard output with status 0, a refused line on
+// standard error with status 2, and the same for what the program itself refuses.
+use std::cli::{Args, DeriveArgs, Opt, Options, flag, from_env, misuse};
+use std::string::{println};
+
+struct Fmt {
+    check: Bool,
+    write: Bool,
+}
+
+impl Args for Fmt = DeriveArgs;
+
+impl Options for Fmt {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [
+            flag("check", "say which files would change").short('c'),
+            flag("write", "change them").short('w'),
+        ];
+        &OPTS
+    }
+}
+
+// The process's arguments, and nothing else of its environment.
+handler Given(words: &[Str]) for Env {
+    fn arg(i, b) {
+        let Some(w) = self.words.get(i) else { return Err(0) };
+        let w = w.as_bytes();
+        for i in 0.., x in w { if i < b.len() { b[i] = *x } };
+        Ok(w.len())
+    }
+    fn var(_name, _b) {
+        Err(0)
+    }
+    fn var_at(_i, _b) {
+        Err(0)
+    }
+    fn program(_b) {
+        Err(0)
+    }
+}
+
+// Prints the status the run ends with instead of ending it.
+handler Ended for Exit -> Unit with Stdout {
+    fn exit(code) {
+        println(f"exit {code}")
+    }
+}
+
+fn run(words: &[Str]) with Alloc, Exit, Stderr, Stdout {
+    with Given(words);
+    let o: Fmt = from_env("fmt", "lay out files");
+    if o.check && o.write { misuse(&o, "fmt", "--check and --write exclude each other") };
+    println(f"check {o.check}, write {o.write}")
+}
+
+fn main() with Alloc, Stderr, Stdout {
+    for words in [&["-c"][..], &["--help"][..], &["-x"][..], &["-cw"][..]] {
+        with Ended { run(words) }
+    }
+}
+
+//> check true, write false
+//> fmt: lay out files
+//>
+//> usage: fmt [options]
+//>
+//> options:
+//>   -c, --check  say which files would change
+//>   -w, --write  change them
+//>   -h, --help   print this
+//> exit 0
+//> exit 2
+//> exit 2
+//> outcome: value ()
+//> trace: stderr:fmt: unexpected option -x
+//> usage: fmt [options]
+//> `fmt --help` says more, stderr:fmt: --check and --write exclude each other
+//> usage: fmt [options]
+//> `fmt --help` says more

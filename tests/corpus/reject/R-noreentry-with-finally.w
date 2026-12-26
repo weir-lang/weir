@@ -1,5 +1,5 @@
 // corpus.md §5.L.5 R-noreentry-with-finally ❌ R-NoReentry: `finally` hands `h.run` a closure that performs on `g`, and the `with` supplies one instance for both
-// Hole 9750 (found by generator: the round gate's fresh-seed mutation fuzzer, seed 2974912789, mutant 180623). `finally` records `g ↦ h` as a clause does (R-NoReentry clause 6), which the `with` judges (clause 7). Vehicle (round r13000): the closure handed to `h.run` entered `g` through a `spawn_local` child that started at its spawn; it now performs on `g` itself.
+// Hole 9750 (found by generator: the round gate's fresh-seed mutation fuzzer, seed 2974912789, mutant 180623). `finally` records `g ↦ h` as a clause does (R-Loan clause 12), which the `with` judges (clause 7). Vehicle (round r13000): the closure handed to `h.run` entered `g` through a `spawn_local` child that started at its spawn; it now performs on `g` itself.
 //~ ERROR R-NoReentry @15
 //~ UNCHECKED violation receiver-loan
 effect EH { tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; }

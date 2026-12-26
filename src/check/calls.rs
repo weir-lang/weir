@@ -228,6 +228,11 @@ impl Captures {
         let mut li = ctx.locals[o].clone();
         li.level = OUTER;
         li.captured = li.kind != LocalKind::SelfState;
+        // Copies are numbered as they are taken, so one of an owner that moved may come after
+        // the copy of the local it handed its region to, which is still its binder
+        // (`Ctx::region_binder`).
+        li.handed_on |= (li.region.as_ref())
+            .is_some_and(|r| ctx.is_region_binder(o) && ctx.region_binder(r.name()) != Some(o));
         self.locals.push(li);
         iflow.set(nid, owned);
         self.to_inner.insert(o, nid);
@@ -1367,7 +1372,7 @@ impl<'p> Checker<'p> {
             // what it borrows of one capability parameter's state where another may be
             // entered is checked only at a call by name (R-Loan).
             if let (Some(Ty::Fn(..)), Some(c)) = (params.get(i), &info.closure)
-                && c.param_loans().0 != Loans::default()
+                && c.pairs_own(false)
             {
                 let msg = "this closure holds a borrow of one capability parameter's state where another may enter that instance; that is checked only where it is called by name, against the capabilities supplied, so it cannot be handed on";
                 self.err(Rule::Loan, a.span, msg);
@@ -1381,7 +1386,7 @@ impl<'p> Checker<'p> {
             }
             // Nor does its holder see that it hands an op of one parameter code entering another.
             if let (Some(Ty::Fn(..)), Some(c)) = (params.get(i), &info.closure)
-                && c.reenters_params()
+                && c.pairs_own(true)
             {
                 let msg = "this closure hands an op of one of its capability parameters a closure that may enter another: that they are two instances is checked only where it is called by name, against the capabilities supplied, so it cannot be handed on";
                 self.err(Rule::NoReentry, a.span, msg);
@@ -1819,12 +1824,27 @@ impl<'p> Checker<'p> {
                     apart.extend(ctx.places_apart(flow, p, q));
                 }
             }
-            if apart.is_empty() {
-                return self.atoms_meet(ctx, flow, &g.reach, &w.writes);
-            }
-            let reach = g.reach.difference(&apart).copied().collect();
-            let writes = w.writes.difference(&apart).copied().collect();
-            self.atoms_meet(ctx, flow, &reach, &writes)
+            let meets = |apart: &BTreeSet<usize>| {
+                if apart.is_empty() {
+                    return self.atoms_meet(ctx, flow, &g.reach, &w.writes);
+                }
+                let reach = g.reach.difference(apart).copied().collect();
+                let writes = w.writes.difference(apart).copied().collect();
+                self.atoms_meet(ctx, flow, &reach, &writes)
+            };
+            // What holds no `&mut` reaches storage written here by the loans it holds alone.
+            let frozen = |j: usize| match (a.tys.get(j), a.closures.get(j)) {
+                (Some(t), Some(None)) => !matches!(t, Ty::Fn(..)) && !self.has_mut_borrow(t),
+                _ => false,
+            };
+            meets(&apart)
+                && !(frozen(j) && {
+                    let lent = pi.filter(|_| matches!(a.tys[i], Ty::Borrow(Mutability::Mut, ..)));
+                    let both = g.reach.intersection(&w.writes).copied().collect();
+                    let frozen = |t: &Ty| !self.has_mut_borrow(t);
+                    apart.extend(ctx.held_apart(flow, lent, &both, &a.origins[j], frozen));
+                    !meets(&apart)
+                })
         };
         let meet = &meet;
         let pairs: Vec<(usize, usize)> = (given.iter().enumerate())
@@ -3146,6 +3166,7 @@ impl<'p> Checker<'p> {
         // `holds_params`), and an owner whose backing it enters enters it there
         // (`enters_backings`). A boxed closure's captures are its own portable copies, which
         // move with the task (R-Dyn clause 3).
+        let mut own_backs = VecSet::new();
         let mut marks = ctx.nodes.marks.borrow_mut();
         for (&n, m) in inner.nodes.marks.borrow().iter() {
             let Some(o) = cap.outer(n) else {
@@ -3155,11 +3176,27 @@ impl<'p> Checker<'p> {
             if by_value {
                 m.held = None;
             }
+            // A loan of its own capability parameter there is of what its holder supplies.
+            let loans = std::mem::take(&mut m.backed_loans);
+            let (own, loans): (Vec<_>, Vec<_>) =
+                (loans.into_iter()).partition(|(u, _)| cap_param_uids.contains(u));
+            own_backs.extend(own.into_iter().map(|(u, h)| (u, h, o)));
+            m.backed_loans = loans.into_iter().collect();
             if m != Marks::default() {
                 marks.entry(o).or_default().join(&m);
             }
         }
         drop(marks);
+        let mut own_given = VecSet::new();
+        eff.given = (std::mem::take(&mut eff.given).into_iter())
+            .filter_map(|(g, i, u)| match u.filter(|u| cap_param_uids.contains(u)) {
+                Some(u) => {
+                    own_given.insert((g, i, u));
+                    None
+                }
+                None => Some((g, i, u)),
+            })
+            .collect();
         // Whether a borrow leaves the body other than where it runs: a store into storage outside
         // it, or a result that borrows storage of the enclosing code (a capture, an argument's
         // referent, a loan of one or the shape of one).
@@ -3176,7 +3213,7 @@ impl<'p> Checker<'p> {
         let own_caps = (inner.scoped_caps())
             .filter(|(_, c)| cap_param_uids.contains(&c.uid))
             .filter_map(|(_, c)| Some((c.uid, c.state?)));
-        eff.loans.over.union(inner.lent_loans(own_caps));
+        eff.loans.caps.union(inner.lent_loans(own_caps));
         Rc::new(ClosureSig {
             eff,
             captured: captured_locals,
@@ -3193,6 +3230,8 @@ impl<'p> Checker<'p> {
             holds_params,
             cap_param_uids,
             param_backs,
+            own_backs,
+            own_given,
             borrows_out,
             keeps_shapes: !inner.locals[..cap.len()].iter().any(|l| l.shape_lost.get()),
             ended,
@@ -3815,9 +3854,7 @@ impl<'p> Checker<'p> {
             (Some(_), _) => {}
             (None, Some(g)) => {
                 // A callback parameter: its edges are the caller's, bounded by the envelope.
-                for c in &got {
-                    here.reenter.insert((g.clone(), c.uid));
-                }
+                (here.given).extend((got.iter().enumerate()).map(|(i, c)| (g.clone(), i, Some(c.uid))));
                 Unseen::Callback(&g).run(&mut here);
                 self.unseen_body_writes(ctx, flow, &declared, span);
                 self.pin_handed(ctx, flow, &here.calls, &a.origins, span);
@@ -5643,14 +5680,27 @@ impl<'p> Checker<'p> {
         // call's entry holds the loan for it.
         summary.hold_loans_at(&got, &mut here);
         let mut runs_callback = Vec::new();
-        for ((c, x), sum) in closures.iter().zip(args).zip(&summary.callbacks) {
+        for (((c, x), sum), p) in closures
+            .iter()
+            .zip(args)
+            .zip(&summary.callbacks)
+            .zip(f.params)
+        {
             let Some(sum) = sum else {
                 continue;
             };
             let sched = c.as_ref().is_some_and(|c| c.eff.sched);
             let runs = c.as_ref().is_some_and(|c| !c.eff.calls.is_empty())
                 || !ctx.callback_args(std::slice::from_ref(x)).is_empty();
-            for g in (sum.reenters.iter()).filter_map(|&j| got.get(j)) {
+            // One the callee calls the closure with counts too: the closure may hand it code
+            // that does.
+            let under = (summary.loans.calls.iter())
+                .filter(|(_, at, h)| {
+                    h.of == LoanOf::Receiver && matches!(at, LoanSite::Callback(n) if *n == p.name)
+                })
+                .map(|(j, ..)| *j);
+            let given = sum.given.iter().filter_map(|&(_, j)| j);
+            for g in under.chain(given).filter_map(|j| got.get(j)) {
                 let why = g.cause(Narrowing::Attr(BoundAttr::Shared));
                 if g.sig.attrs.recv != Recv::Excl {
                     continue;
@@ -5675,8 +5725,8 @@ impl<'p> Checker<'p> {
         let loans = self.entry_check(ctx, flow, &entry, &per_arg, false, (span, &what));
         here.loans.join(loans);
         // What only the supplied capabilities and closures tell: loans the callee holds on its
-        // capability parameters (R-Loan), a receiver loan among them as far as this call holds
-        // it (`entry`).
+        // capability parameters (R-Loan, R-NoReentry), a receiver loan at a scheduling point as
+        // far as this call holds it (`entry`).
         let given = (
             &got[..],
             f.params,
@@ -5718,20 +5768,8 @@ impl<'p> Checker<'p> {
         if hides {
             origins.extend(owners);
         }
-        // The callee hands a closure entering one capability to an op of another: that one must
-        // not be reached from the first, which only the supplied instances tell (R-NoReentry).
-        let pairs = self.meet_reentry(
-            Some(ctx),
-            summary.cap_reenters.iter().copied(),
-            |i| got.get(i),
-            |x, u| {
-                format!("`{callee}` hands a closure that may enter `{}` to an op of `{}`; the capabilities supplied make that clause re-enter itself", f.caps[x].name, f.caps[u].name)
-            },
-            span,
-        );
-        here.reenter_caps.union(pairs);
-        // Or hands code taking edges to a suspending op, whose `with` the handlers it takes them
-        // to must enclose (R-Envelope clause 13).
+        // The callee hands code taking edges to a suspending op, whose `with` the handlers it
+        // takes them to must enclose (R-Envelope clause 13).
         if !summary.kept.is_empty() {
             let handed = |g: &str| {
                 let i = f.params.iter().position(|p| p.name == g);
@@ -5785,24 +5823,30 @@ impl<'p> Checker<'p> {
             }
             // A callback passed on, or one the passed closure calls, takes the callee's envelope.
             let mut calls = ctx.callback_args(std::slice::from_ref(a));
-            for &j in &sum.reenters {
-                let what = format!(
-                    "the callback passed for `{}` (which `{callee}` hands to an op of `{}`)",
-                    p.name, f.caps[j].name
-                );
-                let arg = (c.as_deref(), a);
-                self.reentry_arg(ctx, &mut here, arg, &got[j], (&what, span));
+            // What it does with the capabilities the callee calls it with, a callback of this
+            // code passed on does with this code's.
+            for g in &calls {
+                let given = (sum.given.iter()).filter_map(|&(i, j)| match j {
+                    Some(j) => Some((g.clone(), i, Some(got.get(j)?.uid))),
+                    None => Some((g.clone(), i, None)),
+                });
+                here.given.extend(given);
             }
-            // Reported above where it enters one of them itself.
-            let entering = |c: &ClosureSig| (sum.reenters.iter()).any(|&j| c.enters(got[j].uid));
-            if let Some(c) = (c.as_deref()).filter(|c| c.reads_holder() && !entering(c)) {
+            if let Some(c) = c.as_deref().filter(|c| c.reads_holder()) {
+                let own = sum
+                    .given
+                    .iter()
+                    .filter_map(|&(i, j)| Some((i, got.get(j?)?)));
+                let made = sum.given.iter().filter(|(_, j)| j.is_none());
                 let to = Holder {
                     who: &format!("`{callee}`"),
                     given: got.iter().collect(),
+                    own: own.collect(),
+                    own_made: made.map(|&(i, _)| i).collect(),
                     values: beside_closures(&closures, &per_arg),
                     makes: self.makes_owner(&p.ty, f.tparams.into()),
                 };
-                self.reentry_given(ctx, flow, c, to, a.span, &mut here);
+                self.handed_on(ctx, flow, c, to, a.span, &mut here);
             }
             // What the callee holds across its calls of this callback, or hands it there: its
             // own state that may not move, and the arguments `holds` names. Callbacks the
@@ -7325,22 +7369,39 @@ impl<'p> Checker<'p> {
         inline.calls.extend(taken.calls.iter().cloned());
         let per_arg = &a.origins;
         for ((a, c), p) in args.iter().zip(closures).zip(&decl.params) {
+            // What the clause calls a callback with, it was given or makes itself, unseen here.
+            for g in ctx.callback_args(std::slice::from_ref(a)) {
+                let n = declared::fn_caps(Some(p)).len();
+                (eff.given).extend((0..n).map(|i| (g.clone(), i, None)));
+            }
+            // Handed on as a task, a closure's own capability parameters are its executor's to
+            // supply, which no signature says (R-Loan clause 31).
+            if p.held && c.as_deref().is_some_and(ClosureSig::holds_own) {
+                let msg = "this task holds a loan of one of its capability parameters where what it captures may enter that instance; what its executor supplies for it is not seen here";
+                self.err(Rule::Loan, a.span, msg);
+            }
             // A `held` argument runs later, under the handler's delimiter, as the `with` body
             // does: it may perform on the capability that runs it (R-Held).
             if !p.held {
                 let what = format!("an argument of `{cap}.{op}`");
                 let arg = (c.as_deref(), a);
-                self.reentry_arg(ctx, &mut eff, arg, &info, (&what, span));
-                let reads = |c: &&ClosureSig| c.reads_holder() && !c.enters(info.uid);
-                if let Some(c) = c.as_deref().filter(reads) {
+                // A `tail` or `fallible` clause calls it where it was performed; any other where
+                // the instance no longer handles its ops.
+                let kind = info.sig.kinds.get(op).copied().unwrap_or(decl.kind);
+                let elsewhere = !matches!(kind, Kind::Tail | Kind::Fallible);
+                let to = (&info, elsewhere);
+                self.reentry_arg(ctx, &mut eff, arg, to, (&what, span));
+                if let Some(c) = c.as_deref().filter(|c| c.reads_holder()) {
                     let to = Holder {
                         who: &format!("`{cap}.{op}`"),
                         given: vec![&info],
+                        own: Vec::new(),
+                        own_made: (0..c.cap_param_uids.len()).collect(),
                         values: beside_closures(closures, per_arg),
                         // The instance may be of a handler that fixes its type arguments.
                         makes: true,
                     };
-                    self.reentry_given(ctx, flow, c, to, a.span, &mut eff);
+                    self.handed_on(ctx, flow, c, to, a.span, &mut eff);
                 }
                 let mut calls = c.as_deref().map_or_else(Vec::new, |c| c.opaque.clone());
                 calls.extend(ctx.callback_args(std::slice::from_ref(a)));
@@ -7453,7 +7514,7 @@ impl<'p> Checker<'p> {
             let ours = !ctx.has_caller()
                 && self.idx.carry(&a.tys[i]).held
                 && own.any(|n| reached.contains(n));
-            let lent = (&held, false, ours);
+            let lent = (&held, Hold::new(LoanOf::Reach, false), ours);
             self.backing_loan(ctx, flow, lent, o, &why, span, &mut here.loans);
         }
         let at = (self.at.map(Point::At), span, what.as_str());
@@ -7462,7 +7523,7 @@ impl<'p> Checker<'p> {
         // Δ_inst and the arguments' closures) would alias that clause's receiver (R-Loan). A
         // callback parameter the clause runs under its receiver loan is a scheduling point
         // too, whose code is unknown (R-Loan clause 7). The caller meets its own where it
-        // supplies the closure (`reenters`), so the summary holds the loan only where the
+        // supplies the closure (`Loans::calls`), so the summary holds the loan only where the
         // closures seen here reach one.
         let mut runs_callback = None;
         if info.sig.attrs.recv == Recv::Excl && !taken.sched && !taken.calls.is_empty() {
@@ -8617,7 +8678,7 @@ impl<'p> Checker<'p> {
             ctx,
             &mut eff,
             (closure.as_deref(), &args[1]),
-            info,
+            (info, true),
             (&format!("an argument of `{cap}.{op}`"), span),
         );
         if let Some(c) = &closure {

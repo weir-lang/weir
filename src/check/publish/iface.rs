@@ -255,15 +255,9 @@ fn eff(
     if !e.calls.is_empty() {
         parts.push(format!("calls {}", list(&e.calls)));
     }
-    for (g, u) in &e.reenter {
-        parts.push(format!("hands {g} to {}", name(*u)));
-    }
-    for (x, u) in &e.reenter_caps {
-        parts.push(format!(
-            "hands a closure entering {} to {}",
-            name(*x),
-            name(*u)
-        ));
+    for (g, i, u) in &e.given {
+        let to = u.map_or_else(|| MADE.to_string(), name);
+        parts.push(format!("gives {g} {to} as #{i}"));
     }
     for k in &e.kept {
         parts.push(kept_line(k, name));
@@ -277,20 +271,22 @@ fn loan_lines<'a>(
     l: &'a Loans,
     name: &'a dyn Fn(usize) -> String,
 ) -> impl Iterator<Item = String> + 'a {
-    let excl = |e: bool| if e { " (exclusive)" } else { "" };
-    let caps = (l.caps.iter()).map(move |&(a, b, x)| {
-        format!(
-            "loan of {}{} where {} is entered",
-            name(a),
-            excl(x),
-            name(b)
-        )
+    let loan = move |a: usize, h: Hold| {
+        let of = match h.of {
+            LoanOf::Receiver => RECEIVER,
+            LoanOf::Lent | LoanOf::Reach => LOAN,
+        };
+        let excl = if h.any_mode { EXCLUSIVE } else { "" };
+        format!("{of}{}{excl}", name(a))
+    };
+    let caps = (l.caps.iter()).map(move |&(a, b, h)| match h.of {
+        LoanOf::Reach => format!("{}{OVER}{}", loan(a, h), name(b)),
+        LoanOf::Lent | LoanOf::Receiver => {
+            format!("{} where {} is entered", loan(a, h), name(b))
+        }
     });
-    let over = (l.over.iter())
-        .map(move |&(a, b, x)| format!("loan of {}{}{OVER}{}", name(a), excl(x), name(b)));
-    let calls = (l.calls.iter())
-        .map(move |(a, g, x)| format!("loan of {}{} across {g}", name(*a), excl(*x)));
-    caps.chain(over).chain(calls)
+    let calls = (l.calls.iter()).map(move |(a, g, h)| format!("{} across {g}", loan(*a, *h)));
+    caps.chain(calls)
 }
 
 impl Driver<'_> {
@@ -525,11 +521,15 @@ impl<'p> Checker<'p> {
         for (i, cb) in s.callbacks.iter().enumerate().take(params.len()) {
             let Some(cb) = cb else { continue };
             let mut l = format!("callback {}: envelope edges {}", param(&i), cb.env);
-            if !cb.reenters.is_empty() {
-                l.push_str(&format!(
-                    "; handed to {}",
-                    list(cb.reenters.iter().map(name))
-                ));
+            // Its own capability parameters, by the names its type writes.
+            let theirs = declared::fn_caps(params.get(i));
+            let own = |j: &usize| nth(theirs.get(*j).map(|c| c.name.as_str()), *j);
+            if !cb.given.is_empty() {
+                let to = (cb.given.iter()).map(|(j, k)| {
+                    let to = k.as_ref().map_or_else(|| MADE.to_string(), name);
+                    format!("{to} as {}", own(j))
+                });
+                l.push_str(&format!("; {GIVEN}{}", list(to)));
             }
             let pinned: Fact = cb
                 .pinned
@@ -556,9 +556,6 @@ impl<'p> Checker<'p> {
             if cb.task_local {
                 l.push_str(&format!("; {TASK_LOCAL}"));
             }
-            // Its own capability parameters, by the names its type writes.
-            let theirs = declared::fn_caps(params.get(i));
-            let own = |j: &usize| nth(theirs.get(*j).map(|c| c.name.as_str()), *j);
             if !cb.cleanup_on.is_empty() {
                 let on = (cb.cleanup_on.iter()).map(|(j, k)| format!("{} as {}", name(k), own(j)));
                 l.push_str(&format!("; {CLEANUP_ON}{}", list(on)));
@@ -588,12 +585,6 @@ impl<'p> Checker<'p> {
                     "result holds the instance of {}",
                     list(s.holds_caps.iter().map(name))
                 ),
-            );
-        }
-        for (x, u) in &s.cap_reenters {
-            push(
-                Part::Fact,
-                format!("hands a closure entering {} to {}", name(x), name(u)),
             );
         }
         for k in &s.kept {

@@ -118,6 +118,11 @@ impl CapSig {
     pub(super) fn shared_portable(&self) -> bool {
         self.attrs.recv == Recv::Shared && self.portable_token() && self.inst_shared
     }
+    /// Whether it meets a `shared` bound: a `shared` receiver whose state is portable and whose
+    /// Δ_inst tokens are `shared`.
+    fn meets_shared(&self) -> bool {
+        self.attrs.recv == Recv::Shared && self.portable_state && self.inst_shared
+    }
     /// Declaring the handler `shared` would make an exclusive token `shared` and portable: its
     /// state and Δ_inst are, and its clauses neither write the state plainly nor keep what may
     /// not change threads (R-ShareCap clause 1, R-SharedState). A diagnostic offers `shared`
@@ -381,22 +386,24 @@ impl CapBound {
         misses(&self.0, &self.1, s, row, at)
     }
     /// Narrowing a capability of signature `sig` by `n` changes what it admits: the bound
-    /// `sig` is, narrowed by `n`, has a component it misses. A kind narrowing moves only `op`'s
-    /// kind (no other comparison reads kinds but their keys, and `edges` only where `migrates`
-    /// differs), so it misses there or wherever the unnarrowed bound misses `sig`, read in place
-    /// rather than on a copy: a fact of a trait capability names every op of a large effect
-    /// (`Encoder`'s 31), and each of its causes asks this.
+    /// `sig` is, narrowed by `n`, misses `sig` at the component `n` moves. Another component it
+    /// misses says nothing of `n`: a `shared` receiver given a token that is not `shared` misses
+    /// `shared` of the very bound it is, whose every fact would then hold with a cause it does
+    /// not have, until a later round gave it one (decision 16532). A kind narrowing moves only
+    /// `op`'s kind, read in place rather than on a copy: a fact of a trait capability names
+    /// every op of a large effect (`Encoder`'s 31), and each of its causes asks this.
     pub(super) fn narrowing_matters(sig: &CapSig, n: &Narrowing) -> bool {
         match n {
-            Narrowing::Kind(op, k) => {
-                sig.kinds
-                    .get(op)
-                    .is_some_and(|&cur| kind_conforms(cur, *k) && !kind_conforms(*k, cur))
-                    || !misses(sig, &BTreeSet::new(), sig, true, None).is_empty()
-            }
-            _ => !(CapBound::exact(sig.clone()).narrowed(n))
+            Narrowing::Kind(op, k) => (sig.kinds.get(op))
+                .is_some_and(|&cur| kind_conforms(cur, *k) && !kind_conforms(*k, cur)),
+            Narrowing::Attr(BoundAttr::Shared) => !sig.meets_shared(),
+            Narrowing::Attr(BoundAttr::Portable) => !sig.portable_token() || sig.writes_behind,
+            _ => (CapBound::exact(sig.clone()).narrowed(n))
                 .violations(sig, true, None)
-                .is_empty(),
+                .iter()
+                .any(|(m, _)| {
+                    !matches!(m, Narrowing::Attr(BoundAttr::Shared | BoundAttr::Portable))
+                }),
         }
     }
 }
@@ -422,9 +429,7 @@ fn misses(
     if row && !row_within(&s.row, &b.row) {
         miss(row_need(&b.row), None);
     }
-    if b.attrs.recv == Recv::Shared
-        && !(s.attrs.recv == Recv::Shared && s.portable_state && s.inst_shared)
-    {
+    if b.attrs.recv == Recv::Shared && !s.meets_shared() {
         miss(Narrowing::Attr(BoundAttr::Shared), None);
     } else if b.portable_token() && (!s.portable_token() || s.writes_behind) {
         miss(Narrowing::Attr(BoundAttr::Portable), None);

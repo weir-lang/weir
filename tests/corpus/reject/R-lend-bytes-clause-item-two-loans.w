@@ -1,7 +1,6 @@
-// corpus.md §5.W.17 R-lend-bytes-clause-item-two-loans ❌ R-Loan, R-Spawn: A-lend-bytes-clause-item with the item pulled from `__self.inner` or `__self.spare` by turns, so the view holds two loans, neither taken through the other: it lends no one place, is compared by node, and reaches all of `*__self`, `type F` included (R-Loan clauses 17, 20, R-Spawn clause 15; decision 5360; a precision limit this case pins)
+// corpus.md §5.W.17 R-lend-bytes-clause-item-two-loans ❌ R-Spawn: A-lend-bytes-clause-item with the item pulled from `__self.inner` or `__self.spare` by turns, so the view holds two loans, neither taken through the other: it lends no one place, and reaches the regions of all of `*__self`, `type F` included (R-Loan clause 20, R-Spawn clause 15; decision 5360; a precision limit this case pins, formerly R-Loan too)
 // Static only: the two cursors and the closure are distinct fields, so the run, `--unchecked`, is value 233 with no violation.
-//~ ERROR R-Loan @28
-//~ ERROR R-Spawn @28
+//~ ERROR R-Spawn @27
 effect Lend<Self_> { tail op next(__self: &mut Self_) -> Option<&{__self} Slice u8>; }
 effect Iter<Self_, T> { tail op next(__self: &mut Self_) -> Option<T>; }
 effect Fn1<Self_, A, R> { tail op call(__self: &mut Self_, a: A) -> R; }

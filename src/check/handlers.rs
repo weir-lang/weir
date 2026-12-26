@@ -4102,16 +4102,16 @@ impl<'p> Checker<'p> {
                 );
             }
         }
-        // The perform site cannot see which capabilities of Δ_inst this clause hands its op
-        // arguments to, so it could not check their captures (R-NoReentry).
-        for (g, uid) in &eff.reenter {
-            if let Some((n, _)) = cls.inst_caps.iter().find(|(_, c)| c.uid == *uid)
+        // The perform site cannot see which capabilities of Δ_inst this clause calls its op
+        // arguments with, so it could not check what they hand an op of one (R-NoReentry).
+        for (g, _, uid) in &std::mem::take(&mut eff.given) {
+            if let Some((n, _)) = cls.inst_caps.iter().find(|(_, c)| Some(c.uid) == *uid)
                 && inner.callbacks.contains_key(g)
             {
                 self.err(
                     Rule::NoReentry,
                     cl.span,
-                    format!("clause `{}` hands op argument `{g}` to an op of `{n}`; the perform site cannot check that `{g}` does not capture `{n}`", cl.op),
+                    format!("clause `{}` calls op argument `{g}` with `{n}`; the perform site cannot check that `{g}` hands an op of it no code that enters `{n}`", cl.op),
                 );
             }
         }

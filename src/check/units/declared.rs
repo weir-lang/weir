@@ -345,7 +345,7 @@ impl<'p> Checker<'p> {
                     (parts.next().unwrap_or_default().strip_prefix("edges "))
                         .ok_or("no envelope `edges {…}`")?,
                 )?,
-                reenters: BTreeSet::new(),
+                given: BTreeSet::new(),
                 pinned: Vec::new(),
                 holds: BTreeSet::new(),
                 locked: false,
@@ -361,8 +361,15 @@ impl<'p> Checker<'p> {
                 params: n.params,
             };
             for part in parts {
-                if let Some(cs) = part.strip_prefix("handed to ") {
-                    cb.reenters = n.caps(cs)?;
+                if let Some(to) = part.strip_prefix(ifacetext::GIVEN) {
+                    for x in split_list(to) {
+                        let (k, j) = x.split_once(" as ").ok_or("no capability of its own")?;
+                        let k = match k {
+                            ifacetext::MADE => None,
+                            k => Some(n.cap(k)?),
+                        };
+                        cb.given.insert((own.cap(j)?, k));
+                    }
                 } else if let Some(f) = part.strip_prefix("pinned: ") {
                     let why = "what its committed interface says it holds".to_string();
                     let at = n.params.get(i).map_or_default(|p| p.span);
@@ -399,9 +406,6 @@ impl<'p> Checker<'p> {
             s.borrows_caps = n.caps(r)?;
         } else if let Some(r) = l.strip_prefix("result holds the instance of ") {
             s.holds_caps = n.caps(r)?;
-        } else if let Some(r) = l.strip_prefix("hands a closure entering ") {
-            let (x, u) = r.split_once(" to ").ok_or("no receiving capability")?;
-            s.cap_reenters.insert((n.cap(x)?, n.cap(u)?));
         } else if let Some(r) = l.strip_prefix("hands to ") {
             let edges = r.split_once(" code taking the edges of ");
             let (to, who) = match (edges, r.split_once(" callback ")) {
@@ -431,30 +435,37 @@ impl<'p> Checker<'p> {
                     },
                 )
                 .collect();
-        } else if let Some(r) = l.strip_prefix("loan of ") {
-            let excl = |c: &str| match c.strip_suffix(" (exclusive)") {
-                Some(c) => (c.to_string(), true),
-                None => (c.to_string(), false),
+        } else if let Some((of, r)) = (l.strip_prefix(ifacetext::LOAN))
+            .map(|r| (LoanOf::Lent, r))
+            .or_else(|| Some((LoanOf::Receiver, l.strip_prefix(ifacetext::RECEIVER)?)))
+        {
+            let loan = |c: &str| match c.strip_suffix(ifacetext::EXCLUSIVE) {
+                Some(c) => (c.to_string(), Hold::new(of, true)),
+                None => (c.to_string(), Hold::new(of, false)),
             };
             if let Some((a, b)) = r.split_once(" where ") {
                 let b = b
                     .strip_suffix(" is entered")
                     .ok_or("no entered capability")?;
-                let (a, x) = excl(a);
-                s.loans.caps.insert((n.cap(&a)?, n.cap(b)?, x));
+                let (a, h) = loan(a);
+                s.loans.caps.insert((n.cap(&a)?, n.cap(b)?, h));
             } else if let Some((a, b)) = r.split_once(ifacetext::OVER) {
-                let (a, x) = excl(a);
-                s.loans.over.insert((n.cap(&a)?, n.cap(b)?, x));
+                let (a, h) = loan(a);
+                let pair = (n.cap(&a)?, n.cap(b)?, h.at_backing());
+                s.loans.caps.insert(pair);
             } else if let Some((a, site)) = r.split_once(" across ") {
-                let (a, x) = excl(a);
+                let (a, mut h) = loan(a);
                 let site = match site.strip_prefix("the backing of ") {
-                    Some(x) => LoanSite::Backing(n.params[n.param(x)?].name.clone()),
+                    Some(x) => {
+                        h = h.at_backing();
+                        LoanSite::Backing(n.params[n.param(x)?].name.clone())
+                    }
                     None => {
                         let g = site.strip_prefix("calls of ").ok_or("no loan site")?;
                         LoanSite::Callback(n.params[n.param(g)?].name.clone())
                     }
                 };
-                s.loans.calls.insert((n.cap(&a)?, site, x));
+                s.loans.calls.insert((n.cap(&a)?, site, h));
             } else {
                 return Err(format!("`{l}` is no interface line"));
             }
@@ -480,7 +491,6 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         enters_backings,
         borrows_caps,
         holds_caps,
-        cap_reenters,
         kept,
         cleanup_on,
         gets,
@@ -490,12 +500,10 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         holds_tokens,
         holds_frames,
         holds_aborts,
-        loans:
-            Loans {
-                caps: loan_caps,
-                over: loan_over,
-                calls: loan_calls,
-            },
+        loans: Loans {
+            caps: loan_caps,
+            calls: loan_calls,
+        },
         // The signature fixes them: `a.bounds` (the lines) compare them.
         bounds: _,
         why: _,
@@ -530,7 +538,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
     let callback = |c: &CallbackSummary, d: &CallbackSummary| {
         let CallbackSummary {
             env,
-            reenters,
+            given,
             pinned: _,
             holds,
             locked,
@@ -542,7 +550,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             quiet,
         } = c;
         d.env.subset(*env)
-            && reenters.is_subset(&d.reenters)
+            && given.is_subset(&d.given)
             && fact(&pins(c), &pins(d))
             && holds.is_subset(&d.holds)
             && (!locked || d.locked)
@@ -571,14 +579,14 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         }
     };
     let writes = (writes.iter()).all(|(k, f)| y.writes.get(k).is_some_and(|g| foot(f, g)));
-    let within = |of: &VecSet<(usize, usize, bool)>, y: &VecSet<(usize, usize, bool)>| {
-        (of.iter()).all(|&(p, q, e)| y.contains(&(p, q, e)) || y.contains(&(p, q, true)))
-    };
-    let loan_caps = within(loan_caps, &y.loans.caps);
-    let loan_over = within(loan_over, &y.loans.over);
-    let loan_calls = (loan_calls.iter()).all(|(p, g, e)| {
-        y.loans.calls.contains(&(*p, g.clone(), *e))
-            || y.loans.calls.contains(&(*p, g.clone(), true))
+    // A loan of a kind is covered by one of its kind that conflicts in every mode.
+    let any_mode = |h: &Hold| Hold::new(h.of, true);
+    let loan_caps = (loan_caps.iter()).all(|&(p, q, h)| {
+        y.loans.caps.contains(&(p, q, h)) || y.loans.caps.contains(&(p, q, any_mode(&h)))
+    });
+    let loan_calls = (loan_calls.iter()).all(|(p, g, h)| {
+        y.loans.calls.contains(&(*p, g.clone(), *h))
+            || y.loans.calls.contains(&(*p, g.clone(), any_mode(h)))
     });
     let stores = (stores.iter()).all(|(t, rs)| y.stores.get(t).is_some_and(|ss| rs.is_subset(ss)));
     // A bound line per capability parameter, in order, as the signature has it.
@@ -605,7 +613,6 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         && callbacks
         && borrows_caps.is_subset(&y.borrows_caps)
         && holds_caps.is_subset(&y.holds_caps)
-        && cap_reenters.is_subset(&y.cap_reenters)
         && kept.is_subset(&y.kept)
         && cleanup_on.is_subset(&y.cleanup_on)
         && gets.is_subset(&y.gets)
@@ -613,7 +620,6 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         && writes
         && moves.is_subset(&y.moves)
         && loan_caps
-        && loan_over
         && loan_calls
         && destroys.is_subset(&y.destroys)
         && stores
@@ -801,7 +807,6 @@ mod tests {
             enters_backings,
             borrows_caps,
             holds_caps,
-            cap_reenters,
             kept,
             cleanup_on,
             gets,
@@ -825,7 +830,7 @@ mod tests {
         let callback = |cb: CallbackSummary| {
             let CallbackSummary {
                 env,
-                reenters,
+                given,
                 pinned,
                 holds,
                 locked,
@@ -841,7 +846,7 @@ mod tests {
                 .collect();
             CallbackSummary {
                 env,
-                reenters,
+                given,
                 pinned: match joined.is_empty() {
                     true => Vec::new(),
                     false => vec![(Span::default(), String::new(), always(&joined))],
@@ -869,7 +874,6 @@ mod tests {
             enters_backings,
             borrows_caps,
             holds_caps,
-            cap_reenters,
             kept,
             cleanup_on,
             gets,

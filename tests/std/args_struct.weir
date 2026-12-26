@@ -1,0 +1,141 @@
+// A struct read from a command line (`std::cli`'s `DeriveArgs`): every kind of field, given each
+// way it can be written and not given at all, and a type of the program's own. What is refused is
+// tests/std/args_errors.weir's.
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Given, Line, Opt, Options, arg, flag, opt, parse, value_with};
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{String, println};
+
+enum Order {
+    Unsorted,
+    ByName,
+    BySize,
+}
+
+impl Debug for Order = DeriveDebug;
+
+impl FromArg for Order = DeriveChoice;
+
+// An even number.
+struct Even(u32): copy;
+
+impl Debug for Even = DeriveDebug;
+
+impl FromArg for Even {
+    fn from_arg() -> Even with Given, Alloc {
+        value_with(
+            |b| match b.parse_u32() {
+                Ok(n) if n % 2 == 0 => Ok(Even(n)),
+                Ok(_) => Err("not even"),
+                Err(_) => Err("not a number"),
+            },
+        )
+    }
+}
+
+struct List {
+    seed: u64,
+    jobs: usize,
+    order: Order,
+    out: Option<Buf<u8>>,
+    width: Option<Even>,
+    skip: Buf<Buf<u8>>,
+    even: Buf<Even>,
+    title: Option<String>,
+    scale: Option<f64>,
+    all: Bool,
+    dry_run: Bool,
+    type_: Option<u8>,
+    dir: Buf<u8>,
+    files: Buf<Buf<u8>>,
+}
+
+impl Args for List = DeriveArgs;
+
+impl Debug for List = DeriveDebug;
+
+impl Options for List {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 14] = [
+            opt("seed", "N", "what the order is drawn from").short('s'),
+            opt("jobs", "N", "list N at once").short('j').or("1"),
+            opt("order", "HOW", "sort them").or("unsorted").alone("by-name"),
+            opt("out", "FILE", "write to FILE").short('o'),
+            opt("width", "N", "in N columns").short('w'),
+            opt("skip", "GLOB", "leave out what GLOB names").short('x'),
+            opt("even", "N", "an even number").short('e'),
+            opt("title", "TEXT", "TEXT above the list"),
+            opt("scale", "X", "sizes times X"),
+            flag("all", "hidden ones too").short('a'),
+            flag("dry-run", "change nothing").short('n'),
+            opt("type", "N", "of type N").short('t'),
+            arg("dir", "DIR", "the directory"),
+            arg("files", "FILE", "only these"),
+        ];
+        &OPTS
+    }
+}
+
+// Prints what `line` is read as, or why it is refused.
+fn show(line: &[Str]) with Alloc, Stdout {
+    match parse::<List>("list", "", line) {
+        Ok(o) => println(f"{o:?}"),
+        Err(stop) => println(f"{stop.text}"),
+    }
+}
+
+fn main() with Alloc, Stdout {
+    // What is not given is its default or nothing.
+    show(&["-s", "1", "src"]);
+    // A value is attached, with `=` or without, or is the next argument, whatever it looks like;
+    // positional arguments stand anywhere.
+    show(&["-ans7", "--jobs=4", "src", "-w=8", "-xa", "-x", "-b", "--skip=", "--out", "--"]);
+    show(
+        &[
+            "--scale=1.5",
+            "--title=h\u{e9}",
+            ".",
+            "f",
+            "-e2",
+            "-t",
+            "255",
+            "-e",
+            "4",
+            "-",
+            "--seed",
+            "0",
+        ],
+    );
+    // After `--` all are positional.
+    show(&["-s1", "--", "-a", "--jobs=4", "--", "-h"]);
+    // Of a single value the last is taken.
+    show(&["-s1", "-s", "2", "--seed=3", "-aa", "."]);
+    // An option with a value of its own to stand alone leaves the next argument be.
+    show(&["-s1", "--order", "by-size"]);
+    show(&["-s1", "--order=by-size", "."]);
+    // Bytes that are no text are a `Buf<u8>` as they are, and no `String`.
+    for b in [&b"\xff\x00"[..], &b"--title=\xff"[..]] {
+        let line: Buf<Buf<u8>> = Buf::new();
+        line.push(Buf::from_slice(b"-s1"));
+        line.push(Buf::from_slice(b));
+        match List::read(Line::new("list", "", &line)) {
+            Ok(o) => println(f"{o.dir:?}"),
+            Err(stop) => println(f"{stop.text}"),
+        }
+    }
+}
+
+//> List { seed: 1, jobs: 1, order: Unsorted, out: None, width: None, skip: [], even: [], title: None, scale: None, all: false, dry_run: false, type_: None, dir: b"src", files: [] }
+//> List { seed: 7, jobs: 4, order: Unsorted, out: Some(b"--"), width: Some(Even(8)), skip: [b"a", b"-b", b""], even: [], title: None, scale: None, all: true, dry_run: true, type_: None, dir: b"src", files: [] }
+//> List { seed: 0, jobs: 1, order: Unsorted, out: None, width: None, skip: [], even: [Even(2), Even(4)], title: Some("hé"), scale: Some(1.5), all: false, dry_run: false, type_: Some(255), dir: b".", files: [b"f", b"-"] }
+//> List { seed: 1, jobs: 1, order: Unsorted, out: None, width: None, skip: [], even: [], title: None, scale: None, all: false, dry_run: false, type_: None, dir: b"-a", files: [b"--jobs=4", b"--", b"-h"] }
+//> List { seed: 3, jobs: 1, order: Unsorted, out: None, width: None, skip: [], even: [], title: None, scale: None, all: true, dry_run: false, type_: None, dir: b".", files: [] }
+//> List { seed: 1, jobs: 1, order: ByName, out: None, width: None, skip: [], even: [], title: None, scale: None, all: false, dry_run: false, type_: None, dir: b"by-size", files: [] }
+//> List { seed: 1, jobs: 1, order: BySize, out: None, width: None, skip: [], even: [], title: None, scale: None, all: false, dry_run: false, type_: None, dir: b".", files: [] }
+//> b"\xff\x00"
+//> list: invalid value "�" for --title: invalid UTF-8
+//> usage: list [options] --seed N DIR [FILE]...
+//> `list --help` says more
+//>
+//> outcome: value ()
+//> trace:

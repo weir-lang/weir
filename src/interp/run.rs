@@ -799,9 +799,9 @@ fn main[f: Fatal]() -> Int { run[f]() }
         );
     }
 
-    /// The fastest of three runs of `std::slice::sort_by` over a view of `n` records with
-    /// LCG keys, checked sorted.
-    fn view_sort_time(n: usize) -> std::time::Duration {
+    /// The `noalias` monitor's work (`alias::WORK`) in a run of `std::slice::sort_by` over a view
+    /// of `n` records with LCG keys, checked sorted.
+    fn view_sort_work(n: usize) -> u64 {
         let opts = crate::surface::LoadOptions::default();
         let src = format!(
             "use std::buf::{{Buf}};
@@ -830,38 +830,34 @@ fn main() -> Int with Alloc, Panic {{
             fuel: 100_000_000,
             ..Limits::DEFAULT
         };
-        (0..3)
-            .map(|_| {
-                let prep = Prepared::new(&idx, "main");
-                let at = std::time::Instant::now();
-                let run = run_with(&idx, &prep, limits, Setup::of(Forced::Made(&[])));
-                let took = at.elapsed();
-                let Ran::Path(RunResult::Outcome { outcome, .. }) = run.ran else {
-                    panic!("the sort of {n} ends in an outcome");
-                };
-                assert_eq!(outcome, Outcome::Value("0".into()), "the sort of {n}");
-                took
-            })
-            .min()
-            .expect("three runs")
+        let prep = Prepared::new(&idx, "main");
+        let before = alias::WORK.get();
+        let run = run_with(&idx, &prep, limits, Setup::of(Forced::Made(&[])));
+        let Ran::Path(RunResult::Outcome { outcome, .. }) = run.ran else {
+            panic!("the sort of {n} ends in an outcome");
+        };
+        assert_eq!(outcome, Outcome::Value("0".into()), "the sort of {n}");
+        alias::WORK.get() - before
     }
 
     /// A call handing on a view costs the `noalias` monitor no work per slot of the view
     /// (`alias::Stretch`, `alias::Cover`): sorting through `&mut v[..]`, which calls
     /// `get_ref`, the comparison and `rotate_range` per step with the view live, stays
-    /// O(n log² n) in interpreted time. `weir run` of this program on a gate build took 0.12 s
+    /// O(n log² n). `weir run` of this program on a gate build took 0.12 s
     /// for 128 records and 0.47 s for 1,024 (0.07 s of each is the start); with a footprint of
     /// a location per slot, each call O(n), it took 0.26 s and 33.3 s, and `weir test
     /// tests/std/buf_sort.weir` 204 s where it takes 2.7 s (decision 10586). Fuel cannot tell
-    /// them apart: it counts steps, and the monitor's work is inside them.
+    /// them apart: it counts steps, and the monitor's work is inside them, so that is counted.
     #[test]
     fn a_sort_through_a_view_costs_no_work_per_slot_of_the_view() {
-        let small = view_sort_time(128);
-        let large = view_sort_time(1024);
-        let ratio = large.as_secs_f64() / small.as_secs_f64();
+        let small = view_sort_work(128);
+        let large = view_sort_work(1024);
+        assert!(small > 0, "the monitor watches the sort");
+        // 24 times: 8 times the records, each with more steps. Every slot computed again at each
+        // call is 203 times.
         assert!(
-            ratio < 45.0,
-            "sorting 1024 records took {large:?}, {ratio:.1} times the {small:?} of 128"
+            large < 30 * small,
+            "sorting 1024 records cost {large}, against {small} for 128"
         );
     }
 }

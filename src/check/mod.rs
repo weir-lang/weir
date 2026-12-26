@@ -30,7 +30,7 @@ mod drops;
 mod dynbox;
 mod edges;
 mod embedded;
-pub(crate) use embedded::facts as embedded_facts;
+pub(crate) use embedded::{Embedded, facts as embedded_facts};
 mod eff;
 mod entry;
 mod expr;
@@ -218,7 +218,7 @@ pub use memo::{Prior, Read, UnitName};
 pub use names::ItemSet;
 use names::{NameMap, NameSet};
 use places::STATE_WHOLE;
-use reentry::{Holder, Pairs, beside_closures};
+use reentry::{Holder, beside_closures};
 pub use sigtext::fn_header;
 pub use unused::caps_named;
 use vecset::{VecMap, VecSet};
@@ -662,11 +662,11 @@ pub fn report(
 /// (`persisted.certs`) whose program had the declarations of `prog`
 /// (`persisted.key`, `certificate_key` of `prog`) and whose reads see the same values now: the
 /// same report as a run that checks them, but for which checks it counts as run.
-pub(crate) fn report_certified(
-    prog: &Program,
+pub(crate) fn report_certified<'p>(
+    prog: &'p Program,
     reuse: Option<(Prior<'_>, &Report)>,
-    persisted: &Persisted<'_>,
-    watch: Option<Watch<'_>>,
+    persisted: &'p Persisted<'p>,
+    watch: Option<Watch<'p>>,
 ) -> Option<(Report, Option<Certificates>)> {
     report_of(prog, None, reuse, Some(persisted), watch).map(|(r, _, certs)| (r, certs))
 }
@@ -693,7 +693,7 @@ fn report_of<'p>(
     prog: &'p Program,
     only: Option<&ItemSet>,
     reuse: Option<(Prior<'_>, &Report)>,
-    persisted: Option<&Persisted>,
+    persisted: Option<&'p Persisted<'p>>,
     watch: Option<Watch<'p>>,
 ) -> Option<(Report, Index<'p>, Option<Certificates>)> {
     let prev = reuse.map(|(prior, r)| (prior, r.memo.clone()));

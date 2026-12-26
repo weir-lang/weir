@@ -354,25 +354,8 @@ impl<'p> Checker<'p> {
                 out.admitted = Some(out.admitted.map_or(*r, |a| a.intersect(*r)));
             }
         }
-        // A clause or `finally` handing an op of one Δ_inst capability a closure that may enter
-        // another recorded the pair (`Eff::reenter_caps`): only this `with` knows which of them
-        // it supplies one instance for, or one reaching the other (R-NoReentry clause 7).
-        let fin = facts.fin.iter().map(|(e, ..)| e);
-        let pairs: BTreeSet<(usize, usize)> = (std::iter::once(&facts.esc).chain(fin))
-            .flat_map(|e| e.reenter_caps.iter().copied())
-            .collect();
-        let pairs = self.meet_reentry(
-            Some(ctx),
-            pairs,
-            |i| site.inst.get(i),
-            |x, u| {
-                format!("a clause or `finally` of `{handler}` hands a closure that may enter the capability supplied for its parameter {} to an op of the one supplied for parameter {}; the capabilities supplied make that clause re-enter itself", x + 1, u + 1)
-            },
-            span,
-        );
-        out.esc.reenter_caps.union(pairs);
-        // Or handing a suspending op code that takes edges to another of them (R-Envelope
-        // clause 13).
+        // A clause or `finally` handing a suspending op code that takes edges to another of its
+        // capabilities (R-Envelope clause 13).
         let fin = facts.fin.iter().map(|(e, ..)| e);
         let kept: BTreeSet<&Kept> = (std::iter::once(&facts.esc).chain(fin))
             .flat_map(|e| &e.kept)

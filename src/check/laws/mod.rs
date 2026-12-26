@@ -404,7 +404,12 @@ fn eff_piece(tc: &TestCase) -> Eff {
             .into_iter()
             .collect()
     };
-    let flags = || tc.draw(gs::vecs(gs::booleans()).max_size(2));
+    let holds = || {
+        let of = gs::sampled_from(vec![LoanOf::Lent, LoanOf::Receiver, LoanOf::Reach]);
+        let ofs = tc.draw(gs::vecs(of).max_size(2));
+        let modes = tc.draw(gs::vecs(gs::booleans()).max_size(2));
+        (ofs.into_iter().zip(modes)).map(|(of, any)| Hold::new(of, any))
+    };
     let mut e = Eff {
         aborts: tc
             .draw(gs::btree_sets(lv()).max_size(2))
@@ -428,8 +433,9 @@ fn eff_piece(tc: &TestCase) -> Eff {
         caps: uid_set(),
         diverge: tc.draw(gs::booleans()),
         calls: tc.draw(gs::btree_sets(cb())).into_iter().collect(),
-        reenter: (tc.draw(gs::vecs(cb()).max_size(2)).into_iter())
+        given: (tc.draw(gs::vecs(cb()).max_size(2)).into_iter())
             .zip(uids())
+            .map(|(g, u)| (g, 0, Some(u)))
             .collect(),
         enters: uid_set(),
         backs: uid_set(),
@@ -440,7 +446,6 @@ fn eff_piece(tc: &TestCase) -> Eff {
             .map(|(g, u)| (g, 0, u))
             .collect(),
         cleanup_calls: tc.draw(gs::btree_sets(cb())).into_iter().collect(),
-        reenter_caps: uids().into_iter().zip(uids()).collect(),
         takes: (uids().into_iter())
             .map(|cap| Take {
                 cap,
@@ -454,16 +459,13 @@ fn eff_piece(tc: &TestCase) -> Eff {
         sched: tc.draw(gs::booleans()),
         held: uid_set(),
         loans: Loans {
-            caps: (uids().into_iter().zip(uids()).zip(flags()))
-                .map(|((a, b), x)| (a, b, x))
-                .collect(),
-            over: (uids().into_iter().zip(uids()).zip(flags()))
-                .map(|((a, b), x)| (a, b, x))
+            caps: (uids().into_iter().zip(uids()).zip(holds()))
+                .map(|((a, b), h)| (a, b, h))
                 .collect(),
             calls: (uids().into_iter())
                 .zip(tc.draw(gs::vecs(cb()).max_size(2)))
-                .zip(flags())
-                .map(|((a, g), x)| (a, LoanSite::Callback(g), x))
+                .zip(holds())
+                .map(|((a, g), h)| (a, LoanSite::Callback(g), h))
                 .collect(),
         },
         sites: Sites::default(),
@@ -549,10 +551,9 @@ struct EffKey {
     gets: BTreeSet<String>,
     caps: VecSet<usize>,
     calls: VecSet<String>,
-    reenter: VecSet<(String, usize)>,
+    given: VecSet<(String, usize, Option<usize>)>,
     cleanup: Cleanup,
     enters: VecSet<usize>,
-    reenter_caps: VecSet<(usize, usize)>,
     takes: VecSet<Take>,
     kept: VecSet<Kept>,
     held: VecSet<usize>,
@@ -575,14 +576,13 @@ fn eff_key(e: &Eff) -> EffKey {
         gets: e.gets.clone(),
         caps: e.caps.clone(),
         calls: e.calls.clone(),
-        reenter: e.reenter.clone(),
+        given: e.given.clone(),
         cleanup: (
             e.cleanup_on.clone(),
             e.cleanup_handed.clone(),
             e.cleanup_calls.clone(),
         ),
         enters: e.enters.clone(),
-        reenter_caps: e.reenter_caps.clone(),
         takes: e.takes.clone(),
         kept: e.kept.clone(),
         held: e.held.clone(),
@@ -635,17 +635,15 @@ fn eff_le(a: &Eff, b: &Eff) -> bool {
         && ka.gets.is_subset(&kb.gets)
         && ka.caps.is_subset(&kb.caps)
         && ka.calls.is_subset(&kb.calls)
-        && ka.reenter.is_subset(&kb.reenter)
+        && ka.given.is_subset(&kb.given)
         && ka.cleanup.0.is_subset(&kb.cleanup.0)
         && ka.cleanup.1.is_subset(&kb.cleanup.1)
         && ka.cleanup.2.is_subset(&kb.cleanup.2)
         && ka.enters.is_subset(&kb.enters)
-        && ka.reenter_caps.is_subset(&kb.reenter_caps)
         && ka.takes.is_subset(&kb.takes)
         && ka.kept.is_subset(&kb.kept)
         && ka.held.is_subset(&kb.held)
         && ka.loans.caps.is_subset(&kb.loans.caps)
-        && ka.loans.over.is_subset(&kb.loans.over)
         && ka.loans.calls.is_subset(&kb.loans.calls)
         && ka.sited.names.is_subset(&kb.sited.names)
         && ka.sited.levels.is_subset(&kb.sited.levels)
@@ -700,8 +698,8 @@ fn eff_join_here_joins_parts_and_keeps_own_sites(tc: TestCase) {
         (j.aborts, j.raises, j.susp, j.flags, j.atoms, j.gets, j.caps)
     );
     assert_eq!(
-        (k.calls, k.reenter, k.cleanup, k.enters, k.reenter_caps),
-        (j.calls, j.reenter, j.cleanup, j.enters, j.reenter_caps)
+        (k.calls, k.given, k.cleanup, k.enters),
+        (j.calls, j.given, j.cleanup, j.enters)
     );
     assert_eq!((k.takes, k.kept), (j.takes, j.kept));
     assert_eq!((k.held, k.loans), (j.held, j.loans));

@@ -1,5 +1,5 @@
 // corpus.md §5.L.5 R-noreentry-glue-in-fn ❌ R-NoReentry: a function destroys a struct whose glue hands `h.run` a closure performing on `g`, with its own parameters, and `main` supplies for `g` a handler over `h`
-// The destruction in `k` cannot tell its parameters apart and records the pair for `k`'s caller (R-NoReentry clause 7, decision 9930).
+// The destruction in `k` cannot tell its parameters apart and records the pair for `k`'s caller (R-Loan clause 13, decision 9930).
 //~ ERROR R-NoReentry @16
 //~ UNCHECKED violation receiver-loan
 effect EH { tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; }

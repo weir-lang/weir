@@ -1,0 +1,1083 @@
+//! A command line as a struct. A program declares a struct whose field types say how each option
+//! behaves, and a table with a line for each; reading the arguments, defaults, required and
+//! repeated options, the positional arguments, `--help` and the errors all come from the two:
+//!
+//! ```weir
+//! use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, opt, parse};
+//! use std::buf::{Buf};
+//! use std::string::{print, println};
+//!
+//! enum When {
+//!     Auto,
+//!     Always,
+//!     Never,
+//! }
+//!
+//! impl FromArg for When = DeriveChoice;
+//!
+//! struct Count {
+//!     jobs: usize,
+//!     color: When,
+//!     out: Option<Buf<u8>>,
+//!     verbose: Bool,
+//!     files: Buf<Buf<u8>>,
+//! }
+//!
+//! impl Args for Count = DeriveArgs;
+//!
+//! impl Options for Count {
+//!     fn options() -> &[Opt] {
+//!         const OPTS: [Opt; 5] = [
+//!             opt("jobs", "N", "count N files at once").short('j').or("1"),
+//!             opt("color", "WHEN", "colour the counts").or("auto"),
+//!             opt("out", "FILE", "write to FILE").short('o'),
+//!             flag("verbose", "say each file as it is read").short('v'),
+//!             arg("files", "FILE", "what to count"),
+//!         ];
+//!         &OPTS
+//!     }
+//! }
+//!
+//! // `main` has one line: `let o: Count = from_env("count", "count lines, words and bytes");`
+//! fn main() with Alloc, Stdout {
+//!     for line in [&["-vj4", "a", "--", "-b"][..], &["--color=blue"][..]] {
+//!         match parse::<Count>("count", "count lines, words and bytes", line) {
+//!             Ok(o) => println(f"{o.jobs} {o.verbose} {o.color is Auto} {o.files.len()}"),
+//!             Err(stop) => print(&stop.text),
+//!         }
+//!     }
+//! }
+//!
+//! //> 4 true true 2
+//! //> count: invalid value "blue" for --color: not one of auto|always|never
+//! //> usage: count [options] [FILE]...
+//! //> `count --help` says more
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! | a field's type | the option |
+//! |---|---|
+//! | `Bool` | a switch, a [`flag`]: whether it was given |
+//! | a number, `String`, `Buf<u8>` (bytes), a type with [`FromArg`] | takes a value; required, unless its line has a default ([`Opt::or`]) |
+//! | `Option<T>` | takes a value and may be absent |
+//! | `Buf<T>` | takes a value and may be repeated |
+//!
+//! A field whose line is an [`arg`] is a positional argument by the same table. Subcommands are
+//! an enum of such structs ([`DeriveCommands`]). [`from_env`] is a program's one line, [`parse`]
+//! a test's. `-abc` is three short options, `-j4`, `-j=4` and `-j 4` are `-j` with the value `4`,
+//! `--jobs=4` and `--jobs 4` are `--jobs` with it, `-` is a value, and so is every argument after
+//! `--`. A value is the next argument whatever it looks like.
+//!
+//! Nothing is allocated but the values the struct keeps, until something is refused. The layer
+//! beneath, for a command line a struct cannot say, is [`std::args`].
+use args::{short_at, word};
+use buf::{Buf};
+use bytes::{ParseIntError, parse_f64, parse_int, parse_u16, parse_u32, parse_u64, parse_u8, parse_usize};
+use cmp::{DeriveEq, Eq};
+use env::{args};
+use option::{};
+use result::{};
+use string::{Display, Fmt, String, eprint, print, put_str, render};
+
+/// A line of a program's [`Options`], or of a [`help`] table, which the program writes in a
+/// `const`: `opt("jobs", "N", "run N jobs at once").short('j')`. The name is the field's, its `_`
+/// typed `-`; a field named as a keyword is, `type_`, is `type`.
+pub struct Opt: copy forget {
+    form: Form,
+    name: Str,
+    letter: Option<char> = None,
+    value: Str = "",
+    help: Str,
+    default: Option<Str> = None,
+    bare: Option<Str> = None,
+}
+
+// What a line is of.
+enum Form: copy {
+    Flag,
+    Valued,
+    Place,
+    Command,
+}
+
+impl Eq for Form = DeriveEq;
+
+/// A switch, of a `Bool` field: its name and what it does.
+pub const fn flag(name: Str, help: Str) -> Opt {
+    Opt { form: Flag, name, help }
+}
+
+/// An option that takes a value: its name, what the help calls the value, and what it does.
+pub const fn opt(name: Str, value: Str, help: Str) -> Opt {
+    Opt { form: Valued, name, value, help }
+}
+
+/// A positional argument: its field, what the help calls it and what it is. They are taken in
+/// the table's order; a `Buf` comes last and takes what the others leave.
+pub const fn arg(name: Str, value: Str, help: Str) -> Opt {
+    Opt { form: Place, name, value, help }
+}
+
+/// A subcommand of an enum read by [`DeriveCommands`]: the variant's name as it is typed, and
+/// what the command does, which heads the command's own help too.
+pub const fn cmd(name: Str, help: Str) -> Opt {
+    Opt { form: Command, name, help }
+}
+
+impl Opt {
+    /// With a short name: `.short('j')` for `-j`.
+    pub const fn short(self, letter: char) -> Opt {
+        Opt { letter: Some(letter), ..self }
+    }
+
+    /// With the value it has when it is not given, written as it would be typed: `.or("4")`. The
+    /// help shows it.
+    pub const fn or(self, default: Str) -> Opt {
+        Opt { default: Some(default), ..self }
+    }
+
+    /// With the value it has when it is given without one: `--color` and `--color=always` for
+    /// `.alone("always")`. Its value is then only ever attached, never the next argument.
+    pub const fn alone(self, value: Str) -> Opt {
+        Opt { bare: Some(value), ..self }
+    }
+}
+
+/// A struct's table: a line for each of its fields, [`flag`], [`opt`] or [`arg`], or for an enum
+/// of subcommands a [`cmd`] for each variant. A table that disagrees with its struct (a line that
+/// is no field, a field with no line, a [`flag`] whose field is no `Bool`) is refused at the
+/// first run of its command, whatever the arguments.
+pub trait Options {
+    /// The lines, in the order the help shows them.
+    fn options() -> &[Opt];
+}
+
+/// A type an option's value is read as. A type of yours has one method, of one line:
+///
+/// ```text
+/// impl FromArg for Colour {
+///     fn from_arg() -> Colour with Given, Alloc {
+///         value_with(|b| Colour::from_hex(b).ok_or("not a colour"))
+///     }
+/// }
+/// ```
+///
+/// `Option<Colour>` and `Buf<Colour>` are then read too. An enum of names needs no method:
+/// [`DeriveChoice`].
+pub trait FromArg {
+    /// Whether a `Buf` of it is one value, its bytes, and not many: `u8` alone says so.
+    const BYTE: Bool = false;
+
+    /// The value of the option being read.
+    fn from_arg() -> Self with Given, Alloc;
+}
+
+/// The option a [`FromArg`] reads. What a type performs of it is also how the help and the usage
+/// know the option: one handler answers from the command line, another only listens. A type of
+/// yours calls [`value_with`]; the operations are for the impls here.
+pub effect Given {
+    /// Whether the option was given; it takes no value.
+    tail fn is_given() -> Bool;
+    /// Whether there is a value, for an option that may be absent.
+    tail fn is_present() -> Bool;
+    /// Goes on to the next value of an option that may be repeated; whether there is one.
+    tail fn next() -> Bool;
+    /// Hands the value's bytes to `read`: the one [`Given::next`] went on to, else the last one
+    /// given, else the default. With none of them the reading ends.
+    fallible fn lend(read: fn(&[u8]));
+    /// Starts to read the value a byte at a time.
+    tail fn begin_bytes();
+    /// The next of its bytes, `None` where the value is not read so.
+    tail fn next_byte() -> Option<u8>;
+    /// Whether the value is the name of the variant `name`, `SleepSets` typed `sleep-sets`.
+    fallible fn is_choice(name: Str) -> Bool;
+    /// Ends the reading: the value is wrong, and `why`, or it is none of the names asked of it.
+    raise fn refuse(why: Option<Str>) -> !;
+}
+
+/// The value read by `parse`, whose `Err` is the reason a user is told. An option that must be
+/// given and is not ends the reading; of one written twice it is the last.
+pub fn value_with<T: owned + drops {Alloc}>(
+    parse: fn(&[u8]) -> Result<T, Str> within edges {A} with Alloc,
+) -> T with Given, Alloc {
+    let got: Result<T, Str> = Err("");
+    lend(|b| { got = parse(b) });
+    match got {
+        Ok(x) => x,
+        Err(why) => refuse(Some(why)),
+    }
+}
+
+/// A type a whole command line is read as: a struct by [`DeriveArgs`], or an enum of
+/// subcommands by [`DeriveCommands`].
+pub trait Args {
+    /// The value the arguments of `line` say.
+    fn read(line: Line) -> Result<Self, Stop> with Alloc;
+
+    /// Its options, and their choices when they are to be shown.
+    fn shape(shown: Bool) -> Shape with Alloc;
+}
+
+/// Why a command line is no value: `text` is all of what a user reads, for `--help` the help,
+/// status 0, else the error and the usage, status 2.
+pub struct Stop {
+    /// What the run ends with.
+    pub status: u8,
+    /// What it prints, its last line ended.
+    pub text: String,
+}
+
+/// A command line being read ([`Args::read`]): the program's name and what it does, its
+/// arguments, and how many of them are the names of subcommands.
+pub struct Line: copy {
+    name: Str,
+    about: Str,
+    words: &[Buf<u8>],
+    first: usize,
+}
+
+// The most options a table holds.
+const MOST: usize = 128;
+
+/// The options of an [`Args`] type, and how each is given ([`Args::shape`]).
+pub struct Shape {
+    opts: &[Opt],
+    kinds: [Kind; MOST],
+    // The option whose field's type is asked how it is given.
+    row: usize,
+    // A field that has no line.
+    lost: Option<Str>,
+    // Each option's choices, a `|` between two, where they are to be shown.
+    names: Buf<String>,
+}
+
+// How an option is given, by its field's type.
+enum Kind: copy {
+    // No field has been met for it.
+    Unset,
+    Switch,
+    // One value; required but for a default.
+    One,
+    // One value or none.
+    Maybe,
+    Many,
+    // A type no option can be: an `Option` or a `Buf` around another, or around a `Bool`.
+    Nested,
+}
+
+impl Eq for Kind = DeriveEq;
+
+// `a_name` or `SomeName` as it is typed, `a-name` and `some-name`.
+struct Typed: copy {
+    name: Str,
+}
+
+impl Display for Typed {
+    fn fmt(&self) with Fmt {
+        let b = self.name.as_bytes();
+        for &c in b, i in 0.. {
+            let upper = c in b'A'..=b'Z';
+            if (c == b'_' && i +% 1 < b.len()) || (upper && 0 < i) { put_str("-") };
+            if c != b'_' { char::from(if upper { c | 0x20 } else { c }).fmt() }
+        }
+    }
+}
+
+// `name` as it is typed, in `w`; nothing for one longer than that.
+fn typed(name: Str, w: &mut [u8; 64]) -> &[u8] {
+    let n = render(&Typed { name }, w, 0);
+    if n <= w.len() { &w[..n] } else { b"" }
+}
+
+// Why a line was not read: `what`, a text and its closing quote, the option it is of and why.
+struct Fault: copy {
+    // Empty for `--help`.
+    what: Str,
+    text: Text = Absent,
+    row: usize = MOST,
+    letter: Option<char> = None,
+    // Empty where the option's choices say why.
+    why: Str = "",
+}
+
+const ASKED: Fault = Fault { what: "" };
+
+impl Shape {
+    /// The options `opts`, none of whose fields has been met.
+    pub fn new(opts: &[Opt], shown: Bool) -> Shape with Alloc {
+        let names: Buf<String> = Buf::new();
+        if shown { for _ in opts { names.push(String::new()) } };
+        Shape { opts, kinds: [Unset; MOST], row: 0, lost: None, names }
+    }
+
+    /// Goes to the option of the field or the variant `name`, whose type says next how it is
+    /// given.
+    pub fn field(&mut self, name: Str) {
+        let i = self.row_of(name);
+        self.row = i;
+        if self.opts.len() <= i || self.kinds.len() <= i {
+            if self.lost is None { self.lost = Some(name) };
+            return
+        };
+        self.kinds[i] = if self.opts[i].form == Command { Switch } else { One }
+    }
+
+    /// The row of the field or the variant `name`, else past the last.
+    pub fn row_of(&self, name: Str) -> usize {
+        let w = [0u8; 64];
+        let name = typed(name, &mut w);
+        self.find(|o| o.name.as_bytes() == name) ?? MOST
+    }
+
+    /// The option is given as `kind` says.
+    pub fn takes(&mut self, kind: Kind) {
+        let i = self.row;
+        if i < self.kinds.len() { self.kinds[i] = if self.kinds[i] == One { kind } else { Nested } }
+    }
+
+    /// The option's value may be the name of the variant `name`.
+    pub fn choice(&mut self, name: Str) with Alloc {
+        let i = self.row;
+        if i < self.names.len() {
+            let s = &mut self.names[i];
+            if !s.is_empty() { s.push_str("|") };
+            s.push_fmt(&Typed { name })
+        }
+    }
+
+    fn kind(&self, i: usize) -> Kind {
+        if i < self.kinds.len() { self.kinds[i] } else { Unset }
+    }
+
+    fn is_required(&self, o: &Opt, i: usize) -> Bool {
+        self.kind(i) == One && o.default is None
+    }
+
+    // What is wrong with the table, once every field was met.
+    fn fit(&self) -> Result<Unit, Fault> {
+        let misfit = |name: Str, why: Str| Fault {
+            what: "the options' table: \"",
+            text: Fixed(name),
+            why,
+        };
+        if let Some(name) = self.lost { return Err(misfit(name, "has no line")) };
+        // The last kind of a positional argument that may be left out.
+        let open: Kind = Unset;
+        for o in self.opts, i in 0.. {
+            let kind = self.kind(i);
+            for p in self.opts, j in 0.. {
+                if j < i && p.name == o.name { return Err(misfit(o.name, "has two lines")) };
+                if j < i && o.letter.is_some() && p.letter == o.letter {
+                    return Err(misfit(o.name, "has another's short name"))
+                }
+            };
+            let what = match (o.form, kind) {
+                (_, Unset) => if i < MOST { "is no field" } else { "is one line too many" },
+                (_, Nested) => "is of a type no option can be",
+                _ if o.default.is_some() && kind != One => "takes no default",
+                _ if o.bare.is_some() && o.form != Valued => "takes no value to leave out",
+                (Flag, Switch) | (Command, _) => continue,
+                (Flag, _) => "is a flag and its field no Bool",
+                (_, Switch) => "takes a value and its field is a Bool",
+                (Valued, _) => continue,
+                (Place, _) if open == Many => "comes after the argument that takes the rest",
+                _ if open != Unset && self.is_required(o, i) => "is required after an optional one",
+                _ => {
+                    if !self.is_required(o, i) { open = kind };
+                    continue
+                },
+            };
+            return Err(misfit(o.name, what))
+        };
+        Ok(())
+    }
+
+    // `-j, --jobs N`, `    --color[=WHEN]`, `-x, --exclude GLOB...`, `[FILE]...`, `build`.
+    fn left(&self, o: &Opt, i: usize) -> String with Alloc {
+        let s = String::new();
+        let many = if self.kind(i) == Many { "..." } else { "" };
+        match o.form {
+            Command => s.push_str(o.name),
+            Place if self.is_required(o, i) => s.push_str(o.value),
+            Place => s.push_fmt(f"[{o.value}]{many}"),
+            _ => {
+                if let Some(c) = o.letter { s.push_fmt(f"-{c}, ") } else { s.push_str("    ") };
+                s.push_fmt(f"--{o.name}");
+                if o.bare.is_some() {
+                    s.push_fmt(f"[={o.value}]")
+                } else if o.form == Valued {
+                    s.push_fmt(f" {o.value}{many}")
+                }
+            },
+        };
+        s
+    }
+
+    // The lines of the options of `form`, under `title`; whether there is any.
+    fn list(&self, out: &mut String, title: Str, form: fn(Form) -> Bool, width: usize) -> Bool with
+        Alloc,
+    {
+        let any = false;
+        for o in self.opts, i in 0.. {
+            if !form(o.form) { continue };
+            if !any { out.push_fmt(f"\n\n{title}:") };
+            any = true;
+            let left = self.left(o, i);
+            out.push_fmt(f"\n  {left}");
+            for _ in left.byte_len()..width +% 2 { out.push_str(" ") };
+            out.push_str(o.help);
+            if i < self.names.len() && !self.names[i].is_empty() {
+                out.push_fmt(f": {self.names[i]}")
+            };
+            if let Some(d) = o.default { out.push_fmt(f" (default {d})") };
+            if o.form == Valued && self.is_required(o, i) { out.push_str(" (required)") }
+        };
+        any
+    }
+
+    // ` [options] --seed N [FILE]...`.
+    fn usage(&self) -> String with Alloc {
+        let (some, must, places) = (false, String::new(), String::new());
+        for o in self.opts, i in 0.. {
+            match o.form {
+                Command => return String::from_str(" COMMAND ..."),
+                Place => places.push_fmt(f" {self.left(o, i)}"),
+                _ if self.is_required(o, i) => must.push_fmt(f" --{o.name} {o.value}"),
+                _ => some = true,
+            }
+        };
+        String::from_fmt(f"{if some { " [options]" } else { "" }}{must}{places}")
+    }
+
+    // The table: its arguments, its subcommands and its options, with `-h, --help` where the
+    // program has none of its own and `own` says that it is read here.
+    fn help(&self, out: &mut String, own: Bool) with Alloc {
+        let commands = self.find(|o| o.form == Command).is_some();
+        let own = own && !commands && self.find(|o| o.name == "help") is None;
+        let width: usize = if own { 10 } else { 0 };
+        for o in self.opts, i in 0.. {
+            let n = self.left(o, i).byte_len();
+            if width < n { width = n }
+        };
+        self.list(out, "arguments", |f| f == Place, width);
+        self.list(out, "commands", |f| f == Command, width);
+        let any = self.list(out, "options", |f| f is Flag | Valued, width);
+        if !own { return };
+        if !any { out.push_str("\n\noptions:") };
+        let letter = if self.find(|o| o.letter == Some('h')) is None { "-h, " } else { "    " };
+        out.push_fmt(f"\n  {letter}--help");
+        for _ in 10..width +% 2 { out.push_str(" ") };
+        out.push_str("print this")
+    }
+
+    /// The reader of the option of the field `name`, from `line`, which it has checked.
+    pub fn reader(&self, line: Line, name: Str) -> Reader {
+        let walk = Walk { word: line.first };
+        Reader { line, shape: self, row: self.row_of(name), walk, now: None, byte: None }
+    }
+}
+
+// The end of an argument, however long.
+const END: usize = 1 << 31;
+
+// Where the reading of a line is.
+struct Walk: copy {
+    // How many arguments were read.
+    word: usize = 0,
+    // Where the next short option is in the last of them, 0 outside a cluster.
+    at: usize = 0,
+    // Whether `--` was read.
+    done: Bool = false,
+    // How many positional arguments were read.
+    places: usize = 0,
+}
+
+// Where a value is.
+enum Text: copy {
+    // Nowhere: a switch has none.
+    Absent,
+    // In an argument, from a byte to another or to its end.
+    In(usize, usize, usize),
+    // In the table.
+    Fixed(Str),
+}
+
+// An option or a positional argument met: its row, its short name where that was written, and
+// its value.
+struct Found: copy {
+    row: usize,
+    letter: Option<char>,
+    value: Text,
+}
+
+// The bytes of `value`, a value of the arguments `words`.
+fn text(words: &[Buf<u8>], value: Text) -> &[u8] {
+    match value {
+        Absent => b"",
+        In(i, from, to) => {
+            let Some(w) = words.get(i) else { return b"" };
+            let b = w.as_bytes();
+            let to = if to < b.len() { to } else { b.len() };
+            if from <= to { &b[from..to] } else { b"" }
+        },
+        Fixed(s) => s.as_bytes(),
+    }
+}
+
+// The error of an option no line has, or the help where it asks for that.
+fn unknown(i: usize, from: usize, to: usize, help: Bool) -> Fault {
+    let what = if from == 0 { "unexpected option " } else { "unexpected option -" };
+    if help { ASKED } else { Fault { what, text: In(i, from, to) } }
+}
+
+impl Line {
+    /// The arguments `words` of the program `name`, which does `about`.
+    pub fn new(name: Str, about: Str, words: &[Buf<u8>]) -> Line {
+        Line { name, about, words, first: 0 }
+    }
+
+    // The next option or positional argument.
+    fn step(self, shape: &Shape, walk: &mut Walk) -> Result<Option<Found>, Fault> {
+        while walk.at == 0 {
+            let i = walk.word;
+            let Some(b) = self.words.get(i) else { return Ok(None) };
+            let b = b.as_bytes();
+            walk.word +%= 1;
+            match word(b, walk.done) {
+                Plain => {
+                    let row = shape.place(walk.places) ?? return Err(Fault {
+                        what: "unexpected argument \"",
+                        text: In(i, 0, END),
+                    });
+                    walk.places +%= 1;
+                    return Ok(Some(Found { row, letter: None, value: In(i, 0, END) }))
+                },
+                Dashes => walk.done = true,
+                Shorts => walk.at = 1,
+                Name(end) => {
+                    let name = &b[2..end];
+                    let row = shape.find(
+                        |o| o.form is Flag | Valued && o.name.as_bytes() == name,
+                    ) ?? return Err(unknown(i, 0, end, name == b"help"));
+                    let tail = if end < b.len() { In(i, end +% 1, END) } else { Absent };
+                    return Ok(Some(self.option(shape, walk, row, None, tail)?))
+                },
+            }
+        };
+        // Inside a cluster, the last argument read.
+        let i = walk.word -% 1;
+        let b = text(self.words, In(i, 0, END));
+        let (c, next) = short_at(b, walk.at);
+        let row = shape.find(|o| o.letter == Some(c)) ?? return Err(
+            unknown(i, walk.at, next, c == 'h'),
+        );
+        walk.at = 0;
+        let tail = if b.len() <= next {
+            Absent
+        } else if b[next] == b'=' {
+            In(i, next +% 1, END)
+        } else if shape.kind(row) == Switch {
+            walk.at = next;
+            Absent
+        } else {
+            In(i, next, END)
+        };
+        Ok(Some(self.option(shape, walk, row, Some(c), tail)?))
+    }
+
+    // The option of `row`, its value `tail` where one is attached, or the next argument.
+    fn option(
+        self,
+        shape: &Shape,
+        walk: &mut Walk,
+        row: usize,
+        letter: Option<char>,
+        tail: Text,
+    ) -> Result<Found, Fault> {
+        let bare = shape.opts.get(row).and_then(|o| o.bare);
+        let value = match (shape.kind(row), tail) {
+            (Switch, Absent) => Absent,
+            (Switch, v) => return Err(Fault { what: "unexpected value \"", text: v, row, letter }),
+            (_, Absent) => match bare {
+                Some(v) => Fixed(v),
+                None => {
+                    let i = walk.word;
+                    if self.words.len() <= i {
+                        return Err(Fault { what: "missing value for ", row, letter })
+                    };
+                    walk.word +%= 1;
+                    In(i, 0, END)
+                },
+            },
+            (_, v) => v,
+        };
+        Ok(Found { row, letter, value })
+    }
+
+    /// The line of the subcommand its next argument names, which does `about`.
+    pub fn under(self, about: Str) -> Line {
+        Line { first: self.first +% 1, about, ..self }
+    }
+}
+
+impl Shape {
+    // The row of the positional argument `n`.
+    fn place(&self, n: usize) -> Option<usize> {
+        for o in self.opts, row in 0.. {
+            if o.form != Place { continue };
+            if n == 0 || self.kind(row) == Many { return Some(row) };
+            n -%= 1
+        };
+        None
+    }
+
+    fn find(&self, is: fn(&Opt) -> Bool) -> Option<usize> {
+        for o in self.opts, i in 0.. { if is(o) { return Some(i) } };
+        None
+    }
+
+    /// That the table fits its fields, and takes every argument of `line`.
+    pub fn check(&self, line: Line) -> Result<Unit, Fault> {
+        self.fit()?;
+        let walk = Walk { word: line.first };
+        while line.step(self, &mut walk)?.is_some() {};
+        Ok(())
+    }
+
+    /// The row of the subcommand the next argument of `line` names.
+    pub fn command(&self, line: Line) -> Result<usize, Fault> {
+        self.fit()?;
+        let i = line.first;
+        if line.words.len() <= i { return Err(Fault { what: "missing COMMAND" }) };
+        let first = text(line.words, In(i, 0, END));
+        if first is b"-h" | b"--help" { return Err(ASKED) };
+        if let Some(row) = self.find(|o| o.name.as_bytes() == first) { return Ok(row) };
+        if !(word(first, false) is Plain) { return Err(unknown(i, 0, END, false)) };
+        Err(Fault { what: "unknown command \"", text: In(i, 0, END) })
+    }
+
+    /// What the subcommand of `row` does.
+    pub fn about(&self, row: usize) -> Str {
+        if row < self.opts.len() { self.opts[row].help } else { "" }
+    }
+
+    /// What a user is told of `line`, which was not read for `why`.
+    pub fn stop(&self, line: Line, why: Fault) -> Stop with Alloc {
+        let name = String::from_str(line.name);
+        for i in 0..line.first { name.push_fmt(f" {text(line.words, In(i, 0, END))}") };
+        if why.what != "" {
+            return self.refuse(&name, f"{Told { why, words: line.words, shape: self }}")
+        };
+        let out = String::from_fmt(f"{name}: {line.about}\n\nusage: {name}{self.usage()}");
+        self.help(&mut out, true);
+        out.push_str("\n");
+        Stop { status: 0, text: out }
+    }
+
+    /// What a user of the command `name` is told, which is refused for `why`.
+    pub fn refuse<N: Display, D: Display>(&self, name: &N, why: &D) -> Stop with Alloc {
+        let usage = self.usage();
+        let text = String::from_fmt(
+            f"{*name}: {*why}\nusage: {*name}{usage}\n`{*name} --help` says more\n",
+        );
+        Stop { status: 2, text }
+    }
+}
+
+// The error `why`, of the arguments `words`.
+struct Told {
+    why: Fault,
+    words: &[Buf<u8>],
+    shape: &Shape,
+}
+
+impl Display for Told {
+    fn fmt(&self) with Fmt {
+        let Fault { what, text: value, row, letter, why } = self.why;
+        put_str(what);
+        text(self.words, value).fmt();
+        let quoted = what.as_bytes().ends_with(b"\"");
+        if quoted { put_str("\"") };
+        let opts = self.shape.opts;
+        if opts.len() <= row {
+            if why != "" { f" {why}".fmt() };
+            return
+        };
+        if quoted { put_str(" for ") };
+        let o = &opts[row];
+        match letter {
+            Some(c) => f"-{c}".fmt(),
+            None if o.form == Place => put_str(o.value),
+            None => f"--{o.name}".fmt(),
+        };
+        if what != REFUSED { return };
+        if why != "" { return f": {why}".fmt() };
+        if row < self.shape.names.len() { f": not one of {self.shape.names[row]}".fmt() }
+    }
+}
+
+const REFUSED: Str = "invalid value \"";
+
+/// An option being read from a line ([`Shape::reader`]).
+pub struct Reader: copy {
+    line: Line,
+    shape: &Shape,
+    row: usize,
+    walk: Walk,
+    // The one whose value is read, once there is one.
+    now: Option<Found>,
+    // The next byte of that value, where it is read so.
+    byte: Option<usize>,
+}
+
+impl Reader {
+    /// Goes on to the next time the option is written; whether there is one. The line was
+    /// checked, so none of it is an error.
+    pub fn next(&mut self) -> Bool {
+        let (line, walk) = (self.line, self.walk);
+        while let Ok(Some(f)) = line.step(self.shape, &mut walk) {
+            if f.row == self.row {
+                self.now = Some(f);
+                self.walk = walk;
+                return true
+            }
+        };
+        self.walk = walk;
+        false
+    }
+
+    /// Goes to the last time the option is written, unless it is at one; whether there is one.
+    pub fn last(&mut self) -> Bool {
+        if self.now is None { while self.next() {} };
+        self.now.is_some()
+    }
+
+    // Where the value to read is: the one it is at, the last, or the default.
+    fn value(&mut self) -> Result<Text, Fault> {
+        self.last();
+        if let Some(f) = self.now { return Ok(f.value) };
+        let default = self.shape.opts.get(self.row).and_then(|o| o.default);
+        let value = Fixed(default ?? return Err(Fault { what: "missing ", row: self.row }));
+        self.now = Some(Found { row: self.row, letter: None, value });
+        Ok(value)
+    }
+
+    /// Hands `read` the value's bytes.
+    pub fn lend(&mut self, read: fn(&[u8])) -> Result<Unit, Fault> {
+        let v = self.value()?;
+        read(text(self.line.words, v));
+        Ok(())
+    }
+
+    /// Whether the value is the variant `name` as it is typed.
+    pub fn is_choice(&mut self, name: Str) -> Result<Bool, Fault> {
+        let v = self.value()?;
+        let w = [0u8; 64];
+        Ok(text(self.line.words, v) == typed(name, &mut w))
+    }
+
+    /// The value's next byte.
+    pub fn next_byte(&mut self) -> Option<u8> {
+        let i = self.byte?;
+        let b = text(self.line.words, self.now?.value);
+        if b.len() <= i { return None };
+        self.byte = Some(i +% 1);
+        Some(b[i])
+    }
+
+    /// The error of the value: `why`, or that it is no choice.
+    pub fn refused(&self, why: Option<Str>) -> Fault {
+        let Some(f) = self.now else { return ASKED };
+        Fault { what: REFUSED, text: f.value, row: self.row, letter: f.letter, why: why ?? "" }
+    }
+}
+
+// Answers a field's type from the command line.
+handler Reading<T>(mut o: Reader) for Given -> Result<T, Fault> {
+    tail fn is_given() {
+        self.o.last()
+    }
+    tail fn is_present() {
+        self.o.last()
+    }
+    tail fn next() {
+        self.o.next()
+    }
+    fn lend(read) {
+        if let Err(why) = self.o.lend(read) { abort(Err(why)) }
+    }
+    tail fn begin_bytes() {
+        self.o.byte = Some(0)
+    }
+    tail fn next_byte() {
+        self.o.next_byte()
+    }
+    fn is_choice(name) {
+        match self.o.is_choice(name) {
+            Ok(is) => is,
+            Err(why) => abort(Err(why)),
+        }
+    }
+    fn refuse(why) {
+        Err(self.o.refused(why))
+    }
+}
+
+// Learns from a field's type how its option is given, and answers no value.
+handler Asking(to: &mut Shape) for Given -> Unit with Alloc {
+    tail fn is_given() {
+        self.to.takes(Switch);
+        false
+    }
+    tail fn is_present() {
+        self.to.takes(Maybe);
+        true
+    }
+    tail fn next() {
+        self.to.takes(Many);
+        true
+    }
+    fn lend(_read) {
+        abort(())
+    }
+    tail fn begin_bytes() {}
+    tail fn next_byte() {
+        None
+    }
+    fn is_choice(name) {
+        self.to.choice(name);
+        false
+    }
+    fn refuse(_why) {}
+}
+
+/// Whether the option was given: `-v`.
+impl FromArg for Bool {
+    fn from_arg() -> Bool with Given {
+        is_given()
+    }
+}
+
+/// The value, or `None` for an option that was not given.
+impl<T: FromArg> FromArg for Option<T> {
+    fn from_arg() -> Option<T> with Given, Alloc {
+        if is_present() { Some(T::from_arg()) } else { None }
+    }
+}
+
+/// The values of every time the option was given, in their order; of a `u8`, the bytes of the
+/// one value.
+impl<T: FromArg + owned + drops {Alloc}> FromArg for Buf<T> {
+    fn from_arg() -> Buf<T> with Given, Alloc {
+        let out: Buf<T> = Buf::new();
+        if T::BYTE {
+            let n = 0usize;
+            lend(|b| { n = b.len() });
+            begin_bytes();
+            out.reserve(n);
+            for _ in 0..n { out.push(T::from_arg()) };
+            return out
+        };
+        while next() { out.push(T::from_arg()) };
+        out
+    }
+}
+
+// A number, or why the value is none, in Rust's words (`core::num::IntErrorKind`).
+fn number<T: copy + owned>(parse: fn(&[u8]) -> Result<T, ParseIntError>) -> T with Given, Alloc {
+    value_with(
+        |b| parse(b).map_err(
+            |e| match e {
+                Empty => "cannot parse integer from empty string",
+                InvalidDigit(_) => "invalid digit found in string",
+                Overflow => "number out of range for its type",
+            },
+        ),
+    )
+}
+
+/// A number, or a byte of a `Buf<u8>`.
+impl FromArg for u8 {
+    const BYTE: Bool = true;
+
+    fn from_arg() -> u8 with Given, Alloc {
+        next_byte() ?? number(parse_u8)
+    }
+}
+
+impl FromArg for u16 {
+    fn from_arg() -> u16 with Given, Alloc {
+        number(parse_u16)
+    }
+}
+
+impl FromArg for u32 {
+    fn from_arg() -> u32 with Given, Alloc {
+        number(parse_u32)
+    }
+}
+
+impl FromArg for u64 {
+    fn from_arg() -> u64 with Given, Alloc {
+        number(parse_u64)
+    }
+}
+
+impl FromArg for usize {
+    fn from_arg() -> usize with Given, Alloc {
+        number(parse_usize)
+    }
+}
+
+impl FromArg for Int {
+    fn from_arg() -> Int with Given, Alloc {
+        number(parse_int)
+    }
+}
+
+impl FromArg for f64 {
+    fn from_arg() -> f64 with Given, Alloc {
+        value_with(|b| parse_f64(b).ok().ok_or("not a number"))
+    }
+}
+
+/// The value as text; bytes that are not UTF-8 are refused.
+impl FromArg for String {
+    fn from_arg() -> String with Given, Alloc {
+        value_with(|b| String::from_utf8(Buf::from_slice(b)).ok().ok_or("invalid UTF-8"))
+    }
+}
+
+// What a payload would need for its variant to be a choice. No type has it.
+trait Nothing {
+    fn nothing() -> Self;
+}
+
+/// An enum whose variants hold nothing, read by their names in lower case, `SleepSets` typed
+/// `sleep-sets`: `impl FromArg for When = DeriveChoice;`. The error of another value lists them,
+/// as the help does.
+impl DeriveChoice<T: reflect(Nothing)> FromArg for T {
+    fn from_arg() -> T with Given {
+        comptime for v in variants::<T>() {
+            if is_choice(v.name) { return [v] { [f]: f::nothing() } }
+        };
+        refuse(None)
+    }
+}
+
+/// A struct whose fields each have [`FromArg`], read by the table its [`Options`] is: `impl Args
+/// for Count = DeriveArgs;`. The arguments are walked once to refuse what the table does not
+/// take, the first mistake first, then once a field.
+impl DeriveArgs<T: reflect struct(FromArg) + Options + owned> Args for T {
+    fn read(line: Line) -> Result<T, Stop> with Alloc {
+        let shape = fields_of::<T>(false);
+        if let Err(why) = shape.check(line) { return Err(fields_of::<T>(true).stop(line, why)) };
+        Ok(
+            T { [f]: match with Reading::<f>(shape.reader(line, f.name)) { Ok(f::from_arg()) } {
+                Ok(x) => x,
+                Err(why) => return Err(fields_of::<T>(true).stop(line, why)),
+            } },
+        )
+    }
+
+    fn shape(shown: Bool) -> Shape with Alloc {
+        fields_of::<T>(shown)
+    }
+}
+
+fn fields_of<T: reflect struct(FromArg) + Options + drops {Alloc}>(shown: Bool) -> Shape with
+    Alloc,
+{
+    let shape = Shape::new(T::options(), shown);
+    comptime for f in fields::<T>() {
+        shape.field(f.name);
+        with Asking(&mut shape) {
+            let _ = f::from_arg();
+        }
+    };
+    shape
+}
+
+/// An enum of subcommands, each variant named as the command is typed and holding the struct its
+/// arguments are read as, another such enum, or nothing: `impl Args for Tool = DeriveCommands;`.
+/// Its [`Options`] has a [`cmd`] for each.
+impl DeriveCommands<T: reflect(Args) + Options + owned> Args for T {
+    fn read(line: Line) -> Result<T, Stop> with Alloc {
+        let shape = variants_of::<T>();
+        let row = match shape.command(line) {
+            Ok(row) => row,
+            Err(why) => return Err(shape.stop(line, why)),
+        };
+        let rest = line.under(shape.about(row));
+        comptime for v in variants::<T>() {
+            if shape.row_of(v.name) == row {
+                let empty = true;
+                comptime for f in v.fields() { empty = false };
+                if empty {
+                    let none = Shape::new(&[], false);
+                    if let Err(why) = none.check(rest) { return Err(none.stop(rest, why)) }
+                };
+                return Ok(
+                    [v] { [f]: match f::read(rest) {
+                        Ok(x) => x,
+                        Err(stop) => return Err(stop),
+                    } },
+                )
+            }
+        };
+        Err(shape.stop(line, ASKED))
+    }
+
+    fn shape(_shown: Bool) -> Shape with Alloc {
+        variants_of::<T>()
+    }
+}
+
+fn variants_of<T: reflect(Args) + Options + drops {Alloc}>() -> Shape with Alloc {
+    let shape = Shape::new(T::options(), false);
+    comptime for v in variants::<T>() { shape.field(v.name) };
+    shape
+}
+
+/// The arguments `words` read as a `T`, for a test: what [`from_env`] reads them as, or in
+/// [`Stop`] what it would print and end the run with.
+pub fn parse<T: Args + owned>(name: Str, about: Str, words: &[Str]) -> Result<T, Stop> with Alloc {
+    let line: Buf<Buf<u8>> = Buf::with_capacity(words.len());
+    for w in words { line.push(Buf::from_slice(w.as_bytes())) };
+    T::read(Line::new(name, about, &line))
+}
+
+/// The process's arguments read as a `T`, the one line of a `main`: `let o: Count =
+/// from_env("count", "count lines, words and bytes");`. For `--help` it prints the help on
+/// standard output and ends the run with status 0; for a command line that is no `T`, the error
+/// and the usage on standard error, with status 2. The run ends by `Exit`, which unwinds: what
+/// the program made before is dropped.
+pub fn from_env<T: Args + owned>(name: Str, about: Str) -> T with Env, Alloc, Exit, Stderr, Stdout {
+    let words = args();
+    match T::read(Line::new(name, about, &words)) {
+        Ok(x) => x,
+        Err(stop) => {
+            if stop.status == 0 { print(&stop.text) } else { eprint(&stop.text) };
+            exit(stop.status)
+        },
+    }
+}
+
+/// Ends the run as [`from_env`] does for an error, for what the program itself finds wrong with
+/// the arguments `_of`: `if o.check && o.write { misuse(&o, "fmt", "--check and --write exclude
+/// each other") }`. Of a subcommand, it is given the command's struct and both names, `"weir
+/// fmt"`.
+pub fn misuse<T: Args, D: Display>(_of: &T, name: Str, why: &D) -> ! with Alloc, Exit, Stderr {
+    eprint(&T::shape(false).refuse(&name, why).text);
+    exit(2)
+}
+
+/// A usage text for a program that reads its arguments by a loop ([`std::args`]):
+/// `usage: <usage>`, then a line for each of `opts`, the names in one column. It says what the
+/// table says: the loop is what accepts each option.
+pub fn help(usage: Str, opts: &[Opt]) -> String with Alloc {
+    let out = String::from_fmt(f"usage: {usage}");
+    Shape::new(opts, false).help(&mut out, false);
+    out
+}

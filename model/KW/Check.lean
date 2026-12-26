@@ -23,9 +23,10 @@ It follows the architecture of `src/check/`, cut down to the fragment:
   facts over capability parameters that the call instantiates with the ones it supplies.
   Summaries start empty and are computed in rounds (core.md §3.7, *Rounds*): every reached
   instance is checked against the previous round's summaries until they are stable (bounded by
-  `maxRounds`), and a round that repeats an earlier state is R-Bound (`noFixpoint`). Each check
-  of a body instance infers its bounds from B₀ against those summaries (`infer`), so the bounds
-  are a function of the summaries alone, and the diagnostics are those of the stable round.
+  `maxRounds`); rounds that repeat an earlier state start over from the bounds they went round
+  (`settle`). Each check of a body instance infers its bounds from B₀, or that start, against
+  those summaries (`infer`), so the bounds are a function of the summaries alone, and the
+  diagnostics are those of the stable round.
 * Within a code unit the checker walks the expression with a context `Ctx` (scopes, locals and
   dependency nodes, with-nesting levels, guards, pending operands, the clause or `finally` being
   checked) and a flow state `Flow` (per local: owned or not, its origins, where each origin was
@@ -3427,10 +3428,13 @@ def abortFacts (e : Eff) (uids : List Nat) : List (Nat × Fact) :=
     (uniq (cs.map (·.1))).mergeSort (· ≤ ·) |>.map fun i =>
       (i, uniq ((cs.filter (·.1 == i)).map (·.2)))
 
-/-- Whether `s` has a component wider than `n` (`CapSig::wider`): the bound admitting only `s`,
-narrowed by `n`, is one `s` violates. -/
+/-- Whether `s` has a component wider than `n` (`CapBound::narrowing_matters`): the bound
+admitting only `s`, narrowed by `n`, misses `s` at the component `n` moves. A `shared` receiver
+whose token is not portable misses `shared` of the very bound it is, which says nothing of
+another `n` (decision 16532). -/
 def CapSig.wider (s : CapSig) (n : Narrowing) : Bool :=
-  !((Bound.exact s).narrow n |>.violations s true).isEmpty
+  ((Bound.exact s).narrow n |>.violations s true).any fun m =>
+    m != .attr .shared || n == .attr .shared
 
 /-- Where a cause sorts in a fact (weir's derived `Ord` on `Cause`): a capability's by its uid,
 then an interface step's, then `fixed`. Causes of one uid keep their order (`mergeSort` is
@@ -3630,6 +3634,12 @@ def UnitBounds.meet (b : UnitBounds) (ns : List Need) : UnitBounds :=
     | .iface s => match s.apply b.answer b.resume with
       | some (answer, resume) => { b with answer, resume }
       | none => b) b
+
+/-- The bounds a unit's inference starts from: `caps`, met with what the rounds settled the unit
+at (`settle`), if they did. -/
+def UnitBounds.start (caps : List Bound) : List Need → UnitBounds
+  | [] => { caps }
+  | floor => UnitBounds.meet { caps } floor
 
 /-- What a `pub` function's bound on `cp` assumes where it declares nothing (`pub_defaults`):
 `any` unless `migrates`, and `local_` unless `cross`. -/
@@ -5932,7 +5942,6 @@ def writeBack (tys : List CTy) (holders : List Landed) (oss : List (List Nat))
     let holds := hasMutBorrow p into
     let handed := handed.zipIdx.map fun (s, j) =>
       if holds && j != i && (tys[j]?).any (borrowsUnlike p · into) then [] else s
-    let all := uniq (handed.flatten ++ extra)
     let c ← getCtx
     let f ← getFlow
     let handed := handed.zipIdx.map fun (s, j) =>
@@ -6180,6 +6189,37 @@ def placesApart (c : Ctx) (f : Flow) (a b : LoanPlace) : List Nat :=
   storage ++ storage.filterMap (c.variants.lookup ·) ++
     ((a.through.filter b.through.contains).filter (!behind.contains ·))
 
+/-- Of `both`, what a value holding `os` and no `&mut` reaches and other code writes (an `&mut` of
+place `at?`, if one), the storage it does not reach where that is written (`held_apart`): it gets
+there by its loans alone, each lending a part apart from that place, or, of a received `&mut`'s
+referent, none; and nothing writes what a received `&` points to. -/
+def heldApart (p : Program) (c : Ctx) (f : Flow) (at? : Option LoanPlace) (both os : List Nat) :
+    List Nat :=
+  let held := handedLoans c f [os]
+  let through (l : Nat) : Bool :=
+    held.any fun o => ((c.loans.lookup o).map (·.via.contains l)).getD false
+  let lent := held.filterMap fun l => (c.loans.lookup l).filter fun ln => !(ln.excl && through l)
+  let bases := (at?.map (·.base)).getD []
+  let behind := loanContents c f bases
+  let apart (x : Nat) : Bool :=
+    let l := c.locals.getD x default
+    match l.kind, l.ty with
+    | .referent, .ref t => !hasMutBorrow p (.ref t)
+    | k, t =>
+      let below (ln : Loan) : Bool := c.selfStands.contains x &&
+        (c.selfDeps.map ln.base.contains).getD false
+      let there := lent.filter fun ln => ln.base.contains x || ln.behind.contains x || below ln
+      if there.isEmpty then
+        k == .referent && (match t with | .refMut _ => true | _ => false) &&
+          !(f.reach (f.orig x)).contains x
+      else !behind.contains x && there.all fun ln =>
+        !ln.behind.contains x && !below ln &&
+          (at?.map fun a => a.base.contains x && !pathsMeet a.path ln.path).getD false
+  let storage := (uniq (both ++ bases)).filter apart
+  if storage.isEmpty then [] else
+  storage ++ storage.filterMap (c.variants.lookup ·) ++
+    ((at?.map (·.through)).getD []).filter fun l => held.contains l && !behind.contains l
+
 /-- Whether what one value reaches meets what another writes (`atoms_meet`): a shared node other
 than a frame. -/
 def atomsMeet (c : Ctx) (a b : List Nat) : Bool :=
@@ -6206,7 +6246,8 @@ the instance nodes `held` of the capabilities it runs: what each operand lets th
 (`value_writes`) may change a shape, unless the callee keeps the shapes behind that `&mut`
 parameter (`keeps`); a capability's instance writes what it was given an `&mut` to, changing the
 shapes there; and no writer may be handed beside a borrow of what it writes, but where two
-handed borrows lend places whose paths are apart. -/
+handed borrows lend places whose paths are apart, or the loans a value holds are apart from it
+(`heldApart`). -/
 def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (held : List Nat)
     (foots : List Footprint) (keeps : List Bool) (line : Nat) : M Unit := do
   let p ← prog
@@ -6263,7 +6304,15 @@ def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (he
     let apart := match places[i]?, places[j]? with
       | some (some a), some (some b) => placesApart c f a b
       | _, _ => []
-    atomsMeet c (g.2.filter (!apart.contains ·)) (w.1.filter (!apart.contains ·))
+    let meets (apart : List Nat) : Bool :=
+      atomsMeet c (g.2.filter (!apart.contains ·)) (w.1.filter (!apart.contains ·))
+    meets apart && match tys[j]?, oss[j]? with
+      | some t, some os => hasMutBorrow p t ||
+        let lent := match tys[i]? with
+          | some (.refMut _) => (places[i]?).join
+          | _ => none
+        meets (apart ++ heldApart p c f lent (g.2.filter w.1.contains) os)
+      | _, _ => true
   let borrowed := all.zipIdx.any fun (w, i) =>
     !w.1.isEmpty && all.zipIdx.any fun (g, j) => i != j && meet i j w g
   if borrowed then err "R-Loan" line
@@ -11251,7 +11300,7 @@ def infer (iface : Bool) (body : UnitBounds → M Summary) : Nat → UnitBounds 
       modify fun s => { s with diags := [] }
       infer iface body n (b.meet cs)
 
-def chkInst (fuel : Nat) (u : Inst) : M Summary := do
+def chkInst (fuel : Nat) (u : Inst) (floor : List Need := []) : M Summary := do
   let p ← prog
   match u with
   | .body f =>
@@ -11265,7 +11314,7 @@ def chkInst (fuel : Nat) (u : Inst) : M Summary := do
       else
         let start := declaredBounds p fd
         let (b, s) ← infer false (fun b => chkFnInst fuel fd (b.caps.map (·.sig))) maxNarrowings
-          { caps := start }
+          (.start start floor)
         if fd.isPub then
           for ((cp, got), declared) in (fd.caps.zip b.caps).zip start do
             if got != declared && !haltInferred cp got declared then
@@ -11277,7 +11326,7 @@ def chkInst (fuel : Nat) (u : Inst) : M Summary := do
     match handlerDecl p hn with
     | none => return {}
     | some h =>
-      let (b, s) ← infer true (chkHandlerBody fuel h) maxNarrowings { caps := startBounds p h.caps }
+      let (b, s) ← infer true (chkHandlerBody fuel h) maxNarrowings (.start (startBounds p h.caps) floor)
       -- The handler's errors whatever the bounds: weir reports the excess in the body
       -- instance's last check, the same lines.
       for line in s.excess do err "R-HandOut" line
@@ -11299,7 +11348,7 @@ def chkInst (fuel : Nat) (u : Inst) : M Summary := do
         if sd.dropCaps.isEmpty then chkDropInst fuel sd body []
         else
           let (b, s) ← infer false (fun b => chkDropInst fuel sd body (b.caps.map (·.sig)))
-            maxNarrowings { caps := startBounds p sd.dropCaps }
+            maxNarrowings (.start (startBounds p sd.dropCaps) floor)
           return { s with bounds := b.caps }
 
 
@@ -11661,16 +11710,19 @@ def maxRounds : Nat := 50
 /-- What one round says of an instance: its summary and its diagnostics. -/
 abbrev Res := Inst × Summary × List Diag
 
+/-- What the rounds settled units at, by unit: what `settle` starts their inference from. -/
+abbrev Floors := List (Inst × List Need)
+
 /-- One round: every instance reached from `roots`, checked against the summaries `known`, with
 its summary and its diagnostics. -/
-def runRound (p : Program) (div : List String) (known : List (Inst × Summary)) (roots : List Inst) :
-    List Res :=
+def runRound (p : Program) (div : List String) (known : List (Inst × Summary)) (roots : List Inst)
+    (floors : Floors := []) : List Res :=
   let act : M (List Res) := do
     let mut out := []
     for i in List.range maxInsts do
       let some u := (← get).reached[i]? | break
       modify fun s => { s with diags := [], checking := u.key }
-      let sm ← chkInst fuel u
+      let sm ← chkInst fuel u ((floors.lookup u).getD [])
       out := out ++ [(u, sm, (← get).diags)]
     return out
   act.run' { prog := p, diverging := div, reach := reachMap p, known := known, reached := roots }
@@ -11700,42 +11752,99 @@ def Summary.sorted (s : Summary) : Summary :=
                       clauses := hi.facts.clauses.map (·.map Eff.sorted),
                       fin := hi.facts.fin.map Eff.sorted } } }
 
-/-- R-Bound at each code unit whose summary is not the same in every state of `cycle` (rounds
-from a repeated state on, `no_fixpoint`): inference has no fixpoint to report. Summaries are
-compared as weir's, whose edges are sets (`Summary.sorted`): a cycle that only reorders them is
-weir's fixpoint. -/
-def noFixpoint (p : Program) (cycle : List (List (Inst × Summary))) : List Diag :=
-  let unitLine : Inst → Option Nat
-    | .body f => (fnDecl p f).map (·.line)
-    | .handler h => (handlerDecl p h).map (·.line)
-    | .drop s => (structDecl p s).map (·.line)
-  let insts := (cycle.flatMap (·.map (·.1))).eraseDups
-  let at_ (st : List (Inst × Summary)) (u : Inst) := (st.lookup u).map Summary.sorted
-  let moving := insts.filter fun u => !(cycle.all fun st => at_ st u == at_ (cycle.headD []) u)
-  (moving.filterMap unitLine).eraseDups.map fun line => { rule := "R-Bound", line }
+/-- Whether every state of `cycle` is the same (`Summary.sorted`): a cycle that only reorders
+edges is weir's fixpoint. -/
+def reorders (cycle : List (List (Inst × Summary))) : Bool :=
+  let sorted := cycle.map (·.map fun (u, s) => (u, s.sorted))
+  sorted.all (stable · (sorted.headD []))
 
 /-- Rounds (core.md §3.7, *Rounds*): every round checks every reached instance against the
 summaries of the previous one (`hist`, latest first), so no check sees another of its round.
-Until they are stable: the last round's results. A round that repeats an earlier state never
-ends; then also `noFixpoint`'s diagnostics. -/
-def rounds (p : Program) (roots : List Inst) : List Res × List Diag :=
+Until they are stable: the last round's results. Rounds that repeat an earlier state never end;
+then also the states of the cycle and every state so far, which `settle` starts over from. -/
+def rounds (p : Program) (roots : List Inst) (floors : Floors := []) :
+    List Res × Option (List (List (Inst × Summary)) × List (List (Inst × Summary))) :=
   go maxRounds [] []
 where
-  go : Nat → List (List (Inst × Summary)) → List Res → List Res × List Diag
-  | 0, _, res => (res, [])
+  go : Nat → List (List (Inst × Summary)) → List Res →
+      List Res × Option (List (List (Inst × Summary)) × List (List (Inst × Summary)))
+  | 0, _, res => (res, none)
   | n + 1, hist, _ =>
     let known := hist.headD []
-    let res := runRound p (diverging p) known roots
+    let res := runRound p (diverging p) known roots floors
     let sums := res.map fun (u, s, _) => (u, s)
-    if stable sums known then (res, [])
+    if stable sums known then (res, none)
     else match hist.findIdx? (stable sums ·) with
-      | some k => (res, noFixpoint p (hist.take (k + 1)))
+      | some k => (res, some (hist.take (k + 1), hist))
       | none => go n (sums :: hist) res
 
-/-- The diagnostics of the last round, and the cycle's if rounds repeat. -/
+/-- The bounds unit `u`'s inference starts from: those its capability parameters declare. -/
+def instStart (p : Program) : Inst → List Bound
+  | .body f => ((fnDecl p f).map (declaredBounds p ·)).getD []
+  | .handler h => ((handlerDecl p h).map (startBounds p ·.caps)).getD []
+  | .drop s => ((structDecl p s).map (startBounds p ·.dropCaps)).getD []
+
+/-- Everything the bounds `s` publishes require: met with it, any bounds of the unit are at most
+those (weir reads the constraints that narrowed them, `InstSummary::why`). -/
+def Summary.needs (s : Summary) : List Need :=
+  let caps := s.bounds.zipIdx.flatMap fun (b, i) =>
+    let all : List Narrowing :=
+      b.sig.kinds.map (fun (op, k) => .kind op k) ++ BoundAttr.all.map .attr ++ [.row b.sig.row]
+    (all.filter b.satisfies).map (.cap i)
+  let iface : List IfaceStep := match s.handler with
+    | none => []
+    | some hi =>
+      let answer : List IfaceStep := match hi.answer with
+        | .open_ k => (if k.destr != .linear then [.answerDestruct] else [])
+            ++ (if k.destr == .forget then [.answerForget] else [])
+            ++ (if k.copy then [.answerCopy] else [])
+            ++ (if k.portable then [.answerPortable] else [])
+            ++ (if k.quiet then [.answerQuiet] else [])
+        | _ => []
+      answer ++ [.resumeWithout ⟨!hi.resume.edges.a, !hi.resume.edges.s⟩]
+      ++ (if hi.resume.migrates then [] else [.resumeNoMigrate])
+      ++ (if hi.resume.diverges then [] else [.resumeTerminates])
+  caps ++ iface.map .iface
+
+/-- `floors` with what each unit's bounds require in some round of `states`, if that narrows any
+unit's start. -/
+def Floors.narrow (p : Program) (floors : Floors) (states : List (List (Inst × Summary))) :
+    Option Floors :=
+  let floors' := (uniq (states.flatMap (·.map (·.1)))).map fun u =>
+    let floor := (floors.lookup u).getD []
+    let start := UnitBounds.start (instStart p u) floor
+    let new := states.flatMap fun st => ((st.lookup u).map (·.needs)).getD []
+    (u, floor, uniq (new.filter (!start.satisfies ·)))
+  if floors'.all (·.2.2.isEmpty) then none
+  else some (floors'.map fun (u, floor, new) => (u, floor ++ new))
+
+/-- How many times the rounds may start over: each start strictly narrows a unit's bounds, in
+finitely many components, so far above any program's. -/
+def maxStarts : Nat := 1000
+
+/-- The rounds' results under `floors`, or, where rounds repeat a state, those of `next`, the
+rounds started over (`settle_bounds`, R-Bound clause 20): every unit from the bounds it had in each
+round of the cycle, met, or, where they already start from all of those, in every round since the
+last start. A failure is blamed on its first fact the unit's bounds can remove, so a cause a later
+round adds to that fact moves the blame, and a need may come and go; kept, needs only add up. -/
+def settleFrom (p : Program) (roots : List Inst) (next : Floors → List Res) (floors : Floors) :
+    List Res :=
+  match rounds p roots floors with
+  | (res, none) => res
+  | (res, some (cycle, hist)) =>
+    if reorders cycle then res
+    else match (floors.narrow p cycle).orElse fun _ => floors.narrow p hist with
+      | some floors' => next floors'
+      | none => res
+
+/-- The rounds' results, started over until no round repeats a state (`settleFrom`). -/
+def settle (p : Program) (roots : List Inst) : Nat → Floors → List Res
+  | 0, floors => (rounds p roots floors).1
+  | n + 1, floors => settleFrom p roots (settle p roots n) floors
+
+/-- The diagnostics of the last round. -/
 def runInstances (p : Program) (roots : List Inst) : List Diag :=
-  let (res, stuck) := rounds p roots
-  finish res ++ stuck
+  finish (settle p roots maxStarts [])
 
 /-- Every handler's and every drop glue's body instance, reached or not. -/
 def unitRoots (p : Program) : List Inst :=
@@ -11763,7 +11872,7 @@ def checkProgram (p : Program) : List Diag :=
 certificate fields from. -/
 def summaries (p : Program) : List (Inst × Summary) :=
   let roots := (p.fns.map (·.name)).eraseDups.map Inst.body ++ unitRoots p
-  (rounds p roots).1.map fun (u, s, _) => (u, s)
+  (settle p roots maxStarts []).map fun (u, s, _) => (u, s)
 
 /-- Each function's capability bounds as its body instance settled them (R-Bound), as (effect,
 kinds, kinds without the aborting ops its A edges never come from: `Summary.abortOps`, decision
@@ -11772,7 +11881,7 @@ checker, which checks the body at the first and its calls at the second. -/
 def bodyBounds (p : Program) :
     List (String × List (String × List (String × Kind) × List (String × Kind))) :=
   let roots := (p.fns.map (·.name)).eraseDups.map Inst.body ++ unitRoots p
-  (rounds p roots).1.filterMap fun (u, s, _) =>
+  (settle p roots maxStarts []).filterMap fun (u, s, _) =>
     match u with
     | .body f => some (f, s.bounds.zipIdx.map fun (b, i) =>
         let ops := s.abortOps i
@@ -11786,7 +11895,7 @@ capability `o.alloc`), at the line of the drop point or allocation, over each un
 against the summaries the rounds settled, which is its final one. -/
 def walkVisits (p : Program) : List (String × Nat) :=
   let roots := (p.fns.map (·.name)).eraseDups.map Inst.body ++ unitRoots p
-  let res := (rounds p roots).1
+  let res := (settle p roots maxStarts [])
   -- Drop glue releases the tracked or pool owners its struct's fields hold after its body, where
   -- the run last was (`glueFields`): at its tail.
   let glue := p.structs.flatMap fun s => match s.drop with

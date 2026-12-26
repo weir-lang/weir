@@ -1,5 +1,5 @@
 // corpus.md §5.L.5 R-noreentry-with-delta ❌ R-NoReentry: a clause hands `h.run` a closure performing on `g`, and the `with` supplies for `g` a handler over the instance supplied for `h`
-// Hole 9750 (found by generator: the round gate's fresh-seed mutation fuzzer, seed 2974912789, mutant 180623). The instance supplied for `g` reaches the one supplied for `h` through its Δ_inst (R-NoReentry clause 7).
+// Hole 9750 (found by generator: the round gate's fresh-seed mutation fuzzer, seed 2974912789, mutant 180623). The instance supplied for `g` reaches the one supplied for `h` through its Δ_inst (R-Loan clause 13).
 //~ ERROR R-NoReentry @16
 //~ UNCHECKED violation receiver-loan
 effect EH { tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; }

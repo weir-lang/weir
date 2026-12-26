@@ -28,7 +28,6 @@ function!(
     enters_backings,
     borrows_caps,
     holds_caps,
-    cap_reenters,
     kept,
     cleanup_on,
     gets,
@@ -51,7 +50,7 @@ function!(
 
 record!(CallbackSummary {
     env,
-    reenters,
+    given,
     pinned,
     holds,
     locked,
@@ -65,7 +64,9 @@ record!(CallbackSummary {
 
 record!(Edges { a, s });
 
-record!(Loans { caps, over, calls });
+record!(Loans { caps, calls });
+
+record!(Hold { of, any_mode });
 
 record!(Constraint {
     need,
@@ -398,6 +399,8 @@ variants!(Inside { 0 => Name(name), 1 => Captures });
 variants!(Storage { 0 => Region(region), 1 => Allocator(allocator), 2 => Param(param) });
 variants!(Taker { 0 => Cap(cap, op), 1 => Callback(callback) });
 variants!(LoanSite { 0 => Callback(callback), 1 => Backing(backing) });
+
+variants!(LoanOf { 0 => Lent, 1 => Receiver, 2 => Reach });
 
 impl Wire for CapBound {
     fn put(&self, w: &mut Writer) {

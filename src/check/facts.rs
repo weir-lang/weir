@@ -182,11 +182,15 @@ impl<'p> Checker<'p> {
             ExprKind::Var(x) => ctx.int_local(flow, x).map(Affine::local),
             ExprKind::Field(..) => self.field_term(ctx, flow, e).map(Affine::term),
             ExprKind::Block(b) => transparent_tail(b).and_then(|t| self.affine_of(ctx, flow, t)),
+            ExprKind::Binary(..) => constant_of(e).map(|(n, _)| Affine::constant(n)),
             ExprKind::Call { callee, args, .. } => {
                 if let Some(x) = lossless(e) {
                     return self.affine_of(ctx, flow, x);
                 }
-                let b = Builtin::from_name(callee).filter(|b| b.fact_value())?;
+                let b = Builtin::from_name(callee)?;
+                if !b.fact_value() {
+                    return constant_of(e).map(|(n, _)| Affine::constant(n));
+                }
                 match (b, &args[..]) {
                     (Builtin::Bytes(_), [s]) => self.len_term(ctx, flow, s),
                     (_, [l, r]) => {
@@ -239,6 +243,65 @@ impl<'p> Checker<'p> {
             None => reflected_name(e).then_some(LenFact::Positive),
         }
     }
+}
+
+/// The value of `e`, an integer constant or an operation on constants whose exact value its
+/// type holds on every target, so that a form that wraps, traps or is proved gives it alike
+/// (R-OverflowFact clause 2), and its type's range, where `e` alone says its type.
+fn constant_of(e: &Expr) -> Option<(i128, Option<IntRange>)> {
+    let leaf = |n: i128, ty: &Ty| Some((n, Some(int_range(ty)?)));
+    let (op, l, r) = match &e.kind {
+        ExprKind::Int(n) => return leaf(*n as i128, &Ty::Int),
+        ExprKind::IntLit(n, None) => return Some((*n as i128, None)),
+        ExprKind::IntLit(n, Some(it)) => return leaf(*n as i128, &Ty::Fixed(*it)),
+        ExprKind::Const(_, Some(v)) => return leaf(v.as_int()?, &v.ty),
+        ExprKind::Block(b) => return constant_of(transparent_tail(b)?),
+        ExprKind::Binary(op, l, r) => {
+            let op = match op {
+                BinOp::WrapAdd => Builtin::Add,
+                BinOp::WrapSub => Builtin::Sub,
+                BinOp::WrapMul => Builtin::Mul,
+                BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq => return None,
+            };
+            (op, &**l, &**r)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            let [l, r] = &args[..] else { return None };
+            (Builtin::from_name(callee)?, l, r)
+        }
+        _ => return None,
+    };
+    // The right one first: it is the literal where a chain has a variable at its left end.
+    let (b, right) = constant_of(r)?;
+    let (a, left) = constant_of(l)?;
+    let shift = matches!(op.arith(), Some(ArithOp::Shl | ArithOp::Shr));
+    let range = left.or(right.filter(|_| !shift))?;
+    let n = match op {
+        Builtin::BitAnd => a & b,
+        Builtin::BitOr => a | b,
+        Builtin::BitXor => a ^ b,
+        Builtin::CheckedAdd
+        | Builtin::CheckedSub
+        | Builtin::CheckedMul
+        | Builtin::CheckedDiv
+        | Builtin::CheckedRem => return None,
+        _ => match op.arith()? {
+            ArithOp::Add => a + b,
+            ArithOp::Sub => a - b,
+            ArithOp::Mul => a.checked_mul(b)?,
+            ArithOp::Div => a.checked_div(b)?,
+            ArithOp::Rem => a.checked_rem(b)?,
+            shift => {
+                let by = u32::try_from(b).ok().filter(|b| *b < range.bits)?;
+                match shift {
+                    ArithOp::Shl => a.checked_mul(1 << by)?,
+                    _ => a >> by,
+                }
+            }
+        },
+    };
+    let (lo, hi) = range.require;
+    (lo <= n && n <= hi).then_some((n, Some(range)))
 }
 
 /// What a `let` knows of the length of the byte view or `Str` it binds (`Checker::len_fact`).

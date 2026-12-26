@@ -11,7 +11,10 @@ pub(crate) mod outcomes;
 mod units;
 pub(crate) use units::report;
 
-pub(crate) fn embedded(prog: &crate::syntax::Program, opts: LoadOptions) -> Option<Literals> {
+pub(crate) fn embedded(
+    prog: &crate::syntax::Program,
+    opts: LoadOptions,
+) -> Option<crate::check::Embedded<'_>> {
     if opts.headers || std::env::var_os("WEIR_SCHEMA_MUTANT").is_some() {
         return None;
     }

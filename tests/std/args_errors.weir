@@ -1,0 +1,134 @@
+// What a user is told of a command line no struct can be read from (`std::cli`'s `DeriveArgs`): the
+// exact text of each error, of the usage under it, and of the help.
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Given, Opt, Options, arg, flag, opt, parse, value_with};
+use std::buf::{Buf};
+use std::string::{String, print, println};
+
+enum Order {
+    Unsorted,
+    ByName,
+    BySize,
+}
+
+impl FromArg for Order = DeriveChoice;
+
+// An even number.
+struct Even(u32): copy;
+
+impl FromArg for Even {
+    fn from_arg() -> Even with Given, Alloc {
+        value_with(
+            |b| match b.parse_u32() {
+                Ok(n) if n % 2 == 0 => Ok(Even(n)),
+                Ok(_) => Err("not even"),
+                Err(_) => Err("not a number"),
+            },
+        )
+    }
+}
+
+struct List {
+    seed: u8,
+    order: Order,
+    even: Buf<Even>,
+    title: Option<String>,
+    scale: Option<f64>,
+    all: Bool,
+    dir: Buf<u8>,
+    files: Buf<Buf<u8>>,
+}
+
+impl Args for List = DeriveArgs;
+
+impl Options for List {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 8] = [
+            opt("seed", "N", "what the order is drawn from").short('s'),
+            opt("order", "HOW", "sort them").or("unsorted").alone("by-name"),
+            opt("even", "N", "an even number").short('e'),
+            opt("title", "TEXT", "TEXT above the list"),
+            opt("scale", "X", "sizes times X").short('x'),
+            flag("all", "hidden ones too").short('a'),
+            arg("dir", "DIR", "the directory"),
+            arg("files", "FILE", "only these"),
+        ];
+        &OPTS
+    }
+}
+
+// Prints why `line` is refused, the first line of what a user is told.
+fn refuse(line: &[Str]) with Alloc, Stdout {
+    match parse::<List>("list", "", line) {
+        Ok(_) => println("taken"),
+        Err(stop) => for l in stop.text.as_bytes().lines() {
+            println(&l);
+            break
+        },
+    }
+}
+
+fn main() with Alloc, Stdout {
+    refuse(&[]);
+    refuse(&["-s1"]);
+    refuse(&["-s1", "--even"]);
+    refuse(&[".", "--seed", "x"]);
+    refuse(&[".", "-s", ""]);
+    refuse(&[".", "-s256"]);
+    refuse(&["-s1", ".", "--scale=big"]);
+    refuse(&["-s1", ".", "-e2", "--even", "5"]);
+    refuse(&["-s1", ".", "--order=size"]);
+    refuse(&["--all=yes"]);
+    refuse(&["-a=yes"]);
+    refuse(&["--frob=1"]);
+    refuse(&["-az"]);
+    // A positional argument is no option.
+    refuse(&["--dir", "a"]);
+    // The first mistake is the one told, and `--help` is told before what comes after it.
+    refuse(&["--frob", "--help"]);
+    refuse(&["-ah", "--frob"]);
+    for line in [&["-h"][..], &["--seed=x", "."][..]] {
+        if let Err(stop) = parse::<List>("list", "list what is in a directory", line) {
+            print(f"{stop.text}status {stop.status}\n")
+        }
+    }
+}
+
+//> list: missing --seed
+//> list: missing DIR
+//> list: missing value for --even
+//> list: invalid value "x" for --seed: invalid digit found in string
+//> list: invalid value "" for -s: cannot parse integer from empty string
+//> list: invalid value "256" for -s: number out of range for its type
+//> list: invalid value "big" for --scale: not a number
+//> list: invalid value "5" for --even: not even
+//> list: invalid value "size" for --order: not one of unsorted|by-name|by-size
+//> list: unexpected value "yes" for --all
+//> list: unexpected value "yes" for -a
+//> list: unexpected option --frob
+//> list: unexpected option -z
+//> list: unexpected option --dir
+//> list: unexpected option --frob
+//> list:
+//> list: list what is in a directory
+//>
+//> usage: list [options] --seed N DIR [FILE]...
+//>
+//> arguments:
+//>   DIR                the directory
+//>   [FILE]...          only these
+//>
+//> options:
+//>   -s, --seed N       what the order is drawn from (required)
+//>       --order[=HOW]  sort them: unsorted|by-name|by-size (default unsorted)
+//>   -e, --even N...    an even number
+//>       --title TEXT   TEXT above the list
+//>   -x, --scale X      sizes times X
+//>   -a, --all          hidden ones too
+//>   -h, --help         print this
+//> status 0
+//> list: invalid value "x" for --seed: invalid digit found in string
+//> usage: list [options] --seed N DIR [FILE]...
+//> `list --help` says more
+//> status 2
+//> outcome: value ()
+//> trace:

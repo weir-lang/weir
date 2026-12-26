@@ -1,4 +1,4 @@
-// corpus.md §5.J A-noreentry-captured-receiver-apart ✅ R-NoReentry clause 10: R-noreentry-captured-receiver's neighbours: the holder is given another instance, and a closure that enters its parameter after `a.p` returns (decision 16511)
+// corpus.md §5.J A-noreentry-captured-receiver-apart ✅ R-NoReentry, R-Loan clause 31: R-noreentry-captured-receiver's neighbours: the holder is given another instance, and a closure that enters its parameter after `a.p` returns (decision 16511)
 //~ OUTCOME value 140
 // --- shared setup ---
 effect P { tail op p(f: fn() -> Int) -> Int; tail op q() -> Int; }

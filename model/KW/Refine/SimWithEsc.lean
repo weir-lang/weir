@@ -29,8 +29,6 @@ theorem wider_kind {c : CapSig} {op : String} {ks k : Kind} (hl : c.kinds.lookup
       subst hk <;> decide
   have hm := W2.lookup_mem hl
   unfold Check.CapSig.wider Check.Bound.violations
-  simp only [Bool.not_eq_true', List.isEmpty_eq_false_iff, ne_eq]
-  intro hnil
   have hmem : Check.Narrowing.kind op k ∈ ((Check.Bound.exact c).narrow (.kind op k)).sig.kinds.filterMap
       fun (x : String × Kind) => match c.kinds.lookup x.1 with
         | some sk => if !Check.kindConforms x.2 sk then some (Check.Narrowing.kind x.1 x.2) else none
@@ -39,9 +37,9 @@ theorem wider_kind {c : CapSig} {op : String} {ks k : Kind} (hl : c.kinds.lookup
     · simp only [Check.Bound.narrow, Check.Bound.exact, List.mem_map]
       exact ⟨(op, ks), hm, by simp [hconf.1]⟩
     · simp [hl, hconf.2]
-  simp only [Bool.not_eq_true'] at hmem
-  simp only [List.append_eq_nil_iff] at hnil
-  exact absurd hnil.1.1.1.1.1 (List.ne_nil_of_mem hmem)
+  refine List.any_eq_true.mpr ⟨.kind op k, ?_, rfl⟩
+  simp only [List.mem_append]
+  exact .inl (.inl (.inl (.inl (.inl hmem))))
 
 theorem mem_siteFact {w : Check.WithSite} {f : Check.Fact} {c0 c : Cause} (h0 : c0 ∈ f)
     (h : c ∈ (match c0 with

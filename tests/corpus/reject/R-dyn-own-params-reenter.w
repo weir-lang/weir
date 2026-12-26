@@ -1,5 +1,5 @@
 // corpus.md §5.J R-dyn-own-params-reenter ❌ R-Dyn: a boxed closure hands an op of one of its capability parameters a closure that enters the other, and a call supplies one instance for both (decision 16151)
-// The box's type does not show the pair (R-NoReentry clause 9). Unchecked, `q` runs while `p` holds `&mut self.n`.
+// The box's type does not show the pair (R-Loan clause 31). Unchecked, `q` runs while `p` holds `&mut self.n`.
 //~ ERROR R-Dyn @9
 //~ UNCHECKED violation receiver-loan
 // --- shared setup ---

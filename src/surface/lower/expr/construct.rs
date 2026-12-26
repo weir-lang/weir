@@ -1224,15 +1224,12 @@ impl BodyLowerer<'_> {
         true
     }
 
-    /// Reports a name a closure's parameter pattern binds that another of its `params` has too:
-    /// `body` opens with one `let` a pattern (`|p| e`, surface.md §5), which would shadow it. Two
-    /// plain parameters of one name are Core W's W-Name.
-    fn report_shared_binders(&mut self, params: &[ast::Param], body: &ast::Expr) {
-        let ast::ExprKind::Block(b) = &body.kind else {
-            return;
-        };
+    /// Reports a name a parameter's pattern binds that another of the `params` has too: `body`
+    /// opens with one `let` a pattern (`|p| e`, surface.md §5), which would shadow it. Two plain
+    /// parameters of one name are Core W's W-Name.
+    pub fn report_shared_binders(&mut self, params: &[ast::Param], body: &ast::Block) {
         let mut seen: HashSet<&str> = params.iter().map(|p| p.name.name.as_str()).collect();
-        for s in &b.stmts {
+        for s in &body.stmts {
             let ast::Stmt::LetPat { pattern, init, .. } = s else {
                 return;
             };
@@ -1248,7 +1245,7 @@ impl BodyLowerer<'_> {
             });
             for b in &own {
                 if seen.contains(b.name.as_str()) {
-                    let msg = format!("`{}` is bound by two parameters of one closure", b.name);
+                    let msg = format!("`{}` is bound by two of the parameters", b.name);
                     self.err(SRule::Match, b.span, msg);
                 }
             }
@@ -1288,7 +1285,9 @@ impl BodyLowerer<'_> {
         for p in params {
             taken.insert(p.name.name.clone());
         }
-        self.report_shared_binders(params, body);
+        if let ast::ExprKind::Block(b) = &body.kind {
+            self.report_shared_binders(params, b);
+        }
 
         let mut cap_binders: Vec<Option<Span>> = Vec::new();
         let mut icaps: Vec<ICapParam> = if !row.is_empty() {

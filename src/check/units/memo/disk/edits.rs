@@ -204,7 +204,7 @@ pub(super) fn run_with_records(
     let persisted = Persisted {
         key: &key,
         certs,
-        embedded: false,
+        embedded: None,
     };
     report_certified(prog, None, &persisted, None).expect("uncancelled")
 }

@@ -120,7 +120,11 @@ impl Env {
         let core_name = self.scope.mangle(file, &id.name);
         self.nav
             .record_decl(Target::Item(core_name.clone()), id.span);
-        if let Some(reason) = reserved_decl_name(&id.name, kind == DeclKind::Handler) {
+        let hides =
+            matches!(kind, DeclKind::Struct | DeclKind::Enum) && super::hidable_type(&id.name);
+        if let Some(reason) =
+            reserved_decl_name(&id.name, kind == DeclKind::Handler).filter(|_| !hides)
+        {
             let what = crate::syntax::articled(kind.name());
             self.err(
                 SRule::Name,

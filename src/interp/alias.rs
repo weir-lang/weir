@@ -216,6 +216,18 @@ impl Cover {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The monitor's work on this thread: the locations, objects and stretches of each footprint
+    /// it computed, and the slots whose shares it did with what they hold.
+    pub(super) static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count(n: usize) {
+    WORK.set(WORK.get() + n as u64);
+}
+
 /// Takes slot `at` out of object `o`'s holders.
 fn unhold(held: &mut IdMap<Id, Vec<(Key, usize)>>, o: Id, at: (Key, usize)) {
     if let Some(v) = held.get_mut(&o) {
@@ -548,6 +560,8 @@ impl<'p> Na<'p> {
     /// Live activation `i`'s footprint is `foot` now. A stretch in it is computed by
     /// `missing(i)` and `fill` before the next access.
     pub(super) fn set_foot(&mut self, i: usize, foot: Foot) {
+        #[cfg(test)]
+        count(1 + foot.keys().count());
         for k in foot.keys() {
             *self.index.entry(k).or_insert(0) += 1;
         }
@@ -589,6 +603,8 @@ impl<'p> Na<'p> {
     /// Covered slot `s` holds `objs` in place now (`M::na_held`): its share, unless no stretch
     /// covers it any more.
     pub(super) fn fill(&mut self, s: Slot, objs: Vec<Id>) {
+        #[cfg(test)]
+        count(1 + objs.len());
         let at = match s {
             Slot::Raw(a, j) => (Key::Raw(a), j),
             Slot::Field(o, j) => (Key::Obj(o), j),

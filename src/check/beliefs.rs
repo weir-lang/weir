@@ -196,19 +196,30 @@ pub(super) fn render_summary(f: Callee, s: &InstSummary) -> String {
     let callbacks = (f.params.iter().zip(&s.callbacks)).filter_map(|(p, cb)| {
         let cb = cb.as_ref()?;
         Some(format!(
-            "{}: env {} reenters {} pinned {} holds {}",
+            "{}: env {} given {} pinned {} holds {}",
             p.name,
             cb.env,
-            set(cb.reenters.iter().map(cap)),
+            set((cb.given.iter()).map(|(i, j)| {
+                format!(
+                    "{}->#{i}",
+                    j.as_ref().map_or_else(|| "own".to_string(), cap)
+                )
+            })),
             !cb.pinned.is_empty(),
             set(cb.holds.iter().map(param))
         ))
     });
     let l = &s.loans;
-    let x = |e: &bool| if *e { "!" } else { "" };
+    let x = |h: &Hold| {
+        let of = match h.of {
+            LoanOf::Lent => "",
+            LoanOf::Receiver => "@",
+            LoanOf::Reach => "@*",
+        };
+        format!("{of}{}", if h.any_mode { "!" } else { "" })
+    };
     let loans = (l.caps.iter())
         .map(|(a, b, e)| format!("{}{}->{}", cap(a), x(e), cap(b)))
-        .chain((l.over.iter()).map(|(a, b, e)| format!("{}{}->over {}", cap(a), x(e), cap(b))))
         .chain((l.calls.iter()).map(|(a, g, e)| format!("{}{}->{g}()", cap(a), x(e))));
     // Printed only where there is one, as few summaries have it (decision 1500).
     let tokens = match s.holds_tokens.is_empty() {
@@ -224,14 +235,13 @@ pub(super) fn render_summary(f: Callee, s: &InstSummary) -> String {
         false => format!(" holds_aborts {}", set(s.holds_aborts.keys().map(cap))),
     };
     format!(
-        "callbacks {} migrates {} aborts {} holds_params {} borrows_caps {} holds_caps {} cap_reenters {} cleanup_on {} sched {} loans {}{tokens}{frames}{aborts}",
+        "callbacks {} migrates {} aborts {} holds_params {} borrows_caps {} holds_caps {} cleanup_on {} sched {} loans {}{tokens}{frames}{aborts}",
         set(callbacks),
         sigtext::fact(&s.migrates, f.caps),
         set(sigtext::aborts(s, f.caps)),
         set(s.holds_params.keys().map(param)),
         set(s.borrows_caps.iter().map(cap)),
         set(s.holds_caps.iter().map(cap)),
-        set((s.cap_reenters.iter()).map(|(x, u)| format!("{}->{}", cap(x), cap(u)))),
         set(s.cleanup_on.iter().map(cap)),
         sigtext::fact(&s.sched, f.caps),
         set(loans),
@@ -674,18 +684,6 @@ impl<'p> Checker<'p> {
         let event = self.emitted(d, from, |p| match p.stmts.last() {
             Some(&s) => format!("while checking the statement at {}", p.loc(s)),
             None => "while checking no statement (a declaration, or a scope or body end)".into(),
-        });
-        if let Some((at, lines)) = event {
-            self.record(at, lines, None);
-        }
-    }
-
-    /// Records `d`, a diagnostic no check emitted (the rounds' `Driver::no_fixpoint`), as
-    /// emitted by the caller, as `err_blamed` records a check's.
-    #[track_caller]
-    pub(super) fn probe_unchecked(&mut self, d: &Diag) {
-        let event = self.emitted(d, Location::caller(), |_| {
-            "when a round repeated an earlier round's summaries (`Driver::no_fixpoint`)".into()
         });
         if let Some((at, lines)) = event {
             self.record(at, lines, None);

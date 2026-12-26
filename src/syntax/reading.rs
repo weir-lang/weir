@@ -402,7 +402,7 @@ fn generated_kind(word: &str) -> Option<(&'static str, &'static str)> {
     } else if numbered("__f") {
         ("the argument passed on", "_")
     } else if numbered("__arg") {
-        ("the closure's argument", "_")
+        ("the argument", "_")
     } else if numbered("__old") {
         ("the old value", "the old value")
     } else if numbered("__o") {

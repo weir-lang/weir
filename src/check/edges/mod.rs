@@ -7,6 +7,7 @@ mod migrate;
 
 use super::*;
 use carrier::Carried;
+pub(super) use entering::Run;
 use std::borrow::Cow;
 use std::ops::Range;
 

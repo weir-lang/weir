@@ -353,7 +353,7 @@ impl BodyLowerer<'_> {
             } else if let Some(w) = empty_missing.unwrap_or(cov.missing) {
                 let fix = match form {
                     ast::MatchForm::Let => {
-                        "; the pattern of a `let`, a `for` or a closure's parameter matches every \
+                        "; the pattern of a `let`, a `for` or a parameter matches every \
                          value: for one that may not, write `let … else { … }` or `if let`"
                     }
                     ast::MatchForm::Match

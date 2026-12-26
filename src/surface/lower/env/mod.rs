@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::super::nav::{Nav, Target};
-use super::super::read::parse::core_type_word;
+use super::super::read::parse::{core_type_word, hidable_type};
 use super::super::{
     EditFix, ItemPath, ItemPaths, Names, SRule, SurfaceError, UnsafeDenied, read::ast,
 };
@@ -1363,7 +1363,7 @@ impl Env {
             return None;
         };
         // Built-in conversion, enum variant `E::V` or inherent method `T::m`?
-        let ty_core = if builtin_type(&prefix.name) {
+        let ty_core = if builtin_type(&prefix.name) && !self.names_item(from_file, prefix) {
             prefix.name.clone()
         } else {
             match self.lookup_in_file(from_file, prefix) {

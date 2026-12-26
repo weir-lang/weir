@@ -17,6 +17,7 @@ impl<'s> Builder<'s> {
     pub(super) fn file(&self, n: &Node, bodies: Bodies) -> File {
         let mut uses = Vec::new();
         let mut items = Vec::new();
+        self.hide_types(n);
         for ch in n.child_nodes() {
             match ch.kind {
                 SyntaxKind::Use => {
@@ -46,6 +47,33 @@ impl<'s> Builder<'s> {
             items,
             bodies,
             refused: self.refused.take(),
+        }
+    }
+
+    /// Notes the built-in types' names the file under `n` gives a type of its own, or imports
+    /// from a module outside std, whose `#[builtin]` types are the built-in ones.
+    fn hide_types(&self, n: &Node) {
+        let mut hidden = self.hidden.borrow_mut();
+        for ch in n.child_nodes() {
+            match ch.kind {
+                SyntaxKind::Struct | SyntaxKind::Enum => {
+                    let name = self.first_ident(ch).name;
+                    hidden.extend(super::super::hidable_type(&name).then_some(name));
+                }
+                SyntaxKind::Use => {
+                    let u = self.use_decl(ch);
+                    let named = match u.names {
+                        UseNames::Module(_) => Vec::new(),
+                        UseNames::One(n) => vec![n],
+                        UseNames::List(ns) => ns,
+                    };
+                    if u.path.first().is_some_and(|p| p.name != "std") {
+                        let names = named.iter().map(|n| n.bound().name.clone());
+                        hidden.extend(names.filter(|n| super::super::hidable_type(n)));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -462,10 +490,7 @@ impl<'s> Builder<'s> {
         let inline = self.hint(n, None);
         let mut tparams = self.tparams_in(n);
         let recv = n.child_node(SyntaxKind::Recv).map(|r| self.recv(r));
-        let params: Vec<Param> = n
-            .child_nodes_of(SyntaxKind::Param)
-            .map(|p| self.param(p))
-            .collect();
+        let (params, binds) = self.params_apart(n);
         let ret_node = n.child_node(SyntaxKind::Ty);
         let ret = ret_node.map(|t| self.ty(t));
         let ret_ends_fn = ret_node.is_some_and(|t| super::super::ends_in_fn_ty(t, self.src));
@@ -509,7 +534,8 @@ impl<'s> Builder<'s> {
             bs.extend(w.bounds.iter().cloned());
             false
         });
-        let body = self.block_in(n);
+        let mut body = self.block_in(n);
+        body.stmts.splice(..0, binds);
         Fn {
             evaluable: match self.has_kw(n, "const") {
                 true => crate::syntax::Evaluable::Declared,

@@ -37,7 +37,7 @@ pub(crate) fn report(
     let persisted = Persisted {
         key: &environment,
         certs: prior.as_ref(),
-        embedded: embedded.is_some(),
+        embedded: embedded.as_ref(),
     };
     let (mut r, certs) = check::report_certified(prog, reuse, &persisted, watch)?;
     if let Some(facts) = embedded {

@@ -1,5 +1,5 @@
 // corpus.md §5.L.5 R-noreentry-glue-pool-in-fn ❌ R-NoReentry: R-noreentry-glue-pool reached through a function over its own capability parameters, `main` supplying for `g` a handler over `h`
-// At the call of `kill` inside `outer` the pair names `outer`'s two parameters, which only its caller tells apart: `outer` records it (R-NoReentry clause 7), and `main`'s call judges it (decision 9930).
+// At the call of `kill` inside `outer` the pair names `outer`'s two parameters, which only its caller tells apart: `outer` records it (R-Loan clause 13), and `main`'s call judges it (decision 9930).
 //~ ERROR R-NoReentry @17
 //~ UNCHECKED violation receiver-loan
 effect EH { tail op run(f: fn() -> Unit) -> Unit; tail op ping() -> Unit; }

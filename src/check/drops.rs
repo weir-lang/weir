@@ -694,7 +694,6 @@ impl<'p> Checker<'p> {
             here.schedule(glue.sched);
         }
         here.join(glue.held);
-        here.reenter_caps.union(glue.reenter_caps);
         here.kept.union(glue.kept);
         let mut entry = here.clone();
         entry.join(beside.clone());
@@ -748,9 +747,7 @@ impl<'p> Checker<'p> {
     /// What the glue of the type arguments a callee or handler destroys with the pool it gives
     /// them does over that pool (`Ctx::pool_glue`, `check_targ_drops`), met at the call or
     /// `with` instantiating them as a destruction meets its own glue's: its loans (`glue_loans`,
-    /// the destroyed value out of view), reported at the type
-    /// argument and joined into `eff`, and its R-NoReentry pairs over what was supplied, judged
-    /// there (`glue_reenters`), which `eff` exports as a call's.
+    /// the destroyed value out of view), reported at the type argument and joined into `eff`.
     pub(super) fn pool_glue_met(
         &mut self,
         ctx: &Ctx,
@@ -762,7 +759,6 @@ impl<'p> Checker<'p> {
             let given = [BTreeSet::new()];
             let loans = self.glue_loans(ctx, flow, &glue.loans, (&ty, &given), at);
             eff.loans.join(loans);
-            eff.reenter_caps.union(glue.reenter_caps);
             eff.kept.union(glue.kept);
         }
     }
@@ -863,8 +859,12 @@ impl<'p> Checker<'p> {
                 if got.len() == d.caps.len() {
                     c.glue_regions(g, d, &got, blame.at);
                     let (sum, nested) = c.glue_instance(ctx, g, d, &got, blame.at);
-                    let pairs = c.glue_reenters(ctx, (g.s, d), &sum, &got, blame);
-                    out.reenter_caps.union(pairs);
+                    // Where no code around the destruction meets its loans (`glue_loans`).
+                    if ctx.is_none() {
+                        let who = format!("the drop glue of `{}`", g.s.name);
+                        let at = (who.as_str(), &[][..]);
+                        c.caps_loans(None, &sum.loans.caps, (&got, None), at, blame.at);
+                    }
                     if let Some(ctx) = ctx {
                         let by = format!("the drop glue of `{}`", g.s.name);
                         let supplied = |i: usize| got.get(i).cloned();
@@ -880,32 +880,6 @@ impl<'p> Checker<'p> {
             }
             out
         })
-    }
-
-    /// R-NoReentry clause 7 at a destruction: glue that hands an op of one capability parameter
-    /// a closure that may enter another recorded the pair (`InstSummary::cap_reenters`), and
-    /// only the capabilities its supply gives it (`got`, R-DropRow clause 15) tell whether the
-    /// one for the first is, or reaches through its Δ_inst, the one for the second, as a call
-    /// judges its callee's (`check_fn_call`) and a `with` its handler's (`site_exit`). Returns
-    /// the pairs over what was supplied.
-    fn glue_reenters(
-        &mut self,
-        ctx: Option<&Ctx>,
-        (s, d): (&StructDecl, &DropDecl),
-        sum: &InstSummary,
-        got: &[CapInfo],
-        blame: Blame<'_>,
-    ) -> Pairs {
-        let by = blame.by.unwrap_or("the destruction");
-        self.meet_reentry(
-            ctx,
-            sum.cap_reenters.iter().copied(),
-            |i| got.get(i),
-            |x, u| {
-                format!("{} runs the drop glue of `{}`, which hands a closure that may enter `{}` to an op of `{}`; the capabilities {by} supplies make that clause re-enter itself", blame.what, s.name, d.caps[x].name, d.caps[u].name)
-            },
-            blame.at,
-        )
     }
 
     /// R-Home at a glue instance, as at a call (`fix_call_slots`): the capabilities `got` for

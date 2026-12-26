@@ -1,5 +1,5 @@
 // corpus.md §5.L.5 R-noreentry-with-clause-closure ❌ R-NoReentry: a clause hands `h.run` a closure that performs on `g`, and the `with` supplies one instance for both
-// Hole 9750 (found by generator: the round gate's fresh-seed mutation fuzzer, seed 2974912789, mutant 180623). The closure enters `g` inside `run`'s receiver loan, so the clause records `g ↦ h`, which the `with` judges (R-NoReentry clause 7). How `run` calls its callback, here through a local closure, does not matter. Vehicle (round r13000): the closure entered `g` through a `spawn_local` child that started at its spawn; it now performs on `g` itself.
+// Hole 9750 (found by generator: the round gate's fresh-seed mutation fuzzer, seed 2974912789, mutant 180623). The closure enters `g` inside `run`'s receiver loan, so the clause records `g ↦ h`, which the `with` judges (R-Loan clause 13). How `run` calls its callback, here through a local closure, does not matter. Vehicle (round r13000): the closure entered `g` through a `spawn_local` child that started at its spawn; it now performs on `g` itself.
 //~ ERROR R-NoReentry @19
 //~ UNCHECKED violation receiver-loan
 effect Ys { linear op park() -> Unit; }

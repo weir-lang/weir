@@ -221,6 +221,7 @@ pub(super) fn lower_trait_impl_item(
                 core_params.push(p);
             }
             let self_ty = Some(&task.self_ty);
+            bl.report_shared_binders(&m.params, &m.body);
             setup.lower_params(bl, &m.params, self_ty, op, &mut core_params);
         };
         let body_block = bl.lower_body(spec, bind, &m.body, |_, _| {});

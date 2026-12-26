@@ -41,9 +41,38 @@ fn remap(facts: Literals, id: impl Fn(ExprId) -> Option<ExprId>) -> Option<Liter
     })
 }
 
-fn key(unit: Unit<'_>) -> &str {
-    match unit {
-        Unit::Fn(n) | Unit::Extern(n) | Unit::Handler(n) | Unit::Drop(n) | Unit::Const(n) => n,
+/// What a unit's row in the table is found by, the same in every load: a closure literal's code
+/// has none, as its name holds its item's number in the load (`Clo__I_N`), another closure's in
+/// another.
+fn key(unit: Unit<'_>) -> Option<&str> {
+    let (Unit::Fn(n) | Unit::Extern(n) | Unit::Handler(n) | Unit::Drop(n) | Unit::Const(n)) = unit;
+    (!n.contains(crate::syntax::CLOSURE_STRUCT)).then_some(n)
+}
+
+/// The units a row may stand for: a library item's, by its row's key, with its nodes.
+fn rows(prog: &Program) -> impl Iterator<Item = (Unit<'_>, &str, Vec<ExprId>)> {
+    let library: HashSet<_> = (prog.items().filter(|i| prog.library(i.span().file)))
+        .filter_map(|i| Some((i.span().item, i.name()?)))
+        .collect();
+    unit_bodies(prog).filter_map(move |(unit, item, bodies)| {
+        let name = key(unit)?;
+        (library.contains(&(item, name))).then(|| (unit, name, nodes(&bodies)))
+    })
+}
+
+/// What the table knows of a program's library.
+pub(crate) struct Embedded<'p> {
+    literals: Literals,
+    /// The units with a row: their check, in the whole of std, reported nothing and gave
+    /// `literals` all that a check here would.
+    units: HashSet<Unit<'p>>,
+}
+
+impl Embedded<'_> {
+    /// Whether the table stands for `unit`'s check. A run checks any other library unit itself:
+    /// a closure's, or a copy at rows std has no use of.
+    pub(in crate::check) fn covers(&self, unit: Unit<'_>) -> bool {
+        self.units.contains(&unit)
     }
 }
 
@@ -56,7 +85,7 @@ fn nodes(bodies: &[(&[Param], &Block)]) -> Vec<ExprId> {
 }
 
 /// None for an edited std or a compiler built with unblessed std sources.
-pub(crate) fn facts(prog: &Program) -> Option<Literals> {
+pub(crate) fn facts(prog: &Program) -> Option<Embedded<'_>> {
     if prog.std_files.is_empty() || prog.std_files.iter().any(|f| f.embedded().is_none()) {
         return None;
     }
@@ -64,7 +93,8 @@ pub(crate) fn facts(prog: &Program) -> Option<Literals> {
 }
 
 impl Report {
-    pub(crate) fn include_embedded(&mut self, mut library: Literals) {
+    pub(crate) fn include_embedded(&mut self, table: Embedded<'_>) {
+        let mut library = table.literals;
         // A handler reached both through a declared function and directly has a live check.
         // Keep that check's results where the two overlap.
         let live = std::mem::take(&mut self.literals);
@@ -81,28 +111,27 @@ impl Report {
     }
 }
 
-fn read(prog: &Program, snapshot: &str) -> Option<Literals> {
+fn read<'p>(prog: &'p Program, snapshot: &str) -> Option<Embedded<'p>> {
     let mut lines = snapshot.lines();
     if lines.next()? != VERSION {
         return None;
     }
-    let entries: HashMap<_, _> = lines.filter_map(|l| l.split_once(' ')).collect();
-    let mut all = Literals::default();
-    let mut library = HashSet::new();
-    for item in prog.items().filter(|i| prog.library(i.span().file)) {
-        if let Some(n) = item.name() {
-            library.insert((item.span().item, n));
-        }
-    }
-    for (unit, item, bodies) in unit_bodies(prog) {
-        let name = key(unit);
-        if !library.contains(&(item, name)) {
-            continue;
-        }
+    // A unit whose nodes have no facts is its name alone.
+    let entries: HashMap<_, _> = lines
+        .map(|l| l.split_once(' ').unwrap_or((l, "")))
+        .collect();
+    let mut all = Embedded {
+        literals: Literals::default(),
+        units: HashSet::new(),
+    };
+    for (unit, name, ids) in rows(prog) {
         let Some(&hex) = entries.get(name) else {
             continue;
         };
-        let ids = nodes(&bodies);
+        all.units.insert(unit);
+        if hex.is_empty() {
+            continue;
+        }
         let (pairs, []) = hex.as_bytes().as_chunks::<2>() else {
             return None;
         };
@@ -113,9 +142,85 @@ fn read(prog: &Program, snapshot: &str) -> Option<Literals> {
         let facts = remap(decode_facts(&bytes)?, |k| {
             ids.get(k.local as usize).copied()
         })?;
-        all.extend(&facts);
+        all.literals.extend(&facts);
     }
     Some(all)
+}
+
+/// The table of `prog`'s library, from a check of all of it; the facts that check gave units
+/// without a row; and all it gave.
+#[cfg(test)]
+fn write(prog: &Program) -> (String, [Literals; 2]) {
+    use std::fmt::Write;
+    let items = prog.items().map(|i| i.span().item).collect();
+    let (driver, diags) =
+        Driver::check_program_cancellable(prog, None, Some(&items), None, None, None).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    let (report, _, _) = driver.report(diags);
+    let mut by_unit = HashMap::new();
+    for entry in &report.memo.entries {
+        by_unit.insert(&*entry.unit, &entry.literals);
+    }
+    let mut lines = BTreeMap::new();
+    for (u, name, ids) in rows(prog) {
+        let Some(lits) = by_unit.get(&UnitName::of(u)) else {
+            continue;
+        };
+        let facts = run_facts(lits);
+        let mut hex = String::new();
+        if facts != Literals::default() {
+            let facts = remap(facts, |k| {
+                Some(ExprId {
+                    item: ItemId::FILE,
+                    local: ids.iter().position(|&i| i == k)? as u32,
+                })
+            })
+            .expect("a node of its unit");
+            hex.push(' ');
+            for b in encode_facts(&facts).unwrap_or_else(|| panic!("{u:?}: {facts:?}")) {
+                write!(hex, "{b:02x}").unwrap();
+            }
+        }
+        assert!(lines.insert(name, hex).is_none(), "{u:?} twice");
+    }
+    let mut rowless = Literals::default();
+    for (u, item, _) in unit_bodies(prog) {
+        let (Unit::Fn(n) | Unit::Extern(n) | Unit::Handler(n) | Unit::Drop(n) | Unit::Const(n)) = u;
+        if let Some(lits) = by_unit.get(&UnitName::of(u))
+            && !lines.contains_key(n)
+        {
+            let facts = run_facts(lits);
+            // `check_units` finds each of these but a trait bound's handler, which has no facts.
+            let bound = prog
+                .canon_bounds
+                .iter()
+                .any(|h| h.span.item == item && h.name == n);
+            assert!(!bound || facts == Literals::default(), "{u:?}: {facts:?}");
+            rowless.extend(&facts);
+        }
+    }
+    let mut table = format!("{VERSION}\n");
+    for (name, hex) in lines {
+        writeln!(table, "{name}{hex}").unwrap();
+    }
+    (table, [rowless, run_facts(&report.literals)])
+}
+
+/// A check of `prog` over what `table` knows of it gives the facts of its whole check.
+#[cfg(test)]
+fn assert_same(prog: &Program, table: &str) {
+    let live = report(prog, None, None).expect("uncancellable");
+    assert!(live.diags.is_empty(), "{:?}", live.diags);
+    let known = read(prog, table).expect("a table of this std");
+    let persisted = Persisted {
+        key: &certificate_key(prog),
+        certs: None,
+        embedded: Some(&known),
+    };
+    let (mut r, _) = report_certified(prog, None, &persisted, None).expect("uncancellable");
+    assert!(r.diags.is_empty(), "{:?}", r.diags);
+    r.include_embedded(known);
+    assert_eq!(run_facts(&r.literals), run_facts(&live.literals));
 }
 
 #[cfg(test)]
@@ -130,18 +235,88 @@ fn a_check_skipping_std_bodies_takes_their_facts_from_the_table() {
     let an = crate::Analysis::load("main.weir", BUF, &crate::surface::NoFiles, opts);
     let prog = an.program().expect("elaborates");
     let library = facts(prog).expect("an unedited std");
-    assert_ne!(library, Literals::default());
+    assert_ne!(library.literals, Literals::default());
     let live = run_facts(&report(prog, None, None).expect("uncancellable").literals);
     let persisted = Persisted {
         key: &certificate_key(prog),
         certs: None,
-        embedded: true,
+        embedded: Some(&library),
     };
     let (mut r, _) = report_certified(prog, None, &persisted, None).expect("uncancellable");
     assert!(r.diags.is_empty(), "{:?}", r.diags);
     assert_ne!(run_facts(&r.literals), live);
     r.include_embedded(library);
     assert_eq!(run_facts(&r.literals), live);
+}
+
+/// A unit the table lacks is checked, whoever reaches it: with any one row of those `BUF`
+/// reaches gone, the check of the rest gives the same facts.
+#[cfg(test)]
+#[test]
+fn a_unit_the_table_lacks_is_checked() {
+    let opts = crate::surface::LoadOptions::default();
+    let an = crate::Analysis::load("main.weir", BUF, &crate::surface::NoFiles, opts);
+    let prog = an.program().expect("elaborates");
+    let table = include_str!("../stdlib/checked.txt");
+    let names: HashSet<&str> = rows(prog).map(|(_, n, _)| n).collect();
+    let mut gone = 0;
+    for row in table.lines().skip(1) {
+        // With facts, and of the program.
+        if row.split_once(' ').is_some_and(|(n, _)| names.contains(n)) {
+            assert_same(prog, &table.replacen(&format!("\n{row}\n"), "\n", 1));
+            gone += 1;
+        }
+    }
+    assert!(gone > 2);
+}
+
+/// A closure literal's code is named by its item's number in the load, so a library's closure
+/// may have in one program the name another had where the table was written: it is checked, and
+/// neither loses its facts nor takes the other's.
+#[cfg(test)]
+#[test]
+fn a_closure_takes_no_facts_by_its_name() {
+    const ASK: &str = "fn ask<P: Fn(u8) -> Bool>(p: P, x: u8) -> Bool with P::E { p(x) }\n";
+    const F: &str =
+        "pub fn f(x: u8) -> Bool { ask(|y: u8| { let z = 200 + 1; y == 7 && z > 9 }, x) }\n";
+    const G: &str = "pub fn g(x: u8) -> Bool { ask(|y: u8| y == 3 && y < 9, x) }\n";
+    struct Lib(String);
+    impl crate::surface::Loader for Lib {
+        fn load(&self, path: &std::path::Path) -> Option<String> {
+            path.ends_with("lib.weir").then(|| self.0.clone())
+        }
+    }
+    let program = |lib: String, main: &str| {
+        let opts = crate::surface::LoadOptions::default();
+        let an = crate::Analysis::load("main.weir", main, &Lib(lib), opts);
+        let mut prog = an.into_program().unwrap_or_else(|e| panic!("{e:?}"));
+        // The table's writer and reader take the module for one of std's.
+        let lib = prog.fns.iter().find(|f| f.name.starts_with("ask"));
+        prog.std_files.push(lib.expect("ask").span.file);
+        prog
+    };
+    let whole = program(
+        format!("{ASK}{F}{G}"),
+        "use lib::{f, g};\nfn main() -> Bool { f(1) || g(2) }\n",
+    );
+    let one = program(
+        format!("{ASK}{G}"),
+        "use lib::{g};\nfn main() -> Bool { g(2) }\n",
+    );
+    let closures = |p: &Program| -> Vec<String> {
+        (p.handlers.iter().map(|h| h.name.clone()))
+            .filter(|n| n.contains(crate::syntax::CLOSURE_STRUCT))
+            .collect()
+    };
+    let taken = closures(&one);
+    assert_eq!(taken.len(), 1);
+    assert!(closures(&whole).contains(&taken[0]), "another's name");
+    let (table, _) = write(&whole);
+    let known = read(&one, &table).expect("read");
+    let g = one.fns.iter().find(|f| f.name.starts_with("g"));
+    assert!(known.covers(Unit::Fn(&g.expect("g").name)), "{table}");
+    assert!(!known.covers(Unit::Handler(&taken[0])), "{table}");
+    assert_same(&one, &table);
 }
 
 /// A std file that is not the embedded one (an edited std) reads nothing of the table.
@@ -153,18 +328,17 @@ fn an_edited_std_has_no_checked_facts() {
     let mut prog = an.into_program().expect("elaborates");
     assert!(facts(&prog).is_some());
     prog.std_files.push(FileId::User(9));
-    assert_eq!(facts(&prog), None);
+    assert!(facts(&prog).is_none());
 }
 
 #[cfg(test)]
 #[test]
 fn checked_std_facts() {
     use crate::surface::{LoadOptions, NoFiles, StdLoad};
-    use std::fmt::Write;
     let mut source = String::new();
     for (file, _) in crate::stdlib::FILES {
         if let Some(m) = file.strip_suffix(".weir") {
-            writeln!(source, "use std::{}::{{}};", m.replace('/', "::")).unwrap();
+            source += &format!("use std::{}::{{}};\n", m.replace('/', "::"));
         }
     }
     let opts = LoadOptions {
@@ -174,44 +348,10 @@ fn checked_std_facts() {
     };
     let an = crate::Analysis::load("all.weir", &source, &NoFiles, opts);
     let prog = an.program().expect("all embedded std elaborates");
-    let items = prog.items().map(|i| i.span().item).collect();
-    let (driver, diags) =
-        Driver::check_program_cancellable(prog, None, Some(&items), None, None, None).unwrap();
-    assert!(diags.is_empty(), "{diags:?}");
-    let (report, _, _) = driver.report(diags);
-    let mut by_unit = HashMap::new();
-    for entry in &report.memo.entries {
-        by_unit.insert(&*entry.unit, &entry.literals);
-    }
-    let mut rows = BTreeMap::new();
-    for (u, _, bodies) in unit_bodies(prog) {
-        let Some(lits) = by_unit.get(&UnitName::of(u)) else {
-            continue;
-        };
-        let facts = run_facts(lits);
-        if facts == Literals::default() {
-            continue;
-        }
-        let ids = nodes(&bodies);
-        let facts = remap(facts, |k| {
-            Some(ExprId {
-                item: ItemId::FILE,
-                local: ids.iter().position(|&i| i == k)? as u32,
-            })
-        })
-        .expect("a node of its unit");
-        let bytes = encode_facts(&facts).unwrap_or_else(|| panic!("{u:?}: {facts:?}"));
-        let mut hex = String::new();
-        for b in bytes {
-            write!(hex, "{b:02x}").unwrap();
-        }
-        assert!(rows.insert(key(u), hex).is_none());
-    }
-    let mut expected = format!("{VERSION}\n");
-    for (name, hex) in rows {
-        writeln!(expected, "{name} {hex}").unwrap();
-    }
-    assert_eq!(read(prog, &expected), Some(run_facts(&report.literals)));
+    let (expected, [rowless, live]) = write(prog);
+    let mut all = read(prog, &expected).expect("just written").literals;
+    all.extend(&rowless);
+    assert_eq!(all, live);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stdlib/checked.txt");
     let current = std::fs::read_to_string(&path).as_deref().ok() == Some(&expected);
     // Every build embeds the file: one written as it was would be built again.

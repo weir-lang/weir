@@ -151,6 +151,9 @@ pub(super) struct LocalInfo {
     pub(super) callback: Option<String>,
     /// A captured outer local inside a closure: borrowed, never moved.
     pub(super) captured: bool,
+    /// A captured owner that had handed its region to a later local where the closure is written:
+    /// it names the region and binds it no more (`Ctx::is_region_binder`).
+    pub(super) handed_on: bool,
     /// A region owner's region identity (R-Home). Once the local is pushed, set it only through
     /// `Ctx::set_region`, which keeps the `region_locals` index (decision 6040).
     pub(super) region: Option<RegionId>,
@@ -283,6 +286,7 @@ impl LocalInfo {
             closure: None,
             callback: None,
             captured: false,
+            handed_on: false,
             region: None,
             portable_cb: false,
             elsewhere: false,
@@ -3022,7 +3026,6 @@ impl GlueUse {
     /// it was given (`glue_instance`), which this destruction meets as its own glue's.
     pub(super) fn absorb(&mut self, nested: GlueUse) {
         self.loans.extend(nested.loans);
-        self.reenter_caps.union(nested.reenter_caps);
         self.kept.union(nested.kept);
     }
 }
@@ -3031,10 +3034,8 @@ impl GlueUse {
 /// call: the capabilities it uses, why it may migrate (R-Migrate) or reach a scheduling point
 /// (R-Loan), empty if it may not (R-Bound), the receiver loans it may hold at one (`held`), and
 /// per glue the loans it holds on its capability parameters with what was supplied for them
-/// (R-Loan). `own`: per glue, what it does by itself (`Acts::own`). `reenter_caps`: its
-/// R-NoReentry pairs (`InstSummary::cap_reenters`) over what was supplied, which the
-/// destruction judged (`supply_glue`) and the code around it exports as a call's. `kept`: the
-/// R-Envelope records it could not judge, which that code exports too.
+/// (R-Loan). `own`: per glue, what it does by itself (`Acts::own`). `kept`: the R-Envelope
+/// records it could not judge, which the code around it exports.
 #[derive(Default)]
 pub(super) struct GlueUse {
     pub(super) used: Vec<CapInfo>,
@@ -3043,7 +3044,6 @@ pub(super) struct GlueUse {
     pub(super) held: Eff,
     pub(super) loans: Vec<(Loans, Vec<CapInfo>, String)>,
     pub(super) own: Vec<(String, Acts)>,
-    pub(super) reenter_caps: Pairs,
     pub(super) kept: VecSet<Kept>,
 }
 
@@ -3194,13 +3194,12 @@ impl Ctx {
         }
     }
 
-    /// Records that the backings of the owners reaching `nodes` run here while `loans`
-    /// (instance uids, exclusive) are held: their caller checks them against the backings it
-    /// supplies.
+    /// Records that the backings of the owners reaching `nodes` run here while `loans`, by
+    /// instance uid, are held: their caller checks them against the backings it supplies.
     pub(super) fn mark_backed_loans(
         &self,
         nodes: impl IntoIterator<Item = usize>,
-        loans: &VecSet<(usize, bool)>,
+        loans: &VecSet<(usize, Hold)>,
     ) {
         let mut m = self.nodes.marks.borrow_mut();
         for n in nodes {
@@ -3538,7 +3537,13 @@ pub(super) struct ClosureSig {
     pub(super) cap_param_uids: Vec<usize>,
     /// The capabilities whose state it holds a loan of, exclusive or not, where the backing of
     /// an owner a parameter brings runs (`Marks::backed_loans`), which only its holder sees.
-    pub(super) param_backs: VecSet<(usize, bool)>,
+    pub(super) param_backs: VecSet<(usize, Hold)>,
+    /// (its capability parameter, loan, node), by uid: a loan of it held where the backing of
+    /// the owners the enclosing code's node holds runs, which that code cannot see.
+    pub(super) own_backs: VecSet<(usize, Hold, usize)>,
+    /// (callback, capability parameter of the callback's type, its own, by uid): it calls a
+    /// callback it captures with its own there (`Eff::given`).
+    pub(super) own_given: VecSet<(String, usize, usize)>,
     /// Whether a borrow leaves its body other than where it runs: it stores one outside it,
     /// or its result borrows the code it is written in. A call by name runs the body there;
     /// handed on, it would leave unseen (W-ClosureBorrow clause 6).
@@ -3668,6 +3673,8 @@ impl ClosureSig {
             holds_params,
             cap_param_uids,
             param_backs,
+            own_backs,
+            own_given,
             borrows_out,
             keeps_shapes,
             ended,
@@ -3698,6 +3705,10 @@ impl ClosureSig {
             holds_params: holds_params.clone(),
             cap_param_uids: cap_param_uids.clone(),
             param_backs: param_backs.clone(),
+            own_backs: (own_backs.iter())
+                .filter_map(|&(u, h, n)| Some((u, h, g(n)?)))
+                .collect(),
+            own_given: own_given.clone(),
             borrows_out: *borrows_out,
             keeps_shapes: *keeps_shapes,
             ended: ended.clone(),
@@ -3709,29 +3720,6 @@ impl ClosureSig {
             destroys: destroys.clone(),
             site: Rc::new(site.remap(g)),
         }
-    }
-
-    /// The loans its body reports that involve one of its own capability parameters, by index
-    /// into the capabilities it returns: its parameters, then the captured capabilities those
-    /// loans name. A call by name checks them against what it supplies and what it captured, as
-    /// a callee's summary's are; its body alone cannot, since only the call knows which
-    /// instances its parameters are.
-    pub(super) fn param_loans(&self) -> (Loans, Vec<usize>) {
-        let n = self.cap_param_uids.len();
-        let l = &self.eff.loans;
-        let named = (l.caps.iter().chain(&l.over).flat_map(|&(a, b, _)| [a, b]))
-            .chain(l.calls.iter().map(|(a, _, _)| *a));
-        let mut uids = self.cap_param_uids.clone();
-        for u in named.collect::<BTreeSet<_>>() {
-            if !uids.contains(&u) {
-                uids.push(u);
-            }
-        }
-        let mut out = export_loans(l, &uids, |_| false);
-        out.caps.retain(|&(a, b, _)| a < n || b < n);
-        out.over.retain(|&(a, b, _)| a < n || b < n);
-        out.calls.retain(|(a, _, _)| *a < n);
-        (out, uids)
     }
 }
 
