@@ -22,10 +22,14 @@ use native::mir::{Lane};
 use native::mir::{Global, Un, param};
 use machine::live::{Vars, each_target, is_note};
 use machine::regs::{Count, Home, Registers, Selects, Spot, Taken, answers_apart};
-use machine::window::{Windows, is_spent};
+use machine::window::{Window, Windows, is_spent};
 
 // How many instructions a loop may have whose code is brought to the start of a line.
 const TIGHT: u32 = 48;
+
+// By how much more than one read in a loop a value may be worth that gives its register up for one:
+// what it is worth is where it is read, and there it has one again.
+const WORTH: u32 = 4;
 
 // What a value stands for where it is made of another alone.
 enum Alias: forget copy {
@@ -152,7 +156,7 @@ pub struct Plan {
     pub low: u32,
     // Whether every function has a register say where its frame is, by which a debugger finds the
     // caller's; and whether this one has, which it must where that is aligned to more than 16.
-    traced: Bool,
+    pub traced: Bool,
     pub anchored: Bool,
     // Where the address a vector result is written to is kept.
     pub result: u32,
@@ -180,8 +184,8 @@ pub struct Plan {
     // Whether the block being read is seldom run, and the labels that one that is not goes to.
     rare: Bool,
     common: BitSet<u32>,
-    // Those of them that are so where a value in a loop is seldom a given constant too: too weak a
-    // guess for what a value costs, and enough for where code stands.
+    // Those of them that are so where a value in a short loop is seldom a given constant too: too
+    // weak a guess for what a value costs, and enough for where code stands.
     prompt: BitSet<u32>,
     // How many jumps lead to each label, by its number, and the instruction that is the first.
     jumps: Buf<(u32, u32)>,
@@ -212,6 +216,8 @@ pub struct Plan {
     // The loops, by their first instruction and their last, and those around the one being read.
     loops: Buf<(u32, u32)>,
     open: Buf<(u32, u32)>,
+    // What the loop looked at reads and writes, and how many of its instructions read it each turn.
+    inner: Buf<(usize, u32)>,
     // The next instruction at which those change, and what a read or a write counts for up to there.
     turns: u32,
     much: u32,
@@ -341,6 +347,7 @@ impl Plan {
             bound: Buf::new(),
             loops: Buf::new(),
             open: Buf::new(),
+            inner: Buf::new(),
             turns: 0,
             much: 0,
             coming: 0,
@@ -382,6 +389,12 @@ impl Plan {
     // Whether a loop that `l` starts makes a call.
     pub fn is_broken(&self, l: Label) -> Bool {
         self.broken.contains(l.0)
+    }
+
+    // What the frame has of the value of `w`, to be read back into its register.
+    pub fn kept_of(&self, w: Window) -> Option<Save> with Panic {
+        let OnFrame(at) = self.homes[w.value] else { return None };
+        Some(Save { value: w.value, from: w.from, to: w.to, home: InGpr(w.reg), at, room: 8 })
     }
 
     // Whether the block `l` starts is seldom run.
@@ -567,6 +580,7 @@ impl Plan {
             if !(self.lives[n].alias is Own) { continue };
             self.homes[n] = self.found(n, self.operand(n) ?? Nowhere)
         }
+        if !self.traced { self.relieve(m, f) };
         let k = 0usize;
         while k < self.saves.len() {
             let s = self.saves[k];
@@ -618,6 +632,99 @@ impl Plan {
             self.size = up(self.size + pushed, 16) - pushed
         };
         self.low = if calls || self.anchored || self.regs.below < self.size { self.size } else { 0 }
+    }
+
+    // Has short loops that read from the frame have registers for that, where all are taken: a value
+    // that is there throughout and not read in the loop goes to the frame, if it is worth less, and has
+    // windows of its own where it is read.
+    fn relieve(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        for k in 0..self.loops.len() {
+            let (h, j) = self.loops[k];
+            if !self.is_tight(h) { continue };
+            let crossed = self.calls[h] < self.calls[j];
+            let depth = self.loops[..k + 1].iter().filter(|l| l.0 <= h && j <= l.1).count();
+            let often = 8u32 << (3 * min(depth, 4)).wrap::<u32>();
+            self.inner.clear();
+            let rare = false;
+            for &i in &f.code.of(&m.code)[usize::from(h) - 1..usize::from(j)] {
+                if let Inst::Label(l) = i { rare = !self.common.contains(l.0) };
+                if is_note(i) { continue };
+                each_use(m, f, i, |v, _| self.meets(v, !rare));
+                if let Store(_, _, Val::Slot(s), _) = i { self.meets(Val::Slot(s), false) };
+                each_def(m, i, |r, _| self.meets(Val::Reg(r), false))
+            };
+            let wanted = self.inner.iter().filter(|w| 0 < w.1 && self.is_framed(w.0)).count();
+            if wanted == 0 { continue };
+            // The registers that something is in at some time in the loop.
+            let (from, to) = (h * 2 - 1, j * 2 + 1);
+            let busy = 0u32;
+            for &(_, n) in &self.order {
+                let life = self.lives[n];
+                if to < life.from || life.to < from || !(life.alias is Own) { continue };
+                busy |= match self.homes[n] {
+                    InGpr(a) | AlsoGpr(a, _) => 1 << u32::from(a),
+                    InTwo(a, b) | AlsoTwo(a, b, _) => 1 << u32::from(a) | 1 << u32::from(b),
+                    _ => 0,
+                }
+            };
+            let regs = self.regs;
+            let open = |g: u8| busy >> u32::from(g) & 1 == 0
+                && !(regs.spent == Some(g) && is_spent(&self.spends, from, to))
+                && !(self.anchored && g == regs.frame);
+            let free = 0usize;
+            if !crossed { free = regs.lost.row().iter().filter(|g| open(**g)).count() };
+            // One that nothing had until now costs a push and a pop.
+            for &g in regs.kept.row() {
+                if free < wanted && open(g) {
+                    self.kept |= 1 << u32::from(g);
+                    free += 1
+                }
+            };
+            for _ in free..wanted {
+                let least: Option<usize> = None;
+                for &(_, n) in &self.order {
+                    let life = self.lives[n];
+                    let g = if let InGpr(g) | AlsoGpr(g, _) = self.homes[n] { g } else { continue };
+                    let through = life.from < from && to < life.to && life.alias is Own;
+                    if !through
+                        || crossed && !regs.kept.row().contains(&g)
+                        || regs.spent == Some(g) && is_spent(&self.spends, from, to)
+                        || self.inner.iter().any(|w| w.0 == n)
+                        || !(life.rep is I1 | I8 | I16 | I32 | I64 | Rep::Ptr)
+                    {
+                        continue
+                    };
+                    if let Some(l) = least && self.lives[l].weight <= life.weight { continue };
+                    least = Some(n)
+                }
+                let n = least ?? break;
+                if often * WORTH < self.lives[n].weight { break };
+                self.evict(n, 0)
+            }
+        }
+    }
+
+    // `v` is read in the loop looked at, or, not `read`, written there or seldom read.
+    fn meets(&mut self, v: Val, read: Bool) with Alloc, Panic {
+        let v = v;
+        loop {
+            let n = self.name(v) ?? return;
+            match self.lives[n].alias {
+                Beyond(u, _) | Alias::Half(u, _) | Same(u) | Loaded(u) => v = u,
+                Reach(u, j, _) | Alias::Both(u, j) => {
+                    self.meets(j, read);
+                    v = u
+                },
+                Own => {
+                    let by = if read { 1 } else { 0 };
+                    match self.inner.position(|w| w.0 == n) {
+                        Some(k) => self.inner[k].1 += by,
+                        None => self.inner.push((n, by)),
+                    };
+                    return
+                },
+            }
+        }
     }
 
     // Whether value or variable `n` is on the frame alone, where a window may be open on it.
@@ -1298,7 +1405,11 @@ impl Plan {
                 if o is Test::Eq | Test::Ne {
                     let is = Some((d, o is Test::Eq));
                     if !is_constant(a) && !is_constant(b) { alike = is };
-                    given = if self.open.is_empty() { alike } else { is }
+                    given = if let Some(l) = self.open.last() && self.is_tight(l.0) {
+                        is
+                    } else {
+                        alike
+                    }
                 }
             };
             self.leads(m, i, alike, given, late);

@@ -81,9 +81,11 @@ pub fn walk(m: &Mir, f: Fun, plan: &Plan) with Writes, Selects, Alloc, Panic {
     // Where the next row of places starts, by the instructions here.
     let turns = 0usize;
     // What a debugger is told of stands in the order of the code.
-    let parts = m.places.is_empty() && !m.tells && parts();
+    let parts = !plan.traced && !m.tells && parts();
     // The blocks met last that are written aside: their first instruction, and the one past them.
     let (away, back) = (0usize, 0usize);
+    // The label the block being written starts with, if it does.
+    let block = 0u32;
     for &i in code, k in 1u32.. {
         let n = usize::from(k);
         if parts && (n == away || n == back) { aside(n == away) };
@@ -128,14 +130,35 @@ pub fn walk(m: &Mir, f: Fun, plan: &Plan) with Writes, Selects, Alloc, Panic {
         match i {
             // These write no value, and no code of them is a call.
             Inst::Label(l) => {
+                block = k;
                 hold(Held { regs: ways.bound(l, k), still: false });
                 step(k, i, next)
             },
             Store(_, _, _, _) => step(k, i, next),
             Branch(_, _, _) | Unwinds(_, _, _) | Inst::Jump(_) | Switch(_, _, _, _) => {
                 step(k, i, next);
+                started(plan, k);
                 let regs = held().regs;
-                each_target(m, i, |l| ways.leaves(l, regs, k))
+                let into = if let Inst::Label(l) = next && !(i is Switch(_, _, _, _)) {
+                    Some(l)
+                } else {
+                    None
+                };
+                // What runs on into a loop, where nothing else comes in, reads for it what is read
+                // in it. A question that starts a loop is asked at its end too, and comes in from
+                // there as well; and of a branch that goes there either way, one way is a jump.
+                if let Some(l) = into
+                    && plan.end_of(k + 1) is Some(_)
+                    && ways.came[l.0].from == NONE
+                {
+                    let times = 0;
+                    each_target(m, i, |t| if t == l { times += 1 });
+                    let asked = plan.end_of(block) is Some(_)
+                        && asks(code, usize::from(block), n) is Some(_);
+                    if times == 1 && !asked && n + 1 != away && n + 1 != back { ready(plan, k) }
+                };
+                let past = held().regs;
+                each_target(m, i, |l| ways.leaves(l, if into == Some(l) { past } else { regs }, k))
             },
             Load(_, _, _, _) | Within(_, _, _, _) => one(plan, k, i, next, false),
             _ => {
@@ -149,6 +172,34 @@ pub fn walk(m: &Mir, f: Fun, plan: &Plan) with Writes, Selects, Alloc, Panic {
                     }
                 }
             },
+        }
+    }
+}
+
+// Forgets what is in the registers that are a value's from right after instruction `n` on, whichever
+// way that goes.
+fn started(plan: &Plan, n: u32) with Writes, Panic {
+    let (all, at) = (&plan.windows.all, n * 2 + 1);
+    let k = all.partition_point(|w| w.from < at);
+    while k < all.len() && all[k].from == at {
+        let h = held();
+        hold(Held { regs: h.regs & !bit(all[k].reg), ..h });
+        k += 1
+    }
+}
+
+// Reads those from the frame.
+fn ready(plan: &Plan, n: u32) with Writes, Panic {
+    let (all, at) = (&plan.windows.all, n * 2 + 1);
+    let k = all.partition_point(|w| w.from < at);
+    while k < all.len() && all[k].from == at {
+        let w = all[k];
+        k += 1;
+        // Where another window of the value has not ended, that one's register is written, not this.
+        if plan.windows.at(w.value, n + 1) == Some(w.reg) && let Some(s) = plan.kept_of(w) {
+            restore(s);
+            let h = held();
+            hold(Held { regs: h.regs | bit(w.reg), ..h })
         }
     }
 }
