@@ -1,0 +1,88 @@
+// Decisions 10617–10619, pinned on the IR they leave (the runs are the differential's): a
+// function no call of which can return an unwind is plain and its callers test none (`step`,
+// `ladder`, and `installs`, which writes a null for its `with` body's unwind), one under a
+// catching handler keeps the flag (`risky`, `guarded`); `ladder`'s three `?` exits and its end
+// share the `destroy`s of the bindings they leave alike (9 unshared; the end's ladder joins the
+// exits'), `guarded`'s three calls that may unwind one copy of the guard destroying `a` (4
+// unshared); a block's temporaries share their stack slots.
+// Replaces tests/native.rs `unwind_shapes_and_shared_exits`.
+use std::string::{String};
+
+handler Catch for Panic -> Int {
+    raise fn panic(m: Str) {
+        event("caught");
+        -1
+    }
+}
+
+fn step(i: Int) -> Result<Int, String> with Alloc {
+    if i > 5 { Err(String::from_str("big")) } else { Ok(i +% 1) }
+}
+
+fn ladder(i: Int) -> Result<Int, String> with Alloc {
+    let a = String::from_str("a");
+    let x = step(i)?;
+    let b = String::from_str("b");
+    let y = step(x)?;
+    let c = String::from_str("c");
+    let z = step(y)?;
+    Ok(z)
+}
+
+fn risky(x: Int) -> Int with Panic {
+    if x > 100 { panic("big") } else { x +% 1 }
+}
+
+fn guarded(x: Int) -> Int with Alloc, Panic {
+    let a = String::from_str("a");
+    let u = risky(x);
+    let v = risky(u);
+    let w = risky(v);
+    u +% v +% w
+}
+
+effect Ask {
+    tail fn ask() -> Int;
+}
+
+handler Fixed for Ask {
+    tail fn ask() {
+        7
+    }
+}
+
+fn asks() -> Int with Ask {
+    ask() +% 1
+}
+
+fn installs() -> Int {
+    with Fixed { asks() }
+}
+
+fn main() -> Int with Alloc {
+    let s = match ladder(1) {
+        Ok(v) => v,
+        Err(_) => 0,
+    };
+    let t = match ladder(4) {
+        Ok(v) => v,
+        Err(_) => 100,
+    };
+    let g = with Catch { guarded(3) };
+    let h = with Catch { guarded(99) };
+    s +% t +% g +% h +% installs()
+}
+
+fn other(i: Int) -> Int {
+    let x = i;
+    let y = x;
+    let z = y;
+    x = 1;
+    y = 2;
+    z = 3;
+    i = 4;
+    x +% y +% z +% i
+}
+
+//> outcome: value 126
+//> trace: caught

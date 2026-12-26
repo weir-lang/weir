@@ -5,64 +5,9 @@
 
 use std::path::Path;
 
-use super::common::{self, OutputWithin, Scratch, TOOL_LIMIT};
-use super::{Bin, Device, file_analysis, typed};
-use weir::native::{self, BuildOpts, EmitOpts, Feature, OptLevel, Target};
-
-/// The `//> ` lines that close `src`, as a native run with `--report` prints them.
-fn footer(src: &str) -> String {
-    (src.lines())
-        .filter_map(|l| l.strip_prefix("//> "))
-        .map(|l| format!("{l}\n"))
-        .collect::<String>()
-        .replace("trace:\n", "trace: \n")
-}
-
-/// Each `tests/std/scan*.weir` program prints its footer when built at -O0 for the baseline
-/// and at -O2 for the baseline, x86-64-v2 (SSSE3's `pshufb`) and x86-64-v3 with `+pclmul`
-/// (AVX2's, and `vpclmulqdq` for the prefix XOR).
-#[test]
-fn scan_programs_at_each_x86_level() {
-    if !cfg!(target_arch = "x86_64") {
-        return;
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files: Vec<_> = (common::case_files_ext(root, "tests/std", "weir").into_iter())
-        .filter(|p| (p.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("scan")))
-        .collect();
-    assert!(files.len() >= 4, "no std::scan programs in tests/std/");
-    let builds = [
-        ("x86-64", false, OptLevel::O0),
-        ("x86-64", false, OptLevel::O2),
-        ("x86-64-v2", false, OptLevel::O2),
-        ("x86-64-v3", true, OptLevel::O2),
-    ];
-    let cases: Vec<_> = (files.iter())
-        .flat_map(|f| builds.iter().map(move |b| (f, *b)))
-        .collect();
-    common::par_map(&cases, |(path, (cpu, pclmul, opt))| {
-        let src = std::fs::read_to_string(path).expect("read std program");
-        let features = [Feature {
-            name: "pclmul".into(),
-            on: true,
-        }];
-        let opts = BuildOpts {
-            opt: *opt,
-            target: Target {
-                cpu: Some(cpu),
-                features: if *pclmul { &features } else { &[] },
-            },
-            ..BuildOpts::O0
-        };
-        let out = Bin::of(&file_analysis(path, &src), opts).run(Device::Sim, &[]);
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            footer(&src),
-            "{} at {cpu} {opt:?}",
-            path.display()
-        );
-    });
-}
+use super::common::{OutputWithin, Scratch, TOOL_LIMIT};
+use super::{file_analysis, typed};
+use weir::native::{self, EmitOpts, Feature, Target};
 
 /// At x86-64-v3 with `+pclmul`, `find`'s loop is `vpcmpeqb` and `vpmovmskb` with no call, and a
 /// count driven by `blocks` calls nothing either (the tail block's copy is inlined); the

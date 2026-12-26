@@ -92,6 +92,15 @@ pub struct Buf<T: linear>: destruct unsafe portable(T) {
     }
 }
 
+// What a full storage for `cap` elements grows to: over twice as many, and at first a cache line's half of
+// them, as most buffers that hold one hold a few, and each step on the way is an allocation and a copy.
+fn grown<T: linear>(cap: usize) -> usize {
+    let size = size_of::<T>();
+    let least = if size == 0 { 0 } else { 32 / size };
+    let more = cap.saturating_mul(2usize).saturating_add(1usize);
+    if more < least { least } else { more }
+}
+
 impl<T: linear, r> Buf<T> in r {
     /// An empty buffer with storage for `cap` elements, allocated now (`Alloc`).
     pub fn with_capacity(cap: usize) -> Buf<T> in r with Alloc in r {
@@ -119,7 +128,7 @@ impl<T: linear, r> Buf<T> in r {
     pub fn reserve(&mut self, extra: usize) with Alloc in r {
         let need = self.len.saturating_add(extra);
         if self.cap < need {
-            let doubled = self.cap.saturating_mul(2usize).saturating_add(1usize);
+            let doubled = grown::<T>(self.cap);
             let cap = if doubled < need { need } else { doubled };
             // Grown in place where the allocator can, else moved (decision 1241).
             unsafe {
@@ -767,7 +776,7 @@ impl<T: drops {Alloc}, r> Buf<T> in r {
     /// ```
     pub fn push(&mut self, x: T) with Alloc in r {
         if self.len == self.cap {
-            let cap = self.cap.saturating_mul(2usize).saturating_add(1usize);
+            let cap = grown::<T>(self.cap);
             // Grown in place where the allocator can, else moved (decision 1241). A failing
             // allocation (a fallible `Alloc`, design §1.4) leaves the buffer as it was and drops
             // `x`.

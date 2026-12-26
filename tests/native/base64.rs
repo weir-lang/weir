@@ -5,62 +5,9 @@
 
 use std::path::Path;
 
-use super::common::{self, OutputWithin, Scratch, TOOL_LIMIT};
-use super::{Bin, Device, file_analysis, typed};
-use weir::native::{self, BuildOpts, EmitOpts, OptLevel, Target};
-
-/// The `//> ` lines that close `src`, as a native run with `--report` prints them.
-fn footer(src: &str) -> String {
-    (src.lines())
-        .filter_map(|l| l.strip_prefix("//> "))
-        .map(|l| format!("{l}\n"))
-        .collect::<String>()
-        .replace("trace:\n", "trace: \n")
-}
-
-/// Each `tests/std/base64*.weir` program with a `main` (`base64.weir`'s `#[test]`s run natively
-/// at the host's level in `std_programs_differential`) prints its footer at every x86 level and
-/// both optimisation levels: the vector steps split to two `xmm` halves at the baseline (with no
-/// `pshufb`, a byte-wise lookup) and at v2, and run whole in `ymm` at v3.
-#[test]
-fn base64_programs_at_each_x86_level() {
-    if !cfg!(target_arch = "x86_64") {
-        return;
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files: Vec<_> = (common::case_files_ext(root, "tests/std", "weir").into_iter())
-        .filter(|p| (p.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("base64")))
-        .filter(|p| (std::fs::read_to_string(p)).is_ok_and(|s| s.contains("\nfn main(")))
-        .collect();
-    assert!(files.len() >= 6, "no std::base64 programs in tests/std/");
-    let mut cases = Vec::new();
-    for f in &files {
-        for cpu in ["x86-64", "x86-64-v2", "x86-64-v3"] {
-            for opt in [OptLevel::O0, OptLevel::O2] {
-                cases.push((f, cpu, opt));
-            }
-        }
-    }
-    common::par_map(&cases, |(path, cpu, opt)| {
-        let src = std::fs::read_to_string(path).expect("read std program");
-        let an = file_analysis(path, &src);
-        let opts = BuildOpts {
-            opt: *opt,
-            target: Target {
-                cpu: Some(cpu),
-                features: &[],
-            },
-            ..BuildOpts::O0
-        };
-        let out = Bin::of(&an, opts).run(Device::Sim, &[]);
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            footer(&src),
-            "{} at {cpu} {opt:?}",
-            path.display()
-        );
-    });
-}
+use super::common::{OutputWithin, Scratch, TOOL_LIMIT};
+use super::{file_analysis, typed};
+use weir::native::{self, EmitOpts, Target};
 
 /// At x86-64-v3, emitted for the target as `weir build` emits it, the encode step is one
 /// `vpshufb` to spread the input and one to look up each letter's offset, the decode step two

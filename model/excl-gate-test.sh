@@ -11,8 +11,8 @@
 # model/diff.sh.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-export weir="${CARGO_TARGET_DIR:-$root/target}/release/weir"
-export kw="$root/model/.lake/build/bin/kw" excl_inv=1
+weir=$("$root/scripts/weir.sh")
+export weir kw="$root/model/.lake/build/bin/kw" excl_inv=1
 jobs=1
 # shellcheck source=model/judge.sh
 source "$root/model/judge.sh"

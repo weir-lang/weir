@@ -574,10 +574,9 @@ fn the_differentials_hints_reach_the_ir() {
             "cl_Ord__std__cmp__Int_cmp",
             "fn_Option__copied_Int_",
             "fn_fill",
-            "fn_sift_down__std__heap_Int_",
+            "fn_BinaryHeap__std__heap__into_sorted_buf_Int_",
             "fn_Buf__std__buf__get_ref_checked_Int_",
             "drop_Buf__std__buf_Int_",
-            "fn_BinaryHeap__std__heap__with_capacity_Int_",
             "drop_BinaryHeap__std__heap_Int_",
         ],
         "{sample:#?}"

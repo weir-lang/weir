@@ -1,0 +1,48 @@
+// Tutorial lesson 13 (research/alloc-storage.md §2.5): a `realtime` function's pool over
+// `FixedBuffer` places its values in the caller's buffer, so it performs no runtime allocation:
+// alone, the run allocates nothing; under `Counted`, only `main`'s own box.
+// Replaces tests/native.rs `realtime_fixed_buffer_allocates_nothing`.
+use std::alloc::{FixedBuffer};
+
+struct Voice: forget {
+    id: Int,
+}
+
+fn audio(buf: &mut [u8]) -> Int within realtime with Process {
+    with pool = FixedBuffer(buf, 0) {
+        let a = new[pool] Voice { id: 1 };
+        let b = new[pool] Voice { id: 2 };
+        event("two voices");
+        let n = b.id;
+        forget a;
+        forget b;
+        n
+    }
+}
+
+handler Counted for Alloc in up with up: Alloc {
+    fn alloc(l: Layout) {
+        event("heap alloc");
+        up.alloc(l)
+    }
+    fn free(p: Mem) {
+        event("heap free");
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+fn main() -> Int with Alloc, Process {
+    with h = Counted {
+        let tag = new[h] Voice { id: 10 };
+        let buf = [0u8; 16];
+        let n = audio(&mut buf);
+        destroy tag;
+        n
+    }
+}
+
+//> outcome: value 2
+//> trace: heap alloc, two voices, heap free

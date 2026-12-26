@@ -837,10 +837,12 @@ static int fs_beneath(int dir, const char *path, int64_t flags, uint64_t mode) {
   how.flags = (uint64_t)flags;
   how.mode = mode;
   how.resolve = RESOLVE_BENEATH;
-  for (;;) {
+  /* EAGAIN: the kernel gives up on a `..` while anything anywhere is renamed. It may also say so of
+   * a file a lease holds, which stays so. */
+  for (int again = 0;;) {
     long r = syscall(SYS_openat2, dir, path, &how, sizeof how);
     if (r >= 0) return (int)r;
-    if (errno != EINTR) return -1;
+    if (errno != EINTR && (errno != EAGAIN || again++ >= 1000)) return -1;
   }
 }
 #else

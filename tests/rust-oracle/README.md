@@ -11,7 +11,8 @@ the path and commit identify it.
 `scripts/rust_oracle.py check` judges every file with `weir check`, then `weir run` and
 `weir explore` (checked when accepted, `--unchecked` when rejected), and classes it against Rust's
 verdict; `expected.tsv` pins each file's class and rules, and `tests/rust_oracle.rs` fails when one
-moves. `skipped.tsv` lists every source test with no translation and its reason. The classes and
+moves. `self.tsv` holds the rows that the checker written in Weir has otherwise, which its gate reads
+over those (`selfhost/gate/oracle.weir`). `skipped.tsv` lists every source test with no translation and its reason. The classes and
 findings: docs/research/rust-oracle.md.
 
 Licence: the Rust tests these programs translate are © the Rust Project Developers, dual-licensed

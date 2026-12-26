@@ -1,0 +1,593 @@
+// Floats read and written, judged by whole numbers as long as they need: a text reads as the float
+// closest to it, the even one of two; a float is written in as few digits as read back as it, the
+// closest of those, the even one of two; and JSON's numbers are the same. No other library is asked.
+//
+//   float_exact [HOW MANY [SEED]]    that many texts, 20 of them if not said
+//   float_exact tables               the tables at the end of std/bytes.weir, as they are there
+//
+// Replaces tests/floats.rs `large_differential_native` (tests/cases/native/floats.case asks for more, and for the tables).
+use std::buf::{Buf};
+use std::bytes::{parse_f32, parse_f64, parse_u64};
+use std::cmp::{Order};
+use std::codec::{from_json};
+use std::env::{arg};
+use std::string::{String, print, println, put_f32, put_f64};
+
+// A whole number of any length, its lowest word first and its highest not 0.
+struct Big {
+    words: Buf<u32>,
+}
+
+impl Big {
+    fn of(n: u64) -> Big with Alloc {
+        let b = Big { words: Buf::new() };
+        b.words.push(n.wrap::<u32>());
+        b.words.push((n >> 32).wrap::<u32>());
+        b.trim();
+        b
+    }
+
+    fn trim(&mut self) {
+        while self.words.last() is Some(&0) {
+            let _ = self.words.pop();
+        }
+    }
+
+    fn times(&mut self, n: u32) with Alloc {
+        let carry = 0u64;
+        for w in &mut self.words {
+            let p = u64::from(*w) *% u64::from(n) +% carry;
+            *w = p.wrap::<u32>();
+            carry = p >> 32
+        };
+        if carry != 0 { self.words.push(carry.wrap::<u32>()) };
+        self.trim()
+    }
+
+    // Times `5^n`.
+    fn fives(&mut self, n: u32) with Alloc {
+        for _ in 0..n / 13 { self.times(1_220_703_125) };
+        for _ in 0..n % 13 { self.times(5) }
+    }
+
+    fn tens(&mut self, n: u32) with Alloc, Panic {
+        self.fives(n);
+        self.twos(n)
+    }
+
+    // Times `2^n`.
+    fn twos(&mut self, n: u32) with Alloc, Panic {
+        self.times(1 << (n % 32));
+        if self.words.is_empty() { return };
+        let to: Buf<u32> = Buf::new();
+        to.resize((n / 32).wrap::<usize>(), 0);
+        to.extend_from_slice(&self.words);
+        self.words = to
+    }
+
+    fn bits(&self) -> u32 {
+        match self.words.last() {
+            Some(w) => (self.words.len().wrap::<u32>() *% 32) -% w.leading_zeros().wrap::<u32>(),
+            None => 0,
+        }
+    }
+
+    // The `k`th word, 0 past the last.
+    fn word(&self, k: usize) -> u64 {
+        if k < self.words.len() { u64::from(self.words[k]) } else { 0 }
+    }
+
+    fn bit(&self, at: u32) -> u32 {
+        (self.word((at / 32).wrap::<usize>()) >> u64::from(at % 32)).wrap::<u32>() & 1
+    }
+
+    // The `n` bits from the `at`th on, up to 64.
+    fn part(&self, at: u32, n: u32) -> u64 with Panic {
+        let v = 0u64;
+        for k in 0..n { v = v | u64::from(self.bit(at + k)) << k };
+        v
+    }
+
+    fn against(&self, o: &Big) -> Order with Panic {
+        let (n, m) = (self.words.len(), o.words.len());
+        if n != m { return n.cmp(&m) };
+        for k in (0..n).iter().rev() {
+            if self.words[k] != o.words[k] { return self.words[k].cmp(&o.words[k]) }
+        };
+        Order::Equal
+    }
+
+    fn less(&mut self, o: &Big) with Panic {
+        let owed = 0u64;
+        for w in &mut self.words, k in 0usize.. {
+            let d = u64::from(*w) -% o.word(k) -% owed;
+            *w = d.wrap::<u32>();
+            owed = d >> 63
+        };
+        self.trim()
+    }
+
+    fn decimal(&self) -> Buf<u8> with Alloc, Panic {
+        let left = Big { words: self.words.clone() };
+        let out: Buf<u8> = Buf::new();
+        while !left.words.is_empty() {
+            let rest = 0u64;
+            for k in (0..left.words.len()).iter().rev() {
+                let v = rest << 32 | left.word(k);
+                left.words[k] = (v / 10).wrap::<u32>();
+                rest = v % 10
+            };
+            out.push(b'0' + rest.wrap::<u8>());
+            left.trim()
+        };
+        if out.is_empty() { out.push(b'0') };
+        out.reverse();
+        out
+    }
+}
+
+// `n * 10^p`, over a whole number.
+struct Part {
+    above: Big,
+    below: Big,
+}
+
+impl Part {
+    fn of(n: Big, p: i32) -> Part with Alloc, Panic {
+        let (above, below) = (n, Big::of(1));
+        if p < 0 { below.tens(p.unsigned_abs()) } else { above.tens(p.unsigned_abs()) };
+        Part { above, below }
+    }
+
+    // It against `m * 2^e`.
+    fn against(&self, m: u64, e: i32) -> Order with Alloc, Panic {
+        let (a, b) = (Big { words: self.above.words.clone() }, Big::of(m));
+        let n = Big { words: self.below.words.clone() };
+        // A product of two long numbers is none here: `m` is of two words.
+        let high = Big { words: n.words.clone() };
+        n.times(m.wrap::<u32>());
+        high.times((m >> 32).wrap::<u32>());
+        high.twos(32);
+        b.words = Buf::new();
+        let carry = 0u64;
+        for k in 0..n.words.len().max(high.words.len()) {
+            let s = n.word(k) + high.word(k) + carry;
+            b.words.push(s.wrap::<u32>());
+            carry = s >> 32
+        };
+        b.words.push(carry.wrap::<u32>());
+        b.trim();
+        if e < 0 { a.twos(e.unsigned_abs()) } else { b.twos(e.unsigned_abs()) };
+        a.against(&b)
+    }
+}
+
+// A kind of float: its fraction's bits, the exponent of its least, and where its texts are plain.
+struct Kind: forget copy {
+    fraction: u32,
+    least: i32,
+    most: u64,
+    plain: (i32, i32),
+}
+
+const WIDE: Kind = Kind { fraction: 52, least: -1074, most: 0x7FF, plain: (-4, 16) };
+
+const NARROW: Kind = Kind { fraction: 23, least: -149, most: 0xFF, plain: (-5, 13) };
+
+impl Kind {
+    // Whether the float of `bits`, which is no NaN and has no sign, is the closest to `x`.
+    fn is_closest(self, x: &Part, bits: u64) -> Bool with Alloc, Panic {
+        let (above, f) = (bits >> self.fraction, bits & ((1 << self.fraction) - 1));
+        let hidden = 1u64 << self.fraction;
+        let (m, e) = if above == 0 {
+            (f, self.least)
+        } else {
+            (f | hidden, self.least + above.wrap::<i32>() - 1)
+        };
+        let is_even = m % 2 == 0;
+        if above < self.most {
+            match x.against(2 * m + 1, e - 1) {
+                Less => (),
+                Equal => if !is_even { return false },
+                Greater => return false,
+            }
+        };
+        if m == 0 { return true };
+        // The one below is half as far from the least of its exponent.
+        let low = if f == 0 && above > 1 {
+            x.against(4 * m - 1, e - 2)
+        } else {
+            x.against(2 * m - 1, e - 1)
+        };
+        match low {
+            Greater => true,
+            Equal => is_even,
+            Less => false,
+        }
+    }
+
+    fn reads(self, d: u64, p: i32, bits: u64) -> Bool with Alloc, Panic {
+        self.is_closest(&Part::of(Big::of(d), p), bits)
+    }
+
+    // Whether `text` is how the float of `bits`, finite and with no sign, is written.
+    fn is_written(self, text: &[u8], bits: u64) -> Bool with Alloc, Panic {
+        let Some(t) = Text::of(text) else { return false };
+        if bits == 0 { return text == b"0.0" };
+        let p = t.power;
+        let Ok(d) = parse_u64(&t.digits) else { return false };
+        while d % 10 == 0 {
+            if d == 0 { return false };
+            d = d / 10;
+            p += 1
+        };
+        let n = 0i32;
+        let left = d;
+        while left != 0 {
+            left = left / 10;
+            n += 1
+        };
+        // Where its first digit stands says how it is laid out.
+        let (lo, hi) = self.plain;
+        let at = p + n;
+        if (lo <= at && at <= hi) != !text.contains(&b'e') { return false };
+        if !self.reads(d, p, bits) { return false };
+        if n > 1 && (self.reads(d / 10, p + 1, bits) || self.reads(d / 10 + 1, p + 1, bits)) {
+            return false
+        };
+        self.is_nearer(d, p, bits, d - 1, 2 * d - 1, Greater)
+            && self.is_nearer(d, p, bits, d + 1, 2 * d + 1, Less)
+    }
+
+    // Whether `d * 10^p` is as good for the float as its neighbour `o * 10^p`, halfway to which is
+    // `twice / 2 * 10^p`: the halfway point past the float is `beyond` it.
+    fn is_nearer(self, d: u64, p: i32, bits: u64, o: u64, twice: u64, beyond: Order) -> Bool with
+        Alloc,
+        Panic,
+    {
+        let (above, f) = (bits >> self.fraction, bits & ((1 << self.fraction) - 1));
+        let (m, e) = if above == 0 {
+            (f, self.least)
+        } else {
+            (f | 1 << self.fraction, self.least + above.wrap::<i32>() - 1)
+        };
+        let half = Part::of(Big::of(twice), p).against(m, e + 1);
+        let is_worse = half == beyond || half == Order::Equal && d % 2 == 1;
+        !is_worse || !self.reads(o, p, bits)
+    }
+}
+
+// A decimal's digits as one whole number, and the power of ten it is times.
+struct Text {
+    digits: Buf<u8>,
+    power: i32,
+}
+
+impl Text {
+    fn of(t: &[u8]) -> Option<Text> with Alloc, Panic {
+        let digits: Buf<u8> = Buf::new();
+        let (power, k) = (0i32, 0usize);
+        let is_past = false;
+        while k < t.len() && t[k] != b'e' {
+            match t[k] {
+                b'.' => is_past = true,
+                c @ b'0'..=b'9' => {
+                    digits.push(c);
+                    if is_past { power -= 1 }
+                },
+                _ => return None,
+            };
+            k += 1
+        };
+        if k < t.len() {
+            let is_below = t.get(k + 1) is Some(&b'-');
+            let n = parse_u64(&t[k + (if is_below { 2 } else { 1 })..]).ok()?.wrap::<i32>();
+            power = if is_below { power - n } else { power + n }
+        };
+        Some(Text { digits, power })
+    }
+
+    fn value(&self) -> Big with Alloc, Panic {
+        let b = Big::of(0);
+        for c in &self.digits {
+            b.times(10);
+            let one = Big::of(u64::from(*c - b'0'));
+            if one.words.is_empty() { continue };
+            if b.words.is_empty() {
+                b = one;
+                continue
+            };
+            let carry = one.words[0];
+            for w in &mut b.words {
+                let s = u64::from(*w) + u64::from(carry);
+                *w = s.wrap::<u32>();
+                carry = (s >> 32).wrap::<u32>()
+            };
+            if carry != 0 { b.words.push(carry) }
+        };
+        b
+    }
+}
+
+struct Draws {
+    at: u64,
+}
+
+impl Draws {
+    fn next(&mut self) -> u64 {
+        self.at = self.at +% 0x9E37_79B9_7F4A_7C15;
+        let z = self.at;
+        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 with Panic {
+        self.next() % n
+    }
+
+    // A text with no sign: digits and a power, a float's own, or halfway between two.
+    fn text(&mut self) -> Buf<u8> with Alloc, Panic {
+        let t: Buf<u8> = Buf::new();
+        match self.below(4) {
+            0 => {
+                let n = self.below(25) + 1;
+                let dot = self.below(n + 4);
+                t.push(b'0' + self.below(10).wrap::<u8>());
+                if t[0] == b'0' && dot != 0 { t.push(b'.') };
+                for k in 1..n {
+                    if k == dot && !t.contains(&b'.') { t.push(b'.') };
+                    t.push(b'0' + self.below(10).wrap::<u8>())
+                };
+                if t.last() is Some(&b'.') { t.push(b'5') };
+                if self.below(2) == 0 {
+                    let s: String = String::from_fmt(f"{self.below(340)}");
+                    t.extend_from_slice(if self.below(2) == 0 { b"e-" } else { b"e" });
+                    t.extend_from_slice(s.as_bytes())
+                }
+            },
+            1 => {
+                let b = [0u8; 32];
+                let v = f64::from_bits(self.next() >> 1);
+                if v - v != 0.0 { v = 1.5 };
+                let n = put_f64(&mut b, 0, v);
+                t.extend_from_slice(&b[..n])
+            },
+            2 => {
+                let b = [0u8; 32];
+                let v = f32::from_bits((self.next() >> 33).wrap::<u32>());
+                if v - v != 0.0f32 { v = 1.5f32 };
+                let n = put_f32(&mut b, 0, v);
+                t.extend_from_slice(&b[..n])
+            },
+            // `m + 1/2` of a unit, exact or off by its last digit.
+            _ => {
+                let is_wide = self.below(2) == 0;
+                let m = if is_wide { self.next() >> 11 } else { self.next() >> 40 };
+                let e = self.below(120).wrap::<i32>() - 60;
+                let b = Big::of(2 * m + 1);
+                if e >= 0 {
+                    b.twos(e.unsigned_abs());
+                    t.extend_from_slice(&b.decimal())
+                } else {
+                    b.fives(e.unsigned_abs());
+                    t.extend_from_slice(&b.decimal());
+                    let s: String = String::from_fmt(f"e{e}");
+                    match self.below(3) {
+                        0 => (),
+                        1 => {
+                            t.push(b'1');
+                            s = String::from_fmt(f"e{e - 1}")
+                        },
+                        _ => if let Some(c) = t.last_mut() { if *c > b'0' { *c -= 1 } },
+                    };
+                    t.extend_from_slice(s.as_bytes())
+                }
+            },
+        };
+        t
+    }
+}
+
+// What is wrong of the floats a text is read as.
+fn wrong(text: &[u8]) -> Option<Str> with Alloc, Panic {
+    let Some(t) = Text::of(text) else { return Some("the test's own text") };
+    let x = Part::of(t.value(), t.power);
+    let Ok(v) = parse_f64(text) else { return Some("no f64") };
+    let bits = v.to_bits();
+    if !WIDE.is_closest(&x, bits) { return Some("another f64 is closer") };
+    let b = [0u8; 32];
+    if v - v == 0.0 {
+        let n = put_f64(&mut b, 0, v);
+        if !WIDE.is_written(&b[..n], bits) { return Some("the f64 is written otherwise") }
+    };
+    let Ok(w) = parse_f32(text) else { return Some("no f32") };
+    let low = u64::from(w.to_bits());
+    if !NARROW.is_closest(&x, low) { return Some("another f32 is closer") };
+    if w - w == 0.0f32 {
+        let n = put_f32(&mut b, 0, w);
+        if !NARROW.is_written(&b[..n], low) { return Some("the f32 is written otherwise") }
+    };
+    // JSON has no number that starts with a 0 and has another digit after it.
+    let is_json = !(text[0] == b'0' && text.len() > 1 && text[1] is b'0'..=b'9');
+    match from_json::<f64>(text) {
+        Ok(j) => if !is_json || j.to_bits() != bits { return Some("JSON's f64") },
+        Err(_) => if is_json && v - v == 0.0 { return Some("JSON has no f64") },
+    };
+    if text.iter().all(|c| *c is b'0'..=b'9') {
+        let whole = t.value();
+        let want = if is_json && whole.bits() <= 64 { Some(whole.part(0, 64)) } else { None };
+        if from_json::<u64>(text).ok() != want { return Some("JSON's u64") };
+        let want = if let Some(n) = want { i64::try_from(n) } else { None };
+        if from_json::<i64>(text).ok() != want { return Some("JSON's i64") }
+    };
+    None
+}
+
+const EDGES: [&[u8]; 24] = [
+    b"0",
+    b"0e999",
+    b"1e308",
+    b"1e309",
+    b"1e23",
+    b"9007199254740993",
+    b"1.7976931348623157e308",
+    b"1.7976931348623158e308",
+    b"1.7976931348623159e308",
+    b"2.2250738585072011e-308",
+    b"2.2250738585072014e-308",
+    b"4.9406564584124654e-324",
+    b"2.4703282292062327e-324",
+    b"2.4703282292062328e-324",
+    b"3.4028235677973366e38",
+    b"3.4028236e38",
+    b"1.4e-45",
+    b"7.1e-46",
+    b"8.589973e9",
+    b"18446744073709551615",
+    b"18446744073709551616",
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"123456789012345678901234567890",
+];
+
+// The float whose text is each, as `ryu` lays them out.
+const LAID: [&[u8]; 10] = [
+    b"0.0",
+    b"1.0",
+    b"0.3",
+    b"1e16",
+    b"1000000000000000.0",
+    b"0.00001",
+    b"1e-6",
+    b"1.5e-7",
+    b"5e-324",
+    b"1.7976931348623157e308",
+];
+
+fn is_laid(text: &[u8]) -> Bool with Panic {
+    let b = [0u8; 32];
+    let Ok(v) = parse_f64(text) else { return false };
+    let n = put_f64(&mut b, 0, v);
+    &b[..n] == text
+}
+
+// The top 128 bits of `5^q`, rounded up where that is a fraction.
+fn power(q: i32) -> (u64, u64) with Alloc, Panic {
+    let p = Big::of(1);
+    p.fives(q.unsigned_abs());
+    let n = p.bits();
+    if q >= 0 {
+        if n < 128 {
+            p.twos(128 - n);
+            n = 128
+        };
+        return (p.part(n - 64, 64), p.part(n - 128, 64))
+    };
+    // `2^b / 5^|q|`, a bit at a time.
+    let b = if q >= -27 { n + 127 } else { 2 * n + 128 };
+    let (rest, got) = (Big::of(1), Big::of(0));
+    got.words.resize((b / 32 + 1).wrap::<usize>(), 0);
+    for k in (0..b).iter().rev() {
+        rest.times(2);
+        if rest.against(&p) != Order::Less {
+            rest.less(&p);
+            got.words[(k / 32).wrap::<usize>()] |= 1 << (k % 32)
+        }
+    };
+    // One more, which carries no further than its first word that is not full.
+    for w in &mut got.words {
+        *w = *w +% 1;
+        if *w != 0 { break }
+    };
+    got.trim();
+    let n = got.bits();
+    (got.part(n - 64, 64), got.part(n - 128, 64))
+}
+
+fn put_table(name: Str, note: Str, b: &[u8]) with Stdout, Alloc {
+    print(f"\n// {note}\nfn {name}() -> &[u8] {{\n    b\"");
+    let s: Buf<u8> = Buf::new();
+    for &c in b {
+        if c >= b' ' && c <= b'~' && c != b'"' && c != b'\\' {
+            s.push(c)
+        } else {
+            let one: String = String::from_fmt(f"\\x{c:02x}");
+            s.extend_from_slice(one.as_bytes())
+        }
+    };
+    Stdout.write_bytes(&s);
+    Stdout.write("\"\n}\n")
+}
+
+fn push_le(to: &mut Buf<u8>, v: u64, bytes: u64) with Alloc, Panic {
+    for k in 0..bytes { to.push((v >> (8 * k)).wrap::<u8>()) }
+}
+
+fn put_tables() with Stdout, Alloc, Panic {
+    let t: Buf<u8> = Buf::new();
+    for q in -342i32..309 {
+        let (high, low) = power(q);
+        push_le(&mut t, high, 8);
+        push_le(&mut t, low, 8)
+    };
+    put_table(
+        "pow5_table",
+        "The top 128 bits of `5^q` for `q` in `-342..=308`, 16 bytes each: high word, low word.",
+        &t,
+    );
+    let (digits, shifts): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    push_le(&mut shifts, 0, 2);
+    let (five, two) = (Big::of(1), Big::of(1));
+    for s in 1u32..65 {
+        five.times(5);
+        two.times(2);
+        let at = digits.len();
+        if s <= 60 {
+            at |= two.decimal().len() << 11;
+            digits.extend_from_slice(&five.decimal())
+        };
+        push_le(&mut shifts, u64::from(at), 2)
+    };
+    put_table(
+        "shift_table",
+        "For each shift `s < 65`, `2^s`'s digit count << 11 | where `5^s` starts in `pow5_digits`.",
+        &shifts,
+    );
+    put_table(
+        "pow5_digits",
+        "The decimal digits of `5^1`, `5^2`, … `5^60`, one after another.",
+        &digits,
+    )
+}
+
+// How many texts are read or written wrong, each printed.
+fn main() -> usize with Env, Stdout, Alloc, Panic {
+    let first = arg(0);
+    if let Some(a) = &first {
+        if a.as_bytes() == b"tables" {
+            put_tables();
+            return 0
+        }
+    };
+    let number = |a: Option<Buf<u8>>, or: u64| match a {
+        Some(a) => parse_u64(&a).ok() ?? or,
+        None => or,
+    };
+    let draws = Draws { at: number(arg(1), 1) };
+    let bad = 0usize;
+    let judge = |t: &[u8]| {
+        if let Some(why) = wrong(t) {
+            let s: String = String::from_utf8_lossy(t);
+            println(f"{s}: {why}");
+            bad += 1
+        }
+    };
+    for t in EDGES { judge(t) };
+    for _ in 0..number(first, 20) { judge(&draws.text()) };
+    for t in LAID { if !is_laid(t) { bad += 1 } };
+    bad
+}
+
+//> outcome: value 0
+//> trace:

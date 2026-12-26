@@ -42,11 +42,8 @@ jobs=${MODEL_MATRICES_JOBS:-$(nproc)}
 source "$root/model/judge.sh"
 
 (cd "$root/model" && lake build kw)
-(cd "$root" && RUSTC_WRAPPER= cargo build --release --quiet)
-
-export weir="${CARGO_TARGET_DIR:-$root/target}/release/weir"
-[[ -x $weir ]] || { echo "model-matrices-diff: no weir binary at $weir" >&2; exit 1; }
-export kw="$root/model/.lake/build/bin/kw" excl_inv=1
+weir=$("$root/scripts/weir.sh")
+export weir kw="$root/model/.lake/build/bin/kw" excl_inv=1
 out="$root/target/model-matrices"
 emit="$out/emit"
 pin="$root/model/matrix-disagreements.txt"

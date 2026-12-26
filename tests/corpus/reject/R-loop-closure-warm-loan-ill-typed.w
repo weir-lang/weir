@@ -4,7 +4,7 @@
 //~ ERROR R-Loan @15
 //~ ERROR W-Type @15
 //~ ERROR W-Type @21
-//~ ERROR R-Escape @26
+//~ ERROR R-Escape @21
 fn main() -> Int {
     let n = 0;
     loop {

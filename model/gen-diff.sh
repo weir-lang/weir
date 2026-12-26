@@ -28,12 +28,10 @@ chunk=${GEN_DIFF_CHUNK:-50000}
 source "$root/model/judge.sh"
 
 (cd "$root/model" && lake build kw)
-(cd "$root" && RUSTC_WRAPPER= cargo build --release --quiet)
 [[ -n ${GEN_DIFF_DIR:-} ]] || (cd "$root" && RUSTC_WRAPPER= cargo test --release --quiet --test generate --no-run)
 
-export weir="${CARGO_TARGET_DIR:-$root/target}/release/weir"
-[[ -x $weir ]] || { echo "gen-diff: no weir binary at $weir" >&2; exit 1; }
-export kw="$root/model/.lake/build/bin/kw"
+weir=$("$root/scripts/weir.sh")
+export weir kw="$root/model/.lake/build/bin/kw"
 keep="$root/target/gen-diff-disagreements"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

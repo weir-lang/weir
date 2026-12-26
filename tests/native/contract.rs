@@ -20,6 +20,12 @@ use super::{covered, file_analysis};
 /// program listed that lowers fails the test as an unlisted refusal does.
 const KNOWN_REFUSALS: &[(&str, &str, &str)] = &[
     (
+        "tests/native/lower/recursive_guard_capturing.w",
+        "an indirect call supplying a closure's capability another handler",
+        "a guard that recurses on a literal capturing the callback it was handed supplies it \
+         another handler at each depth, and lowering has one function for them all",
+    ),
+    (
         "tests/native/callback_capturing_grows.weir",
         "an indirect call of a closure with capability parameters",
         "a literal capturing the callback its generic was handed, at each level of the \

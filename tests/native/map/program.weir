@@ -1,0 +1,56 @@
+// Replaces tests/native/map.rs `PROGRAM`.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::io::{read_line};
+use std::string::{print};
+
+// Maps `f.txt`, says so by making `ready` (the interpreter prints only at the end) and waits for
+// a line, while the test truncates and rewrites the file; then prints the view, rewrites the file
+// itself and prints the view and the file.
+fn kept(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
+    let m = dir.map(b"f.txt")?;
+    dir.write_all(b"ready", b"")?;
+    Stdout.write("mapped\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    Stdout.write_bytes(m.bytes());
+    dir.write_all(b"f.txt", b"own\n")?;
+    Stdout.write_bytes(m.bytes());
+    Stdout.write_bytes(dir.read_all(b"f.txt")?.as_bytes());
+    Ok(())
+}
+
+// What `map` answers for `path`.
+fn said(dir: &Dir, what: Str, path: &[u8]) with Fs, Stdout {
+    match dir.map(path) {
+        Ok(_) => print(f"{what}: mapped\n"),
+        Err(e) => print(f"{what}: {e}\n"),
+    }
+}
+
+fn main() -> Int with Sys, Stdin, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                if let Err(e) = kept(&dir) { print(f"refused: {e}\n") };
+                match dir.create(b"w.txt") {
+                    Ok(w) => {
+                        said(&dir, "open for writing", b"w.txt");
+                        let _ = w.close();
+                    },
+                    Err(_) => Stdout.write("no w.txt\n"),
+                };
+                said(&dir, "a directory", b".");
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+
+//> refused: No such file or directory
+//> open for writing: mapped
+//> a directory: Is a directory
+//> outcome: value 0
+//> trace:

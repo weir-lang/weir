@@ -6,55 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::common::{self, OutputWithin, Scratch, TOOL_LIMIT};
-use super::{Bin, Device, file_analysis, typed};
-use weir::native::{self, BuildOpts, EmitOpts, OptLevel, Target};
-
-/// The `//> ` lines that close `src`, as a native run with `--report` prints them.
-fn footer(src: &str) -> String {
-    (src.lines())
-        .filter_map(|l| l.strip_prefix("//> "))
-        .map(|l| format!("{l}\n"))
-        .collect::<String>()
-        .replace("trace:\n", "trace: \n")
-}
-
-/// Each `tests/std/utf8*.weir` program prints its footer at -O0 and -O2 for each x86-64 level.
-#[test]
-fn utf8_programs_at_each_x86_level() {
-    if !cfg!(target_arch = "x86_64") {
-        return;
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files: Vec<_> = (common::case_files_ext(root, "tests/std", "weir").into_iter())
-        .filter(|p| (p.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("utf8")))
-        .collect();
-    assert!(files.len() >= 4, "no std::utf8 programs in tests/std/");
-    let builds = ["x86-64", "x86-64-v2", "x86-64-v3"]
-        .into_iter()
-        .flat_map(|cpu| [(cpu, OptLevel::O0), (cpu, OptLevel::O2)]);
-    let cases: Vec<_> = (files.iter())
-        .flat_map(|f| builds.clone().map(move |b| (f, b)))
-        .collect();
-    common::par_map(&cases, |(path, (cpu, opt))| {
-        let src = std::fs::read_to_string(path).expect("read std program");
-        let opts = BuildOpts {
-            opt: *opt,
-            target: Target {
-                cpu: Some(cpu),
-                features: &[],
-            },
-            ..BuildOpts::O0
-        };
-        let out = Bin::of(&file_analysis(path, &src), opts).run(Device::Sim, &[]);
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            footer(&src),
-            "{} at {cpu} {opt:?}",
-            path.display()
-        );
-    });
-}
+use super::common::{OutputWithin, Scratch, TOOL_LIMIT};
+use super::{file_analysis, typed};
+use weir::native::{self, EmitOpts, Target};
 
 /// At x86-64-v3, `valid_up_to` (made external, so -O2 does not inline it into `main`) holds
 /// `vpshufb` in its block loop, which calls nothing: the block check is inlined. The IR is

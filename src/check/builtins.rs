@@ -532,7 +532,31 @@ impl<'p> Checker<'p> {
             let loans = self.entry_check(ctx, flow, &entry, &[], false, (span, how));
             e.loans.join(loans);
         }
+        self.backings_write(ctx, flow, origins, span);
         e
+    }
+
+    /// What the clauses of the backings of the owners a value holding `origins` is, holds or
+    /// borrows write, written here as a perform on each writes it (`enter_op`): beside what runs
+    /// beside it, ending the variants and forgetting the facts it may change. One not in view
+    /// may write any storage a handle reaches.
+    fn backings_write(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        origins: &BTreeSet<usize>,
+        span: Span,
+    ) {
+        let carried = self.carried(ctx, flow, origins);
+        let unseen = carried.unseen.is_some();
+        let nodes: Vec<usize> = carried.known.iter().filter_map(|b| b.node).collect();
+        for &n in &nodes {
+            self.run_writes(ctx, flow, n, Some((&[], None)), span);
+        }
+        self.forget_ran(ctx, flow, &nodes);
+        if unseen {
+            self.forget_unknown_writes(ctx, flow);
+        }
     }
 
     /// `enter_backings` but for the R-Loan check, which a call or perform makes once with
@@ -611,6 +635,27 @@ impl<'p> Checker<'p> {
             }
         }
         here
+    }
+
+    /// What that code writes entering them (`backings_write`), written where the call forgets
+    /// what its callee writes: past the callee's entry facts, before its result facts. A
+    /// `with`'s clauses write theirs where they run, through the instance's node. An argument
+    /// whose own type may carry none (a generic callee's `T`, here handle-free) brings none.
+    pub(super) fn arg_backings_write(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        entered: &[usize],
+        (_, tys, origins): ArgParts,
+        span: Span,
+    ) {
+        for &i in entered {
+            if let (Some(t), Some(o)) = (tys.get(i), origins.get(i))
+                && self.idx.may_carry(t)
+            {
+                self.backings_write(ctx, flow, o, span);
+            }
+        }
     }
 
     /// R-FrameAlloc: a frame chunk is taken where no rule charges an A edge (a call's or a

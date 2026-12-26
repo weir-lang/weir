@@ -1989,6 +1989,89 @@ impl<'p> Checker<'p> {
         (msg, owned)
     }
 
+    /// R-Store clause 17: the clauses of the capabilities `caps` a point hands code (a call, a
+    /// perform, a `with`, a destruction), and of the instances they may run, may store what their
+    /// handlers' fields borrow, and what the capabilities their handlers were given lend them,
+    /// into each mutex payload that `origins`, of values of the types
+    /// `tys`, or another of `caps` reaches: whatever the types the code between names them by,
+    /// since a type parameter hides the `Mutex` and the clause, whose instance fixes it, sees it.
+    pub(super) fn clauses_store(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (tys, origins): (&[Ty], &[BTreeSet<usize>]),
+        caps: &[CapInfo],
+        span: Span,
+    ) {
+        let run = |c: &CapInfo| caps.iter().any(|k| k.reach.contains_key(&c.uid));
+        let mut instances: BTreeMap<usize, &CapInfo> = caps.iter().map(|c| (c.uid, c)).collect();
+        instances.extend(
+            (ctx.scope_caps())
+                .filter(|(_, c)| run(c))
+                .map(|(_, c)| (c.uid, c)),
+        );
+        // An instance depends on those it was given, which no field of it borrows.
+        let given: BTreeSet<usize> = (instances.values())
+            .filter(|c| run(c))
+            .filter_map(|c| c.node)
+            .collect();
+        let stores: Vec<(usize, BTreeSet<usize>)> = (instances.values())
+            .filter(|c| self.op_locks(&c.sig.effect, &c.sig.args))
+            .filter_map(|c| {
+                let borrowed =
+                    (flow.origins(c.node?).iter().copied()).filter(|o| !given.contains(o));
+                let mut held: BTreeSet<usize> = borrowed.collect();
+                for (_, r) in (instances.iter()).filter(|(uid, _)| c.reach.contains_key(uid)) {
+                    held.extend(self.lent_by(ctx, flow, r));
+                }
+                (!held.is_empty()).then_some((c.uid, held))
+            })
+            .collect();
+        let holders = vec![Landed::new(); tys.len()];
+        let lent = vec![None; tys.len()];
+        let parts = (tys, &holders[..], origins, &lent[..]);
+        let handed = vec![BTreeSet::new(); tys.len()];
+        for (uid, stored) in stores {
+            // What it lends itself its `with` and its own clauses' check land there.
+            let others: Vec<CapInfo> = caps.iter().filter(|c| c.uid != uid).cloned().collect();
+            let landing = (&others[..], true, &BTreeMap::new());
+            self.write_back_owned(ctx, flow, parts, (&handed, &stored), &[], landing, span);
+        }
+    }
+
+    /// What the ops of capability `c` may hand code that performs them: of its state, of what its
+    /// handler's fields borrow and of what it was given (`declared_result`).
+    fn lent_by(&self, ctx: &Ctx, flow: &Flow, c: &CapInfo) -> BTreeSet<usize> {
+        let trait_row = (self.idx.is_trait_effect(&c.sig.effect)).then_some(&c.sig.row);
+        let Some(e) = self.idx.effect_decl(&c.sig.effect) else {
+            return BTreeSet::new();
+        };
+        (e.ops.iter())
+            .filter_map(|o| self.op_subst(&c.sig.effect, &c.sig.args, &o.name))
+            .flat_map(|d| {
+                let provider = match &c.results {
+                    Some(m) => OpProvider::Known(m),
+                    None => OpProvider::Any(trait_row),
+                };
+                ctx.op_deps(flow, c, self.declared_result(provider, &c.sig.effect, &d))
+            })
+            .collect()
+    }
+
+    /// Whether an op of `effect` at `args` hands its clause a `Mutex` whose payload can hold a
+    /// borrow: only then may the clause store one there.
+    fn op_locks(&self, effect: &str, args: &[Ty]) -> bool {
+        (self.idx.effect_decl(effect)).is_some_and(|e| {
+            (e.ops.iter())
+                .filter_map(|o| self.op_subst(effect, args, &o.name))
+                .flat_map(|d| d.params)
+                .any(|p| {
+                    (self.holder_positions(&p.ty).list.iter())
+                        .any(|h| h.kind == PosKind::Lock && self.carries_borrow(&h.ty))
+                })
+        })
+    }
+
     /// R-Store across a call, at an op's `&mut` arguments: `write_back_owned` handing no
     /// owners and supplying no capability.
     fn write_back(
@@ -2418,8 +2501,14 @@ impl<'p> Checker<'p> {
             // or an argument is handed only as above.
             let supplied = |o: &usize| own.iter().any(|(s, _)| s.contains(o));
             let mine = &own[*k].0;
-            let kept: BTreeSet<usize> = (reached.iter().copied().filter(|o| !supplied(o)))
-                .chain(others)
+            // What clauses alone store (`clauses_store`) adds nothing to what the call hands.
+            let kept: BTreeSet<usize> = match extra.is_empty() {
+                true => (reached.iter().copied().filter(|o| !supplied(o)))
+                    .chain(others)
+                    .collect(),
+                false => extra.clone(),
+            };
+            let kept: BTreeSet<usize> = (kept.into_iter())
                 .filter(|o| !has.contains(o) && !mine.contains(o))
                 .collect();
             if !kept.is_empty() {
@@ -4462,7 +4551,7 @@ impl<'p> Checker<'p> {
     fn fn_value_call(
         &mut self,
         ctx: &mut Ctx,
-        flow: &Flow,
+        flow: &mut Flow,
         (callee, env, got): (&str, Option<&BoundExpr>, (&[CapParam], &[CapInfo])),
         body: Body<'_>,
         (entered, parts): (&[usize], ArgParts),
@@ -4483,6 +4572,7 @@ impl<'p> Checker<'p> {
         }
         match body {
             Body::Unseen => {
+                self.arg_backings_write(ctx, flow, entered, parts, span);
                 let at = (self.at.map(Point::At), span, what);
                 self.enter_arg_backings(ctx, flow, entered.iter().copied(), parts, at)
             }
@@ -5165,6 +5255,30 @@ impl<'p> Checker<'p> {
         });
         let call = ((&cn[..], writes), (args, &tys[..]));
         self.forget_call(ctx, flow, call, (&closures, &per_arg), (&foots, &opaque));
+        // The callee allocates through, releases or destroys the owners some arguments are,
+        // hold or borrow, entering the backings they bring (`enters_backings`, R-Owner clause 9;
+        // a parameter whose declared type names a type parameter among them where the body
+        // destroys or hands it to code it does not see); and it destroys values of its type
+        // parameters (`destroys`): an argument whose declared type names one this call
+        // instantiates with a type that may hold an owner (one of this code's type parameters
+        // included) may be destroyed there, entering the backings it brings (decisions 715,
+        // 11387). It writes what they write (decision 16578).
+        let targs: Vec<(&str, &Ty)> = match &checked_targs {
+            Some(ts) => (TypeParam::types(f.tparams).map(|tp| tp.name.as_str()))
+                .zip(ts)
+                .collect(),
+            None => Vec::new(),
+        };
+        let destroyed = (0..pts.len()).filter(|&i| {
+            !summary.enters_backings.contains(&i)
+                && self.idx.may_carry(&pts[i])
+                && self.destroys_carried(&f.params[i].ty, &summary.destroys, &targs)
+        });
+        let entered: Vec<usize> = (summary.enters_backings.iter().copied())
+            .chain(destroyed)
+            .collect();
+        let parts = (&closures[..], &tys[..], &per_arg[..]);
+        self.arg_backings_write(ctx, flow, &entered, parts, span);
         if let Some(site) = site
             && promises
         {
@@ -5630,28 +5744,6 @@ impl<'p> Checker<'p> {
                 self.abort_hold_check(ctx, flow, g, &moves, (span, &doing));
             }
         }
-        // The callee allocates through, releases or destroys the owners some arguments are,
-        // hold or borrow, entering the backings they bring (`enters_backings`, R-Owner clause 9;
-        // a parameter whose declared type names a type parameter among them where the body
-        // destroys or hands it to code it does not see); and it destroys values of its type
-        // parameters (`destroys`): an argument whose declared type names one this call
-        // instantiates with a type that may hold an owner (one of this code's type parameters
-        // included) may be destroyed there, entering the backings it brings (decisions 715,
-        // 11387).
-        let targs: Vec<(&str, &Ty)> = match &checked_targs {
-            Some(ts) => (TypeParam::types(f.tparams).map(|tp| tp.name.as_str()))
-                .zip(ts)
-                .collect(),
-            None => Vec::new(),
-        };
-        let destroyed = (0..pts.len()).filter(|&i| {
-            !summary.enters_backings.contains(&i)
-                && self.idx.may_carry(&pts[i])
-                && self.destroys_carried(&f.params[i].ty, &summary.destroys, &targs)
-        });
-        let entered: Vec<usize> = (summary.enters_backings.iter().copied())
-            .chain(destroyed)
-            .collect();
         if let Some((a, allowed)) = &bounded {
             let parts = (&closures[..], &tys[..], &per_arg[..]);
             let charged: Vec<(usize, ChargedBy)> = (entered.iter())
@@ -5750,6 +5842,7 @@ impl<'p> Checker<'p> {
             .chain(summary.holds_caps.iter().filter_map(node_of))
             .collect();
         let parts = (&tys[..], &holders[..], &per_arg[..], &arg_lent[..]);
+        self.clauses_store(ctx, flow, (&tys, &per_arg), &got, span);
         self.write_back(ctx, flow, parts, (&[], &borrowed), span);
         // What the arguments hand besides their origins (`cross_args`): the owners of the
         // regions they live in. The result gains them wherever it may hold what the callee was
@@ -7288,6 +7381,17 @@ impl<'p> Checker<'p> {
         let writes = !puts.is_empty();
         let call = ((held, writes), (args, &a.tys[..]));
         self.forget_call(ctx, flow, call, (&a.closures, &a.origins), (&[], &[]));
+        // The clause, unseen here, may allocate through or release an owner an argument is,
+        // holds or borrows, behind a borrow too, as the op's parameter type says (`may_carry`):
+        // it enters the backings the argument brings (R-Owner clause 9, R-BoundSupply clause
+        // 2) and writes what they write (decision 16578). Only a parameter given an
+        // argument brings one: past a wrong count (W-Arity, reported above) the per-argument
+        // facts end before the parameters.
+        let entered: Vec<usize> = (pts.iter().zip(args).enumerate())
+            .filter(|(_, (t, _))| self.idx.may_carry(t))
+            .map(|(i, _)| i)
+            .collect();
+        self.arg_backings_write(ctx, flow, &entered, a.parts(), span);
         // The op's parameter types are this code's: each position's storage is its own, and a
         // type parameter in it this code's own.
         let declared: Vec<&Ty> = pts.iter().collect();
@@ -7482,16 +7586,6 @@ impl<'p> Checker<'p> {
         if info.sig.attrs.recv == Recv::Excl && taken.sched {
             here.hold(info.uid, info.cause(Narrowing::Attr(BoundAttr::Shared)));
         }
-        // The clause, unseen here, may allocate through or release an owner an argument is,
-        // holds or borrows, behind a borrow too, as the op's parameter type says (`may_carry`):
-        // it enters the backings the argument brings (R-Owner clause 9, R-BoundSupply clause
-        // 2). Only a parameter given an
-        // argument brings one: past a wrong count (W-Arity, reported above) the per-argument
-        // facts end before the parameters.
-        let entered: Vec<usize> = (pts.iter().zip(args).enumerate())
-            .filter(|(_, (t, _))| self.idx.may_carry(t))
-            .map(|(i, _)| i)
-            .collect();
         let what = format!("`{cap}.{op}`");
         // The clause holds its receiver while it runs (R-Loan clause 5), and may hand such an
         // argument on to an op of its Δ_inst, whose clause holds that receiver in turn: the
@@ -7538,6 +7632,8 @@ impl<'p> Checker<'p> {
         // its declared origins included (`declared_result`).
         let inst = ctx.op_deps(flow, &info, result);
         let parts = (&a.tys[..], &a.holders[..], &a.origins[..], &a.lent[..]);
+        let performs = std::slice::from_ref(&info);
+        self.clauses_store(ctx, flow, (&a.tys, &a.origins), performs, span);
         self.write_back(ctx, flow, parts, (&[], &inst), span);
         origins.extend(inst);
         // A clause that may be `terminal` runs its callback arguments under its halting frame,

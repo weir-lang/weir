@@ -1,0 +1,204 @@
+// What the operations of files refuse, and a listing by pages, on the simulated tree as on a real
+// one (tests/cases/native/files.case): the errnos are Linux's.
+// Replaces tests/rt_dev.rs `rt_dev_backends`: its checks of names, directories and listings.
+use std::buf::{Buf};
+use std::device::{op_close, op_cwd, op_list, op_mkdirat, op_openat, op_read_at, op_removeat, op_renameat, op_size, op_symlinkat, op_write_at, sys_run};
+
+const READ: Int = 1;
+const WRITE: Int = 2;
+const CREATE: Int = 4;
+const DIR: Int = 32;
+
+const EBADF: Int = 9;
+const EINVAL: Int = 22;
+const ENOENT: Int = 2;
+const EEXIST: Int = 17;
+const EXDEV: Int = 18;
+const ENOTDIR: Int = 20;
+const EISDIR: Int = 21;
+const ERANGE: Int = 34;
+const ENOTEMPTY: Int = 39;
+
+fn code(r: Result<Unit, Int>) -> Int {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+// The error of opening `path`, 0 where it opens.
+fn opened(d: &Fd, path: &[u8], flags: Int) -> Int with Sys {
+    match sys_run(op_openat(d, path, flags)) {
+        Ok(f) => {
+            let _ = sys_run(op_close(f));
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+fn is(what: Str, got: Int, want: Int) {
+    if got != want { event(what) }
+}
+
+// How many entries from the `at`th on fit in the first `n` bytes of a page, or the error below 0.
+fn listed(d: &Fd, page: &mut [u8], at: usize) -> Int with Sys {
+    match sys_run(op_list(d, page, at)) {
+        Ok(n) => n.wrap::<Int>(),
+        Err(e) => 0 -% e,
+    }
+}
+
+fn count(r: Result<usize, Int>) -> Int {
+    match r {
+        Ok(n) => n.wrap::<Int>(),
+        Err(e) => 0 -% e,
+    }
+}
+
+// Places no file has, and a file that is not open for what is asked.
+fn places(d: &Fd) with Sys {
+    match sys_run(op_openat(d, b"f", READ)) {
+        Ok(f) => {
+            let b = [0u8; 4];
+            is("write what is open to read", count(sys_run(op_write_at(&f, b"Z", 0))), 0 -% EBADF);
+            for at in [0usize -% 1, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff] {
+                is("read far away", count(sys_run(op_read_at(&f, &mut b[..1], at))), 0 -% EINVAL)
+            };
+            is("read past the end", count(sys_run(op_read_at(&f, &mut b, 3))), 0);
+            is("read it whole", count(sys_run(op_read_at(&f, &mut b, 0))), 3);
+            if &b[..] != b"abc\0" { event("another text") };
+            let _ = sys_run(op_close(f));
+        },
+        Err(e) => is("open f", e, 0),
+    }
+}
+
+fn names(d: &Fd) with Sys {
+    is("absolute", opened(d, b"/etc/passwd", READ), EXDEV);
+    is("no name", opened(d, b"", READ), ENOENT);
+    is("above", opened(d, b"..", READ), EXDEV);
+    is("no access", opened(d, b"f", 0), EINVAL);
+    is("a flag there is not", opened(d, b"f", 128), EINVAL);
+    is("a file as a directory", opened(d, b"f", DIR), ENOTDIR);
+    is("a file and a slash", opened(d, b"f/", READ), ENOTDIR);
+    is("nothing", opened(d, b"missing", READ), ENOENT);
+    is("a NUL in the name", opened(d, b"f\0g", READ), EINVAL)
+}
+
+fn directories(d: &Fd) with Sys {
+    is("make d", code(sys_run(op_mkdirat(d, b"d"))), 0);
+    is("make d again", code(sys_run(op_mkdirat(d, b"d"))), EEXIST);
+    is("make beneath nothing", code(sys_run(op_mkdirat(d, b"x/y"))), ENOENT);
+    is("make d/..", code(sys_run(op_mkdirat(d, b"d/.."))), EINVAL);
+    is("make beneath a file", code(sys_run(op_mkdirat(d, b"f/z"))), ENOTDIR);
+    is("rename", code(sys_run(op_renameat(d, b"f", b"d/g"))), 0);
+    is("rename nothing", code(sys_run(op_renameat(d, b"f", b"d/g"))), ENOENT);
+    is("rename into itself", code(sys_run(op_renameat(d, b"d", b"d/e"))), EINVAL);
+    is("rename out", code(sys_run(op_renameat(d, b"d/g", b"/g"))), EXDEV);
+    match sys_run(op_openat(d, b"d", READ)) {
+        Ok(dd) => {
+            is(
+                "size of a directory",
+                match sys_run(op_size(&dd)) {
+                    Ok(_) => 0,
+                    Err(e) => e,
+                },
+                EISDIR,
+            );
+            let page = [0u8; 16];
+            is("list d", listed(&dd, &mut page, 0), 1);
+            if &page[..3] != b"\x08g\0" { event("list d: another entry") };
+            let _ = sys_run(op_close(dd));
+        },
+        Err(e) => is("open d", e, 0),
+    }
+}
+
+fn links(d: &Fd) with Sys, Panic {
+    is("link out", code(sys_run(op_symlinkat(d, b"../x", b"esc"))), 0);
+    is("link up", code(sys_run(op_symlinkat(d, b"..", b"up"))), 0);
+    // The directory `d` and the link `esc`, each after its kind, fit; `up` does not.
+    let page = [0u8; 8];
+    is("list a page", listed(d, &mut page, 0), 2);
+    if &page[..] != b"\x04d\0\x0aesc\0" { event("list a page: other entries") };
+    is("list a name that does not fit", listed(d, &mut page[..3], 2), 0 - ERANGE);
+    is("list past the last", listed(d, &mut page, 3), 0);
+    is("through a link out", opened(d, b"esc/y", READ), EXDEV);
+    is("a link up", opened(d, b"up", DIR), EXDEV);
+    is("make through a link up", code(sys_run(op_mkdirat(d, b"up/x"))), EXDEV);
+    is("remove a full directory", code(sys_run(op_removeat(d, b"d"))), ENOTEMPTY);
+    is("remove a file and a slash", code(sys_run(op_removeat(d, b"d/g/"))), ENOTDIR);
+    is("rename back", code(sys_run(op_renameat(d, b"d/g", b"f"))), 0);
+    for name in [&b"d/"[..], b"esc", b"up", b"f"] {
+        is("remove", code(sys_run(op_removeat(d, name))), 0)
+    };
+    is("remove nothing", code(sys_run(op_removeat(d, b"f"))), ENOENT)
+}
+
+// A listing that comes for its rest has what the first page's read had, and what this program made
+// since.
+fn pages(d: &Fd) with Sys, Alloc, Panic {
+    is("make many", code(sys_run(op_mkdirat(d, b"many"))), 0);
+    match sys_run(op_openat(d, b"many", READ)) {
+        Ok(m) => {
+            let name = [b'n', b'0', b'0'];
+            for i in 0u8..40 {
+                name[1] = b'0' + i / 10;
+                name[2] = b'0' + i % 10;
+                is("create", opened(&m, &name, WRITE + CREATE), 0)
+            };
+            let page: Buf<u8> = Buf::new();
+            page.resize(4096, 0);
+            is("the first ten", listed(&m, &mut page[..50], 0), 10);
+            is("the rest", listed(&m, &mut page, 10), 30);
+            if &page[..5] != b"\x08n10\0" { event("the rest begins elsewhere") };
+            is("the first ten again", listed(&m, &mut page[..50], 0), 10);
+            is("make n40", code(sys_run(op_mkdirat(&m, b"n40"))), 0);
+            is("the rest with it", listed(&m, &mut page, 10), 31);
+            if &page[150..155] != b"\x04n40\0" { event("n40 is not the last") };
+            for i in 0u8..41 {
+                name[1] = b'0' + i / 10;
+                name[2] = b'0' + i % 10;
+                is("remove one", code(sys_run(op_removeat(&m, &name))), 0)
+            };
+            is("none", listed(&m, &mut page, 0), 0);
+            let _ = sys_run(op_close(m));
+        },
+        Err(e) => is("open many", e, 0),
+    };
+    is("remove many", code(sys_run(op_removeat(d, b"many"))), 0)
+}
+
+fn main() -> Int with Sys, Alloc, Panic {
+    match sys_run(op_cwd()) {
+        Ok(d) => {
+            match sys_run(op_openat(&d, b"f", WRITE + CREATE)) {
+                Ok(f) => {
+                    let _ = sys_run(op_write_at(&f, b"abc", 0));
+                    is(
+                        "size",
+                        match sys_run(op_size(&f)) {
+                            Ok(n) => n.wrap::<Int>(),
+                            Err(e) => e,
+                        },
+                        3,
+                    );
+                    let _ = sys_run(op_close(f));
+                },
+                Err(e) => is("create f", e, 0),
+            };
+            places(&d);
+            names(&d);
+            directories(&d);
+            links(&d);
+            pages(&d);
+            let _ = sys_run(op_close(d));
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+//> outcome: value 0
+//> trace:

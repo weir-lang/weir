@@ -2426,7 +2426,7 @@ impl Ctx {
     /// an `&mut` parameter): the first of the `nodes` it reaches that does not outlive the code,
     /// owned on every path into here or not (one moved on some path may be live on another).
     /// What outlives it: what its arguments referred to at entry (`referents`), what the fields
-    /// borrow (all `self_deps` reaches in `flow`) and the backings of the owners they hold
+    /// borrow (all `self_deps` reaches in `flow` but storage of this code) and the backings of the owners they hold
     /// (`self_backs`), a Δ_inst instance or its state, the nodes beside them (`outer_nodes`), a
     /// loan or a shape, an element range or a mutex's holder, which is where its mutex is (what
     /// those reach is judged); the handler's state and the perform site's frame where `allow`
@@ -2437,7 +2437,22 @@ impl Ctx {
         mut nodes: impl Iterator<Item = usize>,
         allow: OpResult,
     ) -> Option<usize> {
-        let behind = (self.self_deps).map_or_else(BTreeSet::new, |d| flow.reach(&[d].into()));
+        let mut behind = (self.self_deps).map_or_else(BTreeSet::new, |d| flow.reach(&[d].into()));
+        // A store already made there, by an earlier iteration of a loop, puts no storage of this
+        // code past `self`.
+        behind.retain(|&o| {
+            Some(o) != self.answer
+                && !matches!(
+                    self.locals[o].kind,
+                    LocalKind::Var(_)
+                        | LocalKind::SelfField { .. }
+                        | LocalKind::Pending
+                        | LocalKind::Child
+                        | LocalKind::Frame
+                        | LocalKind::Instance
+                        | LocalKind::State
+                )
+        });
         nodes.find(|&o| {
             !(behind.contains(&o)
                 || self.referents.contains(&o)

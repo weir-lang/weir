@@ -2038,8 +2038,7 @@ impl<'p> Checker<'p> {
             maybe: _,
             origins,
             dead,
-            // Where a pair first arose: the entry's sites stand.
-            stores: _,
+            stores,
             elided_gains,
             // The paths a pass leaves by: the last pass's are the loop's.
             aborted: _,
@@ -2076,6 +2075,15 @@ impl<'p> Checker<'p> {
         // A cause, not a component of the fixpoint: the back edge's pairs join the head's.
         let gains = elided_gains.iter().filter(|&&(h, x)| h < n0 && x < n0);
         next.elided_gains.extend(gains);
+        // Where a pair first arose: the entry's sites stand. The next iteration reads the pairs:
+        // what a store made depend on itself (`Flow::self_store`), and what it left in storage
+        // that outlives the code (`Checker::borrowers`).
+        for (&(h, x), &at) in stores.iter().filter(|&(&(h, x), _)| h < n0 && x < n0) {
+            next.stores.entry((h, x)).or_insert_with(|| {
+                grew = true;
+                at
+            });
+        }
         // Only outer capabilities reach a fixpoint: inner ones get fresh uids per iteration.
         let back_stale = (stale.iter())
             .filter(|(uid, _)| outer_caps.contains(uid))

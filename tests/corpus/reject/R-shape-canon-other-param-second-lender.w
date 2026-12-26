@@ -2,7 +2,7 @@
 // The note names the lender of the parameter the argument's declared type mentions, `J` lending `U`, not the first lender (review ReviewCanon n01; decision 13050); its text is pinned in tests/cli.rs.
 //~ ERROR R-Escape @28
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
 struct Tn: forget { k: Int }
 struct Un: forget { u: Int }
 struct Kz: forget { z: Int }
@@ -18,7 +18,7 @@ fn kid<T: owned, U: owned, K: canon(KRef2<T>), J: canon(KRef2<U>)>(kk: &K, jj: &
 fn main[a: Alloc, f: Free]() -> Int {
     let kz = Kz { z: 0 };
     let jz = Jz { z: 0 };
-    let ys = buf_new<Un>[a]();
+    let ys = buf_with_capacity<Un>[a](1usize);
     buf_push<Un>[a](&mut ys, Un { u: 1 });
     let n = if 0usize < ys.len {
         let r = kid<Tn, Un, Kz, Jz>(&kz, &jz, &ys, 0usize);

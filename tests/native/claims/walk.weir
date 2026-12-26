@@ -1,0 +1,48 @@
+// `walk`'s `requires i <= 64` holds of an argument read from a `Cursor` in a `Buf`, whose invariant
+// LLVM cannot see: stated as `walk`'s parameter range, it folds the bounds test of `at`, inlined
+// there at -O2, which LLVM keeps without it (three `@weir_rt_fatal` calls at 49362badd).
+// Replaces tests/native/claims.rs `WALK`.
+use std::buf::{Buf};
+
+struct Cursor: forget copy invariant at <= 64 {
+    at: usize,
+    seed: u64,
+}
+
+fn at(t: &[u64; 65], i: usize) -> u64 with Panic {
+    t[i]
+}
+
+fn walk(t: &[u64; 65], i: usize, n: u64) -> u64 with Panic requires i <= 64 {
+    if n == 0 {
+        at(t, i)
+    } else if i < 64 {
+        at(t, i) +% walk(t, i + 1, n - 1)
+    } else {
+        at(t, i) +% walk(t, 0, n - 1)
+    }
+}
+
+fn main() -> u64 with Panic, Alloc {
+    let t = [0u64; 65];
+    let cs: Buf<Cursor> = Buf::new();
+    let j = 0usize;
+    let acc = 0u64;
+    while j < 65 {
+        if coin() { acc +%= 7 };
+        t[j] = acc;
+        if j <= 64 { cs.push(Cursor { at: j, seed: acc }) };
+        j += 1;
+    };
+    let s = 0u64;
+    let k = 0usize;
+    while k < cs.len() {
+        let c = cs.get(k);
+        s +%= walk(&t, c.at, 3) +% c.seed;
+        k += 1;
+    };
+    s
+}
+
+//> outcome: value 0
+//> trace:

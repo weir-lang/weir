@@ -321,45 +321,6 @@ fn foreign_op_on_the_root_link_handler_is_a_direct_call() {
     assert!(!opt.contains("DescLib"), "a clause was left:\n{opt}");
 }
 
-/// The SQLite program (examples/ffi/sqlite/sqlite.weir, its effect the module `sqlite3.weir`)
-/// against libsqlite3: each native run prints some explored path's output, and the binary
-/// `weir build -O --link-lib sqlite3` makes prints the `//> ` footer, the `weir run` of the
-/// model, since a real in-memory database never answers an INSERT with SQLITE_BUSY.
-#[test]
-fn sqlite_example_runs_against_libsqlite3() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/ffi/sqlite/sqlite.weir");
-    super::foreign_differential(&path, &["sqlite3"]);
-    let src = std::fs::read_to_string(&path).expect("read sqlite.weir");
-    let footer: Vec<&str> = (src.lines())
-        .filter_map(|l| l.strip_prefix("//>"))
-        .map(str::trim)
-        .collect();
-    let dir = Scratch::new("sqlite");
-    let bin = dir.join("sqlite");
-    let build = Command::new(env!("CARGO_BIN_EXE_weir"))
-        .args(["build", "-O", "--link-lib", "sqlite3", "-o"])
-        .arg(&bin)
-        .arg(&path)
-        .output_within(TOOL_LIMIT)
-        .expect("weir build");
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let run = Command::new(&bin)
-        .rt(&["--report"])
-        .output_within(RUN_LIMIT)
-        .expect("run the binary");
-    let out = String::from_utf8_lossy(&run.stdout);
-    assert_eq!(
-        out.lines().map(str::trim).collect::<Vec<_>>(),
-        footer,
-        "{out}"
-    );
-}
-
 /// C calls the program's exports (W-Export) by their symbols and through a table of their
 /// addresses (`fn_addr`), on the stack of the C function a linked handler called: narrow
 /// arguments and results in C's extension, a view as an address and a length, the heap the

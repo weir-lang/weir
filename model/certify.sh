@@ -16,8 +16,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$HOME/.elan/bin:$PATH"
 command -v lake >/dev/null || { echo "certify: no Lean toolchain (lake) on PATH or in ~/.elan/bin: install elan (model/README.md)" >&2; exit 2; }
 (cd "$root/model" && lake build kw >/dev/null) || { echo "certify: lake build kw failed" >&2; exit 2; }
-(cd "$root" && RUSTC_WRAPPER= cargo build --release --quiet) || { echo "certify: cargo build --release failed" >&2; exit 2; }
-weir="${CARGO_TARGET_DIR:-$root/target}/release/weir"
+weir=$("$root/scripts/weir.sh") || { echo "certify: no weir" >&2; exit 2; }
 kw="$root/model/.lake/build/bin/kw"
 json=$(mktemp) err=$(mktemp)
 trap 'rm -f "$json" "$err"' EXIT

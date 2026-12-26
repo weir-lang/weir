@@ -698,6 +698,9 @@ impl<'p> Checker<'p> {
         let mut entry = here.clone();
         entry.join(beside.clone());
         let given = std::slice::from_ref(given);
+        for (_, got, _) in &glue.loans {
+            self.clauses_store(ctx, flow, (std::slice::from_ref(ty), given), got, span);
+        }
         let loans = self.entry_check(ctx, flow, &entry, given, false, (span, what));
         here.loans.join(loans);
         // What only the supplied capabilities tell: loans the glue holds on its capability

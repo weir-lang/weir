@@ -1,0 +1,54 @@
+// Decision 4420:
+// Replaces tests/native.rs `notify_all_reaches_free_threads_real_backends`.
+use std::net::{Net, Blocking};
+use std::sync::{Notify};
+
+const W: Int = 200;
+const LIMIT: Int = 30000000000;
+
+fn waiter(
+    n: &Notify,
+    waiting: &Atomic<Int>,
+    started: &Atomic<Int>,
+    woke_at: &Atomic<Int>,
+    stuck: &Atomic<Int>,
+) with Net, Lock, Alloc, Panic {
+    let _ = waiting.fetch_add(1, SeqCst);
+    n.notified();
+    let _ = started.fetch_add(1, SeqCst);
+    while started.load(SeqCst) < W && now() - woke_at.load(SeqCst) < LIMIT { sleep(1000000) };
+    if started.load(SeqCst) < W {
+        let _ = stuck.fetch_add(1, SeqCst);
+    };
+}
+
+// Notifies once every waiter is counted, and again each millisecond until every one has started
+// (a waiter counts itself before it queues its key) or the limit passes.
+fn setter(n: &Notify, waiting: &Atomic<Int>, started: &Atomic<Int>, woke_at: &Atomic<Int>) with
+    Net,
+    Lock,
+    Panic,
+{
+    while waiting.load(SeqCst) < W { sleep(1000000) };
+    woke_at.store(now(), SeqCst);
+    while started.load(SeqCst) < W && now() - woke_at.load(SeqCst) < LIMIT {
+        n.notify_all();
+        sleep(1000000)
+    }
+}
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
+    let n = Notify::new();
+    let waiting = atomic(0);
+    let started = atomic(0);
+    let woke_at = atomic(0);
+    let stuck = atomic(0);
+    with Blocking(slots(), atomic(false)) {
+        for i in 0..W { spawn(|| waiter(&n, &waiting, &started, &woke_at, &stuck)) };
+        spawn(|| setter(&n, &waiting, &started, &woke_at))
+    };
+    stuck.load(SeqCst)
+}
+
+//> outcome: value 0
+//> trace:

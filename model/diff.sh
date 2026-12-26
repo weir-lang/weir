@@ -29,11 +29,8 @@ source "$root/model/judge.sh"
 # the checkers and the semantics (`KW.W4`, `KW.WR` and below), not the proofs: `just model` builds
 # `KW.Soundness`, whose `#guard_msgs` fail when a proof depends on `sorry` or a new axiom.
 (cd "$root/model" && lake build kw KW.SemanticsTest KW.CheckTest)
-(cd "$root" && RUSTC_WRAPPER= cargo build --release --quiet)
-
-export weir="${CARGO_TARGET_DIR:-$root/target}/release/weir"
-[[ -x $weir ]] || { echo "model-diff: no weir binary at $weir" >&2; exit 1; }
-export kw="$root/model/.lake/build/bin/kw" excl_inv=1
+weir=$("$root/scripts/weir.sh")
+export weir kw="$root/model/.lake/build/bin/kw" excl_inv=1
 
 inside_accept=0 inside_reject=0 outside=0 parse=0
 exact=0 verdict=0 run_cmp=0 run_ok=0 walk_cmp=0 walk_ok=0

@@ -1052,6 +1052,8 @@ impl<'p> Checker<'p> {
         // Its clauses may store what the fields borrow at a Δ_inst capability's holder
         // positions.
         self.cross_args(ctx, flow, &ctor_args, &inst, span);
+        let handed = (&ctor_args.tys[..], &ctor_args.origins[..]);
+        self.clauses_store(ctx, flow, handed, &inst, span);
         self.forget_ran(ctx, flow, &nodes);
         self.moving_home = saved_home;
         // The fields fix the slots the capabilities left as a call's arguments do (R-Home

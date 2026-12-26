@@ -2,7 +2,7 @@
 // `kid` declares `-> &{kk, xs[i]} Int`; the base accepted it and its unchecked run read a slot `realloc_raw` moved (decision 13050; route p2-undecl-grow-main of spikes/r13000-canon/routes.py).
 //~ ERROR R-Escape @25
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::pop as buf_pop, Buf::clear as buf_clear};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::pop as buf_pop, Buf::clear as buf_clear};
 struct Tn: forget { k: Int }
 struct Kz: forget { z: Int }
 struct Wr<X>: forget { w: X }
@@ -15,7 +15,7 @@ fn kid<T: owned, K: canon(KRef2<T>)>(kk: &K, xs: &Buf<T>, i: usize) -> &{kk, xs[
 }
 fn main[a: Alloc, f: Free]() -> Int {
     let kz = Kz { z: 0 };
-    let outer = buf_new<Tn>[a]();
+    let outer = buf_with_capacity<Tn>[a](1usize);
     buf_push<Tn>[a](&mut outer, Tn { k: 1 });
     let n = if 0usize < outer.len {
         let r = kid<Tn, Kz>(&kz, &outer, 0usize);

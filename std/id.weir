@@ -239,6 +239,15 @@ impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
     }
 }
 
+impl<I, T: copy + owned, r> Table<I, T> in r {
+    /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all rows, and
+    /// an allocation only where `o` has more than there is room for.
+    pub fn copy_from(&mut self, o: &Table<I, T>) with Alloc in r {
+        self.rows.clear();
+        self.rows.extend_from_slice(&o.rows)
+    }
+}
+
 impl<I, T: drops {Free}, r> Table<I, T> in r {
     /// Destroys the rows from the `n`th on, so the table is as it was when it had `n`: with
     /// [`Table::len`], a savepoint. The ids of those rows name others once more are added.
@@ -338,6 +347,15 @@ impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
     }
 }
 
+impl<I, V: copy + owned, r> IdMap<I, V> in r {
+    /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all there is
+    /// room for.
+    pub fn copy_from(&mut self, o: &IdMap<I, V>) with Alloc in r {
+        self.at.clear();
+        self.at.extend_from_slice(&o.at)
+    }
+}
+
 impl<I, V: drops {Free}, r> IdMap<I, V> in r {
     /// Destroys every value and keeps the memory.
     pub fn clear(&mut self) with Free in r {
@@ -397,8 +415,10 @@ impl<I: Id, V> Iterator for IdMapIter<I, V> {
 /// //> trace: 5 adds some, 10 adds none
 /// ```
 pub struct BitSet<I> {
-    // The last word is not 0, so two sets of the same members are the same words.
-    words: Buf<u64>,
+    // The members below 64, for which nothing is allocated: many a set has no other.
+    first: u64,
+    // The words after that. The last is not 0, so two sets of the same members are the same words.
+    rest: Buf<u64>,
 }
 
 // The mask of member `k` in its word, the `k / 64`th.
@@ -410,46 +430,49 @@ fn bit(k: usize) -> u64 {
 impl<I> BitSet<I> {
     /// `true` when it has no members. O(1).
     pub fn is_empty(&self) -> Bool {
-        self.words.is_empty()
+        self.first == 0 && self.rest.is_empty()
     }
 
     /// How many members it has. O(the greatest member / 64).
     pub fn len(&self) -> usize {
-        let n = 0usize;
-        for w in &self.words { n +%= w.count_ones().wrap::<usize>() };
+        let n = self.first.count_ones().wrap::<usize>();
+        for w in &self.rest { n +%= w.count_ones().wrap::<usize>() };
         n
     }
 
     /// Whether `o` has every member of this set.
     pub fn is_subset(&self, o: &BitSet<I>) -> Bool {
-        if o.words.len() < self.words.len() { return false };
-        for i in 0..self.words.len() { if self.words[i] & !o.words[i] != 0 { return false } };
+        if self.first & !o.first != 0 || o.rest.len() < self.rest.len() { return false };
+        for i in 0..self.rest.len() { if self.rest[i] & !o.rest[i] != 0 { return false } };
         true
     }
 
     /// Keeps the members that `o` has too.
     pub fn intersect_with(&mut self, o: &BitSet<I>) {
-        while o.words.len() < self.words.len() {
-            self.words.pop();
+        self.first &= o.first;
+        while o.rest.len() < self.rest.len() {
+            self.rest.pop();
         }
-        for i in 0..self.words.len() { if i < o.words.len() { self.words[i] &= o.words[i] } }
+        for i in 0..self.rest.len() { if i < o.rest.len() { self.rest[i] &= o.rest[i] } }
         self.trim()
     }
 
     /// Takes the members of `o` out.
     pub fn difference_with(&mut self, o: &BitSet<I>) {
-        for i in 0..self.words.len() { if i < o.words.len() { self.words[i] &= !o.words[i] } }
+        self.first &= !o.first;
+        for i in 0..self.rest.len() { if i < o.rest.len() { self.rest[i] &= !o.rest[i] } }
         self.trim()
     }
 
     /// Takes every member out and keeps the memory.
     pub fn clear(&mut self) {
-        while self.words.pop().is_some() {}
+        self.first = 0;
+        while self.rest.pop().is_some() {}
     }
 
     fn trim(&mut self) {
-        while self.words.last().copied() == Some(0) {
-            self.words.pop();
+        while self.rest.last().copied() == Some(0) {
+            self.rest.pop();
         }
     }
 }
@@ -458,63 +481,75 @@ impl<I: Id> BitSet<I> {
     /// Whether `i` is a member. O(1).
     pub fn contains(&self, i: I) -> Bool {
         let k = i.index();
-        let w = k / 64;
-        w < self.words.len() && self.words[w] & bit(k) != 0
+        if k < 64 { return self.first & bit(k) != 0 };
+        let w = k / 64 - 1;
+        w < self.rest.len() && self.rest[w] & bit(k) != 0
     }
 
     /// Takes `i` out and answers whether it was a member.
     pub fn remove(&mut self, i: I) -> Bool {
         let k = i.index();
-        let w = k / 64;
-        if self.words.len() <= w || self.words[w] & bit(k) == 0 { return false };
-        self.words[w] ^= bit(k);
+        if k < 64 {
+            let was = self.first;
+            self.first &= !bit(k);
+            return self.first != was
+        };
+        let w = k / 64 - 1;
+        if self.rest.len() <= w || self.rest[w] & bit(k) == 0 { return false };
+        self.rest[w] ^= bit(k);
         self.trim();
         true
     }
 
     /// The members, least first.
     pub fn iter(&self) -> BitSetIter<I> {
-        BitSetIter { words: &self.words, next: 0, left: 0 }
+        BitSetIter { rest: &self.rest, next: 0, left: self.first }
     }
 }
 
 impl<I: Id, r> BitSet<I> in r {
-    /// An empty set; it allocates nothing until the first member.
+    /// An empty set; it allocates nothing until the first member past 63.
     pub fn new() -> BitSet<I> in r with Alloc in r {
-        BitSet { words: Buf::new() }
+        BitSet { first: 0, rest: Buf::new() }
     }
 
     /// Adds `i` and answers whether it was new. Amortised O(1), and O(n / 64) for the first member
     /// `n` past the others.
     pub fn insert(&mut self, i: I) -> Bool with Alloc in r {
         let k = i.index();
-        let w = k / 64;
-        if w < self.words.len() {
-            let fresh = self.words[w] & bit(k) == 0;
-            self.words[w] |= bit(k);
+        if k < 64 {
+            let was = self.first;
+            self.first |= bit(k);
+            return self.first != was
+        };
+        let w = k / 64 - 1;
+        if w < self.rest.len() {
+            let fresh = self.rest[w] & bit(k) == 0;
+            self.rest[w] |= bit(k);
             return fresh
         };
-        self.words.reserve((w - self.words.len()).saturating_add(1));
-        for _ in self.words.len()..w { self.words.push(0) };
-        self.words.push(bit(k));
+        self.rest.reserve((w - self.rest.len()).saturating_add(1));
+        for _ in self.rest.len()..w { self.rest.push(0) };
+        self.rest.push(bit(k));
         true
     }
 
     /// Adds the members of `o` and answers whether any was new: a set that grows to a fixpoint is
     /// done where it answers `false`.
     pub fn union_with(&mut self, o: &BitSet<I>) -> Bool with Alloc in r {
-        let old = self.words.len();
+        let old = self.rest.len();
         // Before any word is changed: a refused allocation leaves the set as it was.
-        self.words.reserve(o.words.len().saturating_sub(old));
-        let grew = 0u64;
+        if old < o.rest.len() { self.rest.reserve(o.rest.len() - old) };
+        let grew = o.first & !self.first;
+        self.first |= o.first;
         for i in 0..old {
-            if i < self.words.len() && i < o.words.len() {
-                grew |= o.words[i] & !self.words[i];
-                self.words[i] |= o.words[i]
+            if i < self.rest.len() && i < o.rest.len() {
+                grew |= o.rest[i] & !self.rest[i];
+                self.rest[i] |= o.rest[i]
             }
         };
-        if old < o.words.len() {
-            self.words.extend_from_slice(&o.words[old..]);
+        if old < o.rest.len() {
+            self.rest.extend_from_slice(&o.rest[old..]);
             return true
         };
         grew != 0
@@ -523,8 +558,8 @@ impl<I: Id, r> BitSet<I> in r {
 
 /// The iterator [`BitSet::iter`] returns.
 pub struct BitSetIter<I>: forget {
-    words: &Buf<u64>,
-    // The word to read after the members `left` of the one before it.
+    rest: &Buf<u64>,
+    // The word of those to read after the members `left` of the one before it.
     next: usize,
     left: u64,
 }
@@ -534,13 +569,13 @@ impl<I: Id> Iterator for BitSetIter<I> {
 
     fn next(&mut self) -> Option<I> {
         while self.left == 0 {
-            if self.words.len() <= self.next { return None };
-            self.left = self.words[self.next];
+            if self.rest.len() <= self.next { return None };
+            self.left = self.rest[self.next];
             self.next += 1
         }
         let k = self.left.trailing_zeros().wrap::<usize>();
         self.left &= self.left -% 1;
-        I::of((self.next -% 1) *% 64 +% k)
+        I::of(self.next *% 64 +% k)
     }
 }
 
@@ -753,7 +788,7 @@ impl<I, V: Clone> Clone for IdMap<I, V> {
 
 impl<I> Clone for BitSet<I> {
     fn clone(&self) -> BitSet<I> with Alloc {
-        BitSet { words: self.words.clone() }
+        BitSet { first: self.first, rest: self.rest.clone() }
     }
 }
 
@@ -767,7 +802,7 @@ impl<I, T: Eq> Eq for Table<I, T> {
 /// Two sets are equal when they have the same members, whatever either once had.
 impl<I> Eq for BitSet<I> {
     fn eq(&self, o: &BitSet<I>) -> Bool {
-        self.words == o.words
+        self.first == o.first && self.rest == o.rest
     }
 }
 
@@ -776,13 +811,13 @@ impl<I> Debug for BitSet<I> {
     fn debug(&self) with Fmt {
         put_str("{");
         let first = true;
-        for &w in &self.words, i in 0.. {
-            for k in bits(w) {
-                if !first { put_str(", ") };
-                first = false;
-                (i *% 64 +% k).debug()
-            }
+        let show = |w: u64, i: usize| for k in bits(w) {
+            if !first { put_str(", ") };
+            first = false;
+            (i *% 64 +% k).debug()
         };
+        show(self.first, 0);
+        for &w in &self.rest, i in 1.. { show(w, i) };
         put_str("}")
     }
 }
