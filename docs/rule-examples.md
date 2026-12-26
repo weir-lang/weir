@@ -505,14 +505,13 @@ fn main() -> Int with Alloc, Free { let z = 1; let x = 7; let r = &z; let s = 0;
 ```
 
 ```text
-error[R-HandOut]: clause `slot` may hand out what `TH`'s fields borrow, which `slot`'s signature
-                  does not admit
+error[R-HandOut]: clause `slot` may hand out a borrow of `TH`'s state, which `slot`'s signature does
+                  not admit
  --> example.weir:3:55
   |
 3 | ...nt> with Free { fn slot(_s: &mut Int) { reb(*self.k) } finally { let b = self.k; destroy b...
   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  = a trait effect's op declaring no origins lends only what its borrow-carrying parameters reach
-    and, where its row names a lending effect, the state of the capabilities its handler is given
+  = its result holds no borrow of a type the handler's fields hold
 ```
 
 ## R-Held
@@ -1452,19 +1451,19 @@ fn main() -> usize { f"{\"a\":1}".len() }
 ```
 
 ```text
-error[S-Parse]: unexpected character '\\' in a hole of an interpolated literal, which a `{` opens
- --> example.weir:1:25
-  |
-1 | fn main() -> usize { f"{\"a\":1}".len() }
-  |                         ^
-  = the character `{` is written `{{`, and `}` is `}}`
-
 error[S-Parse]: unterminated interpolated literal
  --> example.weir:1:22
   |
 1 | fn main() -> usize { f"{\"a\":1}".len() }
   |                      ^^^^^^^^^^^^^^^^^^^^
   = it ends on its line with `"`, each `{` of its holes closed by a `}`
+
+error[S-Parse]: unexpected character '\\' in a hole of an interpolated literal, which a `{` opens
+ --> example.weir:1:25
+  |
+1 | fn main() -> usize { f"{\"a\":1}".len() }
+  |                         ^
+  = the character `{` is written `{{`, and `}` is `}}`
 
 error[S-Parse]: expected `}`, found end of input
  --> example.weir:2:1
