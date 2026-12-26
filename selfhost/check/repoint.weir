@@ -9,16 +9,18 @@ use ast::{Block, Closure, Expr, MatchMode, Mutability};
 use check::cx::{Bound, Cx, LocalId};
 use check::decl::{Shape};
 use check::expr::{bare};
+use check::footprint::{Holds, holds};
 use check::parts::{Part, Visit, walk};
 use check::types::{Ty, TyId};
 use check::value::{Place, bars, local};
 use elab::name::{Name};
+use table::{rows};
 
 // What some code does with the names in it.
 pub struct Scan {
     // Bound to something of their own.
     bound: Buf<Name>,
-    // Used, stored into or lent `&mut`, lent, and handed to a call.
+    // Used, stored into or lent `&mut`, lent, and given to what may do either with it.
     named: Buf<Name>,
     stored: Buf<Name>,
     lent: Buf<Name>,
@@ -27,7 +29,7 @@ pub struct Scan {
     through: Buf<Name>,
     // The places lent `&mut`.
     places: Buf<At>,
-    // `let .0 = .1;`
+    // What `.0` is bound to may hold what `.1` does.
     copies: Buf<(Name, Name)>,
 }
 
@@ -53,6 +55,14 @@ impl Scan {
             copies: Buf::new(),
         }
     }
+
+    // What `held` names is given to code that is not followed, and to each of `xs`.
+    fn gives(&mut self, held: &[Holds], xs: &[Name]) with Alloc {
+        for h in held {
+            self.handed.push(h.name);
+            for &x in xs { self.copies.push((x, h.name)) }
+        }
+    }
 }
 
 handler Scans(mut cx: &mut Cx, mut to: &mut Scan) for Visit with Alloc, Panic {
@@ -62,39 +72,42 @@ handler Scans(mut cx: &mut Cx, mut to: &mut Scan) for Visit with Alloc, Panic {
             Part::Let(l) => {
                 let x = self.cx.names.of(l.name.as_bytes());
                 self.to.bound.push(x);
-                if let Expr::Var(y) = bare(&l.init) {
-                    let y = self.cx.names.of(y.as_bytes());
-                    self.to.copies.push((x, y))
-                }
+                let held = held(self.cx, &l.init);
+                self.to.gives(&held, &[x])
             },
             Part::Expr(e) => match e {
                 Expr::Var(x) => {
                     let x = self.cx.names.of(x.as_bytes());
                     self.to.named.push(x)
                 },
-                Expr::Assign(p, _) => if let Some(at) = named(&mut *self.cx, p) {
+                Expr::Assign(p, v) => {
+                    let held = held(self.cx, v);
+                    let Some(at) = named(self.cx, p) else { return self.to.gives(&held, &[]) };
                     if bare(p) is Expr::Deref(_, _) {
                         self.to.through.push(at.of)
                     } else {
                         self.to.stored.push(at.of)
-                    }
+                    };
+                    self.to.gives(&held, &[at.of])
                 },
                 Expr::Borrow(Mutability::Mut, p) => if let Some(at) = named(&mut *self.cx, p) {
                     if at.field is None && !at.deep { self.to.stored.push(at.of) };
                     self.to.places.push(at)
                 },
-                Expr::Borrow(Mutability::Shared, p) => if let Expr::Var(x) = bare(p) {
-                    self.to.lent.push(self.cx.names.of(x.as_bytes()))
+                Expr::Borrow(Mutability::Shared, p) => if let Some(at) = named(&mut *self.cx, p) {
+                    self.to.lent.push(at.of)
                 },
                 Expr::Call(c) => for a in &c.args {
-                    if let Expr::Var(x) = bare(a) {
-                        self.to.handed.push(self.cx.names.of(x.as_bytes()))
-                    }
+                    let held = held(self.cx, a);
+                    self.to.gives(&held, &[])
                 },
                 Expr::Perform(c) => for a in &c.args {
-                    if let Expr::Var(x) = bare(a) {
-                        self.to.handed.push(self.cx.names.of(x.as_bytes()))
-                    }
+                    let held = held(self.cx, a);
+                    self.to.gives(&held, &[])
+                },
+                Expr::With(w) => for a in &w.args {
+                    let held = held(self.cx, a);
+                    self.to.gives(&held, &[])
                 },
                 Expr::For(f) => { self.to.bound.push(self.cx.names.of(f.var.as_bytes())) },
                 Expr::Par(f) => { self.to.bound.push(self.cx.names.of(f.var.as_bytes())) },
@@ -109,19 +122,27 @@ handler Scans(mut cx: &mut Cx, mut to: &mut Scan) for Visit with Alloc, Panic {
                             self.to.places.push(At { deep: true, ..at })
                         }
                     };
+                    let xs: Buf<Name> = Buf::new();
                     for a in arms {
                         for q in &a.pats {
-                            for b in &q.binders {
-                                let x = self.cx.names.of(b.as_bytes());
-                                self.to.bound.push(x)
-                            }
+                            for b in &q.binders { xs.push(self.cx.names.of(b.as_bytes())) }
                         }
-                    }
+                    };
+                    let held = held(self.cx, on);
+                    self.to.gives(&held, &xs);
+                    self.to.bound.append(&mut xs)
                 },
                 _ => (),
             },
         }
     }
+}
+
+// What the value `e` holds.
+fn held(cx: &mut Cx, e: &Expr) -> Buf<Holds> with Alloc, Panic {
+    let out: Buf<Holds> = Buf::new();
+    holds(cx, e, &mut out);
+    out
 }
 
 // The place `p`; none where it is of no local.
@@ -177,11 +198,16 @@ pub fn opens(cx: &mut Cx, c: &Closure) with Alloc, Panic {
         let Some(Bound::Local(l)) = cx.lookup(*x) else { continue };
         let t = cx.local_of(l).ty;
         let s = &cx.here.scan;
-        let locked = cx.ty(t) is Ty::Mutex(_) && beyond(&s.lent, &own.lent, x);
+        let handed = beyond(&s.handed, &own.handed, x);
+        let shared = handed || beyond(&s.lent, &own.lent, x);
         // One that points to an `&mut` may be stored into, or handed to code that does.
-        let passes = beyond(&s.through, &own.through, x) || beyond(&s.handed, &own.handed, x);
-        if locked || beyond(&s.stored, &own.stored, x) || passes && leads_on(cx, t) {
-            points(cx, t, 0, &mut of)
+        let passes = handed || beyond(&s.through, &own.through, x);
+        let stored = beyond(&s.stored, &own.stored, x);
+        if !(shared || passes || stored) { continue };
+        let to: Buf<TyId> = Buf::new();
+        points(cx, t, 0, &mut to);
+        if stored || shared && locks(cx, t) || passes && to.iter().any(|u| cx.has_mut(*u)) {
+            of.append(&mut to)
         }
     };
     if of.is_empty() { return };
@@ -196,19 +222,23 @@ pub fn opens(cx: &mut Cx, c: &Closure) with Alloc, Panic {
     }
 }
 
-// Whether what an `&mut` of type `t` points to holds one.
-fn leads_on(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) else { return false };
-    cx.has_mut(u)
+// Whether what a shared borrow of a value of type `t` lends, or is, may be stored into.
+fn locks(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let u = if let Ty::Borrow(Mutability::Shared, u) = cx.ty(t) { u } else { t };
+    cx.synchronised(u)
 }
 
-// The locals in scope that the unit may call `x`, or that an `x` bound later may be a copy of.
+// The locals in scope that the unit may call `x`, or whose value an `x` bound later may hold.
 fn resolved(cx: &Cx, x: Name) -> Buf<LocalId> with Alloc, Panic {
     let out: Buf<LocalId> = Buf::new();
-    if let Some(Bound::Local(l)) = cx.lookup(x) { out.push(l) };
-    for c in &cx.here.scan.copies {
-        if c.0 != x { continue };
-        if let Some(Bound::Local(l)) = cx.lookup(c.1) { if !out.contains(&l) { out.push(l) } }
+    let names: Buf<Name> = Buf::new();
+    names.push(x);
+    let i = 0usize;
+    while i < names.len() {
+        let x = names[i];
+        i += 1;
+        if let Some(Bound::Local(l)) = cx.lookup(x) { out.push(l) };
+        for c in &cx.here.scan.copies { if c.0 == x && !names.contains(&c.1) { names.push(c.1) } }
     };
     out
 }
@@ -221,9 +251,20 @@ fn points(cx: &mut Cx, t: TyId, depth: u32, out: &mut Buf<TyId>) with Alloc, Pan
             out.push(u);
             points(cx, u, depth + 1, out)
         },
-        Ty::Mutex(u) | Ty::Array(_, u) => points(cx, u, depth + 1, out),
-        Ty::Named(d, _, _) => {
-            if !(cx.prog.data(d).shape is Shape::Struct(_)) { return };
+        Ty::Mutex(u) | Ty::Array(_, u) | Ty::Borrow(_, u) => points(cx, u, depth + 1, out),
+        Ty::Ref(_, u) | Ty::Rc(_, _, u) | Ty::Boxed(_, u) => points(cx, u, depth + 1, out),
+        Ty::Named(d, _, ts) => {
+            // Of one with parameters, what it is given may be in it.
+            for &u in &Buf::from_slice(cx.types.tys(ts)) { points(cx, u, depth + 1, out) };
+            if let Shape::Enum(vs) = cx.prog.data(d).shape {
+                for i in 0..vs.count() {
+                    let v = rows(&cx.prog.variants, vs)[i];
+                    for &u in &Buf::from_slice(cx.types.tys(v.fields)) {
+                        points(cx, u, depth + 1, out)
+                    }
+                };
+                return
+            };
             for i in 0..cx.prog.fields(d).len() {
                 let f = cx.prog.fields(d)[i].ty;
                 points(cx, f, depth + 1, out)

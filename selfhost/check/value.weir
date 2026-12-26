@@ -12,9 +12,9 @@ use ast;
 use ast::{Block, Call, Expr, FactOp, MatchMode, Mutability, Stmt};
 use builtin::{Arith, Array, Bits, Convert, Op, View};
 use check::aim;
-use check::aim::{Held, Kept};
+use check::aim::{Aim, Held, Kept};
 use check::cx::{Bound, Cx, LocalId, Self_};
-use check::decl::{Fact, FactTerm, Fn, Item, Param, Shape, count};
+use check::decl::{Fact, FactTerm, Fn, Item, Param, Shape};
 use check::decl;
 use check::expr::{bare};
 use check::fact::{Atom, Facts, Range, Term, Value};
@@ -28,7 +28,7 @@ use elab::name;
 use elab::name::{Name};
 use elab::wide;
 use elab::wide::{Domain, Wide, ZERO};
-use table::{List, Span, put, rows};
+use table::{List, Span, count, put, rows};
 use token::{IntTy};
 
 // A step from a place to one inside it.
@@ -72,6 +72,10 @@ pub struct Terms {
     pub carried: Buf<(u32, Taken)>,
     // What is true of the payloads that `Paid`s name.
     pub later: Buf<Atom>,
+    // What the value holds that the block, branch, arm or loop judged last answers.
+    pub ended: Buf<Aim>,
+    // The same of the `break`s of each loop being judged, by how many closures and loops it is in.
+    pub broke: Buf<(u32, usize, Aim)>,
 }
 
 // A write, by the last field of the place where it is one.
@@ -103,6 +107,8 @@ impl Terms {
             early: None,
             carried: Buf::new(),
             later: Buf::new(),
+            ended: Buf::new(),
+            broke: Buf::new(),
         }
     }
 }
@@ -135,6 +141,8 @@ pub struct Part: forget copy {
 }
 
 impl Clone for Truths = DeriveClone;
+impl Clone for Bounds = DeriveClone;
+impl Clone for Read = DeriveClone;
 impl Eq for Truths = DeriveEq;
 
 impl Eq for Paid {
@@ -170,6 +178,12 @@ impl Truths {
     // `l` was written.
     pub fn unpays(&mut self, l: LocalId) with Free {
         self.paid.retain(|p| p.of != l)
+    }
+
+    // Nothing is known from here on.
+    pub fn forget_all(&mut self) with Alloc, Panic {
+        self.facts.forget_where(|_| true);
+        self.paid.clear()
     }
 
     // The parts of the payload of variant `v` in `l`.
@@ -755,7 +769,8 @@ fn unwrapped(cx: &mut Cx, arms: &Buf<ast::MatchArm>) -> Option<Name> with Alloc,
     found
 }
 
-fn root(e: &Expr) -> &Expr {
+// What the place `e` is reached from.
+pub fn root(e: &Expr) -> &Expr {
     match e {
         Expr::At(_, e) => root(e),
         Expr::Field(b, _) | Expr::Deref(b, _) => root(b),

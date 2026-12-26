@@ -3,14 +3,14 @@
 use std::buf::{Buf};
 use std::set::{HashSet};
 use std::string::{String};
-use ast::{Block, Expr, MatchMode, Mutability};
+use ast::{Block, Expr, MatchMode, Mutability, NewInit};
 use builtin::{Array, Lanes, Op, View};
 use check::cx::{Cx};
-use check::decl::{FnId, Item, Param};
+use check::decl::{Fn, Item, Param};
 use check::entry::{ELEMENTS};
 use check::expr::{bare};
 use check::parts::{Part, Visit, walk};
-use check::types::{Ty};
+use check::types::{ERROR, FnTyId, Ty, TyId};
 use elab::name::{Name};
 use table::{Span, put, rows};
 
@@ -45,15 +45,40 @@ pub struct Hand: forget copy {
     part: Bool,
     // Whether it is an `&mut`, which one that is no function's may write through.
     lent: Bool,
-    to: Name,
+    // Whether it may as well be a value that only its type tells from an `&mut`.
+    read: Bool,
+    // The function whose answer holds it.
+    via: Option<Name>,
+    to: Into,
     at: u32,
 }
 
-// `name` is bound to a borrow of some of what `of` leads to. Which part goes unsaid: a path after it is
-// none of what `of` leads to, so a write there is of everything.
+enum Into: forget copy {
+    Code(Name),
+    Op(Name),
+    Handler(Name),
+}
+
+// `name` is bound to a borrow of some of what `of` leads to, or, where `read`, to a value read there. Which
+// part goes unsaid: a path after it is none of what `of` leads to, so a write there is of everything.
 struct Alias: forget copy {
     name: Name,
     of: Name,
+    read: Bool,
+}
+
+// A local, or a field of it, that a value may hold an `&mut` of, or was `read` from.
+pub struct Holds: forget copy {
+    pub name: Name,
+    field: Option<Name>,
+    read: Bool,
+    via: Option<Name>,
+}
+
+impl Holds {
+    fn alias(self, name: Name) -> Alias {
+        Alias { name, of: self.name, read: self.read || self.via.is_some() }
+    }
 }
 
 // Keeps the names assigned below, and those bound again, which may not be the parameter's.
@@ -68,28 +93,28 @@ handler Assigned(
     // Those handed on, or a field of each, to the function of that name as that argument; whether by
     // an `&mut`.
     handed: &mut Buf<(Name, Option<Name>, Name, u32, Lent)>,
-    // Those lent to code that is not known.
-    lent: &mut Buf<(Name, Option<Name>)>,
+    // Those among what a value handed on holds, by what takes it and as which argument.
+    within: &mut Buf<(Holds, Into, u32)>,
 ) for Visit with Alloc, Panic {
     fallible fn part(p, _line, _depth) {
         match p {
             Part::Let(l) => {
                 let x = self.cx.names.of(l.name.as_bytes());
                 self.bound.push(x);
-                let held: Buf<(Name, Option<Name>)> = Buf::new();
+                let held: Buf<Holds> = Buf::new();
                 holds(self.cx, &l.init, &mut held);
-                for &(of, _) in &held { self.alias.push(Alias { name: x, of }) }
+                for h in &held { self.alias.push(h.alias(x)) }
             },
             Part::Expr(Expr::Assign(p, v)) => {
-                let held: Buf<(Name, Option<Name>)> = Buf::new();
+                let held: Buf<Holds> = Buf::new();
                 if let Expr::Var(x) = root(p) {
                     holds(self.cx, v, &mut held);
                     let x = self.cx.names.of(x.as_bytes());
-                    for &(of, _) in &held { self.alias.push(Alias { name: x, of }) }
+                    for h in &held { self.alias.push(h.alias(x)) }
                 } else {
                     // Behind what a call answers.
                     holds(self.cx, root(p), &mut held);
-                    for &(x, _) in &held { self.past.push(x) }
+                    for h in &held { self.past.push(h.name) }
                 };
                 match bare(p) {
                     Expr::Deref(b, _) => match bare(b) {
@@ -117,24 +142,32 @@ handler Assigned(
                 }
             },
             Part::Expr(Expr::Perform(p)) => {
-                let held: Buf<(Name, Option<Name>)> = Buf::new();
-                for a in &p.args { holds(self.cx, a, &mut held) };
-                self.lent.append(&mut held)
+                let to = Into::Op(self.cx.names.of(p.op.as_bytes()));
+                for a in &p.args, i in 0u32.. {
+                    let held = hands(self.cx, a, to, i);
+                    self.within.append(&mut held)
+                }
             },
             Part::Expr(Expr::With(w)) => {
-                let held: Buf<(Name, Option<Name>)> = Buf::new();
-                for a in &w.args { holds(self.cx, a, &mut held) };
-                self.lent.append(&mut held)
+                let to = Into::Handler(self.cx.names.of(w.handler.as_bytes()));
+                for a in &w.args, i in 0u32.. {
+                    let held = hands(self.cx, a, to, i);
+                    self.within.append(&mut held)
+                }
             },
             Part::Expr(Expr::Call(c)) => for a in &c.args, i in 0u32.. {
                 let p = match bare(a) {
                     Expr::Borrow(Mutability::Mut, p) => &**p,
                     a => a,
                 };
-                let Some((x, f)) = under(p) else { continue };
+                let to = self.cx.names.of(c.callee.as_bytes());
+                let Some((x, f)) = under(p) else {
+                    let held = hands(self.cx, a, Into::Code(to), i);
+                    self.within.append(&mut held);
+                    continue
+                };
                 let x = self.cx.names.of(x.as_bytes());
                 let f = f.map(|f| self.cx.names.of(f.as_bytes()));
-                let to = self.cx.names.of(c.callee.as_bytes());
                 let lent = match bare(a) {
                     Expr::Borrow(Mutability::Mut, p) if bare(p) is Expr::Var(_) => Lent::Itself,
                     Expr::Borrow(Mutability::Mut, _) => Lent::Behind,
@@ -149,11 +182,12 @@ handler Assigned(
                 for q in &c.params { self.bound.push(self.cx.names.of(q.name.as_bytes())) }
             },
             Part::Expr(Expr::Match(m, on, arms)) => {
-                let held: Buf<(Name, Option<Name>)> = Buf::new();
+                let held: Buf<Holds> = Buf::new();
                 match m {
                     MatchMode::Value => holds(self.cx, on, &mut held),
                     MatchMode::Borrow(Mutability::Mut) => if let Some((p, _)) = under(on) {
-                        held.push((self.cx.names.of(p.as_bytes()), None))
+                        let name = self.cx.names.of(p.as_bytes());
+                        held.push(Holds { name, field: None, read: false, via: None })
                     } else {
                         holds(self.cx, root(on), &mut held)
                     },
@@ -164,7 +198,7 @@ handler Assigned(
                         for b in &q.binders {
                             let x = self.cx.names.of(b.as_bytes());
                             self.bound.push(x);
-                            for &(of, _) in &held { self.alias.push(Alias { name: x, of }) }
+                            for h in &held { self.alias.push(h.alias(x)) }
                         }
                     }
                 }
@@ -176,7 +210,7 @@ handler Assigned(
                 if m.mutability is Mutability::Shared { return };
                 let (p, _) = under(&m.scrutinee) ?? return;
                 let p = self.cx.names.of(p.as_bytes());
-                self.alias.push(Alias { name: x, of: p })
+                self.alias.push(Alias { name: x, of: p, read: false })
             },
             _ => (),
         }
@@ -204,25 +238,77 @@ fn root(p: &Expr) -> &Expr {
     }
 }
 
-// Adds to `out` the locals, or the field of each, that the value `e` may hold an `&mut` of.
-fn holds(cx: &mut Cx, e: &Expr, out: &mut Buf<(Name, Option<Name>)>) with Alloc, Panic {
+// Adds to `out` what the value `e` may hold an `&mut` of.
+pub fn holds(cx: &mut Cx, e: &Expr, out: &mut Buf<Holds>) with Alloc, Panic {
+    let whole = |name: Name, read: Bool| -> Holds { Holds { name, field: None, read, via: None } };
     match bare(e) {
-        Expr::Var(x) => out.push((cx.names.of(x.as_bytes()), None)),
+        Expr::Var(x) => out.push(whole(cx.names.of(x.as_bytes()), false)),
         Expr::Borrow(Mutability::Mut, p) => if let Some((x, f)) = under(p) {
-            let f = f.map(|f| cx.names.of(f.as_bytes()));
-            out.push((cx.names.of(x.as_bytes()), f))
+            let field = f.map(|f| cx.names.of(f.as_bytes()));
+            out.push(Holds { field, ..whole(cx.names.of(x.as_bytes()), false) })
         } else {
             holds(cx, root(p), out)
         },
-        Expr::If(i) => for b in [&i.then, &i.otherwise] {
-            if let Some(t) = &b.tail { holds(cx, t, out) }
+        Expr::Field(_, _) | Expr::Deref(_, _) => if let Some((x, _)) = under(e) {
+            out.push(whole(cx.names.of(x.as_bytes()), true))
+        } else {
+            holds(cx, root(e), out)
         },
-        Expr::Block(b) | Expr::Unsafe(b) => if let Some(t) = &b.tail { holds(cx, t, out) },
+        Expr::If(i) => for b in [&i.then, &i.otherwise] { ends(cx, b, out) },
+        Expr::Block(b) | Expr::Unsafe(b) | Expr::Shield(b) => ends(cx, b, out),
+        Expr::With(w) => ends(cx, &w.body, out),
+        Expr::WithCanon(w) => ends(cx, &w.body, out),
+        Expr::Within(w) => ends(cx, &w.body, out),
+        Expr::Activate(a) => ends(cx, &a.body, out),
+        Expr::OnAbort(o) => holds(cx, &o.body, out),
+        Expr::Loop(l) => {
+            with Broken(cx, out);
+            walk(Part::Block(&l.body), 0, 0)
+        },
         Expr::Match(_, _, arms) => for a in arms { holds(cx, &a.body, out) },
+        Expr::VariantMatch(m) | Expr::ReflectMatch(m) => {
+            holds(cx, &m.then, out);
+            if let Some(e) = &m.otherwise { holds(cx, e, out) }
+        },
         Expr::StructLit(s) => for f in &s.fields { holds(cx, &f.value, out) },
-        Expr::Call(c) => for a in &c.args { holds(cx, a, out) },
+        Expr::ArrayLit(es) => for x in es { holds(cx, x, out) },
+        Expr::New(n) => match &n.init {
+            NewInit::Struct(fs) => for f in fs { holds(cx, &f.value, out) },
+            NewInit::Variant(Some(es)) => for x in es { holds(cx, x, out) },
+            NewInit::Variant(None) => (),
+            NewInit::Value(x) => holds(cx, x, out),
+        },
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            let from = out.len();
+            for a in &c.args { holds(cx, a, out) };
+            if !(cx.item(n) is Some(Item::Fn(_))) { return };
+            for h in &mut out[from..] { h.via = Some(n) }
+        },
+        Expr::Perform(p) => for a in &p.args { holds(cx, a, out) },
         _ => (),
     }
+}
+
+fn ends(cx: &mut Cx, b: &Block, out: &mut Buf<Holds>) with Alloc, Panic {
+    if let Some(t) = &b.tail { holds(cx, t, out) }
+}
+
+// Adds to `out` what the values that some code breaks off a loop with hold, those of the loops in it too.
+handler Broken(cx: &mut Cx, out: &mut Buf<Holds>) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(Expr::Break(_, Some(e))) = p else { return };
+        let held: Buf<Holds> = Buf::new();
+        holds(self.cx, e, &mut held);
+        self.out.append(&mut held)
+    }
+}
+
+// What argument `e`, the `i`th of `to`, holds.
+fn hands(cx: &mut Cx, e: &Expr, to: Into, i: u32) -> Buf<(Holds, Into, u32)> with Alloc, Panic {
+    let held: Buf<Holds> = Buf::new();
+    holds(cx, e, &mut held);
+    held.iter().map(|h| (*h, to, i)).collect()
 }
 
 // The local that `p` is a place behind.
@@ -243,23 +329,25 @@ struct Names {
 }
 
 impl Names {
-    // The parameters that `x` may be, or be a borrow of some of, and whether it may be that. A name bound
-    // to borrows of several may be of each, and one that a parameter has too may be that.
-    fn params(&self, x: Name) -> Buf<(u32, Bool)> with Alloc, Panic {
-        let out: Buf<(u32, Bool)> = Buf::new();
+    // The parameters that `x` may be, or be a borrow of some of, whether it may be that, and whether it may
+    // be a value read there. A name bound to borrows of several may be of each, and one that a parameter
+    // has too may be that.
+    fn params(&self, x: Name) -> Buf<(u32, Bool, Bool)> with Alloc, Panic {
+        let out: Buf<(u32, Bool, Bool)> = Buf::new();
         let again = self.bound.contains(&x);
-        if let Some(i) = self.number(x) { out.push((i, again)) };
+        if let Some(i) = self.number(x) { out.push((i, again, false)) };
         if !again { return out };
-        let left: Buf<Name> = Buf::new();
-        let met: HashSet<Name> = HashSet::new();
-        left.push(x);
-        while let Some(x) = left.pop() {
-            if !met.insert(x) { continue };
+        let left: Buf<(Name, Bool)> = Buf::new();
+        let met: HashSet<(Name, Bool)> = HashSet::new();
+        left.push((x, false));
+        while let Some((x, read)) = left.pop() {
+            if !met.insert((x, read)) { continue };
             let from = self.alias.partition_point(|a| a.name.0 < x.0);
             for a in &self.alias[from..] {
                 if a.name != x { break };
-                if let Some(i) = self.number(a.of) { out.push((i, true)) };
-                left.push(a.of)
+                let read = read || a.read;
+                if let Some(i) = self.number(a.of) { out.push((i, true, read)) };
+                left.push((a.of, read))
             }
         };
         out
@@ -284,9 +372,9 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
     let alias: Buf<Alias> = Buf::new();
     let past: Buf<Name> = Buf::new();
     let handed: Buf<(Name, Option<Name>, Name, u32, Lent)> = Buf::new();
-    let lent: Buf<(Name, Option<Name>)> = Buf::new();
+    let held: Buf<(Holds, Into, u32)> = Buf::new();
     {
-        with Assigned(cx, &mut met, &mut bound, &mut alias, &mut past, &mut handed, &mut lent);
+        with Assigned(cx, &mut met, &mut bound, &mut alias, &mut past, &mut handed, &mut held);
         walk(Part::Block(b), 0, 0)
     };
     let out: Buf<Write> = Buf::new();
@@ -294,14 +382,15 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
     bound.sort_unstable_by_key(|n| n.0);
     let names = Names { borrowed, bound, alias };
     for &(x, field, to, at, lent) in &handed {
-        // What a callback does with it is not known.
-        let runs = rows(&cx.prog.params, ps).iter().any(
-            |p| p.name == to && cx.ty(p.ty) is Ty::Fn(_),
-        );
-        for &(param, part) in &names.params(x) {
+        let runs = callback(cx, ps, to);
+        for &(param, part, read) in &names.params(x) {
             let field = if part { None } else { field };
-            if runs {
-                out.push(Write { param, field, whole: false })
+            let read = read || lent is Lent::No;
+            if let Some(f) = runs {
+                // What it does with it is not known.
+                if !read || takes(cx, at_of(cx, f, at), false) {
+                    out.push(Write { param, field, whole: false })
+                }
             } else {
                 let lent = match lent {
                     Lent::No => false,
@@ -310,25 +399,79 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
                     Lent::Itself => !part,
                     Lent::Name => !part || takes_mut(cx, to, at),
                 };
-                cx.hands.push(Hand { by, param, field, part, lent, to, at })
+                let to = Into::Code(to);
+                cx.hands.push(Hand { by, param, field, part, lent, read, via: None, to, at })
             }
         }
     };
-    for &(x, field) in &lent {
-        for &(param, part) in &names.params(x) {
-            out.push(Write { param, field: if part { None } else { field }, whole: false })
+    for &(h, to, at) in &held {
+        let runs = if let Into::Code(n) = to { callback(cx, ps, n) } else { None };
+        for &(param, part, read) in &names.params(h.name) {
+            let field = if part { None } else { h.field };
+            let read = read || h.read;
+            if let Some(f) = runs {
+                if takes(cx, at_of(cx, f, at), !read) {
+                    out.push(Write { param, field, whole: false })
+                };
+                continue
+            };
+            let lent = if let Into::Code(n) = to { !read && takes_mut(cx, n, at) } else { false };
+            cx.hands.push(Hand { by, param, field, part: true, lent, read, via: h.via, to, at })
         }
     };
     for &x in &past {
-        for &(param, _) in &names.params(x) { out.push(Write { param, field: None, whole: false }) }
+        for &(param, _, _) in &names.params(x) {
+            out.push(Write { param, field: None, whole: false })
+        }
     };
     for &(x, field) in &met {
-        for &(param, part) in &names.params(x) {
+        for &(param, part, _) in &names.params(x) {
             out.push(Write { param, field: if part { None } else { field }, whole: !part })
         }
     };
     for i in 0..out.len() { out[i] = seen(cx, ps, out[i]) };
     put(&mut cx.prog.writes, &out)
+}
+
+// The type of the parameter `n` among `ps`, where it is code.
+fn callback(cx: &Cx, ps: Span<Param>, n: Name) -> Option<FnTyId> with Panic {
+    for p in rows(&cx.prog.params, ps) {
+        if p.name != n { continue };
+        if let Ty::Fn(f) = cx.ty(p.ty) { return Some(f) }
+    };
+    None
+}
+
+// The type of the argument `i` of a callback of type `f`.
+fn at_of(cx: &Cx, f: FnTyId, i: u32) -> TyId with Panic {
+    cx.types.tys(cx.types.fn_of(f).params).get(usize::from(i)).copied() ?? ERROR
+}
+
+// Whether code given a value as one of type `t` may write through an `&mut` that it holds; `sure`: it does
+// hold one, which a type parameter may stand for.
+fn takes(cx: &mut Cx, t: TyId, sure: Bool) -> Bool with Alloc, Panic {
+    if cx.ty(t) is Ty::Borrow(Mutability::Shared, _) { return false };
+    cx.has_mut(t) || sure && cx.types.has_params(t)
+}
+
+fn function(cx: &Cx, n: Name) -> Option<Fn> with Panic {
+    if let Some(Item::Fn(f)) = cx.item(n) { Some(cx.prog.fun(f)) } else { None }
+}
+
+// Whether what `h` is handed to may write through it, by the type it takes it as.
+fn is_taken(cx: &mut Cx, h: &Hand) -> Bool with Alloc, Panic {
+    let ps: Buf<Span<Param>> = Buf::new();
+    match h.to {
+        Into::Code(n) => if let Some(f) = function(cx, n) { ps.push(f.params) },
+        Into::Op(n) => for o in &cx.prog.ops { if o.name == n { ps.push(o.params) } },
+        Into::Handler(n) => for o in &cx.prog.handlers { if o.name == n { ps.push(o.fields) } },
+    };
+    for &ps in &ps {
+        let Some(p) = rows(&cx.prog.params, ps).get(usize::from(h.at)) else { continue };
+        let t = p.ty;
+        if takes(cx, t, !h.read) { return true }
+    };
+    false
 }
 
 // Whether `to`, a built-in or a closure, may take an `&mut` as its argument `at`, which it writes through.
@@ -363,29 +506,36 @@ fn is_in(w: Write, ms: &[Write]) -> Bool {
 // Adds to each function what those it hands its parameters on to write there, once all are read.
 pub fn spreads(cx: &mut Cx) with Alloc, Panic {
     let hands = replace(&mut cx.hands, Buf::new());
-    // By hand, the function it is to and where the writes of that one were when it was last gone over:
-    // those that learnt nothing since have nothing new for it.
-    let last: Buf<(Option<FnId>, Option<(u32, u32)>)> = Buf::with_capacity(hands.len());
-    for h in &hands {
-        let to = if let Some(Item::Fn(to)) = cx.item(h.to) { Some(to) } else { None };
-        last.push((to, None))
-    };
+    // By hand, where the writes of the function it is to were when it was last gone over: one that learnt
+    // nothing since has nothing new for it.
+    let last: Buf<Option<(u32, u32)>> = Buf::new();
+    last.resize(hands.len(), None);
     let news = !hands.is_empty();
     while news {
         news = false;
-        for h in &hands, (to, was) in &mut last {
+        for h in &hands, was in &mut last {
             let by = cx.prog.fns[h.by];
             // What std publishes is all of it.
             if by.entry.is_some() { continue };
+            // One that answers no `&mut` hands none on.
+            if let Some(f) = h.via.and_then(|n| function(cx, n)) {
+                if !takes(cx, f.ret, !h.read) { continue }
+            };
             let more: Buf<Write> = Buf::new();
-            let writes = if let Some(to) = *to {
-                let s = cx.prog.fun(to).writes;
-                if replace(was, Some((s.at, s.len))) == Some((s.at, s.len)) { continue };
-                rows(&cx.prog.writes, s)
+            let fun = if let Into::Code(n) = h.to { function(cx, n) } else { None };
+            // A function's parameter that is an `&mut` has a footprint; any other use of one is of all.
+            let own = fun.filter(|f| {
+                let p = rows(&cx.prog.params, f.params).get(usize::from(h.at));
+                p.is_some_and(|p| cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _))
+            });
+            let now = if let Some(f) = own { (f.writes.at, f.writes.len) } else { (0, 0) };
+            if replace(was, Some(now)) == Some(now) { continue };
+            let writes = if let Some(f) = own {
+                rows(&cx.prog.writes, f.writes)
             } else {
-                if replace(was, Some((0, 0))).is_some() { continue };
-                // A built-in, or a closure.
-                if h.lent { more.push(Write { param: h.param, field: h.field, whole: false }) };
+                if fun.is_none() && h.lent || is_taken(cx, h) {
+                    more.push(Write { param: h.param, field: h.field, whole: false })
+                };
                 &[]
             };
             for w in writes {

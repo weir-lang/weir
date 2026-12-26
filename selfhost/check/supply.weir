@@ -11,8 +11,7 @@ use std::map::{HashMap};
 use ast::{BoundAttr, GroundAtom, Kind};
 use check::conform::{allocates, halts_well};
 use check::cx::{CapId, Cx};
-use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op, count};
-use check::types::{DataId, Ty};
+use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op};
 use check::droprow::{ended_in};
 use check::edge::{blamed};
 use check::ending::{ending};
@@ -20,7 +19,7 @@ use check::extent;
 use check::extent::{Asked, Late, extents, is_said};
 use check::install::{within};
 use check::limits::{bit, is_within, numbered, row_of};
-use check::nature::{Nature, is_so, matters, says, unmoved};
+use check::nature::{NATURES, Nature, is_so, matters, says, unmoved};
 use check::numbers::{DeriveRenumber, Renumber};
 use check::report::{Checking, Rule};
 use check::rerun::{Rerun};
@@ -32,11 +31,11 @@ use check::say_cap;
 use check::say_conform;
 use check::say_supply;
 use check::ties::{Tie};
-use check::types::{CapTy, EffectId, Inside, TyId};
+use check::types::{CapTy, DataId, EffectId, Inside, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use place::{Places};
-use table::{Span, rows};
+use table::{Span, count, rows};
 
 pub enum What: forget copy {
     // The op does not abort.
@@ -240,19 +239,30 @@ fn typed(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Buf<(By, What, Need)> wit
     };
     if let Some((ps, caps)) = of {
         let given = Buf::from_slice(supplies_of(cx, caps));
-        let halts = if let Did::Call(g, _) = a.did {
-            cx.prog.published(g).map(|p| p.halts) ?? 0
+        let (halts, asks) = if let Did::Call(g, _) = a.did {
+            cx.prog.published(g).map(|p| (p.halts, p.asks)) ?? (0, [0; 7])
         } else {
-            0
+            (0, [0; 7])
         };
         for &b in &given, i in 0u32.. {
             let t = cap_at(cx, ps, i) ?? continue;
-            let says = cx.types.kinds.at(cx.types.bound_of(t.bound).kinds).iter().any(
+            let kind = cx.types.kinds.at(cx.types.bound_of(t.bound).kinds).iter().any(
                 |k| k.op == name::PANIC_OP,
             );
-            if !says && i < 64 && halts & 1 << i != 0 {
+            if !kind && i < 64 && halts & 1 << i != 0 {
                 let is = What::Steady(name::PANIC_OP);
                 out.push((b, is, Need { of: i, is }))
+            };
+            // What its code asks, which its signature may leave unsaid.
+            for &(n, _) in &NATURES, &on in &asks {
+                if i < 64
+                    && on & 1 << i != 0
+                    && !says(cx, t, false, n)
+                    && matters(cx, t.effect, n)
+                {
+                    let is = What::Is(n);
+                    out.push((b, is, Need { of: i, is }))
+                }
             };
             for &n in &said_by(cx, t, i) {
                 let is = match n.is {

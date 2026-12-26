@@ -5,15 +5,16 @@
 // A line this does not read is one no rule judged here asks for; `Prog::lines` has them all.
 use std::buf::{Buf};
 use check::cx::{Cx};
-use check::decl::{CapParam, Fn, Param, Published, TParam, count};
+use check::decl::{CapParam, Fn, Param, Published, TParam};
 use check::entry_copy::{copied};
 use check::footprint::{Write};
 use check::gets;
+use check::nature::{NATURES};
 use check::puts;
 use check::slots;
 use check::types::{ParamId};
 use elab::name::{Name};
-use table::{Span, put, rows};
+use table::{Span, count, put, rows};
 
 // The field of a write of elements: none a struct declares, so no fact is of it.
 pub const ELEMENTS: &[u8] = b"[..]";
@@ -26,14 +27,20 @@ pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
     let aborts: Buf<(u32, Name)> = Buf::new();
     let diverges = false;
     let (enters, halts): (u64, u64) = (0, 0);
+    let asks = [0u64; 7];
     for l in lines.lines() {
         if l == b"may diverge" {
             diverges = true
         } else if let Some(l) = l.strip_prefix(b"bound ") {
             let (c, l) = l.split_once_str(b": ") ?? continue;
+            let i = cap(cx, f.caps, c).filter(|i| *i < 64) ?? continue;
             // One that names other ops too was written so.
-            if l.split_once_str(b" { panic: terminal }").is_none() { continue };
-            if let Some(i) = cap(cx, f.caps, c) && i < 64 { halts |= 1 << i }
+            if l.split_once_str(b" { panic: terminal }").is_some() { halts |= 1 << i };
+            // Its attributes follow its type, and may a row.
+            for w in l.split_str(b" ") {
+                if w == b"row" { break };
+                for (_, word) in &NATURES, k in 0usize.. { if w == *word { asks[k] |= 1 << i } }
+            }
         } else if let Some(l) = l.strip_prefix(b"writes through ") {
             footprint(cx, f.params, l, &mut writes)
         } else if let Some(l) = l.strip_prefix(b"aborts: ") {
@@ -55,7 +62,7 @@ pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
     let aborts = put(&mut cx.prog.aborts, &aborts);
     let lines = put(&mut cx.prog.texts, lines);
     let entry = Some(count(cx.prog.published.len()));
-    cx.prog.published.push(Published { diverges, aborts, enters, halts, lines });
+    cx.prog.published.push(Published { diverges, aborts, enters, halts, asks, lines });
     Fn { writes: put(&mut cx.prog.writes, &writes), entry, ..f }
 }
 

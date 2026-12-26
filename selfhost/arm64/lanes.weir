@@ -6,12 +6,12 @@
 // operation may work on too, since none faults. What A64 does not do to lanes is done to each by itself.
 use native::mir::{Lane, Bin, Cast, Rep, Reg, Test, Trap, Un, Val, bytes};
 use arm64::float;
-use arm64::hold::{Cx, Place, bits, copy_vec, imm, load_from, load_vec, now, ones};
+use arm64::hold::{Cx, Place, bits, copy_vec, imm, load_from, load_vec, now};
 use arm64::hold::{store_to, store_vec, vec_bit, wide};
-use arm64::ins::{Across, Alu, Asm, Cond, Gpr, Ins, Lanes2, Lanes3, LanesShift, Pick, Real};
+use arm64::ins::{Across, Alu, Asm, Cond, Gpr, Ins, Lanes2, Lanes3, LanesShift, Pick, Real, twice};
 use arm64::ins::{Shift, Vec, Weave, Width};
 use arm64::scalar;
-use machine::regs::{Home};
+use machine::regs::{Home, ones, piece};
 
 // How a vector's lanes are held one at a time, and how many there are.
 enum Shape: forget copy {
@@ -55,21 +55,6 @@ impl Shape {
 // How many bytes of the frame a vector takes.
 pub fn size(r: Rep) -> u32 {
     if let Rep::Vector(Lane::Truth, n, _) = r { u32::from(n) } else { bytes(r).wrap::<u32>() }
-}
-
-// The next bytes of `left` one access has.
-fn piece(left: u32) -> u32 {
-    if 16 <= left {
-        16
-    } else if 8 <= left {
-        8
-    } else if 4 <= left {
-        4
-    } else if 2 <= left {
-        2
-    } else {
-        1
-    }
 }
 
 // Runs `f` for the pieces of `n` lanes of `each` bytes: the first lane of one, and how many it has.
@@ -201,7 +186,7 @@ fn widened(x: Vec, to: Width) with Asm {
     let w: Width = B;
     while w != to {
         ins(Ins::LanesShift(VLongS, false, w, x, x, 0));
-        w = above(w)
+        w = twice(w)
     }
 }
 
@@ -210,14 +195,6 @@ fn below(w: Width) -> Width {
         X => W,
         W => H,
         _ => B,
-    }
-}
-
-fn above(w: Width) -> Width {
-    match w {
-        B => H,
-        H => W,
-        _ => X,
     }
 }
 
@@ -725,7 +702,7 @@ pub fn unary(cx: Cx, d: Reg, o: Un, r: Rep, a: Val) with Asm, Panic {
                 let v: Width = B;
                 while v != w {
                     two(VPairsLong, v, to, to);
-                    v = above(v)
+                    v = twice(v)
                 }
             },
             _ => ins(Ins::Trap),
@@ -910,6 +887,6 @@ fn resized(x: Vec, v: Width, w: Width, signed: Bool) with Asm {
     }
     while v.bytes() < w.bytes() {
         ins(Ins::LanesShift(if signed { VLongS } else { VLongU }, false, v, x, x, 0));
-        v = above(v)
+        v = twice(v)
     }
 }

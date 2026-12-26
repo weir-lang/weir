@@ -24,7 +24,7 @@ use check::origin;
 use check::prove;
 use check::report::{Checking, Rule, Spot, Told};
 use check::row;
-use check::row::{Aborts, By, Did, Follow, supplies_of};
+use check::row::{Aborts, Act, By, CodeId, Did, Follow, Given_, supplies_of};
 use check::say_cap::{binds};
 use check::thrown::{throws};
 use check::types::{TyId};
@@ -36,7 +36,7 @@ use diag::{FixClass};
 use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
-use table::{rows};
+use table::{Span, rows};
 
 // Some acts of unit `unit`, those from `from` to `to`: a point an abort starts at.
 pub struct Acts: forget copy {
@@ -483,11 +483,15 @@ fn ends(cx: &mut Cx, p: &mut Path, names: (usize, usize), values: (usize, usize)
 {
     if p.over { return };
     let line = cx.at;
+    // Whether the allocator of something in them runs a clause, before the next guard does.
+    let frees = false;
     for i in values.0..values.1 {
         let w = cx.here.body.pending[i];
-        if flow::owes(cx, w.ty) { p.breaks(rule_of(cx, w.ty), line, Why::Waits(w)) }
+        if flow::owes(cx, w.ty) { p.breaks(rule_of(cx, w.ty), line, Why::Waits(w)) };
+        frees |= cx.owns(w.ty).any(Owns::RELEASED)
     };
     for &l in &cx.locals_in(names.0, names.1) {
+        frees |= !p.at.is_gone(l) && cx.owns(cx.local_of(l).ty).any(Owns::RELEASED);
         if let Some(r) = flow::left_by(cx, &p.at, l) {
             if r is Rule::Init && cx.here.outs.contains(&l) {
                 let owed = flow::part_owes(cx, &p.at, l);
@@ -497,7 +501,8 @@ fn ends(cx: &mut Cx, p: &mut Path, names: (usize, usize), values: (usize, usize)
             }
         };
         p.at.ends(l)
-    }
+    };
+    if frees { prove::frees_from(cx, &mut p.at.truths) }
 }
 
 // Leaving a `linear` value to an abort is R-Edge's.
@@ -915,24 +920,63 @@ fn may_land(cx: &Cx, of: Acts, to: CapId) -> Bool with Panic {
     )
 }
 
-// Whether one of the acts `of` is seen to abort to the `with` of `to`. One that may only once every unit
-// is known does not say so.
-fn lands(cx: &Cx, of: Acts, to: CapId) -> Bool with Panic {
-    // Those of a closure among them run where it is called.
-    let own = (of.from..of.to).iter().map(|i| cx.row.act(i).within.0).min() ?? return false;
-    for i in of.from..of.to {
-        let a = cx.row.act(i);
-        if a.within.0 != own { continue };
+// Whether one of the acts `of`, or of the closures that they run or hand on, may abort to the `with` of
+// `to`, itself or by a handler that is given it.
+fn lands(cx: &Cx, of: Acts, to: CapId) -> Bool with Alloc, Panic {
+    let gets = |caps: Span<By>| -> Bool {
+        supplies_of(cx, caps).iter().any(
+            |b| if let By::Installed(h, c, _) = *b {
+                c == to && aborts_to(cx, h, None, false)
+            } else {
+                false
+            },
+        )
+    };
+    // Those made before that run now: closures by their code, and the acts that install what one uses.
+    let codes: Buf<CodeId> = Buf::new();
+    let uses: Buf<By> = Buf::new();
+    let sees = |a: Act| -> Bool {
         match a.did {
             Did::Perform(By::Installed(h, c, _), op, _) if c == to => {
-                if aborts_to(cx, h, Some(op), !a.shielded) { return true }
+                return aborts_to(cx, h, Some(op), !a.shielded)
             },
+            Did::Perform(b, _, _) => uses.push(b),
             Did::Call(g, caps) => for &b in supplies_of(cx, caps), k in 0u32.. {
+                uses.push(b);
                 let By::Installed(h, c, _) = b else { continue };
                 if c == to && throws(cx, g, k) && aborts_to(cx, h, None, false) { return true }
             },
+            Did::Install(_, _, caps) | Did::Canon(_, caps) => return gets(caps),
+            Did::Runs(c) => codes.push(c),
+            Did::Hands(_, _, Given_::Literal(c)) | Did::Lends(_, _, Given_::Literal(c)) => {
+                codes.push(c)
+            },
             _ => (),
+        };
+        false
+    };
+    for i in of.from..of.to { if sees(cx.row.act(i)) { return true } };
+    let first = cx.row.first_act();
+    let k = 0usize;
+    while k < codes.len() {
+        let c = codes[k];
+        k += 1;
+        if codes[..k - 1].iter().any(|d| d.0 == c.0) { continue };
+        for i in first..of.from {
+            let a = cx.row.act(i);
+            if a.within.0 == c.0 && sees(a) { return true }
         }
+    };
+    if uses.is_empty() { return false };
+    for i in first..of.from {
+        let (is, caps) = match cx.row.act(i).did {
+            Did::Install(_, d, caps) => (uses.iter().any(
+                |b| if let By::Installed(_, c, _) = *b { c == d } else { false },
+            ), caps),
+            Did::Canon(e, caps) => (uses.contains(&By::Canonical(e)), caps),
+            _ => continue,
+        };
+        if is && gets(caps) { return true }
     };
     false
 }

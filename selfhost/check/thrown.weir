@@ -2,7 +2,7 @@
 // any body is judged: what a path knows past a `with` turns on the aborts to it (docs/core.md
 // R-OverflowFact clause 6), and check::row says where they go only once every unit is.
 //
-// One not found here may abort all the same, by a closure or a handler it installs.
+// One that hands its capability to a handler, or uses it in a closure, is taken to.
 use std::buf::{Buf};
 use std::string::{String};
 use ast::{CapArg, Expr, Kind, Program};
@@ -14,31 +14,36 @@ use check::row::{cap_at, kind_of};
 use elab::name::{Name};
 use table::{rows};
 
-// What a function does with its capability parameters by its own code, outside any closure.
+// What a function does with its capability parameters by its own code, by the names it has for them, one
+// bound to another there among them.
 struct Does {
     performs: Buf<(String, String)>,
     // Each call, by the name of what it calls, and what it gives as which capability.
     gives: Buf<(String, u32, String)>,
-    // The names that something in it binds to another capability.
-    bound: Buf<String>,
+    // Those that a handler it installs is given.
+    installs: Buf<String>,
 }
 
-handler Collects(mut does: &mut Does, mut inside: Option<u32>) for Visit with Alloc, Panic {
-    fallible fn part(p, _line, depth) {
-        if let Some(d) = self.inside && depth > d { return };
-        self.inside = None;
+handler Collects(mut does: &mut Does) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
         let Part::Expr(e) = p else { return };
-        match e {
-            Expr::Closure(_) => self.inside = Some(depth),
-            Expr::With(w) => self.does.bound.push(w.cap.clone()),
-            Expr::WithCanon(w) => self.does.bound.push(w.cap.clone()),
-            Expr::Perform(p) => self.does.performs.push((p.cap.clone(), p.op.clone())),
-            Expr::Call(c) => for a in &c.caps, i in 0u32.. {
-                let CapArg::Name(n, _) = a else { continue };
-                self.does.gives.push((c.callee.clone(), i, n.clone()))
+        let given = match e {
+            Expr::With(w) => &w.caps,
+            Expr::WithCanon(w) => &w.caps,
+            Expr::Perform(p) => {
+                self.does.performs.push((p.cap.clone(), p.op.clone()));
+                return
             },
-            _ => (),
-        }
+            Expr::Call(c) => {
+                for a in &c.caps, i in 0u32.. {
+                    let CapArg::Name(n, _) = a else { continue };
+                    self.does.gives.push((c.callee.clone(), i, n.clone()))
+                };
+                return
+            },
+            _ => return,
+        };
+        for a in given { if let CapArg::Name(n, _) = a { self.does.installs.push(n.clone()) } }
     }
 }
 
@@ -50,15 +55,19 @@ pub fn thrown(cx: &mut Cx, p: &Program) with Alloc, Panic {
         let ast::Item::Fn(d) = i else { continue };
         if d.caps.is_empty() { continue };
         let Some(f) = named(cx, &d.name) else { continue };
-        let does = Does { performs: Buf::new(), gives: Buf::new(), bound: Buf::new() };
+        let does = Does { performs: Buf::new(), gives: Buf::new(), installs: Buf::new() };
         {
-            with Collects(&mut does, None);
+            with Collects(&mut does);
             walk(Part::Block(&d.body), d.line, 0)
         };
         let of = |n: &String| -> Option<u32> {
-            if does.bound.contains(n) { return None };
             for c in &d.caps, i in 0u32.. { if c.name == *n { return Some(i) } };
             None
+        };
+        for c in &does.installs {
+            if let Some(i) = of(c) {
+                cx.thrown.insert((f, i));
+            }
         };
         for (c, op) in &does.performs {
             let i = of(c) ?? continue;
@@ -69,6 +78,7 @@ pub fn thrown(cx: &mut Cx, p: &Program) with Alloc, Panic {
         };
         for (g, j, c) in &does.gives {
             let i = of(c) ?? continue;
+            // A closure, which what is written in it says.
             let g = named(cx, g) ?? continue;
             if let Some(q) = cx.prog.published(g) {
                 let own = rows(&cx.prog.aborts, q.aborts).iter().any(|a| {

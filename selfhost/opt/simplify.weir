@@ -298,9 +298,56 @@ impl Simplify {
         self.truths.answer(*i, made).map(|b| Val::Bits(if b { 1 } else { 0 }))
     }
 
+    // Whether nothing but what is being written reads `r`, so far as is known: a new one is for that alone.
+    fn is_once(&self, r: Reg) -> Bool with Panic {
+        self.survey.uses.len() <= usize::from(r.0) || self.survey.uses[r.0] == 1
+    }
+
+    // Has the sum `i` of lanes add what is the same in each last, so that such sums after one another are
+    // one.
+    fn gathered(&mut self, to: &mut Body, i: &mut Inst) with Alloc, Panic {
+        let Inst::Bin(d, o, r, Val::Reg(u), y) = *i else { return };
+        let made = self.values.makers(to);
+        let same = |v: Val| match made.of(v) {
+            Some(Inst::Un(_, Splat, _, Val::Bits(n))) => Some(n),
+            _ => None,
+        };
+        let Some(Inst::Bin(_, Bin::Add, _, x, c)) = made.of(Val::Reg(u)) else { return };
+        let Some(n) = same(c) else { return };
+        if !self.is_once(u) { return };
+        let more = same(y);
+        let mid = self.fresh(to);
+        if let Some(m) = more {
+            self.pure(to, &mut Inst::Un(mid, Splat, r, Val::Bits(n +% m)), mid);
+            *i = Inst::Bin(d, o, r, x, self.values.of(Val::Reg(mid)));
+            return
+        };
+        self.pure(to, &mut Inst::Bin(mid, o, r, x, y), mid);
+        *i = Inst::Bin(d, o, r, self.values.of(Val::Reg(mid)), c)
+    }
+
+    // Has `i`, which keeps the low bits alone of a product, be of one with the low bits of the constant,
+    // which its instruction then holds.
+    fn shorter(&mut self, to: &mut Body, i: &mut Inst) with Alloc, Panic {
+        if let Inst::Bin(_, Bin::Add, Rep::Vector(Lane::Int, _, _), _, _) = *i {
+            return self.gathered(to, i)
+        };
+        let Inst::Bin(d, Bin::And, I64, Val::Reg(v), Val::Bits(m)) = *i else { return };
+        if m & (m +% 1) != 0 || 0x7FFF_FFFF < m { return };
+        let Some(Inst::Bin(_, Bin::Mul, _, x, Val::Bits(c))) = self.values.makers(to).of(
+            Val::Reg(v),
+        ) else { return };
+        // One that is read otherwise is made all the same.
+        if c <= 0x7FFF_FFFF || !self.is_once(v) { return };
+        let less = self.fresh(to);
+        self.pure(to, &mut Inst::Bin(less, Bin::Mul, I64, x, Val::Bits(c & m)), less);
+        *i = Inst::Bin(d, Bin::And, I64, self.values.of(Val::Reg(less)), Val::Bits(m))
+    }
+
     // Writes `i`, or has what reads its register read what it is.
     fn pure(&mut self, to: &mut Body, i: &mut Inst, d: Reg) with Alloc, Panic {
         if let Some(v) = self.least(i, to) { return self.values.set(d, v) };
+        self.shorter(to, i);
         let here = self.block;
         let b = if self.blocks.loop_of(here).is_some() && is_worth(i) {
             self.outside(self.born(i)) ?? here

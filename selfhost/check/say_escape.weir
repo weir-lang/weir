@@ -23,6 +23,7 @@ use elab::name::{Name};
 use place::{either};
 use print_ty::{kind_name};
 use table::{Span, rows};
+use check::beside::{owner_of};
 
 fn text(s: Str) -> String with Alloc {
     String::from_str(s)
@@ -48,14 +49,6 @@ fn handler_name(cx: &Cx) -> String with Alloc, Panic {
     }
 }
 
-// The local that owns region `r`.
-fn owner(cx: &Cx, r: Region) -> Option<LocalId> with Panic {
-    for l in &cx.locals, i in 0u32.. {
-        if l.region == Some(r) && !(cx.ty(l.ty) is Ty::Borrow(_, _)) { return Some(LocalId(i)) }
-    };
-    None
-}
-
 // The instance that serves region `r`.
 fn server(cx: &Cx, r: Region) -> Option<InstId> with Panic {
     for i in &cx.here.trace.insts, k in 0u32.. {
@@ -68,9 +61,9 @@ fn server(cx: &Cx, r: Region) -> Option<InstId> with Panic {
 pub fn last_owner(cx: &Cx, r: Region, at: Option<usize>) -> String with Alloc, Panic {
     if let Some(at) = at {
         if let Ends(l, _) | Gone(l, _) = cx.here.trace.rows[at].act { return local(cx, l) };
-        if let Some(l) = owner(cx, r) { return local(cx, moved_on(cx, l, r, at)) }
+        if let Some(l) = owner_of(cx, r) { return local(cx, moved_on(cx, l, r, at)) }
     };
-    if let Some(l) = owner(cx, r) { return local(cx, l) };
+    if let Some(l) = owner_of(cx, r) { return local(cx, l) };
     if let Some(i) = server(cx, r) { return instance(cx, i) };
     show::region(cx, r)
 }
@@ -183,7 +176,7 @@ fn over(x: &String) -> String with Alloc {
 fn lost(cx: &Cx, o: Origin, anew: Bool) -> String with Alloc, Panic {
     match o.node {
         Region(r) => {
-            if owner(cx, r) is None && let Some(i) = server(cx, r) {
+            if owner_of(cx, r) is None && let Some(i) = server(cx, r) {
                 return lost(cx, Origin { node: Inst(i), ..o }, anew)
             };
             over(&last_owner(cx, r, o.ended))
@@ -410,7 +403,7 @@ pub struct Left: forget copy {
 fn scope(cx: &Cx, at: Option<usize>) -> Str with Panic {
     let at = at ?? return "the scopes this abort unwinds";
     let rs = &cx.here.trace.rows;
-    if rs[at].act is Act::Turns(_, _) { return "this loop iteration" };
+    if rs[at].act is Act::Turns(_, _, _) { return "this loop iteration" };
     let Leaves(ls, _) = rs[at].act else { return "the lock" };
     let ended = rows(&cx.here.trace.ended, ls);
     if ends_unit(cx, Some(at)) { return "this block" };
@@ -493,7 +486,7 @@ pub fn left(cx: &Cx, x: Left, all: &[Left], at: Option<usize>, end: u32) -> Told
         // What lies in a region is its owner's to name.
         let holder = match x.by {
             Local(l) => Some(l),
-            Region(q) => owner(cx, q),
+            Region(q) => owner_of(cx, q),
             _ => None,
         };
         if let Some(l) = holder {

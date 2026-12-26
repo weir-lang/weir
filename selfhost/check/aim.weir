@@ -2,19 +2,19 @@
 // reaches, and which fields read through another it changes (docs/core.md R-OverflowFact clauses 7
 // to 12, R-Store clause 9).
 //
-// Each aim here is one the borrow may have. One not known is not here, so a fact that such a write
-// would end is kept.
+// Each aim here is one the borrow may have. One that no path shows is `ANYWHERE`: a write there ends each
+// fact read through a borrow, and what is read there ends at each write.
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq};
-use ast::{Block, Expr, Mutability};
+use ast::{Expr, Mutability};
 use builtin::{Op};
 use check::cx::{CapId, Cx, LocalId};
 use check::decl::{Item};
 use check::expr::{bare};
 use check::fact::{Term};
 use check::types::{Ty, TyId};
-use check::value::{Place, Step, place};
+use check::value::{Place, Step, place, root};
 use elab::name::{Name};
 use table::{List};
 
@@ -28,6 +28,15 @@ pub struct Spot: forget copy {
 }
 
 impl Eq for Spot = DeriveEq;
+
+// The root of storage that is not known.
+const ANYWHERE: LocalId = LocalId(0xffff_fffd);
+
+fn anywhere(cx: &mut Cx) -> Aim with Alloc, Panic {
+    let steps = cx.here.terms.steps.id(&[]);
+    let to = Spot { root: ANYWHERE, steps, deref: false, handle: false };
+    Aim { to, exclusive: true, element: false }
+}
 
 // What a borrow may point to, and whether it may write there.
 pub struct Aim: forget copy {
@@ -108,7 +117,10 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
     let past = layers(cx, p.ty);
     for _ in past..n {
         let next: Buf<Aim> = Buf::new();
-        for a in &out { for &b in &held(cx, a.to.root) { add(&mut next, b) } };
+        for a in &out {
+            if a.to.root == ANYWHERE { add(&mut next, *a) };
+            for &b in &held(cx, a.to.root) { add(&mut next, b) }
+        };
         out = next
     };
     out
@@ -122,15 +134,56 @@ fn further(cx: &mut Cx, s: Spot, steps: &[Step]) -> Spot with Alloc, Panic {
 
 // The aims of the borrows that the value of `e`, just evaluated, holds.
 pub fn aims(cx: &mut Cx, e: &Expr) -> Buf<Aim> with Alloc, Panic {
+    if is_parted(e) { return cx.here.terms.ended.clone() };
+    if let Expr::OnAbort(o) = bare(e) { return aims(cx, &o.body) };
+    within(cx, e)
+}
+
+// The same of `e` among other operands, evaluated since.
+pub fn within(cx: &mut Cx, e: &Expr) -> Buf<Aim> with Alloc, Panic {
     let out: Buf<Aim> = Buf::new();
     gather(cx, e, &mut out);
     out
 }
 
+// Whether `e` answers what some code in it does, whose names it may have for its own.
+fn is_parted(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Block(_) | Expr::Unsafe(_) | Expr::Shield(_) | Expr::Within(_) => true,
+        Expr::If(_) | Expr::Match(_, _, _) | Expr::Loop(_) => true,
+        Expr::With(_) | Expr::WithCanon(_) | Expr::Activate(_) => true,
+        _ => false,
+    }
+}
+
+// The code around goes on with the value of `e`, of type `t`, just evaluated, or with none.
+pub fn ends(cx: &mut Cx, e: Option<&Expr>, t: TyId) with Alloc, Panic {
+    let to = match e {
+        Some(e) if cx.borrows(t) => aims(cx, e),
+        _ => Buf::new(),
+    };
+    cx.here.terms.ended = to
+}
+
+// It may as well be by the path whose value holds `to`.
+pub fn joins(cx: &mut Cx, to: &[Aim]) with Alloc {
+    for &a in to { add(&mut cx.here.terms.ended, a) }
+}
+
+// The `i`th loop of the body ended: its value is that of one of its `break`s.
+pub fn breaks(cx: &mut Cx, i: usize) with Alloc {
+    let d = cx.here.depth;
+    let ts = &mut cx.here.terms;
+    ts.ended.clear();
+    for b in &ts.broke { if b.0 == d && b.1 == i { add(&mut ts.ended, b.2) } };
+    ts.broke.retain(|b| b.0 != d || b.1 != i)
+}
+
 fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
     match bare(e) {
         Expr::Borrow(m, p) => {
-            let Some(at) = place(cx, p) else { return };
+            // Of a value made there, or behind what that holds.
+            let Some(at) = place(cx, p) else { return gather(cx, root(p), out) };
             let exclusive = *m is Mutability::Mut;
             let to = spot(cx, &at);
             add(out, Aim { to, exclusive, element: false });
@@ -139,61 +192,74 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
             }
         },
         Expr::Var(_) | Expr::Field(_, _) | Expr::Deref(_, _) => {
-            let Some(at) = place(cx, e) else { return };
+            let Some(at) = place(cx, e) else {
+                let r = root(e);
+                if !(r is Expr::Var(_)) { return gather(cx, r, out) };
+                let any = anywhere(cx);
+                return add(out, any)
+            };
             if let Ty::Borrow(m, _) = cx.ty(at.ty) {
                 let to = Spot { deref: true, ..spot(cx, &at) };
                 add(out, Aim { to, exclusive: m is Mutability::Mut, element: false })
             };
             if at.deref {
-                for a in &behind(cx, &at) { for &b in &held(cx, a.to.root) { add(out, b) } }
+                for a in &behind(cx, &at) {
+                    if a.to.root == ANYWHERE { add(out, *a) };
+                    for &b in &held(cx, a.to.root) { add(out, b) }
+                }
             } else {
                 for &a in &held(cx, at.root) { add(out, a) }
             }
         },
         Expr::StructLit(s) => for f in &s.fields { gather(cx, &f.value, out) },
         Expr::ArrayLit(es) => for x in es { gather(cx, x, out) },
-        Expr::Block(b) => ending(cx, b, out),
-        Expr::If(i) => {
-            ending(cx, &i.then, out);
-            ending(cx, &i.otherwise, out)
-        },
+        Expr::OnAbort(o) => gather(cx, &o.body, out),
         Expr::Call(c) => {
             let n = cx.names.of(c.callee.as_bytes());
             match cx.names.op(n) {
                 // A view is of what the array it is taken of is.
                 Some(Op::Array(_) | Op::View(_)) => if !c.args.is_empty() {
-                    for a in &aims(cx, &c.args[0]) { add(out, Aim { element: true, ..*a }) }
+                    for a in &within(cx, &c.args[0]) { add(out, Aim { element: true, ..*a }) }
                 },
-                Some(_) => (),
+                // These answer numbers.
+                Some(Op::Arith(_) | Op::Bits(_) | Op::Convert(_) | Op::Float(_) | Op::Reduce(_) | Op::Word(_) | Op::Lanes(_),) => (),
                 None => match cx.item(n) {
                     Some(Item::Variant(_, _)) => for x in &c.args { gather(cx, x, out) },
                     Some(Item::Fn(f)) => {
                         let f = cx.prog.fun(f);
-                        if !(cx.ty(f.ret) is Ty::Borrow(_, _)) { return };
+                        if !cx.borrows(f.ret) { return };
+                        let bits = f.lends.whole | f.lends.inner;
                         for x in &c.args, i in 0u64.. {
-                            if 64 <= i || f.lends.whole >> i & 1 == 0 { continue };
-                            for a in &aims(cx, x) {
+                            if i < 64 && bits >> i & 1 == 0 { continue };
+                            for a in &within(cx, x) {
                                 add(out, Aim { element: a.element || f.lends.ranged, ..*a })
                             }
                         }
                     },
-                    _ => (),
+                    _ => {
+                        let any = anywhere(cx);
+                        add(out, any)
+                    },
+                },
+                _ => {
+                    let any = anywhere(cx);
+                    add(out, any)
                 },
             }
+        },
+        e if is_parted(e) || e is Expr::Perform(_) | Expr::Resume(_, _) => {
+            let any = anywhere(cx);
+            add(out, any)
         },
         _ => (),
     }
 }
 
-// What the value of a block without statements holds.
-fn ending(cx: &mut Cx, b: &Block, out: &mut Buf<Aim>) with Alloc, Panic {
-    if !b.stmts.is_empty() { return };
-    if let Some(e) = &b.tail { gather(cx, e, out) }
-}
-
 // Local `l` holds the borrows `to` from here on, and no other.
-pub fn gives(cx: &mut Cx, l: LocalId, to: &[Aim]) with Alloc {
+pub fn gives(cx: &mut Cx, l: LocalId, to: &[Aim]) with Alloc, Panic {
     cx.here.flow.truths.aims.retain(|h| h.by != l);
+    let t = cx.local_of(l).ty;
+    if to.is_empty() || !cx.borrows(t) { return };
     for &aim in to { join(&mut cx.here.flow.truths.aims, Held { by: l, aim }) }
 }
 
@@ -201,8 +267,15 @@ fn join(hs: &mut Buf<Held>, h: Held) with Alloc {
     if !hs.contains(&h) { hs.push(h) }
 }
 
+// Local `l` holds a borrow of a place that is not followed.
+pub fn loses(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    let any = anywhere(cx);
+    gives(cx, l, &[any])
+}
+
 // A part of the place `p` holds the borrows `to`, beside those there are.
 pub fn gains(cx: &mut Cx, p: &Place, to: &[Aim]) with Alloc, Panic {
+    if to.is_empty() || !cx.borrows(p.ty) { return };
     let holders: Buf<LocalId> = Buf::new();
     if p.deref {
         for a in &behind(cx, p) { holders.push(a.to.root) }
@@ -273,7 +346,17 @@ pub fn pierces(cx: &mut Cx, p: &Place) with Alloc, Panic {
 pub fn wields(cx: &mut Cx, l: LocalId, f: Option<Name>) with Alloc, Panic {
     let steps = cx.here.terms.steps.id(&[]);
     strikes(cx, Spot { root: l, steps, deref: false, handle: false }, f);
-    for a in &held(cx, l) { if a.writes() { strikes(cx, a.to, f) } }
+    // It may be behind what those lead to in turn.
+    let met: Buf<LocalId> = Buf::new();
+    met.push(l);
+    let i = 0usize;
+    while i < met.len() {
+        for a in &held(cx, met[i]) {
+            if a.writes() { strikes(cx, a.to, f) };
+            if !met.contains(&a.to.root) { met.push(a.to.root) }
+        };
+        i += 1
+    }
 }
 
 // Forgets the fields that lie at `s`, read there or through a borrow of it.
@@ -291,10 +374,24 @@ fn strikes(cx: &mut Cx, s: Spot, f: Option<Name>) with Alloc, Panic {
 
 // Whether field `i`, read through a borrow, may lie at `s`.
 fn reads(cx: &mut Cx, i: u32, s: Spot) -> Bool with Alloc, Panic {
+    if s.root == ANYWHERE { return true };
     let q = cx.here.terms.paths[i];
     let met = q.root == s.root && s.deref && meets(cx, q.steps, s.steps);
     let one = layers(cx, cx.local_of(q.root).ty) == 1;
+    // A number of its own is no field of what a borrow leads to, and of an element there is no fact.
+    let steps = &cx.here.terms.steps;
+    let whole = steps.at(s.steps).is_empty() && !steps.at(q.steps).is_empty();
+    let alone = if s.deref {
+        let to = held(cx, s.root);
+        !to.is_empty() && to.iter().all(|a| a.element)
+    } else {
+        whole && is_number(cx, s.root)
+    };
     for a in &held(cx, q.root) {
+        if a.to.root == ANYWHERE {
+            if alone { continue };
+            return true
+        };
         if a.element || a.to.root != s.root || a.to.deref != s.deref { continue };
         let at = if one {
             let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(q.steps));
@@ -305,6 +402,11 @@ fn reads(cx: &mut Cx, i: u32, s: Spot) -> Bool with Alloc, Panic {
         met |= meets(cx, at, s.steps)
     };
     met
+}
+
+fn is_number(cx: &Cx, l: LocalId) -> Bool with Panic {
+    usize::from(l.0) < cx.locals.len()
+        && cx.ty(cx.local_of(l).ty) is Ty::Int | Ty::Bool | Ty::Char | Ty::Fixed(_) | Ty::Float(_)
 }
 
 // Whether a store over all of the local `p` may change what `t` reads.
@@ -325,6 +427,7 @@ fn meets(cx: &Cx, a: List<Step>, b: List<Step>) -> Bool with Panic {
 pub fn is_shared(cx: &Cx, l: LocalId, depth: u32) -> Bool with Alloc, Panic {
     if depth == 4 { return false };
     for a in &held(cx, l) {
+        if a.to.root == ANYWHERE { return true };
         // A guard is read past the scope of what it guards, whose own locals are no handles by then.
         if cx.locals.len() <= usize::from(a.to.root.0) { continue };
         let of = cx.types.stripped(cx.local_of(a.to.root).ty);
