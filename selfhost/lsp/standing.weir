@@ -1,0 +1,253 @@
+// The program of a document elaborated for a check of it. Between two checks of a document its
+// functions' bodies are most of what changes, so what the first left of its declarations, and of all
+// the modules it reaches, is kept: a later check goes on from there (elab::again) while every file
+// it read is as it was.
+use std::buf::{Buf};
+use std::string::{String};
+use elab::again::{Resumed, Standing};
+use elab::alone::{Judged, all_of, entry_of, whole};
+use elab::cx::{Cx};
+use elab::hir::{FileId};
+use elab::load::{Source};
+use elab::lose::{Halted, Lose};
+use elab::program::{declared, left};
+use elab::reach::{Bodies};
+use lsp::document::{Document, Documents};
+use lsp::library::{Files};
+use lsp::loaded::{Ended, Every, Opened, Without};
+use lsp::semantics::{Read, Stop};
+use many::{Many};
+use refuse::{Refuse};
+
+// How many documents' programs are kept: each takes some tens of MB of a large package.
+const KEPT: usize = 8;
+
+struct Stood {
+    uri: String,
+    of: Standing,
+    // The files it was read from.
+    read: Buf<Read>,
+    // Whether the program is judged whole, some interface that it stands by being nobody's.
+    whole: Bool,
+}
+
+impl Stood {
+    fn moved(&self, docs: &Mutex<Documents>) -> Buf<(Buf<u8>, Buf<u8>)> with Alloc, Lock {
+        let out: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+        for r in &self.read {
+            if r.seq.is_none() { continue };
+            let text = docs.with_lock(|docs| {
+                let d = docs.at_path(&r.path).filter(|d| Some(d.seq) != r.seq);
+                d.map(|d| Buf::from_slice(d.text.as_bytes()))
+            });
+            let Some(text) = text else { continue };
+            out.push((Buf::from_slice(r.path.strip_prefix(b"/") ?? &r.path[..]), text))
+        };
+        out
+    }
+}
+
+// What is kept of the documents, the one checked last at the end.
+pub struct Stands {
+    all: Mutex<Buf<Stood>>,
+}
+
+impl Stands {
+    pub fn new() -> Stands with Alloc {
+        Stands { all: mutex(Buf::new()) }
+    }
+
+    // Has what was read of a file that `read` says was read whole count as that for the document `uri` too.
+    pub fn learns(&self, uri: &String, read: &Buf<Read>) with Alloc, Lock {
+        self.all.with_lock(|all| {
+            let i = all.position(|s| s.uri == *uri) ?? return;
+            let s = all.remove(i);
+            for r in &mut s.read {
+                if read.iter().any(|x| x.said.is_none() && x.path == r.path) { r.said = None }
+            };
+            all.push(s)
+        })
+    }
+
+    // That of `doc`, if all it was read from is as it was; it is no longer kept.
+    fn take(&self, doc: &Document, docs: &Mutex<Documents>) -> Option<Stood> with
+        Alloc,
+        Files,
+        Lock,
+    {
+        let s = self.all.with_lock(|all| -> Option<Stood> {
+            let i = all.position(|s| s.uri == doc.uri)?;
+            Some(all.remove(i))
+        })?;
+        for r in &s.read { if !r.is_same(docs) { return None } };
+        Some(s)
+    }
+
+    fn keep(&self, s: Stood) with Alloc, Lock {
+        let s = Some(s);
+        let old = self.all.with_lock(|all| {
+            if let Some(s) = s.take() { all.push(s) };
+            if KEPT < all.len() { Some(all.remove(0)) } else { None }
+        });
+        // Dropped with nobody waiting.
+        let _ = old;
+    }
+}
+
+pub struct Elaborated {
+    pub cx: Cx,
+    // `None`: nothing of the program is left to judge.
+    pub left: Option<Judged>,
+    // Whether it is all of the program and not the document by itself.
+    pub whole: Bool,
+    // The files that it was read from and that have another text since, each by its name there and with
+    // that text, though what was read of them is as it was (elab::again `follows`).
+    pub moved: Buf<(Buf<u8>, Buf<u8>)>,
+}
+
+// The program of `doc`, or where the interfaces it stands by are all published the document by
+// itself; the files read are added to `read`, and what was left out and why is in `left_out`.
+pub fn elaborated(
+    doc: &Document,
+    docs: &Mutex<Documents>,
+    stop: &Stop,
+    stands: &Stands,
+    read: &mut Buf<Read>,
+    left_out: &Mutex<Buf<String>>,
+) -> Elaborated with Alloc {alloc: tail} portable, Files, Lock portable, Many, Panic {
+    let path: Buf<u8> = Buf::from_slice(doc.path.strip_prefix(b"/") ?? &doc.path[..]);
+    let was = stands.take(doc, docs);
+    let moved = if let Some(s) = &was { s.moved(docs) } else { Buf::new() };
+    let out = Elaborated { cx: Cx::new(), left: None, whole: false, moved };
+    {
+        with Ended(stop);
+        with Opened(doc, docs, &mut *read);
+        with Every;
+        with Without(left_out);
+        with Halted;
+        resumed(&mut out, &path, doc, &mut was, left_out);
+        true
+    };
+    if let Some(s) = was.take() {
+        // One made just now is of all that was read, but the document, whose text may change.
+        if s.read.is_empty() {
+            for r in read.as_slice() { if r.path != doc.path { s.read.push(r.copied()) } }
+        } else {
+            for r in &s.read { read.push(r.copied()) }
+        };
+        stands.keep(s)
+    };
+    // Names are spelled as the document would write them.
+    out.cx.here.file = FileId(0);
+    out
+}
+
+// Elaborates into `out` the program of `doc`, at `path`: from what `was` left where it holds still, else
+// all of it, which `was` is then of.
+fn resumed(
+    out: &mut Elaborated,
+    path: &[u8],
+    doc: &Document,
+    was: &mut Option<Stood>,
+    left_out: &Mutex<Buf<String>>,
+) with Alloc {alloc: tail} portable, Lock portable, Lose, Many, Panic, Refuse, Source {
+    let text = doc.text.as_bytes();
+    if let Some(s) = was {
+        match s.of.resumed(text) {
+            Unread(faults) => {
+                out.cx.hir.sources.add(String::from_utf8_lossy(path), Buf::from_slice(text), false);
+                out.cx.faults = faults;
+                return
+            },
+            On(cx, broken) => match goes_on(out, path, cx, broken, s, left_out) {
+                Judged => return,
+                Unread => {
+                    *was = None;
+                    return
+                },
+                Again => (),
+            },
+            Anew => (),
+        };
+        *was = None;
+        out.moved.clear()
+    };
+    let (of, broken) = anew(&mut out.cx, path, true) ?? return out.cx.once();
+    let s = Stood { uri: doc.uri.clone(), of, read: Buf::new(), whole: false };
+    let cx = replace(&mut out.cx, Cx::new());
+    match goes_on(out, path, cx, broken, &mut s, left_out) {
+        Judged => (),
+        Unread => return,
+        // Its closures could not be numbered by many threads.
+        Again => {
+            out.cx = Cx::new();
+            out.whole = true;
+            out.left = whole(&mut out.cx, path)
+        },
+    };
+    *was = Some(s)
+}
+
+// Has the empty `cx` be of the program at `path`, declared: what can go on from there, and whether it
+// is broken. `lone`: `Cx::lone`.
+fn anew(cx: &mut Cx, path: &[u8], lone: Bool) -> Option<(Standing, Bool)> with
+    Alloc portable,
+    Lock portable,
+    Lose,
+    Many,
+    Panic,
+    Refuse,
+    Source,
+{
+    cx.uses.on = true;
+    cx.under = "/";
+    cx.lone = lone;
+    let d = declared(cx, path, None)?;
+    let broken = d.broken;
+    Some((Standing::new(cx, d), broken))
+}
+
+// What became of a program declared.
+enum Went: copy {
+    Judged,
+    // It is to be done again from the start.
+    Again,
+    // A body of another file, which is read only now, does not parse: nothing can go on from there.
+    Unread,
+}
+
+// Lowers and judges by the surface's rules what `cx` has declared of the program at `path`.
+fn goes_on(
+    out: &mut Elaborated,
+    path: &[u8],
+    cx: Cx,
+    broken: Bool,
+    s: &mut Stood,
+    left_out: &Mutex<Buf<String>>,
+) -> Went with Alloc {alloc: tail} portable, Lock portable, Lose, Many, Panic, Refuse, Source {
+    out.cx = cx;
+    if !s.whole {
+        let l = left(&mut out.cx, broken, &Bodies::Entry) ?? return Again;
+        let j = entry_of(&mut out.cx, l);
+        if j.heads.is_published() {
+            out.left = Some(j);
+            return Went::Judged
+        };
+        // Where nobody blessed the interface of a module, its code says what it does.
+        s.whole = true;
+        out.whole = true;
+        out.moved.clear();
+        out.cx = Cx::new();
+        let (of, now) = anew(&mut out.cx, path, false) ?? {
+            out.cx.once();
+            return Went::Unread
+        };
+        s.of = of;
+        broken = now;
+        left_out.with_lock(|all| all.clear())
+    };
+    out.whole = true;
+    let l = left(&mut out.cx, broken, &Bodies::Every) ?? return Again;
+    out.left = Some(all_of(&mut out.cx, l));
+    Went::Judged
+}

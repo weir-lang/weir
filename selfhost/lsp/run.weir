@@ -10,6 +10,7 @@ use lsp::by_name::{ByName};
 use lsp::checked::{Checked, Known, Last};
 use lsp::core_names::{CoreNamed};
 use lsp::library::{Files, module_file};
+use lsp::standing::{Stands};
 use lsp::server::{Hear, Tell, serve};
 use lsp::wire::{next_frame, put_frame};
 use lsp::worker::{Post};
@@ -69,6 +70,13 @@ handler OnDisk(std: &[u8], read: &Mutex<HashMap<Buf<u8>, Read>>): shared cross f
         });
         Some(out)
     }
+    fn mark(path) {
+        with files::OnDisk;
+        match Host.status(path, false) {
+            Ok(s) => (s.changed ^ s.size.rotate_left(32)) | 1,
+            Err(_) => 0,
+        }
+    }
     fn std() {
         Buf::from_slice(self.std)
     }
@@ -82,7 +90,7 @@ handler OnDisk(std: &[u8], read: &Mutex<HashMap<Buf<u8>, Read>>): shared cross f
 
 // Adds the modules in `dir`, each named after `prefix`. A link to a directory is not followed: what
 // it leads to is listed where it is, or is no module of the package.
-fn list(dir: &[u8], prefix: &[u8], out: &mut Buf<Buf<u8>>) with Alloc {alloc: tail}, Host {
+pub fn list(dir: &[u8], prefix: &[u8], out: &mut Buf<Buf<u8>>) with Alloc {alloc: tail}, Host {
     if !prefix.is_empty() && exists(&join(dir, b"weir.pkg")) { return };
     let entries: Buf<Entry> = Buf::new();
     if Host.list_dir(dir, &mut entries).is_err() { return };
@@ -118,6 +126,7 @@ pub fn run(std: &[u8]) -> Bool with
     let clean = atomic(false);
     let known: Mutex<Buf<Known>> = mutex(Buf::new());
     let read: Mutex<HashMap<Buf<u8>, Read>> = mutex(HashMap::new());
+    let stands = Stands::new();
     {
         with OnDisk(std, &read);
         with ToStdout;
@@ -126,7 +135,7 @@ pub fn run(std: &[u8]) -> Bool with
         with CoreNamed;
         // A check has half the cores, so that requests are answered beside it.
         with Threaded((threads() / 2).max(1));
-        with Checked(&known);
+        with Checked(&known, &stands);
         // The pool's threads start once its body ends: a body that waited for a message would keep
         // every task waiting with it.
         with Pool(slots(), THREADS, atomic(false)) {

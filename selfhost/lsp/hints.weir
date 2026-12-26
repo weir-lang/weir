@@ -14,6 +14,7 @@ use lsp::answer::{Hint};
 use lsp::document::{Document};
 use lsp::source::{Source};
 use lsp::text::{Change, Range, Text};
+use place::{Place};
 use surface::token::{Ident, Sym};
 use surface::tree::{Id, Kind, Tree};
 
@@ -43,6 +44,17 @@ impl Hinted {
         let source = Source::read(doc.text.as_bytes());
         let tree = &source.tree;
         let types = types_of(cx, 0);
+        let closures = closure_rows(cx, &types);
+        // Where each is in the document.
+        let to = |lo: u32, hi: u32| {
+            let p = cx.hir.sources.moved(Place { file: 0, lo, hi });
+            (p.lo, p.hi)
+        };
+        for t in &mut types {
+            let (lo, hi) = to(t.lo, t.hi);
+            *t = Typed { lo, hi, ty: t.ty }
+        };
+        types.sort_by_key(|t| (t.lo, t.hi));
         let rows: Buf<Row> = Buf::new();
         let names: Buf<Typed> = Buf::new();
         for &(stmt, name, init) in &untyped_lets(tree) {
@@ -52,7 +64,8 @@ impl Hinted {
             let label = String::from_fmt(f": {shown(cx, t.ty)}");
             rows.push(Row { lo: tree.lo(stmt), hi, at: tree.hi(name), label, apart: false })
         };
-        for (lo, hi, label) in closure_rows(cx, &types).into_iter() {
+        for (lo, hi, label) in closures.into_iter() {
+            let (lo, hi) = to(lo, hi);
             let Some(at) = before_body(tree, lo, hi) else { continue };
             rows.push(Row { lo, hi, at, label, apart: true })
         };
@@ -149,7 +162,7 @@ fn before_body(tree: &Tree, lo: u32, hi: u32) -> Option<u32> with Panic {
         let end: Option<u32> = None;
         for t in tree.leaves(n) {
             if body?.0 <= t.0 { break };
-            if let Some(tok) = tree.tok(t) { if !tok.is_trivia() { end = Some(tree.hi(t)) } }
+            if let Some(tok) = tree.tok(t) && !tok.is_trivia() { end = Some(tree.hi(t)) }
         };
         return end
     };

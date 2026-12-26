@@ -4,8 +4,10 @@
 // (lsp::outline) as from the elaborator's tables.
 use std::buf::{Buf};
 use std::string::{String};
+use many::{tried};
 use lsp::answer::{CodeAction, Completions, Diagnostic, Highlight, Hint, Hover, Location, Renamable, SignatureHelp, WorkspaceEdit};
 use lsp::document::{Document, Documents};
+use lsp::library::{Files};
 use lsp::text::{Position, Range};
 
 // Why work nobody waits for any longer should end.
@@ -65,18 +67,45 @@ pub enum Outcome<T> {
     Moot,
 }
 
-// Has a panic end one answer, not the server: each clause that makes one from the program does its
-// work under it, since what a handler takes from outside it outlives the answer.
-pub handler Failed<T> for Panic -> Outcome<T> with Alloc {alloc: tail} portable {
-    fn panic(m) {
-        Refused(String::from_fmt(f"weir: internal error: {m}"))
+// What `work` answers. A panic in it ends that answer, not the server: each clause that makes one from
+// the program does its work under it, since what a handler takes from outside it outlives the answer.
+pub fn answered<T: owned + drops {Alloc}>(
+    work: fn() -> Outcome<T> with Panic {panic: raise} quiet portable,
+) -> Outcome<T> with Alloc {
+    match tried(work) {
+        Ok(x) => x,
+        Err(m) => Refused(String::from_fmt(f"weir: internal error: {m}")),
     }
 }
 
-// A file a check read: by its path, and the number of its text where it was open.
+// A file a check read: by its path, and the number of its text where it was open, else its mark
+// (`Files::mark`).
 pub struct Read {
     pub path: Buf<u8>,
     pub seq: Option<u64>,
+    // What it read of an open one, where that was no more than other modules read
+    // (`Documents::said`).
+    pub said: Option<u64> = None,
+    pub mark: u64 = 0,
+}
+
+impl Read {
+    pub fn copied(&self) -> Read with Alloc {
+        Read { path: self.path.clone(), ..*self }
+    }
+
+    // Whether what was read of the file is as it was, as far as `docs` tell.
+    pub fn holds(&self, docs: &mut Documents) -> Bool with Alloc {
+        let now = docs.at_path(&self.path).map(|d| d.seq);
+        if now == self.seq { return true };
+        now.is_some() && self.said.is_some() && docs.said(&self.path) == self.said
+    }
+
+    // The same, of a file that is not open too.
+    pub fn is_same(&self, docs: &Mutex<Documents>) -> Bool with Alloc, Files, Lock {
+        docs.with_lock(|docs| self.holds(docs))
+            && (self.seq.is_some() || Files.mark(&self.path) == self.mark)
+    }
 }
 
 // What a check found: the diagnostics of each document they are in, the one checked always among

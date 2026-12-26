@@ -2,21 +2,26 @@
 // typed, the diagnostics each file's own, and the fixes they carry as quick fixes. What a name means
 // is still `Semantics`' of another handler to say (lsp::by_name).
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::map::{HashMap};
 use std::string::{String};
 use ast::{Item, Program};
+use check::evaluated::{Evaluated};
 use check::program::{check_knowing, publish};
 use check::report::{Found, diagnostics};
 use diag;
 use diag::{FixClass};
-use elab::alone::{Judged as Left, alone, whole};
+use elab::again::{follows};
+use elab::alone::{Judged as Left};
 use elab::cx::{Cx};
 use elab::heads::{Heads, bodies_kept, heads};
-use elab::hir::{FileId, Hir};
+use elab::hir::{Expr, Hir};
 use elab::lose::{Halted, Lose};
 use elab::reading;
 use elab::remedy::{reported};
+use elab::types::{ConstId, TyId};
 use elab::unused::{accepted_only};
+use elab::worth::{Value, value, width};
 use front::{placed};
 use interp::comptime::{Outcome as Ran};
 use lsp::answer::{Changes, CodeAction, Diagnostic, Hover, Location, Markup, OneFileEdit, Related, Severity, Tag, TextEdit};
@@ -26,13 +31,14 @@ use lsp::hints::{Hinted};
 use lsp::library::{Files, package};
 use lsp::loaded::{Ended, Every, Opened, Without};
 use lsp::rename;
-use lsp::semantics::{Failed, Outcome, Read, Report, Semantics, Stop, View};
+use lsp::semantics::{answered, Outcome, Read, Report, Semantics, Stop, View};
 use lsp::settled::{Settled};
+use lsp::standing::{Elaborated, Stands, elaborated};
 use lsp::source::{name_of};
 use lsp::source;
 use lsp::text::{Position, Range, Text};
 use parse::{Diag};
-use many::{Many};
+use many::{Ended as Halts, Many};
 use place::{Place, Sources};
 use refuse::{Refuse};
 use rounds;
@@ -50,9 +56,12 @@ pub struct Known {
     holes: Buf<(Range, String)>,
     // Of its last text whose program elaborated.
     hinted: Option<Hinted>,
+    // What each of its `const`s that a type or a fact names, or that is published, comes to, by where
+    // its name is.
+    values: Buf<(u32, String)>,
 }
 
-pub handler Checked(known: &Mutex<Buf<Known>>): shared cross for Semantics with
+pub handler Checked(known: &Mutex<Buf<Known>>, stands: &Stands): shared cross for Semantics with
     Alloc {alloc: tail} portable,
     Fatal portable,
     Files,
@@ -61,47 +70,52 @@ pub handler Checked(known: &Mutex<Buf<Known>>): shared cross for Semantics with
     by_name: Semantics,
 {
     fn check(v, related) {
-        with Failed;
-        let j = check_of(v.doc, v.docs, v.stop);
-        if v.stop.asked().is_some() { return Moot };
-        let report = j.report(v, related);
-        keep(self.known, v, j);
-        Is(report)
+        answered(|| {
+            let j = check_of(v.doc, v.docs, v.stop, self.stands);
+            if v.stop.asked().is_some() { return Moot };
+            let report = j.report(v, related);
+            keep(self.known, v, j);
+            Is(report)
+        })
     }
     fn hover(v, at) {
         if !on_hole(v.doc, at) { return by_name.hover(v, at) };
-        with Failed;
-        if !settled(self.known, v) { return Moot };
-        Is(self.known.with_lock(|all| hole_at(all, v.doc, at)))
+        answered(|| {
+            if !settled(self.known, self.stands, v) { return Moot };
+            Is(self.known.with_lock(|all| hole_at(all, v.doc, at)))
+        })
     }
     fn fixes(v, within) {
-        with Failed;
-        if !settled(self.known, v) { return Moot };
-        Is(self.known.with_lock(|all| on_lines(all, v.doc, within)))
+        answered(|| {
+            if !settled(self.known, self.stands, v) { return Moot };
+            Is(self.known.with_lock(|all| on_lines(all, v.doc, within)))
+        })
     }
     fn hints(v, within) {
         if !v.doc.is_surface() { return Is(Buf::new()) };
-        with Failed;
-        if !settled(self.known, v) { return Moot };
-        Is(
-            self.known.with_lock(|all| {
-                let Some(k) = all.iter().find(|k| k.uri == v.doc.uri) else { return Buf::new() };
-                match &k.hinted {
-                    Some(h) => h.within(&v.doc.text, within),
-                    None => Buf::new(),
-                }
-            }),
-        )
+        let (known, stands) = (self.known, self.stands);
+        answered(|| {
+            if !settled(known, stands, v) { return Moot };
+            Is(
+                known.with_lock(|all| {
+                    let Some(k) = all.iter().find(|k| k.uri == v.doc.uri) else {
+                        return Buf::new()
+                    };
+                    match &k.hinted {
+                        Some(h) => h.within(&v.doc.text, within),
+                        None => Buf::new(),
+                    }
+                }),
+            )
+        })
     }
     fn renamable(v, at) {
         if !v.doc.is_surface() { return by_name.renamable(v, at) };
-        with Failed;
-        rename::prepared(v.doc, v.docs, v.stop, at)
+        answered(|| { rename::prepared(v.doc, v.docs, v.stop, at) })
     }
     fn rename(v, at, to) {
         if !v.doc.is_surface() { return by_name.rename(v, at, to) };
-        with Failed;
-        rename::renamed(v.doc, v.docs, v.stop, at, to)
+        answered(|| { rename::renamed(v.doc, v.docs, v.stop, at, to) })
     }
     ..by_name
 }
@@ -116,10 +130,16 @@ pub handler Last(known: &Mutex<Buf<Known>>): shared cross for Settled with
             k.hinted.as_ref()?.type_of(&doc.text, lo, hi).map(|t| t.clone())
         })
     }
+    fn value_of(doc, lo) {
+        self.known.with_lock(|all| {
+            let k = all.iter().find(|k| k.uri == doc.uri && k.seq == doc.seq)?;
+            k.values.iter().find(|v| v.0 == lo).map(|v| v.1.clone())
+        })
+    }
 }
 
 // Checks the document where its text was not; `false` once nobody waits for that.
-fn settled(known: &Mutex<Buf<Known>>, v: View) -> Bool with
+fn settled(known: &Mutex<Buf<Known>>, stands: &Stands, v: View) -> Bool with
     Alloc {alloc: tail} portable,
     Fatal,
     Files,
@@ -131,7 +151,7 @@ fn settled(known: &Mutex<Buf<Known>>, v: View) -> Bool with
         all.iter().any(|k| k.uri == v.doc.uri && k.seq == v.doc.seq)
     });
     if is { return true };
-    let j = check_of(v.doc, v.docs, v.stop);
+    let j = check_of(v.doc, v.docs, v.stop, stands);
     if v.stop.asked().is_some() { return false };
     keep(known, v, j);
     true
@@ -169,8 +189,15 @@ fn on_lines(all: &Buf<Known>, doc: &Document, within: Range) -> Buf<CodeAction> 
 // Keeps what `j`, the check of `v.doc`, found, unless a later text of it was checked meanwhile.
 fn keep(known: &Mutex<Buf<Known>>, v: View, j: Judged) with Alloc {alloc: tail}, Lock, Panic {
     let (actions, holes) = (j.actions(v), j.holes(v));
-    let Judged { hinted, .. } = j;
-    let last = Some(Known { uri: v.doc.uri.clone(), seq: v.doc.seq, actions, holes, hinted });
+    let Judged { hinted, values, .. } = j;
+    let last = Some(Known {
+        uri: v.doc.uri.clone(),
+        seq: v.doc.seq,
+        actions,
+        holes,
+        hinted,
+        values,
+    });
     known.with_lock(|all| {
         let Some(now) = last.take() else { return };
         let Some(i) = all.position(|k| k.uri == now.uri) else { return all.push(now) };
@@ -193,6 +220,8 @@ struct Judged {
     entry: u32,
     // `None` for a program that does not elaborate.
     hinted: Option<Hinted>,
+    // `Known::values`.
+    values: Buf<(u32, String)>,
 }
 
 // Answers `false` for a Core W file that does not parse.
@@ -208,15 +237,8 @@ handler Unread(faults: &mut Buf<diag::Diagnostic>) for Diag -> Bool with Alloc, 
     }
 }
 
-// Tells of a panic once the work it ended is left.
-handler Fell for Panic -> Result<Bool, Str> {
-    fn panic(m) {
-        Err(m)
-    }
-}
-
 // `doc`, `docs` and `stop` of a `View`.
-fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop) -> Judged with
+fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop, stands: &Stands) -> Judged with
     Alloc {alloc: tail} portable,
     Fatal,
     Files,
@@ -247,7 +269,7 @@ fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop) -> Judged with
                 if !prog.uses.is_empty() { std = heads(&mut Cx::new(), &prog.uses) };
                 true
             };
-            let (found, _) = of_core(
+            let (found, _, _) = of_core(
                 prog,
                 std,
                 &[false],
@@ -267,44 +289,32 @@ fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop) -> Judged with
             no_main(doc, prog, &mut faults)
         };
         let unjudged = taken(&left_out);
-        return Judged { faults, sources, read, unjudged, entry: 0, hinted: None }
+        return Judged {
+            faults,
+            sources,
+            read,
+            unjudged,
+            entry: 0,
+            hinted: None,
+            values: Buf::new(),
+        }
     };
-    let cx = Cx::new();
-    let path: Buf<u8> = Buf::from_slice(doc.path.strip_prefix(b"/") ?? &doc.path[..]);
-    let unpublished = false;
-    let left: Option<Left> = None;
-    {
-        with Ended(stop);
-        with Opened(doc, docs, &mut read);
-        with Every;
-        with Without(&left_out);
-        with Halted;
-        left = alone(&mut cx, &path);
-        true
-    };
-    if let Some(l) = &left { unpublished = !l.heads.is_published() };
-    // Where nobody blessed the interface of a module, its code says what it does.
-    if unpublished {
-        cx = Cx::new();
-        taken(&left_out);
-        let _ = with Ended(stop) {
-            with Opened(doc, docs, &mut read);
-            with Every;
-            with Without(&left_out);
-            with Halted;
-            left = whole(&mut cx, &path);
-            true
-        };
-    };
-    // Names are spelled as the document would write them.
-    cx.here.file = FileId(0);
+    let Elaborated { cx, left, whole, moved } = elaborated(
+        doc,
+        docs,
+        stop,
+        stands,
+        &mut read,
+        &left_out,
+    );
     let hinted = if left.is_some() && !cx.broken() { Some(Hinted::of(&cx, doc)) } else { None };
+    let values: Buf<(u32, String)> = Buf::new();
     // Where one is not whole, what names an item left out would be told that there is none.
     if let Some(Left { prog, heads, whole: true }) = left {
         // A body that breaks a rule of the surface is not there to publish anything.
         let packaged = !cx.broken() && package(&doc.path).is_some();
         let library = rounds::library(&cx.hir.sources);
-        let (found, items) = of_core(
+        let (found, items, came_to) = of_core(
             &mut prog,
             heads,
             &library,
@@ -316,28 +326,78 @@ fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop) -> Judged with
             &left_out,
             packaged,
         );
+        for (at, text) in came_to.into_iter() {
+            let p = prog.places.get(at) ?? continue;
+            if p.file == 0 { values.push((cx.hir.sources.moved(p).lo, text)) }
+        };
+        folded(&mut cx, &mut values);
         let told = reported(&mut cx, &prog, found);
-        no_main(doc, &prog, &mut told);
         cx.faults.append(&mut told);
         if items.whole {
             let lacking: Buf<String> = Buf::new();
-            let files = if unpublished { cx.hir.sources.count() } else { 1 };
+            let files = if whole { cx.hir.sources.count() } else { 1 };
             let broken = cx.broken();
             let of = &cx.hir.sources;
             let differ = committed(doc, of, files, &prog, items, broken, &mut lacking);
             reading::read(&mut cx, &prog, &mut differ);
             cx.faults.append(&mut differ);
             left_out.with_lock(|all| all.append(&mut lacking))
-        }
-    } else if !cx.broken() {
-        left_out.with_lock(|all| {
-            all.push(String::from_str("the rules of Core W, for the program is not whole"))
-        })
+        };
+        moves(&mut cx, &moved);
+        no_main(doc, &prog, &mut cx.faults)
+    } else {
+        if !cx.broken() {
+            left_out.with_lock(|all| {
+                all.push(String::from_str("the rules of Core W, for the program is not whole"))
+            })
+        };
+        moves(&mut cx, &moved)
     };
     accepted_only(&mut cx.faults);
+    // Of a file whose code was judged or run, that was read too, and not what it declares alone.
+    for r in &mut read { if whole || is_run(&cx, &r.path) { r.said = None } };
+    stands.learns(&doc.uri, &read);
     let Cx { faults, hir, .. } = cx;
     let Hir { sources, .. } = hir;
-    Judged { faults, sources, read, unjudged: taken(&left_out), entry: 0, hinted }
+    Judged { faults, sources, read, unjudged: taken(&left_out), entry: 0, hinted, values }
+}
+
+// Whether code of the file at `path` was run.
+fn is_run(cx: &Cx, path: &[u8]) -> Bool with Panic {
+    let name = path.strip_prefix(b"/") ?? path;
+    cx.run.iter().any(|&f| cx.hir.sources.at(f).name.as_bytes() == name)
+}
+
+// Has what was found be where it is in the documents (`Sources::moved`), `moved` those of other files
+// that changed (`Elaborated::moved`).
+fn moves(cx: &mut Cx, moved: &Buf<(Buf<u8>, Buf<u8>)>) with Alloc, Panic {
+    if !moved.is_empty() {
+        let named: BitSet<u32> = BitSet::new();
+        for d in &cx.faults {
+            named.insert(d.at.file);
+            for n in &d.notes {
+                named.insert(n.at.file);
+            };
+            for f in &d.fixes {
+                for e in &f.edits {
+                    named.insert(e.at.file);
+                }
+            }
+        };
+        for f in &named {
+            let name: Buf<u8> = Buf::from_slice(cx.hir.sources.at(f).name.as_bytes());
+            for (path, now) in moved { if *path == name { follows(cx, f, now) } }
+        }
+    };
+    for d in &mut cx.faults {
+        d.at = cx.hir.sources.moved(d.at);
+        for n in &mut d.notes { n.at = cx.hir.sources.moved(n.at) };
+        for f in &mut d.fixes { edits_move(&mut f.edits, &cx.hir.sources) }
+    }
+}
+
+fn edits_move(all: &mut Buf<diag::Edit>, texts: &Sources) with Panic {
+    for e in all { e.at = texts.moved(e.at) }
 }
 
 // Judges `prog`, the Core W of the document's program or of a `.w` document, over `std`, `library`
@@ -352,9 +412,16 @@ fn of_core(
     runs: fn(&mut Program, &[u32]) -> Buf<(u32, Ran)> with Lose any, Refuse any,
     left_out: &Mutex<Buf<String>>,
     publishes: Bool,
-) -> (Buf<Found>, Publication) with Alloc {alloc: tail} portable, Fatal, Lock, Many, Panic {
+) -> (Buf<Found>, Publication, Buf<(u32, String)>) with
+    Alloc {alloc: tail} portable,
+    Fatal,
+    Lock,
+    Many,
+    Panic,
+{
     let found: Buf<Found> = Buf::new();
     let published = Publication::new();
+    let values: Buf<(u32, String)> = Buf::new();
     {
         with Ended(stop);
         with Without(left_out);
@@ -363,18 +430,19 @@ fn of_core(
         found = rounds::judged(prog, &mut std, library, |p, lines| runs(p, lines), |p, std, e| {
             // Those of a round that is gone over again are not the last.
             published.items.clear();
-            let judged = with Fell {
+            let judged = with Halts {
                 if publishes {
                     with Publishing(&mut published.items, None);
                     publish(p, std, e)
                 } else {
                     check_knowing(p, std, e)
                 };
-                Ok(publishes)
+                came_to(p, e, &mut values);
+                None
             };
             published.whole = match judged {
-                Ok(whole) => whole,
-                Err(m) => {
+                None => publishes,
+                Some(m) => {
                     outside(m.as_bytes(), b"");
                     false
                 },
@@ -384,7 +452,48 @@ fn of_core(
     };
     // What is said of a program with no items has no place.
     found.retain(|f| !prog.places.is_empty() && prog.places.get(f.at).is_some());
-    (found, published)
+    (found, published, values)
+}
+
+// What the `const`s of `prog` were found to come to, by the number of the place of each one's name.
+fn came_to(prog: &Program, e: &Evaluated, to: &mut Buf<(u32, String)>) with Alloc {
+    to.clear();
+    for i in &prog.items {
+        let Item::Const(c) = i else { continue };
+        if let Some(t) = e.texts.get(&c.line) {
+            to.push((c.line, String::from_utf8_lossy(t)))
+        } else if let Some(Some(n)) = e.values.get(&c.line) {
+            to.push((c.line, String::from_fmt(n)))
+        }
+    }
+}
+
+// Tells of no value.
+handler Unknown for Refuse -> Option<Value> {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        None
+    }
+}
+
+// Adds to `to` what the integer `const`s of the document come to that the elaborator reads itself, but of
+// those written as a number, by where the name of each is.
+fn folded(cx: &mut Cx, to: &mut Buf<(u32, String)>) with Alloc, Panic {
+    let all: Buf<(ConstId, u32, TyId)> = Buf::new();
+    for (i, c) in cx.prog.consts.enumerate() {
+        if c.file.0 != 0 || !(usize::from(c.from) < cx.hir.consts.len()) { continue };
+        let row = cx.hir.consts[usize::from(c.from)];
+        let init = row.init ?? continue;
+        if !(cx.hir.get(init) is Expr::Int(_, _)) { all.push((i, row.at, c.ty)) }
+    };
+    for &(c, at, ty) in &all {
+        let w = width(cx, ty) ?? continue;
+        let v = with Unknown { value(cx, c) };
+        if let Some(Value::Int(n)) = v {
+            let at = cx.hir.sources.moved(Place { file: 0, lo: at, hi: at }).lo;
+            if !to.iter().any(|t| t.0 == at) { to.push((at, String::from_fmt(&w.wide(n)))) }
+        }
+    }
 }
 
 fn no_main(doc: &Document, prog: &Program, faults: &mut Buf<diag::Diagnostic>) with
@@ -431,8 +540,8 @@ fn lacks_main(doc: &Document, prog: &Program) -> Bool with Alloc {alloc: tail}, 
     let tree = &read.tree;
     for n in tree.nodes(tree.root()) {
         if tree.is(n, Kind::Use) { continue };
-        if tree.is(n, Kind::Fn) {
-            if let Some(t) = name_of(tree, n) { if tree.text(src, t) == b"main" { return false } }
+        if tree.is(n, Kind::Fn) && let Some(t) = name_of(tree, n) {
+            if tree.text(src, t) == b"main" { return false }
         };
         if !packaged { continue };
         for t in tree.leaves(n) { if tree.text(src, t) == b"pub" { return false } };
@@ -478,7 +587,7 @@ impl Judged {
             add(&mut found, uri, one)
         };
         let read: Buf<Read> = Buf::new();
-        for r in &self.read { read.push(Read { path: r.path.clone(), seq: r.seq }) };
+        for r in &self.read { read.push(r.copied()) };
         let unjudged: Buf<String> = Buf::new();
         for u in &self.unjudged { unjudged.push(u.clone()) };
         Report { found, read, unjudged }

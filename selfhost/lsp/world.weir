@@ -2,6 +2,7 @@
 // one depends on, and std's. A module is read when something of it is first asked, and what is asked
 // of all of them is first looked for in their texts, which costs a hundredth of reading their trees.
 use std::buf::{Buf};
+use std::bytes::{is_ascii_alphanumeric};
 use std::cell::{OnceCell};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{DeriveId, Id, Table};
@@ -221,7 +222,9 @@ impl World {
     pub fn tree(&self, u: UnitId) -> &Tree with Alloc {alloc: tail}, Files, Lock, Panic {
         let unit = self.units.at(u);
         if let Some(s) = unit.source.get() { return &s.tree };
-        let _ = unit.source.try_set(Source::read(self.src(u)));
+        // Of another module what it declares is asked, and never what its functions do.
+        let src = self.src(u);
+        let _ = unit.source.try_set(if u == OWN { Source::read(src) } else { Source::heads(src) });
         &unit.source.get().expect("set above").tree
     }
 
@@ -352,8 +355,8 @@ impl World {
         if !module.is_empty() { return self.item(self.module(from, module)?, name, keep) };
         if let Some(n) = self.own_item(from, name, keep, true) { return Some(n) };
         if let Some((module, item)) = self.imported(from, name) {
-            if let Some(u) = self.module(from, module) {
-                if let Some(n) = self.item(u, item, keep) { return Some(n) }
+            if let Some(u) = self.module(from, module) && let Some(n) = self.item(u, item, keep) {
+                return Some(n)
             }
         };
         self.item(self.module(OWN, b"std::prelude")?, name, keep)
@@ -454,6 +457,27 @@ impl World {
             };
             if rest[..head].find(name).is_some() { return true };
             rest = &rest[head..]
+        };
+        false
+    }
+
+    // Whether unit `u` declares a `struct` or an `enum` called `name`: by its text alone.
+    pub fn declares_type(&self, u: UnitId, name: &[u8]) -> Bool with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        for word in ["struct ", "enum "] {
+            let head: Buf<u8> = Buf::from_slice(word.as_bytes());
+            head.extend_from_slice(name);
+            let rest = self.src(u);
+            while let Some(at) = rest.find(&head) {
+                rest = &rest[at + head.len()..];
+                if !rest.first().is_some_and(|c| is_ascii_alphanumeric(*c) || *c == b'_') {
+                    return true
+                }
+            }
         };
         false
     }
@@ -597,13 +621,9 @@ fn uses(t: &Tree, src: &[u8]) -> Buf<Use> with Alloc, Panic {
                 _ => (),
             }
         };
-        if !u.listed {
-            if let Some(last) = segments.pop() {
-                let alias = t.child(n, Kind::UseAlias).and_then(|a| name_of(t, a)) ?? last;
-                u.names.push(
-                    (Buf::from_slice(t.text(src, last)), Buf::from_slice(t.text(src, alias))),
-                )
-            }
+        if !u.listed && let Some(last) = segments.pop() {
+            let alias = t.child(n, Kind::UseAlias).and_then(|a| name_of(t, a)) ?? last;
+            u.names.push((Buf::from_slice(t.text(src, last)), Buf::from_slice(t.text(src, alias))))
         };
         for s in &segments { u.module = joined_path(&u.module, t.text(src, *s)) };
         out.push(u)
@@ -666,5 +686,7 @@ fn modules_are_found_as_a_use_names_them() with Alloc, Lock, Panic {
     assert_eq(w.may_implement(buf, b"Buf"), true);
     assert_eq(w.may_implement(buf, b"Map"), false);
     assert_eq(w.may_declare(buf, b"bu"), true);
+    assert_eq(w.declares_type(buf, b"Buf"), true);
+    assert_eq(w.declares_type(buf, b"Bu"), false);
     assert_eq(w.may_declare(buf, b"cm"), false)
 }

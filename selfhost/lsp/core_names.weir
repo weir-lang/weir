@@ -8,7 +8,7 @@ use std::test::{assert_eq};
 use front::{parsed};
 use lex::{hi, lex};
 use lsp::answer::{DocumentEdit, Edited, Highlight, Hover, Location, Markup, Renamable, TextEdit, WorkspaceEdit};
-use lsp::semantics::{Failed, Outcome, Semantics, View};
+use lsp::semantics::{answered, Outcome, Semantics, View};
 use lsp::text::{Position, Range};
 use parse::{Diag};
 use token::{Ident, Label, Punct, RawIdent, Sym, Token};
@@ -21,68 +21,77 @@ pub handler CoreNamed: shared cross for Semantics with
 {
     fn hover(v, at) {
         if v.doc.is_surface() { return rest.hover(v, at) };
-        with Failed;
-        let n = Names::of(v);
-        let Some(d) = n.at(v, at).and_then(|t| n.named(t)) else { return Is(None) };
-        let shown = String::from_fmt(f"```weir\n{n.head(d)}\n```");
-        Is(Some(Hover { contents: Markup { value: shown } }))
+        answered(|| {
+            let n = Names::of(v);
+            let Some(d) = n.at(v, at).and_then(|t| n.named(t)) else { return Is(None) };
+            let head = n.head(d);
+            // A raw name is its plain one, and what a `const` is made by is no part of its head.
+            let head = head.trim_end_with(|c| c is b' ' | b'=');
+            let shown = String::from_fmt(f"```weir\n{head.strip_prefix(b"r#") ?? head}\n```");
+            Is(Some(Hover { contents: Markup { value: shown } }))
+        })
     }
     fn definition(v, at) {
         if v.doc.is_surface() { return rest.definition(v, at) };
-        with Failed;
-        let n = Names::of(v);
-        let Some(d) = n.at(v, at).and_then(|t| n.named(t)) else { return Is(None) };
-        Is(Some(Location { uri: v.doc.uri.clone(), range: n.range(v, d) }))
+        answered(|| {
+            let n = Names::of(v);
+            let Some(d) = n.at(v, at).and_then(|t| n.named(t)) else { return Is(None) };
+            Is(Some(Location { uri: v.doc.uri.clone(), range: n.range(v, d) }))
+        })
     }
     fn references(v, at, declared) {
         if v.doc.is_surface() { return rest.references(v, at, declared) };
-        with Failed;
-        let n = Names::of(v);
-        let out: Buf<Location> = Buf::new();
-        for &t in &n.occurrences(v, at) {
-            if !declared && n.names[t] == Some(t) { continue };
-            out.push(Location { uri: v.doc.uri.clone(), range: n.range(v, t) })
-        };
-        Is(out)
+        answered(|| {
+            let n = Names::of(v);
+            let out: Buf<Location> = Buf::new();
+            for &t in &n.occurrences(v, at) {
+                if !declared && n.names[t] == Some(t) { continue };
+                out.push(Location { uri: v.doc.uri.clone(), range: n.range(v, t) })
+            };
+            Is(out)
+        })
     }
     fn highlights(v, at) {
         if v.doc.is_surface() { return rest.highlights(v, at) };
-        with Failed;
-        let n = Names::of(v);
-        let out: Buf<Highlight> = Buf::new();
-        for &t in &n.occurrences(v, at) { out.push(Highlight { range: n.range(v, t) }) };
-        Is(out)
+        answered(|| {
+            let n = Names::of(v);
+            let out: Buf<Highlight> = Buf::new();
+            for &t in &n.occurrences(v, at) { out.push(Highlight { range: n.range(v, t) }) };
+            Is(out)
+        })
     }
     fn renamable(v, at) {
         if v.doc.is_surface() { return rest.renamable(v, at) };
-        with Failed;
-        let n = Names::of(v);
-        match n.at(v, at) {
-            Some(t) if n.named(t).is_some() => Is(Renamable {
-                range: n.range(v, t),
-                placeholder: String::from_utf8_lossy(n.word(t)),
-            }),
-            _ => Refused(String::from_str("there is no name to rename at this position")),
-        }
+        answered(|| {
+            let n = Names::of(v);
+            match n.at(v, at) {
+                Some(t) if n.named(t).is_some() => Is(Renamable {
+                    range: n.range(v, t),
+                    placeholder: String::from_utf8_lossy(n.word(t)),
+                }),
+                _ => Refused(String::from_str("there is no name to rename at this position")),
+            }
+        })
     }
     fn rename(v, at, to) {
         if v.doc.is_surface() { return rest.rename(v, at, to) };
-        with Failed;
-        if !is_name(to) { return Refused(String::from_fmt(f"`{to}` is not an identifier")) };
-        let n = Names::of(v);
-        let all = n.occurrences(v, at);
-        if all.is_empty() {
-            return Refused(String::from_str("there is no name to rename at this position"))
-        };
-        if let Some(why) = n.changes(&all, to) { return Refused(why) };
-        let edits: Buf<TextEdit> = Buf::new();
-        for &t in &all {
-            edits.push(TextEdit { range: n.range(v, t), new_text: String::from_utf8_lossy(to) })
-        };
-        let changes: Buf<DocumentEdit> = Buf::new();
-        let text_document = Edited { uri: v.doc.uri.clone(), version: v.doc.version };
-        changes.push(DocumentEdit { text_document, edits });
-        Is(WorkspaceEdit { document_changes: changes })
+        answered(|| {
+            if !is_name(to) { return Refused(String::from_fmt(f"`{to}` is not an identifier")) };
+            let n = Names::of(v);
+            let all = n.occurrences(v, at);
+            if all.is_empty() {
+                return Refused(String::from_str("there is no name to rename at this position"))
+            };
+            if let Some(why) = n.changes(&all, to) { return Refused(why) };
+            let edits: Buf<TextEdit> = Buf::new();
+            for &t in &all {
+                edits.push(TextEdit { range: n.range(v, t), new_text: String::from_utf8_lossy(to) })
+            };
+            let changes: Buf<DocumentEdit> = Buf::new();
+            let text_document = Edited { uri: v.doc.uri.clone(), version: v.doc.version };
+            changes.push(DocumentEdit { text_document, edits });
+            Is(WorkspaceEdit { document_changes: changes })
+        })
     }
     ..rest
 }
@@ -145,10 +154,7 @@ impl Names {
         let i = 0usize;
         while i < n.toks.len() { i = n.item(i) };
         for i in 0..n.toks.len() { n.bind(i) };
-        for i in 0..n.toks.len() {
-            let d = n.resolve(i);
-            n.names.push(d)
-        };
+        for i in 0..n.toks.len() { n.names.push(n.resolve(i)) };
         n
     }
 
@@ -156,7 +162,7 @@ impl Names {
         let around: Buf<usize> = Buf::new();
         for i in 0..self.toks.len() {
             self.close.push(self.toks.len());
-            if self.is_close(i) { if let Some(o) = around.pop() { self.close[o] = i } };
+            if self.is_close(i) && let Some(o) = around.pop() { self.close[o] = i };
             self.open.push(around.last().copied());
             if self.is_open(i) { around.push(i) }
         }
@@ -356,19 +362,17 @@ impl Names {
             let holder = if 2 <= i && self.is_word(i - 2) { self.type_of(i - 2) } else { None };
             return self.member(holder, self.word(i))
         };
-        if let Some(o) = self.open[i] {
-            if self.sym(o, Sym::LBrace) {
-                // `P { x: e }`.
-                let first = i == o + 1 || self.sym(i - 1, Sym::Comma);
-                if first && self.sym(i + 1, Sym::Colon) && 0 < o {
-                    if let Some(s) = self.item_named(self.word(o - 1)) {
-                        return self.member(Some(s), self.word(i))
-                    }
-                };
-                // `tail op(…) {` in a handler.
-                if KINDS.iter().any(|k| self.kw(i - 1, k.as_bytes())) {
-                    return self.member(self.handled(o), self.word(i))
+        if let Some(o) = self.open[i] && self.sym(o, Sym::LBrace) {
+            // `P { x: e }`.
+            let first = i == o + 1 || self.sym(i - 1, Sym::Comma);
+            if first && self.sym(i + 1, Sym::Colon) && 0 < o {
+                if let Some(s) = self.item_named(self.word(o - 1)) {
+                    return self.member(Some(s), self.word(i))
                 }
+            };
+            // `tail op(…) {` in a handler.
+            if KINDS.iter().any(|k| self.kw(i - 1, k.as_bytes())) {
+                return self.member(self.handled(o), self.word(i))
             }
         };
         if let Some(l) = self.local(i) { return Some(l) };

@@ -6,7 +6,9 @@ use std::bytes::{hex_digit, is_ascii_alphanumeric};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 use lsp::protocol::{Change, ContentChange, Opened, Save, Versioned};
+use lsp::source::{Source};
 use lsp::text::{Position, Range, Text};
+use surface::declared::{outward};
 
 pub struct Document {
     pub uri: String,
@@ -16,6 +18,8 @@ pub struct Document {
     pub version: Option<i64>,
     // As the server does: each text it is given has a number of its own, greater than any before.
     pub seq: u64,
+    // What other modules read of the text numbered `said.0` (surface::declared), once asked.
+    pub said: Option<(u64, u64)> = None,
 }
 
 impl Document {
@@ -31,7 +35,14 @@ impl Document {
             text: self.text.copied(),
             version: self.version,
             seq: self.seq,
+            said: self.said,
         }
+    }
+}
+
+handler NoneSaid for Panic -> Option<u64> {
+    fn panic(_m) {
+        None
     }
 }
 
@@ -59,6 +70,19 @@ impl Documents {
     pub fn at_path(&self, path: &[u8]) -> Option<&{self} Document> {
         for d in &self.all { if d.path.as_bytes() == path { return Some(d) } };
         None
+    }
+
+    // A number that says what other modules read of the document that is the file at `path`.
+    pub fn said(&mut self, path: &[u8]) -> Option<u64> with Alloc {
+        let i = self.all.position(|d| d.path.as_bytes() == path)?;
+        if !(i < self.all.len()) { return None };
+        let d = &mut self.all[i];
+        if let Some((seq, n)) = d.said { if seq == d.seq { return Some(n) } };
+        let src = d.text.as_bytes();
+        // A text that cannot be read has a number of its own.
+        let n = with NoneSaid { Some(outward(&Source::read(src).tree, src)) } ?? d.seq;
+        d.said = Some((d.seq, n));
+        Some(n)
     }
 
     // The files that the open documents are.
@@ -131,13 +155,11 @@ pub fn path_of(uri: &[u8]) -> Buf<u8> with Alloc {
     let left = rest;
     while let [b, after @ ..] = left {
         left = after;
-        if *b == b'%' {
-            if let [hi, lo, past @ ..] = after {
-                if let (Some(h), Some(l)) = (hex_digit(*hi), hex_digit(*lo)) {
-                    out.push((h << 4 | l).wrap::<u8>());
-                    left = past;
-                    continue
-                }
+        if *b == b'%' && let [hi, lo, past @ ..] = after {
+            if let (Some(h), Some(l)) = (hex_digit(*hi), hex_digit(*lo)) {
+                out.push((h << 4 | l).wrap::<u8>());
+                left = past;
+                continue
             }
         };
         out.push(*b)

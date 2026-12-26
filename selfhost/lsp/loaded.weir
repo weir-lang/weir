@@ -10,7 +10,7 @@ use lsp::semantics::{Read, Stop};
 use refuse::{Refuse};
 
 // The files of the program of `doc`: at its absolute path without the first `/`, std's under `std/`.
-// `read`: those asked for.
+// `read`: those asked for, but for its own.
 pub handler Opened(doc: &Document, docs: &Mutex<Documents>, read: &mut Buf<Read>) for Source with
     Alloc {alloc: tail},
     Files,
@@ -28,17 +28,18 @@ pub handler Opened(doc: &Document, docs: &Mutex<Documents>, read: &mut Buf<Read>
         };
         if at == self.doc.path {
             to.extend_from_slice(self.doc.text.as_bytes());
-            self.read.push(Read { path: at, seq: Some(self.doc.seq) });
             return true
         };
         let held = self.docs.with_lock(|docs| {
-            docs.at_path(&at).map(|d| (d.seq, Buf::from_slice(d.text.as_bytes())))
+            let said = docs.said(&at);
+            docs.at_path(&at).map(|d| (d.seq, said, Buf::from_slice(d.text.as_bytes())))
         });
-        let (seq, text) = match held {
-            Some((seq, text)) => (Some(seq), Some(text)),
-            None => (None, Files.text(&at)),
+        let (seq, said, text) = match held {
+            Some((seq, said, text)) => (Some(seq), said, Some(text)),
+            None => (None, None, Files.text(&at)),
         };
-        self.read.push(Read { path: at, seq });
+        let mark = if seq.is_none() { Files.mark(&at) } else { 0 };
+        self.read.push(Read { path: at, seq, said, mark });
         let Some(text) = text else { return false };
         to.append(&mut text);
         true

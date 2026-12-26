@@ -5,6 +5,7 @@ use std::string::{String};
 use ast::{Program};
 use check::entries::{Entries};
 use check::entries;
+use check::evaluated::{Evaluated};
 use diag::{Diagnostic};
 use lsp::document::{Document};
 use lsp::library::{Files, package};
@@ -28,6 +29,11 @@ pub struct Publication {
 impl Publication {
     pub fn new() -> Publication with Alloc {
         Publication { items: Buf::new(), whole: false }
+    }
+
+    // States what the `const`s come to that `e` knows, whose entries were told before they were run.
+    pub fn values(&mut self, e: &Evaluated) with Alloc {
+        for p in &mut self.items { if let Some(v) = e.texts.get(&p.at) { p.entry.values(v) } }
     }
 }
 
@@ -53,7 +59,11 @@ pub handler Publishing(to: &mut Buf<Published>, mut lacks: Option<Buf<u8>>) for 
         };
         self.to.push(Published { entry, at })
     }
+    fn canonical(_of, _by, _unending, _at) {}
     fallible fn asks_types(_to) {}
+    fallible fn asks_residuals() {
+        false
+    }
     fallible fn typed(_at, _ty, _calls) {}
     fallible fn lacking(what, _name) {
         if self.lacks.is_none() { self.lacks = Some(Buf::from_slice(what.as_bytes())) }
@@ -142,11 +152,9 @@ fn differs(
         if let Some(e) = e {
             at = e.at;
             // A `const`'s header ends in its value, which is not always found.
-            if let Some(what) = &e.lacks {
-                if h.change is Change::Signature(_) {
-                    lacking.push(String::from_fmt(f"{what} in `{h.name}`"));
-                    continue
-                }
+            if let Some(what) = &e.lacks && h.change is Change::Signature(_) {
+                lacking.push(String::from_fmt(f"{what} in `{h.name}`"));
+                continue
             }
         };
         found.push(Diagnostic::error(RULE, at, f"{h.told(&iface, path)}; {bless}"))

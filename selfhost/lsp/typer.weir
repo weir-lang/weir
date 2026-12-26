@@ -54,6 +54,8 @@ pub enum Ty: copy {
     Implementor(Node),
     // A type parameter of the file.
     Param(Node),
+    // `fn(A) -> B with R`, as it is written there, its names read in the environment.
+    Function(Node, EnvId),
 }
 
 // The types every file has without a `use`, each with the module of std that declares it, and so
@@ -140,7 +142,7 @@ struct Env {
     assoc: Buf<(Node, TyId)>,
 }
 
-struct EnvId(u32): copy;
+pub struct EnvId(u32): copy;
 
 impl Id for EnvId = DeriveId;
 
@@ -251,6 +253,9 @@ pub struct Typer {
     locals: Buf<Option<TyId>>,
     // How many expressions and types the one being read is in.
     depth: u32,
+    // Whether a number written without its type was read, which is an `Int` or an `f64` unless
+    // something else says.
+    pub guessed: Bool = false,
 }
 
 const DEPTH: u32 = 64;
@@ -350,8 +355,8 @@ impl Typer {
     // Whether the innermost borrow around a slice is a shared one, as the `impl`s of `&[T]` ask.
     fn is_shared_view(&self, t: TyId) -> Bool with Panic {
         while let Some(to) = self.pointee(t) {
-            if let Ref { mutable, .. } = self.at(t) {
-                if self.is_known(to, "Slice").is_some() { return !mutable }
+            if let Ref { mutable, .. } = self.at(t) && self.is_known(to, "Slice").is_some() {
+                return !mutable
             };
             t = to
         };
@@ -392,13 +397,13 @@ impl Typer {
                 true
             },
             Implementor(_) | Param(_) => true,
+            Function(_, e) => !self.is_open(e),
         }
     }
 
     // The type of what a `for` over expression `n` takes at each turn.
     pub fn element(&mut self, n: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
-        let of = self.typed(n);
-        self.each(of)
+        self.each(self.typed(n))
     }
 
     // `t` as Weir writes it, `_` for what is not known.
@@ -445,6 +450,35 @@ impl Typer {
             },
             Implementor(_) => out.push_str("Self"),
             Param(n) => out.push_utf8_lossy(self.w.text(n)),
+            Function(n, e) => self.show_written(n, e, out),
+        }
+    }
+
+    // The type that node `n` writes, each parameter of `e` in it as what it stands for.
+    fn show_written(&self, n: Node, e: EnvId, out: &mut String) with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let (t, src) = (self.w.tree(n.unit), self.w.src(n.unit));
+        // Where the text not shown yet starts.
+        let from = t.lo(n.id);
+        let text = String::new();
+        let upto = |to: u32, text: &mut String| {
+            text.push_utf8_lossy(&src[usize::from(from)..usize::from(to)])
+        };
+        for c in t.leaves(n.id) {
+            if !(t.tok(c) is Some(Ident(_))) { continue };
+            let k = self.param(e, t.text(src, c)) ?? continue;
+            upto(t.lo(c), &mut text);
+            from = t.hi(c);
+            self.show(self.envs.at(e).params[k].1, &mut text)
+        };
+        upto(t.hi(n.id), &mut text);
+        for w in text.as_bytes().split(b' '), k in 0usize.. {
+            if k != 0 { out.push(' ') };
+            out.push_utf8_lossy(w.trim())
         }
     }
 
@@ -562,6 +596,7 @@ impl Typer {
                     self.tys.push(Tuple(args))
                 },
             },
+            Some(Kw(Fn)) => return self.tys.push(Function(n, e)),
             _ => (),
         };
         let path = path_of(t, src, n.id);
@@ -689,16 +724,14 @@ impl Typer {
         let decl = self.resolve(n.unit, &path) ?? return;
         // As it is given first, so that `Rc<T>` takes the `Rc` it is given; then what it points to.
         loop {
-            if let Named { decl: of, args } = self.at(t) {
-                if self.is_same(decl, of) {
-                    let k = 0;
-                    for c in tree.nodes(list) {
-                        if !tree.is(c, Kind::Ty) { continue };
-                        self.bind(Node { unit: n.unit, id: c }, self.arg(args, k), e);
-                        k += 1
-                    };
-                    return
-                }
+            if let Named { decl: of, args } = self.at(t) && self.is_same(decl, of) {
+                let k = 0;
+                for c in tree.nodes(list) {
+                    if !tree.is(c, Kind::Ty) { continue };
+                    self.bind(Node { unit: n.unit, id: c }, self.arg(args, k), e);
+                    k += 1
+                };
+                return
             };
             t = self.pointee(t) ?? return
         }
@@ -838,10 +871,12 @@ impl Typer {
             Builtin("Slice") => (None, b"["),
             Builtin(b) => (home_of(w, b), b.as_bytes()),
         };
-        if let Some(h) = home { if w.src(h).find(word).is_some() { out.push(h) } };
+        if let Some(h) = home && w.src(h).find(word).is_some() { out.push(h) };
         for u in w.units() {
             if Some(u) == home || w.src(u).find(word).is_none() { continue };
-            if w.may_implement(u, name) { out.push(u) }
+            if !w.may_implement(u, name) { continue };
+            // One that declares a type of that name means its own.
+            if !(decl is Item(_) && w.declares_type(u, name)) { out.push(u) }
         };
         out
     }
@@ -878,7 +913,7 @@ impl Typer {
         match self.at(of) {
             Implementor(n) => out.push(Trait(n, None)),
             Named { decl, .. } => {
-                if let Item(n) = decl { if w.kind(n) is Struct | Handler { out.push(Fields(n)) } };
+                if let Item(n) = decl && w.kind(n) is Struct | Handler { out.push(Fields(n)) };
                 self.add_impls(t, &mut out)
             },
             Array(x) if !path && self.is_known(x, "u8").is_some() => self.add_impls(of, &mut out),
@@ -1288,8 +1323,8 @@ impl Typer {
         for x in w.uses(OWN) {
             for (item, bound) in &x.names {
                 let u = w.module(OWN, &x.module) ?? continue;
-                if bound.as_bytes() == name {
-                    if let Some(n) = w.item(u, item, keep) { return Some(n) }
+                if bound.as_bytes() == name && let Some(n) = w.item(u, item, keep) {
+                    return Some(n)
                 };
                 // An op or a variant of an item it brings.
                 let of = w.item(u, item, |k| k is Enum | Effect | RowItem) ?? continue;
@@ -1406,6 +1441,78 @@ impl Typer {
         self.filled(Item(n), &args)
     }
 
+    // What `?` makes of an `Err` of the expression `n`, an `e?`, where the function it leaves has
+    // another error, by the `from` variant of that which takes it (docs/surface.md §5).
+    pub fn converts(&mut self, n: tree::Id) -> Option<String> with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let tree = w.tree(OWN);
+        if !tree.is(n, Kind::ExprTry) { return None };
+        let of = self.typed(tree.nodes(n).next()?);
+        let from = self.arg(self.is_known(of, "Result")?, 1);
+        let f = n;
+        while !(tree.kind(f) is Some(Fn | ImplMethod | TraitMethod)) {
+            // What a closure's `?` leaves is the closure.
+            if tree.is(f, Kind::ExprClosure) { return None };
+            f = parent(tree, f)?
+        };
+        let f = Node { unit: OWN, id: f };
+        let ret = match w.child(f, Kind::Ty) {
+            Some(ty) => self.ty(ty, HERE),
+            None => UNKNOWN,
+        };
+        let (to, returned) = match self.is_known(ret, "Result") {
+            Some(args) => (self.arg(args, 1), true),
+            None => (self.thrown(f)?, false),
+        };
+        let Named { decl: Item(e), .. } = self.at(to) else { return None };
+        if !(w.kind(e) is Enum) { return None };
+        for c in w.tree(e.unit).nodes(e.id) {
+            let v = Node { unit: e.unit, id: c };
+            if !(w.kind(v) is Variant) || !w.text(v).starts_with(b"from ") { continue };
+            let ty = w.child(v, Kind::Ty) ?? continue;
+            let env = self.open(&[]);
+            let takes = self.ty(ty, env);
+            if !self.is_alike(takes, from) { continue };
+            let name = String::new();
+            self.show(to, &mut name);
+            let made = String::from_fmt(f"{name}::{w.name(v)?}(e)");
+            return Some(
+                if returned {
+                    String::from_fmt(f"`?` converts: an `Err(e)` returns `Err({made})`")
+                } else {
+                    String::from_fmt(f"`?` converts: an `Err(e)` throws `{made}`")
+                },
+            )
+        };
+        None
+    }
+
+    // The error of the `Throw` in the row of function `f`.
+    fn thrown(&mut self, f: Node) -> Option<TyId> with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let row = w.child(f, Kind::Row)?;
+        let tree = w.tree(OWN);
+        for c in tree.nodes(row.id) {
+            let a = Node { unit: OWN, id: c };
+            if !(w.child(a, Kind::QualName).is_some_and(|q| w.text(q) == b"Throw")) { continue };
+            return Some(self.ty(w.child(w.child(a, Kind::TArgs)?, Kind::Ty)?, HERE))
+        };
+        None
+    }
+
+    // Whether both are of one declaration.
+    fn is_alike(&self, a: TyId, b: TyId) -> Bool with Panic {
+        match (self.at(a), self.at(b)) {
+            (Named { decl: a, .. }, Named { decl: b, .. }) => self.is_same(a, b),
+            _ => false,
+        }
+    }
+
     // The declaration whose fields the braces after `path` name: a struct, or a variant.
     pub fn braced(&mut self, path: &[u8]) -> Option<Node> with
         Alloc {alloc: tail},
@@ -1414,8 +1521,8 @@ impl Typer {
         Panic,
     {
         let t = self.path_type(path);
-        if let Named { decl: Item(n), .. } = self.at(t) {
-            if self.w.kind(n) is Struct { return Some(n) }
+        if let Named { decl: Item(n), .. } = self.at(t) && self.w.kind(n) is Struct {
+            return Some(n)
         };
         self.variant(path).1
     }
@@ -1606,8 +1713,7 @@ impl Typer {
             Named { decl: Item(n), args } => {
                 let f = field_of(w, n, name, place) ?? return UNKNOWN;
                 let ty = w.child(f, Kind::Ty) ?? return UNKNOWN;
-                let e = self.applied(n, args, of);
-                self.ty(ty, e)
+                self.ty(ty, self.applied(n, args, of))
             },
             _ => UNKNOWN,
         }
@@ -1632,10 +1738,7 @@ impl Typer {
         let made = self.named(&name, |k| k is Const);
         if let Some(c) = made {
             return match self.w.child(c, Kind::Ty) {
-                Some(ty) => {
-                    let e = self.open(&[]);
-                    self.ty(ty, e)
-                },
+                Some(ty) => { self.ty(ty, self.open(&[])) },
                 None => UNKNOWN,
             }
         };
@@ -1703,10 +1806,7 @@ impl Typer {
                     _ => of,
                 }
             },
-            Each(n) => {
-                let of = self.typed(n);
-                self.each(of)
-            },
+            Each(n) => { self.each(self.typed(n)) },
             Count(n) => self.typed(n),
             Given(c, k) => self.given(c, k),
             Nothing => UNKNOWN,
@@ -1824,8 +1924,7 @@ impl Typer {
         };
         let f = f ?? return UNKNOWN;
         let ty = if w.kind(f) is Ty { f } else { w.child(f, Kind::Ty) ?? return UNKNOWN };
-        let e = self.applied(n, args, t);
-        self.ty(ty, e)
+        self.ty(ty, self.applied(n, args, t))
     }
 
     // The type of the expression `n` of the file.
@@ -2002,6 +2101,7 @@ impl Typer {
                         return self.known(*name, &[])
                     }
                 };
+                self.guessed = true;
                 self.known(if tree.tok(t) is Some(Int(_)) { "Int" } else { "f64" }, &[])
             },
             Some(Char) => self.known("char", &[]),
@@ -2052,8 +2152,7 @@ impl Typer {
             for k in 0..args.len() {
                 let f = nth_type(self.w, n, k) ?? break;
                 let ty = self.w.child(f, Kind::Ty) ?? break;
-                let x = self.typed(args[k]);
-                self.bind(ty, x, e)
+                self.bind(ty, self.typed(args[k]), e)
             }
         };
         self.fixed(n, e)
@@ -2092,12 +2191,19 @@ impl Typer {
             return self.call(f, None, UNKNOWN, args)
         };
         let made = self.path_type(path);
-        if let Named { decl: Item(n), .. } = self.at(made) {
-            if w.kind(n) is Struct { return self.tuple_struct(n, args) }
+        if let Named { decl: Item(n), .. } = self.at(made) && w.kind(n) is Struct {
+            return self.tuple_struct(n, args)
         };
         let (owner, name) = split_path(path);
         if !owner.is_empty() {
             let t = self.path_type(owner);
+            // No file declares it.
+            if let (Named { decl: Builtin(b @ "Box"), .. }, b"new", [x]) = (self.at(
+                t,
+            ), name, args) {
+                let x = self.typed(*x);
+                return self.known(b, &[x])
+            };
             if let Some((f, from)) = self.method(t, name, false) {
                 return match from {
                     Impl(_) | Trait(_, _) => self.call(f, Some(from), t, args),

@@ -13,7 +13,7 @@ use lsp::library::{Files, InMemory, Module};
 use lsp::locals::{Locals};
 use lsp::meaning::{meaning};
 use lsp::scope::{binding};
-use lsp::semantics::{Failed, Outcome, Read, Report, Semantics, Stop, View};
+use lsp::semantics::{answered, Outcome, Read, Report, Semantics, Stop, View};
 use lsp::settled::{Settled, Unsettled};
 use lsp::signature::{signature};
 use lsp::source::{name_of, path_to};
@@ -30,44 +30,43 @@ pub handler ByName: shared cross for Semantics with
     Settled,
 {
     fn check(v, _related) {
-        with Failed;
-        Is(faults(v))
+        answered(|| { Is(faults(v)) })
     }
     fn hover(v, at) {
-        with Failed;
-        Is(match Asked::of(v, at) {
-            Some(a) => a.hover(v.doc),
-            None => None,
+        answered(|| {
+            Is(match Asked::of(v, at) {
+                Some(a) => a.hover(v.doc),
+                None => None,
+            })
         })
     }
     fn definition(v, at) {
-        with Failed;
-        Is(Asked::of(v, at).and_then(|a| a.definition(v)))
+        answered(|| { Is(Asked::of(v, at).and_then(|a| a.definition(v))) })
     }
     fn references(v, at, declared) {
-        with Failed;
-        Is(match Asked::of(v, at) {
-            Some(a) => a.references(v, declared),
-            None => Buf::new(),
+        answered(|| {
+            Is(match Asked::of(v, at) {
+                Some(a) => a.references(v, declared),
+                None => Buf::new(),
+            })
         })
     }
     fn highlights(v, at) {
-        with Failed;
-        let out: Buf<Highlight> = Buf::new();
-        if let Some(a) = Asked::of(v, at) {
-            for &t in &a.occurrences() {
-                out.push(Highlight { range: range(&v.doc.text, &a.w, t) })
-            }
-        };
-        Is(out)
+        answered(|| {
+            let out: Buf<Highlight> = Buf::new();
+            if let Some(a) = Asked::of(v, at) {
+                for &t in &a.occurrences() {
+                    out.push(Highlight { range: range(&v.doc.text, &a.w, t) })
+                }
+            };
+            Is(out)
+        })
     }
     fn completion(v, at) {
-        with Failed;
-        Is(complete(v, at))
+        answered(|| { Is(complete(v, at)) })
     }
     fn signature(v, at) {
-        with Failed;
-        Is(signature(v, at))
+        answered(|| { Is(signature(v, at)) })
     }
     fn hints(_v, _within) {
         Is(Buf::new())
@@ -166,11 +165,24 @@ impl Asked {
                     let n = Node { unit: n.unit, id: named ?? n.id };
                     out.push_fmt(f"```weir\n{shown(w, n)}\n```");
                     let d = doc(w.tree(n.unit), w.src(n.unit), n.id);
-                    if let Some(d) = d { out.push_fmt(f"\n\n{d}") }
+                    if let Some(d) = d { out.push_fmt(f"\n\n{d}") };
+                    let value = if n.unit == OWN && w.kind(n) is Const {
+                        value(w, now, n)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = value { out.push_fmt(f"\n\nIts value is `{v}`.") }
                 },
                 None => {
                     if !self.inside || self.token()?.is_trivia() { return None };
-                    out.push_fmt(f"```weir\n{value_shown(w, now, self.at)?}\n```")
+                    out.push_fmt(f"```weir\n{value_shown(w, now, self.at)?}\n```");
+                    if self.token() is Some(Sym(Question)) {
+                        let tree = w.tree(OWN);
+                        let y = Typer::new(w, tree.lo(self.at));
+                        if let Some(c) = y.converts(parent(tree, self.at)?) {
+                            out.push_fmt(f"\n\n{c}")
+                        }
+                    }
                 },
             }
         };
@@ -226,7 +238,7 @@ impl Asked {
         let n = meaning(w, self.at) ?? return out;
         let name = Buf::from_slice(w.name(n) ?? return out);
         let place = place_of(w, n);
-        if declared { if let Some(l) = located(v, w, n) { out.push(l) } };
+        if declared && let Some(l) = located(v, w, n) { out.push(l) };
         let own = if n.unit == OWN { name_of(w.tree(OWN), n.id) } else { None };
         for t in &naming(w, &self.locals, &name, &place) {
             if Some(*t) != own { out.push(here(*t)) }
@@ -388,6 +400,20 @@ fn plain(name: &[u8]) -> &[u8] {
     name.strip_prefix(b"r#") ?? name
 }
 
+// What `const` `n` of the file comes to, where that is not as it is written.
+fn value(w: &World, now: &Document, n: Node) -> Option<String> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+    Settled,
+{
+    let tree = w.tree(OWN);
+    let v = Settled.value_of(now, tree.lo(name_of(tree, n.id)?))?;
+    let text = w.text(n).trim_end_with(|c| c == b';');
+    if text.ends_with(v.as_bytes()) { None } else { Some(v) }
+}
+
 // The type that the `impl` around `n` is of.
 fn impl_type(tree: &Tree, src: &[u8], n: Id) -> Option<String> with Alloc {alloc: tail}, Panic {
     loop {
@@ -411,12 +437,24 @@ fn value_shown(w: &World, now: &Document, t: Id) -> Option<String> with
     if tree.is(n, Kind::Args) { n = parent(tree, n)? };
     // A piece of its text is no value, and what the literal is made into nobody wrote.
     if tree.is(n, Kind::ExprInterp) { return None };
+    // Of a call by a path, what it gives.
+    let call = parent(tree, n)?;
+    if tree.is(n, Kind::ExprPath) && tree.is(call, Kind::ExprCall) && call.0 + 1 == n.0 {
+        n = call
+    };
     // In a clause it is no value either: a field is read through it.
     if tree.text(w.src(OWN), t) == b"self" {
         let around = parent(tree, n)?;
         if tree.is(around, Kind::ExprField) { n = around }
     };
     let y = Typer::new(w, tree.lo(t));
+    // Of a part of a pattern, what it is matched with.
+    if tree.kind(n) is Some(Pattern | PatternAlt | PatField | PatRest) {
+        let ty = y.binder_type(t);
+        return known_or_settled(y, ty, now, tree.lo(n), tree.hi(n))
+    };
+    // A `return` has no value of its own.
+    if tree.is(n, Kind::ExprReturn) { n = tree.nodes(n).next()? };
     let ty = y.typed(n);
     known_or_settled(y, ty, now, tree.lo(n), tree.hi(n))
 }
@@ -429,7 +467,7 @@ fn for_pattern(tree: &Tree, t: Id) -> Option<(Id, Id)> with Panic {
     Some((p, tree.nodes(around).find(|c| p.0 < c.0)?))
 }
 
-// Type `t`, or where the declarations leave some of it open what the last check gave bytes `lo..hi`,
+// Type `t`, or where the declarations leave some of it open or guess it what the last check gave bytes `lo..hi`,
 // or what is known of it.
 fn known_or_settled(y: Typer, t: TyId, now: &Document, lo: u32, hi: u32) -> Option<String> with
     Alloc {alloc: tail},
@@ -440,7 +478,7 @@ fn known_or_settled(y: Typer, t: TyId, now: &Document, lo: u32, hi: u32) -> Opti
 {
     let out = String::new();
     y.show(t, &mut out);
-    if y.is_whole(t) { return Some(out) };
+    if y.is_whole(t) && !y.guessed { return Some(out) };
     let checked = Settled.type_of(now, lo, hi);
     if checked.is_some() { return checked };
     if t == UNKNOWN { None } else { Some(out) }

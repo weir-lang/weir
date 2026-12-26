@@ -6,8 +6,10 @@ use std::buf::{Buf};
 use std::bytes::{contains};
 use std::string::{String};
 use diag::{Severity};
+use elab::core::{Callee, Node, NodeId};
 use elab::cx::{Cx};
 use elab::lose::{Halted};
+use elab::prog::{Item};
 use elab::program::{judged};
 use elab::reach::{Bodies};
 use elab::uses::{Target, declared};
@@ -287,7 +289,7 @@ fn program(
         with Every;
         with Without(&unjudged);
         with Halted;
-        judged(&mut cx, &path, Bodies::Every).is_some()
+        judged(&mut cx, &path, &Bodies::Every).is_some()
     };
     if stop.asked().is_some() { return Err(Not::Ended) };
     if let Some(d) = cx.faults.iter().find(|d| d.severity == Severity::Error) {
@@ -363,7 +365,38 @@ fn subject(p: &Program, doc: &Document, at: Position, word: &[u8]) -> Result<Sub
     for &q in &p.cx.uses.of(u.of) {
         if q != to && p.cx.hir.sources.slice(q) == old.as_bytes() { places.push(q) }
     };
+    if let Some(q) = unwritten(&p.cx, u.of, &old) {
+        let line = p.cx.hir.sources.loc(q).line;
+        let path = path_of(&p.cx.hir.sources.at(q.file).name);
+        return Err(
+            Not::Because(
+                String::from_fmt(
+                    f"`{old}` is also named on line {line} of {path} by a form that does not write it, which a rename cannot rewrite",
+                ),
+            ),
+        )
+    };
     Ok(Subject { at: u.at, old, places, of: Some(u.of) })
+}
+
+// Where a form of the program's own calls the method that `of` is without its name, `old`, as a `for`
+// does its iterator's `next`.
+fn unwritten(cx: &Cx, of: Target, old: &[u8]) -> Option<Place> with Alloc, Panic {
+    let Target::Item(Item::Fn(f)) = of else { return None };
+    if !cx.prog.fn_of(f).recv { return None };
+    let first: Option<Place> = None;
+    for core in &cx.lowered() {
+        for i in 0..core.count() {
+            let Node::Call(c) = core.get(NodeId(i)) else { continue };
+            let Callee::Fn(g) = c.callee else { continue };
+            if g != f { continue };
+            let at = cx.hir.place(core.site_of(NodeId(i)) ?? continue);
+            let s = cx.hir.sources.at(at.file);
+            if s.library || cx.hir.sources.slice(at).find(old).is_some() { continue };
+            if first.is_none_or(|p| (at.file, at.lo) < (p.file, p.lo)) { first = Some(at) }
+        }
+    };
+    first
 }
 
 // What the document's own scopes say of the name at `byte`.
@@ -430,7 +463,7 @@ fn rewritten(text: &[u8], all: &Buf<Rewrite>, file: u32) -> Buf<u8> with Alloc, 
     let from = 0usize;
     for r in all {
         if r.at.file != file { continue };
-        out.extend_from_slice(&text[from..usize::from(r.at.lo)]);
+        out.extend_from_slice(&text[from..r.at.lo]);
         out.extend_from_slice(&r.text);
         from = usize::from(r.at.hi)
     };
