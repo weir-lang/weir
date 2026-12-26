@@ -136,7 +136,7 @@ use cause::*;
 pub use diag::*;
 use driver::Driver;
 pub use dynbox::dyn_capture_names;
-use edges::{ArgParts, Met, NO_ARGS, Runs, Use};
+use edges::{ArgParts, Met, NO_ARGS, NO_NODES, Runs, Use};
 use edges::{Released, ScopeEnd};
 use eff::*;
 pub use explain::{Explanation, explain, explain_types};

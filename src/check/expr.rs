@@ -2777,20 +2777,21 @@ impl<'p> Checker<'p> {
         hidden: bool,
         out: &mut BTreeSet<Storage>,
     ) {
-        self.origin_types(ctx, flow, (ty, origins), hidden, &mut |t, _| {
+        let all = (hidden, &NO_NODES);
+        self.origin_types(ctx, flow, (ty, origins), all, &mut |t, _| {
             self.storage_regions(t, out)
         });
     }
 
     /// The types through which `origin_regions` reaches storage, each given to `out` with
     /// whether its storage is a value's of that type (`false` for `*self`'s fields, which
-    /// stand for whatever its fields hold).
+    /// stand for whatever its fields hold). Nothing is reached through a node of `past`.
     pub(super) fn origin_types(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         (ty, origins): (&Ty, &BTreeSet<usize>),
-        hidden: bool,
+        (hidden, past): (bool, &BTreeSet<usize>),
         out: &mut dyn FnMut(&Ty, bool),
     ) {
         let place = (ctx.clause.is_some() && super::index::lends_its_place(ty))
@@ -2799,7 +2800,7 @@ impl<'p> Checker<'p> {
         let content = place
             .as_ref()
             .and_then(|p| self.content_place(ctx, flow, p));
-        for x in flow.reach(origins) {
+        for x in flow.reach_but(origins, past) {
             let node = &ctx.locals[x];
             if hidden && node.kind == LocalKind::Element {
                 continue;

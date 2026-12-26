@@ -502,6 +502,19 @@ impl<'p> Checker<'p> {
         // holds, what they point to: beside what runs beside it (R-Spawn), and ending the loans
         // of what it writes (R-Loan clause 15).
         let written = self.glue_writes(ctx, flow, (&dr, ty, &origins), span);
+        // A `drop` is handed the value: it may release an owner the value holds while it uses
+        // what the value holds beside it (R-Spawn clause 26).
+        if !dr.glue.is_empty() {
+            let held = match ty {
+                Ty::Owner(RegionClass::Tracked | RegionClass::Pool, _, ts) => &ts[..],
+                _ => std::slice::from_ref(ty),
+            };
+            for t in held {
+                let value = (std::slice::from_ref(t), std::slice::from_ref(&origins));
+                let who = |_: usize| format!("`{var}`");
+                self.owners_handed(ctx, flow, (value.0, value.1, &who), (&[], &[]), span);
+            }
+        }
         if self.glue_sees_borrows(&dr) {
             let cause = || format!("{what}, whose drop glue writes it");
             let none = BTreeSet::new();

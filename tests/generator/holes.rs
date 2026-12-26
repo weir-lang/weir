@@ -461,6 +461,7 @@ holes! { |o, d|
     installed_alias_reentry 40 [NoReentry] (o);
     guarded_slot_abort 30 [Escape, Bound] (o);
     release_writes_fact 30 [EntryFact] (o);
+    owner_handed_writes 30 [Spawn, EntryFact] (o);
     shared_reentry 40 [NoReentry] (o);
     owner_over_loan 30 [Loan] (o);
     array_range_escape 30 [Escape, Loan] (o);
@@ -12109,6 +12110,90 @@ impl<S: Source> Gen<S> {
         ));
     }
 
+    /// An arena over a handler whose `free` clause writes `y` is handed on beside `y` or a
+    /// borrow of it: to a function whose closure empties the slot, one that reads the borrow
+    /// around the release, a capability whose state holds the slot, a struct's `drop`
+    /// (decisions 16635, 16636). Neighbour: a node of another arena.
+    fn owner_handed_writes(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let (k, w, need, mk, empty) = (
+            self.fresh("Kx"),
+            self.fresh("Wx"),
+            self.fresh("needx"),
+            self.fresh("mkx"),
+            self.fresh("emptyx"),
+        );
+        let (a, y, c, z, b, o, use_) = (
+            self.fresh("ax"),
+            self.fresh("yx"),
+            self.fresh("cx"),
+            self.fresh("zx"),
+            self.fresh("bx"),
+            self.fresh("ox"),
+            self.fresh("usex"),
+        );
+        self.items
+            .push(format!("struct {k}: forget copy {{ v: Int }}"));
+        self.items.push(format!(
+            "handler {w}<r: region>[up: Alloc](y: Ref[r] {k}) for Alloc region up shared {{ tail alloc(l: Layout) {{ up.alloc(l) }} tail free(m: Mem[_]) {{ let y = self.y; y.v = 99; up.free(m) }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
+        ));
+        self.items
+            .push(format!("fn {need}(x: Int) -> Int requires x < 10 {{ x }}"));
+        self.items.push(format!(
+            "fn {mk}[b: Alloc]() -> Option<Arena> {{ let a = arena[b](); let r = alloc_ref(a, 5); Some<Arena>(a) }}"
+        ));
+        self.items.push(format!(
+            "fn {empty}(h: &mut Option<Arena>) -> Unit {{ *h = None<Arena>() }}"
+        ));
+        let at = match self.chance(0.35) {
+            true => &z,
+            false => &y,
+        };
+        let call = match self.rng.below(4) {
+            0 => {
+                let run = self.fresh("runx");
+                self.items
+                    .push(format!("fn {run}(f: fn() -> Unit) -> Unit {{ f() }}"));
+                self.items.push(format!(
+                    "fn {use_}<r: region>(o: &mut Option<Arena>, y: Ref[r] {k}) -> Int {{ let p = &*y; if p.v < 10 {{ {run}(|| -> Unit {{ {empty}(&mut *o) }}); {need}(p.v) }} else {{ 0 }} }}"
+                ));
+                format!("{use_}(&mut {o}, {at})")
+            }
+            1 => {
+                self.items.push(format!(
+                    "fn {use_}(o: &mut Option<Arena>, p: &{k}) -> Int {{ let n = p.v; {empty}(o); n +% p.v }}"
+                ));
+                format!("{use_}(&mut {o}, &*{at})")
+            }
+            2 => {
+                let (e, h, g) = (self.fresh("Ex"), self.fresh("Hx"), self.fresh("gx"));
+                self.items
+                    .push(format!("effect {e} {{ tail op go() -> Unit; }}"));
+                self.items.push(format!(
+                    "handler {h}(mut o: &mut Option<Arena>) for {e} {{ tail go() {{ *self.o = None<Arena>() }} }}"
+                ));
+                self.items.push(format!(
+                    "fn {use_}<r: region>[g: {e}](y: Ref[r] {k}) -> Int {{ let p = &*y; if p.v < 10 {{ g.go(); {need}(p.v) }} else {{ 0 }} }}"
+                ));
+                format!("with {g} = {h}(&mut {o}) {{ {use_}[{g}]({at}) }}")
+            }
+            _ => {
+                let (s, d) = (self.fresh("Sx"), self.fresh("dx"));
+                self.items.push(format!(
+                    "fn {use_}(o: &mut Option<Arena>, p: &{k}) -> Int {{ let n = p.v; {empty}(o); n +% p.v }}"
+                ));
+                self.items.push(format!(
+                    "struct {s}: destruct {{ o: Option<Arena>, p: &{k} }} drop {{ let n = {use_}(&mut self.o, self.p); () }}"
+                ));
+                format!("{{ let {d} = {s} {{ o: {mk}[{b}](), p: &*{at} }}; destroy {d}; 0 }}")
+            }
+        };
+        out.push(format!(
+            "{{ let {a} = arena[{al}](); let {y} = alloc_ref({a}, {k} {{ v: 3 }}); let {c} = arena[{al}](); let {z} = alloc_ref({c}, {k} {{ v: 4 }}); with {b} = {w}[{al}]({y}) {{ let {o} = {mk}[{b}](); {call} }}; () }};"
+        ));
+    }
     /// A slot declared in a guarded block holds an arena over a handler installed inside it,
     /// where an abort crosses that `with` and then ends the block on its way to the guard
     /// (decision 16575), in one arm or two, by a `cancel`, the slot an `Option`. Neighbour: the

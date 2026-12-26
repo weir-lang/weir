@@ -1088,10 +1088,18 @@ impl Flow {
     }
     /// `origins` and every node they reach through current origins.
     pub(super) fn reach(&self, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
+        self.reach_but(origins, &NO_NODES)
+    }
+    /// `reach`, but for the nodes `past` and what is reached through them alone.
+    pub(super) fn reach_but(
+        &self,
+        origins: &BTreeSet<usize>,
+        past: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
         let mut seen = BTreeSet::new();
         let mut work: Vec<usize> = origins.iter().copied().collect();
         while let Some(o) = work.pop() {
-            if seen.insert(o) {
+            if !past.contains(&o) && seen.insert(o) {
                 work.extend(self.origins(o).iter().copied());
             }
         }

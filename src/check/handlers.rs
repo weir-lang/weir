@@ -1245,7 +1245,30 @@ impl<'p> Checker<'p> {
             }
         }
         info.backs = Rc::new(backs);
-        let fin_backs = state_backs(self, ctx, facts.fin_marks.backed_owners());
+        let fin_used = facts.fin_marks.backed_owners();
+        // It writes what those clauses write, as an instance writes what its Δ_inst's do
+        // (R-Spawn clauses 13, 26): its own clauses see none of it (`CapInfo::own_puts`).
+        let state_puts = |ctx: &Ctx, used: &dyn Fn(usize) -> bool| -> BTreeSet<Storage> {
+            (ctor_args.origins.iter().enumerate())
+                .filter(|(i, _)| used(*i))
+                .flat_map(|(_, o)| ctx.backings(flow, o))
+                .flat_map(|b| b.reached_puts().cloned())
+                .collect()
+        };
+        let runs = |i: usize| {
+            used.contains(&i) || lent_owners.contains(&i) || matches!(fpts[i], Ty::Slots(..))
+        };
+        let clause_puts = state_puts(ctx, &runs);
+        let fin_owner_puts = state_puts(ctx, &|i| fin_used.contains(&i));
+        if !clause_puts.is_empty() {
+            Rc::make_mut(&mut info.puts).extend(clause_puts);
+        }
+        let mut names = BTreeSet::new();
+        for t in &ctor_args.tys {
+            (self.idx).handle_storage(t, self.scope.tparams.tps(), &mut names);
+        }
+        info.names = Rc::new(names);
+        let fin_backs = state_backs(self, ctx, fin_used);
         // What its code runs through the values its state holds is the instance's as its
         // Δ_inst is (R-BoundSupply clause 2): the backings of the owners its clauses use or its
         // ops lend and the backing of its `Slots` table, in which the table's slot array and
@@ -1643,6 +1666,7 @@ impl<'p> Checker<'p> {
         // suspending clause runs after its `resume`, at the end of the body, what its op's
         // arguments brought it included (R-Spawn).
         let mut exit_puts = fin_puts;
+        exit_puts.extend(fin_owner_puts);
         if h.finally.is_some() {
             exit_puts.extend(glue_puts);
             // What it performs on, or supplies to other code, writes there as at any perform.

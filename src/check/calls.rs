@@ -639,12 +639,17 @@ pub(super) fn region_pairs(param: &Ty, arg: &Ty, cx: PairCx<'_>, out: &mut Vec<(
 }
 
 /// Whether a parameter of declared type `t` is a callback the code receiving it may run only on
-/// its own thread: not `portable` (R-Spawn clause 7) nor `held`. What its captures read never
-/// runs beside that code's writes, since a child it starts writes no storage it shares (clause
-/// 14), so they are not handed on for R-Spawn clause 15.
+/// its own thread, with nothing of that code's running inside it: not `portable` (R-Spawn clause
+/// 7) nor `held`, and given no capability, whose clauses may write inside it (clause 26). What its
+/// captures read never runs beside that code's writes, since a child it starts writes no storage
+/// it shares (clause 14), so they are not handed on for R-Spawn clause 15.
 fn quiet_callback(t: &Ty, held: bool) -> bool {
-    matches!(t, Ty::Fn(cb) if !cb.portable && !held)
+    matches!(t, Ty::Fn(cb) if !cb.portable && !held && cb.caps.is_empty())
 }
+
+/// The values a use hands on, as `Checker::owners_handed` reads them: each one's type and
+/// origins, and what a message calls it.
+type HandedValues<'a> = (&'a [Ty], &'a [BTreeSet<usize>], &'a dyn Fn(usize) -> String);
 
 /// `Checker::unnamed_reach`'s reading of a position: the storage one of its type's storage is
 /// at the call, and what a position (parameter index, its type) hides.
@@ -1900,7 +1905,123 @@ impl<'p> Checker<'p> {
         if shared {
             let msg = "this hands on a writer of region storage that something else it hands on reaches: the code receiving them may share it with a cross-thread child while writing it";
             self.err(Rule::Spawn, span, msg);
+            return;
         }
+        let who = |i: usize| crate::syntax::call_arg(span, i + 1);
+        let params = if perform { &[] } else { params };
+        self.owners_handed(ctx, flow, (&a.tys, &a.origins, &who), (held, params), span);
+    }
+
+    /// R-Spawn clause 26, for the owners a use hands on (R-Owner clause 14): the code receiving
+    /// one may run its backing, which it does not see, so to that code whatever else it is
+    /// handed lies apart from what the backing's clauses write. A value that carries an owner
+    /// is thus a writer of what its backings in view write, which nothing else handed may
+    /// reach, nor a borrow or handle the value itself holds beside the owner. What a value
+    /// reaches only through such a backing is the backing's own. A struct's `drop` is handed
+    /// the destroyed value so. `who` names each value; `held` are the instances handed too, and
+    /// `params` the declared types of a callee's parameters: a callback's says whether its
+    /// holder's code runs beside or inside it, which an op's leaves to its `held`.
+    pub(super) fn owners_handed(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (tys, origins, who): HandedValues<'_>,
+        (held, params): (&[usize], &[Ty]),
+        span: Span,
+    ) {
+        let mut past = BTreeSet::new();
+        let mut writers: Vec<(usize, BTreeSet<Storage>)> = Vec::new();
+        for (i, (t, o)) in tys.iter().zip(origins).enumerate() {
+            if matches!(t, Ty::Fn(..)) || !self.idx.may_carry(t) {
+                continue;
+            }
+            let backs = ctx.backings(flow, o);
+            let puts: BTreeSet<Storage> = (backs.iter())
+                .flat_map(|b| b.reached_puts())
+                .cloned()
+                .collect();
+            if !puts.is_empty() {
+                past.extend(backs.iter().filter_map(|b| b.node));
+                writers.push((i, puts));
+            }
+        }
+        if writers.is_empty() {
+            return;
+        }
+        let tps = self.scope.tparams.tps();
+        let through = |origins: &BTreeSet<usize>, out: &mut BTreeSet<Storage>| {
+            let reads = (true, &past);
+            self.origin_types(ctx, flow, (&Ty::Unit, origins), reads, &mut |t, _| {
+                self.storage_regions(t, out)
+            });
+            let entered = flow.reach_but(origins, &past);
+            for (_, c) in ctx.scope_caps() {
+                if c.node.is_some_and(|n| entered.contains(&n)) {
+                    out.extend(c.names.iter().cloned());
+                }
+            }
+        };
+        let mut reached: Vec<(String, BTreeSet<Storage>)> = Vec::new();
+        for (j, (t, o)) in tys.iter().zip(origins).enumerate() {
+            // A callback handed no owner and no capability runs none of its holder's.
+            let apart = params.get(j).is_some_and(|p| {
+                quiet_callback(p, false)
+                    && matches!(p, Ty::Fn(cb) if !cb.params.iter().any(|p| self.idx.may_carry(p)))
+            });
+            let mut out = BTreeSet::new();
+            if !apart {
+                self.idx.handle_storage(t, tps, &mut out);
+                if self.borrows_beside_owner(t, &mut FxSet::default()) {
+                    through(o, &mut out);
+                }
+            }
+            reached.push((who(j), out));
+        }
+        for (_, c) in ctx.scope_caps() {
+            let Some(n) = c.node.filter(|n| held.contains(n) && !past.contains(n)) else {
+                continue;
+            };
+            if c.handler.is_some() && !ctx.delta_nodes.contains(&n) {
+                let mut out = BTreeSet::new();
+                through(&BTreeSet::from([n]), &mut out);
+                reached.push((format!("the capability `{}`", ctx.locals[n].label()), out));
+            }
+        }
+        let met = writers.iter().find_map(|(i, puts)| {
+            let (beside, by) =
+                (reached.iter()).find_map(|(x, r)| Some((x, r.intersection(puts).next()?)))?;
+            Some((who(*i), beside, by))
+        });
+        if let Some((owner, beside, by)) = met {
+            let what = match by {
+                Storage::Param(t) => format!("the storage behind `{t}`'s values"),
+                Storage::Region(g) | Storage::Allocator(g) => format!("storage of region `{g}`"),
+            };
+            let (beside, it) = match *beside == owner {
+                true => ("something else it holds", "it"),
+                false => (beside.as_str(), "them"),
+            };
+            let msg = format!(
+                "`{HERE}` hands on {owner}, which holds an owner whose allocator's clauses write {what}, together with {beside}, which reaches that storage too: the code receiving {it} takes the two for distinct storage, and may allocate through the owner or release it while it uses the other"
+            );
+            self.err(Rule::Spawn, span, msg);
+        }
+    }
+
+    /// Whether a value of type `t` holds a borrow of what carries no owner, itself or behind a
+    /// borrow of what does: one that may point where an owner's backing writes. A borrow of an
+    /// owner, or of a value holding it, is how the owner is reached.
+    fn borrows_beside_owner(&self, t: &Ty, seen: &mut FxSet<Ty>) -> bool {
+        let mut positions = Vec::new();
+        self.borrow_positions(t, &mut positions);
+        positions.iter().any(|p| match p {
+            Ty::Borrow(_, u, _) => {
+                !self.idx.may_carry(u)
+                    || seen.insert(self.walk_key(u)) && self.borrows_beside_owner(u, seen)
+            }
+            Ty::Fn(_) | Ty::Dyn(..) => true,
+            _ => false,
+        })
     }
 
     /// R-Loan *Handing*'s message for operand `i`, whose footprint `w` writes what operand
@@ -6623,7 +6744,8 @@ impl<'p> Checker<'p> {
                 continue;
             };
             let mut paired = BTreeSet::new();
-            self.origin_types(ctx, flow, (t, o), true, &mut |t, valued| match valued {
+            let all = (true, &NO_NODES);
+            self.origin_types(ctx, flow, (t, o), all, &mut |t, valued| match valued {
                 true => self.paired_storage(t, &pointees, &mut FxSet::default(), &mut paired),
                 false => self.storage_regions(t, &mut paired),
             });
