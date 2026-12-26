@@ -158,24 +158,27 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
             && s.of(Node::Val(v)).iter().any(|o| o.node is Node::Region(_) && o.own)
     };
     let row = cx.here.trace.rows[at];
-    match row.act {
+    if out.literals.iter().any(|l| l.lo <= at && at < l.hi) {
         // Every copy of a handle reaches what is stored past it.
-        Stores(p, v, _) if p.past && v != NONE && cx.borrows(cx.here.trace.val(v).0) => {
-            for b in 0..out.literals.len() {
-                let l = out.literals[b];
-                if at < l.lo || l.hi <= at { continue };
-                let around = s.of(Node::Val(v)).iter().any(
-                    |o| match o.node {
-                        Local(m) => cx.local_of(m).depth < l.depth,
-                        Behind(_) | Region(_) | Own | Fields => true,
-                        _ => false,
-                    },
-                );
-                if around {
-                    out.by.insert(b);
-                }
+        let past = past_handles(cx, s, row);
+        for b in 0..out.literals.len() {
+            let l = out.literals[b];
+            if past.is_empty() { break };
+            if at < l.lo || l.hi <= at { continue };
+            let around = past.iter().any(
+                |o| match o.node {
+                    Local(m) => cx.local_of(m).depth < l.depth,
+                    Behind(_) | Region(_) | Own | Fields => true,
+                    _ => false,
+                },
+            );
+            if around {
+                out.by.insert(b);
             }
-        },
+        }
+    };
+    match row.act {
+        Stores(p, _, _) if p.past => (),
         Stores(p, v, _) if p.root != SELF && of_region(cx, v) => {
             let whole = p.steps.len == 0;
             for b in 0..out.literals.len() {
@@ -219,6 +222,29 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
         },
         _ => (),
     }
+}
+
+// What row `row` stores past a handle: itself, by what it calls, or in the payload of a mutex that lies there.
+fn past_handles(cx: &mut Cx, s: &Nodes, row: Row) -> Buf<Origin> with Alloc, Panic {
+    let out: Buf<Origin> = Buf::new();
+    match row.act {
+        Stores(p, v, _) => {
+            if v == NONE || !cx.borrows(cx.here.trace.val(v).0) { return out };
+            let past = p.past;
+            for a in &lands(cx, s, p).0 {
+                let Behind(l) = a.node else { continue };
+                let m = cx.here.trace.lock_of(l) ?? continue;
+                past = past || !origin::handles_of(cx, m.mutex).is_empty()
+            };
+            if past { return s.of(Node::Val(v)) }
+        },
+        Calls(_) => for g in &gaining(cx, s, row.act, row.line) {
+            if g.handle.is_none() || !(g.to is Node::Region(_)) { continue };
+            for &o in &g.of { if g.takes(cx, o) { out.push(o) } }
+        },
+        _ => (),
+    };
+    out
 }
 
 // Whether what the unit answers may be lent by its capabilities, or its handler's fields.
