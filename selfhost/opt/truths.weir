@@ -79,7 +79,7 @@ impl Truths {
         let at = self.now.0;
         for _ in 0..MOST {
             if at == NONE { break };
-            let t = &self.rows[usize::from(at)];
+            let t = &self.rows[at];
             if t.val == v && t.rep == r { return Some(t.is) };
             at = t.next
         }
@@ -91,11 +91,11 @@ impl Truths {
         let at = self.now.0;
         for _ in 0..MOST {
             if at == NONE { return };
-            let t = &self.rows[usize::from(at)];
+            let t = &self.rows[at];
             at = t.next;
             if !(t.rep is Rep::I1) { continue };
             let i = made.of(t.val) ?? continue;
-            if let Some(l) = less(i, t.is & 1 == 1) { if !f(l) { return } }
+            if let Some(l) = less(i, t.is & 1 == 1) && !f(l) { return }
         }
     }
 
@@ -108,18 +108,16 @@ impl Truths {
     fn found(&self, v: Val, r: Rep, signed: Bool, made: Makers, deep: u32) -> Range with Panic {
         if let Some(n) = constant(v, r) { return Range::one(n, r, signed) };
         let is = Range::all(r);
-        if deep != 0 {
-            if let Some(i) = made.of(v) {
-                let most = is.most;
-                let is_made = made_in(i, r, |v, r| self.found(v, r, false, made, deep - 1));
-                // A signed number is in the same order where neither end is negative.
-                if let Some(at) = is_made {
-                    if !signed {
-                        is = at
-                    } else if at.most <= most / 2 {
-                        is = Range::up_to(at.most, r, true);
-                        is.least += at.least
-                    }
+        if deep != 0 && let Some(i) = made.of(v) {
+            let most = is.most;
+            let is_made = made_in(i, r, |v, r| self.found(v, r, false, made, deep - 1));
+            // A signed number is in the same order where neither end is negative.
+            if let Some(at) = is_made {
+                if !signed {
+                    is = at
+                } else if at.most <= most / 2 {
+                    is = Range::up_to(at.most, r, true);
+                    is.least += at.least
                 }
             }
         };
@@ -137,6 +135,22 @@ impl Truths {
         is
     }
 
+    // Whether `v`, an `r`, is known not to be 0.
+    pub fn is_some(&self, v: Val, r: Rep, made: Makers) -> Bool with Panic {
+        let at = self.now.0;
+        for _ in 0..MOST {
+            if at == NONE { break };
+            let t = &self.rows[usize::from(at)];
+            at = t.next;
+            if !(t.rep is Rep::I1) { continue };
+            let i = made.of(t.val) ?? continue;
+            let Inst::Test(_, o, s, x, Val::Bits(0)) = i else { continue };
+            let differs = o is Test::Ne && t.is & 1 == 1 || o is Test::Eq && t.is & 1 == 0;
+            if x == v && s == r && differs { return true }
+        }
+        self.range(v, r, false, made).least != 0
+    }
+
     // Whether the comparison `i` holds, by those made before.
     pub fn answer(&self, i: Inst, made: Makers) -> Option<Bool> with Panic {
         let asked = less(i, true)?;
@@ -146,9 +160,33 @@ impl Truths {
             found.is_none()
         });
         if found.is_some() { return found };
+        if let Some(b) = part_of(asked, made) { return Some(b) };
         let (r, signed) = (asked.held(), asked.is_signed());
         asked.is_so(self.range(asked.a, r, signed, made), self.range(asked.b, r, signed, made))
     }
+}
+
+// Whether `l` holds by what one of its two is made of the other: some of its bits, or what is left of
+// a division by it.
+fn part_of(l: Less, made: Makers) -> Option<Bool> with Panic {
+    if l.is_signed() { return None };
+    let is_part = |a: Val, of: Val| match made.of(a) {
+        Some(Inst::Bin(_, And, _, x, y)) => x == of || y == of,
+        Some(Inst::Bin(_, ShrU | DivU, _, x, _)) => x == of,
+        _ => false,
+    };
+    // Where the other is 0 there is nothing left.
+    let is_rest = |a: Val, of: Val| {
+        made.of(a) is Some(Inst::Bin(_, RemU, _, _, _))
+            && made.of(a).is_some_and(
+                |i| if let Inst::Bin(_, _, _, _, y) = i { y == of } else { false },
+            )
+    };
+    if is_rest(l.a, l.b) || !l.is_strict() && is_part(l.a, l.b) { return Some(true) };
+    if is_rest(l.b, l.a) && !l.is_strict() || l.is_strict() && is_part(l.b, l.a) {
+        return Some(false)
+    };
+    None
 }
 
 // Where what `i` writes, an `r`, is as an unsigned number, by where each it is made of is.
@@ -168,8 +206,8 @@ fn made_in<F: Fn(Val, Rep) -> Range>(i: Inst, r: Rep, of: F) -> Option<Range> wi
         DivU => Range { least: 0, most: of(x, r).most / max(b.least, 1) },
         And => Range { least: 0, most: min(of(x, r).most, b.most) },
         ShrU if b.least == b.most && b.most < 64 => Range {
-            least: 0,
-            most: all.most >> b.most.wrap::<u32>(),
+            least: of(x, r).least >> b.most.wrap::<u32>(),
+            most: of(x, r).most >> b.most.wrap::<u32>(),
         },
         Mul | FitMulU => {
             let a = of(x, r);

@@ -123,16 +123,42 @@ impl Survey {
         self.calls.clear();
         let at = 0usize;
         for i in &a.code, k in 0.. {
-            if let Inst::Label(_) = *i { at += 1 };
-            each_operand(i, &a.args, |v| {
-                let Val::Reg(r) = v else { return };
-                let k = usize::from(r.0);
-                self.uses[k] = self.uses[k] +% 1;
-                if self.written_in[k] == at { return };
-                self.read_in[k] = Some(
-                    if let Some(b) = self.read_in[k] { all.meet(b, at) } else { at },
-                )
-            });
+            // Most are one of the first of these.
+            match *i {
+                Inst::Label(_) => {
+                    at += 1;
+                    continue
+                },
+                Jump(_) | Unreachable => continue,
+                Load(d, _, p, _) | First(d, p) => {
+                    self.used(all, p, at);
+                    self.written_in[d.0] = at;
+                    self.one(a, calls, i, at);
+                    continue
+                },
+                Store(_, x, y, _) => {
+                    self.used(all, x, at);
+                    self.used(all, y, at);
+                    self.one(a, calls, i, at);
+                    continue
+                },
+                Within(d, x, y, _) => {
+                    self.used(all, x, at);
+                    self.used(all, y, at);
+                    self.written_in[d.0] = at;
+                    self.one(a, calls, i, at);
+                    continue
+                },
+                Inst::Bin(d, _, _, x, y) | Inst::Test(d, _, _, x, y) => {
+                    self.used(all, x, at);
+                    self.used(all, y, at);
+                    self.written_in[d.0] = at;
+                    self.escape(x);
+                    self.escape(y);
+                    continue
+                },
+                _ => each_operand(i, &a.args, |v| self.used(all, v, at)),
+            };
             let (x, y) = written(i);
             if let Some(r) = x { self.written_in[usize::from(r.0)] = at };
             if let Some(r) = y { self.written_in[usize::from(r.0)] = at };
@@ -141,6 +167,15 @@ impl Survey {
             };
             self.one(a, calls, i, at)
         }
+    }
+
+    // Block `at` reads `v`.
+    fn used(&mut self, all: &Blocks, v: Val, at: usize) with Panic {
+        let Val::Reg(r) = v else { return };
+        let k = usize::from(r.0);
+        self.uses[k] = self.uses[k] +% 1;
+        if self.written_in[k] == at { return };
+        self.read_in[k] = Some(if let Some(b) = self.read_in[k] { all.meet(b, at) } else { at })
     }
 
     fn one(&mut self, a: &Body, calls: &Effects, i: &Inst, at: usize) with Alloc, Panic {
@@ -222,7 +257,7 @@ impl Survey {
     // What `p` is past, and by how much; `ALL` where that is not known.
     pub fn root(&self, p: Val) -> (Val, u64) with Panic {
         if let Val::Reg(r) = p {
-            let was = self.past[usize::from(r.0)];
+            let was = self.past[r.0];
             if was.0 is Val::Undef { (p, 0) } else { was }
         } else {
             (p, 0)
@@ -250,7 +285,7 @@ impl Survey {
         if last == NONE {
             self.known(s).first = row
         } else {
-            let last = &mut self.blocks[usize::from(last)];
+            let last = &mut self.blocks[last];
             if last.0 == at { return };
             last.1 = row
         };
@@ -260,23 +295,23 @@ impl Survey {
 
     // The last block on every way to those that read `r` but the one that writes it.
     pub fn read_in(&self, r: Reg) -> Option<usize> with Panic {
-        self.read_in[usize::from(r.0)]
+        self.read_in[r.0]
     }
 
     // The block that writes `r`.
     pub fn written_in(&self, r: Reg) -> usize with Panic {
-        self.written_in[usize::from(r.0)]
+        self.written_in[r.0]
     }
 
     fn known(&mut self, s: Slot) -> &mut Known with Panic {
-        &mut self.slots[usize::from(s.0)]
+        &mut self.slots[s.0]
     }
 
     // The slot `v` is an address in.
     pub fn slot_of(&self, v: Val) -> Option<Slot> with Panic {
         match v {
             Val::Slot(s) => Some(s),
-            Val::Reg(r) => self.in_slot[usize::from(r.0)],
+            Val::Reg(r) => self.in_slot[r.0],
             Val::Param(n) if n < 64 && self.own >> n & 1 == 1 => Some(Slot(n + self.named)),
             Val::Param(n) if n < 64 && self.frozen >> n & 1 == 1 => Some(self.still()),
             _ => None,
@@ -286,7 +321,7 @@ impl Survey {
     // The slot only code that names it writes to, if `v` is an address in one.
     pub fn private(&self, v: Val) -> Option<Slot> with Panic {
         let s = self.slot_of(v)?;
-        if self.slots[usize::from(s.0)].escapes { None } else { Some(s) }
+        if self.slots[s.0].escapes { None } else { Some(s) }
     }
 
     fn still(&self) -> Slot with Panic {
@@ -305,7 +340,7 @@ impl Survey {
 
     // How `s` is held where it is one variable: only loaded and stored whole, and always as that.
     pub fn variable(&self, s: Slot) -> Option<Rep> with Panic {
-        let k = &self.slots[usize::from(s.0)];
+        let k = &self.slots[s.0];
         if k.escapes || k.odd { None } else { Some(k.rep) }
     }
 
@@ -316,18 +351,16 @@ impl Survey {
 
     // Whether nothing stores to `s` by its name.
     pub fn is_unset(&self, s: Slot) -> Bool with Panic {
-        self.slots[usize::from(s.0)].stores == 0
+        self.slots[s.0].stores == 0
     }
 
     // Whether a block from `first` to `last` writes to `s`, which is private.
     pub fn is_written(&self, s: Slot, first: usize, last: usize) -> Bool with Panic {
-        let k = &self.slots[usize::from(s.0)];
-        if k.first == NONE || usize::from(self.blocks[usize::from(k.last)].0) < first {
-            return false
-        };
+        let k = &self.slots[s.0];
+        if k.first == NONE || usize::from(self.blocks[k.last].0) < first { return false };
         let row = k.first;
         while row != NONE {
-            let (at, next) = self.blocks[usize::from(row)];
+            let (at, next) = self.blocks[row];
             if usize::from(at) >= first { return usize::from(at) <= last };
             row = next
         }
@@ -354,10 +387,11 @@ impl Survey {
 
     // Has `r` be an address in `s`.
     pub fn place(&mut self, r: Reg, s: Slot) with Panic {
-        self.in_slot[usize::from(r.0)] = Some(s)
+        self.in_slot[r.0] = Some(s)
     }
 
     fn escape(&mut self, v: Val) with Panic {
+        if v is Val::Bits(_) { return };
         // Who else has an address there does not write either.
         if self.is_still(v) { return };
         if let Some(s) = self.slot_of(v) { self.known(s).escapes = true }

@@ -94,7 +94,7 @@ impl Memory {
                 self.met.resize(self.facts.len(), 0)
             };
             seen += 1;
-            for &f in &self.ends[from..to] { self.met[usize::from(f)] = seen };
+            for &f in &self.ends[from..to] { self.met[f] = seen };
             let k = 0usize;
             while k < self.now.len() {
                 if self.met[usize::from(self.now[k])] == seen {
@@ -218,16 +218,52 @@ impl Memory {
     // What is known to be `at` bytes past `base`, held as an `r`.
     pub fn there(&self, base: Val, at: u64, r: Rep) -> Option<Val> with Panic {
         for &k in &self.now {
-            let f = &self.facts[usize::from(k)];
+            let f = &self.facts[k];
             if f.at == at && f.rep == r && f.base == base { return Some(f.val) }
         }
+        None
+    }
+
+    // What is held of more bytes that has those, how it is held and how many of its bytes are before them.
+    pub fn wider(&self, base: Val, at: u64, r: Rep) -> Option<(Val, Rep, u64)> with Panic {
+        for &k in &self.now {
+            let f = &self.facts[usize::from(k)];
+            let past = at -% f.at;
+            if f.rep is Rep::I16 | Rep::I32 | Rep::I64
+                && f.base == base
+                && past < 8
+                && past + bytes(r) <= bytes(f.rep)
+            {
+                return Some((f.val, f.rep, past))
+            }
+        }
+        None
+    }
+
+    // The one or two values that the `len` bytes there are, each with how it is held.
+    pub fn parts(&self, base: Val, at: u64, len: u64) -> Option<[Option<(Rep, Val)>; 2]> with
+        Panic,
+    {
+        let found: [Option<(Rep, Val)>; 2] = [None; 2];
+        let from = 0u64;
+        for k in 0..2 {
+            for &j in &self.now {
+                let f = &self.facts[usize::from(j)];
+                if f.at != at +% from || f.base != base || f.rep is Rep::Memory { continue };
+                if from + bytes(f.rep) > len { continue };
+                found[k] = Some((f.rep, f.val));
+                break
+            };
+            from += bytes(found[k]?.0);
+            if from == len { return Some(found) }
+        };
         None
     }
 
     // Where the `len` bytes there were copied from, if they are still what is there.
     pub fn copied(&self, base: Val, at: u64, len: u64) -> Option<(Val, u64)> with Panic {
         for &k in &self.now {
-            let f = &self.facts[usize::from(k)];
+            let f = &self.facts[k];
             // An address may be below its base, so only how far apart two are is compared.
             let past = at -% f.at;
             if f.rep is Rep::Memory && f.base == base && past <= f.len && len <= f.len -% past {
@@ -244,7 +280,7 @@ impl Memory {
         if 1 << 32 <= at { return false };
         for &k in &self.ends[from..to] {
             if usize::from(k) < self.since_of[b] { continue };
-            let f = &self.facts[usize::from(k)];
+            let f = &self.facts[k];
             let long = if f.rep is Rep::Memory { f.len } else { bytes(f.rep) };
             let reaches = |from: u64, long: u64| from < 1 << 32 && at +% len <= from +% long;
             if f.base == base && reaches(f.at, long) { return true };

@@ -1,20 +1,22 @@
-// Has a number of a loop that is too long to be part of an instruction be in a variable through it,
-// where it would be put in a register again at each turn.
+// Has a number of a loop that is too long to be part of an instruction, or the address of a table, be in
+// a variable through it, where it would be put in a register again at each turn.
 use std::buf::{Buf};
-use native::mir::{Inst, Slot, Val};
+use native::mir::{Inst, Rep, Slot, Val};
 use opt::blocks::{Blocks};
 use opt::body::{Body, replace_each};
 use opt::keep::{is_quiet};
 
 // The most of them in one loop: each takes a register, or a load.
 const MOST: usize = 4;
+const SHORT: usize = 48;
 
 // The number `n` of the loop from `head` to `last`, which block `from` enters, and its variable.
 struct Number: forget copy {
     head: usize,
     last: usize,
     from: usize,
-    n: u64,
+    n: Val,
+    rep: Rep,
     slot: Slot,
 }
 
@@ -32,28 +34,29 @@ impl Numbers {
     // none and nothing is written.
     pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
         if !a.code.iter().any(|i| long(i) is Some(_)) { return false };
-        self.blocks.read(a);
+        self.blocks.outline(a);
         if self.blocks.loops.is_empty() || !self.blocks.plain { return false };
         self.found.clear();
         for k in 0..self.blocks.loops.len() {
             let l = self.blocks.loops[k];
-            // Around another, or a call, too much is to be in registers already.
-            if self.blocks.loops.iter().any(|m| m.outer == Some(k)) { continue };
+            // Around a call, or a long one around another, too much is to be in registers already.
+            let far = SHORT < self.blocks.end(l.last) - self.blocks.start(l.head);
+            if far && self.blocks.loops.iter().any(|m| m.outer == Some(k)) { continue };
             let from = self.blocks.above(l.head);
             if !self.blocks.enters(l.head, from) || !is_quiet(a, &self.blocks, l) { continue };
             let first = self.found.len();
             for i in &a.code[self.blocks.start(l.head)..self.blocks.end(l.last)] {
-                let n = long(i) ?? continue;
+                let (n, rep) = long(i) ?? continue;
                 if self.found[first..].iter().any(|x| x.n == n) { continue };
                 if self.found.len() - first == MOST { break };
-                self.found.push(Number { head: l.head, last: l.last, from, n, slot: Slot(0) })
+                self.found.push(Number { head: l.head, last: l.last, from, n, rep, slot: Slot(0) })
             }
         };
         if self.found.is_empty() { return false };
         to.starts_as(a);
         for x in &mut self.found { x.slot = to.slot(8, 8) };
         // What each is in the loop being written.
-        let now: Buf<(u64, Val)> = Buf::new();
+        let now: Buf<(Val, Val)> = Buf::new();
         let row = 0usize;
         for b in 0..self.blocks.count() {
             let end = self.blocks.end(b) - 1;
@@ -64,15 +67,13 @@ impl Numbers {
                 to.follow(&a.places, &mut row, k);
                 if k == sets {
                     for x in &self.found {
-                        if x.from == b { to.put(Store(I64, Val::Bits(x.n), Val::Slot(x.slot), 8)) }
+                        if x.from == b { to.put(Store(x.rep, x.n, Val::Slot(x.slot), 8)) }
                     }
                 };
                 let i = a.code[k];
-                if let Some(n) = long(&i) {
-                    if let Some(d) = now.iter().find(|x| x.0 == n) {
-                        let is = d.1;
-                        replace_each(&mut i, |v| if v == Val::Bits(n) { is } else { v })
-                    }
+                if let Some((n, _)) = long(&i) && let Some(d) = now.iter().find(|x| x.0 == n) {
+                    let is = d.1;
+                    replace_each(&mut i, |v| if v == n { is } else { v })
                 };
                 to.push(i, &a.args, &a.cases);
                 if k != self.blocks.start(b) { continue };
@@ -80,7 +81,7 @@ impl Numbers {
                 for x in &self.found {
                     if x.head != b { continue };
                     let d = to.reg();
-                    to.put(Load(d, I64, Val::Slot(x.slot), 8));
+                    to.put(Load(d, x.rep, Val::Slot(x.slot), 8));
                     now.push((x.n, Val::Reg(d)))
                 }
             };
@@ -90,14 +91,19 @@ impl Numbers {
     }
 }
 
-// The number of 8 bytes that `i` has for an operand, where its instruction holds 4 alone.
-fn long(i: &Inst) -> Option<u64> {
+// The number of 8 bytes that `i` has for an operand, where its instruction holds 4 alone, or the address
+// of a constant that it finds an element of; and how that is held.
+fn long(i: &Inst) -> Option<(Val, Rep)> {
     let v = match *i {
+        Offset(_, p, k, _) | Within(_, p, k, _) => {
+            let some = p is Val::Text(_) | Val::Global(_) && k is Val::Reg(_) | Val::Param(_);
+            return if some { Some((p, Rep::Ptr)) } else { None }
+        },
         Inst::Bin(_, o, I64, _, v) if !(o is DivS | DivU | RemS | RemU) => v,
         Inst::Test(_, _, I64, _, v) => v,
         _ => return None,
     };
     let Val::Bits(n) = v else { return None };
     let k = n.wrap::<i64>();
-    if -0x8000_0000 <= k < 0x8000_0000 { None } else { Some(n) }
+    if -0x8000_0000 <= k < 0x8000_0000 { None } else { Some((v, I64)) }
 }

@@ -69,6 +69,10 @@ pub struct Simplify {
     // What is known where each block starts, and by the last jump to each.
     known: Buf<Known>,
     told: Buf<Known>,
+    // Whether what each block does is never gone past, whatever is known (`is_shut`), once asked.
+    shut: Buf<Option<Bool>>,
+    // Whether a jump went past each block, which then stands on no way for certain.
+    gone: Buf<Bool>,
     // What a jump's target would make of its registers.
     tried: Buf<Tried>,
     // What it would store to variables.
@@ -84,6 +88,8 @@ pub struct Simplify {
     fixed: Buf<Option<Run>>,
     // How long each text is.
     texts: Buf<u64>,
+    // Whether each import is storage, whose address is a value.
+    cells: Buf<Bool>,
 }
 
 impl Simplify {
@@ -101,7 +107,9 @@ impl Simplify {
             })
         };
         let texts: Buf<u64> = Buf::new();
-        for t in m.texts.iter() { texts.push(u64::from(t.len())) }
+        for t in m.texts.iter() { texts.push(u64::from(t.len())) };
+        let cells: Buf<Bool> = Buf::new();
+        for c in m.imports.iter() { cells.push(c.means is Kept { .. }) }
         Simplify {
             blocks: Blocks::new(),
             survey: Survey::new(),
@@ -119,6 +127,8 @@ impl Simplify {
             only: Buf::new(),
             known: Buf::new(),
             told: Buf::new(),
+            shut: Buf::new(),
+            gone: Buf::new(),
             tried: Buf::new(),
             puts: Buf::new(),
             splits: IdMap::new(),
@@ -128,12 +138,30 @@ impl Simplify {
             held,
             fixed,
             texts,
+            cells,
         }
     }
 
     // Writes `a`, the code of the function `of`, to `to`.
     pub fn write(&mut self, a: &Body, to: &mut Body, calls: &Effects, of: Fun) with Alloc, Panic {
-        self.blocks.read(a);
+        self.blocks.outline(a);
+        self.writes(a, to, calls, of)
+    }
+
+    // `write`, of a body whose blocks `all` are, which are no more after.
+    pub fn write_of(
+        &mut self,
+        a: &Body,
+        all: &mut Blocks,
+        to: &mut Body,
+        calls: &Effects,
+        of: Fun,
+    ) with Alloc, Panic {
+        swap(&mut self.blocks, &mut *all);
+        self.writes(a, to, calls, of)
+    }
+
+    fn writes(&mut self, a: &Body, to: &mut Body, calls: &Effects, of: Fun) with Alloc, Panic {
         self.survey.read(a, &self.blocks, calls, of);
         let count = self.blocks.count();
         self.ways.start(count);
@@ -155,6 +183,10 @@ impl Simplify {
         self.known.resize(count, NOTHING);
         self.told.clear();
         self.told.resize(count, NOTHING);
+        self.shut.clear();
+        self.shut.resize(count, None);
+        self.gone.clear();
+        self.gone.resize(count, false);
         to.starts_as(a);
         let (row, given) = (0usize, 0usize);
         for b in 0..count {
@@ -177,7 +209,16 @@ impl Simplify {
     fn arrive(&mut self, b: usize, to: &Body) -> Bool with Alloc, Panic {
         let plain = self.blocks.plain;
         if b != 0 {
-            let up = if plain { None } else { Some(self.blocks.above(b)) };
+            // All that lead to a block that one jump alone led to are seen, a jump that went past
+            // where that one is among them.
+            let seen = plain || self.blocks.is_lone(b) && self.ways.from(b).next().is_some();
+            let up = if seen {
+                None
+            } else {
+                let up = self.blocks.above(b);
+                while self.gone[up] { up = self.blocks.above(up) };
+                Some(up)
+            };
             if !self.ways.arrive(b, up) { return false }
         };
         self.block = b;
@@ -200,11 +241,9 @@ impl Simplify {
             return true
         };
         self.memory.arrive(b, &self.ways);
-        if self.blocks.is_head(b) {
-            if let Some(l) = self.blocks.loop_of(b) {
-                self.sure = true;
-                self.memory.enter(self.blocks.loops[l], &self.survey, &self.values, to)
-            }
+        if self.blocks.is_head(b) && let Some(l) = self.blocks.loop_of(b) {
+            self.sure = true;
+            self.memory.enter(self.blocks.loops[l], &self.survey, &self.values, to)
         };
         true
     }
@@ -248,6 +287,11 @@ impl Simplify {
                 Some(Is(v)) => return Some(v),
                 Some(Do(j)) => *i = j,
                 None => break,
+            }
+        };
+        if let Inst::Un(d, TrailingZeros, r, v) = *i {
+            if r is I32 | I64 && self.truths.is_some(v, r, made) {
+                *i = Inst::Un(d, LowestOne, r, v)
             }
         };
         if !(*i is Inst::Test(_, _, _, _, _)) { return None };
@@ -335,8 +379,23 @@ impl Simplify {
     // that is in code nothing reaches.
     fn is_outside(&self, to: &Body, base: Val, at: u64, len: u64) -> Bool with Panic {
         let Val::Slot(s) = base else { return false };
-        let size = to.slots[usize::from(s.0)].size;
+        let size = to.slots[s.0].size;
         size < at || size -% at < len
+    }
+
+    // Writes `i`, which has the number `a` be the address `d`: that of a sum is the first's and the
+    // second past it, which the instruction that reads there adds itself.
+    fn address(&mut self, to: &mut Body, i: &mut Inst, d: Reg, a: Val) with Alloc, Panic {
+        let (x, y) = match self.values.makers(to).of(a) {
+            Some(Inst::Bin(_, Bin::Add | FitAddS | FitAddU, _, x, y)) => (x, y),
+            Some(Inst::Bin(_, Bin::Sub | FitSubS | FitSubU, _, x, Val::Bits(k))) => {
+                (x, Val::Bits(0 -% k))
+            },
+            _ => return self.pure(to, i, d),
+        };
+        let p = self.fresh(to);
+        self.address(to, &mut Inst::Cast(p, Cast::IntToPtr, I64, Rep::Ptr, x), p, x);
+        self.pure(to, &mut Offset(d, self.values.of(Val::Reg(p)), y, 1), d)
     }
 
     // The address `at` bytes past `p`.
@@ -365,10 +424,10 @@ impl Simplify {
     fn constant_at(&self, base: Val, at: u64, r: Rep) -> Option<Val> with Panic {
         // A text's length is in front of it.
         if let (Val::Text(t), Rep::I64) = (base, r) {
-            return if at == 0 -% 8 { Some(Val::Bits(self.texts[usize::from(t.0)])) } else { None }
+            return if at == 0 -% 8 { Some(Val::Bits(self.texts[t.0])) } else { None }
         };
         let Val::Global(g) = base else { return None };
-        for h in self.fixed[usize::from(g.0)]?.of(&self.held) {
+        for h in self.fixed[g.0]?.of(&self.held) {
             if h.at == at && h.rep == r && !(r is Rep::View) { return Some(h.val) }
         }
         None
@@ -423,6 +482,15 @@ impl Simplify {
         if self.is_outside(to, base, at, bytes(r)) { return self.values.set(d, Val::Undef) };
         if let Some(v) = self.memory.there(base, at, r) { return self.values.set(d, v) };
         if let Some(v) = self.constant_at(base, at, r) { return self.values.set(d, v) };
+        if r is I8 | I16 | I32 {
+            if let Some((v, q, past)) = self.memory.wider(base, at, r) {
+                if let Val::Bits(n) = v {
+                    let n = Val::Bits(n >> (8 * past));
+                    return self.values.set(d, Val::Bits(constant(n, r) ?? return))
+                };
+                if past == 0 { return self.pure(to, &mut Inst::Cast(d, Cast::Trunc, q, r, v), d) }
+            }
+        };
         match r {
             Rep::Ptr => {
                 if let Some(v) = self.memory.there(base, at, Rep::View) {
@@ -481,7 +549,7 @@ impl Simplify {
             sure = sure && here == is.head;
             here = p;
             let safe = sure
-                || base is Val::Text(_) | Val::Global(_)
+                || base is Val::Text(_) | Val::Global(_) | Val::Cell(_)
                 || self.survey.private(base).is_some() && !self.survey.is_still(base)
                 || self.memory.was_there(p, base, at, len);
             if !safe { break };
@@ -515,12 +583,10 @@ impl Simplify {
             to.add(i);
             return self.vars.store(s, self.block, v)
         };
-        if r is Rep::View {
-            if let Some(Pair(_, x, n)) = self.values.makers(to).of(v) {
-                let q = self.beyond(to, p, 8);
-                self.store(to, &Store(Rep::Ptr, x, p, align));
-                return self.store(to, &Store(I64, n, q, align))
-            }
+        if r is Rep::View && let Some(Pair(_, x, n)) = self.values.makers(to).of(v) {
+            let q = self.beyond(to, p, 8);
+            self.store(to, &Store(Rep::Ptr, x, p, align));
+            return self.store(to, &Store(I64, n, q, align))
         };
         let (base, at) = self.root(p, to);
         if self.memory.there(base, at, r) == Some(v) { return };
@@ -538,8 +604,7 @@ impl Simplify {
     // `i`, just written, holds.
     fn learn(&mut self, to: &Body, i: &Inst, holds: Bool) with Alloc, Panic {
         let Some(d) = written(i).0 else { return };
-        let c = self.values.of(Val::Reg(d));
-        let known = self.keep(to, c, I1, if holds { 1 } else { 0 });
+        let known = self.keep(to, self.values.of(Val::Reg(d)), I1, if holds { 1 } else { 0 });
         self.truths.now = known;
         self.known[self.block] = known
     }
@@ -558,9 +623,10 @@ impl Simplify {
         Alloc,
         Panic,
     {
-        let l = self.look(a, to, l, free);
+        let to = self.look(a, to, l, free);
         self.values.forget();
-        l
+        if to.is_some() { self.gone[self.blocks.block(l)] = true };
+        to
     }
 
     fn look(&mut self, a: &Body, to: &mut Body, l: Label, free: Bool) -> Option<Label> with
@@ -571,6 +637,12 @@ impl Simplify {
         // One already written has told its successors what it knew, and a loop is entered by its
         // first block, before which all it does in each turn alike is done.
         if b <= self.block || self.blocks.is_head(b) { return None };
+        let shut = self.shut[b] ?? {
+            let is = self.is_shut(a, b);
+            self.shut[b] = Some(is);
+            is
+        };
+        if shut { return None };
         self.tried.clear();
         self.puts.clear();
         let start = self.blocks.start(b) + 1;
@@ -608,10 +680,7 @@ impl Simplify {
                 _ if is_pure(&i) && !(i is Inst::Trap(_, _, _, _, _, _)) => {
                     self.least(&mut i, to) ?? Val::Reg(reg?)
                 },
-                _ => {
-                    let l = self.way(a, i)?;
-                    return self.past(a, to, &i, l, free)
-                },
+                _ => { return self.past(a, to, &i, self.way(a, i)?, free) },
             };
             let reg = reg?;
             let code = if v == Val::Reg(reg) {
@@ -620,7 +689,7 @@ impl Simplify {
             } else {
                 None
             };
-            let uses = self.survey.uses[usize::from(reg.0)];
+            let uses = self.survey.uses[reg.0];
             self.tried.push(Tried {
                 reg,
                 rep,
@@ -632,6 +701,22 @@ impl Simplify {
             })
         }
         None
+    }
+
+    // Whether block `b` does what no jump goes past, or too much.
+    fn is_shut(&self, a: &Body, b: usize) -> Bool with Panic {
+        let start = self.blocks.start(b) + 1;
+        for k in start..min(start + LOOKED, a.code.len()) {
+            match a.code[k] {
+                Load(_, _, _, _) | Store(_, _, Val::Reg(_), _) => (),
+                Store(_, _, p, _) => if self.variable(p).is_none() { return true },
+                Jump(l) => return k > start + 4 || self.blocks.block(l) <= b,
+                Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => return false,
+                Inst::Trap(_, _, _, _, _, _) => return true,
+                _ => if !is_pure(&a.code[k]) { return true },
+            }
+        };
+        true
     }
 
     // Goes past the block tried, which ends in `i`, to `l`: writes here what it stores, and what of
@@ -683,8 +768,7 @@ impl Simplify {
             };
             let t = self.tried[k];
             if let (true, Some(r)) = (t.is_read, t.rep) {
-                let s = self.split(to, t.reg, r);
-                self.save(to, s, r, v)
+                self.save(to, self.split(to, t.reg, r), r, v)
             }
         };
         for k in 0..self.puts.len() {
@@ -800,14 +884,17 @@ impl Simplify {
     }
 
     // The constant the block `l` starts asks whether `v`, held as an `r`, is, and where it goes if so
-    // and if not, where it does nothing else and is come to from here alone.
+    // and if not, where it does nothing else and is come to from here alone: nor by a jump written
+    // before that went past what is between, which may bring other values.
     fn case(&mut self, a: &Body, to: &Body, l: Label, v: Val, r: Rep) -> Option<(
         u64,
         Label,
         Label,
     )> with Alloc, Panic {
         let b = self.blocks.block(l);
-        if b <= self.block || !self.blocks.is_lone(b) { return None };
+        if b <= self.block || !self.blocks.is_lone(b) || self.ways.from(b).next().is_some() {
+            return None
+        };
         self.tried.clear();
         let asks: Option<(Reg, u64)> = None;
         let start = self.blocks.start(b) + 1;
@@ -820,9 +907,10 @@ impl Simplify {
             let is = match i {
                 Branch(Val::Reg(c), x, y) => {
                     let (d, n) = asks?;
-                    if c != d || self.survey.uses[usize::from(d.0)] != 1 { return None };
+                    if c != d || self.survey.uses[d.0] != 1 { return None };
                     // What it computed is at hand where it is gone past.
                     for t in &self.tried { self.values.set(t.reg, t.val) };
+                    self.gone[b] = true;
                     return Some((n, x, y))
                 },
                 Inst::Test(d, Test::Eq, s, w, Val::Bits(n)) if s == r && w == v => {
@@ -894,7 +982,7 @@ impl Simplify {
                 Some(if n & 1 == 1 { x } else { y })
             },
             Unwinds(Val::Null, _, y) => Some(y),
-            Unwinds(Val::Slot(_) | Val::Text(_) | Val::Global(_), x, _) => Some(x),
+            Unwinds(Val::Slot(_) | Val::Text(_) | Val::Global(_) | Val::Cell(_), x, _) => Some(x),
             Unwinds(u, x, y) => Some(if self.truths.of(u, NOT_NULL)? == 1 { x } else { y }),
             Switch(r, v, run, l) => {
                 let n = constant(v, r) ?? self.truths.of(v, r)?;
@@ -997,7 +1085,7 @@ impl Simplify {
             // A copy the callee only reads may be what it was copied from, where that is out of the
             // callee's reach.
             if let (Inst::Call(_, _, g, _), (Val::Slot(s), at)) = (i, self.root(v, to)) {
-                let size = a.slots[usize::from(s.0)].size;
+                let size = a.slots[s.0].size;
                 if !calls.writes(g, k) && !calls.keeps(g, k) && at < size {
                     // Whatever is there, it ends where the slot does.
                     let q = self.source(to, v, size - at);
@@ -1036,31 +1124,45 @@ impl Simplify {
     }
 
     fn one(&mut self, a: &Body, to: &mut Body, i: &mut Inst, calls: &Effects) with Alloc, Panic {
+        // A jump alone has any go by a slot, and writes none.
+        if !self.is_split { return self.each(a, to, i, calls) };
         let d = written(i).0;
-        if self.is_split {
-            self.tried.clear();
-            let _ = self.unite(i, &a.args, Some(to));
-            // What went past may have had it be another.
-            if let Some(d) = d { self.values.set(d, Val::Reg(d)) }
-        };
+        self.tried.clear();
+        let _ = self.unite(i, &a.args, Some(to));
+        // What went past may have had it be another.
+        if let Some(d) = d { self.values.set(d, Val::Reg(d)) };
         self.each(a, to, i, calls);
         // What is gone past elsewhere is read by its slot.
-        if let (true, Some(d)) = (self.is_split, d) {
-            if let Some(&at) = self.splits.get(d) {
-                let (s, r) = at;
-                self.save(to, s, r, self.values.of(Val::Reg(d)))
-            }
+        if let Some(d) = d && let Some(&at) = self.splits.get(d) {
+            let (s, r) = at;
+            self.save(to, s, r, self.values.of(Val::Reg(d)))
         }
     }
 
     fn each(&mut self, a: &Body, to: &mut Body, i: &mut Inst, calls: &Effects) with Alloc, Panic {
         // Of code nothing reaches, or what a function that unwinds hands back beside its word.
         let undef = false;
-        replace_each(i, |v| {
-            let w = self.values.of(v);
-            undef |= w is Val::Undef;
-            w
-        });
+        // Most are one of the first of these.
+        match i {
+            Inst::Label(_) => return to.add(i),
+            Load(_, _, p, _) => {
+                *p = self.values.of(*p);
+                undef = *p is Val::Undef
+            },
+            Store(_, x, y, _)
+            | Within(_, x, y, _)
+            | Inst::Bin(_, _, _, x, y)
+            | Inst::Test(_, _, _, x, y) => {
+                *x = self.values.of(*x);
+                *y = self.values.of(*y);
+                undef = *x is Val::Undef || *y is Val::Undef
+            },
+            _ => replace_each(i, |v| {
+                let w = self.values.of(v);
+                undef |= w is Val::Undef;
+                w
+            }),
+        };
         if undef && is_pure(i) {
             let (x, y) = written(i);
             if let Some(d) = x { self.values.set(d, Val::Undef) };
@@ -1077,6 +1179,14 @@ impl Simplify {
                 if p == q { return };
                 let ((base, at), (val, off)) = (self.root(p, to), self.root(q, to));
                 if self.is_outside(to, base, at, n) || self.is_outside(to, val, off, n) { return };
+                // One that is known to be a value or two is stored as those: what was written in parts
+                // is long in coming as one.
+                if let Some([Some((r, v)), more]) = self.memory.parts(val, off, n) {
+                    self.store(to, &Store(r, v, p, 1));
+                    let Some((s, w)) = more else { return };
+                    let q = self.beyond(to, p, bytes(r));
+                    return self.store(to, &Store(s, w, q, 1))
+                };
                 self.memory.wrote(base, at, n, &self.survey);
                 to.put(Copy(p, q, Val::Bits(n)));
                 self.memory.copy(base, at, val, off, n)
@@ -1130,6 +1240,7 @@ impl Simplify {
                     self.pure(to, i, d)
                 },
             },
+            Inst::Cast(d, Cast::IntToPtr, I64, Rep::Ptr, a) => self.address(to, i, d, a),
             Offset(d, _, _, _)
             | Within(d, _, _, _)
             | Inst::Bin(d, _, _, _, _)
@@ -1143,6 +1254,9 @@ impl Simplify {
             Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => {
                 self.memory.close(self.block);
                 self.end(a, to, *i)
+            },
+            Inst::Foreign(d, g, _) if self.cells[usize::from(g.0)] => if let Some(d) = d {
+                self.values.set(d, Val::Cell(g))
             },
             Inst::Call(_, _, _, run)
             | Inst::Runtime(_, _, run)

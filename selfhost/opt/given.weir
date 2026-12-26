@@ -1,0 +1,111 @@
+// Has a function know what every call of it hands over alike: a parameter that is one constant at each is
+// that constant in its code.
+//
+// All parameters are taken for given at first, and one that a caller hands on from its own is what that
+// one is, asked again until none changes. A function whose address is a value has calls that no one
+// sees, and one that nothing calls is called from outside.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use native::mir::{FunId, Inst, Mir, Run, Val};
+use machine::live::{is_note};
+use opt::body::{operands, replace_each, with_operands};
+
+// What is known of a parameter: no call was read yet, all had this, or they differ.
+enum Given: forget copy {
+    Unread,
+    Is(Val),
+    Differs,
+}
+
+struct Call: forget copy {
+    from: FunId,
+    to: FunId,
+    args: Run,
+}
+
+// The functions that know more by it.
+pub fn given(m: &mut Mir) -> BitSet<FunId> with Alloc, Panic {
+    // Where the parameters of each function start in `all`.
+    let starts: Buf<usize> = Buf::new();
+    let all: Buf<Given> = Buf::new();
+    let calls: Buf<Call> = Buf::new();
+    let called: BitSet<FunId> = BitSet::new();
+    for (from, f) in m.funs.enumerate() {
+        starts.push(all.len());
+        all.resize(all.len() + f.params.len, Unread);
+        for i in f.code.of(&m.code) {
+            let Inst::Call(_, _, to, args) = *i else { continue };
+            called.insert(to);
+            if args.len != 0 && !m.funs.at(to).cited { calls.push(Call { from, to, args }) }
+        }
+    };
+    for (n, f) in m.funs.enumerate() {
+        if called.contains(n) && !f.cited { continue };
+        for k in 0..f.params.len { all[starts[n.index()] + k] = Differs }
+    };
+    loop {
+        let more = false;
+        for c in &calls {
+            for &v in c.args.of(&m.args), k in starts[c.to.index()].. {
+                if all[k] is Differs { continue };
+                let is = match v {
+                    Val::Bits(_) | Val::Real(_) | Val::Null | Val::Text(_) | Val::Global(_) => Is(
+                        v,
+                    ),
+                    Val::Param(i) => all[starts[c.from.index()] + usize::from(i)],
+                    Val::Undef => Unread,
+                    _ => Differs,
+                };
+                let now = match (all[k], is) {
+                    (_, Unread) => continue,
+                    (Is(a), Is(b)) if a == b => continue,
+                    (Unread, _) => is,
+                    _ => Differs,
+                };
+                all[k] = now;
+                more = true
+            }
+        };
+        if !more { break }
+    };
+    let gained: BitSet<FunId> = BitSet::new();
+    for n in m.funs.ids() {
+        let f = *m.funs.at(n);
+        let mine = &all[starts[n.index()]..starts[n.index()] + f.params.len];
+        if !mine.iter().any(|g| g is Is(_)) { continue };
+        for k in f.code.at..f.code.at + f.code.len {
+            let i = m.code[k];
+            // Those say where slots are, for frames that are laid out by now.
+            if is_note(i) { continue };
+            let some = false;
+            replace_each(&mut i, |v| {
+                let is = known(mine, v);
+                some |= is != v;
+                is
+            });
+            if let Some(args) = operands(&i) {
+                if args.of(&m.args).iter().any(|v| known(mine, *v) != *v) {
+                    // Another function may have this row too.
+                    let at = m.args.len();
+                    for j in args.at..args.at + args.len {
+                        let v = known(mine, m.args[j]);
+                        m.args.push(v)
+                    };
+                    i = with_operands(i, Run { at, len: args.len })
+                }
+            };
+            m.code[k] = i;
+            // One that but hands it on learns nothing.
+            if some {
+                gained.insert(n);
+            }
+        }
+    }
+    gained
+}
+
+// What `v` is in a function of which `mine` is known.
+fn known(mine: &[Given], v: Val) -> Val with Panic {
+    if let Val::Param(k) = v { if let Is(c) = mine[usize::from(k)] { return c } };
+    v
+}

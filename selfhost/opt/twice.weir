@@ -1,11 +1,11 @@
 // Has a short loop that counts do two turns between two questions. Where a turn goes by whether its
 // number is odd and the first one's is known, each of the two has the answer.
 //
-// The loop is one block, counts up by 1 to a number it does not change, and calls nothing. One turn at
-// least stays its own, which makes what is read past it.
+// The loop counts up by 1 to a number it does not change, calls nothing, and may be left in the middle.
+// One turn at least stays its own, which makes what is read past its end.
 use std::buf::{Buf};
-use native::mir::{Lane, Bin, Inst, Reg, Rep, Slot, Test, Val, written};
-use opt::blocks::{Blocks, Loop};
+use native::mir::{Bin, Inst, Label, Lane, Reg, Rep, Slot, Test, Val, written};
+use opt::blocks::{Blocks, Loop, lead};
 use opt::body::{Body, each_operand, redirect, rename, replace_each};
 use opt::keep::{is_quiet};
 use opt::whole::{entered};
@@ -14,11 +14,12 @@ use opt::whole::{entered};
 const SHORT: usize = 16;
 const LONG: usize = 32;
 
-// Such a loop: its block, the register that asks, the number as a turn begins and the next, the variable
+// Such a loop: its first block and its last, the register that asks, the number as a turn begins and the next, the variable
 // that holds it, how far and how that is asked, and the first one modulo 2 where that is known and
 // matters.
 struct Found: forget copy {
     block: usize,
+    last: usize,
     asks: Reg,
     now: Val,
     next: Val,
@@ -66,7 +67,11 @@ impl Twice {
         self.tells = false;
         for k in 0..self.blocks.loops.len() {
             let l = self.blocks.loops[k];
-            if l.head != l.last || !is_quiet(a, &self.blocks, l) { continue };
+            if self.blocks.loops.iter().any(|m| m.outer == Some(k))
+                || !is_quiet(a, &self.blocks, l)
+            {
+                continue
+            };
             let Some(f) = self.find(a, l) else { continue };
             if !some {
                 to.starts_as(a);
@@ -77,20 +82,24 @@ impl Twice {
                 };
                 some = true
             };
-            self.tells = self.tells || f.odd.is_some();
+            self.tells = self.tells || f.odd.is_some() || f.block != f.last;
             self.turns(a, to, f)
         };
         some
     }
 
-    // The loop that is block `b`, if it is one.
-    fn find(&self, a: &Body, l: Loop) -> Option<Found> with Panic {
+    // What `l`, in which there is no other loop, is of such a one.
+    fn find(&self, a: &Body, l: Loop) -> Option<Found> with Alloc, Panic {
         let b = l.head;
-        let (start, end) = (self.blocks.start(b) + 1, self.blocks.end(b) - 1);
+        let (start, end) = (self.blocks.start(b) + 1, self.blocks.end(l.last) - 1);
         if LONG < end - start { return None };
         let code = &a.code[start..end];
+        // One of several blocks gains little by the question alone.
+        let odd = b == l.last
+            || code.iter().any(|i| *i is Inst::Bin(_, Bin::And, I64, _, Val::Bits(1)));
+        if !odd { return None };
         let Branch(Val::Reg(asks), x, out) = a.code[end] else { return None };
-        if self.blocks.block(x) != b || self.blocks.block(out) == b { return None };
+        if self.blocks.block(x) != b || b <= self.blocks.block(out) <= l.last { return None };
         let by = |v: Val| code.iter().find(
             |i| if let Val::Reg(r) = v { written(*i).0 == Some(r) } else { false },
         ).copied();
@@ -108,7 +117,7 @@ impl Twice {
             match *i {
                 Store(_, v, Val::Slot(s), _) if s == count => {
                     if start <= k < end {
-                        if stored || v != next { return None };
+                        if stored || v != next || k < self.blocks.start(l.last) { return None };
                         stored = true
                     } else if self.is_turned(k) {
                         return None
@@ -135,8 +144,43 @@ impl Twice {
             },
         );
         let odd = if asked { entered(a, &self.blocks, l, count, I64).map(|n| n & 1) } else { None };
-        if odd.is_none() && SHORT < end - start { return None };
-        Some(Found { block: b, asks, now, next, count, until, test, odd })
+        if odd.is_none() && (SHORT < end - start || b != l.last) { return None };
+        if b != l.last && !self.is_plain(a, l) { return None };
+        Some(Found { block: b, last: l.last, asks, now, next, count, until, test, odd })
+    }
+
+    // Whether `l`, of several blocks, goes back at its end alone, and nothing of it is read past where
+    // it is left in the middle: the turns before it leave there too, with registers of their own.
+    fn is_plain(&self, a: &Body, l: Loop) -> Bool with Alloc, Panic {
+        let head = a.label_at(self.blocks.start(l.head));
+        for b in l.head..l.last {
+            let i = a.code[self.blocks.end(b) - 1];
+            let back = false;
+            redirect(&mut i, |l| {
+                back |= l == head;
+                l
+            });
+            if back || i is Switch(_, _, _, _) { return false }
+        };
+        let (start, end) = (self.blocks.start(l.head), self.blocks.end(l.last));
+        let made: Buf<Reg> = Buf::new();
+        for i in &a.code[start..end] {
+            let (d, e) = written(i);
+            for d in [d, e] { made.push(d ?? continue) }
+        };
+        for b in 0..self.blocks.count() {
+            if l.head <= b <= l.last || self.blocks.is_over(l.last, b) { continue };
+            for i in &a.code[self.blocks.start(b)..self.blocks.end(b)] {
+                let read = false;
+                each_operand(
+                    i,
+                    &a.args,
+                    |v| if let Val::Reg(r) = v { read = read || made.contains(&r) },
+                );
+                if read { return false }
+            }
+        }
+        true
     }
 
     // Whether instruction `k` is in a loop of one block.
@@ -150,16 +194,8 @@ impl Twice {
     fn turns(&mut self, a: &Body, to: &mut Body, f: Found) with Alloc, Panic {
         let head = a.label_at(self.blocks.start(f.block));
         let (enter, turn, rest) = (to.label(), to.label(), to.label());
-        let (start, end) = (self.blocks.start(f.block), self.blocks.end(f.block));
-        for k in 0..to.code.len() {
-            if start <= k < end { continue };
-            redirect(&mut to.code[k], |l| if l == head { enter } else { l });
-            if let Switch(_, _, run, _) = to.code[k] {
-                for c in &mut to.cases[run.at..run.at + run.len] {
-                    if c.to == head { c.to = enter }
-                }
-            }
-        };
+        let (start, end) = (self.blocks.start(f.block), self.blocks.end(f.last));
+        lead(to, (start, end), head, enter);
         let row = a.places.partition_point(|&(k, _)| k <= start);
         if 0 < row { to.place = a.places[row - 1].1 };
         to.put(Inst::Label(enter));
@@ -174,6 +210,7 @@ impl Twice {
         to.put(Inst::Bin(last, Bin::Sub, I64, f.until, Val::Bits(2)));
         to.put(Branch(Val::Reg(both), turn, head));
         to.put(Inst::Label(turn));
+        if f.block != f.last { return self.apart(a, to, f, (turn, rest, head, last)) };
         self.holds.clear();
         for k in 0u64..2 {
             self.now.clear();
@@ -219,6 +256,59 @@ impl Twice {
         };
         for h in &self.holds {
             if h.stored { to.put(Store(h.rep, h.is, Val::Slot(h.slot), h.align)) }
+        };
+        let more = to.reg();
+        to.put(Inst::Test(more, f.test, I64, self.called(f.next), Val::Reg(last)));
+        to.put(Branch(Val::Reg(more), turn, rest));
+        to.put(Inst::Label(rest));
+        to.put(Jump(head))
+    }
+
+    // The two turns of a loop of several blocks, `at` where they start, where they end, the loop itself,
+    // and the number below which there are two more.
+    fn apart(&mut self, a: &Body, to: &mut Body, f: Found, at: (Label, Label, Label, Reg)) with
+        Alloc,
+        Panic,
+    {
+        let (turn, rest, head, last) = at;
+        let second = to.label();
+        for k in 0u64..2 {
+            self.now.clear();
+            // Its blocks are blocks of this turn's own.
+            let own: Buf<(Label, Label)> = Buf::new();
+            for b in f.block..f.last + 1 {
+                let l = if b != f.block { to.label() } else if k == 0 { turn } else { second };
+                own.push((a.label_at(self.blocks.start(b)), l))
+            };
+            let here = |l: Label| {
+                for o in &own { if o.0 == l { return o.1 } };
+                l
+            };
+            for n in self.blocks.start(f.block)..self.blocks.end(f.last) - 1 {
+                let i = a.code[n];
+                match (i, f.odd) {
+                    (Inst::Label(l), _) => {
+                        // `turn` is there already.
+                        if here(l) != turn { to.put(Inst::Label(here(l))) };
+                        continue
+                    },
+                    (Inst::Test(d, _, _, _, _), _) if d == f.asks => continue,
+                    (Inst::Bin(d, Bin::And, _, v, Val::Bits(1)), Some(odd)) if v == f.now => {
+                        self.now.push((d, Val::Bits(odd ^ k)));
+                        continue
+                    },
+                    _ => (),
+                };
+                replace_each(&mut i, |v| self.called(v));
+                redirect(&mut i, |l| here(l));
+                rename(&mut i, |r| {
+                    let d = to.reg();
+                    self.now.push((r, Val::Reg(d)));
+                    d
+                });
+                to.put(i)
+            };
+            if k == 0 { to.put(Jump(second)) }
         };
         let more = to.reg();
         to.put(Inst::Test(more, f.test, I64, self.called(f.next), Val::Reg(last)));

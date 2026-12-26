@@ -4,7 +4,7 @@ use std::buf::{Buf};
 use std::cmp::{max};
 use std::id::{IdMap};
 use native::mir::{Inst, Label, Rep, Slot, Val};
-use opt::body::{Body, each_operand};
+use opt::body::{Body, each_operand, redirect};
 
 // A loop: the block it goes back to, the last that goes back there, and the loop it is in. Its
 // blocks are those from the first to the last, as `opt::order` puts them.
@@ -54,6 +54,12 @@ impl Blocks {
     }
 
     pub fn read(&mut self, a: &Body) with Alloc, Panic {
+        self.outline(a);
+        if !self.loops.is_empty() { self.slots(a) }
+    }
+
+    // As `read`, for who does not ask what `is_variable`.
+    pub fn outline(&mut self, a: &Body) with Alloc, Panic {
         self.of.clear();
         self.jumps.clear();
         self.refs.clear();
@@ -90,8 +96,7 @@ impl Blocks {
         let _ = self.settle();
         self.find();
         // Once is enough where each loop has one way in.
-        if !self.plain { while self.settle() {} };
-        if !self.loops.is_empty() { self.slots(a) }
+        if !self.plain { while self.settle() {} }
     }
 
     fn slots(&mut self, a: &Body) with Alloc, Panic {
@@ -103,13 +108,14 @@ impl Blocks {
             match *i {
                 Load(_, r, p, _) => self.moved(p, r),
                 Store(r, v, p, _) => {
-                    if let Val::Slot(s) = v { self.other[usize::from(s.0)] = true };
+                    if let Val::Slot(s) = v { self.other[s.0] = true };
                     self.moved(p, r)
                 },
+                Inst::Label(_) | Jump(_) | Within(_, Val::Reg(_), Val::Bits(_), _) => (),
                 _ => each_operand(
                     i,
                     &a.args,
-                    |v| if let Val::Slot(s) = v { self.other[usize::from(s.0)] = true },
+                    |v| if let Val::Slot(s) = v { self.other[s.0] = true },
                 ),
             }
         }
@@ -250,5 +256,16 @@ impl Blocks {
         let b = b;
         while b > a { b = self.over[b] }
         a == b
+    }
+}
+
+// Has what goes to `from` in `to` go to `l`, but from the instructions of `turns`, a loop's own.
+pub fn lead(to: &mut Body, turns: (usize, usize), from: Label, l: Label) with Panic {
+    for k in 0..to.code.len() {
+        if turns.0 <= k < turns.1 { continue };
+        redirect(&mut to.code[k], |x| if x == from { l } else { x });
+        if let Switch(_, _, run, _) = to.code[k] {
+            for c in &mut to.cases[run.at..run.at + run.len] { if c.to == from { c.to = l } }
+        }
     }
 }

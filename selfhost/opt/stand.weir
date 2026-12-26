@@ -1,8 +1,9 @@
 // Slots that hold a copy of what stays as it is: of a parameter handed over that nothing writes to,
-// or of what one leads to that is frozen (`Fun::frozen`). `match` makes one of what it looks at, and
+// of what one leads to that is frozen (`Fun::frozen`), or of a constant. `match` makes one of what it looks at, and
 // an arm of what it binds. Where nothing writes to the copy either, it is where it was copied from.
 use std::buf::{Buf};
-use native::mir::{Fun, Inst, Slot, Val};
+use std::id::{BitSet};
+use native::mir::{Fun, Global, Inst, Mir, Slot, Val};
 use opt::body::{Body, each_operand, operands, replace_each};
 use opt::effects::{Effects};
 
@@ -32,11 +33,19 @@ pub struct Stand {
     known: Buf<Known>,
     // The register each slot that goes is from now on.
     is: Buf<Option<Val>>,
+    // The globals nothing writes to.
+    constants: BitSet<Global>,
 }
 
 impl Stand {
-    pub fn new() -> Stand with Alloc {
-        Stand { places: Buf::new(), known: Buf::new(), is: Buf::new() }
+    pub fn new(m: &Mir) -> Stand with Alloc {
+        let constants: BitSet<Global> = BitSet::new();
+        for (g, s) in m.globals.enumerate() {
+            if s.value.is_some() {
+                constants.insert(g);
+            }
+        };
+        Stand { places: Buf::new(), known: Buf::new(), is: Buf::new(), constants }
     }
 
     // Writes `a`, the code of the function `of`, to `to` without those slots; `false` where there is
@@ -45,7 +54,8 @@ impl Stand {
         Alloc,
         Panic,
     {
-        if of.own | of.frozen == 0 || a.code.is_empty() || a.code[0] is Inst::Label(_) {
+        if a.code.is_empty() || a.code[0] is Inst::Label(_) { return false };
+        if of.own | of.frozen == 0 && !a.code.iter().any(|i| *i is Copy(_, Val::Global(_), _)) {
             return false
         };
         self.read(a, calls);
@@ -70,9 +80,7 @@ impl Stand {
         let row = 0usize;
         for i in &a.code, k in 0.. {
             to.follow(&a.places, &mut row, k);
-            if let Copy(Val::Slot(s), _, _) = *i {
-                if self.is[usize::from(s.0)].is_some() { continue }
-            };
+            if let Copy(Val::Slot(s), _, _) = *i && self.is[s.0].is_some() { continue };
             let i = *i;
             replace_each(&mut i, |v| self.now(v));
             to.push(i, &a.args, &a.cases);
@@ -86,19 +94,20 @@ impl Stand {
 
     fn now(&self, v: Val) -> Val with Panic {
         let Val::Slot(s) = v else { return v };
-        self.is[usize::from(s.0)] ?? v
+        self.is[s.0] ?? v
     }
 
     // Where what `s` holds is for good, if it is a copy that only stands for that.
     fn stays(&self, s: Slot, of: Fun) -> Option<Place> with Panic {
         let (s, at) = (s, 0u64);
         for _ in 0..4 {
-            let k = &self.known[usize::from(s.0)];
+            let k = &self.known[s.0];
             if k.escapes || k.writes != 1 { return None };
             let from = k.from?;
             at = at +% from.at;
             match from.base {
                 Val::Slot(t) => s = t,
+                Val::Global(_) => return Some(Place { base: from.base, at }),
                 Val::Param(n) => {
                     let bit = 1u64 << n;
                     let k = &self.known[self.known.len() - PARAMS + usize::from(n)];
@@ -119,7 +128,8 @@ impl Stand {
         match v {
             Val::Slot(_) => Some(Place { base: v, at: 0 }),
             Val::Param(n) if usize::from(n) < PARAMS => Some(Place { base: v, at: 0 }),
-            Val::Reg(r) => self.places[usize::from(r.0)],
+            Val::Global(g) if self.constants.contains(g) => Some(Place { base: v, at: 0 }),
+            Val::Reg(r) => self.places[r.0],
             _ => None,
         }
     }
@@ -149,7 +159,7 @@ impl Stand {
         for i in &a.code {
             match *i {
                 Offset(d, p, k, s) | Within(d, p, k, s) => {
-                    self.places[usize::from(d.0)] = match (self.place(p), k) {
+                    self.places[d.0] = match (self.place(p), k) {
                         (Some(q), Val::Bits(n)) if q.at != ANY => Some(Place {
                             at: q.at +% n *% s,
                             ..q
@@ -168,9 +178,7 @@ impl Stand {
                     self.wrote(p);
                     self.escape(n);
                     if let (Val::Slot(s), Val::Bits(n), Some(q)) = (p, n, self.place(q)) {
-                        if n == a.slots[usize::from(s.0)].size && q.at != ANY {
-                            self.known[usize::from(s.0)].from = Some(q)
-                        }
+                        if n == a.slots[s.0].size && q.at != ANY { self.known[s.0].from = Some(q) }
                     }
                 },
                 Move(p, _, n) | Fill(p, _, n) => {

@@ -91,12 +91,12 @@ impl Vars {
         let k = usize::from(s.0);
         let after = NONE;
         let at = self.last[k];
-        while at != NONE && self.rows[usize::from(at)].block > block {
+        while at != NONE && self.rows[at].block > block {
             after = at;
-            at = self.rows[usize::from(at)].prev
+            at = self.rows[at].prev
         };
         self.rows.push(Row { block, held, prev: at });
-        if after == NONE { self.last[k] = row } else { self.rows[usize::from(after)].prev = row }
+        if after == NONE { self.last[k] = row } else { self.rows[after].prev = row }
     }
 
     // What `s` holds at the end of `b`, or where the code is if that is being written; `None` where
@@ -122,18 +122,18 @@ impl Vars {
         deep: u32,
     ) -> Option<Held> with Alloc, Panic {
         // The last row of a block on every way here, others passed over.
-        let row = self.last[usize::from(s.0)];
+        let row = self.last[s.0];
         let passed = !all.plain;
         while row != NONE {
-            let from = usize::from(self.rows[usize::from(row)].block);
+            let from = usize::from(self.rows[row].block);
             if ways.is_over(from, b) { break };
             passed |= from < b;
-            row = self.rows[usize::from(row)].prev
+            row = self.rows[row].prev
         };
         let (start, held) = if row == NONE {
             (0, None)
         } else {
-            let r = self.rows[usize::from(row)];
+            let r = self.rows[row];
             (usize::from(r.block), Some(r.held))
         };
         // Whether a loop around both turns with it changed.
@@ -151,7 +151,7 @@ impl Vars {
         while start < x {
             // One the pass makes has a value for each way in where there are several.
             let changes = usize::from(s.0) < self.count || !all.plain;
-            if changes && turns(all, of, s, x) { return self.join(s, x, b) };
+            if changes && turns(all, ways, of, s, x) { return self.join(s, x, b) };
             let up = ways.above(x) ?? break;
             if ways.lone(x).is_none() && self.is_between(s, up, x) {
                 if deep == DEEP { return self.join(s, x, b) };
@@ -180,9 +180,9 @@ impl Vars {
 
     // Whether a row of `s` is of a block after `up` and before `x`.
     fn is_between(&self, s: Slot, up: usize, x: usize) -> Bool with Panic {
-        let row = self.last[usize::from(s.0)];
+        let row = self.last[s.0];
         while row != NONE {
-            let r = self.rows[usize::from(row)];
+            let r = self.rows[row];
             let b = usize::from(r.block);
             if b <= up { return false };
             if b < x { return true };
@@ -200,9 +200,10 @@ impl Vars {
 }
 
 // Whether a loop goes back to block `x` in which `s` is stored to.
-fn turns(all: &Blocks, of: &Survey, s: Slot, x: usize) -> Bool with Panic {
-    // Where a loop is entered past its first block not all ways are seen.
-    if !all.plain { return !all.is_lone(x) };
+fn turns(all: &Blocks, ways: &Ways, of: &Survey, s: Slot, x: usize) -> Bool with Panic {
+    // Where a loop is entered past its first block not all ways are seen, nor those of a block that
+    // stands between two that lead here.
+    if !all.plain { return !all.is_lone(x) || ways.lone(x).is_none() };
     let l = all.loops[all.loop_of(x) ?? return false];
     l.head == x && of.is_written(s, x, l.last)
 }

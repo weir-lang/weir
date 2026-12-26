@@ -55,7 +55,8 @@ enum Read: forget copy {
 const NONE: usize = 0xFFFF_FFFF;
 
 pub struct Turns {
-    blocks: Blocks,
+    // Those of the body read last.
+    pub blocks: Blocks,
     turns: Buf<Turn>,
     // By the block a loop starts with, and by the one it goes on to and leaves to where that is
     // seen by it alone, which of `turns` it is.
@@ -87,7 +88,7 @@ impl Turns {
     // Writes `a`, which is in order, to `to` with its loops turned; `false` where none is to be and
     // nothing is written.
     pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
-        self.blocks.read(a);
+        self.blocks.outline(a);
         if !self.blocks.plain { return false };
         self.turns.clear();
         self.made.clear();
@@ -167,13 +168,13 @@ impl Turns {
                 &i,
                 &[],
                 |v| if let Val::Reg(r) = v {
-                    let n = self.row[usize::from(r.0)];
+                    let n = self.row[r.0];
                     if n != NONE && from <= n { cheap = cheap && self.made[n].cheap }
                 },
             );
             // What it comes to is known where it is gone on from and left.
             cheap = cheap || i is Inst::Test(_, _, _, _, _);
-            self.row[usize::from(reg.0)] = self.made.len();
+            self.row[reg.0] = self.made.len();
             self.made.push(Made {
                 reg,
                 rep,
@@ -195,8 +196,7 @@ impl Turns {
             from,
             to: self.made.len(),
             asks: match c {
-                Val::Reg(r) if self.row[usize::from(r.0)] != NONE
-                    && from <= self.row[usize::from(r.0)] => { self.row[usize::from(r.0)] },
+                Val::Reg(r) if self.row[r.0] != NONE && from <= self.row[r.0] => { self.row[r.0] },
                 _ => NONE,
             },
             holds,
@@ -281,7 +281,7 @@ impl Turns {
             &i,
             args,
             |v| if let Val::Reg(r) = v {
-                let n = self.row[usize::from(r.0)];
+                let n = self.row[r.0];
                 if n != NONE { self.needs.push(n) }
             },
         )
@@ -310,7 +310,7 @@ impl Turns {
     // What `v` is as block `b` reads it, once it was fetched.
     fn value(&self, v: Val, b: usize) -> Val with Panic {
         let Val::Reg(r) = v else { return v };
-        let n = self.row[usize::from(r.0)];
+        let n = self.row[r.0];
         if n == NONE { return v };
         let is = self.made[n];
         let known = match self.read(n, b) {
@@ -365,7 +365,7 @@ impl Turns {
     // Puts what `i` of a question wrote, or of the second one, in its slot, if it has one.
     fn keep(&self, to: &mut Body, i: Inst, again: Bool) with Alloc, Panic {
         let Some(r) = written(&i).0 else { return };
-        let is = self.made[self.row[usize::from(r.0)]];
+        let is = self.made[self.row[r.0]];
         if let Some(s) = is.slot {
             let v = Val::Reg(if again { is.again } else { r });
             to.put(Store(is.rep, v, Val::Slot(s), bytes(is.rep)))
@@ -403,7 +403,7 @@ impl Turns {
             self.fetch(to, i, &[], h);
             replace_each(&mut i, |v| {
                 if let Val::Reg(r) = v {
-                    let n = self.row[usize::from(r.0)];
+                    let n = self.row[r.0];
                     if n != NONE && t.from <= n < t.to { return Val::Reg(self.made[n].again) }
                 };
                 self.value(v, h)
@@ -412,7 +412,7 @@ impl Turns {
                 return to.put(Branch(c, self.goal(x, t.is.last), self.goal(y, t.is.last)))
             };
             let w = i;
-            rename(&mut i, |r| self.made[self.row[usize::from(r.0)]].again);
+            rename(&mut i, |r| self.made[self.row[r.0]].again);
             to.put(i);
             self.keep(to, w, true)
         }

@@ -109,14 +109,14 @@ impl Dead {
     fn slot_of(&self, v: Val) -> Option<Slot> with Panic {
         match v {
             Val::Slot(s) => Some(s),
-            Val::Reg(r) => self.in_slot[usize::from(r.0)],
+            Val::Reg(r) => self.in_slot[r.0],
             _ => None,
         }
     }
 
     // Whether one branch alone reads `r`.
     fn is_asked(&self, r: Reg) -> Bool with Panic {
-        let k = self.known[usize::from(r.0)];
+        let k = self.known[r.0];
         k.asked && k.uses == 1
     }
 
@@ -124,13 +124,13 @@ impl Dead {
     fn stays(&self, i: &Inst) -> Bool with Panic {
         match *i {
             Store(_, _, p, _) | Copy(p, _, _) | Move(p, _, _) | Fill(p, _, _) => {
-                if let Some(s) = self.slot_of(p) { self.reads[usize::from(s.0)] != 0 } else { true }
+                if let Some(s) = self.slot_of(p) { self.reads[s.0] != 0 } else { true }
             },
             Inst::Trap(d, o, _, _, _, _) => {
-                self.known[usize::from(d.0)].uses != 0 || self.known[usize::from(o.0)].uses != 0
+                self.known[d.0].uses != 0 || self.known[o.0].uses != 0
             },
             _ => match only(i) {
-                Some(d) => self.known[usize::from(d.0)].uses != 0,
+                Some(d) => self.known[d.0].uses != 0,
                 None => true,
             },
         }
@@ -154,37 +154,62 @@ impl Dead {
         for i in &a.code, k in 0.. {
             let row = k.wrap::<u32>();
             match *i {
-                Offset(d, p, _, _) | Within(d, p, _, _) => {
-                    self.in_slot[usize::from(d.0)] = self.slot_of(p);
-                    self.known[usize::from(d.0)].by = row
-                },
-                Store(_, _, p, _) | Copy(p, _, _) | Move(p, _, _) | Fill(p, _, _) => {
-                    if let Some(s) = self.slot_of(p) {
-                        self.before[k] = self.last[usize::from(s.0)];
-                        self.last[usize::from(s.0)] = row
-                    }
-                },
-                Inst::Trap(d, o, _, _, _, _) => {
+                // Most are one of the first of these.
+                Inst::Label(_) | Jump(_) | Unreachable => continue,
+                Load(d, _, p, _) | First(d, p) | Second(d, p) | Inst::Cast(d, _, _, _, p) => {
                     self.known[usize::from(d.0)].by = row;
-                    self.known[usize::from(o.0)].by = row
+                    self.uses(p, false, true);
+                    continue
                 },
-                _ => if let Some(d) = only(i) { self.known[usize::from(d.0)].by = row },
+                Inst::Bin(d, _, _, x, y) | Inst::Test(d, _, _, x, y) => {
+                    self.known[usize::from(d.0)].by = row;
+                    self.uses(x, false, true);
+                    self.uses(y, false, true);
+                    continue
+                },
+                Store(_, v, p, _) => {
+                    self.wrote(p, k);
+                    self.uses(v, false, v != p);
+                    self.uses(p, false, false);
+                    continue
+                },
+                Offset(d, p, n, _) | Within(d, p, n, _) => {
+                    self.in_slot[usize::from(d.0)] = self.slot_of(p);
+                    self.known[usize::from(d.0)].by = row;
+                    self.uses(p, false, false);
+                    self.uses(n, false, n != p);
+                    continue
+                },
+                Copy(p, _, _) | Move(p, _, _) | Fill(p, _, _) => self.wrote(p, k),
+                Inst::Trap(d, o, _, _, _, _) => {
+                    self.known[d.0].by = row;
+                    self.known[o.0].by = row
+                },
+                _ => if let Some(d) = only(i) { self.known[d.0].by = row },
             };
             let (at, asks) = (goal(i), *i is Branch(_, _, _));
-            each_operand(i, &a.args, |v| {
-                if let Val::Reg(r) = v {
-                    let k = &mut self.known[usize::from(r.0)];
-                    k.uses +%= 1;
-                    k.asked |= asks
-                };
-                // Few are: that is asked first.
-                if let Some(s) = self.slot_of(v) {
-                    if at != Some(v) {
-                        let n = &mut self.reads[usize::from(s.0)];
-                        *n = *n +% 1
-                    }
-                }
-            })
+            each_operand(i, &a.args, |v| self.uses(v, asks, at != Some(v)))
+        }
+    }
+
+    // Instruction `k` writes at `p`.
+    fn wrote(&mut self, p: Val, k: usize) with Panic {
+        if let Some(s) = self.slot_of(p) {
+            self.before[k] = self.last[s.0];
+            self.last[s.0] = k.wrap::<u32>()
+        }
+    }
+
+    // `v` is an operand, of a branch where that `asks`; whether it `reads` the slot that is in.
+    fn uses(&mut self, v: Val, asks: Bool, reads: Bool) with Panic {
+        if let Val::Reg(r) = v {
+            let k = &mut self.known[r.0];
+            k.uses +%= 1;
+            k.asked |= asks
+        };
+        if reads && let Some(s) = self.slot_of(v) {
+            let n = &mut self.reads[s.0];
+            *n = *n +% 1
         }
     }
 
@@ -196,7 +221,7 @@ impl Dead {
         let at = goal(i);
         each_operand(i, &a.args, |v| {
             if let Val::Reg(r) = v {
-                let k = &mut self.known[usize::from(r.0)];
+                let k = &mut self.known[r.0];
                 k.uses -%= 1;
                 if k.uses == 0 && k.by != NONE { self.left.push(k.by) }
             };
@@ -263,7 +288,7 @@ impl Dead {
     fn reg(&mut self, r: Reg) -> Reg with Panic {
         let d = self.count.0;
         self.count.0 = d + 1;
-        self.regs[usize::from(r.0)] = d;
+        self.regs[r.0] = d;
         Reg(d)
     }
 
@@ -279,7 +304,7 @@ impl Dead {
 
     fn value(&mut self, v: Val) -> Val with Alloc, Panic {
         match v {
-            Val::Reg(r) => Val::Reg(Reg(self.regs[usize::from(r.0)])),
+            Val::Reg(r) => Val::Reg(Reg(self.regs[r.0])),
             Val::Slot(s) => {
                 let k = usize::from(s.0);
                 if self.slots[k] == NONE {

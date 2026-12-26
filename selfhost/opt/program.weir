@@ -9,7 +9,7 @@ use std::cmp::{max, min};
 use std::id::{Id};
 use ast::{InlineHint};
 use many::{Many, cut, each};
-use native::mir::{Fun, FunId, Inst, Mir};
+use native::mir::{Fun, FunId, Inst, Lane, Mir, Rep};
 use native::options::{Size};
 use opt::apart::{apart};
 use opt::asked::{Asked};
@@ -23,21 +23,24 @@ use opt::ahead::{Ahead};
 use opt::either::{Either};
 use opt::entries::{Entries};
 use opt::fields::{Fields};
+use opt::fixed::{fixed};
+use opt::given::{given};
 use opt::inline::{Counts, Inline};
 use opt::keep::{Keep};
 use opt::large::{Numbers};
 use opt::last::{last};
-use opt::masks::{bits, masks};
+use opt::masks::{bits, masked, masks};
 use opt::order::{Order};
 use opt::pieces;
 use opt::quiet::{Quiet, quiet};
 use opt::reach::{emptied};
 use opt::recur::{Recur};
-use opt::signs::{signs};
+use opt::signs::{signs, turned};
 use opt::simplify::{Simplify};
 use opt::stand::{Stand};
 use opt::sums::{summed};
 use opt::turn::{Turns};
+use opt::sure::{Sure};
 use opt::twice::{Twice};
 use opt::whole::{Whole};
 use opt::wide::{Wide};
@@ -89,6 +92,9 @@ struct Passes {
     blocks: Blocks,
     wide: Wide,
     recur: Recur,
+    sure: Sure,
+    // Whether lanes are compared as numbers with signs alone.
+    signed: Bool,
     twice: Twice,
     whole: Whole,
     numbers: Numbers,
@@ -111,8 +117,10 @@ struct Known {
 struct Made {
     of: FunId,
     body: Body,
-    does: Effect,
+    does: Option<Effect>,
     small: Option<Counts>,
+    // Whether it is another than it was.
+    other: Bool,
 }
 
 // `start` is where the program does, for one that is no library.
@@ -173,22 +181,25 @@ fn all(m: &mut Mir, start: Option<FunId>, sizes: Sizes) with
         };
         for x in &made {
             x.body.write(m, x.of);
-            known.effects.set(x.of, x.does);
+            if let Some(d) = x.does { known.effects.set(x.of, d) };
             known.small[x.of.index()] = x.small
         }
     };
     // One whose every call has its code in its place is no more.
     emptied(m, start);
-    // Those that were taken in were kept as they are read best.
-    let p = Passes::new(m);
-    for n in 0..m.funs.len() {
-        let f = FunId(n.wrap::<u32>());
-        let fun = *m.funs.at(f);
-        if known.small[n].is_none() || fun.code.len == 0 { continue };
-        p.a.read(m, fun);
-        let longer = p.finish(fun, &known.effects, known.sizes.longer);
-        if p.end() || longer { p.a.write(m, f) }
-    }
+    let gained = given(m);
+    fixed(m, &mut gained);
+    // Those that are taken in are so as they are read best; what is left is made longer, and all at
+    // once.
+    let left: Buf<FunId> = Buf::new();
+    for (n, f) in m.funs.enumerate() { if 1 < f.code.len { left.push(n) } };
+    // What the others hold of the program's constants is no longer all.
+    let idle: Mutex<Buf<Passes>> = mutex(Buf::new());
+    let made = {
+        let (m, known) = (&*m, &known);
+        made_of(m, &left, &idle, |p, f| p.longer(m, known, f, gained.contains(f)))
+    };
+    for x in &made { if x.other { x.body.write(m, x.of) } }
 }
 
 // What `by` makes of each of `funs`, in their order. `idle`: what no thread is at work with.
@@ -217,7 +228,7 @@ impl Passes {
             inline: Inline::new(),
             order: Order::new(),
             turns: Turns::new(),
-            stand: Stand::new(),
+            stand: Stand::new(m),
             fields: Fields::new(),
             simplify: Simplify::new(m),
             dead: Dead::new(),
@@ -228,6 +239,8 @@ impl Passes {
             blocks: Blocks::new(),
             wide: Wide::new(),
             recur: Recur::new(),
+            sure: Sure::new(),
+            signed: m.signed,
             twice: Twice::new(),
             whole: Whole::new(),
             numbers: Numbers::new(),
@@ -268,28 +281,51 @@ impl Passes {
         } else {
             None
         };
-        let does = known.effects.read(&self.a, &mut self.past);
-        if small.is_none() {
-            let _ = self.finish(fun, &known.effects, known.sizes.longer);
-            let _ = self.end();
+        let does = Some(known.effects.read(&self.a, &mut self.past));
+        Made { of: f, does, body: self.a.clone(), small, other: true }
+    }
+
+    // `f`, which nothing takes in any more, made longer where that is sooner done; made shorter first,
+    // where it has `gained`: it knows more of what it is handed.
+    fn longer(&mut self, m: &Mir, known: &Known, f: FunId, gained: Bool) -> Made with Alloc, Panic {
+        let fun = *m.funs.at(f);
+        self.a.read(m, fun);
+        if gained {
+            let was = self.a.code.len();
+            self.shorten(fun, 0, &known.effects, true);
+            // What a branch that is gone chose, a table or a way, was one of two till then.
+            let less = self.a.code.len() * 8 < was * 7;
+            if less || self.a.code.iter().any(|i| *i is Copy(_, Val::Global(_), _)) {
+                self.shorten(fun, 0, &known.effects, true)
+            }
         };
-        Made { of: f, does, body: self.a.clone(), small }
+        let longer = self.finish(fun, &known.effects, known.sizes.longer);
+        let other = self.end() || longer || gained;
+        let body = if other { self.a.clone() } else { Body::new() };
+        Made { of: f, does: None, body, small: None, other }
     }
 
     // Does to the body in `a` what is left once nothing more is asked of it; whether anything was.
     fn end(&mut self) -> Bool with Alloc, Panic {
+        // What was found dead may have been all that a block had but its jump.
+        let hollow = is_hollow(&self.a.code);
+        if hollow {
+            let _ = self.order.write(&mut self.a, &mut self.b);
+            swap(&mut self.a, &mut self.b)
+        };
         let does = last(&self.a, &mut self.b);
         if does { swap(&mut self.a, &mut self.b) };
         let shares = apart(&self.a, &mut self.b);
         if shares { swap(&mut self.a, &mut self.b) };
         let long = self.numbers.write(&self.a, &mut self.b);
         if long { swap(&mut self.a, &mut self.b) };
-        let bits = bits(&self.a, &mut self.b, &mut self.blocks);
+        let some = masked(&self.a);
+        let bits = some && bits(&self.a, &mut self.b, &mut self.blocks);
         if bits { swap(&mut self.a, &mut self.b) };
-        let turns = masks(&mut self.a);
+        let turns = some && masks(&mut self.a);
         let asks = self.asked.write(&self.a, &mut self.b);
         if asks { swap(&mut self.a, &mut self.b) };
-        does || shares || long || bits || turns || asks
+        hollow || does || shares || long || bits || turns || asks
     }
 
     // Does to the body in `a`, the function `of`'s, what is for one that no other takes in, and with
@@ -310,18 +346,34 @@ impl Passes {
 
     // What `finish` does to one with loops.
     fn loops(&mut self, of: Fun, calls: &Effects, longer: Bool) -> Bool with Alloc, Panic {
-        let does = self.lift(of, calls);
+        // What had no place in one of vectors was shortened away since a slot was last taken apart.
+        let vectors = self.a.code.iter().any(|i| *i is Load(_, Rep::Vector(Lane::Int, _, _), _, _));
+        let does = vectors && self.fields.write(&self.a, &mut self.b, true);
+        if does { self.again(of, calls) };
+        does |= self.lift(of, calls);
+        // One that then only counts is done at once.
+        if summed(&mut self.a) {
+            does = true;
+            self.dead.sweep(&mut self.a);
+            self.blocks.read(&self.a)
+        };
         if self.either.write(&self.a, &mut self.b, &mut self.blocks) {
             does = true;
-            self.anew(of, calls)
+            if self.either.tells { self.anew(of, calls) } else { self.ordered() }
         };
         if !longer { return does };
         if self.ahead.write(&self.a, &mut self.b, &mut self.blocks) {
             does = true;
             self.anew(of, calls)
         };
+        if self.sure.write(&self.a, &mut self.b, &self.blocks) {
+            does = true;
+            self.anew(of, calls)
+        };
         if self.wide.write(&self.a, &mut self.b, &mut self.blocks, of) {
             does = true;
+            // Its comparisons are new ones.
+            if self.signed && turned(&self.b, &mut self.a) { swap(&mut self.a, &mut self.b) };
             self.anew(of, calls)
         };
         if self.recur.write(&self.a, &mut self.b, &mut self.blocks) {
@@ -338,14 +390,15 @@ impl Passes {
         if self.twice.write(&self.a, &mut self.b, &mut self.blocks) {
             does = true;
             // Nothing else comes to be known, and the rest was made shorter as it was written.
-            if self.twice.tells {
-                self.anew(of, calls)
-            } else {
-                let _ = self.order.write(&mut self.b, &mut self.a);
-                self.blocks.read(&self.a)
-            }
+            if self.twice.tells { self.anew(of, calls) } else { self.ordered() }
         };
         does
+    }
+
+    // Has the body in `b` in `a`, in order.
+    fn ordered(&mut self) with Alloc, Panic {
+        let _ = self.order.write(&mut self.b, &mut self.a);
+        self.blocks.read(&self.a)
     }
 
     // Has what each turn of a loop has the same be made before it, where that was not known sooner.
@@ -360,11 +413,6 @@ impl Passes {
         if !enters && !keeps { return false };
         swap(&mut self.a, &mut self.b);
         self.again(of, calls);
-        // One that then only counts is done at once.
-        if keeps && summed(&mut self.a) {
-            self.dead.sweep(&mut self.a);
-            self.blocks.read(&self.a)
-        };
         true
     }
 
@@ -394,19 +442,31 @@ impl Passes {
     fn shorten(&mut self, of: Fun, most: usize, calls: &Effects, loops: Bool) with Alloc, Panic {
         if self.stand.write(&self.a, &mut self.b, calls, of) { swap(&mut self.a, &mut self.b) };
         if self.fields.write(&self.a, &mut self.b, false) { swap(&mut self.a, &mut self.b) };
-        if loops && self.turns.write(&self.a, &mut self.b) { swap(&mut self.a, &mut self.b) };
-        self.simplify.write(&self.a, &mut self.b, calls, of);
+        if loops && !self.turns.write(&self.a, &mut self.b) {
+            self.simplify.write_of(&self.a, &mut self.turns.blocks, &mut self.b, calls, of)
+        } else {
+            if loops { swap(&mut self.a, &mut self.b) };
+            self.simplify.write(&self.a, &mut self.b, calls, of)
+        };
         let _ = self.order.write(&mut self.b, &mut self.a);
         self.dead.sweep(&mut self.a);
         // What is known now may have been the last that had a slot in memory: once more is enough
         // for all but a few.
         if loops && self.fields.write(&self.a, &mut self.b, true) { self.shorter(of, calls) };
-        if summed(&mut self.a) { self.dead.sweep(&mut self.a) };
+        if loops && summed(&mut self.a) { self.dead.sweep(&mut self.a) };
         if self.a.cost() <= most {
             self.dead.pack(&self.a, &mut self.b);
             swap(&mut self.a, &mut self.b)
         }
     }
+}
+
+// Whether a block of `code` past the first only jumps on.
+fn is_hollow(code: &[Inst]) -> Bool with Panic {
+    for k in 1..code.len() {
+        if code[k] is Inst::Jump(_) && code[k - 1] is Inst::Label(_) { return true }
+    };
+    false
 }
 
 // The functions that have code, each in a turn after those of what it calls but where they call each

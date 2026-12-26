@@ -5,7 +5,7 @@ use std::cmp::{min};
 use native::mir::{Bin, Inst, Label, Reg, Rep, Slot, Test, Val, written};
 use opt::fold::{constant};
 use opt::ranges::{Range};
-use opt::body::{Body, each_operand, redirect};
+use opt::body::{Body, each_operand};
 
 // A variable such a loop steps: what it held, and what it holds then.
 struct Step: forget copy {
@@ -89,7 +89,7 @@ fn count(a: &Body, h: usize, head: Label) -> Option<Count> with Alloc, Panic {
     let (op, rep, v, until) = goes?;
     // Nothing but what steps them, all of them held alike, and what the end is compared to stays.
     if end - h != 3 * steps.len() + 2 || is_written(&a.code[h..end], until) { return None };
-    for k in h + 1..end { if let Load(_, r, _, _) = a.code[k] { if r != rep { return None } } };
+    for k in h + 1..end { if let Load(_, r, _, _) = a.code[k] && r != rep { return None } };
     let first = (steps.iter().position(|s| Val::Reg(s.is) == v))?;
     if !(steps[first].op is Bin::Add) { return None };
     steps.swap(0, first);
@@ -100,6 +100,7 @@ fn count(a: &Body, h: usize, head: Label) -> Option<Count> with Alloc, Panic {
 // it and 1.
 fn stepped(code: &[Inst], was: Reg, slot: Slot, rep: Rep) -> Option<(Reg, Bin)> {
     let made: Option<(Reg, Bin)> = None;
+    let is_kept = false;
     for i in code {
         match *i {
             Inst::Bin(d, o, r, Val::Reg(v), Val::Bits(1)) if v == was && r == rep => {
@@ -112,12 +113,14 @@ fn stepped(code: &[Inst], was: Reg, slot: Slot, rep: Rep) -> Option<(Reg, Bin)> 
                 made = Some((d, op))
             },
             Store(r, v, Val::Slot(s), _) if s == slot => {
-                if r != rep || v != Val::Reg(made?.0) { return None }
+                if r != rep || v != Val::Reg(made?.0) { return None };
+                is_kept = true
             },
             _ => (),
         }
     }
-    made
+    // What is one more than a variable may go to another.
+    if is_kept { made } else { None }
 }
 
 fn is_written(code: &[Inst], v: Val) -> Bool {
@@ -164,14 +167,13 @@ fn is_entered_below(a: &Body, head: Label, c: &Count) -> Bool with Panic {
 fn from_where(a: &Body, l: Label, but: usize) -> Option<usize> with Panic {
     let from: Option<usize> = None;
     for k in 0..a.code.len() {
-        if k == but || a.code[k] is Inst::Label(_) { continue };
-        let (goes, i) = (false, a.code[k]);
-        if let Switch(_, _, run, _) = i { goes = run.of(&a.cases).iter().any(|c| c.to == l) };
-        redirect(&mut i, |to| {
-            goes |= to == l;
-            to
-        });
-        if !goes { continue };
+        let goes = match a.code[k] {
+            Jump(x) => x == l,
+            Branch(_, x, y) | Unwinds(_, x, y) => x == l || y == l,
+            Switch(_, _, run, x) => x == l || run.of(&a.cases).iter().any(|c| c.to == l),
+            _ => false,
+        };
+        if !goes || k == but { continue };
         if from.is_some() { return None };
         from = Some(k)
     };

@@ -8,7 +8,7 @@ use opt::blocks::{Blocks};
 use opt::body::{Body, is_pure, is_scalar};
 use opt::keep::{is_quiet};
 
-// How many instructions the two ways may have together, and variables they may set.
+// How many instructions the two ways of a loop may have together, and variables they may set.
 const LONG: usize = 4;
 const SET: usize = 3;
 // And of those, how many a choice is made for: where both ways set one alike there is none.
@@ -29,14 +29,23 @@ pub struct Either {
     gone: Buf<Bool>,
     // Whether each loop does nothing but compute, load and store.
     quiet: Buf<Bool>,
+    // Whether what was written last has more in it that can be known sooner: a loop's.
+    pub tells: Bool,
 }
 
 impl Either {
     pub fn new() -> Either with Alloc {
-        Either { blocks: Blocks::new(), sets: Buf::new(), gone: Buf::new(), quiet: Buf::new() }
+        Either {
+            blocks: Blocks::new(),
+            sets: Buf::new(),
+            gone: Buf::new(),
+            quiet: Buf::new(),
+            tells: false,
+        }
     }
 
-    // Writes `a`, which is in order, to `to` with such choices of its loops made so; `false` where
+    // Writes `a`, which is in order and has a loop, to `to` with such choices made so, those of no loop
+    // that only computes where neither way does more than set variables; `false` where
     // there is none and nothing is written.
     pub fn write(&mut self, a: &Body, to: &mut Body, all: &mut Blocks) -> Bool with Alloc, Panic {
         if all.loops.is_empty() || !all.plain { return false };
@@ -49,18 +58,16 @@ impl Either {
     fn does(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
         self.quiet.clear();
         for &l in &self.blocks.loops { self.quiet.push(is_quiet(a, &self.blocks, l)) };
-        if !self.quiet.contains(&true) { return false };
+        self.tells = false;
         self.gone.clear();
         self.gone.resize(self.blocks.count(), false);
         let (some, row) = (false, 0usize);
         for b in 0..self.blocks.count() {
             if self.gone[b] { continue };
             let end = self.blocks.end(b) - 1;
-            let found = if self.blocks.loop_of(b).is_some_and(|l| self.quiet[l]) {
-                self.find(a, end)
-            } else {
-                None
-            };
+            let quiet = self.blocks.loop_of(b).is_some_and(|l| self.quiet[l]);
+            let found = self.find(a, end, quiet);
+            self.tells |= quiet && found.is_some();
             if found.is_some() && !some {
                 some = true;
                 to.starts_as(a);
@@ -71,7 +78,7 @@ impl Either {
             };
             if !some { continue };
             // What the choice is by is asked right before it is made, after what both ways compute.
-            let asks = found.is_some() && a.code[end - 1] is Inst::Test(_, _, _, _, _);
+            let asks = found.is_some() && 0 < end && a.code[end - 1] is Inst::Test(_, _, _, _, _);
             for k in self.blocks.start(b)..end {
                 to.follow(&a.places, &mut row, k);
                 if asks && k + 1 == end { continue };
@@ -104,10 +111,12 @@ impl Either {
     }
 
     // The ways from the branch at `end`, those that are blocks of their own, and where both go.
-    fn find(&mut self, a: &Body, end: usize) -> Option<(Option<usize>, Option<usize>, usize)> with
-        Alloc,
-        Panic,
-    {
+    // Of a `quiet` loop they may compute something, and set an address.
+    fn find(&mut self, a: &Body, end: usize, quiet: Bool) -> Option<(
+        Option<usize>,
+        Option<usize>,
+        usize,
+    )> with Alloc, Panic {
         let Branch(_, x, y) = a.code[end] else { return None };
         let (x, y) = (self.blocks.block(x), self.blocks.block(y));
         if x == y { return None };
@@ -130,7 +139,8 @@ impl Either {
             for i in &a.code[self.blocks.start(w) + 1..self.blocks.end(w) - 1] {
                 match *i {
                     // One of floats is a jump all the same.
-                    Store(rep, v, Val::Slot(slot), _) if is_scalar(rep) && !(rep is F32 | F64) => {
+                    Store(rep, v, Val::Slot(slot), _) if rep is I1 | I8 | I16 | I32 | I64
+                        || quiet && is_scalar(rep) && !(rep is F32 | F64) => {
                         let n = self.sets.iter().position(|s| s.slot == slot) ?? {
                             self.sets.push(Set { slot, rep, yes: None, no: None });
                             self.sets.len() - 1
@@ -161,7 +171,8 @@ impl Either {
                 }
             }
         };
-        if LONG < cost || SET < self.sets.len() || self.sets.is_empty() { return None };
+        let most = if quiet { LONG } else { 0 };
+        if most < cost || SET < self.sets.len() || self.sets.is_empty() { return None };
         for s in &self.sets { if !self.blocks.is_variable(s.slot, s.rep) { return None } };
         let chosen = self.sets.iter().filter(|s| !is_same(a, s.yes, s.no)).count();
         if CHOSEN < chosen { return None };

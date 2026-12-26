@@ -7,6 +7,7 @@
 // written once for each number it starts with. Where that ends, soon, and no way leads back, all of
 // it takes the place of the loop, whatever loops of the same count are in it.
 use std::buf::{Buf};
+use std::cmp::{min};
 use native::mir::{Bin, Case, Cast, Inst, Label, Reg, Rep, Run, Slot, Val, written};
 use opt::blocks::{Blocks, Loop};
 use opt::body::{Body, each_operand, operands, redirect, rename, replace_each, with_operands};
@@ -106,7 +107,7 @@ impl Whole {
                 let (x, y) = written(i);
                 for r in [x, y] {
                     let r = r ?? continue;
-                    self.by[usize::from(r.0)] = (b.wrap::<u32>(), n);
+                    self.by[r.0] = (b.wrap::<u32>(), n);
                     n += 1
                 }
             }
@@ -171,7 +172,13 @@ impl Whole {
     fn begins(&self, a: &Body, l: Loop) -> Option<Turning> with Panic {
         let (slot, rep, by, to) = self.counts(a, l)?;
         let from = entered(a, &self.blocks, l, slot, rep)?;
-        if by != 0 && from < to && TIMES.wrap::<u64>() < (to - from) / by { return None };
+        if by != 0 && from < to {
+            let turns = (to - from) / by;
+            // One of one block is as long as its turns are together.
+            let one = l.head == l.last;
+            let len = if one { self.blocks.end(l.last) - self.blocks.start(l.head) } else { 1 };
+            if min(TIMES, LONG / len).wrap::<u64>() < turns { return None }
+        };
         if self.blocks.is_variable(slot, rep) { Some(Turning { slot, rep, from }) } else { None }
     }
 
@@ -231,7 +238,7 @@ impl Whole {
     // The number `v` is in state `k`, if that is known.
     fn number(&self, v: Val, r: Rep, k: usize) -> Option<u64> with Panic {
         let Val::Reg(d) = v else { return constant(v, r) };
-        let (block, _) = self.by[usize::from(d.0)];
+        let (block, _) = self.by[d.0];
         let k = k;
         while k != NONE {
             if self.states[k].block == usize::from(block) {
@@ -345,7 +352,7 @@ impl Whole {
                     i,
                     &a.args,
                     |v| if let Val::Reg(r) = v {
-                        if l.head <= usize::from(self.by[usize::from(r.0)].0) <= l.last {
+                        if l.head <= usize::from(self.by[r.0].0) <= l.last {
                             sound = sound && self.writer(r, k).is_some()
                         }
                     },
@@ -362,7 +369,7 @@ impl Whole {
                 i,
                 &a.args,
                 |v| if let Val::Reg(r) = v {
-                    seen |= l.head <= usize::from(self.by[usize::from(r.0)].0) <= l.last
+                    seen |= l.head <= usize::from(self.by[r.0].0) <= l.last
                 },
             )
         };
@@ -387,7 +394,7 @@ impl Whole {
 
     // The state that wrote `r` for state `k`, which every way there goes through.
     fn writer(&self, r: Reg, k: usize) -> Option<usize> with Panic {
-        let (block, _) = self.by[usize::from(r.0)];
+        let (block, _) = self.by[r.0];
         let k = k;
         while k != NONE {
             if self.states[k].block == usize::from(block) { return Some(k) };
@@ -466,7 +473,7 @@ impl Whole {
     fn name(&self, r: Reg, k: usize) -> Reg with Panic {
         let first = self.states[k].regs;
         if first == NONE { return r };
-        Reg(first.wrap::<u32>() + self.by[usize::from(r.0)].1)
+        Reg(first.wrap::<u32>() + self.by[r.0].1)
     }
 
     fn value(&self, v: Val, k: usize) -> Val with Panic {
@@ -513,7 +520,7 @@ fn held(a: &Body, all: &Blocks, b: usize, slot: Slot, r: Rep) -> Option<u64> wit
     let b = b;
     for _ in 0..8 {
         for i in a.code[all.start(b)..all.end(b)].iter().rev() {
-            if let Store(_, v, p, _) = *i { if p == Val::Slot(slot) { return constant(v, r) } }
+            if let Store(_, v, p, _) = *i && p == Val::Slot(slot) { return constant(v, r) }
         };
         if b == 0 || !all.is_lone(b) { return None };
         b = all.above(b)

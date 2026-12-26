@@ -23,28 +23,36 @@ impl Asked {
     pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
         self.by.clear();
         self.by.resize(usize::from(a.regs), (NONE, 0));
-        let block = 0u32;
+        let (block, asks) = (0u32, false);
         for i in &a.code, k in 1usize.. {
             if *i is Inst::Label(_) { block += 1 };
             let Inst::Test(d, _, r, _, _) = *i else { continue };
             if r is Rep::Vector(_, _, _) { continue };
             // The last of its block but for the branch.
-            if let Branch(Val::Reg(c), _, _) = a.code[k] {
-                if c == d { self.by[usize::from(d.0)] = ((k - 1).wrap::<u32>(), block) }
+            if let Branch(Val::Reg(c), _, _) = a.code[k] && c == d {
+                self.by[d.0] = ((k - 1).wrap::<u32>(), block);
+                asks = true
             }
         };
+        if !asks { return false };
         block = 0;
         let some = false;
+        let reads = |v: Val| if let Val::Reg(r) = v {
+            let (k, b) = self.by[r.0];
+            some |= k != NONE && b != block
+        };
         for i in &a.code {
-            if *i is Inst::Label(_) { block += 1 };
-            each_operand(
-                i,
-                &a.args,
-                |v| if let Val::Reg(r) = v {
-                    let (k, b) = self.by[usize::from(r.0)];
-                    some |= k != NONE && b != block
+            // Most are one of the first of these; an address or what is in memory is no comparison.
+            match *i {
+                Inst::Label(_) => block += 1,
+                Jump(_) | Load(_, _, _, _) | Within(_, _, Val::Bits(_), _) => (),
+                Store(_, v, _, _) | Branch(v, _, _) => reads(v),
+                Inst::Bin(_, _, _, x, y) | Inst::Test(_, _, _, x, y) => {
+                    reads(x);
+                    reads(y)
                 },
-            )
+                _ => each_operand(i, &a.args, reads),
+            }
         };
         if !some { return false };
         to.starts_as(a);
@@ -62,9 +70,9 @@ impl Asked {
                 &i,
                 &a.args,
                 |v| if let Val::Reg(r) = v {
-                    let (at, b) = self.by[usize::from(r.0)];
+                    let (at, b) = self.by[r.0];
                     if at == NONE || b == block || self.now.iter().any(|n| n.0 == r) { return };
-                    let Inst::Test(_, o, rep, x, y) = a.code[usize::from(at)] else { return };
+                    let Inst::Test(_, o, rep, x, y) = a.code[at] else { return };
                     let d = to.reg();
                     to.put(Inst::Test(d, o, rep, x, y));
                     self.now.push((r, d))

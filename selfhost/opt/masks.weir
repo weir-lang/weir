@@ -10,10 +10,75 @@ use opt::body::{Body, each_operand};
 // How many choices are looked at, for each operand asks about all.
 const MOST: usize = 32;
 
+// Whether `a` has masks at all: what compares lanes, or asks of a mask that came another way.
+pub fn masked(a: &Body) -> Bool {
+    a.code.iter().any(
+        |i| match *i {
+            Inst::Test(_, _, r, _, _) | Inst::Cast(_, _, r, _, _) | Inst::Un(_, _, r, _) => {
+                r is Rep::Vector(_, _, _)
+            },
+            Inst::Select(_, r, _, _, _) => r is Rep::Vector(Lane::Int, _, _)
+                | Rep::Vector(Lane::Real, _, _),
+            _ => false,
+        },
+    )
+}
+
 // Whether something was turned over in `a`.
 pub fn masks(a: &mut Body) -> Bool with Alloc, Panic {
     let some = opposite(a);
-    counted(a) || some
+    let joins = joined(a);
+    counted(a) || joins || some
+}
+
+// Whether of two masks that say which bytes have their highest bit, and are read for either alone, one
+// is made of either's bytes: that is one comparison less.
+fn joined(a: &mut Body) -> Bool with Panic {
+    if !a.code.iter().any(|i| *i is Inst::Bin(_, Bin::Or, Rep::Vector(Lane::Truth, _, 8), _, _)) {
+        return false
+    };
+    let some = false;
+    for k in 0..a.code.len() {
+        let Inst::Bin(d, Bin::Or, Rep::Vector(Lane::Truth, n, 8), Val::Reg(x), Val::Reg(y)) = a.code[k] else {
+            continue
+        };
+        let (Some((p, high, v)), Some((q, _, w))) = (signs(a, x, k), signs(a, y, k)) else {
+            continue
+        };
+        if p == q || used(a, x) != 1 || used(a, y) != 1 { continue };
+        // The later of the two is where both are known; nothing reads the other then.
+        let (late, r) = if p < q { (q, y) } else { (p, x) };
+        a.code[late] = Inst::Bin(r, Bin::Or, Rep::Vector(Lane::Int, n, 8), v, w);
+        a.code[k] = Inst::Test(d, LeU, Rep::Vector(Lane::Int, n, 8), high, Val::Reg(r));
+        some = true
+    };
+    some
+}
+
+// Where before `k` the mask `d` is made of the highest bits of bytes, what they are compared with, and
+// the bytes.
+fn signs(a: &Body, d: Reg, k: usize) -> Option<(usize, Val, Val)> with Panic {
+    for at in (k.saturating_sub(MOST)..k).iter().rev() {
+        let Inst::Test(r, o, Rep::Vector(Lane::Int, _, 8), h, v) = a.code[at] else { continue };
+        if r != d { continue };
+        let Val::Reg(s) = h else { return None };
+        let high = a.code.iter().any(
+            |i| if let Inst::Un(e, Splat, _, Val::Bits(n)) = *i {
+                e == s && n & 255 == 128
+            } else {
+                false
+            },
+        );
+        return if o is LeU && high { Some((at, h, v)) } else { None }
+    };
+    None
+}
+
+// How often `d` is read.
+fn used(a: &Body, d: Reg) -> usize with Panic {
+    let n = 0usize;
+    for i in &a.code { each_operand(i, &a.args, |v| if v == Val::Reg(d) { n += 1 }) };
+    n
 }
 
 // Writes `a` to `to` with each question whether a mask holds anywhere asked of the mask's bits, where
@@ -35,7 +100,7 @@ pub fn bits(a: &Body, to: &mut Body, all: &mut Blocks) -> Bool with Alloc, Panic
         }
     };
     if asked.is_empty() { return false };
-    all.read(a);
+    all.outline(a);
     asked.retain(|x| all.is_over(all.holding(x.0), all.holding(x.1)));
     if asked.is_empty() { return false };
     to.starts_as(a);
@@ -59,7 +124,7 @@ fn opposite(a: &mut Body) -> Bool with Alloc, Panic {
         let Inst::Test(d, _, _, _, _) = *i else { continue };
         if !(turned(*i) is Some(_)) { continue };
         if turns.is_empty() { turns.resize(usize::from(a.regs), false) };
-        turns[usize::from(d.0)] = true
+        turns[d.0] = true
     };
     if turns.is_empty() { return false };
     for i in &a.code {
@@ -68,16 +133,16 @@ fn opposite(a: &mut Body) -> Bool with Alloc, Panic {
             Inst::Select(d, r, _, x, y) => Inst::Select(d, r, Val::Undef, x, y),
             i => i,
         };
-        each_operand(&left, &a.args, |v| if let Val::Reg(r) = v { turns[usize::from(r.0)] = false })
+        each_operand(&left, &a.args, |v| if let Val::Reg(r) = v { turns[r.0] = false })
     };
     let some = false;
     for i in &mut a.code {
         match *i {
-            Inst::Test(d, _, _, _, _) if turns[usize::from(d.0)] => {
+            Inst::Test(d, _, _, _, _) if turns[d.0] => {
                 *i = turned(*i) ?? *i;
                 some = true
             },
-            Inst::Select(d, r, Val::Reg(c), x, y) if turns[usize::from(c.0)] => {
+            Inst::Select(d, r, Val::Reg(c), x, y) if turns[c.0] => {
                 *i = Inst::Select(d, r, Val::Reg(c), y, x)
             },
             _ => (),

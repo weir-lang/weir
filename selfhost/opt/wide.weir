@@ -11,13 +11,16 @@ use std::cmp::{max};
 use native::cpu::{Feature, Features};
 use native::mir::{Bin, Cast, Fun, Inst, Label, Lane, Reg, Rep, Slot, Test, Un, Val, bytes, vector};
 use native::mir::{written};
-use opt::blocks::{Blocks};
-use opt::body::{Body, each_operand, redirect, rename, replace_each};
+use opt::blocks::{Blocks, lead};
+use opt::body::{Body, each_operand, rename, replace_each};
 use opt::fold::{width};
+use opt::whole::{entered};
 
 // The most instructions of a loop, and pairs of rows that are asked about.
 const LONG: usize = 48;
 const ASKED: usize = 3;
+const SHORT: u64 = 7;
+const MANY: u64 = 256;
 
 const NONE: usize = 0xFFFF_FFFF;
 
@@ -47,7 +50,17 @@ struct Var: forget copy {
     // Of one that the elements come to: how, and the vector's slot; that too of one whose numbers are
     // wanted for each element.
     op: Bin,
-    wide: Option<Slot>,
+    wide: [Option<Slot>; 2],
+}
+
+// Numbers wanted for each element: which value of the loop, held as `rep`, by how much each is past the
+// last, and the vector that has those of the turn, which the next one's are `turn` past.
+struct Counted: forget copy {
+    of: Val,
+    rep: Rep,
+    slot: Slot,
+    now: Val,
+    by: Val,
 }
 
 // A row of elements: the address of the first, how large each is, and whether it is stored to.
@@ -81,6 +94,9 @@ pub struct Wide {
     many: Buf<Val>,
     // Vectors of one value, made before the loop.
     splats: Buf<(Val, Rep, Val)>,
+    // What each register is as the turns start, and the numbers that are kept from turn to turn.
+    first: Buf<Val>,
+    numbers: Buf<Counted>,
     before: Buf<Inst>,
     inside: Buf<Inst>,
 }
@@ -96,6 +112,8 @@ impl Wide {
             one: Buf::new(),
             many: Buf::new(),
             splats: Buf::new(),
+            first: Buf::new(),
+            numbers: Buf::new(),
             before: Buf::new(),
             inside: Buf::new(),
         }
@@ -119,21 +137,21 @@ impl Wide {
         self.by.resize(usize::from(a.regs), NONE);
         for i in &a.code, k in 0usize.. {
             let (x, y) = written(i);
-            if let Some(r) = x { self.by[usize::from(r.0)] = k };
-            if let Some(r) = y { self.by[usize::from(r.0)] = k }
+            if let Some(r) = x { self.by[r.0] = k };
+            if let Some(r) = y { self.by[r.0] = k }
         };
         let some = false;
         for k in 0..self.blocks.loops.len() {
             let l = self.blocks.loops[k];
             if l.head != l.last { continue };
             let Some(l) = self.find(a, l.head) else { continue };
-            let Some((n, exact)) = self.count(a, l, f.features) else { continue };
+            let Some((n, twice, exact)) = self.count(a, l, f.features) else { continue };
             if !some {
                 to.starts_as(a);
                 self.take(a, to);
                 some = true
             };
-            self.widen(a, to, l, n, exact)
+            self.widen(a, to, l, (n, twice), exact)
         }
         some
     }
@@ -154,7 +172,7 @@ impl Wide {
 
     fn made(&self, l: Found, v: Val) -> Option<usize> with Panic {
         let Val::Reg(r) = v else { return None };
-        let k = self.by[usize::from(r.0)];
+        let k = self.by[r.0];
         if Wide::is_in(l, k) { Some(k) } else { None }
     }
 
@@ -193,7 +211,7 @@ impl Wide {
                             store: None,
                             is: Fixed,
                             op: Bin::Add,
-                            wide: None,
+                            wide: [None; 2],
                         })
                     }
                 },
@@ -242,7 +260,10 @@ impl Wide {
 
     // Finds what each instruction of `l` comes to; how many elements to do at once, and whether they
     // may be all there are.
-    fn count(&mut self, a: &Body, l: Found, f: Features) -> Option<(u64, Bool)> with Alloc, Panic {
+    fn count(&mut self, a: &Body, l: Found, f: Features) -> Option<(u64, Bool, Bool)> with
+        Alloc,
+        Panic,
+    {
         self.is.clear();
         self.rows.clear();
         let (modern, large) = (f.has(Feature::Sse42), f.has(Feature::Avx2));
@@ -368,7 +389,17 @@ impl Wide {
             for m in bits_of(i) { if n * m < 32 && m != 0 { return None } }
         };
         self.apart()?;
-        Some((n, !self.is_seen(a, l)))
+        // A short one does two registers' elements at once: neither waits for the other.
+        let twice = one <= SHORT;
+        if let (Val::Bits(end), true) = (l.until, twice) {
+            // Of a few turns that are known, no more are to be left over by that.
+            let c = self.vars[l.count];
+            let of = self.blocks.loops.iter().find(|m| self.blocks.start(m.head) == l.start - 1);
+            let from = entered(a, &self.blocks, *of?, c.slot, c.rep) ?? 0;
+            let turns = end -% from;
+            twice = MANY < turns || turns % (2 * n) < n
+        };
+        Some((n, twice, !self.is_seen(a, l)))
     }
 
     // Notes that the loop goes over the elements of `size` bytes at `p`.
@@ -404,24 +435,22 @@ impl Wide {
 
     // Writes the loop `l` for `n` elements at once to `to`, which has the body `a`, and has what
     // enters `l` go there. `exact`: it may do all there are.
-    fn widen(&mut self, a: &Body, to: &mut Body, l: Found, n: u64, exact: Bool) with Alloc, Panic {
+    fn widen(&mut self, a: &Body, to: &mut Body, l: Found, by: (u64, Bool), exact: Bool) with
+        Alloc,
+        Panic,
+    {
+        let (n, twice) = by;
+        let parts: u64 = if twice { 2 } else { 1 };
         let head = a.label_at(l.start - 1);
         let (enter, ask, first, turn, done) = (to.label(), to.label(), to.label(), to.label(), to.label());
         let (from, end) = (l.start - 1, l.end);
-        for k in 0..to.code.len() {
-            if from <= k <= end { continue };
-            redirect(&mut to.code[k], |l| if l == head { enter } else { l });
-            if let Switch(_, _, run, _) = to.code[k] {
-                for c in &mut to.cases[run.at..run.at + run.len] {
-                    if c.to == head { c.to = enter }
-                }
-            }
-        };
+        lead(to, (from, end + 1), head, enter);
         self.one.clear();
         self.one.resize(l.end - l.start, Val::Undef);
         self.many.clear();
         self.many.resize(l.end - l.start, Val::Undef);
         self.splats.clear();
+        self.numbers.clear();
         self.before.clear();
         self.inside.clear();
         let row = a.places.partition_point(|&(k, _)| k <= l.start);
@@ -435,7 +464,9 @@ impl Wide {
         to.put(Load(now, c.rep, Val::Slot(c.slot), size));
         to.put(Inst::Test(some, l.test, c.rep, Val::Reg(now), l.until));
         to.put(Inst::Bin(left, Bin::Sub, c.rep, l.until, Val::Reg(now)));
-        to.put(Inst::Test(enough, LeU, c.rep, Val::Bits(2 * n), Val::Reg(left)));
+        // One turn at least, and one element after it where one is to be left.
+        let few = if twice && !exact { 2 * n + 1 } else { 2 * n };
+        to.put(Inst::Test(enough, LeU, c.rep, Val::Bits(few), Val::Reg(left)));
         to.put(Inst::Bin(both, Bin::And, I1, Val::Reg(some), Val::Reg(enough)));
         to.put(Branch(Val::Reg(both), ask, head));
 
@@ -471,7 +502,10 @@ impl Wide {
         to.put(if let Some(v) = apart { Branch(v, first, head) } else { Jump(first) });
 
         // The turns of many.
-        for k in l.start..l.end { self.each(a, to, l, n, k) };
+        self.first.clear();
+        self.first.extend_from_slice(&self.one);
+        for p in 0..parts { for k in l.start..l.end { self.each(a, to, l, (n, p), k) } };
+        let n = n * parts;
         to.put(Inst::Label(first));
         // At least one is left where what the loop wrote last is read.
         let most = if exact {
@@ -481,6 +515,14 @@ impl Wide {
         };
         let whole = bin(to, Bin::And, c.rep, most, Val::Bits(0 -% n));
         let last = bin(to, Bin::Add, c.rep, Val::Reg(now), whole);
+        for m in &self.numbers {
+            let by = bin(&mut *to, Bin::Mul, lane_of(m.rep), m.by, Val::Bits(n));
+            let d = to.reg();
+            self.before.push(Inst::Un(d, Splat, m.rep, by));
+            let is = to.reg();
+            self.inside.push(Inst::Bin(is, Bin::Add, m.rep, m.now, Val::Reg(d)));
+            self.inside.push(Store(m.rep, Val::Reg(is), Val::Slot(m.slot), bytes(m.rep)))
+        };
         for &i in &self.before { to.put(i) };
         to.put(Jump(turn));
         to.put(Inst::Label(turn));
@@ -504,18 +546,23 @@ impl Wide {
 
         to.put(Inst::Label(done));
         for v in &self.vars {
-            let (Sum, Some(s)) = (v.is, v.wide) else { continue };
+            let (Sum, [Some(s), other]) = (v.is, v.wide) else { continue };
             let (all, sum, was) = (to.reg(), to.reg(), to.reg());
-            let wide = width(v.rep).unwrap_or(64).wrap::<u32>();
-            let lanes = vector(Lane::Int, n.wrap::<u32>(), wide);
+            let lanes = lanes_of(v.rep, n / parts);
             to.put(Load(all, lanes, Val::Slot(s), bytes(lanes)));
+            let all = Val::Reg(all);
+            if let Some(s) = other {
+                let more = to.reg();
+                to.put(Load(more, lanes, Val::Slot(s), bytes(lanes)));
+                all = bin(to, v.op, lanes, all, Val::Reg(more))
+            };
             let o = match v.op {
                 Bin::Xor => ReduceXor,
                 Bin::Or => ReduceOr,
                 Bin::And => ReduceAnd,
                 _ => ReduceAdd,
             };
-            to.put(Inst::Un(sum, o, lanes, Val::Reg(all)));
+            to.put(Inst::Un(sum, o, lanes, all));
             to.put(Load(was, v.rep, Val::Slot(v.slot), bytes(v.rep)));
             let is = bin(to, v.op, v.rep, Val::Reg(was), Val::Reg(sum));
             to.put(Store(v.rep, is, Val::Slot(v.slot), bytes(v.rep)))
@@ -562,12 +609,16 @@ impl Wide {
     // What the variable `v`, which is stepped, is loaded as in the turns of many.
     fn one_now(&self, l: Found, v: Var) -> Val with Panic {
         let Some(r) = v.load else { return Val::Undef };
-        let k = self.by[usize::from(r.0)];
+        let k = self.by[r.0];
         self.one[k - l.start]
     }
 
-    // Writes instruction `k` for `n` elements.
-    fn each(&mut self, a: &Body, to: &mut Body, l: Found, n: u64, k: usize) with Alloc, Panic {
+    // Writes instruction `k` for `n` elements, those past `part` times so many.
+    fn each(&mut self, a: &Body, to: &mut Body, l: Found, of: (u64, u64), k: usize) with
+        Alloc,
+        Panic,
+    {
+        let (n, part) = of;
         let (i, at) = (a.code[k], k - l.start);
         let is = self.is[at];
         match i {
@@ -575,7 +626,7 @@ impl Wide {
                 let m = self.vars.iter().position(|v| v.slot == s) ?? return;
                 if !(is is Sum) {
                     // What is the same is as it was before; what is stepped is loaded each turn.
-                    if is is Fixed { return };
+                    if is is Fixed || part != 0 { return };
                     let d = to.reg();
                     self.inside.push(Load(d, r, Val::Slot(s), bytes(r)));
                     self.one[at] = Val::Reg(d);
@@ -584,7 +635,7 @@ impl Wide {
                 let v = self.vars[m];
                 let lanes = lanes_of(r, n);
                 let s = to.slot(bytes(lanes), bytes(lanes));
-                self.vars[m].wide = Some(s);
+                self.vars[m].wide[part.wrap::<usize>() & 1] = Some(s);
                 // What leaves the other as it is.
                 let none = Val::Bits(if v.op is Bin::And { u64::MAX } else { 0 });
                 let none = self.same(to, none, lanes);
@@ -596,23 +647,24 @@ impl Wide {
             Store(_, x, Val::Slot(s), _) => {
                 let m = self.vars.iter().position(|v| v.slot == s) ?? return;
                 let v = self.vars[m];
-                let (Sum, Some(w)) = (v.is, v.wide) else { return };
+                let (Sum, Some(w)) = (v.is, v.wide[part.wrap::<usize>() & 1]) else { return };
                 let lanes = lanes_of(v.rep, n);
-                let x = self.lanes(to, l, n, x, lanes);
+                let x = self.lanes(to, l, (n, part), x, lanes);
                 self.inside.push(Store(lanes, x, Val::Slot(w), bytes(lanes)))
             },
             Load(_, r, p, _) => {
+                let p = self.past(to, l, p, part * n * bytes(r));
                 let d = to.reg();
-                let p = self.at_first(l, p);
                 self.inside.push(Load(d, lanes_of(r, n), p, bytes(r)));
                 self.many[at] = Val::Reg(d)
             },
             Store(r, x, p, _) => {
                 let lanes = lanes_of(r, n);
-                let x = self.lanes(to, l, n, x, lanes);
-                self.inside.push(Store(lanes, x, self.at_first(l, p), bytes(r)))
+                let x = self.lanes(to, l, (n, part), x, lanes);
+                let p = self.past(to, l, p, part * n * bytes(r));
+                self.inside.push(Store(lanes, x, p, bytes(r)))
             },
-            _ if is is Fixed => (),
+            _ if is is Fixed || is is Steps(_) && part != 0 => (),
             _ if is is Steps(_) => {
                 // The first element's.
                 replace_each(&mut i, |v| self.at_first(l, v));
@@ -623,7 +675,7 @@ impl Wide {
             },
             Inst::Bin(_, o, r, x, y) => {
                 let lanes = lanes_of(r, n);
-                let x = self.lanes(to, l, n, x, lanes);
+                let x = self.lanes(to, l, (n, part), x, lanes);
                 let o = match o {
                     FitAddS | FitAddU => Bin::Add,
                     FitSubS | FitSubU => Bin::Sub,
@@ -636,17 +688,29 @@ impl Wide {
                         return
                     }
                 };
-                let y = self.lanes(to, l, n, y, lanes);
+                let y = self.lanes(to, l, (n, part), y, lanes);
                 self.many[at] = self.put(to, |d| Inst::Bin(d, o, lanes, x, y))
             },
             Inst::Test(_, o, r, x, y) => {
                 let lanes = lanes_of(r, n);
-                let (x, y) = (self.lanes(to, l, n, x, lanes), self.lanes(to, l, n, y, lanes));
+                let (x, y) = (self.lanes(to, l, (n, part), x, lanes), self.lanes(
+                    to,
+                    l,
+                    (n, part),
+                    y,
+                    lanes,
+                ));
                 self.many[at] = self.put(to, |d| Inst::Test(d, o, lanes, x, y))
             },
             Inst::Select(_, r, c, x, y) => {
                 let lanes = lanes_of(r, n);
-                let (x, y) = (self.lanes(to, l, n, x, lanes), self.lanes(to, l, n, y, lanes));
+                let (x, y) = (self.lanes(to, l, (n, part), x, lanes), self.lanes(
+                    to,
+                    l,
+                    (n, part),
+                    y,
+                    lanes,
+                ));
                 let c = self.many_of(l, c);
                 self.many[at] = self.put(to, |d| Inst::Select(d, lanes, c, x, y))
             },
@@ -676,6 +740,12 @@ impl Wide {
         }
     }
 
+    // The address `p` of the turn's first element, and `by` bytes past it.
+    fn past(&mut self, to: &mut Body, l: Found, p: Val, by: u64) -> Val with Alloc, Panic {
+        let p = self.at_first(l, p);
+        if by == 0 { p } else { self.put(to, |d| Inst::Offset(d, p, Val::Bits(by), 1)) }
+    }
+
     // Appends the instruction `f` makes for a new register to the turns; that.
     fn put<F: Fn(Reg) -> Inst>(&mut self, to: &mut Body, f: F) -> Val with F::E, Alloc, Panic {
         let d = to.reg();
@@ -688,12 +758,12 @@ impl Wide {
     }
 
     // `v` for each of `n` elements, held as `r`.
-    fn lanes(&mut self, to: &mut Body, l: Found, n: u64, v: Val, r: Rep) -> Val with Alloc, Panic {
+    fn lanes(&mut self, to: &mut Body, l: Found, n: (u64, u64), v: Val, r: Rep) -> Val with
+        Alloc,
+        Panic,
+    {
         match self.of(l, v) {
-            Fixed => {
-                let v = self.at_first(l, v);
-                self.same(to, v, r)
-            },
+            Fixed => { self.same(to, self.at_first(l, v), r) },
             Steps(by) => self.counted(to, l, n, v, Val::Bits(by), r),
             Grows(by) => self.counted(to, l, n, v, by, r),
             _ => self.many_of(l, v),
@@ -710,12 +780,39 @@ impl Wide {
     }
 
     // `v`, which grows by `by` each turn, for each of `n` elements.
-    fn counted(&mut self, to: &mut Body, l: Found, n: u64, v: Val, by: Val, r: Rep) -> Val with
+    fn counted(
+        &mut self,
+        to: &mut Body,
+        l: Found,
+        of: (u64, u64),
+        v: Val,
+        by: Val,
+        r: Rep,
+    ) -> Val with Alloc, Panic {
+        let (n, part) = of;
+        // The vector is there from the turn before, and a second part's are `n` more each.
+        let now = self.numbers.iter().find(|m| m.of == v && m.rep == r).map(|m| m.now) ?? {
+            let first = if let Some(k) = self.made(l, v) { self.first[k - l.start] } else { v };
+            let start = self.steps(to, n, first, by, r);
+            let slot = to.slot(bytes(r), bytes(r));
+            self.before.push(Store(r, start, Val::Slot(slot), bytes(r)));
+            let now = self.put(to, |d| Load(d, r, Val::Slot(slot), bytes(r)));
+            self.numbers.push(Counted { of: v, rep: r, slot, now, by });
+            now
+        };
+        if part == 0 { return now };
+        let e = lane_of(r);
+        let more = to.reg();
+        self.before.push(Inst::Bin(more, Bin::Mul, e, by, Val::Bits(n)));
+        let more = self.same(to, Val::Reg(more), r);
+        self.put(to, |d| Inst::Bin(d, Bin::Add, r, now, more))
+    }
+
+    // `first`, and `by` more in each of `n` lanes, made before the turns.
+    fn steps(&mut self, to: &mut Body, n: u64, first: Val, by: Val, r: Rep) -> Val with
         Alloc,
         Panic,
     {
-        let first = self.at_first(l, v);
-        let all = self.put(to, |d| Inst::Un(d, Splat, r, first));
         // Lane `k` is `k` times that past the first: made of a slot written before the turns.
         let e = lane_of(r);
         let s = to.slot(bytes(r), bytes(r));
@@ -733,9 +830,11 @@ impl Wide {
             self.before.push(Inst::Bin(d, Bin::Add, e, sum, by));
             sum = Val::Reg(d)
         };
-        let steps = to.reg();
+        let (all, steps, start) = (to.reg(), to.reg(), to.reg());
+        self.before.push(Inst::Un(all, Splat, r, first));
         self.before.push(Load(steps, r, Val::Slot(s), bytes(r)));
-        self.put(to, |d| Inst::Bin(d, Bin::Add, r, all, Val::Reg(steps)))
+        self.before.push(Inst::Bin(start, Bin::Add, r, Val::Reg(all), Val::Reg(steps)));
+        Val::Reg(start)
     }
 
     // `v` times the constant `by`, where that is soon said by shifts.

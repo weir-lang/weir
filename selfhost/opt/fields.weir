@@ -190,16 +190,17 @@ fn whole(bytes: u64) -> Rep {
         1 => Rep::I8,
         2 => Rep::I16,
         4 => Rep::I32,
-        WIDEST => Rep::Vector(Lane::Int, 16, 8),
+        16 => Rep::Vector(Lane::Int, 16, 8),
+        WIDEST => Rep::Vector(Lane::Int, 32, 8),
         _ => Rep::I64,
     }
 }
 
 // The bytes of a vector that is one field: one that a register holds.
-const WIDEST: u64 = 16;
+const WIDEST: u64 = 32;
 
 fn is_vector(r: Rep) -> Bool {
-    !(r is Rep::View | Rep::Memory) && bytes(r) == WIDEST
+    !(r is Rep::View | Rep::Memory) && (bytes(r) == 16 || bytes(r) == WIDEST)
 }
 
 impl Fields {
@@ -263,7 +264,7 @@ impl Fields {
     fn place(&self, v: Val) -> Option<Place> with Panic {
         match v {
             Val::Slot(s) => Some(Place { slot: usize::from(s.0), at: 0 }),
-            Val::Reg(r) => self.places[usize::from(r.0)],
+            Val::Reg(r) => self.places[r.0],
             _ => None,
         }
     }
@@ -308,10 +309,7 @@ impl Fields {
                     if let Some(q) = self.place(p) {
                         match k {
                             Val::Bits(n) if q.at +% n *% s <= a.slots[q.slot].size => {
-                                self.places[usize::from(d.0)] = Some(Place {
-                                    at: q.at +% n *% s,
-                                    ..q
-                                })
+                                self.places[d.0] = Some(Place { at: q.at +% n *% s, ..q })
                             },
                             _ => self.open[q.slot] = false,
                         }
@@ -322,7 +320,7 @@ impl Fields {
                     if r is Rep::Ptr | Rep::I64 | Rep::View {
                         let at = self.place(p);
                         let to = if r is Rep::Ptr { self.known(at) } else { None };
-                        self.places[usize::from(d.0)] = to;
+                        self.places[d.0] = to;
                         // An address that is read before it is known, or as a number.
                         if let (Some(q), None) = (at, to) { self.touch(q, bytes(r), true) }
                     };
@@ -344,6 +342,11 @@ impl Fields {
                     len,
                 ),
                 Fill(p, Val::Bits(_), Val::Bits(len)) => self.copy(a, p, None, len),
+                Inst::Label(_) | Jump(_) | Second(_, _) => (),
+                Inst::Bin(_, _, _, x, y) | Inst::Test(_, _, _, x, y) => {
+                    self.spoil(x);
+                    self.spoil(y)
+                },
                 _ => each_operand(i, &a.args, |v| self.spoil(v)),
             }
         }
@@ -354,7 +357,7 @@ impl Fields {
         let p = p?;
         let row = self.last[p.slot].0;
         while row != NONE {
-            let k = &self.kept[usize::from(row)];
+            let k = &self.kept[row];
             if k.at.at == p.at { return Some(k.to) };
             row = k.before
         };
@@ -402,7 +405,7 @@ impl Fields {
         let writes = 0u32;
         let row = self.last[p.slot].1;
         while row != NONE {
-            let t = &self.touches[usize::from(row)];
+            let t = &self.touches[row];
             if t.at < p.at + 8 && p.at < t.at +% t.len {
                 if t.is_read { return false };
                 writes += 1
@@ -483,7 +486,7 @@ impl Fields {
             while let Some(k) = f {
                 let g = self.seen[k];
                 f = g.next;
-                if self.open[s] && is_vector(g.rep) && !self.is_one(s, g.at, WIDEST) {
+                if self.open[s] && is_vector(g.rep) && !self.is_one(s, g.at, bytes(g.rep)) {
                     self.open[s] = false;
                     more = true
                 }
@@ -598,7 +601,7 @@ impl Fields {
                     continue
                 };
                 // By where it was cut alone, so the other side of a copy has the same.
-                let n = if self.is_vector_at(s, at) { WIDEST } else { 1 };
+                let n = max(self.vector_at(s, at), 1);
                 while n < 8 && at + n * 2 <= size && self.is_one(s, at, n * 2) { n *= 2 };
                 self.fields.push(Field { at, rep: self.kind(s, at, n), made: Slot(0) });
                 at += n
@@ -611,14 +614,15 @@ impl Fields {
         }
     }
 
-    fn is_vector_at(&self, s: usize, at: u64) -> Bool with Panic {
+    fn vector_at(&self, s: usize, at: u64) -> u64 with Panic {
+        let widest = 0u64;
         let f = self.first[s];
         while let Some(k) = f {
             let g = self.seen[k];
-            if g.at == at && is_vector(g.rep) { return true };
+            if g.at == at && is_vector(g.rep) { widest = max(widest, bytes(g.rep)) };
             f = g.next
         }
-        false
+        widest
     }
 
     // Whether the `n` bytes at `at` of slot `s` are named and not cut.
@@ -768,8 +772,7 @@ impl Fields {
             let v = if end == start + 1 {
                 turned(to, all, r, g.rep)
             } else {
-                let v = shifted(to, ShrU, word, all, g.at - p.at);
-                turned(to, v, word, g.rep)
+                turned(to, shifted(to, ShrU, word, all, g.at - p.at), word, g.rep)
             };
             to.put(Store(g.rep, v, Val::Slot(g.made), bytes(g.rep)))
         }

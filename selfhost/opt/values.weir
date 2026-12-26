@@ -32,24 +32,34 @@ impl Makers {
     // The instruction that wrote `v`, if it did no more.
     pub fn of(self, v: Val) -> Option<Inst> with Panic {
         let Val::Reg(r) = v else { return None };
-        let at = self.made[usize::from(r.0)];
+        let at = self.made[r.0];
         if at == NONE { return None };
         Some(
             if at < LATE {
-                self.a.code[usize::from(at)]
+                self.a.code[at]
             } else if at < TRIED {
-                self.a.late[usize::from(at - LATE)].1
+                self.a.late[at - LATE].1
             } else {
-                self.tried[usize::from(at - TRIED)].1
+                self.tried[at - TRIED].1
             },
         )
     }
 
     // Where `p` is: how far past what.
     pub fn root(self, p: Val) -> (Val, u64) with Panic {
-        match self.of(p) {
-            Some(Within(_, q, Val::Bits(k), s))
-            | Some(Offset(_, q, Val::Bits(k), s)) => (q, k *% s),
+        let Val::Reg(r) = p else { return (p, 0) };
+        let at = self.made[r.0];
+        if at == NONE { return (p, 0) };
+        // As `of`, copying none.
+        let i = if at < LATE {
+            &self.a.code[at]
+        } else if at < TRIED {
+            &self.a.late[at - LATE].1
+        } else {
+            &self.tried[at - TRIED].1
+        };
+        match i {
+            Within(_, q, Val::Bits(k), s) | Offset(_, q, Val::Bits(k), s) => (*q, *k *% *s),
             _ => (p, 0),
         }
     }
@@ -73,11 +83,11 @@ impl Values {
 
     // What `v` is.
     pub fn of(&self, v: Val) -> Val with Panic {
-        if let Val::Reg(r) = v { self.is[usize::from(r.0)] } else { v }
+        if let Val::Reg(r) = v { self.is[r.0] } else { v }
     }
 
     pub fn set(&mut self, d: Reg, v: Val) with Panic {
-        self.is[usize::from(d.0)] = v
+        self.is[d.0] = v
     }
 
     // Counts a register the body did not have.
@@ -89,19 +99,19 @@ impl Values {
 
     // The instruction written next to `to`, in block `b`, writes `d` and does no more.
     pub fn next(&mut self, d: Reg, b: usize, to: &Body) with Panic {
-        self.made[usize::from(d.0)] = to.code.len().wrap::<u32>();
-        self.born[usize::from(d.0)] = b.wrap::<u32>()
+        self.made[d.0] = to.code.len().wrap::<u32>();
+        self.born[d.0] = b.wrap::<u32>()
     }
 
     // The same, at the end of block `b`.
     pub fn late(&mut self, d: Reg, b: usize, to: &Body) with Panic {
-        self.made[usize::from(d.0)] = LATE | to.late.len().wrap::<u32>();
-        self.born[usize::from(d.0)] = b.wrap::<u32>()
+        self.made[d.0] = LATE | to.late.len().wrap::<u32>();
+        self.born[d.0] = b.wrap::<u32>()
     }
 
     // Has `i` be what writes `d`, until `forget`: neither is written yet.
     pub fn try_as(&mut self, d: Reg, i: &Inst) with Alloc, Panic {
-        self.made[usize::from(d.0)] = TRIED | self.tried.len().wrap::<u32>();
+        self.made[d.0] = TRIED | self.tried.len().wrap::<u32>();
         self.tried.push((d, *i))
     }
 
@@ -112,12 +122,12 @@ impl Values {
 
     // `d` is written in block `b`.
     pub fn bear(&mut self, d: Reg, b: usize) with Panic {
-        self.born[usize::from(d.0)] = b.wrap::<u32>()
+        self.born[d.0] = b.wrap::<u32>()
     }
 
     // The block that writes `v`; the first for what is there from the start.
     pub fn born(&self, v: Val) -> usize with Panic {
-        if let Val::Reg(r) = v { usize::from(self.born[usize::from(r.0)]) } else { 0 }
+        if let Val::Reg(r) = v { usize::from(self.born[r.0]) } else { 0 }
     }
 
     pub fn makers(&self, a: &Body) -> Makers {

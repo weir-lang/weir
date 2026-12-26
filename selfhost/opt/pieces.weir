@@ -282,7 +282,7 @@ impl Pieces {
     // `v`, a parameter by where it is now.
     fn renamed(&self, v: Val) -> Val with Panic {
         if let Val::Param(n) = v {
-            let (at, is) = self.params[usize::from(n)];
+            let (at, is) = self.params[n];
             // One that is cut is asked for by what it was.
             if is is Whole { Val::Param(at) } else { Val::Param(n | CUT) }
         } else {
@@ -294,8 +294,8 @@ impl Pieces {
     fn part(&self, to: &mut Body, v: Val, r: Rep, k: usize) -> Val with Alloc, Panic {
         if !self.by.cuts(r) { return v };
         let at = match v {
-            Val::Reg(d) => self.of[usize::from(d.0)],
-            Val::Param(n) if CUT <= n => self.params[usize::from(n - CUT)].1,
+            Val::Reg(d) => self.of[d.0],
+            Val::Param(n) if CUT <= n => self.params[n - CUT].1,
             _ => return Val::Undef,
         };
         match at {
@@ -315,7 +315,7 @@ impl Pieces {
         Panic,
     {
         if !self.by.cuts(r) { return f(to, d, 0) };
-        self.of[usize::from(d.0)] = Row(self.parts.len());
+        self.of[d.0] = Row(self.parts.len());
         for k in 0..self.by.count(r) {
             let e = to.reg();
             self.parts.push(Val::Reg(e));
@@ -396,13 +396,11 @@ impl Pieces {
                 self.convert(to, d, o, from, into, a)
             },
             Inst::Return(u, v) if self.out is Some(_) => {
-                if let (Some(n), Some(v), Some(r)) = (self.out, v, f.ret) {
-                    if !(v is Val::Undef) {
-                        for k in 0..self.by.count(r) {
-                            let v = self.part(to, v, r, k);
-                            let at = by.past(to, Val::Param(n), k);
-                            to.put(Store(by.piece(r), v, at, PIECE))
-                        }
+                if let (Some(n), Some(v), Some(r)) = (self.out, v, f.ret) && !(v is Val::Undef) {
+                    for k in 0..self.by.count(r) {
+                        let v = self.part(to, v, r, k);
+                        let at = by.past(to, Val::Param(n), k);
+                        to.put(Store(by.piece(r), v, at, PIECE))
                     }
                 };
                 to.put(Inst::Return(u, None))
@@ -426,11 +424,10 @@ impl Pieces {
         all
     }
 
-    fn call(&mut self, m: &Mir, to: &mut Body, of: (Option<Reg>, Reg, FunId), run: Run) with
+    fn call(&mut self, m: &Mir, to: &mut Body, (v, u, g): (Option<Reg>, Reg, FunId), run: Run) with
         Alloc,
         Panic,
     {
-        let (v, u, g) = of;
         let callee = *m.funs.at(g);
         let (by, its) = (self.by, knife(callee));
         let given: Buf<Val> = Buf::new();
@@ -454,20 +451,14 @@ impl Pieces {
         } else {
             None
         };
-        if let Some((s, r)) = kept {
-            if its.cuts(r) {
-                given.push(Val::Slot(s));
-                v = None
-            }
+        if let Some((s, r)) = kept && its.cuts(r) {
+            given.push(Val::Slot(s));
+            v = None
         };
         to.push(Inst::Call(v, u, g, Run { at: 0, len: given.len() }), &given, &[]);
         let (Some((s, r)), Some(d)) = (kept, d) else { return };
         if !its.cuts(r) { to.put(Store(r, Val::Reg(d), Val::Slot(s), PIECE)) };
-        if by.cuts(r) {
-            self.of[usize::from(d.0)] = Kept(s)
-        } else {
-            to.put(Load(d, r, Val::Slot(s), PIECE))
-        }
+        if by.cuts(r) { self.of[d.0] = Kept(s) } else { to.put(Load(d, r, Val::Slot(s), PIECE)) }
     }
 
     // Writes `v`, an `r`, to `p` by its pieces.
@@ -485,7 +476,7 @@ impl Pieces {
             // The same one for all.
             let e = to.reg();
             to.put(Inst::Un(e, o, q, a));
-            self.of[usize::from(d.0)] = Row(self.parts.len());
+            self.of[d.0] = Row(self.parts.len());
             for _ in 0..n { self.parts.push(Val::Reg(e)) }
             return
         };

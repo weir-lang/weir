@@ -235,6 +235,8 @@ pub fn computed(o: Bin, w: u64, x: u64, y: u64) -> Option<u64> with Panic {
                 Shl if y < w => x << y,
                 ShrU if y < w => x >> y,
                 ShrS if y < w => (signed(x, w) >> y).wrap::<u64>(),
+                DivU if y != 0 => x / y,
+                RemU if y != 0 => x % y,
                 _ => return None,
             },
             w,
@@ -260,6 +262,7 @@ fn by_constant(o: Bin, w: u64, a: Val, y: u64) -> Option<Folded> with Panic {
     if y == 0 && zero { return Some(Is(a)) };
     if y == 0 && o is Bin::And | Bin::Mul | FitMulS | FitMulU { return Some(Is(Val::Bits(0))) };
     if y == 1 && w > 1 && o is Bin::Mul | FitMulS | FitMulU | DivU | DivS { return Some(Is(a)) };
+    if y == 1 && w > 1 && o is RemU | RemS { return Some(Is(Val::Bits(0))) };
     if y == low(0 -% 1, w) && o is Bin::And { return Some(Is(a)) };
     None
 }
@@ -286,7 +289,12 @@ fn tested(i: &Inst, made: Makers) -> Option<Folded> with Panic {
     };
     if r is Rep::Ptr {
         let object = |v: Val| {
-            v is Val::Slot(_) | Val::Text(_) | Val::Global(_) | Val::Fun(_) | Val::Runtime(_)
+            v is Val::Slot(_)
+                | Val::Text(_)
+                | Val::Global(_)
+                | Val::Cell(_)
+                | Val::Fun(_)
+                | Val::Runtime(_)
         };
         if !(o is Test::Eq | Test::Ne) { return None };
         // Of two slots, or of a slot and what is there before the function runs, neither is the other.
@@ -321,6 +329,26 @@ fn tested(i: &Inst, made: Makers) -> Option<Folded> with Panic {
                         Some(truth(o is Test::Ne | LtU | LeU))
                     }
                 },
+                // Whether the one bit of a mask is there, as it is asked for by either.
+                Inst::Bin(_, Bin::And, _, _, Val::Bits(m)) if o is Test::Eq | Test::Ne
+                    && y == low(m, width(r)?)
+                    && y.count_ones() == 1 => {
+                    let o = if o is Test::Eq { Test::Ne } else { Test::Eq };
+                    Some(Do(Inst::Test(d, o, r, a, Val::Bits(0))))
+                },
+                // What a constant was added to is as well asked itself; where the sum is asked for 0, the
+                // flags it leaves say so.
+                Inst::Bin(_, u, _, x, Val::Bits(c)) if o is Test::Eq | Test::Ne => {
+                    if y == 0 && !(made.of(x) is Some(Inst::Cast(_, ExtU, _, _, _))) {
+                        return None
+                    };
+                    let is = match u {
+                        Bin::Add | FitAddS | FitAddU => y -% c,
+                        Bin::Sub | FitSubS | FitSubU => y +% c,
+                        _ => return None,
+                    };
+                    Some(Do(Inst::Test(d, o, r, x, Val::Bits(low(is, width(r)?)))))
+                },
                 Inst::Select(_, _, c, p, q) if o is Test::Eq | Test::Ne => {
                     let (p, q) = (constant(p, r)?, constant(q, r)?);
                     let yes = (p == y) == (o is Test::Eq);
@@ -337,6 +365,8 @@ fn tested(i: &Inst, made: Makers) -> Option<Folded> with Panic {
 
 fn cast(i: &Inst, made: Makers) -> Option<Folded> with Panic {
     let Inst::Cast(d, o, from, to, a) = *i else { return None };
+    // An address that is a number or none alike.
+    if a is Val::Cell(_) && o is PtrToInt | IntToPtr { return Some(Is(a)) };
     if o is Same && from == to { return Some(Is(a)) };
     if let Some(n) = constant(a, from) {
         return match o {
