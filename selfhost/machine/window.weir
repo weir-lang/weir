@@ -3,7 +3,9 @@
 // The scan gives a value one home for all its life, so one that waits long for its next reader is on
 // the frame where it is read often too. Here such a value, if written once, has a register from one
 // read or its write to another, wherever one is free all that while: its place on the frame says the
-// same, so nothing is written back, and what comes in from elsewhere reads it from there again.
+// same, so nothing is written back, and what comes in from elsewhere reads it from there again. Where
+// the first read is in a loop, the register is its value's from before that on: read once on the way
+// in, and not each turn.
 use std::buf::{Buf};
 use std::cmp::{max, min};
 
@@ -40,6 +42,7 @@ struct Run: forget copy {
     count: usize,
     // Whether they are all there are.
     whole: Bool,
+    // The first of them, or right before the loop that is in.
     from: u32,
     to: u32,
     gain: i64,
@@ -48,6 +51,9 @@ struct Run: forget copy {
 }
 
 const NONE: u32 = 0xFFFF_FFFF;
+
+// How many loops back it is looked for the one that code is in.
+const NESTED: usize = 16;
 
 pub struct Windows {
     pub all: Buf<Window>,
@@ -148,10 +154,10 @@ impl Windows {
 
     // Makes a run of the `n` touches from the `k`th on, all there are of one value.
     fn split(&mut self, k: usize, n: usize, code: &Code) with Alloc, Panic {
-        if n < 2 { return };
         let r = self.run(k, n, code);
         // Code that reads it may stand before what writes it.
-        if r.from % 2 == 0 { return self.runs.push(r) };
+        if self.touches[k].at % 2 == 0 { return self.runs.push(r) };
+        if n < 2 { return };
         // A home for all its life is one to the end of it, which may be past the last read.
         let to = max(r.to, self.touches[k].until);
         self.runs.push(Run { whole: true, to, crossed: is_crossed(code.calls, r.from, to), ..r })
@@ -163,6 +169,19 @@ impl Windows {
         let loops = code.loops;
         let next = loops.partition_point(|l| l.0 * 2 <= from);
         let (to, gain) = (0u32, 0i64);
+        // The innermost loop it starts in. What is written there is not read before; and where another
+        // run of the value has some of the loop, what that writes this one's register would not have.
+        let around = if from % 2 != 0 {
+            None
+        } else {
+            (next.saturating_sub(NESTED)..next).iter().rfind(|&l| from <= loops[l].1 * 2)
+        };
+        if let Some(l) = around && k != 0 {
+            let before = self.touches[k - 1];
+            if before.value == self.touches[k].value && loops[l].0 * 2 <= before.at {
+                around = None
+            }
+        };
         for t in &self.touches[k..k + n] {
             to = max(to, if t.at % 2 == 0 { max(t.at, t.until) } else { t.at });
             // A loop the run is not in from its start on comes round to it again.
@@ -172,8 +191,13 @@ impl Windows {
             };
             gain += t.weight
         };
-        // The first, if a read, is one from the frame all the same.
-        gain -= max(self.touches[k].weight, 0);
+        // The first, if a read, is one from the frame all the same, though of a loop's one is enough.
+        let first = max(self.touches[k].weight, 0);
+        gain -= if around is Some(_) { first / 8 } else { first };
+        if let Some(l) = around {
+            from = loops[l].0 * 2 - 1;
+            to = max(to, loops[l].1 * 2)
+        };
         Run {
             first: k,
             count: n,
@@ -187,7 +211,7 @@ impl Windows {
 
     // Makes two of a run that no register is free for, where the most calls or the longest wait is.
     fn halve(&mut self, r: Run, code: &Code) with Alloc, Panic {
-        if r.count < 3 { return };
+        if r.count < 2 { return };
         let calls = code.calls;
         let (at, most) = (0usize, 0u64);
         for k in r.first + 1..r.first + r.count {
@@ -203,13 +227,9 @@ impl Windows {
             }
         };
         let n = at - r.first;
-        if 2 <= n {
-            let x = self.run(r.first, n, code);
-            self.runs.push(x)
-        };
-        if 2 <= r.count - n {
-            let x = self.run(at, r.count - n, code);
-            self.runs.push(x)
+        for (k, n) in [(r.first, n), (at, r.count - n)] {
+            let x = self.run(k, n, code);
+            if 0 < x.gain { self.runs.push(x) }
         }
     }
 

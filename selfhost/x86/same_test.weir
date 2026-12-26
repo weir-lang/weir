@@ -9,7 +9,7 @@ use std::test::{assert, assert_eq_ref};
 use many::{Alone};
 use native::drawn::{Kinds, divided, knot, program};
 use native::mir::{Bin, Build, Case, FunId, Inst, Label, Mir, Rep, Rt, Test, Val, bin, load, past};
-use native::mir::{Cast, cast, select, test, within};
+use native::mir::{Cast, Trap, Un, cast, select, test, un, within};
 use native::model::{World, run};
 use opt::program::{shortened};
 use machine::place::{Plan};
@@ -199,6 +199,100 @@ fn a_sum_leaves_what_it_is_of_and_is_right_at_the_ends_of_a_constant() with
     };
     m.finish();
     assert(held(m, FunId(0)), "it ends")
+}
+
+// An operation on two scalars, or on one.
+enum Does: forget copy {
+    Two(Bin),
+    One(Un),
+    Traps(Trap),
+    Chooses,
+}
+
+// Whether code that does `what` to numbers of `r`, the second of them `y`, is right with more values
+// alive around it than calls lose registers: `x86::scan` says which instructions leave them all.
+fn leaves(what: Does, r: Rep, y: Option<u64>) -> Bool with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let s = Val::Slot(slot(96, 8));
+        for k in 0u64..10 {
+            put(Inst::Store(I64, Val::Bits((k + 1) *% 0x1234_5678_9ABC), past(s, 8 * k), 8))
+        };
+        put(Inst::Store(I64, Val::Bits(5), past(s, 80), 8));
+        let all: Buf<Val> = Buf::new();
+        for k in 0u64..10 { all.push(load(I64, past(s, 8 * k), 8)) };
+        let x = load(r, past(s, 16), 1);
+        let y = if let Some(n) = y { Val::Bits(n) } else { load(r, past(s, 80), 8) };
+        let v = match what {
+            Two(o) => bin(o, r, x, y),
+            Does::One(o) => un(o, r, x),
+            Traps(o) => {
+                let (v, past) = (reg(), reg());
+                put(Inst::Trap(v, past, o, r, x, y));
+                runtime(
+                    Rt::OutUint,
+                    &[select(I64, Val::Reg(past), Val::Bits(1), Val::Bits(0))],
+                    None,
+                );
+                Val::Reg(v)
+            },
+            Chooses => select(r, test(LtU, r, x, y), x, y),
+        };
+        let sum = if r is I64 { v } else { cast(Cast::ExtU, r, I64, v) };
+        for &w in &all { sum = bin(Bin::Xor, I64, bin(Bin::Mul, I64, sum, Val::Bits(31)), w) };
+        runtime(Rt::OutUint, &[sum], None);
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    held(m, FunId(0))
+}
+
+#[test]
+fn an_operation_leaves_the_registers_it_is_said_to() with Lock, Alloc {alloc: tail}, Panic {
+    let two = [
+        Bin::Add,
+        Bin::Sub,
+        Bin::Mul,
+        Bin::DivS,
+        DivU,
+        RemS,
+        RemU,
+        Bin::And,
+        Bin::Or,
+        Bin::Xor,
+        SatAddS,
+        SatAddU,
+        SatSubS,
+        SatSubU,
+        Bin::MulHighS,
+        Bin::MulHighU,
+        CarrylessMul,
+    ];
+    for r in [I8, I16, I32, I64] {
+        let top = 1u64 << (native::mir::bytes(r) * 8 - 1);
+        let by = [None, Some(1), Some(2), Some(3), Some(10), Some(64), Some(top - 1), Some(top)];
+        for &y in &by {
+            for &o in &two { assert(leaves(Two(o), r, y), "it ends") }
+            for o in [AddS, AddU, SubS, SubU, MulS, MulU] {
+                assert(leaves(Traps(o), r, y), "it ends")
+            }
+            assert(leaves(Chooses, r, y), "it ends")
+        }
+        for n in [None, Some(1), Some(3), Some(7)] {
+            for o in [Shl, ShrS, ShrU, RotateLeft, RotateRight] {
+                assert(leaves(Two(o), r, n), "it ends")
+            }
+        }
+        for o in [Un::Not, CountOnes, LeadingZeros, TrailingZeros, SwapBytes] {
+            assert(leaves(Does::One(o), r, Some(0)), "it ends")
+        }
+    }
 }
 
 #[test]

@@ -42,6 +42,19 @@ struct Aside: forget copy {
     before: usize,
 }
 
+// Where a part of the code goes: what was at `from` is at `to`; and whether that is aside.
+struct Shift: forget copy {
+    away: Bool,
+    from: usize,
+    to: usize,
+}
+
+impl Shift {
+    fn of(self, at: usize) -> usize with Panic {
+        self.to + (at - self.from)
+    }
+}
+
 // One of these, what follows it from `end` on, and by how much that moves down.
 struct Turn: forget copy {
     step: Step,
@@ -159,28 +172,43 @@ impl Writer {
         };
         self.code.text.truncate(to);
         self.code.text.extend_from_slice(&past);
-        // What is written of it goes along, in the order it now has.
-        let (turns, holes) = (Buf::new(), Buf::new());
-        for away in [false, true] {
-            for &t in &self.turns {
-                if self.is_away(t.end - 1) != away { continue };
-                let step = match t.step {
-                    Step::Table { from, rows } => Step::Table {
-                        from: self.goes(from, away, to),
-                        rows,
-                    },
-                    Step::Loop { from } => Step::Loop { from: self.goes(from, away, to) },
-                    s => s,
-                };
-                turns.push(Turn { step, end: self.goes(t.end, away, to) })
-            }
-            for &h in &self.holes {
-                if self.is_away(h.at) != away { continue };
-                holes.push(Hole { at: self.goes(h.at, away, to), ..h })
+        // What is written of it goes along, in the order it now has: what stays, then what does not.
+        let past: Buf<Turn> = Buf::new();
+        let (k, stay) = (0usize, 0usize);
+        for n in 0..self.turns.len() {
+            let t = self.turns[n];
+            let by = self.shift(&mut k, t.end, to);
+            let step = match t.step {
+                Step::Table { from, rows } => Step::Table { from: by.of(from), rows },
+                Step::Loop { from } => Step::Loop { from: by.of(from) },
+                s => s,
+            };
+            let t = Turn { step, end: by.of(t.end) };
+            if by.away {
+                past.push(t)
+            } else {
+                self.turns[stay] = t;
+                stay += 1
             }
         };
-        self.turns = turns;
-        self.holes = holes;
+        self.turns.truncate(stay);
+        self.turns.extend_from_slice(&past);
+        let past: Buf<Hole> = Buf::new();
+        k = 0;
+        stay = 0;
+        for n in 0..self.holes.len() {
+            let h = self.holes[n];
+            let by = self.shift(&mut k, h.at + 1, to);
+            let h = Hole { at: by.of(h.at), ..h };
+            if by.away {
+                past.push(h)
+            } else {
+                self.holes[stay] = h;
+                stay += 1
+            }
+        };
+        self.holes.truncate(stay);
+        self.holes.extend_from_slice(&past);
         let marks: Buf<Mark> = Buf::new();
         for (m, _) in self.before.iter() { marks.push(m) };
         for &m in &marks {
@@ -190,10 +218,17 @@ impl Writer {
         }
     }
 
-    // Whether the byte written at `at` stands aside.
-    fn is_away(&self, at: usize) -> Bool with Panic {
-        let k = self.asides.partition_point(|a| a.from <= at);
-        k != 0 && at < self.asides[k - 1].to
+    // Where what ends at `end` goes, code from `past` on being what stands aside. `k` counts the
+    // asides that are over before it, and is to be asked for ends in their order.
+    fn shift(&self, k: &mut usize, end: usize, past: usize) -> Shift with Panic {
+        while *k < self.asides.len() && self.asides[*k].to < end { *k += 1 };
+        if *k < self.asides.len() {
+            let a = self.asides[*k];
+            if a.from < end { return Shift { away: true, from: a.from, to: past + a.before } };
+            return Shift { away: false, from: a.before, to: 0 }
+        };
+        let a = self.asides[*k - 1];
+        Shift { away: false, from: a.before + (a.to - a.from), to: 0 }
     }
 
     // Where what was at `at` is, `away` or not, with all of that from `past` on.
