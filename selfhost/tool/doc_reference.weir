@@ -61,23 +61,27 @@ impl Page {
             | Kind::Effect
             | Kind::Handler;
         if built_in && m.is_builtin(e) { return Facts::Builtin };
-        // A method of a type the language has is in no module, and so has no path of its own.
-        if !(kind == Kind::Fn || kind == Kind::Method && declares(m, m.owner(e))) {
-            return Facts::Unsaid
-        };
+        if !(kind is Kind::Fn | Kind::Method) { return Facts::Unsaid };
         let Some(committed) = &self.committed else { return Facts::Unsaid };
-        let core = core_name(m, e);
-        let Some(&at) = committed.get_view(core.as_bytes()) else { return Facts::Unpublished };
+        // A type that the language has is in no module, and so its methods' names have none.
+        let own = kind == Kind::Fn || declares(m, m.owner(e));
+        let core = core_name(m, e, own);
+        let Some(&at) = committed.get_view(core.as_bytes()) else {
+            return if own { Facts::Unpublished } else { Facts::Unsaid }
+        };
         Facts::Committed(&self.lines[at.0..at.1])
     }
 }
 
-// The Core W name of function or method `e`: `new__geo__shapes`, `Point__geo__shapes__new`.
-fn core_name(m: &Module, e: EntryId) -> Buf<u8> with Alloc, Panic {
+// The Core W name of function or method `e`: `new__geo__shapes`, `Point__geo__shapes__new`, and
+// `char__from_digit` of a type that is not the module's `own`.
+fn core_name(m: &Module, e: EntryId, own: Bool) -> Buf<u8> with Alloc, Panic {
     let method = m.kind(e) == Kind::Method;
     let out: Buf<u8> = Buf::from_slice(if method { m.owner(e) } else { m.name(e) });
-    out.extend_from_str("__");
-    out.extend_from_slice(m.path.as_bytes().replace(b"::", b"__").as_bytes());
+    if own {
+        out.extend_from_str("__");
+        out.extend_from_slice(m.path.as_bytes().replace(b"::", b"__").as_bytes())
+    };
     if method {
         out.extend_from_str("__");
         out.extend_from_slice(m.name(e))

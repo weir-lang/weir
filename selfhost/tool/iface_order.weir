@@ -283,13 +283,8 @@ impl Claims {
             };
             return Ok(())
         };
-        if let Some(r) = l.strip_prefix(b"loan of ") { return self.loan(of, l, r) };
-        if let Some(r) = l.strip_prefix(b"hands a closure entering ") {
-            let (x, u) = r.split_once_str(b" to ") ?? return Err(no_line(l));
-            of.cap(x)?;
-            of.cap(u)?;
-            self.add(String::from_str("hands"), r, Covered::ByEqual);
-            return Ok(())
+        for head in [b"loan of ", b"receiver of "] {
+            if let Some(r) = l.strip_prefix(head) { return self.loan(of, l, (head, r)) }
         };
         if let Some(r) = l.strip_prefix(b"hands to ") {
             if let Some((to, x)) = r.split_once_str(b" code taking the edges of ") {
@@ -379,7 +374,11 @@ impl Claims {
         Ok(())
     }
 
-    fn loan(&mut self, of: &Signature, l: &[u8], r: &[u8]) -> Result<Unit, String> with Alloc {
+    // Line `l`: `is.1` of it follows its head.
+    fn loan(&mut self, of: &Signature, l: &[u8], is: (&[u8], &[u8])) -> Result<Unit, String> with
+        Alloc,
+    {
+        let (head, r) = is;
         let (a, site) = if let Some((a, b)) = r.split_once_str(b" where ") {
             let Some(b) = b.strip_suffix(b" is entered") else {
                 return Err(String::from_str("no entered capability"))
@@ -387,9 +386,13 @@ impl Claims {
             of.cap(b)?;
             (a, b)
         } else if let Some((a, site)) = r.split_once_str(b" across ") {
-            let p = site.strip_prefix(b"the backing of ").or(site.strip_prefix(b"calls of "));
-            let Some(p) = p else { return Err(String::from_str("no loan site")) };
-            of.param(p)?;
+            if let Some(b) = site.strip_prefix(b"a backing over ") {
+                of.cap(b)?
+            } else {
+                let p = site.strip_prefix(b"the backing of ").or(site.strip_prefix(b"calls of "));
+                let Some(p) = p else { return Err(String::from_str("no loan site")) };
+                of.param(p)?;
+            };
             (a, site)
         } else {
             return Err(no_line(l))
@@ -399,7 +402,7 @@ impl Claims {
             None => (a, "shared"),
         };
         of.cap(cap)?;
-        let on = String::from_fmt(f"loan of {cap} at {site}");
+        let on = String::from_fmt(f"{head}{cap} at {site}");
         self.add(on, what.as_bytes(), Covered::ByExclusive);
         Ok(())
     }
@@ -436,9 +439,15 @@ impl Claims {
                 for e in [b'A', b'S'] {
                     if !es.contains(&e) { self.add(on(b"without"), &[e], Covered::ByEqual) }
                 }
-            } else if let Some(cs) = part.strip_prefix(b"handed to ") {
-                of.caps_in(cs)?;
-                self.each(on(b"handed to").as_bytes(), cs)
+            } else if let Some(l) = part.strip_prefix(b"given ") {
+                for x in l.split_str(b", ") {
+                    let Some((c, mine)) = x.split_once_str(b" as ") else {
+                        return Err(String::from_str("no capability of its own"))
+                    };
+                    if c != b"its own" { of.cap(c)? };
+                    among(own, mine)?
+                };
+                self.each(on(b"given").as_bytes(), l)
             } else if let Some(f) = part.strip_prefix(b"pinned: ") {
                 self.fact(of, on(b"pinned").as_bytes(), f)?
             } else if let Some(ps) = part.strip_prefix(b"holds ") {
