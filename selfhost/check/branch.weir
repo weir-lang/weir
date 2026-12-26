@@ -79,8 +79,10 @@ fn waits(cx: &Cx, all: &Follow, a: Done, around: usize) -> Bool with Alloc, Pani
 // How many of the first locals every branch has, of the outermost `par` whose branch row `at` is in.
 fn shared_at(cx: &Cx, at: usize) -> Option<usize> {
     let least: Option<usize> = None;
-    for &(lo, hi, n, _) in &cx.here.trace.pars {
-        if lo <= at && at < hi && least.is_none_or(|m| n < m) { least = Some(n) }
+    for p in &cx.here.trace.pars {
+        if p.from <= at && at < p.to && least.is_none_or(|m| p.shared < m) {
+            least = Some(p.shared)
+        }
     };
     least
 }
@@ -88,9 +90,9 @@ fn shared_at(cx: &Cx, at: usize) -> Option<usize> {
 // Whether instance `i` is of a `with` that the branch row `at` is in has: another's is judged by what
 // its handler is (clause 8).
 fn is_of_branch(cx: &Cx, at: usize, i: InstId) -> Bool with Panic {
-    for &(lo, hi, _, _) in &cx.here.trace.pars {
-        if at < lo || hi <= at { continue };
-        for r in lo..at + 1 {
+    for p in &cx.here.trace.pars {
+        if at < p.from || p.to <= at { continue };
+        for r in p.from..at + 1 {
             if let Act::Installs(j, _) = cx.here.trace.rows[r].act { if i == j { return true } }
         }
     };
@@ -101,8 +103,10 @@ fn is_of_branch(cx: &Cx, at: usize, i: InstId) -> Bool with Panic {
 // on a thread of its own (clause 4).
 fn borrows(cx: &mut Cx, s: &Nodes, at: usize, i: InstId) with Alloc, Panic, Report {
     if !is_installed(cx, i) { return };
-    let par = cx.here.trace.pars.iter().rfind(|p| p.0 <= at && at < p.1);
-    let line = par.map(|p| p.3) ?? return;
+    let par = cx.here.trace.pars.iter().rfind(|p| p.from <= at && at < p.to).copied() ?? return;
+    let line = par.line;
+    // Its own capability is no token that they share.
+    if par.on.is_some() && cx.here.trace.insts[usize::from(i.0)].cap == par.on { return };
     for o in &s.of(Node::State(i)) {
         let Local(l) = o.node else { continue };
         let t = cx.local_of(l).ty;

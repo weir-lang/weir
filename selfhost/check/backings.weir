@@ -16,12 +16,14 @@ use ast::{BoundAttr};
 use check::carry::{carries};
 use check::cx::{Cx, LocalId};
 use check::decl::{FnId, Param};
-use check::kind::{MOST, parts};
+use check::gain::{keeps_in};
+use check::handled::{is_unlent};
 use check::moves::{by_of, place_of};
 use check::nodes::{Along, Followed, Node, Nodes};
-use check::origin::{Act, Callee, NONE, ValId};
+use check::origin::{Act, Callee, InstId, NONE, ValId};
 use check::row::{By, Follow, cap_at, supplies_of};
 use check::types::{EffectId, ParamId, Ty, TyId, UNIT};
+use elab::name::{Name};
 use table::{Span, put, rows};
 
 const CLOSURE: u32 = 0x8000_0000;
@@ -37,9 +39,20 @@ pub struct Back {
     pub hands: Buf<(u32, u32)>,
     // Its result may borrow the state of these capability parameters.
     pub lends: Buf<u32>,
+    // In code handed on as `.0` says, the backing of parameter `.1` runs.
+    inside: Buf<(Through, u32)>,
 }
 
 impl Clone for Back = DeriveClone;
+
+// A closure is argument `.at` of a call of `.to`, whose capability parameter `.cap` is given `.of`, one of
+// the unit's: that one's receiver is held as the closure runs where the callee hands it to an op of it.
+struct Through: forget copy {
+    to: FnId,
+    at: u32,
+    cap: u32,
+    of: u32,
+}
 
 impl Back {
     fn new() -> Back with Alloc {
@@ -49,6 +62,7 @@ impl Back {
             under: Buf::new(),
             hands: Buf::new(),
             lends: Buf::new(),
+            inside: Buf::new(),
         }
     }
 }
@@ -63,6 +77,8 @@ struct Ran: forget copy {
     codes: Span<(u32, LocalId)>,
     // The capability parameters whose receivers are held there.
     under: Span<u32>,
+    // The code it is in that is handed on.
+    within: Span<Through>,
 }
 
 // What an argument is: the parameters it reaches, a row of `Backs::params`, and its type.
@@ -78,6 +94,7 @@ pub struct Backs {
     caps: Buf<Option<u32>>,
     params: Buf<u32>,
     codes: Buf<(u32, LocalId)>,
+    through: Buf<Through>,
     // Parameter `.2` of a closure of unit `.0` reaches what parameter `.1` of the unit does.
     stands: HashSet<(usize, u32, u32)>,
     // Of the unit gone over: what values and locals reach that no storage here says.
@@ -88,6 +105,8 @@ pub struct Backs {
     served: Buf<(u32, u32)>,
     // And the rows of each closure that an op of capability parameter `.1` runs, holding its receiver.
     held: Buf<((usize, usize), u32)>,
+    // And of each that a function is handed.
+    passed: Buf<((usize, usize), Through)>,
 }
 
 impl Backs {
@@ -101,11 +120,13 @@ impl Backs {
             caps: Buf::new(),
             params: Buf::new(),
             codes: Buf::new(),
+            through: Buf::new(),
             stands: HashSet::new(),
             given: Buf::new(),
             canons: Buf::new(),
             served: Buf::new(),
             held: Buf::new(),
+            passed: Buf::new(),
         }
     }
 
@@ -130,7 +151,8 @@ impl Backs {
             ));
             let codes = put(&mut self.codes, rows(&from.codes, r.codes));
             let under = put(&mut self.params, rows(&from.params, r.under));
-            self.ran.push(Ran { args, caps, codes, under, ..*r })
+            let within = put(&mut self.through, rows(&from.through, r.within));
+            self.ran.push(Ran { args, caps, codes, under, within, ..*r })
         }
     }
 
@@ -183,24 +205,35 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Backs) with Alloc, P
             }
         }
     };
-    runs(cx, f, &mut b.held);
+    runs(cx, f, b);
     with Kept(b);
     n.replay(cx)
 }
 
-// Fills `held`. A shared receiver is held against nothing.
-fn runs(cx: &Cx, f: &Follow, held: &mut Buf<((usize, usize), u32)>) with Alloc, Panic {
-    held.clear();
+// Fills `held` and `passed`. A shared receiver is held against nothing.
+fn runs(cx: &Cx, f: &Follow, b: &mut Backs) with Alloc, Panic {
+    b.held.clear();
+    b.passed.clear();
     let (t, bodies) = (&cx.here.trace, cx.here.trace.ranges());
-    for c in &t.calls {
-        let Callee::Op(i, _) = c.what else { continue };
-        let By::Param(p) = by_of(cx, i) else { continue };
-        let of = cap_at(cx, f.caps_of(cx, cx.here.row), p) ?? continue;
+    let holds = |p: u32| -> Bool {
+        let of = cap_at(cx, f.caps_of(cx, cx.here.row), p) ?? return false;
         let attrs = cx.types.attrs.at(cx.types.bound_of(of.bound).attrs);
-        if attrs.contains(&BoundAttr::Shared) { continue };
-        for &v in rows(&t.lists, c.args) {
+        !attrs.contains(&BoundAttr::Shared)
+    };
+    for c in &t.calls {
+        for &v in rows(&t.lists, c.args), at in 0u32.. {
             if v == NONE { continue };
-            if let Some(b) = t.code(v) { held.push((bodies[b], p)) }
+            let code = bodies[t.code(v) ?? continue];
+            match c.what {
+                Callee::Op(i, _) => if let By::Param(p) = by_of(cx, i) {
+                    if holds(p) { b.held.push((code, p)) }
+                },
+                Callee::Fn(to) => for &i in rows(&t.deps, c.caps), cap in 0u32.. {
+                    let By::Param(of) = by_of(cx, i) else { continue };
+                    if holds(of) { b.passed.push((code, Through { to, at, cap, of })) }
+                },
+                _ => (),
+            }
         }
     }
 }
@@ -280,22 +313,6 @@ fn vals(vs: &[ValId]) -> Buf<Node> with Alloc {
     out
 }
 
-// Whether a value of type `t` holds a borrow that its type shows.
-fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    let (left, met): (Buf<TyId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
-    left.push(t);
-    while let Some(t) = left.pop() {
-        if MOST < met.len() || !met.insert(t) { continue };
-        match cx.ty(t) {
-            Ty::Borrow(_, _) => return true,
-            Ty::Boxed(_, u) | Ty::Array(_, u) => left.push(u),
-            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
-            _ => (),
-        }
-    };
-    false
-}
-
 // What code that is not seen answers, `out`, may hold what it was given, `vs`.
 fn holds(cx: &mut Cx, s: &Nodes, out: ValId, vs: &[ValId], given: &mut Buf<(Node, u32)>) with
     Alloc,
@@ -308,6 +325,36 @@ fn holds(cx: &mut Cx, s: &Nodes, out: ValId, vs: &[ValId], given: &mut Buf<(Node
     }
 }
 
+// What `op` of instance `i` answers, `out`, likewise; a trait's holds what a borrow that it is lent leads
+// to does, and is none of that itself (R-HandOut clause 7).
+fn performed(
+    cx: &mut Cx,
+    s: &Nodes,
+    by: (InstId, Name),
+    out: ValId,
+    vs: &[ValId],
+    given: &mut Buf<(Node, u32)>,
+) with Alloc, Panic {
+    let (i, op) = by;
+    let of = cx.here.trace.insts[usize::from(i.0)].of ?? return;
+    let o = cx.prog.op(of.effect, op) ?? return;
+    if !is_unlent(cx, of.effect, o) { return holds(cx, s, out, vs, given) };
+    if out == NONE || !cx.borrows(cx.here.trace.val(out).0) { return };
+    for &v in vs, k in 0usize.. {
+        if v == NONE { continue };
+        let lent = rows(&cx.prog.params, o.params).get(k).is_some_and(
+            |p| cx.ty(p.ty) is Ty::Borrow(_, _),
+        );
+        if !lent {
+            for &p in &behind(cx, s, Node::Val(v), given) { given.push((Node::Val(out), p)) };
+            continue
+        };
+        for &at in &s.of(Node::Val(v)) {
+            for &p in &behind(cx, s, at.node, given) { given.push((Node::Val(out), p)) }
+        }
+    }
+}
+
 // The unit's value is `v`.
 fn answers(cx: &Cx, v: ValId, s: &Nodes, b: &mut Backs) with Alloc, Panic {
     if !(cx.here.is is Unit_::Fn(_)) { return };
@@ -317,18 +364,12 @@ fn answers(cx: &Cx, v: ValId, s: &Nodes, b: &mut Backs) with Alloc, Panic {
     }
 }
 
-// Whether the unit's parameter `p` is a borrow.
-fn is_borrow(cx: &Cx, p: u32) -> Bool with Panic {
-    for &l in &cx.here.trace.params {
-        if place_of(cx, l) == Some(p) { return cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) }
-    };
-    false
-}
-
 fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc, Panic {
     let c = cx.here.trace.calls[usize::from(k)];
     let under: Buf<u32> = Buf::new();
     for &((from, to), p) in &b.held { if from <= act && act < to { once(&mut under, p) } };
+    let within: Buf<Through> = Buf::new();
+    for &((from, to), t) in &b.passed { if from <= act && act < to { within.push(t) } };
     let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
     let u = cx.here.row;
     let captures = captures(cx, act, &vs, s, b);
@@ -336,8 +377,21 @@ fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc,
         Callee::Fn(g) => {
             let args: Buf<Given> = Buf::new();
             let codes: Buf<(u32, LocalId)> = Buf::new();
+            let reached: Buf<Buf<u32>> = Buf::new();
+            for &v in &vs {
+                reached.push(
+                    if v == NONE { Buf::new() } else { behind(cx, s, Node::Val(v), &b.given) },
+                )
+            };
             for &v in &vs, i in 0u32.. {
-                let ps = if v == NONE { Buf::new() } else { behind(cx, s, Node::Val(v), &b.given) };
+                let ps = reached[usize::from(i)].clone();
+                // What the callee stores by it is there as its own code runs (R-Store clause 5).
+                if !ps.is_empty() && keeps_in(cx, g, usize::from(i), v) {
+                    for of in &reached, &w in &vs {
+                        if w == NONE || cx.ty(cx.here.trace.val(w).0) is Ty::Fn(_) { continue };
+                        for &p in of { once(&mut ps, p) }
+                    }
+                };
                 let ty = if v == NONE { UNIT } else { cx.here.trace.val(v).0 };
                 args.push(Given { reaches: put(&mut b.params, &ps), ty });
                 if v == NONE { continue };
@@ -352,9 +406,10 @@ fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc,
             let (args, caps) = (put(&mut b.args, &args), put(&mut b.caps, &caps));
             let codes = put(&mut b.codes, &codes);
             let under = put(&mut b.params, &under);
-            b.ran.push(Ran { of: u, to: g, args, caps, codes, under })
+            let within = put(&mut b.through, &within);
+            b.ran.push(Ran { of: u, to: g, args, caps, codes, under, within })
         },
-        Callee::Op(i, _) => {
+        Callee::Op(i, op) => {
             // One of any type's holds what it is given.
             let on: Buf<u32> = Buf::new();
             match by_of(cx, i) {
@@ -363,12 +418,9 @@ fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc,
                 _ => (),
             };
             for &(at, p) in &b.served { if at == k { once(&mut on, p) } };
-            // One of a type parameter's type is the clause's own.
-            if c.out != NONE && lends(cx, cx.here.trace.val(c.out).0) {
-                holds(cx, s, c.out, &vs, &mut b.given)
-            };
+            performed(cx, s, (i, op), c.out, &vs, &mut b.given);
             for &v in &vs {
-                if v == NONE || !may_own(cx, cx.here.trace.val(v).0) { continue };
+                if v == NONE || !may_bring(cx, cx.here.trace.val(v).0) { continue };
                 for &p in &behind(cx, s, Node::Val(v), &b.given) {
                     once(&mut b.units[u].enters, p);
                     // What a callback answers was made by it, but a closure reaches the one it captured.
@@ -378,7 +430,8 @@ fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc,
                     };
                     for &c in &under {
                         pairs(&mut b.units[u].under, (c, p));
-                    }
+                    };
+                    for &t in &within { b.units[u].inside.push((t, p)) }
                 }
             }
         },
@@ -386,20 +439,14 @@ fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc,
             let on = place_of(cx, l);
             holds(cx, s, c.out, &vs, &mut b.given);
             for &v in &vs {
-                if v == NONE || !may_own(cx, cx.here.trace.val(v).0) { continue };
-                // A copy read out of what is borrowed leaves the owner of that where it is.
-                let copy = if let Ty::Param(t) = cx.ty(cx.here.trace.val(v).0) {
-                    cx.prog.tparam(t).copy
-                } else {
-                    false
-                };
+                if v == NONE || !may_bring(cx, cx.here.trace.val(v).0) { continue };
                 for &p in &behind(cx, s, Node::Val(v), &b.given) {
-                    if copy && is_borrow(cx, p) { continue };
                     once(&mut b.units[u].enters, p);
                     if captures || !code_at(cx, p) {
                         for &c in &under {
                             pairs(&mut b.units[u].under, (c, p));
-                        }
+                        };
+                        for &t in &within { b.units[u].inside.push((t, p)) }
                     };
                     if let Some(c) = on {
                         pairs(&mut b.units[u].hands, (c, p));
@@ -462,6 +509,11 @@ fn may_own(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     !generics(cx, t).is_empty()
 }
 
+// Whether a value of type `t`, or what it borrows, may be or hold one.
+fn may_bring(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    cx.types.has_params(t) && (cx.borrows(t) || may_own(cx, t))
+}
+
 fn generics(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
     let out = params_in(cx, t);
     out.retain(|p| {
@@ -479,19 +531,27 @@ fn is_told(cx: &mut Cx, t: TyId, destroyed: &HashSet<ParamId>) -> Bool with Allo
     !all.is_empty() && !all.iter().any(|q| destroyed.contains(q))
 }
 
-// The type parameters that `t` names.
+// The type parameters that `t` names, a phantom one of a struct's too.
 fn params_in(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
     let (out, met): (Buf<ParamId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
     let left: Buf<TyId> = Buf::new();
     left.push(t);
     while let Some(t) = left.pop() {
-        if !cx.types.has_params(t) || MOST < met.len() || !met.insert(t) { continue };
+        if !cx.types.has_params(t) || !met.insert(t) { continue };
         match cx.ty(t) {
             Ty::Param(p) => out.push(p),
             Ty::Ref(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) | Ty::Ptr(_, u) => left.push(u),
-            Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Mutex(u) => left.push(u),
-            Ty::Array(_, u) | Ty::Slice(u) => left.push(u),
-            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Mutex(u) | Ty::Atomic(u) => left.push(u),
+            Ty::Array(_, u) | Ty::Slice(u) | Ty::Cont(u, _) => left.push(u),
+            Ty::Queue(u, _) | Ty::Slots(u, _) => left.push(u),
+            Ty::Named(_, _, us) | Ty::Owner(_, _, us) => {
+                left.extend_from_slice(cx.types.tys(us))
+            },
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = cx.types.fn_of(f);
+                left.extend_from_slice(cx.types.tys(f.params));
+                left.push(f.ret)
+            },
             _ => (),
         }
     };
@@ -504,6 +564,22 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Backs, destroyed: &HashSet<ParamI
     Alloc,
     Panic,
 {
+    for u in &mut b.units {
+        for &(t, p) in &u.inside {
+            if cx.meets.hands(t.to, t.at, t.cap) {
+                pairs(&mut u.under, (t.of, p));
+            }
+        }
+    };
+    for r in &mut b.ran {
+        if r.within.len == 0 { continue };
+        let under = Buf::from_slice(rows(&b.params, r.under));
+        for &t in rows(&b.through, r.within) {
+            if cx.meets.hands(t.to, t.at, t.cap) { once(&mut under, t.of) }
+        };
+        r.under = put(&mut b.params, &under)
+    };
+    let known: HashMap<TyId, Bool> = HashMap::new();
     let more = true;
     while more {
         more = false;
@@ -512,7 +588,8 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Backs, destroyed: &HashSet<ParamI
             let Back { enters, loans, under, hands, .. } = done(cx, f, b, r.to);
             for &p in &enters {
                 // An owner that the callee's parameter does not show, nor may be, its entry does not say.
-                let told = r.under.len != 0 && tells(cx, f, r.to, p, destroyed);
+                let told = tells(cx, f, r.to, p, destroyed, &mut known);
+                if !told && p < CLOSURE { continue };
                 for &q in &b.reached(r, p) {
                     for i in 0..r.under.count() {
                         if !told { break };
@@ -573,7 +650,7 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Backs, destroyed: &HashSet<ParamI
         u.hands.retain(|p| p.1 < CLOSURE)
     };
     // A destruction says it already.
-    let known: HashMap<TyId, Bool> = HashMap::new();
+    known.clear();
     for u in 0..f.units.len() {
         let check::row::Unit_::Fn(g) = f.units[u].is else { continue };
         let ps: Buf<Param> = Buf::from_slice(rows(&cx.prog.params, cx.prog.fun(g).params));
@@ -608,15 +685,23 @@ impl Backs {
 }
 
 // Whether the entry of `g` says that it enters the backing of its parameter `p`, where its body does.
-fn tells(cx: &mut Cx, f: &Follow, g: FnId, p: u32, destroyed: &HashSet<ParamId>) -> Bool with
-    Alloc,
-    Panic,
-{
+fn tells(
+    cx: &mut Cx,
+    f: &Follow,
+    g: FnId,
+    p: u32,
+    destroyed: &HashSet<ParamId>,
+    known: &mut HashMap<TyId, Bool>,
+) -> Bool with Alloc, Panic {
     if f.unit_of(g).is_none() { return true };
     // What a closure's parameter reaches is the unit's to say, by those that `stands` has for it.
     if p >= CLOSURE { return false };
     let t = rows(&cx.prog.params, cx.prog.fun(g).params)[usize::from(p)].ty;
-    carries(cx, t).held || is_told(cx, t, destroyed)
+    known.get(&t).copied() ?? {
+        let is = carries(cx, t).held || is_told(cx, t, destroyed);
+        known.insert(t, is);
+        is
+    }
 }
 
 // Whether parameter `p` of unit `u` is a callback.
@@ -633,7 +718,7 @@ fn is_code(cx: &Cx, g: FnId, p: u32) -> Bool with Panic {
 // What function `g` does behind its parameters: as its unit does, or as its entry says.
 fn done(cx: &Cx, f: &Follow, b: &Backs, g: FnId) -> Back with Alloc, Panic {
     if let Some(u) = f.unit_of(g) { return b.units[u].clone() };
-    let Back { enters, loans, under, hands, lends } = Back::new();
+    let Back { enters, loans, under, hands, lends, inside } = Back::new();
     let row = cx.prog.fun(g);
     let param = |n: &[u8]| -> Option<u32> {
         let n: &[u8] = if n == b"self" { b"__self" } else { n };
@@ -664,5 +749,5 @@ fn done(cx: &Cx, f: &Follow, b: &Backs, g: FnId) -> Back with Alloc, Panic {
             }
         }
     };
-    Back { enters, loans, under, hands, lends }
+    Back { enters, loans, under, hands, lends, inside }
 }

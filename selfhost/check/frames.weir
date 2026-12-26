@@ -39,7 +39,7 @@ pub fn framed(cx: &mut Cx, f: &Follow, asked: &mut Buf<(usize, Need)>) with Allo
             allocates(cx, f, &stops, u, h, k);
             forwards(cx, f, u, h)
         };
-        for &a in &f.written(u) {
+        for &a in f.written(u) {
             match a.did {
                 Did::Tables(b) => {
                     asks_tail(cx, f, (u, b), Whose::Task, a.line, asked);
@@ -56,7 +56,7 @@ pub fn framed(cx: &mut Cx, f: &Follow, asked: &mut Buf<(usize, Need)>) with Allo
             }
         };
         // A task's frame is its table's, so its calls are on no cycle of its unit's.
-        for &a in &f.acts(u) {
+        for &a in f.acts(u) {
             match a.did {
                 Did::Call(g, caps) => {
                     let v = f.unit_of(g) ?? continue;
@@ -85,10 +85,9 @@ pub fn framed(cx: &mut Cx, f: &Follow, asked: &mut Buf<(usize, Need)>) with Allo
 fn guards(cx: &Cx, f: &Follow, u: usize, h: HandlerId, k: u32) -> Bool with Alloc, Panic {
     let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
     if c.cont.is_some() || !(c.kind is Kind::Once) { return false };
-    let acts = f.placed(u);
-    let from = (acts.first() ?? return false).0;
+    let from = (f.placed(u).next() ?? return false).0;
     let to = from;
-    for &(i, a) in &acts {
+    for (i, a) in f.placed(u) {
         if a.did is Did::Resumes(_) { break };
         to = i + 1
     };
@@ -125,10 +124,8 @@ fn forwards(cx: &Cx, f: &Follow, u: usize, h: HandlerId) with Alloc, Panic, Repo
     if h.recv is ast::Recv::Shared { return };
     let n = cx.prog.effect((h.effect ?? return).effect).name;
     if n == name::ALLOC || n == name::FREE { return };
-    for &a in &f.acts(u) {
-        if waits(cx, f, u, a) || f.lets_wait(cx, u, a) {
-            return tells(Rule::Loan, a.line, || say_frame::forwards(cx, a))
-        }
+    for &a in f.acts(u) {
+        if waits(cx, f, u, a) { return tells(Rule::Loan, a.line, || say_frame::forwards(cx, a)) }
     }
 }
 
@@ -139,9 +136,10 @@ fn waits(cx: &Cx, f: &Follow, u: usize, a: Act) -> Bool with Alloc, Panic {
         Fn(g) => cx.prog.fun(g).caps,
         _ => return false,
     };
-    f.entered(cx, u, a).iter().any(|&(b, op)| {
-        b is By::Param(_) && f.kind_of(cx, caps, b, op) is Some(Kind::Linear | Kind::Once)
-    })
+    f.lets_out(cx, u, a).iter().any(|b| *b is By::Param(_))
+        || f.entered(cx, u, a).iter().any(|&(b, op)| {
+            b is By::Param(_) && f.kind_of(cx, caps, b, op) is Some(Kind::Linear | Kind::Once)
+        })
 }
 
 // Whether other tasks may run where act `a` of unit `u` does (R-Loan clause 7).
@@ -160,7 +158,7 @@ pub fn halts(cx: &Cx, f: &Follow, u: usize, a: Act) -> Bool with Alloc, Panic {
 fn calls(f: &Follow) -> Buf<Edge> with Alloc, Panic {
     let out: Buf<Edge> = Buf::new();
     for u in 0..f.units.len() {
-        for &a in &f.acts(u) {
+        for &a in f.acts(u) {
             for &v in &f.runs(a) { out.push(Edge { from: count(u), to: count(v) }) }
         }
     };
@@ -265,7 +263,7 @@ fn stopping(cx: &Cx, f: &Follow) -> Buf<Bool> with Alloc, Panic {
         more = false;
         for u in 0..f.units.len() {
             if out[u] { continue };
-            let found = f.acts(u).iter().any(|a| {
+            let found = f.acts(u).any(|a| {
                 f.runs(*a).iter().any(|v| out[*v] && !(f.units[*v].is is Unit_::Clause(_, _)))
                     || f.entered(cx, u, *a).iter().any(|&(b, op)| {
                         let By::Installed(h, _, _) = b else { return false };
@@ -296,7 +294,7 @@ fn allocates(cx: &Cx, f: &Follow, stops: &Buf<Bool>, u: usize, h: HandlerId, k: 
     let n = cx.prog.effect(of.effect).name;
     let c = rows(&cx.prog.clauses, h.clauses)[usize::from(k)];
     if n != name::ALLOC && n != name::FREE { return };
-    for &a in &f.acts(u) {
+    for &a in f.acts(u) {
         let waits = f.entered(cx, u, a).iter().any(|&(b, op)| {
             b is By::Param(_) && f.kind_of(cx, h.caps, b, op) is Some(Kind::Linear | Kind::Once)
         });

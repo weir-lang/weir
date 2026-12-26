@@ -23,7 +23,7 @@ use check::handing;
 use check::into;
 use check::into::{Pointing};
 use check::kind::{parts};
-use check::meets::{Meet, Whose};
+use check::meets::{By, Hold, Meet, Whose};
 use check::origin;
 use check::origin::{Act, Callee, Covers, InstId, Loan, NONE, NodeId, Row, ValId};
 use check::path::{ANY_FIELD, Place, SELF, Step, is_inline};
@@ -35,6 +35,7 @@ use check::row::{Follow, Unit_};
 use check::served;
 use check::served::{Serving};
 use check::say_bound::{because};
+use check::say_conform;
 use check::supply;
 use check::supply::{Need};
 use check::say_loan;
@@ -63,6 +64,8 @@ enum Told: forget copy {
     // The use in this row, of this loan, was reported: what that expression ended of the same place is
     // the report's too.
     Use(u32, Dep),
+    // The holder `.0` had a borrow of a state that row `.1` may enter.
+    Had(Dep, u32),
     // What the row does itself.
     Fault(u32),
     // The operands of the call in this row, handed on together.
@@ -107,9 +110,11 @@ pub struct Run {
     // What closures handed on captured, and what that is where they run.
     pub again: Again,
     // Which borrow asks it, of whom and of which instance's state, and where that is entered.
-    whys: Buf<(u32, Option<Who>, Option<InstId>, End)>,
+    whys: Buf<(u32, Option<Who>, Option<InstId>, Hold, End)>,
     // The rows where code that the unit does not see runs, and whether it is an owner's backing.
     pub unseen: Buf<(u32, Bool)>,
+    // Those where one may enter the `shared` instance that the unit is a clause of.
+    pub backed: Buf<u32>,
     // Where owners draw storage or give it back, and the bytes that serve the allocator's own region.
     pub drawn: Drawn,
     pub serving: Serving,
@@ -178,9 +183,14 @@ fn judges(cx: &mut Cx, r: &mut Run, before: &Buf<Option<Path>>) with Alloc, Pani
     for k in r.asked.iter() { cx.shares.push((cx.here.row, k)) };
     // One whose holder is known says more.
     for named in [true, false] {
-        for &(of, by, i, e) in &r.whys {
+        for &(of, by, i, how, e) in &r.whys {
             if by.is_some() != named { continue };
             let n = Need { of, is: supply::What::Is(Nature::Shared) };
+            if let (Receiver, Some(i)) = (how, i) {
+                let t = say_conform::reenters(cx, i);
+                because(cx, cx.here.row, n, Rule::NoReentry, e.line, &t);
+                continue
+            };
             let t = match r.unseen.iter().find(|x| x.0 == e.row) {
                 Some(x) => say_loan::unseen(cx, by, i, x.1),
                 None => say_loan::entered(cx, by, i, e.row),
@@ -201,7 +211,7 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
     let f = if let Fn(f) = cx.here.is { Some(f) } else { None };
     // A clause may draw storage from an owner in a field.
     let clause = cx.here.is is Clause(_, _) | Finally(_);
-    let meets = Whose::of(cx.here.is).filter(|_| clause || may_meet(cx));
+    let meets = Whose::of(cx.here.is).filter(|_| clause || may_meet(cx, all));
     if meets.is_none() && (f.is_none() || !writes) { return false };
     if let Some(at) = cx.meets.goes(cx.here.row) { if !is_stale(cx, at) { return false } };
     let turn = cx.meets.now();
@@ -262,11 +272,24 @@ fn is_stale(cx: &Cx, at: u32) -> Bool {
         })
 }
 
-// Whether an op of a capability parameter, or code given one, may lend its state.
-fn may_meet(cx: &mut Cx) -> Bool with Alloc, Panic {
-    if !cx.here.trace.insts.iter().any(|i| i.from is Source::Param(_)) { return false };
+// Whether what the unit holds of its capability parameters, or calls its callbacks with, may be its callers'
+// to judge.
+fn may_meet(cx: &mut Cx, all: &Follow) -> Bool with Alloc, Panic {
+    let given = cx.here.trace.insts.iter().any(|i| i.from is Source::Param(_));
+    if given && cx.meets.knows_glue() {
+        let u = cx.here.row;
+        if all.gifts(u).len != 0 { return true };
+        if all.written(u).iter().any(|a| a.did is row::Did::Ends(_, _)) { return true }
+    };
     for i in 0..cx.here.trace.calls.len() {
         let c = cx.here.trace.calls[i];
+        if c.what is Callee::Unseen(_) && c.caps.count() != 0 { return true };
+        if !given {
+            // It may hand a callback on.
+            if let Fn(f) = c.what { if !cx.meets.of(Whose::Fn(f)).is_empty() { return true } };
+            if c.what is Callee::Op(_, _) && c.args.count() != 0 { return true };
+            continue
+        };
         if c.caps.count() == 0 && !(c.what is Callee::Op(_, _)) { continue };
         // A clause that holds its own may be entered by a backing.
         if c.what is Callee::Op(_, _) && c.args.count() != 0 { return true };
@@ -345,6 +368,7 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
         again: Again::new(cx),
         whys: Buf::new(),
         unseen: Buf::new(),
+        backed: Buf::new(),
         left: Buf::new(),
         drawn: Drawn::new(cx, all),
         serving: Serving::new(),
@@ -469,6 +493,10 @@ impl Run {
                 }
             }
         };
+        // A block's value is used as the block ends.
+        for i in 0..self.operands.len() {
+            if t.is_blocked(ValId(number(i))) { self.operands[i] = Operand::No }
+        };
         for r in &t.rows {
             match r.act {
                 Resumes(_, v, _) => self.operands[usize::from(v.0)] = Operand::Reserved,
@@ -515,12 +543,14 @@ impl Run {
         if !self.noted.contains(&m) { self.noted.push(m) }
     }
 
-    pub fn asks(&mut self, k: u32, by: Option<Who>, i: Option<InstId>, e: End) with Alloc {
+    pub fn asks(&mut self, k: u32, by: Option<Who>, i: Option<InstId>, how: Hold, e: End) with
+        Alloc,
+    {
         self.asked.insert(k);
         let is_known = self.whys.iter().any(|w| {
-            w.0 == k && w.1 == by && w.2 == i && w.3.row == e.row
+            w.0 == k && w.1 == by && w.2 == i && w.4.row == e.row
         });
-        if !is_known { self.whys.push((k, by, i, e)) }
+        if !is_known { self.whys.push((k, by, i, how, e)) }
     }
 
     // Whether what row `at` does itself was reported; it is, after this.
@@ -698,6 +728,8 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Alloc, Panic, Report {
     let ends = End { how: How::Written, row, line };
     match act {
         Names(l) => {
+            // What an abort brought into a guard's code is told where the abort is.
+            guards(cx, r, l, at, line, true);
             let d = r.dep(slot(l));
             let hs = r.u.of(d);
             used(cx, r, Who::Local(l), &hs, line)
@@ -758,6 +790,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Alloc, Panic, Report {
             handing::calls(cx, r, usize::from(i), ends);
             handing::left_there(cx, r, usize::from(i))
         },
+        Raises(i, op, vs) => handing::raises(cx, r, i, op, vs, ends),
         Found(v) => {
             let hs = r.of(v);
             used(cx, r, Who::Callee, &hs, line)
@@ -793,7 +826,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Alloc, Panic, Report {
         Leaves(ls, _) => leaves(cx, r, ls, ends),
         Quits(ls) => {
             // A guard's uses are told where the abort is that runs it.
-            for &l in &cx.here.trace.guard_uses(at) { guards(cx, r, l, at, ends.line) };
+            for &l in &cx.here.trace.guard_uses(at) { guards(cx, r, l, at, ends.line, false) };
             leaves(cx, r, ls, ends)
         },
         Exits(v, inner) => {
@@ -845,11 +878,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Alloc, Panic, Report {
         },
         Over(v) => r.drops(v),
         Flees(_) => gains(cx, r),
-        Raises(i, _, vs) => {
-            let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));
-            entering::raises(cx, r, i, &vs, ends)
-        },
-        Panics(i) => entering::raises(cx, r, i, &Buf::new(), ends),
+        Panics(i) => entering::panics(cx, r, i, ends),
         Installs(i, vs) => handing::installs(cx, r, i, vs, ends),
         Finishes(i) => handing::finishes(cx, r, i, ends),
         Lingers(i, _) => handing::lingers(cx, r, i, ends),
@@ -921,6 +950,42 @@ impl Run {
         self.is_ended_at(cx, by, d, e, e.line)
     }
 
+    // Row `e.row` may enter `i`, or the instance of the clause, whose state `by` borrows: told once of
+    // each that has one there.
+    pub fn enters(&mut self, cx: &Cx, by: Option<Who>, i: Option<InstId>, e: End) with
+        Alloc,
+        Panic,
+        Report,
+    {
+        if let Some(d) = by.and_then(|w| self.holder(w)) {
+            let t = Told::Had(d, e.row);
+            if self.told.contains(&t) { return };
+            self.told.push(t)
+        };
+        let backed = i.is_none() && self.backed.contains(&e.row);
+        let unseen = if i.is_some() { self.unseen.iter().find(|x| x.0 == e.row) } else { None };
+        tells(
+            Rule::Loan,
+            e.line,
+            || if backed {
+                say_loan::backed(cx, by)
+            } else if let Some(x) = unseen {
+                say_loan::unseen(cx, by, i, x.1)
+            } else {
+                say_loan::entered(cx, by, i, e.row)
+            },
+        )
+    }
+
+    // What `w`, a local or an instance, is.
+    fn holder(&mut self, w: Who) -> Option<Dep> with Alloc, Panic {
+        match w {
+            Local(l) => Some(self.dep(slot(l))),
+            Cap(i) => Some(self.dep(inst(i))),
+            _ => None,
+        }
+    }
+
     // The same, told of `line`.
     pub fn is_ended_at(&mut self, cx: &Cx, by: Who, d: Dep, e: End, line: u32) with
         Alloc,
@@ -936,6 +1001,17 @@ impl Run {
     }
 }
 
+// Whether `w`, a local or an instance of the unit, was made before row `at`.
+pub fn was_there(cx: &Cx, w: Who, at: u32) -> Bool with Panic {
+    cx.here.trace.rows[..usize::from(at)].iter().any(
+        |r| match (w, r.act) {
+            (Local(l), Binds(x, _) | Pays(x, _, _, _)) => x == l,
+            (Cap(i), Installs(j, _)) => i == j,
+            _ => false,
+        },
+    )
+}
+
 // Judges a use on `line` of `by`, which holds `from`: no loan it comes to may have ended.
 pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Alloc, Panic, Report {
     let lost: Option<Held> = None;
@@ -945,7 +1021,11 @@ pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Alloc,
     for h in &r.u.web.whole(&r.u.now, from) {
         if let What::Met(k) = r.u.web.what(h.of) {
             let m = *r.met.at(MetId(k));
-            if m.by is By::Beside(_) | By::Taken(_) { r.notes_beside(m, line) } else { r.notes(m) }
+            if m.by is By::Beside(_) | Taken(_) | Called(_) {
+                r.notes_beside(m, line)
+            } else {
+                r.notes(m)
+            }
         };
         if h.end == LIVE { continue };
         let e = r.u.web.end_of(h.end);
@@ -954,7 +1034,7 @@ pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Alloc,
             Reshaped => shape = Some(h.of),
             Asked(k) => {
                 let i = entered_of(r.u.web.what(h.of));
-                r.asks(k, Some(by), i, e)
+                r.asks(k, Some(by), i, Hold::Lent, e)
             },
             Written => {
                 if r.told.contains(&Told::Held(h.of, e.row)) {
@@ -966,10 +1046,12 @@ pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Alloc,
             // The use that entered the instance is the fault, whatever this is one of.
             Entered => {
                 let t = Told::Held(h.of, e.row);
-                if !r.told.contains(&t) {
-                    r.told.push(t);
+                let first = !r.told.contains(&t);
+                if first { r.told.push(t) };
+                // Another that had one there by then is a mistake of its own.
+                if first || was_there(cx, by, e.row) {
                     let i = entered_of(r.u.web.what(h.of));
-                    tells(Rule::Loan, e.line, || say_loan::entered(cx, Some(by), i, e.row))
+                    r.enters(cx, Some(by), i, e)
                 }
             },
         }
@@ -1102,11 +1184,19 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
     };
     if !borrow {
         // A copy of what lies there holds what that does; only past a borrow is it of what is behind.
-        return if inline {
-            kept(cx, r, t, &of)
-        } else {
-            kept(cx, r, t, &r.u.web.whole(&r.u.now, &of))
-        }
+        if inline { return kept(cx, r, t, &of) };
+        let all = r.u.web.whole(&r.u.now, &of);
+        let steps = rows(&cx.here.trace.steps, p.steps);
+        let field = steps.first() is Some(Step::Star)
+            && steps[1..].iter().all(|s| s is Step::Field(_));
+        if field && cx.ty(t) is Ty::Borrow(Mutability::Shared, _) {
+            // One that lies in what a parameter points to is of that only where that holds a borrow of itself.
+            let within = Buf::from_slice(&all);
+            all.retain(|h| {
+                !r.u.is_first(h.of) || within.iter().any(|x| r.u.live(x.of).contains(h.of))
+            })
+        };
+        return kept(cx, r, t, &all)
     };
     // An `&mut` past a handle, which is refused, is of all that a copy of that reaches.
     let written = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
@@ -1195,6 +1285,22 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
             },
         );
         r.u.put(to, hs)
+    };
+    // What it ended that lies beside the place is no loan of a value that leads to none.
+    if excl && !cx.borrows(u) {
+        let hs = r.u.of(to);
+        let gone: BitSet<Dep> = BitSet::new();
+        for h in &hs {
+            if h.end == LIVE || s.through.contains(h.of) { continue };
+            let by = r.u.web.end_of(h.end);
+            if by.how is How::Written && by.row == e.row {
+                gone.insert(h.of);
+            }
+        };
+        if !gone.is_empty() {
+            hs.retain(|h| !gone.contains(h.of));
+            r.u.put(to, hs)
+        }
     };
     r.u.holds(to, d)
 }
@@ -1360,8 +1466,14 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
     }
 }
 
-// A guard that an abort on `line` runs uses `l`: no loan that it holds may have ended.
-fn guards(cx: &mut Cx, r: &mut Run, l: LocalId, at: usize, line: u32) with Alloc, Panic, Report {
+// A guard that an abort on `line`, at row `at`, runs uses `l`: no loan that it holds may have ended.
+// `there`: the code is the guard's by now, or none's.
+fn guards(cx: &mut Cx, r: &mut Run, l: LocalId, at: usize, line: u32, there: Bool) with
+    Alloc,
+    Panic,
+    Report,
+{
+    if there && cx.here.trace.on_aborts.is_empty() { return };
     let d = r.dep(slot(l));
     for h in &r.u.web.whole(&r.u.now, &r.u.of(d)) {
         if h.end == LIVE { continue };
@@ -1370,6 +1482,11 @@ fn guards(cx: &mut Cx, r: &mut Run, l: LocalId, at: usize, line: u32) with Alloc
         // One that no callback may take is of its envelope (R-Envelope clause 9).
         let by = cx.here.trace.trials_at(at);
         if !by.is_empty() { return cx.tries(&by) };
+        if there {
+            let (lo, hi, first) = cx.here.trace.aborted_to(at, e.row) ?? return;
+            if lo <= e.row < hi { continue };
+            line = first
+        };
         let t = Told::Held(h.of, e.row);
         if r.told.contains(&t) { return };
         r.told.push(t);
@@ -1472,8 +1589,13 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         own.retain(|h| h.end != LIVE || met(*h));
         if cx.borrows(t) {
             let left: Buf<Held> = Buf::new();
+            // Of two places it may be, neither is replaced for certain (clause 28).
+            let several = place.is_none() && s.base.len() > 1;
             for h in &own {
-                let stays = met(*h) || is_reshaped(r, *h) || !r.u.may_hold(cx, Some(t), h.of);
+                let stays = several
+                    || met(*h)
+                    || is_reshaped(r, *h)
+                    || !r.u.may_hold(cx, Some(t), h.of);
                 if stays { left.push(*h) }
             };
             own = left

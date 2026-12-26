@@ -5,7 +5,7 @@
 // and judged where the unit is called, installed or run as glue.
 use std::buf::{Buf};
 use std::id::{BitSet};
-use ast::{Recv};
+use ast::{Kind, Recv};
 use builtin::{Op};
 use check::canon::{is_trait};
 use check::cx::{Cx, LocalId, Source};
@@ -14,13 +14,14 @@ use check::decl::{FnId};
 use check::excl::{only};
 use check::holds::{positions};
 use check::into;
-use check::lent::{Run, used};
+use check::lent::{Run, used, was_there};
 use check::limits;
 use check::loan;
 use check::carry::{carries};
-use check::meets::{By, Hold, Meet, OWN, Whose};
+use check::meets::{By, Hold, MADE, Meet, OWN, Whose};
+use check::origin;
 use check::origin::{Callee, Called, InstId, Instance, NONE, ValId, number};
-use check::report::{Report, Rule};
+use check::report::{Report, Rule, Told};
 use check::row::{Unit_};
 use check::path::{SELF};
 use check::say_conform;
@@ -59,15 +60,11 @@ impl Entry {
     }
 }
 
-// The clause of instance `i` that does not come back runs, given `vs`.
-pub fn raises(cx: &mut Cx, r: &mut Run, i: InstId, vs: &Buf<ValId>, e: End) with
-    Alloc,
-    Panic,
-    Report,
-{
+// A node's check may run the `panic` clause of instance `i`.
+pub fn panics(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Alloc, Panic, Report {
     let en = Entry::of(&[i]);
     given(cx, r, &mut en);
-    enters(cx, r, &en, vs, e)
+    enters(cx, r, &en, &Buf::new(), e)
 }
 
 // What a call may enter: its capabilities, what its operands bring, and all those are given.
@@ -96,10 +93,16 @@ pub fn entered(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) -> Entry w
         Lock => !vs.first().is_some_and(|v| r.locked.contains(v)),
         _ => true,
     };
-    for &v in vs {
+    for &v in vs, i in 0usize.. {
         if v == NONE { continue };
         codes(cx, r, v, &mut out);
-        if !draws { continue };
+        // An `&out` parameter is over storage that holds no owner.
+        let sets = if let Fn(f) = c.what {
+            rows(&cx.prog.params, cx.prog.fun(f).params).get(i).is_some_and(|p| p.out)
+        } else {
+            false
+        };
+        if !draws || sets { continue };
         let of = r.live(v);
         backings(cx, r, &of, &mut out)
     };
@@ -108,7 +111,7 @@ pub fn entered(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) -> Entry w
 }
 
 // The place of `l` among the unit's parameters, which are its first locals.
-fn place(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
+pub fn place(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
     let ps = &cx.here.trace.params;
     // Those of closures are among them.
     if !ps.contains(&l) || cx.local_of(l).depth != 0 { return None };
@@ -196,7 +199,8 @@ pub fn enters(cx: &mut Cx, r: &mut Run, en: &Entry, vs: &Buf<ValId>, e: End) wit
     for &i in &en.insts {
         let d = r.dep(inst(i));
         let hs = r.u.of(d);
-        used(cx, r, Who::Cap(i), &hs, e.line);
+        let at = origin::cap_named(&cx.here.trace, i, usize::from(r.row)) ?? e.line;
+        used(cx, r, Who::Cap(i), &hs, at);
         let keep: BitSet<Dep> = BitSet::new();
         for &v in vs {
             let of = r.live(v);
@@ -245,6 +249,7 @@ fn state(cx: &mut Cx, r: &mut Run, i: InstId, vs: &Buf<ValId>, e: End) with Allo
         None
     };
     let lets = shared || asked.is_some();
+    let lasting = false;
     let bad = is_handed(cx, r, d, vs, lets)
         || lets
             && !is_typed(cx, r)
@@ -253,8 +258,9 @@ fn state(cx: &mut Cx, r: &mut Run, i: InstId, vs: &Buf<ValId>, e: End) with Allo
                 for &v in vs { shown = shown || shows(cx, r, d, v) };
                 shown
             };
-    let by: Option<Who> = None;
+    let spare = if asked.is_some() { readers(cx, r) } else { BitSet::new() };
     // What a handler in scope or the clause's own state holds is live as long as that.
+    let by: Buf<InstId> = Buf::new();
     for &x in &r.u.web.holders(&r.u.now) {
         let lasts = match r.u.web.what(x) {
             Inst(j) => j != i.0 && !shared,
@@ -265,13 +271,25 @@ fn state(cx: &mut Cx, r: &mut Run, i: InstId, vs: &Buf<ValId>, e: End) with Allo
             _ => false,
         };
         if !lasts || !r.u.live(x).contains(d) { continue };
-        if let Inst(j) = r.u.web.what(x) { if !bad { by = Some(Who::Cap(InstId(j))) } };
-        bad = true
+        if let (Inst(j), Some(k), true) = (r.u.web.what(x), asked, spare.contains(x)) {
+            r.asks(k, Some(Who::Cap(InstId(j))), Some(i), Hold::Lent, e);
+            continue
+        };
+        if let Inst(j) = r.u.web.what(x) { by.push(InstId(j)) };
+        lasting = true
     };
-    if bad { is_wrong(cx, r, by, if own { None } else { Some(i) }, e) };
+    let of = if own { None } else { Some(i) };
+    if lasting && !bad && !by.is_empty() {
+        for &j in &by { r.enters(cx, Some(Who::Cap(j)), of, e) }
+    } else if bad || lasting {
+        is_wrong(cx, r, None, of, e)
+    };
+    bad |= lasting;
     entered_as(cx, r, d, asked, shared, &Buf::new(), e);
     if let Some(k) = asked {
-        if !bad && !shared && is_handed(cx, r, d, vs, false) { r.asks(k, None, Some(i), e) }
+        if !bad && !shared && is_handed(cx, r, d, vs, false) {
+            r.asks(k, None, Some(i), Hold::Lent, e)
+        }
     }
 }
 
@@ -297,7 +315,7 @@ fn entered_as(
     let k = asked ?? return;
     if is_handed(cx, r, d, vs, false) {
         let i = named(r, d);
-        r.asks(k, None, i, e)
+        r.asks(k, None, i, Hold::Lent, e)
     };
     r.u.web.marks(&mut r.u.now, d, End { how: How::Asked(k), ..e }, &spare, true)
 }
@@ -342,7 +360,7 @@ pub fn left(cx: &mut Cx, r: &mut Run, before: &Buf<(InstId, BitSet<Dep>)>, e: En
                 _ => continue,
             };
             if let Param(k) = i.from {
-                r.asks(k, Some(by), Some(b.0), e)
+                r.asks(k, Some(by), Some(b.0), Hold::Lent, e)
             } else {
                 tells(Rule::Loan, e.line, || say_loan::entered(cx, Some(by), Some(b.0), e.row))
             }
@@ -362,7 +380,7 @@ fn is_wrong(cx: &Cx, r: &mut Run, by: Option<Who>, i: Option<InstId>, e: End) wi
     Report,
 {
     if r.is_told(e.row) { return };
-    tells(Rule::Loan, e.line, || say_loan::entered(cx, by, i, e.row))
+    r.enters(cx, by, i, e)
 }
 
 // The body that a continuation goes on with may enter whatever the unit is given (clause 5).
@@ -386,7 +404,16 @@ pub fn of_own(cx: &mut Cx, r: &mut Run, e: End) with Alloc, Panic {
     let at = End { how: How::Entered, ..e };
     for d in &r.u.web.held_loans(&r.u.now) {
         if shared && !r.u.is_excl(d) { continue };
-        if r.u.is_of_self(d) { r.u.web.ends(&mut r.u.now, d, at, &BitSet::new()) }
+        if r.u.is_of_self(cx, d) { r.u.web.ends(&mut r.u.now, d, at, &BitSet::new()) }
+    };
+    // A closure that names the state holds it.
+    let own = r.dep(What::Own);
+    for &(l, b) in &cx.here.trace.closures() {
+        let writes = cx.here.trace.written(b).iter().any(|p| p.root == SELF);
+        if !(writes || !shared && cx.here.trace.reads_state(b)) { continue };
+        if !was_there(cx, Who::Local(l), e.row) { continue };
+        let d = r.dep(slot(l));
+        r.u.web.loses(&mut r.u.now, d, own, at)
     }
 }
 
@@ -398,7 +425,7 @@ fn is_typed(cx: &Cx, r: &Run) -> Bool with Panic {
         let what = cx.here.trace.calls[usize::from(k)].what;
         what is Callee::Built(_) && !(what is Callee::Built(Op::Gen(Set)))
     } else {
-        true
+        !(cx.here.trace.rows[usize::from(r.row)].act is Act::Raises(_, _, _))
     }
 }
 
@@ -408,6 +435,7 @@ fn of_shared(cx: &mut Cx, r: &mut Run, vs: &Buf<ValId>, e: End) with Alloc, Pani
     let (State(h, _), Unit_::Clause(_, _)) = (cx.here.self_, cx.here.is) else { return };
     if !(cx.prog.handler(h).recv is Recv::Shared) { return };
     let own = r.dep(What::Own);
+    if !r.backed.contains(&e.row) { r.backed.push(e.row) };
     if is_handed(cx, r, own, vs, true) { is_wrong(cx, r, None, None, e) };
     of_own(cx, r, e)
 }
@@ -489,6 +517,9 @@ fn meets(cx: &mut Cx, r: &mut Run, by: By, vs: &Buf<ValId>, e: End) with Alloc, 
     };
     for k in 0..cx.here.trace.insts.len() {
         let i = cx.here.trace.insts[k];
+        if i.from is Source::Closure && !(by is By::Cap(_)) && by != By::Backing(OWN) {
+            held_across(cx, r, Meet { of: number(k), by: beside(by), excl: false }, vs, e)
+        };
         let Source::Param(p) = i.from else { continue };
         if by == By::Cap(p) { continue };
         let d = r.dep(What::State(number(k)));
@@ -543,8 +574,8 @@ fn held_across(cx: &mut Cx, r: &mut Run, at: Meet, vs: &Buf<ValId>, e: End) with
     }
 }
 
-// Closure `b` is called by name, given `caps` and `vs`: no borrow it holds of the state of one is live
-// where another it enters, or the backing of what it is handed, may enter that (clause 13).
+// Closure `b` is called by name, given `caps` and `vs`: what it holds of an instance is met by all that is
+// supplied for its capability parameters, and by the backings of what it is handed (clause 13).
 pub fn supplied_closure(
     cx: &mut Cx,
     r: &mut Run,
@@ -554,36 +585,67 @@ pub fn supplied_closure(
     e: End,
 ) with Alloc, Panic, Report {
     for &(m, line) in &Buf::from_slice(&r.beside) {
-        if let By::Taken(l) = m.by {
-            let ps = cx.here.trace.params_of(b);
-            // The last is the first there.
-            let j = ps.len -| 1 -| (ps.iter().position(|p| p.0 == l) ?? continue);
-            let en = Entry::new();
-            if j < vs.len() && vs[j] != NONE {
-                let of = r.live(vs[j]);
-                backings(cx, r, &of, &mut en)
-            };
-            given(cx, r, &mut en);
-            let u = given_to(cx, b, caps, m.of) ?? InstId(m.of);
-            if clash(cx, r, u, &en, m, e) && !r.is_told(e.row) {
-                tells(Rule::Loan, line, || say_loan::entered(cx, None, Some(u), e.row))
-            };
-            continue
+        let to = given_to(cx, b, caps, m.of);
+        let en = Entry::new();
+        match m.by {
+            Beside(i) => {
+                let by = given_to(cx, b, caps, i);
+                if to.is_none() && by.is_none() { continue };
+                en.adds(&[by ?? InstId(i)])
+            },
+            Taken(l) => {
+                let ps = cx.here.trace.params_of(b);
+                if let Some(j) = ps.iter().position(|p| p.0 == l) {
+                    // The last is the first there.
+                    let j = ps.len -| 1 -| j;
+                    if j < vs.len() && vs[j] != NONE {
+                        let of = r.live(vs[j]);
+                        backings(cx, r, &of, &mut en)
+                    }
+                } else if to.is_some() {
+                    en.unsees(brought(cx, LocalId(l)))
+                } else {
+                    continue
+                }
+            },
+            Called(k) if to.is_some() => en.unsees(By::Callback(k)),
+            By::Given(p, k) => {
+                if to.is_some() { supplies(cx, r, p, k, to, e) };
+                continue
+            },
+            _ => continue,
         };
-        let By::Beside(enters) = m.by else { continue };
-        let (of, by) = (given_to(cx, b, caps, m.of), given_to(cx, b, caps, enters));
-        if of.is_none() && by.is_none() { continue };
-        let en = Entry::of(&[by ?? InstId(enters)]);
         given(cx, r, &mut en);
-        if m.how is Hands | Told {
-            enters_receiver(cx, r, &en, m.how is Told, by ?? InstId(enters), of ?? InstId(m.of), e);
-            continue
+        let us = held_of(cx, m.how, to ?? InstId(m.of));
+        let at = if m.how is Receiver { e } else { End { line, ..e } };
+        held(cx, r, &us, &en, m, at, |u| say_loan::entered(cx, None, Some(u), e.row))
+    }
+}
+
+// Callback parameter `p` of the unit is called with `to`, or with what no parameter of the unit is, as its
+// own capability `k`.
+pub fn supplies(cx: &mut Cx, r: &mut Run, p: u32, k: u32, to: Option<InstId>, e: End) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let of = MADE;
+    if let Some(i) = to {
+        let from = cx.here.trace.insts[usize::from(i.0)].from;
+        if from is Source::Closure {
+            let m = Meet { of: i.0, by: By::Given(p, k), excl: false, how: Hold::Given };
+            return r.notes_beside(m, e.line)
         };
-        for &u in &lent_by(cx, of ?? InstId(m.of)) {
-            if clash(cx, r, u, &en, m, e) && !r.is_told(e.row) {
-                tells(Rule::Loan, line, || say_loan::entered(cx, None, Some(u), e.row))
-            }
-        }
+        if let Source::Param(c) = from { of = c }
+    };
+    if !is_clause(cx) {
+        return r.notes(Meet { of, by: By::Given(p, k), excl: false, how: Hold::Given })
+    };
+    // No perform site sees what it calls an argument with, so none could check what that hands an op of it.
+    if let (true, Clause(h, k)) = (of != MADE, cx.here.is) {
+        if r.is_told(e.row) { return };
+        let line = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].line;
+        tells(Rule::NoReentry, line, || say_conform::calls_with(cx, to))
     }
 }
 
@@ -593,41 +655,70 @@ fn given_to(cx: &Cx, b: usize, caps: &[InstId], i: u32) -> Option<InstId> with P
     if at < caps.len { Some(caps[at]) } else { None }
 }
 
-// Closure `b` is handed on by `c`, as argument `j` of `vs`: what it holds of the state of an instance where
-// the backing of an owner it is handed runs meets all that its holder, who makes or has that owner, is given
-// (clause 13).
+// Closure `b` is handed on by `c`, as argument `j` of `vs`, whose code supplies its capability parameters and
+// owners: what the closure holds of one of its own meets what it is called with there, and what it holds of
+// another, where it enters its own or runs the backing of what it is handed, all that code is given
+// (clauses 13 and 31).
 pub fn held_by_holder(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, j: usize, e: End) with
     Alloc,
     Panic,
     Report,
 {
     let b = cx.here.trace.code(vs[j]) ?? return;
-    let ps = Buf::from_slice(cx.here.trace.params_of(b));
-    let own = Buf::from_slice(&cx.here.trace.inner);
-    let is_own = |i: u32| -> Bool { own.iter().any(|x| x.0.0 == i && x.1 == b) };
-    let ms: Buf<Meet> = Buf::new();
-    for &(m, _) in &r.beside {
-        if is_own(m.of) || ms.contains(&m) { continue };
-        let is = match m.by {
-            Taken(l) => ps.iter().any(|p| p.0 == l),
-            Beside(i) => m.how is Hands | Told && is_own(i),
-            _ => false,
-        };
-        if is { ms.push(m) }
-    };
-    if ms.is_empty() { return };
     let caps = match c.what {
         Op(i, _) => Buf::from_slice(&[i]),
         Fn(_) => Buf::from_slice(rows(&cx.here.trace.deps, c.caps)),
         _ => return,
     };
-    // What it supplies for a capability of the closure it makes of any it was given (R-NoReentry clause 10).
+    let ps = Buf::from_slice(cx.here.trace.params_of(b));
+    let own = Buf::from_slice(&cx.here.trace.inner);
+    own.retain(|x| x.1 == b);
+    let nth = |i: u32| -> Option<usize> { Some(own.iter().find(|x| x.0.0 == i)?.2) };
+    let to = called_with(cx, c, &caps, j, own.len());
+    let ms: Buf<Meet> = Buf::new();
+    for &(m, _) in &Buf::from_slice(&r.beside) {
+        let Some(k) = nth(m.of) else {
+            let is = match m.by {
+                Taken(l) => ps.iter().any(|p| p.0 == l),
+                Beside(i) => nth(i).is_some(),
+                _ => false,
+            };
+            if is && !ms.contains(&m) { ms.push(m) };
+            continue
+        };
+        let en = Entry::new();
+        match m.by {
+            Beside(i) if nth(i).is_none() => en.adds(&[InstId(i)]),
+            Called(p) => en.unsees(By::Callback(p)),
+            Taken(l) if !ps.iter().any(|p| p.0 == l) => en.unsees(brought(cx, LocalId(l))),
+            By::Given(p, q) => {
+                for t in &to { if t.0 == k { supplies(cx, r, p, q, t.1, e) } };
+                continue
+            },
+            // Refused as it is handed on (`hands_closure`).
+            _ => continue,
+        };
+        given(cx, r, &mut en);
+        for t in &to {
+            if t.0 != k { continue };
+            if let Some(i) = t.1 {
+                let us = held_of(cx, m.how, i);
+                held(cx, r, &us, &en, m, e, |_| say_loan::holds_own())
+            } else if !(m.how is Receiver) {
+                // Made of any it was given.
+                let us = all_reached(cx, &caps);
+                let m = Meet { how: Hold::Reach, ..m };
+                held(cx, r, &us, &en, m, e, |_| say_loan::holds_own())
+            }
+        }
+    };
+    if ms.is_empty() { return };
     for m in &ms {
         if !(m.by is By::Beside(_)) { continue };
         for &i in &caps {
             let en = Entry::of(&[i]);
             given(cx, r, &mut en);
-            enters_receiver(cx, r, &en, m.how is Told, i, InstId(m.of), e)
+            held(cx, r, &[InstId(m.of)], &en, *m, e, |_| say_loan::held_by_holder())
         }
     };
     // One it neither makes nor was handed, an op of a capability lends it.
@@ -651,11 +742,27 @@ pub fn held_by_holder(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, j: 
         if is_clause(cx) && !m.excl {
             en.unseen.retain(|b| *b == By::Backing(OWN) || b is By::Taken(_))
         };
-        let u = InstId(m.of);
-        if clash(cx, r, u, &en, Meet { how: Hold::Receiver, ..*m }, e) && !r.is_told(e.row) {
-            tells(Rule::Loan, e.line, || say_loan::held_by_holder())
-        }
+        let m = Meet { how: Hold::Reach, ..*m };
+        held(cx, r, &[InstId(m.of)], &en, m, e, |_| say_loan::held_by_holder())
     }
+}
+
+// Which capability `c`, given `caps`, calls its argument `j`, a closure that takes `n`, with as which of
+// them: `None` for one it makes itself.
+fn called_with(cx: &Cx, c: &Called, caps: &[InstId], j: usize, n: usize) -> Buf<(
+    usize,
+    Option<InstId>,
+)> with Alloc, Panic {
+    let out: Buf<(usize, Option<InstId>)> = Buf::new();
+    let Fn(f) = c.what else {
+        for k in 0..n { out.push((k, None)) };
+        return out
+    };
+    for m in &cx.meets.of(Whose::Fn(f)) {
+        let By::Given(p, k) = m.by else { continue };
+        if usize::from(p) == j { out.push((usize::from(k), caps.get(usize::from(m.of)).copied())) }
+    };
+    out
 }
 
 // Whether function `f` may make a value for its callback `j` that is, holds or borrows an owner: one that
@@ -720,56 +827,6 @@ fn lends_carrier(cx: &mut Cx, r: &mut Run, e: EffectId) -> Bool with Alloc, Pani
     false
 }
 
-// What enters `en`, all that entering `i` does, is run by a clause of `to`: `told`, where check::barred
-// judges what that is given. An owner that is not seen meets the receiver where it is.
-fn enters_receiver(
-    cx: &mut Cx,
-    r: &mut Run,
-    en: &Entry,
-    told: Bool,
-    i: InstId,
-    to: InstId,
-    e: End,
-) with Alloc, Panic, Report {
-    let known = if told { reached(cx, i) } else { Buf::new() };
-    reenters(cx, r, en, &known, to, e);
-    let en = Entry { insts: Buf::new(), unseen: en.unseen.clone(), of: None };
-    if is_clause(cx) { en.unseen.retain(|b| *b == By::Backing(OWN) || b is By::Taken(_)) };
-    if en.unseen.is_empty() { return };
-    let m = Meet { of: 0, by: By::Backing(OWN), excl: false, how: Hold::Receiver };
-    if clash(cx, r, to, &en, m, e) && !r.is_told(e.row) {
-        tells(Rule::Loan, e.line, || say_loan::unseen_backing())
-    }
-}
-
-// Code that enters `runs` is handed to an op of `to`: it may not enter that, and what of it is a parameter
-// here is the caller's to tell apart (R-NoReentry clauses 2 and 7). `told`: those check::barred judges.
-fn reenters(cx: &mut Cx, r: &mut Run, runs: &Entry, told: &Buf<InstId>, to: InstId, e: End) with
-    Alloc,
-    Panic,
-    Report,
-{
-    if runs.insts.contains(&to) && !told.contains(&to) && !r.is_told(e.row) {
-        tells(Rule::NoReentry, e.line, || say_conform::reenters_backed())
-    };
-    for &j in &runs.insts {
-        // Who supplies a closure's judges it.
-        let own = cx.here.trace.insts[usize::from(j.0)].from is Closure;
-        if j == to || !own && !(cx.here.trace.insts[usize::from(to.0)].from is Closure) {
-            continue
-        };
-        let how = if told.contains(&j) { Hold::Told } else { Hold::Hands };
-        r.notes_beside(Meet { of: to.0, by: By::Beside(j.0), excl: false, how }, e.line)
-    };
-    let Source::Param(of) = cx.here.trace.insts[usize::from(to.0)].from else { return };
-    for &j in &runs.insts {
-        if told.contains(&j) { continue };
-        if let Source::Param(k) = cx.here.trace.insts[usize::from(j.0)].from {
-            if k != of { r.notes(Meet { of, by: By::Cap(k), excl: false, how: Hold::Hands }) }
-        }
-    }
-}
-
 // Those that entering any of `is` may enter, but what a backing does.
 fn all_reached(cx: &Cx, is: &[InstId]) -> Buf<InstId> with Alloc, Panic {
     let out: Buf<InstId> = Buf::new();
@@ -777,22 +834,23 @@ fn all_reached(cx: &Cx, is: &[InstId]) -> Buf<InstId> with Alloc, Panic {
     out
 }
 
-// Closure `b` is handed on: whoever calls it with capabilities does not see what it borrows of them.
+// Closure `b` is handed on: whoever calls it does not see what it holds of one of its capability parameters
+// where another, or the backing of what it is handed, runs.
 pub fn hands_closure(cx: &mut Cx, r: &mut Run, b: usize, e: End) with Alloc, Panic, Report {
-    for &(i, of, _) in &cx.here.trace.inner {
-        if of != b { continue };
-        let own = r.beside.iter().any(
-            |m| m.0.how is Lent | Receiver && (m.0.of == i.0 || m.0.by == By::Beside(i.0)),
-        );
-        if own && !r.is_told(e.row) { tells(Rule::Loan, e.line, || say_loan::hands_closure()) };
-        // One of its own by an op of another of its own.
-        let pairs = r.beside.iter().any(|m| {
-            let By::Beside(x) = m.0.by else { return false };
-            m.0.how is Hands
-                && m.0.of == i.0
-                && cx.here.trace.inner.iter().any(|y| y.0.0 == x && y.1 == b)
-        });
-        if pairs && !r.is_told(e.row) { tells(Rule::NoReentry, e.line, || say_conform::unpaired()) }
+    let is_own = |i: u32| -> Bool { cx.here.trace.inner.iter().any(|x| x.0.0 == i && x.1 == b) };
+    for &(m, _) in &Buf::from_slice(&r.beside) {
+        if !is_own(m.of) { continue };
+        let pairs = match m.by {
+            Beside(i) => is_own(i),
+            Taken(l) => cx.here.trace.params_of(b).iter().any(|p| p.0 == l),
+            _ => false,
+        };
+        if !pairs || r.is_told(e.row) { continue };
+        if m.how is Receiver {
+            tells(Rule::NoReentry, e.line, || say_conform::unpaired())
+        } else {
+            tells(Rule::Loan, e.line, || say_loan::hands_closure())
+        }
     }
 }
 
@@ -812,15 +870,13 @@ pub fn supplied(
 ) with Alloc, Panic, Report {
     for m in &cx.meets.of(w) {
         let k = usize::from(m.of);
-        if k >= caps.len { continue };
-        if let (Hands | Told, By::Cap(j)) = (m.how, m.by) {
-            if usize::from(j) >= caps.len { continue };
-            let j = caps[usize::from(j)];
-            let en = Entry::of(&[j]);
-            given(cx, r, &mut en);
-            enters_receiver(cx, r, &en, m.how is Told, j, caps[k], e);
+        if let By::Given(p, own) = m.by {
+            let v = vs[..].get(usize::from(p)).copied() ?? continue;
+            if v == NONE || cx.here.trace.code(v).is_some() { continue };
+            for p in &callbacks(cx, r, v) { supplies(cx, r, *p, own, caps.get(k).copied(), e) };
             continue
         };
+        if k >= caps.len { continue };
         let en = Entry::new();
         // The owners whose backing runs.
         let of: BitSet<Dep> = BitSet::new();
@@ -834,7 +890,7 @@ pub fn supplied(
                 of.union_with(own);
             },
             Backing(j) => if usize::from(j) < vs.len() { of = r.live(vs[usize::from(j)]) },
-            Beside(_) | Taken(_) => continue,
+            _ => continue,
         };
         backings(cx, r, &of, &mut en);
         if let Backing(j) = m.by {
@@ -844,41 +900,101 @@ pub fn supplied(
             }
         };
         given(cx, r, &mut en);
-        for &u in &(if m.how is Lent { lent_by(cx, caps[k]) } else { reached(cx, caps[k]) }) {
-            if clash(cx, r, u, &en, *m, e) && !r.is_told(e.row) {
-                tells(Rule::Loan, e.line, || say_loan::clashes(cx, w, *m))
+        let us = held_of(cx, m.how, caps[k]);
+        held(cx, r, &us, &en, *m, e, |u| {
+            let backing = if let Cap(j) = m.by {
+                !reached(cx, caps[usize::from(j)]).contains(&u)
+            } else {
+                false
+            };
+            say_loan::clashes(cx, w, *m, backing)
+        })
+    }
+}
+
+// The callback parameters of the unit that `v` stands for.
+fn callbacks(cx: &mut Cx, r: &mut Run, v: ValId) -> Buf<u32> with Alloc, Panic {
+    let (en, out) = (Entry::new(), Buf::new());
+    codes(cx, r, v, &mut en);
+    for &by in &en.unseen { if let Callback(p) = by { out.push(p) } };
+    out
+}
+
+// The instances that what is held of capability `i` may be of.
+fn held_of(cx: &mut Cx, how: Hold, i: InstId) -> Buf<InstId> with Alloc, Panic {
+    match how {
+        Lent => lent_by(cx, i),
+        Reach => reached(cx, i),
+        Receiver | Given => Buf::from_slice(&[i]),
+    }
+}
+
+// Each of `us` is held as `m` has it where `en` runs, which is a fault where that enters it: `say` tells
+// that of a borrow. What only the unit's caller knows to be one is noted for it.
+fn held(
+    cx: &Cx,
+    r: &mut Run,
+    us: &[InstId],
+    en: &Entry,
+    m: Meet,
+    e: End,
+    say: fn(InstId) -> Told with Alloc, Panic,
+) with Alloc, Panic, Report {
+    for &u in us {
+        let i = cx.here.trace.insts[usize::from(u.0)];
+        if i.shared && !m.excl { continue };
+        let fault = if en.insts.contains(&u) { Some(m.how) } else { None };
+        for &by in &en.unseen {
+            // A clause may hand an owner on, and with it the receivers of what it is given.
+            let how = if m.how is Receiver && !(by is By::Callback(_)) {
+                Hold::Reach
+            } else {
+                m.how
+            };
+            if by is By::Taken(_) || i.from is Source::Closure {
+                r.notes_beside(Meet { of: u.0, by: beside(by), how, ..m }, e.line);
+                continue
+            };
+            let Source::Param(of) = i.from else { continue };
+            if !is_clause(cx) {
+                r.notes(Meet { of, by, how, ..m })
+            } else if !(m.how is Receiver) || !(by is By::Backing(_)) || by == By::Backing(OWN) {
+                // Of an owner that the perform handed the clause, that perform met the receiver.
+                fault = fault.or(Some(how))
             }
+        };
+        for &j in &en.insts {
+            if j == u { continue };
+            let from = cx.here.trace.insts[usize::from(j.0)].from;
+            if from is Source::Closure || i.from is Source::Closure {
+                r.notes_beside(Meet { of: u.0, by: By::Beside(j.0), ..m }, e.line)
+            } else if let (Source::Param(of), Source::Param(k)) = (i.from, from) {
+                r.notes(Meet { of, by: By::Cap(k), ..m })
+            }
+        };
+        let how = fault ?? continue;
+        if let (Source::Param(of), false) = (i.from, m.excl) {
+            // A parameter's bound may say `shared`, beside which only an `&mut` is a fault.
+            r.asks(of, None, Some(u), how, e);
+            continue
+        };
+        if r.is_told(e.row) { continue };
+        if how is Receiver {
+            tells(Rule::NoReentry, e.line, || say_conform::reenters(cx, u))
+        } else {
+            tells(Rule::Loan, e.line, || say(u))
         }
     }
 }
 
-// Whether the state of `u` is held as `m` has it where `en` enters it; where it may be for all the unit
-// knows, its callers are to see.
-fn clash(cx: &Cx, r: &mut Run, u: InstId, en: &Entry, m: Meet, e: End) -> Bool with Alloc, Panic {
-    let i = cx.here.trace.insts[usize::from(u.0)];
-    if i.shared && !m.excl { return false };
-    let mine = false;
-    for &by in &en.unseen {
-        if by is By::Taken(_) {
-            r.notes_beside(Meet { of: u.0, by, ..m }, e.line)
-        } else {
-            mine = true
-        }
-    };
-    let enters = en.insts.contains(&u);
-    let Source::Param(of) = i.from else { return enters };
-    if enters || is_clause(cx) && mine {
-        // A parameter's bound may say `shared`, beside which only an `&mut` is a fault.
-        if !m.excl { r.asks(of, None, Some(u), e) };
-        return m.excl
-    };
-    for &j in &en.insts {
-        if let Source::Param(k) = cx.here.trace.insts[usize::from(j.0)].from {
-            r.notes(Meet { of, by: By::Cap(k), ..m })
-        }
-    };
-    for &by in &en.unseen { if !(by is By::Taken(_)) { r.notes(Meet { of, by, ..m }) } };
-    false
+// What the unit cannot see, `by`, as what is held of one of its instances has it.
+fn beside(by: By) -> By {
+    match by {
+        Callback(k) => By::Called(k),
+        // A unit's parameters are its first locals.
+        Backing(k) if k != OWN => By::Taken(k),
+        _ => by,
+    }
 }
 
 // The instances whose state a borrow may be of, taken of capability `i` by code that does not see its
@@ -1030,45 +1146,82 @@ pub fn held_by_clause(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, vs: &Buf<Va
     Panic,
     Report,
 {
-    let of = cx.here.trace.insts[usize::from(i.0)].of ?? return;
+    let at = cx.here.trace.insts[usize::from(i.0)];
+    let of = at.of ?? return;
     let o = cx.prog.op(of.effect, op) ?? return;
     for &v in vs, k in 0usize.. {
         if v == NONE || k >= o.params.count() { continue };
         let p = rows(&cx.prog.params, o.params)[k];
         let ty = cx.here.trace.val(v).0;
+        if cx.ty(ty) is Ty::Fn(_) {
+            // A task runs later. Any but these two is called where the instance handles nothing.
+            let elsewhere = !(kind_at(cx, at, o) is Kind::Tail | Fallible);
+            if p.held is decl::Held::No { runs_code(cx, r, i, v, elsewhere, e) };
+            continue
+        };
         if !r.u.pointing.carries(cx, ty) { continue };
-        // A task runs later. Other code runs under the hold of that clause alone.
-        let code = cx.ty(ty) is Ty::Fn(_);
-        if code && !(p.held is decl::Held::No) { continue };
         let en = Entry::new();
         let from = r.live(v);
         backings(cx, r, &from, &mut en);
         // One that only a type parameter hides was made by no code here.
-        if !code && !carries(cx, ty).held { en.insts.clear() };
+        if !carries(cx, ty).held { en.insts.clear() };
         // Its own caller sees what a clause hands on, but for an owner that a field had.
         let owned = !(cx.ty(ty) is Ty::Borrow(_, _));
-        if code {
-            let own: Buf<InstId> = Buf::new();
-            if let Some(b) = cx.here.trace.code(v) {
-                own.extend_from_slice(cx.here.trace.entered(b))
-            };
-            en.adds(&own);
-            given(cx, r, &mut en);
-            reenters(cx, r, &en, &all_reached(cx, &own), i, e);
-            en.insts.clear()
-        };
         if is_clause(cx) {
             en.unseen.retain(|b| b is By::Taken(_) || owned && *b == By::Backing(OWN))
         };
         if en.insts.is_empty() && en.unseen.is_empty() { continue };
         given(cx, r, &mut en);
         // What a trait's clause is given its installation has only while it runs.
-        let alone = code || is_trait(cx, of.effect);
-        for &j in &(if alone { Buf::from_slice(&[i]) } else { reached(cx, i) }) {
-            let m = Meet { of: 0, by: By::Backing(OWN), excl: false, how: Hold::Receiver };
-            if clash(cx, r, j, &en, m, e) { is_wrong(cx, r, None, Some(j), e) }
-        }
+        let us = if is_trait(cx, of.effect) { Buf::from_slice(&[i]) } else { reached(cx, i) };
+        let m = Meet { of: 0, by: By::Backing(OWN), excl: false, how: Hold::Reach };
+        held(cx, r, &us, &en, m, e, |_| say_loan::holds(cx, i, op, k))
     }
+}
+
+// The kind that op `o` runs with on instance `i`, as far as the unit knows.
+fn kind_at(cx: &Cx, i: Instance, o: decl::Op) -> Kind with Panic {
+    if let Source::Installed(h) = i.from {
+        for c in rows(&cx.prog.clauses, cx.prog.handler(h).clauses) {
+            if c.op == o.name { return c.kind }
+        }
+    };
+    let bound = i.cap.map(|c| cx.cap_of(c).bound) ?? return o.kind;
+    for k in cx.types.kinds.at(cx.types.bound_of(bound).kinds) {
+        if k.op == o.name { return k.kind }
+    };
+    o.kind
+}
+
+// Code `v` is handed to an op of `i`, whose clause calls it with its receiver held: `elsewhere` than where
+// the op was performed, or under a lock, which is no matter of modes (R-NoReentry clause 1).
+pub fn runs_code(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, elsewhere: Bool, e: End) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let en = Entry::new();
+    codes(cx, r, v, &mut en);
+    if let Some(b) = cx.here.trace.literal(v) {
+        en.adds(cx.here.trace.entered(b))
+    } else if let Ty::Fn(f) = cx.ty(cx.here.trace.val(v).0) {
+        let n = cx.types.caps.at(cx.types.fn_of(f).caps).len;
+        for &by in &en.unseen {
+            let Callback(p) = by else { continue };
+            for k in 0..n { supplies(cx, r, p, number(k), None, e) }
+        }
+    };
+    // A `portable` one has no capability it could enter.
+    en.unseen.retain(|&by| {
+        let Callback(p) = by else { return true };
+        let Ty::Fn(f) = cx.ty(cx.local_of(LocalId(p)).ty) else { return true };
+        !cx.types.fn_of(f).portable
+    });
+    let of = r.live(v);
+    backings(cx, r, &of, &mut en);
+    given(cx, r, &mut en);
+    let m = Meet { of: 0, by: By::Backing(OWN), excl: elsewhere, how: Hold::Receiver };
+    held(cx, r, &[i], &en, m, e, |_| say_loan::unseen_backing())
 }
 
 // A value that holds `from` ends, and the storage of the owners in it is given back.

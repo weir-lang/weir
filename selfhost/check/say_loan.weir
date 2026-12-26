@@ -18,9 +18,9 @@ use check::report::{Told, told};
 use check::shape;
 use check::show;
 use check::types::{Ty};
-use check::web::{Dep, End};
+use check::web::{Dep, End, What};
 use elab::name;
-use table::{rows};
+use table::{Span, rows};
 
 // Who is at fault for what it holds.
 pub enum Who: forget copy {
@@ -313,8 +313,8 @@ pub fn guarded(cx: &Cx, u: &Lending, l: LocalId, d: Dep, e: End, line: u32) -> T
     let (by, _) = by(cx, u, u.loan(d).expect("a loan"), e.row);
     let cause = match by {
         Write(c) => c,
-        Excl(b) | Behind(b, _) => text(f"`{b}`"),
-        Shared(b) | BehindShared(b, _) => text(f"the shared borrow `{b}`"),
+        Excl(b) | Behind(b, _) => text(f"`&mut {b}`"),
+        Shared(b) | BehindShared(b, _) => text(f"the shared borrow `&{b}`"),
         Use(v) => text(f"the use of `{v}`"),
     };
     told(
@@ -451,7 +451,7 @@ fn ended_by(
 }
 
 // The local that a task captures loan `d` with: the one the loan is of, or a shared borrow that is it.
-fn captor(cx: &Cx, u: &Lending, d: Dep) -> Option<LocalId> with Panic {
+fn captor(cx: &Cx, u: &Lending, d: Dep) -> Option<LocalId> with Alloc, Panic {
     let rs = &cx.here.trace.rows;
     let Takes(v, t) = rs[usize::from(u.site(d)?.row)].act else { return None };
     let captures = |l: LocalId| rs.iter().any(
@@ -462,6 +462,15 @@ fn captor(cx: &Cx, u: &Lending, d: Dep) -> Option<LocalId> with Panic {
         let Binds(l, w) = r.act else { continue };
         let shared = cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Shared, _);
         if w == v && shared && captures(l) { return Some(l) }
+    };
+    // Or one that has it since.
+    for r in rs {
+        let Takes(_, t) = r.act else { continue };
+        if !t.capture || !is_local(t.place.root) { continue };
+        for &x in &u.web.holders(&u.now) {
+            let What::Slot(l) = u.web.what(x) else { continue };
+            if l == t.place.root.0 && u.of(x).iter().any(|h| h.of == d) { return Some(LocalId(l)) }
+        }
     };
     None
 }
@@ -596,6 +605,10 @@ fn by(cx: &Cx, u: &Lending, l: &Loan, k: u32) -> (By, u32) with Alloc, Panic {
             By::Write(call(cx, u, l, c, at))
         },
         Enters(i, _) => By::Write(entering(cx, i)),
+        Raises(i, op, args) => {
+            let c = Called { what: Callee::Op(i, op), args, caps: Span::none(), out: NONE, from };
+            By::Write(call(cx, u, l, c, at))
+        },
         _ => By::Write(String::from_str("a later write")),
     };
     (by, at)
@@ -784,6 +797,13 @@ pub fn held_by_holder() -> Told with Alloc {
     )
 }
 
+// A closure is handed on that holds a borrow of what its holder calls it with, where that may be entered.
+pub fn holds_own() -> Told with Alloc {
+    told(
+        "this closure holds a loan of the state of one of its capability parameters where it may enter another instance, and its holder may call it with that instance, or with one made over it",
+    )
+}
+
 // Code handed to an op here enters an instance that holds an owner this code was handed.
 pub fn unseen_backing() -> Told with Alloc {
     told(
@@ -827,9 +847,26 @@ pub fn entered(cx: &Cx, w: Option<Who>, i: Option<InstId>, row: u32) -> Told wit
     )
 }
 
+// `w`, or an operand, borrows the state of the `shared` instance the code is a clause of where the backing
+// of an owner that was handed there runs.
+pub fn backed(cx: &Cx, w: Option<Who>) -> Told with Alloc, Panic {
+    let x = w.map(|w| who(cx, w)) ?? String::from_str("an argument");
+    told(
+        f"{x} borrows `self`'s state exclusively, and the backing of an owner this clause was handed may enter this `shared` instance while the borrow is held",
+    )
+}
+
+// Op `op` of `i` is handed `k`, which brings an owner whose backing may enter the instance under the hold
+// of the clause.
+pub fn holds(cx: &Cx, i: InstId, op: name::Name, k: usize) -> Told with Alloc, Panic {
+    told(
+        f"the clause of `{instance(cx, i)}.{show::text(cx, op)}` holds its receiver, and that of each instance it may hand the argument on to, where the backing of an owner its argument {k +| 1} brings runs, which may enter that instance",
+    )
+}
+
 // The code of `w`, called here, borrows the state of an instance it is given where it may enter that, as
-// it notes in `m`.
-pub fn clashes(cx: &Cx, w: Whose, m: Meet) -> Told with Alloc, Panic {
+// it notes in `m`; `backing`: by an owner's backing that runs there.
+pub fn clashes(cx: &Cx, w: Whose, m: Meet, backing: Bool) -> Told with Alloc, Panic {
     let who = match w {
         Fn(f) => text(f"`{show::text(cx, cx.prog.fun(f).name)}`"),
         Handler(h) => text(f"a clause or `finally` of `{show::text(cx, cx.prog.handler(h).name)}`"),
@@ -839,9 +876,14 @@ pub fn clashes(cx: &Cx, w: Whose, m: Meet) -> Told with Alloc, Panic {
         f"{who} holds a borrow of the state of the capability supplied for its parameter {m.of +| 1}",
     );
     match m.by {
-        Cap(j) => told(
-            f"{held}, where it may enter the one supplied for parameter {j +| 1}: one is the other, or among the capabilities the other was given",
-        ),
+        Cap(j) => {
+            let why = if backing {
+                "entering the latter runs a backing that enters the former"
+            } else {
+                "one is the other, or among the capabilities the other was given"
+            };
+            told(f"{held}, where it may enter the one supplied for parameter {j +| 1}: {why}")
+        },
         Callback(j) => {
             let name = if let Fn(f) = w {
                 rows(&cx.prog.params, cx.prog.fun(f).params).get(usize::from(j)).map(|p| p.name)
@@ -853,7 +895,7 @@ pub fn clashes(cx: &Cx, w: Whose, m: Meet) -> Told with Alloc, Panic {
                 f"{held} across a call of `{g}`, and the closure supplied for it may enter that instance",
             )
         },
-        Beside(_) | Taken(_) => told(
+        Beside(_) | Taken(_) | Called(_) | Given(_, _) => told(
             f"{held}, where another of its capabilities may enter that instance",
         ),
         // Glue's one argument is what it ends.
@@ -871,14 +913,14 @@ pub fn kept(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
 }
 
 // What the code at `at` is handed, `.0` operands and then `.1`: the one of number `i` may write what the
-// one of number `j` reaches, `common` by name.
+// one of number `j` reaches, `common`.
 pub fn together(
     cx: &Cx,
     at: u32,
     on: (usize, &Buf<InstId>),
     i: usize,
     j: usize,
-    common: &Buf<String>,
+    common: &Common,
 ) -> Told with Alloc, Panic {
     let (n, caps) = on;
     let who = |k: usize| -> String {
@@ -889,7 +931,7 @@ pub fn together(
 }
 
 // The same of the closure `l` that is called there and its operand `i`, the one that `writes`.
-pub fn beside(cx: &Cx, at: u32, l: LocalId, i: u32, writes: Bool, common: &Buf<String>) -> Told with
+pub fn beside(cx: &Cx, at: u32, l: LocalId, i: u32, writes: Bool, common: &Common) -> Told with
     Alloc,
     Panic,
 {
@@ -897,22 +939,32 @@ pub fn beside(cx: &Cx, at: u32, l: LocalId, i: u32, writes: Bool, common: &Buf<S
     if writes { handed(at, &arg, &code, common) } else { handed(at, &code, &arg, common) }
 }
 
-fn handed(at: u32, by: &String, to: &String, common: &Buf<String>) -> Told with Alloc, Panic {
+fn handed(at: u32, by: &String, to: &String, common: &Common) -> Told with Alloc, Panic {
     let here = quote(Part::Here, at);
     let tail = "the code receiving them takes them for distinct storage";
-    if common.is_empty() {
+    if common.names.is_empty() {
         return told(
             f"{here} hands on {*by}, which writes, together with {*to}, which borrows into what it writes: {tail}",
         ).late()
     };
     let names = String::new();
-    for n in common, k in 0.. {
+    for n in &common.names, k in 0.. {
         if k != 0 { names.push_str(", ") };
         names.push_fmt(f"`{n}`")
     };
-    let them = if common.len() == 1 { "it" } else { "them" };
+    let them = if common.names.len() == 1 { "it" } else { "them" };
+    let how = String::new();
+    for h in &common.held, k in 0.. {
+        how.push_str(if k == 0 { " (" } else { "; " });
+        how.push_string(h)
+    };
+    if !how.is_empty() {
+        how.push_str(
+            ", stored there earlier: by a store, or by a call it was handed to with that value)",
+        )
+    };
     told(
-        f"{here} hands on {*by}, which may write {names}, together with {*to}, which reaches {them} too: {tail}",
+        f"{here} hands on {*by}, which may write {names}, together with {*to}, which reaches {them} too{how}: {tail}",
     ).late()
 }
 
@@ -920,6 +972,33 @@ fn handed(at: u32, by: &String, to: &String, common: &Buf<String>) -> Told with 
 pub fn names(cx: &Cx, u: &Lending, of: &BitSet<Dep>) -> Buf<String> with Alloc, Panic {
     let out: Buf<String> = Buf::new();
     for d in of { if let Some(n) = node(cx, u, d) { if !out.contains(&n) { out.push(n) } } };
+    out
+}
+
+// What two operands share, by name, and what of it makes the one reach it: the borrows held there.
+pub struct Common {
+    names: Buf<String>,
+    held: Buf<String>,
+}
+
+// What code may write of what it is handed, `writes`, that `reach` has too.
+pub fn common(cx: &Cx, u: &Lending, writes: &BitSet<Dep>, reach: &BitSet<Dep>) -> Common with
+    Alloc,
+    Panic,
+{
+    let out = Common { names: Buf::new(), held: Buf::new() };
+    for d in writes {
+        if !reach.contains(d) { continue };
+        let n = node(cx, u, d) ?? continue;
+        for h in writes {
+            if h == d || out.held.len() == 2 { continue };
+            if u.is_loan(h) || !u.of(h).iter().any(|x| x.of == d) { continue };
+            if let Some(by) = node(cx, u, h) {
+                out.held.push(text(f"`{by}` holds a borrow of `{n}`"))
+            }
+        };
+        if !out.names.contains(&n) { out.names.push(n) }
+    };
     out
 }
 

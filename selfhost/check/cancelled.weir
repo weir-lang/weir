@@ -68,7 +68,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Alloc, Panic, Report
     let (unseen, boxed) = (lent(cx, f, true), lent(cx, f, false));
     let strict: Buf<(usize, u32)> = Buf::new();
     for u in 0..f.units.len() {
-        for &(i, a) in &f.placed(u) {
+        for (i, &a) in f.placed(u) {
             let Did::Install(h, c, _) = a.did else { continue };
             let d = drives[usize::from(h.0)];
             if !(d.cancels || d.nests) { continue };
@@ -112,7 +112,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Alloc, Panic, Report
     if strict.is_empty() { return };
     let quiet = quiet(cx, f, &strict);
     for u in 0..f.units.len() {
-        for &a in &f.acts(u) {
+        for &a in f.acts(u) {
             let Did::Hands(g, i, Given_::Literal(c)) = a.did else { continue };
             let id = g;
             let g = f.unit_of(g) ?? continue;
@@ -140,7 +140,7 @@ impl Eq for Quiet = DeriveEq;
 fn quiet(cx: &Cx, f: &Follow, strict: &Buf<(usize, u32)>) -> Buf<Quiet> with Alloc, Panic {
     let out: Buf<Quiet> = Buf::new();
     for &(unit, c) in strict {
-        for &a in &f.acts(unit) {
+        for &a in f.acts(unit) {
             let Did::Supplies(Some(l), caps, _) = a.did else { continue };
             for &b in supplies_of(cx, caps), cap in 0u32.. {
                 if let By::Installed(_, d, _) = b {
@@ -153,7 +153,7 @@ fn quiet(cx: &Cx, f: &Follow, strict: &Buf<(usize, u32)>) -> Buf<Quiet> with All
     while more {
         let had = out.len();
         for unit in 0..f.units.len() {
-            for &a in &f.acts(unit) {
+            for &a in f.acts(unit) {
                 let Did::Hands(g, i, x) = a.did else { continue };
                 let g = f.unit_of(g) ?? continue;
                 for k in 0..had {
@@ -162,7 +162,7 @@ fn quiet(cx: &Cx, f: &Follow, strict: &Buf<(usize, u32)>) -> Buf<Quiet> with All
                     match x {
                         Callback(l) => adds(&mut out, Quiet { unit, callback: l.0, ..q }),
                         // One in a closure is given what the closure is.
-                        Literal(c) => for &b in &f.acts_of(unit, c) {
+                        Literal(c) => for &b in f.acts_of(unit, c) {
                             let Did::Supplies(Some(l), caps, _) = b.did else { continue };
                             for &b in supplies_of(cx, caps), cap in 0u32.. {
                                 if b is By::Closure(_) {
@@ -187,15 +187,14 @@ fn adds(out: &mut Buf<Quiet>, q: Quiet) with Alloc {
 // Whether closure `c` of unit `u` may suspend, as cleanup, on a capability it is given where it is
 // called. `cleans` says what each unit does so.
 fn cleans_own(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>, u: usize, c: CodeId) -> Bool with
-    Alloc,
     Panic,
 {
-    for &a in &f.acts_of(u, c) {
+    for &a in f.acts_of(u, c) {
         if let Did::Perform(By::Closure(_), op, _) = a.did {
             if a.cleans && suspends(cx, op) { return true }
         };
-        for (v, caps) in &f.supplied(cx, a) {
-            let does = if a.cleans { f.reach_of(*v) } else { &cleans[*v][..] };
+        for (v, caps) in f.supplied(cx, a) {
+            let does = if a.cleans { f.reach_of(v) } else { &cleans[v][..] };
             for r in does {
                 let i = usize::from(r.of ?? continue);
                 if i < caps.len() && caps[i] is By::Closure(_) && suspends(cx, r.op) { return true }
@@ -236,7 +235,7 @@ fn suspended(
     h: HandlerId,
     c: u32,
 ) -> Bool with Alloc, Panic {
-    for &(i, a) in &f.placed(u) {
+    for (i, &a) in f.placed(u) {
         for &(b, op) in &cleaned(cx, f, cleans, wipes, u, i, a) {
             let By::Installed(_, d, _) = b else { continue };
             if d.0 == c && f.clause_kind(cx, h, op) is Some(Kind::Linear | Kind::Once) {
@@ -264,8 +263,8 @@ fn lent_by(cx: &Cx, f: &Follow, lent: &Lent, a: Act) -> Buf<By> with Alloc, Pani
         };
         return out
     };
-    for (v, caps) in &f.supplied(cx, a) {
-        for &i in &lent.by[*v] {
+    for (v, caps) in f.supplied(cx, a) {
+        for &i in &lent.by[v] {
             let i = usize::from(i);
             if i < caps.len() { out.push(caps[i]) }
         }
@@ -280,7 +279,7 @@ fn lent(cx: &Cx, f: &Follow, callbacks: Bool) -> Lent with Alloc, Panic {
     while more {
         more = false;
         for u in 0..f.units.len() {
-            for &a in &f.acts(u) {
+            for &a in f.acts(u) {
                 for &b in &lent_by(cx, f, &out, a) {
                     let By::Param(i) = b else { continue };
                     if out.by[u].contains(&i) { continue };
@@ -295,7 +294,7 @@ fn lent(cx: &Cx, f: &Follow, callbacks: Bool) -> Lent with Alloc, Panic {
 
 // Whether unit `u` gives the capability it installs as the `c`th to code that is not seen.
 fn lends(cx: &Cx, f: &Follow, lent: &Lent, u: usize, c: u32) -> Bool with Alloc, Panic {
-    f.acts(u).iter().any(|a| {
+    f.acts(u).any(|a| {
         lent_by(cx, f, lent, *a).iter().any(
             |b| if let By::Installed(_, d, _) = b { d.0 == c } else { false },
         )
@@ -311,13 +310,13 @@ fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
         more = false;
         for u in 0..f.units.len() {
             if out[u] { continue };
-            out[u] = f.acts(u).iter().any(
+            out[u] = f.acts(u).any(
                 |&a| match a.did {
                     Did::Callback(_) => a.cleans,
                     Did::Hands(g, _, Given_::Callback(_)) => f.unit_of(g).is_some_and(|v| out[v]),
                     Did::Hands(g, _, Given_::Literal(c)) => {
                         f.unit_of(g).is_some_and(|v| out[v])
-                            && f.acts_of(u, c).iter().any(|b| b.did is Did::Callback(_))
+                            && f.acts_of(u, c).any(|b| b.did is Did::Callback(_))
                     },
                     _ => false,
                 },
@@ -340,7 +339,7 @@ pub fn cleanups(cx: &Cx, f: &Follow, wipes: Option<&Buf<Bool>>) -> Buf<Buf<Reach
     while more {
         more = false;
         for u in 0..f.units.len() {
-            for &(k, a) in &f.placed(u) {
+            for (k, &a) in f.placed(u) {
                 for &(b, op) in &cleaned(cx, f, &out, wipes, u, k, a) {
                     let By::Param(i) = b else { continue };
                     if out[u].iter().any(|r| r.of == Some(i) && r.op == op) { continue };
@@ -363,7 +362,7 @@ pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> wi
         more = false;
         for u in 0..f.units.len() {
             // A task is unwound where it is cancelled, whose code is of the unit's too.
-            for &(k, a) in &f.everywhere(u) {
+            for (k, &a) in f.everywhere(u) {
                 let on: Buf<By> = Buf::new();
                 for &(b, op) in &cleaned(cx, f, cleans, None, u, k, a) {
                     let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? continue;
@@ -381,7 +380,7 @@ pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> wi
                 } else if a.did is Did::Install(_, _, _) {
                     Buf::new()
                 } else {
-                    f.supplied(cx, a)
+                    f.given(cx, a)
                 };
                 for (v, caps) in &ran {
                     for &i in &out[*v] {
@@ -474,13 +473,13 @@ fn cleaned(
         _ => (),
     };
     if a.cleans { return f.entered(cx, u, a) };
-    for (v, caps) in &f.supplied(cx, a) { handed(&cleans[*v][..], caps, &mut out) };
+    for (v, caps) in f.supplied(cx, a) { handed(&cleans[v][..], caps, &mut out) };
     out
 }
 
 // Adds the ops that closure `c` of unit `u` may perform.
 fn ran(cx: &Cx, f: &Follow, u: usize, c: CodeId, out: &mut Buf<(By, Name)>) with Alloc, Panic {
-    for &b in &f.acts_of(u, c) { out.extend_from_slice(&f.entered(cx, u, b)) }
+    for &b in f.acts_of(u, c) { out.extend_from_slice(&f.entered(cx, u, b)) }
 }
 
 // Adds the ops `reach` of a unit's parameters, on the capabilities `caps` it is given for them.
@@ -496,7 +495,7 @@ fn crossed(cx: &Cx, f: &Follow, u: usize, i: usize, h: HandlerId) -> Bool with A
     // The last one installed before it that is left there, and those installed in its body.
     let at: Option<usize> = None;
     let (inside, left): (Buf<u32>, Buf<usize>) = (Buf::new(), Buf::new());
-    for &(j, a) in &f.placed(u) {
+    for (j, &a) in f.placed(u) {
         if i <= j { break };
         match a.did {
             Did::Install(g, c, _) => {

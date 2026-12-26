@@ -18,7 +18,6 @@ use check::foreign::{crosses};
 use check::answer::{answered};
 use check::envelope::{envelopes};
 use check::limit::{limited};
-use check::barred::{reenters};
 use check::frames::{framed, nested};
 use check::nature::{Nature, matters, schedules_in};
 use check::puts::{Put, written};
@@ -37,7 +36,7 @@ use check::say_conform::{Unwell};
 use check::say_dyn;
 use check::supply::{Need, What, supplies};
 use check::tasked::{tasked};
-use check::types::{EffectId, FnTyId};
+use check::types::{EffectId, FnTyId, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{rows};
@@ -69,7 +68,7 @@ pub fn conform(cx: &mut Cx, p: &Program) -> (Follow, Buf<(usize, Need)>) with Al
         crosses(cx, &f, u);
         pass();
         // One in a closure that nothing runs here is handed over all the same.
-        for &a in &f.written(u) {
+        for &a in f.written(u) {
             for &s in &f.strays(cx, u, a) {
                 let Did::Task(_, b, op, _) = a.did else { continue };
                 let exec = f.executors(cx, u, b, op).first().copied() ?? b;
@@ -79,8 +78,6 @@ pub fn conform(cx: &mut Cx, p: &Program) -> (Follow, Buf<(usize, Need)>) with Al
     };
     pass();
     boxed(cx, &f);
-    pass();
-    reenters(cx, &f);
     pass();
     tasked(cx, &f);
     pass();
@@ -119,7 +116,7 @@ fn calm(cx: &mut Cx, f: &Follow) -> Buf<(usize, Need)> with Alloc, Panic {
     for u in 0..f.units.len() {
         let Unit_::Finally(h) = f.units[u].is else { continue };
         if !f.is_crossed(cx, h) { continue };
-        for &(at, a) in &f.placed(u) {
+        for (at, &a) in f.placed(u) {
             for &(of, op) in &f.aborts_of(cx, u, at, at + 1).by {
                 let n = Need { of, is: What::Steady(op) };
                 out.push((u, n));
@@ -140,7 +137,7 @@ fn boxed(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
         let adds = |m: Atom, at: u32| -> Unit {
             if !bad.iter().any(|b| b.0 == m) { bad.push((m, at)) }
         };
-        for &a in &f.acts_of(d.unit, d.code) {
+        for &a in f.acts_of(d.unit, d.code) {
             for &m in &f.atoms_of(cx, a, None) { if !says(cx, d.sig, m) { adds(m, a.line) } };
             // The storage behind an owner it is given is its caller's to say (R-Owner clause 7).
             for e in &f.entries(cx, a) {
@@ -192,7 +189,7 @@ fn suspending(cx: &Cx, f: &Follow, u: usize, h: HandlerId, of: Kind) -> Option<(
 {
     let caps = cx.prog.handler(h).caps;
     let (first, es): (Option<Act>, Edges) = (None, Edges { a: false, s: false });
-    for &a in &f.acts(u) {
+    for &a in f.acts(u) {
         for &r in &f.performed(cx, a, true) {
             let Some(i) = r.of else { continue };
             let k = kind_of(cx, caps, i, r.op) ?? continue;
@@ -201,16 +198,15 @@ fn suspending(cx: &Cx, f: &Follow, u: usize, h: HandlerId, of: Kind) -> Option<(
             es = Edges { a: es.a || is.a, s: es.s || is.s };
             if first.is_none() { first = Some(a) }
         };
-        if f.lets_wait(cx, u, a) {
-            es.s = true;
-            if first.is_none() { first = Some(a) }
-        }
+        if !f.lets_out(cx, u, a).iter().any(|b| *b is By::Param(_)) { continue };
+        es.s = true;
+        if first.is_none() { first = Some(a) }
     };
     if es.s { first.map(|a| (a, es)) } else { None }
 }
 
 fn endless(cx: &mut Cx, f: &Follow, u: usize) -> Option<Act> with Alloc, Panic {
-    for &a in &f.acts(u) { if f.may_run_on(cx, a, None) { return Some(a) } };
+    for &a in f.acts(u) { if f.may_run_on(cx, a, None) { return Some(a) } };
     None
 }
 
@@ -230,7 +226,7 @@ fn clause(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId, k: u32) with Alloc, P
     if !(c.kind is Kind::Terminal) { return };
     if endless(cx, f, u).is_some() {
         // No bound of a capability it was given is then to end, so the first that it enters may not.
-        for &a in &f.acts(u) {
+        for &a in f.acts(u) {
             if f.performed(cx, a, false).is_empty() && !f.may_run_on(cx, a, None) { continue };
             cx.at = f.from_call(u, a.line);
             return tells(Rule::Conform, cx.at, || say_conform::endless(cx, c.op))
@@ -244,7 +240,7 @@ fn finally_(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId) with Alloc, Panic, 
     // A call may suspend by any op of what it is given, whether or not its callee performs that
     // (R-Call).
     let waits = rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().any(|c| suspends(c.kind));
-    for &a in &f.acts(u) {
+    for &a in f.acts(u) {
         let given = match a.did {
             Did::Call(_, caps) | Did::Unboxes(caps, _) => supplies_of(cx, caps).contains(&By::Own),
             _ => false,
@@ -278,7 +274,7 @@ fn own_kind(cx: &Cx, h: HandlerId, op: Name) -> Option<Kind> with Panic {
 
 // Judges the code unit `u` hands to ops whose clause may run it under a frame that halts.
 fn halting(cx: &mut Cx, f: &Follow, u: usize) with Alloc, Panic, Report {
-    for &(at, a) in &f.placed(u) {
+    for (at, &a) in f.placed(u) {
         let Did::Halts(g, b, op) = a.did else { continue };
         let bad = match g {
             Given_::Literal(c) => unwell(cx, f, u, c),
@@ -307,7 +303,7 @@ fn unwell(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Buf<Unwell> with Allo
     let es = Edges { a: false, s: false };
     // Whether an op of a parameter's aborts, unless its bound is to rule that out.
     let may = false;
-    for &a in &f.acts_of(u, c) {
+    for &a in f.acts_of(u, c) {
         if let Did::Callback(g) = a.did { if calls.is_none() { calls = Some(Unwell::Calls(g.0)) } };
         if endless.is_none() && f.may_run_on(cx, a, None) { endless = Some(Unwell::Endless) };
         if let Did::Perform(By::Installed(h, _, true), op, _) = a.did {
@@ -340,6 +336,11 @@ fn within_row(cx: &mut Cx, f: &Follow, d: Canon, needs: &Buf<Buf<Need>>) with Al
     let Some(of) = h.effect else { return };
     let row = row_of(cx, of.effect);
     let s = f.units_of(d.handler);
+    let closure = cx.types.tys(d.of.args).first().is_some_and(|t| is_closure(cx, *t));
+    // What a closure's asks for, and of what the first.
+    let asked: Buf<String> = Buf::new();
+    let first: Option<(usize, Need)> = None;
+    let shared = false;
     for u in usize::from(s.at)..usize::from(s.at + s.len) {
         for n in &needs[u] {
             let Some(c) = cap_at(cx, h.caps, n.of) else { continue };
@@ -354,6 +355,13 @@ fn within_row(cx: &mut Cx, f: &Follow, d: Canon, needs: &Buf<Buf<Need>>) with Al
                 Terminates | Inside(_) | Within(_) | Row(_) => false,
             };
             if !lacks { continue };
+            if closure {
+                let is = say_bound::need(cx, f, u, *n);
+                if !asked.contains(&is) { asked.push(is) };
+                shared |= n.is is What::Is(Nature::Shared);
+                if first is None { first = Some((u, *n)) };
+                continue
+            };
             tells(Rule::Canon, d.site.line, || {
                 let s = say_bound::need(cx, f, u, *n);
                 let t = say_canon::unbound(
@@ -365,7 +373,25 @@ fn within_row(cx: &mut Cx, f: &Follow, d: Canon, needs: &Buf<Buf<Need>>) with Al
             });
             return
         }
-    }
+    };
+    let (u, n) = first ?? return;
+    tells(Rule::Canon, d.site.line, || {
+        let all = String::from_fmt(&joined(&asked, ", "));
+        let t = say_canon::unbound(
+            cx,
+            d,
+            &String::from_fmt(f"it needs {all} of what an installation supplies"),
+        );
+        t = say_bound::asked_by(cx, f, u, n, t);
+        // One passed for a bound asks no more of its row than the bound's callee grants.
+        if shared { t } else { say_canon::closure(&all, t) }
+    })
+}
+
+// Whether `t` is the struct of a closure's captures.
+fn is_closure(cx: &Cx, t: TyId) -> Bool with Panic {
+    let Ty::Named(d, _, _) = cx.ty(t) else { return false };
+    cx.names.text(cx.prog.data(d).name).starts_with(b"Clo__")
 }
 
 // What the clauses of a canonical handler do that no installation of its trait may (R-Canon clause 3).
@@ -440,7 +466,7 @@ fn canonical(cx: &mut Cx, f: &Follow, d: Canon) with Alloc, Panic, Report {
             bad.again |= f.recurs(u)
         };
         let more: Buf<(Atom, u32)> = Buf::new();
-        for &a in &f.acts(u) {
+        for &a in f.acts(u) {
             if let Did::Canon(e, _) = a.did { bad.does |= bad.again && e == of.effect };
             // What the trait's row names an installation may run, whichever op names it (clause 7).
             for &m in &f.atoms_of(cx, a, None) {

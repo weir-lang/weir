@@ -12,7 +12,6 @@ use ast::{BoundAttr, BoundOptIn, CapParam, FnDecl, GroundAtom, Program};
 use check::backings::{solved};
 use check::meets;
 use check::meets::{Whose};
-use check::barred::{handed};
 use check::cancelled::{cleanups, waited};
 use check::carry::{carries};
 use check::canon::{is_trait, row_of};
@@ -36,6 +35,7 @@ use check::pool::{destroyed};
 use check::portable;
 use check::prints;
 use check::prints::{Done, Mark};
+use check::published;
 use check::puts::{Put, written};
 use check::row::{Atom, By, Unit_, cap_at};
 use check::show;
@@ -79,7 +79,6 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
     prints::solved(cx, &l.units, &mut l.prints);
     let f = &l.units;
     let s = summaries(cx, f, needs);
-    let hands = handed(cx, f);
     let cleans = waited(cx, f, &cleanups(cx, f, None));
     let atoms = f.declared(cx);
     let reads = reached(cx);
@@ -94,7 +93,6 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
         reads: &reads,
         puts: &puts,
         ended: &ended,
-        hands: &hands,
         cleans: &cleans,
         atoms: &atoms,
     };
@@ -181,7 +179,7 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
 struct Body: forget copy {
     u: usize,
     // The function it is, if one.
-    of: Option<FnId>,
+    of: Option<(FnId, &FnDecl)>,
     caps: Span<decl::CapParam>,
     tparams: Span<TParam>,
     name: Name,
@@ -266,7 +264,7 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
     bounds(cx, &d.caps, by, limit, (row.caps, row.tparams), &mut lines);
     does(
         cx,
-        &Body { u, of: Some(g), caps: row.caps, tparams: row.tparams, name: row.name },
+        &Body { u, of: Some((g, d)), caps: row.caps, tparams: row.tparams, name: row.name },
         of,
         &mut lines,
     );
@@ -638,7 +636,7 @@ fn names(cx: &Cx, head: Str, ns: &Buf<Name>, out: &mut Buf<u8>) with Alloc, Pani
 }
 
 // A line for each callback that `g`, unit `u`, takes.
-fn callbacks(cx: &mut Cx, g: FnId, u: usize, by: &Told, out: &mut Buf<u8>) with
+fn callbacks(cx: &mut Cx, g: FnId, d: &FnDecl, u: usize, by: &Told, out: &mut Buf<u8>) with
     Alloc,
     Panic,
     Entries,
@@ -657,19 +655,13 @@ fn callbacks(cx: &mut Cx, g: FnId, u: usize, by: &Told, out: &mut Buf<u8>) with
         };
         let name = ps[usize::from(e.at)].name;
         append_fmt(out, f"callback {param_name(cx, name)}: envelope edges {{{edges}}}");
-        let to: Buf<Name> = Buf::new();
-        let takers = by.hands.takers(u, e.at);
-        let suspends = summary::lent_to(cx, by.f, (u, e.at), &mut takers);
-        if suspends {
+        if summary::lent_to(cx, by.f, (u, e.at), &mut Buf::new()) {
             lacking(
                 "what the cleanup of a callback suspends on",
                 &Buf::from_slice(cx.names.text(row.name)),
             )
         };
-        takers.sort();
-        takers.dedup();
-        for &c in &takers { to.push(cs[usize::from(c)].name) };
-        names(cx, "; handed to ", &to, out);
+        given(cx, g, d, e.at, out);
         let (pinned, always): (Buf<u32>, Bool) = (Buf::new(), false);
         let held: Buf<u32> = Buf::new();
         for &(m, h) in &by.moves[u].holds {
@@ -716,7 +708,7 @@ fn callbacks(cx: &mut Cx, g: FnId, u: usize, by: &Told, out: &mut Buf<u8>) with
         // What a type of its own hides is followed there.
         for &(c, p) in &by.backs.of(u).hands { if c == e.at { held.push(p) } };
         held.sort();
-        to.clear();
+        let to: Buf<Name> = Buf::new();
         // An owner handed whole is the unit's own.
         for &p in &held {
             let p = ps[usize::from(p)];
@@ -750,6 +742,24 @@ fn callbacks(cx: &mut Cx, g: FnId, u: usize, by: &Told, out: &mut Buf<u8>) with
     }
 }
 
+// What `g`, declared by `d`, calls its callback parameter `p` with, as which of the capabilities that takes.
+fn given(cx: &Cx, g: FnId, d: &FnDecl, p: u32, out: &mut Buf<u8>) with Alloc, Panic {
+    let row = cx.prog.fun(g);
+    let ast::Ty::Fn(f) = &d.params[usize::from(p)].ty else { return };
+    // One of its own first.
+    let all: Buf<(u32, Option<u32>)> = Buf::new();
+    for m in &cx.meets.of(Whose::Fn(g)) {
+        let meets::By::Given(q, k) = m.by else { continue };
+        if p == q { all.push((k, if m.of == meets::MADE { None } else { Some(m.of) })) }
+    };
+    all.sort();
+    for &(k, of) in &all, i in 0.. {
+        let head = if i == 0 { "; given " } else { ", " };
+        let c = if let Some(c) = of { cap_name(cx, row.caps, c) } else { published::ITS_OWN };
+        append_fmt(out, f"{head}{c} as {f.caps[usize::from(k)].name}")
+    }
+}
+
 // What the code of `b` does.
 fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, Entries {
     if by.f.diverges_at(b.u) { out.extend_from_str("may diverge\n") };
@@ -773,7 +783,7 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, 
         append_fmt(out, f"holds the loan of {cx.names.text(c)} at a scheduling point: ");
         fact(cx, b.caps, why, out)
     };
-    if let Some(g) = b.of {
+    if let Some((g, _)) = b.of {
         let ps = cx.prog.fun(g).params;
         moved(cx, b.u, b.caps, ps, by, out);
         let to: Buf<Name> = Buf::new();
@@ -788,7 +798,7 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, 
         footprint(cx, g, by.prints.of(b.u), out)
     };
     destroys(cx, b.tparams, by, out);
-    if let Some(g) = b.of { callbacks(cx, g, b.u, by, out) };
+    if let Some((g, d)) = b.of { callbacks(cx, g, d, b.u, by, out) };
     let lends = by.backs.of(b.u).lends.clone();
     lends.sort();
     for &i in &lends, k in 0.. {
@@ -796,20 +806,6 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, 
         append_fmt(out, f"{head}{cap_name(cx, b.caps, i)}")
     };
     if !lends.is_empty() { out.push(b'\n') };
-    let pairs = by.hands.pairs(b.u);
-    // A handler's units share theirs.
-    let w = Whose::of(by.f.units[b.u].is).filter(|w| !(w is Whose::Handler(_)));
-    if let Some(w) = w {
-        for m in &cx.meets.of(w) {
-            let (meets::Hold::Hands, meets::By::Cap(x)) = (m.how, m.by) else { continue };
-            if !pairs.contains(&(x, m.of)) { pairs.push((x, m.of)) }
-        };
-        pairs.sort()
-    };
-    for &(x, c) in &pairs {
-        let (x, c) = (cap_name(cx, b.caps, x), cap_name(cx, b.caps, c));
-        append_fmt(out, f"hands a closure entering {x} to {c}\n")
-    };
     let cleans = by.cleans[b.u].clone();
     cleans.sort();
     for &i in &cleans, k in 0.. {
@@ -817,7 +813,7 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, 
         append_fmt(out, f"{head}{cap_name(cx, b.caps, i)}")
     };
     if !cleans.is_empty() { out.push(b'\n') };
-    let ps = if let Some(g) = b.of { cx.prog.fun(g).params } else { Span::none() };
+    let ps = if let Some((g, _)) = b.of { cx.prog.fun(g).params } else { Span::none() };
     let read: Buf<Region> = Buf::new();
     for &(unit, r) in by.reads {
         if unit != b.name || read.contains(&r) { continue };
@@ -831,62 +827,72 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, 
     for &(n, p) in by.puts { if n == b.name { puts.push(p) } };
     handled::outer(cx, b.tparams, ps, &mut puts);
     if !puts.is_empty() { append_fmt(out, f"writes regions {handled::places(cx, &puts)}\n") };
-    let Some(g) = b.of else { return };
+    let Some((g, _)) = b.of else { return };
     let ps = cx.prog.fun(g).params;
     let cx = &*cx;
     let ps = rows(&cx.prog.params, ps);
-    let held = by.moves[b.u].loans.clone();
-    held.sort_by(|a, b| (a.0, a.1, a.2) < (b.0, b.1, b.2));
-    held.dedup();
-    for &(c, d, excl) in &held {
-        let (c, d) = (cap_name(cx, b.caps, c), cap_name(cx, b.caps, d));
-        append_fmt(
-            out,
-            f"loan of {c}{if excl { " (exclusive)" } else { "" }} where {d} is entered\n",
-        )
+    let known = if let Some(w) = Whose::of(by.f.units[b.u].is) {
+        cx.meets.of(w)
+    } else {
+        Buf::new()
     };
-    let over: Buf<(u32, u32, Bool)> = Buf::new();
-    if let Some(w) = Whose::of(by.f.units[b.u].is) {
-        for m in &cx.meets.of(w) {
-            let (meets::Hold::Receiver, meets::By::Cap(d)) = (m.how, m.by) else { continue };
-            let x = (m.of, d, m.excl);
-            if m.of != d && !over.contains(&x) { over.push(x) }
+    // A borrow before what an owner's backing meets, and that before a receiver.
+    let held: Buf<(u32, u32, u32, Bool)> = Buf::new();
+    for &(c, d, excl) in &by.moves[b.u].loans { held.push((c, d, 0, excl)) };
+    for m in &known {
+        let meets::By::Cap(d) = m.by else { continue };
+        let how = match m.how {
+            Reach => 1,
+            Receiver => 2,
+            _ => continue,
+        };
+        if m.of != d { held.push((m.of, d, how, m.excl)) }
+    };
+    held.sort();
+    held.dedup();
+    for &(c, d, how, excl) in &held {
+        let (c, d) = (cap_name(cx, b.caps, c), cap_name(cx, b.caps, d));
+        let is = if excl { " (exclusive)" } else { "" };
+        match how {
+            0 => append_fmt(out, f"loan of {c}{is} where {d} is entered\n"),
+            1 => append_fmt(out, f"loan of {c}{is} across a backing over {d}\n"),
+            _ => append_fmt(out, f"receiver of {c}{is} where {d} is entered\n"),
         }
     };
-    over.sort_by(|a, b| (a.0, a.1, a.2) < (b.0, b.1, b.2));
-    for &(c, d, excl) in &over {
-        let (c, d) = (cap_name(cx, b.caps, c), cap_name(cx, b.caps, d));
-        append_fmt(
-            out,
-            f"loan of {c}{if excl { " (exclusive)" } else { "" }} across a backing over {d}\n",
-        )
-    };
     // By capability, then by the name in Core W; the calls of callbacks before the backings.
-    let loans: Buf<(u32, Bool, &[u8], Bool)> = Buf::new();
+    let loans: Buf<(u32, Bool, &[u8], Bool, Bool)> = Buf::new();
     let backs = by.backs.of(b.u);
     for from in [&backs.loans, &backs.under] {
-        for &(c, p) in from { loans.push((c, true, cx.names.text(ps[usize::from(p)].name), false)) }
+        for &(c, p) in from {
+            loans.push((c, true, cx.names.text(ps[usize::from(p)].name), false, false))
+        }
     };
     for &(m, c, why) in &by.moves[b.u].whys {
         if let (Mover::Callback(p), Cause::Lent(whole)) = (m, why) {
-            loans.push((c, false, cx.names.text(ps[usize::from(p)].name), whole))
+            loans.push((c, false, cx.names.text(ps[usize::from(p)].name), false, whole))
+        }
+    };
+    for m in &known {
+        if let (Receiver, Callback(p)) = (m.how, m.by) {
+            loans.push((m.of, false, cx.names.text(ps[usize::from(p)].name), true, m.excl))
         }
     };
     loans.sort_by(|a, b| {
-        let later = a.2 < b.2 || a.2 == b.2 && a.3 && !b.3;
+        let later = a.2 < b.2 || a.2 == b.2 && (!a.3 && b.3 || a.3 == b.3 && a.4 && !b.4);
         a.0 < b.0 || a.0 == b.0 && (!a.1 && b.1 || a.1 == b.1 && later)
     });
-    for &(c, behind, p, whole) in &loans, i in 0usize.. {
+    for &(c, behind, p, own, whole) in &loans, i in 0usize.. {
         // One held as it is handed is said once.
         if 0 < i {
             if let Some(l) = loans[..].get(i - 1) {
-                if (l.0, l.1, l.2) == (c, behind, p) { continue }
+                if (l.0, l.1, l.2, l.3) == (c, behind, p, own) { continue }
             }
         };
+        let of = if own { "receiver" } else { "loan" };
         let is = if whole { " (exclusive)" } else { "" };
         let across = if behind { "the backing" } else { "calls" };
         let p: &[u8] = if p == b"__self" { b"self" } else { p };
-        append_fmt(out, f"loan of {cap_name(cx, b.caps, c)}{is} across {across} of {p}\n")
+        append_fmt(out, f"{of} of {cap_name(cx, b.caps, c)}{is} across {across} of {p}\n")
     }
 }
 

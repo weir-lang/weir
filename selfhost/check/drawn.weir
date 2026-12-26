@@ -19,7 +19,7 @@ use check::types::{DataId, Ty};
 use check::web::{Dep, End, What, slot};
 
 // Glue that a call may run on a value of its type argument, by the capabilities that the callee's bound
-// names: the act that the call is.
+// names, or that a `destroy` runs on a part of the value: the act that it is.
 struct Given {
     at: usize,
     glue: DataId,
@@ -38,10 +38,21 @@ impl Drawn {
     pub fn new(cx: &Cx, all: &Follow) -> Drawn with Alloc, Panic {
         let out = Drawn { given: Buf::new(), answers: BitSet::new(), states: Buf::new() };
         let u = cx.here.row;
-        for &g in &all.gifts(cx, u) {
+        for &g in all.gifts(u) {
             for (v, caps) in &all.pool_glue(cx, g) {
                 let Unit_::Glue(glue) = all.units[*v].is else { continue };
                 out.given.push(Given { at: g.at, glue, caps: caps.clone() })
+            }
+        };
+        let (from, to) = all.places(u);
+        for at in from..to {
+            let a = all.act(at);
+            let Did::Ends(t, _) = a.did else { continue };
+            for (v, caps) in all.supplied(cx, a) {
+                let Unit_::Glue(glue) = all.units[v].is else { continue };
+                // That of the value itself check::handing judges, with what it holds.
+                if let Ty::Named(d, _, _) = cx.ty(t) { if d == glue { continue } };
+                out.given.push(Given { at, glue, caps: Buf::from_slice(caps) })
             }
         };
         for i in &cx.here.trace.insts, k in 0u32.. {
@@ -55,15 +66,15 @@ impl Drawn {
 }
 
 // Whether a clause of `h` may release what the body of its `with` in unit `u` answers, where one runs.
-fn releases_answer(cx: &Cx, all: &Follow, u: usize, h: HandlerId) -> Bool with Alloc, Panic {
-    let runs = all.everywhere(u).iter().any(
+fn releases_answer(cx: &Cx, all: &Follow, u: usize, h: HandlerId) -> Bool with Panic {
+    let runs = all.everywhere(u).any(
         |(_, a)| if let Did::Answers(g, _) = a.did { g == h } else { false },
     );
     if !runs { return false };
     if cx.answers[usize::from(h.0)] is Answer::Fixed(_, _) { return true };
     let s = all.units_of(h);
     for v in usize::from(s.at)..usize::from(s.at + s.len) {
-        for (_, a) in &all.placed(v) {
+        for (_, a) in all.placed(v) {
             match a.did {
                 Did::Ends(t, _) => if cx.ty(t) is Ty::Answer { return true },
                 Did::Forgets => return true,
@@ -165,6 +176,7 @@ fn instance_of(cx: &Cx, r: &mut Run, b: By) -> Option<InstId> with Alloc, Panic 
         let is = match (b, i.from) {
             (Param(k), Param(j)) => k == j,
             (Own, Own) => true,
+            (Closure(k), Closure) => i.cap == Some(cx.row.cap_of_own(k)),
             // A number of a capability is given again: of those, the last one whose `with` runs.
             (Installed(_, c, _), Installed(_)) => i.cap == Some(c) && !r.u.live(state).is_empty(),
             _ => false,

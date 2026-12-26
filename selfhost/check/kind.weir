@@ -36,6 +36,22 @@ enum Part: forget copy {
     Writer,
 }
 
+impl Part {
+    fn bit(self) -> u16 {
+        match self {
+            Moved => 1,
+            Fixed => 2,
+            Local => 4,
+            Borrows => 8,
+            Mut => 16,
+            Inner => 32,
+            Exclusive => 64,
+            Cell => 128,
+            Writer => 256,
+        }
+    }
+}
+
 impl Eq for Part = DeriveEq;
 impl Hash for Part = DeriveHash;
 
@@ -123,11 +139,37 @@ impl Met {
     }
 }
 
+// Which parts are known of each type by its number, a bit each, and of those the ones that it has.
+struct Told {
+    asked: Buf<u16>,
+    holds: Buf<u16>,
+}
+
+impl Clone for Told = DeriveClone;
+
+impl Told {
+    fn get(&self, k: Asked) -> Option<Bool> {
+        let (i, b) = (usize::from(k.of.0), k.part.bit());
+        if self.asked[..].get(i).copied()? & b == 0 { return None };
+        Some(self.holds[..].get(i).copied()? & b != 0)
+    }
+
+    fn keeps(&mut self, k: Asked, holds: Bool) with Alloc {
+        let (i, b) = (usize::from(k.of.0), k.part.bit());
+        if self.asked.len() <= i {
+            self.asked.resize(i +% 1, 0);
+            self.holds.resize(i +% 1, 0)
+        };
+        if let Some(a) = self.asked[..].get_mut(i) { *a |= b };
+        if let Some(h) = self.holds[..].get_mut(i) { *h = if holds { *h | b } else { *h & !b } }
+    }
+}
+
 pub struct Kinds {
     // Whether some type has infinitely many instances: of each declaration a walk then reads the first
     // it meets, and glue is taken to consume no field.
     expansive: Bool,
-    kept: HashMap<Asked, Bool>,
+    kept: Told,
     ends: HashMap<TyId, Destr>,
     owned: HashMap<TyId, Owns>,
 }
@@ -138,7 +180,7 @@ impl Kinds {
     pub fn new() -> Kinds with Alloc {
         Kinds {
             expansive: false,
-            kept: HashMap::new(),
+            kept: Told { asked: Buf::new(), holds: Buf::new() },
             ends: HashMap::new(),
             owned: HashMap::new(),
         }
@@ -250,18 +292,14 @@ impl Kinds {
 
     fn some(&mut self, p: &Prog, ts: &mut Types, t: TyId, part: Part) -> Bool with Alloc, Panic {
         let key = Asked { of: t, part };
-        if let Some(&b) = self.kept.get(&key) { return b };
+        if let Some(b) = self.kept.get(key) { return b };
         let seen = Walked { met: HashSet::new(), holding: Buf::new() };
         let b = self.walk(p, ts, t, part, &mut seen);
         if b {
-            self.kept.insert(key, true);
-            for &k in &seen.holding {
-                self.kept.insert(k, true);
-            }
+            self.kept.keeps(key, true);
+            for &k in &seen.holding { self.kept.keeps(k, true) }
         } else {
-            for k in seen.met.iter() {
-                self.kept.insert(*k, false);
-            }
+            for k in seen.met.iter() { self.kept.keeps(*k, false) }
         };
         b
     }
@@ -274,7 +312,7 @@ impl Kinds {
             Ty::Param(n) => param(p.tparam(n), part),
             Ty::Named(d, _, args) => {
                 let key = Asked { of: t, part };
-                if let Some(&b) = self.kept.get(&key) { return b };
+                if let Some(b) = self.kept.get(key) { return b };
                 // One met before has said all it does.
                 if MOST < seen.met.len() || !seen.met.insert(key) { return false };
                 if let Some(b) = declared(p, d, part) { return b };
@@ -442,6 +480,12 @@ pub fn parts(
     let from = out.len();
     for &t in &held { out.push(ts.at(t, &i)) };
     ts.keeps_fields(t, &out[from..])
+}
+
+// The same of `t`, one that a program declares.
+pub fn parts_of(p: &Prog, ts: &mut Types, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    if let Some(us) = ts.fields_of(t) { return out.extend_from_slice(us) };
+    if let Ty::Named(d, home, args) = ts.get(t) { parts(p, ts, d, home, args, out) }
 }
 
 // The join over every type a value owns, each read once: one met again adds nothing (R-Kinds clause

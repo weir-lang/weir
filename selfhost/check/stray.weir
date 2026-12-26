@@ -8,7 +8,7 @@ use std::string::{String};
 use check::cx::{Cx, LocalId};
 use check::excl::{only};
 use check::lent::{Run};
-use check::origin::{Callee, Called, NONE, ValId};
+use check::origin::{Act, Callee, Called, NONE, ValId};
 use check::meets::{By};
 use check::path::{SELF};
 use check::report::{Report, Rule, told};
@@ -123,6 +123,8 @@ fn is_outside(cx: &Cx, r: &Run, d: Dep, depth: u32) -> Bool with Panic {
 pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc, Panic {
     if r.strays.literals.is_empty() || hs.is_empty() { return };
     let row = usize::from(r.row);
+    // One by a field of `self` is at fault for that alone (R-Store clause 1).
+    if let Act::Stores(p, _, _) = cx.here.trace.rows[row].act { if p.root == SELF { return } };
     // What it led to before is no store of the closure's: a lock gives back what it lent.
     let had = r.u.reach(&only(d));
     for b in 0..r.strays.literals.len() {
@@ -132,7 +134,11 @@ pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc,
         let some = false;
         for h in hs {
             let w = r.u.web.what(h.of);
-            if w.is_mark() && !(w is What::Captured) || had.contains(h.of) { continue };
+            if !leaves_with(cx, w, b, l.depth) || had.contains(h.of) { continue };
+            // What parameter `d` is of came with its own.
+            if let (What::Backed(p), Behind(q) | Slot(q) | Payload(q)) = (w, r.u.web.what(d)) {
+                if p == q { continue }
+            };
             some = true;
             own |= w is Slot(_) | Made(_) && !is_outside(cx, r, h.of, l.depth)
         };
@@ -144,19 +150,26 @@ pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc,
     }
 }
 
+// Whether what holds `w` takes something of the code around closure `b`, of `depth`, along where it
+// leaves that: an owner does what backs it, which its holder's code enters unseen.
+fn leaves_with(cx: &Cx, w: What, b: usize, depth: u32) -> Bool with Panic {
+    match w {
+        What::Captured => true,
+        What::Backing(i) => !cx.here.trace.inner.iter().any(|x| x.0.0 == i && x.1 == b),
+        What::Backed(l) => LocalId(l) == SELF || cx.local_of(LocalId(l)).depth < depth,
+        _ => !w.is_mark(),
+    }
+}
+
 // The closure the code is in answers with `v`.
 pub fn answers(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
     if v == NONE || !cx.borrows(cx.here.trace.val(v).0) { return };
-    let d = r.dep(made(v));
-    let some = r.u.of(d).iter().any(|h| {
-        let w = r.u.web.what(h.of);
-        !w.is_mark() || w is What::Captured
-    });
-    if !some { return };
     // The innermost: the literals are kept as they end.
     let row = usize::from(r.row);
     let b = r.strays.literals.iter().position(|l| l.lo <= row && row < l.hi) ?? return;
-    r.strays.marks(b)
+    let depth = r.strays.literals[b].depth;
+    let d = r.dep(made(v));
+    if r.u.of(d).iter().any(|h| leaves_with(cx, r.u.web.what(h.of), b, depth)) { r.strays.marks(b) }
 }
 
 // Code is handed the closures among `vs`, and runs them where nothing is known of what leaves them.
@@ -197,8 +210,8 @@ pub fn boxed(cx: &Cx, r: &Run) with Alloc, Panic, Report {
                 break
             };
             let By::Beside(i) = m.by else { continue };
-            if m.how is Told || !takes(cx, m.of, b) || !takes(cx, i, b) { continue };
-            let pairs = m.how is Hands;
+            if !takes(cx, m.of, b) || !takes(cx, i, b) { continue };
+            let pairs = m.how is Receiver;
             tells(
                 Rule::Dyn,
                 line,

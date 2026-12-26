@@ -219,7 +219,7 @@ impl Summaries {
         let out = Summary::new();
         self.reserved(cx, f, u, &mut out);
         let called: Span<By> = Span::none();
-        for &(_, a) in &f.placed(u) {
+        for (_, &a) in f.placed(u) {
             self.scheduled(cx, f, u, a, &mut out.sched);
             self.entered(cx, f, u, a, &mut out);
             self.aborted(cx, f, u, a, &mut out);
@@ -277,9 +277,10 @@ impl Summaries {
                 for &(b, op) in &f.ops_of(cx, a, true) {
                     self.goes(cx, f, u, a.shielded, b, op, out)
                 };
-                for (v, caps) in &f.supplied(cx, a) {
-                    if a.did is Did::Install(_, _, _) && !runs_past(cx, f, *v) { continue };
-                    self.aborts_through(cx, f, u, a.shielded, *v, caps, out)
+                for (v, caps) in f.supplied(cx, a) {
+                    if a.did is Did::Install(_, _, _) && !runs_past(cx, f, v) { continue };
+                    let caps = Buf::from_slice(caps);
+                    self.aborts_through(cx, f, u, a.shielded, v, &caps, out)
                 }
             },
         }
@@ -357,7 +358,7 @@ impl Summaries {
         if !why.holds() { return };
         let runs = Fact::new();
         runs.always = own;
-        for &a in &f.acts_of(u, c) { self.scheduled(cx, f, u, a, &mut runs) };
+        for &a in f.acts_of(u, c) { self.scheduled(cx, f, u, a, &mut runs) };
         if runs.holds() { out.holds(of, &why) }
     }
 
@@ -388,8 +389,10 @@ impl Summaries {
             },
             _ => (),
         };
-        for (v, caps) in &f.supplied(cx, a) {
-            if runs_past(cx, f, *v) { self.supplied(cx, f, u, &self.units[*v].sched, caps, out) }
+        for (v, caps) in f.supplied(cx, a) {
+            if !runs_past(cx, f, v) { continue };
+            let caps = Buf::from_slice(caps);
+            self.supplied(cx, f, u, &self.units[v].sched, &caps, out)
         }
     }
 
@@ -405,8 +408,9 @@ impl Summaries {
             }
         };
         if a.did is Did::Call(_, _) | Did::Ends(_, _) {
-            for (v, caps) in &f.supplied(cx, a) {
-                self.passes(cx, f, u, &self.units[*v], caps, out)
+            for (v, caps) in f.supplied(cx, a) {
+                let caps = Buf::from_slice(caps);
+                self.passes(cx, f, u, &self.units[v], &caps, out)
             }
         };
         for &b in &f.named(cx, a) { self.instance(cx, f, u, b, out) }
@@ -595,7 +599,7 @@ pub fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) -> Bool
     let k = 0usize;
     while k < left.len() {
         let (u, g) = left[k];
-        for a in &f.written(u) {
+        for a in f.written(u) {
             match a.did {
                 // A unit's parameters are its first locals.
                 Did::Supplies(Some(l), caps, _) if l.0 == g => for &b in supplies_of(cx, caps) {
@@ -625,7 +629,7 @@ pub fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) -> Bool
 fn handed_to(cx: &Cx, all: &Follow, g: FnId, at: u32) -> Buf<u32> with Alloc, Panic {
     let out: Buf<u32> = Buf::new();
     if let Some(u) = all.unit_of(g) {
-        for a in &all.written(u) {
+        for a in all.written(u) {
             let Did::Passes(Taker::Op(By::Param(i), _), _, Passed::Param(p)) = a.did else {
                 continue
             };
@@ -646,12 +650,22 @@ fn handed_to(cx: &Cx, all: &Follow, g: FnId, at: u32) -> Buf<u32> with Alloc, Pa
     let p = ps.get(usize::from(at)).copied() ?? return out;
     let n = cx.names.text(p.name);
     for l in cx.prog.lines(g).lines() {
+        if let Some(l) = l.strip_prefix(b"receiver of ") {
+            let (c, l) = l.split_once(b' ') ?? continue;
+            let l = l.strip_prefix(b"(exclusive) ") ?? l;
+            if l.strip_prefix(b"across calls of ") != Some(n) { continue };
+            if let Some(i) = cap(cx, f.caps, c) { out.push(i) };
+            continue
+        };
         let l = l.strip_prefix(b"callback ") ?? continue;
         let l = l.strip_prefix(n) ?? continue;
         if !l.starts_with(b": ") { continue };
         for part in l.split_str(b"; ") {
-            let cs = part.strip_prefix(b"handed to ") ?? continue;
-            for c in cs.split_str(b", ") { if let Some(i) = cap(cx, f.caps, c) { out.push(i) } }
+            let cs = part.strip_prefix(b"given ") ?? continue;
+            for c in cs.split_str(b", ") {
+                let (c, _) = c.split_once_str(b" as ") ?? continue;
+                if let Some(i) = cap(cx, f.caps, c) { out.push(i) }
+            }
         }
     };
     out

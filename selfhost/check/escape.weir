@@ -10,7 +10,7 @@ use builtin::{Generational, Raw};
 use ast::{Dispatch, Kind, Mutability, RegionClass};
 use check::branch;
 use check::canon::{is_trait};
-use check::cx::{Cx, LocalId, Self_, Source};
+use check::cx::{Cx, LocalId, OfCaps, Self_, Source};
 use check::decl;
 use check::decl::{ALL, Held, Item, Op};
 use check::excl::{param_at};
@@ -142,38 +142,32 @@ pub fn hands_on(cx: &mut Cx) -> Bool with Alloc, Panic {
 
 // Notes what the unit answers with (check::cx); whether that was not known.
 pub fn answers(cx: &mut Cx, f: &Followed) -> Bool with Alloc, Panic {
-    let (fields, bits) = (false, 0u64);
+    let (fields, of) = (false, OfCaps {});
     let h = hands(cx);
     // A `fallible` clause's own value is the op's result.
     let of_with = if let Some(h) = h { !h.of_op } else { true };
     {
-        with Answering(&mut fields, &mut bits, of_with);
+        with Answering(&mut fields, &mut of, of_with);
         f.replay(cx)
     };
-    if !fields && bits == 0 { return false };
+    if !fields && of.is_none() { return false };
     if let Self_::State(h, _) = cx.here.self_ {
         if let Some(k) = cx.answered.position(|a| a.0 == h) {
             let a = &mut cx.answered[k];
-            let more = fields && !a.1 || bits & !a.2 != 0;
+            let more = a.2.adds(of) || fields && !a.1;
             a.1 |= fields;
-            a.2 |= bits;
             return more
         };
-        cx.answered.push((h, fields, bits));
+        cx.answered.push((h, fields, of));
         return true
     };
     let Unit_::Fn(f) = cx.here.is else { return false };
-    if let Some(k) = cx.lent.position(|a| a.0 == f) {
-        let a = &mut cx.lent[k];
-        let more = bits & !a.1 != 0;
-        a.1 |= bits;
-        return more
-    };
-    cx.lent.push((f, bits));
+    if let Some(k) = cx.lent.position(|a| a.0 == f) { return cx.lent[k].1.adds(of) };
+    cx.lent.push((f, of));
     true
 }
 
-handler Answering(mut fields: &mut Bool, mut bits: &mut u64, of_with: Bool) for Along with
+handler Answering(mut fields: &mut Bool, mut of: &mut OfCaps, of_with: Bool) for Along with
     Alloc,
     Panic,
 {
@@ -189,7 +183,13 @@ handler Answering(mut fields: &mut Bool, mut bits: &mut u64, of_with: Bool) for 
                     Fields => *self.fields = true,
                     State(i) | Inst(i) => {
                         if let Source::Param(k) = cx.here.trace.insts[usize::from(i.0)].from {
-                            if k < 64 { *self.bits |= 1u64 << (k % 64) }
+                            if k >= 64 { continue };
+                            let bit = 1u64 << (k % 64);
+                            if o.node is State(_) {
+                                (*self.of).states |= bit
+                            } else {
+                                (*self.of).insts |= bit
+                            }
                         }
                     },
                     _ => (),
@@ -312,9 +312,11 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                 }
             };
             // What a closure keeps outside it is told where it is called by name (W-ClosureBorrow clause 5).
-            let inner = cx.here.trace.in_body(at);
+            // One by a field of its own `self` is at fault whoever runs it.
+            let (inner, handed) = (cx.here.trace.in_body(at), cx.here.trace.in_code(at));
             for g in &gaining(cx, s, act, line) {
-                if inner && g.to is Node::Own | Node::Fields | Node::Answer { continue };
+                let beyond = g.to is Node::Own | Node::Fields | Node::Answer;
+                if beyond && (inner || handed && !g.own) { continue };
                 stored(cx, s, g, act is Calls(_), told)
             };
             if let Act::Calls(k) = act {
@@ -330,6 +332,11 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                 tells(Rule::Escape, line, || say_escape::callee(cx, l))
             };
             used(cx, s, Node::Local(l), (at, line), Use::By(Who::Local(l)), told)
+        },
+        // The callee was read before its operands ran, which may have ended what it borrows. A box that is
+        // called itself is `Code`'s.
+        Found(v) => if origin::lent_place(&cx.here.trace, v).is_some_and(|p| p.steps.len != 0) {
+            used(cx, s, Node::Val(v), (at, line), Use::By(Who::Callee), told)
         },
         // What a borrow of it reaches is judged where that is used.
         Names(l) => if !is_lent(cx, at, l) {
@@ -366,12 +373,14 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                 }
             }
         },
-        // What a boxed closure was reached through where the call found it, its operands made since.
-        Found(v) => used(cx, s, Node::Val(v), (at, line), Use::By(Who::Callee), told),
         Cap(i) | Enters(i, _) => {
             // An owner's own is told of the owner.
             if cx.here.trace.insts[usize::from(i.0)].owner is Some(_) { return };
-            let line = if act is Enters(_, _) { named_at(cx, i, at) ?? line } else { line };
+            let line = if act is Enters(_, _) {
+                origin::cap_named(&cx.here.trace, i, at) ?? line
+            } else {
+                line
+            };
             // The glue of what a `destroy` there ends takes it unnamed.
             let how = Use::By(if is_glues(cx, at, i) { Who::Glue(i) } else { Who::Cap(i) });
             // A closure's code runs where it is called, which may be past the `with` around its literal.
@@ -471,20 +480,6 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
         },
         _ => (),
     }
-}
-
-// Where the call that row `at` is of names capability `i` as one it is given.
-fn named_at(cx: &Cx, i: InstId, at: usize) -> Option<u32> with Panic {
-    let t = &cx.here.trace;
-    for r in &t.rows[at..] {
-        let Calls(k) = r.act else { continue };
-        let from = usize::from(t.calls[usize::from(k)].from);
-        if at <= from { return None };
-        return t.rows[from..at].iter().rev().find(
-            |r| if let Act::Cap(j) = r.act { i == j } else { false },
-        ).map(|r| r.line)
-    };
-    None
 }
 
 // Whether row `at` names `i` for a `destroy` beside it, whose glue takes it.
@@ -1416,6 +1411,12 @@ fn unwound(cx: &mut Cx, s: &Nodes, u: Unwound, on: (usize, u32), over: &Buf<Regi
 
 // `x` of `all`, as the text says it.
 fn tell(cx: &Cx, x: Left, all: &[Left], at: Option<usize>, end: u32) -> Told with Alloc, Panic {
+    // What a closure binds ends before the `with` around it does.
+    if let (Tasks(i), Local(l), Some(_)) = (x.by, x.of, x.task) {
+        if let Some(c) = cx.here.trace.insts[usize::from(i.0)].cap {
+            if cx.cap_of(c).depth < cx.local_of(l).depth { return say_escape::task(cx, i, x.of) }
+        }
+    };
     // A block's end tells of one that a parameter leads to: what ends the unit, of the others.
     if let Behind(p) = x.by {
         let first = all.iter().find(|y| y.by == x.by).is_some_and(|y| y.of == x.of);

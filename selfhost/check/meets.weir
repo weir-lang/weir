@@ -1,5 +1,5 @@
-// The borrows of a capability parameter's state that a unit holds where code it cannot see may enter the
-// instance: which one only whoever supplies it can tell (docs/core.md R-Loan clauses 12 and 13).
+// What a unit holds of a capability parameter's instance where code it cannot see may enter that: which one
+// it is only whoever supplies it can tell (docs/core.md R-Loan clauses 12 and 13, R-NoReentry).
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
@@ -18,28 +18,38 @@ pub enum By: forget copy {
     // An instance of the unit's, where one of the two is a closure's capability parameter: `of` is one
     // too.
     Beside(u32),
-    // The backing of an owner that a closure is handed for its parameter, that local: `of` is an
-    // instance of the unit's too, and whoever holds the closure judges it (clause 13).
+    // The backing of an owner that a closure is handed for its parameter, or the unit for its own, that
+    // local: `of` is an instance of the unit's too, and whoever holds a closure judges it (clause 13).
     Taken(u32),
+    // `Callback`, where `of` is an instance of the unit's.
+    Called(u32),
+    // None of these: the unit calls its callback parameter `.0` with `of`, or with what it makes itself
+    // where that is `MADE`, as the callback's own capability `.1`.
+    Given(u32, u32),
 }
 
 // What of `of` meets that.
 pub enum Hold: forget copy {
     // A borrow that one of its ops lent.
     Lent,
-    // The receiver of a clause that runs, its own or of one it was given.
+    // What a clause that runs may hold as it hands an owner on: its own receiver, or that of one it was
+    // given.
+    Reach,
+    // The receiver of a clause that code handed to its op runs in (R-NoReentry clause 1).
     Receiver,
-    // An op of it is handed code that enters the other, which is no matter of modes (R-NoReentry
-    // clause 6).
-    Hands,
-    // The same, judged by what is given alone, but for the backings that brings (check::barred).
-    Told,
+    // Nothing (`By::Given`).
+    Given,
 }
 
 // The place of what the unit's own fields hold.
 pub const OWN: u32 = 0xFFFF_FFFF;
 
-// A borrow of the state of capability parameter `of`, an `&mut` where `excl`, live where `by` runs.
+// An instance that no parameter of the unit is.
+pub const MADE: u32 = 0xFFFF_FFFF;
+
+// What is held of capability parameter `of` where `by` runs: `excl` where another entry of a `shared`
+// receiver is a fault too, beside an `&mut`, or in a clause that calls code elsewhere than where it was
+// performed.
 pub struct Meet: forget copy {
     pub of: u32,
     pub by: By,
@@ -130,6 +140,11 @@ impl Meets {
         self.at.get(&w).is_some_and(|t| *t > at)
     }
 
+    // Whether the glue of any type holds something that who ends a value of it judges.
+    pub fn knows_glue(&self) -> Bool {
+        self.by.keys().any(|w| w is Whose::Glue(_))
+    }
+
     pub fn is_glue_newer(&self, at: u32) -> Bool {
         self.glue > at
     }
@@ -160,6 +175,12 @@ impl Meets {
         ks.push(k);
         self.draws.insert(h, ks);
         true
+    }
+
+    // Whether function `f` hands its callback parameter `p` to an op of its capability parameter `c`.
+    pub fn hands(&self, f: FnId, p: u32, c: u32) -> Bool {
+        let ms = self.by.get(&Whose::Fn(f)) ?? return false;
+        ms.iter().any(|m| m.how is Receiver && m.of == c && m.by == By::Callback(p))
     }
 
     pub fn of(&self, w: Whose) -> Buf<Meet> with Alloc {

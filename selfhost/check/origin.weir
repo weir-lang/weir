@@ -245,6 +245,16 @@ struct Entry: forget copy {
     insts: usize,
 }
 
+// A `par`: the rows of its body, how many of the first locals every branch has, its line, and the
+// capability whose threads run them.
+pub struct Par: forget copy {
+    pub from: usize,
+    pub to: usize,
+    pub shared: usize,
+    pub line: u32,
+    pub on: Option<CapId>,
+}
+
 // The mutex a `with_lock` locks.
 pub struct Locked: forget copy {
     pub mutex: ValId,
@@ -594,6 +604,8 @@ struct Val: forget copy {
     take: Option<usize>,
     // The closure it is, a row of `bodies`.
     code: Option<usize>,
+    // Whether a block has it as its value.
+    blocked: Bool,
 }
 
 pub struct Trace {
@@ -628,10 +640,10 @@ pub struct Trace {
     // The rows of `Owns` where the region of an owner is opened, the first first.
     pub opened: Buf<usize>,
     // The ranges of elements that calls lend, which of them are apart, each by its calls, and that of
-    // the call that is judged (check::ranges).
+    // the call that is judged, and whether it is known (check::ranges).
     pub ranges: Buf<Ranged>,
     pub apart: Buf<(u32, u32)>,
-    pub range: Option<(Value, Value)>,
+    pub range: Option<(Value, Value, Bool)>,
     // Whether it writes that, and lends none.
     pub picks: Bool,
     pub unwinds: Buf<Unwound>,
@@ -662,8 +674,9 @@ pub struct Trace {
     trials: Buf<(NodeId, LocalId, u32)>,
     guarding: Buf<(usize, usize)>,
     bodies: Buf<Body>,
-    // The rows, from the first to past the last, of each closure's body that is there again.
-    pub copies: Buf<(usize, usize)>,
+    // The rows, from the first to past the last, of each closure's body that is there again, and whether
+    // it is called there by name.
+    pub copies: Buf<(usize, usize, Bool)>,
     // Where a call may store a borrow in a mutex that a value's type does not show.
     pub elides: Buf<u32>,
     // What was told of an abort that ends the scope of a borrowed local: the holder, that local, and where
@@ -671,6 +684,8 @@ pub struct Trace {
     pub cut: Buf<(LocalId, LocalId, u32)>,
     // The `&mut`s around a closure, a row of `bodies`, through which it only reads.
     peeks: Buf<(usize, LocalId)>,
+    // Closure `.1` is value `.0`, whose body a lock ran where it is written.
+    unlocked: Buf<(ValId, usize)>,
     // Each capability parameter of a closure that its body names, that closure, a row of `bodies`, and
     // the parameter's place among its own.
     pub inner: Buf<(InstId, usize, usize)>,
@@ -712,8 +727,7 @@ pub struct Trace {
     // Each `on_abort`: where the rows of its guard start, where those of its expression do, and their
     // end.
     pub on_aborts: Buf<(usize, usize, usize)>,
-    // The rows of the body of each `par`, how many of the first locals every branch has, and its line.
-    pub pars: Buf<(usize, usize, usize, u32)>,
+    pub pars: Buf<Par>,
     // The unit's acts (check::row) that the branches of each `par` are, and how many capabilities are
     // around it.
     pub branches: Buf<(usize, usize, usize)>,
@@ -741,7 +755,14 @@ impl Trace {
         let nodes: Buf<Node> = Buf::new();
         nodes.push(Node { lo: 0, hi: 0, vals: 0 });
         let vals: Buf<Val> = Buf::new();
-        vals.push(Val { ty: ERROR, borrows: false, line: 0, take: None, code: None });
+        vals.push(Val {
+            ty: ERROR,
+            borrows: false,
+            line: 0,
+            take: None,
+            code: None,
+            blocked: false,
+        });
         Trace {
             rows: Buf::new(),
             nodes,
@@ -782,6 +803,7 @@ impl Trace {
             elides: Buf::new(),
             cut: Buf::new(),
             peeks: Buf::new(),
+            unlocked: Buf::new(),
             inner: Buf::new(),
             forwards: Buf::new(),
             strays: Buf::new(),
@@ -875,6 +897,14 @@ impl Trace {
         None
     }
 
+    // Whether `v` is taken of, or read out of, a place past a handle, where no loan lies.
+    pub fn is_past(&self, v: ValId) -> Bool with Panic {
+        if let Some(p) = lent_place(self, v) { return p.past };
+        self.rows.iter().any(
+            |r| if let Act::Reads(u, p) = r.act { u == v && p.past } else { false },
+        )
+    }
+
     // Whether row `r` is of a closure's body.
     pub fn in_body(&self, r: usize) -> Bool with Panic {
         self.body_at(r).is_some()
@@ -906,6 +936,11 @@ impl Trace {
         (writes, self.bodies[b].through)
     }
 
+    // Whether row `at` is of a closure's body as its literal has it, or as code that it is handed runs it.
+    pub fn in_code(&self, at: usize) -> Bool with Panic {
+        self.in_body(at) || self.copies.iter().any(|c| c.0 <= at && at < c.1 && !c.2)
+    }
+
     // Whether row `at`, an exit of a closure's body, is the one of its literal.
     pub fn is_first(&self, at: usize) -> Bool {
         !self.copies.iter().any(|c| c.0 <= at && at < c.1)
@@ -921,10 +956,38 @@ impl Trace {
         if let Some(b) = self.vals[usize::from(v.0)].code { self.bodies[b].state } else { false }
     }
 
+    // Whether closure `b` names a field of the handler's state.
+    pub fn reads_state(&self, b: usize) -> Bool with Panic {
+        self.bodies[b].state
+    }
+
     // The rows of the body of closure `l`, where its literal is known.
     pub fn body_of(&self, l: LocalId) -> Option<(usize, usize)> with Panic {
         let c = self.bodies[code_of(self, l)?].code;
         Some((self.nodes[usize::from(c.lo.0)].lo, self.nodes[usize::from(c.hi.0)].hi))
+    }
+
+    // Whether a call that is handed `v` is handed the value of a block.
+    pub fn is_blocked(&self, v: ValId) -> Bool with Panic {
+        self.vals[usize::from(v.0)].blocked
+    }
+
+    // Of row `at`, in a guard's code, that code's rows from the first to past the last, and the line of the
+    // first abort into it from row `after` on.
+    pub fn aborted_to(&self, at: usize, after: u32) -> Option<(u32, u32, u32)> with Panic {
+        let g = self.guarded.iter().position(
+            |g| self.nodes[usize::from(g.0.0)].lo <= at < self.nodes[usize::from(g.1.0)].lo,
+        )?;
+        let (lo, hi) = self.guarded[g];
+        let line: Option<u32> = None;
+        for m in &self.meets {
+            if m.guard != g { continue };
+            let n = self.nodes[usize::from(m.node.0)];
+            for r in &self.rows[n.lo..n.hi] { if r.act is Quits(_) { line = Some(r.line) } };
+            if n.hi > usize::from(after) && line.is_some() { break }
+        };
+        let row = |n: NodeId| number(self.nodes[usize::from(n.0)].lo);
+        Some((row(lo), row(hi), line?))
     }
 
     // The type of `v`, and the line it is made at.
@@ -1016,6 +1079,11 @@ impl Trace {
         self.vals[usize::from(v.0)].code
     }
 
+    // The same, or the one whose body a lock ran where it is written.
+    pub fn literal(&self, v: ValId) -> Option<usize> with Panic {
+        self.code(v).or(self.unlocked.iter().find(|l| l.0 == v).map(|l| l.1))
+    }
+
     // Where the literal of closure `b` is written.
     pub fn literal_of(&self, b: usize) -> Option<u32> {
         self.vals.iter().find(|v| v.code == Some(b)).map(|v| v.line)
@@ -1044,6 +1112,11 @@ impl Trace {
             if self.codes[i].1 == b { return Some(self.codes[i].0) }
         };
         None
+    }
+
+    // The locals that closures are bound to, each with its place in `bodies`.
+    pub fn closures(&self) -> Buf<(LocalId, usize)> with Alloc {
+        Buf::from_slice(&self.codes)
     }
 
     // The literal of each closure, by its place in `bodies`.
@@ -1185,7 +1258,7 @@ fn acts(cx: &mut Cx, act: Act, line: u32) with Alloc {
 fn fresh(cx: &mut Cx, ty: TyId, line: u32) -> ValId with Alloc, Panic {
     let v = ValId(number(cx.here.trace.vals.len()));
     let borrows = cx.borrows(ty);
-    cx.here.trace.vals.push(Val { ty, borrows, line, take: None, code: None });
+    cx.here.trace.vals.push(Val { ty, borrows, line, take: None, code: None, blocked: false });
     v
 }
 
@@ -1295,7 +1368,8 @@ pub fn unlocks(cx: &mut Cx) with Alloc, Panic {
     if cx.here.dead || cx.here.tries != 0 { return };
     follows(cx, end);
     if let Some(&f) = cx.here.trace.stack.last() {
-        cx.here.trace.vals[usize::from(f.0)].code = None
+        let code = replace(&mut cx.here.trace.vals[usize::from(f.0)].code, None);
+        if let Some(b) = code { cx.here.trace.unlocked.push((f, b)) }
     }
 }
 
@@ -1318,13 +1392,26 @@ pub fn aborts(cx: &mut Cx, on: Option<CapId>) with Alloc, Panic {
     };
     if let Some(c) = on {
         // The `with`s it crosses end.
-        let inner: Buf<InstId> = Buf::new();
+        let inner: Buf<(CapId, InstId)> = Buf::new();
         for &(d, i) in cx.here.trace.of.iter().rev() {
             if d == c { break };
-            inner.push(i)
+            inner.push((d, i))
         };
         if inner.len() < cx.here.trace.of.len() {
-            for &i in &inner { quit(cx, i, NONE, cx.at, true) }
+            let end = cx.locals.len();
+            for &(d, i) in &inner {
+                // The locals of its body before it.
+                if let Some(w) = cx.here.trace.withs.iter().rev().find(|w| w.cap == d) {
+                    let ls: Buf<LocalId> = Buf::new();
+                    for l in w.locals..end { ls.push(LocalId(number(l))) };
+                    end = end.min(w.locals);
+                    if !ls.is_empty() {
+                        let ls = put(&mut cx.here.trace.ended, &ls);
+                        acts(cx, Act::Leaves(ls, NONE), cx.at)
+                    }
+                };
+                quit(cx, i, NONE, cx.at, true)
+            }
         };
         let t = &mut cx.here.trace;
         let n = NodeId(number(t.nodes.len() - 1));
@@ -1898,6 +1985,12 @@ pub fn keeps(cx: &mut Cx, from: Mark, v: ValId) with Alloc, Panic {
     cx.here.trace.stack.push(v)
 }
 
+// `v`, made since `from`, is the value of a block.
+pub fn yields(cx: &mut Cx, from: Mark, v: ValId) with Alloc, Panic {
+    keeps(cx, from, v);
+    if v != NONE { cx.here.trace.vals[usize::from(v.0)].blocked = true }
+}
+
 pub fn over(cx: &mut Cx, v: ValId) with Alloc {
     if v != NONE { acts(cx, Act::Over(v), cx.at) }
 }
@@ -2032,7 +2125,17 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
         if let Act::Moves(u) = cx.here.trace.rows[i].act { taken.push(u) }
     };
     let (through, stores) = (false, false);
+    // What the bodies of closures inside enter, this does where it runs them, which rows of its own say.
+    let within: Buf<(usize, usize)> = Buf::new();
+    let t = &cx.here.trace;
+    for b in &t.bodies, k in 0usize.. {
+        // That of a lock's callback runs where it is written.
+        if t.unlocked.iter().any(|l| l.1 == k) { continue };
+        if b.row < from.rows || b.code.hi.0 == 0 { continue };
+        within.push((t.nodes[usize::from(b.code.lo.0)].lo, t.nodes[usize::from(b.code.hi.0)].hi))
+    };
     for i in from.rows..cx.here.trace.rows.len() {
+        let is_own = !within.iter().any(|w| w.0 <= i < w.1);
         let of_self = match cx.here.trace.rows[i].act {
             Takes(_, l) => l.place.root == SELF,
             Reads(_, p) | Stores(p, _, _) | Draws(p, _) => p.root == SELF,
@@ -2079,13 +2182,35 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
                     stores |= cx.here.trace.borrows(v)
                 }
             },
+            // Whoever has an `&mut` writes by it.
+            Takes(_, t) => if t.mode is Mutability::Mut && !t.capture && !t.copy && !t.place.past {
+                let root = t.place.root;
+                let outside = is_local(root) && cx.local_of(root).depth <= cx.here.depth;
+                if root == SELF || outside { wrote.push(t.place) }
+            },
             Through(v, _, _) => if let Some(p) = lent_place(&cx.here.trace, v) {
                 let outside = !is_local(p.root) || cx.local_of(p.root).depth <= cx.here.depth;
                 if outside && !p.past { wrote.push(p) }
             },
             Keeps(_, _) => stores = true,
-            Enters(k, _) => if !entered.contains(&k) { entered.push(k) },
-            Installs(k, _) => {
+            Enters(k, _) | Raises(k, _, _) => {
+                if is_own && !entered.contains(&k) { entered.push(k) }
+            },
+            // Closures it hands on, or calls by name, enter what they do.
+            Calls(k) => if is_own {
+                let c = cx.here.trace.calls[usize::from(k)];
+                let ran: Buf<usize> = Buf::new();
+                if let Closure(b) = c.what { ran.push(usize::from(b)) };
+                for &v in rows(&cx.here.trace.lists, c.args) {
+                    if v != NONE { if let Some(b) = cx.here.trace.code(v) { ran.push(b) } }
+                };
+                for &b in &ran {
+                    for &k in cx.here.trace.entered(b) {
+                        if !entered.contains(&k) { entered.push(k) }
+                    }
+                }
+            },
+            Installs(k, _) => if is_own {
                 let given = cx.here.trace.insts[usize::from(k.0)].given;
                 for &d in rows(&cx.here.trace.deps, given) {
                     if !entered.contains(&d) { entered.push(d) }
@@ -2158,11 +2283,11 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
     let v = usize::from(v.0);
     t.vals[v].borrows = true;
     t.vals[v].code = Some(at);
-    takes_caps(cx, at)
+    takes_caps(cx, at, c.caps.len())
 }
 
-// The capabilities that closure `b`, whose scope just ended, was a parameter's name for.
-fn takes_caps(cx: &mut Cx, b: usize) with Alloc, Panic {
+// The capabilities that closure `b`, whose scope just ended, was a parameter's name for: it takes `n`.
+fn takes_caps(cx: &mut Cx, b: usize, n: usize) with Alloc, Panic {
     let depth = cx.here.depth + 1;
     let own = |c: usize| {
         let c = cx.cap_of(CapId(number(c)));
@@ -2176,10 +2301,29 @@ fn takes_caps(cx: &mut Cx, b: usize) with Alloc, Panic {
         if cx.here.trace.inner.iter().any(|x| x.0 == i) { continue };
         let c = usize::from(c.0);
         if c >= cx.caps.len() || !own(c) { continue };
-        let first = c;
-        while first > 0 && own(first - 1) { first -= 1 };
+        // One before it may take some too.
+        let end = c + 1;
+        while end < cx.caps.len() && own(end) { end += 1 };
+        let first = end - n;
         cx.here.trace.inner.push((i, b, c - first))
     }
+}
+
+// Where the call, or the `with`, that row `at` is of names capability `i` as one it is given.
+pub fn cap_named(t: &Trace, i: InstId, at: usize) -> Option<u32> with Panic {
+    let from = 0usize;
+    for r in &t.rows[at..] {
+        match r.act {
+            Installs(_, _) => (),
+            Calls(k) => from = usize::from(t.calls[usize::from(k)].from),
+            _ => continue,
+        };
+        break
+    };
+    if at <= from { return None };
+    t.rows[from..at].iter().rev().find(
+        |r| if let Act::Cap(j) = r.act { i == j } else { false },
+    ).map(|r| r.line)
 }
 
 // The place that `v` is a borrow of, where it is one of a place.
@@ -2267,7 +2411,7 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
         };
         t.nodes.push(Node { lo: at, hi: t.rows.len(), vals: n.vals })
     };
-    t.copies.push((first, t.rows.len()));
+    t.copies.push((first, t.rows.len(), args.is_some()));
     for i in 0..t.edges.len() {
         let (a, b) = t.edges[i];
         let inside = |n: NodeId| usize::from(n.0) >= lo && usize::from(n.0) <= hi;
@@ -2326,7 +2470,7 @@ pub fn named_by(cx: &Cx, f: LocalId) -> Buf<(Bound, u32)> with Alloc, Panic {
 }
 
 // The closure that local `l` is.
-fn code_of(t: &Trace, l: LocalId) -> Option<usize> with Panic {
+pub fn code_of(t: &Trace, l: LocalId) -> Option<usize> with Panic {
     let i = t.codes.len();
     while i > 0 {
         i -= 1;
@@ -2611,7 +2755,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
         // A guard's block is made before what it guards.
         Expr::WithCanon(_) | Expr::Activate(_) | Expr::OnAbort(_) => passes(cx, v, kids, 1, line),
         // What the closure captures is copied into the box (R-Dyn clause 3).
-        Expr::Dyn(_) => {
+        Expr::Dyn(d) => {
             let copied: Buf<LocalId> = Buf::new();
             for i in from.rows..cx.here.trace.rows.len() {
                 let Act::Names(l) = cx.here.trace.rows[i].act else { continue };
@@ -2621,7 +2765,8 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             // Whoever calls the box runs its body, which has no value of its own here.
             if let Some(code) = cx.here.trace.code.take() {
                 let depth = cx.here.depth + 1;
-                takes_caps(cx, cx.here.trace.bodies.len());
+                let n = if let Expr::Closure(c) = &d.closure { c.caps.len() } else { 0 };
+                takes_caps(cx, cx.here.trace.bodies.len(), n);
                 let t = &mut cx.here.trace;
                 let state = t.rows[from.rows..].iter().any(|r| r.act is Act::Fields(_));
                 t.boxes.push((number(t.bodies.len()), line));

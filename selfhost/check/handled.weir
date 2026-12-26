@@ -14,7 +14,6 @@ use ast::{CapArg, Expr, GroundAtom, HandlerDecl, Kind};
 use ast;
 use check::answer::{Assumed, assumed};
 use check::backings::{Backs};
-use check::barred::{Handed};
 use check::canon::{is_trait, row_of};
 use check::cancelled::{cancels_early};
 use check::carry::{carries};
@@ -32,7 +31,7 @@ use check::nature::{Nature, matters, says};
 use check::parts::{Part, Visit, walk};
 use check::prints::{Prints};
 use check::puts::{Put};
-use check::row::{Atom, By, Did, Follow, Unit_, aborts, charge, may_diverge, own_effect, supplies_of};
+use check::row::{Act, Atom, By, Did, Follow, Unit_, aborts, charge, may_diverge, own_effect, supplies_of};
 use check::show;
 use check::summary::{Component, Summaries};
 use check::supply::{Need, What};
@@ -55,7 +54,6 @@ pub struct Told {
     pub reads: &Buf<(Name, Region)>,
     pub puts: &HashSet<(Name, Put)>,
     pub ended: &HashSet<ParamId>,
-    pub hands: &Handed,
     // The capability parameters that each unit's cleanup may wait on.
     pub cleans: &Buf<Buf<u32>>,
 }
@@ -127,7 +125,6 @@ struct Does {
     enters: Buf<u32>,
     cleans: Buf<u32>,
     calls: Buf<String>,
-    hands: Buf<(u32, u32)>,
 }
 
 impl Clone for Does = DeriveClone;
@@ -148,7 +145,6 @@ impl Does {
             enters: Buf::new(),
             cleans: Buf::new(),
             calls: Buf::new(),
-            hands: Buf::new(),
         }
     }
 
@@ -162,8 +158,7 @@ impl Does {
         for &u in &o.uses { once(&mut self.uses, u) };
         for &u in &o.enters { once(&mut self.enters, u) };
         for &u in &o.cleans { once(&mut self.cleans, u) };
-        for c in &o.calls { once(&mut self.calls, c.clone()) };
-        for &h in &o.hands { once(&mut self.hands, h) }
+        for c in &o.calls { once(&mut self.calls, c.clone()) }
     }
 
     // Takes the edges and the moves of `o`, but for its aborts unless `all`.
@@ -431,7 +426,7 @@ pub fn clauses(
         if v == usize::MAX { continue };
         if by.moves[v].is_lent(Hold::Fields) { why.always = true };
         // A branch of a `par` is on a thread of its own.
-        if f.acts(v).iter().any(|a| a.did is Did::Reaches) { why.always = true }
+        if f.acts(v).any(|a| a.did is Did::Reaches) { why.always = true }
     };
     if why.holds() {
         append_fmt(out, f"holds what its fields borrow across a migration: {why.text()}\n")
@@ -471,11 +466,11 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
     let f = by.f;
     if f.diverges_at(v) { out.endless.always = true };
     let none: Buf<HandlerId> = Buf::new();
-    let acts = f.placed(v);
-    for &(_, a) in &acts, i in 0.. {
+    let acts: Buf<Act> = f.acts(v).copied().collect();
+    for &a in &acts, i in 0.. {
         match a.did {
             // An owner asks for storage as it is filled, and gives it back.
-            Did::Uses(b, _) if acts[..].get(i + 1).is_some_and(|x| x.1.did is Did::Owns(_)) => {
+            Did::Uses(b, _) if acts[..].get(i + 1).is_some_and(|x| x.did is Did::Owns(_)) => {
                 if let Some(e) = cx.effect_named(name::FREE) {
                     touches(cx, of, b, e, true, &mut out)
                 }
@@ -499,7 +494,7 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
                     if let Some(e) = f.effect_by(cx, v, b) { touches(cx, of, b, e, true, &mut out) }
                 }
             },
-            Did::Ends(_, _) => for (w, caps) in &f.supplied(cx, a) {
+            Did::Ends(_, _) => for (w, caps) in &f.given(cx, a) {
                 given(cx, of, f.caps_of(cx, *w), caps.clone(), &mut out)
             },
             Did::Frees(b) => if let Some(e) = f.effect_by(cx, v, b) {
@@ -510,7 +505,7 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
                     let e = f.effect_by(cx, v, b) ?? continue;
                     once(&mut out.atoms, show::effect(cx, e))
                 };
-                for (w, caps) in &f.supplied(cx, a) {
+                for (w, caps) in &f.given(cx, a) {
                     for r in f.reach_of(*w) {
                         let i = r.of ?? continue;
                         let b = caps[..].get(usize::from(i)).copied() ?? continue;
@@ -584,7 +579,6 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
     let unit = noted(cx, f, v);
     for &(n, r) in by.reads { if n == unit { once(&mut out.reads, show::region(cx, r)) } };
     for &i in &by.cleans[v] { once(&mut out.cleans, i + 1) };
-    for &(x, c) in &by.hands.pairs(v) { once(&mut out.hands, (x + 1, c + 1)) };
     out
 }
 
@@ -691,9 +685,9 @@ fn driven(of: &Of, own: &Buf<Does>, stays: Str) -> Does with Alloc, Panic {
 }
 
 // Whether an abort of a body that unit `v` resumes would break a rule there.
-fn is_broken(f: &Follow, v: usize, all: &Buf<Broken>) -> Bool with Alloc, Panic {
+fn is_broken(f: &Follow, v: usize, all: &Buf<Broken>) -> Bool with Panic {
     if v == usize::MAX { return false };
-    f.placed(v).iter().any(|&(i, a)| {
+    f.placed(v).any(|(i, &a)| {
         a.did is Did::Resumes(_) && all.iter().any(|b| b.meets.is_none() && b.from <= i < b.to)
     })
 }
@@ -735,11 +729,6 @@ fn told(cx: &Cx, of: &Of, d: &Does) -> String with Alloc, Panic {
         out.push(String::from_fmt(f"cleanup suspends on {names(&d.cleans)}"))
     };
     if !d.calls.is_empty() { out.push(String::from_fmt(f"calls {ordered(&d.calls)}")) };
-    let hands = d.hands.clone();
-    hands.sort();
-    for &(x, c) in &hands {
-        out.push(String::from_fmt(f"hands a closure entering {at(x)} to {at(c)}"))
-    };
     String::from_fmt(&joined(&out, "; "))
 }
 
@@ -828,7 +817,7 @@ fn lent(cx: &mut Cx, of: EffectAt, o: Op, id: Option<HandlerId>) -> String with 
 
 // Whether `o`'s result holds no borrow but through the type parameters of its effect, a trait's
 // (R-HandOut clause 7).
-fn is_unlent(cx: &mut Cx, e: EffectId, o: Op) -> Bool with Alloc, Panic {
+pub fn is_unlent(cx: &mut Cx, e: EffectId, o: Op) -> Bool with Alloc, Panic {
     if !is_trait(cx, e) { return false };
     let plain = Inst::new();
     let ps: Buf<ParamId> = Buf::new();

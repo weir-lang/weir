@@ -129,7 +129,12 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
     let there = around(r, &live);
     let of: BitSet<Dep> = BitSet::new();
     let plain = Buf::new();
-    if let Fn(f) = c.what { plain = lends_none(cx, f, vs) };
+    if let Fn(f) = c.what {
+        // One that holds borrows only by the callee's type parameters is a value it was given.
+        let ret = cx.prog.fun(f).ret;
+        if cx.borrows(ret) && !shows_borrow(cx, ret) { return };
+        plain = lends_none(cx, f, vs)
+    };
     for &v in vs, i in 0usize.. {
         if v == NONE { continue };
         let u = into::referent(cx, cx.here.trace.val(v).0) ?? continue;
@@ -797,8 +802,10 @@ fn declared(cx: &mut Cx) -> Option<Lends> with Alloc, Panic {
 // Whether who receives a value that points into a shape of `d` knows to end it where that changes.
 fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool with Panic {
     match r.u.web.what(d) {
-        // What a closure is lent or captures is told where it is called.
-        Slot(l) => how is Leaving::Inner && cx.local_of(LocalId(l)).depth == 0,
+        // What a closure is lent or captures is told where it is called; that a value outlives a local is
+        // told of as it is (R-Escape).
+        Slot(l) => how is Leaving::Value
+            || how is Leaving::Inner && cx.local_of(LocalId(l)).depth == 0,
         Behind(k) => {
             if how is Leaving::Inner { return true };
             let s = r.u.stands[usize::from(k)];

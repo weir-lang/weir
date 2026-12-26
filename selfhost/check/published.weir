@@ -1,0 +1,79 @@
+// What std publishes of the loans its functions hold, and of what they call their callbacks with, where
+// their callers alone see what runs (docs/core.md R-Loan clause 12): read off the lines of their
+// `.iface` entries, for check::entering.
+use std::buf::{Buf};
+use check::cx::{Cx};
+use check::decl::{FnId, count};
+use check::entry::{cap, param};
+use check::meets::{By, Hold, MADE, Meet, Whose};
+use check::types::{Ty};
+use table::{rows};
+
+// How a line names a capability that a callback is given and no parameter is.
+pub const ITS_OWN: &[u8] = b"its own";
+
+// Notes what the entry of each function that has one says.
+pub fn noted(cx: &mut Cx) with Alloc, Panic {
+    for i in 0..cx.prog.fns.len() {
+        if cx.prog.fns[i].entry.is_none() { continue };
+        let g = FnId(count(i));
+        let ms: Buf<Meet> = Buf::new();
+        for l in cx.prog.lines(g).lines() {
+            if let Some(l) = l.strip_prefix(b"callback ") {
+                calls(cx, g, l, &mut ms)
+            } else if let Some(m) = loan(cx, g, l) {
+                ms.push(m)
+            }
+        };
+        if !ms.is_empty() {
+            cx.meets.learns(Whose::Fn(g), &ms);
+        }
+    }
+}
+
+// The loan of the state, or of the receiver, of a capability parameter of `g` that line `l` says is held.
+fn loan(cx: &Cx, g: FnId, l: &[u8]) -> Option<Meet> with Panic {
+    let (caps, params) = (cx.prog.fun(g).caps, cx.prog.fun(g).params);
+    let (l, own) = match l.strip_prefix(b"receiver of ") {
+        Some(l) => (l, true),
+        None => (l.strip_prefix(b"loan of ")?, false),
+    };
+    let (c, l) = l.split_once(b' ')?;
+    let of = cap(cx, caps, c)?;
+    let (l, excl) = match l.strip_prefix(b"(exclusive) ") {
+        Some(l) => (l, true),
+        None => (l, false),
+    };
+    let how = if own { Hold::Receiver } else { Hold::Lent };
+    let (by, how) = if let Some(d) = l.strip_prefix(b"where ") {
+        (By::Cap(cap(cx, caps, d.strip_suffix(b" is entered")?)?), how)
+    } else if let Some(d) = l.strip_prefix(b"across a backing over ") {
+        (By::Cap(cap(cx, caps, d)?), Hold::Reach)
+    } else if let Some(p) = l.strip_prefix(b"across the backing of ") {
+        (By::Backing(param(cx, params, p)?), Hold::Reach)
+    } else {
+        (By::Callback(param(cx, params, l.strip_prefix(b"across calls of ")?)?), how)
+    };
+    Some(Meet { of, by, excl, how })
+}
+
+// Adds what callback line `l` of `g` says that one is called with.
+fn calls(cx: &Cx, g: FnId, l: &[u8], out: &mut Buf<Meet>) with Alloc, Panic {
+    let (caps, params) = (cx.prog.fun(g).caps, cx.prog.fun(g).params);
+    let (p, l) = l.split_once_str(b": ") ?? return;
+    let p = param(cx, params, p) ?? return;
+    let Ty::Fn(f) = cx.ty(rows(&cx.prog.params, params)[usize::from(p)].ty) else { return };
+    for part in l.split_str(b"; ") {
+        let to = part.strip_prefix(b"given ") ?? continue;
+        for one in to.split_str(b", ") {
+            let (c, as_) = one.split_once_str(b" as ") ?? continue;
+            let of = if c == ITS_OWN { MADE } else { cap(cx, caps, c) ?? continue };
+            for t in cx.types.caps.at(cx.types.fn_of(f).caps), k in 0u32.. {
+                // Std names each by its effect, as that is called in its module.
+                let l = cx.names.text(cx.prog.effect(t.effect).name).strip_prefix(as_) ?? continue;
+                if !l.is_empty() && !l.starts_with(b"__") { continue };
+                out.push(Meet { of, by: By::Given(p, k), excl: false, how: Hold::Given })
+            }
+        }
+    }
+}

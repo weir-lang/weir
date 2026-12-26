@@ -96,23 +96,29 @@ pub fn says(cx: &Cx, t: CapTy, public: Bool, n: Nature) -> Bool with Panic {
         Local => attrs.iter().any(|x| *x is BoundAttr::Local)
             || public && !opted(BoundOptIn::Cross),
         Quiet => attrs.iter().any(|x| *x is BoundAttr::Quiet),
-        Shared | Portable => attrs.iter().any(|x| *x is BoundAttr::Shared | BoundAttr::Portable),
+        // Neither of the two implies the other (R-SharedState clause 7).
+        Shared => attrs.iter().any(|x| *x is BoundAttr::Shared),
+        Portable => attrs.iter().any(|x| *x is BoundAttr::Portable),
         Forget => attrs.iter().any(|x| *x is BoundAttr::Forget),
         Unpinned => attrs.iter().any(|x| *x is BoundAttr::Unpinned),
     }
 }
 
 // Whether `b`, as unit `u` has it, is `n`; where that turns on parameters of the unit, whose bounds
-// are to say it, their numbers are put in `asks`.
-pub fn is_so(cx: &mut Cx, f: &Follow, u: usize, b: By, n: Nature, asks: &mut Buf<u32>) -> Bool with
-    Alloc,
-    Panic,
-{
+// are to say it or what it follows from, their numbers are put in `asks`, each with that.
+pub fn is_so(
+    cx: &mut Cx,
+    f: &Follow,
+    u: usize,
+    b: By,
+    n: Nature,
+    asks: &mut Buf<(u32, Nature)>,
+) -> Bool with Alloc, Panic {
     if n is Portable {
         if portable::behind(cx, f, u, b) { return false };
         match portable::token(cx, f, u, b) {
             Never => (),
-            Unless(i) => if !asks.contains(&i) { asks.push(i) },
+            Unless(i) => if !asks.contains(&(i, n)) { asks.push((i, n)) },
             Always => return false,
         };
         return true
@@ -122,15 +128,23 @@ pub fn is_so(cx: &mut Cx, f: &Follow, u: usize, b: By, n: Nature, asks: &mut Buf
     left.push(b);
     while let Some(b) = left.pop() {
         match b {
-            Param(i) => if !f.is_root(cx, u) && !asks.contains(&i) { asks.push(i) },
+            Param(i) => if !f.is_root(cx, u) && !asks.contains(&(i, n)) { asks.push((i, n)) },
             Installed(h, c, _) => {
                 if met.contains(&c) { continue };
                 met.push(c);
                 if !declares(cx, h, n) || n is Quiet && schedules(cx, f, h) { return false };
                 if n is Stays && any_of(f, h, &f.pins) { return false };
-                if n is Unpinned && any_of(f, h, &f.clasps) { return false };
-                if n is Local | Forget { continue };
                 let caps = f.given_to(u, c);
+                if n is Stays | Unpinned {
+                    if any_of(f, h, &f.clasps) { return false };
+                    let s = f.units_of(h);
+                    for &(v, i) in &f.clasped {
+                        if v < usize::from(s.at) || usize::from(s.at + s.len) <= v { continue };
+                        let next = supplies_of(cx, caps).get(usize::from(i)).copied() ?? continue;
+                        if !is_so(cx, f, u, next, Nature::Portable, &mut *asks) { return false }
+                    }
+                };
+                if n is Local | Forget { continue };
                 for &i in &given(cx, f, h, n) {
                     let next = supplies_of(cx, caps).get(usize::from(i)).copied() ?? continue;
                     // One that suspends lets others run whatever is behind it.
@@ -183,12 +197,12 @@ fn given(cx: &Cx, f: &Follow, h: HandlerId, n: Nature) -> Buf<u32> with Alloc, P
     let s = f.units_of(h);
     for v in usize::from(s.at)..usize::from(s.at + s.len) {
         if n is Stays && !parks && f.units[v].is is Unit_::Finally(_) { continue };
-        for &a in &f.acts(v) {
+        for &a in f.acts(v) {
             // A call may let others run by all it is given (R-Call).
-            if let (Quiet, Did::Call(_, given)) = (n, a.did) {
-                for &b in supplies_of(cx, given) {
+            if n is Quiet {
+                for &b in &f.lets_out(cx, v, a) {
                     let By::Param(i) = b else { continue };
-                    if f.waits(cx, v, b) && !out.contains(&i) { out.push(i) }
+                    if !out.contains(&i) { out.push(i) }
                 }
             };
             for &r in &f.performed(cx, a, false) {
@@ -228,7 +242,7 @@ pub fn schedules_in(cx: &mut Cx, f: &Follow, u: usize) -> Bool with Alloc, Panic
         } else {
             None
         };
-        for &a in &f.acts(v) {
+        for &a in f.acts(v) {
             match a.did {
                 Did::Boxed => return true,
                 // Where its op suspends its caller, the body goes on as the caller itself.
@@ -239,6 +253,8 @@ pub fn schedules_in(cx: &mut Cx, f: &Follow, u: usize) -> Bool with Alloc, Panic
                 let By::Installed(g, _, _) = b else { continue };
                 if f.clause_kind(cx, g, op).is_some_and(|k| suspends(k)) { return true }
             };
+            // Code that is called may suspend on all it is given (R-Call).
+            if f.lets_out(cx, v, a).iter().any(|b| b is By::Installed(_, _, _)) { return true };
             for &w in &f.sets_off(cx, a) { if !left.contains(&w) { left.push(w) } }
         }
     };

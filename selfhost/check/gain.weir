@@ -15,6 +15,7 @@ use check::into;
 use check::kind::{Owns};
 use check::nodes::{Node, Nodes, Origin, is_bound, is_installed, is_owner, keeps_any, lands};
 use check::nodes::{listed, may_lie, node_of, reads_own, shows_borrow, whole};
+use check::origin;
 use check::origin::{Act, InstId, NONE, ValId};
 use check::path::{Place, SELF, is_inline};
 use check::raw::{holds_raw};
@@ -41,6 +42,8 @@ pub struct Gain {
     pub made: TyId = ERROR,
     // Whether a trait op hands out the mutex that has it there, which no type here shows.
     pub elided: Bool = false,
+    // Whether the store is refused for where it is, and no local that was lent is seen to have it.
+    pub refused: Bool = false,
 }
 
 // What storage gains by `act`: a store past a borrow or a handle, and what code that is called may
@@ -69,7 +72,8 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
                     deferred::handed(cx, s, f, c, line, &mut out);
                     let of: Buf<Origin> = Buf::new();
                     for &v in &vs {
-                        if keeps_any(cx, v) { of.extend_from_slice(&s.reach(cx, Node::Val(v))) }
+                        if is_code(cx, v) || !keeps_any(cx, v) { continue };
+                        of.extend_from_slice(&s.reach(cx, Node::Val(v)))
                     };
                     if c.caps.len != 0 {
                         kept_by(cx, s, &vs, (ALL.whole, Some((f, c.args))), true, line, &mut out)
@@ -227,8 +231,9 @@ fn performed(
             for &o in &s.of(Node::Val(v)) {
                 match o.node {
                     // One bound before is no literal, which is at fault (R-Held clause 3).
-                    Local(l) if cx.here.trace.code(v).is_none()
-                        && cx.here.trace.body_of(l).is_some() => (),
+                    Local(l) if origin::code_of(&cx.here.trace, l).is_some_and(
+                        |b| cx.here.trace.code(v).is_none_or(|c| c == b),
+                    ) => (),
                     // A closure of what is around it is where it was bound.
                     Local(_) if o.own => of.push(o),
                     Local(l) => if cx.ty(cx.local_of(l).ty) is Fn(_) {
@@ -283,8 +288,16 @@ fn performed(
     if crosses { kept = if kept != 0 { ALL.whole } else { 0 } };
     if kept != 0 { kept_by(cx, s, &listed(cx, args), (kept, None), true, line, out) };
     // Its clause hands on what it has to the instances it is given.
-    for &v in &listed(cx, args) { fields.extend_from_slice(&s.reach(cx, Node::Val(v))) };
+    for &v in &listed(cx, args) {
+        if !is_code(cx, v) { fields.extend_from_slice(&s.reach(cx, Node::Val(v))) }
+    };
     handed_on(cx, s, &Buf::from_slice(rows(&cx.here.trace.deps, at.given)), &fields, line, out)
+}
+
+// Whether `v` is a callback, which is never stored, and stores no borrow where it is handed on
+// (W-FnValue clause 3, W-ClosureBorrow clause 5).
+fn is_code(cx: &Cx, v: ValId) -> Bool with Panic {
+    cx.ty(cx.here.trace.val(v).0) is Ty::Fn(_)
 }
 
 // Code is given capabilities `caps`: what it has, `given`, may be stored where an `&mut` that one of
@@ -548,12 +561,8 @@ fn kept_in(
 ) with Alloc, Panic {
     for i in 0..cx.prog.fun(f).params.count().min(vs.len()) {
         let v = vs[i];
-        let of = rows(&cx.prog.params, cx.prog.fun(f).params)[i].ty;
-        if v == NONE || !(cx.ty(of) is Param(_)) { continue };
-        let seen = feet::seen_as(cx, f, of);
-        if !cx.has_mut(seen) { continue };
+        if !keeps_in(cx, f, i, v) { continue };
         let ty = cx.here.trace.val(v).0;
-        if !(cx.ty(ty) is Param(_)) || cx.is_copy(ty) || !cx.borrows(ty) { continue };
         for &w in vs, j in 0.. {
             // Code that is handed on stores no borrow.
             if j == i || w == NONE || cx.ty(cx.here.trace.val(w).0) is Ty::Fn(_) { continue };
@@ -563,6 +572,18 @@ fn kept_in(
             }
         }
     }
+}
+
+// Whether function `f` may do so by its argument `i`, which is `v`.
+pub fn keeps_in(cx: &mut Cx, f: decl::FnId, i: usize, v: ValId) -> Bool with Alloc, Panic {
+    let ps = rows(&cx.prog.params, cx.prog.fun(f).params);
+    if v == NONE || ps.len() <= i { return false };
+    let of = ps[i].ty;
+    if !(cx.ty(of) is Param(_)) { return false };
+    let seen = feet::seen_as(cx, f, of);
+    if !cx.has_mut(seen) { return false };
+    let ty = cx.here.trace.val(v).0;
+    cx.ty(ty) is Param(_) && !cx.is_copy(ty) && cx.borrows(ty)
 }
 
 // `from` may be stored wherever an `&mut` that `v` holds leads.
@@ -586,8 +607,12 @@ fn spread(
     for p in &positions(cx, t).list {
         if p.kind is Cell || p.kind is Lock && !locks || !cx.borrows(p.ty) { continue };
         for &o in &found {
+            if o.ended.is_some() || !is_storage(o.node) { continue };
             // A payload behind a handle is in the handle's region.
-            if o.ended.is_some() || !is_storage(o.node) || p.kind is Lock && p.handle.is_some() {
+            if p.kind is Lock && p.handle.is_some() {
+                if let Node::Local(l) = o.node {
+                    past(cx, cx.local_of(l).ty, p.ty, from, line, false, out)
+                };
                 continue
             };
             if o.ty != ERROR && !may_lie(cx, p.ty, o.ty) { continue };
@@ -595,10 +620,10 @@ fn spread(
             out.push(Gain { to: o.node, ty: p.ty, of, line, handle: None });
             if !(p.kind is Lock) { continue };
             let Node::Local(l) = o.node else { continue };
-            past(cx, cx.local_of(l).ty, p.ty, from, line, out)
+            past(cx, cx.local_of(l).ty, p.ty, from, line, false, out)
         };
         if p.kind is Lock {
-            past(cx, t, p.ty, from, line, out);
+            past(cx, t, p.ty, from, line, true, out);
             // Or where it was borrowed past one.
             let h = cx.here.trace.handle_of(v) ?? continue;
             let r = match cx.ty(h) {
@@ -616,10 +641,16 @@ fn spread(
 
 // Where storage of type `t` has a handle to a mutex whose payload may be of type `of`, `from` may be
 // stored past that handle (R-Store clause 14).
-fn past(cx: &mut Cx, t: TyId, of: TyId, from: &Buf<Origin>, line: u32, out: &mut Buf<Gain>) with
-    Alloc,
-    Panic,
-{
+fn past(
+    cx: &mut Cx,
+    t: TyId,
+    of: TyId,
+    from: &Buf<Origin>,
+    line: u32,
+    // Whether what was handed over is the handle, and no local that has it.
+    handle: Bool,
+    out: &mut Buf<Gain>,
+) with Alloc, Panic {
     for q in &positions(cx, t).list {
         let h = q.handle ?? continue;
         if !(q.kind is Lock) || !may_be(cx, q.ty, of) { continue };
@@ -628,7 +659,9 @@ fn past(cx: &mut Cx, t: TyId, of: TyId, from: &Buf<Origin>, line: u32, out: &mut
             _ => continue,
         };
         let from = Buf::from_slice(from);
-        out.push(Gain { to: Node::Region(r), ty: q.ty, of: from, line, handle: Some(h) })
+        // A cell takes no borrow past its handle (clause 2).
+        let refused = handle && cx.ty(h) is Rc(_, _, _);
+        out.push(Gain { to: Node::Region(r), ty: q.ty, of: from, line, handle: Some(h), refused })
     }
 }
 

@@ -224,6 +224,10 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
         let clasps = sums[u].holds.iter().any(|s| s.0 is Mover::Callback(_) && s.1 is Hold::Stays);
         if clasps {
             f.clasps.insert(u);
+        };
+        for &(m, h) in &sums[u].holds {
+            let (Mover::Callback(_), Token(By::Param(i))) = (m, h) else { continue };
+            if !f.clasped.contains(&(u, i)) { f.clasped.push((u, i)) }
         }
     };
     (f, needs, sums)
@@ -788,7 +792,7 @@ impl Judge {
 
     // Where that is told of: what a `with`'s fields hold, and an abort past one whose instance moves
     // the task, is the `with`'s.
-    fn placed(&self, u: usize, p: Point, how: Route) -> u32 with Alloc, Panic {
+    fn placed(&self, u: usize, p: Point, how: Route) -> u32 with Panic {
         let h = match (how, p.runs) {
             (Route::Fields(h) | Route::Nested(h), _) => h,
             (Route::Carried(Past::Itself), Runs::Finally(h, _, _)) => h,
@@ -797,7 +801,7 @@ impl Judge {
             },
             _ => return p.line,
         };
-        for (_, a) in &self.f.placed(u) {
+        for (_, a) in self.f.placed(u) {
             if let Did::Install(g, _, _) = a.did { if g == h { return a.line } }
         };
         p.line
@@ -827,9 +831,7 @@ impl Judge {
         if !self.is_edge(cx, u, b, op) { return };
         let t = self.f.owned_ty(cx, k) ?? return;
         let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
-        if attrs.iter().any(|x| *x is BoundAttr::Any | BoundAttr::Portable | BoundAttr::Shared) {
-            return
-        };
+        if attrs.iter().any(|x| *x is BoundAttr::Any | BoundAttr::Portable) { return };
         for i in 0..p.held.count() {
             let (is, of) = rows(&self.m.holds, p.held)[i];
             if is != Hold::Token(b) { continue };
@@ -1216,9 +1218,9 @@ impl Judge {
 
     // What a `with` of a `strict` handler, whose body may be suspended, answers (clause 4).
     fn answers(&mut self, cx: &mut Cx, u: usize) with Alloc, Panic, Report {
-        for &(at, a) in &self.f.placed(u) {
-            let Did::Install(h, c, _) = a.did else { continue };
-            if !(cx.prog.handler(h).policy is Policy::Strict) { continue };
+        for at in self.f.places(u).0..self.f.places(u).1 {
+            let Did::Install(h, c, _) = self.f.act(at).did else { continue };
+            if !self.f.is_live(at) || !(cx.prog.handler(h).policy is Policy::Strict) { continue };
             let t = cx.row.answer_of(at) ?? continue;
             if is_answer(cx, t) || cx.types.has_error(t) || cx.portable(t) { continue };
             if self.suspends(cx, u, c, ALL) {
@@ -1231,7 +1233,7 @@ impl Judge {
 
     // Notes the `with`s of unit `u` whose bodies are resumed by what holds something of its thread's.
     fn moves(&mut self, cx: &mut Cx, u: usize) with Alloc, Panic {
-        for &(at, a) in &self.f.placed(u) {
+        for (at, &a) in self.f.placed(u) {
             let Did::Install(h, c, _) = a.did else { continue };
             if cx.prog.handler(h).policy is Policy::Strict { continue };
             let (moves, cleans) = (false, false);
@@ -1563,8 +1565,8 @@ impl Judge {
                 let caps = check::row::supplies_of(cx, self.f.given_to(u, c));
                 out.push((v, Buf::from_slice(caps), Buf::from_slice(rows(&self.m.holds, of))))
             },
-            Glue(a) => for (v, caps) in &self.f.supplied(cx, self.f.act(a)) {
-                out.push((*v, Buf::from_slice(caps), Buf::new()))
+            Glue(a) => for (v, caps) in self.f.supplied(cx, self.f.act(a)) {
+                out.push((v, Buf::from_slice(caps), Buf::new()))
             },
             Finally(h, caps, of) => if let Some(v) = self.f.finally_of(h) {
                 let caps = Buf::from_slice(rows(&self.m.by, caps));

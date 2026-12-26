@@ -26,7 +26,7 @@ use check::types::{ERROR, Len, STR, Ty, TyId, USIZE};
 use elab::name;
 use elab::name::{Name};
 use elab::wide;
-use elab::wide::{Wide, ZERO};
+use elab::wide::{Domain, Wide, ZERO};
 use table::{List, Span, put, rows};
 use token::{IntTy};
 
@@ -673,6 +673,10 @@ pub fn read(cx: &mut Cx, e: &Expr) -> Read with Alloc, Panic {
                 None => called(cx, e),
             }
         },
+        Expr::Binary(_, _, _) => {
+            let (v, _) = constant_of(cx, e);
+            v
+        },
         Expr::Perform(_) => called(cx, e),
         // Only one whose one arm that goes on answers its binder stands for a payload (R-EnsureFact
         // clause 5).
@@ -1216,6 +1220,12 @@ fn computed(cx: &mut Cx, o: Op, c: &Call) -> Read with Alloc, Panic {
 }
 
 fn made(cx: &mut Cx, o: Op, c: &Call) -> Read with Alloc, Panic {
+    if !(o is Op::Arith(Add | Sub | AddProved | SubProved)) {
+        if let [l, r] = &c.args[..] {
+            let (v, _) = operation(cx, Folds::Op(o), [l, r]);
+            if v is Exactly(_) { return v }
+        }
+    };
     match o {
         Op::Convert(From) => {
             let [_, d] = &c.targs[..] else { return Read::Unknown };
@@ -1249,6 +1259,115 @@ fn made(cx: &mut Cx, o: Op, c: &Call) -> Read with Alloc, Panic {
         // What they answer another op, or the program's code, decides.
         Unwrap | Expect | Op::Convert(TryFrom) => nothing(),
         _ => nothing(),
+    }
+}
+
+// What works out an operation on constants.
+enum Folds: forget copy {
+    Op(Op),
+    Binary(ast::BinOp),
+}
+
+// The value of `e`, an integer constant or an operation on constants whose exact value its type
+// holds on every target, so that a form that wraps, traps or is proved gives it alike (clause 2), and
+// its type, where `e` alone says it; else a value no fact speaks of, or one not known.
+fn constant_of(cx: &mut Cx, e: &Expr) -> (Read, Option<Domain>) with Alloc, Panic {
+    match bare(e) {
+        Expr::Int(_) => (read(cx, e), Some(Domain::Int)),
+        Expr::IntLit(_, t) => (read(cx, e), t.map(|t| Domain::Fixed(t))),
+        Expr::Const(n) => {
+            let n = cx.names.of(n.as_bytes());
+            let Some(Item::Const(c)) = cx.item(n) else { return (Read::Unknown, None) };
+            let of = match cx.ty(cx.prog.constant(c).ty) {
+                Ty::Int => Some(Domain::Int),
+                Ty::Fixed(t) => Some(Domain::Fixed(t)),
+                _ => return (nothing(), None),
+            };
+            (read(cx, e), of)
+        },
+        Expr::Block(b) => if let Some(t) = tail(b) {
+            constant_of(cx, t)
+        } else {
+            (nothing(), None)
+        },
+        Expr::Binary(o, l, r) => operation(cx, Folds::Binary(*o), [&**l, &**r]),
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            let Some(o) = cx.names.op(n) else { return (nothing(), None) };
+            let [l, r] = &c.args[..] else { return (nothing(), None) };
+            operation(cx, Folds::Op(o), [l, r])
+        },
+        _ => (nothing(), None),
+    }
+}
+
+// `constant_of` operation `o` on `args`.
+fn operation(cx: &mut Cx, o: Folds, args: [&Expr; 2]) -> (Read, Option<Domain>) with Alloc, Panic {
+    let o = match o {
+        Folds::Op(o) => match o {
+            Op::Arith(Add | Sub | Mul | Div | Rem | Shl | Shr) => o,
+            Op::Bits(Bits::And | Bits::Or | Bits::Xor) => o,
+            Op::Arith(AddProved) => Op::Arith(Add),
+            Op::Arith(SubProved) => Op::Arith(Sub),
+            Op::Arith(DivProved) => Op::Arith(Div),
+            Op::Arith(RemProved) => Op::Arith(Rem),
+            Op::Arith(ShlProved) => Op::Arith(Shl),
+            Op::Arith(ShrProved) => Op::Arith(Shr),
+            _ => return (nothing(), None),
+        },
+        Folds::Binary(WrapAdd) => Op::Arith(Add),
+        Folds::Binary(WrapSub) => Op::Arith(Sub),
+        Folds::Binary(WrapMul) => Op::Arith(Mul),
+        Folds::Binary(_) => return (nothing(), None),
+    };
+    // The right one first: it is the literal where a chain has a variable at its left end.
+    let (b, right) = constant_of(cx, args[1]);
+    let b = match b {
+        Exactly(Const(b)) => b,
+        b => return (b, None),
+    };
+    let (a, left) = constant_of(cx, args[0]);
+    let a = match a {
+        Exactly(Const(a)) => a,
+        a => return (a, None),
+    };
+    let shifts = o is Op::Arith(Shl | Shr);
+    let of = left.or(if shifts { None } else { right });
+    let Some(of) = of else { return (nothing(), None) };
+    let (floor, bits) = narrowest(of);
+    let v = match o {
+        Op::Bits(Bits::And) => Some(a.bitwise(b, |a, b| a & b)),
+        Op::Bits(Bits::Or) => Some(a.bitwise(b, |a, b| a | b)),
+        Op::Bits(_) => Some(a.bitwise(b, |a, b| a ^ b)),
+        Op::Arith(Add) => Some(a.plus(b)),
+        Op::Arith(Sub) => Some(a.plus(b.neg())),
+        Op::Arith(Mul) => a.times(b),
+        Op::Arith(Div) => a.over(b),
+        Op::Arith(Rem) => a.remainder(b),
+        _ => {
+            let (negative, by) = b.parts();
+            if negative || by >= u64::from(bits) {
+                None
+            } else if o is Op::Arith(Shl) {
+                a.shifted_left(by.wrap::<u32>())
+            } else {
+                a.shifted_right(by.wrap::<u32>())
+            }
+        },
+    };
+    match v {
+        Some(v) if floor.holds(v) => (Read::Exactly(Value::Const(v)), Some(of)),
+        _ => (nothing(), None),
+    }
+}
+
+// The type as narrow as `t` is on some target (clause 14), and its bits.
+fn narrowest(t: Domain) -> (Domain, u32) {
+    match t {
+        Fixed(Usize) => (Domain::Fixed(IntTy::U32), 32),
+        Fixed(Isize) => (Domain::Fixed(IntTy::I32), 32),
+        Fixed(t) => (Domain::Fixed(t), t.bits()),
+        _ => (t, 64),
     }
 }
 

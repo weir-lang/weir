@@ -897,6 +897,35 @@ fn digits(c: Wide) -> Option<String> with Alloc {
     Some(String::from_fmt(f"{if negative { "-" } else { "" }}{n}"))
 }
 
+// The terms of `a` and of `b`, each sorted with none twice, as they are.
+fn united(a: Buf<Term>, b: &Buf<Term>) -> Buf<Term> with Alloc {
+    if a.is_empty() { return Buf::from_slice(b) };
+    if b.is_empty() { return a };
+    let out: Buf<Term> = Buf::with_capacity(a.len() +% b.len());
+    let (i, j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        match x.cmp(&y) {
+            Order::Less => {
+                out.push(x);
+                i += 1
+            },
+            Order::Greater => {
+                out.push(y);
+                j += 1
+            },
+            Order::Equal => {
+                out.push(x);
+                i += 1;
+                j += 1
+            },
+        }
+    };
+    if i <= a.len() { out.extend_from_slice(&a[i..]) };
+    if j <= b.len() { out.extend_from_slice(&b[j..]) };
+    out
+}
+
 // The facts of one path.
 pub struct Facts {
     // None where no run reaches the path, which then entails everything.
@@ -1072,12 +1101,19 @@ impl Facts {
 
     // Every term a fact names, sorted.
     pub fn named(&self) -> Buf<Term> with Alloc, Panic {
-        let out: Buf<Term> = Buf::new();
+        // Each list is sorted by them.
+        let (out, run): (Buf<Term>, Buf<Term>) = (Buf::new(), Buf::new());
         let Some(k) = &self.known else { return out };
-        for rows in [&k.over.zero, &k.under.zero, &k.ne] { for l in rows { out.push(l.at) } };
-        for rows in [&k.over.kept, &k.under.kept, &k.apart] { for e in rows { out.push(e.at) } };
-        out.sort_unstable();
-        out.dedup();
+        for rows in [&k.over.zero, &k.under.zero, &k.ne] {
+            run.clear();
+            for l in rows { if run.last().copied() != Some(l.at) { run.push(l.at) } };
+            out = united(out, &run)
+        };
+        for rows in [&k.over.kept, &k.under.kept, &k.apart] {
+            run.clear();
+            for e in rows { if run.last().copied() != Some(e.at) { run.push(e.at) } };
+            out = united(out, &run)
+        };
         out
     }
 

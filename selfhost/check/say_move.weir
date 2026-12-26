@@ -4,7 +4,7 @@ use std::buf::{Buf};
 use std::string::{String, joined};
 use ast::{BoundAttr, BoundOptIn};
 use check::cx::{Cx};
-use check::decl::{HandlerId};
+use check::decl::{HandlerId, count};
 use check::moves::{Hold, Keeper, Point, Runs, Usage, Whose};
 use check::report::{Narrow, Told, told};
 use check::row::{By, Did, Follow, Unit_};
@@ -270,6 +270,15 @@ pub fn held(
     out.note(at, f"{what} uses `{cap(cx, f, u, b)}` here")
 }
 
+// The first field of `h` that may hold an owner, from 0.
+fn brought(cx: &mut Cx, h: HandlerId) -> Option<u32> with Alloc, Panic {
+    for k in 0..cx.prog.handler(h).fields.count() {
+        let t = rows(&cx.prog.params, cx.prog.handler(h).fields)[k].ty;
+        if !cx.is_copy(t) { return Some(count(k)) }
+    };
+    None
+}
+
 fn holds(
     cx: &mut Cx,
     f: &Follow,
@@ -281,6 +290,14 @@ fn holds(
     how: Route,
 ) -> Told with Alloc, Panic {
     let who = callee(cx, f, u, p);
+    // What backs an owner that the state holds is held with the argument that brought it.
+    if let (Runs::Finally(g, _, _), Token(_), Some((_, Usage::State(q)))) = (p.runs, h, w.used) {
+        if let (true, Some(i)) = (g == q, brought(cx, g)) {
+            return told(
+                f"a clause or the `finally` of `{show::text(cx, cx.prog.handler(g).name)}` may move the task to another thread while it holds argument {i +| 1}, which borrows {storage(cx, f, u, h, w)}",
+            )
+        }
+    };
     match how {
         Arg(i) => return told(
             f"{who} may move the task to another thread while it holds argument {i +| 1}, which borrows {storage(cx, f, u, h, w)}",

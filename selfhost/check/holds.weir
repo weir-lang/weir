@@ -7,10 +7,12 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use ast::{Count, Mutability};
 use check::cx::{Cx};
-use check::kind::{MOST, parts};
+use check::kind::{MOST, parts, parts_of};
 use check::same::{Arg, alike, args_of, same_head};
 use check::types::{CapTy, DataId, ParamId, Region, Ty, TyId, U8};
+use check::puts::{Put};
 use check::unnamed::{See, Storage};
+use elab::name::{Name};
 use table::{List, Span, put, rows};
 
 // The lists that were found of what was asked, rows of one table.
@@ -71,8 +73,19 @@ pub struct Holds {
     pub stored: Lists<(TyId, See), Storage>,
     pub paired: Lists<(TyId, List<TyId>), Storage>,
     pub pointed: HashMap<TyId, Option<List<TyId>>>,
-    // Whether code handed one may write by it (check::hands).
+    // Whether code handed one may write by it (check::hands), and what a field names through it
+    // (check::prints).
     pub writes: HashMap<TyId, Bool>,
+    pub written: HashMap<TyId, Bool>,
+    // The type of a field of one (check::into `field`), and whether one borrows by its type parameters
+    // alone (check::loan).
+    pub fields: HashMap<(TyId, Name), Option<TyId>>,
+    pub plain: HashMap<TyId, Bool>,
+    // What it stores or leads to (check::into `laid`): none where some of that is not known.
+    pub laid: Lists<TyId, (TyId, Bool)>,
+    pub unlaid: HashSet<TyId>,
+    // The storage that its handles reach (check::puts).
+    pub put: Lists<TyId, Put>,
 }
 
 impl Holds {
@@ -98,6 +111,12 @@ impl Holds {
             paired: Lists::new(),
             pointed: HashMap::new(),
             writes: HashMap::new(),
+            written: HashMap::new(),
+            fields: HashMap::new(),
+            plain: HashMap::new(),
+            laid: Lists::new(),
+            unlaid: HashSet::new(),
+            put: Lists::new(),
         }
     }
 }
@@ -248,9 +267,9 @@ pub fn made_of(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) -> Bool with Alloc, Pa
             out.push(cx.types.of(Ty::Slice(u)));
             made_of(cx, u, out)
         },
-        Named(d, home, args) => {
+        Named(_, _, _) => {
             let fs: Buf<TyId> = Buf::new();
-            parts(&cx.prog, &mut cx.types, d, home, args, &mut fs);
+            parts_of(&cx.prog, &mut cx.types, t, &mut fs);
             let known = true;
             for &f in &fs { known &= made_of(cx, f, out) };
             known

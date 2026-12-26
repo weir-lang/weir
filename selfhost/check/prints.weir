@@ -263,7 +263,7 @@ handler Written(b: &mut Prints) for Along with Alloc, Panic {
                     let os = s.reach(cx, Node::Local(root));
                     // One that writes through it may change a shape there.
                     let t = &cx.here.trace;
-                    let writes = t.code(v).is_some_and(
+                    let writes = t.literal(v).is_some_and(
                         |b| t.written(b).iter().any(|p| p.root == root),
                     );
                     return if writes { whole(cx, self.b, &os) } else { all(cx, self.b, u, &os) }
@@ -534,12 +534,16 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
         let place = lent_place(&cx.here.trace, v);
         let raw = if place.is_none() && is_fn { lent_raw(cx, v) } else { None };
         if place.is_none() && raw.is_none() {
-            // One that a call answered has no place that is known; an op's is followed no further.
-            if is_fn {
-                all(cx, b, u, &s.reach(cx, Node::Val(v)))
-            } else if !(c.what is Built(_)) {
+            // One that a call answered has no place that is known.
+            let os = s.reach(cx, Node::Val(v));
+            if !is_fn && os.iter().all(|o| is_raw(cx, o.node)) {
+                b.raws(u);
+            } else {
+                all(cx, b, u, &os)
+            };
+            if !is_fn && !(c.what is Built(_)) {
                 let to = referent(cx, ty) ?? continue;
-                if holds_shape(cx, to) { reshaped(cx, b, u, &s.reach(cx, Node::Val(v))) };
+                if holds_shape(cx, to) { reshaped(cx, b, u, &os) };
                 continue
             }
         };
@@ -645,6 +649,13 @@ fn is_open(cx: &mut Cx, g: FnId, t: TyId) -> Bool with Alloc, Panic {
 
 // Whether code given a value of type `t` may write what a field names through it.
 fn may_write(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.written.get(&t) { return b };
+    let b = leads_out(cx, t);
+    cx.holds.written.insert(t, b);
+    b
+}
+
+fn leads_out(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let (left, met): (Buf<TyId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
     left.push(t);
     while let Some(t) = left.pop() {

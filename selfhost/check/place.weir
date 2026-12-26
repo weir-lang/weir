@@ -299,10 +299,21 @@ pub fn borrow(cx: &mut Cx, m: Mutability, p: &Expr, want: Option<TyId>) -> TyId 
 
 // The type of the place `p`, which `&p` or `&mut p`, or a `match` on one, lends to code that may keep it.
 pub fn lent(cx: &mut Cx, m: Mutability, p: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
-    if m is Mutability::Mut { shared::writes(cx, p) };
+    if m is Mutability::Mut { may_write(cx, p) };
     let t = lent_to(cx, m, p, To::Code);
     if m is Mutability::Mut { prove::touches(cx, p) };
     t
+}
+
+// Whoever is lent the place `p` may write it.
+fn may_write(cx: &mut Cx, p: &Expr) with Alloc, Panic, Report {
+    shared::writes(cx, p);
+    if cx.here.boxing is None { return };
+    let l = path::of(cx, p).map(|p| p.root) ?? return;
+    // Past a borrow it is no write of the local.
+    if origin::is_local(l) && !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _)) {
+        flow::writes(cx, l)
+    }
 }
 
 // Operand `e` of a built-in. One that writes an `&mut` operand and hands none back may be given
@@ -316,7 +327,7 @@ pub fn operand(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with
     if let Expr::Borrow(m, p) = bare(e) {
         if !is_static(cx, p) {
             let at = replace(&mut cx.at, line_of(cx, e));
-            if *m is Mutability::Mut { shared::writes(cx, p) };
+            if *m is Mutability::Mut { may_write(cx, p) };
             let t = lent_to(cx, *m, p, To::Builtin);
             cx.at = at;
             return cx.types.borrow(*m, t)
@@ -620,10 +631,7 @@ fn sets(cx: &mut Cx, p: &Expr, l: LocalId, t: TyId, from: u32) with Alloc, Panic
             flow::sets(cx, l, i, n);
             return
         },
-        Inside => {
-            over(cx, t, from);
-            Why::Inside
-        },
+        Inside => Why::Inside,
         Behind => Why::Through(l),
         Each(t) => Why::Each(t),
     };

@@ -367,11 +367,43 @@ pub fn called(cx: &Cx, f: &Follow, at: (usize, Act), b: By, n: Need, given: &[By
 
 // `t`, with where the code of unit `v`, and what it calls, first needs `n`.
 pub fn required(cx: &mut Cx, f: &Follow, v: usize, n: Need, t: Told) -> Told with Alloc, Panic {
-    let at = causes(cx, f, v, n).first().copied() ?? return t;
+    let (t, _) = needing(cx, f, v, n, t);
+    t
+}
+
+// The same, which says of a surface program whose bound it is that asks for it.
+pub fn asked_by(cx: &mut Cx, f: &Follow, v: usize, n: Need, t: Told) -> Told with Alloc, Panic {
+    let (t, c) = needing(cx, f, v, n, t);
+    let c = c ?? return t;
+    let why = c.text.as_bytes();
+    if !(c.rule is Rule::Bound) || why.split_once_str(b" does not satisfy ") is None { return t };
+    let (why, _) = why.split_once_str(b"; ") ?? why.split_once_str(b" (") ?? (why, b"");
+    let why = String::from_utf8_lossy(why);
+    if let What::Steady(op) | What::Kind(op, _) = n.is {
+        if let (Some(k), Some((who, _))) = (supplies(
+            cx,
+            f,
+            v,
+            By::Param(n.of),
+            op,
+        ), why.as_bytes().split_once_str(b" bound: ")) {
+            why = String::from_fmt(
+                f"{String::from_utf8_lossy(who)} bound: it supplies `{show::text(cx, op)}: {kind_name(k)}`",
+            )
+        }
+    };
+    t.noted(f"{need(cx, f, v, n)} required here: {why}")
+}
+
+fn needing(cx: &mut Cx, f: &Follow, v: usize, n: Need, t: Told) -> (Told, Option<Cause>) with
+    Alloc,
+    Panic,
+{
+    let at = causes(cx, f, v, n).first().copied() ?? return (t, None);
     let notes: Buf<(u32, String)> = Buf::new();
     let (c, asks) = root(cx, f, v, n, at, &mut notes);
     for (l, s) in &notes { t = t.note(*l, s) };
-    t.note(c.line, f"{asks} required here")
+    (t.note(c.line, f"{asks} required here"), Some(c))
 }
 
 // What is owed past the aborts that ask for a need, and is unguarded, each once; if nothing else asks.
@@ -785,7 +817,7 @@ fn beside(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Option<Cause> with Allo
         Clause(h, k) => {
             let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
             if !(c.kind is Kind::Linear) { return None };
-            for &a in &f.acts(v) {
+            for &a in f.acts(v) {
                 if !needs(cx, f, v, a, n) { continue };
                 let t = say_conform::escapes(cx, h, c.op, c.kind, Edges { a: true, s: false });
                 return Some(cause(Rule::Conform, a.line, t))
@@ -872,7 +904,7 @@ fn root(cx: &mut Cx, f: &Follow, v: usize, n: Need, w: Why, hops: &mut Buf<(u32,
 fn own(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Cause> with Alloc, Panic {
     let out: Buf<Cause> = Buf::new();
     let is = f.units[v].is;
-    for &a in &f.acts(v) {
+    for &a in f.acts(v) {
         if needs(cx, f, v, a, n) {
             match (is, n.is) {
                 (Clause(h, k), What::Steady(_)) => {
@@ -926,7 +958,7 @@ fn own(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Cause> with Alloc, Pan
         let a = f.act(at);
         let Did::Halts(Given_::Literal(c), b, op) = a.did else { continue };
         if !halts_well(cx, f, v, c) { continue };
-        for &x in &f.acts_of(v, c) {
+        for &x in f.acts_of(v, c) {
             if !needs(cx, f, v, x, n) { continue };
             let why = if n.is is What::Terminates {
                 Unwell::Endless
@@ -961,7 +993,7 @@ fn needs(cx: &mut Cx, f: &Follow, v: usize, a: Act, n: Need) -> Bool with Alloc,
 // The same of the tasks it hands to an executor (check::supply `tasks`).
 fn tasks(cx: &mut Cx, f: &Follow, v: usize, n: Need, out: &mut Buf<Cause>) with Alloc, Panic {
     let made = NOWHERE;
-    for &a in &f.written(v) {
+    for &a in f.written(v) {
         if let Did::Task(c, _, _, _) = a.did { made = cx.row.written_at(v, c) };
         match (a.did, n.is) {
             (Did::Keeps(By::Param(of), j), What::Within(i)) if of == n.of && i == j => {
@@ -991,7 +1023,7 @@ fn tasks(cx: &mut Cx, f: &Follow, v: usize, n: Need, out: &mut Buf<Cause>) with 
                     continue
                 };
                 let used = false;
-                for &x in &f.acts_of(v, c) {
+                for &x in f.acts_of(v, c) {
                     let all = f.held_by(cx, x);
                     for &(b, _) in &f.entered(cx, v, x) { all.push(b) };
                     for &b in &all { if let By::Param(i) = b { if i == j { used = true } } }
@@ -1011,7 +1043,7 @@ fn tasks(cx: &mut Cx, f: &Follow, v: usize, n: Need, out: &mut Buf<Cause>) with 
                 let k = f.kind_of(cx, f.caps_of(cx, v), By::Param(n.of), op) ?? continue;
                 if !aborts(k) { continue };
                 let line = NOWHERE;
-                for &x in &f.acts_of(v, c) {
+                for &x in f.acts_of(v, c) {
                     if line == NOWHERE && needs(cx, f, v, x, n) { line = x.line }
                 };
                 if line == NOWHERE { continue };

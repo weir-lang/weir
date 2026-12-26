@@ -95,8 +95,8 @@ pub fn supplies(
         for u in 0..f.units.len() {
             if !rerun.takes(u) { continue };
             let had = needs[u].len();
-            for &a in &f.everywhere(u) {
-                for &(b, is, _) in &typed(cx, f, u, a.1) {
+            for (_, &a) in f.everywhere(u) {
+                for &(b, is, _) in &typed(cx, f, u, a) {
                     let By::Param(of) = b else { continue };
                     // What no bound of the unit's would mend is this call's fault alone.
                     if is is What::Never { continue };
@@ -155,7 +155,7 @@ pub fn supplies(
                 tells(r, line, || unmet(cx, f, u, (at, a), from, x.unit, x.need, &given))
             }
         };
-        for &(_, a) in &f.everywhere(u) {
+        for (_, &a) in f.everywhere(u) {
             let told: Buf<u32> = Buf::new();
             for &(b, n, by) in &typed(cx, f, u, a) {
                 if gives(cx, f, u, b, n) || told.contains(&by.of) { continue };
@@ -287,9 +287,9 @@ fn typed(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Buf<(By, What, Need)> wit
             out.push((b, is, n));
             let What::Is(x) = is else { continue };
             if b is By::Param(_) { continue };
-            let to: Buf<u32> = Buf::new();
+            let to: Buf<(u32, Nature)> = Buf::new();
             is_so(cx, f, u, b, x, &mut to);
-            for &j in &to { out.push((By::Param(j), is, n)) }
+            for &(j, x) in &to { out.push((By::Param(j), What::Is(x), n)) }
         };
         let captures = cx.types.insides.at(cx.types.bound_of(c.bound).inside).contains(
             &Inside::Captures,
@@ -353,11 +353,11 @@ fn vouched(cx: &Cx, f: &Follow, places: &Places) -> Buf<Bool> with Alloc, Panic 
     while rerun.round() {
         for u in 0..f.units.len() {
             if !rerun.takes(u) || out[u] || files[u].is_none() { continue };
-            for &a in &f.written(u) {
+            for &a in f.written(u) {
                 let found = match a.did {
                     Did::Vouches => true,
                     Did::Call(g, _) if cx.prog.fun(g).public => false,
-                    _ => f.supplied(cx, a).iter().any(
+                    _ => f.supplied(cx, a).any(
                         |s| out[s.0] && files[s.0].is_some() && files[s.0] == files[u],
                     ),
                 };
@@ -423,13 +423,13 @@ impl Asks {
 // ends with what the call gives that (R-TypeBound clause 7).
 fn wants(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Buf<Need>>) -> Buf<Asks> with Alloc, Panic {
     let out: Buf<Asks> = Buf::new();
-    for &(at, act) in &f.everywhere(u) {
-        let given = f.supplied(cx, act);
+    for (at, &act) in f.everywhere(u) {
+        let given = f.given(cx, act);
         if given.is_empty() { continue };
         let all = asked(cx, f, u, at, &given, needs);
         out.push(Asks { at, act, given, all, line: None })
     };
-    for &g in &f.gifts(cx, u) {
+    for &g in f.gifts(u) {
         let given = f.pool_glue(cx, g);
         if given.is_empty() { continue };
         let all = asked(cx, f, u, g.at, &given, needs);
@@ -478,14 +478,14 @@ fn asked(
         };
         if let What::Is(is) = n {
             if b is By::Param(_) { continue };
-            let to: Buf<u32> = Buf::new();
+            let to: Buf<(u32, Nature)> = Buf::new();
             is_so(cx, f, u, b, is, &mut to);
-            for &i in &to {
+            for &(i, asked) in &to {
                 // One is shared with the token that is behind it, which goes to other threads.
                 if is is Shared && b is By::Installed(_, _, _) {
                     behind(x, By::Param(i), What::Is(Nature::Portable), &mut out)
                 };
-                behind(x, By::Param(i), n, &mut out)
+                behind(x, By::Param(i), What::Is(asked), &mut out)
             };
             continue
         };
@@ -493,7 +493,7 @@ fn asked(
         // One whose own clause does not end does not end whatever it is given.
         if !(n is What::Terminates) || met.contains(&c) || f.has_endless(h) { continue };
         met.push(c);
-        for &i in &f.acts(u) {
+        for &i in f.acts(u) {
             let Did::Install(_, d, _) = i.did else { continue };
             if d != c { continue };
             for &(b, _) in &f.ops_of(cx, i, false) {
@@ -548,7 +548,7 @@ fn is(cx: &mut Cx, f: &Follow, u: usize, b: By, n: What) -> Bool with Alloc, Pan
 // a way to halt, and to a handler it installs for a foreign effect (W-Root).
 fn rooted(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Alloc, Panic, Report {
     match f.units[u].is {
-        Other => for &a in &f.acts(u) {
+        Other => for &a in f.acts(u) {
             for &b in &f.named(cx, a) {
                 let By::Param(e) = b else { continue };
                 let n = cx.prog.effect(EffectId(e)).name;
@@ -643,7 +643,7 @@ fn needed(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Pa
     // Every allocation would schedule where a clause of its does (R-AllocNoSuspend).
     let calm = if let Clause(h, _) = f.units[u].is { allocates(cx, h) } else { false };
     if calm {
-        for &a in &f.acts(u) {
+        for &a in f.acts(u) {
             let used: Buf<By> = Buf::new();
             match a.did {
                 Did::Perform(b, _, _) | Did::Uses(b, _) | Did::Takes(b) => used.push(b),
@@ -666,7 +666,7 @@ fn needed(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Pa
             }
         }
     };
-    for &a in &f.written(u) {
+    for &a in f.written(u) {
         match a.did {
             Did::Task(c, b, op, _) => tasks(cx, f, u, (c, b, op), out),
             Did::Keeps(By::Param(of), j) => if f.units[u].is is Unit_::Fn(_) {
@@ -675,13 +675,13 @@ fn needed(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Pa
             _ => (),
         }
     };
-    for &a in &f.acts(u) {
+    for &a in f.acts(u) {
         if let Did::Ends(t, _) = a.did { pools(cx, f, u, t, out) };
         if steady { needs_of(cx, f, u, a, ends, out) };
         let Did::Halts(Given_::Literal(c), _, _) = a.did else { continue };
         // What no bound could make right is reported where it is handed (check::conform).
         if !halts_well(cx, f, u, c) { continue };
-        for &b in &f.acts_of(u, c) { needs_of(cx, f, u, b, true, out) }
+        for &b in f.acts_of(u, c) { needs_of(cx, f, u, b, true, out) }
     }
 }
 
@@ -725,7 +725,7 @@ fn tasks(cx: &mut Cx, f: &Follow, u: usize, t: (CodeId, By, Name), out: &mut Buf
     if f.is_root(cx, u) { return };
     let (c, to, op) = t;
     let execs = f.executors(cx, u, to, op);
-    for &a in &f.acts_of(u, c) {
+    for &a in f.acts_of(u, c) {
         for &b in &f.held_by(cx, a) {
             // One handed on by a handler made here ends with that.
             let (By::Param(j), By::Param(of)) = (b, to) else { continue };

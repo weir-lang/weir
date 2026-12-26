@@ -8,7 +8,7 @@ use std::set::{HashSet};
 use ast::{Mutability};
 use check::cx::{Cx};
 use check::decl::{Shape};
-use check::kind::{parts};
+use check::kind::{parts, parts_of};
 use check::same::{Arg, args_of, same_head};
 use check::types::{DataId, ParamId, Ty, TyId, U8};
 use elab::name::{Name};
@@ -587,6 +587,28 @@ fn laid(cx: &mut Cx, t: TyId, closed: &[ParamId], past: Past) -> Option<Buf<(TyI
     Alloc,
     Panic,
 {
+    // What is closed says nothing of a type that names no parameter.
+    if !(past is Past::All) || !closed.is_empty() && cx.types.has_params(t) {
+        return laid_by(cx, t, closed, past)
+    };
+    if let Some(l) = cx.holds.laid.get(t) { return Some(Buf::from_slice(cx.holds.laid.rows(l))) };
+    if cx.holds.unlaid.contains(&t) { return None };
+    let out = laid_by(cx, t, &[], past);
+    match &out {
+        Some(ps) => {
+            cx.holds.laid.keeps(t, ps);
+        },
+        None => {
+            cx.holds.unlaid.insert(t);
+        },
+    };
+    out
+}
+
+fn laid_by(cx: &mut Cx, t: TyId, closed: &[ParamId], past: Past) -> Option<Buf<(TyId, Bool)>> with
+    Alloc,
+    Panic,
+{
     let out: Buf<(TyId, Bool)> = Buf::new();
     let met: HashSet<(TyId, Bool)> = HashSet::new();
     let left: Buf<(TyId, Bool)> = Buf::new();
@@ -609,10 +631,10 @@ fn laid(cx: &mut Cx, t: TyId, closed: &[ParamId], past: Past) -> Option<Buf<(TyI
                 out.push((cx.types.of(Ty::Slice(u)), true));
                 left.push((u, true))
             },
-            Named(d, home, args) => {
+            Named(d, _, _) => {
                 let inside = inside || cx.prog.data(d).shape is Shape::Enum(_);
                 let ps: Buf<TyId> = Buf::new();
-                parts(&cx.prog, &mut cx.types, d, home, args, &mut ps);
+                parts_of(&cx.prog, &mut cx.types, t, &mut ps);
                 for &p in &ps { left.push((p, inside)) }
             },
             Param(n) => if !closed.contains(&n) { return None },
@@ -684,6 +706,13 @@ pub fn referent(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
 
 // The type of field `f` of a value of type `t`, through its boxes.
 pub fn field(cx: &mut Cx, t: TyId, f: Name) -> Option<TyId> with Alloc, Panic {
+    if let Some(&u) = cx.holds.fields.get(&(t, f)) { return u };
+    let u = field_in(cx, t, f);
+    cx.holds.fields.insert((t, f), u);
+    u
+}
+
+fn field_in(cx: &mut Cx, t: TyId, f: Name) -> Option<TyId> with Alloc, Panic {
     let t = unboxed(cx, t);
     let Ty::Named(d, home, args) = cx.ty(t) else { return None };
     let ty = cx.prog.fields(d).iter().find(|p| p.name == f).map(|p| p.ty) ?? return None;

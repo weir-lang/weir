@@ -44,15 +44,17 @@ pub fn picks(cx: &mut Cx, f: Fn, args: &[Expr]) with Alloc, Panic {
     let i = usize::from(i.at ?? return);
     if args.len <= i { return };
     let i = value::read(cx, &args[i]);
+    let told = !(i is Unknown);
     let i = pinned(cx, i) ?? return;
-    cx.here.trace.range = Some((i, i.plus(Wide::of(false, 1))));
+    cx.here.trace.range = Some((i, i.plus(Wide::of(false, 1)), told));
     cx.here.trace.picks = true
 }
 
 fn pins(cx: &mut Cx, lo: Read, hi: Read) with Alloc, Panic {
+    let told = !(lo is Unknown || hi is Unknown);
     let lo = pinned(cx, lo) ?? return;
     let hi = pinned(cx, hi) ?? return;
-    cx.here.trace.range = Some((lo, hi))
+    cx.here.trace.range = Some((lo, hi, told))
 }
 
 // A value that stays what `r` is now; none of one that no fact speaks of.
@@ -71,14 +73,15 @@ fn pinned(cx: &mut Cx, r: Read) -> Option<Value> with Alloc, Panic {
             for &v in &b.below { value::assume(cx, Atom::Le(g, v)) };
             Some(g)
         },
-        Unknown => None,
+        // Its elements are lent all the same, and no fact says which they are.
+        Unknown => Some(Value::of(value::ghost(cx, USIZE))),
     }
 }
 
 // The call that is row `k` ran: what it lends is held against what others did, readers against writers.
 pub fn lent(cx: &mut Cx, k: u32) with Alloc, Panic {
     let picks = replace(&mut cx.here.trace.picks, false);
-    let (lo, hi) = replace(&mut cx.here.trace.range, None) ?? return;
+    let (lo, hi, told) = replace(&mut cx.here.trace.range, None) ?? return;
     let out = cx.here.trace.calls[usize::from(k)].out;
     let excl = picks || out != NONE && cx.has_mut(cx.here.trace.val(out).0);
     if excl || cx.here.trace.ranges.iter().any(|r| r.excl) {
@@ -91,7 +94,8 @@ pub fn lent(cx: &mut Cx, k: u32) with Alloc, Panic {
         };
         cx.here.flow.truths.facts = known
     };
-    let declared = declares(cx, lo, hi);
+    // What is not told here is no fault of the declaration's.
+    let declared = !told || declares(cx, lo, hi);
     cx.here.trace.ranges.push(Ranged { call: k, excl, lo, hi, declared })
 }
 

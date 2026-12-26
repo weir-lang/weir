@@ -21,6 +21,8 @@ pub struct Live {
     pub insts: BitSet<usize>,
     // The capabilities that ending a value uses, which nothing names.
     pub caps: BitSet<usize>,
+    // Those that back an owner which is used.
+    pub backs: BitSet<usize>,
     // The instances whose `with` ends, on a path that goes on with its `finally`.
     pub ends: BitSet<usize>,
     // The instances whose state is released where their `with` ends.
@@ -39,6 +41,7 @@ impl Live {
             vals: BitSet::new(),
             insts: BitSet::new(),
             caps: BitSet::new(),
+            backs: BitSet::new(),
             ends: BitSet::new(),
             released: BitSet::new(),
             fields: BitSet::new(),
@@ -50,6 +53,7 @@ impl Live {
         self.vals.union_with(&o.vals);
         self.insts.union_with(&o.insts);
         self.caps.union_with(&o.caps);
+        self.backs.union_with(&o.backs);
         self.ends.union_with(&o.ends);
         self.released.union_with(&o.released);
         self.fields.union_with(&o.fields);
@@ -117,7 +121,12 @@ impl Live {
                 // It is held while its arguments are made.
                 if let Callee::Unseen(l) = c.what { self.uses(l) };
                 for &v in rows(lists, c.args) { self.takes(v) };
-                for &i in rows(&t.deps, c.caps) { self.enters(t, i) }
+                for &i in rows(&t.deps, c.caps) { self.enters(t, i) };
+                let i = more.backs.partition_point(|u| u.0 < r);
+                while i < more.backs.len() && more.backs[i].0 == r {
+                    self.backs.insert(usize::from(more.backs[i].1.0));
+                    i += 1
+                }
             },
             Binds(l, v) | Pays(l, v, _, _) => {
                 self.locals.remove(usize::from(l.0));
@@ -137,6 +146,7 @@ impl Live {
                 self.released.remove(usize::from(i.0));
                 if let Some(c) = t.insts[usize::from(i.0)].cap {
                     self.caps.remove(usize::from(c.0));
+                    self.backs.remove(usize::from(c.0));
                 };
                 for &v in rows(lists, vs) { self.takes(v) };
                 for &d in rows(&t.deps, t.insts[usize::from(i.0)].given) { self.enters(t, d) }
@@ -214,6 +224,8 @@ fn field(f: Name) -> usize {
 pub struct Uses {
     // The capabilities that a row's acts use unnamed, whose rows ascend.
     pub caps: Buf<(usize, CapId)>,
+    // Those that back the owners whose own a call uses, on some path to it, by the call's row.
+    pub backs: Buf<(usize, CapId)>,
     // By local: whether its scope's end releases an owner in it.
     pub owners: Buf<Bool>,
 }
