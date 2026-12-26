@@ -10,16 +10,15 @@ use interp::handler;
 use interp::machine::{Machine, Mode, Of, On, Unwind};
 use interp::state::chunk::{Chunk, Start};
 use interp::state::region::{Then};
-use interp::stop::{Stopped};
 use interp::storage;
 use interp::value::{ContId, FrameId, InstId, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watching};
 use table::{Span, rows};
 
 const FRAME: Layout = Layout { size: 2048, align: 16 };
 
 // Calls `p` with what the running code has from `from` on: a call on a cycle of calls (clause 5).
-pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Watching {
     let row = m.code.proc(p);
     let caps: Buf<Value> = Buf::new();
     for i in 0..row.takes - row.args { caps.push(m.reg(from.after(i))) };
@@ -30,12 +29,7 @@ pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Alloc, Panic, Throw<Sto
 }
 
 // Calls the boxed closure `f`, the first `caps` of `vals` its capabilities (clause 12).
-pub fn apply(m: &mut Machine, f: Value, caps: u32, vals: &[Value]) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn apply(m: &mut Machine, f: Value, caps: u32, vals: &[Value]) with Watching {
     let i = if usize::from(caps) <= vals.len() {
         asked_of(m, &vals[..usize::from(caps)])
     } else {
@@ -48,25 +42,20 @@ pub fn apply(m: &mut Machine, f: Value, caps: u32, vals: &[Value]) with
 
 // Runs clause `cl` of `i`, given `k`: it takes a frame above a `resume` that another clause of `i`
 // goes on after (clauses 6 and 8).
-pub fn clause(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value], k: ContId) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn clause(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value], k: ContId) with Watching {
     let from = if nests(m, i) { allocator(m, m.kept(m.inst(i).caps)) } else { None };
     let Some(from) = from else { return handler::enter(m, i, cl, args, Some(Value::Cont(k))) };
     let args = m.keep(args);
     ask(m, from, Start::Clause(i, cl, args, k))
 }
 
-fn ask(m: &mut Machine, i: InstId, s: Start) with Alloc, Panic, Throw<Stopped>, Watch {
+fn ask(m: &mut Machine, i: InstId, s: Start) with Watching {
     let n = m.chunks.waiting.push((s, i));
     storage::ask(m, i, FRAME, Then::Frame(n), Span::none());
 }
 
 // The frame that row `n` waits for is `mem`.
-pub fn begun(m: &mut Machine, n: u32, mem: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn begun(m: &mut Machine, n: u32, mem: Value) with Watching {
     let (s, from) = *m.chunks.waiting.at(n);
     let given = |m: &Machine, vs: Span<Value>| Buf::from_slice(m.kept(vs));
     match s {
@@ -89,7 +78,7 @@ pub fn begun(m: &mut Machine, n: u32, mem: Value) with Alloc, Panic, Throw<Stopp
 
 // Gives back the frame of the activation on top, if it has one: whether no code runs for it. What
 // does runs over a frame `then`.
-pub fn is_back(m: &mut Machine, then: On) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn is_back(m: &mut Machine, then: On) -> Bool with Watching {
     let act = m.frame().act;
     let Some(h) = m.chunks.held.remove(act) else { return true };
     m.push_bare(then);
@@ -99,7 +88,7 @@ pub fn is_back(m: &mut Machine, then: On) -> Bool with Alloc, Panic, Throw<Stopp
 }
 
 // The same where abort `u` leaves the activation.
-pub fn unwound(m: &mut Machine, u: Unwind) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn unwound(m: &mut Machine, u: Unwind) -> Bool with Watching {
     if !m.chunks.held.contains_key(m.frame().act) { return true };
     let row = m.wait(u);
     if is_back(m, On::Down(row)) { return true };

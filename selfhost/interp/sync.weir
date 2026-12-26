@@ -19,10 +19,10 @@ use interp::state::strand::{ClockId, EMPTY};
 use interp::state::sync;
 use interp::state::sync::{Guard, How, KEPT, Section};
 use interp::state::task::{Wait};
-use interp::stop::{Stopped, ill};
+use interp::stop::{Stepping, Stopped, ill};
 use interp::thread;
 use interp::value::{CellId, MutexId, Value};
-use interp::watch::{Noted, Watch};
+use interp::watch::{Noted, Watch, Watching};
 use interp::world::{Choice, Choose, World, far};
 use token::{IntTy};
 
@@ -34,10 +34,7 @@ pub fn new_cell(m: &mut Machine, v: Value) -> Value with Alloc, Panic {
 
 // The built-ins of `builtin::Cell`, `mutex` and the fences.
 pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     reserve World,
 {
@@ -86,13 +83,7 @@ fn of_type(m: &Machine, b: Builtin, v: Value) -> Value with Panic {
 }
 
 // An operation on the cell that the first operand borrows.
-fn cell(m: &mut Machine, b: Builtin, k: Cell, args: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-{
+fn cell(m: &mut Machine, b: Builtin, k: Cell, args: &Buf<Value>) -> Next with Watching, Choose {
     let o = ordering(m, args[if k is Load { 1 } else if exchanges(k) { 3 } else { 2 }]);
     let admitted = match k {
         Load => !(o is Release | AcqRel),
@@ -156,7 +147,7 @@ fn fails_under(fails: Ordering, o: Ordering) -> Bool {
 // The orderings, as the prelude declares them.
 const ORDERINGS: [Ordering; 5] = [Relaxed, Acquire, Release, AcqRel, SeqCst];
 
-fn ordering(m: &Machine, v: Value) -> Ordering with Alloc, Panic, Throw<Stopped> {
+fn ordering(m: &Machine, v: Value) -> Ordering with Stepping {
     let Value::Obj(o) = v else { ill("an atomic ordering is no `Ordering`") };
     let Is::Data(s) = m.mem.obj(o).is else { ill("an atomic ordering is no `Ordering`") };
     let s = m.code.shape(s);
@@ -165,7 +156,7 @@ fn ordering(m: &Machine, v: Value) -> Ordering with Alloc, Panic, Throw<Stopped>
 }
 
 // What `v` borrows, past every reference on the way.
-fn reached(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+fn reached(m: &mut Machine, v: Value) -> Value with Watching {
     let v = v;
     while v is Value::Ref(_, _) {
         // A reference may be on a way that leads back to it.
@@ -180,7 +171,7 @@ fn reached(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>
 }
 
 // `v` as cell `a` holds its values: an unsuffixed number is of the cell's type.
-fn as_held(m: &Machine, a: CellId, v: Value) -> Value with Alloc, Panic, Throw<Stopped> {
+fn as_held(m: &Machine, a: CellId, v: Value) -> Value with Stepping {
     match (m.sync.cells.at(a).latest(), v) {
         (Value::Num(t, _), Value::Int(n)) => Value::Num(t, wrapped(t, n.wrap::<u64>())),
         (Value::Num(t, _), Value::Num(u, _)) if t == u => v,
@@ -352,10 +343,7 @@ fn fence(m: &mut Machine, o: Ordering) with Alloc, Panic, Choose {
 
 // An op of the root's `Lock`.
 pub fn lock(m: &mut Machine, op: Name, args: &[Value]) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     reserve World,
 {
@@ -372,7 +360,7 @@ pub fn lock(m: &mut Machine, op: Name, args: &[Value]) -> Next with
 
 // The section of row `n`, whose frame is on top, takes its mutex and runs its callback, or waits
 // for the mutex.
-fn enters(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+fn enters(m: &mut Machine, n: u32) with Watching, Choose {
     let Section { mutex: x, waits } = *m.sync.sections.at(n);
     let Some(f) = waits else { ill("a critical section is entered twice") };
     if !free(m, x) {
@@ -404,14 +392,7 @@ fn unlock(m: &mut Machine, n: u32) with Alloc, Panic, Watch {
 }
 
 // The thread that waited for a mutex has it, or a critical section ends with `v`.
-pub fn given(m: &mut Machine, n: u32, v: Value) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    reserve World,
-{
+pub fn given(m: &mut Machine, n: u32, v: Value) with Watching, Choose, reserve World {
     if m.sync.sections.at(n).waits.is_some() { return enters(m, n) };
     unlock(m, n);
     m.pop();
@@ -421,14 +402,7 @@ pub fn given(m: &mut Machine, n: u32, v: Value) with
 }
 
 // An abort leaves a critical section, whose mutex is given up on the way (R-LockEnvelope).
-pub fn left(m: &mut Machine, n: u32) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    reserve Choose,
-    reserve World,
-{
+pub fn left(m: &mut Machine, n: u32) with Watching, reserve Choose, reserve World {
     if m.sync.sections.at(n).waits.is_none() { unlock(m, n) };
     m.pop();
 }

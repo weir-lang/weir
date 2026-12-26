@@ -10,11 +10,11 @@ use interp::code::{Reg};
 use interp::machine::{Drive, Machine};
 use interp::memory::{End, Is, Store};
 use interp::region;
-use interp::stop::{Monitor, Stopped, violation};
+use interp::stop::{Monitor, violation};
 use interp::sync;
 use interp::task;
 use interp::value::{Access, At, ObjId, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watch, Watching};
 
 // Whether reading `v` copies it.
 pub fn copyable(m: &Machine, v: Value) -> Bool with Panic {
@@ -46,7 +46,7 @@ fn parts_copy(m: &Machine, o: ObjId) -> Bool with Panic {
 }
 
 // A copy of `v`, with storage of its own for what `v` holds in place.
-pub fn copy(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn copy(m: &mut Machine, v: Value) -> Value with Watching {
     let Value::Obj(o) = v else { return v };
     let row = *m.mem.obj(o);
     m.pay(u64::from(row.len) / 512);
@@ -65,23 +65,18 @@ pub fn copy(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped
 
 // `v`, which left the place it was in: what is borrowed inside it stays there, ended, and its
 // contents go along in storage of their own.
-pub fn detached(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn detached(m: &mut Machine, v: Value) -> Value with Watching {
     parted(m, v, End::Moved)
 }
 
 // As `detached`: what is borrowed inside ends for reason `why`.
-pub fn parted(m: &mut Machine, v: Value, why: End) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn parted(m: &mut Machine, v: Value, why: End) -> Value with Watching {
     let Value::Obj(o) = v else { return v };
     Value::Obj(moved(m, o, why))
 }
 
 // As `detached`, of what slot `a` held.
-pub fn out_of(m: &mut Machine, a: At, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn out_of(m: &mut Machine, a: At, v: Value) -> Value with Watching {
     let to = detached(m, v);
     if let (Value::Obj(was), Value::Obj(now)) = (v, to) {
         if was != now { m.mem.left(was, a.obj) }
@@ -89,7 +84,7 @@ pub fn out_of(m: &mut Machine, a: At, v: Value) -> Value with Alloc, Panic, Thro
     to
 }
 
-fn moved(m: &mut Machine, o: ObjId, why: End) -> ObjId with Alloc, Panic, Throw<Stopped>, Watch {
+fn moved(m: &mut Machine, o: ObjId, why: End) -> ObjId with Watching {
     let row = m.mem.obj(o);
     if !row.lent { return o };
     if row.is is Is::Array(_) {
@@ -116,12 +111,7 @@ fn moved(m: &mut Machine, o: ObjId, why: End) -> ObjId with Alloc, Panic, Throw<
 }
 
 // Storage of its own for `vals`.
-pub fn stored(m: &mut Machine, is: Is, vals: &[Value]) -> ObjId with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn stored(m: &mut Machine, is: Is, vals: &[Value]) -> ObjId with Watching {
     let o = m.mem.make(is, vals);
     begun(m, o);
     o
@@ -129,12 +119,7 @@ pub fn stored(m: &mut Machine, is: Is, vals: &[Value]) -> ObjId with
 
 // What a place that held `old` holds once `v` is stored there, and what it held: a struct that is
 // borrowed inside stays the place it is and takes the contents of `v`.
-pub fn exchanged(m: &mut Machine, old: Value, v: Value) -> (Value, Value) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn exchanged(m: &mut Machine, old: Value, v: Value) -> (Value, Value) with Watching {
     let (Value::Obj(o) | Value::Whole(o), Value::Obj(n)) = (old, v) else {
         return (v, detached(m, old))
     };
@@ -162,42 +147,22 @@ pub fn exchanged(m: &mut Machine, old: Value, v: Value) -> (Value, Value) with
 }
 
 // Tells of an access of slot `a` and, a slot at a time, of what its value holds in place.
-pub fn accessed(m: &mut Machine, a: At, write: Bool, by: Option<Access>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn accessed(m: &mut Machine, a: At, write: Bool, by: Option<Access>) with Watching {
     if write { Watch.write(m, a, 1, by) } else { Watch.read(m, a, 1, by) };
     told(m, m.mem.get(a), write, by)
 }
 
 // Tells of the value just stored in slot `a`, which its parts are read by from now on.
-pub fn written(m: &mut Machine, a: At, by: Option<Access>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn written(m: &mut Machine, a: At, by: Option<Access>) with Watching {
     told(m, m.mem.get(a), true, by)
 }
 
 // Tells of an access of what `v`, in a register or a slot, holds in place.
-pub fn told(m: &mut Machine, v: Value, write: Bool, by: Option<Access>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn told(m: &mut Machine, v: Value, write: Bool, by: Option<Access>) with Watching {
     if let Value::Obj(o) = v { all(m, o, write, by) }
 }
 
-fn all(m: &mut Machine, o: ObjId, write: Bool, by: Option<Access>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn all(m: &mut Machine, o: ObjId, write: Bool, by: Option<Access>) with Watching {
     let n = m.mem.obj(o).len;
     if n == 0 { return };
     let a = o.at(0);
@@ -340,19 +305,14 @@ pub fn owed(m: &Machine, v: Value, x: Monitor, by: &String, how: Str) -> String 
 }
 
 // `dropped`, of an operand.
-pub fn dropped(m: &mut Machine, v: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn dropped(m: &mut Machine, v: Value) -> Bool with Watching {
     dropped_as(m, v, As::What("evaluated operand"))
 }
 
 // `v` is given up without a destructor, so it must not need one: whether its storage is ended. It
 // is not where a region it owns runs code of its allocator's first; what ran is done, and the op
 // drops `v` again after.
-pub fn dropped_as(m: &mut Machine, v: Value, by: As) -> Bool with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn dropped_as(m: &mut Machine, v: Value, by: As) -> Bool with Watching {
     if v.is_scalar() { return true };
     match v {
         Value::Void | Value::Uninit(_) => return true,
@@ -394,7 +354,7 @@ fn owned_by(m: &Machine, o: ObjId, out: &mut Buf<Value>) with Alloc, Panic {
 }
 
 // The storage of `o` ends, and that of what it holds in place.
-pub fn finish(m: &mut Machine, o: ObjId, why: End) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn finish(m: &mut Machine, o: ObjId, why: End) with Watching {
     if m.mem.obj(o).ended.is_some() { return };
     if m.mem.obj(o).store is Store::Slots {
         for i in 0..m.mem.used(o) {

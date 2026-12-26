@@ -19,7 +19,7 @@ use interp::cells::{Cells};
 use interp::code::{ShapeId};
 use interp::spare::{Spare};
 use interp::state::region::{BlockId, LeaseId, RawId};
-use interp::stop::{Limit, Monitor, Stopped, moved_out, violation};
+use interp::stop::{Limit, Monitor, Stepping, Stopped, moved_out, violation};
 use interp::texts::{Texts};
 use interp::value::{AreaId, At, HEAP, InstId, ObjId, TextId, Value};
 use token::{IntTy};
@@ -235,7 +235,7 @@ impl Memory {
     }
 
     // Storage for `vals`, one slot each.
-    pub fn make(&mut self, is: Is, vals: &[Value]) -> ObjId with Alloc, Panic, Throw<Stopped> {
+    pub fn make(&mut self, is: Is, vals: &[Value]) -> ObjId with Stepping {
         // What only gives a value a place is no storage of its own.
         let within = match is {
             Is::Local(_) | Is::State(_) => true,
@@ -252,16 +252,12 @@ impl Memory {
     }
 
     // Storage of `n` slots that hold nothing.
-    pub fn room(&mut self, is: Is, n: usize) -> ObjId with Alloc, Panic, Throw<Stopped> {
+    pub fn room(&mut self, is: Is, n: usize) -> ObjId with Stepping {
         self.slotted(is, n, n * SLOT + SLOT)
     }
 
     // The same, which counts `cost` bytes.
-    fn slotted(&mut self, is: Is, n: usize, cost: usize) -> ObjId with
-        Alloc,
-        Panic,
-        Throw<Stopped>,
-    {
+    fn slotted(&mut self, is: Is, n: usize, cost: usize) -> ObjId with Stepping {
         let cost = self.count(cost);
         let at = self.slot_run(n);
         let len = small(n);
@@ -269,11 +265,7 @@ impl Memory {
     }
 
     // Raw storage of `n` slots, which counts `cost` bytes.
-    pub fn blank(&mut self, is: Is, n: usize, cost: usize) -> ObjId with
-        Alloc,
-        Panic,
-        Throw<Stopped>,
-    {
+    pub fn blank(&mut self, is: Is, n: usize, cost: usize) -> ObjId with Stepping {
         let cost = self.count(cost);
         self.row(Obj { len: small(n), cost, ..fresh(is, Store::Slots) })
     }
@@ -311,14 +303,14 @@ impl Memory {
     }
 
     // Storage of `n` bytes that are not set.
-    pub fn bytes_room(&mut self, is: Is, n: usize) -> ObjId with Alloc, Panic, Throw<Stopped> {
+    pub fn bytes_room(&mut self, is: Is, n: usize) -> ObjId with Stepping {
         let cost = self.count(n + SLOT);
         let at = self.byte_run(n);
         let len = small(n);
         self.row(Obj { len, at, room: small(class(n).1), cost, ..fresh(is, Store::Bytes) })
     }
 
-    pub fn bytes_of(&mut self, is: Is, b: &[u8]) -> ObjId with Alloc, Panic, Throw<Stopped> {
+    pub fn bytes_of(&mut self, is: Is, b: &[u8]) -> ObjId with Stepping {
         let o = self.bytes_room(is, b.len());
         let at = usize::from(self.obj(o).at);
         self.bytes.write(at, b);
@@ -326,7 +318,7 @@ impl Memory {
     }
 
     // Storage of the bytes of `t`.
-    pub fn bytes_text(&mut self, is: Is, t: TextId) -> ObjId with Alloc, Panic, Throw<Stopped> {
+    pub fn bytes_text(&mut self, is: Is, t: TextId) -> ObjId with Stepping {
         let o = self.bytes_room(is, self.texts.get(t).len());
         let at = usize::from(self.obj(o).at);
         self.bytes.write(at, self.texts.get(t));
@@ -334,11 +326,7 @@ impl Memory {
     }
 
     // Storage of `n` bytes, each `b`.
-    pub fn bytes_all(&mut self, is: Is, n: usize, b: u8) -> ObjId with
-        Alloc,
-        Panic,
-        Throw<Stopped>,
-    {
+    pub fn bytes_all(&mut self, is: Is, n: usize, b: u8) -> ObjId with Stepping {
         let o = self.bytes_room(is, n);
         let at = usize::from(self.obj(o).at);
         self.bytes.fill(at, n, b);
@@ -515,7 +503,7 @@ impl Memory {
 
     // `o`, raw storage, has `n` slots from now on, which count `cost` bytes: the first of those it
     // had.
-    pub fn resize(&mut self, o: ObjId, n: usize, cost: usize) with Alloc, Panic, Throw<Stopped> {
+    pub fn resize(&mut self, o: ObjId, n: usize, cost: usize) with Stepping {
         let was = self.obj(o);
         self.live -= usize::from(was.cost);
         let cost = self.count(cost);
@@ -610,7 +598,7 @@ impl Memory {
     }
 
     // Refuses a use of `o` once it ended.
-    pub fn alive(&self, o: ObjId) with Alloc, Panic, Throw<Stopped> {
+    pub fn alive(&self, o: ObjId) with Stepping {
         let Some(why) = self.obj(o).ended else { return };
         // Moved out of a place that is over since, it is the place that is missed.
         let at = o;
@@ -660,7 +648,7 @@ impl Memory {
     }
 
     // Refuses a use of `o`, which ended for `why`.
-    fn missed(&self, o: ObjId, why: End) -> ! with Alloc, Panic, Throw<Stopped> {
+    fn missed(&self, o: ObjId, why: End) -> ! with Stepping {
         let ty = self.called(o);
         match why {
             Moved => violation(why.broken(), "a moved-out place is read"),
@@ -671,7 +659,7 @@ impl Memory {
     }
 
     // Refuses a use of the value that `o` was, which was dropped, by what it was.
-    pub fn dropped(&self, o: ObjId) -> ! with Alloc, Panic, Throw<Stopped> {
+    pub fn dropped(&self, o: ObjId) -> ! with Stepping {
         violation(
             Monitor::BorrowLiveness,
             f"`{self.called(o)}` accessed after its value was dropped",
@@ -759,7 +747,7 @@ impl Memory {
     }
 
     // Where a borrow made at `epoch` of the place that slot `a` was in leads now.
-    pub fn led(&self, a: At, epoch: u32) -> At with Alloc, Panic, Throw<Stopped> {
+    pub fn led(&self, a: At, epoch: u32) -> At with Stepping {
         let a = a;
         while self.obj(a.obj).went {
             let Some(&g) = self.gone.get(a.obj) else { break };
@@ -773,7 +761,7 @@ impl Memory {
     }
 
     // Refuses `by`, which goes by an address into `o`, over since.
-    pub fn unreachable<T: Display>(&self, by: &T, o: ObjId) -> ! with Alloc, Panic, Throw<Stopped> {
+    pub fn unreachable<T: Display>(&self, by: &T, o: ObjId) -> ! with Stepping {
         let row = self.obj(o);
         let what = match row.is {
             Is::Raw(_) | Is::Block(_) => if row.ended is Some(Carried) {
@@ -787,7 +775,7 @@ impl Memory {
     }
 
     // Refuses a use of what slot `a` held, which holds nothing.
-    pub fn empty(&self, a: At) -> ! with Alloc, Panic, Throw<Stopped> {
+    pub fn empty(&self, a: At) -> ! with Stepping {
         if self.obj(a.obj).is is Is::Raw(_) | Is::Block(_) {
             let what = f"a borrow of raw slot {a.slot} is used before it is initialised";
             violation(Monitor::Raw, what)

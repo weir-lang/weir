@@ -11,13 +11,13 @@ use interp::code::{ClauseAt, Reg, What};
 use interp::handler;
 use interp::machine::{Captured, Drive, Frame, Machine, Mode, Next, Of, On, Unwind, Why};
 use interp::pause::{is_paused};
-use interp::stop::{Monitor, Stopped, halt, ill, violation};
+use interp::stop::{Monitor, Stepping, halt, ill, violation};
 use interp::storage;
 use interp::strand::{Sync, synced};
 use interp::task;
 use interp::thread;
 use interp::value::{ContId, FrameId, InstId, Value};
-use interp::watch::{Charge, Noted, Typed, Watch};
+use interp::watch::{Charge, Noted, Typed, Watch, Watching};
 use interp::world::{Choose, World};
 
 // The running stack down to a delimiter, and what on the way cannot be captured or cancelled.
@@ -34,10 +34,7 @@ struct Stretch: forget copy {
 // A `once` or `linear` op of `i`: the code above its delimiter becomes a continuation its clause
 // `cl` is given.
 pub fn capture(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value]) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     reserve Choose,
     reserve World,
 {
@@ -65,19 +62,14 @@ pub fn capture(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value]) -> Next
 
 // What a task of `i` that pauses was doing, off the stack; nothing on the way forbids it
 // (interp::pause).
-pub fn paused(m: &mut Machine, i: InstId) -> ContId with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn paused(m: &mut Machine, i: InstId) -> ContId with Watching {
     let s = stretch(m, i) ?? ill("a task pauses outside its executor");
     m.pay(u64::from(s.frames));
     taken(m, i, s, true)
 }
 
 // Takes `s` off the stack, down to the delimiter of `i`.
-fn taken(m: &mut Machine, i: InstId, s: Stretch, once: Bool) -> ContId with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn taken(m: &mut Machine, i: InstId, s: Stretch, once: Bool) -> ContId with Watching {
     m.unlink(s.bottom, s.frames);
     // Its clause runs where the code below its delimiter does.
     let worker = m.tasks.worker;
@@ -144,7 +136,7 @@ fn stretch(m: &Machine, i: InstId) -> Option<Stretch> with Panic {
 }
 
 // The continuation `k`, which was neither resumed nor cancelled.
-pub fn undriven(m: &Machine, k: Value) -> ContId with Alloc, Panic, Throw<Stopped> {
+pub fn undriven(m: &Machine, k: Value) -> ContId with Stepping {
     let Value::Cont(k) = k else { ill("what is resumed is no continuation") };
     match m.conts.at(k).is {
         Fresh => k,
@@ -155,16 +147,13 @@ pub fn undriven(m: &Machine, k: Value) -> ContId with Alloc, Panic, Throw<Stoppe
 
 // The program writes `cancel k`. A group's join is a `linear` clause's, which its table may hand out
 // as a `once` one's.
-pub fn cancellable(m: &Machine, k: Value) with Alloc, Panic, Throw<Stopped> {
+pub fn cancellable(m: &Machine, k: Value) with Stepping {
     if let Value::Cont(k) = k { if m.conts.at(k).joined { halt("cancel of a group's join") } }
 }
 
 // `resume k(v)`, or `cancel k` without `v`.
 pub fn resume(m: &mut Machine, k: Value, v: Option<Value>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     reserve Choose,
     reserve World,
 {
@@ -224,13 +213,13 @@ fn arrives(m: &mut Machine, row: Captured) with Panic {
 }
 
 // What `k` ran ended with `v`: the drive answers it, or `()` where it was cancelled.
-pub fn returned(m: &mut Machine, k: ContId, v: Value) with Alloc, Panic, Throw<Stopped> {
+pub fn returned(m: &mut Machine, k: ContId, v: Value) with Stepping {
     left(m, k);
     m.mode = Mode::Give(if m.conts.at(k).is is Drive::Cancelled { Value::Unit } else { v })
 }
 
 // The drive of `k`, whose frame is on top, is over: its clause holds again what it lent.
-pub fn left(m: &mut Machine, k: ContId) with Alloc, Panic, Throw<Stopped> {
+pub fn left(m: &mut Machine, k: ContId) with Stepping {
     m.pop();
     let row = *m.conts.at(k);
     m.tasks.worker = row.worker;

@@ -10,10 +10,10 @@ use interp::memory::{Is};
 use interp::own;
 use interp::plain;
 use interp::region;
-use interp::stop::{Stopped, halt, ill};
+use interp::stop::{Stepping, Stopped, halt, ill};
 use interp::sync;
 use interp::value::{HEAP, InstId, Value};
-use interp::watch::{Noted, Watch};
+use interp::watch::{Noted, Watch, Watching};
 use interp::world::{Choose, World};
 use table::{rows};
 use token::{IntTy};
@@ -49,10 +49,7 @@ fn sites(m: &Machine) -> Buf<u32> with Alloc, Panic {
 
 // Performs `op` on the root's instance `i`.
 pub fn perform(m: &mut Machine, i: InstId, op: Name, args: &[Value]) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -119,13 +116,7 @@ const EINVAL: i64 = 22;
 
 // Op `op` of the root's `Env`: as much of the text it finds as fits the view it is given, and its
 // whole length.
-fn environment(m: &mut Machine, op: Name, args: &[Value]) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    World,
-{
+fn environment(m: &mut Machine, op: Name, args: &[Value]) -> Value with Watching, World {
     let c = m.code;
     let t: Buf<u8> = Buf::new();
     let nth = |v: Value| match v {
@@ -157,14 +148,14 @@ fn environment(m: &mut Machine, op: Name, args: &[Value]) -> Value with
     counted(m, t.len())
 }
 
-fn counted(m: &mut Machine, n: usize) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+fn counted(m: &mut Machine, n: usize) -> Value with Watching {
     plain::made(m, m.code.answers.counted, name::OK, &[Value::count(u64::from(n))])
 }
 
 // The instruction sets (docs/core.md W-Root clauses 1 and 9).
 
 // Installing handler `h` where it proves a feature asks whether the CPU has it.
-pub fn proves(c: &Code, h: HandlerAt) with Alloc, Panic, Throw<Stopped>, World {
+pub fn proves(c: &Code, h: HandlerAt) with Stepping, World {
     let row = c.handler(h);
     if row.caps == 0 || !c.prog.handler(row.decl).site.given { return };
     let feature = c.names.text(c.effect(row.effect));
@@ -180,13 +171,7 @@ pub fn proves(c: &Code, h: HandlerAt) with Alloc, Panic, Throw<Stopped>, World {
 
 // `level()` of the prelude's handler `h`, which has no clause for it: the widest that `Widest`
 // tries, whatever `h` proves. `None` for another op.
-pub fn level(m: &mut Machine, h: HandlerAt, op: Name) -> Option<Value> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    World,
-{
+pub fn level(m: &mut Machine, h: HandlerAt, op: Name) -> Option<Value> with Watching, World {
     let c = m.code;
     if !c.prog.handler(c.handler(h).decl).site.given || c.names.text(op) != b"level" {
         return None
@@ -197,7 +182,7 @@ pub fn level(m: &mut Machine, h: HandlerAt, op: Name) -> Option<Value> with
 }
 
 // A trace entry of the text of `v` after `head`, its line's own end left out.
-fn told(m: &mut Machine, head: Str, v: Value) -> Next with Alloc, Panic, Throw<Stopped>, Watch {
+fn told(m: &mut Machine, head: Str, v: Value) -> Next with Watching {
     let t: Buf<u8> = Buf::from_slice(head.as_bytes());
     bytes::text(m, v, &mut t);
     if head == "stderr:" && t.last().copied() == Some(b'\n') {

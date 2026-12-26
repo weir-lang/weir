@@ -12,14 +12,14 @@ use interp::own;
 use interp::own::{As};
 use interp::region;
 use interp::root;
-use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::stop::{Monitor, Stepping, Stopped, ill, violation};
 use interp::suspend;
 use interp::value::{FrameId, InstId, ObjId, Value};
-use interp::watch::{Charge, Noted, Typed, Watch};
+use interp::watch::{Charge, Noted, Typed, Watch, Watching};
 use interp::world::{Choose, World};
 
 // Installs the handler of `w` around the code that follows.
-pub fn install(m: &mut Machine, w: With) with Alloc, Panic, Throw<Stopped>, Watch, World {
+pub fn install(m: &mut Machine, w: With) with Watching, World {
     let c = m.code;
     let h = c.handler(w.handler);
     let caps = m.take_all(w.from, h.caps);
@@ -38,10 +38,7 @@ pub fn install(m: &mut Machine, w: With) with Alloc, Panic, Throw<Stopped>, Watc
 
 // An instance of `h`, given `caps` and holding `fields`.
 pub fn make(m: &mut Machine, h: HandlerAt, caps: &[Value], fields: &[Value]) -> InstId with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
 {
     let row = m.code.handler(h);
     let area = if row.opens {
@@ -74,10 +71,7 @@ pub fn make(m: &mut Machine, h: HandlerAt, caps: &[Value], fields: &[Value]) -> 
 
 // Performs `op` on what `cap` is.
 pub fn perform(m: &mut Machine, cap: Value, op: Name, args: &[Value]) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -117,10 +111,7 @@ pub fn perform(m: &mut Machine, cap: Value, op: Name, args: &[Value]) -> Next wi
 
 // Runs clause `cl` of `i` on top, `args` its arguments and `k` its continuation.
 pub fn enter(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value], k: Option<Value>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
 {
     let excl = is_free(m, i, cl.op);
     let now = m.mem.tick();
@@ -135,7 +126,7 @@ pub fn enter(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value], k: Option
 }
 
 // Whether a clause of `i` takes its loan, which no other clause may hold now that `op` is performed.
-pub fn is_free(m: &Machine, i: InstId, op: Name) -> Bool with Alloc, Panic, Throw<Stopped> {
+pub fn is_free(m: &Machine, i: InstId, op: Name) -> Bool with Stepping {
     let c = m.code;
     let inst = m.inst(i);
     let Of::Handler(h) = inst.of else { ill("a clause of the root's") };
@@ -150,7 +141,7 @@ pub fn is_free(m: &Machine, i: InstId, op: Name) -> Bool with Alloc, Panic, Thro
 }
 
 // What a clause or a `finally` of `i` is entered with before its continuation.
-fn given(m: &Machine, i: InstId, args: &[Value]) -> Buf<Value> with Alloc, Panic, Throw<Stopped> {
+fn given(m: &Machine, i: InstId, args: &[Value]) -> Buf<Value> with Stepping {
     let inst = m.inst(i);
     let vals: Buf<Value> = Buf::new();
     vals.push(Value::Whole(inst.state ?? ill("a handler has no state")));
@@ -160,7 +151,7 @@ fn given(m: &Machine, i: InstId, args: &[Value]) -> Buf<Value> with Alloc, Panic
 }
 
 // The body of the innermost `with` ends with `v`.
-pub fn yields(m: &mut Machine, v: Value) with Alloc, Panic, Throw<Stopped> {
+pub fn yields(m: &mut Machine, v: Value) with Stepping {
     let f = m.pop();
     match f.on {
         On::Body(_) => m.mode = Mode::Give(v),
@@ -170,7 +161,7 @@ pub fn yields(m: &mut Machine, v: Value) with Alloc, Panic, Throw<Stopped> {
 
 // The code leaves the innermost `with` it is in without a value, and goes on after. A body that was
 // resumed is above the code that resumed it, which the exit unwinds first.
-pub fn quits(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn quits(m: &mut Machine) with Watching {
     let pc = m.pc;
     let On::Body(i) = m.pop().on else { ill("code leaves a `with` it is not in") };
     let Some(at) = with_of(m, i) else {
@@ -194,7 +185,7 @@ fn with_of(m: &Machine, i: InstId) -> Option<FrameId> {
 
 // The end of the `with` of `i`, whose frame is on top: its `finally`, then its state and the region
 // it owns, then its value or what leaves it goes on. Each part that runs code comes back here.
-pub fn leave(m: &mut Machine, i: InstId) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn leave(m: &mut Machine, i: InstId) with Watching {
     let On::With(_, how) = m.frame().on else { ill("a `with` ends that is not on top") };
     let inst = m.inst(i);
     m.tasks.worker = inst.worker;
@@ -237,14 +228,14 @@ pub fn leave(m: &mut Machine, i: InstId) with Alloc, Panic, Throw<Stopped>, Watc
 }
 
 // The `finally` of `i` is left before its end: what it had still to end of the state is judged.
-pub fn given_up(m: &mut Machine, i: InstId) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn given_up(m: &mut Machine, i: InstId) with Watching {
     if let Some(o) = m.inst(i).state {
         emptied(m, o);
     }
 }
 
 // Drops the state `o`, a field at a time: whether nothing had to run first.
-fn emptied(m: &mut Machine, o: ObjId) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+fn emptied(m: &mut Machine, o: ObjId) -> Bool with Watching {
     for i in 0..m.mem.obj(o).len {
         let a = o.at(i);
         if !own::dropped_as(m, m.mem.get(a), As::Slot(a)) { return false };
@@ -255,7 +246,7 @@ fn emptied(m: &mut Machine, o: ObjId) -> Bool with Alloc, Panic, Throw<Stopped>,
 }
 
 // An abort reached the delimiter of `i`, whose frame is off the stack.
-pub fn caught(m: &mut Machine, i: InstId, why: Why) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn caught(m: &mut Machine, i: InstId, why: Why) with Watching {
     Watch.noted(m, Noted::Catches(Unwind { to: i, why }));
     match why {
         Why::Raise(op, args) => {

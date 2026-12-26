@@ -7,7 +7,7 @@ use interp::called;
 use interp::code::{Code};
 use interp::machine::{Machine, Of};
 use interp::memory::{Is};
-use interp::stop::{Monitor, Stopped, violation};
+use interp::stop::{Monitor, Stepping, Stopped, violation};
 use interp::sync;
 use interp::value::{InstId, MutexId, ObjId, Value};
 use interp::watch::{Charge, Watch};
@@ -44,7 +44,7 @@ impl State {
     }
 
     // The running thread may use `o` itself; `does`: how it does.
-    fn judge(&self, m: &Machine, o: ObjId, does: Str) with Alloc, Panic, Throw<Stopped> {
+    fn judge(&self, m: &Machine, o: ObjId, does: Str) with Stepping {
         let w = self.elsewhere(m, o) ?? return;
         let what = f"non-portable `{called::object(m, o)}` created on thread {w} is {does} on thread";
         violation(Monitor::Migration, f"{what} {m.tasks.worker}")
@@ -52,7 +52,7 @@ impl State {
 
     // A slot of `o` is reached, and so what holds `o` in place. A handler's own code reaches its state
     // wherever it goes on: its instance is judged where an op is performed on it.
-    fn reached(&self, m: &Machine, o: ObjId) with Alloc, Panic, Throw<Stopped> {
+    fn reached(&self, m: &Machine, o: ObjId) with Stepping {
         let o = o;
         loop {
             if m.mem.obj(o).is is Is::State(_) { return };
@@ -62,7 +62,7 @@ impl State {
     }
 
     // `v` is used, and with it what it owns.
-    fn used(&self, m: &Machine, v: Value) with Alloc, Panic, Throw<Stopped> {
+    fn used(&self, m: &Machine, v: Value) with Stepping {
         match v {
             Value::Obj(o) | Value::Box(o) => {
                 self.judge(m, o, "used");
@@ -80,7 +80,7 @@ impl State {
     }
 
     // An op is performed on `i`, whose token is its thread's where its clauses write its state.
-    fn performed(&self, m: &Machine, i: InstId) with Alloc, Panic, Throw<Stopped> {
+    fn performed(&self, m: &Machine, i: InstId) with Stepping {
         let c = m.code;
         let inst = m.inst(i);
         let (Of::Handler(h), Some(o)) = (inst.of, inst.state) else { return };

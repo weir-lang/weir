@@ -181,6 +181,9 @@ impl Here {
     }
 }
 
+// How deep the types of a program nest at most (`Cx::is_endless`).
+const NESTED: usize = 64;
+
 pub struct Cx {
     pub decls: cx::Cx,
     pub out: Code,
@@ -285,6 +288,20 @@ impl Cx {
         let out: Buf<TyId> = Buf::new();
         for t in ts { out.push(self.written(t)) };
         self.decls.types.list(&out)
+    }
+
+    // Whether type arguments `of` nest so deep that they are taken to grow without end, as a program
+    // the checker refuses may have them (W-Type).
+    pub fn is_endless(&self, of: List<TyId>) -> Bool with Alloc, Panic {
+        let level = Buf::from_slice(self.decls.types.tys(of));
+        for _ in 0..NESTED {
+            if level.is_empty() { return false };
+            let (under, each): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+            for &t in &level { self.decls.types.inside(t, &mut under) };
+            for &t in &under { if !each.contains(&t) { each.push(t) } };
+            level = each
+        };
+        true
     }
 
     // The type of what `t` is or leads to through every borrow and box.

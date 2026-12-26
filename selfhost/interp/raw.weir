@@ -17,10 +17,10 @@ use interp::region;
 use interp::state::region as rows_;
 use interp::state::region::{LeaseId, Over, Range, Then};
 use interp::statics;
-use interp::stop::{Limit, Monitor, Stopped, halt, ill, moved_out, violation};
+use interp::stop::{Limit, Monitor, Stepping, Stopped, halt, ill, moved_out, violation};
 use interp::storage;
 use interp::value::{Access, AreaId, At, InstId, ObjId, Pointer, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watch, Watching};
 use table::{Span, rows};
 use token::{IntTy};
 
@@ -42,7 +42,7 @@ fn index(v: Value) -> u64 with Alloc, Throw<Stopped> {
 }
 
 // The alignment that operand `i` asks for, 1 where there is none.
-fn aligned(args: &Buf<Value>, i: usize) -> u64 with Alloc, Panic, Throw<Stopped> {
+fn aligned(args: &Buf<Value>, i: usize) -> u64 with Stepping {
     if args.len() <= i { return 1 };
     let n = index(args[i]);
     if !n.is_power_of_two() { ill(f"an alignment of {n} is no power of two") };
@@ -71,12 +71,12 @@ fn reach(v: Value, op: Str) -> Pointer with Alloc, Throw<Stopped> {
     }
 }
 
-fn alive(m: &Machine, o: ObjId, op: Str) with Alloc, Panic, Throw<Stopped> {
+fn alive(m: &Machine, o: ObjId, op: Str) with Stepping {
     if m.mem.obj(o).ended.is_some() { m.mem.unreachable(f"`{op}`", o) }
 }
 
 // The slot that `p` is at, for `op`, which a live allocation has.
-fn within(m: &Machine, p: Pointer, op: Str) -> At with Alloc, Panic, Throw<Stopped> {
+fn within(m: &Machine, p: Pointer, op: Str) -> At with Stepping {
     alive(m, p.obj, op);
     let len = m.mem.obj(p.obj).len;
     if u64::from(len) <= p.slot {
@@ -86,7 +86,7 @@ fn within(m: &Machine, p: Pointer, op: Str) -> At with Alloc, Panic, Throw<Stopp
     p.at()
 }
 
-fn writable(m: &Machine, o: ObjId, op: Str) with Alloc, Panic, Throw<Stopped> {
+fn writable(m: &Machine, o: ObjId, op: Str) with Stepping {
     if m.mem.obj(o).is is Is::Static {
         let what = f"`{op}` requires writable storage, not a static byte string or `const`";
         violation(Monitor::Raw, what)
@@ -94,12 +94,7 @@ fn writable(m: &Machine, o: ObjId, op: Str) with Alloc, Panic, Throw<Stopped> {
 }
 
 // The value of slot `a`, for `op`: a copy, or what leaves it.
-fn taken(m: &mut Machine, a: At, by: Access, op: Str) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn taken(m: &mut Machine, a: At, by: Access, op: Str) -> Value with Watching {
     let v = m.mem.get(a);
     if v is Value::Void {
         // Another strand that took the value is told first.
@@ -117,12 +112,7 @@ fn taken(m: &mut Machine, a: At, by: Access, op: Str) -> Value with
 }
 
 // Sets slot `a` to `v`, for `op`; what it held must be no value that had to be destroyed.
-fn set(m: &mut Machine, a: At, by: Access, v: Value, op: Str) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn set(m: &mut Machine, a: At, by: Access, v: Value, op: Str) with Watching {
     if block::is_lent(m, a) {
         violation(Monitor::Raw, f"`{op}` over storage lent to a live allocation")
     };
@@ -141,12 +131,7 @@ fn set(m: &mut Machine, a: At, by: Access, v: Value, op: Str) with
 }
 
 // `ptr_copy` and `ptr_move`, whose ranges may overlap: `n` slots from `s` on go to those from `d` on.
-fn moved(m: &mut Machine, op: builtin::Raw, s: Value, d: Value, n: u64) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn moved(m: &mut Machine, op: builtin::Raw, s: Value, d: Value, n: u64) with Watching {
     let overlap = op is PtrMove;
     let op = builtin::Op::Raw(op).name();
     let (q, p) = (reach(d, op), reach(s, op));
@@ -184,7 +169,7 @@ fn bytes_at(m: &Machine, o: ObjId) -> u64 with Panic {
 
 // The address of slot `slot` of `o`, as far as native code promises one, or where one past its slots
 // would be.
-pub fn address(m: &Machine, o: ObjId, slot: u64) -> u64 with Alloc, Panic, Throw<Stopped> {
+pub fn address(m: &Machine, o: ObjId, slot: u64) -> u64 with Stepping {
     let row = m.mem.obj(o);
     match row.is {
         Is::Block(_) => block::address(m, o.at(0)) +% slot,
@@ -228,10 +213,7 @@ fn pointee(c: &Code, t: TyId) -> Option<Layout> with Panic {
 
 // `len` slots as `r` says on storage `l` of `a`.
 pub fn made(m: &mut Machine, a: AreaId, r: rows_::Raw, len: u64, l: LeaseId) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
 {
     m.pay(len / 512);
     let id = m.regions.raws.push(r);
@@ -271,9 +253,7 @@ pub fn is_emptied(m: &mut Machine, p: Value, lo: Value, hi: Value, counted: Bool
 // The allocation of `n` slots that `p` is the start of, for `op`, how its elements are and its
 // storage.
 fn whole(m: &Machine, p: Value, n: u64, op: builtin::Raw) -> (ObjId, rows_::Raw, LeaseId) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
+    Stepping,
 {
     let name = builtin::Op::Raw(op).name();
     let a = reach(p, name);
@@ -304,12 +284,7 @@ fn whole(m: &Machine, p: Value, n: u64, op: builtin::Raw) -> (ObjId, rows_::Raw,
     (a.obj, *m.regions.raws.at(r), row.placed ?? ill("a raw allocation on no storage"))
 }
 
-fn free(m: &mut Machine, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn free(m: &mut Machine, args: &Buf<Value>, caps: &Buf<Value>) -> Next with Watching {
     let (o, _, l) = whole(m, args[0], index(args[1]), FreeRaw);
     if region::holds_owed(m, o) {
         violation(
@@ -328,12 +303,7 @@ fn free(m: &mut Machine, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
 }
 
 // `resize_raw` and, `moves`, `realloc_raw`: the allocation of `n` slots at `p` has `to` of them.
-fn resize(m: &mut Machine, i: InstId, args: &Buf<Value>, may_move: Bool) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn resize(m: &mut Machine, i: InstId, args: &Buf<Value>, may_move: Bool) -> Next with Watching {
     let (n, to) = (index(args[1]), index(args[2]));
     let op = if may_move { builtin::Raw::ReallocRaw } else { builtin::Raw::ResizeRaw };
     let (o, r, l) = whole(m, args[0], n, op);
@@ -377,12 +347,7 @@ fn resize(m: &mut Machine, i: InstId, args: &Buf<Value>, may_move: Bool) -> Next
 
 // Whether allocation `o` fits `len` slots in the block `lent` to a `resize`, which is then its own
 // again.
-pub fn kept(m: &mut Machine, o: ObjId, len: u64, lent: ObjId) -> Bool with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn kept(m: &mut Machine, o: ObjId, len: u64, lent: ObjId) -> Bool with Watching {
     let v = m.mem.get(lent.at(0));
     own::finish(m, lent, End::Scope);
     let Value::Mem(at, size) = v else { ill("a `resize` left no block") };
@@ -395,7 +360,7 @@ pub fn kept(m: &mut Machine, o: ObjId, len: u64, lent: ObjId) -> Bool with
 }
 
 // `o` has `len` slots on its storage, which is lent to it as far as they go.
-fn sized(m: &mut Machine, o: ObjId, len: u64) with Alloc, Panic, Throw<Stopped> {
+fn sized(m: &mut Machine, o: ObjId, len: u64) with Stepping {
     let row = m.mem.obj(o);
     let (Is::Raw(r), Some(l)) = (row.is, row.placed) else { ill("a raw allocation on no storage") };
     let size = len *| u64::from(m.regions.raws.at(r).elem);
@@ -407,17 +372,12 @@ fn sized(m: &mut Machine, o: ObjId, len: u64) with Alloc, Panic, Throw<Stopped> 
     slots(m, o, len, size)
 }
 
-fn slots(m: &mut Machine, o: ObjId, len: u64, size: u64) with Alloc, Panic, Throw<Stopped> {
+fn slots(m: &mut Machine, o: ObjId, len: u64, size: u64) with Stepping {
     m.mem.resize(o, usize::try_from(len) ?? MOST, usize::try_from(size) ?? MOST + 1)
 }
 
 // Allocation `o` moves to storage of `len` slots that `i` is asked for.
-pub fn moves(m: &mut Machine, i: InstId, o: ObjId, len: u64) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn moves(m: &mut Machine, i: InstId, o: ObjId, len: u64) -> Next with Watching {
     let row = m.mem.obj(o);
     let (Is::Raw(r), Some(l)) = (row.is, row.placed) else { ill("a raw allocation on no storage") };
     let size = len *| u64::from(m.regions.raws.at(r).elem);
@@ -427,12 +387,7 @@ pub fn moves(m: &mut Machine, i: InstId, o: ObjId, len: u64) -> Next with
 
 // The first `len` slots of `o` are a new allocation's, on storage `to`, or on its own: a pointer to
 // the old one is dead.
-pub fn carried(m: &mut Machine, o: ObjId, len: u64, to: Option<LeaseId>) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn carried(m: &mut Machine, o: ObjId, len: u64, to: Option<LeaseId>) -> Value with Watching {
     let row = *m.mem.obj(o);
     let Is::Raw(r) = row.is else { ill("a raw allocation is none") };
     let elem = u64::from(m.regions.raws.at(r).elem);
@@ -468,7 +423,7 @@ pub fn carried(m: &mut Machine, o: ObjId, len: u64, to: Option<LeaseId>) -> Valu
 // Blocks.
 
 // The block that `v` is or borrows.
-fn mem(m: &Machine, v: Value) -> (At, u32) with Alloc, Panic, Throw<Stopped> {
+fn mem(m: &Machine, v: Value) -> (At, u32) with Stepping {
     let v = v;
     while let Value::Ref(a, _) = v {
         m.mem.alive(a.obj);
@@ -483,7 +438,7 @@ fn mem(m: &Machine, v: Value) -> (At, u32) with Alloc, Panic, Throw<Stopped> {
 
 // The bytes that `v` borrows, as a block of the allocator whose clause runs: the same block for the
 // same bytes while they are where they were.
-fn storage_of(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+fn storage_of(m: &mut Machine, v: Value) -> Value with Watching {
     let held = v;
     let (o, off, n) = loop {
         match held {
@@ -523,12 +478,7 @@ fn serving(m: &Machine) -> Option<AreaId> with Panic {
 }
 
 // `destroy_raw` of the value at `at`.
-fn destroyed(m: &mut Machine, b: Builtin, at: Value, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn destroyed(m: &mut Machine, b: Builtin, at: Value, caps: &Buf<Value>) -> Next with Watching {
     let name = "destroy_raw";
     let p = reach(at, name);
     let (a, by) = (within(m, p, name), p.by());
@@ -546,11 +496,7 @@ fn destroyed(m: &mut Machine, b: Builtin, at: Value, caps: &Buf<Value>) -> Next 
 }
 
 // The `n` slots from `at` on as a view, which `name` lends.
-fn viewed(m: &mut Machine, at: Value, n: u64, write: Bool, name: Str) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn viewed(m: &mut Machine, at: Value, n: u64, write: Bool, name: Str) -> Value with Stepping {
     let p = reach(at, name);
     alive(m, p.obj, name);
     let (len, end) = (m.mem.obj(p.obj).len, p.slot +| n);
@@ -565,11 +511,7 @@ fn viewed(m: &mut Machine, at: Value, n: u64, write: Bool, name: Str) -> Value w
 }
 
 // `ptr_tag` of `at`, whose pointee is aligned to `of` where its type says.
-fn tagged(m: &Machine, at: Value, mark: u64, of: Option<u64>) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn tagged(m: &Machine, at: Value, mark: u64, of: Option<u64>) -> Value with Stepping {
     let free = match at {
         Value::Ptr(p) => unmarked(m, p.obj),
         Value::Addr(0, _) => of ?? 1,
@@ -591,7 +533,7 @@ fn tagged(m: &Machine, at: Value, mark: u64, of: Option<u64>) -> Value with
 }
 
 // `mem_from_ptr`: `size` bytes of a block, from `p` on.
-fn carved(m: &Machine, p: Pointer, size: u64) -> Value with Alloc, Panic, Throw<Stopped> {
+fn carved(m: &Machine, p: Pointer, size: u64) -> Value with Stepping {
     block::alive(m, p.obj, "`mem_from_ptr` of");
     let len = m.mem.obj(p.obj).len;
     if u64::from(len) < p.slot +| size {
@@ -615,10 +557,7 @@ fn asked(size: u64, align: u64) -> Layout with Alloc, Throw<Stopped> {
 
 // The built-ins of `builtin::Raw`.
 pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
 {
     let c = m.code;
     let builtin::Op::Raw(op) = b.op else { ill("a built-in that is not raw") };

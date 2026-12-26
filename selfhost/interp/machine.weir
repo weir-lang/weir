@@ -28,7 +28,7 @@ use interp::state::statics;
 use interp::state::sync;
 use interp::state::task;
 use interp::state::task::{Job, Load, Par};
-use interp::stop::{Limit, Stopped, ill};
+use interp::stop::{Limit, Stepping, Stopped, ill};
 use interp::value::{ActId, AreaId, ClosureId, ContId, FrameId, InstId, ObjId, TextId, Value};
 use interp::way::{Ways};
 use table::{Row, Span, put, rows};
@@ -442,7 +442,7 @@ impl Machine {
         out
     }
 
-    pub fn frame(&self) -> Frame with Alloc, Panic, Throw<Stopped> {
+    pub fn frame(&self) -> Frame with Stepping {
         match self.top {
             Some(f) => *self.frames.at(f),
             None => ill("a stack ends too soon"),
@@ -461,17 +461,13 @@ impl Machine {
     }
 
     // A frame of the running activation, on top.
-    pub fn push(&mut self, on: On, floor: Reg) -> FrameId with Alloc, Panic, Throw<Stopped> {
+    pub fn push(&mut self, on: On, floor: Reg) -> FrameId with Stepping {
         let act = self.frame().act;
         self.acts.at_mut(act).frames += 1;
         self.push_of(act, on, floor)
     }
 
-    fn push_of(&mut self, act: ActId, on: On, floor: Reg) -> FrameId with
-        Alloc,
-        Panic,
-        Throw<Stopped>,
-    {
+    fn push_of(&mut self, act: ActId, on: On, floor: Reg) -> FrameId with Stepping {
         if DEEPEST <= self.depth { throw(Stopped::Limit(Limit::Depth)) };
         self.depth += 1;
         self.hold();
@@ -558,14 +554,14 @@ impl Machine {
     }
 
     // A frame of the running activation, on top, which has no registers of its own to end.
-    pub fn push_bare(&mut self, on: On) -> FrameId with Alloc, Panic, Throw<Stopped> {
+    pub fn push_bare(&mut self, on: On) -> FrameId with Stepping {
         let floor = Reg(self.acts.at(self.frame().act).regs);
         self.push(on, floor)
     }
 
     // Starts an activation of `p` on top, its registers holding nothing: the machine is at its first
     // op once the caller filled the ones it takes.
-    pub fn enter(&mut self, p: ProcId, on: On) with Alloc, Panic, Throw<Stopped> {
+    pub fn enter(&mut self, p: ProcId, on: On) with Stepping {
         let row = self.code.proc(p);
         let base = self.window(row.regs);
         let act = Act { proc: p, ops: row.ops.at, base, regs: row.regs, frames: 1, closure: None };
@@ -612,7 +608,7 @@ impl Machine {
     }
 
     // Takes the top frame off; the machine is where the one below goes on.
-    pub fn pop(&mut self) -> Frame with Alloc, Panic, Throw<Stopped> {
+    pub fn pop(&mut self) -> Frame with Stepping {
         let Some(f) = self.top else { ill("a stack ends too soon") };
         let was = *self.frames.at(f);
         self.top = was.below;

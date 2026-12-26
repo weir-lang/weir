@@ -18,9 +18,9 @@ use interp::place;
 use interp::place::{viewed};
 use interp::plain;
 use interp::raw;
-use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::stop::{Monitor, Stepping, Stopped, ill, violation};
 use interp::value::{At, TextId, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watch, Watching};
 use interp::way::{Zone, borrow};
 use interp::world::{Choose, World};
 use table::{rows};
@@ -34,13 +34,13 @@ pub struct Span: forget copy {
 }
 
 // What the view `v` names, its storage live.
-pub fn span(m: &mut Machine, v: Value) -> Span with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn span(m: &mut Machine, v: Value) -> Span with Watching {
     let (at, len, zone) = viewed(m, v);
     Span { at, len, zone }
 }
 
 // As `span`, of a view to write through.
-pub fn span_mut(m: &mut Machine, v: Value) -> Span with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn span_mut(m: &mut Machine, v: Value) -> Span with Watching {
     if let Value::View(_, _, by) = v {
         if !m.ways.of(by).write { ill("a write through a shared view") }
     };
@@ -68,7 +68,7 @@ impl Span {
 }
 
 // The bytes `s` names, onto `out`.
-pub fn read(m: &mut Machine, s: Span, out: &mut Buf<u8>) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn read(m: &mut Machine, s: Span, out: &mut Buf<u8>) with Watching {
     if s.len == 0 { return };
     m.pay(u64::from(s.len) / 512);
     Watch.read(m, s.at, s.len, s.zone.by);
@@ -76,13 +76,13 @@ pub fn read(m: &mut Machine, s: Span, out: &mut Buf<u8>) with Alloc, Panic, Thro
 }
 
 // A slot from `a` on holds nothing, or no byte.
-pub fn unset(m: &Machine, a: At) -> ! with Alloc, Panic, Throw<Stopped> {
+pub fn unset(m: &Machine, a: At) -> ! with Stepping {
     if m.mem.obj(a.obj).is is Is::Raw(_) | Is::Block(_) { m.mem.empty(a) };
     ill("a view of what is not bytes is read as bytes")
 }
 
 // Writes `b` over the first of what `s` names.
-pub fn write(m: &mut Machine, s: Span, b: &[u8]) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn write(m: &mut Machine, s: Span, b: &[u8]) with Watching {
     if b.is_empty() { return };
     m.pay(u64::try_from(b.len() / 512) ?? 0);
     m.mem.tick();
@@ -120,10 +120,7 @@ pub fn place(v: Value) -> Option<u32> with Alloc, Throw<Stopped> {
 // Index `i` is past the end `len` of what `b` reads: a panic, or, where the facts were to rule it
 // out, a hit of the `fact` monitor (R-EntryFact).
 pub fn trap(m: &mut Machine, b: Builtin, caps: &Buf<Value>, i: Value, len: u32) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -133,10 +130,7 @@ pub fn trap(m: &mut Machine, b: Builtin, caps: &Buf<Value>, i: Value, len: u32) 
 
 // As `trap`, for a misuse that `why` says whole.
 pub fn misused(m: &mut Machine, b: Builtin, caps: &Buf<Value>, why: Str) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -165,10 +159,7 @@ fn u8_of(b: u8) -> Value {
 
 // The built-ins of `builtin::View` and `builtin::Word`.
 pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -180,10 +171,7 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
 }
 
 fn view(m: &mut Machine, b: Builtin, o: View, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -285,10 +273,7 @@ fn view(m: &mut Machine, b: Builtin, o: View, args: &Buf<Value>, caps: &Buf<Valu
 
 // The loads and stores of a number, or of a vector's lanes in a row, as bytes.
 fn word(m: &mut Machine, b: Builtin, o: Word, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -357,12 +342,7 @@ pub fn images(b: &[u8], sort: Sort, big: Bool, out: &mut Buf<Scalar>) with Alloc
 }
 
 // The bytes of `v`, a `Str` or a byte view, onto `out`.
-pub fn taken(m: &mut Machine, v: Value, out: &mut Buf<u8>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn taken(m: &mut Machine, v: Value, out: &mut Buf<u8>) with Watching {
     match v {
         Value::Str(t) => out.extend_from_slice(m.text(t)),
         _ => {
@@ -373,7 +353,7 @@ pub fn taken(m: &mut Machine, v: Value, out: &mut Buf<u8>) with
 }
 
 // As `taken`, bytes as a trace shows them.
-pub fn text(m: &mut Machine, v: Value, out: &mut Buf<u8>) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn text(m: &mut Machine, v: Value, out: &mut Buf<u8>) with Watching {
     if v is Value::Str(_) { return taken(m, v, out) };
     let b: Buf<u8> = Buf::new();
     taken(m, v, &mut b);

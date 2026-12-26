@@ -12,29 +12,24 @@ use interp::pause;
 use interp::own::{As};
 use interp::place;
 use interp::place::{Found, Spot};
-use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::stop::{Monitor, Stepping, ill, violation};
 use interp::task;
 use interp::thread;
 use interp::value::{Access, Value};
-use interp::watch::{Charge, Watch};
+use interp::watch::{Charge, Watch, Watching};
 use interp::way;
 use interp::way::{OPEN};
 use interp::world::{Choose};
 use table::{Row, rows};
 
 // Enters `p` on top as `on`, with `vals` in the registers it takes.
-pub fn start(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn start(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with Watching {
     ready(m, p, on, vals);
     begins(m, p)
 }
 
 // An activation of `p` on top, with what it takes.
-fn ready(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with Alloc, Panic, Throw<Stopped> {
+fn ready(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with Stepping {
     let c = m.code;
     if vals.len() != usize::from(c.proc(p).takes) {
         ill(f"`{c.names.text(c.proc(p).name)}` is given {vals.len()} operands")
@@ -44,7 +39,7 @@ fn ready(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with Alloc, Panic, 
 }
 
 // The activation of `p` on top has what it takes, and runs.
-fn begins(m: &mut Machine, p: ProcId) with Alloc, Panic, Throw<Stopped>, Watch {
+fn begins(m: &mut Machine, p: ProcId) with Watching {
     let c = m.code;
     for &k in rows(&c.marks, c.proc(p).marks) {
         let v = match m.reg(k.reg) {
@@ -62,7 +57,7 @@ fn begins(m: &mut Machine, p: ProcId) with Alloc, Panic, Throw<Stopped>, Watch {
 }
 
 // Calls function `p` with what the running code has from `from` on.
-pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Watching {
     let c = m.code;
     if let What::Extern(f, _) = c.proc(p).what { charged(m, Charge::Extern(f)) };
     // Straight from one window to the other: a call allocates nothing.
@@ -77,7 +72,7 @@ pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Alloc, Panic, Throw<Sto
 
 // What a call of local `r` calls, for the time its arguments run: the closure it is, or a borrow of
 // the one that a box, which `r` is or borrows, holds.
-pub fn callee(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn callee(m: &mut Machine, r: Reg) -> Value with Watching {
     let at = Found { spot: place::local(m, r), zone: OPEN };
     let v = place::held(m, at.spot);
     if v is Value::Fun(_) { return v };
@@ -87,7 +82,7 @@ pub fn callee(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped
 }
 
 // Calls the closure, or the box of one, that `i.callee` holds or borrows.
-pub fn invoke(m: &mut Machine, i: Invoke) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn invoke(m: &mut Machine, i: Invoke) with Watching {
     let at = Found { spot: place::local(m, i.callee), zone: OPEN };
     while let Some(next) = place::below(m, at) { at = next };
     let f = place::held(m, at.spot);
@@ -103,7 +98,7 @@ pub fn invoke(m: &mut Machine, i: Invoke) with Alloc, Panic, Throw<Stopped>, Wat
 }
 
 // Calls `f`, its capabilities and then its arguments in `vals`.
-pub fn apply(m: &mut Machine, f: Value, vals: &[Value]) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn apply(m: &mut Machine, f: Value, vals: &[Value]) with Watching {
     let Value::Fun(id) = f else { ill("a call of a value that is not callable") };
     task::called(m, id);
     let f = *m.closures.at(id);
@@ -127,7 +122,7 @@ pub fn handed(m: &mut Machine, v: Value, l: Row<Limit>) -> Value with Alloc, Pan
 
 // The closure literal `.0` evaluated: what it captures is shared with the code around, each local
 // in storage of its own.
-pub fn closure(m: &mut Machine, l: Row<Lambda>) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn closure(m: &mut Machine, l: Row<Lambda>) -> Value with Watching {
     let c = m.code;
     let row = *c.lambdas.at(l);
     if row.moves.len != 0 { return task::holding(m, l) };
@@ -140,20 +135,20 @@ pub fn closure(m: &mut Machine, l: Row<Lambda>) -> Value with Alloc, Panic, Thro
 }
 
 // The running activation ends.
-pub fn left(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn left(m: &mut Machine) with Watching {
     let act = m.frame().act;
     Watch.left(m, act)
 }
 
 // The control kind of the clause whose activation runs.
-pub fn clause_kind(m: &Machine) -> Option<Kind> with Alloc, Panic, Throw<Stopped> {
+pub fn clause_kind(m: &Machine) -> Option<Kind> with Stepping {
     let c = m.code;
     let What::Clause(h, op) = c.proc(m.acts.at(m.frame().act).proc).what else { return None };
     Some(c.clause(h, op)?.kind)
 }
 
 // The code of the top frame returns what its result register holds.
-pub fn returned(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+pub fn returned(m: &mut Machine) with Watching, Choose {
     let c = m.code;
     let v = m.take(RESULT);
     if !v.is_scalar() {

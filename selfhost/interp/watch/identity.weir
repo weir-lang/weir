@@ -17,7 +17,7 @@ use elab::name::{Name};
 use interp::code::{Code, HandlerAt, Op, Reg, Signed, What};
 use interp::machine::{Machine, Of, On};
 use interp::memory::{Is, Store};
-use interp::stop::{Monitor, Stopped, violation};
+use interp::stop::{Monitor, Stepping, Stopped, violation};
 use interp::value::{ActId, AreaId, ClosureId, HEAP, InstId, ObjId, Value};
 use interp::watch::{Typed, Watch};
 use table::{List, Span, rows};
@@ -334,7 +334,7 @@ fn parts(
     None
 }
 
-fn fires<T: Display>(m: &Machine, site: &T, h: Hit) -> ! with Alloc, Panic, Throw<Stopped> {
+fn fires<T: Display>(m: &Machine, site: &T, h: Hit) -> ! with Stepping {
     let named = match h.named {
         Some(a) => region(m, a),
         None => String::from_str("`_`, one of its handler's owner fields' regions"),
@@ -423,11 +423,7 @@ impl Header {
 }
 
 // Enters `u`, of the name `of`: the scope that what it takes fixes.
-fn enter(m: &Machine, s: &mut State, u: Header, of: &[u8]) -> ScopeId with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn enter(m: &Machine, s: &mut State, u: Header, of: &[u8]) -> ScopeId with Stepping {
     let c = m.code;
     let Header { binders, brands, caps, params, owners, among, outer, types } = u;
     let at = s.open(Scope { outer, regions: Buf::new(), types, kept: false, given: false });
@@ -485,11 +481,7 @@ fn binders(c: &Code, ps: Span<check::decl::TParam>, out: &mut Buf<Region>) with 
 }
 
 // Function or extern `f` is entered as activation `a`.
-fn function(m: &Machine, s: &mut State, a: ActId, f: check::decl::FnId) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn function(m: &Machine, s: &mut State, a: ActId, f: check::decl::FnId) with Stepping {
     let c = m.code;
     let act = *m.acts.at(a);
     let proc = c.proc(act.proc);
@@ -527,7 +519,7 @@ fn written_in(m: &Machine, s: &State, f: ClosureId) -> Option<ScopeId> with Pani
 }
 
 // A closure is entered as activation `a`.
-fn closure(m: &Machine, s: &mut State, a: ActId) with Alloc, Panic, Throw<Stopped> {
+fn closure(m: &Machine, s: &mut State, a: ActId) with Stepping {
     let c = m.code;
     let act = *m.acts.at(a);
     let proc = c.proc(act.proc);
@@ -571,11 +563,7 @@ fn owned_by(m: &Machine, o: ObjId) -> Buf<AreaId> with Alloc, Panic {
 }
 
 // Handler `h` is installed as `i`, whose state is `o`.
-fn installed(m: &Machine, s: &mut State, i: InstId, h: HandlerAt, o: ObjId) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn installed(m: &Machine, s: &mut State, i: InstId, h: HandlerAt, o: ObjId) with Stepping {
     let c = m.code;
     let code = c.handler(h);
     // A canonical one is given the arguments of its effect, and finds its own.
@@ -610,11 +598,7 @@ fn installed(m: &Machine, s: &mut State, i: InstId, h: HandlerAt, o: ObjId) with
 }
 
 // The glue of `o` is entered as activation `a`: its fields agree on its home, which its code names.
-fn glued(m: &Machine, s: &mut State, a: ActId, d: DataId, o: ObjId) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn glued(m: &Machine, s: &mut State, a: ActId, d: DataId, o: ObjId) with Stepping {
     let c = m.code;
     if !c.prog.data(d).homed { return };
     let w = Walk::new();
@@ -630,11 +614,7 @@ fn glued(m: &Machine, s: &mut State, a: ActId, d: DataId, o: ObjId) with
 
 // Argument `k` of op `op` of `i`, or what it answers, is `v`: at the type the op declares, under the
 // arguments its handler handles the effect at, and those a canonical installation wrote.
-fn operand(m: &Machine, s: &State, i: InstId, op: Name, k: Option<u32>, v: Value) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn operand(m: &Machine, s: &State, i: InstId, op: Name, k: Option<u32>, v: Value) with Stepping {
     let c = m.code;
     let inst = m.inst(i);
     let Of::Handler(h) = inst.of else { return };
@@ -690,9 +670,7 @@ fn operand(m: &Machine, s: &State, i: InstId, op: Name, k: Option<u32>, v: Value
 
 // What a unit of the name `of` and scope `at` answers, `v`, at its type `t`.
 fn answers(m: &Machine, s: &State, v: Value, t: TyId, at: Option<ScopeId>, of: &[u8]) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
+    Stepping,
 {
     let w = Walk::new();
     let e = w.env(at);

@@ -22,13 +22,13 @@ use interp::region;
 use interp::slots;
 use interp::state::region::{Then};
 use interp::state::task::{Crowd, Fifo, Job, Load, Rest};
-use interp::stop::{Limit, Monitor, Stopped, halt, ill, moved_out, violation};
+use interp::stop::{Limit, Monitor, Stepping, Stopped, halt, ill, moved_out, violation};
 use interp::storage;
 use interp::strand::{Sync, synced};
 use interp::suspend;
 use interp::unwind;
 use interp::value::{At, ClosureId, ContId, InstId, QueueId, Value};
-use interp::watch::{Noted, Watch};
+use interp::watch::{Noted, Watch, Watching};
 use interp::way::{OPEN};
 use interp::world::{Choice, Choose, World};
 use table::{Row, Span, rows};
@@ -38,10 +38,7 @@ const FRAME: Layout = Layout { size: 2048, align: 16 };
 
 // The built-ins of `builtin::Tasks` and `builtin::Slot`.
 pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -85,7 +82,7 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
 }
 
 // What `v` is or leads to through borrows and boxes, and the place that holds it.
-pub fn followed(m: &Machine, v: Value) -> (Value, Option<At>) with Alloc, Panic, Throw<Stopped> {
+pub fn followed(m: &Machine, v: Value) -> (Value, Option<At>) with Stepping {
     let v = v;
     let at: Option<At> = None;
     // A borrow may lead to itself, in a program the checker refuses.
@@ -106,7 +103,7 @@ pub fn followed(m: &Machine, v: Value) -> (Value, Option<At>) with Alloc, Panic,
 }
 
 // The queue at the place `v` borrows, which the running code writes.
-fn queue(m: &Machine, v: Value) -> QueueId with Alloc, Panic, Throw<Stopped>, Watch {
+fn queue(m: &Machine, v: Value) -> QueueId with Watching {
     let Value::Queue(q) = followed(m, v).0 else { ill("a value is not a queue") };
     Watch.write(m, m.tasks.queues.at(q).at.at(0), 1, None);
     q
@@ -125,17 +122,14 @@ pub fn owed(m: &Machine, v: Value) -> Monitor with Panic {
 // The rest of a built-in.
 
 // A frame on top that goes on with `r` once it is given a value.
-pub fn rests(m: &mut Machine, r: Rest) with Alloc, Panic, Throw<Stopped> {
+pub fn rests(m: &mut Machine, r: Rest) with Stepping {
     let n = m.tasks.rests.push(r);
     m.push_bare(On::Rest(Family::Task, n));
 }
 
 // Goes on with `r` once `from` gave a block of `l`.
 pub fn asks(m: &mut Machine, from: InstId, l: Layout, r: Rest) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -146,10 +140,7 @@ pub fn asks(m: &mut Machine, from: InstId, l: Layout, r: Rest) -> Next with
 
 // Goes on with `r` once `to` has the block `mem` back.
 pub fn gives_back(m: &mut Machine, to: InstId, mem: Value, r: Rest) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -158,42 +149,21 @@ pub fn gives_back(m: &mut Machine, to: InstId, mem: Value, r: Rest) -> Next with
     came(m, r, n)
 }
 
-fn came(m: &mut Machine, r: Rest, n: Next) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    World,
-{
+fn came(m: &mut Machine, r: Rest, n: Next) -> Next with Watching, Choose, World {
     let Next::Value(v) = n else { return n };
     m.pop();
     goes_on(m, r, v)
 }
 
 // The code that row `n` waits for answered `v`.
-pub fn given(m: &mut Machine, n: u32, v: Value) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    World,
-{
+pub fn given(m: &mut Machine, n: u32, v: Value) with Watching, Choose, World {
     let r = *m.tasks.rests.at(n);
     if r is Rest::Start(_, _) | Rest::Guard(_) | Rest::Halt { if !own::dropped(m, v) { return } };
     m.pop();
     if let Next::Value(v) = goes_on(m, r, v) { m.mode = Mode::Give(v) }
 }
 
-fn goes_on(m: &mut Machine, r: Rest, v: Value) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    World,
-{
+fn goes_on(m: &mut Machine, r: Rest, v: Value) -> Next with Watching, Choose, World {
     match r {
         Start(f, _) => {
             call::apply(m, f, &[]);
@@ -219,14 +189,7 @@ fn goes_on(m: &mut Machine, r: Rest, v: Value) -> Next with
 }
 
 // An abort leaves row `n`.
-pub fn left(m: &mut Machine, n: u32, u: Unwind) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    reserve Choose,
-    reserve World,
-{
+pub fn left(m: &mut Machine, n: u32, u: Unwind) with Watching, reserve Choose, reserve World {
     match *m.tasks.rests.at(n) {
         Start(f, ran) => {
             // A task that never starts: the guards of what it moved in run in their order, and what
@@ -276,7 +239,7 @@ fn held(m: &Machine, f: Value) -> Option<(Row<Load>, Span<Moved>, Closure)> with
 
 // Closure literal `l`, which moves values into the task it becomes: each into storage of its own,
 // which the closure's body ends.
-pub fn holding(m: &mut Machine, l: Row<Lambda>) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn holding(m: &mut Machine, l: Row<Lambda>) -> Value with Watching {
     let c = m.code;
     let row_of = *c.lambdas.at(l);
     let env: Buf<Value> = Buf::new();
@@ -297,7 +260,7 @@ pub fn holding(m: &mut Machine, l: Row<Lambda>) -> Value with Alloc, Panic, Thro
 
 // The argument `v` for a `held` parameter: a closure whose copy values are copied into it, since the
 // task it becomes may run after the frames that hold them ended (R-Held clause 4).
-pub fn hold(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn hold(m: &mut Machine, v: Value) -> Value with Watching {
     let c = m.code;
     let Value::Fun(id) = v else { return v };
     let f = *m.closures.at(id);
@@ -316,7 +279,7 @@ pub fn hold(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped
 }
 
 // Closure `f` is called: what it moved in is its body's from now on, once.
-pub fn called(m: &mut Machine, f: ClosureId) with Alloc, Panic, Throw<Stopped> {
+pub fn called(m: &mut Machine, f: ClosureId) with Stepping {
     let Some(h) = m.closures.at(f).held else { return };
     if *m.tasks.loads.at(h) == Load::Spent {
         violation(Monitor::ObjectLiveness, "a closure is called after what it moved in was spent")
@@ -326,13 +289,13 @@ pub fn called(m: &mut Machine, f: ClosureId) with Alloc, Panic, Throw<Stopped> {
 
 // A handle of the closure literal `v` is dropped: whether what it moved in, which goes with it, is
 // ended.
-pub fn literal_dropped(m: &mut Machine, v: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn literal_dropped(m: &mut Machine, v: Value) -> Bool with Watching {
     let Some((h, _, _)) = held(m, v) else { return true };
     *m.tasks.loads.at(h) != Load::Literal || ends(m, v)
 }
 
 // Ends what closure `f` moved in, the last first: whether nothing had to run for it first.
-fn ends(m: &mut Machine, f: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+fn ends(m: &mut Machine, f: Value) -> Bool with Watching {
     let Some((h, moves, g)) = held(m, f) else { return true };
     let i = moves.count();
     while 0 < i {
@@ -349,14 +312,7 @@ fn ends(m: &mut Machine, f: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Wa
 
 // `task(f)`, or `task_in(g, f)`: the continuation that runs `f` under the delimiter of the handler
 // whose clause this is.
-fn task(m: &mut Machine, f: Value, g: Option<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    World,
-{
+fn task(m: &mut Machine, f: Value, g: Option<Value>) -> Next with Watching, Choose, World {
     if !(f is Value::Fun(_)) { ill("`task` takes a closure") };
     let i = clause_of(m) ?? ill("`task` outside a clause");
     let t = slots::table_of(m, i);
@@ -394,7 +350,7 @@ fn made(
     f: Value,
     group: Option<Row<Crowd>>,
     frame: Option<Value>,
-) -> Next with Alloc, Panic, Throw<Stopped> {
+) -> Next with Stepping {
     let Value::Fun(id) = f else { ill("`task` takes a closure") };
     let g = *m.closures.at(id);
     if let Some(h) = g.held {
@@ -426,14 +382,7 @@ fn made(
 
 // Task `n` of `i` comes to its base, on top: by its value, or by an abort, which stops there where it
 // is for `i`.
-pub fn ended(m: &mut Machine, i: InstId, n: Row<Job>, how: Mode) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    World,
-{
+pub fn ended(m: &mut Machine, i: InstId, n: Row<Job>, how: Mode) with Watching, Choose, World {
     m.pop();
     if how is Mode::Give(_) { pause::ended(m, i) };
     let job = *m.tasks.jobs.at(n);
@@ -454,7 +403,7 @@ fn stops(i: InstId, how: Mode) -> Bool {
 }
 
 // The rest of a task's end, its frame given back.
-fn finished(m: &mut Machine, i: InstId, how: Mode) with Alloc, Panic, Throw<Stopped>, Watch {
+fn finished(m: &mut Machine, i: InstId, how: Mode) with Watching {
     match how {
         Mode::Down(u) if stops(i, how) => handler::caught(m, i, u.why),
         _ => m.mode = how,
@@ -463,14 +412,7 @@ fn finished(m: &mut Machine, i: InstId, how: Mode) with Alloc, Panic, Throw<Stop
 
 // Whether the prelude's executor `i` cancels the suspension `k` instead of running its clause. The
 // run halts once it is unwound, since the executor has no value to give its `with`.
-pub fn cancels(m: &mut Machine, i: InstId, k: ContId) -> Bool with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    World,
-{
+pub fn cancels(m: &mut Machine, i: InstId, k: ContId) -> Bool with Watching, Choose, World {
     let c = m.code;
     let Of::Handler(h) = m.inst(i).of else { return false };
     let h = c.prog.handler(c.handler(h).decl);

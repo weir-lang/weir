@@ -17,9 +17,9 @@ use interp::number::{Sort, applied, below, converted, order, wrapped};
 use interp::own;
 use interp::place;
 use interp::plain;
-use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::stop::{Monitor, Stepping, Stopped, ill, violation};
 use interp::value::{Value};
-use interp::watch::{Watch};
+use interp::watch::{Watch, Watching};
 use interp::world::{Choose, World};
 use table::{rows};
 use token::{IntTy};
@@ -46,7 +46,7 @@ pub fn count(c: &Code, t: TyId) -> Option<u32> with Panic {
 }
 
 // The lanes of `v`, or the one number it is.
-pub fn of(m: &Machine, v: Value) -> Buf<Scalar> with Alloc, Panic, Throw<Stopped> {
+pub fn of(m: &Machine, v: Value) -> Buf<Scalar> with Stepping {
     let out: Buf<Scalar> = Buf::new();
     let Value::Obj(o) = v else {
         out.push(Scalar::of(v) ?? ill("a lane is no number"));
@@ -60,41 +60,27 @@ pub fn of(m: &Machine, v: Value) -> Buf<Scalar> with Alloc, Panic, Throw<Stopped
 }
 
 // The lanes of `v`, a vector or a mask.
-fn all(m: &Machine, v: Value) -> Buf<Scalar> with Alloc, Panic, Throw<Stopped> {
+fn all(m: &Machine, v: Value) -> Buf<Scalar> with Stepping {
     if !is_vector(m, v) { ill("a vector operand is no `Simd` or `Mask`") };
     of(m, v)
 }
 
 // Those of two operands of one type.
-fn both(m: &Machine, a: Value, b: Value) -> (Buf<Scalar>, Buf<Scalar>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn both(m: &Machine, a: Value, b: Value) -> (Buf<Scalar>, Buf<Scalar>) with Stepping {
     let (x, y) = (all(m, a), all(m, b));
     if x.len() != y.len() || x[0].sort != y[0].sort { ill("vector operands of different types") };
     (x, y)
 }
 
 // The vector or mask of lanes `xs`.
-pub fn made(m: &mut Machine, t: TyId, xs: &Buf<Scalar>) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn made(m: &mut Machine, t: TyId, xs: &Buf<Scalar>) -> Value with Watching {
     let vals: Buf<Value> = Buf::new();
     for x in xs { vals.push(x.value()) };
     Value::Obj(own::stored(m, Is::Vector(t), &vals))
 }
 
 // `a op b`, a lane at a time.
-pub fn binary(m: &mut Machine, op: BinOp, a: Value, b: Value) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn binary(m: &mut Machine, op: BinOp, a: Value, b: Value) -> Value with Watching {
     let (xs, ys) = both(m, a, b);
     let out: Buf<Scalar> = Buf::new();
     for &x in &xs, &y in &ys {
@@ -113,10 +99,7 @@ pub fn binary(m: &mut Machine, op: BinOp, a: Value, b: Value) -> Value with
 // `b`, a scalar's built-in, on vectors: the first lane whose result does not fit says so. An operand
 // that is a number, a shift's one amount, is every lane's.
 pub fn each(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -180,11 +163,7 @@ fn holds(o: Lanes, x: Scalar, y: Scalar) -> Bool {
 }
 
 // The products of each pair of lanes added, wrapped to 32 bits or saturated to 16.
-fn paired(o: Lanes, xs: &Buf<Scalar>, ys: &Buf<Scalar>, out: &mut Buf<Scalar>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn paired(o: Lanes, xs: &Buf<Scalar>, ys: &Buf<Scalar>, out: &mut Buf<Scalar>) with Stepping {
     for i in 0..xs.len() / 2 {
         let sum: u64 = 0;
         for k in 2 * i..2 * i + 2 { sum = sum +% xs[k].bits *% ys[k].bits };
@@ -202,10 +181,7 @@ fn paired(o: Lanes, xs: &Buf<Scalar>, ys: &Buf<Scalar>, out: &mut Buf<Scalar>) w
 
 // The built-ins of `builtin::Lanes` and the folds.
 pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -316,12 +292,7 @@ fn lane(s: Sort, v: Value) -> Scalar with Alloc, Throw<Stopped> {
 }
 
 // What `o` says of the mask of lanes `xs`.
-fn masked(m: &mut Machine, b: Builtin, o: Lanes, xs: Buf<Scalar>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn masked(m: &mut Machine, b: Builtin, o: Lanes, xs: Buf<Scalar>) -> Next with Watching {
     let bits: u64 = 0;
     for x in &xs, k in 0u64.. { if x.bits != 0 { bits |= 1 << (k & 63) } };
     let set = bits.count_ones();
@@ -340,7 +311,7 @@ fn masked(m: &mut Machine, b: Builtin, o: Lanes, xs: Buf<Scalar>) -> Next with
 }
 
 // `xs` as one: lane `k` with lane `k + n / 2`, and again, as a vector unit adds.
-fn fold(f: Fold, xs: Buf<Scalar>) -> Scalar with Alloc, Panic, Throw<Stopped> {
+fn fold(f: Fold, xs: Buf<Scalar>) -> Scalar with Stepping {
     while 1 < xs.len() {
         let half = xs.len() / 2;
         for k in 0..half {
@@ -376,10 +347,7 @@ fn folded(f: Fold, s: Sort, x: u64, y: u64) -> u64 with Alloc, Throw<Stopped> {
 
 // `simd_load` and `simd_store`: lanes at an index of a view.
 fn moved(m: &mut Machine, b: Builtin, o: Lanes, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {

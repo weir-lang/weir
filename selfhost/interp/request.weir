@@ -12,10 +12,10 @@ use interp::code::{Builtin};
 use interp::machine::{Machine};
 use interp::memory::{End, Is};
 use interp::plain::{made};
-use interp::stop::{Limit, Stopped, ill};
+use interp::stop::{Limit, Stepping, Stopped, ill};
 use interp::task;
 use interp::value::{ObjId, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watch, Watching};
 use interp::world::{Choice, Choose, World};
 use rt::simdev::{Addr, Handle};
 use rt::simfs::{ENOENT, Refused};
@@ -54,10 +54,7 @@ enum Got: forget copy {
 
 // Completes operation `x` on `args`: its answer.
 pub fn run(m: &mut Machine, x: Builtin, args: &[Value], by: For) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -85,12 +82,7 @@ pub fn run(m: &mut Machine, x: Builtin, args: &[Value], by: For) -> Value with
 }
 
 // The answer of an operation that failed with `errno`.
-pub fn fails(m: &mut Machine, x: Builtin, errno: i64) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn fails(m: &mut Machine, x: Builtin, errno: i64) -> Value with Watching {
     made(m, x.makes, name::ERR, &[Value::Int(errno)])
 }
 
@@ -105,7 +97,7 @@ fn shown(g: Got) -> Value with Panic {
 }
 
 // The descriptor that `v` is or borrows.
-pub fn handle(m: &Machine, v: Value) -> Handle with Alloc, Panic, Throw<Stopped> {
+pub fn handle(m: &Machine, v: Value) -> Handle with Stepping {
     let Value::Fd(n) = task::followed(m, v).0 else { ill("a device operand is not a descriptor") };
     Handle::of(usize::from(n)) ?? ill("a device operand is not a descriptor")
 }
@@ -131,7 +123,7 @@ pub fn address(ip: Value, port: Value) -> Addr with Alloc, Throw<Stopped> {
 }
 
 // The bytes that view `v` names.
-fn view(m: &mut Machine, v: Value) -> Buf<u8> with Alloc, Panic, Throw<Stopped>, Watch {
+fn view(m: &mut Machine, v: Value) -> Buf<u8> with Watching {
     let out: Buf<u8> = Buf::new();
     let s = span(m, v);
     read(m, s, &mut out);
@@ -167,10 +159,7 @@ pub fn part(full: usize, r: i64) -> usize with Panic {
 
 // Writes the first of `b` to the view `v`, as many as the device put there.
 fn into(m: &mut Machine, v: Value, b: &[u8], r: Result<usize, Refused>) -> Result<Got, Refused> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
 {
     let to = span_mut(m, v);
     let n = r?;
@@ -203,10 +192,7 @@ const ENOTSOCK: i64 = 88;
 // Asks the host for `d`, as `asked` does the device; `None` where it is not the host's: it names no
 // descriptor of the host's, or the run has none of the host's files.
 fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<Got, Refused>> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -295,10 +281,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
 // Asks the device for `d`, which has the host's files in its tree where the run overlays them: what a
 // node holds is brought there as the first operation needs it.
 fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Refused> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
     World,
 {
@@ -317,10 +300,7 @@ fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got,
 
 // Opens the directory of the host's that `d` names, `None` where the run overlays none.
 fn mounted(m: &mut Machine, d: Device, args: &[Value]) -> Option<Result<Got, Refused>> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     World,
 {
     let name = if d is Preopen { view(m, args[0]) } else { Buf::new() };
@@ -341,10 +321,7 @@ fn mounted(m: &mut Machine, d: Device, args: &[Value]) -> Option<Result<Got, Ref
 // Asks the device for `d`. Its answer into a view of the program's is written there only once it is
 // known, as far as it reaches.
 fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Refused> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
+    Watching,
     Choose,
 {
     match d {
@@ -521,11 +498,7 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
 }
 
 // Whether the device can complete `d` on `args` now: an accept and a receive may have to wait.
-pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with Stepping {
     match d {
         builtin::Op::Device(Accept) => m.device.sim.accepts(handle(m, args[0])),
         builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0])),
@@ -536,7 +509,7 @@ pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with
 // Snapshots (R-Path clause 6).
 
 // `map_bytes(&f)`: a view of the bytes `f` was opened with, in storage that ends with `f`.
-pub fn mapped(m: &mut Machine, f: Value) -> Value with Alloc, Panic, Throw<Stopped>, World {
+pub fn mapped(m: &mut Machine, f: Value) -> Value with Stepping, World {
     let fd = handle(m, f);
     let found = m.device.maps.iter().find(|x| x.0 == fd).map(|x| x.1);
     let o: ObjId = found ?? {

@@ -10,9 +10,9 @@ use interp::machine::{Machine, Of};
 use interp::memory::{Is};
 use interp::own;
 use interp::region;
-use interp::stop::{Monitor, Stopped, ill, moved_out, violation};
+use interp::stop::{Monitor, Stepping, ill, moved_out, violation};
 use interp::value::{Access, At, ObjId, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watch, Watching};
 use interp::way;
 use interp::way::{OPEN, Zone};
 use table::{rows};
@@ -45,7 +45,7 @@ pub fn local(m: &Machine, r: Reg) -> Spot with Panic {
 }
 
 // What `s` holds, its storage live.
-pub fn held(m: &Machine, s: Spot) -> Value with Alloc, Panic, Throw<Stopped> {
+pub fn held(m: &Machine, s: Spot) -> Value with Stepping {
     match s {
         Reg(i) => m.regs[usize::from(i)],
         At(a) => {
@@ -60,12 +60,7 @@ pub fn held(m: &Machine, s: Spot) -> Value with Alloc, Panic, Throw<Stopped> {
 
 // Walks place `p`. `lend`: a borrow of it is about to be made, so the objects on the way stay where
 // they are from now on.
-pub fn walk(m: &mut Machine, p: PlaceId, lend: Bool) -> Found with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn walk(m: &mut Machine, p: PlaceId, lend: Bool) -> Found with Watching {
     let c = m.code;
     let p = *c.places.at(p);
     let f = Found { spot: local(m, p.base), zone: OPEN };
@@ -84,7 +79,7 @@ pub fn walk(m: &mut Machine, p: PlaceId, lend: Bool) -> Found with
 }
 
 // The `Panic` that guards a stale handle on the way to `p`, the first there is.
-pub fn stale(m: &mut Machine, p: PlaceId) -> Option<Reg> with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn stale(m: &mut Machine, p: PlaceId) -> Option<Reg> with Watching {
     let c = m.code;
     let p = *c.places.at(p);
     let f = Found { spot: local(m, p.base), zone: OPEN };
@@ -106,7 +101,7 @@ pub fn stale(m: &mut Machine, p: PlaceId) -> Option<Reg> with Alloc, Panic, Thro
 }
 
 // Past the reference, box or handle that `f` holds; `None` where it holds none.
-pub fn below(m: &mut Machine, f: Found) -> Option<Found> with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn below(m: &mut Machine, f: Found) -> Option<Found> with Watching {
     let v = held(m, f.spot);
     match v {
         Value::Ref(_, _) | Value::Box(_) | Value::Rc(_) | Value::Gen(_, _, _) => (),
@@ -150,7 +145,7 @@ const SLOT: Str = "a borrow of a raw slot";
 
 // Where borrow `by` of slot `a` leads, its storage live: one that a raw pointer gave is of storage and
 // no place, so that what it misses is `raw`'s to report.
-fn met(m: &Machine, a: At, by: Access) -> At with Alloc, Panic, Throw<Stopped> {
+fn met(m: &Machine, a: At, by: Access) -> At with Stepping {
     if m.ways.of(by).pointed {
         if m.mem.obj(a.obj).ended.is_some() { m.mem.unreachable(SLOT, a.obj) };
         return a
@@ -161,7 +156,7 @@ fn met(m: &Machine, a: At, by: Access) -> At with Alloc, Panic, Throw<Stopped> {
 }
 
 // Refuses a view's elements, those of `o`, once their storage ended.
-pub fn standing(m: &Machine, o: ObjId) with Alloc, Panic, Throw<Stopped> {
+pub fn standing(m: &Machine, o: ObjId) with Stepping {
     let row = m.mem.obj(o);
     if row.ended.is_none() { return };
     if row.store is Store::Slots || row.is is Is::Raw(_) { m.mem.unreachable(SLOT, o) };
@@ -170,7 +165,7 @@ pub fn standing(m: &Machine, o: ObjId) with Alloc, Panic, Throw<Stopped> {
 }
 
 // `s`, whose value is asked for, has none.
-pub fn missing(m: &Machine, s: Spot) -> ! with Alloc, Panic, Throw<Stopped> {
+pub fn missing(m: &Machine, s: Spot) -> ! with Stepping {
     if let Spot::At(a) = s { m.mem.empty(a) };
     moved_out()
 }
@@ -182,7 +177,7 @@ fn through(m: &mut Machine, z: Zone, a: At, by: Access) -> Zone with Alloc, Pani
 }
 
 // Where the borrow or the view `v`, an operand, leads: its slot or the first of its elements.
-pub fn follow(m: &mut Machine, v: Value) -> Found with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn follow(m: &mut Machine, v: Value) -> Found with Watching {
     match v {
         Value::Ref(a, by) => {
             let zone = through(m, OPEN, a, by);
@@ -199,12 +194,7 @@ pub fn follow(m: &mut Machine, v: Value) -> Found with Alloc, Panic, Throw<Stopp
 
 // The view that the operand `v` is, or leads to through borrows: its first slot, how many there are,
 // and the zone past it.
-pub fn viewed(m: &mut Machine, v: Value) -> (At, u32, Zone) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn viewed(m: &mut Machine, v: Value) -> (At, u32, Zone) with Watching {
     let (v, zone) = view(m, v, BYTES);
     let Value::View(a, n, _) = v else { ill(BYTES) };
     standing(m, a.obj);
@@ -216,12 +206,7 @@ pub const BYTES: Str = "a byte built-in takes a view of `u8`s";
 pub const SLICE: Str = "`slice_ptr` takes a borrow of a slice";
 
 // The view itself, its elements live or not, and the zone past it. `what` refuses what is none.
-pub fn view(m: &mut Machine, v: Value, what: Str) -> (Value, Zone) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn view(m: &mut Machine, v: Value, what: Str) -> (Value, Zone) with Watching {
     let zone = OPEN;
     let v = v;
     loop {
@@ -243,7 +228,7 @@ pub fn view(m: &mut Machine, v: Value, what: Str) -> (Value, Zone) with
 }
 
 // Whether `v` is a view, or leads to one through borrows.
-pub fn leads_to_view(m: &Machine, v: Value) -> Bool with Alloc, Panic, Throw<Stopped> {
+pub fn leads_to_view(m: &Machine, v: Value) -> Bool with Stepping {
     let v = v;
     while let Value::Ref(a, _) = v {
         m.mem.alive(a.obj);
@@ -260,12 +245,7 @@ enum Which: forget copy {
 
 // The part `w` of the struct, the variant or the state that `f` is or, through references, boxes and
 // handles, leads to.
-fn part(m: &mut Machine, f: Found, w: Which, lend: Bool) -> Found with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn part(m: &mut Machine, f: Found, w: Which, lend: Bool) -> Found with Watching {
     let f = f;
     loop {
         if let (Spot::Run(_, n), Named(k)) = (f.spot, w) {
@@ -303,7 +283,7 @@ fn part(m: &mut Machine, f: Found, w: Which, lend: Bool) -> Found with
 }
 
 // Refuses part `w` of object `o`, which has none such.
-fn no_part(m: &Machine, o: ObjId, w: Which) -> ! with Alloc, Panic, Throw<Stopped> {
+fn no_part(m: &Machine, o: ObjId, w: Which) -> ! with Stepping {
     let of = if m.mem.obj(o).is is Is::State(_) { " handler state" } else { "" };
     let ty = m.mem.called(o);
     match w {
@@ -313,7 +293,7 @@ fn no_part(m: &Machine, o: ObjId, w: Which) -> ! with Alloc, Panic, Throw<Stoppe
 }
 
 // The slot of part `w` of object `o`.
-fn slot_of(m: &Machine, o: ObjId, w: Which) -> u32 with Alloc, Panic, Throw<Stopped> {
+fn slot_of(m: &Machine, o: ObjId, w: Which) -> u32 with Stepping {
     let c = m.code;
     let row = m.mem.obj(o);
     let found = match (w, row.is) {
@@ -329,13 +309,13 @@ fn slot_of(m: &Machine, o: ObjId, w: Which) -> u32 with Alloc, Panic, Throw<Stop
 }
 
 // Reads what is at `p`: copies what is copied, moves anything else out of it.
-pub fn load(m: &mut Machine, p: PlaceId) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn load(m: &mut Machine, p: PlaceId) -> Value with Watching {
     let f = walk(m, p, false);
     take(m, f)
 }
 
 // Reads local `r`.
-pub fn read(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn read(m: &mut Machine, r: Reg) -> Value with Watching {
     let v = m.reg(r);
     if v.is_scalar() || v is Value::Cap(_) { return v };
     let spot = local(m, r);
@@ -343,7 +323,7 @@ pub fn read(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped>,
 }
 
 // Reads local `r` for a form that consumes it by its name.
-pub fn consumed(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn consumed(m: &mut Machine, r: Reg) -> Value with Watching {
     let v = match m.reg(r) {
         Value::Local(o) if m.mem.obj(o).ended.is_none() => m.mem.get(o.at(0)),
         v => v,
@@ -355,7 +335,7 @@ pub fn consumed(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopp
 }
 
 // Reads what `f` found.
-pub fn take(m: &mut Machine, f: Found) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn take(m: &mut Machine, f: Found) -> Value with Watching {
     let v = held(m, f.spot);
     match v {
         Value::Void => missing(m, f.spot),
@@ -393,18 +373,13 @@ fn lent_inside(m: &Machine, v: Value) -> Bool with Panic {
 }
 
 // Stores `v` at `p`, and answers what was there.
-pub fn store(m: &mut Machine, p: PlaceId, v: Value) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn store(m: &mut Machine, p: PlaceId, v: Value) -> Value with Watching {
     let f = walk(m, p, false);
     put(m, f, v)
 }
 
 // Puts `v` where `f` found, and answers what was there.
-pub fn put(m: &mut Machine, f: Found, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn put(m: &mut Machine, f: Found, v: Value) -> Value with Watching {
     match f.spot {
         Reg(i) => {
             let old = m.regs[usize::from(i)];
@@ -433,23 +408,13 @@ pub fn put(m: &mut Machine, f: Found, v: Value) -> Value with Alloc, Panic, Thro
 }
 
 // Borrows `p`.
-pub fn lend(m: &mut Machine, how: Mutability, p: PlaceId) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn lend(m: &mut Machine, how: Mutability, p: PlaceId) -> Value with Watching {
     let f = walk(m, p, true);
     borrowed(m, f, how)
 }
 
 // A borrow of `n`, a view's `len`, which has no storage: all of one number share some.
-fn counted(m: &mut Machine, n: u32, how: Mutability) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn counted(m: &mut Machine, n: u32, how: Mutability) -> Value with Watching {
     let known: Option<ObjId> = m.lens.get(&n).copied();
     let o = known ?? {
         let o = m.mem.make(Is::Static, &[Value::count(u64::from(n))]);
@@ -464,12 +429,7 @@ fn counted(m: &mut Machine, n: u32, how: Mutability) -> Value with
 }
 
 // Borrows what `f` found.
-pub fn borrowed(m: &mut Machine, f: Found, how: Mutability) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn borrowed(m: &mut Machine, f: Found, how: Mutability) -> Value with Watching {
     let by = way::borrow(m, f.zone, how is Mut);
     match f.spot {
         At(a) => {
@@ -492,12 +452,7 @@ pub fn borrowed(m: &mut Machine, f: Found, how: Mutability) -> Value with
 }
 
 // The variant, or the struct, that `v` is or borrows, and how it is reached.
-pub fn on(m: &mut Machine, v: Value) -> (ObjId, Option<Access>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn on(m: &mut Machine, v: Value) -> (ObjId, Option<Access>) with Watching {
     match v {
         Value::Obj(o) => {
             m.mem.alive(o);
@@ -519,17 +474,12 @@ pub fn on(m: &mut Machine, v: Value) -> (ObjId, Option<Access>) with
 }
 
 // Refuses a `match` on `v`.
-pub fn unmatched(m: &Machine, v: Value) -> ! with Alloc, Panic, Throw<Stopped> {
+pub fn unmatched(m: &Machine, v: Value) -> ! with Stepping {
     ill(f"`match` on {called::value(m, v)}, which is not an enum or a struct")
 }
 
 // A borrow of part `i` of what `v` borrows, as `v` does.
-pub fn part_of(m: &mut Machine, v: Value, i: u32) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn part_of(m: &mut Machine, v: Value, i: u32) -> Value with Watching {
     let (o, Some(by)) = on(m, v) else { ill("a part of a value that is not borrowed") };
     m.mem.obj_mut(o).lent = true;
     if m.mem.obj(o).len <= i { ill("a pattern binds a payload the variant has not") };

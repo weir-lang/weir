@@ -19,10 +19,10 @@ use interp::own;
 use interp::own::{As};
 use interp::region;
 use interp::state::destroy::{Left};
-use interp::stop::{Monitor, Stopped, ill, moved_out, violation};
+use interp::stop::{Monitor, Stepping, ill, moved_out, violation};
 use interp::sync;
 use interp::value::{AreaId, HEAP, InstId, ObjId, Value};
-use interp::watch::{Noted, Watch};
+use interp::watch::{Noted, Watch, Watching};
 use table::{Span, rows};
 
 // The capabilities a destruction may take, in the order it looks: those it `named`, then those of
@@ -51,23 +51,13 @@ pub fn found(
 }
 
 // Destroys `v`, then answers `then` where the running op awaits it.
-pub fn begin(m: &mut Machine, v: Value, supply: Buf<Value>, then: Value) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn begin(m: &mut Machine, v: Value, supply: Buf<Value>, then: Value) with Watching {
     start(m, Left::Value(v), supply, then)
 }
 
 // Destroys the fields `vals` of a literal that is left before it has all, the last first. A linear
 // one is not destroyed but dropped (W-FieldLoop clause 5).
-pub fn unbuild(m: &mut Machine, vals: &[Value], supply: Buf<Value>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn unbuild(m: &mut Machine, vals: &[Value], supply: Buf<Value>) with Watching {
     for &v in vals {
         if own::owes(m, v) is Some(Linear | Resume) {
             own::dropped_as(m, v, As::What("evaluated field"));
@@ -79,34 +69,24 @@ pub fn unbuild(m: &mut Machine, vals: &[Value], supply: Buf<Value>) with
 }
 
 // Gives back the storage of box `o`, whose contents were moved out, then answers `then`.
-pub fn unboxed(m: &mut Machine, o: ObjId, supply: Buf<Value>, then: Value) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn unboxed(m: &mut Machine, o: ObjId, supply: Buf<Value>, then: Value) with Watching {
     start(m, Left::Storage(o, held_is(m, o, then)), supply, then)
 }
 
-fn start(m: &mut Machine, x: Left, supply: Buf<Value>, then: Value) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn start(m: &mut Machine, x: Left, supply: Buf<Value>, then: Value) with Watching {
     let n = m.ends.open(supply, then);
     m.ends.push(n, x);
     over(m, n)
 }
 
 // Starts row `n` over the running code.
-fn over(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch {
+fn over(m: &mut Machine, n: u32) with Watching {
     m.push_bare(On::Rest(Family::Destroy, n));
     turn(m, n)
 }
 
 // Goes on with row `n`, whose frame is on top, until code runs above it or nothing is left.
-fn turn(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch {
+fn turn(m: &mut Machine, n: u32) with Watching {
     while let Some(x) = m.ends.next(n) {
         let done = match x {
             Left::Value(v) => ended(m, n, v),
@@ -139,7 +119,7 @@ fn turn(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch {
 }
 
 // Ends `v`: whether no code had to run first.
-fn ended(m: &mut Machine, n: u32, v: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+fn ended(m: &mut Machine, n: u32, v: Value) -> Bool with Watching {
     let c = m.code;
     match v {
         Value::Obj(o) => {
@@ -220,7 +200,7 @@ fn held_is(m: &Machine, o: ObjId, v: Value) -> Is with Panic {
     if let Value::Obj(x) = v { m.mem.obj(x).is } else { m.mem.obj(o).is }
 }
 
-fn misused(m: &Machine, o: ObjId) -> ! with Alloc, Panic, Throw<Stopped> {
+fn misused(m: &Machine, o: ObjId) -> ! with Stepping {
     violation(Monitor::Linear, f"linear `{m.mem.called(o)}` is destroyed instead of consumed")
 }
 
@@ -253,11 +233,7 @@ fn contents(m: &mut Machine, n: u32, o: ObjId) with Alloc, Panic {
 
 // What the glue `g` of `o` is entered with: the struct, then its capabilities from the supply of row
 // `n`.
-fn given_to(m: &mut Machine, n: u32, o: ObjId, g: Glue) -> Buf<Value> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+fn given_to(m: &mut Machine, n: u32, o: ObjId, g: Glue) -> Buf<Value> with Stepping {
     let supply = replace(&mut m.ends.rows.at_mut(n).supply, Buf::new());
     let vals: Buf<Value> = Buf::new();
     vals.push(Value::Whole(o));
@@ -269,9 +245,7 @@ fn given_to(m: &mut Machine, n: u32, o: ObjId, g: Glue) -> Buf<Value> with
 // The capabilities `g` needs to end `o`, onto `out`. Where nothing supplied frees storage in an
 // owner's region, the owner does (R-DropRow clause 15).
 fn needed(m: &mut Machine, supply: &[Value], g: Glue, o: Option<ObjId>, out: &mut Buf<Value>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
+    Stepping,
 {
     let c = m.code;
     for need in rows(&c.needs, g.caps) {
@@ -317,26 +291,26 @@ fn owners(m: &mut Machine, need: Need, what: Name, area: Option<AreaId>) -> Opti
 }
 
 // The glue of `o` ran: its fields are destroyed, then its storage given back.
-pub fn parts(m: &mut Machine, o: ObjId) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn parts(m: &mut Machine, o: ObjId) with Watching {
     let On::Rest(Destroy, n) = m.frame().on else { ill("glue ends that no destruction ran") };
     empty(m, n, o);
     turn(m, n)
 }
 
 // What code a destruction asked for answered.
-pub fn given(m: &mut Machine, n: u32, v: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn given(m: &mut Machine, n: u32, v: Value) with Watching {
     if !own::dropped(m, v) { ill("a `free` answers an owner") };
     turn(m, n)
 }
 
 // An abort leaves a row.
-pub fn left(m: &Machine, u: Unwind) with Alloc, Panic, Throw<Stopped> {
+pub fn left(m: &Machine, u: Unwind) with Stepping {
     violation(Monitor::CleanupEscape, f"abort `{u.why.name(m.code)}` escaped drop glue")
 }
 
 // `discard`: consumes the linear value `v`, the local `n`. It runs nothing, so what a value owns that
 // has code or storage of its own to end it would never be (R-Linear clause 5).
-pub fn discard(m: &mut Machine, v: Value, n: Name) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn discard(m: &mut Machine, v: Value, n: Name) with Watching {
     let text = m.code.names.text(n);
     if let Value::Obj(o) | Value::Box(o) = v {
         // A box is what it holds, as far as a report and what it abandons go.
@@ -405,14 +379,14 @@ fn part_abandons(m: &Machine, o: ObjId) -> Option<String> with Alloc, Panic {
 }
 
 // `forget`: gives `v`, the local `n`, up.
-pub fn forget(m: &mut Machine, v: Value, n: Name) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn forget(m: &mut Machine, v: Value, n: Name) with Watching {
     leak(m, v, Some(n));
     if let Value::Obj(o) = v { own::finish(m, o, End::Scope) }
 }
 
 // Nothing owes the end of `v`, which local `by` had if one did, any more, nor of what it owns, which
 // stays where it is.
-pub fn leak(m: &mut Machine, v: Value, by: Option<Name>) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn leak(m: &mut Machine, v: Value, by: Option<Name>) with Watching {
     match v {
         Value::Obj(o) | Value::Box(o) => {
             if by.is_some() { Watch.noted(m, Noted::Leaks(o)) };
@@ -435,12 +409,7 @@ pub fn leak(m: &mut Machine, v: Value, by: Option<Name>) with Alloc, Panic, Thro
 }
 
 // Runs the canonical abort consumer of `v` on it.
-pub fn consume(m: &mut Machine, v: Value, scope: Span<Reg>) with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn consume(m: &mut Machine, v: Value, scope: Span<Reg>) with Watching {
     let g = designated(m, v) ?? ill("a guard names a value whose type has no abort consumer");
     let supply = supply(m, &[], scope);
     let vals: Buf<Value> = Buf::new();
@@ -463,12 +432,7 @@ fn designated(m: &Machine, v: Value) -> Option<Glue> with Panic {
 
 // Field `n` of the temporary in `x`, whose others are dropped; `None` where code runs for one of them
 // first, after which it is asked again.
-pub fn project(m: &mut Machine, x: Reg, n: Name) -> Option<Value> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+pub fn project(m: &mut Machine, x: Reg, n: Name) -> Option<Value> with Watching {
     let c = m.code;
     let v = m.reg(x);
     let boxed = false;

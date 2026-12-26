@@ -9,12 +9,12 @@ use interp::code::{ClauseAt, Code, HandlerAt, What};
 use interp::machine::{Drive, Family, Frame, Machine, Mode, Next, Of, On};
 use interp::slots;
 use interp::state::task::{Rest};
-use interp::stop::{Stopped, ill};
+use interp::stop::{Stepping, ill};
 use interp::suspend;
 use interp::task;
 use interp::thread;
 use interp::value::{ActId, ContId, InstId, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watching};
 use interp::world::{Choice, Choose};
 use table::{rows};
 
@@ -28,7 +28,7 @@ enum Point: forget copy {
 }
 
 // The step of a built-in that answers `v` is done: a task may pause, and another thread go on.
-pub fn after(m: &mut Machine, v: Value) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+pub fn after(m: &mut Machine, v: Value) -> Next with Watching, Choose {
     if !m.pauses.on { return thread::after(m, v) };
     m.mode = Mode::Give(v);
     point(m, v);
@@ -39,7 +39,7 @@ pub fn after(m: &mut Machine, v: Value) -> Next with Alloc, Panic, Throw<Stopped
 // An operation that others may see answered `v`, which the running code is given next. Std's
 // synchronisation is linearizable, so that a pause inside a call of it is one before or after: the
 // task pauses where the call returns.
-pub fn point(m: &mut Machine, v: Value) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+pub fn point(m: &mut Machine, v: Value) with Watching, Choose {
     if !m.pauses.on { return };
     let Some((w, at)) = pausable(m) else { return };
     if let Point::Return(a) = at {
@@ -116,7 +116,7 @@ fn is_library(m: &Machine, f: Frame) -> Bool with Panic {
 // The world whose task runs, and where it may pause after an operation: between the task's base and
 // the top is only the task's own code, holding no lock, in no cleanup and no clause of a handler from
 // outside it; the task is not being cancelled; and the world would let it.
-fn pausable(m: &Machine) -> Option<(InstId, Point)> with Alloc, Panic, Throw<Stopped> {
+fn pausable(m: &Machine) -> Option<(InstId, Point)> with Stepping {
     let inside: Buf<InstId> = Buf::new();
     let entered: Buf<InstId> = Buf::new();
     // Down from the top, the outermost call of std's so far, and whether the program's own code
@@ -171,7 +171,7 @@ fn pausable(m: &Machine) -> Option<(InstId, Point)> with Alloc, Panic, Throw<Sto
 // Whether world `w` would preempt its running task for the rare arm of a draw: something else could run
 // at its time, its draws are searched with an arm left of a kind that a pause may be, and the task's
 // process has not ended.
-fn lets(m: &Machine, w: InstId) -> Bool with Alloc, Panic, Throw<Stopped> {
+fn lets(m: &Machine, w: InstId) -> Bool with Stepping {
     let c = m.code;
     let searched = false;
     for &v in m.kept(m.inst(w).caps) {
@@ -185,7 +185,7 @@ fn lets(m: &Machine, w: InstId) -> Bool with Alloc, Panic, Throw<Stopped> {
 }
 
 // The integer that field `name` of instance `i` holds, or its atomic cell does.
-fn field(m: &Machine, i: InstId, name: &[u8]) -> i64 with Alloc, Panic, Throw<Stopped> {
+fn field(m: &Machine, i: InstId, name: &[u8]) -> i64 with Stepping {
     let c = m.code;
     let Of::Handler(h) = m.inst(i).of else { return 0 };
     let Some(obj) = m.inst(i).state else { return 0 };

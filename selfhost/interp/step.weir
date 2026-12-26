@@ -26,7 +26,7 @@ use interp::task;
 use interp::thread;
 use interp::unwind;
 use interp::value::{Value};
-use interp::watch::{Noted, Typed, Watch};
+use interp::watch::{Noted, Typed, Watch, Watching};
 use interp::world::{Choose, World};
 
 // How a run's stack came to its end.
@@ -37,14 +37,7 @@ pub enum Ended: forget copy {
 }
 
 // Turns until the running stack is empty, or `None` once the run rests (`Machine::rests`).
-pub fn run(m: &mut Machine) -> Option<Ended> with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-    Choose,
-    World,
-{
+pub fn run(m: &mut Machine) -> Option<Ended> with Watching, Choose, World {
     loop {
         if m.fuel < m.rests { return None };
         match m.mode {
@@ -62,7 +55,7 @@ pub fn run(m: &mut Machine) -> Option<Ended> with
 }
 
 // What the top frame does with `v`, the value of what ended above it.
-fn given(m: &mut Machine, v: Value) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+fn given(m: &mut Machine, v: Value) with Watching, Choose, World {
     let f = m.frame();
     match f.on {
         On::With(i, how) => {
@@ -104,7 +97,7 @@ fn given(m: &mut Machine, v: Value) with Alloc, Panic, Throw<Stopped>, Watch, Ch
 
 // Whether `v`, which nothing takes, is ended. Where code runs first, the running op is to be done
 // again after.
-fn quietly(m: &mut Machine, v: Value, why: Waste) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+fn quietly(m: &mut Machine, v: Value, why: Waste) -> Bool with Watching {
     m.pc -= 1;
     if !own::dropped_as(m, v, As::What(why.name())) { return false };
     m.pc += 1;
@@ -113,14 +106,14 @@ fn quietly(m: &mut Machine, v: Value, why: Waste) -> Bool with Alloc, Panic, Thr
 
 // Whether the frame of the running code, which ends with the op that runs, is given back. Where code
 // runs for it first, the op is to be done again after.
-fn let_go(m: &mut Machine) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+fn let_go(m: &mut Machine) -> Bool with Watching {
     m.pc -= 1;
     if !chunk::is_back(m, On::Again) { return false };
     m.pc += 1;
     true
 }
 
-fn step(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+fn step(m: &mut Machine) with Watching, Choose, World {
     let c = m.code;
     let at = usize::from(m.ops + m.pc);
     m.pc += 1;
@@ -330,10 +323,12 @@ fn step(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World
         },
         Op::Discard(r, n) => {
             let v = place::consumed(m, r);
+            Watch.noted(m, Noted::GivesUp);
             destroy::discard(m, v, n)
         },
         Op::Forget(r, n) => {
             let v = place::consumed(m, r);
+            Watch.noted(m, Noted::GivesUp);
             destroy::forget(m, v, n)
         },
         Op::Destroy(i) => {
@@ -370,7 +365,7 @@ fn step(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World
 
 // Ends the locals in the `n` registers from `r` on, the last first. A register is empty once its
 // value is ended, so the op done again goes on where it was.
-fn ends(m: &mut Machine, r: Reg, n: u32) with Alloc, Panic, Throw<Stopped>, Watch {
+fn ends(m: &mut Machine, r: Reg, n: u32) with Watching {
     let i = n;
     while 0 < i {
         i -= 1;

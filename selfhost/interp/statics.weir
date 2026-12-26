@@ -11,9 +11,9 @@ use interp::memory::{Is};
 use interp::raw;
 use interp::state::region as rows_;
 use interp::state::statics::{Cast, Made};
-use interp::stop::{Stopped, ill};
+use interp::stop::{Stepping, ill};
 use interp::value::{AreaId, ObjId, Pointer, Value};
-use interp::watch::{Watch};
+use interp::watch::{Watching};
 use table::{Row};
 
 // The first address of C's storage, and of its functions, each apart from the next.
@@ -22,7 +22,7 @@ const CODE: u64 = 1 << 61;
 
 // Makes the process's own before the run starts, so that their zeros happen before every thread; a
 // thread's are made at its first use.
-pub fn begins(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn begins(m: &mut Machine) with Watching {
     for k in m.code.stores.ids() {
         let s = *m.code.stores.at(k);
         if !s.thread && !(s.zeros is Theirs) {
@@ -32,7 +32,7 @@ pub fn begins(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch {
 }
 
 // The address of `static` `k`.
-pub fn address(m: &mut Machine, k: Row<Stored>) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+pub fn address(m: &mut Machine, k: Row<Stored>) -> Value with Watching {
     let s = *m.code.stores.at(k);
     if s.zeros is Theirs { return Value::Addr(STORAGE | u64::from(k.0) << 32, 0) };
     let thread = if s.thread { Some(m.tasks.worker) } else { None };
@@ -41,12 +41,7 @@ pub fn address(m: &mut Machine, k: Row<Stored>) -> Value with Alloc, Panic, Thro
     Value::Ptr(Pointer::new(o.at(0), m.ways.raw()))
 }
 
-fn made(m: &mut Machine, k: Row<Stored>, thread: Option<u32>) -> ObjId with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-    Watch,
-{
+fn made(m: &mut Machine, k: Row<Stored>, thread: Option<u32>) -> ObjId with Watching {
     let s = *m.code.stores.at(k);
     let zeros = match s.zeros {
         Zeros::At(at) => at,
@@ -75,7 +70,7 @@ pub fn function(k: u32) -> Value {
 
 // The number that `ptr_addr` answers for `v`: `ptr_align_offset`'s, which says what alignment does,
 // past a part of the address space that each allocation has to itself.
-pub fn number(m: &Machine, v: Value) -> u64 with Alloc, Panic, Throw<Stopped> {
+pub fn number(m: &Machine, v: Value) -> u64 with Stepping {
     match v {
         Value::Addr(at, mark) => at +% u64::from(mark),
         Value::Ptr(p) => {
@@ -93,11 +88,7 @@ pub fn number(m: &Machine, v: Value) -> u64 with Alloc, Panic, Throw<Stopped> {
 
 // `v`, a pointer to a `from`, as one to a `to`. A slot holds a value of one type, so one to another
 // is an address alone; cast back to the slot's own type it is the pointer it was.
-pub fn cast(m: &mut Machine, v: Value, from: TyId, to: TyId) -> Value with
-    Alloc,
-    Panic,
-    Throw<Stopped>,
-{
+pub fn cast(m: &mut Machine, v: Value, from: TyId, to: TyId) -> Value with Stepping {
     if from == to { return v };
     match v {
         Value::Addr(at, mark) => match m.stores.casts.get(&at).copied() {
