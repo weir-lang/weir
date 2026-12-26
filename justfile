@@ -14,7 +14,7 @@ export WEIR_BY := by
 
 # The suites that hold what selfhost/ writes in Weir to the Rust it mirrors (Cargo.toml's
 # `test = false`): `just background` runs them whole, a landing that changes selfhost/ a sample.
-selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost_check selfhost_run selfhost_x86 selfhost_rt selfhost_programs selfhost_tool"
+selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost_check selfhost_run selfhost_x86 selfhost_rt selfhost_wasm selfhost_programs selfhost_tool"
 
 # Tier 1, the edit loop: the corpus, spec, examples, CLI, formatter, law tests, a 600-program
 # generator sweep, a 1000-mutant fuzzer smoke, the harness lint and its line budget's test
@@ -351,7 +351,7 @@ land branch: _host-room
     ! changed src std tests selfhost || plan tests "cargo test --profile gate --no-fail-fast"
     # Those of selfhost/, which `cargo test` leaves out, where the merge moves what they judge: a
     # change of the Rust side alone that selfhost/ does not mirror yet is no landing's failure.
-    selfhost=""; ! changed selfhost 'tests/selfhost*' tests/lsp-sessions || selfhost="$(printf -- '--test %s ' {{selfhost_suites}})"
+    selfhost=""; ! changed selfhost 'tests/selfhost*' tests/lsp-sessions playground || selfhost="$(printf -- '--test %s ' {{selfhost_suites}})"
     # Two faults of a std module's lowering on demand landed while no landing ran its cases
     # (decision 16407): one that moves a module runs those naming it (`WEIR_STD_DEMAND_SINCE`).
     ! changed 'std/*.weir' || later=${later/ std_demand / }

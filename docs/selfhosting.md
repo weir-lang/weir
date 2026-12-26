@@ -157,6 +157,7 @@ Each part has a suite that holds it to the Rust one. `just selfhost` runs all of
 | built programs on real devices, under signals, limits and C | `gate --only cases native/` | what each file of tests/cases/native says | none may fail |
 | native backend, LLVM | `selfhost_native` | output, exit status and allocations of each program compiled | `COMPILED` and `COMPILED_WHOLE` in tests/selfhost_native.rs |
 | x86-64 backend, linker | `selfhost_x86` | the same without LLVM; the bytes of each instruction are `llvm-mc`'s | `COMPILED` in tests/selfhost_x86.rs |
+| WebAssembly backend | `selfhost_wasm` | the page's engine, made of the whole front end, checker and interpreter at `-Os`, answers what `weir` prints of every sixtieth of the page's programs | none may differ |
 | A64 backend | none: by hand, under qemu-user | the words of each instruction are `llvm-mc`'s (`selfhost/encodings_arm64.weir`); random `Mir` programs against the model (`selfhost/drawn_arm64.weir`); the accept cases as `weir run` has them | 2,486 of 2,492 Core W programs and 1,122 of 1,124 surface ones that this toolchain compiles; the others call functions that only C's library has |
 | runtime | `selfhost_rt` | programs that reach every part of it, linked with no C, do as `weir run` | none may differ |
 | commands, language server | `selfhost_tool` | stdout, stderr and status of each command line in tests/selfhost_tool.d/; each recorded editor session | `known` there and in tests/lsp-sessions/ |
