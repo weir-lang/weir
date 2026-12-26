@@ -308,7 +308,17 @@ theorem wp_borrow_cells {env : Env} {ln : Nat} {x : String} {c k c' : Nat} {z' :
     (h : Q (.ret (.ref (.cell c') { zoneAccess s z' (.cell c') with via := s.parent.length + 1 }
       false)) { s with parent := s.parent ++ [z'.via] }) :
     WP (eval (.borrow ln (Place.derefs x k)) env) s Q := by
-  simp only [eval]
+  -- No `&*(…).f`, whose handles are checked first (`borrowGuarded`).
+  have he : eval (.borrow ln (Place.derefs x k)) env = (do
+      let (l, n, z) ← place env (Place.derefs x k)
+      let (l, z) ← walkTo z l n
+      let epoch ← epochOf z l
+      pure (.ret (.ref l epoch false))) := by
+    match k with
+    | 0 => rfl
+    | 1 => rfl
+    | _ + 2 => rfl
+  rw [he]
   rw [wp_bind]
   refine wp_place_derefs hx k ?_
   rw [wp_bind]

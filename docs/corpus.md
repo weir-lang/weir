@@ -4074,6 +4074,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-framealloc-tail-resume-variant-view** ✅ R-FrameAlloc: a `resume` in either branch of a variant view returned by a clause is in tail position
 
+**A-gen-borrow-stale-halt** ✅ R-GenCheck clause 6: `&*(*[pa] g).r` checks `g` as a read of the node does: of one that is gone it raises on `pa`
+
 **A-gen-field-reborrow** ✅ R-GenCheck clause 6: `&*(*[pa] g).r` of a field `r: &T` borrows what the field points to, not the node, so it outlives the node's `gen_free`
 
 **R-gen-field-reborrow** ❌ W-Type, R-Escape (R-GenCheck clause 6): a borrow through a node's `Box` lies in the node, an `&mut` a node holds lends none, and what `&*(*[pa] g).r` borrows ends with what the pool holds

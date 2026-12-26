@@ -2538,6 +2538,16 @@ def epochOf (z : Zone) (l : Loc) : M Access := do
   let t ← naFresh z.via
   pure { a with via := t }
 
+/-- A shared borrow past a field, `&*(*[pa] g).r` among them, its handles checked first
+(`genGuard`): what `g`'s node holds is read. -/
+def borrowGuarded (env : Env) (p : Place) : M Mode := do
+  if p.hasGen then
+    if let some m ← genGuard env none p then return m
+  let (l, n, z) ← place env p
+  let (l, z) ← walkTo z l n
+  let epoch ← epochOf z l
+  pure (.ret (.ref l epoch false))
+
 def notEnum {α : Type} : Value → M α
   | .obj o => do checkObj o; ill s!"`match` on `{(← objAt o).ty}`, which is not an enum"
   | w => do ill s!"`match` on {← showV w}, which is not an enum"
@@ -2640,6 +2650,7 @@ def eval (e : Expr) (env : Env) : M Mode :=
     | some (.cell _) => do leak x (← takeVar env x)
     | _ => pure ()
     pure (.ret .unit)
+  | .borrow _ (.deref (.field q f)) => borrowGuarded env (.deref (.field q f))
   | .borrow _ p => do
     let (l, n, z) ← place env p
     let (l, z) ← walkTo z l n

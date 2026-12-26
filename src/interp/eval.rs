@@ -17,6 +17,18 @@ pub(super) enum Leaf<'p> {
     Var(&'p str),
 }
 
+/// Whether place `e` goes through a `*[pa] g` with its `Panic` written (R-GenCheck clause 6).
+fn names_gen_panic(mut e: &Expr) -> bool {
+    loop {
+        e = match &e.kind {
+            ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) => b,
+            ExprKind::Deref(b, caps) if caps.is_empty() => b,
+            ExprKind::Deref(..) => return true,
+            _ => return false,
+        };
+    }
+}
+
 impl<'p> Leaf<'p> {
     /// `e` as a leaf, if it is one: the same reading `M::eval` gives it.
     #[inline]
@@ -269,6 +281,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 Mode::Ret(self.read(&p)?)
             }
             ExprKind::Borrow(write, x) => {
+                // `&*(*[pa] g).r` reads `g`'s node: a stale one raises on `pa`.
+                if names_gen_panic(x)
+                    && let Some(m) = self.gen_guard(x, &env, &mut None)?
+                {
+                    return Ok(m);
+                }
                 // A constant (W-Const clause 8) is no place, but a variant without fields is
                 // written as one: a name no local has.
                 let p = match x.is_place() || !self.idx.is_static(x) {
