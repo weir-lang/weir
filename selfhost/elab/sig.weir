@@ -9,7 +9,7 @@ use std::string::{String};
 use ast::{Count, Destr, RegionClass};
 use elab::bounds::{facts, limit, row_atom};
 use elab::build::{is_test};
-use elab::builtin::{is_core_type, is_type};
+use elab::builtin::{is_core_type, is_hidable, is_type};
 use elab::core::{FnId};
 use elab::copies::{clones};
 use diag::{Diagnostic};
@@ -281,10 +281,13 @@ fn names_one(cx: &mut Cx, met: &mut HashSet<Key>, f: FileId, item: hir::Item) ->
     let shown = naming::item_name(cx, n);
     let what = kind(item);
     let first = met.insert(Key { file: f.0, name: n });
-    if let Some(why) = reserved(
-        cx.names.text(n),
-        item is hir::Item::Handler(_) | hir::Item::Impl(_),
-    ) {
+    let hides = item is hir::Item::Struct(_) | hir::Item::Enum(_) && is_hidable(cx.names.text(n));
+    let why = if hides {
+        None
+    } else {
+        reserved(cx.names.text(n), item is hir::Item::Handler(_) | hir::Item::Impl(_))
+    };
+    if let Some(why) = why {
         cx.fault(Rule::Name, at, f"`{shown}` is {why}; it cannot name {what}");
         return false
     };
@@ -425,7 +428,8 @@ pub fn mangle(cx: &mut Cx, f: FileId, name: Name) -> Name with Alloc, Panic {
     let m = cx.scopes.module(f);
     if f.0 == 0 && name == MAIN { return MAIN };
     if m.path != NONE { return cx.names.joined(name, m.path) };
-    let reserved = cx.names.op(name).is_some() || is_core_type(cx.names.text(name));
+    let text = cx.names.text(name);
+    let reserved = cx.names.op(name).is_some() || is_core_type(text) || is_hidable(text);
     if reserved { cx.names.suffixed(name, "__0") } else { name }
 }
 

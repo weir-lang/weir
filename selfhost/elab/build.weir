@@ -9,7 +9,7 @@ use ast::{Abi, Evaluable, Foreign, InlineHint, Policy, Recv as Receiving};
 use diag::{Diagnostic};
 use elab::build_expr::{block, expr};
 use elab::build_fact::{ensures, facts};
-use elab::build_pattern::{literal};
+use elab::build_pattern::{literal, pattern};
 use elab::build_ty::{At, assoc, bound, destruction, limiting, mutability, opt_ty, path, paths_in};
 use elab::build_ty::{no_limit, row, targs, tparams, ty, tys, wheres};
 use elab::builtin::{is_core_type, is_type};
@@ -19,10 +19,10 @@ use elab::generic;
 use elab::hir::{After, Attrs, Clause, Const, Effect, Enum, Expr, Extent, Extern, File, FileId, Fn};
 use elab::hir::{FnRow, Glue, Handler, Linked, NO_TEXT, NamedRow, RowEnd};
 use elab::hir::{Impl, Import, Imported, Item, Limit, Op, Param, Recv, Struct, TParam, Trait, Type};
-use elab::hir::{Block, Text, TypeId};
+use elab::hir::{Block, Stmt, Text, TypeId};
 use elab::hir::{Use, Variant, Where};
 use elab::lose::{Halted, Lose, OneItem};
-use elab::name::{Name, SELF, UNIT, WILD};
+use elab::name::{Fresh, Name, SELF, UNIT, WILD};
 use elab::show;
 use elab::sig_ty::{Site};
 use place::{Place};
@@ -367,7 +367,7 @@ fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
     let recv = t.child(i, Kind::Recv);
     let recv_at = recv.map_or(NO_TEXT, |r| a.extent(r));
     let recv = recv.map(|r| receiver(a, r));
-    let params = params(cx, a, i, Kind::Param);
+    let (params, opened) = apart(cx, a, i);
     let ret = opt_ty(cx, a, i);
     let limit = limiting(cx, a, i);
     let row = row(cx, a, i);
@@ -377,7 +377,11 @@ fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
     let ensures = ensures(cx, a, i, &values);
     let wheres = wheres(cx, a, i);
     let (tparams, wheres) = in_place(cx, tparams, wheres);
-    let body = blocked(cx, a, i);
+    let body = match blocked(cx, a, i) {
+        Some(Text::Read(b)) => Some(Text::Read(starting(cx, opened, b))),
+        Some(Text::Unread(at, _)) => Some(Text::Unread(at, opened)),
+        None => None,
+    };
     let test = attribute(a, i, Word::Test).is_some();
     let bare = !(t.child(i, Kind::Requires).is_some()
         || t.child(i, Kind::Ensures).is_some()
@@ -423,14 +427,43 @@ fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
 // The body of the function or clause `i`.
 fn blocked(cx: &mut Cx, a: &At, i: Id) -> Option<Text> with Alloc, Panic, Refuse {
     if let Some(b) = a.tree.child(i, Kind::Block) { return Some(Text::Read(block(cx, a, b))) };
-    Some(Text::Unread(a.place(a.tree.child(i, Kind::Unread)?)))
+    Some(Text::Unread(a.place(a.tree.child(i, Kind::Unread)?), Span::none()))
+}
+
+// The parameters of the function `i`, `p: T` for a pattern `p` as `__argN: T`, and the
+// `let p = __argN;`s its body starts with.
+fn apart(cx: &mut Cx, a: &At, i: Id) -> (Span<Param>, Span<Stmt>) with Alloc, Panic, Refuse {
+    let (out, opened): (Buf<Param>, Buf<Stmt>) = (Buf::new(), Buf::new());
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::Param) { continue };
+        if let Some(p) = a.tree.child(c, Kind::Pattern) {
+            let k = u32::try_from(out.len()).expect("few parameters");
+            let name = cx.names.fresh(Fresh::Argument, k);
+            let at = a.place(p);
+            out.push(param(cx, a, c, Some((name, at.lo))));
+            let p = pattern(cx, a, p);
+            let init = cx.hir.expr(Expr::Name(name), at);
+            opened.push(Stmt::LetPat(p, None, init, None))
+        } else {
+            out.push(param(cx, a, c, None))
+        }
+    };
+    (put(&mut cx.hir.params, &out), put(&mut cx.hir.stmts, &opened))
+}
+
+// `b` after the statements `opened`.
+fn starting(cx: &mut Cx, opened: Span<Stmt>, b: Block) -> Block with Alloc, Panic {
+    if opened.len == 0 { return b };
+    let all: Buf<Stmt> = Buf::from_slice(rows(&cx.hir.stmts, opened));
+    all.extend_from_slice(rows(&cx.hir.stmts, b.stmts));
+    Block { stmts: put(&mut cx.hir.stmts, &all), ..b }
 }
 
 // The rows of `t`, read now where they were not. It is std's, which has no mistake.
 pub fn text(cx: &mut Cx, t: Text) -> Block with Alloc, Panic, Refuse {
-    let at = match t {
+    let (at, opened) = match t {
         Text::Read(b) => return b,
-        Text::Unread(at) => at,
+        Text::Unread(at, opened) => (at, opened),
     };
     let src: Buf<u8> = Buf::from_slice(cx.hir.sources.slice(at));
     let tree = with Sound { body(&src, at.lo) };
@@ -441,7 +474,7 @@ pub fn text(cx: &mut Cx, t: Text) -> Block with Alloc, Panic, Refuse {
     let b = block(cx, &a, a.part(tree.root(), Kind::Block));
     // `outline` reads what makes one: it is an item, and those are declared by now.
     if cx.hir.lifted.len() != lifted { Panic.panic("a body read late has no `const` of its own") };
-    b
+    starting(cx, opened, b)
 }
 
 handler Sound for Syntax with Panic {
@@ -497,11 +530,12 @@ fn named(cx: &Cx, ps: Span<Param>) -> Buf<Name> with Alloc, Panic {
 // The parameters or fields among the children of `i`, of kind `k`.
 fn params(cx: &mut Cx, a: &At, i: Id, k: Kind) -> Span<Param> with Alloc, Panic, Refuse {
     let out: Buf<Param> = Buf::new();
-    for c in a.tree.nodes(i) { if a.tree.is(c, k) { out.push(param(cx, a, c)) } };
+    for c in a.tree.nodes(i) { if a.tree.is(c, k) { out.push(param(cx, a, c, None)) } };
     put(&mut cx.hir.params, &out)
 }
 
-fn param(cx: &mut Cx, a: &At, i: Id) -> Param with Alloc, Panic, Refuse {
+// Parameter or field `i`; `made`: the name it has for its pattern, and where that starts.
+fn param(cx: &mut Cx, a: &At, i: Id, made: Option<(Name, u32)>) -> Param with Alloc, Panic, Refuse {
     let of = opt_ty(cx, a, i);
     let out = a.has(i, Word::Out);
     // `&out T` is a `&mut T`.
@@ -510,17 +544,18 @@ fn param(cx: &mut Cx, a: &At, i: Id) -> Param with Alloc, Panic, Refuse {
     };
     // `held(g)`: the parameter's second name.
     let names = a.idents(cx, i);
+    let (name, at) = made ?? (names[0], a.first_at(i).lo);
     Param {
-        at: a.first_at(i).lo,
+        at,
         whole: a.extent(i),
-        name: names[0],
+        name,
         ty: of,
         out,
         mutable: a.has(i, Word::Mut),
         public: a.has(i, Word::Pub),
         default: None,
         held: a.has(i, Word::Held),
-        group: if 1 < names.len() { Some(names[1]) } else { None },
+        group: if made.is_none() && 1 < names.len() { Some(names[1]) } else { None },
         keep: a.has(i, Word::Keep),
     }
 }
@@ -622,7 +657,7 @@ fn fields(cx: &mut Cx, a: &At, i: Id, name: Name, of: (Name, Span<TParam>)) -> S
     let out: Buf<Param> = Buf::new();
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::Param) { continue };
-        let f = param(cx, a, c);
+        let f = param(cx, a, c, None);
         for d in a.tree.nodes(c) {
             if a.tree.is(d, Kind::Ty) { continue };
             if let Some(t) = a.tree.child(c, Kind::Ty) {

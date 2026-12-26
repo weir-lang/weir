@@ -1,6 +1,6 @@
 // The type grammar: type parameters and their bounds, names and paths, rows, types, limits, fact
 // terms and parameters.
-use surface::expr::{add_expr, cmp_op, chain_step, expr, pattern};
+use surface::expr::{add_expr, cmp_op, chain_step, expr, pattern, pattern_alt};
 use surface::parse::{Brace, Dots, Fail, Parser, Span, comma_list, opt_list};
 use surface::token::{Mend, Sym, Syntax, Tok};
 use surface::tree::{Kind};
@@ -63,6 +63,7 @@ pub fn decl_name(p: &mut Parser, what: Decl) with Alloc, Panic, Syntax, Fail {
     let free = match (what, w) {
         (_, Word::SelfType) => false,
         (Decl::Variant, _) | (Decl::Handler, Word::Pool | Word::Gen) => true,
+        (Decl::Struct | Decl::Enum, w) if w.is_hidable() => true,
         (Decl::TypeParam | Decl::AssocType, Word::Name) => p.text(at) != b"Slice"
             && p.text(at) != b"Bytes",
         _ => !w.is_type(),
@@ -574,27 +575,30 @@ fn named_ty(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
                 p.ident();
             }
         },
-        Word::Mem => opt_in_region(p),
-        Word::Box | Word::Ref | Word::Gen | Word::Ptr | Word::Rc | Word::Arc => {
+        Word::Box => {
             one_targ(p);
             opt_in_region(p)
         },
-        Word::Atomic | Word::Mutex => one_targ(p),
         Word::Simd | Word::Mask => lane_targs(p),
-        Word::ContType | Word::Queue | Word::Slots => {
+        // The file may have a type of the name, with other arguments or none: `surface::own_type` asks
+        // for the built-in one's.
+        Word::ContType | Word::Queue | Word::Slots if p.is_sym(Sym::Lt) => {
             let n = p.open(Kind::TArgs);
-            p.expect_sym(Sym::Lt);
+            p.bump();
             ty(p);
-            p.expect_sym(Sym::Comma);
-            let k = p.word();
-            control_kind(p);
-            if k != Word::Linear && k != Word::Once {
-                p.fail_str("a continuation's kind is `linear` or `once` (its clause's kind)")
+            if p.is_sym(Sym::Comma) && p.word_at(1).is_control_kind() {
+                p.bump();
+                let k = p.word();
+                control_kind(p);
+                if k != Word::Linear && k != Word::Once {
+                    p.fail_str("a continuation's kind is `linear` or `once` (its clause's kind)")
+                }
+            } else {
+                while p.eat_sym(Sym::Comma) && !p.is_sym(Sym::Gt) { ty(p) }
             };
             p.expect_sym(Sym::Gt);
             p.close(n)
         },
-        Word::Tracked | Word::Pool => opt_targs(p),
         _ => {
             path_rest(p);
             opt_targs(p);
@@ -903,8 +907,9 @@ fn int_lit(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.bump()
 }
 
-// `(params)`, the first a receiver when `method`: `self`, `&self` or `&mut self`.
-pub fn params(p: &mut Parser, method: Bool) with Alloc, Panic, Syntax, Fail {
+// `(params)`, the first a receiver when `method`: `self`, `&self` or `&mut self`. Where the function
+// has a `body` to take it apart in, each may be a pattern.
+pub fn params(p: &mut Parser, method: Bool, body: Bool) with Alloc, Panic, Syntax, Fail {
     p.expect_sym(Sym::LParen);
     if method && at_receiver(p) {
         let n = p.open(Kind::Recv);
@@ -916,7 +921,7 @@ pub fn params(p: &mut Parser, method: Bool) with Alloc, Panic, Syntax, Fail {
         if !p.eat_sym(Sym::Comma) { return p.expect_sym(Sym::RParen) }
     };
     while !p.is_sym(Sym::RParen) && !p.is_eof() {
-        fn_param(p);
+        fn_param(p, body);
         if !p.eat_sym(Sym::Comma) { break }
     };
     p.expect_sym(Sym::RParen)
@@ -928,15 +933,21 @@ fn at_receiver(p: &Parser) -> Bool with Panic {
     w == Word::SelfValue || (w == Word::Mut && p.word_at(2) == Word::SelfValue)
 }
 
-// `name: ty`; `name: &out T` is a `&mut T` the function must initialise.
-fn fn_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+// `name: ty`, or `pattern: ty` before a `body`; `name: &out T` is a `&mut T` the function must
+// initialise.
+fn fn_param(p: &mut Parser, body: Bool) with Alloc, Panic, Syntax, Fail {
     let n = p.open(Kind::Param);
-    if p.is_sym(Sym::LParen) {
-        p.expected(
-            "a parameter's name: a pattern takes it apart in the body (`p: (A, B)`, then `let (a, b) = p;`)",
-        )
+    if !at_pattern(p) {
+        p.value_name("parameter")
+    } else if body {
+        p.descend();
+        let n = p.open(Kind::Pattern);
+        pattern_alt(p);
+        p.close(n);
+        p.ascend()
+    } else {
+        p.expected("a parameter's name: a pattern stands where the function has a body")
     };
-    p.value_name("parameter");
     p.expect_sym(Sym::Colon);
     if p.is_sym(Sym::Amp)
         && p.word_at(1) == Word::Out
@@ -948,6 +959,17 @@ fn fn_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     };
     item_ty(p);
     p.close(n)
+}
+
+// Whether a parameter that is a pattern, and no name, starts here.
+fn at_pattern(p: &Parser) -> Bool with Panic {
+    match p.tok() {
+        Tok::Sym(Sym::LParen | Sym::LBracket) => true,
+        // Not `&T`, the last atom's type of a row the comma ended, `fn() with E, &T`.
+        Tok::Sym(Sym::Amp) => !p.is_sym_at(2, Sym::RParen) && !p.is_sym_at(2, Sym::Comma),
+        Tok::Ident(_) => p.at(1).tok is Tok::Sym(Sym::LParen | Sym::LBrace | Sym::ColonColon),
+        _ => false,
+    }
 }
 
 pub fn param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {

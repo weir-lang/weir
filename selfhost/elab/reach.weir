@@ -17,6 +17,8 @@ use elab::cx::{Cx};
 use elab::emit::{item_place, order_of};
 use elab::build;
 use elab::fault::{Rule};
+use elab::closure::{bound_twice};
+use elab::hir;
 use elab::hir::{FileId};
 use elab::lose::{Halted, Lose, OneItem};
 use elab::lower;
@@ -485,7 +487,7 @@ fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic
     signature(cx, r, f);
     // Nothing is published of a private one, which a handler's clause of its file may call.
     let private = r.bodies is Bodies::Of(_) && !sig.public && !cx.scopes.module(sig.file).std;
-    if r.stands(sig.file) && !private { return };
+    if r.stands(sig.file) && !private { return params(cx, r, sig.params) };
     for i in 0..cx.types.caps.at(sig.caps).len() {
         let c = cx.types.caps.at(sig.caps)[i];
         cx.bind_cap(c)
@@ -511,10 +513,18 @@ fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic
     let Some(b) = h.body else { return };
     again(cx, f);
     let b = build::text(cx, b);
+    apart(cx, h.params, b);
     let b = lower::body(cx, b, sig.ret);
     finish(cx, r, from);
     // The rows of a body at fault are cut.
     if !cx.spoiled() { cx.prog.fns.at_mut(f).body = Some(b) }
+}
+
+// Tells of the names that the patterns of parameters `ps`, which body `b` takes apart, share.
+pub fn apart(cx: &mut Cx, ps: Span<hir::Param>, b: hir::Block) with Alloc, Panic {
+    let names: Buf<Name> = Buf::new();
+    for p in rows(&cx.hir.params, ps) { names.push(p.name) };
+    bound_twice(cx, names, b)
 }
 
 // Ends the lowering of the body whose rows are those since `from`: its types settled, then what it

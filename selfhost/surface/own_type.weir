@@ -1,0 +1,95 @@
+// The built-in types whose names a file may give a `struct` or an `enum` of its own (docs/surface.md
+// §7). The grammar reads each as any type's name, with other arguments or none; where the file has no
+// type of the name, it must be written as the built-in one is.
+use std::buf::{Buf};
+use std::string::{String};
+use surface::token::{Syntax, Tok};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+
+// Tells of each built-in type of `t`, the tree of the file `src`, that is not written as it is and
+// that no type of the file's own hides.
+pub fn misformed(t: &Tree, src: &[u8]) with Alloc, Panic, Syntax {
+    let own: Option<Buf<Word>> = None;
+    for k in 0..t.len() {
+        let i = Id(u32::try_from(k).expect("a file has fewer than 2^32 rows"));
+        if !t.is(i, Kind::Ty) { continue };
+        let names = t.tokens(i);
+        let Some(Tok::Ident(w)) = names.next().and_then(|n| t.tok(n)) else { continue };
+        if !w.is_hidable() { continue };
+        // `m::Mutex` is of another module.
+        if names.any(|n| t.tok(n) is Some(Tok::Ident(_))) { continue };
+        let Some(form) = asked(t, i, w) else { continue };
+        let hidden = own.take() ?? hidden(t, src);
+        if !hidden.contains(&w) {
+            let msg = String::from_fmt(
+                f"the built-in type `{w.text()}` is written `{form}`; a `struct` or `enum` of the file named so hides it",
+            );
+            error(t.lo(i), t.hi(i), msg.as_bytes(), None)
+        };
+        own = Some(hidden)
+    }
+}
+
+// How the built-in type `w` is written, where type `i` is not.
+fn asked(t: &Tree, i: Id, w: Word) -> Option<String> with Alloc, Panic {
+    let args = t.child(i, Kind::TArgs);
+    let (given, kind) = (0, false);
+    if let Some(l) = args {
+        given = t.nodes(l).count();
+        kind = t.tokens(l).any(
+            |k| if let Some(Tok::Kw(w)) = t.tok(k) { w.is_control_kind() } else { false },
+        )
+    };
+    let name = w.text();
+    let one = match w {
+        Word::Arena | Word::Fd | Word::Mem | Word::Unit | Word::Waker if args.is_some() => {
+            return Some(String::from_str(name))
+        },
+        Word::ContType | Word::Queue | Word::Slots if given != 1 || !kind => {
+            return Some(String::from_fmt(f"{name}<T, once>"))
+        },
+        Word::Arc | Word::Gen | Word::Ptr | Word::Rc | Word::Ref => true,
+        Word::Atomic | Word::Mutex => true,
+        _ => false,
+    };
+    if one && given != 1 { return Some(String::from_fmt(f"{name}<T>")) };
+    let regional = w is Word::Arc | Word::Gen | Word::Mem | Word::Ptr | Word::Rc | Word::Ref;
+    if regional || t.child(i, Kind::Region).is_none() { return None };
+    Some(String::from_fmt(f"{name}` with no `in r"))
+}
+
+// The built-in types' names that the file declares a type of, or imports from a module outside std,
+// whose `#[builtin]` types are the built-in ones.
+fn hidden(t: &Tree, src: &[u8]) -> Buf<Word> with Alloc, Panic {
+    let out: Buf<Word> = Buf::new();
+    for i in t.nodes(t.root()) {
+        match t.kind(i) {
+            Some(Kind::Struct | Kind::Enum) => if let Some((_, w)) = name(t, i) { out.push(w) },
+            Some(Kind::Use) => {
+                let Some(list) = t.child(i, Kind::UseList) else { continue };
+                let Some((first, _)) = name(t, i) else { continue };
+                if t.text(src, first) == b"std" { continue };
+                for c in t.parts(list) {
+                    if let Some(Tok::Ident(w)) = t.tok(c) {
+                        out.push(w)
+                    } else if let Some((_, w)) = name(t, c) {
+                        // `x as y` binds `y`.
+                        out.pop();
+                        out.push(w)
+                    }
+                }
+            },
+            _ => (),
+        }
+    };
+    out.retain(|w| w.is_hidable());
+    out
+}
+
+// The first name among the tokens of node `i`.
+fn name(t: &Tree, i: Id) -> Option<(Id, Word)> with Panic {
+    if t.kind(i).is_none() { return None };
+    for k in t.tokens(i) { if let Some(Tok::Ident(w)) = t.tok(k) { return Some((k, w)) } };
+    None
+}

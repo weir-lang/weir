@@ -15,7 +15,7 @@ use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Expr, ExprId, Pat};
 use elab::lower::{block, block_here, expr, scoped, wanted_form, written};
-use elab::name::{ALLOC, CALL, FN_CORES, FNS, Name, WILD};
+use elab::name::{ALLOC, CALL, FN_CORES, FNS, Fresh, Name, WILD};
 use elab::naming;
 use elab::prog::{CanonBound, Item};
 use elab::resolve::{names};
@@ -39,24 +39,26 @@ pub fn literal(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with
     made(cx, c, want)
 }
 
-// Tells of each name that a parameter's pattern binds and another parameter of `c` has: the body
-// starts with a `let` a pattern, which would hide it.
 fn shared_names(cx: &mut Cx, c: hir::Closure) with Alloc, Panic, Refuse {
     let Expr::Block(b) = cx.hir.get(c.body) else { return };
     let seen: Buf<Name> = Buf::new();
+    for &(q, _) in rows(&cx.hir.binders, c.params) { seen.push(binder(cx, q)) };
+    bound_twice(cx, seen, b)
+}
+
+// Tells of each name that a parameter's pattern binds and another of the parameters `seen` has: the
+// body `b` starts with a `let` a pattern, which would hide it.
+pub fn bound_twice(cx: &mut Cx, seen: Buf<Name>, b: hir::Block) with Alloc, Panic {
     for i in 0..b.stmts.count() {
         let hir::Stmt::LetPat(p, _, init, _) = rows(&cx.hir.stmts, b.stmts)[i] else { return };
         let Expr::Name(of) = cx.hir.get(init) else { return };
-        if !cx.names.text(of).starts_with(b"__arg") { return };
-        if seen.is_empty() {
-            for &(q, _) in rows(&cx.hir.binders, c.params) { seen.push(binder(cx, q)) }
-        };
+        if !(cx.names.made_as(of) is Some((Fresh::Argument, _))) { return };
         let own: Buf<(Name, Place)> = Buf::new();
         names(cx, p, &mut own);
         for &(n, at) in &own {
             if !seen.contains(&n) { continue };
             let n = show::name(cx, n);
-            cx.fault(Rule::Match, at, f"`{n}` is bound by two parameters of one closure")
+            cx.fault(Rule::Match, at, f"`{n}` is bound by two of the parameters")
         };
         for &(n, _) in &own { seen.push(n) }
     }
