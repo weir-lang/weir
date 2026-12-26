@@ -1844,7 +1844,13 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-const-cycle-through-canon** ❌ W-Const: each `const`'s initialiser resolves `canon Eq` to a handler that reads it: at a type it names, through a bound, a nested capability, a derived handler's field
 
+**A-ensure-fact-value-of-canon-with** ✅ R-EnsureFact clause 4: the value of a call that ensures it, answered past the `with` of a canonical handler or of a handler around that, in a payload, an integer or a field
+
 **R-escape-trait-canon-result-beside-param-known** ❌ R-Escape: R-store-trait-canon-result-beside-param with the canonical installation in view, the store in `main`'s block, where `h`'s lent storage gains the borrow and outlives it
+
+**R-footprint-write-by-held-argument** ❌ R-EntryFact × R-Footprint clause 2: `w` hands `s` on in a struct, whose field `set` writes: the call of `w` writes everything of `*s`
+
+**R-footprint-write-through-guarded-value** ❌ R-OverflowFact × R-Footprint clause 2: `grow` writes `s.m` through a borrow of `*s` that an expression under a guard answers, so the call ends the fact on it
 
 **A-forget-finally-capability** ✅ R-Forget clause 2: a handler with a `finally` and no `destruct` is `forget`; its `finally` runs at the `with`'s end all the same
 
@@ -6521,6 +6527,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-abort-guard-closure-with-parameter** ✅ R-OnAbort: an `on_abort` block calls a function with a closure that has a parameter and a captured local of the block
 
+**A-abort-guard-names-closure** ✅ a guard's code binds a closure to another name and calls it
+
 **R-bound-answer-glue-body-never-suspends** ❌ R-Bound: a clause destroys what `resume` answers, so the body's type may have no glue that performs, also where the body performs nothing on the handler
 
 **R-bound-callback-given-a-moving-capability** ❌ R-Bound: a function holds `p`, which stays on its thread, while it calls its callback, which it gives `io`: `io: any` is asked
@@ -6549,11 +6557,15 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-callback-held-by-its-function-in-a-limit** ✅ R-Residual: a `within` block runs a callback parameter that its type holds to the limit, or the limit of the function around it
 
+**R-canon-op-lends-given-state** ❌ R-Loan: a canonical handler's op returns a borrow of the state of the capability it was given, and `g` is performed again while that is held
+
 **R-canonical-cap-hidden** ❌ R-Canonical: the innermost `Sink` in scope is hidden by another capability of its name, so no guard can give it to the consumer
 
 **R-canonical-consumer-of-other-arguments** ❌ W-Type: the consumer of `Pair<Int, Str>` is called as `abort_pair<Int, Str>`, which takes a `Pair<Int, Int>`
 
 **A-closure-assigns-from-inner-closures-borrow** ✅ W-ClosureBorrow: a closure that assigns `n` reads through the borrow another closure answers, a borrow of what `q` points to
+
+**R-closure-borrow-store-past-handle** ❌ W-ClosureBorrow: a closure handed on stores `&x` in the payload of a mutex in an arena, which every copy of the handle reaches after `x` is gone
 
 **R-conform-finally-hands-its-own-op-on** ❌ R-Conform: `finally[c]` calls a function that performs on `c` while it matches on its state and `cancel`s after: an edge to `c` once its delimiter is gone
 
@@ -6687,6 +6699,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-guard-moved-given-a-value-anew** ❌ W-GuardMoved: the guard's only use of `b` is to give it a value anew, and `b` was destroyed before the abort
 
+**R-held-task-handed-in-closure** ❌ R-Escape: a closure handed on gives a function an executor, which spawns a task that owns a box of `a`; `a` is destroyed while the task waits
+
 **R-held-task-strays-told-once-a-capability** ❌ R-Held: a task that throws through `t` in three places, one of them its own `throw`, is told of once, at the first
 
 **R-held-task-throws-in-uncalled-closure** ❌ R-Held: a task handed over inside a closure that nothing calls throws through a `Throw` of the function around it
@@ -6711,13 +6725,25 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-loan-clause-destroys-glue-that-may-suspend** ❌ R-Loan, R-Conform: a `tail` clause of an exclusive handler destroys a value whose glue declares a capability with a `once` op: the declaration counts, though the glue performs nothing on it
 
+**R-loan-guard-first-closure-frozen** ❌ R-Loan: a closure whose body starts with a guarded block borrows `b`, which `r` was repointed to before the closure runs
+
 **A-loan-loop-reborrow-beside-callback** ✅ R-Loan: in a loop, a reborrow of an `&mut` parameter goes to a callee beside a callback parameter, turn after turn: what the callee may keep of the callback, no later turn finds in `*s`
+
+**R-loan-lost-pointer-store** ❌ R-Loan: `&mut k` ends the loan `r` holds, and a store through `r`, which may lead to `h` or `k`, leaves what `h.m` borrows
 
 **R-loan-op-argument-borrows-its-state** ❌ R-Loan: `c.a(c.b())`: the argument borrows the state of `c`, which the clause of `a` may write while it holds the borrow
 
+**R-loan-pool-look-through-ended-borrow** ❌ R-Loan: `gen_live(*p, g)` looks at pool `a` through a borrow that the write to `a` ended
+
 **R-loan-pool-node-owns-an-arena-whose-backing-enters** ❌ R-Loan: `destroy o` ends the node, which ends the arena it owns, whose chunks go back to `t`, whose `free` enters `q` while `r` borrows its state
 
+**R-loan-rc-literal-holds** ❌ R-Loan: a struct literal placed by `rc`, whose first field borrows nothing, holds `&mut n`, and `n` is written while the cell is read
+
+**R-loan-swap-one-place** ❌ R-Loan: `swap(q, q)` hands on one place as two
+
 **R-loan-tracked-value-owns-an-arena-whose-backing-enters** ❌ R-Loan: as R-loan-pool-node-owns-an-arena-whose-backing-enters, of a value on the destructor list of a tracked arena
+
+**R-loan-with-answer-owner-backing** ❌ R-Loan: an arena that a `with` answers is destroyed while `w` borrows `x`, which the clause of its backing `h` writes
 
 **R-loan-write-after-a-call-that-never-returns** ❌ R-Loan: `a` is written while `b` borrows it, after a `let` whose value is `p.panic(…)`: code past a call that never returns is judged as if it ran
 
@@ -6763,6 +6789,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-pool-glue-boxes-outside-as-it-ends** ✅ R-Region: the glue that destroying a pool runs boxes a value on the heap and gives it to a handler: the box outlives the pool
 
+**R-region-tracked-moved-holds** ❌ R-Escape: a tracked arena is moved, by `t = t` and as a block's value, past the end of a local that a value in it borrows
+
 **R-residual-block-hands-on-a-callback** ❌ R-Residual: a `within` block hands its function's callback parameter to an op whose clause runs it
 
 **R-residual-block-hands-over-a-task** ❌ R-Residual: a `within` block without the foreign atom spawns a task that makes a foreign call
@@ -6791,13 +6819,19 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-store-finally-borrow-of-own-field** ❌ R-Store: `finally` stores a borrow of one field of its handler's state in another
 
+**R-store-lock-callback-aborts-past-guard** ❌ R-Escape: a lock's callback stores a borrow of `x` in `p` and aborts through a guard to a `with` around, after which `p` is read
+
 **A-store-through-mut-a-call-answers** ✅ R-Store: a borrow is stored through the `&mut` that a call answers, which points into what the caller lent it: `*slot(&mut *b) = m` lands in `*b`, as `*b.d = m` does
+
+**R-store-through-owned-operand** ❌ R-Loan: a function given a box of `&mut s` puts `&mut o` in `s`, which is then used after `&o.x`
 
 **A-task-captures-in-inner-block** ✅ R-Held: a task handed over in the `with` of a block captures a borrow and a number of the block, and the block then boxes its value
 
 **A-task-suspends-in-a-limit-with-no-edges** ✅ R-Residual: a `within` block whose limit admits no edge hands an executor a task that parks: a task's edges are its executor's, only its names and ground the block's
 
 **A-task-value-kept-across-yield-in-nested-loop** ✅ R-Held: tasks run a function that keeps seventeen values over two nested loops with a suspension in the inner one, where one grows by a field of an array element
+
+**A-tracked-peer-borrow-glue-blind-bound** ✅ trace one, root: A-tracked-peer-borrow-glue-blind with the value bound by a `let` before it is placed
 
 **R-tracked-peer-set-by-a-lock-in-a-loop** ❌ R-Escape, R-RegionRef, R-Store: in a loop, a lock's callback puts a borrow of a tracked region's storage in a node of that region, whose glue reads it, and one of a local in the payload of an `Arc`
 
@@ -14277,6 +14311,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-entry-core-wrapping-paren-rhs** ❌ R-EntryFact: as R-entry-core-wrapping-paren with only the right operand parenthesised, `need(p.n -% (1usize), p.n)`: the operation's text holds its parentheses whole, so the machine-applicable edit writes `sub_proved(p.n, 1usize)` over it
 
+**R-entry-fact-abort-of-handed-closure** ❌ R-EntryFact: a closure handed on aborts to the `with`, past which `x` is what it was at the abort
+
 **A-entry-fact-after-writer** ✅ R-EntryFact: an argument evaluated after the last argument whose evaluation may write stands for its term where it begins, as after `let` statements binding the earlier ones; a literal, a negative one included, or a `const` stands anywhere (decision 12440)
 
 **R-entry-fact-after-writer-own** ❌ R-EntryFact: an argument evaluated after an argument that writes its own place stands for no term the facts before the writer gave: `set(&mut j)` sets `j` to 9 before `j` is read (decision 12440)
@@ -14299,6 +14335,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-entry-fact-clause-writes-behind-lent** ❌ R-EntryFact: a call given a capability that lends a handle writes the node behind it
 
+**R-entry-fact-closure-body-outer** ❌ R-EntryFact: no fact of the code around a closure holds where its body starts: `i` is 0 where `g` is made and first called, and 9 at its second call
+
 **R-entry-fact-closure-given-cap** ❌ R-EntryFact: a closure given a capability writes what its clause writes
 
 **R-entry-fact-closure-made-before-test** ❌ R-EntryFact, R-OverflowFact: a closure made before the test writes the field through its pointer when a callee calls it
@@ -14306,6 +14344,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **R-entry-fact-conditional-arg-upper** ❌ R-EntryFact: `if a < 10 { a } else { 10 }` passed for `n` in `requires i < n` stands for its lower bounds, and it has none
 
 **A-entry-fact-cycle-requires** ✅ R-EntryFact: a recursive walk with `requires i < a.len` declared: the recursive call entails it under its `if`, and `main`'s call by its constants
+
+**R-entry-fact-field-set-from-match** ❌ R-EntryFact: a view stored from a `match` has the length of the arm's, of which no fact here speaks
 
 **A-entry-fact-instance-writes-after** ✅ R-EntryFact
 
@@ -14336,6 +14376,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **A-entry-fact-variant-arg** ✅ R-EntryFact: a variant or struct literal argument whose values are inert is inert
 
 **R-entry-fact-variant-arg-writes** ❌ R-EntryFact: a variant literal argument holding a call that writes the field the entry fact names is not inert
+
+**R-entry-fact-write-through-loops-value** ❌ R-EntryFact: a borrow that a loop's `break` answers writes what it was taken of
 
 **R-entry-fact-writer-names-nothing** ❌ R-EntryFact: the last argument whose evaluation writes stands for no term, not even the result its callee's `ensures` bounds, so `below(set(&mut j))` is refused where `let t = set(&mut j); below(t)` is not, and a proved built-in's operand alike (decision 12440)
 
