@@ -1,5 +1,5 @@
-// What storage comes to hold by what the unit does (docs/core.md R-Store clauses 1, 3, 4 and 14): a store
-// past a borrow or a handle, what code that is called may store where its operands and capabilities
+// What storage comes to hold by what the unit does (docs/core.md R-Store clauses 1, 3, 4, 14 and 17): a
+// store past a borrow or a handle, what code that is called may store where its operands and capabilities
 // lead, and the tasks an instance is handed. check::nodes keeps it, check::escape judges it.
 use std::buf::{Buf};
 use ast::{Mutability, RegionClass};
@@ -8,7 +8,7 @@ use check::canon::{is_trait, mentions};
 use check::cx::{Cx, Source};
 use check::decl;
 use check::decl::{ALL, EffectAt, Held, Item};
-use check::entering::{reached};
+use check::entering::{all_reached, lent_by, reached};
 use check::deferred;
 use check::feet;
 use check::holds::{borrowed, may_be, may_borrow, pointees, positions};
@@ -49,7 +49,7 @@ pub struct Gain {
 }
 
 // What storage gains by `act`: a store past a borrow or a handle, and what code that is called may
-// store (R-Store clauses 1, 3, 4 and 14).
+// store (R-Store clauses 1, 3, 4, 14 and 17).
 pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Alloc, Panic {
     let out: Buf<Gain> = Buf::new();
     match act {
@@ -90,13 +90,122 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
                     );
                     let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
                     put_by(cx, s, f, c, line, &mut out);
+                    let to = values(cx, s, &vs);
+                    clauses_store(cx, s, &to, &caps, line, &mut out);
                     handed_out(cx, s, &vs, &caps, line, &mut out);
                     handed_on(cx, s, &caps, &of, line, &mut out)
+                },
+                Unseen(_) => {
+                    let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
+                    let to = values(cx, s, &vs);
+                    clauses_store(cx, s, &to, &caps, line, &mut out)
                 },
                 _ => (),
             }
         },
+        Installs(i, vs) => {
+            let caps = Buf::from_slice(rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given));
+            let to = values(cx, s, &listed(cx, vs));
+            clauses_store(cx, s, &to, &caps, line, &mut out)
+        },
+        // The glue has the value that it ends.
+        Ends(l, caps) => {
+            let to: Buf<Lands> = Buf::new();
+            let found = s.reach(cx, Node::Local(l));
+            to.push(Lands { ty: cx.local_of(l).ty, found, keeper: None });
+            let caps = Buf::from_slice(rows(&cx.here.trace.deps, caps));
+            clauses_store(cx, s, &to, &caps, line, &mut out)
+        },
         _ => (),
+    };
+    out
+}
+
+// Where code that has a value of type `ty`, which reaches `found`, may store.
+struct Lands {
+    ty: TyId,
+    found: Buf<Origin>,
+    // The handle that the value was borrowed past: what holds that has none of the payload.
+    keeper: Option<TyId>,
+}
+
+// Those of the values `vs`, but of the code among them.
+fn values(cx: &mut Cx, s: &Nodes, vs: &Buf<ValId>) -> Buf<Lands> with Alloc, Panic {
+    let out: Buf<Lands> = Buf::new();
+    for &v in vs {
+        let ty = cx.here.trace.val(v).0;
+        if is_code(cx, v) || !cx.borrows(ty) && !cx.types.has_regions(ty) { continue };
+        let found = s.reach(cx, Node::Val(v));
+        let keeper = if found.is_empty() { None } else { origin::handle_of(cx, v) };
+        out.push(Lands { ty, found, keeper })
+    };
+    out
+}
+
+// Whether an op of instance `i` hands its clause a mutex that may hold a borrow.
+pub fn takes_lock(cx: &mut Cx, i: InstId) -> Bool with Alloc, Panic {
+    let of = cx.here.trace.insts[i.0].of ?? return false;
+    if let Some(&known) = cx.locking.get(&of) { return known };
+    let e = cx.prog.effect(of.effect);
+    let at = cx.prog.inst(&cx.types, e.tparams, of.args);
+    let takes = false;
+    for k in 0..e.ops.count() {
+        let ps = rows(&cx.prog.ops, e.ops)[k].params;
+        for q in 0..ps.count() {
+            let t = cx.types.at(rows(&cx.prog.params, ps)[q].ty, &at);
+            for p in &positions(cx, t).list {
+                takes = takes || p.kind is Lock && cx.borrows(p.ty)
+            }
+        }
+    };
+    cx.locking.insert(of, takes);
+    takes
+}
+
+// Code that has `caps` and what `to` says may run their clauses and those of the instances these were given:
+// one whose op takes a mutex may store there what its handler's fields borrow, and what the capabilities that
+// was given lend, whatever hides the mutex from the code between (R-Store clause 17).
+fn clauses_store(
+    cx: &mut Cx,
+    s: &Nodes,
+    to: &Buf<Lands>,
+    caps: &Buf<InstId>,
+    line: u32,
+    out: &mut Buf<Gain>,
+) with Alloc, Panic {
+    for &i in &all_reached(cx, caps) {
+        if !takes_lock(cx, i) { continue };
+        let from = s.of(Node::Inst(i));
+        for &j in &reached(cx, i) {
+            if j == i || !lends_any(cx, j) { continue };
+            for &k in &lent_by(cx, j) { states(cx, k, line, &mut from) };
+            from.extend_from_slice(&s.reach(cx, Node::Inst(j)))
+        };
+        // Those it was given no field of it borrows.
+        from.retain(|o| !(o.node is Node::Inst(_)));
+        if from.is_empty() { continue };
+        for x in to { stores_in(cx, x, &from, Only::Locks, line, out) };
+        for &c in caps {
+            if c == i { continue };
+            for t in &field_types(cx, c) {
+                let x = Lands { ty: *t, found: s.reach(cx, Node::Inst(c)), keeper: None };
+                stores_in(cx, &x, &from, Only::Locks, line, out)
+            }
+        }
+    }
+}
+
+// The types of the values that instance `i` was made of, where a `with` here made it.
+fn field_types(cx: &Cx, i: InstId) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    if !(cx.here.trace.insts[i.0].from is Source::Installed(_)) { return out };
+    for r in &cx.here.trace.rows {
+        let Installs(j, vs) = r.act else { continue };
+        if j != i { continue };
+        for &v in rows(&cx.here.trace.lists, vs) {
+            if v != NONE { out.push(cx.here.trace.val(v).0) }
+        };
+        break
     };
     out
 }
@@ -268,7 +377,7 @@ fn performed(
             out.push(Gain { to: Node::Tasks(i), ty: ERROR, of, line, handle: None });
             if let Some(k) = call { deferred::strayed(cx, s, i, k, v, out) }
         } else if at.from is Source::Installed(_) {
-            spread(cx, s, v, &fields, may_lock(cx, i), line, out)
+            spread(cx, s, v, &fields, false, line, out)
         } else if !is_trait(cx, of.effect) {
             // It may lend its state there.
             let state = Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) };
@@ -289,6 +398,8 @@ fn performed(
     );
     if crosses { kept = if kept != 0 { ALL.whole } else { 0 } };
     if kept != 0 { kept_by(cx, s, &listed(cx, args), (kept, None), true, line, out) };
+    let to = values(cx, s, &listed(cx, args));
+    clauses_store(cx, s, &to, &Buf::from_slice(&[i]), line, out);
     // Its clause hands on what it has to the instances it is given.
     for &v in &listed(cx, args) {
         if !is_code(cx, v) { fields.extend_from_slice(&s.reach(cx, Node::Val(v))) }
@@ -594,7 +705,6 @@ fn put_by(
     out: &mut Buf<Gain>,
 ) with Alloc, Panic {
     let puts = if let Some(d) = cx.feet.did(f) { d.puts.clone() } else { return };
-    if let Some(d) = cx.feet.did(f) { puts.extend_from_slice(&d.hidden) };
     for &(j, k) in &puts {
         let v = rows(&cx.here.trace.lists, c.args).get(usize::from(j)).copied() ?? continue;
         let i = rows(&cx.here.trace.deps, c.caps).get(usize::from(k)).copied() ?? continue;
@@ -637,11 +747,37 @@ fn spread(
     // The `unsafe` code of what holds raw storage stores as the mutex beside that tells (R-UnsafeScope
     // clause 4).
     let locks = locks || holds_raw(cx, cx.types.stripped(t));
-    // The holder of the handle that it was borrowed past has none of the payload.
     let keeper = if found.is_empty() { None } else { origin::handle_of(cx, v) };
+    let to = Lands { ty: t, found, keeper };
+    stores_in(cx, &to, from, if locks { Only::None } else { Only::Muts }, line, out)
+}
+
+// Which storage a store lands in: where `&mut`s lead, what mutexes hold, or both.
+enum Only: forget copy {
+    Muts,
+    Locks,
+    None,
+}
+
+// `from` may be stored in what `to` leads to of `only`.
+fn stores_in(
+    cx: &mut Cx,
+    to: &Lands,
+    from: &Buf<Origin>,
+    only: Only,
+    line: u32,
+    out: &mut Buf<Gain>,
+) with Alloc, Panic {
+    let (t, keeper) = (to.ty, to.keeper);
+    let found = Buf::from_slice(&to.found);
     found.retain(|o| o.own || Some(o.ty) != keeper);
     for p in &positions(cx, t).list {
-        if p.kind is Cell || p.kind is Lock && !locks || !cx.borrows(p.ty) { continue };
+        let skips = match p.kind {
+            Cell => true,
+            Lock => only is Only::Muts,
+            Mut => only is Only::Locks,
+        };
+        if skips || !cx.borrows(p.ty) { continue };
         for &o in &found {
             if o.ended.is_some() || !is_storage(o.node) { continue };
             // A payload behind a handle is in the handle's region.
@@ -682,7 +818,7 @@ fn spread(
         if p.kind is Lock {
             past(cx, t, p.ty, from, line, true, out);
             // Or where it was borrowed past one.
-            let h = origin::handle_of(cx, v) ?? continue;
+            let h = keeper ?? continue;
             let r = match cx.ty(h) {
                 Rc(_, r, _) | Ref(r, _) | Gen(r, _) => r,
                 _ => continue,

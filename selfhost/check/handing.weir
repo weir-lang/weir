@@ -7,17 +7,18 @@ use std::id::{BitSet};
 use ast::{Mutability, RegionClass};
 use builtin::{Array, Op, Raw};
 use check::again;
-use check::canon::{answers_held, is_trait};
+use check::canon::{answers_held};
 use check::drawn;
 use check::cx::{Cx, LocalId, OfCaps, Self_, Source};
 use check::decl;
 use check::decl::{ALL, FnId, Lends, Param, Shape};
 use check::deferred;
 use check::entering::{Entry, backed, backings, entered, enters, given, held_by_clause, lenders, lent_by};
-use check::entering::{borrowers, hands_closure, left, lends_into, locks_within, reached, supplied, supplied_closure};
+use check::entering::{all_reached, borrowers, hands_closure, left, lends_into, locks_within};
+use check::entering::{reached, supplied, supplied_closure};
 use check::entering::{held_by_holder, place, runs_code, supplies, through};
 use check::excl;
-use check::excl::{At, Site, Spot, Taken, only, param_at};
+use check::excl::{At, Site, Spot, Taken, only};
 use check::feet;
 use check::into;
 use check::kind::{Owns};
@@ -213,6 +214,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     if let Op(i, op) = c.what {
         held_by_clause(cx, r, i, op, &vs, e);
         puts(cx, r, i, op, &args);
+        clauses_store(cx, r, &handed_over(&args), &Buf::from_slice(&[i]));
         tasks(cx, r, i, op, &vs, c.from);
         let caps = Buf::from_slice(rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given));
         let d = r.dep(inst(i));
@@ -226,6 +228,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
         for a in &args { given.union_with(&a.reach) };
         let below: Buf<Held> = Buf::new();
         for a in &args { if let Some(h) = a.kept { below.push(h) } };
+        clauses_store(cx, r, &handed_over(&args), &caps);
         let before = borrowers(cx, r, &caps);
         hands_on(cx, r, &caps, &given, &below);
         left(cx, r, &before, e);
@@ -242,6 +245,10 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     if let Closure(b) = c.what {
         let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
         supplied_closure(cx, r, usize::from(b), &caps, &vs, e)
+    };
+    if let Unseen(_) = c.what {
+        let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
+        clauses_store(cx, r, &handed_over(&args), &caps)
     };
     for &v in &vs, j in 0.. {
         if v == NONE { continue };
@@ -302,6 +309,7 @@ pub fn raises(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, args: Span<ValId>, 
     uses(cx, r, &vs, e.line);
     let en = entered(cx, r, &c, &vs);
     enters(cx, r, &en, &vs, e);
+    clauses_store(cx, r, &handed_over(&args), &Buf::from_slice(&[i]));
     held_by_clause(cx, r, i, op, &vs, e)
 }
 
@@ -1185,49 +1193,55 @@ fn puts(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, args: &Buf<Arg>) with All
     let of = cx.here.trace.insts[i.0].of ?? return;
     let o = cx.prog.op(of.effect, op) ?? return;
     for a in args {
-        put_past(cx, r, a, i);
         let u = put_place(cx, a) ?? continue;
         let by = lenders(cx, i, o, u, true);
         put_by(cx, r, a, u, &by, i)
     }
 }
 
-// A clause of `i`, handed `a`, may lock a mutex that leads to and put what its fields borrow in there: one
-// whose type this code sees, or for its caller to find, one that is of a type parameter's value.
-fn put_past(cx: &mut Cx, r: &mut Run, a: &Arg, i: InstId) with Alloc, Panic {
-    if a.v == NONE || cx.ty(a.ty) is Fn(_) { return };
-    let is: Buf<u32> = Buf::new();
-    let locks = false;
-    let hs: Buf<Held> = Buf::new();
-    for &j in &reached(cx, i) {
-        let at = cx.here.trace.insts[usize::from(j.0)];
-        let of = at.of ?? continue;
-        // What makes the lock stores nothing itself.
-        if cx.prog.effect(of.effect).name == name::LOCK {
-            locks = j != i;
-            continue
-        };
-        if is_trait(cx, of.effect) { continue };
-        // One whose effect names no type parameter knows no value of one.
-        let knows = cx.types.tys(of.args).iter().any(|t| cx.types.has_params(*t));
-        if knows && let Source::Param(k) = at.from { is.push(k) };
-        let d = r.dep(inst(j));
-        hs.extend_from_slice(&all(&r.u.reach(&r.u.live(d))))
+// What the operands `args` reach, but for the code among them, which is stored in nothing.
+fn handed_over(args: &Buf<Arg>) -> BitSet<Dep> with Alloc {
+    let out: BitSet<Dep> = BitSet::new();
+    for a in args {
+        if a.v != NONE && a.code.is_none() {
+            out.union_with(&a.reach);
+        }
     };
-    if is.is_empty() && (!locks || hs.is_empty()) { return };
-    for d in &a.reach {
-        for &t in &types_at(cx, r, d) {
-            if !cx.borrows(t) { continue };
-            let at = positions(cx, t);
-            if at.opaque && let Some(l) = r.u.param_of(d) && cx.here.trace.params.contains(&l) {
-                for &k in &is {
-                    let g = (number(param_at(cx, l)), k);
-                    if !r.u.hidden.contains(&g) { r.u.hidden.push(g) }
-                }
+    out
+}
+
+// Code that has `caps` and what reaches `there` may run their clauses and those of the instances these were
+// given: one whose op takes a mutex may store in each there what its handler's fields borrow, and what the
+// capabilities that was given lend (R-Store clause 17).
+fn clauses_store(cx: &mut Cx, r: &mut Run, there: &BitSet<Dep>, caps: &Buf<InstId>) with
+    Alloc,
+    Panic,
+{
+    for &i in &all_reached(cx, caps) {
+        if !gain::takes_lock(cx, i) { continue };
+        let hs = r.behind(i);
+        for &j in &reached(cx, i) {
+            if j == i || !gain::lends_any(cx, j) { continue };
+            for &k in &lent_by(cx, j) {
+                hs.insert(r.state(cx, k));
             };
-            if !locks && is.is_empty() { continue };
-            for p in &at.list {
-                if p.kind is Lock && cx.borrows(p.ty) { lands(cx, r, &only(d), Some(p.ty), &hs) }
+            hs.union_with(&r.behind(j));
+        };
+        if hs.is_empty() { continue };
+        let to = there.clone();
+        for &c in caps {
+            if c != i {
+                to.union_with(&r.behind(c));
+            }
+        };
+        for d in &to {
+            for &t in &types_at(cx, r, d) {
+                if !cx.borrows(t) { continue };
+                for p in &positions(cx, t).list {
+                    if p.kind is Lock && cx.borrows(p.ty) {
+                        lands(cx, r, &only(d), Some(p.ty), &all(&hs))
+                    }
+                }
             }
         }
     }
@@ -1238,28 +1252,14 @@ fn put_past(cx: &mut Cx, r: &mut Run, a: &Arg, i: InstId) with Alloc, Panic {
 pub fn left_there(cx: &mut Cx, r: &mut Run, i: usize) with Alloc, Panic {
     let c = cx.here.trace.calls[i];
     let Fn(f) = c.what else { return };
-    let (puts, hidden) = if let Some(d) = cx.feet.did(f) {
-        (d.puts.clone(), d.hidden.clone())
-    } else {
-        return
-    };
-    if puts.is_empty() && hidden.is_empty() { return };
+    let puts = if let Some(d) = cx.feet.did(f) { d.puts.clone() } else { return };
+    if puts.is_empty() { return };
     let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
     let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
     let args = operands(cx, r, &vs);
-    for &(j, k) in &hidden {
-        let a = args.as_slice().get(usize::from(j)) ?? continue;
-        let i = caps.as_slice().get(usize::from(k)).copied() ?? continue;
-        put_past(cx, r, a, i);
-        // Whose state is a parameter's is for the caller to see too.
-        if cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_) {
-            if let Some(u) = put_place(cx, a) { put_by(cx, r, a, u, &reached(cx, i), i) }
-        }
-    };
     for &(j, k) in &puts {
         let a = args.as_slice().get(usize::from(j)) ?? continue;
         let i = caps.as_slice().get(usize::from(k)).copied() ?? continue;
-        put_past(cx, r, a, i);
         let u = put_place(cx, a) ?? continue;
         // The callee did not see its handler, whose clauses may lend what they are given.
         let by = reached(cx, i);
@@ -1325,9 +1325,8 @@ fn hands_on(cx: &mut Cx, r: &mut Run, caps: &Buf<InstId>, given: &BitSet<Dep>, b
             }
         };
         // What a field borrows is lent as it is, and no state's.
-        let d = r.dep(inst(i));
         let there = r.u.reach(&own);
-        there.union_with(&r.u.reach(&r.u.live(d)));
+        there.union_with(&r.behind(i));
         for &t in &to {
             let hs = all(&of);
             hs.extend_from_slice(below);
@@ -1713,6 +1712,7 @@ pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) wi
     let caps = Buf::from_slice(rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given));
     let args = operands(cx, r, &vs);
     meets(cx, r, &args, &caps, e.line);
+    clauses_store(cx, r, &handed_over(&args), &caps);
     for &j in &caps {
         let d = r.dep(inst(j));
         let hs = r.u.of(d);
@@ -1863,6 +1863,7 @@ pub fn destroys(cx: &mut Cx, r: &mut Run, l: LocalId, caps: Span<InstId>, e: End
         r.u.writes(cx, &by, &to, &keep, e)
     };
     let caps = Buf::from_slice(rows(&cx.here.trace.deps, caps));
+    clauses_store(cx, r, &r.u.reach(&r.u.live(d)), &caps);
     let en = Entry::of(&caps);
     let of = r.u.live(d);
     backings(cx, r, &of, &mut en);
