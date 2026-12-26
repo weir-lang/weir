@@ -570,13 +570,30 @@ impl Gen {
     }
 
     fn int(&mut self) with Random, Alloc, Panic {
-        match under(11) {
-            0 | 1 if self.deep < 4 => {
+        match under(14) {
+            0 | 1 | 11 if self.deep < 4 => {
+                let k = under(6);
+                // Core W has a function for each of the last three.
+                let call = 3 <= k && !self.surface;
+                if call { self.say(["bit_and", "bit_or", "bit_xor"][k - 3]) };
                 self.say("(");
                 self.value(INT);
-                self.say(if coin() { " +% " } else { " *% " });
+                self.say(
+                    if call { ", " } else { [" +% ", " *% ", " -% ", " & ", " | ", " ^ "][k] },
+                );
                 self.value(INT);
                 self.say(")")
+            },
+            // Through a narrower number and back.
+            12 if self.deep < 4 && !self.surface => {
+                let t = ["u8", "i8", "u16", "i16", "u32", "i32", "u64"][under(7)];
+                self.say("wrap<");
+                self.say(t);
+                self.say(", Int>(wrap<Int, ");
+                self.say(t);
+                self.say(">(");
+                self.value(INT);
+                self.say("))")
             },
             2 if self.deep < 4 => {
                 // One of two, each from the same state: neither moves anything.
@@ -650,13 +667,41 @@ impl Gen {
     }
 
     fn truth(&mut self) with Random, Alloc, Panic {
-        match under(4) {
-            0 if self.deep < 4 => {
+        match under(6) {
+            0 | 1 if self.deep < 4 => {
+                let not = chance(0.3);
+                if not { self.say(if self.surface { "!(" } else { "(if " }) };
                 self.value(INT);
-                self.say(" < ");
-                self.value(INT)
+                self.say(
+                    [" < ", " <= ", " > ", " >= ", " == ", " != "][under(
+                        if self.surface { 6 } else { 5 },
+                    )],
+                );
+                self.value(INT);
+                if not { self.say(if self.surface { ")" } else { " { false } else { true })" }) }
             },
-            1 => self.say("true"),
+            2 if self.deep < 3 => {
+                let and = coin();
+                self.say(if self.surface { "(" } else { "(if " });
+                self.value(BOOL);
+                // Core W has neither but as an `if`.
+                self.say(match (self.surface, and) {
+                    (true, true) => " && ",
+                    (true, false) => " || ",
+                    (false, true) => " { ",
+                    (false, false) => " { true } else { ",
+                });
+                // It may not be run: what it moves is moved on one path alone.
+                let fixed = replace(&mut self.fixed, self.vars.len());
+                self.value(BOOL);
+                self.fixed = fixed;
+                self.say(match (self.surface, and) {
+                    (true, _) => ")",
+                    (false, true) => " } else { false })",
+                    (false, false) => " })",
+                })
+            },
+            3 => self.say("true"),
             _ => self.say("coin()"),
         }
     }

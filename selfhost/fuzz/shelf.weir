@@ -4,11 +4,14 @@ use std::fs::{Fs, named};
 use std::map::{HashMap};
 use ast::{Program};
 use elab::cx::{Cx};
+use diag::{Severity};
+use elab::alone::{Judged, alone};
 use elab::emit::{emit};
 use elab::load::{Source};
-use elab::lose::{Every};
+use elab::lose::{Lose};
 use elab::program::{elaborate};
 use many::{Alone};
+use place::{Sources};
 use refuse::{Refuse};
 
 // The files of std, each by its path from the directory that has `std/`.
@@ -49,29 +52,72 @@ handler Held(shelf: &Shelf, text: &[u8]) for Source with Alloc {
     }
 }
 
-handler Lacks for Refuse -> Result<Program, Buf<(u32, u32)>> with Alloc {
+handler Lacks for Refuse -> Bool {
     fn outside(_what, _unit) {}
     fn stop() {
-        Err(Buf::new())
+        false
     }
 }
 
-// The Core W of the program written in `text`; or where its faults are, a file and a byte each: the
-// text's own is 0. None of them where the elaborator has not a form it has.
-pub fn elaborated(text: &[u8], shelf: &Shelf) -> Result<Program, Buf<(u32, u32)>> with
+// Which items are left out: what is wrong with them no rule of the elaborator's tells.
+handler Loses(to: &mut Buf<Buf<u8>>) for Lose with Alloc {
+    fallible fn lose(unit) {
+        self.to.push(Buf::from_slice(unit))
+    }
+    fallible fn poll() {}
+}
+
+// The Core W of the program written in `text`, and the files its places are in; `None` where the elaborator finds a fault in it, or
+// leaves an item out.
+pub fn elaborated(text: &[u8], shelf: &Shelf) -> Option<(Program, Sources)> with
     Lock portable,
     Alloc {alloc: tail} portable,
     Panic portable,
 {
-    with Lacks;
-    with Held(shelf, text);
-    with Every;
-    with Alone;
-    let cx = Cx::new();
-    let Some(r) = elaborate(&mut cx, ENTRY) else {
-        let at: Buf<(u32, u32)> = Buf::new();
-        for d in &cx.faults { at.push((d.at.file, d.at.lo)) };
-        return Err(at)
+    let (out, lost): (Option<(Program, Sources)>, Buf<Buf<u8>>) = (None, Buf::new());
+    with Lacks {
+        with Held(shelf, text);
+        with Loses(&mut lost);
+        with Alone;
+        let cx = Cx::new();
+        if let Some(r) = elaborate(&mut cx, ENTRY) {
+            let p = emit(&mut cx, &r);
+            out = Some((p, replace(&mut cx.hir.sources, Sources::new())))
+        };
+        true
     };
-    Ok(emit(&mut cx, &r))
+    if lost.is_empty() { out } else { None }
+}
+
+// A text of the surface by itself: std's items stand by what they declare and publish.
+pub struct Read {
+    // `None` where nothing is left of it.
+    pub judged: Option<Judged>,
+    // Where its faults are, a file and a byte each: the text's own is 0.
+    pub at: Buf<(u32, u32)>,
+    // The items left out for a fault that no rule here tells.
+    pub lost: Buf<Buf<u8>>,
+}
+
+impl Read {
+    // `None` where the elaborator has not a form that `text` has.
+    pub fn of(text: &[u8], shelf: &Shelf) -> Option<Read> with
+        Lock portable,
+        Alloc {alloc: tail} portable,
+        Panic portable,
+    {
+        let (cx, lost) = (Cx::new(), Buf::new());
+        let judged: Option<Judged> = None;
+        let went = with Lacks {
+            with Held(shelf, text);
+            with Loses(&mut lost);
+            with Alone;
+            judged = alone(&mut cx, ENTRY);
+            true
+        };
+        if !went { return None };
+        let at: Buf<(u32, u32)> = Buf::new();
+        for d in &cx.faults { if d.severity is Severity::Error { at.push((d.at.file, d.at.lo)) } };
+        Some(Read { judged, at, lost })
+    }
 }

@@ -163,9 +163,7 @@ fn names(t: &Toks, s: &Shape, i: Item, at: usize) -> Names with Alloc, Panic {
             } else if t.is(k + 1, ":") && !t.is_pair(k + 1, "::") {
                 if before is b"[" | b"," && in_square(t, s, k) {
                     out.caps.push(k)
-                } else if before is b"(" | b"," | b"|" | b"mut"
-                    && !(i.kind is ItemKind::Handler && k < head(t, s, i))
-                {
+                } else if s.is_param(t, k) && !(i.kind is ItemKind::Handler && k < head(t, s, i)) {
                     out.values.push(k)
                 }
             } else if before is b"(" | b"," && in_pattern(t, s, k) {
@@ -194,12 +192,21 @@ fn binders(t: &Toks, s: &Shape, i: Item) -> Binders with Alloc, Panic {
         {
             out.caps.insert(Buf::from_slice(t.at(k)));
         } else if before is b"let" | b"for" | b"cont"
-            || typed && before is b"(" | b"," | b"|"
+            || typed && s.is_param(t, k)
             || before is b"(" | b"," && in_pattern(t, s, k)
         {
             out.values.insert(Buf::from_slice(t.at(k)));
         }
     };
+    out
+}
+
+// The words that item `i` binds as values and capabilities.
+pub fn bound_words(t: &Toks, s: &Shape, i: Item) -> Buf<Buf<u8>> with Alloc, Panic {
+    let b = binders(t, s, i);
+    let out: Buf<Buf<u8>> = Buf::new();
+    for w in &b.values { out.push(w.clone()) };
+    for w in &b.caps { if !b.values.contains(w) { out.push(w.clone()) } };
     out
 }
 
@@ -232,27 +239,13 @@ fn head(t: &Toks, s: &Shape, i: Item) -> usize with Panic {
     o
 }
 
-// The bracket around token `k`.
-fn around(t: &Toks, s: &Shape, k: usize) -> Option<usize> with Panic {
-    let j = k;
-    while 0 < j {
-        j -= 1;
-        match t.kind(j) {
-            Some(Open) => return Some(j),
-            Some(Close) => j = s.mate[j],
-            _ => (),
-        }
-    };
-    None
-}
-
 fn in_square(t: &Toks, s: &Shape, k: usize) -> Bool with Panic {
-    around(t, s, k).is_some_and(|o| t.is(o, "["))
+    s.around(t, k).is_some_and(|o| t.is(o, "["))
 }
 
 // Whether token `k` is a binder of `V(k, …) =>`.
 fn in_pattern(t: &Toks, s: &Shape, k: usize) -> Bool with Panic {
-    around(t, s, k).is_some_and(|o| t.is(o, "(") && t.is_pair(s.mate[o] + 1, "=>"))
+    s.around(t, k).is_some_and(|o| t.is(o, "(") && t.is_pair(s.mate[o] + 1, "=>"))
 }
 
 // Where in item `i` the word that token `w` is stands, but in declarations and as a field.
@@ -374,7 +367,7 @@ fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Option<Unit> with Ra
                 _ => t.splice(
                     x.lo,
                     x.hi,
-                    &[T("for i__ in 0usize..2usize {"), R(x.lo, hi), T("; };")],
+                    &[T("for i_w in 0usize..2usize {"), R(x.lo, hi), T("; };")],
                 ),
             }
         },
@@ -382,7 +375,7 @@ fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Option<Unit> with Ra
             let x = a_stmt(s)?;
             if is_let(t, x) || s.is_tail(t, x) { return None };
             let hi = end(t, x);
-            t.splice(x.lo, x.hi, &[T("let g__ = || -> Unit {"), R(x.lo, hi), T("; }; g__();")])
+            t.splice(x.lo, x.hi, &[T("let g_w = || -> Unit {"), R(x.lo, hi), T("; }; g_w();")])
         },
         Guard => guard(t, s)?,
         Unwrap => {
@@ -439,7 +432,7 @@ fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Option<Unit> with Ra
                 x.lo,
                 x.hi,
                 &[
-                    T(if coin() { "let o__ = replace(&mut" } else { "replace(&mut" }),
+                    T(if coin() { "let o_w = replace(&mut" } else { "replace(&mut" }),
                     R(x.lo, k),
                     T(","),
                     R(k + 1, hi),
@@ -618,13 +611,13 @@ fn alias(t: &mut Toks, s: &Shape) -> Option<Unit> with Random, Alloc, Panic {
     let place = path(t, k);
     let how = one(&["&", "&mut", "", "&mut *", "&*"])?;
     let through = match how {
-        "" => "z__",
-        _ => if coin() { "*z__" } else { "z__" },
+        "" => "z_w",
+        _ => if coin() { "*z_w" } else { "z_w" },
     };
     t.splice(
         x.lo,
         place.1,
-        &[T("let z__ ="), T(how), R(k, place.1), T(";"), R(x.lo, k), T(through)],
+        &[T("let z_w ="), T(how), R(k, place.1), T(";"), R(x.lo, k), T(through)],
     );
     Some(())
 }

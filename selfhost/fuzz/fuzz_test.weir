@@ -1,0 +1,80 @@
+// The fuzzer on what is known: a program it must accept, one that a rule alone refuses, and changes
+// that say nothing.
+//
+//   weir test --native selfhost/fuzz/fuzz_test.weir
+use std::buf::{Buf};
+use std::rand::{Xoshiro, XoshiroRandom};
+use std::test::{assert, assert_eq};
+use check::report::{Rule};
+use fuzz::batch::{broken, together};
+use fuzz::drawn;
+use fuzz::meta::{Asks, CHANGES, asked, rewritten};
+use fuzz::shrink::{shrink};
+use fuzz::tokens::{Shape, Toks};
+use fuzz::verdict::{Verdict, judged};
+
+const STALE: &[u8] = b"fn main() -> Int { let a = 1; let r = &a; let unread = 7; a = 2; if unread < 8 { *r } else { 0 } }";
+
+const SOUND: &[u8] = b"struct P: forget copy { x: Int } fn f(p: &mut P, n: Int) -> Int { p.x = n; p.x } fn main() -> Int { let p = P { x: 1 }; let q = f(&mut p, 2); let r = &p; q +% r.x }";
+
+fn read(text: &[u8]) -> Toks with Alloc, Panic {
+    let t = Toks::of(text);
+    let s = Shape::of(&t).expect("its shape");
+    assert(t.owned(&s, false), "its names are its own");
+    t
+}
+
+fn written(t: &Toks, nth: Option<usize>) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    t.write(nth, false, &mut out);
+    out
+}
+
+#[test]
+fn a_rule_left_out_is_missed() with Lock, Alloc, Panic, Fatal {
+    let t = read(STALE);
+    let all = [written(&t, Some(0)), written(&read(SOUND), Some(1))];
+    let said = together(&all, &[], None, None);
+    assert(said[0] is Some(Verdict::Refused(Rule::Loan, _)), "the loan rule refuses the one");
+    assert(said[1] is Some(Verdict::Clean { .. }), "and the other stands beside it");
+    let found = |t: &Toks| judged(&written(t, None), None, Some(Rule::Loan)) is Verdict::Unsound(_);
+    assert(found(&t), "without the rule a monitor fires");
+    let small = shrink(&t, 400, |t| found(t));
+    assert(small.len() < t.len() && found(&small), "and still does of what is left");
+}
+
+#[test]
+fn neutral_changes_move_no_verdict() with Lock, Alloc, Panic {
+    let made = 0;
+    for text in [STALE, SOUND] {
+        let base = read(text);
+        for n in 0..4 * CHANGES.len() {
+            with XoshiroRandom(Xoshiro::seed(n.wrap::<u64>() + 1));
+            let Some((t, all)) = rewritten(&base, n % CHANGES.len(), false) else { continue };
+            let said = broken(&[written(&base, Some(0)), written(&t, Some(1))], &[], None);
+            let (Some(was), Some(is)) = (&said[0], &said[1]) else { continue };
+            match asked(&all) {
+                Same => assert(was == is, "the same rules are broken"),
+                Still => assert_eq(was.is_empty(), is.is_empty()),
+                // Of the others a verdict may move for the program's own sake.
+                _ => continue,
+            };
+            made += 1
+        }
+    };
+    assert(8 < made, "most have a place in one of the two")
+}
+
+#[test]
+fn a_number_is_always_the_same_program() with Alloc, Panic {
+    for n in 0u64..8 {
+        let drawn = || {
+            with XoshiroRandom(Xoshiro::seed(n));
+            let out: Buf<u8> = Buf::new();
+            drawn::program(n % 2 == 1, &mut out);
+            out
+        };
+        let (a, b) = (drawn(), drawn());
+        assert(a == b && Shape::of(&Toks::of(&a)).is_some(), "it has a shape")
+    }
+}

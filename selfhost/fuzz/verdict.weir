@@ -23,7 +23,7 @@ use interp::trees::{Trees};
 use interp::world::{Nowhere};
 use many::{Alone};
 use parse::{Diag};
-use place::{Place};
+use place::{Sources};
 use refuse::{Refuse};
 use rounds;
 
@@ -49,6 +49,9 @@ pub enum Wrong {
     Checker(Str),
     // Native code says something else than the interpreter: what, and where they part.
     Native(String),
+    // The checker says something else of the program after a change that says nothing to it, or not
+    // what the change asks: its name, what it says, and the rules it was told to break before.
+    Moves(String, String, Buf<usize>),
 }
 
 impl Clone for Wrong = DeriveClone;
@@ -61,6 +64,7 @@ impl Wrong {
             IllFormed(_, _) => "ill-formed",
             Checker(why) => *why,
             Native(_) => "native",
+            Moves(_, _, _) => "moved",
         }
     }
 
@@ -70,6 +74,7 @@ impl Wrong {
             (Fires(a, _, _), Fires(b, _, _)) => a == b,
             (IllFormed(_, _), IllFormed(_, _)) => true,
             (Checker(a), Checker(b)) => a == b,
+            (Moves(_, _, _), Moves(_, _, _)) => true,
             (Native(a), Native(b)) => {
                 let head = |s: &String| s.as_bytes().split(b':').next().map(|x| x.len());
                 head(a) == head(b)
@@ -86,6 +91,7 @@ impl Display for Wrong {
             IllFormed(what, _) => f"ill-formed: {what}".fmt(),
             Checker(why) => f"the checker panics: {why}".fmt(),
             Native(what) => what.fmt(),
+            Moves(change, what, _) => f"change `{change}`: {what}".fmt(),
         }
     }
 }
@@ -142,20 +148,18 @@ pub handler Fell<T> for Panic -> Result<T, Str> {
     }
 }
 
-// The Core W of the program written in `text`, which is of the surface where `std` is there.
-pub fn read(text: &[u8], std: Option<&Shelf>) -> Option<Program> with
+// The Core W of the program written in `text`, which is of the surface where `std` is there, and the
+// files its places are in.
+pub fn read(text: &[u8], std: Option<&Shelf>) -> Option<(Program, Sources)> with
     Lock portable,
     Alloc {alloc: tail} portable,
     Panic portable,
 {
-    if let Some(s) = std {
-        return match elaborated(text, s) {
-            Ok(p) => Some(p),
-            Err(_) => None,
-        }
-    };
-    with Silent;
-    Some(placed(text, 0))
+    if let Some(s) = std { return elaborated(text, s) };
+    let p = with Silent { Some(placed(text, 0)) };
+    let of = Sources::new();
+    of.add(String::from_str("drawn.w"), Buf::from_slice(text), false);
+    Some((p?, of))
 }
 
 // Where place `at` of `p` starts in its text.
@@ -231,7 +235,7 @@ pub fn judged(text: &[u8], std: Option<&Shelf>, blind: Option<Rule>) -> Verdict 
     Fatal terminates quiet,
     Panic quiet portable,
 {
-    let p = read(text, std) ?? return Verdict::Unread;
+    let (p, _) = read(text, std) ?? return Verdict::Unread;
     of(p, blind)
 }
 

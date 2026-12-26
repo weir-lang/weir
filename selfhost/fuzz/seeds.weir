@@ -1,5 +1,6 @@
 // The programs that mutants are made of: the corpus's, each its tokens.
 use std::buf::{Buf};
+use std::bytes::{contains};
 use std::fs::{Fs, named};
 use fuzz::tokens::{Shape, Toks};
 
@@ -9,11 +10,19 @@ pub struct Seed {
     pub toks: Toks,
     // Whether the checker is to refuse it as it stands.
     pub refused: Bool,
+    // Whether a monitor fires on it where it is run unchecked.
+    pub fires: Bool,
 }
 
-// Those of the corpus in directory `at`: `accept/` and `reject/`. One that imports from std, that does
-// not lex, or whose names cannot stand beside another program's is left out.
-pub fn load(at: &[u8]) -> Buf<Seed> with Fs local portable, Sys, Alloc portable, Panic {
+// Those of the corpus in directory `at`: `accept/` and `reject/`, of Core W or of the `surface`. One that
+// does not lex, that imports from std in Core W, or whose names cannot stand beside another program's
+// is left out.
+pub fn load(at: &[u8], surface: Bool) -> Buf<Seed> with
+    Fs local portable,
+    Sys,
+    Alloc portable,
+    Panic,
+{
     let out: Buf<Seed> = Buf::new();
     let (d, rest) = named(at).expect("the corpus's path");
     let d = d.open_dir(rest).expect("the corpus's directory");
@@ -22,13 +31,22 @@ pub fn load(at: &[u8]) -> Buf<Seed> with Fs local portable, Sys, Alloc portable,
         let names = of.names().expect("their names");
         names.sort();
         for n in names.into_iter() {
-            let Some(name) = n.strip_suffix(b".w") else { continue };
+            let Some(name) = n.strip_suffix(if surface { b".weir" } else { b".w" }) else {
+                continue
+            };
             let text = of.read_all(&n).expect("a case");
+            let fires = contains(&text, b"UNCHECKED violation");
             let toks = Toks::of(&text);
             let Some(s) = Shape::of(&toks) else { continue };
+            if surface {
+                toks.imports(&s);
+                s = Shape::of(&toks) ?? continue
+            };
             // What has no `main` is no program.
-            if !s.items.iter().any(|i| toks.is(i.name, "main")) || !toks.owned(&s) { continue };
-            out.push(Seed { name: Buf::from_slice(name), toks, refused })
+            if !s.items.iter().any(|i| toks.is(i.name, "main")) || !toks.owned(&s, surface) {
+                continue
+            };
+            out.push(Seed { name: Buf::from_slice(name), toks, refused, fires })
         }
     };
     out

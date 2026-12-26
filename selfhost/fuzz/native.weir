@@ -2,6 +2,7 @@
 // code run by `native::model`, as it is and made shorter, and the x86-64 instructions of both run by
 // `x86::machine`, a processor written down. All four say what the interpreter's default path says.
 use std::buf::{Buf};
+use std::bytes::{contains};
 use std::result::{catch};
 use std::string::{String};
 use ast::{Program};
@@ -25,7 +26,6 @@ use native::program::{index, lowered};
 use opt::program::{shortened};
 use machine::place::{Plan};
 use machine::program::{Names};
-use place::{Sources};
 use refuse::{Refuse};
 use x86::abi::{REGISTERS};
 use x86::hold::{Cx};
@@ -56,6 +56,20 @@ handler Wrong(mut why: &mut Option<Str>) for Fault {
     }
 }
 
+// What a path tells.
+struct Tale {
+    heard: Buf<u64>,
+    // Whether the last of it is what a panic or a throw says at the root, which the runtime writes
+    // where no program hears it.
+    last: Bool,
+}
+
+impl Tale {
+    fn is(&self, h: &Buf<u64>) -> Bool with Panic {
+        *h == self.heard || self.last && h.as_slice() == &self.heard[..self.heard.len() - 1]
+    }
+}
+
 // The hash of a text that `World::heard` has.
 fn hashed(b: &[u8]) -> u64 {
     let h: u64 = 0xcbf29ce484222325;
@@ -65,7 +79,7 @@ fn hashed(b: &[u8]) -> u64 {
 
 // What the path of `p` whose coins are the bits of `coins` tells, each event's hash, and its value where
 // that is a number; `None` where a limit ends it.
-fn told(p: Program, coins: u64) -> Option<Buf<u64>> with
+fn told(p: Program, coins: u64) -> Option<Tale> with
     Lock portable,
     Alloc {alloc: tail} portable,
     Panic quiet portable,
@@ -85,11 +99,17 @@ fn told(p: Program, coins: u64) -> Option<Buf<u64>> with
             Ok(n) => out.push(n.wrap::<u64>()),
             Err(_) => return None,
         },
-        End::Stopped(Stopped::Halt(_) | Stopped::Fatal(_, _)) => (),
-        End::Unwind(why) => out.push(hashed(why.as_bytes())),
+        // The last that is told is then why.
+        End::Stopped(Stopped::Halt(_) | Stopped::Fatal(_, _)) => {
+            return Some(Tale { last: !out.is_empty(), heard: out })
+        },
+        End::Unwind(why) => {
+            out.push(hashed(why.as_bytes()));
+            return Some(Tale { heard: out, last: true })
+        },
         _ => return None,
     };
-    Some(out)
+    Some(Tale { heard: out, last: false })
 }
 
 // The instructions of `m`, whose symbols are its functions, its texts and its globals.
@@ -100,12 +120,12 @@ fn listed(m: &Mir) -> Listing with Alloc {alloc: tail}, Panic {
     let plan = Plan::new(REGISTERS, false);
     for f in m.funs.iter() {
         {
-            with Scan(f.features);
+            with Scan(f.features, &[]);
             plan.make(m, *f)
         };
         l.begin(plan.labels);
         with Listed(&mut l);
-        function(Cx { m, f: *f, plan: &plan, names: Names { texts, globals }, imports: &[] })
+        function(Cx { m, f, plan: &plan, names: Names { texts, globals }, imports: &[] })
     };
     l
 }
@@ -163,10 +183,16 @@ pub fn held(text: &[u8], std: Option<&Shelf>, coins: u64) -> Held with
     Panic quiet portable,
 {
     let left = |why: Str| Held::Left(String::from_str(why));
-    let p = read(text, std) ?? return left("no program");
+    let (p, of) = read(text, std) ?? return left("no program");
+    // What the platform hears or answers.
+    for w in ["RtFailsafe", "Stdout", "Stderr", "ptr_align_offset", "ptr_addr"] {
+        if contains(text, w.as_bytes()) { return left("a word of the platform's") }
+    };
     with Alone;
     let why: Option<Str> = None;
-    let (idx, types) = index(&mut p, &Sources::new());
+    let (idx, types) = index(&mut p, &of);
+    // A panic of the lowering, which a program that the checker should have refused may bring, ends the
+    // process: it asks for a terminal one.
     let made = with Lacks {
         with Wrong(&mut why);
         let (m, f, _) = lowered(&idx, types, &Options::plain(true));
@@ -176,9 +202,9 @@ pub fn held(text: &[u8], std: Option<&Shelf>, coins: u64) -> Held with
         return Held::Parts(String::from_fmt(f"the mid-level code is wrong: {w}"))
     };
     let Some((m, f)) = made else { return left("a form with no native code") };
-    let paths: Buf<(u64, Buf<u64>)> = Buf::new();
+    let paths: Buf<(u64, Tale)> = Buf::new();
     for c in [0, coins] {
-        let p = read(text, std) ?? return left("no program");
+        let (p, _) = read(text, std) ?? return left("no program");
         if let Some(want) = told(p, c) { paths.push((c, want)) }
     };
     if paths.is_empty() { return left("no outcome that native code prints alike") };
@@ -191,20 +217,20 @@ pub fn held(text: &[u8], std: Option<&Shelf>, coins: u64) -> Held with
         for (c, want) in &paths {
             match as_model(&m, f, *c) {
                 Err(w) => return Held::Left(String::from_fmt(f"the {how}mid-level code: {w}")),
-                Ok(h) => if h != *want {
+                Ok(h) => if !want.is(&h) {
                     return Held::Parts(
                         String::from_fmt(
-                            f"the {how}mid-level code from the interpreter: with coins {*c:x}, {h:?} for {want:?}",
+                            f"the {how}mid-level code from the interpreter: with coins {*c:x}, {h:?} for {want.heard:?}",
                         ),
                     )
                 },
             };
             match as_machine(&m, f, *c) {
                 Err(w) => return Held::Parts(String::from_fmt(f"the {how}instructions: {w}")),
-                Ok(h) => if h != *want {
+                Ok(h) => if !want.is(&h) {
                     return Held::Parts(
                         String::from_fmt(
-                            f"the {how}instructions from the mid-level code: with coins {*c:x}, {h:?} for {want:?}",
+                            f"the {how}instructions from the mid-level code: with coins {*c:x}, {h:?} for {want.heard:?}",
                         ),
                     )
                 },

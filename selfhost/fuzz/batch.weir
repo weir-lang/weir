@@ -4,14 +4,18 @@
 // What the checker says of one does not hang on those beside it, or it is wrong; so whatever is found
 // here is found again of the program alone before it is told.
 use std::buf::{Buf};
+use std::bytes::{is_ascii_alphanumeric, is_ascii_digit};
+use std::cmp::{Ordinal};
+use std::id::{BitSet};
 use std::set::{HashSet};
 use ast::{Item, Program};
 use check::evaluated::{Evaluated};
 use check::program::{check_knowing};
 use check::report::{Report, Rule};
+use elab::alone::{Judged};
 use elab::heads::{Heads};
 use front::{parsed, placed_after};
-use fuzz::shelf::{Shelf, elaborated};
+use fuzz::shelf::{Read, Shelf, elaborated};
 use fuzz::verdict::{Fell, SEARCH, Silent, Verdict, came_to};
 use interp::compile::{compile_tests};
 use interp::explore::{Search, explore};
@@ -22,8 +26,13 @@ use place::{Places};
 use refuse::{Refuse};
 
 // Keeps the rule and the place of each fault.
-handler Faults(to: &mut Buf<(Rule, u32)>) for Report with Alloc {
+// `names`: the places of those told while the names declared are read, `on`; none of the code is
+// judged after such a one.
+handler Faults(to: &mut Buf<(Rule, u32)>, names: &mut Buf<u32>, mut on: Bool) for Report with
+    Alloc,
+{
     fallible fn tells(rule, at, _say) {
+        if self.on { self.names.push(at) };
         self.to.push((rule, at))
     }
     fallible fn wrong(rule, at) {
@@ -32,7 +41,9 @@ handler Faults(to: &mut Buf<(Rule, u32)>) for Report with Alloc {
     fallible fn unit(_name) {}
     fallible fn pass() {}
     fallible fn believes(_what, _at, _say) {}
-    fallible fn naming(_on) {}
+    fallible fn naming(on) {
+        self.on = on
+    }
     tail fn hears() {
         false
     }
@@ -47,8 +58,7 @@ handler Faults(to: &mut Buf<(Rule, u32)>) for Report with Alloc {
 // Which programs have a form that is not judged, by the end of the unit's name; `lost`: one of none.
 handler Gaps(of: &mut Buf<usize>, mut lost: &mut Bool) for Refuse -> Bool with Alloc {
     fn outside(_what, unit) {
-        let nth = unit.rsplit_once(b'_').and_then(|(_, n)| n.parse_usize().ok());
-        match nth {
+        match nth_of(unit) {
             Some(k) => self.of.push(k),
             None => *self.lost = true,
         }
@@ -56,6 +66,24 @@ handler Gaps(of: &mut Buf<usize>, mut lost: &mut Bool) for Refuse -> Bool with A
     fn stop() {
         false
     }
+}
+
+// Which program the item `unit` is of: the number that ends its name, or one of the names it is made of.
+fn nth_of(unit: &[u8]) -> Option<usize> {
+    let k = unit.len();
+    while 0 < k {
+        let end = k;
+        while 0 < k && is_ascii_digit(unit[k - 1]) { k -= 1 };
+        if k < end
+            && 0 < k
+            && unit[k - 1] == b'_'
+            && !(end < unit.len() && is_ascii_alphanumeric(unit[end]))
+        {
+            return unit[k..end].parse_usize().ok()
+        };
+        if k == end { k -= 1 }
+    };
+    None
 }
 
 fn none() -> Program with Alloc {
@@ -73,6 +101,8 @@ struct Joined {
     // Of the surface: where each one's text starts in the one text. Empty for Core W, where each is a
     // file of its own.
     starts: Buf<u32>,
+    // What std's items that they name declare.
+    heads: Heads,
 }
 
 impl Joined {
@@ -86,7 +116,7 @@ impl Joined {
 fn owner(starts: &Buf<u32>, file: u32, lo: u32) -> Option<usize> with Panic {
     if starts.is_empty() { return Some(usize::from(file)) };
     if file != 0 { return None };
-    Some(starts.partition_point(|&s| s <= lo) - 1)
+    starts.partition_point(|&s| s <= lo).checked_sub(1)
 }
 
 // Those of `texts` that are programs, as one; the others are told to `said`.
@@ -103,60 +133,64 @@ fn of_core(texts: &[Buf<u8>], said: &mut Buf<Option<Verdict>>) -> Joined with Al
         p.items.append(&mut items);
         p.places = places
     };
-    Joined { prog: p, starts: Buf::new() }
+    Joined { prog: p, starts: Buf::new(), heads: Heads::none() }
 }
 
-// The same of texts of the surface. One that the elaborator finds a fault in goes, and the others are
-// elaborated again.
+// The same of texts of the surface. One that the elaborator finds a fault in is told to `said`; where
+// that leaves nothing of the others, they are elaborated again.
 fn of_surface(
     texts: &[Buf<u8>],
+    uses: &[Buf<u8>],
     std: &Shelf,
     said: &mut Buf<Option<Verdict>>,
 ) -> Option<Joined> with Lock portable, Alloc {alloc: tail} portable, Panic portable {
-    for _ in 0..3 {
-        let (all, starts): (Buf<u8>, Buf<u32>) = (Buf::new(), Buf::new());
-        for t in texts, v in &*said {
-            starts.push(all.len().wrap::<u32>());
-            if v.is_none() { all.extend_from_slice(t) };
-            all.push(b'\n')
+    for _ in 0..4 {
+        let (all, starts) = joined(texts, uses, |k| said[k].is_none());
+        let r = Read::of(&all, std)?;
+        for &(file, lo) in &r.at { said[owner(&starts, file, lo)?] = Some(Verdict::Unread) };
+        for u in &r.lost { said[nth_of(u)?] = Some(Verdict::Unread) };
+        let Some(Judged { prog, heads, .. }) = r.judged.take() else {
+            if r.at.is_empty() { return None };
+            continue
         };
-        match elaborated(&all, std) {
-            Ok(p) => {
-                // Each `main` is entered as a test is.
-                for i in &mut p.items {
-                    if let Item::Fn(d) = i {
-                        if d.name.as_bytes().starts_with(b"main_") { d.test = true }
-                    }
-                };
-                return Some(Joined { prog: p, starts })
-            },
-            Err(at) => {
-                if at.is_empty() { return None };
-                for &(file, lo) in &at {
-                    let k = owner(&starts, file, lo)?;
-                    said[k] = Some(Verdict::Unread)
-                }
-            },
-        }
+        entered(&mut prog);
+        return Some(Joined { prog, starts, heads })
     };
     None
 }
 
-// What becomes of each of `texts`, the `k`th written as the `k`th, of the surface where `std` is there;
-// `None` where that takes a run of it alone. `blind`: the rule that the checker has not.
-pub fn together(
-    texts: &[Buf<u8>],
-    std: Option<&Shelf>,
-    blind: Option<Rule>,
-) -> Buf<Option<Verdict>> with Lock portable, Alloc {alloc: tail} portable, Panic quiet portable {
-    let said: Buf<Option<Verdict>> = Buf::with_capacity(texts.len());
-    for _ in texts { said.push(None) };
-    let j = match std {
-        None => of_core(texts, &mut said),
-        Some(s) => of_surface(texts, s, &mut said) ?? return said,
+// The one text of those of `texts` that `wanted` picks, and where each starts in it.
+fn joined(texts: &[Buf<u8>], uses: &[Buf<u8>], wanted: fn(usize) -> Bool) -> (
+    Buf<u8>,
+    Buf<u32>,
+) with Alloc, Panic {
+    let (all, starts): (Buf<u8>, Buf<u32>) = (Buf::new(), Buf::new());
+    for u in uses { all.extend_from_slice(u) };
+    for t in texts, k in 0usize.. {
+        starts.push(all.len().wrap::<u32>());
+        if wanted(k) { all.extend_from_slice(t) };
+        all.push(b'\n')
     };
+    (all, starts)
+}
+
+// Has each `main` of the surface entered as a test is.
+fn entered(p: &mut Program) {
+    for i in &mut p.items {
+        if let Item::Fn(d) = i { if d.name.as_bytes().starts_with(b"main_") { d.test = true } }
+    }
+}
+
+// The faults of the `n` programs of `j`, and which of them only a check of it alone tells of; `None`
+// where that is all of them.
+fn faults(j: &mut Joined, n: usize) -> Option<(Buf<(Rule, u32)>, Buf<Bool>)> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
     let faults: Buf<(Rule, u32)> = Buf::new();
-    let (gaps, lost) = (Buf::new(), false);
+    let alone: Buf<Bool> = Buf::new();
+    alone.resize(n, false);
     // A `main` stands here as a test, which answers nothing: that this one does is no fault.
     let answers: HashSet<u32> = HashSet::new();
     for i in &j.prog.items {
@@ -166,40 +200,134 @@ pub fn together(
             }
         }
     };
-    let e = Evaluated::new();
-    let went = with Fell {
-        with Gaps(&mut gaps, &mut lost) {
-            with Faults(&mut faults);
-            with Alone;
-            check_knowing(&mut j.prog, &mut Heads::none(), &mut e);
-            true
+    loop {
+        let names: Buf<u32> = Buf::new();
+        let (gaps, lost) = (Buf::new(), false);
+        let e = Evaluated::new();
+        let went = with Fell {
+            with Gaps(&mut gaps, &mut lost) {
+                with Faults(&mut faults, &mut names, false);
+                with Alone;
+                check_knowing(&mut j.prog, &mut j.heads, &mut e);
+                true
+            };
+            Ok(())
         };
-        Ok(())
+        // Who made the checker fall is found by itself.
+        if went.is_err() || lost { return None };
+        for &k in &gaps { if k < n { alone[k] = true } };
+        for w in &e.wanted { if let Some(k) = j.whose(w.line) { alone[k] = true } };
+        if names.is_empty() { break };
+        // Those with a name declared twice go, and the others are judged.
+        let out: BitSet<usize> = BitSet::new();
+        for &at in &names {
+            if let Some(k) = j.whose(at) {
+                out.insert(k);
+            }
+        };
+        let items = replace(&mut j.prog.items, Buf::new());
+        let before = items.len();
+        items.retain(|i| !j.whose(i.line()).is_some_and(|k| out.contains(k)));
+        if items.len() == before { return None };
+        j.prog.items = items
     };
-    // Who made the checker fall is found by itself.
-    if went.is_err() || lost { return said };
-    let alone: Buf<Bool> = Buf::new();
-    alone.resize(texts.len(), false);
-    for &k in &gaps { if k < alone.len() { alone[k] = true } };
-    for w in &e.wanted { if let Some(k) = j.whose(w.line) { alone[k] = true } };
+    faults.retain(|f| !(f.0 == Rule::Root && answers.contains(&f.1)));
+    Some((faults, alone))
+}
+
+// The rules that each of `texts` breaks, by their ordinals and each once; `None` for one that is not
+// judged so.
+pub fn broken(
+    texts: &[Buf<u8>],
+    uses: &[Buf<u8>],
+    std: Option<&Shelf>,
+) -> Buf<Option<Buf<usize>>> with Lock portable, Alloc {alloc: tail} portable, Panic portable {
+    let said: Buf<Option<Verdict>> = Buf::with_capacity(texts.len());
+    for _ in texts { said.push(None) };
+    let out: Buf<Option<Buf<usize>>> = Buf::new();
+    let j = match std {
+        None => Some(of_core(texts, &mut said)),
+        Some(s) => of_surface(texts, uses, s, &mut said),
+    };
+    let Some(j) = j else {
+        for _ in texts { out.push(None) };
+        return out
+    };
+    let found = faults(&mut j, texts.len());
+    for v in said.iter(), k in 0usize.. {
+        out.push(
+            if v.is_some()
+                || (match &found {
+                    None => true,
+                    Some((_, alone)) => alone[k],
+                })
+            {
+                None
+            } else {
+                Some(Buf::new())
+            },
+        )
+    };
+    let Some((faults, _)) = found else { return out };
+    for (rule, at) in &faults {
+        let k = j.whose(*at) ?? continue;
+        let Some(all) = &mut out[k] else { continue };
+        let r = rule.ordinal();
+        if !all.contains(&r) { all.push(r) }
+    };
+    for r in &mut out { if let Some(all) = r { all.sort() } };
+    out
+}
+
+// What becomes of each of `texts`, the `k`th written as the `k`th; `None` where that takes a run of it
+// alone. They are of the surface where `std` is there, and `uses` is what they import. `blind`: the
+// rule that the checker has not.
+pub fn together(
+    texts: &[Buf<u8>],
+    uses: &[Buf<u8>],
+    std: Option<&Shelf>,
+    blind: Option<Rule>,
+) -> Buf<Option<Verdict>> with Lock portable, Alloc {alloc: tail} portable, Panic quiet portable {
+    let said: Buf<Option<Verdict>> = Buf::with_capacity(texts.len());
+    for _ in texts { said.push(None) };
+    let j = match std {
+        None => of_core(texts, &mut said),
+        Some(s) => of_surface(texts, uses, s, &mut said) ?? return said,
+    };
+    let Some((faults, alone)) = faults(&mut j, texts.len()) else { return said };
     for &(rule, at) in &faults {
-        if Some(rule) == blind || rule == Rule::Root && answers.contains(&at) { continue };
+        if Some(rule) == blind { continue };
         let k = j.whose(at) ?? return said;
         let lo = j.prog.places.get(at).map(|p| p.lo) ?? 0;
         let from = j.starts.as_slice().get(k).copied() ?? 0;
         if said[k].is_none() { said[k] = Some(Verdict::Refused(rule, lo -% from)) }
     };
-    let items = replace(&mut j.prog.items, Buf::new());
-    items.retain(|i| j.whose(i.line()).is_none_or(|k| said[k].is_none() && !alone[k]));
     let entries: Buf<usize> = Buf::new();
-    for i in &items {
-        if let Item::Fn(d) = i {
-            if d.test { if let Some(k) = j.whose(d.line) { entries.push(k) } }
-        }
+    for i in &j.prog.items {
+        let Item::Fn(d) = i else { continue };
+        if !d.test { continue };
+        let k = j.whose(d.line) ?? continue;
+        if said[k].is_none() && !alone[k] { entries.push(k) }
     };
     if entries.is_empty() { return said };
-    j.prog.items = items;
-    let Joined { prog, .. } = j;
+    let prog = if let Some(s) = std {
+        // With std's bodies, which the check has done without.
+        let (all, _) = joined(texts, uses, |k| entries.contains(&k));
+        let (p, _) = elaborated(&all, s) ?? return said;
+        entered(&mut p);
+        // In the order they are entered in.
+        entries.clear();
+        for i in &p.items {
+            let Item::Fn(d) = i else { continue };
+            if d.test { entries.push(nth_of(d.name.as_bytes()) ?? continue) }
+        };
+        p
+    } else {
+        let items = replace(&mut j.prog.items, Buf::new());
+        items.retain(|i| j.whose(i.line()).is_none_or(|k| said[k].is_none() && !alone[k]));
+        j.prog.items = items;
+        replace(&mut j.prog, none())
+    };
     let trees = Trees::new(Heads::none(), prog);
     let code = compile_tests(&mut trees);
     {

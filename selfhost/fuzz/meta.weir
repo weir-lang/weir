@@ -1,0 +1,501 @@
+// Changes of a program that say nothing to the checker, and changes that must: names spelled otherwise,
+// items in another order, `let`s nobody reads, blocks around statements, inline hints, a handler
+// installed by a copy of itself, limits that admit more; and an item twice, an owner ended twice or
+// never. And each body, statement or `let` put into something that runs it once, where the checker reads
+// other code for the same. A checker that answers otherwise than each asks is wrong of one of the two.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_uppercase};
+use std::clone::{Clone};
+use std::rand::{Random, chance, choose, index};
+use fuzz::mutate::{bound_words};
+use fuzz::tokens::{Block, Item, ItemKind, Kind, Part, Shape, Tok, Toks};
+
+// What is asked of the changed program, against the one it was.
+pub enum Asks: forget copy {
+    // The same rules are broken.
+    Same,
+    // It is accepted if the program was, and refused if that was.
+    Still,
+    // One that is refused stays so.
+    Kept,
+    // One that is accepted stays so.
+    Accepted,
+    // It is refused.
+    Refused,
+}
+
+pub const CHANGES: [(Str, Asks); 33] = [
+    ("names", Asks::Same),
+    ("order", Asks::Same),
+    ("lets", Asks::Same),
+    ("hints", Asks::Same),
+    ("blocks", Asks::Same),
+    ("items", Asks::Same),
+    ("handler", Asks::Same),
+    ("limits", Asks::Accepted),
+    ("twice", Asks::Refused),
+    ("unended", Asks::Refused),
+    ("shadows", Asks::Still),
+    ("let-two", Asks::Still),
+    ("let-borrow", Asks::Kept),
+    ("body-block", Asks::Kept),
+    ("body-let", Asks::Kept),
+    ("body-if", Asks::Kept),
+    ("body-loop", Asks::Kept),
+    ("body-match", Asks::Kept),
+    ("body-with", Asks::Kept),
+    ("body-abort", Asks::Kept),
+    ("in-closure", Asks::Kept),
+    ("in-callback", Asks::Kept),
+    ("in-for", Asks::Kept),
+    ("in-if", Asks::Kept),
+    ("in-match", Asks::Kept),
+    ("in-with", Asks::Kept),
+    ("in-abort", Asks::Kept),
+    ("let-block", Asks::Kept),
+    ("let-if", Asks::Kept),
+    ("let-match", Asks::Kept),
+    ("let-with", Asks::Kept),
+    ("let-loop", Asks::Kept),
+    ("let-abort", Asks::Kept),
+];
+
+// What a wrapper is put around.
+enum On: forget copy {
+    // The body of a function, a clause, a `finally` or a `drop`.
+    Body,
+    // A statement that is no `let`, without its `;`.
+    Statement,
+    // What a `let` binds.
+    Value,
+}
+
+struct Wrap: forget {
+    on: On,
+    // What stands before it and after it, and where it is written twice between the two.
+    before: Str,
+    between: Str = "",
+    after: Str,
+    // Whether what leaves the code around may stand in it, and what ends a value.
+    leaves: Bool = true,
+    ends: Bool = true,
+}
+
+// Those of `CHANGES` from `body-block` on.
+const WRAPS: [Wrap; 20] = [
+    Wrap { on: On::Body, before: "{", after: "}" },
+    Wrap { on: On::Body, before: "let z_w = {", after: "}; z_w" },
+    Wrap { on: On::Body, before: "if coin() {", between: "} else {", after: "}" },
+    Wrap { on: On::Body, before: "loop { break {", after: "} }" },
+    Wrap {
+        on: On::Body,
+        before: "match SomeW(1) { SomeW(z_w) => {",
+        between: "}, NoneW => {",
+        after: "} }",
+    },
+    Wrap { on: On::Body, before: "with h_w = NopW {", after: "}" },
+    Wrap { on: On::Body, before: "{", after: "} on_abort { () }" },
+    Wrap {
+        on: On::Statement,
+        before: "{ let f_w = || -> Unit {",
+        after: "; () }; f_w() }",
+        leaves: false,
+        ends: false,
+    },
+    Wrap {
+        on: On::Statement,
+        before: "zap_w(|| -> Unit {",
+        after: "; () })",
+        leaves: false,
+        ends: false,
+    },
+    Wrap {
+        on: On::Statement,
+        before: "for i_w in 0..1 {",
+        after: "; () }",
+        leaves: false,
+        ends: false,
+    },
+    Wrap { on: On::Statement, before: "if coin() {", after: "; () } else { () }", ends: false },
+    Wrap {
+        on: On::Statement,
+        before: "match SomeW(1) { SomeW(z_w) => {",
+        after: "; () }, NoneW => () }",
+        ends: false,
+    },
+    Wrap { on: On::Statement, before: "with h_w = NopW {", after: "; () }" },
+    Wrap { on: On::Statement, before: "{", after: "; () } on_abort { () }" },
+    Wrap { on: On::Value, before: "{", after: "}" },
+    Wrap { on: On::Value, before: "if coin() {", between: "} else {", after: "}" },
+    Wrap {
+        on: On::Value,
+        before: "match SomeW(1) { SomeW(z_w) => {",
+        between: "}, NoneW => {",
+        after: "} }",
+    },
+    Wrap { on: On::Value, before: "with h_w = NopW {", after: "}" },
+    Wrap { on: On::Value, before: "loop { break {", after: "} }" },
+    Wrap { on: On::Value, before: "{", after: "} on_abort { () }" },
+];
+
+// The first of `CHANGES` that is one of `WRAPS`.
+const FIRST: usize = 13;
+
+// What the wrappers name, in Core W and on the surface.
+const NAMED: [Str; 2] = [
+    "enum MaybeW : forget copy { NoneW, SomeW(Int) } effect ZeW { tail op ze() -> Unit; } handler NopW for ZeW { tail ze() { () } } fn zap_w(f: fn() -> Unit) -> Unit { f() }",
+    "enum MaybeW : copy { NoneW, SomeW(Int) } effect ZeW { tail fn ze(); } handler NopW for ZeW { tail fn ze() { () } } fn zap_w(f: fn() -> Unit) { f() }",
+];
+
+// The changes numbered by `Random`, one after the other, and `t` after them; the first is `k`. `None`
+// where one has no place for it.
+pub fn rewritten(t: &Toks, k: usize, surface: Bool) -> Option<(Toks, Buf<usize>)> with
+    Random,
+    Alloc,
+    Panic,
+{
+    let done: Buf<usize> = Buf::new();
+    let out = changed(t, k, surface)?;
+    done.push(k);
+    while done.len() < 3 && !(CHANGES[k].1 is Asks::Accepted | Asks::Refused) && chance(0.35) {
+        let next = under(CHANGES.len());
+        if CHANGES[next].1 is Asks::Accepted | Asks::Refused || done.contains(&next) { continue };
+        let Some(more) = changed(&out, next, surface) else { continue };
+        out = more;
+        done.push(next)
+    };
+    Some((out, done))
+}
+
+// What the changes `all`, one after the other, ask.
+pub fn asked(all: &[usize]) -> Asks with Panic {
+    let asks = CHANGES[all[0]].1;
+    for &k in all {
+        match CHANGES[k].1 {
+            Asks::Kept => return Asks::Kept,
+            Asks::Still => asks = Asks::Still,
+            _ => (),
+        }
+    };
+    asks
+}
+
+fn under(n: usize) -> usize with Random {
+    index(n) ?? 0
+}
+
+// `t` changed by change `k` of `CHANGES`; `None` where it has no place for it.
+fn changed(t: &Toks, k: usize, surface: Bool) -> Option<Toks> with Random, Alloc, Panic {
+    let s = Shape::of(t)?;
+    let out = t.clone();
+    match k {
+        0 => names(&mut out, &s)?,
+        1 => {
+            // Two items of one name are told by their order.
+            let n = s.items.len();
+            if n < 2 { return None };
+            let left: Buf<usize> = Buf::new();
+            for i in 0..n { left.push(i) };
+            let all: Buf<Tok> = Buf::new();
+            while !left.is_empty() {
+                let i = s.items[left.swap_remove(under(left.len()))];
+                all.extend_from_slice(&t.all[i.lo..i.hi])
+            };
+            out.all = all
+        },
+        2 => {
+            let at: Buf<usize> = Buf::new();
+            for b in &s.blocks { at.push(b.open + 1) };
+            at.sort();
+            while let Some(k) = at.pop() {
+                if chance(0.7) { out.splice(k, k, &[T("let w_w = 0;")]) }
+            }
+        },
+        3 => {
+            let at: Buf<usize> = Buf::new();
+            for i in &s.items {
+                if i.kind is ItemKind::Fn && !t.is(i.lo, "#") { at.push(i.lo) };
+                if !(i.kind is ItemKind::Handler) { continue };
+                for k in i.lo..i.hi { if is_clause(t, k) && !t.is(k - 1, "]") { at.push(k) } }
+            };
+            at.sort();
+            let hint = ["#[inline]", "#[inline(never)]", "#[inline(always)]", "#[cold]"][under(4)];
+            while let Some(k) = at.pop() { out.splice(k, k, &[T(hint)]) }
+        },
+        4 => {
+            let at: Buf<(usize, usize)> = Buf::new();
+            for x in &s.stmts {
+                if t.is(x.lo, "let") || !t.is(x.hi - 1, ";") { continue };
+                // What leaves a loop or the function does so from a block too; what is `!` is no more.
+                if !chance(0.5)
+                    || at.iter().any(|y| y.0 <= x.lo && x.lo < y.1 || x.lo <= y.0 && y.0 < x.hi)
+                {
+                    continue
+                };
+                at.push((x.lo, x.hi))
+            };
+            if at.is_empty() { return None };
+            at.sort_by(|a, b| a.0 < b.0);
+            while let Some((lo, hi)) = at.pop() {
+                out.splice(lo, hi, &[T("{"), R(lo, hi), T("};")])
+            }
+        },
+        5 if surface => return None,
+        5 => {
+            let at = s.items[under(s.items.len())].lo;
+            out.splice(
+                at,
+                at,
+                &[
+                    T(
+                        "fn unread_w(x: Int) -> Int { x } struct UnreadW : forget { a: Int } effect UnaskedW { tail op ask_w() -> Int; }",
+                    ),
+                ],
+            );
+            owns(&mut out)
+        },
+        6 => copied(t, &s, &mut out)?,
+        7 => {
+            let some = false;
+            for i in s.items.iter().rev() {
+                if !t.is(i.lo, "limit") { continue };
+                some = true;
+                out.splice(i.name + 2, i.hi - 1, &[T("names any")])
+            };
+            if !some { return None }
+        },
+        8 => {
+            let ends = destroys(t, &s);
+            if ends.is_empty() || chance(0.3) {
+                let i = s.items[under(s.items.len())];
+                if t.is(i.name, "main") || i.kind is ItemKind::Other { return None };
+                out.splice(i.lo, i.lo, &[R(i.lo, i.hi)])
+            } else {
+                let (lo, hi) = ends[under(ends.len())];
+                out.splice(lo, lo, &[R(lo, hi)])
+            }
+        },
+        9 => {
+            let ends = destroys(t, &s);
+            let &(lo, hi) = choose(&ends)?;
+            out.splice(lo, hi, &[])
+        },
+        10 => shadowed(t, &s, &mut out),
+        11 | 12 => {
+            let all = values(t, &s);
+            let &(lo, at, hi) = choose(&all)?;
+            if k == 11 {
+                let of = &[T("let t_w ="), R(at, hi), T("; let"), R(lo + 1, at - 1), T("= t_w")];
+                out.splice(lo, hi, of)
+            } else if t.is(at, "&") && !t.is(at + 1, "mut") {
+                out.splice(at, hi, &[T("&*("), R(at, hi), T(")")])
+            } else if t.is(at, "&") {
+                out.splice(
+                    lo,
+                    hi,
+                    &[T("let r_w ="), R(at, hi), T("; let"), R(lo + 1, at), T("&mut *r_w")],
+                )
+            } else {
+                return None
+            }
+        },
+        _ => {
+            let w = &WRAPS[k - FIRST];
+            if surface && w.after.contains("on_abort") { return None };
+            let at: Buf<(usize, usize)> = Buf::new();
+            match w.on {
+                Body => for b in &bodies(&s) { at.push((b.open + 1, b.close)) },
+                Value => for &(_, lo, hi) in &values(t, &s) { at.push((lo, hi)) },
+                Statement => for x in &s.stmts {
+                    if t.is(x.lo, "let") || !t.is(x.hi - 1, ";") || x.hi == x.lo + 1 { continue };
+                    at.push((x.lo, x.hi - 1))
+                },
+            };
+            at.retain(|x| x.0 < x.1 && has(t, *x, &LEAVES, w.leaves) && has(t, *x, &ENDS, w.ends));
+            if at.is_empty() { return None };
+            // One of them, or most that do not stand in one another.
+            let some: Buf<(usize, usize)> = Buf::new();
+            if chance(0.5) {
+                some.push(at[under(at.len())])
+            } else {
+                for &x in &at {
+                    if chance(0.7) && some.iter().all(|y| x.1 <= y.0 || y.1 <= x.0) { some.push(x) }
+                }
+            };
+            if some.is_empty() { return None };
+            some.sort_by(|a, b| a.0 < b.0);
+            while let Some((lo, hi)) = some.pop() {
+                if w.between.is_empty() {
+                    out.splice(lo, hi, &[T(w.before), R(lo, hi), T(w.after)])
+                } else {
+                    out.splice(
+                        lo,
+                        hi,
+                        &[T(w.before), R(lo, hi), T(w.between), R(lo, hi), T(w.after)],
+                    )
+                }
+            };
+            named(&mut out, surface)
+        },
+    };
+    Some(out)
+}
+
+const LEAVES: [Str; 5] = ["return", "break", "continue", "resume", "cancel"];
+
+const ENDS: [Str; 5] = ["destroy", "forget", "discard", "resume", "cancel"];
+
+// Whether tokens `at` have none of `words`, or may have them.
+fn has(t: &Toks, at: (usize, usize), words: &[Str], may: Bool) -> Bool with Panic {
+    may || (at.0..at.1).iter().all(|k| words.iter().all(|w| !t.is(k, *w)))
+}
+
+// Puts what the wrappers name after the items, once, as the program's own.
+fn named(out: &mut Toks, surface: Bool) with Alloc, Panic {
+    let last = out.len();
+    let had = (0..last).iter().any(|k| out.is(k, "MaybeW"));
+    if !had { out.splice(last, last, &[T(NAMED[if surface { 1usize } else { 0 }])]) };
+    owns(out)
+}
+
+// Marks what the changes name as the program's own.
+fn owns(out: &mut Toks) with Panic {
+    for k in 0..out.len() { if OWN.iter().any(|w| out.is(k, *w)) { out.all[k].own = true } }
+}
+
+const OWN: [Str; 9] = [
+    "MaybeW",
+    "NoneW",
+    "SomeW",
+    "ZeW",
+    "NopW",
+    "zap_w",
+    "unread_w",
+    "UnreadW",
+    "UnaskedW",
+];
+
+// The bodies of functions, clauses, `finally`s and `drop`s: the blocks in no other.
+fn bodies(s: &Shape) -> Buf<Block> with Alloc, Panic {
+    let out: Buf<Block> = Buf::new();
+    for b in &s.blocks {
+        if s.blocks.iter().all(|o| !(o.open < b.open && b.close < o.close)) { out.push(*b) }
+    };
+    out
+}
+
+// Each `let x = E;`: where it starts, and `E`. Of a closure or nothing yet there is none.
+fn values(t: &Toks, s: &Shape) -> Buf<(usize, usize, usize)> with Alloc, Panic {
+    let out: Buf<(usize, usize, usize)> = Buf::new();
+    for x in &s.stmts {
+        if !t.is(x.lo, "let") || !t.is_word(x.lo + 1) || !t.is(x.hi - 1, ";") { continue };
+        let k = x.lo + 2;
+        while k < x.hi && !t.is(k, "=") { k = s.mate[k] + 1 };
+        k += 1;
+        if x.hi <= k + 1 || t.at(k) is b"|" | b"||" | b"fn" | b"uninit" | b"unsafe" { continue };
+        out.push((x.lo, k, x.hi - 1))
+    };
+    out
+}
+
+// Blocks that bind every name of a body anew, at its start and after some of its statements.
+fn shadowed(t: &Toks, s: &Shape, out: &mut Toks) with Random, Alloc, Panic {
+    let at: Buf<(usize, u32)> = Buf::new();
+    for b in &s.blocks { at.push((b.open + 1, b.item)) };
+    for x in &s.stmts {
+        if t.is(x.hi - 1, ";") && chance(0.5) { at.push((x.hi, s.blocks[x.block].item)) }
+    };
+    at.sort_by(|a, b| a.0 < b.0);
+    while let Some((k, i)) = at.pop() {
+        let words = bound_words(t, s, s.items[i]);
+        out.splice(k, k, &[T("{ () };")]);
+        for w in &words {
+            // A capability's names no value.
+            let i = s.items[i];
+            let cap = (i.lo..i.hi).iter().any(|j| {
+                t.at(j) == w.as_bytes()
+                    && (t.is(j - 1, "with") || s.around(t, j).is_some_and(|o| t.is(o, "[")))
+            });
+            if cap || w.as_bytes() is b"self" | b"_" { continue };
+            out.splice(k + 1, k + 1, &[T("let n_w = 1;")]);
+            out.put(k + 2, w)
+        }
+    }
+}
+
+// Whether the word at `k` starts a clause.
+fn is_clause(t: &Toks, k: usize) -> Bool with Panic {
+    let kind = t.at(k) is b"tail" | b"fallible" | b"raise" | b"terminal" | b"linear" | b"once";
+    kind && t.is_word(k + 1) && t.is(k + 2, "(")
+}
+
+// The statements `destroy x;`, which no code that never comes there follows.
+fn destroys(t: &Toks, s: &Shape) -> Buf<(usize, usize)> with Alloc, Panic {
+    let out: Buf<(usize, usize)> = Buf::new();
+    for x in &s.stmts {
+        if x.hi == x.lo + 3 && t.is(x.lo, "destroy") && t.is(x.hi - 1, ";") {
+            out.push((x.lo, x.hi))
+        }
+    };
+    out
+}
+
+// Every name that an item binds, spelled otherwise.
+fn names(out: &mut Toks, s: &Shape) -> Option<Unit> with Alloc, Panic {
+    for i in &s.items {
+        if !(i.kind is ItemKind::Fn) { continue };
+        let words = bound_words(out, s, *i);
+        for w in &words {
+            // One that is also a field, a region's or a label's is left.
+            let sites: Buf<usize> = Buf::new();
+            let plain = true;
+            for k in i.lo..i.hi {
+                if out.at(k) != w.as_bytes() || !out.is_word(k) { continue };
+                if k == i.name || 0 < k && out.is(k - 1, ".") || out.all[k].own { plain = false };
+                let colon = out.is(k + 1, ":") && !out.is_pair(k + 1, "::");
+                if colon
+                    && !s.is_param(out, k)
+                    && !s.around(out, k).is_some_and(|o| out.is(o, "["))
+                {
+                    plain = false
+                };
+                sites.push(k)
+            };
+            // One of a capital may name an effect too.
+            if w.first().is_some_and(|&c| is_ascii_uppercase(c)) { continue };
+            if !plain || w.as_bytes() is b"self" | b"result" | b"heap" | b"home" | b"_" {
+                continue
+            };
+            let text = w.clone();
+            text.extend_from_slice(b"_n");
+            for &k in &sites { out.put(k, &text) }
+        }
+    };
+    Some(())
+}
+
+// One `with` installs a copy of its handler.
+fn copied(t: &Toks, s: &Shape, out: &mut Toks) -> Option<Unit> with Random, Alloc, Panic {
+    let at: Buf<(usize, Item)> = Buf::new();
+    for k in 3..t.len() {
+        if !t.is(k - 1, "=") || !t.is(k - 3, "with") { continue };
+        for i in &s.items {
+            if i.kind is ItemKind::Handler && t.at(i.name) == t.at(k) { at.push((k, *i)) }
+        }
+    };
+    let &(k, h) = choose(&at)?;
+    for j in h.lo..h.hi { if t.is(j, "link") || t.is(j, "model") { return None } };
+    for i in &s.items { if t.is(i.lo, "canon") { return None } };
+    let name: Buf<u8> = Buf::from_slice(t.at(k));
+    name.extend_from_slice(b"_copy");
+    let last = out.len();
+    // The use first, and then the copy at the end.
+    out.put(k, &name);
+    out.all[k].own = true;
+    out.splice(last, last, &[R(h.lo, h.hi)]);
+    let at = last + h.name - h.lo;
+    out.put(at, &name);
+    out.all[at].own = true;
+    if out.kind(last) == Some(Kind::Word) { out.all[last].glued = false };
+    Some(())
+}
