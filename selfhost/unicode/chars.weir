@@ -1,0 +1,174 @@
+// std::unicode's tables, those of `char`'s properties and case mappings, and std::debug's: what a
+// character is written as itself.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::string::{String};
+use std::wire::{put_u32_le};
+use unicode::data::{N, Ucd, hex, is_surrogate};
+use unicode::probes::{Asked, mix};
+use unicode::tables::{Run, bits, goes_on, run_bytes, table, way};
+
+pub struct Chars {
+    // Alphabetic, white space, numeric, lower case and upper case, in the order of the tables.
+    props: Buf<(Str, BitSet<u32>)>,
+    // The code points that lower and upper case lead elsewhere, by their number.
+    lower: Buf<Mapped>,
+    upper: Buf<Mapped>,
+    shown: BitSet<u32>,
+}
+
+struct Mapped: forget copy {
+    of: u32,
+    to: [u32; 3],
+    n: usize,
+}
+
+impl Chars {
+    pub fn of(u: &Ucd) -> Chars with Alloc, Free, Panic {
+        let core = |p: &[u8]| u.members("DerivedCoreProperties.txt", |v| v == p);
+        let props: Buf<(Str, BitSet<u32>)> = Buf::new();
+        props.push(("alphabetic", core(b"Alphabetic")));
+        props.push(("whitespace", u.members("PropList.txt", |v| v == b"White_Space")));
+        props.push(("numeric", u.members("DerivedGeneralCategory.txt", |v| v[0] == b'N')));
+        props.push(("lowercase", core(b"Lowercase")));
+        props.push(("uppercase", core(b"Uppercase")));
+        // Neither a control, a format, a separator but the space, nor what is private or unassigned.
+        let shown = u.members("DerivedGeneralCategory.txt", |v| v[0] != b'C' && v[0] != b'Z');
+        shown.insert(u32::from(' '));
+        // Nor what is not seen by itself: a mark on the character before it, but for the two of the
+        // halfwidth katakana, which take a cell of their own; and what a font may leave out.
+        let marks = core(b"Grapheme_Extend");
+        for u in [0xFF9Eu32, 0xFF9F] {
+            marks.remove(u);
+        };
+        shown.difference_with(&marks);
+        shown.difference_with(&core(b"Default_Ignorable_Code_Point"));
+        Chars { props, lower: mapped(u, 4, 1), upper: mapped(u, 3, 3), shown }
+    }
+
+    fn holds(&self, k: usize, u: u32) -> Bool with Panic {
+        self.props[k].1.contains(u)
+    }
+
+    fn case(&self, lower: Bool) -> &Buf<Mapped> {
+        if lower { &self.lower } else { &self.upper }
+    }
+
+    pub fn write(&self, out: &mut String) with Alloc, Panic {
+        for (name, set) in &self.props { bits(out, *name, set) };
+        for (name, of) in [("lower", &self.lower), ("upper", &self.upper)] {
+            let (runs, multi) = cased(of);
+            table(out, String::from_fmt(f"{name}_runs").as_bytes(), &run_bytes(&runs));
+            table(out, String::from_fmt(f"{name}_multi").as_bytes(), &multi)
+        }
+    }
+
+    pub fn write_shown(&self, out: &mut String) with Alloc, Panic {
+        bits(out, "shown", &self.shown)
+    }
+}
+
+// The mapping of field `simple` of UnicodeData.txt, and where it has a row without a condition, of field
+// `full` of SpecialCasing.txt.
+fn mapped(u: &Ucd, simple: usize, full: usize) -> Buf<Mapped> with Alloc, Panic {
+    let out: Buf<Mapped> = Buf::new();
+    for r in u.rows("UnicodeData.txt") {
+        let to = r.field(simple);
+        if !to.is_empty() { out.push(Mapped { of: hex(r.field(0)), to: [hex(to), 0, 0], n: 1 }) }
+    };
+    for r in u.rows("SpecialCasing.txt") {
+        if !r.field(4).is_empty() { continue };
+        let m = Mapped { of: hex(r.field(0)), to: [0u32; 3], n: 0 };
+        for x in r.field(full).split(b' ') {
+            m.to[m.n] = hex(x);
+            m.n += 1
+        };
+        out.retain(|o| o.of != m.of);
+        if m.n != 1 || m.to[0] != m.of { out.push(m) }
+    };
+    out.sort_by_key(|m| m.of);
+    out
+}
+
+// The mapping as runs, and what the values that map to several do, three words each.
+fn cased(of: &Buf<Mapped>) -> (Buf<Run>, Buf<u8>) with Alloc, Panic {
+    let (runs, multi): (Buf<Run>, Buf<u8>) = (Buf::new(), Buf::new());
+    for m in of {
+        if m.n == 1 {
+            goes_on(&mut runs, m.of, way(m.of, m.to[0]), false);
+            continue
+        };
+        let k = u32::try_from(multi.len() / 12).expect("few map to several");
+        runs.push(Run { first: m.of, count: 1, step: 0, off: k });
+        for x in m.to { put_u32_le(&mut multi, x) }
+    };
+    (runs, multi)
+}
+
+impl Chars {
+    // On either side of each edge of a property's ranges and of each run of a mapping, and the ends of
+    // ASCII, the surrogates and all.
+    pub fn probes(&self) -> Buf<(u32, u32)> with Alloc, Panic {
+        let out: Buf<(u32, u32)> = Buf::new();
+        for q in 0u32..8 {
+            let at: BitSet<u32> = BitSet::new();
+            for u in [0u32, 0x7F, 0x80, 0xD7FF, 0xE000, N - 1] {
+                at.insert(u);
+            };
+            if q < 6 {
+                let was = false;
+                for u in 0..N {
+                    let is = !is_surrogate(u) && self.answer(0, u, q) != 0;
+                    if u != 0 && is != was {
+                        at.insert(u - 1);
+                        at.insert(u);
+                    };
+                    was = is
+                }
+            } else {
+                for r in &cased(self.case(q == 6)).0 {
+                    // A value that maps to several is a run with a step of 0.
+                    for u in [r.first -| 1, r.first, r.last(), r.last() + 1] {
+                        at.insert(u);
+                    }
+                }
+            };
+            for u in at.iter() { if !is_surrogate(u) { out.push((u, q)) } }
+        };
+        out
+    }
+}
+
+impl Asked for Chars {
+    // To question 0 to 5 a property, 3 being either of the first and the third; to 6 and 7 a mapping.
+    fn answer(&self, h: u64, u: u32, q: u32) -> u64 with Panic {
+        let flag = |b: Bool| mix(h, if b { 1 } else { 0 });
+        match q {
+            0..=2 => flag(self.holds(usize::from(q), u)),
+            3 => flag(self.holds(0, u) || self.holds(2, u)),
+            4 | 5 => flag(self.holds(usize::from(q) - 1, u)),
+            _ => {
+                let of = self.case(q == 6);
+                let i = std::slice::partition_point(of, |m| m.of < u);
+                let m = match of[..].get(i) {
+                    Some(m) if m.of == u => *m,
+                    _ => Mapped { of: u, to: [u, 0, 0], n: 1 },
+                };
+                h = mix(h, u64::from(m.n));
+                for &x in &m.to[..m.n] { h = mix(h, u64::from(x)) };
+                h
+            },
+        }
+    }
+    fn weight(&self, q: u32) -> usize {
+        match q {
+            3 => 2,
+            6 | 7 => 4,
+            _ => 1,
+        }
+    }
+
+    fn budget(&self) -> usize {
+        6000
+    }
+}

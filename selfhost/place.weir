@@ -299,6 +299,35 @@ pub struct Source {
     pub shown: Bool,
     // Where each line starts, the first after a byte-order mark.
     starts: Buf<u32>,
+    // Where its bytes are in the text that its places are told of, where that is another.
+    moved: Option<Moved>,
+}
+
+// Where the bytes of a text are in another, `text`: from each byte of `runs` on, up to the next, the
+// first at the second.
+pub struct Moved {
+    runs: Buf<(u32, u32)>,
+    text: Buf<u8>,
+    starts: Buf<u32>,
+}
+
+impl Clone for Moved = DeriveClone;
+
+impl Moved {
+    // `runs` in order, the first from byte 0.
+    pub fn to(text: Buf<u8>, runs: Buf<(u32, u32)>) -> Moved with Alloc, Panic {
+        let starts = starts(&text);
+        Moved { runs, text, starts }
+    }
+
+    // Where `byte` is; the start of the next run, where nothing of the other text is what it was.
+    pub fn at(&self, byte: u32) -> u32 with Panic {
+        let i = self.runs.partition_point(|r| r.0 <= byte);
+        if i == 0 { return 0 };
+        let (from, to) = self.runs[i - 1];
+        let most = if i < self.runs.len() { self.runs[i].1 } else { self.text.len().wrap::<u32>() };
+        (to + (byte - from)).min(most.max(to))
+    }
 }
 
 impl Clone for Source {
@@ -309,8 +338,19 @@ impl Clone for Source {
             library: self.library,
             shown: self.shown,
             starts: Buf::from_slice(&self.starts),
+            moved: self.moved.clone(),
         }
     }
+}
+
+// Where each line of `text` starts.
+fn starts(text: &[u8]) -> Buf<u32> with Alloc, Panic {
+    let starts: Buf<u32> = Buf::with_capacity(count(text, 0, b'\n') + 1);
+    starts.push(if text.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 });
+    for i in find_all(text, 0, b'\n') {
+        starts.push(u32::try_from(i + 1).expect("a file has fewer than 2^32 bytes"))
+    };
+    starts
 }
 
 // The texts of a program, the file its user named first.
@@ -328,20 +368,40 @@ impl Sources {
     // The row of a file added after those before it.
     pub fn add(&mut self, name: String, text: Buf<u8>, library: Bool) -> u32 with Alloc, Panic {
         let at = u32::try_from(self.files.len()).expect("a program has few files");
-        let starts: Buf<u32> = Buf::with_capacity(count(&text, 0, b'\n') + 1);
-        starts.push(if text.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 });
-        for i in find_all(&text, 0, b'\n') {
-            starts.push(u32::try_from(i + 1).expect("a file has fewer than 2^32 bytes"))
-        };
-        self.files.push(Source { name, text, library, shown: true, starts });
+        let starts = starts(&text);
+        self.files.push(Source { name, text, library, shown: true, starts, moved: None });
         at
+    }
+
+    // The file as row `at`, after those there are, or in the place of one that is there.
+    pub fn place(&mut self, at: u32, name: String, text: Buf<u8>, library: Bool) with Alloc, Panic {
+        let last = self.add(name, text, library);
+        if last != at {
+            let _ = self.files.swap_remove(usize::from(at));
+        }
+    }
+
+    // Adds `more` to the end of the text of file `file`, and says where all of it is in the text its
+    // user has (elab::again).
+    pub fn grows(&mut self, file: u32, more: &[u8], moved: Moved) with Alloc, Panic {
+        let s = &mut self.files[usize::from(file)];
+        s.text.extend_from_slice(more);
+        s.moved = Some(moved)
+    }
+
+    // Where `p` is in the text that the user has of its file.
+    pub fn moved(&self, p: Place) -> Place with Panic {
+        match &self.at(p.file).moved {
+            Some(m) => Place { file: p.file, lo: m.at(p.lo), hi: m.at(p.hi) },
+            None => p,
+        }
     }
 
     // The row of a file that a message names and does not show, a manifest or an interface. Its
     // lines are those of `text`, which where it is empty has one place, the first byte.
     pub fn named(&mut self, name: String, text: Buf<u8>) -> u32 with Alloc, Panic {
         let at = self.add(name, text, false);
-        self.files[usize::from(at)].shown = false;
+        self.files[at].shown = false;
         at
     }
 
@@ -356,14 +416,24 @@ impl Sources {
                 library: s.library,
                 shown: s.shown,
                 starts: if own { Buf::from_slice(&s.starts) } else { Buf::new() },
+                moved: None,
             })
         };
         Sources { files }
     }
 
+    // The text of file `file`, which `give` puts back.
+    pub fn take(&mut self, file: u32) -> Buf<u8> with Alloc, Panic {
+        replace(&mut self.files[file].text, Buf::new())
+    }
+
+    pub fn give(&mut self, file: u32, text: Buf<u8>) with Free, Panic {
+        self.files[file].text = text
+    }
+
     // Has messages write file `file` as `name`.
     pub fn rename(&mut self, file: u32, name: String) with Free, Panic {
-        self.files[usize::from(file)].name = name
+        self.files[file].name = name
     }
 
     pub fn count(&self) -> usize {
@@ -371,7 +441,7 @@ impl Sources {
     }
 
     pub fn at(&self, file: u32) -> &Source with Panic {
-        &self.files[usize::from(file)]
+        &self.files[file]
     }
 
     // Where `p` starts.
@@ -391,17 +461,16 @@ impl Sources {
 
     // The text of `p`.
     pub fn slice(&self, p: Place) -> &[u8] with Panic {
-        &self.at(p.file).text[usize::from(p.lo)..usize::from(p.hi)]
+        &self.at(p.file).text[p.lo..p.hi]
     }
 }
 
 impl Source {
     pub fn loc(&self, byte: u32) -> Loc with Panic {
-        let line = self.starts.partition_point(|&s| s <= byte).max(1);
-        let lo = self.starts[line - 1].min(byte);
-        let col = 1u32;
-        for &b in &self.text[usize::from(lo)..usize::from(byte)] { if starts_char(b) { col += 1 } };
-        Loc { line: u32::try_from(line).expect("a line of a file"), col }
+        match &self.moved {
+            Some(m) => loc(&m.text, &m.starts, m.at(byte)),
+            None => loc(&self.text, &self.starts, byte),
+        }
     }
 
     // The byte `loc` names, a column past the end of its line at that end; none for a line the
@@ -410,7 +479,7 @@ impl Source {
         let (lo, hi) = self.line(loc.line)?;
         let at = lo;
         let left = loc.col;
-        for &b in &self.text[usize::from(lo)..usize::from(hi)] {
+        for &b in &self.text[lo..hi] {
             if starts_char(b) {
                 if left <= 1 { break };
                 left -= 1
@@ -435,8 +504,17 @@ impl Source {
     // The text of line `n`.
     pub fn line_text(&self, n: u32) -> Option<&[u8]> with Panic {
         let (lo, hi) = self.line(n)?;
-        Some(&self.text[usize::from(lo)..usize::from(hi)])
+        Some(&self.text[lo..hi])
     }
+}
+
+// Where `byte` of `text` is, whose lines start at `starts`.
+fn loc(text: &[u8], starts: &Buf<u32>, byte: u32) -> Loc with Panic {
+    let line = starts.partition_point(|&s| s <= byte).max(1);
+    let lo = starts[line - 1].min(byte);
+    let col = 1u32;
+    for &b in &text[usize::from(lo)..usize::from(byte)] { if starts_char(b) { col += 1 } };
+    Loc { line: u32::try_from(line).expect("a line of a file"), col }
 }
 
 // Whether `b` starts a UTF-8 character.

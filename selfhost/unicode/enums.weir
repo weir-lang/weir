@@ -1,0 +1,56 @@
+// The enums of std::ucd whose variants are a property's values.
+use std::buf::{Buf};
+use std::bytes::{replace};
+use std::string::{String};
+
+// `Grapheme_Cluster_Break` for `GraphemeClusterBreak` in small letters.
+fn snake(name: Str) -> String with Alloc {
+    let out = String::new();
+    for &c in name.as_bytes() {
+        if c in b'A'..=b'Z' {
+            if !out.is_empty() { out.push_str("_") };
+            out.push_utf8_lossy(&[c | 0x20])
+        } else {
+            out.push_utf8_lossy(&[c])
+        }
+    };
+    out
+}
+
+// Enum `name` of the values `vals` of `prop`, each by its long name without `_`.
+pub fn enumeration(out: &mut String, name: Str, prop: Str, vals: &Buf<Buf<Buf<u8>>>) with
+    Alloc,
+    Panic,
+{
+    let (fun, last) = (snake(name), vals.len() - 1);
+    out.push_fmt(
+        f"\n/// A value of Unicode's `{prop}` property: what [`{fun}`] answers.\npub enum {name}: copy {{\n",
+    );
+    let variant = |a: &Buf<Buf<u8>>| replace(&a[1], b"_", b"");
+    for a in vals { out.push_fmt(f"    /// `{a[1]}` (`{a[0]}`).\n    {variant(a)},\n") };
+    out.push_fmt(f"}}\n\nimpl Eq for {name} = DeriveEq;\n\nimpl {name} {{\n");
+    out.push_fmt(
+        f"    // The value numbered `i` in the tables.\n    fn nth(i: u32) -> {name} {{\n        match i {{\n",
+    );
+    for a in vals, i in 0usize.. {
+        if i == last {
+            out.push_fmt(f"            _ => {name}::{variant(a)},\n")
+        } else {
+            out.push_fmt(f"            {i} => {name}::{variant(a)},\n")
+        }
+    };
+    out.push_str("        }\n    }\n\n    // The value's number in the tables.\n");
+    out.push_str("    fn number(self) -> usize {\n        match self {\n");
+    for a in vals, i in 0usize.. { out.push_fmt(f"            {name}::{variant(a)} => {i},\n") };
+    out.push_str("        }\n    }\n");
+    out.push_fmt(
+        f"\n    /// The value's long name, as PropertyValueAliases.txt spells it (`{vals[0][1]}`).\n",
+    );
+    out.push_fmt(
+        f"    pub fn name(self) -> &[u8] {{\n        long_name({fun}_names(), self.number())\n    }}\n",
+    );
+    out.push_fmt(f"\n    /// The value's short name (`{vals[0][0]}`).\n");
+    out.push_fmt(
+        f"    pub fn short_name(self) -> &[u8] {{\n        short_name({fun}_names(), self.number())\n    }}\n}}\n",
+    )
+}

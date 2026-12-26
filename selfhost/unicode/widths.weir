@@ -1,0 +1,402 @@
+// std::width's tables: unicode-width 0.2.3's, by the steps of its scripts/unicode.py (lib.rs there, "Rules
+// for determining width").
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{BitSet};
+use std::string::{String};
+use unicode::data::{N, Ucd, decimal, hex, is_surrogate};
+use unicode::probes::{Asked, mix};
+use unicode::tables::{range_bytes, ranges, table};
+
+// What a code point is to the width of a text: how wide it is alone, and what it does to what stands
+// before it.
+enum State: copy {
+    Zero,
+    Narrow,
+    Wide,
+    Three,
+    LineFeed,
+    EmojiModifier,
+    RegionalIndicator,
+    EmojiPresentation,
+    Vs123,
+    Vs15,
+    Vs16,
+    JoiningGroupAlef,
+    CombiningLongSolidusOverlay,
+    HebrewLetterLamed,
+    BugineseLetterYa,
+    TifinaghConsonant,
+    LisuToneLetterMyaNaJeu,
+    OldTurkicLetterOrkhonI,
+    KhmerCoengEligibleLetter,
+    KiratRaiVowelSignE,
+    KiratRaiVowelSignAi,
+}
+
+impl Eq for State = DeriveEq;
+
+impl State {
+    // Its width by itself.
+    fn alone(self) -> u32 {
+        match self {
+            Zero | CombiningLongSolidusOverlay | Vs15 | Vs16 | Vs123 => 0,
+            Wide | EmojiModifier | EmojiPresentation => 2,
+            Three => 3,
+            _ => 1,
+        }
+    }
+
+    // Its two bits in the table: 3 has std::width's `special` say which it is.
+    fn bits(self) -> u8 {
+        match self {
+            Zero => 0,
+            Narrow => 1,
+            Wide => 2,
+            _ => 3,
+        }
+    }
+}
+
+// What std::width's `special` answers of a code point that the table marks 3, as it is written there.
+fn special(u: u32, wide: Bool) -> State {
+    match u {
+        0x0A => LineFeed,
+        0x338 if wide => CombiningLongSolidusOverlay,
+        0x5DC => HebrewLetterLamed,
+        0x622..=0x882 => JoiningGroupAlef,
+        0x1780..=0x17AF => KhmerCoengEligibleLetter,
+        0x17D8 => Three,
+        0x1A10 => BugineseLetterYa,
+        0x2D31..=0x2D6F => TifinaghConsonant,
+        0xA4FC..=0xA4FD => LisuToneLetterMyaNaJeu,
+        0xFE00..=0xFE02 if wide => Vs123,
+        0xFE01 if !wide => Vs123,
+        0xFE0E if !wide => Vs15,
+        0xFE0F => Vs16,
+        0x10C03 => OldTurkicLetterOrkhonI,
+        0x16D67 => KiratRaiVowelSignE,
+        0x16D68 => KiratRaiVowelSignAi,
+        0x1F1E6..=0x1F1FF => RegionalIndicator,
+        0x1F3FB..=0x1F3FF => EmojiModifier,
+        _ => EmojiPresentation,
+    }
+}
+
+// East_Asian_Width, as far as it matters.
+enum Eaw: copy {
+    Slim,
+    Broad,
+    Either,
+}
+
+impl Eq for Eaw = DeriveEq;
+
+pub struct Widths {
+    // The state of each code point, elsewhere and among East Asian text.
+    plain: Buf<State>,
+    asian: Buf<State>,
+    // The sets std::width asks, in the order of its tables.
+    sets: Buf<(Str, BitSet<u32>)>,
+}
+
+// The canonical decomposition of a code point.
+struct Taken: forget copy {
+    of: u32,
+    first: u32,
+    second: Option<u32>,
+}
+
+fn decompositions(u: &Ucd) -> Buf<Taken> with Alloc, Panic {
+    let out: Buf<Taken> = Buf::new();
+    for r in u.rows("UnicodeData.txt") {
+        let d = r.field(2);
+        if d.is_empty() || d.starts_with(b"<") { continue };
+        let of = hex(r.field(0));
+        out.push(match d.split_once(b' ') {
+            Some((a, b)) => Taken { of, first: hex(a), second: Some(hex(b)) },
+            None => Taken { of, first: hex(d), second: None },
+        })
+    };
+    out
+}
+
+fn eaws(u: &Ucd, taken: &Buf<Taken>) -> Buf<Eaw> with Alloc, Free, Panic {
+    let out: Buf<Eaw> = Buf::new();
+    out.resize(usize::from(N), Slim);
+    for r in u.rows("EastAsianWidth.txt") {
+        let v = r.field(1);
+        let w = if v == b"W" || v == b"F" { Broad } else if v == b"A" { Either } else { Slim };
+        for c in r.points() { out[usize::from(c)] = w }
+    };
+    for c in u.members("LineBreak.txt", |v| v == b"AI").iter() { out[usize::from(c)] = Either };
+    // A letter is as wide as its neighbours, whatever the text around.
+    let letters = u.members("DerivedGeneralCategory.txt", |v| v[0] == b'L' || v == b"Sk");
+    for c in letters.iter() { if out[usize::from(c)] == Either { out[usize::from(c)] = Slim } };
+    out[0x387] = Either;
+    for t in taken {
+        if t.second == Some(0x338) && out[usize::from(t.first)] == Either {
+            out[usize::from(t.of)] = Either
+        }
+    };
+    out
+}
+
+// The code points that take no cell.
+fn zeros(u: &Ucd) -> BitSet<u32> with Alloc, Free, Panic {
+    let out = u.members(
+        "DerivedCoreProperties.txt",
+        |v| v == b"Default_Ignorable_Code_Point" || v == b"Grapheme_Extend",
+    );
+    for c in [0xFF9Eu32, 0xFF9F] {
+        out.remove(c);
+    };
+    out.union_with(&u.members("HangulSyllableType.txt", |v| v == b"V" || v == b"T"));
+    for c in [0x070Fu32, 0x0605, 0x0890, 0x0891, 0x08E2] {
+        out.insert(c);
+    };
+    let before = u.members("GraphemeBreakProperty.txt", |v| v == b"Prepend");
+    before.difference_with(&u.members("PropList.txt", |v| v == b"Prepended_Concatenation_Mark"));
+    out.union_with(&before);
+    for c in [0x115Fu32, 0x2D7F] {
+        out.remove(c);
+    };
+    out.insert(0xA8FA);
+    out
+}
+
+// Whether a coeng stacks what follows it under the Khmer letter `c`.
+fn takes_coeng(c: u32) -> Bool {
+    match c {
+        0x1780..=0x1782 | 0x1784..=0x1787 | 0x1789..=0x178C | 0x178E..=0x1793 => true,
+        0x1795..=0x1798
+        | 0x179B..=0x179D
+        | 0x17A0
+        | 0x17A2
+        | 0x17A7
+        | 0x17AB
+        | 0x17AC
+        | 0x17AF => true,
+        _ => false,
+    }
+}
+
+impl Widths {
+    pub fn of(u: &Ucd) -> Widths with Alloc, Free, Panic {
+        let taken = decompositions(u);
+        let (eaws, zeros) = (eaws(u, &taken), zeros(u));
+        let (plain, asian): (Buf<State>, Buf<State>) = (Buf::new(), Buf::new());
+        for c in 0..N {
+            let w = eaws[usize::from(c)];
+            let zero = zeros.contains(c);
+            plain.push(if zero { Zero } else if w == Broad { Wide } else { Narrow });
+            asian.push(if zero { Zero } else if w == Slim { Narrow } else { Wide })
+        };
+        let both = |c: u32, s: State| {
+            plain[usize::from(c)] = s;
+            asian[usize::from(c)] = s
+        };
+        both(0x0A, LineFeed);
+        both(0x05DC, HebrewLetterLamed);
+        for c in u.members("DerivedJoiningGroup.txt", |v| v == b"Alef").iter() {
+            both(c, JoiningGroupAlef)
+        };
+        for c in 0x1780u32..=0x17AF { if takes_coeng(c) { both(c, KhmerCoengEligibleLetter) } };
+        both(0x17A4, Wide);
+        both(0x17D8, Three);
+        both(0x1A10, BugineseLetterYa);
+        for c in 0x2D31u32..=0x2D65 { both(c, TifinaghConsonant) };
+        both(0x2D6F, TifinaghConsonant);
+        both(0xA4FC, LisuToneLetterMyaNaJeu);
+        both(0xA4FD, LisuToneLetterMyaNaJeu);
+        both(0xFE0F, Vs16);
+        both(0x10C03, OldTurkicLetterOrkhonI);
+        both(0x16D67, KiratRaiVowelSignE);
+        both(0x16D68, KiratRaiVowelSignAi);
+        let emoji = |p: &[u8]| u.members("emoji-data.txt", |v| v == p);
+        let shown = emoji(b"Emoji_Presentation");
+        for c in shown.iter() { both(c, EmojiPresentation) };
+        for c in emoji(b"Emoji_Modifier").iter() { both(c, EmojiModifier) };
+        for c in u.members("PropList.txt", |v| v == b"Regional_Indicator").iter() {
+            both(c, RegionalIndicator)
+        };
+        asian[0x338] = CombiningLongSolidusOverlay;
+        asian[0xFE00] = Vs123;
+        asian[0xFE02] = Vs123;
+        plain[0xFE01] = Vs123;
+        plain[0xFE0E] = Vs15;
+        for c in 0..N {
+            for (wide, s) in [(false, plain[usize::from(c)]), (true, asian[usize::from(c)])] {
+                if s.bits() == 3 && special(c, wide) != s {
+                    Panic.panic(
+                        "std::width's `special` answers another state: write the new one there and here",
+                    )
+                }
+            }
+        };
+        let joined = u.members("DerivedJoiningType.txt", |v| v == b"T");
+        let opaque: BitSet<u32> = BitSet::new();
+        for c in 0..N {
+            if plain[usize::from(c)].alone() == 0 && !joined.contains(c) {
+                opaque.insert(c);
+            }
+        };
+        let (styled, texts) = sequences(u);
+        texts.intersect_with(&shown);
+        for c in 0x1F200u32..0x1F300 {
+            texts.remove(c);
+        };
+        let sets: Buf<(Str, BitSet<u32>)> = Buf::new();
+        sets.push(("non_transparent_zero_widths", opaque));
+        sets.push(("solidus_transparent", solidus(u, &taken)));
+        sets.push(("emoji_presentation", styled));
+        sets.push(("text_presentation", texts));
+        sets.push(("emoji_modifier_base", emoji(b"Emoji_Modifier_Base")));
+        Widths { plain, asian, sets }
+    }
+
+    // The width of `u` as one character, none of a control.
+    fn of_char(&self, u: u32, wide: Bool) -> Option<u32> with Panic {
+        match u {
+            0x20..=0x7E => Some(1),
+            0..=0x9F => None,
+            _ => Some((if wide { &self.asian } else { &self.plain })[usize::from(u)].alone()),
+        }
+    }
+
+    // Three levels: `width_root[u >> 13]` numbers 64 bytes of `width_middle`, whose byte `(u >> 7) & 63`
+    // numbers 32 of `width_leaves`, which have the two bits of `u` at `2 * (u & 3)` of byte `(u >> 2) & 31`.
+    // The other root is of East Asian text, with the same rows.
+    pub fn write(&self, out: &mut String) with Alloc, Free, Panic {
+        let (roots, middle, leaves): (
+            Buf<Buf<u8>>,
+            Buf<u8>,
+            Buf<u8>,
+        ) = (Buf::new(), Buf::new(), Buf::new());
+        for of in [&self.plain, &self.asian] {
+            let root: Buf<u8> = Buf::new();
+            for top in 0..N >> 13 {
+                let row = [0u8; 64];
+                for m in 0u32..64 {
+                    let leaf = [0u8; 32];
+                    for i in 0u32..128 {
+                        let b = of[usize::from(top << 13 | m << 7 | i)].bits();
+                        leaf[usize::from(i >> 2)] |= b << (2 * (i & 3))
+                    };
+                    row[usize::from(m)] = row_of(&mut leaves, &leaf)
+                };
+                root.push(row_of(&mut middle, &row))
+            };
+            roots.push(root)
+        };
+        table(out, b"width_root", &roots[0]);
+        table(out, b"width_root_cjk", &roots[1]);
+        table(out, b"width_middle", &middle);
+        table(out, b"width_leaves", &leaves);
+        for (name, set) in &self.sets { table(out, name.as_bytes(), &range_bytes(&ranges(set))) }
+    }
+
+    // On either side of each change of the width, and the ends of what has none, the surrogates and all.
+    pub fn probes(&self) -> Buf<(u32, u32)> with Alloc, Panic {
+        let out: Buf<(u32, u32)> = Buf::new();
+        for q in 0u32..2 {
+            let at: BitSet<u32> = BitSet::new();
+            for u in [0u32, 0x1F, 0x20, 0x7E, 0x7F, 0x9F, 0xA0, 0xD7FF, 0xE000, N - 1] {
+                at.insert(u);
+            };
+            for u in 1..N {
+                if self.of_char(u, q == 1) != self.of_char(u - 1, q == 1) {
+                    at.insert(u - 1);
+                    at.insert(u);
+                }
+            };
+            for u in at.iter() { if !is_surrogate(u) { out.push((u, q)) } }
+        };
+        out
+    }
+}
+
+// The number of `item` among the rows of `all`, which it is added to when it is new.
+fn row_of(all: &mut Buf<u8>, item: &[u8]) -> u8 with Alloc, Panic {
+    let n = all.len() / item.len();
+    let k = 0usize;
+    while k < n && &all[k * item.len()..(k + 1) * item.len()] != item { k += 1 };
+    if k == n { all.extend_from_slice(item) };
+    u8::try_from(k).expect("at most 256 rows")
+}
+
+// What a long solidus over what is before it passes: marks that sit on a letter, and what is seen as
+// nothing.
+fn solidus(u: &Ucd, taken: &Buf<Taken>) -> BitSet<u32> with Alloc, Free, Panic {
+    let out = u.members("DerivedCoreProperties.txt", |v| v == b"Default_Ignorable_Code_Point");
+    out.intersect_with(&u.members("DerivedGeneralCategory.txt", |v| v[0] == b'M'));
+    out.insert(0x200D);
+    // std::width's `is_ligature_transparent` has these written out.
+    let known: BitSet<u32> = BitSet::new();
+    for (a, b) in [
+        (0x34Fu32, 0x34Fu32),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180D),
+        (0x180F, 0x180F),
+        (0x200D, 0x200D),
+        (0xFE00, 0xFE0F),
+        (0xE0100, 0xE01EF),
+    ] {
+        for c in a..=b {
+            known.insert(c);
+        }
+    };
+    if !(out.is_subset(&known) && known.is_subset(&out)) {
+        Panic.panic(
+            "std::width's `is_ligature_transparent` is of other marks now: write them there and here",
+        )
+    };
+    let lam = u.members("DerivedJoiningGroup.txt", |v| v == b"Lam");
+    let of_lam = [0x644u32, 0x6B5, 0x6B6, 0x6B7, 0x6B8, 0x76A, 0x8A6, 0x8C7];
+    if lam.len() != of_lam.len() || !of_lam.iter().all(|c| lam.contains(*c)) {
+        Panic.panic("std::width's `is_lam` is of other letters now: write them there and here")
+    };
+    for r in u.rows("UnicodeData.txt") {
+        if 1 < decimal(r.field(1)) {
+            out.insert(hex(r.field(0)));
+        }
+    };
+    let grew = true;
+    while grew {
+        grew = false;
+        for t in taken {
+            let second = t.second.map_or(true, |c| out.contains(c));
+            if second && out.contains(t.first) { grew |= out.insert(t.of) }
+        }
+    };
+    out
+}
+
+// The characters that a variation selector shows as emoji, and those it shows as text.
+fn sequences(u: &Ucd) -> (BitSet<u32>, BitSet<u32>) with Alloc, Panic {
+    let (styled, texts): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
+    for r in u.rows("emoji-variation-sequences.txt") {
+        let (base, vs) = r.field(0).split_once(b' ').expect("a base and a selector");
+        if vs.trim() == b"FE0F" {
+            styled.insert(hex(base));
+        } else {
+            texts.insert(hex(base));
+        }
+    };
+    (styled, texts)
+}
+
+impl Asked for Widths {
+    // To question 0 the width of the character, to 1 that among East Asian text.
+    fn answer(&self, h: u64, u: u32, q: u32) -> u64 with Panic {
+        mix(h, u64::from(self.of_char(u, q == 1) ?? 255))
+    }
+
+    fn weight(&self, _q: u32) -> usize {
+        1
+    }
+
+    fn budget(&self) -> usize {
+        4000
+    }
+}

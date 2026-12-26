@@ -47,13 +47,14 @@ pub handler Threaded(jobs: usize): shared cross for Many with th: Threads {
     }
 }
 
-// The threads there are, `jobs` of them at most.
+// The threads there are, `jobs` of them at most. Under `Alone` that is one whatever `jobs` is, which the
+// compiler sees: a program for one thread has no copy of what several would run.
 pub handler AtMost(jobs: usize) for Many with Many {
     fn width() {
-        self.jobs.min(Many.width())
+        if Many.width() < 2 { 1 } else { self.jobs.min(Many.width()) }
     }
     fn run(n, f) {
-        if self.jobs < 2 {
+        if Many.width() < 2 || self.jobs < 2 {
             for i in 0..n { f(i) };
             return
         };
@@ -92,12 +93,12 @@ pub fn each_or<T: owned + portable + drops {Alloc}>(
 ) -> Buf<T> with Many, Lock portable, Alloc portable, Panic {
     let out: Buf<T> = Buf::with_capacity(n);
     for r in each(n, |i| {
-        let (made, why): (Option<T>, Str) = (None, "");
-        with Ended(&mut why) {
+        let made: Option<T> = None;
+        let why = with Ended {
             made = Some(f(i));
-            true
+            None
         };
-        made.ok_or(why)
+        ended(made, why)
     }).into_iter() {
         match r {
             Ok(x) => out.push(x),
@@ -107,12 +108,31 @@ pub fn each_or<T: owned + portable + drops {Alloc}>(
     out
 }
 
-// The same handler whatever a part answers, so what parts of several kinds call is compiled for them
-// once.
-handler Ended(mut why: &mut Str) for Panic -> Bool {
+// Answers what a panic says. Work whose panics are caught is under this one handler, whatever it
+// makes, so that it is compiled once.
+pub handler Ended for Panic -> Option<Str> {
     fn panic(m) {
-        *self.why = m;
-        false
+        Some(m)
+    }
+}
+
+// What `work` makes, or the panic that ended it.
+pub fn tried<T: owned + drops {Alloc}>(
+    work: fn() -> T with Panic {panic: raise} quiet portable,
+) -> Result<T, Str> with Alloc {
+    let made: Option<T> = None;
+    let why = with Ended {
+        made = Some(work());
+        None
+    };
+    ended(made, why)
+}
+
+// What came of work that made `made`, or else ended by the panic `why`.
+fn ended<T: owned>(made: Option<T>, why: Option<Str>) -> Result<T, Str> {
+    match made {
+        Some(x) => Ok(x),
+        None => Err(why ?? "a panic with no words"),
     }
 }
 

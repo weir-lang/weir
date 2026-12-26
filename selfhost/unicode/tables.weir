@@ -1,0 +1,261 @@
+// Tables of bytes and the Weir that holds them, in the forms std::unicode, std::ucd and std::width read.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::map::{HashMap};
+use std::string::{String};
+use std::wire::{put_u16_le, put_u32_le};
+use unicode::data::{N, is_surrogate};
+
+pub fn put_u24(out: &mut Buf<u8>, v: u32) with Alloc, Panic {
+    if 1 << 24 <= v { Panic.panic("a value fits 24 bits") };
+    out.push(v.wrap::<u8>());
+    out.push((v >> 8).wrap::<u8>());
+    out.push((v >> 16).wrap::<u8>())
+}
+
+// `b` as a byte string literal.
+fn literal(out: &mut String, b: &[u8]) with Alloc {
+    out.push_str("b\"");
+    for &x in b {
+        if x in b' '..=b'~' && x != b'"' && x != b'\\' {
+            out.push_utf8_lossy(&[x])
+        } else {
+            out.push_fmt(f"\\x{x:02x}")
+        }
+    };
+    out.push_str("\"")
+}
+
+// A private function `name` that answers the bytes `b`.
+pub fn table(out: &mut String, name: &[u8], b: &[u8]) with Alloc {
+    out.push_fmt(f"\nfn {name}() -> &[u8] {{\n    ");
+    literal(out, b);
+    out.push_str("\n}\n")
+}
+
+// The number of `item` among those of `out`, each as long, which it is added to when it is new.
+fn number(met: &mut HashMap<Buf<u8>, u8>, out: &mut Buf<u8>, item: &[u8]) -> u8 with Alloc, Panic {
+    if let Some(&n) = met.get_view(item) { return n };
+    let n = u8::try_from(met.len()).expect("at most 256 distinct rows");
+    met.insert(Buf::from_slice(item), n);
+    out.extend_from_slice(item);
+    n
+}
+
+// The set as a bitset of three levels (std::unicode's `bit`): `<name>_index`'s byte `u >> 10` numbers 8
+// bytes of `<name>_chunks`, whose byte `(u >> 7) & 7` numbers 16 of `<name>_words`, which have bit
+// `u & 127`, the low one first. The index ends after the last 1,024 values that hold a member.
+pub fn bits(out: &mut String, name: Str, set: &BitSet<u32>) with Alloc, Panic {
+    let last = 0u32;
+    for u in set.iter() { last = u };
+    let (index, chunks, words): (Buf<u8>, Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new(), Buf::new());
+    let (chunk_of, word_of): (
+        HashMap<Buf<u8>, u8>,
+        HashMap<Buf<u8>, u8>,
+    ) = (HashMap::new(), HashMap::new());
+    for block in 0..(last >> 10) + 1 {
+        let chunk = [0u8; 8];
+        for w in 0u32..8 {
+            let word = [0u8; 16];
+            for i in 0u32..128 {
+                if set.contains(block << 10 | w << 7 | i) {
+                    word[usize::from(i >> 3)] |= 1 << (i & 7)
+                }
+            };
+            chunk[usize::from(w)] = number(&mut word_of, &mut words, &word)
+        };
+        index.push(number(&mut chunk_of, &mut chunks, &chunk))
+    };
+    table(out, String::from_fmt(f"{name}_index").as_bytes(), &index);
+    table(out, String::from_fmt(f"{name}_chunks").as_bytes(), &chunks);
+    table(out, String::from_fmt(f"{name}_words").as_bytes(), &words)
+}
+
+// A run of a map: `count` values from `first`, `step` apart, that map to themselves and `off`, modulo
+// 2^24; a step of 0 is of one value that maps to several, `off` their number.
+pub struct Run: forget copy {
+    pub first: u32,
+    pub count: u32,
+    pub step: u32,
+    pub off: u32,
+}
+
+impl Run {
+    pub fn last(self) -> u32 {
+        self.first +% self.step *% (self.count -% 1)
+    }
+
+    // Whether the run goes on with `u`, above its last; it then does.
+    fn takes(&mut self, u: u32, off: u32) -> Bool {
+        if self.off != off || self.step == 0 || 255 <= self.count { return false };
+        let gap = u -% self.last();
+        if self.count == 1 {
+            if 2 < gap { return false };
+            self.step = gap
+        } else if gap != self.step {
+            return false
+        };
+        self.count +%= 1;
+        true
+    }
+}
+
+pub fn way(from: u32, to: u32) -> u32 {
+    (to -% from) & 0xFF_FFFF
+}
+
+// The runs of the pairs `of`, which are by their firsts. With `two`, a value may go on with the last run
+// but one, so two that interleave (`Āā`) are a run each.
+pub fn runs(of: &Buf<(u32, u32)>, two: Bool) -> Buf<Run> with Alloc, Panic {
+    let out: Buf<Run> = Buf::new();
+    for &(u, to) in of { goes_on(&mut out, u, way(u, to), two) };
+    out
+}
+
+pub fn goes_on(out: &mut Buf<Run>, u: u32, off: u32, two: Bool) with Alloc, Panic {
+    let n = out.len();
+    if 0 < n && out[n - 1].takes(u, off) { return };
+    if two && 1 < n && out[n - 2].takes(u, off) { return };
+    out.push(Run { first: u, count: 1, step: 1, off })
+}
+
+pub fn run_bytes(rs: &Buf<Run>) -> Buf<u8> with Alloc, Panic {
+    if 1 << 16 <= rs.len() { Panic.panic("the search for a run takes 16 halvings") };
+    let out: Buf<u8> = Buf::new();
+    for r in rs {
+        put_u24(&mut out, r.first);
+        out.push(r.count.wrap::<u8>());
+        out.push(r.step.wrap::<u8>());
+        put_u24(&mut out, r.off)
+    };
+    out
+}
+
+// The ranges of a set's scalar values, first and last.
+pub fn ranges(set: &BitSet<u32>) -> Buf<(u32, u32)> with Alloc {
+    let out: Buf<(u32, u32)> = Buf::new();
+    for u in set.iter() {
+        if is_surrogate(u) { continue };
+        if let Some(r) = out.last_mut() {
+            if r.1 +% 1 == u {
+                r.1 = u;
+                continue
+            }
+        };
+        out.push((u, u))
+    };
+    out
+}
+
+pub fn range_bytes(rs: &Buf<(u32, u32)>) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for &(a, b) in rs {
+        put_u24(&mut out, a);
+        put_u24(&mut out, b)
+    };
+    out
+}
+
+// A value a code point (std::ucd's `value`): where each run of one value starts, 24 bits, and the
+// value, 16.
+pub fn parts(v: &Buf<u16>) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let last: Option<u16> = None;
+    for u in 0..N {
+        let x = v[usize::from(u)];
+        if last == Some(x) { continue };
+        put_u24(&mut out, u);
+        put_u16_le(&mut out, x);
+        last = Some(x)
+    };
+    if 1 << 16 <= out.len() / 5 { Panic.panic("the search for a value takes 16 halvings") };
+    out
+}
+
+// Entries of any length, searched by halves (std::ucd's `entry`): their count, where each starts from
+// the table's start, 16 bits each, and they.
+pub fn entries(es: &Buf<Buf<u8>>) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    put_u16_le(&mut out, u16::try_from(es.len()).expect("few entries"));
+    let at = 2 + 2 * es.len();
+    for e in es {
+        put_u16_le(&mut out, u16::try_from(at).expect("an offset is 16 bits"));
+        at += e.len()
+    };
+    for e in es { out.extend_from_slice(e) };
+    out
+}
+
+pub fn put_counted(out: &mut Buf<u8>, s: &[u8]) with Alloc, Panic {
+    out.push(u8::try_from(s.len()).expect("a name is short"));
+    out.extend_from_slice(s)
+}
+
+// Of each value of `vals` its long name and its short one.
+pub fn names(vals: &Buf<Buf<Buf<u8>>>) -> Buf<u8> with Alloc, Panic {
+    let es: Buf<Buf<u8>> = Buf::new();
+    for a in vals {
+        let e: Buf<u8> = Buf::new();
+        put_counted(&mut e, &a[1]);
+        put_counted(&mut e, &a[0]);
+        es.push(e)
+    };
+    entries(&es)
+}
+
+// A name as it is looked up (UAX44-LM3, as regex-syntax 0.8.12 reads it): in ASCII's small letters with
+// no blank, `_` or `-`, nor a leading `is`, but for `isc`.
+fn plain(name: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for &c in name {
+        if c == b' ' || c == b'_' || c == b'-' || 0x7F < c { continue };
+        out.push(if c in b'A'..=b'Z' { c | 0x20 } else { c })
+    };
+    let is = 2 <= name.len() && name[0] | 0x20 == b'i' && name[1] | 0x20 == b's';
+    if is && out.as_bytes() != b"isc" {
+        Buf::from_slice(out.as_bytes().strip_prefix(b"is") ?? b"")
+    } else {
+        out
+    }
+}
+
+// What names lead to: each once, by its plain form.
+pub struct Lookup {
+    pairs: Buf<(Buf<u8>, Buf<u8>)>,
+}
+
+impl Lookup {
+    pub fn new() -> Lookup with Alloc {
+        Lookup { pairs: Buf::new() }
+    }
+
+    pub fn add(&mut self, name: &[u8], code: &[u8]) with Alloc, Panic {
+        let name = plain(name);
+        for p in &self.pairs {
+            if p.0 != name { continue };
+            if p.1.as_bytes() != code { Panic.panic("a name leads to two things") };
+            return
+        };
+        self.pairs.push((name, Buf::from_slice(code)))
+    }
+
+    pub fn bytes(&self) -> Buf<u8> with Alloc, Panic {
+        let order: Buf<usize> = (0..self.pairs.len()).iter().collect();
+        order.sort_by(|a, b| self.pairs[*a].0.cmp(&self.pairs[*b].0) is Less);
+        let es: Buf<Buf<u8>> = Buf::new();
+        for &k in &order {
+            let e: Buf<u8> = Buf::new();
+            put_counted(&mut e, &self.pairs[k].0);
+            e.extend_from_slice(&self.pairs[k].1);
+            es.push(e)
+        };
+        entries(&es)
+    }
+}
+
+// Little-endian words, each a code point and above it a question.
+pub fn probe_bytes(ps: &[(u32, u32)]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for &(u, q) in ps { put_u32_le(&mut out, u | q << 24) };
+    out
+}

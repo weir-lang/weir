@@ -1,0 +1,76 @@
+// What of a document the gate judges: its fenced blocks, and the headings they are under.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+
+pub enum Piece: copy {
+    // A heading of so many `#`, and its text.
+    Heading(usize, &[u8]),
+    Block(Block),
+}
+
+// The lines of ```` ```<info> ```` to its close, `line` where it opens. One with no `info` is none.
+pub struct Block: copy {
+    pub line: u32,
+    pub info: &[u8],
+    pub body: &[u8],
+}
+
+impl Block {
+    // The line of its close.
+    pub fn end(self) -> u32 with Panic {
+        self.line + u32::try_from(self.body.count(b"\n")).expect("a document is short") + 1
+    }
+}
+
+// Where the line after byte `at` of `text` starts, and the line there without its end.
+fn line_at(text: &[u8], at: usize) -> (&[u8], usize) with Panic {
+    let rest = &text[at..];
+    match rest.iter().position(|c| *c == b'\n') {
+        Some(n) => (&rest[..n], at + n + 1),
+        None => (rest, text.len()),
+    }
+}
+
+fn hashes(line: &[u8]) -> usize {
+    let n = line.iter().position(|c| *c != b'#') ?? 0;
+    if line.get(n).copied() == Some(b' ') { n } else { 0 }
+}
+
+// Those of `text`, in its order.
+pub fn pieces(text: &[u8]) -> Buf<Piece> with Alloc, Panic {
+    let out: Buf<Piece> = Buf::new();
+    let (at, n): (usize, u32) = (0, 0);
+    while at < text.len() {
+        let (line, next) = line_at(text, at);
+        at = next;
+        n += 1;
+        if hashes(line) != 0 {
+            out.push(Piece::Heading(hashes(line), line[hashes(line)..].trim()))
+        };
+        let Some(info) = line.trim_end().strip_prefix(b"```") else { continue };
+        if info.is_empty() { continue };
+        let (to, k) = (at, 0u32);
+        let close = loop {
+            if to == text.len() { break None };
+            let (l, after) = line_at(text, to);
+            k += 1;
+            if l.trim_end() == b"```" { break Some(after) };
+            to = after
+        };
+        let after = close ?? continue;
+        out.push(Piece::Block(Block { line: n, info, body: &text[at..to] }));
+        at = after;
+        n += k
+    };
+    out
+}
+
+#[test]
+fn a_document_s_blocks_and_headings() with Alloc, Panic {
+    let ps = pieces(b"# a\n```\nx\n```weir b.weir\nfn\n\n```\n## c\n```text\n");
+    assert_eq(ps.len(), 3);
+    assert(ps[0] is Piece::Heading(1, b"a"), "the first is a heading");
+    let Piece::Block(b) = ps[1] else { Panic.panic("the second is a block") };
+    assert_eq((b.line, b.info, b.body), (4, b"weir b.weir", b"fn\n\n"));
+    assert(ps[2] is Piece::Heading(2, _), "one that is not closed is none")
+}

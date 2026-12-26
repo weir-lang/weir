@@ -1,0 +1,229 @@
+// Rust's borrow checker as a judge of this one (tests/rust-oracle/README.md): each file there is a
+// test of Rust's own, translated, and `EXPECTED` pins what comes of it: the verdict and the rules
+// it breaks, the monitor that a run without the checker fires, and how the two languages'
+// verdicts compare. A row that moves is a rule that did, for the better or not.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String, joined};
+use diag::{Severity};
+use gate::part::{Chosen, Judge, files_in};
+use gate::shelf::{Beside, Shelf};
+use gate::surface::{checked, names};
+use gate::verdict::{Broken, Dies};
+use interp::code::{Code};
+use interp::compile::{compile};
+use interp::explore::{Search, explore};
+use interp::explore::path::{Rarely};
+use interp::program::{End, Ran};
+use interp::stop::{Stopped};
+use interp::trees::{Trees};
+use interp::world::{Nowhere};
+use many::{Alone, Many, each};
+use surface::lex::{lex};
+use surface::token::{Syntax, Tok};
+use surface::word::{Word};
+use tool::files::{Entry, Files, Kind, join, read_text};
+
+const DIR: &[u8] = b"tests/rust-oracle";
+const EXPECTED: &[u8] = b"tests/rust-oracle/expected.tsv";
+// The rows this checker has otherwise than the one written in Rust, whose table that is.
+const OURS: &[u8] = b"tests/rust-oracle/self.tsv";
+// Steps a path may take: a loop that never ends says nothing here.
+const FUEL: u64 = 300_000;
+
+// What Rust says of the test: Miri's `pass` is an `accept`, and `ub` its aliasing models' word.
+enum Rust: copy {
+    Reject,
+    Accept,
+    Ub,
+}
+
+impl Rust {
+    fn name(self) -> Str {
+        match self {
+            Reject => "reject",
+            Accept => "accept",
+            Ub => "ub",
+        }
+    }
+}
+
+// Rust's verdict in the header of the translation `text`, `None` for a header that lacks one, its
+// test or what was changed.
+fn told(text: &[u8]) -> Option<Rust> {
+    let (of, how, verdict) = (false, false, None);
+    for l in text.lines() {
+        let l = l.trim();
+        if l.is_empty() { continue };
+        let Some(l) = l.strip_prefix(b"//") else { break };
+        let Some((field, value)) = l.trim().split_once(b':') else { continue };
+        match field {
+            b"rust" => of = true,
+            b"translation" | b"adapted" => how = true,
+            b"rust-verdict" => {
+                let value = value.trim();
+                let word = if let Some((w, _)) = value.split_once(b' ') { w } else { value };
+                verdict = match word {
+                    b"reject" => Some(Reject),
+                    b"accept" | b"pass" => Some(Accept),
+                    b"ub" => Some(Ub),
+                    _ => None,
+                }
+            },
+            _ => (),
+        }
+    };
+    if of && how { verdict } else { None }
+}
+
+handler Unlexed for Syntax {
+    fallible fn error(_lo, _hi, _msg, _mend) {}
+}
+
+fn is_unsafe(text: &Buf<u8>) -> Bool with Alloc, Panic {
+    let l = with Unlexed { lex(text) };
+    l.toks.iter().any(|t| t.tok is Tok::Ident(Word::Unsafe))
+}
+
+// The first monitor that a path of the program fires; `-` where none does, and `?` where no run
+// says so either.
+fn monitor(code: &Code) -> String with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+{
+    with Nowhere;
+    let ex = explore(code, Search { path_fuel: FUEL, rarely: Rarely {} });
+    if let Some((_, Ran { end: End::Stopped(why), .. })) = &ex.last {
+        match why {
+            Stopped::Violation(m, _) => return String::from_str(m.name()),
+            Stopped::IllFormed(_) => return String::from_str("ill-formed"),
+            _ => (),
+        }
+    };
+    String::from_str(if ex.outcomes.is_empty() { "?" } else { "-" })
+}
+
+// The row of the translation at `path` but for its name, as `EXPECTED` writes it.
+fn row(path: &[u8], own: &Shelf, std: &Shelf) -> Result<String, String> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let Some(text) = own.get(path) else { return Err(String::from_str("it is not read")) };
+    let Some(rust) = told(text) else {
+        return Err(
+            String::from_str("its header lacks its test, Rust's verdict or what was adapted"),
+        )
+    };
+    with Alone;
+    with Beside(own, std);
+    let cx = std.context(|m| names(text, m));
+    let (steps, gap) = (Buf::new(), None);
+    let left = checked(path, &mut cx, &mut steps, &mut gap);
+    if let Some(why) = gap { return Err(why) };
+    let rules: Buf<String> = Buf::new();
+    for d in &cx.faults {
+        let rule = String::from_str(d.code);
+        if d.severity == Severity::Error && !rules.contains(&rule) { rules.push(rule) }
+    };
+    rules.sort();
+    let fires = match left {
+        // One that breaks a rule of the surface leaves no program to run.
+        Some((prog, std)) if !rules.iter().any(|r| r.as_bytes().starts_with(b"S-")) => {
+            with Dies(path);
+            let trees = Trees::new(std, prog);
+            monitor(&compile(&mut trees))
+        },
+        _ => String::from_str("?"),
+    };
+    let quiet = fires.as_bytes() is b"-" | b"?";
+    let accepted = rules.is_empty();
+    let class = match rust {
+        _ if accepted && !quiet => {
+            if !is_unsafe(text) {
+                "HOLE"
+            } else if rust is Ub {
+                "UNSAFE-AGREE"
+            } else {
+                "UNSAFE-STRICTER"
+            }
+        },
+        Accept if accepted => "AGREE-ACCEPT",
+        Ub if accepted && is_unsafe(text) => "MONITOR-GAP",
+        _ if accepted => "ADMITS-MORE",
+        Accept => if quiet { "PRECISION" } else { "MODEL-STRICTER" },
+        _ => "AGREE-REJECT",
+    };
+    let verdict = if accepted { "accept" } else { "reject" };
+    let broken = if accepted {
+        String::from_str("-")
+    } else {
+        String::from_fmt(&joined(&rules, ","))
+    };
+    Ok(String::from_fmt(f"{rust.name()}\t{verdict}\t{broken}\t{fires}\t{class}"))
+}
+
+// What `EXPECTED` calls the file at `path`.
+fn named(path: &[u8]) -> &[u8] with Panic {
+    &path[DIR.len() + 1..]
+}
+
+// Every translation's row, each `file`, then its five columns.
+pub fn oracle(of: &Chosen, std: &Shelf) with
+    Judge,
+    Files,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let expected = read_text(EXPECTED).ok() ?? Buf::new();
+    let ours = read_text(OURS).ok() ?? Buf::new();
+    let want: HashMap<&[u8], (u32, &[u8])> = HashMap::new();
+    for l in expected.lines(), n in 1u32.. {
+        if n == 1 { continue };
+        if let Some((file, row)) = l.split_once(b'\t') {
+            want.insert(file, (n, row));
+        }
+    };
+    for l in ours.lines(), n in 1u32.. {
+        if n == 1 { continue };
+        if let Some((file, row)) = l.split_once(b'\t') {
+            want.insert(file, (n, row));
+        }
+    };
+    let own = Shelf::of_programs(DIR);
+    let all: Buf<Buf<u8>> = Buf::new();
+    let under: Buf<Entry> = Buf::new();
+    if list_dir(DIR, &mut under).is_ok() {
+        for e in &under {
+            if e.kind is Kind::Dir { all.append(&mut files_in(&join(DIR, &e.name), b".weir")) }
+        }
+    };
+    if of.takes(EXPECTED) {
+        for (file, (n, _)) in want.iter() {
+            if !all.iter().any(|p| named(p) == *file) {
+                failed(EXPECTED, *n, &String::from_fmt(f"there is no `{*file}`"))
+            }
+        }
+    };
+    let names = of.of(all);
+    let rows = each(names.len(), |i| {
+        with Broken;
+        match row(&names[i], &own, std) {
+            Ok(got) => match want.get(&named(&names[i])) {
+                Some((_, w)) if *w == got.as_bytes() => None,
+                Some((_, w)) => Some(String::from_fmt(f"want {*w}\n  got  {got}")),
+                None => Some(String::from_fmt(f"{EXPECTED} has no row of it: {got}")),
+            },
+            Err(why) => Some(why),
+        }
+    });
+    for why in &rows, n in &names { if let Some(w) = why { failed(n, 0, w) } else { passed(1) } }
+}

@@ -1,0 +1,97 @@
+// The cases that are played, a file each: command lines and what `weir` answers them (gate/cases.weir),
+// and sessions of the language server (gate/lsp.weir).
+use std::buf::{Buf};
+use std::string::{String};
+use gate::cases;
+use gate::cases::{Bed};
+use gate::child::{Processes};
+use gate::lsp;
+use gate::part::{Chosen, Judge, files_in};
+use many::{Many, each};
+use tool::files::{Entry, Files, Kind, OnDisk, join, read_text};
+use tool::os::{Os};
+
+const CASES: &[u8] = b"tests/cases";
+
+// Tells of each of `names` what is wrong with it, or writes the text that it should have.
+fn told(names: &Buf<Buf<u8>>, all: Buf<Result<Option<Buf<u8>>, String>>) with
+    Judge,
+    Files,
+    Alloc,
+    Panic,
+{
+    for r in all.into_iter(), i in 0usize.. {
+        let name = &names[i];
+        match r {
+            Ok(None) => passed(1),
+            Ok(Some(text)) => match write_file(name, &text) {
+                Ok(_) => passed(1),
+                Err(e) => failed(name, 0, &String::from_fmt(f"cannot write it: {e}")),
+            },
+            Err(why) => failed(name, 0, &why),
+        }
+    }
+}
+
+// Every case of tests/cases, played with the program `weir`.
+pub fn commands(of: &Chosen, weir: Option<&Buf<u8>>) with
+    Judge,
+    Files,
+    Many,
+    Os portable,
+    Processes portable,
+    Env portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable quiet,
+{
+    let (dirs, names): (Buf<Entry>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    if list_dir(CASES, &mut dirs).is_err() { return };
+    for d in &dirs {
+        if d.kind is Kind::Dir { names.append(&mut files_in(&join(CASES, &d.name), b".case")) }
+    };
+    let names = of.of(names);
+    let Some(weir) = weir else {
+        if !names.is_empty() {
+            skipped(names.len(), "no `--weir` says which program answers them")
+        };
+        return
+    };
+    let (Ok(weir), Ok(root)) = (real_path(weir), real_path(b".")) else {
+        return failed(CASES, 0, &String::from_fmt(f"there is no `{weir}`"))
+    };
+    // What it makes of std is kept from a run of the gate to the next.
+    let bed = Bed { weir, cache: join(&root, b"target/cases"), root };
+    let all = each(names.len(), |i| -> Option<Result<Option<Buf<u8>>, String>> {
+        with OnDisk;
+        let text = read_text(&names[i]).ok() ?? Buf::new();
+        let why = cases::judge(&bed, &names[i], &text)?;
+        if !of.bless { return Some(Err(why)) };
+        Some(cases::blessed(&bed, &names[i], &text).map(|t| Some(t)))
+    });
+    told(&names, all.into_iter().map(|r| r ?? Ok(None)).collect())
+}
+
+// Every session of tests/lsp-sessions.
+pub fn sessions(of: &Chosen) with
+    Judge,
+    Files,
+    Many,
+    Os portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal portable quiet terminates,
+    Panic portable quiet,
+{
+    let names = of.of(files_in(b"tests/lsp-sessions", b".json"));
+    let texts: Buf<Buf<u8>> = Buf::with_capacity(names.len());
+    for n in &names { texts.push(read_text(n).ok() ?? Buf::new()) };
+    let all = each(names.len(), |i| {
+        if of.bless { return Ok(lsp::blessed(&names[i], &texts[i])) };
+        match lsp::judge(&names[i], &texts[i]) {
+            Some(why) => Err(why),
+            None => Ok(None),
+        }
+    });
+    told(&names, all)
+}

@@ -52,19 +52,21 @@ pub fn judged(
     runs: fn(&mut Program, &[u32]) -> Buf<(u32, Outcome)> with Refuse any,
     judge: fn(&mut Program, &mut Heads, &mut Evaluated) with Report any, Refuse any,
 ) -> Buf<Found> with Alloc {alloc: tail} portable, Lose, Panic quiet, Refuse {
-    believed(prog, std, library, &mut Beliefs::new(), runs, judge)
+    believed(prog, std, library, &mut Beliefs::new(), &mut Evaluated::new(), runs, judge)
 }
 
-// `judged`, which keeps in `held` what the last round believes at the places it asks for.
+// `judged`, which keeps in `held` what the last round believes at the places it asks for, and in `e`,
+// which is new, what the `const`s come to.
 pub fn believed(
     prog: &mut Program,
     std: &mut Heads,
     library: &[Bool],
     held: &mut Beliefs,
+    e: &mut Evaluated,
     runs: fn(&mut Program, &[u32]) -> Buf<(u32, Outcome)> with Refuse any,
     judge: fn(&mut Program, &mut Heads, &mut Evaluated) with Report any, Refuse any,
 ) -> Buf<Found> with Alloc {alloc: tail} portable, Lose, Panic quiet, Refuse {
-    let e = Evaluated { ahead: true, ..Evaluated::new() };
+    e.ahead = true;
     let stopped: Buf<Found> = Buf::new();
     loop {
         e.wanted.clear();
@@ -76,18 +78,18 @@ pub fn believed(
         let whole = {
             with Kept(&mut found, &mut by, &mut *held);
             with Refusals(&mut gaps);
-            judge(prog, std, &mut e);
+            judge(prog, std, &mut *e);
             true
         };
         if !whole {
             for g in &gaps { outside(&g.what, &g.unit) };
             stop()
         };
-        let again = match next(&mut e, prog, library, &by, found.len()) {
+        let again = match next(&mut *e, prog, library, &by, &found) {
             Next::Done => false,
             Next::Run(ready, some) => {
                 let all = runs(&mut *prog, &ready);
-                learned(all, prog, &mut e, &mut stopped) || some
+                learned(all, prog, &mut *e, &mut stopped) || some
             },
             Next::Again => true,
         };
@@ -171,15 +173,18 @@ enum Next {
     Again,
 }
 
-// What to do of the `const`s that `e` wants, `n` faults having been found. One whose code is at fault
-// is not run (clause 2): it has no value once the others have theirs.
-fn next(e: &mut Evaluated, prog: &Program, library: &[Bool], by: &Units, n: usize) -> Next with
-    Alloc,
-    Panic,
-{
+// What to do of the `const`s that `e` wants, `found` being the faults there are. One whose code is at
+// fault is not run (clause 2): it has no value once the others have theirs.
+fn next(
+    e: &mut Evaluated,
+    prog: &Program,
+    library: &[Bool],
+    by: &Units,
+    found: &[Found],
+) -> Next with Alloc, Panic {
     let ready: Buf<u32> = Buf::new();
     if e.wanted.is_empty() { return Next::Done };
-    let bad = tainted(e, by, n);
+    let bad = tainted(e, prog, by, found);
     let at: HashMap<u32, usize> = HashMap::new();
     for i in &prog.items, k in 0.. {
         if let Item::Const(d) = i {
@@ -208,17 +213,24 @@ fn of_std(places: &Places, library: &[Bool], line: u32) -> Bool with Panic {
     places.get(line).and_then(|p| library.get(usize::from(p.file)).map(|l| *l)) ?? false
 }
 
-// Of each item, whether a fault was found in it or in what it names.
-fn tainted(e: &Evaluated, by: &Units, n: usize) -> Buf<Bool> with Alloc, Panic {
+// Of each item, whether a fault was found in it or in what it names. What names an item without a
+// value is not judged, so a fault is of the item it is in, whichever is judged when it is found: one
+// laid on another would hide itself.
+fn tainted(e: &Evaluated, prog: &Program, by: &Units, found: &[Found]) -> Buf<Bool> with
+    Alloc,
+    Panic,
+{
     let out: Buf<Bool> = Buf::new();
-    out.resize(e.names.len(), false);
-    if n == 0 { return out };
-    let Some(faulty) = by.faulty(n) else {
-        for x in &mut out { *x = true };
-        return out
-    };
+    // Where a name is declared twice no code is judged, so none is known to be right.
+    out.resize(e.names.len(), found.iter().any(|f| f.names));
     let left: Buf<usize> = Buf::new();
-    for name in &e.names, k in 0.. { if faulty.contains(&name.as_slice()) { left.push(k) } };
+    for f in found, i in 0.. {
+        if around(prog, f.at, &mut left) { continue };
+        let of = by.of(i);
+        for name in &e.names, k in 0.. {
+            if !of.is_empty() && name.as_bytes() == of { left.push(k) }
+        }
+    };
     while let Some(to) = left.pop() {
         if out[to] { continue };
         out[to] = true;
@@ -239,7 +251,7 @@ fn learned(
     for (line, o) in all.into_iter() {
         match o {
             Outcome::Value(v, length, text) => {
-                if v.is_some() || e.stated && text.is_some() { changes = true };
+                if v.is_some() { changes = true };
                 if let Some(n) = length {
                     e.lengths.insert(line, n);
                     if e.wanted.iter().any(|w| w.line == line && w.view) { changes = true }
@@ -266,10 +278,11 @@ fn learned(
                 e.values.insert(line, None);
             },
             Outcome::Stopped(why, at) => {
-                let at = if let Stopped::Fatal(_, sites) = &why {
-                    prog.places.own(sites)
-                } else {
-                    at
+                let at = match &why {
+                    Stopped::Fatal(_, sites) => prog.places.own(sites),
+                    // The first is the extern itself.
+                    Stopped::Foreign(_, sites) if 1 < sites.len() => prog.places.own(&sites[1..]),
+                    _ => at,
                 };
                 let told = words(name_of(prog, line), &why, at);
                 stopped.push(Found { rule: Rule::Comptime, at: line, told });
@@ -281,15 +294,33 @@ fn learned(
     changes
 }
 
+// Adds to `out` the item of `prog` that place `at` is in: of its file, the last to start before it, or
+// each that starts there, where some are copies. Whether there is any.
+fn around(prog: &Program, at: u32, out: &mut Buf<usize>) -> Bool with Alloc, Panic {
+    let at = prog.places.get(at) ?? return false;
+    let from: Option<u32> = None;
+    let first = out.len();
+    for i in &prog.items, k in 0.. {
+        let p = prog.places.get(i.line()) ?? continue;
+        if p.file != at.file || at.lo < p.lo || from.is_some_and(|lo| p.lo < lo) { continue };
+        if from != Some(p.lo) { out.truncate(first) };
+        from = Some(p.lo);
+        out.push(k)
+    };
+    from.is_some()
+}
+
 fn name_of(prog: &Program, line: u32) -> &[u8] {
     for i in &prog.items {
-        if let Item::Const(d) = i { if d.line == line { return d.name.as_bytes() } }
+        if let Item::Const(d) = i && d.line == line { return d.name.as_bytes() }
     };
     b""
 }
 
 // Why the evaluation of `n` gave no value, having stopped at `at`.
 fn words(n: &[u8], why: &Stopped, at: u32) -> Told with Alloc {
+    // What the program writes `const _`.
+    let n = if n.starts_with(b"check__") { b"_" } else { n };
     match why {
         Stopped::Halt(m) | Stopped::Fatal(m, _) => told(f"evaluating `{n}` halts: \"{m}\"").note(
             at,
@@ -325,6 +356,9 @@ fn words(n: &[u8], why: &Stopped, at: u32) -> Told with Alloc {
         Stopped::IllFormed(d) | Stopped::Later(d) => told(
             f"internal error: evaluating `{n}`, which checked clean, ends ill-formed: {d} (a soundness bug)",
         ).note(at, "here"),
+        Stopped::Foreign(f, _) => told(
+            f"evaluating `{n}` calls the extern `{f}`: compile-time evaluation runs no foreign code",
+        ).note(at, "the call"),
         Stopped::Needs(_) => told(f"`{n}` was not evaluated"),
     }
 }
@@ -346,25 +380,12 @@ impl Units {
         self.names.slice_checked(from, self.names.len())
     }
 
-    // The items that the `n` reports are of; `None` where one is of none that is named.
-    fn faulty(&self, n: usize) -> Option<Buf<&{self} [u8]>> with Alloc {
-        let out: Buf<&{self} [u8]> = Buf::new();
-        // Whether what comes before the first unit had any.
-        let Some(first) = self.rows.first() else { return if 0 < n { None } else { Some(out) } };
-        if 0 < first.1 { return None };
-        for i in 0..self.rows.len() {
-            let (from, before) = self.rows[i];
-            let (to, after) = if i + 1 < self.rows.len() {
-                self.rows[i + 1]
-            } else {
-                (self.names.len(), n)
-            };
-            if after <= before || to < from || self.names.len() < to { continue };
-            let of = &self.names[from..to];
-            if of.is_empty() { return None };
-            if !out.contains(&of) { out.push(of) }
-        };
-        Some(out)
+    // The name of the item that report `i` was told of; empty where that is none.
+    fn of(&self, i: usize) -> &[u8] with Panic {
+        let n = self.rows.partition_point(|r| r.1 <= i);
+        if n == 0 { return b"" };
+        let to = if n < self.rows.len() { self.rows[n].0 } else { self.names.len() };
+        self.names.slice_checked(self.rows[n - 1].0, to)
     }
 }
 

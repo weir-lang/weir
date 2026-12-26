@@ -9,7 +9,9 @@ use std::string::{String, ToBuf, joined};
 use check::items::{rooted};
 use check::program::{follow};
 use diag::{Diagnostic, Layout, Severity, render};
-use elab::alone::{Judged, whole};
+use ast;
+use ast::{Program};
+use elab::alone::{Judged, over_std};
 use elab::cx::{Cx};
 use elab::heads::{Heads};
 use elab::hir::{Item};
@@ -34,7 +36,7 @@ use surface::token::{Syntax};
 use table::{rows};
 use tool::files::{Files, file_name, read_text};
 
-const CASES: [&[u8]; 2] = [b"tests/surface/accept", b"tests/surface/reject"];
+pub const CASES: [&[u8]; 2] = [b"tests/surface/accept", b"tests/surface/reject"];
 const CORPUS: [&[u8]; 2] = [b"tests/corpus/accept", b"tests/corpus/reject"];
 
 // The name of the case in the file `path`, which both corpora call it by.
@@ -110,13 +112,14 @@ fn writes_main(cx: &Cx) -> Bool with Panic {
 }
 
 // Elaborates the program at `path` and checks what is left of it, `cx.faults` all that is told of it;
-// `steps`: what the aborts the check followed run, `gap`: what is not judged.
-fn checked(
+// `steps`: what the aborts the check followed run, `gap`: what is not judged. The program answered has
+// std's items too, and the heads beside it none.
+pub fn checked(
     path: &[u8],
     cx: &mut Cx,
     steps: &mut Buf<(u32, u32)>,
     gap: &mut Option<String>,
-) -> Option<Judged> with
+) -> Option<(Program, Heads)> with
     Source,
     Many,
     Lock portable,
@@ -125,14 +128,15 @@ fn checked(
     Fatal quiet terminates,
     Stderr quiet terminates,
 {
-    let left: Option<Judged> = None;
+    let left: Option<(Judged, Buf<ast::Item>)> = None;
     {
         with Unjudged(gap);
         with Every;
-        left = whole(cx, path);
+        left = over_std(cx, path);
         true
     };
-    let l = left?;
+    // Std's code is its own suite's to judge, and is here for what runs.
+    let (l, std) = left?;
     let lacks = gap.is_none() && !writes_main(cx);
     let found = Buf::new();
     {
@@ -145,7 +149,11 @@ fn checked(
             &rounds::library(&cx.hir.sources),
             |p, lines| {
                 with Dies(path);
-                rounds::ran(p, lines, |_| Heads::none())
+                let n = p.items.len();
+                p.items.append(&mut std);
+                let out = rounds::ran(p, lines, |_| Heads::none());
+                std = p.items.split_off_checked(n);
+                out
             },
             |p, std, e| {
                 *steps = follow(p, std, e);
@@ -158,7 +166,9 @@ fn checked(
     cx.faults.append(&mut ds);
     accepted_only(&mut cx.faults);
     in_place(&mut cx.faults);
-    Some(l)
+    let Judged { prog, heads, .. } = l;
+    prog.items.append(&mut std);
+    Some((prog, Heads { given: heads.given.take(), ..Heads::none() }))
 }
 
 handler Unlexed for Syntax {
@@ -205,6 +215,16 @@ fn rules(ps: &Buf<Pair>) -> Buf<String> with Alloc {
 // elaboration binds, and naming it by the expression iterated needs that expression's text.
 const PULLS: (&[u8], &[u8]) = (b"R-iter-buf-push-while-pulling", b"__it");
 
+// Whether a `use` line of `text` names std's module `m`.
+pub fn names(text: &[u8], m: Str) -> Bool {
+    for l in text.lines() {
+        let l = l.strip_prefix(b"use std::") ?? continue;
+        let l = l.strip_prefix(m.as_bytes()) ?? continue;
+        if l.starts_with(b"::") || l.starts_with(b";") { return true }
+    };
+    false
+}
+
 // What of the case at `path` is not as its header says.
 fn judge(
     path: &[u8],
@@ -241,10 +261,16 @@ fn judge(
     };
     with Alone;
     with Beside(own, std);
-    compared(path, text, h, core)
+    compared(path, text, h, core, std.context(|m| names(text, m)))
 }
 
-fn compared(path: &[u8], text: &Buf<u8>, h: Header, core: Option<Header>) -> Option<String> with
+fn compared(
+    path: &[u8],
+    text: &Buf<u8>,
+    h: Header,
+    core: Option<Header>,
+    cx: Cx,
+) -> Option<String> with
     Source,
     Many,
     Lock portable,
@@ -253,7 +279,6 @@ fn compared(path: &[u8], text: &Buf<u8>, h: Header, core: Option<Header>) -> Opt
     Fatal portable quiet terminates,
     Stderr portable quiet terminates,
 {
-    let cx = Cx::new();
     let steps: Buf<(u32, u32)> = Buf::new();
     let gap: Option<String> = None;
     let left = checked(path, &mut cx, &mut steps, &mut gap);
@@ -291,11 +316,11 @@ fn compared(path: &[u8], text: &Buf<u8>, h: Header, core: Option<Header>) -> Opt
         }
     };
     if !runs { return None };
-    let Some(Judged { prog, .. }) = left else {
+    let Some((prog, std)) = left else {
         return Some(String::from_str("nothing is left of it to run"))
     };
     with Dies(path);
-    let trees = Trees::new(Heads::none(), prog);
+    let trees = Trees::new(std, prog);
     let code = compile(&mut trees);
     let s = Subject { code: &code, places: &trees.prog.places, texts: of };
     if accept { accepted(&s, &h, &steps) } else { refused(&s, &h) }

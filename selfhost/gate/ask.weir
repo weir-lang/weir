@@ -1,0 +1,180 @@
+// Cases that ask what a command of `weir` prints of a program: each is run in this process
+// (gate/command.weir) and held to what the file it is written in says.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::string::{String};
+use gate::command::{Written, printed};
+use gate::part::{Chosen, Judge};
+use gate::header::{Pair};
+use gate::verdict::{Dies, differ};
+use many::{Many, each};
+use tool::exit::{Exit};
+use tool::files::{Files};
+use tool::os::{Os};
+use tool::test_doc::{same_output};
+
+// What a case's command must come to.
+pub enum Want {
+    // It prints this.
+    Prints(Buf<u8>),
+    // It is told of in the short layout, warned of exactly this, and then prints that.
+    Warned(Buf<Pair>, Buf<u8>),
+    // It ends well, warning of nothing.
+    Clean,
+    // Its tests pass.
+    Passes,
+    // It is a program but for a `main`.
+    Library,
+    // It breaks this rule, once, and no other.
+    Breaks(Str),
+    // Its interface is the one committed.
+    Current,
+}
+
+pub struct Case {
+    // The file it is written in, and the line there.
+    pub file: Buf<u8>,
+    pub line: u32,
+    // The files a document writes for it, a row of `Cases::written`; `None`: the disk's alone.
+    pub files: Option<usize>,
+    pub words: Buf<Buf<u8>>,
+    pub want: Want,
+}
+
+pub struct Cases {
+    pub all: Buf<Case>,
+    pub written: Buf<Written>,
+    // What is found wrong with no command run.
+    pub wrong: Buf<(Buf<u8>, u32, String)>,
+}
+
+impl Cases {
+    pub fn none() -> Cases with Alloc {
+        Cases { all: Buf::new(), written: Buf::new(), wrong: Buf::new() }
+    }
+
+    pub fn says(&mut self, file: &[u8], line: u32, why: String) with Alloc {
+        self.wrong.push((Buf::from_slice(file), line, why))
+    }
+
+    // Asks what `words` print, the command's name first.
+    pub fn asks(
+        &mut self,
+        file: &[u8],
+        line: u32,
+        files: Option<usize>,
+        words: &[&[u8]],
+        want: Want,
+    ) with Alloc {
+        let own: Buf<Buf<u8>> = Buf::new();
+        for &w in words { own.push(Buf::from_slice(w)) };
+        self.all.push(Case { file: Buf::from_slice(file), line, files, words: own, want })
+    }
+}
+
+// The first line of `want` that `got` has not in its place.
+fn differs(got: &[u8], want: &[u8]) -> String with Alloc {
+    let (a, b) = (got.trim_end().lines(), want.trim_end().lines());
+    let n = 1u32;
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x.trim_end() == y.trim_end() => (),
+            (Some(x), Some(y)) => return String::from_fmt(f"line {n}: want `{y}`, got `{x}`"),
+            (Some(x), None) => return String::from_fmt(f"line {n}: one more, `{x}`"),
+            (None, Some(y)) => return String::from_fmt(f"line {n}: want `{y}`, got no more"),
+            (None, None) => return String::from_str("the same"),
+        };
+        n +%= 1
+    }
+}
+
+// A warning's rule and line, of `<path>:<line>:<column>: warning[<rule>]: …`.
+fn warning(line: &[u8]) -> Option<Pair> with Alloc {
+    let (at, rest) = line.split_once_str(b": warning[")?;
+    let (rule, _) = rest.split_once(b']')?;
+    let (at, _) = at.rsplit_once(b':')?;
+    let (_, line) = at.rsplit_once(b':')?;
+    Some(Pair { line: u32::try_from(line.parse_u64().ok()?)?, rule: String::from_utf8_lossy(rule) })
+}
+
+// `want` against the warnings that begin `got`, each with its lines of help, and `shown` against the
+// rest.
+fn warned(want: &Buf<Pair>, shown: &[u8], got: &[u8]) -> Option<String> with Alloc {
+    let met: Buf<(Pair, String)> = Buf::new();
+    let rest = got;
+    loop {
+        let (line, after) = rest.split_once(b'\n') ?? break;
+        if let Some(p) = warning(line) {
+            met.push((p, String::from_utf8_lossy(line)))
+        } else if !contains(line, b": help: ") && !contains(line, b": note: ") {
+            break
+        };
+        rest = after
+    };
+    if let Some(why) = differ(want, &met) { return Some(String::from_fmt(f"warnings: {why}")) };
+    if same_output(rest, shown) { None } else { Some(differs(rest, shown)) }
+}
+
+// What of the output `got` of a command that ended as `exit` is not as `want` says.
+fn judge(want: &Want, got: &[u8], exit: Exit) -> Option<String> with Alloc {
+    let faults = got.lines().filter(|l| contains(*l, b"error[")).count();
+    let holds = match want {
+        Warned(rules, w) => return warned(rules, w, got),
+        Prints(w) => return if same_output(got, w) { None } else { Some(differs(got, w)) },
+        Clean => exit == Exit::Done,
+        Passes => got.trim_end().ends_with(b" passed, 0 failed"),
+        Current => exit == Exit::Done && !contains(got, b"wrote "),
+        Library => faults == 1 && contains(got, b"error[W-Name]: no `main` function"),
+        Breaks(rule) => {
+            let one = String::from_fmt(f"error[{*rule}]");
+            faults == 1 && contains(got, one.as_bytes())
+        },
+    };
+    if holds { return None };
+    let first = got.trim_end().lines().find(
+        |l| contains(*l, b"error[") || contains(*l, b"not in this"),
+    );
+    let last = got.trim_end().lines().last();
+    let words = match want {
+        Clean => "it does not check",
+        Passes => "its tests do not pass",
+        Library => "it is not a library",
+        Current => "its interface is not the one committed",
+        _ => "it breaks other rules",
+    };
+    Some(String::from_fmt(f"{words}: {first ?? last ?? b""}"))
+}
+
+// Runs those of `cs` that `of` wants, `root` being where the gate runs, and tells what became of each.
+pub fn judged(of: &Chosen, cs: Cases, root: &[u8]) with
+    Judge,
+    Files portable,
+    Many,
+    Os portable,
+    Sys portable,
+    Stdin portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let Cases { all, written, wrong } = cs;
+    for (file, line, why) in &wrong { if of.takes(file) { failed(file, *line, why) } };
+    all.retain(|c| of.takes(&c.file));
+    let disk = Written::none(root);
+    let whys = each(all.len(), |i| {
+        let c = &all[i];
+        let at = String::from_fmt(f"{c.file}:{c.line}");
+        with Dies(at.as_bytes());
+        let words: Buf<&[u8]> = Buf::new();
+        for w in &c.words { words.push(w.as_bytes()) };
+        let files = if let Some(k) = c.files { &written[k] } else { &disk };
+        let (got, exit) = printed(&words, files);
+        judge(&c.want, &got, exit)
+    });
+    for why in &whys, c in &all {
+        if let Some(w) = why { failed(&c.file, c.line, w) } else { passed(1) }
+    }
+}

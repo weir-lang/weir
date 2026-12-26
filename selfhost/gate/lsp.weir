@@ -1,0 +1,598 @@
+// The language server's cases (tests/lsp-sessions/): what a client said, a step a line, and what it is
+// to be answered. The server runs here, in a simulated world whose clock moves only while everyone
+// waits, so a session has the same answers each time and no wait of it takes any. A step is one of
+//
+//   {"send": message}                  a request or a notification
+//   {"raw": text}                      bytes that are no message, a character each
+//   {"files": {path: text}}            these files are written, or gone where the text is null
+//   {"await": id, "is": answer}        waits for the answer to request `id`
+//   {"publish": [uri, version], "is": diagnostics}   waits for those of a document at a version
+//   {"complete": text, "is": names}    what completes at the `$0` of a document of this text alone
+//   {"exit": code}                     the server ends so
+//   {"told": messages}                 what else it says, in order
+//
+// `$DIR` is a directory of the session's own, `$REPO` this repository, `$STD` std's modules. An answer
+// is as the client had it, but for two: a refusal is `{"error": code, "why": text}`, and a completion a
+// line an item, in their order, the names that every file has counted and not listed.
+use std::buf::{Buf};
+use std::codec::{from_json};
+use std::json::{Json, Map};
+use std::map::{HashMap};
+use std::sim::{Draws, SimStdin, world};
+use std::string::{String};
+use std::task::{Tasks};
+use std::time::{Duration, sleep};
+use lsp::by_name::{ByName};
+use lsp::checked::{Checked, Known, Last};
+use lsp::core_names::{CoreNamed};
+use lsp::library::{Files};
+use lsp::run::{list};
+use lsp::server::{Hear, Tell, serve};
+use lsp::standing::{Stands};
+use lsp::text::{Position, Text};
+use lsp::wire::{Frame, next_frame};
+use lsp::worker::{Post};
+use many::{Alone};
+use tool::files;
+use tool::files::{join, read_text};
+use tool::os::{Os};
+use word::{is_segment};
+
+// Where a session's `$DIR`, `$REPO` and `$STD` are, for the server.
+const PLACES: [(&[u8], &[u8]); 3] = [(b"$DIR", b"/DIR"), (b"$REPO", b"/REPO"), (b"$STD", b"/STD")];
+
+// How many milliseconds an answer is waited for, of the world's time: nothing in it waits as long.
+const PATIENCE: Int = 60_000;
+
+// What is said where the server says nothing.
+const NOTHING: Str = "\"nothing\"";
+
+// `text` with each of `PLACES` as the server has it, or back.
+fn placed(text: &[u8], back: Bool) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::with_capacity(text.len());
+    let rest = text;
+    while !rest.is_empty() {
+        let met = false;
+        for &(ours, there) in &PLACES {
+            let (from, to) = if back { (there, ours) } else { (ours, there) };
+            if let Some(r) = rest.strip_prefix(from) {
+                out.extend_from_slice(to);
+                rest = r;
+                met = true;
+                break
+            }
+        };
+        if !met {
+            out.push(rest[0]);
+            rest = &rest[1..]
+        }
+    };
+    out
+}
+
+// ---- the files
+
+// The session's own, and those of the repository, which are read where the gate runs.
+handler Placed(own: &Mutex<HashMap<Buf<u8>, Buf<u8>>>): shared cross for Files with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Os portable,
+{
+    fn text(path) {
+        let own = self.own.with_lock(|all| all.get_view(path).map(|t| t.clone()));
+        if own.is_some() { return own };
+        with files::OnDisk;
+        read_text(&in_tree(path)?).ok()
+    }
+    fn mark(path) {
+        // The sum of its bytes, each turned by its place, tells one text of a session from another.
+        self.own.with_lock(|all| {
+            let t = all.get_view(path) ?? return 0u64;
+            let n = 1u64;
+            for &c in t { n = n *% 31 +% u64::from(c) };
+            n | 1
+        })
+    }
+    fn std() {
+        Buf::from_slice(b"/STD")
+    }
+    fn modules(dir) {
+        let out: Buf<Buf<u8>> = Buf::new();
+        if let Some(at) = in_tree(dir) {
+            with files::OnDisk;
+            list(&at, b"", &mut out);
+            return out
+        };
+        let found = self.own.with_lock(|all| {
+            let out: Buf<Buf<u8>> = Buf::new();
+            for (path, _) in all.iter() {
+                let rest = path.strip_prefix(dir) ?? continue;
+                let rest = rest.strip_prefix(b"/") ?? continue;
+                let (above, _) = path.rsplit_once(b'/') ?? (b"", b"");
+                let Some(m) = rest.strip_suffix(b".weir") else { continue };
+                // One of a nested package is not this one's.
+                if m.split(b'/').all(|s| is_segment(s)) && nearest(all, above) == Some(dir) {
+                    out.push(Buf::from_slice(m))
+                }
+            };
+            out
+        });
+        found.sort();
+        found
+    }
+}
+
+// Where the file at `path` is in this repository, if it is one's.
+fn in_tree(path: &[u8]) -> Option<Buf<u8>> with Alloc {
+    if let Some(rest) = path.strip_prefix(b"/STD") {
+        return Some(join(b"std", rest.strip_prefix(b"/") ?? rest))
+    };
+    Some(Buf::from_slice(path.strip_prefix(b"/REPO/")?))
+}
+
+// The directory of the package that one of `all` in `dir` is in.
+fn nearest(all: &HashMap<Buf<u8>, Buf<u8>>, dir: &[u8]) -> Option<&{dir} [u8]> with Alloc {
+    loop {
+        if all.contains_key(&join(dir, b"weir.pkg")) { return Some(dir) };
+        dir = dir.rsplit_once(b'/')?.0
+    }
+}
+
+// ---- what is said
+
+enum Step {
+    Send(Buf<u8>),
+    Raw(Buf<u8>),
+    // The texts to write, by their paths.
+    Write(Buf<(Buf<u8>, Option<Buf<u8>>)>),
+    // The id, as JSON.
+    Await(String),
+    Publish(Buf<u8>, Option<i64>),
+    // What is known once the server has ended.
+    Exit,
+    Told,
+}
+
+// A line of a session that says something: the step, what it is to be answered, and the line.
+struct Line {
+    at: usize,
+    step: Step,
+    is: Option<String>,
+}
+
+impl Line {
+    // Whether it is to be answered.
+    fn is_asked(&self) -> Bool {
+        !(self.step is Send(_) | Raw(_) | Write(_))
+    }
+}
+
+fn text_of(j: &Json) -> Option<Buf<u8>> with Alloc {
+    j.as_str().map(|s| Buf::from_slice(s.as_bytes()))
+}
+
+fn step(j: &Json) -> Option<Step> with Alloc {
+    if let Some(m) = j.get(b"send") { return Some(Send(shown(m))) };
+    if let Some(t) = j.get(b"raw") {
+        let out: Buf<u8> = Buf::new();
+        // Of Latin-1, a byte each.
+        for c in t.as_str()?.chars() { out.push(u32::from(c).wrap::<u8>()) };
+        return Some(Raw(out))
+    };
+    if let Some(fs) = j.get(b"files") {
+        let out: Buf<(Buf<u8>, Option<Buf<u8>>)> = Buf::new();
+        for (path, t) in fs.as_object()?.iter() {
+            out.push((Buf::from_slice(path.as_bytes()), text_of(t)))
+        };
+        return Some(Write(out))
+    };
+    if let Some(id) = j.get(b"await") { return Some(Await(String::from_fmt(id))) };
+    if let Some(p) = j.get(b"publish") {
+        return Some(Publish(text_of(p.at(0)?)?, p.at(1).and_then(|v| v.as_i64())))
+    };
+    if j.get(b"exit").is_some() { return Some(Step::Exit) };
+    j.get(b"told").map(|_| Told)
+}
+
+fn shown(j: &Json) -> Buf<u8> with Alloc {
+    let s = String::from_fmt(j);
+    Buf::from_slice(s.as_bytes())
+}
+
+// The steps of the session `text`; else what is no step in it.
+fn steps(text: &[u8]) -> Result<Buf<Line>, String> with Alloc, Panic {
+    let out: Buf<Line> = Buf::new();
+    let all = placed(text, false);
+    for line in all.lines(), at in 0usize.. {
+        let line = line.trim();
+        if line is b"{\"steps\": [" | b"]}" || line.is_empty() { continue };
+        let line = line.strip_suffix(b",") ?? line;
+        let bad = || Err(String::from_fmt(f"line {at + 1} is no step"));
+        let Ok(j) = from_json::<Json>(line) else { return bad() };
+        let is = j.get(b"is").or(j.get(b"exit")).or(j.get(b"told")).map(|x| String::from_fmt(x));
+        if let Some(t) = j.get(b"complete") {
+            let t = text_of(t) ?? return bad();
+            if !completes(&t, at, is, &mut out) { return bad() };
+            continue
+        };
+        let Some(step) = step(&j) else { return bad() };
+        out.push(Line { at, step, is })
+    };
+    Ok(out)
+}
+
+// Adds what the client says to have what completes at the `$0` of the document `text`, which it opens
+// for that alone; `false` where there is none.
+fn completes(text: &[u8], at: usize, is: Option<String>, out: &mut Buf<Line>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let i = text.find(b"$0") ?? return false;
+    let whole: Buf<u8> = Buf::from_slice(&text[..i]);
+    whole.extend_from_slice(&text[i + 2..]);
+    let whole = Text::new(whole);
+    let Position { line, character } = whole.position(i.wrap::<u32>());
+    let uri = "file:///DIR/at.weir";
+    let id = String::from_fmt(f"\"line {at + 1}\"");
+    let says = |m: String| Line { at, step: Send(Buf::from_slice(m.as_bytes())), is: None };
+    let shown = Json::from_utf8_lossy(whole.as_bytes());
+    out.push(
+        says(
+            String::from_fmt(
+                f"{{\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":1,\"text\":{shown}}}}}}}",
+            ),
+        ),
+    );
+    out.push(
+        says(
+            String::from_fmt(
+                f"{{\"id\":{id},\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":{line},\"character\":{character}}}}}}}",
+            ),
+        ),
+    );
+    out.push(Line { at, step: Await(id), is });
+    out.push(
+        says(
+            String::from_fmt(
+                f"{{\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}}}}}}",
+            ),
+        ),
+    );
+    true
+}
+
+// ---- the client
+
+struct Inbox {
+    // The method of each request sent, and the answer to each, by the id as JSON.
+    asked: HashMap<Buf<u8>, Buf<u8>>,
+    answers: HashMap<Buf<u8>, Json>,
+    // The last diagnostics of each document, and the version they are of.
+    shown: HashMap<Buf<u8>, (Option<i64>, Json)>,
+    // The other messages.
+    told: Buf<Json>,
+}
+
+// Takes what the server says.
+handler Heard(to: &Mutex<Inbox>): shared cross for Tell with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+{
+    fn send(body) {
+        let Ok(m) = from_json::<Json>(body) else { return };
+        let m = Some(m);
+        self.to.with_lock(|to| if let Some(m) = m.take() { to.takes(m) })
+    }
+}
+
+impl Inbox {
+    fn takes(&mut self, m: Json) with Alloc {
+        let method = m.get(b"method").and_then(|m| text_of(m));
+        match method {
+            None => if let Some(id) = m.get(b"id") {
+                let id = shown(id);
+                self.answers.insert(id, m);
+            },
+            Some(b) if b.as_bytes() == b"textDocument/publishDiagnostics" => {
+                let p = m.get(b"params") ?? return;
+                let uri = p.get(b"uri").and_then(|u| text_of(u)) ?? return;
+                let version = p.get(b"version").and_then(|v| v.as_i64());
+                let found = p.get(b"diagnostics").map(|d| d.clone()) ?? return;
+                self.shown.insert(uri, (version, found));
+            },
+            Some(_) => self.told.push(m),
+        }
+    }
+}
+
+// Says each step in its turn, and keeps what the server says at each that waits.
+handler Script(
+    steps: &[Line],
+    at: Atomic<usize>,
+    own: &Mutex<HashMap<Buf<u8>, Buf<u8>>>,
+    inbox: &Mutex<Inbox>,
+    said: &Mutex<Buf<(usize, String)>>,
+): shared for Hear with Alloc {alloc: tail} portable, Lock portable, Panic portable, Tasks {
+    once fn receive() {
+        loop {
+            let steps = self.steps;
+            let l = steps.get(self.at.fetch_add(1, SeqCst)) ?? return Frame::End;
+            if let Some(f) = frame(l, self.own, self.inbox, self.said) { return f }
+        }
+    }
+}
+
+// Does what the step of `l` is; the message it sends, if it does.
+fn frame(
+    l: &Line,
+    own: &Mutex<HashMap<Buf<u8>, Buf<u8>>>,
+    inbox: &Mutex<Inbox>,
+    said: &Mutex<Buf<(usize, String)>>,
+) -> Option<Frame> with Alloc {alloc: tail} portable, Lock portable, Panic portable, Tasks {
+    match &l.step {
+        Send(m) => {
+            inbox.with_lock(|i| i.asks(m));
+            return Some(Body(m.clone()))
+        },
+        Raw(b) => {
+            with SimStdin(b, 0);
+            return Some(next_frame())
+        },
+        Write(all) => own.with_lock(
+            |own| for (path, text) in all {
+                match text {
+                    Some(t) => {
+                        own.insert(path.clone(), t.clone());
+                    },
+                    None => {
+                        own.remove(path);
+                    },
+                }
+            },
+        ),
+        Await(_) | Publish(_, _) => {
+            let got = Some(waited(&l.step, inbox));
+            said.with_lock(|said| if let Some(g) = got.take() { said.push((l.at, g)) })
+        },
+        Step::Exit | Told => (),
+    };
+    None
+}
+
+// What the server says to the step `s`, which waits for it; none within the patience there is.
+fn waited(s: &Step, inbox: &Mutex<Inbox>) -> String with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Tasks,
+{
+    for _ in 0..PATIENCE {
+        if let Some(got) = inbox.with_lock(|i| i.answer(s)) { return got };
+        sleep(Duration::from_millis(1))
+    };
+    String::from_str(NOTHING)
+}
+
+impl Inbox {
+    fn asks(&mut self, m: &Buf<u8>) with Alloc {
+        let Ok(j) = from_json::<Json>(m) else { return };
+        let (Some(id), Some(method)) = (j.get(b"id"), j.get(b"method").and_then(
+            |m| text_of(m),
+        )) else { return };
+        self.asked.insert(shown(id), method);
+    }
+
+    // What there is to `s` by now.
+    fn answer(&self, s: &Step) -> Option<String> with Alloc {
+        match s {
+            Await(id) => {
+                let a = self.answers.get_view(id.as_bytes())?;
+                let of = self.asked.get_view(id.as_bytes())?;
+                // Of a `complete` its names are enough.
+                Some(answered(of, a, id.as_bytes().starts_with(b"\"line ")))
+            },
+            Publish(uri, version) => {
+                let (at, found) = self.shown.get(uri)?;
+                if version.is_some() && at != version { return None };
+                Some(String::from_fmt(found))
+            },
+            _ => None,
+        }
+    }
+}
+
+// The answer `a` to a request of method `of`, as a session has it.
+fn answered(of: &[u8], a: &Json, brief: Bool) -> String with Alloc {
+    if let Some(e) = a.get(b"error") {
+        let out = Map::new();
+        for (from, to) in [(&b"code"[..], "error"), (b"message", "why")] {
+            if let Some(x) = e.get(from) {
+                out.insert(String::from_str(to), x.clone());
+            }
+        };
+        return String::from_fmt(&Json::Object(out))
+    };
+    let r = a.get(b"result") ?? return String::from_str(NOTHING);
+    if of != b"textDocument/completion" { return String::from_fmt(r) };
+    let more = r.get(b"isIncomplete").and_then(|m| m.as_bool()) ?? false;
+    match r.get(b"items") ?? r {
+        Json::Array(all) => String::from_fmt(&completed(all, more, brief)),
+        _ => String::from_fmt(r),
+    }
+}
+
+// The kinds of the protocol by their numbers.
+const KINDS: [(i64, Str); 14] = [
+    (2, "method"),
+    (3, "function"),
+    (5, "field"),
+    (6, "variable"),
+    (7, "class"),
+    (8, "interface"),
+    (9, "module"),
+    (13, "enum"),
+    (14, "keyword"),
+    (18, "reference"),
+    (20, "variant"),
+    (21, "constant"),
+    (22, "struct"),
+    (25, "type parameter"),
+];
+
+// The text of member `of` of `i`.
+fn part(i: &Json, of: &[u8]) -> &{i} [u8] {
+    match i.get(of) {
+        Some(Json::String(t)) => t.as_bytes(),
+        _ => b"",
+    }
+}
+
+// A line an item, or where `brief` its name. Those that every file has are the types without a `use`, then the prelude's items
+// and the keywords, all in one run.
+fn completed(all: &Buf<Json>, more: Bool, brief: Bool) -> Json with Alloc {
+    let word = |i: &Json| part(i, b"detail") == b"keyword";
+    let last = all.iter().rposition(word);
+    let first = all.iter().position(|i| part(i, b"detail").starts_with(b"std::"));
+    let out: Buf<Json> = Buf::new();
+    for i in all, k in 0usize.. {
+        if let (Some(a), Some(b)) = (first, last) {
+            if a == k { out.push(Json::String(String::from_fmt(f"{b -% a +% 1} of every file"))) };
+            if a <= k && k <= b { continue }
+        };
+        let n = i.get(b"kind").and_then(|n| n.as_i64()) ?? 0;
+        let kind = KINDS.iter().find(|x| x.0 == n).map_or("?", |x| x.1);
+        let line = if brief {
+            String::from_utf8_lossy(part(i, b"label"))
+        } else {
+            String::from_fmt(f"{kind} {part(i, b"label")}: {part(i, b"detail")}")
+        };
+        if let Some(e) = i.get(b"additionalTextEdits") { line.push_fmt(f" + {e}") };
+        out.push(Json::String(line))
+    };
+    if more { out.push(Json::str("and more")) };
+    Json::Array(out)
+}
+
+// ---- one session
+
+// What the server says at each line of `all` that is to be answered, by where the line is.
+fn played(all: &Buf<Line>) -> Buf<(usize, String)> with
+    Alloc {alloc: tail} portable,
+    Fatal portable terminates quiet,
+    Lock portable,
+    Os portable,
+    Panic portable quiet,
+{
+    let own: Mutex<HashMap<Buf<u8>, Buf<u8>>> = mutex(HashMap::new());
+    let inbox = mutex(Inbox {
+        asked: HashMap::new(),
+        answers: HashMap::new(),
+        shown: HashMap::new(),
+        told: Buf::new(),
+    });
+    let said: Mutex<Buf<(usize, String)>> = mutex(Buf::new());
+    let known: Mutex<Buf<Known>> = mutex(Buf::new());
+    let (stands, post) = (Stands::new(), Post::new());
+    let clean = {
+        with Placed(&own);
+        with Heard(&inbox);
+        with Last(&known);
+        with ByName;
+        with CoreNamed;
+        with Alone;
+        with Checked(&known, &stands);
+        world(0, Draws::Seed(1), || {
+            with Script(all.as_slice(), atomic(0), &own, &inbox, &said);
+            serve(&post)
+        })
+    };
+    let out = said.with_lock(|s| replace(s, Buf::new()));
+    let told = inbox.with_lock(|i| replace(&mut i.told, Buf::new()));
+    let told = Some(Json::Array(told));
+    for l in all {
+        match l.step {
+            Step::Exit => out.push((l.at, String::from_str(if clean { "0" } else { "1" }))),
+            Told => if let Some(t) = told.take() { out.push((l.at, String::from_fmt(&t))) },
+            _ => (),
+        }
+    };
+    out
+}
+
+// Why the session `text` is not as it says; `None` where it is.
+pub fn judge(_path: &[u8], text: &[u8]) -> Option<String> with
+    Alloc {alloc: tail} portable,
+    Fatal portable terminates quiet,
+    Lock portable,
+    Os portable,
+    Panic portable quiet,
+{
+    let all = match steps(text) {
+        Ok(all) => all,
+        Err(why) => return Some(why),
+    };
+    let out = String::new();
+    for (at, got) in &played(&all) {
+        let l = all.iter().find(|l| l.at == *at && l.is_asked()) ?? continue;
+        if l.is.as_ref().is_some_and(|is| *is == *got) { continue };
+        if !out.is_empty() { out.push('\n') };
+        let is = match &l.is {
+            Some(is) => is.as_bytes(),
+            None => NOTHING.as_bytes(),
+        };
+        out.push_fmt(f"line {l.at + 1}: {differs(is, got.as_bytes())}")
+    };
+    if out.is_empty() { None } else { Some(out) }
+}
+
+// Where `got` first is not `is`, and what is there in each.
+fn differs(is: &[u8], got: &[u8]) -> String with Alloc, Panic {
+    let same = is.iter().zip(got.iter()).take_while(|(a, b)| **a == **b).count();
+    let from = same - same.min(40);
+    let part = |b: &[u8]| String::from_utf8_lossy(&b[from..b.len().min(same + 160)]);
+    String::from_fmt(f"expected `{part(is)}`, got `{part(got)}`")
+}
+
+// What the line of a step asks, without what it is answered and its `}`.
+fn asked(line: &[u8]) -> &[u8] {
+    let line = line.trim_end();
+    let line = line.strip_suffix(b",") ?? line;
+    match line.split_once_str(b", \"is\": ") {
+        Some((asked, _)) => asked,
+        None => line.strip_suffix(b"}") ?? line,
+    }
+}
+
+// The session `text` with what the server says now; `None` where it says so.
+pub fn blessed(_path: &[u8], text: &[u8]) -> Option<Buf<u8>> with
+    Alloc {alloc: tail} portable,
+    Fatal portable terminates quiet,
+    Lock portable,
+    Os portable,
+    Panic portable quiet,
+{
+    let Ok(all) = steps(text) else { return None };
+    let said: HashMap<usize, String> = HashMap::new();
+    for (at, got) in played(&all).into_iter() {
+        let l = all.iter().find(|l| l.at == at && l.is_asked()) ?? continue;
+        if l.is.as_ref().is_some_and(|is| *is == got) { continue };
+        let line = match &l.step {
+            Step::Exit => String::from_fmt(f"{{\"exit\": {got}}}"),
+            Told => String::from_fmt(f"{{\"told\": {got}}}"),
+            _ => String::from_fmt(f"{asked(text.lines().nth(at) ?? b"")}, \"is\": {got}}}"),
+        };
+        said.insert(l.at, line);
+    };
+    if said.is_empty() { return None };
+    let out: Buf<u8> = Buf::new();
+    for line in text.lines(), at in 0usize.. {
+        match said.get(&at) {
+            Some(l) => {
+                out.append(&mut placed(l.as_bytes(), true));
+                if line.trim().ends_with(b",") { out.push(b',') }
+            },
+            None => out.extend_from_slice(line),
+        };
+        out.push(b'\n')
+    };
+    Some(out)
+}

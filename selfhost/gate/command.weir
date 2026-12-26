@@ -1,0 +1,172 @@
+// A command of `weir` run in this process, over files that may be a document's and not the disk's: what
+// it prints, on its two streams together. Its program runs in the simulated world, so that what comes
+// out is of its text alone.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::map::{HashMap};
+use std::result::{catch};
+use std::string::{String, eprintln};
+use many::{Alone};
+use tool::asked::{Deaf};
+use tool::check::{check};
+use tool::cli::{read};
+use tool::core::{elaborate};
+use tool::exec::{Exec, OnHost};
+use tool::exit::{Exit};
+use tool::files::{Files};
+use tool::interface::{interface};
+use tool::os::{Os};
+use tool::query::{query};
+use tool::request::{Request};
+use tool::run::{explore, run};
+use tool::testing::{test};
+use tool::whole::{Whole};
+
+// Files that stand for the disk's, or beside them, by their paths from the repository's root.
+pub struct Written {
+    pub root: Buf<u8>,
+    pub files: HashMap<Buf<u8>, Buf<u8>>,
+}
+
+impl Written {
+    // None, `root` being where the gate runs.
+    pub fn none(root: &[u8]) -> Written with Alloc {
+        Written { root: Buf::from_slice(root), files: HashMap::new() }
+    }
+
+    fn get(&self, path: &[u8]) -> Option<&Buf<u8>> {
+        let path = path.strip_prefix(b"./") ?? path;
+        if !path.starts_with(b"/") { return self.files.get_view(path) };
+        self.files.get_view(path.strip_prefix(self.root.as_bytes())?.strip_prefix(b"/")?)
+    }
+}
+
+handler Over(own: &Written): shared for Files with disk: Files, Alloc {
+    fn read_file(path, to) {
+        if let Some(text) = self.own.get(path) {
+            to.extend_from_slice(text);
+            return Ok(())
+        };
+        disk.read_file(path, to)
+    }
+    // What a command would write is not kept: it says what it wrote.
+    fn write_file(_path, _data) {
+        Ok(())
+    }
+    fn replace_file(_path, _data) {
+        Ok(())
+    }
+    ..disk
+}
+
+// Both streams, in the order they are written.
+handler ToOut(to: &Mutex<Buf<u8>>): shared for Stdout with Lock, Alloc {
+    fn write(s) {
+        self.to.with_lock(|b| b.extend_from_str(s))
+    }
+    fn write_bytes(s) {
+        self.to.with_lock(|b| b.extend_from_slice(s))
+    }
+    fn try_write(s) {
+        self.to.with_lock(|b| b.extend_from_slice(s));
+        Ok(())
+    }
+}
+
+handler ToErr(to: &Mutex<Buf<u8>>): shared for Stderr with Lock, Alloc {
+    fn write(s) {
+        self.to.with_lock(|b| b.extend_from_str(s))
+    }
+    fn write_bytes(s) {
+        self.to.with_lock(|b| b.extend_from_slice(s))
+    }
+    fn try_write(s) {
+        self.to.with_lock(|b| b.extend_from_slice(s));
+        Ok(())
+    }
+}
+
+// What of the host a command may see: that its programs are to be simulated, and where the
+// toolchain's files are.
+handler Bare for Env {
+    fn arg(_i, _b) {
+        Err(2)
+    }
+    fn var(name, b) {
+        let value = match name {
+            b"WEIR_DEVICE" => b"sim",
+            b"WEIR_ROOT" => b".",
+            _ => return Err(2),
+        };
+        if value.len() <= b.len() { b[..value.len()].copy_from_slice(value) };
+        Ok(value.len())
+    }
+    fn var_at(_i, _b) {
+        Err(2)
+    }
+    fn program(_b) {
+        Err(2)
+    }
+}
+
+// A program of the gate starts no other.
+handler NoPrograms for Exec with host: Exec {
+    fn execute(_p) {
+        Err(ErrorKind::PermissionDenied)
+    }
+    fn start(_p) {
+        Err(ErrorKind::PermissionDenied)
+    }
+    ..host
+}
+
+// What `weir <words>` prints over `files`, and how it ends.
+pub fn printed(words: &[&[u8]], files: &Written) -> (Buf<u8>, Exit) with
+    Files,
+    Os,
+    Sys,
+    Stdin,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+{
+    let out: Mutex<Buf<u8>> = mutex(Buf::new());
+    let args: Buf<Buf<u8>> = Buf::new();
+    for &w in words { args.push(Buf::from_slice(w)) };
+    let exit = {
+        with Over(files);
+        with Bare;
+        with OnHost;
+        with NoPrograms;
+        with Alone;
+        with ToOut(&out);
+        with ToErr(&out);
+        with Deaf;
+        with Whole;
+        with Deaf;
+        let done: Result<Exit, String> = catch(
+            || match read(&args, false) {
+                Request::Run { file, of } => run(&file, &of, &[]),
+                Request::Explore { file, of } => explore(&file, &of, &[]),
+                Request::Test { file, of } => test(&file, &of, &[]),
+                Request::Check { file, lib, how } => check(&file, lib, how),
+                Request::Elaborate { file, reached, json } => elaborate(&file, reached, json),
+                Request::Interface { file, mode } => interface(&file, &mode),
+                Request::Query { file, kind, about } => query(&file, &kind, &about),
+                _ => {
+                    eprintln("the gate runs no such command");
+                    Exit::Refused
+                },
+            },
+        );
+        match done {
+            Ok(e) => e,
+            Err(m) => {
+                eprintln(&m);
+                Exit::Refused
+            },
+        }
+    };
+    (out.with_lock(|b| replace(b, Buf::new())), exit)
+}

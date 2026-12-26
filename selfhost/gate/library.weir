@@ -1,0 +1,65 @@
+// Std: each module checks by itself, its committed interface the one the check states, and what its
+// `#[test]`s and the programs of its doc comments say holds; and each program of tests/std/ prints
+// what closes it, warned of only what its `//~ WARNING`s say.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::string::{String};
+use gate::ask::{Cases, Want, judged};
+use gate::header::{Header, header};
+use gate::part::{Chosen, Judge, files_in};
+use many::{Many};
+use tool::files::{Files, read_text};
+use tool::os::{Os};
+use tool::test_doc::{footer};
+
+fn modules(cs: &mut Cases) with Files, Alloc, Panic {
+    for name in &files_in(b"std", b".weir") {
+        let name = name.as_bytes();
+        let text = read_text(name).ok() ?? continue;
+        cs.asks(name, 0, None, &[b"check", b"--lib", name], Want::Clean);
+        cs.asks(name, 0, None, &[b"interface", b"--bless", b"--lib", name], Want::Current);
+        if contains(&text, b"#[test]") || contains(&text, b"```") {
+            cs.asks(name, 0, None, &[b"test", name], Want::Passes)
+        }
+    }
+}
+
+fn programs(cs: &mut Cases) with Files, Alloc, Panic {
+    for name in &files_in(b"tests/std", b".weir") {
+        let name = name.as_bytes();
+        let text = read_text(name).ok() ?? continue;
+        let Some(shown) = footer(&text) else {
+            cs.says(name, 0, String::from_str("the program has no `//> ` lines"));
+            continue
+        };
+        match header(&text) {
+            Ok(Header { warnings, .. }) => {
+                let want = Want::Warned(warnings, shown);
+                cs.asks(name, 0, None, &[b"run", b"--format", b"short", name], want)
+            },
+            Err(why) => cs.says(name, 0, why),
+        };
+        if contains(&text, b"#[test]") { cs.asks(name, 0, None, &[b"test", name], Want::Passes) }
+    }
+}
+
+pub fn library(of: &Chosen) with
+    Judge,
+    Files portable,
+    Many,
+    Os portable,
+    Sys portable,
+    Stdin portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let root = real_path(b".").ok() ?? Buf::new();
+    let cs = Cases::none();
+    modules(&mut cs);
+    programs(&mut cs);
+    judged(of, cs, &root)
+}

@@ -1,0 +1,192 @@
+// Core W reads back as it was printed (docs/syntax.md): a case of tests/corpus, or what one of
+// tests/surface elaborates to, printed, parsed and printed again, is the same text; and what was read
+// breaks the rules that the case does.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use ast::{Program};
+use check::report::{Found};
+use elab::alone::{Judged, whole};
+use elab::cx::{Cx};
+use elab::load::{Source};
+use elab::lose::{Every};
+use gate::corpus::{checked, read};
+use gate::header::{Header, header};
+use gate::part::{Chosen, Judge, files_in};
+use gate::shelf::{Beside, Shelf, Shelved};
+use gate::surface;
+use gate::verdict::{Broken, Unjudged};
+use many::{Alone, Many, each};
+use place::{Sources};
+use print;
+use tool::files::{Files, read_text};
+
+// Where a package's own code may run at compile time and a printed program, of no package, may not.
+const AT_BUILD: &[u8] = b"R-Comptime";
+
+fn text(p: &Program) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let out: Buf<u8> = Buf::new();
+    print::program(&mut out, p);
+    out
+}
+
+// The first line of `a` that is another in `b`.
+fn other(a: &[u8], b: &[u8]) -> Option<String> with Alloc {
+    let (x, y) = (a.lines(), b.lines());
+    loop {
+        let (p, q) = (x.next(), y.next());
+        if p != q {
+            return Some(String::from_fmt(f"`{p ?? b""}` is printed again as `{q ?? b""}`"))
+        };
+        if p.is_none() { return None }
+    }
+}
+
+// The rules of the errors that `h` lists, each once, by name.
+fn stated(h: &Header) -> Buf<String> with Alloc {
+    let out: Buf<String> = Buf::new();
+    for e in &h.errors {
+        if e.rule.as_bytes() != AT_BUILD && !out.contains(&e.rule) { out.push(e.rule.clone()) }
+    };
+    out.sort();
+    out
+}
+
+// The rules that the program printed as `out` breaks.
+fn broken(
+    name: &[u8],
+    prog: &mut Program,
+    out: Buf<u8>,
+    std: &Shelf,
+) -> Result<Buf<String>, String> with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let texts = Sources::new();
+    texts.add(String::from_str("printed.w"), out, false);
+    let (steps, gap): (Buf<(u32, u32)>, Option<String>) = (Buf::new(), None);
+    let (found, _) = checked(std, name, prog, &texts, &mut steps, &mut gap);
+    if let Some(why) = gap { return Err(why) };
+    let rules: Buf<String> = Buf::new();
+    for Found { rule, .. } in &found {
+        let n = String::from_str(rule.name());
+        if n.as_bytes() != AT_BUILD && !rules.contains(&n) { rules.push(n) }
+    };
+    rules.sort();
+    Ok(rules)
+}
+
+// What of `prog`, the program of the case `name`, is not there once it is printed and read.
+fn lost(name: &[u8], prog: &mut Program, h: &Header, std: &Shelf) -> Option<String> with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let out = text(&*prog);
+    let again = match read(&out) {
+        Ok(p) => p,
+        Err((at, why)) => {
+            let line = out[..usize::from(at).min(out.len())].iter().filter(
+                |b| **b == b'\n',
+            ).count();
+            return Some(
+                String::from_fmt(
+                    f"printed, it does not parse: {why}: `{out.lines().nth(line) ?? b""}`",
+                ),
+            )
+        },
+    };
+    if let Some(why) = other(&out, &text(&again)) { return Some(why) };
+    let got = match broken(name, &mut again, out.clone(), std) {
+        Ok(rs) => rs,
+        Err(why) => return Some(why),
+    };
+    if got == stated(h) { return None };
+    // What the check finds of the case itself is its own part's to judge.
+    let want = match broken(name, prog, out, std) {
+        Ok(rs) => rs,
+        Err(why) => return Some(why),
+    };
+    if got == want { return None };
+    Some(
+        String::from_fmt(f"printed, it breaks [{joined(&got, ", ")}], not [{joined(&want, ", ")}]"),
+    )
+}
+
+// `lost`, of the case at `path`; `None` too where it is no program of Core W.
+fn of_case(path: &[u8], src: &[u8], own: Option<&Shelf>, std: &Shelf) -> Option<String> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let Ok(h) = header(src) else { return None };
+    with Alone;
+    let Some(own) = own else {
+        let Ok(prog) = read(src) else { return None };
+        with Shelved(std);
+        return lost(path, &mut prog, &h, std)
+    };
+    if h.errors.iter().any(|e| e.rule.as_bytes().starts_with(b"S-")) { return None };
+    with Beside(own, std);
+    let prog = elaborated(path, std.context(|m| surface::names(src, m)))?;
+    lost(path, &mut prog, &h, std)
+}
+
+// All that the program at `path` elaborates to; none of one that breaks a rule of the surface.
+fn elaborated(path: &[u8], cx: Cx) -> Option<Program> with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+{
+    let (gap, left): (Option<String>, Option<Judged>) = (None, None);
+    {
+        with Unjudged(&mut gap);
+        with Every;
+        left = whole(&mut cx, path);
+        true
+    };
+    if gap.is_some() || cx.broken() { return None };
+    let Judged { prog, .. } = left?;
+    Some(prog)
+}
+
+pub fn printed(of: &Chosen, std: &Shelf) with
+    Judge,
+    Files,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let (names, own): (Buf<Buf<u8>>, Buf<Shelf>) = (Buf::new(), Buf::new());
+    for dir in [b"tests/corpus/accept", b"tests/corpus/reject"] {
+        names.append(&mut files_in(dir, b".w"))
+    };
+    for dir in surface::CASES {
+        names.append(&mut files_in(dir, b".weir"));
+        own.push(Shelf::of_programs(dir))
+    };
+    let names = of.of(names);
+    let texts: Buf<Buf<u8>> = Buf::with_capacity(names.len());
+    for n in &names { texts.push(read_text(n).ok() ?? Buf::new()) };
+    let all = each(names.len(), |i| {
+        with Broken;
+        let k = surface::CASES.iter().position(|d| names[i].as_bytes().starts_with(*d));
+        of_case(&names[i], &texts[i], if let Some(k) = k { Some(&own[k]) } else { None }, std)
+    });
+    for why in &all, n in &names { if let Some(w) = why { failed(n, 0, w) } else { passed(1) } }
+}

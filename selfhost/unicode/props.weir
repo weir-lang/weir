@@ -1,0 +1,583 @@
+// std::ucd's tables: what regex-syntax 0.8.12's are (ucd-generate 0.3.1's), as a value a code point where
+// its have a list of ranges a value; and the names of the properties and their values.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::string::{String};
+use std::wire::{put_u16_le, put_u32_le};
+use unicode::data::{N, Ucd, age, hex, is_surrogate};
+use unicode::enums::{enumeration};
+use unicode::probes::{Asked, START, mix};
+use unicode::tables::{Lookup, entries, names, parts, range_bytes, ranges, run_bytes, runs, table};
+
+// General_Category's values in the order of std::ucd's `GeneralCategory` (UAX #44, table 12), and the
+// groups of them, whose numbers follow.
+const GC: [&[u8]; 30] = [
+    b"Lu",
+    b"Ll",
+    b"Lt",
+    b"Lm",
+    b"Lo",
+    b"Mn",
+    b"Mc",
+    b"Me",
+    b"Nd",
+    b"Nl",
+    b"No",
+    b"Pc",
+    b"Pd",
+    b"Ps",
+    b"Pe",
+    b"Pi",
+    b"Pf",
+    b"Po",
+    b"Sm",
+    b"Sc",
+    b"Sk",
+    b"So",
+    b"Zs",
+    b"Zl",
+    b"Zp",
+    b"Cc",
+    b"Cf",
+    b"Cs",
+    b"Co",
+    b"Cn",
+];
+const GROUPS: [&[u8]; 8] = [b"C", b"L", b"LC", b"M", b"N", b"P", b"S", b"Z"];
+
+const UNASSIGNED: u16 = 29;
+
+// The properties std::ucd answers by value, by their short names, each with its code in the table of
+// names; a binary one's is its number, and one it has no data for has the last.
+const BY_VALUE: [(&[u8], u8); 7] = [
+    (b"gc", 0xF0),
+    (b"sc", 0xF1),
+    (b"scx", 0xF2),
+    (b"age", 0xF3),
+    (b"GCB", 0xF4),
+    (b"WB", 0xF5),
+    (b"SB", 0xF6),
+];
+const OTHER: u8 = 0xFF;
+
+// A property by value: the names of each value, and the value of each code point.
+struct Valued {
+    names: Buf<Buf<Buf<u8>>>,
+    of: Buf<u16>,
+}
+
+impl Valued {
+    fn read(u: &Ucd, prop: &[u8], file: Str, default: &[u8]) -> Valued with Alloc, Panic {
+        let names = u.aliases(prop);
+        let of = u.values(file, numbered(&names, default), |v| numbered(&names, v));
+        Valued { names, of }
+    }
+
+    fn at(&self, u: u32) -> u16 with Panic {
+        self.of[usize::from(u)]
+    }
+
+    fn short(&self, u: u32) -> &[u8] with Panic {
+        &self.names[usize::from(self.at(u))][0]
+    }
+}
+
+// The number of the value that has the name.
+fn numbered(vals: &Buf<Buf<Buf<u8>>>, name: &[u8]) -> u16 with Panic {
+    let k = vals.iter().position(|a| a.iter().any(|x| x.as_bytes() == name));
+    u16::try_from(k.expect("the value has a name")).expect("few values")
+}
+
+fn category(short: &[u8]) -> u16 with Panic {
+    let k = GC.iter().position(|g| *g == short).expect("a category std::ucd has");
+    k.wrap::<u16>()
+}
+
+// The categories of a value or a group, a bit each.
+fn categories(short: &[u8]) -> u32 {
+    let m = 0u32;
+    for &g in &GC, k in 0usize.. {
+        let is = if short == b"LC" {
+            g == b"Lu" || g == b"Ll" || g == b"Lt"
+        } else {
+            g.starts_with(short)
+        };
+        if is { m |= 1 << (k.wrap::<u32>() & 31) }
+    };
+    m
+}
+
+pub struct Props {
+    gc: Buf<u16>,
+    // General_Category's values as the file has them, the groups among them.
+    gcs: Buf<Buf<Buf<u8>>>,
+    script: Valued,
+    // The numbers of the scripts a code point is used in, where they are not its own alone: into `sets`.
+    shared: Buf<u16>,
+    sets: Buf<Buf<u8>>,
+    ages: Buf<(u8, u8)>,
+    age: Buf<u16>,
+    grapheme: Valued,
+    word_break: Valued,
+    sentence: Valued,
+    // The binary properties by their long names, in their order.
+    binary: Buf<(Buf<u8>, BitSet<u32>)>,
+    word: BitSet<u32>,
+    // What a character folds to, and the next of those that fold alike, the least after the last.
+    fold: Buf<(u32, u32)>,
+    orbit: Buf<(u32, u32)>,
+}
+
+impl Props {
+    pub fn of(u: &Ucd) -> Props with Alloc, Free, Panic {
+        let script = Valued::read(u, b"sc", "Scripts.txt", b"Unknown");
+        let shared: Buf<u16> = Buf::new();
+        shared.resize(usize::from(N), 0);
+        // Set 0 stands for the script's own.
+        let sets: Buf<Buf<u8>> = Buf::new();
+        let rows: Buf<(u32, u32, Buf<u8>)> = Buf::new();
+        for r in u.rows("ScriptExtensions.txt") {
+            let set: Buf<u8> = Buf::new();
+            for s in r.field(1).split(b' ') {
+                if !s.is_empty() { set.push(numbered(&script.names, s).wrap::<u8>()) }
+            };
+            set.sort();
+            let p = r.points();
+            rows.push((p.start, p.end, set))
+        };
+        // They are numbered in the order of the code points.
+        rows.sort_by_key(|r| r.0);
+        for (from, to, set) in &rows {
+            // One of one script is that script's, whatever Script says.
+            let k = match sets.iter().position(|s| *s == *set) {
+                Some(k) => k,
+                None => {
+                    sets.push(set.clone());
+                    sets.len() - 1
+                },
+            };
+            for c in *from..*to { shared[usize::from(c)] = u16::try_from(k + 1).expect("few sets") }
+        };
+        let ages: Buf<(u8, u8)> = Buf::new();
+        for a in &u.aliases(b"age") { if let Some(v) = age(&a[0]) { ages.push(v) } };
+        ages.sort();
+        let of_age = u.values("DerivedAge.txt", 0, |v| {
+            let v = age(v).expect("an age is major.minor");
+            1 + ages.iter().position(|a| *a == v).expect("an age has a name").wrap::<u16>()
+        });
+        let binary = binary(u);
+        let gc = u.values("DerivedGeneralCategory.txt", UNASSIGNED, |v| category(v));
+        // UTS #18, annex C: `\w`.
+        let word: BitSet<u32> = BitSet::new();
+        for (name, set) in &binary {
+            if name.as_bytes() == b"Alphabetic" || name.as_bytes() == b"Join_Control" {
+                word.union_with(set);
+            }
+        };
+        let marks = categories(b"M") | categories(b"Nd") | categories(b"Pc");
+        for c in 0..N {
+            if marks >> u32::from(gc[usize::from(c)] & 31) & 1 == 1 {
+                word.insert(c);
+            }
+        };
+        let fold: Buf<(u32, u32)> = Buf::new();
+        for r in u.rows("CaseFolding.txt") {
+            if r.field(1) == b"C" || r.field(1) == b"S" {
+                fold.push((hex(r.field(0)), hex(r.field(2))))
+            }
+        };
+        fold.sort();
+        let orbit = orbits(&fold);
+        Props {
+            gc,
+            gcs: u.aliases(b"gc"),
+            script,
+            shared,
+            sets,
+            ages,
+            age: of_age,
+            grapheme: Valued::read(u, b"GCB", "GraphemeBreakProperty.txt", b"Other"),
+            word_break: Valued::read(u, b"WB", "WordBreakProperty.txt", b"Other"),
+            sentence: Valued::read(u, b"SB", "SentenceBreakProperty.txt", b"Other"),
+            binary,
+            word,
+            fold,
+            orbit,
+        }
+    }
+
+    // The scripts that `u` is used in, alone where there is one.
+    fn scripts_of(&self, u: u32) -> (u16, Option<&[u8]>) with Panic {
+        match self.shared[usize::from(u)] {
+            0 => (self.script.at(u), None),
+            k => (0, Some(self.sets[usize::from(k) - 1].as_bytes())),
+        }
+    }
+
+    pub fn write(&self, u: &Ucd, out: &mut String) with Alloc, Free, Panic {
+        let ordered: Buf<Buf<Buf<u8>>> = Buf::new();
+        for g in GC { ordered.push(self.gcs[usize::from(numbered(&self.gcs, g))].clone()) };
+        enumeration(out, "GeneralCategory", "General_Category", &ordered);
+        enumeration(out, "GraphemeClusterBreak", "Grapheme_Cluster_Break", &self.grapheme.names);
+        enumeration(out, "WordBreak", "Word_Break", &self.word_break.names);
+        enumeration(out, "SentenceBreak", "Sentence_Break", &self.sentence.names);
+        let (binaries, scripts) = (self.binary.len(), self.script.names.len());
+        out.push_fmt(
+            f"\n// The number of binary properties.\nconst BINARY_COUNT: usize = {binaries};\n",
+        );
+        out.push_fmt(f"\n// The number of scripts.\nconst SCRIPT_COUNT: usize = {scripts};\n");
+        table(out, b"gc_part", &parts(&self.gc));
+        table(out, b"script_part", &parts(&self.script.of));
+        self.write_sets(out);
+        table(out, b"age_part", &parts(&self.age));
+        let ages: Buf<u8> = Buf::new();
+        for &(a, b) in &self.ages {
+            ages.push(a);
+            ages.push(b)
+        };
+        table(out, b"ages", &ages);
+        table(out, b"gcb_part", &parts(&self.grapheme.of));
+        table(out, b"wb_part", &parts(&self.word_break.of));
+        table(out, b"sb_part", &parts(&self.sentence.of));
+        let (at, all): (Buf<u8>, Buf<(u32, u32)>) = (Buf::new(), Buf::new());
+        for (_, set) in &self.binary {
+            put_u16_le(&mut at, u16::try_from(all.len()).expect("few ranges"));
+            all.append(&mut ranges(set))
+        };
+        put_u16_le(&mut at, u16::try_from(all.len()).expect("few ranges"));
+        table(out, b"binary_at", &at);
+        table(out, b"binary_ranges", &range_bytes(&all));
+        table(out, b"word_ranges", &range_bytes(&ranges(&self.word)));
+        table(out, b"fold_runs", &run_bytes(&runs(&self.fold, true)));
+        table(out, b"orbit_runs", &run_bytes(&runs(&self.orbit, true)));
+        self.write_names(u, &ordered, out)
+    }
+
+    // Script_Extensions: of one script its number, of more a number past the scripts', their set's.
+    fn write_sets(&self, out: &mut String) with Alloc, Free, Panic {
+        let (sets, of): (Buf<Buf<u8>>, Buf<u16>) = (Buf::new(), Buf::new());
+        for c in 0..N {
+            of.push(match self.scripts_of(c) {
+                (own, None) => own,
+                (_, Some([one])) => u16::from(*one),
+                (_, Some(all)) => {
+                    let k = match sets.iter().position(|s| s.as_bytes() == all) {
+                        Some(k) => k,
+                        None => {
+                            sets.push(Buf::from_slice(all));
+                            sets.len() - 1
+                        },
+                    };
+                    u16::try_from(self.script.names.len() + k).expect("few sets")
+                },
+            })
+        };
+        table(out, b"scx_part", &parts(&of));
+        table(out, b"scx_sets", &entries(&sets))
+    }
+
+    fn write_names(&self, u: &Ucd, ordered: &Buf<Buf<Buf<u8>>>, out: &mut String) with
+        Alloc,
+        Free,
+        Panic,
+    {
+        let (properties, binary): (Lookup, Buf<Buf<Buf<u8>>>) = (Lookup::new(), Buf::new());
+        for r in u.rows("PropertyAliases.txt") {
+            let (short, long) = (r.field(0), r.field(1));
+            let code = match self.binary.iter().position(|b| b.0.as_bytes() == long) {
+                Some(k) => k.wrap::<u8>(),
+                None => BY_VALUE.iter().find(|b| b.0 == short).map_or(OTHER, |b| b.1),
+            };
+            for n in &r.named(0) { properties.add(n, &[code]) }
+        };
+        for (long, _) in &self.binary {
+            let short: Buf<u8> = Buf::new();
+            for r in u.rows("PropertyAliases.txt") {
+                if r.field(1) == long.as_bytes() { short.extend_from_slice(r.field(0)) }
+            };
+            if short.is_empty() { Panic.panic("a binary property has a name") };
+            let both: Buf<Buf<u8>> = Buf::new();
+            both.push(short);
+            both.push(long.clone());
+            binary.push(both)
+        };
+        table(out, b"property_names", &properties.bytes());
+        table(out, b"binary_names", &names(&binary));
+        table(out, b"general_category_names", &names(ordered));
+        let (values, masks): (Lookup, Buf<u8>) = (Lookup::new(), Buf::new());
+        for a in &self.gcs {
+            let short = a[0].as_bytes();
+            let k = GC.iter().chain(GROUPS.iter()).position(|g| *g == short).expect("a category");
+            for n in a { values.add(n, &[k.wrap::<u8>(), if short == b"Cs" { 0 } else { 1 }]) }
+        };
+        for g in GC.iter().chain(GROUPS.iter()) { put_u32_le(&mut masks, exact(*g)) };
+        table(out, b"gc_values", &values.bytes());
+        table(out, b"gc_masks", &masks);
+        table(out, b"script_names", &names(&self.script.names));
+        table(out, b"script_values", &listed(&self.script, b"Unknown"));
+        // Of each script, whether some code point is used in it.
+        let used: Buf<u8> = Buf::new();
+        used.resize(self.script.names.len(), 0);
+        for c in 0..N {
+            match self.scripts_of(c) {
+                (own, None) => used[usize::from(own)] = 1,
+                (_, Some(all)) => for &s in all { used[usize::from(s)] = 1 },
+            }
+        };
+        used[usize::from(numbered(&self.script.names, b"Unknown"))] = 0;
+        table(out, b"scx_listed", &used);
+        let ages = Lookup::new();
+        for a in &u.aliases(b"age") {
+            let code = match age(&a[0]) {
+                Some(v) => [
+                    1 + self.ages.iter().position(|x| *x == v).expect("an age").wrap::<u8>(),
+                    1,
+                ],
+                None => [0u8, 0],
+            };
+            for n in a { ages.add(n, &code) }
+        };
+        table(out, b"age_values", &ages.bytes());
+        table(out, b"gcb_values", &listed(&self.grapheme, b"Other"));
+        table(out, b"wb_values", &listed(&self.word_break, b"Other"));
+        table(out, b"sb_values", &listed(&self.sentence, b"Other"));
+        table(out, b"grapheme_cluster_break_names", &names(&self.grapheme.names));
+        table(out, b"word_break_names", &names(&self.word_break.names));
+        table(out, b"sentence_break_names", &names(&self.sentence.names))
+    }
+}
+
+// The categories of a value alone, or of a group.
+fn exact(short: &[u8]) -> u32 {
+    match GC.iter().position(|g| *g == short) {
+        Some(k) => 1 << (k.wrap::<u32>() & 31),
+        None => categories(short),
+    }
+}
+
+// The names of the values of `v`, each with its number and whether a class of it is there: regex-syntax
+// has none of what the file lists no code point for, nor of `other`.
+fn listed(v: &Valued, other: &[u8]) -> Buf<u8> with Alloc, Free, Panic {
+    let used: Buf<u8> = Buf::new();
+    used.resize(v.names.len(), 0);
+    for &x in &v.of { used[usize::from(x)] = 1 };
+    used[usize::from(numbered(&v.names, other))] = 0;
+    let out = Lookup::new();
+    for a in &v.names, k in 0usize.. { for n in a { out.add(n, &[k.wrap::<u8>(), used[k]]) } };
+    out.bytes()
+}
+
+// The binary properties of the four files that ucd-generate reads. Indic_Conjunct_Break, `InCB`, has
+// values, and no name leads to it there: it is left out.
+fn binary(u: &Ucd) -> Buf<(Buf<u8>, BitSet<u32>)> with Alloc, Panic {
+    let out: Buf<(Buf<u8>, BitSet<u32>)> = Buf::new();
+    for file in [
+        "PropList.txt",
+        "DerivedCoreProperties.txt",
+        "emoji-data.txt",
+        "DerivedBinaryProperties.txt",
+    ] {
+        for r in u.rows(file) {
+            let name = r.field(1);
+            if name == b"InCB" { continue };
+            let k = match out.iter().position(|b| b.0.as_bytes() == name) {
+                Some(k) => k,
+                None => {
+                    out.push((Buf::from_slice(name), BitSet::new()));
+                    out.len() - 1
+                },
+            };
+            for c in r.points() {
+                out[k].1.insert(c);
+            }
+        }
+    };
+    if 0xF0 <= out.len() {
+        Panic.panic("a binary property's number is below the codes of the others")
+    };
+    out.sort_by(|a, b| a.0.cmp(&b.0) is Less);
+    out
+}
+
+// Each character that folds, or is folded to, with the next of its orbit.
+fn orbits(fold: &Buf<(u32, u32)>) -> Buf<(u32, u32)> with Alloc, Panic {
+    // Each with what the whole orbit folds to.
+    let all: Buf<(u32, u32)> = Buf::new();
+    for &(from, to) in fold {
+        all.push((to, from));
+        all.push((to, to))
+    };
+    all.sort();
+    all.dedup();
+    let out: Buf<(u32, u32)> = Buf::new();
+    let first = 0usize;
+    for k in 0..all.len() {
+        if all[first].0 != all[k].0 { first = k };
+        let ends = k + 1 == all.len() || all[k + 1].0 != all[k].0;
+        out.push((all[k].1, if ends { all[first].1 } else { all[k + 1].1 }))
+    };
+    out.sort();
+    out
+}
+
+fn to(m: &Buf<(u32, u32)>, u: u32) -> Option<u32> {
+    let k = std::slice::partition_point(m, |p| p.0 < u);
+    match m[..].get(k) {
+        Some(p) if p.0 == u => Some(p.1),
+        _ => None,
+    }
+}
+
+fn named(h: u64, s: &[u8]) -> u64 {
+    h = mix(h, u64::from(s.len()));
+    for &c in s { h = mix(h, u64::from(c)) };
+    h
+}
+
+// How many questions are of no binary property; those start at 16.
+const BINARY: u32 = 16;
+
+impl Asked for Props {
+    fn answer(&self, h: u64, u: u32, q: u32) -> u64 with Panic {
+        match q {
+            0 => named(h, GC[usize::from(self.gc[usize::from(u)])]),
+            1 => named(h, self.script.short(u)),
+            2 => match self.scripts_of(u) {
+                (own, None) => named(h, &self.script.names[usize::from(own)][0]),
+                (_, Some(all)) => {
+                    for &s in all { h = named(h, &self.script.names[usize::from(s)][0]) };
+                    h
+                },
+            },
+            3 => match self.age[usize::from(u)] {
+                0 => mix(h, 255),
+                k => {
+                    let (a, b) = self.ages[usize::from(k) - 1];
+                    mix(mix(h, u64::from(a)), u64::from(b))
+                },
+            },
+            4 => named(h, self.grapheme.short(u)),
+            5 => named(h, self.word_break.short(u)),
+            6 => named(h, self.sentence.short(u)),
+            7 => mix(h, u64::from(to(&self.fold, u) ?? u)),
+            8 => {
+                // From the least of the others up: what is above `u`, then what is below.
+                let least = u;
+                let x = u;
+                while let Some(y) = to(&self.orbit, x) {
+                    if y < least { least = y };
+                    x = y;
+                    if y == u { break }
+                };
+                x = least;
+                loop {
+                    if x != u { h = mix(h, u64::from(x)) };
+                    x = to(&self.orbit, x) ?? least;
+                    if x == least { return h }
+                }
+            },
+            9 => mix(h, if self.word.contains(u) { 1 } else { 0 }),
+            10 => {
+                let k = std::slice::partition_point(&self.orbit, |p| p.0 < u);
+                mix(h, u64::from(self.orbit[..].get(k).map_or(N, |p| p.0)))
+            },
+            _ => mix(h, if self.binary[usize::from(q - BINARY)].1.contains(u) { 1 } else { 0 }),
+        }
+    }
+
+    // In lookups of the interpreter, some 1,500 steps each.
+    fn weight(&self, q: u32) -> usize {
+        if q == 2 || q == 8 { 2 } else { 1 }
+    }
+
+    fn budget(&self) -> usize {
+        400
+    }
+}
+
+// How many edges of a question's data are asked: a lookup is one code whatever the table, so a sample
+// proves it in the interpreter; natively every code point is.
+const EDGES: usize = 20;
+
+impl Props {
+    pub fn probes(&self) -> Buf<(u32, u32)> with Alloc, Panic {
+        let out: Buf<(u32, u32)> = Buf::new();
+        for q in [0u32, 1, 3, 4, 5, 6, 2, 7, 8, 10, 9] { self.probe(q, &mut out) };
+        for k in 0..self.binary.len() { self.probe(BINARY + k.wrap::<u32>(), &mut out) };
+        out
+    }
+
+    // What the data of question `q` says of `u`, another where it is another.
+    fn key(&self, u: u32, q: u32) -> u64 with Panic {
+        match q {
+            0 => u64::from(self.gc[usize::from(u)]),
+            1 => u64::from(self.script.at(u)),
+            3 => u64::from(self.age[usize::from(u)]),
+            4 => u64::from(self.grapheme.at(u)),
+            5 => u64::from(self.word_break.at(u)),
+            6 => u64::from(self.sentence.at(u)),
+            7 => moved(&self.fold, u),
+            8 | 10 => moved(&self.orbit, u),
+            _ => self.answer(0, u, q),
+        }
+    }
+
+    fn probe(&self, q: u32, out: &mut Buf<(u32, u32)>) with Alloc, Panic {
+        let edges: Buf<u32> = Buf::new();
+        let was = self.key(0, q);
+        for u in 1..N {
+            let is = self.key(u, q);
+            if is != was { edges.push(u) };
+            was = is
+        };
+        let at: BitSet<u32> = BitSet::new();
+        for u in [0u32, 0x7F, 0x80, 0xD7FF, 0xE000, N - 1] {
+            at.insert(u);
+        };
+        let take = edges.len().min(EDGES);
+        for i in 0..take {
+            let u = edges[if 1 < take { i * (edges.len() - 1) / (take - 1) } else { 0 }];
+            at.insert(u - 1);
+            at.insert(u);
+        };
+        for u in at.iter() { if !is_surrogate(u) { out.push((u, q)) } }
+    }
+
+    // The names of the binary properties and the classes that the program asks for, each by its name or
+    // its property's and its value's.
+    pub fn write_classes(&self, u: &Ucd, out: &mut String) with Alloc, Panic {
+        out.push_str(
+            "\n// Binary property `i`'s name.\nfn binary_name(i: u32) -> &[u8] {\n    match i {\n",
+        );
+        for b in &self.binary, i in 0usize.. { out.push_fmt(f"        {i} => b\"{b.0}\",\n") };
+        out.push_str("        _ => b\"\",\n    }\n}\n");
+        out.push_str(
+            "\n// Every class regex-syntax resolves, mixed in turn.\nfn classes() -> u64 {\n",
+        );
+        out.push_fmt(f"    let h: u64 = {START};\n");
+        for n in ["Any", "Assigned", "ASCII"] {
+            out.push_fmt(f"    h = ranges(h, class(b\"{n}\"));\n")
+        };
+        for b in &self.binary { out.push_fmt(f"    h = ranges(h, class(b\"{b.0}\"));\n") };
+        let by = |out: &mut String, p: Str, v: &[u8]| {
+            out.push_fmt(f"    h = ranges(h, class_by_value(b\"{p}\", b\"{v}\"));\n")
+        };
+        for a in &self.gcs { by(out, "gc", &a[1]) };
+        for a in &self.script.names {
+            by(out, "sc", &a[1]);
+            by(out, "scx", &a[1])
+        };
+        for a in &u.aliases(b"age") { by(out, "age", &a[0]) };
+        for a in &self.grapheme.names { by(out, "gcb", &a[1]) };
+        for a in &self.word_break.names { by(out, "wb", &a[1]) };
+        for a in &self.sentence.names { by(out, "sb", &a[1]) };
+        out.push_str("    h\n}\n")
+    }
+}
+
+fn moved(m: &Buf<(u32, u32)>, u: u32) -> u64 {
+    match to(m, u) {
+        Some(t) => u64::from((t -% u) & 0xFF_FFFF) +% 1,
+        None => 1,
+    }
+}

@@ -1,0 +1,190 @@
+// The files of the Unicode Character Database in tests/unicode/ucd (its README says where each is from),
+// and what the generators read out of them: rows of fields, sets of code points, a value a code point.
+use std::buf::{Buf};
+use std::bytes::{parse_u32, parse_u8};
+use std::id::{BitSet};
+use std::iter::{Iterator};
+
+pub const DIR: Str = "tests/unicode/ucd/";
+
+pub const FILES: [Str; 22] = [
+    "CaseFolding.txt",
+    "DerivedAge.txt",
+    "DerivedBinaryProperties.txt",
+    "DerivedCoreProperties.txt",
+    "DerivedGeneralCategory.txt",
+    "DerivedJoiningGroup.txt",
+    "DerivedJoiningType.txt",
+    "EastAsianWidth.txt",
+    "GraphemeBreakProperty.txt",
+    "HangulSyllableType.txt",
+    "LineBreak.txt",
+    "PropList.txt",
+    "PropertyAliases.txt",
+    "PropertyValueAliases.txt",
+    "ScriptExtensions.txt",
+    "Scripts.txt",
+    "SentenceBreakProperty.txt",
+    "SpecialCasing.txt",
+    "UnicodeData.txt",
+    "WordBreakProperty.txt",
+    "emoji-data.txt",
+    "emoji-variation-sequences.txt",
+];
+
+// How many code points there are.
+pub const N: u32 = 0x11_0000;
+
+pub struct Ucd {
+    // The texts of `FILES`.
+    texts: Buf<Buf<u8>>,
+    // The version they are of.
+    pub version: Buf<u8>,
+}
+
+impl Ucd {
+    pub fn new(texts: Buf<Buf<u8>>) -> Ucd with Alloc, Free, Panic {
+        let version: Buf<u8> = Buf::new();
+        for (name, t) in FILES.iter().zip(texts.iter()) {
+            let v = version_of(t, *name) ?? continue;
+            if version.is_empty() { version.extend_from_slice(v) };
+            if version.as_bytes() != v { Panic.panic("the files are of two versions of Unicode") }
+        };
+        Ucd { texts, version }
+    }
+
+    pub fn text(&self, name: Str) -> &[u8] with Panic {
+        let k = FILES.iter().position(|f| *f == name).expect("a file of the database");
+        &self.texts[k]
+    }
+
+    // The rows of a file, each split at `;`; the first line names the file.
+    pub fn rows(&self, name: Str) -> Rows with Panic {
+        let text = self.text(name);
+        let first = text.lines().next() ?? b"";
+        let skipped = if first.starts_with(b"#") { first.len() + 1 } else { 0 };
+        Rows { rest: &text[skipped..] }
+    }
+
+    // The code points that the rows of `name` with a value `keep` takes are of.
+    pub fn members(&self, name: Str, keep: fn(&[u8]) -> Bool) -> BitSet<u32> with Alloc, Panic {
+        let out: BitSet<u32> = BitSet::new();
+        for r in self.rows(name) {
+            if !keep(r.field(1)) { continue };
+            for u in r.points() {
+                out.insert(u);
+            }
+        };
+        out
+    }
+
+    // `default` for each code point, but the value of the row of `name` it is in.
+    pub fn values(&self, name: Str, default: u16, of: fn(&[u8]) -> u16) -> Buf<u16> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<u16> = Buf::new();
+        out.resize(usize::from(N), default);
+        for r in self.rows(name) {
+            let v = of(r.field(1));
+            for u in r.points() { out[usize::from(u)] = v }
+        };
+        out
+    }
+
+    // The values of property `prop` in the file's order, each by its names: the short one, the long
+    // one, any others.
+    pub fn aliases(&self, prop: &[u8]) -> Buf<Buf<Buf<u8>>> with Alloc, Panic {
+        let out: Buf<Buf<Buf<u8>>> = Buf::new();
+        for r in self.rows("PropertyValueAliases.txt") {
+            if r.field(0) == prop { out.push(r.named(1)) }
+        };
+        out
+    }
+}
+
+// The version that a file's first line, `# Scripts-18.0.0.txt`, says; some say none.
+fn version_of(text: &[u8], name: Str) -> Option<&[u8]> {
+    let head = text.lines().next()?.strip_prefix(b"# ")?;
+    head.strip_prefix(name.as_bytes().strip_suffix(b".txt")?)?.strip_prefix(b"-")?.strip_suffix(
+        b".txt",
+    )
+}
+
+pub struct Rows: forget {
+    rest: &[u8],
+}
+
+impl Iterator for Rows {
+    type Item = Row;
+
+    fn next(&mut self) -> Option<Row> {
+        while !self.rest.is_empty() {
+            let (line, rest) = self.rest.split_once(b'\n') ?? (self.rest, b"");
+            self.rest = rest;
+            if !line.trim().is_empty() { return Some(Row { line }) }
+        };
+        None
+    }
+}
+
+pub struct Row: forget copy {
+    line: &[u8],
+}
+
+impl Row {
+    // The `k`th field, empty where there is none.
+    pub fn field(self, k: usize) -> &[u8] {
+        let n = 0usize;
+        for f in self.line.split(b';') {
+            if n == k { return f.trim() };
+            n +%= 1
+        };
+        b""
+    }
+
+    // The code points `0041` or `0041..005A` the row is of.
+    pub fn points(self) -> std::iter::Range<u32> with Panic {
+        let f = self.field(0);
+        match f.split_once_str(b"..") {
+            Some((a, b)) => hex(a)..hex(b) + 1,
+            None => hex(f)..hex(f) + 1,
+        }
+    }
+
+    // The fields from the `k`th that are not empty.
+    pub fn named(self, k: usize) -> Buf<Buf<u8>> with Alloc {
+        let out: Buf<Buf<u8>> = Buf::new();
+        for f in self.line.split(b';').skip(k) {
+            let f = f.trim();
+            if !f.is_empty() { out.push(Buf::from_slice(f)) }
+        };
+        out
+    }
+}
+
+pub fn hex(s: &[u8]) -> u32 with Panic {
+    let n = 0u32;
+    for &c in s.trim() {
+        n = n * 16 + match c {
+            b'0'..=b'9' => u32::from(c - b'0'),
+            b'A'..=b'F' => u32::from(c - b'A') + 10,
+            _ => Panic.panic("a code point is in capital hexadecimal"),
+        }
+    };
+    n
+}
+
+pub fn decimal(s: &[u8]) -> u32 with Panic {
+    parse_u32(s).ok().expect("a number")
+}
+
+// `major.minor`.
+pub fn age(s: &[u8]) -> Option<(u8, u8)> {
+    let (a, b) = s.split_once(b'.')?;
+    Some((parse_u8(a).ok()?, parse_u8(b).ok()?))
+}
+
+pub fn is_surrogate(u: u32) -> Bool {
+    u in 0xD800..=0xDFFF
+}

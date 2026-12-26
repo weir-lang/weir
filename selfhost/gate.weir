@@ -9,14 +9,23 @@
 // It prints a line for each case that fails, by its file, with the first difference, and a tally for
 // each part. Exit: 0 when every case passes, 1 when one fails, 2 for a command line it does not take.
 use std::buf::{Buf};
-use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, from_env, opt};
-use std::string::{println};
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, opt};
+use std::env::{var_or};
+use std::string::{String, eprintln, println};
 use cores::{processors};
-use gate::child::{Processes};
+use gate::child::{Command, End, Processes, run};
 use gate::corpus::{corpus};
+use gate::examples::{examples};
+use gate::fixes::{fixes};
+use gate::layout::{layout};
+use gate::library::{library};
 use gate::native::{native};
+use gate::oracle::{oracle};
 use gate::part::{Chosen, Judge};
+use gate::played::{commands, sessions};
+use gate::printed::{printed};
 use gate::shelf::{Shelf};
+use gate::spec::{spec};
 use gate::surface::{surface};
 use many::{Threaded};
 use tool::files::{OnDisk};
@@ -26,6 +35,15 @@ use tool::whole::{Whole};
 enum Part: copy {
     Corpus,
     Surface,
+    Oracle,
+    Fixes,
+    Examples,
+    Std,
+    Fmt,
+    Printed,
+    Spec,
+    Cases,
+    Lsp,
     Native,
 }
 
@@ -36,6 +54,15 @@ impl Part {
         match self {
             Corpus => "corpus",
             Surface => "surface",
+            Oracle => "oracle",
+            Fixes => "fixes",
+            Examples => "examples",
+            Std => "std",
+            Fmt => "fmt",
+            Printed => "printed",
+            Spec => "spec",
+            Cases => "cases",
+            Lsp => "lsp",
             Native => "native",
         }
     }
@@ -45,6 +72,10 @@ struct Asked {
     only: Buf<Part>,
     jobs: Option<usize>,
     sample: usize,
+    turn: usize,
+    bless: Bool,
+    weir: Option<Buf<u8>>,
+    since: Option<Buf<u8>>,
     pattern: Buf<Buf<u8>>,
 }
 
@@ -52,10 +83,18 @@ impl Args for Asked = DeriveArgs;
 
 impl Options for Asked {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 4] = [
+        const OPTS: [Opt; 8] = [
             opt("only", "PART", "judge this part alone; may be repeated"),
             opt("jobs", "N", "judge N cases at once, else one a processor").short('j'),
             opt("sample", "N", "one case in N").or("1"),
+            opt(
+                "turn",
+                "K",
+                "which one of each N: with the count of commits, each judges others",
+            ).or("0"),
+            flag("bless", "write what is generated or recorded where it differs"),
+            opt("weir", "PROGRAM", "the `weir` that answers the command lines of tests/cases"),
+            opt("since", "COMMIT", "the cases whose own file is not as it was in COMMIT"),
             arg("pattern", "PATTERN", "the cases whose file's path holds one of these"),
         ];
         &OPTS
@@ -81,6 +120,24 @@ handler Tally(
     }
 }
 
+// The files that are not as they are in `commit`, those that git does not know among them.
+fn changed(commit: &[u8]) -> Result<Buf<Buf<u8>>, String> with Processes, Env, Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let asked: [&[&[u8]]; 2] = [
+        &[b"diff", b"--name-only", b"--no-renames", commit, b"--"],
+        &[b"ls-files", b"--others", b"--exclude-standard"],
+    ];
+    for words in asked {
+        let git = Command::new(b"git");
+        for w in words { git.arg(*w) };
+        git.var("PATH", &var_or(b"PATH", b"/usr/bin"));
+        let ran = run(&git, 60_000).map_err(|e| String::from_fmt(f"git does not start: {e}"))?;
+        if ran.end != End::Exit(0) { return Err(String::from_utf8_lossy(ran.err.trim())) };
+        for l in ran.out.lines() { out.push(Buf::from_slice(l)) }
+    };
+    Ok(out)
+}
+
 fn main() -> ExitCode with
     Os,
     Processes,
@@ -97,31 +154,67 @@ fn main() -> ExitCode with
     Stdout,
     Stderr,
 {
-    let Asked { only, jobs, sample, pattern } = from_env(
+    let Asked { only, jobs, sample, turn, bless, weir, since, pattern } = from_env(
         "gate",
         "hold the repository's cases to what their files say",
     );
     with OnDisk;
     with Threaded(jobs ?? processors());
-    let chosen = Chosen { patterns: pattern, since: None, sample };
+    let since = match since {
+        Some(commit) => match changed(&commit) {
+            Ok(files) => Some(files),
+            Err(why) => {
+                eprintln(f"gate: {why}");
+                return ExitCode::from(2)
+            },
+        },
+        None => None,
+    };
+    let chosen = Chosen { patterns: pattern, since, sample, turn, bless };
     let std = Shelf::of_std();
-    let parts: [Part; 3] = [Part::Corpus, Part::Surface, Part::Native];
+    let parts: [Part; 12] = [
+        Part::Corpus,
+        Part::Surface,
+        Part::Oracle,
+        Part::Fixes,
+        Part::Examples,
+        Part::Std,
+        Part::Fmt,
+        Part::Printed,
+        Part::Spec,
+        Part::Cases,
+        Part::Lsp,
+        Part::Native,
+    ];
     let bad = false;
     for p in parts {
         if !only.is_empty() && !only.iter().any(|o| o.name() == p.name()) { continue };
         let (passed, failed, skipped) = (0usize, 0usize, 0usize);
+        let from = clock();
         {
             with Tally(&mut passed, &mut failed, &mut skipped);
             match p {
                 Corpus => corpus(&chosen, &std),
                 Surface => surface(&chosen, &std),
+                Oracle => oracle(&chosen, &std),
+                Fixes => fixes(&chosen, &std),
+                Examples => examples(&chosen),
+                Std => library(&chosen),
+                Fmt => layout(&chosen),
+                Printed => printed(&chosen, &std),
+                Spec => spec(&chosen),
+                Cases => commands(&chosen, weir.as_ref()),
+                Lsp => sessions(&chosen),
                 Native => {
                     with Whole;
                     native(&chosen)
                 },
             }
         };
-        println(f"{p.name()}: {passed} passed, {failed} failed, {skipped} skipped");
+        let ms = clock() -| from;
+        println(
+            f"{p.name()}: {passed} passed, {failed} failed, {skipped} skipped, {ms / 1000}.{ms % 1000 / 100} s",
+        );
         bad = bad || 0 < failed
     };
     if bad { ExitCode::FAILURE } else { ExitCode::SUCCESS }

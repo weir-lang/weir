@@ -19,8 +19,10 @@ Each begins with how it is built and run. `just selfhost-build selfhost/<name>.w
 | `run.weir` | the interpreter over a `.w` file |
 | `fmt.weir`, `lsp.weir` | the formatter and the language server alone |
 | `play.weir` | what the browser playground asks |
+| `unicode.weir` | std's Unicode tables, from the Unicode Character Database (`just unicode`) |
 | `tests.weir` | every `#[test]` of the package |
 | `mutants.weir` | breaks one place of chosen modules at a time, and says which of them no case notices (`mutants/`) |
+| `fuzz.weir` | draws programs from their numbers and judges them in process: what the checker accepts must run clean, native code must agree, and a rewrite that says nothing must not move a verdict |
 | `roundtrip.weir`, `builtins.weir`, `encodings.weir`, `shown.weir` | print what one of the suites compares |
 
 ## What the parts share

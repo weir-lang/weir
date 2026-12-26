@@ -1,0 +1,353 @@
+// The layout of the repository's own programs (docs/surface.md §14): each file that a reader copies or
+// learns from, each block of a document and each program of a doc comment is what `weir fmt` writes.
+// Over the cases, which have the layouts that they test, laying one out changes nothing but that: it is
+// laid out for good, its tokens and its comments are the same, and so is its Core W.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use gate::command::{Written, printed};
+use gate::markdown::{Piece, pieces};
+use gate::part::{Chosen, Judge};
+use gate::verdict::{Dies};
+use many::{Many, each};
+use surface::layout::{format};
+use surface::lex::{lex};
+use surface::parse::{parse};
+use surface::token::{Syntax, text as text_of};
+use tool::exit::{Exit};
+use tool::files::{Entry, Files, Kind, join, read_text};
+use tool::os::{Os};
+use tool::test_doc::{doc_tests};
+
+const WIDTH: u32 = 100;
+
+handler Faulty(mut met: &mut Bool) for Syntax {
+    fallible fn error(_lo, _hi, _msg, _mend) {
+        *self.met = true
+    }
+}
+
+// `src` as `weir fmt` writes it; `None` where it does not parse.
+fn laid(src: &[u8]) -> Option<Buf<u8>> with Alloc, Panic {
+    let met = false;
+    let tree = with Faulty(&mut met) { parse(src) };
+    if met { None } else { Some(format(&tree, src, WIDTH)) }
+}
+
+// The first line of `src` that is not where `weir fmt` puts it.
+fn moved(src: &[u8]) -> Option<String> with Alloc, Panic {
+    let Some(out) = laid(src) else { return Some(String::from_str("it does not parse")) };
+    if out.as_bytes() == src { return None };
+    let (a, b) = (src.lines(), out.lines());
+    let n = 1u32;
+    loop {
+        let (x, y) = (a.next(), b.next());
+        if x != y || x.is_none() {
+            return Some(
+                String::from_fmt(f"`weir fmt` writes line {n} `{y ?? b""}`, not `{x ?? b""}`"),
+            )
+        };
+        n += 1
+    }
+}
+
+// Where the programs are laid out as `weir fmt` does.
+const CANONICAL: [&[u8]; 13] = [
+    b"bench",
+    b"examples",
+    b"playground/landing",
+    b"selfhost",
+    b"std",
+    b"tests/examples-extra",
+    b"tests/native",
+    b"tests/readme",
+    b"tests/rust-oracle",
+    b"tests/selfhost_elab",
+    b"tests/std",
+    b"tests/taste",
+    b"wgrep",
+];
+
+// Where they are not: the cases of layouts, of errors and of what a command says of a line.
+const NOT_CANONICAL: [&[u8]; 6] = [
+    b"tests/cases",
+    b"tests/cli",
+    b"tests/fmt",
+    b"tests/selfhost_native",
+    b"tests/selfhost_tool",
+    b"tests/surface",
+];
+
+fn within(path: &[u8], dirs: &[&[u8]]) -> Bool {
+    dirs.iter().any(
+        |d| match path.strip_prefix(*d) {
+            Some(rest) => rest.starts_with(b"/"),
+            None => false,
+        },
+    )
+}
+
+// The `.weir` files beneath `dir`, but in what git or a build keeps: a directory whose name starts with
+// a dot, `target`, `node_modules`, and the playground's copies.
+fn beneath(dir: &[u8], out: &mut Buf<Buf<u8>>) with Files, Alloc {
+    let all: Buf<Entry> = Buf::new();
+    if list_dir(if dir.is_empty() { b"." } else { dir }, &mut all).is_err() { return };
+    for e in &all {
+        let path = join(dir, &e.name);
+        match e.kind {
+            Dir => {
+                let kept = e.name.as_bytes().starts_with(b".")
+                    || e.name.as_bytes() is b"target" | b"node_modules"
+                    || path.as_bytes() == b"playground/web";
+                if !kept { beneath(&path, out) }
+            },
+            File => if e.name.as_bytes().ends_with(b".weir") { out.push(path) },
+            _ => (),
+        }
+    }
+}
+
+const DOCUMENTS: [&[u8]; 6] = [
+    b"docs/tutorial.md",
+    b"docs/idioms.md",
+    b"skills/weir/SKILL.md",
+    b"skills/weir/references/memory.md",
+    b"skills/weir/references/tasks-and-network.md",
+    b"skills/weir/references/testing.md",
+];
+
+// What is moved in the blocks of document `text`, by their lines.
+fn blocks(text: &[u8]) -> Buf<(u32, String)> with Alloc, Panic {
+    let out: Buf<(u32, String)> = Buf::new();
+    for p in &pieces(text) {
+        let Block(b) = *p else { continue };
+        if b.info != b"weir" && !b.info.starts_with(b"weir ") { continue };
+        if let Some(why) = moved(b.body) { out.push((b.line, why)) }
+    };
+    out
+}
+
+// The same of the programs in the doc comments of `text`.
+fn comments(text: &[u8]) -> Buf<(u32, String)> with Alloc, Panic {
+    let out: Buf<(u32, String)> = Buf::new();
+    for t in &doc_tests(text, b"", |_| true) {
+        if let Some(why) = moved(&t.program) { out.push((t.line, why)) }
+    };
+    out
+}
+
+handler Unread for Syntax {
+    fallible fn error(_lo, _hi, _msg, _mend) {}
+}
+
+// What of a text no layout may change.
+struct Kept {
+    // Its tokens but those that a layout adds or leaves out, a comma before what closes a list or after
+    // an arm's block, and those of attributes, which are put in one order.
+    toks: Buf<Buf<u8>>,
+    attributes: Buf<Buf<u8>>,
+    comments: Buf<Buf<u8>>,
+}
+
+fn kept(src: &[u8]) -> Kept with Alloc, Panic {
+    let l = with Unread { lex(src) };
+    let k = Kept { toks: Buf::new(), attributes: Buf::new(), comments: Buf::new() };
+    // The attribute being read.
+    let within: Option<Buf<u8>> = None;
+    for t in &l.toks {
+        let text = text_of(src, t.lo, t.hi);
+        if t.tok.is_trivia() {
+            if text.starts_with(b"//") { k.comments.push(Buf::from_slice(text.trim_end())) };
+            continue
+        };
+        if let Some(a) = &mut within {
+            a.extend_from_slice(text);
+            if text == b"]" { if let Some(a) = within.take() { k.attributes.push(a) } };
+            continue
+        };
+        if text == b"#" {
+            within = Some(Buf::new());
+            continue
+        };
+        let closes = text is b")" | b"]" | b"}" | b">" | b"|" | b"{" | b";";
+        if closes && k.toks.last().is_some_and(|p| p.as_bytes() == b",") {
+            let _ = k.toks.pop();
+        };
+        if text == b"," && k.toks.last().is_some_and(|p| p.as_bytes() == b"}") { continue };
+        k.toks.push(Buf::from_slice(text))
+    };
+    k.attributes.sort();
+    k
+}
+
+// The first of `a` that is another in `b`.
+fn first_other(a: &Buf<Buf<u8>>, b: &Buf<Buf<u8>>) -> Option<String> with Alloc, Panic {
+    for i in 0..a.len().max(b.len()) {
+        let p: &[u8] = if i < a.len() { &a[i] } else { b"" };
+        let q: &[u8] = if i < b.len() { &b[i] } else { b"" };
+        if p != q { return Some(String::from_fmt(f"`{p}` becomes `{q}`")) }
+    };
+    None
+}
+
+// The Core W that `text`, in the place of the program at `path`, comes to; of one that breaks a rule of
+// the surface, the rules, in order.
+fn meaning(path: &[u8], text: &[u8], root: &[u8]) -> Buf<u8> with
+    Files,
+    Os,
+    Sys,
+    Stdin,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+{
+    let files: HashMap<Buf<u8>, Buf<u8>> = HashMap::new();
+    files.insert(Buf::from_slice(path), Buf::from_slice(text));
+    let w = Written { root: Buf::from_slice(root), files };
+    let (out, exit) = printed(&[b"elaborate", b"--format", b"short", path], &w);
+    let codes: Buf<Buf<u8>> = Buf::new();
+    for l in out.lines() {
+        let Some((_, rest)) = l.split_once_str(b": error[") else { continue };
+        if let Some((code, _)) = rest.split_once(b']') { codes.push(Buf::from_slice(code)) }
+    };
+    if exit == Exit::Done {
+        // What is warned of is told of places, which move.
+        let core: Buf<u8> = Buf::with_capacity(out.len());
+        for l in out.lines() {
+            if l.starts_with(path) { continue };
+            core.extend_from_slice(l);
+            core.push(b'\n')
+        };
+        return core
+    };
+    codes.sort();
+    let told: Buf<u8> = Buf::new();
+    for c in &codes {
+        told.extend_from_slice(c);
+        told.push(b'\n')
+    };
+    told
+}
+
+// What laying the program `src` at `path` out changes that is no layout, or where that is not the end of
+// it.
+fn changed(path: &[u8], src: &[u8], root: &[u8]) -> Option<String> with
+    Files,
+    Os,
+    Sys,
+    Stdin,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+{
+    // One that does not parse is refused.
+    let out = laid(src)?;
+    if let Some(why) = moved(&out) { return Some(String::from_fmt(f"laid out again: {why}")) };
+    if out.as_bytes() == src { return None };
+    let (a, b) = (kept(src), kept(&out));
+    if let Some(why) = first_other(&a.toks, &b.toks) { return Some(why) };
+    if let Some(why) = first_other(&a.attributes, &b.attributes) { return Some(why) };
+    if let Some(why) = first_other(&a.comments, &b.comments) { return Some(why) };
+    let (a, b) = (meaning(path, src, root), meaning(path, &out, root));
+    if a.as_bytes() == b.as_bytes() { return None };
+    let (x, y) = (a.lines(), b.lines());
+    loop {
+        let (p, q) = (x.next(), y.next());
+        if p != q || p.is_none() {
+            return Some(String::from_fmt(f"its meaning changes: `{p ?? b""}` becomes `{q ?? b""}`"))
+        }
+    }
+}
+
+// Files that a command is asked to lay out, or to find something wrong in.
+const SHOWN: &[u8] = b"tests/selfhost_tool";
+
+enum Task: forget copy {
+    // It is laid out, its doc comments' programs too.
+    Canonical,
+    // Laying it out changes nothing else, and its doc comments' programs are laid out.
+    Case,
+    Document,
+}
+
+// What is wrong with the file at `path`, and the line, 0 where it is of the whole.
+fn judged(task: Task, path: &[u8], src: &[u8], root: &[u8]) -> Buf<(u32, String)> with
+    Files,
+    Os,
+    Sys,
+    Stdin,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+{
+    if task is Task::Document { return blocks(src) };
+    let out = if within(path, &[SHOWN]) { Buf::new() } else { comments(src) };
+    let why = if task is Task::Canonical { moved(src) } else { changed(path, src, root) };
+    if let Some(why) = why { out.push((0, why)) };
+    out
+}
+
+// What `weir fmt` makes of the one file written off every rule of the layout.
+const OFF: (&[u8], &[u8]) = (b"tests/fmt/layout.weir", b"tests/fmt/layout.formatted.weir");
+
+pub fn layout(of: &Chosen) with
+    Judge,
+    Files portable,
+    Many,
+    Os portable,
+    Sys portable,
+    Stdin portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let root = real_path(b".").ok() ?? Buf::new();
+    let all: Buf<Buf<u8>> = Buf::new();
+    beneath(b"", &mut all);
+    for d in DOCUMENTS { all.push(Buf::from_slice(d)) };
+    let names = of.of(all);
+    let work: Buf<(Task, Buf<u8>)> = Buf::with_capacity(names.len());
+    for name in &names {
+        let name = name.as_bytes();
+        let task = if name.ends_with(b".md") {
+            Task::Document
+        } else if within(name, &CANONICAL) {
+            Task::Canonical
+        } else {
+            if !within(name, &NOT_CANONICAL) {
+                failed(
+                    name,
+                    0,
+                    &String::from_str("it is in no directory that gate/layout.weir names"),
+                )
+            };
+            Task::Case
+        };
+        work.push((task, read_text(name).ok() ?? Buf::new()))
+    };
+    let whys = each(names.len(), |i| {
+        with Dies(&names[i]);
+        let (task, src) = &work[i];
+        judged(*task, &names[i], src, &root)
+    });
+    for why in &whys, n in &names {
+        if why.is_empty() { passed(1) };
+        for (line, w) in why { failed(n, *line, w) }
+    };
+    if of.takes(OFF.0) {
+        let (src, want) = (read_text(OFF.0).ok() ?? Buf::new(), read_text(
+            OFF.1,
+        ).ok() ?? Buf::new());
+        if laid(&src).is_some_and(|t| t.as_bytes() == want.as_bytes()) {
+            passed(1)
+        } else {
+            failed(OFF.0, 0, &String::from_fmt(f"`weir fmt` does not write {OFF.1} of it"))
+        }
+    }
+}

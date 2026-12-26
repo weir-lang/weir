@@ -1,0 +1,522 @@
+// What the documents say of the cases: docs/corpus.md lists each by its first line, docs/rule-examples.md
+// shows the smallest that breaks each rule alone, and each is what is generated here from the cases'
+// files; the highlighters know the words the grammars have.
+use std::btree::{BTreeMap};
+use std::buf::{Buf};
+use std::bytes::{contains, is_ascii_alphanumeric};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String, append_fmt, joined, println};
+use builtin;
+use gate::command::{Written, printed};
+use gate::markdown::{pieces};
+use gate::header::{Header, Pair, header};
+use gate::part::{Chosen, Judge, files_in};
+use gate::verdict::{Dies};
+use many::{Many, each};
+use tool::files::{Files, file_name, read_text};
+use tool::os::{Os};
+
+const CORPUS: &[u8] = b"docs/corpus.md";
+const EXAMPLES: &[u8] = b"docs/rule-examples.md";
+
+// ---- docs/corpus.md
+
+const ACCEPTED: &[u8] = "✅".as_bytes();
+const REFUSED: &[u8] = "❌".as_bytes();
+
+// Adds the rules that `s` starts with, `R-X, W-Y`.
+fn rules_of(s: &[u8], out: &mut Buf<String>) with Alloc, Panic {
+    let rest = s.trim();
+    loop {
+        let n = rest.iter().position(|c| !is_ascii_alphanumeric(*c) && *c != b'-') ?? rest.len();
+        let rule = &rest[..n];
+        if n < 3 || !(rule.starts_with(b"R-") || rule.starts_with(b"W-")) { return };
+        let rule = String::from_utf8_lossy(rule);
+        if !out.contains(&rule) { out.push(rule) };
+        rest = rest[n..].strip_prefix(b", ") ?? return
+    }
+}
+
+// The rules that what is said of a refused case names.
+fn named(summary: &[u8]) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    if summary.starts_with(b"PARSE") {
+        out.push(String::from_str("PARSE"))
+    } else if let Some((_, rest)) = summary.split_once_str(b"Core W reports ") {
+        rules_of(rest, &mut out)
+    } else {
+        rules_of(summary, &mut out)
+    };
+    out.sort();
+    out
+}
+
+// The rules that a refused case's header has.
+fn annotated(h: &Header) -> Buf<String> with Alloc {
+    let out: Buf<String> = Buf::new();
+    if h.parse.is_some() { out.push(String::from_str("PARSE")) };
+    for Pair { rule, .. } in &h.errors { if !out.contains(rule) { out.push(rule.clone()) } };
+    out.sort();
+    out
+}
+
+// The case `id` in the text of a corpus file: the place in the list, and its line there.
+fn listed(text: &[u8], id: &[u8], accept: Bool) -> Result<(Buf<u8>, Buf<u8>), String> with
+    Alloc,
+    Panic,
+{
+    let bad = || String::from_fmt(
+        f"its first line is not `// corpus.md §5.<X>[.<n>] {id} <✅|❌> <summary>`",
+    );
+    let line = text.lines().next() ?? b"";
+    let rest = line.strip_prefix("// corpus.md §5.".as_bytes()) ?? return Err(bad());
+    let (key, rest) = rest.split_once(b' ') ?? return Err(bad());
+    let (name, rest) = rest.split_once(b' ') ?? return Err(bad());
+    let summary = if let Some(s) = rest.strip_prefix(ACCEPTED) {
+        if !accept { return Err(String::from_str("its first line says that it is accepted")) };
+        s
+    } else {
+        if accept {
+            return Err(String::from_str("its first line does not say that it is accepted"))
+        };
+        rest.strip_prefix(REFUSED) ?? return Err(bad())
+    };
+    let summary = summary.trim();
+    if name != id { return Err(String::from_fmt(f"its first line names `{name}`")) };
+    if !accept {
+        let h = header(text)?;
+        let (says, has) = (named(summary), annotated(&h));
+        if says != has {
+            return Err(
+                String::from_fmt(
+                    f"its first line names {joined(&says, ", ")}, its header {joined(&has, ", ")}",
+                ),
+            )
+        }
+    };
+    let out: Buf<u8> = Buf::new();
+    let mark = if accept { "✅" } else { "❌" };
+    append_fmt(&mut out, f"**{id}** {mark} {summary}");
+    out.truncate(out.trim_end().len());
+    Ok((Buf::from_slice(key), out))
+}
+
+// `### K. …` is the heading of `K`, `#### K.3 …` of `K.3`.
+fn key(line: &[u8]) -> Option<&[u8]> {
+    let key = if let Some(r) = line.strip_prefix(b"### ") {
+        r.split_once_str(b". ")?.0
+    } else {
+        line.strip_prefix(b"#### ")?.split_once(b' ')?.0
+    };
+    let [b'A'..=b'Z', rest @ ..] = key else { return None };
+    let ok = rest.is_empty()
+        || rest.starts_with(b".") && rest.iter().all(|c| *c == b'.' || *c in b'0'..=b'9');
+    if ok { Some(key) } else { None }
+}
+
+// Whether a line of the document is a case's, which is generated.
+fn is_case(line: &[u8]) -> Bool {
+    let Some(rest) = line.strip_prefix(b"**") else { return false };
+    let Some((_, rest)) = rest.split_once_str(b"**") else { return false };
+    let rest = rest.trim();
+    rest.starts_with(ACCEPTED) || rest.starts_with(REFUSED)
+}
+
+// The document with the lines of `cases` under their headings in the place of those it has; the keys that
+// no heading has, or that two have.
+fn rewritten(doc: &[u8], cases: &BTreeMap<Buf<u8>, Buf<(Buf<u8>, Buf<u8>)>>) -> (
+    Buf<u8>,
+    Buf<String>,
+) with Alloc, Panic {
+    let out: Buf<u8> = Buf::with_capacity(doc.len());
+    let (met, wrong): (HashSet<Buf<u8>>, Buf<String>) = (HashSet::new(), Buf::new());
+    let under: Option<Buf<u8>> = None;
+    let close = |out: &mut Buf<u8>, under: &Option<Buf<u8>>| {
+        out.truncate(out.trim_end().len());
+        out.push(b'\n');
+        let Some(k) = under else { return };
+        let Some(lines) = cases.get(k) else { return };
+        for (_, l) in lines {
+            out.push(b'\n');
+            out.extend_from_slice(l);
+            out.push(b'\n')
+        }
+    };
+    for line in doc.lines() {
+        if is_case(line) { continue };
+        if let Some(k) = key(line) {
+            close(&mut out, &under);
+            out.push(b'\n');
+            if !met.insert(Buf::from_slice(k)) {
+                wrong.push(String::from_fmt(f"the heading §5.{k} is there twice"))
+            };
+            under = Some(Buf::from_slice(k))
+        };
+        out.extend_from_slice(line);
+        out.push(b'\n')
+    };
+    close(&mut out, &under);
+    for (k, _) in cases.iter() {
+        if !met.contains(k) { wrong.push(String::from_fmt(f"no heading is of §5.{k}")) }
+    };
+    (out, wrong)
+}
+
+// The first line where `doc` is not `want`, what is generated.
+fn first_other(doc: &[u8], want: &[u8]) -> Option<(u32, String)> with Alloc, Panic {
+    let (a, b) = (doc.lines(), want.lines());
+    let n = 1u32;
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return None,
+            (Some(x), Some(y)) if x == y => (),
+            (_, Some(y)) => return Some((n, String::from_fmt(f"the cases generate `{y}`"))),
+            (Some(x), None) => return Some((n, String::from_fmt(f"the cases generate no `{x}`"))),
+        };
+        n += 1
+    }
+}
+
+// Tells whether the document at `path` is what is generated, or where it is to be `bless`ed has it be.
+fn holds(path: &[u8], doc: &[u8], want: &[u8], bless: Bool) with
+    Judge,
+    Files,
+    Alloc,
+    Panic,
+    Stdout,
+{
+    let Some((line, why)) = first_other(doc, want) else {
+        passed(1);
+        return
+    };
+    if bless && replace_file(path, want).is_ok() {
+        println(f"wrote {path}");
+        passed(1)
+    } else {
+        failed(path, line, &String::from_fmt(f"{why} (`gate --only spec --bless` writes it)"))
+    }
+}
+
+fn stem(path: &[u8]) -> &[u8] {
+    let name = file_name(path);
+    name.strip_suffix(b".weir") ?? name.strip_suffix(b".w") ?? name
+}
+
+fn corpus_document(bless: Bool) with Judge, Files, Alloc, Panic, Stdout {
+    // By heading, each case by its name without its `A-` or `R-`, which ties the two of one thing.
+    let cases: BTreeMap<Buf<u8>, Buf<(Buf<u8>, Buf<u8>)>> = BTreeMap::new();
+    let met: HashSet<Buf<u8>> = HashSet::new();
+    let bad = false;
+    for accept in [true, false] {
+        let dir = if accept { b"tests/corpus/accept" } else { b"tests/corpus/reject" };
+        for path in &files_in(dir, b".w") {
+            let id = stem(path);
+            if !met.insert(Buf::from_slice(id)) {
+                bad = true;
+                failed(path, 0, &String::from_str("the other directory has a case of its name"))
+            };
+            match listed(&(read_text(path).ok() ?? Buf::new()), id, accept) {
+                Ok((k, line)) => {
+                    let by = id.strip_prefix(b"A-") ?? id.strip_prefix(b"R-") ?? id;
+                    cases.get_or_insert_with(k, || Buf::new()).push((Buf::from_slice(by), line))
+                },
+                Err(why) => {
+                    bad = true;
+                    failed(path, 1, &why)
+                },
+            }
+        }
+    };
+    for (_, lines) in cases.iter_mut() { lines.sort() };
+    let doc = read_text(CORPUS).ok() ?? Buf::new();
+    let (want, wrong) = rewritten(&doc, &cases);
+    for w in &wrong {
+        bad = true;
+        failed(CORPUS, 0, w)
+    };
+    if !bad { holds(CORPUS, &doc, &want, bless) }
+}
+
+// ---- docs/rule-examples.md
+
+const INTRO: Str = "# Rule examples
+
+One program per rule that `weir check` rejects with that rule alone, and what it prints for the program saved as `example.weir`: what `weir explain <rule>` shows after the rule's statement (`src/rules.rs` embeds this file). Generated from the smallest case of each rule in tests/surface/reject (`tests/spec.rs`); `WEIR_BLESS=1 cargo test --test spec` rewrites it. A rule with no section has no surface case that reports it alone.
+";
+
+// A refused case's program as its user would save it: without its first line, the harness's lines, and
+// blank ones at either end.
+fn saved(text: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    for line in text.lines(), n in 0.. {
+        let l = line.trim();
+        if n == 0 || l.starts_with(b"//~") || l.starts_with(b"//|") { continue };
+        if out.is_empty() && line.is_empty() { continue };
+        out.extend_from_slice(line);
+        out.push(b'\n')
+    };
+    while out.last().copied() == Some(b'\n') {
+        let _ = out.pop();
+    };
+    out
+}
+
+// The case of a rule: how small it is, its lines of code, then its bytes, then by its file's name.
+struct Smallest {
+    code: usize,
+    name: Buf<u8>,
+    program: Buf<u8>,
+}
+
+fn is_code(line: &[u8]) -> Bool {
+    let l = line.trim();
+    !l.is_empty() && !l.starts_with(b"//")
+}
+
+fn is_smaller(a: &Smallest, b: &Smallest) -> Bool {
+    (a.code, a.program.len(), a.name.as_bytes()) < (b.code, b.program.len(), b.name.as_bytes())
+}
+
+fn example_document(root: &[u8], bless: Bool) with
+    Judge,
+    Files portable,
+    Many,
+    Os portable,
+    Sys portable,
+    Stdin portable,
+    Stdout,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let by_rule: BTreeMap<String, Smallest> = BTreeMap::new();
+    for path in &files_in(b"tests/surface/reject", b".weir") {
+        let text = read_text(path).ok() ?? continue;
+        let Ok(h) = header(&text) else { continue };
+        let rules = annotated(&h);
+        // One that is warned of too says more than its rule.
+        if rules.len() != 1 || h.parse.is_some() || !h.warnings.is_empty() { continue };
+        let program = saved(&text);
+        let code = program.lines().filter(|l| is_code(*l)).count();
+        let s = Smallest { code, name: Buf::from_slice(file_name(path)), program };
+        let rule = rules.pop() ?? continue;
+        if by_rule.get(&rule).is_none_or(|t| is_smaller(&s, t)) {
+            by_rule.insert(rule, s);
+        }
+    };
+    let all: Buf<(String, Smallest)> = Buf::new();
+    while let Some(e) = by_rule.pop_first() { all.push(e) };
+    let said = each(all.len(), |i| {
+        with Dies(EXAMPLES);
+        let text = all[i].1.program.clone();
+        text.push(b'\n');
+        let files: HashMap<Buf<u8>, Buf<u8>> = HashMap::new();
+        files.insert(Buf::from_slice(b"example.weir"), text);
+        let (out, _) = printed(
+            &[b"check", b"example.weir"],
+            &Written { root: Buf::from_slice(root), files },
+        );
+        out.truncate(out.trim_end().len());
+        out
+    });
+    let want = Buf::from_slice(INTRO.as_bytes());
+    let bad = false;
+    for (rule, s) in &all, told in &said {
+        let own = String::from_fmt(f"error[{rule}]: ");
+        let alone = told.lines().filter(|l| l.starts_with(b"error[")).all(
+            |l| l.starts_with(own.as_bytes()),
+        );
+        if !alone || !contains(told, b"error[") {
+            bad = true;
+            failed(
+                EXAMPLES,
+                0,
+                &String::from_fmt(
+                    f"tests/surface/reject/{s.name}, without its header, is not of {rule} alone",
+                ),
+            )
+        };
+        append_fmt(
+            &mut want,
+            f"\n## {rule}\n\nFrom tests/surface/reject/{s.name}.\n\n```weir\n{s.program}\n```\n\n```text\n{told}\n```\n",
+        )
+    };
+    if !bad { holds(EXAMPLES, &(read_text(EXAMPLES).ok() ?? Buf::new()), &want, bless) }
+}
+
+// ---- the highlighters
+
+fn is_word(w: &[u8]) -> Bool {
+    let [b'a'..=b'z' | b'A'..=b'Z', rest @ ..] = w else { return false };
+    rest.iter().all(|c| is_ascii_alphanumeric(*c) || *c == b'_')
+}
+
+struct Words {
+    of: HashSet<Buf<u8>>,
+}
+
+impl Words {
+    fn none() -> Words with Alloc {
+        Words { of: HashSet::new() }
+    }
+
+    fn adds(&mut self, w: &[u8]) with Alloc {
+        self.of.insert(Buf::from_slice(w));
+    }
+
+    // Those that spaces part in `s`.
+    fn reads(&mut self, s: &[u8]) with Alloc {
+        for w in s.split(b' ') { if !w.is_empty() { self.adds(w) } }
+    }
+
+    fn has(&self, w: &[u8]) -> Bool {
+        self.of.contains_view(w)
+    }
+
+    // Calls `f` with each that `other` has not.
+    fn past(&self, other: &Words, f: fn(&[u8])) {
+        for w in &self.of { if !other.has(w) { f(w) } }
+    }
+}
+
+// What stands between each two `q` of `s`, the first and the second, the third and the fourth.
+fn quoted(s: &[u8], q: u8, f: fn(&[u8])) {
+    let inside = false;
+    for part in s.split(q) {
+        if inside { f(part) };
+        inside = !inside
+    }
+}
+
+// What of `s` is between the first `from` and the next `to`.
+fn between(s: &[u8], from: &[u8], to: &[u8]) -> &[u8] {
+    let Some((_, rest)) = s.split_once_str(from) else { return b"" };
+    match rest.split_once_str(to) {
+        Some((x, _)) => x,
+        None => rest,
+    }
+}
+
+const VIM: &[u8] = b"editors/nvim/syntax/weir.vim";
+const JS: &[u8] = b"playground/web/highlight.js";
+const GRAMMAR: &[u8] = b"editors/tree-sitter-weir/src/grammar.json";
+const QUERY: &[u8] = b"editors/tree-sitter-weir/queries/highlights.scm";
+const SYNTAX: &[u8] = b"docs/syntax.md";
+
+// Holds the word lists of the two highlighters, of the tree-sitter grammar and of its query to each
+// other, to the keywords of the two grammars, and to the built-ins.
+fn highlighters() with Judge, Files, Alloc, Panic {
+    let bad = false;
+    let tell = |file: &[u8], w: &[u8], why: Str| {
+        bad = true;
+        failed(file, 0, &String::from_fmt(f"`{w}` {why}"))
+    };
+    let vim = read_text(VIM).ok() ?? Buf::new();
+    // Every `syn keyword` group but the comments' marks; its built-in calls apart.
+    let (keywords, forms, calls) = (Words::none(), Words::none(), Words::none());
+    for l in vim.lines() {
+        let Some(rest) = l.strip_prefix(b"syn keyword ") else { continue };
+        let Some((group, words)) = rest.split_once(b' ') else { continue };
+        match group {
+            b"weirTodo" => (),
+            b"weirBuiltin" => {
+                forms.reads(words);
+                calls.reads(words)
+            },
+            _ => keywords.reads(words),
+        }
+    };
+    quoted(
+        between(&vim, b"let s:builtins = [", b"unlet s:builtins"),
+        b'\'',
+        |w| if is_word(w) { calls.adds(w) },
+    );
+    let js = read_text(JS).ok() ?? Buf::new();
+    let scripted = Words::none();
+    let rest = js.as_bytes();
+    while let Some((_, after)) = rest.split_once_str(b"words(") {
+        rest = after;
+        quoted(between(after, b"", b")"), b'"', |w| scripted.reads(w))
+    };
+    let names = Words::none();
+    builtin::each(|o| names.adds(o.name().as_bytes()));
+    for w in ["event", "abort", "variants", "fields", "type_name"] { names.adds(w.as_bytes()) };
+    calls.past(&names, |w| tell(VIM, w, "is no built-in"));
+    names.past(&calls, |w| tell(VIM, w, "is a built-in it does not know"));
+    keywords.past(&scripted, |w| tell(JS, w, "is in Vim's word lists alone"));
+    scripted.past(&keywords, |w| tell(JS, w, "is in no word list of Vim's"));
+    let known = |w: &[u8]| keywords.has(w) || calls.has(w);
+    // The quoted words of a grammar's rules are its keywords; `A` and `S` are edges.
+    for doc in [SYNTAX, b"docs/surface.md"] {
+        let text = read_text(doc).ok() ?? Buf::new();
+        for p in &pieces(&text) {
+            let Block(b) = *p else { continue };
+            if b.info != b"ebnf" { continue };
+            quoted(b.body, b'"', |w| {
+                if is_word(w) && !(w is b"A" | b"S") && !known(w) {
+                    tell(doc, w, "is a keyword that is not highlighted")
+                }
+            })
+        }
+    };
+    // `alloc` and `free` are what a region supplies, `r.alloc`, and no keywords.
+    let is_known = |w: &[u8]| w is b"A" | b"S" | b"alloc" | b"free" || known(w);
+    let grammar = read_text(GRAMMAR).ok() ?? Buf::new();
+    let rest = grammar.as_bytes();
+    while let Some((_, after)) = rest.split_once_str(b"\"type\": \"STRING\"") {
+        rest = after;
+        let w = between(after, b"\"value\": \"", b"\"");
+        if is_word(w) && !is_known(w) { tell(GRAMMAR, w, "is in no highlighter's word lists") }
+    };
+    let query = read_text(QUERY).ok() ?? Buf::new();
+    let queried = Words::none();
+    let rest = query.as_bytes();
+    loop {
+        let (before, after) = rest.split_once_str(b"(#any-of? @function.builtin") ?? (rest, b"");
+        quoted(
+            before,
+            b'"',
+            |w| if is_word(w) && !is_known(w) {
+                tell(QUERY, w, "is in no highlighter's word lists")
+            },
+        );
+        if after.is_empty() { break };
+        let (list, more) = after.split_once(b')') ?? (after, b"");
+        quoted(list, b'"', |w| if is_word(w) { queried.adds(w) });
+        rest = more
+    };
+    queried.past(&calls, |w| tell(QUERY, w, "is no built-in call of Vim's"));
+    calls.past(&queried, |w| tell(QUERY, w, "is a built-in call it does not know"));
+    // The names of the built-in types.
+    let text = read_text(SYNTAX).ok() ?? Buf::new();
+    let types = Words::none();
+    types.reads(between(&text, b"except the built-in type names `", b"`"));
+    types.past(&keywords, |w| tell(SYNTAX, w, "is a built-in type that is not highlighted"));
+    if types.of.is_empty() { tell(SYNTAX, b"except the built-in type names", "is not in it") };
+    if !bad { passed(1) }
+}
+
+pub fn spec(of: &Chosen) with
+    Judge,
+    Files portable,
+    Many,
+    Os portable,
+    Sys portable,
+    Stdin portable,
+    Stdout,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let root = real_path(b".").ok() ?? Buf::new();
+    if of.takes(CORPUS) { corpus_document(of.bless) };
+    if of.takes(EXAMPLES) { example_document(&root, of.bless) };
+    if of.takes(b"editors") { highlighters() }
+}

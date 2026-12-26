@@ -1,0 +1,59 @@
+// The programs of tests/std that ask std's tables at their edges, each with what the files answer as one
+// number: the part before their `main` is written by hand, the rest here.
+use std::buf::{Buf};
+use std::string::{String};
+use unicode::tables::{probe_bytes, table};
+
+pub trait Asked {
+    // `h` with the answer to question `q` of `u` mixed in, as the program's `answer` mixes it.
+    fn answer(&self, h: u64, u: u32, q: u32) -> u64 with Panic;
+
+    // What the question costs of `budget`, which one run of the program may.
+    fn weight(&self, q: u32) -> usize;
+    fn budget(&self) -> usize;
+}
+
+pub const START: u64 = 14695981039346656037;
+
+// FNV-1a's step.
+pub fn mix(h: u64, x: u64) -> u64 {
+    (h ^ x) *% 1099511628211
+}
+
+fn answered<A: Asked>(of: &A, ps: &[(u32, u32)]) -> u64 with Panic {
+    let h = START;
+    for &(u, q) in ps { h = of.answer(mix(h, u64::from(u | q << 24)), u, q) };
+    h
+}
+
+// Adds a `main` and a test for each slice of the probes `ps`, code points each with its question, those
+// and what `main` answers.
+pub fn ask<A: Asked>(of: &A, ps: &[(u32, u32)], out: &mut String) with Alloc, Panic {
+    let cuts: Buf<usize> = Buf::new();
+    cuts.push(0);
+    let weight = 0usize;
+    for &(_, q) in ps, i in 0usize.. {
+        weight += of.weight(q);
+        if of.budget() < weight {
+            cuts.push(i);
+            weight = of.weight(q)
+        }
+    };
+    cuts.push(ps.len());
+    out.push_fmt(f"\nfn main() -> u64 {{\n    run(0, {cuts[1]})\n}}\n");
+    for n in 1..cuts.len() - 1 {
+        let (a, b) = (cuts[n], cuts[n + 1]);
+        let h = answered(of, &ps[a..b]);
+        out.push_fmt(
+            f"\n#[test]\nfn edges_{n}() with Panic, Alloc {{\n    assert_eq(run({a}, {b}), {h})\n}}\n",
+        )
+    };
+    table(out, b"probes", &probe_bytes(ps));
+    out.push_fmt(f"\n//> outcome: value {answered(of, &ps[..cuts[1]])}\n//> trace:\n")
+}
+
+// What a check of the program warns of: the items that nothing reads, by the lines `at`.
+pub fn unread(at: &[u32], out: &mut String) with Alloc, Panic {
+    out.push_str("\n// Kept unread, or for what swaps it in as `main`.\n");
+    for l in at { out.push_fmt(f"//~ WARNING S-UnusedItem @{l}\n") }
+}

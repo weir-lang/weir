@@ -1,0 +1,145 @@
+// The tables of std that are the Unicode Character Database's, and the programs that ask them at their
+// edges, from the files in tests/unicode/ucd: whether each is what the files give, or with `--write`,
+// makes it so. Run where std/ is.
+//
+//   just unicode [--write]
+use std::args::{Parser};
+use std::buf::{Buf};
+use std::fs::{Blocking, named};
+use std::string::{String, eprintln, println};
+use unicode::chars::{Chars};
+use unicode::data::{DIR, FILES, Ucd};
+use unicode::probes::{ask, unread};
+use unicode::props::{Props};
+use unicode::widths::{Widths};
+
+// The line that what is written here follows.
+const MARK: Str = "// Tables written by `just unicode --write`: edit selfhost/unicode/, not them.\n";
+// What the line that says the version starts with.
+const VERSION: Str = "// Unicode ";
+
+// What the run has found.
+struct Found {
+    write: Bool,
+    stale: usize,
+}
+
+fn read(path: &[u8], f: &mut Found) -> Buf<u8> with Sys, Alloc, Stderr {
+    let r = with Blocking {
+        match named(path) {
+            Ok((d, rest)) => d.read_all(rest),
+            Err(e) => Err(e),
+        }
+    };
+    match r {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln(f"{path}: {e}");
+            f.stale +|= 1;
+            Buf::new()
+        },
+    }
+}
+
+// Holds the file at `path` to what `make` makes of it, or writes that.
+fn hold(path: Str, f: &mut Found, make: fn(&[u8]) -> String) with Sys, Alloc, Stdout, Stderr {
+    let have = read(path.as_bytes(), f);
+    if have.is_empty() { return };
+    let want = make(&have);
+    if have.as_bytes() == want.as_bytes() { return };
+    if !f.write {
+        println(f"{path}: not what tests/unicode/ucd gives: `just unicode --write` makes it so");
+        f.stale +|= 1;
+        return
+    };
+    let wrote = with Blocking {
+        match named(path.as_bytes()) {
+            Ok((d, rest)) => d.write_atomic(rest, want.as_bytes()),
+            Err(e) => Err(e),
+        }
+    };
+    match wrote {
+        Ok(_) => println(f"wrote {path}"),
+        Err(e) => {
+            eprintln(f"{path}: {e}");
+            f.stale +|= 1
+        },
+    }
+}
+
+// The module of text `src` with the version it is of and with `tables` for what follows its mark.
+fn module(src: &[u8], u: &Ucd, tables: fn(&mut String)) -> String with Alloc, Panic {
+    let (head, _) = src.split_once_str(MARK.as_bytes()).expect("a module has the mark");
+    let out = String::new();
+    for line in head.lines() {
+        if line.starts_with(VERSION.as_bytes()) {
+            out.push_fmt(f"{VERSION}{u.version}, from tests/unicode/ucd/.\n")
+        } else {
+            out.push_fmt(f"{line}\n")
+        }
+    };
+    out.push_str(MARK);
+    tables(&mut out);
+    out
+}
+
+// The program of text `src` up to what is written here, a list of names or its `main`, and what `rest` adds.
+fn program(src: &[u8], rest: fn(&mut String)) -> String with Alloc, Panic {
+    let (head, _) = src.split_once_str(b"\n// Binary property `i`'s name.") ?? src.split_once_str(
+        b"\nfn main()",
+    ).expect("a program has a `main`");
+    let out = String::from_utf8_lossy(head);
+    rest(&mut out);
+    out
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Free, Panic, Stdout, Stderr {
+    let p = Parser::from_env();
+    let f = Found { write: false, stale: 0 };
+    while let Ok(Some(a)) = p.next() {
+        if !a.is(' ', "write") {
+            eprintln("usage: unicode [--write]");
+            return ExitCode { code: 2 }
+        };
+        f.write = true
+    };
+    let texts: Buf<Buf<u8>> = Buf::new();
+    for name in FILES { texts.push(read(String::from_fmt(f"{DIR}{name}").as_bytes(), &mut f)) };
+    if f.stale != 0 { return ExitCode::FAILURE };
+    let u = Ucd::new(texts);
+    let c = Chars::of(&u);
+    hold("std/unicode.weir", &mut f, |src| module(src, &u, |out| c.write(out)));
+    hold("std/debug.weir", &mut f, |src| module(src, &u, |out| c.write_shown(out)));
+    hold(
+        "tests/std/unicode.weir",
+        &mut f,
+        |src| program(src, |out| {
+            ask(&c, &c.probes(), out);
+            unread(&[39], out)
+        }),
+    );
+    let p = Props::of(&u);
+    hold("std/ucd.weir", &mut f, |src| module(src, &u, |out| p.write(&u, out)));
+    hold(
+        "tests/std/ucd_tables.weir",
+        &mut f,
+        |src| program(src, |out| {
+            p.write_classes(&u, out);
+            ask(&p, &p.probes(), out);
+            unread(&[59, 75, 189], out)
+        }),
+    );
+    let w = Widths::of(&u);
+    hold("std/width.weir", &mut f, |src| module(src, &u, |out| w.write(out)));
+    hold(
+        "tests/std/width_tables.weir",
+        &mut f,
+        |src| program(src, |out| {
+            ask(&w, &w.probes(), out);
+            unread(&[23], out)
+        }),
+    );
+    if f.stale != 0 { return ExitCode::FAILURE };
+    println(f"unicode: ok, of {u.version}");
+    ExitCode::SUCCESS
+}

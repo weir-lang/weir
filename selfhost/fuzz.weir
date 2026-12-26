@@ -14,6 +14,7 @@ use check::report::{Rule};
 use cores::{processors};
 use fuzz::hunt;
 use fuzz::hunt::{Hunt, Made, Tally, hunt};
+use fuzz::meta::{CHANGES};
 use fuzz::mutate::{EDITS};
 use fuzz::seeds::{load};
 use fuzz::shelf::{Shelf};
@@ -23,6 +24,7 @@ enum Mode {
     Mutate,
     Core,
     Native,
+    Meta,
 }
 
 impl FromArg for Mode = DeriveChoice;
@@ -33,12 +35,13 @@ struct Asked {
     count: u64,
     seconds: u32,
     threads: Option<usize>,
-    corpus: Buf<u8>,
+    corpus: Option<Buf<u8>>,
     without: Option<Buf<u8>>,
     show: Option<u64>,
     surface: Bool,
     std: Buf<u8>,
     rates: Bool,
+    findings: usize,
     loud: Bool,
 }
 
@@ -46,17 +49,21 @@ impl Args for Asked = DeriveArgs;
 
 impl Options for Asked {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 12] = [
+        const OPTS: [Opt; 13] = [
             opt(
                 "mode",
                 "MODE",
-                "what is drawn: edits of the corpus, or programs of Core W, whose native code `native` holds to the interpreter",
+                "what is drawn: edits of the corpus, or programs of Core W, whose native code `native` holds to the interpreter; or, with `meta`, programs beside themselves changed",
             ).or("mutate"),
             opt("first", "N", "the number of the first program").or("0"),
             opt("count", "N", "how many").or("1000000000000"),
             opt("seconds", "N", "begin none after N seconds").short('s').or("60"),
             opt("threads", "N", "judge on N threads and not on every core").short('j'),
-            opt("corpus", "DIR", "where accept/ and reject/ are").or("tests/corpus"),
+            opt(
+                "corpus",
+                "DIR",
+                "where accept/ and reject/ are, for tests/corpus or tests/surface",
+            ),
             opt(
                 "without",
                 "RULE",
@@ -69,6 +76,7 @@ impl Options for Asked {
                 "rates",
                 "say how many programs of each edit are accepted, and the rules that refuse",
             ),
+            opt("findings", "N", "end once N are found").or("1000000"),
             flag("loud", "say on stderr what is judged before it is"),
         ];
         &OPTS
@@ -94,18 +102,25 @@ fn main() -> ExitCode with Sys, Threads, Env, Exit, Lock, Alloc, Fatal, Panic, S
             },
         ),
     };
-    let seeds = load(&o.corpus);
+    let of: &[u8] = match &o.corpus {
+        Some(c) => c,
+        None if o.surface => b"tests/surface",
+        None => b"tests/corpus",
+    };
+    let seeds = load(of, o.surface);
     let shelf = if o.surface { Some(Shelf::load(&o.std)) } else { None };
     let h = Hunt {
         mode: match &o.mode {
             Mutate => hunt::Mode::Mutate,
             Core => hunt::Mode::Core,
             Native => hunt::Mode::Native,
+            Meta => hunt::Mode::Meta,
         },
         first: o.first,
         count: o.count,
         time: Int::from(o.seconds) * 1_000_000_000,
         blind,
+        most: o.findings,
         loud: o.loud,
     };
     if let Some(n) = o.show {
@@ -115,6 +130,7 @@ fn main() -> ExitCode with Sys, Threads, Env, Exit, Lock, Alloc, Fatal, Panic, S
         let say = String::from_fmt(f"// {n}: from {hunt::name(from, &seeds, n)} by");
         for e in &edits { say.push_fmt(f" {e.name()}") };
         println(f"{say}\n{text}");
+        println(f"// {hunt::said(&h, &toks, shelf.as_ref(), n)}");
         return ExitCode::SUCCESS
     };
     let threads = o.threads ?? processors();
@@ -142,6 +158,9 @@ fn told(t: &Tally, seeds: usize, threads: usize, took: Int, rates: Bool) with Al
     };
     if t.same != 0 || !t.left.is_empty() { println(f"{t.same} whose native code says the same") };
     if !rates { return };
+    for (name, _) in &CHANGES, &(n, bad) in &t.changes {
+        if n != 0 { println(f"{name:<10} {n:>8} {bad:>8}") }
+    };
     for (why, (n, one)) in &t.left { println(f"  {n} not held, {one} for one: {why}") };
     for (_, name, _) in &EDITS, &(n, no, ok) in &t.edits {
         println(f"{name:<10} {n:>8} {no:>8} {ok:>8}")

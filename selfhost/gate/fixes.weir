@@ -1,0 +1,203 @@
+// The fixes that the surface's cases are offered (docs/surface.md §12), each applied alone: the
+// program still parses; and one that may be applied unasked ends what it was offered for and breaks
+// no rule of the surface. Nothing that is told, nor what a fix writes, has a name that elaboration
+// made.
+use std::buf::{Buf};
+use std::bytes::{contains, is_ascii_alphanumeric};
+use std::string::{String};
+use diag::{Diagnostic, Fix, FixClass, Severity};
+use elab::load::{Source};
+use gate::part::{Chosen, Judge, files_in};
+use gate::shelf::{Beside, Shelf};
+use gate::surface::{checked, names};
+use gate::verdict::{Broken};
+use many::{Alone, Many, each};
+use tool::files::{Files};
+
+const REFUSED: &[u8] = b"tests/surface/reject";
+const ACCEPTED: &[u8] = b"tests/surface/accept";
+
+const PARSE: Str = "S-Parse";
+
+// The file at `path` is `text`, and the others as they were.
+handler Mended(path: &[u8], text: &[u8]): shared cross for Source with base: Source, Alloc {
+    fallible fn read(path, to) {
+        if path != self.path { return base.read(path, to) };
+        to.extend_from_slice(self.text);
+        true
+    }
+}
+
+// A word of `text` that holds `__` and that the program `of` does not write.
+fn made(text: &[u8], of: &[u8]) -> Option<&{text} [u8]> with Panic {
+    let from = 0usize;
+    for i in 0..text.len() + 1 {
+        if i < text.len() && (is_ascii_alphanumeric(text[i]) || text[i] == b'_') { continue };
+        let w = &text[from..i];
+        if contains(w, b"__") && !contains(of, w) { return Some(w) };
+        from = i + 1
+    };
+    None
+}
+
+// As `made`, in all that `d` says.
+fn made_in(d: &Diagnostic, of: &[u8]) -> Option<String> with Alloc, Panic {
+    let told = |w: &[u8]| String::from_fmt(f"{d.code} names `{w}`, which nobody wrote: {d.text}");
+    if let Some(w) = made(d.text.as_bytes(), of) { return Some(told(w)) };
+    for n in &d.notes { if let Some(w) = made(n.text.as_bytes(), of) { return Some(told(w)) } };
+    for f in &d.fixes {
+        if let Some(w) = made(f.title.as_bytes(), of) { return Some(told(w)) };
+        for e in &f.edits { if let Some(w) = made(e.text.as_bytes(), of) { return Some(told(w)) } }
+    };
+    None
+}
+
+// `text` with `f` applied, the edits in no order; `None` where one is of another file.
+fn applied(text: &[u8], f: &Fix) -> Option<Buf<u8>> with Alloc, Panic {
+    let order: Buf<usize> = Buf::new();
+    for i in 0..f.edits.len() {
+        if f.edits[i].at.file != 0 { return None };
+        order.push(i)
+    };
+    order.sort_by_key(|i| f.edits[*i].at.lo);
+    let out: Buf<u8> = Buf::new();
+    let from = 0u32;
+    for i in &order {
+        let e = &f.edits[*i];
+        out.extend_from_slice(&text[usize::from(from)..usize::from(e.at.lo)]);
+        out.extend_from_slice(e.text.as_bytes());
+        from = e.at.hi
+    };
+    out.extend_from_slice(&text[usize::from(from)..]);
+    Some(out)
+}
+
+// Where byte `at` is once `f` is applied; one inside what an edit replaces is where that starts.
+fn moved(at: u32, f: &Fix) -> i64 {
+    let at = at;
+    for e in &f.edits { if e.at.lo < at && at < e.at.hi { at = e.at.lo } };
+    let to = i64::from(at);
+    for e in &f.edits {
+        let (lo, hi) = (e.at.lo, e.at.hi);
+        if hi < at || hi == at && (lo < at || lo == hi) {
+            to +%= e.text.byte_len().wrap::<i64>() -% i64::from(hi -% lo)
+        }
+    };
+    to
+}
+
+// How many errors of the rule `code` are among `ds`.
+fn count(ds: &Buf<Diagnostic>, code: Str) -> usize {
+    ds.iter().filter(|d| d.severity == Severity::Error && d.code == code).count()
+}
+
+// What is told of the program at `path`; an error where it is not judged.
+fn told(path: &[u8], text: &[u8], std: &Shelf) -> Result<Buf<Diagnostic>, String> with
+    Source,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    with Alone;
+    let cx = std.context(|m| names(text, m));
+    let (steps, gap) = (Buf::new(), None);
+    let _left = checked(path, &mut cx, &mut steps, &mut gap);
+    // What breaks a rule is not judged further, and nothing is lost by that.
+    if let Some(why) = gap && !cx.faults.iter().any(|d| d.severity == Severity::Error) {
+        return Err(why)
+    };
+    Ok(replace(&mut cx.faults, Buf::new()))
+}
+
+// What is wrong with `f`, which the fault `d`, one of `ds`, offers.
+fn unsound(
+    path: &[u8],
+    text: &[u8],
+    ds: &Buf<Diagnostic>,
+    d: &Diagnostic,
+    f: &Fix,
+    std: &Shelf,
+) -> Option<String> with
+    Source,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let Some(fixed) = applied(text, f) else {
+        return Some(String::from_fmt(f"`{f.title}` edits another file"))
+    };
+    let after = match with Mended(path, &fixed) { told(path, &fixed, std) } {
+        Ok(ds) => ds,
+        Err(why) => return Some(String::from_fmt(f"`{f.title}`: {why}")),
+    };
+    if let Some(a) = after.iter().find(|a| a.code == PARSE) {
+        return Some(String::from_fmt(f"`{f.title}` does not parse: {a.text}"))
+    };
+    if !(f.class is FixClass::Applicable) { return None };
+    let left = |at: u32| {
+        let at = moved(at, f);
+        after.iter().any(|a| a.code == d.code && a.at.file == 0 && i64::from(a.at.lo) == at)
+    };
+    let still = left(d.at.lo);
+    // The notes of an `S-Cap` are the other uses its one fix answers.
+    if d.code == "S-Cap" { for n in &d.notes { still |= left(n.at.lo) } };
+    if still { return Some(String::from_fmt(f"`{f.title}` leaves {d.code}")) };
+    let more = after.iter().find(|a| {
+        a.severity == Severity::Error
+            && a.code.as_bytes().starts_with(b"S-")
+            && count(ds, a.code) < count(&after, a.code)
+    });
+    more.map(|a| String::from_fmt(f"`{f.title}` adds {a.code}: {a.text}"))
+}
+
+// What is wrong with what the case at `path` is told, and how many fixes were applied.
+fn judge(path: &[u8], text: &[u8], std: &Shelf) -> Result<usize, String> with
+    Source,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let ds = told(path, text, std)?;
+    let n = 0usize;
+    for d in &ds {
+        if let Some(why) = made_in(d, text) { return Err(why) };
+        for f in &d.fixes {
+            n += 1;
+            if let Some(why) = unsound(path, text, &ds, d, f, std) { return Err(why) }
+        }
+    };
+    Ok(n)
+}
+
+pub fn fixes(of: &Chosen, std: &Shelf) with
+    Judge,
+    Files,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let own: [Shelf; 2] = [Shelf::of_programs(REFUSED), Shelf::of_programs(ACCEPTED)];
+    let all = files_in(REFUSED, b".weir");
+    // An accepted program's fixes are its warnings'.
+    for name in files_in(ACCEPTED, b".weir").into_iter() {
+        if own[1].get(&name).is_some_and(|t| contains(t, b"//~ WARNING")) { all.push(name) }
+    };
+    let names = of.of(all);
+    let whys = each(names.len(), |i| {
+        with Broken;
+        let own = &own[if names[i].as_bytes().starts_with(REFUSED) { 0 } else { 1 }];
+        let text = own.get(&names[i])?;
+        with Beside(own, std);
+        judge(&names[i], text, std).err()
+    });
+    for why in &whys, n in &names { if let Some(w) = why { failed(n, 0, w) } else { passed(1) } }
+}

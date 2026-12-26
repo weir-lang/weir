@@ -1,26 +1,62 @@
 // The files the elaborator asks for, read once for every case of the gate.
 use std::buf::{Buf};
 use std::map::{HashMap};
-use elab::load::{Source};
+use elab::cx::{Cx};
+use elab::load::{Source, begin};
+use elab::lose::{Every};
+use many::{Alone};
+use refuse::{Refuse};
 use gate::part::{files_in};
 use tool::files::{Entry, Files, Kind, join, read_text};
 
+// What many cases use of std together, the most first: two modules, one, or none.
+const USED: [[Str; 2]; 13] = [
+    ["buf", "string"],
+    ["buf", "iter"],
+    ["buf", "slice"],
+    ["buf", ""],
+    ["string", ""],
+    ["alloc", ""],
+    ["slice", ""],
+    ["sched", ""],
+    ["task", ""],
+    ["retire", ""],
+    ["iter", ""],
+    ["cmp", ""],
+    ["", ""],
+];
+
 pub struct Shelf {
     files: HashMap<Buf<u8>, Buf<u8>>,
+    // Of std's, a context that has read what every program loads and the modules of a row of `USED`,
+    // for each row.
+    begun: Buf<Cx>,
 }
 
 impl Shelf {
     // Std's modules, and what they publish.
-    pub fn of_std() -> Shelf with Files, Alloc {
-        let s = Shelf { files: HashMap::new() };
+    pub fn of_std() -> Shelf with Files, Alloc portable, Panic {
+        let s = Shelf { files: HashMap::new(), begun: Buf::new() };
         s.adds(b"std", b".weir");
         s.adds(b"std", b".iface");
+        for modules in USED {
+            let cx = Cx::new();
+            {
+                with Lacking;
+                with Alone;
+                with Shelved(&s);
+                with Every;
+                begin(&mut cx, &modules[..modules.iter().take_while(|m| **m != "").count()]);
+                true
+            };
+            s.begun.push(cx)
+        };
         s
     }
 
     // The programs of directory `dir`, and the modules beside them.
-    pub fn of_programs(dir: &[u8]) -> Shelf with Files, Alloc {
-        let s = Shelf { files: HashMap::new() };
+    pub fn of_programs(dir: &[u8]) -> Shelf with Files, Alloc, Panic {
+        let s = Shelf { files: HashMap::new(), begun: Buf::new() };
         s.adds(dir, b".weir");
         let under: Buf<Entry> = Buf::new();
         if list_dir(dir, &mut under).is_ok() {
@@ -37,8 +73,25 @@ impl Shelf {
         }
     }
 
+    // A context for a program over these, std's, that `uses` the modules it says.
+    pub fn context(&self, uses: fn(Str) -> Bool) -> Cx with Alloc, Panic {
+        for used in &USED, cx in &self.begun {
+            let [a, b] = *used;
+            if (a == "" || uses(a)) && (b == "" || uses(b)) { return cx.twin() }
+        };
+        Cx::new()
+    }
+
     pub fn get(&self, path: &[u8]) -> Option<&Buf<u8>> {
         self.files.get_view(path)
+    }
+}
+
+// What the elaborator lacks for a module of std, a case that uses it is told.
+handler Lacking for Refuse -> Bool {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        false
     }
 }
 

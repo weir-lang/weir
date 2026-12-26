@@ -1,0 +1,381 @@
+// The programs that people read: those of `examples/`, of the reference, the idioms, the tutorial, the
+// README and the design's first section. Each prints what is written under it, its `//> ` lines or the
+// ` ```text ` blocks after it, and one that a document quotes is the file's own lines.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::map::{HashMap};
+use std::string::{String};
+use gate::ask::{Case, Cases, Want, judged};
+use gate::command::{Written};
+use gate::markdown::{Block, Piece, pieces};
+use gate::part::{Chosen, Judge, files_in};
+use many::{Many};
+use tool::files::{Files, read_text};
+use tool::os::{Os};
+use tool::test_doc::{footer};
+
+fn has_main(program: &[u8]) -> Bool {
+    program.lines().any(|l| l.starts_with(b"fn main("))
+}
+
+// The words of the command whose output a block or a footer shows, `what` naming it as docs/tutorial.md
+// does, of the program `path`; `None` where that is no command.
+fn shows(what: &[u8], path: &[u8]) -> Option<Buf<Buf<u8>>> with Alloc {
+    let own: Buf<&[u8]> = Buf::new();
+    for w in what.split(b' ') { if !w.is_empty() { own.push(w) } };
+    let words: Buf<&[u8]> = Buf::new();
+    match &own[..] {
+        [] | [b"run"] | [b"check"] => words.push(b"run"),
+        [b"unchecked"] => words.extend_from_slice(&[b"run", b"--unchecked"]),
+        [b"explore"] => words.push(b"explore"),
+        [b"explore", b"--stop-on-failure"] => {
+            words.extend_from_slice(&[b"explore", b"--stop-on-failure"])
+        },
+        [b"coins", c] => words.extend_from_slice(&[b"run", b"--coins", *c]),
+        [b"explain", c] => words.extend_from_slice(&[b"run", b"--coins", *c, b"--explain-path"]),
+        [b"trace"] => words.extend_from_slice(&[b"run", b"--trace-steps"]),
+        [b"trace", c] => words.extend_from_slice(&[b"run", b"--coins", *c, b"--trace-steps"]),
+        [b"interface"] => words.push(b"interface"),
+        [b"test"] => words.push(b"test"),
+        [b"query", kind, about] => words.extend_from_slice(&[b"query", *kind, *about]),
+        _ => return None,
+    };
+    let out: Buf<Buf<u8>> = Buf::new();
+    for &w in &words { out.push(Buf::from_slice(w)) };
+    out.push(Buf::from_slice(path));
+    Some(out)
+}
+
+const MAIN: &[u8] = b"main.weir";
+
+// Adds the programs of document `doc`, each beside the modules written before it under its heading: a
+// footer says what it prints, or with `blocks` those after it do.
+fn document(cs: &mut Cases, doc: &[u8], blocks: Bool, root: &[u8]) with Files, Alloc, Panic {
+    let text = read_text(doc).ok() ?? {
+        cs.says(doc, 0, String::from_str("it is not read"));
+        return
+    };
+    let modules: Buf<(&[u8], &[u8])> = Buf::new();
+    // The program that the next blocks show the output of, and whether one did.
+    let last: Option<(u32, usize)> = None;
+    let shown = true;
+    for p in &pieces(&text) {
+        let b = match *p {
+            Heading(n, _) => {
+                if n < 3 { modules.clear() };
+                continue
+            },
+            Block(b) => b,
+        };
+        let (kind, rest) = b.info.split_once(b' ') ?? (b.info, b"");
+        if kind == b"weir" && !rest.is_empty() {
+            modules.push((rest, b.body));
+            continue
+        };
+        if kind == b"weir" {
+            if !shown {
+                cs.says(
+                    doc,
+                    last.map_or(0, |l| l.0),
+                    String::from_str("no output is shown of the program"),
+                )
+            };
+            let files: HashMap<Buf<u8>, Buf<u8>> = HashMap::new();
+            for (name, body) in &modules {
+                files.insert(Buf::from_slice(*name), Buf::from_slice(*body));
+            };
+            files.insert(Buf::from_slice(MAIN), Buf::from_slice(b.body));
+            cs.written.push(Written { root: Buf::from_slice(root), files });
+            let row = cs.written.len() - 1;
+            last = Some((b.line, row));
+            shown = !blocks;
+            if blocks { continue };
+            let want = footer(b.body) ?? {
+                cs.says(doc, b.line, String::from_str("the program has no `//> ` lines"));
+                continue
+            };
+            let how: &[u8] = if has_main(b.body) { b"run" } else { b"test" };
+            cs.asks(doc, b.line, Some(row), &[how, MAIN], Want::Prints(want));
+            continue
+        };
+        if !blocks || kind != b"text" { continue };
+        let Some((_, row)) = last else {
+            cs.says(doc, b.line, String::from_str("an output before any program"));
+            continue
+        };
+        shown = true;
+        match shows(rest, MAIN) {
+            Some(words) => {
+                let want = Want::Prints(Buf::from_slice(b.body));
+                cs.all.push(Case {
+                    file: Buf::from_slice(doc),
+                    line: b.line,
+                    files: Some(row),
+                    words,
+                    want,
+                })
+            },
+            None => cs.says(doc, b.line, String::from_fmt(f"`{b.info}` names no command")),
+        }
+    }
+}
+
+// The Core W programs of docs/core-examples.md, each with the output after it.
+fn core_document(cs: &mut Cases, root: &[u8]) with Files, Alloc, Panic {
+    const DOC: &[u8] = b"docs/core-examples.md";
+    let text = read_text(DOC).ok() ?? Buf::new();
+    let last: Option<(u32, usize)> = None;
+    for p in &pieces(&text) {
+        let Block(b) = *p else { continue };
+        match b.info {
+            b"w" => {
+                if let Some((line, _)) = last {
+                    cs.says(DOC, line, String::from_str("no output is shown of the program"))
+                };
+                let files: HashMap<Buf<u8>, Buf<u8>> = HashMap::new();
+                files.insert(Buf::from_slice(b"ex.w"), Buf::from_slice(b.body));
+                cs.written.push(Written { root: Buf::from_slice(root), files });
+                last = Some((b.line, cs.written.len() - 1))
+            },
+            b"text" => if let Some((line, row)) = last.take() {
+                cs.asks(
+                    DOC,
+                    line,
+                    Some(row),
+                    &[b"run", b"ex.w"],
+                    Want::Prints(Buf::from_slice(b.body)),
+                )
+            },
+            _ => (),
+        }
+    }
+}
+
+const PROGRAMS: [&[u8]; 10] = [
+    b"examples",
+    b"examples/bugs",
+    b"examples/http",
+    b"examples/bank",
+    b"examples/kvstore",
+    b"examples/durable",
+    b"examples/raft",
+    b"examples/ffi/sqlite",
+    b"playground/landing",
+    b"tests/examples-extra",
+];
+
+// What starts the line that names the command whose output closes a program, where that is not `run`.
+const ASKS: &[u8] = b"//$ ";
+
+// Adds each program of `dir`: what it prints is what closes it, and its tests pass. One that says
+// nothing of its output is a library.
+fn programs(cs: &mut Cases, dir: &[u8], end: &[u8]) with Files, Alloc, Panic {
+    for name in &files_in(dir, end) {
+        let text = read_text(name).ok() ?? continue;
+        let name = name.as_bytes();
+        let asked = text.lines().find(|l| l.starts_with(ASKS)) ?? ASKS;
+        let asked = asked.strip_prefix(ASKS) ?? b"";
+        match footer(&text) {
+            Some(want) => match shows(asked, name) {
+                Some(words) => {
+                    let want = Want::Prints(want);
+                    cs.all.push(Case {
+                        file: Buf::from_slice(name),
+                        line: 0,
+                        files: None,
+                        words,
+                        want,
+                    })
+                },
+                None => cs.says(name, 0, String::from_fmt(f"`//$ {asked}` names no command")),
+            },
+            None => cs.asks(name, 0, None, &[b"check", b"--format", b"short", name], Want::Library),
+        };
+        if contains(&text, b"#[test]") { cs.asks(name, 0, None, &[b"test", name], Want::Passes) }
+    }
+}
+
+// Whether `part`'s lines follow one another in `whole`.
+fn quotes(whole: &[u8], part: &[u8]) -> Bool with Panic {
+    let from = 0usize;
+    while let Some(at) = whole[from..].find(part) {
+        let at = from + at;
+        if at == 0 || whole[at - 1] == b'\n' { return true };
+        from = at + 1
+    };
+    false
+}
+
+// Tells of the block `b` of `doc` where it is not of the file at `path`; the file's text.
+fn quoted(cs: &mut Cases, doc: &[u8], b: Block, path: &[u8]) -> Option<Buf<u8>> with
+    Files,
+    Alloc,
+    Panic,
+{
+    let Ok(text) = read_text(path) else {
+        cs.says(doc, b.line, String::from_fmt(f"{path} is not read"));
+        return None
+    };
+    if !quotes(&text, b.body) {
+        cs.says(doc, b.line, String::from_fmt(f"the lines are not those of {path}"))
+    };
+    Some(text)
+}
+
+// The README's programs are ` ```rust <path> `, for a reader that knows no Weir; the output right after
+// one is what it prints, and one without is a library.
+fn readme(cs: &mut Cases) with Files, Alloc, Panic {
+    const DOC: &[u8] = b"README.md";
+    let text = read_text(DOC).ok() ?? Buf::new();
+    let ps = pieces(&text);
+    for i in 0..ps.len() {
+        let Block(b) = ps[i] else { continue };
+        if b.info.starts_with(b"weir") {
+            cs.says(
+                DOC,
+                b.line,
+                String::from_str(
+                    "a program here is fenced ```rust <path>, which GitHub highlights",
+                ),
+            )
+        };
+        let path = b.info.strip_prefix(b"rust ") ?? continue;
+        if quoted(cs, DOC, b, path).is_none() { continue };
+        let after = ps.as_slice().get(i + 1).copied();
+        if let Some(Block(t)) = after && t.info == b"text" && t.line <= b.end() + 2 {
+            cs.asks(DOC, b.line, None, &[b"run", path], Want::Prints(Buf::from_slice(t.body)))
+        } else {
+            cs.asks(DOC, b.line, None, &[b"check", b"--lib", path], Want::Clean)
+        }
+    }
+}
+
+// The design's first section: a program to each part of it, ` ```weir <path> `, which prints what closes
+// it, or checks where it has no such lines.
+fn taste(cs: &mut Cases) with Files, Alloc, Panic {
+    const DOC: &[u8] = b"docs/design.md";
+    let text = read_text(DOC).ok() ?? Buf::new();
+    let (within, parts, shown) = (false, 0usize, 0usize);
+    for p in &pieces(&text) {
+        let b = match *p {
+            Heading(2, t) => {
+                within = t == b"1. A taste";
+                continue
+            },
+            Heading(3, _) => {
+                if within { parts += 1 };
+                continue
+            },
+            Block(b) if within => b,
+            _ => continue,
+        };
+        let path = b.info.strip_prefix(b"weir ") ?? continue;
+        shown += 1;
+        let of = quoted(cs, DOC, b, path) ?? continue;
+        match footer(&of) {
+            Some(want) => cs.asks(DOC, b.line, None, &[b"run", path], Want::Prints(want)),
+            None => cs.asks(DOC, b.line, None, &[b"check", path], Want::Clean),
+        }
+    };
+    if parts != shown || parts == 0 {
+        cs.says(DOC, 0, String::from_fmt(f"section 1 has {parts} parts and {shown} programs"))
+    }
+}
+
+// The tutorial's modules that `examples/` has too.
+const COPIES: [(&[u8], &[u8]); 6] = [
+    (b"weir http.weir", b"examples/http/http.weir"),
+    (b"weir clients.weir", b"examples/http/clients.weir"),
+    (b"weir bank.weir", b"examples/bank/bank.weir"),
+    (b"weir store.weir", b"examples/kvstore/store.weir"),
+    (b"weir checkout.weir", b"examples/durable/checkout.weir"),
+    (b"weir world.weir", b"examples/durable/world.weir"),
+];
+
+fn copies(cs: &mut Cases) with Files, Alloc, Panic {
+    let text = read_text(TUTORIAL).ok() ?? Buf::new();
+    let ps = pieces(&text);
+    for (info, path) in &COPIES {
+        let n = 0usize;
+        for p in &ps {
+            let Block(b) = *p else { continue };
+            if b.info != *info { continue };
+            n += 1;
+            let _ = quoted(cs, TUTORIAL, b, *path);
+        };
+        if n != 1 {
+            cs.says(TUTORIAL, 0, String::from_fmt(f"{n} blocks ```{*info}, where one is wanted"))
+        }
+    }
+}
+
+// `text` with its first `from` made `to`; `None` where it has none.
+fn replaced(text: &[u8], from: &[u8], to: &[u8]) -> Option<Buf<u8>> with Alloc, Panic {
+    let at = text.find(from)?;
+    let out: Buf<u8> = Buf::from_slice(&text[..at]);
+    out.extend_from_slice(to);
+    out.extend_from_slice(&text[at + from.len()..]);
+    Some(out)
+}
+
+// The SQLite program holds what it opens linearly: without a statement's `finalize`, the connection's
+// `close` or a transaction's `commit` it is R-Linear.
+fn linear(cs: &mut Cases, root: &[u8]) with Files, Alloc, Panic {
+    const PATH: &[u8] = b"examples/ffi/sqlite/sqlite.weir";
+    const CUTS: [(&[u8], &[u8]); 3] = [
+        (b"    finalize(c, s);\n    n\n", b"    n\n"),
+        (b"    close(c);\n", b""),
+        (b"        Ok(commit(tx))\n    };\n    report(\"second\"", b"        Ok(OK)\n    };\n    report(\"second\""),
+    ];
+    let text = read_text(PATH).ok() ?? Buf::new();
+    for (from, to) in &CUTS {
+        let Some(cut) = replaced(&text, *from, *to) else {
+            cs.says(PATH, 0, String::from_fmt(f"it has no `{*from}`"));
+            continue
+        };
+        let files: HashMap<Buf<u8>, Buf<u8>> = HashMap::new();
+        files.insert(Buf::from_slice(PATH), cut);
+        cs.written.push(Written { root: Buf::from_slice(root), files });
+        cs.asks(
+            PATH,
+            0,
+            Some(cs.written.len() - 1),
+            &[b"check", b"--format", b"short", PATH],
+            Want::Breaks("R-Linear"),
+        )
+    }
+}
+
+const TUTORIAL: &[u8] = b"docs/tutorial.md";
+
+pub fn examples(of: &Chosen) with
+    Judge,
+    Files portable,
+    Many,
+    Os portable,
+    Sys portable,
+    Stdin portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Cpu portable,
+    Panic quiet portable,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let root = real_path(b".").ok() ?? Buf::new();
+    let cs = Cases::none();
+    for dir in PROGRAMS { programs(&mut cs, dir, b".weir") };
+    programs(&mut cs, b"examples/core", b".w");
+    programs(&mut cs, b"tests/examples-extra", b".w");
+    core_document(&mut cs, &root);
+    document(&mut cs, b"docs/reference.md", false, &root);
+    document(&mut cs, b"docs/idioms.md", false, &root);
+    document(&mut cs, TUTORIAL, true, &root);
+    copies(&mut cs);
+    readme(&mut cs);
+    taste(&mut cs);
+    linear(&mut cs, &root);
+    cs.asks(b"wgrep/main.weir", 0, None, &[b"check", b"wgrep/main.weir"], Want::Clean);
+    cs.asks(b"wgrep", 0, None, &[b"test", b"wgrep"], Want::Passes);
+    judged(of, cs, &root)
+}
