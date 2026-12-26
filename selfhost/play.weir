@@ -1,32 +1,34 @@
-// What the playground's page asks of the toolchain (playground/web/play/engine.js): the commands over
+// What the playground's page asks of the toolchain (playground/web/play/weir.js): the commands over
 // a program, by the arguments `weir` takes, and two questions about a place in one, `hover` and
-// `definition`, each with a file, a line and a column as an editor counts them.
+// `definition`, each with a file, a line and a column, counted from 1 as a diagnostic's are.
 //
 // It runs as a WebAssembly module, once for each question, over files in memory. No program runs
-// beside it, so a binary is not made here. What a command found wrong with the program is left in
-// `found.json` too, as `weir check --format json` prints it.
+// beside it, so a binary is not made here, and the parts that would are not in the module. What a
+// command found wrong with the program is left in `found.json` too, as `weir check --format json`
+// prints it, and the paths of an exploration in `paths.json`, which `--coins` replays.
 //
-//   ./wasm -Os selfhost/play.weir -o playground/web/play/weir_self.wasm
+// `ready` reads std and asks nothing: the page's engine starts from the memory that this leaves
+// (playground/freeze.mjs).
+//
+//   ./wasm -Os selfhost/play.weir -o play.wasm
 use std::buf::{Buf};
 use std::env::{args};
 use std::result::{catch};
-use std::string::{String, ToBuf, eprintln, print, println};
-use diag::{Json, render};
-use lsp::answer::{Answer};
+use std::string::{Fmt, String, ToBuf, eprintln, print, println, put_joined, put_str};
+use diag::{Json, json_text, render};
 use lsp::by_name::{ByName};
 use lsp::document::{Documents, path_of, uri_of};
-use lsp::features::{answer};
 use lsp::library;
 use lsp::library::{module_file};
-use lsp::protocol::{Ask, Opened};
-use lsp::semantics::{Outcome, Stop, View};
+use lsp::protocol::{Opened};
+use lsp::semantics::{Outcome, Semantics, Stop, View};
 use lsp::settled::{Unsettled};
-use lsp::text::{Position};
+use lsp::text::{Text};
 use many::{Alone};
-use place::{Sources};
+use place::{Loc, Place, Sources};
 use tool::build::{build};
 use tool::cli::{not_text, read};
-use tool::request::{Request};
+use tool::request::{CoinPath, Request};
 use tool::core::{check, elaborate};
 use tool::exec::{Exec, OnHost};
 use tool::exit::{Exit};
@@ -38,22 +40,27 @@ use tool::query::{query};
 use tool::layout::{fmt};
 use tool::os::{Os};
 use tool::run::{explore, run};
-use tool::toolchain::{Toolchain};
+use tool::toolchain::{Compiled, Interpreted, Toolchain};
 use tool::whole::{Whole};
 use word::{is_segment};
 
 const FOUND: &[u8] = b"found.json";
+const PATHS: &[u8] = b"paths.json";
 
-fn main() -> ExitCode with Os, Sys, Env, Stdin, Lock, Alloc, Panic, Stdout, Stderr {
+fn main() -> ExitCode with Cpu, Os, Sys, Env, Stdin, Lock, Alloc, Panic, Stdout, Stderr {
     with OnDisk;
     with OnHost;
     let given = args();
-    if let [what, file, line, col] = &given[..] {
-        if what.as_bytes() is b"hover" | b"definition" {
+    match &given[..] {
+        [what, file, line, col] if what.as_bytes() is b"hover" | b"definition" => {
             let number = |b: &Buf<u8>| b.parse_u32().ok() ?? 0;
-            let at = Position { line: number(line), character: number(col) };
-            return told(what, file, at).code()
-        }
+            return told(what, file, Loc { line: number(line), col: number(col) }).code()
+        },
+        [what] if what.as_bytes() == b"ready" => {
+            let missing = read_text(&join(&root(), b"std/prelude.weir")).is_err();
+            return (if missing { Exit::Refused } else { Exit::Done }).code()
+        },
+        _ => (),
     };
     if let Some(a) = not_text(&given) {
         eprintln(f"weir: argument `{a}` is not UTF-8");
@@ -102,7 +109,7 @@ fn command(r: Request) -> Exit with
     }
 }
 
-// Keeps what is found wrong with the program a command reads and judges.
+// Keeps what is found wrong with the program a command reads and judges, and the paths it explores.
 handler Noted for Toolchain with inner: Toolchain, Files, Alloc {alloc: tail}, Panic {
     fn load(path, text, reads) {
         let r = inner.load(path, text, reads);
@@ -113,13 +120,59 @@ handler Noted for Toolchain with inner: Toolchain, Files, Alloc {alloc: tail}, P
         inner.judge(l, lib);
         note(&l.found, &l.sources)
     }
+    fn believe(l, lib, line) {
+        let held = inner.believe(l, lib, line);
+        note(&l.found, &l.sources);
+        held
+    }
+    fn explore(l, of, given, followed) {
+        let r = inner.explore(l, of, given, followed);
+        if let Interpreted::Ran { paths, .. } = &r {
+            let out: Buf<u8> = Buf::new();
+            { with ToBuf(&mut out) { json_paths(paths) } };
+            let _ = write_file(PATHS, &out);
+        };
+        r
+    }
+    fn assemble(_core, _texts, _of, _t) {
+        Compiled::Outside(Buf::from_slice(NO_PROGRAM.as_bytes()))
+    }
+    fn host() {
+        None
+    }
+    fn link(_files, _t) {
+        Err(String::from_str(NO_PROGRAM))
+    }
+    fn library(_path, _t, _size) {
+        Err(String::from_str(NO_PROGRAM))
+    }
     ..inner
 }
+
+const NO_PROGRAM: Str = "a program for a machine: the playground makes none";
 
 fn note(found: &[diag::Diagnostic], of: &Sources) with Files, Alloc, Panic {
     let out: Buf<u8> = Buf::new();
     { with ToBuf(&mut out) { render(found, Json, of) } };
     let _ = write_file(FOUND, &out);
+}
+
+fn json_paths(paths: &[(String, CoinPath)]) with Fmt, Panic {
+    put_str("[");
+    put_joined(paths.iter(), ",", |p| json_path(&p.0, &p.1));
+    put_str("]")
+}
+
+// A path by the indices of its `true` answers, and what it came to.
+fn json_path(label: &String, p: &CoinPath) with Fmt, Panic {
+    put_str("{\"label\":");
+    json_text(label.as_bytes());
+    for (space, all) in [("coins", &p.coins), ("pauses", &p.pauses), ("weak", &p.weak)] {
+        f",\"{space}\":[".fmt();
+        put_joined(all.iter(), ",", |i| i.fmt());
+        put_str("]")
+    };
+    put_str("}")
 }
 
 // ── A place in a program ──
@@ -162,8 +215,9 @@ fn list(dir: &[u8], prefix: &[u8], out: &mut Buf<Buf<u8>>) with Alloc {alloc: ta
     }
 }
 
-// Prints what is known of the name at `at`, or the file, the line and the column where it is declared.
-fn told(what: &[u8], file: &[u8], at: Position) -> Exit with
+// Prints what is known of the name at `at`, in Markdown, or the file, the line and the column where it is
+// declared.
+fn told(what: &[u8], file: &[u8], at: Loc) -> Exit with
     Files,
     Os portable,
     Env,
@@ -182,21 +236,31 @@ fn told(what: &[u8], file: &[u8], at: Position) -> Exit with
         d.get(uri.as_bytes()).map(|d| d.copied())
     });
     let doc = doc ?? return Exit::Refused;
+    let texts = Sources::new();
+    texts.add(String::new(), text, false);
+    let at = doc.text.position(texts.at(0).offset(at) ?? return Exit::Refused);
     let stop = Stop::new();
-    let ask = if what == b"hover" { Ask::Hover(at) } else { Ask::Definition(at) };
+    let v = View { docs: &docs, doc: &doc, stop: &stop };
     with Beside(&std);
     with Unsettled;
     with ByName;
-    match answer(View { docs: &docs, doc: &doc, stop: &stop }, &ask) {
-        Is(Answer::Hover(h)) => {
-            print(&h.contents.value);
-            Exit::Done
-        },
-        Is(Answer::Place(l)) => {
-            let from = l.range.start;
-            println(f"{path_of(l.uri.as_bytes())} {from.line} {from.character}");
-            Exit::Done
-        },
-        _ => Exit::Refused,
-    }
+    if what == b"hover" {
+        let Is(Some(h)) = Semantics.hover(v, at) else { return Exit::Refused };
+        print(&h.contents.value);
+        return Exit::Done
+    };
+    let Is(Some(l)) = Semantics.definition(v, at) else { return Exit::Refused };
+    let path = path_of(l.uri.as_bytes());
+    let text = Text::new(read_text(&path).ok() ?? return Exit::Refused);
+    let lo = text.offset(l.range.start) ?? return Exit::Refused;
+    let texts = Sources::new();
+    let file = texts.add(String::new(), Buf::from_slice(text.as_bytes()), false);
+    let from = texts.loc(Place { file, lo, hi: lo });
+    // As a diagnostic names a file: std's by `<std>`, another by its way from here.
+    let (dir, rest) = match path.strip_prefix(&std) {
+        Some(rest) => ("<std>", rest),
+        None => ("", path.strip_prefix(b"/") ?? &path),
+    };
+    println(f"{dir}{rest} {from.line} {from.col}");
+    Exit::Done
 }

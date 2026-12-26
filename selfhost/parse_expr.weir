@@ -6,7 +6,7 @@ use ast::{LoopDomain, Call, NewExpr, WithExpr, WithCanon, ForExpr, Closure, Vari
 use ast::{MatchMode, NewInit, ReflectQuery, Ty, IfExpr, PerformExpr, StructLitExpr, LoopExpr};
 use ast::{ParExpr, FieldLoopExpr, ReflectLitExpr, ActivateExpr, DestroyExpr, DynExpr, WithinExpr};
 use ast::{OnAbortExpr, LetStmt, CapArg};
-use parse::{Parser, Binder, Diag, reject, comma_list, opt_list, owned_name};
+use parse::{Binder, Diag, Parser, Reading, comma_list, opt_list, owned_name, reject};
 use parse_ty::{ty, has_expr_type_args, cap_arg, cap_param, param, region_binders};
 use parse_ty::{bound_expr, placed_type_args};
 use place::{NOWHERE};
@@ -24,11 +24,11 @@ fn nested<T: owned>(p: &mut Parser, item: fn(&mut Parser) -> T) -> T with Panic,
 }
 
 // `{ stmt* [expr] }` (`block`).
-pub fn block(p: &mut Parser) -> Block with Alloc, Panic, Diag {
+pub fn block(p: &mut Parser) -> Block with Reading {
     nested(p, block_inner)
 }
 
-fn block_inner(p: &mut Parser) -> Block with Alloc, Panic, Diag {
+fn block_inner(p: &mut Parser) -> Block with Reading {
     let line = p.place();
     p.expect_sym(Sym::LBrace);
     let mark = p.stmts.len();
@@ -84,7 +84,7 @@ fn placed(p: &mut Parser, item: fn(&mut Parser) -> Expr) -> Expr with Alloc, Pan
 
 // `open expr, … close` (`comma_list` over `expr`), its elements on `p.exprs` until the list
 // ends.
-fn expr_list(p: &mut Parser, open: Sym, close: Sym) -> Buf<Expr> with Alloc, Panic, Diag {
+fn expr_list(p: &mut Parser, open: Sym, close: Sym) -> Buf<Expr> with Reading {
     p.expect_sym(open);
     let mark = p.exprs.len();
     while !p.is_sym(close) {
@@ -96,18 +96,18 @@ fn expr_list(p: &mut Parser, open: Sym, close: Sym) -> Buf<Expr> with Alloc, Pan
     p.exprs.split_off_checked(mark)
 }
 
-pub fn expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+pub fn expr(p: &mut Parser) -> Expr with Reading {
     placed(p, |q| nested(q, expr_inner))
 }
 
 // A comparison, where no `{` may start a struct literal's guard or an assignment.
-fn operand(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn operand(p: &mut Parser) -> Expr with Reading {
     placed(p, |q| nested(q, cmp))
 }
 
 // An expression, or `place = e` where a statement, a `match` arm's body or a parenthesis may
 // assign.
-fn assign_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn assign_expr(p: &mut Parser) -> Expr with Reading {
     placed(p, |q| {
         let e = nested(q, expr_inner);
         if !q.eat_sym(Sym::Assign) { return e };
@@ -116,7 +116,7 @@ fn assign_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     })
 }
 
-fn expr_inner(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn expr_inner(p: &mut Parser) -> Expr with Reading {
     let e = cmp(p);
     let levels = 0u32;
     while p.eat_kw(b"on_abort") {
@@ -131,11 +131,11 @@ fn expr_inner(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
 }
 
 // An `on_abort` guard: a block or a canonical consumer's name.
-fn guard(p: &mut Parser) -> Guard with Alloc, Panic, Diag {
+fn guard(p: &mut Parser) -> Guard with Reading {
     if p.is_sym(Sym::LBrace) { Guard::Block(block(p)) } else { Guard::Canonical(p.ident()) }
 }
 
-fn cmp(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn cmp(p: &mut Parser) -> Expr with Reading {
     let lhs = add(p);
     let op = match p.peek() {
         Punct(Sym::Lt) => BinOp::Lt,
@@ -150,7 +150,7 @@ fn cmp(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     Expr::Binary(op, Box::new(lhs), Box::new(rhs))
 }
 
-fn add(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn add(p: &mut Parser) -> Expr with Reading {
     let lhs = mul(p);
     let levels = 0u32;
     loop {
@@ -179,7 +179,7 @@ fn add(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     lhs
 }
 
-fn mul(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn mul(p: &mut Parser) -> Expr with Reading {
     let lhs = unary(p);
     let levels = 0u32;
     while p.eat_sym(Sym::WrapMul) {
@@ -192,7 +192,7 @@ fn mul(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     lhs
 }
 
-fn unary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn unary(p: &mut Parser) -> Expr with Reading {
     if p.eat_sym(Sym::Amp) {
         let m = p.mutability();
         let e = placed(p, |q| nested(q, unary));
@@ -247,25 +247,25 @@ fn is_comptime(p: &Parser, b: &String) -> Bool {
 }
 
 // `( e )`.
-fn paren_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn paren_expr(p: &mut Parser) -> Expr with Reading {
     p.expect_sym(Sym::LParen);
     let e = expr(p);
     p.expect_sym(Sym::RParen);
     e
 }
 
-fn field_inits(p: &mut Parser) -> Buf<FieldInit> with Alloc, Panic, Diag {
+fn field_inits(p: &mut Parser) -> Buf<FieldInit> with Reading {
     comma_list(p, Sym::LBrace, Sym::RBrace, field_init)
 }
 
-fn field_init(p: &mut Parser) -> FieldInit with Alloc, Panic, Diag {
+fn field_init(p: &mut Parser) -> FieldInit with Reading {
     let line = p.place();
     let name = p.ident();
     p.expect_sym(Sym::Colon);
     FieldInit { name, value: expr(p), line }
 }
 
-fn with_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn with_rest(p: &mut Parser) -> Expr with Reading {
     // `with r { … }`: activation of region owner `r`.
     if p.is_sym_at(1, Sym::LBrace) {
         let region = p.ident();
@@ -303,7 +303,7 @@ fn with_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     Expr::With(new WithExpr { cap, handler, targs, caps, args, body, handler_line, targs_line })
 }
 
-fn primary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn primary(p: &mut Parser) -> Expr with Reading {
     let s = match p.peek() {
         IntNum | IntLit(_) | FloatLit(_) | CharLit | StrLit | ByteStr => {
             let t = p.take();
@@ -443,7 +443,7 @@ fn keyword(p: &Parser, w: &[u8]) -> Option<Keyword> with Panic {
 
 // The expression the current identifier starts: a keyword's form, a literal, a call, a perform
 // or a name. Only a name allocates its text.
-fn word_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn word_expr(p: &mut Parser) -> Expr with Reading {
     let Some(k) = keyword(p, p.word()) else {
         let id = owned_name(p.name());
         p.bump();
@@ -523,7 +523,7 @@ fn word_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     }
 }
 
-fn dyn_prefix(p: &mut Parser) -> (CapArg, Mutability, Bool) with Alloc, Panic, Diag {
+fn dyn_prefix(p: &mut Parser) -> (CapArg, Mutability, Bool) with Reading {
     p.expect_sym(Sym::LBracket);
     let cap = cap_arg(p);
     p.expect_sym(Sym::RBracket);
@@ -531,7 +531,7 @@ fn dyn_prefix(p: &mut Parser) -> (CapArg, Mutability, Bool) with Alloc, Panic, D
 }
 
 // A second box is not a closure, but a syntax error in its operand takes precedence.
-fn dyn_operand(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn dyn_operand(p: &mut Parser) -> Expr with Reading {
     p.descend();
     let levels = 1u32;
     while p.eat_kw(b"dyn") {
@@ -546,7 +546,7 @@ fn dyn_operand(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
 }
 
 // `[cap] var in 0..n { body }` after `par`.
-fn par_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn par_rest(p: &mut Parser) -> Expr with Reading {
     p.bump();
     let cap_line = p.place();
     let cap = p.ident();
@@ -564,7 +564,7 @@ fn par_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
 }
 
 // `[c] Name<targs> { … }`, `( … )` or nothing, or `[c] (e)`, after `new`.
-fn new_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn new_rest(p: &mut Parser) -> Expr with Reading {
     p.expect_sym(Sym::LBracket);
     let cap = cap_arg(p);
     p.expect_sym(Sym::RBracket);
@@ -592,7 +592,7 @@ fn new_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
 
 // A name `id` that no keyword claims: a struct or reflected literal, a perform, a call, a
 // `const` or a variable.
-fn name_expr(p: &mut Parser, id: String) -> Expr with Alloc, Panic, Diag {
+fn name_expr(p: &mut Parser, id: String) -> Expr with Reading {
     // A `const`'s name before `{` or `<` is a use, never a literal or type arguments:
     // `if FLAG { … }`, `i < N`.
     let konst = p.is_const(id.as_bytes());
@@ -640,7 +640,7 @@ struct IfArm {
 
 // `if c { … } else if … else { … }` after the first `if`; parsed as a loop so a long chain costs
 // no parser recursion, then folded into nested `Expr::If`s, one nesting level per arm.
-fn if_chain(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn if_chain(p: &mut Parser) -> Expr with Reading {
     let arms: Buf<IfArm> = Buf::new();
     let levels = 0u32;
     let last = loop {
@@ -670,7 +670,7 @@ fn if_chain(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     e
 }
 
-fn match_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn match_rest(p: &mut Parser) -> Expr with Reading {
     let borrow = p.eat_sym(Sym::Amp);
     if borrow {
         let m = p.mutability();
@@ -693,14 +693,14 @@ struct SpannedName {
     hi: usize,
 }
 
-fn spanned_ident(p: &mut Parser) -> SpannedName with Alloc, Panic, Diag {
+fn spanned_ident(p: &mut Parser) -> SpannedName with Reading {
     let lo = p.lo();
     let hi = p.hi();
     SpannedName { name: p.ident(), lo, hi }
 }
 
 // `V(b, …) | … => body`.
-fn match_arm(p: &mut Parser) -> MatchArm with Alloc, Panic, Diag {
+fn match_arm(p: &mut Parser) -> MatchArm with Reading {
     let line = p.place();
     let pats: Buf<VariantPat> = Buf::new();
     // The range of the first binder other than `_`.
@@ -746,7 +746,7 @@ struct ReflectPat {
     binder_line: u32,
 }
 
-fn reflect_pat(p: &mut Parser) -> ReflectPat with Alloc, Panic, Diag {
+fn reflect_pat(p: &mut Parser) -> ReflectPat with Reading {
     p.expect_sym(Sym::LBrace);
     let line = p.place();
     p.expect_sym(Sym::LBracket);
@@ -767,9 +767,7 @@ fn reflect_pat(p: &mut Parser) -> ReflectPat with Alloc, Panic, Diag {
 
 // `{ [v](p) => e₁, _ => e₂ }` after `match &x` (W-FieldLoop clause 6).
 fn variant_match_rest(p: &mut Parser, mutability: Mutability, scrutinee: Expr) -> Expr with
-    Alloc,
-    Panic,
-    Diag,
+    Reading,
 {
     let ReflectPat { variant, binder, line, binder_line } = reflect_pat(p);
     let then = assign_expr(p);
@@ -794,7 +792,7 @@ fn variant_match_rest(p: &mut Parser, mutability: Mutability, scrutinee: Expr) -
 }
 
 // `comptime match &x { [v](p) => e }` after `comptime` (W-FieldLoop clause 6).
-fn reflect_match_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn reflect_match_rest(p: &mut Parser) -> Expr with Reading {
     p.expect_kw(b"match");
     p.expect_sym(Sym::Amp);
     let mutability = p.mutability();
@@ -819,7 +817,7 @@ fn reflect_match_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
 }
 
 // `{ [f]: e }` after a reflected literal's `T` or `[v]` (W-FieldLoop clause 5).
-fn reflect_lit_rest(p: &mut Parser, domain: LoopDomain) -> Expr with Alloc, Panic, Diag {
+fn reflect_lit_rest(p: &mut Parser, domain: LoopDomain) -> Expr with Reading {
     p.expect_sym(Sym::LBrace);
     p.expect_sym(Sym::LBracket);
     let field_line = p.place();
@@ -836,7 +834,7 @@ fn reflect_lit_rest(p: &mut Parser, domain: LoopDomain) -> Expr with Alloc, Pani
 }
 
 // `for x in variants<T>() | fields<T>() | v.fields() { … }` after `comptime`.
-fn field_loop_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn field_loop_rest(p: &mut Parser) -> Expr with Reading {
     p.expect_kw(b"for");
     let var_line = p.place();
     let var = p.ident();
@@ -868,7 +866,7 @@ fn field_loop_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
 }
 
 // `['l] x in lo..hi { … }` (or `..=`) after `for`: a counted loop.
-fn for_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+fn for_rest(p: &mut Parser) -> Expr with Reading {
     let label = opt_label(p);
     let var_line = p.place();
     let var = p.ident();
@@ -895,7 +893,7 @@ fn opt_label(p: &mut Parser) -> Option<String> with Alloc, Panic {
 }
 
 // The operand of `return` or `break`, when one follows.
-fn exit_operand(p: &mut Parser) -> Option<Box<Expr>> with Alloc, Panic, Diag {
+fn exit_operand(p: &mut Parser) -> Option<Box<Expr>> with Reading {
     let none = match p.peek() {
         Punct(Semi | RBrace | Comma | RParen | RBracket) | Eof => true,
         _ => p.is_kw(b"on_abort"),
@@ -904,7 +902,7 @@ fn exit_operand(p: &mut Parser) -> Option<Box<Expr>> with Alloc, Panic, Diag {
 }
 
 // One entry of a `move(…)` list: `x`, or `x on_abort { … }` / `x on_abort y` (R-Held).
-fn moved(p: &mut Parser) -> Moved with Alloc, Panic, Diag {
+fn moved(p: &mut Parser) -> Moved with Reading {
     let line = p.place();
     let name = p.ident();
     let guard = if p.eat_kw(b"on_abort") { Some(guard(p)) } else { None };
@@ -918,7 +916,7 @@ fn closure_rest(
     rparams: Buf<String>,
     caps: Buf<CapParam>,
     moves: Buf<Moved>,
-) -> Closure with Alloc, Panic, Diag {
+) -> Closure with Reading {
     let params = comma_list(p, Sym::Pipe, Sym::Pipe, param);
     p.expect_sym(Sym::Arrow);
     let ret = ty(p);

@@ -1,0 +1,128 @@
+// The repository's gate: every case that a file of it states, held to what the file says, by the
+// checker, the interpreter and the formatter in this process, on every core:
+//
+//   asm -O selfhost/gate.weir … -o gate && ./gate --only corpus R-Loan
+//
+// It judges by the repository alone: docs/core.md's rules through the cases' own headers
+// (gate/header.weir), and answers recorded in files. Run it where `std/`, `tests/` and `docs/` are.
+//
+// It prints a line for each case that fails, by its file, with the first difference, and a tally for
+// each part. Exit: 0 when every case passes, 1 when one fails, 2 for a command line it does not take.
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, from_env, opt};
+use std::string::{println};
+use cores::{processors};
+use gate::child::{Processes};
+use gate::corpus::{corpus};
+use gate::native::{native};
+use gate::part::{Chosen, Judge};
+use gate::shelf::{Shelf};
+use gate::surface::{surface};
+use many::{Threaded};
+use tool::files::{OnDisk};
+use tool::os::{Os};
+use tool::whole::{Whole};
+
+enum Part: copy {
+    Corpus,
+    Surface,
+    Native,
+}
+
+impl FromArg for Part = DeriveChoice;
+
+impl Part {
+    fn name(self) -> Str {
+        match self {
+            Corpus => "corpus",
+            Surface => "surface",
+            Native => "native",
+        }
+    }
+}
+
+struct Asked {
+    only: Buf<Part>,
+    jobs: Option<usize>,
+    sample: usize,
+    pattern: Buf<Buf<u8>>,
+}
+
+impl Args for Asked = DeriveArgs;
+
+impl Options for Asked {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            opt("only", "PART", "judge this part alone; may be repeated"),
+            opt("jobs", "N", "judge N cases at once, else one a processor").short('j'),
+            opt("sample", "N", "one case in N").or("1"),
+            arg("pattern", "PATTERN", "the cases whose file's path holds one of these"),
+        ];
+        &OPTS
+    }
+}
+
+// Prints each failure as it is told, and counts.
+handler Tally(
+    mut passed: &mut usize,
+    mut failed: &mut usize,
+    mut skipped: &mut usize,
+) for Judge with Stdout {
+    fn passed(n) {
+        *self.passed +%= n
+    }
+    fn failed(file, line, why) {
+        *self.failed +%= 1;
+        if line == 0 { println(f"{file}: {why}") } else { println(f"{file}:{line}: {why}") }
+    }
+    fn skipped(n, why) {
+        *self.skipped +%= n;
+        println(f"{n} skipped: {why}")
+    }
+}
+
+fn main() -> ExitCode with
+    Os,
+    Processes,
+    Cpu,
+    Sys,
+    Env,
+    Stdin,
+    Lock,
+    Threads,
+    Alloc,
+    Fatal,
+    Panic,
+    Exit,
+    Stdout,
+    Stderr,
+{
+    let Asked { only, jobs, sample, pattern } = from_env(
+        "gate",
+        "hold the repository's cases to what their files say",
+    );
+    with OnDisk;
+    with Threaded(jobs ?? processors());
+    let chosen = Chosen { patterns: pattern, since: None, sample };
+    let std = Shelf::of_std();
+    let parts: [Part; 3] = [Part::Corpus, Part::Surface, Part::Native];
+    let bad = false;
+    for p in parts {
+        if !only.is_empty() && !only.iter().any(|o| o.name() == p.name()) { continue };
+        let (passed, failed, skipped) = (0usize, 0usize, 0usize);
+        {
+            with Tally(&mut passed, &mut failed, &mut skipped);
+            match p {
+                Corpus => corpus(&chosen, &std),
+                Surface => surface(&chosen, &std),
+                Native => {
+                    with Whole;
+                    native(&chosen)
+                },
+            }
+        };
+        println(f"{p.name()}: {passed} passed, {failed} failed, {skipped} skipped");
+        bad = bad || 0 < failed
+    };
+    if bad { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}

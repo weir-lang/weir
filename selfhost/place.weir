@@ -76,9 +76,21 @@ pub struct Places {
     starts: Buf<usize>,
     // The files that are std's.
     library: Buf<u32>,
+    // The files of the packages the program's own depends on.
+    foreign: Buf<Foreign>,
     // The items that are copies, in the order of their places.
     copies: Buf<Copied>,
 }
+
+// A file of another package than the program's own, and than std.
+pub struct Foreign {
+    file: u32,
+    pub package: String,
+    // The file that commits its interface, as messages write it.
+    pub iface: String,
+}
+
+impl Clone for Foreign = DeriveClone;
 
 // An item copied for what one use of it asks, whose every place is that use's.
 struct Copied {
@@ -99,8 +111,14 @@ impl Places {
 
     // Those of run `run` of a tree, by its place among them; `RUNS` at most.
     pub fn of_run(run: u32) -> Places with Alloc {
-        let (starts, library) = (Buf::new(), Buf::new());
-        Places { rows: Buf::new(), run, starts, library, copies: Buf::new() }
+        Places {
+            rows: Buf::new(),
+            run,
+            starts: Buf::new(),
+            library: Buf::new(),
+            foreign: Buf::new(),
+            copies: Buf::new(),
+        }
     }
 
     // The places of `all`, each run's, one after another. `None` where one has too many, or there are
@@ -108,11 +126,15 @@ impl Places {
     pub fn joined(all: Buf<Places>) -> Option<Places> with Alloc {alloc: tail}, Panic {
         let out = Places::new();
         for p in all.into_iter(), k in 0u32.. {
-            let Places { rows, library, copies, .. } = p;
+            let Places { rows, library, foreign, copies, .. } = p;
             if usize::from(RUN) <= rows.len() || RUNS <= k { return None };
             if k != 0 { out.starts.push(out.rows.len()) };
             out.rows.append(&mut rows);
             for &f in &library { out.lends(f) };
+            for f in foreign.into_iter() {
+                let Foreign { file, package, iface } = f;
+                out.belongs(file, package, iface)
+            };
             out.copies.append(&mut copies)
         };
         Some(out)
@@ -173,6 +195,36 @@ impl Places {
         if !self.library.contains(&file) { self.library.push(file) }
     }
 
+    // Says that `file`, whose interface `iface` commits, is of `package`, another than the program's.
+    pub fn belongs(&mut self, file: u32, package: String, iface: String) with Alloc, Free {
+        if !self.foreign.iter().any(|f| f.file == file) {
+            self.foreign.push(Foreign { file, package, iface })
+        }
+    }
+
+    // Says that messages write `iface` for the file that commits the interface of `file`.
+    pub fn commits(&mut self, file: u32, iface: String) with Free {
+        for f in &mut self.foreign {
+            if f.file == file {
+                f.iface = iface;
+                return
+            }
+        }
+    }
+
+    // The package of what is at `at`, or of what it copies, where that is one the program's own
+    // depends on.
+    pub fn foreign_at(&self, at: u32) -> Option<&Foreign> with Panic {
+        if self.foreign.is_empty() { return None };
+        let p = self.get(self.origin(at))?;
+        self.foreign.iter().find(|f| f.file == p.file)
+    }
+
+    // Whether what is at `at`, or what it copies, is of another package than the program's own.
+    pub fn is_outside(&self, at: u32) -> Bool with Panic {
+        self.is_library(at) || self.foreign_at(at).is_some()
+    }
+
     // The first of `sites` that is of the program's own files; the first there is where none is.
     pub fn own(&self, sites: &[u32]) -> u32 with Panic {
         for &at in sites { if self.get(at).is_some() && !self.is_library(at) { return at } };
@@ -189,7 +241,8 @@ impl Places {
     // Says that `n` files come before those they are in.
     pub fn after_files(&mut self, n: u32) with Panic {
         for p in &mut self.rows { p.file += n };
-        for f in &mut self.library { *f += n }
+        for f in &mut self.library { *f += n };
+        for f in &mut self.foreign { f.file += n }
     }
 
     pub fn is_empty(&self) -> Bool {
@@ -204,6 +257,7 @@ impl Places {
             run: self.run,
             starts: self.starts.clone(),
             library: Buf::from_slice(&self.library),
+            foreign: self.foreign.clone(),
             copies,
         }
     }

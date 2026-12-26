@@ -1,0 +1,249 @@
+// What a case says of itself (tests/corpus/README.md): the `//~` lines of its text, each a word and
+// what it says, and the `//> ` lines, what a run of it prints.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{Display, Fmt, String, joined};
+use std::test::{assert, assert_eq, assert_ok};
+
+// A rule and the line it is told at.
+pub struct Pair {
+    pub line: u32,
+    pub rule: String,
+}
+
+impl Clone for Pair = DeriveClone;
+impl Eq for Pair = DeriveEq;
+impl Ord for Pair = DeriveOrd;
+impl Debug for Pair = DeriveDebug;
+
+impl Display for Pair {
+    fn fmt(&self) with Fmt {
+        f"{self.rule} @{self.line}".fmt()
+    }
+}
+
+pub struct Header {
+    // `ERROR R-X @7`, `WARNING S-X @7`: all there is to be told.
+    pub errors: Buf<Pair>,
+    pub warnings: Buf<Pair>,
+    // `PARSE @7`: the line the text stops being a program at.
+    pub parse: Option<u32>,
+    // `UNCHECKED violation <monitor>`: how a run without the checker ends.
+    pub unchecked: Option<String>,
+    // `OUTCOME value 1`: of the path nobody asks for; `EVERY`: of every one; `OUTCOMES a | b`: all there
+    // are. Each as `weir run` prints it.
+    pub outcome: Option<String>,
+    pub every: Option<String>,
+    pub outcomes: Option<Buf<String>>,
+    // `TRACE a, "b, c"`: the events of the first.
+    pub trace: Option<Buf<String>>,
+    // How many device faults, and how many weak-memory deviations, a path may have.
+    pub io_faults: Option<u32>,
+    pub weak: Option<u32>,
+    // The words that are none of these, with what each says.
+    pub others: Buf<(String, String)>,
+}
+
+// The word of a `//~` line and what it says.
+fn said(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = line.trim().strip_prefix(b"//~")?.trim();
+    Some(match rest.split_once(b' ') {
+        Some((key, of)) => (key, of.trim()),
+        None => (rest, b""),
+    })
+}
+
+fn at(of: &[u8]) -> Option<u32> {
+    u32::try_from(of.strip_prefix(b"@")?.parse_u64().ok()?)
+}
+
+fn pair(of: &[u8]) -> Option<Pair> with Alloc {
+    let (rule, line) = of.split_once(b' ')?;
+    Some(Pair { line: at(line.trim())?, rule: String::from_utf8_lossy(rule) })
+}
+
+fn unquoted(of: &[u8]) -> &[u8] {
+    while let Some(rest) = of.strip_prefix(b"\"") { of = rest };
+    while let Some(rest) = of.strip_suffix(b"\"") { of = rest };
+    of
+}
+
+// An outcome as a run prints it: what a header quotes is as it was written, not escaped.
+fn outcome(of: &[u8]) -> Option<String> with Alloc {
+    let (kind, what) = of.split_once(b' ') ?? (of, b"");
+    let what = what.trim();
+    match kind {
+        b"value" => Some(String::from_fmt(f"value {what}")),
+        b"exit" => Some(String::from_fmt(f"exit {what.parse_u64().ok()?}")),
+        b"halt" | b"unwind" => {
+            let text = String::from_utf8_lossy(unquoted(what));
+            Some(String::from_fmt(f"{kind} {text:?}"))
+        },
+        _ => None,
+    }
+}
+
+// The events of a trace, between commas; one that holds a comma is in quotes.
+fn events(of: &[u8]) -> Option<Buf<String>> with Alloc {
+    let out: Buf<String> = Buf::new();
+    let rest = of.trim();
+    while !rest.is_empty() {
+        let Some(quoted) = rest.strip_prefix(b"\"") else {
+            let (one, more) = rest.split_once(b',') ?? (rest, b"");
+            if !one.trim().is_empty() { out.push(String::from_utf8_lossy(one.trim())) };
+            rest = more.trim();
+            continue
+        };
+        let one: Buf<u8> = Buf::new();
+        loop {
+            let (&c, more) = quoted.split_first()?;
+            quoted = more;
+            if c == b'"' { break };
+            if c == b'\\' {
+                let (&c, more) = quoted.split_first()?;
+                quoted = more;
+                one.push(c)
+            } else {
+                one.push(c)
+            }
+        };
+        out.push(String::from_utf8_lossy(&one));
+        rest = quoted.trim();
+        if !rest.is_empty() { rest = rest.strip_prefix(b",")?.trim() }
+    };
+    Some(out)
+}
+
+fn number(of: &[u8]) -> Option<u32> {
+    u32::try_from(of.parse_u64().ok()?)
+}
+
+// Adds what one line says; `false` where that is not how its word is used.
+fn read(h: &mut Header, key: &[u8], of: &[u8]) -> Bool with Alloc {
+    match key {
+        b"ERROR" => {
+            let p = pair(of) ?? return false;
+            if h.errors.contains(&p) { return false };
+            h.errors.push(p)
+        },
+        b"WARNING" => {
+            let p = pair(of) ?? return false;
+            if h.warnings.contains(&p) { return false };
+            h.warnings.push(p)
+        },
+        b"PARSE" => {
+            if h.parse.is_some() { return false };
+            h.parse = Some(at(of) ?? return false)
+        },
+        b"UNCHECKED" => h.unchecked = Some(String::from_utf8_lossy(of)),
+        b"OUTCOME" => h.outcome = Some(outcome(of) ?? return false),
+        b"EVERY" => h.every = Some(outcome(of) ?? return false),
+        b"OUTCOMES" => {
+            let all: Buf<String> = Buf::new();
+            for o in of.split(b'|') {
+                let o = outcome(o.trim()) ?? return false;
+                if all.contains(&o) { return false };
+                all.push(o)
+            };
+            h.outcomes = Some(all)
+        },
+        b"TRACE" => h.trace = Some(events(of) ?? return false),
+        b"IO-FAULTS" => h.io_faults = Some(number(of) ?? return false),
+        b"WEAK" => h.weak = Some(number(of) ?? return false),
+        _ => h.others.push((String::from_utf8_lossy(key), String::from_utf8_lossy(of))),
+    };
+    true
+}
+
+// What the lines of `text` say; the first that is not how its word is used is the `Err`.
+pub fn header(text: &[u8]) -> Result<Header, String> with Alloc {
+    let h = Header {
+        errors: Buf::new(),
+        warnings: Buf::new(),
+        parse: None,
+        unchecked: None,
+        outcome: None,
+        every: None,
+        outcomes: None,
+        trace: None,
+        io_faults: None,
+        weak: None,
+        others: Buf::new(),
+    };
+    for line in text.lines() {
+        let (key, of) = said(line) ?? continue;
+        if !read(&mut h, key, of) {
+            return Err(String::from_fmt(f"bad header line `{line.trim()}`"))
+        }
+    };
+    Ok(h)
+}
+
+// What the `//> ` lines of `text` say a run prints, a line each; `None` where it has none.
+pub fn shown(text: &[u8]) -> Option<Buf<u8>> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let any = false;
+    for line in text.lines() {
+        let l = line.strip_prefix(b"//>") ?? continue;
+        any = true;
+        out.extend_from_slice(l.strip_prefix(b" ") ?? l);
+        out.push(b'\n')
+    };
+    if any { Some(out) } else { None }
+}
+
+impl Header {
+    // Whether it says of a run what an accepted program's may.
+    pub fn runs(&self) -> Bool {
+        self.outcome.is_some()
+            || self.every.is_some()
+            || self.outcomes.is_some()
+            || self.trace.is_some()
+            || self.weak.is_some()
+    }
+
+    // What of it no case that is `accept`ed, or that is not, may say.
+    pub fn misplaced(&self, accept: Bool) -> Option<Str> {
+        if let Some(_) = self.others.first() { return Some("a word no case has") };
+        if accept {
+            if !self.errors.is_empty() { return Some("an accepted case has an ERROR") };
+            if self.unchecked.is_some() { return Some("an accepted case has an UNCHECKED") };
+            return if self.parse.is_some() { Some("an accepted case has a PARSE") } else { None }
+        };
+        if self.runs() { return Some("a rejected case says how an accepted run ends") };
+        if self.parse.is_some() {
+            let alone = self.errors.is_empty()
+                && self.unchecked.is_none()
+                && self.warnings.is_empty()
+                && self.io_faults.is_none();
+            return if alone { None } else { Some("a PARSE case says more") }
+        };
+        if self.errors.is_empty() { Some("a rejected case has no ERROR") } else { None }
+    }
+}
+
+#[test]
+fn reads_each_word() with Alloc, Panic {
+    let h = assert_ok(
+        header(
+            b"// x\n//~ ERROR R-Loan @7\n//~ TRACE a, \"b, \\\"c\", d\n//~ OUTCOME halt \"no \"such\"\"\n//~ OUTCOMES value 1 | exit 3\n//~ ALLOCS 1 0\n",
+        ),
+    );
+    assert_eq(h.errors.len(), 1);
+    assert_eq(h.errors[0].line, 7);
+    let trace = h.trace.take().expect("a trace");
+    assert_eq(String::from_fmt(f"{joined(&trace, "|")}"), String::from_str("a|b, \"c|d"));
+    assert_eq(h.outcome.take(), Some(String::from_str("halt \"no \\\"such\"")));
+    assert_eq(h.outcomes.take().expect("outcomes").len(), 2);
+    assert_eq(h.others.len(), 1);
+    assert(header(b"//~ ERROR R-Loan 7\n").is_err(), "a pair wants its `@`");
+    assert(header(b"//~ ERROR R-Loan @7\n//~ ERROR R-Loan @7\n").is_err(), "a pair is said once")
+}
+
+#[test]
+fn reads_what_is_shown() with Alloc, Panic {
+    assert_eq(shown(b"fn main() {}\n//> 1\n//>\n//>  2\n"), Some(Buf::from_slice(b"1\n\n 2\n")));
+    assert_eq(shown(b"fn main() {}\n"), None)
+}

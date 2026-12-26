@@ -1,0 +1,62 @@
+// The files the elaborator asks for, read once for every case of the gate.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use elab::load::{Source};
+use gate::part::{files_in};
+use tool::files::{Entry, Files, Kind, join, read_text};
+
+pub struct Shelf {
+    files: HashMap<Buf<u8>, Buf<u8>>,
+}
+
+impl Shelf {
+    // Std's modules, and what they publish.
+    pub fn of_std() -> Shelf with Files, Alloc {
+        let s = Shelf { files: HashMap::new() };
+        s.adds(b"std", b".weir");
+        s.adds(b"std", b".iface");
+        s
+    }
+
+    // The programs of directory `dir`, and the modules beside them.
+    pub fn of_programs(dir: &[u8]) -> Shelf with Files, Alloc {
+        let s = Shelf { files: HashMap::new() };
+        s.adds(dir, b".weir");
+        let under: Buf<Entry> = Buf::new();
+        if list_dir(dir, &mut under).is_ok() {
+            for e in &under { if e.kind is Kind::Dir { s.adds(&join(dir, &e.name), b".weir") } }
+        };
+        s
+    }
+
+    fn adds(&mut self, dir: &[u8], end: &[u8]) with Files, Alloc {
+        for name in files_in(dir, end).into_iter() {
+            if let Ok(text) = read_text(&name) {
+                self.files.insert(name, text);
+            }
+        }
+    }
+
+    pub fn get(&self, path: &[u8]) -> Option<&Buf<u8>> {
+        self.files.get_view(path)
+    }
+}
+
+pub handler Shelved(of: &Shelf): shared cross for Source with Alloc {
+    fallible fn read(path, to) {
+        served(self.of, path, to)
+    }
+}
+
+// Those of a program's own directory too.
+pub handler Beside(own: &Shelf, std: &Shelf): shared cross for Source with Alloc {
+    fallible fn read(path, to) {
+        served(self.own, path, to) || served(self.std, path, to)
+    }
+}
+
+fn served(s: &Shelf, path: &[u8], to: &mut Buf<u8>) -> Bool with Alloc {
+    let text = s.get(path) ?? return false;
+    to.extend_from_slice(text);
+    true
+}

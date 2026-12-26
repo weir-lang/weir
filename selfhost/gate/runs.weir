@@ -1,0 +1,215 @@
+// What the runs of a case must come to, by its header: of a program the checker accepts, that no path
+// ends in anything but an outcome, and the ones the header says; of one it refuses, that a run
+// without it ends as `UNCHECKED` says, the monitor of what the rule protects firing.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use gate::header::{Header};
+use interp::code::{Code};
+use interp::explore::{Explored, Search, explore, report};
+use interp::explore::coins::{Coins};
+use interp::explore::path::{Path, Rarely, followed};
+use interp::explore::walk::{Step};
+use interp::machine::{Machine};
+use interp::program::{End, Ran};
+use interp::stop::{Limit, Stopped};
+use interp::world::{Nowhere};
+use many::{Many};
+use place::{Places, Sources};
+
+// The paths a case may have: one with more is a case that says too little, not one that passes.
+const PATHS: u64 = 1024;
+
+// What a program refused may spend on a path, which may be a loop that never ends.
+const LITTLE: u64 = 10_000;
+
+// A program compiled for a run, and its text.
+pub struct Subject {
+    pub code: &Code,
+    pub places: &Places,
+    pub texts: &Sources,
+}
+
+fn rarely(h: &Header) -> Rarely {
+    Rarely { faults: h.io_faults ?? 0, weak: h.weak ?? 0 }
+}
+
+// How a run that stopped short of an outcome ended, as `UNCHECKED` names it.
+fn stop(e: &End) -> Option<String> with Alloc {
+    let End::Stopped(why) = e else { return None };
+    let l = match why {
+        Violation(m, _) => return Some(String::from_fmt(f"violation {m.name()}")),
+        IllFormed(_) => return Some(String::from_str("ill-formed")),
+        Later(what) => return Some(String::from_fmt(f"outside the interpreter ({what})")),
+        Limit(l) => l,
+        Halt(_) | Fatal(_, _) | Needs(_) => return None,
+    };
+    let l = match l {
+        Fuel => "fuel",
+        Depth => "depth",
+        Deadlock => "deadlock",
+        Memory => "memory",
+        Threads => "threads",
+        Model => "model",
+    };
+    Some(String::from_fmt(f"inconclusive {l}"))
+}
+
+fn ended(e: &End) -> String with Alloc {
+    stop(e) ?? String::from_str("outcome")
+}
+
+// Whether a run that ends as `got` is one that `want` says. Of a recursion without end the steps or the
+// frames run out first, by how many of each the interpreter spends on a call.
+fn is_as(got: &String, want: &String) -> Bool {
+    let endless = |s: &String| s.as_bytes() is b"inconclusive fuel" | b"inconclusive depth";
+    *got == *want || endless(got) && endless(want)
+}
+
+// The run nobody steers.
+fn first(s: &Subject, how: Search) -> Ran with Alloc {alloc: tail}, Lock, Panic quiet {
+    with Nowhere;
+    let path = mutex(Path::new(Coins { yes: Buf::new() }, how.rarely));
+    let m = Machine::new(s.code, how.path_fuel);
+    followed(&path, &mut m, false).expect("a run that is not cut short")
+}
+
+fn told(ex: &Explored, s: &Subject) -> String with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    report(ex, s.places, s.texts, &mut out);
+    String::from_utf8_lossy(out.trim())
+}
+
+fn among(all: &Explored, one: &String) -> Bool {
+    all.outcomes.iter().any(|f| f.outcome == *one)
+}
+
+// Why the paths left out by sleep sets are not all the same histories as ones that ran: what `whole`
+// reached and the reduced exploration did not, or the other way.
+fn reduced(s: &Subject, how: Search, whole: &Explored) -> Option<String> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    // One path met no choice.
+    if whole.paths == 1 && whole.spent.is_none() { return None };
+    let some = with Nowhere { explore(s.code, Search { reduce: true, walk: false, ..how }) };
+    match (&whole.last, &some.last) {
+        (Some((_, a)), Some((_, b))) => {
+            let (a, b) = (ended(&a.end), ended(&b.end));
+            if a == b { None } else { Some(String::from_fmt(f"sleep sets find {b}, not {a}")) }
+        },
+        (Some((_, a)), None) => Some(String::from_fmt(f"sleep sets miss {ended(&a.end)}")),
+        (None, _) if whole.spent.is_some() => None,
+        (None, Some((_, b))) => {
+            Some(
+                String::from_fmt(
+                    f"sleep sets find {ended(&b.end)}, every path without them does not",
+                ),
+            )
+        },
+        (None, None) => {
+            let same = whole.outcomes.iter().all(|f| among(&some, &f.outcome))
+                && some.outcomes.iter().all(|f| among(whole, &f.outcome));
+            if !same {
+                Some(String::from_str("sleep sets reach other outcomes"))
+            } else if some.spent.is_some() || whole.paths < some.paths {
+                Some(String::from_fmt(f"sleep sets run {some.paths} paths, not {whole.paths}"))
+            } else if (some.inconclusive == 0) != (whole.inconclusive == 0) {
+                Some(String::from_str("sleep sets differ on whether a limit ends a path"))
+            } else {
+                None
+            }
+        },
+    }
+}
+
+// The first step of an abort in the program's own files that the check never followed (`steps`).
+fn strayed(walk: &[Step], steps: &Buf<(u32, u32)>, s: &Subject) -> Option<String> with
+    Alloc,
+    Panic,
+{
+    for w in walk {
+        if steps.contains(&(w.by, w.of)) { continue };
+        let (by, of) = (s.places.get(w.by) ?? continue, s.places.get(w.of) ?? continue);
+        if s.places.is_library(w.by) || s.places.is_library(w.of) { continue };
+        let what = if w.exits { "the exit of the `with`" } else { "the guard" };
+        return Some(
+            String::from_fmt(
+                f"an abort at {s.texts.loc(by)} runs {what} at {s.texts.loc(of)}, where the check never followed it",
+            ),
+        )
+    };
+    None
+}
+
+// What of the runs of an accepted program is not as `h` says. `steps`: what the check says that its
+// aborts run.
+pub fn accepted(s: &Subject, h: &Header, steps: &Buf<(u32, u32)>) -> Option<String> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let how = Search { paths: PATHS, rarely: rarely(h), walk: true };
+    let ex = with Nowhere { explore(s.code, how) };
+    if ex.last.is_some() || ex.spent.is_some() || ex.inconclusive != 0 {
+        return Some(told(&ex, s))
+    };
+    if let Some(why) = strayed(&ex.walk, steps, s) { return Some(why) };
+    let all: Buf<String> = Buf::new();
+    for f in &ex.outcomes { all.push(f.outcome.clone()) };
+    if let Some(want) = &h.every && !all.iter().all(|o| *o == *want) {
+        return Some(String::from_fmt(f"want {want} on every path, got {joined(&all, " | ")}"))
+    };
+    if let Some(want) = &h.outcomes {
+        let same = want.len() == all.len() && want.iter().all(|w| among(&ex, w));
+        if !same {
+            return Some(
+                String::from_fmt(
+                    f"want the outcomes {joined(want, " | ")}, got {joined(&all, " | ")}",
+                ),
+            )
+        }
+    };
+    // The path nobody steers runs first.
+    if let Some(want) = &h.outcome && !all.first().is_some_and(|o| *o == *want) {
+        return Some(String::from_fmt(f"want {want}, got {joined(&all, " | ")}"))
+    };
+    if let Some(want) = &h.trace {
+        let got: Buf<String> = Buf::new();
+        for t in &first(s, how).trace { got.push(String::from_utf8_lossy(t)) };
+        if !(want.len() == got.len() && want.iter().zip(got.iter()).all(|(a, b)| *a == *b)) {
+            return Some(
+                String::from_fmt(f"want the trace {joined(want, ", ")}, got {joined(&got, ", ")}"),
+            )
+        }
+    };
+    reduced(s, how, &ex)
+}
+
+// What of the runs of a refused program is not as `h` says.
+pub fn refused(s: &Subject, h: &Header) -> Option<String> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let how = Search { paths: PATHS, rarely: rarely(h), path_fuel: LITTLE };
+    let ex = with Nowhere { explore(s.code, how) };
+    let got = if let Some((_, ran)) = &ex.last {
+        ended(&ran.end)
+    } else if ex.inconclusive == 0 || h.unchecked.is_none() {
+        String::from_str("outcome")
+    } else {
+        ended(&first(s, how).end)
+    };
+    if let Some(want) = &h.unchecked {
+        if !is_as(&got, want) {
+            return Some(String::from_fmt(f"unchecked: want {want}, got {got}"))
+        }
+    } else if got.as_bytes().starts_with(b"outside") {
+        return Some(String::from_fmt(f"unchecked: {got}"))
+    };
+    reduced(s, how, &ex)
+}

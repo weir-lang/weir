@@ -7,7 +7,7 @@ use ast::{VariantDecl, HandlerDecl, HandlerAttrs, Clause, EffectDecl, OpDecl, Ca
 use ast::{BoundExpr};
 use ast::{FnDecl, ExternDecl, ConstDecl, Require, last_fn, Recv, Policy, Dispatch, Foreign};
 use ast::{ExternLink, InlineHint, Evaluable, Store, Ty};
-use parse::{Parser, Earlier, Import, Diag, reject, once, comma_list, opt_list};
+use parse::{Earlier, Import, Parser, Reading, comma_list, once, opt_list, reject};
 use parse_ty::{kind, ty, type_params, field_param, fn_param, param, param_held};
 use parse_ty::{item_cap_param, cap_param, bound_expr, requires_clause, ensures_clause, fact_list};
 use parse_ty::{destr_from_name, placed_names, placed_type_args};
@@ -70,7 +70,7 @@ struct AttrAt {
 }
 
 // The attributes before an item or a clause, each kind at most once.
-fn attrs(p: &mut Parser) -> Buf<AttrAt> with Alloc, Panic, Diag {
+fn attrs(p: &mut Parser) -> Buf<AttrAt> with Reading {
     let out: Buf<AttrAt> = Buf::new();
     while p.is_sym(Sym::Hash) {
         let lo = p.lo();
@@ -148,7 +148,7 @@ fn misplaced_hint(p: &Parser, h: InlineHint) -> Option<String> with Alloc, Panic
     None
 }
 
-fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> StructDecl with Alloc, Panic, Diag {
+fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> StructDecl with Reading {
     let line = p.last_place();
     let name = p.decl_name("struct");
     let shown = shown_name(p);
@@ -205,7 +205,7 @@ fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> StructDecl with Allo
 }
 
 // `: forget|destruct|linear`, a struct's or enum's destruction kind.
-fn destr_decl(p: &mut Parser) -> Destr with Alloc, Panic, Diag {
+fn destr_decl(p: &mut Parser) -> Destr with Reading {
     p.expect_sym(Sym::Colon);
     let w = p.word();
     let destr = destr_from_name(w) ?? p.expected("`forget`, `destruct` or `linear`");
@@ -222,7 +222,7 @@ fn shape_attr(
     lo: usize,
     hi: usize,
     shape: Shape,
-) -> Shape with Alloc, Panic, Diag {
+) -> Shape with Reading {
     match a.as_bytes() {
         b"fix" => shape.fix = true,
         b"affine" => shape.affine = true,
@@ -243,7 +243,7 @@ fn shape_attr(
     shape
 }
 
-fn enum_decl(p: &mut Parser) -> EnumDecl with Alloc, Panic, Diag {
+fn enum_decl(p: &mut Parser) -> EnumDecl with Reading {
     let line = p.last_place();
     let name = p.decl_name("enum");
     let shown = shown_name(p);
@@ -264,7 +264,7 @@ fn enum_decl(p: &mut Parser) -> EnumDecl with Alloc, Panic, Diag {
 }
 
 // One variant of an enum: `Name as N(T, …)` or `Name as N(f: T, …)`, every field named or none.
-fn variant_decl(p: &mut Parser) -> VariantDecl with Alloc, Panic, Diag {
+fn variant_decl(p: &mut Parser) -> VariantDecl with Reading {
     let line = p.place();
     let name = p.decl_name("variant");
     let shown = shown_name(p);
@@ -288,12 +288,12 @@ fn variant_decl(p: &mut Parser) -> VariantDecl with Alloc, Panic, Diag {
 }
 
 // `as N` after a struct's, enum's or variant's name: the name the program wrote.
-fn shown_name(p: &mut Parser) -> Option<String> with Alloc, Panic, Diag {
+fn shown_name(p: &mut Parser) -> Option<String> with Reading {
     if !p.eat_kw(b"as") { return None };
     Some(p.ident())
 }
 
-fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
+fn handler_decl(p: &mut Parser) -> HandlerDecl with Reading {
     let line = p.last_place();
     let name = p.decl_name("handler");
     let tparams = type_params(p, false);
@@ -377,7 +377,7 @@ fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
 }
 
 // The inline hint before a clause, the one attribute it takes, if written.
-fn clause_hint(p: &mut Parser) -> Option<InlineHint> with Alloc, Panic, Diag {
+fn clause_hint(p: &mut Parser) -> Option<InlineHint> with Reading {
     let hint: Option<InlineHint> = None;
     for a in attrs(p).into_iter() {
         let AttrAt { attr, lo, hi } = a;
@@ -415,7 +415,7 @@ fn clause_hint(p: &mut Parser) -> Option<InlineHint> with Alloc, Panic, Diag {
 
 // `use std::m::{A, A::f as g};` lines, before every item: each binds a name to each item it
 // lists. The names are not resolved against std: each item's Core W name is the name it binds.
-fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
+fn uses(p: &mut Parser) -> Buf<Use> with Reading {
     let uses: Buf<Use> = Buf::new();
     // Imports do not rewrite names in later `use` lines.
     let binds: HashMap<String, Import> = HashMap::new();
@@ -502,7 +502,7 @@ fn core_name(module: &Buf<String>, item: &Buf<String>) -> String with Alloc, Pan
 }
 
 // The `use` lines, then the items, to the end of input.
-pub fn program(p: &mut Parser) -> Program with Alloc, Panic, Diag {
+pub fn program(p: &mut Parser) -> Program with Reading {
     let uses = uses(p);
     let items: Buf<Item> = Buf::new();
     loaded_effects(p);
@@ -638,7 +638,7 @@ enum ItemKw: forget copy {
 }
 
 // `NAME: T = e;` after `const`.
-fn const_decl(p: &mut Parser, public: Bool) -> ConstDecl with Alloc, Panic, Diag {
+fn const_decl(p: &mut Parser, public: Bool) -> ConstDecl with Reading {
     let line = p.last_place();
     let name = p.decl_name("const");
     p.expect_sym(Sym::Colon);
@@ -652,7 +652,7 @@ fn const_decl(p: &mut Parser, public: Bool) -> ConstDecl with Alloc, Panic, Diag
 }
 
 // `effect E<…> : P + Q { op* }`.
-fn effect_decl(p: &mut Parser) -> EffectDecl with Alloc, Panic, Diag {
+fn effect_decl(p: &mut Parser) -> EffectDecl with Reading {
     let line = p.last_place();
     let name = p.decl_name("effect");
     let tparams = type_params(p, true);
@@ -722,7 +722,7 @@ fn find_earlier(earlier: &Buf<Earlier>, name: &String) -> Option<Bool> {
 }
 
 // `<σ̄> E<τ̄> = H<ā>;` after `canon`.
-fn canon_decl(p: &mut Parser) -> CanonDecl with Alloc, Panic, Diag {
+fn canon_decl(p: &mut Parser) -> CanonDecl with Reading {
     let line = p.last_place();
     let tparams = type_params(p, false);
     let effect_line = p.place();
@@ -749,7 +749,7 @@ fn canon_decl(p: &mut Parser) -> CanonDecl with Alloc, Panic, Diag {
 
 // `limit NAME = BEXPR;`. A component keyword cannot name a limit: `within names …` would read
 // as the component.
-fn limit_item(p: &mut Parser) -> LimitItem with Alloc, Panic, Diag {
+fn limit_item(p: &mut Parser) -> LimitItem with Reading {
     let line = p.last_place();
     if p.is_kw(b"names") || p.is_kw(b"ground") || p.is_kw(b"edges") {
         p.expected("a limit name (not `names`, `ground` or `edges`)")
@@ -768,7 +768,7 @@ fn after_paren(p: &Parser) -> Bool with Panic {
 }
 
 // What follows `inline` in a hint: nothing, `(always)` or `(never)`.
-fn inline_arg(p: &mut Parser) -> InlineHint with Alloc, Panic, Diag {
+fn inline_arg(p: &mut Parser) -> InlineHint with Reading {
     if !p.eat_sym(Sym::LParen) { return InlineHint::Inline };
     let hint = if p.eat_kw(b"always") {
         InlineHint::Always
@@ -783,11 +783,7 @@ fn inline_arg(p: &mut Parser) -> InlineHint with Alloc, Panic, Diag {
     hint
 }
 
-fn fn_decl(p: &mut Parser, public: Bool, evaluable: Evaluable, test: Bool) -> FnDecl with
-    Alloc,
-    Panic,
-    Diag,
-{
+fn fn_decl(p: &mut Parser, public: Bool, evaluable: Evaluable, test: Bool) -> FnDecl with Reading {
     let line = p.last_place();
     let name = p.ident();
     let tparams = type_params(p, false);
@@ -826,7 +822,7 @@ fn fn_decl(p: &mut Parser, public: Bool, evaluable: Evaluable, test: Bool) -> Fn
 
 // `within B` after a function's return type, if written, and its place. One left after a type `open`
 // to a limit, which ends in a `fn` type outside parentheses, is refused: that type's own is written.
-fn fn_limit(p: &mut Parser, open: Bool) -> (Option<BoundExpr>, u32) with Alloc, Panic, Diag {
+fn fn_limit(p: &mut Parser, open: Bool) -> (Option<BoundExpr>, u32) with Reading {
     if p.is_kw(b"with") {
         p.fail_str("a function's limit is written `within B`: `with B` is its old form")
     };
@@ -842,7 +838,7 @@ fn fn_limit(p: &mut Parser, open: Bool) -> (Option<BoundExpr>, u32) with Alloc, 
 }
 
 // `link "sym"`, when it comes next.
-fn link_symbol(p: &mut Parser) -> Option<Buf<u8>> with Alloc, Panic, Diag {
+fn link_symbol(p: &mut Parser) -> Option<Buf<u8>> with Reading {
     if !p.eat_kw(b"link") { return None };
     let Tok::StrLit = p.peek() else { p.expected("symbol string after `link`") };
     let t = p.take();
@@ -850,7 +846,7 @@ fn link_symbol(p: &mut Parser) -> Option<Buf<u8>> with Alloc, Panic, Diag {
 }
 
 // `[thread] NAME: T [link "sym"];` after `static` (W-Static).
-fn static_decl(p: &mut Parser, external: Bool) -> ExternDecl with Alloc, Panic, Diag {
+fn static_decl(p: &mut Parser, external: Bool) -> ExternDecl with Reading {
     let line = p.last_place();
     let thread = !p.is_sym_at(1, Sym::Colon) && p.eat_kw(b"thread");
     let name = p.ident();
@@ -872,7 +868,7 @@ fn static_decl(p: &mut Parser, external: Bool) -> ExternDecl with Alloc, Panic, 
     }
 }
 
-fn extern_decl(p: &mut Parser) -> ExternDecl with Alloc, Panic, Diag {
+fn extern_decl(p: &mut Parser) -> ExternDecl with Reading {
     let line = p.last_place();
     let abi = match p.peek() {
         Tok::StrLit => {

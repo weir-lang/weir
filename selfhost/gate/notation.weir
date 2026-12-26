@@ -1,0 +1,110 @@
+// What only Core W writes, which nothing told to a surface programmer may show (docs/surface.md §1):
+// `free⟨_⟩`, `⊆`, region variables (`'r`, `_r`), names that elaboration made (`__v`, `Less__K`), a
+// region or an argument in brackets after a type, an effect or `fn` (`Box[r]`, `Alloc[heap]`), and
+// the byte type's `Bytes`.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphanumeric, is_ascii_digit};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+// A character past ASCII is of a word, but the four that are Core W's own.
+fn is_word(c: u8) -> Bool {
+    is_ascii_alphanumeric(c) || c == b'_' || 128 <= c
+}
+
+const SIGNS: [&[u8]; 4] = ["⟨".as_bytes(), "⟩".as_bytes(), "Δ".as_bytes(), "⊆".as_bytes()];
+
+// How many bytes of `s` from `at` on are of a word.
+fn word_at(s: &[u8], at: usize) -> usize {
+    let n = 0usize;
+    while let Some(&c) = s.get(at +% n) {
+        if !is_word(c) { break };
+        n +%= 1
+    };
+    n
+}
+
+// The word that ends before `at`.
+fn word_before(s: &[u8], at: usize) -> &[u8] with Panic {
+    let from = at;
+    while 0 < from && is_word(s[from - 1]) { from -= 1 };
+    &s[from..at]
+}
+
+// `_r`, `_r1`: a region that lowering named.
+fn is_region(w: &[u8]) -> Bool {
+    let Some(rest) = w.strip_prefix(b"_r") else { return false };
+    rest.iter().all(|c| is_ascii_digit(*c))
+}
+
+// Calls `f` with each notation of `line`, as it stands there.
+fn each_in(line: &[u8], f: fn(&[u8])) with Panic {
+    for s in SIGNS { if line.find(s).is_some() { f(s) } };
+    let i = 0usize;
+    while i < line.len() {
+        let c = line[i];
+        if c == b'\'' {
+            // In a type (`&'r T`) or quoted alone; "`f`'s" is English, and `'a'` a character.
+            let opens = i == 0 || line[i - 1] is b' ' | b'&' | b'<' | b'(' | b'[';
+            let n = word_at(line, i + 1);
+            if opens && 0 < n && line.get(i + 1 + n).copied() != Some(b'\'') {
+                f(&line[i..i + 1 + n])
+            }
+        } else if c == b'[' {
+            // A type and an effect are capitalised; a local that is indexed is not.
+            let w = word_before(line, i);
+            if w == b"fn" || w.first().is_some_and(|c| *c in b'A'..=b'Z') {
+                f(&line[i - w.len()..i + 1])
+            } else if w.is_empty() && 0 < i && line[i - 1] == b'>' {
+                f(&line[i - 1..i + 1])
+            }
+        } else if is_word(c) {
+            let n = word_at(line, i);
+            let w = &line[i..i + n];
+            // `Bytes`, but not the rule `R-Bytes`.
+            let bytes = w == b"Bytes" && (i == 0 || line[i - 1] != b'-');
+            if is_region(w) || w.find(b"__").is_some() || bytes { f(w) };
+            i += n;
+            continue
+        };
+        i += 1
+    }
+}
+
+// What may stay though Core W writes it, everywhere: R-Loan's fix names Rust's `T: 'static`.
+const ALLOWED: &[u8] = b"'static";
+
+// The first notation of Core W in `text`, told of the program `src`, which that does not itself
+// write, with the line it is on. `also`: one more that may stay.
+pub fn notation(text: &[u8], src: &[u8], also: &[u8]) -> Option<String> with Alloc, Panic {
+    let out: Option<String> = None;
+    for line in text.lines() {
+        each_in(line, |w| {
+            if out.is_some() || w == ALLOWED || w == also || src.find(w).is_some() { return };
+            out = Some(String::from_fmt(f"Core W notation `{w}` in `{line}`"))
+        });
+        if out.is_some() { break }
+    };
+    out
+}
+
+#[test]
+fn finds_what_is_core_w() with Alloc, Panic {
+    let all = |s: &[u8]| {
+        let out: Buf<u8> = Buf::new();
+        each_in(s, |w| {
+            out.extend_from_slice(w);
+            out.push(b';')
+        });
+        out
+    };
+    assert_eq(
+        all(b"a `Box[r]` of 'a and __v, v[i], 'x', `f`'s _r1"),
+        Buf::from_slice(b"Box[;'a;__v;_r1;"),
+    );
+    assert_eq(
+        all("Bytes, R-Bytes, Buf<u8>[_], free⟨_⟩".as_bytes()),
+        Buf::from_slice("⟨;⟩;Bytes;>[;".as_bytes()),
+    );
+    assert(notation(b"Cont[x]", b"Cont[x]", b"").is_none(), "what the program writes is its own")
+}

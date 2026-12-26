@@ -1,0 +1,230 @@
+// Mutation testing of a Weir program: which part of it can be broken without a case noticing. One
+// program holds every mutant of the modules chosen (mutants::schema), a plain run over the cases says
+// which mutants each reaches, and each mutant is then run on those cases alone, in process, until one
+// answers otherwise (mutants::worker, mutants::sweep).
+//
+//   weir build -O selfhost/mutants.weir -o mutants
+//   mutants build --of selfhost/check/ --but selfhost/check/say_ --words Told \
+//     selfhost/mutants/of_check.weir rt.o rt_dev.o libc.so.6 libm.so.6 --out <dir>
+//   mutants sweep <dir> --jobs 8 cases…
+//   mutants tell <dir>
+//
+// `<dir>` holds the program, `mutants` (a line each: its number, what it does, where, in which function,
+// under which rule, the text), `cases`, `reach` and `results`.
+//
+// Exit: 0, 1 where something cannot be done, 2 for a wrong command line or a program that the compiler
+// does not have the form of.
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, DeriveCommands, Opt, Options, arg, cmd, flag, from_env, opt};
+use std::string::{String, append_fmt, eprintln, println};
+use cores::{threads};
+use entry;
+use entry::{Faults, Outside, Unparsed};
+use machine::build::{Wanted, linked, object, whole};
+use machine::link::{Input};
+use machine::target::{Target};
+use many::{Many, Threaded};
+use mutants::schema::{Chosen, Mutants, mutate};
+use mutants::sweep::{Sweep, sweep};
+use mutants::tell::{tell};
+use native::options;
+use native::program::{index};
+use place::{Sources};
+use tool::exec::{OnHost};
+use tool::files::{Failure, Files, OnDisk, join, read_text, unread};
+use tool::os::{Os};
+
+struct Build {
+    // The files whose code is mutated, by how their paths start, and of those the ones that are not.
+    of: Buf<Buf<u8>>,
+    but: Buf<Buf<u8>>,
+    // The types whose values are only words.
+    words: Buf<Buf<u8>>,
+    out: Buf<u8>,
+    // Whether to leave the optimiser out.
+    quick: Bool,
+    program: Buf<u8>,
+    links: Buf<Buf<u8>>,
+}
+
+struct Tell {
+    // What a survivor's rule or function must hold.
+    only: Option<Buf<u8>>,
+    // The survivors that are known to change nothing (selfhost/mutants/check.known).
+    known: Option<Buf<u8>>,
+    dir: Buf<u8>,
+}
+
+enum Tool {
+    Build(Build),
+    Sweep(Sweep),
+    Tell(Tell),
+}
+
+impl Args for Build = DeriveArgs;
+impl Args for Tell = DeriveArgs;
+impl Args for Tool = DeriveCommands;
+
+impl Options for Build {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 7] = [
+            opt("of", "PREFIX", "mutate the files whose path starts so"),
+            opt("but", "PREFIX", "and none whose path starts so"),
+            opt("words", "TYPE", "leave alone what makes a value of this type"),
+            opt("out", "DIR", "where the program and its mutants go").short('o'),
+            flag("quick", "leave the optimiser out"),
+            arg("program", "PROGRAM", "a program that calls mutants::worker"),
+            arg("links", "FILE", "an object or a library to link it with"),
+        ];
+        &OPTS
+    }
+}
+
+impl Options for Tell {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            opt("only", "TEXT", "list the survivors of this rule, function or module"),
+            opt("known", "FILE", "count apart the survivors that FILE says change nothing"),
+            arg("dir", "DIR", "the directory of a sweep"),
+        ];
+        &OPTS
+    }
+}
+
+impl Options for Tool {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            cmd("build", "build a program with its mutants"),
+            cmd("sweep", "run each mutant on the cases that reach it"),
+            cmd("tell", "say what was caught, by module and by rule"),
+        ];
+        &OPTS
+    }
+}
+
+fn main() -> ExitCode with Os, Sys, Threads, Lock, Env, Exit, Alloc, Panic, Stdout, Stderr {
+    let tool: Tool = from_env("mutants", "which part of a program no case holds in place");
+    with OnDisk;
+    with OnHost;
+    match tool {
+        Build(b) => {
+            with Threaded(threads());
+            match built(&b) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
+            }
+        },
+        Sweep(s) => {
+            with Threaded(s.jobs);
+            if sweep(&s) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        },
+        Tell(t) => {
+            let only = if let Some(o) = &t.only { Some(&o[..]) } else { None };
+            let known = match &t.known {
+                Some(path) => match read_text(path) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        eprintln(f"mutants: {unread(path, e)}");
+                        return ExitCode::FAILURE
+                    },
+                },
+                None => Buf::new(),
+            };
+            if tell(&t.dir, only, &known) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        },
+    }
+}
+
+fn built(b: &Build) -> Result<(), ExitCode> with
+    Many,
+    Files,
+    Sys portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+    Stderr,
+    Stdout,
+{
+    let target = Target::X86_64;
+    let options = options::Options { sealed: true, ..options::Options::plain(false) };
+    let of = Wanted { target, library: false, short: !b.quick, lines: false, options };
+    let chosen = Chosen { of: b.of.clone(), but: b.but.clone(), words: b.words.clone() };
+    let (o, table, n) = {
+        with Outside("mutants");
+        with Unparsed("mutants");
+        let Some((prog, texts)) = entry::program_for("mutants", &b.program, "") else {
+            return Err(ExitCode::FAILURE)
+        };
+        let m = mutate(&mut prog, &texts, &chosen);
+        let table = listed(&m, &texts);
+        let (idx, types) = index(&mut prog, &texts);
+        let faults: usize = 0;
+        let o = with Faults("mutants", &mut faults) { object(&idx, types, &texts, &of) };
+        if faults != 0 { return Err(ExitCode { code: 3 }) };
+        Ok((o, table, m.all.len()))
+    }?;
+    if let Err(e) = make_dirs(&b.out) {
+        eprintln(f"mutants: cannot make `{b.out}`: {Failure(e)}");
+        return Err(ExitCode::FAILURE)
+    };
+    let read: Buf<Buf<u8>> = Buf::new();
+    for path in &b.links {
+        let Some(l) = whole(path) else {
+            eprintln(f"mutants: cannot read `{path}`");
+            return Err(ExitCode::FAILURE)
+        };
+        read.push(l)
+    };
+    let files: Buf<Input> = Buf::new();
+    files.push(Input { name: b"the program", bytes: &o });
+    for path in &b.links, l in &read { files.push(Input { name: &path[..], bytes: l }) };
+    let made = match linked(target, &files) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln(f"mutants: {e}");
+            return Err(ExitCode::FAILURE)
+        },
+    };
+    // The file system's interface would write only beneath what the command line names.
+    let to = join(&b.out, b"program");
+    if let Err(e) = write_file(&to, &made).and_then(|_| set_mode(&to, 0o755)) {
+        eprintln(f"mutants: cannot write `{to}`: {Failure(e)}");
+        return Err(ExitCode::FAILURE)
+    };
+    if let Err(e) = write_file(&join(&b.out, b"mutants"), &table) {
+        eprintln(f"mutants: cannot write `{b.out}/mutants`: {Failure(e)}");
+        return Err(ExitCode::FAILURE)
+    };
+    println(f"{n} mutants");
+    Ok(())
+}
+
+// The mutants, a line each.
+fn listed(m: &Mutants, texts: &Sources) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for x in &m.all, n in 1.. {
+        let of = texts.at(x.at.file);
+        let text = &of.text[x.at.lo..x.at.hi.max(x.at.lo)];
+        let line = text.lines().next() ?? b"";
+        let line = &line[..line.len().min(90)];
+        let at = texts.loc(x.at);
+        let rule = rule_of(&of.text[..x.at.lo]);
+        append_fmt(
+            &mut out,
+            f"{n}\t{x.what.name()}\t{of.name}:{at.line}:{at.col}\t{m.units[x.unit]}\t{rule}\t{String::from_utf8_lossy(line)}\n",
+        )
+    };
+    out
+}
+
+// The rule that the text before a mutant names last, in the comment of its function or of its module.
+fn rule_of(before: &[u8]) -> &[u8] {
+    let rest = before;
+    while let Some(at) = rest.rfind(b"R-") {
+        let (name, n) = (&rest[at..], 2usize);
+        while n < name.len() && name[n] | 0x20 in b'a'..=b'z' { n += 1 };
+        if 4 < n && n <= name.len() { return &name[..n] };
+        rest = &rest[..at]
+    };
+    b"-"
+}

@@ -4,15 +4,47 @@
 //
 // A refusal ends the work it is met in, so it is an effect and no signature carries it; the entry
 // decides what a refused program becomes (selfhost/weirc.weir).
-use std::string::{Display, String, render};
+use std::buf::{Buf};
+use std::string::{Display, Fmt, String, put_utf8_lossy, render};
 use place::{Shown};
 
 pub effect Refuse {
     // `what` is not translated, met in the item `unit` (its Core W name, or empty where none is
-    // being read). The handler reads both before it answers.
-    fn outside(what: &[u8], unit: &[u8]);
+    // being read). The handler reads both before it answers. `fallible`: one that keeps them allocates.
+    fallible fn outside(what: &[u8], unit: &[u8]);
     // Ends the work the refusal was met in.
     raise fn stop() -> !;
+}
+
+/// What code takes that may meet a program it does not know.
+pub row Refusing = Alloc, Panic, Refuse;
+
+// What was refused, and the item it was met in.
+pub struct Refusal {
+    pub what: Buf<u8>,
+    pub unit: Buf<u8>,
+}
+
+impl Display for Refusal {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(&self.what);
+        if self.unit.is_empty() { return };
+        " in `".fmt();
+        put_utf8_lossy(&self.unit);
+        "`".fmt()
+    }
+}
+
+// Keeps what is refused, and answers `false` for work that ends there. The elaborator and the checker
+// are compiled once for each handler they run under, so who asks them for something keeps it by this
+// one, and says after what it makes of it.
+pub handler Refusals(to: &mut Buf<Refusal>) for Refuse -> Bool with Alloc {
+    fn outside(what, unit) {
+        self.to.push(Refusal { what: Buf::from_slice(what), unit: Buf::from_slice(unit) })
+    }
+    fn stop() {
+        false
+    }
 }
 
 // Refuses `what`, met in `unit`.

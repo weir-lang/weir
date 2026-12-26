@@ -1,0 +1,100 @@
+// The cases of tests/cases/, each a few command lines and what `weir` answers them (gate/cases.weir):
+// prints the first difference of each that fails, and how many pass.
+//
+//   just selfhost-build selfhost/cases.weir /tmp/cases && /tmp/cases --weir <a weir> [words of names…]
+//
+// It is run at the root of the repository. Exit: 0 when all pass, 1 when one does not.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::cli::{Args, DeriveArgs, Opt, Options, arg, flag, from_env, opt};
+use std::string::{String, eprintln, println};
+use cores::{threads};
+use gate::cases::{Bed, blessed, judge};
+use gate::child::{Processes};
+use many::{Threaded, each};
+use tool::files::{Entry, Files, Kind, OnDisk, join};
+use tool::os::{Os};
+
+struct Asked {
+    weir: Buf<u8>,
+    jobs: Option<usize>,
+    bless: Bool,
+    names: Buf<Buf<u8>>,
+}
+
+impl Args for Asked = DeriveArgs;
+
+impl Options for Asked {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            opt("weir", "FILE", "the `weir` the cases are about"),
+            opt("jobs", "N", "run N cases at once"),
+            flag("bless", "write what it answers into the cases that fail"),
+            arg("names", "NAME", "judge the cases whose path holds NAME"),
+        ];
+        &OPTS
+    }
+}
+
+// Appends the cases in `dir`, by name.
+fn found(dir: &[u8], to: &mut Buf<Buf<u8>>) with Files, Alloc {
+    let entries: Buf<Entry> = Buf::new();
+    if list_dir(dir, &mut entries).is_err() { return };
+    for e in &entries {
+        let at = join(dir, &e.name);
+        if e.kind is Kind::Dir {
+            found(&at, to)
+        } else if at.as_bytes().ends_with(b".case") {
+            to.push(at)
+        }
+    }
+}
+
+fn main() -> ExitCode with Exit, Env, Os, Processes, Threads, Lock, Alloc, Panic, Stdout, Stderr {
+    with OnDisk;
+    let asked: Asked = from_env("cases", "judge the command lines of tests/cases/");
+    let root = real_path(b".").expect("the working directory has a name");
+    let bed = Bed {
+        weir: match real_path(&asked.weir) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln(f"cases: {asked.weir}: {e}");
+                return ExitCode::from(2)
+            },
+        },
+        cache: join(&root, b"target/cases"),
+        root,
+    };
+    let all: Buf<Buf<u8>> = Buf::new();
+    found(b"tests/cases", &mut all);
+    let names = &asked.names;
+    if !names.is_empty() { all.retain(|p| names.iter().any(|n| contains(p, n))) };
+    let bless = asked.bless;
+    with Threaded(asked.jobs ?? threads());
+    let faults = each(all.len(), |i| {
+        let path = &all[i];
+        let text: Buf<u8> = Buf::new();
+        if let Err(e) = read_file(path, &mut text) {
+            return Some(String::from_fmt(f"{path}: {e}"))
+        };
+        let fault = judge(&bed, path, &text)?;
+        if bless {
+            match blessed(&bed, path, &text) {
+                Ok(now) => {
+                    let _ = replace_file(path, &now);
+                },
+                Err(why) => return Some(why),
+            }
+        };
+        Some(fault)
+    });
+    let failed = 0usize;
+    for f in &faults {
+        if let Some(why) = f {
+            failed += 1;
+            println(f"{why}")
+        }
+    };
+    println(f"{all.len() -| failed} of {all.len()} cases pass");
+    if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

@@ -1,0 +1,56 @@
+// What a case comes to where the toolchain does not take it, and how what is told of one is held to
+// what its header says.
+use std::buf::{Buf};
+use std::string::{String, append_fmt, joined};
+use gate::header::{Pair};
+use refuse::{Refuse};
+
+// What the checker does not judge fails the case: nothing says that it would have found nothing.
+pub handler Unjudged(mut to: &mut Option<String>) for Refuse -> Bool with Alloc {
+    fn outside(what, unit) {
+        if self.to.is_none() {
+            *self.to = Some(String::from_fmt(f"not judged: {what} in `{unit}`"))
+        }
+    }
+    fn stop() {
+        true
+    }
+}
+
+// What is thrown out of a case, which fails it alone.
+pub handler Broken for Panic -> Option<String> with Alloc {
+    fn panic(m) {
+        Some(String::from_fmt(f"the toolchain panics: {m}"))
+    }
+}
+
+// The interpreter cannot be left by a panic: one ends the gate, and says of which case.
+pub handler Dies(of: &[u8]): shared cross for Panic with Fatal, Stderr {
+    terminal fn panic(m) {
+        Stderr.write_bytes(self.of);
+        Stderr.write(": the interpreter panics\n");
+        fatal(m)
+    }
+}
+
+// The lines of `want` and `got`, each sorted, that the other has not, and what was said at the first
+// that nobody wanted.
+pub fn differ(want: &Buf<Pair>, got: &Buf<(Pair, String)>) -> Option<String> with Alloc {
+    let (missing, extra): (Buf<Pair>, Buf<Pair>) = (Buf::new(), Buf::new());
+    for w in want { if !got.iter().any(|g| g.0 == *w) { missing.push(w.clone()) } };
+    let said: Option<&String> = None;
+    for (g, text) in got {
+        if want.contains(g) || extra.contains(g) { continue };
+        if said.is_none() { said = Some(text) };
+        extra.push(g.clone())
+    };
+    if missing.is_empty() && extra.is_empty() { return None };
+    let out: Buf<u8> = Buf::new();
+    if !missing.is_empty() { append_fmt(&mut out, f"missing: {joined(&missing, ", ")}") };
+    if !extra.is_empty() {
+        if !missing.is_empty() { out.extend_from_str("; ") };
+        append_fmt(&mut out, f"unexpected: {joined(&extra, ", ")}");
+        if let Some(t) = said { append_fmt(&mut out, f" ({t})") }
+    };
+    Some(String::from_utf8_lossy(&out))
+}

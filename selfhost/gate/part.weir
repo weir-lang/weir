@@ -1,0 +1,52 @@
+// A part of the gate: which of its cases it runs, and whom it tells what became of them.
+use std::buf::{Buf};
+use std::string::{String};
+use tool::files::{Entry, Files, Kind, join};
+
+pub struct Chosen {
+    // The case's name holds one of these; none: every case.
+    pub patterns: Buf<Buf<u8>>,
+    // The files changed since a commit, where the gate is asked for them alone.
+    pub since: Option<Buf<Buf<u8>>>,
+    // One case in so many.
+    pub sample: usize = 1,
+}
+
+impl Chosen {
+    // Whether the case in the file `name` is wanted.
+    pub fn takes(&self, name: &[u8]) -> Bool {
+        let named = self.patterns.is_empty()
+            || self.patterns.iter().any(|p| name.find(p.as_bytes()).is_some());
+        named && self.since.as_ref().is_none_or(|all| all.iter().any(|f| f.as_bytes() == name))
+    }
+
+    // Those of `all` that are wanted.
+    pub fn of(&self, all: Buf<Buf<u8>>) -> Buf<Buf<u8>> with Free {
+        all.retain(|name| self.takes(name));
+        let n = 0usize;
+        all.retain(|_| {
+            n +%= 1;
+            self.sample < 2 || (n -% 1) % self.sample == 0
+        });
+        all
+    }
+}
+
+// What a part says of its cases, in their order, from the thread that asked for the part.
+pub effect Judge {
+    fn passed(n: usize);
+    // The case in `file` fails: at line `line` of it, where that is not 0.
+    fn failed(file: &[u8], line: u32, why: &String);
+    // `n` cases are not run.
+    fn skipped(n: usize, why: Str);
+}
+
+// The files of directory `dir` whose names end in `end`, sorted, each as `dir/name`.
+pub fn files_in(dir: &[u8], end: &[u8]) -> Buf<Buf<u8>> with Files, Alloc {
+    let (names, out): (Buf<Entry>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    if list_dir(dir, &mut names).is_err() { return out };
+    for e in &names {
+        if e.kind is Kind::File && e.name.as_bytes().ends_with(end) { out.push(join(dir, &e.name)) }
+    };
+    out
+}

@@ -1,0 +1,416 @@
+// The programs the gate runs, from many threads at once: each in a directory of its own choice, its
+// input, output and errors through pipes, and killed where it does not end in the time it has.
+//
+// `Processes` is what of the C library that takes; the root installs `Libc` around a `main` that names
+// it.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::cmp::{DeriveEq, Eq};
+use std::error::{ErrorKind};
+use std::raw::{ptr_null, ptr_read, slice_ptr};
+use std::string::{Display, Fmt, String};
+
+pub struct Command {
+    // The program, found on `PATH` where its name has no `/`, and its arguments.
+    pub words: Buf<Buf<u8>>,
+    // All its environment: nothing of this process's reaches it by itself.
+    pub vars: Buf<(Buf<u8>, Buf<u8>)>,
+    // Where it works; empty: where this process does.
+    pub dir: Buf<u8>,
+    pub input: Buf<u8>,
+    // The most descriptors it may have.
+    pub files: Option<u32>,
+    // Whether nobody reads its output.
+    pub no_out: Bool,
+}
+
+impl Command {
+    pub fn new(program: &[u8]) -> Command with Alloc {
+        let c = Command {
+            words: Buf::new(),
+            vars: Buf::new(),
+            dir: Buf::new(),
+            input: Buf::new(),
+            files: None,
+            no_out: false,
+        };
+        c.arg(program);
+        c
+    }
+
+    pub fn arg(&mut self, a: &[u8]) with Alloc {
+        self.words.push(Buf::from_slice(a))
+    }
+
+    pub fn var(&mut self, name: Str, value: &[u8]) with Alloc {
+        self.vars.push((Buf::from_slice(name.as_bytes()), Buf::from_slice(value)))
+    }
+}
+
+pub enum End: forget copy {
+    Exit(u8),
+    Signal(u8),
+    // It was killed, its time being over.
+    Late,
+}
+
+impl Eq for End = DeriveEq;
+
+impl Display for End {
+    fn fmt(&self) with Fmt {
+        match *self {
+            End::Exit(n) => f"exit {n}".fmt(),
+            End::Signal(n) => f"signal {n}".fmt(),
+            Late => "no end in its time".fmt(),
+        }
+    }
+}
+
+pub struct Ran {
+    pub end: End,
+    pub out: Buf<u8>,
+    pub err: Buf<u8>,
+}
+
+// A program started: its number, and this side's ends of its pipes, below 0 once closed.
+struct Pipes: forget copy {
+    process: i32,
+    input: i32,
+    out: i32,
+    err: i32,
+}
+
+pub effect Processes {
+    // Starts `args[0]`, whose strings, as those of `env`, are end to end, in `dir`, a NUL after it, or
+    // here where that is empty.
+    fn begin(args: &[u8], env: &[u8], dir: &[u8], no_out: Bool) -> Result<Pipes, ErrorKind>;
+    // Waits `ms` at most for one of `fds` to be read or, of the first, written; which may be.
+    fn await_any(fds: [i32; 3], ms: u64) -> [Bool; 3];
+    // How many bytes; 0 at the end.
+    fn take(fd: i32, to: &mut [u8]) -> usize;
+    // How many bytes; `None` where nobody reads them.
+    fn give(fd: i32, b: &[u8]) -> Option<usize>;
+    fn shut(fd: i32);
+    fn signals(process: i32, n: i32);
+    // The wait status of `process` once it ended.
+    fn ended(process: i32, waits: Bool) -> Option<i32>;
+    // Milliseconds of a clock that never goes back.
+    fn clock() -> u64;
+}
+
+pub struct Child: linear {
+    of: Pipes,
+    input: Buf<u8>,
+    given: usize,
+    out: Buf<u8>,
+    err: Buf<u8>,
+}
+
+fn add(to: &mut Buf<u8>, text: &[u8]) with Alloc {
+    to.extend_from_slice(text);
+    to.push(0)
+}
+
+pub fn start(c: &Command) -> Result<Child, ErrorKind> with Processes, Alloc {
+    let args: Buf<u8> = Buf::new();
+    if let Some(n) = c.files {
+        for w in ["sh", "-c", "ulimit -n \"$0\" && exec \"$@\""] { add(&mut args, w.as_bytes()) };
+        add(&mut args, String::from_fmt(f"{n}").as_bytes())
+    };
+    for w in &c.words { add(&mut args, w) };
+    let env: Buf<u8> = Buf::new();
+    for (name, value) in &c.vars {
+        env.extend_from_slice(name);
+        env.push(b'=');
+        add(&mut env, value)
+    };
+    let dir: Buf<u8> = Buf::new();
+    if !c.dir.is_empty() { add(&mut dir, &c.dir) };
+    let of = begin(&args, &env, &dir, c.no_out)?;
+    let child = Child { of, input: c.input.clone(), given: 0, out: Buf::new(), err: Buf::new() };
+    if child.input.is_empty() { shut_one(&mut child.of.input) };
+    Ok(child)
+}
+
+fn shut_one(fd: &mut i32) with Processes {
+    if 0 <= *fd { shut(*fd) };
+    *fd = -1
+}
+
+const CHUNK: usize = 65536;
+
+// Appends what may be read now; whether it is over.
+fn drained(fd: i32, to: &mut Buf<u8>) -> Bool with Processes, Alloc {
+    let at = to.len();
+    let n = take(fd, to.extend_zeroed(CHUNK));
+    to.truncate(at +| n);
+    n == 0
+}
+
+impl Child {
+    // Passes on what there is, waiting for some until `by`; false where it is late, or both its output
+    // and its errors are over.
+    fn turns(&mut self, by: u64) -> Bool with Processes, Alloc {
+        if self.of.out < 0 && self.of.err < 0 { return false };
+        let now = clock();
+        if by <= now { return false };
+        let [input, out, err] = await_any([self.of.input, self.of.out, self.of.err], by -% now);
+        if input {
+            let n = if self.given <= self.input.len() {
+                give(self.of.input, &self.input[self.given..])
+            } else {
+                None
+            };
+            self.given +|= n ?? self.input.len();
+            if self.input.len() <= self.given { shut_one(&mut self.of.input) }
+        };
+        if out && drained(self.of.out, &mut self.out) { shut_one(&mut self.of.out) };
+        if err && drained(self.of.err, &mut self.err) { shut_one(&mut self.of.err) };
+        true
+    }
+
+    // Whether its output or its errors hold `text` within `ms`.
+    pub fn until(&mut self, text: &[u8], ms: u64) -> Bool with Processes, Alloc {
+        let by = clock() +| ms;
+        loop {
+            if contains(&self.out, text) || contains(&self.err, text) { return true };
+            if !self.turns(by) { return false }
+        }
+    }
+
+    pub fn signal(&self, n: i32) with Processes {
+        signals(self.of.process, n)
+    }
+
+    pub fn process(&self) -> i32 {
+        self.of.process
+    }
+
+    // How it ends, within `ms`, and all it wrote.
+    pub fn finish(self, ms: u64) -> Ran with Processes, Alloc {alloc: tail} {
+        let by = clock() +| ms;
+        while self.turns(by) {};
+        let quiet = self.of.out < 0 && self.of.err < 0;
+        // One that closed both may go on; the wait for its end grows up to a few milliseconds.
+        let status = ended(self.of.process, false);
+        let pause = 1u64;
+        while status.is_none() && quiet && clock() < by {
+            rest(pause);
+            pause = (pause *| 2).min(8);
+            status = ended(self.of.process, false)
+        };
+        let late = status.is_none();
+        if late { signals(self.of.process, 9) };
+        let status = status ?? ended(self.of.process, true) ?? 0;
+        let Child { of: Pipes { input, out: o, err: e, .. }, out, err, .. } = self;
+        for fd in [input, o, e] { if 0 <= fd { shut(fd) } };
+        let signal = (status & 127).wrap::<u8>();
+        let end = if late {
+            End::Late
+        } else if signal == 0 {
+            End::Exit((status >> 8 & 255).wrap::<u8>())
+        } else {
+            End::Signal(signal)
+        };
+        Ran { end, out, err }
+    }
+}
+
+// Waits.
+pub fn rest(ms: u64) with Processes {
+    await_any([-1, -1, -1], ms);
+}
+
+// Runs `c` to its end, or for `ms`.
+pub fn run(c: &Command, ms: u64) -> Result<Ran, ErrorKind> with Processes, Alloc {alloc: tail} {
+    Ok(start(c)?.finish(ms))
+}
+
+extern "C" fn c_errno() -> Ptr<i32> in foreign with {block} link "__errno_location";
+
+extern "C" fn c_pipe(to: &mut [i32; 2], flags: i32) -> i32 with {block} link "pipe2";
+
+extern "C" fn c_fcntl(fd: i32, what: i32, arg: i64) -> i32 with {block} link "fcntl";
+
+extern "C" fn c_read(fd: i32, b: &mut [u8]) -> isize with {block} link "read";
+
+extern "C" fn c_write(fd: i32, b: &[u8]) -> isize with {block} link "write";
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+extern "C" fn c_poll(fds: &mut [u64; 3], n: usize, ms: i32) -> i32 with {block} link "poll";
+
+extern "C" fn c_kill(process: i32, signal: i32) -> i32 with {block} link "kill";
+
+extern "C" fn c_clock(which: i32, to: &mut [i64; 2]) -> i32 with {block} link "clock_gettime";
+
+extern "C" fn c_waitpid(
+    pid: i32,
+    status: &mut i32,
+    options: i32,
+) -> i32 with {block} link "waitpid";
+
+extern "C" fn c_actions_init(
+    a: &mut [u64; 16],
+) -> i32 with {block} link "posix_spawn_file_actions_init";
+
+extern "C" fn c_actions_dup(
+    a: &mut [u64; 16],
+    fd: i32,
+    to: i32,
+) -> i32 with {block} link "posix_spawn_file_actions_adddup2";
+
+extern "C" fn c_actions_enter(
+    a: &mut [u64; 16],
+    path: &u8,
+) -> i32 with {block} link "posix_spawn_file_actions_addchdir_np";
+
+extern "C" fn c_actions_end(
+    a: &mut [u64; 16],
+) -> i32 with {block} link "posix_spawn_file_actions_destroy";
+
+extern "C" fn c_attributes_init(a: &mut [u64; 42]) -> i32 with {block} link "posix_spawnattr_init";
+
+extern "C" fn c_attributes_flags(
+    a: &mut [u64; 42],
+    flags: i16,
+) -> i32 with {block} link "posix_spawnattr_setflags";
+
+extern "C" fn c_attributes_defaults(
+    a: &mut [u64; 42],
+    signals: &[u64; 16],
+) -> i32 with {block} link "posix_spawnattr_setsigdefault";
+
+extern "C" fn c_spawn(
+    pid: &mut i32,
+    file: &u8,
+    actions: &[u64; 16],
+    attributes: &[u64; 42],
+    args: &Ptr<u8> in foreign,
+    env: &Ptr<u8> in foreign,
+) -> i32 with {block} link "posix_spawnp";
+
+// Linux's.
+const O_CLOEXEC: i32 = 0x8_0000;
+const O_NONBLOCK: i64 = 0x800;
+const F_SETFL: i32 = 4;
+const SIGPIPE: u64 = 13;
+const SETSIGDEF: i16 = 4;
+const EINTR: i32 = 4;
+const EAGAIN: i32 = 11;
+const POLLIN: u64 = 1;
+const POLLOUT: u64 = 4;
+const WNOHANG: i32 = 1;
+const MONOTONIC: i32 = 1;
+
+// The start of each string of `text`, then a null, as `argv` and `envp` are.
+fn starts(text: &[u8]) -> Buf<Ptr<u8> in foreign> with Alloc {
+    let out: Buf<Ptr<u8> in foreign> = Buf::new();
+    let rest = text;
+    while let Some((s, after)) = rest.split_once(0) {
+        // SAFETY: the callee reads each up to the NUL after it, which `text` has.
+        out.push(unsafe { slice_ptr(s) });
+        rest = after
+    };
+    out.push(ptr_null());
+    out
+}
+
+// What `poll` reads of `fd`: its number, what is asked of it, and room for the answer.
+fn asked(fd: i32, what: u64) -> u64 {
+    u64::from(fd.wrap::<u32>()) | what << 32
+}
+
+handler Libc: link shared for Processes with Alloc portable {
+    fn begin(args, env, dir, no_out) {
+        let (argv, envp) = (starts(args), starts(env));
+        let ([file, ..], [a, ..], [e, ..]) = (args, &argv[..], &envp[..]) else {
+            return Err(NotFound)
+        };
+        let pipes: [[i32; 2]; 3] = [[-1; 2]; 3];
+        for p in &mut pipes {
+            // SAFETY: errno is the thread's own.
+            if c_pipe(p, O_CLOEXEC) < 0 { return Err(failure(unsafe { ptr_read(c_errno()) })) }
+        }
+        let [[from, input], [out, to], [err, told]] = pipes;
+        c_fcntl(input, F_SETFL, O_NONBLOCK);
+        let actions = [0u64; 16];
+        c_actions_init(&mut actions);
+        c_actions_dup(&mut actions, from, 0);
+        if no_out {
+            c_close(out);
+            out = -1
+        };
+        c_actions_dup(&mut actions, to, 1);
+        c_actions_dup(&mut actions, told, 2);
+        if let [first, ..] = dir {
+            c_actions_enter(&mut actions, first);
+        };
+        // This process has the signal of a broken pipe ignored, which a new one would inherit.
+        let attributes = [0u64; 42];
+        let signals = [0u64; 16];
+        signals[0] = 1 << SIGPIPE - 1;
+        c_attributes_init(&mut attributes);
+        c_attributes_flags(&mut attributes, SETSIGDEF);
+        c_attributes_defaults(&mut attributes, &signals);
+        let process = 0i32;
+        // Its failure is its result, not `errno`.
+        let failed = c_spawn(&mut process, file, &actions, &attributes, a, e);
+        c_actions_end(&mut actions);
+        for fd in [from, to, told] {
+            c_close(fd);
+        }
+        if failed == 0 { return Ok(Pipes { process, input, out, err }) };
+        for fd in [input, out, err] {
+            if 0 <= fd {
+                c_close(fd);
+            }
+        }
+        Err(failure(failed))
+    }
+    fn await_any(fds, ms) {
+        let [input, out, err] = fds;
+        let all = [asked(input, POLLOUT), asked(out, POLLIN), asked(err, POLLIN)];
+        // One that a signal ends is asked again by whoever waits.
+        if c_poll(&mut all, 3, i32::try_from(ms) ?? i32::MAX) <= 0 { return [false; 3] };
+        [all[0] >> 48 != 0, all[1] >> 48 != 0, all[2] >> 48 != 0]
+    }
+    fn take(fd, to) {
+        loop {
+            let n = c_read(fd, &mut *to);
+            if let Some(n) = usize::try_from(n) { return n };
+            // SAFETY: errno is the thread's own.
+            if unsafe { ptr_read(c_errno()) } != EINTR { return 0 }
+        }
+    }
+    fn give(fd, b) {
+        let n = c_write(fd, b);
+        if let Some(n) = usize::try_from(n) { return Some(n) };
+        // SAFETY: errno is the thread's own.
+        if unsafe { ptr_read(c_errno()) } is EINTR | EAGAIN { Some(0) } else { None }
+    }
+    fn shut(fd) {
+        c_close(fd);
+    }
+    fn signals(process, n) {
+        c_kill(process, n);
+    }
+    fn ended(process, waits) {
+        let status = 0i32;
+        loop {
+            let r = c_waitpid(process, &mut status, if waits { 0 } else { WNOHANG });
+            if r == process { return Some(status) };
+            // SAFETY: errno is the thread's own.
+            if 0 <= r || unsafe { ptr_read(c_errno()) } != EINTR { return None }
+        }
+    }
+    fn clock() {
+        let t = [0i64; 2];
+        c_clock(MONOTONIC, &mut t);
+        (t[0] *% 1000 +% t[1] / 1_000_000).wrap::<u64>()
+    }
+}
+
+fn failure(errno: i32) -> ErrorKind {
+    ErrorKind::from_errno(Int::from(errno))
+}

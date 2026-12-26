@@ -19,8 +19,8 @@ Each begins with how it is built and run. `just selfhost-build selfhost/<name>.w
 | `run.weir` | the interpreter over a `.w` file |
 | `fmt.weir`, `lsp.weir` | the formatter and the language server alone |
 | `play.weir` | what the browser playground asks |
-| `pack.weir` | puts `weir` and the files it reads into one file |
 | `tests.weir` | every `#[test]` of the package |
+| `mutants.weir` | breaks one place of chosen modules at a time, and says which of them no case notices (`mutants/`) |
 | `roundtrip.weir`, `builtins.weir`, `encodings.weir`, `shown.weir` | print what one of the suites compares |
 
 ## What the parts share

@@ -1,0 +1,177 @@
+// The corpus of Core W (tests/corpus/README.md): the checker must find in each case of `reject/`
+// exactly what its `ERROR`s say, and nothing in one of `accept/`; then the case runs, and its runs
+// must end as its header says (gate/runs.weir).
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Program};
+use check::items::{rooted};
+use check::program::{follow};
+use check::report::{Found, Kept, Told};
+use elab::cx;
+use elab::heads::{Heads, bodies_kept, heads};
+use elab::load::{Source};
+use elab::lose::{Every};
+use front::{placed};
+use gate::header::{Header, Pair, header};
+use gate::verdict::{Broken, Dies, Unjudged, differ};
+use gate::part::{Chosen, Judge, files_in};
+use gate::runs::{Subject, accepted, refused};
+use gate::shelf::{Shelf, Shelved};
+use interp::compile::{compile};
+use interp::trees::{Trees};
+use many::{Alone, Many, each};
+use parse::{Diag};
+use place::{Sources};
+use rounds;
+use tool::files::{Files, read_text};
+
+// Where a text stops being a program, and why.
+handler Unparsed(mut to: &mut Option<(u32, String)>) for Diag -> Option<Program> with Alloc {
+    tail fn error(lo, _hi, msg) {
+        *self.to = Some((u32::try_from(lo) ?? 0, String::from_utf8_lossy(msg)))
+    }
+    fn stop() {
+        None
+    }
+}
+
+// What the checker finds in `prog`, `steps` what the aborts it followed run, `gap` what it does not judge.
+fn checked(
+    name: &[u8],
+    prog: &mut Program,
+    texts: &Sources,
+    steps: &mut Buf<(u32, u32)>,
+    gap: &mut Option<String>,
+) -> Buf<Found> with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Fatal,
+    Stderr,
+{
+    let found: Buf<Found> = Buf::new();
+    {
+        with Unjudged(gap);
+        with Every;
+        let std = if prog.uses.is_empty() {
+            Heads::none()
+        } else {
+            heads(&mut cx::Cx::new(), &prog.uses)
+        };
+        found = rounds::judged(
+            prog,
+            &mut std,
+            &rounds::library(texts),
+            |p, lines| {
+                with Dies(name);
+                rounds::ran(p, lines, |p| {
+                    bodies_kept(&mut cx::Cx::new(), &p.uses, &mut Buf::new())
+                })
+            },
+            |p, std, e| { *steps = follow(p, std, e) },
+        );
+        with Kept(&mut found, 0, false) { rooted(prog) };
+        true
+    };
+    found
+}
+
+// What std has that the `use` lines of `prog` reach, bodies and all.
+fn library(prog: &Program) -> Heads with Source, Many, Lock portable, Alloc portable, Panic {
+    if prog.uses.is_empty() { return Heads::none() };
+    with Every;
+    bodies_kept(&mut cx::Cx::new(), &prog.uses, &mut Buf::new())
+}
+
+// What of the case of text `text` is not as its header says.
+pub fn judge(name: &[u8], text: &[u8], accept: Bool, std: &Shelf) -> Option<String> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let h = match header(text) {
+        Ok(h) => h,
+        Err(why) => return Some(why),
+    };
+    if let Some(why) = h.misplaced(accept) { return Some(String::from_str(why)) };
+    if !h.warnings.is_empty() { return Some(String::from_str("Core W has no warnings")) };
+    let texts = Sources::new();
+    texts.add(String::from_str("case.w"), Buf::from_slice(text), false);
+    let wrong: Option<(u32, String)> = None;
+    let read = with Unparsed(&mut wrong) { Some(placed(text, 0)) };
+    let Some(prog) = read else {
+        let (at, why) = wrong ?? (0, String::new());
+        let line = texts.at(0).loc(at).line;
+        if h.parse == Some(line) { return None };
+        return Some(String::from_fmt(f"it does not parse at line {line}: {why}"))
+    };
+    if let Some(line) = h.parse {
+        return Some(String::from_fmt(f"it parses; want an error at line {line}"))
+    };
+    with Alone;
+    with Shelved(std);
+    compared(name, prog, &texts, &h, accept)
+}
+
+// What the check of `prog` and its runs come to that is not as `h` says.
+fn compared(
+    name: &[u8],
+    prog: Program,
+    texts: &Sources,
+    h: &Header,
+    accept: Bool,
+) -> Option<String> with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let gap: Option<String> = None;
+    let steps: Buf<(u32, u32)> = Buf::new();
+    let found = checked(name, &mut prog, texts, &mut steps, &mut gap);
+    let got: Buf<(Pair, String)> = Buf::new();
+    for Found { rule, at, told: Told { text, .. }, .. } in found.into_iter() {
+        let line = match prog.places.get(at) {
+            Some(p) if p.file == 0 => texts.loc(p).line,
+            _ => 0,
+        };
+        got.push((Pair { line, rule: String::from_str(rule.name()) }, text))
+    };
+    if let Some(why) = differ(&h.errors, &got) { return Some(why) };
+    if gap.is_some() { return gap };
+    let std = library(&prog);
+    with Dies(name);
+    let trees = Trees::new(std, prog);
+    let code = compile(&mut trees);
+    let s = Subject { code: &code, places: &trees.prog.places, texts };
+    if accept { accepted(&s, h, &steps) } else { refused(&s, h) }
+}
+
+pub fn corpus(of: &Chosen, std: &Shelf) with
+    Judge,
+    Files,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let names = files_in(b"tests/corpus/accept", b".w");
+    names.append(&mut files_in(b"tests/corpus/reject", b".w"));
+    let names = of.of(names);
+    let texts: Buf<Buf<u8>> = Buf::with_capacity(names.len());
+    for n in &names { texts.push(read_text(n).ok() ?? Buf::new()) };
+    let all = each(names.len(), |i| {
+        with Broken;
+        judge(&names[i], &texts[i], names[i].as_bytes().starts_with(b"tests/corpus/accept"), std)
+    });
+    for why in &all, n in &names { if let Some(w) = why { failed(n, 0, w) } else { passed(1) } }
+}

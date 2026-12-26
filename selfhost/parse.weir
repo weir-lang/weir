@@ -38,6 +38,9 @@ pub effect Diag {
     raise fn stop() -> !;
 }
 
+/// What reading a construct takes.
+pub row Reading = Alloc, Panic, Diag;
+
 // Reports `msg` at bytes `lo..hi` and stops.
 pub fn reject(lo: usize, hi: usize, msg: String) -> ! with Alloc, Diag {
     error(lo, hi, msg.as_bytes());
@@ -45,7 +48,7 @@ pub fn reject(lo: usize, hi: usize, msg: String) -> ! with Alloc, Diag {
 }
 
 // The tokens of `src` in `out`, ending in `Eof`; a source that does not lex is rejected.
-pub fn tokens(src: &[u8], out: &mut Buf<Token>) with Alloc, Panic, Diag {
+pub fn tokens(src: &[u8], out: &mut Buf<Token>) with Reading {
     if let Err(e) = lex(src, out) {
         let LexError { lo, hi, msg } = e;
         reject(lo, hi, msg)
@@ -307,7 +310,7 @@ impl Parser {
     }
 
     // Rejects the source at the current token: `msg`.
-    pub fn fail(&self, msg: String) -> ! with Alloc, Panic, Diag {
+    pub fn fail(&self, msg: String) -> ! with Reading {
         reject(self.lo(), self.hi(), msg)
     }
 
@@ -318,14 +321,14 @@ impl Parser {
     }
 
     // Rejects the source: `expected <what>, found <the current token>`.
-    pub fn expected(&self, what: Str) -> ! with Alloc, Panic, Diag {
+    pub fn expected(&self, what: Str) -> ! with Reading {
         let m = String::from_fmt(f"expected {what}, found ");
         self.push_tok(&mut m);
         self.fail(m)
     }
 
     // Rejects the source: `expected `<what>`, found <the current token>`.
-    pub fn expected_quoted(&self, what: &[u8]) -> ! with Alloc, Panic, Diag {
+    pub fn expected_quoted(&self, what: &[u8]) -> ! with Reading {
         let m = String::from_fmt(f"expected `{what}`, found ");
         self.push_tok(&mut m);
         self.fail(m)
@@ -457,14 +460,14 @@ impl Parser {
         self.eat(hit)
     }
 
-    pub fn expect_sym(&mut self, s: Sym) with Alloc, Panic, Diag {
+    pub fn expect_sym(&mut self, s: Sym) with Reading {
         if self.eat_sym(s) { return };
         let m = String::from_fmt(f"expected `{s.text()}`, found ");
         self.push_tok(&mut m);
         self.fail(m)
     }
 
-    pub fn expect_kw(&mut self, k: &[u8]) with Alloc, Panic, Diag {
+    pub fn expect_kw(&mut self, k: &[u8]) with Reading {
         if !self.eat_kw(k) { self.expected_quoted(k) }
     }
 
@@ -474,7 +477,7 @@ impl Parser {
     }
 
     // An identifier, consumed; a bare `requires`, `ensures` or `uninit` is a keyword.
-    pub fn ident(&mut self) -> String with Alloc, Panic, Diag {
+    pub fn ident(&mut self) -> String with Reading {
         if !self.is_ident_at(0) { self.expected("identifier") };
         let w = self.word();
         if is_reserved(w) {
@@ -497,7 +500,7 @@ impl Parser {
     }
 
     // The name a declaration (`what`) introduces: no built-in type name.
-    pub fn decl_name(&mut self, what: Str) -> String with Alloc, Panic, Diag {
+    pub fn decl_name(&mut self, what: Str) -> String with Reading {
         let lo = self.lo();
         let hi = self.hi();
         let name = self.ident();
@@ -519,7 +522,7 @@ impl Parser {
 
     // An attribute name (`what`: `struct`, `handler`, `bound`), which `once` then holds to one
     // use.
-    pub fn attr(&mut self, what: Str) -> String with Alloc, Panic, Diag {
+    pub fn attr(&mut self, what: Str) -> String with Reading {
         let Ident = self.peek() else {
             let m = String::from_fmt(f"expected {what} attribute or `{{`, found ");
             self.push_tok(&mut m);
@@ -562,7 +565,7 @@ pub fn comma_list<T: owned + drops {Alloc}>(
     open: Sym,
     close: Sym,
     f: fn(&mut Parser) -> T,
-) -> Buf<T> with Alloc, Panic, Diag {
+) -> Buf<T> with Reading {
     p.expect_sym(open);
     let v: Buf<T> = Buf::new();
     while !p.is_sym(close) {
@@ -579,7 +582,7 @@ pub fn opt_list<T: owned + drops {Alloc}>(
     open: Sym,
     close: Sym,
     f: fn(&mut Parser) -> T,
-) -> Buf<T> with Alloc, Panic, Diag {
+) -> Buf<T> with Reading {
     if !p.is_sym(open) { return Buf::new() };
     comma_list(p, open, close, f)
 }

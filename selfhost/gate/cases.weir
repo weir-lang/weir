@@ -1,0 +1,590 @@
+// Command lines and what `weir` answers them: the cases of tests/cases/<part>/*.case, a text file each.
+//
+//     # What the case holds, in words.
+//     -- replaces tests/cli.rs explore_all_outcomes
+//     -- file p.w
+//     fn main() -> Int { 1 }
+//     -- run weir explore p.w
+//     -- out
+//     paths: 1 (all), inconclusive: 0
+//
+// A line that starts with `-- ` opens a section, and the lines up to the next are its text; a line of
+// text that starts so has a `\` before it. ` (no newline)` ends the head of a section whose text
+// lacks the last line's end. Sections are done in order, in one scratch directory:
+//
+//     -- file <path>          writes the file, its directories too
+//     -- copy <from> <path>   the same, with the text of a file of the repository
+//     -- edit <path>          changes the file: a line after `-` goes, one after `+` comes, and one
+//                             after a blank says where; `@@` stands between two places
+//     -- dir <path>           makes the directory
+//     -- remove <path>        removes the file, or the directory and all in it
+//     -- fresh                empties the scratch directory
+//     -- run <command>        runs a program there: `weir`, one the case built (`./p`) or the host's
+//
+// A command is words, one in '…' where it has a blank, after `cd <dir>; ` and `NAME=value` where they
+// are wanted. The program sees no variable of ours but `PATH`, and in `$WEIR` a shell finds the `weir`
+// of the case. What follows a `run` is its answer:
+//
+//     -- in                   what it reads
+//     -- exit <n>             its status, where that is not 0; `-- signal <n>` where one ended it
+//     -- out, -- err          all it writes; no section: nothing
+//     -- then <path>          what the file holds now
+//     -- made <path>, -- gone <path>   whether there is such a file now
+//
+// `«dir»` is the scratch directory and `«root»` the repository, in every section. In `out`, `err` and
+// `then`, `«n»` is a number, `«≤12»` one up to 12, `«..»` any text within a line, and a line `«...»`
+// any lines. `replaces` is for the reader: the test of the Rust tool that the case was made from.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::env::{var_or};
+use std::scan::{count};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq};
+use gate::child::{Command, End, Processes, start};
+use tool::files::{Files, exists, is_file, join, parent, remove_all};
+
+// What the cases are run on.
+pub struct Bed {
+    // The `weir` they are about, from `/` on.
+    pub weir: Buf<u8>,
+    // The repository, from `/` on.
+    pub root: Buf<u8>,
+    // Where `weir` keeps what it made of std, for the next case; from `/` on.
+    pub cache: Buf<u8>,
+}
+
+// How long one command may take, in milliseconds.
+const PATIENCE: u64 = 120_000;
+
+struct Section: copy {
+    // `-- ` and what follows it on that line.
+    head: &[u8],
+    word: &[u8],
+    rest: &[u8],
+    body: &[u8],
+    // The head's line in the file, from 1.
+    line: usize,
+}
+
+impl Section {
+    // Whether it says what the run before it answers.
+    fn answers(&self) -> Bool {
+        match self.word {
+            b"in" | b"exit" | b"signal" | b"out" | b"err" | b"then" | b"made" | b"gone" => true,
+            _ => false,
+        }
+    }
+}
+
+const BARE: &[u8] = b" (no newline)";
+
+// How many bytes of `b`, which starts a line, are before the next head.
+fn before_head(b: &[u8]) -> usize ensures result <= b.len() {
+    if b.starts_with(b"-- ") { return 0 };
+    let at = b.find(b"\n-- ") ?? return b.len();
+    if at < b.len() { at + 1 } else { b.len() }
+}
+
+fn sections(text: &[u8]) -> Buf<Section> with Alloc {
+    let out: Buf<Section> = Buf::new();
+    let skipped = before_head(text);
+    let line = 1 +% count(&text[..skipped], 0, b'\n');
+    let left = &text[skipped..];
+    while let Some(after) = left.strip_prefix(b"-- ") {
+        let (head, below) = after.split_once(b'\n') ?? (after, b"");
+        let (word, rest) = head.split_once(b' ') ?? (head, b"");
+        let n = before_head(below);
+        let body = &below[..n];
+        out.push(Section { head, word, rest, body, line });
+        line +%= 1 +% count(body, 0, b'\n');
+        left = &below[n..]
+    };
+    out
+}
+
+// Where a case is played: its scratch directory `dir`, in `top` with all else its programs write.
+struct Scene {
+    bed: &Bed,
+    top: &[u8],
+    dir: Buf<u8>,
+}
+
+impl Scene {
+    // `text` with the names of the two directories in place of their signs.
+    fn named(&self, text: &[u8]) -> Buf<u8> with Alloc {
+        if !contains(text, "«".as_bytes()) { return Buf::from_slice(text) };
+        text.replace("«dir»".as_bytes(), &self.dir).replace("«root»".as_bytes(), &self.bed.root)
+    }
+
+    // What a section says: its lines, those a `\` keeps from being heads without it.
+    fn text(&self, s: &Section) -> Buf<u8> with Alloc {
+        let out: Buf<u8> = Buf::new();
+        let left = s.body;
+        while !left.is_empty() {
+            let (line, below) = left.split_once(b'\n') ?? (left, b"");
+            let bare = line;
+            while let Some(b) = bare.strip_prefix(b"\\") { bare = b };
+            if bare.starts_with(b"-- ") { line = line.strip_prefix(b"\\") ?? line };
+            out.extend_from_slice(line);
+            out.push(b'\n');
+            left = below
+        };
+        if s.head.ends_with(BARE) {
+            let _ = out.pop();
+        };
+        self.named(&out)
+    }
+
+    fn at(&self, path: &[u8]) -> Buf<u8> with Alloc {
+        join(&self.dir, path.strip_suffix(BARE) ?? path)
+    }
+
+    fn write(&self, path: &[u8], text: &[u8]) -> Result<Unit, String> with Files, Alloc {
+        let at = self.at(path);
+        let _ = make_dirs(parent(&at));
+        write_file(&at, text).map_err(|e| String::from_fmt(f"{path} is not written: {e}"))
+    }
+
+    // Does what `s`, which is no run, asks.
+    fn set(&self, s: &Section) -> Result<Unit, String> with Files, Alloc {
+        match s.word {
+            b"replaces" => (),
+            b"file" => self.write(s.rest, &self.text(s))?,
+            b"edit" => {
+                let was: Buf<u8> = Buf::new();
+                read_file(&self.at(s.rest), &mut was).map_err(
+                    |e| String::from_fmt(f"{s.rest} is not read: {e}"),
+                )?;
+                let now = edited(&was, &self.text(s)) ?? return Err(
+                    String::from_fmt(f"{s.rest} does not hold those lines in one place"),
+                );
+                self.write(s.rest, &now)?
+            },
+            b"copy" => {
+                let (from, to) = s.rest.split_once(b' ') ?? (s.rest, s.rest);
+                let text: Buf<u8> = Buf::new();
+                read_file(&join(&self.bed.root, from), &mut text).map_err(
+                    |e| String::from_fmt(f"{from} is not read: {e}"),
+                )?;
+                self.write(to, &text)?
+            },
+            b"dir" => {
+                let _ = make_dirs(&self.at(s.rest));
+            },
+            b"remove" => remove_all(&self.at(s.rest)),
+            b"fresh" => {
+                remove_all(&self.dir);
+                let _ = make_dirs(&self.dir);
+            },
+            _ => return Err(String::from_fmt(f"no section is called `{s.word}`")),
+        };
+        Ok(())
+    }
+
+    fn command(&self, line: &[u8], input: Buf<u8>) -> Command with Env, Alloc {
+        let line = self.named(line);
+        let (dir, line) = match line.strip_prefix(b"cd ") {
+            Some(l) => l.split_once_str(b"; ") ?? (b"", l),
+            None => (b"", &line[..]),
+        };
+        let c = Command {
+            words: Buf::new(),
+            vars: Buf::new(),
+            dir: join(&self.dir, dir),
+            input,
+            files: None,
+            no_out: false,
+        };
+        c.var("PATH", &var_or(b"PATH", b"/usr/bin:/bin"));
+        c.var("HOME", &join(self.top, b"home"));
+        c.var("TMPDIR", &join(self.top, b"tmp"));
+        c.var("XDG_CACHE_HOME", &self.bed.cache);
+        c.var("WEIR_ROOT", &self.bed.root);
+        c.var("WEIR", &self.bed.weir);
+        // The cases themselves are run side by side.
+        c.var("WEIR_CHECK_THREADS", b"1");
+        // A commit's name is of its date too.
+        for name in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
+            c.var(name, b"2026-11-07T00:00:00Z")
+        };
+        c.var("GIT_CONFIG_NOSYSTEM", b"1");
+        for w in &words(line) {
+            match w.split_once(b'=') {
+                Some((name, value)) if c.words.is_empty() && !contains(name, b"/") => {
+                    c.vars.retain(|v| v.0.as_bytes() != name);
+                    c.vars.push((Buf::from_slice(name), Buf::from_slice(value)))
+                },
+                _ if c.words.is_empty() && w.as_bytes() == b"weir" => c.arg(&self.bed.weir),
+                _ => c.arg(w),
+            }
+        };
+        c
+    }
+}
+
+// `text` with each hunk of `by` done, or `None` where the lines of one are not there, or twice.
+fn edited(text: &[u8], by: &[u8]) -> Option<Buf<u8>> with Alloc {
+    // Each line has its end of line before it too, so that only whole ones are found.
+    let now: Buf<u8> = Buf::from_slice(b"\n");
+    now.extend_from_slice(text);
+    for hunk in by.split_str(b"@@\n") {
+        let (old, put): (Buf<u8>, Buf<u8>) = (Buf::from_slice(b"\n"), Buf::from_slice(b"\n"));
+        for line in hunk.lines() {
+            let [mark, l @ ..] = line else { return None };
+            if *mark != b'+' { append_fmt(&mut old, f"{l}\n") };
+            if *mark != b'-' { append_fmt(&mut put, f"{l}\n") }
+        };
+        let (before, after) = now.split_once_str(&old)?;
+        let again = Buf::from_slice(b"\n");
+        again.extend_from_slice(after);
+        if contains(&again, &old) { return None };
+        let made: Buf<u8> = Buf::from_slice(before);
+        made.extend_from_slice(&put);
+        made.extend_from_slice(after);
+        now = made
+    };
+    now.strip_prefix(b"\n").map(|b| Buf::from_slice(b))
+}
+
+// The words of a command; '…' holds one together, and `\` takes the byte after it as it is.
+fn words(line: &[u8]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let word: Buf<u8> = Buf::new();
+    let (inside, quoted, escaped) = (false, false, false);
+    for &c in line {
+        if escaped {
+            word.push(c);
+            escaped = false
+        } else if c == b'\'' {
+            quoted = !quoted;
+            inside = true
+        } else if quoted {
+            word.push(c)
+        } else if c == b' ' {
+            if inside { out.push(replace(&mut word, Buf::new())) };
+            inside = false
+        } else {
+            escaped = c == b'\\';
+            if !escaped { word.push(c) };
+            inside = true
+        }
+    };
+    if inside { out.push(word) };
+    out
+}
+
+const ANY_LINES: &[u8] = "«...»".as_bytes();
+
+// The first line of `want` that `got` does not have, and what stands there instead.
+fn differs(want: &[u8], got: &[u8]) -> Option<(usize, String)> with Alloc {
+    if want == got { return None };
+    let wants: Buf<&[u8]> = want.split(b'\n').collect();
+    let gots: Buf<&[u8]> = got.split(b'\n').collect();
+    let (i, j) = (0usize, 0usize);
+    // The last `«...»`, and the line up to which it reaches so far.
+    let any: Option<(usize, usize)> = None;
+    let far = (0usize, 0usize);
+    loop {
+        let w = wants.as_slice().get(i).copied();
+        let g = gots.as_slice().get(j).copied();
+        match (w, g) {
+            (Some(w), _) if w == ANY_LINES => {
+                any = Some((i, j));
+                i +%= 1
+            },
+            (Some(w), Some(g)) if fits(w, g) => {
+                i +%= 1;
+                j +%= 1
+            },
+            (None, None) => return None,
+            _ => {
+                if far.0 <= i { far = (i, j) };
+                let Some((ai, aj)) = any else { break };
+                if g is None { break };
+                any = Some((ai, aj +% 1));
+                i = ai +% 1;
+                j = aj +% 1
+            },
+        }
+    };
+    let shown = |b: Option<& &[u8]>| match b {
+        Some(b) => String::from_fmt(f"`{*b}`"),
+        None => String::from_str("no more"),
+    };
+    let (w, g) = (shown(wants.as_slice().get(far.0)), shown(gots.as_slice().get(far.1)));
+    Some((far.0, String::from_fmt(f"want {w}, got {g}")))
+}
+
+// Whether the line `want`, which may have signs, is `got`.
+fn fits(want: &[u8], got: &[u8]) -> Bool {
+    let Some((before, after)) = want.split_once_str("«".as_bytes()) else { return want == got };
+    let got = got.strip_prefix(before) ?? return false;
+    let (sign, rest) = after.split_once_str("»".as_bytes()) ?? return false;
+    match sign {
+        b"n" => number(got).is_some_and(|(_, left)| fits(rest, left)),
+        b".." => {
+            let left = got;
+            loop {
+                if fits(rest, left) { return true };
+                let [_, l @ ..] = left else { return false };
+                left = l
+            }
+        },
+        _ => {
+            let most = sign.strip_prefix("≤".as_bytes()) ?? return false;
+            number(got).is_some_and(
+                |(n, left)| most.parse_u64().is_ok_and(|m| n <= m) && fits(rest, left),
+            )
+        },
+    }
+}
+
+// The number that starts `b`, and what follows it.
+fn number(b: &[u8]) -> Option<(u64, &[u8])> {
+    let left = b;
+    while let [b'0'..=b'9', l @ ..] = left { left = l };
+    let digits = b.strip_suffix(left)?;
+    Some((digits.parse_u64().ok()?, left))
+}
+
+// What a run answered otherwise than its sections say, or `mended` them.
+struct Judge {
+    path: Buf<u8>,
+    // The case anew, where its answers are to be those of today.
+    anew: Option<Buf<u8>>,
+}
+
+impl Judge {
+    // Goes on with `s` as it stands.
+    fn keep(&mut self, s: &Section) with Alloc {
+        if let Some(out) = &mut self.anew {
+            append_fmt(out, f"-- {s.head}\n");
+            out.extend_from_slice(s.body)
+        }
+    }
+
+    // Holds `got` to what `s` says, or to nothing where there is no such section.
+    fn text(
+        &mut self,
+        scene: &Scene,
+        s: Option<&Section>,
+        name: &[u8],
+        got: &[u8],
+        at: usize,
+    ) -> Result<Unit, String> with Alloc {
+        let want = match s {
+            Some(s) => scene.text(s),
+            None => Buf::new(),
+        };
+        let Some((line, why)) = differs(&want, got) else {
+            if let Some(s) = s { self.keep(s) };
+            return Ok(())
+        };
+        // Whoever wrote such a sign said what matters there: that is not for an answer to change.
+        let signs = s.is_some_and(
+            |s| ["«n»", "«≤", "«..»", "«...»"].iter().any(|x| contains(s.body, x.as_bytes())),
+        );
+        if signs { self.anew = None };
+        let Some(out) = &mut self.anew else {
+            let line = match s {
+                Some(s) => s.line +% 1 +% line,
+                None => at,
+            };
+            return Err(String::from_fmt(f"{self.path}:{line}: {name}: {why}"))
+        };
+        if got.is_empty() { return Ok(()) };
+        let bare = !got.ends_with(b"\n");
+        append_fmt(out, f"-- {name}{if bare { " (no newline)" } else { "" }}\n");
+        let shown = got.replace(&scene.dir, "«dir»".as_bytes()).replace(
+            &scene.bed.root,
+            "«root»".as_bytes(),
+        );
+        if !bare {
+            let _ = shown.pop();
+        };
+        for line in shown.split(b'\n') {
+            let l = line;
+            while let Some(b) = l.strip_prefix(b"\\") { l = b };
+            if l.starts_with(b"-- ") { out.push(b'\\') };
+            append_fmt(out, f"{line}\n")
+        };
+        Ok(())
+    }
+
+    // Runs the command of `s`; `answer` is what stands after it.
+    fn run(&mut self, scene: &Scene, s: &Section, answer: &[Section]) -> Result<Unit, String> with
+        Processes,
+        Files,
+        Env,
+        Alloc,
+    {
+        let path = self.path.clone();
+        let told = |line: usize, why: String| String::from_fmt(f"{path}:{line}: {why}");
+        self.keep(s);
+        let input: Buf<u8> = Buf::new();
+        let end = End::Exit(0);
+        let line = s.line;
+        for a in answer {
+            match a.word {
+                b"in" => {
+                    input = scene.text(a);
+                    self.keep(a)
+                },
+                b"exit" | b"signal" => {
+                    let Some(n) = u8::try_from(a.rest.parse_u64().unwrap_or(256)) else {
+                        return Err(told(a.line, String::from_str("no status")))
+                    };
+                    end = if a.word == b"exit" { End::Exit(n) } else { End::Signal(n) };
+                    line = a.line
+                },
+                _ => (),
+            }
+        };
+        let child = match start(&scene.command(s.rest, input)) {
+            Ok(c) => c,
+            Err(e) => return Err(told(s.line, String::from_fmt(f"it does not start: {e}"))),
+        };
+        let ran = child.finish(PATIENCE);
+        if ran.end != end && self.anew is None {
+            let first = ran.err.lines().next() ?? b"";
+            return Err(told(line, String::from_fmt(f"want {end}, got {ran.end}: {first}")))
+        };
+        if let Some(out) = &mut self.anew && ran.end != End::Exit(0) {
+            append_fmt(out, f"-- {ran.end}\n")
+        };
+        let of = |word: &[u8]| answer.iter().find(|a| a.word == word);
+        self.text(scene, of(b"out"), b"out", &ran.out, s.line)?;
+        self.text(scene, of(b"err"), b"err", &ran.err, s.line)?;
+        for a in answer {
+            let at = scene.at(a.rest);
+            match a.word {
+                b"then" => {
+                    let now: Buf<u8> = Buf::new();
+                    if let Err(e) = read_file(&at, &mut now) && self.anew is None {
+                        return Err(told(a.line, String::from_fmt(f"{a.rest} is not read: {e}")))
+                    };
+                    let name = String::from_fmt(f"then {a.rest.strip_suffix(BARE) ?? a.rest}");
+                    self.text(scene, Some(a), name.as_bytes(), &now, a.line)?
+                },
+                b"made" if !is_file(&at) => return Err(
+                    told(a.line, String::from_fmt(f"there is no {a.rest}")),
+                ),
+                b"gone" if exists(&at) => return Err(
+                    told(a.line, String::from_fmt(f"{a.rest} is there")),
+                ),
+                b"made" | b"gone" => self.keep(a),
+                _ => (),
+            }
+        };
+        Ok(())
+    }
+
+    fn play(&mut self, scene: &Scene, text: &[u8]) -> Result<Unit, String> with
+        Processes,
+        Files,
+        Env,
+        Alloc,
+    {
+        if let Some(out) = &mut self.anew { out.extend_from_slice(&text[..before_head(text)]) };
+        let all = sections(text);
+        let left = &all[..];
+        while let [s, rest @ ..] = left {
+            left = rest;
+            if s.word == b"run" {
+                let n = rest.iter().position(|s| !s.answers()) ?? rest.len();
+                if n <= rest.len() {
+                    self.run(scene, s, &rest[..n])?;
+                    left = &rest[n..]
+                }
+            } else {
+                if let Err(e) = scene.set(s) {
+                    return Err(String::from_fmt(f"{self.path}:{s.line}: {e}"))
+                };
+                self.keep(s)
+            }
+        };
+        Ok(())
+    }
+}
+
+fn staged(bed: &Bed, text: &[u8], j: &mut Judge) -> Result<Unit, String> with
+    Processes,
+    Files,
+    Env,
+    Alloc,
+{
+    let top = make_fresh_dir(&join(&var_or(b"TMPDIR", b"/tmp"), b"weir-case-")).map_err(
+        |e| String::from_fmt(f"no scratch directory: {e}"),
+    )?;
+    let scene = Scene { bed, top: &top, dir: join(&top, b"d") };
+    for d in [b"d", b"home", b"tmp"] {
+        let _ = make_dirs(&join(&top, d));
+    };
+    let r = j.play(&scene, text);
+    remove_all(&top);
+    r
+}
+
+// The first thing the case at `path`, whose text is `text`, says that is not so: `<path>:<line>: …`.
+pub fn judge(bed: &Bed, path: &[u8], text: &[u8]) -> Option<String> with
+    Processes,
+    Files,
+    Env,
+    Alloc {alloc: tail},
+{
+    let j = Judge { path: Buf::from_slice(path), anew: None };
+    staged(bed, text, &mut j).err()
+}
+
+// The case with today's answers in place of those that are not so.
+pub fn blessed(bed: &Bed, path: &[u8], text: &[u8]) -> Result<Buf<u8>, String> with
+    Processes,
+    Files,
+    Env,
+    Alloc {alloc: tail},
+{
+    let j = Judge { path: Buf::from_slice(path), anew: Some(Buf::new()) };
+    staged(bed, text, &mut j)?;
+    Ok(j.anew.take() ?? Buf::new())
+}
+
+#[test]
+fn a_file_is_its_sections() with Alloc, Panic {
+    let all = sections(b"# words\n-- file a b\nx\n\\-- y\n-- run weir check\n-- exit 1\n");
+    assert_eq(all.len(), 3);
+    assert_eq(
+        (all[0].word, all[0].rest, all[0].body, all[0].line),
+        (b"file", b"a b", b"x\n\\-- y\n", 2),
+    );
+    assert_eq((all[1].word, all[1].line), (b"run", 5));
+    assert(all[2].answers(), "a status is of the run")
+}
+
+#[test]
+fn an_edit_is_done_in_one_place() with Alloc, Panic {
+    let now = edited(b"a\nb\nc\n", b" a\n-b\n+x\n+y\n@@\n-c\n+z\n").expect("both are there");
+    assert_eq(&now[..], b"a\nx\ny\nz\n");
+    assert(edited(b"a\na\n", b"-a\n+b\n") is None, "it is there twice");
+    assert(edited(b"ab\n", b"-b\n+c\n") is None, "it is no whole line")
+}
+
+#[test]
+fn a_command_is_words() with Alloc, Panic {
+    let w = words(b"weir  run 'a b' it\\'s ''");
+    assert_eq(w.len(), 5);
+    assert_eq(&w[2][..], b"a b");
+    assert_eq(&w[3][..], b"it's");
+    assert_eq(&w[4][..], b"")
+}
+
+#[test]
+fn signs_stand_for_what_varies() with Alloc, Panic {
+    assert(differs("a «n» b\n".as_bytes(), b"a 12 b\n") is None, "a number");
+    assert(differs("a «n» b\n".as_bytes(), b"a b\n") is Some(_), "no number");
+    assert(differs("«≤12» b\n".as_bytes(), b"12 b\n") is None, "as many");
+    assert(differs("«≤12» b\n".as_bytes(), b"13 b\n") is Some(_), "too many");
+    assert(differs("«..»: x\n".as_bytes(), b"p: q: x\n") is None, "any text");
+    assert(differs("a\n«...»\nb\nc\n".as_bytes(), b"a\nb\nd\nb\nc\n") is None, "any lines");
+    let (line, _) = differs("a\n«...»\nb\nc\n".as_bytes(), b"a\nb\nd\n").expect("they differ");
+    assert_eq(line, 3)
+}

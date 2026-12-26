@@ -7,9 +7,9 @@
 //
 // Without `-o` it prints the program's own object, with `--library` that of a file C calls
 // (selfhost/native/library.weir). With `-O` it takes longer for a program that runs faster
-// (selfhost/opt/program.weir). `-j <n>` has it use that many threads, else as many as it may run on;
-// what it writes is the same. With `-g` the program says its lines to a debugger. With `--sealed` its
-// runtime reads no WEIR_ variable. `--target` names the machine it is for, `x86_64-linux` or
+// (selfhost/opt/program.weir), with `-Os` or `-Oz` for a smaller one. `-j <n>` has it use that many
+// threads, else as many as it may run on; what it writes is the same. With `-g` the program says its
+// lines to a debugger. With `--sealed` its runtime reads no WEIR_ variable. `--target` names the machine it is for, `x86_64-linux` or
 // `aarch64-linux`. With `--check` the mid-level code is checked first. It refuses what weirc does, and ends as it does
 // (selfhost/weirc.weir).
 use std::buf::{Buf};
@@ -19,7 +19,7 @@ use cores::{threads};
 use entry::{Faults, Outside, Unparsed};
 use entry;
 use many::{Many, Threaded};
-use native::options::{Options};
+use native::options::{Options, Size};
 use native::program::{index};
 use machine::build::{Wanted, object, program};
 use machine::target::{Target, named};
@@ -49,6 +49,7 @@ fn compiled(path: &[u8], of: &Wanted) -> Result<Buf<u8>, ExitCode> with
 
 fn main() -> ExitCode with Sys, Threads, Lock, Env, Alloc, Panic, Stdout, Stderr {
     let (checked, library, short, lines, sealed) = (false, false, false, false, false);
+    let size = Size::Any;
     let files: Buf<Buf<u8>> = Buf::new();
     let to: Option<Buf<u8>> = None;
     let jobs = threads();
@@ -60,6 +61,14 @@ fn main() -> ExitCode with Sys, Threads, Lock, Env, Alloc, Panic, Stdout, Stderr
             b"--check" => checked = true,
             b"--library" => library = true,
             b"-O" => short = true,
+            b"-Os" | b"-Oz" => {
+                short = true;
+                size = if a.as_bytes() is b"-Os" { Small } else { Smallest }
+            },
+            b"-O3" => {
+                short = true;
+                size = Size::Larger
+            },
             b"-g" => lines = true,
             b"--sealed" => sealed = true,
             b"-o" => {
@@ -88,12 +97,12 @@ fn main() -> ExitCode with Sys, Threads, Lock, Env, Alloc, Panic, Stdout, Stderr
     }
     if files.is_empty() {
         eprintln(
-            "usage: asm [-O] [-g] [-j <threads>] [--sealed] [--target <machine>] [--check] [--library] <file> [<object or library>.. -o <program>]",
+            "usage: asm [-O|-Os|-Oz] [-g] [-j <threads>] [--sealed] [--target <machine>] [--check] [--library] <file> [<object or library>.. -o <program>]",
         );
         return ExitCode::FAILURE
     };
     let path = files.remove(0);
-    let options = Options { sealed, ..Options::plain(checked) };
+    let options = Options { sealed, size, ..Options::plain(checked) };
     let of = Wanted { target, library, short, lines, options };
     let made = with Threaded(jobs) { compiled(&path, &of) };
     match (made, to) {

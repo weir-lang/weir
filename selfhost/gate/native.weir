@@ -1,0 +1,767 @@
+// The part `native` of the gate: every program the repository has runs, once compiled, as interpreted.
+//
+// Each is read, interpreted on every path of its choices up to `PATHS`, and compiled here twice, as
+// written and by the optimiser, its mid-level code checked. Each program made then runs once for every
+// set of answers that a compiled run asks for, and must print one of the outcomes and traces the
+// interpreter gave under those answers, exit as that outcome does, and take and leave as many blocks
+// of the heap at either level, none where the interpreter leaves none. One whose branches have
+// threads runs on them too.
+//
+// Nothing is batched: a link takes this toolchain three milliseconds.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::clone::{Clone};
+use std::map::{HashMap};
+use std::string::{Display, Fmt, String};
+use ast;
+use elab::load::{Source};
+use diag::{Severity};
+use gate::child;
+use gate::child::{Command, Processes, Ran, rest, run as run_child};
+use gate::header::{shown};
+use gate::part::{Chosen, Judge};
+use interp::code::{Code};
+use interp::compile::{compile};
+use interp::explore::coins::{Coins};
+use interp::explore::path::{Answer, Follow, Path, Rarely, Stage};
+use interp::machine::{Machine};
+use interp::monitor::{Seen};
+use interp::program;
+use interp::program::{End};
+use interp::stop::{Limit, Stopped};
+use interp::trees::{Trees, reached};
+use interp::watch::{Blind, Noted, Watch};
+use interp::world::{Choice, Nowhere, World};
+use machine::build::{assembled, linked};
+use machine::elf::{relocatable};
+use machine::target::{Target};
+use many::{Alone, Many, each};
+use native::check::{Fault, check};
+use native::options::{Options};
+use native::program::{index, lowered};
+use opt::program::{shortened};
+use place::{Places, Sources};
+use refuse::{Refuse};
+use tool::exec::{temp_path};
+use tool::files::{Entry, Files, Kind, OnDisk, join, read_text, remove_all, unread};
+use tool::home::{root};
+use tool::libs::{Library, named};
+use tool::os::{Os};
+use tool::program::{completed, loaded};
+use tool::runtime::{Runtime};
+use tool::toolchain::{Loaded, Reads, Toolchain};
+
+// The paths looked at of a program, and of one whose threads the interpreter schedules.
+const PATHS: usize = 64;
+const SCHEDULED: usize = 1024;
+
+// The steps of a path, and of all of a program's.
+const FUEL: u64 = 1_000_000;
+const STEPS: u64 = 20_000_000;
+
+// How long a compiled run may take, in milliseconds.
+const LIMIT: u64 = 20_000;
+
+// Where the programs are: directories of the repository, each with the ending of its files.
+const SETS: [(Str, Str); 7] = [
+    ("tests/corpus/accept", ".w"),
+    ("tests/surface/accept", ".weir"),
+    ("tests/std", ".weir"),
+    ("tests/taste", ".weir"),
+    ("tests/selfhost_native", ".w"),
+    ("examples", ".weir"),
+    ("examples/core", ".w"),
+];
+
+// What the interpreter made of a path: what it printed and exits with, the answers a compiled run
+// gives on it, and whether it left nothing in the heap.
+struct Went {
+    said: usize,
+    coins: Buf<u32>,
+    frees: Bool,
+}
+
+// A program's paths, whose different reports are apart.
+struct Expected {
+    said: Buf<(String, u8)>,
+    went: Buf<Went>,
+    // Whether the interpreter chose between threads.
+    scheduled: Bool,
+    // Whether `main` takes what a C library handles, for which the interpreter has a model.
+    foreign: Bool,
+    // Whether the first path, which goes no rarer way, is among them.
+    default: Bool,
+    // Why there is none; and whether that is the interpreter's time.
+    lacks: Option<String>,
+    long: Bool,
+}
+
+// The runs a compiled program is put to: its answers, and which reports it may give.
+struct Asked {
+    coins: Buf<u32>,
+    may: Buf<usize>,
+    frees: Bool,
+}
+
+const NO_MAIN: Str = "no `main`";
+const NO_END: Str = "the interpreter does not end it, nor does its file say what it prints";
+const NO_LIBRARY: Str = "this host has not the library it calls";
+
+struct Told {
+    runs: usize,
+    wrong: Buf<String>,
+    skipped: Option<Str>,
+}
+
+// What of the part is the same for every program.
+struct Shared {
+    std: Buf<u8>,
+    runtime: Runtime,
+    dir: Buf<u8>,
+    target: Target,
+    cpu: Cpu,
+}
+
+// The features of this host that a program asks for.
+struct Cpu: copy {
+    sse42: Bool,
+    avx2: Bool,
+    bmi2: Bool,
+    avx512: Bool,
+}
+
+// As `WEIR_CPU` names them.
+impl Display for Cpu {
+    fn fmt(&self) with Fmt {
+        let some = false;
+        for (has, name) in [
+            (self.sse42, "sse42"),
+            (self.avx2, "avx2"),
+            (self.bmi2, "bmi2"),
+            (self.avx512, "avx512"),
+        ] {
+            if !has { continue };
+            if some { ",".fmt() };
+            name.fmt();
+            some = true
+        };
+        if !some { "none".fmt() }
+    }
+}
+
+impl Cpu {
+    fn has(self, feature: &[u8]) -> Bool {
+        match feature {
+            b"sse42" => self.sse42,
+            b"avx2" => self.avx2,
+            b"bmi2" => self.bmi2,
+            b"avx512" => self.avx512,
+            _ => false,
+        }
+    }
+    fn of(flags: &[u8]) -> Cpu {
+        Cpu {
+            sse42: contains(flags, b" sse4_2 "),
+            avx2: contains(flags, b" avx2 "),
+            bmi2: contains(flags, b" bmi2 "),
+            avx512: contains(flags, b" avx512bw "),
+        }
+    }
+}
+
+// Every program of `SETS` that `of` takes.
+pub fn native(of: &Chosen) with
+    Judge,
+    Many,
+    Files,
+    Toolchain,
+    Os portable,
+    Processes portable,
+    Env portable,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let all: Buf<Buf<u8>> = Buf::new();
+    for (dir, ending) in SETS { listed(dir.as_bytes(), ending.as_bytes(), &mut all) };
+    let chosen = of.of(all);
+    let shared = match ready() {
+        Ok(s) => s,
+        Err(why) => return failed(b"selfhost/rt", 0, &why),
+    };
+    let done = each(chosen.len(), |i| {
+        with OnDisk;
+        with Alone;
+        judged(i, &chosen[i], &shared)
+    });
+    remove_all(&shared.dir);
+    for why in [NO_MAIN, NO_END, NO_LIBRARY] {
+        let n = done.iter().filter(|t| t.skipped == Some(why)).count();
+        if n != 0 { skipped(n, why) }
+    };
+    for t in &done, name in &chosen {
+        for w in &t.wrong { failed(name, 0, w) };
+        if t.skipped.is_none() && t.wrong.is_empty() { passed(1) }
+    }
+}
+
+// Appends the files under `dir` whose names end in `ending`, in their order.
+fn listed(dir: &[u8], ending: &[u8], to: &mut Buf<Buf<u8>>) with Files, Alloc {
+    let all: Buf<Entry> = Buf::new();
+    if list_dir(dir, &mut all).is_err() { return };
+    for e in &all {
+        let path = join(dir, &e.name);
+        // Programs the checker refuses.
+        if e.name.as_bytes() is b"bugs" | b"bugs.w" { continue };
+        if e.kind is Kind::Dir {
+            listed(&path, ending, &mut *to)
+        } else if e.name.as_bytes().ends_with(ending) {
+            to.push(path)
+        }
+    }
+}
+
+// The runtime, compiled once and kept, and a directory for the programs.
+fn ready() -> Result<Shared, String> with Files, Env, Toolchain, Alloc {
+    let target = host() ?? return Err(String::from_str("no programs are made for this machine"));
+    let runtime = Runtime::new();
+    runtime.find(target)?;
+    let dir = match make_fresh_dir(&temp_path(b"weir-gate-")) {
+        Ok(d) => d,
+        Err(e) => return Err(String::from_fmt(f"cannot create a scratch directory: {e}")),
+    };
+    let flags: Buf<u8> = Buf::new();
+    let _ = read_file(b"/proc/cpuinfo", &mut flags);
+    let std = join(&root(), b"std");
+    Ok(Shared { std, runtime, dir, target, cpu: Cpu::of(&flags) })
+}
+
+// Judges the program at `path`, the `k`th.
+fn judged(k: usize, path: &[u8], of: &Shared) -> Told with
+    Files,
+    Processes,
+    Many,
+    Env,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let t = Told { runs: 0, wrong: Buf::new(), skipped: None };
+    let l = match read(path, &of.std) {
+        Ok(l) => l,
+        Err(why) => {
+            t.wrong.push(why);
+            return t
+        },
+    };
+    let Some(core) = &l.core else { return t };
+    if !core.items.iter().any(|i| i.name().is_some_and(|n| n.eq_str("main"))) {
+        t.skipped = Some(NO_MAIN);
+        return t
+    };
+    let threads = l.sources.at(0).text.as_bytes();
+    let threads = contains(threads, b"par[") || contains(threads, b"par ");
+    let expected = with Std(&of.std) { interpreted(&mut l, of.cpu) };
+    if expected.went.is_empty() {
+        let lacks = expected.lacks.take() ?? String::from_str("no path of it ends");
+        if !expected.long {
+            t.wrong.push(lacks);
+            return t
+        };
+        // The interpreter has not the time for it, so its file says what it prints.
+        let Some(said) = shown(l.sources.at(0).text.as_bytes()) else {
+            t.skipped = Some(NO_END);
+            return t
+        };
+        // An editor strips the blank after a trace that has nothing.
+        if said.as_bytes().ends_with(b"\ntrace:\n") {
+            let _ = said.pop();
+            said.extend_from_str(" \n")
+        };
+        let said = String::from_utf8_lossy(&said);
+        let status = status_of(&said);
+        expected.said.push((said, status));
+        expected.went.push(Went { said: 0, coins: Buf::new(), frees: false });
+        expected.default = true
+    };
+    let text = l.sources.at(0).text.as_bytes();
+    if path.starts_with(b"tests/native/") && let Some(w) = unlike(text, &expected) {
+        t.wrong.push(w)
+    };
+    let Ok(libraries) = named(&asked_for(text), of.target) else {
+        t.skipped = Some(NO_LIBRARY);
+        return t
+    };
+    with Std(&of.std) { completed(&mut l) };
+    let asked = runs(&expected);
+    let counts: Buf<(u64, Int)> = Buf::new();
+    for (short, level) in [(false, "-O0"), (true, "-O")] {
+        let exe = join(&of.dir, String::from_fmt(f"{k}{level}").as_bytes());
+        if let Err(why) = made(&mut l, short, of, &libraries, &exe) {
+            t.wrong.push(String::from_fmt(f"{level}: {why}"));
+            break
+        };
+        let p = Compiled { exe: &exe, level, cpu: of.cpu, expected: &expected };
+        for a in &asked, i in 0.. {
+            t.runs +|= 1;
+            match p.compared(a, false) {
+                Ok(n) => {
+                    if !short {
+                        counts.push(n)
+                    } else if counts.as_slice().get(i).copied() != Some(n) {
+                        let (taken, left) = n;
+                        t.wrong.push(
+                            String::from_fmt(
+                                f"{level}, {Coin(&a.coins)}: takes {taken} blocks and leaves {left}, not as at -O0",
+                            ),
+                        )
+                    }
+                },
+                Err(why) => t.wrong.push(why),
+            }
+        };
+        if threads && short && let Some(a) = asked.first() {
+            t.runs +|= 1;
+            if let Err(why) = p.compared(a, true) { t.wrong.push(why) }
+        };
+        let _ = remove_file(&exe);
+    };
+    t
+}
+
+// The program at `path`, whole; why it is not read.
+fn read(path: &[u8], std: &[u8]) -> Result<Loaded, String> with
+    Files,
+    Many,
+    Env,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    let text = match read_text(path) {
+        Ok(t) => t,
+        Err(why) => return Err(unread(path, why)),
+    };
+    let l = loaded(path, text, std, Reads::Program)?;
+    let wrong = l.found.iter().find(|d| d.severity == Severity::Error);
+    if let Some(d) = wrong { return Err(String::from_fmt(f"{d.code}: {d.text}")) };
+    if let Some(what) = l.outside.first() { return Err(String::from_fmt(f"outside: {what}")) };
+    if l.core.is_none() { return Err(String::from_str("it has no Core W")) };
+    Ok(l)
+}
+
+// Std's files, for what the `use` lines of a Core W file name.
+handler Std(dir: &[u8]) for Source with Files, Alloc {
+    fallible fn read(path, to) {
+        let rest = path.strip_prefix(b"std/") ?? return false;
+        read_file(&join(self.dir, rest), to).is_ok()
+    }
+}
+
+// What the file of a program says it prints, where the interpreter's first path prints something else.
+fn unlike(text: &[u8], e: &Expected) -> Option<String> with Alloc, Panic {
+    let want = shown(text)?;
+    let got = &e.said[e.went.first()?.said].0;
+    if e.default && got.as_bytes().trim() != want.as_bytes().trim() {
+        Some(String::from_fmt(f"its file says:\n{want}interpreted:\n{got}"))
+    } else {
+        None
+    }
+}
+
+// The libraries that the file of a program says to build it with: `--link-lib <name>`.
+fn asked_for(text: &[u8]) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for line in text.lines() {
+        if !line.starts_with(b"//") { continue };
+        if let Some((_, rest)) = line.split_once_str(b"--link-lib ") {
+            let (name, _) = rest.split_once(b' ') ?? (rest, b"");
+            out.push(name.to_buf())
+        }
+    };
+    out
+}
+
+// ── What the interpreter says ──
+
+// A host with nothing but its processor.
+handler On(cpu: Cpu) for World with World {
+    fallible fn cpu(feature) {
+        self.cpu.has(feature)
+    }
+    ..World
+}
+
+// How many blocks a run leaves in the heap, and how often it says that it may.
+handler Leaves(n: &Atomic<usize>): shared for Watch with Watch, Panic {
+    fallible fn noted(m, what) {
+        match what {
+            Unfreed(n) => self.n.store(self.n.load(Relaxed) + n, Relaxed),
+            GivesUp => self.n.store(self.n.load(Relaxed) + 1, Relaxed),
+            _ => (),
+        };
+        Watch.noted(m, what)
+    }
+    ..Watch
+}
+
+fn is_schedule(c: Choice) -> Bool {
+    c is Schedule | Preempt | StaleRead | StoreOrder | Older
+}
+
+// Whether a compiled run on the simulated device never goes the rarer way of `c`.
+fn is_device(c: Choice) -> Bool {
+    c is Device | DeviceOldest | DeviceFault | Short | WouldBlock | Pause
+}
+
+// The paths of `l`'s program, the last answer that may going the other way each time.
+fn interpreted(l: &mut Loaded, cpu: Cpu) -> Expected with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+{
+    let out = Expected {
+        said: Buf::new(),
+        went: Buf::new(),
+        scheduled: false,
+        foreign: false,
+        default: false,
+        lacks: None,
+        long: false,
+    };
+    let Some(prog) = l.core.take() else { return out };
+    let std = reached(&prog, &mut Buf::new());
+    let t = Trees::new(std, prog);
+    let code = compile(&mut t);
+    out.foreign = foreign(&code);
+    {
+        with Nowhere;
+        with On(cpu);
+        out.walk(&code, &t.prog.places, &l.sources)
+    };
+    let Trees { prog, .. } = t;
+    l.core = Some(prog);
+    out
+}
+
+// The answers of the path after the one that `made` was: its last ordinary one goes the other way.
+fn other_way(made: &[Answer]) -> Option<Buf<Bool>> with Alloc, Panic {
+    let k = (0..made.len()).iter().rfind(|i| !made[*i].yes)?;
+    let next: Buf<Bool> = Buf::with_capacity(k +| 1);
+    for a in made, i in 0.. { if i < k { next.push(a.yes) } };
+    next.push(true);
+    Some(next)
+}
+
+impl Expected {
+    fn walk(&mut self, code: &Code, places: &Places, at: &Sources) with
+        World,
+        Lock,
+        Alloc {alloc: tail},
+        Panic quiet,
+    {
+        let path = mutex(Path::new(Coins { yes: Buf::new() }, Rarely {}));
+        let given: Buf<Bool> = Buf::new();
+        let known: HashMap<String, usize> = HashMap::new();
+        let ended = false;
+        let steps = 0u64;
+        for i in 0..SCHEDULED {
+            if i == PATHS && !self.scheduled { break };
+            path.with_lock(|p| p.begin(&given, Rarely {}));
+            let left: Atomic<usize> = atomic(0);
+            let m = Machine::new(code, FUEL);
+            let stage = {
+                with Blind;
+                with Follow(&path, false);
+                with Leaves(&left);
+                match program::run(&mut m, &mut Seen::new()) {
+                    Some(ran) => Stage::Over(ran),
+                    None => Stage::Rests,
+                }
+            };
+            let made = path.with_lock(|p| replace(&mut p.made, Buf::new()));
+            self.scheduled |= made.iter().any(|a| is_schedule(a.what));
+            let Stage::Over(ran) = stage else { break };
+            let ends = ran.end.outcome().is_some();
+            let stuck = ran.end is End::Stopped(Stopped::Limit(Limit::Deadlock));
+            let is_out = ran.end is End::Stopped(Stopped::Limit(Limit::Fuel));
+            if ends || stuck {
+                ended = true;
+                if !made.iter().any(|a| a.yes && is_device(a.what)) {
+                    if i == 0 { self.default = true };
+                    self.keep(&ran, &made, left.load(Relaxed) == 0, places, at, &mut known)
+                }
+            } else if self.lacks.is_none() {
+                let text: Buf<u8> = Buf::new();
+                program::told(&ran, places, at, FUEL, None, &mut text);
+                self.lacks = Some(
+                    String::from_fmt(f"interpreted: {String::from_utf8_lossy(&text)}"),
+                )
+            };
+            steps += FUEL - m.fuel;
+            // What the first path cannot end in time, no other will.
+            self.long |= is_out;
+            if STEPS <= steps || self.long && !ended { break };
+            let Some(next) = other_way(&made) else { break };
+            given = next
+        };
+        if !ended { self.went.clear() }
+    }
+
+    fn keep(
+        &mut self,
+        ran: &program::Ran,
+        made: &[Answer],
+        frees: Bool,
+        places: &Places,
+        at: &Sources,
+        known: &mut HashMap<String, usize>,
+    ) with Alloc, Panic {
+        let text: Buf<u8> = Buf::new();
+        let status = program::told(ran, places, at, FUEL, None, &mut text);
+        let text = String::from_utf8_lossy(&text);
+        let said = match known.get(&text) {
+            Some(&n) => n,
+            None => {
+                let n = self.said.len();
+                known.insert(text.clone(), n);
+                self.said.push((text, status));
+                n
+            },
+        };
+        let coins: Buf<u32> = Buf::new();
+        let n = 0u32;
+        for a in made {
+            if is_schedule(a.what) || is_device(a.what) { continue };
+            if a.yes { coins.push(n) };
+            n += 1
+        };
+        self.went.push(Went { said, coins, frees })
+    }
+}
+
+// The runs that go every way a compiled one does: paths apart by what it has no say in are one run,
+// which may end as each of them.
+fn runs(e: &Expected) -> Buf<Asked> with Alloc, Panic {
+    let out: Buf<Asked> = Buf::new();
+    for w in &e.went {
+        if let Some(i) = out.iter().position(|a| a.coins.as_slice() == w.coins.as_slice()) {
+            out[i].may.push(w.said);
+            out[i].frees &= w.frees
+        } else {
+            let may: Buf<usize> = Buf::new();
+            may.push(w.said);
+            out.push(Asked { coins: w.coins.clone(), may, frees: w.frees })
+        }
+    };
+    if e.foreign {
+        let all = out.iter().all(|a| a.frees);
+        for a in &mut out { a.frees = all }
+    };
+    out
+}
+
+// Whether `main` takes an effect that a C library handles: the interpreter answers for its model.
+fn foreign(c: &Code) -> Bool {
+    !c.linked.is_empty()
+}
+
+// What a program exits with, by the outcome it prints.
+fn status_of(said: &String) -> u8 {
+    let (_, outcome) = said.as_bytes().split_once_str(b"outcome: ") ?? return 0;
+    let (line, _) = outcome.split_once(b'\n') ?? (outcome, b"");
+    match line.split_once(b' ') {
+        Some((b"value", _)) => 0,
+        Some((b"exit", n)) => n.parse_u64().ok().and_then(|n| u8::try_from(n)) ?? 0,
+        Some((b"inconclusive", _)) => 4,
+        _ => 9,
+    }
+}
+
+// ── The program compiled ──
+
+// Makes the program of `l` at `exe`; why there is none.
+fn made(
+    l: &mut Loaded,
+    short: Bool,
+    of: &Shared,
+    libraries: &[Library],
+    exe: &[u8],
+) -> Result<Unit, String> with
+    Files,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let Some(core) = &mut l.core else { return Err(String::from_str("it has no Core W")) };
+    let object = object(core, &l.sources, short, of.target)?;
+    // What the runtime has not is a function of C's.
+    let alone = if libraries.is_empty() {
+        match linked(of.target, &of.runtime.beside(&object, false, false, &[])) {
+            Ok(b) => Some(b),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let whole = match alone {
+        Some(b) => b,
+        None => linked(of.target, &of.runtime.beside(&object, false, true, libraries))?,
+    };
+    match write_file(exe, &whole).and_then(|_| set_mode(exe, 0o755)) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(String::from_fmt(f"{exe}: {e}")),
+    }
+}
+
+fn object(
+    core: &mut ast::Program,
+    texts: &Sources,
+    short: Bool,
+    t: Target,
+) -> Result<Buf<u8>, String> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let faults: Buf<String> = Buf::new();
+    let made = {
+        with Faults(&mut faults);
+        with Outside(String::new());
+        let (idx, types) = index(core, texts);
+        let options = Options { hints: short, short, ..Options::plain(true) };
+        let (mir, first, _) = lowered(&idx, types, &options);
+        if short {
+            mir.signed = t is X86_64;
+            shortened(&mut mir, Some(first));
+            check(&mir)
+        };
+        Ok(relocatable(&assembled(t, &mir, Some((first, options.init())), false, short)))
+    };
+    if faults.is_empty() { made } else { Err(faults.remove(0)) }
+}
+
+handler Outside(mut what: String) for Refuse -> Result<Buf<u8>, String> with Alloc {
+    fn outside(what, unit) {
+        self.what = String::from_fmt(f"outside: {what} in `{unit}`")
+    }
+    fn stop() {
+        Err(self.what.clone())
+    }
+}
+
+handler Faults(to: &mut Buf<String>) for Fault with Alloc {
+    fn wrong(f, name, at, what) {
+        self.to.push(String::from_fmt(f"function {f} `{name}`, instruction {at}: {what}"))
+    }
+}
+
+// ── Its runs ──
+
+struct Compiled: copy {
+    exe: &[u8],
+    level: Str,
+    cpu: Cpu,
+    expected: &Expected,
+}
+
+// Answers as `--coins` writes them.
+struct Coin(&[u32]): copy;
+
+impl Display for Coin {
+    fn fmt(&self) with Fmt {
+        if self.0.is_empty() { return "(none)".fmt() };
+        for c in self.0, i in 0.. {
+            if 0 < i { ",".fmt() };
+            c.fmt()
+        }
+    }
+}
+
+// The longest an environment's variable is made: Linux takes 128 KiB.
+const LONG: usize = 100_000;
+
+impl Compiled {
+    // Runs it under the answers of `a`, its branches on `threads` or in turns; how many blocks it took
+    // from the heap and left there, or what it did that no path did.
+    fn compared(self, a: &Asked, threads: Bool) -> Result<(u64, Int), String> with
+        Files,
+        Processes,
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let counts: Buf<u8> = self.exe.to_buf();
+        counts.extend_from_str(".heap");
+        let coins = String::from_fmt(f"{Coin(&a.coins)}");
+        let c = Command::new(self.exe);
+        let flags = String::from_fmt(f"--report --alloc-count-file {counts}");
+        if !threads { flags.push_str(" --sequential-par") };
+        let long: Buf<u8> = self.exe.to_buf();
+        long.extend_from_str(".coins");
+        if LONG < coins.as_bytes().len() {
+            let _ = write_file(&long, coins.as_bytes());
+            flags.push_fmt(f" --coins-file {long}")
+        } else if !a.coins.is_empty() {
+            flags.push_fmt(f" --coins {coins}")
+        };
+        c.var("WEIR_RT", flags.as_bytes());
+        c.var("WEIR_DEVICE", b"sim");
+        c.var("WEIR_CPU", String::from_fmt(f"{self.cpu}").as_bytes());
+        let ran = started(&c)?;
+        let _ = remove_file(&long);
+        let on = if threads { ", on threads" } else { "" };
+        let at = String::from_fmt(f"{self.level}{on}, --coins {coins}");
+        let said = String::from_utf8_lossy(&ran.out);
+        let e = self.expected;
+        let k = e.said.iter().position(|s| s.0.as_bytes() == said.as_bytes());
+        let status = k.map(|k| e.said[k].1);
+        let wild = threads || e.scheduled || e.foreign;
+        let first = if e.default && a.coins.is_empty() { a.may.first().copied() } else { None };
+        let right = k.is_some_and(|k| if wild { true } else { a.may.contains(&k) });
+        if !right || !threads && !e.foreign && first.is_some() && first != k {
+            let want = &e.said[first ?? a.may[0]].0;
+            return Err(
+                String::from_fmt(
+                    f"{at}: {ran.end}\ngot:\n{said}{String::from_utf8_lossy(&ran.err)}\nwant:\n{want}",
+                ),
+            )
+        };
+        let status = status ?? 0;
+        if ran.end != child::End::Exit(status) {
+            return Err(String::from_fmt(f"{at}: {ran.end}, want exit {status}\n{said}"))
+        };
+        let text: Buf<u8> = Buf::new();
+        let _ = read_file(&counts, &mut text);
+        let _ = remove_file(&counts);
+        let (taken, left) = text.as_bytes().trim().split_once(b' ') ?? (b"", b"");
+        let (Ok(taken), Ok(left)) = (taken.parse_u64(), left.parse_int()) else {
+            return Err(String::from_fmt(f"{at}: it wrote no counts of its heap"))
+        };
+        // One that halts owes no destruction.
+        let halts = contains(&ran.out, b"outcome: halt") || contains(&ran.out, b"outcome: inconcl");
+        if a.frees && left != 0 && !halts {
+            return Err(
+                String::from_fmt(
+                    f"{at}: it leaves {left} blocks, where the interpreter leaves none",
+                ),
+            )
+        };
+        Ok((taken, left))
+    }
+}
+
+// A program just written may still be open in another that starts at this moment (ETXTBSY).
+fn started(c: &Command) -> Result<Ran, String> with Processes, Alloc {alloc: tail} {
+    for _ in 0..200 {
+        match run_child(c, LIMIT) {
+            Ok(r) => return Ok(r),
+            Err(e) if e.errno() == Some(26) => rest(1),
+            Err(e) => return Err(String::from_fmt(f"it does not start: {e}")),
+        }
+    };
+    Err(String::from_str("it does not start: the file is busy"))
+}

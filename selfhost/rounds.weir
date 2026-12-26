@@ -16,7 +16,7 @@ use interp::comptime::{Outcome, outcomes};
 use interp::stop::{Limit, Monitor, Stopped};
 use interp::trees::{Trees};
 use place::{Places, Sources};
-use refuse::{Refuse};
+use refuse::{Refusal, Refusals, Refuse, Refusing};
 
 // What the checker held true at the statement or expression at `at`, in the code of `unit`
 // (`Report::believes`).
@@ -71,11 +71,17 @@ pub fn believed(
         held.of.clear();
         let found: Buf<Found> = Buf::new();
         let by = Units { rows: Buf::new(), names: Buf::new(), pass: 0 };
-        let gaps: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
-        {
+        // What a round refuses, the next may not.
+        let gaps: Buf<Refusal> = Buf::new();
+        let whole = {
             with Kept(&mut found, &mut by, &mut *held);
-            with Gaps(&mut gaps);
-            judge(prog, std, &mut e)
+            with Refusals(&mut gaps);
+            judge(prog, std, &mut e);
+            true
+        };
+        if !whole {
+            for g in &gaps { outside(&g.what, &g.unit) };
+            stop()
         };
         let again = match next(&mut e, prog, library, &by, found.len()) {
             Next::Done => false,
@@ -86,7 +92,7 @@ pub fn believed(
             Next::Again => true,
         };
         if replace(&mut e.ahead, false) || again { continue };
-        for (what, unit) in &gaps { outside(what, unit) };
+        for g in &gaps { outside(&g.what, &g.unit) };
         found.append(&mut stopped);
         return found
     }
@@ -228,7 +234,7 @@ fn learned(
     prog: &Program,
     e: &mut Evaluated,
     stopped: &mut Buf<Found>,
-) -> Bool with Alloc, Panic, Refuse {
+) -> Bool with Refusing {
     let changes = false;
     for (line, o) in all.into_iter() {
         match o {
@@ -400,23 +406,5 @@ handler Kept(out: &mut Buf<Found>, mut units: &mut Units, mut held: &mut Beliefs
     }
     tail fn nth_report(i) {
         self.out.as_slice().get(i).map(|f| (f.rule, f.at))
-    }
-}
-
-// What a round refuses, which the next may not.
-handler Gaps(to: &mut Buf<(Buf<u8>, Buf<u8>)>) for Refuse with Alloc, Refuse {
-    fn outside(what, unit) {
-        self.to.push((Buf::from_slice(what), Buf::from_slice(unit)))
-    }
-    fn stop() {
-        Refuse.stop()
-    }
-}
-
-// For `bodies`: what std has that is not read was refused as its heads were.
-pub handler Unread for Refuse -> Heads with Alloc {
-    fn outside(_what, _unit) {}
-    fn stop() {
-        Heads::none()
     }
 }

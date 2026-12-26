@@ -1,0 +1,414 @@
+// The surface's cases (tests/surface/): each is elaborated and checked, and what is told of it, the
+// surface's own rules, Core W's and the warnings, is exactly what its header says, in code and in
+// the author's words; then it runs as a case of Core W does. One that transcribes a case of
+// tests/corpus breaks the same rules and ends the same way. `MANIFEST` says which are transcribed.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String, ToBuf, joined};
+use check::items::{rooted};
+use check::program::{follow};
+use diag::{Diagnostic, Layout, Severity, render};
+use elab::alone::{Judged, whole};
+use elab::cx::{Cx};
+use elab::heads::{Heads};
+use elab::hir::{Item};
+use elab::load::{Source};
+use elab::lose::{Every};
+use elab::name::{MAIN};
+use elab::remedy::{reported};
+use elab::unused::{accepted_only, in_place};
+use gate::header::{Header, Pair, header};
+use gate::notation::{notation};
+use gate::part::{Chosen, Judge, files_in};
+use gate::runs::{Subject, accepted, refused};
+use gate::shelf::{Beside, Shelf};
+use gate::verdict::{Broken, Dies, Unjudged, differ};
+use interp::compile::{compile};
+use interp::trees::{Trees};
+use many::{Alone, Many, each};
+use place::{Sources};
+use rounds;
+use surface::lex::{lex};
+use surface::token::{Syntax};
+use table::{rows};
+use tool::files::{Files, file_name, read_text};
+
+const CASES: [&[u8]; 2] = [b"tests/surface/accept", b"tests/surface/reject"];
+const CORPUS: [&[u8]; 2] = [b"tests/corpus/accept", b"tests/corpus/reject"];
+
+// The name of the case in the file `path`, which both corpora call it by.
+fn case_of(path: &[u8]) -> &[u8] {
+    let name = file_name(path);
+    match name.rsplit_once(b'.') {
+        Some((stem, _)) => stem,
+        None => name,
+    }
+}
+
+// A case of the corpus.
+struct Core {
+    text: Buf<u8>,
+    accept: Bool,
+    // Whether its `//|` lines show it in the surface's words.
+    shown: Bool,
+}
+
+// What the first line of the case `id` is wrong about, and whether it transcribes `core`.
+fn first_line(
+    id: &[u8],
+    accept: Bool,
+    line: &[u8],
+    core: Option<&Core>,
+) -> Result<Bool, String> with Alloc {
+    if let Some(rest) = line.strip_prefix(b"// surface-only ") {
+        let Some((name, rest)) = rest.split_once(b' ') else {
+            return Err(String::from_str("its first line has no `✅` or `❌`"))
+        };
+        if name != id { return Err(String::from_fmt(f"its first line names `{name}`")) };
+        let Some(why) = rest.strip_prefix(if accept { "✅" } else { "❌" }.as_bytes()) else {
+            return Err(String::from_str("its first line's mark is not its directory's"))
+        };
+        if why.trim().is_empty() {
+            return Err(String::from_str("its first line says nothing of it"))
+        };
+        return Ok(false)
+    };
+    let Some(name) = line.strip_prefix(b"// surface ") else {
+        return Err(
+            String::from_str(
+                "its first line is neither `// surface <ID>` nor `// surface-only <ID> ✅|❌ <summary>`",
+            ),
+        )
+    };
+    if name.trim() != id { return Err(String::from_fmt(f"its first line names `{name}`")) };
+    match core {
+        Some(c) if c.accept == accept => Ok(true),
+        Some(_) => Err(
+            String::from_str("the case of tests/corpus it transcribes has the other verdict"),
+        ),
+        None => Err(String::from_str("it transcribes a case that tests/corpus has not")),
+    }
+}
+
+// What a transcription's own header leaves out, its case of Core W says.
+fn filled(h: &mut Header, core: Header) with Free {
+    let Header { outcome, every, outcomes, trace, io_faults, weak, .. } = core;
+    if h.outcome.is_none() { h.outcome = outcome };
+    if h.every.is_none() { h.every = every };
+    if h.outcomes.is_none() { h.outcomes = outcomes };
+    if h.trace.is_none() { h.trace = trace };
+    h.io_faults = h.io_faults.or(io_faults);
+    h.weak = h.weak.or(weak)
+}
+
+fn writes_main(cx: &Cx) -> Bool with Panic {
+    for &i in rows(&cx.hir.items, cx.hir.files[0].items) {
+        if let Item::Fn(f) = i { if cx.hir.fn_row(f).name == MAIN { return true } }
+    };
+    false
+}
+
+// Elaborates the program at `path` and checks what is left of it, `cx.faults` all that is told of it;
+// `steps`: what the aborts the check followed run, `gap`: what is not judged.
+fn checked(
+    path: &[u8],
+    cx: &mut Cx,
+    steps: &mut Buf<(u32, u32)>,
+    gap: &mut Option<String>,
+) -> Option<Judged> with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal quiet terminates,
+    Stderr quiet terminates,
+{
+    let left: Option<Judged> = None;
+    {
+        with Unjudged(gap);
+        with Every;
+        left = whole(cx, path);
+        true
+    };
+    let l = left?;
+    let lacks = gap.is_none() && !writes_main(cx);
+    let found = Buf::new();
+    {
+        with Unjudged(gap);
+        with Every;
+        let Judged { prog, heads, .. } = &mut l;
+        found = rounds::judged(
+            prog,
+            heads,
+            &rounds::library(&cx.hir.sources),
+            |p, lines| {
+                with Dies(path);
+                rounds::ran(p, lines, |_| Heads::none())
+            },
+            |p, std, e| {
+                *steps = follow(p, std, e);
+                if lacks { rooted(p) }
+            },
+        );
+        true
+    };
+    let ds = reported(cx, &l.prog, found);
+    cx.faults.append(&mut ds);
+    accepted_only(&mut cx.faults);
+    in_place(&mut cx.faults);
+    Some(l)
+}
+
+handler Unlexed for Syntax {
+    fallible fn error(_lo, _hi, _msg, _mend) {}
+}
+
+// The first of `ds` that points into a comment or between two tokens of the case's file.
+fn in_no_code(ds: &Buf<Diagnostic>, of: &Sources) -> Option<String> with Alloc, Panic {
+    let l = with Unlexed { lex(&of.at(0).text) };
+    let toks = l.toks.as_slice();
+    for d in ds {
+        if d.at.file != 0 || d.at.hi == 0 { continue };
+        let k = toks.partition_point(|t| t.hi <= d.at.lo);
+        let t = toks.get(k) ?? continue;
+        if t.tok.is_trivia() && t.lo <= d.at.lo {
+            return Some(
+                String::from_fmt(f"{d.code} is told at {of.loc(d.at)}, where no code is: {d.text}"),
+            )
+        }
+    };
+    None
+}
+
+// The rule and the line of each of `ds` of severity `s`, 0 for one that is not in the case's file.
+fn pairs(ds: &Buf<Diagnostic>, s: Severity, of: &Sources) -> Buf<(Pair, String)> with Alloc, Panic {
+    let out: Buf<(Pair, String)> = Buf::new();
+    for d in ds {
+        if d.severity != s { continue };
+        let line = if d.at.file == 0 { of.loc(d.at).line } else { 0 };
+        out.push((Pair { line, rule: String::from_str(d.code) }, d.text.clone()))
+    };
+    out
+}
+
+// The rules of `ps`, each once, by name.
+fn rules(ps: &Buf<Pair>) -> Buf<String> with Alloc {
+    let out: Buf<String> = Buf::new();
+    for p in ps { if !out.contains(&p.rule) { out.push(p.rule.clone()) } };
+    out.sort();
+    out
+}
+
+// Notation of Core W that one case may show, and why: a `for` loop's iterator is a local that
+// elaboration binds, and naming it by the expression iterated needs that expression's text.
+const PULLS: (&[u8], &[u8]) = (b"R-iter-buf-push-while-pulling", b"__it");
+
+// What of the case at `path` is not as its header says.
+fn judge(
+    path: &[u8],
+    accept: Bool,
+    core: Option<&Core>,
+    own: &Shelf,
+    std: &Shelf,
+) -> Option<String> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let text = own.get(path)?;
+    let h = match header(text) {
+        Ok(h) => h,
+        Err(why) => return Some(why),
+    };
+    if let Some(why) = h.misplaced(accept) { return Some(String::from_str(why)) };
+    if h.parse.is_some() || !accept && h.io_faults.is_some() {
+        return Some(String::from_str("a surface case has no PARSE, and one refused no IO-FAULTS"))
+    };
+    let transcribes = match first_line(case_of(path), accept, text.lines().next() ?? b"", core) {
+        Ok(t) => t,
+        Err(why) => return Some(why),
+    };
+    let core = match core {
+        Some(c) if transcribes => match header(&c.text) {
+            Ok(h) => Some(h),
+            Err(why) => return Some(why),
+        },
+        _ => None,
+    };
+    with Alone;
+    with Beside(own, std);
+    compared(path, text, h, core)
+}
+
+fn compared(path: &[u8], text: &Buf<u8>, h: Header, core: Option<Header>) -> Option<String> with
+    Source,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let cx = Cx::new();
+    let steps: Buf<(u32, u32)> = Buf::new();
+    let gap: Option<String> = None;
+    let left = checked(path, &mut cx, &mut steps, &mut gap);
+    let of = &cx.hir.sources;
+    if let Some(why) = differ(&h.errors, &pairs(&cx.faults, Severity::Error, of)) {
+        return Some(why)
+    };
+    if let Some(why) = differ(&h.warnings, &pairs(&cx.faults, Severity::Warning, of)) {
+        return Some(String::from_fmt(f"warnings: {why}"))
+    };
+    if gap.is_some() { return gap };
+    if let Some(why) = in_no_code(&cx.faults, of) { return Some(why) };
+    if !cx.faults.is_empty() {
+        let out: Buf<u8> = Buf::new();
+        { with ToBuf(&mut out) { render(&cx.faults, Layout::Short, of) } };
+        let also = if case_of(path) == PULLS.0 { PULLS.1 } else { b"" };
+        if let Some(why) = notation(&out, text, also) { return Some(why) }
+    };
+    let accept = h.errors.is_empty();
+    // One that breaks a rule of the surface leaves no program to run.
+    let runs = !h.errors.iter().any(|e| e.rule.as_bytes().starts_with(b"S-"));
+    if let Some(c) = core {
+        if !runs { return Some(String::from_str("a transcription breaks a rule of the surface")) };
+        if accept {
+            filled(&mut h, c)
+        } else {
+            let (want, got) = (rules(&c.errors), rules(&h.errors));
+            if want != got {
+                return Some(
+                    String::from_fmt(
+                        f"the case it transcribes breaks {joined(&want, ", ")}, this {joined(&got, ", ")}",
+                    ),
+                )
+            }
+        }
+    };
+    if !runs { return None };
+    let Some(Judged { prog, .. }) = left else {
+        return Some(String::from_str("nothing is left of it to run"))
+    };
+    with Dies(path);
+    let trees = Trees::new(Heads::none(), prog);
+    let code = compile(&mut trees);
+    let s = Subject { code: &code, places: &trees.prog.places, texts: of };
+    if accept { accepted(&s, &h, &steps) } else { refused(&s, &h) }
+}
+
+const MANIFEST: &[u8] = b"tests/surface/MANIFEST";
+
+// Tells what `MANIFEST` is wrong about: each case of tests/corpus with `//|` lines is on one line of it,
+// `<ID> ported`, `<ID> deferred <milestone> <reason>` or `<ID> core-only <rule> <reason>`, and one is
+// `ported` where a case `transcribed` it.
+fn manifest(corpus: &HashMap<Buf<u8>, Core>, transcribed: &HashSet<Buf<u8>>) with
+    Judge,
+    Files,
+    Alloc,
+    Panic,
+{
+    let text = read_text(MANIFEST).ok() ?? Buf::new();
+    let met: HashSet<Buf<u8>> = HashSet::new();
+    let bad = false;
+    let tell = |line: u32, id: &[u8], why: Str| {
+        bad = true;
+        failed(MANIFEST, line, &String::from_fmt(f"`{id}` {why}"))
+    };
+    for l in text.lines(), n in 1u32.. {
+        let l = l[..l.iter().position(|c| *c == b'#') ?? l.len()].trim();
+        if l.is_empty() { continue };
+        let words: Buf<&[u8]> = Buf::new();
+        for w in l.split(b' ') { if !w.is_empty() { words.push(w) } };
+        let id = words[0];
+        let ported = match &words[1..] {
+            [b"ported"] => true,
+            [b"deferred", _, _, ..] => false,
+            [b"core-only", rule, _, ..] if *rule == b"PARSE"
+                || rule.starts_with(b"R-")
+                || rule.starts_with(b"W-") => false,
+            _ => {
+                tell(n, id, "has no status, or one without its reason");
+                continue
+            },
+        };
+        if !met.insert(Buf::from_slice(id)) { tell(n, id, "is there twice") };
+        match corpus.get_view(id) {
+            None => tell(n, id, "is no case of tests/corpus"),
+            Some(c) if !c.shown => tell(n, id, "has no `//|` lines"),
+            Some(_) => (),
+        };
+        if ported != transcribed.contains_view(id) {
+            tell(
+                n,
+                id,
+                if ported {
+                    "is `ported`, and no case transcribes it"
+                } else {
+                    "is transcribed, and not `ported`"
+                },
+            )
+        }
+    };
+    for (id, c) in corpus.iter() {
+        if c.shown && !met.contains(id) { tell(0, id, "has `//|` lines and is not in it") }
+    };
+    for id in transcribed {
+        if !met.contains(id) { tell(0, id, "is transcribed and is not in it") }
+    };
+    if !bad { passed(1) }
+}
+
+pub fn surface(of: &Chosen, std: &Shelf) with
+    Judge,
+    Files,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet,
+    Fatal portable quiet terminates,
+    Stderr portable quiet terminates,
+{
+    let corpus: HashMap<Buf<u8>, Core> = HashMap::new();
+    for &dir in &CORPUS, k in 0.. {
+        let accept = k == 0;
+        for name in &files_in(dir, b".w") {
+            let text = read_text(name).ok() ?? continue;
+            let shown = text.lines().any(|l| l.starts_with(b"//|"));
+            corpus.insert(Buf::from_slice(case_of(name)), Core { text, accept, shown });
+        }
+    };
+    let (all, own): (Buf<Buf<u8>>, Buf<Shelf>) = (Buf::new(), Buf::new());
+    for dir in CASES {
+        all.append(&mut files_in(dir, b".weir"));
+        own.push(Shelf::of_programs(dir))
+    };
+    if of.takes(MANIFEST) {
+        let transcribed: HashSet<Buf<u8>> = HashSet::new();
+        for name in &all {
+            let accept = name.as_bytes().starts_with(CASES[0]);
+            let text = own[if accept { 0 } else { 1 }].get(name) ?? continue;
+            if text.as_bytes().starts_with(b"// surface ") {
+                transcribed.insert(Buf::from_slice(case_of(name)));
+            }
+        };
+        manifest(&corpus, &transcribed)
+    };
+    let names = of.of(all);
+    let whys = each(names.len(), |i| {
+        with Broken;
+        let accept = names[i].as_bytes().starts_with(CASES[0]);
+        judge(
+            &names[i],
+            accept,
+            corpus.get_view(case_of(&names[i])),
+            &own[if accept { 0 } else { 1 }],
+            std,
+        )
+    });
+    for why in &whys, n in &names { if let Some(w) = why { failed(n, 0, w) } else { passed(1) } }
+}
