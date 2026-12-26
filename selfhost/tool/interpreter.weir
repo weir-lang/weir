@@ -3,7 +3,6 @@
 use std::buf::{Buf};
 use std::string::{String, append_fmt};
 use ast;
-use elab::heads::{Heads};
 use elab::load::{Source};
 use interp::code::{Code};
 use interp::compile;
@@ -22,7 +21,7 @@ use interp::host::{Features, Handed, Process, Reached};
 use interp::trees::{Trees, reached};
 use many::{AtMost, Many};
 use place::{Place, Places, Sources};
-use refuse::{Refuse};
+use refuse::{Refusal};
 use tool::request::{CoinPath, Draws, ExploreOptions};
 use tool::exit::{Exit};
 use tool::os::{Os, terminated};
@@ -52,17 +51,13 @@ fn handed(of: &Given) -> Option<Handed> with Os, Env, Sys, Alloc, Panic {
 // The trees of `l`'s program, with std's part that the `use` lines of a Core W file reach.
 fn trees(l: &mut Loaded) -> Option<Trees> with Many, Source, Lock portable, Alloc portable, Panic {
     let prog = l.core.take()?;
-    let std = with Unread(&mut l.outside) { reached(&prog) };
+    let refused: Buf<Refusal> = Buf::new();
+    let std = reached(&prog, &mut refused);
+    for r in &refused {
+        let text = String::from_fmt(f"{r.what} in std's `{r.unit}`");
+        l.outside.push(Buf::from_slice(text.as_bytes()))
+    };
     Some(Trees::new(std, prog))
-}
-
-handler Unread(to: &mut Buf<Buf<u8>>) for Refuse -> Heads with Alloc {
-    fn outside(what, unit) {
-        self.to.push(Buf::from_slice(String::from_fmt(f"{what} in std's `{unit}`").as_bytes()))
-    }
-    fn stop() {
-        Heads::none()
-    }
 }
 
 // Runs `l`'s program on the path `of.coins`.
@@ -166,7 +161,7 @@ fn on_path(
     if let End::Stopped(Stopped::Later(what)) = &ran.end { return lacking(what.as_bytes()) };
     let status = program::told(&ran, places, at, of.fuel, of.compiled, &mut out);
     let exit = earned(&ran.end, status);
-    Interpreted::Ran { report: out, exit }
+    Interpreted::Ran { report: out, exit, paths: Buf::new() }
 }
 
 // Runs every path of `l`'s program that `of` leaves in.
@@ -255,7 +250,19 @@ fn on_all(
             exit = Exit::Unconformed
         }
     };
-    Interpreted::Ran { report: out, exit }
+    let paths: Buf<(String, CoinPath)> = Buf::new();
+    for f in &ex.outcomes { paths.push((f.outcome.clone(), path_of(&f.first))) };
+    if let Some((coins, ran)) = &ex.last { paths.push((ending(&ran.end), path_of(coins))) };
+    Interpreted::Ran { report: out, exit, paths }
+}
+
+// What the path that ended an exploration came to, in a few words.
+fn ending(e: &End) -> String with Alloc {
+    match e {
+        End::Stopped(Stopped::Violation(m, _)) => String::from_fmt(f"violation[{m.name()}]"),
+        End::Stopped(Stopped::IllFormed(_)) => String::from_str("ill-formed"),
+        _ => e.outcome() ?? String::from_str("stopped"),
+    }
 }
 
 // Prints each step of `walk` in the program's own files that is none of `steps`; whether there was none.
@@ -314,6 +321,18 @@ fn earned(e: &End, status: u8) -> Exit {
             _ => Exit::Failed,
         },
     }
+}
+
+fn path_of(c: &Coins) -> CoinPath with Alloc {
+    let out = CoinPath::none();
+    for y in &c.yes {
+        match y.space {
+            Space::Coins => out.coins.push(y.at),
+            Space::Pauses => out.pauses.push(y.at),
+            Space::Weak => out.weak.push(y.at),
+        }
+    };
+    out
 }
 
 fn coins(of: &CoinPath) -> Coins with Alloc {

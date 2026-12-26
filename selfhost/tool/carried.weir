@@ -1,93 +1,75 @@
-// The tree a `weir` that is one file carries: std, the runtime in Weir and in C and the documents,
-// after its own code. It is laid out once in the user's cache, where clang reads the runtime as any C,
-// and `tool::home::root` answers that directory.
+// The files a `weir` that is one file carries after its own code: std, the runtime's objects for each
+// machine, its C and the documents. `Carrying` answers for them under the directory `AT`, which no
+// host has, out of the program itself: nothing is unpacked, and a run reads what it asks for. A program
+// that is not `weir`, clang or an editor, is given them on disk (`laid_out`).
 //
-// `<length> <path>\n<bytes>` for each file, then `LAST` bytes: `weir tree `, the length of all the
-// entries in 20 digits, a space, their hash and a line's end. Only those are read once the tree is
-// laid out.
+// The files' bytes, one after another; the index, a line's end and then `<path> <back> <length>\n` for
+// each by path, `back` being how far before the index it starts; then `MAGIC`, the index's length in 20
+// digits and a line's end.
 use std::buf::{Buf};
+use std::bytes::{contains, find};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 use tool::cache::{cache_dir, hash};
-use tool::files::{Entry, Failure, Files, InMemory, Kind, Tree, is_file, join, parent, remove_all};
+use tool::files::{Entry, Files, InMemory, Kind, Status, Tree, beneath, is_dir, is_file, join, note, parent, part, remove_all};
+
+pub const AT: Str = "/<weir>";
 
 const MAGIC: Str = "weir tree ";
-const LAST: usize = 96;
+const LAST: usize = 31;
+// What is read of the program's end at first: more than the index has.
+const GUESS: usize = 32768;
 
-// What of the repository the commands read: directories, of which the files themselves, and files.
-const PARTS: [Str; 16] = [
-    "std",
-    "selfhost/weir.pkg",
-    "selfhost/rt",
-    "src/native/rt.c",
-    "src/native/rt_dev.c",
-    "src/native/rt_dev.h",
-    "docs/core.md",
-    "docs/surface.md",
-    "docs/rule-examples.md",
-    "docs/idioms.md",
-    "docs/reference.md",
-    "playground/web/theme.css",
-    "playground/web/logo.svg",
-    "playground/web/highlight.js",
-    "src/doc/style.css",
-    "src/doc/search.js",
-];
+const SELF: &[u8] = b"/proc/self/exe";
 
-// The program at `exe` with the files of the tree at `root` after it, in `out`.
-pub fn pack(exe: &[u8], root: &[u8], out: &[u8]) -> Result<Unit, String> with Files, Alloc {
-    let whole: Buf<u8> = Buf::new();
-    if let Err(e) = read_file(exe, &mut whole) {
-        return Err(String::from_fmt(f"{exe}: {Failure(e)}"))
-    };
-    let tree: Buf<u8> = Buf::new();
-    for part in PARTS { put(root, part.as_bytes(), &mut tree)? };
-    let n = tree.len();
-    whole.extend_from_slice(&tree);
-    whole.extend_from_slice(String::from_fmt(f"{MAGIC}{n:020} {hash(&[&tree[..]])}\n").as_bytes());
-    if let Err(e) = write_file(out, &whole).and_then(|_| set_mode(out, 0o755)) {
-        return Err(String::from_fmt(f"{out}: {Failure(e)}"))
-    };
-    Ok(())
+// The file that has the hash of the others.
+const SUM: Str = "sum";
+
+pub struct Carried {
+    index: Buf<u8>,
 }
 
-// Appends the file `path` of `root`, or the files of that directory.
-fn put(root: &[u8], path: &[u8], to: &mut Buf<u8>) -> Result<Unit, String> with Files, Alloc {
-    let at = join(root, path);
-    let files: Buf<Entry> = Buf::new();
-    if list_dir(&at, &mut files).is_ok() {
-        for f in &files { if f.kind is Kind::File { put(root, &join(path, &f.name), &mut *to)? } };
-        return Ok(())
-    };
-    let text: Buf<u8> = Buf::new();
-    if let Err(e) = read_file(&at, &mut text) {
-        return Err(String::from_fmt(f"{at}: {Failure(e)}"))
-    };
-    to.extend_from_slice(String::from_fmt(f"{text.len()} {path}\n").as_bytes());
-    to.extend_from_slice(&text);
-    Ok(())
+impl Carried {
+    // What this program carries.
+    pub fn own() -> Option<Carried> with Files, Alloc {
+        let end: Buf<u8> = Buf::new();
+        read_tail(SELF, GUESS, GUESS, &mut end).ok()?;
+        let n = index_len(&end)?;
+        let all = n +| LAST;
+        if end.len() < all {
+            end.clear();
+            read_tail(SELF, all, all, &mut end).ok()?
+        };
+        let index = part(&end, end.len() -| all, end.len() -| LAST)?;
+        Some(Carried { index: Buf::from_slice(index) })
+    }
+
+    // Where the file at `path` is: how far before the program's end, and how long.
+    fn entry(&self, path: &[u8]) -> Option<(usize, usize)> with Alloc {
+        let line: Buf<u8> = Buf::with_capacity(path.len() +| 2);
+        line.push(b'\n');
+        line.extend_from_slice(path);
+        line.push(b' ');
+        let rest = self.index.as_bytes().split_once_str(&line)?.1;
+        let (back, len) = rest.split_once(b'\n')?.0.split_once(b' ')?;
+        Some((number(back)? +| self.index.len() +| LAST, number(len)?))
+    }
+
+    // Whether a file is in the directory `path`, empty for all of them.
+    fn holds_dir(&self, path: &[u8]) -> Bool with Alloc {
+        if path.is_empty() { return true };
+        let line: Buf<u8> = Buf::with_capacity(path.len() +| 2);
+        line.push(b'\n');
+        line.extend_from_slice(path);
+        line.push(b'/');
+        contains(&self.index, &line)
+    }
 }
 
-// The directory where the tree that the program at `exe` carries is laid out; `None` where it carries
-// none, or it cannot be laid out.
-pub fn unpacked(exe: &[u8]) -> Option<Buf<u8>> with Files, Env, Alloc {
-    let last: Buf<u8> = Buf::new();
-    read_tail(exe, LAST, &mut last).ok()?;
-    let rest = last.as_bytes().strip_prefix(MAGIC.as_bytes())?;
-    let (length, sum) = rest.strip_suffix(b"\n")?.split_once(b' ')?;
-    let Ok(cache) = cache_dir(status(exe, false).ok()?.owner) else { return None };
-    let to = join(&cache, String::from_fmt(f"tree-{sum}").as_bytes());
-    if is_file(&join(&to, WHOLE.as_bytes())) { return Some(to) };
-    let length = number(length)?;
-    let tree: Buf<u8> = Buf::new();
-    read_tail(exe, length +| LAST, &mut tree).ok()?;
-    tree.truncate(length);
-    if hash(&[&tree[..]]).as_bytes() != sum { return None };
-    let made = make_fresh_dir(&join(&cache, b"weir-tree-")).ok()?;
-    let done = lay_out(&tree, &made).is_some() && rename_file(&made, &to).is_ok();
-    // A run beside this one may have been first.
-    if !done { remove_all(&made) };
-    if is_file(&join(&to, WHOLE.as_bytes())) { Some(to) } else { None }
+// The length of the index of a program that ends in `end`.
+fn index_len(end: &[u8]) -> Option<usize> {
+    let last = part(end, end.len() -| LAST, end.len())?;
+    number(last.strip_prefix(MAGIC.as_bytes())?.strip_suffix(b"\n")?)
 }
 
 fn number(text: &[u8]) -> Option<usize> {
@@ -99,34 +81,191 @@ fn number(text: &[u8]) -> Option<usize> {
     Some(n)
 }
 
-// Written last, so that a directory that has it has every file.
-const WHOLE: Str = "whole";
+// The host's files, and under `AT` those `of` has, which no one writes.
+pub handler Carrying(of: Option<&Carried>) for Files with Files, Alloc {
+    fn read_file(path, to) {
+        let (c, inner) = own(self.of, path) ?? return Files.read_file(path, to);
+        let (back, len) = c.entry(inner) ?? return Err(NotFound);
+        Files.read_tail(SELF, back, len, to)
+    }
+    fn read_tail(path, back, n, to) {
+        let (c, inner) = own(self.of, path) ?? return Files.read_tail(path, back, n, to);
+        let (end, len) = c.entry(inner) ?? return Err(NotFound);
+        if len < back || back < n { return Err(InvalidInput) };
+        Files.read_tail(SELF, end -| (len - back), n, to)
+    }
+    fn write_file(path, data) {
+        if own(self.of, path).is_some() { return Err(ReadOnlyFilesystem) };
+        Files.write_file(path, data)
+    }
+    fn replace_file(path, data) {
+        if own(self.of, path).is_some() { return Err(ReadOnlyFilesystem) };
+        Files.replace_file(path, data)
+    }
+    fn status(path, link) {
+        let (c, inner) = own(self.of, path) ?? return Files.status(path, link);
+        if let Some((_, len)) = c.entry(inner) {
+            let size = u64::try_from(len) ?? 0;
+            return Ok(Status { kind: Kind::File, mode: 0o444, owner: 0, size, changed: 0 })
+        };
+        if !c.holds_dir(inner) { return Err(NotFound) };
+        Ok(Status { kind: Kind::Dir, mode: 0o555, owner: 0, size: 0, changed: 0 })
+    }
+    fn list_dir(path, to) {
+        let (c, inner) = own(self.of, path) ?? return Files.list_dir(path, to);
+        if !c.holds_dir(inner) { return Err(NotFound) };
+        let first = to.len();
+        for line in c.index.split(b'\n') {
+            let (at, _) = line.split_once(b' ') ?? continue;
+            let rest = if inner.is_empty() { Some(at) } else { beneath(at, inner) };
+            if let Some(rest) = rest { note(to, first, rest, Kind::File) }
+        };
+        Ok(())
+    }
+    fn real_path(path) {
+        if own(self.of, path).is_none() { return Files.real_path(path) };
+        Ok(Buf::from_slice(path))
+    }
+    fn make_dirs(path) {
+        Files.make_dirs(path)
+    }
+    fn make_fresh_dir(prefix) {
+        Files.make_fresh_dir(prefix)
+    }
+    fn set_mode(path, mode) {
+        Files.set_mode(path, mode)
+    }
+    fn rename_file(from, to) {
+        Files.rename_file(from, to)
+    }
+    fn remove_file(path) {
+        Files.remove_file(path)
+    }
+}
 
-fn lay_out(tree: &[u8], to: &[u8]) -> Option<Unit> with Files, Alloc {
-    let rest = tree;
-    while !rest.is_empty() {
-        let (head, after) = rest.split_once(b'\n')?;
-        let (length, path) = head.split_once(b' ')?;
-        let n = number(length)?;
-        if after.len() < n { return None };
-        let at = join(to, path);
-        make_dirs(parent(&at)).ok()?;
-        write_file(&at, &after[..n]).ok()?;
-        rest = &after[n..]
+// What `path` is under `AT`, where a tree is carried.
+fn own(of: Option<&Carried>, path: &[u8]) -> Option<(&Carried, &[u8])> {
+    let c = of?;
+    let rest = path.strip_prefix(AT.as_bytes())?;
+    if rest.is_empty() { return Some((c, rest)) };
+    Some((c, rest.strip_prefix(b"/")?))
+}
+
+// Files on their way into a program.
+pub struct Packing {
+    bytes: Buf<u8>,
+    // Each file's path, where it starts and how long it is.
+    files: Buf<(Buf<u8>, usize, usize)>,
+}
+
+impl Packing {
+    pub fn new() -> Packing with Alloc {
+        Packing { bytes: Buf::new(), files: Buf::new() }
+    }
+
+    pub fn put(&mut self, path: &[u8], text: &[u8]) with Alloc {
+        self.files.push((Buf::from_slice(path), self.bytes.len(), text.len()));
+        self.bytes.extend_from_slice(text)
+    }
+
+    // `exe` with the files after it, in the place of those that it has.
+    pub fn after(self, exe: Buf<u8>) -> Buf<u8> with Alloc {
+        exe.truncate(code_len(&exe) ?? exe.len());
+        let sum = hash(&[&self.bytes[..]]);
+        self.put(SUM.as_bytes(), &sum);
+        self.files.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+        let index = String::from_str("\n");
+        for (path, start, len) in &self.files {
+            index.push_fmt(f"{path} {self.bytes.len() -| *start} {len}\n")
+        };
+        let n = index.as_bytes().len();
+        exe.extend_from_slice(&self.bytes);
+        exe.extend_from_slice(index.as_bytes());
+        exe.extend_from_slice(String::from_fmt(f"{MAGIC}{n:020}\n").as_bytes());
+        exe
+    }
+}
+
+// How long the program at the start of `exe` is, where files are after it.
+fn code_len(exe: &[u8]) -> Option<usize> {
+    let n = index_len(exe)?;
+    let end = exe.len() -| (n +| LAST);
+    let index = part(exe, end, exe.len() -| LAST)?;
+    let most = 0usize;
+    for line in index.split(b'\n') {
+        let (_, at) = line.split_once(b' ') ?? continue;
+        most = most.max(number(at.split_once(b' ')?.0)?)
+    };
+    Some(end -| most)
+}
+
+// The directory of the user's cache that has the carried files of the directory `dir`, made the first
+// time; `None` where there is none, or it cannot be.
+pub fn laid_out(dir: &[u8]) -> Option<Buf<u8>> with Files, Env, Alloc {
+    let sum: Buf<u8> = Buf::new();
+    read_file(&join(AT.as_bytes(), SUM.as_bytes()), &mut sum).ok()?;
+    let from = join(AT.as_bytes(), dir);
+    if !is_dir(&from) { return None };
+    let Ok(cache) = cache_dir(status(SELF, false).ok()?.owner) else { return None };
+    let to = join(&cache, String::from_fmt(f"tree-{sum}").as_bytes());
+    let there = join(&to, dir);
+    if is_file(&join(&there, WHOLE.as_bytes())) { return Some(there) };
+    let made = make_fresh_dir(&join(&cache, b"weir-tree-")).ok()?;
+    let done = copied(&from, &made).is_some()
+        && make_dirs(parent(&there)).is_ok()
+        && rename_file(&made, &there).is_ok();
+    // A run beside this one may have been first.
+    if !done { remove_all(&made) };
+    if is_file(&join(&there, WHOLE.as_bytes())) { Some(there) } else { None }
+}
+
+// Written last, so that a directory that has it has every file.
+const WHOLE: Str = ".whole";
+
+// Copies the files of the directory `from` into the directory `to`.
+fn copied(from: &[u8], to: &[u8]) -> Option<Unit> with Files, Alloc {
+    let files: Buf<Entry> = Buf::new();
+    list_dir(from, &mut files).ok()?;
+    for f in &files {
+        if !(f.kind is Kind::File) { continue };
+        let b: Buf<u8> = Buf::new();
+        read_file(&join(from, &f.name), &mut b).ok()?;
+        write_file(&join(to, &f.name), &b).ok()?
     };
     write_file(&join(to, WHOLE.as_bytes()), b"").ok()
 }
 
 #[test]
-fn a_tree_is_laid_out_as_it_was_carried() with Alloc, Panic {
-    let tree = b"3 std/a.weir\na\nb0 std/empty.weir\n2 docs/core.md\n\n\n";
+fn a_program_reads_what_is_after_it() with Alloc, Panic {
     let t = Tree::new();
-    {
-        with InMemory(&mut t);
-        assert(lay_out(tree, b"to").is_some(), "every entry is whole");
-        assert(lay_out(b"9 std/a.weir\na", b"torn").is_none(), "one that is cut short is not");
-    };
-    assert_eq(t.text(b"to/std/a.weir"), b"a\nb");
-    assert_eq(t.text(b"to/std/empty.weir"), b"");
-    assert_eq(t.text(b"to/docs/core.md"), b"\n\n")
+    let p = Packing::new();
+    p.put(b"std/b.weir", b"two\n");
+    p.put(b"std/a.weir", b"one");
+    p.put(b"docs/core.md", b"");
+    t.put(SELF, &p.after(Buf::from_slice(b"code")));
+    with InMemory(&mut t);
+    let Some(c) = Carried::own() else { Panic.panic("the program has files") };
+    with Carrying(Some(&c));
+    let got: Buf<u8> = Buf::new();
+    assert(read_file(b"/<weir>/std/b.weir", &mut got).is_ok(), "it is there");
+    assert_eq(got.as_bytes(), b"two\n");
+    assert(is_file(b"/<weir>/docs/core.md") && is_dir(b"/<weir>/std"), "kinds");
+    assert(!is_file(b"/<weir>/std/a") && !is_dir(b"/<weir>/st"), "no part of a name is one");
+    let names: Buf<Entry> = Buf::new();
+    assert(list_dir(b"/<weir>/std", &mut names).is_ok(), "it is listed");
+    let shown = String::new();
+    for e in &names { shown.push_fmt(f"{e.name};") };
+    assert_eq(shown.as_bytes(), b"a.weir;b.weir;");
+    assert(write_file(b"/<weir>/std/a.weir", b"").is_err(), "no one writes them")
+}
+
+#[test]
+fn files_take_the_place_of_those_before() with Alloc, Panic {
+    let (p, q) = (Packing::new(), Packing::new());
+    p.put(b"a", b"some text");
+    q.put(b"b", b"other");
+    let one = p.after(Buf::from_slice(b"code"));
+    assert_eq(find(&one, b"some"), Some(4usize));
+    let both = q.after(one);
+    assert(both.as_bytes().starts_with(b"codeother") && !contains(&both, b"some"), "one tree")
 }

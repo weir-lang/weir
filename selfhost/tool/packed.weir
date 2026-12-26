@@ -1,0 +1,85 @@
+// `weir pack`: a `weir` made one file with what it reads (tool/carried.weir), all of it from the tree
+// that this toolchain runs on. The runtime's objects are there for every machine, so the program may be
+// another machine's.
+use std::buf::{Buf};
+use std::env::{var};
+use std::string::{String, eprintln};
+use machine::target::{Target};
+use tool::carried::{Packing};
+use tool::exit::{Exit};
+use tool::files::{Entry, Failure, Files, Kind, Unread, join, unread};
+use tool::home::{root};
+use tool::runtime::{PARTS, objects, parts};
+use tool::toolchain::{Toolchain};
+
+// What of the tree the commands read: directories, of which the files themselves, and files.
+const READ: [Str; 14] = [
+    "std",
+    "src/native/rt.c",
+    "src/native/rt_dev.c",
+    "src/native/rt_dev.h",
+    "docs/core.md",
+    "docs/surface.md",
+    "docs/rule-examples.md",
+    "docs/idioms.md",
+    "docs/reference.md",
+    "playground/web/theme.css",
+    "playground/web/logo.svg",
+    "playground/web/highlight.js",
+    "src/doc/style.css",
+    "src/doc/search.js",
+];
+
+// Writes the program at `exe` with its files to `out`. The commit is `$WEIR_COMMIT`, as for the build
+// of any `weir`.
+pub fn pack(exe: &[u8], out: &[u8]) -> Exit with Files, Env, Toolchain, Alloc, Stderr {
+    match packed(exe, out) {
+        Ok(_) => Exit::Done,
+        Err(why) => {
+            eprintln(f"weir: {why}");
+            Exit::Toolchain
+        },
+    }
+}
+
+fn packed(exe: &[u8], out: &[u8]) -> Result<Unit, String> with Files, Env, Toolchain, Alloc {
+    let program = whole(exe)?;
+    let (root, p) = (root(), Packing::new());
+    for part in READ { put(&mut p, &root, part.as_bytes())? };
+    for t in [Target::X86_64, Target::Aarch64] {
+        let made = parts(t)?;
+        if made.is_empty() {
+            return Err(String::from_fmt(f"{root}: the runtime's sources are not there"))
+        };
+        for (name, o) in PARTS.iter().zip(made.iter()) {
+            p.put(String::from_fmt(f"{objects(t)}/{name}.o").as_bytes(), o)
+        }
+    };
+    if let Some(c) = var(b"WEIR_COMMIT") { if !c.is_empty() { p.put(b"commit", &c) } };
+    match write_file(out, &p.after(program)).and_then(|_| set_mode(out, 0o755)) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(String::from_fmt(f"{out}: {Failure(e)}")),
+    }
+}
+
+// Adds the file `path` of `root`, or the files of that directory.
+fn put(to: &mut Packing, root: &[u8], path: &[u8]) -> Result<Unit, String> with Files, Alloc {
+    let at = join(root, path);
+    let files: Buf<Entry> = Buf::new();
+    if list_dir(&at, &mut files).is_err() {
+        to.put(path, &whole(&at)?);
+        return Ok(())
+    };
+    for f in &files {
+        if f.kind is Kind::File { to.put(&join(path, &f.name), &whole(&join(&at, &f.name))?) }
+    };
+    Ok(())
+}
+
+fn whole(path: &[u8]) -> Result<Buf<u8>, String> with Files, Alloc {
+    let b: Buf<u8> = Buf::new();
+    match read_file(path, &mut b) {
+        Ok(_) => Ok(b),
+        Err(e) => Err(unread(path, Unread::Host(e))),
+    }
+}

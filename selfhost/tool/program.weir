@@ -11,7 +11,7 @@ use ast;
 use elab::alone::{Judged, alone};
 use elab::cx;
 use elab::emit::{emit_items};
-use elab::heads::{Heads, bodies};
+use elab::heads::{Heads, bodies_kept};
 use elab::load::{Source, in_home};
 use elab::lose::{Every};
 use elab::program::{judged};
@@ -19,13 +19,13 @@ use elab::reach::{Bodies};
 use elab::surface_names::{Paths, paths};
 use front::{placed, placed_after};
 use parse::{Diag};
-use diag::{Diagnostic, refuses};
+use diag::{Diagnostic, Severity, refuses};
 use place::{Place, Places, Sources};
 use many::{Many};
-use refuse::{Refuse};
-use rounds;
+use refuse::{Refusal, Refusals};
 use tool::files::{Failure, Files, beneath, file_name, is_dir, join, parent};
 use tool::graph::{Graph, Trees};
+use tool::iface_check::{iface_of};
 use tool::lock::{Cached, lock_problems};
 use tool::missing;
 use tool::names::{Names};
@@ -116,6 +116,10 @@ fn laid_out(w: &mut World, dir: &[u8], to: &mut Buf<u8>) -> Bool with Files, Tre
     let n = w.graph.node(&canon) ?? return false;
     to.extend_from_str("package ");
     to.extend_from_slice(&w.graph.nodes[n].package.name);
+    for m in &w.graph.nodes[n].package.unsafe_modules {
+        to.extend_from_str("\nunsafe ");
+        to.extend_from_slice(m)
+    };
     for e in &w.graph.edges {
         if e.from != n { continue };
         to.extend_from_str("\ndep ");
@@ -148,17 +152,6 @@ fn way(from: &[u8], dest: &[u8], to: &mut Buf<u8>) with Alloc {
     }
 }
 
-handler Outside(to: &mut Buf<Buf<u8>>) for Refuse -> Option<ast::Program> with Alloc {
-    fn outside(what, unit) {
-        let m = String::from_fmt(f"{what}");
-        if !unit.is_empty() { m.push_fmt(f" in `{unit}`") };
-        self.to.push(Buf::from_slice(m.as_bytes()))
-    }
-    fn stop() {
-        None
-    }
-}
-
 handler Told(to: &mut Names) for Paths with Alloc {
     fn name(core, path) {
         self.to.name(core, path)
@@ -176,10 +169,10 @@ handler Told(to: &mut Names) for Paths with Alloc {
 
 // What a pass takes for granted holds of a program that is right. Where no rule told what is wrong
 // with one that is not, what the pass missed stands for it.
-handler Halted(to: &mut Buf<Buf<u8>>) for Panic -> Option<ast::Program> with Alloc {
+handler Halted(to: &mut Buf<Buf<u8>>) for Panic -> Bool with Alloc {
     fn panic(m) {
         self.to.push(Buf::from_slice(m.as_bytes()));
-        None
+        false
     }
 }
 
@@ -207,8 +200,7 @@ pub fn completed(l: &mut Loaded) with
     let cx = cx::Cx::new();
     let Heads { prog, .. } = {
         with Every;
-        with rounds::Unread;
-        Heads::of(bodies(&mut cx, &p.uses))
+        bodies_kept(&mut cx, &p.uses, &mut Buf::new())
     };
     let ast::Program { items, places, .. } = prog;
     places.after_files(l.sources.count().wrap::<u32>());
@@ -277,12 +269,14 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
         let at = w.entry.clone();
         let cx = cx::Cx::new();
         let missed: Buf<Buf<u8>> = Buf::new();
-        let core = {
+        let refused: Buf<Refusal> = Buf::new();
+        let core: Option<ast::Program> = None;
+        {
             with Disk(&mut w);
             with Every;
-            with Outside(&mut outside);
+            with Refusals(&mut refused);
             with Halted(&mut missed);
-            if module {
+            core = if module {
                 alone(&mut cx, &at).map(|l| {
                     let Judged { heads, prog, .. } = l;
                     imports = Some(heads);
@@ -299,8 +293,10 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
                     let items = emit_items(&mut cx, &l.reached, &mut places, true);
                     ast::Program { uses: Buf::new(), items, places }
                 })
-            }
+            };
+            true
         };
+        for r in &refused { outside.push(Buf::from_slice(String::from_fmt(r).as_bytes())) };
         {
             with Told(&mut names);
             paths(&cx)
@@ -319,7 +315,19 @@ pub fn loaded(path: &[u8], text: Buf<u8>, std: &[u8], reads: Reads) -> Result<Lo
             mixed |= !s.library && w.graph.package_of(s.name.as_bytes()) != own
         };
         if module && mixed { return loaded(path, sources.at(0).text.clone(), std, Reads::Program) };
+        // Where the interface of another package's module is, as messages say it.
+        if let Some(p) = &mut core {
+            for i in 0..sources.count().wrap::<u32>() {
+                let iface = iface_of(sources.at(i).name.as_bytes());
+                p.places.commits(i, String::from_utf8_lossy(&iface))
+            }
+        };
         found.append(&mut cx.faults);
+        // A dependency's code is its own package's to tidy.
+        found.retain(|d| {
+            d.severity == Severity::Error
+                || w.graph.package_of(sources.at(d.at.file).name.as_bytes()) == own
+        });
         for d in &mut found { if d.code == missing::RULE { missing::tell(d, &w.graph, &sources) } };
         found.sort_by_key(|d| (d.at.file, d.at.lo, d.at.hi));
         elaborated = Some(cx);

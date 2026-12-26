@@ -1,0 +1,245 @@
+// The libraries a program is linked with: C's own, and those that `--link-lib` names, found where a C
+// compiler on Linux finds them.
+use std::buf::{Buf};
+use std::env::{var};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use machine::archive::{is_archive};
+use machine::link::{Input};
+use machine::target::{Target};
+use tool::files::{Files, InMemory, Tree, join};
+
+// A library as the linker takes it.
+pub struct Library {
+    pub name: Buf<u8>,
+    pub bytes: Buf<u8>,
+    // Whether the program takes a shared one though it uses nothing of it.
+    pub kept: Bool,
+}
+
+impl Library {
+    pub fn input(&self) -> Input {
+        Input { name: &self.name, bytes: &self.bytes, kept: self.kept }
+    }
+}
+
+// Where a program for `t` has its libraries: where `LIBRARY_PATH` says, then where distributions keep
+// those of this machine or, for the other, those of another.
+fn places(t: Target) -> Buf<Buf<u8>> with Env, Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    if let Some(all) = var(b"LIBRARY_PATH") {
+        for d in all.split(b':') { if !d.is_empty() { out.push(d.to_buf()) } }
+    };
+    let machine = match t {
+        X86_64 => "x86_64-linux-gnu",
+        Aarch64 => "aarch64-linux-gnu",
+    };
+    for (before, after) in [("/usr/lib/", ""), ("/lib/", ""), ("/usr/", "/lib")] {
+        out.push(String::from_fmt(f"{before}{machine}{after}").as_bytes().to_buf())
+    };
+    for d in ["/usr/lib64", "/lib64", "/usr/lib", "/lib", "/usr/local/lib"] {
+        out.push(d.as_bytes().to_buf())
+    };
+    out
+}
+
+// Whether `b` may be linked in a program for `t`: a library of objects says nothing of its machine.
+fn is_for(b: &[u8], t: Target) -> Bool {
+    let machine: u16 = match t {
+        X86_64 => 62,
+        Aarch64 => 183,
+    };
+    is_archive(b)
+        || b.starts_with(b"\x7FELF\x02\x01") && 20 <= b.len() && load_le::<u16>(b, 18) == machine
+}
+
+fn read(path: &[u8]) -> Option<Buf<u8>> with Files, Alloc {
+    let b: Buf<u8> = Buf::new();
+    read_file(path, &mut b).ok()?;
+    Some(b)
+}
+
+// The file `name` in `dir` where it is for `t`, or a text that says which files that is.
+fn beneath(dir: &[u8], name: &[u8], t: Target) -> Option<Buf<u8>> with Files, Alloc {
+    let b = read(&join(dir, name))?;
+    if is_for(&b, t) || is_script(&b) { Some(b) } else { None }
+}
+
+// The first such in `dirs`.
+fn found(name: &[u8], dirs: &[Buf<u8>], t: Target) -> Option<Buf<u8>> with Files, Alloc {
+    for d in dirs { if let Some(b) = beneath(d, name, t) { return Some(b) } };
+    None
+}
+
+// Whether `b` is a text for a linker, as `libc.so` is in most distributions.
+fn is_script(b: &[u8]) -> Bool {
+    !b.is_empty() && !is_archive(b) && !b[..b.len().min(64)].contains(&0)
+}
+
+// What C's own functions are in, for a program that calls some; none where this host has not that
+// machine's. The program takes only those it uses.
+pub fn of_c(t: Target) -> Option<Buf<Library>> with Files, Env, Alloc {
+    let dirs = places(t);
+    let out: Buf<Library> = Buf::new();
+    // What a compiler's code calls for arithmetic that the machine has not, and what C's library
+    // leaves to each program, are there or are not missed. On A64 the loader has the number that C's
+    // functions guard their frames with.
+    for (name, asks) in [
+        ("libc.so.6", true),
+        ("libm.so.6", true),
+        ("ld-linux-aarch64.so.1", t is Aarch64),
+        ("libgcc_s.so.1", false),
+        ("libc_nonshared.a", false),
+    ] {
+        if let Some(bytes) = found(name.as_bytes(), &dirs, t) {
+            if !is_script(&bytes) {
+                out.push(Library { name: name.as_bytes().to_buf(), bytes, kept: false });
+                continue
+            }
+        };
+        if asks { return None }
+    };
+    Some(out)
+}
+
+// The libraries that `names` are, `lib<name>.so` or else `lib<name>.a`; why one is not.
+pub fn named(names: &[Buf<u8>], t: Target) -> Result<Buf<Library>, String> with
+    Files,
+    Env,
+    Alloc,
+    Panic,
+{
+    let dirs = places(t);
+    let out: Buf<Library> = Buf::new();
+    // C's own are linked with every program that needs them.
+    for n in names { if !(n.as_bytes() is b"c" | b"m") { add(n, true, &dirs, t, &mut out)? } };
+    Ok(out)
+}
+
+// Adds the library `name`, a file's where it has a `/` or a `.`.
+fn add(
+    name: &[u8],
+    kept: Bool,
+    dirs: &[Buf<u8>],
+    t: Target,
+    out: &mut Buf<Library>,
+) -> Result<Unit, String> with Files, Alloc, Panic {
+    let (file, bytes) = if name.starts_with(b"/") {
+        let (_, file) = name.rsplit_once(b'/') ?? (b"", name);
+        (file.to_buf(), read(name) ?? return Err(absent(name)))
+    } else {
+        // In each directory the shared one first, as a C compiler's linker has it.
+        let names = [String::from_fmt(f"lib{name}.so"), String::from_fmt(f"lib{name}.a")];
+        let r: Option<(Buf<u8>, Buf<u8>)> = None;
+        for d in dirs {
+            for n in &names {
+                if r is Some(_) { break };
+                r = beneath(d, n.as_bytes(), t).map(|b| (n.as_bytes().to_buf(), b))
+            }
+        };
+        r ?? return Err(absent(name))
+    };
+    if !is_script(&bytes) {
+        out.push(Library { name: file, bytes, kept });
+        return Ok(())
+    };
+    for (file, asked) in scripted(&bytes).into_iter() {
+        // C's library names its own parts so, which are found another way.
+        if let Some(n) = file.strip_prefix(b"-l") {
+            add(n, kept && !asked, dirs, t, out)?
+        } else if file.starts_with(b"/") {
+            add(&file, kept && !asked, dirs, t, out)?
+        } else if let Some(bytes) = found(&file, dirs, t) {
+            out.push(Library { name: file, bytes, kept: kept && !asked })
+        } else {
+            return Err(absent(&file))
+        }
+    };
+    Ok(())
+}
+
+fn absent(name: &[u8]) -> String with Alloc {
+    String::from_fmt(
+        f"no library `{name}` is where C's are, nor where LIBRARY_PATH says: neither `lib{name}.so` nor `lib{name}.a`",
+    )
+}
+
+// The files that a linker's script takes for its library, each with whether it is one only for what
+// uses it: `GROUP ( /lib/libc.so.6 AS_NEEDED ( /lib/ld-linux-x86-64.so.2 ) )`.
+fn scripted(text: &[u8]) -> Buf<(Buf<u8>, Bool)> with Alloc, Panic {
+    let words: Buf<Buf<u8>> = Buf::new();
+    let rest = text;
+    while let [c, after @ ..] = rest {
+        if let Some(note) = rest.strip_prefix(b"/*") {
+            let (_, after) = note.split_once_str(b"*/") ?? (b"", b"");
+            rest = after
+        } else if *c is b'(' | b')' {
+            words.push([*c].to_buf());
+            rest = after
+        } else if *c is b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' {
+            rest = after
+        } else {
+            let word = rest;
+            while let [c, after @ ..] = rest {
+                if *c is b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'(' | b')' { break };
+                rest = after
+            };
+            words.push(word.strip_suffix(rest).expect("what was read of it").to_buf())
+        }
+    };
+    let out: Buf<(Buf<u8>, Bool)> = Buf::new();
+    // What the parentheses around a word are of.
+    let around: Buf<Bool> = Buf::new();
+    let last: Buf<u8> = Buf::new();
+    for w in words.into_iter() {
+        match w.as_bytes() {
+            b"(" => around.push(match last.as_bytes() {
+                b"AS_NEEDED" => true,
+                b"GROUP" | b"INPUT" => false,
+                // `OUTPUT_FORMAT` and the like name no file.
+                _ => {
+                    last = w;
+                    continue
+                },
+            }),
+            b")" => {
+                around.pop();
+            },
+            b"AS_NEEDED" => (),
+            // One is relative to where the toolchain is rooted.
+            f => if let Some(&asked) = around.last() {
+                out.push(((f.strip_prefix(b"=") ?? f).to_buf(), asked))
+            },
+        };
+        last = w
+    };
+    out
+}
+
+#[test]
+fn a_script_names_the_files_it_takes() with Alloc, Panic {
+    let s = scripted(
+        b"/* GNU ld script */\nOUTPUT_FORMAT(elf64-x86-64)\nGROUP ( /lib/libc.so.6 -lx AS_NEEDED ( =/lib/ld.so ) )",
+    );
+    assert_eq(s.len(), 3);
+    assert_eq(s[0].0.as_bytes(), b"/lib/libc.so.6");
+    assert(!s[0].1 && !s[1].1 && s[2].1, "what is taken only where it is used");
+    assert_eq(s[1].0.as_bytes(), b"-lx");
+    assert_eq(s[2].0.as_bytes(), b"/lib/ld.so")
+}
+
+#[test]
+fn a_shared_library_is_found_before_one_of_objects() with Env, Alloc, Panic {
+    let t = Tree::new();
+    let elf = b"\x7FELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\x3E\0".to_buf();
+    t.put(b"/usr/lib/libz.a", b"!<arch>\n");
+    t.put(b"/lib64/libz.so", &elf);
+    t.put(b"/usr/lib/liby.a", b"!<arch>\n");
+    t.put(b"/usr/lib/libw.so", b"INPUT(-lz)");
+    with InMemory(&mut t);
+    for (name, file) in [(b"z", b"libz.so"), (b"y", b"liby.a"), (b"w", b"libz.so")] {
+        let Ok(all) = named(&[name.to_buf()], X86_64) else { Panic.panic("a library") };
+        assert_eq(all[0].name.as_bytes(), file)
+    };
+    assert(named(&[b"v".to_buf()], X86_64).is_err(), "one that is not there")
+}

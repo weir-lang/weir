@@ -15,7 +15,7 @@ use tool::files::{Failure, Files, exists, is_file, parent, read_text};
 use tool::iface_order::{Order};
 use tool::iface_text::{Change, Entry, Sort, Holds, Hunk, diff, file_text, with_entry};
 use tool::names::{Names};
-use tool::package::{site};
+use tool::package::{MANIFEST, site};
 use tool::toolchain::{Loaded};
 
 // A file of the program in a package.
@@ -36,7 +36,7 @@ pub fn members(l: &Loaded) -> Buf<Member> with Files, Alloc, Panic {
     let count = if l.imports.is_some() { 1 } else { l.sources.count() };
     for file in 0..count.wrap::<u32>() {
         let path = l.sources.at(file).name.as_bytes();
-        if path.starts_with(b"<std>") { continue };
+        if path.starts_with(b"<std>") || is_left_out(l, file) { continue };
         let dir = parent(path);
         let met = known.iter().position(|k| k.0.as_bytes() == dir);
         let node = match met {
@@ -54,6 +54,14 @@ pub fn members(l: &Loaded) -> Buf<Member> with Files, Alloc, Panic {
         if let Some(node) = node { out.push(Member { file, path: Buf::from_slice(path), node }) }
     };
     out
+}
+
+// Whether file `file` was read without a `use`, and the program has none of its items: where it names none
+// of such modules' (docs/surface.md §11).
+fn is_left_out(l: &Loaded, file: u32) -> Bool with Panic {
+    let (Some(cx), Some(p)) = (&l.elaborated, &l.core) else { return false };
+    if !cx.scopes.module(FileId(file)).implied { return false };
+    !p.items.iter().any(|i| p.places.get(i.line()).is_some_and(|at| at.file == file))
 }
 
 // The file that commits the interface of the module at `path`.
@@ -97,7 +105,11 @@ fn blessing(l: &Loaded, ms: &[Member], m: &Member) -> String with Files, Alloc, 
         let shown = if is_file(entry) { entry } else { m.path.as_bytes() };
         // A module that has others to be judged against is blessed by itself.
         let others = false;
-        for i in 1..l.sources.count().wrap::<u32>() { others |= !l.sources.at(i).library };
+        for i in 1..l.sources.count().wrap::<u32>() {
+            let s = l.sources.at(i);
+            // A manifest is among them where something is wrong there.
+            others |= !s.library && !s.name.as_bytes().ends_with(MANIFEST.as_bytes())
+        };
         if others && l.imports.is_some() {
             return String::from_fmt(f"`weir interface --bless --lib {shown}` rewrites it")
         };

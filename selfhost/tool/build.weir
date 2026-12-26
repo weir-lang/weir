@@ -9,16 +9,18 @@ use std::buf::{Buf};
 use std::string::{eprint, eprintln};
 use ast;
 use diag::{refuses};
+use native::cpu::{NONE};
 use native::facts::{Facts, NOTED};
 use native::options::{Lines, Options, Purpose, Size};
 use place::{Sources};
 use tool::request::{BuildOptions, Remarks, Target};
 use tool::core::{judged};
 use tool::cost::{report};
+use tool::cpus::{taken};
 use tool::exec::{Exec};
 use tool::exit::{Exit};
-use tool::files::{Failure, Files, join};
-use tool::home::{root};
+use tool::files::{Failure, Files};
+use tool::home::{on_disk};
 use tool::manifest;
 use tool::remarks::{told};
 use tool::runtime::{Runtime};
@@ -49,11 +51,27 @@ pub fn build(file: &Target, of: &BuildOptions) -> Exit with
     let own = l.graph.package_of(l.sources.at(0).name.as_bytes());
     // Where files are named from, which only lines ask for.
     let (here, std) = if traced(of) {
-        (real(b"."), real(&join(&root(), b"std")))
+        (real(b"."), on_disk("std"))
     } else {
         (Buf::new(), Buf::new())
     };
+    let cpu = if of.cpu is Some(_) || !of.features.is_empty() {
+        let named = match &of.cpu {
+            Some(name) => Some(name.as_bytes()),
+            None => None,
+        };
+        match taken(of.machine ?? host() ?? X86_64, named, &of.features, cpu()) {
+            Ok(all) => all,
+            Err(why) => {
+                eprintln(f"weir: {why}");
+                return Exit::Toolchain
+            },
+        }
+    } else {
+        NONE
+    };
     let given = Options {
+        cpu,
         sealed: own.is_some_and(|n| l.graph.nodes[n].package.sealed),
         costs: of.cost.is_some(),
         lines: if traced(of) {
@@ -77,7 +95,7 @@ pub fn build(file: &Target, of: &BuildOptions) -> Exit with
     note(of, &facts);
     if let Some(how) = of.cost { Stdout.write_bytes(&report(&l, &core, &facts, how)) };
     let Some(to) = &of.manifest else { return Exit::Done };
-    if let Err(e) = write_file(to, manifest::text(&l, &core, of, &facts).as_bytes()) {
+    if let Err(e) = write_file(to, manifest::text(&l, &core, of, cpu, &facts).as_bytes()) {
         eprintln(f"{to}: {Failure(e)}");
         return Exit::Toolchain
     };
@@ -188,6 +206,7 @@ fn options(of: &BuildOptions) -> Options {
         hints: of.level != "-O0",
         short: of.level != "-O0",
         size: match of.level {
+            "-O3" => Size::Larger,
             "-Os" => Size::Small,
             "-Oz" => Size::Smallest,
             _ => Size::Any,

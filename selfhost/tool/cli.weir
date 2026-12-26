@@ -1,764 +1,143 @@
-// The command line (docs/commands.md): what `weir` was asked to do, each option read by the command
-// it belongs to. A misuse is thrown as the line that says it; the usage of the command goes under it
-// (selfhost/weir.weir).
-//
-// Two options that exclude each other are judged once every argument is read, so that a missing
-// file is told first.
+// The command line (docs/commands.md): what `weir` was asked to do, read by `std::cli` from the
+// structs of tool/commands.weir and told in `weir`'s own words. A misuse is thrown as the line that
+// says it; the usage of the command goes under it (selfhost/weir.weir).
 use std::buf::{Buf};
+use std::cli::{Line, Mistake, Opt, Stop};
 use std::result::{catch};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 use std::utf8::{valid_up_to};
-use diag::{Layout};
-use machine::target;
+use tool::commands::{Weir};
 use tool::help::{Help, command};
-use tool::request::{BindMode, BindOptions, BuildOptions, CheckMode, Claims, CoinPath, CostFormat, Documented, Draws, ExploreOptions, FmtMode, IfaceMode, Remarks, Request, RunOptions, Runner, Target, TestOptions, misuse};
-use word::{is_name, is_path, is_word};
-
-// The arguments of one command, read in order.
-struct Words {
-    name: Str,
-    all: Buf<Buf<u8>>,
-    next: usize,
-    layout: Layout,
-    json: Bool,
-}
-
-impl Words {
-    fn pull(&mut self) -> Option<Buf<u8>> with Alloc {
-        let all = &self.all;
-        let a = all.as_slice().get(self.next)?.clone();
-        self.next +%= 1;
-        Some(a)
-    }
-
-    // The value of the option `flag`. An option is never one: `--check --lib x` names no file.
-    fn value(&mut self, flag: &[u8]) -> Buf<u8> with Alloc, Throw<String> {
-        let v = self.pull() ?? misuse(f"`{flag}` needs a value");
-        if v.as_bytes().starts_with(b"--") {
-            misuse(f"`{flag}` needs a value, not the option `{v}`")
-        };
-        v
-    }
-
-    // `value` as a number, `what` saying which are taken.
-    fn number(&mut self, flag: &[u8], what: Str) -> u64 with Alloc, Throw<String> {
-        let v = self.value(flag);
-        v.as_bytes().parse_u64().ok() ?? misuse(f"`{flag}` takes {what}, not `{v}`")
-    }
-
-    fn small(&mut self, flag: &[u8], what: Str) -> u32 with Alloc, Throw<String> {
-        let v = self.value(flag);
-        v.as_bytes().parse_u32().ok() ?? misuse(f"`{flag}` takes {what}, not `{v}`")
-    }
-
-    fn positive(&mut self, flag: &[u8]) -> u64 with Alloc, Throw<String> {
-        let v = self.value(flag);
-        match v.as_bytes().parse_u64() {
-            Ok(n) if n != 0 => n,
-            _ => misuse(f"`{flag}` takes a positive count, not `{v}`"),
-        }
-    }
-
-    // Refuses `a` where it is an option, which its command did not take.
-    fn no_option(&self, a: &[u8]) with Alloc, Throw<String> {
-        if a.starts_with(b"-") && a != b"-" { misuse(f"`weir {self.name}` has no option `{a}`") }
-    }
-
-    // Takes `a`, no option of the command, for the file it is over.
-    fn operand(&self, a: Buf<u8>, path: &mut Option<Buf<u8>>) with Alloc, Throw<String> {
-        self.no_option(&a);
-        if path.is_some() { misuse(f"unexpected argument `{a}`") };
-        *path = Some(a)
-    }
-
-    fn target(&self, path: Option<Buf<u8>>) -> Target with Alloc, Throw<String> {
-        Target { path: path ?? misuse("missing <file>"), layout: self.layout }
-    }
-
-    // That nothing is left.
-    fn end(&mut self) with Alloc, Throw<String> {
-        if let Some(extra) = self.pull() { misuse(f"unexpected argument `{extra}`") }
-    }
-}
-
-// The first of two options that exclude each other, said once the arguments are read.
-fn excluded(said: Option<Str>) with Alloc, Throw<String> {
-    if let Some(m) = said { misuse(m) }
-}
-
-fn text(s: Str) -> Buf<u8> with Alloc {
-    Buf::from_slice(s.as_bytes())
-}
+use tool::request::{COINS, CoinPath, Request, misuse};
 
 // Reads `args`, those before a `--`; what follows it is the program's, `given` whether there is any.
 pub fn read(args: &[Buf<u8>], given: Bool) -> Request with Alloc, Throw<String> migrates {
     let [name, rest @ ..] = args else { misuse("missing command") };
-    let name = name.as_bytes();
-    match name {
-        b"help" | b"--help" | b"-h" => return match rest {
+    let is_help = |a: &[u8]| a is b"help" | b"--help" | b"-h";
+    if is_help(name) {
+        return match rest {
             [] => Request::Help(None),
-            [c] => Request::Help(Some(known(c))),
+            [c] => Request::Help(Some(known(c).name())),
             [_, extra, ..] => misuse(f"unexpected argument `{extra}`"),
-        },
-        b"--version" | b"-V" => (),
-        _ => {
-            let c = known(name);
-            if rest.iter().any(|a| a.as_bytes() is b"--help" | b"-h") {
-                return Request::Help(Some(c))
-            }
-        },
+        }
     };
-    let w = words(name, rest);
-    let r = match w.name {
-        "--version" | "-V" => {
-            w.end();
-            return Request::Version
-        },
-        "lsp" => {
-            w.end();
-            return Request::Lsp
-        },
-        "explain" => return explain(&mut w),
-        "fetch" => return fetch(&mut w),
-        "doc" => doc(&mut w),
-        "bind" => bind(&mut w),
-        "fmt" => fmt(&mut w),
-        "check" => check(&mut w),
-        "elaborate" => elaborate(&mut w),
-        "run" => return run(&mut w),
-        "explore" => return explore(&mut w),
-        "test" => return test(&mut w),
-        "build" => build(&mut w),
-        "query" => query(&mut w),
-        "interface" => interface(&mut w),
-        _ => kernel(&mut w),
+    if name.as_bytes() is b"--version" | b"-V" {
+        return match rest {
+            [] => Request::Version,
+            [a, ..] if a.as_bytes() == b"--format" => misuse(f"`weir {name}` has no option `{a}`"),
+            [extra, ..] => misuse(f"unexpected argument `{extra}`"),
+        }
+    };
+    // `--help` leaves it out: it makes a release (scripts/release.sh), of no use to a program.
+    if name.as_bytes() == b"pack" {
+        let [program, out] = rest else {
+            misuse("`weir pack` takes a program and the file to write")
+        };
+        return Request::Pack { program: program.clone(), out: out.clone() }
+    };
+    let c = known(name);
+    if rest.iter().any(|a| a.as_bytes() is b"--help" | b"-h") {
+        return Request::Help(Some(c.name()))
+    };
+    no_option_as_value(c, rest);
+    let asked = match Weir::read(Line::new("weir", "", args)) {
+        Ok(asked) => asked,
+        Err(stop) if stop.what == Mistake::Help => return Request::Help(Some(c.name())),
+        Err(stop) => told(c.name(), &stop),
     };
     if given {
-        match w.name {
-            "doc" | "bind" | "fmt" => misuse(f"`weir {w.name}` takes no program arguments"),
-            _ => misuse(
+        match &asked {
+            Doc(_) | Bind(_) | Fmt(_) => misuse(f"`weir {c.name()}` takes no program arguments"),
+            Check(_) | Elaborate(_) | Build(_) | Query(_) | Interface(_) | Kernel(_) => misuse(
                 "`--` passes program arguments to `weir run`, `weir explore` and `weir test` only",
             ),
+            _ => (),
         }
     };
-    r
-}
-
-fn known(name: &[u8]) -> Help with Alloc, Throw<String> {
-    command(name).copied() ?? misuse(f"unknown command `{name}`")
-}
-
-// The arguments of the command `name` without `--format`, which is read here for every one of them:
-// those that print no diagnostics refuse it, and two alone print them as JSON.
-fn words(name: &[u8], rest: &[Buf<u8>]) -> Words with Alloc, Throw<String> {
-    let name = match command(name) {
-        Some(c) => c.name,
-        None => if name == b"-V" { "-V" } else { "--version" },
-    };
-    let w = Words { name, all: Buf::new(), next: 0, layout: Layout::Human, json: false };
-    let format: Option<Bool> = None;
-    let i = 0usize;
-    while i < rest.len() {
-        let a = rest[i].as_bytes();
-        i += 1;
-        if a != b"--format" {
-            w.all.push(Buf::from_slice(a));
-            continue
-        };
-        if rest.len() <= i { misuse("`--format` needs a value") };
-        let v = rest[i].as_bytes();
-        i += 1;
-        if v.starts_with(b"--") { misuse(f"`--format` needs a value, not the option `{v}`") };
-        let (layout, json) = match v {
-            b"human" => (Layout::Human, false),
-            b"short" => (Layout::Short, false),
-            b"json" => (Layout::Human, true),
-            _ => misuse(f"`--format` takes `human`, `short` or `json`, not `{v}`"),
-        };
-        w.layout = layout;
-        w.json = json;
-        format = Some(json)
-    };
-    match name {
-        "--version" | "-V" | "lsp" | "explain" => if format.is_some() {
-            misuse(f"`weir {name}` has no option `--format`")
-        },
-        "check" | "elaborate" => (),
-        _ => if w.json {
-            misuse(
-                f"`--format json` lists the diagnostics of `weir check` and `weir elaborate`, not of `weir {name}`",
-            )
-        },
-    };
-    w
-}
-
-fn explain(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let rule = w.pull() ?? misuse("missing <rule>");
-    if rule.as_bytes() == b"--list" && w.all.len() == 1 { return Request::Explain(None) };
-    if rule.as_bytes().starts_with(b"-") { misuse(f"`weir explain` has no option `{rule}`") };
-    w.end();
-    Request::Explain(Some(rule))
-}
-
-fn fetch(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let (locked, dir): (Bool, Option<Buf<u8>>) = (false, None);
-    while let Some(a) = w.pull() {
-        if a.as_bytes() == b"--locked" {
-            locked = true
-        } else if a.as_bytes().starts_with(b"--") {
-            misuse(f"unknown option `{a}`")
-        } else if dir.is_none() {
-            dir = Some(a)
-        } else {
-            misuse(f"unexpected argument `{a}`")
-        }
-    };
-    Request::Fetch { dir: dir ?? text("."), locked, layout: w.layout }
-}
-
-fn doc(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let first = w.all.first().map_or(false, |a| a.as_bytes() == b"--search");
-    if first {
-        w.pull();
-        let asked: Buf<Buf<u8>> = Buf::new();
-        while let Some(a) = w.pull() { asked.push(a) };
-        if asked.is_empty() { misuse("`--search` takes the words to look for") };
-        return Request::Search(asked)
-    };
-    let std = false;
-    let (out, operand): (Option<Buf<u8>>, Option<Buf<u8>>) = (None, None);
-    while let Some(a) = w.pull() {
-        match a.as_bytes() {
-            b"--std" => std = true,
-            b"--out" => out = Some(w.pull() ?? misuse("`--out` takes a directory")),
-            f if f.starts_with(b"--") => misuse(f"`weir doc` has no option `{f}`"),
-            _ => {
-                if operand.is_some() { misuse(f"unexpected argument `{a}`") };
-                operand = Some(a)
-            },
-        }
-    };
-    let of = match operand {
-        Some(p) => {
-            if std { misuse("`--std` takes no file or package") };
-            if p.as_bytes().ends_with(b".weir") {
-                Documented::File(p)
-            } else {
-                Documented::Named(p)
-            }
-        },
-        None => if std { Documented::Std } else { Documented::Here },
-    };
-    Request::Doc { of, out, layout: w.layout }
-}
-
-fn fmt(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let mode = FmtMode::Print;
-    let paths: Buf<Buf<u8>> = Buf::new();
-    while let Some(a) = w.pull() {
-        let asked = match a.as_bytes() {
-            b"--check" => FmtMode::Check,
-            b"--write" => FmtMode::Write,
-            _ => {
-                w.no_option(&a);
-                paths.push(a);
-                continue
-            },
-        };
-        if mode != FmtMode::Print { misuse("`--check` and `--write` exclude each other") };
-        mode = asked
-    };
-    if paths.is_empty() { misuse("missing <file>") };
-    Request::Fmt { mode, paths, layout: w.layout }
-}
-
-fn check(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let (lib, line): (Bool, Option<u32>) = (false, None);
-    while let Some(a) = w.pull() {
-        match a.as_bytes() {
-            b"--lib" => lib = true,
-            b"--explain" => {
-                let v = w.value(&a);
-                match v.as_bytes().parse_u32() {
-                    Ok(n) if n != 0 => line = Some(n),
-                    _ => misuse(f"`--explain` takes a line number, not `{v}`"),
-                }
-            },
-            _ => w.operand(a, &mut path),
-        }
-    };
-    let file = w.target(path);
-    if w.json && line.is_some() { misuse("`--format json` does not combine with `--explain`") };
-    let how = match line {
-        Some(n) => CheckMode::Explain(n),
-        None => if w.json { CheckMode::Json } else { CheckMode::Verdict },
-    };
-    Request::Check { file, lib, how }
-}
-
-fn elaborate(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let reached = false;
-    while let Some(a) = w.pull() {
-        if a.as_bytes() == b"--reached" { reached = true } else { w.operand(a, &mut path) }
-    };
-    let file = w.target(path);
-    if w.json && reached { misuse("`--format json` does not combine with `--reached`") };
-    Request::Elaborate { file, reached, json: w.json }
-}
-
-fn kernel(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let coverage = false;
-    while let Some(a) = w.pull() {
-        if a.as_bytes() == b"--coverage" { coverage = true } else { w.operand(a, &mut path) }
-    };
-    Request::Kernel { file: w.target(path), coverage }
-}
-
-fn query(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let asked: Buf<Buf<u8>> = Buf::new();
-    while let Some(a) = w.pull() {
-        if asked.len() < 2 {
-            w.no_option(&a);
-            asked.push(a)
-        } else {
-            w.operand(a, &mut path)
-        }
-    };
-    let file = w.target(path);
-    let about = asked.pop() ?? text("");
-    let kind = asked.pop() ?? text("");
-    judge_query(&kind, &about);
-    Request::Query { file, kind, about }
-}
-
-// Whether `about` is what a query of `kind` is about: a position for `type`, else an item.
-fn judge_query(kind: &[u8], about: &[u8]) with Alloc, Throw<String> {
-    let item = match kind {
-        b"type" => false,
-        b"callers" | b"row" | b"envelope" | b"summary" | b"interface" | b"residual" => true,
-        _ => misuse(f"unknown query `{kind}`"),
-    };
-    if position(about).is_some() {
-        if item { misuse(f"`{kind}` takes an item path, not `{about}`") }
-    } else if !is_path(about) {
-        misuse(f"`{about}` is neither an item path nor a position `line:col`")
-    } else if !item {
-        misuse(f"`type` takes a position `line:col`, not `{about}`")
+    match asked {
+        Check(c) => c.asked(),
+        Run(c) => c.asked(),
+        Test(c) => c.asked(),
+        Explore(c) => c.asked(),
+        Build(c) => c.asked(),
+        Bind(c) => c.asked(),
+        Fmt(c) => c.asked(),
+        Elaborate(c) => c.asked(),
+        Query(c) => c.asked(),
+        Interface(c) => c.asked(),
+        Doc(c) => c.asked(),
+        Fetch(c) => c.asked(),
+        Explain(c) => c.asked(),
+        Kernel(c) => c.asked(),
+        Lsp(c) => c.asked(),
     }
 }
 
-// `line:col`, both from 1.
-pub fn position(s: &[u8]) -> Option<(u32, u32)> {
-    let (line, col) = s.split_once(b':')?;
-    let (line, col) = (line.parse_u32().ok()?, col.parse_u32().ok()?);
-    if line == 0 || col == 0 { None } else { Some((line, col)) }
+fn known(name: &[u8]) -> Help with Alloc, Throw<String> migrates {
+    command(name) ?? misuse(f"unknown command `{name}`")
 }
 
-fn interface(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let mode = IfaceMode::Print;
-    let asked: Option<Buf<u8>> = None;
-    let twice: Option<Str> = None;
-    let lib = false;
-    while let Some(a) = w.pull() {
-        let next = match a.as_bytes() {
-            b"--check" => IfaceMode::Check(w.value(&a)),
-            b"--diff" => IfaceMode::Diff(w.value(&a)),
-            b"--since" => IfaceMode::Since(w.value(&a)),
-            b"--blame" => IfaceMode::Blame(w.value(&a)),
-            b"--bless" => IfaceMode::Bless,
-            b"--lib" => {
-                lib = true;
-                continue
-            },
-            _ => {
-                w.operand(a, &mut path);
-                continue
-            },
-        };
-        if let Some(b) = &asked {
-            if a.as_bytes() != b.as_bytes() {
-                twice = Some(
-                    "`--check`, `--diff`, `--since`, `--blame` and `--bless` exclude each other",
-                )
-            }
-        };
-        asked = Some(a);
-        mode = next
-    };
-    let file = w.target(path);
-    excluded(twice);
-    if lib {
-        if !(mode is IfaceMode::Bless) {
-            misuse(
-                "`weir interface` reads any file as a library: `--lib` goes with `--bless`, for the file's own `.iface` alone",
-            )
-        };
-        mode = IfaceMode::BlessOne
-    };
-    Request::Interface { file, mode }
-}
-
-fn run(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let of = RunOptions {
-        unchecked: false,
-        coins: CoinPath::none(),
-        explain: false,
-        trace: false,
-        fuel: 100_000_000,
-        io_faults: 0,
-        weak: 0,
-        dirs: Buf::new(),
-    };
-    while let Some(a) = w.pull() {
-        match a.as_bytes() {
-            b"--unchecked" => of.unchecked = true,
-            b"--coins" => of.coins = coin_path(&w.value(&a)),
-            b"--explain-path" => of.explain = true,
-            b"--trace-steps" => of.trace = true,
-            b"--max-fuel" => of.fuel = w.positive(&a),
-            b"--io-faults" => of.io_faults = w.small(&a, "a count"),
-            b"--weak" => of.weak = w.small(&a, "a count"),
-            b"--dir" => of.dirs.push(w.value(&a)),
-            _ => w.operand(a, &mut path),
-        }
-    };
-    Request::Run { file: w.target(path), of }
-}
-
-fn explore(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let twice: Option<Str> = None;
-    let deviations: Option<u64> = None;
-    let of = ExploreOptions::plain();
-    while let Some(a) = w.pull() {
-        match a.as_bytes() {
-            b"--unchecked" => of.unchecked = true,
-            b"--conform" => of.conform = true,
-            b"--stop-on-failure" => of.stop_on_failure = true,
-            b"--sample" | b"--grow" => {
-                if !(of.draws is Draws::Every) {
-                    twice = Some("`--sample` and `--grow` exclude each other")
-                };
-                let seed = w.number(&a, "a seed (an unsigned 64-bit integer)");
-                of.draws = if a.as_bytes() == b"--grow" {
-                    Draws::Grow(seed)
-                } else {
-                    Draws::Sample(seed)
-                }
-            },
-            b"--deviations" => deviations = Some(w.positive(&a)),
-            b"--max-paths" => of.paths = w.positive(&a),
-            b"--max-fuel" => of.fuel = w.positive(&a),
-            b"--total-fuel" => of.total_fuel = w.positive(&a),
-            b"--jobs" => of.jobs = Some(w.positive(&a)),
-            b"--io-faults" => of.io_faults = w.small(&a, "a count"),
-            b"--weak" => of.weak = w.small(&a, "a count"),
-            b"--preemptions" => of.preemptions = w.small(&a, "a count"),
-            b"--checkpoint-memory" => of.checkpoint_mib = w.number(&a, "a count of MiB"),
-            b"--progress" => of.progress = Some(w.number(&a, "a count of seconds")),
-            b"--reduction" => {
-                let v = w.value(&a);
-                of.sleep_sets = match v.as_bytes() {
-                    b"none" => false,
-                    b"sleep-sets" => true,
-                    _ => misuse(f"`--reduction` takes `none` or `sleep-sets`, not `{v}`"),
-                }
-            },
-            b"--dir" => of.dirs.push(w.value(&a)),
-            _ => w.operand(a, &mut path),
-        }
-    };
-    let file = w.target(path);
-    excluded(twice);
-    let every = of.draws is Draws::Every;
-    if let Some(n) = deviations {
-        if every { misuse("`--deviations` needs `--sample` or `--grow`") };
-        of.deviations = n
-    };
-    if !every && (of.sleep_sets || of.conform) {
-        misuse(
-            "`--sample` and `--grow` exclude `--reduction sleep-sets` and `--conform`, which run every path in order",
-        )
-    };
-    Request::Explore { file, of }
-}
-
-fn test(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let twice: Option<Str> = None;
-    let of = TestOptions {
-        runner: Runner::Once,
-        paths: 100_000,
-        fuel: 1_000_000,
-        total_fuel: 1_000_000_000,
-        jobs: None,
-        weak: 0,
-        coins: Buf::new(),
-        filter: Buf::new(),
-        dirs: Buf::new(),
-    };
-    while let Some(a) = w.pull() {
-        match a.as_bytes() {
-            b"--explore" => {
-                if of.runner is Runner::Native {
-                    twice = Some("`--explore` and `--native` exclude each other")
-                };
-                of.runner = Runner::Explore
-            },
-            b"--native" => {
-                if of.runner is Runner::Explore {
-                    twice = Some("`--explore` and `--native` exclude each other")
-                };
-                of.runner = Runner::Native
-            },
-            b"--coins" => {
-                let v = w.value(&a);
-                let (name, coins) = v.as_bytes().split_once(b'=') ?? (b"", b"");
-                let name = name.trim();
-                if name.is_empty() { misuse(f"`--coins` takes `<test>=<path>`, not `{v}`") };
-                if of.coins.iter().any(|c| c.0.as_bytes() == name) {
-                    misuse(f"`--coins` names test `{name}` twice")
-                };
-                of.coins.push((Buf::from_slice(name), coin_path(coins)))
-            },
-            b"--filter" => of.filter.push(w.value(&a)),
-            b"--max-paths" => of.paths = w.positive(&a),
-            b"--max-fuel" => of.fuel = w.positive(&a),
-            b"--total-fuel" => of.total_fuel = w.positive(&a),
-            b"--jobs" => of.jobs = Some(w.positive(&a)),
-            b"--weak" => of.weak = w.small(&a, "a count"),
-            b"--dir" => of.dirs.push(w.value(&a)),
-            _ => w.operand(a, &mut path),
-        }
-    };
-    excluded(twice);
-    if of.runner is Runner::Explore && !of.coins.is_empty() {
-        misuse("`--explore` and `--coins` exclude each other")
-    };
-    Request::Test { file: w.target(Some(path ?? text("."))), of }
-}
-
-// clang's levels.
-const LEVELS: [Str; 6] = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"];
-
-fn build(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let path: Option<Buf<u8>> = None;
-    let twice: Option<Str> = None;
-    let of = BuildOptions::plain();
-    while let Some(a) = w.pull() {
-        match a.as_bytes() {
-            b"-O" => of.level = "-O2",
-            f if f.starts_with(b"-O") => {
-                of.level = LEVELS.iter().find(|l| l.as_bytes() == f).copied() ?? misuse(
-                    f"`weir build` has no optimisation level `{f}`: `-O`, `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`",
-                )
-            },
-            // `--help` leaves it out: a program is unchecked only where the toolchain makes itself
-            // (scripts/bootstrap.py), which checks it once and builds it at each stage.
-            b"--unchecked" => of.unchecked = true,
-            b"-g" => of.debug = true,
-            b"--tsan" => of.tsan = true,
-            b"--confine" => of.confine = true,
-            b"--assume-claims" => {
-                if of.claims is Claims::Checked { twice = Some(BOTH_CLAIMS) };
-                of.claims = Claims::Assumed
-            },
-            b"--check-claims" => {
-                if of.claims is Claims::Assumed { twice = Some(BOTH_CLAIMS) };
-                of.claims = Claims::Checked
-            },
-            b"--remarks" => of.remarks = Remarks::Own,
-            b"--remarks=all" => of.remarks = Remarks::All,
-            b"--target-cpu" => {
-                let v = w.value(&a);
-                if v.is_empty() { misuse("`--target-cpu` takes a CPU name") };
-                if of.cpu.is_some() { misuse("`--target-cpu` given twice") };
-                of.cpu = Some(v)
-            },
-            // Nor does it say this one, which LLVM's build has not.
-            b"--target" => {
-                let m = target::named(&w.value(&a)) ?? misuse(
-                    "`--target` takes `x86_64-linux` or `aarch64-linux`",
-                );
-                of.machine = Some(m)
-            },
-            b"--target-feature" => features(&w.value(&a), &mut of.features),
-            b"--link-lib" => {
-                let v = w.value(&a);
-                if v.is_empty() || v.as_bytes().starts_with(b"-") || v.iter().any(|c| *c <= b' ') {
-                    misuse(f"`--link-lib` takes a library name, not `{v}`")
-                };
-                of.libs.push(v)
-            },
-            b"--emit-llvm" => of.emit_llvm = true,
-            b"--instances" => of.instances = true,
-            b"--cost-report" => {
-                if of.cost is Some(CostFormat::Json) { twice = Some(BOTH_COSTS) };
-                of.cost = Some(CostFormat::Text)
-            },
-            b"--cost-report=json" => {
-                if of.cost is Some(CostFormat::Text) { twice = Some(BOTH_COSTS) };
-                of.cost = Some(CostFormat::Json)
-            },
-            b"--manifest" => {
-                let v = w.value(&a);
-                if of.manifest.is_some() { misuse("`--manifest` given twice") };
-                of.manifest = Some(v)
-            },
-            b"-o" => of.out = Some(w.value(&a)),
-            _ => w.operand(a, &mut path),
-        }
-    };
-    let file = w.target(path);
-    excluded(twice);
-    build_together(&of);
-    Request::Build { file, of }
-}
-
-const BOTH_CLAIMS: Str = "`--assume-claims` and `--check-claims` exclude each other";
-const BOTH_COSTS: Str = "`--cost-report` and `--cost-report=json` exclude each other";
-
-// The options of a build that do not combine.
-fn build_together(of: &BuildOptions) with Alloc, Throw<String> {
-    let remarks = !(of.remarks is Remarks::Off);
-    if remarks && of.level == "-O0" {
-        misuse("`--remarks` reports LLVM's loop vectorizer and inliner, which do not run at `-O0`")
-    };
-    if of.emit_llvm && (remarks || of.cpu.is_some() || !of.features.is_empty()) {
-        misuse(
-            "`--remarks`, `--target-cpu` and `--target-feature` choose how clang compiles, which `--emit-llvm` does not run",
-        )
-    };
-    if of.emit_llvm && of.manifest.is_some() {
-        misuse("`--manifest` describes a binary, which `--emit-llvm` does not build")
-    };
-    if of.emit_llvm && of.cost.is_some() && of.out.is_none() {
-        misuse("`--cost-report` prints on stdout, where `--emit-llvm` without `-o` writes the IR")
-    };
-    if of.machine.is_some() && of.emit_llvm {
-        misuse("`--target` says which machine a binary is for, which `--emit-llvm` does not build")
-    };
-    if of.confine && of.tsan {
-        misuse(
-            "`--confine` and `--tsan` exclude each other: ThreadSanitizer's runtime is not vetted under the confinement's system call filter",
-        )
+// Refuses an option where another's value belongs: `--check --lib x` names no file. A value of
+// `weir bind`, whose short options make any `-` an option's, does not start with one either.
+fn no_option_as_value(c: Help, args: &[Buf<u8>]) with Alloc, Throw<String> migrates {
+    for i in 1..args.len() {
+        let (flag, value) = (args[i - 1].as_bytes(), args[i].as_bytes());
+        if !value.starts_with(b"-") || !c.options.iter().any(|o| takes_next(o, flag)) { continue };
+        if c.name() == "bind" { misuse(f"`{flag}` needs a value") };
+        if value.starts_with(b"--") { misuse(f"`{flag}` needs a value, not the option `{value}`") }
     }
 }
 
-fn features(list: &[u8], to: &mut Buf<Buf<u8>>) with Alloc, Throw<String> {
-    for item in list.split(b',') {
-        let [b'+' | b'-', name @ ..] = item else {
-            misuse(f"a target feature is `+name` or `-name`, not `{item}`")
-        };
-        if name.is_empty() || !name.iter().all(|&c| is_word(c) || c is b'.' | b'-') {
-            misuse(f"`{item}` names no target feature")
-        };
-        to.push(Buf::from_slice(item))
-    }
+// Whether `flag` is the option `o`, whose value is the argument after it. `--search` takes any word.
+fn takes_next(o: &Opt, flag: &[u8]) -> Bool {
+    let is_named = match flag {
+        [b'-', b'-', name @ ..] => o.long && o.name.as_bytes() == name,
+        [b'-', c] => o.letter == Some(char::from(*c)),
+        _ => false,
+    };
+    is_named && o.form is Valued && o.bare is None && o.name != "search"
 }
 
-fn bind(w: &mut Words) -> Request with Alloc, Throw<String> {
-    let (includes, defines): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
-    let headers: Buf<Buf<u8>> = Buf::new();
-    let (syms, consts): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
-    let row: Option<Buf<Buf<u8>>> = None;
-    let checked: Option<Buf<u8>> = None;
-    while let Some(a) = w.pull() {
-        match a.as_bytes() {
-            b"-I" => includes.push(bind_value(w, &a)),
-            b"-D" => defines.push(bind_value(w, &a)),
-            b"--sym" => {
-                let v = bind_value(w, &a);
-                for n in v.as_bytes().split(b',') {
-                    if n.trim().is_empty() { misuse(f"`--sym` takes symbol names, not `{v}`") };
-                    syms.push(Buf::from_slice(n.trim()))
-                }
-            },
-            b"--const" => {
-                let v = bind_value(w, &a);
-                for n in v.as_bytes().split(b',') {
-                    if !is_name(n.trim()) { misuse(f"`--const` takes C identifiers, not `{v}`") };
-                    consts.push(Buf::from_slice(n.trim()))
-                }
-            },
-            b"--row" => {
-                if row.is_some() { misuse("`--row` given twice") };
-                let v = bind_value(w, &a);
-                let atoms: Buf<Buf<u8>> = Buf::new();
-                for n in v.as_bytes().split(b',') {
-                    if !is_name(n.trim()) { misuse(f"`--row` takes effect names, not `{v}`") };
-                    atoms.push(Buf::from_slice(n.trim()))
-                };
-                row = Some(atoms)
-            },
-            b"--check" => {
-                if checked.is_some() { misuse("`--check` given twice") };
-                checked = Some(bind_value(w, &a))
-            },
-            f if f.starts_with(b"-") => misuse(f"`weir bind` has no option `{f}`"),
-            _ => headers.push(a),
+// Says why the arguments of `command` were not read.
+fn told(command: Str, stop: &Stop) -> ! with Alloc, Throw<String> migrates {
+    let Stop { what, of, value, why, .. } = stop;
+    let Some(o) = of else {
+        match what {
+            UnknownOption if command == "fetch" => misuse(f"unknown option `{value}`"),
+            UnknownOption => misuse(f"`weir {command}` has no option `{value}`"),
+            UnknownArgument => misuse(f"unexpected argument `{value}`"),
+            _ => misuse(f"{value} {why}"),
         }
     };
-    let writes = !syms.is_empty() || !consts.is_empty();
-    let mode = match checked {
-        Some(path) => {
-            if writes || row.is_some() {
-                misuse("`--check` excludes `--sym`, `--const` and `--row`")
-            };
-            BindMode::Check(path)
-        },
-        None => {
-            if row.is_some() && syms.is_empty() {
-                misuse("`--row` declares the externs of `--sym`, and there is none")
-            };
-            if !writes { misuse("missing `--sym`, `--const` or `--check`") };
-            BindMode::Write { syms, row: row ?? Buf::new(), consts }
-        },
+    match what {
+        Missing => misuse(f"missing {o}"),
+        MissingValue if o.name == "search" => misuse(f"`{o}` takes the words to look for"),
+        MissingValue if o.value == "<dir>" && o.long => misuse(f"`{o}` takes a directory"),
+        MissingValue => misuse(f"`{o}` needs a value"),
+        UnexpectedValue => misuse(f"`weir {command}` has no option `{o}={value}`"),
+        _ => (),
     };
-    if headers.is_empty() { misuse("missing <header>") };
-    Request::Bind(BindOptions { includes, defines, mode, headers, layout: w.layout })
+    if o.bare.is_some() { misuse(f"`weir {command}` has no option `{o}={value}`") };
+    if o.name == "format" { misuse(f"`{o}` takes `human`, `short` or `json`, not `{value}`") };
+    if *why == COINS {
+        let (_, path) = value.as_bytes().split_once(b'=') ?? (b"", value.as_bytes());
+        let path = if command == "test" { path } else { value.as_bytes() };
+        if let Err(item) = CoinPath::read(path) { misuse(f"`{o}` {why}, not `{item}`") }
+    };
+    if why.as_bytes().starts_with(b"takes ") { misuse(f"`{o}` {why}, not `{value}`") };
+    // Std's words of a number say what is wrong with it, not what it is of.
+    misuse(f"`{o}` takes {number(o.value)}, not `{value}`")
 }
 
-// The value of an option of `weir bind`, whose short ones make any `-` an option's.
-fn bind_value(w: &mut Words, flag: &[u8]) -> Buf<u8> with Alloc, Throw<String> {
-    match w.pull() {
-        Some(v) if !v.as_bytes().starts_with(b"-") => v,
-        _ => misuse(f"`{flag}` needs a value"),
+// What number the help calls `value`.
+fn number(value: Str) -> Str {
+    match value {
+        "<seed>" => "a seed (an unsigned 64-bit integer)",
+        "<MiB>" => "a count of MiB",
+        "<s>" => "a count of seconds",
+        _ => "a count",
     }
-}
-
-// The path `text` writes.
-fn coin_path(text: &[u8]) -> CoinPath with Alloc, Throw<String> {
-    let path = CoinPath::none();
-    let text = text.trim();
-    if text.is_empty() || text == b"(none)" { return path };
-    for item in text.split(b',') {
-        let item = item.trim();
-        let (space, digits) = match item {
-            [b'p', d @ ..] => (&mut path.pauses, d),
-            [b'w', d @ ..] => (&mut path.weak, d),
-            _ => (&mut path.coins, item),
-        };
-        let i = match digits {
-            [b'0'..=b'9', ..] => digits.parse_u32().ok(),
-            _ => None,
-        };
-        match i {
-            Some(i) if space.last().map_or(true, |last| *last < i) => space.push(i),
-            _ => misuse(
-                f"`--coins` takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`), not `{item}`",
-            ),
-        }
-    };
-    path
 }
 
 // Whether each argument is text, or the first that is not.
@@ -788,20 +167,22 @@ fn options_go_to_their_command() with Alloc, Panic {
     assert_eq(of.fuel, 7);
     assert_eq(String::from_fmt(f"{of.coins}").as_bytes(), b"1,3,p0,w2");
     assert(asked(b"build -O3 -o x a.w") is Ok(Request::Build { .. }), "a build");
-    assert(asked(b"check a.w --help") is Ok(Request::Help(Some(_))), "help wins");
+    assert(asked(b"check a.w --help") is Ok(Request::Help(Some("check"))), "help wins");
 }
 
 #[test]
 fn a_misuse_says_what_is_wrong() with Alloc, Panic {
-    assert_eq(refused(b"check"), Buf::from_slice(b"missing <file>"));
-    assert_eq(refused(b"nosuch"), Buf::from_slice(b"unknown command `nosuch`"));
-    assert_eq(refused(b"run --coins 3,1 a.w").as_bytes().ends_with(b"not `1`"), true);
-    assert_eq(
-        refused(b"fmt --check --write a.weir").as_bytes(),
-        b"`--check` and `--write` exclude each other",
-    );
-    assert_eq(
-        refused(b"query row 1:2 a.w"),
-        Buf::from_slice(b"`row` takes an item path, not `1:2`"),
-    );
+    for (line, said) in [
+        (&b"check"[..], &b"missing <file>"[..]),
+        (b"nosuch", b"unknown command `nosuch`"),
+        (b"fmt --check --write a.weir", b"`--check` and `--write` exclude each other"),
+        (b"query row 1:2 a.w", b"`row` takes an item path, not `1:2`"),
+        (b"run --max-fuel 0 a.w", b"`--max-fuel` takes a positive count, not `0`"),
+        (b"explore --progress x a.w", b"`--progress` takes a count of seconds, not `x`"),
+        (b"interface --check --lib a.w", b"`--check` needs a value, not the option `--lib`"),
+        (b"build --remarks=some a.w", b"`weir build` has no option `--remarks=some`"),
+    ] { assert_eq(refused(line).as_bytes(), said) };
+    for line in [&b"run --coins 3,1 a.w"[..], b"test --coins t=3,1"] {
+        assert(refused(line).as_bytes().ends_with(b"not `1`"), "the item is named")
+    }
 }

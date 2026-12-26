@@ -40,8 +40,8 @@ pub struct Entry {
 pub effect Files {
     // Appends the bytes of the file at `path`.
     fn read_file(path: &[u8], to: &mut Buf<u8>) -> Result<Unit, ErrorKind>;
-    // Appends its last `n` bytes, or an `Err` where it has fewer.
-    fn read_tail(path: &[u8], n: usize, to: &mut Buf<u8>) -> Result<Unit, ErrorKind>;
+    // Appends `n` of its bytes, from `back` before its end on, or an `Err` where it has fewer.
+    fn read_tail(path: &[u8], back: usize, n: usize, to: &mut Buf<u8>) -> Result<Unit, ErrorKind>;
     // Makes the file, or empties it first.
     fn write_file(path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind>;
     // Puts `data` in the file's place whole or not at all, with the permissions it had. A link at
@@ -124,6 +124,11 @@ pub fn remove_all(path: &[u8]) with Files, Alloc {
         }
     };
     let _ = remove_file(path);
+}
+
+// The bytes of `b` from `from` to `to`, where it has them.
+pub fn part(b: &[u8], from: usize, to: usize) -> Option<&[u8]> {
+    if from <= to && to <= b.len() { Some(&b[from..to]) } else { None }
 }
 
 // `path` under the directory `dir`, or `path` itself where it is absolute or `dir` is empty.
@@ -209,10 +214,10 @@ pub handler OnDisk for Files with Os, Alloc {
         close_fd(fd);
         end
     }
-    fn read_tail(path, n, to) {
+    fn read_tail(path, back, n, to) {
         let fd = open_file(&terminated(path), Open::Read)?;
-        let end = match seek_back(fd, n) {
-            Ok(_) => read_rest(fd, n, to),
+        let end = match seek_back(fd, back) {
+            Ok(_) => read_some(fd, n, to),
             Err(e) => Err(e),
         };
         close_fd(fd);
@@ -329,6 +334,29 @@ fn read_rest(fd: i32, n: usize, to: &mut Buf<u8>) -> Result<Unit, ErrorKind> wit
     }
 }
 
+// Appends the next `n` bytes of `fd`.
+fn read_some(fd: i32, n: usize, to: &mut Buf<u8>) -> Result<Unit, ErrorKind> with Os, Alloc {
+    let (from, got) = (to.len(), 0usize);
+    to.reserve(n);
+    while got < n {
+        match read_fd(fd, to.extend_zeroed(n - got)) {
+            Ok(0) => {
+                to.truncate(from);
+                return Err(InvalidInput)
+            },
+            Ok(k) => {
+                got +|= k;
+                to.truncate(from +| got)
+            },
+            Err(e) => {
+                to.truncate(from);
+                return Err(e)
+            },
+        }
+    };
+    Ok(())
+}
+
 fn write_whole(fd: i32, data: &[u8]) -> Result<Unit, ErrorKind> with Os {
     let rest = data;
     while !rest.is_empty() {
@@ -415,13 +443,13 @@ pub handler InMemory(mut tree: &mut Tree) for Files with Alloc {
         };
         Err(if self.tree.holds_dir(&path) { IsADirectory } else { NotFound })
     }
-    fn read_tail(path, n, to) {
+    fn read_tail(path, back, n, to) {
         let path = absolute(path);
         for f in &self.tree.files {
             if f.0.as_bytes() != path.as_bytes() { continue };
-            let text = f.1.as_bytes();
-            if text.len() < n { return Err(InvalidInput) };
-            to.extend_from_slice(&text[text.len() - n..]);
+            // The whole of one that is shorter, which a test's program is.
+            let from = f.1.len() -| back;
+            to.extend_from_slice(part(&f.1, from, (from +| n).min(f.1.len())) ?? b"");
             return Ok(())
         };
         Err(NotFound)
@@ -502,7 +530,7 @@ pub handler InMemory(mut tree: &mut Tree) for Files with Alloc {
 }
 
 // Adds the first component of `rest`, a path in the directory listed, unless it is there.
-fn note(to: &mut Buf<Entry>, from: usize, rest: &[u8], kind: Kind) with Alloc {
+pub fn note(to: &mut Buf<Entry>, from: usize, rest: &[u8], kind: Kind) with Alloc {
     let (name, kind) = match rest.split_once(b'/') {
         Some((name, _)) => (name, Kind::Dir),
         None => (rest, kind),

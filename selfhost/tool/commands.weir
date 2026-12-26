@@ -1,0 +1,1212 @@
+// The commands (docs/commands.md): of each the struct its arguments are read as, a line for each
+// option, which `weir <command> --help` prints, its usage, and what it is asked to do. A line of no
+// help is one that `--help` leaves out.
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, DeriveChoice, DeriveCommands, FromArg, Given, Opt, Options, arg, cmd, flag, opt, value_with};
+use std::string::{String};
+use diag::{Layout};
+use machine::target;
+use tool::request::{COINS, BindMode, BindOptions, BuildOptions, CheckMode, Claims, CoinPath, CostFormat, Documented, Draws, ExploreOptions, FmtMode, IfaceMode, Remarks, Request, RunOptions, Runner, Target, TestOptions, misuse};
+use word::{is_name, is_path, is_word};
+
+// `weir <command>`, in the order `weir --help` lists them.
+pub enum Weir {
+    Check(Check),
+    Run(Run),
+    Test(Test),
+    Explore(Explore),
+    Build(Build),
+    Bind(Bind),
+    Fmt(Fmt),
+    Elaborate(Elaborate),
+    Query(Query),
+    Interface(Interface),
+    Doc(Doc),
+    Fetch(Fetch),
+    Explain(Explain),
+    Kernel(Kernel),
+    Lsp(Lsp),
+}
+
+impl Args for Weir = DeriveCommands;
+
+impl Options for Weir {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 15] = [
+            cmd("check", "check a program: `ok` or its diagnostics"),
+            cmd("run", "check a program, then interpret it"),
+            cmd("test", "run each `#[test]` function and doc test of a file or a package"),
+            cmd("explore", "run every coin and scheduler path of a program, counting each outcome"),
+            cmd("build", "compile a program to a native binary"),
+            cmd(
+                "bind",
+                "write C functions and constants as Core W, or check a program's externs against the headers",
+            ),
+            cmd("fmt", "print a surface file in the canonical layout, or check or rewrite several"),
+            cmd("elaborate", "print the Core W a surface program elaborates to"),
+            cmd("query", "print one fact of the check about an item or a position"),
+            cmd("interface", "print, compare or commit the interfaces of a file's items"),
+            cmd(
+                "doc",
+                "look up an item of std or a section of the guides, or write an API reference",
+            ),
+            cmd("fetch", "clone a package's git dependencies and write weir.lock"),
+            cmd(
+                "explain",
+                "print the statement of a rule a diagnostic names, and a program it rejects",
+            ),
+            cmd("kernel", "print a program as Kernel W JSON, for the Lean model"),
+            cmd("lsp", "serve the language server over stdio"),
+        ];
+        &OPTS
+    }
+}
+
+// Its `asked` is what it is to do; two options that exclude each other are told there, once a missing
+// argument is.
+pub trait Command {
+    const USAGE: Str;
+}
+
+// ── What several commands take ──
+
+pub const FILE: Opt = arg("file", "<file>", "");
+const UNCHECKED: Opt = flag(
+    "unchecked",
+    "skip the checker: shows which monitor a rejection protects",
+);
+const WEAK: Opt = opt(
+    "weak",
+    "<n>",
+    "the weak-memory deviations one path may take: an atomic load reading an older store, a store placed before a later one",
+).or("0");
+const DIR: Opt = opt(
+    "dir",
+    "<path>[:<name>]",
+    "give the program the host directory <path> as <name> (default <path>); repeatable",
+);
+const FORMAT: Opt = opt(
+    "format",
+    "human|short",
+    "the diagnostics with their source lines (default), or a line each",
+).or("human");
+
+// How the diagnostics are printed.
+enum Format: forget copy {
+    Human,
+    Short,
+    Json,
+}
+
+impl FromArg for Format = DeriveChoice;
+
+impl Format {
+    // Of a command that prints no JSON.
+    fn layout(self, command: Str) -> Layout with Alloc, Throw<String> migrates {
+        match self {
+            Human => Layout::Human,
+            Short => Layout::Short,
+            Json => misuse(
+                f"`--format json` lists the diagnostics of `weir check` and `weir elaborate`, not of `weir {command}`",
+            ),
+        }
+    }
+}
+
+// A count from 1.
+struct Positive(u64): forget copy;
+
+impl FromArg for Positive {
+    fn from_arg() -> Positive with Given, Alloc {
+        value_with(
+            |b| match b.parse_u64() {
+                Ok(n) if n != 0 => Ok(Positive(n)),
+                _ => Err("takes a positive count"),
+            },
+        )
+    }
+}
+
+// The one value of the option `flag`, which excludes itself.
+fn once(values: Buf<Buf<u8>>, flag: Str) -> Option<Buf<u8>> with Alloc, Throw<String> migrates {
+    if 1 < values.len() { misuse(f"`{flag}` given twice") };
+    values.pop()
+}
+
+// ── check ──
+
+struct Check {
+    lib: Bool,
+    explain: Option<Line>,
+    format: Format,
+    file: Buf<u8>,
+}
+
+struct Line(u32): forget copy;
+
+impl FromArg for Line {
+    fn from_arg() -> Line with Given, Alloc {
+        value_with(
+            |b| match b.parse_u32() {
+                Ok(n) if n != 0 => Ok(Line(n)),
+                _ => Err("takes a line number"),
+            },
+        )
+    }
+}
+
+impl Args for Check = DeriveArgs;
+
+impl Options for Check {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            flag("lib", "check one module by its imports' `.iface`: it needs no `main`"),
+            opt("explain", "<line>", "print what the checker believed at <line>"),
+            opt(
+                "format",
+                "human|short|json",
+                "the diagnostics with their source lines (default), a line each, or one JSON document",
+            ).or("human"),
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Check {
+    const USAGE: Str = "usage: weir check [--lib] [--explain <line>] [--format human|short] <file.w|file.weir>
+       weir check [--lib] --format json <file.w|file.weir>";
+}
+
+impl Check {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Check { lib, explain, format, file } = self;
+        let how = match (format, explain) {
+            (Json, Some(_)) => misuse("`--format json` does not combine with `--explain`"),
+            (Json, None) => CheckMode::Json,
+            (_, Some(line)) => CheckMode::Explain(line.0),
+            (_, None) => CheckMode::Verdict,
+        };
+        let layout = if format is Short { Layout::Short } else { Layout::Human };
+        Request::Check { file: Target { path: file, layout }, lib, how }
+    }
+}
+
+// ── run ──
+
+struct Run {
+    unchecked: Bool,
+    coins: Option<CoinPath>,
+    explain_path: Bool,
+    trace_steps: Bool,
+    max_fuel: Positive,
+    io_faults: u32,
+    weak: u32,
+    dir: Buf<Buf<u8>>,
+    format: Format,
+    file: Buf<u8>,
+}
+
+impl Args for Run = DeriveArgs;
+
+impl Options for Run {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 10] = [
+            UNCHECKED,
+            opt(
+                "coins",
+                "<i>,..",
+                "replay a choice path, as `weir explore` prints it after `coin:`",
+            ),
+            flag("explain-path", "print what each rare answer of the path did, before the result"),
+            flag("trace-steps", "print each machine step on stderr"),
+            opt("max-fuel", "<n>", "the run's fuel").or("100000000"),
+            opt("io-faults", "<n>", "the I/O failures the path's choices may inject").or("0"),
+            WEAK,
+            DIR,
+            FORMAT,
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Run {
+    const USAGE: Str = "usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]";
+}
+
+impl Run {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Run { unchecked, coins, explain_path, trace_steps, max_fuel, io_faults, weak, dir, format, file } = self;
+        Request::Run {
+            file: Target { path: file, layout: format.layout("run") },
+            of: RunOptions {
+                unchecked,
+                coins: coins ?? CoinPath::none(),
+                explain: explain_path,
+                trace: trace_steps,
+                fuel: max_fuel.0,
+                io_faults,
+                weak,
+                dirs: dir,
+            },
+        }
+    }
+}
+
+// ── test ──
+
+struct Test {
+    explore: Bool,
+    native: Bool,
+    max_paths: Positive,
+    max_fuel: Positive,
+    total_fuel: Positive,
+    jobs: Option<Positive>,
+    weak: u32,
+    coins: Buf<TestCoins>,
+    filter: Buf<Buf<u8>>,
+    dir: Buf<Buf<u8>>,
+    format: Format,
+    file: Option<Buf<u8>>,
+}
+
+// The path of a `#[test]`, by its name.
+struct TestCoins(Buf<u8>, CoinPath);
+
+impl FromArg for TestCoins {
+    fn from_arg() -> TestCoins with Given, Alloc {
+        value_with(|b| {
+            let (name, coins) = b.split_once(b'=') ?? (b"", b"");
+            if name.trim().is_empty() { return Err("takes `<test>=<path>`") };
+            let path = CoinPath::read(coins).ok().ok_or(COINS)?;
+            Ok(TestCoins(Buf::from_slice(name.trim()), path))
+        })
+    }
+}
+
+impl Args for Test = DeriveArgs;
+
+impl Options for Test {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 12] = [
+            flag("explore", "explore every path of each `#[test]`; runs no doc test"),
+            flag(
+                "native",
+                "build each `#[test]` as a native binary and run that; runs no doc test",
+            ),
+            opt("max-paths", "<n>", "the paths to run").or("100000"),
+            opt("max-fuel", "<n>", "each test run's or path's fuel").or("1000000"),
+            opt("total-fuel", "<n>", "what the paths spend together").or("1000000000"),
+            opt("jobs", "<n>", "the paths run at once (default: the machine's cores)"),
+            WEAK,
+            opt(
+                "coins",
+                "<test>=<i>,..",
+                "replay a choice path in the named `#[test]`; runs no doc test; repeatable",
+            ),
+            opt(
+                "filter",
+                "<text>",
+                "run only the tests whose name contains the text, a doc test's `item (file:line)`; repeatable",
+            ),
+            DIR,
+            FORMAT,
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Test {
+    const USAGE: Str = "usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]";
+}
+
+impl Test {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Test { explore, native, max_paths, max_fuel, total_fuel, jobs, weak, coins, filter, dir, format, file } = self;
+        let paths: Buf<(Buf<u8>, CoinPath)> = Buf::new();
+        for TestCoins(name, path) in coins.into_iter() {
+            if paths.iter().any(|c| c.0.as_bytes() == name.as_bytes()) {
+                misuse(f"`--coins` names test `{name}` twice")
+            };
+            paths.push((name, path))
+        };
+        let runner = match (explore, native) {
+            (true, true) => misuse("`--explore` and `--native` exclude each other"),
+            (true, _) if !paths.is_empty() => misuse(
+                "`--explore` and `--coins` exclude each other",
+            ),
+            (true, _) => Runner::Explore,
+            (_, true) => Runner::Native,
+            _ => Runner::Once,
+        };
+        Request::Test {
+            file: Target { path: file ?? Buf::from_slice(b"."), layout: format.layout("test") },
+            of: TestOptions {
+                runner,
+                paths: max_paths.0,
+                fuel: max_fuel.0,
+                total_fuel: total_fuel.0,
+                jobs: jobs.map(|n| n.0),
+                weak,
+                coins: paths,
+                filter,
+                dirs: dir,
+            },
+        }
+    }
+}
+
+// ── explore ──
+
+struct Explore {
+    unchecked: Bool,
+    conform: Bool,
+    stop_on_failure: Bool,
+    max_paths: Positive,
+    max_fuel: Positive,
+    total_fuel: Positive,
+    jobs: Option<Positive>,
+    io_faults: u32,
+    preemptions: u32,
+    weak: u32,
+    checkpoint_memory: u64,
+    progress: Option<u64>,
+    reduction: Buf<u8>,
+    sample: Option<u64>,
+    grow: Option<u64>,
+    deviations: Option<Positive>,
+    dir: Buf<Buf<u8>>,
+    format: Format,
+    file: Buf<u8>,
+}
+
+impl Args for Explore = DeriveArgs;
+
+impl Options for Explore {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 19] = [
+            UNCHECKED,
+            flag("conform", "print each run step outside the check's run-order graph"),
+            flag(
+                "stop-on-failure",
+                "stop at the first path that ends in a halt or an unwind, and print it",
+            ),
+            opt("max-paths", "<n>", "the paths to run").or("100000"),
+            opt("max-fuel", "<n>", "each path's fuel").or("1000000"),
+            opt("total-fuel", "<n>", "what the paths spend together").or("1000000000"),
+            opt("jobs", "<n>", "the paths run at once (default: the machine's cores)"),
+            opt("io-faults", "<n>", "the I/O failures one path's choices may inject").or("0"),
+            opt(
+                "preemptions",
+                "<n>",
+                "the preemptions of one simulated thread by another one path may take",
+            ).or("2"),
+            WEAK,
+            opt(
+                "checkpoint-memory",
+                "<MiB>",
+                "the run-state copies paths resume from, held at once (default 1024; 0: none)",
+            ).or("1024"),
+            opt(
+                "progress",
+                "<s>",
+                "a progress line on stderr every <s> seconds (default 10 on a terminal, else 0: none)",
+            ),
+            opt(
+                "reduction",
+                "none|sleep-sets",
+                "cut paths that only reorder commuting transitions",
+            ).or("none"),
+            opt(
+                "sample",
+                "<seed>",
+                "run the default path, then paths drawn from <seed>, not every path",
+            ),
+            opt(
+                "grow",
+                "<seed>",
+                "as --sample, by generations: most paths grown from an earlier one's run",
+            ),
+            opt(
+                "deviations",
+                "<n>",
+                "with --sample or --grow: the most deviations a drawn path takes (default 3)",
+            ),
+            DIR,
+            FORMAT,
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Explore {
+    const USAGE: Str = "usage: weir explore [--unchecked] [--conform] [--stop-on-failure] [--max-paths <n>]
+                    [--max-fuel <n>] [--total-fuel <n>] [--jobs <n>] [--io-faults <n>]
+                    [--preemptions <n>] [--weak <n>] [--checkpoint-memory <MiB>]
+                    [--progress <s>] [--reduction none|sleep-sets]
+                    [--sample|--grow <seed> [--deviations <n>]]
+                    [--dir <path>[:<name>]].. [--format human|short]
+                    <file.w|file.weir> [-- args..]";
+}
+
+impl Explore {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Explore { unchecked, conform, stop_on_failure, max_paths, max_fuel, total_fuel, jobs, io_faults, preemptions, weak, checkpoint_memory, progress, reduction, sample, grow, deviations, dir, format, file } = self;
+        let sleep_sets = match reduction.as_bytes() {
+            b"none" => false,
+            b"sleep-sets" => true,
+            v => misuse(f"`--reduction` takes `none` or `sleep-sets`, not `{v}`"),
+        };
+        let draws = match (sample, grow) {
+            (Some(_), Some(_)) => misuse("`--sample` and `--grow` exclude each other"),
+            (Some(seed), _) => Draws::Sample(seed),
+            (_, Some(seed)) => Draws::Grow(seed),
+            _ => Draws::Every,
+        };
+        if draws is Draws::Every {
+            if deviations.is_some() { misuse("`--deviations` needs `--sample` or `--grow`") }
+        } else if sleep_sets || conform {
+            misuse(
+                "`--sample` and `--grow` exclude `--reduction sleep-sets` and `--conform`, which run every path in order",
+            )
+        };
+        Request::Explore {
+            file: Target { path: file, layout: format.layout("explore") },
+            of: ExploreOptions {
+                unchecked,
+                conform,
+                stop_on_failure,
+                paths: max_paths.0,
+                fuel: max_fuel.0,
+                total_fuel: total_fuel.0,
+                jobs: jobs.map(|n| n.0),
+                io_faults,
+                preemptions,
+                weak,
+                checkpoint_mib: checkpoint_memory,
+                progress,
+                sleep_sets,
+                draws,
+                deviations: deviations.map(|n| n.0) ?? 3,
+                dirs: dir,
+            },
+        }
+    }
+}
+
+// ── build ──
+
+struct Build {
+    optimize: Option<Buf<u8>>,
+    debug: Bool,
+    remarks: Option<Loops>,
+    target_cpu: Buf<Buf<u8>>,
+    target_feature: Buf<Buf<u8>>,
+    tsan: Bool,
+    confine: Bool,
+    assume_claims: Bool,
+    check_claims: Bool,
+    link_lib: Buf<Buf<u8>>,
+    emit_llvm: Bool,
+    instances: Bool,
+    cost_report: Buf<Costs>,
+    manifest: Buf<Buf<u8>>,
+    out: Option<Buf<u8>>,
+    // A program is unchecked only where the toolchain makes itself (scripts/bootstrap.py), which
+    // checks it once and builds it at each stage.
+    unchecked: Bool,
+    // LLVM's build has it not.
+    target: Option<Buf<u8>>,
+    format: Format,
+    file: Buf<u8>,
+}
+
+// The loops `--remarks` tells of.
+enum Loops {
+    Own,
+    All,
+}
+
+impl FromArg for Loops = DeriveChoice;
+
+enum Costs {
+    Text,
+    Json,
+}
+
+impl FromArg for Costs = DeriveChoice;
+
+impl Args for Build = DeriveArgs;
+
+impl Options for Build {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 19] = [
+            opt(
+                "optimize",
+                "0|1|2|3|s|z",
+                "optimize at clang's level of that name, -O at its -O2; the last one given wins",
+            ).only('O').alone("2"),
+            flag("debug", "DWARF line tables, in Weir lines").only('g'),
+            opt(
+                "remarks",
+                "all",
+                "above -O0: each loop the vectorizer met (=all: std's loops too)",
+            ).alone("own"),
+            opt("target-cpu", "<cpu>", "the CPU to compile for"),
+            opt("target-feature", "+<f>|-<f>,..", "target features to turn on or off; repeatable"),
+            flag("tsan", "build with ThreadSanitizer"),
+            flag(
+                "confine",
+                "the kernel refuses what the program's root authority lacks (Linux: seccomp, Landlock)",
+            ),
+            flag(
+                "assume-claims",
+                "also hand the optimiser each relation the checker proved (llvm.assume)",
+            ),
+            flag(
+                "check-claims",
+                "test each fact the binary would assume, halting where one is false",
+            ),
+            opt(
+                "link-lib",
+                "<name>",
+                "link the library `lib<name>` for linked externs' symbols; repeatable",
+            ),
+            flag("emit-llvm", "write the LLVM IR text instead of a binary (stdout without -o)"),
+            flag("instances", "print every item's native instance count"),
+            opt(
+                "cost-report",
+                "json",
+                "print what each function instance costs: frames, allocations, bounds checks, copies",
+            ).alone("text"),
+            opt(
+                "manifest",
+                "<path>",
+                "also write the build's manifest: its root authority, trusted code and options",
+            ),
+            opt("out", "<out>", "the output file (default a.out)").only('o'),
+            flag("unchecked", ""),
+            opt("target", "<machine>", ""),
+            FORMAT,
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Build {
+    const USAGE: Str = "usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
+                  [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
+                  [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
+                  [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
+                  [--format human|short] <file.w|file.weir>";
+}
+
+impl Build {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Build { optimize, debug, remarks, target_cpu, target_feature, tsan, confine, assume_claims, check_claims, link_lib, emit_llvm, instances, cost_report, manifest, out, unchecked, target, format, file } = self;
+        // clang's flags.
+        const LEVELS: [Str; 6] = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"];
+        let asked = optimize ?? Buf::from_slice(b"0");
+        let level = LEVELS.iter().find(
+            |l| l.as_bytes().strip_prefix(b"-O") == Some(asked.as_bytes()),
+        ).copied() ?? misuse(
+            f"`weir build` has no optimisation level `-O{asked}`: `-O`, `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`",
+        );
+        let cpu = once(target_cpu, "--target-cpu");
+        if cpu.as_ref().is_some_and(|c| c.is_empty()) { misuse("`--target-cpu` takes a CPU name") };
+        let features: Buf<Buf<u8>> = Buf::new();
+        for list in &target_feature { add_features(list, &mut features) };
+        for l in &link_lib {
+            if l.is_empty() || l.as_bytes().starts_with(b"-") || l.iter().any(|&c| c <= b' ') {
+                misuse(f"`--link-lib` takes a library name, not `{l}`")
+            }
+        };
+        let of = BuildOptions {
+            level,
+            debug,
+            remarks: match remarks {
+                None => Remarks::Off,
+                Some(Own) => Remarks::Own,
+                Some(All) => Remarks::All,
+            },
+            cpu,
+            features,
+            tsan,
+            confine,
+            claims: match (assume_claims, check_claims) {
+                (true, true) => misuse("`--assume-claims` and `--check-claims` exclude each other"),
+                (true, _) => Claims::Assumed,
+                (_, true) => Claims::Checked,
+                _ => Claims::Stated,
+            },
+            libs: link_lib,
+            emit_llvm,
+            instances,
+            cost: cost_format(&cost_report),
+            manifest: once(manifest, "--manifest"),
+            out,
+            unchecked,
+            machine: target.map(|m| {
+                target::named(&m) ?? misuse("`--target` takes `x86_64-linux` or `aarch64-linux`")
+            }),
+        };
+        judge_build(&of);
+        Request::Build { file: Target { path: file, layout: format.layout("build") }, of }
+    }
+}
+
+fn cost_format(asked: &[Costs]) -> Option<CostFormat> with Alloc, Throw<String> migrates {
+    match (asked.iter().any(|c| c is Text), asked.iter().any(|c| c is Json)) {
+        (true, true) => misuse("`--cost-report` and `--cost-report=json` exclude each other"),
+        (true, _) => Some(CostFormat::Text),
+        (_, true) => Some(CostFormat::Json),
+        _ => None,
+    }
+}
+
+// Adds to `to` each `+name` and `-name` of `list`.
+fn add_features(list: &[u8], to: &mut Buf<Buf<u8>>) with Alloc, Throw<String> migrates {
+    for item in list.split(b',') {
+        let [b'+' | b'-', name @ ..] = item else {
+            misuse(f"a target feature is `+name` or `-name`, not `{item}`")
+        };
+        if name.is_empty() || !name.iter().all(|&c| is_word(c) || c is b'.' | b'-') {
+            misuse(f"`{item}` names no target feature")
+        };
+        to.push(Buf::from_slice(item))
+    }
+}
+
+// The options of a build that do not combine.
+fn judge_build(of: &BuildOptions) with Alloc, Throw<String> migrates {
+    let remarks = !(of.remarks is Remarks::Off);
+    if remarks && of.level == "-O0" {
+        misuse("`--remarks` reports LLVM's loop vectorizer and inliner, which do not run at `-O0`")
+    };
+    if of.emit_llvm && (remarks || of.cpu.is_some() || !of.features.is_empty()) {
+        misuse(
+            "`--remarks`, `--target-cpu` and `--target-feature` choose how clang compiles, which `--emit-llvm` does not run",
+        )
+    };
+    if of.emit_llvm && of.manifest.is_some() {
+        misuse("`--manifest` describes a binary, which `--emit-llvm` does not build")
+    };
+    if of.emit_llvm && of.cost.is_some() && of.out.is_none() {
+        misuse("`--cost-report` prints on stdout, where `--emit-llvm` without `-o` writes the IR")
+    };
+    if of.machine.is_some() && of.emit_llvm {
+        misuse("`--target` says which machine a binary is for, which `--emit-llvm` does not build")
+    };
+    if of.confine && of.tsan {
+        misuse(
+            "`--confine` and `--tsan` exclude each other: ThreadSanitizer's runtime is not vetted under the confinement's system call filter",
+        )
+    }
+}
+
+// ── bind ──
+
+struct Bind {
+    include: Buf<Buf<u8>>,
+    define: Buf<Buf<u8>>,
+    row: Buf<Buf<u8>>,
+    sym: Buf<Buf<u8>>,
+    const_: Buf<Buf<u8>>,
+    check: Buf<Buf<u8>>,
+    format: Format,
+    header: Buf<Buf<u8>>,
+}
+
+impl Args for Bind = DeriveArgs;
+
+impl Options for Bind {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 8] = [
+            opt("include", "<dir>", "a directory clang searches for headers; repeatable").only('I'),
+            opt("define", "<name>[=<value>]", "a macro clang defines; repeatable").only('D'),
+            opt(
+                "row",
+                "<atom>,..",
+                "declare each `--sym` extern with this row and no model: a foreign effect's authority",
+            ),
+            opt(
+                "sym",
+                "<name>,..",
+                "print each symbol's Core W declaration in ABI-plain types; repeatable",
+            ),
+            opt(
+                "const",
+                "<name>,..",
+                "print each integer macro or enumerator as a Core W `const`; repeatable",
+            ),
+            opt(
+                "check",
+                "<file.w|file.weir>",
+                "compare each linked extern of the file with the headers by ABI class",
+            ),
+            FORMAT,
+            arg("header", "<header>", ""),
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Bind {
+    const USAGE: Str = "usage: weir bind [-I <dir>].. [-D <name>[=<value>]].. ([--row <atom>,..] [--sym <name>,..] [--const <name>,..] | --check <file.w|file.weir>) [--format human|short] <header>..";
+}
+
+impl Bind {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Bind { include, define, row, sym, const_, check, format, header } = self;
+        let syms = names(&sym, |n| !n.is_empty(), "`--sym` takes symbol names");
+        let consts = names(&const_, is_name, "`--const` takes C identifiers");
+        if 1 < row.len() { misuse("`--row` given twice") };
+        let row = names(&row, is_name, "`--row` takes effect names");
+        let writes = !syms.is_empty() || !consts.is_empty();
+        let mode = match once(check, "--check") {
+            Some(path) => {
+                if writes || !row.is_empty() {
+                    misuse("`--check` excludes `--sym`, `--const` and `--row`")
+                };
+                BindMode::Check(path)
+            },
+            None => {
+                if !row.is_empty() && syms.is_empty() {
+                    misuse("`--row` declares the externs of `--sym`, and there is none")
+                };
+                if !writes { misuse("missing `--sym`, `--const` or `--check`") };
+                BindMode::Write { syms, row, consts }
+            },
+        };
+        if header.is_empty() { misuse("missing <header>") };
+        Request::Bind(BindOptions {
+            includes: include,
+            defines: define,
+            mode,
+            headers: header,
+            layout: format.layout("bind"),
+        })
+    }
+}
+
+// The names in `lists`, a `,` between two; `takes` is what is said of one that `is` not.
+fn names(lists: &[Buf<u8>], is: fn(&[u8]) -> Bool, takes: Str) -> Buf<Buf<u8>> with
+    Alloc,
+    Throw<String> migrates,
+{
+    let out: Buf<Buf<u8>> = Buf::new();
+    for list in lists {
+        for n in list.as_bytes().split(b',') {
+            if !is(n.trim()) { misuse(f"{takes}, not `{list}`") };
+            out.push(Buf::from_slice(n.trim()))
+        }
+    };
+    out
+}
+
+// ── fmt ──
+
+struct Fmt {
+    check: Bool,
+    write: Bool,
+    format: Format,
+    paths: Buf<Buf<u8>>,
+}
+
+impl Args for Fmt = DeriveArgs;
+
+impl Options for Fmt {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            flag(
+                "check",
+                "print a diff of each file that is not canonical and exit 6 when one is not",
+            ),
+            flag("write", "rewrite each file that is not canonical instead of printing it"),
+            FORMAT,
+            arg("paths", "<file>", ""),
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Fmt {
+    const USAGE: Str = "usage: weir fmt [--check | --write] [--format human|short] <file.weir|dir>..";
+}
+
+impl Fmt {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Fmt { check, write, format, paths } = self;
+        let mode = match (check, write) {
+            (true, true) => misuse("`--check` and `--write` exclude each other"),
+            (true, _) => FmtMode::Check,
+            (_, true) => FmtMode::Write,
+            _ => FmtMode::Print,
+        };
+        if paths.is_empty() { misuse("missing <file>") };
+        Request::Fmt { mode, paths, layout: format.layout("fmt") }
+    }
+}
+
+// ── elaborate ──
+
+struct Elaborate {
+    reached: Bool,
+    format: Format,
+    file: Buf<u8>,
+}
+
+impl Args for Elaborate = DeriveArgs;
+
+impl Options for Elaborate {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            flag(
+                "reached",
+                "print only the items `main` reaches (default: every item of the program's own files, called or not, and the std items they reach)",
+            ),
+            opt(
+                "format",
+                "human|short|json",
+                "the Core W text and the diagnostics with their source lines (default) or a line each, or the elaboration's diagnostics as JSON",
+            ).or("human"),
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Elaborate {
+    const USAGE: Str = "usage: weir elaborate [--reached] [--format human|short|json] <file.w|file.weir>";
+}
+
+impl Elaborate {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Elaborate { reached, format, file } = self;
+        let json = format is Json;
+        if json && reached { misuse("`--format json` does not combine with `--reached`") };
+        let layout = if format is Short { Layout::Short } else { Layout::Human };
+        Request::Elaborate { file: Target { path: file, layout }, reached, json }
+    }
+}
+
+// ── query ──
+
+struct Query {
+    kind: Buf<u8>,
+    about: Buf<u8>,
+    format: Format,
+    file: Buf<u8>,
+}
+
+impl Args for Query = DeriveArgs;
+
+impl Options for Query {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            arg("kind", "<file>", ""),
+            arg("about", "<file>", ""),
+            FORMAT,
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Query {
+    const USAGE: Str = "usage: weir query type|row|envelope|summary|interface|residual|callers
+                  <item|line:col> [--format human|short] <file.w|file.weir>";
+}
+
+impl Query {
+    // `type` is about a position, every other fact about an item.
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Query { kind, about, format, file } = self;
+        let item = match kind.as_bytes() {
+            b"type" => false,
+            b"callers" | b"row" | b"envelope" | b"summary" | b"interface" | b"residual" => true,
+            _ => misuse(f"unknown query `{kind}`"),
+        };
+        if position(&about).is_some() {
+            if item { misuse(f"`{kind}` takes an item path, not `{about}`") }
+        } else if !is_path(&about) {
+            misuse(f"`{about}` is neither an item path nor a position `line:col`")
+        } else if !item {
+            misuse(f"`type` takes a position `line:col`, not `{about}`")
+        };
+        let layout = format.layout("query");
+        Request::Query { file: Target { path: file, layout }, kind, about }
+    }
+}
+
+// `line:col`, both from 1.
+pub fn position(s: &[u8]) -> Option<(u32, u32)> {
+    let (line, col) = s.split_once(b':')?;
+    let (line, col) = (line.parse_u32().ok()?, col.parse_u32().ok()?);
+    if line == 0 || col == 0 { None } else { Some((line, col)) }
+}
+
+// ── interface ──
+
+struct Interface {
+    check: Option<Buf<u8>>,
+    diff: Option<Buf<u8>>,
+    since: Option<Buf<u8>>,
+    blame: Option<Buf<u8>>,
+    bless: Bool,
+    lib: Bool,
+    format: Format,
+    file: Buf<u8>,
+}
+
+impl Args for Interface = DeriveArgs;
+
+impl Options for Interface {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 8] = [
+            opt(
+                "check",
+                "<file.iface>",
+                "compare the `pub` items with a committed file; exit 6 when they differ",
+            ),
+            opt(
+                "diff",
+                "<base>",
+                "class each item against the file as a base tree has it; exit 6 when a `pub` item breaks callers",
+            ),
+            opt("since", "<rev>", "`--diff` against the file at a revision of its git repository"),
+            opt("blame", "<item>", "the commit that last moved the item's interface, and how"),
+            flag("bless", "rewrite the `.iface` files of the file's package"),
+            flag(
+                "lib",
+                "with `--bless`: the file's own `.iface` alone, its imports read by theirs",
+            ),
+            FORMAT,
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Interface {
+    const USAGE: Str = "usage: weir interface [--check <file.iface> | --diff <base> | --since <rev>
+                      | --blame <item> | --bless [--lib]] [--format human|short] <file.w|file.weir>";
+}
+
+impl Interface {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Interface { check, diff, since, blame, bless, lib, format, file } = self;
+        let mode = match (check, diff, since, blame, bless) {
+            (None, None, None, None, false) => IfaceMode::Print,
+            (Some(entries), None, None, None, false) => IfaceMode::Check(entries),
+            (None, Some(base), None, None, false) => IfaceMode::Diff(base),
+            (None, None, Some(rev), None, false) => IfaceMode::Since(rev),
+            (None, None, None, Some(item), false) => IfaceMode::Blame(item),
+            (None, None, None, None, true) => IfaceMode::Bless,
+            _ => misuse(
+                "`--check`, `--diff`, `--since`, `--blame` and `--bless` exclude each other",
+            ),
+        };
+        if lib {
+            if !(mode is IfaceMode::Bless) {
+                misuse(
+                    "`weir interface` reads any file as a library: `--lib` goes with `--bless`, for the file's own `.iface` alone",
+                )
+            };
+            mode = IfaceMode::BlessOne
+        };
+        let layout = format.layout("interface");
+        Request::Interface { file: Target { path: file, layout }, mode }
+    }
+}
+
+// ── doc ──
+
+struct Doc {
+    // A name to look up, a file or a directory; with `search` the words after its first.
+    names: Buf<Buf<u8>>,
+    search: Option<Buf<u8>>,
+    out: Option<Buf<u8>>,
+    std: Bool,
+    format: Format,
+}
+
+impl Args for Doc = DeriveArgs;
+
+impl Options for Doc {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 5] = [
+            arg(
+                "names",
+                "<name>",
+                "one module, item or method of std (`std::map`, `HashMap::insert`), the sections of a guide (`reference`, `idioms`) or one of them (`reference:3.8`)",
+            ),
+            opt(
+                "search",
+                "<word>..",
+                "the names of the std items and guide sections the words are about",
+            ),
+            opt(
+                "out",
+                "<dir>",
+                "write Markdown and HTML pages to <dir> (default: Markdown on stdout)",
+            ),
+            flag("std", "document the embedded standard library"),
+            FORMAT,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Doc {
+    const USAGE: Str = "usage: weir doc <name>
+       weir doc --search <word>..
+       weir doc [--out <dir>] [--format human|short] [--std | <file.weir> | <dir>]";
+}
+
+impl Doc {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Doc { names, search, out, std, format } = self;
+        if let Some(word) = search {
+            names.insert(0, word);
+            return Request::Search(names)
+        };
+        if let Some(extra) = names.as_slice().get(1) { misuse(f"unexpected argument `{extra}`") };
+        let of = match names.pop() {
+            Some(_) if std => misuse("`--std` takes no file or package"),
+            Some(p) if p.as_bytes().ends_with(b".weir") => Documented::File(p),
+            Some(p) => Documented::Named(p),
+            None if std => Documented::Std,
+            None => Documented::Here,
+        };
+        Request::Doc { of, out, layout: format.layout("doc") }
+    }
+}
+
+// ── fetch ──
+
+struct Fetch {
+    locked: Bool,
+    format: Format,
+    dir: Buf<u8>,
+}
+
+impl Args for Fetch = DeriveArgs;
+
+impl Options for Fetch {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            flag("locked", "write nothing; exit 6 when weir.lock would change"),
+            FORMAT,
+            arg("dir", "<dir>", "").or("."),
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Fetch {
+    const USAGE: Str = "usage: weir fetch [--locked] [--format human|short] [<dir>]";
+}
+
+impl Fetch {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Fetch { locked, format, dir } = self;
+        Request::Fetch { dir, locked, layout: format.layout("fetch") }
+    }
+}
+
+// ── explain ──
+
+struct Explain {
+    list: Bool,
+    rule: Option<Buf<u8>>,
+}
+
+impl Args for Explain = DeriveArgs;
+
+impl Options for Explain {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [
+            flag("list", "every rule and its first sentence"),
+            arg("rule", "<rule>", ""),
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Explain {
+    const USAGE: Str = "usage: weir explain <rule> | --list";
+}
+
+impl Explain {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Explain { list, rule } = self;
+        if list && rule.is_some() { misuse("`weir explain` has no option `--list`") };
+        if !list && rule.is_none() { misuse("missing <rule>") };
+        Request::Explain(rule)
+    }
+}
+
+// ── kernel ──
+
+struct Kernel {
+    coverage: Bool,
+    format: Format,
+    file: Buf<u8>,
+}
+
+impl Args for Kernel = DeriveArgs;
+
+impl Options for Kernel {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            flag("coverage", "per function of the file, `inside` or what keeps it out; a total"),
+            FORMAT,
+            FILE,
+        ];
+        &OPTS
+    }
+}
+
+impl Command for Kernel {
+    const USAGE: Str = "usage: weir kernel [--coverage] [--format human|short] <file.w|file.weir>";
+}
+
+impl Kernel {
+    pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
+        let Kernel { coverage, format, file } = self;
+        let layout = format.layout("kernel");
+        Request::Kernel { file: Target { path: file, layout }, coverage }
+    }
+}
+
+// ── lsp ──
+
+struct Lsp {}
+
+impl Args for Lsp = DeriveArgs;
+
+impl Options for Lsp {
+    fn options() -> &[Opt] {
+        &[]
+    }
+}
+
+impl Command for Lsp {
+    const USAGE: Str = "usage: weir lsp";
+}
+
+impl Lsp {
+    pub fn asked(self) -> Request {
+        Request::Lsp
+    }
+}

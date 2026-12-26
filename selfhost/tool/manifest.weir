@@ -10,6 +10,7 @@ use std::bytes::{count};
 use std::cmp::{DeriveEq, Eq};
 use std::string::{Display, String};
 use ast::{FnDecl, Foreign, Item, Program};
+use native::cpu::{Feature, Features};
 use native::facts::{Facts};
 use print;
 use tool::cache::{hash};
@@ -47,14 +48,16 @@ const NOT_COMPUTED: Str = "  certified whether the program is inside the Lean mo
 ";
 
 // The manifest of `l`'s program, whose Core W is `core`, built by the options `of`.
-pub fn text(l: &Loaded, core: &Program, of: &BuildOptions, facts: &Facts) -> String with
-    Files,
-    Alloc {alloc: tail},
-    Panic,
-{
+pub fn text(
+    l: &Loaded,
+    core: &Program,
+    of: &BuildOptions,
+    cpu: Features,
+    facts: &Facts,
+) -> String with Files, Alloc {alloc: tail}, Panic {
     let out = String::from_str("weir build manifest\nprogram\n");
     let homes = homes(&l.sources, &l.graph);
-    built(&mut out, l, &homes, of);
+    built(&mut out, l, &homes, of, cpu);
     out.push_str("root authority\n");
     let main = main_of(core);
     let takes: Buf<String> = Buf::new();
@@ -138,7 +141,10 @@ fn main_of(core: &Program) -> Option<&FnDecl> {
 }
 
 // The program's files and the options.
-fn built(out: &mut String, l: &Loaded, homes: &[Home], of: &BuildOptions) with Alloc, Panic {
+fn built(out: &mut String, l: &Loaded, homes: &[Home], of: &BuildOptions, cpu: Features) with
+    Alloc,
+    Panic,
+{
     line(&mut *out, "entry", &l.sources.at(0).name);
     let own = l.graph.package_of(l.sources.at(0).name.as_bytes());
     match own {
@@ -164,8 +170,14 @@ fn built(out: &mut String, l: &Loaded, homes: &[Home], of: &BuildOptions) with A
         None => line(&mut *out, "cpu", "clang's default"),
     };
     line(&mut *out, "target-features", &listed(&of.features, ","));
-    // The backend tests for each at run time, whatever the target has.
-    line(&mut *out, "cpu-features-assumed", "none");
+    let assumed: Buf<Str> = Buf::new();
+    for (f, name) in [
+        (Feature::Sse42, "sse42"),
+        (Feature::Avx2, "avx2"),
+        (Feature::Bmi2, "bmi2"),
+        (Feature::Avx512, "avx512"),
+    ] { if cpu.has(f) { assumed.push(name) } };
+    line(&mut *out, "cpu-features-assumed", &listed(&assumed, ", "));
     line(&mut *out, "link-libs", &listed(&of.libs, ", "))
 }
 

@@ -1,15 +1,17 @@
-// A program made from its Core W, with its runtime, by the first of three ways that can:
+// A program made from its Core W, with its runtime: by this toolchain alone, with its own assembler and
+// linker and the runtime written in Weir (selfhost/rt), which it carries compiled, or compiles once and
+// keeps in the user's cache; or by LLVM's clang, with the runtime in C, for what only that does
+// (`BuildOptions::is_alone`).
 //
-// - this toolchain alone: its own assembler and linker, and the runtime written in Weir
-//   (selfhost/rt), which it compiles once and keeps in the user's cache;
-// - the same with the runtime in C, by clang, and C's shared libraries, for a program that calls a C
-//   function no part of the first runtime has;
-// - LLVM, for what the flags ask of it: a level above `-O0`, a CPU's features, a sanitizer, a library.
+// A program that calls none of C's functions but those the runtime has itself is linked with nothing
+// else. One that calls others, or names a library, is linked with C's library, which then starts it
+// and whose heap and threads the runtime uses.
 use std::buf::{Buf};
 use std::string::{String};
 use ast;
 use native::facts::{Facts};
-use native::options::{Options};
+use native::options::{Options, Size};
+use machine::link::{Input};
 use machine::target::{Target};
 use place::{Sources};
 use tool::cache::{cache_dir, cached, hash, store};
@@ -17,13 +19,15 @@ use tool::clang::{Clang};
 use tool::cnames::{defined, taken};
 use tool::request::{BuildOptions};
 use tool::exec::{Exec, temp_path};
-use tool::files::{Entry, Failure, Files, Kind, Unread, is_file, join, remove_all, unread};
+use tool::files::{Entry, Failure, Files, Kind, Unread, is_dir, is_file, join, remove_all, unread};
 use tool::home::{root};
+use tool::libs::{Library, named, of_c};
 use tool::toolchain::{Compiled, Toolchain};
 
 // The libraries the runtime in Weir is made of, each a file of `selfhost/rt`.
-const PARTS: [Str; 13] = [
+pub const PARTS: [Str; 14] = [
     "alone",
+    "beside",
     "arena",
     "files",
     "heap",
@@ -38,20 +42,30 @@ const PARTS: [Str; 13] = [
     "trace",
 ];
 
+// Whether the part is one of a program that is linked with C's library, or of one that is not.
+fn is_of(part: Str, with_c: Bool) -> Bool {
+    match part {
+        "alone" | "pages" => !with_c,
+        "beside" => with_c,
+        _ => true,
+    }
+}
+
 // Where the parts are beneath the toolchain's root.
 const HOME: Str = "selfhost/rt";
 
-// What programs are linked with, each way's found when a program first needs it and kept for the
-// next.
+// What programs are linked with, found when a program first needs it and kept for the next.
 pub struct Runtime {
-    weir: Option<Buf<Buf<u8>>>,
+    // The objects of those of `PARTS` that a program needed, each made for size or not.
+    parts: Buf<(Str, Bool, Buf<u8>)>,
+    // C's library, where a program needed it: none where this host has it nowhere.
+    c: Option<Option<Buf<Library>>>,
     clang: Option<Clang>,
-    c: Option<Buf<Buf<u8>>>,
 }
 
 impl Runtime {
-    pub fn new() -> Runtime {
-        Runtime { weir: None, clang: None, c: None }
+    pub fn new() -> Runtime with Alloc {
+        Runtime { parts: Buf::new(), c: None, clang: None }
     }
 
     // Makes the program of `core`, whose places are of `texts`, at `to`. It answers what the build
@@ -73,48 +87,27 @@ impl Runtime {
     {
         let host = host();
         let t = of.machine ?? host ?? X86_64;
-        let native = host == Some(t);
         let names = defined(core);
         if !names.is_empty() {
-            if let Some(why) = taken(&names, if native { libraries(t) } else { None }) {
+            if let Some(why) = taken(&names, self.of_c(t)) {
                 return Err(Compiled::Outside(why.as_bytes().to_buf()))
             }
         };
         if of.is_alone() {
-            if self.weir.is_none() { self.weir = Some(parts(t).map_err(|why| Unlinked(why))?) };
             let (object, facts) = match assemble(core, texts, options, t) {
                 Compiled::Object(o, facts) => (o, facts),
                 other => return Err(other),
             };
-            if self.weir.as_ref().is_some_and(|parts| !parts.is_empty()) {
-                // Where there is none, a function of C's is called: what has it is linked next.
-                match link(beside(&object, self.weir.as_ref()), t) {
-                    Ok(b) => return placed(to, &b, facts),
-                    // What is on this host is for its own machine.
-                    Err(why) if !native => return Err(Unlinked(why)),
-                    Err(_) => (),
-                }
-            };
-            if let Some(libraries) = libraries(t) {
-                if self.c.is_none() {
-                    let all = {
-                        let clang = self.clang().map_err(|why| Unlinked(why))?;
-                        clang.objects(of).map_err(|why| Unlinked(why))?
-                    };
-                    all.append(&mut libraries);
-                    self.c = Some(all)
-                };
-                return match link(beside(&object, self.c.as_ref()), t) {
-                    Ok(b) => placed(to, &b, facts),
-                    Err(why) => Err(Unlinked(why)),
-                }
-            }
+            let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
+                |why| Unlinked(why),
+            )?;
+            return placed(to, &made, facts)
         };
-        if !native {
+        if host != Some(t) {
             return Err(
                 Unlinked(
                     String::from_str(
-                        "a program for another machine is made at `-O2` at most, with no flag that is LLVM's",
+                        "a program for another machine is made with no flag that is LLVM's alone: `--remarks`, `--tsan`",
                     ),
                 ),
             )
@@ -129,18 +122,169 @@ impl Runtime {
         }
     }
 
+    // The program that `object` is with its runtime, `small` one made for size, and the libraries
+    // `libs`.
+    fn linked(
+        &mut self,
+        object: &[u8],
+        t: Target,
+        small: Bool,
+        libs: &[Buf<u8>],
+    ) -> Result<Buf<u8>, String> with Files, Env, Toolchain, Alloc {alloc: tail}, Panic {
+        let alone = if libs.is_empty() {
+            match self.with_parts(object, t, small, false, &[]) {
+                Err(why) => why,
+                made => return made,
+            }
+        } else {
+            String::new()
+        };
+        // What the runtime has not is a function of C's.
+        let named = named(libs, t)?;
+        if self.of_c(t).is_none() {
+            return Err(
+                if libs.is_empty() {
+                    alone
+                } else {
+                    String::from_str(
+                        "this host has no C library for the program's machine: no `libc.so.6` and `libm.so.6` where distributions keep them, nor where LIBRARY_PATH says",
+                    )
+                },
+            )
+        };
+        self.with_parts(object, t, small, true, &named)
+    }
+
+    // The same, `with_c` the library of C's and `named` before it.
+    fn with_parts(
+        &mut self,
+        object: &[u8],
+        t: Target,
+        small: Bool,
+        with_c: Bool,
+        named: &[Library],
+    ) -> Result<Buf<u8>, String> with Files, Env, Toolchain, Alloc {
+        self.part(t, small, with_c)?;
+        self.of_c(t);
+        link(&self.beside(object, small, with_c, named), t)
+    }
+
+    // Finds all that `beside` may name, which many threads then link with.
+    pub fn find(&mut self, t: Target) -> Result<Unit, String> with Files, Env, Toolchain, Alloc {
+        self.part(t, false, false)?;
+        self.part(t, false, true)?;
+        self.of_c(t);
+        Ok(())
+    }
+
+    // The files the program that `object` is the code of is linked from: its runtime's, `small` those
+    // made for size, `with_c` the library of C's too, and `named` before that. They are `find`'s to
+    // have found, but for the small ones.
+    pub fn beside(
+        &self,
+        object: &[u8],
+        small: Bool,
+        with_c: Bool,
+        named: &[Library],
+    ) -> Buf<Input> with Alloc {
+        let files: Buf<Input> = Buf::new();
+        files.push(Input { name: b"the program", bytes: object });
+        for l in named { files.push(l.input()) };
+        for (part, size, bytes) in &self.parts {
+            if *size == small && is_of(*part, with_c) {
+                files.push(Input { name: part.as_bytes(), bytes, ours: true })
+            }
+        };
+        if with_c { if let Some(Some(all)) = &self.c { for l in all { files.push(l.input()) } } };
+        files
+    }
+
+    // Finds the objects of the runtime for a program that is `with_c`, `small` where it is made for size.
+    fn part(&mut self, t: Target, small: Bool, with_c: Bool) -> Result<Unit, String> with
+        Files,
+        Env,
+        Toolchain,
+        Alloc,
+    {
+        let from: Option<Objects> = None;
+        for part in PARTS {
+            if !is_of(part, with_c) { continue };
+            if self.parts.iter().any(|p| p.0 == part && p.1 == small) { continue };
+            if from is None { from = Some(Objects::of(t, small)?) };
+            let Some(from) = &from else { continue };
+            self.parts.push((part, small, from.read(part, t, small)?))
+        };
+        Ok(())
+    }
+
+    fn of_c(&mut self, t: Target) -> Option<&[Library]> with Files, Env, Alloc {
+        if self.c is None { self.c = Some(of_c(t)) };
+        match &self.c {
+            Some(Some(all)) => Some(&all[..]),
+            _ => None,
+        }
+    }
+
     fn clang(&mut self) -> Result<&Clang, String> with Exec, Env, Alloc {
         if self.clang.is_none() { self.clang = Some(Clang::usable()?) };
         self.clang.as_ref().ok_or_else(|| String::from_str("no clang"))
     }
 }
 
-// The object `first`, then those of `of`.
-fn beside(first: &Buf<u8>, of: Option<&Buf<Buf<u8>>>) -> Buf<Buf<u8>> with Alloc {
+// Where the objects of the runtime for a machine are.
+enum Objects {
+    // In this directory, which the toolchain carries: none of them made for size.
+    Carried(Buf<u8>),
+    // In the user's cache, by this key, or compiled into it.
+    Kept { cache: Buf<u8>, key: Buf<u8> },
+}
+
+impl Objects {
+    fn of(t: Target, small: Bool) -> Result<Objects, String> with Files, Env, Alloc {
+        let made = join(&root(), objects(t).as_bytes());
+        if is_dir(&made) { return Ok(Objects::Carried(made)) };
+        Ok(Objects::Kept { cache: user_cache()?, key: key(t, small)? })
+    }
+
+    fn read(&self, part: Str, t: Target, small: Bool) -> Result<Buf<u8>, String> with
+        Files,
+        Env,
+        Toolchain,
+        Alloc,
+    {
+        let at = match self {
+            Carried(dir) => join(dir, String::from_fmt(f"{part}.o").as_bytes()),
+            Kept { cache, key } => match cached(cache, part, key) {
+                Some(at) => at,
+                None => kept(cache, &join(&root(), HOME.as_bytes()), part, key, t, small)?,
+            },
+        };
+        let object: Buf<u8> = Buf::new();
+        match read_file(&at, &mut object) {
+            Ok(_) => Ok(object),
+            Err(e) => Err(unread(&at, Unread::Host(e))),
+        }
+    }
+}
+
+// Where the objects for `t` are beneath the root of a toolchain that carries them.
+pub fn objects(t: Target) -> Str {
+    match t {
+        X86_64 => "objects/x86_64",
+        Aarch64 => "objects/aarch64",
+    }
+}
+
+// All the objects of the runtime for `t`, in the order of `PARTS`; none where the toolchain's tree has
+// not its sources and it carries none.
+pub fn parts(t: Target) -> Result<Buf<Buf<u8>>, String> with Files, Env, Toolchain, Alloc {
     let out: Buf<Buf<u8>> = Buf::new();
-    out.push(first.clone());
-    if let Some(all) = of { for o in all { out.push(o.clone()) } };
-    out
+    let from = Objects::of(t, false)?;
+    if (from is Kept { .. }) && !is_file(&join(&join(&root(), HOME.as_bytes()), b"alone.weir")) {
+        return Ok(out)
+    };
+    for part in PARTS { out.push(from.read(part, t, false)?) };
+    Ok(out)
 }
 
 fn placed(to: &[u8], b: &[u8], facts: Facts) -> Result<(Facts, String), Compiled> with
@@ -155,51 +299,11 @@ fn placed(to: &[u8], b: &[u8], facts: Facts) -> Result<(Facts, String), Compiled
     }
 }
 
-// The shared libraries C's functions are in, where Linux distributions keep those of this machine,
-// `None` where the host keeps them elsewhere.
-fn libraries(t: Target) -> Option<Buf<Buf<u8>>> with Files, Alloc {
-    let out: Buf<Buf<u8>> = Buf::new();
-    let own = match t {
-        X86_64 => "/usr/lib/x86_64-linux-gnu",
-        Aarch64 => "/usr/lib/aarch64-linux-gnu",
-    };
-    for name in ["libc.so.6", "libm.so.6", "ld-linux-aarch64.so.1"] {
-        // On A64 the loader has the number that C's functions guard their frames with.
-        if name == "ld-linux-aarch64.so.1" && t is X86_64 { continue };
-        let b: Buf<u8> = Buf::new();
-        for dir in [own, "/usr/lib64", "/lib64", "/usr/lib"] {
-            if read_file(&join(dir.as_bytes(), name.as_bytes()), &mut b).is_ok() { break }
-        };
-        if b.is_empty() { return None };
-        out.push(b)
-    };
-    Some(out)
-}
-
-// The objects of the runtime in Weir, from the cache or compiled into it; none where the toolchain's
-// tree has not its sources.
-fn parts(t: Target) -> Result<Buf<Buf<u8>>, String> with Files, Env, Toolchain, Alloc {
-    let out: Buf<Buf<u8>> = Buf::new();
-    let root = root();
-    let home = join(&root, HOME.as_bytes());
-    if !is_file(&join(&home, b"alone.weir")) { return Ok(out) };
+// By what the cache knows the objects of the runtime for `t`.
+fn key(t: Target, small: Bool) -> Result<Buf<u8>, String> with Files, Env, Alloc {
     let from = made_from()?;
-    let key = if t is X86_64 {
-        hash(&[from.as_bytes()])
-    } else {
-        hash(&[from.as_bytes(), t.home().as_bytes()])
-    };
-    let cache = user_cache()?;
-    for part in PARTS {
-        let at = match cached(&cache, part, &key) {
-            Some(at) => at,
-            None => kept(&cache, &home, part, &key, t)?,
-        };
-        let b: Buf<u8> = Buf::new();
-        if let Err(e) = read_file(&at, &mut b) { return Err(unread(&at, Unread::Host(e))) };
-        out.push(b)
-    };
-    Ok(out)
+    let size: &[u8] = if small { b"-Os" } else { b"" };
+    Ok(hash(&[from.as_bytes(), t.home().as_bytes(), size]))
 }
 
 // A text that is another once this toolchain, std or the runtime is: they make an object as its source
@@ -234,12 +338,16 @@ pub fn user_cache() -> Result<Buf<u8>, String> with Files, Env, Alloc {
 }
 
 // Compiles the part and keeps it: its path in the cache.
-fn kept(cache: &[u8], home: &[u8], part: Str, key: &[u8], t: Target) -> Result<Buf<u8>, String> with
-    Files,
-    Toolchain,
-    Alloc,
-{
-    let object = library(&join(home, String::from_fmt(f"{part}.weir").as_bytes()), t)?;
+fn kept(
+    cache: &[u8],
+    home: &[u8],
+    part: Str,
+    key: &[u8],
+    t: Target,
+    small: Bool,
+) -> Result<Buf<u8>, String> with Files, Toolchain, Alloc {
+    let size = if small { Size::Small } else { Size::Any };
+    let object = library(&join(home, String::from_fmt(f"{part}.weir").as_bytes()), t, size)?;
     // Within the cache, so that the object is renamed into place on one file system.
     let dir = match make_fresh_dir(&join(cache, b"weir-rt-")) {
         Ok(d) => d,

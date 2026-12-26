@@ -11,7 +11,7 @@ use check::report::{Found, diagnostics};
 use diag::{Diagnostic, Severity, refuses};
 use place::{Place, Places, Sources};
 use elab::cx;
-use elab::heads::{Heads, bodies, heads};
+use elab::heads::{Heads, bodies_kept, heads};
 use elab::load::{Source};
 use elab::lose::{Every};
 use elab::remedy::{reported};
@@ -19,11 +19,14 @@ use elab::unused::{accepted_only, in_place};
 use native::authority::{NOTHING};
 use many::{Many};
 use native::check::{Fault};
+use native::cpu::{Feature, NONE};
 use native::facts::{Facts};
+use native::index::{Index};
 use native::options::{Options};
 use native::program::{compiled, index, lowered, lowered_library};
-use opt::program::{shortened};
-use refuse::{Refuse};
+use native::types::{Types};
+use opt::program::{made_for};
+use refuse::{Refusal, Refusals, Refuse};
 use rounds;
 use rounds::{Beliefs, Held};
 use tool::entered::{entered};
@@ -39,10 +42,11 @@ use tool::toolchain::{Belief, Compiled, Loaded, Reads, Toolchain};
 use machine::build::{assembled, linked};
 use machine::elf::{relocatable};
 use machine::lines::{describe};
-use machine::target::{Target, kernels};
+use machine::target::{kernels};
 
 pub handler Whole for Toolchain with
     Many,
+    Cpu,
     Files,
     Os,
     Sys,
@@ -91,9 +95,12 @@ pub handler Whole for Toolchain with
         }
     }
     fn compile(core, texts, of) {
-        made(core, texts, Making::Ir(of))
+        made(core, texts, |idx, types| {
+            let (ir, facts) = compiled(idx, types, of);
+            Compiled::Ir(ir, facts)
+        })
     }
-    fn library(path, t) {
+    fn library(path, t, size) {
         let text = match read_text(path) {
             Ok(t) => t,
             Err(e) => return Err(unread(path, e)),
@@ -111,7 +118,19 @@ pub handler Whole for Toolchain with
                 return Err(String::from_fmt(f"{path}: {why}"))
             },
         };
-        match made(&mut core, &l.sources, Making::Library(t)) {
+        let made = made(&mut core, &l.sources, |idx, types| {
+            let mir = lowered_library(idx, types, false);
+            // It is made once and runs under every program.
+            made_for(size, &mut mir, None);
+            let facts = Facts {
+                holds: NOTHING,
+                counts: Buf::new(),
+                insistent: Buf::new(),
+                costs: Buf::new(),
+            };
+            Compiled::Object(relocatable(&assembled(t, &mir, None, false, true)), facts)
+        });
+        match made {
             Compiled::Object(o, _) => Ok(o),
             Compiled::Outside(what) => Err(
                 String::from_fmt(f"{path}: outside the native slice: {what}"),
@@ -120,12 +139,31 @@ pub handler Whole for Toolchain with
         }
     }
     fn assemble(core, texts, of, t) {
-        made(core, texts, Making::Object(of, t))
+        made(core, texts, |idx, types| {
+            let (mir, first, facts) = lowered(idx, types, of);
+            if of.short { made_for(of.size, &mut mir, Some(first)) };
+            let start = Some((first, of.init()));
+            let o = assembled(t, &mir, start, of.lines is Some(_), of.short);
+            if let Some(l) = of.lines {
+                describe(&mut o, &mir, &idx.places, l.texts, l.dir, l.std)
+            };
+            Compiled::Object(relocatable(&o), facts)
+        })
     }
     fn host() {
         let name: Buf<u8> = Buf::new();
         Os.machine(&mut name);
         kernels(&name)
+    }
+    fn cpu() {
+        let all = NONE;
+        for (has, f) in [
+            (Cpu.sse42(), Feature::Sse42),
+            (Cpu.avx2(), Feature::Avx2),
+            (Cpu.bmi2(), Feature::Bmi2),
+            (Cpu.avx512(), Feature::Avx512),
+        ] { if has { all = all.with(f.set()) } };
+        all
     }
     fn link(files, t) {
         linked(t, files)
@@ -147,52 +185,19 @@ pub handler Whole for Toolchain with
     }
 }
 
-enum Making {
-    Ir(&Options),
-    Object(&Options, Target),
-    Library(Target),
-}
-
-// What is asked for of `core`; else the first fault of its mid-level code, or the first form the
-// backend lacks.
-fn made(core: &mut ast::Program, texts: &Sources, how: Making) -> Compiled with
-    Many,
-    Lock portable,
-    Alloc {alloc: tail} portable,
-    Panic portable,
-{
+// What `by` makes of `core`; else the first fault of its mid-level code, or the first form the backend
+// lacks.
+fn made(
+    core: &mut ast::Program,
+    texts: &Sources,
+    by: fn(&Index, Types) -> Compiled with Refuse any, Fault any,
+) -> Compiled with Alloc {alloc: tail}, Panic {
     let faults: Buf<Buf<u8>> = Buf::new();
     let out = {
         with Faults(&mut faults);
         with Lacking(Buf::new());
         let (idx, types) = index(core, texts);
-        match how {
-            Making::Ir(of) => {
-                let (ir, facts) = compiled(&idx, types, of);
-                Compiled::Ir(ir, facts)
-            },
-            Making::Object(of, t) => {
-                let (mir, first, facts) = lowered(&idx, types, of);
-                if of.short { shortened(&mut mir, Some(first)) };
-                let o = assembled(t, &mir, Some((first, of.init())), of.lines is Some(_));
-                if let Some(l) = of.lines {
-                    describe(&mut o, &mir, &idx.places, l.texts, l.dir, l.std)
-                };
-                Compiled::Object(relocatable(&o), facts)
-            },
-            Making::Library(t) => {
-                let mir = lowered_library(&idx, types, false);
-                // It is made once and runs under every program.
-                shortened(&mut mir, None);
-                let facts = Facts {
-                    holds: NOTHING,
-                    counts: Buf::new(),
-                    insistent: Buf::new(),
-                    costs: Buf::new(),
-                };
-                Compiled::Object(relocatable(&assembled(t, &mir, None, false)), facts)
-            },
-        }
+        by(&idx, types)
     };
     if let Some(f) = faults.first() { Compiled::Outside(f.clone()) } else { out }
 }
@@ -213,16 +218,6 @@ handler Faults(to: &mut Buf<Buf<u8>>) for Fault with Alloc {
     fn wrong(f, name, at, what) {
         let m = String::from_fmt(f"function {f} `{name}`, instruction {at}: {what}");
         self.to.push(Buf::from_slice(m.as_bytes()))
-    }
-}
-
-// What is not judged, which hides nothing else.
-handler Unjudged(to: &mut Buf<Buf<u8>>) for Refuse -> Bool with Alloc {
-    fn outside(what, unit) {
-        self.to.push(Buf::from_slice(String::from_fmt(f"{what} in `{unit}`").as_bytes()))
-    }
-    fn stop() {
-        true
     }
 }
 
@@ -422,12 +417,13 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
     let (module, library) = (l.imports.is_some(), rounds::library(&l.sources));
     let found: Buf<Found> = Buf::new();
     let told: Buf<Told> = Buf::new();
-    let gaps: Buf<Buf<u8>> = Buf::new();
+    // What is not judged, which hides nothing else.
+    let gaps: Buf<Refusal> = Buf::new();
     for u in &prog.uses {
         for i in &u.items { l.names.call(i.core.as_bytes(), i.name.as_bytes()) }
     };
     {
-        with Unjudged(&mut gaps);
+        with Refusals(&mut gaps);
         with Std(std);
         with Every;
         let named = match l.imports.take() {
@@ -450,8 +446,7 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
                     out
                 },
                 _ => rounds::ran(p, lines, |p| {
-                    with rounds::Unread;
-                    Heads::of(bodies(&mut cx::Cx::new(), &p.uses))
+                    bodies_kept(&mut cx::Cx::new(), &p.uses, &mut Buf::new())
                 }),
             },
             |p, std, e| {
@@ -474,7 +469,7 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
         if module { l.imports = Some(named) };
         true
     };
-    l.outside.append(&mut gaps);
+    for g in &gaps { l.outside.push(Buf::from_slice(String::from_fmt(g).as_bytes())) };
     let entries: Buf<iface_text::Entry> = Buf::new();
     while let Some(Told { entry, at }) = told.pop() {
         if let Some(p) = prog.places.get(at) { entry.at = p };

@@ -1,0 +1,213 @@
+// What `--target-cpu` and `--target-feature` say of the machine a program is for, in clang's names: which
+// of the prelude's features of `Cpu`, each the whole set of an x86-64 level, the program takes for
+// granted.
+use std::buf::{Buf};
+use std::bytes::{Words};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use native::cpu::{Feature, Features, NONE};
+use machine::target::{Target};
+
+// The features of x86-64's levels, by the level that brings each, and what each has the CPU have too.
+const NAMES: [(Str, u8, Str); 24] = [
+    ("sse3", 2, ""),
+    ("ssse3", 2, "sse3"),
+    ("sse4.1", 2, "ssse3"),
+    ("sse4.2", 2, "sse4.1"),
+    ("popcnt", 2, ""),
+    ("cx16", 2, ""),
+    ("sahf", 2, ""),
+    ("avx", 3, "sse4.2"),
+    ("avx2", 3, "avx"),
+    ("fma", 3, "avx"),
+    ("f16c", 3, "avx"),
+    ("movbe", 3, ""),
+    ("bmi", 3, ""),
+    ("bmi2", 3, ""),
+    ("lzcnt", 3, ""),
+    ("xsave", 3, ""),
+    ("avx512f", 4, "avx2 fma f16c"),
+    ("avx512cd", 4, "avx512f"),
+    ("avx512bw", 4, "avx512f"),
+    ("avx512dq", 4, "avx512f"),
+    ("avx512vl", 4, "avx512f"),
+    // The baseline's.
+    ("fxsr", 1, ""),
+    ("sse", 1, ""),
+    ("sse2", 1, "sse"),
+];
+
+// Which of them make each of the prelude's whole.
+const SETS: [(Feature, Str); 4] = [
+    (Feature::Sse42, "sse3 ssse3 sse4.1 sse4.2 popcnt"),
+    (Feature::Avx2, "avx avx2 fma f16c movbe"),
+    (Feature::Bmi2, "bmi bmi2 lzcnt"),
+    (Feature::Avx512, "avx512f avx512cd avx512bw avx512dq avx512vl"),
+];
+
+// The CPUs of x86-64 that clang names, by the level each is of. One of a level has what the level
+// has, and what it has more nothing here uses.
+const CPUS: [(u8, Str); 4] = [
+    (1, "x86-64 nocona core2 penryn bonnell atom k8 opteron athlon64 athlon-fx k8-sse3 opteron-sse3
+        athlon64-sse3 amdfam10 barcelona btver1"),
+    (2, "x86-64-v2 nehalem corei7 westmere sandybridge corei7-avx ivybridge core-avx-i silvermont slm
+        goldmont goldmont-plus tremont bdver1 bdver2 bdver3 btver2"),
+    (3, "x86-64-v3 haswell core-avx2 broadwell skylake alderlake raptorlake meteorlake gracemont
+        arrowlake arrowlake-s lunarlake pantherlake sierraforest grandridge clearwaterforest bdver4
+        znver1 znver2 znver3"),
+    (4, "x86-64-v4 skylake-avx512 skx cascadelake cooperlake cannonlake icelake-client rocketlake
+        icelake-server tigerlake sapphirerapids emeraldrapids graniterapids graniterapids-d
+        diamondrapids novalake znver4 znver5 znver6"),
+];
+
+// The features that are the CPU's, each its row of `NAMES`.
+struct Held(u32): forget copy;
+
+impl Held {
+    // Those of the level `n` and the ones beneath.
+    fn level(n: u8) -> Held {
+        let all = 0u32;
+        for (_, of, _) in &NAMES, k in 0.. { if *of <= n { all |= bit(k) } };
+        Held(all)
+    }
+
+    // Whether all that `names` lists are among them.
+    fn has(self, names: Str) -> Bool {
+        words(names).all(|n| row(n).is_some_and(|k| self.0 & bit(k) != 0))
+    }
+
+    // With the feature of the row `k`, and what that has the CPU have.
+    fn with(self, k: usize) -> Held with Alloc {
+        let (all, left): (u32, Buf<usize>) = (self.0, Buf::new());
+        left.push(k);
+        while let Some(k) = left.pop() {
+            all |= bit(k);
+            let (_, _, more) = NAMES.get(k) ?? continue;
+            for n in words(*more) { if let Some(j) = row(n) { left.push(j) } }
+        };
+        Held(all)
+    }
+
+    // Without it, and without what has the CPU have it.
+    fn without(self, k: usize) -> Held with Alloc {
+        let (all, left): (u32, Buf<usize>) = (self.0, Buf::new());
+        left.push(k);
+        while let Some(k) = left.pop() {
+            all &= !bit(k);
+            let (name, _, _) = NAMES.get(k) ?? continue;
+            for (_, _, more) in &NAMES, j in 0.. {
+                if words(*more).any(|n| n == name.as_bytes()) { left.push(j) }
+            }
+        };
+        Held(all)
+    }
+}
+
+fn bit(k: usize) -> u32 {
+    1u32.rotate_left(k.wrap::<u32>())
+}
+
+fn words(text: Str) -> Words {
+    text.as_bytes().split_ascii_whitespace()
+}
+
+fn row(name: &[u8]) -> Option<usize> {
+    NAMES.iter().position(|n| n.0.as_bytes() == name)
+}
+
+// Whether a CPU of A64 has this name: whichever it is, a program for it is every A64's.
+fn is_a64(name: &[u8]) -> Bool {
+    if name is b"generic" | b"native" | b"carmel" | b"kryo" | b"falkor" | b"saphira" {
+        return true
+    };
+    for of in [
+        "cortex-",
+        "neoverse-",
+        "apple-",
+        "ampere1",
+        "armv8",
+        "armv9",
+        "a64fx",
+        "exynos-",
+        "thunderx",
+        "oryon-",
+        "grace",
+        "cobalt-",
+        "tsv110",
+        "olympus",
+        "c1-",
+    ] { if name.starts_with(of.as_bytes()) { return true } };
+    false
+}
+
+// What a program for `t` takes for granted, by the CPU named and the features `more`, each `+name` or
+// `-name`; why there is none. `here`: what this machine has, which is `native`.
+pub fn taken(
+    t: Target,
+    cpu: Option<&[u8]>,
+    more: &[Buf<u8>],
+    here: Features,
+) -> Result<Features, String> with Alloc {
+    if t is Aarch64 {
+        if let Some(name) = cpu && !is_a64(name) { return Err(unknown("CPU", name)) };
+        // None is of use to the code written here, so none is asked for.
+        return Ok(NONE)
+    };
+    let held = match cpu {
+        None => Held::level(1),
+        Some(b"native") => {
+            let all = Held::level(1);
+            for (f, names) in &SETS {
+                if !here.has(*f) { continue };
+                for n in words(*names) { if let Some(k) = row(n) { all = all.with(k) } }
+            };
+            all
+        },
+        Some(name) => {
+            let of = CPUS.iter().find(|c| words(c.1).any(|n| n == name));
+            let (level, _) = of ?? return Err(unknown("CPU", name));
+            Held::level(*level)
+        },
+    };
+    for f in more {
+        let [sign, name @ ..] = &f[..] else { continue };
+        let k = row(name) ?? return Err(unknown("feature", name));
+        held = if *sign == b'+' { held.with(k) } else { held.without(k) }
+    };
+    let all = NONE;
+    for (f, names) in &SETS {
+        // One that includes another is whole where that is.
+        if held.has(*names) && all.with(f.set()) == all.with(f.only()) { all = all.with(f.set()) }
+    };
+    Ok(all)
+}
+
+fn unknown(what: Str, name: &[u8]) -> String with Alloc {
+    String::from_fmt(f"no {what} of the program's machine is called `{name}`")
+}
+
+#[test]
+fn a_name_says_what_is_taken_for_granted() with Alloc, Panic {
+    let of = |cpu: Option<&[u8]>, more: &[Str]| {
+        let all: Buf<Buf<u8>> = Buf::new();
+        for m in more { all.push(m.as_bytes().to_buf()) };
+        match taken(X86_64, cpu, &all, Feature::Sse42.set()) {
+            Ok(f) => Some(f.bits()),
+            Err(_) => None,
+        }
+    };
+    assert_eq(of(None, &[]), Some(0));
+    assert_eq(of(Some(b"x86-64-v2"), &[]), Some(1));
+    assert_eq(of(Some(b"znver3"), &[]), Some(7));
+    assert_eq(of(Some(b"x86-64-v4"), &[]), Some(15));
+    assert_eq(of(Some(b"native"), &[]), Some(1));
+    // A part of a level is not the level, and to be without a part is to be without what stands on it.
+    assert_eq(of(None, &["+avx2"]), Some(0));
+    assert_eq(of(None, &["+avx2", "+popcnt", "+fma", "+f16c", "+movbe"]), Some(3));
+    assert_eq(of(Some(b"x86-64-v3"), &["-sse4.2"]), Some(4));
+    assert_eq(of(Some(b"x86-64-v3"), &["-bmi"]), Some(3));
+    assert_eq(of(Some(b"pentium"), &[]), None);
+    assert(of(None, &["+avx3"]).is_none(), "no such feature");
+    let Ok(f) = taken(Aarch64, Some(b"neoverse-n1"), &[], NONE) else { Panic.panic("it is one") };
+    assert_eq(f.bits(), 0)
+}

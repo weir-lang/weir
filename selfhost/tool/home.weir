@@ -1,11 +1,11 @@
-// The files the toolchain is made of beside its program: std, the runtime's C and the documents
-// `weir explain` and `weir doc` read. They are read from a tree laid out as the repository is, which
-// a `weir` of one file carries.
+// The files the toolchain is made of beside its program: std, the runtime and the documents
+// `weir explain` and `weir doc` read. They are read from a tree laid out as the repository is, or out of
+// the program itself, where it carries one (tool/carried.weir).
 use std::buf::{Buf};
 use std::env::{var};
 use std::string::{String};
-use tool::carried::{unpacked};
-use tool::files::{Files, Unread, is_file, join, parent, read_text};
+use tool::carried::{AT, laid_out};
+use tool::files::{Files, Unread, is_dir, is_file, join, parent, read_text};
 
 // As `weir --version` prints it.
 pub const VERSION: Str = "weir 0.1.0";
@@ -14,14 +14,22 @@ pub const VERSION: Str = "weir 0.1.0";
 // or above its own that has one, else the working directory.
 pub fn root() -> Buf<u8> with Files, Env, Alloc {
     if let Some(d) = var(b"WEIR_ROOT") { if !d.is_empty() { return d } };
+    if is_dir(AT.as_bytes()) { return Buf::from_slice(AT.as_bytes()) };
     let Ok(exe) = real_path(b"/proc/self/exe") else { return Buf::new() };
-    if let Some(d) = unpacked(&exe) { return d };
     let dir: Buf<u8> = Buf::from_slice(parent(&exe));
     loop {
         if is_file(&join(&dir, b"std/weir.pkg")) { return dir };
         if dir.len() <= 1 { return Buf::new() };
         dir = Buf::from_slice(parent(&dir))
     }
+}
+
+// The directory `part` of the tree where another program finds it: clang, an editor or a debugger.
+pub fn on_disk(part: Str) -> Buf<u8> with Files, Env, Alloc {
+    let root = root();
+    let at = join(&root, part.as_bytes());
+    if root.as_bytes() == AT.as_bytes() { return laid_out(part.as_bytes()) ?? at };
+    real_path(&at).ok() ?? at
 }
 
 // The text of the toolchain's file `path`, or why it is not there.

@@ -1,16 +1,16 @@
-// What `weir` was asked to do (docs/commands.md), as its commands take it: tool/cli.weir reads it from
-// the arguments.
+// What `weir` was asked to do (docs/commands.md), as its commands take it: tool/commands.weir makes it
+// of the arguments.
 use std::buf::{Buf};
+use std::cli::{FromArg, Given, value_with};
 use std::cmp::{DeriveEq, Eq};
 use std::string::{Display, Fmt, String};
 use diag::{Layout};
 use machine::target;
-use tool::help::{Help};
 
 pub enum Request {
     Version,
-    // Of the command, or of them all.
-    Help(Option<Help>),
+    // Of the command of that name, or of them all.
+    Help(Option<Str>),
     Lsp,
     Fetch { dir: Buf<u8>, locked: Bool, layout: Layout },
     // The rule of that name, or without one the list of them.
@@ -20,6 +20,8 @@ pub enum Request {
     Search(Buf<Buf<u8>>),
     Fmt { mode: FmtMode, paths: Buf<Buf<u8>>, layout: Layout },
     Bind(BindOptions),
+    // The program, a `weir`, and where it goes with the files it reads after it.
+    Pack { program: Buf<u8>, out: Buf<u8> },
     // The commands over the program of one file.
     Check { file: Target, lib: Bool, how: CheckMode },
     Elaborate { file: Target, reached: Bool, json: Bool },
@@ -235,15 +237,10 @@ impl BuildOptions {
         }
     }
 
-    // Whether the program can be made without LLVM: up to `-O2`, which this toolchain's own optimiser
-    // does, for a machine's plain instructions and with none of LLVM's words asked for.
+    // Whether this toolchain makes the program by itself: not what LLVM says of what it did, nor the
+    // checks of its thread sanitizer.
     pub fn is_alone(&self) -> Bool {
-        self.level is "-O0" | "-O1" | "-O2"
-            && self.remarks is Remarks::Off
-            && !self.tsan
-            && self.cpu.is_none()
-            && self.features.is_empty()
-            && self.libs.is_empty()
+        self.remarks is Remarks::Off && !self.tsan
     }
 }
 
@@ -252,12 +249,45 @@ impl CoinPath {
         CoinPath { coins: Buf::new(), pauses: Buf::new(), weak: Buf::new() }
     }
 
+    // The path `text` writes, as it is printed; an `Err` is the first item that is no index of it.
+    pub fn read(text: &[u8]) -> Result<CoinPath, &[u8]> with Alloc {
+        let path = CoinPath::none();
+        let text = text.trim();
+        if text.is_empty() || text == b"(none)" { return Ok(path) };
+        for item in text.split(b',') {
+            let item = item.trim();
+            let (space, digits) = match item {
+                [b'p', d @ ..] => (&mut path.pauses, d),
+                [b'w', d @ ..] => (&mut path.weak, d),
+                _ => (&mut path.coins, item),
+            };
+            let i = match digits {
+                [b'0'..=b'9', ..] => digits.parse_u32().ok(),
+                _ => None,
+            };
+            match i {
+                Some(i) if space.last().map_or(true, |last| *last < i) => space.push(i),
+                _ => return Err(item),
+            }
+        };
+        Ok(path)
+    }
+
     pub fn clone(&self) -> CoinPath with Alloc {
         CoinPath { coins: self.coins.clone(), pauses: self.pauses.clone(), weak: self.weak.clone() }
     }
 
     pub fn is_none(&self) -> Bool {
         self.coins.is_empty() && self.pauses.is_empty() && self.weak.is_empty()
+    }
+}
+
+// What a text that `CoinPath::read` does not read should be.
+pub const COINS: Str = "takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`)";
+
+impl FromArg for CoinPath {
+    fn from_arg() -> CoinPath with Given, Alloc {
+        value_with(|b| CoinPath::read(b).ok().ok_or(COINS))
     }
 }
 

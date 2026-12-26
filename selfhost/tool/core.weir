@@ -1,16 +1,20 @@
 // `weir elaborate` and `weir check`: a program's Core W, and what is wrong with it.
 use std::buf::{Buf};
 use std::string::{String, ToBuf, eprintln, print, println};
-use ast::{Item};
+use ast::{ExternLink, Item};
 use diag::{Diagnostic, Json, Severity, refuses, render};
+use lex::{hi, lex};
+use place::{Place};
 use print;
 use tool::request::{CheckMode, Target};
 use tool::exit::{Exit};
-use tool::files::{Files, read_text, unread};
+use tool::files::{Files, parent, read_text, unread};
 use tool::iface_ceiling::{ceilings};
 use tool::iface_check::{Member, imports, interfaces, members};
 use tool::iface_text::{Entry};
+use tool::package::{site};
 use tool::reach::{reached};
+use token::{Token};
 use tool::toolchain::{Belief, Loaded, Reads, Toolchain, lacks, read_program, read_unchecked, tell, unaccepted};
 
 // Prints the Core W of the program, or with `only` what of it `main` reaches; with `json` what is
@@ -164,11 +168,64 @@ pub fn with_packages(l: &mut Loaded) with Files, Alloc, Panic {
 // Adds what the entries `es` of the program's items break of the interfaces and the ceilings that the
 // packages of its files `ms` commit, the last there is to find.
 pub fn committed(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) with Files, Alloc, Panic {
-    imports(&mut *l);
-    exports(&mut *l, ms);
-    interfaces(&mut *l, ms, es);
-    ceilings(&mut *l, ms, es);
+    // What the packages say is of a program whose every part has its meaning.
+    if !refuses(&l.found) || l.found.iter().all(|d| !is_surface(d)) {
+        imports(&mut *l);
+        interfaces(&mut *l, ms, es);
+        unsafes(&mut *l, ms);
+        exports(&mut *l, ms);
+        ceilings(&mut *l, ms, es)
+    };
     if refuses(&l.found) { unaccepted(l) }
+}
+
+fn is_surface(d: &Diagnostic) -> Bool {
+    d.severity == Severity::Error && d.code.as_bytes().starts_with(b"S-")
+}
+
+// Adds each `unsafe` form of a Core W file whose module its package does not permit one in: a surface
+// file's are found as it is elaborated.
+pub fn unsafes(l: &mut Loaded, ms: &[Member]) with Files, Alloc, Panic {
+    let Some(core) = &l.core else { return };
+    for m in ms {
+        let stem = m.path.as_bytes().strip_suffix(b".w") ?? continue;
+        let Ok(Some(of)) = site(parent(stem)) else { continue };
+        let module = String::new();
+        for s in of.sub.split(b'/') {
+            if s.is_empty() { continue };
+            module.push_utf8_lossy(s);
+            module.push_str("::")
+        };
+        module.push_utf8_lossy(&stem[stem.rfind(b"/").map_or(0, |i| i + 1)..]);
+        if of.package.unsafe_modules.iter().any(|u| u.as_bytes() == module.as_bytes()) { continue };
+        let package = &of.package.name;
+        let tell = |at: Place, what: Str| {
+            let why = String::from_fmt(
+                f"module `{package}::{module}` may not contain {what}: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe {module}`",
+            );
+            Diagnostic::error("S-Unsafe", at, &why)
+        };
+        let found: Buf<Diagnostic> = Buf::new();
+        let text = &l.sources.at(m.file).text;
+        let toks: Buf<Token> = Buf::new();
+        if lex(text, &mut toks).is_err() { continue };
+        // Where the word `unsafe` was, when that was the last.
+        let was: Option<u32> = None;
+        for &t in &toks {
+            let word = &text[t.lo..hi(text, t)];
+            if let (Some(lo), true) = (was, word == b"{") {
+                found.push(tell(Place { file: m.file, lo, hi: lo + 6 }, "an `unsafe` block"))
+            };
+            was = if word == b"unsafe" { Some(t.lo.wrap::<u32>()) } else { None }
+        };
+        for i in &core.items {
+            let Item::Extern(x) = i else { continue };
+            if x.row.is_none() || x.link is Some(ExternLink::Static(_)) { continue };
+            let Some(at) = core.places.get(x.line) else { continue };
+            if at.file == m.file { found.push(tell(at, "an extern's declared row")) }
+        };
+        l.found.append(&mut found)
+    }
 }
 
 // Adds each export of a dependency: the entry's package alone exports (W-Export clause 4).
