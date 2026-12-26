@@ -36,7 +36,7 @@ use elab::uses;
 use elab::view;
 use diag::{Diagnostic};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{Span, put, rows};
 
 // `let pattern [: ty] = init [else { … }];`, then the block's rest.
@@ -49,7 +49,7 @@ pub struct Let: forget copy {
 }
 
 // It is the `match` of `init` whose arm is the rest.
-pub fn let_(cx: &mut Cx, l: Let, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+pub fn let_(cx: &mut Cx, l: Let, want: Option<TyId>) -> NodeId with Refusing {
     let at = cx.hir.place(l.init);
     let on = if l.ty.is_some() {
         let name = cx.names.of(b"__let");
@@ -75,16 +75,12 @@ pub fn let_(cx: &mut Cx, l: Let, want: Option<TyId>) -> NodeId with Alloc, Panic
     n
 }
 
-pub fn match_(cx: &mut Cx, m: hir::Match, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+pub fn match_(cx: &mut Cx, m: hir::Match, want: Option<TyId>) -> NodeId with Refusing {
     made(cx, m, cx.hir.site, want)
 }
 
 // `m`, written at `at`.
-fn made(cx: &mut Cx, m: hir::Match, at: Place, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn made(cx: &mut Cx, m: hir::Match, at: Place, want: Option<TyId>) -> NodeId with Refusing {
     if m.form is Form::Is {
         let test = rows(&cx.hir.arms, m.arms)[0];
         if binds_after_is(cx, test.pattern) {
@@ -300,7 +296,7 @@ fn unreached(cx: &mut Cx, m: hir::Match, reached: &[Bool]) with Alloc, Panic {
 }
 
 // The code of arm `a`, the names its pattern binds of no known type, for its own faults.
-fn own_code(cx: &mut Cx, a: hir::Arm) with Alloc, Panic, Refuse {
+fn own_code(cx: &mut Cx, a: hir::Arm) with Refusing {
     let d = cx.open();
     let bound: Buf<(Name, Place)> = Buf::new();
     names(cx, a.pattern, &mut bound);
@@ -315,7 +311,7 @@ fn own_code(cx: &mut Cx, a: hir::Arm) with Alloc, Panic, Refuse {
 }
 
 // The code of each of `arms`, whose patterns are at fault, and what stands for the `match`.
-fn apart(cx: &mut Cx, arms: Span<hir::Arm>) -> NodeId with Alloc, Panic, Refuse {
+fn apart(cx: &mut Cx, arms: Span<hir::Arm>) -> NodeId with Refusing {
     let moved = cx.here.moved.len();
     for k in 0..arms.count() {
         own_code(cx, rows(&cx.hir.arms, arms)[k]);
@@ -325,7 +321,7 @@ fn apart(cx: &mut Cx, arms: Span<hir::Arm>) -> NodeId with Alloc, Panic, Refuse 
 }
 
 // `own_code` of an arm that is left out of the program.
-fn alone(cx: &mut Cx, a: hir::Arm) with Alloc, Panic, Refuse {
+fn alone(cx: &mut Cx, a: hir::Arm) with Refusing {
     if cx.scopes.module(cx.here.file).std { return };
     let pending = cx.here.pending.len();
     let (told, missing) = cx.tried(|cx: &mut Cx| {
@@ -355,9 +351,7 @@ struct Scrutinee: forget copy {
 // One written `&x` is the place `x`, and `&v[a..b]` the view it makes; one whose value is a borrow,
 // tested for a variant or taken apart, is reborrowed.
 fn scrutinee(cx: &mut Cx, borrow: Option<Mutability>, x: ExprId, tests: Bool) -> Scrutinee with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     if let Some(m) = borrow {
         if let Expr::Index(v, i) = cx.hir.get(x) {
@@ -412,7 +406,7 @@ fn scrutinee(cx: &mut Cx, borrow: Option<Mutability>, x: ExprId, tests: Bool) ->
 
 // Whether `x` is an array's element, or a field path that starts at one or at a temporary: it is
 // lent as `&x` lends it.
-fn lent_from(cx: &mut Cx, x: ExprId) -> Bool with Alloc, Panic, Refuse {
+fn lent_from(cx: &mut Cx, x: ExprId) -> Bool with Refusing {
     let root = x;
     while let Expr::Field(b, _) = cx.hir.get(root) { root = b };
     match cx.hir.get(root) {
@@ -424,7 +418,7 @@ fn lent_from(cx: &mut Cx, x: ExprId) -> Bool with Alloc, Panic, Refuse {
 }
 
 // Whether `x` is a place whose value a test by value would move, or may.
-fn only_read(cx: &mut Cx, x: ExprId) -> Bool with Alloc, Panic, Refuse {
+fn only_read(cx: &mut Cx, x: ExprId) -> Bool with Refusing {
     match cx.hir.get(x) {
         Expr::Index(_, Index::Range(_, _)) => return true,
         Expr::Index(b, Index::At(_)) => { if let Some(m) = view::moves_elem(cx, b) { return m } },
@@ -438,7 +432,7 @@ fn only_read(cx: &mut Cx, x: ExprId) -> Bool with Alloc, Panic, Refuse {
 }
 
 // Whether `x` is a field path one of whose bases is a reference.
-fn through_reference(cx: &mut Cx, x: ExprId) -> Bool with Alloc, Panic, Refuse {
+fn through_reference(cx: &mut Cx, x: ExprId) -> Bool with Refusing {
     let x = x;
     while let Expr::Field(b, _) = cx.hir.get(x) {
         if peek(cx, b) is Ty::Borrow(_, _, _) { return true };
@@ -448,7 +442,7 @@ fn through_reference(cx: &mut Cx, x: ExprId) -> Bool with Alloc, Panic, Refuse {
 }
 
 // The form of the type of `x`, lowered as a place and forgotten.
-pub fn peek(cx: &mut Cx, x: ExprId) -> Ty with Alloc, Panic, Refuse {
+pub fn peek(cx: &mut Cx, x: ExprId) -> Ty with Refusing {
     cx.tried(|cx: &mut Cx| {
         let n = place::place(cx, x, Use::Read, None);
         cx.form(n)

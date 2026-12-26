@@ -6,17 +6,18 @@ use ast;
 use ast::{Evaluable, Ty as CoreTy};
 use elab::core::{BlockId};
 use elab::cx::{Cx};
-use elab::emit::{Placing, block};
+use elab::emit::{Placing, block, block_at};
+use elab::hir;
 use elab::hir::{Extent, Linked};
 use elab::name::{Name};
 use elab::prog;
-use elab::prog::{Fact, Held, Item, Param, Shape, Sort, TParam};
+use elab::prog::{Fact, HandlerText, Held, Item, Param, Shape, Sort, TParam};
 use elab::served::{served};
 use elab::spot::{Spot};
 use elab::types::{BoundExpr, BoundId, BoundTerm, CapParam, DataId, EffectId, FnTyId, Inside};
 use elab::types::{Len, Listed, NO_BOUND, NO_ORIGINS, Origin, Range, Region, RowAtom, Term, Ty, TyId};
 use place::{NOWHERE, Place, either};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 use table::{List, Span, rows};
 
 pub fn text(cx: &Cx, n: Name) -> String with Alloc, Panic {
@@ -182,7 +183,7 @@ fn function(cx: &Cx, r: prog::Fn, s: Option<Spot>, line: u32) -> ast::Item with
         promised: r.promised,
         export: r.export.map(|s| symbol(cx, s)),
         copies_const: r.evaluable is Evaluable::Implied
-            && r.from.is_some_and(|f| cx.hir.fn_row(f).evaluable is Evaluable::Declared),
+            && r.from.is_some_and(|f| cx.hir.fn_row(f).evaluable.is_marked()),
         test: r.test,
         inline: r.inline,
         name,
@@ -246,6 +247,16 @@ fn effect(cx: &Cx, r: prog::Effect, s: Option<Spot>, line: u32) -> ast::Item wit
     })
 }
 
+// Where the `impl` of `from` is, when its trait gives clause `k`.
+fn given_at(cx: &Cx, from: HandlerText, k: usize) -> Option<Place> with Panic {
+    let HandlerText::Impl(i) = from else { return None };
+    let ms = cx.hir.impls[usize::from(i)].methods;
+    match rows(&cx.hir.fns, ms).get(k)?.body? {
+        hir::Text::Given(at, _, _) => Some(at),
+        _ => None,
+    }
+}
+
 fn handler(cx: &Cx, r: prog::Handler, s: Option<Spot>, line: u32) -> ast::Item with
     Alloc,
     Panic,
@@ -255,6 +266,7 @@ fn handler(cx: &Cx, r: prog::Handler, s: Option<Spot>, line: u32) -> ast::Item w
     let clauses: Buf<ast::Clause> = Buf::new();
     for &c in rows(&cx.prog.clauses, r.clauses), i in 0usize.. {
         let s = s.map(|s| s.clause(cx, i, c.op));
+        let body = c.body.expect("a handler reached has its clauses' bodies");
         clauses.push(ast::Clause {
             line: at(s.map(|s| s.place())),
             kind: c.kind,
@@ -262,7 +274,10 @@ fn handler(cx: &Cx, r: prog::Handler, s: Option<Spot>, line: u32) -> ast::Item w
             op: text(cx, c.op),
             params: params(cx, c.params, s),
             cont: maybe(cx, c.cont),
-            body: block(cx, c.body.expect("a handler reached has its clauses' bodies")),
+            body: match given_at(cx, r.from, i) {
+                Some(at) => block_at(cx, body, at),
+                None => block(cx, body),
+            },
         })
     };
     let (finally, finally_cap) = if let Some((c, b)) = r.finally {
@@ -462,7 +477,7 @@ fn caps(cx: &Cx, l: List<CapParam>, s: Option<Spot>) -> Buf<ast::CapParam> with
     out
 }
 
-fn cap_param(cx: &Cx, c: CapParam) -> ast::CapParam with Alloc, Panic, Refuse {
+fn cap_param(cx: &Cx, c: CapParam) -> ast::CapParam with Refusing {
     ast::CapParam {
         name: text(cx, c.name),
         effect: effect_name(cx, c.effect),
@@ -475,7 +490,7 @@ fn cap_param(cx: &Cx, c: CapParam) -> ast::CapParam with Alloc, Panic, Refuse {
 }
 
 // The capabilities of a function type or a closure literal, each that is one region's with it.
-pub fn fn_caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Alloc, Panic, Refuse {
+pub fn fn_caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Refusing {
     let out: Buf<ast::CapParam> = Buf::new();
     for &c in cx.types.caps.at(l) {
         let c = c;
@@ -613,7 +628,7 @@ fn param(cx: &Cx, p: Param, i: usize, s: Option<Spot>) -> ast::Param with
     }
 }
 
-pub fn tys(cx: &Cx, l: List<TyId>) -> Buf<CoreTy> with Alloc, Panic, Refuse {
+pub fn tys(cx: &Cx, l: List<TyId>) -> Buf<CoreTy> with Refusing {
     let out: Buf<CoreTy> = Buf::new();
     for &t in cx.types.tys(l) { out.push(ty(cx, t)) };
     out
@@ -626,7 +641,7 @@ fn len(cx: &Cx, n: Len) -> ast::Len with Alloc, Panic {
     }
 }
 
-fn fn_ty(cx: &Cx, f: FnTyId) -> ast::FnTy with Alloc, Panic, Refuse {
+fn fn_ty(cx: &Cx, f: FnTyId) -> ast::FnTy with Refusing {
     let f = cx.types.fn_of(f);
     ast::FnTy {
         rparams: texts(cx, cx.types.names.at(f.regions)),
@@ -647,7 +662,7 @@ pub fn origin(cx: &Cx, o: Origin) -> ast::OriginPath with Alloc, Panic {
     ast::OriginPath { path: texts(cx, cx.types.names.at(o.path)), range }
 }
 
-pub fn ty(cx: &Cx, t: TyId) -> CoreTy with Alloc, Panic, Refuse {
+pub fn ty(cx: &Cx, t: TyId) -> CoreTy with Refusing {
     match cx.types.get(t) {
         Ty::Unit => CoreTy::Unit,
         Ty::Int => CoreTy::Int,

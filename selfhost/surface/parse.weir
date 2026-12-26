@@ -13,7 +13,7 @@ use std::string::{String};
 use surface::expr::{block};
 use surface::item::{file};
 use surface::lex::{Lexed, int_of, lex_at};
-use surface::token::{Sym, Syntax, Tok, Token, text};
+use surface::token::{Mend, Sym, Syntax, Tok, Token, text};
 use surface::token::{Doc, Hole, Ident, Interp, Kw, Label, Outer};
 use surface::tree::{Builder, Form, Kind, Mark, Open, Tree};
 use surface::word::{Word};
@@ -26,8 +26,11 @@ pub effect Fail {
     raise fn fail() -> !;
 }
 
-// Answers `None` for a member given up.
-pub handler Failed<T> for Fail -> Option<T> {
+/// What reading a construct takes.
+pub row Parsing = Alloc, Panic, Syntax, Fail;
+
+// Answers `None` for a member given up; of another, its kind where it is one.
+pub handler Failed for Fail -> Option<Option<Kind>> {
     fn fail() {
         None
     }
@@ -57,13 +60,74 @@ enum Reads: copy {
     Block,
 }
 
+// An error, kept until the source is read.
+struct Said {
+    lo: u32,
+    hi: u32,
+    msg: Buf<u8>,
+    mend: Option<Mended>,
+}
+
+// `Mend`, its bytes its own.
+struct Mended {
+    title: Buf<u8>,
+    applicable: Bool,
+    edits: Buf<(u32, u32, Buf<u8>)>,
+}
+
+handler Keep(to: &mut Buf<Said>) for Syntax with Alloc {
+    fallible fn error(lo, hi, msg, mend) {
+        let mend = mend.map(|m| {
+            let edits: Buf<(u32, u32, Buf<u8>)> = Buf::new();
+            for &(lo, hi, text) in m.edits { edits.push((lo, hi, Buf::from_slice(text))) };
+            Mended { title: Buf::from_slice(m.title), applicable: m.applicable, edits }
+        });
+        self.to.push(Said { lo, hi, msg: Buf::from_slice(msg), mend })
+    }
+}
+
+handler Broken for Panic -> Result<Tree, Str> {
+    fn panic(m) {
+        Err(m)
+    }
+}
+
+// The grammar runs under the handlers of this function alone, and who asks hears of what they kept
+// after: so a program has the grammar's code once, and not again for each `Syntax` and `Panic` that a
+// source is read under.
 fn read(src: &[u8], base: u32, what: Reads) -> Tree with Alloc, Panic, Syntax {
+    let said: Buf<Said> = Buf::new();
+    let made = {
+        with Keep(&mut said);
+        with Broken;
+        Ok(tree(src, base, what))
+    };
+    for s in &said {
+        let edits: Buf<(u32, u32, &[u8])> = Buf::new();
+        let mend = if let Some(m) = &s.mend {
+            for e in &m.edits { edits.push((e.0, e.1, e.2.as_bytes())) };
+            Some(Mend { title: &m.title, applicable: m.applicable, edits: &edits })
+        } else {
+            None
+        };
+        error(s.lo, s.hi, &s.msg, mend)
+    };
+    match made {
+        Ok(t) => t,
+        Err(m) => Panic.panic(m),
+    }
+}
+
+fn tree(src: &[u8], base: u32, what: Reads) -> Tree with Alloc, Panic, Syntax {
     let Lexed { toks, solid, faults } = lex_at(src, base);
     let p = Parser::new(src, base, &toks[..], &solid[..], &faults[..]);
     p.outline = what is Outline;
     let root = p.tree.mark(base);
     if what is Reads::Block {
-        with Failed { Some(block(&mut p)) };
+        with Failed {
+            block(&mut p);
+            Some(None)
+        };
     } else {
         file(&mut p)
     };
@@ -476,13 +540,13 @@ impl Parser {
     }
 
     // Gives up the member: `expected <what>, found <the current token>`.
-    pub fn expected(&mut self, what: Str) -> ! with Alloc, Panic, Syntax, Fail {
+    pub fn expected(&mut self, what: Str) -> ! with Parsing {
         self.tell_expected(what);
         fail()
     }
 
     // `expected`, with the current token left in the member's innermost node.
-    pub fn expected_past(&mut self, what: Str) -> ! with Alloc, Panic, Syntax, Fail {
+    pub fn expected_past(&mut self, what: Str) -> ! with Parsing {
         self.tell_expected(what);
         self.bump();
         fail()
@@ -522,7 +586,7 @@ impl Parser {
         self.tell(self.span(), m)
     }
 
-    pub fn expect_sym(&mut self, s: Sym) with Alloc, Panic, Syntax, Fail {
+    pub fn expect_sym(&mut self, s: Sym) with Parsing {
         if self.eat_sym(s) { return };
         let m = String::from_fmt(f"expected `{s.text()}`, found {self.found()}");
         if self.reading.limited && s == Sym::LBrace && self.is_kw(Word::With) {
@@ -534,14 +598,14 @@ impl Parser {
         fail()
     }
 
-    pub fn expect_kw(&mut self, w: Word) with Alloc, Panic, Syntax, Fail {
+    pub fn expect_kw(&mut self, w: Word) with Parsing {
         if self.eat_kw(w) { return };
         self.tell_unexpected(String::from_fmt(f"expected `{w.text()}`, found {self.found()}"));
         fail()
     }
 
     // An identifier, consumed: where it is.
-    pub fn ident(&mut self) -> Span with Alloc, Panic, Syntax, Fail {
+    pub fn ident(&mut self) -> Span with Parsing {
         if !self.is_ident() {
             self.no_lifetime();
             self.expected("identifier")
@@ -553,7 +617,7 @@ impl Parser {
 
     // `ident` naming a value, `what` it is, read by that name alone: a word that starts an expression
     // is not read as it there. The parse goes on.
-    pub fn value_name(&mut self, what: Str) with Alloc, Panic, Syntax, Fail {
+    pub fn value_name(&mut self, what: Str) with Parsing {
         self.value_name_at(0, what);
         self.ident();
     }
@@ -576,7 +640,7 @@ impl Parser {
     }
 
     // Fails at a label, where a name or a type is read: a Rust lifetime.
-    pub fn no_lifetime(&mut self) with Alloc, Panic, Syntax, Fail {
+    pub fn no_lifetime(&mut self) with Parsing {
         let Label = self.tok() else { return };
         let m = String::from_fmt(
             f"`{self.text(self.span())}` is a loop's label, not a name: Weir has no lifetime parameters, so drop it; a borrow's origin is inferred, or written `&{{x}} T`",
@@ -743,12 +807,7 @@ impl Parser {
 }
 
 // `open f, … close`: zero or more items `f` reads, separated by commas, one allowed after the last.
-pub fn comma_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) with
-    Alloc,
-    Panic,
-    Syntax,
-    Fail,
-{
+pub fn comma_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) with Parsing {
     p.expect_sym(open);
     while !p.is_sym(close) && !p.is_eof() {
         f(p);
@@ -758,11 +817,6 @@ pub fn comma_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) wit
 }
 
 // A `comma_list`, or nothing when `open` is absent.
-pub fn opt_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) with
-    Alloc,
-    Panic,
-    Syntax,
-    Fail,
-{
+pub fn opt_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) with Parsing {
     if p.is_sym(open) { comma_list(p, open, close, f) }
 }

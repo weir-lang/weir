@@ -26,7 +26,7 @@ use elab::name::{Fresh, Name, SELF, UNIT, WILD};
 use elab::show;
 use elab::sig_ty::{Site};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use surface::parse::{body};
 use surface::token::{Sym, Syntax, Tok};
 use surface::tree::{Id, Kind};
@@ -34,7 +34,7 @@ use surface::word::{Word};
 use table::{Span, put, rows};
 
 // Adds the file `a` is of.
-pub fn file(cx: &mut Cx, a: &At) with Alloc, Panic, Refuse, Lose {
+pub fn file(cx: &mut Cx, a: &At) with Refusing, Lose {
     let tree = a.tree;
     let uses: Buf<Use> = Buf::new();
     let items: Buf<Item> = Buf::new();
@@ -98,7 +98,7 @@ fn last(n: usize) -> u32 with Panic {
     u32::try_from(n - 1).expect("a program has fewer than 2^32 items")
 }
 
-fn item(cx: &mut Cx, a: &At, i: Id) -> Item with Alloc, Panic, Refuse {
+fn item(cx: &mut Cx, a: &At, i: Id) -> Item with Refusing {
     let kind = a.tree.kind(i).expect("an item is a node");
     let test = attribute(a, i, Word::Test);
     if let (Some(t), false) = (test, kind is Kind::Fn) {
@@ -360,7 +360,7 @@ fn answers_unit(cx: &Cx, f: Fn) -> Bool with Panic {
 }
 
 // A function, a method or a trait's method.
-fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
+fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Refusing {
     let t = a.tree;
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
@@ -380,7 +380,7 @@ fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
     let body = match blocked(cx, a, i) {
         Some(Text::Read(b)) => Some(Text::Read(starting(cx, opened, b))),
         Some(Text::Unread(at, _)) => Some(Text::Unread(at, opened)),
-        None => None,
+        of => of,
     };
     let test = attribute(a, i, Word::Test).is_some();
     let bare = !(t.child(i, Kind::Requires).is_some()
@@ -425,14 +425,14 @@ fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
 }
 
 // The body of the function or clause `i`.
-fn blocked(cx: &mut Cx, a: &At, i: Id) -> Option<Text> with Alloc, Panic, Refuse {
+fn blocked(cx: &mut Cx, a: &At, i: Id) -> Option<Text> with Refusing {
     if let Some(b) = a.tree.child(i, Kind::Block) { return Some(Text::Read(block(cx, a, b))) };
     Some(Text::Unread(a.place(a.tree.child(i, Kind::Unread)?), Span::none()))
 }
 
 // The parameters of the function `i`, `p: T` for a pattern `p` as `__argN: T`, and the
 // `let p = __argN;`s its body starts with.
-fn apart(cx: &mut Cx, a: &At, i: Id) -> (Span<Param>, Span<Stmt>) with Alloc, Panic, Refuse {
+fn apart(cx: &mut Cx, a: &At, i: Id) -> (Span<Param>, Span<Stmt>) with Refusing {
     let (out, opened): (Buf<Param>, Buf<Stmt>) = (Buf::new(), Buf::new());
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::Param) { continue };
@@ -460,9 +460,9 @@ fn starting(cx: &mut Cx, opened: Span<Stmt>, b: Block) -> Block with Alloc, Pani
 }
 
 // The rows of `t`, read now where they were not. It is std's, which has no mistake.
-pub fn text(cx: &mut Cx, t: Text) -> Block with Alloc, Panic, Refuse {
+pub fn text(cx: &mut Cx, t: Text) -> Block with Refusing {
     let (at, opened) = match t {
-        Text::Read(b) => return b,
+        Text::Read(b) | Text::Given(_, _, b) => return b,
         Text::Unread(at, opened) => (at, opened),
     };
     let src: Buf<u8> = Buf::from_slice(cx.hir.sources.slice(at));
@@ -528,14 +528,14 @@ fn named(cx: &Cx, ps: Span<Param>) -> Buf<Name> with Alloc, Panic {
 }
 
 // The parameters or fields among the children of `i`, of kind `k`.
-fn params(cx: &mut Cx, a: &At, i: Id, k: Kind) -> Span<Param> with Alloc, Panic, Refuse {
+fn params(cx: &mut Cx, a: &At, i: Id, k: Kind) -> Span<Param> with Refusing {
     let out: Buf<Param> = Buf::new();
     for c in a.tree.nodes(i) { if a.tree.is(c, k) { out.push(param(cx, a, c, None)) } };
     put(&mut cx.hir.params, &out)
 }
 
 // Parameter or field `i`; `made`: the name it has for its pattern, and where that starts.
-fn param(cx: &mut Cx, a: &At, i: Id, made: Option<(Name, u32)>) -> Param with Alloc, Panic, Refuse {
+fn param(cx: &mut Cx, a: &At, i: Id, made: Option<(Name, u32)>) -> Param with Refusing {
     let of = opt_ty(cx, a, i);
     let out = a.has(i, Word::Out);
     // `&out T` is a `&mut T`.
@@ -578,7 +578,7 @@ fn attrs(a: &At, i: Id) -> Attrs with Panic {
     out
 }
 
-fn strukt(cx: &mut Cx, a: &At, i: Id) -> Struct with Alloc, Panic, Refuse {
+fn strukt(cx: &mut Cx, a: &At, i: Id) -> Struct with Refusing {
     let t = a.tree;
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
@@ -601,7 +601,9 @@ fn strukt(cx: &mut Cx, a: &At, i: Id) -> Struct with Alloc, Panic, Refuse {
     } else {
         None
     };
+    let portable_at = item_extent(a, i);
     let unsafe_portable = if let Some(c) = t.child(i, Kind::UnsafePortable) {
+        portable_at = a.extent(c);
         let ns = a.idents(cx, c);
         Some(put(&mut cx.hir.names, &ns))
     } else {
@@ -618,12 +620,13 @@ fn strukt(cx: &mut Cx, a: &At, i: Id) -> Struct with Alloc, Panic, Refuse {
         invariant,
         on_abort,
         unsafe_portable,
+        portable_at,
         drop,
     }
 }
 
 // The fields of tuple struct `i`.
-fn positional(cx: &mut Cx, a: &At, i: Id) -> Span<Param> with Alloc, Panic, Refuse {
+fn positional(cx: &mut Cx, a: &At, i: Id) -> Span<Param> with Refusing {
     let out: Buf<Param> = Buf::new();
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::TupleField) { continue };
@@ -650,9 +653,7 @@ fn positional(cx: &mut Cx, a: &At, i: Id) -> Span<Param> with Alloc, Panic, Refu
 // the field's type, named after both, so that it does not number the file's others. `of`: the type
 // and its parameters, none of which the type of a field with a default may name.
 fn fields(cx: &mut Cx, a: &At, i: Id, name: Name, of: (Name, Span<TParam>)) -> Span<Param> with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let out: Buf<Param> = Buf::new();
     for c in a.tree.nodes(i) {
@@ -704,7 +705,7 @@ fn names_tparam(cx: &mut Cx, a: &At, i: Id, ps: Span<TParam>) -> Option<Name> wi
     None
 }
 
-fn enumeration(cx: &mut Cx, a: &At, i: Id) -> Enum with Alloc, Panic, Refuse {
+fn enumeration(cx: &mut Cx, a: &At, i: Id) -> Enum with Refusing {
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
     let out: Buf<Variant> = Buf::new();
@@ -728,7 +729,7 @@ fn enumeration(cx: &mut Cx, a: &At, i: Id) -> Enum with Alloc, Panic, Refuse {
     Enum { at, whole, name, public: a.has(i, Word::Pub), tparams, attrs: attrs(a, i), variants }
 }
 
-fn effect(cx: &mut Cx, a: &At, i: Id) -> Effect with Alloc, Panic, Refuse {
+fn effect(cx: &mut Cx, a: &At, i: Id) -> Effect with Refusing {
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
     let default = if let Some(d) = a.tree.child(i, Kind::EffectDefault) {
@@ -755,7 +756,7 @@ fn effect(cx: &mut Cx, a: &At, i: Id) -> Effect with Alloc, Panic, Refuse {
 }
 
 // A trait: its required methods are the ones without a body.
-fn trait_(cx: &mut Cx, a: &At, i: Id) -> Trait with Alloc, Panic, Refuse {
+fn trait_(cx: &mut Cx, a: &At, i: Id) -> Trait with Refusing {
     let t = a.tree;
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
@@ -788,7 +789,7 @@ fn trait_(cx: &mut Cx, a: &At, i: Id) -> Trait with Alloc, Panic, Refuse {
 }
 
 // A `const`: an item, an associated one, a block's, or a trait's, which may have no value.
-pub fn constant(cx: &mut Cx, a: &At, i: Id) -> Const with Alloc, Panic, Refuse {
+pub fn constant(cx: &mut Cx, a: &At, i: Id) -> Const with Refusing {
     let name = a.first(cx, i);
     let of = opt_ty(cx, a, i);
     let init = None;
@@ -802,7 +803,7 @@ pub fn constant(cx: &mut Cx, a: &At, i: Id) -> Const with Alloc, Panic, Refuse {
     Const { at, whole, name, public: a.has(i, Word::Pub), ty: of, init }
 }
 
-fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Alloc, Panic, Refuse {
+fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Refusing {
     let t = a.tree;
     // A named one writes its type parameters after its name.
     let (name, tparams) = if let Some(n) = t.child(i, Kind::ImplName) {
@@ -857,7 +858,7 @@ fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Alloc, Panic, Refuse 
     Impl { at, end, name, tparams, of, ty: target, alias, methods, types, consts }
 }
 
-fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Alloc, Panic, Refuse {
+fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Refusing {
     let t = a.tree;
     let name = a.first(cx, i);
     let tparams = tparams(cx, a, i);
@@ -943,7 +944,7 @@ fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Alloc, Panic, Refuse {
     to
 }
 
-fn clause(cx: &mut Cx, a: &At, i: Id) -> Clause with Alloc, Panic, Refuse {
+fn clause(cx: &mut Cx, a: &At, i: Id) -> Clause with Refusing {
     let names = a.idents(cx, i);
     let params = params(cx, a, i, Kind::Param);
     let body = blocked(cx, a, i).expect("a clause has a body");
@@ -962,7 +963,7 @@ fn clause(cx: &mut Cx, a: &At, i: Id) -> Clause with Alloc, Panic, Refuse {
     }
 }
 
-fn foreign(cx: &mut Cx, a: &At, i: Id) -> Extern with Alloc, Panic, Refuse {
+fn foreign(cx: &mut Cx, a: &At, i: Id) -> Extern with Refusing {
     let t = a.tree;
     let abi = Abi::C;
     for c in t.tokens(i) { if t.text(a.src, c) == b"\"C-unwind\"" { abi = Abi::CUnwind } };

@@ -12,7 +12,7 @@ use elab::hir::{RowAtom, Sort, TBound, TParam, Term, Type, TypeId, Where};
 use elab::name::{CAPTURES, Name, USIZE};
 use elab::sig_ty::{Site};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use surface::lex::{int_of};
 use surface::token::{Sym, Tok};
 use surface::tree::{Id, Kind, Tree};
@@ -165,19 +165,19 @@ pub fn paths_in(cx: &mut Cx, a: &At, i: Id) -> Span<Path> with Alloc, Panic {
 }
 
 // The types among the children of `i`.
-pub fn tys(cx: &mut Cx, a: &At, i: Id) -> Span<TypeId> with Alloc, Panic, Refuse {
+pub fn tys(cx: &mut Cx, a: &At, i: Id) -> Span<TypeId> with Refusing {
     let out: Buf<TypeId> = Buf::new();
     for c in a.tree.nodes(i) { if a.tree.is(c, Kind::Ty) { out.push(ty(cx, a, c)) } };
     put(&mut cx.hir.type_lists, &out)
 }
 
 // The type among the children of `i`, when one is written.
-pub fn opt_ty(cx: &mut Cx, a: &At, i: Id) -> Option<TypeId> with Alloc, Panic, Refuse {
+pub fn opt_ty(cx: &mut Cx, a: &At, i: Id) -> Option<TypeId> with Refusing {
     Some(ty(cx, a, a.tree.child(i, Kind::Ty)?))
 }
 
 // The `<…>` of `i`, when written.
-pub fn targs(cx: &mut Cx, a: &At, i: Id) -> Option<Span<TypeId>> with Alloc, Panic, Refuse {
+pub fn targs(cx: &mut Cx, a: &At, i: Id) -> Option<Span<TypeId>> with Refusing {
     Some(tys(cx, a, a.tree.child(i, Kind::TArgs)?))
 }
 
@@ -185,7 +185,7 @@ fn region(cx: &mut Cx, a: &At, i: Id) -> Option<Name> with Alloc, Panic {
     Some(a.first(cx, a.tree.child(i, Kind::Region)?))
 }
 
-pub fn ty(cx: &mut Cx, a: &At, i: Id) -> TypeId with Alloc, Panic, Refuse {
+pub fn ty(cx: &mut Cx, a: &At, i: Id) -> TypeId with Refusing {
     let t = a.tree;
     let first = a.opening(i);
     let of = match t.tok(first) {
@@ -238,7 +238,7 @@ pub fn mutability(a: &At, i: Id) -> Mutability with Panic {
 }
 
 // The type a name starts, `w` its word.
-fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Alloc, Panic, Refuse {
+fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Refusing {
     let segs = a.idents(cx, i);
     match w {
         Word::SelfType if segs.len() == 1 => return Type::SelfTy,
@@ -262,14 +262,14 @@ fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Alloc, Panic, Refuse 
 }
 
 // `Simd<T, N>` or `Mask<T, N>`, whose `<…>` is a child of `i`.
-pub fn lanes(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Alloc, Panic, Refuse {
+pub fn lanes(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Refusing {
     let l = a.part(i, Kind::TArgs);
     let lane = ty(cx, a, a.part(l, Kind::Ty));
     Type::Lanes { mask: w == Word::Mask, lane, count: length(cx, a, l) }
 }
 
 // The closure's type that the `Box<…>` at `i` holds, if it holds one.
-fn boxed_closure(cx: &mut Cx, a: &At, i: Id) -> Option<Type> with Alloc, Panic, Refuse {
+fn boxed_closure(cx: &mut Cx, a: &At, i: Id) -> Option<Type> with Refusing {
     let inner = a.part(a.part(i, Kind::TArgs), Kind::Ty);
     if !a.has(inner, Word::Dyn) { return None };
     let mutability = if a.has(inner, Word::FnMutTrait) {
@@ -284,7 +284,7 @@ fn boxed_closure(cx: &mut Cx, a: &At, i: Id) -> Option<Type> with Alloc, Panic, 
 
 // The length after the `;` of an array's type `i`, or the lane count of a vector's `<…>`: a
 // literal, a `const`'s name, or the `usize` `const` another expression becomes.
-fn length(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
+fn length(cx: &mut Cx, a: &At, i: Id) -> ExprId with Refusing {
     let at = a.after_semi(i);
     if let Some(n) = a.int(i) { return cx.hir.expr(Expr::Int(n, None), at) };
     let segs = a.idents(cx, i);
@@ -318,7 +318,7 @@ pub fn numbered(cx: &mut Cx, prefix: Str) -> Name with Alloc, Panic {
 }
 
 // The types among the children of `i`: parameters', then the result's after an `->`.
-fn arrow(cx: &mut Cx, a: &At, i: Id) -> (Span<TypeId>, Option<TypeId>) with Alloc, Panic, Refuse {
+fn arrow(cx: &mut Cx, a: &At, i: Id) -> (Span<TypeId>, Option<TypeId>) with Refusing {
     let params = tys(cx, a, i);
     if !a.symbol(i, Sym::Arrow) { return (params, None) };
     let n = params.len - 1;
@@ -326,7 +326,7 @@ fn arrow(cx: &mut Cx, a: &At, i: Id) -> (Span<TypeId>, Option<TypeId>) with Allo
     (Span { at: params.at, len: n }, Some(ret))
 }
 
-fn fn_type(cx: &mut Cx, a: &At, i: Id) -> FnType with Alloc, Panic, Refuse {
+fn fn_type(cx: &mut Cx, a: &At, i: Id) -> FnType with Refusing {
     let regions = regions(cx, a, i);
     let (params, ret) = arrow(cx, a, i);
     let row = row(cx, a, i);
@@ -387,7 +387,7 @@ pub fn add(to: &mut Term, negative: Bool, n: u64) with Panic {
     if to.offset == 0 { to.negative = false }
 }
 
-pub fn tparams(cx: &mut Cx, a: &At, i: Id) -> Span<TParam> with Alloc, Panic, Refuse {
+pub fn tparams(cx: &mut Cx, a: &At, i: Id) -> Span<TParam> with Refusing {
     let Some(l) = a.tree.child(i, Kind::TParams) else { return Span::none() };
     let out: Buf<TParam> = Buf::new();
     for c in a.tree.nodes(l) {
@@ -421,7 +421,7 @@ fn is_effect(a: &At, i: Id) -> Bool with Panic {
 }
 
 // The bounds of a type parameter or of a `where`'s predicate.
-fn tbounds(cx: &mut Cx, a: &At, i: Id) -> Span<TBound> with Alloc, Panic, Refuse {
+fn tbounds(cx: &mut Cx, a: &At, i: Id) -> Span<TBound> with Refusing {
     let out: Buf<TBound> = Buf::new();
     for c in a.tree.nodes(i) {
         out.push(match a.tree.kind(c) {
@@ -470,7 +470,7 @@ pub fn destruction(w: Word) -> Option<Destr> {
 }
 
 // The `X = U`s among a trait bound's arguments.
-fn fixed(cx: &mut Cx, a: &At, i: Id) -> Span<(Name, TypeId)> with Alloc, Panic, Refuse {
+fn fixed(cx: &mut Cx, a: &At, i: Id) -> Span<(Name, TypeId)> with Refusing {
     let Some(l) = a.tree.child(i, Kind::TArgs) else { return Span::none() };
     let out: Buf<(Name, TypeId)> = Buf::new();
     for c in a.tree.nodes(l) { if a.tree.is(c, Kind::AssocArg) { out.push(assoc(cx, a, c)) } };
@@ -478,12 +478,12 @@ fn fixed(cx: &mut Cx, a: &At, i: Id) -> Span<(Name, TypeId)> with Alloc, Panic, 
 }
 
 // `X = U`.
-pub fn assoc(cx: &mut Cx, a: &At, i: Id) -> (Name, TypeId) with Alloc, Panic, Refuse {
+pub fn assoc(cx: &mut Cx, a: &At, i: Id) -> (Name, TypeId) with Refusing {
     let name = a.first(cx, i);
     (name, ty(cx, a, a.part(i, Kind::Ty)))
 }
 
-pub fn wheres(cx: &mut Cx, a: &At, i: Id) -> Span<Where> with Alloc, Panic, Refuse {
+pub fn wheres(cx: &mut Cx, a: &At, i: Id) -> Span<Where> with Refusing {
     let Some(l) = a.tree.child(i, Kind::Where) else { return Span::none() };
     let out: Buf<Where> = Buf::new();
     for c in a.tree.nodes(l) {
@@ -496,7 +496,7 @@ pub fn wheres(cx: &mut Cx, a: &At, i: Id) -> Span<Where> with Alloc, Panic, Refu
 }
 
 // The row after `with` among the children of `i`.
-pub fn row(cx: &mut Cx, a: &At, i: Id) -> Span<Atom> with Alloc, Panic, Refuse {
+pub fn row(cx: &mut Cx, a: &At, i: Id) -> Span<Atom> with Refusing {
     let Some(r) = a.tree.child(i, Kind::Row) else { return Span::none() };
     let out: Buf<Atom> = Buf::new();
     for c in a.tree.nodes(r) {

@@ -22,7 +22,7 @@ use elab::reach::{Reached, is_implied};
 use elab::spot::{spot};
 use elab::types::{EffectId, Ty, TyId};
 use place::{NOWHERE, Place, Places};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 use table::{List, Span, rows};
 
 // Says where the parts of the tree are.
@@ -89,6 +89,12 @@ handler Numbered(places: &mut Places, of: Option<&Cx>, mut around: Place) for Pl
     }
 }
 
+// `block`, every place of which is `at`.
+pub fn block_at(cx: &Cx, b: BlockId, at: Place) -> ast::Block with Alloc, Panic, Placing, Refuse {
+    with Moved(at);
+    block(cx, b)
+}
+
 // Puts every place of an item at `at`.
 handler Moved(at: Place) for Placing with outer: Placing {
     fallible fn written(e) {
@@ -128,7 +134,7 @@ struct Placed: forget copy {
 }
 
 // The items of `r` not refused.
-pub fn emit(cx: &mut Cx, r: &Reached) -> ast::Program with Alloc, Panic, Refuse, Lose {
+pub fn emit(cx: &mut Cx, r: &Reached) -> ast::Program with Refusing, Lose {
     let places = Places::new();
     let items = emit_items(cx, r, &mut places, false);
     ast::Program { uses: Buf::new(), items, places }
@@ -141,7 +147,7 @@ pub fn emit_items(
     r: &Reached,
     places: &mut Places,
     judged: Bool,
-) -> Buf<ast::Item> with Alloc, Panic, Refuse, Lose {
+) -> Buf<ast::Item> with Refusing, Lose {
     if let Some((items, at)) = cx.made.take() {
         *places = at;
         return items
@@ -175,10 +181,18 @@ pub fn emit_each(
     items: &[Item],
     places: &mut Places,
     judged: Bool,
-) -> Buf<ast::Item> with Alloc, Panic, Refuse, Lose {
+) -> Buf<ast::Item> with Refusing, Lose {
     for f in 0..cx.scopes.len() {
         let f = FileId(u32::try_from(f).expect("few files"));
-        if cx.scopes.module(f).std { places.lends(f.0) }
+        let m = cx.scopes.module(f);
+        if m.std {
+            places.lends(f.0)
+        } else if m.package != cx.scopes.module(FileId(0)).package {
+            let name = (of ?? &*cx).hir.sources.at(f.0).name.as_bytes();
+            let stem = String::from_utf8_lossy(name.strip_suffix(b".weir") ?? name);
+            stem.push_str(".iface");
+            places.belongs(f.0, String::from_utf8_lossy(cx.names.text(m.package)), stem)
+        }
     };
     let out: Buf<ast::Item> = Buf::with_capacity(items.len());
     for &i in items {
@@ -700,7 +714,7 @@ fn guard(cx: &Cx, g: core::Guard) -> ast::Guard with Alloc, Panic, Placing, Refu
     }
 }
 
-fn domain(cx: &Cx, d: core::Domain) -> ast::LoopDomain with Alloc, Panic, Refuse {
+fn domain(cx: &Cx, d: core::Domain) -> ast::LoopDomain with Refusing {
     match d {
         core::Domain::Variants(t) => ast::LoopDomain::Variants(Box::new(ty(cx, t))),
         core::Domain::Fields(t) => ast::LoopDomain::Fields(Box::new(ty(cx, t))),

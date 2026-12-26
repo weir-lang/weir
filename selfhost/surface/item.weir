@@ -1,7 +1,7 @@
 // The item grammar: `use` declarations and items, from effects and limits to handlers, traits and
 // impls, with their members and the clauses a signature writes.
 use surface::expr::{block, expr, field_name};
-use surface::parse::{Fail, Failed, Parser, Recovery, Span, comma_list, opt_list};
+use surface::parse::{Fail, Failed, Parser, Parsing, Recovery, Span, comma_list, opt_list};
 use surface::token::{Mend, Sym, Syntax, Tok};
 use surface::tree::{Kind, Open};
 use surface::ty::{Decl, Site, Tail, bound_expr, clause_param, control_kind, decl_name};
@@ -17,14 +17,14 @@ pub fn file(p: &mut Parser) with Alloc, Panic, Syntax {
     while at_use(p) {
         let m = p.mark();
         let s = p.start(m);
-        let kind = with Failed { Some(use_decl(p)) };
-        p.finish(s, Recovery::Item, kind)
+        let read = with Failed { Some(Some(use_decl(p))) };
+        p.finish(s, Recovery::Item, read ?? None)
     };
     while !p.is_eof() {
         let m = p.mark_doc();
         let s = p.start(m);
-        let kind = with Failed { Some(item(p)) };
-        p.finish(s, Recovery::Item, kind)
+        let read = with Failed { Some(Some(item(p))) };
+        p.finish(s, Recovery::Item, read ?? None)
     }
 }
 
@@ -42,7 +42,7 @@ fn at_use(p: &Parser) -> Bool with Panic {
     p.word_at(n) == Word::Use
 }
 
-fn use_decl(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn use_decl(p: &mut Parser) -> Kind with Parsing {
     // An inline hint is the typed view's to refuse, so the rest is judged.
     let at = p.span();
     let found = attrs(p, Bearer::Item);
@@ -81,7 +81,7 @@ fn no_glob(p: &mut Parser) with Syntax, Fail {
 }
 
 // `as name` after an imported item or module, when it is there.
-fn use_alias(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn use_alias(p: &mut Parser) with Parsing {
     if !p.is_kw(Word::As) { return };
     let n = p.open(Kind::UseAlias);
     p.bump_kw();
@@ -103,7 +103,7 @@ enum Bearer: copy {
 
 // The attributes here, `#[…]` each: those written. A misplaced `#[test]` and what an inline hint's
 // place and form may be are judged after the parse.
-fn attrs(p: &mut Parser, on: Bearer) -> BitSet<Word> with Alloc, Panic, Syntax, Fail {
+fn attrs(p: &mut Parser, on: Bearer) -> BitSet<Word> with Parsing {
     let seen: BitSet<Word> = BitSet::new();
     while p.at_attr() {
         let start = p.span();
@@ -137,7 +137,7 @@ fn attrs(p: &mut Parser, on: Bearer) -> BitSet<Word> with Alloc, Panic, Syntax, 
 }
 
 // Gives up the member at the attribute whose name is or is not `w`.
-fn attr_refused(p: &mut Parser, w: Word, on: Bearer) -> ! with Alloc, Panic, Syntax, Fail {
+fn attr_refused(p: &mut Parser, w: Word, on: Bearer) -> ! with Parsing {
     p.bump();
     p.bump();
     if !p.is_ident() { p.expected("an attribute name") };
@@ -154,7 +154,7 @@ fn attr_refused(p: &mut Parser, w: Word, on: Bearer) -> ! with Alloc, Panic, Syn
     p.fail(m)
 }
 
-fn item(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn item(p: &mut Parser) -> Kind with Parsing {
     let found = attrs(p, Bearer::Item);
     let public = p.eat_kw(Word::Pub);
     fn_marks(p);
@@ -268,7 +268,7 @@ fn fn_marks(p: &mut Parser) with Alloc, Panic {
 
 // What std publishes of the compiler and the prelude, after `#[builtin] pub`: a `fn` with no body,
 // a `type`, an effect or a handler's head.
-fn builtin_item(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn builtin_item(p: &mut Parser) -> Kind with Parsing {
     match p.word() {
         Word::Fn => {
             builtin_fn(p, false);
@@ -301,7 +301,7 @@ fn builtin_item(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
 }
 
 // `fn f<…>(…) [-> T] [with row];`.
-fn builtin_fn(p: &mut Parser, method: Bool) with Alloc, Panic, Syntax, Fail {
+fn builtin_fn(p: &mut Parser, method: Bool) with Parsing {
     p.expect_kw(Word::Fn);
     p.ident();
     opt_tparams(p, Site::Plain);
@@ -317,7 +317,7 @@ fn builtin_fn(p: &mut Parser, method: Bool) with Alloc, Panic, Syntax, Fail {
 }
 
 // `-> T`, when it is there: how `T` ends.
-fn opt_result(p: &mut Parser) -> Tail with Alloc, Panic, Syntax, Fail {
+fn opt_result(p: &mut Parser) -> Tail with Parsing {
     if p.eat_sym(Sym::Arrow) { ty(p) } else { Tail::Bare }
 }
 
@@ -331,18 +331,18 @@ enum Members: copy {
 }
 
 // `{ member… }`, each member recovering on its own.
-fn members(p: &mut Parser, of: Members) with Alloc, Panic, Syntax, Fail {
+fn members(p: &mut Parser, of: Members) with Parsing {
     p.expect_sym(Sym::LBrace);
     while !p.eat_sym(Sym::RBrace) {
         if p.is_eof() { p.expected("`}`") };
         let m = p.mark_doc();
         let s = p.start(m);
-        let kind = with Failed { Some(member(p, of)) };
-        p.finish(s, Recovery::Member, kind)
+        let read = with Failed { Some(Some(member(p, of))) };
+        p.finish(s, Recovery::Member, read ?? None)
     }
 }
 
-fn member(p: &mut Parser, of: Members) -> Kind with Alloc, Panic, Syntax, Fail {
+fn member(p: &mut Parser, of: Members) -> Kind with Parsing {
     let at = p.span();
     let builtin = attrs(p, Bearer::Member).contains(Word::Builtin);
     match of {
@@ -381,7 +381,7 @@ fn member(p: &mut Parser, of: Members) -> Kind with Alloc, Panic, Syntax, Fail {
     }
 }
 
-fn effect_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn effect_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Effect);
     opt_tparams(p, Site::Effect);
@@ -394,7 +394,7 @@ fn effect_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `default battr+` of an effect: policy attributes, each at most once.
-fn effect_default(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn effect_default(p: &mut Parser) with Parsing {
     let n = p.open(Kind::EffectDefault);
     p.bump_kw();
     let seen: BitSet<Word> = BitSet::new();
@@ -414,7 +414,7 @@ fn effect_default(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `[kind] fn op(params) [-> T] [ensures …];`.
-fn op(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn op(p: &mut Parser) -> Kind with Parsing {
     if p.word().is_control_kind() { control_kind(p) };
     p.expect_kw(Word::Fn);
     p.ident();
@@ -432,7 +432,7 @@ fn op(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
 
 // `name: T`; `name: held fn(…)`; `name: held(g) fn(…)`, whose task joins the group of the op's
 // parameter `g`; or `name: keep &T`, a borrow a clause may store past the perform.
-fn op_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn op_param(p: &mut Parser) with Parsing {
     let n = p.open(Kind::OpParam);
     p.ident();
     p.expect_sym(Sym::Colon);
@@ -453,7 +453,7 @@ fn op_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `limit NAME = B;`. A component names no limit: `within names …` would read as the component.
-fn limit_item(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn limit_item(p: &mut Parser) with Parsing {
     p.bump_kw();
     let w = p.word();
     if is_component(w) {
@@ -466,7 +466,7 @@ fn limit_item(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `row Name = atoms;`.
-fn row_item(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn row_item(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Row);
     if !p.is_sym(Sym::Assign) { p.expected("`=` after a named row's name") };
@@ -475,7 +475,7 @@ fn row_item(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `const NAME: T = e;`.
-pub fn const_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn const_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Const);
     p.expect_sym(Sym::Colon);
@@ -487,7 +487,7 @@ pub fn const_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 // `: attr…` of a type, `what` it is: `struct` or `enum`. They end at the body, at a tuple struct's
 // `;`, or where an `invariant` or a `drop` starts.
-fn type_attrs(p: &mut Parser, what: Word) with Alloc, Panic, Syntax, Fail {
+fn type_attrs(p: &mut Parser, what: Word) with Parsing {
     if !p.eat_sym(Sym::Colon) { return };
     let (seen, has_destr): (BitSet<Word>, Bool) = (BitSet::new(), false);
     while !p.is_sym(Sym::LBrace)
@@ -537,7 +537,7 @@ fn type_attrs(p: &mut Parser, what: Word) with Alloc, Panic, Syntax, Fail {
 }
 
 // `align(N)`.
-fn align_attr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn align_attr(p: &mut Parser) with Parsing {
     let n = p.open(Kind::AlignAttr);
     p.bump_kw();
     p.bump();
@@ -551,7 +551,7 @@ fn align_attr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 const NO_FIELDS: Str = "a struct with no fields is written with braces, `struct Name {}`, and its value `Name {}`";
 
-fn struct_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn struct_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Struct);
     opt_tparams(p, Site::Plain);
@@ -591,7 +591,7 @@ fn struct_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `[pub] T`.
-fn tuple_struct_field(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn tuple_struct_field(p: &mut Parser) with Parsing {
     let m = p.mark_doc();
     let n = p.tree.open(m, Kind::TupleField);
     p.eat_kw(Word::Pub);
@@ -606,14 +606,14 @@ fn open_field(p: &mut Parser) -> Open with Alloc, Panic {
 }
 
 // `name: T [= e]`, a field of `what`, `e` its default.
-fn defaulted_field(p: &mut Parser, what: Str) with Alloc, Panic, Syntax, Fail {
+fn defaulted_field(p: &mut Parser, what: Str) with Parsing {
     field_name(p, what);
     p.expect_sym(Sym::Colon);
     item_ty(p);
     if p.eat_sym(Sym::Assign) { expr(p) }
 }
 
-fn enum_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn enum_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Enum);
     opt_tparams(p, Site::Plain);
@@ -636,7 +636,7 @@ fn enum_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `{ f: A, g: B = e }` of a variant: a struct's fields, as visible as the enum.
-fn variant_fields(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn variant_fields(p: &mut Parser) with Parsing {
     if p.is_sym_at(1, Sym::RBrace) {
         p.fail_str("a variant with no fields is its name alone, without braces")
     };
@@ -659,13 +659,13 @@ enum Owner: copy {
     TraitImpl,
 }
 
-fn fn_decl(p: &mut Parser, of: Owner) with Alloc, Panic, Syntax, Fail {
+fn fn_decl(p: &mut Parser, of: Owner) with Parsing {
     fn_head(p, of);
     if !p.passes_block() { block(p) }
 }
 
 // A function's declaration up to its body.
-fn fn_head(p: &mut Parser, of: Owner) with Alloc, Panic, Syntax, Fail {
+fn fn_head(p: &mut Parser, of: Owner) with Parsing {
     p.expect_kw(Word::Fn);
     p.ident();
     opt_tparams(p, Site::Plain);
@@ -709,7 +709,7 @@ fn fn_head(p: &mut Parser, of: Owner) with Alloc, Panic, Syntax, Fail {
 }
 
 // `requires A, B, …`, when it is there: whether it was.
-fn opt_requires(p: &mut Parser) -> Bool with Alloc, Panic, Syntax, Fail {
+fn opt_requires(p: &mut Parser) -> Bool with Parsing {
     if !p.is_kw(Word::Requires) { return false };
     let n = p.open(Kind::Requires);
     p.bump_kw();
@@ -719,7 +719,7 @@ fn opt_requires(p: &mut Parser) -> Bool with Alloc, Panic, Syntax, Fail {
 }
 
 // `ensures A, B, …`, when it is there: whether it was.
-fn opt_ensures(p: &mut Parser) -> Bool with Alloc, Panic, Syntax, Fail {
+fn opt_ensures(p: &mut Parser) -> Bool with Parsing {
     if !p.is_kw(Word::Ensures) { return false };
     let n = p.open(Kind::Ensures);
     p.bump_kw();
@@ -729,7 +729,7 @@ fn opt_ensures(p: &mut Parser) -> Bool with Alloc, Panic, Syntax, Fail {
 }
 
 // `where X::A: bounds, …`, when it is there: whether it was. A comma may come before the body.
-fn opt_where(p: &mut Parser) -> Bool with Alloc, Panic, Syntax, Fail {
+fn opt_where(p: &mut Parser) -> Bool with Parsing {
     if !p.is_kw(Word::Where) { return false };
     let n = p.open(Kind::Where);
     p.bump_kw();
@@ -749,7 +749,7 @@ fn opt_where(p: &mut Parser) -> Bool with Alloc, Panic, Syntax, Fail {
 }
 
 // `link "sym"`, or `link *p` where `pointer`, when it is there: whether it was.
-fn extern_link(p: &mut Parser, pointer: Bool) -> Bool with Alloc, Panic, Syntax, Fail {
+fn extern_link(p: &mut Parser, pointer: Bool) -> Bool with Parsing {
     if !p.is_kw(Word::Link) { return false };
     let n = p.open(Kind::ExternLink);
     p.bump_kw();
@@ -765,7 +765,7 @@ fn extern_link(p: &mut Parser, pointer: Bool) -> Bool with Alloc, Panic, Syntax,
 }
 
 // `static NAME: ty [link "sym"];`.
-fn static_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn static_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Static);
     p.expect_sym(Sym::Colon);
@@ -781,7 +781,7 @@ fn static_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 // `extern "C" fn f(…) [-> T] [with {E, …}] [link "sym"] { … }`, or `;` after a `link` for one whose
 // model is a handler.
-fn extern_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn extern_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     let Tok::Str = p.tok() else { p.expected("ABI string `\"C\"` or `\"C-unwind\"`") };
     let at = p.span();
@@ -813,7 +813,7 @@ fn extern_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 const TRAIT_UNSAFE: Str = "a trait's method takes no `unsafe`: it is called through the trait, by code that sees no promise to answer for; write an `unsafe fn` of the type's own `impl`";
 
 // `handler Name<T̄>(fields) [: attrs] for E<τ̄> [in c] [-> T] [within B] [with row] { … }`.
-fn handler_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn handler_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Handler);
     opt_tparams(p, Site::Handler);
@@ -840,7 +840,7 @@ fn handler_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // One attribute of a handler, which has those of `seen`.
-fn handler_attr(p: &mut Parser, seen: &BitSet<Word>) -> Word with Alloc, Panic, Syntax, Fail {
+fn handler_attr(p: &mut Parser, seen: &BitSet<Word>) -> Word with Parsing {
     let n = p.open(Kind::HandlerAttr);
     let w = p.word();
     let at = p.ident();
@@ -865,7 +865,7 @@ fn handler_attr(p: &mut Parser, seen: &BitSet<Word>) -> Word with Alloc, Panic, 
     w
 }
 
-fn finally_block(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn finally_block(p: &mut Parser) -> Kind with Parsing {
     p.bump_kw();
     if p.eat_sym(Sym::LBracket) {
         p.ident();
@@ -880,7 +880,7 @@ fn finally_block(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
 }
 
 // `..c`, which ends its handler.
-fn forward(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn forward(p: &mut Parser) -> Kind with Parsing {
     p.bump();
     if !p.is_ident() { p.expected("the capability the other operations go to, `..Fs`") };
     qual_name(p);
@@ -890,7 +890,7 @@ fn forward(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
 
 // `[kind] fn op(params) [cont k] { … }`, or the generic clause of an effect-generic handler,
 // `fn _<tparams>(op: Op, args: A) -> R { … }`.
-fn clause(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn clause(p: &mut Parser) -> Kind with Parsing {
     if p.word().is_control_kind() && p.word_at(1) == Word::Fn { p.bump_kw() };
     p.expect_kw(Word::Fn);
     let generic = p.is_kw(Word::Wild);
@@ -913,7 +913,7 @@ fn clause(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
     Kind::Clause
 }
 
-fn trait_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn trait_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     decl_name(p, Decl::Trait);
     opt_tparams(p, Site::Plain);
@@ -921,7 +921,7 @@ fn trait_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `type X;`, `row E;`, `const N: T [= e];`, a required method, or a provided one with its body.
-fn trait_member(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+fn trait_member(p: &mut Parser) -> Kind with Parsing {
     if p.eat_kw(Word::Type) {
         decl_name(p, Decl::AssocType);
         p.expect_sym(Sym::Semi);
@@ -976,7 +976,7 @@ fn trait_member(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
 }
 
 // `impl[<σ̄>] [H<σ̄>] [Tr<τ̄> for] T`, then the methods or `= H;`.
-fn impl_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn impl_decl(p: &mut Parser) with Parsing {
     p.bump_kw();
     let outer = p.is_sym(Sym::Lt);
     opt_tparams(p, Site::Plain);
@@ -1007,7 +1007,7 @@ fn impl_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `type X = T;`, `[pub] const N: T = e;` or `[pub] [const] fn …`.
-fn impl_member(p: &mut Parser, of: Owner) -> Kind with Alloc, Panic, Syntax, Fail {
+fn impl_member(p: &mut Parser, of: Owner) -> Kind with Parsing {
     if p.eat_kw(Word::Type) {
         decl_name(p, Decl::AssocType);
         p.expect_sym(Sym::Assign);

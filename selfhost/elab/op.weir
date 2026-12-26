@@ -27,15 +27,11 @@ use elab::show::{shown};
 use elab::trait_call;
 use elab::types::{BOOL, DataId, EffectId, INT, NO_TYS, Ty, TyId, U32, USIZE};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 use table::{Span, put, rows};
 use token::{IntTy};
 
-pub fn unary(cx: &mut Cx, o: UnOp, x: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn unary(cx: &mut Cx, o: UnOp, x: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     let n = expr(cx, x, want);
     match o {
         UnOp::Not => {
@@ -244,9 +240,7 @@ fn op_of(o: BinOp) -> ArithOp with Panic {
 }
 
 pub fn binary(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     match o {
         BinOp::And | BinOp::Or => {
@@ -299,7 +293,7 @@ pub fn binary(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -
 
 // The amount `k` a `t` is shifted by: a scalar's is of its type or any unsigned one; a vector's of
 // its lanes' type, or with `each` a vector, an amount a lane.
-pub fn amount(cx: &mut Cx, k: ExprId, t: TyId, each: Bool) -> NodeId with Alloc, Panic, Refuse {
+pub fn amount(cx: &mut Cx, k: ExprId, t: TyId, each: Bool) -> NodeId with Refusing {
     let Some(lane) = lane_ty(cx, t) else {
         let n = expr(cx, k, None);
         let unsigned = match cx.form(n) {
@@ -338,9 +332,7 @@ fn is_vector_path(cx: &Cx, e: ExprId) -> Bool with Panic {
 }
 
 fn wraps(cx: &mut Cx, o: ast::BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let (l, r, ty) = operands(cx, a, b, want);
     cx.mk(Node::Binary(o, l, r), ty)
@@ -348,11 +340,7 @@ fn wraps(cx: &mut Cx, o: ast::BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -
 
 // `a | b`, `a & b` and `a ^ b`, of two integers or of two `Bool`s, which it may take the end of the
 // body to tell.
-fn bits(cx: &mut Cx, o: Bits, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn bits(cx: &mut Cx, o: Bits, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     let (l, r, ty) = operands(cx, a, b, want);
     // An operand that never returns fits any type.
     let fits = |cx: &Cx, n: NodeId| cx.form(n) is Ty::Bool | Ty::Never;
@@ -433,7 +421,7 @@ fn saturating(
     a: ExprId,
     b: ExprId,
     want: Option<TyId>,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let (l, r, ty) = operands(cx, a, b, want);
     if is_integer(cx, ty) { return cx.op(Op::Arith(o), &[l, r], ty) };
     if cx.form_of(ty) is Ty::Wrong { return cx.nothing() };
@@ -493,18 +481,14 @@ pub fn operands(cx: &mut Cx, a: ExprId, b: ExprId, want: Option<TyId>) -> (
     NodeId,
     NodeId,
     TyId,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let (ns, ty) = shared(cx, &[a, b], want);
     (ns[0], ns[1], ty)
 }
 
 // Operands of one type, and that type: each takes an earlier one's, else the one expected, else
 // the one a later operand evidently has, where that is a number's.
-pub fn shared(cx: &mut Cx, es: &[ExprId], want: Option<TyId>) -> (Buf<NodeId>, TyId) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn shared(cx: &mut Cx, es: &[ExprId], want: Option<TyId>) -> (Buf<NodeId>, TyId) with Refusing {
     let hint = numeric(cx, want);
     for i in 1..es.len() { if hint.is_none() { hint = evident(cx, es[i]) } };
     let out: Buf<NodeId> = Buf::new();
@@ -527,11 +511,7 @@ pub fn shared(cx: &mut Cx, es: &[ExprId], want: Option<TyId>) -> (Buf<NodeId>, T
 }
 
 // `l op r` on `ty`, or a node that waits for its type.
-fn arith(cx: &mut Cx, o: ArithOp, l: NodeId, r: NodeId, ty: TyId) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn arith(cx: &mut Cx, o: ArithOp, l: NodeId, r: NodeId, ty: TyId) -> NodeId with Refusing {
     if is_float(cx, ty) { if let Some(f) = float(o) { return cx.op(Op::Float(f), &[l, r], ty) } };
     let cap = if cx.here.wrapping { None } else { panic_cap(cx) };
     if cx.infer.lit(&cx.types, ty).is_some() {
@@ -613,7 +593,7 @@ pub fn arith_form(
     cap: Option<Cap>,
     wraps: Bool,
     ty: TyId,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let n = arith_node(cx, o, l, r, cap, wraps);
     cx.mk(n, ty)
 }
@@ -625,7 +605,7 @@ pub fn arith_node(
     r: NodeId,
     cap: Option<Cap>,
     wraps: Bool,
-) -> Node with Alloc, Panic, Refuse {
+) -> Node with Refusing {
     if wraps {
         let w = match o {
             ArithOp::Add => ast::BinOp::WrapAdd,
@@ -698,9 +678,7 @@ fn written_as(o: BinOp) -> (Str, Str) {
 
 // The temporaries of a comparison are bound in a block around it.
 fn compare(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let (l, r, ty) = operands(cx, a, b, None);
     let (text, method) = written_as(o);
@@ -869,9 +847,7 @@ fn is_borrow(cx: &Cx, n: NodeId) -> Bool with Panic {
 // `Ord::cmp` against `Order`'s variants. A `&[T]` with no impl of its own compares by `T`'s, element
 // by element.
 fn through_std(cx: &mut Cx, o: BinOp, l: NodeId, r: NodeId, t: TyId, depth: usize) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let equal = o == BinOp::Eq || o == BinOp::Ne;
     let by = std_trait(cx, if equal { EQ } else { ORD });

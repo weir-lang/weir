@@ -22,7 +22,7 @@ use elab::scope::{Module, joined};
 use elab::uses::{import};
 use many::{Many, each_or};
 use place::{Place};
-use refuse::{Refuse, refuse_name};
+use refuse::{Refuse, Refusing, refuse_name};
 use surface::own_type::{misformed};
 use surface::parse::{outline, parse};
 use surface::token::{Syntax, Tok};
@@ -76,6 +76,8 @@ struct Package {
     dir: Name,
     name: Name,
     deps: Buf<(Name, usize)>,
+    // The modules its `unsafe` lines name, each as its file's path in the package.
+    unsafes: Buf<Name>,
 }
 
 // A module asked for: its path, and its text until it is read.
@@ -119,7 +121,7 @@ const OWN: usize = 1;
 const ALWAYS: [Str; 3] = ["slice", "cmp", "tuple"];
 
 // Std's modules, in the order in which the first that has a name is the one a message names.
-pub const MODULES: [Str; 69] = [
+pub const MODULES: [Str; 70] = [
     "alloc",
     "args",
     "base64",
@@ -129,6 +131,7 @@ pub const MODULES: [Str; 69] = [
     "calendar",
     "cell",
     "char",
+    "cli",
     "clone",
     "cmp",
     "codec",
@@ -210,12 +213,17 @@ pub fn load(cx: &mut Cx, path: &[u8]) with
         why: None,
         demand: Demand::new(),
     };
-    l.packages.push(Package { dir: cx.names.of(b"std/"), name: STD, deps: Buf::new() });
+    l.packages.push(Package {
+        dir: cx.names.of(b"std/"),
+        name: STD,
+        deps: Buf::new(),
+        unsafes: Buf::new(),
+    });
     if package_of(cx, &mut l, path).is_none() {
         // A file in none is beside its own modules, whose paths no package's name starts.
         let end = path.iter().rposition(|c| *c == b'/');
         let dir = cx.names.of(if let Some(i) = end { &path[..i + 1] } else { b"" });
-        l.packages.push(Package { dir, name: NONE, deps: Buf::new() })
+        l.packages.push(Package { dir, name: NONE, deps: Buf::new(), unsafes: Buf::new() })
     };
     // An entry of std itself sees all of it.
     let in_std = l.packages[OWN].name == STD;
@@ -298,13 +306,7 @@ fn parses(l: &mut Loading, next: usize, in_std: Bool) with
 }
 
 // Reads the `k`th module wanted, asking for those it uses.
-fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with
-    Alloc,
-    Panic,
-    Refuse,
-    Lose,
-    Source,
-{
+fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with Refusing, Lose, Source {
     let src = replace(&mut l.wanted[k].src, Buf::new());
     let (path, stem, package) = (l.wanted[k].path, l.wanted[k].stem, l.wanted[k].package);
     let of = l.packages[package].name;
@@ -315,8 +317,17 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with
     };
     // Beside an entry of std, its modules are the program's own files: whole, and as loaded.
     let std = of == STD && !in_std;
-    let f = cx.scopes.add_module(Module { path, package: of, std, implied: false });
+    let free = of == NONE || of == STD || l.packages[package].unsafes.contains(&stem);
+    let denied = if free { NONE } else { stem };
+    let f = cx.scopes.add_module(Module { path, package: of, std, implied: false, denied });
     for d in &l.packages[package].deps { cx.scopes.add_root(f, d.0, l.packages[d.1].name) };
+    if package != OWN && of != STD && of != NONE {
+        let at: Buf<u8> = Buf::from_slice(cx.names.text(l.packages[package].dir));
+        at.extend_from_slice(cx.names.text(stem));
+        at.extend_from_str(".iface");
+        let text: Buf<u8> = Buf::new();
+        if read(&at, &mut text) { cx.scopes.commit(&mut cx.names, &text) }
+    };
     cx.here.unit = path;
     cx.here.file = f;
     let found = cx.faults.len();
@@ -715,12 +726,26 @@ fn manifest(cx: &mut Cx, l: &mut Loading, dir: &[u8]) -> Bool with Alloc, Panic,
         return false
     };
     let k = l.packages.len();
-    l.packages.push(Package { dir: cx.names.of(dir), name: NONE, deps: Buf::new() });
+    l.packages.push(Package {
+        dir: cx.names.of(dir),
+        name: NONE,
+        deps: Buf::new(),
+        unsafes: Buf::new(),
+    });
     for line in text.lines() {
         // `package NAME`, then what the package may do.
         if let Some(rest) = line.strip_prefix(b"package ") {
             let rest = rest.trim();
             l.packages[k].name = cx.names.of(&rest[..rest.find(b" ") ?? rest.len()])
+        };
+        // `unsafe a::b`.
+        if let Some(m) = line.strip_prefix(b"unsafe ") {
+            let stem: Buf<u8> = Buf::new();
+            for s in m.trim().split_str(b"::") {
+                if !stem.is_empty() { stem.push(b'/') };
+                stem.extend_from_slice(s)
+            };
+            l.packages[k].unsafes.push(cx.names.of(&stem))
         };
         // `dep NAME path DIR …`.
         let Some(rest) = line.strip_prefix(b"dep ") else { continue };

@@ -9,7 +9,7 @@ use elab::hir::{ExprId};
 use elab::lower::{expr, wanted_form};
 use elab::name::{ORDERING};
 use elab::types::{BOOL, BYTES, INT, NO_TYS, Ty, TyId, U8, UNIT, USIZE, WRONG};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{Span};
 use token::{IntTy};
 
@@ -40,9 +40,7 @@ pub fn ordering(cx: &mut Cx) -> TyId with Alloc, Panic {
 
 // Each of these answers the result's type, the operands lowered into `m`.
 pub fn tasks(cx: &mut Cx, m: &mut Made, o: Tasks, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     match o {
         Queue => {
@@ -87,7 +85,7 @@ pub fn tasks(cx: &mut Cx, m: &mut Made, o: Tasks, es: &[ExprId], want: Option<Ty
     }
 }
 
-pub fn disk(cx: &mut Cx, m: &mut Made, o: Disk, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
+pub fn disk(cx: &mut Cx, m: &mut Made, o: Disk, es: &[ExprId]) -> TyId with Refusing {
     m.rooted(cx, Root::Loopback, Op::Disk(o));
     for &e in es, i in 0.. {
         let t = if o is Disk::Lose && i == 0 { descriptor(cx) } else { INT };
@@ -97,9 +95,7 @@ pub fn disk(cx: &mut Cx, m: &mut Made, o: Disk, es: &[ExprId]) -> TyId with Allo
 }
 
 pub fn sys(cx: &mut Cx, m: &mut Made, o: Sys, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     match o {
         Run => {
@@ -134,11 +130,7 @@ pub fn sys(cx: &mut Cx, m: &mut Made, o: Sys, es: &[ExprId], want: Option<TyId>)
 
 // The operand of `atomic` or `mutex`, a cell of the type written, else `held`, what the type
 // expected holds; its type.
-fn kept(cx: &mut Cx, m: &mut Made, e: ExprId, held: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn kept(cx: &mut Cx, m: &mut Made, e: ExprId, held: Option<TyId>) -> TyId with Refusing {
     let t = if let Some(t) = m.first() {
         t
     } else if let Some(t) = held {
@@ -151,20 +143,14 @@ fn kept(cx: &mut Cx, m: &mut Made, e: ExprId, held: Option<TyId>) -> TyId with
     t
 }
 
-pub fn mutex(cx: &mut Cx, m: &mut Made, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn mutex(cx: &mut Cx, m: &mut Made, es: &[ExprId], want: Option<TyId>) -> TyId with Refusing {
     let held = if let Some(Ty::Mutex(t)) = wanted_form(cx, want) { Some(t) } else { None };
     let t = kept(cx, m, es[0], held);
     cx.types.of(Ty::Mutex(t))
 }
 
 pub fn atomic_op(cx: &mut Cx, m: &mut Made, o: Cell, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     match o {
         New => {
@@ -204,7 +190,7 @@ pub fn atomic_op(cx: &mut Cx, m: &mut Made, o: Cell, es: &[ExprId], want: Option
 }
 
 // An atomic operation's `&Atomic<T>`; `T`.
-fn cell(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
+fn cell(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Refusing {
     let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
     let of = cx.types.of(Ty::Atomic(t));
     let of = cx.types.borrow(Mutability::Shared, of);
@@ -219,7 +205,7 @@ fn descriptor(cx: &mut Cx) -> TyId with Alloc, Panic {
 }
 
 // A queue operand; the continuations it holds.
-fn queued(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
+fn queued(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Refusing {
     let q = m.at(cx, e);
     let of = match cx.form(q) {
         Ty::Borrow(_, u, _) => u,
@@ -231,13 +217,13 @@ fn queued(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refus
 }
 
 // A slot table operand; the continuations it holds, once its type says.
-fn table(cx: &mut Cx, m: &mut Made, e: ExprId) -> Option<TyId> with Alloc, Panic, Refuse {
+fn table(cx: &mut Cx, m: &mut Made, e: ExprId) -> Option<TyId> with Refusing {
     let s = m.at(cx, e);
     let Ty::Slots(t, k) = cx.form(s) else { return None };
     Some(cx.types.of(Ty::Cont(t, k)))
 }
 
-pub fn slot(cx: &mut Cx, m: &mut Made, o: Slot, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
+pub fn slot(cx: &mut Cx, m: &mut Made, o: Slot, es: &[ExprId]) -> TyId with Refusing {
     match o {
         Enabled | ReapAt | FailAt | ShortAt | BytesAt | LabelAt => {
             m.rooted(cx, Root::Loopback, Op::Slot(o))
@@ -308,7 +294,7 @@ enum Takes: forget copy {
     Int,
 }
 
-pub fn op(cx: &mut Cx, m: &mut Made, o: Device, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
+pub fn op(cx: &mut Cx, m: &mut Made, o: Device, es: &[ExprId]) -> TyId with Refusing {
     for i in 0..es.len() {
         let takes = match (o, i) {
             (Listen | Connect, 0) => Takes::Address,

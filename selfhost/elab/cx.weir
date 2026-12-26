@@ -36,7 +36,7 @@ use elab::uses::{Mark as UsesMark, Uses, path};
 use elab::view::{View};
 use elab::worth::{Value};
 use place::{Place, Places, Shown};
-use refuse::{Refuse, refuse_at};
+use refuse::{Refuse, Refusing, refuse_at};
 use table::{List, Span, put, put_from, rows};
 
 pub struct Local: forget copy {
@@ -608,6 +608,24 @@ impl Cx {
         self.report(Diagnostic::error(rule.name(), at, text))
     }
 
+    // Tells of `what`, an `unsafe` form at `at`, where the manifest of the package it is in does not
+    // permit one in its module (docs/surface.md §11).
+    pub fn gate_unsafe(&mut self, at: Place, what: Str) with Alloc, Panic {
+        let m = self.scopes.module(FileId(at.file));
+        if m.denied == NONE { return };
+        let stem = self.names.text(m.denied);
+        let path = String::new();
+        for s in stem.split(b'/'), i in 0.. {
+            if i != 0 { path.push_str("::") };
+            path.push_utf8_lossy(s)
+        };
+        let package = self.names.text(m.package);
+        let text = String::from_fmt(
+            f"module `{package}::{path}` may not contain {what}: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe {path}`",
+        );
+        self.fault(Rule::Unsafe, at, &text)
+    }
+
     // Records that `rule` is broken by the expression being lowered, and answers what stands for it.
     pub fn wrong<T: Display>(&mut self, rule: Rule, text: &T) -> NodeId with Alloc, Panic {
         self.wrong_at(rule, self.hir.site, text)
@@ -676,7 +694,7 @@ impl Cx {
     }
 
     // What `p` names in the file being read; an item refused is refused wherever it is named.
-    pub fn resolve(&mut self, p: Path) -> Option<Resolved> with Alloc, Panic, Refuse {
+    pub fn resolve(&mut self, p: Path) -> Option<Resolved> with Refusing {
         let r = self.scopes.resolve(&mut self.names, &self.hir, &self.prog, self.here.file, p)?;
         let i = match r {
             Resolved::Item(i) | Resolved::Member(i, _) => i,
@@ -1171,7 +1189,7 @@ impl Cx {
     pub fn tried<R: owned + drops {Alloc}>(
         &mut self,
         f: fn(&mut Cx) -> R with Alloc, Panic, Refuse any,
-    ) -> R with Alloc, Panic, Refuse {
+    ) -> R with Refusing {
         let (solved, t) = (self.infer.trial(), self.trial());
         let s = self.begin();
         let r = f(self);

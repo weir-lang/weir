@@ -28,7 +28,7 @@ use elab::types::{Met, TyId, Types};
 use elab::uses::{Took};
 use many::{Many, apart, cut, each_or, taken};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusal, Refusals, Refuse, Refusing};
 use table::{Shift};
 
 // How much text a run of functions has at least: a copy of the context takes its time to make.
@@ -70,13 +70,6 @@ struct Lowered {
     at: Shifts,
 }
 
-handler Spoils(mut spoilt: &mut Bool) for Refuse -> Unit {
-    fn outside(_what, _unit) {
-        *self.spoilt = true
-    }
-    fn stop() {}
-}
-
 // Lowers the functions that are items `from..to` of `r` and adds what they name.
 pub fn functions(cx: &mut Cx, r: &mut Reached, from: usize, to: usize) with
     Many,
@@ -86,15 +79,10 @@ pub fn functions(cx: &mut Cx, r: &mut Reached, from: usize, to: usize) with
     Refuse,
     Lose,
 {
-    let runs = if width() < 2 || !is_whole(cx) || !r.is_every() {
-        Buf::new()
-    } else {
-        cut(to - from, LEAST, |k| text_of(cx, r.items[from + k]))
-    };
-    if runs.len() < 2 {
-        for k in from..to { step(cx, r, k) };
-        return
-    };
+    // Told apart first: a program that has one thread is made without the rest.
+    if width() < 2 || !is_whole(cx) || !r.is_every() { return in_turn(cx, r, from, to) };
+    let runs = cut(to - from, LEAST, |k| text_of(cx, r.items[from + k]));
+    if runs.len() < 2 { return in_turn(cx, r, from, to) };
     // The number of each file's first item is found once, for all.
     let _ = number(cx, prog::Order { file: 0, item: 0, part: 0, closure: 0 });
     cx.shuts();
@@ -173,6 +161,10 @@ pub fn functions(cx: &mut Cx, r: &mut Reached, from: usize, to: usize) with
     }
 }
 
+fn in_turn(cx: &mut Cx, r: &mut Reached, from: usize, to: usize) with Refusing, Lose {
+    for k in from..to { step(cx, r, k) }
+}
+
 fn is_whole(cx: &Cx) -> Bool {
     !cx.broken() && !cx.prog.lacks()
 }
@@ -196,12 +188,13 @@ fn lowered(cx: &mut Cx, by: usize, copy: usize, i: Item) -> Option<Lowered> with
 {
     let Item::Fn(of) = i else { return None };
     let (hir_from, prog_from, rows_from) = (cx.hir.grown(), cx.prog.grown(), cx.rowful.grown());
-    let spoilt = false;
+    let refused: Buf<Refusal> = Buf::new();
     let done: Option<(Bool, Reached)> = None;
     {
         with Every;
-        with Spoils(&mut spoilt);
-        done = Some(alone(cx, i))
+        with Refusals(&mut refused);
+        done = Some(alone(cx, i));
+        true
     };
     let (kept, reached) = done?;
     let warned = replace(&mut cx.faults, Buf::new());
@@ -210,7 +203,8 @@ fn lowered(cx: &mut Cx, by: usize, copy: usize, i: Item) -> Option<Lowered> with
     let told = warned.iter().any(|d| d.severity == Severity::Error)
         || !cx.unsound.is_empty()
         || !cx.missing.is_empty();
-    if spoilt || !kept || told || others || !is_whole(cx) || cx.prog.is_absent(i) { return None };
+    let whole = refused.is_empty() && kept && !told && !others && is_whole(cx);
+    if !whole || cx.prog.is_absent(i) { return None };
     let hir = cx.hir.splits(hir_from);
     cx.shuts();
     let core = cx.cores.remove(&i) ?? Core::new();

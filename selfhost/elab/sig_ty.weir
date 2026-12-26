@@ -28,7 +28,7 @@ use elab::types::{Bound, BoundId, CapParam, DataId, EffectId, FnTy, Leaves, Len,
 use elab::types::{FnTyId, REGIONS, Region, RowAtom, RowId, Ty, TyId, UNIT, WRONG};
 use elab::uses;
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 use table::{List, Span, put, rows};
 use token::{FloatTy, IntTy};
 
@@ -73,14 +73,14 @@ pub fn in_field(tparams: Span<hir::TParam>) -> Reading {
 
 // A type written in the body being lowered: a homed one that writes no region is in the innermost
 // owner's, and a pointer that writes none is in `_` as everywhere.
-pub fn in_body(cx: &mut Cx, t: TypeId) -> TyId with Alloc, Panic, Refuse {
+pub fn in_body(cx: &mut Cx, t: TypeId) -> TyId with Refusing {
     let r = body(cx);
     r.region = cx.ambient();
     ty(cx, t, r)
 }
 
 // `in_body`, all that is written without a region in the binder `n` of a boxed closure's type.
-pub fn in_body_at(cx: &mut Cx, t: TypeId, n: Name) -> TyId with Alloc, Panic, Refuse {
+pub fn in_body_at(cx: &mut Cx, t: TypeId, n: Name) -> TyId with Refusing {
     ty(cx, t, elided(body(cx), n))
 }
 
@@ -241,7 +241,7 @@ fn region(cx: &Cx, n: Name) -> Region {
     Region::Named(n)
 }
 
-pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Alloc, Panic, Refuse {
+pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Refusing {
     let of = match cx.hir.ty_of(t) {
         Type::Unit => Ty::Unit,
         Type::Never => Ty::Never,
@@ -331,7 +331,7 @@ pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Alloc, Panic, Refuse 
     cx.types.of(of)
 }
 
-pub fn tys(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> List<TyId> with Alloc, Panic, Refuse {
+pub fn tys(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> List<TyId> with Refusing {
     let out: Buf<TyId> = Buf::new();
     for i in 0..ts.count() {
         let t = rows(&cx.hir.type_lists, ts)[i];
@@ -353,7 +353,7 @@ pub fn tuple_of(cx: &Cx, n: u32) -> DataId with Panic, Refuse {
     d
 }
 
-fn tuple(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> TyId with Alloc, Panic, Refuse {
+fn tuple(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> TyId with Refusing {
     let d = tuple_of(cx, ts.len);
     let ts = tys(cx, ts, r);
     cx.types.of(Ty::Named(d, None, ts))
@@ -361,7 +361,7 @@ fn tuple(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> TyId with Alloc, Panic, R
 
 // An array's length or a vector's count: a literal, or a `const` by its name; `None` for another
 // name, which is told.
-pub fn len(cx: &mut Cx, n: ExprId) -> Option<Len> with Alloc, Panic, Refuse {
+pub fn len(cx: &mut Cx, n: ExprId) -> Option<Len> with Refusing {
     let c = match cx.hir.get(n) {
         Expr::Int(n, _) => return Some(Len::Lit(n)),
         Expr::Name(x) => {
@@ -390,9 +390,7 @@ fn in_fn(r: Reading) -> Reading {
 
 // A function type's row. In a field, what serves an unwritten region serves the holder's home.
 fn fn_caps(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) -> List<CapParam> with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     row(cx, atoms, r, b);
     if r.unwritten == Region::Home {
@@ -408,7 +406,7 @@ fn fn_caps(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) -> List<
 
 // The `Fn(…)` of a `Box<dyn Fn(…)>`: a borrowed parameter's unwritten regions are one binder of its
 // own, `__rN`, which a borrowed result takes when there is one.
-fn boxed_sig(cx: &mut Cx, f: hir::FnType, r: Reading) -> FnTyId with Alloc, Panic, Refuse {
+fn boxed_sig(cx: &mut Cx, f: hir::FnType, r: Reading) -> FnTyId with Refusing {
     let r = in_fn(r);
     let b = Binders::new(Site::Dyn);
     let caps = fn_caps(cx, f.row, r, &mut b);
@@ -488,7 +486,7 @@ fn named(
     args: Span<TypeId>,
     at: Option<Name>,
     r: Reading,
-) -> TyId with Alloc, Panic, Refuse {
+) -> TyId with Refusing {
     let (last, alone) = cx.hir.last(p);
     if alone {
         if args.len == 0 && at.is_none() && is_param(cx, last, r) {
@@ -578,7 +576,7 @@ fn hidden(cx: &mut Cx, owner: Name, x: Name) -> Name with Alloc, Panic {
 }
 
 // `Self::X`, `I::X`: the type an `impl` or a bound gives it, else the parameter that stands for it.
-fn projection(cx: &mut Cx, p: Path, r: Reading) -> TyId with Alloc, Panic, Refuse {
+fn projection(cx: &mut Cx, p: Path, r: Reading) -> TyId with Refusing {
     let [owner, x] = rows(&cx.hir.names, p.segs) else { Panic.panic("a path of two names") };
     let (owner, x) = (*owner, *x);
     if owner == SELF_TY {
@@ -660,9 +658,7 @@ fn has_assoc(cx: &Cx, x: Name) -> Bool with Panic {
 
 // A built-in type of one argument; what it holds is read in its region.
 fn pointer(cx: &mut Cx, n: Name, args: Span<TypeId>, slot: Region, r: Reading) -> Option<TyId> with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let k = if n == BOX {
         Pointer::Box
@@ -724,7 +720,7 @@ pub struct Fields: forget copy {
 
 // Settles which of `ds` have a home: the least set, a field's being its struct's. One whose type
 // is refused is lost here.
-pub fn homes(cx: &mut Cx, ds: &Buf<Fields>) with Alloc, Panic, Refuse, Lose {
+pub fn homes(cx: &mut Cx, ds: &Buf<Fields>) with Refusing, Lose {
     let again = true;
     while again {
         again = false;
@@ -744,7 +740,7 @@ pub fn homes(cx: &mut Cx, ds: &Buf<Fields>) with Alloc, Panic, Refuse, Lose {
     }
 }
 
-fn any_home(cx: &mut Cx, d: Fields) -> Bool with Alloc, Panic, Refuse {
+fn any_home(cx: &mut Cx, d: Fields) -> Bool with Refusing {
     for i in 0..d.types.count() {
         let t = rows(&cx.hir.type_lists, d.types)[i];
         let t = ty(cx, t, in_field(d.tparams));
@@ -754,7 +750,7 @@ fn any_home(cx: &mut Cx, d: Fields) -> Bool with Alloc, Panic, Refuse {
 }
 
 // The effect or trait `p` names in the file being read, if it names one.
-pub fn effect(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse {
+pub fn effect(cx: &mut Cx, p: Path) -> Option<EffectId> with Refusing {
     match cx.resolve(p) {
         Some(Resolved::Item(Item::Effect(e))) => Some(e),
         _ => None,
@@ -762,11 +758,7 @@ pub fn effect(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refus
 }
 
 // `effect`, told as an unknown `what` where there is none.
-pub fn effect_or(cx: &mut Cx, p: Path, what: Str, hint: Str) -> Option<EffectId> with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn effect_or(cx: &mut Cx, p: Path, what: Str, hint: Str) -> Option<EffectId> with Refusing {
     let e = effect(cx, p);
     if e.is_none() { naming::unknown(cx, p, what, &String::from_str(hint)) };
     e
@@ -774,7 +766,7 @@ pub fn effect_or(cx: &mut Cx, p: Path, what: Str, hint: Str) -> Option<EffectId>
 
 // The trait `p` names in a bound, if it names one: `Fn1` and its siblings are `std::fun`'s wherever
 // it is loaded.
-fn trait_of(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse {
+fn trait_of(cx: &mut Cx, p: Path) -> Option<EffectId> with Refusing {
     let (last, alone) = cx.hir.last(p);
     if alone && FNS.contains(&last) { return closure_trait(cx, last) };
     let e = effect(cx, p)?;
@@ -782,7 +774,7 @@ fn trait_of(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse 
 }
 
 // `trait_of`, told where there is none.
-fn bound_to(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse {
+fn bound_to(cx: &mut Cx, p: Path) -> Option<EffectId> with Refusing {
     let e = trait_of(cx, p);
     if e.is_some() { return e };
     let (last, alone) = cx.hir.last(p);
@@ -794,7 +786,7 @@ fn bound_to(cx: &mut Cx, p: Path) -> Option<EffectId> with Alloc, Panic, Refuse 
 const UNLOADED: Str = "; the closure traits are `std::fun`'s: load it (`use std::fun::{};`)";
 
 // The trait bound `b` names, if it is one.
-pub fn bounding(cx: &mut Cx, b: TBound) -> Option<EffectId> with Alloc, Panic, Refuse {
+pub fn bounding(cx: &mut Cx, b: TBound) -> Option<EffectId> with Refusing {
     match b {
         TBound::Trait(p, _, _) => trait_of(cx, p),
         TBound::Fn(ps, _) => {
@@ -811,7 +803,7 @@ fn closure_name(cx: &mut Cx, n: u32) -> Name with Alloc, Panic {
 }
 
 // The file's own trait of the name, else `std::fun`'s; `None` where that is not loaded.
-fn closure_trait(cx: &mut Cx, name: Name) -> Option<EffectId> with Alloc, Panic, Refuse {
+fn closure_trait(cx: &mut Cx, name: Name) -> Option<EffectId> with Refusing {
     if let Some(Item::Effect(e)) = cx.scopes.item(&cx.names, cx.here.file, name) {
         cx.uses.closures.insert((cx.here.file.0, name));
         return Some(e)
@@ -823,7 +815,7 @@ fn closure_trait(cx: &mut Cx, name: Name) -> Option<EffectId> with Alloc, Panic,
 }
 
 // Adds a row's capabilities to `b`, each named as written, else after its effect.
-pub fn row(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) with Alloc, Panic, Refuse {
+pub fn row(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) with Refusing {
     let r = in_fn(r);
     let bare: Buf<Unnamed> = Buf::new();
     let limits: Buf<Atom> = Buf::new();
@@ -893,7 +885,7 @@ fn capability(
     r: Reading,
     b: &mut Binders,
     bare: &mut Buf<Unnamed>,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let at = by.map_or(atom_place(cx, a), |by| by.at);
     let here = cx.here.file;
     let read = r;
@@ -1041,7 +1033,7 @@ fn stand_in(cx: &Cx, p: Path) -> Option<EffectId> with Panic {
 
 // Atom `a`, the associated row `e` stands for: one capability however many atoms name it, whose
 // name no written one is.
-fn associated(cx: &mut Cx, a: Atom, e: EffectId, b: &mut Binders) with Alloc, Panic, Refuse {
+fn associated(cx: &mut Cx, a: Atom, e: EffectId, b: &mut Binders) with Refusing {
     if let Some(&c) = b.caps.iter().find(|c| c.effect == e) {
         return b.bring(cx, a.effect, c.name, a.at)
     };
@@ -1120,7 +1112,7 @@ pub fn tparams(
     ws: Span<hir::Where>,
     r: Reading,
     b: &mut Binders,
-) -> Span<TParam> with Alloc, Panic, Refuse {
+) -> Span<TParam> with Refusing {
     let out: Buf<Bounded> = Buf::new();
     for i in 0..ps.count() {
         let p = rows(&cx.hir.tparams, ps)[i];
@@ -1196,7 +1188,7 @@ pub fn tparams(
 
 // Tells of each trait among bounds `bs`, a `where`'s of an associated type, that does not fix its
 // own associated types: they would have no parameter. Whether one does not.
-fn leaves_open(cx: &mut Cx, bs: Span<TBound>) -> Bool with Alloc, Panic, Refuse {
+fn leaves_open(cx: &mut Cx, bs: Span<TBound>) -> Bool with Refusing {
     let some = false;
     for k in 0..bs.count() {
         let TBound::Trait(p, _, fixed) = rows(&cx.hir.bounds, bs)[k] else { continue };
@@ -1234,7 +1226,7 @@ fn open_types(
     q: Path,
     fixed: Span<(Name, TypeId)>,
     out: &mut Buf<Bounded>,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let Some(e) = trait_of(cx, q) else { return };
     let t = cx.prog.effect(e).of_trait.expect("a bound names a trait");
     for i in 0..t.assoc.count() {
@@ -1258,7 +1250,7 @@ fn bounds(
     r: Reading,
     b: &mut Binders,
     to: &mut Bounded,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     for k in 0..bs.count() {
         match rows(&cx.hir.bounds, bs)[k] {
             TBound::Destr(d) => to.to.destr = Some(d),
@@ -1338,7 +1330,7 @@ fn bounds(
 }
 
 // What `drops { p }` names, if anything: a capability of the item, or, of a type, an effect.
-fn dropping(cx: &mut Cx, p: Path, b: &Binders) -> Option<Name> with Alloc, Panic, Refuse {
+fn dropping(cx: &mut Cx, p: Path, b: &Binders) -> Option<Name> with Refusing {
     if let Some(n) = b.cap_of(cx, p) {
         if 1 < b.named_by(cx, p) {
             let (of, at) = (naming::written(cx, p), naming::whole(cx, p));
@@ -1354,7 +1346,7 @@ fn dropping(cx: &mut Cx, p: Path, b: &Binders) -> Option<Name> with Alloc, Panic
 
 // Judges the `drops` that an `impl` writes on its parameters `ps`, whose methods' rows bind
 // `binders`: each atom is one of those or an effect, though no method's row may have it.
-pub fn impl_drops(cx: &mut Cx, ps: Span<hir::TParam>, binders: &[Name]) with Alloc, Panic, Refuse {
+pub fn impl_drops(cx: &mut Cx, ps: Span<hir::TParam>, binders: &[Name]) with Refusing {
     for i in 0..ps.count() {
         let of = rows(&cx.hir.tparams, ps)[i].bounds;
         for k in 0..of.count() {

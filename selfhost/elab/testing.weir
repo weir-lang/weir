@@ -34,7 +34,7 @@ use elab::types::{BOOL, BYTES, DataId, Len, NEVER, Region, STR, Ty, TyId, USIZE,
 use elab::wide::{Domain, Wide};
 use diag::{Diagnostic, Fix, FixClass};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{List, Span, put, rows};
 use token::{IntTy};
 
@@ -55,14 +55,14 @@ pub fn choose(cx: &mut Cx, c: NodeId, t: NodeId, f: NodeId) -> NodeId with Alloc
     cx.mk(Node::If(c, t, f), ty)
 }
 
-pub fn emit(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Alloc, Panic, Refuse {
+pub fn emit(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Refusing {
     cx.deeper(2);
     let n = tree(cx, e, t);
     cx.shallower(2);
     n
 }
 
-fn tree(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Alloc, Panic, Refuse {
+fn tree(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Refusing {
     let of = e.m.tree(t);
     let at = e.place(cx, t);
     if let Some(o) = tested(of) {
@@ -295,9 +295,7 @@ pub fn fits_text(cx: &mut Cx, e: &Emit, o: OccId, bytes: Bool, at: Place) -> Boo
 
 // `if t₁ { … } else if … else { rest }`, the tests made already.
 fn chain(cx: &mut Cx, e: &mut Emit, tests: &[NodeId], thens: &[TreeId], rest: TreeId) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let ns: Buf<NodeId> = Buf::new();
     let ty: Option<TyId> = None;
@@ -318,7 +316,7 @@ pub fn in_turn(
     bodies: &[NodeId],
     last: NodeId,
     ty: TyId,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     // An `if` and its block each.
     let levels = tests.len() * 2;
     cx.deeper(levels);
@@ -411,7 +409,7 @@ fn compared(
     op: ast::BinOp,
     v: Wide,
     suffix: Option<IntTy>,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let l = opened(cx, e, i.at);
     for _ in 0..i.refs { if cx.form(l) is Ty::Borrow(_, _, _) { l = place::one_deref(cx, l) } };
     let r = literal(cx, i.of is Some(Domain::Char), v, suffix);
@@ -420,7 +418,7 @@ fn compared(
 }
 
 // Whether the value is one of `c`'s; an end at the type's own is not tested.
-pub fn holds(cx: &mut Cx, e: &Emit, i: IntTest, c: IntCase) -> NodeId with Alloc, Panic, Refuse {
+pub fn holds(cx: &mut Cx, e: &Emit, i: IntTest, c: IntCase) -> NodeId with Refusing {
     if c.lo == c.hi { return compared(cx, e, i, ast::BinOp::Eq, c.lo, c.suffix) };
     let (least, most) = if let Some(d) = i.of {
         let (l, m) = d.bounds();
@@ -449,11 +447,7 @@ pub fn holds(cx: &mut Cx, e: &Emit, i: IntTest, c: IntCase) -> NodeId with Alloc
 }
 
 // The integer test `i` over `cases`: each in turn, or where they are many a search by value.
-fn search(cx: &mut Cx, e: &mut Emit, i: IntTest, cases: &[IntCase]) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn search(cx: &mut Cx, e: &mut Emit, i: IntTest, cases: &[IntCase]) -> NodeId with Refusing {
     let n = cases.len();
     if n <= IN_TURN {
         let tested = if i.rest.is_some() { n } else { n - 1 };
@@ -477,11 +471,7 @@ fn search(cx: &mut Cx, e: &mut Emit, i: IntTest, cases: &[IntCase]) -> NodeId wi
 }
 
 // `o == s`, as the surface compares.
-pub fn string(cx: &mut Cx, e: &Emit, o: OccId, bytes: Bool, s: Name) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn string(cx: &mut Cx, e: &Emit, o: OccId, bytes: Bool, s: Name) -> NodeId with Refusing {
     let at = cx.hir.site;
     let l = opened(cx, e, o);
     cx.unify(cx.ty(l), if bytes { BYTES } else { STR });
@@ -494,9 +484,7 @@ pub fn string(cx: &mut Cx, e: &Emit, o: OccId, bytes: Bool, s: Name) -> NodeId w
 // A type a position is tested as, `d`: its home and its arguments; one not known yet becomes one,
 // and none is of another type.
 pub fn instance(cx: &mut Cx, t: TyId, d: DataId) -> Option<(Option<Region>, List<TyId>)> with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let t = unboxed_ty(cx, t);
     Some(match cx.form_of(t) {
@@ -560,7 +548,7 @@ fn switch(
     d: DataId,
     cases: Span<elab::pattern::Case>,
     at: Place,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let h = e.get(o);
     // A variant at a reference is tested through it.
     let (held, depth, lend) = through(cx, h.ty, e.lent(o));
@@ -650,7 +638,7 @@ fn case(
     types: &[TyId],
     lend: Option<Mutability>,
     then: TreeId,
-) -> Arm with Alloc, Panic, Refuse {
+) -> Arm with Refusing {
     let whole = e.get(o);
     // Tested through a reference it holds, the position is that reference, never built again.
     let through = lend.is_some() && e.lent(o).is_none();
@@ -704,7 +692,7 @@ fn strukt(
     d: DataId,
     p: ResolvedId,
     then: TreeId,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let whole = e.get(o);
     // One behind references it holds is read through them, and its parts are lent as a variant's are.
     let (held, _, lent) = through(cx, whole.ty, e.lent(o));
@@ -868,9 +856,7 @@ fn no_elements(cx: &mut Cx, e: &Emit, o: OccId, elem: TyId, read: &[u32], at: Pl
 
 // An array of `n`, each element that is read held in a local.
 fn array(cx: &mut Cx, e: &mut Emit, o: OccId, n: u32, then: TreeId, place: Place) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let whole = unboxed_ty(cx, e.get(o).ty);
     let elem = match cx.form_of(whole) {

@@ -41,7 +41,7 @@ use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, Len, PARAMS, R
 use elab::types::{TyId};
 use elab::types::{NO_TYS, UNIT, WRONG};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{List, Span, put, rows};
 
 // A function whose signature is to come: a trait's provided method, or not.
@@ -51,7 +51,7 @@ pub struct Signed: forget copy {
 }
 
 // Declares every item of every file.
-pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
+pub fn declare(cx: &mut Cx) with Refusing, Lose {
     let datas: Buf<(DataId, hir::Item)> = Buf::new();
     let fns: Buf<Signed> = Buf::new();
     let heads: Buf<Named> = Buf::new();
@@ -197,7 +197,7 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
 
 // The ops of every effect and trait, an effect's after its parents', whose kinds a trait's method
 // reads.
-fn effects(cx: &mut Cx, heads: &Buf<Named>, fns: &mut Buf<Signed>) with Alloc, Panic, Refuse, Lose {
+fn effects(cx: &mut Cx, heads: &Buf<Named>, fns: &mut Buf<Signed>) with Refusing, Lose {
     for traits_ in [false, true] {
         for &h in heads {
             let Item::Effect(e) = h.of else { continue };
@@ -550,6 +550,8 @@ pub fn fn_name(
     self_ty: Option<TyId>,
 ) -> FnId with Alloc, Panic {
     let h = cx.hir.fn_row(r);
+    h.evaluable = cx.scopes.marked(core, h.evaluable);
+    cx.hir.fns[usize::from(r.0)].evaluable = h.evaluable;
     cx.prog.add_fn(Fn {
         core,
         file: f,
@@ -633,7 +635,7 @@ fn kinds(cx: &mut Cx, d: DataId, a: hir::Attrs) with Panic {
     r.align = a.align
 }
 
-fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Alloc, Panic, Refuse {
+fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Refusing {
     match item {
         hir::Item::Struct(s) => strukt(cx, d, cx.hir.structs[usize::from(s)]),
         hir::Item::Enum(e) => {
@@ -703,7 +705,7 @@ fn is_conversion(
     true
 }
 
-fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
+fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Refusing {
     kinds(cx, d, h.attrs);
     let b = Binders::new(Site::Type);
     let tps = tparams(cx, h.tparams, Span::none(), in_field(h.tparams), &mut b);
@@ -719,6 +721,9 @@ fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
         cx.report(Diagnostic::error("R-Canonical", h.whole.of(cx.here.file), text));
         None
     });
+    if h.unsafe_portable.is_some() {
+        cx.gate_unsafe(h.portable_at.of(cx.here.file), "an `unsafe portable` assertion")
+    };
     let unsafe_portable = h.unsafe_portable.map(|ns| {
         let ns: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, ns));
         put(&mut cx.prog.names, &ns)
@@ -740,9 +745,7 @@ fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
 
 // The rows of the named fields `fs` of a struct or a variant whose type has parameters `ps`.
 fn field_rows(cx: &mut Cx, fs: Span<hir::Param>, ps: Span<hir::TParam>) -> Span<Field> with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let out: Buf<Field> = Buf::new();
     for k in 0..fs.count() {
@@ -755,7 +758,7 @@ fn field_rows(cx: &mut Cx, fs: Span<hir::Param>, ps: Span<hir::TParam>) -> Span<
 }
 
 // The `const` a field's default is.
-fn default_of(cx: &mut Cx, e: hir::ExprId) -> ConstId with Alloc, Panic, Refuse {
+fn default_of(cx: &mut Cx, e: hir::ExprId) -> ConstId with Refusing {
     let Some(Len::Const(c)) = elab::sig_ty::len(cx, e) else { cx.later("a field's default") };
     c
 }
@@ -815,9 +818,7 @@ pub fn head_of(cx: &mut Cx, t: hir::TypeId, ps: Span<hir::TParam>) -> Option<Nam
 
 // An inherent `impl`: functions named after its type, then its `const`s.
 fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Signed>) with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     traits::outside(cx, h);
     // One of built-ins alone (`impl<T, N> Simd<T, N>`) makes no item.
@@ -887,7 +888,7 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
     }
 }
 
-fn signature(cx: &mut Cx, s: Signed) with Alloc, Panic, Refuse {
+fn signature(cx: &mut Cx, s: Signed) with Refusing {
     let f = cx.prog.fn_of(s.id);
     let h = cx.hir.fn_row(f.from.expect("a function has its text"));
     let all: Buf<hir::TParam> = Buf::from_slice(rows(&cx.hir.tparams, f.outer));
@@ -1023,9 +1024,14 @@ fn over_self(cx: &mut Cx, e: EffectId, ps: Span<TParam>, b: &mut Binders) -> Spa
 }
 
 // An `extern`'s row: what it writes, else none of a linked one's.
-fn linkage(cx: &mut Cx, f: Fn, l: Linkage) -> Linkage with Alloc, Panic, Refuse {
+fn linkage(cx: &mut Cx, f: Fn, l: Linkage) -> Linkage with Refusing {
     let hir::Item::Extern(x) = item_at(cx, f.order) else { return l };
-    let row = cx.hir.externs[usize::from(x)].row;
+    let d = cx.hir.externs[usize::from(x)];
+    let row = d.row;
+    // Either is an assertion of the program's (R-NoAmbient clause 1).
+    if row.is_some() || d.link.is_some() && !(d.link is Some(Linked::Static { .. })) {
+        cx.gate_unsafe(cx.named_at(d.sig.name, d.sig.at), "an extern's declared row")
+    };
     let out: Buf<RowAtom> = Buf::new();
     if let Some(ps) = row {
         for i in 0..ps.count() {

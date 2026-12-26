@@ -27,19 +27,15 @@ use elab::trait_call::{arguments, required, requires};
 use elab::types::{CapParam, EffectId, FnTy, NO_TYS, Region, Ty, TyId, UNIT};
 use elab::uses;
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 use table::{List, Span, put, rows};
 
-pub fn literal(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn literal(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with Refusing {
     if installs(cx, c) { return cx.nothing() };
     made(cx, c, want)
 }
 
-fn shared_names(cx: &mut Cx, c: hir::Closure) with Alloc, Panic, Refuse {
+fn shared_names(cx: &mut Cx, c: hir::Closure) with Refusing {
     let Expr::Block(b) = cx.hir.get(c.body) else { return };
     let seen: Buf<Name> = Buf::new();
     for &(q, _) in rows(&cx.hir.binders, c.params) { seen.push(binder(cx, q)) };
@@ -65,7 +61,7 @@ pub fn bound_twice(cx: &mut Cx, seen: Buf<Name>, b: hir::Block) with Alloc, Pani
 }
 
 // Tells of `|x| with H { … }` with `H` a handler: the `with` after a closure's parameters is its row.
-fn installs(cx: &mut Cx, c: hir::Closure) -> Bool with Alloc, Panic, Refuse {
+fn installs(cx: &mut Cx, c: hir::Closure) -> Bool with Refusing {
     let Some(atoms) = c.row else { return false };
     if atoms.len != 1 || !(cx.hir.get(c.body) is Expr::Block(_)) { return false };
     let a = rows(&cx.hir.atoms, atoms)[0];
@@ -91,7 +87,7 @@ fn installs(cx: &mut Cx, c: hir::Closure) -> Bool with Alloc, Panic, Refuse {
     true
 }
 
-fn made(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+fn made(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with Refusing {
     shared_names(cx, c);
     if let Some(b) = bound(cx, want) { return capture::closure(cx, c, b, want) };
     let expected = match wanted_form(cx, want) {
@@ -188,11 +184,7 @@ fn made(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with Alloc, 
 // over the locals it saw where it was written. Its captures are those locals and no copies, and
 // where it would perform on another capability than at its `let` the use is refused (`same_caps`), so
 // it means the same at each.
-pub fn passed(cx: &mut Cx, n: Name, want: Option<TyId>) -> Option<NodeId> with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn passed(cx: &mut Cx, n: Name, want: Option<TyId>) -> Option<NodeId> with Refusing {
     let i = cx.local_at(n)?;
     let c = cx.here.locals[i].closure?;
     let _ = bound(cx, want)?;
@@ -222,11 +214,7 @@ pub fn passed(cx: &mut Cx, n: Name, want: Option<TyId>) -> Option<NodeId> with
 
 // A call of `c`, bound to `n` at `i`, in the body of a closure passed for an `Fn` bound: its literal,
 // of type `ty`.
-pub fn called(cx: &mut Cx, n: Name, c: NamedClosure, i: usize, ty: TyId) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn called(cx: &mut Cx, n: Name, c: NamedClosure, i: usize, ty: TyId) -> NodeId with Refusing {
     let at = cx.hir.site;
     let (told, from) = (cx.faults.len(), cx.core.mark().nodes);
     let out = again(cx, c, i, Some(ty));
@@ -280,11 +268,7 @@ fn same_caps(cx: &mut Cx, n: Name, c: NamedClosure, here: &[Bound], used: Str, a
 }
 
 // The literal of `c`, bound to the local at `i`, lowered again.
-fn again(cx: &mut Cx, c: NamedClosure, i: usize, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn again(cx: &mut Cx, c: NamedClosure, i: usize, want: Option<TyId>) -> NodeId with Refusing {
     let was = cx.see_as(c, i);
     let n = expr(cx, c.literal, want);
     cx.see(was);
@@ -337,7 +321,7 @@ fn regions(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> List<Name> with All
 }
 
 // The capabilities a closure's body has: its row's, else its expected type's.
-fn given(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> Buf<CapParam> with Alloc, Panic, Refuse {
+fn given(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> Buf<CapParam> with Refusing {
     if let Some(atoms) = c.row {
         if atoms.len != 0 {
             let b = Binders::new(Site::Closure);
@@ -368,7 +352,7 @@ fn bind_row(cx: &mut Cx, row: &Buf<CapParam>) -> Buf<CapParam> with Alloc, Panic
 }
 
 // The `move(…)` list, its guards lowered where the literal is.
-fn moves(cx: &mut Cx, ms: Span<hir::Moved>) -> Span<core::Moved> with Alloc, Panic, Refuse {
+fn moves(cx: &mut Cx, ms: Span<hir::Moved>) -> Span<core::Moved> with Refusing {
     let out: Buf<core::Moved> = Buf::new();
     for i in 0..ms.count() {
         let m = rows(&cx.hir.moves, ms)[i];
@@ -380,7 +364,7 @@ fn moves(cx: &mut Cx, ms: Span<hir::Moved>) -> Span<core::Moved> with Alloc, Pan
 }
 
 // A guard's block, whose moves are on no path but its own.
-pub fn guard(cx: &mut Cx, g: hir::Guard) -> Guard with Alloc, Panic, Refuse {
+pub fn guard(cx: &mut Cx, g: hir::Guard) -> Guard with Refusing {
     match g {
         hir::Guard::Block(b) => {
             let moved: Buf<Name> = Buf::from_slice(&cx.here.moved[..]);
@@ -410,19 +394,13 @@ pub fn owns(cx: &Cx, x: Name) -> Bool with Panic {
 }
 
 // `Box::new(|…| …)` where a boxed closure is expected.
-pub fn boxed(cx: &mut Cx, m: Mutability, c: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn boxed(cx: &mut Cx, m: Mutability, c: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     let Expr::Closure(c) = cx.hir.get(c) else { Panic.panic("`dyn` boxes a closure") };
     pack(cx, Some(m), c, want)
 }
 
 fn pack(cx: &mut Cx, m: Option<Mutability>, c: hir::Closure, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let (region, mutability, holds, f) = match wanted_form(cx, want) {
         Some(Ty::Dyn(r, m, h, f)) => (Some(cx.infer.region(r)), Some(m), h, Some(f)),
@@ -503,7 +481,7 @@ fn fitting(
     cx: &mut Cx,
     bounds: &Buf<CanonBound>,
     args: Span<ExprId>,
-) -> Option<Buf<CanonBound>> with Alloc, Panic, Refuse {
+) -> Option<Buf<CanonBound>> with Refusing {
     cx.tried(|cx: &mut Cx| {
         let ats: Buf<TyId> = Buf::new();
         for i in 0..args.count() {
@@ -584,7 +562,7 @@ fn chosen(
     p: Name,
     all: &Buf<CanonBound>,
     args: Span<ExprId>,
-) -> Option<CanonBound> with Alloc, Panic, Refuse {
+) -> Option<CanonBound> with Refusing {
     let n = args.count();
     let of: Buf<CanonBound> = Buf::new();
     for b in all { if cx.types.tys(b.args).len() == n + 1 { of.push(*b) } };
@@ -672,7 +650,7 @@ pub fn call(
     callee: ExprId,
     args: Span<ExprId>,
     want: Option<TyId>,
-) -> Option<NodeId> with Alloc, Panic, Refuse {
+) -> Option<NodeId> with Refusing {
     let (t, depth) = peeled(cx, cx.ty(n));
     let (site, given) = (cx.hir.site, args.count());
     if let Ty::Wrong = cx.types.get(t) { return Some(misused(cx, args)) };

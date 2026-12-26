@@ -35,7 +35,7 @@ use elab::types::{BOOL, BYTES, CHAR, EffectId, F64, INT, NEVER, NO_TYS, Region, 
 use elab::types::{U32, U64, U8, UNIT, USIZE, WRONG};
 use elab::view;
 use elab::view::{Shape, view_at};
-use refuse::{Refuse};
+use refuse::{Refuse, Refusing};
 use table::{List, Span, put, rows};
 use token::{FloatTy, IntTy};
 
@@ -65,11 +65,7 @@ impl Made {
     }
 
     // Lowers operand `e` where a `want` is taken; its type.
-    pub fn arg(&mut self, cx: &mut Cx, e: ExprId, want: Option<TyId>) -> TyId with
-        Alloc,
-        Panic,
-        Refuse,
-    {
+    pub fn arg(&mut self, cx: &mut Cx, e: ExprId, want: Option<TyId>) -> TyId with Refusing {
         let n = expr(cx, e, want);
         cx.expect(want, n);
         self.args.push(n);
@@ -77,14 +73,14 @@ impl Made {
     }
 
     // `arg`, of an operand the built-in reads in place.
-    pub fn at(&mut self, cx: &mut Cx, e: ExprId) -> NodeId with Alloc, Panic, Refuse {
+    pub fn at(&mut self, cx: &mut Cx, e: ExprId) -> NodeId with Refusing {
         let n = place::place(cx, e, Use::Read, None);
         self.args.push(n);
         n
     }
 
     // Operand `e` as the `&[u8]` or `&mut [u8]` a built-in takes: lowered on its own, then viewed.
-    pub fn view(&mut self, cx: &mut Cx, e: ExprId, m: Mutability) with Alloc, Panic, Refuse {
+    pub fn view(&mut self, cx: &mut Cx, e: ExprId, m: Mutability) with Refusing {
         let want = if m == Mutability::Mut { cx.types.view(m, U8) } else { BYTES };
         let n = expr(cx, e, None);
         let n = weaken(cx, want, Span::none(), n);
@@ -151,11 +147,7 @@ impl Made {
 
 // A call of `n`, a name that no local and no item in scope has: a form written as a call, a
 // built-in of the prelude, an op of a capability in scope.
-pub fn bare(cx: &mut Cx, n: Name, c: hir::Call, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn bare(cx: &mut Cx, n: Name, c: hir::Call, want: Option<TyId>) -> NodeId with Refusing {
     let plain = c.targs.is_none() && c.caps.is_none() && c.args.len == 1;
     if n == EVENT && plain { return traced(cx, cx.hir.nth(c.args, 0), want) };
     if n == ABORT && plain {
@@ -209,7 +201,7 @@ fn is_op_first(cx: &Cx, n: Name, c: hir::Call) -> Bool with Panic {
 }
 
 // `event(x)`: a `Str`, or the bytes of a view, an array, a `Buf` or a `String`.
-fn traced(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+fn traced(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     if let Expr::Interp(_) = cx.hir.get(x) {
         // No sink has formatted it: the call that makes its text is named.
         expr(cx, x, None);
@@ -243,7 +235,7 @@ pub fn of_type(
     m: Name,
     c: hir::Call,
     want: Option<TyId>,
-) -> Option<NodeId> with Alloc, Panic, Refuse {
+) -> Option<NodeId> with Refusing {
     let to = number(cx, of);
     let name: Buf<u8> = Buf::from_slice(cx.names.text(m));
     let char = of == CHAR_NAME;
@@ -308,7 +300,7 @@ pub fn call(
     caps: Option<Span<hir::Cap>>,
     args: Span<ExprId>,
     want: Option<TyId>,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let ts = targs.map(|ts| {
         let out: Buf<TyId> = Buf::new();
         for i in 0..ts.count() { out.push(written(cx, rows(&cx.hir.type_lists, ts)[i])) };
@@ -325,7 +317,7 @@ pub fn made(
     caps: Option<Span<hir::Cap>>,
     args: Span<ExprId>,
     want: Option<TyId>,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     if o is Op::Replace && targs.is_none() && caps.is_none() {
         if let Some(e) = view::replaced(cx, cx.hir.nth(args, 0), cx.hir.nth(args, 1)) {
             return expr(cx, e, want)
@@ -412,9 +404,7 @@ fn bits_sig(b: Bits) -> Sig {
 }
 
 fn float(cx: &mut Cx, m: &mut Made, f: Float, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let s = match f {
         Add | Sub | Mul | Div | Rem | Min | Max => alike(2, Ret::Same),
@@ -440,9 +430,7 @@ fn float(cx: &mut Cx, m: &mut Made, f: Float, es: &[ExprId], want: Option<TyId>)
 }
 
 fn by_sig(cx: &mut Cx, m: &mut Made, s: Sig, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let want = match s.ret {
         Ret::Same => want,
@@ -499,9 +487,7 @@ pub fn given(cx: &mut Cx, n: Name, args: List<TyId>) -> TyId with Alloc, Panic {
 
 // The operands of built-in `o`, lowered into `m`, and its result's type.
 fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     match o {
         Op::Arith(a) => {
@@ -614,9 +600,7 @@ fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>)
 
 // What an allocation in the region its first operand owns is of; that region and that type.
 pub fn placed(cx: &mut Cx, m: &mut Made, es: &[ExprId], want: Option<TyId>) -> (Region, TyId) with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let owner = m.at(cx, es[0]);
     let r = owner_region(cx, owner);
@@ -640,7 +624,7 @@ fn generational(
     g: Generational,
     es: &[ExprId],
     want: Option<TyId>,
-) -> TyId with Alloc, Panic, Refuse {
+) -> TyId with Refusing {
     match g {
         New => {
             let (r, t) = placed(cx, m, es, want);
@@ -672,11 +656,7 @@ fn generational(
     }
 }
 
-fn owner(cx: &mut Cx, m: &mut Made, c: RegionClass, es: &[ExprId]) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn owner(cx: &mut Cx, m: &mut Made, c: RegionClass, es: &[ExprId]) -> TyId with Refusing {
     m.backed(cx);
     for &e in es {
         m.arg(cx, e, None);
@@ -707,9 +687,7 @@ fn generation(cx: &Cx, t: TyId) -> TyId with Panic, Refuse {
 
 // `rc(v)`, `arc(v)`: the cell is in the region of its `Alloc`, which the region expected picks.
 fn counted(cx: &mut Cx, m: &mut Made, c: Count, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let (held, at) = match wanted_form(cx, want) {
         Some(Ty::Rc(_, r, t)) => (Some(t), Some(cx.infer.region(r))),
@@ -734,7 +712,7 @@ fn counted(cx: &mut Cx, m: &mut Made, c: Count, es: &[ExprId], want: Option<TyId
 }
 
 // An operand of `swap`: an element's borrow is bound first, for Core W to read a local there.
-fn swapped(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
+fn swapped(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Refusing {
     let n = place::place(cx, e, Use::Read, None);
     if let Expr::Borrow(Mutability::Mut, x) = cx.hir.get(e) {
         if let Expr::Index(_, Index::At(_)) = cx.hir.get(x) { n = cx.hoist(n) }
@@ -745,9 +723,7 @@ fn swapped(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refu
 
 // `from<S, D>(x)` and the other conversions, whose types the call may write as `D` alone.
 fn convert(cx: &mut Cx, m: &mut Made, c: Convert, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let both = m.targs.len() == 2;
     let from = if both { m.targs[0] } else { cx.asked_ty() };
@@ -765,9 +741,7 @@ fn convert(cx: &mut Cx, m: &mut Made, c: Convert, es: &[ExprId], want: Option<Ty
 
 // `load_le::<T>(b, at)` and its kind: `T` is written, a store's operand's or the type expected.
 fn word(cx: &mut Cx, m: &mut Made, w: Word, es: &[ExprId], want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let stores = w is Word::StoreLe | Word::StoreBe;
     let t = if let Some(t) = m.first() { t } else { cx.asked_ty() };
@@ -800,11 +774,7 @@ enum Byte: forget copy {
 }
 
 // The built-ins over bytes and text; those that index trap.
-fn bytes(cx: &mut Cx, m: &mut Made, v: builtin::View, es: &[ExprId]) -> TyId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn bytes(cx: &mut Cx, m: &mut Made, v: builtin::View, es: &[ExprId]) -> TyId with Refusing {
     let (first, second, third, traps) = match v {
         Len | Get | AlignOffset => (Byte::View, Byte::Index, Byte::Index, false),
         At | Slice => (Byte::View, Byte::Index, Byte::Index, true),
@@ -1030,9 +1000,7 @@ fn on_float(m: &[u8]) -> Option<Float> {
 
 // `x.m(…)`, a built-in on `x`'s type `t`, `recv` being `x` as `receiver` says it is passed.
 pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let (of, _) = method_of(cx, t, cx.names.text(m.name)).expect("the caller asked `receiver`");
     let args: Buf<ExprId> = Buf::new();

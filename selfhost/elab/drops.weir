@@ -30,7 +30,7 @@ use elab::show;
 use elab::types::{CapParam, EffectId, INT, NEVER, NO_BOUND, NO_TYS, Ty, TyId, UNIT};
 use elab::walk::{Part, under};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{List, Span, put, rows};
 
 // What is in scope where a body starts.
@@ -57,13 +57,13 @@ fn scope(params: Span<Param>, caps: List<CapParam>) -> Scope {
 
 // Puts the ends of their values in the bodies of `items`, each a whole and settled one that is in
 // its item's row.
-pub fn all(cx: &mut Cx, items: &Buf<Item>) with Alloc, Panic, Refuse, Lose {
+pub fn all(cx: &mut Cx, items: &Buf<Item>) with Refusing, Lose {
     leave::find(cx, items);
     ends(cx, items)
 }
 
 // `all`, once the handlers of the program that end late are found.
-pub fn ends(cx: &mut Cx, items: &[Item]) with Alloc, Panic, Refuse, Lose {
+pub fn ends(cx: &mut Cx, items: &[Item]) with Refusing, Lose {
     for &i in items {
         poll();
         if cx.prog.is_lost(i) || cx.prog.is_absent(i) { continue };
@@ -85,7 +85,7 @@ pub fn ends(cx: &mut Cx, items: &[Item]) with Alloc, Panic, Refuse, Lose {
     }
 }
 
-fn item(cx: &mut Cx, i: Item, unit: Name) with Alloc, Panic, Refuse {
+fn item(cx: &mut Cx, i: Item, unit: Name) with Refusing {
     match i {
         Item::Fn(f) => {
             let r = cx.prog.fn_of(f);
@@ -191,7 +191,7 @@ fn cont(cx: &mut Cx, h: Handler, c: Clause) -> TyId with Alloc, Panic {
 }
 
 // Puts the ends of its values in body `b`.
-fn insert(cx: &mut Cx, b: BlockId, s: Scope) with Alloc, Panic, Refuse {
+fn insert(cx: &mut Cx, b: BlockId, s: Scope) with Refusing {
     order(cx, s.caps, b);
     let p = Ends::new(Some(b));
     row(cx, &mut p, s.caps, s.root);
@@ -396,11 +396,7 @@ fn consumed(p: &Ends, i: usize) -> Bool with Panic {
     p.slots[i].consumer.is_some() && !p.in_unsafe
 }
 
-fn block(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn block(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace) with Refusing {
     let l = p.open();
     if let Some((at, params)) = p.answering {
         if at.0 == b.0 {
@@ -417,11 +413,7 @@ fn block(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace) wit
 }
 
 // Block `b` in the innermost scope.
-fn block_here(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn block_here(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace) with Refusing {
     let was = cx.core.block_of(b);
     let out: Buf<Stmt> = Buf::new();
     for k in 0..was.stmts.count() {
@@ -525,9 +517,7 @@ fn append(cx: &mut Cx, p: &mut Ends, b: BlockId, ends: &Buf<usize>) with Alloc, 
 // `n`, a statement or a tail of the innermost block, or what is left of `of`, one, which a guard may
 // wrap.
 fn guarded(cx: &mut Cx, p: &mut Ends, n: NodeId, of: NodeId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let (s, moves) = (open_site(cx, p, t, true), t.moves.len());
     visit(cx, p, n, f, t);
@@ -547,7 +537,7 @@ fn statement(
     f: &mut Flow,
     t: &mut Trace,
     out: &mut Buf<Stmt>,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let around = cx.beside(n);
     stated(cx, p, n, f, t, out);
     cx.core.site = around
@@ -560,7 +550,7 @@ fn stated(
     f: &mut Flow,
     t: &mut Trace,
     out: &mut Buf<Stmt>,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     if let Node::Assign(to, v) = cx.core.get(n) {
         if overwrites(cx, p, to, f) { return overwrite(cx, p, n, to, v, f, t, out) };
         if let Some(i) = holds(cx, p, to, f) {
@@ -691,7 +681,7 @@ fn overwrite(
     f: &mut Flow,
     t: &mut Trace,
     out: &mut Buf<Stmt>,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     passed(cx, p, to);
     if p.in_unsafe {
         cx.fault(
@@ -727,31 +717,19 @@ fn overwrite(
 }
 
 // An operand: what follows it is not reached when it has type `!`.
-fn value(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn value(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with Refusing {
     visit(cx, p, n, f, t);
     note(cx, n, f)
 }
 
 // `value`, of what `n` is in takes at once: no move in it is in flight after it.
-fn taken(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn taken(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with Refusing {
     let moves = t.moves.len();
     value(cx, p, n, f, t);
     f.settle(moves)
 }
 
-fn values(cx: &mut Cx, p: &mut Ends, ns: Span<NodeId>, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn values(cx: &mut Cx, p: &mut Ends, ns: Span<NodeId>, f: &mut Flow, t: &mut Trace) with Refusing {
     for k in 0..ns.count() {
         let n = cx.core.nth(ns, k);
         value(cx, p, n, f, t)
@@ -767,7 +745,7 @@ fn call(
     targets: &[Target],
     f: &mut Flow,
     t: &mut Trace,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let (s, moves) = (open_call(cx, p, t, targets), t.moves.len());
     for &a in args { value(cx, p, a, f, t) };
     point(cx, p, t, f, targets, &s);
@@ -893,11 +871,7 @@ fn stays(cx: &Cx, p: &mut Ends, n: NodeId) -> Bool with Alloc, Panic {
 }
 
 // A place that is named, not moved.
-fn named(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn named(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with Refusing {
     match cx.core.get(n) {
         Node::Var(_) => (),
         Node::Field(b, _) | Node::Deref(b, _) => {
@@ -915,7 +889,7 @@ pub fn block_of_value(
     f: &mut Flow,
     t: &mut Trace,
     s: Sig,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let i = p.next_with;
     p.next_with += 1;
     p.caps.push(Sig { name: s.name, target: Target::With(i), effect: s.effect, by: s.by });
@@ -925,21 +899,13 @@ pub fn block_of_value(
     p.caps.pop();
 }
 
-fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with Refusing {
     let around = cx.beside(n);
     walked(cx, p, n, f, t);
     cx.core.site = around
 }
 
-fn walked(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn walked(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with Refusing {
     if bound(cx, p, n) { return walked(cx, p, n, f, t) };
     t.at = n;
     match cx.core.get(n) {
@@ -1379,7 +1345,7 @@ fn arm(
     on: TyId,
     f: &mut Flow,
     t: &mut Trace,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let a = cx.core.arms[at];
     let bs: Buf<(Name, TyId)> = Buf::new();
     for j in 0..a.pats.count() {
@@ -1411,7 +1377,7 @@ fn body(
     bs: &Buf<(Name, TyId)>,
     f: &mut Flow,
     t: &mut Trace,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let l = p.open();
     for &(x, ty) in bs {
         let i = p.declare(cx, x, ty);
@@ -1467,7 +1433,7 @@ fn counted(
     b: BlockId,
     f: &mut Flow,
     t: &mut Trace,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let (outer, since) = (p.slots.len(), t.changed.len());
     p.loops.push(Loop { label, depth: p.scopes.len(), breaks: Buf::new(), continues: Buf::new() });
     let g = f.copy();
@@ -1502,7 +1468,7 @@ pub fn exit(
     error: Bool,
     f: &mut Flow,
     t: &mut Trace,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     if let Some(x) = v { taken(cx, p, x, f, t) };
     if f.dead { return };
     let form = cx.core.get(n);
@@ -1622,11 +1588,7 @@ pub fn consume(
 
 // A closure's body: what it moves is moved where it is written, as its value carries it. Each of
 // its `move(…)` list is a slot of its own, with a guard for a task cancelled before it starts.
-fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) with Refusing {
     let (whole, moves) = (t.at, t.moves.len());
     let given: Buf<Option<TyId>> = Buf::new();
     for j in 0..k.moves.count() {

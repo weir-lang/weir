@@ -27,7 +27,7 @@ use elab::testing::{around, choose, emit, lent_local, may_open, under, value};
 use elab::types::{BOOL, Ty, TyId};
 use elab::uses;
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{Span, put, rows};
 
 // A field of a part of a `&mut` slice, borrowed through the local its arm holds that part in.
@@ -74,7 +74,7 @@ fn stays(cx: &mut Cx, e: &Emit, o: OccId, f: Name, at: Place) -> NodeId with All
 
 // The value at `o` for a name at `at`: its local, or built again from the parts that hold it, or
 // borrowed.
-fn materialize(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Alloc, Panic, Refuse {
+fn materialize(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Refusing {
     let h = e.get(o);
     if let Some((x, _)) = h.lazy { return expr(cx, x, None) };
     let lent = e.lent(o);
@@ -94,7 +94,7 @@ fn materialize(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Alloc,
     cx.mk(Node::Var(h.local.expect("a value not tested is in a local")), h.ty)
 }
 
-fn rebuild(cx: &mut Cx, e: &Emit, r: Rebuild, at: Place) -> NodeId with Alloc, Panic, Refuse {
+fn rebuild(cx: &mut Cx, e: &Emit, r: Rebuild, at: Place) -> NodeId with Refusing {
     let ty = cx.types.of(Ty::Named(r.data, r.home, r.targs));
     let parts: Buf<NodeId> = Buf::new();
     for k in 0..r.parts.count() { parts.push(materialize(cx, e, rows(&e.parts, r.parts)[k], at)) };
@@ -213,11 +213,7 @@ fn block_leaves(cx: &Cx, b: BlockId) -> Bool with Panic {
 }
 
 // An arm reached: its names bound, then its body.
-pub fn leaf(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn leaf(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) -> NodeId with Refusing {
     let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern);
     let site = cx.stands_at(at);
     cx.here.moved.truncate(e.moved);
@@ -279,7 +275,7 @@ pub fn leaf(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) -> NodeId with
 }
 
 // Binds `b`, unless the test above bound its position by that name; its type.
-fn bind(cx: &mut Cx, e: &mut Emit, b: Bound) -> TyId with Alloc, Panic, Refuse {
+fn bind(cx: &mut Cx, e: &mut Emit, b: Bound) -> TyId with Refusing {
     if let Some(l) = cx.local(b.by.name) {
         if e.get(b.at).local == Some(l.core) || e.hoisted.contains(&l.core) {
             cx.hold(l.name, l.core, l.ty);
@@ -300,7 +296,7 @@ fn bind(cx: &mut Cx, e: &mut Emit, b: Bound) -> TyId with Alloc, Panic, Refuse {
 // A struct with glue taken apart on the way to an arm that moves none of its parts is built again,
 // for the arm's end to drop it, glue and all. One that moves a part names each that may own
 // something: what `_` leaves would be dropped where nothing says so.
-fn keep_glue(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) with Alloc, Panic, Refuse {
+fn keep_glue(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) with Refusing {
     if e.apart.is_empty() { return };
     let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern);
     let whole: Buf<OccId> = Buf::new();
@@ -342,7 +338,7 @@ fn left_out(cx: &mut Cx, e: &mut Emit, o: OccId, bs: Span<Bound>, at: Place) wit
 
 // What a guard sees where an arm would move or borrow for writing: a shared borrow. `at` is the name
 // it is for.
-fn seen_by_guard(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Alloc, Panic, Refuse {
+fn seen_by_guard(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Refusing {
     let h = e.get(o);
     if let Some((_, x)) = h.lazy { return expr(cx, x, None) };
     match e.lent(o) {
@@ -374,7 +370,7 @@ pub fn guard(
     bs: Span<Bound>,
     tests: Span<(OccId, ResolvedId)>,
     rest: TreeId,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let a = rows(&cx.hir.arms, e.arms)[usize::from(arm)];
     let test = a.guard.expect("a guarded arm has a guard");
     let site = cx.stands_at(cx.hir.pat_place(a.pattern));

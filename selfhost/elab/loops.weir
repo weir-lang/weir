@@ -26,7 +26,7 @@ use elab::uses::{binders};
 use elab::view;
 use elab::view::{Shape, lent, std_call, view_of};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{Span, put, rows};
 use token::{IntTy};
 
@@ -76,7 +76,7 @@ fn after(cx: &mut Cx, s: Stmt, b: Block) -> Block with Alloc, Panic {
 }
 
 // `{ stmts; tail }`, lowered.
-fn lowered(cx: &mut Cx, stmts: &[Stmt], tail: Expr) -> NodeId with Alloc, Panic, Refuse {
+fn lowered(cx: &mut Cx, stmts: &[Stmt], tail: Expr) -> NodeId with Refusing {
     let t = row(cx, tail);
     let b = block(cx, stmts, Some(t));
     let b = row(cx, Expr::Block(b));
@@ -111,7 +111,7 @@ fn is_state(cx: &Cx, e: ExprId) -> Bool with Panic {
 }
 
 // Whether no fact names what the path `e` holds.
-fn is_nameless(cx: &mut Cx, e: ExprId) -> Bool with Alloc, Panic, Refuse {
+fn is_nameless(cx: &mut Cx, e: ExprId) -> Bool with Refusing {
     is_state(cx, e) || view::boxed(cx, e)
 }
 
@@ -138,7 +138,7 @@ struct Held: forget copy {
 }
 
 // The source `&place[lo..hi]`, `place` a path of a state's, where no `Panic` checks the range.
-fn state_range(cx: &mut Cx, e: ExprId) -> Option<Held> with Alloc, Panic, Refuse {
+fn state_range(cx: &mut Cx, e: ExprId) -> Option<Held> with Refusing {
     let Expr::Borrow(m, range) = cx.hir.get(e) else { return None };
     let Expr::Index(place, at) = cx.hir.get(range) else { return None };
     if at is Index::At(_) || !is_state(cx, place) || panic_cap(cx).is_some() { return None };
@@ -158,7 +158,7 @@ pub fn each(
     pattern: hir::PatId,
     over: ExprId,
     body: Block,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let (var, body) = match cx.hir.pat_of(pattern) {
         hir::Pat::Bind(n) => (n, body),
         hir::Pat::Wild => (WILD, body),
@@ -246,7 +246,7 @@ pub fn each(
 }
 
 // Tells of a loop over the array `place` by value, whose elements are not known to be `copy`.
-fn by_value(cx: &mut Cx, place: ExprId) -> NodeId with Alloc, Panic, Refuse {
+fn by_value(cx: &mut Cx, place: ExprId) -> NodeId with Refusing {
     if view::open_elem(cx, place) {
         return cx.wrong(
             Rule::Type,
@@ -260,7 +260,7 @@ fn by_value(cx: &mut Cx, place: ExprId) -> NodeId with Alloc, Panic, Refuse {
 }
 
 // `for x in r`, `r` a range held in a value: `for x in r.start..r.end`, `r` read once.
-fn through_range(cx: &mut Cx, e: Each, inclusive: Bool) -> NodeId with Alloc, Panic, Refuse {
+fn through_range(cx: &mut Cx, e: Each, inclusive: Bool) -> NodeId with Refusing {
     if !cx.hir.is_path(e.source) {
         let c = cx.temp_name(Fresh::Over);
         let s = Stmt::Let(c, None, e.source);
@@ -274,7 +274,7 @@ fn through_range(cx: &mut Cx, e: Each, inclusive: Bool) -> NodeId with Alloc, Pa
 }
 
 // `{ s; the loop e }`.
-fn again(cx: &mut Cx, s: Stmt, e: Each) -> NodeId with Alloc, Panic, Refuse {
+fn again(cx: &mut Cx, s: Stmt, e: Each) -> NodeId with Refusing {
     let pattern = binder(cx, e.var, e.at);
     lowered(cx, &[s], Expr::For { label: e.label, pattern, source: e.source, body: e.body })
 }
@@ -298,11 +298,7 @@ fn step(cx: &mut Cx, item: ExprId, e: Each) -> ExprId with Alloc, Panic {
 
 // A loop over what is no view: by index where the type has `len` and `get`, else by `next`, of its
 // own `iter()` where a borrow of one that has it is looped over.
-fn pulled(cx: &mut Cx, e: Each, on: ExprId, borrowed: Option<Mutability>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn pulled(cx: &mut Cx, e: Each, on: ExprId, borrowed: Option<Mutability>) -> NodeId with Refusing {
     let source = e.source;
     if let Some(m) = borrowed {
         let h = head_of(cx, on);
@@ -347,7 +343,7 @@ fn pulled(cx: &mut Cx, e: Each, on: ExprId, borrowed: Option<Mutability>) -> Nod
 }
 
 // `{ let __itN = source; loop { match __itN.next() { … } } }`.
-fn pull(cx: &mut Cx, e: Each, source: ExprId) -> NodeId with Alloc, Panic, Refuse {
+fn pull(cx: &mut Cx, e: Each, source: ExprId) -> NodeId with Refusing {
     let it = cx.temp_name(Fresh::Iter);
     let recv = name(cx, it);
     let item = method(cx, recv, "next", &[recv; 0]);
@@ -357,7 +353,7 @@ fn pull(cx: &mut Cx, e: Each, source: ExprId) -> NodeId with Alloc, Panic, Refus
 }
 
 // What the type of `x` finds its methods by, past every borrow.
-fn head_of(cx: &mut Cx, x: ExprId) -> Option<Head> with Alloc, Panic, Refuse {
+fn head_of(cx: &mut Cx, x: ExprId) -> Option<Head> with Refusing {
     cx.tried(|cx: &mut Cx| {
         let n = place::place(cx, x, Use::Read, None);
         let ty = cx.infer.resolve(&mut cx.types, cx.ty(n));
@@ -387,7 +383,7 @@ fn lends(cx: &mut Cx, h: Option<Head>, m: Str, by: Mutability) -> Bool with Allo
 
 // `for x in s.chunks_exact(n)`: a view's `n` elements at a time. For a literal `n` the loop is
 // written out, so that `n <= x.len()` is a fact of its body; any other is std's iterator.
-fn chunked(cx: &mut Cx, e: Each, recv: ExprId, n: ExprId) -> NodeId with Alloc, Panic, Refuse {
+fn chunked(cx: &mut Cx, e: Each, recv: ExprId, n: ExprId) -> NodeId with Refusing {
     let v = view_of(cx, recv);
     if !v.is_array() && !v.is_view() {
         return cx.wrong_at(
@@ -489,7 +485,7 @@ pub fn lockstep(
     label: Option<Name>,
     inputs: Span<hir::Input>,
     body: Block,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     if bound_twice(cx, inputs) { return cx.nothing() };
     if let Some(k) = lone_iterator(cx, inputs) { return numbered(cx, label, inputs, body, k) };
     let n = cx.numbered();
@@ -650,7 +646,7 @@ fn open_item(cx: &mut Cx, p: hir::PatId, x: ExprId) -> Stmt with Alloc, Panic {
 }
 
 // The one source that is no counter, where it is a range or a `for` pulls its items.
-fn lone_iterator(cx: &mut Cx, inputs: Span<hir::Input>) -> Option<u32> with Alloc, Panic, Refuse {
+fn lone_iterator(cx: &mut Cx, inputs: Span<hir::Input>) -> Option<u32> with Refusing {
     let of: Option<u32> = None;
     for s in rows(&cx.hir.inputs, inputs), k in 0u32.. {
         if s.source is Source::From(_) { continue };
@@ -671,7 +667,7 @@ fn numbered(
     inputs: Span<hir::Input>,
     body: Block,
     at: u32,
-) -> NodeId with Alloc, Panic, Refuse {
+) -> NodeId with Refusing {
     let b = cx.numbered();
     let count = cx.names.fresh(Fresh::Zip, b);
     let panic = panic_cap(cx);
@@ -756,7 +752,7 @@ fn counter(
     at: ExprId,
     panic: Option<Cap>,
     lets: &mut Buf<Stmt>,
-) -> Option<ExprId> with Alloc, Panic, Refuse {
+) -> Option<ExprId> with Refusing {
     let (zero, to) = match cx.hir.get(lo) {
         Expr::Int(n, to) => (n == 0, to.map(|t| Ty::Fixed(t))),
         _ => (false, Some(peek(cx, lo))),

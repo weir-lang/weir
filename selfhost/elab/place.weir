@@ -34,7 +34,7 @@ use elab::trait_call;
 use elab::uses;
 use elab::view;
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{List, Span, put, rows};
 
 // How a place is used, which an index step on its path takes its container for.
@@ -52,7 +52,7 @@ pub fn exclusive(u: Use) -> Bool {
 }
 
 // A name as a value.
-pub fn name(cx: &mut Cx, n: Name, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+pub fn name(cx: &mut Cx, n: Name, want: Option<TyId>) -> NodeId with Refusing {
     let n = if n == SELF { SELF_PARAM } else { n };
     if let Some(l) = cx.local(n) {
         if let Ty::Owner(_, _) = cx.form_of(l.ty) { cx.here.moved.push(l.core) };
@@ -160,9 +160,7 @@ pub fn shadowed(cx: &mut Cx, n: Name, found: Option<Item>, want: TyId) -> Option
 
 // The variant `n` of the enum expected, written `of::n` or alone, which no name in scope is.
 fn expected(cx: &mut Cx, of: Option<Name>, n: Name, want: Option<TyId>) -> Option<NodeId> with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let form = cx.form_of(want?);
     while let Ty::Borrow(_, t, _) = form { form = cx.form_of(t) };
@@ -209,7 +207,7 @@ pub fn own_variant(cx: &Cx, p: Path) -> Option<(DataId, u32)> with Panic {
 }
 
 // A path as a value.
-pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Refusing {
     let segs = rows(&cx.hir.names, p.segs);
     let n = segs[segs.len() - 1];
     let of_self = segs.len() == 2 && segs[0] == SELF_TY;
@@ -271,7 +269,7 @@ pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Alloc, Pani
     cx.nothing()
 }
 
-pub fn constant(cx: &mut Cx, c: ConstId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+pub fn constant(cx: &mut Cx, c: ConstId, want: Option<TyId>) -> NodeId with Refusing {
     let ty = cx.prog.const_of(c).ty;
     if let Some((d, i)) = empty_variant(cx, c) {
         cx.here.matched.push(c);
@@ -303,11 +301,7 @@ fn empty_variant(cx: &mut Cx, c: ConstId) -> Option<(DataId, u32)> with Alloc, P
 }
 
 // `e` as a place under `u`; an expression that is none is lowered as a value.
-pub fn place(cx: &mut Cx, e: ExprId, u: Use, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn place(cx: &mut Cx, e: ExprId, u: Use, want: Option<TyId>) -> NodeId with Refusing {
     let moved = cx.here.moved.len();
     let around = replace(&mut cx.core.site, Some(e));
     let n = match cx.hir.get(e) {
@@ -330,7 +324,7 @@ pub fn target(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
     cx.types.pointee(cx.infer.shallow(&cx.types, t))
 }
 
-fn deref(cx: &mut Cx, x: ExprId, u: Use, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+fn deref(cx: &mut Cx, x: ExprId, u: Use, want: Option<TyId>) -> NodeId with Refusing {
     let through = view::through(cx, x, u);
     let n = place(cx, x, through, None);
     let n = if let Ty::Gen(_, t) = cx.form(n) {
@@ -364,11 +358,7 @@ fn trapping(cx: &mut Cx, o: Op, args: &[NodeId], ty: TyId) -> NodeId with Alloc,
 }
 
 // `b.f`.
-fn field(cx: &mut Cx, b: ExprId, f: Name, u: Use, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn field(cx: &mut Cx, b: ExprId, f: Name, u: Use, want: Option<TyId>) -> NodeId with Refusing {
     if let Some(n) = reflect::query(cx, b, f, want) { return n };
     if let Some(n) = state(cx, b, f) { return cx.expect(want, n) };
     let base = base(cx, b, u);
@@ -394,7 +384,7 @@ fn state(cx: &mut Cx, b: ExprId, f: Name) -> Option<NodeId> with Alloc, Panic {
 
 // The base of a field access: an element in place, a checked generation's node, else a place; a
 // reference that is no place is bound first.
-pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse {
+pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Refusing {
     if let Expr::Index(x, _) = cx.hir.get(b) {
         let around = replace(&mut cx.core.site, Some(b));
         let n = view::elem(cx, b, x, u);
@@ -427,7 +417,7 @@ pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse 
 }
 
 // `n.f`, `n` written `b`, through every borrow, as Core W projects.
-fn project(cx: &mut Cx, n: NodeId, b: ExprId, f: Name) -> NodeId with Alloc, Panic, Refuse {
+fn project(cx: &mut Cx, n: NodeId, b: ExprId, f: Name) -> NodeId with Refusing {
     let at = naming::stepped(cx, b, f);
     let t = cx.infer.shallow(&cx.types, cx.ty(n));
     while let Some(u) = target(cx, t) { t = cx.infer.shallow(&cx.types, u) };
@@ -487,11 +477,7 @@ pub fn bind_types(cx: &Cx, b: &mut Binds, ps: Span<elab::prog::TParam>, args: Li
 }
 
 // `&x`, `&mut x`.
-pub fn borrow(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn borrow(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     if let Some(n) = view::borrow(cx, m, x, want) { return n };
     let inner = match elab::lower::wanted_form(cx, want) {
         // No value is a slice: where a view is wanted, what `x` makes is viewed.
@@ -524,7 +510,7 @@ pub fn derefs(cx: &mut Cx, n: NodeId, k: usize) -> NodeId with Alloc, Panic {
 
 // `(p, q) = v`: `{ let (__b1, __b2) = v; p = __b1; q = __b2; }`, `v` evaluated whole before the first
 // place is written.
-fn apart(cx: &mut Cx, places: Span<ExprId>, v: ExprId) -> NodeId with Alloc, Panic, Refuse {
+fn apart(cx: &mut Cx, places: Span<ExprId>, v: ExprId) -> NodeId with Refusing {
     let whole = cx.hir.site;
     let parts: Buf<PatId> = Buf::new();
     let stmts: Buf<hir::Stmt> = Buf::new();
@@ -550,11 +536,7 @@ fn apart(cx: &mut Cx, places: Span<ExprId>, v: ExprId) -> NodeId with Alloc, Pan
 }
 
 // `p = v`, `p op= v`: the latter is `p = p op v`.
-pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeId with Refusing {
     if let (Expr::Tuple(places), None) = (cx.hir.get(p), o) { return apart(cx, places, v) };
     if let Expr::Index(x, i) = cx.hir.get(p) { return view::assign(cx, o, x, i, v) };
     if let Some(n) = view::assign_field(cx, o, p, v) { return n };
@@ -607,11 +589,7 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
 
 // `p op= v` whose place holds a call, `*at(&mut v, i) += x`: the value is bound, then the place
 // lowered, what its calls yield in temporaries, and the path that leaves is what is read.
-fn assign_once(cx: &mut Cx, o: hir::BinOp, p: ExprId, v: ExprId) -> NodeId with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn assign_once(cx: &mut Cx, o: hir::BinOp, p: ExprId, v: ExprId) -> NodeId with Refusing {
     let value = expr(cx, v, None);
     let value = cx.temporary(value);
     let to = place(cx, p, Use::Assign, None);

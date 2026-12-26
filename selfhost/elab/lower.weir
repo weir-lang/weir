@@ -31,11 +31,12 @@ use elab::sig_ty::{in_body};
 use elab::types::{BOOL, BYTES, CHAR, NEVER, STR, Ty, TyId, UNIT};
 use elab::uses;
 use elab::view;
-use refuse::{Refuse};
+use place::{Place};
+use refuse::{Refusing};
 use table::{Span, put, rows};
 use token::{IntTy};
 
-pub fn expr(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+pub fn expr(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     cx.deeper(1);
     let place = cx.hir.place(e);
     let around = replace(&mut cx.hir.site, place);
@@ -47,7 +48,7 @@ pub fn expr(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Pa
     n
 }
 
-fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     match cx.hir.get(e) {
         Expr::Unit => cx.mk(Node::Unit, UNIT),
         Expr::Bool(b) => cx.mk(Node::Bool(b), BOOL),
@@ -138,6 +139,9 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         },
         Expr::Within(l, b) => install::within(cx, l, b, want),
         Expr::Unsafe(b) => {
+            let at = cx.hir.site;
+            // The word alone.
+            cx.gate_unsafe(Place { hi: at.lo + 6, ..at }, "an `unsafe` block");
             let (b, ty) = block(cx, b, want);
             cx.mk(Node::Unsafe(b), ty)
         },
@@ -204,7 +208,7 @@ fn int(cx: &mut Cx, n: u64, suffix: Option<IntTy>, byte: Bool, want: Option<TyId
 }
 
 // `e` with temporaries of its own: an arm's body, a loop's test, a branch that is no block.
-pub fn scoped(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+pub fn scoped(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     let from = cx.here.stmts.len();
     let s = cx.begin();
     let n = expr(cx, e, want);
@@ -213,7 +217,7 @@ pub fn scoped(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, 
 }
 
 // `scoped` of an arm's body, or of what follows `??`, whose value is viewed where a view is wanted.
-pub fn arm(cx: &mut Cx, e: ExprId, want: TyId) -> NodeId with Alloc, Panic, Refuse {
+pub fn arm(cx: &mut Cx, e: ExprId, want: TyId) -> NodeId with Refusing {
     let from = cx.here.stmts.len();
     let s = cx.begin();
     let n = expr(cx, e, Some(want));
@@ -231,11 +235,7 @@ pub fn after(cx: &mut Cx, from: usize, n: NodeId) -> NodeId with Alloc, Panic {
 }
 
 // `e` alone as a block.
-pub fn as_block(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> (BlockId, TyId) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn as_block(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> (BlockId, TyId) with Refusing {
     if let Expr::Block(b) = cx.hir.get(e) { return block(cx, b, want) };
     let n = scoped(cx, e, want);
     let ty = cx.ty(n);
@@ -243,11 +243,7 @@ pub fn as_block(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> (BlockId, TyId) w
 }
 
 // A block in a scope of its own.
-pub fn block(cx: &mut Cx, b: hir::Block, want: Option<TyId>) -> (BlockId, TyId) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn block(cx: &mut Cx, b: hir::Block, want: Option<TyId>) -> (BlockId, TyId) with Refusing {
     let d = cx.open();
     let out = block_here(cx, b, want, false);
     cx.close(d);
@@ -259,16 +255,14 @@ pub fn block(cx: &mut Cx, b: hir::Block, want: Option<TyId>) -> (BlockId, TyId) 
 pub fn block_here(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) -> (
     BlockId,
     TyId,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let out = statements(cx, b, want, body);
     cx.core.place_block(out.0, hir::Extent { lo: b.open, hi: b.end });
     out
 }
 
 fn statements(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) -> (BlockId, TyId) with
-    Alloc,
-    Panic,
-    Refuse,
+    Refusing,
 {
     let from = cx.here.stmts.len();
     let leaves = false;
@@ -321,11 +315,7 @@ fn statements(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) -> (Bl
 }
 
 // `let name [: ty] = init;`, added to the block being lowered after its temporaries.
-pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with Refusing {
     let told = cx.faults.len();
     let (n, how, of) = if let Some(t) = ty {
         let w = written(cx, t);
@@ -355,7 +345,7 @@ pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with
 }
 
 // The value of a `let` of type `t`, its temporaries before it.
-fn wanted(cx: &mut Cx, t: TyId, init: ExprId) -> NodeId with Alloc, Panic, Refuse {
+fn wanted(cx: &mut Cx, t: TyId, init: ExprId) -> NodeId with Refusing {
     let s = cx.begin();
     let n = expr(cx, init, Some(t));
     let n = call::weaken(cx, t, Span::none(), n);
@@ -365,12 +355,12 @@ fn wanted(cx: &mut Cx, t: TyId, init: ExprId) -> NodeId with Alloc, Panic, Refus
 }
 
 // A type written in the body.
-pub fn written(cx: &mut Cx, t: hir::TypeId) -> TyId with Alloc, Panic, Refuse {
+pub fn written(cx: &mut Cx, t: hir::TypeId) -> TyId with Refusing {
     in_body(cx, t)
 }
 
 // An item's body: a function's, whose value is of type `ret`.
-pub fn body(cx: &mut Cx, b: hir::Block, ret: TyId) -> BlockId with Alloc, Panic, Refuse {
+pub fn body(cx: &mut Cx, b: hir::Block, ret: TyId) -> BlockId with Refusing {
     cx.here.ret = ret;
     let (out, ty) = block_here(cx, b, Some(ret), true);
     cx.unify(ret, ty);

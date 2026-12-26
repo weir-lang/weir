@@ -15,6 +15,7 @@ use elab::hir::{FileId, Hir, Path};
 use elab::name::{Name, Names, NONE, STD};
 use elab::prog::{Item, Prog};
 use elab::types::{DataId};
+use ast::{Evaluable};
 use table::{rows};
 
 pub struct Module: forget copy {
@@ -26,6 +27,8 @@ pub struct Module: forget copy {
     pub std: Bool,
     // Loaded for what the program writes, with no `use` of it needed, or by one so loaded.
     pub implied: Bool,
+    // Its path in its package, where that does not permit `unsafe` in it; else `NONE`.
+    pub denied: Name,
 }
 
 impl Module {
@@ -65,6 +68,9 @@ pub struct Scopes {
     aliases: HashMap<Key, u32>,
     // The packages a file's own depends on, by the name its manifest gives each.
     roots: HashMap<Key, Name>,
+    // Whether the committed interface of another package's module marks a function `const fn`, by the
+    // name it has in Core.
+    marks: HashMap<Name, Bool>,
 }
 
 impl Clone for Scopes = DeriveClone;
@@ -89,6 +95,32 @@ impl Scopes {
             enum_variants: HashMap::new(),
             aliases: HashMap::new(),
             roots: HashMap::new(),
+            marks: HashMap::new(),
+        }
+    }
+
+    // The committed interface `text` of another package's module says of its functions which a
+    // compile-time root elsewhere may run (docs/core.md R-Comptime clause 8).
+    pub fn commit(&mut self, names: &mut Names, text: &[u8]) with Alloc, Panic {
+        for l in text.lines() {
+            let rest = l.strip_prefix(b"pub ") ?? continue;
+            let marked = rest.starts_with(b"const fn ");
+            let rest = rest.strip_prefix(b"const ") ?? rest;
+            let rest = rest.strip_prefix(b"fn ") ?? continue;
+            let n = rest.iter().position(|c| *c is b'(' | b'[' | b'<') ?? continue;
+            self.marks.insert(names.of(&rest[..n]), marked);
+        }
+    }
+
+    // How the function of Core `core`, declared as `of`, stands to another package's compile-time
+    // code.
+    pub fn marked(&self, core: Name, of: Evaluable) -> Evaluable {
+        let Some(&marked) = self.marks.get(&core) else { return of };
+        match (marked, of.is_written()) {
+            (true, true) => Evaluable::Declared,
+            (true, false) => Evaluable::Withdrawn,
+            (false, true) => Evaluable::Unblessed,
+            (false, false) => Evaluable::Implied,
         }
     }
 

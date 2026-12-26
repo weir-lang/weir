@@ -1,7 +1,7 @@
 // The type grammar: type parameters and their bounds, names and paths, rows, types, limits, fact
 // terms and parameters.
 use surface::expr::{add_expr, cmp_op, chain_step, expr, pattern, pattern_alt};
-use surface::parse::{Brace, Dots, Fail, Parser, Span, comma_list, opt_list};
+use surface::parse::{Brace, Dots, Fail, Parser, Parsing, Span, comma_list, opt_list};
 use surface::token::{Mend, Sym, Syntax, Tok};
 use surface::tree::{Kind};
 use surface::word::{Word};
@@ -57,7 +57,7 @@ impl Decl {
 // The name a declaration introduces, which is no built-in type's; the prelude declares the handlers
 // `Pool` and `Gen`, and a variant lives in its enum. `Slice` and `Bytes`, type words of Core W's
 // alone, name no type parameter or associated type, which keeps its name in Core W text.
-pub fn decl_name(p: &mut Parser, what: Decl) with Alloc, Panic, Syntax, Fail {
+pub fn decl_name(p: &mut Parser, what: Decl) with Parsing {
     let w = p.word();
     let at = p.ident();
     let free = match (what, w) {
@@ -84,7 +84,7 @@ pub enum Site: copy {
     Handler,
 }
 
-pub fn opt_tparams(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
+pub fn opt_tparams(p: &mut Parser, site: Site) with Parsing {
     if !p.is_sym(Sym::Lt) { return };
     let n = p.open(Kind::TParams);
     comma_list(p, Sym::Lt, Sym::Gt, |p| tparam(p, site));
@@ -92,7 +92,7 @@ pub fn opt_tparams(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
 }
 
 // `r` (a lowercase name: a region), `T [: bounds] [= ty]` (uppercase: a type), or `E: effect`.
-fn tparam(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
+fn tparam(p: &mut Parser, site: Site) with Parsing {
     let n = p.open(Kind::TParam);
     let region = !p.is_upper();
     decl_name(p, Decl::TypeParam);
@@ -116,7 +116,7 @@ fn tparam(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
     p.close(n)
 }
 
-fn effect_param(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
+fn effect_param(p: &mut Parser, site: Site) with Parsing {
     let at = p.span();
     let n = p.open(Kind::TBound);
     p.bump_kw();
@@ -129,7 +129,7 @@ fn effect_param(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
 }
 
 // Bounds joined by `+`, each once, one destruction kind among them.
-pub fn tbounds(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn tbounds(p: &mut Parser) with Parsing {
     let (seen, has_destr): (BitSet<Word>, Bool) = (BitSet::new(), false);
     loop {
         let w = p.word();
@@ -150,7 +150,7 @@ fn is_destr(w: Word) -> Bool {
 }
 
 // The bound that starts with `w`, `again` when the list has it.
-fn tbound(p: &mut Parser, w: Word, again: Bool) with Alloc, Panic, Syntax, Fail {
+fn tbound(p: &mut Parser, w: Word, again: Bool) with Parsing {
     let start = p.mark();
     let n = p.open(Kind::TBound);
     let at = p.ident();
@@ -195,7 +195,7 @@ fn twice(p: &mut Parser, at: Span, w: Word) -> ! with Alloc, Syntax, Fail {
 }
 
 // A trait bound's `<τ̄, X = U, …>`: its arguments, then any associated types it fixes.
-fn bound_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn bound_targs(p: &mut Parser) with Parsing {
     if !p.is_sym(Sym::Lt) { return };
     let n = p.open(Kind::TArgs);
     comma_list(p, Sym::Lt, Sym::Gt, |p| {
@@ -213,7 +213,7 @@ fn bound_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `(τ̄) [-> τ]` after the `Fn` at `at` in a bound.
-fn fn_bound(p: &mut Parser, at: Span) with Alloc, Panic, Syntax, Fail {
+fn fn_bound(p: &mut Parser, at: Span) with Parsing {
     let k: usize = 0;
     comma_list(p, Sym::LParen, Sym::RParen, |p| {
         k += 1;
@@ -226,17 +226,17 @@ fn fn_bound(p: &mut Parser, at: Span) with Alloc, Panic, Syntax, Fail {
 }
 
 // One identifier.
-pub fn name(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn name(p: &mut Parser) with Parsing {
     p.ident();
 }
 
 // `{ name, … }`.
-fn ident_list(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn ident_list(p: &mut Parser) with Parsing {
     comma_list(p, Sym::LBrace, Sym::RBrace, name)
 }
 
 // An item named where only an item can be: `name`, `m::name`, `a::b::name`.
-pub fn qual_name(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn qual_name(p: &mut Parser) with Parsing {
     let n = p.open(Kind::QualName);
     p.ident();
     path_rest(p);
@@ -244,19 +244,19 @@ pub fn qual_name(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // The `:: ident` segments after a path's first.
-fn path_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn path_rest(p: &mut Parser) with Parsing {
     while p.eat_sym(Sym::ColonColon) {
         p.ident();
     }
 }
 
 // `{ path, … }`.
-pub fn qual_name_list(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn qual_name_list(p: &mut Parser) with Parsing {
     comma_list(p, Sym::LBrace, Sym::RBrace, qual_name)
 }
 
 // An item's row, `with a, b`, a comma allowed before the body or the `;`.
-pub fn opt_row(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn opt_row(p: &mut Parser) with Parsing {
     if !p.is_kw(Word::With) { return };
     let n = p.open(Kind::Row);
     p.bump_kw();
@@ -265,21 +265,21 @@ pub fn opt_row(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // The atoms of a `row` item, from its `=` on.
-pub fn named_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn named_atoms(p: &mut Parser) with Parsing {
     let n = p.open(Kind::Row);
     p.bump();
     row_atoms(p);
     p.close(n)
 }
 
-fn row_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn row_atoms(p: &mut Parser) with Parsing {
     loop {
         row_atom(p);
         if !p.eat_sym(Sym::Comma) || p.is_sym(Sym::LBrace) || p.is_sym(Sym::Semi) { break }
     }
 }
 
-fn row_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn row_atom(p: &mut Parser) with Parsing {
     let n = p.open(Kind::RowAtom);
     // `reserve E`: a capability a `pub fn` need not use yet.
     if p.is_kw(Word::Reserve) && p.is_ident_at(1) { p.bump_kw() };
@@ -296,7 +296,7 @@ fn row_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 // A row atom's bound: `[{op: kind, …}]`, then attributes, `row {…}` and `inside(…)`. A `{` starts
 // one only before `ident :`; else it opens the body.
-fn bound_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn bound_decl(p: &mut Parser) with Parsing {
     let kinds = p.is_sym(Sym::LBrace) && p.is_ident_at(1) && p.is_sym_at(2, Sym::Colon);
     if !kinds && !at_bound_word(p) { return };
     let n = p.open(Kind::BoundDecl);
@@ -340,16 +340,16 @@ fn at_bound_word(p: &Parser) -> Bool with Panic {
     w.is_bound_attr() || w == Word::Row || (w == Word::Inside && p.is_sym_at(1, Sym::LParen))
 }
 
-pub fn control_kind(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn control_kind(p: &mut Parser) with Parsing {
     if !p.word().is_control_kind() { p.expected("control kind") };
     p.bump_kw()
 }
 
-pub fn opt_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn opt_targs(p: &mut Parser) with Parsing {
     if p.is_sym(Sym::Lt) { targs(p) }
 }
 
-pub fn targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn targs(p: &mut Parser) with Parsing {
     let n = p.open(Kind::TArgs);
     comma_list(p, Sym::Lt, Sym::Gt, |p| {
         ty(p);
@@ -375,15 +375,15 @@ pub enum Tail: copy {
     Fn,
 }
 
-pub fn ty(p: &mut Parser) -> Tail with Alloc, Panic, Syntax, Fail {
+pub fn ty(p: &mut Parser) -> Tail with Parsing {
     ty_in(p, Place::Inner)
 }
 
-pub fn item_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn item_ty(p: &mut Parser) with Parsing {
     ty_in(p, Place::Item);
 }
 
-pub fn ty_in(p: &mut Parser, at: Place) -> Tail with Alloc, Panic, Syntax, Fail {
+pub fn ty_in(p: &mut Parser, at: Place) -> Tail with Parsing {
     p.descend();
     let n = p.open(Kind::Ty);
     let tail = match p.tok() {
@@ -420,7 +420,7 @@ pub fn ty_in(p: &mut Parser, at: Place) -> Tail with Alloc, Panic, Syntax, Fail 
 }
 
 // `&[{origin, …}] [mut] T`.
-fn borrow_ty(p: &mut Parser, at: Place) -> Tail with Alloc, Panic, Syntax, Fail {
+fn borrow_ty(p: &mut Parser, at: Place) -> Tail with Parsing {
     p.bump();
     if p.is_sym(Sym::LBrace) {
         let n = p.open(Kind::OriginList);
@@ -432,7 +432,7 @@ fn borrow_ty(p: &mut Parser, at: Place) -> Tail with Alloc, Panic, Syntax, Fail 
 }
 
 // `x.f`, or an element range of the buffer it names, `x.f[i]`, `x.f[lo..hi]`.
-fn origin(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn origin(p: &mut Parser) with Parsing {
     let n = p.open(Kind::OriginPath);
     p.ident();
     while p.eat_sym(Sym::Dot) {
@@ -448,7 +448,7 @@ fn origin(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 // `[T; N]`, an inline array, or `[T]`, the unsized view behind a `&`. A length that is one literal
 // or a `const`'s name, `N` or `m::N`, stays tokens; any other expression is a node.
-fn array_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn array_ty(p: &mut Parser) with Parsing {
     p.bump();
     ty(p);
     if p.eat_sym(Sym::Semi) {
@@ -472,7 +472,7 @@ fn is_int(t: Tok) -> Bool {
 }
 
 // `()`, `(T)`, a grouping, or a tuple `(A, B, …)`.
-fn paren_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn paren_ty(p: &mut Parser) with Parsing {
     p.bump();
     if p.eat_sym(Sym::RParen) { return };
     ty(p);
@@ -484,7 +484,7 @@ fn paren_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 // `[for<r, …>] fn(τ̄) [-> τ] [within B] [portable] [with row]`. `portable` comes before the row,
 // whose last atom would take it.
-fn fn_ty(p: &mut Parser, at: Place) with Alloc, Panic, Syntax, Fail {
+fn fn_ty(p: &mut Parser, at: Place) with Parsing {
     let start = p.span().lo;
     opt_fn_rparams(p);
     p.expect_kw(Word::Fn);
@@ -548,7 +548,7 @@ fn old_env(p: &mut Parser, env: Span, before: u32, row: Option<u32>, paren: Opti
 
 // `dyn Fn(τ̄) [-> τ] [with row] [+ &]`, `dyn FnMut(…)`: a boxed closure's type, `Box`'s argument;
 // with `+ &` the box may hold borrows.
-fn dyn_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn dyn_ty(p: &mut Parser) with Parsing {
     p.bump_kw();
     if !(p.is_kw(Word::FnTrait) || p.is_kw(Word::FnMutTrait)) {
         p.expected("`Fn` or `FnMut` after `dyn`")
@@ -565,7 +565,7 @@ fn dyn_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // The type the name `w` starts, with the arguments and the region that built-in types take.
-fn named_ty(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
+fn named_ty(p: &mut Parser, w: Word) with Parsing {
     p.bump();
     match w {
         _ if w.is_plain_type() => (),
@@ -608,7 +608,7 @@ fn named_ty(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
 }
 
 // `<ty>`, one type argument.
-pub fn one_targ(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn one_targ(p: &mut Parser) with Parsing {
     let n = p.open(Kind::TArgs);
     p.expect_sym(Sym::Lt);
     ty(p);
@@ -617,7 +617,7 @@ pub fn one_targ(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `<ty, N>`: a vector type's lane type and lane count, a literal or a `const`, `N` or `m::N`.
-pub fn lane_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn lane_targs(p: &mut Parser) with Parsing {
     let n = p.open(Kind::TArgs);
     p.expect_sym(Sym::Lt);
     ty(p);
@@ -636,7 +636,7 @@ pub fn lane_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.close(n)
 }
 
-fn opt_in_region(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn opt_in_region(p: &mut Parser) with Parsing {
     if !p.eat_kw(Word::In) { return };
     let n = p.open(Kind::Region);
     p.ident();
@@ -644,7 +644,7 @@ fn opt_in_region(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `for<r, s, …>` before a `fn` type or a closure: lowercase names, regions.
-pub fn opt_fn_rparams(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn opt_fn_rparams(p: &mut Parser) with Parsing {
     if !p.eat_kw(Word::For) { return };
     let n = p.open(Kind::FnRParams);
     comma_list(p, Sym::Lt, Sym::Gt, |p| {
@@ -661,14 +661,14 @@ pub fn opt_fn_rparams(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `within B` before a row: a function's or a `fn` type's limit.
-pub fn opt_within(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn opt_within(p: &mut Parser) with Parsing {
     if p.eat_kw(Word::Within) { bound_expr(p) }
 }
 
 // The row of a `fn` type or a `dyn Fn`. After a comma it goes on only where an atom can start, so a
 // list holding the type needs no parentheses; a comma before `{` or `;` is the row's own, as an
 // item's row takes it.
-fn type_row(p: &mut Parser, at: Place) with Alloc, Panic, Syntax, Fail {
+fn type_row(p: &mut Parser, at: Place) with Parsing {
     if !p.is_kw(Word::With) { return };
     let n = p.open(Kind::Row);
     p.bump_kw();
@@ -701,7 +701,7 @@ fn row_goes_on(p: &Parser, at: Place) -> Bool with Panic {
 }
 
 // `BTERM (+ BTERM)*`: each term a `limit` item's name or written components.
-pub fn bound_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn bound_expr(p: &mut Parser) with Parsing {
     let n = p.open(Kind::BoundExpr);
     bound_term(p);
     while p.eat_sym(Sym::Plus) { bound_term(p) };
@@ -714,7 +714,7 @@ pub fn is_component(w: Word) -> Bool {
 }
 
 // A limit's name, or `names`, `ground` and `edges` in that order, at least one.
-fn bound_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn bound_term(p: &mut Parser) with Parsing {
     if !is_component(p.word()) {
         if !p.is_ident() { p.expected("a limit (a `limit` name, `names`, `ground` or `edges`)") };
         return qual_name(p)
@@ -752,7 +752,7 @@ fn bound_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `ground [except] {atom, …}`, if it starts here.
-fn bound_ground(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn bound_ground(p: &mut Parser) with Parsing {
     if !p.is_kw(Word::Ground) { return };
     let n = p.open(Kind::BoundGround);
     p.bump_kw();
@@ -770,7 +770,7 @@ fn bound_ground(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 // One atom of a bound's `row {…}`: an effect's or a ground atom's name, or a wildcard in a limit's
 // words, `names any|except {E, …} [ground [except] {g, …}]`.
-fn bound_row_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn bound_row_atom(p: &mut Parser) with Parsing {
     if !p.is_kw(Word::Names) { return name(p) };
     let n = p.open(Kind::BoundParts);
     let names = p.open(Kind::BoundNames);
@@ -791,14 +791,14 @@ fn bound_row_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // The facts of a `requires` or an `invariant`, separated by `,` or `&&`.
-pub fn fact_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn fact_atoms(p: &mut Parser) with Parsing {
     fact_atom(p);
     while p.eat_sym(Sym::Comma) || p.eat_sym(Sym::AndAnd) { fact_atom(p) }
 }
 
 // An `ensures`' chains, separated by commas: `[V(pat) =>] fact { && fact }`, the guard scoping the
 // whole chain. A comma may end them, as it may a row.
-pub fn ensure_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn ensure_atoms(p: &mut Parser) with Parsing {
     loop {
         let n = p.open(Kind::FactChain);
         if at_guard(p) {
@@ -839,7 +839,7 @@ fn at_guard(p: &Parser) -> Bool with Panic {
 
 // `term op term`; a chain `term op term op term …` of one direction, a fact an adjacent pair; or
 // `term in term..term`, two facts.
-fn fact_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn fact_atom(p: &mut Parser) with Parsing {
     let n = p.open(Kind::FactAtom);
     fact_term(p);
     if p.eat_kw(Word::In) {
@@ -866,7 +866,7 @@ fn fact_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 // An expression at additive precedence, with no struct literal or range: a comparison, a `,`, an
 // `&&` and the body's `{` end it. A block does not start one, so a trailing `,` before the body is
 // reported at the `{`.
-fn fact_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn fact_term(p: &mut Parser) with Parsing {
     if p.is_sym(Sym::LBrace) { p.expected("a fact term") };
     let n = p.open(Kind::FactTerm);
     let was = p.read_as(Brace::Body, Dots::Separator);
@@ -877,7 +877,7 @@ fn fact_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 
 // An origin range's bound: an integer, or `x.f` with an optional `+ INT` or `- INT`; a path ending
 // in `len` may write it as code does, `v.len()`.
-fn origin_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn origin_term(p: &mut Parser) with Parsing {
     let n = p.open(Kind::OriginTerm);
     if p.is_sym(Sym::Minus) {
         let sign = p.open(Kind::FactSign);
@@ -902,14 +902,14 @@ fn origin_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.close(n)
 }
 
-fn int_lit(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+fn int_lit(p: &mut Parser) with Parsing {
     if !is_int(p.tok()) { p.expected("an integer") };
     p.bump()
 }
 
 // `(params)`, the first a receiver when `method`: `self`, `&self` or `&mut self`. Where the function
 // has a `body` to take it apart in, each may be a pattern.
-pub fn params(p: &mut Parser, method: Bool, body: Bool) with Alloc, Panic, Syntax, Fail {
+pub fn params(p: &mut Parser, method: Bool, body: Bool) with Parsing {
     p.expect_sym(Sym::LParen);
     if method && at_receiver(p) {
         let n = p.open(Kind::Recv);
@@ -935,7 +935,7 @@ fn at_receiver(p: &Parser) -> Bool with Panic {
 
 // `name: ty`, or `pattern: ty` before a `body`; `name: &out T` is a `&mut T` the function must
 // initialise.
-fn fn_param(p: &mut Parser, body: Bool) with Alloc, Panic, Syntax, Fail {
+fn fn_param(p: &mut Parser, body: Bool) with Parsing {
     let n = p.open(Kind::Param);
     if !at_pattern(p) {
         p.value_name("parameter")
@@ -972,7 +972,7 @@ fn at_pattern(p: &Parser) -> Bool with Panic {
     }
 }
 
-pub fn param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn param(p: &mut Parser) with Parsing {
     let n = p.open(Kind::Param);
     p.ident();
     p.expect_sym(Sym::Colon);
@@ -981,7 +981,7 @@ pub fn param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // A clause's parameter: `name`, or `name: T`.
-pub fn clause_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn clause_param(p: &mut Parser) with Parsing {
     let n = p.open(Kind::Param);
     p.value_name("parameter");
     if p.eat_sym(Sym::Colon) { item_ty(p) };
@@ -989,7 +989,7 @@ pub fn clause_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // A handler's field: `name: T`, or `mut name: T`, one its clauses and `finally` may write.
-pub fn handler_field(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn handler_field(p: &mut Parser) with Parsing {
     let n = p.open(Kind::Param);
     if p.is_kw(Word::Mut) && p.is_ident_at(1) { p.bump_kw() };
     p.ident();

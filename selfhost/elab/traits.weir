@@ -10,7 +10,7 @@ use elab::core::{FnId, HandlerId};
 use elab::cx::{Cx};
 use elab::fault::{Rule};
 use elab::hir;
-use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Path, Recv, TBound};
+use elab::hir::{Atom, FileId, FnRow, Path, Recv, TBound};
 use elab::forward;
 use elab::name::{Name, NONE, SELF_PARAM, SELF_PARAM_TY, SELF_TY, WILD};
 use elab::naming;
@@ -27,7 +27,7 @@ use elab::template;
 use elab::types::{Binds, CapParam, EffectId, Leaves, NO_BOUND, REGIONS, Region, Ty, TyId, UNIT};
 use elab::types::{WRONG};
 use place::{Place};
-use refuse::{Refuse};
+use refuse::{Refusing};
 use table::{List, Span, put, rows};
 
 // An effect, a trait, a handler or a named `impl` with its row, and its text.
@@ -133,7 +133,7 @@ fn blank_handler(cx: &mut Cx, core: Name, f: FileId, i: u32, from: HandlerText) 
 
 // The type parameters of effect or trait `n`, and the bound its bare atoms take: what naming it
 // reads. A trait's are `Self_`, its own, then its associated types.
-pub fn header(cx: &mut Cx, e: EffectId, text: hir::Item) with Alloc, Panic, Refuse {
+pub fn header(cx: &mut Cx, e: EffectId, text: hir::Item) with Refusing {
     let b = Binders::new(Site::Type);
     match text {
         hir::Item::Effect(h) => {
@@ -198,7 +198,7 @@ pub fn open(name: Name, sort: Sort) -> TParam {
 
 // The ops of an effect or a trait and its parents; a trait's provided methods, functions of its
 // module, are added to `fns`. Every type is known by then.
-pub fn effect(cx: &mut Cx, e: EffectId, n: Named, fns: &mut Buf<Signed>) with Alloc, Panic, Refuse {
+pub fn effect(cx: &mut Cx, e: EffectId, n: Named, fns: &mut Buf<Signed>) with Refusing {
     // Again: a parameter's default may be a type whose home was not settled.
     header(cx, e, n.text);
     match n.text {
@@ -214,7 +214,7 @@ pub fn effect(cx: &mut Cx, e: EffectId, n: Named, fns: &mut Buf<Signed>) with Al
 
 // The effects that `e`, written `h`, includes: declared ones, with no type parameters on either
 // side, and never itself through one of them, where it includes none. Any other is told.
-fn included(cx: &mut Cx, e: EffectId, h: hir::Effect) -> Buf<EffectId> with Alloc, Panic, Refuse {
+fn included(cx: &mut Cx, e: EffectId, h: hir::Effect) -> Buf<EffectId> with Refusing {
     let out: Buf<EffectId> = Buf::new();
     let child = show::name(cx, h.name);
     let whole = true;
@@ -276,7 +276,7 @@ fn reaches(cx: &mut Cx, from: EffectId, to: EffectId) -> Bool with Alloc, Panic 
     false
 }
 
-fn effect_ops(cx: &mut Cx, e: EffectId, h: hir::Effect) with Alloc, Panic, Refuse {
+fn effect_ops(cx: &mut Cx, e: EffectId, h: hir::Effect) with Refusing {
     let parents = included(cx, e, h);
     let r = in_signature(h.tparams);
     let out: Buf<Op> = Buf::new();
@@ -328,7 +328,7 @@ pub fn receiver(cx: &mut Cx, r: Recv, of: TyId) -> Param with Alloc, Panic {
 
 // A trait's required methods without type parameters are its ops, and its `const`s; a method with
 // some is each `impl`'s function alone.
-fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Alloc, Panic, Refuse {
+fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Refusing {
     let this = cx.types.of(Ty::Param(SELF_PARAM_TY));
     let r = in_signature(t.tparams);
     r.self_ty = Some(this);
@@ -542,7 +542,7 @@ fn instance(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Binds with Alloc, Pan
 }
 
 // A handler's effect, row, fields and clauses' heads, and its answer where that is written.
-pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Alloc, Panic, Refuse {
+pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Refusing {
     let hir::Item::Handler(row_of) = text else { return };
     let h = cx.hir.handlers[usize::from(row_of)];
     // One with its shape is a function (elab::template).
@@ -622,7 +622,7 @@ pub fn clause_heads(
     args: List<TyId>,
     cs: Span<hir::Clause>,
     r: Reading,
-) -> Span<Clause> with Alloc, Panic, Refuse {
+) -> Span<Clause> with Refusing {
     let at = instance(cx, e, args);
     let clauses: Buf<Clause> = Buf::new();
     for i in 0..cs.count() {
@@ -692,7 +692,7 @@ pub fn implement(
     m: u32,
     named: &mut Impls,
     fns: &mut Buf<Signed>,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let h = cx.hir.impls[usize::from(m)];
     let (p, args) = h.of.expect("a trait's `impl`");
     outside(cx, h);
@@ -1083,11 +1083,7 @@ fn same_shape(a: hir::Fn, b: hir::Fn) -> Bool {
 }
 
 // The type parameters of `ps` bounded by a trait with a row, each with the first such.
-pub fn row_params(cx: &mut Cx, ps: Span<hir::TParam>) -> Buf<(Name, EffectId)> with
-    Alloc,
-    Panic,
-    Refuse,
-{
+pub fn row_params(cx: &mut Cx, ps: Span<hir::TParam>) -> Buf<(Name, EffectId)> with Refusing {
     let out: Buf<(Name, EffectId)> = Buf::new();
     for i in 0..ps.count() {
         let p = rows(&cx.hir.tparams, ps)[i];
@@ -1157,11 +1153,7 @@ fn asked(cx: &Cx, tr: Trait, n: Name) -> Option<hir::Fn> with Panic {
 
 // The `impl` whose methods are the clauses of `h`'s handler: those without type parameters, then
 // each `const` it gives or its trait does, answering its value.
-fn clause_text(cx: &mut Cx, f: FileId, e: EffectId, h: hir::Impl) -> hir::Impl with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn clause_text(cx: &mut Cx, f: FileId, e: EffectId, h: hir::Impl) -> hir::Impl with Alloc, Panic {
     let out: Buf<hir::Fn> = Buf::new();
     let of = cx.prog.effect(e);
     let tr = of.of_trait.expect("a trait");
@@ -1173,14 +1165,26 @@ fn clause_text(cx: &mut Cx, f: FileId, e: EffectId, h: hir::Impl) -> hir::Impl w
     };
     for &c in rows(&cx.hir.consts, h.consts) {
         let known = rows(&cx.hir.consts, t.consts).iter().any(|k| k.name == c.name);
-        if known { out.push(const_method(c, c.init)) }
+        if known {
+            let body = hir::Block { stmts: Span::none(), tail: c.init };
+            out.push(const_method(c, hir::Text::Read(body)))
+        }
     };
     for &c in rows(&cx.hir.consts, t.consts) {
         let Some(init) = c.init else { continue };
         if gives(cx, h, c.name) { continue };
-        // A default is read in its trait's file.
-        if of.file.0 != f.0 && !is_literal(cx, init) { cx.later("a trait's default `const`") };
-        out.push(const_method(c, Some(init)))
+        let body = hir::Block { stmts: Span::none(), tail: Some(init) };
+        out.push(
+            const_method(
+                c,
+                if of.file == f {
+                    hir::Text::Read(body)
+                } else {
+                    let at = Place { file: f.0, lo: h.at, hi: h.end };
+                    hir::Text::Given(at, of.file, body)
+                },
+            ),
+        )
     };
     let own = h;
     own.methods = put(&mut cx.hir.fns, &out);
@@ -1193,12 +1197,8 @@ fn gives(cx: &Cx, h: hir::Impl, n: Name) -> Bool with Panic {
     false
 }
 
-fn is_literal(cx: &Cx, e: ExprId) -> Bool with Panic {
-    cx.hir.is_scalar(e) || cx.hir.get(e) is Expr::Str(_) | Expr::ByteStr(_) | Expr::Unit
-}
-
-// `fn c() -> T { init }`.
-fn const_method(c: hir::Const, init: Option<ExprId>) -> hir::Fn {
+// `fn c() -> T { init }`, `body` the block.
+fn const_method(c: hir::Const, body: hir::Text) -> hir::Fn {
     hir::Fn {
         at: c.at,
         whole: c.whole,
@@ -1220,13 +1220,13 @@ fn const_method(c: hir::Const, init: Option<ExprId>) -> hir::Fn {
         requires: Span::none(),
         ensures: Span::none(),
         wheres: Span::none(),
-        body: Some(hir::Text::Read(hir::Block { stmts: Span::none(), tail: init })),
+        body: Some(body),
     }
 }
 
 // The rows of an `impl`'s clauses as one: an atom alone that an earlier method wrote is its one
 // capability.
-fn impl_caps(cx: &mut Cx, h: hir::Impl, r: Reading) -> Binders with Alloc, Panic, Refuse {
+fn impl_caps(cx: &mut Cx, h: hir::Impl, r: Reading) -> Binders with Refusing {
     let out: Buf<Atom> = Buf::new();
     for &m in rows(&cx.hir.fns, h.methods) {
         let earlier = out.len();
@@ -1258,7 +1258,7 @@ fn fill(
     ps: Span<TParam>,
     b: &Binders,
     r: Reading,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let methods = cx.hir.impls[usize::from(text)].methods;
     let clauses: Buf<Clause> = Buf::new();
     for k in 0..methods.count() {
@@ -1362,7 +1362,7 @@ fn alias(
     e: EffectId,
     r: Reading,
     of: &mut Buf<TyId>,
-) with Alloc, Panic, Refuse {
+) with Refusing {
     let named = match cx.resolve(a) {
         Some(Resolved::Item(Item::Handler(id))) => match cx.prog.handler(id).from {
             HandlerText::Impl(_) if cx.prog.handler(id).effect == e => Some(id),
